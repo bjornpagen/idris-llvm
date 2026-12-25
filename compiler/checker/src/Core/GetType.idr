@@ -82,7 +82,8 @@ mutual
                     do defs <- get Ctxt
                        pure $ glueBack defs env fty
                 _ => throw (GenericMsg fc "Not a delayed type")
-  chk env (PrimVal fc x) = pure $ gnf env (chkConstant fc x)
+  chk env (PrimVal fc x)
+      = pure $ gnf env (maybe (TType fc (MN (known Ktop) 0)) (PrimVal fc . PrT) (primType x))
   chk env (TType fc u) = pure (gType fc (MN (known Ktop) 0))
   chk env (Erased fc _) = pure (gErased fc)
 
@@ -121,23 +122,6 @@ mutual
       = Bind fc n (PLet fc' c val ty) scopety
   discharge fc n (PVTy {}) bindty scopety
       = bindty
-
-  chkConstant : FC -> Constant -> Term vars
-  chkConstant fc (I x)    = PrimVal fc $ PrT IntType
-  chkConstant fc (I8 x)   = PrimVal fc $ PrT Int8Type
-  chkConstant fc (I16 x)  = PrimVal fc $ PrT Int16Type
-  chkConstant fc (I32 x)  = PrimVal fc $ PrT Int32Type
-  chkConstant fc (I64 x)  = PrimVal fc $ PrT Int64Type
-  chkConstant fc (BI x)   = PrimVal fc $ PrT IntegerType
-  chkConstant fc (B8 x)   = PrimVal fc $ PrT Bits8Type
-  chkConstant fc (B16 x)  = PrimVal fc $ PrT Bits16Type
-  chkConstant fc (B32 x)  = PrimVal fc $ PrT Bits32Type
-  chkConstant fc (B64 x)  = PrimVal fc $ PrT Bits64Type
-  chkConstant fc (Str x)  = PrimVal fc $ PrT StringType
-  chkConstant fc (Ch x)   = PrimVal fc $ PrT CharType
-  chkConstant fc (Db x)   = PrimVal fc $ PrT DoubleType
-  chkConstant fc WorldVal = PrimVal fc $ PrT WorldType
-  chkConstant fc _        = TType fc (MN (known Ktop) 0)
 
 export
 getType : {vars : _} ->

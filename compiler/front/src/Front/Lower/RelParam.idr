@@ -244,7 +244,7 @@ same (TType {}) (TType {}) = True
 same (Bind _ _ (Pi _ c Explicit s) t) (Bind _ _ (Pi _ d Explicit u) v) = c == d && same s u && same t v
 same (Bind _ _ (Lam _ c Explicit s) t) (Bind _ _ (Lam _ d Explicit u) v) = c == d && same s u && same t v
 same (App _ f x) (App _ g y) = same f g && same x y
-same (PrimVal _ c) (PrimVal _ d) = identicalConstants c d
+same (PrimVal _ c) (PrimVal _ d) = c == d
 same (Erased _ Placeholder) (Erased _ Placeholder) = True
 same _ _ = False
 

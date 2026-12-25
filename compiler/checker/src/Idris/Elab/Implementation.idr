@@ -131,11 +131,8 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
          defs <- get Ctxt
          let varsList = toList vars
          inames <- lookupCtxtName iname (gamma defs)
-         let [cndata] = concatMap (\n => lookupName n (ifaces syn))
-                                  (map fst inames)
+         let [(cn, cdata)] = mapMaybe (\ (n, _) => (n,) <$> lookupExact n (ifaces syn)) inames
              | ns => ambiguousName vfc iname (map fst ns)
-         let cn : Name = fst cndata
-         let cdata : IFaceInfo = snd cndata
 
          Just ity <- lookupTyExact cn (gamma defs)
               | Nothing => throw (UndefinedName vfc cn)
@@ -288,12 +285,11 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
     -- needs: `vfc`, a local definition, is applied to everything
     -- elabImplementation binds, its cells among them.
     applyEnv : Name ->
-               Core (Name, (Maybe Name, List (Var vars), FC -> NameType -> Term vars))
+               Core (Name, (Maybe Name, NestedApp vars))
     applyEnv n
         = do n' <- resolveName n
-             pure (Resolved n', (Nothing, reverse (allVars env),
-                      \fn, nt => applyToFull (virtualiseFC ifc)
-                                     (Ref (virtualiseFC ifc) nt (Resolved n')) env))
+             pure (Resolved n', (Nothing, nestedIn $ \fn, nt =>
+                      applyToFull (virtualiseFC ifc) (Ref (virtualiseFC ifc) nt (Resolved n')) env))
 
     -- The arguments of a method's field, which its function is given
     getArgs : Term vs -> List (Name, RigCount, PiInfo RawImp)
@@ -320,11 +316,7 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
     applyTo tm [] = tm
     applyTo tm ((x, c, Explicit) :: xs)
         = applyTo (IApp EmptyFC tm (IVar EmptyFC x)) xs
-    applyTo tm ((x, c, AutoImplicit) :: xs)
-        = applyTo (INamedApp EmptyFC tm x (IVar EmptyFC x)) xs
-    applyTo tm ((x, c, Implicit) :: xs)
-        = applyTo (INamedApp EmptyFC tm x (IVar EmptyFC x)) xs
-    applyTo tm ((x, c, DefImplicit _) :: xs)
+    applyTo tm ((x, c, _) :: xs)
         = applyTo (INamedApp EmptyFC tm x (IVar EmptyFC x)) xs
 
     methName : Name -> Core Name

@@ -10,7 +10,6 @@ import Core.Binary
 import Core.BuildKey
 import Core.Directory
 import Core.Env
-import Core.InitPrimitives
 import Core.Options
 import Core.Unify
 
@@ -65,6 +64,8 @@ processDecl (MkFCVal _ $ PMutual ps)
 processDecl decl
     = catch (do impdecls <- desugarDecl [] decl
                 traverse_ (Check.processDecl [] (MkNested []) Env.empty) impdecls
+                -- no result of the declaration's unifications outlives it
+                when (guessCount (guesses !(get UST)) == 0) clearGuesses
                 pure [])
             (\err => do giveUpConstraints -- or we'll keep trying...
                         pure [err])
@@ -210,7 +211,7 @@ readAsMain : {auto c : Ref Ctxt Defs} ->
              {auto s : Ref Syn SyntaxInfo} ->
              (mainIdent : ModuleIdent) -> TTCSource -> Core Loaded
 readAsMain mainIdent source
-    = do clearCtxt; addPrimitives
+    = do resetContext
          defs0 <- get Ctxt
          number <- moduleNumber defs0.files mainIdent
          (loading, syn, more) <- readTTCAs {extra = SyntaxInfo} True EmptyFC
@@ -262,24 +263,14 @@ headerFrom path origin sb
     = do
          -- Stop at the first :, that's definitely not part of the header, to
          -- save lexing the whole file unnecessarily.
+         setCurrentElabSource sb
          Right (ws, _, _, mod) <-
              runParserBytes (PhysicalIdrSrc origin)
                             (isLitFile path) True sb progHdr
-            | Left err => do str <- coreLift (sliceUtf8IO sb 0 (sourceLen sb))
-                             setCurrentElabSource str
-                             throw err
+            | Left err => throw err
          traverse_ recordWarning ws
          opts <- getSession
          pure ({ imports := effectiveImports opts mod } mod)
-
-export
-readHeader : {auto c : Ref Ctxt Defs} ->
-             {auto o : Ref ROpts REPLOpts} ->
-             String -> ModuleIdent -> Core (SourceBuf, Module)
-readHeader path origin
-    = do Right sb <- coreLift (sourceFromFile path)
-            | Left err => throw (FileErr path err)
-         pure (sb, !(headerFrom path origin sb))
 
 ||| Process everything in the module, which the unified snapshot checker decided
 ||| to elaborate (`Idris.Snapshot`), and return the errors and parsed declarations.
@@ -296,8 +287,6 @@ processMod : {auto c : Ref Ctxt Defs} ->
              Core (List Error, List PDecl)
 processMod sourceFileName msg sourcebytes origin
     = catch (do
-        srcStr <- coreLift (sliceUtf8IO sourcebytes 0 (sourceLen sourcebytes))
-        setCurrentElabSource srcStr
         session <- getSession
 
         iputStrLn msg

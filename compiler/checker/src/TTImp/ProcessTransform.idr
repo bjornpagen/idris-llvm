@@ -13,8 +13,6 @@ import TTImp.Elab.Check
 import TTImp.ProcessDef -- for checking LHS
 import TTImp.TTImp
 
-import Libraries.Data.VarSet
-
 %default covering
 
 ||| A `%transform` rule, which only a trusted library writes (a user

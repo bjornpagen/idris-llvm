@@ -238,34 +238,26 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
             _ => bad
           _ => bad
   in case fh of
-  FinToBig => if length args < 2 then lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
-    else case args of
-      (_ :: xTm :: _) =>
-        if expTy == TUnit
-          then bindL (cb.cbLowerExpr fc lenv xTm TBig b0) $ \(_, b1) => ok (emitConst CUnit b1)
-          else cb.cbLowerExpr fc lenv xTm TBig b0
-      _ => failE (refuse RefPrimitive fc (show fullN ++ " missing Fin argument") "check arguments")
-  FinWeaken ar idx => if length args < ar then lowerPartialApp cb fc Func fullN ar args lenv expTy b0
-    else maybe (failE (refuse RefPrimitive fc (show fullN ++ " missing Fin argument") "check arguments"))
-               (\xTm => cb.cbLowerExpr fc lenv xTm expTy b0) (getAt idx args)
-  FinLast => if length args < 1 then lowerPartialApp cb fc Func fullN 1 args lenv expTy b0
-    else case args of
+  FinToBig => case args of
+      (_ :: xTm :: _) => cb.cbLowerExpr fc lenv xTm TBig b0
+      _ => lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
+  FinWeaken idx => maybe (lowerPartialApp cb fc Func fullN (S idx) args lenv expTy b0)
+                         (\xTm => cb.cbLowerExpr fc lenv xTm expTy b0) (getAt idx args)
+  FinLast => case args of
       (nTm :: _) => do
         inertN <- inertValue lenv nTm
         case (inertN, evalClosedNat (substStaticEnv lenv nTm) >>= constFin False) of
           (True, Just cv) => ok (emitConst cv b0)
           _ => bindL (cb.cbLowerExpr fc lenv nTm TBig b0) $ \(u, b1) => coerceBig CrashPremiseFalse Nothing u b1
-      _ => failE (refuse RefPrimitive fc "Data.Fin.last missing Nat argument" "check arguments")
-  FinShift => if length args < 3 then lowerPartialApp cb fc Func fullN 3 args lenv expTy b0
-    else case args of
+      _ => lowerPartialApp cb fc Func fullN 1 args lenv expTy b0
+  FinShift => case args of
            (_ :: mTm :: fTm :: _) =>
              bindL (cb.cbLowerExpr fc lenv mTm TBig b0) $ \(mU, b1) =>
              bindL (cb.cbLowerExpr fc lenv fTm TBig b1) $ \(fU, b2) =>
              bindL (pure (emitBuiltin (fcToLoc fc) SymBigAdd [mU, fU] b2)) $ \(sumU, b3) =>
                coerceBig CrashPremiseFalse Nothing sumU b3
-           _ => failE (refuse RefPrimitive fc "Data.Fin.shift expects Nat and Fin" "check arguments")
-  FinFromNat => if length args < 3 then lowerPartialApp cb fc Func fullN 3 args lenv expTy b0
-    else case args of
+           _ => lowerPartialApp cb fc Func fullN 3 args lenv expTy b0
+  FinFromNat => case args of
       (xTm :: nTm :: prf :: _) => do
         st <- get LSt
         trusted <- if not (isUserFC st.userMods fc) then pure True else isProofTermTrusted (substStaticEnv lenv prf)
@@ -280,14 +272,12 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
         if trusted && inertX
           then maybe (lowerFromBig False) (ok . flip emitConst b0) (evalClosedNat (substStaticEnv lenv xTm) >>= constFin True)
           else lowerFromBig (not trusted)
-      _ => failE (refuse RefPrimitive fc (show fullN ++ " missing Nat argument") "check arguments")
-  FinNatToFin => if length args < 2 then lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
-    else case args of
+      _ => lowerPartialApp cb fc Func fullN 3 args lenv expTy b0
+  FinNatToFin => case args of
       [xTm, nTm] => lowerMaybeFin "Data.Fin.natToFin" nTm xTm False
-      _ => failE (refuse RefPrimitive fc "Data.Fin.natToFin expects Nat and bound" "check arguments")
-  FinStrengthen => if length args < 2 then lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
-    else case args of
+      _ => lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
+  FinStrengthen => case args of
       [nTm, xTm] => lowerMaybeFin "Data.Fin.strengthen" nTm xTm True
-      _ => failE (refuse RefPrimitive fc "Data.Fin.strengthen expects bound and Fin" "check arguments")
+      _ => lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
 lowerExternalHook _ fc _ fullN _ _ _ _ =
   failE (refuse RefPrimitive fc (show fullN ++ " received unexpected arity") "check primitive arguments")

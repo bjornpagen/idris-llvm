@@ -339,8 +339,7 @@ record ViewState where
   baseSnapshot     : String
   snapshotId       : String
   workKey          : CacheKey
-  overlays         : SortedMap String (String, SourceBuf)
-  overlayTextHash  : SortedMap String Digest
+  overlays         : SortedMap String (String, SourceBuf, Digest)
   deleted          : SortedSet String
   depFacts         : SortedMap String ResidentDepFact
   diagnostics      : SortedSet Diagnostic
@@ -470,8 +469,8 @@ hashDig h d =
   in updateU64LE h w0 *> updateU64LE h w1 *> updateU64LE h w2 *> updateU64LE h w3
 
 snapshotDigest : Bits8 -> Bits64 -> Maybe Bits64 -> TrustScope ->
-                 List String -> SortedMap String Digest -> SortedSet String -> IO Digest
-snapshotDigest tag projId mRev scope roots ovHashes delSet = snd <$> withTtcInput (\_, h => do
+                 List String -> SortedMap String (String, SourceBuf, Digest) -> SortedSet String -> IO Digest
+snapshotDigest tag projId mRev scope roots overlays delSet = snd <$> withTtcInput (\_, h => do
   updateU8 h tag
   updateU64LE h projId
   whenJust mRev (updateU64LE h)
@@ -482,10 +481,10 @@ snapshotDigest tag projId mRev scope roots ovHashes delSet = snd <$> withTtcInpu
   updateU8 h (if scope.scopeShowShadowing then 1 else 0)
   maybe (updateU8 h 0) (\nk => updateU8 h 1 *> hashStr h nk) scope.scopeNativeSourceKey
   when (not (null roots)) (hashList h (hashStr h) roots)
-  hashList h (\(m, d) => hashStr h m *> hashDig h d) (SortedMap.toList ovHashes)
+  hashList h (\(m, _, _, d) => hashStr h m *> hashDig h d) (SortedMap.toList overlays)
   hashList h (hashStr h) (SortedSet.toList delSet))
 
-viewIdentity : ProjectState -> Bits64 -> SortedMap String Digest -> SortedSet String -> IO (String, CacheKey)
+viewIdentity : ProjectState -> Bits64 -> SortedMap String (String, SourceBuf, Digest) -> SortedSet String -> IO (String, CacheKey)
 viewIdentity proj rev ovs dels = do
   snap <- toHex <$> snapshotDigest 0x50 proj.projectId (Just rev) proj.trustScope [] ovs dels
   let roots = map fst proj.rootModules
@@ -496,9 +495,6 @@ snapshotWithInstalled : String -> Either Bits64 InstalledDeps -> IO String
 snapshotWithInstalled base obs = toHex . snd <$> withTtcInput (\_, h => case obs of
   Left serial => updateU8 h 0x55 *> hashStr h base *> updateU64LE h serial
   Right ds => updateU8 h 0x54 *> hashStr h base *> hashList h (\(m, d) => hashStr h m *> hashDig h d) ds)
-
-hashOverlayBuf : SourceBuf -> IO Digest
-hashOverlayBuf sb = snd <$> withTtcInput (\_, h => updateU8 h 0x51 *> hashBuf h (sourceBuffer sb) (sourceLen sb))
 
 ------------------------------------------------------------------------------
 -- Service Creation & Bounded LRU Eviction (Eviction Changes Only Latency)
@@ -620,7 +616,7 @@ withProjectCtxt proj k = do
     setPrefix pdir
     pkgGlobalDirectory >>= addPackageSearchPath
     for_ ["prelude", "base"] $ \pn =>
-      whenJust (head' !(findPkgDirs pn anyBounds)) (\(dir, ver) => addPackageDir (MkPackageDir pn ver dir))
+      whenJust (head' !(findPkgDirs pn anyBounds)) addPackageDir
   traverse_ addPackageDir proj.pkgDirs
   updateSession ({ noprelude := scope.scopeNoPrelude, totalReq := scope.scopeTotalReq
                  , warningsAsErrors := scope.scopeWarningsAsErr, showShadowingWarning := scope.scopeShowShadowing })
@@ -669,7 +665,7 @@ viewOpen (MkResidentService ref) pid ownerTok = liftIO $ do
       let vid = st.nextId
           ep  = st.tick + 1
       (snap, wk) <- viewIdentity proj 0 SortedMap.empty SortedSet.empty
-      let vw = MkViewState vid pid ownerTok ep 0 Nothing Nothing snap snap wk SortedMap.empty SortedMap.empty
+      let vw = MkViewState vid pid ownerTok ep 0 Nothing Nothing snap snap wk SortedMap.empty
                            SortedSet.empty SortedMap.empty SortedSet.empty SortedMap.empty []
       writeIORef ref ({ nextId := vid + 1, tick := ep, views $= SortedMap.insert vid vw, fairOrder $= (++ [vid]) } st)
       pure (Right (viewEnv vw CovComplete ActViewOpen vid))
@@ -683,21 +679,23 @@ applyBatch svc vid ownerTok edits = withViewProj svc vid $ \ref, st, vw, proj =>
   if vw.ownerToken /= ownerTok then pure (Left (ErrNotViewOwner vid ownerTok)) else do
     vwEd <- foldlM applyEdit vw edits
     let rev' = vw.revision + 1
-    (snap', wk') <- viewIdentity proj rev' vwEd.overlayTextHash vwEd.deleted
+    (snap', wk') <- viewIdentity proj rev' vwEd.overlays vwEd.deleted
     let vw' = { revision := rev', baseInstalled := Nothing, baseSnapshot := snap', snapshotId := snap', workKey := wk', cancelledWaiters := [] } vwEd
         entry = MkReplayEntry vw.projectId vid ownerTok rev' edits
     writeIORef ref ({ views $= SortedMap.insert vid vw', replayLog $= (++ [entry]) } (detachViewWaiters vid st))
     pure (Right (viewEnv vw' CovComplete ActApplyBatch rev'))
   where
+    -- An edited module's imports are not known again before its next check.
+    unread : String -> SortedMap String ResidentDepFact -> SortedMap String ResidentDepFact
+    unread ident = SortedMap.insert ident (ResGraphIncomplete [] "edited and not checked")
+
     applyEdit : ViewState -> FileEdit -> IO ViewState
     applyEdit v (EditPut ident path txt) = do
       sb <- sourceFromString txt
-      dig <- hashOverlayBuf sb
-      pure ({ overlays $= SortedMap.insert ident (path, sb), overlayTextHash $= SortedMap.insert ident dig
-            , deleted $= SortedSet.delete ident } v)
+      dig <- snd <$> withTtcInput (\_, h => updateU8 h 0x51 *> hashStr h path *> hashBuf h (sourceBuffer sb) (sourceLen sb))
+      pure ({ overlays $= SortedMap.insert ident (path, sb, dig), deleted $= SortedSet.delete ident, depFacts $= unread ident } v)
     applyEdit v (EditDelete ident) =
-      pure ({ overlays $= SortedMap.delete ident, overlayTextHash $= SortedMap.delete ident
-            , deleted $= SortedSet.insert ident } v)
+      pure ({ overlays $= SortedMap.delete ident, deleted $= SortedSet.insert ident, depFacts $= unread ident } v)
 
 ||| 4. `affected-modules`: Compute conservative reverse-transitive affected modules.
 export
@@ -830,7 +828,7 @@ snapshotCheck svc vid mWid = withViewProjCore svc vid $ \ref, st, vw, proj => do
                         (\err => coreLift (ignore (completeWaiter ref vw auth)) *> throw err)
       case vw.delivered of
         Just (_, _, _, Just ds) => if !(verifyInstalled proj ds) then check () else do
-          coreLift (putView ref (detachViewWaiters vid st) ({ cancelledWaiters := [] } vw))
+          coreLift (putView ref (detachViewWaiters vid st) ({ cancelledWaiters := [], delivered $= map (\(r, s, c, _) => (r, s, c, Nothing)) } vw))
           maybe (check ()) (\w => pure (Left (ErrInvalidWaiter w "installed inputs changed"))) mWid
         _ => check ()
   where
@@ -858,7 +856,7 @@ snapshotCheck svc vid mWid = withViewProjCore svc vid $ \ref, st, vw, proj => do
                  (SortedMap.lookup k st.cache))
             (\modId, img => coreLift (readIORef ref >>= writeIORef ref . cacheInsert (MkCacheKey scope (show modId) img.buildKey) img))
       withProjectCtxt proj $ do
-        ovList <- traverse (\(nm, val) => (,val) <$> internModName nm) (SortedMap.toList vw0.overlays)
+        ovList <- traverse (\(nm, path, sb, _) => (,(path, sb)) <$> internModName nm) (SortedMap.toList vw0.overlays)
         delList <- traverse internModName (SortedSet.toList vw0.deleted)
         rootMods <- traverse (\(nm, mf) => (,mf) <$> internModName nm) proj.rootModules
         let snap = MkSourceSnapshot (SortedMap.fromList ovList) (SortedSet.fromList delList) scope.scopeNativeSourceKey
@@ -866,7 +864,7 @@ snapshotCheck svc vid mWid = withViewProjCore svc vid $ \ref, st, vw, proj => do
                      (\err => Left . mkDiag proj.workDir DiagError (fromMaybe EmptyFC (getErrorLoc err)) <$> Idris.Error.errorText err)
         ((cov, deps, diagSet), stats, mInst) <- case res of
           Right checked => do
-            warnDiags <- traverse (\w => mkDiag proj.workDir DiagWarning (warningLoc w) . render <$> displayWarning w) checked.warnings
+            warnDiags <- traverse (\w => mkDiag proj.workDir DiagWarning (warningLoc w) . show <$> displayWarning w) checked.warnings
             let strDeps = SortedMap.fromList (map (\(m, df) => (show m, toResDepFact df)) (SortedMap.toList checked.depFacts))
                 locals = SortedSet.fromList (map fst (SortedMap.toList checked.buildKeys))
                 instNames = SortedSet.toList (SortedSet.fromList (mapMaybe (\d => if SortedSet.contains d locals then Nothing else Just (show d))

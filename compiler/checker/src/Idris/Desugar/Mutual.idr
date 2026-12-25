@@ -56,11 +56,6 @@ mutual
   getDecl AsDef (MkFCVal _ $ PDirective _) = Nothing
   getDecl AsDef d = Just d
 
-  getDecl p (MkFCVal fc $ PParameters ps pds)
-      = Just (MkFCVal fc $ PParameters ps (getDecls p pds))
-  getDecl p (MkFCVal fc $ PUsing ps pds)
-      = Just (MkFCVal fc $ PUsing ps (getDecls p pds))
-
   getDecl Single d = Just d
 
   getDecls : Pass -> List PDecl -> List PDecl

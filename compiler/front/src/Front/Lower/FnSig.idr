@@ -92,9 +92,6 @@ bindPmArgs fc args ps us =
       Nothing  => failE (refuse RefType fc "pattern arguments do not match the specialized signature"
                            "check the function's declared arity")
 
-makesNatural : Name -> Bool
-makesNatural fn = case knownRoot (dropAllNS fn) of Just KintegerToNat => True; Just Kprim__integerToNat => True; _ => False
-
 ctorShellFull : {auto c : Ref Ctxt Defs} -> FC -> Term vars -> Core (Maybe ClosedTerm)
 ctorShellFull fc tm =
   case unwindApp tm of
@@ -104,7 +101,7 @@ ctorShellFull fc tm =
       pure (Just (foldl (\acc, a => App fc acc a) (Ref rfc (DataCon tag ar) fullC) shArgs))
     (PrimVal pfc c, []) => pure (Just (PrimVal pfc c))
     (Ref rfc Func fn, [PrimVal nfc (BI n)]) =>
-      (\fullF => toMaybe (n >= 0 && makesNatural fullF) (App fc (Ref rfc Func fullF) (PrimVal nfc (BI n)))) <$> toFullNames fn
+      (\fullF => let literal : ClosedTerm = App fc (Ref rfc Func fullF) (PrimVal nfc (BI n)) in literal <$ evalClosedNat literal) <$> toFullNames fn
     _ => pure Nothing
 
 trimShell : FC -> Nat -> ClosedTerm -> ClosedTerm
@@ -114,27 +111,26 @@ trimShell fc (S d) tm =
     (h@(Ref _ (DataCon _ _) _), args) =>
       foldl (\acc, a => App fc acc a) h (map (trimShell fc d) args)
     (PrimVal pfc c, []) => PrimVal pfc c
-    (h@(Ref _ Func fn), [p@(PrimVal _ (BI n))]) =>
-      if n >= 0 && makesNatural fn then App fc h p else Erased fc Placeholder
+    (h@(Ref _ Func _), [p@(PrimVal _ (BI _))]) =>
+      if isJust (evalClosedNat (App fc h p)) then App fc h p else Erased fc Placeholder
     _ => Erased fc Placeholder
 
-normCodSpine : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
-normCodSpine raw = do
-  t <- normaliseHead raw
-  case t of
-    Bind bfc x (Pi pfc rig info dom) sc => do
-      dom' <- normaliseHead dom
-      sc'  <- normCodSpine (subst (Erased bfc Placeholder) sc)
-      pure (Bind bfc x (Pi pfc rig info dom') (weaken sc'))
-    _ => pure t
+-- What a type is told apart by, the head of each binder's domain opened.
+spineKey : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core (List KeyNode)
+spineKey raw = case !(normaliseHead raw) of
+  Bind bfc x (Pi pfc rig info dom) sc => do
+    dom' <- normaliseHead dom
+    (termKey (Bind bfc x (Pi pfc rig info dom') (Erased bfc Placeholder)) ++) <$> spineKey (subst (Erased bfc Placeholder) sc)
+  t => pure (termKey t)
 
-ctorShellForCod : {auto c : Ref Ctxt Defs} -> FC -> Term vars -> Term [x] -> Core (Maybe (List KeyNode, ClosedTerm))
+-- The shell, with the keys of the whole value and of the codomain at either.
+ctorShellForCod : {auto c : Ref Ctxt Defs} -> FC -> Term vars -> Term [x] -> Core (Maybe (List KeyNode, List KeyNode, ClosedTerm))
 ctorShellForCod fc tm cod = do
   Just fullSh <- ctorShellFull fc tm | Nothing => pure Nothing
   let fullKey = termKey fullSh
-  targetKey <- termKey <$> normCodSpine (subst fullSh cod)
+  targetKey <- spineKey (subst fullSh cod)
   sh <- go 1 fullSh fullKey targetKey
-  pure (Just (fullKey, sh))
+  pure (Just (fullKey, targetKey, sh))
   where
     go : Nat -> ClosedTerm -> List KeyNode -> List KeyNode -> Core ClosedTerm
     go d fullSh fullKey targetKey =
@@ -142,20 +138,25 @@ ctorShellForCod fc tm cod = do
       if termKey cand == fullKey
         then pure fullSh
         else do
-          candKey <- termKey <$> normCodSpine (subst cand cod)
+          candKey <- spineKey (subst cand cod)
           if candKey == targetKey then pure cand else go (S d) fullSh fullKey targetKey
+
+-- What types read an argument as, unless it is made already.
+indexOf : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> LocalEnv vars -> (Term vars, Maybe ClosedTerm) -> Core ClosedTerm
+indexOf lenv (a, made) = maybe (maskIndicesClosed False (substStaticEnv lenv a)) pure made
 
 ||| Check whether bound variable 0 in `cod` is representation-relevant after
 ||| substituting any immediately following erased static-domain call arguments.
-checkRelWithLater : FC -> Term [x] -> List (Term vars) -> LocalEnv vars -> LowerM Bool
+||| Those arguments come back with the indices this made.
+checkRelWithLater : FC -> Term [x] -> List (Term vars, Maybe ClosedTerm) -> LocalEnv vars -> LowerM (Bool, List (Term vars, Maybe ClosedTerm))
 checkRelWithLater fc cod@(Bind _ _ (Pi _ rig _ dom) sc) (a :: as) lenv =
-  if not (isErased rig) then ok !(isRelevantInType 0 cod) else case shrink sc (Drop Refl) of
+  if not (isErased rig) then ok (!(isRelevantInType 0 cod), a :: as) else case shrink sc (Drop Refl) of
     -- Nothing reads this argument, so the type of what may be a large proof is not looked at.
-    Just rest => checkRelWithLater fc rest as lenv
+    Just rest => map (map (mapSnd (a ::))) (checkRelWithLater fc rest as lenv)
     Nothing => bindL (isStaticDomain (subst (Erased fc Placeholder) dom)) $ \sd => do
-      let sArg = if sd then substStaticEnv lenv a else Erased fc Placeholder
-      checkRelWithLater fc (subst (weaken sArg) sc) as lenv
-checkRelWithLater _ cod _ _ = ok !(isRelevantInType 0 cod)
+      (sArg, a) <- if sd then (\i => (i, fst a, Just i)) <$> indexOf lenv a else pure (Erased fc Placeholder, a)
+      map (map (mapSnd (a ::))) (checkRelWithLater fc (subst (weaken sArg) sc) as lenv)
+checkRelWithLater _ cod as _ = ok (!(isRelevantInType 0 cod), as)
 
 templateKind : ClosedTerm -> LowerM (Maybe TemplateKind)
 templateKind = terminal False
@@ -174,13 +175,8 @@ templateKind = terminal False
                 bindL (terminal True arg) $ \case
                   Just StrictData => ok (Just StrictData)
                   _ => ok Nothing
-        TType {} => ok (Just TypeOnly)
         Erased {} => ok (if underPi then Nothing else Just TypeOnly)
-        _ => do
-          td <- isTypeData dom
-          if td
-            then ok (Just TypeOnly)
-            else bindL (isStaticDomain dom) $ \stat => ok (if stat then Just StrictData else Nothing)
+        _ => domainKind dom
 
 export
 classifyPiSlot : RigCount -> ClosedTerm -> Term [x] -> LowerM BinderSlot
@@ -365,10 +361,9 @@ prepareStaticGo depth outerEnv (Bind fc x b sc) = case letValue b of
   Just (r, v, putBack) => do
     v'   <- prepareStaticGo depth outerEnv v
     body <- prepareStaticGo (S depth) outerEnv sc
+    spare <- if isErased r then pure True else if isLinear r then pure False else inertField depth outerEnv v'
     let keep = Bind fc x (putBack v') body
-    Just body' <- pure (shrink body (Drop Refl)) | Nothing => pure keep
-    if isErased r then pure body' else if isLinear r then pure keep else
-      (\inert => if inert then body' else keep) <$> inertField depth outerEnv v'
+    pure (if spare then fromMaybe keep (shrink body (Drop Refl)) else keep)
 prepareStaticGo depth outerEnv (App fc f a) =
   [| App (pure fc) (prepareStaticGo depth outerEnv f) (prepareStaticGo depth outerEnv a) |]
 prepareStaticGo depth outerEnv (TDelay fc r t a) = TDelay fc r t <$> prepareStaticGo depth outerEnv a
@@ -841,11 +836,11 @@ supplyView tm = do
       if supplied < length ps then pure (Just (application def head args))
       else do
         -- For a fully supplied producer only its strict arguments may
-        -- require work. Prepay beyond the result boundary only
-        -- when all the intervening applications already form values.
+        -- require work. Prepay beyond the result boundary only when all
+        -- the applications form data, for then each one before the last
+        -- forms a value.
         False <- pure (case def.belongsTo of BlockOf _ => True; _ => False) | True => pure Nothing
         let (before, extra) = splitAt (length ps) args
-        True <- canApplyBefore def before extra | False => pure Nothing
         ReadyData <- formation [] def before (length extra) | _ => pure Nothing
         pure (Just (application def head args))
     _ => pure Nothing
@@ -914,7 +909,7 @@ prepareInputs _ _ tm = ok (Ready tm)
 -- A computed type has no such representation. Demand the whole actual,
 -- even if no use of its result survives.
 data TemplateRoute : TemplateKind -> Bool -> Type where
-  Demand : TemplateRoute k ready
+  Demand : TemplateRoute TypeOnly ready
   TrySelector : TemplateRoute StrictData ready
   Residual : (0 allowed : Either (ready = True) (k = StrictData)) ->
              ClosedTerm -> List (RtArg, Ty) -> TemplateRoute k ready
@@ -1021,11 +1016,9 @@ bindStaticArg cb fc env rig dom arg b =
     Just kind => bindL (templateInputs fc env rig kind arg) $ \case
       Checked _ Demand => ok Nothing
       Checked _ TrySelector => ok Nothing
-      Checked _ (Residual _ tm []) => do
-        closed <- closedActual pure dom tm
-        case kind of
-          TypeOnly => ok (Just (VStatic closed, b))
-          StrictData => ok (Just (VStaticCap closed [], b))
+      Checked _ (Residual _ tm []) => case kind of
+        TypeOnly => closedActual pure dom tm >>= \closed => ok (Just (VStatic closed, b))
+        StrictData => toFullNames tm >>= \closed => ok (Just (VStaticCap closed [], b))
       Checked _ (Residual _ tm caps) =>
         bindL (lowerRtArgList cb fc (map fst caps) (map snd caps) b) $ \(ids, next) => ok (Just (VStaticCap tm (zip ids (map snd caps)), next))
 
@@ -1116,16 +1109,15 @@ omitSlots (x :: xs) (b :: bs) =
 -- A generated case block takes the lexical environment before a possible
 -- final scrutinee. Project only a captured environment of ready SSA values.
 -- The final slot and every executable argument are retained.
-unusedCapture : Maybe GlobalDef -> Nat -> Term [x] -> Core Bool
-unusedCapture (Just def) remaining@(S (S _)) cod = do
+unusedCapture : Maybe GlobalDef -> Nat -> Core Bool
+unusedCapture (Just def) remaining@(S (S _)) = do
   BlockOf _ <- pure def.belongsTo | _ => pure False
   True <- pure (caseFn def.fullname) | False => pure False
   PMDef _ args source <- pure def.definition | _ => pure False
   let (kept ** th) = omitSlots args (replicate (minus (length args) remaining) False ++ [True])
   Just _ <- pure (smallerType th def.type) | _ => pure False
-  Just _ <- pure (smallerTree th !(treeOf source)) | _ => pure False
-  pure (isJust (shrink cod (Drop Refl)))
-unusedCapture _ _ _ = pure False
+  isJust . smallerTree th <$> treeOf source
+unusedCapture _ _ = pure False
 
 export
 projectBody : FC -> (args : Scope) -> ClosedTerm -> Body args -> List ParamClass ->
@@ -1172,9 +1164,9 @@ selectsField _ _ _ = pure False
 -- match followed by invoking the sole stored field on y. Carry a redex,
 -- never a static result. No other user may see it as an inert value.
 immediateSelector : {auto c : Ref Ctxt Defs} -> FC -> Maybe GlobalDef -> Nat ->
-                    LocalEnv vs -> RigCount -> Term [nm] -> Term vs -> List (Term vs) ->
+                    LocalEnv vs -> RigCount -> Term [nm] -> Term vs -> List (Term vs, Maybe ClosedTerm) ->
                     Core (Maybe (ParamStep, List RtArg))
-immediateSelector fc (Just def) 1 env rig cod tm@(App _ (Local _ _ i p) x) [y] = do
+immediateSelector fc (Just def) 1 env rig cod tm@(App _ (Local _ _ i p) x) [(y, _)] = do
   VStaticCap fn captures <- pure (lookupLocal i env p) | _ => pure Nothing
   True <- pure (not (isLinear rig) && bound x && bound y && applied (length captures) fn &&
                 isJust (shrink cod (Drop Refl)) && not (opaqueProducer [] def.fullname)) | False => pure Nothing
@@ -1211,46 +1203,43 @@ unopened : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core Opening
 unopened ty = (`MkOpening` Nothing) . begin <$> toFullNames ty
 
 export
-classifyArgs : Maybe GlobalDef -> FC -> Nat -> Opening -> List (Term vars) -> LocalEnv vars -> LowerM (Opening, Params, List RtArg)
-classifyArgs target fc (S k) opening (arg :: restArgs) lenv = bindL (nextBinder opening) $ \case
+classifyArgs : Maybe GlobalDef -> FC -> Nat -> Opening -> List (Term vars, Maybe ClosedTerm) -> LocalEnv vars -> LowerM (Opening, Params, List RtArg)
+classifyArgs target fc (S k) opening (actual@(arg, _) :: restArgs) lenv = bindL (nextBinder opening) $ \case
     Just (binder@(x ** (rig, dom, cod, pass)), slot, latest) =>
       let ph = Erased fc Placeholder; dom = force dom; cod = force cod
-          more : ParamStep -> List RtArg -> ClosedTerm -> Core (Either FrontErr (Opening, Params, List RtArg))
-          more step args v = do
+          pastTo : List (Term vars, Maybe ClosedTerm) -> ParamStep -> List RtArg -> ClosedTerm -> Core (Either FrontErr (Opening, Params, List RtArg))
+          pastTo later step args v = do
             let known = latest >>= \(at, rest) => toMaybe (not (needsNext opening.past) || same at v) rest
             rest <- maybe ((`MkOpening` Nothing) <$> pass v) pure known
             map (map (\(rest, params, others) => ({ next := Just (binder, slot, Just (v, rest)) } opening, before (x, step) params, args ++ others)))
-              (classifyArgs target fc k rest restArgs lenv)
+              (classifyArgs target fc k rest later lenv)
+          more = pastTo restArgs
       in case slot of
            SlotErased => do
              isArrShape <- if mentionsArrayCore cod then isShapeDomain dom else pure False
-             bindL (if isArrShape then ok True else checkRelWithLater fc cod restArgs lenv) $ \rel =>
+             bindL (if isArrShape then ok (True, restArgs) else checkRelWithLater fc cod restArgs lenv) $ \(rel, later) =>
                if rel
                  then do
-                   normArg0 <- normaliseTypeTerm (substStaticEnv lenv arg)
-                   normArg <- if isArrShape
-                                then pure (shapeSkeleton normArg0)
-                                else maskIndicesClosed False normArg0
-                   more (Const normArg) [] normArg
-                 else more Erase [] ph
+                   index <- if isArrShape then shapeSkeleton <$> normaliseTypeTerm (substStaticEnv lenv arg) else indexOf lenv actual
+                   pastTo later (Const index) [] index
+                 else pastTo later Erase [] ph
            SlotTemplate kind => do
-             let step = case (kind, shrink cod (Drop Refl)) of (TypeOnly, Nothing) => Unfixed dom; _ => Pass True rig dom
-                 demand = more step [RtExpr lenv arg] ph
              Right (Checked _ (Residual _ capTm0 caps)) <- templateInputs fc lenv rig kind arg
                | Left err => failE err
-               | Right (Checked _ Demand) => demand
+               | Right (Checked _ Demand) => more (if isJust (shrink cod (Drop Refl)) then Pass True rig dom else Unfixed dom) [RtExpr lenv arg] ph
                | Right (Checked _ TrySelector) => do
                    Just (step, caps) <- immediateSelector fc target k lenv rig cod arg restArgs
-                     | Nothing => demand
+                     | Nothing => more (Pass True rig dom) [RtExpr lenv arg] ph
                    more step caps ph
              if isNil caps
                then do
                  -- Canonicalize and mask static arguments once here. The callee
                  -- reads this term from the step.
-                 v <- closedActual constantIndices dom capTm0
-                 more (case kind of TypeOnly => Const v; StrictData => Inert v) [] v
+                 case kind of
+                   TypeOnly => closedActual constantIndices dom capTm0 >>= \v => more (Const v) [] v
+                   StrictData => toFullNames capTm0 >>= \v => more (Inert v) [] v
                else do
-                 False <- (if all (alreadyBound . fst) caps then unusedCapture target (S k) cod else pure False) | True => more Absent [] ph
+                 False <- (if all (alreadyBound . fst) caps then unusedCapture target (S k) else pure False) | True => more Absent [] ph
                  capTm <- toFullNames capTm0
                  let tys = map snd caps
                  more (Capture capTm tys) (map fst caps) (residualData capTm tys)
@@ -1259,12 +1248,9 @@ classifyArgs target fc (S k) opening (arg :: restArgs) lenv = bindL (nextBinder 
              hasRt <- hasRuntimeArg lenv prepArg
              value <- if hasRt
                      then case !(ctorShellForCod fc arg cod) of
-                            Just (_, sh) => pure (Right (Just sh))
+                            Just (_, _, sh) => pure (Right (Just sh))
                             Nothing => case !(ctorShellForCod fc (substStaticEnv lenv prepArg) cod) of
-                              Just (_, sh) => do
-                                phKey <- termKey <$> normCodSpine (subst ph cod)
-                                shKey <- termKey <$> normCodSpine (subst sh cod)
-                                pure (Right (if shKey /= phKey then Just sh else Nothing))
+                              Just (_, shKey, sh) => (\phKey => Right (toMaybe (shKey /= phKey) sh)) <$> spineKey (subst ph cod)
                               Nothing => pure (Right Nothing)
                    else do
                      -- A normalized index describes the signature. It can
@@ -1273,7 +1259,7 @@ classifyArgs target fc (S k) opening (arg :: restArgs) lenv = bindL (nextBinder 
                      let source = substStaticEnv lenv prepArg
                      value <- maskIndicesClosed False source
                      let exact = Right (Just value)
-                     Just (fullKey, sh) <- ctorShellForCod fc value cod | Nothing => pure exact
+                     Just (fullKey, _, sh) <- ctorShellForCod fc value cod | Nothing => pure exact
                      True <- pure (termKey value == fullKey) | False => pure exact
                      True <- pure (termKey sh == fullKey) | False => pure (Right (Just sh))
                      pure $ if !(constructorTree source) then Left value else exact
@@ -1287,5 +1273,5 @@ public export
 partitionCallArgs : {default Nothing target : Maybe GlobalDef} -> FC -> Nat -> GlobalDef -> List (Term vars) -> LocalEnv vars -> LowerM (Params, List RtArg)
 partitionCallArgs {target} fc k def args lenv = do
   opening <- maybe (unopened def.type) pure (NameMap.lookup def.fullname (!(get LSt)).openings)
-  bindL (classifyArgs target fc k opening args lenv) $ \(opening, result) =>
+  bindL (classifyArgs target fc k opening (map (, Nothing) args) lenv) $ \(opening, result) =>
     Right result <$ update LSt { openings $= NameMap.insert def.fullname opening }

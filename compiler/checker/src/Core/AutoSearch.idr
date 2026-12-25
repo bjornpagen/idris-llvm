@@ -183,20 +183,17 @@ mutual
   -- way the earlier shape's nodes go one to one into the later's, so one of
   -- more nodes is refused before either is walked.
   embeds : Shape -> Shape -> Bool
-  embeds s t@(Shaped n _ ts) = nodes s <= n && (couples s t || embedsChild s ts)
+  embeds s@(Shaped m l ss) (Shaped n l' ts)
+      = m <= n && (if labelBelow l l' then embedsUnder s ss ts else any (embeds s) ts)
 
-  embedsChild : Shape -> List Shape -> Bool
-  embedsChild s [] = False
-  embedsChild s (t :: ts) = embeds s t || embedsChild s ts
-
-  couples : Shape -> Shape -> Bool
-  couples (Shaped _ l ss) (Shaped _ l' ts) = labelBelow l l' && embedsAll ss ts
-
-  embedsAll : List Shape -> List Shape -> Bool
-  embedsAll [] _ = True
-  embedsAll (_ :: _) [] = False
-  embedsAll (s :: ss) (t :: ts)
-      = if embeds s t then embedsAll ss ts else embedsAll (s :: ss) ts
+  -- `embeds` where the roots agree, given the children of `s` still to match.
+  -- A child of `s` embeds wherever `s` does, so `s` is sought only where one
+  -- did: seeking it in every child again is exponential in a chain's depth.
+  embedsUnder : Shape -> List Shape -> List Shape -> Bool
+  embedsUnder s [] _ = True
+  embedsUnder s (_ :: _) [] = False
+  embedsUnder s (c :: cs) (t :: ts)
+      = if embeds c t then embedsUnder s cs ts || embeds s t else embedsUnder s (c :: cs) ts
 
 hasUnknown : Shape -> Bool
 hasUnknown (Shaped _ Unsolved _) = True
@@ -680,7 +677,7 @@ mayUnify defs goal ty
              if n == m then each (map snd args) tys else pure False
            (NTCon {}, (PrimVal {}, _)) => pure False
            (NPrimVal {}, (Ref _ (TyCon _) _, _)) => pure False
-           (NPrimVal _ c, (PrimVal _ d, _)) => pure (identicalConstants c d)
+           (NPrimVal _ c, (PrimVal _ d, _)) => pure (c == d)
            _ => pure True
   where
     fixed : Term vs -> Bool
@@ -917,26 +914,12 @@ searchType {vars} fc rigc defaults trying track def checkdets top env target
              (\failure => tryGroups track' (Just $ fromMaybe failure earliest) nty gs)
 
 -- Declared in Core.Unify as:
--- search : {vars : _} ->
---          {auto c : Ref Ctxt Defs} ->
---          {auto u : Ref UST UState} ->
---          FC -> RigCount ->
---          (defaults : Bool) ->
---          (defining : Name) -> (topTy : Term vars) -> Env Term vars ->
---          Core (Searched (Term vars))
-Core.Unify.search fc rigc defaults def top env
+-- search : FC -> RigCount -> (defaults : Bool) ->
+--          (defining : Name) -> (goal : ClosedTerm) -> Core (Searched ClosedTerm)
+Core.Unify.search fc rigc defaults def goal
     = do countWork { searches $= S }
-         logTermNF "auto" 3 "Initial target: " env top
+         logTermNF "auto" 3 "Initial target: " Env.empty goal
          log "auto" 3 $ "Running search with defaults " ++ show defaults
-         tried <- speculate [] (searchType fc rigc defaults [] (MkTrack 0 AtTop []) def
-                                           True (abstractEnvType fc env top) env
-                                           top)
-         case tried of
-              Threw err => throw err
-              Gave (Found tm) end =>
-                do adopt [] end
-                   logTermNF "auto" 3 "Result" env tm
-                   pure (Found tm)
-              -- A search that found nothing, by a repeat or a growth, takes
-              -- the unknowns and solutions its paths made with it.
-              Gave nothing _ => pure nothing
+         andThen (searchType fc rigc defaults [] (MkTrack 0 AtTop []) def True goal Env.empty goal) $ \tm =>
+           do logTermNF "auto" 3 "Result" Env.empty tm
+              pure (Found tm)

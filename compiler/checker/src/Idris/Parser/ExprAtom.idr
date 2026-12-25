@@ -139,6 +139,7 @@ dpairTypeWith parseRest start indents env rec lt st =
               in pure (DOk (stepAdd lt12 lt3) st3
                            (PDPair fc (boundToFC env.origin op) (PRef varFC x) ty rest.val))
 
+||| What follows a `**`: `x : ty ** rest`, `e ** rest`, or the last component alone.
 export
 parseNestedDpair : WithBounds t -> IndentInfo -> PRead ->
                    {0 bound, rem : Nat} -> Rec bound -> (0 lt : LT rem bound) ->
@@ -153,26 +154,22 @@ parseNestedDpair start indents env rec lt st = go (stepAcc rec.acc lt) (ignore s
         (\s0 =>
           case !(callExpr rec env ltC pdef indents s0) of
             DErr s1 sev es => pure (DErr s1 sev es)
-            DOk lt1 s1 l =>
-              case !(withBounds env s1 (expectSym SymStarStar env)) of
-                DErr s2 sev es => pure (DErr s2 sev es)
-                DOk lt2 s2 loc =>
-                  let 0 lt12 = stepAdd lt1 lt2 in
-                  case !(withBounds env s2 (\s' =>
-                           alt s' (go (recG _ (stepLt lt12)) (ignore loc) (ltLe (stepLte lt12) ltC))
-                                  (callExpr rec env (ltLe (stepLte lt12) ltC) pdef indents))) of
-                    DErr s3 sev es => pure (DErr s3 sev es)
-                    DOk lt3 s3 rest =>
-                      let fc = boundToFC env.origin (mergeBounds stB rest) in
-                      pure (DOk (stepAdd lt12 lt3) s3
-                                (PDPair fc (boundToFC env.origin loc) l (PImplicit fc) rest.val)))
-
-export
-parseDpairType : WithBounds t -> IndentInfo -> PRead ->
-                 {0 bound, rem : Nat} -> Rec bound -> (0 lt : LT rem bound) ->
-                 PState rem -> IO (PRes True rem PTerm)
-parseDpairType start indents env rec lt st =
-  dpairTypeWith (\locB, _, ltR, s' => parseNestedDpair locB indents env rec ltR s') start indents env rec lt st
+            DOk lt1 s1 l => do
+              t <- tapeTagIO env.tape (dsPos s1)
+              -- Before an arrow stands the domain of a type, which `dpairTypeWith` reads as one.
+              if t == TOK_SYM_ARROW || t == TOK_SYM_FAT_ARROW then failExp (ExpSym SymParenClose) env s1
+                else if t /= TOK_SYM_STAR_STAR then pure (DOk lt1 s1 l)
+                else
+                  case !(stepTokenWithBounds env s1) of
+                    DErr s2 sev es => pure (DErr s2 sev es)
+                    DOk lt2 s2 loc =>
+                      let 0 lt12 = stepAdd lt1 lt2 in
+                      case !(withBounds env s2 (go (recG _ (stepLt lt12)) (ignore loc) (ltLe (stepLte lt12) ltC))) of
+                        DErr s3 sev es => pure (DErr s3 sev es)
+                        DOk lt3 s3 rest =>
+                          let fc = boundToFC env.origin (mergeBounds stB rest) in
+                          pure (DOk (stepAdd lt12 lt3) s3
+                                    (PDPair fc (boundToFC env.origin loc) l (PImplicit fc) rest.val)))
 
 export
 parseNonEmptyTuple : WithBounds t -> IndentInfo -> PTerm -> PRead ->
@@ -288,7 +285,7 @@ parseBracketedExpr s indents env rec lt st = do
         alt st
           -- Dependent pair with type annotation `(x : ty ** rest)`
           (\s2 =>
-            case !(parseDpairType s indents env rec lt s2) of
+            case !(dpairTypeWith (\locB, _, ltR, s' => parseNestedDpair locB indents env rec ltR s') s indents env rec lt s2) of
               DErr s3 sev es => pure (DErr s3 sev es)
               DOk lt1 s3 dp =>
                 case !(expectSym SymParenClose env s3) of
@@ -313,8 +310,7 @@ parseBracketedExpr s indents env rec lt st = do
               DOk lt2 s5 loc =>
                 let 0 lt12 = stepAdd lt1 lt2 in
                 case !(withBounds env' s5 (\s6 =>
-                         case !(alt s6 (parseNestedDpair loc ind env' rec' (transitive (stepLt lt12) (lteSuccLeft lt')))
-                                       (callExpr rec' env' (transitive (stepLt lt12) (lteSuccLeft lt')) pdef ind)) of
+                         case !(parseNestedDpair loc ind env' rec' (transitive (stepLt lt12) (lteSuccLeft lt')) s6) of
                            DErr s7 sev es => pure (DErr s7 sev es)
                            DOk lt3 s7 r =>
                              case !(expectSym SymParenClose env' s7) of
@@ -598,6 +594,22 @@ parsePatAlt indents env rec lt st =
         DErr st2 sev es => pure (DErr st2 sev es)
 
 
+||| `(: ty)?`, the type a binder may give, with no `=` of its own.
+parseOptType : IndentInfo -> PRead ->
+               {0 bound, rem : Nat} -> Rec bound -> (0 lt : LT rem bound) -> PState rem ->
+               IO (PRes False rem (Maybe PTerm))
+parseOptType indents env rec lt st = do
+  t <- tapeTagIO env.tape (dsPos st)
+  if t /= TOK_SYM_COLON then pure (DOk StepSame st Nothing)
+    else
+      case !(stepToken env st) of
+        DErr st1 sev es => pure (DErr st1 sev es)
+        DOk lt1 st1 _ =>
+          case !(callType rec env (transitive (stepLt lt1) (lteSuccLeft lt)) (pnoeq pdef) indents st1) of
+            DOk lt2 st2 ty => pure (DOk (stepWeaken (stepAdd lt1 lt2)) st2 (Just ty))
+            DErr st2 sev es => pure (DErr st2 sev es)
+
+
 export
 parseLetBlock : IndentInfo -> PRead ->
                 {0 bound, rem : Nat} -> Rec bound -> (0 lt : LT rem bound) -> PState rem ->
@@ -605,20 +617,6 @@ parseLetBlock : IndentInfo -> PRead ->
 parseLetBlock indents env rec lt st =
   withBounds env st (\s => altEither s parseLetBinder parseLetDecl)
   where
-    parseLetTy : {0 r : Nat} -> WithBounds (RigCount, PTerm) -> {0 b : Nat} -> Rec b -> (0 _ : LTE r b) ->
-                 PState r -> IO (PRes False r PTerm)
-    parseLetTy sb rec1 le1 s = do
-      t2 <- tapeTagIO env.tape (dsPos s)
-      if t2 == TOK_SYM_COLON then
-        case !(stepToken env s) of
-          DErr s3 sev es => pure (DErr s3 sev es)
-          DOk ltC s3 _ =>
-            case !(callType rec1 env (transitive (stepLt ltC) le1) (pnoeq pdef) indents s3) of
-              DOk ltT s4 ty => pure (DOk (stepWeaken (stepAdd ltC ltT)) s4 ty)
-              DErr s4 sev es => pure (DErr s4 sev es)
-        else
-          pure (DOk StepSame s (PImplicit (virtualiseFC $ boundToFC env.origin sb)))
-
     parseLetBinder : PState rem -> IO (PRes True rem LetBinder)
     parseLetBinder s =
       case !(withBounds env s (\s0 =>
@@ -631,9 +629,9 @@ parseLetBlock indents env rec lt st =
         DErr s1 sev es => pure (DErr s1 sev es)
         DOk lt1 s1 sb =>
           let (rig, pat) = sb.val in
-          case !(parseLetTy sb rec (lteSuccLeft (transitive (stepLt lt1) (lteSuccLeft lt))) s1) of
+          case !(parseOptType indents env rec (transitive (stepLt lt1) (lteSuccLeft lt)) s1) of
             DErr s3 sev es => pure (DErr s3 sev es)
-            DOk le2 s3 ty =>
+            DOk le2 s3 mty =>
               let 0 lt12 = stepAdd lt1 le2 in
               case !(alt s3 (expectSym SymEquals env) (expectSym SymAssign env)) of
                 DErr s4 sev es => pure (DErr s4 sev es)
@@ -645,6 +643,7 @@ parseLetBlock indents env rec lt st =
                       let 0 lt1234 = stepAdd lt123 lt4 in
                       case !(parseBlock env rec.acc (transitive (stepLte lt1234) (lteSuccLeft lt)) s5 (\ind, leStep, s' => parsePatAlt ind env rec (ltLe leStep (transitive (stepLt lt1234) (lteSuccLeft lt))) s')) of
                         DOk le5 s6 alts =>
+                          let ty = fromMaybe (PImplicit (virtualiseFC $ boundToFC env.origin sb)) mty in
                           pure (DOk (stepAdd lt1234 le5) s6 (MkLetBinder rig pat ty val alts))
                         DErr s6 sev es => pure (DErr s6 sev es)
 
@@ -890,9 +889,6 @@ parseDoAct indents env rec lt st = do
           else if t == TOK_SMALL_INT || t == TOK_BIG_INT then do
             t2 <- tapeTagIO env.tape (pos + 2)
             pure (t2 == TOK_SYM_LEFT_ARROW || t2 == TOK_SYM_COLON)
-          else if t == TOK_SYM_PAREN then do
-            t3 <- tapeTagIO env.tape (pos + 3)
-            pure (t3 == TOK_SYM_LEFT_ARROW || t3 == TOK_SYM_COLON)
           else pure False
       if canBind then
         alt st
@@ -913,32 +909,18 @@ parseDoAct indents env rec lt st = do
                            DOk lt2 s2 nm =>
                              if not (isValidPatternVar nm.val) then failMsg "Not a pattern variable" env s2
                                else
-                                 let 0 lt12 = stepAdd le1 lt2 in do
-                                   tC <- tapeTagIO env.tape (dsPos s2)
-                                   if tC == TOK_SYM_COLON then
-                                     case !(stepToken env s2) of
-                                       DErr s3 sev es => pure (DErr s3 sev es)
-                                       DOk ltC s3 _ =>
-                                         let 0 lt12C = stepAdd lt12 ltC in
-                                         case !(callType rec env (transitive (stepLt lt12C) (lteSuccLeft lt)) (pnoeq pdef) indents s3) of
-                                           DErr s4 sev es => pure (DErr s4 sev es)
-                                           DOk ltT s4 ty =>
-                                             let 0 lt123 = stepAdd lt12C ltT in
-                                             case !(expectSym SymLeftArrow env s4) of
-                                               DErr s5 sev es => pure (DErr s5 sev es)
-                                               DOk lt4 s5 () =>
-                                                 let 0 lt1234 = stepAdd lt123 lt4 in
-                                                 case !(callExpr rec env (transitive (stepLt lt1234) (lteSuccLeft lt)) pdef indents s5) of
-                                                   DOk lt5 s6 val => pure (DOk (stepAdd lt1234 lt5) s6 (nm, rig, Prelude.Just ty, val))
-                                                   DErr s6 sev es => pure (DErr s6 sev es)
-                                     else
-                                       case !(expectSym SymLeftArrow env s2) of
-                                         DErr s4 sev es => pure (DErr s4 sev es)
-                                         DOk lt4 s4 () =>
-                                           let 0 lt1234 = stepAdd lt12 lt4 in
-                                           case !(callExpr rec env (transitive (stepLt lt1234) (lteSuccLeft lt)) pdef indents s4) of
-                                             DOk lt5 s5 val => pure (DOk (stepAdd lt1234 lt5) s5 (nm, rig, Prelude.Nothing, val))
-                                             DErr s5 sev es => pure (DErr s5 sev es))) of
+                                 let 0 lt12 = stepAdd le1 lt2 in
+                                 case !(parseOptType indents env rec (transitive (stepLt lt12) (lteSuccLeft lt)) s2) of
+                                   DErr s3 sev es => pure (DErr s3 sev es)
+                                   DOk leT s3 mty =>
+                                     let 0 lt123 = stepAdd lt12 leT in
+                                     case !(expectSym SymLeftArrow env s3) of
+                                       DErr s4 sev es => pure (DErr s4 sev es)
+                                       DOk lt4 s4 () =>
+                                         let 0 lt1234 = stepAdd lt123 lt4 in
+                                         case !(callExpr rec env (transitive (stepLt lt1234) (lteSuccLeft lt)) pdef indents s4) of
+                                           DOk lt5 s5 val => pure (DOk (stepAdd lt1234 lt5) s5 (nm, rig, mty, val))
+                                           DErr s5 sev es => pure (DErr s5 sev es))) of
               DErr s1 sev es => pure (DErr s1 sev es)
               DOk lt1 s1 b =>
                 case !(checkAtEnd indents env s1) of
@@ -959,21 +941,10 @@ parseDoAct indents env rec lt st = do
           atEnd <- isAtEnd ind env' p2
           if atEnd then
             pure (DOk lt1 s1 [DoExp (virtualiseFC $ boundToFC env'.origin e) e.val])
-            else do
-              t2 <- tapeTagIO env'.tape p2
-              if t2 == TOK_SYM_COLON then
-                case !(optMaybe s1 (\s' =>
-                         case !(expectSym SymColon env' s') of
-                           DErr s3 sev es => pure (DErr s3 sev es)
-                           DOk ltC s3 () =>
-                             let 0 lt1C = stepAdd lt1 ltC in
-                             case !(callType rec' env' (transitive (stepLt lt1C) (lteSuccLeft lt')) (pnoeq pdef) ind s3) of
-                               DOk ltT s4 ty => pure (DOk (stepAdd ltC ltT) s4 ty)
-                               DErr s4 sev es => pure (DErr s4 sev es))) of
-                  DErr s3 sev es => pure (DErr s3 sev es)
-                  DOk le2 s3 mty => finishPatBind lt1 le2 e mty s3
-                else
-                  finishPatBind lt1 StepSame e Nothing s1
+            else
+              case !(parseOptType ind env' rec' (transitive (stepLt lt1) (lteSuccLeft lt')) s1) of
+                DErr s3 sev es => pure (DErr s3 sev es)
+                DOk le2 s3 mty => finishPatBind lt1 le2 e mty s3
       where
         finishPatBind : {0 r1, r2 : Nat} -> (0 _ : Step True r1 rem) -> (0 _ : Step False r2 r1) ->
                         WithBounds PTerm -> Maybe PTerm -> PState r2 ->
@@ -1234,41 +1205,22 @@ parseListExpr s indents env rec lt st = do
 export
 parseSnocListExpr : WithBounds t -> IndentInfo -> PRead ->
                     {0 bound, rem : Nat} -> Rec bound -> (0 lt : LT rem bound) -> PState rem -> IO (PRes True rem PTerm)
-parseSnocListExpr s indents env rec lt st = do
-  t <- tapeTagIO env.tape (dsPos st)
-  if t == TOK_SYM_BRACKET_CLOSE then
-    case !(withBounds env st (stepToken env)) of
-      DErr st1 sev es => pure (DErr st1 sev es)
-      DOk lt1 st1 b =>
-        let fc = boundToFC env.origin (mergeBounds s b) in
-        pure (DOk lt1 st1 (PSnocList fc fc [<]))
-    else
-      case !(optMaybe st (\s0 =>
-               case !(parseMany rec.acc (lteSuccLeft lt) s0 (\leStep, s' =>
-                        case !(callExpr rec env (ltLe leStep lt) pdef indents s') of
-                          DErr s1 sev es => pure (DErr s1 sev es)
-                          DOk lt1 s1 x =>
-                            case !(withBounds env s1 (expectSym SymComma env)) of
-                              DOk lt2 s2 b => pure (DOk (stepAdd lt1 lt2) s2 (x <$ b))
-                              DErr s2 sev es => pure (DErr s2 sev es))) of
-                 DErr s1 sev es => pure (DErr s1 sev es)
-                 DOk le1 s1 hd =>
-                   case !(callExpr rec env (ltLe (stepLte le1) lt) pdef indents s1) of
-                     DOk lt2 s2 tl => pure (DOk (stepAdd le1 lt2) s2 (hd, tl))
-                     DErr s2 sev es => pure (DErr s2 sev es))) of
-        DErr st1 sev es => pure (DErr st1 sev es)
-        DOk le1 st1 mHeadTail =>
-          case !(withBounds env st1 (expectSym SymBracketClose env)) of
-            DErr st2 sev es => pure (DErr st2 sev es)
-            DOk lt2 st2 b =>
-              let xs : SnocList (WithBounds PTerm)
-                  xs = case mHeadTail of
-                         Nothing       => [<]
-                         Just (hd, tl) => ([<] <>< hd) :< (tl <$ b)
-                  fc = boundToFC env.origin (mergeBounds s b)
-                  nilFC = if null xs then fc else boundToFC env.origin s
-                  elems = map (\t => (boundToFC env.origin t, t.val)) xs
-              in pure (DOk (stepAdd le1 lt2) st2 (PSnocList fc nilFC elems))
+parseSnocListExpr s indents env rec lt st =
+  -- An element's place is the token after it: its comma, or the `]`.
+  case !(parseSepBy rec.acc (lteSuccLeft lt) st (expectSym SymComma env) (\leStep, s' =>
+           case !(callExpr rec env (ltLe leStep lt) pdef indents s') of
+             DErr s1 sev es => pure (DErr s1 sev es)
+             DOk lt1 s1 x => do
+               fc <- tokFCIO env (dsPos s1)
+               pure (DOk lt1 s1 (fc, x)))) of
+    DErr st1 sev es => pure (DErr st1 sev es)
+    DOk le1 st1 xs =>
+      case !(withBounds env st1 (expectSym SymBracketClose env)) of
+        DErr st2 sev es => pure (DErr st2 sev es)
+        DOk lt2 st2 b =>
+          let fc = boundToFC env.origin (mergeBounds s b)
+              nilFC = if null xs then fc else boundToFC env.origin s
+          in pure (DOk (stepAdd le1 lt2) st2 (PSnocList fc nilFC ([<] <>< xs)))
 
 
 export
@@ -1350,18 +1302,13 @@ parseOpBinderTypes indents boundName env rec lt st = do
             let 0 lt12 = stepAdd lt1 lt2 in do
               t3 <- tapeTagIO env.tape (dsPos st2)
               if t3 == TOK_SYM_LEFT_ARROW then
-                case !(alt0 {c1 = True} {c2 = False} st2
-                         (\s =>
-                           case !(stepToken env s) of
-                             DErr s1 sev es => pure (DErr s1 sev es)
-                             DOk lt3 s1 _ =>
-                               let 0 lt123 = stepAdd lt12 lt3 in
-                               case !(callExpr rec env (transitive (stepLt lt123) (lteSuccLeft lt)) pdef indents s1) of
-                                 DOk lt4 s2 e => pure (DOk (stepAdd lt3 lt4) s2 (BindExplicitType boundName.val ty e))
-                                 DErr s2 sev es => pure (DErr s2 sev es))
-                         (\s => pure (DOk StepSame s (BindType boundName.val ty)))) of
-                  DOk leS s v => pure (DOk (stepAdd lt12 leS) s v)
-                  DErr s sev es => pure (DErr s sev es)
+                case !(stepToken env st2) of
+                  DErr st3 sev es => pure (DErr st3 sev es)
+                  DOk lt3 st3 _ =>
+                    let 0 lt123 = stepAdd lt12 lt3 in
+                    case !(callExpr rec env (transitive (stepLt lt123) (lteSuccLeft lt)) pdef indents st3) of
+                      DOk lt4 st4 e => pure (DOk (stepAdd lt123 lt4) st4 (BindExplicitType boundName.val ty e))
+                      DErr st4 sev es => pure (DErr st4 sev es)
                 else pure (DOk lt12 st2 (BindType boundName.val ty))
     else if t == TOK_SYM_LEFT_ARROW then
       case !(stepToken env st) of

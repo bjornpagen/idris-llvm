@@ -44,7 +44,6 @@ data DotReason = NonLinearVar
                | NotConstructor
                | ErasedArg
                | UserDotted
-               | UnknownDot
                | UnderAppliedCon
 
 export
@@ -54,7 +53,6 @@ Show DotReason where
   show NotConstructor = "Not a constructor application or primitive"
   show ErasedArg = "Erased argument"
   show UserDotted = "User dotted"
-  show UnknownDot = "Unknown reason"
   show UnderAppliedCon = "Under-applied constructor"
 
 export
@@ -64,7 +62,6 @@ Pretty ann DotReason where
   pretty NotConstructor = reflow "Not a constructor application or primitive"
   pretty ErasedArg = reflow "Erased argument"
   pretty UserDotted = reflow "User dotted"
-  pretty UnknownDot = reflow "Unknown reason"
   pretty UnderAppliedCon = reflow "Under-applied constructor"
 
 ||| A pragma the checker refuses where it reads it, by what it would have
@@ -253,11 +250,6 @@ data Error : Type where
      CyclicImports : List ModuleIdent -> Error
      ForceNeeded : Error
      InternalError : String -> Error
-     ||| The program refused where this is thrown, by the compiler this
-     ||| checker runs in, which records what it refused where it keeps its
-     ||| refusals: this carries nothing, since the checker imports nothing of
-     ||| that compiler's.
-     ProgramRefused : Error
      ||| A construct the checker refuses where it reads it.
      Unsupported : FC -> CheckerRefusal -> Error
      UserError : String -> Error
@@ -291,6 +283,17 @@ getWarningLoc (IncompatibleVisibility loc _ _ _) = loc
 getWarningLoc (ShadowingLocalBindings fc _) = fc
 getWarningLoc (Deprecated fc _ fcAndName) = fromMaybe fc (fst <$> fcAndName)
 getWarningLoc (GenericWarn fc _) = fc
+
+||| What went wrong, out of what elaboration wrapped around it: where it was,
+||| and what it was unifying.
+export
+innermost : Error -> Error
+innermost (WhenUnifying _ _ _ _ _ err) = innermost err
+innermost (InType _ _ err) = innermost err
+innermost (InCon _ err) = innermost err
+innermost (InLHS _ _ err) = innermost err
+innermost (InRHS _ _ err) = innermost err
+innermost err = err
 
 export
 getErrorLoc : Error -> Maybe FC
@@ -358,7 +361,6 @@ getErrorLoc (ModuleNotFound loc _) = Just loc
 getErrorLoc (CyclicImports _) = Nothing
 getErrorLoc ForceNeeded = Nothing
 getErrorLoc (InternalError _) = Nothing
-getErrorLoc ProgramRefused = Nothing
 getErrorLoc (Unsupported loc _) = Just loc
 getErrorLoc (UserError _) = Nothing
 getErrorLoc (BadMultiline loc _) = Just loc
@@ -448,7 +450,6 @@ mutual
   killErrorLoc (CyclicImports xs) = CyclicImports xs
   killErrorLoc ForceNeeded = ForceNeeded
   killErrorLoc (InternalError x) = InternalError x
-  killErrorLoc ProgramRefused = ProgramRefused
   killErrorLoc (Unsupported fc r) = Unsupported emptyFC r
   killErrorLoc (UserError x) = UserError x
   killErrorLoc (BadMultiline fc x) = BadMultiline emptyFC x

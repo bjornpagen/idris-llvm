@@ -92,19 +92,12 @@ initCtxtS ids work s
 initCtxt : Ref Interned Idents -> Ref Tally WorkDone -> Core Context
 initCtxt ids work = initCtxtS ids work initSize
 
-addPossible : Name -> Int ->
+addPossible : PossibleName ->
               UserNameMap (List PossibleName) -> UserNameMap (List PossibleName)
-addPossible n i ps
-    = case userNameRoot n of
+addPossible p ps
+    = case userNameRoot p.spelled of
            Nothing => ps
-           Just nr => UserNameMap.insertWith (++) nr [Direct n i] ps
-
-addAlias : Name -> Name -> Int ->
-           UserNameMap (List PossibleName) -> UserNameMap (List PossibleName)
-addAlias alias full i ps
-    = case userNameRoot alias of
-           Nothing => ps
-           Just nr => UserNameMap.insertWith (++) nr [Alias alias full i] ps
+           Just nr => UserNameMap.insertWith (++) nr [p] ps
 
 ||| `slot` written at `idx`. The context numbers its entries from 0 up, so
 ||| every index it writes has a slot; an index with none is a broken
@@ -122,7 +115,7 @@ newEntry n ctxt
          -- fresh one is one past the last.
          written ctxt idx (ClaimedFor n)
          pure (idx, { nextEntry := idx + 1, resolvedAs $= insert n idx,
-                      possibles $= addPossible n idx } ctxt)
+                      possibles $= addPossible (MkPossibleName n n idx) } ctxt)
 
 ||| The slot at `idx`: none for an index the context never made. Its type is
 ||| written here, since the table's type, abstract, fixes no element type a
@@ -180,15 +173,13 @@ returnDef ReturnsReducing def
                     else Nothing
            _ => Nothing
 
--- Entry at a resolved index: when at top level (`branchDepth == 0`), staging
--- is empty by construction so read `content` directly.
+-- The entry at a position: the one staged, if there is one (none is at the
+-- top level), else the one held.
 entryById : Int -> Context -> Core (Maybe ContextEntry)
 entryById idx ctxt
-    = if branchDepth ctxt == 0
-         then entryAt ctxt idx
-         else case lookup idx (staging ctxt) of
-                   Just entry => pure (Just entry)
-                   Nothing => entryAt ctxt idx
+    = case lookup idx (staging ctxt) of
+           Just entry => pure (Just entry)
+           Nothing => entryAt ctxt idx
 
 ||| Whether a name so defined is defined, not only declared: another module
 ||| may define a name one declares.
@@ -223,26 +214,20 @@ addCtxt n val ctxt
     completedTwice old = not (isDefined (definition old)) && isDefined (definition val)
                            && length others > 1
 
--- Fast-path lookup by resolved index with explicit `LookupScope`: skips
--- `staging` when `branchDepth == 0`, avoids `(idx, entry)` tuple allocation,
--- avoids calling `decode` when the slot is already `Decoded`, and lets
--- callers override `lookupReturns` without copying `Context`/`Defs`.
-export
+-- The definition an entry at a position holds, where the scope shows it.
+shownAt : LookupScope -> Int -> Context -> ContextEntry -> Core (Maybe GlobalDef)
+shownAt scope idx ctxt (Decoded def) = pure (returnDef scope def)
+shownAt scope idx ctxt entry = returnDef scope <$> decode ctxt (KeepsDecodedAt idx) entry
+
+-- The definition at a position, of those `scope` shows, so that a caller
+-- overrides `lookupReturns` without copying the context.
 lookupCtxtExactByIdWith : LookupScope -> Int -> Context -> Core (Maybe GlobalDef)
 lookupCtxtExactByIdWith scope idx ctxt
-    = if branchDepth ctxt == 0
-         then do Just (HoldsEntry entry) <- coreLift (Array.World.read (content ctxt) idx)
-                   | _ => pure Nothing
-                 finish entry
-         else case lookup idx (staging ctxt) of
-                   Just entry => finish entry
-                   Nothing => do Just (HoldsEntry entry) <- coreLift (Array.World.read (content ctxt) idx)
-                                   | _ => pure Nothing
-                                 finish entry
-  where
-    finish : ContextEntry -> Core (Maybe GlobalDef)
-    finish (Decoded def) = pure (returnDef scope def)
-    finish entry = pure (returnDef scope !(decode ctxt (KeepsDecodedAt idx) entry))
+    = case lookup idx (staging ctxt) of
+           Just entry => shownAt scope idx ctxt entry
+           Nothing => do Just (HoldsEntry entry) <- slotAt ctxt idx
+                           | _ => pure Nothing
+                         shownAt scope idx ctxt entry
 
 export
 lookupCtxtExactById : Int -> Context -> Core (Maybe GlobalDef)
@@ -337,10 +322,6 @@ lookupCtxtName' which n ctxt
                  lookupPossibles IntMap.empty [] ps
   where
 
-    possibleParts : PossibleName -> (Name, Name, Int)
-    possibleParts (Direct fulln i) = (fulln, fulln, i)
-    possibleParts (Alias asn fulln i) = (asn, fulln, i)
-
     hlookup : Name -> NameMap () -> Maybe ()
     hlookup fulln hiddens = case which of
       FindsHidden => Nothing
@@ -354,8 +335,8 @@ lookupCtxtName' which n ctxt
                       Core (List (Name, Int, GlobalDef))
     lookupPossibles seen acc [] = pure (reverse acc)
     lookupPossibles seen acc (p :: ps)
-       = let (matchName, fulln, i) = possibleParts p in
-         if matches n matchName
+       = let MkPossibleName spelled fulln i = p in
+         if matches n spelled
             then case IntMap.lookup i seen of
                       Just () => lookupPossibles seen acc ps
                       Nothing =>
@@ -505,16 +486,9 @@ definedName : Context -> Int -> Core (Maybe Name)
 definedName gam i
     = do Just entry <- entryById i gam
               | Nothing => pure Nothing
-         case entry of
-              Coded _ n _ _ => case lookupReturns gam of
-                                    ReturnsEvery => pure (Just n)
-                                    ReturnsReducing => decodedName i entry
-              Decoded def => pure (map fullname (returnDef (lookupReturns gam) def))
-  where
-    decodedName : Int -> ContextEntry -> Core (Maybe Name)
-    decodedName idx entry
-        = pure $ map fullname
-                     (returnDef (lookupReturns gam) !(decode gam (KeepsDecodedAt idx) entry))
+         case (entry, lookupReturns gam) of
+              (Coded _ n _ _, ReturnsEvery) => pure (Just n)
+              (_, scope) => map fullname <$> shownAt scope i gam entry
 
 export
 HasNames Name where
@@ -1059,7 +1033,6 @@ onNamesError to gam (ModuleNotFound fc x) = pure (ModuleNotFound fc x)
 onNamesError to gam (CyclicImports xs) = pure (CyclicImports xs)
 onNamesError to gam ForceNeeded = pure ForceNeeded
 onNamesError to gam (InternalError x) = pure (InternalError x)
-onNamesError to gam ProgramRefused = pure ProgramRefused
 onNamesError to gam (Unsupported fc r) = pure (Unsupported fc r)
 onNamesError to gam (UserError x) = pure (UserError x)
 onNamesError to gam (BadMultiline fc x) = pure (BadMultiline fc x)
@@ -1347,12 +1320,6 @@ internUserName str
            Just ('.', n) => Field <$> intern n
            _ => Basic <$> intern str
 
-||| A namespace spelled as text, its parts separated by dots.
-export
-internNamespace : {auto c : Ref Ctxt Defs} -> String -> Core Namespace
-internNamespace "" = pure emptyNS
-internNamespace str = nsOf <$> traverse intern (forget (split (== '.') str))
-
 ||| The identifier a name's root (`nameRoot`) is spelled by: the name's own,
 ||| reused, and interned only for the text a block's or a resolved name's
 ||| root is printed as, which no identifier holds.
@@ -1375,19 +1342,16 @@ countWork f
     = do defs <- get Ctxt
          update Tally @{defs.gamma.workDone} f
 
--- Reset the context, except for the options
+-- Reset the context, except for the options the session chose. Of what an
+-- earlier module set, only `%logging`, a session option, reaches the next.
 export
 clearCtxt : {auto c : Ref Ctxt Defs} ->
             Core ()
 clearCtxt
     = do defs <- get Ctxt
-         put Ctxt ({ options := resetElab (options defs) }
+         let opts = defs.options
+         put Ctxt ({ options := sessionOptions opts.dirs opts.printing opts.session }
                    !(initDefsWith defs.gamma.idents defs.files defs.gamma.workDone))
-  where
-    resetElab : Options -> Options
-    resetElab opts =
-      let tot = totalReq (session opts) in
-      { elabDirectives := { totality := tot } defaultElab } opts
 
 -- Find similar looking names in the context
 export
@@ -1496,15 +1460,8 @@ aliasName fulln
                 | Nothing => pure fulln
          let Just ps = lookup r (possibles (gamma defs))
                 | Nothing => pure fulln
-         findAlias ps
-  where
-    findAlias : List PossibleName -> Core Name
-    findAlias [] = pure fulln
-    findAlias (Alias as full i :: ps)
-        = if full == fulln
-             then pure as
-             else findAlias ps
-    findAlias (_ :: ps) = findAlias ps
+         -- An entry's own name is spelled as it is named: no alias.
+         pure (maybe fulln spelled (find (\p => p.named == fulln && p.spelled /= fulln) ps))
 
 export
 addDef : {auto c : Ref Ctxt Defs} ->
@@ -1532,7 +1489,7 @@ addContextAlias alias full
          Nothing <- lookupContextEntry alias (gamma defs)
              | _ => pure () -- Don't add the alias if the name exists already
          (idx, gam) <- getPosition full (gamma defs)
-         put Ctxt ({ gamma := { possibles $= addAlias alias full idx } gam } defs)
+         put Ctxt ({ gamma := { possibles $= addPossible (MkPossibleName alias full idx) } gam } defs)
 
 export
 addBuiltin : {arity : _} ->
@@ -1588,25 +1545,31 @@ updateDef n fdef
               Nothing => pure ()
               Just def' => ignore $ addDef n ({ definition := def' } gdef)
 
+-- The definition `n` names, which there must be.
+export
+definitionOf : {auto c : Ref Ctxt Defs} -> FC -> Name -> Core GlobalDef
+definitionOf fc n
+    = do defs <- get Ctxt
+         Just def <- lookupCtxtExact n (gamma defs)
+              | Nothing => throw (UndefinedName fc n)
+         pure def
+
+-- What is recorded of a definition there is: it defines nothing, so it is
+-- written past the check of a new one (`addCtxt`).
+changeDef : {auto c : Ref Ctxt Defs} -> FC -> Name -> (GlobalDef -> GlobalDef) -> Core ()
+changeDef fc n change = ignore $ writeEntry n (Decoded (change !(definitionOf fc n)))
+
 export
 updateTy : {auto c : Ref Ctxt Defs} ->
            Int -> ClosedTerm -> Core ()
-updateTy i ty
-    = do defs <- get Ctxt
-         Just gdef <- lookupCtxtExactById i (gamma defs)
-              | Nothing => pure ()
-         ignore $ addDef (Resolved i) ({ type := ty } gdef)
+updateTy i ty = changeDef emptyFC (Resolved i) { type := ty }
 
 -- Record that the name has been linearity checked so we don't need to do
 -- it again
 export
 setLinearCheck : {auto c : Ref Ctxt Defs} ->
                  Int -> Bool -> Core ()
-setLinearCheck i chk
-    = do defs <- get Ctxt
-         Just gdef <- lookupCtxtExactById i (gamma defs)
-              | Nothing => pure ()
-         ignore $ addDef (Resolved i) ({ linearChecked := chk } gdef)
+setLinearCheck i chk = changeDef emptyFC (Resolved i) { linearChecked := chk }
 
 export
 setCtxt : {auto c : Ref Ctxt Defs} -> Context -> Core ()
@@ -1695,13 +1658,6 @@ lookupNameBy fn n gam
        pure (map (\ (n, i, gd) => (n, i, fn gd)) gdef)
 
 export
-lookupDefExactWith : LookupScope -> Name -> Context -> Core (Maybe Def)
-lookupDefExactWith scope n gam
-  = do Just gdef <- lookupCtxtExactWith scope n gam
-            | Nothing => pure Nothing
-       pure (Just (definition gdef))
-
-export
 lookupDefExact : Name -> Context -> Core (Maybe Def)
 lookupDefExact = lookupExactBy definition
 
@@ -1776,19 +1732,6 @@ prettyName (WithBlock outer idx)
 prettyName (NS ns n) = prettyName n
 prettyName n = pure (show n)
 
--- The definition `n` names, which there must be.
-definitionOf : {auto c : Ref Ctxt Defs} -> FC -> Name -> Core GlobalDef
-definitionOf fc n
-    = do defs <- get Ctxt
-         Just def <- lookupCtxtExact n (gamma defs)
-              | Nothing => throw (UndefinedName fc n)
-         pure def
-
--- What is recorded of a definition there is: it defines nothing, so it is
--- written past the check of a new one (`addCtxt`).
-changeDef : {auto c : Ref Ctxt Defs} -> FC -> Name -> (GlobalDef -> GlobalDef) -> Core ()
-changeDef fc n change = ignore $ writeEntry n (Decoded (change !(definitionOf fc n)))
-
 export
 setIsEscapeHatch : {auto c : Ref Ctxt Defs} ->
   FC -> Name -> Core ()
@@ -1820,10 +1763,6 @@ hasFlag : {auto c : Ref Ctxt Defs} ->
 hasFlag fc n fl = pure (fl `elem` flags !(definitionOf fc n))
 
 export
-hasSetTotal : {auto c : Ref Ctxt Defs} -> FC -> Name -> Core Bool
-hasSetTotal fc n = pure $ isJust $ findSetTotal (flags !(definitionOf fc n))
-
-export
 setSizeChange : {auto c : Ref Ctxt Defs} ->
                 FC -> Name -> List SCCall -> Core ()
 setSizeChange loc n sc = changeDef loc n { sizeChange := sc }
@@ -1842,31 +1781,6 @@ export
 getTotality : {auto c : Ref Ctxt Defs} ->
               FC -> Name -> Core Totality
 getTotality loc n = totality <$> definitionOf loc n
-
-export
-setVisibility : {auto c : Ref Ctxt Defs} ->
-                FC -> Name -> Visibility -> Core ()
-setVisibility fc n vis = changeDef fc n { visibility := specified vis }
-
-public export
-record SearchData where
-  constructor MkSearchData
-  ||| determining argument positions
-  detArgs : NatSet
-  ||| Name of functions to use as hints, and whether ambiguity is allowed
-  |||
-  ||| In proof search, for every group of names
-  |||  * If exactly one succeeds, use it
-  |||  * If more than one succeeds, report an ambiguity error
-  |||  * If none succeed, move on to the next group
-  |||
-  ||| This allows us to prioritise some names (e.g. to declare 'open' hints,
-  ||| which we might us to open an implementation working as a module, or to
-  ||| declare a named implementation to be used globally), and to have names
-  ||| which are only used if all else fails (e.g. as a defaulting mechanism),
-  ||| while the proof search mechanism doesn't need to know about any of the
-  ||| details.
-  hintGroups : List (Bool, List Name)
 
 export
 setMutWith : {auto c : Ref Ctxt Defs} ->
@@ -2308,39 +2222,8 @@ setRewrite fc eq rw
 
 -- Don't check for ambiguity here; they're all meant to be overloadable
 export
-setFromInteger : {auto c : Ref Ctxt Defs} ->
-                 Name -> Core ()
-setFromInteger n = update Ctxt { options $= setFromInteger n }
-
-export
-setFromString : {auto c : Ref Ctxt Defs} ->
-                Name -> Core ()
-setFromString n = update Ctxt { options $= setFromString n }
-
-export
-setFromChar : {auto c : Ref Ctxt Defs} ->
-              Name -> Core ()
-setFromChar n = update Ctxt { options $= setFromChar n }
-
-export
-setFromDouble : {auto c : Ref Ctxt Defs} ->
-              Name -> Core ()
-setFromDouble n = update Ctxt { options $= setFromDouble n }
-
-export
-setFromTTImp : {auto c : Ref Ctxt Defs} ->
-               Name -> Core ()
-setFromTTImp n = update Ctxt { options $= setFromTTImp n }
-
-export
-setFromName : {auto c : Ref Ctxt Defs} ->
-              Name -> Core ()
-setFromName n = update Ctxt { options $= setFromName n }
-
-export
-setFromDecls : {auto c : Ref Ctxt Defs} ->
-               Name -> Core ()
-setFromDecls n = update Ctxt { options $= setFromDecls n }
+setPrimNames : {auto c : Ref Ctxt Defs} -> (PrimNames -> PrimNames) -> Core ()
+setPrimNames change = update Ctxt { options->primnames $= change }
 
 -- Checking special names from Options
 
@@ -2384,63 +2267,8 @@ isEqualTy n
               Just r => pure $ !(getFullName n) == !(getFullName (equalType r))
 
 export
-fromIntegerName : {auto c : Ref Ctxt Defs} ->
-                  Core (Maybe Name)
-fromIntegerName
-    = do defs <- get Ctxt
-         pure $ fromIntegerName (primnames (options defs))
-
-export
-fromStringName : {auto c : Ref Ctxt Defs} ->
-                 Core (Maybe Name)
-fromStringName
-    = do defs <- get Ctxt
-         pure $ fromStringName (primnames (options defs))
-
-export
-fromCharName : {auto c : Ref Ctxt Defs} ->
-               Core (Maybe Name)
-fromCharName
-    = do defs <- get Ctxt
-         pure $ fromCharName (primnames (options defs))
-
-export
-fromDoubleName : {auto c : Ref Ctxt Defs} ->
-               Core (Maybe Name)
-fromDoubleName
-    = do defs <- get Ctxt
-         pure $ fromDoubleName (primnames (options defs))
-
-export
-fromTTImpName : {auto c : Ref Ctxt Defs} ->
-                Core (Maybe Name)
-fromTTImpName
-    = do defs <- get Ctxt
-         pure $ fromTTImpName (primnames (options defs))
-
-export
-fromNameName : {auto c : Ref Ctxt Defs} ->
-               Core (Maybe Name)
-fromNameName
-    = do defs <- get Ctxt
-         pure $ fromNameName (primnames (options defs))
-
-export
-fromDeclsName : {auto c : Ref Ctxt Defs} ->
-                Core (Maybe Name)
-fromDeclsName
-    = do defs <- get Ctxt
-         pure $ fromDeclsName (primnames (options defs))
-
-export
 getPrimNames : {auto c : Ref Ctxt Defs} -> Core PrimNames
-getPrimNames = [| MkPrimNs fromIntegerName
-                           fromStringName
-                           fromCharName
-                           fromDoubleName
-                           fromTTImpName
-                           fromNameName
-                           fromDeclsName |]
+getPrimNames = primnames . options <$> get Ctxt
 
 export
 getPrimitiveNames : {auto c : Ref Ctxt Defs} -> Core (List Name)
@@ -2448,14 +2276,11 @@ getPrimitiveNames = primNamesToList <$> getPrimNames
 
 export
 isPrimName : List Name -> Name -> Bool
-isPrimName prims given = let (ns, nm) = splitNS given in go ns nm prims where
-
-  go : Namespace -> Name -> List Name -> Bool
-  go ns nm [] = False
-  go ns nm (p :: ps)
-    = let (ns', nm') = splitNS p in
-      (nm' == nm && (ns' `isApproximationOf` ns))
-      || go ns nm ps
+isPrimName [] _ = False
+isPrimName (p :: ps) given
+  = (dropAllNS p == dropAllNS given
+      && (fst (splitNS p) `isApproximationOf` fst (splitNS given)))
+    || isPrimName ps given
 
 export
 addLogLevel : {auto c : Ref Ctxt Defs} ->

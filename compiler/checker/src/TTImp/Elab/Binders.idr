@@ -124,7 +124,7 @@ parameters {vars : Scope}
                                             pure $ case tynf of
                                                         NBind _ _ (Pi _ rigp _ _) _ => rigp
                                                         _ => top
-           let rigb = rigb_in `glb` rigl
+           let rigb = rigb_in `min` rigl
            uni <- uniVar fc
            (tyv, _) <- check erased elabinfo nest env argTy (Just (gType fc uni))
            info' <- checkPiInfo rigl elabinfo nest env info tyv
@@ -166,7 +166,7 @@ parameters {vars : Scope}
                       (tyv, _) <- check erased elabinfo nest env argTy (Just (gType fc uni))
                       info' <- checkPiInfo rigl elabinfo nest env info tyv
                       let originalPiType = Bind fc bn (Pi fc' rigp info' pty) psc
-                      let rigb = rigl `glb` rigp
+                      let rigb = rigl `min` rigp
                       lambdaUnifyResult <- convert fc elabinfo env (gnf env tyv) (gnf env pty)
                       (env', nest') <- extendScope ScopeLam fc rigb info' n nest env tyv
                       pscnf <- normaliseHoles defs env' $ compat psc
@@ -229,17 +229,12 @@ parameters {vars : Scope}
                                                else do (v, _) <- check valRig elabinfo nest env nVal valExp
                                                        pure (v, valRig)
            (env', nest') <- extendScope ScopeLam fc rigb Explicit n nest env tyv
-           expScope <- case expty of
-                            Nothing => pure Nothing
-                            Just gtm => do tm <- getTerm gtm
-                                           pure (Just (gnf env' (weaken tm)))
+           expScope <- traverseOpt (\ty => gnf env' . weaken <$> getTerm ty) expty
            (scopev, gscopet) <- inScope fc env' (\e' =>
                                   check {e=e'} rigc elabinfo nest' env' scope expScope)
-           scopet <- getTerm gscopet
-
-           -- No need to 'checkExp' here - we've already checked scopet
-           -- against the expected type when checking the scope, so just
-           -- build the term directly
-
            let b = Let fc rigb valv tyv
-           pure (Bind fc n b scopev, gnf env (Bind fc n b scopet))
+           -- No need to 'checkExp' here - the scope was checked against the
+           -- expected type, which names nothing bound here: it is the `let`'s.
+           let Nothing = expty
+             | Just ty => pure (Bind fc n b scopev, ty)
+           pure (Bind fc n b scopev, gnf env (Bind fc n b !(getTerm gscopet)))

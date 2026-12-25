@@ -35,45 +35,35 @@ LetDecl : Type
 LetDecl = List PDecl
 
 ------------------------------------------------------------------------
--- Direct typed let-binding builders (tail-recursive, O(1) stack)
+-- Let-binding builders
 ------------------------------------------------------------------------
 
-flattenChunks : List (List a) -> List a
-flattenChunks chunks = go [<] chunks
+public export
+LetItem : Type
+LetItem = WithBounds (Either LetBinder LetDecl)
+
+-- A block's items in order, neighbouring declarations as one item at the
+-- bounds they cover, so that they may refer to each other. The items are
+-- taken from the last, so a run of declarations is copied once.
+letGroups : List1 LetItem -> List LetItem
+letGroups blocks = foldl add [] (reverse (forget blocks))
   where
-    go : SnocList a -> List (List a) -> List a
-    go acc [] = acc <>> []
-    go acc (xs :: xss) = go (acc <>< xs) xss
+    add : List LetItem -> LetItem -> List LetItem
+    add [] item = [item]
+    add (next :: rest) item = case (item.val, next.val) of
+      (Right ds, Right later) => (Right (ds ++ later) <$ mergeBounds item next) :: rest
+      _ => item :: next :: rest
 
 export
-mkLets : OriginDesc -> List1 (WithBounds (Either LetBinder LetDecl)) -> PTerm -> PTerm
-mkLets origin blocks scope = go scope (reverse (forget blocks))
+mkLets : OriginDesc -> List1 LetItem -> PTerm -> PTerm
+mkLets origin blocks scope = foldl bind scope (reverse (letGroups blocks))
   where
-    buildBind : WithBounds LetBinder -> PTerm -> PTerm
-    buildBind b inner =
-      let MkLetBinder rig pat ty val alts = b.val in
-      PLet (virtualiseFC $ boundToFC origin b) rig pat ty val inner alts
-
-    mutual
-      flushDecls : WithBounds LetDecl -> WithBounds LetDecl -> List (List PDecl) ->
-                   PTerm -> List (WithBounds (Either LetBinder LetDecl)) -> PTerm
-      flushDecls firstB lastB chunks inner [] =
-        PLocal (virtualiseFC $ boundToFC origin (mergeBounds firstB lastB))
-               (flattenChunks chunks) inner
-      flushDecls firstB lastB chunks inner (b :: rest) =
-        case b.val of
-          Right ds => flushDecls (ds <$ b) lastB (ds :: chunks) inner rest
-          Left lb =>
-            let localTerm = PLocal (virtualiseFC $ boundToFC origin (mergeBounds firstB lastB))
-                                   (flattenChunks chunks) inner
-            in go (buildBind (lb <$ b) localTerm) rest
-
-      go : PTerm -> List (WithBounds (Either LetBinder LetDecl)) -> PTerm
-      go acc [] = acc
-      go acc (b :: rest) =
-        case b.val of
-          Left lb  => go (buildBind (lb <$ b) acc) rest
-          Right ds => flushDecls (ds <$ b) (ds <$ b) [ds] acc rest
+    bind : PTerm -> LetItem -> PTerm
+    bind inner item =
+      let fc = virtualiseFC (boundToFC origin item) in
+      case item.val of
+        Left (MkLetBinder rig pat ty val alts) => PLet fc rig pat ty val inner alts
+        Right ds => PLocal fc ds inner
 
 letBound : FC -> RigCount -> PTerm -> PTerm -> PTerm -> List PClause -> PDo
 letBound fc rig (PRef fc' (UN un)) ty val []
@@ -84,29 +74,12 @@ letBound fc rig (PImplicit fc') ty val [] = DoLet fc fc' (UN Underscore) rig ty 
 letBound fc rig pat ty val alts = DoLetPat fc pat ty val alts
 
 export
-mkDoLets : OriginDesc -> List1 (WithBounds (Either LetBinder LetDecl)) -> List PDo
-mkDoLets origin blocks = go [<] (forget blocks)
+mkDoLets : OriginDesc -> List1 LetItem -> List PDo
+mkDoLets origin blocks = map act (letGroups blocks)
   where
-    buildBind : WithBounds LetBinder -> PDo
-    buildBind b =
-      let MkLetBinder rig pat ty val alts = b.val in
-      letBound (boundToFC origin b) rig pat ty val alts
-
-    mutual
-      flushDecls : WithBounds LetDecl -> WithBounds LetDecl -> SnocList PDecl ->
-                   SnocList PDo -> List (WithBounds (Either LetBinder LetDecl)) -> List PDo
-      flushDecls firstB lastB ds acc [] =
-        (acc :< DoLetLocal (boundToFC origin (mergeBounds firstB lastB)) (ds <>> [])) <>> []
-      flushDecls firstB lastB ds acc (b :: rest) =
-        case b.val of
-          Right d => flushDecls firstB (d <$ b) (ds <>< d) acc rest
-          Left lb =>
-            let localDo = DoLetLocal (boundToFC origin (mergeBounds firstB lastB)) (ds <>> []) in
-            go (acc :< localDo :< buildBind (lb <$ b)) rest
-
-      go : SnocList PDo -> List (WithBounds (Either LetBinder LetDecl)) -> List PDo
-      go acc [] = acc <>> []
-      go acc (b :: rest) =
-        case b.val of
-          Left lb => go (acc :< buildBind (lb <$ b)) rest
-          Right d => flushDecls (d <$ b) (d <$ b) ([<] <>< d) acc rest
+    act : LetItem -> PDo
+    act item =
+      let fc = boundToFC origin item in
+      case item.val of
+        Left (MkLetBinder rig pat ty val alts) => letBound fc rig pat ty val alts
+        Right ds => DoLetLocal fc ds

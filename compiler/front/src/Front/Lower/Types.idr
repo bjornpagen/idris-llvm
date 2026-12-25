@@ -7,7 +7,6 @@ import Algebra
 import Core.Context
 import Core.Core
 import Core.Env
-import Core.Evaluation
 import Core.FC
 import Core.Name
 import Core.Name.Scoped
@@ -33,50 +32,49 @@ import UOp.Types
 
 %default covering
 
-mutual
-  ||| True for `Type`, type-level functions returning type data (e.g. `Knot -> List (List Type)`),
-  ||| and polymorphic data containers whose every representation-relevant parameter is type data
-  ||| (e.g. `List Type`, `List (List Type)`, `Vect n Type`, `(Type, Type)`).
-  public export
-  isTypeData : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-               {auto ls : Ref LSt LowerState} -> ClosedTerm -> Core Bool
-  isTypeData rawTm = case !(normaliseHead rawTm) of
-    TType _ _          => pure True
-    Bind _ _ (Pi {}) s => isTypeData (subst (Erased EmptyFC Placeholder) s)
-    tm => case unwindApp tm of
-      (Ref _ (TyCon _) tn, args@(_ :: _)) => do
-        fullN <- toFullNames tn
-        fam <- family fullN
-        if isJust fam.kind || !(isInterfaceTyCon fullN fam) then pure False else do
-          relPos <- extractHoInstClosed fullN args >>= relevantParamPos fullN
-          if NatSet.isEmpty relPos then pure False else allRelTypeData 0 relPos args
-      _ => pure False
-
-  allRelTypeData : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-                   {auto ls : Ref LSt LowerState} -> Nat -> NatSet -> List ClosedTerm -> Core Bool
-  allRelTypeData _ _ [] = pure True
-  allRelTypeData i relPos (a :: as) =
-    if not (NatSet.elem i relPos) || !(isTypeData a) then allRelTypeData (S i) relPos as else pure False
-
-||| Function-valued arguments are strict even when application specializes
-||| a type parameter. Only a function returning a type stays static.
+||| True for `Type`, type-level functions returning type data (e.g. `Knot -> List (List Type)`),
+||| and polymorphic data containers whose every representation-relevant parameter is type data
+||| (e.g. `List Type`, `List (List Type)`, `Vect n Type`, `(Type, Type)`).
+||| The type comes with its head open, as `normaliseHead` leaves it.
 public export
-isStaticDomain : ClosedTerm -> LowerM Bool
-isStaticDomain rawDom = case !(normaliseHead rawDom) of
-  TType _ _          => ok True
-  Erased _ _         => ok True
-  dom@(Bind _ _ (Pi {}) _) => ok !(isTypeData dom)
-  dom => case unwindApp dom of
+isTypeData : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
+             {auto ls : Ref LSt LowerState} -> ClosedTerm -> Core Bool
+isTypeData (TType _ _)          = pure True
+isTypeData (Bind _ _ (Pi {}) s) = isTypeData !(normaliseHead (subst (Erased EmptyFC Placeholder) s))
+isTypeData tm = case unwindApp tm of
+  (Ref _ (TyCon _) tn, args@(_ :: _)) => do
+    fullN <- toFullNames tn
+    fam <- family fullN
+    if isJust fam.kind || !(isInterfaceTyCon fullN fam) then pure False else do
+      relPos <- extractHoInstClosed fullN args >>= relevantParamPos fullN
+      if NatSet.isEmpty relPos then pure False else
+        allM (\(i, a) => if NatSet.elem i relPos then normaliseHead a >>= isTypeData else pure True) (zip [0 .. length args] args)
+  _ => pure False
+
+mutual
+  ||| What specialization takes from a domain that comes with its head open.
+  ||| Function-valued arguments are strict even when application specializes
+  ||| a type parameter. Only a function returning a type stays static.
+  export
+  domainKind : ClosedTerm -> LowerM (Maybe TemplateKind)
+  domainKind (TType _ _)  = ok (Just TypeOnly)
+  domainKind (Erased _ _) = ok (Just TypeOnly)
+  domainKind dom = case unwindApp dom of
     (Ref _ (TyCon _) tn, args) => do
       fullN <- toFullNames tn
-      existential <- if !(isInterfaceTyCon fullN !(family fullN)) || !(isTypeData dom) then pure (Just True) else hasExistentialField fullN args
-      if existential == Just True then ok True
-        else if isNothing existential then failE (refuse RefPolymorphism (getLoc dom) ("recursive type grows in " ++ show fullN)
-                                                    "keep recursive data type parameters regular instead of growing them")
-        else case (isBuiltinPair fullN, args) of
-          (True, [a, b]) => bindL (isStaticDomain a) $ \sa => if sa then isStaticDomain b else ok False
-          _              => ok False
-    _ => ok False
+      False <- isInterfaceTyCon fullN !(family fullN) | True => ok (Just StrictData)
+      False <- isTypeData dom | True => ok (Just TypeOnly)
+      Just existential <- hasExistentialField fullN args
+        | Nothing => failE (refuse RefPolymorphism (getLoc dom) ("recursive type grows in " ++ show fullN)
+                              "keep recursive data type parameters regular instead of growing them")
+      case (existential, isBuiltinPair fullN, args) of
+        (False, True, [a, b]) => bindL (isStaticDomain a) $ \sa => if sa then map (map (\sb => toMaybe sb StrictData)) (isStaticDomain b) else ok Nothing
+        _ => ok (toMaybe existential StrictData)
+    _ => ok (toMaybe !(isTypeData dom) TypeOnly)
+
+  export
+  isStaticDomain : ClosedTerm -> LowerM Bool
+  isStaticDomain dom = map (map isJust) (domainKind !(normaliseHead dom))
 
 mutual
   ||| True iff `tm` has a live runtime-relevant reference to any `VRuntime`/`VRefined`
@@ -105,24 +103,21 @@ mutual
       Ref _ (DataCon _ _) fn => checkCallArgs fn args
       _ => if !(hasRuntimeArg lenv h) then pure True else anyM (hasRuntimeArg lenv) args
     where
-      walkPiArgs : ClosedTerm -> List (Term vars) -> Core Bool
-      walkPiArgs _ [] = pure False
-      walkPiArgs rawTy (a :: as) = case !(normaliseTypeTerm rawTy) of
-        Bind _ _ (Pi _ rig _ _) cod =>
-          if isErased rig then walkPiArgs (subst (substStaticEnv lenv a) cod) as
-          else if !(hasRuntimeArg lenv a) then pure True else walkPiArgs (subst (Erased EmptyFC Placeholder) cod) as
-        _ => anyM (hasRuntimeArg lenv) (a :: as)
+      walkPiArgs : List (Term vars) -> Past -> Core Bool
+      walkPiArgs [] _ = pure False
+      walkPiArgs xs@(a :: as) past = do
+        Just (_ ** (rig, _, _, pass)) <- openPi past | _ => anyM (hasRuntimeArg lenv) xs
+        if isErased rig then pass (substStaticEnv lenv a) >>= walkPiArgs as
+          else if !(hasRuntimeArg lenv a) then pure True else pass (Erased EmptyFC Placeholder) >>= walkPiArgs as
 
       checkCallArgs : Name -> List (Term vars) -> Core Bool
-      checkCallArgs fn xs = do
-        defs <- get Ctxt
-        Just gdef <- lookupCtxtExact !(toFullNames fn) defs.gamma | Nothing => anyM (hasRuntimeArg lenv) xs
-        walkPiArgs gdef.type xs
+      checkCallArgs fn xs = lookupCtxtExact fn (!(get Ctxt)).gamma >>= maybe (anyM (hasRuntimeArg lenv) xs) (walkPiArgs xs . begin . (.type))
   hasRuntimeArg _ _ = pure False
 
   checkLet : {auto c : Ref Ctxt Defs} -> LocalEnv vars -> RigCount -> Term vars -> Term (x :: vars) -> Core Bool
-  checkLet lenv rig val sc =
-    if not (isErased rig) && !(hasRuntimeArg lenv val) then pure True else hasRuntimeArg (LCons VErased lenv) sc
+  checkLet lenv rig val sc = do
+    False <- (if isErased rig then pure False else hasRuntimeArg lenv val) | True => pure True
+    hasRuntimeArg (LCons VErased lenv) sc
 
 export
 shapeRank : Term vs -> Maybe Nat
@@ -216,6 +211,7 @@ finLayoutIndex : Maybe Integer -> Term vs
 finLayoutIndex (Just n) = if n > 0 && n <= 18446744073709551616 then PrimVal EmptyFC (BI n) else Erased EmptyFC Placeholder
 finLayoutIndex Nothing = Erased EmptyFC Placeholder
 
+export
 maskPosList : (Nat -> Bool) -> (Term vs -> Core (Term vs)) -> Nat -> List (Term vs) -> Core (List (Term vs))
 maskPosList _ _ _ [] = pure []
 maskPosList keep f i (x :: xs) = do
@@ -293,7 +289,7 @@ maskIndicesDeep unfoldPriv env (Ref rfc Func fn) = do
   if case fst (unwindApp t') of Ref _ Func fn' => fn' /= fullN; _ => True
     then maskIndicesDeep unfoldPriv env (Core.Name.Scoped.embed t') else pure (Ref rfc Func fn)
 maskIndicesDeep unfoldPriv env tm@(Meta _ _ _ _) = do
-  tm' <- readBy (evaluationOf OfNormaliseTypes) id env tm
+  tm' <- readBy defaultOpts id env tm
   case tm' of Meta {} => pure tm'; _ => maskIndicesDeep unfoldPriv env tm'
 maskIndicesDeep _ _ other = pure other
 
@@ -340,8 +336,3 @@ mutual
       maskScoped up b sc =
         if NatSet.elem 0 (freeIndicesSet 0 sc) then maskIndicesDeep up (b :: Env.empty) sc
         else weaken <$> maskIndicesClosed up (subst (Erased EmptyFC Placeholder) sc)
-
-  public export
-  maskNonParams : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                  Nat -> NatSet -> List ClosedTerm -> Core (List ClosedTerm)
-  maskNonParams idx ppos = maskPosList (\i => NatSet.elem i ppos) (maskIndicesClosed True) idx

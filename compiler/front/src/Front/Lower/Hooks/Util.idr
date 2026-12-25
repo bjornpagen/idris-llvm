@@ -30,7 +30,6 @@ import Front.Lower.State
 import Front.Lower.SumType
 import Front.Lower.Types
 import Libraries.Data.List.SizeOf
-import Front.Prims.Arith
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym

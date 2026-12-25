@@ -146,7 +146,7 @@ unescapeString hashtag x =
                    let (endD, val) = scanDec src body (minus n body) 0 in
                    jumpTo endD (pushCodePoint val bb)
                  else
-                   case matchControlEscape src body of
+                   case controlEscape b1 (peekByte src (S body)) (peekByte src (body + 2)) of
                      Just (len, c) => jumpTo (body + len) (pushB c bb)
                      Nothing       => jumpTo body bb
 

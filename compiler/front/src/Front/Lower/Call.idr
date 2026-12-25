@@ -296,9 +296,7 @@ bindLocalArg cb fc lenv rig val ty b0 =
        bindL (bindStaticArg cb fc lenv rig closedTy val b0) $ \case
          Just result => ok result
          Nothing => bindL (lowerTypeTerm fc closedTy) $ \vTy => do
-                    useBig <- if vTy /= TBig && isJust !(extractFinBound closedTy)
-                                then isUntrustedOpenFinCall val
-                                else pure False
+                    useBig <- if isJust (finBoundOfTy vTy) then isUntrustedOpenFinCall val else pure False
                     let bindTy = if useBig then TBig else vTy
                     bindL (cb.cbLowerExpr fc lenv val bindTy b0) $ \(vUid, b1) =>
                       ok (VRuntime vUid bindTy, b1)
@@ -307,7 +305,7 @@ bindLocalArg cb fc lenv rig val ty b0 =
 ||| evaluation of unused inert pattern/as-pattern reconstructions.
 public export
 bindLetArg : LowerCallbacks -> FC -> LocalEnv vars -> RigCount -> Term vars -> Term vars ->
-             Term (x :: vars) -> FnBuilder -> LowerM (LocalVal, FnBuilder)
+             Term (x :: rest) -> FnBuilder -> LowerM (LocalVal, FnBuilder)
 bindLetArg cb fc lenv rig val ty sc b0 =
   if isErased rig
     then ok (VStatic (substStaticEnv lenv val), b0)
@@ -929,8 +927,8 @@ peelIOUnwrapFn mEnv fullN args = case !(lookupIOUnwrapFn fullN) of
       then pure (getAt argIdx args) else pure Nothing
   Nothing => pure Nothing
 
-peelCallAction : FC -> Name -> ClosedTerm -> List (Term vars) -> LocalEnv vars -> LowerM (PeeledCall vars)
-peelCallAction fc fullN defTy args lenv = case !(tryCarrierIdentityCall fullN args) of
+peelCallAction : FC -> Name -> GlobalDef -> List (Term vars) -> LocalEnv vars -> LowerM (PeeledCall vars)
+peelCallAction fc fullN gdef args lenv = case !(tryCarrierIdentityCall fullN gdef args) of
   Left rej => failE (refuseSequenceRep fc rej)
   Right (Just use) => ok (PeelTerm (forwarded use))
   Right Nothing => case !(lookupIOUnwrapFn fullN) of
@@ -943,7 +941,7 @@ peelCallAction fc fullN defTy args lenv = case !(tryCarrierIdentityCall fullN ar
           (Just actTm, Just stTm) =>
             if !(inertValue lenv stTm)
               then maybe (ok PeelNone) (\ic => ok (PeelExec actTm stTm ic extraU))
-                     !(typePast False defTy uArgs lenv >>= maybe (pure Nothing) (extractUnitReceiptVal . restOf))
+                     !(typePast False gdef.type uArgs lenv >>= maybe (pure Nothing) (extractUnitReceiptVal . restOf))
               else ok PeelNone
           _ => ok PeelNone
     Nothing => ok PeelNone
@@ -1097,7 +1095,7 @@ lowerResolvedFuncApp m cb callFc refFc fullN known args lenv expTy b0 = do
         ForeignDef _ cs => map (liftCallOut dm) <$> lowerForeign cb fc fullN cs gdef.type args lenv targetTy b0
         ExternDef _     => map (liftCallOut dm) <$> lowerRust cb fc gdef args lenv targetTy b0
         PMDef _ pmArgs _ =>
-          bindL (peelCallAction fc fullN gdef.type args lenv) $ \case
+          bindL (peelCallAction fc fullN gdef args lenv) $ \case
             PeelTerm unwrapped => lowerAtDest dm cb fc lenv unwrapped targetTy b0
             PeelExec actTm stTm innerClosed extraU =>
               bindL (cb.cbLowerExpr fc lenv stTm TUnit b0) $ \(_, b1) =>
@@ -1112,16 +1110,13 @@ lowerResolvedFuncApp m cb callFc refFc fullN known args lenv expTy b0 = do
                         let lowerExact =
                               bindL (partitionCallArgs {target=Just gdef} fc ar gdef callArgs lenv) $ \(params, rtTerms) =>
                                 lowerMonoCall dm cb fc fullN gdef OrdinaryCall callArgs [] params rtTerms lenv targetTy b0
-                            tryFormed = case !(formedClosure targetTy lenv (foldl (App fc) (Ref fc Func fullN) callArgs)) of
-                              Just value => lowerAtDest dm cb fc LNil value targetTy b0
-                              Nothing    => lowerExact
                         in case targetTy of
                              TClosure cid =>
-                               if tryInlineIO
-                                 then bindL (cb.cbLowerInlineIO fc lenv fullN callArgs cid b0) $ \case
-                                        Just res => ok (liftCallOut dm res)
-                                        Nothing  => tryFormed
-                                 else tryFormed
+                               bindL (if tryInlineIO then cb.cbLowerInlineIO fc lenv fullN callArgs cid b0 else ok Nothing) $ \case
+                                 Just res => ok (liftCallOut dm res)
+                                 Nothing  => case !(formedClosure targetTy lenv (foldl (App fc) (Ref fc Func fullN) callArgs)) of
+                                   Just value => lowerAtDest dm cb fc LNil value targetTy b0
+                                   Nothing    => lowerExact
                              _ => lowerExact
                       _ =>
                         bindL (partitionCallArgs {target=Nothing} fc ar gdef callArgs lenv) $ \(params, rtTerms) =>

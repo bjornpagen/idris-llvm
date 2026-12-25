@@ -224,7 +224,7 @@ record OpenRegion where
   args      : List BlockArg
   stepsRev  : List UOpId
   bindings  : IntMap LocalDef
-  scopes    : ScopedTable
+  recipes   : SortedMap PureKey UOpId
 
 data Body = Arm | LambdaBody ClosHandle (List UOpId) | MemoBody Ty (List UOpId) | ArrayBody UOpId
 
@@ -263,10 +263,10 @@ sitesFor b = foldl (\acc, (u, site) => (b.fnName, u, site) :: acc) [] b.origins
 -- Arguments occupy SSA IDs, never scheduled instructions. Only the current
 -- region can gain bindings. Closing it restores the exact parent snapshot.
 openRegion : RegionId -> Ty -> List (Ty, OwnershipMode) -> UOpId ->
-             IntMap LocalDef -> ScopedTable -> (OpenRegion, UOpId)
-openRegion rid result params start outer scopes =
+             IntMap LocalDef -> SortedMap PureKey UOpId -> (OpenRegion, UOpId)
+openRegion rid result params start outer recipes =
   let (args, next, env) = bindArgs params start outer
-  in (MkOpenRegion rid result args [] env scopes, next)
+  in (MkOpenRegion rid result args [] env recipes, next)
   where
     bindArgs : List (Ty, OwnershipMode) -> UOpId -> IntMap LocalDef ->
                (List BlockArg, UOpId, IntMap LocalDef)
@@ -279,7 +279,7 @@ openRegion rid result params start outer scopes =
 export
 initFnBuilder : String -> List (Ty, OwnershipMode) -> Ty -> (List UOpId, FnBuilder)
 initFnBuilder name params retTy =
-  let (root, next) = openRegion 0 retTy params 0 IntMap.empty emptyScopes
+  let (root, next) = openRegion 0 retTy params 0 IntMap.empty SortedMap.empty
   in (map argId root.args, MkFnBuilder name next 1 [] [] root AtRoot [])
 
 binding : FnBuilder -> UOpId -> Maybe LocalDef
@@ -334,11 +334,10 @@ atSite loc = either (Left . badOperand loc . show) Right
 
 enter : Body -> Ty -> List (Ty, OwnershipMode) -> FnBuilder -> (List UOpId, FnBuilder)
 enter body ret params b =
-  let rid = b.nextRgn
-      (env, scopes) = if isIsolatedKind (bodyKind body) then (IntMap.empty, emptyScopes)
-                        else (b.current.bindings, pushScope b.current.scopes)
-      (sub, next) = openRegion rid ret params b.nextNode env scopes
-  in (map argId sub.args, { nextRgn := S rid, nextNode := next, current := sub
+  let (env, recipes) = if not (isIsolatedKind (bodyKind body)) then (b.current.bindings, b.current.recipes)
+                         else (IntMap.empty, SortedMap.empty)
+      (sub, next) = openRegion b.nextRgn ret params b.nextNode env recipes
+  in (map argId sub.args, { nextRgn $= S, nextNode := next, current := sub
                           , parents := InSub body b.current b.parents } b)
 
 export
@@ -442,10 +441,10 @@ define nd scope b =
 
 emitPure : PureKey -> FnBuilder -> (UOpId, FnBuilder)
 emitPure key b =
-  case lookupScope key b.current.scopes of
+  case SortedMap.lookup key b.current.recipes of
     Just existing => (existing, b)
     Nothing => define (recipeNode b.nextNode b.current.rgnId key)
-                      ({ scopes $= insertScope key b.nextNode } b.current) b
+                      ({ recipes $= SortedMap.insert key b.nextNode } b.current) b
 
 0 Binding : Type -> Type
 Binding r = (ins : Instruction) -> (t : Ty) -> (xs : List UOpId) ->

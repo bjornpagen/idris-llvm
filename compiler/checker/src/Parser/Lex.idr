@@ -3,8 +3,8 @@
 ||| SWAR Idris 2 source tokenizer built directly on `Typecomb.Core.Cursor`
 ||| (`SourceBuf` + `TapeWriter` + flat `TokenTape`) and `Typecomb.Lex.Swar`.
 |||
-||| Zero `Vector n Bits8` byte copies, zero `LArray` tape builders, zero `Nat`
-||| cursor arithmetic in the scanning loop, 64-bit SWAR keyword/symbol/pragma
+||| Zero `Vector n Bits8` byte copies, zero `LArray` tape builders, machine `Int`
+||| cursors in the scanning loops, 64-bit SWAR keyword/symbol/pragma
 ||| dispatch (`keywordOfBuf`/`reservedOfBuf`/`pragmaOfBuf`), and explicit group
 ||| stack for exact `ComposeNotClosing` diagnostics.
 module Parser.Lex
@@ -13,6 +13,7 @@ import Array
 import Data.Bits
 import Data.Buffer
 import Data.IORef
+import Data.List
 import Data.Nat
 import Data.String
 import Parser.Lexer.Pragma
@@ -105,20 +106,6 @@ isReservedTag : TokTag -> Bool
 isReservedTag t = t >= tokSymBase && t < tokSymEnd
 
 public export %inline
-tagAsKeyword : TokTag -> Maybe Keyword
-tagAsKeyword t =
-  if t >= tokKwBase && t < tokSymBase
-    then keywordAt (t - tokKwBase)
-    else Nothing
-
-public export %inline
-tagAsReserved : TokTag -> Maybe Reserved
-tagAsReserved t =
-  if t >= tokSymBase
-    then reservedAt (t - tokSymBase)
-    else Nothing
-
-public export %inline
 debugInfoTokTag : DebugInfo -> TokTag
 debugInfoTokTag DebugLoc  = TOK_DBG_LOC
 debugInfoTokTag DebugFile = TOK_DBG_FILE
@@ -143,30 +130,14 @@ record RawIdrisTape where
   doublePool : Vector dbCount Double
 
 ------------------------------------------------------------------------------
--- Zero-BigInt Structural Fuel for Lexer Loops
-------------------------------------------------------------------------------
-
-data LexFuel : Type where
-  LFZ : LexFuel
-  LFS : LexFuel -> LexFuel
-
-mkLFuel : Nat -> LexFuel
-mkLFuel Z = LFZ
-mkLFuel (S k) = LFS (mkLFuel k)
-
-lFuel256 : LexFuel
-lFuel256 = mkLFuel 256
-
-mkLRamp : Nat -> LexFuel -> List LexFuel
-mkLRamp Z _ = []
-mkLRamp (S k) f = f :: mkLRamp k (LFS f)
-
-lRamp22 : List LexFuel
-lRamp22 = mkLRamp 22 LFZ
-
-------------------------------------------------------------------------------
 -- Low-Level Byte & Identifier Helpers over Sentinel-Padded SourceBuf
 ------------------------------------------------------------------------------
+
+-- Every loop here reads a byte or more at each step, so the bytes it may read
+-- bound its steps (its `left`). Past the end of the file a byte reads as 0.
+%inline
+bytesFrom : SourceBuf -> Int -> Nat
+bytesFrom src p = cast (sourceLen src - p)
 
 %inline
 match2Buf : SourceBuf -> Int -> Bits8 -> Bits8 -> IO Bool
@@ -239,119 +210,41 @@ scanIdentDashFromIO src p col = do
       w <- utf8ScalarWidthIO src p b
       swarScanIdentTailIO src (p + w) (col + 1) True True True
 
-scanOpLeaf : LexFuel -> SourceBuf -> Int -> Int -> IO (Int, Bool)
-scanOpLeaf LFZ _ _ p = pure (p, True)
-scanOpLeaf (LFS k) src len p =
-  if p >= len then pure (p, False)
-  else do
-    b <- byteAtIO src p
-    if isAsciiOp b then scanOpLeaf k src len (p + 1) else pure (p, False)
+-- The end of the run of `ok` bytes that starts at `p`.
+scanRunIO : (ok : Bits8 -> Bool) -> SourceBuf -> Int -> IO Int
+scanRunIO ok src p = go (bytesFrom src p) p
+  where
+    go : (left : Nat) -> Int -> IO Int
+    go Z cur = pure cur
+    go (S k) cur = do
+      b <- byteAtIO src cur
+      if ok b then go k (cur + 1) else pure cur
 
-scanOpBin : LexFuel -> SourceBuf -> Int -> Int -> IO (Int, Bool)
-scanOpBin LFZ src len p = scanOpLeaf lFuel256 src len p
-scanOpBin (LFS k) src len p = do
-  (p1, cont) <- scanOpBin k src len p
-  if cont then scanOpBin k src len p1 else pure (p1, False)
-
-scanOpExp : List LexFuel -> SourceBuf -> Int -> Int -> IO Int
-scanOpExp [] _ _ p = pure p
-scanOpExp (f :: fs) src len p = do
-  (p1, cont) <- scanOpBin f src len p
-  if cont then scanOpExp fs src len p1 else pure p1
-
-scanOpCharsIO : SourceBuf -> Int -> IO Int
-scanOpCharsIO src p = scanOpExp lRamp22 src (sourceLen src) p
-
-scanPredRunLeaf : LexFuel -> (Bits8 -> Bool) -> SourceBuf -> Int -> Int -> IO (Int, Bool)
-scanPredRunLeaf LFZ _ _ _ p = pure (p, True)
-scanPredRunLeaf (LFS k) ok src len p =
-  if p >= len then pure (p, False)
-  else do
-    b <- byteAtIO src p
-    if ok b then scanPredRunLeaf k ok src len (p + 1) else pure (p, False)
-
-scanPredRunBin : LexFuel -> (Bits8 -> Bool) -> SourceBuf -> Int -> Int -> IO (Int, Bool)
-scanPredRunBin LFZ ok src len p = scanPredRunLeaf lFuel256 ok src len p
-scanPredRunBin (LFS k) ok src len p = do
-  (p1, cont) <- scanPredRunBin k ok src len p
-  if cont then scanPredRunBin k ok src len p1 else pure (p1, False)
-
-scanPredRunExp : List LexFuel -> (Bits8 -> Bool) -> SourceBuf -> Int -> Int -> IO Int
-scanPredRunExp [] _ _ _ p = pure p
-scanPredRunExp (f :: fs) ok src len p = do
-  (p1, cont) <- scanPredRunBin f ok src len p
-  if cont then scanPredRunExp fs ok src len p1 else pure p1
-
-scanUnderscoredLeaf : LexFuel -> (Bits8 -> Bool) -> SourceBuf -> Int -> Int -> IO (Int, Bool)
-scanUnderscoredLeaf LFZ _ _ _ p = pure (p, True)
-scanUnderscoredLeaf (LFS k) ok src len p =
-  if p >= len then pure (p, False)
-  else do
-    b <- byteAtIO src p
-    if ok b then scanUnderscoredLeaf k ok src len (p + 1)
-      else if b == 95 && p + 1 < len then do
-        b1 <- byteAtIO src (p + 1)
-        if ok b1 then scanUnderscoredLeaf k ok src len (p + 2) else pure (p, False)
-      else pure (p, False)
-
-scanUnderscoredBin : LexFuel -> (Bits8 -> Bool) -> SourceBuf -> Int -> Int -> IO (Int, Bool)
-scanUnderscoredBin LFZ ok src len p = scanUnderscoredLeaf lFuel256 ok src len p
-scanUnderscoredBin (LFS k) ok src len p = do
-  (p1, cont) <- scanUnderscoredBin k ok src len p
-  if cont then scanUnderscoredBin k ok src len p1 else pure (p1, False)
-
-scanUnderscoredExp : List LexFuel -> (Bits8 -> Bool) -> SourceBuf -> Int -> Int -> IO Int
-scanUnderscoredExp [] _ _ _ p = pure p
-scanUnderscoredExp (f :: fs) ok src len p = do
-  (p1, cont) <- scanUnderscoredBin f ok src len p
-  if cont then scanUnderscoredExp fs ok src len p1 else pure p1
-
-scanUnderscoredIO : (Bits8 -> Bool) -> SourceBuf -> Int -> IO Int
-scanUnderscoredIO ok src p = scanUnderscoredExp lRamp22 ok src (sourceLen src) (p + 1)
+-- The end of the digits from `p`, where one `_` may stand before a digit.
+scanUnderscoredIO : (ok : Bits8 -> Bool) -> SourceBuf -> Int -> IO Int
+scanUnderscoredIO ok src p = go (bytesFrom src (p + 1)) (p + 1)
+  where
+    go : (left : Nat) -> Int -> IO Int
+    go Z cur = pure cur
+    go (S k) cur = do
+      b  <- byteAtIO src cur
+      b1 <- byteAtIO src (cur + 1)
+      if ok b || (b == 95 && ok b1) then go k (cur + 1) else pure cur
 
 ------------------------------------------------------------------------------
 -- Namespaced Identifiers (`Cap (. Cap)* (. ident)?`)
 ------------------------------------------------------------------------------
 
-scanNsLeaf : LexFuel -> SourceBuf -> Int -> Int -> Int -> Bool -> IO (Int, Int, Bool, Bool)
-scanNsLeaf LFZ _ _ cur curCol hasDot = pure (cur, curCol, hasDot, True)
-scanNsLeaf (LFS k) src len cur curCol hasDot =
-  if cur >= len then pure (cur, curCol, hasDot, False)
-  else do
-    b <- byteAtIO src cur
-    if b /= 46 then pure (cur, curCol, hasDot, False)
-      else do
-        let afterDot = cur + 1
-        cap <- isCapStartBufIO src afterDot
-        if cap
-          then do
-            (segEnd, segCol) <- scanIdentFromIO src afterDot (curCol + 1)
-            if segEnd < len
-              then do
-                bNext <- byteAtIO src segEnd
-                if bNext == 46
-                  then scanNsLeaf k src len segEnd segCol True
-                  else pure (segEnd, segCol, True, False)
-              else pure (segEnd, segCol, True, False)
-          else do
-            idOk <- isIdentStartBufIO src afterDot
-            if idOk
-              then do
-                (segEnd, segCol) <- scanIdentFromIO src afterDot (curCol + 1)
-                pure (segEnd, segCol, True, False)
-              else pure (cur, curCol, hasDot, False)
-
-scanNsBin : LexFuel -> SourceBuf -> Int -> Int -> Int -> Bool -> IO (Int, Int, Bool, Bool)
-scanNsBin LFZ src len p c hd = scanNsLeaf lFuel256 src len p c hd
-scanNsBin (LFS k) src len p c hd = do
-  (p1, c1, hd1, cont) <- scanNsBin k src len p c hd
-  if cont then scanNsBin k src len p1 c1 hd1 else pure (p1, c1, hd1, False)
-
-scanNsExp : List LexFuel -> SourceBuf -> Int -> Int -> Int -> Bool -> IO (Int, Int, Bool)
-scanNsExp [] _ _ p c hd = pure (p, c, hd)
-scanNsExp (f :: fs) src len p c hd = do
-  (p1, c1, hd1, cont) <- scanNsBin f src len p c hd
-  if cont then scanNsExp fs src len p1 c1 hd1 else pure (p1, c1, hd1)
+scanNs : (left : Nat) -> SourceBuf -> Int -> Int -> Bool -> IO (Int, Int, Bool)
+scanNs Z _ cur curCol hasDot = pure (cur, curCol, hasDot)
+scanNs (S k) src cur curCol hasDot = do
+  b <- byteAtIO src cur
+  named <- if b == 46 then isIdentStartBufIO src (cur + 1) else pure False
+  if not named then pure (cur, curCol, hasDot)
+    else do
+      cap <- isCapStartBufIO src (cur + 1)
+      (segEnd, segCol) <- scanIdentFromIO src (cur + 1) (curCol + 1)
+      if cap then scanNs k src segEnd segCol True else pure (segEnd, segCol, True)
 
 ||| Scan a namespaced identifier starting at `p` (precondition: `isCapStartBufIO src p`).
 ||| Returns `(endPos, endCol, hasDot)`.
@@ -359,63 +252,11 @@ export
 scanNamespacedIdentIO : SourceBuf -> Int -> Int -> IO (Int, Int, Bool)
 scanNamespacedIdentIO src p col = do
   (p1, c1) <- scanIdentFromIO src p col
-  scanNsExp lRamp22 src (sourceLen src) p1 c1 False
+  scanNs (bytesFrom src p1) src p1 c1 False
 
 ------------------------------------------------------------------------------
 -- Character Literals (All 34 Control Names + \x / \o / \DEC + Escaped Scalars)
 ------------------------------------------------------------------------------
-
-matchControlEscapeIO : SourceBuf -> Int -> IO (Maybe Int)
-matchControlEscapeIO src p = do
-  let len = sourceLen src
-  if p + 2 > len
-    then pure Nothing
-    else do
-      b0 <- byteAtIO src p
-      b1 <- byteAtIO src (p + 1)
-      let check2 : Maybe Int
-          check2 = case (b0, b1) of
-            (66, 83) => Just 2 -- BS
-            (72, 84) => Just 2 -- HT
-            (76, 70) => Just 2 -- LF
-            (86, 84) => Just 2 -- VT
-            (70, 70) => Just 2 -- FF
-            (67, 82) => Just 2 -- CR
-            (83, 79) => Just 2 -- SO
-            (83, 73) => Just 2 -- SI
-            (69, 77) => Just 2 -- EM
-            (70, 83) => Just 2 -- FS
-            (71, 83) => Just 2 -- GS
-            (82, 83) => Just 2 -- RS
-            (85, 83) => Just 2 -- US
-            (83, 80) => Just 2 -- SP
-            _        => Nothing
-      if p + 3 <= len
-        then do
-          b2 <- byteAtIO src (p + 2)
-          case (b0, b1, b2) of
-            (78, 85, 76) => pure (Just 3) -- NUL
-            (83, 79, 72) => pure (Just 3) -- SOH
-            (83, 84, 88) => pure (Just 3) -- STX
-            (69, 84, 88) => pure (Just 3) -- ETX
-            (69, 79, 84) => pure (Just 3) -- EOT
-            (69, 78, 81) => pure (Just 3) -- ENQ
-            (65, 67, 75) => pure (Just 3) -- ACK
-            (66, 69, 76) => pure (Just 3) -- BEL
-            (68, 76, 69) => pure (Just 3) -- DLE
-            (68, 67, 49) => pure (Just 3) -- DC1
-            (68, 67, 50) => pure (Just 3) -- DC2
-            (68, 67, 51) => pure (Just 3) -- DC3
-            (68, 67, 52) => pure (Just 3) -- DC4
-            (78, 65, 75) => pure (Just 3) -- NAK
-            (83, 89, 78) => pure (Just 3) -- SYN
-            (69, 84, 66) => pure (Just 3) -- ETB
-            (67, 65, 78) => pure (Just 3) -- CAN
-            (83, 85, 66) => pure (Just 3) -- SUB
-            (69, 83, 67) => pure (Just 3) -- ESC
-            (68, 69, 76) => pure (Just 3) -- DEL
-            _            => pure check2
-        else pure check2
 
 scanCharLitIO : SourceBuf -> Int -> Int -> Int -> IO (Maybe ScanPos)
 scanCharLitIO src p line col = do
@@ -432,9 +273,10 @@ scanCharLitIO src p line col = do
             let p2 = p1 + 1
             if p2 >= len
               then pure Nothing
-              else case !(matchControlEscapeIO src p2) of
-                Just w => do
-                  let qPos = p2 + w
+              else case controlEscape !(byteAtIO src p2) !(byteAtIO src (p2 + 1)) !(byteAtIO src (p2 + 2)) of
+                Just (n, _) => do
+                  let w : Int = cast n
+                      qPos = p2 + w
                   if qPos < len
                     then do
                       bq <- byteAtIO src qPos
@@ -447,7 +289,7 @@ scanCharLitIO src p line col = do
                       b3 <- byteAtIO src (p2 + 1)
                       if isAsciiHex b3
                         then do
-                          endD <- scanPredRunExp lRamp22 isAsciiHex src len (p2 + 1)
+                          endD <- scanRunIO isAsciiHex src (p2 + 1)
                           if endD < len
                             then do
                               bq <- byteAtIO src endD
@@ -459,7 +301,7 @@ scanCharLitIO src p line col = do
                         b3 <- byteAtIO src (p2 + 1)
                         if isAsciiOct b3
                           then do
-                            endD <- scanPredRunExp lRamp22 isAsciiOct src len (p2 + 1)
+                            endD <- scanRunIO isAsciiOct src (p2 + 1)
                             if endD < len
                               then do
                                 bq <- byteAtIO src endD
@@ -508,106 +350,16 @@ bcStateIdx BCDoubleDash = 3
 isBCPlain : Bits8 -> Bool
 isBCPlain b = b /= 45 && b /= 123 && b /= 34 && b /= 39
 
-hasBraceBeforeDashesIO : LexFuel -> SourceBuf -> Int -> Int -> IO Bool
-hasBraceBeforeDashesIO LFZ _ _ _ = pure False
-hasBraceBeforeDashesIO (LFS k) src lo pos =
-  if pos <= lo then pure False
-  else do
-    let prev = pos - 1
-    bp <- byteAtIO src prev
-    if bp == 45 then hasBraceBeforeDashesIO k src lo prev
-      else pure (bp == 123)
-
-eofLineAcceptsIO : SourceBuf -> Int -> IO Bool
-eofLineAcceptsIO src lo = do
-  let len = sourceLen src
-  if lo >= len
-    then pure False
-    else do
-      let lastPos = len - 1
-      bLast <- byteAtIO src lastPos
-      if isBCPlain bLast then pure True
-        else if bLast == 45 then hasBraceBeforeDashesIO (mkLFuel (cast (lastPos - lo))) src lo lastPos
-        else pure False
-
-countScalarsBetweenIO : SourceBuf -> Int -> Int -> IO Int
-countScalarsBetweenIO src lo hi = go lRamp22 lo 0
-  where
-    leaf : LexFuel -> Int -> Int -> IO (Int, Int, Bool)
-    leaf LFZ p acc = pure (p, acc, True)
-    leaf (LFS k) p acc =
-      if p >= hi then pure (p, acc, False)
-      else do
-        b <- byteAtIO src p
-        if b < 0x80 then leaf k (p + 1) (acc + 1)
-          else do
-            w <- utf8ScalarWidthIO src p b
-            leaf k (p + w) (acc + 1)
-
-    bin : LexFuel -> Int -> Int -> IO (Int, Int, Bool)
-    bin LFZ p acc = leaf lFuel256 p acc
-    bin (LFS k) p acc = do
-      (p1, a1, cont) <- bin k p acc
-      if cont then bin k p1 a1 else pure (p1, a1, False)
-
-    go : List LexFuel -> Int -> Int -> IO Int
-    go [] _ acc = pure acc
-    go (f :: fs) p acc = do
-      (p1, a1, cont) <- bin f p acc
-      if cont then go fs p1 a1 else pure a1
-
-findLastDashCloseIO : SourceBuf -> Int -> Int -> IO (Maybe Int)
-findLastDashCloseIO src lo hi = go lRamp22 lo Nothing
-  where
-    leaf : LexFuel -> Int -> Maybe Int -> IO (Int, Maybe Int, Bool)
-    leaf LFZ p best = pure (p, best, True)
-    leaf (LFS k) p best =
-      if p + 1 >= hi then pure (p, best, False)
-      else do
-        b0 <- byteAtIO src p
-        if b0 == 45
-          then do
-            b1 <- byteAtIO src (p + 1)
-            let best' = if b1 == 125 then Just (p + 2) else best
-            leaf k (p + 1) best'
-          else leaf k (p + 1) best
-
-    bin : LexFuel -> Int -> Maybe Int -> IO (Int, Maybe Int, Bool)
-    bin LFZ p best = leaf lFuel256 p best
-    bin (LFS k) p best = do
-      (p1, b1, cont) <- bin k p best
-      if cont then bin k p1 b1 else pure (p1, b1, False)
-
-    go : List LexFuel -> Int -> Maybe Int -> IO (Maybe Int)
-    go [] _ best = pure best
-    go (f :: fs) p best = do
-      (p1, b1, cont) <- bin f p best
-      if cont then go fs p1 b1 else pure b1
-
 data FastBCRes = FastHit ScanPos | FastFail | FastRetry
 
 initMemoInt32 : Buffer -> Int -> IO ()
-initMemoInt32 buf nCells = go lRamp22 0
+initMemoInt32 buf nCells = go (cast nCells) 0
   where
-    leaf : LexFuel -> Int -> IO (Int, Bool)
-    leaf LFZ i = pure (i, True)
-    leaf (LFS k) i =
-      if i >= nCells then pure (i, False)
-      else do
-        setInt32 buf (prim__shl_Int i 2) 2147483647
-        leaf k (i + 1)
-
-    bin : LexFuel -> Int -> IO (Int, Bool)
-    bin LFZ i = leaf lFuel256 i
-    bin (LFS k) i = do
-      (i1, cont) <- bin k i
-      if cont then bin k i1 else pure (i1, False)
-
-    go : List LexFuel -> Int -> IO ()
-    go [] _ = pure ()
-    go (f :: fs) i = do
-      (i1, cont) <- bin f i
-      if cont then go fs i1 else pure ()
+    go : (left : Nat) -> Int -> IO ()
+    go Z _ = pure ()
+    go (S k) i = do
+      setInt32 buf (prim__shl_Int i 2) 2147483647
+      go k (i + 1)
 
 0 minusLteRight : (a, r : Nat) -> LTE (minus r a) r
 minusLteRight _     Z     = LTEZero
@@ -683,34 +435,14 @@ scanBCMemoGo src len memo st depth cur l c (S r) (Access rec) =
             let afterD = cur + extra
                 cD     = c + extra
                 tryLine : IO (Maybe ScanPos)
+                -- A line comment that runs to the end of the file closes nothing,
+                -- so `BCDash` then reads its dashes one by one.
                 tryLine = do
-                  (eolPos, eolCol) <- swarScanToEolIO src afterD cD
-                  if eolPos >= len
-                    then do
-                      okEof <- eofLineAcceptsIO src afterD
-                      if okEof
-                        then pure (Just (MkScanPos len l eolCol))
-                        else if depth <= 0
-                          then case !(findLastDashCloseIO src afterD len) of
-                            Just closeEnd => do
-                              dc <- countScalarsBetweenIO src afterD closeEnd
-                              pure (Just (MkScanPos closeEnd l (cD + dc)))
-                            Nothing => pure Nothing
-                          else pure Nothing
-                    else do
-                      let nxt = eolPos + 1
-                      if nxt >= len
-                        then pure (Just (MkScanPos nxt (l + 1) 0))
-                        else case !(stepTo BCBody depth nxt (l + 1) 0) of
-                          Just sp => pure (Just sp)
-                          Nothing =>
-                            if depth <= 0
-                              then case !(findLastDashCloseIO src afterD eolPos) of
-                                Just closeEnd => do
-                                  dc <- countScalarsBetweenIO src afterD closeEnd
-                                  pure (Just (MkScanPos closeEnd l (cD + dc)))
-                                Nothing => pure Nothing
-                              else pure Nothing
+                  (eolPos, _) <- swarScanToEolIO src afterD cD
+                  let nxt = eolPos + 1
+                  if eolPos >= len then pure Nothing
+                    else if nxt >= len then pure (Just (MkScanPos nxt (l + 1) 0))
+                    else stepTo BCBody depth nxt (l + 1) 0
             if afterD < len
               then do
                 bA <- byteAtIO src afterD
@@ -738,39 +470,31 @@ runBlockCommentMemoIO src startBody line startCol = do
   let rem0 : Nat = if startBody < len then cast (len - startBody) else Z
   scanBCMemoGo src len memo BCBody 0 startBody line startCol rem0 (wellFounded rem0)
 
-record FastBCState where
-  constructor MkFastBCState
-  fbcSt    : BCState
-  fbcDepth : Int
-  fbcAmbig : Bool
-  fbcCur   : Int
-  fbcLine  : Int
-  fbcCol   : Int
-
-scanBCFastLeaf : LexFuel -> SourceBuf -> Int -> FastBCState -> IO (Either FastBCRes FastBCState)
-scanBCFastLeaf LFZ _ _ st = pure (Right st)
-scanBCFastLeaf (LFS k) src len (MkFastBCState st depth ambig cur l c) =
-  if cur >= len then pure (Left (if ambig then FastRetry else FastFail))
+scanBCFast : (left : Nat) -> SourceBuf -> Int -> BCState -> (depth : Int) -> (ambig : Bool) ->
+             (cur, l, c : Int) -> IO FastBCRes
+scanBCFast Z _ _ _ _ ambig _ _ _ = pure (if ambig then FastRetry else FastFail)
+scanBCFast (S k) src len st depth ambig cur l c =
+  if cur >= len then pure (if ambig then FastRetry else FastFail)
   else do
     b <- byteAtIO src cur
-    let runBody : Bool -> IO (Either FastBCRes FastBCState)
-        runBody am =
+    let runBody : IO FastBCRes
+        runBody =
           if isBCPlain b then do
             MkScanPos nxt l' c' <- swarScanUntil4IO src cur l c 0 45 123 34 39
-            if nxt >= len then pure (Left (FastHit (MkScanPos nxt l' c')))
-              else scanBCFastLeaf k src len (MkFastBCState BCBody depth am nxt l' c')
-          else if b == 123 then scanBCFastLeaf k src len (MkFastBCState BCBrace depth am (cur + 1) l (c + 1))
-          else if b == 45  then scanBCFastLeaf k src len (MkFastBCState BCDash  depth am (cur + 1) l (c + 1))
+            if nxt >= len then pure (FastHit (MkScanPos nxt l' c'))
+              else scanBCFast k src len BCBody depth ambig nxt l' c'
+          else if b == 123 then scanBCFast k src len BCBrace depth ambig (cur + 1) l (c + 1)
+          else if b == 45  then scanBCFast k src len BCDash depth ambig (cur + 1) l (c + 1)
           else if b == 39  then
             case !(scanCharLitIO src cur l c) of
-              Just (MkScanPos nxt l' c') => scanBCFastLeaf k src len (MkFastBCState BCBody depth am nxt l' c')
-              Nothing => scanBCFastLeaf k src len (MkFastBCState BCBody depth am (cur + 1) l (c + 1))
+              Just (MkScanPos nxt l' c') => scanBCFast k src len BCBody depth ambig nxt l' c'
+              Nothing => scanBCFast k src len BCBody depth ambig (cur + 1) l (c + 1)
           else
             case !(swarScanPlainStringIO src cur l c 0) of
-              Just (MkScanPos nxt l' c') => scanBCFastLeaf k src len (MkFastBCState BCBody depth am nxt l' c')
-              Nothing => pure (Left (if am then FastRetry else FastFail))
+              Just (MkScanPos nxt l' c') => scanBCFast k src len BCBody depth ambig nxt l' c'
+              Nothing => pure (if ambig then FastRetry else FastFail)
     case st of
-      BCBody => runBody ambig
+      BCBody => runBody
       BCBrace =>
         if b == 45
           then do
@@ -778,47 +502,30 @@ scanBCFastLeaf (LFS k) src len (MkFastBCState st depth ambig cur l c) =
             let dashes = 1 + extra
                 nxt    = cur + dashes
                 c'     = c + dashes
-            if nxt >= len then pure (Left (FastHit (MkScanPos nxt l c')))
-              else scanBCFastLeaf k src len (MkFastBCState BCDash (depth + 1) True nxt l c')
-          else runBody ambig
+            if nxt >= len then pure (FastHit (MkScanPos nxt l c'))
+              else scanBCFast k src len BCDash (depth + 1) True nxt l c'
+          else runBody
       BCDash =>
-        if b == 45 then scanBCFastLeaf k src len (MkFastBCState BCDoubleDash depth True (cur + 1) l (c + 1))
+        if b == 45 then scanBCFast k src len BCDoubleDash depth True (cur + 1) l (c + 1)
         else if b == 125 then
-          if depth <= 0 then pure (Left (FastHit (MkScanPos (cur + 1) l (c + 1))))
-            else scanBCFastLeaf k src len (MkFastBCState BCBody (depth - 1) True (cur + 1) l (c + 1))
-        else runBody ambig
+          if depth <= 0 then pure (FastHit (MkScanPos (cur + 1) l (c + 1)))
+            else scanBCFast k src len BCBody (depth - 1) True (cur + 1) l (c + 1)
+        else runBody
       BCDoubleDash => do
         extra <- swarCountByteIO src cur 45
         let afterD = cur + extra
             cD     = c + extra
         closeHit <- if afterD < len then do bA <- byteAtIO src afterD; pure (bA == 125) else pure False
         if closeHit then
-          if depth <= 0 then pure (Left (FastHit (MkScanPos (afterD + 1) l (cD + 1))))
-            else scanBCFastLeaf k src len (MkFastBCState BCBody (depth - 1) True (afterD + 1) l (cD + 1))
+          if depth <= 0 then pure (FastHit (MkScanPos (afterD + 1) l (cD + 1)))
+            else scanBCFast k src len BCBody (depth - 1) True (afterD + 1) l (cD + 1)
           else do
-            (eolPos, eolCol) <- swarScanToEolIO src afterD cD
-            if eolPos >= len
-              then do
-                okEof <- eofLineAcceptsIO src afterD
-                pure (Left (if okEof then FastHit (MkScanPos len l eolCol) else FastRetry))
+            (eolPos, _) <- swarScanToEolIO src afterD cD
+            if eolPos >= len then pure FastRetry
               else do
                 let nxt = eolPos + 1
-                if nxt >= len then pure (Left (FastHit (MkScanPos nxt (l + 1) 0)))
-                  else scanBCFastLeaf k src len (MkFastBCState BCBody depth True nxt (l + 1) 0)
-
-scanBCFastBin : LexFuel -> SourceBuf -> Int -> FastBCState -> IO (Either FastBCRes FastBCState)
-scanBCFastBin LFZ src len st = scanBCFastLeaf lFuel256 src len st
-scanBCFastBin (LFS k) src len st =
-  case !(scanBCFastBin k src len st) of
-    Left r    => pure (Left r)
-    Right st1 => scanBCFastBin k src len st1
-
-scanBCFastExp : List LexFuel -> SourceBuf -> Int -> FastBCState -> IO FastBCRes
-scanBCFastExp [] _ _ _ = pure FastRetry
-scanBCFastExp (f :: fs) src len st =
-  case !(scanBCFastBin f src len st) of
-    Left r    => pure r
-    Right st1 => scanBCFastExp fs src len st1
+                if nxt >= len then pure (FastHit (MkScanPos nxt (l + 1) 0))
+                  else scanBCFast k src len BCBody depth True nxt (l + 1) 0
 
 ||| Scan a nested Idris 2 block comment starting at `"{-"` (`pos`), using an
 ||| 8-byte SWAR fast path and a cold memoized PEG fallback.
@@ -831,7 +538,7 @@ scanBlockCommentIO src pos line col = do
   let startBody = afterOpen + extraDashes
       startCol  = col + 2 + extraDashes
   if startBody >= len then pure (Just (MkScanPos startBody line startCol))
-    else case !(scanBCFastExp lRamp22 src len (MkFastBCState BCBody 0 False startBody line startCol)) of
+    else case !(scanBCFast (bytesFrom src startBody) src len BCBody 0 False startBody line startCol) of
       FastHit sp => pure (Just sp)
       FastFail   => pure Nothing
       FastRetry  => runBlockCommentMemoIO src startBody line startCol
@@ -877,34 +584,16 @@ scanDoubleLitIO src p = do
     else pure Nothing
 
 skipInlineSpacesIO : SourceBuf -> Int -> Int -> IO (Int, Int)
-skipInlineSpacesIO src p col = go lRamp22 p col
+skipInlineSpacesIO src p col = go (bytesFrom src p) p col
   where
-    leaf : LexFuel -> Int -> Int -> IO (Int, Int, Bool)
-    leaf LFZ cur c = pure (cur, c, True)
-    leaf (LFS k) cur c =
-      if cur >= sourceLen src then pure (cur, c, False)
-      else do
-        b <- byteAtIO src cur
-        if b == 32 || b == 9 || b == 11 || b == 12
-          then leaf k (cur + 1) (c + 1)
-          else if b == 0xC2 then do
-            nbsp <- isUtf8NbspIO src cur b
-            if nbsp && cur + 2 <= sourceLen src
-              then leaf k (cur + 2) (c + 1)
-              else pure (cur, c, False)
-          else pure (cur, c, False)
-
-    bin : LexFuel -> Int -> Int -> IO (Int, Int, Bool)
-    bin LFZ cur c = leaf lFuel256 cur c
-    bin (LFS k) cur c = do
-      (p1, c1, cont) <- bin k cur c
-      if cont then bin k p1 c1 else pure (p1, c1, False)
-
-    go : List LexFuel -> Int -> Int -> IO (Int, Int)
-    go [] cur c = pure (cur, c)
-    go (f :: fs) cur c = do
-      (p1, c1, cont) <- bin f cur c
-      if cont then go fs p1 c1 else pure (p1, c1)
+    go : (left : Nat) -> Int -> Int -> IO (Int, Int)
+    go Z cur c = pure (cur, c)
+    go (S k) cur c = do
+      b <- byteAtIO src cur
+      nbsp <- isUtf8NbspIO src cur b
+      if b == 32 || b == 9 || b == 11 || b == 12 then go k (cur + 1) (c + 1)
+        else if nbsp then go k (cur + 2) (c + 1)
+        else pure (cur, c)
 
 matchNewlineIO : SourceBuf -> Int -> Int -> Int -> IO (Maybe ScanPos)
 matchNewlineIO src p line col =
@@ -939,7 +628,7 @@ scanCgDirectiveIO src p line col = do
   MkScanPos sp1 l1 c1 <- swarSkipSpacesIO src p3 line c3 0 True
   if sp1 == p3 then fallback p3 c3
     else do
-      anEnd <- scanPredRunExp lRamp22 isAsciiAlphaNum src len sp1
+      anEnd <- scanRunIO isAsciiAlphaNum src sp1
       if anEnd == sp1 then fallback p3 c3
         else do
           let c2 = c1 + (anEnd - sp1)
@@ -993,56 +682,42 @@ isStringInterpIO src k p =
   else pure False
 
 scanStringPieceIO : SourceBuf -> Bool -> Int -> Int -> Int -> Int -> IO StrScanRes
-scanStringPieceIO src isMulti k p line col = go lRamp22 p line col False
+scanStringPieceIO src isMulti k p line col = go (bytesFrom src p) p line col False
   where
     len : Int
     len = sourceLen src
 
-    leaf : LexFuel -> Int -> Int -> Int -> Bool -> IO (StrScanRes, Bool)
-    leaf LFZ cur l c esc = pure (MkStrScanRes cur l c esc, True)
-    leaf (LFS f) cur l c esc =
-      if cur >= len then pure (MkStrScanRes cur l c esc, False)
-      else do
-        -- SWAR fast-skip over plain non-special bytes (`\`, `"`, `\n`, `\r`).
-        MkScanPos p1 l1 c1 <- swarScanUntil4IO src cur l c 0 92 34 10 13
-        if p1 >= len then pure (MkStrScanRes p1 l1 c1 esc, False)
-          else do
-            b <- byteAtIO src p1
-            if b == 92
-              then do
-                let escBody = p1 + 1 + k
-                okH <- if escBody < len then matchRepeatBuf src (p1 + 1) 35 k else pure False
-                if okH
-                  then do
-                    eb <- byteAtIO src escBody
-                    if eb == 123
-                      then pure (MkStrScanRes p1 l1 c1 esc, False)
-                      else do
-                        MkScanPos p2 l2 c2 <- stepScalarIO src escBody l1 (c1 + 1 + k) 0
-                        leaf f p2 l2 c2 True
-                  else leaf f (p1 + 1) l1 (c1 + 1) esc
-              else if b == 34
+    go : (left : Nat) -> Int -> Int -> Int -> Bool -> IO StrScanRes
+    go Z cur l c esc = pure (MkStrScanRes cur l c esc)
+    go (S k') cur l c esc = do
+      -- SWAR fast-skip over plain non-special bytes (`\`, `"`, `\n`, `\r`).
+      MkScanPos p1 l1 c1 <- swarScanUntil4IO src cur l c 0 92 34 10 13
+      if p1 >= len then pure (MkStrScanRes p1 l1 c1 esc)
+        else do
+          b <- byteAtIO src p1
+          if b == 92
+            then do
+              let escBody = p1 + 1 + k
+              okH <- if escBody < len then matchRepeatBuf src (p1 + 1) 35 k else pure False
+              if okH
                 then do
-                  cl <- isStringCloserIO src isMulti k p1
-                  if cl then pure (MkStrScanRes p1 l1 c1 esc, False)
-                    else leaf f (p1 + 1) l1 (c1 + 1) esc
-              else if not isMulti && (b == 10 || b == 13)
-                then pure (MkStrScanRes p1 l1 c1 esc, False)
-              else if b == 10
-                then leaf f (p1 + 1) (l1 + 1) 0 esc
-              else leaf f (p1 + 1) l1 (c1 + 1) esc
-
-    bin : LexFuel -> Int -> Int -> Int -> Bool -> IO (StrScanRes, Bool)
-    bin LFZ cur l c esc = leaf lFuel256 cur l c esc
-    bin (LFS f) cur l c esc = do
-      (r1, cont) <- bin f cur l c esc
-      if cont then bin f r1.endPos r1.endLine r1.endCol r1.hasEsc else pure (r1, False)
-
-    go : List LexFuel -> Int -> Int -> Int -> Bool -> IO StrScanRes
-    go [] cur l c esc = pure (MkStrScanRes cur l c esc)
-    go (f :: fs) cur l c esc = do
-      (r1, cont) <- bin f cur l c esc
-      if cont then go fs r1.endPos r1.endLine r1.endCol r1.hasEsc else pure r1
+                  eb <- byteAtIO src escBody
+                  if eb == 123
+                    then pure (MkStrScanRes p1 l1 c1 esc)
+                    else do
+                      MkScanPos p2 l2 c2 <- stepScalarIO src escBody l1 (c1 + 1 + k) 0
+                      go k' p2 l2 c2 True
+                else go k' (p1 + 1) l1 (c1 + 1) esc
+            else if b == 34
+              then do
+                cl <- isStringCloserIO src isMulti k p1
+                if cl then pure (MkStrScanRes p1 l1 c1 esc)
+                  else go k' (p1 + 1) l1 (c1 + 1) esc
+            else if not isMulti && (b == 10 || b == 13)
+              then pure (MkStrScanRes p1 l1 c1 esc)
+            else if b == 10
+              then go k' (p1 + 1) (l1 + 1) 0 esc
+            else go k' (p1 + 1) l1 (c1 + 1) esc
 
 -- Single 64-bit load matcher for `__LOC__`, `__FILE__`, `__LINE__`, `__COL__`.
 matchDebugInfoIO : SourceBuf -> Int -> IO (Maybe (DebugInfo, Int))
@@ -1090,44 +765,37 @@ record LexCtx where
   lcDblCnt   : IORef Int
   lcDbls     : IORef (SnocList Double)
 
-record LexState where
-  constructor MkLexState
-  lsTw   : TapeWriter
-  lsStk  : List GroupFrame
-  lsPos  : Int
-  lsLine : Int
-  lsCol  : Int
-
-data StepDone
-  = LexDone TapeWriter Int Int
+-- What a step at the cursor did: a token or a blank read and the state after it,
+-- or nothing, since no rule applies there.
+data LexStep
+  = LexMore TapeWriter (List GroupFrame) Int Int Int
   | LexFail StopReason
 
-%inline
-lexUnclosed : GroupFrame -> StepDone
-lexUnclosed top = LexFail (ComposeNotClosing (unpackPos top.openSLC) (unpackPos top.openELC))
+unclosed : GroupFrame -> StopReason
+unclosed top = ComposeNotClosing (unpackPos top.openSLC) (unpackPos top.openELC)
 
 %inline
-advLex : TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Int -> IO (Either StepDone LexState)
+advLex : TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Int -> IO LexStep
 advLex tw stk' p nxt l' c' =
-  if nxt <= p then pure (Left (LexFail (NoRuleApply l' c')))
-  else pure (Right (MkLexState tw stk' nxt l' c'))
+  if nxt <= p then pure (LexFail (NoRuleApply l' c'))
+  else pure (LexMore tw stk' nxt l' c')
 
 %inline
 emitFixedLex : TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits64 -> TokTag -> Int ->
-               IO (Either StepDone LexState)
+               IO LexStep
 emitFixedLex tw stk p line col sLC tok w = do
   let endC = col + w
   tw' <- pushTapeTokIO tw tok 0 p w sLC (packLC line endC)
-  pure (Right (MkLexState tw' stk (p + w) line endC))
+  pure (LexMore tw' stk (p + w) line endC)
 
 %inline
 openGroupLex : TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits64 -> CloseKind -> TokTag -> Int ->
-               IO (Either StepDone LexState)
+               IO LexStep
 openGroupLex tw stk p line col sLC ck tok w = do
   let endC = col + w
       eLC  = packLC line endC
   tw' <- pushTapeTokIO tw tok 0 p w sLC eLC
-  pure (Right (MkLexState tw' (MkGroupFrame ck sLC eLC :: stk) (p + w) line endC))
+  pure (LexMore tw' (MkGroupFrame ck sLC eLC :: stk) (p + w) line endC)
 
 %inline
 emitIntLex : LexCtx -> TapeWriter -> Integer -> Int -> Int -> Bits64 -> Bits64 -> IO TapeWriter
@@ -1165,15 +833,15 @@ emitIdentOrKwLex ctx tw p endP sLC eLC = do
     Nothing => pushTapeTokIO tw TOK_IDENT 0 p blen sLC eLC
 
 emitOpLex : LexCtx -> TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits64 ->
-            IO (Either StepDone LexState)
+            IO LexStep
 emitOpLex ctx tw stk p line col sLC = do
-  endP <- scanOpCharsIO ctx.lcSrc p
+  endP <- scanRunIO isAsciiOp ctx.lcSrc p
   let endC = col + (endP - p)
   tw' <- emitValidSymbolLex ctx tw p endP sLC (packLC line endC)
   advLex tw' stk p endP line endC
 
 emitIntRangeLex : LexCtx -> TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits64 ->
-                  Int -> Int -> Integer -> IO (Either StepDone LexState)
+                  Int -> Int -> Integer -> IO LexStep
 emitIntRangeLex ctx tw stk p line col sLC digStart endP base = do
   let endC = col + (endP - p)
   val <- parseRadixIntIO ctx.lcSrc digStart endP base
@@ -1181,7 +849,7 @@ emitIntRangeLex ctx tw stk p line col sLC digStart endP base = do
   advLex tw' stk p endP line endC
 
 dispatchNormalIO : LexCtx -> TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits8 ->
-                   IO (Either StepDone LexState)
+                   IO LexStep
 dispatchNormalIO ctx tw stk p line col b = do
   let src = ctx.lcSrc
       len = ctx.lcLen
@@ -1436,7 +1104,7 @@ dispatchNormalIO ctx tw stk p line col b = do
       advLex tw' stk p (p + 1) line (col + 1)
 
 dispatchStringIO : LexCtx -> TapeWriter -> Bool -> Int -> GroupFrame -> List GroupFrame ->
-                   Int -> Int -> Int -> IO (Either StepDone LexState)
+                   Int -> Int -> Int -> IO LexStep
 dispatchStringIO ctx tw isMulti k top rest p line col = do
   let src = ctx.lcSrc
       len = ctx.lcLen
@@ -1454,7 +1122,7 @@ dispatchStringIO ctx tw isMulti k top rest p line col = do
       let closerLen = if isMulti then 3 + k else 1 + k
           endC = col + closerLen
       tw' <- pushTapeTokIO tw TOK_STR_END 0 p closerLen sLC (packLC line endC)
-      pure (Right (MkLexState tw' rest (p + closerLen) line endC))
+      pure (LexMore tw' rest (p + closerLen) line endC)
     else do
       isInt <- isStringInterpIO src k p
       if isInt
@@ -1463,75 +1131,65 @@ dispatchStringIO ctx tw isMulti k top rest p line col = do
               endC = col + iLen
               eLC  = packLC line endC
           tw' <- pushTapeTokIO tw TOK_INTERP_BEGIN 0 p iLen sLC eLC
-          pure (Right (MkLexState tw' (MkGroupFrame CloseInterp sLC eLC :: top :: rest) (p + iLen) line endC))
+          pure (LexMore tw' (MkGroupFrame CloseInterp sLC eLC :: top :: rest) (p + iLen) line endC)
         else do
           MkStrScanRes endP endL endC hasEsc <- scanStringPieceIO src isMulti k p line col
           if endP > p
             then do
               let tag = if hasEsc then TOK_STR_ESC else TOK_STR_RAW
               tw' <- pushTapeTokIO tw tag 0 p (endP - p) sLC (packLC endL endC)
-              pure (Right (MkLexState tw' (top :: rest) endP endL endC))
-            else pure (Left (lexUnclosed top))
+              pure (LexMore tw' (top :: rest) endP endL endC)
+            else pure (LexFail (unclosed top))
 
 %inline
 closeGroupLex : TapeWriter -> List GroupFrame -> Int -> Int -> Int -> TokTag -> Int ->
-                IO (Either StepDone LexState)
+                IO LexStep
 closeGroupLex tw rest p line col tok w = do
   let sLC = packLC line col
       endC = col + w
   tw' <- pushTapeTokIO tw tok 0 p w sLC (packLC line endC)
-  pure (Right (MkLexState tw' rest (p + w) line endC))
+  pure (LexMore tw' rest (p + w) line endC)
 
-lexStepLeaf : LexFuel -> LexCtx -> LexState -> IO (Either StepDone LexState)
-lexStepLeaf LFZ _ st = pure (Right st)
-lexStepLeaf (LFS fuel) ctx (MkLexState tw stk p line col) =
-  if p >= ctx.lcLen then
-    case stk of
-      []         => pure (Left (LexDone tw line col))
-      (top :: _) => pure (Left (lexUnclosed top))
-  else do
-    b <- byteAtIO ctx.lcSrc p
-    res <- case stk of
-      [] =>
-        if ctx.lcStopCol && b == 58 then pure (Left (LexDone tw line col))
-          else dispatchNormalIO ctx tw [] p line col b
-      (top :: rest) =>
-        case top.kind of
-          CloseSingleStr k => dispatchStringIO ctx tw False k top rest p line col
-          CloseMultiStr  k => dispatchStringIO ctx tw True  k top rest p line col
-          CloseParen =>
-            if b == 41 then closeGroupLex tw rest p line col TOK_SYM_PAREN_CLOSE 1
-              else dispatchNormalIO ctx tw (top :: rest) p line col b
-          CloseBrace =>
-            if b == 125 then closeGroupLex tw rest p line col TOK_SYM_BRACE_CLOSE 1
-              else dispatchNormalIO ctx tw (top :: rest) p line col b
-          CloseBracket =>
-            if b == 93 then closeGroupLex tw rest p line col TOK_SYM_BRACKET_CLOSE 1
-              else dispatchNormalIO ctx tw (top :: rest) p line col b
-          CloseIdiom => do
-            isClose <- match2Buf ctx.lcSrc p 124 93
-            if isClose then closeGroupLex tw rest p line col TOK_SYM_IDIOM_CLOSE 2
-              else dispatchNormalIO ctx tw (top :: rest) p line col b
-          CloseInterp =>
-            if b == 125 then closeGroupLex tw rest p line col TOK_INTERP_END 1
-              else dispatchNormalIO ctx tw (top :: rest) p line col b
-    case res of
-      Left done => pure (Left done)
-      Right st1 => lexStepLeaf fuel ctx st1
+lexStep : LexCtx -> TapeWriter -> List GroupFrame -> (p, line, col : Int) -> Bits8 -> IO LexStep
+lexStep ctx tw stk p line col b =
+  case stk of
+    [] => dispatchNormalIO ctx tw [] p line col b
+    (top :: rest) =>
+      case top.kind of
+        CloseSingleStr k => dispatchStringIO ctx tw False k top rest p line col
+        CloseMultiStr  k => dispatchStringIO ctx tw True  k top rest p line col
+        CloseParen =>
+          if b == 41 then closeGroupLex tw rest p line col TOK_SYM_PAREN_CLOSE 1
+            else dispatchNormalIO ctx tw (top :: rest) p line col b
+        CloseBrace =>
+          if b == 125 then closeGroupLex tw rest p line col TOK_SYM_BRACE_CLOSE 1
+            else dispatchNormalIO ctx tw (top :: rest) p line col b
+        CloseBracket =>
+          if b == 93 then closeGroupLex tw rest p line col TOK_SYM_BRACKET_CLOSE 1
+            else dispatchNormalIO ctx tw (top :: rest) p line col b
+        CloseIdiom => do
+          isClose <- match2Buf ctx.lcSrc p 124 93
+          if isClose then closeGroupLex tw rest p line col TOK_SYM_IDIOM_CLOSE 2
+            else dispatchNormalIO ctx tw (top :: rest) p line col b
+        CloseInterp =>
+          if b == 125 then closeGroupLex tw rest p line col TOK_INTERP_END 1
+            else dispatchNormalIO ctx tw (top :: rest) p line col b
 
-lexStepBin : LexFuel -> LexCtx -> LexState -> IO (Either StepDone LexState)
-lexStepBin LFZ ctx st = lexStepLeaf lFuel256 ctx st
-lexStepBin (LFS k) ctx st =
-  case !(lexStepBin k ctx st) of
-    Left done => pure (Left done)
-    Right st1 => lexStepBin k ctx st1
-
-lexStepExp : List LexFuel -> LexCtx -> LexState -> IO StepDone
-lexStepExp [] _ st = pure (LexDone st.lsTw st.lsLine st.lsCol)
-lexStepExp (f :: fs) ctx st =
-  case !(lexStepBin f ctx st) of
-    Left done => pure done
-    Right st1 => lexStepExp fs ctx st1
+-- Every step reads a byte or more, so the bytes left bound the steps.
+lexFrom : (left : Nat) -> LexCtx -> TapeWriter -> List GroupFrame -> (p, line, col : Int) ->
+          IO (Either StopReason TokenTape)
+lexFrom left ctx tw stk p line col = do
+  b <- byteAtIO ctx.lcSrc p
+  if p >= ctx.lcLen || (ctx.lcStopCol && b == 58 && isNil stk)
+    then case stk of
+      []         => Right <$> freezeTapeWriter tw ctx.lcSrc (packLC line col)
+      (top :: _) => pure (Left (unclosed top))
+    else case left of
+      Z       => pure (Left (NoRuleApply line col))
+      S left' =>
+        case !(lexStep ctx tw stk p line col b) of
+          LexFail r => pure (Left r)
+          LexMore tw' stk' p' line' col' => lexFrom left' ctx tw' stk' p' line' col'
 
 ||| Lex a sentinel-padded `SourceBuf` directly into a flat `TokenTape` (inside
 ||| `RawIdrisTape`) using `Typecomb.Lex.Swar` and 64-bit SWAR vocabulary tables.
@@ -1539,24 +1197,20 @@ export
 lexSourceBufIO : (stopOnColon : Bool) -> SourceBuf -> IO (Either StopReason RawIdrisTape)
 lexSourceBufIO stopOnColon src = do
   let len = sourceLen src
-      initCap = max 16 (prim__shr_Int len 2 + 4)
-  Just tw0 <- newTapeWriter initCap
+  Just tw0 <- newTapeWriter (if stopOnColon then 0 else prim__shr_Int len 2 + 4)
     | Nothing => pure (Left (NoRuleApply 0 0))
   biCnt  <- newIORef (the Int 0)
   biList <- newIORef (the (SnocList Integer) [<])
   dbCnt  <- newIORef (the Int 0)
   dbList <- newIORef (the (SnocList Double) [<])
   let ctx = MkLexCtx src len stopOnColon biCnt biList dbCnt dbList
-  done <- lexStepExp lRamp22 ctx (MkLexState tw0 [] 0 0 0)
-  case done of
-    LexFail r => pure (Left r)
-    LexDone twFinal endL endC => do
-      tape <- freezeTapeWriter twFinal src (packLC endL endC)
-      biSnoc <- readIORef biList
-      dbSnoc <- readIORef dbList
-      let bis = biSnoc <>> []
-          dbs = dbSnoc <>> []
-      pure (Right (MkRawIdrisTape tape (length bis) (fromList bis) (length dbs) (fromList dbs)))
+  Right tape <- lexFrom (cast len) ctx tw0 [] 0 0 0
+    | Left r => pure (Left r)
+  biSnoc <- readIORef biList
+  dbSnoc <- readIORef dbList
+  let bis = biSnoc <>> []
+      dbs = dbSnoc <>> []
+  pure (Right (MkRawIdrisTape tape (length bis) (fromList bis) (length dbs) (fromList dbs)))
 
 ||| Lex a `String` into a `RawIdrisTape` via `sourceFromString`.
 export

@@ -193,17 +193,14 @@ Functor Searched where
   map f (Repeated r) = Repeated r
   map f (Grows g) = Grows g
 
--- Defined in Core.AutoSearch. A search that finds nothing, by a repeat or a
--- growth, leaves nothing of itself behind: the unknowns and solutions its
--- steps made are undone, so the search is retried, or refused, whole.
+-- Defined in Core.AutoSearch. A search that finds nothing, by an error, a
+-- repeat or a growth, leaves the unknowns and solutions its steps made to
+-- its caller to undo, so the search is retried, or refused, whole.
 export
-search : {vars : _} ->
-         {auto c : Ref Ctxt Defs} ->
+search : {auto c : Ref Ctxt Defs} ->
          {auto u : Ref UST UState} ->
-         FC -> RigCount ->
-         (defaults : Bool) ->
-         (defining : Name) -> (topTy : Term vars) -> Env Term vars ->
-         Core (Searched (Term vars))
+         FC -> RigCount -> (defaults : Bool) ->
+         (defining : Name) -> (goal : ClosedTerm) -> Core (Searched ClosedTerm)
 
 ufail : FC -> String -> Core a
 ufail loc msg = throw (GenericMsg loc msg)
@@ -268,8 +265,8 @@ mutual
 -- What a solved unknown's solution reaches is its frontier, kept in the
 -- context beside the solutions it was read from (`frontiers`): invalidated
 -- whenever an already-cached solution is overwritten (`tryInstantiate`), so
--- the frontier holds while every unknown in it is unsolved, and is read again
--- through the solution once one of them is solved.
+-- the frontier holds while every unknown in it is unsolved. Once one of them
+-- is solved the frontier is read on through it, never again from the solution.
 unknownsOfEntries : {auto c : Ref Ctxt Defs} -> List Int -> Core (List Int)
 unknownsOfEntries ns
     = do frs <- traverse frontier ns
@@ -279,42 +276,36 @@ unknownsOfEntries ns
     joined : List (List Int) -> IntMap ()
     joined = foldl (foldl (\m, k => IntMap.insert k () m)) IntMap.empty
 
-    solvedNow : Int -> Core Bool
-    solvedNow i
-        = do defs <- get Ctxt
-             case !(lookupDefExact (Resolved i) (gamma defs)) of
-                  Just (PMDef {}) => pure True
-                  _ => pure False
+    allUnsolved : List Int -> Core Bool
+    allUnsolved [] = pure True
+    allUnsolved (j :: js)
+        = case !(lookupDefExact (Resolved j) (gamma !(get Ctxt))) of
+               Just (PMDef {}) => pure False
+               _ => allUnsolved js
 
-    -- The entries of the unknowns a term holds, each once.
-    entriesIn : Term vs -> List Int
-    entriesIn t = IntMap.keys (termMetas IntMap.empty t)
+    -- The entries of the unknowns a solution holds, each once.
+    entriesIn : Body as -> Core (List Int)
+    entriesIn body
+        = walkTree body $ \leaf, tree => case tree of
+               STerm _ x => IntMap.keys . termMetas IntMap.empty <$> leafTerm leaf x
+               _ => pure []
 
     mutual
       frontier : Int -> Core (List Int)
       frontier i
           = do defs <- get Ctxt
                case !(lookupDefExact (Resolved i) (gamma defs)) of
-                    Just (PMDef _ args body) =>
+                    Just (PMDef _ _ body) =>
                       case IntMap.lookup i (frontiers defs) of
-                           Just fr => if !(allUnsolved fr) then pure fr else through body
-                           Nothing => through body
+                           Just fr => if !(allUnsolved fr) then pure fr else through i fr
+                           Nothing => through i !(entriesIn body)
                     _ => pure [i]
-        where
-          allUnsolved : List Int -> Core Bool
-          allUnsolved [] = pure True
-          allUnsolved (j :: js) = if !(solvedNow j) then pure False else allUnsolved js
 
-          through : Body as -> Core (List Int)
-          through body
-              = do sns <- walkTree body (\leaf, tree => case tree of
-                            STerm _ x => do soln <- leafTerm leaf x
-                                            pure (entriesIn soln)
-                            _ => pure [])
-                   frs <- traverse frontier sns
-                   let fr = IntMap.keys (joined frs)
-                   update Ctxt { frontiers $= IntMap.insert i fr }
-                   pure fr
+      through : Int -> List Int -> Core (List Int)
+      through i ns
+          = do fr <- IntMap.keys . joined <$> traverse frontier ns
+               update Ctxt { frontiers $= IntMap.insert i fr }
+               pure fr
 
 unknownsOf : {auto c : Ref Ctxt Defs} -> Term vars -> Core (List Int)
 unknownsOf tm = unknownsOfEntries (IntMap.keys (termMetas IntMap.empty tm))
@@ -695,8 +686,8 @@ occursCheck fc env mode mname mref tm
          pure $ Just tm
   where
     -- Throw an occurs check failure if the name appears 'strong rigid',
-    -- that is, under a constructor form rather than a function, in the
-    -- term
+    -- under constructors alone: any function may drop it, a variable one
+    -- too (`n = S (g n)` holds at 1 where `g` is `const 0`).
     failOnStrongRigid : Bool -> Core () -> Term vars -> Core ()
     failOnStrongRigid bad err (Meta _ n _ _)
         = if bad && n == mname
@@ -704,10 +695,8 @@ occursCheck fc env mode mname mref tm
              else pure ()
     failOnStrongRigid bad err tm
         = case getFnArgs tm of
-               (f, []) => pure ()
-               (Ref _ Func _, _) => pure () -- might reduce away, just block
-               (Ref _ _ _, args) => traverse_ (failOnStrongRigid True err) args
-               (f, args) => traverse_ (failOnStrongRigid bad err) args
+               (Ref _ nt _, args) => when (isJust (isCon nt)) $ traverse_ (failOnStrongRigid True err) args
+               _ => pure ()
 
 -- How the variables in a metavariable definition map to the variables in
 -- the solution term (the Var newvars)
@@ -1888,13 +1877,9 @@ forceMeta r envb tm = TForce (getLoc tm) r tm
 
 -- Check whether it's worth trying a search again, based on what went wrong
 recoverable : Error -> Bool
-recoverable (UndefinedName {}) = False
-recoverable (InType _ _ err) = recoverable err
-recoverable (InCon _ err) = recoverable err
-recoverable (InLHS _ _ err) = recoverable err
-recoverable (InRHS _ _ err) = recoverable err
-recoverable (WhenUnifying _ _ _ _ _ err) = recoverable err
-recoverable _ = True
+recoverable err = case innermost err of
+  UndefinedName {} => False
+  _ => True
 
 -- Retry the given constraint, return True if progress was made
 retryGuess : {auto c : Ref Ctxt Defs} ->
@@ -1908,23 +1893,21 @@ retryGuess mode smode (hid, (loc, hname))
            Just def =>
              case definition def of
                BySearch rig defining =>
-                  do let ty = def.type
-                     Right searched <- attempt []
-                                         (search loc rig (smode == Defaults) defining
-                                                 ty Env.empty)
-                          | Left err => failed rig def err
-                     case searched of
-                          Found tm =>
-                            do let gdef = { definition := PMDef defaultPI Scope.empty (LiveBody (STerm 0 tm) []) } def
+                  do tried <- speculate [] (search loc rig (smode == Defaults) defining def.type)
+                     case tried of
+                          Threw err => failed rig def err
+                          Gave (Found tm) end =>
+                            do adopt [] end
+                               let gdef = { definition := PMDef defaultPI Scope.empty (LiveBody (STerm 0 tm) []) } def
                                logTermNF "unify.retry" 5 ("Solved " ++ show hname) Env.empty tm
                                ignore $ addDef (Resolved hid) gdef
                                removeGuess hid
                                pure True
                           -- Here, where the search is retried or refused, a
                           -- repeat is the failure it stands for.
-                          Repeated r => failed rig def
+                          Gave (Repeated r) _ => failed rig def
                                           (CantSolveGoal loc r.context Env.empty r.sought Nothing)
-                          Grows g => grown def g
+                          Gave (Grows g) _ => grown def g
                Guess tm envb [constr] =>
                  do let umode = case smode of
                                      MatchArgs => inMatch

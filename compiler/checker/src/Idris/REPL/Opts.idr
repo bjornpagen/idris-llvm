@@ -4,7 +4,7 @@ module Idris.REPL.Opts
 
 import Idris.Syntax
 
-import Data.String
+import Typecomb.Core.Cursor
 
 %default total
 
@@ -25,29 +25,25 @@ public export
 record REPLOpts where
   constructor MkREPLOpts
   verbosity : VerbosityLvl
-  currentElabSource : String
+  currentElabSource : Maybe SourceBuf
 
 export
 defaultOpts : VerbosityLvl -> REPLOpts
 defaultOpts verbosity
     = MkREPLOpts
         { verbosity = verbosity
-        , currentElabSource = ""
+        , currentElabSource = Nothing
         }
 
 export
 data ROpts : Type where
 
 export
-withROpts : {auto o : Ref ROpts REPLOpts} -> Core a -> Core a
-withROpts = wrapRef ROpts (\_ => pure ())
-
-export
 setCurrentElabSource : {auto o : Ref ROpts REPLOpts} ->
-                       String -> Core ()
-setCurrentElabSource src = update ROpts { currentElabSource := src }
+                       SourceBuf -> Core ()
+setCurrentElabSource src = update ROpts { currentElabSource := Just src }
 
 export
 getCurrentElabSource : {auto o : Ref ROpts REPLOpts} ->
                        Core String
-getCurrentElabSource = currentElabSource <$> get ROpts
+getCurrentElabSource = maybe (pure "") (\sb => coreLift (sliceUtf8IO sb 0 (sourceLen sb))) . currentElabSource =<< get ROpts

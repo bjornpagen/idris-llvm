@@ -1,24 +1,18 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Copyright (c) 2026 Bjorn Pagen
 ||| What one evaluation does: three choices, each a type, read by the
-||| evaluator where it decides and by the statement of what each normaliser
-||| reduces (`Idris.Host`), so that a step states the choice it needs and a
-||| normal form the steps it has none of.
+||| evaluator where it decides.
 module Core.Evaluation
 
 %default total
 %prefix_record_projections off
 
 ||| Which definitions an evaluation unfolds by name or as a hole's
-||| solution: those the program's visibility lets it see; for a type, over
-||| the whole program's definitions (a fixed table), every one whose type
-||| is a type and every one whose body every module sees or that Idris
-||| proved ends, whichever module is main, an implementation kept folded
-||| but where a match takes it apart, and over the live context what its
-||| visibility shows; or every one. The positivity check trusts what
-||| `assert_total` is given, so it unfolds what is visible but keeps that.
+||| solution: those the program's visibility lets it see, or every one. The
+||| positivity check trusts what `assert_total` is given, so it unfolds what
+||| is visible but keeps that.
 public export
-data Unfolding = ByVisibility | ForTypes | Unrestricted | KeepsAssertions
+data Unfolding = ByVisibility | Unrestricted | KeepsAssertions
 
 ||| Whether an evaluation runs every definition it unfolds (computing every
 ||| primitive, or only those every backend computes alike), or only those its
@@ -42,8 +36,6 @@ data Running
   | InlinesForTotalityRelevantHoles
   | ReducesOnlyEveryHole
   | ReducesOnlyRelevantHoles
-  | ReducesTypesEveryHole
-  | ReducesTypesRelevantHoles
 
 ||| Whether an evaluation runs every definition it unfolds (and unfolds local
 ||| `let` bindings).
@@ -90,45 +82,3 @@ delayedRunning InlinesForTotalityEveryHole = InlinesForTotalityEveryHole
 delayedRunning InlinesForTotalityRelevantHoles = InlinesForTotalityEveryHole
 delayedRunning ReducesOnlyEveryHole = ReducesOnlyEveryHole
 delayedRunning ReducesOnlyRelevantHoles = ReducesOnlyEveryHole
-delayedRunning ReducesTypesEveryHole = ReducesTypesEveryHole
-delayedRunning ReducesTypesRelevantHoles = ReducesTypesEveryHole
-
-||| How a part read as written runs (`Idris.Host`'s written reads): as a
-||| delay's parts do (`delayedRunning`), and, where the evaluation runs
-||| every definition, every one whose type computes a type beside, so a
-||| type read as written is the type its normalisation names (`List Addr`
-||| where `Addr = Nat` as `List Nat`) and every value in it stays as
-||| written.
-public export
-writtenRunning : Running -> Running
-writtenRunning RunsAllPrimitives = ReducesTypesEveryHole
-writtenRunning RunsSharedPrimitives = ReducesTypesEveryHole
-writtenRunning RunsSharingLets = ReducesTypesEveryHole
-writtenRunning r = delayedRunning r
-
-||| The four normalisers, by what each one's result is a normal form of.
-||| None is a head normal form: each quotes under every binder and
-||| argument, and under a delay runs only holes.
-public export
-data NormalForm
-  = ||| `normalise`: every reduction the program's visibility allows.
-    OfNormalise
-  | ||| A type's normal form over the whole program's definitions: every
-    ||| definition whose type is a type, and every one exported with its
-    ||| body or proved to end, an implementation kept folded but where a
-    ||| match takes it apart.
-    OfNormaliseTypes
-  | ||| `normaliseHoles`: holes' solutions and definitions that always
-    ||| reduce, lambdas applied, a `let` and an as pattern kept.
-    OfNormaliseHoles
-  | ||| Every definition, whatever its visibility.
-    OfNormaliseAll
-
-||| The evaluation a normaliser runs: the evaluator runs these values, and
-||| what a normaliser is stated to reduce is stated of them.
-public export
-evaluationOf : NormalForm -> Evaluation
-evaluationOf OfNormalise = MkEvaluation ByVisibility RunsAllPrimitives RemovesAs
-evaluationOf OfNormaliseTypes = MkEvaluation ForTypes RunsAllPrimitives RemovesAs
-evaluationOf OfNormaliseHoles = MkEvaluation ByVisibility ReducesOnlyEveryHole KeepsAs
-evaluationOf OfNormaliseAll = MkEvaluation Unrestricted RunsAllPrimitives RemovesAs

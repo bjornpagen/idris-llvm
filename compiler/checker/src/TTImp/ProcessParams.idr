@@ -72,9 +72,8 @@ processParams {vars} {c} {u} nest env fc ps ds
 
     applyEnv : {vs : _} ->
                Env Term vs -> Name ->
-               Core (Name, (Maybe Name, List (Var vs), FC -> NameType -> Term vs))
+               Core (Name, (Maybe Name, NestedApp vs))
     applyEnv {vs} env n
           = do n' <- resolveName n -- it'll be Resolved by expandAmbigName
-               pure (Resolved n', (Nothing, reverse (allVars env),
-                        \fc, nt => applyToFull fc
-                               (Ref fc nt (Resolved n')) env))
+               pure (Resolved n', (Nothing, nestedIn $ \fc, nt =>
+                        applyToFull fc (Ref fc nt (Resolved n')) env))

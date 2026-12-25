@@ -50,51 +50,45 @@ mutual
 
 data FreeVarMode = FVAll | FVLive
 
-popN : Nat -> NatSet -> NatSet
-popN Z     s = s
-popN (S k) s = popN k (NatSet.popZ s)
-
 mutual
+  -- One set goes through the whole term, so only a variable not seen before makes a new one.
+  -- `d` counts the binders passed. An index below it is not free.
   -- A strict initializer can need a capture even when its result is unused.
-  freeVarsSet : FreeVarMode -> Term vars -> NatSet
-  freeVarsSet _ (Local _ _ idx _)      = NatSet.insert idx NatSet.empty
-  freeVarsSet m (Meta _ _ _ xs)        = freeVarsList m xs
-  freeVarsSet m (Bind _ _ b sc)        =
-    NatSet.union (freeVarsBinder m b) (NatSet.popZ (freeVarsSet m sc))
-  freeVarsSet m (App _ f a)            = NatSet.union (freeVarsSet m f) (freeVarsSet m a)
-  freeVarsSet m (As _ _ _ p)           = freeVarsSet m p
-  freeVarsSet m (TDelayed _ _ t)       = freeVarsSet m t
-  freeVarsSet FVAll  (TDelay _ _ ty a) = NatSet.union (freeVarsSet FVAll ty) (freeVarsSet FVAll a)
-  freeVarsSet FVLive (TDelay _ _ _ a)  = freeVarsSet FVLive a
-  freeVarsSet m (TForce _ _ t)         = freeVarsSet m t
-  freeVarsSet m (Erased _ (Dotted t))  = freeVarsSet m t
-  freeVarsSet _ _                      = NatSet.empty
+  freeVars : FreeVarMode -> Nat -> Term vars -> NatSet -> NatSet
+  freeVars _ d (Local _ _ idx _)      acc = if idx < d then acc else NatSet.insert (minus idx d) acc
+  freeVars m d (Meta _ _ _ xs)        acc = freeVarsList m d xs acc
+  freeVars m d (Bind _ _ b sc)        acc = freeVarsBinder m d b (freeVars m (S d) sc acc)
+  freeVars m d (App _ f a)            acc = freeVars m d f (freeVars m d a acc)
+  freeVars m d (As _ _ _ p)           acc = freeVars m d p acc
+  freeVars m d (TDelayed _ _ t)       acc = freeVars m d t acc
+  freeVars FVAll  d (TDelay _ _ ty a) acc = freeVars FVAll d ty (freeVars FVAll d a acc)
+  freeVars FVLive d (TDelay _ _ _ a)  acc = freeVars FVLive d a acc
+  freeVars m d (TForce _ _ t)         acc = freeVars m d t acc
+  freeVars m d (Erased _ (Dotted t))  acc = freeVars m d t acc
+  freeVars _ _ _                      acc = acc
 
-  freeVarsBinder : FreeVarMode -> Binder (Term vars) -> NatSet
-  freeVarsBinder FVAll  (Let _ _ v t) = NatSet.union (freeVarsSet FVAll v) (freeVarsSet FVAll t)
-  freeVarsBinder FVAll  (PLet _ _ v t) = NatSet.union (freeVarsSet FVAll v) (freeVarsSet FVAll t)
-  freeVarsBinder FVAll  (Lam _ _ _ t) = freeVarsSet FVAll t
-  freeVarsBinder FVAll  (Pi _ _ _ t) = freeVarsSet FVAll t
-  freeVarsBinder FVAll  (PVar _ _ _ t) = freeVarsSet FVAll t
-  freeVarsBinder FVAll  (PVTy _ _ t) = freeVarsSet FVAll t
-  freeVarsBinder FVLive (Let _ rig v _) = if isErased rig then NatSet.empty else freeVarsSet FVLive v
-  freeVarsBinder FVLive (PLet _ rig v _) = if isErased rig then NatSet.empty else freeVarsSet FVLive v
-  freeVarsBinder FVLive (Lam {}) = NatSet.empty
-  freeVarsBinder FVLive (Pi _ _ _ dom) = freeVarsSet FVLive dom
-  freeVarsBinder FVLive (PVar _ _ _ t) = freeVarsSet FVAll t
-  freeVarsBinder FVLive (PVTy _ _ t) = freeVarsSet FVAll t
+  freeVarsBinder : FreeVarMode -> Nat -> Binder (Term vars) -> NatSet -> NatSet
+  freeVarsBinder FVLive d (Let _ rig v _)  acc = if isErased rig then acc else freeVars FVLive d v acc
+  freeVarsBinder FVLive d (PLet _ rig v _) acc = if isErased rig then acc else freeVars FVLive d v acc
+  freeVarsBinder FVLive _ (Lam {})         acc = acc
+  freeVarsBinder m d (Pi _ _ _ dom)        acc = freeVars m d dom acc
+  freeVarsBinder _ d (Let _ _ v t)         acc = freeVars FVAll d v (freeVars FVAll d t acc)
+  freeVarsBinder _ d (PLet _ _ v t)        acc = freeVars FVAll d v (freeVars FVAll d t acc)
+  freeVarsBinder _ d (Lam _ _ _ t)         acc = freeVars FVAll d t acc
+  freeVarsBinder _ d (PVar _ _ _ t)        acc = freeVars FVAll d t acc
+  freeVarsBinder _ d (PVTy _ _ t)          acc = freeVars FVAll d t acc
 
-  freeVarsList : FreeVarMode -> List (Term vars) -> NatSet
-  freeVarsList _ []        = NatSet.empty
-  freeVarsList m (t :: ts) = NatSet.union (freeVarsSet m t) (freeVarsList m ts)
+  freeVarsList : FreeVarMode -> Nat -> List (Term vars) -> NatSet -> NatSet
+  freeVarsList _ _ []        acc = acc
+  freeVarsList m d (t :: ts) acc = freeVars m d t (freeVarsList m d ts acc)
 
 public export
 freeIndicesSet : Nat -> Term vars -> NatSet
-freeIndicesSet d tm = popN d (freeVarsSet FVAll tm)
+freeIndicesSet d tm = freeVars FVAll d tm NatSet.empty
 
 public export
 liveFreeIndicesSet : Nat -> Term vars -> NatSet
-liveFreeIndicesSet d tm = popN d (freeVarsSet FVLive tm)
+liveFreeIndicesSet d tm = freeVars FVLive d tm NatSet.empty
 
 public export
 freeIndicesTerm : Nat -> Term vars -> List Nat
@@ -121,8 +115,6 @@ keyOrder (Form x) (Form y) = compare x y
 keyOrder (Bound x) (Bound y) = compare x y
 keyOrder (GlobalRef x) (GlobalRef y) = compare x y
 keyOrder (MetaHead x n) (MetaHead y m) = compare (x, n) (y, m)
-keyOrder (Literal x@(Db a)) (Literal y@(Db b)) =
-  if a == b && not (identicalConstants x y) then compare (1.0 / a) (1.0 / b) else compare a b
 keyOrder (Literal x) (Literal y) = compare x y
 keyOrder x y = compare (keyTag x) (keyTag y)
 
@@ -360,25 +352,6 @@ collectCtorExtractions ctorTy scrutTy = peelPiBinders 0 ctorTy (\d, retPat => ma
         _ => []
     matchEx _ _ _ = []
 
-||| Three-state index compatibility separating proved constructor/literal
-||| disjointness, proved syntactic match, and open/unevaluated comparisons.
-public export
-data IndexCompat = IdxDisjoint | IdxMatch | IdxUnknown
-
-public export
-Eq IndexCompat where
-  IdxDisjoint == IdxDisjoint = True
-  IdxMatch    == IdxMatch    = True
-  IdxUnknown  == IdxUnknown  = True
-  _           == _           = False
-
-public export
-andCompat : IndexCompat -> IndexCompat -> IndexCompat
-andCompat IdxDisjoint _           = IdxDisjoint
-andCompat _           IdxDisjoint = IdxDisjoint
-andCompat IdxMatch    IdxMatch    = IdxMatch
-andCompat _           _           = IdxUnknown
-
 ||| Compare a `Nat` constructor (`Z`/`S`) against a nonnegative integer literal.
 public export
 natConVsInt : {0 vs : Scope} -> Name -> List (Term vs) -> Integer -> Maybe (Either Bool (Term vs, Integer))
@@ -403,34 +376,27 @@ headConflict a b = case (headKind a, headKind b) of
   (Just x, Just y) => x /= y && (x == 0 || y == 0 || ((x == 2 || y == 2) && x /= 4 && y /= 4))
   _ => False
 
-||| Pure three-state structural compatibility between two terms.
+||| Whether two terms may be equal. False is a proof that a constructor, a literal
+||| or a form differs. A part that is open or not evaluated gives True.
 public export covering
-termCompat : {0 vs, ws : Scope} -> Term vs -> Term ws -> IndexCompat
+termCompat : {0 vs, ws : Scope} -> Term vs -> Term ws -> Bool
 termCompat rawP rawV = case (stripWrap rawP, stripWrap rawV) of
-  (Erased _ _, _) => IdxUnknown
-  (_, Erased _ _) => IdxUnknown
-  (TDelayed _ r1 a, TDelayed _ r2 b) =>
-    if r1 == r2 then termCompat a b else if compatible r1 r2 then IdxUnknown else IdxDisjoint
+  (Erased _ _, _) => True
+  (_, Erased _ _) => True
+  (TDelayed _ r1 a, TDelayed _ r2 b) => if r1 == r2 then termCompat a b else compatible r1 r2
   (pat, val) => case (unwindApp pat, unwindApp val) of
     ((Ref _ (TyCon _) pn, pArgs), (Ref _ (TyCon _) vn, vArgs)) =>
-      if pn == vn && length pArgs == length vArgs then listCompat pArgs vArgs else IdxDisjoint
+      pn == vn && length pArgs == length vArgs && all (\(p, v) => termCompat p v) (zip pArgs vArgs)
     ((Ref _ (DataCon ptag _) pn, pArgs), (Ref _ (DataCon vtag _) vn, vArgs)) =>
-      if ptag == vtag && pn == vn && length pArgs == length vArgs then listCompat pArgs vArgs else IdxDisjoint
+      ptag == vtag && pn == vn && length pArgs == length vArgs && all (\(p, v) => termCompat p v) (zip pArgs vArgs)
     ((Ref _ (DataCon _ _) pn, pArgs), (PrimVal _ (BI n), [])) =>
       case natConVsInt pn pArgs n of
-        Just (Left True)       => IdxMatch
+        Just (Left True)       => True
         Just (Right (subP, m)) => termCompat {ws = []} subP (PrimVal EmptyFC (BI m))
-        _                      => IdxDisjoint
+        _                      => False
     ((PrimVal _ (BI _), []), (Ref _ (DataCon _ _) _, _)) => termCompat val pat
-    ((PrimVal _ c1, []), (PrimVal _ c2, [])) => if c1 == c2 then IdxMatch else IdxDisjoint
-    ((ph, _), (vh, _)) => if headConflict ph vh then IdxDisjoint else IdxUnknown
-  where
-    listCompat : {0 xs, ys : Scope} -> List (Term xs) -> List (Term ys) -> IndexCompat
-    listCompat [] [] = IdxMatch
-    listCompat (p :: ps) (v :: vs) = case termCompat p v of
-      IdxDisjoint => IdxDisjoint
-      c1 => andCompat c1 (listCompat ps vs)
-    listCompat _ _ = IdxUnknown
+    ((PrimVal _ c1, []), (PrimVal _ c2, [])) => c1 == c2
+    ((ph, _), (vh, _)) => not (headConflict ph vh)
 
 ||| Match a constructor's return-type arguments at relevant positions against concrete
 ||| `tyArgs`, returning `Nothing` when the return pattern conflicts (impossible ctor).
@@ -469,12 +435,11 @@ binderParamMap relPos tyArgs = peel 0
     matchList depth (p :: ps) (v :: vs) acc = matchPat depth p v acc >>= matchList depth ps vs
     matchList _ _ _ acc = Just acc
 
-    go : {0 vs : Scope} -> Nat -> Nat -> List (Term vs) -> IntMap ClosedTerm -> Maybe (IntMap ClosedTerm)
-    go _ _ [] acc = Just acc
-    go argIdx depth (rArg :: rest) acc =
-      let next = if NatSet.elem argIdx relPos then maybe (Just acc) (\v => matchPat depth rArg v acc) (getAt argIdx tyArgs) else Just acc in
-      next >>= go (S argIdx) depth rest
+    go : {0 vs : Scope} -> Nat -> Nat -> List (Term vs) -> List ClosedTerm -> IntMap ClosedTerm -> Maybe (IntMap ClosedTerm)
+    go argIdx depth (rArg :: rest) (v :: vs) acc =
+      (if NatSet.elem argIdx relPos then matchPat depth rArg v acc else Just acc) >>= go (S argIdx) depth rest vs
+    go _ _ _ _ acc = Just acc
 
     peel : {0 vs : Scope} -> Nat -> Term vs -> Maybe (IntMap ClosedTerm)
     peel d (Bind _ _ (Pi {}) sc) = peel (S d) sc
-    peel d tm = go 0 d (snd (unwindApp (stripWrap tm))) empty
+    peel d tm = go 0 d (snd (unwindApp (stripWrap tm))) tyArgs empty

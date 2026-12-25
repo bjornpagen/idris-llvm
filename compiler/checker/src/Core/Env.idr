@@ -8,8 +8,6 @@ import Data.SnocList
 
 import Libraries.Data.List.SizeOf
 
-import Libraries.Data.VarSet
-
 import Libraries.Data.SnocList.SizeOf
 
 %default total
@@ -365,28 +363,6 @@ export
 mkEnv : FC -> (vs : Scope) -> Env Term vs
 mkEnv _ [] = []
 mkEnv fc (_ :: ns) = dummyBinder :: mkEnv fc ns
-
-export
-allVars : {0 vars : _} -> Env Term vars -> List (Var vars)
-allVars env = go env [<] where
-
-  go :  {0 vars : _} -> Env Term vars ->
-        {0 seen : SnocList Name} -> SizeOf seen ->
-        List (Var (seen <>> vars))
-  go [] _ = []
-  go (v :: vs) p = mkVarChiply p :: go vs (p :< _)
-
-
-export
-allVarsNoLet : {0 vars : _} -> Env Term vars -> List (Var vars)
-allVarsNoLet env = go env [<] where
-
-  go :  {0 vars : _} -> Env Term vars ->
-        {0 seen : SnocList Name} -> SizeOf seen ->
-        List (Var (seen <>> vars))
-  go [] _ = []
-  go (Let _ _ _ _ :: vs) p = go vs (p :< _)
-  go (v :: vs) p = mkVarChiply p :: go vs (p :< _)
 
 export
 close : FC -> Ident -> Env Term vars -> Term vars -> ClosedTerm

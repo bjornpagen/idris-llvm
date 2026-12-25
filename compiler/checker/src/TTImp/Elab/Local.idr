@@ -16,20 +16,20 @@ import Libraries.Data.WithDefault
 
 %default covering
 
--- At the result of its one use, a term's elaboration, which elaborating
--- the local declarations reaches again: a result type it passed along
--- would be a type that cycle does not have.
-localHelper : {vars : _} ->
+export
+checkLocal : {vars : _} ->
              {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
              {auto dl : Ref DLY DelayedElabs} ->
              {auto e : Ref EST (EState vars)} ->
              {auto s : Ref Syn SyntaxInfo} ->
              {auto o : Ref ROpts REPLOpts} ->
+             RigCount -> ElabInfo ->
              NestedNames vars -> Env Term vars ->
-             List ImpDecl -> (NestedNames vars -> Core a) ->
-             Core a
-localHelper {vars} nest env nestdecls_in func
+             FC -> List ImpDecl -> (scope : RawImp) ->
+             (expTy : Maybe (Glued vars)) ->
+             Core (Term vars, Glued vars)
+checkLocal {vars} rigc elabinfo nest env fc nestdecls_in scope expty
     = do est <- get EST
          let f = defining est
          defs <- get Ctxt
@@ -74,21 +74,20 @@ localHelper {vars} nest env nestdecls_in func
 
          traverse_ (processDecl [] nest' env') nestdecls
          put DLY olddelayed
-         res <- func nest'
+         res <- check rigc elabinfo nest' env scope expty
          update Ctxt { localHints := oldhints }
          pure res
   where
     applyEnv : Int -> Name ->
-               Core (Name, (Maybe Name, List (Var vars), FC -> NameType -> Term vars))
+               Core (Name, (Maybe Name, NestedApp vars))
     applyEnv outer inner
           = do ust <- get UST
                put UST ({ nextName $= (+1) } ust)
                let nestedName_in = Nested (outer, nextName ust) inner
                nestedName <- inCurrentNS nestedName_in
                n' <- addName nestedName
-               pure (inner, (Just nestedName, reverse (allVars env),
-                        \fc, nt => applyToFull fc
-                               (Ref fc nt (Resolved n')) env))
+               pure (inner, (Just nestedName, nestedIn $ \fc, nt =>
+                        applyToFull fc (Ref fc nt (Resolved n')) env))
 
     -- Update the names in the declarations to the new 'nested' names.
     -- When we encounter the names in elaboration, we'll update to an
@@ -164,33 +163,15 @@ localHelper {vars} nest env nestdecls_in func
         = INamespace fc ps (map setErased decls)
     setErased d = d
 
-export
-checkLocal : {vars : _} ->
-             {auto c : Ref Ctxt Defs} ->
-             {auto u : Ref UST UState} ->
-             {auto dl : Ref DLY DelayedElabs} ->
-             {auto e : Ref EST (EState vars)} ->
-             {auto s : Ref Syn SyntaxInfo} ->
-             {auto o : Ref ROpts REPLOpts} ->
-             RigCount -> ElabInfo ->
-             NestedNames vars -> Env Term vars ->
-             FC -> List ImpDecl -> (scope : RawImp) ->
-             (expTy : Maybe (Glued vars)) ->
-             Core (Term vars, Glued vars)
-checkLocal {vars} rig elabinfo nest env fc nestdecls_in scope expty
-    = localHelper nest env nestdecls_in $ \nest' => check rig elabinfo nest' env scope expty
-
 getLocalTerm : {vars : _} ->
                {auto c : Ref Ctxt Defs} ->
                FC -> Env Term vars -> Term vars -> List Name ->
-               Core (Term vars, List (Var vars))
-getLocalTerm fc env f [] = pure (f, [])
+               Core (Term vars)
+getLocalTerm fc env f [] = pure f
 getLocalTerm fc env f (a :: as)
     = case defined a env of
            Just (MkIsDefined rigb lv) =>
-                do (tm, vs) <- getLocalTerm fc env
-                                   (App fc f (Local fc Nothing _ lv)) as
-                   pure (tm, MkVar lv :: vs)
+                getLocalTerm fc env (App fc f (Local fc Nothing _ lv)) as
            Nothing => throw (InternalError "Case Local failed")
 
 export
@@ -212,10 +193,8 @@ checkCaseLocal {vars} rig elabinfo nest env fc uname iname args sc expty
               | Nothing => check rig elabinfo nest env sc expty
          let nt = getDefNameType def
          let name = Ref fc nt iname
-         (app, args) <- getLocalTerm fc env name args
+         app <- getLocalTerm fc env name args
          log "elab.local" 5 $ "Updating case local " ++ show uname ++ " " ++ show args
          logTermNF "elab.local" 5 "To" env app
-         let nest' = { names $= ((uname, (Just iname, args,
-                                         (\fc, nt => app))) :: ) }
-                     nest
+         let nest' = { names $= ((uname, (Just iname, nestedIn (\fc, nt => app))) ::) } nest
          check rig elabinfo nest' env sc expty

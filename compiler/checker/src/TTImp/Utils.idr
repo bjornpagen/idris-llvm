@@ -146,17 +146,11 @@ quotedUpdates env (ISetFieldApp _ t :: upds) = findBindableNamesQuot env t ++ qu
 
 findBindableNames arg env (IVar fc nm) = bindableVar arg env nm
 findBindableNames arg env (IPi fc rig p mn aty retty)
-    = let env' = case mn of
-                      Nothing => env
-                      Just n => n :: env in
-          findBindableNames True env aty ++
-          findBindableNames True env' retty
+    = findBindableNames True env aty ++
+      findBindableNames True (maybe env (\n => n :: env) mn) retty
 findBindableNames arg env (ILam fc rig p mn aty sc)
-    = let env' = case mn of
-                      Nothing => env
-                      Just n => n :: env in
-      findBindableNames True env aty ++
-      findBindableNames True env' sc
+    = findBindableNames True env aty ++
+      findBindableNames True (maybe env (\n => n :: env) mn) sc
 findBindableNames arg env (IApp fc fn av)
     = findBindableNames False env fn ++ findBindableNames True env av
 findBindableNames arg env (INamedApp fc fn n av)
@@ -286,15 +280,9 @@ allNamesUpdated env (ISetFieldApp _ t :: upds) = findAllNames env t ++ allNamesU
 
 findAllNames env (IVar fc n) = freeName env n
 findAllNames env (IPi fc rig p mn aty retty)
-    = let env' = case mn of
-                      Nothing => env
-                      Just n => n :: env in
-          findAllNames env aty ++ findAllNames env' retty
+    = findAllNames env aty ++ findAllNames (maybe env (\n => n :: env) mn) retty
 findAllNames env (ILam fc rig p mn aty sc)
-    = let env' = case mn of
-                      Nothing => env
-                      Just n => n :: env in
-      findAllNames env' aty ++ findAllNames env' sc
+    = findAllNames env aty ++ findAllNames (maybe env (\n => n :: env) mn) sc
 findAllNames env (IApp fc fn av)
     = findAllNames env fn ++ findAllNames env av
 findAllNames env (INamedApp fc fn n av)
@@ -369,6 +357,8 @@ findIBindVars (IWithApp fc fn av)
     = findIBindVars fn ++ findIBindVars av
 findIBindVars (IBindVar fc v)
     = [v]
+findIBindVars (IAs fc _ _ n pat)
+    = n :: findIBindVars pat
 findIBindVars (IDelayed fc r t)
     = findIBindVars t
 findIBindVars (IDelay fc t)
@@ -388,20 +378,16 @@ findIBindVars (IUpdate fc updates tm)
 -- name should be bound, leave it to the programmer
 findIBindVars tm = []
 
--- What a substitution makes of a name standing where it may be replaced:
--- the term given for it, unless the name is bound there.
-substFree : (bound : List Name) -> List (Name, RawImp) -> Name ->
-            (written : RawImp) -> RawImp
-substFree bound ps n written
-    = if not (n `elem` bound)
-         then case lookup n ps of
-                   Just t => t
-                   _ => written
-         else written
+-- The names in scope in a clause: those its left-hand side binds, whether
+-- its variables are marked as bound yet or not, and those around it.
+clauseScope : (bound : List Name) -> (lhs : RawImp) -> List Name
+clauseScope bound lhs
+    = map snd (findBindableNames True bound lhs) ++ findIBindVars lhs ++ bound
 
 -- A variable, substituted unless it is bound.
 substVar : (bound : List Name) -> List (Name, RawImp) -> FC -> Name -> RawImp
-substVar bound ps fc n = substFree bound ps n (IVar fc n)
+substVar bound ps fc n
+    = if n `elem` bound then IVar fc n else maybe (IVar fc n) id (lookup n ps)
 
 mutual
   -- Substitute for an explicit variable name
@@ -411,12 +397,12 @@ mutual
   substNames bound ps (IVar fc n) = substVar bound ps fc n
   substNames bound ps (IPi fc r p mn argTy retTy)
       = let bound' = maybe bound (\n => n :: bound) mn in
-            IPi fc r p mn (substNames bound ps argTy)
-                          (substNames bound' ps retTy)
+            IPi fc r (substNamesInfo bound ps p) mn (substNames bound ps argTy)
+                                                    (substNames bound' ps retTy)
   substNames bound ps (ILam fc r p mn argTy scope)
       = let bound' = maybe bound (\n => n :: bound) mn in
-            ILam fc r p mn (substNames bound ps argTy)
-                           (substNames bound' ps scope)
+            ILam fc r (substNamesInfo bound ps p) mn (substNames bound ps argTy)
+                                                     (substNames bound' ps scope)
   substNames bound ps (ILet fc lhsFC r n nTy nVal scope)
       = let bound' = n :: bound in
             ILet fc lhsFC r n (substNames bound ps nTy)
@@ -428,7 +414,7 @@ mutual
           (substNamesClauses bound ps xs)
   substNames bound ps (ILocal fc xs y)
       = let bound' = definedInBlock emptyNS xs ++ bound in
-            ILocal fc (substNamesDecls bound ps xs)
+            ILocal fc (substNamesDecls bound' ps xs)
                       (substNames bound' ps y)
   substNames bound ps (IApp fc fn arg)
       = IApp fc (substNames bound ps fn) (substNames bound ps arg)
@@ -438,6 +424,8 @@ mutual
       = IAutoApp fc (substNames bound ps fn) (substNames bound ps arg)
   substNames bound ps (IWithApp fc fn arg)
       = IWithApp fc (substNames bound ps fn) (substNames bound ps arg)
+  substNames bound ps (IAlternative fc (UniqueDefault t) xs)
+      = IAlternative fc (UniqueDefault (substNames bound ps t)) (substNamesAll bound ps xs)
   substNames bound ps (IAlternative fc y xs)
       = IAlternative fc y (substNamesAll bound ps xs)
   -- The dependent pair's type reading binds its name over its second part
@@ -464,6 +452,12 @@ mutual
       = ITypeOrValue fc (PairOf (substNames bound ps l) (substNames bound ps r))
   substNames bound ps (ITypeOrValue fc UnitOf)
       = ITypeOrValue fc UnitOf
+  substNames bound ps (IRewrite fc rule t)
+      = IRewrite fc (substNames bound ps rule) (substNames bound ps t)
+  substNames bound ps (IUnifyLog fc lvl t)
+      = IUnifyLog fc lvl (substNames bound ps t)
+  substNames bound ps (IWithUnambigNames fc ns t)
+      = IWithUnambigNames fc ns (substNames bound ps t)
   substNames bound ps (ICoerced fc y)
       = ICoerced fc (substNames bound ps y)
   substNames bound ps (IAs fc nameFC s y pattern)
@@ -480,6 +474,11 @@ mutual
       = IUpdate fc (substNamesUpdates bound ps updates)
                    (substNames bound ps tm)
   substNames bound ps tm = tm
+
+  substNamesInfo : List Name -> List (Name, RawImp) ->
+                   PiInfo RawImp -> PiInfo RawImp
+  substNamesInfo bound ps (DefImplicit t) = DefImplicit (substNames bound ps t)
+  substNamesInfo bound ps p = p
 
   substNamesAll : List Name -> List (Name, RawImp) ->
                   List RawImp -> List RawImp
@@ -504,19 +503,15 @@ mutual
   substNamesClause : List Name -> List (Name, RawImp) ->
                       ImpClause -> ImpClause
   substNamesClause bound ps (PatClause fc lhs rhs)
-      = let bound' = map snd (findBindableNames True bound lhs)
-                     ++ findIBindVars lhs
-                     ++ bound in
-            PatClause fc (substNames [] [] lhs)
-                         (substNames bound' ps rhs)
+      = PatClause fc lhs (substNames (clauseScope bound lhs) ps rhs)
+  -- The clauses below see the proof, and what this one binds by an implicit
+  -- argument they leave out.
   substNamesClause bound ps (WithClause fc lhs rig wval prf flags cs)
-      = let bound' = map snd (findBindableNames True bound lhs)
-                     ++ findIBindVars lhs
-                     ++ bound in
-            WithClause fc (substNames [] [] lhs) rig
-                          (substNames bound' ps wval) prf flags cs
-  substNamesClause bound ps (ImpossibleClause fc lhs)
-      = ImpossibleClause fc (substNames bound [] lhs)
+      = let bound' = clauseScope bound lhs
+            below = maybe bound' (\p => snd p :: bound') prf in
+            WithClause fc lhs rig (substNames bound' ps wval) prf flags
+                       (substNamesClauses below ps cs)
+  substNamesClause bound ps cl@(ImpossibleClause {}) = cl
 
   substNamesClauses : List Name -> List (Name, RawImp) ->
                       List ImpClause -> List ImpClause
@@ -560,6 +555,7 @@ mutual
       = substNamesDecl' bound ps d :: substNamesDecls bound ps ds
 
 mutual
+  export
   substLoc : FC -> RawImp -> RawImp
   substLoc fc' (IVar fc n) = IVar fc' n
   substLoc fc' (IPi fc r p mn argTy retTy)

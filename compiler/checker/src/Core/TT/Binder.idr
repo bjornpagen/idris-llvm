@@ -86,9 +86,6 @@ public export
 mapType : (t -> t) -> PiBindData t -> PiBindData t
 mapType f = {boundType $= f}
 
-export
-Show t => Show (PiBindData t) where
-  show bind = show bind.info ++ ", " ++ show bind.boundType
 ------------------------------------------------------------------------
 -- Different types of binders we may encounter
 
@@ -213,14 +210,6 @@ Functor PiBindData where
   map f (MkPiBindData info type) = MkPiBindData (map f info) (f type)
 
 export
-Foldable PiBindData where
-  foldr f acc (MkPiBindData info type) = f type (foldr f acc info)
-
-export
-Traversable PiBindData where
-  traverse f (MkPiBindData info type) = MkPiBindData <$> traverse f info <*> f type
-
-export
 Functor Binder where
   map func (Lam fc c x ty) = Lam fc c (map func x) (func ty)
   map func (Let fc c val ty) = Let fc c (func val) (func ty)
@@ -260,7 +249,3 @@ eqBinderBy eqTU = go where
   go (PLet _ c v ty) (PLet _ c' v' ty') = c == c' && eqTU v v' && eqTU ty ty'
   go (PVTy _ c ty) (PVTy _ c' ty') = c == c' && eqTU ty ty'
   go _ _ = False
-
-export
-Eq a => Eq (Binder a) where
-  (==) = eqBinderBy (==)

@@ -8,7 +8,6 @@ import Core.Context
 import Core.Env
 import Core.Normalise
 import Core.TT
-import Data.Maybe
 import Data.String
 import Front.Diag
 import Idris.Resugar
@@ -39,8 +38,6 @@ showGoal fc name locals ty = do
 
     collect : {vars : _} -> Defs -> Env Term vars -> Nat -> Term vars ->
               Core (NameMap (), List String)
-    collect defs env (S n) (Bind _ _ (Let _ _ val _) body) =
-      collect defs env n (subst val body)
     collect defs env (S n) (Bind _ x binder body) = do
       -- Even a hidden binder belongs in the environment of later types.
       (seen, rest) <- collect defs (extend x binder env) n body

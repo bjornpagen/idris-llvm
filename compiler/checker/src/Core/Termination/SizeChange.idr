@@ -216,19 +216,6 @@ weakerBitGraph len a b = go 0 len Refl
           i = finAt done left fits
       in weakerBitRow (index1 a i) (index1 b i) && go (S done) left next
 
-total
-sameBitGraph : (len : Nat) -> BitGraph len -> BitGraph len -> Bool
-sameBitGraph len a b = go 0 len Refl
-  where
-    go : (done, left : Nat) -> (0 _ : done + left = len) -> Bool
-    go _ Z _ = True
-    go done (S left) fits =
-      let 0 next = trans (plusSuccRightSucc done left) fits
-          i = finAt done left fits
-          ra = index1 a i
-          rb = index1 b i
-      in ra.le == rb.le && ra.lt == rb.lt && go (S done) left next
-
 ||| Exact SCT diagonal test: does `g[i, i] == Smaller` for some `i < n`?
 total
 decreasesGraph : {len : Nat} -> Width len -> BitGraph len -> Bool
@@ -361,7 +348,8 @@ isIdempotentGraph (Narrow n) g = go 0 n Refl
           row = index1 g i
           sq = composeRowStart g row
       in sq.le == row.le && sq.lt == row.lt && go (S done) left next
-isIdempotentGraph (Wide n w) g = sameBitGraph (n * w) (composeWideGraph n w g g) g
+isIdempotentGraph (Wide n w) g =
+  let sq = composeWideGraph n w g g in weakerBitGraph (n * w) sq g && weakerBitGraph (n * w) g sq
 
 total
 graphOfChange : {len : Nat} -> Width len -> Change -> BitGraph len
@@ -715,7 +703,8 @@ total
 andThen : {len : Nat} -> Width len -> Walk len a b -> Walk len b c -> Walk len a c
 andThen w (MkWalk ab p) (MkWalk bc q) = MkWalk (composeGraph w ab bc) (Then p q)
 
-||| Walk powers `g^2, g^3, ...` until the unique idempotent `g^k` of `<g>`
+||| Walk powers `g, g^2, ...` until one decreases an argument, as every power
+||| of it then does, or is the unique idempotent `g^k` of `<g>`
 ||| (which appears strictly before the first repeated power, so `Has` is
 ||| unreachable and exists solely to supply the finite-universe termination
 ||| proof).
@@ -728,8 +717,8 @@ powers : {len : Nat} -> (cap : Nat) -> (w : Width len) -> (g : Walk len f f) ->
          (0 acc : Accessible LT room) ->
          (p : Walk len f f) -> Loops
 powers cap w g seen nd trie cov room fits (Access rec) p =
-  if isIdempotentGraph w (graphOf p)
-    then if decreasesGraph w (graphOf p) then Decreasing else Endless (pathOf p)
+  if decreasesGraph w (graphOf p) then Decreasing
+    else if isIdempotentGraph w (graphOf p) then Endless (pathOf p)
     else
       case insertRows 0 len Refl (graphOf p) trie of
         Has _ => Decreasing
@@ -746,18 +735,7 @@ powers cap w g seen nd trie cov room fits (Access rec) p =
 ||| walk `g : Walk len f f`.
 total
 roundTrip : {len : Nat} -> (cap : Nat) -> Width len -> Walk len f f -> Loops
-roundTrip cap w g =
-  if isIdempotentGraph w (graphOf g)
-    then if decreasesGraph w (graphOf g) then Decreasing else Endless (pathOf g)
-    else
-      let g2 = composeGraph w (graphOf g) (graphOf g)
-          0 notInNil : Not (Elem (rowsFrom {cap} 0 len Refl (graphOf g)) []) = \case _ impossible
-          0 next = roomAfter {a = RowKey cap len} {xs = []} [] notInNil (length (values {a = RowKey cap len})) Refl
-          0 cov1 : Covered (InRows {cap} {len} {r = len}) [rowsFrom {cap} 0 len Refl (graphOf g)] (RLazy 0 Refl (graphOf g)) = \_, Here => Refl
-      in powers cap w g [rowsFrom {cap} 0 len Refl (graphOf g)] (notInNil :: [])
-                (RLazy 0 Refl (graphOf g)) cov1
-                (fst next) (snd (snd next)) (wellFounded _)
-                (MkWalk g2 (Then (pathOf g) (pathOf g)))
+roundTrip cap w g = powers cap w g [] [] REmpty (\_, e => absurd e) _ Refl (wellFounded _) g
 
 total
 closes : {m, len : Nat} -> (cap : Nat) -> Width len -> (f, h : Fin m) -> Walk len f h -> Loops

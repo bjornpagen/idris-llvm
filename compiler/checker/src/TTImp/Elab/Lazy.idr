@@ -29,8 +29,8 @@ checkDelayed : {vars : _} ->
                Core (Term vars, Glued vars)
 checkDelayed rig elabinfo nest env fc r tm exp
     = do u <- uniVar fc
-         (tm', gty) <- check rig elabinfo nest env tm (Just (gType fc u))
-         pure (TDelayed fc r tm', gty)
+         (tm', _) <- check rig elabinfo nest env tm (Just (gType fc u))
+         checkExp rig elabinfo env fc (TDelayed fc r tm') (gType fc u) exp
 
 -- `tm` checked at the type under a delay, and delayed: the one place a
 -- delay is elaborated, for an explicit `Delay`, which the source wrote,
@@ -51,9 +51,8 @@ checkDelayAt : {vars : _} ->
 checkDelayAt rig elabinfo nest env fc d tm under
     = do defs <- get Ctxt
          (tm', gty) <- check rig elabinfo nest env tm (Just (glueBack defs env under))
-         tynf <- getNF gty
          ty <- getTerm gty
-         pure (TDelay fc d ty tm', glueBack defs env (NDelayed fc d.reason tynf))
+         pure (TDelay fc d ty tm', gnf env (TDelayed fc d.reason ty))
 
 -- The elaborator of a delay, given the cell of delayed elaborators and the
 -- expected type, which a retry evaluates again (see delayOnFailure). It is
@@ -122,14 +121,9 @@ checkForce : {vars : _} ->
              Core (Term vars, Glued vars)
 checkForce rig elabinfo nest env fc tm exp
     = do defs <- get Ctxt
-         expf <- maybe (pure Nothing)
-                       (\gty => do tynf <- getNF gty
-                                   pure (Just (glueBack defs env
-                                         (NDelayed fc LUnknown tynf))))
-                       exp
+         expf <- traverseOpt (\gty => glueBack defs env . NDelayed fc LUnknown <$> getNF gty) exp
          (tm', gty) <- check rig elabinfo nest env tm expf
-         tynf <- getNF gty
-         case tynf of
+         case !(getNF gty) of
               NDelayed _ r expnf =>
                  pure (TForce fc r tm', glueBack defs env expnf)
               _ => throw (GenericMsg fc "Forcing a non-delayed type")

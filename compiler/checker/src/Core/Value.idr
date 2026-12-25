@@ -11,20 +11,21 @@ import Libraries.Data.List.SizeOf
 
 %default total
 
--- The evaluations the checker runs beside the four normalisers'
--- (`evaluationOf`).
-
+||| Every reduction the program's visibility allows.
 export
 defaultOpts : Evaluation
-defaultOpts = evaluationOf OfNormalise
+defaultOpts = MkEvaluation ByVisibility RunsAllPrimitives RemovesAs
 
+||| Holes' solutions and definitions that always reduce, lambdas applied, a
+||| `let` and an as pattern kept.
 export
 withHoles : Evaluation
-withHoles = evaluationOf OfNormaliseHoles
+withHoles = MkEvaluation ByVisibility ReducesOnlyEveryHole KeepsAs
 
+||| Every definition, whatever its visibility.
 export
 withAll : Evaluation
-withAll = evaluationOf OfNormaliseAll
+withAll = MkEvaluation Unrestricted RunsAllPrimitives RemovesAs
 
 ||| The solutions of holes at a relevant quantity and definitions that
 ||| always reduce, a `let` and an as pattern kept.

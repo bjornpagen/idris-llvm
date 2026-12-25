@@ -64,11 +64,7 @@ bindNotReq : {vs : _} ->
              FC -> Int -> Env Term vs -> (sub : Thin pre vs) ->
              List (PiInfo RawImp, Name) ->
              Term vs -> (List (PiInfo RawImp, Name), Term pre)
-bindNotReq fc i [] Refl ns tm = (ns, embed tm)
-bindNotReq fc i (b :: env) Refl ns tm
-   = let tmptm = subst (Ref fc Bound (MN (known Karg) i)) tm
-         (ns', btm) = bindNotReq fc (1 + i) env Refl ns tmptm in
-         (ns', refToLocal (MN (known Karg) i) _ btm)
+bindNotReq fc i env Refl ns tm = (ns, tm)
 bindNotReq fc i (b :: env) (Keep p) ns tm
    = let tmptm = subst (Ref fc Bound (MN (known Karg) i)) tm
          (ns', btm) = bindNotReq fc (1 + i) env p ns tmptm in

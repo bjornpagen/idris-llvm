@@ -26,16 +26,8 @@ getRetTy defs ty
              "Can only add hints for concrete return types")
 
 %inline
-throwIf : {auto c : Ref Ctxt Defs} -> FC -> Bool -> String -> Core ()
-throwIf fc cond msg = when cond $ throw (GenericMsg fc msg)
-
-%inline
 throwIfHasFlag : {auto c : Ref Ctxt Defs} -> FC -> Name -> DefFlag -> String -> Core ()
-throwIfHasFlag fc ndef fl msg = throwIf fc !(hasFlag fc ndef fl) msg
-
-%inline
-throwIfHasTotality : {auto c : Ref Ctxt Defs} -> FC -> Name -> String -> Core ()
-throwIfHasTotality fc ndef msg = throwIf fc !(hasSetTotal fc ndef) msg
+throwIfHasFlag fc ndef fl msg = when !(hasFlag fc ndef fl) $ throw (GenericMsg fc msg)
 
 export
 processFnOpt : {auto c : Ref Ctxt Defs} ->
@@ -76,9 +68,8 @@ processFnOpt fc _ ndef Invertible
     = setFlag fc ndef Invertible
 processFnOpt fc _ ndef Macro
     = setFlag fc ndef Macro
-processFnOpt fc _ ndef (Totality tot)
-    = do throwIfHasTotality fc ndef "Multiple totality modifiers"
-         setFlag fc ndef (SetTotal tot)
+processFnOpt fc _ ndef (Totality tot) -- the only one: Desugar refuses more
+    = setFlag fc ndef (SetTotal tot)
 processFnOpt fc _ ndef (SpecArgs ns)
     = do defs <- get Ctxt
          Just gdef <- lookupCtxtExact ndef (gamma defs)

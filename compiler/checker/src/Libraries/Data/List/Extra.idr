@@ -50,9 +50,3 @@ findAndDeleteBy f xs
   = case findBy' f xs of
       (pre, Just x, post) => Just (x, pre ++ post)
       _                   => Nothing
-
-||| Remove adjacent duplicates
-export
-dedup : Eq a => List a -> List a
-dedup (a :: xs@(b :: _)) = if a == b then dedup xs else a :: dedup xs
-dedup xs                = xs

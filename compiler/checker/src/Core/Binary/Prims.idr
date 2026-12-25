@@ -11,11 +11,9 @@ import Array.World
 import Control.Relation
 import Control.WellFounded
 import Data.Buffer
-import Data.DPair
 import Data.List.Elem
 import Data.List1
 import Data.Nat
-import Data.So
 import Data.SortedMap
 import Data.String
 import Data.Vect
@@ -203,11 +201,6 @@ export
 getLoc : {auto b : BinCursor} -> Core Int
 getLoc {b} = coreLift (readIORef b.locRef)
 
-||| Seek a cursor to a byte offset.
-export
-setLoc : {auto b : BinCursor} -> Int -> Core ()
-setLoc {b} p = coreLift (writeIORef b.locRef p)
-
 ensureSpaceIO : BinCursor -> (need, loc : Int) -> IO (Maybe Buffer)
 ensureSpaceIO b need loc = do
   size <- readIORef b.sizeRef
@@ -305,20 +298,6 @@ export total
 remaining : {auto b : BinCursor} -> Core Nat
 remaining {b} = coreLift (cast <$> remainingInt b)
 
-||| The bytes left now, with the proof that they are fewer than `n`, those
-||| left when the asking decoder began. It asks once it has read its tag, so
-||| they are fewer for every buffer a decoder wrote. The decision is one
-||| comparison of the two counts and the proof is erased, never built, so a
-||| part costs the same however many bytes follow it.
-export total
-fewer : {auto b : BinCursor} -> (n : Nat) -> Core (Subset Nat (\m => LT m n))
-fewer {b} n
-    = do d <- coreLift (remainingInt b)
-         let m : Nat = cast d
-         case choose (m < n) of
-              Left lt => pure (Element m (ltOpReflectsLT m n lt))
-              Right _ => corrupt "TTC: a part that reads nothing"
-
 -- Primitives; these are the only things that have to deal with growing
 -- the buffer
 
@@ -336,7 +315,7 @@ export
   toBuf {b} val = writeFixed b 8 (\buf, loc => setInt buf loc val)
   fromBuf = getRawInt
 
-||| An Int in one byte from -127 to 128, else a marker byte and eight.
+||| An Int in one byte from -127 to 127, else a marker byte and eight.
 export
 putCompactInt : {auto b : BinCursor} -> Int -> Core ()
 putCompactInt {b} val
@@ -632,17 +611,6 @@ TTC () where
   fromBuf = pure ()
 
 export
-(TTC a, {y : a} -> TTC (p y)) => TTC (DPair a p) where
-  toBuf (vs ** tm)
-      = do toBuf vs
-           toBuf tm
-
-  fromBuf
-      = do x <- fromBuf
-           p <- fromBuf
-           pure (x ** p)
-
-export
 TTC a => TTC (Maybe a) where
   toBuf Nothing
      = tag 0
@@ -671,23 +639,6 @@ TTC a => TTC (WithDefault a def) where
             1 => do val <- fromBuf
                     pure (specified val)
             _ => corrupt "WithDefault"
-
-export
-(TTC a, TTC b) => TTC (Either a b) where
-  toBuf (Left val)
-     = do tag 0
-          toBuf val
-  toBuf (Right val)
-     = do tag 1
-          toBuf val
-
-  fromBuf
-     = case !getTag of
-            0 => do val <- fromBuf
-                    pure (Left val)
-            1 => do val <- fromBuf
-                    pure (Right val)
-            _ => corrupt "Either"
 
 export
 TTC a => TTC (List a) where
@@ -725,24 +676,6 @@ TTC a => TTC (List1 a) where
     x <- fromBuf
     xs <- fromBuf
     pure (x ::: xs)
-
-export
-{n : Nat} -> TTC a => TTC (Vect n a) where
-  toBuf xs = writeAll xs
-    where
-      writeAll : forall n . Vect n a -> Core ()
-      writeAll [] = pure ()
-      writeAll (x :: xs) = do toBuf x; writeAll xs
-
-  fromBuf {n} = rewrite sym (plusZeroRightNeutral n) in readElems [] n
-    where
-      readElems : Vect done a -> (todo : Nat) -> Core (Vect (todo + done) a)
-      readElems {done} xs Z
-          = pure (reverse xs)
-      readElems {done} xs (S k)
-          = do val <- fromBuf
-               rewrite (plusSuccRightSucc k done)
-               readElems (val :: xs) k
 
 %hide Fin.fromInteger
 
@@ -904,29 +837,3 @@ export
 TTC NatSet where
   toBuf ns = toBuf (NatSet.toWords ns)
   fromBuf = NatSet.fromWords <$> fromBuf
-
-export
-TTC a => TTC (SnocList a) where
-  toBuf xs
-      = do toBuf (TailRec_length xs)
-           traverse_ toBuf xs
-    where
-      ||| Tail-recursive length as buffer sizes can get large
-      |||
-      ||| Once we port to Idris2, can use Data.List.TailRec.length instead
-      length_aux : SnocList a -> Int -> Int
-      length_aux [<] len = len
-      length_aux (xs :< _) len = length_aux xs (1 + len)
-
-      TailRec_length : SnocList a -> Int
-      TailRec_length xs = length_aux xs 0
-
-  fromBuf
-      = do len <- fromBuf {a = Int}
-           readElems [<] (integerToNat (cast len))
-    where
-      readElems : SnocList a -> Nat -> Core (SnocList a)
-      readElems xs Z = pure (reverse xs)
-      readElems xs (S k)
-          = do val <- fromBuf
-               readElems (xs :< val) k

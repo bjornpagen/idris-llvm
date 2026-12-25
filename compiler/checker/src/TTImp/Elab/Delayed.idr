@@ -17,26 +17,21 @@ import Libraries.Data.NameMap
 %default covering
 
 -- We run the elaborator in the given environment, but need to end up with a
--- closed term.
+-- closed term: the delayed hole's type is 'abstractEnvType', a Pi (so here a
+-- Lambda) for every binder but a 'Let'.
 mkClosedElab : {vars : _} ->
                FC -> Env Term vars ->
                (Core (Term vars, Glued vars)) ->
                Core ClosedTerm
-mkClosedElab fc [] elab
+mkClosedElab fc env elab
     = do (tm, _) <- elab
-         pure tm
-mkClosedElab {vars = x :: vars} fc (b :: env) elab
-    = mkClosedElab fc env
-          (do (sc', _) <- elab
-              let b' = newBinder b
-              pure (Bind fc x b' sc', gErased fc))
+         pure (bindAll env tm)
   where
-    -- in 'abstractEnvType' we get a Pi binder (so we'll need a Lambda) for
-    -- everything except 'Let', so make the appropriate corresponding binder
-    -- here
-    newBinder : Binder (Term vars) -> Binder (Term vars)
-    newBinder b@(Let {}) = b
-    newBinder b = Lam (binderLoc b) (multiplicity b) Explicit (binderType b)
+    bindAll : {vs : _} -> Env Term vs -> Term vs -> ClosedTerm
+    bindAll [] tm = tm
+    bindAll (b@(Let {}) :: env) tm = bindAll env (Bind fc _ b tm)
+    bindAll (b :: env) tm
+        = bindAll env (Bind fc _ (Lam (binderLoc b) (multiplicity b) Explicit (binderType b)) tm)
 
 -- Run an elaborator with the holes it must not solve set to the given ones,
 -- and the unification state's own restored after. It is a function of its
@@ -54,51 +49,6 @@ withNoSolve nos elab
          ust <- get UST
          put UST ({ noSolve := nos' } ust)
          pure res
-
--- Try the given elaborator; if it fails, and the error matches the
--- predicate, make a hole and try it again later when more holes might
--- have been resolved.
--- The elaborator is given the cell of delayed elaborators and the expected
--- type, rather than capturing either (see DelayedElab): the first time the
--- type as the caller has it, and when it is retried the type's term
--- evaluated again, since we might know more by then. A glued type holds
--- the computations that make its term and its normal form, and the closure
--- the retry is stored as holds no computation, only the term.
-export
-delayOnFailure : {vars : _} ->
-                 {auto c : Ref Ctxt Defs} ->
-                 {auto u : Ref UST UState} ->
-                 {auto dl : Ref DLY DelayedElabs} ->
-                 {auto e : Ref EST (EState vars)} ->
-                 FC -> RigCount -> Env Term vars ->
-                 (expected : Glued vars) ->
-                 (Error -> Bool) ->
-                 (pri : DelayReason) ->
-                 (Ref DLY DelayedElabs -> Bool -> Glued vars -> Core (Term vars, Glued vars)) ->
-                 Core (Term vars, Glued vars)
-delayOnFailure fc rig env expected pred pri elab
-    = do ust <- get UST
-         let nos = noSolve ust -- remember the holes we shouldn't solve
-         recover [dl, e] (elab dl False expected)
-          (\err =>
-              do est <- get EST
-                 if pred err
-                    then
-                      do nm <- genName (known Kdelayed)
-                         ty <- getTerm expected
-                         (ci, dtm) <- newDelayed fc linear env nm ty
-                         logGlueNF "elab.delay" 5 ("Postponing elaborator " ++ show nm ++
-                                      " at " ++ show fc ++
-                                      " for") env expected
-                         log "elab.delay" 10 ("Due to an error at " ++ show (getErrorLoc err))
-                         defs <- get Ctxt
-                         update DLY
-                                 ((pri, ci, localHints defs,
-                                   MkDelayedElab $ \dl =>
-                                   mkClosedElab fc env
-                                      (withNoSolve nos (elab dl True (gnf env ty)))) :: )
-                         pure (dtm, expected)
-                    else throw err)
 
 -- Make a hole and elaborate it later, at the type the hole is given: the
 -- expected type, or, where there is none, a hole for it. The elaborator is
@@ -144,16 +94,40 @@ delayElab {vars} fc rig env exp pri elab
              ty <- metaVar fc erased env nm (TType fc u)
              pure (gnf env ty)
 
+-- Try the given elaborator; if it fails, and the error matches the
+-- predicate, make a hole and try it again later when more holes might
+-- have been resolved.
+-- The elaborator is given the cell of delayed elaborators and the expected
+-- type, rather than capturing either (see DelayedElab): the first time the
+-- type as the caller has it, and when it is retried the type's term
+-- evaluated again, since we might know more by then. A glued type holds
+-- the computations that make its term and its normal form, and the closure
+-- the retry is stored as holds no computation, only the term.
+export
+delayOnFailure : {vars : _} ->
+                 {auto c : Ref Ctxt Defs} ->
+                 {auto u : Ref UST UState} ->
+                 {auto dl : Ref DLY DelayedElabs} ->
+                 {auto e : Ref EST (EState vars)} ->
+                 FC -> RigCount -> Env Term vars ->
+                 (expected : Glued vars) ->
+                 (Error -> Bool) ->
+                 (pri : DelayReason) ->
+                 (Ref DLY DelayedElabs -> Bool -> Glued vars -> Core (Term vars, Glued vars)) ->
+                 Core (Term vars, Glued vars)
+delayOnFailure fc rig env expected pred pri elab
+    = recover [dl, e] (elab dl False expected) $ \err =>
+        if pred err
+           then do log "elab.delay" 10 ("Due to an error at " ++ show (getErrorLoc err))
+                   delayElab fc rig env (Just expected) pri (\dl => elab dl True)
+           else throw err
+
 export
 ambiguous : Error -> Bool
-ambiguous (AmbiguousElab {}) = True
-ambiguous (AmbiguousName {}) = True
-ambiguous (InType _ _ err) = ambiguous err
-ambiguous (InCon _ err) = ambiguous err
-ambiguous (InLHS _ _ err) = ambiguous err
-ambiguous (InRHS _ _ err) = ambiguous err
-ambiguous (WhenUnifying _ _ _ _ _ err) = ambiguous err
-ambiguous _ = False
+ambiguous err = case innermost err of
+  AmbiguousElab {} => True
+  AmbiguousName {} => True
+  _ => False
 
 ||| Whether an elaboration failed because a linear binder was used at a
 ||| multiplicity it does not have, so that checking the term again at
@@ -238,18 +212,14 @@ mutual
 retryCannotFix : {auto c : Ref Ctxt Defs} ->
                  {vars : _} ->
                  Defs -> NF vars -> NF vars -> Core Bool
-retryCannotFix defs (NTCon _ xn xa xargs) (NTCon _ yn ya yargs)
-    = if xn /= yn
-         then pure True
-         else anyM (mismatch defs) (zipWith (curry $ mapHom snd) xargs yargs)
-retryCannotFix defs (NDCon _ _ xt _ xargs) (NDCon _ _ yt _ yargs)
-    = if xt /= yt
-         then pure True
-         else anyM (mismatch defs) (zipWith (curry $ mapHom snd) xargs yargs)
-retryCannotFix defs (NPrimVal _ x) (NPrimVal _ y) = pure (x /= y)
-retryCannotFix defs (NDCon {}) (NPrimVal {}) = pure True
-retryCannotFix defs (NPrimVal {}) (NDCon {}) = pure True
-retryCannotFix defs x y = pure False
+retryCannotFix defs x@(NTCon {}) y@(NTCon {}) = mismatchNF StopAtDelays defs x y
+retryCannotFix defs x y
+    = if isValue x && isValue y then mismatchNF StopAtDelays defs x y else pure False
+  where
+    isValue : NF vars -> Bool
+    isValue (NDCon {}) = True
+    isValue (NPrimVal {}) = True
+    isValue _ = False
 
 -- Errors that might be recoverable later if we try again. Generally -
 -- ambiguity errors, type inference errors
@@ -388,8 +358,8 @@ retryDelayed mode ds = go IntMap.empty ds
   where
     go : Failures -> DelayedElabs -> Core ()
     go fs ds
-        = do (p, fs, ds) <- retryDelayed' recoverable False fs [] ds -- try everything again
-             solveConstraints mode Normal -- maybe we can resolve some interfaces now
+        = do solveConstraints mode Normal -- maybe we can resolve some interfaces now
+             (p, fs, ds) <- retryDelayed' recoverable False fs [] ds -- try everything again
              if p
                 then go fs ds -- progress, go around again
                 else ignore $ retryDelayed' (const (pure False)) False fs [] ds -- fail on all errors
@@ -417,10 +387,7 @@ runDelays pri elab
          (now, later) <- partition hasPri <$> get DLY
          put DLY (the DelayedElabs [])
          log "elab.delay" 2 $ "Rerunning delayed in elaborator"
-         (_, _, waiting) <- recover [dl, e]
-                (retryDelayed' keep False IntMap.empty [] (reverse now))
-                (\err => do put DLY olddelayed
-                            throw err)
+         (_, _, waiting) <- retryDelayed' keep False IntMap.empty [] (reverse now)
          put DLY (reverse waiting ++ later ++ olddelayed)
          pure tm
   where

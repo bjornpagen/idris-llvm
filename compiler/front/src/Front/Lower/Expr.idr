@@ -135,9 +135,9 @@ mutual
                  , sumInfos $= insert (cast sid) sinfo' } st)
         ok pair
 
-  lowerLambda : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> RigCount -> Term vars -> Term (x :: vars) ->
+  lowerLambda : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> RigCount -> Term (x :: vars) ->
                 Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
-  lowerLambda cb fc lenv fullTm rig domTm sc expTy b0 = do
+  lowerLambda cb fc lenv fullTm rig sc expTy b0 = do
     st <- get LSt
     let isPoly = case expTy of TSum sid => isJust (lookup (cast sid) st.polyTys); _ => False
     case (isPoly, expTy) of
@@ -145,16 +145,12 @@ mutual
       (_, TClosure cid) => bindL (requireClosHandle fc cid) buildLam
       (_, TSum sid) =>
         bindL (lookupSumInfo sid) $ \case
-          Just si =>
-            if si.isUnion
-              then bindL domain $ \params =>
-                   bindL (findUnionClos si.ctors params) $ \case
-                     Just (uci, h) =>
-                       bindL (buildLam h) $ \(lamU, b1) =>
-                         pure (emitCon (fcToLoc fc) uci [lamU] b1)
-                     Nothing => badExpTy
-              else badExpTy
-          Nothing => badExpTy
+          Just (MkSumInfo _ _ ctors True) => case mapMaybe (functionMember st) ctors of
+            [(uci, fnTy)] =>
+              bindL (lowerLambda cb fc lenv fullTm rig sc fnTy b0) $ \(lamU, b1) =>
+                pure (emitCon (fcToLoc fc) uci [lamU] b1)
+            _ => badExpTy
+          _ => badExpTy
       (_, TUnit) => ok (emitConst CUnit b0)
       _ => badExpTy
     where
@@ -163,17 +159,14 @@ mutual
         ("lambda expression requires a closure expected type, got " ++ show expTy)
         "provide a concrete monomorphic function type for this lambda")
 
-      domain : Core (Either FrontErr ClosBinder)
-      domain = if isErased rig then ok ErasedBinder else
-        map (uncurry RuntimeBinder) <$> lowerParameter fc rig (substStaticEnv lenv domTm)
-
-      findUnionClos : List CtorInfo -> ClosBinder -> Core (Either FrontErr (Maybe (CtorInfo, ClosHandle)))
-      findUnionClos [] _ = ok Nothing
-      findUnionClos (ci :: rs) params = case ci.fieldTys of
-        [TClosure cid] =>
-          bindL (requireClosHandle fc cid) $ \h =>
-            if h.closBinder == params then ok (Just (ci, h)) else findUnionClos rs params
-        _ => findUnionClos rs params
+      -- A lambda does not state its result, and its domain can be narrower than
+      -- its member's. Only the sole function type of a union is surely its own.
+      functionMember : LowerState -> CtorInfo -> Maybe (CtorInfo, Ty)
+      functionMember st ci = case ci.fieldTys of
+        [ty@(TClosure _)] => Just (ci, ty)
+        [ty@(TSum sid)] => toMaybe (isJust (lookup (cast sid) st.polyTys) ||
+                                    maybe False (.isUnion) (lookup (cast sid) st.sumInfos)) (ci, ty)
+        _ => Nothing
 
       buildLam : ClosHandle -> Core (Either FrontErr (UOpId, FnBuilder))
       buildLam h = do
@@ -321,7 +314,7 @@ mutual
     bindL (pure (operandTy (fcToLoc fc) b1 u)) $ \ty => do
       ignore (cb.cbRecordConst u c ty b1)
       coerceUnionVal fc u ty expTy b1
-  lowerExpr cb fc lenv tm@(Bind _ _ (Lam _ rig _ dom) sc) e b = lowerLambda cb fc lenv tm rig dom sc e b
+  lowerExpr cb fc lenv tm@(Bind _ _ (Lam _ rig _ _) sc) e b = lowerLambda cb fc lenv tm rig sc e b
   lowerExpr cb fc lenv (Bind _ x (Let _ rig v t) sc) e b   = lowerLet cb fc lenv x rig v t sc e b
   lowerExpr cb fc lenv (Bind _ x (PLet _ rig v t) sc) e b  = lowerLet cb fc lenv x rig v t sc e b
   lowerExpr cb fc lenv (TDelay _ _ tyTm argTm) expTy b0    = lowerMemoDelay cb fc lenv tyTm argTm expTy b0

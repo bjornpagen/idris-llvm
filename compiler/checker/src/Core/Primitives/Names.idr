@@ -34,20 +34,6 @@ data PrimType
 
 %name PrimType pty
 
-export
-primTypeEq : (x, y : PrimType) -> Maybe (x = y)
-primTypeEq IntType IntType = Just Refl
-primTypeEq Int8Type Int8Type = Just Refl
-primTypeEq Int16Type Int16Type = Just Refl
-primTypeEq Int32Type Int32Type = Just Refl
-primTypeEq Int64Type Int64Type = Just Refl
-primTypeEq IntegerType IntegerType = Just Refl
-primTypeEq StringType StringType = Just Refl
-primTypeEq CharType CharType = Just Refl
-primTypeEq DoubleType DoubleType = Just Refl
-primTypeEq WorldType WorldType = Just Refl
-primTypeEq _ _ = Nothing
-
 ||| The identifier a primitive type is named by (`isConstantType` reads it
 ||| back), whose spelling is the type's printed form.
 export

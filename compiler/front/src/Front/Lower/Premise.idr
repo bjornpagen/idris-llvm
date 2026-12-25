@@ -89,8 +89,8 @@ routes callers roots fn fg start =
     here : UOpId -> Vertex
     here i = (fn, Just i)
 
-    connect : List UOpId -> Vertex -> Edges -> Edges
-    connect ids to table = foldl (\acc, u => link (here u) to acc) table ids
+    send : List UOpId -> Route -> Edges -> Edges
+    send ids route table = foldl (\acc, u => insertWith (++) (here u) [route] acc) table ids
 
     forward : List UOpId -> String -> List UOpId -> Edges -> Edges
     forward (x :: xs) target (p :: ps) acc =
@@ -121,29 +121,27 @@ routes callers roots fn fg start =
                  leave = link out result enter
               in forward nd.src target r.params leave
            Nothing => acc
-         InstReturn => connect nd.src result acc
+         InstReturn => send nd.src (Copy result) acc
          InstSwitch cases other =>
-           foldl (arm regions out) (connect nd.src out acc) (other :: map snd cases)
+           foldl (arm regions out) (send nd.src (Copy out) acc) (other :: map snd cases)
          InstJump rid => case lookup rid regions of
            Nothing => acc
            Just r => forward nd.src fn r.params (link out (here r.term) acc)
-         InstTag => case nd.src of
-           [v] => insertWith (++) (here v) [MetadataOf out] acc
-           _ => acc
-         InstAlloc AllocIORef => case nd.src of
-           [val] => insertWith (++) (here val) [StoreAt out] acc
-           _ => acc
+         InstTag => send nd.src (MetadataOf out) acc
+         InstAlloc AllocIORef => send nd.src (StoreAt out) acc
          InstStore => case nd.src of
-           [ref, val] => insertWith (++) (here val) [StoreAt (here ref)] acc
-           [arr, _, val] => insertWith (++) (here val) [StoreAt (here arr)] acc
+           [ref, val] => send [val] (StoreAt (here ref)) acc
+           [arr, _, val] => send [val] (StoreAt (here arr)) acc
            _ => acc
+         -- The old element comes back. Marking the array with the new one here
+         -- would reach the old one too: marks keep no order within a function.
+         InstExchange _ _ => send (take 1 nd.src) (LoadFrom out) acc
          InstLoad => case nd.src of
-           [arr, _] => insertWith (++) (here arr) [LoadFrom out] acc
-           [obj] => let route = if Seen.contains obj extents then MetadataOf else LoadFrom
-                    in insertWith (++) (here obj) [route out] acc
+           [arr, _] => send [arr] (LoadFrom out) acc
+           [obj] => send [obj] (if Seen.contains obj extents then MetadataOf out else LoadFrom out) acc
            _ => acc
          InstGuard GuardInBounds _ _ => acc
-         _ => connect nd.src out acc
+         _ => send nd.src (Copy out) acc
 
 -- Each vertex can move from no origin to one origin, and finally to an
 -- ambiguous origin. Ambiguity preserves the failing operation's own site.

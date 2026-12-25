@@ -71,19 +71,3 @@ progImpl env acc st = do
 export
 prog : {0 rem : Nat} -> PRead -> (0 acc : Accessible LT rem) -> PState rem -> IO (PRes False rem Module)
 prog env acc st = fromPrim (\w => toPrim (progImpl env acc st) w)
-
-exprImpl : {0 rem : Nat} -> PRead -> (0 acc : Accessible LT rem) -> PState rem -> IO (PRes True rem PTerm)
-exprImpl env acc st = do
-  r1 <- parseTypeExpr pdef initIndent env (mkRec acc) reflexive st
-  case r1 of
-    DErr st1 sev es => pure {f = IO} (DErr st1 sev es)
-    DOk lt st1 tm => do
-      r2 <- checkEOI env st1
-      case r2 of
-        DCErr st2 sev es => pure {f = IO} (DErr st2 sev es)
-        DCOk st2 => pure {f = IO} (DOk lt st2 tm)
-
-||| Parse a single Idris 2 expression followed by end-of-input.
-export
-expr : {0 rem : Nat} -> PRead -> (0 acc : Accessible LT rem) -> PState rem -> IO (PRes True rem PTerm)
-expr env acc st = fromPrim (\w => toPrim (exprImpl env acc st) w)

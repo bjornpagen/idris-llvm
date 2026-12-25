@@ -42,7 +42,7 @@ strNatArity NatEq         = 2; strNatArity NatCmp   = 2; strNatArity NatLte  = 2
 strNatArity (NatDivMod _) = 2; strNatArity _        = 1
 
 public export
-data FinHook = FinToBig | FinWeaken Nat Nat | FinLast | FinShift | FinFromNat | FinNatToFin | FinStrengthen
+data FinHook = FinToBig | FinWeaken Nat | FinLast | FinShift | FinFromNat | FinNatToFin | FinStrengthen
 
 ||| Closed selector for OSClock decomposition into seconds vs nanoseconds.
 public export
@@ -203,7 +203,7 @@ classifyExact [b, a] leaf = case a.text of
       "prim__newIORef" => hk HookNewIORef; "prim__readIORef" => hk HookReadIORef; "prim__writeIORef" => hk HookWriteIORef; _ => Nothing
     "Fin" => case leaf.text of
       "finToNat" => hk (HookFin FinToBig); "finToInteger" => hk (HookFin FinToBig)
-      "weaken" => hk (HookFin (FinWeaken 2 1)); "weakenN" => hk (HookFin (FinWeaken 3 2))
+      "weaken" => hk (HookFin (FinWeaken 1)); "weakenN" => hk (HookFin (FinWeaken 2))
       "last" => hk (HookFin FinLast); "shift" => hk (HookFin FinShift)
       "natToFinLT" => hk (HookFin FinFromNat); "natToFinLt" => hk (HookFin FinFromNat)
       "natToFin" => hk (HookFin FinNatToFin); "strengthen" => hk (HookFin FinStrengthen)

@@ -54,6 +54,20 @@ mkOuterHole loc rig n topenv Nothing
          tm <- implBindVar loc rig env n ty
          pure (thin tm sub, thin ty sub, Nothing)
 
+-- What a hole of type `ty` under a pattern's binders is in the outer
+-- environment: its type over them, and their variables, outermost first,
+-- which it is applied to. A codomain may use its argument, and a pattern's
+-- does wherever it can: `Nat -> _` is every function type from `Nat`.
+underBinders : {vs : _} ->
+               FC -> Env Term vs -> (ty : Term vs) -> Thin newvars vs ->
+               Maybe (Term newvars, List (Term vs))
+underBinders loc env ty Refl = Just (ty, [])
+underBinders {vs = x :: _} loc (b :: env) ty (Drop p)
+    = do let arrow = Pi (binderLoc b) (multiplicity b) (piInfo b) (binderType b)
+         (ty', args) <- underBinders loc env (Bind loc x arrow ty) p
+         Just (ty', map weaken args ++ [Local loc Nothing _ First])
+underBinders _ _ _ _ = Nothing
+
 -- Make a hole standing for the pattern variable, which we'll instantiate
 -- with a bound pattern variable later.
 -- Returns the hole term, its expected type (this is the type we'll use when
@@ -71,38 +85,14 @@ mkPatternHole : {vars' : _} ->
 mkPatternHole loc rig n env (PI _) exp
     = do (tm, exp, still) <- mkOuterHole loc rig n env exp
          pure (tm, exp, exp, still)
-mkPatternHole {vars'} loc rig n topenv imode (Just expty_in)
+mkPatternHole loc rig n topenv imode (Just expty_in)
     = do est <- get EST
          let sub = subEnv est
-         let env = outerEnv est
          expected <- getTerm expty_in
-         case bindInner topenv expected sub of
-              Nothing => mkPatternHole loc rig n topenv imode Nothing
-              Just exp' =>
-                  do tm <- implBindVar loc rig env n exp'
-                     pure (apply loc (thin tm sub) (mkArgs [<] sub),
-                           expected,
-                           thin exp' sub,
-                           Nothing)
-  where
-    mkArgs : {0 vs : _} -> SizeOf seen -> Thin newvars vs -> List (Term (seen <>> vs))
-    mkArgs p Refl = []
-    mkArgs p (Drop th) =
-      let MkVar v := mkVarChiply p in
-      Local loc Nothing _ v :: mkArgs (p :< _) th
-    mkArgs p _ = []
-
-    -- This is for the specific situation where we're pattern matching on
-    -- function types, which is realistically the only time we'll legitimately
-    -- encounter a type variable under a binder
-    bindInner : {vs : _} ->
-                Env Term vs -> Term vs -> Thin newvars vs ->
-                Maybe (Term newvars)
-    bindInner env ty Refl = Just ty
-    bindInner {vs = x :: _} (b :: env) ty (Drop p)
-        = bindInner env (Bind loc x b ty) p
-    bindInner _ _ _ = Nothing
-
+         let Just (exp', args) = underBinders loc topenv expected sub
+              | Nothing => mkPatternHole loc rig n topenv imode Nothing
+         tm <- implBindVar loc rig (outerEnv est) n exp'
+         pure (apply loc (thin tm sub) args, expected, thin exp' sub, Nothing)
 mkPatternHole loc rig n env _ _
     = throw (GenericMsg loc ("Unknown type for pattern variable " ++ show n))
 
@@ -127,7 +117,7 @@ bindUnsolved : {vars : _} ->
                {auto u : Ref UST UState} ->
                FC -> ElabMode -> BindMode -> Core ()
 bindUnsolved fc elabmode NONE = pure ()
-bindUnsolved {vars} fc elabmode _
+bindUnsolved {vars} fc elabmode impmode
     = do est <- get EST
          defs <- get Ctxt
          let bifs = bindIfUnsolved est
@@ -136,20 +126,22 @@ bindUnsolved {vars} fc elabmode _
   where
     makeBoundVar : {outer, vs : _} ->
                    Name -> FC -> RigCount -> PiInfo (Term vs) -> Env Term outer ->
-                   Thin outer vs -> Thin outer vars ->
+                   Env Term vs -> Thin outer vs -> Thin outer vars ->
                    Term vs -> Core (Term vs)
-    makeBoundVar n loc rig p env sub subvars expected
-        = case shrinkType expected sub of
+    makeBoundVar n loc rig p env inner sub subvars expected
+        = case the (Maybe (Term outer, List (Term vs))) (case impmode of
+                    PI _ => map (\ty => (ty, [])) (shrinkType expected sub)
+                    _ => underBinders fc inner expected sub) of
                Nothing => do tmn <- toFullNames expected
                              throw (GenericMsg fc ("Can't bind implicit " ++ show n ++ " of type " ++ show tmn))
-               Just exp' =>
+               Just (exp', args) =>
                     do impn <- genVarName !(rootIdent n)
                        tm <- metaVar fc rig env impn exp'
                        let p' : PiInfo (Term vars) = forgetDef p
                        update EST { toBind $= ((impn, NameBinding loc rig p'
                                                         (thin tm subvars)
                                                         (thin exp' subvars)) ::) }
-                       pure (thin tm sub)
+                       pure (apply fc (thin tm sub) args)
 
     mkImplicit : {outer : _} ->
                  Defs -> Env Term outer -> Thin outer vars ->
@@ -160,82 +152,13 @@ bindUnsolved {vars} fc elabmode _
         = do Just (Hole {}) <- lookupDefExact n (gamma defs)
                   | _ => pure ()
              bindtm <- makeBoundVar n loc rig p outerEnv
-                                    sub subEnv
+                                    env sub subEnv
                                     !(normaliseHoles defs env exp)
              logTerm "elab.implicits" 5 ("Added unbound implicit") bindtm
              ignore $ unify (case elabmode of
                          InLHS _ => inLHS
                          _ => inTerm)
                    fc env tm bindtm
-
-swapIsVarH : {idx : Nat} -> (0 p : IsVar nm idx (x :: y :: xs)) ->
-             Var (y :: x :: xs)
-swapIsVarH First = MkVar (Later First)
-swapIsVarH (Later p) = swapP p -- it'd be nice to do this all at the top
-                               -- level, but that will need an improvement
-                               -- in erasability checking
-  where
-    swapP : forall name . {idx : _} -> (0 p : IsVar name idx (y :: xs)) ->
-            Var (y :: x :: xs)
-    swapP First = first
-    swapP (Later x) = MkVar (Later (Later x))
-
-swapIsVar : (vs : Scope) ->
-            {idx : Nat} -> (0 p : IsVar nm idx (vs ++ x :: y :: xs)) ->
-            Var (vs ++ y :: x :: xs)
-swapIsVar [] prf = swapIsVarH prf
-swapIsVar (x :: xs) First = first
-swapIsVar (x :: xs) (Later p)
-    = let MkVar p' = swapIsVar xs p in MkVar (Later p')
-
-swapVars : {vs : Scope} ->
-           Term (vs ++ x :: y :: ys) -> Term (vs ++ y :: x :: ys)
-swapVars (Local fc x idx p)
-    = let MkVar p' = swapIsVar _ p in Local fc x _ p'
-swapVars (Ref fc x name) = Ref fc x name
-swapVars (Meta fc n i xs) = Meta fc n i (map swapVars xs)
-swapVars {vs} (Bind fc x b scope)
-    = Bind fc x (map swapVars b) (swapVars {vs = x :: vs} scope)
-swapVars (App fc fn arg) = App fc (swapVars fn) (swapVars arg)
-swapVars (As fc s nm pat) = As fc s (swapVars nm) (swapVars pat)
-swapVars (TDelayed fc x tm) = TDelayed fc x (swapVars tm)
-swapVars (TDelay fc x ty tm) = TDelay fc x (swapVars ty) (swapVars tm)
-swapVars (TForce fc r tm) = TForce fc r (swapVars tm)
-swapVars (PrimVal fc c) = PrimVal fc c
-swapVars (Erased fc Impossible) = Erased fc Impossible
-swapVars (Erased fc Placeholder) = Erased fc Placeholder
-swapVars (Erased fc (Dotted t)) = Erased fc $ Dotted (swapVars t)
-swapVars (TType fc u) = TType fc u
-
--- Push an explicit pi binder as far into a term as it'll go. That is,
--- move it under implicit binders that don't depend on it, and stop
--- when hitting any non-implicit binder
-push : {vs : _} ->
-       FC -> (n : Name) -> Binder (Term vs) -> Term (n :: vs) -> Term vs
-push ofc n b tm@(Bind fc (PV x i) (Pi fc' c Implicit ty) sc) -- only push past 'PV's
-    = case shrink ty (Drop Refl) of
-           Nothing => -- needs explicit pi, do nothing
-                      Bind ofc n b tm
-           Just ty' => Bind fc (PV x i) (Pi fc' c Implicit ty')
-                            (push ofc n (map weaken b) (swapVars {vs = Scope.empty} sc))
-push ofc n b tm = Bind ofc n b tm
-
--- Move any implicit arguments as far to the left as possible - this helps
--- with curried applications
--- We only do this for variables named 'PV', since they are the unbound
--- implicits, and we don't want to move any given by the programmer
-liftImps : {vars : _} ->
-           BindMode -> (Term vars, Term vars) -> (Term vars, Term vars)
-liftImps (PI _) (tm, TType fc u) = (liftImps' tm, TType fc u)
-  where
-    liftImps' : {vars : _} ->
-                Term vars -> Term vars
-    liftImps' (Bind fc (PV n i) b@(Pi _ _ Implicit _) sc)
-        = Bind fc (PV n i) b (liftImps' sc)
-    liftImps' (Bind fc n b@(Pi {}) sc)
-        = push fc n b (liftImps' sc)
-    liftImps' tm = tm
-liftImps _ x = x
 
 -- Bind implicit arguments, returning the new term and its updated type
 bindImplVars : FC -> BindMode ->
@@ -285,7 +208,7 @@ bindImplicits : {vars : _} ->
                 Term vars -> Term vars -> Core (Term vars, Term vars)
 bindImplicits fc NONE defs env hs tm ty = pure (tm, ty)
 bindImplicits {vars} fc mode defs env hs tm ty
-   = pure $ liftImps mode $ bindImplVars fc mode defs env hs tm ty
+   = pure $ bindImplVars fc mode defs env hs tm ty
 
 implicitBind : {auto c : Ref Ctxt Defs} ->
                {auto u : Ref UST UState} ->
@@ -572,8 +495,6 @@ checkBindHere rig elabinfo nest env fc bindmode tm exp
          let solvemode = case elabMode elabinfo of
                               InLHS c => inLHS
                               _ => inTerm
-         solveConstraints solvemode Normal
-
          delayed <- get DLY
          catch (retryDelayed solvemode delayed)
                (\err =>

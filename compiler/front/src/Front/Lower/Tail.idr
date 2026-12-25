@@ -76,21 +76,16 @@ varUseCount k (Erased _ (Dotted t))        = varUseCount k t
 varUseCount _ _                            = 0
 
 -- IO formation is strict. Only a literal continuation can be formed
--- after the first action, since forming it evaluates no user code.
-data Literal : (0 expr : Term vs) -> Type where
-  FunctionValue : Literal (Bind hereFC x (Lam bloc q p ty) lambdaScope)
-  AsValue : (0 prf : Literal stripped) -> Literal (As hereFC side alias stripped)
-
-data FormationOrder : (0 expr : Term vs) -> Type where
-  Fuse : (0 ready : Literal expr) -> FormationOrder expr
-  FormFirst : FormationOrder expr
+-- after the first action, since forming it evaluates no user code. It is
+-- its parameter and body, so the result is bound where the parameter is.
+data FormationOrder : Scope -> Type where
+  Fuse : RigCount -> (dom : Term vs) -> (body : Term (x :: vs)) -> FormationOrder vs
+  FormFirst : FormationOrder vs
 
 total
-formationOrder : (expr : Term vs) -> FormationOrder expr
-formationOrder (Bind _ _ (Lam {}) _) = Fuse FunctionValue
-formationOrder (As _ _ _ p) = case formationOrder p of
-  Fuse prf => Fuse (AsValue prf)
-  FormFirst => FormFirst
+formationOrder : Term vs -> FormationOrder vs
+formationOrder (Bind _ _ (Lam _ rig _ dom) body) = Fuse rig dom body
+formationOrder (As _ _ _ p) = formationOrder p
 formationOrder _ = FormFirst
 
 total
@@ -101,7 +96,7 @@ applicationFormsFirst _ _ _ = Refl
 total
 isLamVal : Term vars -> Bool
 isLamVal tm = case formationOrder tm of
-  Fuse _ => True
+  Fuse {} => True
   FormFirst => False
 
 hasRuntimePi : {0 vs : Scope} -> Term vs -> Bool
@@ -153,7 +148,7 @@ captureStaticVal fc lenv val = do
   pure (VStaticCap cTm caps)
 
 deferBindLet : LowerCallbacks -> FC -> LocalEnv vars -> RigCount -> Term vars -> Term vars ->
-               Term (x :: vars) -> FnBuilder -> LowerM (LocalVal, FnBuilder)
+               Term (x :: rest) -> FnBuilder -> LowerM (LocalVal, FnBuilder)
 deferBindLet cb fc lenv rig val ty sc b0 =
   if isErased rig || (not (isLinear rig) && not (NatSet.elem 0 (liveFreeIndicesSet 0 sc)))
     then bindLetArg cb fc lenv rig val ty sc b0
@@ -183,10 +178,6 @@ isTrivialLazy _                      = False
 data LazyBranch : Scope -> Type where
   LBDelayed : Term vars -> LazyBranch vars
   LBEager   : UOpId -> Maybe ClosHandle -> LazyBranch vars
-
-trailingArgsInert : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                    Nat -> ClosedTerm -> List (Term vars) -> Core Bool
-trailingArgsInert pivot = allPiArgs (\p, rig, a => if p <= pivot then pure True else if isErased rig then pure True else isSyntacticValue a)
 
 ||| An `%inline` body whose only case splits are 1-constructor `IO`/`PrimIO`
 ||| newtype unwrappings (such as Idris 2's inlined record projections like `runCore`).
@@ -307,6 +298,15 @@ mutual
     Just inner <- inlineFirstExec d next | Nothing => pure Nothing
     pure (if inner == fieldIdx then Just idx else if inner >= n then Just (minus inner n) else Nothing)
 
+  -- The operand a call runs first, if it can be formed only then: its one use,
+  -- and no argument computes in between, save those `formed` says came earlier.
+  firstOperand : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> Nat ->
+                 (formed : Nat -> Nat -> Bool) -> GlobalDef -> InlineBody vs -> List (Term vars) -> Core (Maybe Nat)
+  firstOperand d formed gd ib args = do
+    Just p <- inlineFirstExec d ib | Nothing => pure Nothing
+    inert <- allPiArgs (\i, rig, a => if formed i p || isErased rig then pure True else isSyntacticValue a) gd.type args
+    pure (if inert && inlineUseCount p ib == 1 then Just p else Nothing)
+
   inlineIsPureAction : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                        Nat -> InlineBody vs -> Core Bool
   inlineIsPureAction d (IBTerm rhs) = isPureActionBody d rhs
@@ -330,10 +330,7 @@ mutual
           Nothing => case !(matchBindSpec Nothing fullN args) of
             Just (_, act, _) => firstExecutedVar d act
             Nothing => case !(matchInlineCall fullN args) of
-              Just (gd, (_ ** ib)) => do
-                Just pIdx <- inlineFirstExec d ib | Nothing => pure Nothing
-                if inlineUseCount pIdx ib == 1 && !(trailingArgsInert pIdx gd.type args)
-                  then maybe (pure Nothing) (firstExecutedVar d) (getAt pIdx args) else pure Nothing
+              Just (gd, (_ ** ib)) => maybe (pure Nothing) (firstExecutedVar d) (!(firstOperand d (==) gd ib args) >>= \p => getAt p args)
               Nothing => pure Nothing
       _ => pure Nothing
   firstExecutedVar _ _ = pure Nothing
@@ -450,34 +447,14 @@ isAcyclicInlineVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerSta
                          List Name -> Name -> Core Bool
 isAcyclicInlineVisited visited rawN = do
   fullN <- toFullNames rawN
-  if elem fullN visited
-    then pure False
-    else do
-      st <- get LSt
-      case NameMap.lookup fullN st.inlineAcyclicMap of
-        Just cached => pure cached
-        Nothing => do
-          defs <- get Ctxt
-          Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => pure True
-          res <- case gd.definition of
-            PMDef _ pmArgs body =>
-              if !(isInlineOrForward gd) || isNil pmArgs
-                then do
-                  mBody <- walkTree body extractInlineBody
-                  case mBody of
-                    Nothing => pure True
-                    Just ib => checkRefs (fullN :: visited) (inlineBodyRefFuncs ib)
-                else pure True
-            _ => pure True
-          when (isNil visited) $
-            update LSt ({ inlineAcyclicMap $= NameMap.insert fullN res })
-          pure res
-  where
-    checkRefs : List Name -> List Name -> Core Bool
-    checkRefs _ [] = pure True
-    checkRefs seen (r :: rs) = do
-      okHere <- isAcyclicInlineVisited seen r
-      if okHere then checkRefs seen rs else pure False
+  -- No path to a cycle is a fact of the name alone, so each answer is kept.
+  if elem fullN visited then pure False else cachedNameMap (.inlineAcyclicMap) (\f, s => { inlineAcyclicMap $= f } s) fullN $ do
+    defs <- get Ctxt
+    Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => pure True
+    let PMDef _ pmArgs body = gd.definition | _ => pure True
+    True <- pure (!(isInlineOrForward gd) || isNil pmArgs) | False => pure True
+    Just ib <- walkTree body extractInlineBody | Nothing => pure True
+    allM (isAcyclicInlineVisited (fullN :: visited)) (inlineBodyRefFuncs ib)
 
 isAcyclicInline : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> Name -> Core Bool
 isAcyclicInline = isAcyclicInlineVisited []
@@ -499,58 +476,46 @@ matchPureReceiptReturn mEnv tm = case unwindApp tm of
         Nothing => pure Nothing
   _ => pure Nothing
 
-unwrapPureAction : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                   LocalEnv vars -> Term vars -> Core (Maybe (Term vars))
-unwrapPureAction lenv tm = go 3 tm
+-- A call that forms a pure action: its arity, the parameter the action returns,
+-- and the one that must be the unit state. Every other parameter is erased, at
+-- each step, since a runtime argument the action leaves out is still evaluated.
+pureOperand : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+              Nat -> Name -> Core (Maybe (Nat, Nat, Maybe Nat))
+pureOperand Z _ = pure Nothing
+pureOperand (S fuel) fn = do
+  fullN <- toFullNames fn
+  case classifyKnownFn fullN of
+    Just (FnControl CtrlIOPure) => pure (Just (2, 1, Nothing))
+    _ => do
+      defs <- get Ctxt
+      Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => pure Nothing
+      True <- isInlineOrForward gd | False => pure Nothing
+      let PMDef _ pmArgs body = gd.definition | _ => pure Nothing
+      Just (x, unit) <- walkTree body (\leaf, tree => case tree of
+        STerm _ rhs => leafTerm leaf rhs >>= returned
+        _ => pure Nothing) | Nothing => pure Nothing
+      (\sole => if sole then Just (length pmArgs, x, unit) else Nothing) <$> checkRigs False (length pmArgs) x x gd.type
   where
-    matchPureBody : {0 ws : Scope} -> Nat -> Term ws -> Core (Maybe (Either (Nat, Maybe Nat) (Name, List Nat)))
-    matchPureBody ar rhs = case unwindApp rhs of
-      (Ref _ Func target, tArgs) =>
-        pure (map (\idxs => Right (target, idxs)) (traverse (\case Local _ _ i _ => Just i; _ => Nothing) tArgs))
-      (Ref _ (DataCon _ _) dn, dArgs) => case !(unwrapIOCon dn dArgs) of
-        Just (Bind _ _ (Lam {}) lamBody, cond) => do
-          let mUnitP : Maybe (Maybe Nat)
-              mUnitP = case cond of
-                TokAlwaysUnit => Just Nothing
-                TokParamUnit _ dconP => case getAt dconP dArgs of
-                  Just (Local _ _ pIdx _) => if pIdx < ar then Just (Just pIdx) else Nothing
-                  _ => Nothing
-          case mUnitP of
-            Nothing => pure Nothing
-            Just mu => do
-              Just (Local _ _ vIdx _) <- matchPureReceiptReturn Nothing lamBody | _ => pure Nothing
-              pure (if vIdx >= 1 && minus vIdx 1 < ar then Just (Left (minus vIdx 1, mu)) else Nothing)
-        _ => pure Nothing
+    param : List (Term ws) -> Nat -> Maybe Nat
+    param args i = case getAt i args of Just (Local _ _ v _) => Just v; _ => Nothing
+
+    returned : {0 ws : Scope} -> Term ws -> Core (Maybe (Nat, Maybe Nat))
+    returned rhs = case unwindApp rhs of
+      (Ref _ Func target, args) => do
+        Just (ar, x, unit) <- pureOperand fuel target | Nothing => pure Nothing
+        pure (if length args == ar then MkPair <$> param args x <*> traverse (param args) unit else Nothing)
+      (Ref _ (DataCon _ _) dn, args) => do
+        Just (Bind _ _ (Lam {}) sc, cond) <- unwrapIOCon dn args | _ => pure Nothing
+        Just (Local _ _ (S x) _) <- matchPureReceiptReturn Nothing sc | _ => pure Nothing
+        pure ((x,) <$> (case cond of TokAlwaysUnit => Just Nothing; TokParamUnit _ p => Just <$> param args p))
       _ => pure Nothing
 
-    go : Nat -> Term vars -> Core (Maybe (Term vars))
-    go Z _ = pure Nothing
-    go (S fuel) cur = case unwindApp cur of
-      (Ref _ Func pn, args) => do
-        pfn <- toFullNames pn
-        case (classifyKnownFn pfn, args) of
-          (Just (FnControl CtrlIOPure), [_, xTm]) => pure (Just xTm)
-          _ => do
-            defs <- get Ctxt
-            Just gd <- lookupCtxtExact pfn defs.gamma | Nothing => pure Nothing
-            if not !(isInlineOrForward gd) then pure Nothing
-              else case gd.definition of
-                PMDef _ pmArgs body =>
-                  if length args /= length pmArgs then pure Nothing else do
-                    mHit <- walkTree body $ \leaf, tree => case tree of
-                      STerm _ rhs => leafTerm leaf rhs >>= matchPureBody (length pmArgs)
-                      _ => pure Nothing
-                    case mHit of
-                      Just (Left (xIdx, mUnitP)) =>
-                        if !(condHoldsForFnArgs mUnitP lenv args) && !(checkRigs False (length pmArgs) xIdx xIdx gd.type)
-                          then pure (getAt xIdx args) else pure Nothing
-                      Just (Right (target, tIdxs)) =>
-                        case traverse (\i => getAt i args) tIdxs of
-                          Just fwdArgs => go fuel (foldl (\acc, a => App EmptyFC acc a) (Ref EmptyFC Func target) fwdArgs)
-                          Nothing      => pure Nothing
-                      Nothing => pure Nothing
-                _ => pure Nothing
-      _ => pure Nothing
+unwrapPureAction : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                   LocalEnv vars -> Term vars -> Core (Maybe (Term vars))
+unwrapPureAction lenv tm = do
+  let (Ref _ Func fn, args) = unwindApp tm | _ => pure Nothing
+  Just (ar, x, unit) <- pureOperand 3 fn | Nothing => pure Nothing
+  pure (if length args == ar && !(condHoldsForFnArgs unit lenv args) then getAt x args else Nothing)
 
 matchExecBind : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                 Name -> GlobalDef -> LocalEnv vars -> List (Term vars) ->
@@ -676,13 +641,8 @@ mutual
           (CtrlFromPrim, [_, fnTm])      => lowerExecMode m cb callFc lenv fnTm innerTy b0
           (CtrlToPrim, [_, fnTm])        => lowerExecMode m cb callFc lenv fnTm innerTy b0
           (CtrlIOPure, [_, xTm])         => lowerAtDest m cb callFc lenv xTm innerTy b0
-          (CtrlIOBind, [t0, t1, act, k]) =>
-            case formationOrder k of
-              FormFirst => fallback
-              Fuse ready => bindKnown False callFc fullN [t0, t1] act k ready
-          (CtrlIOMap, [t0, t1, fTm, actTm]) => case formationOrder fTm of
-            FormFirst => fallback
-            Fuse ready => bindKnown True callFc fullN [t0, t1, fTm] actTm fTm ready
+          (CtrlIOBind, [t0, t1, act, k])    => bindThen False callFc (resultOf fullN [t0, t1]) act k
+          (CtrlIOMap, [t0, t1, fTm, actTm]) => bindThen True callFc (resultOf fullN [t0, t1, fTm]) actTm fTm
           (CtrlIfThenElse, [_, c, t, f]) => execIf callFc c t f
           (CtrlIfThenElse, [c, t, f])    => execIf callFc c t f
           (CtrlEither, [t0, t1, t2, f, g, e]) => lowerTwoCtorMode m True cb callFc fullN [t0, t1, t2, f, g] f g e lenv innerTy b0 fallback
@@ -710,7 +670,7 @@ mutual
             PMDef _ pmArgs body => case !(peelIOUnwrapFn (Just lenv) fullN args) of
               Just actTm => lowerExecMode m cb callFc lenv actTm innerTy b0
               Nothing => case !(matchExecBind fullN gdef lenv args) of
-                Just (aClosed, act, k) => bindAndApply False callFc aClosed act k
+                Just (aClosed, act, k) => bindThen False callFc (pure (Just aClosed)) act k
                 Nothing =>
                   let ar = length pmArgs in
                   if length args == ar then
@@ -724,10 +684,7 @@ mutual
                            (\ib => do
                               Just retT <- map restOf <$> typePast False gdef.type args lenv | Nothing => pure Nothing
                               True <- isUnitStateAction retT | False => pure Nothing
-                              mFirst <- inlineFirstExec 8 ib
-                              mFirstOk <- case mFirst of
-                                Just pIdx => if inlineUseCount pIdx ib == 1 && !(trailingArgsInert pIdx gdef.type args) then pure (Just pIdx) else pure Nothing
-                                Nothing => pure Nothing
+                              mFirstOk <- firstOperand 8 (<=) gdef ib args
                               canUnfold <- if isJust mFirstOk || !(isExecBranchBody ib) then pure True else inlineIsPureAction 8 ib
                               pure (if canUnfold then Just mFirstOk else Nothing))
                            (\finalEnv, rhsTm, b1 => withInlineCallSite callFc gdef (lowerExecMode m cb callFc finalEnv rhsTm innerTy b1))
@@ -794,22 +751,25 @@ mutual
               lowerExecMode m cb loc scope next innerTy b1
           _ => ordinary
 
-      bindAndApply : Bool -> FC -> ClosedTerm -> Term vars -> Term vars -> Core (Either FrontErr (CallOut m))
-      bindAndApply isPure bfc aClosed actTm fnTm =
-        bindL (lowerTypeTerm bfc aClosed) $ \aTy =>
-          bindL (lowerExecMode DestExpr cb bfc lenv actTm aTy b0) $ \(xUid, b1) =>
-            let env' = LCons {x = MN (known Kx) 0} (VRuntime xUid aTy) lenv
-                app  = App bfc (weaken fnTm) (Local bfc Nothing 0 First)
-            in if isPure then lowerAtDest m cb bfc env' app innerTy b1
-               else lowerExecMode m cb bfc env' app innerTy b1
-
-      bindKnown : (isPure : Bool) -> FC -> Name -> List (Term vars) -> Term vars -> (k : Term vars) ->
-                  (0 ready : Literal k) -> Core (Either FrontErr (CallOut m))
-      bindKnown isPure bfc fnN actuals act k _ = do
+      resultOf : Name -> List (Term vars) -> Core (Maybe ClosedTerm)
+      resultOf fnN actuals = do
         defs <- get Ctxt
-        Just gd <- lookupCtxtExact fnN defs.gamma | Nothing => fallback
-        Just aClosed <- bindActArgTy gd actuals lenv | Nothing => fallback
-        bindAndApply isPure bfc aClosed act k
+        Just gd <- lookupCtxtExact fnN defs.gamma | Nothing => pure Nothing
+        bindActArgTy gd actuals lenv
+
+      -- A continuation's body stays in its own scope. Moving it under the
+      -- result would copy the rest of a `do` block at each of its actions.
+      bindThen : (isPure : Bool) -> FC -> Core (Maybe ClosedTerm) -> Term vars -> Term vars ->
+                 Core (Either FrontErr (CallOut m))
+      bindThen isPure bfc resultTy act k = do
+        Fuse rig dom body <- pure (formationOrder k) | FormFirst => fallback
+        Just aClosed <- resultTy | Nothing => fallback
+        bindL (lowerTypeTerm bfc aClosed) $ \aTy =>
+          bindL (lowerExecMode DestExpr cb bfc lenv act aTy b0) $ \(xUid, b1) =>
+            let env' = LCons {x = MN (known Kx) 0} (VRuntime xUid aTy) lenv in
+            if isPure then lowerAtDest m cb bfc env' (App bfc (weaken k) (Local bfc Nothing 0 First)) innerTy b1
+              else bindL (deferBindLet cb bfc env' rig (Local bfc Nothing 0 First) (weaken dom) body b1) $ \(lv, b2) =>
+                     lowerExecMode m cb bfc (LCons lv lenv) body innerTy b2
 
   tryUnfoldInlineIO : LowerCallbacks -> FC -> LocalEnv vars -> Name -> GlobalDef -> (pmArgs : Scope) ->
                       Body pmArgs -> List (Term vars) -> FnBuilder ->

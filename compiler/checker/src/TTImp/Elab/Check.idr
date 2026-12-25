@@ -464,13 +464,13 @@ searchVar fc rig def env nest n ty
 
     bindHint : Term vars -> Name -> Core (Term vars)
     bindHint sc n
-        = do let Just (nestn, _, tmf) = find !(toFullNames n) (names nest)
+        = do let Just (nestn, nested) = find !(toFullNames n) (names nest)
                  | Nothing => pure sc
              let n' = maybe n id nestn
              defs <- get Ctxt
              Just ndef <- lookupCtxtExact n' (gamma defs)
                  | Nothing => pure sc
-             let app = tmf fc (getDefNameType ndef)
+             let app = nestedTerm nested fc (getDefNameType ndef)
              let tyenv = useVars (getArgs app) (embed ndef.type)
              pure (Bind fc !(toFullNames n') (Let fc top app tyenv) (weaken sc))
 
@@ -488,6 +488,17 @@ record ElabInfo where
 export
 initElabInfo : ElabMode -> ElabInfo
 initElabInfo m = MkElabInfo m NONE False True False
+
+||| The refusal an elaboration met, if it met one: a construct, or an automatic
+||| search, that upstream may accept. So no other alternative, no default and
+||| no fallback may answer in its place, as one does for an error. A choice
+||| throws it bare, so no `AllFailed` holds one.
+export total
+refusal : Error -> Maybe Error
+refusal err = case innermost err of
+  e@(Unsupported {}) => Just e
+  e@(GrowingSearch {}) => Just e
+  _ => Nothing
 
 successful : {vars : _} ->
              {auto c : Ref Ctxt Defs} ->
@@ -526,7 +537,8 @@ successful allowCons ((tm, elab) :: elabs)
                    -- Record success, and the moment it ended
                    pure (Right (minus ncons' ncons, res, end) :: elabs')
               Threw err =>
-                do when (abandon err) $ throw err
+                do whenJust (refusal err) throw
+                   when (abandon err) $ throw err
                    elabs' <- successful allowCons elabs
                    pure (Left (tm, err) :: elabs')
   where
@@ -534,7 +546,6 @@ successful allowCons ((tm, elab) :: elabs)
     -- something serious has gone wrong, so just give up immediately.
     abandon : Error -> Bool
     abandon (UndefinedName {}) = True
-    abandon (GrowingSearch {}) = True
     abandon (InType _ _ err) = abandon err
     abandon (InCon _ err) = abandon err
     abandon (InLHS _ _ err) = abandon err
@@ -605,7 +616,8 @@ anyOne fc es = anyOneErrs es [<] where
   anyOneErrs [] errs       = throw $ AllFailed $ errs <>> []
   anyOneErrs ((tm, elab) :: es) errs = case !(attempt [dl, e] elab) of
     Right res => pure res
-    Left err  => anyOneErrs es $ errs :< (tm, err)
+    Left err  => do whenJust (refusal err) throw
+                    anyOneErrs es $ errs :< (tm, err)
 
 -- Implemented in TTImp.Elab.Term; delaring just the type allows us to split
 -- the elaborator over multiple files more easily

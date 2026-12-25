@@ -25,7 +25,6 @@ import Data.Bits
 import Data.Buffer
 import Data.IOArray
 import Data.IORef
-import Decidable.Equality
 
 %default total
 
@@ -63,23 +62,6 @@ classOf s = case strUncons (prim__strSubstr 0 1 s) of
 export
 Eq Ident where
   a == b = a.index == b.index
-
-||| Two identifiers are one exactly when their ids are, with the evidence: a
-||| reader that keeps what it computed of a term, and whose result's type
-||| names the term, needs the evidence that a term it meets again is that
-||| term. The ids decide. The evidence is of the whole record, so two of one
-||| id have their texts and classes read too, which by the table are one
-||| text and its class: the table's invariant is no type, and evidence of it
-||| would be asserted.
-export
-DecEq Ident where
-  decEq (MkIdent i s c) (MkIdent i' s' c') = case decEq i i' of
-    Yes Refl => case decEq s s' of
-      Yes Refl => case decEq c c' of
-        Yes Refl => Yes Refl
-        No differ => No (\Refl => differ Refl)
-      No differ => No (\Refl => differ Refl)
-    No differ => No (\Refl => differ Refl)
 
 ||| An order of identifiers, and of what is made of them, by their texts:
 ||| the same in every session, whichever identifier the session met first.

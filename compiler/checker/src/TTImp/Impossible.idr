@@ -258,7 +258,7 @@ getImpossibleTerm env nest tm
     expandNest : RawImp -> RawImp
     expandNest (IVar fc n)
         = case lookup n (names nest) of
-               Just (Just n', _, _) => IVar fc n'
+               Just (Just n', _) => IVar fc n'
                _ => IVar fc n
     expandNest tm = tm
 

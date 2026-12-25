@@ -26,12 +26,10 @@ import Parser.Lexer.Pragma
 
 %default covering
 
+-- `%pair` is one: proof search applies the projections it names unchecked.
 isForbiddenPragma : KwPragma -> Bool
-isForbiddenPragma KwBuiltin   = True; isForbiddenPragma KwExport    = True; isForbiddenPragma KwExtern   = True
-isForbiddenPragma KwForeign   = True; isForbiddenPragma KwInline    = True
-isForbiddenPragma KwNoInline  = True; isForbiddenPragma KwNoMangle  = True; isForbiddenPragma KwRunElab  = True
-isForbiddenPragma KwSpec      = True; isForbiddenPragma KwStart     = True; isForbiddenPragma KwTCInline = True
-isForbiddenPragma KwTransform = True; isForbiddenPragma KwUnsafe    = True; isForbiddenPragma _          = False
+isForbiddenPragma k = k `elem` [KwBuiltin, KwExtern, KwForeign, KwInline, KwNoInline,
+                                KwPair, KwSpec, KwTCInline, KwTransform, KwUnsafe]
 
 escapeHatchDisplay : String -> Maybe String
 escapeHatchDisplay "prim__believe_me" = Just "prim__believe_me"; escapeHatchDisplay "believe_me" = Just "Builtin.believe_me"

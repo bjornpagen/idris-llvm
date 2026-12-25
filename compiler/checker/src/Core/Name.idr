@@ -2,11 +2,9 @@
 -- Copyright (c) 2020 Edwin Brady
 module Core.Name
 
-import Data.Maybe
 import Data.String
 import Libraries.Text.PrettyPrint.Prettyprinter
 import Libraries.Text.PrettyPrint.Prettyprinter.Util
-import Libraries.Utils.String
 
 import Libraries.Text.Distance.Levenshtein as Distance
 
@@ -136,31 +134,6 @@ isUserName (DN _ n) = isUserName n
 isUserName _ = True
 
 export
-isRF : Name -> Maybe (Namespace, Ident)
-isRF (NS ns n) = go ns n
-  where
-    go : Namespace -> Name -> Maybe (Namespace, Ident)
-    go acc (NS ns' inner) = go (acc <.> ns') inner
-    go acc (UN (Field f)) = Just (acc, f)
-    go _ _ = Nothing
-isRF (UN (Field n)) = Just (emptyNS, n)
-isRF _ = Nothing
-
-isUN : Name -> Maybe (Namespace, UserName)
-isUN (UN un) = Just (emptyNS, un)
-isUN (NS ns n) = go ns n
-  where
-    go : Namespace -> Name -> Maybe (Namespace, UserName)
-    go acc (NS ns' inner) = go (acc <.> ns') inner
-    go acc (UN un) = Just (acc, un)
-    go _ _ = Nothing
-isUN _ = Nothing
-
-isBasic : UserName -> Maybe Ident
-isBasic (Basic str) = Just str
-isBasic _ = Nothing
-
-export
 caseFn : Name -> Bool
 caseFn (CaseBlock {}) = True
 caseFn (DN _ n) = caseFn n
@@ -206,6 +179,13 @@ export
 dropAllNS : Name -> Name
 dropAllNS (NS _ n) = dropAllNS n
 dropAllNS n = n
+
+||| Whether a name, in whatever namespace, is a record field's.
+export
+isField : Name -> Bool
+isField n = case dropAllNS n of
+  UN (Field _) => True
+  _ => False
 
 export
 mbApplyNS : Maybe Namespace -> Name -> Name
@@ -427,14 +407,18 @@ closeNamespaceDistance = 3
 closeDistance : String -> String -> IO Bool
 closeDistance s1 s2 = pure (!(Distance.compute s1 s2) < closeNamespaceDistance)
 
+basicText : Name -> List String
+basicText n = case dropAllNS n of
+  UN (Basic i) => [i.text]
+  _ => []
+
 ||| Check if the test closely match the reference.
 ||| We only check for namespaces and user-defined names.
 export
 closeMatch : (test, reference : Name) -> IO Bool
 closeMatch (NS pathTest nameTest) (NS pathRef nameRef)
-  = let extractNameString = toList . (map snd . isUN >=> map (.text) . isBasic)
-        unfoldedTest = map (.text) (unsafeUnfoldNamespace pathTest) ++ extractNameString nameTest
-        unfoldedRef = map (.text) (unsafeUnfoldNamespace pathRef) ++ extractNameString nameRef
+  = let unfoldedTest = map (.text) (unsafeUnfoldNamespace pathTest) ++ basicText nameTest
+        unfoldedRef = map (.text) (unsafeUnfoldNamespace pathRef) ++ basicText nameRef
         tests : IO (List Nat) = traverse (uncurry Distance.compute) (zip unfoldedTest unfoldedRef)
     in map ((<= closeNamespaceDistance) . sum) tests
 closeMatch (UN (Basic test)) (UN (Basic ref)) = closeDistance test.text ref.text

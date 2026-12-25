@@ -21,8 +21,6 @@ import Core.TT.Term
 import Core.TT.Term.Subst
 import Data.List
 import Data.List1
-import Data.Maybe
-import Data.String
 import Front.Lower.State
 import Front.Lower.Unify
 import Front.Prims.Types

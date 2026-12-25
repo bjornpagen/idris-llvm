@@ -130,8 +130,11 @@ declareType locals eopts fc tfc rig vis opts n idx env ty
          belonging <- case outerOf n of
                            Just outer => BlockOf <$> blockOwner outer
                            Nothing => pure OwnDefinition
+         -- The default totality holds unless an option states another.
+         tot <- getDefaultTotalityOption
          ignore $ addDef (Resolved idx)
                 ({ eraseArgs := erased,
+                   flags := if any isTotalityReq opts then [] else [SetTotal tot],
                    belongsTo := belonging }
                  (newDef fc n rig locals fullty (specified vis) def))
          -- Flag it as checked, because we're going to check the clauses
@@ -142,9 +145,7 @@ declareType locals eopts fc tfc rig vis opts n idx env ty
 
          log "declare.type" 2 $ "Setting options for " ++ show n ++ ": " ++ show opts
          let name = Resolved idx
-         traverse_ (processFnOpt fc (case belonging of
-                                          OwnDefinition => True
-                                          BlockOf _ => False) name) opts
+         traverse_ (processFnOpt fc (isNothing (outerOf n)) name) opts
          -- A function the evaluator computes on the counts of closed
          -- naturals is one by its full name, flagged once, where its type
          -- is declared, with the constructors its value is built of, named
@@ -153,9 +154,6 @@ declareType locals eopts fc tfc rig vis opts n idx env ty
            do defs <- get Ctxt
               built <- traverseConstructors Core.pure Core.(<*>) (resolved (gamma defs)) (writtenConstructors (operationValued op))
               setFlag fc name (NaturalPrimitive (op ** built))
-         -- If no function-specific totality pragma has been used, attach the default totality
-         unless (any isTotalityReq opts) $
-           setFlag fc name (SetTotal !getDefaultTotalityOption)
 
          traverse_ addToSave (keys (getMetas ty))
          addToSave n

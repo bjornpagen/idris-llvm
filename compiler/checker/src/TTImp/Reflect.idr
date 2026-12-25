@@ -49,8 +49,6 @@ Reflect DotReason where
       = getCon fc defs (reflectionttimp KErasedArg)
   reflect fc defs lhs env UserDotted
       = getCon fc defs (reflectionttimp KUserDotted)
-  reflect fc defs lhs env UnknownDot
-      = getCon fc defs (reflectionttimp KUnknownDot)
   reflect fc defs lhs env UnderAppliedCon
       = getCon fc defs (reflectionttimp KUnderAppliedCon)
 
@@ -146,8 +144,7 @@ mutual
              appCon fc defs (reflectionttimp KIWithApp) [fc', f', a']
     -- A quoted search is the term its syntax writes in the language, with
     -- the depth the language gives `%search`. This checker's search has no
-    -- depth, and reading a script's search drops the one it holds, so the
-    -- depth is only what a script sees of the term it quoted.
+    -- depth, so it is only what a script sees of the term it quoted.
     reflect fc defs lhs env (ISearch tfc)
         = do fc' <- reflect fc defs lhs env tfc
              d' <- reflect fc defs lhs env writtenSearchDepth
@@ -216,10 +213,10 @@ mutual
         = do fc' <- reflect fc defs lhs env tfc
              t' <- reflect fc defs lhs env t
              appCon fc defs (reflectionttimp KIQuoteDecl) [fc', t']
-    reflect fc defs lhs env (IUnquote tfc (IVar _ t))
+    reflect fc defs lhs env (IUnquote tfc (IVar _ t@(MN _ _)))
         = pure (Ref tfc Bound t)
-    reflect fc defs lhs env (IUnquote tfc t)
-        = throw (InternalError "Can't reflect an unquote: escapes should be lifted out")
+    reflect fc defs lhs env (IUnquote tfc _)
+        = throw (GenericMsg tfc "Can't escape in this part of a quoted term")
     reflect fc defs lhs env (IRunElab tfc _)
         = throw (Unsupported tfc (RefusedElab (knownUN KMacro)))
     reflect fc defs lhs env (IPrimVal tfc t)
@@ -398,7 +395,7 @@ mutual
              appCon fc defs (reflectionttimp KIDef) [x', y', z']
     reflect fc defs lhs env (IParameters x y z)
         = do x' <- reflect fc defs lhs env x
-             y' <- reflect fc defs lhs env (map toOldParams y)
+             y' <- reflect fc defs lhs env (map toOldParams (forget y))
              z' <- reflect fc defs lhs env z
              appCon fc defs (reflectionttimp KIParameters) [x', y', z']
     reflect fc defs lhs env (IRecord w x y z u)
@@ -409,11 +406,8 @@ mutual
              z' <- reflect fc defs lhs env z
              u' <- reflect fc defs lhs env u
              appCon fc defs (reflectionttimp KIRecord) [w', x', y', z', u']
-    reflect fc defs lhs env (IFail x y z)
-        = do x' <- reflect fc defs lhs env x
-             y' <- reflect fc defs lhs env y
-             z' <- reflect fc defs lhs env z
-             appCon fc defs (reflectionttimp KIFail) [x', y', z']
+    reflect fc defs lhs env (IFail {})
+        = throw (GenericMsg fc "Can't reflect a failing block")
     reflect fc defs lhs env (INamespace x y z)
         = do x' <- reflect fc defs lhs env x
              y' <- reflect fc defs lhs env y

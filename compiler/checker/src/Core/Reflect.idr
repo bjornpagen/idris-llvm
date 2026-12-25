@@ -34,8 +34,7 @@ export
 appCon : {vars : _} ->
          FC -> Defs -> Name -> List (Term vars) -> Core (Term vars)
 appCon fc defs n args
-    = do fn <- getCon fc defs n
-         resolved (gamma defs) (apply fc fn args)
+    = pure (apply fc !(getCon fc defs n) args)
 
 export
 preludetypes : Known -> Name
@@ -185,10 +184,6 @@ Reify FC where
     _ => cantReify val "FC"
 
 export
-Reflect () where
-  reflect fc defs lhs env _ = getCon fc defs (builtin KMkUnit)
-
-export
 Reflect String where
   reflect fc defs lhs env x = pure (PrimVal fc (Str x))
 
@@ -202,50 +197,6 @@ Reflect Ident where
 export
 Reflect Int where
   reflect fc defs lhs env x = pure (PrimVal fc (I x))
-
-export
-Reflect Int8 where
-  reflect fc defs lhs env x = pure (PrimVal fc (I8 x))
-
-export
-Reflect Int16 where
-  reflect fc defs lhs env x = pure (PrimVal fc (I16 x))
-
-export
-Reflect Int32 where
-  reflect fc defs lhs env x = pure (PrimVal fc (I32 x))
-
-export
-Reflect Int64 where
-  reflect fc defs lhs env x = pure (PrimVal fc (I64 x))
-
-export
-Reflect Bits8 where
-  reflect fc defs lhs env x = pure (PrimVal fc (B8 x))
-
-export
-Reflect Bits16 where
-  reflect fc defs lhs env x = pure (PrimVal fc (B16 x))
-
-export
-Reflect Bits32 where
-  reflect fc defs lhs env x = pure (PrimVal fc (B32 x))
-
-export
-Reflect Bits64 where
-  reflect fc defs lhs env x = pure (PrimVal fc (B64 x))
-
-export
-Reflect Integer where
-  reflect fc defs lhs env x = pure (PrimVal fc (BI x))
-
-export
-Reflect Char where
-  reflect fc defs lhs env x = pure (PrimVal fc (Ch x))
-
-export
-Reflect Double where
-  reflect fc defs lhs env x = pure (PrimVal fc (Db x))
 
 export
 Reflect Bool where
@@ -273,14 +224,6 @@ Reflect a => Reflect (List1 a) where
       = do x' <- reflect fc defs lhs env (head xxs)
            xs' <- reflect fc defs lhs env (tail xxs)
            appCon fc defs (NS list1NS (knownUN KCons1)) [Erased fc Placeholder, x', xs']
-
-export
-Reflect a => Reflect (SnocList a) where
-  reflect fc defs lhs env [<] = appCon fc defs (basics KLin) [Erased fc Placeholder]
-  reflect fc defs lhs env (sx :< x)
-      = do sx' <- reflect fc defs lhs env sx
-           x' <- reflect fc defs lhs env x
-           appCon fc defs (basics KSnoc) [Erased fc Placeholder, sx', x']
 
 export
 Reflect a => Reflect (Maybe a) where
@@ -367,18 +310,6 @@ Reflect Name where
              n => reflect fc defs lhs env n
   reflect fc defs lhs env n = cantReflect fc
     "Name, reflecting it is unimplemented or intentionally internal"
-
-export
-Reflect NameType where
-  reflect fc defs lhs env Bound = getCon fc defs (reflectiontt KBound)
-  reflect fc defs lhs env Func = getCon fc defs (reflectiontt KFunc)
-  reflect fc defs lhs env (DataCon t i)
-      = do t' <- reflect fc defs lhs env t
-           i' <- reflect fc defs lhs env i
-           appCon fc defs (reflectiontt KDataCon) [t', i']
-  reflect fc defs lhs env (TyCon i)
-      = do i' <- reflect fc defs lhs env i
-           appCon fc defs (reflectiontt KTyCon) [PrimVal fc (I 0), i']
 
 export
 Reflect PrimType where
@@ -505,15 +436,6 @@ Reflect LazyReason where
   reflect fc defs lhs env LInf = getCon fc defs (reflectiontt KLInf)
   reflect fc defs lhs env LLazy = getCon fc defs (reflectiontt KLLazy)
   reflect fc defs lhs env LUnknown = getCon fc defs (reflectiontt KLUnknown)
-
-export
-Reflect BuiltinType where
-  reflect fc defs lhs env BuiltinNatural
-      = getCon fc defs (reflectiontt KBuiltinNatural)
-  reflect fc defs lhs env NaturalToInteger
-      = getCon fc defs (reflectiontt KNaturalToInteger)
-  reflect fc defs lhs env IntegerToNatural
-      = getCon fc defs (reflectiontt KIntegerToNatural)
 
 export
 Reflect VirtualIdent where

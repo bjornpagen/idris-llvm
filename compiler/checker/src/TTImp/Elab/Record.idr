@@ -246,13 +246,9 @@ recUpdate rigc elabinfo iloc nest env flds rec rectyn
     mkClause rec = PatClause vloc (toLHS vloc rec) (toRHS vloc rec)
 
 needType : Error -> Bool
-needType (RecordTypeNeeded {}) = True
-needType (InType _ _ err) = needType err
-needType (InCon _ err) = needType err
-needType (InLHS _ _ err) = needType err
-needType (InRHS _ _ err) = needType err
-needType (WhenUnifying _ _ _ _ _ err) = needType err
-needType _ = False
+needType err = case innermost err of
+  RecordTypeNeeded {} => True
+  _ => False
 
 -- The elaborator of a record update, given the cell of delayed elaborators
 -- and the record's type (evaluated again on a retry, see delayOnFailure),

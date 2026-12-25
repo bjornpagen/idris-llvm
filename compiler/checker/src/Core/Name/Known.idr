@@ -13,7 +13,6 @@
 module Core.Name.Known
 
 import Array
-import Decidable.Equality
 
 %default total
 
@@ -2861,25 +2860,6 @@ Eq IdentClass where
   Upper == Upper = True
   Other == Other = True
   _ == _ = False
-
-public export
-DecEq IdentClass where
-  decEq Operator Operator = Yes Refl
-  decEq Operator Lower = No (\case Refl impossible)
-  decEq Operator Upper = No (\case Refl impossible)
-  decEq Operator Other = No (\case Refl impossible)
-  decEq Lower Operator = No (\case Refl impossible)
-  decEq Lower Lower = Yes Refl
-  decEq Lower Upper = No (\case Refl impossible)
-  decEq Lower Other = No (\case Refl impossible)
-  decEq Upper Operator = No (\case Refl impossible)
-  decEq Upper Lower = No (\case Refl impossible)
-  decEq Upper Upper = Yes Refl
-  decEq Upper Other = No (\case Refl impossible)
-  decEq Other Operator = No (\case Refl impossible)
-  decEq Other Lower = No (\case Refl impossible)
-  decEq Other Upper = No (\case Refl impossible)
-  decEq Other Other = Yes Refl
 
 ||| Whether a character is one an operator is spelled of.
 public export

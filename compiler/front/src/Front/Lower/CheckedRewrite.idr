@@ -195,7 +195,7 @@ mutual
   eqFOPat (PVar a) (PVar b) = a == b
   eqFOPat (PApp k1 n1 e1 r1) (PApp k2 n2 e2 r2) =
     k1 == k2 && n1 == n2 && eqFOPatList e1 e2 && eqFOPatList r1 r2
-  eqFOPat (PConst a) (PConst b) = identicalConstants a b
+  eqFOPat (PConst a) (PConst b) = a == b
   eqFOPat _ _ = False
 
   eqFOPatList : List FOPat -> List FOPat -> Bool
@@ -702,7 +702,7 @@ mutual
   matchFO (PVar v) t sub = case lookup v sub of
     Just prev => if prev == t then Just sub else Nothing
     Nothing   => Just ((v, t) :: sub)
-  matchFO (PConst a) (PConst b) sub = if identicalConstants a b then Just sub else Nothing
+  matchFO (PConst a) (PConst b) sub = if a == b then Just sub else Nothing
   matchFO (PApp k1 n1 e1 r1) (PApp k2 n2 e2 r2) sub =
     if k1 == k2 && n1 == n2 then matchFOList e1 e2 sub >>= matchFOList r1 r2 else Nothing
   matchFO _ _ _ = Nothing
@@ -786,9 +786,6 @@ data RuleBinder : RigCount -> Term vs -> Type where
   Universal : RuleBinder Rig0 (TType originFC univ)
   OnceArg : RuleBinder Rig1 dom
   ManyArg : RuleBinder RigW dom
-
-0 erasedDomain : {0 dom : Term vs} -> RuleBinder Rig0 dom -> (originFC ** univ ** dom = TType originFC univ)
-erasedDomain (Universal {originFC} {univ}) = (originFC ** univ ** Refl)
 
 universalArg : (dom : Term vs) -> Maybe (RuleBinder Rig0 dom)
 universalArg (TType {}) = Just Universal
@@ -1019,8 +1016,7 @@ checkLocalRewriteAuthority rName ruleDef lhsHead allHeads = do
   let external = mapMaybe (\l => if isNothing l.localSource then Just l.ident else Nothing) defs.allImported
       local : Name -> GlobalDef -> Bool
       local n gd = fcModuleIdent gd.location == Just owner &&
-                   not (any (\mi => isPrefixOf (reverse (unsafeUnfoldNamespace (miAsNamespace mi)))
-                                               (reverse (nameNS n))) external)
+                   not (any (\mi => isSuffixOf (unsafeUnfoldNamespace (miAsNamespace mi)) (nameNS n)) external)
       allowed : Name -> GlobalDef -> Bool
       allowed n gd = local n gd || case gd.definition of
         Builtin _ => True
@@ -1120,14 +1116,7 @@ parseCandidateRule rawN = do
           pure (Right (MkAdmittedRule rn lhsHead lhsEr lhsRt rhsPat k dropped lw rw))
 
 canonicalSortRules : List AdmittedRule -> List AdmittedRule
-canonicalSortRules = sortBy cmp
-  where
-    cmp : AdmittedRule -> AdmittedRule -> Ordering
-    cmp a b = case compare a.lhsHead b.lhsHead of
-      EQ => case compare (length a.lhsRt) (length b.lhsRt) of
-        EQ => compare a.ruleName b.ruleName
-        o  => o
-      o  => o
+canonicalSortRules = sortBy (comparing (\r => (r.lhsHead, length r.lhsRt, r.ruleName)))
 
 indexRulesByHead : List AdmittedRule -> NameMap (List AdmittedRule)
 indexRulesByHead = foldr (\r, m => NameMap.insert r.lhsHead (r :: fromMaybe [] (NameMap.lookup r.lhsHead m)) m) NameMap.empty
@@ -1217,7 +1206,7 @@ mutual
       Nothing              => Just ({ rtSub $= ((v, (uid, ty)) ::) } env)
   matchActivePat sums _ act (PConst c) uid env = do
     APConst c2 ty <- IntMap.lookup (cast uid) act.producers | _ => Nothing
-    guard (identicalConstants c c2 && isFirstOrderUOpTy sums ty)
+    guard (c == c2 && isFirstOrderUOpTy sums ty)
     Just env
   matchActivePat sums b act (PApp k nm es rs) uid env = do
     APApp k2 nm2 erArgs rUids ty <- IntMap.lookup (cast uid) act.producers | _ => Nothing
@@ -1427,19 +1416,11 @@ resolveAndAdmitRules rawSpecs = do
   Right nms <- resolveAll rawSpecs | Left err => pure (Left err)
   admitRuleSet nms
   where
-    splitLast : List String -> Maybe (List String, String)
-    splitLast [] = Nothing
-    splitLast [x] = Just ([], x)
-    splitLast (x :: xs) = map (\(ps, lst) => (x :: ps, lst)) (splitLast xs)
-
     resolveOne : String -> Core (Either RewriteReject Name)
     resolveOne raw0 = do
       let raw = trim raw0
+          (nsParts, leaf) = unsnoc (Data.String.split (== '.') raw)
       defs <- get Ctxt
-      Just (nsParts, leaf) <- pure (splitLast (forget (Data.String.split (== '.') raw)))
-        | Nothing => do
-            idn <- intern raw
-            pure (reject (UN (Basic idn)) RjUnknownDecl ("empty --rewrite-rule name: " ++ raw0))
       leafId <- intern leaf
       cand <- if isNil nsParts
                 then pure (UN (Basic leafId))

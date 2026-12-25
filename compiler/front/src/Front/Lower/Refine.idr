@@ -26,7 +26,6 @@ import Front.Diag
 import Front.Lower.Env
 import Front.Lower.RelParam
 import Front.Lower.State
-import Front.Prims.Arith
 import Front.Representation.Sequence
 import Libraries.Data.IntMap
 import UOp.Arena
@@ -79,17 +78,19 @@ emitUnmatchedCrash fc b = do
   let cause = if st.activeFn.inCovering then CrashPremiseFalse else CrashNoClauseMatched
   ok (CrashAt cause (crashLoc st fc), b)
 
-||| Three-state compatibility check between a constructor's return-type indices
-||| and a closed scrutinee type. Only `IdxDisjoint` proves an arm impossible.
+||| Whether a constructor's return-type indices may meet a closed scrutinee type.
+||| False is a proof that the arm is impossible. An index that is open or stuck gives True.
 public export
-ctorIndexCompat : {auto c : Ref Ctxt Defs} -> ClosedTerm -> ClosedTerm -> Core IndexCompat
+ctorIndexCompat : {auto c : Ref Ctxt Defs} -> ClosedTerm -> ClosedTerm -> Core Bool
 ctorIndexCompat cTy closedScrut = peelAndGo cTy closedScrut
   where
     normClosed : ClosedTerm -> Core ClosedTerm
     normClosed t = case fst (unwindApp t) of Ref _ Func _ => normaliseFullTerm t; _ => pure t
 
-    goArgs : {0 vs : Scope} -> List (Term vs) -> List ClosedTerm -> Core IndexCompat
-    compatArg : {0 vs : Scope} -> Term vs -> ClosedTerm -> Core IndexCompat
+    compatArg : {0 vs : Scope} -> Term vs -> ClosedTerm -> Core Bool
+
+    goArgs : {0 vs : Scope} -> List (Term vs) -> List ClosedTerm -> Core Bool
+    goArgs ps vs = allM (\(p, v) => compatArg p v) (zip ps vs)
 
     etaTerm : {0 vs : Scope} -> Term vs -> Term vs
     etaTerm tm@(Bind _ _ (Lam {}) (App _ f (Local _ _ 0 _))) =
@@ -109,12 +110,12 @@ ctorIndexCompat cTy closedScrut = peelAndGo cTy closedScrut
         _ => pure tm
     unfoldFuncLam tm = pure tm
 
-    compatNatLit : {0 ws : Scope} -> (Term ws -> Integer -> Core IndexCompat) ->
-                   Name -> List (Term ws) -> Integer -> Core IndexCompat
+    compatNatLit : {0 ws : Scope} -> (Term ws -> Integer -> Core Bool) ->
+                   Name -> List (Term ws) -> Integer -> Core Bool
     compatNatLit step cn args n = case natConVsInt !(toFullNames cn) args n of
-      Just (Left True)      => pure IdxMatch
+      Just (Left True)      => pure True
       Just (Right (sub, m)) => step sub m
-      _                     => pure IdxDisjoint
+      _                     => pure False
 
     compatArg pat0 val0 = do
       pat1 <- unfoldFuncLam (etaTerm (stripWrap pat0))
@@ -123,31 +124,30 @@ ctorIndexCompat cTy closedScrut = peelAndGo cTy closedScrut
           (vh, vArgs) = unwindApp (stripWrap (etaTerm val1))
       case (ph, vh) of
         (Ref _ (TyCon _) pn, Ref _ (TyCon _) vn) =>
-          if !(toFullNames pn) == !(toFullNames vn) && length pArgs == length vArgs then goArgs pArgs vArgs else pure IdxDisjoint
+          if !(toFullNames pn) == !(toFullNames vn) && length pArgs == length vArgs then goArgs pArgs vArgs else pure False
         (Ref _ (DataCon pt _) pn, Ref _ (DataCon vt _) vn) =>
-          if pt == vt && !(toFullNames pn) == !(toFullNames vn) && length pArgs == length vArgs then goArgs pArgs vArgs else pure IdxDisjoint
+          if pt == vt && !(toFullNames pn) == !(toFullNames vn) && length pArgs == length vArgs then goArgs pArgs vArgs else pure False
         (Ref _ (DataCon _ _) pn, PrimVal _ (BI n)) => compatNatLit (\subP, m => compatArg subP (PrimVal EmptyFC (BI m))) pn pArgs n
         (PrimVal _ (BI n), Ref _ (DataCon _ _) vn) => compatNatLit (\subV, m => compatArg {vs = []} (PrimVal EmptyFC (BI m)) subV) vn vArgs n
         (Bind _ _ (Lam {}) pSc, Bind _ _ (Lam {}) vSc) => compatArg pSc (subst (Erased EmptyFC Placeholder) vSc)
-        (Ref _ (TyCon _) _, Bind _ _ (Lam {}) _) => pure IdxDisjoint
-        (Bind _ _ (Lam {}) _, Ref _ (TyCon _) _) => pure IdxDisjoint
-        (PrimVal _ c1, PrimVal _ c2) => pure (if c1 == c2 then IdxMatch else IdxDisjoint)
-        _ => pure (if headConflict ph vh then IdxDisjoint else IdxUnknown)
+        (Ref _ (TyCon _) _, Bind _ _ (Lam {}) _) => pure False
+        (Bind _ _ (Lam {}) _, Ref _ (TyCon _) _) => pure False
+        (PrimVal _ c1, PrimVal _ c2) => pure (c1 == c2)
+        _ => pure (not (headConflict ph vh))
 
-    goArgs [] [] = pure IdxMatch
-    goArgs (p :: ps) (v :: vs) = case !(compatArg p v) of
-      IdxDisjoint => pure IdxDisjoint
-      c1          => andCompat c1 <$> goArgs ps vs
-    goArgs _ _ = pure IdxUnknown
-
-    peelAndGo : {0 vs : Scope} -> Term vs -> ClosedTerm -> Core IndexCompat
+    peelAndGo : {0 vs : Scope} -> Term vs -> ClosedTerm -> Core Bool
     peelAndGo (Bind _ _ (Pi {}) sc) scrut = peelAndGo sc scrut
     peelAndGo tm scrut =
       case (unwindApp (stripWrap tm), unwindApp (stripWrap scrut)) of
         ((Ref _ (TyCon _) cn, cArgs), (Ref _ (TyCon _) sn, sArgs)) => do
           cFull <- toFullNames cn; sFull <- toFullNames sn
-          if cFull == sFull && length cArgs == length sArgs then goArgs cArgs sArgs else pure IdxUnknown
-        _ => pure IdxUnknown
+          if cFull == sFull && length cArgs == length sArgs then goArgs cArgs sArgs else pure True
+        _ => pure True
+
+||| Whether a constructor may build a value of a closed type.
+export
+mayBuild : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> ClosedTerm -> Name -> Core Bool
+mayBuild ty cn = maybe (pure True) (\cTy => ctorIndexCompat cTy ty) !(constructorType cn)
 
 ||| True when substituting the current branch's refined parameter values into
 ||| the enclosing function's telescope renders an erased indexed data parameter
@@ -162,12 +162,6 @@ hasEmptyErasedWitness lenv = do
   update LSt { activeFn.curFnType := opened }
   pure empty
   where
-    anyCtorCompat : ClosedTerm -> List Name -> Core Bool
-    anyCtorCompat _ [] = pure False
-    anyCtorCompat domTy (cn :: rs) = do
-      Just cTy <- constructorType cn | Nothing => pure True
-      if !(ctorIndexCompat cTy domTy) /= IdxDisjoint then pure True else anyCtorCompat domTy rs
-
     isUninhabited : ClosedTerm -> Core Bool
     isUninhabited rawDom = do
       normDom <- normaliseTypeTerm rawDom
@@ -175,7 +169,7 @@ hasEmptyErasedWitness lenv = do
       if all (\case Erased _ _ => True; _ => False) dArgs then pure False else do
         defs <- get Ctxt
         Just (TCon _ _ _ _ _ (Just dcons@(_ :: _)) _) <- lookupDefExact !(toFullNames tn) defs.gamma | _ => pure False
-        not <$> anyCtorCompat normDom dcons
+        not <$> anyM (mayBuild normDom) dcons
 
     openAt : Opened -> List ClosedTerm -> Core (Bool, Opened)
     openAt opened [] = pure (False, opened)
@@ -190,11 +184,10 @@ hasEmptyErasedWitness lenv = do
 -- Two outer indices that name the same unshifted constructor binder agree.
 -- Prefer the first other runtime variable in lexical order.
 total
-equalRefinement : List (Nat, Nat, Nat) -> List (Nat, UOpId, Ty) ->
-                  (Nat, Nat, Nat) -> Maybe (Nat, UOpId, Ty)
-equalRefinement pairs ((ri, u, t) :: rs) p@(outIdx, bPos, Z) =
-  if ri /= outIdx && elem (ri, bPos, 0) pairs then Just (outIdx, u, t)
-  else equalRefinement pairs rs p
+equalRefinement : List (Nat, Nat, Nat) -> LocalEnv vars -> (Nat, Nat, Nat) -> Maybe (Nat, UOpId, Ty)
+equalRefinement pairs env (outIdx, bPos, Z) =
+  let others = map fst (filter (\(ri, b, d) => ri /= outIdx && b == bPos && d == 0) pairs)
+  in (outIdx,) <$> head' (mapMaybe (\ri => runtimeAt ri env) (sort others))
 equalRefinement _ _ _ = Nothing
 
 ||| Resolve a source data constructor against a lowered `SumInfo`, mapping
@@ -247,10 +240,8 @@ refineFromEqWitnesses fc lenv =
       wits => do
         rawPairs <- concat <$> traverse (\(l, r) => [| injectiveEqualities (normSide l) (normSide r) |]) wits
         let eqPairs = map (\(a, b) => (derefIndex a cur, derefIndex b cur)) rawPairs
-            rtVars = collectRuntimeVars cur
             newRefs = mapMaybe (\(outIdx, otherIdx) =>
-                        if not (canRefineLocal outIdx cur) then Nothing
-                        else map (\(u, t) => (outIdx, u, t)) (lookup otherIdx rtVars)) eqPairs
+                        if canRefineLocal outIdx cur then (outIdx,) <$> runtimeAt otherIdx cur else Nothing) eqPairs
         if isNil newRefs then pure cur else step (refineLocalEnv newRefs cur)
 
 ||| Refine lexical environment and constructor fields for a matched GADT constructor branch.
@@ -264,7 +255,7 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
   Just cTy <- constructorType fullC | Nothing => ok (Just (lenv, fVals, [], Nothing, bIn))
   let rawScrut = substStaticEnv lenv scrutTyTerm
   closedScrut0 <- normaliseTypeTerm rawScrut
-  False <- (== IdxDisjoint) <$> ctorIndexCompat cTy closedScrut0 | True => ok Nothing
+  True <- ctorIndexCompat cTy closedScrut0 | False => ok Nothing
   -- All three environments must see the same exposed index heads. A
   -- constructor can force a type family even when no bound refs remain.
   let normArgs : ClosedTerm -> Core ClosedTerm
@@ -294,7 +285,6 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
       deferredEqs =
         map (\(a, b) => (Ref fc Bound (MN (known Kx) (cast a)), Ref fc Bound (MN (known Kx) (cast b))))
             (nubBy (==) (filter (\(a, b) => a < b) eqPairs))
-      rtVars = collectRuntimeVars lenv
       buildFromFields : List (Nat, Nat, Nat) -> FnBuilder -> Either FrontErr (List (Nat, UOpId, Ty), FnBuilder)
       buildFromFields [] b = Right ([], b)
       buildFromFields ((outIdx, bPos, d) :: ps) b = do
@@ -306,9 +296,8 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
             Right ((outIdx, pu, TBig) :: rest, b2)
           _ => Right (rest, b1)
   Right (fromFields, bOut) <- pure (buildFromFields pairs bIn) | Left err => failE err
-  let eqRefined = mapMaybe (\(outIdx, otherIdx) =>
-        map (\(u, t) => (outIdx, u, t)) (lookup otherIdx rtVars)) eqPairs
-      known = fromFields ++ mapMaybe (equalRefinement pairs rtVars) pairs ++ eqRefined
+  let eqRefined = mapMaybe (\(outIdx, otherIdx) => (outIdx,) <$> runtimeAt otherIdx lenv) eqPairs
+      known = fromFields ++ mapMaybe (equalRefinement pairs lenv) pairs ++ eqRefined
   let exts = collectCtorExtractions cTy normScrut ++ collectCtorExtractions cTy scrutTyTerm
   let resolveExtract : List (Nat, Nat, Nat) -> FnBuilder -> Core (Either FrontErr (List (Nat, UOpId, Ty), FnBuilder))
       resolveExtract [] b = ok ([], b)
@@ -316,8 +305,8 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
         Right (rest, b1) <- resolveExtract ps b | Left err => failE err
         let skip = ok (rest, b1)
         if d /= 0 || isJust (lookup outIdx known) then skip else do
-          Just (rtIdx, _, cn, argIdx, nCArgs) <- pure (find (\(ri, bp, _, _, _) => bp == bPos && isJust (lookup ri rtVars)) exts) | Nothing => skip
-          case lookup rtIdx rtVars of
+          Just (rtIdx, _, cn, argIdx, nCArgs) <- pure (find (\(ri, bp, _, _, _) => bp == bPos && isJust (runtimeAt ri lenv)) exts) | Nothing => skip
+          case runtimeAt rtIdx lenv of
             Just (u, TSum sid) => do
               fullCn <- toFullNames cn; st <- get LSt
               Just sinfo <- pure (lookup (cast sid) st.sumInfos) | Nothing => skip
@@ -343,9 +332,8 @@ quoteClosedArg (_, cl) = do
   quote (clearDefs defs) Env.empty cl >>= toFullNames
 
 quoteStaticArgs : {auto c : Ref Ctxt Defs} -> List (FC, Closure []) -> Scope -> Core (Maybe (List LocalVal))
-quoteStaticArgs args cargs = do
-  qArgs <- traverse quoteClosedArg args
-  pure (Just (map VStatic (drop (minus (length qArgs) (length cargs)) qArgs)))
+quoteStaticArgs args cargs =
+  Just . map VStatic <$> traverse quoteClosedArg (drop (minus (length args) (length cargs)) args)
 
 ||| Whether an alternative is neither matched nor missed: a type that does not
 ||| compute, or an arrow against a function type it does not decide.

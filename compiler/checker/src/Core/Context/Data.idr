@@ -31,16 +31,20 @@ boundVar defs arg
                   _ => Nothing
 
 -- The variable an argument of the family is, read to its head, or the one
--- a function there eta-contracts to.
-argVar : {auto _ : Ref Ctxt Defs} -> Defs -> ClosedClosure -> Core (Maybe Name)
-argVar defs arg
-    = case !(evalClosure defs arg) of
-           NApp _ (NRef BoundName n) [] => pure (Just n)
-           fn@(NBind _ _ (Lam {}) _) =>
-               pure $ case !(etaContract !(quote defs Env.empty fn)) of
-                           Ref _ Bound n => Just n
-                           _ => Nothing
-           _ => pure Nothing
+-- a function there eta-contracts to (`\x, y => n x y` is `n`), its binders
+-- numbered on from `level`, past every variable the argument can name.
+argVar : {auto _ : Ref Ctxt Defs} -> Defs -> Int -> ClosedClosure -> Core (Maybe Name)
+argVar defs level arg = applied level [] !(evalClosure defs arg)
+  where
+    applied : Int -> List (Maybe Name) -> ClosedNF -> Core (Maybe Name)
+    applied next own (NBind fc _ (Lam {}) sc)
+        = applied (next + 1) (own ++ [Just (levelName next)])
+                  !(applyScope defs sc (toClosure defaultOpts Env.empty (Ref fc Bound (levelName next))))
+    applied next own (NApp _ (NRef BoundName n) args)
+        = if length args /= length own then pure Nothing else do
+             given <- traverse (argVar defs next . snd) args
+             pure (if given == own then Just n else Nothing)
+    applied _ _ _ = pure Nothing
 
 -- If a variable appears more than once in an argument list, only the first
 -- is considered a parameter. The variables already seen are carried, so
@@ -53,18 +57,15 @@ dropRepsAfter seen (Just n :: xs)
          else Just n :: dropRepsAfter (n :: seen) xs
 dropRepsAfter seen (Nothing :: xs) = Nothing :: dropRepsAfter seen xs
 
-dropReps : List (Maybe Name) -> List (Maybe Name)
-dropReps = dropRepsAfter []
-
 -- The candidates an application of the family leaves: at the first, the
 -- variable each argument is (Nothing, a position that can't be a
 -- parameter); after it, a candidate kept only where the application's
 -- argument is the same variable.
-updateParams : {auto _ : Ref Ctxt Defs} -> Defs ->
+updateParams : {auto _ : Ref Ctxt Defs} -> Defs -> Int ->
                Maybe (List (Maybe Name)) -> List ClosedClosure ->
                Core (List (Maybe Name))
-updateParams defs Nothing args = dropReps <$> traverse (argVar defs) args
-updateParams defs (Just cands) args = dropReps <$> merged cands args
+updateParams defs level Nothing args = dropRepsAfter [] <$> traverse (argVar defs level) args
+updateParams defs _ (Just cands) args = merged cands args
   where
     merged : List (Maybe Name) -> List ClosedClosure -> Core (List (Maybe Name))
     merged (Just n :: ns) (arg :: as)
@@ -87,7 +88,7 @@ getPs defs tyn level acc (NBind fc _ (Pi {}) sc)
          pure $ map (map (>>= \n => if n == levelName level then Nothing else Just n)) scPs
 getPs defs tyn level acc (NTCon _ n _ args)
     = if n == tyn
-         then Just <$> updateParams defs acc (map snd args)
+         then Just <$> updateParams defs level acc (map snd args)
          else pure acc
 getPs defs tyn level acc _ = pure acc
 
@@ -110,14 +111,14 @@ getConPs defs tyn level acc (NBind fc _ (Pi _ _ _ ty) sc)
          getConPs defs tyn (level + 1) bacc sc'
 getConPs defs tyn level acc tm = toPos <$> getPs defs tyn level acc tm
 
--- The positions every constructor's type leaves as parameters.
-paramPos : {auto _ : Ref Ctxt Defs} -> Name -> (dcons : List ClosedTerm) ->
-           Core (Maybe NatSet)
-paramPos tyn [] = pure Nothing -- no constructor!
-paramPos tyn dcons = do
-  defs <- get Ctxt
-  candidates <- traverse (\dcon => getConPs defs tyn 0 Nothing !(nf defs Env.empty dcon)) dcons
-  pure $ Just $ NatSet.intersectAll candidates
+-- Of `positions`, those every constructor's type leaves as parameters: no
+-- type is read once no position is left.
+paramPos : {auto _ : Ref Ctxt Defs} -> Defs -> Name -> NatSet -> List Constructor -> Core NatSet
+paramPos defs tyn positions [] = pure positions
+paramPos defs tyn positions (con :: cons)
+    = if NatSet.isEmpty positions then pure positions else do
+         left <- getConPs defs tyn 0 Nothing !(nf defs Env.empty con.val)
+         paramPos defs tyn (NatSet.intersection positions left) cons
 
 export
 addData : {auto c : Ref Ctxt Defs} ->
@@ -126,8 +127,7 @@ addData vars vis tidx (MkData con datacons)
     = do defs <- get Ctxt
          let tyName = con.name.val
          let allPos = NatSet.allLessThan con.arity
-         -- In case there are no constructors, all the positions are parameter positions!
-         let paramPositions = fromMaybe allPos !(paramPos (Resolved tidx) (map val datacons))
+         paramPositions <- paramPos defs (Resolved tidx) allPos datacons
          log "declare.data.parameters" 20 $
             "Positions of parameters for datatype" ++ show tyName ++
             ": " ++ show paramPositions

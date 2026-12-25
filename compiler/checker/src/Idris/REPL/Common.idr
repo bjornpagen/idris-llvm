@@ -28,7 +28,7 @@ iputStrLn : {auto c : Ref Ctxt Defs} ->
 iputStrLn msg
     = do opts <- get ROpts
          case verbosity opts of
-              InfoLvl  => coreLift $ putStrLn (render msg)
+              InfoLvl  => coreLift $ putStrLn (show msg)
               -- output silenced
               _ => pure ()
 
@@ -55,7 +55,7 @@ printWithStatus status msg
   = do opts <- get ROpts
        when (doPrint status (verbosity opts)) $
          do doc <- msg
-            coreLift $ putStrLn (render doc)
+            coreLift $ putStrLn (show doc)
 
 -- Display an error message from checking a source file
 export
@@ -96,16 +96,8 @@ emitWarningsAndErrors errs = do
   traverse_ emitError errs
   pure ws
 
+||| The clean context a module is checked or reloaded in: it holds the
+||| primitives alone, and no module's syntax.
 export
-resetContext : {auto c : Ref Ctxt Defs} ->
-               {auto u : Ref UST UState} ->
-               {auto dl : Ref DLY DelayedElabs} ->
-               {auto s : Ref Syn SyntaxInfo} ->
-               Core ()
-resetContext
-    = do defs <- get Ctxt
-         put Ctxt ({ options := clearNames (options defs) } !(initDefsWith defs.gamma.idents defs.files defs.gamma.workDone))
-         addPrimitives
-         put UST initUState
-         put DLY (the DelayedElabs [])
-         put Syn initSyntax
+resetContext : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> Core ()
+resetContext = do clearCtxt; addPrimitives; put Syn initSyntax

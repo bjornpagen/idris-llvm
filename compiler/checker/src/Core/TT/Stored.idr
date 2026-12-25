@@ -40,9 +40,11 @@ import Data.Fin
 import Data.Fin.Properties
 import Data.List
 import Data.List.HasLength
+import Data.Maybe
 import Data.Nat
 import Data.So
 
+import Libraries.Data.IntMap
 import Libraries.Data.List.SizeOf
 import Libraries.Data.NameMap
 
@@ -94,8 +96,9 @@ Node n = NodeOf (Fin n)
 
 -- Hash-consing table for freezing one definition's terms: 60-bit structural
 -- hash over a node's fields (its children by id) paired with exact structural
--- equality `eqNode`. Two nodes `eqNode` calls equal are one node; the table
--- is private to `Freezing` and discarded once `frozenArena` returns.
+-- equality `eqNode`. Two nodes `eqNode` calls equal are one node; the table,
+-- the nodes of each hash with their ids, is private to `Freezing` and
+-- discarded once `frozenArena` returns.
 
 rigTag : RigCount -> Bits64
 rigTag Rig0 = 0
@@ -115,12 +118,6 @@ originTag : DelayOrigin -> Bits64
 originTag InSource = 0
 originTag ByElaborator = 1
 
-eqMaybeBool : Maybe Bool -> Maybe Bool -> Bool
-eqMaybeBool Nothing Nothing = True
-eqMaybeBool (Just True) (Just True) = True
-eqMaybeBool (Just False) (Just False) = True
-eqMaybeBool _ _ = False
-
 eqNameType : NameType -> NameType -> Bool
 eqNameType Bound Bound = True
 eqNameType Func Func = True
@@ -128,46 +125,31 @@ eqNameType (DataCon t a) (DataCon t' a') = t == t' && a == a'
 eqNameType (TyCon a) (TyCon a') = a == a'
 eqNameType _ _ = False
 
-eqPiInfo : PiInfo Nat -> PiInfo Nat -> Bool
-eqPiInfo Implicit Implicit = True
-eqPiInfo Explicit Explicit = True
-eqPiInfo AutoImplicit AutoImplicit = True
-eqPiInfo (DefImplicit x) (DefImplicit y) = x == y
-eqPiInfo _ _ = False
-
 eqBinder : SBinderOf Nat -> SBinderOf Nat -> Bool
-eqBinder (BLam c p ty) (BLam c' p' ty') = ty == ty' && rigTag c == rigTag c' && eqPiInfo p p'
-eqBinder (BLet c v ty) (BLet c' v' ty') = v == v' && ty == ty' && rigTag c == rigTag c'
-eqBinder (BPi c p ty) (BPi c' p' ty') = ty == ty' && rigTag c == rigTag c' && eqPiInfo p p'
-eqBinder (BPVar c p ty) (BPVar c' p' ty') = ty == ty' && rigTag c == rigTag c' && eqPiInfo p p'
-eqBinder (BPLet c v ty) (BPLet c' v' ty') = v == v' && ty == ty' && rigTag c == rigTag c'
-eqBinder (BPVTy c ty) (BPVTy c' ty') = ty == ty' && rigTag c == rigTag c'
+eqBinder (BLam c p ty) (BLam c' p' ty') = ty == ty' && c == c' && p == p'
+eqBinder (BLet c v ty) (BLet c' v' ty') = v == v' && ty == ty' && c == c'
+eqBinder (BPi c p ty) (BPi c' p' ty') = ty == ty' && c == c' && p == p'
+eqBinder (BPVar c p ty) (BPVar c' p' ty') = ty == ty' && c == c' && p == p'
+eqBinder (BPLet c v ty) (BPLet c' v' ty') = v == v' && ty == ty' && c == c'
+eqBinder (BPVTy c ty) (BPVTy c' ty') = ty == ty' && c == c'
 eqBinder _ _ = False
 
-eqErased : WhyErased Nat -> WhyErased Nat -> Bool
-eqErased Placeholder Placeholder = True
-eqErased Impossible Impossible = True
-eqErased (Dotted x) (Dotted y) = x == y
-eqErased _ _ = False
-
-eqNatList : List Nat -> List Nat -> Bool
-eqNatList [] [] = True
-eqNatList (x :: xs) (y :: ys) = x == y && eqNatList xs ys
-eqNatList _ _ = False
-
+-- Two constants are one where conversion finds them one
+-- (`identicalConstants`): by `==` 0.0 is -0.0, and a definition that holds
+-- both would be stored with one in the other's place.
 eqNode : NodeOf Nat -> NodeOf Nat -> Bool
 eqNode (SApp f a) (SApp f' a') = f == f' && a == a'
-eqNode (SLocal l i) (SLocal l' i') = i == i' && eqMaybeBool l l'
+eqNode (SLocal l i) (SLocal l' i') = i == i' && l == l'
 eqNode (SRef nt n) (SRef nt' n') = eqNameType nt nt' && n == n'
 eqNode (SBind x b s) (SBind x' b' s') = s == s' && eqBinder b b' && x == x'
-eqNode (SMeta n i xs) (SMeta n' i' xs') = i == i' && n == n' && eqNatList xs xs'
+eqNode (SMeta n i xs) (SMeta n' i' xs') = i == i' && n == n' && xs == xs'
 eqNode (SAs u a p) (SAs u' a' p') = p == p' && a == a' && useTag u == useTag u'
-eqNode (SDelayed r t) (SDelayed r' t') = t == t' && lazyTag r == lazyTag r'
+eqNode (SDelayed r t) (SDelayed r' t') = t == t' && r == r'
 eqNode (SDelay d ty t) (SDelay d' ty' t')
-    = t == t' && ty == ty' && lazyTag d.reason == lazyTag d'.reason && originTag d.origin == originTag d'.origin
-eqNode (SForce r t) (SForce r' t') = t == t' && lazyTag r == lazyTag r'
-eqNode (SPrim k) (SPrim k') = identicalConstants k k'
-eqNode (SErased w) (SErased w') = eqErased w w'
+    = t == t' && ty == ty' && d.reason == d'.reason && d.origin == d'.origin
+eqNode (SForce r t) (SForce r' t') = t == t' && r == r'
+eqNode (SPrim k) (SPrim k') = k == k'
+eqNode (SErased w) (SErased w') = w == w'
 eqNode (SType u) (SType u') = u == u'
 eqNode _ _ = False
 
@@ -249,88 +231,6 @@ hashNodeRaw (SType u) = stepNodeHash 13 (cast (hashName u))
 %inline
 hashNode : NodeOf Nat -> Int
 hashNode n = cast (prim__and_Bits64 (fmixNode64 (hashNodeRaw n)) 0x0FFFFFFFFFFFFFFF)
-
-%inline
-ntHighestBit : Int -> Int
-ntHighestBit x0 =
-  let x1 = prim__or_Int x0 (prim__shr_Int x0 1)
-      x2 = prim__or_Int x1 (prim__shr_Int x1 2)
-      x3 = prim__or_Int x2 (prim__shr_Int x2 4)
-      x4 = prim__or_Int x3 (prim__shr_Int x3 8)
-      x5 = prim__or_Int x4 (prim__shr_Int x4 16)
-      x6 = prim__or_Int x5 (prim__shr_Int x5 32)
-  in prim__xor_Int x6 (prim__shr_Int x6 1)
-
-%inline
-ntMaskPrefix : Int -> Int -> Int
-ntMaskPrefix h b = prim__and_Int h (prim__xor_Int (b + (b - 1)) (-1))
-
-%inline
-ntMatchPrefix : Int -> Int -> Int -> Bool
-ntMatchPrefix h p b = prim__shr_Int (prim__xor_Int h p) 1 < b
-
-data NTNode : Type where
-  NTLeaf1    : (h : Int) -> (key : NodeOf Nat) -> Nat -> NTNode
-  NTLeafMany : (h : Int) -> (k1 : NodeOf Nat) -> Nat -> (k2 : NodeOf Nat) -> Nat -> List (NodeOf Nat, Nat) -> NTNode
-  NTBranch   : (prefixBits : Int) -> (branchBit : Int) -> NTNode -> NTNode -> NTNode
-
-data NodeTable : Type where
-  NTEmpty : NodeTable
-  NT      : NTNode -> NodeTable
-
-%inline
-ntJoin : Int -> NTNode -> Int -> NTNode -> NTNode
-ntJoin p1 t1 p2 t2 =
-  let b = ntHighestBit (prim__xor_Int p1 p2)
-      p = ntMaskPrefix p1 b
-  in if prim__and_Int p1 b == 0
-       then NTBranch p b t1 t2
-       else NTBranch p b t2 t1
-
-ntListLookup : NodeOf Nat -> List (NodeOf Nat, Nat) -> Maybe Nat
-ntListLookup _ [] = Nothing
-ntListLookup k ((k', v) :: rest) = if eqNode k k' then Just v else ntListLookup k rest
-
-ntNodeLookup : Int -> NodeOf Nat -> NTNode -> Maybe Nat
-ntNodeLookup h k (NTLeaf1 ch k1 v1) =
-  if h == ch && eqNode k k1 then Just v1 else Nothing
-ntNodeLookup h k (NTLeafMany ch k1 v1 k2 v2 rest) =
-  if h /= ch then Nothing
-  else if eqNode k k1 then Just v1
-  else if eqNode k k2 then Just v2
-  else ntListLookup k rest
-ntNodeLookup h k (NTBranch p b l r) =
-  if ntMatchPrefix h p b
-    then if prim__and_Int h b == 0
-           then ntNodeLookup h k l
-           else ntNodeLookup h k r
-    else Nothing
-
-ntLookup : Int -> NodeOf Nat -> NodeTable -> Maybe Nat
-ntLookup _ _ NTEmpty = Nothing
-ntLookup h k (NT root) = ntNodeLookup h k root
-
--- `ntInsert` is called only after `ntLookup` returned `Nothing`, so `k` is
--- absent from the table and needs no duplicate overwrite scan.
-ntNodeInsert : Int -> NodeOf Nat -> Nat -> NTNode -> NTNode
-ntNodeInsert h k val leaf@(NTLeaf1 ch k1 v1) =
-  if h == ch
-    then NTLeafMany ch k val k1 v1 []
-    else ntJoin h (NTLeaf1 h k val) ch leaf
-ntNodeInsert h k val node@(NTLeafMany ch k1 v1 k2 v2 rest) =
-  if h == ch
-    then NTLeafMany ch k1 v1 k2 v2 ((k, val) :: rest)
-    else ntJoin h (NTLeaf1 h k val) ch node
-ntNodeInsert h k val node@(NTBranch p b l r) =
-  if ntMatchPrefix h p b
-    then if prim__and_Int h b == 0
-           then NTBranch p b (ntNodeInsert h k val l) r
-           else NTBranch p b l (ntNodeInsert h k val r)
-    else ntJoin h (NTLeaf1 h k val) p node
-
-ntInsert : Int -> NodeOf Nat -> Nat -> NodeTable -> NodeTable
-ntInsert h k val NTEmpty = NT (NTLeaf1 h k val)
-ntInsert h k val (NT root) = NT (ntNodeInsert h k val root)
 
 ------------------------------------------------------------------------------
 -- What a stored node holds
@@ -572,12 +472,12 @@ record Freezing where
   built : SnocList (NodeOf Nat)
   sizes : SnocList Nat
   bounds : SnocList Nat
-  seen : NodeTable
+  seen : IntMap (List (NodeOf Nat, Nat))
   located : Nat
   locations : SnocList FC
 
 initial : Freezing
-initial = MkFreezing Z [<] [<] [<] NTEmpty Z [<]
+initial = MkFreezing Z [<] [<] [<] IntMap.empty Z [<]
 
 ||| Freezing one definition's terms into one arena.
 export
@@ -627,12 +527,13 @@ record Part (a : Type) where
 -- The node's id: the one already made if there is one, or a new one.
 intern : NodeOf Nat -> Nat -> Nat -> Freezing -> Part Nat
 intern n sz bd st@(MkFreezing made built sizes bounds seen located locations)
-    = let h = hashNode n in
-      case ntLookup h n seen of
+    = let h = hashNode n
+          alike = fromMaybe [] (IntMap.lookup h seen) in
+      case lookupBy eqNode n alike of
            Just i => MkPart st i sz bd
            Nothing =>
              MkPart (MkFreezing (S made) (built :< n) (sizes :< sz) (bounds :< bd)
-                                (ntInsert h n made seen)
+                                (IntMap.insert h ((n, made) :: alike) seen)
                                 located locations)
                     made sz bd
 

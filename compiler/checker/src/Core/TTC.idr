@@ -281,10 +281,9 @@ getTables spellings
 
 export
 TTC RigCount where
-  toBuf = elimSemi
-              (tag 0)
-              (tag 1)
-              (const $ tag 2)
+  toBuf Rig0 = tag 0
+  toBuf Rig1 = tag 1
+  toBuf RigW = tag 2
 
   fromBuf
       = case !getTag of

@@ -11,7 +11,6 @@ import Data.String
 import Idris.Version
 import Parser.Lexer.Property
 import Libraries.Text.PrettyPrint.Prettyprinter
-import Libraries.Text.PrettyPrint.Prettyprinter.Util
 
 %default total
 
@@ -85,16 +84,6 @@ Pretty Void PkgVersionBounds where
 export
 anyBounds : PkgVersionBounds
 anyBounds = MkPkgVersionBounds Nothing True Nothing True
-
-export
-exactBounds : Maybe PkgVersion -> PkgVersionBounds
-exactBounds mv = MkPkgVersionBounds mv True mv True
-
-export
-current : PkgVersionBounds
-current = let (maj,min,patch) = semVer version
-              version = Just (MkPkgVersion (maj ::: [min, patch])) in
-              MkPkgVersionBounds version True version True
 
 export %inline
 defaultVersion : PkgVersion
@@ -207,10 +196,7 @@ Pretty Void PkgDesc where
   where
 
     comment : String -> Doc Void
-    comment str =
-      let ws = "--" :: words str in
-      let commSoftLine = Union (Chara ' ') (hcat [Line, "-- "]) in
-      Line <+> concatWith (\x, y => x <+> commSoftLine <+> y) ws
+    comment str = hardline <+> "--" <++> pretty str
 
     -- A property as the description writes it, the spelling the lexer
     -- reads back (`propertyOf`).
@@ -240,4 +226,4 @@ Pretty Void PkgDesc where
     seqField p [] = hsep [ pretty "--", named p, equals ]
     seqField p xs = named p
                 <++> equals
-                <++> align (sep (punctuate comma (map pretty xs)))
+                <++> align (group (vsep (punctuate comma (map pretty xs))))

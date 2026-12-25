@@ -19,12 +19,6 @@ import Libraries.Data.NatSet
 
 %default covering
 
-isAssertTotal : Ref Ctxt Defs => NHead vars -> Core Bool
-isAssertTotal (NRef _ fn_in) =
-  do fn <- getFullName fn_in
-     pure (fn == NS builtinNS (knownUN Kassert_total))
-isAssertTotal _ = pure False
-
 ||| What a positivity check asks of each value it meets: whether the value
 ||| names a checked thing, which is a type constructor that leads to the type
 ||| checked, or a parameter's variable where a type's use of it is asked. The
@@ -99,6 +93,43 @@ mayName a (MkClosure _ _ locs _ tm) =
     locals EmptyL = pure False
     locals (ConsL cl cls) = if !(mayName a cl) then pure True else locals cls
 
+-- The types of a constructor's fields, the last first, and the type it
+-- builds, with each field's value a variable of its own, named beside it.
+fieldsOf : {auto c : Ref Ctxt Defs} ->
+           Defs -> Int -> List (Name, ClosedClosure) -> ClosedNF -> Core (List (Name, ClosedClosure), ClosedNF)
+fieldsOf defs k tys (NBind fc _ (Pi _ _ _ ty) sc)
+    = do i <- intern "FIELD"
+         let arg = toClosure defaultOpts Env.empty (Ref fc Bound (MN i k))
+         fieldsOf defs (k + 1) ((MN i k, ty) :: tys) !(applyScope defs sc arg)
+fieldsOf _ _ tys nf = pure (tys, nf)
+
+-- A constructor's type evaluated with every assertion in it kept, for the
+-- check to trust (`nameIn`).
+keptType : {auto c : Ref Ctxt Defs} -> Defs -> ClosedTerm -> Core ClosedNF
+keptType defs ty = nfOpts (MkEvaluation KeepsAssertions RunsAllPrimitives RemovesAs) defs Env.empty ty
+
+-- The variable a value is, where it is one.
+variable : {auto c : Ref Ctxt Defs} -> Defs -> ClosedClosure -> Core (Maybe Name)
+variable defs x
+    = do NApp _ (NRef BoundName v) [] <- evalClosure defs x
+           | _ => pure Nothing
+         pure (Just v)
+
+-- What a constructor holds that the type it builds does not give
+-- as a parameter, its fields' types the last first, and what that type is of.
+ownFields : {auto c : Ref Ctxt Defs} ->
+            Defs -> Name -> Core (Maybe (List (Name, ClosedClosure), List (FC, ClosedClosure)))
+ownFields defs con
+    = do Just def <- lookupReached con
+           | Nothing => pure Nothing
+         (tys, NTCon _ tc _ args) <- fieldsOf defs 0 [] !(keptType defs def.type)
+           | _ => pure Nothing
+         Just (TCon _ params _ _ _ _ _) <- map definition <$> lookupReached tc
+           | _ => pure Nothing
+         given <- traverse (\(j, a) => if NatSet.elem j params then variable defs (snd a) else pure Nothing)
+                           (zip [0 .. length args] args)
+         pure (Just (filter (\(n, _) => not (Just n `elem` given)) tys, args))
+
 mutual
   nameIn : {auto c : Ref Ctxt Defs} ->
            Defs -> Question -> ClosedNF -> Core Bool
@@ -110,25 +141,36 @@ mutual
                    let arg = toClosure defaultOpts Env.empty nm
                    sc' <- applyScope defs sc arg
                    nameIn defs tyns sc'
-  nameIn defs tyns (NApp _ nh args)
-      = do False <- isAssertTotal nh
+  -- What `assert_total` is given is trusted; any other stuck function, forced
+  -- or not, may compute any type its body reaches.
+  nameIn defs tyns (NApp _ (NRef _ n) args)
+      = do False <- (== NS builtinNS (knownUN Kassert_total)) <$> getFullName n
              | True => pure False
-           -- A stuck function may compute any type its body reaches.
-           False <- case nh of
-                         NRef _ n => tyns.reaches [n]
-                         _ => pure False
+           False <- tyns.reaches [n]
              | True => pure True
            anyM (nameInClosure defs tyns . snd) args
+  nameIn defs tyns (NApp _ _ args) = anyM (nameInClosure defs tyns . snd) args
+  nameIn defs tyns (NForce _ _ tm args)
+      = if !(nameIn defs tyns tm)
+           then pure True
+           else anyM (nameInClosure defs tyns . snd) args
   nameIn defs tyns (NTCon _ n _ args)
       = if !(tyns.reaches [n])
            then pure True
            else anyM (nameInClosure defs tyns . snd) args
+  -- A value's type says its parameters: `[]` over a type names it no more
+  -- than the type of the list does.
   nameIn defs tyns (NDCon _ n _ _ args)
-      = anyM (nameInClosure defs tyns) (openFields (map snd args))
+      = do Just (own, _) <- ownFields defs n
+             | Nothing => pure True
+           let held = [cl | (k, (_, cl)) <- zip [0 .. length args] args, any (isField (cast k) . fst) own]
+           anyM (nameInClosure defs tyns) (openFields held)
+    where
+      isField : Int -> Name -> Bool
+      isField k (MN _ j) = j == k
+      isField _ _ = False
   nameIn defs tyns (NDelayed fc lr ty) = nameIn defs tyns ty
   nameIn defs tyns (NDelay fc lr ty tm) = nameInClosure defs tyns tm
-  nameIn defs tyns (NForce _ _ tm args)
-      = if !(nameIn defs tyns tm) then pure True else anyM (nameInClosure defs tyns . snd) args
   nameIn defs tyns _ = pure False
 
   -- A closure's value read for the checked names (`nameIn`) where it may
@@ -149,45 +191,27 @@ every check (x :: xs)
            | bad => pure bad
          every check xs
 
-positiveUnless : Bool -> Terminating
-positiveUnless named = if named then NotTerminating NotStrictlyPositive else IsTerminating
-
--- The types of a constructor's fields, the last first, and the type it
--- builds, with each field's value a variable of its own, named beside it.
-fieldsOf : {auto c : Ref Ctxt Defs} ->
-           Defs -> Int -> List (Name, ClosedClosure) -> ClosedNF -> Core (List (Name, ClosedClosure), ClosedNF)
-fieldsOf defs k tys (NBind fc _ (Pi _ _ _ ty) sc)
-    = do i <- intern "FIELD"
-         let arg = toClosure defaultOpts Env.empty (Ref fc Bound (MN i k))
-         fieldsOf defs (k + 1) ((MN i k, ty) :: tys) !(applyScope defs sc arg)
-fieldsOf _ _ tys nf = pure (tys, nf)
-
--- A constructor's type evaluated with every assertion in it kept, for the
--- check to trust (`isAssertTotal`).
-keptType : {auto c : Ref Ctxt Defs} -> Defs -> ClosedTerm -> Core ClosedNF
-keptType defs ty = nfOpts (MkEvaluation KeepsAssertions RunsAllPrimitives RemovesAs) defs Env.empty ty
-
 mutual
   ||| Whether a type names the checked things only where a value of it holds
   ||| values of them: as itself, as a function's result, or as a parameter of a
   ||| type that uses the parameter so. To the left of an arrow, in an index, or
   ||| given to a variable or a stuck function, it does not.
   posArg : {auto c : Ref Ctxt Defs} ->
-           Defs -> Question -> ClosedNF -> Core Terminating
+           Defs -> Question -> ClosedNF -> Core Bool
   posArg defs tyns nf@(NTCon loc tc _ args)
     = do logNF "totality.positivity" 50 "Found a type constructor" Env.empty nf
          Just (TCon _ params _ _ _ _ _) <- map definition <$> lookupReached tc
            | _ => throw (GenericMsg loc (show tc ++ " not a data type"))
-         every (argPositive params) (zip [0 .. length args] (map snd args))
+         allM (argPositive params) (zip [0 .. length args] (map snd args))
     where
-      argPositive : NatSet -> (Nat, ClosedClosure) -> Core Terminating
+      argPositive : NatSet -> (Nat, ClosedClosure) -> Core Bool
       argPositive params (i, x)
         = do True <- nameInClosure defs tyns x
-               | False => pure IsTerminating
+               | False => pure True
              let True = NatSet.elem i params
-               | False => pure (positiveUnless True)
-             IsTerminating <- usesWell defs tyns.usedWell tc i
-               | bad => pure bad
+               | False => pure False
+             True <- usesWell defs tyns.usedWell tc i
+               | False => pure False
              posArg defs tyns !(evalClosure defs x)
   posArg defs tyns nf@(NBind fc x b sc)
     = do logNF "totality.positivity" 50 "Found a binder" Env.empty nf
@@ -195,58 +219,50 @@ mutual
          False <- case b of
                        Lam {} => pure False
                        _ => nameInClosure defs tyns (binderType b)
-           | True => pure (positiveUnless True)
+           | True => pure False
          i <- intern ("POSCHECK_" ++ show x)
          posArg defs tyns !(applyScope defs sc (toClosure defaultOpts Env.empty (Ref fc Bound (MN i 1))))
   posArg defs tyns (NApp _ (NRef BoundName _) args)
-    = positiveUnless <$> anyM (nameInClosure defs tyns . snd) args
+    = not <$> anyM (nameInClosure defs tyns . snd) args
   posArg defs tyns (NDelayed fc lr ty) = posArg defs tyns ty
-  posArg defs tyns nf = positiveUnless <$> nameIn defs tyns nf
+  posArg defs tyns nf = not <$> nameIn defs tyns nf
 
   -- Whether a type's constructors use its parameter `i` only positively. A
   -- type still to be given may come to use it in any way.
   usesWell : {auto c : Ref Ctxt Defs} ->
-             Defs -> IORef (List (Name, Nat)) -> Name -> Nat -> Core Terminating
+             Defs -> IORef (List (Name, Nat)) -> Name -> Nat -> Core Bool
   usesWell defs known tc_in i
     = do tc <- getFullName tc_in
          met <- coreLift (readIORef known)
          let False = (tc, i) `elem` met
-           | True => pure IsTerminating
+           | True => pure True
          coreLift (writeIORef known ((tc, i) :: met))
-         Just (TCon _ params _ _ _ (Just cons) _) <- map definition <$> lookupReached tc
-           | _ => pure (positiveUnless True)
-         every (usedIn params) cons
+         Just (TCon _ _ _ _ _ (Just cons) _) <- map definition <$> lookupReached tc
+           | _ => pure False
+         allM usedIn cons
     where
-      variable : ClosedClosure -> Core (Maybe Name)
-      variable x
-        = do NApp _ (NRef BoundName v) [] <- evalClosure defs x
-               | _ => pure Nothing
-             pure (Just v)
-
       -- A field the type gives as a parameter is read where the type is given.
-      usedIn : NatSet -> Name -> Core Terminating
-      usedIn params con
-        = do Just def <- lookupReached con
-               | Nothing => pure (positiveUnless True)
-             (tys, NTCon _ _ _ args) <- fieldsOf defs 0 [] !(keptType defs def.type)
-               | _ => pure (positiveUnless True)
-             let (arg :: _) = drop i args
-               | [] => pure (positiveUnless True)
-             Just v <- variable (snd arg)
-               | _ => pure (positiveUnless True)
-             given <- traverse (\(j, a) => if NatSet.elem j params then variable (snd a) else pure Nothing)
-                               (zip [0 .. length args] args)
-             every (fieldPositive defs (MkQuestion (pure . elem v) known) . snd)
-                   (filter (\(n, _) => not (Just n `elem` given)) tys)
+      usedIn : Name -> Core Bool
+      usedIn con
+        = do Just (own, args) <- ownFields defs con
+               | Nothing => pure False
+             let (before, arg :: after) = splitAt i args
+               | _ => pure False
+             Just v <- variable defs (snd arg)
+               | _ => pure False
+             conPositive defs (MkQuestion (pure . elem v) known) own (before ++ after)
 
-  -- A constructor's field checked positive where it can name a checked type
-  -- (`mayName`), and positive unread where it cannot.
-  fieldPositive : {auto c : Ref Ctxt Defs} ->
-                  Defs -> Question -> ClosedClosure -> Core Terminating
-  fieldPositive defs tyns ty
-    = do True <- mayName tyns ty
-           | False => pure IsTerminating
-         posArg defs tyns !(evalClosure defs ty)
+  -- Whether a constructor uses the checked things only positively: no argument
+  -- of the type it builds names one, since a match learns what stands there
+  -- (`Refl : x = x` makes a type's variable the type checked), and each field
+  -- that can name one (`mayName`) is positive; one that cannot is not read.
+  conPositive : {auto c : Ref Ctxt Defs} ->
+                Defs -> Question -> List (Name, ClosedClosure) -> List (FC, ClosedClosure) -> Core Bool
+  conPositive defs tyns tys args
+    = do False <- anyM (nameInClosure defs tyns . snd) args
+           | True => pure False
+         allM (\(_, ty) => do True <- mayName tyns ty | False => pure True
+                              posArg defs tyns !(evalClosure defs ty)) tys
 
 -- Whether all a type names may end, a function with no verdict yet asked
 -- first: a type is evaluated only where all do.
@@ -262,29 +278,23 @@ endsIn ty = every ends (keys (getRefs (Resolved (-1)) ty))
              pure IsTerminating
 
 checkCon : {auto c : Ref Ctxt Defs} ->
-           Defs -> Question -> Name -> Core Terminating
-checkCon defs tyns cn
-    = case !(lookupTyExact cn (gamma defs)) of
-        Nothing => do log "totality.positivity" 20 $
-                        "Couldn't find constructor " ++ show cn
-                      pure Unchecked
-        Just ty =>
-          case !(endsIn ty) of
-            IsTerminating =>
-              do tyNF <- keptType defs ty
-                 logNF "totality.positivity" 20 "Checking the type " Env.empty tyNF
-                 (tys, _) <- fieldsOf defs 0 [] tyNF
-                 every (fieldPositive defs tyns . snd) tys
-            bad => pure bad
+           FC -> Defs -> Question -> Name -> Core Terminating
+checkCon loc defs tyns cn
+    = do def <- definitionOf loc cn
+         IsTerminating <- endsIn def.type
+           | bad => pure bad
+         tyNF <- keptType defs def.type
+         logNF "totality.positivity" 20 "Checking the type " Env.empty tyNF
+         (tys, NTCon _ _ _ args) <- fieldsOf defs 0 [] tyNF
+           | _ => pure (NotTerminating NotStrictlyPositive)
+         positive <- conPositive defs tyns tys args
+         pure (if positive then IsTerminating else NotTerminating NotStrictlyPositive)
 
 ||| Whether a type uses its parameter `i` only positively, for a reader outside
 ||| a check: the one answer, `usesWell`'s, worked out when it is asked.
 export
 usesPositively : {auto c : Ref Ctxt Defs} -> Name -> Nat -> Core Bool
-usesPositively tc i
-    = do known <- coreLift (newIORef [])
-         IsTerminating <- usesWell !(get Ctxt) known tc i | _ => pure False
-         pure True
+usesPositively tc i = usesWell !(get Ctxt) !(coreLift (newIORef [])) tc i
 
 -- Calculate whether a type satisfies the strict positivity condition, and
 -- return whether it's terminating, along with its data constructors
@@ -294,18 +304,16 @@ calcPositive : {auto c : Ref Ctxt Defs} ->
 calcPositive loc n
     = do defs <- get Ctxt
          logC "totality.positivity" 6 $ do pure $ "Calculating positivity: " ++ show !(toFullNames n)
-         case !(lookupDefTyExact n (gamma defs)) of
-              Just (TCon _ _ _ _ tns dcons _, ty) =>
-                  let dcons = fromMaybe [] dcons in
-                  case !(endsIn ty) of
-                       IsTerminating =>
-                            do logC "totality.positivity" 30 $
-                                 do pure $ "Now checking constructors of " ++ show !(toFullNames n)
-                               none <- coreLift (newIORef empty)
-                               known <- coreLift (newIORef [])
-                               full <- traverse getFullName (n :: tns)
-                               t <- every (checkCon defs (MkQuestion (reachesAny full none) known)) dcons
-                               pure (t , dcons)
-                       bad => pure (bad, dcons)
-              Just _ => throw (GenericMsg loc (show n ++ " not a data type"))
-              Nothing => throw (UndefinedName loc n)
+         def <- definitionOf loc n
+         let TCon _ _ _ _ tns cons _ = definition def
+             | _ => throw (GenericMsg loc (show n ++ " not a data type"))
+         let dcons = fromMaybe [] cons
+         IsTerminating <- endsIn def.type
+             | bad => pure (bad, dcons)
+         logC "totality.positivity" 30 $
+              do pure $ "Now checking constructors of " ++ show !(toFullNames n)
+         none <- coreLift (newIORef empty)
+         known <- coreLift (newIORef [])
+         full <- traverse getFullName (n :: tns)
+         t <- every (checkCon loc defs (MkQuestion (reachesAny full none) known)) dcons
+         pure (t, dcons)

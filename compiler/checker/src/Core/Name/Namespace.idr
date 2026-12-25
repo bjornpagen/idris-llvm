@@ -5,7 +5,6 @@ module Core.Name.Namespace
 import public Core.Name.Ident
 
 import Data.List
-import Decidable.Equality
 import Data.String
 import Libraries.Data.String.Extra
 import Libraries.Text.PrettyPrint.Prettyprinter
@@ -135,8 +134,7 @@ nsAsModuleIdent (MkNS _ _ ns) = MkMI ns
 -------------------------------------------------------------------------------------
 
 ||| The namespace of these parts, outermost first, as it is written:
-||| `nsOf [a, b]` is `a.b`. A namespace spelled as text is made by the
-||| session's table of identifiers (`Core.Context.internNamespace`).
+||| `nsOf [a, b]` is `a.b`.
 export
 nsOf : List Ident -> Namespace
 nsOf [] = emptyNS
@@ -202,7 +200,7 @@ namespace ModuleIdent
   ||| A.B.C -> "A/B/C"
   export
   toPath : ModuleIdent -> String
-  toPath = joinPath . reverse . map (.text) . unsafeUnfoldModuleIdent
+  toPath = Libraries.Data.String.Extra.join "/" . reverse . map (.text) . unsafeUnfoldModuleIdent
 
   export
   parent : ModuleIdent -> Maybe ModuleIdent
@@ -303,26 +301,6 @@ ContentOrder Namespace where
 export
 Ord ModuleIdent where
     compare (MkMI ms) (MkMI ns) = compare ms ns
-
-||| Two namespaces are one exactly when their hashes, depths and identifiers are,
-||| with the evidence (`DecEq Ident`).
-export
-DecEq Namespace where
-  decEq (MkNS d h ms) (MkNS e k ns) = case decEq h k of
-    No differ => No (\Refl => differ Refl)
-    Yes Refl => case decEq d e of
-      No differ => No (\Refl => differ Refl)
-      Yes Refl => case decEq ms ns of
-        Yes Refl => Yes Refl
-        No differ => No (\Refl => differ Refl)
-
-||| Two module identifiers are one exactly when their identifiers are, with
-||| the evidence.
-export
-DecEq ModuleIdent where
-  decEq (MkMI ms) (MkMI ns) = case decEq ms ns of
-    Yes Refl => Yes Refl
-    No differ => No (\Refl => differ Refl)
 
 export
 showSep : String -> List String -> String

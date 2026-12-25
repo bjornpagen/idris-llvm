@@ -11,9 +11,10 @@ import TTImp.TTImp
 -- Every list, option and wrapper the syntax holds terms in is renamed by a
 -- function of its own rather than by `map`, so that each recursive call is
 -- on a part of the term it was given and renaming is total by its
--- structure. The `Functor` implementations are these functions.
-parameters {0 a : Type} {0 b : Type} (f : a -> b)
+-- structure. The function for holes says what stands where one was.
+parameters {0 a : Type} {0 b : Type} (f : a -> b) (hole : FC -> Ident -> RawImp' b)
 
+  export
   renameRawImp : RawImp' a -> RawImp' b
 
   renameRawImps : List (RawImp' a) -> List (RawImp' b)
@@ -202,7 +203,7 @@ parameters {0 a : Type} {0 b : Type} (f : a -> b)
   renameRawImp (IType fc)
     = IType fc
   renameRawImp (IHole fc str)
-    = IHole fc str
+    = hole fc str
   renameRawImp (IUnifyLog fc lvl t)
     = IUnifyLog fc lvl (renameRawImp t)
   renameRawImp (Implicit fc bindIfUnsolved)
@@ -212,40 +213,4 @@ parameters {0 a : Type} {0 b : Type} (f : a -> b)
 
 export
 Functor RawImp' where
-  map = renameRawImp
-
-export
-Functor ImpClause' where
-  map = renameImpClause
-
-export
-Functor IClaimData where
-  map = renameClaim
-
-export
-Functor ImpDecl' where
-  map = renameImpDecl
-
-export
-Functor FnOpt' where
-  map = renameFnOpt
-
-export
-Functor ImpData' where
-  map = renameImpData
-
-export
-Functor ImpRecordData where
-  map = renameImpRecord
-
-export
-Functor IFieldUpdate' where
-  map = renameIFieldUpdate
-
-export
-Functor AltType' where
-  map = renameAltType
-
-export
-Functor Overlaid' where
-  map = renameOverlaid
+  map f = renameRawImp f IHole

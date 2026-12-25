@@ -940,54 +940,36 @@ pragmas =
   , ("KwWorld", "World")
   ]
 
-||| How a package description writes a property: the word it opens with;
-||| the property, then the bounds of the language's version it asks for; or
-||| the property, `=` and a value.
-public export
-data PropertyForm = Heading | Bounded | Assigned
-
-||| Every form, in the order `Parser.Lexer.Property` declares them.
-public export
-propertyForms : List PropertyForm
-propertyForms = [Heading, Bounded, Assigned]
-
-||| A property: its constructor, how a package description writes it, and
-||| its form.
-public export
-data PropertyEntry = Prop String String PropertyForm
-
 ||| The properties a package description writes (`Parser.Lexer.Property`'s
-||| `Property`): the word that opens the description, and each field's,
-||| each with its form (`propertyForm`), so the grammar reads a property's
-||| value by what the vocabulary says of it.
+||| `Property`): the word that opens the description, and each field's.
 public export
-properties : List PropertyEntry
+properties : List Entry
 properties =
-  [ Prop "PropPackage" "package" Heading
-  , Prop "PropAuthors" "authors" Assigned
-  , Prop "PropMaintainers" "maintainers" Assigned
-  , Prop "PropLicense" "license" Assigned
-  , Prop "PropBrief" "brief" Assigned
-  , Prop "PropReadme" "readme" Assigned
-  , Prop "PropHomepage" "homepage" Assigned
-  , Prop "PropSourceLoc" "sourceloc" Assigned
-  , Prop "PropBugTracker" "bugtracker" Assigned
-  , Prop "PropOptions" "options" Assigned
-  , Prop "PropOpts" "opts" Assigned
-  , Prop "PropSourceDir" "sourcedir" Assigned
-  , Prop "PropDataDir" "datadir" Assigned
-  , Prop "PropBuildDir" "builddir" Assigned
-  , Prop "PropOutputDir" "outputdir" Assigned
-  , Prop "PropPrebuild" "prebuild" Assigned
-  , Prop "PropPostbuild" "postbuild" Assigned
-  , Prop "PropPreinstall" "preinstall" Assigned
-  , Prop "PropPostinstall" "postinstall" Assigned
-  , Prop "PropPreclean" "preclean" Assigned
-  , Prop "PropPostclean" "postclean" Assigned
-  , Prop "PropVersion" "version" Assigned
-  , Prop "PropLangVersion" "langversion" Bounded
-  , Prop "PropDepends" "depends" Assigned
-  , Prop "PropModules" "modules" Assigned
-  , Prop "PropMain" "main" Assigned
-  , Prop "PropExecutable" "executable" Assigned
+  [ ("PropPackage", "package")
+  , ("PropAuthors", "authors")
+  , ("PropMaintainers", "maintainers")
+  , ("PropLicense", "license")
+  , ("PropBrief", "brief")
+  , ("PropReadme", "readme")
+  , ("PropHomepage", "homepage")
+  , ("PropSourceLoc", "sourceloc")
+  , ("PropBugTracker", "bugtracker")
+  , ("PropOptions", "options")
+  , ("PropOpts", "opts")
+  , ("PropSourceDir", "sourcedir")
+  , ("PropDataDir", "datadir")
+  , ("PropBuildDir", "builddir")
+  , ("PropOutputDir", "outputdir")
+  , ("PropPrebuild", "prebuild")
+  , ("PropPostbuild", "postbuild")
+  , ("PropPreinstall", "preinstall")
+  , ("PropPostinstall", "postinstall")
+  , ("PropPreclean", "preclean")
+  , ("PropPostclean", "postclean")
+  , ("PropVersion", "version")
+  , ("PropLangVersion", "langversion")
+  , ("PropDepends", "depends")
+  , ("PropModules", "modules")
+  , ("PropMain", "main")
+  , ("PropExecutable", "executable")
   ]

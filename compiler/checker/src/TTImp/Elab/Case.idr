@@ -13,7 +13,6 @@ import TTImp.Elab.Check
 import TTImp.Elab.Delayed
 import TTImp.Elab.ImplicitBind
 import TTImp.Elab.Lazy
-import TTImp.Elab.Utils
 import TTImp.ProcessFnOpt
 import TTImp.TTImp
 import TTImp.Utils
@@ -127,11 +126,11 @@ findScrutinee {vs = n' :: _} (b :: bs) (IVar loc' n)
                  Just (MkVar (Later p))
 findScrutinee _ _ = Nothing
 
-getNestData : (Name, (Maybe Name, List (Var vars), a)) ->
-              (Name, Maybe Name, List (Var vars))
-getNestData (n, (mn, enames, _)) = (n, mn, enames)
+getNestData : (Name, (Maybe Name, NestedApp vars)) ->
+              (Name, Maybe Name, List (Term vars))
+getNestData (n, (mn, app)) = (n, mn, nestedArgs app)
 
-bindCaseLocals : FC -> List (Name, Maybe Name, List (Var vars)) ->
+bindCaseLocals : FC -> List (Name, Maybe Name, List (Term vars)) ->
                  List (Name, Name)-> RawImp -> RawImp
 bindCaseLocals fc [] args rhs = rhs
 bindCaseLocals fc ((n, mn, envns) :: rest) argns rhs
@@ -145,11 +144,9 @@ bindCaseLocals fc ((n, mn, envns) :: rest) argns rhs
     getArg ((_, x) :: xs) Z = Just x
     getArg (x :: xs) (S k) = getArg xs k
 
-    getNameFrom : Var vars -> Name
-    getNameFrom (MkVar {varIdx = i} _)
-        = case getArg argns i of
-               Nothing => n
-               Just n' => n'
+    getNameFrom : Term vars -> Name
+    getNameFrom (Local _ _ i _) = fromMaybe n (getArg argns i)
+    getNameFrom _ = n
 
 -- Whether a variable occurs in a term. Each kind of node a term holds terms
 -- in is walked by a function of its own, so that every recursive call is on
@@ -387,7 +384,6 @@ caseBlock {vars} rigc elabinfo fc nest env opts scr scrtm scrty caseRig alts exp
          -- pretty much unreadable!
          casefnty <- normaliseSizeLimit defs 10 Env.empty casefnty
          (casefnty, taking) <- takenAs splitOn casefnty
-         erasedargs <- findErased casefnty
 
          logEnv "elab.case" 10 "Case env" env
          logTermNF "elab.case" 2 ("Case function type: " ++ show casen) Env.empty casefnty
@@ -399,7 +395,7 @@ caseBlock {vars} rigc elabinfo fc nest env opts scr scrtm scrty caseRig alts exp
          -- actually bound! This is rather hacky, but a lot less fiddly than
          -- the alternative of fixing up the environment
          when (not (isNil fullImps)) $ findImpsIn fc Env.empty [] casefnty
-         cidx <- addDef casen ({ eraseArgs := erasedargs, belongsTo := BlockOf owner }
+         cidx <- addDef casen ({ belongsTo := BlockOf owner }
                                 (newDef fc casen (if isErased rigc then erased else top)
                                       Scope.empty casefnty vis None))
 
@@ -417,8 +413,9 @@ caseBlock {vars} rigc elabinfo fc nest env opts scr scrtm scrty caseRig alts exp
          let applyEnv = applyToFull fc caseRef env
          let appTm : Term vars = applyCase taking applyEnv scrtm
 
-         let alts' = map (updateClause casen taking nest env) alts
-         log "elab.case" 2 $ "Nested: " ++ show (map getNestData (names nest))
+         let nested = map getNestData (names nest)
+         let alts' = map (updateClause casen taking nested env) alts
+         log "elab.case" 2 $ "Nested: " ++ show nested
          log "elab.case" 2 $ "Generated alts: " ++ show alts'
          logTermNF "elab.case" 2 "Case application" env appTm
 
@@ -560,26 +557,25 @@ caseBlock {vars} rigc elabinfo fc nest env opts scr scrtm scrty caseRig alts exp
 
     -- Get a name update for the LHS (so that if there's a nested data declaration
     -- the constructors are applied to the environment in the case block)
-    nestLHS : FC -> (Name, (Maybe Name, List (Var vars), a)) -> (Name, RawImp)
-    nestLHS fc (n, (mn, ns, t))
+    nestLHS : FC -> (Name, Maybe Name, List (Term vars)) -> (Name, RawImp)
+    nestLHS fc (n, mn, ns)
         = (n, apply (IVar fc (fromMaybe n mn))
                     (map (const (Implicit fc False)) ns))
 
-    applyNested : NestedNames vars -> RawImp -> RawImp
+    applyNested : List (Name, Maybe Name, List (Term vars)) -> RawImp -> RawImp
     applyNested nest lhs
         = let fc = getFC lhs in
-              substNames [] (map (nestLHS fc) (names nest)) lhs
+              substNames [] (map (nestLHS fc) nest) lhs
 
     updateClause : Name -> Taking vars ->
-                   NestedNames vars ->
+                   List (Name, Maybe Name, List (Term vars)) ->
                    Env Term vars -> ImpClause -> ImpClause
     updateClause casen taking nest env (PatClause loc' lhs rhs)
         = let (ns, args) = addEnv 0 env (usedIn lhs)
               args' = mkSplit taking lhs args
               lhs' = apply (IVar loc' casen) args' in
               PatClause loc' (applyNested nest lhs')
-                        (bindCaseLocals loc' (map getNestData (names nest))
-                                        ns rhs)
+                        (bindCaseLocals loc' nest ns rhs)
     -- With isn't allowed in a case block but include for completeness
     updateClause casen taking nest env (WithClause loc' lhs rig wval prf flags cs)
         = let (_, args) = addEnv 0 env (usedIn lhs)

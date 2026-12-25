@@ -44,14 +44,10 @@ getRewriteTerms loc defs ty err
     = throw err
 
 rewriteErr : Error -> Bool
-rewriteErr (NotRewriteRule {}) = True
-rewriteErr (RewriteNoChange {}) = True
-rewriteErr (InType _ _ err) = rewriteErr err
-rewriteErr (InCon _ err) = rewriteErr err
-rewriteErr (InLHS _ _ err) = rewriteErr err
-rewriteErr (InRHS _ _ err) = rewriteErr err
-rewriteErr (WhenUnifying _ _ _ _ _ err) = rewriteErr err
-rewriteErr _ = False
+rewriteErr err = case innermost err of
+  NotRewriteRule {} => True
+  RewriteNoChange {} => True
+  _ => False
 
 record Lemma vars where
   constructor MkLemma
@@ -140,7 +136,7 @@ checkRewriteDelayed {vars} rigc elabinfo nest env ifc rule tm delayed expected
          -- implicits for the rewriting lemma are in the right place. But,
          -- we still need the right type for the EState, so weaken it once
          -- for each of the let bindings above.
-         (rwtm, grwty) <-
+         (rwtm, _) <-
             inScope vfc (pbind :: env) $ \e' =>
               inScope {e=e'} vfc env' $ \e'' =>
                 let offset = mkSizeOf [rname, pname] in
@@ -150,9 +146,8 @@ checkRewriteDelayed {vars} rigc elabinfo nest env ifc rule tm delayed expected
                     , IVar vfc rname
                     , tm ])
                   (Just (gnf env' (weakenNs offset expTy)))
-         rwty <- getTerm grwty
-         let binding = Bind vfc pname pbind . Bind vfc rname rbind
-         pure (binding rwtm, gnf env (binding rwty))
+         -- The type it was checked at mentions neither binding.
+         pure (Bind vfc pname pbind (Bind vfc rname rbind rwtm), gnf env expTy)
 
 export
 checkRewrite : {vars : _} ->

@@ -105,12 +105,17 @@ Pretty IdrisSyntax Constant where
   pretty v = annotate (DCon Nothing) $ pretty0 $ show v
 
 
--- Public, as `Eq Constant` is.
--- Public, so that a proof reads off the evaluator's comparison of
--- constants: each type's own equality, a double's the runtime's. It is the
--- program's comparison, which a match on a constant makes; definitional
--- equality compares constants by `identicalConstants` instead, since by
--- `==` 0.0 is -0.0.
+-- Whether two constants are one constant: the one comparison a match,
+-- definitional equality, coverage and a stored term make of them. It is
+-- each type's own `==`, which is its value's identity, but for a double:
+-- two doubles are one when they are the same IEEE 754 binary64 bits, which
+-- is when they are equal by `==` and so are their reciprocals. Binary64 has
+-- one encoding for each number but zero, so two numbers `==` finds equal
+-- are one encoding, but for the two zeros, whose reciprocals, by IEEE 754
+-- the infinity of each zero's sign, it does not. A match that took -0.0 for
+-- 0.0 would prove them equal. A NaN, unequal to itself here, is no constant
+-- (`Core.Primitives.number`), and no number's reciprocal is one. Public, so
+-- that a proof reads off the comparison.
 public export
 Eq Constant where
   (I x) == (I y) = x == y
@@ -125,35 +130,10 @@ Eq Constant where
   (B64 x) == (B64 y) = x == y
   (Str x) == (Str y) = x == y
   (Ch x) == (Ch y) = x == y
-  (Db x) == (Db y) = x == y
+  (Db x) == (Db y) = x == y && 1.0 / x == 1.0 / y
   (PrT x) == (PrT y) = x == y
   WorldVal == WorldVal = True
   _ == _ = False
-
-||| Whether two doubles are one double, the same IEEE 754 binary64 bits:
-||| they are equal by `==`, and so are their reciprocals. Binary64 has one
-||| encoding for each number but zero, so two numbers `==` finds equal are
-||| one encoding, but for the two zeros, which `==` finds equal and whose
-||| reciprocals, by IEEE 754 the infinity of each zero's sign, it does not;
-||| no number's reciprocal is a NaN, so of every other pair the first test
-||| holds of, the second holds too. That is exact on every Double a term
-||| can hold, since a NaN, which `==` finds unequal to every double, itself
-||| included, is no constant: no literal is one, the evaluator's folds leave
-||| an operation whose result is a NaN applied, and it reads no String's
-||| number. Were one to appear, the comparison would refuse it as itself,
-||| never take two doubles that differ for one. It is pure, so the quick
-||| syntactic check (`eqTerm`) and conversion make the one comparison.
-sameDouble : Double -> Double -> Bool
-sameDouble x y = x == y && 1.0 / x == 1.0 / y
-
-||| Whether two constants are one constant, the comparison definitional
-||| equality makes of them: a double by `sameDouble`, by which 0.0 is not
-||| -0.0 though `==` finds them equal, every other constant by its type's
-||| `==`, which is its value's identity.
-export
-identicalConstants : Constant -> Constant -> Bool
-identicalConstants (Db x) (Db y) = sameDouble x y
-identicalConstants c c' = c == c'
 
 export
 Ord Constant where
@@ -169,7 +149,7 @@ Ord Constant where
     B64 x `compare` B64 y = compare x y
     Str x `compare` Str y = compare x y
     Ch x `compare` Ch y = compare x y
-    Db x `compare` Db y = compare x y
+    Db x `compare` Db y = if x == y then compare (1.0 / x) (1.0 / y) else compare x y
     PrT x `compare` PrT y = compare x y
     compare x y = compare (tag x) (tag y)
       where

@@ -6,11 +6,9 @@ module Idris.ModTree
 
 import Core.Binary
 import Core.Directory
-import Core.InitPrimitives
-import Core.UnifyState
 
 import Idris.ProcessIdr
-import Idris.REPL.Common
+import Idris.REPL.Opts
 import public Idris.Snapshot
 import Idris.Syntax
 
@@ -36,9 +34,6 @@ checkSource : {auto c : Ref Ctxt Defs} ->
               {auto o : Ref ROpts REPLOpts} ->
               Maybe GoalReporter -> ModuleIdent -> String -> SourceBuf -> Core CheckedSource
 checkSource reporter name file bytes = do
-  ust <- newRef UST initUState
-  delayed <- newRef DLY (the DelayedElabs [])
-  resetContext
   let snap = singleOverlaySnapshot name file bytes Nothing
       obs  = MkObservableNeeds reporter True True
   res <- checkSnapshot snap PublishSessionOnly obs noMemoryCache (Just name) [(name, Just file)]
@@ -64,9 +59,6 @@ buildMain : {auto c : Ref Ctxt Defs} ->
             {auto o : Ref ROpts REPLOpts} ->
             ModuleIdent -> String -> List (ModuleIdent, String) -> Core ()
 buildMain entry file others = do
-  u <- newRef UST initUState
-  dl <- newRef DLY (the DelayedElabs [])
-  resetContext
   let snap = emptySnapshot Nothing
       obs  = MkObservableNeeds Nothing False True
       allRoots = map (\(m, f) => (m, Just f)) ((entry, file) :: others)

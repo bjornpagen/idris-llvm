@@ -19,14 +19,16 @@ import Libraries.Data.NameMap
 
 %default covering
 
+-- The names the pattern-lets give a left-hand side's binders, by the binder
+-- each renames, the first written winning.
 findPLetRenames : {vars : _} ->
-                  Term vars -> List (Name, (RigCount, Name))
+                  Term vars -> NameMap (RigCount, Name)
 findPLetRenames (Bind fc n (PLet _ c (Local _ _ idx p) ty) sc)
     = case nameAt p of
-           x@(MN {}) => (x, (c, n)) :: findPLetRenames sc
+           x@(MN {}) => NameMap.insert x (c, n) (findPLetRenames sc)
            _ => findPLetRenames sc
 findPLetRenames (Bind fc n _ sc) = findPLetRenames sc
-findPLetRenames tm = []
+findPLetRenames tm = NameMap.empty
 
 -- What the binders of a left-hand side met so far made of its scope,
 -- innermost first: each binder kept, perhaps under a new name, or gone, its
@@ -79,14 +81,11 @@ pruned pr (TType fc u) = TType fc u
 -- each binder renamed or dropped cost the binders times the term: a case
 -- block's clauses bind every local in scope this way.
 doPLetRenames : {vars : _} ->
-                List (Name, (RigCount, Name)) ->
+                NameMap (RigCount, Name) ->
                 Term vars -> Term vars
-doPLetRenames ns tm = go Untouched NameMap.empty tm
+doPLetRenames renames tm
+    = if NameMap.null renames then tm else go Untouched NameMap.empty tm
   where
-    -- The renames by the binder each renames, the first written winning.
-    renames : NameMap (RigCount, Name)
-    renames = NameMap.fromList (reverse ns)
-
     go : {0 xs, ys : Scope} -> Pruned xs ys -> (dropped : NameMap ()) -> Term xs -> Term ys
     go pr dropped (Bind fc n b@(PLet {}) sc)
         = case NameMap.lookup n dropped of
@@ -95,7 +94,7 @@ doPLetRenames ns tm = go Untouched NameMap.empty tm
     go pr dropped (Bind fc n b sc)
         = case NameMap.lookup n renames of
                Just (c, n') =>
-                 Bind fc n' (setMultiplicity (map (pruned pr) b) (c `lub` multiplicity b))
+                 Bind fc n' (setMultiplicity (map (pruned pr) b) (c `max` multiplicity b))
                          (go (Kept pr) (NameMap.insert n' () dropped) sc)
                Nothing => Bind fc n (map (pruned pr) b) (go (keep pr) dropped sc)
     go pr dropped tm = pruned pr tm
@@ -182,7 +181,6 @@ elabTermSubMarked {vars} defining mode opts nest env env' sub tm ty
          let solvemode = case mode of
                               InLHS _ => inLHS
                               _ => inTerm
-         solveConstraints solvemode Normal
          logTerm "elab" 5 "Looking for delayed in " chktm
          delayed <- get DLY
          catch (retryDelayed solvemode
@@ -214,8 +212,7 @@ elabTermSubMarked {vars} defining mode opts nest env env' sub tm ty
               InTransform => fillHoles defs env chktm
               _ => normaliseArgHoles defs env chktm
          -- Solving a hole may expose a type-level literal.
-         chktm <- readLiteralAt mode chktm $
-              settleLiterals !getPrimitiveNames env chktm
+         chktm <- readLiteralAt mode chktm (settleLiterals env chktm)
 
          -- Linearity and hole checking. On the LHS, all holes need to have been
          -- solved. A case block may leave holes; a guess would match anything.
@@ -320,14 +317,9 @@ checkTermSub defining mode opts nest env env' sub tm ty
            -- asks by its error for the type to be elaborated again with
            -- them bound: the first elaboration is a trial, taken back where
            -- it asks.
-           InType =>
-             case !(speculate [dl] (elab tm)) of
-                  Gave res end =>
-                    do adopt [dl] end
-                       pure res
-                  Threw (TryWithImplicits loc benv ns) =>
-                    elab !(bindImps loc benv ns tm)
-                  Threw err => throw err
+           InType => recover [dl] (elab tm) $ \case
+             TryWithImplicits loc _ ns => elab (bindImps loc ns tm)
+             err => throw err
            -- Only a type binds implicits (`IBindHere`); a right-hand side
            -- binds none, so nothing in it asks.
            _ => elab tm
@@ -335,18 +327,13 @@ checkTermSub defining mode opts nest env env' sub tm ty
     elab : RawImp -> Core (Term vars)
     elab t = fst <$> elabTermSub defining mode opts nest env env' sub t (Just ty)
 
-    bindImps' : FC -> Env Term vs -> List (Name, Term vs) -> RawImp ->
-                Core RawImp
-    bindImps' loc env [] ty = pure ty
-    bindImps' loc env ((n, ty) :: ntys) sc
-        = pure $ IPi loc erased Implicit (Just n)
-                     (Implicit loc True) !(bindImps' loc env ntys sc)
+    withPis : FC -> List (Name, Term vs) -> RawImp -> RawImp
+    withPis loc ns ty
+        = foldr (\n => IPi loc erased Implicit (Just (fst n)) (Implicit loc True)) ty ns
 
-    bindImps : FC -> Env Term vs -> List (Name, Term vs) -> RawImp ->
-               Core RawImp
-    bindImps loc env ns (IBindHere fc m ty)
-        = pure $ IBindHere fc m !(bindImps' loc env ns ty)
-    bindImps loc env ns ty = bindImps' loc env ns ty
+    bindImps : FC -> List (Name, Term vs) -> RawImp -> RawImp
+    bindImps loc ns (IBindHere fc m ty) = IBindHere fc m (withPis loc ns ty)
+    bindImps loc ns ty = withPis loc ns ty
 
 export
 checkTerm : {vars : _} ->

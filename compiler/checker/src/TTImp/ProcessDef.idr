@@ -187,11 +187,11 @@ combineLinear loc ((n, count) :: cs)
 
     -- Those combine rules are obtuse enough that they are worth investigating
     combine : RigCount -> RigCount -> Core RigCount
-    combine l r = if l |+| r == top && not (isErased $ l `glb` r) && (l `glb` r) /= top
+    combine l r = if l |+| r == top && not (isErased $ l `min` r) && (l `min` r) /= top
                      then throw (LinearUsed loc 2 n)
                      -- if everything is fine, return the linearity that has the
                      -- highest bound
-                     else pure (l `lub` r)
+                     else pure (l `max` r)
 
     combineAll : RigCount -> List RigCount -> Core RigCount
     combineAll c [] = pure c
@@ -450,12 +450,11 @@ checkClauseLHS mult n opts nest env fc lhs_in
 applyEnv : {vars : _} ->
            {auto c : Ref Ctxt Defs} ->
            Env Term vars -> Name ->
-           Core (Name, (Maybe Name, List (Var vars), FC -> NameType -> Term vars))
+           Core (Name, (Maybe Name, NestedApp vars))
 applyEnv env withname
     = do n' <- resolveName withname
-         pure (withname, (Just withname, reverse (allVarsNoLet env),
-                  \fc, nt => applyTo fc
-                         (Ref fc nt (Resolved n')) env))
+         pure (withname, (Just withname, nestedIn $ \fc, nt =>
+                  applyTo fc (Ref fc nt (Resolved n')) env))
 
 -- Check a pattern clause, returning the component of the 'Case' expression it
 -- represents, or Nothing if it's an impossible clause

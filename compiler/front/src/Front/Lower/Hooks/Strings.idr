@@ -11,7 +11,6 @@ import Core.Name.Ident
 import Core.TT.Binder
 import Core.TT.Primitive
 import Core.TT.Term
-import Core.TT.Term.Subst
 import Data.List
 import Data.Maybe
 import Data.Vect
@@ -26,7 +25,6 @@ import Front.Prims.Hooks
 import Front.Prims.Types
 import Libraries.Data.IntMap
 import Libraries.Data.StringMap
-import Libraries.Data.NatSet
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
@@ -501,32 +499,23 @@ emitUntrustedFinCheck : FC -> UOpId -> ClosedTerm -> Ty -> FnBuilder -> LowerM (
 emitUntrustedFinCheck fc valUid retT TBig b0 = do
   Just bnd <- extractFinBound retT | Nothing => ok (valUid, b0)
   bindL (ensureFinBoundFn fc bnd) $ \info => pure (map (\(_, b1) => (valUid, b1)) (emitCall (fcToLoc fc) info [valUid] b0))
-emitUntrustedFinCheck fc valUid retT (TSum sid) b0 = case unwindApp !(normaliseHead retT) of
-  (Ref _ (TyCon _) _, tArgs) => bindL (lookupSumInfo sid) $ \case
+emitUntrustedFinCheck fc valUid retT (TSum sid) b0 = case fst (unwindApp !(normaliseHead retT)) of
+  Ref _ (TyCon _) _ => bindL (lookupSumInfo sid) $ \case
     Just sinfo => case sinfo.ctors of
-      [c0] => do
-        defs <- get Ctxt; Just cdef <- lookupCtxtExact c0.ctorName defs.gamma | Nothing => ok (valUid, b0)
-        cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
-        let bMap = fromMaybe empty (binderParamMap (foldl (flip NatSet.insert) NatSet.empty [0 .. length tArgs]) tArgs cTy)
-        map (\b => (valUid, b)) <$> checkCtorFields c0 bMap 0 0 cTy b0
+      [c0] => map (\b => (valUid, b)) <$> (sumCtorFieldTerms fc retT c0.ctorName >>= checkFields c0 0 b0)
       _ => ok (valUid, b0)
     Nothing => ok (valUid, b0)
   _ => ok (valUid, b0)
   where
-    checkCtorFields : CtorInfo -> IntMap ClosedTerm -> Nat -> Nat -> ClosedTerm -> FnBuilder -> Core (Either FrontErr FnBuilder)
-    checkCtorFields ci bMap pos rtIdx rawTy b = case !(normaliseTypeTerm rawTy) of
-      Bind _ _ (Pi _ rig _ dom) cod =>
-        let sub = fromMaybe (Erased fc Placeholder) (lookup (cast pos) bMap) in
-        if isErased rig then checkCtorFields ci bMap (S pos) rtIdx (subst sub cod) b
-        else case !(extractFinBound dom) of
-          Just bnd =>
-            bindL (pure (emitField (fcToLoc fc) ci rtIdx valUid b)) $ \(fUid, b1) =>
-            bindL (pure (operandTy (fcToLoc fc) b1 fUid)) $ \fTy =>
-            if fTy == TBig
-              then bindL (ensureFinBoundFn fc bnd) $ \info =>
-                   bindL (pure (emitCall (fcToLoc fc) info [fUid] b1)) $ \(_, b2) =>
-                     checkCtorFields ci bMap (S pos) (S rtIdx) (subst sub cod) b2
-              else checkCtorFields ci bMap (S pos) (S rtIdx) (subst sub cod) b1
-          Nothing => checkCtorFields ci bMap (S pos) (S rtIdx) (subst sub cod) b
-      _ => ok b
+    checkFields : CtorInfo -> Nat -> FnBuilder -> List ClosedTerm -> Core (Either FrontErr FnBuilder)
+    checkFields _ _ b [] = ok b
+    checkFields ci i b (dom :: doms) = case !(extractFinBound dom) of
+      Just bnd =>
+        bindL (pure (emitField (fcToLoc fc) ci i valUid b)) $ \(fUid, b1) =>
+        bindL (pure (operandTy (fcToLoc fc) b1 fUid)) $ \fTy =>
+        if fTy == TBig
+          then bindL (ensureFinBoundFn fc bnd) $ \info =>
+               bindL (pure (emitCall (fcToLoc fc) info [fUid] b1)) $ \(_, b2) => checkFields ci (S i) b2 doms
+          else checkFields ci (S i) b1 doms
+      Nothing => checkFields ci (S i) b doms
 emitUntrustedFinCheck _ valUid _ _ b0 = ok (valUid, b0)

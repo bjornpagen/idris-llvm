@@ -70,8 +70,7 @@ finite x = if negate infinity < x && x < infinity then Just x else Nothing
 -- and the operation stays applied: the program's run reaches its target's
 -- NaN. No constant is then a NaN (no literal is one, and a cast from an
 -- integer gives a number or an infinity), which is what makes
--- `sameDouble`, by which definitional equality compares two doubles,
--- compare their bits. A NaN is the one Double that IEEE's `==` finds
+-- the `==` of two constants compare two doubles' bits. A NaN is the one Double that IEEE's `==` finds
 -- unequal to itself.
 number : Double -> Maybe Constant
 number x = if x == x then Just (Db x) else Nothing
@@ -343,16 +342,16 @@ mul _ _ = Nothing
 -- Through the prelude's division and remainder (`Core.Primitives.Host`),
 -- which stay unapplied at a zero divisor.
 div : Constant -> Constant -> Maybe Constant
-div (BI x) (BI y) = BI <$> divInteger x y
-div (I x) (I y) = I <$> divInt x y
-div (I8 x) (I8 y) = I8 <$> divInt8 x y
-div (I16 x) (I16 y) = I16 <$> divInt16 x y
-div (I32 x) (I32 y) = I32 <$> divInt32 x y
-div (I64 x) (I64 y) = I64 <$> divInt64 x y
-div (B8 x) (B8 y) = B8 <$> divBits8 x y
-div (B16 x) (B16 y) = B16 <$> divBits16 x y
-div (B32 x) (B32 y) = B32 <$> divBits32 x y
-div (B64 x) (B64 y) = B64 <$> divBits64 x y
+div (BI x) (BI y) = BI <$> quotient x y
+div (I x) (I y) = I <$> quotient x y
+div (I8 x) (I8 y) = I8 <$> quotient x y
+div (I16 x) (I16 y) = I16 <$> quotient x y
+div (I32 x) (I32 y) = I32 <$> quotient x y
+div (I64 x) (I64 y) = I64 <$> quotient x y
+div (B8 x) (B8 y) = B8 <$> quotient x y
+div (B16 x) (B16 y) = B16 <$> quotient x y
+div (B32 x) (B32 y) = B32 <$> quotient x y
+div (B64 x) (B64 y) = B64 <$> quotient x y
 -- A double's division never fails, but its primitive is registered partial
 -- with the integers' divisions, so it is reached through `/`, which is that
 -- primitive for `Double`.
@@ -360,16 +359,16 @@ div (Db x) (Db y) = number (x / y)
 div _ _ = Nothing
 
 mod : Constant -> Constant -> Maybe Constant
-mod (BI x) (BI y) = BI <$> modInteger x y
-mod (I x) (I y) = I <$> modInt x y
-mod (I8 x) (I8 y) = I8 <$> modInt8 x y
-mod (I16 x) (I16 y) = I16 <$> modInt16 x y
-mod (I32 x) (I32 y) = I32 <$> modInt32 x y
-mod (I64 x) (I64 y) = I64 <$> modInt64 x y
-mod (B8 x) (B8 y) = B8 <$> modBits8 x y
-mod (B16 x) (B16 y) = B16 <$> modBits16 x y
-mod (B32 x) (B32 y) = B32 <$> modBits32 x y
-mod (B64 x) (B64 y) = B64 <$> modBits64 x y
+mod (BI x) (BI y) = BI <$> remainder x y
+mod (I x) (I y) = I <$> remainder x y
+mod (I8 x) (I8 y) = I8 <$> remainder x y
+mod (I16 x) (I16 y) = I16 <$> remainder x y
+mod (I32 x) (I32 y) = I32 <$> remainder x y
+mod (I64 x) (I64 y) = I64 <$> remainder x y
+mod (B8 x) (B8 y) = B8 <$> remainder x y
+mod (B16 x) (B16 y) = B16 <$> remainder x y
+mod (B32 x) (B32 y) = B32 <$> remainder x y
+mod (B64 x) (B64 y) = B64 <$> remainder x y
 mod _ _ = Nothing
 
 -- A fixed-width integer's shift means the runtime's total shift, written

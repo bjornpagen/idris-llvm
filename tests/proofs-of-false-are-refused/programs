@@ -189,3 +189,16 @@ data InB : Nat -> List a -> Type where { InFirst : InB Z (x :: xs); InLater : In
 at : (n : Nat) -> (xs : List a) -> (0 ok : InB n xs) -> a
 at Z (x :: xs) InFirst = x
 at (S k) (x :: xs) (InLater p) = at k xs p
+-- refused equation-hides-a-negative: matching the equation makes b the type itself
+data Same : Type -> Type -> Type where Is : Same x x
+data F : Type -> Type where MkF : Same a b -> (b -> Void) -> F a
+data Bad : Type where MkBad : F Bad -> Bad
+no : Bad -> Void
+no b@(MkBad (MkF Is g)) = g b
+boom : Void
+boom = no (MkBad (MkF Is no))
+-- accepted indexed-over-itself: a list of the type says its type and no more
+data Every : {0 a : Type} -> (0 xs : List a) -> Type where
+  None : Every {a} []
+  More : (0 x : a) -> Every xs -> Every (x :: xs)
+data Tree : Type where Node : (xs : List Tree) -> Every xs -> Tree

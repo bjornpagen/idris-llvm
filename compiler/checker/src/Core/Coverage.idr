@@ -721,32 +721,27 @@ getNonCoveringRefs fc n
    = do defs <- get Ctxt
         Just d <- lookupCtxtExact n (gamma defs)
            | Nothing => throw (UndefinedName fc n)
-        let ds = mapMaybe noAssert (toList (refersTo d))
-        let cases = filter isCase !(traverse toFullNames ds)
-
+        refs <- Core.Core.mapMaybeM (referred defs) (toList (refersTo d))
         -- Case blocks aren't recursive, so we're safe!
-        cbad <- traverse (getNonCoveringRefs fc) cases
-        topbad <- filterM (notCovering defs (BlockedHint `elem` flags d)) ds
-        pure (topbad ++ concat cbad)
+        cbad <- traverse (getNonCoveringRefs fc . fst) (filter (isCase . fullname . snd) refs)
+        pure (map fst (filter (notCovering (BlockedHint `elem` flags d) . snd) refs) ++ concat cbad)
   where
     isCase : Name -> Bool
     isCase (NS _ n) = isCase n
     isCase (CaseBlock {}) = True
     isCase _ = False
 
-    noAssert : (Name, Bool) -> Maybe Name
-    noAssert (n, True) = Nothing
-    noAssert (n, False) = Just n
+    referred : Defs -> (Name, Bool) -> Core (Maybe (Name, GlobalDef))
+    referred defs (n, True) = pure Nothing -- under an `assert_total`
+    referred defs (n, False) = map (n,) <$> lookupCtxtExact n (gamma defs)
 
     -- An implementation being made (its hint is blocked) names its methods
     -- before their bodies: what it misses through them is not recorded.
-    notCovering : Defs -> (making : Bool) -> Name -> Core Bool
-    notCovering defs making n
-        = case !(lookupCtxtExact n (gamma defs)) of
-               Just def => case isCovering (if making then totality def else asPromised def) of
-                                IsCovering => pure False
-                                _ => pure True
-               _ => pure False
+    notCovering : (making : Bool) -> GlobalDef -> Bool
+    notCovering making def
+        = case isCovering (if making then totality def else asPromised def) of
+               IsCovering => False
+               _ => True
 
 -- Does the second term match against the first?
 -- 'Erased' matches against anything, we assume that's a Rig0 argument that

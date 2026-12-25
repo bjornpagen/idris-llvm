@@ -5,7 +5,6 @@ module Idris.Pretty
 import Data.String
 
 import public Idris.Pretty.Annotations
-import public Idris.Pretty.Render
 
 import public Libraries.Text.PrettyPrint.Prettyprinter
 import public Libraries.Text.PrettyPrint.Prettyprinter.Util
@@ -94,13 +93,13 @@ mutual
   prettyPDo (DoBind _ _ n rig Nothing tm) =
       prettyRig rig <+> pretty0 n <++> keyword "<-" <++> pretty tm
   prettyPDo (DoBindPat _ l (Just ty) tm alts) =
-      pretty l <++> colon <++> keyword "<-" <++> pretty tm <+> hang 4 (fillSep $ prettyAlt <$> alts)
+      pretty l <++> colon <++> keyword "<-" <++> pretty tm <+> hang 4 (hsep $ prettyAlt <$> alts)
   prettyPDo (DoBindPat _ l Nothing tm alts) =
-      pretty l <++> keyword "<-" <++> pretty tm <+> hang 4 (fillSep $ prettyAlt <$> alts)
+      pretty l <++> keyword "<-" <++> pretty tm <+> hang 4 (hsep $ prettyAlt <$> alts)
   prettyPDo (DoLet _ _ l rig _ tm) =
       let_ <++> prettyRig rig <+> pretty0 l <++> equals <++> pretty tm
   prettyPDo (DoLetPat _ l _ tm alts) =
-      let_ <++> pretty l <++> equals <++> pretty tm <+> hang 4 (fillSep $ prettyAlt <$> alts)
+      let_ <++> pretty l <++> equals <++> pretty tm <+> hang 4 (hsep $ prettyAlt <$> alts)
   prettyPDo (DoLetLocal _ ds) =
       let_ <++> braces (angles (angles "definitions"))
   prettyPDo (DoRewrite _ rule) = rewrite_ <+> pretty rule
@@ -128,7 +127,7 @@ mutual
   prettyOp : KindedName -> Doc IdrisSyntax
   prettyOp op@(MkKindedName _ _ nm) = if isOpName nm
       then annotateM (kindAnn op) $ pretty0 nm
-      else Chara '`' <+> annotateM (kindAnn op) (pretty0 nm) <+> Chara '`'
+      else "`" <+> annotateM (kindAnn op) (pretty0 nm) <+> "`"
 
   Pretty IdrisSyntax (BasicMultiBinder' KindedName) where
     pretty (MkBasicMultiBinder rig names type)
@@ -158,51 +157,51 @@ mutual
         branchVal
           (pretty arg <++> arrow <++> pretty ret)
           (parens (prettyRig rig <+> "_" <++> colon <++> pretty arg)
-                  <++> arrow <+> softline <+> pretty ret)
+                  <++> arrow <+> space <+> pretty ret)
           rig
     prettyPrec d (PPi _ rig Explicit (Just n) arg ret) =
       parenthesise (d > startPrec) $ group $
         parens (prettyRig rig <+> prettyBinder n
              <++> colon <++> pretty arg)
-             <++> arrow <+> softline <+> pretty ret
+             <++> arrow <+> space <+> pretty ret
     prettyPrec d (PPi _ rig Implicit Nothing arg ret) =
       parenthesise (d > startPrec) $ group $
         braces (prettyRig rig <+> pretty0 Underscore
              <++> colon <++> pretty arg)
-             <++> arrow <+> softline <+> pretty ret
+             <++> arrow <+> space <+> pretty ret
     prettyPrec d (PPi _ rig Implicit (Just n) arg ret) =
       parenthesise (d > startPrec) $ group $
         braces (prettyRig rig <+> prettyBinder n
              <++> colon <++> pretty arg)
-             <++> arrow <+> softline <+> pretty ret
+             <++> arrow <+> space <+> pretty ret
     prettyPrec d (PPi _ rig AutoImplicit Nothing arg ret) =
       parenthesise (d > startPrec) $ group $
         branchVal
-          (pretty arg <++> fatArrow <+> softline <+> pretty ret)
+          (pretty arg <++> fatArrow <+> space <+> pretty ret)
           (braces (auto_ <++> prettyRig rig <+> "_"
                 <++> colon <++> pretty arg)
-                <++> arrow <+> softline <+> pretty ret)
+                <++> arrow <+> space <+> pretty ret)
           rig
     prettyPrec d (PPi _ rig AutoImplicit (Just n) arg ret) =
       parenthesise (d > startPrec) $ group $
         braces (auto_ <++> prettyRig rig <+> prettyBinder n
              <++> colon <++> pretty arg)
-             <++> arrow <+> softline <+> pretty ret
+             <++> arrow <+> space <+> pretty ret
     prettyPrec d (PPi _ rig (DefImplicit t) Nothing arg ret) =
       parenthesise (d > startPrec) $ group $
         braces (default_ <++> prettyPrec appPrec t <++> prettyRig rig <+> "_"
              <++> colon <++> pretty arg)
-             <++> arrow <+> softline <+> pretty ret
+             <++> arrow <+> space <+> pretty ret
     prettyPrec d (PPi _ rig (DefImplicit t) (Just n) arg ret) =
       parenthesise (d > startPrec) $ group $
         braces (default_ <++> prettyPrec appPrec t
              <++> prettyRig rig <+> prettyBinder n
              <++> colon <++> pretty arg)
-             <++> arrow <+> softline <+> pretty ret
+             <++> arrow <+> space <+> pretty ret
     prettyPrec d (PLam _ rig _ n ty sc) =
       let (ns, sc) = getLamNames [(rig, n, ty)] sc in
           parenthesise (d > startPrec) $ group $
-            backslash <+> prettyBindings ns <++> fatArrow <+> softline <+> pretty sc
+            backslash <+> prettyBindings ns <++> fatArrow <+> space <+> pretty sc
       where
       getLamNames : List (RigCount, IPTerm, IPTerm) ->
                     IPTerm ->
@@ -258,7 +257,7 @@ mutual
                       prettyRig rig <+> pretty n <++> colon <++> pretty ty
                       <++> equals <+> line <+> pretty val)
         <+> case alts of
-             { [] => in_ <+> softline
+             { [] => in_ <+> space
              ; _ => hardline <+> indent 4 (vsep (prettyAlt <$> alts)) <+> hardline <+> in_
              }
         <+> group (align $ hang 2 $ pretty sc)
@@ -279,7 +278,7 @@ mutual
 
       in parenthesise (d >= appPrec) $ group $ case f of
         (PRef _ n) =>
-          if isJust (isRF $ rawName n)
+          if isField (rawName n)
           then prettyPrec leftAppPrec a <++> prettyPrec appPrec f
           else catchall
         _ => catchall
@@ -391,3 +390,4 @@ mutual
     prettyPrec d (PWithUnambigNames fc ns rhs) =
       parenthesise (d > startPrec) $ group $
         with_ <++> cast (prettyList $ map snd ns) <+> line <+> pretty rhs
+    prettyPrec d (PRelocated _ tm) = prettyPrec d tm

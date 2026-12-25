@@ -47,7 +47,7 @@ import public Libraries.Utils.Binary
 ||| blob (`writeTTCFile`), which upstream's do not.
 export
 ttcVersion : Int
-ttcVersion = 1_2026_12_25_01
+ttcVersion = 1_2026_12_25_02
 
 record TTCFile ctx extra where
   constructor MkTTCFile

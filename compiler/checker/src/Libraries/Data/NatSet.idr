@@ -190,28 +190,7 @@ elem n (Wide len _ v) =
            Nothing => False
            Just i  => prim__and_Bits64 (index1 v i) (bitAt b) /= 0
 
-export
-drop : NatSet -> List a -> List a
-drop (Small w) xs = goSmall w xs
-  where
-    goSmall : Bits64 -> List a -> List a
-    goSmall 0 xs = xs
-    goSmall _ [] = []
-    goSmall bits (x :: xs) =
-      if prim__and_Bits64 bits 1 /= 0
-        then goSmall (prim__shr_Bits64 bits 1) xs
-        else x :: goSmall (prim__shr_Bits64 bits 1) xs
-drop ds xs = go 0 xs
-  where
-    go : Nat -> List a -> List a
-    go _ [] = []
-    go i (x :: xs)
-        = if NatSet.elem i ds
-             then go (S i) xs
-             else x :: go (S i) xs
-
--- The elements at the set's positions, read directly: the complement a
--- `drop` would need is no finite set.
+-- The elements at the set's positions.
 export
 take : NatSet -> List a -> List a
 take (Small w) xs = goSmall w xs
@@ -289,34 +268,6 @@ insert n ns@(Wide len ge2 v) =
                     let arr1 = copyWords v 0 arr 0 len reflexive lenLeNew
                         arr2 = LArray.write1 arr1 (natToFinLT qNat {prf = reflexive}) m
                     in LArray.freeze arr2
-
-export
-delete : Nat -> NatSet -> NatSet
-delete n ns@(Small w) =
-  let k : Int = cast n in
-  if prim__shr_Int k 6 == 0
-    then let w' = prim__and_Bits64 w (prim__xor_Bits64 (bitAt (cast (prim__and_Int k 63))) 0xFFFFFFFFFFFFFFFF) in
-         if w == w' then ns else Small w'
-    else ns
-delete n ns@(Wide len ge2 v) =
-  let k : Int = cast n
-      q : Int = prim__shr_Int k 6
-      m : Bits64 = bitAt (cast (prim__and_Int k 63)) in
-  if q < 0
-    then ns
-    else let qNat : Nat = cast q in
-         case choose (qNat < len) of
-           Right _ => ns
-           Left below =>
-             let i  = natToFinLt qNat @{below}
-                 w  = index1 v i
-                 w' = prim__and_Bits64 w (prim__xor_Bits64 m 0xFFFFFFFFFFFFFFFF)
-             in if w == w'
-                  then ns
-                  else let v' = updateWord len v i w' in
-                       if S qNat == len && w' == 0
-                         then normalize len v'
-                         else Wide len ge2 v'
 
 -- Read only the set bits of a 64-bit word starting at `base`, prepending them
 -- in ascending order onto `acc` in O(popcount) tail-recursive steps.
@@ -421,16 +372,6 @@ union (Wide l1 g1 v1) (Wide l2 g2 v2) =
       unionWideLe l1 l2 (lteSuccLeft (ltOpReflectsLT l1 l2 below)) g2 v1 v2
     Right notBelow =>
       unionWideLe l2 l1 (notLtToLte l1 l2 notBelow) g1 v2 v1
-
-export
-intersectAll : List NatSet -> NatSet
-intersectAll [] = Small 0
-intersectAll (x :: xs) = go x xs
-  where
-    go : NatSet -> List NatSet -> NatSet
-    go (Small 0) _ = Small 0
-    go acc [] = acc
-    go acc (y :: ys) = go (intersection acc y) ys
 
 export
 allLessThan : Nat -> NatSet

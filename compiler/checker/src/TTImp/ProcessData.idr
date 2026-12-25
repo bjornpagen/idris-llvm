@@ -96,9 +96,8 @@ checkCon {vars} opts nest env vis tn_in tn ty_raw
          log "declare.data.constructor" 5 $ "Checking constructor type " ++ show cn ++ " : " ++ show ty_raw
          log "declare.data.constructor" 10 $ "Updated " ++ show (tn_in, tn)
 
-         defs <- get Ctxt
          -- Check 'cn' is undefined
-         Nothing <- lookupCtxtExact cn (gamma defs)
+         Nothing <- lookupCtxtExact cn (gamma !(get Ctxt))
              | Just gdef => throw (AlreadyDefined fc cn)
          u <- uniVar fc
          ty <-
@@ -108,7 +107,7 @@ checkCon {vars} opts nest env vis tn_in tn ty_raw
                               (gType fc u)
 
          -- Check 'ty' returns something in the right family
-         checkFamily fc cn tn env !(nf defs env ty)
+         checkFamily fc cn tn env !(nf !(get Ctxt) env ty)
          let fullty = abstractEnvType fc env ty
          logTermNF "declare.data.constructor" 5 ("Constructor " ++ show cn) Env.empty fullty
 
@@ -116,7 +115,7 @@ checkCon {vars} opts nest env vis tn_in tn ty_raw
          addToSave cn
          log "declare.data.constructor" 10 $ "Saving from " ++ show cn ++ ": " ++ show (keys (getMetas ty))
 
-         pure (MkWithFCNameArity fc (NoFC cn) !(getArity defs Env.empty fullty) fullty)
+         pure (MkWithFCNameArity fc (NoFC cn) !(getArity !(get Ctxt) Env.empty fullty) fullty)
 
 -- Get the indices of the constructor type (with non-constructor parts erased)
 getIndexPats : {auto c : Ref Ctxt Defs} ->
@@ -309,9 +308,8 @@ processDataLater {vars} eopts nest env fc def_vis mbtot dfc n_in ty_raw
     = do n <- inCurrentNS n_in
          ty_raw <- bindTypeNames fc [] (toList vars) ty_raw
 
-         defs <- get Ctxt
          -- Check 'n' is undefined
-         Nothing <- lookupCtxtExact n (gamma defs)
+         Nothing <- lookupCtxtExact n (gamma !(get Ctxt))
              | Just gdef => throw (AlreadyDefined fc n)
 
          u <- uniVar fc
@@ -323,8 +321,8 @@ processDataLater {vars} eopts nest env fc def_vis mbtot dfc n_in ty_raw
          let fullty = abstractEnvType dfc env ty
          logTermNF "declare.data" 5 ("data " ++ show n) Env.empty fullty
 
-         checkIsType fc n env !(nf defs env ty)
-         arity <- getArity defs Env.empty fullty
+         checkIsType fc n env !(nf !(get Ctxt) env ty)
+         arity <- getArity !(get Ctxt) Env.empty fullty
 
          -- Add the type constructor as a placeholder
          tidx <- addDef n (newDef fc n top vars fullty def_vis
@@ -360,7 +358,6 @@ processDataDef {vars} eopts nest env fc def_vis mbtot dfc n_in mty_raw opts cons
     = do n <- inCurrentNS n_in
 
          log "declare.data" 1 $ "Processing " ++ show n
-         defs <- get Ctxt
 
          mmetasfullty <- flip traverseOpt mty_raw $ \ ty_raw => do
            ty_raw <- bindTypeNames fc [] (toList vars) ty_raw
@@ -371,7 +368,7 @@ processDataDef {vars} eopts nest env fc def_vis mbtot dfc n_in mty_raw opts cons
                       elabTerm !(resolveName n) InType eopts nest env
                                 (IBindHere fc (PI erased) ty_raw)
                                 (Just (gType dfc u))
-           checkIsType fc n env !(nf defs env ty)
+           checkIsType fc n env !(nf !(get Ctxt) env ty)
 
            pure (keys (getMetas ty), abstractEnvType dfc env ty)
 
@@ -383,7 +380,7 @@ processDataDef {vars} eopts nest env fc def_vis mbtot dfc n_in mty_raw opts cons
          -- or we don't define them.
          -- When looking up, note the data types which were undefined at the
          -- point of declaration.
-         ndefm <- lookupCtxtExact n (gamma defs)
+         ndefm <- lookupCtxtExact n (gamma !(get Ctxt))
          (mw, vis, tot, fullty) <- the (Core (List Name, Visibility, Maybe TotalReq, ClosedTerm)) $ case ndefm of
                   Nothing => case mfullty of
                     Nothing => throw (GenericMsg fc "Missing telescope for data definition \{show n_in}")
@@ -420,12 +417,12 @@ processDataDef {vars} eopts nest env fc def_vis mbtot dfc n_in mty_raw opts cons
                                  if ok then pure (mw, vis, tot, fullty)
                                        else do logTermNF "declare.data" 1 "Previous" Env.empty nty
                                                logTermNF "declare.data" 1 "Now" Env.empty fullty
-                                               throw (CantConvert fc (gamma defs) Env.empty nty fullty)
+                                               throw (CantConvert fc (gamma !(get Ctxt)) Env.empty nty fullty)
                       _ => throw (AlreadyDefined fc n)
 
          logTermNF "declare.data" 5 ("data " ++ show n) Env.empty fullty
 
-         arity <- getArity defs Env.empty fullty
+         arity <- getArity !(get Ctxt) Env.empty fullty
 
          -- Add the type constructor as a placeholder while checking
          -- data constructors

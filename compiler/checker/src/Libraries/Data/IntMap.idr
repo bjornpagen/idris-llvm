@@ -164,10 +164,6 @@ nodeValues : Node v -> List v -> List v
 nodeValues (Leaf _ v) acc = v :: acc
 nodeValues (Branch _ _ l r) acc = nodeValues l (nodeValues r acc)
 
-nodeFoldl : (acc -> Key -> v -> acc) -> acc -> Node v -> acc
-nodeFoldl f z (Leaf k v) = f z k v
-nodeFoldl f z (Branch _ _ l r) = nodeFoldl f (nodeFoldl f z l) r
-
 nodeMap : (a -> b) -> Node a -> Node b
 nodeMap f (Leaf k v) = Leaf k (f v)
 nodeMap f (Branch p b l r) = Branch p b (nodeMap f l) (nodeMap f r)
@@ -332,14 +328,6 @@ values Empty = []
 values (Neg n) = nodeValues n []
 values (NonNeg p) = nodeValues p []
 values (Both n p) = nodeValues n (nodeValues p [])
-
-||| Left fold over all entries in ascending key order.
-export
-foldlWithKey : (acc -> Int -> v -> acc) -> acc -> IntMap v -> acc
-foldlWithKey _ z Empty = z
-foldlWithKey f z (Neg n) = nodeFoldl f z n
-foldlWithKey f z (NonNeg p) = nodeFoldl f z p
-foldlWithKey f z (Both n p) = nodeFoldl f (nodeFoldl f z n) p
 
 export
 implementation Functor IntMap where

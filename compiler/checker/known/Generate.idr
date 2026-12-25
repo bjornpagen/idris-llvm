@@ -250,10 +250,9 @@ classOfText t = case strUncons t of
 classNames : List String
 classNames = map fst identClasses ++ ["Other"]
 
--- The classes of identifiers (`identClasses`): the type, its equality and
--- decision, the characters of operators, the class a first character
--- gives, printed from the same table `classOfText` reads, and each known
--- identifier's.
+-- The classes of identifiers (`identClasses`): the type, its equality, the
+-- characters of operators, the class a first character gives, printed from
+-- the same table `classOfText` reads, and each known identifier's.
 classes : List Entry -> List String
 classes es
     = [ "", "||| The class the first character of an identifier's text gives it."
@@ -262,9 +261,7 @@ classes es
       [ "", "public export", "Eq IdentClass where" ] ++
       map (\c => "  " ++ c ++ " == " ++ c ++ " = True") classNames ++
       [ "  _ == _ = False"
-      , "", "public export", "DecEq IdentClass where" ] ++
-      concatMap (\a => map (decided a) classNames) classNames ++
-      [ "", "||| Whether a character is one an operator is spelled of."
+      , "", "||| Whether a character is one an operator is spelled of."
       , "public export"
       , "isOpChar : Char -> Bool"
       , "isOpChar c = let o = ord c in o >= 0 && o < 256 && isOpByte (cast o)"
@@ -280,10 +277,6 @@ classes es
     alternative : (Nat, String) -> String
     alternative (Z, c) = "  = " ++ c
     alternative (S _, c) = "  | " ++ c
-
-    decided : String -> String -> String
-    decided a b = "  decEq " ++ a ++ " " ++ b ++ " = " ++
-                  (if a == b then "Yes Refl" else "No (\\case Refl impossible)")
 
     condition : Initial -> String
     condition OperatorCharacter = "isOpChar c"
@@ -311,7 +304,6 @@ knownModule es
         , "module Core.Name.Known"
         , ""
         , "import Array"
-        , "import Decidable.Equality"
         , ""
         , "%default total"
         , ""
@@ -408,23 +400,11 @@ pragmaModule ps
                   "The pragma's tag in a TTC."
                   "The pragma at a tag, if the tag is one." ps
 
--- A property's entry as a lexed enumeration reads it: its constructor and
--- how the description writes it.
-propertyEntry : PropertyEntry -> Entry
-propertyEntry (Prop c s _) = (c, s)
-
--- How a printed module names a property's form.
-formName : PropertyForm -> String
-formName Heading = "Heading"
-formName Bounded = "Bounded"
-formName Assigned = "Assigned"
-
 -- `Parser.Lexer.Property`: the properties of a package description, how
--- the description writes each, the one a word spells, their equality, and
--- how the description writes each one's value (its form). A module of its
--- own, since a property is a word of the package description's grammar,
--- not of the language's.
-propertyModule : List PropertyEntry -> String
+-- the description writes each, the one a word spells, and their equality. A
+-- module of its own, since a property is a word of the package
+-- description's grammar, not of the language's.
+propertyModule : List Entry -> String
 propertyModule ps
     = unlines $
         banner ++
@@ -439,20 +419,8 @@ propertyModule ps
         , ""
         , "%default total"
         ] ++
-        lexed "Property" "property" "propertySpelling" "propertyOf" (map propertyEntry ps) ++
-        bufMatcher "propertyOfBuf" "Property" "property" (map propertyEntry ps) ++
-        [ ""
-        , "||| How a package description writes a property: the word it opens with;"
-        , "||| the property, then the bounds of the language's version it asks for; or"
-        , "||| the property, `=` and a value."
-        , "public export"
-        , "data PropertyForm = " ++ joinBy " | " (map formName propertyForms)
-        , ""
-        , "||| How a package description writes the property."
-        , "public export"
-        , "propertyForm : Property -> PropertyForm"
-        ] ++
-        map (\(Prop c _ f) => "propertyForm " ++ c ++ " = " ++ formName f) ps
+        lexed "Property" "property" "propertySpelling" "propertyOf" ps ++
+        bufMatcher "propertyOfBuf" "Property" "property" ps
 
 ||| Each module the vocabularies define: its path under the checkout's
 ||| root, and its text.
@@ -547,7 +515,7 @@ main = do
       case commandOf m of
         Nothing => usage
         Just command =>
-          case mapMaybe repeated [known, keywords, reservedSymbols, pragmas, map propertyEntry properties] of
+          case mapMaybe repeated [known, keywords, reservedSymbols, pragmas, properties] of
             (t :: _) => do
               putStrLn ("knowngen: a vocabulary spells " ++ literal t ++ " twice")
               exitWith (ExitFailure 1)

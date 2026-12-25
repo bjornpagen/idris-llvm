@@ -85,13 +85,13 @@ total
                      storedField fc LNil (False, arg) = pure (VStaticCap arg [])
 closedProjection _ _ = Refl
 
-bindCaseVars : FC -> String -> (cargs : Scope) -> List LocalVal -> LocalEnv vars ->
+bindCaseVars : FC -> Name -> (cargs : Scope) -> List LocalVal -> LocalEnv vars ->
                LowerM (LocalEnv (Scope.addInner vars cargs))
-bindCaseVars fc what cargs vals lenv =
+bindCaseVars fc con cargs vals lenv =
   case prependLocalsExact cargs vals lenv of
     Just env => ok env
     Nothing  => failE (refuse RefType fc
-                  ("case alternative " ++ what ++ " binds " ++ show (length cargs)
+                  ("case alternative " ++ show con ++ " binds " ++ show (length cargs)
                    ++ " arguments but received " ++ show (length vals))
                   "check constructor pattern arity")
 
@@ -154,7 +154,7 @@ mutual
     where
       -- Prune constructor arms proved disjoint by the scrutinee type, and drop
       -- an overlapping catch-all only when every omitted constructor is proved
-      -- disjoint. Never drop an arm on `IdxUnknown`.
+      -- disjoint. Never drop an arm on an open index.
       reachable : List (CaseAlt' t vars) -> Core (List (CaseAlt' t vars))
       reachable xs = do
         ty <- normaliseHead (substStaticEnv lenv !scrutTyAct)
@@ -162,19 +162,11 @@ mutual
         defs <- get Ctxt
         Just (TCon ar _ _ fl _ (Just dcons) _) <- lookupDefExact tn defs.gamma | _ => pure xs
         if fl.external || ar /= length args then pure xs else do
-          let compat : Name -> Core IndexCompat
-              compat cn = do
-                Just cdef <- lookupCtxtExact !(toFullNames cn) defs.gamma | Nothing => pure IdxUnknown
-                cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
-                ctorIndexCompat cTy ty
-              anyCompat : List Name -> Core Bool
-              anyCompat [] = pure False
-              anyCompat (c :: cs) = if !(compat c) == IdxDisjoint then anyCompat cs else pure True
           named : List Name <- traverse toFullNames (mapMaybe (\case ConCase cn _ _ _ => Just cn; _ => Nothing) xs)
           allDcons : List Name <- traverse toFullNames dcons
           let keep : CaseAlt' t vars -> Core Bool
-              keep (ConCase cn _ _ _) = (/= IdxDisjoint) <$> compat cn
-              keep (DefaultCase _)    = if isNil named then pure True else anyCompat (filter (not . flip elem named) allDcons)
+              keep (ConCase cn _ _ _) = mayBuild ty cn
+              keep (DefaultCase _)    = if isNil named then pure True else anyM (mayBuild ty) (filter (not . flip elem named) allDcons)
               keep _                  = pure True
           filterM keep xs
 
@@ -200,7 +192,7 @@ mutual
             DefaultCase sc    => lowerTree cb fc leaf lenv sc tgt b0
             ConstCase _ sc    => lowerTree cb fc leaf lenv sc tgt b0
             ConCase cn _ cs sc =>
-              bindL (bindCaseVars fc (show cn) cs vals lenv) $ \env' =>
+              bindL (bindCaseVars fc cn cs vals lenv) $ \env' =>
                 lowerTree cb fc leaf env' sc tgt b0
             DelayCase _ _ sc  =>
               let env' = case vals of [qTy, qArg] => LCons qTy (LCons qArg lenv); _ => LCons VErased (LCons VErased lenv)
@@ -252,7 +244,7 @@ mutual
                                  (Just sIdx, Just sh) => setLocalVal sIdx (VRefined scrutUid TBig sh) baseEnv
                                  _ => baseEnv
                     env1 <- if isJust mRef then refineFromEqWitnesses fc env0 else pure env0
-                    bindL (bindCaseVars fc (show fullC) cargs vs env1) $ \env' => lowerTree cb fc leaf env' sc tgt b1
+                    bindL (bindCaseVars fc fullC cargs vs env1) $ \env' => lowerTree cb fc leaf env' sc tgt b1
               in if not doRefine then finish lenv vals bx
                  else bindL (refineEnvForCtor fc lenv scrutTyTerm fullC vals bx) $ \case
                    Nothing => ok (CrashAt CrashPremiseFalse (fcToLoc fc), bx)
@@ -336,7 +328,7 @@ mutual
       (ConCase cn _ cargs sc :: _) => do
         fullC <- toFullNames cn
         let bindSingle : List LocalVal -> Core (Either FrontErr RegionEnd)
-            bindSingle vals = bindL (bindCaseVars fc (show fullC) cargs vals lenv) $ \env' => lowerTree cb fc leaf env' sc tgt b0
+            bindSingle vals = bindL (bindCaseVars fc fullC cargs vals lenv) $ \env' => lowerTree cb fc leaf env' sc tgt b0
             projFields : Nat -> Nat -> Maybe Nat -> List (Nat, Nat) -> List ClosedTerm -> List LocalVal
             projFields dAr valIdx mTokIdx pBinds tArgs =
               let fullVals = map (\pos =>
@@ -432,7 +424,7 @@ mutual
                   then ok (CrashAt CrashPremiseFalse (fcToLoc fc), bb')
                   else do
                     refEnv2 <- refineFromEqWitnesses fc refEnv1
-                    bindL (bindCaseVars fc (show srcName) cargs (drop skipped fVals') refEnv2) $ \innerEnv => do
+                    bindL (bindCaseVars fc srcName cargs (drop skipped fVals') refEnv2) $ \innerEnv => do
                       let linked = foldl (\env, (pos, target) =>
                             if pos < skipped then env
                             else case target of
@@ -494,7 +486,7 @@ mutual
             if classifyDataCon fullC /= Just DCFZ && ctag /= 0 then runFin1 rs else
               bindL (refineEnvForCtor fc lenv scrutTyTerm fullC (replicate (length cargs) VErased) b0) $ \case
                 Nothing => ok (CrashAt CrashPremiseFalse (fcToLoc fc), b0)
-                Just (refEnv, vals', _, _, b1) => bindL (bindCaseVars fc (show fullC) cargs vals' refEnv) $ \env' => lowerTree cb fc leaf env' sc tgt b1
+                Just (refEnv, vals', _, _, b1) => bindL (bindCaseVars fc fullC cargs vals' refEnv) $ \env' => lowerTree cb fc leaf env' sc tgt b1
           runFin1 (_ :: rs) = runFin1 rs
 
       dispatchUnionMember : SumInfo -> Ty -> Core (Either FrontErr RegionEnd)
@@ -669,7 +661,7 @@ mutual
                                 True <- pure (t == tag) | False => fallback
                                 Just fArgs <- constructorFields fullC tag ar (length cargs) hArgs | _ => fallback
                                 fVals <- traverse (storedField fc bEnv) fArgs
-                                bindL (bindCaseVars fc (show fullC) cargs fVals lenv) $ \env' =>
+                                bindL (bindCaseVars fc fullC cargs fVals lenv) $ \env' =>
                                   inFunction consumer (lowerTree cb fc leaf env' sc tgt bx)
                               else matchAlt rest
                           matchAlt (_ :: rest) = matchAlt rest
@@ -708,7 +700,7 @@ mutual
                         bindL (paramClasses callFc params.steps) $ \pClasses =>
                           let prepExtra : Core (Either FrontErr (Maybe (List ParamClass, List RtArg)))
                               prepExtra = if isNil extraArgs then ok (Just ([], []))
-                                          else bindL (classifyArgs Nothing callFc (length extraArgs) !(unopened params.result) extraArgs bEnv) $ \(_, extra, exRt) =>
+                                          else bindL (classifyArgs Nothing callFc (length extraArgs) !(unopened params.result) (map (, Nothing) extraArgs) bEnv) $ \(_, extra, exRt) =>
                                                bindL (paramClasses callFc extra.steps) $ \exC =>
                                                  ok (if length exC == length extraArgs then Just (exC, exRt) else Nothing)
                           in bindL prepExtra $ \case

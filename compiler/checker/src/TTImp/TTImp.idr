@@ -19,26 +19,47 @@ import Libraries.Data.WithDefault
 
 %default total
 
+||| A function applied to the scope it was declared over, for a location and
+||| name type known only where it is used, and how many binders have been
+||| entered since: entering one adds to the count and walks nothing.
+export
+data NestedApp : Scoped where
+  MkNestedApp : {0 inner, made : Scope} ->
+                SizeOf inner -> (FC -> NameType -> Term made) -> NestedApp (inner ++ made)
+
+export
+nestedIn : (FC -> NameType -> Term vars) -> NestedApp vars
+nestedIn app = MkNestedApp List.SizeOf.zero app
+
+export
+nestedTerm : NestedApp vars -> FC -> NameType -> Term vars
+nestedTerm (MkNestedApp entered app) fc nt = weakenNs entered (app fc nt)
+
+||| The variables the function is applied to, outermost first
+export
+nestedArgs : NestedApp vars -> List (Term vars)
+nestedArgs app = getArgs (nestedTerm app EmptyFC Func)
+
+export
+Weaken NestedApp where
+  weakenNs {ns = wkns} s (MkNestedApp {inner} {made} entered app)
+      = rewrite appendAssociative wkns inner made in MkNestedApp (s + entered) app
+
 -- Information about names in nested blocks
 public export
 record NestedNames (vars : Scope) where
   constructor MkNested
   -- A map from names to the decorated version of the name, and the new name
   -- applied to its enclosing environment
-  -- Takes the location and name type, because we don't know them until we
-  -- elaborate the name at the point of use
   names : List (Name, (Maybe Name,  -- new name if there is one
-                       List (Var vars), -- names used from the environment
-                       FC -> NameType -> Term vars))
+                       NestedApp vars))
 
 export
 Weaken NestedNames where
   weakenNs {ns = wkns} s (MkNested ns) = MkNested (map wknName ns)
     where
-      wknName : (Name, (Maybe Name, List (Var vars), FC -> NameType -> Term vars)) ->
-                (Name, (Maybe Name, List (Var (wkns ++ vars)), FC -> NameType -> Term (wkns ++ vars)))
-      wknName (n, (mn, vars, rep))
-          = (n, (mn, map (weakenNs s) vars, \fc, nt => weakenNs s (rep fc nt)))
+      wknName : (Name, (Maybe Name, NestedApp vars)) -> (Name, (Maybe Name, NestedApp (wkns ++ vars)))
+      wknName (n, (mn, app)) = (n, (mn, weakenNs s app))
 
 -- replace nested name with full name
 export

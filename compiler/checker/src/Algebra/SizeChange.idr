@@ -2,24 +2,18 @@
 -- Copyright (c) 2020 Edwin Brady
 module Algebra.SizeChange
 
-import Algebra.Semiring
-
 %default total
 
 public export
 data SizeChange = Smaller | Same | Unknown
 
+-- One change after another, where Same is a neutral
 export
 Semigroup SizeChange where
-  -- Same is a neutral
   Unknown <+> _ = Unknown
   Same <+> c = c
   _ <+> Unknown = Unknown
   Smaller <+> _ = Smaller
-
-export
-Monoid SizeChange where
-  neutral = Same
 
 export
 Show SizeChange where
@@ -49,10 +43,3 @@ Ord SizeChange where
   max Same Unknown = Same
   max Same y = y
   max Smaller y = Smaller -- holds definitionally!
-
-export
-Semiring SizeChange where
-  (|*|) = (<+>)
-  timesNeutral = neutral
-  (|+|) = max
-  plusNeutral = Unknown

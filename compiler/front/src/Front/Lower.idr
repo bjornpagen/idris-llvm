@@ -42,7 +42,6 @@ import Libraries.Data.IntMap
 import Libraries.Data.List.SizeOf
 import Libraries.Data.StringMap
 import Libraries.Data.NameMap
-import Libraries.Data.NatSet
 import System.File
 import UOp.Arena
 import UOp.Contract
@@ -341,8 +340,7 @@ data Entry = Program | Library Name (List Name)
 -- Both states are possible at a store, even when the result is scalar.
 record Captures where
   constructor MkCaptures
-  closures : IntMap (List Ty)
-  delays : SortedMap Ty (List Ty)
+  held : SortedMap Ty (SortedSet Ty)
   -- A constructor loses its closure edges only if every occurrence stores
   -- literal, empty environments. A parameter or a projection loses that
   -- evidence, even if another allocation stores a lambda of the same type.
@@ -362,15 +360,19 @@ leafResult TBuffer = True
 leafResult t = not (isManagedTy t)
 
 ||| Reject any reference cycle crossing a mutable cell (`IORef` / `IOArray`).
-checkMutableCycles : Entry -> Bool -> FC -> IntMap SumInfo -> List FnGraph -> Either FrontErr ()
-checkMutableCycles entry trace fc sumInfos fns = do
+checkMutableCycles : Entry -> FC -> IntMap SumInfo -> List FnGraph -> Either FrontErr ()
+checkMutableCycles entry fc sumInfos fns = do
   let origin = case entry of Program => Just SortedMap.empty; Library {} => Nothing
-  caps <- foldlM collectFn (MkCaptures empty empty origin) fns
-  let fromFns = foldl (foldDefinitions (\a, _, t => mutParts a t)) (Seen.empty, []) fns
-      (_, roots) = foldl (\acc, si => foldl (\a, c => foldl mutParts a c.fieldTys) acc si.ctors)
-                         fromFns (values sumInfos)
-  checkRoots caps (reverse roots)
+  caps <- foldlM collectFn (MkCaptures empty origin) fns
+  -- No type is a part of itself, so every cycle passes a sum or an environment.
+  let starts = map (TSum . (.sumId)) (values sumInfos) ++ SortedMap.keys caps.held
+  () <$ foldlM (visit caps) (Seen.empty, Seen.empty) starts
   where
+    hold : Ty -> List Ty -> Captures -> Captures
+    hold owner tys acc =
+      let known = fromMaybe Seen.empty (SortedMap.lookup owner acc.held)
+      in { held $= SortedMap.insert owner (foldl (flip Seen.insert) known tys) } acc
+
     collectFn : Captures -> FnGraph -> Either FrontErr Captures
     collectFn acc fg = case filter hasEnv fg.nodes of
       [] => Right acc
@@ -406,10 +408,8 @@ checkMutableCycles entry trace fc sumInfos fns = do
             (InstReuse {}, _) => Right ({ closed := Nothing } acc)
             (InstLambda cid _, TClosure sig) =>
               if cid /= sig then Left (ErrIO ("wrong closure signature in " ++ fg.fnName))
-              else Right ({ closures $= IntMap.insertWith (++) (cast cid) fields } acc)
-            (InstMemoDelay _ _, TMemo ty) =>
-              if isNil fields then Right acc
-              else Right ({ delays $= SortedMap.insertWith (++) ty fields } acc)
+              else Right (hold nd.ty fields acc)
+            (InstMemoDelay _ _, TMemo _) => Right (hold nd.ty fields acc)
             _ => Left (ErrIO ("invalid environment type in " ++ fg.fnName))
 
     parts : Ty -> List Ty
@@ -422,16 +422,10 @@ checkMutableCycles entry trace fc sumInfos fns = do
     parts (TProd fields) = fields
     parts _ = []
 
-    -- Preserve first occurrence for diagnostics. A repeated cell's nested
-    -- cells were all collected during its first visit.
-    mutParts : (SortedSet Ty, List Ty) -> Ty -> (SortedSet Ty, List Ty)
-    addCell : (SortedSet Ty, List Ty) -> Ty -> Ty -> (SortedSet Ty, List Ty)
-    mutParts acc t@(TIORef e) = addCell acc t e
-    mutParts acc t@(TIOArray e) = addCell acc t e
-    mutParts acc t = foldl mutParts acc (parts t)
-
-    addCell acc@(seen, roots) t e =
-      if Seen.contains t seen then acc else mutParts (Seen.insert t seen, t :: roots) e
+    isCell : Ty -> Bool
+    isCell (TIORef _) = True
+    isCell (TIOArray _) = True
+    isCell _ = False
 
     kept : Captures -> CtorInfo -> List Ty
     kept cc ci = case cc.closed >>= SortedMap.lookup (ci.ctorSum, ci.ctorId) of
@@ -439,10 +433,8 @@ checkMutableCycles entry trace fc sumInfos fns = do
       _ => ci.fieldTys
 
     tyChildren : Captures -> Ty -> List Ty
-    tyChildren cc (TSum sid)     = maybe [] (concatMap (kept cc) . (.ctors)) (lookup (cast sid) sumInfos)
-    tyChildren cc (TClosure cid) = fromMaybe [] (lookup (cast cid) cc.closures)
-    tyChildren cc (TMemo e) = e :: fromMaybe [] (lookup e cc.delays)
-    tyChildren _ t = parts t
+    tyChildren cc (TSum sid) = maybe [] (concatMap (kept cc) . (.ctors)) (lookup (cast sid) sumInfos)
+    tyChildren cc t = parts t ++ maybe [] Prelude.toList (SortedMap.lookup t cc.held)
 
     findPath : Captures -> Ty -> SortedSet Ty -> Ty -> List Ty -> Either (SortedSet Ty) (List Ty)
     findPath cc target vis here path = go (tyChildren cc here) vis
@@ -462,19 +454,18 @@ checkMutableCycles entry trace fc sumInfos fns = do
       Nothing => show t
     describe t = show t
 
-    cycle : Captures -> Ty -> Maybe String
-    cycle cc m = case findPath cc m (Seen.insert m Seen.empty) m [] of
-      Left _ => Nothing
-      Right path => Just (joinBy " -> " (map describe path))
-
-    checkRoots : Captures -> List Ty -> Either FrontErr ()
-    checkRoots _ [] = Right ()
-    checkRoots cc (m :: ms) = case cycle cc m of
-      Nothing => checkRoots cc ms
-      Just path =>
-        let paths = if trace then path :: mapMaybe (cycle cc) ms else [path]
-        in Left (refuse RefCycle fc ("reference cycle through mutable cell involving " ++ joinBy "\n" paths)
-                   "break the mutable reference cycle so counted memory can reclaim all cells")
+    -- A cell is searched after the types below it, so what an earlier search
+    -- left clear reaches no later cell that is on a cycle: each is searched once.
+    visit : Captures -> (SortedSet Ty, SortedSet Ty) -> Ty -> Either FrontErr (SortedSet Ty, SortedSet Ty)
+    visit cc (seen, clear) t =
+      if Seen.contains t seen then Right (seen, clear) else do
+        (seen, clear) <- foldlM (visit cc) (Seen.insert t seen, clear) (tyChildren cc t)
+        if not (isCell t) then Right (seen, clear) else
+          case findPath cc t (Seen.insert t clear) t [] of
+            Left clear => Right (seen, clear)
+            Right path => Left (refuse RefCycle fc
+              ("reference cycle through mutable cell involving " ++ joinBy " -> " (map describe path))
+              "break the mutable reference cycle so counted memory can reclaim all cells")
 
 findMain : Defs -> List Name -> Core (Maybe (Name, GlobalDef))
 findMain _ [] = pure Nothing
@@ -566,6 +557,6 @@ lowerModule entry mainMod doTrace rewriteRules imports = do
           let allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values stFin.sumInfos)
               allFns  = attribute (concat (values stFin.premiseSites)) (values stFin.fnGraphs ++ wrappers)
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
-          case checkMutableCycles entry doTrace mainDef.location stFin.sumInfos allFns of
+          case checkMutableCycles entry mainDef.location stFin.sumInfos allFns of
             Left err => failE err
             Right () => ok (MkUIRModule root allSums signatures allFns)

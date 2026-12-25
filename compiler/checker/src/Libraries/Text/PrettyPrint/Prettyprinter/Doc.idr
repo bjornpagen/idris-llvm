@@ -4,55 +4,27 @@ module Libraries.Text.PrettyPrint.Prettyprinter.Doc
 
 import Data.List
 import public Data.List1
-import Data.Maybe
 import Data.String
-import public Libraries.Data.Span
 import Libraries.Data.String.Extra
 
 %default total
 
-textReplicateChar : Int -> Char -> String
-textReplicateChar n = String.replicate (integerToNat $ cast n)
-
+||| A document annotated with values of `ann`. Every document is printed at
+||| an unbounded width, so that its text is the same on any terminal: there
+||| is one layout of it, and no choice left for the printer.
 export
-textSpaces : Int -> String
-textSpaces n = textReplicateChar n ' '
-
-||| Maximum number of characters that fit in one line.
-public export
-data PageWidth : Type where
-  ||| The `Int` is the number of characters, including whitespace, that fit in a line.
-  ||| The `Double` is the ribbon, the fraction of the toal page width that can be printed on.
-  AvailablePerLine : Int -> Double -> PageWidth
-  ||| The layouters should not introduce line breaks.
-  Unbounded : PageWidth
-
-data FlattenResult : Type -> Type where
-  Flattened : a -> FlattenResult a
-  AlreadyFlat : FlattenResult a
-  NeverFlat : FlattenResult a
-
-Functor FlattenResult where
-  map f (Flattened a) = Flattened (f a)
-  map _ AlreadyFlat = AlreadyFlat
-  map _ NeverFlat = NeverFlat
-
-||| This data type represents pretty documents that have
-||| been annotated with an arbitrary data type `ann`.
-public export
 data Doc : Type -> Type where
   Empty : Doc ann
-  Chara : (c : Char) -> Doc ann                         -- Invariant: not '\n'
-  Text : (len : Int) -> (text : String) -> Doc ann      -- Invariant: at least two characters long and no '\n'
+  Text : String -> Doc ann                    -- Invariant: not empty and no '\n'
   Line : Doc ann
-  FlatAlt : Lazy (Doc ann) -> Lazy (Doc ann) -> Doc ann
+  ||| The first where lines are kept, the second where a `group` joins them.
+  FlatAlt : (kept, joined : Doc ann) -> Doc ann
   Cat : Doc ann -> Doc ann -> Doc ann
   Nest : (i : Int) -> Doc ann -> Doc ann
-  Union : Lazy (Doc ann) -> Lazy (Doc ann) -> Doc ann   -- Invariant: the first line of the first document should be
-                                                        -- longer than the first lines of the second one
-  Column : (Int -> Doc ann) -> Doc ann
-  WithPageWidth : (PageWidth -> Doc ann) -> Doc ann
-  Nesting : (Int -> Doc ann) -> Doc ann
+  ||| A document whose nesting level is the column it starts at.
+  Align : Doc ann -> Doc ann
+  ||| A document printed with its lines joined.
+  Joined : Doc ann -> Doc ann
   Annotated : ann -> Doc ann -> Doc ann
 
 export
@@ -63,26 +35,16 @@ export
 Monoid (Doc ann) where
   neutral = Empty
 
-||| Layout a document depending on which column it starts at.
-export
-column : (Int -> Doc ann) -> Doc ann
-column = Column
-
 ||| Lays out a document with the current nesting level increased by `i`.
 export
 nest : Int -> Doc ann -> Doc ann
 nest 0 x = x
 nest i x = Nest i x
 
-||| Layout a document depending on the current nesting level.
-export
-nesting : (Int -> Doc ann) -> Doc ann
-nesting = Nesting
-
 ||| Lays out a document with the nesting level set to the current column.
 export
 align : Doc ann -> Doc ann
-align d = column (\k => nesting (\i => nest (k - i) d))
+align = Align
 
 ||| Lays out a document with a nesting level set to the current column plus `i`.
 ||| Negative values are allowed, and decrease the nesting level accordingly.
@@ -90,19 +52,13 @@ export
 hang : Int -> Doc ann -> Doc ann
 hang i d = align (nest i d)
 
-||| Repeat character `n` times.
-replicateChar : (n : Int) -> Char -> Doc ann
-replicateChar n c =
-  if n <= 0
-     then Empty
-     else if n == 1
-             then Chara c
-             else Text n (textReplicateChar n c)
+blanks : Int -> String
+blanks n = String.replicate (integerToNat $ cast n) ' '
 
 ||| Insert a number of spaces.
 export
 spaces : Int -> Doc ann
-spaces n = replicateChar n ' '
+spaces n = if n <= 0 then Empty else Text (blanks n)
 
 ||| Indents a document with `i` spaces, starting from the current cursor position.
 export
@@ -115,86 +71,38 @@ export
 (<++>) : Doc ann -> Doc ann -> Doc ann
 Empty <++> y = y
 x <++> Empty = x
-x <++> y = x <+> Chara ' ' <+> y
+x <++> y = x <+> Text " " <+> y
 
 ||| The empty document behaves like `pretty ""`, so it has a height of 1.
 export
 emptyDoc : Doc ann
 emptyDoc = Empty
 
-||| Behaves like `space` if the resulting output fits the page, otherwise like `line`.
-export
-softline : Doc ann
-softline = Union (Chara ' ') Line
-
 ||| A line break, even when grouped.
 export
 hardline : Doc ann
 hardline = Line
 
-flatten : Doc ann -> Doc ann
-flatten Empty = Empty
-flatten (Chara x) = Chara x
-flatten (Text len x) = Text len x
-flatten Line = Empty
-flatten (FlatAlt _ y) = flatten y
-flatten (Cat x y) = Cat (flatten x) (flatten y)
-flatten (Nest i x) = Nest i (flatten x)
-flatten (Union x _) = flatten x
-flatten (Column f) = Column (\x => flatten $ f x)
-flatten (WithPageWidth f) = WithPageWidth (\x => flatten $ f x)
-flatten (Nesting f) = Nesting (\x => flatten $ f x)
-flatten (Annotated ann x) = Annotated ann (flatten x)
+-- Whether a `hardline` keeps the document's lines from being joined. One
+-- in an aligned document does not: it is dropped when the lines are joined.
+keepsLines : Doc ann -> Bool
+keepsLines Line = True
+keepsLines (Cat x y) = keepsLines x || keepsLines y
+keepsLines (Nest _ x) = keepsLines x
+keepsLines (Annotated _ x) = keepsLines x
+keepsLines _ = False
 
-changesUponFlattening : Doc ann -> FlattenResult (Doc ann)
-changesUponFlattening Empty = AlreadyFlat
-changesUponFlattening (Chara x) = AlreadyFlat
-changesUponFlattening (Text x y) = AlreadyFlat
-changesUponFlattening Line = NeverFlat
-changesUponFlattening (FlatAlt _ y) = Flattened (flatten y)
-changesUponFlattening (Cat x y) = case (changesUponFlattening x, changesUponFlattening y) of
-  (NeverFlat, _) => NeverFlat
-  (_, NeverFlat) => NeverFlat
-  (Flattened x', Flattened y') => Flattened (Cat x' y')
-  (Flattened x', AlreadyFlat) => Flattened (Cat x' y)
-  (AlreadyFlat , Flattened y') => Flattened (Cat x y')
-  (AlreadyFlat , AlreadyFlat) => AlreadyFlat
-changesUponFlattening (Nest i x) = map (Nest i) (changesUponFlattening x)
-changesUponFlattening (Union x _) = Flattened x
-changesUponFlattening (Column f) = Flattened (Column (flatten . f))
-changesUponFlattening (WithPageWidth f) = Flattened (WithPageWidth (flatten . f))
-changesUponFlattening (Nesting f) = Flattened (Nesting (flatten . f))
-changesUponFlattening (Annotated ann x) = map (Annotated ann) (changesUponFlattening x)
-
-||| Tries laying out a document into a single line by removing the contained
-||| line breaks; if this does not fit the page, or has an `hardline`, the document
-||| is laid out without changes.
+||| Lays out a document on a single line by joining the lines it contains;
+||| if it has a `hardline`, the document is laid out without changes.
 export
 group : Doc ann -> Doc ann
-group (Union x y) = Union x y
-group (FlatAlt x y) = case changesUponFlattening y of
-  Flattened y' => Union y' x
-  AlreadyFlat => Union y x
-  NeverFlat => x
-group x = case changesUponFlattening x of
-  Flattened x' => Union x' x
-  AlreadyFlat => x
-  NeverFlat => x
-
-||| By default renders the first document, When grouped renders the second, with
-||| the first as fallback when there is not enough space.
-flatAlt : Lazy (Doc ann) -> Lazy (Doc ann) -> Doc ann
-flatAlt = FlatAlt
+group Empty = Empty
+group x = if keepsLines x then x else Joined x
 
 ||| Advances to the next line and indents to the current nesting level.
 export
 line : Doc ann
-line = FlatAlt Line (Chara ' ')
-
-||| Like `line`, but behaves like `neutral` if the line break is undone by `group`.
-export
-line' : Doc ann
-line' = FlatAlt Line Empty
+line = FlatAlt Line (Text " ")
 
 ||| Concatenate all documents element-wise with a binary function.
 export
@@ -213,18 +121,6 @@ export
 vsep : List (Doc ann) -> Doc ann
 vsep = concatWith (\x, y => x <+> line <+> y)
 
-||| Concatenates the documents horizontally with `(<++>)` as long as it fits the page,
-||| then inserts a line and continues.
-export
-fillSep : List (Doc ann) -> Doc ann
-fillSep = concatWith (\x, y => x <+> softline <+> y)
-
-||| Tries laying out the documents separated with spaces and if this does not fit,
-||| separates them with newlines.
-export
-sep : List (Doc ann) -> Doc ann
-sep = group . vsep
-
 ||| Concatenates all documents horizontally with `(<+>)`.
 export
 hcat : List (Doc ann) -> Doc ann
@@ -233,12 +129,7 @@ hcat = concatWith (<+>)
 ||| Vertically concatenates the documents. If it is grouped, the line breaks are removed.
 export
 vcat : List (Doc ann) -> Doc ann
-vcat = concatWith (\x, y => x <+> line' <+> y)
-
-||| Tries laying out the documents separated with nothing, and if it does not fit the page,
-||| separates them with newlines.
-cat : List (Doc ann) -> Doc ann
-cat = group . vcat
+vcat = concatWith (\x, y => x <+> FlatAlt Line Empty <+> y)
 
 ||| Appends `p` to all but the last document.
 export
@@ -259,49 +150,23 @@ export
 surround : Doc ann -> Doc ann -> Doc ann -> Doc ann
 surround x l r = l <+> x <+> r
 
-||| Concatenates the documents separated by `s` and encloses the resulting document by `l` and `r`.
-encloseSep : Doc ann -> Doc ann -> Doc ann -> List (Doc ann) -> Doc ann
-encloseSep l r s []  = l <+> r
-encloseSep l r s [d] = l <+> d <+> r
-encloseSep l r s ds  = cat (zipWith (<+>) (l :: replicate (length ds `minus` 1) s) ds) <+> r
-
-unsafeTextWithoutNewLines : String -> Doc ann
-unsafeTextWithoutNewLines str = case strUncons str of
-  Nothing => Empty
-  Just (c, cs) => if cs == ""
-                     then Chara c
-                     else Text (cast $ length str) str
-
 ||| Adds an annotation to a document.
 export
 annotate : ann -> Doc ann -> Doc ann
 annotate = Annotated
 
-||| Changes the annotations of a document. Individual annotations can be removed,
-||| changed, or replaced by multiple ones.
-alterAnnotations : (ann -> List ann') -> Doc ann -> Doc ann'
-alterAnnotations re Empty = Empty
-alterAnnotations re (Chara c) = Chara c
-alterAnnotations re (Text l t) = Text l t
-alterAnnotations re Line = Line
-alterAnnotations re (FlatAlt x y) = FlatAlt (alterAnnotations re x) (alterAnnotations re y)
-alterAnnotations re (Cat x y) = Cat (alterAnnotations re x) (alterAnnotations re y)
-alterAnnotations re (Nest i x) = Nest i (alterAnnotations re x)
-alterAnnotations re (Union x y) = Union (alterAnnotations re x) (alterAnnotations re y)
-alterAnnotations re (Column f) = Column (\x => alterAnnotations re $ f x)
-alterAnnotations re (WithPageWidth f) = WithPageWidth (\x => alterAnnotations re $ f x)
-alterAnnotations re (Nesting f) = Nesting (\x => alterAnnotations re $ f x)
-alterAnnotations re (Annotated ann x) = foldr Annotated (alterAnnotations re x) (re ann)
-
 ||| Changes the annotations of a document.
 export
 reAnnotate : (ann -> ann') -> Doc ann -> Doc ann'
-reAnnotate re = alterAnnotations (pure . re)
-
-||| Alter the document's annotations.
-export
-Functor Doc where
-  map = reAnnotate
+reAnnotate re Empty = Empty
+reAnnotate re (Text t) = Text t
+reAnnotate re Line = Line
+reAnnotate re (FlatAlt x y) = FlatAlt (reAnnotate re x) (reAnnotate re y)
+reAnnotate re (Cat x y) = Cat (reAnnotate re x) (reAnnotate re y)
+reAnnotate re (Nest i x) = Nest i (reAnnotate re x)
+reAnnotate re (Align x) = Align (reAnnotate re x)
+reAnnotate re (Joined x) = Joined (reAnnotate re x)
+reAnnotate re (Annotated ann x) = Annotated (re ann) (reAnnotate re x)
 
 ||| Overloaded conversion to `Doc`.
 ||| @ ann is the type of annotations
@@ -330,41 +195,20 @@ export
 prettyBy : Pretty ann1 a => (inj : ann1 -> ann2) -> a -> Doc ann2
 prettyBy inj a = reAnnotate inj (pretty a)
 
-
-||| A document without annotations has every annotation type. This is
-||| `reAnnotate absurd`, written as what it is: no annotation of type Void
-||| exists, so every node is rebuilt from the same fields (an identity once
-||| the annotation type is erased).
-annotateVoid : Doc Void -> Doc ann
-annotateVoid Empty = Empty
-annotateVoid (Chara c) = Chara c
-annotateVoid (Text l t) = Text l t
-annotateVoid Line = Line
-annotateVoid (FlatAlt x y) = FlatAlt (annotateVoid x) (annotateVoid y)
-annotateVoid (Cat x y) = Cat (annotateVoid x) (annotateVoid y)
-annotateVoid (Nest i x) = Nest i (annotateVoid x)
-annotateVoid (Union x y) = Union (annotateVoid x) (annotateVoid y)
-annotateVoid (Column f) = Column (\x => annotateVoid $ f x)
-annotateVoid (WithPageWidth f) = WithPageWidth (\x => annotateVoid $ f x)
-annotateVoid (Nesting f) = Nesting (\x => annotateVoid $ f x)
-annotateVoid (Annotated v _) = absurd v
-
 ||| Sometimes we want to use a document that uses no annotation whatsoever.
 export
 Cast (Doc Void) (Doc ann) where
-  cast = annotateVoid
-
+  cast = reAnnotate absurd
 
 ||| Sometimes we want to call a subprinter that uses no annotation whatsoever.
-||| This is `prettyBy absurd` (see `annotateVoid`).
 export
 pretty0 : Pretty Void a => a -> Doc ann
-pretty0 x = cast (pretty x)
+pretty0 = prettyBy absurd
 
 export
 Pretty Void String where
   pretty str = let str' = if "\n" `isSuffixOf` str then dropLast 1 str else str in
-                   vsep $ map unsafeTextWithoutNewLines $ lines str'
+                   vsep $ map (\ l => if l == "" then Empty else Text l) $ lines str'
 
 export
 byShow : Show a => a -> Doc ann
@@ -378,170 +222,46 @@ export
 commaSep : List (Doc ann) -> Doc ann
 commaSep = concatWith (\x, y => x <+> pretty0 "," <++> y)
 
-||| Variant of `encloseSep` with braces and comma as separator.
-export
-list : List (Doc ann) -> Doc ann
-list = group . encloseSep (flatAlt (pretty0 "[ ") (pretty0 "["))
-                          (flatAlt (pretty0 " ]") (pretty0 "]"))
-                          (pretty0 ", ")
-
+||| The documents in brackets, separated by commas: on one line, or each on
+||| its own where one of them has a `hardline`.
 export
 prettyList : Pretty ann a => List a -> Doc ann
-prettyList = align . list . map pretty
-
-export
-[prettyListMaybe] Pretty ann a => Pretty ann (List (Maybe a)) where
-  pretty = prettyList . catMaybes
+prettyList [] = Text "[]"
+prettyList (x :: xs) = align $ group $
+  vcat (FlatAlt (Text "[ ") (Text "[") <+> pretty x :: map (\y => Text ", " <+> pretty y) xs)
+    <+> FlatAlt (Text " ]") (Text "]")
 
 export
 Pretty Void Char where
   pretty '\n' = line
-  pretty c = Chara c
-
-||| This data type represents laid out documents and is used by the display functions.
-public export
-data SimpleDocStream : Type -> Type where
-  SEmpty : SimpleDocStream ann
-  SChar : (c : Char) -> (rest : Lazy (SimpleDocStream ann)) -> SimpleDocStream ann
-  SText : (len : Int) -> (text : String) -> (rest : Lazy (SimpleDocStream ann)) -> SimpleDocStream ann
-  SLine : (i : Int) -> (rest : SimpleDocStream ann) -> SimpleDocStream ann
-  SAnnPush : ann -> (rest : SimpleDocStream ann) -> SimpleDocStream ann
-  SAnnPop : (rest : SimpleDocStream ann) -> SimpleDocStream ann
-
-||| Changes the annotation of a document.
-export
-reAnnotateS : (ann -> ann') -> SimpleDocStream ann -> SimpleDocStream ann'
-reAnnotateS re SEmpty = SEmpty
-reAnnotateS re (SChar c rest) = SChar c (reAnnotateS re rest)
-reAnnotateS re (SText l t rest) = SText l t (reAnnotateS re rest)
-reAnnotateS re (SLine l rest) = SLine l (reAnnotateS re rest)
-reAnnotateS re (SAnnPush ann rest) = SAnnPush (re ann) (reAnnotateS re rest)
-reAnnotateS re (SAnnPop rest) = SAnnPop (reAnnotateS re rest)
-
-export
-Functor SimpleDocStream where
-  map = reAnnotateS
-
-||| Transform a document based on its annotations.
-export
-traverse : Applicative f => (ann -> f ann') -> SimpleDocStream ann -> f (SimpleDocStream ann')
-traverse f SEmpty = pure SEmpty
-traverse f (SChar c rest) = SChar c . delay <$> traverse f rest
-traverse f (SText l t rest) = SText l t . delay <$> traverse f rest
-traverse f (SLine l rest) = SLine l <$> traverse f rest
-traverse f (SAnnPush ann rest) = SAnnPush <$> f ann <*> traverse f rest
-traverse f (SAnnPop rest) = SAnnPop <$> traverse f rest
-
-public export
-FittingPredicate : Type -> Type
-FittingPredicate ann = Int -> Int -> Lazy (Maybe Int) -> SimpleDocStream ann -> Bool
-
-defaultPageWidth : PageWidth
-defaultPageWidth = AvailablePerLine 80 1
-
-round : Double -> Int
-round x = if x > 0
-             then if x - floor x < 0.5 then cast $ floor x else cast $ ceiling x
-             else if ceiling x - x < 0.5 then cast $ ceiling x else cast $ floor x
-
-||| The remaining width on the current line.
-remainingWidth : Int -> Double -> Int -> Int -> Int
-remainingWidth lineLength ribbonFraction lineIndent currentColumn =
-  let columnsLeftInLine = lineLength - currentColumn
-      ribbonWidth = (max 0 . min lineLength . round) (cast lineLength * ribbonFraction)
-      columnsLeftInRibbon = lineIndent + ribbonWidth - currentColumn in
-      min columnsLeftInLine columnsLeftInRibbon
-
-public export
-record LayoutOptions where
-  constructor MkLayoutOptions
-  layoutPageWidth : PageWidth
-
-export
-defaultLayoutOptions : LayoutOptions
-defaultLayoutOptions = MkLayoutOptions defaultPageWidth
-
-||| The Wadler/Leijen layout algorithm.
-layoutWadlerLeijen : FittingPredicate ann -> PageWidth -> Doc ann -> SimpleDocStream ann
-layoutWadlerLeijen fits pageWidth_ doc = best 0 doc (\_, _ => SEmpty) 0 0
-  where
-    initialIndentation : SimpleDocStream ann -> Maybe Int
-    initialIndentation (SLine i _) = Just i
-    initialIndentation (SAnnPush _ s) = initialIndentation s
-    initialIndentation (SAnnPop s) = initialIndentation s
-    initialIndentation _ = Nothing
-
-    selectNicer : Int -> Int -> SimpleDocStream ann -> Lazy (SimpleDocStream ann) -> SimpleDocStream ann
-    selectNicer lineIndent currentColumn x y =
-      if fits lineIndent currentColumn (initialIndentation y) x then x else y
-
-    -- A document laid out at nesting `i`, then what follows it, `rest`,
-    -- from the line's indentation `nl` and the column `cc` the document
-    -- starts at. What follows is a continuation rather than a list of the
-    -- documents still to lay out, so every call lays out a part of the
-    -- document it was given (a function's result is a part of the
-    -- `Column`, `WithPageWidth` or `Nesting` that holds the function),
-    -- and the recursion is on the document's structure.
-    best : (i : Int) -> Doc ann -> (rest : Int -> Int -> SimpleDocStream ann) ->
-           (nl, cc : Int) -> SimpleDocStream ann
-    best i Empty rest nl cc = rest nl cc
-    best i (Chara c) rest nl cc = SChar c (rest nl (cc + 1))
-    best i (Text l t) rest nl cc = SText l t (rest nl (cc + l))
-    best i Line rest nl cc = let x = rest i i
-                                 i' = case x of
-                                           SEmpty => 0
-                                           SLine {} => 0
-                                           _ => i in
-                                 SLine i' x
-    best i (FlatAlt x y) rest nl cc = best i x rest nl cc
-    best i (Cat x y) rest nl cc = best i x (best i y rest) nl cc
-    best i (Nest j x) rest nl cc = best (i + j) x rest nl cc
-    best i (Union x y) rest nl cc = let x' = best i x rest nl cc
-                                        y' : Lazy (SimpleDocStream ann) = delay $ best i y rest nl cc in
-                                        selectNicer nl cc x' y'
-    best i (Column f) rest nl cc = best i (f cc) rest nl cc
-    best i (WithPageWidth f) rest nl cc = best i (f pageWidth_) rest nl cc
-    best i (Nesting f) rest nl cc = best i (f i) rest nl cc
-    best i (Annotated ann x) rest nl cc
-        = SAnnPush ann $ best i x (\nl', cc' => SAnnPop (rest nl' cc')) nl cc
-
-||| Layout a document with unbounded page width.
-export
-layoutUnbounded : Doc ann -> SimpleDocStream ann
-layoutUnbounded = layoutWadlerLeijen (\_, _, _, sdoc => True) Unbounded
-
-fits : Int -> SimpleDocStream ann -> Bool
-fits w s = if w < 0 then False
-  else case s of
-            SEmpty => True
-            SChar _ x => fits (w - 1) x
-            SText l _ x => fits (w - l) x
-            SLine i x => True
-            SAnnPush _ x => fits w x
-            SAnnPop x => fits w x
-
-||| The default layout algorithm.
-export
-layoutPretty : LayoutOptions -> Doc ann -> SimpleDocStream ann
-layoutPretty (MkLayoutOptions pageWidth_@(AvailablePerLine lineLength ribbonFraction)) =
-    layoutWadlerLeijen (\lineIndent, currentColumn, _, sdoc =>
-      fits (remainingWidth lineLength ribbonFraction lineIndent currentColumn) sdoc) pageWidth_
-layoutPretty (MkLayoutOptions Unbounded) = layoutUnbounded
-
+  pretty c = Text (singleton c)
 
 ------------------------------------------------------------------------
 -- Turn the document into a string
 ------------------------------------------------------------------------
 
-export
-renderShow : SimpleDocStream ann -> (String -> String)
-renderShow SEmpty = id
-renderShow (SChar c x) = (strCons c) . renderShow x
-renderShow (SText _ t x) = (t ++) . renderShow x
-renderShow (SLine i x) = ((strCons '\n' $ textSpaces i) ++) . renderShow x
-renderShow (SAnnPush _ x) = renderShow x
-renderShow (SAnnPop x) = renderShow x
+-- What is printed so far, the column it ends at, and the indentation still
+-- owed at the start of a line. The first text of a line pays it, so a line
+-- without text has no trailing spaces.
+record Printed where
+  constructor MkPrinted
+  text : SnocList String
+  column, owed : Int
+
+print : (joined : Bool) -> (nesting : Int) -> Doc ann -> Printed -> Printed
+print _ _ Empty out = out
+print _ _ (Text t) (MkPrinted text column owed)
+    = MkPrinted (text :< blanks owed :< t) (column + cast (length t)) 0
+print True _ Line out = out
+print False i Line out = MkPrinted (out.text :< "\n") i i
+print True i (FlatAlt _ y) out = print True i y out
+print False i (FlatAlt x _) out = print False i x out
+print joined i (Cat x y) out = print joined i y (print joined i x out)
+print joined i (Nest j x) out = print joined (i + j) x out
+print joined _ (Align x) out = print joined out.column x out
+print _ i (Joined x) out = print True i x out
+print joined i (Annotated _ x) out = print joined i x out
 
 export
 Show (Doc ann) where
-  show doc = renderShow (layoutPretty defaultLayoutOptions doc) ""
+  show doc = fastConcat ((print False 0 doc (MkPrinted [<] 0 0)).text <>> [])

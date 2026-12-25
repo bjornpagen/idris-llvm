@@ -190,38 +190,6 @@ normaliseScope defs env (Bind fc n b sc)
     = pure $ Bind fc n b !(normaliseScope defs (b :: env) sc)
 normaliseScope defs env tm = normalise defs env tm
 
-export
-etaContract : {auto _ : Ref Ctxt Defs} ->
-              {vars : _} -> Term vars -> Core (Term vars)
-etaContract tm = do
-  defs <- get Ctxt
-  logTerm "eval.eta" 5 "Attempting to eta contract subterms of" tm
-  -- The normal form is only shown, so it is computed only where it is.
-  when !(logging "eval.eta" 5) $
-    do nf <- normalise defs (mkEnv EmptyFC _) tm
-       logTerm "eval.eta" 5 "Evaluated to" nf
-  res <- mapTermM act tm
-  logTerm "eval.eta" 5 "Result of eta-contraction" res
-  pure res
-
-   where
-
-    act : {vars : _} -> Term vars -> Core (Term vars)
-    act tm = do
-      logTerm "eval.eta" 10 "  Considering" tm
-      case tm of
-        (Bind _ x (Lam {}) (App _ fn (Local _ _ Z _))) => do
-          logTerm "eval.eta" 10 "  Shrinking candidate" fn
-          let shrunk = shrink fn (Drop Refl)
-          case shrunk of
-            Nothing => do
-              log "eval.eta" 10 "  Failure!"
-              pure tm
-            Just tm' => do
-              logTerm "eval.eta" 10 "  Success!" tm'
-              pure tm'
-        _ => pure tm
-
 getValArity : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} -> Defs -> Env Term vars -> NF vars -> Core Nat
 getValArity defs env (NBind fc x (Pi {}) sc)
     = pure (S !(getValArity defs env !(applyScope defs sc (toClosure defaultOpts env (Erased fc Placeholder)))))
@@ -516,8 +484,6 @@ export
 normalisePrims : {auto c : Ref Ctxt Defs} -> {0 vs : Scope} ->
                  -- view to check whether an argument is a constant
                  (arg -> Maybe Constant) ->
-                 -- list of primitives
-                 List Name ->
                  -- view of the potential redex
                  (n : Name) ->          -- function name
                  (args : List arg) ->   -- arguments from inside out (arg1, ..., argk)
@@ -526,12 +492,10 @@ normalisePrims : {auto c : Ref Ctxt Defs} -> {0 vs : Scope} ->
                  Env Term vs ->         -- evaluation environment
                  -- output only evaluated if primitive
                  Core (Maybe (Term vs))
-normalisePrims viewConstant prims n args tm env
-   = do let True = isPrimName prims !(getFullName n) -- is a primitive
+normalisePrims viewConstant n args tm env
+   = do let Just _ = last' args >>= viewConstant -- its last argument is a constant
               | _ => pure Nothing
-        let (mc :: _) = reverse args -- with at least one argument
-              | _ => pure Nothing
-        let (Just _) = viewConstant mc -- that is a constant
+        let True = isPrimName !getPrimitiveNames !(getFullName n) -- is a primitive
               | _ => pure Nothing
         -- A literal is its one form where its type writes its values as the
         -- literal is, at every magnitude; one its type's conversion builds
@@ -590,15 +554,15 @@ normalisePrims viewConstant prims n args tm env
 ||| is one term, its count, whether its type was known where it was
 ||| written or learned after.
 export
-settleLiterals : {auto c : Ref Ctxt Defs} -> {0 vs : Scope} -> List Name -> Env Term vs -> Term vs -> Core (Term vs)
-settleLiterals prims env (Bind fc x b sc)
-    = do b' <- traverse (settleLiterals prims env) b
-         pure (Bind fc x b' !(settleLiterals prims (b' :: env) sc))
-settleLiterals prims env tm@(App _ _ _)
+settleLiterals : {auto c : Ref Ctxt Defs} -> {0 vs : Scope} -> Env Term vs -> Term vs -> Core (Term vs)
+settleLiterals env (Bind fc x b sc)
+    = do b' <- traverse (settleLiterals env) b
+         pure (Bind fc x b' !(settleLiterals (b' :: env) sc))
+settleLiterals env tm@(App _ _ _)
     = do let (f, args) = spine [] tm
-         Nothing <- settled f (map snd args)
+         Nothing <- settled f args
            | Just v => pure v
-         pure (applyStackWithFC !(settleLiterals prims env f) !(traverse settleArg args))
+         pure (applyStackWithFC !(settleLiterals env f) !(traverse settleArg args))
   where
     -- An application's head and its arguments, each with its own location,
     -- read in one walk down the spine, so each application is visited once.
@@ -607,7 +571,7 @@ settleLiterals prims env tm@(App _ _ _)
     spine acc t = (t, acc)
 
     settleArg : (FC, Term vs) -> Core (FC, Term vs)
-    settleArg (fc, a) = map (MkPair fc) (settleLiterals prims env a)
+    settleArg (fc, a) = map (MkPair fc) (settleLiterals env a)
 
     constantOf : Term vs -> Maybe Constant
     constantOf (PrimVal _ c) = Just c
@@ -616,11 +580,11 @@ settleLiterals prims env tm@(App _ _ _)
     -- A conversion (`fromInteger`, `fromString`, ...) applied to its type,
     -- its implementation and a constant, at a type that writes its values
     -- as the literal is.
-    settled : Term vs -> List (Term vs) -> Core (Maybe (Term vs))
-    settled (Ref _ Func n) args@(_ :: _ :: _) = normalisePrims constantOf prims n args tm env
+    settled : Term vs -> List (FC, Term vs) -> Core (Maybe (Term vs))
+    settled (Ref _ Func n) args@(_ :: _ :: _) = normalisePrims (constantOf . snd) n args tm env
     settled _ _ = pure Nothing
-settleLiterals prims env (As fc s a p) = pure (As fc s !(settleLiterals prims env a) !(settleLiterals prims env p))
-settleLiterals prims env (TDelayed fc r t) = pure (TDelayed fc r !(settleLiterals prims env t))
-settleLiterals prims env (TDelay fc r ty t) = pure (TDelay fc r !(settleLiterals prims env ty) !(settleLiterals prims env t))
-settleLiterals prims env (TForce fc r t) = pure (TForce fc r !(settleLiterals prims env t))
-settleLiterals prims env tm = pure tm
+settleLiterals env (As fc s a p) = pure (As fc s !(settleLiterals env a) !(settleLiterals env p))
+settleLiterals env (TDelayed fc r t) = pure (TDelayed fc r !(settleLiterals env t))
+settleLiterals env (TDelay fc r ty t) = pure (TDelay fc r !(settleLiterals env ty) !(settleLiterals env t))
+settleLiterals env (TForce fc r t) = pure (TForce fc r !(settleLiterals env t))
+settleLiterals env tm = pure tm

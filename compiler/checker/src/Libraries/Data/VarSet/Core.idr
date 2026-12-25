@@ -28,28 +28,8 @@ isEmpty : VarSet vs -> Bool
 isEmpty = NatSet.isEmpty
 
 export %inline
-size : VarSet vs -> Nat
-size = NatSet.size
-
-export %inline
 insert : Var vs -> VarSet vs -> VarSet vs
 insert (MkVar {varIdx} _) = NatSet.insert varIdx
-
-export %inline
-delete : Var vs -> VarSet vs -> VarSet vs
-delete (MkVar {varIdx} _) = NatSet.delete varIdx
-
-export %inline
-full : SizeOf vs -> VarSet vs
-full p = NatSet.allLessThan p.size
-
-export %inline
-union : VarSet vs -> VarSet vs -> VarSet vs
-union = NatSet.union
-
-export %inline
-toList : {vs : Scope} -> VarSet vs -> List (Var vs)
-toList = mapMaybe (`isDeBruijn` vs) . NatSet.toList
 
 -- Pop the zero (whether or not in the set) and shift all the
 -- other positions by -1 (useful when coming back from under

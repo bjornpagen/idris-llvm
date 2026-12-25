@@ -96,13 +96,9 @@ extendSyn newsyn
          -- private fixities from the one we are importing.
          -- We keep the local private fixities since they are visible in the
          -- current file.
-         let filteredFixities = removePrivate (fixities newsyn)
-         put Syn ({ fixities $= merge filteredFixities,
+         put Syn ({ fixities $= mergeDirectFilter ((/= Private) . vis) (fixities newsyn),
                     ifaces $= merge (ifaces newsyn) }
                   syn)
-  where
-    removePrivate : ANameMap FixityInfo -> ANameMap FixityInfo
-    removePrivate = fromList . filter ((/= Private) . vis . snd) . toList
 
 ||| The side of its operand an operator is written on: before it, or
 ||| between two.
@@ -481,7 +477,7 @@ mutual
               (POp fc (MkFCVal op.fc $ NoBinder arg) op (PRef fc (MN (known Karg) 0))))
   desugarB side ps (PSearch fc) = pure $ ISearch fc
   desugarB side ps (PPrimVal fc (BI x))
-      = case !fromIntegerName of
+      = case (!getPrimNames).fromIntegerName of
              Nothing =>
                 pure $ IAlternative fc (UniqueDefault (IPrimVal fc (BI x)))
                                 [IPrimVal fc (BI x),
@@ -490,14 +486,14 @@ mutual
                let vfc = virtualiseFC fc in
                pure $ IApp vfc (IVar vfc fi) (IPrimVal fc (BI x))
   desugarB side ps (PPrimVal fc (Ch x))
-      = case !fromCharName of
+      = case (!getPrimNames).fromCharName of
              Nothing =>
                 pure $ IPrimVal fc (Ch x)
              Just f =>
                let vfc = virtualiseFC fc in
                pure $ IApp vfc (IVar vfc f) (IPrimVal fc (Ch x))
   desugarB side ps (PPrimVal fc (Db x))
-      = case !fromDoubleName of
+      = case (!getPrimNames).fromDoubleName of
              Nothing =>
                 pure $ IPrimVal fc (Db x)
              Just f =>
@@ -507,18 +503,18 @@ mutual
   desugarB side ps (PQuote fc tm)
       = do let q = IQuote fc !(desugarB side ps tm)
            case side of
-                AnyExpr => pure $ maybeIApp fc !fromTTImpName q
+                AnyExpr => pure $ maybeIApp fc (!getPrimNames).fromTTImpName q
                 _ => pure q
   desugarB side ps (PQuoteName fc n)
       = do let q = IQuoteName fc n
            case side of
-                AnyExpr => pure $ maybeIApp fc !fromNameName q
+                AnyExpr => pure $ maybeIApp fc (!getPrimNames).fromNameName q
                 _ => pure q
   desugarB side ps (PQuoteDecl fc x)
       = do xs <- traverse (desugarDecl ps) x
            let dls = IQuoteDecl fc (concat xs)
            case side of
-                AnyExpr => pure $ maybeIApp fc !fromDeclsName dls
+                AnyExpr => pure $ maybeIApp fc (!getPrimNames).fromDeclsName dls
                 _ => pure dls
   desugarB side ps (PUnquote fc tm)
       = pure $ IUnquote fc !(desugarB side ps tm)
@@ -535,17 +531,17 @@ mutual
            throw (GenericMsg fc "? is not a valid pattern")
          pure $ Implicit fc False
   desugarB side ps (PMultiline fc hashtag indent lines)
-      = pure $ maybeIApp fc !fromStringName !(expandString side ps fc hashtag !(trimMultiline fc indent lines))
+      = pure $ maybeIApp fc (!getPrimNames).fromStringName !(expandString side ps fc hashtag !(trimMultiline fc indent lines))
 
   -- We only add `fromString` if we are looking at a plain string literal.
   -- Interpolated string literals don't have a `fromString` call since they
   -- are always concatenated with other strings and therefore can never use
   -- another `fromString` implementation that differs from `id`.
   desugarB side ps (PString fc hashtag [])
-      = pure $ maybeIApp fc !fromStringName (IPrimVal fc (Str ""))
+      = pure $ maybeIApp fc (!getPrimNames).fromStringName (IPrimVal fc (Str ""))
   desugarB side ps (PString fc hashtag [StrLiteral fc' str])
       = case unescape hashtag str of
-             Just str => pure $ maybeIApp fc !fromStringName (IPrimVal fc' (Str str))
+             Just str => pure $ maybeIApp fc (!getPrimNames).fromStringName (IPrimVal fc' (Str str))
              Nothing => throw (GenericMsg fc "Invalid escape sequence: \{show str}")
   desugarB side ps (PString fc hashtag strs)
       = expandString side ps fc hashtag strs
@@ -631,6 +627,7 @@ mutual
                foldl (\r, (fc, proj) => PApp fc (PRef fc proj) r) var projs
   desugarB side ps (PWithUnambigNames fc ns rhs)
       = IWithUnambigNames fc ns <$> desugarB side ps rhs
+  desugarB side ps (PRelocated fc tm) = substLoc fc <$> desugarB side ps tm
 
   desugarUpdate : {auto s : Ref Syn SyntaxInfo} ->
                   {auto b : Ref Bang BangData} ->
@@ -1068,7 +1065,7 @@ mutual
   verifyTotalityModifiers fc opts =
     when (count isTotalityReq opts > 1) $ do
       let totalities = sort $ mapMaybe extractTotality opts
-      let dedupTotalities = dedup totalities
+      let dedupTotalities = nub totalities
       defaultTotality <- getDefaultTotalityOption
       throw $ GenericMsgSol fc "Multiple totality modifiers" "Possible solutions" $
         catMaybes $
@@ -1451,13 +1448,13 @@ interpretPragma _ _ _ (PrefixRecordProjectionsPragma b) = setPrefixRecordProject
 interpretPragma _ _ _ (NFMetavarThresholdPragma n) = setNFThreshold n
 interpretPragma fc _ _ (PairNamesPragma ty fstn sndn) = setPair fc ty fstn sndn
 interpretPragma fc _ _ (RewriteNamePragma eq rw) = setRewrite fc eq rw
-interpretPragma _ _ _ (PrimIntegerPragma n) = setFromInteger n
-interpretPragma _ _ _ (PrimStringPragma n) = setFromString n
-interpretPragma _ _ _ (PrimCharPragma n) = setFromChar n
-interpretPragma _ _ _ (PrimDoublePragma n) = setFromDouble n
-interpretPragma _ _ _ (PrimTTImpPragma n) = setFromTTImp n
-interpretPragma _ _ _ (PrimNamePragma n) = setFromName n
-interpretPragma _ _ _ (PrimDeclsPragma n) = setFromDecls n
+interpretPragma _ _ _ (PrimIntegerPragma n) = setPrimNames { fromIntegerName := Just n }
+interpretPragma _ _ _ (PrimStringPragma n) = setPrimNames { fromStringName := Just n }
+interpretPragma _ _ _ (PrimCharPragma n) = setPrimNames { fromCharName := Just n }
+interpretPragma _ _ _ (PrimDoublePragma n) = setPrimNames { fromDoubleName := Just n }
+interpretPragma _ _ _ (PrimTTImpPragma n) = setPrimNames { fromTTImpName := Just n }
+interpretPragma _ _ _ (PrimNamePragma n) = setPrimNames { fromNameName := Just n }
+interpretPragma _ _ _ (PrimDeclsPragma n) = setPrimNames { fromDeclsName := Just n }
 interpretPragma fc _ _ (OverloadablePragma n) = setNameFlag fc n Overloadable
 interpretPragma _ _ _ (ExtensionPragma e) = setExtension e
 interpretPragma _ _ _ (DefaultTotalityPragma tot) = setDefaultTotalityOption tot

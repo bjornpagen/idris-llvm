@@ -52,7 +52,8 @@ record LiterateStyle where
   ||| The pairs of start and end tags for code blocks.
   deliminators : List (String, String)
 
-  ||| Line markers that indicate a line contains code.
+  ||| Line markers that indicate a line contains code, none with a space at
+  ||| either end.
   line_markers : List String
 
   ||| Recognised file extensions.
@@ -118,87 +119,6 @@ findFirstLastNL src lo hi = go lo (minus hi lo) Nothing
           Just (f, _)  => go (S cur) r (Just (f, cur))
       else go (S cur) r acc
 
-||| Trim leading and trailing `isSpace` (ASCII whitespace + UTF-8 NBSP) from `[lo .. hi)`.
-trimSliceBounds : {n : Nat} -> Vector n Bits8 -> (lo, hi : Nat) -> (Nat, Nat)
-trimSliceBounds src lo hi =
-  let lo' = trimL lo (minus hi lo)
-      hi' = trimR lo' hi (minus hi lo')
-  in (lo', hi')
-  where
-    trimL : (p, rem : Nat) -> Nat
-    trimL p Z = p
-    trimL p (S r) =
-      let b = peekByte src p in
-      if isAsciiSpace b then trimL (S p) r
-      else if b == 0xC2 && isUtf8Nbsp src p b then
-        case r of
-          Z    => p
-          S r' => trimL (S (S p)) r'
-      else p
-
-    trimR : (loBound, hiCur, rem : Nat) -> Nat
-    trimR _ hiCur Z = hiCur
-    trimR loBound hiCur (S r) =
-      let p1 = minus hiCur 1
-          b1 = peekByte src p1
-      in if isAsciiSpace b1 then trimR loBound p1 r
-         else if b1 == 0xA0 && p1 > loBound && peekByte src (minus p1 1) == 0xC2 then
-           case r of
-             Z    => hiCur
-             S r' => trimR loBound (minus p1 1) r'
-         else hiCur
-
-||| Check byte-for-byte equality of `src[a..a+len)` and `pat[b..b+len)`.
-slicesEq : {n, m : Nat} -> Vector n Bits8 -> (a : Nat) -> Vector m Bits8 -> (b, len : Nat) -> Bool
-slicesEq _ _ _ _ Z = True
-slicesEq src a pat b (S r) = peekByte src a == peekByte pat b && slicesEq src (S a) pat (S b) r
-
-||| Count Unicode scalars in `bytes[lo..hi)`.
-countScalars : {n : Nat} -> Vector n Bits8 -> (lo, hi : Nat) -> Nat
-countScalars {n} src lo hi = go lo (minus hi lo) 0
-  where
-    go : (p, rem, acc : Nat) -> Nat
-    go _ Z acc = acc
-    go p (S r) acc =
-      let b = peekByte src p in
-      if b < 0x80 then go (S p) r (S acc)
-      else if b < 0xE0 then
-        case r of
-          S r1 => go (p + 2) r1 (S acc)
-          _    => S acc
-      else if b < 0xF0 then
-        case r of
-          S (S r2) => go (p + 3) r2 (S acc)
-          _        => S acc
-      else
-        case r of
-          S (S (S r3)) => go (p + 4) r3 (S acc)
-          _            => S acc
-
-||| Skip `k` Unicode scalars forward from `p` (bounded by `hi`).
-skipScalars : {n : Nat} -> Vector n Bits8 -> (p, hi, k : Nat) -> Nat
-skipScalars _ p _ Z = p
-skipScalars {n} src p hi (S k) =
-  if p >= hi then hi
-  else let w = scalarStep n p (peekByte src p)
-           nxt = p + w
-       in if nxt >= hi then hi else skipScalars src nxt hi k
-
-record CompiledMarker where
-  constructor MkCompiledMarker
-  raw        : SourceBytes
-  trimStart  : Nat
-  trimLen    : Nat
-  trimChars  : Nat
-
-compileMarker : String -> CompiledMarker
-compileMarker s =
-  let sb@(MkSourceBytes len bytes _) = utf8Bytes s
-      (t0, t1) = trimSliceBounds bytes 0 len
-      tLen = minus t1 t0
-      tChars = countScalars bytes t0 t1
-  in MkCompiledMarker sb t0 tLen tChars
-
 ||| Match one newline (`\r\n`, `\r`, or `\n`) at `p`, returning end offset.
 matchNLBytes : {n : Nat} -> Vector n Bits8 -> (p : Nat) -> Maybe Nat
 matchNLBytes {n} src p =
@@ -218,6 +138,13 @@ matchSpaceBytes {n} src p =
        else if b == 0xC2 && isUtf8Nbsp src p b then Just (S (S p))
        else Nothing
 
+||| The end of the `isSpace` characters from `p`, looking at no more than `rem`.
+skipSpaces : {n : Nat} -> Vector n Bits8 -> (p, rem : Nat) -> Nat
+skipSpaces _ p Z = p
+skipSpaces src p (S r) = case matchSpaceBytes src p of
+  Just q  => skipSpaces src q r
+  Nothing => p
+
 ||| Given a 'literate specification' extract the code from the
 ||| literate source file (`litStr`) that follows the presented style.
 extractCode : (specification : LiterateStyle)
@@ -226,7 +153,7 @@ extractCode : (specification : LiterateStyle)
 extractCode (MkLitStyle delims markers _) str =
   let sb@(MkSourceBytes n src _) = utf8Bytes str
       cdelims = map (\(l, r) => (utf8Bytes l, utf8Bytes r)) delims
-      cmarkers = map compileMarker markers
+      cmarkers = map utf8Bytes markers
       MkBang out =
         withCapacity (max 16 n) (the Bits8 0) (\v =>
           loop src cdelims cmarkers 0 (MkBB v) (wellFounded (minus n 0)))
@@ -249,29 +176,26 @@ extractCode (MkLitStyle delims markers _) str =
             in Just (afterClose, findFirstLastNL src p effEnd)
       else tryDelims src rest p
 
-    tryMarkers : {n : Nat} -> Vector n Bits8 -> List CompiledMarker -> (p : Nat) ->
-                 Maybe (Nat, Nat, Bool) -- (endPos, codeStart, emitOnlyNewline)
+    -- The end of a marked line, and where its code starts if it has any.
+    tryMarkers : {n : Nat} -> Vector n Bits8 -> List SourceBytes -> (p : Nat) ->
+                 Maybe (Nat, Maybe Nat)
     tryMarkers _ [] _ = Nothing
-    tryMarkers {n} src (m :: rest) p =
-      let MkSourceBytes ml mb _ = m.raw in
+    tryMarkers {n} src (MkSourceBytes ml mb _ :: rest) p =
       if ml > 0 && matchVecAt src p mb then
         let afterM = p + ml in
         case matchNLBytes src afterM of
-          Just endP => Just (endP, endP, True)
+          Just endP => Just (endP, Nothing)
           Nothing =>
             case matchSpaceBytes src afterM of
               Nothing => tryMarkers src rest p
-              Just afterSp =>
-                let endP = scanUntilNL src afterSp (minus n afterSp)
-                    (t0, t1) = trimSliceBounds src p endP
-                in if minus t1 t0 == m.trimLen && slicesEq src t0 mb m.trimStart m.trimLen
-                     then Just (endP, endP, True)
-                     else let codeStart = skipScalars src p endP (S m.trimChars) in
-                          Just (endP, codeStart, False)
+              Just codeStart =>
+                let endP = scanUntilNL src codeStart (minus n codeStart)
+                    blank = skipSpaces src codeStart (minus endP codeStart) >= endP
+                in Just (endP, if blank then Nothing else Just codeStart)
       else tryMarkers src rest p
 
     loop : {n : Nat} -> Vector n Bits8 -> List (SourceBytes, SourceBytes) ->
-           List CompiledMarker -> (p : Nat) -> (1 _ : ByteBuf) ->
+           List SourceBytes -> (p : Nat) -> (1 _ : ByteBuf) ->
            (0 _ : Accessible LT (minus n p)) -> !* String
     loop {n} src cdelims cmarkers p bb (Access rec) =
       if p >= n then freezeBB bb
@@ -293,8 +217,8 @@ extractCode (MkLitStyle delims markers _) str =
                stepNext endP bb'
              Nothing =>
                case tryMarkers src cmarkers p of
-                 Just (endP, _, True) => stepNext endP (pushB 10 bb)
-                 Just (endP, codeStart, False) =>
+                 Just (endP, Nothing) => stepNext endP (pushB 10 bb)
+                 Just (endP, Just codeStart) =>
                    stepNext endP (appendSlice src codeStart (minus endP codeStart) bb)
                  Nothing =>
                    let b = peekByte src p in
@@ -302,10 +226,7 @@ extractCode (MkLitStyle delims markers _) str =
                    else if b == 13 then
                      let nxt = if S p < n && peekByte src (S p) == 10 then S (S p) else S p in
                      stepNext nxt bb
-                   else
-                     let p1 = p + scalarStep n p b
-                         endP = scanUntilNL src p1 (minus n p1)
-                     in stepNext endP bb
+                   else stepNext (scanUntilNL src p (minus n p)) bb
 
 ||| Synonym for `extractCode`.
 export

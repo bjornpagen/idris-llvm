@@ -47,6 +47,10 @@ parameters {auto c : Ref Ctxt Defs}
   getUnquoteBind : PiBindData RawImp -> Core (PiBindData RawImp)
   getUnquoteBind (MkPiBindData info ty) = MkPiBindData <$> getUnquoteInfo info <*> getUnquote ty
 
+  getUnquoteAlt : AltType -> Core AltType
+  getUnquoteAlt (UniqueDefault t) = map UniqueDefault (getUnquote t)
+  getUnquoteAlt alt = pure alt
+
   getUnquoteClause : ImpClause -> Core ImpClause
 
   getUnquoteClauses : List ImpClause -> Core (List ImpClause)
@@ -93,7 +97,6 @@ parameters {auto c : Ref Ctxt Defs}
 
   getUnquoteRecord : ImpRecordData Name -> Core (ImpRecordData Name)
   getUnquoteRecord (MkImpRecord (MkWithName tyn params) (MkWithNameOpts con opts fields))
-        -- unlike before, we are also unquoting the default value, maybe this is important?
       = pure $ MkImpRecord (MkWithName tyn !(getUnquoteParams params))
                            (MkWithNameOpts con opts !(getUnquoteFields fields))
 
@@ -128,9 +131,9 @@ parameters {auto c : Ref Ctxt Defs}
   getUnquoteDecl d = pure d
 
   getUnquote (IPi fc rig p n arg ret)
-      = pure $ IPi fc rig p n !(getUnquote arg) !(getUnquote ret)
+      = pure $ IPi fc rig !(getUnquoteInfo p) n !(getUnquote arg) !(getUnquote ret)
   getUnquote (ILam fc rig p n arg sc)
-      = pure $ ILam fc rig p n !(getUnquote arg) !(getUnquote sc)
+      = pure $ ILam fc rig !(getUnquoteInfo p) n !(getUnquote arg) !(getUnquote sc)
   getUnquote (ILet fc lhsFC rig n ty val sc)
       = pure $ ILet fc lhsFC rig n !(getUnquote ty) !(getUnquote val) !(getUnquote sc)
   getUnquote (ICase fc opts sc ty cs)
@@ -150,11 +153,9 @@ parameters {auto c : Ref Ctxt Defs}
   getUnquote (IWithApp fc f a)
       = pure $ IWithApp fc !(getUnquote f) !(getUnquote a)
   getUnquote (IAlternative fc at as)
-      = pure $ IAlternative fc at !(getUnquotes as)
+      = pure $ IAlternative fc !(getUnquoteAlt at) !(getUnquotes as)
   getUnquote (ITypeOrValue fc (PairOf l r))
       = pure $ ITypeOrValue fc (PairOf !(getUnquote l) !(getUnquote r))
-  getUnquote (ITypeOrValue fc UnitOf)
-      = pure $ ITypeOrValue fc UnitOf
   getUnquote (ITypeOrValue fc (DPairOf opFC nameFC n r))
       = pure $ ITypeOrValue fc (DPairOf opFC nameFC n !(getUnquote r))
   getUnquote (IRewrite fc f a)
@@ -175,6 +176,9 @@ parameters {auto c : Ref Ctxt Defs}
       = pure $ IForce fc !(getUnquote t)
   getUnquote (IQuote fc t)
       = pure $ IQuote fc !(getUnquote t)
+  getUnquote (IQuoteDecl fc ds) = IQuoteDecl fc <$> getUnquoteDecls ds
+  getUnquote (IUnifyLog fc lvl t) = IUnifyLog fc lvl <$> getUnquote t
+  getUnquote (IWithUnambigNames fc ns t) = IWithUnambigNames fc ns <$> getUnquote t
   getUnquote (IUnquote fc tm)
       = do qv <- genVarName (known Kq)
            update Unq ((qv, fc, tm) ::)
@@ -200,12 +204,8 @@ bindUnqs : {vars : _} ->
            Core (Term vars)
 bindUnqs [] _ _ _ _ tm = pure tm
 bindUnqs ((qvar, fc, esctm) :: qs) rig elabinfo nest env tm
-    = do defs <- get Ctxt
-         Just (idx, gdef) <- lookupCtxtExactI (reflectionttimp KTTImp) (gamma defs)
-              | _ => throw (UndefinedName fc (reflectionttimp KTTImp))
-         (escv, escty) <- check rig elabinfo nest env esctm
-                                (Just (gnf env (Ref fc (TyCon 0)
-                                           (Resolved idx))))
+    = do ttimp <- getCon fc !(get Ctxt) (reflectionttimp KTTImp)
+         (escv, escty) <- check rig elabinfo nest env esctm (Just (gnf env ttimp))
          sc <- bindUnqs qs rig elabinfo nest env tm
          pure (Bind fc qvar (Let fc (rigMult top rig) escv !(getTerm escty))
                     (refToLocal qvar qvar sc))

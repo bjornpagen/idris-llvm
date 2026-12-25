@@ -16,7 +16,6 @@ import Core.Binary
 import Core.BuildKey
 import Core.Context.Log
 import Core.Directory
-import Core.InitPrimitives
 import Core.Options
 import Core.UnifyState
 import Hash.KT128
@@ -158,7 +157,6 @@ data DepGraphFact
 public export
 record CheckedSnapshot where
   constructor MkCheckedSnapshot
-  orderedMods  : List ModuleIdent
   dependencies : List String
   declarations : List (Name, FC)
   buildKeys    : SortedMap ModuleIdent BuildKey
@@ -188,7 +186,7 @@ reportGoals report = do
         Hole n flags => unless flags.implbind $ report fc name n gd.type
         _ => pure ()
 
-data Discovery = Declared FileName | Visiting | Settled
+data Discovery = Declared (Maybe FileName) | Visiting | Settled
 data Work = Discover ModuleIdent | Finish PlannedMod
 
 resolveSnapshotSource : {auto c : Ref Ctxt Defs} ->
@@ -215,7 +213,8 @@ resolveSnapshotSource snap declaredPath ident =
 
 ||| Walk the full local dependency graph starting from `roots` using one
 ||| snapshot resolver (overlays before disk), catching cycles and preserving
-||| exact header import order (including implicit `Prelude`).
+||| exact header import order (including implicit `Prelude`). An import without
+||| a source is a package's; a root without one is missing.
 export
 walkSnapshot : {auto c : Ref Ctxt Defs} ->
                {auto o : Ref ROpts REPLOpts} ->
@@ -223,11 +222,7 @@ walkSnapshot : {auto c : Ref Ctxt Defs} ->
                List (ModuleIdent, Maybe FileName) ->
                Core (List PlannedMod, Nat)
 walkSnapshot snap roots =
-  let declared = foldr (\(nm, mp), acc =>
-                          case mp of
-                            Just f  => SortedMap.insert nm (Declared f) acc
-                            Nothing => acc)
-                       SortedMap.empty roots
+  let declared = foldr (\(nm, mp), acc => SortedMap.insert nm (Declared mp) acc) SortedMap.empty roots
   in go (map (Discover . fst) roots) declared [] 0
   where
     active : Work -> Maybe ModuleIdent
@@ -244,22 +239,22 @@ walkSnapshot snap roots =
         Just Visiting =>
           let chain = takeWhile (/= ident) (mapMaybe active rest)
           in throw (CyclicImports (ident :: reverse chain ++ [ident]))
-        Just (Declared file) => expand (Just file) ident rest seen done hdrs
-        Nothing => expand Nothing ident rest seen done hdrs
+        Just (Declared file) => do
+          Just source <- resolveSnapshotSource snap file ident
+            | Nothing => throw (ModuleNotFound EmptyFC ident)
+          expand source
+        Nothing => do
+          Just source <- resolveSnapshotSource snap Nothing ident
+            | Nothing => go rest (SortedMap.insert ident Settled seen) done hdrs
+          expand source
       where
-        expand : Maybe FileName -> ModuleIdent -> List Work ->
-                 SortedMap ModuleIdent Discovery -> List PlannedMod -> Nat ->
-                 Core (List PlannedMod, Nat)
-        expand mDeclared nm remaining s acc hCount = do
-          Just (path, sb, isOv) <- resolveSnapshotSource snap mDeclared nm
-            | Nothing => go remaining (SortedMap.insert nm Settled s) acc hCount
-          header <- headerFrom path nm sb
+        expand : (String, SourceBuf, Bool) -> Core (List PlannedMod, Nat)
+        expand (path, sb, isOv) = do
+          header <- headerFrom path ident sb
           let deps = map (.path) header.imports
-              close = Finish (MkPlannedMod path nm sb header.imports isOv)
-          go (foldr ((::) . Discover) (close :: remaining) deps)
-             (SortedMap.insert nm Visiting s)
-             acc
-             (S hCount)
+              close = Finish (MkPlannedMod path ident sb header.imports isOv)
+          go (foldr ((::) . Discover) (close :: rest) deps)
+             (SortedMap.insert ident Visiting seen) done (S hdrs)
 
 ------------------------------------------------------------------------------
 -- Single Installed-Dependency Identity Lookup & Disk/Memory Reuse Decision
@@ -355,7 +350,6 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
           ignore (readAsMain mainIdent rootFile.file)
       localDeps = mapMaybe (\m => if Just m.modIdent == primaryRoot then Nothing else Just m.modFile) mods
   pure (MkCheckedSnapshot
-          (map (.modIdent) mods)
           localDeps
           rootDecls
           keys
@@ -381,14 +375,14 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
     stepMods _ _ _ [] keys df decls ws st rootStore =
       pure (keys, df, decls, ws, st, rootStore)
     stepMods rootSet num totalLen (m :: ms) keys df decls ws st rootStore = do
+      setCurrentElabSource m.modSource
       let isRoot = maybe (SortedSet.contains m.modIdent rootSet) (== m.modIdent) primaryRoot
           directDepIds = map (.path) m.modImports
       defs0 <- get Ctxt
       depEntries <- traverse (resolveDep keys) m.modImports
       let effNativeKey = snap.nativeSourceKey <+> defs0.options.session.nativeSourceKey
-          semOpts = semanticBuildOpts ttcVersion defs0.options.session defs0.options.elabDirectives effNativeKey
           litCls  = classifyLitSource m.modFile
-      (bkey, srcBytes) <- coreLift (computeBuildKey semOpts m.modIdent litCls m.modSource depEntries)
+      (bkey, srcBytes) <- coreLift (computeBuildKey ttcVersion defs0.options.session effNativeKey m.modIdent litCls m.modSource depEntries)
       ttcFile <- moduleFileName m.modIdent "ttc"
       choice <- decideReuse policy obs memCache isRoot m.fromOverlay m.modIdent bkey ttcFile
       let stHash = { bytesHashed $= (+ srcBytes) } st
@@ -405,13 +399,9 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
           let st' = { modulesReusedDisk $= S, imagesLoaded $= S } stHash
           stepMods rootSet (S num) totalLen ms keys' df' decls ws st' rootStore
         MustElaborate => do
-          clearCtxt
-          addPrimitives
-          lazyActive True
-          setUnboundImplicits True
+          resetContext
           u <- newRef UST initUState
           dl <- newRef DLY (the DelayedElabs [])
-          put Syn initSyntax
           let pad = minus (length (show totalLen)) (length (show num))
               msgPrefix : Doc IdrisAnn
                 = pretty0 (replicate pad ' ') <+> byShow num <+> slash <+> byShow totalLen <+> colon

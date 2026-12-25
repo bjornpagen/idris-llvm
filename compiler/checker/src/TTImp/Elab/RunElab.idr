@@ -23,29 +23,6 @@ import TTImp.Unelab
 reflectionNS : Namespace
 reflectionNS = nsOf [known KLanguage, known KReflection]
 
--- Subset refusals (`Unsupported`, `ProgramRefused`) are compiler boundaries,
--- not elaboration failures: catching one in `Try` would take the fallback
--- branch for a construct upstream Idris 2 accepts, contradicting upstream
--- semantics.
-total
-refusal : Error -> Maybe Error
-refusal e@(Unsupported {}) = Just e
-refusal e@ProgramRefused = Just e
-refusal (Fatal err) = refusal err
-refusal (WhenUnifying _ _ _ _ _ err) = refusal err
-refusal (InType _ _ err) = refusal err
-refusal (InCon _ err) = refusal err
-refusal (InLHS _ _ err) = refusal err
-refusal (InRHS _ _ err) = refusal err
-refusal (AllFailed errs) = firstRefusal errs
-  where
-    firstRefusal : List (Maybe Name, Error) -> Maybe Error
-    firstRefusal [] = Nothing
-    firstRefusal ((_, err) :: rest) = case refusal err of
-      Just r => Just r
-      Nothing => firstRefusal rest
-refusal _ = Nothing
-
 -- Only the pure fragment of Language.Reflection.Elab runs here. Check
 -- elaborates in the caller's scope, with its own temporary bindings, and
 -- Try runs its first branch inside a transactional `recover [dl, s]` so a
@@ -111,9 +88,8 @@ elabScript rig fc nest env (NDCon _ n _ _ args) = do
             -- back cleanly and runs the fallback instead of succeeding early.
             solveConstraintsAfter constart inTerm LastChance
             pure res)
-        (\err => case refusal err of
-                   Just r => throw r
-                   Nothing => run second)
+        (\err => do whenJust (refusal err) throw
+                    run second)
     action _ (Just KElabGetFC) [] = result fc
     action _ (Just KElabCheck) [ty, tm] = do
       defs <- get Ctxt

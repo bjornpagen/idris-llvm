@@ -4,18 +4,12 @@ module Libraries.Utils.Path
 
 import Data.List
 import Data.List1
-import Data.Maybe
-import Data.Nat
-import Data.String
-import Libraries.Utils.String
-
-import Libraries.Data.String.Extra
+import Data.SnocList
 
 %default total
 
-export infixl 5 </>, />
+export infixl 5 </>
 export infixr 7 <.>
-export infixr 7 <..>
 
 -- Every target this compiler runs on and builds for reads a path with one
 -- grammar: a name is any bytes but '/' and NUL, and '/' alone separates.
@@ -48,8 +42,9 @@ record Path where
     constructor MkPath
     ||| Whether the path contains root.
     hasRoot : Bool
-    ||| Path bodies.
-    body : List Body
+    ||| Path bodies, the last one at hand: a file name is changed, and a name
+    ||| appended, without a walk over the directories before it.
+    body : SnocList Body
     ||| Whether the path terminates with a separator.
     hasTrailSep : Bool
 
@@ -65,10 +60,6 @@ Eq Path where
   (==) (MkPath l1 l2 _) (MkPath r1 r2 _) =
     l1 == r1 && l2 == r2
 
-||| An empty path, which represents "".
-emptyPath : Path
-emptyPath = MkPath False [] False
-
 --------------------------------------------------------------------------------
 -- Show
 --------------------------------------------------------------------------------
@@ -82,13 +73,11 @@ Show Body where
 ||| Displays the path, its names separated by '/'.
 export
 Show Path where
-  show path =
-    let
-      showRoot = if path.hasRoot then "/" else ""
-      showBody = join "/" $ map show path.body
-      showTrail = if path.hasTrailSep then "/" else ""
-    in
-      showRoot ++ showBody ++ showTrail
+  show path = slash path.hasRoot ++ fastConcat (intersperse "/" (map show (path.body <>> [])))
+                                ++ slash path.hasTrailSep
+    where
+      slash : Bool -> String
+      slash present = if present then "/" else ""
 
 --------------------------------------------------------------------------------
 -- Parser
@@ -97,50 +86,6 @@ Show Path where
 -- Paths are parsed by hand, in one pass over their characters: every search
 -- for a module's TTC parses some fifty, so a lexer and a grammar built from
 -- combinators, which upstream used, were a tenth of elaboration.
-
--- A path's tokens: each '/' alone, and each run of the other characters.
-data PathToken = Separator | Text String
-
-lexPath : String -> List PathToken
-lexPath str = lexFrom [] [] (unpack str)
-  where
-    -- the text being read, its characters last first, ended before `acc`,
-    -- the tokens read before it, last first
-    ended : List Char -> List PathToken -> List PathToken
-    ended [] acc = acc
-    ended run acc = Text (pack (reverse run)) :: acc
-
-    lexFrom : List PathToken -> List Char -> List Char -> List PathToken
-    lexFrom acc run [] = reverse (ended run acc)
-    lexFrom acc run (c :: cs)
-        = if c == '/'
-             then lexFrom (Separator :: ended run acc) [] cs
-             else lexFrom acc (c :: run) cs
-
-parseBody : String -> Body
-parseBody ".." = ParentDir
-parseBody "." = CurDir
-parseBody normal = Normal normal
-
--- The names that follow the root, each run of separators between two names
--- one separator. With whether separators follow the last name.
-parseBodies : List PathToken -> (List Body, Bool)
-parseBodies = bodiesFrom [] False
-  where
-    bodiesFrom : List Body -> (trailSep : Bool) -> List PathToken -> (List Body, Bool)
-    bodiesFrom acc trailSep (Text text :: ts) = bodiesFrom (parseBody text :: acc) False ts
-    bodiesFrom acc trailSep (Separator :: ts) = bodiesFrom acc True ts
-    bodiesFrom acc trailSep [] = (reverse acc, trailSep)
-
--- Whether the path starts at the root, and the tokens after its leading
--- separators.
-parseRoot : List PathToken -> (Bool, List PathToken)
-parseRoot (Separator :: ts) = (True, dropSeparators ts)
-  where
-    dropSeparators : List PathToken -> List PathToken
-    dropSeparators (Separator :: rest) = dropSeparators rest
-    dropSeparators rest = rest
-parseRoot ts = (False, ts)
 
 ||| Parses a String into Path.
 |||
@@ -158,87 +103,55 @@ parseRoot ts = (False, ts)
 ||| ```
 export
 parse : String -> Path
-parse str =
-  let (root, ts) = parseRoot (lexPath str)
-      (body, trailSep) = parseBodies ts
-      body = filter (\case Normal s => trimStart s /= ""; _ => True) body
-      body = case body of
-               [] => []
-               (x::xs) => x :: delete CurDir xs
-  in MkPath root body trailSep
+parse str = case unpack str of
+    '/' :: cs => namesFrom True [<] [] cs
+    cs => namesFrom False [<] [] cs
+  where
+    -- The names before a separator or the end, `run` the characters of the
+    -- last of them, last first: none between two separators.
+    ended : SnocList Body -> (run : List Char) -> SnocList Body
+    ended names run = if all isSpace run then names else case pack (reverse run) of
+      ".." => names :< ParentDir
+      "." => if isLin names then [<CurDir] else names
+      name => names :< Normal name
+
+    namesFrom : (root : Bool) -> SnocList Body -> (run : List Char) -> List Char -> Path
+    namesFrom root names run [] = MkPath root (ended names run) (null run && isSnoc names)
+    namesFrom root names run (c :: cs)
+        = if c == '/'
+             then namesFrom root (ended names run) [] cs
+             else namesFrom root names (c :: run) cs
 
 --------------------------------------------------------------------------------
 -- Utils
 --------------------------------------------------------------------------------
 
-append' : (left : Path) -> (right : Path) -> Path
-append' left right =
-  if right.hasRoot then
-    right
-  else
-    { body := left.body ++ right.body, hasTrailSep := right.hasTrailSep } left
+-- The path with the name of its file changed, and one that names no file as
+-- it is.
+changeFileName : (String -> String) -> String -> String
+changeFileName change path = case parse path of
+  MkPath root (dir :< Normal name) _ => show (MkPath root (dir :< Normal (change name)) False)
+  _ => path
 
-splitPath' : Path -> List Path
-splitPath' path =
-  if path.hasRoot
-     then MkPath True [] False :: iterateBody (path.body) (path.hasTrailSep)
-     else iterateBody (path.body) (path.hasTrailSep)
-  where
-    iterateBody : List Body -> (trailSep : Bool) -> List Path
-    iterateBody [] _ = []
-    iterateBody [x] trailSep = [MkPath False [x] trailSep]
-    iterateBody (x::y::xs) trailSep =
-      (MkPath False [x] False) :: iterateBody (y::xs) trailSep
-
-splitParent' : Path -> Maybe (Path, Path)
-splitParent' path =
-  case path.body of
-    [] => Nothing
-    (x::xs) =>
-      let
-        parent = { body := init (x::xs), hasTrailSep := False } path
-        child = MkPath False [last (x::xs)] path.hasTrailSep
-      in
-        Just (parent, child)
-
-parent' : Path -> Maybe Path
-parent' = map fst . splitParent'
-
-fileName' : Path -> Maybe String
-fileName' path =
-  findNormal $ reverse path.body
-where
-  findNormal : List Body -> Maybe String
-  findNormal ((Normal normal)::xs) = Just normal
-  findNormal (CurDir::xs) = findNormal xs
-  findNormal _ = Nothing
-
-setFileName' : (name : String) -> Path -> Path
-setFileName' name path =
-  if isJust (fileName' path) then
-    append' (fromMaybe emptyPath $ parent' path) (parse name)
-  else
-    append' path (parse name)
-
-splitFileName : String -> (String, String)
-splitFileName name =
+-- A file name without its last extension.
+stem : String -> String
+stem name =
   case break (== '.') $ reverse $ unpack name of
-    (_, []) => (name, "")
-    (_, ['.']) => (name, "")
-    (revExt, (dot :: revStem)) =>
-      ((pack $ reverse revStem), (pack $ reverse revExt))
+    (_, []) => name
+    (_, ['.']) => name
+    (_, (dot :: revStem)) => pack $ reverse revStem
 
-||| Split a file name into a basename and a list of extensions.
+||| A file name without its extensions.
 ||| A leading dot is considered to be part of the basename.
 ||| ```
-||| splitExtensions "Path.idr"           = ("Path", ["idr"])
-||| splitExtensions "file.latex.lidr"    = ("file", ["latex", "lidr"])
-||| splitExtensions ".hidden.latex.lidr" = (".hidden", ["latex", "lidr"])
+||| basename "Path.idr"           = "Path"
+||| basename "file.latex.lidr"    = "file"
+||| basename ".hidden.latex.lidr" = ".hidden"
 ||| ```
-splitExtensions : String -> (String, List String)
-splitExtensions name = case map pack $ split (== '.') (unpack name) of
-  ("" ::: base :: exts) => ("." ++ base, exts)
-  (base ::: exts) => (base, exts)
+basename : String -> String
+basename name = case map pack $ split (== '.') (unpack name) of
+  ("" ::: base :: _) => "." ++ base
+  (base ::: _) => base
 
 --------------------------------------------------------------------------------
 -- Methods
@@ -254,41 +167,32 @@ isAbsolute = hasRoot . parse
 ||| If the path on the right is absolute, it replaces the left path.
 |||
 ||| ```idris example
-||| parse "/usr" /> "local/etc" == "/usr/local/etc"
-||| ```
-(/>) : (left : Path) -> (right : String) -> Path
-(/>) left right = append' left (parse right)
-
-||| Appends the right path to the left path.
-|||
-||| If the path on the right is absolute, it replaces the left path.
-|||
-||| ```idris example
 ||| "/usr" </> "local/etc" == "/usr/local/etc"
 ||| ```
 export
 (</>) : (left : String) -> (right : String) -> String
-(</>) left right = show $ parse left /> right
+(</>) left right =
+  let right = parse right
+      left = parse left
+  in show $ if right.hasRoot then right else { body $= (++ right.body), hasTrailSep := right.hasTrailSep } left
 
-
-||| Joins path components into one.
+||| Joins path components, names or relative paths after the first, into one.
 |||
 ||| ```idris example
 ||| joinPath ["/usr", "local/etc"] == "/usr/local/etc"
 ||| ```
 export
 joinPath : List String -> String
-joinPath xs = show $ foldl (/>) (parse "") xs
+joinPath = fastConcat . intersperse "/"
 
-||| Splits path into components.
+||| The names of a path, without its root.
 |||
 ||| ```idris example
-||| splitPath "/usr/local/etc" == ["/", "usr", "local", "etc"]
 ||| splitPath "tmp/Foo.idr" == ["tmp", "Foo.idr"]
 ||| ```
 export
 splitPath : String -> List String
-splitPath = map show . splitPath' . parse
+splitPath path = map show ((parse path).body <>> [])
 
 ||| Splits the path into parent and child.
 |||
@@ -297,17 +201,10 @@ splitPath = map show . splitPath' . parse
 ||| ```
 export
 splitParent : String -> Maybe (String, String)
-splitParent path =
-  do
-    (parent, child) <- splitParent' (parse path)
-    pure (show parent, show child)
-
-||| Returns the path without its final component, if there is one.
-|||
-||| Returns Nothing if the path terminates by a root.
-export
-parent : String -> Maybe String
-parent = map show . parent' . parse
+splitParent path = case parse path of
+  MkPath root (dir :< name) trailSep =>
+    Just (show (MkPath root dir False), show (MkPath False [<name] trailSep))
+  _ => Nothing
 
 ||| Returns a path that, when appended to base, yields target.
 |||
@@ -319,84 +216,28 @@ dropBase base target =
     let MkPath baseRoot baseBody _ = parse base
     let MkPath targetRoot targetBody targetTrialSep = parse target
     if baseRoot == targetRoot then Just () else Nothing
-    body <- dropBody baseBody targetBody
-    pure $ show $ MkPath False body targetTrialSep
+    body <- dropBody (baseBody <>> []) (targetBody <>> [])
+    pure $ show $ MkPath False ([<] <>< body) targetTrialSep
   where
     dropBody : (base : List Body) -> (target : List Body) -> Maybe (List Body)
     dropBody [] ys = Just ys
     dropBody xs [] = Nothing
     dropBody (x::xs) (y::ys) = if x == y then dropBody xs ys else Nothing
 
-||| Returns the last body of the path.
-|||
-||| If the last body is a file, this is the file name;
-||| if it's a directory, this is the directory name;
-||| if it's ".", it recurses on the previous body;
-||| if it's "..", returns Nothing.
-fileName : String -> Maybe String
-fileName  = fileName' . parse
-
-||| Extracts the list of extensions of the file name in the path.
-||| The returned value is:
-|||
-||| - Nothing, if there is no file name;
-||| - Just [], if there is no embedded ".";
-||| - Just [], if the filename begins with a "." and has no other ".";
-||| - Just es, the portions between the "."s (excluding a potential leading one).
-export
-extensions : String -> Maybe (List String)
-extensions path = snd . splitExtensions <$> fileName path
-
-||| Appends a extension to the path.
-|||
-||| If there is no file name, the path will not change;
-||| if the path has no extension, the extension will be appended;
-||| if the given extension is empty, the extension of the path will be dropped;
-||| otherwise, the extension will be replaced.
+||| Gives the path's file name the extension, which is written without its
+||| dot, in place of its last one. If there is no file name, the path will not
+||| change.
 |||
 ||| ```idris example
 ||| "/tmp/Foo" <.> "idr" == "/tmp/Foo.idr"
 ||| ```
 export
 (<.>) : String -> (extension : String) -> String
-(<.>) path ext =
-  let
-    path' = parse path
-    ext = pack $ dropWhile (\char => char == '.' || isSpace char) (unpack ext)
-    ext = if ext == "" then "" else "." ++ ext
-  in
-    case fileName' path' of
-      Just name =>
-        let (stem, _) = splitFileName name in
-          show $ setFileName' (stem ++ ext) path'
-      Nothing => path
-
-||| Appends a extension to the path, replacing multiple extensions.
-|||
-||| If there is no file name, the path will not change;
-||| if the path has no extension, the extension will be appended;
-||| if the given extension is empty, all of the extensions of the path will be dropped;
-||| otherwise, the extensions will be replaced.
-|||
-||| ```idris example
-||| "/tmp/Foo.lidr.md" <.> "idr" == "/tmp/Foo.idr"
-||| ```
-(<..>) : String -> (extension : String) -> String
-(<..>) path ext =
-  let
-    path' = parse path
-    ext = pack $ dropWhile (\char => char == '.' || isSpace char) (unpack ext)
-    ext = if ext == "" then "" else "." ++ ext
-  in
-    case fileName' path' of
-      Just name =>
-        let (stem, _) = splitExtensions name in
-          show $ setFileName' (stem ++ ext) path'
-      Nothing => path
+(<.>) path ext = changeFileName (\name => stem name ++ "." ++ ext) path
 
 ||| Drops all of the extensions of a path.
 ||| ```idris example
 ||| "/tmp/Foo.lidr.md" == "/tmp/Foo"
 export
 dropExtensions : String -> String
-dropExtensions path = path <..> ""
+dropExtensions = changeFileName basename

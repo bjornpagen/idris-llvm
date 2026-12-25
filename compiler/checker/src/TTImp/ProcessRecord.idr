@@ -13,7 +13,6 @@ import TTImp.Elab.Check
 import TTImp.ProcessData
 import TTImp.TTImp
 import TTImp.TTImp.Functor
-import TTImp.TTImp.Traversals
 import TTImp.Unelab
 import TTImp.Utils
 
@@ -23,13 +22,6 @@ import Data.String
 import Data.Vect
 
 %default covering
-
--- Used to remove the holes so that we don't end up with "hole is already defined"
--- errors because they've been duplicated when forming the various types of the
--- record constructor, getters, etc.
-killHole : RawImp -> RawImp
-killHole (IHole fc str) = Implicit fc True
-killHole t = t
 
 -- Projections are only visible if the record is public export
 projVis : Visibility -> Visibility
@@ -126,7 +118,7 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
 
     nestDrop : Core (List (Name, Nat))
     nestDrop
-      = do let assoc = map (\ (n, (_, ns, _)) => (n, length ns)) (names nest)
+      = do let assoc = map (\ (n, (_, app)) => (n, length (nestedArgs app))) (names nest)
            traverse (\ (n, ns) => pure (!(toFullNames n), ns)) assoc
 
     -- Parameters may need implicit names to be bound e.g.
@@ -140,14 +132,11 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
                     Core (List ImpParameter) -- New telescope of parameters, including missing bindings
     preElabAsData tn
         = do let fc = virtualiseFC fc
-             let dataTy = IBindHere fc (PI erased) !(bindTypeNames fc [] (toList vars) (mkDataTy fc params0))
              defs <- get Ctxt
              -- Create a forward declaration if none exists
              ty <- case !(lookupTyExact tn (gamma defs)) of
                Just ty => pure ty
-               Nothing => do
-                 log "declare.record" 10 $ "Pre-declare record data type: \{show (MkImpLater fc tn dataTy)}"
-                 processDataLater [] nest env fc def_vis mbtot fc tn dataTy
+               Nothing => processDataLater [] nest env fc def_vis mbtot fc tn (mkDataTy fc params0)
              log "declare.record" 20 "Obtained type: \{show ty}"
              (_ ** (tyenv, ty)) <- dropLeadingPis vars ty Env.empty
              params <- getParameters !nestDrop [<] tyenv ty
@@ -186,7 +175,10 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
           {vs : _} -> Env Term vs -> Term vs ->
           Core (SnocList (WithRigName $ PiBindData RawImp))
         getParameters nest acc env (Bind _ n b@(Pi _ rig pinfo argTy) retTy)
-          = do let clean = mapTTImp killHole . map fullName
+          = do -- Used to remove the holes so that we don't end up with "hole is already defined"
+               -- errors because they've been duplicated when forming the various types of the
+               -- record constructor, getters, etc.
+               let clean = renameRawImp fullName (\fc, _ => Implicit fc True)
                argTy' <- unelabNest (NoSugar True) nest env argTy
                pinfo' <- case pinfo of
                            Explicit => pure Explicit

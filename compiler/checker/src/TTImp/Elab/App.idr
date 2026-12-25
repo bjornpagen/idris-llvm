@@ -16,12 +16,10 @@ import TTImp.Elab.Delayed
 import TTImp.Elab.Dot
 import TTImp.TTImp
 
-import Data.DPair
 import Data.List
 import Data.Maybe
 
 import Libraries.Data.List.Extra
-import Libraries.Data.NatSet
 import Libraries.Data.VarSet
 import Libraries.Data.WithDefault
 
@@ -88,14 +86,14 @@ getVarType : {vars : _} ->
 getVarType elabMode rigc nest env fc x
     = case lookup x (names nest) of
            Nothing => getNameType elabMode rigc env fc x
-           Just (nestn, _, tmf) =>
+           Just (nestn, app) =>
               do defs <- get Ctxt
                  let n' = fromMaybe x nestn
                  case !(lookupCtxtExact n' (gamma defs)) of
                       Nothing => throw (UndefinedName fc n')
                       Just ndef =>
                          let nt = getDefNameType ndef
-                             tm = tmf fc nt in
+                             tm = nestedTerm app fc nt in
                              do let ty = ndef.type
                                 let gty = gnfClosedWith env (getArgs tm) ty
                                 checkVisibleNS fc (fullname ndef) (collapseDefault $ visibility ndef)
@@ -564,10 +562,8 @@ parameters {vars : Scope}
              res <- checkAppWith' fntm fnty expargs autoargs namedargs kr
              cres <- Check.convert fc elabinfo env (glueBack defs env ty) expfnty
              let Nothing = constraints cres
-                | Just cs =>
-                        do cty <- getTerm expfnty
-                           ctm <- newConstant fc rig env (fst res) cty cs
-                           pure (ctm, gnf env retTy)
+                | Just cs => do ctm <- newConstant fc rig env (fst res) !(getTerm (snd res)) cs
+                                pure (ctm, snd res)
              pure res
     -- Only non-user implicit `as` bindings are allowed to be present as arguments at this stage
     checkAppWith' tm ty [] autoargs namedargs _
@@ -602,26 +598,13 @@ heldHead : FC -> Name -> (q : RigCount) -> (0 live : isErased q = False) ->
 heldHead fc n q live fn ty = Bind fc n (Let fc q fn ty) (Local fc (Just True) 0 First)
 
 -- Conversion can look through that let only along a spine of literal
--- arguments. Each step preserves the actual and its source location.
-data LiteralStep : Name -> Term vs -> Term vs -> Type where
-  Untouched : LiteralStep n t t
-  HeadOnly : (0 same : (n == k) = True) ->
-             LiteralStep n (Bind atBind k (Let bc q rhs ty) (Local lc b Z p)) rhs
-  ConstantArg : LiteralStep n f g ->
-                LiteralStep n (App atCall f (PrimVal atArg v)) (App atCall g (PrimVal atArg v))
-  UniverseArg : LiteralStep n f g ->
-                LiteralStep n (App atCall f (TType atArg u)) (App atCall g (TType atArg u))
-
+-- arguments, each kept with its source location.
 total
-literalSpine : (n : Name) -> (t : Term vs) -> Subset (Term vs) (LiteralStep n t)
-literalSpine n (App fc f (PrimVal atArg v)) =
-  let Element g kept = literalSpine n f in Element (App fc g (PrimVal atArg v)) (ConstantArg kept)
-literalSpine n (App fc f (TType atArg u)) =
-  let Element g kept = literalSpine n f in Element (App fc g (TType atArg u)) (UniverseArg kept)
-literalSpine n (Bind fc k (Let bc q f ty) (Local lc b Z p)) with (n == k) proof same
-  _ | True = Element f (HeadOnly same)
-  _ | False = Element (Bind fc k (Let bc q f ty) (Local lc b Z p)) Untouched
-literalSpine _ tm = Element tm Untouched
+literalSpine : Name -> Term vs -> Term vs
+literalSpine n (App fc f a@(PrimVal {})) = App fc (literalSpine n f) a
+literalSpine n (App fc f a@(TType {})) = App fc (literalSpine n f) a
+literalSpine n tm@(Bind _ k (Let _ _ f _) (Local _ _ Z _)) = if n == k then f else tm
+literalSpine _ tm = tm
 
 applicationHead : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
                   ElabMode -> RigCount -> FC -> Term vs -> Glued vs ->
@@ -630,8 +613,7 @@ applicationHead InExpr q fc fn ty with (isErased q) proof erasedArg
   _ | True = pure (fn, id)
   _ | False = do
     name <- genName (known Karg)
-    pure (heldHead fc name q erasedArg fn !(getTerm ty),
-          \t => let Element r _ = literalSpine name t in r)
+    pure (heldHead fc name q erasedArg fn !(getTerm ty), literalSpine name)
 applicationHead _ _ _ fn _ = pure (fn, id)
 
 export
@@ -783,8 +765,7 @@ checkApp rig elabinfo nest env fc (IAutoApp fc' fn arg) expargs autoargs namedar
 checkApp rig elabinfo nest env fc (INamedApp fc' fn nm arg) expargs autoargs namedargs exp
    = checkApp rig elabinfo nest env fc' fn expargs autoargs ((nm, arg) :: namedargs) exp
 checkApp rig elabinfo nest env fc (IVar fc' n) expargs autoargs namedargs exp
-   = do prims <- getPrimitiveNames
-        Nothing <- patternLiteral prims
+   = do Nothing <- patternLiteral
           | Just (v, exp) =>
               do let written = App fc (Ref fc' Func n) (PrimVal fc v)
                  let undecided = BadDotPattern fc env NotConstructor written written
@@ -806,23 +787,15 @@ checkApp rig elabinfo nest env fc (IVar fc' n) expargs autoargs namedargs exp
                           " to " ++ show expargs ++ "\n\tFunction type " ++
                           (show !(toFullNames fnty)) ++ "\n\tExpected app type "
                                 ++ show exptyt))
-        normalisePrims prims env
-           !(checkAppWith rig elabinfo nest env fc exp ntm nty expargs autoargs namedargs False)
+        (tm, ty) <- checkAppWith rig elabinfo nest env fc exp ntm nty expargs autoargs namedargs False
+        result <- readLiteralAt (elabMode elabinfo) tm $
+          fromMaybe tm <$> normalisePrims isIPrimVal n expargs tm env
+        pure (result, ty)
   where
-
-    normalisePrims : {vs : _} ->
-                     List Name -> Env Term vs ->
-                     (Term vs, Glued vs) ->
-                     Core (Term vs, Glued vs)
-    normalisePrims prims env (tm, ty) = do
-      result <- readLiteralAt (elabMode elabinfo) tm $
-        fromMaybe tm <$> Normalise.normalisePrims isIPrimVal prims n expargs tm env
-      pure (result, ty)
-
-    patternLiteral : List Name -> Core (Maybe (Constant, Glued vars))
-    patternLiteral prims = case (elabMode elabinfo, expargs, exp) of
+    patternLiteral : Core (Maybe (Constant, Glued vars))
+    patternLiteral = case (elabMode elabinfo, expargs, exp) of
       (InLHS _, [IPrimVal _ v], Just ty) =>
-        pure (toMaybe (isPrimName prims !(getFullName n)) (v, ty))
+        pure (toMaybe (isPrimName !getPrimitiveNames !(getFullName n)) (v, ty))
       _ => pure Nothing
 
     isUndecided : Error -> Bool

@@ -36,16 +36,15 @@ data IsVar : a -> Nat -> List a -> Type where
 
 %name IsVar idx
 
-export
-0 Last : HasLength (S n) vs -> Exists (\ nm => IsVar nm n vs)
-Last (S Z) = Evidence _ First
-Last (S (S p)) = bimap id Later (Last (S p))
+0 belowLength : IsVar x idx vars -> LT idx (length vars)
+belowLength First = LTESucc LTEZero
+belowLength (Later p) = LTESucc (belowLength p)
 
+||| A variable's index, as a place in its scope: the same number.
 export
 finIdx : {idx : _} -> (0 prf : IsVar x idx vars) ->
          Fin (length vars)
-finIdx First = FZ
-finIdx (Later l) = FS (finIdx l)
+finIdx p = natToFinLT idx {prf = belowLength p}
 
 ||| Inversion principle for Later
 export
@@ -158,11 +157,6 @@ namespace Var
   export
   later : Var ns -> Var (n :: ns)
   later (MkVar p) = MkVar (Later p)
-
-  export
-  last : SizeOf vs -> Maybe (Var vs)
-  last (MkSizeOf Z p) = Nothing
-  last (MkSizeOf (S n) p) = Just (MkVar (snd $ Last p))
 
 export
 mkVarChiply : SizeOf inner -> Var (inner <>> nm :: outer)
@@ -448,29 +442,6 @@ varAt (MkSizeOf n hl) j lt = at hl j lt
     at (S h) Z _ = (MkVar First ** Refl)
     at (S h) (S j) (LTESucc lt) = case at h j lt of
       (MkVar q ** same) => (MkVar (Later q) ** cong S same)
-
-||| An index against a scope of `a` variables, then `b` more: among the
-||| first `a`, among the `b` after them, or past both.
-public export
-data Range : (a, b, i : Nat) -> Type where
-  InFirst : (0 _ : LT i a) -> Range a b i
-  InSecond : (j : Nat) -> (0 _ : i = a + j) -> (0 _ : LT j b) -> Range a b i
-  PastBoth : (k : Nat) -> (0 _ : i = a + (b + k)) -> Range a b i
-
-||| Where an index is against two parts of a scope.
-export
-0 range : (a, b, i : Nat) -> Range a b i
-range Z Z i = PastBoth i Refl
-range Z (S b) Z = InSecond Z Refl (LTESucc LTEZero)
-range Z (S b) (S i) = case range Z b i of
-  InFirst lt => absurd lt
-  InSecond j same lt => InSecond (S j) (cong S same) (LTESucc lt)
-  PastBoth k same => PastBoth k (cong S same)
-range (S a) b Z = InFirst (LTESucc LTEZero)
-range (S a) b (S i) = case range a b i of
-  InFirst lt => InFirst (LTESucc lt)
-  InSecond j same lt => InSecond j (cong S same) lt
-  PastBoth k same => PastBoth k (cong S same)
 
 -- An index below a size, or at or past it, as a found side says.
 data Side : (bound, idx : Nat) -> Either a b -> Type where

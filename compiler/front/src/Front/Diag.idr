@@ -15,7 +15,7 @@ data RefusalKind
   = RefForeign | RefRawPointer | RefFinalizer | RefEscapeHatch | RefPolymorphism
   | RefPrimitive | RefElaboration | RefDependentField | RefLibrary | RefThreads
   | RefProcess | RefSignal | RefCycle | RefPragma | RefProgram | RefDeprecated
-  | RefType | RefHook | RefUniqueness | RefUnsupported
+  | RefType | RefHook | RefUnsupported
 
 public export
 refusalKindName : RefusalKind -> String
@@ -28,15 +28,7 @@ refusalKindName RefProcess = "process";           refusalKindName RefSignal = "s
 refusalKindName RefCycle = "cycle";               refusalKindName RefPragma = "pragma"
 refusalKindName RefProgram = "program";           refusalKindName RefDeprecated = "deprecated"
 refusalKindName RefType = "type";                 refusalKindName RefHook = "hook"
-refusalKindName RefUniqueness = "uniqueness";     refusalKindName RefUnsupported = "unsupported"
-
-public export
-Eq RefusalKind where
-  a == b = refusalKindName a == refusalKindName b
-
-public export
-Show RefusalKind where
-  show = refusalKindName
+refusalKindName RefUnsupported = "unsupported"
 
 ||| Structured 4-field refusal diagnostic (`what`, `where`, `why`, `guidance`).
 public export
@@ -59,9 +51,8 @@ originFileName (Virtual _)         = "<virtual>"
 ||| Convert checker `FC` (0-based line/col) into 1-based UOp `Loc`.
 public export
 fcToLoc : FC -> Loc
-fcToLoc (MkFC orig (l, c) _)        = MkLoc (originFileName orig) (cast (l + 1)) (cast (c + 1))
-fcToLoc (MkVirtualFC orig (l, c) _) = MkLoc (originFileName orig) (cast (l + 1)) (cast (c + 1))
-fcToLoc EmptyFC                     = MkLoc "<unknown>" 0 0
+fcToLoc = maybe (MkLoc "<unknown>" 0 0)
+  (\(orig, (l, c), _) => MkLoc (originFileName orig) (cast (l + 1)) (cast (c + 1))) . isNonEmptyFC
 
 public export
 formatDiag : UnsupportedDiag -> String

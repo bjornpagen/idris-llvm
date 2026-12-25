@@ -327,10 +327,6 @@ getNames add ns sc = getSet ns sc
       getSet ns Impossible = ns
 
 export
-getRefs : (aTotal : Name) -> CaseTree vars -> NameMap Bool
-getRefs at = getNames (addRefs False at) empty
-
-export
 addRefs : (aTotal : Name) -> NameMap Bool -> CaseTree vars -> NameMap Bool
 addRefs at ns = getNames (addRefs False at) ns
 
@@ -339,10 +335,11 @@ getMetas : CaseTree vars -> NameMap Bool
 getMetas = getNames addMetas empty
 
 -- The patterns a pattern holds are walked by a function of their own, so
--- that every recursive call is on a part of its argument.
+-- that every recursive call is on a part of its argument. An arrow's codomain
+-- says nothing of its argument: a name in it is no binder's, whatever it is.
 mutual
   export
-  mkTerm : (vars : Scope) -> Pat -> Term vars
+  mkTerm : (0 vars : Scope) -> Pat -> Term vars
   mkTerm vars (PAs fc x y) = mkTerm vars y
   mkTerm vars (PCon fc x tag arity xs)
       = apply fc (Ref fc (DataCon tag arity) x) (mkTerms vars xs)
@@ -355,16 +352,13 @@ mutual
       = apply fc (Ref fc (TyCon arity) x) (mkTerms vars xs)
   mkTerm vars (PConst fc c) = PrimVal fc c
   mkTerm vars (PArrow fc x s t)
-      = Bind fc x (Pi fc top Explicit (mkTerm vars s)) (mkTerm (x :: vars) t)
+      = Bind fc x (Pi fc top Explicit (mkTerm vars s)) (weaken (mkTerm vars t))
   mkTerm vars (PDelay fc r ty p)
       = TDelay fc r (mkTerm vars ty) (mkTerm vars p)
-  mkTerm vars (PLoc fc n)
-      = case isVar n vars of
-             Just (MkVar prf) => Local fc Nothing _ prf
-             _ => Ref fc Bound n
+  mkTerm vars (PLoc fc n) = Ref fc Bound n
   mkTerm vars (PUnmatchable fc tm) = embed tm
   mkTerm vars (PCount fc m i) = natTerm fc m.maker i
 
-  mkTerms : (vars : Scope) -> List Pat -> List (Term vars)
+  mkTerms : (0 vars : Scope) -> List Pat -> List (Term vars)
   mkTerms vars [] = []
   mkTerms vars (p :: ps) = mkTerm vars p :: mkTerms vars ps

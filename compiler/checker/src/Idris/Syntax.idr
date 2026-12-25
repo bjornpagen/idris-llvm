@@ -9,16 +9,13 @@ import public Core.Options
 
 import TTImp.TTImp
 
-import Data.SortedMap
 import Data.String
 
 import public Idris.Syntax.Pragmas
 
 import Libraries.Data.ANameMap
-import Libraries.Data.NameMap
 import Libraries.Data.String.Extra
 import Libraries.Data.WithDefault
-import Libraries.Text.PrettyPrint.Prettyprinter
 
 %default total
 
@@ -40,11 +37,6 @@ export
 Foldable OpStr' where
   foldr f i (OpSymbols x) = f x i
   foldr f i (Backticked x) = f x i
-
-export
-traverseOp : (fn : Functor f) => (a -> f b) -> OpStr' a -> f (OpStr' b)
-traverseOp f (OpSymbols x) = map OpSymbols (f x)
-traverseOp f (Backticked x) = map Backticked (f x)
 
 
 public export
@@ -165,6 +157,10 @@ mutual
        -- with-disambiguation
        PWithUnambigNames : FC -> List (FC, Name) -> PTerm' nm -> PTerm' nm
 
+       -- A term written elsewhere that stands here too, as the parent's left
+       -- side does for the `_` of a `with` clause: errors in it are here.
+       PRelocated : FC -> PTerm' nm -> PTerm' nm
+
   export
   getPTermLoc : PTerm' nm -> FC
   getPTermLoc (PRef fc _) = fc
@@ -220,6 +216,7 @@ mutual
   getPTermLoc (PPostfixAppPartial fc _) = fc
   getPTermLoc (PUnifyLog fc _ _) = fc
   getPTermLoc (PWithUnambigNames fc _ _) = fc
+  getPTermLoc (PRelocated fc _) = fc
 
   public export
   PFieldUpdate : Type
@@ -657,7 +654,7 @@ parameters {0 nm : Type} (toName : nm -> Name)
       let catchall : Lazy String := showPTermPrec App f ++ " " ++ showPTermPrec App a in
       case f of
         PRef _ n =>
-          if isJust (isRF (toName n))
+          if isField (toName n)
           then showPTermPrec App a ++ " " ++ showPTermPrec App f
           else catchall
         _ => catchall
@@ -751,6 +748,7 @@ parameters {0 nm : Type} (toName : nm -> Name)
         = concatMap (\n => "." ++ show n) fields
   showPTermPrec d (PWithUnambigNames fc ns rhs)
         = "with " ++ show ns ++ " " ++ showPTermPrec d rhs
+  showPTermPrec d (PRelocated _ tm) = showPTermPrec d tm
 
   showOpPrec d (OpSymbols op) = showPrec d (toName op)
   showOpPrec d (Backticked op) = "`\{showPrec d (toName op)}`"
@@ -801,14 +799,6 @@ prefixes : SyntaxInfo -> ANameMap (FC, Nat)
 prefixes = fromList
     . map (\(name, fx)=> (name, fx.fc, fx.precedence))
     . filter ((== Prefix) . fix . snd)
-    . toList
-    . fixities
-
-export
-infixes : SyntaxInfo -> ANameMap (FC, Fixity, Nat)
-infixes = fromList
-    . map (\(nm, fx) => (nm, fx.fc, fx.fix, fx.precedence))
-    . filter ((/= Prefix) . fix . snd)
     . toList
     . fixities
 

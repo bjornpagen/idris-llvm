@@ -18,10 +18,10 @@ import Core.TT
 import Core.TT.Binder
 import Core.TT.Term
 import Data.List
-import Data.SortedMap
 import Data.Maybe
 import Front.Diag
 import Front.Lower.Audit
+import Front.Lower.RelParam
 import Front.Lower.State
 import Front.Lower.Unify
 import Front.Prims.Types
@@ -170,7 +170,6 @@ isUnaryTyApp tyCon depth aPos tm = case unwindApp (stripWrap tm) of
 isMotiveApp : Nat -> Nat -> (Term vs -> Bool) -> (Term vs -> Bool) -> Term vs -> Bool
 isMotiveApp depth pPos checkK checkX tm = case unwindApp (stripWrap tm) of
   (h, [argK, argX]) => isLocalPos depth pPos h && checkK argK && checkX argX
-  (h, [argX]) => isLocalPos depth pPos h && checkX argX
   _ => False
 
 sourceOf : FC -> Maybe ModuleIdent
@@ -293,23 +292,16 @@ isMotiveType reqErasedK fam depth aPos (Bind _ _ (Pi _ rigK _ domK) (Bind _ _ (P
   (not reqErasedK || isErased rigK) && isNatTy domK && isFamilyApp fam (S depth) aPos depth domX && isTypeTerm ret
 isMotiveType _ _ _ _ _ = False
 
--- Index names once, forcing lazy definitions only for the requested owner.
--- Private methods participate in uniqueness just like exported ones.
-methods : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-          Namespace -> Name -> Core (List (Name, GlobalDef, ClosedTerm))
+-- Force lazy definitions only for the requested owner. Private methods
+-- participate in uniqueness just like exported ones.
+methods : {auto c : Ref Ctxt Defs} -> Namespace -> Name -> Core (List (Name, GlobalDef, ClosedTerm))
 methods ns f = do
   defs <- get Ctxt
-  index <- case (!(get LSt)).seqCache.owners of
-    Just table => pure table
-    Nothing => do
-      let table = foldl add SortedMap.empty (keys defs.gamma.resolvedAs)
-      update LSt { seqCache->owners := Just table }
-      pure table
-  scan defs (sortBy contentOrder (fromMaybe [] (lookup ns index))) []
+  scan defs (sortBy contentOrder (foldlNames own [] defs.gamma.resolvedAs)) []
   where
-    add : SortedMap Namespace (List Name) -> Name -> SortedMap Namespace (List Name)
-    add m n@(NS owner (UN (Basic _))) = insert owner (n :: fromMaybe [] (lookup owner m)) m
-    add m _ = m
+    own : List Name -> Name -> Int -> List Name
+    own acc n@(NS owner (UN (Basic _))) _ = if owner == ns then n :: acc else acc
+    own acc _ _ = acc
 
     motive : {0 vs : Scope} -> Nat -> List Nat -> Term vs -> Bool
     motive d as (Bind _ _ (Pi _ _ _ t) sc) =
@@ -353,7 +345,6 @@ classifyElimTelescope fam nilCon consCon fnName = go 0 Nothing Nothing Nothing N
     isNilApp : Nat -> Nat -> Term vs -> Bool
     isNilApp d aPos t = case unwindApp (stripWrap t) of
       (Ref _ (DataCon 0 _) cn, [argA]) => cn == nilCon && isLocalPos d aPos argA
-      (Ref _ (DataCon 0 _) cn, []) => cn == nilCon
       _ => False
 
     go : {0 vs : Scope} -> Nat -> Maybe Nat -> Maybe Nat -> Maybe (Nat, Bool) ->
@@ -404,14 +395,11 @@ matchTwoCtorCase body scrutPos nilCon shape mkErr checkNil checkCons =
       fullC <- toFullNames cn
       rtm <- leafTerm leaf rhs >>= toFullNames
       let nCargs = length cargs
-      if fullC == nilCon && tag == 0
-        then pure (map (const tag) (checkNil nCargs rtm))
-        else if fullC == shape.ctorName && tag == 1 && nCargs <= shape.ctorArity then
-          let skipped = minus shape.ctorArity nCargs in
-          if shape.headPos >= skipped && shape.tailPos >= skipped
-            then pure (map (const tag) (checkCons nCargs (minus shape.headPos skipped) (minus shape.tailPos skipped) rtm))
-            else pure (Left (mkErr "cons pattern skipped runtime field"))
-        else pure (Left (mkErr ("unexpected constructor or swapped tag in arm: " ++ show fullC)))
+      pure $ map (const tag) $
+        if fullC == nilCon && tag == 0 then checkNil nCargs rtm
+        else if fullC == shape.ctorName && tag == 1 && nCargs == shape.ctorArity
+          then checkCons nCargs shape.headPos shape.tailPos rtm
+        else Left (mkErr ("unexpected constructor or swapped tag in arm: " ++ show fullC))
     checkAlt _ _ = pure (Left (mkErr "non-constructor or nested case arm forbidden"))
 
 -- No default, let, hidden recursion or change to the motive/methods.
@@ -451,52 +439,41 @@ discoverSequenceRep : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState}
                       Name -> Core (Either RepReject (Maybe SequenceRep))
 discoverSequenceRep raw = do
   f <- toFullNames raw
-  cache <- seqCache <$> get LSt
-  Nothing <- pure (lookup f cache.ordinary) | Just _ => pure (Right Nothing)
   NS ns (UN (Basic _)) <- pure f | _ => pure (Right Nothing)
-  Nothing <- pure (classifyTyConName f) | _ => pure (Right Nothing)
-  let owner = nsAsModuleIdent ns
-  let list = nsAsModuleIdent !(mkNS ["Prelude", "Basics"])
-  files <- get Files @{(!(get Ctxt)).files}
-  case (settledKey files owner, settledKey files list) of
-    (Just a, Just b) => case lookup (f,a,b) cache.layouts of
-      Just (z,s,l) => pure (Right (Just (MkSequenceRep f z s l)))
-      Nothing => classify f ns owner list
-    _ => classify f ns owner list
+  fam <- family f
+  let Nothing = fam.seqLayout | Just known => pure (Right (sealed f <$> known))
+  let Nothing = fam.kind | Just _ => pure (Right Nothing)
+  Just gd <- lookupCtxtExact f (!(get Ctxt)).gamma | Nothing => settle f Nothing
+  TCon 2 _ _ fl [] (Just [c0,c1]) _ <- pure gd.definition | _ => settle f Nothing
+  ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
+  True <- pure (checkFamilyKind ty && not fl.external) | False => settle f Nothing
+  Just x@(_,_,arity,_,_) <- ctor c0 | _ => pure (Left (RejUntrustedFamily f))
+  Just y <- ctor c1 | _ => pure (Left (RejUntrustedFamily f))
+  ((z,zt,1,_,ztp),(s,st,4,er,stp)) <- pure (if arity == 1 then (x,y) else (y,x))
+    | _ => settle f Nothing
+  True <- pure (emptyCase f ztp) | False => settle f Nothing
+  Just step <- pure (stepCase f s er stp) | Nothing => settle f Nothing
+  [(n,elim,sig)] <- methods ns f
+    | [] => settle f Nothing
+    | ((n,_,_) :: (m,_,_) :: _) => pure (Left (RejAmbiguousRealization n m))
+  True <- pure (sourceOf gd.location == Just (nsAsModuleIdent ns)) | False => pure (Left (RejNotOwnerScoped f))
+  True <- pure (sourceOf elim.location == Just (nsAsModuleIdent ns)) | False => pure (Left (RejNotOwnerScoped n))
+  True <- pure (zt == 0) | False => pure (Left (RejBadCtorTag z zt 0))
+  True <- pure (st == 1) | False => pure (Left (RejBadCtorTag s st 1))
+  Right shape <- pure step | Left err => pure (Left err)
+  Just (Right e) <- pure (classifyElimTelescope f z shape n sig)
+    | Just (Left err) => pure (Left err)
+    | Nothing => pure (Left (RejBadElimBody n "invalid motive, methods or argument order"))
+  Right () <- verifyElimBody z shape e elim | Left err => pure (Left err)
+  Right l <- verifyListCarrier f | Left err => pure (Left err)
+  True <- trusted [f,l.carrierTy,n] | False => pure (Left (RejUntrustedEliminator n))
+  settle f (Just (z,shape,l))
   where
-    ordinary : Name -> Core (Either RepReject (Maybe SequenceRep))
-    ordinary f = update LSt { seqCache->ordinary $= insert f () } >> pure (Right Nothing)
+    sealed : Name -> (Name, ConsShape, CarrierInfo) -> SequenceRep
+    sealed f (z,s,l) = MkSequenceRep f z s l
 
-    classify : Name -> Namespace -> ModuleIdent -> ModuleIdent -> Core (Either RepReject (Maybe SequenceRep))
-    classify f ns owner list = do
-      Just gd <- lookupCtxtExact f (!(get Ctxt)).gamma | Nothing => ordinary f
-      TCon 2 _ _ fl [] (Just [c0,c1]) _ <- pure gd.definition | _ => ordinary f
-      ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
-      True <- pure (checkFamilyKind ty && not fl.external) | False => ordinary f
-      Just x@(_,_,arity,_,_) <- ctor c0 | _ => pure (Left (RejUntrustedFamily f))
-      Just y <- ctor c1 | _ => pure (Left (RejUntrustedFamily f))
-      ((z,zt,1,_,ztp),(s,st,4,er,stp)) <- pure (if arity == 1 then (x,y) else (y,x))
-        | _ => ordinary f
-      True <- pure (emptyCase f ztp) | False => ordinary f
-      Just step <- pure (stepCase f s er stp) | Nothing => ordinary f
-      [(n,elim,sig)] <- methods ns f
-        | [] => ordinary f
-        | ((n,_,_) :: (m,_,_) :: _) => pure (Left (RejAmbiguousRealization n m))
-      True <- pure (sourceOf gd.location == Just owner) | False => pure (Left (RejNotOwnerScoped f))
-      True <- pure (sourceOf elim.location == Just owner) | False => pure (Left (RejNotOwnerScoped n))
-      True <- pure (zt == 0) | False => pure (Left (RejBadCtorTag z zt 0))
-      True <- pure (st == 1) | False => pure (Left (RejBadCtorTag s st 1))
-      Right shape <- pure step | Left err => pure (Left err)
-      Just (Right e) <- pure (classifyElimTelescope f z shape n sig)
-        | Just (Left err) => pure (Left err)
-        | Nothing => pure (Left (RejBadElimBody n "invalid motive, methods or argument order"))
-      Right () <- verifyElimBody z shape e elim | Left err => pure (Left err)
-      Right l <- verifyListCarrier f | Left err => pure (Left err)
-      True <- trusted [f,l.carrierTy,n] | False => pure (Left (RejUntrustedEliminator n))
-      a <- installedKey EmptyFC owner
-      b <- installedKey EmptyFC list
-      update LSt { seqCache->layouts $= insert (f,a,b) (z,shape,l) }
-      pure (Right (Just (MkSequenceRep f z shape l)))
+    settle : Name -> Maybe (Name, ConsShape, CarrierInfo) -> Core (Either RepReject (Maybe SequenceRep))
+    settle f found = note f { seqLayout := Just found } >> pure (Right (sealed f <$> found))
 
 ||| Canonicalize any certified sequence family `F a n` (or nested `List (F a n)`)
 ||| inside a carrier element type term so `Packet (Packet Bool n) m`,
@@ -527,15 +504,13 @@ lookupSequenceCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} 
 lookupSequenceCtor rawD = do
   fullD <- toFullNames rawD
   Nothing <- pure (classifyDataCon fullD) | _ => pure (Right Nothing)
-  Just gd <- lookupCtxtExact fullD (!(get Ctxt)).gamma | Nothing => pure (Right Nothing)
-  DCon tag _ _ <- pure gd.definition | _ => pure (Right Nothing)
-  True <- pure (tag == 0 || tag == 1) | False => pure (Right Nothing)
-  Just f <- pure (peelRetTyCon gd.type) | Nothing => pure (Right Nothing)
+  Just ty <- constructorType fullD | Nothing => pure (Right Nothing)
+  Just f <- pure (peelRetTyCon ty) | Nothing => pure (Right Nothing)
   Right (Just rep@(MkSequenceRep _ z s _)) <- discoverSequenceRep f
     | Left err => pure (Left err)
     | Right Nothing => pure (Right Nothing)
-  pure $ Right $ if tag == 0 && fullD == z then Just (rep,CtorNil)
-                 else if tag == 1 && fullD == s.ctorName then Just (rep,CtorCons) else Nothing
+  pure $ Right $ if fullD == z then Just (rep,CtorNil)
+                 else if fullD == s.ctorName then Just (rep,CtorCons) else Nothing
   where
     peelRetTyCon : {0 vs : Scope} -> Term vs -> Maybe Name
     peelRetTyCon (Bind _ _ (Pi {}) sc) = peelRetTyCon sc
@@ -553,10 +528,8 @@ forwarded (Forward _ _ _ x) = x
 
 export
 tryCarrierIdentityCall : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                         Name -> List (Term vs) -> Core (Either RepReject (Maybe (CarrierUse vs)))
-tryCarrierIdentityCall fn actuals = do
-  defs <- get Ctxt
-  Just gd <- lookupCtxtExact fn defs.gamma | Nothing => pure (Right Nothing)
+                         Name -> GlobalDef -> List (Term vs) -> Core (Either RepReject (Maybe (CarrierUse vs)))
+tryCarrierIdentityCall fn gd actuals = do
   PMDef _ pmArgs body <- pure gd.definition | _ => pure (Right Nothing)
   let ar = length pmArgs
   if ar < 2 || ar > 3 || length actuals /= ar then pure (Right Nothing) else do
@@ -568,16 +541,16 @@ tryCarrierIdentityCall fn actuals = do
     Just x <- pure (getAt pos actuals) | Nothing => pure (Right Nothing)
     False <- pure (NatSet.elem pos gd.eraseArgs) | True => pure (Right Nothing)
     Just m <- pure (sourceOf gd.location) | Nothing => pure (Left (RejNotOwnerScoped fn))
-    d <- installedKey EmptyFC m
-    case lookup (fn,d) (!(get LSt)).seqCache.conversions of
+    case lookup fn (!(get LSt)).conversions of
       Just p => pure (Right (if p == Just pos then Just (Forward fn rep dir x) else Nothing))
       Nothing => do
+        ignore (installedKey EmptyFC m)
         ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
         True <- pure (checkIdSig fam carrier.carrierTy dir ar pos ty) | False => pure (Right Nothing)
         Right () <- verifyIdBody rep dir ar pos body
-          | Left () => update LSt { seqCache->conversions $= insert (fn,d) Nothing } >> pure (Right Nothing)
+          | Left () => update LSt { conversions $= insert fn Nothing } >> pure (Right Nothing)
         True <- trusted [fn] | False => pure (Left (RejUntrustedFamily fn))
-        update LSt { seqCache->conversions $= insert (fn,d) (Just pos) }
+        update LSt { conversions $= insert fn (Just pos) }
         pure (Right (Just (Forward fn rep dir x)))
   where
     candidate : {0 ws : Scope} -> Nat -> Maybe (Nat, Name, Nat) -> Term ws -> Maybe (Name, Name, BoundaryDirection, Nat)

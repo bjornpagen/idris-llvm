@@ -243,40 +243,28 @@ parseSimpleExpr indents env rec le st = do
                       pure (DOk (stepAdd lt1 le2) s3 (PPostfixApp fc root ps))
 
 
+||| One of the words `Lazy`, `Inf`, `Delay` and `Force`, which the caller has
+||| seen, and its one argument; `msg` is what a second argument is told.
 export
-parseLazy : IndentInfo -> PRead ->
+parseLazy : String -> (FC -> PTerm -> PTerm) -> IndentInfo -> PRead ->
             {0 bound, rem : Nat} -> Rec bound -> (0 le : LTE rem bound) -> PState rem -> IO (PRes True rem PTerm)
-parseLazy indents env rec le st = do
-  let pos = dsPos st
-  t <- tapeTagIO env.tape pos
-  if t /= TOK_IDENT then failExp (ExpKnown KLazy) env st
-    else do
-      ax <- tapeAuxIO env.tape pos
-      let i = tapeIdent env ax
-      if i == known KLazy then runLazy "Lazy only takes one argument" (\fc, x => PDelayed fc LLazy x) st
-        else if i == known KInf then runLazy "Inf only takes one argument" (\fc, x => PDelayed fc LInf x) st
-        else if i == known KDelay then runLazy "Delay only takes one argument" PDelay st
-        else if i == known KForce then runLazy "Force only takes one argument" PForce st
-        else failExp (ExpKnown KLazy) env st
-  where
-    runLazy : String -> (FC -> PTerm -> PTerm) -> PState rem -> IO (PRes True rem PTerm)
-    runLazy msg mk s =
-      case !(withBounds env s (\s0 =>
-             case !(stepToken env s0) of
-               DErr s1 sev es => pure (DErr s1 sev es)
-               DOk lt1 s1 _ =>
-                 case !(parseSimpleExpr indents env rec (lteSuccLeft (transitive (stepLt lt1) le)) s1) of
-                   DErr s2 sev es => pure (DErr s2 sev es)
-                   DOk lt2 s2 tm =>
-                     let 0 lt12 = stepAdd lt1 lt2 in
-                     case !(mustFailBecause msg env s2 (\s3 =>
-                            case !(checkContinue indents env s3) of
-                              DCErr s4 sev es => pure (DErr s4 sev es)
-                              DCOk s4 => parseSimpleExpr indents env rec (lteSuccLeft (transitive (stepLt lt12) le)) s4)) of
-                       DOk le3 s3 () => pure (DOk (stepAdd lt12 le3) s3 tm)
-                       DErr s3 sev es => pure (DErr s3 sev es))) of
-        DErr s1 sev es => pure (DErr s1 sev es)
-        DOk lt s1 tm => pure (DOk lt s1 (mk (boundToFC env.origin tm) tm.val))
+parseLazy msg mk indents env rec le st =
+  case !(withBounds env st (\s0 =>
+         case !(stepToken env s0) of
+           DErr s1 sev es => pure (DErr s1 sev es)
+           DOk lt1 s1 _ =>
+             case !(parseSimpleExpr indents env rec (lteSuccLeft (transitive (stepLt lt1) le)) s1) of
+               DErr s2 sev es => pure (DErr s2 sev es)
+               DOk lt2 s2 tm =>
+                 let 0 lt12 = stepAdd lt1 lt2 in
+                 case !(mustFailBecause msg env s2 (\s3 =>
+                        case !(checkContinue indents env s3) of
+                          DCErr s4 sev es => pure (DErr s4 sev es)
+                          DCOk s4 => parseSimpleExpr indents env rec (lteSuccLeft (transitive (stepLt lt12) le)) s4)) of
+                   DOk le3 s3 () => pure (DOk (stepAdd lt12 le3) s3 tm)
+                   DErr s3 sev es => pure (DErr s3 sev es))) of
+    DErr s1 sev es => pure (DErr s1 sev es)
+    DOk lt s1 tm => pure (DOk lt s1 (mk (boundToFC env.origin tm) tm.val))
 
 
 export
@@ -485,10 +473,12 @@ parseAppExpr q indents env rec le st = do
         else fallback
     else if t == TOK_IDENT then do
       ax <- tapeAuxIO env.tape pos
-      let i = tapeIdent env ax
-      if i == known KLazy || i == known KInf || i == known KDelay || i == known KForce then
-        parseLazy indents env rec le st
-        else parseSimpleApp q indents env rec le st
+      case knownOf (tapeIdent env ax) of
+        Just KLazy => parseLazy "Lazy only takes one argument" (\fc, x => PDelayed fc LLazy x) indents env rec le st
+        Just KInf => parseLazy "Inf only takes one argument" (\fc, x => PDelayed fc LInf x) indents env rec le st
+        Just KDelay => parseLazy "Delay only takes one argument" PDelay indents env rec le st
+        Just KForce => parseLazy "Force only takes one argument" PForce indents env rec le st
+        _ => parseSimpleApp q indents env rec le st
     else if t == TOK_DOT_SEP then do
       ax <- tapeAuxIO env.tape pos
       if snd (tapeDotSep env ax) == known Kdo then

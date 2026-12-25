@@ -76,19 +76,6 @@ data LeadClass
   | ClOp
   | ClUtf8
 
-------------------------------------------------------------------------------
--- Per-byte bitmask flags (one byte answers eight predicates)
-------------------------------------------------------------------------------
-
-public export FLAG_IDENT_TRAIL : Bits8; FLAG_IDENT_TRAIL = 0x01
-public export FLAG_ALPHA       : Bits8; FLAG_ALPHA       = 0x02
-public export FLAG_UPPER       : Bits8; FLAG_UPPER       = 0x04
-public export FLAG_DIGIT       : Bits8; FLAG_DIGIT       = 0x08
-public export FLAG_HEX         : Bits8; FLAG_HEX         = 0x10
-public export FLAG_OCT         : Bits8; FLAG_OCT         = 0x20
-public export FLAG_SPACE       : Bits8; FLAG_SPACE       = 0x40
-public export FLAG_OP          : Bits8; FLAG_OP          = 0x80
-
 public export %inline
 leadClass : Bits8 -> LeadClass
 leadClass b =
@@ -122,27 +109,6 @@ leadClass b =
     _   => if isOpByte b then ClOp else ClOther
 
 public export %inline
-charFlags : Bits8 -> Bits8
-charFlags b =
-  let isLo    = b >= 97 && b <= 122
-      isUp    = b >= 65 && b <= 90
-      isAlp   = isLo || isUp
-      isDig   = b >= 48 && b <= 57
-      isOct   = b >= 48 && b <= 55
-      isHex   = isDig || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
-      isSp    = b == 32 || (b >= 9 && b <= 13)
-      isTrail = isAlp || isDig || b == 95 || b == 39
-      isOp    = isOpByte b
-      f0 : Bits8 = if isTrail then FLAG_IDENT_TRAIL else 0
-      f1 : Bits8 = if isAlp   then f0 .|. FLAG_ALPHA else f0
-      f2 : Bits8 = if isUp    then f1 .|. FLAG_UPPER else f1
-      f3 : Bits8 = if isDig   then f2 .|. FLAG_DIGIT else f2
-      f4 : Bits8 = if isHex   then f3 .|. FLAG_HEX   else f3
-      f5 : Bits8 = if isOct   then f4 .|. FLAG_OCT   else f4
-      f6 : Bits8 = if isSp    then f5 .|. FLAG_SPACE else f5
-  in if isOp then f6 .|. FLAG_OP else f6
-
-public export %inline
 hexVal : Bits8 -> Bits8
 hexVal b =
   if b >= 48 && b <= 57 then b - 48
@@ -151,48 +117,44 @@ hexVal b =
   else 0xFF
 
 public export %inline
-hasFlag : Bits8 -> Bits8 -> Bool
-hasFlag b mask = (charFlags b .&. mask) /= 0
-
-public export %inline
 isAsciiSpace : Bits8 -> Bool
-isAsciiSpace b = hasFlag b FLAG_SPACE
+isAsciiSpace b = b == 32 || (b >= 9 && b <= 13)
 
 public export %inline
 isAsciiDigit : Bits8 -> Bool
-isAsciiDigit b = hasFlag b FLAG_DIGIT
+isAsciiDigit b = b >= 48 && b <= 57
 
 public export %inline
 isAsciiHex : Bits8 -> Bool
-isAsciiHex b = hasFlag b FLAG_HEX
+isAsciiHex b = hexVal b < 16
 
 public export %inline
 isAsciiOct : Bits8 -> Bool
-isAsciiOct b = hasFlag b FLAG_OCT
+isAsciiOct b = b >= 48 && b <= 55
 
 public export %inline
 isAsciiOp : Bits8 -> Bool
-isAsciiOp b = hasFlag b FLAG_OP
+isAsciiOp b = isOpByte b
+
+public export %inline
+isAsciiUpper : Bits8 -> Bool
+isAsciiUpper b = b >= 65 && b <= 90
+
+public export %inline
+isAsciiAlpha : Bits8 -> Bool
+isAsciiAlpha b = (b >= 97 && b <= 122) || isAsciiUpper b
 
 public export %inline
 isAsciiAlphaNum : Bits8 -> Bool
-isAsciiAlphaNum b = hasFlag b (FLAG_ALPHA .|. FLAG_DIGIT)
+isAsciiAlphaNum b = isAsciiAlpha b || isAsciiDigit b
 
 public export %inline
 isAsciiIdentStart : Bits8 -> Bool
-isAsciiIdentStart b = b == 95 || hasFlag b FLAG_ALPHA
+isAsciiIdentStart b = b == 95 || isAsciiAlpha b
 
 public export %inline
 isAsciiCapStart : Bits8 -> Bool
-isAsciiCapStart b = b == 95 || hasFlag b FLAG_UPPER
-
-public export %inline
-isAsciiIdentTrail : Bits8 -> Bool
-isAsciiIdentTrail b = hasFlag b FLAG_IDENT_TRAIL
-
-public export %inline
-isAsciiIdentTrailDash : Bits8 -> Bool
-isAsciiIdentTrailDash b = b == 45 || hasFlag b FLAG_IDENT_TRAIL
+isAsciiCapStart b = b == 95 || isAsciiUpper b
 
 ------------------------------------------------------------------------------
 -- Safe byte reads, zero-allocation prefix matchers, and control escapes
@@ -224,60 +186,47 @@ matchRepeat _ _ _ Z = True
 matchRepeat {n} src p ch (S k) =
   p < n && peekByte src p == ch && matchRepeat src (S p) ch k
 
-||| Single authoritative matcher for all 34 ASCII control-character escape names
-||| (`NUL`..`DEL`), returning `(byteLen, asciiByte)`. Tries 3-byte names before
-||| 2-byte names so `SOH` wins over `SO`. Shared by `Parser.Lexer.DFA` and
-||| `Parser.Support.Escaping`.
+||| The ASCII control character an escape names, by the first three bytes after
+||| the backslash: the name's length and the character. 3-byte names come before
+||| 2-byte ones, so `SOH` wins over `SO`. Past the end of its text a reader gives
+||| 0, which is in no name.
 public export
-matchControlEscape : {n : Nat} -> Vector n Bits8 -> (p : Nat) -> Maybe (Nat, Bits8)
-matchControlEscape {n} src p =
-  if p + 2 > n then Nothing
-  else let b0 = peekByte src p
-           b1 = peekByte src (S p)
-           m3 : Maybe Bits8 =
-             if p + 3 <= n then
-               case (b0, b1, peekByte src (p + 2)) of
-                 (78, 85, 76) => Just 0   -- NUL
-                 (83, 79, 72) => Just 1   -- SOH
-                 (83, 84, 88) => Just 2   -- STX
-                 (69, 84, 88) => Just 3   -- ETX
-                 (69, 79, 84) => Just 4   -- EOT
-                 (69, 78, 81) => Just 5   -- ENQ
-                 (65, 67, 75) => Just 6   -- ACK
-                 (66, 69, 76) => Just 7   -- BEL
-                 (68, 76, 69) => Just 16  -- DLE
-                 (68, 67, 49) => Just 17  -- DC1
-                 (68, 67, 50) => Just 18  -- DC2
-                 (68, 67, 51) => Just 19  -- DC3
-                 (68, 67, 52) => Just 20  -- DC4
-                 (78, 65, 75) => Just 21  -- NAK
-                 (83, 89, 78) => Just 22  -- SYN
-                 (69, 84, 66) => Just 23  -- ETB
-                 (67, 65, 78) => Just 24  -- CAN
-                 (83, 85, 66) => Just 26  -- SUB
-                 (69, 83, 67) => Just 27  -- ESC
-                 (68, 69, 76) => Just 127 -- DEL
-                 _            => Nothing
-             else Nothing
-       in case m3 of
-            Just c3 => Just (3, c3)
-            Nothing =>
-              case (b0, b1) of
-                (66, 83) => Just (2, 8)  -- BS
-                (72, 84) => Just (2, 9)  -- HT
-                (76, 70) => Just (2, 10) -- LF
-                (86, 84) => Just (2, 11) -- VT
-                (70, 70) => Just (2, 12) -- FF
-                (67, 82) => Just (2, 13) -- CR
-                (83, 79) => Just (2, 14) -- SO
-                (83, 73) => Just (2, 15) -- SI
-                (69, 77) => Just (2, 25) -- EM
-                (70, 83) => Just (2, 28) -- FS
-                (71, 83) => Just (2, 29) -- GS
-                (82, 83) => Just (2, 30) -- RS
-                (85, 83) => Just (2, 31) -- US
-                (83, 80) => Just (2, 32) -- SP
-                _        => Nothing
+controlEscape : (b0, b1, b2 : Bits8) -> Maybe (Nat, Bits8)
+controlEscape 78 85 76 = Just (3, 0)   -- NUL
+controlEscape 83 79 72 = Just (3, 1)   -- SOH
+controlEscape 83 84 88 = Just (3, 2)   -- STX
+controlEscape 69 84 88 = Just (3, 3)   -- ETX
+controlEscape 69 79 84 = Just (3, 4)   -- EOT
+controlEscape 69 78 81 = Just (3, 5)   -- ENQ
+controlEscape 65 67 75 = Just (3, 6)   -- ACK
+controlEscape 66 69 76 = Just (3, 7)   -- BEL
+controlEscape 68 76 69 = Just (3, 16)  -- DLE
+controlEscape 68 67 49 = Just (3, 17)  -- DC1
+controlEscape 68 67 50 = Just (3, 18)  -- DC2
+controlEscape 68 67 51 = Just (3, 19)  -- DC3
+controlEscape 68 67 52 = Just (3, 20)  -- DC4
+controlEscape 78 65 75 = Just (3, 21)  -- NAK
+controlEscape 83 89 78 = Just (3, 22)  -- SYN
+controlEscape 69 84 66 = Just (3, 23)  -- ETB
+controlEscape 67 65 78 = Just (3, 24)  -- CAN
+controlEscape 83 85 66 = Just (3, 26)  -- SUB
+controlEscape 69 83 67 = Just (3, 27)  -- ESC
+controlEscape 68 69 76 = Just (3, 127) -- DEL
+controlEscape 66 83 _  = Just (2, 8)   -- BS
+controlEscape 72 84 _  = Just (2, 9)   -- HT
+controlEscape 76 70 _  = Just (2, 10)  -- LF
+controlEscape 86 84 _  = Just (2, 11)  -- VT
+controlEscape 70 70 _  = Just (2, 12)  -- FF
+controlEscape 67 82 _  = Just (2, 13)  -- CR
+controlEscape 83 79 _  = Just (2, 14)  -- SO
+controlEscape 83 73 _  = Just (2, 15)  -- SI
+controlEscape 69 77 _  = Just (2, 25)  -- EM
+controlEscape 70 83 _  = Just (2, 28)  -- FS
+controlEscape 71 83 _  = Just (2, 29)  -- GS
+controlEscape 82 83 _  = Just (2, 30)  -- RS
+controlEscape 85 83 _  = Just (2, 31)  -- US
+controlEscape 83 80 _  = Just (2, 32)  -- SP
+controlEscape _ _ _ = Nothing
 
 ------------------------------------------------------------------------------
 -- Exact UTF-8 scalar validation and non-ASCII classification helpers
@@ -347,17 +296,3 @@ isUtf8Above160 src p b0 =
     W2 => b0 >= 0xC3 || peekByte src (S p) > 0xA0
     W3 => True
     W4 => True
-
-||| Byte length of the scalar starting at `p`, clamped to `minus n p` (kept for
-||| `Libraries.Text.Literate`; byte-level lexers use exact `utf8ScalarWidth`).
-public export %inline
-scalarStep : (n, p : Nat) -> Bits8 -> Nat
-scalarStep n p b0 =
-  let w : Nat = if b0 < 0x80 then 1
-                else if b0 < 0xC2 then 1
-                else if b0 < 0xE0 then 2
-                else if b0 < 0xF0 then 3
-                else if b0 <= 0xF4 then 4
-                else 1
-      rem = minus n p
-  in if w <= rem then w else rem

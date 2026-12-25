@@ -11,11 +11,6 @@ import Data.String
 -- wherever a program reaches it. These see its characters, with base's
 -- results.
 
-||| The string without the whitespace it starts with (base's `ltrim`).
-export
-trimStart : String -> String
-trimStart = pack . dropWhile isSpace . unpack
-
 trimmedChars : String -> List Char
 trimmedChars = reverse . dropWhile isSpace . reverse . dropWhile isSpace . unpack
 

@@ -218,17 +218,18 @@ canRefineVal (VStatic _)       = True
 canRefineVal (VStaticCap _ []) = True
 canRefineVal _                 = False
 
+valueAt : Nat -> LocalEnv vars -> Maybe LocalVal
+valueAt i env = atSlot i env >>= \x => Just (lookupLocal x.varIdx env x.varPrf)
+
 ||| True when slot `i` can still be refined from erased/static to a runtime value.
 public export
 canRefineLocal : Nat -> LocalEnv vars -> Bool
-canRefineLocal _ LNil = False
-canRefineLocal Z (LCons v _) = canRefineVal v
-canRefineLocal Z (LTerm _ v _) = canRefineVal v
-canRefineLocal Z (LIndex ref vs) = canRefineLocal ref.varIdx vs
-canRefineLocal (S k) (LCons _ vs) = canRefineLocal k vs
-canRefineLocal (S k) (LIndex _ vs) = canRefineLocal k vs
-canRefineLocal (S k) (LTerm _ _ vs) = canRefineLocal k vs
-canRefineLocal k (LWitness _ vs) = canRefineLocal k vs
+canRefineLocal i = maybe False canRefineVal . valueAt i
+
+||| The runtime value of slot `i`, if it has one.
+export
+runtimeAt : Nat -> LocalEnv vars -> Maybe (UOpId, Ty)
+runtimeAt i env = valueAt i env >>= rtValOf
 
 public export
 envSize : LocalEnv vars -> SizeOf vars
@@ -339,19 +340,6 @@ prependErased : (args : Scope) -> LocalEnv vars ->
 prependErased []        rest = rest
 prependErased (_ :: ns) rest = LCons VErased (prependErased ns rest)
 
-public export
-collectRuntimeVars : LocalEnv vars -> List (Nat, UOpId, Ty)
-collectRuntimeVars = go 0
-  where
-    go : Nat -> LocalEnv vs -> List (Nat, UOpId, Ty)
-    go _ LNil = []
-    go i (LCons v rest) =
-      maybe (go (S i) rest) (\(u, t) => (i, u, t) :: go (S i) rest) (rtValOf v)
-    go i (LIndex _ rest) = go (S i) rest
-    go i (LTerm _ v rest) =
-      maybe (go (S i) rest) (\(u, t) => (i, u, t) :: go (S i) rest) (rtValOf v)
-    go i (LWitness _ rest) = go i rest
-
 collectCaptureSlotsWith : (Nat -> Bool) -> LocalEnv vars -> List (Nat, Nat, UOpId, Ty)
 collectCaptureSlotsWith keepIdx = go 0
   where
@@ -454,40 +442,25 @@ refineLocalEnv refs lenv = go 0 lenv
     go i (LWitness eqs rest) = LWitness eqs (go i rest)
     go i (LCons v rest) = LCons (refineVal i v) (go (S i) rest)
 
-data CapSlots : Scope -> Type where
-  CSNil  : CapSlots []
-  CSCons : (nm : Name) -> (envI : Nat) -> (subI : Nat) -> (uid : UOpId) -> (ty : Ty) ->
-           CapSlots sc -> CapSlots (nm :: sc)
+-- The last capture is innermost, so a re-abstracted value keeps its capture
+-- order instead of alternating two specializations at each recursive use.
+captureScope : (captures : Nat) -> Scope
+captureScope Z     = []
+captureScope (S k) = MN (known Kx) (cast k) :: captureScope k
 
-data CapturedSlots : Type where
-  Captured : {0 sc : Scope} -> SizeOf sc -> CapSlots sc -> CapturedSlots
+captureLams : FC -> (sc : Scope) -> Term sc -> ClosedTerm
+captureLams _ [] t = t
+captureLams fc (x :: sc) t = captureLams fc sc (Bind fc x (Lam fc top Explicit (Erased fc Placeholder)) t)
 
--- pruneWrapCaps introduces each new binder outermost. Build the scope
--- inside out so a re-abstracted value keeps its capture order instead of
--- alternating two specializations at each recursive use.
-mkCapSlots : SizeOf sc -> CapSlots sc -> List (Nat, Nat, UOpId, Ty) -> CapturedSlots
-mkCapSlots sz cs [] = Captured sz cs
-mkCapSlots sz cs ((envI, subI, uid, ty) :: rs) =
-  let nm = MN (known Kx) (cast sz.size)
-  in mkCapSlots (suc sz) (CSCons nm envI subI uid ty cs) rs
-
-findCapSlot : FC -> CapSlots sc -> Nat -> Nat -> Maybe (Term sc)
-findCapSlot _ CSNil _ _ = Nothing
-findCapSlot fc (CSCons _ k s _ _ rest) envI subI =
-  if k == envI && s == subI then Just (Local fc Nothing 0 First)
-  else map weaken (findCapSlot fc rest envI subI)
-
-||| Wrap only the capture slots that remain free in `t`, dropping dead captures
-||| structurally via `shrink` so no `SACap` can carry unused capture lambdas.
-pruneWrapCaps : FC -> CapSlots sc -> Term sc -> List (UOpId, Ty) -> (ClosedTerm, List (UOpId, Ty))
-pruneWrapCaps _ CSNil t acc = (t, acc)
-pruneWrapCaps fc (CSCons nm _ _ u ty rest) t acc =
-  case shrink t (Drop Refl) of
-    Just t' => pruneWrapCaps fc rest t' acc
-    Nothing => pruneWrapCaps fc rest (Bind fc nm (Lam fc top Explicit (Erased fc Placeholder)) t) ((u, ty) :: acc)
+-- A function's leading binders take their arguments in one substitution.
+applyCaptured : {0 ds, vars : Scope} -> FC -> SizeOf ds -> SubstEnv ds vars -> Term ds -> List (Term vars) -> Term vars
+applyCaptured fc sz env (Bind _ _ (Lam {}) sc) (a :: as) = applyCaptured fc (suc sz) (a :: env) sc as
+applyCaptured fc sz env fn args = foldl (App fc) (substs sz env (Core.Name.Scoped.embed fn)) args
 
 ||| Abstract live runtime locals of `tm` in `lenv` into leading `Lam` binders,
 ||| returning a closed template and the runtime capture list in application order.
+||| Every capture occurs in the template: a slot is one only where `tm` reads it,
+||| and a `VStaticCap` there is itself a template that reads all of its own.
 public export
 abstractRuntimeLocals : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars ->
                         (ClosedTerm, List (UOpId, Ty))
@@ -497,27 +470,20 @@ abstractRuntimeLocals fc lenv (Local _ _ idx p) =
     VStaticCap cTm cCaps => (cTm, cCaps); VStatic sTm => (sTm, []); VErased => (Erased fc Placeholder, [])
     VRuntime u t => (idLam, [(u, t)]);  VRefined u t _ => (idLam, [(u, t)])
 abstractRuntimeLocals fc lenv tm =
-  let slots = collectCaptureSlotsSet (liveFreeIndicesSet 0 tm) lenv in
-  case mkCapSlots zero CSNil slots of
-    Captured {sc=capSc} capSz capSlots =>
-      let wClosed : ClosedTerm -> Term capSc
-          wClosed ct = replace {p = Term} (appendNilRightNeutral capSc) (weakenNs capSz ct)
-          betaApply : Term capSc -> List (Term capSc) -> Term capSc
-          betaApply (Bind _ _ (Lam {}) sc) (a :: as) = betaApply (subst a sc) as
-          betaApply fn args = foldl (\acc, a => App fc acc a) fn args
-
-          buildSlot : Nat -> LocalVal -> Term capSc
-          buildSlot i (VRuntime {}) =
-            fromMaybe (Erased fc Placeholder) (findCapSlot fc capSlots i 0)
-          buildSlot i (VRefined _ _ stm) =
-            fromMaybe (wClosed stm) (findCapSlot fc capSlots i 0)
-          buildSlot _ (VStatic stm) = wClosed stm
-          buildSlot i (VStaticCap cTm cCaps) =
-            let collectSub : Nat -> List (UOpId, Ty) -> List (Term capSc)
-                collectSub _ []        = []
-                collectSub j (_ :: rs) = fromMaybe (Erased fc Placeholder) (findCapSlot fc capSlots i j) :: collectSub (S j) rs
-            in betaApply (wClosed cTm) (collectSub 0 cCaps)
-          buildSlot _ VErased = Erased fc Placeholder
-
-          body = closeUnderEnv buildSlot lenv tm
-      in pruneWrapCaps fc capSlots body []
+  let slots = collectCaptureSlotsSet (liveFreeIndicesSet 0 tm) lenv
+  in (template (captureScope (length slots)) slots, map (\(_, _, cap) => cap) slots)
+  where
+    template : (sc : Scope) -> List (Nat, Nat, UOpId, Ty) -> ClosedTerm
+    template sc slots =
+      let owned : List (Nat, Term sc) = zipWith (\(i, _), var => (i, localOf fc Nothing var)) slots (List.reverse (Var.allVars sc))
+          mentioned = freeIndicesSet 0 tm
+          -- A value is brought into the scope only for a slot that `tm` mentions.
+          fill : Nat -> LocalVal -> Term sc
+          fill i v = if not (NatSet.elem i mentioned) then Erased fc Placeholder else
+            case (v, mapMaybe (\(k, var) => toMaybe (k == i) var) owned) of
+              (VStaticCap fn (_ :: _), args@(_ :: _)) => applyCaptured fc zero [] fn args
+              (VStaticCap fn caps@(_ :: _), []) => applyCaptured fc zero [] fn (map (const (Erased fc Placeholder)) caps)
+              (VRuntime {}, var :: _) => var
+              (VRefined {}, var :: _) => var
+              _ => replace {p = Term} (appendNilRightNeutral sc) (weakenNs (mkSizeOf sc) (staticValTerm v))
+      in captureLams fc sc (closeUnderEnv fill lenv tm)

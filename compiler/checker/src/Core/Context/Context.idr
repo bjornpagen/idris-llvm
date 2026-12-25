@@ -468,12 +468,15 @@ data ContextSlot : Type where
      ClaimedFor : Name -> ContextSlot
      HoldsEntry : ContextEntry -> ContextSlot
 
+||| A name a source may write for an entry: the name as spelled (the entry's
+||| own full name, or an alias of it, from "import as"), the entry's full
+||| name, and its position.
 public export
-data PossibleName : Type where
-     Direct : Name -> Int -> PossibleName -- full name and resolved name id
-     Alias : Name -> -- aliased name (from "import as")
-             Name -> Int -> -- real full name and resolved name, as above
-             PossibleName
+record PossibleName where
+  constructor MkPossibleName
+  spelled : Name
+  named : Name
+  position : Int
 
 public export
 data UConstraint : Type where
@@ -590,10 +593,8 @@ takeAllUnwalked u
 ||| held already keeps what it holds.
 export
 addWalked : List (Name, ContextEntry) -> Unimported -> Unimported
-addWalked defs = { definitions $= \ds => foldl add ds defs }
-  where
-    add : NameMap ContextEntry -> (Name, ContextEntry) -> NameMap ContextEntry
-    add ds (n, entry) = maybe (insert n entry ds) (const ds) (lookup n ds)
+addWalked defs
+    = { definitions $= \ds => foldl (\held, (n, entry) => NameMap.insertWith (\_, old => old) n entry held) ds defs }
 
 ||| Applies the result of walking an unimported module: installs its
 ||| definitions and registers any further unimported modules it reached.

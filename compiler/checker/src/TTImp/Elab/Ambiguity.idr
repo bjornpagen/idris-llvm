@@ -51,7 +51,7 @@ expandAmbigName mode nest env orig args (IVar fc x) exp
                      do est <- get EST
                         primNs <- getPrimNames
                         let prims = primNamesToList primNs
-                        let primApp = isPrimName prims x
+                        let primApp = isPrimName prims !(getFullName x)
                         case lookupUN (userNameRoot x) (unambiguousNames est) of
                           Just xr => do
                             log "elab.ambiguous" 50 $ "unambiguous: " ++ show (fst xr)
@@ -348,9 +348,10 @@ withDefault : {vars : _} ->
               Core (Term vars, Glued vars)
 withDefault fc env False readings def = exactlyOne fc env readings
 withDefault fc env True readings def
-    = recover [dl, e] (exactlyOne' False fc env readings) $ const
-          (do log "elab.ambiguous" 5 "All failed, running default"
-              def)
+    = recover [dl, e] (exactlyOne' False fc env readings) $ \err =>
+          do whenJust (refusal err) throw
+             log "elab.ambiguous" 5 "All failed, running default"
+             def
 
 -- The elaborators of an ambiguous application, with a default and without,
 -- given the cell of delayed elaborators and the expected type, which a

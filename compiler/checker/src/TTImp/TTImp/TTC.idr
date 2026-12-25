@@ -6,16 +6,24 @@ import Core.Binary
 import Core.TTC
 
 import Core.Context
-import Core.Context.TTC
 
 import TTImp.TTImp
 
 import Idris.Syntax.Pragmas
 
-import Libraries.Data.NatSet
 import Libraries.Data.WithDefault
 
 %default covering
+
+TTC BuiltinType where
+    toBuf BuiltinNatural = tag 0
+    toBuf NaturalToInteger = tag 1
+    toBuf IntegerToNatural = tag 2
+    fromBuf = case !getTag of
+        0 => pure BuiltinNatural
+        1 => pure NaturalToInteger
+        2 => pure IntegerToNatural
+        _ => corrupt "BuiltinType"
 
 mutual
   export
@@ -61,7 +69,7 @@ mutual
         = do tag 16; toBuf fc; toBuf nameFC; toBuf s; toBuf y;
              toBuf pattern
     toBuf (IMustUnify fc r pattern)
-        -- No need to record 'r', it's for type errors only
+        -- Elaboration makes the other reasons; a term is written as desugared
         = do tag 17; toBuf fc; toBuf pattern
 
     toBuf (IDelayed fc r y)
@@ -155,7 +163,7 @@ mutual
                         pure (IAs fc nameFC side y pattern)
                17 => do fc <- fromBuf
                         pattern <- fromBuf
-                        pure (IMustUnify fc UnknownDot pattern)
+                        pure (IMustUnify fc UserDotted pattern)
 
                18 => do fc <- fromBuf; r <- fromBuf
                         y <- fromBuf
@@ -414,32 +422,20 @@ mutual
         = do tag 8; toBuf n
     toBuf (IBuiltin fc type name)
         = do tag 9; toBuf fc; toBuf type; toBuf name
-    toBuf (IFail {})
-        = pure ()
+    toBuf (IFail fc msg ds)
+        = do tag 7; toBuf fc; toBuf msg; toBuf ds
 
     fromBuf
         = case !getTag of
                0 => do claimData <- fromBuf
                        pure (IClaim claimData)
-               1 => do fc <- fromBuf; vis <- fromBuf
-                       mbtot <- fromBuf; d <- fromBuf
-                       pure (IData fc vis mbtot d)
-               2 => do fc <- fromBuf; n <- fromBuf
-                       xs <- fromBuf
-                       pure (IDef fc n xs)
-               3 => do fc <- fromBuf; vis <- fromBuf
-                       d <- fromBuf
-                       pure (IParameters fc vis d)
-               4 => do fc <- fromBuf; ns <- fromBuf;
-                       vis <- fromBuf; mbtot <- fromBuf;
-                       r <- fromBuf
-                       pure (IRecord fc ns vis mbtot r)
-               5 => do fc <- fromBuf; xs <- fromBuf
-                       ds <- fromBuf
-                       pure (INamespace fc xs ds)
-               6 => do fc <- fromBuf; n <- fromBuf
-                       lhs <- fromBuf; rhs <- fromBuf
-                       pure (ITransform fc n lhs rhs)
+               1 => [| IData fromBuf fromBuf fromBuf fromBuf |]
+               2 => [| IDef fromBuf fromBuf fromBuf |]
+               3 => [| IParameters fromBuf fromBuf fromBuf |]
+               4 => [| IRecord fromBuf fromBuf fromBuf fromBuf fromBuf |]
+               5 => [| INamespace fromBuf fromBuf fromBuf |]
+               6 => [| ITransform fromBuf fromBuf fromBuf fromBuf |]
+               7 => [| IFail fromBuf fromBuf fromBuf |]
                8 => do n <- fromBuf
                        pure (ILog n)
                9 => do fc <- fromBuf

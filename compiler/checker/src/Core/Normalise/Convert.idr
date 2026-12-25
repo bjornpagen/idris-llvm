@@ -59,16 +59,6 @@ interface Convert tm where
       = do q <- newRef QVar 0
            convGen (MkComparison ReturnsReducing (Just [])) q defs env tm tm'
 
--- What an environment holds for a variable.
-argumentAt : (idx : Nat) -> (0 _ : IsVar nm idx vars) -> LocalEnv free vars -> Closure free
-argumentAt Z First (ConsL x _) = x
-argumentAt (S idx) (Later p) (ConsL _ loc) = argumentAt idx p loc
-
--- An environment with what it holds for a variable marked.
-markAt : (mark : Int) -> (idx : Nat) -> (0 _ : IsVar nm idx vars) -> LocalEnv free vars -> LocalEnv free vars
-markAt mark Z First (ConsL x loc) = ConsL (MkMarkedClosure mark x) loc
-markAt mark (S idx) (Later p) (ConsL x loc) = ConsL x (markAt mark idx p loc)
-
 mutual
   -- The mark of what a closure stands for: a variable stands for what its own
   -- environment holds, and a closure already read for what was applied.
@@ -145,7 +135,7 @@ closureAtom (MkReadClosure _ _ _ nf) = nfAtom nf
 compareAtom : ClosedAtom -> ClosedAtom -> Maybe Bool
 compareAtom AErased0 _ = Just True
 compareAtom _ AErased0 = Just True
-compareAtom (APrim c) (APrim c') = Just (identicalConstants c c')
+compareAtom (APrim c) (APrim c') = Just (c == c')
 compareAtom AType AType = Just True
 compareAtom (ADCon0 n) (ADCon0 n') = Just (n == n')
 compareAtom (ANat a) (ANat b) = Just (a == b)
@@ -198,9 +188,7 @@ mutual
 
   -- return False if anything differs at the head, to quickly find
   -- conversion failures without going deeply into all the arguments.
-  -- True means they might still match, as two local functions might. Two
-  -- constants differ at the head when they are two constants
-  -- (`identicalConstants`).
+  -- True means they might still match, as two local functions might.
   quickConv : {auto c : Ref Ctxt Defs} ->
               {0 vars : Scope} ->
               Defs -> List (NF vars) -> List (NF vars) -> Core Bool
@@ -227,7 +215,7 @@ mutual
       quickConvArg (NDelay _ d _ _) (NDelay _ d' _ _) = pure $ compatible d.reason d'.reason
       quickConvArg (NForce _ r t xs) (NForce _ r' t' ys)
           = if compatible r r' && sameLength xs ys then quickConvArg t t' else pure False
-      quickConvArg (NPrimVal _ c) (NPrimVal _ c') = pure $ identicalConstants c c'
+      quickConvArg (NPrimVal _ c) (NPrimVal _ c') = pure $ c == c'
       quickConvArg (NType {}) (NType {}) = pure True
       quickConvArg (NErased {}) _ = pure True
       quickConvArg _ (NErased {}) = pure True
@@ -291,24 +279,27 @@ mutual
              LocalEnv vars args -> LocalEnv vars args' ->
              CaseTree' held args -> CaseTree' held' args' -> Core (Maybe Bool)
   convTree lv lv' inside ask q defs env loc loc' (Case idx p _ alts) (Case idx' p' _ alts')
-      = case fastConvClosures (argumentAt idx p loc) (argumentAt idx' p' loc') of
+      = let x = argumentAt idx p loc
+            x' = argumentAt idx' p' loc' in
+        case fastConvClosures x x' of
              Just True => convAlts loc loc' alts alts'
              Just False => pure (Just False)
              Nothing =>
-               do True <- convGen ask q defs env (argumentAt idx p loc) (argumentAt idx' p' loc')
+               do True <- convGen ask q defs env x x'
                      | False => pure (Just False)
                   mark <- get QVar
                   put QVar (mark + 1)
-                  convAlts (markAt mark idx p loc) (markAt mark idx' p' loc') alts alts'
+                  convAlts (withArgument idx p (MkMarkedClosure mark x) loc)
+                           (withArgument idx' p' (MkMarkedClosure mark x') loc') alts alts'
     where
       under : LocalEnv vars args -> LocalEnv vars args' -> (xs, xs' : List Name) ->
               CaseTree' held (Scope.addInner args xs) ->
               CaseTree' held' (Scope.addInner args' xs') -> Core (Maybe Bool)
       under loc loc' xs xs' t t'
-          = do fresh <- freshFor env xs
-               let Just inner = caseBound fresh xs loc
+          = do fresh <- map (map (EmptyFC,)) (freshFor env xs)
+               let Just inner = caseBound defaultOpts env fresh xs loc
                    | Nothing => pure Nothing
-               let Just inner' = caseBound fresh xs' loc'
+               let Just inner' = caseBound defaultOpts env fresh xs' loc'
                    | Nothing => pure Nothing
                convTree lv lv' inside ask q defs env inner inner' t t'
 
@@ -318,7 +309,7 @@ mutual
           = if n == n' then under loc loc' xs xs' t t' else pure Nothing
       convAlt loc loc' (DelayCase ty x t) (DelayCase ty' x' t') = under loc loc' [ty, x] [ty', x'] t t'
       convAlt loc loc' (ConstCase k t) (ConstCase k' t')
-          = if identicalConstants k k' then under loc loc' [] [] t t' else pure Nothing
+          = if k == k' then under loc loc' [] [] t t' else pure Nothing
       convAlt loc loc' (DefaultCase t) (DefaultCase t') = under loc loc' [] [] t t'
       convAlt _ _ _ _ = pure Nothing
 
@@ -501,7 +492,7 @@ mutual
                      else pure False
              else pure False
 
-    convGen _ _ _ _ (NPrimVal _ c) (NPrimVal _ c') = pure (identicalConstants c c')
+    convGen _ _ _ _ (NPrimVal _ c) (NPrimVal _ c') = pure (c == c')
     convGen ask q defs env (NErased _ (Dotted t)) u = convGen ask q defs env t u
     convGen ask q defs env t (NErased _ (Dotted u)) = convGen ask q defs env t u
     convGen _ _ _ _ (NErased {}) _ = pure True

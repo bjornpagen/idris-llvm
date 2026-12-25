@@ -75,23 +75,21 @@ public export
 Show GraphError where
   show (DuplicateUnit u)     = "duplicate unit: " ++ u
   show (SelfDependency u)    = "self-dependency: " ++ u
-  show (CyclicDependency us) = "cyclic dependency among: " ++ fastConcat (intersperse ", " us)
+  show (CyclicDependency us) = "dependency cycle in, or imported by: " ++ fastConcat (intersperse ", " us)
 
 -- 2. Boundary Source Parser & Canonical Graph Builder
 
-stripComment : String -> String
-stripComment s = go (unpack s) []
-  where
-    go : List Char -> List Char -> String
-    go [] acc = pack (reverse acc)
-    go ('-' :: '-' :: _) acc = pack (reverse acc)
-    go (c :: cs) acc = go cs (c :: acc)
+||| A line up to its comment, with each `;` and brace of a block ending an entry.
+entries : List Char -> List Char
+entries [] = []
+entries ('-' :: '-' :: _) = []
+entries (c :: cs) = (if c == ';' || c == '{' || c == '}' then '\n' else c) :: entries cs
 
 ||| Extract `(moduleName, importedModules)` from Idris 2 source text.
 public export
 parseModuleSource : String -> Either String (String, List String)
 parseModuleSource src =
-  let ls = map (trim . stripComment) (lines src)
+  let ls = concatMap (lines . pack . entries . unpack) (lines src)
       modNm = findMod ls
       imps  = mapMaybe parseImp ls
   in case modNm of

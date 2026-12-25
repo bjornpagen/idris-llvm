@@ -648,14 +648,6 @@ data GroupMatch : ConType -> List Pat -> Group todo vars -> Type where
                     (ConstGroup c' (MkPatClause pvs pats pid rhs :: rest))
      NoMatch : GroupMatch ct ps g
 
--- Two constants' clauses are one group when the constants are equal, but
--- doubles never are, and of the primitive types only those `primTypeEq`
--- relates.
-sameConstant : Constant -> Constant -> Bool
-sameConstant (Db _) (Db _) = False
-sameConstant (PrT x) (PrT y) = isJust (primTypeEq x y)
-sameConstant c c' = c == c'
-
 checkGroupMatch : (c : ConType) -> (ps : List Pat) -> (g : Group todo vars) ->
                   GroupMatch c ps g
 checkGroupMatch (CName x tag) ps (ConGroup {newargs} x' tag' sp (MkPatClause pvs pats pid rhs :: rest))
@@ -666,7 +658,7 @@ checkGroupMatch (CName x tag) ps _ = NoMatch
 checkGroupMatch CDelay [] (DelayGroup sp (MkPatClause pvs pats pid rhs :: rest))
     = DelayMatch
 checkGroupMatch (CConst c) [] (ConstGroup c' (MkPatClause pvs pats pid rhs :: rest))
-    = if sameConstant c c' then ConstMatch else NoMatch
+    = if c == c' then ConstMatch else NoMatch
 checkGroupMatch _ _ _ = NoMatch
 
 data PName : Type where

@@ -6,7 +6,6 @@ import Control.WellFounded
 import Core.Directory
 import Core.Unify
 
-import Data.DPair
 import Data.List1
 import Data.Maybe
 import Data.Nat
@@ -29,7 +28,6 @@ import Libraries.Data.StringMap
 import Libraries.Data.WithDefault
 import Libraries.Text.Bounded
 import Libraries.Utils.Path
-import Libraries.Text.PrettyPrint.Prettyprinter.Render.String
 
 import Idris.CommandLine
 import Idris.Error
@@ -388,61 +386,22 @@ pkgModuleIdentIO tape st = do
     else pkgFail tape "Expected module identifier" st
 
 total
+pkgPropertyIO : TokenTape -> String -> {0 rem : Nat} -> PkgState rem -> IO (PkgRes True rem Property)
+pkgPropertyIO tape msg st =
+  case !(expectTagIO tape PK_PROPERTY (pkgErrAt tape msg) st) of
+    DErr st' sev es => pure (DErr st' sev es)
+    DOk sp st' pos => do
+      Just p <- propertyOfBuf tape.src !(tapeOffIO tape pos) !(tapeLenIO tape pos)
+        | Nothing => pkgFail tape msg st
+      pure (DOk sp st' p)
+
+total
 pkgHeadingIO : TokenTape -> {0 rem : Nat} -> PkgState rem -> IO (PkgRes True rem ())
-pkgHeadingIO tape st = do
-  t <- tapeTagIO tape (dsPos st)
-  if t == PK_PROPERTY
-    then do
-      s <- tapeSliceIO tape (dsPos st)
-      case propertyOf s of
-        Just PropPackage =>
-          case stepTok (Parser.Source.Error "Expected property package" Nothing) st of
-            DOk sp st' _ => pure (DOk sp st' ())
-            DErr st' sev es => pure (DErr st' sev es)
-        _ => pkgFail tape "Expected property package" st
-    else pkgFail tape "Expected property package" st
-
--- A property written with a value, with the evidence that it is one.
-total
-assignedProperty : TokenTape -> {0 rem : Nat} -> PkgState rem -> IO (PkgRes True rem (Subset Property (\p => propertyForm p = Assigned)))
-assignedProperty tape st = do
-  t <- tapeTagIO tape (dsPos st)
-  if t == PK_PROPERTY
-    then do
-      s <- tapeSliceIO tape (dsPos st)
-      case propertyOf s of
-        Just p =>
-          case assigned p of
-            Just ev =>
-              case stepTok (Parser.Source.Error "Expected property" Nothing) st of
-                DOk sp st' _ => pure (DOk sp st' ev)
-                DErr st' sev es => pure (DErr st' sev es)
-            Nothing => pkgFail tape "Expected property" st
-        Nothing => pkgFail tape "Expected property" st
-    else pkgFail tape "Expected property" st
-  where
-    total
-    assigned : (p : Property) -> Maybe (Subset Property (\q => propertyForm q = Assigned))
-    assigned p with (propertyForm p) proof written
-      _ | Assigned = Just (Element p written)
-      _ | Heading = Nothing
-      _ | Bounded = Nothing
-
--- The property written with bounds.
-total
-langVersionProperty : TokenTape -> {0 rem : Nat} -> PkgState rem -> IO (PkgRes True rem ())
-langVersionProperty tape st = do
-  t <- tapeTagIO tape (dsPos st)
-  if t == PK_PROPERTY
-    then do
-      s <- tapeSliceIO tape (dsPos st)
-      case propertyOf s of
-        Just PropLangVersion =>
-          case stepTok (Parser.Source.Error "Expected property langversion" Nothing) st of
-            DOk sp st' _ => pure (DOk sp st' ())
-            DErr st' sev es => pure (DErr st' sev es)
-        _ => pkgFail tape "Expected property langversion" st
-    else pkgFail tape "Expected property langversion" st
+pkgHeadingIO tape st =
+  case !(pkgPropertyIO tape "Expected property package" st) of
+    DOk sp st' PropPackage => pure (DOk sp st' ())
+    DOk _ _ _ => pkgFail tape "Expected property package" st
+    DErr st' sev es => pure (DErr st' sev es)
 
 total
 pkgSep : {0 bound, rem : Nat} -> TokenTape -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) ->
@@ -460,27 +419,12 @@ total
 field : {0 bnd, rem : Nat} -> String -> TokenTape -> (0 acc : Accessible LT bnd) -> (0 le : LTE rem bnd) ->
         PkgState rem -> IO (PkgRes True rem DescField)
 field fname tape acc le st0 =
-  altIO st0
-    (\st => do
-      start <- pkgLoc tape st
-      case !(langVersionProperty tape st) of
+  case !(pkgPropertyIO tape "Expected property" st0) of
+    DErr sE f e => pure (DErr sE f e)
+    DOk sp1 st1 p =>
+      case !(valueOf p !(pkgLoc tape st0) (transitive (stepLte sp1) le) st1) of
         DErr sE f e => pure (DErr sE f e)
-        DOk sp1 st1 () => do
-          res <- mustWorkRes <$> langversions (transitive (stepLte sp1) le) st1
-          case res of
-            DErr sE f e => pure (DErr sE f e)
-            DOk sp2 st2 lvs => do
-              end <- pkgLoc tape st2
-              pure (DOk (stepAdd sp1 sp2) st2 (PLangVersions (fcFrom start end) lvs)))
-    (\st => do
-      start <- pkgLoc tape st
-      case !(assignedProperty tape st) of
-        DErr sE f e => pure (DErr sE f e)
-        DOk sp1 st1 (Element p written) => do
-          res <- mustWorkRes <$> valueOf p written start (transitive (stepLte sp1) le) st1
-          case res of
-            DErr sE f e => pure (DErr sE f e)
-            DOk sp2 st2 v => pure (DOk (stepAdd sp1 sp2) st2 v))
+        DOk sp2 st2 v => pure (DOk (stepAdd sp1 sp2) st2 v)
   where
     data Bound = LT PkgVersion Bool | GT PkgVersion Bool
 
@@ -549,16 +493,27 @@ field fname tape acc le st0 =
                 DOk sp3 st3 bnds => pure (DOk (stepAdd (stepAdd sp1 sp2) sp3) st3 (MkDepends name bnds))
 
     total
-    str : {0 r : Nat} -> (FC -> String -> DescField) -> (start : (Int, Int)) -> PkgState r -> IO (PkgRes True r DescField)
-    str fieldConstructor start st =
+    -- `=` and a value: no other way of writing the field is left to try.
+    assigned : {0 r : Nat} -> (0 leR : LTE r bnd) -> PkgState r ->
+               ({0 r' : Nat} -> (0 _ : LTE r' bnd) -> PkgState r' -> IO (PkgRes True r' DescField)) ->
+               IO (PkgRes False r DescField)
+    assigned leR st value =
       case !(pkgTag tape PK_EQUALS "Expected equals" st) of
-        DErr sE f e => pure (DErr sE f e)
+        DErr sE _ e => pure (DErr sE Fatal e)
         DOk sp1 st1 () =>
-          case !(pkgStringIO tape st1) of
-            DErr sE f e => pure (DErr sE f e)
-            DOk sp2 st2 s => do
-              end <- pkgLoc tape st2
-              pure (DOk (stepAdd sp1 sp2) st2 (fieldConstructor (fcFrom start end) s))
+          case !(value (transitive (stepLte sp1) leR) st1) of
+            DErr sE _ e => pure (DErr sE Fatal e)
+            DOk sp2 st2 v => pure (weakenRes (DOk (stepAdd sp1 sp2) st2 v))
+
+    total
+    str : (FC -> String -> DescField) -> (start : (Int, Int)) ->
+          {0 r : Nat} -> (0 leR : LTE r bnd) -> PkgState r -> IO (PkgRes False r DescField)
+    str fieldConstructor start leR st = assigned leR st $ \_, st1 =>
+      case !(pkgStringIO tape st1) of
+        DErr sE f e => pure (DErr sE f e)
+        DOk sp st2 s => do
+          end <- pkgLoc tape st2
+          pure (DOk sp st2 (fieldConstructor (fcFrom start end) s))
 
     total
     describes : FC -> String -> DescField
@@ -569,84 +524,74 @@ field fname tape acc le st0 =
     script p isScript fc _ = PUnsupported fc (Script p isScript)
 
     total
-    valueOf : {0 r : Nat} -> (p : Property) -> (0 _ : propertyForm p = Assigned) ->
-              (start : (Int, Int)) -> (0 leR : LTE r bnd) -> PkgState r -> IO (PkgRes True r DescField)
-    valueOf PropPackage Refl _ _ _ impossible
-    valueOf PropLangVersion Refl _ _ _ impossible
-    valueOf PropAuthors _ start _ st = str describes start st
-    valueOf PropMaintainers _ start _ st = str describes start st
-    valueOf PropLicense _ start _ st = str describes start st
-    valueOf PropBrief _ start _ st = str describes start st
-    valueOf PropReadme _ start _ st = str describes start st
-    valueOf PropHomepage _ start _ st = str describes start st
-    valueOf PropSourceLoc _ start _ st = str describes start st
-    valueOf PropBugTracker _ start _ st = str describes start st
-    valueOf PropOptions _ start _ st = str POpts start st
-    valueOf PropOpts _ start _ st = str POpts start st
-    valueOf PropSourceDir _ start _ st = str PSourceDir start st
-    valueOf PropDataDir _ start _ st = str PDataDir start st
-    valueOf PropBuildDir _ start _ st = str PBuildDir start st
-    valueOf PropOutputDir _ start _ st = str POutputDir start st
-    valueOf PropPrebuild _ start _ st = str (script PropPrebuild BeforeBuild) start st
-    valueOf PropPostbuild _ start _ st = str (script PropPostbuild AfterBuild) start st
-    valueOf PropPreinstall _ start _ st = str (script PropPreinstall BeforeInstall) start st
-    valueOf PropPostinstall _ start _ st = str (script PropPostinstall AfterInstall) start st
-    valueOf PropPreclean _ start _ st = str (script PropPreclean BeforeClean) start st
-    valueOf PropPostclean _ start _ st = str (script PropPostclean AfterClean) start st
-    valueOf PropVersion _ start leR st =
-      case !(pkgTag tape PK_EQUALS "Expected equals" st) of
+    valueOf : Property -> (start : (Int, Int)) ->
+              {0 r : Nat} -> (0 leR : LTE r bnd) -> PkgState r -> IO (PkgRes False r DescField)
+    -- A second heading is no field: the fields end before it.
+    valueOf PropPackage _ _ _ = pkgFail tape "Expected property" st0
+    valueOf PropLangVersion start leR st =
+      case !(langversions leR st) of
+        DErr sE _ e => pure (DErr sE Fatal e)
+        DOk sp st1 lvs => do
+          end <- pkgLoc tape st1
+          pure (DOk sp st1 (PLangVersions (fcFrom start end) lvs))
+    valueOf PropAuthors start leR st = str describes start leR st
+    valueOf PropMaintainers start leR st = str describes start leR st
+    valueOf PropLicense start leR st = str describes start leR st
+    valueOf PropBrief start leR st = str describes start leR st
+    valueOf PropReadme start leR st = str describes start leR st
+    valueOf PropHomepage start leR st = str describes start leR st
+    valueOf PropSourceLoc start leR st = str describes start leR st
+    valueOf PropBugTracker start leR st = str describes start leR st
+    valueOf PropOptions start leR st = str POpts start leR st
+    valueOf PropOpts start leR st = str POpts start leR st
+    valueOf PropSourceDir start leR st = str PSourceDir start leR st
+    valueOf PropDataDir start leR st = str PDataDir start leR st
+    valueOf PropBuildDir start leR st = str PBuildDir start leR st
+    valueOf PropOutputDir start leR st = str POutputDir start leR st
+    valueOf PropPrebuild start leR st = str (script PropPrebuild BeforeBuild) start leR st
+    valueOf PropPostbuild start leR st = str (script PropPostbuild AfterBuild) start leR st
+    valueOf PropPreinstall start leR st = str (script PropPreinstall BeforeInstall) start leR st
+    valueOf PropPostinstall start leR st = str (script PropPostinstall AfterInstall) start leR st
+    valueOf PropPreclean start leR st = str (script PropPreclean BeforeClean) start leR st
+    valueOf PropPostclean start leR st = str (script PropPostclean AfterClean) start leR st
+    valueOf PropVersion start leR st = assigned leR st $ \le1, st1 =>
+      case !(altEitherIO st1
+               (pkgStringIO tape)
+               (\s => sepBy1IO acc le1 s
+                        (pkgTag tape PK_DOT "Expected dot")
+                        (\_, s' => pkgIntIO tape s'))) of
         DErr sE f e => pure (DErr sE f e)
-        DOk sp1 st1 () =>
-          case !(altEitherIO st1
-                   (pkgStringIO tape)
-                   (\s => sepBy1IO acc (transitive (stepLte sp1) leR) s
-                            (pkgTag tape PK_DOT "Expected dot")
-                            (\_, s' => pkgIntIO tape s'))) of
-            DErr sE f e => pure (DErr sE f e)
-            DOk sp2 st2 vs => do
-              end <- pkgLoc tape st2
-              let fc = fcFrom start end
-              case vs of
-                Left v   => pure (DOk (stepAdd sp1 sp2) st2 (PVersionDep fc v))
-                Right ns => pure (DOk (stepAdd sp1 sp2) st2 (PVersion fc (MkPkgVersion (fromInteger <$> ns))))
-    valueOf PropDepends _ _ leR st =
-      case !(pkgTag tape PK_EQUALS "Expected equals" st) of
+        DOk sp st2 vs => do
+          end <- pkgLoc tape st2
+          let fc = fcFrom start end
+          case vs of
+            Left v   => pure (DOk sp st2 (PVersionDep fc v))
+            Right ns => pure (DOk sp st2 (PVersion fc (MkPkgVersion (fromInteger <$> ns))))
+    valueOf PropDepends _ leR st = assigned leR st $ \le1, st1 =>
+      case !(pkgSep tape acc le1 st1 (\leS, s => depends (transitive leS le1) s)) of
         DErr sE f e => pure (DErr sE f e)
-        DOk sp1 st1 () =>
-          let 0 le1 = transitive (stepLte sp1) leR in
-          case !(pkgSep tape acc le1 st1 (\leS, s => depends (transitive leS le1) s)) of
-            DErr sE f e => pure (DErr sE f e)
-            DOk sp2 st2 ds => pure (DOk (stepAdd sp1 sp2) st2 (PDepends ds))
-    valueOf PropModules _ _ leR st =
-      case !(pkgTag tape PK_EQUALS "Expected equals" st) of
+        DOk sp st2 ds => pure (DOk sp st2 (PDepends ds))
+    valueOf PropModules _ leR st = assigned leR st $ \le1, st1 =>
+      case !(pkgSep tape acc le1 st1 (\_, ys => do
+               s <- pkgLoc tape ys
+               case !(pkgModuleIdentIO tape ys) of
+                 DErr sE f e => pure (DErr sE f e)
+                 DOk spM st2 m => do
+                   e <- pkgLoc tape st2
+                   pure (DOk spM st2 (fcFrom s e, m)))) of
         DErr sE f e => pure (DErr sE f e)
-        DOk sp1 st1 () =>
-          case !(pkgSep tape acc (transitive (stepLte sp1) leR) st1 (\_, ys => do
-                   s <- pkgLoc tape ys
-                   case !(pkgModuleIdentIO tape ys) of
-                     DErr sE f e => pure (DErr sE f e)
-                     DOk spM st2 m => do
-                       e <- pkgLoc tape st2
-                       pure (DOk spM st2 (fcFrom s e, m)))) of
-            DErr sE f e => pure (DErr sE f e)
-            DOk sp2 st2 ms => pure (DOk (stepAdd sp1 sp2) st2 (PModules ms))
-    valueOf PropMain _ _ _ st =
-      case !(pkgTag tape PK_EQUALS "Expected equals" st) of
+        DOk sp st2 ms => pure (DOk sp st2 (PModules ms))
+    valueOf PropMain _ leR st = assigned leR st $ \_, st1 => do
+      s <- pkgLoc tape st1
+      case !(pkgModuleIdentIO tape st1) of
         DErr sE f e => pure (DErr sE f e)
-        DOk sp1 st1 () => do
-          s <- pkgLoc tape st1
-          case !(pkgModuleIdentIO tape st1) of
-            DErr sE f e => pure (DErr sE f e)
-            DOk sp2 st2 m => do
-              e <- pkgLoc tape st2
-              pure (DOk (stepAdd sp1 sp2) st2 (PMainMod (fcFrom s e) m))
-    valueOf PropExecutable _ _ _ st =
-      case !(pkgTag tape PK_EQUALS "Expected equals" st) of
+        DOk sp st2 m => do
+          e <- pkgLoc tape st2
+          pure (DOk sp st2 (PMainMod (fcFrom s e) m))
+    valueOf PropExecutable _ leR st = assigned leR st $ \_, st1 =>
+      case !(altIO st1 (pkgStringIO tape) (pkgPackageNameIO tape)) of
         DErr sE f e => pure (DErr sE f e)
-        DOk sp1 st1 () =>
-          case !(altIO st1 (pkgStringIO tape) (pkgPackageNameIO tape)) of
-            DErr sE f e => pure (DErr sE f e)
-            DOk sp2 st2 e => pure (DOk (stepAdd sp1 sp2) st2 (PExecutable e))
+        DOk sp st2 e => pure (DOk sp st2 (PExecutable e))
 
 total
 parsePkgDesc : {0 rem : Nat} -> String -> TokenTape -> (0 acc : Accessible LT rem) ->
@@ -769,33 +714,24 @@ parsePkgFile setSrc file = do
     Right (pname, fs) <-
       coreResult (\w => case toPrim (parsePkgFileIO file) w of MkIORes r w' => MkIORes (Right r) w')
         | Left err => do
-              Right res <- coreLift (readFile file)
+              Right res <- coreLift (sourceFromFile file)
                 | _ => throw err
               setCurrentElabSource res
               doc <- perror err
-              throw (UserError (render doc))
+              throw (UserError (show doc))
     addFields setSrc fs (initPkgDesc pname)
 
 --------------------------------------------------------------------------------
 --          Dependency Resolution
 --------------------------------------------------------------------------------
 
-record Candidate where
-  constructor MkCandidate
-  name      : String
-  version   : Maybe PkgVersion
-  directory : String
-
-toCandidate : (name : String) -> (String,Maybe PkgVersion) -> Candidate
-toCandidate name (dir,v) = MkCandidate name v dir
-
 record ResolutionError where
   constructor MkRE
-  decisions : List Candidate
+  decisions : List PackageDir
   depends   : Depends
   version   : Maybe PkgVersion
 
-prepend : Candidate -> ResolutionError -> ResolutionError
+prepend : PackageDir -> ResolutionError -> ResolutionError
 prepend p = { decisions $= (p ::)}
 
 reason : Maybe PkgVersion -> String
@@ -804,7 +740,7 @@ reason (Just x) = "only found version \{show x} which is out of bounds."
 
 printResolutionError : ResolutionError -> String
 printResolutionError (MkRE ds d v) = go [<] ds
-  where go : SnocList String -> List Candidate -> String
+  where go : SnocList String -> List PackageDir -> String
         go ss []        =
           let pre        := "Required \{d.pkgname} \{show d.pkgbounds} but"
               failure    := "\{pre} \{reason v}"
@@ -816,9 +752,8 @@ printResolutionError (MkRE ds d v) = go [<] ds
           let v := fromMaybe defaultVersion c.version
            in go (ss :< "\{c.name}-\{show v}") cs
 
-data ResolutionRes : Type where
-  Resolved : List PackageDir -> ResolutionRes
-  Failed   : List ResolutionError -> ResolutionRes
+ResolutionRes : Type
+ResolutionRes = Either (List ResolutionError) (List PackageDir)
 
 printErrs : (pkgDirs : List String) -> PkgDesc -> List ResolutionError -> String
 printErrs pkgDirs x es =
@@ -834,16 +769,16 @@ printErrs pkgDirs x es =
 
 -- try all possible resolution paths, keeping the first
 -- that works
-tryAll :  List Candidate
-       -> (Candidate -> Core ResolutionRes)
+tryAll :  List PackageDir
+       -> (PackageDir -> Core ResolutionRes)
        -> Core ResolutionRes
 tryAll ps f = go [<] ps
   where go :  SnocList ResolutionError
-           -> List Candidate
+           -> List PackageDir
            -> Core ResolutionRes
-        go se []        = pure (Failed $ se <>> [])
+        go se []        = pure (Left $ se <>> [])
         go se (x :: xs) = do
-          Failed errs <- f x | Resolved res => pure (Resolved res)
+          Left errs <- f x | found => pure found
           go (se <>< map (prepend x) errs) xs
 
 pkgDirs :
@@ -863,16 +798,12 @@ addDeps :
     PkgDesc ->
     Core ()
 addDeps pkg = do
-  Resolved allPkgs <- getTransitiveDeps pkg.depends empty
-    | Failed errs => throw $ GenericMsg EmptyFC (printErrs !pkgDirs pkg errs)
+  Right allPkgs <- getTransitiveDeps pkg.depends empty
+    | Left errs => throw $ GenericMsg EmptyFC (printErrs !pkgDirs pkg errs)
   log "package.depends" 10 $ "all depends: \{show allPkgs}"
   traverse_ addPackageDir allPkgs
   traverse_ addDataDir ((\pkg => pkg.dir </> "data") <$> allPkgs)
   where
-    -- Note: findPkgDir throws an error if a package is not found
-    -- *unless* --ignore-missing-ipkg is enabled
-    -- therefore, if findPkgDir returns Nothing, skip the package
-    --
     -- We use a backtracking algorithm here: If several versions of
     -- a package are installed, we must try all, which are are
     -- potentially in bounds, because their set of dependencies
@@ -880,45 +811,36 @@ addDeps pkg = do
     -- might lead to a resolvable situation.
     getTransitiveDeps :
         List Depends ->
-        (done : StringMap (Maybe PkgVersion)) ->
+        (done : StringMap PackageDir) ->
         Core ResolutionRes
-    getTransitiveDeps [] done = do
-      ms <- for (StringMap.toList done) $
-        \(pkg, mv) => findPkgDir pkg (exactBounds mv)
-      pure . Resolved $ catMaybes ms
+    getTransitiveDeps [] done = pure . Right $ snd <$> StringMap.toList done
 
     getTransitiveDeps (dep :: deps) done =
       case lookup dep.pkgname done of
-        Just mv =>
-          if inBounds mv dep.pkgbounds
+        Just pkg =>
+          if inBounds pkg.version dep.pkgbounds
             -- already resolved dependency is in bounds
             -- so we keep it and resolve remaining deps
             then getTransitiveDeps deps done
             -- the resolved dependency does not satisfy the
             -- current bounds. we return an error and backtrack
-            else pure (Failed [MkRE [] dep $ mv <|> Just defaultVersion])
+            else pure (Left [MkRE [] dep $ pkg.version <|> Just defaultVersion])
         Nothing => do
           log "package.depends" 50 "adding new dependency: \{dep.pkgname} (\{show dep.pkgbounds})"
-          pkgDirs <- findPkgDirs dep.pkgname dep.pkgbounds
-          let candidates := toCandidate dep.pkgname <$> pkgDirs
-
-          case candidates of
+          case !(findPkgDirs dep.pkgname dep.pkgbounds) of
             [] => do
               defs <- get Ctxt
               if defs.options.session.ignoreMissingPkg
-                -- this corresponds to what `findPkgDir` does in
-                -- case of `ignoreMissingPkg` being set to `True`
+                -- this corresponds to what `addPkgDir` does
                 then getTransitiveDeps deps done
-                else pure (Failed [MkRE [] dep Nothing])
+                else pure (Left [MkRE [] dep Nothing])
 
-            _  => tryAll candidates $ \(MkCandidate name mv pkgDir) => do
-              let pkgFile = pkgDir </> name <.> "ipkg"
-              True <- coreLift $ exists pkgFile
-                | False => getTransitiveDeps deps (insert name mv done)
-              pkg <- parsePkgFile False pkgFile
-              getTransitiveDeps
-                (pkg.depends ++ deps)
-                (insert pkg.name pkg.version done)
+            candidates => tryAll candidates $ \pkg => do
+              let pkgFile = pkg.dir </> pkg.name <.> "ipkg"
+              nested <- if !(coreLift $ exists pkgFile)
+                           then (.depends) <$> parsePkgFile False pkgFile
+                           else pure []
+              getTransitiveDeps (nested ++ deps) (insert pkg.name pkg done)
 
 --------------------------------------------------------------------------------
 --          Processing Options
@@ -1013,7 +935,7 @@ install pkg src libDir ttcDir = do
   coreLift $ putStrLn $ "Installing package file for \{pkg.name} to \{libDir}"
   let metadata = the (PkgDesc -> PkgDesc)
                     { depends := pkg.depends, version := pkg.version } (initPkgDesc pkg.name)
-  let pkgStr = String.renderString $ layoutUnbounded $ pretty metadata
+  let pkgStr = show (pretty metadata)
   Right () <- coreLift (writeFile pkgFile pkgStr) | Left err => throw (FileErr pkgFile err)
   pure ()
   where

@@ -12,6 +12,7 @@ import Idris.Pretty
 import Data.List
 import Data.Either
 import Data.List1
+import Data.Nat
 import Data.String
 
 import Libraries.Data.List.Extra
@@ -121,7 +122,6 @@ mutual
   eqError (CyclicImports xs1) (CyclicImports xs2) = xs1 == xs2
   eqError ForceNeeded ForceNeeded = True
   eqError (InternalError x1) (InternalError x2) = x1 == x2
-  eqError ProgramRefused ProgramRefused = True
   eqError (Unsupported fc1 r1) (Unsupported fc2 r2) = fc1 == fc2 && r1 == r2
   eqError (UserError x1) (UserError x2) = x1 == x2
   eqError (BadMultiline fc1 x1) (BadMultiline fc2 x2) = fc1 == fc2 && x1 == x2
@@ -257,11 +257,7 @@ hasRenderedLoc (AllFailed ts)
 hasRenderedLoc (CantSolveGoal fc _ _ _ reason)
     = hasFC fc || maybe False hasRenderedLoc reason
 hasRenderedLoc (UnsolvedHoles hs) = any (hasFC . fst) hs
-hasRenderedLoc (ParseFail ((fc, _) ::: Nil)) = hasFC fc
-hasRenderedLoc (ParseFail errs)
-    = case nub (reverse (forget errs)) of
-           (fc, _) :: _ => hasFC fc
-           [] => False
+hasRenderedLoc (ParseFail errs) = hasFC (fst (List1.last errs))
 hasRenderedLoc (FailingWrongError fc _ errs)
     = hasFC fc || any hasRenderedLoc (forget errs)
 hasRenderedLoc (InType fc _ err) = hasFC fc || hasRenderedLoc err
@@ -779,20 +775,12 @@ perrorRaw (LexFail fc msg)
 perrorRaw (ParseFail ((fc, msg) ::: Nil))
     = pure $ errorDesc (pretty0 msg) <+> line <+> !(ploc fc)
 perrorRaw (ParseFail errs)
-    = pure $ errorDesc (reflow "Couldn't parse any alternatives" <+> colon) <+> line <+> !listErrors
-  where
-    prettyErrors : Nat -> Nat -> List (FC, String) -> Core (Doc IdrisAnn)
-    prettyErrors showCount _ []   = pure emptyDoc
-    prettyErrors showCount 0 errs = pure $ meta (pretty0 "... (\{show $ length errs} others)")
-    prettyErrors showCount (S k) ((fc, msg) :: hs)
-        = do let idx = show $ showCount `minus` k
-             pure $ warning (pretty0 "\{idx}: \{msg}")
-               <+> line <+> !(ploc fc)
-               <+> !(prettyErrors showCount k hs)
-
-    -- The first alternative's error is shown, and how many others failed.
-    listErrors : Core (Doc IdrisAnn)
-    listErrors = prettyErrors 1 1 . nub . reverse $ forget errs
+    = do -- The last alternative's error is shown, and how many others failed.
+         let (fc, msg) = List1.last errs
+         let others = pred (length (nub (forget errs)))
+         pure $ errorDesc (reflow "Couldn't parse any alternatives" <+> colon) <+> line
+           <+> warning (pretty0 "1: \{msg}") <+> line <+> !(ploc fc)
+           <+> (if others == 0 then emptyDoc else meta (pretty0 "... (\{show others} others)"))
 perrorRaw (ModuleNotFound fc ns)
     = pure $ errorDesc ("Module" <++> annotate FileCtxt (pretty0 ns) <++> reflow "not found")
         <+> line <+> !(ploc fc)
@@ -801,7 +789,6 @@ perrorRaw (CyclicImports ns)
         <++> concatWith (surround " -> ") (pretty0 <$> ns)
 perrorRaw ForceNeeded = pure $ errorDesc (reflow "Internal error when resolving implicit laziness")
 perrorRaw (InternalError str) = pure $ errorDesc (reflow "INTERNAL ERROR" <+> colon) <++> pretty0 str
-perrorRaw ProgramRefused = pure $ errorDesc (reflow "The program is refused")
 perrorRaw (Unsupported fc r)
     = pure $ errorDesc (pretty0 ("unsupported: " ++ refusal r) <+> dot) <+> line <+> !(ploc fc)
         <+> line <+> reflow ("Suggestion: " ++ guidance r)
@@ -878,7 +865,7 @@ errorText :
   {auto s : Ref Syn SyntaxInfo} ->
   {auto o : Ref ROpts REPLOpts} ->
   Error -> Core String
-errorText err = render <$> perror (killErrorLoc err)
+errorText err = show <$> perror (killErrorLoc err)
 
 ||| Check (in a whitespace-insensitive manner) that the msg is
 ||| contained in the error's text (`errorText`).

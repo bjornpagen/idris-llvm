@@ -270,8 +270,7 @@ mutual
   -- If the meta has a definition, and we're not in Rig0, expand it first
   -- and check the result.
   -- Otherwise, don't count variable usage in holes, so as far as linearity
-  -- checking is concerned, update the type so that the binders
-  -- are in Rig0
+  -- checking is concerned, its arguments are read at Rig0
   lcheck {vars} rig env (Meta fc n idx args)
       = do log "quantity" 15 "lcheck Meta"
            defs <- get Ctxt
@@ -298,20 +297,10 @@ mutual
            case expand of
               Just fn => lcheck rig env (expandMeta fc fn args)
               Nothing =>
-                   do let gty = gdef.type
-                      let ty : ClosedTerm
-                             = case definition gdef of
-                                    Hole {} => unusedHoleArgs args gty
-                                    _ => gty
-                      nty <- nfClosed defs env ty
-                      lcheckMeta rig env fc n idx args [] nty
-    where
-      unusedHoleArgs : List a -> Term vs -> Term vs
-      unusedHoleArgs (_ :: args) (Bind bfc n (Pi fc _ e ty) sc)
-          = Bind bfc n (Pi fc erased e ty) (unusedHoleArgs args sc)
-      unusedHoleArgs args (Bind bfc n (Let fc c e ty) sc)
-          = Bind bfc n (Let fc c e ty) (unusedHoleArgs args sc)
-      unusedHoleArgs _ ty = ty
+                   if (case definition gdef of { Hole {} => True; _ => isErased rig })
+                      then do args' <- traverse (map fst . lcheck erased env) args
+                              pure (Meta fc n idx args', gnfClosedWith env args' gdef.type, [])
+                      else lcheckMeta rig env fc n idx args [] !(nfClosed defs env gdef.type)
 
   lcheck rig_in env (Bind fc nm b sc)
       = do log "quantity" 15 "lcheck Bind"
@@ -364,6 +353,7 @@ mutual
   lcheck rig env (TForce fc r val)
       = do log "quantity" 15 "lcheck Force"
            (val', gty, u) <- lcheck rig env val
+           let False = isErased rig | True => pure (TForce fc r val', gErased fc, u)
            tynf <- getNF gty
            case tynf of
                 NDelayed _ r narg
@@ -523,11 +513,12 @@ mutual
                                      | Nothing => throw (UndefinedName fc n)
                                let ty = def.type
                                (u, checked, changed) <- getArgUsage (getLoc ty) rig ty (map clauseSides cs)
-                               when changed $ keepChecked idx info ty (zipWith rechecked cs checked)
+                               body <- if changed then rebuilt def info (zipWith rechecked cs checked)
+                                                  else pure def.definition
                                log "quantity" 5 $ "Overall arg usage " ++ show u
                                let ty' = updateUsage u ty
-                               updateTy idx ty'
-                               setLinearCheck idx True
+                               ignore $ addDef (Resolved idx)
+                                    ({ definition := body, type := ty', linearChecked := True } def)
                                logTerm "quantity" 5 ("New type of " ++
                                           show (fullname def)) ty'
                                logTerm "quantity" 5 ("Updated from " ++
@@ -543,13 +534,10 @@ mutual
       -- (`processDef` of the block, nested in its parent's elaboration), so
       -- the clauses the check changed, a let's quantity among them, are
       -- built into the tree again, which the definition then keeps.
-      keepChecked : Int -> PMDefInfo -> ClosedTerm -> List Clause -> Core ()
-      keepChecked idx info ty cs
-          = do defs <- get Ctxt
-               Just def <- lookupCtxtExact (Resolved idx) (gamma defs)
-                    | Nothing => throw (UndefinedName fc n)
-               (args ** (tree, _)) <- definitionTree def.location (multiplicity def) def.fullname ty cs
-               ignore $ addDef (Resolved idx) ({ definition := PMDef info args (LiveBody tree cs) } def)
+      rebuilt : GlobalDef -> PMDefInfo -> List Clause -> Core Def
+      rebuilt def info cs
+          = do (args ** (tree, _)) <- definitionTree def.location (multiplicity def) def.fullname def.type cs
+               pure (PMDef info args (LiveBody tree cs))
 
       updateUsage : List RigCount -> Term ns -> Term ns
       updateUsage (u :: us) (Bind bfc n (Pi fc c e ty) sc)
@@ -582,6 +570,11 @@ mutual
            (f', gfty, fused) <- case f of
                 App gc g b => lcheckApp rig env gc g b
                 _ => lcheck rig env f
+           -- Zero times any quantity is zero, so no function's type is
+           -- computed to read an argument of an erased application.
+           let False = isErased rig
+                | True => do (a', _) <- lcheck erased env a
+                             pure (App fc f' a', gErased fc, [])
            defs <- get Ctxt
            fty <- getNF gfty
            case undot fty of

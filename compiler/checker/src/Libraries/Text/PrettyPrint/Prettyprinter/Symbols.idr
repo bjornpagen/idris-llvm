@@ -6,9 +6,6 @@ import Libraries.Text.PrettyPrint.Prettyprinter.Doc
 
 %default total
 
-squote : Doc ann
-squote = pretty0 '\''
-
 export
 dquote : Doc ann
 dquote = pretty0 '"'
@@ -76,10 +73,6 @@ equals = pretty0 '='
 export
 pipe : Doc ann
 pipe = pretty0 '|'
-
-export
-squotes : Doc ann -> Doc ann
-squotes = enclose squote squote
 
 export
 dquotes : Doc ann -> Doc ann

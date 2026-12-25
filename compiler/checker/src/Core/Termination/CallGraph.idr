@@ -503,9 +503,9 @@ mutual
   compareNew rs ls _ (Erased {}) = pure Unknown -- incomparable!
   -- for an as pattern, it's smaller if it's smaller than either part
   compareNew rs ls s (As _ _ p t)
-      = pure $ !(sizeCompare rs (AsPattern :: ls) s p) |+| !(sizeCompare rs (AsTerm :: ls) s t)
+      = pure $ !(sizeCompare rs (AsPattern :: ls) s p) `max` !(sizeCompare rs (AsTerm :: ls) s t)
   compareNew rs ls (As _ _ p s) t
-      = pure $ !(sizeCompare (AsPattern :: rs) ls p t) |+| !(sizeCompare (AsTerm :: rs) ls s t)
+      = pure $ !(sizeCompare (AsPattern :: rs) ls p t) `max` !(sizeCompare (AsTerm :: rs) ls s t)
   -- if they're both metas, let sizeEq check if they're the same
   compareNew rs ls s@(Meta {}) t@(Meta {}) = pure (if sizeEq s t then Same else Unknown)
   -- otherwise try to expand RHS meta
@@ -550,7 +550,7 @@ mutual
   sizeCompareProdConArgs rs ls i (x :: xs) (y :: ys) =
     case !(sizeCompare (Argument i :: rs) (Argument i :: ls) x y) of
       Unknown => pure Unknown
-      t => (t |*|) <$> sizeCompareProdConArgs rs ls (S i) xs ys
+      t => (t <+>) <$> sizeCompareProdConArgs rs ls (S i) xs ys
   sizeCompareProdConArgs _ _ _ _ _ = pure Unknown
 
   sizeCompareTyCon rs ls s t
@@ -734,7 +734,8 @@ mutual
     where
       argCall : SnocList SCCall -> (Nat, Term vars) -> Core (SnocList SCCall)
       argCall acc (i, arg)
-          = do before <- get LetsRead
+          = if g == Unguarded then findSC defs env inner Unguarded pats arg acc else do
+               before <- get LetsRead
                met <- findSC defs env inner Unguarded pats arg [<]
                True <- (if g == Unguarded || null met
                           then pure False
@@ -754,7 +755,7 @@ mutual
                       pure ("Looking in case args " ++ show ps)
           logTermNF "totality" 10 "        =" env tm
           -- a literal is its value, as a pattern holds it
-          rhs <- settleLiterals !getPrimitiveNames env !(normaliseOpts tcOnly defs env tm)
+          rhs <- settleLiterals env !(normaliseOpts tcOnly defs env tm)
           lr <- newRef LetsRead SortedSet.empty
           findSC defs env 0 g pats (delazy defs rhs) found
 

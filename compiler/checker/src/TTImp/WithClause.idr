@@ -24,12 +24,15 @@ getHeadLoc (INamedApp _ f _ _) = getHeadLoc f
 getHeadLoc t = getFC t
 
 mutual
-  getMatch : {auto c : Ref Ctxt Defs} ->
-             (lhs : Bool) -> RawImp -> RawImp ->
+  getMatch : (lhs : Bool) -> RawImp -> RawImp ->
              Core (List (Name, RawImp))
   getMatch lhs (IBindVar _ n) tm = pure [(n, tm)]
-  getMatch lhs (Implicit {}) tm = pure []
   getMatch lhs _ (IMustUnify _ UserDotted _) = pure []
+  -- On LHS: nothing carries what a clause writes where its parent has only
+  -- `_`, unless the parent names it. On RHS: rely on unification.
+  getMatch True (Implicit {}) (Implicit {}) = pure []
+  getMatch True (IAs _ _ _ nm (Implicit {})) tm = pure [(nm, tm)]
+  getMatch False (Implicit {}) tm = pure []
 
   getMatch lhs (IVar to (NS ns n)) (IVar from (NS ns' n'))
       = if n == n' && isParentOf ns' ns
@@ -85,14 +88,14 @@ mutual
   getMatch lhs (ITypeOrValue tfc ovl) (ITypeOrValue fc ovl')
       = matchAny fc lhs [(typeReading tfc ovl, typeReading fc ovl'),
                          (valueReading tfc ovl, valueReading fc ovl')]
-  getMatch lhs (IAs _ _ _ nm@(UN (Basic _)) p) (IAs _ fc _ nm'@(UN (Basic _)) p')
+  getMatch lhs (IAs _ _ _ nm p) (IAs _ fc _ nm' p')
       = do ms <- getMatch lhs p p'
-           mergeMatches lhs ((nm, IAs fc emptyFC UseLeft nm' (Implicit fc True)) :: ms)
+           mergeMatches ((nm, IAs fc emptyFC UseLeft nm' (Implicit fc True)) :: ms)
   getMatch lhs (IAs _ _ _ nm@(UN (Basic _)) p) p'
       = do ms <- getMatch lhs p p'
-           mergeMatches lhs ((nm, p') :: ms)
+           mergeMatches ((nm, p') :: ms)
   getMatch lhs (IAs _ _ _ _ p) p' = getMatch lhs p p'
-  getMatch lhs p (IAs _ _ _ _ p') = getMatch lhs p p'
+  getMatch False p (IAs _ _ _ _ p') = getMatch False p p'
   getMatch lhs (IType _) (IType _) = pure []
   getMatch lhs (IPrimVal fc c) (IPrimVal fc' c') =
     if c == c'
@@ -100,35 +103,29 @@ mutual
     else matchFail fc'
   getMatch lhs pat spec = matchFail (getFC spec)
 
-  matchAny : {auto c : Ref Ctxt Defs} ->
-             FC -> (lhs : Bool) -> List (RawImp, RawImp) ->
+  matchAny : FC -> (lhs : Bool) -> List (RawImp, RawImp) ->
              Core (List (Name, RawImp))
   matchAny fc lhs [] = matchFail fc
   matchAny fc lhs ((x, y) :: ms)
       = catch (getMatch lhs x y)
               (\err => matchAny fc lhs ms)
 
-  matchAll : {auto c : Ref Ctxt Defs} ->
-             (lhs : Bool) -> List (RawImp, RawImp) ->
+  matchAll : (lhs : Bool) -> List (RawImp, RawImp) ->
              Core (List (Name, RawImp))
   matchAll lhs [] = pure []
   matchAll lhs ((x, y) :: ms)
       = do matches <- matchAll lhs ms
            mxy <- getMatch lhs x y
-           mergeMatches lhs (mxy ++ matches)
+           mergeMatches (mxy ++ matches)
 
-  mergeMatches : {auto c : Ref Ctxt Defs} ->
-                 (lhs : Bool) -> List (Name, RawImp) ->
-                 Core (List (Name, RawImp))
-  mergeMatches lhs [] = pure []
-  mergeMatches lhs ((n, tm) :: rest)
-      = do rest' <- mergeMatches lhs rest
+  mergeMatches : List (Name, RawImp) -> Core (List (Name, RawImp))
+  mergeMatches [] = pure []
+  mergeMatches ((n, tm) :: rest)
+      = do rest' <- mergeMatches rest
            case lookup n rest' of
                 Nothing => pure ((n, tm) :: rest')
-                Just tm' =>
-                   do ignore $ getMatch lhs tm tm'
-                      -- ^ just need to know it succeeds
-                      pure rest'
+                -- just need to know it succeeds
+                Just tm' => rest' <$ getMatch False tm tm'
 
 -- Get the arguments for the rewritten pattern clause of a with by looking
 -- up how the argument names matched

@@ -22,11 +22,6 @@ public export
 (x :: xs) ++ ys = x :: xs ++ ys
 
 public export
-length : (xs : List01 ne a) -> Nat
-length [] = 0
-length (_ :: xs) = S (length xs)
-
-public export
 forget : List01 ne a -> List a
 forget [] = []
 forget (x :: xs) = x :: forget xs
@@ -47,10 +42,3 @@ Foldable (List01 ne) where
 
   foldl f q [] = q
   foldl f q (x :: xs) = foldl f (f q x) xs
-
-  null [] = True
-  null (_ :: _) = False
-
-  toList = forget
-
-  foldMap f = foldl (\acc, elem => acc <+> f elem) neutral

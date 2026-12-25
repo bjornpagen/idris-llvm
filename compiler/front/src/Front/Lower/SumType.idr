@@ -248,7 +248,7 @@ tyFnPatternsMatch fc paramPos tyArgs = peel
             Just (_, (pmArgs ** body)) <- lookupPmDef fullN | Nothing => pure True
             Just leaves <- evalTyFnLeaves fc pmArgs body (map closedPatArg pArgs) | Nothing => pure True
             leavesFull <- traverse (\t => normaliseHead t >>= toFullNames) leaves
-            pure (isNil leavesFull || any (mentionsFnName fullN) leavesFull || any (\lf => termCompat lf val' /= IdxDisjoint) leavesFull)
+            pure (isNil leavesFull || any (mentionsFnName fullN) leavesFull || any (\lf => termCompat lf val') leavesFull)
           Ref _ (TyCon _) pn => case vh of
             Ref _ (TyCon _) vn => if pn == vn && length pArgs == length vArgs then checkList pArgs vArgs else pure False
             _ => pure True
@@ -959,7 +959,7 @@ finRefinementTerms fc (TSum srcSid) (TSum dstSid) =
         True <- pure (not sInfo.isUnion && not dInfo.isUnion && sInfo.tyName == dInfo.tyName) | False => pure Nothing
         Just (sN, sArgs, sTm) <- sumSourceTerm sSid | Nothing => pure Nothing
         Just (dN, dArgs, dTm) <- sumSourceTerm dSid | Nothing => pure Nothing
-        True <- pure (sN == dN && length sArgs == length dArgs && not (any (\(a, b) => termCompat a b == IdxDisjoint) (zip sArgs dArgs))) | False => pure Nothing
+        True <- pure (sN == dN && length sArgs == length dArgs && all (\(a, b) => termCompat a b) (zip sArgs dArgs)) | False => pure Nothing
         okC <- checkCtors ((sSid, dSid) :: seen) sTm dTm sInfo.ctors dInfo.ctors False
         pure (if okC then Just (sTm, dTm) else Nothing)
 finRefinementTerms _ _ _ = ok Nothing
@@ -1010,10 +1010,9 @@ mutual
           else failE (refuse RefDependentField fc ("constructor " ++ show ctorName ++ " stores a non-erased Type field")
                       "mark type fields as quantity 0 or hoist them to data type parameters")
         ndom => case !(lowerTypeTerm fc ndom) of
-          Left (ErrDiag d) => failE $ if d.kind == RefPolymorphism
-            then refuse RefDependentField fc ("dependent field in constructor " ++ show ctorName ++ ": " ++ d.what)
-                   "make the field type depend only on uniform data type parameters"
-            else ErrDiag d
+          Left (ErrDiag (MkDiag RefPolymorphism what _ _)) =>
+            failE (refuse RefDependentField fc ("dependent field in constructor " ++ show ctorName ++ ": " ++ what)
+                     "make the field type depend only on uniform data type parameters")
           Left e    => failE e
           Right fTy => map (\(es, fs) => (False :: es, fTy :: fs)) <$> go rest
 
@@ -1021,11 +1020,10 @@ mutual
   lowerCtors _ _ _ _ _ [] = ok []
   lowerCtors fc sid paramPos tyArgs cid (cn :: cns) = do
     defs <- get Ctxt; fullC <- toFullNames cn
-    Just cdef <- lookupCtxtExact fullC defs.gamma
+    Just cTy <- constructorType fullC
       | Nothing => failE (refuse RefUnsupported fc ("missing constructor " ++ show fullC) "ensure all imported data constructors are available")
-    DCon _ ar _ <- pure cdef.definition
+    Just (DCon _ ar _) <- lookupDefExact fullC defs.gamma
       | _ => failE (refuse RefType fc ("expected a data constructor for " ++ show fullC) "check this data declaration")
-    cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
     mFields <- case binderParamMap paramPos tyArgs cTy of
       Nothing   => ok Nothing
       Just bMap => if !(tyFnPatternsMatch fc paramPos tyArgs cTy) then map Just <$> lowerCtorFields fc fullC bMap 0 cTy else ok Nothing
@@ -1046,7 +1044,7 @@ mutual
       | True => failE (refuse RefRawPointer fc ("external opaque type " ++ show fullN ++ " is not supported")
                          "replace external host pointers with algebraic data types")
     relPos <- extractHoInstClosed fullN rawArgs >>= relevantParamPos fullN
-    keyArgs <- maskNonParams 0 relPos rawArgs
+    keyArgs <- maskPosList (\i => NatSet.elem i relPos) (maskIndicesClosed True) 0 rawArgs
     let args = map termKey keyArgs
     fam <- family fullN
     case lookup (Right args) fam.sums of

@@ -29,3 +29,5 @@ erased-counterexample refused
 erased-refutation accepted
 erased-by-tag refused
 erased-by-index accepted
+equation-hides-a-negative refused
+indexed-over-itself accepted

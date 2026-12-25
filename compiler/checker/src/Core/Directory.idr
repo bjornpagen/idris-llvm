@@ -98,7 +98,7 @@ collapseSpecialDirs [<] = [<]
 
 ||| Given a path, removes trailing separators and current directory identifiers, '.'.
 cleanPath : String -> String
-cleanPath = show . the (Path -> Path) { hasTrailSep := False, body $= cast . collapseSpecialDirs . cast } . parse
+cleanPath = show . the (Path -> Path) { hasTrailSep := False, body $= collapseSpecialDirs } . parse
 
 -- Return the name of the first file available in the list
 -- Used in LSP.
@@ -119,19 +119,18 @@ nsToPathWith files dirs loc ns
     = do m <- moduleNumber files ns
          Nothing <- lookup m.number . (.found) <$> get Files @{files}
            | Just f => pure (Right f)
-         let fnameBase = ModuleIdent.toPath ns
-         Just f <- firstFound m (map (\(p, w) => (cleanPath $ p </> fnameBase <.> "ttc", w)) dirs)
-            | Nothing => pure (Left (ModuleNotFound loc ns))
-         update Files @{files} { found $= insert m.number f }
-         pure (Right f)
+         firstFound m (ModuleIdent.toPath ns <.> "ttc") dirs
   where
-    firstFound : ModuleNumber -> List (String, Found) -> Core (Maybe CheckedFile)
-    firstFound m [] = pure Nothing
-    firstFound m ((f, w) :: fs)
-        = do Right ok <- coreLift $ openFile f Read
-               | Left _ => firstFound m fs
+    firstFound : ModuleNumber -> String -> List (String, Found) -> Core (Either Error CheckedFile)
+    firstFound m file [] = pure (Left (ModuleNotFound loc ns))
+    firstFound m file ((dir, w) :: rest)
+        = do let path = cleanPath (dir </> file)
+             Right ok <- coreLift $ openFile path Read
+               | Left _ => firstFound m file rest
              coreLift $ closeFile ok
-             pure (Just (MkCheckedFile (OnDisk f) w m))
+             let f = MkCheckedFile (OnDisk path) w m
+             update Files @{files} { found $= insert m.number f }
+             pure (Right f)
 
 -- Given a namespace, return the checked module, looking first in the build
 -- directory then in the extra directories and the packages: searched the
@@ -241,19 +240,19 @@ dirExists dir = do Right d <- openDir dir
 -- readable. The walk is over the body.
 export
 mkdirAll : String -> IO (Either FileError ())
-mkdirAll dir = if !(dirExists dir) then pure (Right ()) else createFrom [] path.body
+mkdirAll dir = if !(dirExists dir) then pure (Right ()) else create path.body
   where
     path : Path
     path = parse dir
 
-    createFrom : List Body -> List Body -> IO (Either FileError ())
-    createFrom done [] = pure (Right ())
-    createFrom done (b :: bs)
-        = do let here = done ++ [b]
-             Right () <- createDir (show (MkPath path.hasRoot here False))
-               | Left FileExists => createFrom here bs
+    create : SnocList Body -> IO (Either FileError ())
+    create [<] = pure (Right ())
+    create here@(above :< _)
+        = do Right () <- create above
                | Left err => pure (Left err)
-             createFrom here bs
+             Left FileExists <- createDir (show (MkPath path.hasRoot here False))
+               | made => pure made
+             pure (Right ())
 
 -- Given a namespace (i.e. a module name), make the build directory for the
 -- corresponding ttc file

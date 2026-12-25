@@ -40,7 +40,6 @@ import Idris.Syntax
 import Idris.Syntax.Pragmas
 import Libraries.Data.IntMap
 import Libraries.Text.Bounded
-import Parser.Lexer.Tables
 import public Parser.Support.Escaping
 
 %default total
@@ -51,10 +50,6 @@ import public Parser.Support.Escaping
 
 public export
 data ParsingError = Error String (Maybe Bounds)
-
-public export
-ParsingWarnings : Type
-ParsingWarnings = List (Maybe Bounds, ParseWarning)
 
 public export
 data Expected
@@ -77,7 +72,6 @@ data Expected
   | ExpInterpEnd
   | ExpDoc
   | ExpDotIdent
-  | ExpHole
   | ExpNamespaced
   | ExpDebugInfo
   | ExpCGDir
@@ -116,7 +110,6 @@ renderExpected ExpInterpBegin             = "Expected string interp begin"
 renderExpected ExpInterpEnd               = "Expected string interp end"
 renderExpected ExpDoc                     = "Expected documentation comment"
 renderExpected ExpDotIdent                = "Expected dot+identifier"
-renderExpected ExpHole                    = "Expected hole name"
 renderExpected ExpNamespaced              = "Expected namespaced name"
 renderExpected ExpDebugInfo               = "Expected a magic debug info directive"
 renderExpected ExpCGDir                   = "Expected CG directive"
@@ -300,11 +293,6 @@ fatalMsg : {0 r, rem : Nat} -> String -> PRead -> PState r -> IO (PRes c rem a)
 fatalMsg s env st = fatalExp (ExpMsg s) env st
 
 export %inline
-failLocMsg : {0 r, rem : Nat} -> Maybe Bounds -> String -> PRead -> PState r -> IO (PRes c rem a)
-failLocMsg (Just b) s _   st = failAt (Just b) (ExpMsg s) st
-failLocMsg Nothing  s env st = failExp (ExpMsg s) env st
-
-export %inline
 fatalLocMsg : {0 r, rem : Nat} -> Maybe Bounds -> String -> PRead -> PState r -> IO (PRes c rem a)
 fatalLocMsg loc s env st = fatalAt loc (ExpMsg s) env st
 
@@ -342,13 +330,6 @@ finishBounds env sPos (DOk sp st1 v) = do
   wb <- spanWithBoundsIO env sPos (dsPos st1) v
   pure (DOk sp st1 wb)
 finishBounds _ _ (DErr st1 sev es) = pure (DErr st1 sev es)
-
-export %inline
-finishFC : {0 c : Bool} -> PRead -> (sPos : Int) -> PRes c rem a -> IO (PRes c rem (WithFC a))
-finishFC env sPos (DOk sp st1 v) = do
-  fc <- spanFCIO env sPos (dsPos st1)
-  pure (DOk sp st1 (MkFCVal fc v))
-finishFC _ _ (DErr st1 sev es) = pure (DErr st1 sev es)
 
 export %inline
 expectTag : TokTag -> Expected -> PRead -> PState rem -> IO (PRes True rem Int)
@@ -566,10 +547,6 @@ mkIdrisLayoutCfg tape = MkLayoutConfig
   }
 
 export %inline
-idrisLayoutCfg : PRead -> LayoutConfig PError
-idrisLayoutCfg env = env.layoutCfg
-
-export %inline
 canContinue : Int -> PRead -> Int -> IO Bool
 canContinue indent env pos = do
   t <- tapeTagIO env.tape pos
@@ -588,10 +565,6 @@ isAtEnd indent env pos = do
     else do
       col <- tapeStartColIO env.tape pos
       pure (col <= indent)
-
-export %inline
-isAtEndIndent : Int -> PRead -> Int -> IO Bool
-isAtEndIndent indent env pos = isAtEndIndentIO indent env.tape pos
 
 export %inline
 checkEOI : PRead -> PState rem -> IO (PCheck rem)
@@ -636,14 +609,6 @@ checkAtEnd indent env st = checkAtEndIO env.layoutCfg indent env.tape st
 export %inline
 checkAtEndIndent : Int -> PRead -> PState rem -> IO (PCheck rem)
 checkAtEndIndent indent env st = checkAtEndIndentIO env.layoutCfg indent env.tape st
-
-export %inline
-parseBlockEntries : {0 bound, rem : Nat} -> ValidIndent -> PRead ->
-                    (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) ->
-                    PState rem ->
-                    ({0 r : Nat} -> IndentInfo -> (0 leStep : LTE r rem) -> PState r -> IO (PRes True r a)) ->
-                    IO (PRes False rem (List a))
-parseBlockEntries v env acc le st item = parseBlockEntriesIO env.layoutCfg v env.tape acc le st item
 
 export %inline
 parseBlock : {0 bound, rem : Nat} -> PRead ->
@@ -727,24 +692,6 @@ getCharLit str
 -- Fast 1-Byte Scan for Refused Pragmas & Zero-Copy Interning (`mapTapeAuxIO`)
 ------------------------------------------------------------------------------
 
-data ScanFuel : Type where
-  SFZ0 : ScanFuel
-  SFS0 : ScanFuel -> ScanFuel
-
-mkScFuel : Nat -> ScanFuel
-mkScFuel Z = SFZ0
-mkScFuel (S k) = SFS0 (mkScFuel k)
-
-scFuel256 : ScanFuel
-scFuel256 = mkScFuel 256
-
-mkScRamp : Nat -> ScanFuel -> List ScanFuel
-mkScRamp Z _ = []
-mkScRamp (S k) f = f :: mkScRamp k (SFS0 f)
-
-scRamp22 : List ScanFuel
-scRamp22 = mkScRamp 22 SFZ0
-
 record InternAcc where
   constructor MkInternAcc
   iIdx    : Int
@@ -783,32 +730,25 @@ internDotSepIO src off len tbl0 dirty0 = go [<] off off (cast (if len > 0 then l
 -- Single fused pass over freshly-lexed `TokenTape`: checks refused pragmas,
 -- records `TOK_KW_FAILING`, and interns identifiers/dot-seps in place into
 -- `tape.aux` (zero `IORef`, zero closure per token, zero extra buffer copy).
-internTapeIO : OriginDesc -> RawIdrisTape -> Idents ->
-               IO (Either Error (PRead, Idents, Bool, Bool))
+-- The session's table grows in place, so a refusal gives back what was
+-- interned before it: those ids are taken.
+internTapeIO : OriginDesc -> RawIdrisTape -> Idents -> IO (InternAcc, Either Error PRead)
 internTapeIO origin raw tbl0 = do
-  res <- go scRamp22 (MkInternAcc 0 tbl0 False False 0 [<] 0 [<])
-  case res of
-    Left err => pure (Left err)
-    Right acc =>
-      let idList = acc.idList <>> []
-          dsList = acc.dsList <>> []
-          env = MkPRead raw.tape origin (mkIdrisLayoutCfg raw.tape)
-                        (length idList) (fromList idList)
-                        (length dsList) (fromList dsList)
-                        raw.biCount raw.bigIntPool raw.dbCount raw.doublePool
-      in pure (Right (env, acc.idents, acc.dirty, acc.hasFail))
+  (acc, refusal) <- go (cast tape.count) (MkInternAcc 0 tbl0 False False 0 [<] 0 [<])
+  let idList = acc.idList <>> []
+      dsList = acc.dsList <>> []
+      env = MkPRead raw.tape origin (mkIdrisLayoutCfg raw.tape)
+                    (length idList) (fromList idList)
+                    (length dsList) (fromList dsList)
+                    raw.biCount raw.bigIntPool raw.dbCount raw.doublePool
+  pure (acc, maybe (Right env) Left refusal)
   where
     tape : TokenTape
     tape = raw.tape
 
-    cnt : Int
-    cnt = tape.count
-
-    leaf : ScanFuel -> InternAcc -> IO (Either (Either Error InternAcc) InternAcc)
-    leaf SFZ0 acc = pure (Right acc)
-    leaf (SFS0 k) acc@(MkInternAcc i tbl dirty hf idCnt idLs dsCnt dsLs) =
-      if i >= cnt then pure (Left (Right acc))
-      else do
+    go : Nat -> InternAcc -> IO (InternAcc, Maybe Error)
+    go Z acc = pure (acc, Nothing)
+    go (S k) acc@(MkInternAcc i tbl dirty hf idCnt idLs dsCnt dsLs) = do
         tag <- tapeTagIO tape i
         if tag == TOK_IDENT || tag == TOK_HOLE || tag == TOK_DOT_IDENT || tag == TOK_SYMBOL
           then do
@@ -816,14 +756,14 @@ internTapeIO origin raw tbl0 = do
             blen <- tapeLenIO tape i
             (ident, tbl', dirty') <- internSegIO tape.src off blen tbl dirty
             setBits32 tape.aux (prim__shl_Int i 2) (cast idCnt)
-            leaf k (MkInternAcc (i + 1) tbl' dirty' hf (idCnt + 1) (idLs :< ident) dsCnt dsLs)
+            go k (MkInternAcc (i + 1) tbl' dirty' hf (idCnt + 1) (idLs :< ident) dsCnt dsLs)
           else if tag == TOK_DOT_SEP
             then do
               off  <- tapeOffIO tape i
               blen <- tapeLenIO tape i
               (pair, tbl', dirty') <- internDotSepIO tape.src off blen tbl dirty
               setBits32 tape.aux (prim__shl_Int i 2) (cast dsCnt)
-              leaf k (MkInternAcc (i + 1) tbl' dirty' hf idCnt idLs (dsCnt + 1) (dsLs :< pair))
+              go k (MkInternAcc (i + 1) tbl' dirty' hf idCnt idLs (dsCnt + 1) (dsLs :< pair))
           else if tag == TOK_PRAGMA
             then do
               ax <- tapeAuxIO tape i
@@ -832,26 +772,12 @@ internTapeIO origin raw tbl0 = do
                   case refusedPragma kw of
                     Just why => do
                       b <- tapeBoundsAtIO tape i
-                      pure (Left (Left (Unsupported (MkFC origin (startBounds b) (endBounds b)) (RefusedPragma kw why))))
-                    Nothing => leaf k (MkInternAcc (i + 1) tbl dirty hf idCnt idLs dsCnt dsLs)
-                Nothing => leaf k (MkInternAcc (i + 1) tbl dirty hf idCnt idLs dsCnt dsLs)
+                      pure (acc, Just (Unsupported (MkFC origin (startBounds b) (endBounds b)) (RefusedPragma kw why)))
+                    Nothing => go k (MkInternAcc (i + 1) tbl dirty hf idCnt idLs dsCnt dsLs)
+                Nothing => go k (MkInternAcc (i + 1) tbl dirty hf idCnt idLs dsCnt dsLs)
           else if tag == TOK_KW_FAILING
-            then leaf k (MkInternAcc (i + 1) tbl dirty True idCnt idLs dsCnt dsLs)
-          else leaf k (MkInternAcc (i + 1) tbl dirty hf idCnt idLs dsCnt dsLs)
-
-    bin : ScanFuel -> InternAcc -> IO (Either (Either Error InternAcc) InternAcc)
-    bin SFZ0 acc = leaf scFuel256 acc
-    bin (SFS0 k) acc =
-      case !(bin k acc) of
-        Left done => pure (Left done)
-        Right a1  => bin k a1
-
-    go : List ScanFuel -> InternAcc -> IO (Either Error InternAcc)
-    go [] acc = pure (Right acc)
-    go (f :: fs) acc =
-      case !(bin f acc) of
-        Left done => pure done
-        Right a1  => go fs a1
+            then go k (MkInternAcc (i + 1) tbl dirty True idCnt idLs dsCnt dsLs)
+          else go k (MkInternAcc (i + 1) tbl dirty hf idCnt idLs dsCnt dsLs)
 
 ------------------------------------------------------------------------------
 -- Post-Parse Live `SourceSpelling` (Excludes Discarded `PFail` Blocks)
@@ -1102,6 +1028,7 @@ mutual
   failTerm (PPostfixAppPartial {}) acc = acc
   failTerm (PUnifyLog _ _ t) acc = failTerm t acc
   failTerm (PWithUnambigNames _ _ t) acc = failTerm t acc
+  failTerm (PRelocated _ t) acc = failTerm t acc
 
 moduleFailSpans : Module -> List FailSpan
 moduleFailSpans mod = normalizeSpans (failDecls mod.decls [<] <>> [])
@@ -1115,22 +1042,17 @@ record SpellAcc where
   spSpans : List FailSpan
 
 spellTapeIO : PRead -> List FailSpan -> IO SourceSpelling
-spellTapeIO env spans0 = go scRamp22 (MkSpellAcc 0 empty [<] [<] spans0)
+spellTapeIO env spans0 = go (cast env.tape.count) (MkSpellAcc 0 empty [<] [<] spans0)
   where
-    cnt : Int
-    cnt = env.tape.count
-
     recordIdent : Ident -> IntMap () -> SnocList Ident -> (IntMap (), SnocList Ident)
     recordIdent i seen spelt =
       case lookup (identId i) seen of
         Just () => (seen, spelt)
         Nothing => (insert (identId i) () seen, spelt :< i)
 
-    leaf : ScanFuel -> SpellAcc -> IO (Either SourceSpelling SpellAcc)
-    leaf SFZ0 acc = pure (Right acc)
-    leaf (SFS0 k) (MkSpellAcc i seen spelt holes spans) =
-      if i >= cnt then pure (Left (MkSourceSpelling (spelt <>> []) (holes <>> [])))
-      else do
+    go : Nat -> SpellAcc -> IO SourceSpelling
+    go Z acc = pure (MkSourceSpelling (acc.spSpelt <>> []) (acc.spHoles <>> []))
+    go (S k) (MkSpellAcc i seen spelt holes spans) = do
         tag <- tapeTagIO env.tape i
         if tag == TOK_IDENT || tag == TOK_HOLE || tag == TOK_DOT_SEP
           then do
@@ -1141,37 +1063,23 @@ spellTapeIO env spans0 = go scRamp22 (MkSpellAcc 0 empty [<] [<] spans0)
                            []        => False
                            (sp :: _) => spanContains ts te sp
             if skip
-              then leaf k (MkSpellAcc (i + 1) seen spelt holes spans')
+              then go k (MkSpellAcc (i + 1) seen spelt holes spans')
               else do
                 ax <- tapeAuxIO env.tape i
                 if tag == TOK_IDENT
                   then
                     let (seen', spelt') = recordIdent (tapeIdent env ax) seen spelt in
-                    leaf k (MkSpellAcc (i + 1) seen' spelt' holes spans')
+                    go k (MkSpellAcc (i + 1) seen' spelt' holes spans')
                   else if tag == TOK_HOLE
                     then
                       let h  = tapeIdent env ax
                           fc = MkFC env.origin (unpackPos ts) (unpackPos te)
-                      in leaf k (MkSpellAcc (i + 1) seen spelt (holes :< (h, fc)) spans')
+                      in go k (MkSpellAcc (i + 1) seen spelt (holes :< (h, fc)) spans')
                     else
                       let lastId = snd (tapeDotSep env ax)
                           (seen', spelt') = recordIdent lastId seen spelt
-                      in leaf k (MkSpellAcc (i + 1) seen' spelt' holes spans')
-          else leaf k (MkSpellAcc (i + 1) seen spelt holes spans)
-
-    bin : ScanFuel -> SpellAcc -> IO (Either SourceSpelling SpellAcc)
-    bin SFZ0 acc = leaf scFuel256 acc
-    bin (SFS0 k) acc =
-      case !(bin k acc) of
-        Left done => pure (Left done)
-        Right a1  => bin k a1
-
-    go : List ScanFuel -> SpellAcc -> IO SourceSpelling
-    go [] acc = pure (MkSourceSpelling (acc.spSpelt <>> []) (acc.spHoles <>> []))
-    go (f :: fs) acc =
-      case !(bin f acc) of
-        Left done => pure done
-        Right a1  => go fs a1
+                      in go k (MkSpellAcc (i + 1) seen' spelt' holes spans')
+          else go k (MkSpellAcc (i + 1) seen spelt holes spans)
 
 ------------------------------------------------------------------------------
 -- Public Parser Entry Points (`runParserBytes` + `runParserTo` + `runParser`)
@@ -1186,10 +1094,11 @@ runRawTapeWith origin raw failSpansOf rule = do
   defs <- get Ctxt
   let idsRef = defs.gamma.idents
   tbl0 <- get Interned @{idsRef}
-  Right (env, tbl', dirty, hasFail) <-
+  (MkInternAcc _ tbl' dirty hasFail _ _ _ _, tokens) <-
     coreResult (\w => case toPrim (internTapeIO origin raw tbl0) w of MkIORes r w' => MkIORes (Right r) w')
-    | Left err => pure (Left err)
   when dirty (put Interned @{idsRef} tbl')
+  Right env <- pure tokens
+    | Left err => pure (Left err)
   parsedRes <-
     coreResult (\w => case toPrim (runDirectIO env.tape emptyIdrisLog (\acc, st => rule env acc st)) w of
                         MkIORes r w' => MkIORes (Right r) w')

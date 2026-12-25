@@ -12,7 +12,6 @@ import Front.Diag
 import Front.Lower.Env
 import Front.Lower.Hooks.Util
 import Front.Lower.State
-import Front.Prims.Arith
 import Front.Prims.Hooks
 import Front.Prims.Types
 import UOp.Arena

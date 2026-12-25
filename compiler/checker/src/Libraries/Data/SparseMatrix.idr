@@ -6,7 +6,7 @@
 ||| (`Core.Termination.SizeChange`).
 module Libraries.Data.SparseMatrix
 
-import Algebra.Semiring
+import Algebra.SizeChange
 
 import Data.List
 import Data.List1
@@ -19,24 +19,21 @@ namespace Vector
   |||
   ||| Invariants:
   ||| - indices must appear in order and should to be duplicate-free,
-  ||| - elements must be additively non-neutral,
-  ||| - missing entries are assumed to be neutral.
+  ||| - elements must be other than `Unknown`,
+  ||| - missing entries are `Unknown`.
   public export
   Vector : Type -> Type
   Vector a = List (Nat, a)
 
-  ||| Turns a list into a sparse vector, discarding neutral elements in
-  ||| the process.
+  ||| Turns a list into a sparse vector, discarding what is `Unknown`.
   export
-  fromList : (Eq a, Semiring a) => List a -> Vector a
+  fromList : List SizeChange -> Vector SizeChange
   fromList = go Z
     where
-      go : Nat -> List a -> Vector a
+      go : Nat -> List SizeChange -> Vector SizeChange
       go i [] = []
-      go i (x :: xs)
-          = if x == plusNeutral
-               then go (S i) xs
-               else (i, x) :: go (S i) xs
+      go i (Unknown :: xs) = go (S i) xs
+      go i (x :: xs) = (i, x) :: go (S i) xs
 
   export
   lookupOrd : Ord k => k -> List (k, a) -> Maybe a
@@ -53,7 +50,7 @@ namespace Vector1
   Vector1 a = List1 (Nat, a)
 
   export
-  fromList : (Eq a, Semiring a) => List a -> Maybe (Vector1 a)
+  fromList : List SizeChange -> Maybe (Vector1 SizeChange)
   fromList = Data.List1.fromList . Vector.fromList
 
   export
@@ -74,7 +71,7 @@ Matrix : Type -> Type
 Matrix a = Vector (Vector1 a)
 
 export
-fromListList : (Eq a, Semiring a) => List (List a) -> Matrix a
+fromListList : List (List SizeChange) -> Matrix SizeChange
 fromListList = mapMaybe (\(i, xs) => map (i,) (Vector1.fromList xs)) . withIndex
   where
     -- may contain empty lists

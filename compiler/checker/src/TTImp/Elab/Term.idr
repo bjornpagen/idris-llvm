@@ -5,6 +5,7 @@ module TTImp.Elab.Term
 import Libraries.Data.UserNameMap
 
 import Core.Env
+import Core.GetType
 import Core.UnifyState
 import Core.Value
 
@@ -22,7 +23,6 @@ import TTImp.Elab.Hole
 import TTImp.Elab.ImplicitBind
 import TTImp.Elab.Lazy
 import TTImp.Elab.Local
-import TTImp.Elab.Prim
 import TTImp.Elab.Quote
 import TTImp.Elab.RunElab
 import TTImp.Elab.Record
@@ -248,9 +248,8 @@ checkTerm rig elabinfo nest env (IQuoteDecl fc ds) exp
     = checkQuoteDecl rig elabinfo nest env fc ds exp
 checkTerm rig elabinfo nest env (IUnquote fc tm) exp
     = throw (GenericMsg fc "Can't escape outside a quoted term")
-checkTerm {vars} rig elabinfo nest env (IPrimVal fc c) exp
-    = do let (cval, cty) = checkPrim {vars} fc c
-         checkExp rig elabinfo env fc cval (gnf env cty) exp
+checkTerm rig elabinfo nest env (IPrimVal fc c) exp
+    = checkExp rig elabinfo env fc (PrimVal fc c) !(getType env (PrimVal fc c)) exp
 checkTerm rig elabinfo nest env (IType fc) exp
     = do u <- uniVar fc
          checkExp rig elabinfo env fc (TType fc u) (gType fc u) exp
@@ -345,9 +344,12 @@ TTImp.Elab.Check.checkImp rigc elabinfo nest env tm exp
          -- LHS arguments can't infer their own type - they need to be inferred
          -- from some other argument. This is to prevent arguments being not
          -- polymorphic enough. So, here, add the constraint to be checked later.
+         -- Its own type is evaluated only where the expected one is unknown.
          when (onLHS (elabMode elabinfo) && not (topLevel elabinfo)) $
-            do let (argv, argt) = res
-               let Just expty = exp
+            do let Just expty = exp
                         | Nothing => pure ()
-               addPolyConstraint (getFC tm) env argv !(getNF expty) !(getNF argt)
+               x@(NApp _ (NMeta {}) _) <- getNF expty
+                        | _ => pure ()
+               y <- getNF (snd res)
+               update UST { polyConstraints $= ((MkPolyConstraint (getFC tm) env (fst res) x y) ::) }
          pure res

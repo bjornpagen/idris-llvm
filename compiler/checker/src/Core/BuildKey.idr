@@ -24,7 +24,7 @@ import Typecomb.Core.Cursor
 ||| Schema version of the canonical `BuildKey` byte encoding.
 public export
 buildKeySchemaVersion : Bits32
-buildKeySchemaVersion = 1
+buildKeySchemaVersion = 2
 
 ||| Opaque 32-octet build identity for a checked module snapshot.
 export
@@ -104,36 +104,6 @@ record DepKeyEntry where
   depOrigin   : DepOrigin
   depDigest   : Digest
 
-||| Semantic compiler/session options that affect elaboration or diagnostics.
-public export
-record SemanticBuildOpts where
-  constructor MkSemanticBuildOpts
-  ttcFmtVersion        : Int
-  totalReq             : TotalReq
-  noprelude            : Bool
-  warningsAsErrors     : Bool
-  showShadowingWarning : Bool
-  lazyActive           : Bool
-  unboundImplicits     : Bool
-  nfThreshold          : Nat
-  prefixProjections    : Bool
-  nativeSourceKey      : Maybe String
-
-public export
-semanticBuildOpts : Int -> Session -> ElabDirectives -> Maybe String -> SemanticBuildOpts
-semanticBuildOpts fmtVer sess elab nativeKey =
-  MkSemanticBuildOpts
-    fmtVer
-    sess.totalReq
-    sess.noprelude
-    sess.warningsAsErrors
-    sess.showShadowingWarning
-    elab.lazyActive
-    elab.unboundImplicits
-    elab.nfThreshold
-    elab.prefixRecordProjections
-    nativeKey
-
 totalReqByte : TotalReq -> Bits8
 totalReqByte PartialOK    = 0
 totalReqByte CoveringOnly = 1
@@ -181,21 +151,25 @@ feedDep h dep = do
   feedDigest h dep.depDigest
 
 ||| Compute the canonical 32-byte KT128 `BuildKey` for a module snapshot by
-||| streaming every semantic input directly into `Hash.KT128.withTtcInput`.
+||| streaming every semantic input directly into `Hash.KT128.withTtcInput`. Of
+||| the options, only the session's differ where a module's checking starts
+||| (`Core.Options.sessionOptions`).
 ||| Returns `(buildKey, logicalSourceBytesHashed)` with zero whole-source copy.
 export
 computeBuildKey : HasIO io =>
-                  SemanticBuildOpts ->
+                  (ttcFmtVersion : Int) ->
+                  Session ->
+                  (nativeSourceKey : Maybe String) ->
                   ModuleIdent ->
                   LitClass ->
                   SourceBuf ->
                   List DepKeyEntry ->
                   io (BuildKey, Bits64)
-computeBuildKey opts modIdent litClass sb deps = liftIO $ do
+computeBuildKey ttcFmtVersion opts nativeSourceKey modIdent litClass sb deps = liftIO $ do
   (srcBytes, dig) <- withTtcInput $ \_, h => do
     -- 0x01: Format & key schema version
     updateU8 h 0x01
-    updateU64LE h (cast opts.ttcFmtVersion)
+    updateU64LE h (cast ttcFmtVersion)
     updateU32LE h buildKeySchemaVersion
     -- 0x02: Resolved module identity
     updateU8 h 0x02
@@ -206,19 +180,15 @@ computeBuildKey opts modIdent litClass sb deps = liftIO $ do
     -- 0x04: Exact logical source bytes (borrowed directly from SourceBuf)
     updateU8 h 0x04
     bytes <- feedSourceBuf h sb
-    -- 0x05: Effective checker & elaboration options
+    -- 0x05: Effective checker options
     updateU8 h 0x05
     updateU8 h (totalReqByte opts.totalReq)
     updateU8 h (boolByte opts.noprelude)
     updateU8 h (boolByte opts.warningsAsErrors)
     updateU8 h (boolByte opts.showShadowingWarning)
-    updateU8 h (boolByte opts.lazyActive)
-    updateU8 h (boolByte opts.unboundImplicits)
-    updateU64LE h (cast opts.nfThreshold)
-    updateU8 h (boolByte opts.prefixProjections)
     -- 0x06: Verified Rust package binding key
     updateU8 h 0x06
-    case opts.nativeSourceKey of
+    case nativeSourceKey of
       Nothing => updateU8 h 0
       Just nk => do
         updateU8 h 1

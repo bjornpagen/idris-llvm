@@ -47,10 +47,6 @@ postponedIds p = idsOnto p []
     idsOnto (One c) rest = c :: rest
     idsOnto (Both x y) rest = idsOnto x (idsOnto y rest)
 
-export
-Show Postponed where
-  show = show . postponedIds
-
 ||| The constraints still present in the store (resolved constraints are
 ||| deleted by `deleteConstraint`).
 export
@@ -516,11 +512,11 @@ retryAll : {auto u : Ref UST UState} -> Core ()
 retryAll = update UST { guesses $= \gs => { ready := mergeLeft gs.ready gs.waiting,
                                               waiting := empty } gs }
 
-||| Abandon all pending guesses and their wait entries (used when giving up
-||| on remaining constraints after an elaboration error).
+||| Abandon all pending guesses, and what only a guess reads: their wait
+||| entries and the postponed constraints.
 export
 clearGuesses : {auto u : Ref UST UState} -> Core ()
-clearGuesses = update UST { guesses := noGuesses, waits := UnionFind.empty }
+clearGuesses = update UST { guesses := noGuesses, waits := UnionFind.empty, constraints := empty }
 
 -- Delete an unknown from all hole tables in `UState`.
 dropHoleTables : Int -> UState -> UState
@@ -659,16 +655,6 @@ addDot fc env dotarg x reason y
          xnf <- nf defs env x
          ynf <- nf defs env y
          update UST { dotConstraints $= ((dotarg, reason, MkConstraint fc False env xnf ynf) ::) }
-
-export
-addPolyConstraint : {vars : _} ->
-                    {auto u : Ref UST UState} ->
-                    FC -> Env Term vars -> Term vars -> NF vars -> NF vars ->
-                    Core ()
-addPolyConstraint fc env arg x@(NApp _ (NMeta {}) _) y
-    = update UST { polyConstraints $= ((MkPolyConstraint fc env arg x y) ::) }
-addPolyConstraint fc env arg x y
-    = pure ()
 
 -- A local of the scope at its place past the locals before it, whose count
 -- the walk carries (`SizeOf`), so naming it measures nothing: a scope's k
@@ -968,24 +954,18 @@ checkDelayedHoles
                      [] => Nothing
                      hs => Just (UnsolvedHoles (map snd hs))
 
--- A hole is 'valid' - i.e. okay to leave unsolved for later - as long as it's
--- not guarded by a unification problem (in which case, report that the unification
--- problem is unsolved) and it doesn't depend on an implicit pattern variable
--- (in which case, perhaps suggest binding it explicitly)
+-- No guess is okay to leave unsolved for later: report the search that found
+-- nothing, or the unification problem that guards the term.
 checkValidHole : {auto c : Ref Ctxt Defs} ->
                  {auto u : Ref UST UState} ->
                  Int -> (Int, (FC, Name)) -> Core ()
-checkValidHole base (idx, (fc, n))
+checkValidHole base (idx, (fc, _))
   = when (idx >= base) $
       do defs <- get Ctxt
          Just gdef <- lookupCtxtExact (Resolved idx) (gamma defs)
               | Nothing => pure ()
          case definition gdef of
-              BySearch {} =>
-                  do defs <- get Ctxt
-                     Just ty <- lookupTyExact n (gamma defs)
-                          | Nothing => pure ()
-                     throw (CantSolveGoal fc (gamma defs) Env.empty ty Nothing)
+              BySearch {} => throw (CantSolveGoal fc (gamma defs) Env.empty gdef.type Nothing)
               Guess tm envb (con :: _) =>
                   do ust <- get UST
                      let Just (MkConstraint fc l env x y) = lookup con (constraints ust)
@@ -994,15 +974,7 @@ checkValidHole base (idx, (fc, n))
                      xnf <- quoteCleared defs env x
                      ynf <- quoteCleared defs env y
                      throw (CantSolveEq fc (gamma defs) env xnf ynf)
-              _ => do let ty = gdef.type
-                      traverse_ checkRef !(traverse getFullName
-                                             (keys (getRefs (Resolved (-1)) ty)))
-  where
-    checkRef : Name -> Core ()
-    checkRef (PV n f)
-        = throw (GenericMsg fc
-                   ("Hole cannot depend on an unbound implicit " ++ show n))
-    checkRef _ = pure ()
+              _ => pure ()
 
 -- Bool flag says whether it's an error for there to have been holes left
 -- in the last session. Usually we can leave them to the end, but it's not

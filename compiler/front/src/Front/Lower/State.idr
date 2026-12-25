@@ -26,7 +26,6 @@ import public Front.Builder
 import Front.Diag
 import Front.Lower.Env
 import Front.Prims.Types
-import Hash.KT128
 import public Idris.Syntax
 import Libraries.Data.ANameMap
 import Libraries.Data.IntMap
@@ -174,6 +173,18 @@ data ScanStep : Type where
   Visits : (Name, TypeArguments) -> List ClosedTerm -> List Name -> ScanStep
   Unsettled : ScanStep
 
+public export
+record ConsShape where
+  constructor MkConsShape
+  ctorName : Name
+  ctorArity, aPos, headPos, tailPos : Nat
+
+public export
+record CarrierInfo where
+  constructor MkCarrierInfo
+  carrierTy, carrierNil : Name
+  carrierCons : ConsShape
+
 -- All that lowering keeps about one type constructor. A scan, a walk and a layout
 -- write here, so read the record again after a step that may start one.
 public export
@@ -188,6 +199,7 @@ record Family where
   scans     : SortedMap TypeArguments (List ClosedTerm, List ScanStep)
   sums      : SortedMap (Either (List Ty) TypeArguments) Nat
   written   : Maybe Nat
+  seqLayout : Maybe (Maybe (Name, ConsShape, CarrierInfo))
 
 public export total
 constToSwitchKey : Constant -> Maybe Integer
@@ -196,7 +208,7 @@ constToSwitchKey (I32 n) = Just (cast n); constToSwitchKey (I64 n) = Just (cast 
 constToSwitchKey (B16 n) = Just (cast n); constToSwitchKey (B32 n) = Just (cast n); constToSwitchKey (B64 n) = Just (cast n)
 constToSwitchKey (Ch c) = Just (cast (ord c)); constToSwitchKey _ = Nothing
 
--- What a literal is compared by. A type of 256 values ends by itself.
+-- What a literal is compared by. A type of 256 values ends by itself, as do the primitive types.
 literalSize : Constant -> Nat
 literalSize (BI n) = cast (abs n)
 literalSize (I8 _) = 0
@@ -215,6 +227,7 @@ grows : (written : Maybe Nat) -> TypeArguments -> TypeArguments -> Bool
 grows written before after = before /= after && length before == length after && all id (zipWith embeds before after)
   where
     covers : KeyNode -> KeyNode -> Bool
+    covers (Literal x) (Literal y@(PrT _)) = x == y
     covers (Literal x) (Literal y) = x == y || maybe False (\most => max most (literalSize x) < literalSize y) written
     covers x y = x == y
 
@@ -229,14 +242,11 @@ grows written before after = before /= after && length before == length after &&
 -- Exact cycles have already closed through the reserved layout.
 export
 visitLayout : (written : Maybe Nat) -> TypeArguments -> List LayoutVisit -> Either TypeArguments LayoutVisit
-visitLayout written args = walk (Initial args)
+visitLayout written args = foldlM step (Initial args)
   where
-    walk : LayoutVisit -> List LayoutVisit -> Either TypeArguments LayoutVisit
-    walk visit [] = Right visit
-    walk visit (Initial old :: rest) =
-      walk (if grows written old args then Extended args else visit) rest
-    walk visit (Extended old :: rest) =
-      if grows written old args then Left old else walk visit rest
+    step : LayoutVisit -> LayoutVisit -> Either TypeArguments LayoutVisit
+    step visit (Initial old) = Right (if grows written old args then Extended args else visit)
+    step visit (Extended old) = if grows written old args then Left old else Right visit
 
 -- Keys that hold equal operands hold one: the first that was made.
 export
@@ -418,32 +428,6 @@ inspectAction previous table g = do
     runs _ _ _ _ _ = False
 
 public export
-record ConsShape where
-  constructor MkConsShape
-  ctorName : Name
-  ctorArity, aPos, headPos, tailPos : Nat
-
-public export
-record CarrierInfo where
-  constructor MkCarrierInfo
-  carrierTy, carrierNil : Name
-  carrierCons : ConsShape
-
--- Never shared between lowering contexts. Each key pairs the producer's
--- verified dependency closure with the carrier's, without folding either away.
-public export
-record SeqCache where
-  constructor MkSeqCache
-  owners : Maybe (SortedMap Namespace (List Name))
-  ordinary : NameMap ()
-  layouts : SortedMap (Name, Digest, Digest) (Name, ConsShape, CarrierInfo)
-  conversions : SortedMap (Name, Digest) (Maybe Nat)
-
-public export
-emptySeqCache : SeqCache
-emptySeqCache = MkSeqCache Nothing NameMap.empty empty empty
-
-public export
 record LowerState where
   constructor MkLowerState
   scratchBuf  : Buffer
@@ -479,7 +463,7 @@ record LowerState where
   ioBindFnMap      : NameMap (Maybe IOBindSpec)
   inlineAcyclicMap : NameMap Bool
   constructorTypes : NameMap (Maybe ClosedTerm)
-  seqCache : SeqCache
+  conversions : NameMap (Maybe Nat)
 
 export
 initialLowerState : Buffer -> List ModuleIdent -> Bool -> RustRegistry -> LowerState
@@ -488,7 +472,7 @@ initialLowerState buf mods tracing imports =
     empty empty NameMap.empty mods (MkFnScope True False Nothing Nothing False [] (Settled False) 0)
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty tracing empty empty empty empty
     imports NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty
-    NameMap.empty NameMap.empty NameMap.empty emptySeqCache
+    NameMap.empty NameMap.empty NameMap.empty NameMap.empty
 
 public export
 data LSt : Type where
@@ -497,7 +481,7 @@ export
 family : {auto ls : Ref LSt LowerState} -> Name -> Core Family
 family fullN = do
   let Nothing = NameMap.lookup fullN (!(get LSt)).families | Just known => pure known
-  let new = MkFamily (classifyTyConName fullN) Nothing Nothing Nothing empty empty empty empty Nothing
+  let new = MkFamily (classifyTyConName fullN) Nothing Nothing Nothing empty empty empty empty Nothing Nothing
   update LSt { families $= NameMap.insert fullN new }
   pure new
 
@@ -649,7 +633,7 @@ readTypeBy : {auto c : Ref Ctxt Defs} -> (seen : Defs -> Defs) -> ClosedTerm -> 
 readTypeBy seen tm = case readbackWork False tm of
   Unchanged => pure tm
   ExpandNames => toFullNames tm
-  _ => readBy (evaluationOf OfNormaliseTypes) seen Env.empty tm
+  _ => readBy defaultOpts seen Env.empty tm
 
 public export
 normaliseTypeTerm : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
@@ -657,7 +641,7 @@ normaliseTypeTerm = readTypeBy id
 
 public export
 unfoldPiSpine : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Env Term vs -> Term vs -> Core (Term vs)
-unfoldPiSpine env tm = evaluateIn (evaluationOf OfNormaliseTypes) id env tm >>= quoteSpine !(get Ctxt) env
+unfoldPiSpine env tm = evaluateIn defaultOpts id env tm >>= quoteSpine !(get Ctxt) env
 
 public export
 normaliseIn : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Env Term vs -> Term vs -> Core (Term vs)
@@ -671,7 +655,7 @@ public export
 evalClosedNat : Term vs -> Maybe Integer
 evalClosedNat (Ref _ (DataCon _ _) dn)           = case knownRoot (dropAllNS dn) of Just KZ => Just 0; _ => Nothing
 evalClosedNat (App _ (Ref _ (DataCon _ _) dn) x) = case knownRoot (dropAllNS dn) of Just KS => (+ 1) <$> evalClosedNat x; _ => Nothing
-evalClosedNat (App _ (Ref _ Func fn) x)          = case knownRoot (dropAllNS fn) of Just KintegerToNat => evalClosedNat x; Just Kprim__integerToNat => evalClosedNat x; _ => Nothing
+evalClosedNat (App _ (Ref _ Func fn) x)          = case naturalOperationNamed fn of Just OfInteger => evalClosedNat x; _ => Nothing
 evalClosedNat (PrimVal _ (BI n))                 = if n >= 0 then Just n else Nothing
 evalClosedNat (As _ _ _ p)                       = evalClosedNat p
 evalClosedNat _                                  = Nothing

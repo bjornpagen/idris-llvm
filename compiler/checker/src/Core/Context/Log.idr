@@ -6,7 +6,6 @@ import public Core.Context
 import Core.Options
 
 import Data.String
-import Libraries.Data.StringMap
 
 import System.Clock
 
@@ -120,25 +119,20 @@ showSeconds time
     addZeros [x,y] = "0" ++ cast x ++ cast y
     addZeros str = pack str
 
-logTimeWhen : {auto c : Ref Ctxt Defs} ->
-              Bool -> Nat -> Lazy String -> Core a -> Core a
-logTimeWhen p lvl str act
-    = if p
-         then do clock <- coreLift (clockTime Process)
-                 let t = seconds clock * nano + nanoseconds clock
-                 res <- act
-                 clock <- coreLift (clockTime Process)
-                 let t' = seconds clock * nano + nanoseconds clock
-                 let time = t' - t
-                 coreLift $ do
-                   let header = "TIMING " ++ replicate lvl '+' ++ ifThenElse (0 < lvl) " " ""
-                   putStrLn $ header ++ str ++ ": " ++ showSeconds time
-                 pure res
-         else act
-
 export
 logTime : {auto c : Ref Ctxt Defs} ->
           Nat -> Lazy String -> Core a -> Core a
 logTime lvl str act
     = do opts <- getSession
-         logTimeWhen (maybe False (lvl <=) (logTimings opts)) lvl str act
+         let True = maybe False (lvl <=) (logTimings opts)
+           | False => act
+         clock <- coreLift (clockTime Process)
+         let t = seconds clock * nano + nanoseconds clock
+         res <- act
+         clock <- coreLift (clockTime Process)
+         let t' = seconds clock * nano + nanoseconds clock
+         let time = t' - t
+         coreLift $ do
+           let header = "TIMING " ++ replicate lvl '+' ++ ifThenElse (0 < lvl) " " ""
+           putStrLn $ header ++ str ++ ": " ++ showSeconds time
+         pure res

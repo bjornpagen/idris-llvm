@@ -63,13 +63,6 @@ blockSize : Int
 blockSize = 655360
 
 export
-writeToFile : (fname : String) -> Binary -> IO (Either FileError ())
-writeToFile fname c
-    = do Right ok <- writeBufferToFile fname (buf c) (used c)
-               | Left (err, size) => pure (Left err)
-         pure (Right ok)
-
-export
 readFromFile : (fname : String) -> IO (Either FileError Binary)
 readFromFile fname
     = do Right b <- createBufferFromFile fname

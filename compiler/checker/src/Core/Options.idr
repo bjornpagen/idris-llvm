@@ -155,25 +155,20 @@ defaultSession : Session
 defaultSession = MkSessionOpts False CoveringOnly False False
                                defaultLogLevel Nothing False True Nothing
 
-export
 defaultElab : ElabDirectives
 defaultElab = MkElabDirectives True True CoveringOnly 25 True
 
+||| The options a module is checked from: what the session chose, and
+||| nothing a source file sets.
 export
-defaults : Core Options
-defaults
-    = pure $ MkOptions
-        defaultDirs defaultPPrint defaultSession defaultElab Nothing Nothing
+sessionOptions : Dirs -> PPrinter -> Session -> Options
+sessionOptions dirs printing session
+    = MkOptions dirs printing session ({ totality := session.totalReq } defaultElab) Nothing Nothing
         (MkPrimNs Nothing Nothing Nothing Nothing Nothing Nothing Nothing) []
 
--- Reset the options which are set by source files
 export
-clearNames : Options -> Options
-clearNames = { pairnames := Nothing,
-               rewritenames := Nothing,
-               primnames := MkPrimNs Nothing Nothing Nothing Nothing Nothing Nothing Nothing,
-               extensions := []
-             }
+defaults : Core Options
+defaults = pure (sessionOptions defaultDirs defaultPPrint defaultSession)
 
 export
 setPair : (pairType : Name) -> (fstn : Name) -> (sndn : Name) ->
@@ -183,34 +178,6 @@ setPair ty f s = { pairnames := Just (MkPairNs ty f s) }
 export
 setRewrite : (eq : Name) -> (rwlemma : Name) -> Options -> Options
 setRewrite eq rw = { rewritenames := Just (MkRewriteNs eq rw) }
-
-export
-setFromInteger : Name -> Options -> Options
-setFromInteger n = { primnames->fromIntegerName := Just n }
-
-export
-setFromString : Name -> Options -> Options
-setFromString n = { primnames->fromStringName := Just n }
-
-export
-setFromChar : Name -> Options -> Options
-setFromChar n = { primnames->fromCharName := Just n }
-
-export
-setFromDouble : Name -> Options -> Options
-setFromDouble n = { primnames->fromDoubleName := Just n }
-
-export
-setFromTTImp : Name -> Options -> Options
-setFromTTImp n = { primnames->fromTTImpName := Just n }
-
-export
-setFromName : Name -> Options -> Options
-setFromName n = { primnames->fromNameName := Just n }
-
-export
-setFromDecls : Name -> Options -> Options
-setFromDecls n = { primnames->fromDeclsName := Just n }
 
 export
 setExtension : LangExt -> Options -> Options

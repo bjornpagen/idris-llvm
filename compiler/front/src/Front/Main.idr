@@ -99,10 +99,7 @@ writeModule hw path source = do
         writeFns dst size end rest
 
 addPkgIfPresent : {auto c : Ref Ctxt Defs} -> String -> Core ()
-addPkgIfPresent pkgName = do
-  case !(findPkgDirs pkgName anyBounds) of
-    ((dir, ver) :: _) => addPackageDir (MkPackageDir pkgName ver dir)
-    []                => pure ()
+addPkgIfPresent pkgName = whenJust (head' !(findPkgDirs pkgName anyBounds)) addPackageDir
 
 -- Both standard libraries may be absent while bootstrapping. Disabling
 -- the implicit Prelude import still allows explicit imports from either.

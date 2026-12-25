@@ -136,51 +136,27 @@ parseIntLit env st = do
     else failExp ExpInt env st
 
 ||| Split a UTF-8 byte slice `[off .. off + len)` in `SourceBuf` by line wraps
-||| (`\n`, `\r\n`, `\r`), preserving line endings.
+||| (`\n`, `\r\n`, `\r`), preserving line endings. Read from its end, each line
+||| goes on the front of the lines after it.
 splitLinesBufIO : SourceBuf -> (off, len : Int) -> IO (List1 String)
-splitLinesBufIO src off len = go [<] off off (if len > 0 then cast len else Z)
+splitLinesBufIO src off len = go [] end end 0 (if len > 0 then cast len else Z)
   where
-    emitDone : SnocList String -> String -> List1 String
-    emitDone [<] last = last ::: []
-    emitDone (xs :< x) last =
-      case xs <>> [x] of
-        [] => last ::: []
-        (h :: t) => h ::: (t ++ [last])
+    end : Int
+    end = off + len
 
-    go : SnocList String -> (segStart, cur : Int) -> (rem : Nat) -> IO (List1 String)
-    go acc segStart cur Z = do
-      last <- sliceUtf8IO src segStart cur
-      pure (emitDone acc last)
-    go acc segStart cur (S r) = do
-      b <- byteAtIO src cur
-      if b == 10
+    -- `next` is the byte at `cur`, 0 at the slice's end: a `\r` before a
+    -- `\n` ends no line, the `\n` does.
+    go : List String -> (segEnd, cur : Int) -> (next : Bits8) -> (rem : Nat) -> IO (List1 String)
+    go after segEnd cur _ Z = do
+      first <- sliceUtf8IO src cur segEnd
+      pure (first ::: after)
+    go after segEnd cur next (S r) = do
+      b <- byteAtIO src (cur - 1)
+      if b == 10 || (b == 13 && next /= 10)
         then do
-          let nxt = cur + 1
-          seg <- sliceUtf8IO src segStart nxt
-          go (acc :< seg) nxt nxt r
-        else if b == 13
-          then do
-            isCrLf <- if r > 0
-                        then do
-                          b1 <- byteAtIO src (cur + 1)
-                          pure (b1 == 10)
-                        else pure False
-            if isCrLf
-              then
-                case r of
-                  Z => do
-                    let nxt = cur + 1
-                    seg <- sliceUtf8IO src segStart nxt
-                    go (acc :< seg) nxt nxt Z
-                  S r' => do
-                    let nxt = cur + 2
-                    seg <- sliceUtf8IO src segStart nxt
-                    go (acc :< seg) nxt nxt r'
-              else do
-                let nxt = cur + 1
-                seg <- sliceUtf8IO src segStart nxt
-                go (acc :< seg) nxt nxt r
-        else go acc segStart (cur + 1) r
+          line <- sliceUtf8IO src cur segEnd
+          go (line :: after) cur (cur - 1) b r
+        else go after segEnd (cur - 1) b r
 
 export
 parseStrLitLines : PRead -> PState rem -> IO (PRes True rem (List1 String))
@@ -406,15 +382,6 @@ parseUserName env st =
     DErr st1 sev es => pure (DErr st1 sev es)
 
 export
-parseHoleName : PRead -> PState rem -> IO (PRes True rem Ident)
-parseHoleName env st =
-  case !(expectTag TOK_HOLE ExpHole env st) of
-    DOk lt st1 pos => do
-      ax <- tapeAuxIO env.tape pos
-      pure (DOk lt st1 (tapeIdent env ax))
-    DErr st1 sev es => pure (DErr st1 sev es)
-
-export
 parseNamespacedIdent : PRead -> PState rem -> IO (PRes True rem (Maybe Namespace, Ident))
 parseNamespacedIdent env st = do
   let pos = dsPos st
@@ -493,10 +460,10 @@ isReservedName i = case knownOf i of
   Just KDelay   => True
   _             => False
 
-export
-parseOpNonNS : PRead -> PState rem -> IO (PRes True rem Name)
-parseOpNonNS env st =
-  case !(expectSym SymParen env st) of
+||| An operator or a projection between `opening` and `)`.
+parseOpNonNS : (opening : Reserved) -> PRead -> PState rem -> IO (PRes True rem Name)
+parseOpNonNS opening env st =
+  case !(expectSym opening env st) of
     DErr st1 sev es => pure (DErr st1 sev es)
     DOk lt1 st1 () => do
       let pos = dsPos st1
@@ -532,28 +499,21 @@ parseOpNonNS env st =
 parseNameWithCapital : Bool -> PRead -> PState rem -> IO (PRes True rem Name)
 parseNameWithCapital cap env st = do
   t0 <- tapeTagIO env.tape (dsPos st)
-  if t0 == TOK_SYM_PAREN then parseOpNonNS env st
+  if t0 == TOK_SYM_PAREN then parseOpNonNS SymParen env st
     else
       case !(withBounds env st (parseNamespacedIdent env)) of
         DErr st1 sev es => pure (DErr st1 sev es)
         DOk lt1 st1 nsx => do
           let (mns, i) = nsx.val
           t2 <- tapeTagIO env.tape (dsPos st1)
-          if t2 == TOK_SYM_DOT_PAREN then
-            case identClass i of
-              Upper =>
-                let ns = mkNestedNamespace mns i in
-                case !(stepToken env st1) of
-                  DErr st3 sev es => pure (DErr st3 sev es)
-                  DOk lt2 st3 _ =>
-                    case !(alt st3 (parseOperator env) (parsePostfixProj env)) of
-                      DErr st4 sev es => pure (DErr st4 sev es)
-                      DOk lt3 st4 nm =>
-                        case !(expectSym SymParenClose env st4) of
-                          DOk lt4 st5 () =>
-                            pure (DOk (stepAdd (stepAdd (stepAdd lt1 lt2) lt3) lt4) st5 (NS ns nm))
-                          DErr st5 sev es => pure (DErr st5 sev es)
-              _ => failAt nsx.bounds (ExpNeedCap i) st1
+          t3 <- tapeTagIO env.tape (dsPos st1 + 1)
+          t4 <- tapeTagIO env.tape (dsPos st1 + 2)
+          -- `Foo.(+)` or `Foo.(.f)`; any other `.(` opens the dotted argument after the name, as in `Foo .(x)`
+          if t2 == TOK_SYM_DOT_PAREN && (t3 == TOK_SYMBOL || t3 == TOK_DOT_IDENT)
+               && t4 == TOK_SYM_PAREN_CLOSE && identClass i == Upper then
+            case !(parseOpNonNS SymDotParen env st1) of
+              DErr st2 sev es => pure (DErr st2 sev es)
+              DOk lt2 st2 nm => pure (DOk (stepAdd lt1 lt2) st2 (NS (mkNestedNamespace mns i) nm))
             else if cap && identClass i /= Upper then
               failAt nsx.bounds (ExpNeedCap i) st1
             else if isReservedName i then
@@ -582,7 +542,7 @@ export
 parseDataConName : PRead -> PState rem -> IO (PRes True rem Name)
 parseDataConName env st = do
   t <- tapeTagIO env.tape (dsPos st)
-  if t == TOK_SYM_PAREN then parseOpNonNS env st
+  if t == TOK_SYM_PAREN then parseOpNonNS SymParen env st
     else case !(parseCapIdent env st) of
            DOk lt st1 i => pure (DOk lt st1 (UN (Basic i)))
            DErr st1 sev es => pure (DErr st1 sev es)

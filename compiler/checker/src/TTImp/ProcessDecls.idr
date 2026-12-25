@@ -130,7 +130,7 @@ process eopts nest env (IPragma fc _ p)
 process eopts nest env (ILog lvl)
     = addLogLevel (uncurry unsafeMkLogLevel <$> lvl)
 process eopts nest env (IBuiltin fc type name)
-    = processBuiltin nest env fc type name
+    = processBuiltin fc type name
 
 TTImp.Elab.Check.processDecl = process
 

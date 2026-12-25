@@ -2,9 +2,6 @@
 -- Copyright (c) 2020 Edwin Brady
 module Algebra.ZeroOneOmega
 
-import Algebra.Semiring
-import Algebra.Preorder
-
 %default total
 
 -- Public, so a reader matches on a quantity rather than asking a chain of
@@ -13,25 +10,6 @@ public export
 data ZeroOneOmega = Rig0 | Rig1 | RigW
 
 %name ZeroOneOmega rig
-
-export
-Preorder ZeroOneOmega where
-  Rig0 <=    _ = True
-  Rig1 <= Rig1 = True
-  _    <= RigW = True
-  _    <=    _ = False
-  preorderRefl {x = Rig0} = Refl
-  preorderRefl {x = Rig1} = Refl
-  preorderRefl {x = RigW} = Refl
-  preorderTrans {x = Rig0} _ _ = Refl
-  preorderTrans {x = Rig1} {y = Rig0} _ _ impossible
-  preorderTrans {x = Rig1} {y = Rig1} _ yz = yz
-  preorderTrans {x = Rig1} {y = RigW} {z = Rig0} _ _ impossible
-  preorderTrans {x = Rig1} {y = RigW} {z = Rig1} _ _ = Refl
-  preorderTrans {x = Rig1} {y = RigW} {z = RigW} _ _ = Refl
-  preorderTrans {x = RigW} {y = Rig0} _ _ impossible
-  preorderTrans {x = RigW} {y = Rig1} _ _ impossible
-  preorderTrans {x = RigW} {y = RigW} _ yz = yz
 
 public export
 Eq ZeroOneOmega where
@@ -46,11 +24,19 @@ Show ZeroOneOmega where
   show Rig1 = "Rig1"
   show RigW = "RigW"
 
+-- Rig0, then Rig1, then RigW
 export
-rigPlus : ZeroOneOmega -> ZeroOneOmega -> ZeroOneOmega
-rigPlus Rig0 a = a
-rigPlus a Rig0 = a
-rigPlus _ _ = RigW
+Ord ZeroOneOmega where
+  compare x y = if x == y then EQ else if x == Rig0 || y == RigW then LT else GT
+
+export infixl 8 |+|
+export infixl 9 |*|
+
+export
+(|+|) : ZeroOneOmega -> ZeroOneOmega -> ZeroOneOmega
+Rig0 |+| a = a
+a |+| Rig0 = a
+_ |+| _ = RigW
 
 export
 rigMult : ZeroOneOmega -> ZeroOneOmega -> ZeroOneOmega
@@ -60,20 +46,47 @@ rigMult Rig1 a = a
 rigMult a Rig1 = a
 rigMult _ _ = RigW
 
-
-public export
-Semiring ZeroOneOmega where
-  (|+|) = rigPlus
-  (|*|) = rigMult
-  plusNeutral = Rig0
-  timesNeutral = Rig1
-
-||| The top value of a lattice
 export
-Top ZeroOneOmega where
-  top = RigW
-  topAbs {x = Rig0} = Refl
-  topAbs {x = Rig1} = Refl
-  topAbs {x = RigW} = Refl
+(|*|) : ZeroOneOmega -> ZeroOneOmega -> ZeroOneOmega
+(|*|) = rigMult
 
-----------------------------------------
+||| Erased: neutral for |+|
+public export
+erased : ZeroOneOmega
+erased = Rig0
+
+||| Purely linear: neutral for |*|
+public export
+linear : ZeroOneOmega
+linear = Rig1
+
+||| The greatest quantity
+public export
+top : ZeroOneOmega
+top = RigW
+
+||| A quantity's eliminator
+public export
+elimSemi : (zero : b) -> (one : b) -> (ZeroOneOmega -> b) -> ZeroOneOmega -> b
+elimSemi zero _ _ Rig0 = zero
+elimSemi _ one _ Rig1 = one
+elimSemi _ _ other RigW = other RigW
+
+export
+isErased : ZeroOneOmega -> Bool
+isErased Rig0 = True
+isErased _ = False
+
+export
+isLinear : ZeroOneOmega -> Bool
+isLinear Rig1 = True
+isLinear _ = False
+
+export
+branchZero : Lazy b -> Lazy b -> ZeroOneOmega -> b
+branchZero yes no rig = if isErased rig then yes else no
+
+export
+branchVal : Lazy b -> Lazy b -> ZeroOneOmega -> b
+branchVal yes _ RigW = yes
+branchVal _ no _ = no
