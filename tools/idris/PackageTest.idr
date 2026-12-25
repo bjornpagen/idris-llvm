@@ -26,13 +26,13 @@ projects =
   , ("custom", [Build ["--checked"]
       [main, "executable = \"greet all\"", "builddir = \"cache\"", "outputdir = \"dist/bin files\"",
        strict] (Runs "dist/bin files/greet all")])
-  , ("missing entry", [Build [] [exe] (Rejects 1 "main")])
-  , ("script", [Build [] [main, exe, "prebuild = \"true\""] (Rejects 1 "prebuild")])
+  , ("missing entry", [Build [] [exe] (Rejects 3 "main")])
+  , ("script", [Build [] [main, exe, "prebuild = \"true\""] (Rejects 3 "prebuild")])
   , ("conflicting output", [Build ["--emit=request"] [main, exe] (Rejects 2 "package")])
-  , ("unused module", [Build [] [main, exe, strict, "modules = Extra"] (Rejects 1 "repeatForever")])
+  , ("unused module", [Build [] [main, exe, strict, "modules = Extra"] (Rejects 3 "repeatForever")])
   -- Change only the totality requirement, leaving the main module's TTC in place.
   , ("stricter rebuild", [Build [] weak (Runs "build/exec/greet"),
-                          Build [] (weak ++ [strict]) (Rejects 1 "repeatForever")]) ]
+                          Build [] (weak ++ [strict]) (Rejects 3 "repeatForever")]) ]
 
 write : String -> List String -> IO ()
 write path contents = do
@@ -76,9 +76,7 @@ check budget cli dir p = do
       pure True
   where
     issue : String -> IO Bool
-    issue msg = do
-      ignore (fPutStrLn stderr ("package " ++ dir ++ ": " ++ msg))
-      pure False
+    issue msg = fPutStrLn stderr ("package " ++ dir ++ ": " ++ msg) $> False
 
 export
 run : String -> String -> IO Bool
