@@ -60,10 +60,10 @@ emitRuntimeEntry mod entryName entryCC entryRetTy = do
   addGlobal mod ("@__idris_program = private constant { ptr, i64" ++ rtTy
                  ++ " } { ptr " ++ llvmGlobalRef bodySym ++ ", i64 0" ++ rtExtra ++ " }, align 8")
   -- External `main(i32 %argc, ptr %argv)` calling `idris_rt_start[_checked]`
-  mGrp <- internAttrGroup mod (targetFnAttrs mod.opts OptHot False)
+  define <- defineFn mod OptHot False []
   (dbgHdr, dbgLoc) <- attachFnDebug mod "main" "main" Nothing
-  let hdr = "\ndefine " ++ (if mod.opts.emitNvptxIr then "" else "dso_local ")
-            ++ "i32 @main(i32 %argc, ptr %argv)" ++ maybe "" (\g => " #" ++ show g) mGrp ++ dbgHdr ++ " {"
+  let hdr = "\n" ++ define ((if mod.opts.emitNvptxIr then "" else "dso_local ")
+            ++ "i32 @main(i32 %argc, ptr %argv)") dbgHdr
   withEmittedFnBuf mod hdr dbgLoc (\fb => do
     let ctx = MkEmitCtx mod fb
     startSym <- declRt mod (if mod.opts.checkedRuntime then "idris_rt_start_checked" else "idris_rt_start")
@@ -129,13 +129,10 @@ emitModuleFn mod hasMainEntry idx = do
   let fg = sig.graph
   Just (fnTier, fnNoInline) <- readSTVec mod.fnOptTiers idx
     | Nothing => recordError mod (ErrMissingFunction idx)
-  let baseAttrs = targetFnAttrs mod.opts fnTier fnNoInline
-      isHotFn   = case fnTier of
+  let isHotFn   = case fnTier of
                     OptHot => fnHotness mod.opts.profileHints fg.fnName == HotHint
                     _      => False
-      fullAttrs = fmtAttrs
-                    ((True, baseAttrs) :: localFnAttrs (not mod.opts.emitNvptxIr) fg ++ [(isHotFn, "hot")])
-  mGrp <- internAttrGroup mod fullAttrs
+  define <- defineFn mod fnTier fnNoInline (localFnAttrs (not mod.opts.emitNvptxIr) fg ++ [(isHotFn, "hot")])
   let dispName = displayFnName fg.fnName
       mDbgLoc  = if isJust mod.debugCtx then firstRealLoc fg.nodes <|> moduleFileFromDispName dispName else Nothing
   (dbgHdr, dbgLoc) <- attachFnDebug mod dispName fg.fnName mDbgLoc
@@ -146,9 +143,9 @@ emitModuleFn mod hasMainEntry idx = do
                ShardSingle => (if hasMainEntry then "internal " else "") ++ (if mod.opts.emitNvptxIr then "" else "dso_local ")
                _           => if mod.opts.emitNvptxIr then "hidden " else "dso_local hidden "
       ra   = case valueAttrs mod.layouts fg.retTy of "" => ""; a => a ++ " "
-      hdr  = "\ndefine " ++ qual ++ targetCC mod.opts sig.cc ++ ra ++ showLlvmTy sig.retTy
-             ++ " " ++ sig.globalRef ++ "(" ++ formatParamList mod.layouts fg.params ++ ")"
-             ++ maybe "" (\g => " #" ++ show g) mGrp ++ dbgHdr ++ profMd ++ " {"
+      hdr  = "\n" ++ define (qual ++ targetCC mod.opts sig.cc ++ ra ++ showLlvmTy sig.retTy
+             ++ " " ++ sig.globalRef ++ "(" ++ formatParamList mod.layouts fg.params ++ ")")
+             (dbgHdr ++ profMd)
   withEmittedFnBuf mod hdr dbgLoc (\fb => emitFunctionBody (MkEmitCtx mod fb) fg sig.cc)
   whenST (mod.opts.emitNvptxIr && isGpuKernelFn fg) (ignore (pushSTVec mod.nvptxKernels fg.fnName))
 

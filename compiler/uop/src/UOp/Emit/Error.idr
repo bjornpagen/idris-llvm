@@ -111,7 +111,8 @@ data CompileError
   | FileFailed FileUse FileError | NotWritable String WireError | NoPlace Place | NoSpace Int | OutputIsDirectory String
   | ToolFailed ToolFailure | BadBudget BudgetError | NoBudget | BadFingerprints
   | NoLinkBudget | NoLinkFlags
-  | NoFrames String | BadReactorStack | StackCycle String | StackMoved
+  | UnreadReport String | UnreadFrames String String | CutFrames String | UnownedFrame String
+  | BadReactorStack | StackCycle String | StackMoved
   | UnitLimit Nat | EmptyUnits | WrongUnits | MetalElsewhere | PtxElsewhere
   | CheckedWasm | WasmContract ContractError | WasmRefused String WasmRefusal
   | UnknownHost String String
@@ -134,7 +135,10 @@ Show CompileError where
   show BadFingerprints        = "invalid or incomplete codegen fingerprints"
   show NoLinkBudget           = "native link flags require --tool-processes=N"
   show NoLinkFlags            = "unsupported link flags for this target or process request"
-  show (NoFrames path)        = "missing or incomplete stack-size report for " ++ path
+  show (UnreadReport line)    = "cannot read LLVM's report: stack frame size (" ++ line
+  show (UnreadFrames path l)  = "cannot read the stack-size report for " ++ path ++ " at " ++ l
+  show (CutFrames path)       = "cannot read the stack-size report for " ++ path ++ " at its end"
+  show (UnownedFrame fn)      = "internal error: no function in the stack plan owns the frame of " ++ fn
   show BadReactorStack        = "invalid reactor stack report"
   show (StackCycle fn)        = "unbounded native stack cycle through " ++ fn
   show StackMoved             = "stack plan changed while linking"

@@ -123,7 +123,6 @@ public export
 cellArgAttrs : Nat -> String
 cellArgAttrs d = fmtAttrs [(True, "nonnull align 8"), (d > 0, "dereferenceable(" ++ show d ++ ")")]
 
-public export
 targetFnAttrs : LlvmEmitOptions -> FnOptTier -> Bool -> String
 targetFnAttrs opts tier noInline =
   let cpu      = targetCpuFlag opts.target.targetId
@@ -148,6 +147,15 @@ targetFnAttrs opts tier noInline =
        , (ft /= "", "\"target-features\"=\"" ++ ft ++ "\"")
        , (not opts.emitNvptxIr, "\"warn-stack-size\"=\"0\"")
        , (not opts.emitNvptxIr && opts.target.prefer256BitVec, "\"prefer-vector-width\"=\"256\"") ]
+
+||| Opens the definition of a function, given its signature and metadata.
+||| Only this writes a program's definitions, so LLVM reports every frame.
+export
+defineFn : ModCtx s -> FnOptTier -> Bool -> List (Bool, String) -> ST s (String -> String -> String)
+defineFn mod tier noInline extra = do
+  group <- internAttrGroup mod (fmtAttrs ((True, targetFnAttrs mod.opts tier noInline) :: extra))
+  pure (\signature, metadata =>
+    "define " ++ signature ++ maybe "" (\g => " #" ++ show g) group ++ metadata ++ " {")
 
 public export
 fnIsNoFree : FnGraph -> (Bool, Bool)
@@ -483,14 +491,13 @@ public export
 emitHelperFn : ModCtx s -> String -> LlvmTy -> String -> List (LlvmTy, String) -> CallConv -> FnOptTier -> Bool ->
                (EmitCtx s -> List LlvmVal -> ST s ()) -> ST s String
 emitHelperFn mod name retTy retAttrs params cc tier noInline body = do
-  mGrp <- internAttrGroup mod (targetFnAttrs mod.opts tier noInline)
+  define <- defineFn mod tier noInline []
   (dbgHdr, dbgLoc) <- attachFnDebug mod name name Nothing
   let (pStrs, argVals) = mkP 0 params
-      hdr = "define internal " ++ (if mod.opts.emitNvptxIr then "" else "dso_local ")
+      hdr = define ("internal " ++ (if mod.opts.emitNvptxIr then "" else "dso_local ")
             ++ targetCC mod.opts cc ++ (if retAttrs == "" then "" else retAttrs ++ " ")
             ++ showLlvmTy retTy ++ " " ++ llvmGlobalRef name
-            ++ "(" ++ fastJoinBy ", " pStrs ++ ")"
-            ++ maybe "" (\g => " #" ++ show g) mGrp ++ dbgHdr ++ " {"
+            ++ "(" ++ fastJoinBy ", " pStrs ++ ")") dbgHdr
   withHelperFnBuf mod hdr dbgLoc (\subCtx => body subCtx argVals)
   pure name
   where

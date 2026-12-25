@@ -334,22 +334,21 @@ respond cc call (Fallible l r) =
 
 -- No callback from the runtime. This trampoline decodes once and only
 -- enters the operation after all fields and the final extent are valid.
-invoke : ModCtx s -> String -> Exported -> String
-invoke ctx headerEnd op =
+invoke : ModCtx s -> (String -> String -> String) -> Exported -> String
+invoke ctx define op =
   let (reads, operands) = unzip (zipWith argument [0 .. length op.arguments] op.arguments)
       cc = targetCC ctx.opts op.entry.cc
   in fastUnlines $
-    ["define internal i32 @__idris_invoke_" ++ show op.index ++ "()" ++ headerEnd] ++ concat reads ++
+    [define ("internal i32 @__idris_invoke_" ++ show op.index ++ "()") ""] ++ concat reads ++
     [ "%state = call i32 @idris_wasm_ready()"
     , "%valid = icmp eq i32 %state, 0"
     , "br i1 %valid, label %invoke, label %invalid"
     , "invalid:", "ret i32 %state", "invoke:"
     ] ++ respond cc (" " ++ op.entry.globalRef ++ "(" ++ fastJoinBy ", " operands ++ ")") op.reply ++ ["}"]
 
-boundary : ModCtx s -> Maybe Nat -> List Exported -> List String -> String
-boundary ctx attrs ops ds =
+boundary : ModCtx s -> (String -> String -> String) -> List Exported -> List String -> String
+boundary ctx define ops ds =
   let ids = map (show . (.index)) ops
-      headerEnd = maybe "" (\g => " #" ++ show g) attrs ++ " {"
   in fastUnlines $
     [ "%idris_slot = type { i64, i64, i64, ptr }"
     , "%idris_ctor = type { i64, i64, ptr }"
@@ -365,8 +364,8 @@ boundary ctx attrs ops ds =
     , "declare i32 @idris_wasm_reply(i64, i32)"
     , "declare i32 @idris_wasm_reply_text(ptr)"
     , "declare i32 @idris_wasm_reply_buffer(ptr)"
-    ] ++ ds ++ map (invoke ctx headerEnd) ops ++
-    [ "define i32 @run(i32 %handle)" ++ headerEnd
+    ] ++ ds ++ map (invoke ctx define) ops ++
+    [ define "i32 @run(i32 %handle)" ""
     , "%op = call i32 @idris_wasm_operation(i32 %handle)"
     , "switch i32 %op, label %stale ["
     ] ++ map (\i => "i32 " ++ i ++ ", label %call" ++ i) ids ++
@@ -390,6 +389,6 @@ emitWasm m layouts opts contract = do
       let quoted = formatLlvmBytes contract
       ident <- internMd ctx ("!{!\"idris2ts\", !" ++ substr 1 (length quoted) quoted ++ "}")
       addGlobal ctx ("!wasm.custom_sections = !{!" ++ show ident ++ "}")
-      attrs <- internAttrGroup ctx (targetFnAttrs opts OptHot False)
-      addGlobal ctx (boundary ctx attrs entries ds)
+      define <- defineFn ctx OptHot False []
+      addGlobal ctx (boundary ctx define entries ds)
       Right <$> renderModuleST ctx)

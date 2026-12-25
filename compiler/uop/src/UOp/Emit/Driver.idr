@@ -8,6 +8,7 @@ module UOp.Emit.Driver
 import Data.Bits
 import Data.List
 import Data.List.Quantifiers
+import Data.List1
 import Data.Maybe
 import Data.Nat
 import Data.String
@@ -518,38 +519,6 @@ insertMaxStr k v m =
     Just old => smInsert k (maxOf old v) m
     Nothing  => smInsert k v m
 
--- ThinLTO promotes local names across code units. Keep each exact row
--- and charge the original symbol for the largest of its promoted copies.
-recordFrame : String -> Nat -> StrMap Nat -> StrMap Nat
-recordFrame name bytes rows =
-  let exact = insertMaxStr name bytes rows
-      len : Nat = length name
-  in if len <= 7 then exact
-     else
-       let lastCh = StrIter.strCharAt name (cast (minus len 1))
-       in if not (lastCh >= '0' && lastCh <= '9') then exact
-          else case scanBackDigits len len of
-                 Nothing => exact
-                 Just dotPos =>
-                   if dotPos >= 6
-                      && StrIter.strCharAt name (cast (minus dotPos 5)) == '.'
-                      && StrIter.strCharAt name (cast (minus dotPos 4)) == 'l'
-                      && StrIter.strCharAt name (cast (minus dotPos 3)) == 'l'
-                      && StrIter.strCharAt name (cast (minus dotPos 2)) == 'v'
-                      && StrIter.strCharAt name (cast (minus dotPos 1)) == 'm'
-                      && StrIter.strCharAt name (cast dotPos) == '.'
-                     then insertMaxStr (substr 0 (minus dotPos 5) name) bytes exact
-                     else exact
-  where
-    scanBackDigits : Nat -> Nat -> Maybe Nat
-    scanBackDigits Z _ = Nothing
-    scanBackDigits (S fuel) pos =
-      let p = minus pos 1
-          c = StrIter.strCharAt name (cast p)
-      in if c >= '0' && c <= '9' then scanBackDigits fuel p
-         else if c == '.' then Just p
-         else Nothing
-
 smEntries : StrMap v -> List (String, v)
 smEntries m = go m []
   where
@@ -560,44 +529,6 @@ smEntries m = go m []
 public export
 mergeFrameSizes : StrMap Nat -> StrMap Nat -> StrMap Nat
 mergeFrameSizes a b = foldl (\acc, (k, v) => insertMaxStr k v acc) a (smEntries b)
-
-splitOnComma : String -> List String
-splitOnComma s = go (unpack s) [] []
-  where
-    go : List Char -> List Char -> List String -> List String
-    go [] cur acc = reverse (pack (reverse cur) :: acc)
-    go (',' :: rest) cur acc = go rest [] (pack (reverse cur) :: acc)
-    go (c :: rest) cur acc = go rest (c :: cur) acc
-
-stripMachOPrefix : String -> String
-stripMachOPrefix s =
-  let t = trim s
-  in case unpack t of
-       ('_' :: rest) => pack rest
-       _             => t
-
-||| Parse `llvm-readobj --stack-sizes` output (`Functions: [f]` + `Size: 0xN`).
-public export
-parseReadobjStackSizes : String -> StrMap Nat
-parseReadobjStackSizes txt = fst (foldl step (smEmpty, []) (lines txt))
-  where
-    extractBracket : String -> List String
-    extractBracket s =
-      case break (== '[') (unpack s) of
-        (_, '[' :: rest) =>
-          let inside = pack (fst (break (== ']') rest))
-          in filter (/= "") (map trim (splitOnComma inside))
-        _ => []
-
-    step : (StrMap Nat, List String) -> String -> (StrMap Nat, List String)
-    step (acc, curFns) ln =
-      let t = trim ln
-      in if isPrefixOf "Functions:" t
-           then (acc, extractBracket t)
-         else if not (isPrefixOf "Size:" t) then (acc, curFns)
-         else let rhs = substr 5 (length t) t in case parseHexNat rhs <|> parseDecNat rhs of
-           Just sz => (foldl (\m, fn => recordFrame fn sz (recordFrame (stripMachOPrefix fn) sz m)) acc curFns, [])
-           Nothing => (acc, [])
 
 matchStrAt : String -> Nat -> String -> Nat -> Nat -> Bool
 matchStrAt hay hi pat pi Z = True
@@ -617,14 +548,6 @@ findStrInRange hay pat pos end pLen =
       if StrIter.strCharAt hay (cast i) == StrIter.strCharAt pat 0 && matchStrAt hay i pat 0 pLen
         then Just (i + pLen)
         else go fuel (S i)
-
-scanLineEnd : String -> Nat -> Nat -> Nat
-scanLineEnd s pos len = go (minus len pos) pos
-  where
-    go : Nat -> Nat -> Nat
-    go Z i = i
-    go (S fuel) i =
-      if StrIter.strCharAt s (cast i) == '\n' then i else go fuel (S i)
 
 parseDecUntilChar : String -> Char -> Nat -> Nat -> Maybe (Nat, Nat)
 parseDecUntilChar s stop pos end = go (minus end pos) pos 0 False
@@ -646,45 +569,33 @@ scanUntilChar s stop pos end = go (minus end pos) pos
     go (S fuel) i =
       if StrIter.strCharAt s (cast i) == stop then Just i else go fuel (S i)
 
-||| Parse LLVM `warn-stack-size="0"` diagnostics from `clang`/`llc` stderr:
+||| The frames in LLVM's `warn-stack-size` diagnostics, each as
 ||| `stack frame size (64) exceeds limit (0) in function 'foo'`.
-public export
-parseWarnStackSizes : String -> StrMap Nat
-parseWarnStackSizes txt =
-  let len = length txt
-  in go (S len) 0 len smEmpty
+||| LLVM prints a row after frame layout for every function with our
+||| attribute whose frame is larger than 0, so no row means 0, because every
+||| function we emit has the attribute (`defineFn`) and none is `naked` or
+||| `minsize`. A row that cannot be read is an error.
+export
+parseWarnStackSizes : String -> Either CompileError (StrMap Nat)
+parseWarnStackSizes txt = go (S len) 0 smEmpty
   where
-    szPat : String
-    szPat = "stack frame size ("
-    szPatLen : Nat
-    szPatLen = 18
-    fnPat : String
-    fnPat = "in function '"
-    fnPatLen : Nat
-    fnPatLen = 13
+    len : Nat
+    len = length txt
 
-    go : Nat -> Nat -> Nat -> StrMap Nat -> StrMap Nat
-    go Z _ _ acc = acc
-    go (S fuel) pos len acc =
-      if pos >= len then acc
-      else
-        let lineEnd = scanLineEnd txt pos len
-            nextPos = if lineEnd < len then S lineEnd else len
-            acc' = case findStrInRange txt szPat pos lineEnd szPatLen of
-                     Nothing => acc
-                     Just afterSz =>
-                       case parseDecUntilChar txt ')' afterSz lineEnd of
-                         Nothing => acc
-                         Just (sz, afterParen) =>
-                           case findStrInRange txt fnPat afterParen lineEnd fnPatLen of
-                             Nothing => acc
-                             Just fnStart =>
-                               case scanUntilChar txt '\'' fnStart lineEnd of
-                                 Nothing => acc
-                                 Just fnEnd =>
-                                   if fnEnd <= fnStart then acc
-                                   else recordFrame (substr fnStart (minus fnEnd fnStart) txt) sz acc
-        in go fuel nextPos len acc'
+    row : Nat -> Nat -> Maybe (String, Nat, Nat)
+    row at stop = do
+      (size, next) <- parseDecUntilChar txt ')' at stop
+      name <- findStrInRange txt " exceeds limit (0) in function '" next (min stop (next + 32)) 32
+      close <- scanUntilChar txt '\'' name stop
+      if close == name then Nothing else Just (substr name (minus close name) txt, size, close)
+
+    go : Nat -> Nat -> StrMap Nat -> Either CompileError (StrMap Nat)
+    go Z _ acc = Right acc
+    go (S fuel) pos acc = case findStrInRange txt "stack frame size (" pos len 18 of
+      Nothing => Right acc
+      Just at => let stop = fromMaybe len (scanUntilChar txt '\n' at len) in case row at stop of
+        Just (name, size, next) => go fuel next (insertMaxStr name size acc)
+        Nothing => Left (UnreadReport (substr at (minus stop at) txt))
 
 public export
 record StackReport where
@@ -774,7 +685,29 @@ record Component where
   depthBound : Nat
 
 export
-data StackPlan = Components TargetProfile Nat (List Component)
+data StackPlan = Components TargetProfile Nat (StrMap ()) (List Component)
+
+-- Only our emitter asks LLVM for frame sizes, so every row is a function
+-- of the plan, an export adapter or a function of an imported package.
+-- LLVM names a copy after its original (`f.llvm.1.specialized.2`) and may
+-- delete the original. The largest copy stands for it: a copy can lose
+-- calls or absorb a callee, but it gains no callee the plan lacks. Any
+-- other row would be a frame that the bound leaves out.
+claimFrames : List RustPackage -> StackPlan -> StrMap Nat -> StrMap Nat -> Either CompileError (StrMap Nat)
+claimFrames imports (Components _ _ names _) measured rows =
+  foldlM (\acc, (name, size) => claim name size acc (reverse (forget (split (== '.') name)))) measured (smEntries rows)
+  where
+    known : String -> Bool
+    known name = isJust (smLookup name names) || isPrefixOf "__idris_invoke_" name
+      || any (\p => isJust (lookup name p.helpers) || any ((== name) . (.symbol)) p.leaves) imports
+
+    claim : String -> Nat -> StrMap Nat -> List String -> Either CompileError (StrMap Nat)
+    claim name size acc parts =
+      let original = joinBy "." (reverse parts)
+      in if known original then Right (insertMaxStr original size acc) else case parts of
+           _ :: kind :: older => if kind == "llvm" || kind == "specialized" then claim name size acc older
+                                 else Left (UnownedFrame name)
+           _ => Left (UnownedFrame name)
 
 -- Verify that every intra-component RetainFrame edge strictly decrements a
 -- trailing unsigned 32-bit countdown parameter checked for zero at entry, and
@@ -856,14 +789,17 @@ lost = BrokenGraph . ErrAdmitVerify
 
 -- Only entry-reachable components can contribute to the bound. All
 -- successors precede their callers in Tarjan order.
-sealStackST : TargetProfile -> Nat -> STVec s FnGraph -> Nat -> StrMap (Nat, Ty) ->
+sealStackST : TargetProfile -> (hosts : List String) -> Nat -> STVec s FnGraph -> Nat -> StrMap (Nat, Ty) ->
               STBitSet s -> Vertices s -> ST s (Either CompileError StackPlan)
-sealStackST tp roots fnVec fnCount slots tailCC rows = do
+sealStackST tp hosts roots fnVec fnCount slots tailCC rows = do
   n <- lenSTVec rows
   adj <- newSTIdTable n (the (List Nat) [])
   callersOf <- newSTIdTable n (the (List Nat) [])
+  -- An unreachable function can still be emitted, so it keeps its name.
+  names <- newSTRef (foldr (\name => smInsert name ()) smEmpty hosts)
   forRangeST 0 n (\i => do
     Just members <- readSTVec rows i | Nothing => pure ()
+    modifySTRef names (\seen => foldr (\row => smInsert row.symbol ()) seen members)
     let es = foldr (\row, rest => foldr ((::) . fst) rest row.edges) [] members
     writeIdTable adj i es
     forEachST es (\v => modifyIdTable callersOf v (i ::)))
@@ -901,7 +837,7 @@ sealStackST tp roots fnVec fnCount slots tailCC rows = do
       forEachST part (clearBitST inside)
       modifySTRef groups (TogetherAt part members bound ::))
   Nothing <- readSTRef err | Just e => pure (Left e)
-  Right . Components tp n <$> readSTRef groups
+  Right <$> (Components tp n <$> readSTRef names <*> readSTRef groups)
 
 record Disposal where
   constructor Release
@@ -1035,7 +971,8 @@ planStack {lays} tp checked m plan = runST (\s => do
     callsST g slots tailCC i f)
   fnVec <- fromListSTVec m.fns
   Nothing <- readSTRef g.failed | Just e => pure (Left e)
-  sealStackST tp roots fnVec n slots tailCC rows)
+  -- `main` runs on the process stack, before the bounded one exists.
+  sealStackST tp (if isWasm then ["run"] else maybe [] (const ["main"]) root) roots fnVec n slots tailCC rows)
 
 -- One edge contributes its own retained bytes in addition to the depth
 -- reached below it. A replacement contributes no bytes across the call.
@@ -1106,7 +1043,7 @@ fusedDropBound t caller parent slot child best =
 
 export
 computeMaxStackBytes : StackPlan -> StrMap Nat -> StackReport
-computeMaxStackBytes (Components tp n parts) frames = runST (\s => do
+computeMaxStackBytes (Components tp n _ parts) frames = runST (\s => do
   let maxFrame = foldl (\mx, (_, sz) => maxOf mx sz) 0 (smEntries frames)
   depths <- newSTIdTable {s} n (the Nat 0)
   peak <- newSTRef maxFrame
@@ -1539,7 +1476,7 @@ runParallelJobs budget opts = MkEitherT . map (mapFst ToolFailed) . runJobs budg
     environment =
       if fingerprint opts then
         let tp = opts.target
-            h0 = mixStr128 (mixStr128 initHash128 "native-stack-v6") (targetTriple tp.targetId)
+            h0 = mixStr128 (mixStr128 initHash128 "native-stack-v7") (targetTriple tp.targetId)
             h1 = mixStr128 h0 (targetCpuFlag tp.targetId)
             h2 = mixStr128 h1 tp.features
             h3 = mixWord128 h2 ((if opts.optimize then 1 else 0)
@@ -1553,14 +1490,20 @@ runParallelJobs budget opts = MkEitherT . map (mapFst ToolFailed) . runJobs budg
         in FromSeed (hash128Hex seed) inputs
       else NoFingerprints
 
--- A warning stream can legitimately be empty. ELF readobj prints a
--- StackSizes section even when it contains no entries.
+-- ELF readobj prints a StackSizes section even when it has no entries.
 objectFrames : String -> String -> Either CompileError (StrMap Nat)
-objectFrames path txt =
-  let report = dropWhile (/= "StackSizes [") (lines txt)
-  in if any (== "]") report
-        then Right (parseReadobjStackSizes txt)
-        else Left (NoFrames path)
+objectFrames path txt = entries smEmpty (drop 1 (dropWhile (/= "StackSizes [") (map trim (lines txt))))
+  where
+    entries : StrMap Nat -> List String -> Either CompileError (StrMap Nat)
+    entries acc ("]" :: _) = Right acc
+    entries acc ("Entry {" :: names :: size :: "}" :: rest) =
+      if not (isPrefixOf "Functions: [" names && isSuffixOf "]" names) then Left (UnreadFrames path names) else
+      case (if isPrefixOf "Size:" size then parseHexNat (substr 5 (length size) size) else Nothing) of
+        Nothing => Left (UnreadFrames path size)
+        Just bytes => entries (foldl (\m, fn => insertMaxStr (trim fn) bytes m) acc
+                                     (forget (split (== ',') (substr 12 (minus (length names) 13) names)))) rest
+    entries _ (line :: _) = Left (UnreadFrames path line)
+    entries _ [] = Left (CutFrames path)
 
 -- Consume exactly the captures requested by the executed commands.
 covering
@@ -1570,10 +1513,13 @@ collectCguStackFrames = foldlM capture smEmpty . concatMap (\j => j.first :: j.r
     capture : StrMap Nat -> Concurrent.Process.Invocation -> Build (StrMap Nat)
     capture acc step = case step.capture of
       Together => pure acc
-      SaveStderr path => mergeFrameSizes acc . parseWarnStackSizes <$> onFile (ReadFrames path) (readFile path)
-      SaveStdout path => do
-        txt <- onFile (ReadFrames path) (readFile path)
-        mergeFrameSizes acc <$> liftEither (objectFrames path txt)
+      SaveStderr path => add path parseWarnStackSizes
+      SaveStdout path => add path (objectFrames path)
+      where
+        add : String -> (String -> Either CompileError (StrMap Nat)) -> Build (StrMap Nat)
+        add path parse = do
+          txt <- onFile (ReadFrames path) (readFile path)
+          mergeFrameSizes acc <$> liftEither (parse txt)
 
 -- A cold ThinLTO backend reports frames, a hit is silent. One snapshot
 -- contains the backend objects and the map measured for the whole link.
@@ -1667,13 +1613,13 @@ runSingleArtifactPipeline plan rawLl opts outPath baseTmp = case (opts.emit, opt
   (EmitLlvm, True) => text <$ optimized True outPath
   (EmitAsm, _) => do
     ignore (optimized False postBc)
-    measured . parseWarnStackSizes <$> runStep "llc(asm)" (emitAsmArgs tc tp opts.optimize postBc outPath)
+    runStep "llc(asm)" (emitAsmArgs tc tp opts.optimize postBc outPath) >>= measured smEmpty
   _ => do
     ignore (optimized False postBc)
-    frames <- parseWarnStackSizes <$> runStep "clang(obj)" (emitObjArgs tc tp opts.optimize postBc outPath)
-    if tp.isDarwin then pure (measured frames) else do
-      txt <- runStep "llvm-readobj" (readStackSizesArgs tc outPath)
-      measured . mergeFrameSizes frames <$> liftEither (objectFrames outPath txt)
+    diagnostics <- runStep "clang(obj)" (emitObjArgs tc tp opts.optimize postBc outPath)
+    section <- if tp.isDarwin then pure smEmpty else
+                 runStep "llvm-readobj" (readStackSizesArgs tc outPath) >>= liftEither . objectFrames outPath
+    measured section diagnostics
   where
     tc : ToolchainPaths
     tc = opts.toolchain
@@ -1683,8 +1629,9 @@ runSingleArtifactPipeline plan rawLl opts outPath baseTmp = case (opts.emit, opt
     postBc = baseTmp ++ ".post.bc"
     text : DriverResult
     text = MkDriverResult outPath (MkStackReport 0 0)
-    measured : StrMap Nat -> DriverResult
-    measured = MkDriverResult outPath . nativeStack opts plan
+    measured : StrMap Nat -> String -> Build DriverResult
+    measured section diagnostics = liftEither $ MkDriverResult outPath . nativeStack opts plan <$>
+      (parseWarnStackSizes diagnostics >>= claimFrames opts.imports plan smEmpty . mergeFrameSizes section)
     -- LLVM copies its input path into ModuleID. Read from stdin so that
     -- temporary names never leak into the emitted text.
     optimized : Bool -> String -> Build String
@@ -1704,7 +1651,8 @@ compileWasm plan src opts out tmp = do
                  "-mtriple=" ++ targetTriple tp.targetId, "-mcpu=" ++ targetCpuFlag tp.targetId,
                  if opts.optimize then "-O3" else "-O0"] ++ targetAttrArg tp ++ [bc, "-o", obj]
   sizes <- runStep "llc(wasm64)" codegen
-  let report = MkDriverResult out (computeMaxStackBytes plan (parseWarnStackSizes sizes))
+  frames <- liftEither (parseWarnStackSizes sizes >>= claimFrames opts.imports plan smEmpty)
+  let report = MkDriverResult out (computeMaxStackBytes plan frames)
   if opts.emit /= EmitExe then pure report else do
     let exports = map ("--export=" ++) ["begin", "input", "run", "output", "length", "end"]
         (stackBytes, _) = builtStackPlan tp report.stackReport.maxStackBytes report.stackReport.maxFrameBytes
@@ -1760,8 +1708,9 @@ compileShards plan works opts dir = do
           keys <- traceIO opts.tracer "driver.opt_cgus" "driver"
                     [("cgus", show (length works))] (runParallelJobs budget opts' jobs)
           cache <- traceIO opts.tracer "driver.lto_cache" "driver" [] (prepareLinkCache opts' dir works keys)
-          let prior = cache >>= (.measured)
-              before = maybe initial (nativeStack opts plan) prior
+          let claimed = claimFrames opts.imports plan
+          prior <- liftEither (traverse (claimed smEmpty) (cache >>= (.measured)))
+          let before = maybe initial (nativeStack opts plan) prior
           -- Always give `lld` a scratch ThinLTO cache inside `dir` when no
           -- persistent cache is active so a stack-bound `built.o` relink reuses
           -- 100% of compiled CGU objects instead of re-running ThinLTO O3.
@@ -1771,15 +1720,15 @@ compileShards plan works opts dir = do
           log <- traceIO opts.tracer "driver.thinlto_link" "driver"
                    [("cgus", show (length works)), ("debug", if opts.debugInfo then "1" else "0")]
                    (runStep "clang(thinlto+lld)" link)
-          let fresh = parseWarnStackSizes log
-              frames = mergeFrameSizes (fromMaybe smEmpty prior) fresh
-              final = nativeStack opts plan frames
+          fresh <- liftEither (parseWarnStackSizes log)
+          frames <- liftEither (claimed (fromMaybe smEmpty prior) fresh)
+          let final = nativeStack opts plan frames
               relink = bounds before /= bounds final
           (sizes, report) <- if not relink then pure (frames, final) else do
             update final
             again <- traceIO opts.tracer "driver.thinlto_relink" "driver" [] (runStep "clang(thinlto+lld)" link)
-            let allFrames = mergeFrameSizes frames (parseWarnStackSizes again)
-                actual = nativeStack opts plan allFrames
+            allFrames <- liftEither (parseWarnStackSizes again >>= claimed frames)
+            let actual = nativeStack opts plan allFrames
             if bounds actual == bounds final then pure (allFrames, actual) else throwE StackMoved
           whenJust cache $ \c => when (isNothing prior || relink || not (isNil (smEntries fresh))) $
             liftIO (traceIO opts.tracer "driver.publish_cache" "driver" [] (publishFrames tc dir c sizes))
@@ -1789,7 +1738,7 @@ compileShards plan works opts dir = do
           [] <- traceIO opts.tracer "driver.compile_cgus" "driver"
                   [("cgus", show (length works))] (runParallelJobs budget opts' jobs)
             | _ => throwE BadFingerprints
-          report <- nativeStack opts plan <$> collectCguStackFrames jobs
+          report <- nativeStack opts plan <$> (collectCguStackFrames jobs >>= liftEither . claimFrames opts.imports plan smEmpty)
           built report
           ignore (runStep "clang(built.o)" (emitObjArgs tc tp False builtLl builtObj))
           ignore $ traceIO opts.tracer "driver.lld_link" "driver" []
