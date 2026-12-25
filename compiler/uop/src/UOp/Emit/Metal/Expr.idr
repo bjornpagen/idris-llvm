@@ -113,7 +113,7 @@ emitAluExpr st nd op =
       Just (ShiftBits w sign left) => Right (shiftExpr w sign left a b)
       Nothing => Left ("unsupported binary Metal operation " ++ aluOpName op)
     (AluFma, [a,b,c]) => if ty == TBF16
-      then Right ("bfloat(fma(float(" ++ a ++ "), float(" ++ b ++ "), float(" ++ c ++ ")))")
+      then Left ("unsupported Metal BF16 FMA: no single-rounding overload at v" ++ show nd.nodeId)
       else one "fma" (a ++ ", " ++ b ++ ", " ++ c)
     (AluLop3 imm, [a,b,c]) =>
       let bit = \i, m, x => if (i .&. m) /= 0 then x else "(~" ++ x ++ ")"

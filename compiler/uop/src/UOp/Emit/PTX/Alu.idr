@@ -296,10 +296,18 @@ emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
         PSFloat ft => finish (op3 ("setp.le" ++ (if ft == PF64 then ".f64" else ".f32")) dst a0 a1 st1)
         _ => Left ("invalid operand type for AluFLe in PTX: " ++ show s0)
     -- Ternary ops
-    (AluFma, PSFloat ft, [_, _, _], [a0, a1, a2]) =>
-      let fs = if ft == PF64 then ".f64" else ".f32"
-      in finish (canonFloatP ft dst
-                   (insn ("fma.rn" ++ fs ++ " " ++ dst ++ ", " ++ a0 ++ ", " ++ a1 ++ ", " ++ a2 ++ ";") st1))
+    -- Narrow values live exactly in f32 registers. Restore their declared
+    -- width before fusion so a rounded f32 result cannot create a false tie.
+    (AluFma, PSFloat ft, [_, _, _], [a, b, c]) =>
+      let ty = "." ++ show ft
+          fused = \d, x, y, z => insn ("fma.rn" ++ ty ++ " " ++ d ++ ", " ++ x ++ ", " ++ y ++ ", " ++ z ++ ";")
+      in if ptxScalarBytes resSc == 2 then
+           let (x, s2) = rB16 st1
+               (y, s3) = rB16 s2
+               (z, s4) = rB16 s3
+               pack = op2 ("cvt.rn" ++ ty ++ ".f32")
+           in finish $ op2 ("cvt.f32" ++ ty) dst x $ fused x x y z $ pack z c $ pack y b $ pack x a s4
+         else finish (fused dst a b c st1)
     (AluLop3 imm, PSInt W64 _, [_, _, _], [a0, a1, a2]) =>
       let immS = show (cast {to = Nat} imm)
           (l0, s2) = rB32 st1; (h0, s3) = rB32 s2
@@ -398,28 +406,16 @@ emitCastScalarP CastUIToFP (PSInt w Unsigned) (PSFloat ft) dst s st1 =
   Right (integerToFloat w Unsigned ft dst s st1)
 emitCastScalarP CastNumWiden (PSFloat sf) (PSFloat df) dst s st1 =
   if not (ptxFloatRank sf < ptxFloatRank df) then Left "invalid CastNumWiden float ranks in PTX"
-  else case (sf, df) of
-         (PF16,  PF32) => Right (mov ".f32" dst s st1)
-         (PBF16, PF32) => Right (mov ".f32" dst s st1)
-         (PF16,  PF64) => Right (op2 "cvt.f64.f32" dst s st1)
-         (PBF16, PF64) => Right (op2 "cvt.f64.f32" dst s st1)
-         (PF32,  PF64) => Right (op2 "cvt.f64.f32" dst s st1)
-         _             => Left "invalid CastNumWiden float ranks in PTX"
+  else Right (if df == PF64 then op2 "cvt.f64.f32" dst s st1 else mov ".f32" dst s st1)
 emitCastScalarP CastNumNarrow (PSFloat sf) (PSFloat df) dst s st1 =
   if not (ptxFloatRank df < ptxFloatRank sf) then Left "invalid CastNumNarrow float ranks in PTX"
   else case (sf, df) of
          (PF64, PF32) => Right (op2 "cvt.rn.f32.f64" dst s st1)
-         (PF64, PF16) =>
-           let (h, s2) = allocS RC_B16 st1
-           in Right (op2 "cvt.f32.f16" dst h (op2 "cvt.rn.f16.f64" h s s2))
          (PF64, PBF16) => Right (wideToBF16 (PSFloat PF64) dst s st1)
-         (PF32, PF16) =>
-           let (h, s2) = allocS RC_B16 st1
-           in Right (op2 "cvt.f32.f16" dst h (op2 "cvt.rn.f16.f32" h s s2))
-         (PF32, PBF16) =>
-           let (h, s2) = allocS RC_B16 st1
-           in Right (op2 "cvt.f32.bf16" dst h (op2 "cvt.rn.bf16.f32" h s s2))
-         _ => Left "invalid CastNumNarrow float ranks in PTX"
+         _ =>
+           let (h, s2) = rB16 st1
+               ty = "." ++ show df
+           in Right (op2 ("cvt.f32" ++ ty) dst h (op2 ("cvt.rn" ++ ty ++ "." ++ show sf) h s s2))
 emitCastScalarP CastBitcast (PSInt w1 _) (PSInt w2 s2) dst s st1 =
   if w1 /= w2 then Left "CastBitcast integer width mismatch in PTX"
   else case w2 of
@@ -469,19 +465,14 @@ emitExpressionP ig nd st0 =
         (CF64 bits, ty) => do
           sc <- parsePtxScalarTy ty
           case sc of
-            PSFloat ft =>
-              let (dst, st1) = allocS (ptxScalarRegClass (PSFloat ft)) st0
-                  st2 = case ft of
-                          PF64 => mov ".f64" dst (hexF64Bits bits) st1
-                          PF32 => mov ".f32" dst (hexF32FromF64Bits bits) st1
-                          PF16 =>
-                            let (fd, s2) = allocS RC_F64 st1
-                                (h,  s3) = allocS RC_B16 s2
-                            in op2 "cvt.f32.f16" dst h (op2 "cvt.rn.f16.f64" h fd (mov ".f64" fd (hexF64Bits bits) s3))
-                          PBF16 =>
-                            let (fd, s2) = allocS RC_F64 st1 in
-                            wideToBF16 (PSFloat PF64) dst fd (mov ".f64" fd (hexF64Bits bits) s2)
-              in Right (bindP nd.nodeId dst st2)
+            PSFloat ft => do
+              let (dst, st1) = allocS (ptxScalarRegClass sc) st0
+              st2 <- case ft of
+                       PF64 => Right (mov ".f64" dst (hexF64Bits bits) st1)
+                       PF32 => Right (mov ".f32" dst (hexF32FromF64Bits bits) st1)
+                       _ => let (fd, s2) = allocS RC_F64 st1 in
+                            emitCastScalarP CastNumNarrow (PSFloat PF64) sc dst fd (mov ".f64" fd (hexF64Bits bits) s2)
+              Right (bindP nd.nodeId dst st2)
             _ => Left ("OpConst CF64 has non-float type " ++ show ty ++ " at v" ++ show nd.nodeId)
         _ => Left ("unsupported OpConst in PTX kernel at v" ++ show nd.nodeId ++ " (" ++ show nd.ty ++ ")")
     InstAlu op => emitAluP ig nd op st0
