@@ -598,113 +598,6 @@ TTC Visibility where
              2 => pure Public
              _ => corrupt "Visibility"
 
-
-export
-{n : _} -> TTC (PrimFn n) where
-  toBuf (Add ty) = do tag 0; toBuf ty
-  toBuf (Sub ty) = do tag 1; toBuf ty
-  toBuf (Mul ty) = do tag 2; toBuf ty
-  toBuf (Div ty) = do tag 3; toBuf ty
-  toBuf (Mod ty) = do tag 4; toBuf ty
-  toBuf (Neg ty) = do tag 5; toBuf ty
-  toBuf (ShiftL ty) = do tag 35; toBuf ty
-  toBuf (ShiftR ty) = do tag 36; toBuf ty
-  toBuf (BAnd ty) = do tag 37; toBuf ty
-  toBuf (BOr ty) = do tag 38; toBuf ty
-  toBuf (BXOr ty) = do tag 39; toBuf ty
-  toBuf (LT ty) = do tag 6; toBuf ty
-  toBuf (LTE ty) = do tag 7; toBuf ty
-  toBuf (EQ ty) = do tag 8; toBuf ty
-  toBuf (GTE ty) = do tag 9; toBuf ty
-  toBuf (GT ty) = do tag 10; toBuf ty
-  toBuf StrLength = tag 11
-  toBuf StrHead = tag 12
-  toBuf StrTail = tag 13
-  toBuf StrIndex = tag 14
-  toBuf StrCons = tag 15
-  toBuf StrAppend = tag 16
-  toBuf StrReverse = tag 17
-  toBuf StrSubstr = tag 18
-
-  toBuf DoubleExp = tag 19
-  toBuf DoubleLog = tag 20
-  toBuf DoublePow = tag 21
-  toBuf DoubleSin = tag 22
-  toBuf DoubleCos = tag 23
-  toBuf DoubleTan = tag 24
-  toBuf DoubleASin = tag 25
-  toBuf DoubleACos = tag 26
-  toBuf DoubleATan = tag 27
-  toBuf DoubleSqrt = tag 32
-  toBuf DoubleFloor = tag 33
-  toBuf DoubleCeiling = tag 34
-
-  toBuf (Cast x y) = do tag 99; toBuf x; toBuf y
-  toBuf BelieveMe = tag 100
-  toBuf Crash = tag 101
-
-  fromBuf {n}
-      = case n of
-             S Z => fromBuf1
-             S (S Z) => fromBuf2
-             S (S (S Z)) => fromBuf3
-             _ => corrupt "PrimFn"
-    where
-      fromBuf1 : Core (PrimFn 1)
-      fromBuf1
-          = case !getTag of
-                 5 => do ty <- fromBuf; pure (Neg ty)
-                 11 => pure StrLength
-                 12 => pure StrHead
-                 13 => pure StrTail
-                 17 => pure StrReverse
-                 19 => pure DoubleExp
-                 20 => pure DoubleLog
-                 22 => pure DoubleSin
-                 23 => pure DoubleCos
-                 24 => pure DoubleTan
-                 25 => pure DoubleASin
-                 26 => pure DoubleACos
-                 27 => pure DoubleATan
-                 32 => pure DoubleSqrt
-                 33 => pure DoubleFloor
-                 34 => pure DoubleCeiling
-
-                 99 => do x <- fromBuf; y <- fromBuf; pure (Cast x y)
-                 _ => corrupt "PrimFn 1"
-
-      fromBuf2 : Core (PrimFn 2)
-      fromBuf2
-          = case !getTag of
-                 0 => do ty <- fromBuf; pure (Add ty)
-                 1 => do ty <- fromBuf; pure (Sub ty)
-                 2 => do ty <- fromBuf; pure (Mul ty)
-                 3 => do ty <- fromBuf; pure (Div ty)
-                 4 => do ty <- fromBuf; pure (Mod ty)
-                 6 => do ty <- fromBuf; pure (LT ty)
-                 7 => do ty <- fromBuf; pure (LTE ty)
-                 8 => do ty <- fromBuf; pure (EQ ty)
-                 9 => do ty <- fromBuf; pure (GTE ty)
-                 10 => do ty <- fromBuf; pure (GT ty)
-                 14 => pure StrIndex
-                 15 => pure StrCons
-                 16 => pure StrAppend
-                 21 => pure DoublePow
-                 35 => do ty <- fromBuf; pure (ShiftL ty)
-                 36 => do ty <- fromBuf; pure (ShiftR ty)
-                 37 => do ty <- fromBuf; pure (BAnd ty)
-                 38 => do ty <- fromBuf; pure (BOr ty)
-                 39 => do ty <- fromBuf; pure (BXOr ty)
-                 101 => pure Crash
-                 _ => corrupt "PrimFn 2"
-
-      fromBuf3 : Core (PrimFn 3)
-      fromBuf3
-          = case !getTag of
-                 18 => pure StrSubstr
-                 100 => pure BelieveMe
-                 _ => corrupt "PrimFn 3"
-
 export
 TTC ConInfo where
   toBuf ZERO = tag 0
@@ -1486,7 +1379,8 @@ frozenDefinition gam _ (Guess tm envb cs)
 frozenDefinition gam _ None = pure (pure (tag 0))
 frozenDefinition gam _ (ExternDef a) = pure (pure (do tag 2; toBuf a))
 frozenDefinition gam _ (ForeignDef a cs) = pure (pure (do tag 3; toBuf a; toBuf cs))
-frozenDefinition gam _ (Builtin {arity} a) = pure (pure (do tag 12; toBuf arity; toBuf a))
+-- The checker defines every primitive itself (`addPrimitives`), so no file holds one.
+frozenDefinition gam n (Builtin _) = throw (InternalError ("Can't write primitive " ++ show n))
 frozenDefinition gam _ (DCon t arity nt) = pure (pure (do tag 4; toBuf t; toBuf arity; toBuf nt))
 -- A type's constructors are kept by their full names, which is how a
 -- reader holds them: only the types it is mutual with are resolved.
@@ -1529,9 +1423,6 @@ readDefinition r a
            9 => pure ImpBind
            10 => pure Context.Delayed
            11 => UniverseLevel <$> fromBuf
-           12 => do arity <- fromBuf
-                    op <- fromBuf {a = PrimFn arity}
-                    pure (Builtin op)
            _ => corrupt "Def"
 
 -- A definition's type, its definition's terms, and its totality's, frozen

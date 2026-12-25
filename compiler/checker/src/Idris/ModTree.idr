@@ -4,17 +4,9 @@
 ||| workflow to the single `Idris.Snapshot.checkSnapshot` pipeline.
 module Idris.ModTree
 
-import Core.Binary
-import Core.Directory
-
-import Idris.ProcessIdr
 import Idris.REPL.Opts
 import public Idris.Snapshot
 import Idris.Syntax
-
-import Data.List
-import Data.Maybe
-import Typecomb.Core.Cursor
 
 %default covering
 
