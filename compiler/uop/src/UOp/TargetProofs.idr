@@ -1645,27 +1645,21 @@ finAddLeftId {m} x = Builtin.snd (tileSplitInverse m 0 x)
 0 finAddRightId : {m : _} -> (x : Fin (S m)) -> finAdd x FZ = x
 finAddRightId x = trans (finAddComm x FZ) (finAddLeftId x)
 
+0 addLane : (m, a, b : Nat) ->
+  (divModTile m (finToNat (divModTile m a).laneIdx + b)).laneIdx = (divModTile m (a + b)).laneIdx
+addLane m a b with (divModTile m a)
+  _ | MkTileSplit q l exact =
+    trans (sym (laneIdxAddMod m q (finToNat l + b)))
+          (cong (\k => (divModTile m k).laneIdx)
+                (trans (plusAssociative (q * S m) (finToNat l) b) (cong (+ b) exact)))
+
 0 finAddAssoc : {m : _} -> (x, y, z : Fin (S m)) -> finAdd (finAdd x y) z = finAdd x (finAdd y z)
 finAddAssoc {m} x y z =
-  let sxy = divModTile m (finToNat x + finToNat y)
-      syz = divModTile m (finToNat y + finToNat z)
-      eqSumL : ((finToNat x + finToNat y) + finToNat z = sxy.blockIdx * S m + (finToNat sxy.laneIdx + finToNat z))
-      eqSumL = trans (cong (+ finToNat z) (sym sxy.exact))
-                     (sym (plusAssociative (sxy.blockIdx * S m) (finToNat sxy.laneIdx) (finToNat z)))
-      eqL : (finAdd (finAdd x y) z = (divModTile m ((finToNat x + finToNat y) + finToNat z)).laneIdx)
-      eqL = trans (sym (laneIdxAddMod m sxy.blockIdx (finToNat sxy.laneIdx + finToNat z)))
-                  (cong (\k => (divModTile m k).laneIdx) (sym eqSumL))
-      eqSumR : (finToNat x + (finToNat y + finToNat z) = syz.blockIdx * S m + (finToNat syz.laneIdx + finToNat x))
-      eqSumR = trans (cong (finToNat x +) (sym syz.exact))
-                     (trans (plusCommNat (finToNat x) (syz.blockIdx * S m + finToNat syz.laneIdx))
-                            (sym (plusAssociative (syz.blockIdx * S m) (finToNat syz.laneIdx) (finToNat x))))
-      eqR : (finAdd x (finAdd y z) = (divModTile m (finToNat x + (finToNat y + finToNat z))).laneIdx)
-      eqR = trans (cong (\k => (divModTile m k).laneIdx) (plusCommNat (finToNat x) (finToNat syz.laneIdx)))
-                  (trans (sym (laneIdxAddMod m syz.blockIdx (finToNat syz.laneIdx + finToNat x)))
-                         (cong (\k => (divModTile m k).laneIdx) (sym eqSumR)))
-  in trans eqL (trans (cong (\k => (divModTile m k).laneIdx)
-                        (sym (plusAssociative (finToNat x) (finToNat y) (finToNat z))))
-                      (sym eqR))
+  trans (addLane m (finToNat x + finToNat y) (finToNat z))
+    (trans (cong (\k => (divModTile m k).laneIdx)
+                 (trans (sym (plusAssociative (finToNat x) (finToNat y) (finToNat z)))
+                        (plusCommNat (finToNat x) (finToNat y + finToNat z))))
+      (trans (sym (addLane m (finToNat y + finToNat z) (finToNat x))) (finAddComm (finAdd y z) x)))
 
 public export
 finAddCommMonoid : (m : Nat) -> CommReduceMonoid (Fin (S m))
