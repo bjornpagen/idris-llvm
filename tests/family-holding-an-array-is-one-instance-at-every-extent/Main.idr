@@ -5,8 +5,8 @@ module Main
 -- reads no extent and a value of it is laid out alike at every index.
 -- `psay` takes one apart at the indices 0 and 6, each known where it is
 -- called, and is one function: a key holds only the indices a layout
--- reads, and the frontend reads the family's layout as the dialect does
--- (mlir.expect: one-clone). The records are built from the input.
+-- reads, and the frontend reads the family's layout as the
+-- lowering does. The records are built from the input.
 
 import Prelude
 import Array

@@ -1,7 +1,7 @@
 module Main
 
--- Every run-time export of Prelude.IO the compiler admits, each used
--- (covers): console input and output, in IO and in a monad of the
+-- Every run-time export of Prelude.IO the compiler admits, each
+-- used: console input and output, in IO and in a monad of the
 -- program's own through its HasIO, running a primitive action, and
 -- reading a string the runtime holds (prim__getString, which base's getEnv
 -- reads a variable's value with), each result printed so that what it

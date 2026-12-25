@@ -41,9 +41,9 @@ LICENSE LICENSES/*.txt compiler/checker/LICENSE -- the licence texts themselves
 NOTICE -- the attribution notices, which quote the parties' own
 *.json *.tsv *.svg -- a kind with no comment syntax
 *.patch *.diff -- a patch or a diff, every line of which is applied
-*/expected */expected-* */expected.* *.check *.expect *.expected -- what a test compares its output with
+*/expected */expected-* */expected.* *.check *.expected -- what a test compares its output with
 */stdin */input */input-from *.in *.out -- what a test or a benchmark reads, byte for byte
-*/packages */covers */heap-free */libm-lines */targets */suite */about */compilers -- a mark or a datum of a fixture or a benchmark, which its harness reads
+*/packages */heap-free */libm-lines */targets */about */compilers -- a mark or a datum of a fixture or a benchmark, which its harness reads
 */allowlist */allowed */uncovered */without-fixture -- a list a spec test reads
 tests/*/*.idr tests/*.mlir tests/*.ll -- a fixture's source, whose line numbers reach its expected output
 upstream/*/*.mlir upstream/*/*.ll upstream/*/*.sh upstream/*/*.idr upstream/*/*.c upstream/*/*.cc -- a reproducer, which its report quotes and its upstream test copies
@@ -58,8 +58,8 @@ kinds() {
   cat << 'EOF'
 *.md *.html -- <!-- -->
 *.idr *.ipkg -- --
-*.c *.cc *.mm *.h *.hpp *.inc *.td -- //
-*.sh */run *.py *.txt *.yml *.yaml *.toml Makefile */Makefile CMakeLists.txt */CMakeLists.txt .gitignore .editorconfig .clang-tidy -- #
+*.c *.cc *.mm *.h -- //
+*.sh */run *.py *.txt *.yaml *.toml .gitignore .editorconfig -- #
 EOF
 }
 

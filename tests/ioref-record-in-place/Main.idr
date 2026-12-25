@@ -4,7 +4,7 @@ module Main
 -- field changed and written back, n times in a loop, n read (0 leaves the
 -- record as it was made, 1 rebuilds it once). The read's
 -- next IO is the write of the same IORef, so the read moves the record out
--- of the cell (mlir.expect: moves-out) and holds its one reference.
+-- of the cell and holds its one reference.
 
 import Prelude
 import Data.IORef

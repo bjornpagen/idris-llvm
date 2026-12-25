@@ -10,7 +10,7 @@ module Main
 -- implementation's bind is of the type the callee takes. Each line is the
 -- option a draw at the input picked.
 --
--- fuzz-two-hosts found it: the frontend's module was refused at the Monad
+-- A fuzzer found it: the frontend's module was refused at the Monad
 -- Gen implementation, a closure cast between two keys' symbols.
 
 import Prelude

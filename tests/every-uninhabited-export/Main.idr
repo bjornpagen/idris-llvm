@@ -1,6 +1,6 @@
 module Main
 
--- Every run-time export of Prelude.Uninhabited, each used (covers):
+-- Every run-time export of Prelude.Uninhabited, each used:
 -- uninhabited at each implementation the module provides (Void,
 -- True = False and False = True), absurd and void, in the branches of
 -- programs that no value takes, beside the branches that run; the

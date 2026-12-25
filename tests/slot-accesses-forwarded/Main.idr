@@ -8,7 +8,7 @@ module Main
 -- write right after it, whose later uses take what the write gives back;
 -- and a string read, appended to and written back, rebuilt in its place.
 -- Where memory becomes explicit each access is related once to the one
--- before it (mlir.expect: slots-forwarded and moves-out, before references
+-- before it (forwarded or moved out, before references
 -- are counted). What the program prints is what each access means; every
 -- value is computed from the input, so no fold answers a read.
 

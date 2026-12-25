@@ -4,7 +4,7 @@ module Main
 -- (*>), which builds the whole action before any of it runs: the fold of
 -- the rest is held two closures deep in the action of each element, and
 -- is written top down through the destination of the one that holds it,
--- so building it runs in constant stack (mlir.expect). Running what it
+-- so building it runs in constant stack. Running what it
 -- built is a chain of tail calls.
 
 import Prelude

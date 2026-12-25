@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
 /.toolchain
-/build/
 build/
 build-emit/
-/CMakeUserPresets.json
 __pycache__/
 *.pyc
 .DS_Store

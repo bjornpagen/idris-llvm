@@ -7,7 +7,7 @@ module Main
 -- with a count of binders it carries and never gives back; and a tree and
 -- a forest weakened by mutual recursion, main calling both, so that
 -- neither is a continuation of the other. Each call of one becomes the
--- argument it gives back: mlir.expect states that none is called after the
+-- argument it gives back, so none is called after the
 -- simplify loop. The terms are built from the input.
 
 import Prelude

@@ -1,7 +1,7 @@
 module Main
 
 -- Every run-time export of PrimIO the compiler admits and user code may
--- write, each used (covers): IO's and PrimIO's pure and bind, the
+-- write, each used: IO's and PrimIO's pure and bind, the
 -- conversions between them and a primitive action's result, and the
 -- pointers, which are the runtime's handles: the null one, and standard
 -- input's, which is not null. Each result is printed so that what it

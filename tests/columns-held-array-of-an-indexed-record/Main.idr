@@ -9,8 +9,8 @@ module Main
 -- Cells of 3. Whether a data type holds an array of a record is read off
 -- its declaration, which names the record's member at every application,
 -- so Cells are held whole wherever a Board holds them, and corner, which
--- takes a Board apart and reads two of its Cells, builds nothing
--- (mlir.expect). corner steps down a count read at run time, adding one
+-- takes a Board apart and reads two of its Cells, builds
+-- nothing. corner steps down a count read at run time, adding one
 -- per step, so it stays a function of its own.
 
 import Prelude

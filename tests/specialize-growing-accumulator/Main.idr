@@ -4,8 +4,8 @@ module Main
 -- is a constant, and grows by 3 at every call: specializing on it would
 -- clone `count` forever, once per value, since the counter never becomes
 -- known. `count` never branches on it, so it is generalized:
--- one clone, whose own call passes it as a runtime value (mlir.expect:
--- specialized-once); the program compiles, and the result is what the
+-- one clone, whose own call passes it as a runtime value;
+-- the program compiles, and the result is what the
 -- source says.
 
 import Prelude

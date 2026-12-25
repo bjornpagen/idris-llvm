@@ -1,6 +1,6 @@
 module Main
 
--- Every run-time export of Prelude.Basics, each used (covers): its
+-- Every run-time export of Prelude.Basics, each used: its
 -- combinators, Bool's operators, and the constructors of List and
 -- SnocList, each line printed so that what it computes is checked: the
 -- Bool operators at every pair of operands, and none computing an operand

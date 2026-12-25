@@ -1,6 +1,6 @@
 module Main
 
--- Every run-time export of Prelude.Num, each used (covers): Num's, Neg's,
+-- Every run-time export of Prelude.Num, each used: Num's, Neg's,
 -- Abs's and Integral's methods and subtract at each integer type the
 -- module implements them for (Integer, Int, Int8 to Int64, Bits8 to
 -- Bits64), Fractional's at Double with Num, Neg and Abs, and

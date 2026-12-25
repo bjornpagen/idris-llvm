@@ -1,6 +1,6 @@
 module Main
 
--- Every run-time export of Prelude.Interpolation, each used (covers):
+-- Every run-time export of Prelude.Interpolation, each used:
 -- interpolate at both implementations the module provides, String (the
 -- identity) and Void (used where a Void cannot arrive), called by name and
 -- through the interpolated strings it desugars, "a \{x} b" being

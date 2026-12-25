@@ -6,7 +6,7 @@ module Main
 -- caller. The write's coordinate is checked against the array's own extent
 -- where the premise is first marked; marking the caller again, once the
 -- function's code is written into it, keeps that check, so the run tests
--- the bound once (mlir.expect). Two characters or more hold the write,
+-- the bound once. Two characters or more hold the write,
 -- whose element prints; fewer end in the premise's crash.
 
 import Prelude

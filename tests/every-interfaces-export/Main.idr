@@ -1,6 +1,6 @@
 module Main
 
--- Every run-time export of Prelude.Interfaces, each used (covers):
+-- Every run-time export of Prelude.Interfaces, each used:
 -- Semigroup and Monoid with their named implementations, Functor,
 -- Applicative, Alternative and Monad with their operators, Foldable with
 -- every method and the folds derived from it, Traversable, Bifunctor,

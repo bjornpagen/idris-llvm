@@ -1,6 +1,6 @@
 module Main
 
--- Every run-time export of Prelude.Cast, each used (covers): cast, at
+-- Every run-time export of Prelude.Cast, each used: cast, at
 -- every implementation the module provides. One line per target type,
 -- cast from each source type that has an implementation to it, in the
 -- order String, Integer, Int, Char, Double, Nat and the fixed-width

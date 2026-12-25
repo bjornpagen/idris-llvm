@@ -4,7 +4,7 @@ module Main
 -- list into a chain of binds nested to the left, ((pure 0 >>= f 1) >>= f
 -- 2) >>= ..., and running a bind runs the action it binds first, before
 -- its continuation: the continuation waits as a frame on the heap and the
--- run is a tail call, so the chain runs in constant stack (mlir.expect).
+-- run is a tail call, so the chain runs in constant stack.
 
 import Prelude
 

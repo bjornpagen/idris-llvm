@@ -1,6 +1,6 @@
 module Main
 
--- Every run-time export of Prelude.Show, each used (covers): show and
+-- Every run-time export of Prelude.Show, each used: show and
 -- showPrec at every Show implementation the module provides, at each
 -- precedence where it matters (a negative number is bracketed from
 -- PrefixMinus on, a constructor application at App, a pair and a list

@@ -1,7 +1,7 @@
 module Main
 
--- Every run-time export of Builtin that user code may write, each used
--- (covers): the constructors of the pairs, dependent pairs and Unit,
+-- Every run-time export of Builtin that user code may write, each
+-- used: the constructors of the pairs, dependent pairs and Unit,
 -- their projections, laziness, the literal interfaces' methods and
 -- default implementations and transport along an equality, each line
 -- printed so that what it computes is checked. The rest, assert_total,

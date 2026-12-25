@@ -1,6 +1,6 @@
 module Main
 
--- Every run-time export of Prelude.EqOrd, each used (covers): Eq's and
+-- Every run-time export of Prelude.EqOrd, each used: Eq's and
 -- Ord's methods at the prelude's types and at Suit, whose implementations
 -- are built with MkEq and MkOrd; the constructors of Ordering, contra,
 -- comparing, compareInteger and the Reverse implementation. Each line is

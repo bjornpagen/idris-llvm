@@ -3,7 +3,7 @@ module Main
 -- The top module Prelude defines nothing of its own: it re-exports
 -- Builtin, PrimIO and the Prelude.* modules, whose fixtures cover each
 -- export where it is defined, so what it gives a program is the
--- re-exports themselves (covers). This program imports Prelude alone and
+-- re-exports themselves. This program imports Prelude alone and
 -- reaches, unqualified, definitions of the modules it re-exports, each
 -- line printed so that what it computes is checked.
 

@@ -2,7 +2,7 @@ module Main
 
 -- Accesses of an IORef that another access makes redundant: a read right
 -- after a write of the same IORef is the value written, and a write right
--- after another overwrites what nothing read (mlir.expect: neither is left
+-- after another overwrites what nothing read (neither is left
 -- before references are counted). Beside them, the same IORef under two
 -- names, and a call between that writes or reads it, where neither access
 -- is redundant: what the program prints is what each access means. Every

@@ -1,7 +1,7 @@
 module Main
 
 -- Prelude.Ops declares fixities only, so what it gives a program is how
--- each operator groups (covers): every operator it declares is used
+-- each operator groups: every operator it declares is used
 -- unbracketed beside one of a different precedence and beside itself,
 -- at values where any other grouping computes something else, and
 -- <=>, which the prelude declares but does not define, at a definition

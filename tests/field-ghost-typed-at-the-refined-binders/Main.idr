@@ -7,7 +7,7 @@ module Main
 -- field's type at the ghosts the match binds. Each answer prints which way
 -- the decision went.
 --
--- fuzz-two-hosts found it: the frontend's module was refused where it was
+-- A fuzzer found it: the frontend's module was refused where it was
 -- read, the read's type the frontend's view of the field.
 
 import Prelude

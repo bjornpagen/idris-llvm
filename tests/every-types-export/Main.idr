@@ -1,6 +1,6 @@
 module Main
 
--- Every run-time export of Prelude.Types, each used (covers): Nat and its
+-- Every run-time export of Prelude.Types, each used: Nat and its
 -- arithmetic, Maybe, Either, the equivalences and the decisions built
 -- from them, the List and SnocList functions with their tail-recursive
 -- twins and the helpers those are built from, Stream (an infinite value
