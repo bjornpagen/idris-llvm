@@ -487,16 +487,24 @@ mutual
   formation : {auto c : Ref Ctxt Defs} -> List Name -> GlobalDef ->
               List (Term vs) -> Nat -> Core Formation
   formation seen def known extra = do
-    PMDef _ params source <- pure def.definition | _ => pure Executes
+    let n = length known + extra
+    PMDef _ params source <- pure def.definition
+      | Builtin {arity} op => pure $ case compare n arity of
+          LT => PartialFn
+          EQ => if extra == 0 && primIsPureTotal op && all literal known then ReadyData else Executes
+          GT => Executes
+      | _ => pure Executes
     let name = def.fullname
-        n = length known + extra
         rest = minus n (length params)
     if n < length params then pure PartialFn
       else if opaqueProducer seen name then pure Executes
         else walkTree source (\leaf, tree => case tree of
           STerm _ rhs => do
             rhsTm <- leafTerm leaf rhs
-            formedTerm (name :: seen) rest (substPure 0 (map pureDataConClosed known) rhsTm)
+            -- What the body is applied to goes with it where it is closed.
+            let past = fromMaybe [] (traverse pureDataConClosed (drop (length params) known))
+            formedTerm (name :: seen) (minus rest (length past)) $
+              foldl (App EmptyFC) (substPure 0 (map pureDataConClosed known) rhsTm) (map Core.Name.Scoped.embed past)
           Case i _ _ [ConCase cn _ fields (STerm _ rhs)] => do
             True <- pure (runtimeField i def.type) | False => pure Executes
             body <- leafTerm leaf rhs
@@ -521,6 +529,11 @@ mutual
             formedTerm path rest (substPure (length slots) (map pureDataConClosed known) body)
           _ => pure Executes)
     where
+      -- A total primitive of literals is a literal, as `7` is at `Bits8`.
+      literal : Term vs -> Bool
+      literal (PrimVal {}) = True
+      literal _ = False
+
       localArg : Term xs -> Bool
       localArg (Local {}) = True
       localArg _ = False

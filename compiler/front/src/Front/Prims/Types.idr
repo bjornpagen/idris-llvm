@@ -163,3 +163,54 @@ isBasicsConst      = isNS2 "Prelude" "Basics" "const"
 isSnocListTyCon    = isNS2 "Prelude" "Basics" "SnocList"
 isArrayCoreTyCon n = case splitLeaf n of Just ([b, a], l) => a.text == "Array" && b.text == "Core" && (l.text == "Array" || l.text == "LArray"); _ => False
 isLNatTyCon        = isNS2 "Linear" "Nat" "LNat"
+
+isSafeCastPrim : PrimType -> PrimType -> Bool
+isSafeCastPrim WorldType  _          = False
+isSafeCastPrim _          WorldType  = False
+isSafeCastPrim StringType t          = t == StringType
+isSafeCastPrim DoubleType t          = t == DoubleType || t == StringType
+isSafeCastPrim _          _          = True
+
+||| Exhaustive purity and totality classification over every `PrimFn`.
+||| Zero wildcard-true fallbacks: every crashing or partial primitive is `False`.
+public export
+primIsPureTotal : PrimFn ar -> Bool
+primIsPureTotal (Add _)       = True
+primIsPureTotal (Sub _)       = True
+primIsPureTotal (Mul _)       = True
+primIsPureTotal (Div _)       = False
+primIsPureTotal (Mod _)       = False
+primIsPureTotal (Neg _)       = True
+primIsPureTotal (ShiftL _)    = True
+primIsPureTotal (ShiftR _)    = True
+primIsPureTotal (BAnd _)      = True
+primIsPureTotal (BOr _)       = True
+primIsPureTotal (BXOr _)      = True
+primIsPureTotal (LT _)        = True
+primIsPureTotal (LTE _)       = True
+primIsPureTotal (EQ _)        = True
+primIsPureTotal (GTE _)       = True
+primIsPureTotal (GT _)        = True
+primIsPureTotal StrLength     = True
+primIsPureTotal StrHead       = False
+primIsPureTotal StrTail       = False
+primIsPureTotal StrIndex      = False
+primIsPureTotal StrCons       = True
+primIsPureTotal StrAppend     = True
+primIsPureTotal StrReverse    = True
+primIsPureTotal StrSubstr     = True
+primIsPureTotal DoubleExp     = True
+primIsPureTotal DoubleLog     = True
+primIsPureTotal DoublePow     = True
+primIsPureTotal DoubleSin     = True
+primIsPureTotal DoubleCos     = True
+primIsPureTotal DoubleTan     = True
+primIsPureTotal DoubleASin    = True
+primIsPureTotal DoubleACos    = True
+primIsPureTotal DoubleATan    = True
+primIsPureTotal DoubleSqrt    = True
+primIsPureTotal DoubleFloor   = True
+primIsPureTotal DoubleCeiling = True
+primIsPureTotal (Cast a b)    = isSafeCastPrim a b
+primIsPureTotal BelieveMe     = False
+primIsPureTotal Crash         = False

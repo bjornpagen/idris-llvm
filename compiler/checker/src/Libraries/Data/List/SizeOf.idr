@@ -4,7 +4,6 @@ module Libraries.Data.List.SizeOf
 
 import Data.List
 import Data.List.HasLength
-import Libraries.Data.List.HasLength
 
 %default total
 
@@ -39,27 +38,3 @@ mkSizeOf xs = MkSizeOf (length xs) (hasLength xs)
 export
 0 sizeAppend : (p : SizeOf xs) -> (q : SizeOf ys) -> size (p + q) = size p + size q
 sizeAppend (MkSizeOf _ _) (MkSizeOf _ _) = Refl
-
-export
-reverse : SizeOf xs -> SizeOf (reverse xs)
-reverse (MkSizeOf n p) = MkSizeOf n (hasLengthReverse p)
-
-export
-map : SizeOf xs -> SizeOf (map f xs)
-map (MkSizeOf n p) = MkSizeOf n (cast (sym $ lengthMap xs) p)
-
-export
-take : {n : Nat} -> {0 xs : Stream a} -> SizeOf (take n xs)
-take = MkSizeOf n (take n xs)
-
-namespace SizedView
-
-  public export
-  data SizedView : SizeOf as -> Type where
-    Z : SizedView (MkSizeOf Z Z)
-    S : (n : SizeOf as) -> SizedView (suc {a} n)
-
-export
-sizedView : (p : SizeOf as) -> SizedView p
-sizedView (MkSizeOf Z Z)         = Z
-sizedView (MkSizeOf (S n) (S p)) = S (MkSizeOf n p)

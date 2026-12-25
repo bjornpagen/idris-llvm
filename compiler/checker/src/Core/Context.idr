@@ -27,6 +27,7 @@ import Data.Either
 import Data.Fin
 import Data.IOArray
 import Data.List
+import Data.List.HasLength
 import Data.List1
 import Data.SortedMap
 import Data.String
@@ -713,8 +714,7 @@ treeOf body = (.fst) <$> readTreeOf body
 
 -- The size of a scope a variable is bound beyond.
 tailSize : SizeOf (x :: vs) -> SizeOf vs
-tailSize s = case sizedView s of
-                  S s' => s'
+tailSize (MkSizeOf (S n) (S p)) = MkSizeOf n p
 
 -- An environment with `g` applied to each term of each binder, given the
 -- size of the scope the binder is in.

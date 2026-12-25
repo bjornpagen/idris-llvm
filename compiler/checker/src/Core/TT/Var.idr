@@ -10,7 +10,6 @@ import Data.SnocList
 
 import Core.Name.Scoped
 
-import Libraries.Data.SnocList.HasLength
 import Libraries.Data.SnocList.SizeOf
 
 import Data.List.HasLength
