@@ -22,23 +22,25 @@
 |||      inside SCC(f), and a singleton SCC without a self-loop has no non-empty
 |||      closed walks. Dropping inter-SCC edges and loopless singletons leaves
 |||      the set of closed walks — and hence every idempotent in S — identical.
-|||   2. Cyclic idempotent check (`roundTrip`): Every closed walk g in S_{f,f}
-|||      generates a finite cyclic subsemigroup <g> containing a unique
-|||      idempotent g^k (k >= 1, met strictly before the first repeated power).
-|||      Testing g^k immediately witnesses failure when g^k has no decreasing
-|||      diagonal; when g^k decreases, g is still kept and extended normally.
-|||   3. Dominance antichain pruning (`anyWeaker`, `dropCovered`): Under the
+|||   2. Powers of a closed walk (`decreases`): some power of g : f ->* f has
+|||      a decreasing diagonal iff a Smaller arc of g lies on a cycle of
+|||      arguments, so on one through each argument at most once. The first n
+|||      powers therefore tell, where the idempotent among them may be the
+|||      least common multiple of the cycles' lengths away.
+|||   3. Dominance antichain pruning (`search`): Under the
 |||      entrywise information order A <= B (Unknown < Same < Smaller),
-|||      composition is monotone (A1 <= A2 /\ B1 <= B2 => A1;B1 <= A2;B2) and
-|||      cyclic idempotents are monotone (if A^a, B^b are idempotent, then
-|||      A^a = A^(ab) <= B^(ab) = B^b). Thus whenever a walk w : f ->* h is
+|||      composition is monotone (A1 <= A2 /\ B1 <= B2 => A1;B1 <= A2;B2), and
+|||      so are powers. Thus whenever a walk w : f ->* h is
 |||      covered by an already-kept walk e <= w, every completion w;u is covered
 |||      by e;u, which is strictly harder to terminate. By induction on walk
 |||      length, if `search` finishes without returning `Endless`, every closed
-|||      walk pi : f ->* f is covered by some kept g <= M_pi whose cyclic
-|||      idempotent decreases — so M_pi cannot be a non-decreasing idempotent.
-|||      Conversely, `Endless` is returned only on a real composed closed walk p
-|||      satisfying `isIdempotentGraph w p && not (decreasesGraph w p)`.
+|||      walk pi : f ->* f is covered by some kept g <= M_pi a power of which
+|||      decreases — so M_pi cannot be a non-decreasing idempotent. Conversely,
+|||      `Endless` is returned only on a real closed walk, whose idempotent
+|||      power does not decrease. Shorter walks come first, since a walk mostly
+|||      covers longer ones: taken depth first, a function whose n calls each
+|||      decrease another argument and pass it once more took over 2^n walks
+|||      to keep n.
 |||   4. Shared `CallPath`: it shares walk prefixes as a binary tree and
 |||      flattens to `CallSeq` only when reporting failure.
 |||   5. One walk settles all it visits (`unjudged`): it visits whatever
@@ -102,8 +104,8 @@ callSeq p = go p []
     go (Call l g) seq = (l, g) :: seq
     go (Then p1 p2) seq = go p1 (go p2 seq)
 
-||| Verdict for the loops through a function: every idempotent loop decreases
-||| some argument, or `Endless` exhibits an idempotent non-decreasing loop.
+||| Verdict for the loops through a function: going round any of them often
+||| enough decreases some argument, or `Endless` exhibits one where it never does.
 public export
 data Loops = Decreasing | Endless CallPath
 
@@ -199,6 +201,11 @@ BitGraph len = Array.Core.Vector len BitRow
 data Width : Nat -> Type where
   Narrow : (n : Nat) -> Width n
   Wide   : (n, w : Nat) -> Width (n * w)
+
+total
+arity : Width len -> Nat
+arity (Narrow n) = n
+arity (Wide n _) = n
 
 total
 wordsFor : Nat -> Nat
@@ -333,23 +340,6 @@ composeGraph (Narrow n) ab bc =
           i = finAt done left fits
       in fill (S done) left next (LArray.write1 arr i (composeRowStart ab (index1 bc i)))
 composeGraph (Wide n w) ab bc = composeWideGraph n w ab bc
-
-||| Exact SCT idempotence test `g ; g == g`, checking row-by-row with zero
-||| allocation for `n <= 64`.
-total
-isIdempotentGraph : {len : Nat} -> Width len -> BitGraph len -> Bool
-isIdempotentGraph (Narrow n) g = go 0 n Refl
-  where
-    go : (done, left : Nat) -> (0 _ : done + left = n) -> Bool
-    go _ Z _ = True
-    go done (S left) fits =
-      let 0 next = trans (plusSuccRightSucc done left) fits
-          i = finAt done left fits
-          row = index1 g i
-          sq = composeRowStart g row
-      in sq.le == row.le && sq.lt == row.lt && go (S done) left next
-isIdempotentGraph (Wide n w) g =
-  let sq = composeWideGraph n w g g in weakerBitGraph (n * w) sq g && weakerBitGraph (n * w) g sq
 
 total
 graphOfChange : {len : Nat} -> Width len -> Change -> BitGraph len
@@ -682,7 +672,7 @@ insertRows done (S left) fits g (RStep t) with (index1 g (finAt done left fits))
 SeenKey m cap len = (BWord m, RowKey cap len)
 
 ------------------------------------------------------------------------
--- 4. Component search (cyclic idempotents + dominance antichain)
+-- 4. Component search (powers of closed walks + dominance antichain)
 ------------------------------------------------------------------------
 
 ||| A composed walk from `from` to `to` inside an SCC: its bit-parallel matrix
@@ -692,70 +682,15 @@ data Walk : (len : Nat) -> (from, to : Fin m) -> Type where
   MkWalk : (graph : BitGraph len) -> (path : CallPath) -> Walk len from to
 
 total
-pathOf : Walk len from to -> CallPath
-pathOf (MkWalk _ p) = p
-
-total
-graphOf : Walk len from to -> BitGraph len
-graphOf (MkWalk g _) = g
-
-total
 andThen : {len : Nat} -> Width len -> Walk len a b -> Walk len b c -> Walk len a c
 andThen w (MkWalk ab p) (MkWalk bc q) = MkWalk (composeGraph w ab bc) (Then p q)
 
-||| Walk powers `g, g^2, ...` until one decreases an argument, as every power
-||| of it then does, or is the unique idempotent `g^k` of `<g>`
-||| (which appears strictly before the first repeated power, so `Has` is
-||| unreachable and exists solely to supply the finite-universe termination
-||| proof).
+||| Does `p`, a power of the closed walk `g`, or one of the `left - 1` powers
+||| after it decrease an argument?
 total
-powers : {len : Nat} -> (cap : Nat) -> (w : Width len) -> (g : Walk len f f) ->
-         (0 seen : List (RowKey cap len)) -> (0 nd : NoDup seen) ->
-         (trie : RowTrie cap len len) -> (0 cov : Covered (InRows {cap} {len} {r = len}) seen trie) ->
-         (0 room : Nat) ->
-         (0 fits : length seen + room = length (values {a = RowKey cap len})) ->
-         (0 acc : Accessible LT room) ->
-         (p : Walk len f f) -> Loops
-powers cap w g seen nd trie cov room fits (Access rec) p =
-  if decreasesGraph w (graphOf p) then Decreasing
-    else if isIdempotentGraph w (graphOf p) then Endless (pathOf p)
-    else
-      case insertRows 0 len Refl (graphOf p) trie of
-        Has _ => Decreasing
-        New absent trie' added kept =>
-          let 0 notIn : Not (Elem (rowsFrom {cap} 0 len Refl (graphOf p)) seen) = \e => absent (cov _ e)
-              0 next = roomAfter nd notIn room fits
-          in powers cap w g (rowsFrom {cap} 0 len Refl (graphOf p) :: seen) (notIn :: nd)
-                    trie' (coveredStep {mem = InRows {cap} {len} {r = len}} (rowsFrom {cap} 0 len Refl (graphOf p)) added kept cov)
-                    (fst next) (snd (snd next))
-                    (rec (fst next) (rewrite fst (snd next) in reflexive))
-                    (andThen w p g)
-
-||| Exact SCT verdict for the cyclic subsemigroup `<g>` generated by a closed
-||| walk `g : Walk len f f`.
-total
-roundTrip : {len : Nat} -> (cap : Nat) -> Width len -> Walk len f f -> Loops
-roundTrip cap w g = powers cap w g [] [] REmpty (\_, e => absurd e) _ Refl (wellFounded _) g
-
-total
-closes : {m, len : Nat} -> (cap : Nat) -> Width len -> (f, h : Fin m) -> Walk len f h -> Loops
-closes cap w f h x =
-  if finToNat h == finToNat f
-    then case decEq h f of
-           Yes back => roundTrip cap w (replace {p = Walk len f} back x)
-           No _     => Decreasing
-    else Decreasing
-
-total
-anyWeaker : (len : Nat) -> BitGraph len -> List (BitGraph len, CallPath) -> Bool
-anyWeaker _ _ [] = False
-anyWeaker len g ((eg, _) :: es) = weakerBitGraph len eg g || anyWeaker len g es
-
-total
-dropCovered : (len : Nat) -> BitGraph len -> List (BitGraph len, CallPath) -> List (BitGraph len, CallPath)
-dropCovered _ _ [] = []
-dropCovered len g (e :: es) =
-  if weakerBitGraph len g (fst e) then dropCovered len g es else e :: dropCovered len g es
+decreases : {len : Nat} -> Width len -> (g : BitGraph len) -> (left : Nat) -> (p : BitGraph len) -> Bool
+decreases _ _ Z _ = False
+decreases w g (S left) p = decreasesGraph w p || decreases w g left (composeGraph w p g)
 
 total
 prependCalls : {m, len : Nat} -> {f, h : Fin m} -> Width len -> Walk len f h ->
@@ -772,42 +707,47 @@ initialTodo : {m, len : Nat} -> {f : Fin m} ->
 initialTodo [] = []
 initialTodo ((k, cg, cp) :: cs) = (k ** MkWalk cg cp) :: initialTodo cs
 
-||| Explore all walks from `f` inside its SCC, keeping at each reachable `h`
-||| the dominance antichain of weakest walks (`kept[h]`). See module header for
-||| the proof that dominance pruning preserves the exact Lee-Jones-Ben-Amram
-||| verdict. Only uncovered walks enter `trie` to witness well-founded descent.
+||| Explore all walks from `f` inside its SCC, shorter ones first, keeping at
+||| each reachable `h` the dominance antichain of weakest walks (`kept[h]`). See
+||| module header for the proof that dominance pruning preserves the exact
+||| Lee-Jones-Ben-Amram verdict. Only uncovered walks enter `trie` to witness
+||| well-founded descent, and `fresh`, to be extended once `todo` is done.
 total
 search : {m, len : Nat} -> (cap : Nat) -> (w : Width len) -> (f : Fin m) ->
          (out : Array.Core.Vector m (List (Fin m, BitGraph len, CallPath))) ->
          (0 seen : List (SeenKey m cap len)) -> (0 nd : NoDup seen) ->
          (trie : WordTrie m (RowTrie cap len len)) ->
          (0 cov : Covered (InW (InRows {cap} {len} {r = len})) seen trie) ->
-         (1 kept : LArray [<m] (List (BitGraph len, CallPath))) ->
+         (1 kept : LArray [<m] (List (BitGraph len))) ->
          (0 room : Nat) ->
          (0 fits : length seen + room = length (values {a = SeenKey m cap len})) ->
-         (0 acc : Accessible LT room) ->
+         (fresh : List (h : Fin m ** Walk len f h)) ->
+         {0 start : Nat} -> (0 since : length fresh + room = start) -> (0 acc : Accessible LT start) ->
          (todo : List (h : Fin m ** Walk len f h)) -> !* Loops
-search _ _ _ _ _ _ _ _ kept _ _ _ [] = dropLArray kept Decreasing
-search cap w f out seen nd trie cov kept room fits (Access rec) ((h ** walk@(MkWalk g p)) :: todo) =
+search _ _ _ _ _ _ _ _ kept _ _ [] _ _ [] = dropLArray kept Decreasing
+search cap w f out seen nd trie cov kept room fits fresh@(_ :: more) since (Access rec) [] =
+  search cap w f out seen nd trie cov kept room fits [] Refl
+         (rec room (rewrite sym since in LTESucc (rewrite plusCommutative (length more) room in lteAddRight room)))
+         (foldl (\todo, (h ** walk) => prependCalls w walk (index1 out h) todo) [] fresh)
+search cap w f out seen nd trie cov kept room fits fresh since (Access rec) ((h ** walk@(MkWalk g p)) :: todo) =
   let es # kept1 = LArray.read1 kept h in
-  if anyWeaker len g es
-    then search cap w f out seen nd trie cov kept1 room fits (Access rec) todo
-    else case closes cap w f h walk of
-           Endless loop => dropLArray kept1 (Endless loop)
-           Decreasing =>
-             let hBits : Bits64 = cast (finToNat h) in
-             case insertWord m hBits (RLazy 0 Refl g) Refl (insertRows 0 len Refl g) trie of
-               Has _ => search cap w f out seen nd trie cov kept1 room fits (Access rec) todo
-               New absent trie' added keepOld =>
-                 let 0 notIn : Not (Elem (toBWord m hBits, rowsFrom {cap} 0 len Refl g) seen) = \e => absent (cov _ e)
-                     0 next = roomAfter nd notIn room fits
-                     kept2 = LArray.write1 kept1 h ((g, p) :: dropCovered len g es)
-                     nextTodo = prependCalls w walk (index1 out h) todo
-                 in search cap w f out ((toBWord m hBits, rowsFrom {cap} 0 len Refl g) :: seen) (notIn :: nd)
-                           trie' (coveredStep {mem = InW (InRows {cap} {len} {r = len})} (toBWord m hBits, rowsFrom {cap} 0 len Refl g) added keepOld cov)
-                           kept2 (fst next) (snd (snd next))
-                           (rec (fst next) (rewrite fst (snd next) in reflexive))
-                           nextTodo
+  if any (\e => weakerBitGraph len e g) es
+    then search cap w f out seen nd trie cov kept1 room fits fresh since (Access rec) todo
+    else if finToNat h == finToNat f && not (decreases w g (arity w) g)
+      then dropLArray kept1 (Endless p)
+      else
+        let hBits : Bits64 = cast (finToNat h) in
+        case insertWord m hBits (RLazy 0 Refl g) Refl (insertRows 0 len Refl g) trie of
+          Has _ => search cap w f out seen nd trie cov kept1 room fits fresh since (Access rec) todo
+          New absent trie' added keepOld =>
+            let 0 notIn : Not (Elem (toBWord m hBits, rowsFrom {cap} 0 len Refl g) seen) = \e => absent (cov _ e)
+                0 next = roomAfter nd notIn room fits
+                kept2 = LArray.write1 kept1 h (g :: filter (\e => not (weakerBitGraph len g e)) es)
+            in search cap w f out ((toBWord m hBits, rowsFrom {cap} 0 len Refl g) :: seen) (notIn :: nd)
+                      trie' (coveredStep {mem = InW (InRows {cap} {len} {r = len})} (toBWord m hBits, rowsFrom {cap} 0 len Refl g) added keepOld cov)
+                      kept2 (fst next) (snd (snd next)) ((h ** walk) :: fresh)
+                      (trans (plusSuccRightSucc _ _) (replace {p = \r => length fresh + r = start} (fst (snd next)) since))
+                      (Access rec) todo
 
 total
 argCountResolved : List (Fin m, Fin m, Change, FC) -> Nat
@@ -844,7 +784,7 @@ searchAll cap w out done (S left) fits (nm :: nms) =
       res = case startCalls of
               [] => Decreasing
               _  => unrestricted (LArray.withArray [<m] [] (\kept =>
-                      search cap w f out [] [] WEmpty (\_, e => absurd e) kept _ Refl (wellFounded _)
+                      search cap w f out [] [] WEmpty (\_, e => absurd e) kept _ Refl [] Refl (wellFounded _)
                              (initialTodo startCalls)))
   in (nm, res) :: searchAll cap w out (S done) left next nms
 
