@@ -10,7 +10,7 @@
 # a target whose LLVM never had the bug it holds all the same.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 input=$root/upstream/30-aarch64-sibcall-callee-pop/stack-args-sibcall.ll
-if ! bounded "$llvm_bin/clang" -Wno-override-module -O3 "$input" -o "$work/prog" > "$work/err" 2>&1; then
+if ! bounded "$llvm_bin/clang" --target="$triple" -Wno-override-module -O3 "$input" -o "$work/prog" > "$work/err" 2>&1; then
   say "the program did not compile, which is not this bug"
   show "$work/err"
 else

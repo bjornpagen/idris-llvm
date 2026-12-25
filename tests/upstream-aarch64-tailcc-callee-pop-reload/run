@@ -8,13 +8,10 @@
 # and crashes with SIGSEGV.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 input=$root/upstream/174-aarch64-tailcc-callee-pop-reload/tailcc-callee-pop-reload.ll
-llc=$root/.toolchain/llvm/bin/llc
-clang=$root/.toolchain/llvm/bin/clang
-triple=$(basename "$root"/.toolchain/llvm/bin/*.cfg .cfg)
-if ! bounded "$llc" -mtriple="$triple" -O3 "$input" -filetype=obj -o "$work/prog.o" > "$work/err" 2>&1; then
+if ! bounded "$llvm_bin/llc" -mtriple="$triple" -O3 "$input" -filetype=obj -o "$work/prog.o" > "$work/err" 2>&1; then
   say "llc failed, which is not this bug"
   cat "$work/err"
-elif ! bounded "$clang" --target="$triple" "$work/prog.o" -o "$work/prog" > "$work/err" 2>&1; then
+elif ! bounded "$llvm_bin/clang" --target="$triple" "$work/prog.o" -o "$work/prog" > "$work/err" 2>&1; then
   say "link failed, which is not this bug"
   cat "$work/err"
 else

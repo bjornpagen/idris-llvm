@@ -3,13 +3,12 @@
 # Copyright (c) 2026 Bjorn Pagen
 set -e
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-. "$root/tools/toolchain.sh"
 cat > "$work/identity.cc" <<'EOF'
 #define SNMALLOC_DEBUG_THREAD_ID() 8128
 #include <snmalloc/ds_core/tid.h>
 int main() { return snmalloc::debug_get_tid() != 8128; }
 EOF
-bounded "$llvm_bin/clang" --target="$(stamp_field "$llvm_prefix" triple)" -std=c++26 \
+bounded "$llvm_bin/clang" --target="$triple" -std=c++26 \
   -DSNMALLOC_USE_SELF_VENDORED_STL -I"$snmalloc_source/src" -UNDEBUG \
   "$work/identity.cc" -o "$work/identity"
 bounded "$work/identity"

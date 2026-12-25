@@ -9,6 +9,8 @@ root=${IDRIS_LLVM_ROOT:-$(CDPATH= cd -- "$here/.." && pwd)}
 export IDRIS_LLVM_ROOT=$root
 
 . "$root/tools/toolchain.sh"
+# clang finds the system's headers and libraries only under this name.
+triple=$(stamp_field "$llvm_prefix" triple)
 
 work=${TMPDIR:-/tmp}/idris-llvm-test-$$
 mkdir -p "$work"
@@ -122,7 +124,7 @@ build_program() {
 runtime_compile() {
   runtime_cc=$1
   shift
-  "$runtime_cc" -O2 -Wall -Wextra -Werror -UNDEBUG -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE \
+  "$runtime_cc" --target="$triple" -O2 -Wall -Wextra -Werror -UNDEBUG -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE \
     ${variant:+-DIDRIS_RT_CHECKED=1} -DIDRIS_RT_THREADS=One \
     -I"$root/tools/prop" -I"$root/runtime" -I"$root/runtime/Tables" \
     -isystem "$sysroot/usr/include" "$@"
