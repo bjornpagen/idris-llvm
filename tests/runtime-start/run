@@ -27,19 +27,3 @@ start() {
 }
 # A million frames, which the process's 256 KiB stack would not hold.
 for mode in million exit-0 exit-255 crash said memory cpu cpu-two; do start "$mode"; done
-# A compiled program writes no more stack than the bound the compiler
-# states. Each function of the chain is called with two constants and
-# keeps many fields across its calls, so LLVM clones it for each constant.
-awk 'function each(f, i, s) { for (i = 0; i < 100; i++) s = s sprintf(f, i, i, i); return s }
-  function call(seed, a) { return j < 12 ? "h" j + 1 " " seed " p (" a ")" : a }
-  BEGIN { print "data P : Type where\n  MkP : " each("Int -> ") "P"
-    for (j = 12; j; j--) print "h" j " : Int -> P -> Int -> Int\nh" j " k p@(MkP" each(" v%d") ") a =\n  let y : Int = " \
-      call(5, "a + 1") "\n      z : Int = " call(7, "y * y + 1") each("\n      z : Int = z * z + v%d * (k * k + %d) * (k + %d)") "\n  in z"
-    print "main : IO ()\nmain = do\n  s <- getLine\n  let n : Int = cast s\n  let p = MkP" each(" (n * %d)")
-    print "  printLn (h1 5 p 1 + h1 7 p 2 + h1 5 p 3 + h1 7 p 4)" }' > "$work/Main.idr"
-step_limit=120
-bounded "$cc" --prefix "$checkout_prefix" --stats --emit=obj -o "$work/main.o" "$work/Main.idr" > "$work/stats" 2>&1 || { cat "$work/stats"; exit 1; }
-bounded "$llvm_bin/clang" -O2 @"$rt/libidris_rt.a.c-flags" "$here/depth.c" "$work/main.o" "$rt/libidris_rt.a" @"$work/link" -o "$work/depth"
-used=$(echo 3 | bounded "$work/depth" 2>&1 > /dev/null)
-bound=$(sed -n 's/.* maxStack=\([0-9]*\)B.*/\1/p' "$work/stats")
-[ "$used" -le "$bound" ] || say "the program wrote $used bytes of stack, its bound is $bound"

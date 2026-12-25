@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# A compiled program writes no more stack than the bound the compiler states.
+# Each long function of the chain is called with two constants: LLVM clones it.
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+body="$(seq -s ' ' -f 'mix k %g a b c d e f $' 60) z" call='s * s'
+printf '%s\n' 'mix : Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int' 'mix k i a b c d e f z = (((z * a + (k * k * k + i) * (k * k + i) * (k + i)) * b + c) * d + e) * f' > "$work/Main.idr"
+for n in $(seq 16 -1 1); do
+  printf '%s\n' "h$n : Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int" "h$n k a b c d e f s = let z : Int = $call in $body"
+  call="h$n 5 a b c d e f (s + 1) + h$n 7 a b c d e f (s * s + 1)"
+done >> "$work/Main.idr"
+printf '%s\n' 'main : IO ()' "main = getLine >>= \\l => let a : Int = cast l; b = a + 1; c = a + 2; d = a + 3; e = a + 4; f = a + 5; s = 1 in printLn ($call)" >> "$work/Main.idr"
+bounded "$idris_llvm" --prefix "$checkout_prefix" --stats --emit=obj -o "$work/main.o" "$work/Main.idr" 2>&1 | tee "$work/stats" >&2
+IDRIS_RT_TEST_ARCHIVE=$IDRIS_LLVM_RUNTIME_DIR/libidris_rt.a build_program "$here/depth.c" "$work/depth" "$work/main.o"
+printf '3\n3\n' | bounded "$work/depth" "$(sed -n 's/.* maxStack=\([0-9]*\)B.*/\1/p' "$work/stats")" > /dev/null
