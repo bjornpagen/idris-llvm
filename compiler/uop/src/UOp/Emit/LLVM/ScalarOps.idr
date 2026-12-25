@@ -229,9 +229,9 @@ emitBigEq ctx va vb = do
   emitBr ctx doneBB
   setInsertPoint ctx doneBB
   (resPhi, resVal) <- createPhi ctx lI1 "bigeq.r"
-  addPhiIncoming ctx resPhi (boolVal True) eqBB
-  addPhiIncoming ctx resPhi (boolVal False) chkBB
-  addPhiIncoming ctx resPhi slowRes slowEndBB
+  addPhiIncoming resPhi (boolVal True) eqBB
+  addPhiIncoming resPhi (boolVal False) chkBB
+  addPhiIncoming resPhi slowRes slowEndBB
   pure resVal
 
 public export emitAlu : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal

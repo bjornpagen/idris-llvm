@@ -82,7 +82,7 @@ bindOrdinal fc _ _ _ = recordError fc.emit.mod "iteration argument/extent mismat
 -- A value-producing loop binds its yield and the only consumer together.
 -- A range cannot request an element and a reduction cannot drop one.
 emitCountedLoop : FnCtx s -> RegionId -> LlvmVal -> List LlvmVal -> String -> AxisKind -> LowerRegionFn s ->
-                  (BlockId -> ST s a) ->
+                  (STBlock s -> ST s a) ->
                   Maybe (LlvmTy, a -> LlvmVal -> LlvmVal -> ST s ()) -> ST s a
 emitCountedLoop fc bodyRgn ext dims tag axis lowerRgn onCond result = do
   let ctx = fc.emit
@@ -95,7 +95,7 @@ emitCountedLoop fc bodyRgn ext dims tag axis lowerRgn onCond result = do
   emitBr ctx condBB
   setInsertPoint ctx condBB
   (ivPhi, iv) <- createPhi ctx lI64 (tag ++ ".iv")
-  addPhiIncoming ctx ivPhi (ci64 0) preBB
+  addPhiIncoming ivPhi (ci64 0) preBB
   accState <- onCond preBB
   cmp <- emitICmp ctx "slt" iv ext
   emitCondBr ctx cmp bodyBB afterBB
@@ -119,7 +119,7 @@ emitCountedLoop fc bodyRgn ext dims tag axis lowerRgn onCond result = do
   whenJustST mYield (\(_, consume) => consume)
   ivNext   <- emitBinOpFlags ctx "add" "nuw nsw" iv (ci64 1)
   latchEnd <- getInsertBlock ctx
-  addPhiIncoming ctx ivPhi ivNext latchEnd
+  addPhiIncoming ivPhi ivNext latchEnd
   terminates <- loopBodyTerminatesST fc bodyRgn
   mLoopMd <- buildLoopMetadata ctx.mod terminates axis
   case mLoopMd of
@@ -151,12 +151,12 @@ emitReduce lowerRgn fc red ext initVal = do
   (accVal, _) <- emitCountedLoop fc red.bodyId ext [ext] "red" AxisLoop lowerRgn
     (\preBB => do
        (accPhi, accV) <- createPhi ctx accTy "red.acc"
-       addPhiIncoming ctx accPhi initVal preBB
+       addPhiIncoming accPhi initVal preBB
        pure (accV, accPhi))
     (Just (accTy, \(accV, accPhi), _, elem => do
        comb <- combineStep ctx red.step accV elem
        curL <- getInsertBlock ctx
-       addPhiIncoming ctx accPhi comb curL))
+       addPhiIncoming accPhi comb curL))
   pure accVal
 
 public export
@@ -183,13 +183,13 @@ emitArrayUpdate lowerRgn fc nd srcs = do
           afterBB <- mkBB ctx "upd.after"
           emitBr ctx bodyBB
           setInsertPoint ctx afterBB
-          (newPhiId, newPhiVal) <- createPhi ctx eLlvm "upd.new"
+          (newPhi, newPhiVal) <- createPhi ctx eLlvm "upd.new"
           withInlineScope fc $ do
             case rn.params of
               [p0] => bindVal fc p0 oldVal
               _ => recordError ctx.mod "update body must bind the old element"
             insertNatMap fc.rgnEntryBB updRgn bodyBB
-            lowerRgn fc updRgn (RMInlineExit (afterBB, Just newPhiId))
+            lowerRgn fc updRgn (RMInlineExit (afterBB, Just newPhi))
           setInsertPoint ctx afterBB
           storeAt ctx newPhiVal ptr 0 al
     _ => recordError ctx.mod "OpArrayUpdate requires buffer and index operands"

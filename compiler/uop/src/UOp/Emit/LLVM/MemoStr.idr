@@ -75,12 +75,12 @@ appendBuilderPart ctx cell bytes scalars room pTy rawArg = do
       growEnd <- getInsertBlock ctx
       emitBr ctx putBB
       setInsertPoint ctx putBB
-      (cPhiId, cPhi) <- createPhi ctx lPtr "strb.c"
-      (rPhiId, rPhi) <- createPhi ctx lI64 "strb.r"
-      addPhiIncoming ctx cPhiId cell preBB
-      addPhiIncoming ctx cPhiId newCell growEnd
-      addPhiIncoming ctx rPhiId room preBB
-      addPhiIncoming ctx rPhiId newRoom growEnd
+      (cIn, cPhi) <- createPhi ctx lPtr "strb.c"
+      (rIn, rPhi) <- createPhi ctx lI64 "strb.r"
+      addPhiIncoming cIn cell preBB
+      addPhiIncoming cIn newCell growEnd
+      addPhiIncoming rIn room preBB
+      addPhiIncoming rIn newRoom growEnd
       putSym   <- declRt ctx.mod putName lI64 [lPtr, lI64, putArg.ty] EffDefault False False False
       bytes'   <- emitCall ctx CCC lI64 putSym [cPhi, bytes, putArg]
       scalars' <- emitBinOp ctx "add" scalars addS

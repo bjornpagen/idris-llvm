@@ -298,37 +298,29 @@ storeInv : EmitCtx s -> LlvmVal -> LlvmVal -> Nat -> Nat -> ST s ()
 storeInv ctx v p off al = emitStoreRaw ctx v p off al True
 
 public export
-emitBr : EmitCtx s -> BlockId -> ST s ()
-emitBr ctx dst = do
-  lbl <- getBlockLabelRef ctx dst
-  emitTermWithSuccs ctx ("br label " ++ lbl) [dst]
+emitBr : EmitCtx s -> STBlock s -> ST s ()
+emitBr ctx dst = emitTermWithSuccs ctx ("br label " ++ dst.labelRef) [dst]
 
 public export
-emitBrLoopMd : EmitCtx s -> BlockId -> Nat -> ST s ()
-emitBrLoopMd ctx dst mdId = do
-  lbl <- getBlockLabelRef ctx dst
-  emitTermWithSuccs ctx ("br label " ++ lbl ++ ", !llvm.loop !" ++ show mdId) [dst]
+emitBrLoopMd : EmitCtx s -> STBlock s -> Nat -> ST s ()
+emitBrLoopMd ctx dst mdId =
+  emitTermWithSuccs ctx ("br label " ++ dst.labelRef ++ ", !llvm.loop !" ++ show mdId) [dst]
 
 public export
-emitCondBr : EmitCtx s -> LlvmVal -> BlockId -> BlockId -> ST s ()
-emitCondBr ctx c t f = do
-  tl <- getBlockLabelRef ctx t
-  fl <- getBlockLabelRef ctx f
-  emitTermWithSuccs ctx ("br i1 " ++ c.repr ++ ", label " ++ tl ++ ", label " ++ fl) [t, f]
+emitCondBr : EmitCtx s -> LlvmVal -> STBlock s -> STBlock s -> ST s ()
+emitCondBr ctx c t f =
+  emitTermWithSuccs ctx ("br i1 " ++ c.repr ++ ", label " ++ t.labelRef ++ ", label " ++ f.labelRef) [t, f]
 
 public export
-emitSwitch : EmitCtx s -> LlvmVal -> BlockId -> List (LlvmVal, BlockId) -> ST s ()
-emitSwitch ctx scrut defBB arms = do
-  dl <- getBlockLabelRef ctx defBB
-  armLines <- mapListST (\(cv, bb) => do
-                l <- getBlockLabelRef ctx bb
-                pure ("    " ++ showLlvmTy cv.ty ++ " " ++ cv.repr ++ ", label " ++ l)) arms
-  let pfx  = "switch " ++ showLlvmTy scrut.ty ++ " " ++ scrut.repr ++ ", label " ++ dl
+emitSwitch : EmitCtx s -> LlvmVal -> STBlock s -> List (LlvmVal, STBlock s) -> ST s ()
+emitSwitch ctx scrut defBB arms =
+  let armLines = map (\(cv, bb) => "    " ++ showLlvmTy cv.ty ++ " " ++ cv.repr ++ ", label " ++ bb.labelRef) arms
+      pfx  = "switch " ++ showLlvmTy scrut.ty ++ " " ++ scrut.repr ++ ", label " ++ defBB.labelRef
       scs  = defBB :: map Builtin.snd arms
       body = case armLines of
                [] => pfx ++ " []"
                xs => pfx ++ " [\n" ++ fastUnlines xs ++ "  ]"
-  emitTermWithSuccs ctx body scs
+  in emitTermWithSuccs ctx body scs
 
 -- Matching, reset and release agree on the immutable constructor word.
 -- A constructor can change only when the allocation starts a new lifetime.
@@ -558,8 +550,8 @@ emitIfValue ctx c ev tag tFn = do
   emitBr ctx d
   setInsertPoint ctx d
   (pid, pv) <- createPhi ctx ev.ty tag
-  addPhiIncoming ctx pid ev pre
-  addPhiIncoming ctx pid tv te
+  addPhiIncoming pid ev pre
+  addPhiIncoming pid tv te
   pure pv
 
 public export
@@ -579,8 +571,8 @@ emitIfElseValue ctx c tag tFn eFn = do
   emitBr ctx d
   setInsertPoint ctx d
   (pid, pv) <- createPhi ctx tv.ty tag
-  addPhiIncoming ctx pid tv te
-  addPhiIncoming ctx pid fv fe
+  addPhiIncoming pid tv te
+  addPhiIncoming pid fv fe
   pure pv
 
 -- 4. Runtime ABI Declarations

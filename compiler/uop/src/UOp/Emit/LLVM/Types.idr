@@ -339,38 +339,40 @@ record FnEmitSig where
 
 -- 4. Flat Linear.ST Basic Block, PHI, and Function IR Buffer
 
-public export BlockId, PhiId : Type
-BlockId = Nat
-PhiId   = Nat
-
-||| Terminator line paired with its typed CFG successors: an unterminated block
-||| cannot carry stray successor edges.
+||| Terminator line paired with the positions of its CFG successors: an
+||| unterminated block cannot carry stray successor edges.
 public export
 record BlockTerm where
   constructor MkBlockTerm
   line  : String
-  succs : List BlockId
+  succs : List Nat
 
+||| An incoming edge keeps its predecessor's position and label, not the block.
+||| A loop's block would otherwise reach itself through its own phi.
 public export
 record STPhi (0 s : Type) where
   constructor MkSTPhi
   reg      : String
   ty       : LlvmTy
-  incoming : STVec s (String, BlockId)
+  incoming : STVec s (String, Nat, String)
 
 public export
 record STBlock (0 s : Type) where
   constructor MkSTBlock
-  bbId     : BlockId
+  bbId     : Nat
   label    : String
   labelRef : String
-  phiIds   : STVec s PhiId
+  phis     : STVec s (STPhi s)
   insts    : STVec s String
   termRef  : STRef s (Maybe BlockTerm)
 
+public export
+Eq (STBlock s) where
+  a == b = a.bbId == b.bbId
+
 ||| Dense O(1) mutable function IR buffer: `blocks[bid]` IS block `bid` in
-||| exact creation order, `phis[pid]` IS PHI `pid`, and `curBlockRef` points
-||| directly to the active block (invalid current block is unrepresentable).
+||| exact creation order. A block and a phi are named by themselves, so an
+||| instruction, an edge or a branch cannot name one that does not exist.
 public export
 record STFnBuf (0 s : Type) where
   constructor MkSTFnBuf
@@ -378,7 +380,6 @@ record STFnBuf (0 s : Type) where
   nextRegRef   : STRef s Nat
   curBlockRef  : STRef s (STBlock s)
   blocks       : STVec s (STBlock s)
-  phis         : STVec s (STPhi s)
   entryAllocas : STVec s String
   dbgSuffix    : Maybe String
 
@@ -388,7 +389,7 @@ forEachVecST v f = do
   n <- lenSTVec v
   forRangeST 0 n (\i => do mx <- readSTVec v i; whenJustST mx f)
 
-newSTBlock : BlockId -> String -> ST s (STBlock s)
+newSTBlock : Nat -> String -> ST s (STBlock s)
 newSTBlock bid lbl = do
   ps <- newSTVec 4
   is <- newSTVec 8
@@ -403,9 +404,8 @@ newSTFnBuf hdr initDbgLoc = do
   cb <- newSTRef bb0
   bs <- newSTVec 8
   _ <- pushSTVec bs bb0
-  ps <- newSTVec 8
   as <- newSTVec 4
-  pure (MkSTFnBuf hdr nr cb bs ps as (map (\lid => ", !dbg !" ++ show lid) initDbgLoc))
+  pure (MkSTFnBuf hdr nr cb bs as (map (\lid => ", !dbg !" ++ show lid) initDbgLoc))
 
 ||| Reusable per-function lowering scratch tables allocated once per module and
 ||| cleared on entry and exit of each function via `withFnCtx`.
@@ -419,8 +419,8 @@ record FnScratch (0 s : Type) where
   vals         : STNatMap s LlvmVal
   valTrail     : STVec s (UOpId, Maybe LlvmVal)
   scopeDepth   : STRef s Nat
-  rgnEntryBB   : STNatMap s BlockId
-  rgnPhis      : STNatMap s (List PhiId)
+  rgnEntryBB   : STNatMap s (STBlock s)
+  rgnPhis      : STNatMap s (List (STPhi s))
   bfsChildMap  : STNatMap s (List RegionId)
   views        : STNatMap s StridedView
   bfsQueue     : STVec s RegionId
@@ -453,27 +453,19 @@ renderFnBufST : STFnBuf s -> ST s String
 renderFnBufST fb = do
   nBlocks <- lenSTVec fb.blocks
   outLines <- newSTVec 32
-  let renderBlock : Maybe (STBitSet s) -> BlockId -> ST s ()
+  let renderBlock : Maybe (STBitSet s) -> Nat -> ST s ()
       renderBlock mReach bid = do
         mbb <- readSTVec fb.blocks bid
         whenJustST mbb (\bb => do
           ignore (pushSTVec outLines (bb.label ++ ":"))
-          forEachVecST bb.phiIds (\pid => do
-            mpn <- readSTVec fb.phis pid
-            whenJustST mpn (\pn => do
-              incBuf <- newSTVec 4
-              forEachVecST pn.incoming (\(vStr, predId) => case mReach of
-                Nothing =>
-                  whenST (predId == 0) (ignore (pushSTVec incBuf ("[ " ++ vStr ++ ", %entry ]")))
-                Just reach => do
-                  pl <- testBitST reach predId
-                  whenST pl $ do
-                    mpb <- readSTVec fb.blocks predId
-                    let plbl = maybe "%entry" (.labelRef) mpb
-                    ignore (pushSTVec incBuf ("[ " ++ vStr ++ ", " ++ plbl ++ " ]")))
-              pairs <- toListSTVec incBuf
-              let rhs = case pairs of [] => "[ poison, %entry ]"; xs => fastJoinBy ", " xs
-              ignore (pushSTVec outLines ("  " ++ pn.reg ++ " = phi " ++ showLlvmTy pn.ty ++ " " ++ rhs))))
+          forEachVecST bb.phis (\pn => do
+            incBuf <- newSTVec 4
+            forEachVecST pn.incoming (\(vStr, predId, plbl) => do
+              pl <- maybe (pure (predId == 0)) (\reach => testBitST reach predId) mReach
+              whenST pl (ignore (pushSTVec incBuf ("[ " ++ vStr ++ ", " ++ plbl ++ " ]"))))
+            pairs <- toListSTVec incBuf
+            let rhs = case pairs of [] => "[ poison, %entry ]"; xs => fastJoinBy ", " xs
+            ignore (pushSTVec outLines ("  " ++ pn.reg ++ " = phi " ++ showLlvmTy pn.ty ++ " " ++ rhs)))
           whenST (bid == 0) $
             forEachVecST fb.entryAllocas (\al => ignore (pushSTVec outLines al))
           forEachVecST bb.insts (\inst => ignore (pushSTVec outLines inst))
@@ -577,7 +569,7 @@ namespace FnCtx
   public export (.rgnMap)      : FnCtx s -> STNatMap s RegionNode
   (.rgnMap) fc = fc.scratch.rgnMap
 
-  public export (.rgnEntryBB)  : FnCtx s -> STNatMap s BlockId
+  public export (.rgnEntryBB)  : FnCtx s -> STNatMap s (STBlock s)
   (.rgnEntryBB) fc = fc.scratch.rgnEntryBB
 
   public export (.bigCmpEqRes) : FnCtx s -> STNatMap s LlvmVal
@@ -1222,35 +1214,21 @@ freshReg ctx tag = do
   pure ("%" ++ (if tag == "" then "t" ++ show n else tag ++ "." ++ show n))
 
 public export
-mkBB : EmitCtx s -> String -> ST s BlockId
+mkBB : EmitCtx s -> String -> ST s (STBlock s)
 mkBB ctx tag = do
   bid <- lenSTVec ctx.fb.blocks
   let lbl = if tag == "" then "bb." ++ show bid else tag ++ "." ++ show bid
   bb <- newSTBlock bid lbl
   _ <- pushSTVec ctx.fb.blocks bb
-  pure bid
+  pure bb
 
 public export
-getInsertBlock : EmitCtx s -> ST s BlockId
-getInsertBlock ctx = do
-  bb <- readSTRef ctx.fb.curBlockRef
-  pure bb.bbId
+getInsertBlock : EmitCtx s -> ST s (STBlock s)
+getInsertBlock ctx = readSTRef ctx.fb.curBlockRef
 
 public export
-setInsertPoint : EmitCtx s -> BlockId -> ST s ()
-setInsertPoint ctx bid = do
-  mbb <- readSTVec ctx.fb.blocks bid
-  case mbb of
-    Just bb => writeSTRef ctx.fb.curBlockRef bb
-    Nothing => recordError ctx.mod ("setInsertPoint: unknown block " ++ show bid)
-
-public export
-getBlockLabelRef : EmitCtx s -> BlockId -> ST s String
-getBlockLabelRef ctx bid = do
-  mbb <- readSTVec ctx.fb.blocks bid
-  case mbb of
-    Just bb => pure bb.labelRef
-    Nothing => do recordError ctx.mod ("unknown block " ++ show bid); pure "%entry"
+setInsertPoint : EmitCtx s -> STBlock s -> ST s ()
+setInsertPoint ctx bb = writeSTRef ctx.fb.curBlockRef bb
 
 public export
 hasTerminator : EmitCtx s -> ST s Bool
@@ -1270,12 +1248,12 @@ emitLine ctx line = do
   ignore (pushSTVec bb.insts (decorateDbg ctx.fb.dbgSuffix line))
 
 public export
-emitTermWithSuccs : EmitCtx s -> String -> List BlockId -> ST s ()
+emitTermWithSuccs : EmitCtx s -> String -> List (STBlock s) -> ST s ()
 emitTermWithSuccs ctx line scs = do
   bb <- readSTRef ctx.fb.curBlockRef
   mt <- readSTRef bb.termRef
   whenST (isNothing mt) $
-    writeSTRef bb.termRef (Just (MkBlockTerm (decorateDbg ctx.fb.dbgSuffix line) scs))
+    writeSTRef bb.termRef (Just (MkBlockTerm (decorateDbg ctx.fb.dbgSuffix line) (map (.bbId) scs)))
 
 public export
 emitTerm : EmitCtx s -> String -> ST s ()
@@ -1290,38 +1268,29 @@ emitEntryAlloca ctx tag ty align = do
   pure (mkReg lPtr reg)
 
 public export
-createPhiIn : EmitCtx s -> BlockId -> LlvmTy -> String -> ST s (PhiId, LlvmVal)
-createPhiIn ctx bid ty tag = do
+createPhiIn : EmitCtx s -> STBlock s -> LlvmTy -> String -> ST s (STPhi s, LlvmVal)
+createPhiIn ctx bb ty tag = do
   reg <- freshReg ctx tag
-  mbb <- readSTVec ctx.fb.blocks bid
-  case mbb of
-    Nothing => do recordError ctx.mod ("createPhiIn: unknown block " ++ show bid); pure (0, mkReg ty reg)
-    Just bb => do
-      inc <- newSTVec 4
-      pid <- pushSTVec ctx.fb.phis (MkSTPhi reg ty inc)
-      _ <- pushSTVec bb.phiIds pid
-      pure (pid, mkReg ty reg)
+  phi <- MkSTPhi reg ty <$> newSTVec 4
+  _ <- pushSTVec bb.phis phi
+  pure (phi, mkReg ty reg)
 
 public export
-createPhi : EmitCtx s -> LlvmTy -> String -> ST s (PhiId, LlvmVal)
+createPhi : EmitCtx s -> LlvmTy -> String -> ST s (STPhi s, LlvmVal)
 createPhi ctx ty tag = do
   cur <- getInsertBlock ctx
   createPhiIn ctx cur ty tag
 
 public export
-addPhiIncoming : EmitCtx s -> PhiId -> LlvmVal -> BlockId -> ST s ()
-addPhiIncoming ctx pid val predBB = do
-  mpn <- readSTVec ctx.fb.phis pid
-  case mpn of
-    Nothing => recordError ctx.mod ("unknown phi " ++ show pid)
-    Just pn => do _ <- pushSTVec pn.incoming (val.repr, predBB); pure ()
+addPhiIncoming : STPhi s -> LlvmVal -> STBlock s -> ST s ()
+addPhiIncoming phi val pred = ignore (pushSTVec phi.incoming (val.repr, pred.bbId, pred.labelRef))
 
 -- Structured loops use the enclosing region emitter.
 
 public export
-RegionExit : Type
-RegionExit = ReturnMode (BlockId, Maybe PhiId)
+RegionExit : Type -> Type
+RegionExit s = ReturnMode (STBlock s, Maybe (STPhi s))
 
 public export
 LowerRegionFn : Type -> Type
-LowerRegionFn s = FnCtx s -> RegionId -> RegionExit -> ST s ()
+LowerRegionFn s = FnCtx s -> RegionId -> RegionExit s -> ST s ()

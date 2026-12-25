@@ -224,10 +224,10 @@ repeatDup : EmitCtx s -> Nat -> LlvmVal -> Ty -> ST s ()
 repeatDup _   Z     _ _ = pure ()
 repeatDup ctx (S k) v t = do emitDup ctx v t; repeatDup ctx k v t
 
-emitExitVal : EmitCtx s -> RegionExit -> LlvmVal -> ST s ()
+emitExitVal : EmitCtx s -> RegionExit s -> LlvmVal -> ST s ()
 emitExitVal ctx RMFnReturn rv = emitRet ctx rv
 emitExitVal ctx (RMInlineExit (exitBB, mPhi)) rv = do
-  whenJustST mPhi (\pid => getInsertBlock ctx >>= addPhiIncoming ctx pid rv)
+  whenJustST mPhi (\phi => getInsertBlock ctx >>= addPhiIncoming phi rv)
   emitBr ctx exitBB
 
 -- Each non-root region has a single parent. The queue can therefore
@@ -250,10 +250,10 @@ bfsRegionOrderST fc rootRgn = do
       whenJustST children (\cs => forEachST (reverse cs) (\c => ignore (pushSTVec sc.bfsQueue c)))
       visit sc rest (S i)
 
-wirePhiArgs : EmitCtx s -> List PhiId -> List LlvmVal -> BlockId -> ST s ()
+wirePhiArgs : EmitCtx s -> List (STPhi s) -> List LlvmVal -> STBlock s -> ST s ()
 wirePhiArgs _   [] [] _ = pure ()
-wirePhiArgs ctx (pid :: ps) (v :: vs) predBB = do
-  addPhiIncoming ctx pid v predBB
+wirePhiArgs ctx (phi :: ps) (v :: vs) predBB = do
+  addPhiIncoming phi v predBB
   wirePhiArgs ctx ps vs predBB
 wirePhiArgs ctx _ _ _ = recordError ctx.mod "OpJump arg count mismatch"
 
@@ -279,7 +279,7 @@ emitChoice fc scrut arms defR = do
     | Nothing => recordError fc.emit.mod "missing switch default"
   resolve entryBB bw dest arms []
   where
-    resolve : STNatMap s BlockId -> Nat -> BlockId -> List (Integer, RegionId) -> List (LlvmVal, BlockId) -> ST s ()
+    resolve : STNatMap s (STBlock s) -> Nat -> STBlock s -> List (Integer, RegionId) -> List (LlvmVal, STBlock s) -> ST s ()
     resolve _ _ d [] acc = emitSwitch fc.emit scrut d (reverse acc)
     resolve entryBB w d ((k, r) :: rest) acc = do
       Just bb <- lookupNatMap entryBB r
@@ -312,7 +312,7 @@ firstSrcWithTy fc nd srcs =
 
 mutual
   emitNodeWith : List RegionNode -> FnCtx s -> UOpId ->
-                 RegionExit -> ST s ()
+                 RegionExit s -> ST s ()
   emitNodeWith remRgns fc uid retMode = do
     let ctx = fc.emit
     Just nd <- lookupNatMap fc.scratch.nodeMap uid
@@ -417,7 +417,7 @@ mutual
           _ => emitExtCall ctx nd sym srcs >>= bindVal fc uid
 
   emitStmtsList : List RegionNode -> FnCtx s -> List UOpId -> List UOpId ->
-                  RegionExit -> ST s ()
+                  RegionExit s -> ST s ()
   emitStmtsList _ _ [] _ _ = pure ()
   emitStmtsList _ _ _ [] _ = pure ()
   emitStmtsList remRgns fc (_ :: step') stmts@(sid :: rest) retMode = do
@@ -458,7 +458,7 @@ mutual
         emitStmtsList remRgns fc step' rest retMode
 
   emitPlainStmts : List RegionNode -> FnCtx s -> List UOpId ->
-                   RegionExit -> ST s ()
+                   RegionExit s -> ST s ()
   emitPlainStmts _ _ [] _ = pure ()
   emitPlainStmts remRgns fc (s :: ss) retMode = do
     emitNodeWith remRgns fc s retMode
@@ -467,7 +467,7 @@ mutual
   -- A declaration is a lexical cut. Never move a retain across a cut
   -- while fusing an unpack, even though it emits no machine instruction.
   emitSpine : List RegionNode -> FnCtx s -> RegionNode ->
-              RegionExit -> ST s ()
+              RegionExit s -> ST s ()
   emitSpine remRgns fc rn retMode = case rn.decls of
     [] => flush rn.stmts
     _ => case orderedSpine rn of
@@ -482,8 +482,8 @@ mutual
       runs acc (Execute u :: rest) = runs (u :: acc) rest
       runs acc (Declare _ :: rest) = flush (reverse acc) >> runs [] rest
 
-  setupRegionBlocks : FnCtx s -> RegionId -> RegionExit -> List RegionId ->
-                      List (RegionNode, BlockId) -> ST s (List (RegionNode, BlockId))
+  setupRegionBlocks : FnCtx s -> RegionId -> RegionExit s -> List RegionId ->
+                      List (RegionNode, STBlock s) -> ST s (List (RegionNode, STBlock s))
   setupRegionBlocks _ _ _ [] acc = pure (reverse acc)
   setupRegionBlocks fc treeRoot retMode (rid :: rest) acc = do
     let ctx  = fc.emit
@@ -491,10 +491,11 @@ mutual
         sc   = fc.scratch
     Just rn <- lookupNatMap sc.rgnMap rid
       | Nothing => do recordError ctx.mod ("missing region r" ++ show rid); pure []
-    bid <- ifST (rid == fc.fg.root && returnsToCaller retMode)
-      (do insertNatMap sc.rgnEntryBB rid 0
+    block <- ifST (rid == fc.fg.root && returnsToCaller retMode)
+      (do entry <- getInsertBlock ctx
+          insertNatMap sc.rgnEntryBB rid entry
           bindFnParams lays 0 rn.args
-          pure 0)
+          pure entry)
       (do mExist <- ifST (rid == treeRoot && not (returnsToCaller retMode))
                       (lookupNatMap sc.rgnEntryBB rid) (pure Nothing)
           b <- case mExist of
@@ -504,7 +505,7 @@ mutual
             phis <- createRegionPhis ctx lays b rn.args []
             insertNatMap sc.rgnPhis rid phis
           pure b)
-    setupRegionBlocks fc treeRoot retMode rest ((rn, bid) :: acc)
+    setupRegionBlocks fc treeRoot retMode rest ((rn, block) :: acc)
     where
       bindFnParams : LayoutTable -> Nat -> List BlockArg -> ST s ()
       bindFnParams _ _ [] = pure ()
@@ -512,15 +513,15 @@ mutual
         bindVal fc a.argId (mkReg (llvmTy t a.argTy) ("%arg" ++ show i))
         bindFnParams t (S i) ps
 
-      createRegionPhis : EmitCtx s -> LayoutTable -> BlockId -> List BlockArg -> List PhiId -> ST s (List PhiId)
+      createRegionPhis : EmitCtx s -> LayoutTable -> STBlock s -> List BlockArg -> List (STPhi s) -> ST s (List (STPhi s))
       createRegionPhis _ _ _ [] acc = pure (reverse acc)
       createRegionPhis ctx t b (a :: ps) acc = do
         (phiId, phiVal) <- createPhiIn ctx b (llvmTy t a.argTy) ("v" ++ show a.argId)
         bindVal fc a.argId phiVal
         createRegionPhis ctx t b ps (phiId :: acc)
 
-  emitRegionBodies : List RegionNode -> FnCtx s -> List (RegionNode, BlockId) ->
-                     RegionExit -> ST s ()
+  emitRegionBodies : List RegionNode -> FnCtx s -> List (RegionNode, STBlock s) ->
+                     RegionExit s -> ST s ()
   emitRegionBodies _ _ [] _ = pure ()
   emitRegionBodies remRgns fc ((rn, bid) :: rest) retMode = do
     let ctx = fc.emit
@@ -535,7 +536,7 @@ mutual
       emitRegionBodies remRgns fc rest retMode
 
   lowerRegionTreeWith : List RegionNode -> FnCtx s -> RegionId ->
-                        RegionExit -> ST s ()
+                        RegionExit s -> ST s ()
   lowerRegionTreeWith remRgns fc treeRoot retMode = do
     Just _ <- lookupNatMap fc.scratch.rgnMap treeRoot
       | Nothing => recordError fc.emit.mod ("missing region r" ++ show treeRoot)
