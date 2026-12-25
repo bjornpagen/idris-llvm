@@ -9,8 +9,7 @@
 # function versioned for the first is compiled with the second; the bits
 # are 0 up, each once, under 64, and no name is two features' (a check
 # shown refusing a list planted to break each). The processor test that reads them
-# (runtime/Platform/Aarch64/Darwin.cc or Linux.cc) is compiled by the AArch64 build with
-# its own flags, and runs at the entry of every program a test runs there;
+# (runtime/rust/platform/cpu.c) runs at the entry of every program a test runs there;
 # runtime-start asks it for a feature no processor has.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 clang=$llvm_bin/clang++
@@ -19,7 +18,7 @@ darwin=arm64-apple-macosx14.0
 # The list, one `BIT TEST NAME` line per feature.
 printf '%s\n' '#include "cpu_aarch64.h"' '#define LINE(bit, test, name) bit test name;' \
   'IDRIS_RT_CPU_FEATURES(LINE)' > "$work/list.cc"
-if ! target_clang --driver-mode=g++ -E -P -I"$root/runtime" "$work/list.cc" > "$work/list.i" 2> "$work/cc.log"; then
+if ! bounded "$clang" -E -P -I"$root/runtime" "$work/list.cc" > "$work/list.i" 2> "$work/cc.log"; then
   say "list: does not preprocess"
   show "$work/cc.log"
   exit 0

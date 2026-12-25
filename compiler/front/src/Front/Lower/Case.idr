@@ -120,6 +120,86 @@ shellInnerPred (Just sh) = case reverse (snd (unwindApp sh)) of
   (a :: _) => case fst (unwindApp a) of Ref _ (DataCon _ _) _ => Just a; _ => Nothing
   []       => Nothing
 
+-- Which locals have no value here, innermost first.
+absentLocals : LocalEnv vs -> List Bool
+absentLocals LNil = []
+absentLocals (LCons VErased env) = True :: absentLocals env
+absentLocals (LCons _ env) = False :: absentLocals env
+absentLocals (LIndex _ env) = False :: absentLocals env
+absentLocals (LTerm _ _ env) = False :: absentLocals env
+absentLocals (LWitness _ env) = absentLocals env
+
+mutual
+  -- The clauses a tree can still select.
+  clausesOf : {0 vs : Scope} -> CaseTree' t vs -> List Int
+  clausesOf (STerm i _) = [i]
+  clausesOf (Case _ _ _ alts) = concatMap altClauses alts
+  clausesOf _ = []
+
+  altClauses : {0 vs : Scope} -> CaseAlt' t vs -> List Int
+  altClauses (ConCase _ _ _ sc) = clausesOf sc
+  altClauses (DelayCase _ _ sc) = clausesOf sc
+  altClauses (ConstCase _ sc) = clausesOf sc
+  altClauses (DefaultCase sc) = clausesOf sc
+
+-- Every alternative beside the clauses that only its siblings select.
+beside : List Int -> List (CaseAlt' t vs) -> List (List Int, CaseAlt' t vs)
+beside others alts = go [] alts
+  where
+    go : List Int -> List (CaseAlt' t vs) -> List (List Int, CaseAlt' t vs)
+    go _ [] = []
+    go before (a :: rest) =
+      (others ++ before ++ concatMap altClauses rest, a) :: go (before ++ altClauses a) rest
+
+mutual
+  -- Does every path of runtime matches here end in a clause outside
+  -- `others`? Such a clause took the enclosing erased value apart, and its
+  -- patterns on runtime values all hold. The checker admits a pattern on an
+  -- erased value only where those determine it, so it holds with them.
+  settles : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} ->
+            List Int -> List Bool -> CaseTree' t vs -> Core Bool
+  settles others _ (STerm i _) = pure (not (elem i others))
+  settles others gone (Case i _ _ alts) =
+    if fromMaybe False (getAt i gone)
+      then pure (length !(settled others gone alts) == 1)
+      else do
+        True <- namesEvery alts | False => pure False
+        pure (length !(filterM (settlesAlt others gone False) alts) == length alts)
+  settles _ _ _ = pure False
+
+  settled : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} ->
+            List Int -> List Bool -> List (CaseAlt' t vs) -> Core (List (CaseAlt' t vs))
+  settled others gone [alt] = filterM (settlesAlt others gone True) [alt]
+  -- A clause that took nothing apart says nothing of the value it ignored.
+  settled others gone alts =
+    let named = filter (\case (_, DefaultCase _) => False; _ => True) (beside others alts)
+    in map snd <$> filterM (\(rest, alt) => settlesAlt rest gone True alt) named
+
+  settlesAlt : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} ->
+               List Int -> List Bool -> Bool -> CaseAlt' t vs -> Core Bool
+  settlesAlt others gone erased (ConCase cn _ args sc) = do
+    fields <- if erased then pure (replicate (length args) True) else do
+      defs <- get Ctxt
+      Just (DCon _ ar _) <- lookupDefExact !(toFullNames cn) defs.gamma
+        | _ => pure (replicate (length args) False)
+      flags <- ctorErasedArgFlags cn ar
+      pure (maybe (replicate (length args) False) (drop (minus ar (length args))) flags)
+    settles others (fields ++ gone) sc
+  settlesAlt others gone erased (DelayCase _ _ sc) = settles others (True :: erased :: gone) sc
+  settlesAlt others gone _ (ConstCase _ sc) = settles others gone sc
+  settlesAlt others gone _ (DefaultCase sc) = settles others gone sc
+
+  -- A value no alternative names would reach no clause at all.
+  namesEvery : {0 t : Scoped} -> {0 vs : Scope} -> {auto c : Ref Ctxt Defs} ->
+               List (CaseAlt' t vs) -> Core Bool
+  namesEvery alts = if any (\case DefaultCase _ => True; DelayCase _ _ _ => True; _ => False) alts then pure True else do
+    let ConCase cn _ _ _ :: _ = alts | _ => pure False
+    defs <- get Ctxt
+    Just d <- lookupCtxtExact !(toFullNames cn) defs.gamma | Nothing => pure False
+    Just tn <- dconRetTyCon d.type | Nothing => pure False
+    Just (TCon _ _ _ fl _ (Just cons) _) <- lookupDefExact tn defs.gamma | _ => pure False
+    pure (not fl.external && length cons == length alts)
+
 mutual
   -- Erasure gives us no tag or literal to dispatch on. Only a unique
   -- surviving branch can determine a result, regardless of source order.
@@ -127,7 +207,7 @@ mutual
                     Maybe Nat -> String -> Core (Term vars) -> List (CaseAlt' t vars) -> LowerTarget -> FnBuilder ->
                     LowerM RegionEnd
   lowerErasedCase cb fc leaf lenv mIdx origin scrutTyAct alts tgt b0 =
-    case candidates !(reachable alts) of
+    case !(chosen (candidates !(reachable alts))) of
       [] => lowerTree cb fc leaf lenv Impossible tgt b0
       [ConCase cn _ cargs sc] => do
         st <- scrutTyAct
@@ -148,6 +228,14 @@ mutual
         failE (refuse RefUnsupported fc "case on an erased value has multiple live alternatives"
                        "keep the scrutinee at runtime or make the result independent of it")
     where
+      -- Several arms can survive by type while the patterns on runtime values
+      -- above this match leave only one.
+      chosen : List (CaseAlt' t vars) -> Core (List (CaseAlt' t vars))
+      chosen arms@(_ :: _ :: _) = do
+        [arm] <- settled [] (absentLocals lenv) arms | _ => pure arms
+        pure [arm]
+      chosen arms = pure arms
+
       -- Prune constructor arms proved disjoint by the scrutinee type, and drop
       -- an overlapping catch-all only when every omitted constructor is proved
       -- disjoint. Never drop an arm on an open index.
@@ -222,7 +310,8 @@ mutual
     mShName <- shellHeadCtor mShell
     let zDead = maybe False (isSCon . classifyDataCon) mShName
         sDead = maybe False (isZCon . classifyDataCon) mShName
-    emitZeroSuccSwitch fc isZ zDead sDead (\isZero, bx => runBranch (shellInnerPred mShell) isZero alts bx) b0
+        count = mShell >>= evalClosedNat
+    emitZeroSuccSwitch fc isZ (zDead || maybe False (> 0) count) (sDead || count == Just 0) (\isZero, bx => runBranch (shellInnerPred mShell) isZero alts bx) b0
     where
       runBranch : Maybe ClosedTerm -> Bool -> List (CaseAlt' t vars) -> FnBuilder -> Core (Either FrontErr RegionEnd)
       runBranch _ _ [] b = maybe (emitUnmatchedCrash fc b) (\def => lowerTree cb fc leaf lenv def tgt b) mDef

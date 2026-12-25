@@ -11,5 +11,5 @@
 # (the model's top left where the popped frame ended) and must catch it.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 . "$root/tools/prop/prop.sh"
-build_program "$here/frame-stack.cc" "$work/frame-stack" || exit "$?"
+prop_build "$here/frame-stack.cc" "$work/frame-stack" || exit "$?"
 prop_run "$work/frame-stack" --cases 2000

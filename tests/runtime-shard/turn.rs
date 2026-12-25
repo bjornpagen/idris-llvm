@@ -34,3 +34,9 @@ pub unsafe extern "C" fn begin_timer(rt: *mut c_void, token: u64, arm: u64, ns: 
 pub extern "C" fn timer_committed(key: u64) -> bool {
     TIMER.ticket(key).cancel() == Ok(Some(true))
 }
+
+// The Linux core library's unwind tables name a personality. No panic of
+// this program unwinds, so none is ever called.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+extern "C" fn rust_eh_personality() {}

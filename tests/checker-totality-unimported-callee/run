@@ -29,10 +29,10 @@ if grep -qF 'counted is not total' "$work/compile.all"; then
 else
   say "counted: not refused"
 fi
-if grep -qF 'unsupported (' "$work/compile.all"; then
+if grep -qF 'why: elaboration' "$work/compile.all"; then
+  say "refusal: Idris's own, no rule of ours"
+else
   say "refusal: a rule of ours"
   show "$work/compile.all"
-else
-  say "refusal: Idris's own, no rule of ours"
 fi
-no_artifacts "$work/fixture"
+if [ -e "$work/fixture/build/exec/Main" ]; then say "artifacts: an executable"; else say "artifacts: none"; fi

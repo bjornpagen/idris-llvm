@@ -11,11 +11,10 @@
 # checked to be one the component's calls make. Its output is
 # expected-stdout.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-mkdir -p "$work/src" && cp Loops.idr "$work/src/Main.idr" || exit 1
-packages=$(IDRIS2_PREFIX=$host_prefix "$idris2" --libdir)
-if (cd "$work" && IDRIS2_PACKAGE_PATH=$packages && export IDRIS2_PACKAGE_PATH &&
-    pinned_idris -p idris-linear -p idris-array -p idris-llvm-checker --source-dir src --exec main src/Main.idr) > "$work/out" 2>&1 &&
-   grep -v '^ *[0-9]*/[0-9]*: Building' "$work/out" | cmp -s - expected-stdout; then
+mkdir -p "$work/src" && cp "$here/Loops.idr" "$work/src/Main.idr" || exit 1
+packages=$(echo "$IDRIS_LLVM_HOSTED"/host/idris2-*)
+if (cd "$work" && pinned_idris -p typecomb -p idris-linear -p idris-array -p idris-hash -p idris-llvm-checker --source-dir src --exec main src/Main.idr) > "$work/out" 2>&1 &&
+   grep -v '^ *[0-9]*/[0-9]*: Building' "$work/out" | cmp -s - "$here/expected-stdout"; then
   say "loops-terminate: every component judged as expected-stdout says"
 else
   say "loops-terminate: a component judged otherwise"

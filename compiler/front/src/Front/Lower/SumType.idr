@@ -238,6 +238,8 @@ tyFnPatternsMatch fc paramPos tyArgs = peel
 
     checkOne rawP rawV = case (stripWrap rawP, stripWrap rawV) of
       (_, Erased _ _) => pure True
+      -- A variable matches any index, so one with no normal form is not run.
+      (Local {}, _) => pure True
       (pat, val) => do
         val' <- normaliseHead val
         let (ph, pArgs) = unwindApp pat
@@ -323,6 +325,7 @@ matchParamRetArgs dArity erasedPos retArgs = go 0 [] retArgs
         else Nothing
     go _ _ _ = Nothing
 
+export
 dconRetTyCon : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core (Maybe Name)
 dconRetTyCon ty = case !(normaliseHead ty) of
   Bind _ _ (Pi {}) cod => dconRetTyCon (subst (Erased EmptyFC Placeholder) cod)

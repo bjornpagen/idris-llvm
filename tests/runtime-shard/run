@@ -8,6 +8,9 @@ root=$(cd "$here/../.." && pwd -P)
 runtime=${IDRIS_LLVM_RUNTIME_DIR:-${IDRIS_LLVM_HOSTED:-$root/build/dev}/runtime}
 target=$(stamp_field "$llvm_prefix" triple)
 cxx="$toolchain/runtimes"
+cxx_lib="$cxx/lib/$target"
+cxx_site="$cxx/include/$target/c++/v1"
+[ -d "$cxx_lib" ] || cxx_lib="$cxx/lib"
 work=$(mktemp -d "${TMPDIR:-/tmp}/idris-shard.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 
@@ -29,14 +32,14 @@ rustc=$(project_rustc)
 rustlib=$("$rustc" --print target-libdir)
 case "$target" in
   *-apple-macosx*) set -- -Wl,-dead_strip ;;
-  *-linux-gnu) set -- -Wl,--gc-sections -lpthread --unwindlib=none ;;
+  *-linux-gnu) set -- -Wl,--gc-sections -lpthread "$cxx_lib/libunwind.a" ;;
 esac
 for lib in idris_rt idris_rt_checked; do
   "$timeout_cmd" 60 "$llvm_bin/clang++" --target="$target" -std=c++23 -O2 -UNDEBUG \
     -Wall -Wextra -Werror -fuse-ld=lld -nostdinc++ -nostdlib++ \
-    -isystem "$cxx/include/c++/v1" -I"$root/runtime" -I"$root/runtime/Tables" \
+    -isystem "$cxx_site" -isystem "$cxx/include/c++/v1" -I"$root/runtime" -I"$root/runtime/Tables" \
     -I"$sysroot/usr/include" "$here/shard.cc" "$work/turn.o" \
     "$work/libreactor.rlib" "$rustlib"/libcore-*.rlib "$runtime/lib$lib.a" \
-    "$sysroot/usr/lib/libgmp.a" "$cxx/lib/libc++.a" "$cxx/lib/libc++abi.a" "$@" -o "$work/shard"
+    "$sysroot/usr/lib/libgmp.a" "$cxx_lib/libc++.a" "$cxx_lib/libc++abi.a" "$@" -o "$work/shard"
   "$timeout_cmd" 60 "$work/shard"
 done

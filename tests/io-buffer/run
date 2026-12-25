@@ -15,8 +15,7 @@
 # "\r\n" or "\n" that ends it, a '\r' anywhere else kept
 # (idris_rt_io_get_line), then a "\n", and nothing for no input.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-build=${idris_llvm%/core/idris-llvm}
-# The page size is the target entry's (CMakeLists.txt), which the build
+# The page size is the target entry's, which the build
 # writes beside its runtime. Every build has a target, so a build without
 # it is broken: runtime_fact names the file the build did not write, a
 # line no expected output holds, and the test fails.
@@ -24,7 +23,7 @@ runtime_fact page-size || exit 1
 page=$runtime_fact_value
 case $page in
   '' | *[!0-9]* | 0*)
-    say "the build's page size ($build/runtime/page-size) is \"$page\", no number of bytes"
+    say "the build's page size ($IDRIS_LLVM_HOSTED/runtime/page-size) is \"$page\", no number of bytes"
     exit 1 ;;
 esac
 

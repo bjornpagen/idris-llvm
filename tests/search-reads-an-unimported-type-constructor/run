@@ -36,15 +36,15 @@ IDRIS
 }
 
 # program NAME IMPORTS ARGUMENT: a program in $work/NAME importing IMPORTS,
-# converting ARGUMENT, run through idris-llvm-front, its exit status said.
+# converting ARGUMENT, run through the frontend, its exit status said.
 program() {
   write_modules "$work/$1"
   { printf 'module Main\n\n'
     for m in $2; do printf 'import %s\n' "$m"; done
     printf '\nmain : IO ()\nmain = putStrLn (converted %s)\n' "$3"
   } > "$work/$1/Main.idr"
-  (cd "$work/$1" && bounded "$idris_llvm_front" --prefix "$checkout_prefix" -o Main.mlirbc Main.idr) > "$work/$1.log" 2>&1
-  say "$1: exit $?"
+  request "$work/$1/Main.idr"
+  say "$1: exit $requested"
 }
 
 program unimported B 3

@@ -67,10 +67,8 @@ reflCon  = NS builtinNS (knownUN KRefl)
 
 addDefAt : {auto c : Ref Ctxt Defs} -> FC -> Name -> ClosedTerm -> Def -> List Name -> Bool -> Totality -> Core ()
 addDefAt fc nm ty def refs esc tot =
-  let refMap = foldl (\m, r => NameMap.insert r False m) NameMap.empty refs
-      gd = MkGlobalDef fc nm ty NatSet.empty NatSet.empty NatSet.empty NatSet.empty
-             top [] (specified Export) tot esc [] (Just refMap) False False True def [] OwnDefinition
-  in ignore (addDef nm gd)
+  ignore (addDef nm (MkGlobalDef fc nm ty NatSet.empty NatSet.empty top [] (specified Export) tot esc []
+                       (Just (map (, False) refs)) False False True def [] OwnDefinition))
 addRealDef : {auto c : Ref Ctxt Defs} -> Name -> ClosedTerm -> Def -> List Name -> Bool -> Totality -> Core ()
 addRealDef = addDefAt fcMain
 totOK, totPartial, totNonCov : Totality
@@ -80,7 +78,7 @@ totNonCov  = MkTotality IsTerminating (MissingCases [])
 x0, x1, x2, x3 : Name
 x0 = MN (known Kx) 0; x1 = MN (known Kx) 1; x2 = MN (known Kx) 2; x3 = MN (known Kx) 3
 dummyPM : Scope -> Def
-dummyPM sc = PMDef defaultPI sc (LiveBody (STerm 0 (Erased fc0 Placeholder)) [] [])
+dummyPM sc = PMDef defaultPI sc (LiveBody (STerm 0 (Erased fc0 Placeholder)) [])
 addPM : {auto c : Ref Ctxt Defs} -> Name -> ClosedTerm -> Scope -> List Name -> Core ()
 addPM nm ty sc refs = addRealDef nm ty (dummyPM sc) refs False totOK
 
@@ -427,7 +425,7 @@ runCompilerNativeWitnesses : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn Synta
 runCompilerNativeWitnesses = do
   update LSt ({ userMods := [nsAsModuleIdent mainNS] })
   let fcBuiltin = MkFC (PhysicalIdrSrc (nsAsModuleIdent builtinNS)) (1, 0) (1, 1)
-  addDefAt fcBuiltin eqTyCon (piB erased tType (piB erased tType (piB top loc1 (piB top loc1 tType))))
+  for_ [eqTyCon, hetTyCon] $ \tn => addDefAt fcBuiltin tn (piB erased tType (piB erased tType (piB top loc1 (piB top loc1 tType))))
     (TCon 4 NatSet.empty NatSet.empty defaultFlags [] (Just [reflCon]) Nothing) [] False totOK
   addDefAt fcBuiltin reflCon (piB erased tType (piB erased loc0 (eqTm loc1 loc0 loc0)))
     (DCon 0 2 Nothing) [eqTyCon] False totOK

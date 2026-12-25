@@ -117,6 +117,9 @@ ctorIndexCompat cTy closedScrut = peelAndGo cTy closedScrut
       Just (Right (sub, m)) => step sub m
       _                     => pure False
 
+    -- A bare variable fits every index, so its index is never run: one with
+    -- no normal form names a type all the same.
+    compatArg (Local {}) _ = pure True
     compatArg pat0 val0 = do
       pat1 <- unfoldFuncLam (etaTerm (stripWrap pat0))
       val1 <- normClosed (etaTerm (stripWrap val0)) >>= unfoldFuncLam

@@ -5,7 +5,7 @@
  * has the upper 32 bits of every other, and a heap that outgrows the region
  * keeps growing. It runs as a program does, on idris_rt_start, so the
  * runtime reserves its stack before the heap's first cell: cells of sizes
- * from a header and a field up to 4 KiB, between byte arrays of 64 MiB (each
+ * from a header and a field up to 4 KiB, between byte arrays (each
  * one 64 MiB block of the allocator, of which only the first page and the
  * last are touched), to 3 GiB; then 2 GiB more arrays, of which some
  * must lie past the region; then it releases every one, which the checked
@@ -23,7 +23,9 @@
 #define PAST 32
 
 static const size_t sizes[SIZES] = {16, 24, 32, 48, 64, 128, 256, 1024, 4096};
-static const uint64_t arrayBytes = (UINT64_C(64) << 20) - sizeof(idris_rt_array);
+/* A large size class is a power of two, and the checked runtime puts a word
+ * of its own before the class: a 32 MiB array is what fills a 64 MiB block. */
+static const uint64_t arrayBytes = (UINT64_C(32) << 20) - sizeof(idris_rt_array);
 
 static void *cells[SIZES * EACH];
 static idris_rt_array *arrays[UNDER + PAST];
@@ -54,7 +56,7 @@ static void body(void) {
     outside += regionOf(cells[c]) != region;
   for (int a = 0; a < UNDER; ++a)
     outside += regionOf(arrays[a]) != region;
-  printf("under 4 GiB: %d arrays of 64 MiB and %zu cells, %zu outside the first cell's 4 GiB "
+  printf("under 4 GiB: %d arrays in 64 MiB each and %zu cells, %zu outside the first cell's 4 GiB "
          "region\n",
          UNDER, made, outside);
   /* The region is left only once the heap is past it: 5 GiB of arrays
@@ -66,7 +68,7 @@ static void body(void) {
     unusable += !usable(arrays[a]);
     past += regionOf(arrays[a]) != region;
   }
-  printf("past 4 GiB: %d more arrays of 64 MiB, %s outside the first cell's region; arrays whose bytes "
+  printf("past 4 GiB: %d more arrays, %s outside the first cell's region; arrays whose bytes "
          "did not hold: %d\n",
          PAST, past > 0 ? "some" : "none", unusable);
   fflush(stdout);

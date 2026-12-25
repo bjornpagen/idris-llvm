@@ -44,7 +44,7 @@ static const struct {
  * and reaches no runtime function to make one. */
 static const struct {
   idris_rt_str str;
-  char bytes[14];
+  char bytes[15];
 } said = {{{IDRIS_RT_START_UNCOUNTED, IDRIS_RT_INFO_UNTAGGED}, 14, 14}, "the text given"};
 
 static void crashAt(int32_t cause) {

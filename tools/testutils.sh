@@ -8,32 +8,119 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=${IDRIS_LLVM_ROOT:-$(CDPATH= cd -- "$here/.." && pwd)}
 export IDRIS_LLVM_ROOT=$root
 
+. "$root/tools/toolchain.sh"
+
 work=${TMPDIR:-/tmp}/idris-llvm-test-$$
 mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT INT TERM
 
+export IDRIS_LLVM_RUNTIME_DIR="${IDRIS_LLVM_RUNTIME_DIR:-$IDRIS_LLVM_HOSTED/runtime}"
+
 say() { printf '%s\n' "$*"; }
 
+# The program's own standard error, and none of what a shell says of a
+# child a signal ended, which differs from one shell to the next.
 bounded() {
-  # Prefer GNU timeout / gtimeout when present; otherwise run bare.
-  if command -v timeout >/dev/null 2>&1; then
-    timeout "${IDRIS_LLVM_TEST_TIMEOUT:-30}" "$@"
-  elif command -v gtimeout >/dev/null 2>&1; then
-    gtimeout "${IDRIS_LLVM_TEST_TIMEOUT:-30}" "$@"
-  else
-    "$@"
+  if command -v timeout > /dev/null 2>&1; then
+    set -- timeout "${step_limit:-${IDRIS_LLVM_TEST_TIMEOUT:-30}}" "$@"
+  elif command -v gtimeout > /dev/null 2>&1; then
+    set -- gtimeout "${step_limit:-${IDRIS_LLVM_TEST_TIMEOUT:-30}}" "$@"
   fi
+  ( sh -c '( exec "$@" 2>&3 ); exit $?' _ "$@" 2> /dev/null ) 3>&2
 }
 
+show() {
+  for shown_file; do sed 's/^/  | /' "$shown_file"; done
+}
+
+# The Idris the toolchain built, with every patch it carries and none of the
+# caller's package settings; it reads the packages of $packages, where a
+# test sets it.
+pinned_idris() {
+  (unset IDRIS2_PREFIX IDRIS2_PATH IDRIS2_PACKAGE_PATH IDRIS2_DATA IDRIS2_LIBS
+   [ -z "${packages:-}" ] || export IDRIS2_PACKAGE_PATH="$packages"
+   export PATH="$chez_prefix/bin:$PATH" CHEZ="$chez_prefix/bin/scheme"
+   bounded "$idris2" "$@")
+}
+
+# compile_program SOURCE NAME: SOURCE compiled beside itself to
+# build/exec/NAME; its exit status in $compiled, what it said in
+# compile.out and compile.err.
+compile_program() {
+  mkdir -p "$(dirname "$1")/build/exec"
+  (cd "$(dirname "$1")" && bounded "$idris_llvm" --prefix "$checkout_prefix" --tool-processes=1 \
+    -o "build/exec/$2" "$(basename "$1")") > "$work/compile.out" 2> "$work/compile.err"
+  compiled=$?
+}
+
+# run_program NAME PROGRAM INPUT: its exit status in $ran, its streams in
+# NAME.out and NAME.err.
+run_program() {
+  bounded "$2" < "$3" > "$work/$1.out" 2> "$work/$1.err"
+  ran=$?
+}
+
+# runtime_fact NAME: what the build recorded of its runtime under NAME, in
+# $runtime_fact_value.
+runtime_fact() {
+  runtime_fact_value=$(cat "$IDRIS_LLVM_HOSTED/runtime/$1" 2> /dev/null) && return 0
+  say "FAIL: the build did not write runtime/$1"
+  return 1
+}
+
+# request SOURCE: SOURCE through the frontend alone, its request written
+# beside it; its exit status in $requested, what it said in request.log.
+request() {
+  (cd "$(dirname "$1")" && bounded "$idris_llvm" --prefix "$checkout_prefix" \
+    --emit=request -o request.uir "$(basename "$1")") > "$work/request.log" 2>&1
+  requested=$?
+}
+
+copy_fixture() {
+  mkdir -p "$2"
+  (cd "$here/$1" && find . -name build -prune -o -type f -name '*.idr' -print) | while read -r fixture_file; do
+    mkdir -p "$2/$(dirname "$fixture_file")"
+    cp "$here/$1/$fixture_file" "$2/$fixture_file"
+  done
+}
+
+# build_program SOURCE OUT [INPUT...]: a C or C++ program linked with the
+# runtime this build made, the checked one unless SOURCE states a shipped
+# program's record (shipped.h), or with the one IDRIS_RT_TEST_ARCHIVE names.
 build_program() {
-  src=$1 out=$2
+  source_file=$1 out=$2
   shift 2
-  archive=${IDRIS_RT_TEST_ARCHIVE:-"$root/build/dev/runtime/libidris_rt_checked.a"}
+  if grep -q '^#include "shipped.h"' "$source_file"; then variant=; else variant=_checked; fi
+  archive=${IDRIS_RT_TEST_ARCHIVE:-"$IDRIS_LLVM_HOSTED/runtime/libidris_rt$variant.a"}
   if [ ! -f "$archive" ]; then
-    say "SKIP: runtime archive not built yet ($archive)"
+    say "FAIL: no runtime archive ($archive)"
     return 1
   fi
-  cc=${IDRIS_LLVM_PINNED_CC:-${CC:-cc}}
-  "$cc" -O2 -I"$root/runtime" -I"$root/tools/prop" -o "$out" "$src" "$@" "$archive" ||
-    { say "FAIL: could not compile $src"; return 1; }
+  inputs=
+  for input; do
+    case $input in
+      *.cc)
+        runtime_compile "$llvm_bin/clang++" -std=c++26 -Wold-style-cast -c "$input" \
+          -o "$work/$(basename "$input").o" || { say "FAIL: could not compile $input"; return 1; }
+        inputs="$inputs $work/$(basename "$input").o" ;;
+      *) inputs="$inputs $input" ;;
+    esac
+  done
+  case $source_file in
+    *.c) set -- "$llvm_bin/clang" -std=c11 ;;
+    *) set -- "$llvm_bin/clang++" -std=c++26 -Wold-style-cast \
+         -isystem "$toolchain/llvm-project/compiler-rt/include" ;;
+  esac
+  # shellcheck disable=SC2086
+  runtime_compile "$@" -o "$out" "$source_file" $inputs "$archive" "$sysroot/usr/lib/libgmp.a" ||
+    { say "FAIL: could not compile $source_file"; return 1; }
+}
+
+runtime_compile() {
+  runtime_cc=$1
+  shift
+  "$runtime_cc" -O2 -Wall -Wextra -Werror -UNDEBUG -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE \
+    ${variant:+-DIDRIS_RT_CHECKED=1} -DIDRIS_RT_THREADS=One \
+    -I"$root/tools/prop" -I"$root/runtime" -I"$root/runtime/Tables" \
+    -isystem "$sysroot/usr/include" "$@"
 }

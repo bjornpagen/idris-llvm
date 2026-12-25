@@ -10,15 +10,10 @@
 # at least 4 GiB, so that no 32-bit value read as an address is mapped.
 # Each check is shown refusing tables planted to break it.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-build=${idris_llvm%/core/idris-llvm}
-page=$(cat "$build/runtime/page-size" 2> /dev/null)
-case $page in
-  '' | *[!0-9]*)
-    say "the build records no page size ($build/runtime/page-size)"
-    exit 0 ;;
-esac
+runtime_fact page-size || exit 1
+page=$runtime_fact_value
 program=$work/start
-build_program "$root/tests/page-size-mismatch/start.c" "$program" || exit "$?"
+build_program "$root/tests/runtime-start/start.c" "$program" || exit "$?"
 
 # Each loaded segment as `NAME ADDRESS OFFSET ALIGN` (decimal; ALIGN 0 where
 # the format has none), from the object format's own headers.

@@ -273,6 +273,7 @@ mentionsArrayCore (Bind _ _ (Pi _ _ _ d) sc) = mentionsArrayCore d || mentionsAr
 mentionsArrayCore (TDelayed _ _ t)           = mentionsArrayCore t
 mentionsArrayCore _                          = False
 
+export
 ctorErasedArgFlags : {auto c : Ref Ctxt Defs} -> Name -> Nat -> Core (Maybe (List Bool))
 ctorErasedArgFlags cn ar = do
   defs <- get Ctxt

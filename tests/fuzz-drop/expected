@@ -1,3 +1,0 @@
-the checker's own checks: each holds on the runner
-drop: every build compiles, runs, exits 0 and writes nothing on stderr: ok
-drop: each case prints its model: ok
