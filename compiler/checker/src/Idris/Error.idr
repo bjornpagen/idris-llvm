@@ -119,7 +119,6 @@ mutual
   eqError (LexFail fc1 x1) (LexFail fc2 x2) = fc1 == fc2 && x1 == x2
   eqError (ParseFail xs1) (ParseFail xs2) = xs1 == xs2
   eqError (ModuleNotFound fc1 x1) (ModuleNotFound fc2 x2) = fc1 == fc2 && x1 == x2
-  eqError (CyclicImports xs1) (CyclicImports xs2) = xs1 == xs2
   eqError TooDeep TooDeep = True
   eqError (InternalError x1) (InternalError x2) = x1 == x2
   eqError (Unsupported fc1 r1) (Unsupported fc2 r2) = fc1 == fc2 && r1 == r2
@@ -784,9 +783,6 @@ perrorRaw (ParseFail errs)
 perrorRaw (ModuleNotFound fc ns)
     = pure $ errorDesc ("Module" <++> annotate FileCtxt (pretty0 ns) <++> reflow "not found")
         <+> line <+> !(ploc fc)
-perrorRaw (CyclicImports ns)
-    = pure $ errorDesc (reflow "Module imports form a cycle" <+> colon)
-        <++> concatWith (surround " -> ") (pretty0 <$> ns)
 perrorRaw TooDeep = pure $ errorDesc (reflow "Internal error: a read back went deeper than it may")
 perrorRaw (InternalError str) = pure $ errorDesc (reflow "INTERNAL ERROR" <+> colon) <++> pretty0 str
 perrorRaw (Unsupported fc r)

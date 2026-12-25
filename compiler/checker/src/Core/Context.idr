@@ -1031,7 +1031,6 @@ onNamesError to gam (LitFail fc) = pure (LitFail fc)
 onNamesError to gam (LexFail fc x) = pure (LexFail fc x)
 onNamesError to gam (ParseFail xs) = pure (ParseFail xs)
 onNamesError to gam (ModuleNotFound fc x) = pure (ModuleNotFound fc x)
-onNamesError to gam (CyclicImports xs) = pure (CyclicImports xs)
 onNamesError to gam TooDeep = pure TooDeep
 onNamesError to gam (InternalError x) = pure (InternalError x)
 onNamesError to gam (Unsupported fc r) = pure (Unsupported fc r)

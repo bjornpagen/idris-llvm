@@ -171,7 +171,7 @@ reportGoals report = do
         _ => pure ()
 
 data Discovery = Declared (Maybe FileName) | Visiting | Settled
-data Work = Discover ModuleIdent | Finish PlannedMod
+data Work = Discover FC ModuleIdent | Finish PlannedMod
 
 resolveSnapshotSource : {auto c : Ref Ctxt Defs} ->
                         SourceSnapshot ->
@@ -207,25 +207,25 @@ walkSnapshot : {auto c : Ref Ctxt Defs} ->
                Core (List PlannedMod)
 walkSnapshot snap roots =
   let declared = foldr (\(nm, mp), acc => SortedMap.insert nm (Declared mp) acc) SortedMap.empty roots
-  in go (map (Discover . fst) roots) declared []
+  in go (map (Discover EmptyFC . fst) roots) declared []
   where
     active : Work -> Maybe ModuleIdent
     active (Finish m)   = Just m.modIdent
-    active (Discover _) = Nothing
+    active (Discover _ _) = Nothing
 
     go : List Work -> SortedMap ModuleIdent Discovery -> List PlannedMod -> Core (List PlannedMod)
     go [] _ done = pure (reverse done)
     go (Finish m :: rest) seen done =
       go rest (SortedMap.insert m.modIdent Settled seen) (m :: done)
-    go (Discover ident :: rest) seen done =
+    go (Discover loc ident :: rest) seen done =
       case SortedMap.lookup ident seen of
         Just Settled => go rest seen done
         Just Visiting =>
           let chain = takeWhile (/= ident) (mapMaybe active rest)
-          in throw (CyclicImports (ident :: reverse chain ++ [ident]))
+          in throw (GenericMsg loc ("Module imports form a cycle: " ++ joinBy " -> " (map show (ident :: reverse chain ++ [ident]))))
         Just (Declared file) => do
           Just source <- resolveSnapshotSource snap file ident
-            | Nothing => throw (ModuleNotFound EmptyFC ident)
+            | Nothing => throw (ModuleNotFound loc ident)
           expand source
         Nothing => do
           Just source <- resolveSnapshotSource snap Nothing ident
@@ -235,9 +235,8 @@ walkSnapshot snap roots =
         expand : (String, SourceBuf, Bool) -> Core (List PlannedMod)
         expand (path, sb, isOv) = do
           header <- headerFrom path ident sb
-          let deps = map (.path) header.imports
-              close = Finish (MkPlannedMod path ident sb header.imports isOv)
-          go (foldr ((::) . Discover) (close :: rest) deps)
+          let close = Finish (MkPlannedMod path ident sb header.imports isOv)
+          go (map (\i => Discover i.loc i.path) header.imports ++ close :: rest)
              (SortedMap.insert ident Visiting seen) done
 
 ------------------------------------------------------------------------------
