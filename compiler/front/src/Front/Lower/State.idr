@@ -715,8 +715,8 @@ public export total
 requireCtor : Loc -> IntMap SumInfo -> Nat -> Nat -> Either FrontErr CtorInfo
 requireCtor loc sums sid cid = case lookup (cast sid) sums >>= Data.List.find (\ci => ci.ctorId == cid) . (.ctors) of
   Just ci => Right ci
-  Nothing => Left (ErrDiag (MkDiag RefType ("missing constructor " ++ show cid ++ " of sum#" ++ show sid)
-                             loc "check the generated constructor layout"))
+  Nothing => Left (refuseAt RefType loc ("missing constructor " ++ show cid ++ " of sum#" ++ show sid)
+                     "check the generated constructor layout")
 
 public export
 mkNS : {auto c : Ref Ctxt Defs} -> List String -> Core Namespace

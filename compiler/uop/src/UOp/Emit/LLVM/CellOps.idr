@@ -24,8 +24,8 @@ import UOp.Emit.LLVM.Drop
 %hide Prelude.(>>)
 %default total
 
-storeCtorFieldsWithHoles : EmitCtx s -> LlvmVal -> CtorLayout -> List LlvmVal -> Bits64 -> Bits64 -> ST s ()
-storeCtorFieldsWithHoles ctx cell cl vals keepMask holesMask = go 0 (length (ctorFields cl)) 0
+storeCtorFieldsWithHoles : EmitCtx s -> UOpNode -> LlvmVal -> CtorLayout -> List LlvmVal -> Bits64 -> Bits64 -> ST s ()
+storeCtorFieldsWithHoles ctx nd cell cl vals keepMask holesMask = go 0 (length (ctorFields cl)) 0
   where
     hasBit : Bits64 -> Nat -> Bool
     hasBit m i = i < 64 && prim__and_Bits64 (prim__shr_Bits64 m (cast i)) 1 /= 0
@@ -39,7 +39,7 @@ storeCtorFieldsWithHoles ctx cell cl vals keepMask holesMask = go 0 (length (cto
         (Just slot, Just fv) => do
           whenST (slot.byteSize /= 0) (storeInv ctx fv cell slot.byteOffset (max (alignBytes slot.align) 1))
           go (S i) rem (S srcPos)
-        _ => recordError ctx.mod "constructor field slot/operand mismatch"
+        _ => recordError ctx.mod (malformed nd)
 
 storeBufferHeader : EmitCtx s -> LlvmVal -> ST s ()
 storeBufferHeader ctx cell = do
@@ -102,132 +102,109 @@ buildBitPacked ctx bw items =
                 Just acc => emitBinOp ctx "or" acc piece
       go (Just next) rest
 
-public export emitCon : EmitCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitCon ctx nd srcs = case nd.instr of
-  InstCon sid cid formation => do
-    let msi = findSum sid ctx.mod.layouts
-    case msi >>= (\si => map (\cl => (si, cl)) (findCtor cid si)) of
-      Nothing => failEmitVal ctx "Op::Con unknown sum/ctor layout"
-      Just (si, cl) => do
-        let static = isStaticCell nd
-        case si.repr of
-          SLNullPtrOption atomCid _ pIdx pty =>
-            if cid == atomCid then pure (nullOptionVal pty)
-            else case listNth pIdx srcs of
-              Just fv => pure fv
-              Nothing => failEmitVal ctx "SLNullPtrOption missing payload operand"
-          SLScalarNiche atomCid _ pIdx _ nw hi =>
-            let bw = widthBits nw in
-            if cid == atomCid then pure (mkConstInt bw hi)
-            else case listNth pIdx srcs of
-              Just fv => case asConstInt fv of
-                Just n  => pure (mkConstInt bw n)
-                Nothing => emitCastInst ctx "zext" fv (LInt bw)
-              Nothing => failEmitVal ctx "SLScalarNiche missing payload operand"
-          SLScalarEither _ idx0 hi0 _ idx1 pw _ =>
-            let bw    = widthBits pw
-                dstTy = LInt bw
-            in if cid == 0 then
-                 case listNth idx0 srcs of
-                   Just fv => case asConstInt fv of
-                     Just n  => pure (mkConstInt bw n)
-                     Nothing => emitCastInst ctx "zext" fv dstTy
-                   Nothing => failEmitVal ctx "SLScalarEither missing left operand"
-               else
-                 case listNth idx1 srcs of
-                   Just fv => case asConstInt fv of
-                     Just n  => pure (mkConstInt bw (n + hi0))
-                     Nothing => do
-                       ext <- emitCastInst ctx "zext" fv dstTy
-                       emitBinOpFlags ctx "add" "nuw" ext (mkConstInt bw hi0)
-                   Nothing => failEmitVal ctx "SLScalarEither missing right operand"
-          SLBitPacked slots pw _ =>
-            case pickBitSrcs slots srcs of
-              Just picked => buildBitPacked ctx (widthBits pw) picked
-              Nothing     => failEmitVal ctx "SLBitPacked field operand mismatch"
-          SLInlineProd slots _ =>
-            case pickInlineSrcs slots srcs of
-              Just picked => buildInlineStruct ctx (llvmTy ctx.mod.layouts (TSum sid)) picked
-              Nothing => failEmitVal ctx "SLInlineProd field operand mismatch"
-          SLInlineOption atomCid _ slots _ =>
-            let stTy = llvmTy ctx.mod.layouts (TSum sid) in
-            if cid == atomCid then
-              if static then pure (mkConst stTy "zeroinitializer")
-              else emitInsertValue ctx (poisonVal stTy) (mkConstInt 8 0) 0
-            else case pickInlineSrcs slots srcs of
-              Just picked => buildInlineStruct ctx stTy (mkConstInt 8 1 :: picked)
-              Nothing => failEmitVal ctx "SLInlineOption field operand mismatch"
-          SLInlineEither _ idx0 _ idx1 _ =>
-            let stTy = llvmTy ctx.mod.layouts (TSum sid)
-                idx = if cid == 0 then idx0 else idx1
-            in case listNth idx srcs of
-              Just fv => buildInlineStruct ctx stTy [mkConstInt 8 (cast cid), fv]
-              Nothing => failEmitVal ctx "SLInlineEither field operand mismatch"
-          _ => do
-            -- Ownership has already excluded immortal cells from reference counting.
-            let True = not static || (length srcs == length (ctorFields cl) && all isConstVal srcs)
-              | False => failEmitVal ctx ("static constructor lost its constant fields at v" ++ show nd.nodeId)
-            ifST (ctorIsAtom cl)
-              (atomConstant ctx si cl)
-              (ifST static
-                 (emitStaticCellConstant ctx.mod cl srcs)
-                 (do cell <- emitAllocCell ctx (ci64 (ctorTotalBytes cl))
-                     initCtorHeader ctx cell cl
-                     storeCtorFieldsWithHoles ctx cell cl srcs 0 (holeMask formation)
-                     pure cell))
-  _ => failEmitVal ctx ("expected constructor at v" ++ show nd.nodeId)
+public export emitCon : EmitCtx s -> UOpNode -> (sid, cid : Nat) -> Formation -> List LlvmVal -> ST s LlvmVal
+emitCon ctx nd sid cid formation srcs = do
+  let Just (si, cl) = sumCtor ctx.mod.layouts sid cid
+    | Nothing => failEmitVal ctx (ErrTypeMismatch nd.nodeId (TCRUnknownCtor (TSum sid) (cast cid)))
+  let static = isStaticCell nd
+  case si.repr of
+    SLNullPtrOption atomCid _ pIdx pty =>
+      if cid == atomCid then pure (nullOptionVal pty) else field pIdx pure
+    SLScalarNiche atomCid _ pIdx _ nw hi =>
+      if cid == atomCid then pure (mkConstInt (widthBits nw) hi) else field pIdx (widen (widthBits nw) 0)
+    SLScalarEither _ idx0 hi0 _ idx1 pw _ =>
+      if cid == 0 then field idx0 (widen (widthBits pw) 0) else field idx1 (widen (widthBits pw) hi0)
+    SLBitPacked slots pw _ => given (pickBitSrcs slots srcs) (buildBitPacked ctx (widthBits pw))
+    SLInlineProd slots _ => given (pickInlineSrcs slots srcs) struct
+    SLInlineOption atomCid _ slots _ =>
+      if cid /= atomCid then given (pickInlineSrcs slots srcs) (\vs => struct (mkConstInt 8 1 :: vs))
+      else if static then pure (mkConst structTy "zeroinitializer")
+      else emitInsertValue ctx (poisonVal structTy) (mkConstInt 8 0) 0
+    SLInlineEither _ idx0 _ idx1 _ =>
+      field (if cid == 0 then idx0 else idx1) (\v => struct [mkConstInt 8 (cast cid), v])
+    _ => do
+      -- Ownership has already excluded immortal cells from reference counting.
+      let True = not static || (length srcs == length (ctorFields cl) && all isConstVal srcs)
+        | False => bad
+      ifST (ctorIsAtom cl)
+        (atomConstant ctx nd.nodeId si cl)
+        (ifST static
+           (emitStaticCellConstant ctx.mod cl srcs)
+           (do cell <- emitAllocCell ctx (ci64 (ctorTotalBytes cl))
+               initCtorHeader ctx cell cl
+               storeCtorFieldsWithHoles ctx nd cell cl srcs 0 (holeMask formation)
+               pure cell))
+  where
+    bad : ST s LlvmVal
+    bad = failEmitVal ctx (malformed nd)
 
-public export emitReuse : EmitCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitReuse ctx nd srcs = case (nd.instr, srcs) of
-  (InstReuse sid cid plan, tok :: fieldVals) => do
-    let msi = findSum sid ctx.mod.layouts
-    case msi >>= (\si => map (\cl => (si, cl)) (findCtor cid si)) of
-      Nothing => failEmitVal ctx "Op::Reuse unknown sum/ctor layout"
-      Just (si, cl) => do
-        let recycle = do
-              cell <- emitLaunderInvGroup ctx tok
-              unlessST (keepsTag plan) (storeCtorTag ctx cell cl)
-              storeCtorFieldsWithHoles ctx cell cl fieldVals (reuseMask plan) (reuseHoleMask plan)
-              pure cell
-        ifST (ctorIsAtom cl)
-          (do fn <- declFreeRt ctx.mod "idris_rt_free_maybe_token" [lPtr] False
-              _ <- emitCall ctx CCC lVoid fn [tok]
-              atomConstant ctx si cl)
-          (ifST (needsToken plan) recycle $ do
-             hasTok <- emitICmp ctx "ne" tok nullPtr
-             emitIfElseValue ctx hasTok "reuse" recycle $ do
-               -- A missing token preserves no fields. Reuse operands include
-               -- every logical field, even those unchanged on the hot path.
-               fresh <- emitAllocCell ctx (ci64 (ctorTotalBytes cl))
-               initCtorHeader ctx fresh cl
-               storeCtorFieldsWithHoles ctx fresh cl fieldVals 0 (reuseHoleMask plan)
-               pure fresh)
-  _ => failEmitVal ctx ("Op::Reuse malformed operands at v" ++ show nd.nodeId)
+    structTy : LlvmTy
+    structTy = llvmTy ctx.mod.layouts (TSum sid)
 
-public export emitHole : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitHole fc nd srcs = let ctx = fc.emit in case nd.instr of
-  InstHole HoleRoot => do
-    THolePtr el <- pure nd.ty | _ => failEmitVal ctx "missing TRMC destination type"
+    struct : List LlvmVal -> ST s LlvmVal
+    struct vs = buildInlineStruct ctx structTy vs
+
+    given : Maybe a -> (a -> ST s LlvmVal) -> ST s LlvmVal
+    given picked k = maybe bad k picked
+
+    field : Nat -> (LlvmVal -> ST s LlvmVal) -> ST s LlvmVal
+    field i = given (listNth i srcs)
+
+    widen : Nat -> Integer -> LlvmVal -> ST s LlvmVal
+    widen bw base v = case asConstInt v of
+      Just n  => pure (mkConstInt bw (n + base))
+      Nothing => do
+        ext <- emitCastInst ctx "zext" v (LInt bw)
+        if base == 0 then pure ext else emitBinOpFlags ctx "add" "nuw" ext (mkConstInt bw base)
+
+public export emitReuse : EmitCtx s -> UOpNode -> (sid, cid : Nat) -> ReusePlan -> List LlvmVal -> ST s LlvmVal
+emitReuse ctx nd sid cid plan srcs = do
+  let tok :: fieldVals = srcs | [] => failEmitVal ctx (malformed nd)
+  let Just (si, cl) = sumCtor ctx.mod.layouts sid cid
+    | Nothing => failEmitVal ctx (ErrTypeMismatch nd.nodeId (TCRUnknownCtor (TSum sid) (cast cid)))
+  let recycle = do
+        cell <- emitLaunderInvGroup ctx tok
+        unlessST (keepsTag plan) (storeCtorTag ctx cell cl)
+        storeCtorFieldsWithHoles ctx nd cell cl fieldVals (reuseMask plan) (reuseHoleMask plan)
+        pure cell
+  ifST (ctorIsAtom cl)
+    (do fn <- declFreeRt ctx.mod "idris_rt_free_maybe_token" [lPtr] False
+        _ <- emitCall ctx CCC lVoid fn [tok]
+        atomConstant ctx nd.nodeId si cl)
+    (ifST (needsToken plan) recycle $ do
+       hasTok <- emitICmp ctx "ne" tok nullPtr
+       emitIfElseValue ctx hasTok "reuse" recycle $ do
+         -- A missing token preserves no fields. Reuse operands include
+         -- every logical field, even those unchanged on the hot path.
+         fresh <- emitAllocCell ctx (ci64 (ctorTotalBytes cl))
+         initCtorHeader ctx fresh cl
+         storeCtorFieldsWithHoles ctx nd fresh cl fieldVals 0 (reuseHoleMask plan)
+         pure fresh)
+
+public export emitHole : FnCtx s -> UOpNode -> HoleKind -> List LlvmVal -> ST s LlvmVal
+emitHole fc nd kind srcs = let ctx = fc.emit in case kind of
+  HoleRoot => do
+    THolePtr el <- pure nd.ty | _ => bad
     let elTy = llvmTy ctx.mod.layouts el
     slot <- emitEntryAlloca ctx "trmc.root" elTy 0
     storeAt ctx (mkConst elTy "zeroinitializer") slot 0 0
     pure slot
-  InstHole (HoleField fIdx) => case (nd.src, srcs) of
+  HoleField fIdx => case (nd.src, srcs) of
     (sId :: _, s0 :: _) => do
-      Just src <- lookupNatMap fc.nodeMap sId
-        | Nothing => failEmitVal ctx "missing TRMC destination constructor"
-      let Just slot = holeSlot ctx.mod.layouts src fIdx
-        | Nothing => failEmitVal ctx "missing TRMC destination slot"
+      Just src <- lookupNatMap fc.nodeMap sId | Nothing => failEmitVal ctx (ErrMissingNode sId)
+      let Just slot = holeSlot ctx.mod.layouts src fIdx | Nothing => bad
       gep8 ctx s0 slot.byteOffset
-    _ => failEmitVal ctx "Op::Hole Field missing cell operand"
-  InstHole HoleFill => case srcs of
-    (hp :: val :: _) => do storeAt ctx val hp 0 0; pure unitVal
-    _ => failEmitVal ctx "Op::Hole Fill missing operands"
-  InstHole HoleTake => case srcs of
-    (hp :: _) => loadAt ctx (llvmTy ctx.mod.layouts nd.ty) hp 0 0
-    _ => failEmitVal ctx "Op::Hole Take missing operand"
-  _ => failEmitVal ctx ("expected hole instruction at v" ++ show nd.nodeId)
+    _ => bad
+  HoleFill => case srcs of
+    [hp, val] => do storeAt ctx val hp 0 0; pure unitVal
+    _ => bad
+  HoleTake => case srcs of
+    [hp] => loadAt ctx (llvmTy ctx.mod.layouts nd.ty) hp 0 0
+    _ => bad
   where
+    bad : ST s LlvmVal
+    bad = failEmitVal fc.emit (malformed nd)
+
     -- A hole belongs to the allocating constructor. Another variant can
     -- put a field with the same logical index at a different offset.
     holeSlot : LayoutTable -> UOpNode -> Nat -> Maybe FieldSlot
@@ -236,9 +213,7 @@ emitHole fc nd srcs = let ctx = fc.emit in case nd.instr of
         InstCon s c _ => Just (s, c)
         InstReuse s c _ => Just (s, c)
         _ => Nothing
-      info <- findSum sid layouts
-      ctor <- findCtor cid info
-      findLogicalField fi ctor
+      sumCtor layouts sid cid >>= findLogicalField fi . snd
 
 -- Frame bases have word alignment. Omitting align would promise the
 -- native ABI alignment of a wide vector or product, even after an odd
@@ -251,11 +226,10 @@ frameAlignment off = case prim__and_Bits64 (cast off) 7 of
   6 => 2
   _ => 1
 
-public export emitFrameOp : EmitCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitFrameOp ctx nd srcs = do
-  let InstFrameOp fk n = nd.instr | _ => failEmitVal ctx "expected frame operation"
+public export emitFrameOp : EmitCtx s -> UOpNode -> FrameKind -> Nat -> List LlvmVal -> ST s LlvmVal
+emitFrameOp ctx nd fk n srcs = do
   let addr = \v => if v.ty == lI64 then Just v else Nothing
-  let Just op = frameAccess addr fk n nd.ty srcs | _ => failEmitVal ctx "invalid frame operation"
+  let Just op = frameAccess addr fk n nd.ty srcs | _ => failEmitVal ctx (malformed nd)
   case op of
     FrameEnter bytes => pointer "idris_rt_frame_push" [lI64] [ci64 bytes]
     FrameCursor => pointer "idris_rt_frame_top" [] []
@@ -314,16 +288,17 @@ emitCaf : FnCtx s -> UOpNode -> LlvmVal -> ST s LlvmVal
 emitCaf fc nd input = do
   let ctx = fc.emit
       mdl = ctx.mod
+      invalid = failEmitVal ctx (ErrTypeMismatch nd.nodeId TCRInvalidCafInit)
   let True = mdl.shardRole /= ShardMultiLeaf && not mdl.opts.emitNvptxIr && hwBackend mdl.opts.target.hw /= BackendWasm64
-    | False => failEmitVal ctx "CAF outside the native root compilation unit"
-  let [u] = nd.src | _ => failEmitVal ctx "missing CAF initializer"
+    | False => failEmitVal ctx (ErrPhaseViolation PhPostFrames nd.op nd.nodeId)
+  let [u] = nd.src | _ => invalid
   seed <- lookupNatMap fc.nodeMap u
   let Just (sid, cid) = cafIdentity (const seed) nd
-    | Nothing => failEmitVal ctx "invalid CAF initializer"
+    | Nothing => invalid
   let ty = TSum sid
       stride = (slotLayout mdl.layouts ty).slotStride
   let True = isConstVal input && input.ty == llvmTy mdl.layouts ty && stride <= wordBytes
-    | False => failEmitVal ctx "CAF requires a constant sum slot"
+    | False => invalid
   let name = "__idris_caf_s" ++ show sid ++ "_c" ++ show cid
       cell = mkConst lPtr (llvmGlobalRef name)
   (seen, roots) <- readSTRef mdl.cafGlobals
@@ -353,7 +328,7 @@ emitAlloc fc nd input require =
       pure cell
     (_, TBuffer)      => sequenceOf byteSlot
     (_, TLArray _ el) => sequenceOf (slotLayout lays el)
-    _            => failEmitVal ctx "invalid allocation type"
+    _            => failEmitVal ctx (malformed nd)
 
 -- Keep the typed operand and LLVM value paired until the access has
 -- determined which one is the address, index and replacement value.
@@ -383,9 +358,9 @@ emitBufferAccess : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
 emitBufferAccess fc nd srcs = do
   let ctx = fc.emit
   Just operands <- bufferOperands fc nd.src srcs
-    | Nothing => failEmitVal ctx ("missing buffer operands for v" ++ show nd.nodeId)
+    | Nothing => failEmitVal ctx (malformed nd)
   Just access <- pure (viewBufferAccess nd.instr nd.ty operands)
-    | Nothing => failEmitVal ctx ("invalid buffer access at v" ++ show nd.nodeId)
+    | Nothing => failEmitVal ctx (malformed nd)
   (ptr, al) <- slotAddress ctx access
   let t = access.elementTy
       lt = llvmTy ctx.mod.layouts t

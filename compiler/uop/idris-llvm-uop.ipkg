@@ -20,6 +20,7 @@ modules
   , UOp.Module
   , UOp.Op
   , UOp.Typed
+  , UOp.Refusal
   , UOp.Switch
   , UOp.HashName
   , UOp.DisplayName

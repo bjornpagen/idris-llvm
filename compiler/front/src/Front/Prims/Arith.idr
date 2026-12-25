@@ -39,7 +39,7 @@ emitStrPutPart loc bld val b0 = case tyOfNode b0 val of
   Just (TInt _ s) => do
     (w64, b1) <- emitIntConvert loc W64 s val b0
     emitBuiltin loc (case s of Signed => SymStrPutI; Unsigned => SymStrPutU) [bld, w64] b1
-  _ => Left (ErrDiag (MkDiag RefType ("cannot format v" ++ show val) loc "supply a string, character or number"))
+  _ => Left (refuseAt RefType loc ("cannot format v" ++ show val) "supply a string, character or number")
   where
     append : BuiltinSym -> Either FrontErr (UOpId, FnBuilder)
     append sym = emitBuiltin loc sym [bld, val] b0

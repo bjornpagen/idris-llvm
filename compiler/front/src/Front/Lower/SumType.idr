@@ -1015,7 +1015,7 @@ mutual
           else failE (refuse RefDependentField fc ("constructor " ++ show ctorName ++ " stores a non-erased Type field")
                       "mark type fields as quantity 0 or hoist them to data type parameters")
         ndom => case !(lowerTypeTerm fc ndom) of
-          Left (ErrDiag (MkDiag RefPolymorphism what _ _)) =>
+          Left (ErrDiag (MkDiag (MkRefusal RefPolymorphism what _) _)) =>
             failE (refuse RefDependentField fc ("dependent field in constructor " ++ show ctorName ++ ": " ++ what)
                      "make the field type depend only on uniform data type parameters")
           Left e    => failE e

@@ -327,7 +327,7 @@ checkOperands b ids expected label = do
   unless (actual == expected) $ Left (ErrSignature label expected actual)
 
 badOperand : Loc -> String -> FrontErr
-badOperand loc msg = ErrDiag (MkDiag RefType msg loc "check the primitive's operands and their types")
+badOperand loc msg = refuseAt RefType loc msg "check the primitive's operands and their types"
 
 atSite : Loc -> Either RegionError a -> Either FrontErr a
 atSite loc = either (Left . badOperand loc . show) Right

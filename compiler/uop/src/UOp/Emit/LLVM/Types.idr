@@ -381,7 +381,7 @@ record STFnBuf (0 s : Type) where
   curBlockRef  : STRef s (STBlock s)
   blocks       : STVec s (STBlock s)
   entryAllocas : STVec s String
-  dbgSuffix    : Maybe String
+  dbgSuffix    : String
 
 public export
 forEachVecST : STVec s a -> (a -> ST s ()) -> ST s ()
@@ -405,7 +405,7 @@ newSTFnBuf hdr initDbgLoc = do
   bs <- newSTVec 8
   _ <- pushSTVec bs bb0
   as <- newSTVec 4
-  pure (MkSTFnBuf hdr nr cb bs as (map (\lid => ", !dbg !" ++ show lid) initDbgLoc))
+  pure (MkSTFnBuf hdr nr cb bs as (maybe "" (\lid => ", !dbg !" ++ show lid) initDbgLoc))
 
 ||| Reusable per-function lowering scratch tables allocated once per module and
 ||| cleared on entry and exit of each function via `withFnCtx`.
@@ -540,7 +540,7 @@ record ModCtx (0 s : Type) where
   uniqueCounterRef    : STRef s Nat
   shardRole           : ShardRole
   helperVis           : HelperVis
-  errRef              : STRef s (Maybe String)
+  errRef              : STRef s (Maybe AdmitError)
   scratch             : FnScratch s
 
 ||| Active-function builder context: pairs module state with a live `STFnBuf`
@@ -694,10 +694,16 @@ classifyFnTiersST uir = do
     pure ())
   pure tiers
 
-ctorCellBytes : LayoutTable -> Nat -> Nat -> Maybe Nat
-ctorCellBytes lays sid cid = do
+public export
+sumCtor : LayoutTable -> (sid, cid : Nat) -> Maybe (SumLayoutInfo, CtorLayout)
+sumCtor lays sid cid = do
   si <- findSum sid lays
   cl <- findCtor cid si
+  Just (si, cl)
+
+ctorCellBytes : LayoutTable -> Nat -> Nat -> Maybe Nat
+ctorCellBytes lays sid cid = do
+  (_, cl) <- sumCtor lays sid cid
   if ctorIsAtom cl then Nothing else Just (ctorTotalBytes cl)
 
 markUnsizedCtor : SumTable s (UnsizedCells s) -> STRef s Bool -> Nat -> Nat -> ST s Bool
@@ -1012,7 +1018,7 @@ newModCtxFromShared uir lays opts shared fnHint = do
   attrGroupMapRef <- newSTRef (the (StrMap Nat) smEmpty)
   attrGroupList <- newSTVec 16
   uniqueCounterRef <- newSTRef (the Nat 0)
-  errRef <- newSTRef (the (Maybe String) Nothing)
+  errRef <- newSTRef (the (Maybe AdmitError) Nothing)
   pure (MkModCtx uir lays opts shared.unsizedCells shared.fnSigsByIdx shared.fnSigByName shared.fnOptTiers
           externSeenRef externDecls globals helperFns emittedFns nvptxKernels
           strPoolRef textPoolRef atomPool
@@ -1058,18 +1064,20 @@ withInlineScope fc act = do
 -- 6. Module-Level and Hot Per-Function IR Builder Primitives
 
 public export
-recordError : ModCtx s -> String -> ST s ()
-recordError mod msg = do
-  cur <- readSTRef mod.errRef
-  whenST (isNothing cur) (writeSTRef mod.errRef (Just msg))
+recordRefusal : ModCtx s -> AdmitError -> ST s ()
+recordRefusal mod err = modifySTRef mod.errRef (<|> Just err)
+
+public export
+recordError : ModCtx s -> VerifyError -> ST s ()
+recordError mod = recordRefusal mod . ErrAdmitVerify
 
 public export
 hasError : ModCtx s -> ST s Bool
 hasError mod = do cur <- readSTRef mod.errRef; pure (isJust cur)
 
 public export
-failEmitVal : EmitCtx s -> String -> ST s LlvmVal
-failEmitVal ctx msg = do recordError ctx.mod msg; pure unitVal
+failEmitVal : EmitCtx s -> VerifyError -> ST s LlvmVal
+failEmitVal ctx err = do recordError ctx.mod err; pure unitVal
 
 public export
 freshUnique : ModCtx s -> ST s Nat
@@ -1237,15 +1245,14 @@ hasTerminator ctx = do
   mt <- readSTRef bb.termRef
   pure (isJust mt)
 
-decorateDbg : Maybe String -> String -> String
-decorateDbg Nothing  body = "  " ++ body
-decorateDbg (Just d) body = "  " ++ body ++ d
+indented : STFnBuf s -> String -> String
+indented fb line = fastConcat ["  ", line, fb.dbgSuffix]
 
 public export
 emitLine : EmitCtx s -> String -> ST s ()
 emitLine ctx line = do
   bb <- readSTRef ctx.fb.curBlockRef
-  ignore (pushSTVec bb.insts (decorateDbg ctx.fb.dbgSuffix line))
+  ignore (pushSTVec bb.insts (indented ctx.fb line))
 
 public export
 emitTermWithSuccs : EmitCtx s -> String -> List (STBlock s) -> ST s ()
@@ -1253,7 +1260,7 @@ emitTermWithSuccs ctx line scs = do
   bb <- readSTRef ctx.fb.curBlockRef
   mt <- readSTRef bb.termRef
   whenST (isNothing mt) $
-    writeSTRef bb.termRef (Just (MkBlockTerm (decorateDbg ctx.fb.dbgSuffix line) (map (.bbId) scs)))
+    writeSTRef bb.termRef (Just (MkBlockTerm (indented ctx.fb line) (map (.bbId) scs)))
 
 public export
 emitTerm : EmitCtx s -> String -> ST s ()
@@ -1264,7 +1271,7 @@ emitEntryAlloca : EmitCtx s -> String -> LlvmTy -> Nat -> ST s LlvmVal
 emitEntryAlloca ctx tag ty align = do
   reg <- freshReg ctx tag
   let al = if align > 1 then ", align " ++ show align else ""
-  ignore (pushSTVec ctx.fb.entryAllocas (decorateDbg ctx.fb.dbgSuffix (reg ++ " = alloca " ++ showLlvmTy ty ++ al)))
+  ignore (pushSTVec ctx.fb.entryAllocas (indented ctx.fb (reg ++ " = alloca " ++ showLlvmTy ty ++ al)))
   pure (mkReg lPtr reg)
 
 public export

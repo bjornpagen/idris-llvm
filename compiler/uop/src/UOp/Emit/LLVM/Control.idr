@@ -61,11 +61,11 @@ materializeGo bound fc uid = do
     Nothing => do
       mnd <- lookupNatMap sc.nodeMap uid
       case mnd of
-        Nothing => failEmitVal fc.emit ("missing UOpId v" ++ show uid)
+        Nothing => failEmitVal fc.emit (ErrMissingNode uid)
         Just nd => if not (floatingRecipe nd)
-          then failEmitVal fc.emit ("unbound ordered operand v" ++ show uid)
+          then failEmitVal fc.emit (ErrFloatingStmt nd.op uid)
           else case bound of
-            []        => failEmitVal fc.emit ("cyclic pure operand DAG at v" ++ show uid)
+            []        => failEmitVal fc.emit (ErrCyclicPureDag uid)
             (_ :: b') => do
               srcVals <- materializeListGo b' fc nd.src
               val     <- emitScalar fc nd srcVals
@@ -106,12 +106,11 @@ requireCondition fc loc payload cond = do
 checkArray : FnCtx s -> LlvmVal -> ST s ()
 checkArray fc = requireCondition fc (MkLoc fc.fg.fnName 0 0) (BareCrash CrashIndexOutOfBounds)
 
-emitGuard : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitGuard fc nd srcs = do
+emitGuard : FnCtx s -> UOpNode -> GuardKind -> CrashCause -> Loc -> List LlvmVal -> ST s LlvmVal
+emitGuard fc nd kind cc loc srcs = do
   let ctx = fc.emit
-  InstGuard kind cc loc <- pure nd.instr | _ => failEmitVal ctx "expected guard instruction"
   Just (Guarded value check _) <- pure (guardCondition kind srcs)
-    | Nothing => failEmitVal ctx ("invalid operands for " ++ show kind)
+    | Nothing => failEmitVal ctx (malformed nd)
   cond <- buildGuardCond ctx value check
   requireCondition fc loc (guardFailure cc value) cond
   pure value
@@ -119,7 +118,7 @@ emitGuard fc nd srcs = do
     buildGuardCond : EmitCtx s -> LlvmVal -> GuardCondition LlvmVal -> ST s LlvmVal
     buildGuardCond ctx v0 NonZeroInt = case llvmIntBits v0.ty of
       Just w => emitICmp ctx "ne" v0 (mkConstInt w 0)
-      Nothing => failEmitVal ctx "nonzero guard requires an integer"
+      Nothing => failEmitVal ctx (malformed nd)
     buildGuardCond ctx i (SignedIndexBelow len) = do
       lo <- emitICmp ctx "sge" i (ci64 0)
       hi <- emitICmp ctx "slt" i len
@@ -150,7 +149,7 @@ emitGuard fc nd srcs = do
            LF32  => finiteCheck 32 2139095040          -- 0x7F800000
            LF16  => finiteCheck 16 31744               -- 0x7C00
            LBF16 => finiteCheck 16 32640               -- 0x7F80
-           _     => failEmitVal ctx "finite guard requires an arithmetic float"
+           _     => failEmitVal ctx (malformed nd)
     buildGuardCond ctx v0 FitsByte = emitICmp ctx "ult" v0 (ci64 256)
     buildGuardCond ctx actual (MatchesTag expected) = emitICmp ctx "eq" actual expected
 
@@ -250,46 +249,41 @@ bfsRegionOrderST fc rootRgn = do
       whenJustST children (\cs => forEachST (reverse cs) (\c => ignore (pushSTVec sc.bfsQueue c)))
       visit sc rest (S i)
 
-wirePhiArgs : EmitCtx s -> List (STPhi s) -> List LlvmVal -> STBlock s -> ST s ()
-wirePhiArgs _   [] [] _ = pure ()
-wirePhiArgs ctx (phi :: ps) (v :: vs) predBB = do
-  addPhiIncoming phi v predBB
-  wirePhiArgs ctx ps vs predBB
-wirePhiArgs ctx _ _ _ = recordError ctx.mod "OpJump arg count mismatch"
-
 -- All three verified transfers send the same simultaneous tuple. Only
 -- declared labels have a phi row, including the empty tuple.
-emitTransfer : FnCtx s -> RegionId -> List LlvmVal -> ST s ()
-emitTransfer fc dest values = do
+emitTransfer : FnCtx s -> UOpNode -> RegionId -> List LlvmVal -> ST s ()
+emitTransfer fc nd dest values = do
   let sc = fc.scratch
   Just phis <- lookupNatMap sc.rgnPhis dest
-    | Nothing => recordError fc.emit.mod ("undeclared transfer target r" ++ show dest)
+    | Nothing => recordError fc.emit.mod (ErrBadJumpTarget nd.home dest)
   Just block <- lookupNatMap sc.rgnEntryBB dest
-    | Nothing => recordError fc.emit.mod ("missing transfer block r" ++ show dest)
+    | Nothing => recordError fc.emit.mod (ErrMissingRegion dest)
   from <- getInsertBlock fc.emit
-  wirePhiArgs fc.emit phis values from
-  emitBr fc.emit block
+  let wire : List (STPhi s) -> List LlvmVal -> ST s ()
+      wire [] [] = emitBr fc.emit block
+      wire (phi :: ps) (v :: vs) = addPhiIncoming phi v from >> wire ps vs
+      wire _ _ = recordError fc.emit.mod (ErrJumpArgMismatch nd.home dest)
+  wire phis values
 
-emitChoice : FnCtx s -> LlvmVal -> List (Integer, RegionId) -> RegionId -> ST s ()
-emitChoice fc scrut arms defR = do
-  let entryBB = fc.scratch.rgnEntryBB
+emitChoice : FnCtx s -> UOpNode -> LlvmVal -> List (Integer, RegionId) -> RegionId -> ST s ()
+emitChoice fc nd scrut arms defR = do
   Just bw <- pure (llvmIntBits scrut.ty)
-    | Nothing => recordError fc.emit.mod "non-integer switch"
-  Just dest <- lookupNatMap entryBB defR
-    | Nothing => recordError fc.emit.mod "missing switch default"
-  resolve entryBB bw dest arms []
+    | Nothing => recordError fc.emit.mod (malformed nd)
+  Just dest <- lookupNatMap fc.scratch.rgnEntryBB defR
+    | Nothing => recordError fc.emit.mod (ErrBadJumpTarget nd.home defR)
+  resolve bw dest arms []
   where
-    resolve : STNatMap s (STBlock s) -> Nat -> STBlock s -> List (Integer, RegionId) -> List (LlvmVal, STBlock s) -> ST s ()
-    resolve _ _ d [] acc = emitSwitch fc.emit scrut d (reverse acc)
-    resolve entryBB w d ((k, r) :: rest) acc = do
-      Just bb <- lookupNatMap entryBB r
-        | Nothing => recordError fc.emit.mod ("missing switch arm r" ++ show r)
-      resolve entryBB w d rest ((makeMaskedIntConst w k, bb) :: acc)
+    resolve : Nat -> STBlock s -> List (Integer, RegionId) -> List (LlvmVal, STBlock s) -> ST s ()
+    resolve _ d [] acc = emitSwitch fc.emit scrut d (reverse acc)
+    resolve w d ((k, r) :: rest) acc = do
+      Just bb <- lookupNatMap fc.scratch.rgnEntryBB r
+        | Nothing => recordError fc.emit.mod (ErrBadJumpTarget nd.home r)
+      resolve w d rest ((makeMaskedIntConst w k, bb) :: acc)
 
-resolveCallee : ModCtx s -> String -> ST s (Maybe FnEmitSig)
-resolveCallee mod nm = case smLookup nm mod.fnSigByName of
+resolveCallee : ModCtx s -> UOpId -> String -> ST s (Maybe FnEmitSig)
+resolveCallee mod u nm = case smLookup nm mod.fnSigByName of
   Just sig => pure (Just sig)
-  Nothing  => do recordError mod ("call unknown callee '" ++ nm ++ "'"); pure Nothing
+  Nothing  => do recordError mod (ErrTypeMismatch u (TCRUnknownCallee nm)); pure Nothing
 
 -- The ownership verifier already established the probe and payload.
 -- A token carried through a frame may no longer name a local reset.
@@ -306,9 +300,13 @@ firstSrcWithTy fc nd srcs =
   case (nd.src, srcs) of
     (id0 :: _, v0 :: _) => do
       Just ty <- lookupValueTy fc id0
-        | Nothing => do recordError fc.emit.mod ("missing source value v" ++ show id0); pure Nothing
+        | Nothing => do recordError fc.emit.mod (ErrMissingNode id0); pure Nothing
       pure (Just (v0, ty))
-    _ => do recordError fc.emit.mod ("op " ++ show nd.op ++ " requires source operand"); pure Nothing
+    _ => do recordError fc.emit.mod (malformed nd); pure Nothing
+
+invalid, misplaced : FnCtx s -> UOpNode -> ST s ()
+invalid fc nd = recordError fc.emit.mod (malformed nd)
+misplaced fc nd = recordError fc.emit.mod (ErrPhaseViolation PhPostFrames nd.op nd.nodeId)
 
 mutual
   emitNodeWith : List RegionNode -> FnCtx s -> UOpId ->
@@ -316,72 +314,72 @@ mutual
   emitNodeWith remRgns fc uid retMode = do
     let ctx = fc.emit
     Just nd <- lookupNatMap fc.scratch.nodeMap uid
-      | Nothing => recordError ctx.mod ("missing instruction v" ++ show uid)
+      | Nothing => recordError ctx.mod (ErrMissingNode uid)
     srcs <- materializeSrcs fc nd
     let lowerSub : LowerRegionFn s
         lowerSub = case remRgns of
-          [] => \c, _, _ => recordError c.emit.mod "nested inline region depth exceeded region count"
+          [] => \c, r, _ => recordError c.emit.mod (ErrCyclicRegionTree r)
           _ :: rest => lowerRegionTreeWith rest
     case nd.instr of
       InstConst _ => emitScalar fc nd srcs >>= bindVal fc uid
       InstAlu _ => emitScalar fc nd srcs >>= bindVal fc uid
       InstCast _ => emitScalar fc nd srcs >>= bindVal fc uid
       InstWhere => emitScalar fc nd srcs >>= bindVal fc uid
-      InstJump dest => emitTransfer fc dest srcs
+      InstJump dest => emitTransfer fc nd dest srcs
       InstSwitch arms d => case srcs of
-        [v] => emitChoice fc v arms d
-        _ => recordError ctx.mod "invalid switch"
+        [v] => emitChoice fc nd v arms d
+        _ => invalid fc nd
       InstReturn => case srcs of
         [] => emitExitVal ctx retMode unitVal
         [rv] => emitExitVal ctx retMode rv
-        _ => recordError ctx.mod "invalid return arity"
+        _ => invalid fc nd
       InstCall name => do
-        Just sig <- resolveCallee ctx.mod name | Nothing => pure ()
+        Just sig <- resolveCallee ctx.mod uid name | Nothing => pure ()
         emitCallRef ctx sig.cc sig.retTy sig.globalRef srcs >>= bindVal fc uid
       InstTailCall name => do
-        Just sig <- resolveCallee ctx.mod name | Nothing => pure ()
+        Just sig <- resolveCallee ctx.mod uid name | Nothing => pure ()
         let transfer = tailTransfer retMode fc.fnCC sig.cc fc.fg.retTy sig.graph.retTy
         res <- emitCallCore ctx transfer sig.cc sig.retTy sig.globalRef srcs
         emitExitVal ctx retMode res
-      InstGuard _ _ _ => emitGuard fc nd srcs >>= bindVal fc uid
+      InstGuard kind cc loc => emitGuard fc nd kind cc loc srcs >>= bindVal fc uid
       InstCrash cc loc => case crashPayload cc srcs of
-        Nothing => recordError ctx.mod "invalid crash operands"
+        Nothing => invalid fc nd
         Just payload => emitCrashCall fc loc payload >> emitUnreachable ctx
-      InstField _ _ _ => case srcs of
-        [cell] => emitField ctx nd cell >>= bindVal fc uid
-        _ => recordError ctx.mod "invalid field projection"
+      InstField sid cid fidx => case srcs of
+        [cell] => emitField ctx nd sid cid fidx cell >>= bindVal fc uid
+        _ => invalid fc nd
       InstTag => case srcs of
         [cell] => emitTag fc nd cell >>= bindVal fc uid
-        _ => recordError ctx.mod "invalid tag projection"
+        _ => invalid fc nd
       InstArrayIndex => emitArrayIndex fc nd (materializeVal fc) (checkArray fc) >>= bindVal fc uid
       InstArrayView _ => emitArrayView fc nd
-      InstCon _ _ _ => emitCon ctx nd srcs >>= bindVal fc uid
-      InstLambda _ _ => recordError ctx.mod "lambda after defunctionalization"
-      InstApply => recordError ctx.mod "apply after defunctionalization"
-      InstMemoDelay _ _ => recordError ctx.mod "memo delay after closure conversion"
-      InstMemoForce _ => recordError ctx.mod "memo force after closure conversion"
+      InstCon sid cid formation => emitCon ctx nd sid cid formation srcs >>= bindVal fc uid
+      InstLambda _ _ => misplaced fc nd
+      InstApply => misplaced fc nd
+      InstMemoDelay _ _ => misplaced fc nd
+      InstMemoForce _ => misplaced fc nd
       InstArrayBuild _ body => emitArrayBuild lowerSub fc nd body srcs (checkArray fc) >>= bindVal fc uid
       InstRange axis body => case srcs of
-        [ext] => emitRange lowerSub fc axis body ext >> bindVal fc uid unitVal
-        _ => recordError ctx.mod "range requires one extent"
+        [ext] => emitRange lowerSub fc uid axis body ext >> bindVal fc uid unitVal
+        _ => invalid fc nd
       InstReduce _ _ _ => case (viewReduction nd, srcs) of
-        (Just red, [ext, seed]) => emitReduce lowerSub fc red ext seed >>= bindVal fc uid
-        _ => recordError ctx.mod "invalid reduction step, extent or seed"
+        (Just red, [ext, seed]) => emitReduce lowerSub fc uid red ext seed >>= bindVal fc uid
+        _ => invalid fc nd
       InstSync scope => do
         case scope of
           FenceThread => emitLine ctx "fence syncscope(\"singlethread\") seq_cst"
           FenceSystem => emitLine ctx "fence seq_cst"
-          _ => recordError ctx.mod ("unsupported device synchronization: " ++ show scope)
+          _ => misplaced fc nd
         bindVal fc uid unitVal
       InstAlloc AllocBuilder => bindVal fc uid (mkConst lBuilderTy "zeroinitializer")
       InstAlloc _ => case srcs of
         [input] => emitAlloc fc nd input (checkArray fc) >>= bindVal fc uid
-        _ => recordError ctx.mod "invalid allocation operands"
+        _ => invalid fc nd
       InstLoad => emitBufferAccess fc nd srcs >>= bindVal fc uid
       InstStore => emitBufferAccess fc nd srcs >>= bindVal fc uid
       InstExchange _ _ => emitBufferAccess fc nd srcs >>= bindVal fc uid
-      InstArrayUpdate _ => emitArrayUpdate lowerSub fc nd srcs >> bindVal fc uid unitVal
-      InstShuffle _ => recordError ctx.mod (fc.fg.fnName ++ ": shuffle requires a device lane group")
+      InstArrayUpdate body => emitArrayUpdate lowerSub fc nd body srcs >> bindVal fc uid unitVal
+      InstShuffle _ => misplaced fc nd
       InstDup => do
         Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
         emitDup ctx v ty >> bindVal fc uid unitVal
@@ -400,9 +398,9 @@ mutual
         case mode of
           TakeFields _ _ => bindVal fc uid v
           ReleaseFields => emitReset ctx v ty >>= bindVal fc uid
-      InstReuse _ _ _ => emitReuse ctx nd srcs >>= bindVal fc uid
-      InstHole _ => emitHole fc nd srcs >>= bindVal fc uid
-      InstFrameOp _ _ => emitFrameOp ctx nd srcs >>= bindVal fc uid
+      InstReuse sid cid plan => emitReuse ctx nd sid cid plan srcs >>= bindVal fc uid
+      InstHole kind => emitHole fc nd kind srcs >>= bindVal fc uid
+      InstFrameOp kind n => emitFrameOp ctx nd kind n srcs >>= bindVal fc uid
       InstExtCall (RustCall key) => emitRust fc nd key srcs >>= bindVal fc uid
       InstExtCall (BuiltinCall sym) => case (sym, srcs) of
           (SymBigCmp, [va, vb]) => do
@@ -471,7 +469,7 @@ mutual
   emitSpine remRgns fc rn retMode = case rn.decls of
     [] => flush rn.stmts
     _ => case orderedSpine rn of
-      Left err => recordError fc.emit.mod (show err)
+      Left (ErrInvalidDeclOffset r) => recordError fc.emit.mod (ErrBadChildRegion rn.rgnId r)
       Right items => runs [] items
     where
       flush : List UOpId -> ST s ()
@@ -490,7 +488,7 @@ mutual
         lays = ctx.mod.layouts
         sc   = fc.scratch
     Just rn <- lookupNatMap sc.rgnMap rid
-      | Nothing => do recordError ctx.mod ("missing region r" ++ show rid); pure []
+      | Nothing => do recordError ctx.mod (ErrMissingRegion rid); pure []
     block <- ifST (rid == fc.fg.root && returnsToCaller retMode)
       (do entry <- getInsertBlock ctx
           insertNatMap sc.rgnEntryBB rid entry
@@ -539,7 +537,7 @@ mutual
                         RegionExit s -> ST s ()
   lowerRegionTreeWith remRgns fc treeRoot retMode = do
     Just _ <- lookupNatMap fc.scratch.rgnMap treeRoot
-      | Nothing => recordError fc.emit.mod ("missing region r" ++ show treeRoot)
+      | Nothing => recordError fc.emit.mod (ErrMissingRegion treeRoot)
     order <- bfsRegionOrderST fc treeRoot
     blocks <- setupRegionBlocks fc treeRoot retMode order []
     emitRegionBodies remRgns fc blocks retMode

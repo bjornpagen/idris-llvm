@@ -809,13 +809,13 @@ rustArgs loc (TBuffer :: TInt W64 Signed :: ts) (buf :: n :: us) b = do
   (tail, b3) <- rustArgs loc ts us b2
   Right (buf :: checked :: tail, b3)
 rustArgs loc (TBuffer :: _) _ _ =
-  Left (ErrDiag (MkDiag RefForeign "missing Rust buffer extent" loc "supply a buffer followed by its Int64 length"))
+  Left (refuseAt RefForeign loc "missing Rust buffer extent" "supply a buffer followed by its Int64 length")
 rustArgs loc (_ :: ts) (u :: us) b = do
   (tail, b1) <- rustArgs loc ts us b
   Right (u :: tail, b1)
 rustArgs _ [] [] b = Right ([], b)
 rustArgs loc _ _ _ =
-  Left (ErrDiag (MkDiag RefForeign "unexpected Rust operand count" loc "use the declared import arity"))
+  Left (refuseAt RefForeign loc "unexpected Rust operand count" "use the declared import arity")
 
 export
 lowerRust : LowerCallbacks -> FC -> GlobalDef -> List (Term vars) -> LocalEnv vars ->

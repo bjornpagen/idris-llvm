@@ -90,7 +90,7 @@ data WasmError
   | ErrWasmRefusal String WasmRefusal
   | ErrWasmExpectedComposite
   | ErrWasmUnknownLayout
-  | ErrWasmEmit String
+  | ErrWasmEmit AdmitError
 
 public export
 Show WasmError where
@@ -100,7 +100,7 @@ Show WasmError where
     ++ "\n  why: wasm\n  guidance: use a closed data type with freestanding operations"
   show ErrWasmExpectedComposite = "expected a composite shape"
   show ErrWasmUnknownLayout     = "unknown library layout"
-  show (ErrWasmEmit msg)        = msg
+  show (ErrWasmEmit err)        = show err
 
 refuse : String -> WasmRefusal -> Either WasmError a
 refuse fn why = Left (ErrWasmRefusal fn why)

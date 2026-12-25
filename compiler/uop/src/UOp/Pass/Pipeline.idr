@@ -13,7 +13,9 @@ import Data.List
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
+import UOp.Refusal
 import UOp.TargetProofs
+import UOp.Typed
 import UOp.Types
 import UOp.Pass.Suspension
 import UOp.Pass.Counted
@@ -59,7 +61,7 @@ data PipelineError
   | ErrFrames FrameError
   | ErrPerceusStage String OwnershipError
   | ErrSpecialized String OwnershipError
-  | ErrRefusal UniquenessRefusal
+  | ErrRefusal UnsupportedDiag
 
 public export
 Show PipelineError where
@@ -71,7 +73,7 @@ Show PipelineError where
   show (ErrFrames e)         = "cannot lower recursive frames: " ++ show e
   show (ErrPerceusStage stg e) = "Perceus ownership failed at " ++ stg ++ ": " ++ show e
   show (ErrSpecialized name e) = "specialized ownership failed at " ++ name ++ ": " ++ show e
-  show (ErrRefusal r)          = show r
+  show (ErrRefusal d)          = formatDiag d
 
 public export
 record PipelineStats where
@@ -235,23 +237,23 @@ checkOwnership layouts m linked =
 -- A switch path is usable only on the linked graph that established
 -- its entries. Keep the same admission for the original convention
 -- when routing a direct result would eliminate a promised reset.
-verifyPromises : VerifiedModule PhPostMemory imports -> Either PipelineError ()
-verifyPromises (MkVerifiedModule m linked) =
-  mapLeft ErrRefusal (checkUniquenessPromises m linked)
+verifyPromises : (origin : String) -> VerifiedModule PhPostMemory imports -> Either PipelineError ()
+verifyPromises origin (MkVerifiedModule m linked) =
+  mapLeft (\r => ErrRefusal (MkDiag (MkRefusal RefUniqueness r.what r.guidance) (MkLoc origin 0 0))) (checkUniquenessPromises m linked)
 
 -- Keep the equality to the run that produced the verified graph. Its
 -- argument and its result need never be compared or retained at runtime.
-allocate : OptNotesConfig -> (imports : RustRegistry) -> DirectReturns -> Maybe Demands -> Demands -> LayoutTable ->
+allocate : OptNotesConfig -> (origin : String) -> (imports : RustRegistry) -> DirectReturns -> Maybe Demands -> Demands -> LayoutTable ->
            Either PipelineError (VerifiedModule PhPostMemory imports, MemoryStats, List OptNote)
-allocate noteCfg imports returns original selected layouts = do
+allocate noteCfg origin imports returns original selected layouts = do
   let rows = allocateRowsWithNotes noteCfg (isDirectTransfer returns) selected layouts
   traverse_ (\source =>
     checkStage "original(PostMemory)" PhPostMemory imports (originalMemory source layouts rows)
-      >>= verifyPromises) original
+      >>= verifyPromises origin) original
   let (owned, stats) = memoryOutput rows
       mNotes = memoryNotes rows
   checked <- mapLeft (ErrVerifyStage "memory(PostMemory)") (checkLinked PhPostMemory imports owned)
-  _ <- verifyPromises (MkVerifiedModule owned checked)
+  _ <- verifyPromises origin (MkVerifiedModule owned checked)
   complete owned checked stats mNotes
   where
     complete : (owned : UIRModule) -> LinkedProof PhPostMemory imports owned ->
@@ -273,23 +275,24 @@ record MemoryPlan (0 imports : RustRegistry) where
   counts : MemoryStats
   notes : List OptNote
   noteCfg : OptNotesConfig
+  0 origin : String
   0 selected : Demands
   0 linked : LinkedProof PhPostArrays imports (demandProgram selected)
   0 original : Maybe Demands
-  0 allocated : allocate noteCfg imports returns original selected layouts = Right (program, counts, notes)
+  0 allocated : allocate noteCfg origin imports returns original selected layouts = Right (program, counts, notes)
 
-bindMemory : OptNotesConfig -> (imports : RustRegistry) -> (selected : Demands) ->
+bindMemory : OptNotesConfig -> (origin : String) -> (imports : RustRegistry) -> (selected : Demands) ->
              (0 linked : LinkedProof PhPostArrays imports (demandProgram selected)) ->
              Maybe Demands -> (lays : LayoutTable) -> (results : DirectReturns) -> Nat -> List OptNote ->
              Either PipelineError (MemoryPlan imports, Nat)
-bindMemory noteCfg imports selected linked original lays results n preNotes with (allocate noteCfg imports results original selected lays) proof ran
+bindMemory noteCfg origin imports selected linked original lays results n preNotes with (allocate noteCfg origin imports results original selected lays) proof ran
   _ | Left e = Left e
   _ | Right (program, stats, mNotes) =
-    Right (MkMemoryPlan program lays results stats mNotes noteCfg selected linked original ran, n)
+    Right (MkMemoryPlan program lays results stats mNotes noteCfg origin selected linked original ran, n)
 
-lowerMemory : OptNotesConfig -> HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPostArrays imports ->
+lowerMemory : OptNotesConfig -> HwTarget -> (origin : String) -> (imports : RustRegistry) -> VerifiedModule PhPostArrays imports ->
               Either PipelineError (MemoryPlan imports, Nat, List OptNote)
-lowerMemory noteCfg target imports arrays = do
+lowerMemory noteCfg target origin imports arrays = do
   let (layouts, layNotes) = computeLayoutsWithNotes noteCfg arrays.mod target
   let tenv = UOp.Pass.Rewrite.moduleTypeEnv arrays.mod
   let (promoted, n) = runStaticPromotion tenv arrays
@@ -302,7 +305,7 @@ lowerMemory noteCfg target imports arrays = do
           in ("direct-results(PostArrays)", next, promises, before)
   ok <- mapLeft (ErrVerifyStage stage)
           (checkLinked PhPostArrays imports (demandProgram selected))
-  (plan, promotedCnt) <- bindMemory noteCfg imports selected ok preceding layouts returns n layNotes
+  (plan, promotedCnt) <- bindMemory noteCfg origin imports selected ok preceding layouts returns n layNotes
   Right (plan, promotedCnt, layNotes ++ plan.notes)
 
 lowerFrames : HwTarget -> (imports : RustRegistry) -> MemoryPlan imports ->
@@ -365,25 +368,25 @@ rewriteArraysWith {hw} opts imports p = do
 
 -- Copying a retained body can fold away its Unique boundary before Perceus
 -- runs; check the pre-copy graph at the same uniqueness boundary first.
-verifyPreRetained : HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPostArrays imports -> Either PipelineError ()
-verifyPreRetained target imports arrays = do
+verifyPreRetained : HwTarget -> (origin : String) -> (imports : RustRegistry) -> VerifiedModule PhPostArrays imports -> Either PipelineError ()
+verifyPreRetained target origin imports arrays = do
   let (layouts, _) = computeLayoutsWithNotes OptNotesOff arrays.mod target
       (promoted, _) = runStaticPromotion (UOp.Pass.Rewrite.moduleTypeEnv arrays.mod) arrays
       (owned, _) = runMemoryPassWithStats (observeCalls promoted) layouts
-  checkStage "pre-retained(PostMemory)" PhPostMemory imports owned >>= verifyPromises
+  checkStage "pre-retained(PostMemory)" PhPostMemory imports owned >>= verifyPromises origin
 
 export
-lowerPreparedMemoryWith : PipelineOptions -> RewrittenProgram imports chip admitted -> Either PipelineError (PreparedProgram imports chip admitted)
-lowerPreparedMemoryWith opts (Rewritten target imports rewritten pre ds is1 rs sw as0 preNotes) = do
-  traverse_ (verifyPreRetained target imports) pre
-  (plan, promoted, mNotes) <- lowerMemory opts.optNotes target imports rewritten
+lowerPreparedMemoryWith : PipelineOptions -> (source : SourceGraph imports) -> RewrittenProgram imports chip source -> Either PipelineError (PreparedProgram imports chip source)
+lowerPreparedMemoryWith opts source (Rewritten target imports rewritten pre ds is1 rs sw as0 preNotes) = do
+  traverse_ (verifyPreRetained target source.origin imports) pre
+  (plan, promoted, mNotes) <- lowerMemory opts.optNotes target source.origin imports rewritten
   Right (Prepared target imports plan ds is1 rs sw as0 promoted (preNotes ++ mNotes))
 
 export
 prepareMiddleEndWith : PipelineOptions -> (target : HwTarget) -> (imports : RustRegistry) -> (source : SourceGraph imports) ->
                        Either PipelineError (PreparedProgram imports target source)
 prepareMiddleEndWith opts target imports source =
-  scheduleSourceWith opts target imports source >>= rewriteArraysWith opts imports >>= lowerPreparedMemoryWith opts
+  scheduleSourceWith opts target imports source >>= rewriteArraysWith opts imports >>= lowerPreparedMemoryWith opts source
 
 export
 prepareMiddleEnd : (target : HwTarget) -> (imports : RustRegistry) -> (source : SourceGraph imports) ->

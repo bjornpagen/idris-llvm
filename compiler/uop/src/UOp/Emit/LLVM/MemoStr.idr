@@ -144,7 +144,7 @@ buildExtParamSpecs tbl roPtr (v :: vs) [] =
 buildExtParamSpecs tbl roPtr (v :: vs) ((pTy, _) :: ps) =
   let base = valueAttrs tbl pTy
       ro   = if roPtr && v.ty == lPtr then "readonly captures(none)" else ""
-      attr = fmtAttrs [if base == "" then Nothing else Just base, if ro == "" then Nothing else Just ro]
+      attr = fmtAttrs [(base /= "", base), (ro /= "", ro)]
   in (v.ty, attr) :: buildExtParamSpecs tbl roPtr vs ps
 
 toLlvmMemEff : MemEffect -> LlvmMemEff
@@ -198,12 +198,12 @@ emitRust : FnCtx s -> UOpNode -> String -> List LlvmVal -> ST s LlvmVal
 emitRust fc nd key srcs = do
   let ctx = fc.emit
   Just argTys <- lookupArgTys fc nd.src
-    | Nothing => failEmitVal ctx ("missing operand type for Rust call " ++ key)
+    | Nothing => failEmitVal ctx (malformed nd)
   Right leaf <- pure (parseRustCall ctx.mod.opts.rustImports key argTys nd.ty)
-    | Left err => failEmitVal ctx (show err)
+    | Left err => failEmitVal ctx (ErrTypeMismatch nd.nodeId (TCRExternal err))
   let (result, ext) = rustReturn leaf
   Just (ps, args) <- rustArgList fc (rustParams leaf) srcs
-    | Nothing => failEmitVal ctx ("Rust LLVM operand mismatch for " ++ leaf.primitive)
+    | Nothing => failEmitVal ctx (malformed nd)
   let rt = if result == TUnit then lVoid else llvmTy ctx.mod.layouts result
       ra = rustAttr ext
   fn <- declRtFull ctx.mod leaf.symbol rt ra ps EffDefault False False ""

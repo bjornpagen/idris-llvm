@@ -9,6 +9,7 @@ import Data.Maybe
 import Data.Nat
 import Data.SortedMap as SM
 import Linear.ST
+import UOp.Arena
 import UOp.Bits
 import UOp.Op
 import UOp.Types
@@ -32,7 +33,7 @@ import UOp.Emit.LLVM.Shard
 claimSymbol : ModCtx s -> STBitSet s -> Nat -> ST s Bool
 claimSymbol mod seen sid = do
   Just slot <- pure (sumSlot sid mod.layouts)
-    | Nothing => do recordError mod "missing release layout"; pure False
+    | Nothing => do recordError mod (ErrOpenType (TSum sid)); pure False
   taken <- testBitST seen slot
   unlessST taken (setBitST seen slot)
   pure (not taken)

@@ -69,22 +69,22 @@ buildLoopMetadata mod terminates axis = do
 
 -- The rightmost coordinate changes fastest. The body is reached only
 -- when the complete product is positive, so no divisor can be zero.
-bindOrdinal : FnCtx s -> LlvmVal -> List UOpId -> List LlvmVal -> ST s ()
-bindOrdinal fc iv [] [] = pure ()
-bindOrdinal fc iv [p] [_] = bindVal fc p iv
-bindOrdinal fc iv (p :: ps) (e :: es) = do
+bindOrdinal : FnCtx s -> VerifyError -> LlvmVal -> List UOpId -> List LlvmVal -> ST s ()
+bindOrdinal fc _ iv [] [] = pure ()
+bindOrdinal fc _ iv [p] [_] = bindVal fc p iv
+bindOrdinal fc err iv (p :: ps) (e :: es) = do
   ix <- emitBinOp fc.emit "urem" iv e
   bindVal fc p ix
   q <- emitBinOp fc.emit "udiv" iv e
-  bindOrdinal fc q ps es
-bindOrdinal fc _ _ _ = recordError fc.emit.mod "iteration argument/extent mismatch"
+  bindOrdinal fc err q ps es
+bindOrdinal fc err _ _ _ = recordError fc.emit.mod err
 
 -- A value-producing loop binds its yield and the only consumer together.
 -- A range cannot request an element and a reduction cannot drop one.
-emitCountedLoop : FnCtx s -> RegionId -> LlvmVal -> List LlvmVal -> String -> AxisKind -> LowerRegionFn s ->
+emitCountedLoop : FnCtx s -> UOpId -> RegionId -> LlvmVal -> List LlvmVal -> String -> AxisKind -> LowerRegionFn s ->
                   (STBlock s -> ST s a) ->
                   Maybe (LlvmTy, a -> LlvmVal -> LlvmVal -> ST s ()) -> ST s a
-emitCountedLoop fc bodyRgn ext dims tag axis lowerRgn onCond result = do
+emitCountedLoop fc u bodyRgn ext dims tag axis lowerRgn onCond result = do
   let ctx = fc.emit
   mrn <- lookupNatMap fc.rgnMap bodyRgn
   preBB   <- getInsertBlock ctx
@@ -106,13 +106,13 @@ emitCountedLoop fc bodyRgn ext dims tag axis lowerRgn onCond result = do
       (ypId, ypVal) <- createPhi ctx yt (tag ++ ".val")
       pure (Just (ypId, consume accState iv ypVal))
   case mrn of
-    Nothing => recordError ctx.mod "loop op missing body region"
+    Nothing => recordError ctx.mod (ErrMissingRegion bodyRgn)
     Just rn =>
       -- Undo-trail scope isolates inner SSA bindings so inner definitions never
       -- violate dominance in outer regions after the loop exits.
       withInlineScope fc $ do
         setInsertPoint ctx bodyBB
-        bindOrdinal fc iv (reverse rn.params) (reverse dims)
+        bindOrdinal fc (ErrTypeMismatch u (TCRRegionArgMismatch bodyRgn)) iv (reverse rn.params) (reverse dims)
         insertNatMap fc.rgnEntryBB bodyRgn bodyBB
         lowerRgn fc bodyRgn (RMInlineExit (latchBB, map Builtin.fst mYield))
   setInsertPoint ctx latchBB
@@ -139,16 +139,16 @@ combineStep ctx (MkScalarStep ac t _) = case ac of
   AcXor => emitBinOp ctx "xor"
 
 public export
-emitRange : LowerRegionFn s -> FnCtx s -> AxisKind -> RegionId -> LlvmVal -> ST s ()
-emitRange lowerRgn fc axis body ext =
-  emitCountedLoop fc body ext [ext] "range" axis lowerRgn (\_ => pure ()) Nothing
+emitRange : LowerRegionFn s -> FnCtx s -> UOpId -> AxisKind -> RegionId -> LlvmVal -> ST s ()
+emitRange lowerRgn fc u axis body ext =
+  emitCountedLoop fc u body ext [ext] "range" axis lowerRgn (\_ => pure ()) Nothing
 
 public export
-emitReduce : LowerRegionFn s -> FnCtx s -> Reduction -> LlvmVal -> LlvmVal -> ST s LlvmVal
-emitReduce lowerRgn fc red ext initVal = do
+emitReduce : LowerRegionFn s -> FnCtx s -> UOpId -> Reduction -> LlvmVal -> LlvmVal -> ST s LlvmVal
+emitReduce lowerRgn fc u red ext initVal = do
   let ctx = fc.emit
       accTy = llvmTy ctx.mod.layouts red.accTy
-  (accVal, _) <- emitCountedLoop fc red.bodyId ext [ext] "red" AxisLoop lowerRgn
+  (accVal, _) <- emitCountedLoop fc u red.bodyId ext [ext] "red" AxisLoop lowerRgn
     (\preBB => do
        (accPhi, accV) <- createPhi ctx accTy "red.acc"
        addPhiIncoming accPhi initVal preBB
@@ -160,39 +160,30 @@ emitReduce lowerRgn fc red ext initVal = do
   pure accVal
 
 public export
-emitArrayUpdate : LowerRegionFn s -> FnCtx s -> UOpNode -> List LlvmVal -> ST s ()
-emitArrayUpdate lowerRgn fc nd srcs = do
+emitArrayUpdate : LowerRegionFn s -> FnCtx s -> UOpNode -> RegionId -> List LlvmVal -> ST s ()
+emitArrayUpdate lowerRgn fc nd updRgn srcs = do
   let ctx = fc.emit
-  InstArrayUpdate updRgn <- pure nd.instr | _ => recordError ctx.mod "expected array update"
-  mrn <- lookupNatMap fc.rgnMap updRgn
-  case (mrn, nd.src, srcs) of
-    (Nothing, _, _) => recordError ctx.mod "OpArrayUpdate missing body region"
-    (Just rn, [s0, _], [bufVal, idxVal]) => do
-      mbn <- lookupValueTy fc s0
-      case mbn of
-        Nothing => recordError ctx.mod "OpArrayUpdate missing buffer node"
-        Just bufTy => do
-          TLArray 1 elemTy <- pure bufTy | _ => recordError ctx.mod "expected a vector update"
-          let lays   = ctx.mod.layouts
-              slot   = slotLayout lays elemTy
-              al     = slotAlign slot
-              eLlvm  = llvmTy lays elemTy
-          ptr     <- emitElemPtr ctx bufVal idxVal slot (arrayHeaderBytes bufTy)
-          oldVal  <- loadDecorated ctx eLlvm elemTy ptr 0 al False False
-          bodyBB  <- mkBB ctx "upd.body"
-          afterBB <- mkBB ctx "upd.after"
-          emitBr ctx bodyBB
-          setInsertPoint ctx afterBB
-          (newPhi, newPhiVal) <- createPhi ctx eLlvm "upd.new"
-          withInlineScope fc $ do
-            case rn.params of
-              [p0] => bindVal fc p0 oldVal
-              _ => recordError ctx.mod "update body must bind the old element"
-            insertNatMap fc.rgnEntryBB updRgn bodyBB
-            lowerRgn fc updRgn (RMInlineExit (afterBB, Just newPhi))
-          setInsertPoint ctx afterBB
-          storeAt ctx newPhiVal ptr 0 al
-    _ => recordError ctx.mod "OpArrayUpdate requires buffer and index operands"
+      invalid = recordError ctx.mod (ErrTypeMismatch nd.nodeId TCRInvalidArrayUpdate)
+  Just rn <- lookupNatMap fc.rgnMap updRgn | Nothing => recordError ctx.mod (ErrMissingRegion updRgn)
+  let ([p0], [s0, _], [bufVal, idxVal]) = (rn.params, nd.src, srcs) | _ => invalid
+  Just bufTy@(TLArray 1 elemTy) <- lookupValueTy fc s0 | _ => invalid
+  let lays   = ctx.mod.layouts
+      slot   = slotLayout lays elemTy
+      al     = slotAlign slot
+      eLlvm  = llvmTy lays elemTy
+  ptr     <- emitElemPtr ctx bufVal idxVal slot (arrayHeaderBytes bufTy)
+  oldVal  <- loadDecorated ctx eLlvm elemTy ptr 0 al False False
+  bodyBB  <- mkBB ctx "upd.body"
+  afterBB <- mkBB ctx "upd.after"
+  emitBr ctx bodyBB
+  setInsertPoint ctx afterBB
+  (newPhi, newPhiVal) <- createPhi ctx eLlvm "upd.new"
+  withInlineScope fc $ do
+    bindVal fc p0 oldVal
+    insertNatMap fc.rgnEntryBB updRgn bodyBB
+    lowerRgn fc updRgn (RMInlineExit (afterBB, Just newPhi))
+  setInsertPoint ctx afterBB
+  storeAt ctx newPhiVal ptr 0 al
 
 -- Decide emptiness before any multiplication. A later zero extent must
 -- suppress even a very large earlier product. Each positive partial
@@ -225,7 +216,7 @@ public export
 emitArrayBuild : LowerRegionFn s -> FnCtx s -> UOpNode -> RegionId -> List LlvmVal ->
                  (LlvmVal -> ST s ()) -> ST s LlvmVal
 emitArrayBuild lowerRgn fc nd bodyRgn dims require = do
-  Just (rank, elemTy) <- pure (arrayBuildOutput nd.ty) | _ => failEmitVal fc.emit "invalid array build result"
+  Just (rank, elemTy) <- pure (arrayBuildOutput nd.ty) | _ => failEmitVal fc.emit (ErrTypeMismatch nd.nodeId TCRInvalidArrayBuild)
   let ctx      = fc.emit
       lays     = ctx.mod.layouts
       hdrBytes = arrayHeaderBytes nd.ty
@@ -235,7 +226,7 @@ emitArrayBuild lowerRgn fc nd bodyRgn dims require = do
   extent <- elementCount ctx dims require
   cell <- emitSequence ctx nd slot extent require
   whenST (rank > 1) (storeDims ctx cell 0 dims)
-  emitCountedLoop fc bodyRgn extent dims "ab" AxisUpcast lowerRgn
+  emitCountedLoop fc nd.nodeId bodyRgn extent dims "ab" AxisUpcast lowerRgn
     (\_ => pure ())
     (Just (eLlvm, \_, iv, v => do
        ep <- emitElemPtr ctx cell iv slot hdrBytes

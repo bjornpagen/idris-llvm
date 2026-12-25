@@ -27,6 +27,7 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Layout
 import UOp.Pass.Pipeline
+import UOp.Refusal
 import UOp.Request
 import UOp.Rust
 import UOp.TargetProofs
@@ -290,7 +291,7 @@ emitImage : {0 f : CguShard -> Type} -> TimeTracer -> ImageKind -> (m : UIRModul
             IO (Either String (All f (codeUnits plan)))
 emitImage tr ProgramImage m tbl opts plan sink =
   traceIO tr "llvm.emit_write_shards" "llvm" [("fns", show (length m.fns)), ("cgus", show (length (codeUnits plan)))] $
-    map (map unitPayloads) (consumeLlvmShards m tbl opts plan sink)
+    map (map unitPayloads) (consumeLlvmShards show m tbl opts plan sink)
 emitImage tr (LibraryImage contract) m tbl opts plan sink with (codeUnits plan)
   _ | [sh] = do
     Right ir <- tracePure tr "llvm.emit_wasm_ir" "llvm" [] (\() => emitWasm m tbl opts contract)
@@ -365,11 +366,9 @@ emitProgram tracer cli prof (MkBuildInputs tp imports bindings budget) src plann
               Left err => failExit ("cannot read temp output: " ++ show err)
               Right s => putStr s
 
-failPipeline : SourceGraph registeredRust -> PipelineError -> IO a
-failPipeline source (ErrRefusal r) = do
-  ignore (fPutStrLn stderr (uniquenessDiagnostic source.origin r))
-  exitWith (ExitFailure 3)
-failPipeline _ err = failExit ("middle-end failed: " ++ show err)
+failPipeline : PipelineError -> IO a
+failPipeline (ErrRefusal d) = ignore (fPutStrLn stderr (formatDiag d)) >> exitWith (ExitFailure 3)
+failPipeline err = failExit ("middle-end failed: " ++ show err)
 
 export
 runModuleTraced : TimeTracer -> CompileCli -> (inputs : BuildInputs) -> SourceGraph inputs.leaves -> IO ()
@@ -379,17 +378,17 @@ runModuleTraced tracer cli inputs source = do
       nFns = [("fns", show (length source.input.mod.fns))]
   Right scheduled <- tracePure tracer "middle.defunc_inline_arrays" "middle" nFns
                        (\() => scheduleSourceWith opts inputs.profile.hw inputs.leaves source)
-    | Left err => failPipeline source err
+    | Left err => failPipeline err
   Right rewritten <- tracePure tracer "middle.rewrite_caf_str_susp" "middle"
                        [("fns", show (length (arrayModule scheduled).fns))]
                        (\() => rewriteArraysWith opts inputs.leaves scheduled)
-    | Left err => failPipeline source err
+    | Left err => failPipeline err
   Right prepared <- tracePure tracer "middle.layout_perceus_reuse" "middle" []
-                      (\() => lowerPreparedMemoryWith opts rewritten)
-    | Left err => failPipeline source err
+                      (\() => lowerPreparedMemoryWith opts source rewritten)
+    | Left err => failPipeline err
   Right planned <- tracePure tracer "middle.tail_frames_verify" "middle" []
                      (\() => finishMiddleEnd prepared)
-    | Left err => failPipeline source err
+    | Left err => failPipeline err
   emitProgram tracer cli prof inputs source planned
 
 export

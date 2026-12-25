@@ -121,11 +121,11 @@ errorToRefusal : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
                  {auto o : Ref ROpts REPLOpts} -> SourceOptions -> Error -> Core FrontErr
 errorToRefusal cfg err = do
   txt <- Idris.Error.errorText err
-  let loc = fcToLoc (fromMaybe EmptyFC (getErrorLoc err))
-  pure $ ErrDiag $ case err of
-    Unsupported fc _    => MkDiag RefUnsupported txt (fcToLoc fc) "remove the unsupported construct"
-    ModuleNotFound fc _ => MkDiag (if elem "contrib" cfg.packages then RefProgram else RefElaboration) txt (fcToLoc fc) "ensure all imported modules are available"
-    _                   => MkDiag RefElaboration txt loc "fix the Idris 2 type or elaboration error"
+  let refused = \k => refuse k (fromMaybe EmptyFC (getErrorLoc err)) txt
+  pure $ case err of
+    Unsupported _ _    => refused RefUnsupported "remove the unsupported construct"
+    ModuleNotFound _ _ => refused (if elem "contrib" cfg.packages then RefProgram else RefElaboration) "ensure all imported modules are available"
+    _                  => refused RefElaboration "fix the Idris 2 type or elaboration error"
 
 prepare : {auto c : Ref Ctxt Defs} -> SourceOptions -> String -> Core ModuleIdent
 prepare cfg inputPath = do
@@ -232,11 +232,11 @@ checkInterface cfg inputs input = do
 
 checkProduct : SourceProduct -> SourceProduct -> String -> Either FrontErr ()
 checkProduct PublicLibrary MainProgram path =
-  Left (ErrDiag (MkDiag RefLibrary "the selected target has no public library ABI" (MkLoc path 1 1)
-                 "use --target=wasm64-unknown-unknown with --library"))
+  Left (refuseAt RefLibrary (MkLoc path 1 1) "the selected target has no public library ABI"
+          "use --target=wasm64-unknown-unknown with --library")
 checkProduct MainProgram PublicLibrary path =
-  Left (ErrDiag (MkDiag RefProgram "wasm64 requires public operations" (MkLoc path 1 1)
-                 "compile a library with --library or select a native target"))
+  Left (refuseAt RefProgram (MkLoc path 1 1) "wasm64 requires public operations"
+          "compile a library with --library or select a native target")
 checkProduct _ _ _ = Right ()
 
 beginSpan : TimeTracer -> Core Integer
@@ -335,7 +335,7 @@ resolvePkgPaths probe cfg = do
   pure ({ prefixDir := pref, pkgPaths := paths } cfg)
 
 frontErrExit : FrontErr -> ExitCode
-frontErrExit (ErrDiag _) = ExitFailure 3; frontErrExit (ErrUsage _) = ExitFailure 2; frontErrExit (ErrIO _) = ExitFailure 1
+frontErrExit (ErrDiag _) = ExitFailure 3; frontErrExit (ErrIO _) = ExitFailure 1
 
 packageError : Error -> String
 packageError err = "fatal: package build failed: " ++ case err of

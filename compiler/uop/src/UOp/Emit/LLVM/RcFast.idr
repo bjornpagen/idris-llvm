@@ -68,7 +68,7 @@ emitAllocCell ctx bs = do
 
 public export declFreeRt : ModCtx s -> String -> List LlvmTy -> Bool -> ST s String
 declFreeRt mod nm ats nn0 =
-  let a0 = fmtAttrs [if nn0 then Just "nonnull" else Nothing, Just "align 8", if mod.opts.checkedRuntime then Nothing else Just "allocptr"]
+  let a0 = fmtAttrs [(nn0, "nonnull"), (True, "align 8"), (not mod.opts.checkedRuntime, "allocptr")]
       ps = case ats of [] => []; (t :: ts) => (t, a0) :: map (\x => (x, "")) ts
   in declRtFull mod nm lVoid "" ps EffDefault False False
        (if mod.opts.checkedRuntime then "" else "allockind(\"free\") \"alloc-family\"=\"idris_rt_cell\"")

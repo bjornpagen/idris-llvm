@@ -1823,6 +1823,7 @@ data TypeCheckReason
   | TCRUnownedRegion RegionKind RegionId
   | TCRInvalidUpdateBuffer RegionId
   | TCRRegionArgMismatch RegionId
+  | TCRMalformed Op
 
 public export
 Eq TypeCheckReason where
@@ -1882,6 +1883,7 @@ Eq TypeCheckReason where
   TCRUnownedRegion k1 r1 == TCRUnownedRegion k2 r2 = k1 == k2 && r1 == r2
   TCRInvalidUpdateBuffer a == TCRInvalidUpdateBuffer b = a == b
   TCRRegionArgMismatch a == TCRRegionArgMismatch b = a == b
+  TCRMalformed a == TCRMalformed b = a == b
   _ == _ = False
 
 public export
@@ -1942,6 +1944,7 @@ Show TypeCheckReason where
   show (TCRUnownedRegion k r) = "unowned " ++ rgnKindName k ++ " region r" ++ show r
   show (TCRInvalidUpdateBuffer r) = "update body r" ++ show r ++ " needs a typed buffer"
   show (TCRRegionArgMismatch r) = "region r" ++ show r ++ " argument signature mismatch"
+  show (TCRMalformed o) = "malformed " ++ show o
 
 public export
 data VerifyError
@@ -1952,6 +1955,7 @@ data VerifyError
   | ErrResidualClosures
   | ErrMissingRegion RegionId
   | ErrMissingNode UOpId
+  | ErrMissingFunction Nat
   | ErrDuplicateNodeId UOpId
   | ErrDuplicateRegionId RegionId
   | ErrBadRootRegion RegionId
@@ -1981,6 +1985,7 @@ Eq VerifyError where
   ErrDuplicateSum a == ErrDuplicateSum b = a == b
   ErrMissingRegion a == ErrMissingRegion b = a == b
   ErrMissingNode a == ErrMissingNode b = a == b
+  ErrMissingFunction a == ErrMissingFunction b = a == b
   ErrDuplicateNodeId a == ErrDuplicateNodeId b = a == b
   ErrDuplicateRegionId a == ErrDuplicateRegionId b = a == b
   ErrBadRootRegion a == ErrBadRootRegion b = a == b
@@ -2011,6 +2016,7 @@ Show VerifyError where
   show (ErrDuplicateSum sid) = "duplicate sumId #" ++ show sid ++ " in UIRModule"
   show (ErrMissingRegion r) = "missing region r" ++ show r
   show (ErrMissingNode u) = "missing node v" ++ show u
+  show (ErrMissingFunction i) = "missing function #" ++ show i
   show (ErrDuplicateNodeId u) = "duplicate node id v" ++ show u
   show (ErrDuplicateRegionId r) = "duplicate region id r" ++ show r
   show (ErrBadRootRegion r) = "invalid root region r" ++ show r
@@ -2030,6 +2036,12 @@ Show VerifyError where
   show (ErrDuplicateSwitchKey u k) = "duplicate switch key " ++ show k ++ " at v" ++ show u
   show (ErrTypeMismatch u why) = "type error at v" ++ show u ++ ": " ++ show why
   show (ErrClosureSigMismatch u cid why) = "closure #" ++ show cid ++ " signature mismatch at v" ++ show u ++ ": " ++ show why
+
+||| A node whose operands, result or payload the verifier would have refused.
+||| Only for a fault that no other reason names.
+export
+malformed : UOpNode -> VerifyError
+malformed nd = ErrTypeMismatch nd.nodeId (TCRMalformed nd.op)
 
 checkAll : (a -> Either VerifyError ()) -> List a -> Either VerifyError ()
 checkAll _ [] = Right ()
@@ -2482,13 +2494,10 @@ signatureAt ix name = lookupCallee name ix.callees
 -- Close every declaration against the complete tables. An edge needs
 -- only one lookup even in mutually recursive storage and call families.
 declaredTy : VerifyIndex -> Ty -> Either VerifyError ()
-declaredTy ix t = case inspectTy (Undeclared known) declared t () of
+declaredTy ix t = case inspectTy (Undeclared (< rankCount ix.families)) declared t () of
   Just () => Right ()
   Nothing => Left (ErrOpenType t)
   where
-    known : Nat -> Bool
-    known cid = cid < rankCount ix.families
-
     declared : Nat -> () -> Maybe ()
     declared sid _ = case atId sid ix.sumFields of
       Just _ => Just ()

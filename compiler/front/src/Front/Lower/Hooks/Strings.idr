@@ -267,7 +267,7 @@ emitFinUnwrap loc u (TFin b) b0 =
   let w = finBoundWidth b in map (\(v, b1) => (v, w, b1)) (emitCast loc CastBitcast (TInt w Unsigned) u b0)
 emitFinUnwrap _   u (TInt w Unsigned) b0 = Right (u, w, b0)
 emitFinUnwrap loc _ ty _ =
-  Left (ErrDiag (MkDiag RefType ("expected bounded unsigned Fin scalar, got " ++ show ty) loc "internal Fin scalar unwrap"))
+  Left (refuseAt RefType loc ("expected bounded unsigned Fin scalar, got " ++ show ty) "internal Fin scalar unwrap")
 
 emitFinToI64 : Loc -> UOpId -> Ty -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitFinToI64 _   _ TUnit b0 = Right (emitConst (CBits W64 Signed 0) b0)

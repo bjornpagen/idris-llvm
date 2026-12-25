@@ -83,23 +83,21 @@ formatParamList tbl ps = fastJoinBy ", " (go 0 ps)
       in (showLlvmTy (llvmTy tbl t) ++ (if attrs == "" then " " else " " ++ attrs ++ " ") ++ "%arg" ++ show k)
          :: go (S k) rest
 
-localFnAttrs : Bool -> FnGraph -> List (Maybe String)
+localFnAttrs : Bool -> FnGraph -> List (Bool, String)
 localFnAttrs False _ = []
 localFnAttrs True fg =
   let (noFree, noSy) = fnIsNoFree fg
-  in [ if noFree then Just "nofree" else Nothing
-     , if noFree && noSy then Just "nosync" else Nothing
-     , if fnIsMustProgress fg then Just "mustprogress" else Nothing ]
+  in [(noFree, "nofree"), (noFree && noSy, "nosync"), (fnIsMustProgress fg, "mustprogress")]
 
 -- Keep each definition together with the exact ABI selected for its body.
 -- A missing signature cannot be replaced with the C calling convention.
 emitCrossCguFnDecl : ModCtx s -> Nat -> ST s ()
 emitCrossCguFnDecl mod idx = do
   Just sig <- readSTVec mod.fnSigsByIdx idx
-    | Nothing => recordError mod "missing cross-unit function"
+    | Nothing => recordError mod (ErrMissingFunction idx)
   let fg      = sig.graph
       localOn = not mod.opts.emitNvptxIr
-      fnAttrs = fmtAttrs (Just "nounwind" :: localFnAttrs localOn fg)
+      fnAttrs = fmtAttrs ((True, "nounwind") :: localFnAttrs localOn fg)
       pSpecs  = map (\(t, _) => (llvmTy mod.layouts t, valueAttrs mod.layouts t)) fg.params
   ignore $ declareHiddenExtern mod
     (MkExternDecl fg.fnName (valueAttrs mod.layouts fg.retTy) fnAttrs sig.retTy pSpecs localOn sig.cc)
@@ -126,7 +124,7 @@ moduleFileFromDispName disp = case takeUpperMod (forget (split (== '.') disp)) o
 emitModuleFn : ModCtx s -> Bool -> Nat -> ST s ()
 emitModuleFn mod hasMainEntry idx = do
   Just sig <- readSTVec mod.fnSigsByIdx idx
-    | Nothing => recordError mod "missing function definition"
+    | Nothing => recordError mod (ErrMissingFunction idx)
   let fg = sig.graph
   (fnTier, fnNoInline) <- map (fromMaybe (OptHot, False)) (readSTVec mod.fnOptTiers idx)
   let baseAttrs = targetFnAttrs mod.opts fnTier fnNoInline
@@ -134,9 +132,7 @@ emitModuleFn mod hasMainEntry idx = do
                     OptHot => fnHotness mod.opts.profileHints fg.fnName == HotHint
                     _      => False
       fullAttrs = fmtAttrs
-                    ((if baseAttrs == "" then Nothing else Just baseAttrs)
-                     :: localFnAttrs (not mod.opts.emitNvptxIr) fg
-                     ++ [if isHotFn then Just "hot" else Nothing])
+                    ((True, baseAttrs) :: localFnAttrs (not mod.opts.emitNvptxIr) fg ++ [(isHotFn, "hot")])
   mGrp <- internAttrGroup mod fullAttrs
   let dispName = displayFnName fg.fnName
       mDbgLoc  = if isJust mod.debugCtx then firstRealLoc fg.nodes <|> moduleFileFromDispName dispName else Nothing
@@ -166,7 +162,7 @@ resolveEntry mod =
 emitShardST : ModCtx s -> Bool -> CguShard -> ST s ()
 emitShardST base hasSharedPop shard = do
   let mod = { shardRole := shard.role } base
-  Right entryMode <- pure (resolveEntry mod) | Left err => recordError mod (show err)
+  Right entryMode <- pure (resolveEntry mod) | Left err => recordRefusal mod err
   let hasMain = case entryMode of ExecutableEntry _ => True; LibraryOrKernel => False
   emitSumReleases mod hasSharedPop shard.releases
   forEachST shard.externCallees (emitCrossCguFnDecl mod)
@@ -312,7 +308,7 @@ ctxFromPlanIndex modUir tbl opts (MkPlanIndex sigs sigMap tiers us st _) fnHint 
         , sumReleaseKnown := !(newSTBitSet (sumCount tbl))
         , sumReleaseChildDone := !(newSTBitSet (sumCount tbl)), sumSccGroup := steps } base)
 
-emitCtxShardST : ModCtx s -> Bool -> CguShard -> ST s (Either String (List String))
+emitCtxShardST : ModCtx s -> Bool -> CguShard -> ST s (Either AdmitError (List String))
 emitCtxShardST ctx hasSharedPop shard = do
   emitShardST ctx hasSharedPop shard
   case !(readSTRef ctx.errRef) of
@@ -327,22 +323,23 @@ emitCtxShardST ctx hasSharedPop shard = do
       in map Right (drainModuleWithNameST ctx srcName)
 
 ||| Index `plan` once, emit and drain one shard at a time into `sink`, and seal
-||| each receipt to its exact shard and plan. Stops on the first error.
+||| each receipt to its exact shard and plan. Stops on the first error, a broken
+||| graph as well as a failure of the sink.
 export
 consumeLlvmShards :
-  {0 f : CguShard -> Type} ->
+  {0 f : CguShard -> Type} -> (AdmitError -> e) ->
   (modUir : UIRModule) -> (tbl : LayoutTable) -> LlvmEmitOptions -> (plan : ShardPlan modUir tbl) ->
-  ((sh : CguShard) -> List String -> IO (Either String (f sh))) ->
-  IO (Either String (OrderedUnits plan (codeUnits plan) f))
-consumeLlvmShards modUir tbl opts plan sink with (codeUnits plan)
+  ((sh : CguShard) -> List String -> IO (Either e (f sh))) ->
+  IO (Either e (OrderedUnits plan (codeUnits plan) f))
+consumeLlvmShards broken modUir tbl opts plan sink with (codeUnits plan)
   _ | [] = pure (Right EndUnits)
   _ | shards@(_ :: _) = go (buildPlanIndex modUir tbl opts shards) shards
     where
-      go : PlanIndex -> (rem : List CguShard) -> IO (Either String (OrderedUnits plan rem f))
+      go : PlanIndex -> (rem : List CguShard) -> IO (Either e (OrderedUnits plan rem f))
       go _ [] = pure (Right EndUnits)
       go idx@(MkPlanIndex _ _ _ _ _ pop) (sh :: rest) =
         case runST (\s => ctxFromPlanIndex {s} modUir tbl opts idx (length sh.fnEntries) >>= \ctx => emitCtxShardST ctx pop sh) of
-          Left err => pure (Left err)
+          Left err => pure (Left (broken err))
           Right ir => do
             Right item <- sink sh ir | Left err => pure (Left err)
             Right more <- go idx rest | Left err => pure (Left err)

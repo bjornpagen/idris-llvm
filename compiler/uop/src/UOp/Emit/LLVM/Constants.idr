@@ -100,8 +100,8 @@ intRangeFor lays (TSum sid) = case findSum sid lays of
 intRangeFor _ _ = Nothing
 
 public export
-fmtAttrs : List (Maybe String) -> String
-fmtAttrs = fastJoinBy " " . catMaybes
+fmtAttrs : List (Bool, String) -> String
+fmtAttrs = fastJoinBy " " . map snd . filter fst
 
 -- Layout justifies facts about the value. A linear use or the absence
 -- of frees proves nothing about other pointers into its storage.
@@ -111,10 +111,9 @@ valueAttrs lays ty = case llvmTy lays ty of
   LPtr =>
     let pf = ptrFactsFor lays ty
     in fmtAttrs
-         [ if pf.nonNull then Just "nonnull" else Nothing
-         , if pf.align > 1 then Just ("align " ++ show pf.align) else Nothing
-         , if pf.derefBytes > 0 then Just ("dereferenceable(" ++ show pf.derefBytes ++ ")") else Nothing
-         ]
+         [ (pf.nonNull, "nonnull")
+         , (pf.align > 1, "align " ++ show pf.align)
+         , (pf.derefBytes > 0, "dereferenceable(" ++ show pf.derefBytes ++ ")") ]
   LInt bw => case intRangeFor lays ty of
     Just rg => if rg.bits == bw then "range(i" ++ show bw ++ " 0, " ++ show rg.hi ++ ")" else ""
     Nothing => ""
@@ -122,11 +121,7 @@ valueAttrs lays ty = case llvmTy lays ty of
 
 public export
 cellArgAttrs : Nat -> String
-cellArgAttrs d = fmtAttrs
-  [ Just "nonnull"
-  , Just "align 8"
-  , if d > 0 then Just ("dereferenceable(" ++ show d ++ ")") else Nothing
-  ]
+cellArgAttrs d = fmtAttrs [(True, "nonnull align 8"), (d > 0, "dereferenceable(" ++ show d ++ ")")]
 
 public export
 targetFnAttrs : LlvmEmitOptions -> FnOptTier -> Bool -> String
@@ -142,19 +137,17 @@ targetFnAttrs opts tier noInline =
       isCold   = case tier of OptCold => True; OptColdSize => True; _ => False
       isOptSz  = case tier of OptSize => True; OptColdSize => True; _ => False
   in fmtAttrs
-       [ Just "nounwind"
-       , if isCold then Just "cold" else Nothing
-       , if isOptSz then Just "optsize" else Nothing
-       , if noInline then Just "noinline" else Nothing
-       , if darwinBp then Just "\"branch-target-enforcement\"" else Nothing
-       , if keepFp then Just "\"frame-pointer\"=\"non-leaf\"" else Nothing
-       , if darwinBp then Just "\"sign-return-address\"=\"non-leaf\"" else Nothing
-       , if darwinBp then Just "\"sign-return-address-key\"=\"a_key\"" else Nothing
-       , if cpu /= "" then Just ("\"target-cpu\"=\"" ++ cpu ++ "\"") else Nothing
-       , if ft  /= "" then Just ("\"target-features\"=\"" ++ ft ++ "\"") else Nothing
-       , if not opts.emitNvptxIr then Just "\"warn-stack-size\"=\"0\"" else Nothing
-       , if not opts.emitNvptxIr && opts.target.prefer256BitVec then Just "\"prefer-vector-width\"=\"256\"" else Nothing
-       ]
+       [ (True, "nounwind")
+       , (isCold, "cold")
+       , (isOptSz, "optsize")
+       , (noInline, "noinline")
+       , (darwinBp, "\"branch-target-enforcement\"")
+       , (keepFp, "\"frame-pointer\"=\"non-leaf\"")
+       , (darwinBp, "\"sign-return-address\"=\"non-leaf\" \"sign-return-address-key\"=\"a_key\"")
+       , (cpu /= "", "\"target-cpu\"=\"" ++ cpu ++ "\"")
+       , (ft /= "", "\"target-features\"=\"" ++ ft ++ "\"")
+       , (not opts.emitNvptxIr, "\"warn-stack-size\"=\"0\"")
+       , (not opts.emitNvptxIr && opts.target.prefer256BitVec, "\"prefer-vector-width\"=\"256\"") ]
 
 public export
 fnIsNoFree : FnGraph -> (Bool, Bool)
@@ -580,15 +573,14 @@ emitIfElseValue ctx c tag tFn eFn = do
 public export
 declRtFull : ModCtx s -> String -> LlvmTy -> String -> List (LlvmTy, String) -> LlvmMemEff -> Bool -> Bool -> String -> ST s String
 declRtFull mod name rt ra ps memEff noRet cold extra =
-  let ms  = let s = showMemEff memEff in if s == "" then Nothing else Just s
+  let access = showMemEff memEff
       fna = fmtAttrs
-              [ Just "nounwind"
-              , if memEff /= EffDefault && not noRet then Just "willreturn nofree nosync" else Nothing
-              , ms
-              , if noRet then Just "noreturn" else Nothing
-              , if cold then Just "cold" else Nothing
-              , if extra /= "" then Just extra else Nothing
-              ]
+              [ (True, "nounwind")
+              , (memEff /= EffDefault && not noRet, "willreturn nofree nosync")
+              , (access /= "", access)
+              , (noRet, "noreturn")
+              , (cold, "cold")
+              , (extra /= "", extra) ]
       attrs = runtimeAttrs mod.opts.target ("@" ++ name)
       params = map (\(ty, a) => (ty, attrs ty a)) ps
   in declareExtern mod (MkExternDecl name (attrs rt ra) fna rt params (not mod.opts.emitNvptxIr) CCC)
@@ -688,24 +680,25 @@ emitBigIntConst mod v =
 -- Nullary cases and payloads share one constructor numbering. Only
 -- header-backed atoms need a distinct global for their address.
 public export
-atomConstant : EmitCtx s -> SumLayoutInfo -> CtorLayout -> ST s LlvmVal
-atomConstant ctx si cl = do
+atomConstant : EmitCtx s -> UOpId -> SumLayoutInfo -> CtorLayout -> ST s LlvmVal
+atomConstant ctx u si cl = do
   let mod = ctx.mod
       sumId = si.sumId
       ctorId = cl.ctorId
+      payload = failEmitVal ctx (ErrTypeMismatch u (TCRNonNullaryAtom (TSum sumId) (cast ctorId)))
   case si.repr of
     SLZeroWord => pure unitVal
     SLPureEnum nc => pure (mkConstInt (enumBits nc) (cast ctorId))
     SLNullPtrOption _ _ _ pty => pure (nullOptionVal pty)
     SLScalarNiche _ _ _ _ nw hi => pure (mkConstInt (widthBits nw) hi)
-    SLScalarEither _ _ _ _ _ _ _ => failEmitVal ctx "scalar either used as atom"
-    SLBitPacked _ _ _ => failEmitVal ctx "bit-packed product used as atom"
+    SLScalarEither _ _ _ _ _ _ _ => payload
+    SLBitPacked _ _ _ => payload
     SLInlineOption _ _ _ _ => pure (mkConst (llvmTy mod.layouts (TSum sumId)) "zeroinitializer")
-    SLInlineProd _ _ => failEmitVal ctx "inline product used as atom"
-    SLInlineEither _ _ _ _ _ => failEmitVal ctx "inline either used as atom"
+    SLInlineProd _ _ => payload
+    SLInlineEither _ _ _ _ _ => payload
     SLPtrNiche _ _ => pure (if ctorId == 0 then nullPtr
                              else mkConst lPtr ("inttoptr (i64 " ++ show ctorId ++ " to ptr)"))
-    SLSingle => failEmitVal ctx "payload constructor used as atom"
+    SLSingle => payload
     SLTagged => do
       mInner <- lookupSumEntry mod.atomPool sumId
       inner <- case mInner of
@@ -721,12 +714,12 @@ atomConstant ctx si cl = do
           pure (mkConst lPtr (llvmGlobalRef gv))
 
 public export
-emitAtomConstant : EmitCtx s -> Nat -> Nat -> ST s LlvmVal
-emitAtomConstant ctx sid cid = do
-  let Just si = findSum sid ctx.mod.layouts | _ => failEmitVal ctx "missing atom sum"
-  Just cl <- pure (findCtor cid si) | _ => failEmitVal ctx "missing atom constructor"
-  True <- pure (ctorIsAtom cl) | False => failEmitVal ctx "atom has fields"
-  atomConstant ctx si cl
+emitAtomConstant : EmitCtx s -> UOpId -> Nat -> Nat -> ST s LlvmVal
+emitAtomConstant ctx u sid cid = do
+  let Just (si, cl) = sumCtor ctx.mod.layouts sid cid
+    | _ => failEmitVal ctx (ErrTypeMismatch u (TCRUnknownCtor (TSum sid) (cast cid)))
+  ifST (ctorIsAtom cl) (atomConstant ctx u si cl)
+    (failEmitVal ctx (ErrTypeMismatch u (TCRNonNullaryAtom (TSum sid) (cast cid))))
 
 public export
 emitStaticCellConstant : ModCtx s -> CtorLayout -> List LlvmVal -> ST s LlvmVal
