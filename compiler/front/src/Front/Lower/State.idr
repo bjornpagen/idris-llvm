@@ -427,6 +427,10 @@ inspectAction previous table g = do
         Nothing => False
     runs _ _ _ _ _ = False
 
+||| How one argument of a declaration's telescope reaches its callee.
+public export
+data ArgSlot = Runs | InType | Omitted
+
 public export
 record LowerState where
   constructor MkLowerState
@@ -448,6 +452,8 @@ record LowerState where
   families    : NameMap Family
   openings    : NameMap Opening
   fnRelParamMap : NameMap (Maybe (Nat, NatSet))
+  argSlotMap  : NameMap (List ArgSlot)
+  bodyReadMap : SortedMap (Name, Nat) Bool
   trustedMap  : NameMap Bool
   traceLower  : Bool
   polyTys          : IntMap ClosedTerm
@@ -470,7 +476,7 @@ initialLowerState : Buffer -> List ModuleIdent -> Bool -> RustRegistry -> LowerS
 initialLowerState buf mods tracing imports =
   MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty
     empty empty NameMap.empty mods (MkFnScope True False Nothing Nothing False [] (Settled False) 0)
-    NameMap.empty NameMap.empty NameMap.empty NameMap.empty tracing empty empty empty empty
+    NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty NameMap.empty tracing empty empty empty empty
     imports NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty
 

@@ -153,8 +153,10 @@ isNS2 : String -> String -> String -> Name -> Bool
 isNS2 p1 p2 lf n = case splitLeaf n of Just ([b, a], l) => a.text == p1 && b.text == p2 && l.text == lf; _ => False
 
 public export
-isBuiltinPair, isBuiltinEq, isBasicsCompose, isBasicsConst, isSnocListTyCon, isArrayCoreTyCon, isLNatTyCon : Name -> Bool
+isBuiltinPair, isBuiltinFst, isBuiltinSnd, isBuiltinEq, isBasicsCompose, isBasicsConst, isSnocListTyCon, isArrayCoreTyCon, isLNatTyCon : Name -> Bool
 isBuiltinPair n    = case splitLeaf n of Just ([a], l) => a == known KBuiltin && l == known KPair; _ => False
+isBuiltinFst n     = case splitLeaf n of Just ([a], l) => a == known KBuiltin && l.text == "fst"; _ => False
+isBuiltinSnd n     = case splitLeaf n of Just ([a], l) => a == known KBuiltin && l.text == "snd"; _ => False
 isBuiltinEq n      = case splitLeaf n of Just ([a], l) => a == known KBuiltin && (l == known KHomoEq || l == known KHeteroEq); _ => False
 isBasicsCompose n  = case splitLeaf n of Just ([b, a], l) => a == known KPrelude && b == known KBasics && l == known KDot; _ => False
 isBasicsConst      = isNS2 "Prelude" "Basics" "const"

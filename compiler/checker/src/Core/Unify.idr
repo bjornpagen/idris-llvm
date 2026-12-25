@@ -540,7 +540,7 @@ postponeS : {vars : _} ->
 postponeS InOrder loc mode logstr env x y = postpone loc mode logstr env x y
 postponeS Swapped loc mode logstr env x y = postpone loc (lower mode) logstr env y x
 
-unifyArgs : (Unify tm, Quote tm) =>
+unifyArgs : Unify tm =>
             {vars : _} ->
             {auto c : Ref Ctxt Defs} ->
             {auto u : Ref UST UState} ->
@@ -1140,10 +1140,8 @@ mutual
                          | _ => postponeS sides loc mode "Delayed hole" env
                                           (NApp loc (NMeta mname mref margs) $ map (EmptyFC,) margs')
                                           tmnf
-                     tm <- case !(quoteWithinCleared defs.options.elabDirectives.nfThreshold
-                                                     defs env tmnf) of
-                                WithinDepth tm => pure tm
-                                TooDeep => quote defs env tmnf
+                     tm <- quoteWithin ReturnsReducing defs.options.elabDirectives.nfThreshold
+                                       defs env tmnf (quote defs env tmnf)
                      Just tm <- occursCheck loc env mode mname mref tm
                          | _ => postponeS sides loc mode "Occurs check failed" env
                                           (NApp loc (NMeta mname mref margs) $ map (EmptyFC,) margs')

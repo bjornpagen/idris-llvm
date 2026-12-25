@@ -48,7 +48,7 @@ mutual
            defs <- get Ctxt
            Just ty <- lookupTyExact n (gamma defs)
                | Nothing => throw (UndefinedName fc n)
-           pure $ gnfClosed env ty
+           pure $ GlueClosed env [] ty
   chk env (Meta fc n i args)
       = do defs <- get Ctxt
            Just mty <- lookupTyExact (Resolved i) (gamma defs)

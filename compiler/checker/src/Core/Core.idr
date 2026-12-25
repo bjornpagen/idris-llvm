@@ -248,7 +248,7 @@ data Error : Type where
      ParseFail : List1 (FC, String) -> Error
      ModuleNotFound : FC -> ModuleIdent -> Error
      CyclicImports : List ModuleIdent -> Error
-     ForceNeeded : Error
+     TooDeep : Error
      InternalError : String -> Error
      ||| A construct the checker refuses where it reads it.
      Unsupported : FC -> CheckerRefusal -> Error
@@ -359,7 +359,7 @@ getErrorLoc (LexFail loc _) = Just loc
 getErrorLoc (ParseFail ((loc, _) ::: _)) = Just loc
 getErrorLoc (ModuleNotFound loc _) = Just loc
 getErrorLoc (CyclicImports _) = Nothing
-getErrorLoc ForceNeeded = Nothing
+getErrorLoc TooDeep = Nothing
 getErrorLoc (InternalError _) = Nothing
 getErrorLoc (Unsupported loc _) = Just loc
 getErrorLoc (UserError _) = Nothing
@@ -448,7 +448,7 @@ mutual
   killErrorLoc (ParseFail xs) = ParseFail $ map ((emptyFC,) . snd) $ xs
   killErrorLoc (ModuleNotFound fc x) = ModuleNotFound emptyFC x
   killErrorLoc (CyclicImports xs) = CyclicImports xs
-  killErrorLoc ForceNeeded = ForceNeeded
+  killErrorLoc TooDeep = TooDeep
   killErrorLoc (InternalError x) = InternalError x
   killErrorLoc (Unsupported fc r) = Unsupported emptyFC r
   killErrorLoc (UserError x) = UserError x

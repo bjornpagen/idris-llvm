@@ -265,7 +265,7 @@ mutual
       = do Nothing <- unlisted nt fn | Just tm => lcheck rig env (embed tm)
            logC "quantity" 15 $ do pure "lcheck Ref \{show (nt)} \{show !(toFullNames fn)}"
            ty <- lcheckDef fc rig env fn
-           pure (Ref fc nt fn, gnfClosed env ty, [])
+           pure (Ref fc nt fn, GlueClosed env [] ty, [])
 
   -- If the meta has a definition, and we're not in Rig0, expand it first
   -- and check the result.
@@ -299,7 +299,7 @@ mutual
               Nothing =>
                    if (case definition gdef of { Hole {} => True; _ => isErased rig })
                       then do args' <- traverse (map fst . lcheck erased env) args
-                              pure (Meta fc n idx args', gnfClosedWith env args' gdef.type, [])
+                              pure (Meta fc n idx args', GlueClosed env args' gdef.type, [])
                       else lcheckMeta rig env fc n idx args [] !(nfClosed defs env gdef.type)
 
   lcheck rig_in env (Bind fc nm b sc)

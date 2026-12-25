@@ -506,7 +506,8 @@ mutual
                 if isNil args && rest == 0 && maybe False (runtimeField j) !(soleConstructor cn (length fields))
                   then pure ReadyData
                   else case drop i known of
-                    val :: _ => project (name :: seen) cn (length fields) j (length args + rest) val
+                    val :: _ => let known = passed (length params) (length fields) args in
+                      project (name :: seen) cn (length fields) j (fromMaybe [] known) (maybe (length args + rest) (const extra) known) val
                     [] => pure Executes
               _ => do
                 Just _ <- soleConstructor cn (length fields) | Nothing => pure Executes
@@ -523,6 +524,16 @@ mutual
       localArg : Term xs -> Bool
       localArg (Local {}) = True
       localArg _ = False
+
+      -- What a method is applied to here: the parameters its projection
+      -- passes on, then every argument past them.
+      passed : Nat -> Nat -> List (Term xs) -> Maybe (List (Term vs))
+      passed arity slots args =
+        if length known < arity then Nothing else (++ drop arity known) <$> traverse actual args
+        where
+          actual : Term xs -> Maybe (Term vs)
+          actual (Local _ _ k _) = if k >= slots then getAt (minus k slots) known else Nothing
+          actual _ = Nothing
 
       pureDataConClosed : Term xs -> Maybe ClosedTerm
       pureDataConClosed (Ref fc nt@(DataCon _ _) n) = Just (Ref fc nt n)
@@ -544,19 +555,19 @@ mutual
 
   -- A method projection is a value only if the exact field in this
   -- already-checked constructor still forms a value after application.
-  project : {auto c : Ref Ctxt Defs} -> List Name -> Name -> Nat -> Nat -> Nat ->
+  project : {auto c : Ref Ctxt Defs} -> List Name -> Name -> Nat -> Nat -> List (Term vs) -> Nat ->
             Term vs -> Core Formation
-  project seen cn ar j extra val = case unwindApp val of
+  project seen cn ar j actuals extra val = case unwindApp val of
     -- Inspect only the result. Its strict initializer is separately
     -- evaluated as part of the receiver, never removed by this view.
-    (Bind _ _ (Let {}) sc, []) => project seen cn ar j extra sc
-    (Bind _ _ (PLet {}) sc, []) => project seen cn ar j extra sc
+    (Bind _ _ (Let {}) sc, []) => project seen cn ar j (map weaken actuals) extra sc
+    (Bind _ _ (PLet {}) sc, []) => project seen cn ar j (map weaken actuals) extra sc
     _ => do
       Just (path, fields) <- fieldsOf seen cn val | _ => pure Executes
       Just ctor <- soleConstructor cn ar | _ => pure Executes
       True <- pure (runtimeField j ctor) | False => pure Executes
       f :: _ <- pure (drop j fields) | [] => pure Executes
-      formedTerm path extra f
+      formedTerm path extra (foldl (App EmptyFC) f actuals)
 
   formedTerm : {auto c : Ref Ctxt Defs} -> List Name -> Nat -> Term vs -> Core Formation
   formedTerm seen extra t = case unwindApp t of
@@ -565,6 +576,8 @@ mutual
       full <- toFullNames n
       Just def <- lookupCtxtExact full defs.gamma | Nothing => pure Executes
       True <- inertArgs (valueField seen) full args | False => pure Executes
+      -- A natural literal is an application of integerToNat, and a value.
+      let Nothing = literal full args | Just _ => pure (if extra == 0 then ReadyData else Executes)
       case (def.definition, args, extra, classifyKnownFn full) of
         (ForeignDef (S _) _, [], 0, Just (FnHook HookExit)) => pure PartialFn
         _ => formation seen def args extra
@@ -574,13 +587,15 @@ mutual
         LT => PartialFn
         EQ => ReadyData
         GT => Executes
-    (Ref _ (TyCon ar) n, args) => do
-      True <- pure (length args <= ar) | False => pure Executes
-      True <- inertArgs (valueField seen) n args | False => pure Executes
-      pure (if extra == 0 then ReadyData else Executes)
+    (Ref _ (TyCon ar) _, args) =>
+      -- A type stores nothing. Its indices describe it and never run.
+      pure (if length args <= ar && extra == 0 then ReadyData else Executes)
     (Bind _ _ (Lam {}) body, []) => case extra of
       Z => pure PartialFn
       S k => formedTerm seen k body
+    (Bind _ _ (Lam _ rig _ _) body, a :: rest) => do
+      True <- (if isErased rig then pure True else valueField seen a) | False => pure Executes
+      formedTerm seen extra (foldl (App EmptyFC) (subst a body) rest)
     (Bind _ _ (Let _ rig val _) body, []) => do
       True <- (if isErased rig then pure True else valueField seen val) | False => pure Executes
       formedTerm seen extra body
@@ -590,6 +605,10 @@ mutual
     (Local {}, []) => pure (if extra == 0 then ReadyData else Executes)
     _ => do ready <- inertField 0 LNil t
             pure (if extra == 0 && ready then ReadyData else Executes)
+    where
+      literal : Name -> List (Term vs) -> Maybe Integer
+      literal full [n] = evalClosedNat (App EmptyFC (Ref EmptyFC Func full) n)
+      literal _ _ = Nothing
 
   valueField : {auto c : Ref Ctxt Defs} -> List Name -> Term vs -> Core Bool
   valueField seen t = do
@@ -926,8 +945,18 @@ templateInputs fc env rig k arg =
         VStatic fn => enter LNil fn xs
         _ => original
     (StrictData, False, (fn@(Bind _ _ (Lam {}) _), xs@(_ :: _))) => enter env fn xs
+    (TypeOnly, _, (Local _ _ i p, xs@(_ :: _))) => case lookupLocal i env p of
+      VStatic fn => do
+        -- A known type function applied to values is the type it names.
+        False <- anyM (map not . valueField []) xs | True => original
+        inScope fc env rig k (applied (weakenClosed env fn) xs)
+      _ => original
     _ => original
   where
+    applied : Term vs -> List (Term vs) -> Term vs
+    applied (Bind _ _ (Lam {}) sc) (x :: xs) = applied (subst x sc) xs
+    applied fn xs = foldl (App fc) fn xs
+
     original : Core (Either FrontErr (TemplateInput k))
     original = inScope fc env rig k arg
 
@@ -942,6 +971,20 @@ templateInputs fc env rig k arg =
           _ => original
     enter _ _ _ = original
 
+-- A static argument is inert, so a part taken of a pair it builds is that
+-- part. Left in place, the pair would grow by itself at each recursive call
+-- that rebuilds a tuple of constraints from its own parts.
+partsTaken : Term vars -> Term vars
+partsTaken (App fc f x) =
+  let tm = App fc (partsTaken f) (partsTaken x) in
+  case unwindApp tm of
+    (Ref _ Func fn, [_, _, pair]) => case (isBuiltinFst fn, isBuiltinSnd fn, unwindApp pair) of
+      (True, _, (Ref _ (DataCon _ _) _, [_, _, l, _])) => l
+      (_, True, (Ref _ (DataCon _ _) _, [_, _, _, r])) => r
+      _ => tm
+    _ => tm
+partsTaken tm = tm
+
 -- A closed function is a value only up to its next application. Normalizing
 -- its body here can erase a strict computation under a lambda.
 export
@@ -952,7 +995,7 @@ closedActual index dom tm = do
   case domHead of
     TType _ _ => index tm >>= normaliseTypeTerm
     Bind _ _ (Pi {}) _ => toFullNames tm
-    _ => if !(isTypeData domHead) then normaliseTypeTerm tm else toFullNames tm
+    _ => if !(isTypeData domHead) then normaliseTypeTerm tm else partsTaken <$> toFullNames tm
 
 export
 bindStaticArg : LowerCallbacks -> FC -> LocalEnv vars -> RigCount -> ClosedTerm -> Term vars -> FnBuilder ->
@@ -971,19 +1014,14 @@ bindStaticArg cb fc env rig dom arg b =
 
 -- A closed type may contain a saturated index function whose case tree
 -- already returns a constant constructor. Use that literal without reducing
--- arguments or looking through any run-time call or dictionary.
-constantIndices : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                  ClosedTerm -> Core ClosedTerm
-constantIndices ty = do
-  (Ref _ (TyCon _) _, xs) <- pure (unwindApp ty) | _ => pure ty
-  True <- pure (any candidate xs) | False => pure ty
-  True <- isProofTermTrusted ty | False => pure ty
-  spine ty
+-- arguments or looking through any run-time call or dictionary. The
+-- function's own equation makes the two types one, so nothing is asked of
+-- the arguments it drops.
+constantIndices : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
+constantIndices ty = case unwindApp ty of
+  (Ref _ (TyCon _) _, _ :: _) => spine ty
+  _ => pure ty
   where
-    candidate : ClosedTerm -> Bool
-    candidate tm@(App {}) = case getFn tm of Ref _ Func _ => True; _ => False
-    candidate _ = False
-
     index : ClosedTerm -> Core ClosedTerm
     index tm = do
       (Ref _ Func fn, args@(_ :: _)) <- pure (unwindApp tm) | _ => pure tm
@@ -1150,8 +1188,8 @@ unopened : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core Opening
 unopened ty = (`MkOpening` Nothing) . begin <$> toFullNames ty
 
 export
-classifyArgs : Maybe GlobalDef -> FC -> Nat -> Opening -> List (Term vars, Maybe ClosedTerm) -> LocalEnv vars -> LowerM (Opening, Params, List RtArg)
-classifyArgs target fc (S k) opening (actual@(arg, _) :: restArgs) lenv = bindL (nextBinder opening) $ \case
+classifyArgs : {default Nothing callee : Maybe GlobalDef} -> Maybe GlobalDef -> FC -> Nat -> Opening -> List (Term vars, Maybe ClosedTerm) -> LocalEnv vars -> LowerM (Opening, Params, List RtArg)
+classifyArgs {callee} target fc (S k) opening (actual@(arg, _) :: restArgs) lenv = bindL (nextBinder opening) $ \case
     Just (binder@(x ** (rig, dom, cod, pass)), slot, latest) =>
       let ph = Erased fc Placeholder; dom = force dom
           pastTo : List (Term vars, Maybe ClosedTerm) -> ParamStep -> List RtArg -> ClosedTerm -> Core (Either FrontErr (Opening, Params, List RtArg))
@@ -1159,12 +1197,14 @@ classifyArgs target fc (S k) opening (actual@(arg, _) :: restArgs) lenv = bindL 
             let known = latest >>= \(at, rest) => toMaybe (not (needsNext opening.past) || same at v) rest
             rest <- maybe ((`MkOpening` Nothing) <$> pass v) pure known
             map (map (\(rest, params, others) => ({ next := Just (binder, slot, Just (v, rest)) } opening, before (x, step) params, args ++ others)))
-              (classifyArgs target fc k rest later lenv)
+              (classifyArgs {callee} target fc k rest later lenv)
           more = pastTo restArgs
       in case slot of
            SlotErased => do
              isArrShape <- if mentionsArrayCore cod then isShapeDomain dom else pure False
-             bindL (if isArrShape then ok (True, restArgs) else checkRelWithLater fc cod restArgs lenv) $ \(rel, later) =>
+             bindL (if isArrShape then ok (True, restArgs) else checkRelWithLater fc cod restArgs lenv) $ \(inType, later) => do
+               -- The callee's own type may leave this argument out while a layout its body needs depends on it.
+               rel <- if inType || not !(returnsType dom) then pure inType else maybe (pure False) (`bodyReads` S k) callee
                if rel
                  then do
                    index <- if isArrShape then shapeSkeleton <$> normaliseTypeTerm (substStaticEnv lenv arg) else indexOf lenv actual
@@ -1184,7 +1224,7 @@ classifyArgs target fc (S k) opening (actual@(arg, _) :: restArgs) lenv = bindL 
                  -- reads this term from the step.
                  case kind of
                    TypeOnly => closedActual constantIndices dom capTm0 >>= \v => more (Const v) [] v
-                   StrictData => toFullNames capTm0 >>= \v => more (Inert v) [] v
+                   StrictData => partsTaken <$> toFullNames capTm0 >>= \v => more (Inert v) [] v
                else do
                  False <- (if all (alreadyBound . fst) caps then unusedCapture target (S k) else pure False) | True => more Absent [] ph
                  capTm <- toFullNames capTm0
@@ -1220,5 +1260,5 @@ public export
 partitionCallArgs : {default Nothing target : Maybe GlobalDef} -> FC -> Nat -> GlobalDef -> List (Term vars) -> LocalEnv vars -> LowerM (Params, List RtArg)
 partitionCallArgs {target} fc k def args lenv = do
   opening <- maybe (unopened def.type) pure (NameMap.lookup def.fullname (!(get LSt)).openings)
-  bindL (classifyArgs target fc k opening (map (, Nothing) args) lenv) $ \(opening, result) =>
+  bindL (classifyArgs {callee=Just def} target fc k opening (map (, Nothing) args) lenv) $ \(opening, result) =>
     Right result <$ update LSt { openings $= NameMap.insert def.fullname opening }

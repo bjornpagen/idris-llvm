@@ -86,12 +86,11 @@ elabRewrite loc env expected rulety
                           (refsToLocals (Add parg parg None) rwexp_sc)
          gpredty <- getType env pred
          predty <- getTerm gpredty
-         exptm <- quote defs env expected
 
          -- if the rewritten expected type converts with the original,
          -- then the rewrite did nothing, which is an error
-         when !(convert defs env rwexp_sc exptm) $
-             throw (RewriteNoChange loc env rulety exptm)
+         when !(convert defs env rwexp_sc expected) $
+             throw (RewriteNoChange loc env rulety expected)
          pure (MkLemma lemn pred predty)
 
 -- The elaborator of a rewrite, given the cell of delayed elaborators and

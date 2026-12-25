@@ -60,7 +60,7 @@ getNameType elabMode rigc env fc x
                    checkDeprecation fc def
                  rigSafe (multiplicity def) rigc
                  let nt = getDefNameType def
-                 pure (Ref fc nt (Resolved i), gnfClosed env def.type)
+                 pure (Ref fc nt (Resolved i), GlueClosed env [] def.type)
   where
     rigSafe : RigCount -> RigCount -> Core ()
     rigSafe lhs rhs = when (lhs < rhs) $
@@ -94,7 +94,7 @@ getVarType elabMode rigc nest env fc x
                          let nt = getDefNameType ndef
                              tm = nestedTerm app fc nt in
                              do let ty = ndef.type
-                                let gty = gnfClosedWith env (getArgs tm) ty
+                                let gty = GlueClosed env (getArgs tm) ty
                                 checkVisibleNS fc (fullname ndef) (collapseDefault $ visibility ndef)
                                 logGlue "elab" 5 ("Type of " ++ show n') gty
                                 logTerm "elab" 5 ("Expands to") tm
@@ -257,9 +257,7 @@ mkImplicitArg elabinfo nest env fc defs AutoImplicit _ argRig tm x aty
                  -- We have to get the normal form eventually anyway, but
                  -- it might be too early to do it now if something is
                  -- blocking it and we're not yet ready to search.
-                 metaty <- case !(quoteWithin 10 defs env aty) of
-                                WithinDepth metaty => pure metaty
-                                TooDeep => quoteCleared defs env aty
+                 metaty <- quoteWithin ReturnsEvery 10 defs env aty (quoteCleared defs env aty)
                  est <- get EST
                  searchVar fc argRig (Resolved (defining est)) env nest nm metaty
 mkImplicitArg elabinfo _ env fc defs (DefImplicit arg) _ argRig tm x aty
@@ -440,7 +438,7 @@ parameters {vars : Scope}
                                   _ => pure ()
                           -- a `let` the value has put in is still in the type
                           let expected = case metaty of
-                                              Bind _ _ (Let {}) _ => glueClosure defs env (toClosure defaultOpts env metaty)
+                                              Bind _ _ (Let {}) _ => GlueClosure defs env (toClosure defaultOpts env metaty)
                                               _ => glueBack defs env aty'
                           res <- check argRig ({ topLevel := False } elabinfo) nest env arg (Just expected)
                           when (onLHS (elabMode elabinfo)) $
@@ -472,7 +470,7 @@ parameters {vars : Scope}
                                        expty
                            pure ("Overall expected type: " ++ show ety))
                res <- check argRig ({ topLevel := False } elabinfo)
-                                     nest env arg (Just (glueClosure defs env aty))
+                                     nest env arg (Just (GlueClosure defs env aty))
                (argv, argt) <- checkValidPattern (elabMode elabinfo) rig env fc res
 
                logGlueNF "elab" 10 "Got arg type" env argt
@@ -708,7 +706,7 @@ valuePattern waited undecided rig elabinfo env fc val exp
              (idx, hole) <- argVar fc argRig env !(genMVName x) !(quoteType defs env aty)
              res <- applied (App fc tm hole) !(applyScope defs sc (toClosure defaultOpts env hole)) args
              defs <- get Ctxt
-             let ty = glueClosure defs env aty
+             let ty = GlueClosure defs env aty
              v <- evalClosure defs arg
              Nothing <- valuePattern waited undecided argRig elabinfo env fc v ty
                   | Just (p, _) => settleArg rig elabinfo env fc idx hole p res

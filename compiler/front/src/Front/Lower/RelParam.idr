@@ -21,6 +21,7 @@ import Libraries.Data.List.SizeOf
 import Data.SortedMap
 import Data.Maybe
 import Data.String
+import Data.Zippable
 import Front.Lower.Env
 import Front.Lower.State
 import Front.Prims.Types
@@ -846,6 +847,72 @@ fnRelevantParamPos fullN = cachedNameMap (.fnRelParamMap) (\f, s => { fnRelParam
     relPos <- settle $ walkTree body (\leaf, tree => scanFnTreeRel [fullN] True (length pmArgs) leaf 0 tree NatSet.empty)
     pure (Just (length pmArgs, relPos))
 
+-- How each argument of a function's own type reaches its callee.
+argSlots : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> Name -> Core (List ArgSlot)
+argSlots fn = cachedNameMap (.argSlotMap) (\f, s => { argSlotMap $= f } s) fn $
+  maybe (pure []) (walk . (.type)) !(lookupCtxtExact fn (!(get Ctxt)).gamma)
+  where
+    walk : ClosedTerm -> Core (List ArgSlot)
+    walk (Bind fc _ (Pi _ rig _ _) sc) = do
+      slot <- if not (isErased rig) then pure Runs else (\rel => if rel then InType else Omitted) <$> isRelevantInType 0 sc
+      (slot ::) <$> walk (subst (Erased fc Placeholder) sc)
+    walk _ = pure []
+
+mutual
+  -- Whether lowering this term lays out a type that depends on variable `i`.
+  readsType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> Nat -> Term vars -> Core Bool
+  readsType i tm = if not (NatSet.elem i (freeIndicesSet 0 tm)) then pure False else case tm of
+    Bind _ _ (Pi {}) _ => pure False
+    Bind _ _ b sc => if isErased (multiplicity b) then readsType (S i) sc else
+      anyM id [isRelevantInType i (binderType b), maybe (pure False) (readsType i) (letValue b), readsType (S i) sc]
+    TDelay _ _ ty a => anyM id [isRelevantInType i ty, readsType i a]
+    TForce _ _ a => readsType i a
+    As _ _ _ a => readsType i a
+    App {} => case unwindApp tm of
+      (Ref _ (TyCon _) _, _) => isRelevantInType i tm
+      (Ref _ _ fn, args) => do
+        name <- toFullNames fn
+        slots <- argSlots name
+        anyM (argument name) (zip [0 .. length args] (zip (slots ++ replicate (length args) Runs) args))
+      (h, args) => anyM (readsType i) (h :: args)
+    _ => pure False
+    where
+      letValue : Binder (Term vars) -> Maybe (Term vars)
+      letValue (Let _ _ val _)  = Just val
+      letValue (PLet _ _ val _) = Just val
+      letValue _                = Nothing
+
+      argument : Name -> (Nat, ArgSlot, Term vars) -> Core Bool
+      argument _    (_, Runs, a)    = readsType i a
+      argument _    (_, InType, a)  = isRelevantInType i a
+      argument name (j, Omitted, a) = if !(isRelevantInType i a) then readsInBody name j else pure False
+
+  -- An argument met again while its own answer is sought adds no reader.
+  readsInBody : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> Name -> Nat -> Core Bool
+  readsInBody fn j = do
+    Nothing <- pure (lookup (fn, j) (!(get LSt)).bodyReadMap) | Just known => pure known
+    update LSt { bodyReadMap $= insert (fn, j) False }
+    Just (PMDef _ ps body) <- lookupDefExact fn (!(get Ctxt)).gamma | _ => pure False
+    if j >= length ps then pure False else walkTree body (\leaf, tree => inTree leaf 0 tree)
+    where
+      inTree : {0 t : Scoped} -> {0 vs : Scope} -> Leaves t -> Nat -> CaseTree' t vs -> Core Bool
+      inTree leaf d (STerm _ rhs)     = leafTerm leaf rhs >>= readsType (d + j)
+      inTree leaf d (Case _ _ _ alts) = anyM (\alt => withAltTree d alt (\d', sc => inTree leaf d' sc)) alts
+      inTree _ _ _                    = pure False
+
+||| Does lowering the body of `fn` depend on the argument with `left` from it
+||| to the last, a type its own signature does not mention? A search that finds
+||| no reader settles every argument it passed through.
+export
+bodyReads : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> GlobalDef -> (left : Nat) -> Core Bool
+bodyReads gd left = do
+  let PMDef _ ps _ = gd.definition | _ => pure False
+      at = (gd.fullname, minus (length ps) left)
+  before <- (.bodyReadMap) <$> get LSt
+  found <- uncurry readsInBody at
+  when found $ update LSt { bodyReadMap := insert at True before }
+  pure found
+
 settleExistential : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                     (unsure : Bool) -> Name -> List ClosedTerm -> Core (Maybe Bool)
 settleExistential unsure fullN args = do
@@ -888,6 +955,7 @@ mutual
     Bind _ _ (Pi _ _ _ dom) sc <- normaliseHead ty | _ => pure True
     may <- case fst (unwindApp !(normaliseHead dom)) of
       Ref _ (TyCon _) _ => pure False
+      PrimVal _ _ => pure False
       TType {} => case unwindApp arg of
         (Ref _ (TyCon _) n, xs) => (/= Just False) <$> hasExistentialField !(toFullNames n) xs
         (PrimVal _ _, _) => pure False

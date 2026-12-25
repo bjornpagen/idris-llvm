@@ -117,9 +117,7 @@ normaliseHoleTypes hs
     updateType : Defs -> Int -> GlobalDef -> Core ()
     updateType defs i def
         = do let ty = def.type
-             ty' <- case !(tryNormaliseSizeLimit defs 10 Env.empty ty) of
-                         WithinDepth ty' => pure ty'
-                         TooDeep => normaliseHoles defs Env.empty ty
+             ty' <- normaliseSizeLimit defs 10 Env.empty ty (normaliseHoles defs Env.empty ty)
              ignore $ addDef (Resolved i) ({ type := ty' } def)
              update UST { openDots $= map (i ::) }
 

@@ -120,7 +120,7 @@ mutual
   eqError (ParseFail xs1) (ParseFail xs2) = xs1 == xs2
   eqError (ModuleNotFound fc1 x1) (ModuleNotFound fc2 x2) = fc1 == fc2 && x1 == x2
   eqError (CyclicImports xs1) (CyclicImports xs2) = xs1 == xs2
-  eqError ForceNeeded ForceNeeded = True
+  eqError TooDeep TooDeep = True
   eqError (InternalError x1) (InternalError x2) = x1 == x2
   eqError (Unsupported fc1 r1) (Unsupported fc2 r2) = fc1 == fc2 && r1 == r2
   eqError (UserError x1) (UserError x2) = x1 == x2
@@ -787,7 +787,7 @@ perrorRaw (ModuleNotFound fc ns)
 perrorRaw (CyclicImports ns)
     = pure $ errorDesc (reflow "Module imports form a cycle" <+> colon)
         <++> concatWith (surround " -> ") (pretty0 <$> ns)
-perrorRaw ForceNeeded = pure $ errorDesc (reflow "Internal error when resolving implicit laziness")
+perrorRaw TooDeep = pure $ errorDesc (reflow "Internal error: a read back went deeper than it may")
 perrorRaw (InternalError str) = pure $ errorDesc (reflow "INTERNAL ERROR" <+> colon) <++> pretty0 str
 perrorRaw (Unsupported fc r)
     = pure $ errorDesc (pretty0 ("unsupported: " ++ refusal r) <+> dot) <+> line <+> !(ploc fc)

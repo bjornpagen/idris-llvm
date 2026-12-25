@@ -28,10 +28,13 @@ import Libraries.Data.List.SizeOf
 public export
 data Glued : Scoped where
   GlueTerm       : Env Term vars -> Term vars -> Glued vars
+  ||| A binder's term in its defining tail scope, evaluated there and copied
+  ||| (`weakenNs`) only if its term is asked for.
   GlueTail       : {0 pref, tail : Scope} -> (0 same : pref ++ tail = vars) ->
                    (shift : SizeOf pref) -> Env Term vars -> Term tail -> Glued vars
-  GlueClosed     : Env Term vars -> ClosedTerm -> Glued vars
-  GlueClosedWith : Env Term vars -> List (Term vars) -> ClosedTerm -> Glued vars
+  ||| A closed type, its leading `Pi`s instantiated to arguments, evaluated
+  ||| closed and copied (`embed`) only if its term is asked for.
+  GlueClosed     : Env Term vars -> List (Term vars) -> ClosedTerm -> Glued vars
   GlueType       : FC -> Name -> Glued vars
   GlueErased     : FC -> Glued vars
   GlueNF         : Defs -> Env Term vars -> NF vars -> Glued vars
@@ -55,8 +58,7 @@ export
 getTerm : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} -> Glued vars -> Core (Term vars)
 getTerm (GlueTerm _ tm) = pure tm
 getTerm (GlueTail same shift _ tm) = pure (rewrite sym same in weakenNs shift tm)
-getTerm (GlueClosed _ tm) = pure (embed tm)
-getTerm (GlueClosedWith _ args tm) = pure (useVarsClosed args (embed tm))
+getTerm (GlueClosed _ args tm) = pure (useVarsClosed args (embed tm))
 getTerm (GlueType loc u) = pure (TType loc u)
 getTerm (GlueErased loc) = pure (Erased loc Placeholder)
 getTerm (GlueNF defs env nf) = quoteType defs env nf
@@ -66,8 +68,7 @@ export
 getNF : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} -> Glued vars -> Core (NF vars)
 getNF (GlueTerm env tm) = do defs <- get Ctxt; nf defs env tm
 getNF (GlueTail same shift env tm) = do defs <- get Ctxt; nfTail defs same shift env tm
-getNF (GlueClosed env tm) = do defs <- get Ctxt; nfClosed defs env tm
-getNF (GlueClosedWith env args tm) = do defs <- get Ctxt; nfClosedWith defs env args tm
+getNF (GlueClosed env args tm) = do defs <- get Ctxt; nfClosedWith defs env args tm
 getNF (GlueType loc u) = pure (NType loc u)
 getNF (GlueErased loc) = pure (NErased loc Placeholder)
 getNF (GlueNF _ _ nf) = pure nf
@@ -86,21 +87,6 @@ gnfLocal p env
     = let MkBinderTail same shift b _ = getBinderTail p env in
       GlueTail same shift env (binderType b)
 
-||| A glued closed term in an outer scope: `getNF` evaluates the closed term
-||| directly (`nfClosed`) and `embed` copies the AST only if `getTerm` is forced.
-export
-gnfClosed : {0 vars : Scope} -> Env Term vars -> ClosedTerm -> Glued vars
-gnfClosed = GlueClosed
-
-||| A glued closed type with leading `Pi` binders instantiated to `args`:
-||| `getNF` runs `nfClosedWith` without copying `tm`, and `embed` + `useVarsClosed`
-||| run only if `getTerm` is forced.
-export
-gnfClosedWith : {0 vars : Scope} ->
-                Env Term vars -> List (Term vars) -> ClosedTerm -> Glued vars
-gnfClosedWith env [] tm = GlueClosed env tm
-gnfClosedWith env args tm = GlueClosedWith env args tm
-
 export
 gType : FC -> Name -> Glued vars
 gType = GlueType
@@ -113,11 +99,6 @@ export
 glueBack : {0 vars : Scope} ->
            Defs -> Env Term vars -> NF vars -> Glued vars
 glueBack = GlueNF
-
-export
-glueClosure : {0 vars : Scope} ->
-              Defs -> Env Term vars -> Closure vars -> Glued vars
-glueClosure = GlueClosure
 
 export
 normalise : {auto c : Ref Ctxt Defs} ->
@@ -148,28 +129,14 @@ fillHoles defs env tm
     = if foldMetas (\_, _, _ => True) False tm then normaliseHoles defs env tm else pure tm
 
 ||| The normal form, its stuck applications followed at most `limit` deep,
-||| or `TooDeep`, where the caller keeps the term another way: the limit
-||| decides only a stored term's form.
-export
-tryNormaliseSizeLimit : {auto c : Ref Ctxt Defs} ->
-                     {0 free : Scope} ->
-                     Defs -> Nat ->
-                     Env Term free -> Term free -> Core (Quoted free)
-tryNormaliseSizeLimit defs limit env tm
-    = do tm' <- nf defs env tm
-         quoteWithin limit defs env tm'
-
--- The size limit here is the depth of stuck applications. If it gets past
--- that size, return the original
+||| or, where they go deeper, the term `otherwise` makes (`quoteWithin`).
 export
 normaliseSizeLimit : {auto c : Ref Ctxt Defs} ->
                      {0 free : Scope} ->
                      Defs -> Nat ->
-                     Env Term free -> Term free -> Core (Term free)
-normaliseSizeLimit defs limit env tm
-    = case !(tryNormaliseSizeLimit defs limit env tm) of
-           WithinDepth tm' => pure tm'
-           TooDeep => pure tm
+                     Env Term free -> Term free -> (otherwise : Lazy (Core (Term free))) -> Core (Term free)
+normaliseSizeLimit defs limit env tm otherwise
+    = quoteWithin ReturnsEvery limit defs env !(nf defs env tm) otherwise
 
 export
 normaliseArgHoles : {auto c : Ref Ctxt Defs} ->
@@ -206,31 +173,17 @@ logNF : {vars : _} ->
         {auto c : Ref Ctxt Defs} ->
         LogTopic -> Nat -> Lazy String -> Env Term vars -> NF vars -> Core ()
 logNF s n msg env tmnf
-    = when !(logging s n) $
-        do defs <- get Ctxt
-           tm <- quote defs env tmnf
-           tm' <- toFullNames tm
-           logString s.topic n (msg ++ ": " ++ show tm')
+    = when !(logging s n) $ do logTerm s n msg !(quote !(get Ctxt) env tmnf)
 
 -- Log message with a term, reducing holes and translating back to human
 -- readable names first
-logTermNF' : {vars : _} ->
-             {auto c : Ref Ctxt Defs} ->
-             LogTopic ->
-             Nat -> Lazy String -> Env Term vars -> Term vars -> Core ()
-logTermNF' s n msg env tm
-    = do defs <- get Ctxt
-         tmnf <- normaliseHoles defs env tm
-         tm' <- toFullNames tmnf
-         logString s.topic n (msg ++ ": " ++ show tm')
-
 export
 logTermNF : {vars : _} ->
             {auto c : Ref Ctxt Defs} ->
             LogTopic ->
             Nat -> Lazy String -> Env Term vars -> Term vars -> Core ()
 logTermNF s n msg env tm
-    = when !(logging s n) $ logTermNF' s n msg env tm
+    = when !(logging s n) $ do logTerm s n msg !(normaliseHoles !(get Ctxt) env tm)
 
 export
 logGlue : {vars : _} ->
@@ -238,11 +191,7 @@ logGlue : {vars : _} ->
           LogTopic ->
           Nat -> Lazy String -> Glued vars -> Core ()
 logGlue s n msg gtm
-    = when !(logging s n) $
-        do defs <- get Ctxt
-           tm <- getTerm gtm
-           tm' <- toFullNames tm
-           logString s.topic n (msg ++ ": " ++ show tm')
+    = when !(logging s n) $ do logTerm s n msg !(getTerm gtm)
 
 export
 logGlueNF : {vars : _} ->
@@ -250,12 +199,7 @@ logGlueNF : {vars : _} ->
             LogTopic ->
             Nat -> Lazy String -> Env Term vars -> Glued vars -> Core ()
 logGlueNF s n msg env gtm
-    = when !(logging s n) $
-        do defs <- get Ctxt
-           tm <- getTerm gtm
-           tmnf <- normaliseHoles defs env tm
-           tm' <- toFullNames tmnf
-           logString s.topic n (msg ++ ": " ++ show tm')
+    = when !(logging s n) $ do logTermNF s n msg env !(getTerm gtm)
 
 export
 logEnv : {vars : _} ->
@@ -272,14 +216,15 @@ logEnv s n msg env
     dumpEnv : {vs : Scope} -> Env Term vs -> Core ()
     dumpEnv [] = pure ()
     dumpEnv {vs = x :: _} (Let _ c val ty :: bs)
-        = do logTermNF' s n (msg ++ ": let " ++ show x) bs val
-             logTermNF' s n (msg ++ ":" ++ show c ++ " " ++ show x) bs ty
+        = do logTermNF s n (msg ++ ": let " ++ show x) bs val
+             logTermNF s n (msg ++ ":" ++ show c ++ " " ++ show x) bs ty
              dumpEnv bs
     dumpEnv {vs = x :: _} (b :: bs)
-        = do logTermNF' s n (msg ++ ":" ++ show (multiplicity b) ++ " " ++
+        = do logTermNF s n (msg ++ ":" ++ show (multiplicity b) ++ " " ++
                            show (piInfo b) ++ " " ++
                            show x) bs (binderType b)
              dumpEnv bs
+
 replace' : {auto c : Ref Ctxt Defs} ->
            {0 vars : Scope} ->
            Int -> Defs -> Env Term vars ->
@@ -321,15 +266,9 @@ replace' tmpi defs env lhs parg tm
                         !(replace' tmpi defs env lhs parg (NApp fc hd []))
                         args'
     repSub (NDCon fc n t a args)
-        = do args' <- traverse (traversePair repArg) args
-             pure $ applyStackWithFC
-                        !(quoteCleared defs env (NDCon fc n t a []))
-                        args'
+        = applyStackWithFC (Ref fc (DataCon t a) n) <$> traverse (traversePair repArg) args
     repSub (NTCon fc n a args)
-        = do args' <- traverse (traversePair repArg) args
-             pure $ applyStackWithFC
-                        !(quoteCleared defs env (NTCon fc n a []))
-                        args'
+        = applyStackWithFC (Ref fc (TyCon a) n) <$> traverse (traversePair repArg) args
     repSub (NAs fc s a p)
         = do a' <- repSub a
              p' <- repSub p
@@ -374,48 +313,43 @@ replace = replace' 0
 -- Fin's bound, at `[<2]` in a lambda whose array's shape is still a hole)
 -- would put the conversion's own body in the caller, the erased proofs of
 -- its where block among them, so the call stays as written.
--- The functions a term applies to an `Integer` constant, the heads a
--- closed natural's literal reads back under (`CaseTree.natTerm`).
-literalHeads : Term ws -> List Name
-literalHeads (App _ (Ref _ Func n) (PrimVal _ (BI _))) = [n]
-literalHeads (Meta _ _ _ args) = concatMap literalHeads args
-literalHeads (Bind _ _ b sc) = concatMap literalHeads b ++ literalHeads sc
-literalHeads (App _ f a) = literalHeads f ++ literalHeads a
-literalHeads (As _ _ a p) = literalHeads a ++ literalHeads p
-literalHeads (TDelayed _ _ t) = literalHeads t
-literalHeads (TDelay _ _ ty t) = literalHeads ty ++ literalHeads t
-literalHeads (TForce _ _ t) = literalHeads t
-literalHeads (Erased _ (Dotted t)) = literalHeads t
-literalHeads _ = []
+
+-- A function a term applies: to an `Integer` constant, as a closed
+-- natural's literal reads back under its maker (`CaseTree.natTerm`), or
+-- otherwise.
+data FnUse = ToInteger Name | AnyOther
+
+-- The functions a term applies anywhere: each reference to a definition
+-- that is neither a constructor nor a type.
+functionsOf : Term ws -> List FnUse
+functionsOf (App _ (Ref _ Func n) (PrimVal _ (BI _))) = [ToInteger n]
+functionsOf (Ref _ Func _) = [AnyOther]
+functionsOf (Meta _ _ _ args) = concatMap functionsOf args
+functionsOf (Bind _ _ b sc) = concatMap functionsOf b ++ functionsOf sc
+functionsOf (App _ f a) = functionsOf f ++ functionsOf a
+functionsOf (As _ _ a p) = functionsOf a ++ functionsOf p
+functionsOf (TDelayed _ _ t) = functionsOf t
+functionsOf (TDelay _ _ ty t) = functionsOf ty ++ functionsOf t
+functionsOf (TForce _ _ t) = functionsOf t
+functionsOf (Erased _ (Dotted t)) = functionsOf t
+functionsOf _ = []
+
+-- The maker of the naturals of integers a function applied to a constant
+-- is, where its entry is flagged as one, with the constructors its flag
+-- names.
+makerOf : Defs -> FnUse -> Core (Maybe NaturalMaker)
+makerOf defs (ToInteger n) = pure (literalMaker n (naturalOf (maybe [] flags !(lookupCtxtExact n (gamma defs)))))
+makerOf _ AnyOther = pure Nothing
 
 ||| The makers of closed naturals the literals in terms name (`CaseTree.natTerm`):
-||| each function a term applies to an `Integer` constant whose entry is
-||| flagged as making the natural of an `Integer`, with the constructors
-||| its flag names, read at its entry once.
+||| each function a term applies to an `Integer` constant that is one.
 export
-literalMakers : {auto c : Ref Ctxt Defs} -> Defs -> Term vs -> Core (List NaturalMaker)
-literalMakers defs tm = makers (literalHeads tm)
-  where
-    makers : List Name -> Core (List NaturalMaker)
-    makers [] = pure []
-    makers (n :: ns) = do
-      rest <- makers ns
-      Just d <- lookupCtxtExact n (gamma defs)
-        | Nothing => pure rest
-      pure (case naturalOf (flags d) of
-              Just (OfInteger ** NaturalOf zero succ) => MkNaturalMaker n zero succ :: rest
-              _ => rest)
+literalMakers : Defs -> Term vs -> Core (List NaturalMaker)
+literalMakers defs tm = mapMaybeM (makerOf defs) (functionsOf tm)
 
--- The maker of a term that is a closed natural's literal, read at the
--- maker's own entry: a function applied to an `Integer` constant whose
--- entry is flagged as making the natural of an `Integer`.
+-- The maker of a term that is a closed natural's literal.
 literalMakerIn : Defs -> Term vs -> Core (Maybe NaturalMaker)
-literalMakerIn defs (App _ (Ref _ Func n) (PrimVal _ (BI _)))
-    = do Just d <- lookupCtxtExact n (gamma defs)
-           | Nothing => pure Nothing
-         pure (case naturalOf (flags d) of
-                 Just (OfInteger ** NaturalOf zero succ) => Just (MkNaturalMaker n zero succ)
-                 _ => Nothing)
+literalMakerIn defs (App _ (Ref _ Func n) (PrimVal _ (BI _))) = makerOf defs (ToInteger n)
 literalMakerIn defs t = pure Nothing
 
 ||| A term as a reader of its constructors reads it (`presentNatural`): a
@@ -506,8 +440,10 @@ normalisePrims viewConstant n args tm env
         AsWritten <- pure (heldAs form v)
           | _ => pure Nothing
         tm' <- quote defs env v
-        makers <- literalMakers defs tm'
-        pure (toMaybe (not (appliesFunction makers tm')) tm')
+        -- A function that makes a closed natural's literal, applied to the
+        -- count, is the natural's value; any other is an application.
+        value <- allM (map isJust . makerOf defs) (functionsOf tm')
+        pure (toMaybe value tm')
   where
     -- A term's literal takes its form from the type its conversion is
     -- applied to, the conversion's first argument, as the term holds it:
@@ -528,23 +464,6 @@ normalisePrims viewConstant n args tm env
     heldAs : LiteralForm -> NF vs -> LiteralForm
     heldAs AsCount v = maybe Built (const AsWritten) (countedOf v)
     heldAs form _ = form
-
-    -- Whether a term applies a function anywhere: a reference to a
-    -- definition that is neither a constructor nor a type, nor one of the
-    -- functions that make a closed natural's literal (`makers`), whose
-    -- application to the count is the natural's value.
-    appliesFunction : List NaturalMaker -> Term ws -> Bool
-    appliesFunction makers (App _ (Ref _ Func n) (PrimVal _ (BI _))) = isNothing (makerNamed makers n)
-    appliesFunction makers (Ref _ Func _) = True
-    appliesFunction makers (Meta _ _ _ args) = any (appliesFunction makers) args
-    appliesFunction makers (Bind _ _ b sc) = any (appliesFunction makers) b || appliesFunction makers sc
-    appliesFunction makers (App _ f a) = appliesFunction makers f || appliesFunction makers a
-    appliesFunction makers (As _ _ a p) = appliesFunction makers a || appliesFunction makers p
-    appliesFunction makers (TDelayed _ _ t) = appliesFunction makers t
-    appliesFunction makers (TDelay _ _ ty t) = appliesFunction makers ty || appliesFunction makers t
-    appliesFunction makers (TForce _ _ t) = appliesFunction makers t
-    appliesFunction makers (Erased _ (Dotted t)) = appliesFunction makers t
-    appliesFunction makers _ = False
 
 ||| A checked term with each literal whose type its elaboration did not yet
 ||| know (an unknown then, solved since) normalised as elaboration
