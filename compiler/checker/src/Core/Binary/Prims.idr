@@ -11,20 +11,15 @@ import Array.World
 import Control.Relation
 import Control.WellFounded
 import Data.Buffer
-import Data.List.Elem
 import Data.List1
 import Data.Nat
 import Data.SortedMap
-import Data.String
-import Data.Vect
 
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import public Libraries.Utils.Binary
 import public Libraries.Utils.String
 import Libraries.Data.WithDefault
-
-import System.File
 
 %default total
 
@@ -290,6 +285,25 @@ export total
 remaining : {auto b : BinCursor} -> Core Nat
 remaining {b} = coreLift (cast <$> remainingInt b)
 
+||| What `get` reads of `bytes`, which must be all of them.
+export
+readWhole : String -> Binary -> (BinCursor -> Core a) -> Core a
+readWhole ty bytes get
+    = do b <- openBinary bytes
+         x <- get b
+         if !remaining == 0 then pure x else corrupt ty
+
+||| Refuses a length or a count above the bytes left, before room is made
+||| for what it counts: a file holds nothing in a list or a table that takes
+||| no bytes. The number stays the caller's own, so what is known of it where
+||| it was read is known in the loop it counts.
+export
+fits : {auto b : BinCursor} -> Cast n Int => String -> n -> Core ()
+fits {b} ty n
+    = do left <- coreLift (remainingInt b)
+         let k = cast {to = Int} n
+         if k >= 0 && k <= left then pure () else corrupt ty
+
 -- Primitives; these are the only things that have to deal with growing
 -- the buffer
 
@@ -307,11 +321,15 @@ export
   toBuf {b} val = writeFixed b 8 (\buf, loc => setInt buf loc val)
   fromBuf = getRawInt
 
+-- The numbers `putCompactInt` writes in one byte.
+inOneByte : Int -> Bool
+inOneByte n = n >= -127 && n < 128
+
 ||| An Int in one byte from -127 to 127, else a marker byte and eight.
 export
 putCompactInt : {auto b : BinCursor} -> Int -> Core ()
 putCompactInt {b} val
-    = if val >= -127 && val < 128
+    = if inOneByte val
          then tag (val + 127)
          else writeFixed b 9 (\buf, loc => do setBits8 buf loc 255; setInt buf (loc + 1) val)
 
@@ -319,7 +337,8 @@ export
 getCompactInt : {auto b : BinCursor} -> Core Int
 getCompactInt
     = case !getTag of
-           255 => getRawInt
+           255 => do n <- getRawInt
+                     if inOneByte n then corrupt "Int" else pure n
            t => pure (t - 127)
 
 ||| A string as its length in bytes and its UTF-8 bytes.
@@ -336,13 +355,11 @@ export
 getText : {auto b : BinCursor} -> Core String
 getText {b}
     = do len <- getCompactInt
-         when (len < 0) $ corrupt "String"
+         fits "String" len
          if len == 0
             then pure ""
             else do Just val <- readFixed b len (\buf, loc => getString buf loc len)
-                      | Nothing => do loc <- getLoc
-                                      throw (TTCError (EndOfBuffer ("String length " ++ show len ++
-                                                                    " at " ++ show loc)))
+                      | Nothing => corrupt "String"
                     pure val
 
 export
@@ -405,11 +422,16 @@ putNaturals {b} ks = coreResult $ \w =>
              setNatural buf loc n
              cells buf (loc + naturalBytes n) ks
 
--- The scalar reader reports the exact byte reached by a failed read.
+-- The scalar reader reports the exact byte reached by a failed read. It
+-- refuses a number in a longer form than `setNatural` gives it.
 -- A column commits only successful reads and rejects the whole column
 -- if any cell was missing.
 public export
 data NumberRead = NumberAt Int Int | BadNumber Int TTCErrorMsg
+
+-- A number read in a form that begins at `least`.
+inForm : (least, next, n : Int) -> NumberRead
+inForm least next n = if n < least then BadNumber next (Corrupt "number") else NumberAt next n
 
 export
 readNatural : Buffer -> (pos, end : Int) -> PrimIO NumberRead
@@ -425,13 +447,14 @@ readNatural buf pos end w =
           True =>
             let MkIORes hi w2 = toPrim (getBits8 buf (pos + 1)) w1 in
             case hi < 128 of
-              True => MkIORes (NumberAt (pos + 2) (cast lo - 128 + 128 * cast hi)) w2
-              False => case end - pos >= 10 of
-                False => MkIORes (BadNumber (pos + 2) (EndOfBuffer "number")) w2
-                True =>
-                  let MkIORes v w3 = toPrim (getInt buf (pos + 2)) w2 in
-                  MkIORes (if v < 0 then BadNumber (pos + 10) (Corrupt "number")
-                                    else NumberAt (pos + 10) v) w3
+              True => MkIORes (inForm 128 (pos + 2) (cast lo - 128 + 128 * cast hi)) w2
+              False => case lo == 255 && hi == 255 of
+                False => MkIORes (BadNumber (pos + 2) (Corrupt "number")) w2
+                True => case end - pos >= 10 of
+                  False => MkIORes (BadNumber (pos + 2) (EndOfBuffer "number")) w2
+                  True =>
+                    let MkIORes v w3 = toPrim (getInt buf (pos + 2)) w2 in
+                    MkIORes (inForm 16384 (pos + 10) v) w3
 
 export
 getNatural : {auto b : BinCursor} -> Core Nat
@@ -512,7 +535,7 @@ export
 getSpellings : {auto b : BinCursor} -> {auto ids : Ref Interned Idents} -> Core Spellings
 getSpellings
     = do n <- getCompactInt
-         when (n < 0) $ corrupt "identifiers"
+         fits "identifiers" n
          table <- get Interned
          (xs, table') <- texts (integerToNat (cast n)) table []
          put Interned table'
@@ -547,19 +570,14 @@ TTC Binary where
   -- A blob read is its bytes where the buffer read holds them, which no
   -- reader writes: no copy is made of them.
   fromBuf {b}
-    = do len <- fromBuf {a = Int}
-         when (len < 0) $ throw (TTCError (EndOfBuffer "Binary"))
-         Just slice <- coreLift $ do
+    = do len <- getCompactInt
+         fits "Binary" len
+         coreLift $ do
            at <- readIORef b.locRef
-           used <- readIORef b.usedRef
-           if used - at >= len
-              then do buf <- readIORef b.bufRef
-                      let end = at + len
-                      writeIORef b.locRef end
-                      pure (Just (MkBin buf at end end))
-              else pure Nothing
-           | Nothing => throw (TTCError (EndOfBuffer "Binary"))
-         pure slice
+           buf <- readIORef b.bufRef
+           let end = at + len
+           writeIORef b.locRef end
+           pure (MkBin buf at end end)
 
 export
 TTC Bool where
@@ -571,12 +589,19 @@ TTC Bool where
              1 => pure True
              _ => corrupt "Bool"
 
+-- A value written as what `to` makes of it, read back by `from`. What `to`
+-- makes of no value is refused, where `from` would wrap, clamp or drop it.
+getAs : {auto b : BinCursor} -> {auto ids : FileTables} -> TTC n => Eq n =>
+        String -> (to : a -> n) -> (from : n -> a) -> Core a
+getAs ty to from
+    = do n <- fromBuf
+         let x = from n
+         if to x == n then pure x else corrupt ty
+
 export
 TTC Char where
   toBuf c = toBuf (cast {to=Int} c)
-  fromBuf
-      = do i <- fromBuf
-           pure (cast {from=Int} i)
+  fromBuf = getAs "Char" (cast {to=Int}) cast
 
 export
 TTC Double where
@@ -619,37 +644,18 @@ TTC a => TTC (Maybe a) where
 
 export
 TTC a => TTC (WithDefault a def) where
-  toBuf def = onWithDefault
-                  (tag 0)
-                  (\v => do tag 1
-                            toBuf v)
-                  def
-
-  fromBuf
-     = case !getTag of
-            0 => pure defaulted
-            1 => do val <- fromBuf
-                    pure (specified val)
-            _ => corrupt "WithDefault"
+  toBuf def = toBuf (onWithDefault Nothing Just def)
+  fromBuf = maybe defaulted specified <$> fromBuf
 
 export
 TTC a => TTC (List a) where
   toBuf xs
-      = do toBuf (TailRec_length xs)
-           traverse_ (toBuf) xs
-    where
-      ||| Tail-recursive length as buffer sizes can get large
-      |||
-      ||| Once we port to Idris2, can use Data.List.TailRec.length instead
-      length_aux : List a -> Int -> Int
-      length_aux [] len = len
-      length_aux (_::xs) len = length_aux xs (1 + len)
-
-      TailRec_length : List a -> Int
-      TailRec_length xs = length_aux xs 0
+      = do putCompactInt (foldl (\n, _ => n + 1) 0 xs)
+           traverse_ toBuf xs
 
   fromBuf
-      = do len <- fromBuf {a = Int}
+      = do len <- getCompactInt
+           fits "List" len
            readElems [] (integerToNat (cast len))
     where
       readElems : List a -> Nat -> Core (List a)
@@ -664,12 +670,7 @@ TTC a => TTC (List1 a) where
      = do toBuf (head xxs)
           toBuf (tail xxs)
 
-  fromBuf = do
-    x <- fromBuf
-    xs <- fromBuf
-    pure (x ::: xs)
-
-%hide Fin.fromInteger
+  fromBuf = do x <- fromBuf; (x :::) <$> fromBuf
 
 -- An integer is written as its sign and its magnitude's limbs: 32 bits
 -- each, least significant first, the last never zero, so zero has none.
@@ -754,78 +755,74 @@ limbsFrom m w shift one (Access rec) = case placed w m of
 toLimbs : Nat -> List Int
 toLimbs m = limbsFrom m 1 0 (LTESucc LTEZero) (wellFounded _)
 
-fromLimbs : List Int -> Integer
-fromLimbs [] = 0
-fromLimbs (x :: xs) = cast x + prim__shl_Integer (fromLimbs xs) 32
+-- The magnitude of the limbs `toLimbs` writes. From any place up they give
+-- none of zero, or the last would be zero.
+fromLimbs : List Int -> Core Integer
+fromLimbs [] = pure 0
+fromLimbs (x :: xs)
+    = do high <- fromLimbs xs
+         let m = cast x + prim__shl_Integer high 32
+         if x < 0 || x > 0xffffffff || m == 0 then corrupt "Integer" else pure m
 
 export
 TTC Integer where
   toBuf val
-    = if val < 0
-         then do tag 0
-                 toBuf (toLimbs (integerToNat (-val)))
-         else do tag 1
-                 toBuf (toLimbs (integerToNat val))
+    = do tag (if val < 0 then 0 else 1)
+         toBuf (toLimbs (integerToNat (abs val)))
   fromBuf
-    = do val <- getTag
-         case val of
-              0 => do val <- fromBuf
-                      pure (-(fromLimbs val))
-              1 => do val <- fromBuf
-                      pure (fromLimbs val)
-              _ => corrupt "Integer"
+    = case !getTag of
+           0 => do m <- fromLimbs !fromBuf
+                   if m == 0 then corrupt "Integer" else pure (-m)
+           1 => fromLimbs !fromBuf
+           _ => corrupt "Integer"
 
 export
 TTC Bits8 where
   toBuf x = toBuf $ cast {to = Int} x
-  fromBuf = cast {from = Int} <$> fromBuf
+  fromBuf = getAs "Bits8" (cast {to = Int}) cast
 
 export
 TTC Bits16 where
   toBuf x = toBuf $ cast {to = Int} x
-  fromBuf = cast {from = Int} <$> fromBuf
+  fromBuf = getAs "Bits16" (cast {to = Int}) cast
 
 export
 TTC Bits32 where
   toBuf x = toBuf $ cast {to = Integer} x
-  fromBuf = cast {from = Integer} <$> fromBuf
+  fromBuf = getAs "Bits32" (cast {to = Integer}) cast
 
 export
 TTC Bits64 where
   toBuf x = toBuf $ cast {to = Integer} x
-  fromBuf = cast {from = Integer} <$> fromBuf
+  fromBuf = getAs "Bits64" (cast {to = Integer}) cast
 
 export
 TTC Int8 where
   toBuf x = toBuf $ cast {to = Int} x
-  fromBuf = cast {from = Int} <$> fromBuf
+  fromBuf = getAs "Int8" (cast {to = Int}) cast
 
 export
 TTC Int16 where
   toBuf x = toBuf $ cast {to = Int} x
-  fromBuf = cast {from = Int} <$> fromBuf
+  fromBuf = getAs "Int16" (cast {to = Int}) cast
 
 export
 TTC Int32 where
   toBuf x = toBuf $ cast {to = Int} x
-  fromBuf = cast {from = Int} <$> fromBuf
+  fromBuf = getAs "Int32" (cast {to = Int}) cast
 
 export
 TTC Int64 where
   toBuf x = toBuf $ cast {to = Integer} x
-  fromBuf = cast {from = Integer} <$> fromBuf
+  fromBuf = getAs "Int64" (cast {to = Integer}) cast
 
 export
 TTC Nat where
   toBuf val = toBuf (cast {to=Integer} val)
-  fromBuf
-     = do val <- fromBuf
-          pure (fromInteger val)
+  fromBuf = getAs "Nat" (cast {to=Integer}) fromInteger
 
--- A set is written as its words, each of which has no sign, so whatever
--- bytes are read give a set; written as an integer, a set could be read
--- back negative.
+-- A set is written as its words, the last of them never zero.
 export
 TTC NatSet where
   toBuf ns = toBuf (NatSet.toWords ns)
-  fromBuf = NatSet.fromWords <$> fromBuf
+  fromBuf = getAs "NatSet" NatSet.toWords NatSet.fromWords

@@ -119,9 +119,7 @@ portable gam file = do
 ||| The value a blob of a file holds, its identifiers, names and locations
 ||| read by their numbers in the file's tables.
 decodeBlob : TTC a => FileTables -> Binary -> Core a
-decodeBlob tables blob
-    = do b <- openBinary blob
-         fromBuf {ids = tables}
+decodeBlob tables blob = readWhole "blob" blob (\b => fromBuf {ids = tables})
 
 putDigest : {auto b : BinCursor} -> Digest -> Core ()
 putDigest {b} d = writeFixed b 32 (\buf, loc => ignore (writeDigest buf loc d))
@@ -178,7 +176,7 @@ readDepDigests : {auto b : BinCursor} -> {auto ids : Ref Interned Idents} ->
                  Core (List (ModuleIdent, Digest))
 readDepDigests
     = do n <- getCompactInt
-         when (n < 0) $ corrupt "depDigests length"
+         fits "depDigests length" n
          table <- get Interned
          (ds, table') <- go (integerToNat (cast n)) table []
          put Interned table'
@@ -196,6 +194,7 @@ readDepDigests
     go (S k) tbl acc = do
       pn <- getCompactInt
       when (pn <= 0) $ corrupt "depDigests module"
+      fits "depDigests module" pn
       (parts, tbl') <- readParts (integerToNat (cast pn)) tbl []
       d <- getDigest
       go k tbl' ((unsafeFoldModuleIdent parts, d) :: acc)

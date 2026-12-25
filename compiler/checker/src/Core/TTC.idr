@@ -252,7 +252,7 @@ readCells n none get
          pure cells
   where
     refused : IORef (Maybe Error) -> Error -> IO a
-    refused failed err = do writeIORef failed (Just err); pure none
+    refused failed err = do modifyIORef failed (<|> Just err); pure none
 
 ||| A file's tables of names and locales as its writer numbered them, in
 ||| number order: each name whole, then each locale. Writing them numbers
@@ -273,8 +273,10 @@ getTables : {auto b : BinCursor} -> Spellings -> Core FileTables
 getTables spellings
     = do let ids : FileTables = { identifiers := spellings } noFileTables
          k <- getNatural
+         fits "names" k
          names <- readCells k (UN Underscore) (\_ => do n <- remaining; decodeName n)
          l <- getNatural
+         fits "locales" l
          locales <- readCells l (VirtualIn (Virtual Interactive)) (\_ => fromBuf)
          pure (MkFileTables spellings k names l locales)
 
@@ -291,20 +293,27 @@ TTC RigCount where
              2 => pure top
              _ => corrupt "RigCount"
 
+||| An argument's kind, its default as `put` writes it.
+putPi : {auto b : BinCursor} -> (put : t -> Core ()) -> PiInfo t -> Core ()
+putPi put Implicit = tag 0
+putPi put Explicit = tag 1
+putPi put AutoImplicit = tag 2
+putPi put (DefImplicit r) = do tag 3; put r
+
+||| An argument's kind, its default as `get` reads it.
+getPi : {auto b : BinCursor} -> (get : Core t) -> Core (PiInfo t)
+getPi get
+    = case !getTag of
+           0 => pure Implicit
+           1 => pure Explicit
+           2 => pure AutoImplicit
+           3 => DefImplicit <$> get
+           _ => corrupt "PiInfo"
+
 export
 TTC t => TTC (PiInfo t) where
-  toBuf Implicit = tag 0
-  toBuf Explicit = tag 1
-  toBuf AutoImplicit = tag 2
-  toBuf (DefImplicit r) = do tag 3; toBuf r
-
-  fromBuf
-      = case !getTag of
-             0 => pure Implicit
-             1 => pure Explicit
-             2 => pure AutoImplicit
-             3 => do t <- fromBuf; pure (DefImplicit t)
-             _ => corrupt "PiInfo"
+  toBuf = putPi toBuf
+  fromBuf = getPi fromBuf
 
 export
 TTC t => TTC (PiBindData t) where
@@ -835,39 +844,35 @@ readChild n own
               (True, Just i) => pure i
               _ => corrupt "Node"
 
-writePi : {auto b : BinCursor} -> (own : Nat) -> PiInfo Nat -> Core ()
-writePi own Implicit = tag 0
-writePi own Explicit = tag 1
-writePi own AutoImplicit = tag 2
-writePi own (DefImplicit c) = do tag 3; writeChild own c
-
-readPi : {auto b : BinCursor} -> (n : Nat) -> Fin n -> Core (PiInfo (Fin n))
-readPi n own
-    = case !getTag of
-           0 => pure Implicit
-           1 => pure Explicit
-           2 => pure AutoImplicit
-           3 => DefImplicit <$> readChild n own
-           _ => corrupt "PiInfo"
-
 writeSBinder : {auto b : BinCursor} -> {auto sp : Spelling} -> (own : Nat) -> SBinderOf Nat -> Core ()
-writeSBinder own (BLam c p ty) = do tag 0; toBuf c; writePi own p; writeChild own ty
+writeSBinder own (BLam c p ty) = do tag 0; toBuf c; putPi (writeChild own) p; writeChild own ty
 writeSBinder own (BLet c v ty) = do tag 1; toBuf c; writeChild own v; writeChild own ty
-writeSBinder own (BPi c p ty) = do tag 2; toBuf c; writePi own p; writeChild own ty
-writeSBinder own (BPVar c p ty) = do tag 3; toBuf c; writePi own p; writeChild own ty
+writeSBinder own (BPi c p ty) = do tag 2; toBuf c; putPi (writeChild own) p; writeChild own ty
+writeSBinder own (BPVar c p ty) = do tag 3; toBuf c; putPi (writeChild own) p; writeChild own ty
 writeSBinder own (BPLet c v ty) = do tag 4; toBuf c; writeChild own v; writeChild own ty
 writeSBinder own (BPVTy c ty) = do tag 5; toBuf c; writeChild own ty
 
 readSBinder : {auto b : BinCursor} -> {auto ids : FileTables} -> (n : Nat) -> Fin n -> Core (SBinder n)
 readSBinder n own
     = case !getTag of
-           0 => [| BLam fromBuf (readPi n own) (readChild n own) |]
+           0 => [| BLam fromBuf (getPi (readChild n own)) (readChild n own) |]
            1 => [| BLet fromBuf (readChild n own) (readChild n own) |]
-           2 => [| BPi fromBuf (readPi n own) (readChild n own) |]
-           3 => [| BPVar fromBuf (readPi n own) (readChild n own) |]
+           2 => [| BPi fromBuf (getPi (readChild n own)) (readChild n own) |]
+           3 => [| BPVar fromBuf (getPi (readChild n own)) (readChild n own) |]
            4 => [| BPLet fromBuf (readChild n own) (readChild n own) |]
            5 => [| BPVTy fromBuf (readChild n own) |]
            _ => corrupt "Binder"
+
+||| A list as a writer writes one: its length, then each.
+readCounted : {auto b : BinCursor} -> Core a -> Core (List a)
+readCounted get
+    = do n <- getNatural
+         fits "List" n
+         go n []
+  where
+    go : Nat -> List a -> Core (List a)
+    go Z acc = pure (reverse acc)
+    go (S j) acc = go j (!get :: acc)
 
 ||| A node of the arena at id `own`, its children before it: a reference
 ||| and a universe's name as the reader resolves them, a metavariable's as
@@ -897,9 +902,7 @@ readNode r n own
            0 => do l <- readIsLet; idx <- getNatural; pure (SLocal l idx)
            1 => [| SRef fromBuf (refName r) |]
            2 => do (x, i) <- readMeta r
-                   k <- getNatural
-                   cs <- children k []
-                   pure (SMeta x i cs)
+                   SMeta x i <$> readCounted (readChild n own)
            3 => [| SBind fromBuf (readSBinder n own) (readChild n own) |]
            4 => [| SApp (readChild n own) (readChild n own) |]
            5 => [| SAs fromBuf (readChild n own) (readChild n own) |]
@@ -912,10 +915,6 @@ readNode r n own
            12 => (\t => SErased (Dotted t)) <$> readChild n own
            13 => SType <$> refName r
            _ => corrupt "Node"
-  where
-    children : Nat -> List (Fin n) -> Core (List (Fin n))
-    children Z acc = pure (reverse acc)
-    children (S k) acc = children k (!(readChild n own) :: acc)
 
 writeNodes : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> Nat -> List (NodeOf Nat) -> Core ()
 writeNodes _ _ [] = pure ()
@@ -1033,18 +1032,21 @@ linkFrom made nodes slots bounds (S left) i at
 readArena : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core Arena
 readArena r
     = do n <- getNatural
+         fits "Arena" n
          nodes <- readCells n (SErased Placeholder) (readNode r n)
          slots <- getNaturals n
          bounds <- getNaturals n
          made <- coreLift (newArray (cast n))
          linkFrom made nodes slots bounds n 0 (plusZeroRightNeutral n)
          d <- getNatural
+         fits "Arena" d
          atLocale <- getNaturals d
          sls <- getRunning d
          scs <- getEitherSigns d
          els <- getFrom sls
          ecs <- getEitherSigns d
          l <- getNatural
+         fits "Arena" l
          rows <- getNaturals l
          let Just places = placesOf ids.locales atLocale sls scs els ecs rows
            | Nothing => corrupt "Arena"
@@ -1069,38 +1071,23 @@ readRoot a s
            | Nothing => corrupt "Root"
          pure r
 
-writePiPos : {auto b : BinCursor} -> PiInfo (Pos vars) -> Core ()
-writePiPos Implicit = tag 0
-writePiPos Explicit = tag 1
-writePiPos AutoImplicit = tag 2
-writePiPos (DefImplicit t) = do tag 3; writePos t
-
-readPiRoot : {auto b : BinCursor} -> Arena -> SizeOf vars -> Core (PiInfo (Root vars))
-readPiRoot a s
-    = case !getTag of
-           0 => pure Implicit
-           1 => pure Explicit
-           2 => pure AutoImplicit
-           3 => DefImplicit <$> readRoot a s
-           _ => corrupt "PiInfo"
-
 ||| A binder of a clause's environment: its kind, its location, its
 ||| quantity, and the places of its terms.
 writeBinderPos : {auto b : BinCursor} -> {auto sp : Spelling} -> Binder (Pos vars) -> Core ()
-writeBinderPos (Lam fc c p ty) = do tag 0; toBuf fc; toBuf c; writePiPos p; writePos ty
+writeBinderPos (Lam fc c p ty) = do tag 0; toBuf fc; toBuf c; putPi writePos p; writePos ty
 writeBinderPos (Let fc c v ty) = do tag 1; toBuf fc; toBuf c; writePos v; writePos ty
-writeBinderPos (Pi fc c p ty) = do tag 2; toBuf fc; toBuf c; writePiPos p; writePos ty
-writeBinderPos (PVar fc c p ty) = do tag 3; toBuf fc; toBuf c; writePiPos p; writePos ty
+writeBinderPos (Pi fc c p ty) = do tag 2; toBuf fc; toBuf c; putPi writePos p; writePos ty
+writeBinderPos (PVar fc c p ty) = do tag 3; toBuf fc; toBuf c; putPi writePos p; writePos ty
 writeBinderPos (PLet fc c v ty) = do tag 4; toBuf fc; toBuf c; writePos v; writePos ty
 writeBinderPos (PVTy fc c ty) = do tag 5; toBuf fc; toBuf c; writePos ty
 
 readBinderRoot : {auto b : BinCursor} -> {auto ids : FileTables} -> Arena -> SizeOf vars -> Core (Binder (Root vars))
 readBinderRoot a s
     = case !getTag of
-           0 => [| Lam fromBuf fromBuf (readPiRoot a s) (readRoot a s) |]
+           0 => [| Lam fromBuf fromBuf (getPi (readRoot a s)) (readRoot a s) |]
            1 => [| Let fromBuf fromBuf (readRoot a s) (readRoot a s) |]
-           2 => [| Pi fromBuf fromBuf (readPiRoot a s) (readRoot a s) |]
-           3 => [| PVar fromBuf fromBuf (readPiRoot a s) (readRoot a s) |]
+           2 => [| Pi fromBuf fromBuf (getPi (readRoot a s)) (readRoot a s) |]
+           3 => [| PVar fromBuf fromBuf (getPi (readRoot a s)) (readRoot a s) |]
            4 => [| PLet fromBuf fromBuf (readRoot a s) (readRoot a s) |]
            5 => [| PVTy fromBuf fromBuf (readRoot a s) |]
            _ => corrupt "Binder"
@@ -1225,18 +1212,6 @@ writePartial gam (BadPath xs n)
          writeFull gam n
 writePartial gam (RecPath xs)
     = do tag 3; putNatural (length xs); traverse_ (\(fc, x) => do toBuf fc; writeFull gam x) xs
-
-||| `k` of what `get` reads, in order.
-readList : Nat -> Core a -> Core (List a)
-readList k get = go k []
-  where
-    go : Nat -> List a -> Core (List a)
-    go Z acc = pure (reverse acc)
-    go (S j) acc = go j (!get :: acc)
-
-||| A list as a writer writes one: its length, then each.
-readCounted : {auto b : BinCursor} -> Core a -> Core (List a)
-readCounted get = do k <- getNatural; readList k get
 
 readPartial : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core PartialReason
 readPartial r
@@ -1532,9 +1507,8 @@ readGlobal r
 -- no definition, so nothing else is decoded, or written into the table,
 -- meanwhile.
 Core.Context.decode gam kept (Coded m _ tables bin)
-    = do b <- openBinary bin
-         names <- namesOfFile gam m tables
-         def <- readGlobal {ids = tables} (MkReadIn gam names)
+    = do names <- namesOfFile gam m tables
+         def <- readWhole "definition" bin (\b => readGlobal {ids = tables} (MkReadIn gam names))
          case kept of
               KeepsDecodedAt idx => setEntry gam idx (Decoded def)
               KeepsCoded => pure ()

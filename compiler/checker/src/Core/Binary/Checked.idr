@@ -59,5 +59,5 @@ export
 ttcBody : CheckedTTC h c -> (BinCursor -> Core c) -> Core (c, CheckedTTC h c)
 ttcBody file@(MkCheckedTTC _ (Right body)) _ = pure (body, file)
 ttcBody (MkCheckedTTC h (Left bytes)) readBody
-    = do body <- readBody !(openBinary bytes)
+    = do body <- readWhole "TTC body" bytes readBody
          pure (body, MkCheckedTTC h (Right body))
