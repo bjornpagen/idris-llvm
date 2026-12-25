@@ -695,69 +695,15 @@ parsePkgFile setSrc file = do
 --          Dependency Resolution
 --------------------------------------------------------------------------------
 
-record ResolutionError where
-  constructor MkRE
-  decisions : List PackageDir
-  depends   : Depends
-  version   : Maybe PkgVersion
+-- Choices of packages that no solution has together, and a requirement that
+-- fails under them, with the version found for it.
+record Conflict where
+  constructor MkConflict
+  choices : List PackageDir
+  wants   : Depends
+  found   : Maybe PkgVersion
 
-prepend : PackageDir -> ResolutionError -> ResolutionError
-prepend p = { decisions $= (p ::)}
-
-reason : Maybe PkgVersion -> String
-reason Nothing  = "no matching version is installed."
-reason (Just x) = "only found version \{show x} which is out of bounds."
-
-printResolutionError : ResolutionError -> String
-printResolutionError (MkRE ds d v) = go [<] ds
-  where go : SnocList String -> List PackageDir -> String
-        go ss []        =
-          let pre        := "Required \{d.pkgname} \{show d.pkgbounds} but"
-              failure    := "\{pre} \{reason v}"
-              candidates := case ss of
-                               [<] => ""
-                               ss  => " Resolved transitive dependencies: " ++ (fastConcat $ intersperse "; " $ cast ss) ++ "."
-           in failure ++ candidates
-        go ss (c :: cs) =
-          let v := fromMaybe defaultVersion c.version
-           in go (ss :< "\{c.name}-\{show v}") cs
-
-ResolutionRes : Type
-ResolutionRes = Either (List ResolutionError) (List PackageDir)
-
-printErrs : (pkgDirs : List String) -> PkgDesc -> List ResolutionError -> String
-printErrs pkgDirs x es =
-  let errors := unlines $ "Failed to resolve the dependencies for \{x.name}:"
-                          :: map (indent 2 . printResolutionError) es
-      dirs   := unlines $ "Searched for packages in:"
-                          :: map (indent 2) pkgDirs
-  in """
-     \{errors}
-     \{dirs}
-     For more details on what packages Idris2 can locate, run `idris2 --list-packages`
-     """
-
--- try all possible resolution paths, keeping the first
--- that works
-tryAll :  List PackageDir
-       -> (PackageDir -> Core ResolutionRes)
-       -> Core ResolutionRes
-tryAll ps f = go [<] ps
-  where go :  SnocList ResolutionError
-           -> List PackageDir
-           -> Core ResolutionRes
-        go se []        = pure (Left $ se <>> [])
-        go se (x :: xs) = do
-          Left errs <- f x | found => pure found
-          go (se <>< map (prepend x) errs) xs
-
-pkgDirs :
-    {auto c : Ref Ctxt Defs} ->
-    Core (List String)
-pkgDirs = do
-  localdir <- pkgLocalDirectory
-  d <- getDirs
-  pure (localdir ::  (show <$> d.package_search_paths))
+data Conflicts : Type where
 
 ||| Add all dependencies (transitively) from the given package file into the
 ||| context so modules from each is accessible during compilation.
@@ -768,49 +714,85 @@ addDeps :
     PkgDesc ->
     Core ()
 addDeps pkg = do
-  Right allPkgs <- getTransitiveDeps pkg.depends empty
-    | Left errs => throw $ GenericMsg EmptyFC (printErrs !pkgDirs pkg errs)
+  known <- newRef Conflicts []
+  let roots = map ([],) pkg.depends
+  Right allPkgs <- resolve roots empty
+    | Left c => do
+        chain <- route c.wants empty roots
+        dirs <- (.package_search_paths) <$> getDirs
+        throw (GenericMsg EmptyFC (unlines (
+          [ "Failed to resolve the dependencies for \{pkg.name}:"
+          , "  Required \{c.wants.pkgname} \{show c.wants.pkgbounds} but " ++
+            maybe "no matching version is installed." (\v => "only found version \{show v} which is out of bounds.") c.found
+          , "  Required by: " ++ joinBy " -> " (pkg.name :: map named (reverse chain))
+          , "Searched for packages in:" ] ++ map (indent 2) (!pkgLocalDirectory :: map show dirs))))
   log "package.depends" 10 $ "all depends: \{show allPkgs}"
   traverse_ addPackageDir allPkgs
   traverse_ addDataDir ((\pkg => pkg.dir </> "data") <$> allPkgs)
   where
+    named : PackageDir -> String
+    named p = "\{p.name}-\{show (fromMaybe defaultVersion p.version)}"
+
+    requires : PackageDir -> Core (List Depends)
+    requires p = do
+      let file = p.dir </> p.name <.> "ipkg"
+      True <- coreLift (exists file) | False => pure []
+      (.depends) <$> parsePkgFile False file
+
+    -- The shortest way from the package to one that asks for `want`, each
+    -- package on it above the one that asks for it.
+    route : (want : Depends) -> (seen : StringMap ()) -> List (List PackageDir, Depends) -> Core (List PackageDir)
+    route want seen [] = pure []
+    route want seen ((via, dep) :: queue) =
+      if dep.pkgname == want.pkgname && show dep.pkgbounds == show want.pkgbounds then pure via else do
+        new <- filter (\p => isNothing (lookup p.dir seen)) <$> findPkgDirs dep.pkgname dep.pkgbounds
+        next <- traverse (\p => map (p :: via,) <$> requires p) new
+        route want (foldl (\m, p => insert p.dir () m) seen new) (queue ++ concat next)
+
     -- We use a backtracking algorithm here: If several versions of
     -- a package are installed, we must try all, which are are
     -- potentially in bounds, because their set of dependencies
     -- might be different across versions and not all of them
-    -- might lead to a resolvable situation.
-    getTransitiveDeps :
-        List Depends ->
-        (done : StringMap PackageDir) ->
-        Core ResolutionRes
-    getTransitiveDeps [] done = pure . Right $ snd <$> StringMap.toList done
-
-    getTransitiveDeps (dep :: deps) done =
+    -- might lead to a resolvable situation. Each dependency is with the
+    -- package that asks for it, none for the one being built. A conflict
+    -- is found once and remembered.
+    resolve : {auto k : Ref Conflicts (List Conflict)} ->
+              List (List PackageDir, Depends) -> (done : StringMap PackageDir) ->
+              Core (Either Conflict (List PackageDir))
+    resolve [] done = pure . Right $ snd <$> StringMap.toList done
+    resolve ((by, dep) :: deps) done =
       case lookup dep.pkgname done of
         Just pkg =>
           if inBounds pkg.version dep.pkgbounds
-            -- already resolved dependency is in bounds
-            -- so we keep it and resolve remaining deps
-            then getTransitiveDeps deps done
-            -- the resolved dependency does not satisfy the
-            -- current bounds. we return an error and backtrack
-            else pure (Left [MkRE [] dep $ pkg.version <|> Just defaultVersion])
+            then resolve deps done
+            else pure (Left (MkConflict (pkg :: by) dep (pkg.version <|> Just defaultVersion)))
         Nothing => do
           log "package.depends" 50 "adding new dependency: \{dep.pkgname} (\{show dep.pkgbounds})"
           case !(findPkgDirs dep.pkgname dep.pkgbounds) of
-            [] => do
-              defs <- get Ctxt
-              if defs.options.session.ignoreMissingPkg
-                -- this corresponds to what `addPkgDir` does
-                then getTransitiveDeps deps done
-                else pure (Left [MkRE [] dep Nothing])
+            -- this corresponds to what `addPkgDir` does
+            [] => if (!getSession).ignoreMissingPkg then resolve deps done
+                  else pure (Left (MkConflict by dep Nothing))
+            p :: ps => tryAll by p ps
+      where
+        choose : PackageDir -> Core (Either Conflict (List PackageDir))
+        choose p = do
+          let done = insert p.name p done
+              chosen = \q => map (.dir) (lookup q.name done) == Just q.dir
+          Nothing <- find (all chosen . choices) <$> get Conflicts | Just c => pure (Left c)
+          Left c <- resolve (map ([p],) !(requires p) ++ deps) done | found => pure found
+          update Conflicts (c ::)
+          pure (Left c)
 
-            candidates => tryAll candidates $ \pkg => do
-              let pkgFile = pkg.dir </> pkg.name <.> "ipkg"
-              nested <- if !(coreLift $ exists pkgFile)
-                           then (.depends) <$> parsePkgFile False pkgFile
-                           else pure []
-              getTransitiveDeps (nested ++ deps) (insert pkg.name pkg done)
+        -- Another version is tried only where the failure rests on this one.
+        tryAll : (rest : List PackageDir) -> PackageDir -> List PackageDir -> Core (Either Conflict (List PackageDir))
+        tryAll rest p ps = do
+          Left c <- choose p | found => pure found
+          let (mine, others) = partition ((== p.name) . (.name)) c.choices
+              here = { choices := nubBy ((==) `on` (.dir)) (rest ++ others) } c
+          case (mine, ps) of
+            ([], _) => pure (Left c)
+            (_, q :: qs) => tryAll here.choices q qs
+            (_, []) => pure (Left here)
 
 --------------------------------------------------------------------------------
 --          Processing Options
