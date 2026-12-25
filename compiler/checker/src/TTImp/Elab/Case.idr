@@ -134,8 +134,7 @@ bindCaseLocals : FC -> List (Name, Maybe Name, List (Term vars)) ->
                  List (Name, Name)-> RawImp -> RawImp
 bindCaseLocals fc [] args rhs = rhs
 bindCaseLocals fc ((n, mn, envns) :: rest) argns rhs
-    = -- trace ("Case local " ++ show (n,mn,envns) ++ " from " ++ show argns) $
-        ICaseLocal fc n (fromMaybe n mn)
+    = ICaseLocal fc n (fromMaybe n mn)
                  (map getNameFrom envns)
                  (bindCaseLocals fc rest argns rhs)
   where
@@ -482,14 +481,6 @@ caseBlock {vars} rigc elabinfo fc nest env opts scr scrtm scrty caseRig alts exp
         = let (f, args) = getFnArgs applyEnv
               pos = minus (length vars) (S i) in
               apply fc f (take (S pos) args ++ drop pos args)
-
-    mkLocalEnv : Env Term vs -> Env Term vs
-    mkLocalEnv [] = Env.empty
-    mkLocalEnv (b :: bs)
-        = let b' = if isLinear (multiplicity b)
-                      then setMultiplicity b erased
-                      else b in
-              b' :: mkLocalEnv bs
 
     -- Return the original name in the environment, and what it needs to be
     -- called in the case block. We need to mapping to build the ICaseLocal

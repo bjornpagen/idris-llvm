@@ -251,16 +251,17 @@ parseIOperator env st = do
       mapRes Backticked (enclosed SymBackquote SymBackquote env st (\_, s => parseName env s))
     else failExp ExpOp env st
 
--- Build left-associated application nodes directly as typed `PTerm`
+-- Build left-associated application nodes directly as typed `PTerm`, from the
+-- arguments as they were read: one group for each place an argument stands.
 export
-applyArgs : FC -> PTerm -> List ArgType -> PTerm
-applyArgs _ f [] = f
-applyArgs fc f (arg :: args) =
-  case arg of
-    UnnamedExpArg e  => applyArgs fc (PApp fc f e) args
-    UnnamedAutoArg i => applyArgs fc (PAutoApp fc f i) args
-    NamedArg nm i    => applyArgs fc (PNamedApp fc f nm i) args
-    WithArg e        => applyArgs fc (PWithApp fc f e) args
+applyArgs : FC -> PTerm -> List (List ArgType) -> PTerm
+applyArgs fc f groups = foldl (foldl onto) f groups
+  where
+    onto : PTerm -> ArgType -> PTerm
+    onto g (UnnamedExpArg e)  = PApp fc g e
+    onto g (UnnamedAutoArg i) = PAutoApp fc g i
+    onto g (NamedArg nm i)    = PNamedApp fc g nm i
+    onto g (WithArg e)        = PWithApp fc g e
 
 export
 applyWithArgs : (PTerm, List (FC, PTerm)) -> PTerm
@@ -270,49 +271,41 @@ export
 relocateLHS : FC -> (PTerm, List (FC, PTerm)) -> (PTerm, List (FC, PTerm))
 relocateLHS vfc (f, args) = (PRelocated vfc f, map (mapSnd (PRelocated vfc)) args)
 
-||| Merge adjacent single-clause `PDef` declarations within a block.
-||| Every nested block (`PNamespace`, `PMutual`, `PWhere`, ...) calls `collectDefs`
-||| on construction, so a single tail-recursive flat pass normalizes each block
-||| in O(len) time and O(1) stack.
+||| Merge adjacent `PDef` declarations within a block. Every nested block
+||| (`PNamespace`, `PMutual`, `PWhere`, ...) calls `collectDefs` on construction,
+||| so a flat pass normalizes each block. It goes from the last declaration to
+||| the first: a clause is put before the clauses that follow it, in O(1) stack.
 export
 collectDefs : List PDecl -> List PDecl
-collectDefs ds = go [<] ds
+collectDefs ds = foldl before [] (reverse ds)
   where
-    mutual
-      flushDef : SnocList PDecl -> FC -> SnocList PClause -> List PDecl -> List PDecl
-      flushDef acc fc cls [] = (acc :< MkFCVal fc (PDef (cls <>> []))) <>> []
-      flushDef acc fc cls (MkFCVal fc' (PDef cs') :: rest) =
-        flushDef acc (fromMaybe EmptyFC (mergeFC fc' fc)) (cls <>< cs') rest
-      flushDef acc fc cls (d :: rest) =
-        go (acc :< MkFCVal fc (PDef (cls <>> [])) :< d) rest
-
-      go : SnocList PDecl -> List PDecl -> List PDecl
-      go acc [] = acc <>> []
-      go acc (MkFCVal fc (PDef cs) :: rest) = flushDef acc fc ([<] <>< cs) rest
-      go acc (d :: rest) = go (acc :< d) rest
+    before : List PDecl -> PDecl -> List PDecl
+    before (MkFCVal fc' (PDef cs') :: rest) (MkFCVal fc (PDef cs)) =
+      MkFCVal (fromMaybe EmptyFC (mergeFC fc fc')) (PDef (cs ++ cs')) :: rest
+    before rest d = d :: rest
 
 export
 parseDebugString : PRead -> PState rem -> IO (PRes True rem PTerm)
-parseDebugString env st = mapRes literal (parseDebugInfo env st)
+parseDebugString env st = do
+  t <- tapeTagIO env.tape (dsPos st)
+  bnds <- tapeBoundsAtIO env.tape (dsPos st)
+  if t == TOK_DBG_LOC then literal bnds $
+      joinBy ", "
+        [ "File \{show env.origin}"
+        , "line \{show (startLine bnds)}"
+        , "characters \{show (startCol bnds)}\{
+            if startLine bnds == endLine bnds
+              then "-\{show (endCol bnds)}"
+              else ""
+          }"
+        ]
+    else if t == TOK_DBG_FILE then literal bnds (show env.origin)
+    else if t == TOK_DBG_LINE then literal bnds (show (startLine bnds))
+    else if t == TOK_DBG_COL then literal bnds (show (startCol bnds))
+    else failExp ExpDebugInfo env st
   where
-    literal : (DebugInfo, Bounds) -> PTerm
-    literal (di, bnds) =
-      let str = case di of
-                  DebugLoc =>
-                    joinBy ", "
-                      [ "File \{show env.origin}"
-                      , "line \{show (startLine bnds)}"
-                      , "characters \{show (startCol bnds)}\{
-                          if startLine bnds == endLine bnds
-                            then "-\{show (endCol bnds)}"
-                            else ""
-                        }"
-                      ]
-                  DebugFile => "\{show env.origin}"
-                  DebugLine => "\{show (startLine bnds)}"
-                  DebugCol  => "\{show (startCol bnds)}"
-          fc = boundToFC' env.origin bnds
-      in PPrimVal fc (Str str)
+    literal : Bounds -> String -> IO (PRes True rem PTerm)
+    literal bnds str = tokenAs (PPrimVal (boundToFC' env.origin bnds) (Str str)) env st
 
 export
 parseTotalityOpt : PRead -> PState rem -> IO (PRes True rem TotalReq)
@@ -327,7 +320,7 @@ export
 parseMultiplicity : PRead -> PState rem -> IO (PRes False rem RigCount)
 parseMultiplicity env st = do
   t <- tapeTagIO env.tape (dsPos st)
-  if t /= TOK_SMALL_INT && t /= TOK_BIG_INT then pure (DOk StepSame st top)
+  if t /= TOK_INT then pure (DOk StepSame st top)
     else
       andThen StepSame (parseIntLit env st) $ \lt, st, v =>
       if v == 0 then pure (DOk (stepWeaken lt) st erased)
@@ -377,16 +370,18 @@ mkTyConType fname fc params =
   let ty = PType (virtualiseFC fc) in
   foldr (\x, acc => PPi (boundToFC fname x) top Explicit Nothing ty acc) ty params
 
+-- The type of a data constructor, if none of its arguments is named.
 export
-conArg : WithFC ArgType -> Maybe (FC, PiInfo PTerm, PTerm)
-conArg (MkFCVal fc (UnnamedExpArg x))  = Just (fc, Explicit, x)
-conArg (MkFCVal fc (UnnamedAutoArg x)) = Just (fc, AutoImplicit, x)
-conArg _                               = Nothing
+mkDataConType : PTerm -> List (WithFC (List ArgType)) -> Maybe PTerm
+mkDataConType ret params = foldr fields (Just ret) params
+  where
+    field : FC -> ArgType -> Maybe PTerm -> Maybe PTerm
+    field fc (UnnamedExpArg x)  rest = map (PPi fc top Explicit Nothing x) rest
+    field fc (UnnamedAutoArg x) rest = map (PPi fc top AutoImplicit Nothing x) rest
+    field _  _                  _    = Nothing
 
-export
-mkDataConType : PTerm -> List (FC, PiInfo PTerm, PTerm) -> PTerm
-mkDataConType ret args =
-  foldr (\(fc, info, x), acc => PPi fc top info Nothing x acc) ret args
+    fields : WithFC (List ArgType) -> Maybe PTerm -> Maybe PTerm
+    fields param rest = foldr (field param.fc) rest param.val
 
 export
 parseDataOpt : PRead -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) -> PState rem -> IO (PRes True rem DataOpt)
@@ -538,7 +533,7 @@ parseAtom env st = do
                   pure (DErr s1 sev (MkPError (ExpCantUseReservedName i) b ::: forget es))
                 ok => pure ok
     else if t == TOK_DOT_SEP || t == TOK_SYM_PAREN then located env st PRef (parseName env st)
-    else if t == TOK_SMALL_INT || t == TOK_BIG_INT || t == TOK_DOUBLE || t == TOK_CHAR then constant
+    else if t == TOK_INT || t == TOK_DOUBLE || t == TOK_CHAR then constant
     else if t == TOK_SYM_UNDERSCORE then token PImplicit
     else if t == TOK_SYM_QUESTION then token PInfer
     else if t == TOK_HOLE then do

@@ -217,36 +217,32 @@ dataNatNS = nsOf [known KData, known KNat]
 eqOrdNS : Namespace
 eqOrdNS = nsOf [known KPrelude, known KEqOrd]
 
-||| The functions the evaluator computes on counts, each with the
-||| namespace and identifier of its name, as the Prelude and base define
-||| them.
-naturalFunctions : List (Namespace, Known, NaturalOperation)
-naturalFunctions =
-  [ (typesNS, KintegerToNat, OfInteger)
-  , (typesNS, Kprim__integerToNat, OfInteger)
-  , (typesNS, KnatToInteger, ToInteger)
-  , (typesNS, Kplus, Plus)
-  , (typesNS, Kmult, Mult)
-  , (typesNS, Kminus, Minus)
-  , (dataNatNS, Kpower, Power)
-  , (typesNS, KequalNat, Equal)
-  , (typesNS, KcompareNat, Compare)
-  , (dataNatNS, Klte, AtMost)
-  , (dataNatNS, Kgte, AtLeast)
-  , (dataNatNS, Klt, Below)
-  , (dataNatNS, Kgt, Above)
-  , (dataNatNS, KdivNatNZ, Quotient)
-  , (dataNatNS, KmodNatNZ, Remainder) ]
-
-||| The operation a definition's full name names, if it is one of
-||| `naturalFunctions`.
+||| The operation a definition's full name names, if it is one of the
+||| functions the evaluator computes on counts: each by the identifier and
+||| the namespace the Prelude and base define it under.
 export
 naturalOperationNamed : Name -> Maybe NaturalOperation
-naturalOperationNamed n = go naturalFunctions
+naturalOperationNamed (NS ns n) = case knownRoot n of
+  Just KintegerToNat => under typesNS OfInteger
+  Just Kprim__integerToNat => under typesNS OfInteger
+  Just KnatToInteger => under typesNS ToInteger
+  Just Kplus => under typesNS Plus
+  Just Kmult => under typesNS Mult
+  Just Kminus => under typesNS Minus
+  Just Kpower => under dataNatNS Power
+  Just KequalNat => under typesNS Equal
+  Just KcompareNat => under typesNS Compare
+  Just Klte => under dataNatNS AtMost
+  Just Kgte => under dataNatNS AtLeast
+  Just Klt => under dataNatNS Below
+  Just Kgt => under dataNatNS Above
+  Just KdivNatNZ => under dataNatNS Quotient
+  Just KmodNatNZ => under dataNatNS Remainder
+  _ => Nothing
   where
-    go : List (Namespace, Known, NaturalOperation) -> Maybe NaturalOperation
-    go [] = Nothing
-    go ((ns, k, op) :: rest) = if NS ns (knownUN k) == n then Just op else go rest
+    under : Namespace -> NaturalOperation -> Maybe NaturalOperation
+    under home op = if ns == home then Just op else Nothing
+naturalOperationNamed _ = Nothing
 
 ||| The constructors of each kind of value by their full names, as the
 ||| Prelude defines them, each tagged in the order written: what the

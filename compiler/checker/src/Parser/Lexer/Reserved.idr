@@ -8,7 +8,6 @@
 ||| kinds, never text.
 module Parser.Lexer.Reserved
 
-import Array
 import Data.Bits
 import Typecomb.Core.Cursor
 
@@ -109,97 +108,6 @@ keywordText KwTotal = "total"
 keywordText KwPartial = "partial"
 keywordText KwCovering = "covering"
 
-||| The word a text spells, if it spells one.
-public export
-keywordOf : String -> Maybe Keyword
-keywordOf "data" = Just KwData
-keywordOf "module" = Just KwModule
-keywordOf "where" = Just KwWhere
-keywordOf "let" = Just KwLet
-keywordOf "in" = Just KwIn
-keywordOf "do" = Just KwDo
-keywordOf "record" = Just KwRecord
-keywordOf "auto" = Just KwAuto
-keywordOf "default" = Just KwDefault
-keywordOf "implicit" = Just KwImplicit
-keywordOf "failing" = Just KwFailing
-keywordOf "mutual" = Just KwMutual
-keywordOf "namespace" = Just KwNamespace
-keywordOf "parameters" = Just KwParameters
-keywordOf "with" = Just KwWith
-keywordOf "proof" = Just KwProof
-keywordOf "impossible" = Just KwImpossible
-keywordOf "case" = Just KwCase
-keywordOf "of" = Just KwOf
-keywordOf "if" = Just KwIf
-keywordOf "then" = Just KwThen
-keywordOf "else" = Just KwElse
-keywordOf "forall" = Just KwForall
-keywordOf "rewrite" = Just KwRewrite
-keywordOf "typebind" = Just KwTypebind
-keywordOf "autobind" = Just KwAutobind
-keywordOf "using" = Just KwUsing
-keywordOf "interface" = Just KwInterface
-keywordOf "implementation" = Just KwImplementation
-keywordOf "open" = Just KwOpen
-keywordOf "import" = Just KwImport
-keywordOf "public" = Just KwPublic
-keywordOf "export" = Just KwExport
-keywordOf "private" = Just KwPrivate
-keywordOf "infixl" = Just KwInfixl
-keywordOf "infixr" = Just KwInfixr
-keywordOf "infix" = Just KwInfix
-keywordOf "prefix" = Just KwPrefix
-keywordOf "total" = Just KwTotal
-keywordOf "partial" = Just KwPartial
-keywordOf "covering" = Just KwCovering
-keywordOf _ = Nothing
-
-public export
-Eq Keyword where
-  KwData == KwData = True
-  KwModule == KwModule = True
-  KwWhere == KwWhere = True
-  KwLet == KwLet = True
-  KwIn == KwIn = True
-  KwDo == KwDo = True
-  KwRecord == KwRecord = True
-  KwAuto == KwAuto = True
-  KwDefault == KwDefault = True
-  KwImplicit == KwImplicit = True
-  KwFailing == KwFailing = True
-  KwMutual == KwMutual = True
-  KwNamespace == KwNamespace = True
-  KwParameters == KwParameters = True
-  KwWith == KwWith = True
-  KwProof == KwProof = True
-  KwImpossible == KwImpossible = True
-  KwCase == KwCase = True
-  KwOf == KwOf = True
-  KwIf == KwIf = True
-  KwThen == KwThen = True
-  KwElse == KwElse = True
-  KwForall == KwForall = True
-  KwRewrite == KwRewrite = True
-  KwTypebind == KwTypebind = True
-  KwAutobind == KwAutobind = True
-  KwUsing == KwUsing = True
-  KwInterface == KwInterface = True
-  KwImplementation == KwImplementation = True
-  KwOpen == KwOpen = True
-  KwImport == KwImport = True
-  KwPublic == KwPublic = True
-  KwExport == KwExport = True
-  KwPrivate == KwPrivate = True
-  KwInfixl == KwInfixl = True
-  KwInfixr == KwInfixr = True
-  KwInfix == KwInfix = True
-  KwPrefix == KwPrefix = True
-  KwTotal == KwTotal = True
-  KwPartial == KwPartial = True
-  KwCovering == KwCovering = True
-  _ == _ = False
-
 ||| The word the UTF-8 byte slice `[off, off + len)` in `SourceBuf` spells (64-bit SWAR, zero allocation).
 public export
 keywordOfBuf : SourceBuf -> (off, len : Int) -> IO (Maybe Keyword)
@@ -286,107 +194,50 @@ public export
 tokKwBase : Bits8
 tokKwBase = 32
 
-||| Dense 0-based tag of a `Keyword`.
-public export
-keywordTag : Keyword -> Bits8
-keywordTag KwData = 0
-keywordTag KwModule = 1
-keywordTag KwWhere = 2
-keywordTag KwLet = 3
-keywordTag KwIn = 4
-keywordTag KwDo = 5
-keywordTag KwRecord = 6
-keywordTag KwAuto = 7
-keywordTag KwDefault = 8
-keywordTag KwImplicit = 9
-keywordTag KwFailing = 10
-keywordTag KwMutual = 11
-keywordTag KwNamespace = 12
-keywordTag KwParameters = 13
-keywordTag KwWith = 14
-keywordTag KwProof = 15
-keywordTag KwImpossible = 16
-keywordTag KwCase = 17
-keywordTag KwOf = 18
-keywordTag KwIf = 19
-keywordTag KwThen = 20
-keywordTag KwElse = 21
-keywordTag KwForall = 22
-keywordTag KwRewrite = 23
-keywordTag KwTypebind = 24
-keywordTag KwAutobind = 25
-keywordTag KwUsing = 26
-keywordTag KwInterface = 27
-keywordTag KwImplementation = 28
-keywordTag KwOpen = 29
-keywordTag KwImport = 30
-keywordTag KwPublic = 31
-keywordTag KwExport = 32
-keywordTag KwPrivate = 33
-keywordTag KwInfixl = 34
-keywordTag KwInfixr = 35
-keywordTag KwInfix = 36
-keywordTag KwPrefix = 37
-keywordTag KwTotal = 38
-keywordTag KwPartial = 39
-keywordTag KwCovering = 40
-
 ||| Flat `TokTag` (`Bits8`) of a `Keyword` in `TokenTape`.
-public export %inline
+public export
 keywordTokTag : Keyword -> Bits8
-keywordTokTag x = tokKwBase + keywordTag x
-
-||| Every `Keyword` at its dense tag, read by `keywordAt`.
-public export
-keywordAtTable : Vector 41 Keyword
-keywordAtTable = fromList
-  [ KwData
-  , KwModule
-  , KwWhere
-  , KwLet
-  , KwIn
-  , KwDo
-  , KwRecord
-  , KwAuto
-  , KwDefault
-  , KwImplicit
-  , KwFailing
-  , KwMutual
-  , KwNamespace
-  , KwParameters
-  , KwWith
-  , KwProof
-  , KwImpossible
-  , KwCase
-  , KwOf
-  , KwIf
-  , KwThen
-  , KwElse
-  , KwForall
-  , KwRewrite
-  , KwTypebind
-  , KwAutobind
-  , KwUsing
-  , KwInterface
-  , KwImplementation
-  , KwOpen
-  , KwImport
-  , KwPublic
-  , KwExport
-  , KwPrivate
-  , KwInfixl
-  , KwInfixr
-  , KwInfix
-  , KwPrefix
-  , KwTotal
-  , KwPartial
-  , KwCovering
-  ]
-
-||| Decode a 0-based `Keyword` tag in O(1).
-public export
-keywordAt : Bits8 -> Maybe Keyword
-keywordAt b = index1 keywordAtTable <$> checkIndex 41 (cast b)
+keywordTokTag KwData = 32
+keywordTokTag KwModule = 33
+keywordTokTag KwWhere = 34
+keywordTokTag KwLet = 35
+keywordTokTag KwIn = 36
+keywordTokTag KwDo = 37
+keywordTokTag KwRecord = 38
+keywordTokTag KwAuto = 39
+keywordTokTag KwDefault = 40
+keywordTokTag KwImplicit = 41
+keywordTokTag KwFailing = 42
+keywordTokTag KwMutual = 43
+keywordTokTag KwNamespace = 44
+keywordTokTag KwParameters = 45
+keywordTokTag KwWith = 46
+keywordTokTag KwProof = 47
+keywordTokTag KwImpossible = 48
+keywordTokTag KwCase = 49
+keywordTokTag KwOf = 50
+keywordTokTag KwIf = 51
+keywordTokTag KwThen = 52
+keywordTokTag KwElse = 53
+keywordTokTag KwForall = 54
+keywordTokTag KwRewrite = 55
+keywordTokTag KwTypebind = 56
+keywordTokTag KwAutobind = 57
+keywordTokTag KwUsing = 58
+keywordTokTag KwInterface = 59
+keywordTokTag KwImplementation = 60
+keywordTokTag KwOpen = 61
+keywordTokTag KwImport = 62
+keywordTokTag KwPublic = 63
+keywordTokTag KwExport = 64
+keywordTokTag KwPrivate = 65
+keywordTokTag KwInfixl = 66
+keywordTokTag KwInfixr = 67
+keywordTokTag KwInfix = 68
+keywordTokTag KwPrefix = 69
+keywordTokTag KwTotal = 70
+keywordTokTag KwPartial = 71
+keywordTokTag KwCovering = 72
 
 ||| Flat `TokTag` constants for `Keyword`.
 public export
@@ -597,91 +448,6 @@ reservedText SymDotDot = ".."
 reservedText SymTilde = "~"
 reservedText SymAt = "@"
 
-||| The symbol a text spells, if it spells one.
-public export
-reservedOf : String -> Maybe Reserved
-reservedOf "," = Just SymComma
-reservedOf ";" = Just SymSemicolon
-reservedOf "_" = Just SymUnderscore
-reservedOf "`" = Just SymBackquote
-reservedOf ".(" = Just SymDotParen
-reservedOf ".[|" = Just SymDotIdiom
-reservedOf "@{" = Just SymAtBrace
-reservedOf "[|" = Just SymIdiom
-reservedOf "(" = Just SymParen
-reservedOf "{" = Just SymBrace
-reservedOf "[<" = Just SymSnocBracket
-reservedOf "[>" = Just SymListBracket
-reservedOf "[" = Just SymBracket
-reservedOf "`(" = Just SymQuoteParen
-reservedOf "`{" = Just SymQuoteBrace
-reservedOf "`[" = Just SymQuoteBracket
-reservedOf ")" = Just SymParenClose
-reservedOf "|]" = Just SymIdiomClose
-reservedOf "}" = Just SymBraceClose
-reservedOf "]" = Just SymBracketClose
-reservedOf "%" = Just SymPercent
-reservedOf "\\" = Just SymBackslash
-reservedOf ":" = Just SymColon
-reservedOf "=" = Just SymEquals
-reservedOf ":=" = Just SymAssign
-reservedOf "$=" = Just SymUpdate
-reservedOf "|" = Just SymBar
-reservedOf "|||" = Just SymDocBar
-reservedOf "<-" = Just SymLeftArrow
-reservedOf "->" = Just SymArrow
-reservedOf "=>" = Just SymFatArrow
-reservedOf "?" = Just SymQuestion
-reservedOf "!" = Just SymBang
-reservedOf "&" = Just SymAmpersand
-reservedOf "**" = Just SymStarStar
-reservedOf ".." = Just SymDotDot
-reservedOf "~" = Just SymTilde
-reservedOf "@" = Just SymAt
-reservedOf _ = Nothing
-
-public export
-Eq Reserved where
-  SymComma == SymComma = True
-  SymSemicolon == SymSemicolon = True
-  SymUnderscore == SymUnderscore = True
-  SymBackquote == SymBackquote = True
-  SymDotParen == SymDotParen = True
-  SymDotIdiom == SymDotIdiom = True
-  SymAtBrace == SymAtBrace = True
-  SymIdiom == SymIdiom = True
-  SymParen == SymParen = True
-  SymBrace == SymBrace = True
-  SymSnocBracket == SymSnocBracket = True
-  SymListBracket == SymListBracket = True
-  SymBracket == SymBracket = True
-  SymQuoteParen == SymQuoteParen = True
-  SymQuoteBrace == SymQuoteBrace = True
-  SymQuoteBracket == SymQuoteBracket = True
-  SymParenClose == SymParenClose = True
-  SymIdiomClose == SymIdiomClose = True
-  SymBraceClose == SymBraceClose = True
-  SymBracketClose == SymBracketClose = True
-  SymPercent == SymPercent = True
-  SymBackslash == SymBackslash = True
-  SymColon == SymColon = True
-  SymEquals == SymEquals = True
-  SymAssign == SymAssign = True
-  SymUpdate == SymUpdate = True
-  SymBar == SymBar = True
-  SymDocBar == SymDocBar = True
-  SymLeftArrow == SymLeftArrow = True
-  SymArrow == SymArrow = True
-  SymFatArrow == SymFatArrow = True
-  SymQuestion == SymQuestion = True
-  SymBang == SymBang = True
-  SymAmpersand == SymAmpersand = True
-  SymStarStar == SymStarStar = True
-  SymDotDot == SymDotDot = True
-  SymTilde == SymTilde = True
-  SymAt == SymAt = True
-  _ == _ = False
-
 ||| The symbol the UTF-8 byte slice `[off, off + len)` in `SourceBuf` spells (64-bit SWAR, zero allocation).
 public export
 reservedOfBuf : SourceBuf -> (off, len : Int) -> IO (Maybe Reserved)
@@ -742,101 +508,47 @@ public export
 tokSymBase : Bits8
 tokSymBase = 73
 
-||| Dense 0-based tag of a `Reserved`.
-public export
-reservedTag : Reserved -> Bits8
-reservedTag SymComma = 0
-reservedTag SymSemicolon = 1
-reservedTag SymUnderscore = 2
-reservedTag SymBackquote = 3
-reservedTag SymDotParen = 4
-reservedTag SymDotIdiom = 5
-reservedTag SymAtBrace = 6
-reservedTag SymIdiom = 7
-reservedTag SymParen = 8
-reservedTag SymBrace = 9
-reservedTag SymSnocBracket = 10
-reservedTag SymListBracket = 11
-reservedTag SymBracket = 12
-reservedTag SymQuoteParen = 13
-reservedTag SymQuoteBrace = 14
-reservedTag SymQuoteBracket = 15
-reservedTag SymParenClose = 16
-reservedTag SymIdiomClose = 17
-reservedTag SymBraceClose = 18
-reservedTag SymBracketClose = 19
-reservedTag SymPercent = 20
-reservedTag SymBackslash = 21
-reservedTag SymColon = 22
-reservedTag SymEquals = 23
-reservedTag SymAssign = 24
-reservedTag SymUpdate = 25
-reservedTag SymBar = 26
-reservedTag SymDocBar = 27
-reservedTag SymLeftArrow = 28
-reservedTag SymArrow = 29
-reservedTag SymFatArrow = 30
-reservedTag SymQuestion = 31
-reservedTag SymBang = 32
-reservedTag SymAmpersand = 33
-reservedTag SymStarStar = 34
-reservedTag SymDotDot = 35
-reservedTag SymTilde = 36
-reservedTag SymAt = 37
-
 ||| Flat `TokTag` (`Bits8`) of a `Reserved` in `TokenTape`.
-public export %inline
+public export
 reservedTokTag : Reserved -> Bits8
-reservedTokTag x = tokSymBase + reservedTag x
-
-||| Every `Reserved` at its dense tag, read by `reservedAt`.
-public export
-reservedAtTable : Vector 38 Reserved
-reservedAtTable = fromList
-  [ SymComma
-  , SymSemicolon
-  , SymUnderscore
-  , SymBackquote
-  , SymDotParen
-  , SymDotIdiom
-  , SymAtBrace
-  , SymIdiom
-  , SymParen
-  , SymBrace
-  , SymSnocBracket
-  , SymListBracket
-  , SymBracket
-  , SymQuoteParen
-  , SymQuoteBrace
-  , SymQuoteBracket
-  , SymParenClose
-  , SymIdiomClose
-  , SymBraceClose
-  , SymBracketClose
-  , SymPercent
-  , SymBackslash
-  , SymColon
-  , SymEquals
-  , SymAssign
-  , SymUpdate
-  , SymBar
-  , SymDocBar
-  , SymLeftArrow
-  , SymArrow
-  , SymFatArrow
-  , SymQuestion
-  , SymBang
-  , SymAmpersand
-  , SymStarStar
-  , SymDotDot
-  , SymTilde
-  , SymAt
-  ]
-
-||| Decode a 0-based `Reserved` tag in O(1).
-public export
-reservedAt : Bits8 -> Maybe Reserved
-reservedAt b = index1 reservedAtTable <$> checkIndex 38 (cast b)
+reservedTokTag SymComma = 73
+reservedTokTag SymSemicolon = 74
+reservedTokTag SymUnderscore = 75
+reservedTokTag SymBackquote = 76
+reservedTokTag SymDotParen = 77
+reservedTokTag SymDotIdiom = 78
+reservedTokTag SymAtBrace = 79
+reservedTokTag SymIdiom = 80
+reservedTokTag SymParen = 81
+reservedTokTag SymBrace = 82
+reservedTokTag SymSnocBracket = 83
+reservedTokTag SymListBracket = 84
+reservedTokTag SymBracket = 85
+reservedTokTag SymQuoteParen = 86
+reservedTokTag SymQuoteBrace = 87
+reservedTokTag SymQuoteBracket = 88
+reservedTokTag SymParenClose = 89
+reservedTokTag SymIdiomClose = 90
+reservedTokTag SymBraceClose = 91
+reservedTokTag SymBracketClose = 92
+reservedTokTag SymPercent = 93
+reservedTokTag SymBackslash = 94
+reservedTokTag SymColon = 95
+reservedTokTag SymEquals = 96
+reservedTokTag SymAssign = 97
+reservedTokTag SymUpdate = 98
+reservedTokTag SymBar = 99
+reservedTokTag SymDocBar = 100
+reservedTokTag SymLeftArrow = 101
+reservedTokTag SymArrow = 102
+reservedTokTag SymFatArrow = 103
+reservedTokTag SymQuestion = 104
+reservedTokTag SymBang = 105
+reservedTokTag SymAmpersand = 106
+reservedTokTag SymStarStar = 107
+reservedTokTag SymDotDot = 108
+reservedTokTag SymTilde = 109
+reservedTokTag SymAt = 110
 
 ||| Flat `TokTag` constants for `Reserved`.
 public export

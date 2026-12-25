@@ -8,7 +8,6 @@ import Core.Context
 import Core.Core
 import Core.Directory
 import Core.FC
-import Core.InitPrimitives
 import Core.Name.Namespace
 import Core.Options
 import Data.Buffer

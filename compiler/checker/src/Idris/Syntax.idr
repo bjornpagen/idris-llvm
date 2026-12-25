@@ -14,7 +14,6 @@ import Data.String
 import public Idris.Syntax.Pragmas
 
 import Libraries.Data.ANameMap
-import Libraries.Data.String.Extra
 import Libraries.Data.WithDefault
 
 %default total
@@ -27,17 +26,6 @@ export
 opNameToEither : OpStr' nm -> Either nm nm
 opNameToEither (Backticked nm) = Left nm
 opNameToEither (OpSymbols nm) = Right nm
-
-export
-Functor OpStr' where
-  map f (OpSymbols x) = OpSymbols (f x)
-  map f (Backticked x) = Backticked (f x)
-
-export
-Foldable OpStr' where
-  foldr f i (OpSymbols x) = f x i
-  foldr f i (Backticked x) = f x i
-
 
 public export
 Show nm => Show (OpStr' nm) where
@@ -529,16 +517,6 @@ definedIn (PUsing _ pds :: ds) = definedIn (map val pds) ++ definedIn ds
 definedIn (PNamespace _ ns :: ds) = definedIn (map val ns) ++ definedIn ds
 definedIn (_ :: ds) = definedIn ds
 
-export
-Show Import where
-  show (MkImport loc reexport path nameAs)
-    = unwords $ catMaybes
-      [ Just "import"
-      , "public" <$ guard reexport
-      , Just (show path)
-      , ("as " ++ show nameAs) <$ guard (miAsNamespace path /= nameAs)
-      ]
-
 public export
 record Module where
   constructor MkModule
@@ -700,8 +678,8 @@ parameters {0 nm : Type} (toName : nm -> Name)
   showPTermPrec d (PSectionR _ x op) = "(" ++ showPTermPrec d x ++ " " ++ showOpPrec d op.val ++ ")"
   showPTermPrec d (PEq fc l r) = showPTermPrec d l ++ " = " ++ showPTermPrec d r
   showPTermPrec d (PBracketed _ tm) = "(" ++ showPTermPrec d tm ++ ")"
-  showPTermPrec d (PString _ _ xs) = join " ++ " $ showPStr <$> xs
-  showPTermPrec d (PMultiline _ _ indent xs) = "multiline (" ++ (join " ++ " $ showPStr <$> concat xs) ++ ")"
+  showPTermPrec d (PString _ _ xs) = joinBy " ++ " $ showPStr <$> xs
+  showPTermPrec d (PMultiline _ _ indent xs) = "multiline (" ++ (joinBy " ++ " $ showPStr <$> concat xs) ++ ")"
   showPTermPrec d (PDoBlock _ ns ds)
         = "do " ++ showSep " ; " (map showDo ds)
   showPTermPrec d (PBang _ tm) = "!" ++ showPTermPrec d tm

@@ -904,10 +904,6 @@ setPrefixTerminating ((l, f) :: p) g = do
   setReachedTerminating l f (NotTerminating (BadPath p g))
   setPrefixTerminating p g
 
-||| References outside `assert_total`.
-unasserted : NameMap Bool -> List Name
-unasserted = foldlNames (\acc, n, underAssert => if underAssert then acc else n :: acc) []
-
 ||| Names referred to outside `assert_total`, including nested case blocks.
 addCases : {auto c : Ref Ctxt Defs} -> List Name -> Core (List Name)
 addCases ns = go empty ns
@@ -920,7 +916,7 @@ addCases ns = go empty ns
         Nothing =>
           if caseFn !(getFullName n)
             then case !(lookupReached n) of
-                   Just def => go (insert n () all) (unasserted (refersTo def) ++ rest)
+                   Just def => go (insert n () all) (unasserted def ++ rest)
                    Nothing  => go (insert n () all) rest
             else go (insert n () all) rest
 
@@ -933,7 +929,7 @@ unjudged : {auto c : Ref Ctxt Defs} ->
            Core (NameMap (FC, Name), Either (Name, Terminating) Work)
 unjudged [] pred work = pure (pred, Right work)
 unjudged (d :: ds) pred work = do
-  names <- addCases (map fnCall d.sizeChange ++ unasserted (refersTo d))
+  names <- addCases (map fnCall d.sizeChange ++ unasserted d)
   IsTerminating <- totRefs names
     | bad => pure (pred, Left (d.fullname, bad))
   new <- mapMaybe (>>= unmet) <$> traverse lookupReached names

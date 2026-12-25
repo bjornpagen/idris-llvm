@@ -34,11 +34,3 @@ record SourceSpelling where
 public export
 data LangExt
   = ElabReflection
-
-export
-Show LangExt where
-  show ElabReflection = "ElabReflection"
-
-export
-Eq LangExt where
-  ElabReflection == ElabReflection = True

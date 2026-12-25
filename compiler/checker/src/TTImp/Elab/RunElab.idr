@@ -13,7 +13,6 @@ import TTImp.Elab.Check
 import TTImp.Elab.Delayed
 import TTImp.Reflect
 import TTImp.TTImp
-import TTImp.TTImp.Functor
 import TTImp.Unelab
 
 -- A continuation computes the next action, so the syntax of the macro
@@ -105,7 +104,7 @@ elabScript rig fc nest env (NDCon _ n _ _ args) = do
       value <- evalClosure defs tm
       defs <- get Ctxt
       raw <- unelabUniqueBinders env !(quoteCleared defs env value)
-      result (map rawName raw)
+      result raw
     action op _ _ = throw (Unsupported fc (RefusedElab op))
 elabScript _ fc _ _ _ = throw (GenericMsg fc "Elaborator script did not reduce to an action")
 

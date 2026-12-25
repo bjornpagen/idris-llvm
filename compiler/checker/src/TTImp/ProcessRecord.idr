@@ -12,7 +12,6 @@ import TTImp.BindImplicits
 import TTImp.Elab.Check
 import TTImp.ProcessData
 import TTImp.TTImp
-import TTImp.TTImp.Functor
 import TTImp.Unelab
 import TTImp.Utils
 
@@ -78,25 +77,24 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
     displayParam binder
       = withPiInfo binder.val.info "\{showCount binder.rig}\{show binder.name.val} : \{show binder.val.boundType}"
 
-    paramTelescope : List ImpParameter -> List (WithFCRigMName (PiBindData RawImp))
+    paramTelescope : List ImpParameter -> List IField
     paramTelescope params = map jname params
       where
-        jname : ImpParameter
-             -> WithFCRigMName (PiBindData RawImp)
+        jname : ImpParameter -> IField
         -- Record type parameters are implicit in the constructor
         -- and projections
-        jname binder = MkWithFCRigMName EmptyFC erased (Just binder.name) $ {info := Implicit} binder.val
+        jname binder = MkWithFCRigName EmptyFC erased binder.name $ {info := Implicit} binder.val
 
     fname : IField -> Name
     fname field = field.name.val
 
-    farg : IField -> WithFCRigMName (PiBindData RawImp)
-    farg field = MkWithFCRigMName (virtualiseFC field.fc) field.rig (Just field.name) field.val
+    farg : IField -> IField
+    farg field = MkWithFCRigName (virtualiseFC field.fc) field.rig field.name field.val
 
-    mkTy : List (WithFCRigMName (PiBindData RawImp)) -> RawImp -> RawImp
+    mkTy : List IField -> RawImp -> RawImp
     mkTy [] ret = ret
     mkTy (bind :: args) ret
-        = IPi bind.fc bind.rig bind.val.info (map val bind.mName) bind.val.boundType (mkTy args ret)
+        = IPi bind.fc bind.rig bind.val.info (Just bind.name.val) bind.val.boundType (mkTy args ret)
 
     recTy : (tn : Name) -> -- fully qualified name of the record type
             (params : List ImpParameter) -> -- list of all the parameters
@@ -178,14 +176,14 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
           = do -- Used to remove the holes so that we don't end up with "hole is already defined"
                -- errors because they've been duplicated when forming the various types of the
                -- record constructor, getters, etc.
-               let clean = renameRawImp fullName (\fc, _ => Implicit fc True)
-               argTy' <- unelabNest (NoSugar True) nest env argTy
+               let mode = NoSugar True (\fc, _ => Implicit fc True)
+               argTy' <- unelabNest mode nest env argTy
                pinfo' <- case pinfo of
                            Explicit => pure Explicit
                            Implicit => pure Implicit
                            AutoImplicit => pure AutoImplicit
-                           DefImplicit t => DefImplicit <$> unelabNest (NoSugar True) nest env t
-               getParameters nest (acc :< (MkWithRigName rig (NoFC n) (MkPiBindData (map clean pinfo') (clean argTy')))) (b :: env) retTy
+                           DefImplicit t => DefImplicit <$> unelabNest mode nest env t
+               getParameters nest (acc :< (MkWithRigName rig (NoFC n) (MkPiBindData pinfo' argTy'))) (b :: env) retTy
         getParameters nest acc env ty = pure acc
 
         -- The written parameters name the telescope's last ones; the ones
@@ -261,8 +259,8 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
                    rfNameNS <- inCurrentNS (UN $ Field fldName)
                    unNameNS <- inCurrentNS unName
 
-                   ty <- unelabNest (NoSugar False) !nestDrop tyenv ty_chk
-                   let ty' = substNames (toList vars) upds $ map rawName ty
+                   ty <- unelabNest (NoSugar False IHole) !nestDrop tyenv ty_chk
+                   let ty' = substNames (toList vars) upds ty
                    log "declare.record.field" 5 $ "Field type: " ++ show ty'
                    let rname = MN (known Krec) 0
 

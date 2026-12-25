@@ -11,8 +11,6 @@ module Libraries.Data.VarSet
 import Core.Name.Scoped
 import Core.TT.Var
 
-import Libraries.Data.List.SizeOf
-
 import public Libraries.Data.VarSet.Core as VarSet
 
 %default total
@@ -23,5 +21,5 @@ fromVarSet [] xs = (Scope.empty ** Refl)
 fromVarSet (n :: ns) xs =
     let (_ ** svs) = fromVarSet ns (VarSet.dropFirst xs) in
     if first `VarSet.elem` xs
-      then (_ ** Keep svs)
+      then (_ ** keep svs)
       else (_ ** Drop svs)

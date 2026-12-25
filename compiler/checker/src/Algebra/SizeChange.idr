@@ -38,8 +38,3 @@ Ord SizeChange where
   compare Same _ = LT
   compare _ Same = GT
   compare Smaller Smaller = EQ
-
-  max Unknown y = y
-  max Same Unknown = Same
-  max Same y = y
-  max Smaller y = Smaller -- holds definitionally!

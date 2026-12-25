@@ -98,13 +98,6 @@ fromList = fromList' empty
     fromList' acc [] = acc
     fromList' acc ((k, v) :: ns) = fromList' (addName k v acc) ns
 
--- Merge two contexts directly from the first map's structure, with entries in
--- the first overriding entries in the second.
-export
-mergeDirect : ANameMap a -> ANameMap a -> ANameMap a
-mergeDirect new ctxt
-    = foldlNames (\acc, n, val => addName n val acc) ctxt (exactNames new)
-
 -- Merge entries in the first map satisfying the predicate directly into the
 -- second, without materialising an intermediate ANameMap or sorted list.
 export
@@ -117,4 +110,5 @@ mergeDirectFilter pred new ctxt
 -- the second
 export
 merge : ANameMap a -> ANameMap a -> ANameMap a
-merge = mergeDirect
+merge new ctxt
+    = foldlNames (\acc, n, val => addName n val acc) ctxt (exactNames new)

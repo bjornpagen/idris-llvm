@@ -10,7 +10,6 @@ import TTImp.TTImp
 import Data.String
 
 import Idris.Syntax
-import Idris.Syntax.Builtin
 
 import Libraries.Data.NameMap
 import Libraries.Utils.String
@@ -19,7 +18,7 @@ import Libraries.Utils.String
 
 -- Every list, option and wrapper the syntax holds terms in is walked by a
 -- function of its own rather than by `map`, `concatMap` or a list's bind,
--- in the order and as often as those visited it, so that each recursive
+-- in the order those first visited each part, so that each recursive
 -- call is on a part of the term it was given and each walk is total by its
 -- structure.
 
@@ -63,10 +62,8 @@ bindableUpdated env (ISetFieldApp _ t :: upds)
     = findBindableNames True env t ++ bindableUpdated env upds
 
 -- The terms of quoted declarations and clauses, searched for unquotes in
--- the order the declarations list them. A clause's terms are searched after
--- `before` and a declaration's between `before` and `after`, searched again
--- for each one: the terms its enclosing form gives every clause or
--- declaration it holds, so that a form holding none searches none of them.
+-- the order the declarations list them. What an enclosing form's own terms
+-- gave stands once, `before` and `after` the first item it holds, if any.
 quotedClause : List Name -> ImpClause -> List (Name, Name)
 quotedClauses : List Name -> (before : List (Name, Name)) ->
                 List ImpClause -> List (Name, Name)
@@ -76,7 +73,7 @@ quotedDecls : List Name -> (before, after : List (Name, Name)) ->
 
 quotedClauses env before [] = []
 quotedClauses env before (cl :: cls)
-    = before ++ quotedClause env cl ++ quotedClauses env before cls
+    = before ++ quotedClause env cl ++ quotedClauses env [] cls
 
 quotedClause env (PatClause _ lhs rhs)
     = findBindableNamesQuot env lhs ++ findBindableNamesQuot env rhs
@@ -86,7 +83,7 @@ quotedClause env (ImpossibleClause _ lhs) = findBindableNamesQuot env lhs
 
 quotedDecls env before after [] = []
 quotedDecls env before after (d :: ds)
-    = before ++ quotedDecl env d ++ after ++ quotedDecls env before after ds
+    = before ++ quotedDecl env d ++ after ++ quotedDecls env [] [] ds
 
 quotedMaybe : List Name -> Maybe RawImp -> List (Name, Name)
 quotedMaybe env Nothing = []
@@ -110,16 +107,15 @@ quotedBind env (MkPiBindData (DefImplicit t) ty)
     = findBindableNamesQuot env t ++ findBindableNamesQuot env ty
 quotedBind env (MkPiBindData _ ty) = findBindableNamesQuot env ty
 
--- A record searches each parameter with each of its fields in turn.
-quotedFields : List Name -> (before : List (Name, Name)) -> List IField -> List (Name, Name)
-quotedFields env before [] = []
-quotedFields env before (MkWithFCRigName _ _ _ bind :: fields)
-    = before ++ quotedBind env bind ++ quotedFields env before fields
+quotedFields : List Name -> List IField -> List (Name, Name)
+quotedFields env [] = []
+quotedFields env (MkWithFCRigName _ _ _ bind :: fields)
+    = quotedBind env bind ++ quotedFields env fields
 
-quotedRecord : List Name -> List ImpParameter -> List IField -> List (Name, Name)
-quotedRecord env [] fields = []
-quotedRecord env (MkWithRigName _ _ bind :: params) fields
-    = quotedFields env (quotedBind env bind) fields ++ quotedRecord env params fields
+quotedParams : List Name -> List ImpParameter -> List (Name, Name)
+quotedParams env [] = []
+quotedParams env (MkWithRigName _ _ bind :: params)
+    = quotedBind env bind ++ quotedParams env params
 
 quotedDecl env (IClaim (MkFCVal _ (MkIClaimData _ _ _ (MkWithFCTyName _ _ ty))))
     = findBindableNamesQuot env ty
@@ -129,8 +125,10 @@ quotedDecl env (IData _ _ _ (MkImpLater _ _ tycon)) = findBindableNamesQuot env 
 quotedDecl env (IDef _ _ cls) = quotedClauses env [] cls
 quotedDecl env (IParameters _ (p ::: ps) ds)
     = quotedDecls env [] (quotedParamTy env p ++ quotedParamTys env ps) ds
-quotedDecl env (IRecord _ _ _ _ (MkFCVal _ (MkImpRecord (MkWithName _ params) (MkWithNameOpts _ _ fields))))
-    = quotedRecord env params fields
+quotedDecl env (IRecord _ _ _ _ (MkFCVal _ (MkImpRecord (MkWithName _ (MkWithRigName _ _ bind :: params))
+                                                        (MkWithNameOpts _ _ fields@(_ :: _)))))
+    = quotedBind env bind ++ quotedFields env fields ++ quotedParams env params
+quotedDecl env (IRecord {}) = []
 quotedDecl env (IFail _ _ ds) = quotedDecls env [] [] ds
 quotedDecl env (INamespace _ _ ds) = quotedDecls env [] [] ds
 quotedDecl env (ITransform _ _ lhs rhs)
@@ -181,7 +179,7 @@ findBindableNames arg env (IAlternative fc u alts)
 -- that a tuple nested to any depth costs one search of each part. What
 -- each reading holds is read off the terms typeReading and valueReading
 -- build: a pair's type former and constructor are variables in function
--- position and the unit's stand where the syntax does, holes hold no name,
+-- position, neither unit's name is lower case, holes hold no name,
 -- and the parts stand in argument position in both readings, which hold
 -- the same names of them. The dependent pair's value reading refers to its
 -- name, and its type reading binds it over the second part: the names that
@@ -190,8 +188,6 @@ findBindableNames arg env (IAlternative fc u alts)
 -- found in the order the readings give them first.
 findBindableNames arg env (ITypeOrValue fc (PairOf l r))
     = findBindableNames True env l ++ findBindableNames True env r
-findBindableNames arg env (ITypeOrValue fc UnitOf)
-    = bindableVar arg env (knownUN KUnit) ++ bindableVar arg env (knownUN KMkUnit)
 findBindableNames arg env (ITypeOrValue fc (DPairOf opFC nameFC n r))
     = findBindableNames True (n :: env) r ++ bindableVar True env n
 findBindableNames arg env (IUpdate fc updates tm)
@@ -261,73 +257,6 @@ findBindableNamesQuot env (IQuote fc x) = []
 findBindableNamesQuot env (IQuoteName fc x) = []
 findBindableNamesQuot env (IQuoteDecl fc xs) = []
 findBindableNamesQuot env (IRunElab _ _) = []
-
--- What a variable contributes: its name, unless it is bound locally.
-freeName : (env : List Name) -> Name -> List Name
-freeName env n = if not (n `elem` env) then [n] else []
-
-export
-findAllNames : (env : List Name) -> RawImp -> List Name
-
-allNamesIn : (env : List Name) -> List RawImp -> List Name
-allNamesIn env [] = []
-allNamesIn env (t :: ts) = findAllNames env t ++ allNamesIn env ts
-
-allNamesUpdated : (env : List Name) -> List IFieldUpdate -> List Name
-allNamesUpdated env [] = []
-allNamesUpdated env (ISetField _ t :: upds) = findAllNames env t ++ allNamesUpdated env upds
-allNamesUpdated env (ISetFieldApp _ t :: upds) = findAllNames env t ++ allNamesUpdated env upds
-
-findAllNames env (IVar fc n) = freeName env n
-findAllNames env (IPi fc rig p mn aty retty)
-    = findAllNames env aty ++ findAllNames (maybe env (\n => n :: env) mn) retty
-findAllNames env (ILam fc rig p mn aty sc)
-    = findAllNames env aty ++ findAllNames (maybe env (\n => n :: env) mn) sc
-findAllNames env (IApp fc fn av)
-    = findAllNames env fn ++ findAllNames env av
-findAllNames env (INamedApp fc fn n av)
-    = findAllNames env fn ++ findAllNames env av
-findAllNames env (IAutoApp fc fn av)
-    = findAllNames env fn ++ findAllNames env av
-findAllNames env (IWithApp fc fn av)
-    = findAllNames env fn ++ findAllNames env av
-findAllNames env (IAs fc _ _ n pat)
-    = n :: findAllNames env pat
-findAllNames env (IMustUnify fc r pat)
-    = findAllNames env pat
-findAllNames env (IDelayed fc r t)
-    = findAllNames env t
-findAllNames env (IDelay fc t)
-    = findAllNames env t
-findAllNames env (IForce fc t)
-    = findAllNames env t
-findAllNames env (IQuote fc t)
-    = findAllNames env t
-findAllNames env (IUnquote fc t)
-    = findAllNames env t
-findAllNames env (IAlternative fc u alts)
-    = allNamesIn env alts
--- The names of both readings, read off the terms typeReading and
--- valueReading build, each written part searched once: each reading's type
--- former or constructor, and the parts, which both readings hold; the
--- dependent pair's second part under the type reading's binder of its
--- name, which gives every name it gives unbound but that one, which the
--- value reading's reference gives; holes hold no name.
-findAllNames env (ITypeOrValue fc (PairOf l r))
-    = freeName env pairname ++ freeName env mkpairname
-      ++ findAllNames env l ++ findAllNames env r
-findAllNames env (ITypeOrValue fc UnitOf)
-    = freeName env (knownUN KUnit) ++ freeName env (knownUN KMkUnit)
-findAllNames env (ITypeOrValue fc (DPairOf opFC nameFC n r))
-    = freeName env dpairname ++ findAllNames (n :: env) r
-      ++ freeName env mkdpairname ++ freeName env n
-findAllNames env (IUpdate fc updates tm)
-    = findAllNames env tm
-    ++ allNamesUpdated env updates
-    ++ concatMap (map (UN . Basic) . getFieldUpdatePath) updates
--- We've skipped case, let and local - rather than guess where the
--- name should be bound, leave it to the programmer
-findAllNames env tm = []
 
 -- Find the names in a type that affect the 'using' declarations (i.e.
 -- the ones that mean the declaration will be added).

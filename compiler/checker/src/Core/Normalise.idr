@@ -77,15 +77,14 @@ export
 gnf : {0 vars : Scope} -> Env Term vars -> Term vars -> Glued vars
 gnf = GlueTerm
 
-||| A binder's unweakened term in a defining tail scope `tail` (`pref ++ tail = vars`),
-||| evaluated directly in `env` via `Outer.Tail` without copying its AST;
-||| `weakenNs` runs only if `getTerm` is forced.
+||| The type of a local, kept in the scope its binder is in and evaluated
+||| there via `Outer.Tail` without copying its AST; `weakenNs` runs only if
+||| `getTerm` is forced.
 export
-gnfTail : {0 pref, tail, vars : Scope} ->
-          (0 same : pref ++ tail = vars) ->
-          (shift : SizeOf pref) ->
-          Env Term vars -> Term tail -> Glued vars
-gnfTail = GlueTail
+gnfLocal : {idx : Nat} -> (0 p : IsVar n idx vars) -> Env Term vars -> Glued vars
+gnfLocal p env
+    = let MkBinderTail same shift b _ = getBinderTail p env in
+      GlueTail same shift env (binderType b)
 
 ||| A glued closed term in an outer scope: `getNF` evaluates the closed term
 ||| directly (`nfClosed`) and `embed` copies the AST only if `getTerm` is forced.

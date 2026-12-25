@@ -160,12 +160,12 @@ parseSimpleCon ret indents env rec le st =
   andThen lt (withFC env st (parseDataConName env)) $ \lt, st, cname =>
   andThen lt (parseMany rec.acc (transitive (stepLte lt) le) st
                (\leStep, s => withFC env s (parseArgExpr plhs indents env rec (transitive leStep (transitive (stepLte lt) le))))) $ \lt, st, params =>
-  case traverse conArg (concat (map distribData params)) of
+  case mkDataConType ret params of
     Nothing => fatalMsg "Named arguments not allowed in ADT constructors" env st
-    Just args =>
+    Just conType =>
       andCheck (checkAtEnd indents env st) $ \st => do
       fc <- spanFCIO env start (dsPos st)
-      pure (DOk lt st (MkFCVal fc (MkPTy (singleton ("", cname)) cdoc (mkDataConType ret args))))
+      pure (DOk lt st (MkFCVal fc (MkPTy (singleton ("", cname)) cdoc conType)))
 
 
 parseDataDeclBody : IndentInfo -> PRead -> {0 bound, rem : Nat} -> Rec bound -> (0 le : LTE rem bound) ->
@@ -714,12 +714,10 @@ parseTopDecl indents env rec le st = do
       visStart <- isVisOptStart env sPos
       if visStart then parsePrefixedDecl indents env rec le st
         -- 4. Any other keyword is invalid at declaration start
-        else if isKeywordTag t then
-          case keywordAt (t - tokKwBase) of
-            Just kw => do
-              loc <- tapeBoundsIO env.tape sPos
-              fatalLocMsg loc "Keyword '\{keywordText kw}' is not a valid start to a declaration" env st
-            Nothing => fatalMsg "Couldn't parse declaration" env st
+        else if isKeywordTag t then do
+          kw <- tapeSliceIO env.tape sPos
+          loc <- tapeBoundsIO env.tape sPos
+          fatalLocMsg loc "Keyword '\{kw}' is not a valid start to a declaration" env st
         -- 5. Unprefixed claim (`foo : T`), unnamed/named impl (`Show Foo where`), or definition (`foo x = y`)
         else parseUnprefixedDecl t
   where

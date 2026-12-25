@@ -78,7 +78,7 @@ data Expected
   | ExpNotEndOfBlock
   | ExpInvalidIndent
   | ExpUnexpectedEOF
-  | ExpCantUseReserved Reserved
+  | ExpCantUseReserved String
   | ExpCantUseReservedName Ident
   | ExpNeedCap Ident
   | ExpMustContinue (Maybe String)
@@ -116,7 +116,7 @@ renderExpected ExpCGDir                   = "Expected CG directive"
 renderExpected ExpNotEndOfBlock           = "Not the end of a block entry"
 renderExpected ExpInvalidIndent           = "Invalid indentation"
 renderExpected ExpUnexpectedEOF           = "Unexpected end of expression"
-renderExpected (ExpCantUseReserved r)     = "Can't use reserved symbol " ++ reservedText r
+renderExpected (ExpCantUseReserved s)     = "Can't use reserved symbol " ++ s
 renderExpected (ExpCantUseReservedName i) = "Can't use reserved name " ++ i.text
 renderExpected (ExpNeedCap i)             = "Expected a capitalised identifier, got: " ++ i.text
 renderExpected (ExpMustContinue Nothing)  = "Unexpected end of expression"
@@ -153,7 +153,7 @@ PCheck rem = DirectCheck rem IdrisLog PError
 ------------------------------------------------------------------------------
 
 ||| Read-only parse environment wrapping `Typecomb.Core.Cursor.TokenTape`
-||| alongside the interned identifier and numeric overflow pools.
+||| alongside the interned identifier pools.
 public export
 record PRead where
   constructor MkPRead
@@ -164,10 +164,6 @@ record PRead where
   identPool   : Vector identCount Ident
   dotSepCount : Nat
   dotSepPool  : Vector dotSepCount (Namespace, Ident)
-  biCount     : Nat
-  bigIntPool  : Vector biCount Integer
-  dbCount     : Nat
-  doublePool  : Vector dbCount Double
 
 public export %inline
 lcBounds : Bits64 -> Bits64 -> Bounds
@@ -185,17 +181,14 @@ tapeDotSep env idx = case choose (cast idx < env.dotSepCount) of
   Left lt => index1 env.dotSepPool (natToFinLt (cast idx) @{lt})
   Right _ => (emptyNS, known KType)
 
-public export %inline
-tapeBigInt : PRead -> Bits32 -> Integer
-tapeBigInt env idx = case choose (cast idx < env.biCount) of
-  Left lt => index1 env.bigIntPool (natToFinLt (cast idx) @{lt})
-  Right _ => 0
-
-public export %inline
-tapeDouble : PRead -> Bits32 -> Double
-tapeDouble env idx = case choose (cast idx < env.dbCount) of
-  Left lt => index1 env.doublePool (natToFinLt (cast idx) @{lt})
-  Right _ => 0.0
+||| The integer a `TOK_INT` writes. A radix other than ten has a prefix of two bytes.
+export
+tapeIntIO : TokenTape -> Int -> IO Integer
+tapeIntIO tape pos = do
+  radix <- tapeAuxIO tape pos
+  off   <- tapeOffIO tape pos
+  len   <- tapeLenIO tape pos
+  parseRadixIntIO tape.src (if radix == 10 then off else off + 2) (off + len) (cast radix)
 
 export %inline
 tapeBoundsAtIO : TokenTape -> Int -> IO Bounds
@@ -732,20 +725,16 @@ internDotSepIO src off len tbl0 dirty0 = go [<] off off (cast (if len > 0 then l
 -- `tape.aux` (zero `IORef`, zero closure per token, zero extra buffer copy).
 -- The session's table grows in place, so a refusal gives back what was
 -- interned before it: those ids are taken.
-internTapeIO : OriginDesc -> RawIdrisTape -> Idents -> IO (InternAcc, Either Error PRead)
-internTapeIO origin raw tbl0 = do
+internTapeIO : OriginDesc -> TokenTape -> Idents -> IO (InternAcc, Either Error PRead)
+internTapeIO origin tape tbl0 = do
   (acc, refusal) <- go (cast tape.count) (MkInternAcc 0 tbl0 False False 0 [<] 0 [<])
   let idList = acc.idList <>> []
       dsList = acc.dsList <>> []
-      env = MkPRead raw.tape origin (mkIdrisLayoutCfg raw.tape)
+      env = MkPRead tape origin (mkIdrisLayoutCfg tape)
                     (length idList) (fromList idList)
                     (length dsList) (fromList dsList)
-                    raw.biCount raw.bigIntPool raw.dbCount raw.doublePool
   pure (acc, maybe (Right env) Left refusal)
   where
-    tape : TokenTape
-    tape = raw.tape
-
     go : Nat -> InternAcc -> IO (InternAcc, Maybe Error)
     go Z acc = pure (acc, Nothing)
     go (S k) acc@(MkInternAcc i tbl dirty hf idCnt idLs dsCnt dsLs) = do
@@ -1086,7 +1075,7 @@ spellTapeIO env spans0 = go (cast env.tape.count) (MkSpellAcc 0 empty [<] [<] sp
 ------------------------------------------------------------------------------
 
 runRawTapeWith : {auto c : Ref Ctxt Defs} -> {0 e : Bool} ->
-                 (origin : OriginDesc) -> RawIdrisTape ->
+                 (origin : OriginDesc) -> TokenTape ->
                  (ty -> List FailSpan) ->
                  ({0 rem : Nat} -> PRead -> (0 acc : Accessible LT rem) -> PState rem -> IO (PRes e rem ty)) ->
                  Core (Either Error (List Warning, List PragmaUse, SourceSpelling, ty))

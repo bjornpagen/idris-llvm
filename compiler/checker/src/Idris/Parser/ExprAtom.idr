@@ -886,7 +886,7 @@ parseDoAct indents env rec lt st = do
         if t == TOK_IDENT || t == TOK_SYM_UNDERSCORE then do
             t1 <- tapeTagIO env.tape (pos + 1)
             pure (t1 == TOK_SYM_LEFT_ARROW || t1 == TOK_SYM_COLON)
-          else if t == TOK_SMALL_INT || t == TOK_BIG_INT then do
+          else if t == TOK_INT then do
             t2 <- tapeTagIO env.tape (pos + 2)
             pure (t2 == TOK_SYM_LEFT_ARROW || t2 == TOK_SYM_COLON)
           else pure False

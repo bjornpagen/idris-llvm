@@ -331,9 +331,8 @@ quoteClosedArg (_, cl) = do
   defs <- get Ctxt
   quote (clearDefs defs) Env.empty cl >>= toFullNames
 
-quoteStaticArgs : {auto c : Ref Ctxt Defs} -> List (FC, Closure []) -> Scope -> Core (Maybe (List LocalVal))
-quoteStaticArgs args cargs =
-  Just . map VStatic <$> traverse quoteClosedArg (drop (minus (length args) (length cargs)) args)
+quoteStaticArgs : {auto c : Ref Ctxt Defs} -> List (FC, Closure []) -> Core (Maybe (List LocalVal))
+quoteStaticArgs args = Just . map VStatic <$> traverse quoteClosedArg args
 
 ||| Whether an alternative is neither matched nor missed: a type that does not
 ||| compute, or an arrow against a function type it does not decide.
@@ -351,12 +350,12 @@ public export
 matchStaticAlt : {auto c : Ref Ctxt Defs} -> {0 t : Scoped} ->
                  FC -> NF [] -> CaseAlt' t vars -> Core (Maybe (List LocalVal))
 matchStaticAlt _ _ (DefaultCase _) = pure (Just [])
-matchStaticAlt _ (NDCon _ dname dtag _ dargs) (ConCase cname ctag cargs _) = do
+matchStaticAlt _ (NDCon _ dname dtag _ dargs) (ConCase cname ctag _ _) = do
   if !(toFullNames dname) == !(toFullNames cname) || dtag == ctag
-    then quoteStaticArgs dargs cargs else pure Nothing
-matchStaticAlt _ (NTCon _ tname _ targs) (ConCase cname _ cargs _) = do
+    then quoteStaticArgs dargs else pure Nothing
+matchStaticAlt _ (NTCon _ tname _ targs) (ConCase cname _ _ _) = do
   if !(toFullNames tname) == !(toFullNames cname)
-    then quoteStaticArgs targs cargs else pure Nothing
+    then quoteStaticArgs targs else pure Nothing
 matchStaticAlt _ (NType _ _) (ConCase cname _ cargs _) =
   (\f => if f == knownUN KType then Just (replicate (length cargs) VErased) else Nothing) <$> toFullNames cname
 matchStaticAlt _ (NPrimVal _ (PrT pt)) (ConCase cname _ cargs _) =

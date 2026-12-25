@@ -25,7 +25,6 @@ import Front.Lower.Env
 import Front.Lower.RelParam
 import Front.Lower.State
 import Front.Prims.Types
-import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import UOp.Arena
 import UOp.Types
@@ -164,7 +163,7 @@ isNonRecTypeAlias fullN = do
   Just gdef <- lookupCtxtExact fullN defs.gamma | Nothing => pure False
   PMDef {} <- pure gdef.definition | _ => pure False
   True <- returnsType gdef.type | False => pure False
-  not . elem fullN <$> traverse toFullNames (keys (refersTo gdef))
+  not . elem fullN <$> traverse toFullNames (map fst (refersTo gdef))
 
 containsErased : Term vs -> Bool
 containsErased (Erased _ Placeholder) = True

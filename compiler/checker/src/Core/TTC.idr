@@ -24,7 +24,6 @@ import Data.List1
 import Data.Nat
 import Data.SortedMap
 import Libraries.Data.List.SizeOf
-import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import Libraries.Data.SparseMatrix
 import Libraries.Data.WithDefault
@@ -1582,7 +1581,7 @@ writeGlobal gam gdef
          case refersToM gdef of
               Nothing => tag 0
               Just refs => do tag 1
-                              let rs = sortBy (\x, y => contentOrder (fst x) (fst y)) (NameMap.toList refs)
+                              let rs = sortBy (\x, y => contentOrder (fst x) (fst y)) refs
                               putNatural (length rs)
                               traverse_ (\(n, v) => do writeFull gam n; toBuf v) rs
          writeDef
@@ -1615,7 +1614,7 @@ readGlobal r
          update Tally @{r.inContext.workDone} { typeDecodes $= S }
          refs <- case !getTag of
                       0 => pure Nothing
-                      1 => Just <$> refsOf !getNatural empty
+                      1 => Just <$> readCounted [| MkPair (refName r) (fromBuf {a = Bool}) |]
                       _ => corrupt "refersTo"
          def <- readDefinition r a
          if isUserName name
@@ -1636,16 +1635,6 @@ readGlobal r
             else pure (MkGlobalDef loc name ty NatSet.empty NatSet.empty
                                    mul Scope.empty (specified Public) unchecked False [] refs
                                    False False True def [] OwnDefinition)
-  where
-    -- Each name and whether it is referred to, inserted in the order the
-    -- writer wrote them: a later one replaces an earlier one that resolves
-    -- to the same entry.
-    refsOf : Nat -> NameMap Bool -> Core (NameMap Bool)
-    refsOf Z m = pure m
-    refsOf (S k) m
-        = do n <- refName r
-             v <- fromBuf
-             refsOf k (insert n v m)
 
 -- A definition is read from its bytes in its file, with the file's tables,
 -- and stored as `readGlobal` reads it. Reading resolves names and looks up

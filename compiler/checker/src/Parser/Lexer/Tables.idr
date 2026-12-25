@@ -106,7 +106,7 @@ leadClass b =
     44  => ClComma    -- ','
     59  => ClSemi     -- ';'
     95  => ClUnder    -- '_'
-    _   => if isOpByte b then ClOp else ClOther
+    _   => if isOpChar (cast b) then ClOp else ClOther
 
 public export %inline
 hexVal : Bits8 -> Bits8
@@ -134,7 +134,7 @@ isAsciiOct b = b >= 48 && b <= 55
 
 public export %inline
 isAsciiOp : Bits8 -> Bool
-isAsciiOp b = isOpByte b
+isAsciiOp b = isOpChar (cast b)
 
 public export %inline
 isAsciiUpper : Bits8 -> Bool

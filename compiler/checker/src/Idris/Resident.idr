@@ -832,14 +832,6 @@ snapshotCheck svc vid mWid = withViewProjCore svc vid $ \ref, st, vw, proj => do
           maybe (check ()) (\w => pure (Left (ErrInvalidWaiter w "installed inputs changed"))) mWid
         _ => check ()
   where
-    depList : DepGraphFact -> List ModuleIdent
-    depList (GraphComplete ds)     = ds
-    depList (GraphIncomplete ds _) = ds
-
-    toResDepFact : DepGraphFact -> ResidentDepFact
-    toResDepFact (GraphComplete ds)     = ResGraphComplete (map show ds)
-    toResDepFact (GraphIncomplete ds e) = ResGraphIncomplete (map show ds) e
-
     mkDiag : String -> DiagSeverity -> FC -> String -> Diagnostic
     mkDiag wd sev fc txt = let rng = fcToRange wd fc in MkDiagnostic sev rng.file rng txt
 
@@ -865,10 +857,10 @@ snapshotCheck svc vid mWid = withViewProjCore svc vid $ \ref, st, vw, proj => do
         ((cov, deps, diagSet), stats, mInst) <- case res of
           Right checked => do
             warnDiags <- traverse (\w => mkDiag proj.workDir DiagWarning (warningLoc w) . show <$> displayWarning w) checked.warnings
-            let strDeps = SortedMap.fromList (map (\(m, df) => (show m, toResDepFact df)) (SortedMap.toList checked.depFacts))
+            let strDeps = SortedMap.fromList (map (\(m, ds) => (show m, ResGraphComplete (map show ds))) (SortedMap.toList checked.directDeps))
                 locals = SortedSet.fromList (map fst (SortedMap.toList checked.buildKeys))
                 instNames = SortedSet.toList (SortedSet.fromList (mapMaybe (\d => if SortedSet.contains d locals then Nothing else Just (show d))
-                              (concatMap (depList . snd) (SortedMap.toList checked.depFacts))))
+                              (concatMap snd (SortedMap.toList checked.directDeps))))
             instDigs <- collectInstalled instNames
             pure ((CovComplete, strDeps, SortedSet.fromList warnDiags), checked.stats, Just instDigs)
           Left errDiag => do

@@ -52,18 +52,14 @@ cmpEqZero loc cmp32 b0 =
   let (z32, b1) = emitConst (CBits W32 Signed 0) b0 in emitPrimAlu loc AluEq TBool [cmp32, z32] b1
 
 -- Align source arguments with the actual declaration before binding a
--- pattern. A shorter alternative may omit only leading erased positions.
-constructorFields : {auto c : Ref Ctxt Defs} -> Name -> Int -> Nat -> Nat ->
+-- pattern. An alternative binds every argument its constructor declares.
+constructorFields : {auto c : Ref Ctxt Defs} -> Name -> Int -> Nat ->
                     List a -> Core (Maybe (List (Bool, a)))
-constructorFields name tag ar binders args = do
+constructorFields name tag ar args = do
   defs <- get Ctxt
   Just def <- lookupCtxtExact name defs.gamma | _ => pure Nothing
   DCon actual size _ <- pure def.definition | _ => pure Nothing
-  True <- pure (tag == actual && ar == size && ar == length args && binders <= ar)
-    | False => pure Nothing
-  Just fields <- pure (align def.type args) | _ => pure Nothing
-  let (skipped, taken) = splitAt (minus ar binders) fields
-  pure (if all Builtin.fst skipped then Just taken else Nothing)
+  pure (if tag == actual && ar == size && ar == length args then align def.type args else Nothing)
   where
     align : Term vs -> List a -> Maybe (List (Bool, a))
     align _ [] = Just []
@@ -202,10 +198,7 @@ mutual
                     Maybe (CaseTree' t vars) -> LowerTarget -> FnBuilder ->
                     LowerM (RegionId, FnBuilder)
   buildDefaultArm cb fc leaf lenv mDef tgt b0 =
-    let b1 = enterArm b0 in
-    case mDef of
-      Just defTree => bindL (lowerTree cb fc leaf lenv defTree tgt b1) (\end => finishSubRegionM end)
-      Nothing      => bindL (emitUnmatchedCrash fc b1) (\end => finishSubRegionM end)
+    bindL (lowerTree cb fc leaf lenv (fromMaybe Unmatched mDef) tgt (enterArm b0)) (\end => finishSubRegionM end)
 
   emitZeroSuccSwitch : FC -> UOpId -> Bool -> Bool ->
                        (Bool -> FnBuilder -> Core (Either FrontErr RegionEnd)) ->
@@ -302,7 +295,6 @@ mutual
         bindL (lowerConstant fc c b0) $ \(cUid, b1) =>
           let loc = fcToLoc fc
               compareWith = case scrutTy of
-                TF64 => emitPrimAlu loc AluFEq TBool [scrutUid, cUid] b1
                 TStr => emitBuiltin loc SymStrCmp [scrutUid, cUid] b1 >>= uncurry (cmpEqZero loc)
                 TBig => emitBuiltin loc SymBigCmp [scrutUid, cUid] b1 >>= uncurry (cmpEqZero loc)
                 _    => emitPrimAlu loc AluEq TBool [scrutUid, cUid] b1
@@ -331,11 +323,10 @@ mutual
             bindSingle vals = bindL (bindCaseVars fc fullC cargs vals lenv) $ \env' => lowerTree cb fc leaf env' sc tgt b0
             projFields : Nat -> Nat -> Maybe Nat -> List (Nat, Nat) -> List ClosedTerm -> List LocalVal
             projFields dAr valIdx mTokIdx pBinds tArgs =
-              let fullVals = map (\pos =>
-                    if pos == valIdx then VRuntime scrutUid scrutTy
-                    else if mTokIdx == Just pos then VErased
-                    else maybe VErased VStatic (lookup pos pBinds >>= flip getAt tArgs)) [0 .. minus dAr 1]
-              in drop (minus dAr (length cargs)) fullVals
+              map (\pos =>
+                if pos == valIdx then VRuntime scrutUid scrutTy
+                else if mTokIdx == Just pos then VErased
+                else maybe VErased VStatic (lookup pos pBinds >>= flip getAt tArgs)) [0 .. minus dAr 1]
             matchScrutTy : Name -> Nat -> UnitTokenCond -> Bool -> Core (Maybe (List ClosedTerm))
             matchScrutTy tyCon numP cond allowAlways = do
               (headTy, tyArgs) <- unwindApp <$> normaliseHead (substStaticEnv lenv scrutTyTerm)
@@ -347,11 +338,11 @@ mutual
                     if !(toFullNames tn) == tyCon && length tyArgs == numP && !(condHoldsForTyArgs cond tyArgs)
                       then pure (Just tyArgs) else pure Nothing
                   _ => pure Nothing
-        let ioArgs : Nat -> Core (List ClosedTerm)
-            ioArgs n = if length cargs == n then snd . unwindApp <$> normaliseHead (substStaticEnv lenv scrutTyTerm) else pure []
+        let ioArgs : Core (List ClosedTerm)
+            ioArgs = snd . unwindApp <$> normaliseHead (substStaticEnv lenv scrutTyTerm)
         case classifyDataCon fullC of
-          Just DCMkIORes => ioArgs 3 >>= bindSingle . projFields 3 1 (Just 2) [(0, 0)]
-          Just DCMkIO    => ioArgs 2 >>= bindSingle . projFields 2 1 Nothing [(0, 0)]
+          Just DCMkIORes => ioArgs >>= bindSingle . projFields 3 1 (Just 2) [(0, 0)]
+          Just DCMkIO    => ioArgs >>= bindSingle . projFields 2 1 Nothing [(0, 0)]
           _ => case !(lookupReceiptCon fullC) of
             Just rspec => do
               Just tyArgs <- matchScrutTy rspec.tyConName rspec.numParams rspec.tokenCond False | Nothing => dispatchByTy
@@ -398,9 +389,6 @@ mutual
             lowerTree cb fc leaf (prependErased cargs refEnv) (if maybe False (/= key) knownKey then Impossible else sc) tgt ba))
         _ => ok Nothing) []
 
-      shellCtorName : Core (Maybe Name)
-      shellCtorName = shellHeadCtor mShell
-
       -- Single-source constructor arm lowering: ties constructor ID, impossibility,
       -- erased positions, field projections, alternative arity, scrutinee refinement,
       -- and witness inhabitation to the selected `CtorInfo` inside its lexical boundary.
@@ -418,20 +406,18 @@ mutual
                 let ctorTerm = foldl (\a, _ => App fc a (Erased fc Placeholder))
                                  (Ref fc (DataCon (cast ci.ctorId) (length srcErased)) srcName) srcErased
                     refEnv1  = maybe refEnv (\sIdx => setLocalVal sIdx (VRefined scrutUid scrutTy ctorTerm) refEnv) mScrutIdx
-                let arity = length fVals'
-                    skipped = minus arity (length cargs)
                 if !(hasEmptyErasedWitness refEnv1)
                   then ok (CrashAt CrashPremiseFalse (fcToLoc fc), bb')
                   else do
                     refEnv2 <- refineFromEqWitnesses fc refEnv1
-                    bindL (bindCaseVars fc srcName cargs (drop skipped fVals') refEnv2) $ \innerEnv => do
+                    bindL (bindCaseVars fc srcName cargs fVals' refEnv2) $ \innerEnv => do
                       let linked = foldl (\env, (pos, target) =>
-                            if pos < skipped then env
-                            else case target of
-                              Left outer => linkIndex (minus pos skipped) (minus arity (S pos) + outer) env
-                              Right tm   => linkTerm (minus pos skipped) (minus arity (S pos)) tm env)
+                            let after = minus (length fVals') (S pos) in
+                            case target of
+                              Left outer => linkIndex pos (after + outer) env
+                              Right tm   => linkTerm pos after tm env)
                             innerEnv links
-                          eqWits = maybe [] (ctorEqWitnesses skipped) mCTy
+                          eqWits = maybe [] ctorEqWitnesses mCTy
                           withWits = addEqWitnesses eqWits linked
                       finalEnv <- if isNil eqWits then pure withWits else refineFromEqWitnesses fc withWits
                       lowerTree cb fc leaf finalEnv sc tgt bb'
@@ -444,7 +430,7 @@ mutual
         if fullC /= ci.ctorName
           then lowerSoleCtor ci rs
           else do
-            mSh <- shellCtorName
+            mSh <- shellHeadCtor mShell
             let mShId = map (\nm => if nm == ci.ctorName then ci.ctorId else S ci.ctorId) mSh
             lowerCtorArm ci ci.ctorName ci.erasedPos mShId cargs sc b0
       lowerSoleCtor ci (_ :: rs) = lowerSoleCtor ci rs
@@ -515,17 +501,13 @@ mutual
             bindL (buildDefaultArm cb fc leaf lenv def tgt b) $ \(defR, b') =>
               ok (BranchOn scrut arms defR, b')
 
+      -- A `Fin` made where its bound was open stays a natural where the bound is
+      -- known, so the type of the match never selects the member.
       dispatchUnionFin : SumInfo -> Core (Either FrontErr RegionEnd)
-      dispatchUnionFin sinfo = case !(extractFinBound (substStaticEnv lenv scrutTyTerm)) of
-        Just bnd => dispatchUnionMember sinfo (finTyForBound bnd)
-        Nothing =>
-          let finField : CtorInfo -> Maybe Ty
-              finField ci = case ci.fieldTys of
-                [t@(TFin _)]          => Just t
-                [t@(TInt _ Unsigned)] => Just t
-                [TBig]                => Just TBig
-                _                     => Nothing
-          in dispatchUnionMember sinfo (fromMaybe TBig (head' (mapMaybe finField sinfo.ctors)))
+      dispatchUnionFin sinfo =
+        bindL (ensureUnionFinFn fc sinfo) $ \info =>
+        bindL (pure (emitCall (fcToLoc fc) info [scrutUid] b0)) $ \(u, b1) =>
+          lowerRuntimeCase cb fc leaf lenv Nothing u TBig Nothing scrutTyTerm alts tgt b1
 
       unionConTy : KnownDataCon -> Maybe Ty
       unionConTy DCMkUnit = Just TUnit
@@ -542,7 +524,7 @@ mutual
         case scrutTy of
           TUnit => lowerUnitCase
           TBool => do
-            mSh <- shellCtorName
+            mSh <- shellHeadCtor mShell
             let knownKey = boolKey (mSh >>= classifyDataCon)
             bindL (lowerBoolArms knownKey alts b0) $ \(arms, b1) =>
               finishExhaustiveSwitch scrutUid 2 knownKey arms b1
@@ -571,7 +553,7 @@ mutual
                   else case sinfo.ctors of
                     [ci] => lowerSoleCtor ci alts
                     _ => do
-                      mSh <- shellCtorName
+                      mSh <- shellHeadCtor mShell
                       Right mShInfo <- maybe (ok Nothing) (resolveSumCtor fc sinfo) mSh | Left err => failE err
                       let mShId = map (\(ci, _, _) => ci.ctorId) mShInfo
                       Right (tagUid, b1) <- pure (emitTag (fcToLoc fc) scrutUid b0) | Left err => failE err
@@ -636,7 +618,7 @@ mutual
                     LNil <- pure bEnv | _ => runtime
                     TType {} <- normaliseHead domain | _ => runtime
                     ty <- evaluateIn withAll id Env.empty bTm
-                    lowerStaticCase cb fc leaf lenv ty alts tgt bx
+                    inFunction consumer (lowerStaticCase cb fc leaf lenv ty alts tgt bx)
                   bindCapLet : {0 x : Name} -> RigCount -> Term bvars -> Term bvars -> Term (x :: bvars) -> Core (Either FrontErr RegionEnd)
                   bindCapLet rig val ty sc =
                     if selector then bindL (bindLocalArg cb fc bEnv rig val ty bx) $ \(lv, b1) => matchCapTerm seen (LCons lv bEnv) sc b1
@@ -659,7 +641,7 @@ mutual
                             if fullD == fullC
                               then do
                                 True <- pure (t == tag) | False => fallback
-                                Just fArgs <- constructorFields fullC tag ar (length cargs) hArgs | _ => fallback
+                                Just fArgs <- constructorFields fullC tag ar hArgs | _ => fallback
                                 fVals <- traverse (storedField fc bEnv) fArgs
                                 bindL (bindCaseVars fc fullC cargs fVals lenv) $ \env' =>
                                   inFunction consumer (lowerTree cb fc leaf env' sc tgt bx)
@@ -718,14 +700,12 @@ mutual
                                        bodyFc = if gdef.location == EmptyFC then callFc else gdef.location
                                    inFunction current $ walkTree pmBody (\pmLeaf, pmTree => lowerTree cbUnfold bodyFc pmLeaf pmEnv pmTree tgt bx2)
                     _ => fallback
-        case capVals of
-          [] => case getFn capTm of
-            Ref _ Func _ => do
-              Just (path, obj) <- formedConstructor [] capTm | _ => matchCapTerm [] LNil capTm b0
-              matchCapTerm path LNil obj b0
-            _ => matchCapTerm [] LNil capTm b0
-          _ => peelCapLams lenv (weakenClosed lenv capTm) capVals [] $ \extEnv, bodyTm, _ =>
-                 matchCapTerm [] extEnv bodyTm b0
+        -- The term is closed but for its captures, so they are all its scope.
+        -- A slot of that scope is no parameter of the function being lowered.
+        formed <- if isNil capVals then formedConstructor [] capTm else pure Nothing
+        let (path, obj) = fromMaybe ([], capTm) formed
+        inFunction ({ curFnNames := [] } consumer) $ peelCapLams LNil obj capVals [] $ \extEnv, bodyTm, _ =>
+          matchCapTerm path extEnv bodyTm b0
       VErased => lowerErasedCase cb fc leaf lenv (Just idx) "VErased" scrutTyAct alts tgt b0
       VRefined uid ty sh => scrutTyAct >>= \st => lowerRuntimeCase cb fc leaf lenv (Just idx) uid ty (Just sh) st alts tgt b0
       VRuntime uid ty    => scrutTyAct >>= \st => lowerRuntimeCase cb fc leaf lenv (Just idx) uid ty Nothing st alts tgt b0

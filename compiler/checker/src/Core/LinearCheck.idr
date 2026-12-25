@@ -250,7 +250,7 @@ mutual
       = do log "quantity" 15 "lcheck Local"
            let MkBinderTail same shift b _ = getBinderTail prf env
            rigSafe (multiplicity b) rig
-           pure (Local fc x idx prf, gnfTail same shift env (binderType b), used rig)
+           pure (Local fc x idx prf, GlueTail same shift env (binderType b), used rig)
     where
       rigSafe : RigCount -> RigCount -> Core ()
       rigSafe l r = when (l < r)

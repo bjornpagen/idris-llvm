@@ -7,7 +7,6 @@ import Algebra
 import Core.Case.CaseTree
 import Core.Context
 import Core.Core
-import Core.Directory
 import Core.Env
 import Core.FC
 import Core.Name
@@ -718,10 +717,10 @@ rustOrigin def leaf = do
   let NS ns (UN (Basic prim)) = def.fullname | _ => pure False
   let MkFC (PhysicalIdrSrc source) _ _ = def.location | _ => pure False
   True <- pure (nsAsModuleIdent ns == source) | False => pure False
-  Right (MkCheckedFile (OnDisk _) (InPackage pkg) _) <- nsToPath def.location source
-    | _ => pure False
-  dirs <- getDirs
-  pure (pkg.dir == (rustBuildDir dirs.build_dir leaf.contractDigest </> "ttc") &&
+  defs <- get Ctxt
+  files <- get Files @{defs.files}
+  let Just (MkCheckedFile (OnDisk _) (InPackage pkg) _) = foundFile files source | _ => pure False
+  pure (pkg.dir == (rustBuildDir defs.options.dirs.build_dir leaf.contractDigest </> "ttc") &&
         leaf.primitive == pkg.name ++ ".Internal.Native." ++ prim.text)
 
 -- Int and Int64 share a machine representation. Process services declare

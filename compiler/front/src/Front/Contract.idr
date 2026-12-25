@@ -139,25 +139,23 @@ signature loc path = go 0 []
 operation : {auto c : Ref Ctxt Defs} ->
             ModuleIdent -> (Name, FC) -> Core (Maybe Operation)
 operation origin (raw, fc) = do
-  let name = mbApplyNS (Just (miAsNamespace origin)) raw
-  NS ns (UN (Basic id)) <- pure name
-    | _ => unsupported fc (show name) "unsupported operation name"
-  if ns /= miAsNamespace origin then pure Nothing else do
-    gd <- lookupDef name
-    case gd.definition of
-      PMDef {} => do
-        if collapseDefault gd.visibility == Private || isErased gd.multiplicity then pure Nothing else do
-          let path = show name
-          (args, ty) <- signature gd.location path gd.type
-          result <- case unwindApp ty of
-            (Ref _ (TyCon _) n, [l, r]) =>
-              if show n == "Prelude.Types.Either"
-                then [| Fallible (shapeOf gd.location (path ++ ".failure") l)
-                                (shapeOf gd.location (path ++ ".result") r) |]
-                else unsupported gd.location path "unregistered result family"
-            _ => Value <$> shapeOf gd.location (path ++ ".result") ty
-          pure (Just (MkOperation name id.text fc gd args result))
-      _ => pure Nothing
+  let name = NS (miAsNamespace origin) raw
+      path = show name
+  UN (Basic id) <- pure raw
+    | _ => unsupported fc path "unsupported operation name"
+  gd <- lookupDef name
+  if collapseDefault gd.visibility == Private || isErased gd.multiplicity then pure Nothing else do
+    PMDef {} <- pure gd.definition
+      | _ => unsupported gd.location path "an exported operation needs a body"
+    (args, ty) <- signature gd.location path gd.type
+    result <- case unwindApp ty of
+      (Ref _ (TyCon _) n, [l, r]) =>
+        if show n == "Prelude.Types.Either"
+          then [| Fallible (shapeOf gd.location (path ++ ".failure") l)
+                          (shapeOf gd.location (path ++ ".result") r) |]
+          else unsupported gd.location path "unregistered result family"
+      _ => Value <$> shapeOf gd.location (path ++ ".result") ty
+    pure (Just (MkOperation name id.text fc gd args result))
 
 references : Shape -> List Name
 references (Named n) = [n]

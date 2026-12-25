@@ -6,7 +6,6 @@ import public Core.Name.Ident
 
 import Data.List
 import Data.String
-import Libraries.Data.String.Extra
 import Libraries.Text.PrettyPrint.Prettyprinter
 import Libraries.Utils.Path
 
@@ -200,7 +199,7 @@ namespace ModuleIdent
   ||| A.B.C -> "A/B/C"
   export
   toPath : ModuleIdent -> String
-  toPath = Libraries.Data.String.Extra.join "/" . reverse . map (.text) . unsafeUnfoldModuleIdent
+  toPath = joinBy "/" . reverse . map (.text) . unsafeUnfoldModuleIdent
 
   export
   parent : ModuleIdent -> Maybe ModuleIdent
@@ -304,7 +303,7 @@ Ord ModuleIdent where
 
 export
 showSep : String -> List String -> String
-showSep sep = Libraries.Data.String.Extra.join sep
+showSep = joinBy
 
 export
 showNSWithSep : String -> Namespace -> String

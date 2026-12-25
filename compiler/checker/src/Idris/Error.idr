@@ -867,21 +867,22 @@ errorText :
   Error -> Core String
 errorText err = show <$> perror (killErrorLoc err)
 
-||| Check (in a whitespace-insensitive manner) that the msg is
-||| contained in the error's text (`errorText`).
+||| What a `failing` block that met these errors is answered: nothing where it
+||| gives no message, or one error's text (`errorText`) holds it, wherever
+||| either breaks its lines; else that it failed with the wrong error.
 export
-checkError :
+wrongFailure :
   {auto c : Ref Ctxt Defs} ->
   {auto s : Ref Syn SyntaxInfo} ->
   {auto o : Ref ROpts REPLOpts} ->
-  (msg : String) -> Error -> Core Bool
-checkError msg err = do
-  str <- errorText err
-  -- Normalise the two strings, so that the comparison does not depend on
-  -- where the text breaks its lines.
-  let msg = unwords (words msg)
-  let str = unwords (words str)
-  pure (msg `isInfixOf` str)
+  LogTopic -> FC -> Maybe String -> List1 Error -> Core (Maybe Error)
+wrongFailure _ _ Nothing _ = pure Nothing
+wrongFailure topic fc (Just msg) errs = do
+  texts <- traverse errorText (forget errs)
+  logC topic 10 $ pure "Failing block based on \{show msg} failed with \{show texts}"
+  let expected = unwords (words msg)
+  pure $ toMaybe (not (any (\text => expected `isInfixOf` unwords (words text)) texts))
+                 (FailingWrongError fc msg errs)
 
 export
 display : {auto c : Ref Ctxt Defs} ->

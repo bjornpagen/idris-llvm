@@ -42,51 +42,29 @@ processFailing :
 processFailing eopts nest env fc mmsg decls
     = do -- We expect the block to fail, and whatever it does, what it
          -- introduced is discarded once we leave it: its elaboration is a
-         -- trial, always taken back, which gives
-         -- * Nothing     if the block correctly failed
-         -- * Just err    if it either did not fail or failed with an invalid error message
-         tried <- speculate [dl, s] $ catch
-               (do -- What the file left unsolved before the block is not its failure
-                   update UST { delayedHoles := [] }
-                   -- Run the elaborator
-                   -- Judged in a trial of its own, so that no function of
-                   -- this file has a verdict when the block is judged.
-                   Gave before _ <- speculate [] getTotalityErrors
-                     | Threw err => throw err
-                   traverse_ (processDecl eopts nest env) decls
-                   after <- getTotalityErrors
-                   let errs = after \\ before
-                   let (e :: es) = errs
-                     | [] => do -- We better have unsolved holes
-                                -- checkUserHoles True -- do we need this one too?
-
-                                Nothing <- checkDelayedHoles
-                                  | Just err => throw err
-
-                                -- Or we have (unfortunately) succeeded
-                                pure (Just $ FailingDidNotFail fc)
-                   let Just msg = mmsg
-                     | _ => pure Nothing
-                   logC "elab.failing" 10 $
-                     do texts <- traverse errorText errs
-                        pure "Failing block based on \{show msg} failed with \{show texts}"
-                   test <- anyM (checkError msg) errs
-                   pure $ do -- Unless the error is the expected one
-                             guard (not test)
-                             -- We should complain we had the wrong one
-                             pure (FailingWrongError fc msg (e ::: es)))
-               (\err => do let Just msg = mmsg
-                                 | _ => pure Nothing
-                           logC "elab.failing" 10 $
-                             do text <- errorText err
-                                pure "Failing block based on \{show msg} failed with \{text}"
-                           test <- checkError msg err
-                           pure $ do -- Unless the error is the expected one
-                                     guard (not test)
-                                     -- We should complain we had the wrong one
-                                     pure (FailingWrongError fc msg (err ::: [])))
-         -- And fail if the block was successfully accepted
+         -- trial, always taken back, which gives the error the file is to
+         -- report, where the block did not fail or failed with another error
+         -- than the expected one.
+         tried <- speculate [dl, s] $ do
+              e :: es <- catch blockErrors (\err => pure [err])
+                | [] => pure (Just (FailingDidNotFail fc))
+              wrongFailure "elab.failing" fc mmsg (e ::: es)
          whenJust !(given tried) throw
+  where
+    blockErrors : Core (List Error)
+    blockErrors
+        = do -- What the file left unsolved before the block is not its failure
+             update UST { delayedHoles := [] }
+             start <- get Ctxt
+             traverse_ (processDecl eopts nest env) decls
+             after <- getTotalityErrors
+             -- Nor is what the totality check already found wrong in it: the
+             -- file as it was is judged in a trial of its own.
+             before <- given !(speculate [] (put Ctxt start *> getTotalityErrors))
+             case after \\ before of
+                  -- It had better have left holes unsolved
+                  [] => toList <$> checkDelayedHoles
+                  errs => pure errs
 
 -- Implemented in Idris.Desugar, which makes every pragma and sees the
 -- interface and implementation elaborators, above this module

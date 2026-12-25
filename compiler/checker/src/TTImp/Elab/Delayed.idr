@@ -281,7 +281,9 @@ knownFailure fs i now
 -- Try all the delayed elaborators. If there's a failure, we want to
 -- show the ambiguity errors first (since that's the likely cause)
 -- Return all the ones that need trying again, and what was learnt of those
--- that failed recoverably
+-- that failed recoverably. Where it throws, what it solved before stays, so
+-- every caller runs it in a trial: a refused program's local function would
+-- otherwise be reported on beside the error.
 retryDelayed' : {vars : _} ->
                 {auto c : Ref Ctxt Defs} ->
                 {auto u : Ref UST UState} ->
@@ -299,11 +301,13 @@ retryDelayed' keep p fs acc (d@(_, i, hints, elab) :: ds)
          Just Delayed <- lookupDefExact (Resolved i) (gamma defs)
               | _ => retryDelayed' keep p fs acc ds
          before <- solvedCount <$> get UST
-         case knownFailure fs i before of
-              Just f =>
+         let Nothing = knownFailure fs i before
+              | Just f =>
                  do logC "elab.retry" 5 $ do pure $ "Not retrying unchanged delayed hole " ++ show !(getFullName (Resolved i))
                     failed f
-              Nothing => attempt before
+         Right nested <- attempt [dl, e] resolve
+              | Left err => failed (MkFailed before err)
+         retryDelayed' keep True (delete i fs) acc (reverse nested ++ ds)
   where
     saysLittle : Error -> Bool
     saysLittle (GenericMsg {}) = True
@@ -325,26 +329,21 @@ retryDelayed' keep p fs acc (d@(_, i, hints, elab) :: ds)
                            throw (failure f))
                        (\err' => throw (if saysLittle err' then failure f else err'))
 
-    attempt : Int -> Core (Bool, Failures, DelayedElabs)
-    attempt before
-        = recover [dl, e]
-           (do logC "elab.retry" 5 $ do pure $ "Retrying delayed hole " ++ show !(getFullName (Resolved i))
-               -- elab itself might have delays internally, so keep track of them
-               put DLY (the DelayedElabs [])
-               update Ctxt { localHints := hints }
-
-               tm <- runDelayedElab elab
-               nested <- get DLY
-               let ds' = reverse nested ++ ds
-
-               updateDef (Resolved i) (const (Just
-                    (PMDef (MkPMDefInfo NotHole True)
-                           Scope.empty (LiveBody (STerm 0 tm) []))))
-               logTerm "elab.update" 5 ("Resolved delayed hole " ++ show i) tm
-               logTermNF "elab.update" 5 ("Resolved delayed hole NF " ++ show i) Env.empty tm
-               removeHole i
-               retryDelayed' keep True (delete i fs) acc ds')
-           (\err => failed (MkFailed before err))
+    -- Fills the hole and gives the elaborators delayed inside. The trial
+    -- ends here: a later one's failure is not this one's, to handle again.
+    resolve : Core DelayedElabs
+    resolve
+        = do logC "elab.retry" 5 $ do pure $ "Retrying delayed hole " ++ show !(getFullName (Resolved i))
+             put DLY (the DelayedElabs [])
+             update Ctxt { localHints := hints }
+             tm <- runDelayedElab elab
+             updateDef (Resolved i) (const (Just
+                  (PMDef (MkPMDefInfo NotHole True)
+                         Scope.empty (LiveBody (STerm 0 tm) []))))
+             logTerm "elab.update" 5 ("Resolved delayed hole " ++ show i) tm
+             logTermNF "elab.update" 5 ("Resolved delayed hole NF " ++ show i) Env.empty tm
+             removeHole i
+             get DLY
 
 export
 retryDelayed : {vars : _} ->
@@ -359,10 +358,10 @@ retryDelayed mode ds = go IntMap.empty ds
     go : Failures -> DelayedElabs -> Core ()
     go fs ds
         = do solveConstraints mode Normal -- maybe we can resolve some interfaces now
-             (p, fs, ds) <- retryDelayed' recoverable False fs [] ds -- try everything again
+             (p, fs, ds) <- recover [dl, e] (retryDelayed' recoverable False fs [] ds) throw -- try everything again
              if p
                 then go fs ds -- progress, go around again
-                else ignore $ retryDelayed' (const (pure False)) False fs [] ds -- fail on all errors
+                else ignore $ recover [dl, e] (retryDelayed' (const (pure False)) False fs [] ds) throw -- fail on all errors
 
 -- Run an elaborator, then the delayed elaborators arising from it that
 -- have the given priority. The others stay delayed, for whatever retries
@@ -387,7 +386,7 @@ runDelays pri elab
          (now, later) <- partition hasPri <$> get DLY
          put DLY (the DelayedElabs [])
          log "elab.delay" 2 $ "Rerunning delayed in elaborator"
-         (_, _, waiting) <- retryDelayed' keep False IntMap.empty [] (reverse now)
+         (_, _, waiting) <- recover [dl, e] (retryDelayed' keep False IntMap.empty [] (reverse now)) throw
          put DLY (reverse waiting ++ later ++ olddelayed)
          pure tm
   where

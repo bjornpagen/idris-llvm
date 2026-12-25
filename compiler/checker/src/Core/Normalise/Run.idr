@@ -14,7 +14,6 @@ import Core.Value
 
 import Array
 
-import Data.List.Quantifiers
 import Data.Nat
 import Data.So
 import Data.Vect
@@ -252,30 +251,29 @@ readArgument ev env idx p x nf loc =
      else withArgument idx p (MkReadClosure (appliedOf x) (askedEvaluation ev (slotAsked x)) env nf) loc
 
 ||| A definition's arguments taken from a stack, as many as its tree's
-||| scope binds, the first applied first: each with the location of its
-||| application, and the rest of the stack; or how many short of them the
-||| stack is (`S more`).
+||| scope binds, the first applied first, and the rest of the stack; or how
+||| many short of them the stack is (`S more`).
 public export
 data ArgsTaken : (free, args : Scope) -> Type where
-  AllGiven : All (\_ => FC) args -> LocalEnv free args -> (rest : Stack free) -> ArgsTaken free args
+  AllGiven : LocalEnv free args -> (rest : Stack free) -> ArgsTaken free args
   ShortBy : (more : Nat) -> ArgsTaken free args
 
-||| Take the closures and their locations together in application order.
-||| Both carry the same scope, so `respine` can pair them up again.
+||| Take the closures in application order. Their locations stay in the
+||| stack, where `respine` finds them.
 public export
 argsFromStack : (args : List Name) -> Stack free -> ArgsTaken free args
-argsFromStack [] stk = AllGiven [] EmptyL stk
+argsFromStack [] stk = AllGiven EmptyL stk
 argsFromStack (_ :: ns) [] = ShortBy (length ns)
-argsFromStack (_ :: ns) ((fc, cl) :: stk) = case argsFromStack ns stk of
+argsFromStack (_ :: ns) ((_, cl) :: stk) = case argsFromStack ns stk of
   ShortBy more => ShortBy more
-  AllGiven fcs locs rest => AllGiven (fc :: fcs) (ConsL cl locs) rest
+  AllGiven locs rest => AllGiven (ConsL cl locs) rest
 
-||| A definition's arguments as its walk left them, put back where they
-||| were applied, over the rest of the stack.
+||| The stack a definition's walk started from, its arguments as the walk
+||| left them.
 public export
-respine : All (\_ => FC) args -> LocalEnv free args -> Stack free -> Stack free
-respine [] EmptyL rest = rest
-respine (fc :: fcs) (ConsL cl cls) rest = (fc, cl) :: respine fcs cls rest
+respine : Stack free -> LocalEnv free args -> Stack free
+respine ((fc, _) :: stk) (ConsL cl cls) = (fc, cl) :: respine stk cls
+respine rest _ = rest
 
 ||| A stack's first arguments, as many as are taken, each with its
 ||| location, and the rest; or how many short of them the stack is
@@ -328,18 +326,19 @@ outerWalked inner (StuckWith b locs) = StuckWith b (dropInner inner locs)
     dropInner (_ :: ns) (ConsL _ locs) = dropInner ns locs
     dropInner (_ :: _) EmptyL impossible
 
-||| Drop the two delay-case bindings (`ty`, `arg`) without allocating a list.
-public export
-outerWalked2 : Walked t free (a :: b :: more) -> Walked t free more
-outerWalked2 (AtLeaf locs leaf) = AtLeaf locs leaf
-outerWalked2 (StuckWith bl (ConsL _ (ConsL _ locs))) = StuckWith bl locs
-
-||| A metavariable's arguments put under a stack, as the stack its
-||| solution is applied to: under no stack, the arguments alone.
-public export
-metaStack : List (Closure free) -> Stack free -> Stack free
-metaStack [] stk = stk
-metaStack (c :: cs) stk = (EmptyFC, c) :: metaStack cs stk
+||| The alternatives a walk tries on a function's result at an argument
+||| nothing is known of: where the result may be of the argument, only those
+||| before the first that binds a name, which would name a part of it.
+export
+triedOnResult : ScopeClosure free -> List (CaseAlt' t args) -> List (CaseAlt' t args)
+triedOnResult (Applied _ _ _ sc _) alts = triedOnResult sc alts
+triedOnResult (Sharing _ sc) alts = triedOnResult sc alts
+triedOnResult (Evaluating _ _ _ _ sc _) alts = if isJust (shrink sc (Drop Refl)) then alts else takeWhile bindsNothing alts
+  where
+    bindsNothing : CaseAlt' t args -> Bool
+    bindsNothing (ConCase _ _ names _) = null names
+    bindsNothing (DelayCase {}) = False
+    bindsNothing _ = True
 
 ||| Close a metavariable's arguments over the locals. A temporary index up
 ||| to the deepest local argument lets all arguments share one traversal.
@@ -347,15 +346,9 @@ metaStack (c :: cs) stk = (EmptyFC, c) :: metaStack cs stk
 public export
 metaArgs : {0 free, vars, ext : Scope} -> (o : Outer free ext) -> Evaluation ->
            LocalEnv free vars -> Env Term free -> List (Term (Scope.addInner ext vars)) -> List (Closure free)
-metaArgs o opts EmptyL env args = closeAll EmptyL args
-  where
-    closeAll : LocalEnv free Scope.empty -> List (Term (Scope.addInner ext Scope.empty)) -> List (Closure free)
-    closeAll _ [] = []
-    closeAll ls (t :: ts) = MkClosure o opts ls env t :: closeAll ls ts
-metaArgs o opts locs env [] = []
-metaArgs o opts locs env args = case reach Z args of
-  Z => closePlain args
-  depth => let near = nearest depth locs in closeArgs (length near) (fromList near) args
+metaArgs o opts locs env args = case nearest (reach Z args) locs of
+  [] => closePlain args
+  near => closeArgs (length near) (fromList near) args
   where
     closePlain : List (Term (Scope.addInner ext vars)) -> List (Closure free)
     closePlain [] = []
@@ -580,14 +573,14 @@ presentNatural makers t = t
 
 ||| A term as a reader asking what it holds, or comparing two, reads it: a
 ||| closed natural held as its count, a maker of `makers` applied to the
-||| count (`natTerm`), holds no variable and no value but the smaller
-||| naturals its count says, so the reader answers from the count at once;
+||| count (`natTerm`), zero where a term applies it to less, holds no variable
+||| and no value but the smaller naturals its count says, so it answers at once;
 ||| presented a successor at a time (`presentNatural`), as only a reader
 ||| matching on constructors needs it, it would cost its count. Any other
 ||| term holds no count.
 public export
 literalCount : List NaturalMaker -> Term vars -> Maybe Integer
-literalCount makers (App _ (Ref _ Func n) (PrimVal _ (BI i))) = const i <$> makerNamed makers n
+literalCount makers (App _ (Ref _ Func n) (PrimVal _ (BI i))) = const (max 0 i) <$> makerNamed makers n
 literalCount makers t = Nothing
 
 ||| The count of a closed natural a term writes with a maker's constructors
@@ -786,6 +779,13 @@ public export
 askedOf : Stays free -> Stack free -> Asked
 askedOf (NameStays _ n) stk = maybe (AName n) (ALiteral n) (literalConstant stk)
 askedOf (UnknownStays _ _ i _ _) _ = AnUnknown i
+
+||| The stack a reference's definition runs on once its run is decided: an
+||| unknown's solution takes its scope first, which one that stays holds.
+public export
+runsOn : Stays free -> Stack free -> Stack free
+runsOn (NameStays _ _) stk = stk
+runsOn (UnknownStays _ _ _ margs _) stk = foldr (\c, rest => (EmptyFC, c) :: rest) stk margs
 
 ||| The name a question asks about.
 public export

@@ -681,7 +681,7 @@ addFields : {auto c : Ref Ctxt Defs} ->
 addFields setSrc xs desc = do
   p <- newRef ParsedMods []
   m <- newRef MainMod Nothing
-  added <- go {p} {m} xs desc
+  added <- foldlC (flip (addField {p} {m})) desc xs
   when setSrc $ setSourceDir (sourcedir added)
   ms <- get ParsedMods
   mmod <- get MainMod
@@ -692,11 +692,6 @@ addFields setSrc xs desc = do
   where
     toSource : (FC, ModuleIdent) -> Core (ModuleIdent, String)
     toSource (loc, ns) = pure (ns, !(nsToSource loc ns))
-    go : {auto p : Ref ParsedMods (List (FC, ModuleIdent))} ->
-         {auto m : Ref MainMod (Maybe (FC, ModuleIdent))} ->
-         List DescField -> PkgDesc -> Core PkgDesc
-    go [] dsc = pure dsc
-    go (x :: xs) dsc = go xs !(addField x dsc)
 
 -- A dependency contributes only metadata. Reject any hook requested by
 -- the root package before compiling or installing its modules.

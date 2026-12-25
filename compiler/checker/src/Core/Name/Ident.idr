@@ -124,7 +124,7 @@ Pretty Void Ident where
 ||| The known identifier: its ordinal is its id in every session's table.
 export
 known : Known -> Ident
-known k = MkIdent (ordinal k) (spelling k) (knownClass k)
+known k = let MkKnownIdent i s c = knownIdent k in MkIdent i s c
 
 ||| Which known identifier this is, if it is one.
 export
@@ -350,8 +350,8 @@ flushPending tbl (i :: is) = do
   tbl' <- insertInTable tbl0 h len i
   flushPending tbl' is
 
--- 2048 slots hold all `knownCount` (677) identifiers at 33% load without
--- rehashing; threshold 1280 enforces load factor <= 0.625 (<= 0.65).
+-- 2048 slots hold every known identifier and primitive at a third's load
+-- without rehashing; threshold 1280 enforces load factor <= 0.625 (<= 0.65).
 initSessionCap : Int
 initSessionCap = 2048
 

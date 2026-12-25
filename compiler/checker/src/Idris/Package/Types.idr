@@ -131,10 +131,6 @@ record Depends where
   pkgbounds : PkgVersionBounds
 
 export
-Show Depends where
-  show p = p.pkgname ++ " " ++ show p.pkgbounds
-
-export
 Pretty Void Depends where
   pretty dep = pretty dep.pkgname <+> pretty dep.pkgbounds
 
@@ -199,7 +195,7 @@ Pretty Void PkgDesc where
     comment str = hardline <+> "--" <++> pretty str
 
     -- A property as the description writes it, the spelling the lexer
-    -- reads back (`propertyOf`).
+    -- reads back (`propertyOfBuf`).
     named : Property -> Doc Void
     named p = pretty (propertySpelling p)
 

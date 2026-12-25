@@ -106,14 +106,6 @@ getBinderTail p env = go [<] p env
     go {vs = v :: tail} sz (Later lp) (_ :: env)
         = go (sz :< v) lp env
 
-export
-getBinder : Weaken tm =>
-            {0 vars : Scope} -> {idx : Nat} ->
-            (0 p : IsVar x idx vars) -> Env tm vars -> Binder (tm vars)
-getBinder el env
-    = let MkBinderTail same shift b _ = getBinderTail el env in
-      rewrite sym same in map (weakenNs shift) b
-
 ||| The value of the `let` that binds the local at `p`, weakened to the
 ||| reader's scope when it is read; nothing where another binder binds it.
 export
@@ -126,8 +118,6 @@ letValueAt el env
              Just (delay (rewrite sym same in weakenNs shift val))
            _ => Nothing
 
--- For getBinderLoc, we are not reusing getBinder because there is no need to
--- needlessly weaken stuff;
 export
 getBinderLoc : {0 vars : Scope} -> {idx : Nat} -> (0 p : IsVar x idx vars) -> Env tm vars -> FC
 getBinderLoc {idx = Z}   First     (b :: _)   = binderLoc b

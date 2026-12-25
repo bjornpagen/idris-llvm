@@ -131,14 +131,13 @@ feedDigest h d =
     updateU64LE h w2
     updateU64LE h w3
 
-feedSourceBuf : Hasher s -> SourceBuf -> IO Bits64
+feedSourceBuf : Hasher s -> SourceBuf -> IO ()
 feedSourceBuf h sb = do
   let len = sourceLen sb
   updateU64LE h (cast len)
   when (len > 0) $ do
     Just sl <- slice (sourceBuffer sb) 0 len | Nothing => pure ()
     update h sl
-  pure (cast len)
 
 feedDep : Hasher s -> DepKeyEntry -> IO ()
 feedDep h dep = do
@@ -154,7 +153,6 @@ feedDep h dep = do
 ||| streaming every semantic input directly into `Hash.KT128.withTtcInput`. Of
 ||| the options, only the session's differ where a module's checking starts
 ||| (`Core.Options.sessionOptions`).
-||| Returns `(buildKey, logicalSourceBytesHashed)` with zero whole-source copy.
 export
 computeBuildKey : HasIO io =>
                   (ttcFmtVersion : Int) ->
@@ -164,9 +162,9 @@ computeBuildKey : HasIO io =>
                   LitClass ->
                   SourceBuf ->
                   List DepKeyEntry ->
-                  io (BuildKey, Bits64)
+                  io BuildKey
 computeBuildKey ttcFmtVersion opts nativeSourceKey modIdent litClass sb deps = liftIO $ do
-  (srcBytes, dig) <- withTtcInput $ \_, h => do
+  (_, dig) <- withTtcInput $ \_, h => do
     -- 0x01: Format & key schema version
     updateU8 h 0x01
     updateU64LE h (cast ttcFmtVersion)
@@ -179,7 +177,7 @@ computeBuildKey ttcFmtVersion opts nativeSourceKey modIdent litClass sb deps = l
     updateU8 h (litClassTag litClass)
     -- 0x04: Exact logical source bytes (borrowed directly from SourceBuf)
     updateU8 h 0x04
-    bytes <- feedSourceBuf h sb
+    feedSourceBuf h sb
     -- 0x05: Effective checker options
     updateU8 h 0x05
     updateU8 h (totalReqByte opts.totalReq)
@@ -197,5 +195,4 @@ computeBuildKey ttcFmtVersion opts nativeSourceKey modIdent litClass sb deps = l
     updateU8 h 0x07
     updateU64LE h (cast (length deps))
     traverse_ (feedDep h) deps
-    pure bytes
-  pure (MkBuildKey dig, srcBytes)
+  pure (MkBuildKey dig)

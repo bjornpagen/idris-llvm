@@ -69,10 +69,6 @@ getPrec (AssocL k) = k
 getPrec (AssocR k) = k
 getPrec (NonAssoc k) = k
 
-isLAssoc : InfixPrec -> Bool
-isLAssoc (AssocL _) = True
-isLAssoc _ = False
-
 -- Interpolation to show the operator naked, show to print the operator with its location
 nonAssociative : Interpolation op => (showLoc : Show op) => FC -> op -> Error
 nonAssociative loc op
@@ -80,32 +76,21 @@ nonAssociative loc op
                         [ "Add brackets around every use of \{op}"
                         , "Change the fixity of \{show op} to `infixl` or `infixr`"]
 
--- Return whether the pending infix operator should be applied before the
--- one read after it.
+-- Return whether the pending operator, `opx`, should be applied before the
+-- infix one read after it, `opy`.
 higher : Interpolation op => (showLoc : Show op) => FC -> op -> InfixPrec -> op -> InfixPrec -> Core Bool
-higher loc opx (NonAssoc x) opy oy
-    = if x == getPrec oy
-         then throw (nonAssociative loc opx)
-         else pure (x > getPrec oy)
-higher loc opx ox opy (NonAssoc y)
-    = if getPrec ox == y
-         then throw (nonAssociative loc opy)
-         else pure (getPrec ox > y)
-higher loc opl l opr r
-    = pure $ (getPrec l > getPrec r) ||
-             ((getPrec l == getPrec r) && isLAssoc l)
-
--- Return whether the pending prefix operator, of precedence `x`, should be
--- applied before the infix one read after it.
-higherPrefix : Interpolation op => (showLoc : Show op) => FC -> Nat -> op -> InfixPrec -> Core Bool
-higherPrefix loc x opy (NonAssoc y)
-    = if x == y
-         then throw (nonAssociative loc opy)
-         else pure (x > y)
-higherPrefix loc x opy r = pure (x > getPrec r)
+higher loc opx ox opy oy = case compare (getPrec ox) (getPrec oy) of
+    LT => pure False
+    GT => pure True
+    EQ => case (ox, oy) of
+      (NonAssoc _, _) => throw (nonAssociative loc opx)
+      (_, NonAssoc _) => throw (nonAssociative loc opy)
+      (AssocL _, _) => pure True
+      (AssocR _, _) => pure False
 
 -- Apply the pending operators that bind tighter than the infix one just
--- read to the tree just read, its left operand.
+-- read to the tree just read, its left operand. A prefix operator groups to
+-- its right, as an `AssocR` one does, and is never the one an error names.
 reduce : Interpolation iop => (showLoc : Show iop) =>
          Pending iop pop a -> Tree iop pop a -> iop -> InfixPrec ->
          Core (Pending iop pop a, Tree iop pop a)
@@ -115,7 +100,7 @@ reduce stk@(PendingInfix rest loc opFC opx sprec l) t opy prec
          then reduce rest (Infix loc opFC opx l t) opy prec
          else pure (stk, t)
 reduce stk@(PendingPrefix rest loc opFC opx x) t opy prec
-    = if !(higherPrefix loc x opy prec)
+    = if !(higher loc opy (AssocR x) opy prec)
          then reduce rest (Pre loc opFC opx t) opy prec
          else pure (stk, t)
 

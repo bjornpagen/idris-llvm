@@ -390,37 +390,35 @@ checkBindVar rig elabinfo nest env fc nm topexp
     combine n l r = when (isIncompatible l r)
                          (throw (LinearUsed fc 2 n))
 
-checkPolyConstraint :
-            {auto c : Ref Ctxt Defs} ->
-            PolyConstraint -> Core ()
-checkPolyConstraint (MkPolyConstraint fc env arg x y)
-    = do defs <- get Ctxt
-         -- If 'x' is a metavariable and 'y' is concrete, that means we've
-         -- ended up putting something too concrete in for a polymorphic
-         -- argument
-         xnf <- continueNF defs env x
-         case xnf of
-              NApp _ (NMeta {}) _ =>
-                   do ynf <- continueNF defs env y
-                      if !(concrete defs env ynf)
-                         then throw (MatchTooSpecific fc env arg)
-                         else pure ()
-              _ => pure ()
-
-solvePolyConstraint :
+-- What a left-hand side's patterns ask of their expected types. While an
+-- expected type is unknown its pattern waits, since settling another may fix
+-- it; one that stays unknown must not have a concrete pattern. What
+-- unification leaves open holds until it is solved.
+settlePolyConstraints :
             {auto c : Ref Ctxt Defs} ->
             {auto u : Ref UST UState} ->
-            PolyConstraint -> Core ()
-solvePolyConstraint (MkPolyConstraint fc env arg x y)
-    = do defs <- get Ctxt
-         -- If the LHS of the constraint isn't a metavariable, we can solve
-         -- the constraint
-         case !(continueNF defs env x) of
-              xnf@(NApp _ (NMeta {}) _) => pure ()
-              t => do res <- unify inLHS fc env t !(continueNF defs env y)
-                      -- If there's any constraints, it just means we didn't
-                      -- solve anything and it won't help the check
-                      pure ()
+            List PolyConstraint -> Core ()
+settlePolyConstraints cons
+    = do left <- filterM stillUnknown cons
+         if length left < length cons
+            then settlePolyConstraints left
+            else traverse_ notConcrete left
+  where
+    stillUnknown : PolyConstraint -> Core Bool
+    stillUnknown (MkPolyConstraint fc env arg x y)
+        = do defs <- get Ctxt
+             case !(continueNF defs env x) of
+                  NApp _ (NMeta {}) _ => pure True
+                  t => do res <- unify ({ atTop := False } inLHS) fc env t !(continueNF defs env y)
+                          whenJust (constraints res) $ \cs =>
+                            ignore $ newConstant fc erased env arg !(quoteCleared defs env t) cs
+                          pure False
+
+    notConcrete : PolyConstraint -> Core ()
+    notConcrete (MkPolyConstraint fc env arg x y)
+        = do defs <- get Ctxt
+             when !(concrete defs env !(continueNF defs env y)) $
+               throw (MatchTooSpecific fc env arg)
 
 -- What unification found of a pattern's parts, each part by its place
 -- among them; a part the clause wrote is no place of it.
@@ -506,8 +504,7 @@ checkBindHere rig elabinfo nest env fc bindmode tm exp
          ust <- get UST
          let cons = polyConstraints ust
          put UST ({ polyConstraints := [] } ust)
-         traverse_ solvePolyConstraint cons
-         traverse_ checkPolyConstraint cons
+         settlePolyConstraints cons
 
          -- In a type, an implicit argument still unsolved is about to be
          -- bound as an argument of the type, standing for any value, outside

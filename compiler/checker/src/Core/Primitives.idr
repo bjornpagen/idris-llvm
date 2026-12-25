@@ -30,7 +30,7 @@ public export
 record Prim where
   constructor MkPrim
   {arity : Nat}
-  called : Known
+  called : String
   fn : PrimFn arity
   type : ClosedTerm
   totality : Totality
@@ -574,30 +574,9 @@ believeMe [_, _, val] = Nothing
 primTyVal : PrimType -> ClosedTerm
 primTyVal = PrimVal emptyFC . PrT
 
-constTy : PrimType -> PrimType -> PrimType -> ClosedTerm
-constTy a b c
-    = let arr = fnType emptyFC in
-    primTyVal a `arr` (primTyVal b `arr` primTyVal c)
-
-constTy3 : PrimType -> PrimType -> PrimType -> PrimType -> ClosedTerm
-constTy3 a b c d
-    = let arr = fnType emptyFC in
-    primTyVal a `arr`
-         (primTyVal b `arr`
-             (primTyVal c `arr` primTyVal d))
-
-predTy : PrimType -> PrimType -> ClosedTerm
-predTy a b = let arr = fnType emptyFC in
-             primTyVal a `arr` primTyVal b
-
-arithTy : PrimType -> ClosedTerm
-arithTy t = constTy t t t
-
-cmpTy : PrimType -> ClosedTerm
-cmpTy t = constTy t t IntType
-
-doubleTy : ClosedTerm
-doubleTy = predTy DoubleType DoubleType
+-- The type of a function of primitive types.
+arrows : List PrimType -> PrimType -> ClosedTerm
+arrows args result = foldr (fnType emptyFC . primTyVal) (primTyVal result) args
 
 pi : (x : Known) -> RigCount -> PiInfo (Term xs) -> Term xs ->
      Term (knownUN x :: xs) -> Term xs
@@ -728,63 +707,88 @@ sharedOp (Cast IntegerType Bits64Type) = castBits64
 sharedOp (Cast IntegerType DoubleType) = exactDouble
 sharedOp op = coercionOp op
 
-||| A primitive's type, by its operation.
-typeOf : PrimFn arity -> ClosedTerm
-typeOf (Add t) = arithTy t
-typeOf (Sub t) = arithTy t
-typeOf (Mul t) = arithTy t
-typeOf (Div t) = arithTy t
-typeOf (Mod t) = arithTy t
-typeOf (Neg t) = predTy t t
-typeOf (ShiftL t) = arithTy t
-typeOf (ShiftR t) = arithTy t
-typeOf (BAnd t) = arithTy t
-typeOf (BOr t) = arithTy t
-typeOf (BXOr t) = arithTy t
-typeOf (LT t) = cmpTy t
-typeOf (LTE t) = cmpTy t
-typeOf (EQ t) = cmpTy t
-typeOf (GTE t) = cmpTy t
-typeOf (GT t) = cmpTy t
-typeOf StrLength = predTy StringType IntType
-typeOf StrHead = predTy StringType CharType
-typeOf StrTail = predTy StringType StringType
-typeOf StrIndex = constTy StringType IntType CharType
-typeOf StrCons = constTy CharType StringType StringType
-typeOf StrAppend = arithTy StringType
-typeOf StrReverse = predTy StringType StringType
-typeOf StrSubstr = constTy3 IntType IntType StringType StringType
-typeOf DoubleExp = doubleTy
-typeOf DoubleLog = doubleTy
-typeOf DoublePow = arithTy DoubleType
-typeOf DoubleSin = doubleTy
-typeOf DoubleCos = doubleTy
-typeOf DoubleTan = doubleTy
-typeOf DoubleASin = doubleTy
-typeOf DoubleACos = doubleTy
-typeOf DoubleATan = doubleTy
-typeOf DoubleSqrt = doubleTy
-typeOf DoubleFloor = doubleTy
-typeOf DoubleCeiling = doubleTy
-typeOf (Cast from to) = predTy from to
-typeOf BelieveMe = believeMeTy
-typeOf Crash = crashTy
+-- One operation at each type it has: the primitive at a type is named by
+-- the operation and the type.
+at : {arity : Nat} -> List PrimType -> String -> (PrimType -> PrimFn arity) ->
+     (PrimType -> ClosedTerm) -> Totality -> List Prim
+at types op fn type tot = map (\t => MkPrim "prim__\{op}_\{show t}" (fn t) (type t) tot) types
 
-||| A primitive's totality: a division and a remainder, which have no value
-||| at a zero divisor, the head, tail and index of a String, which have
-||| none past its end, and `crash` are not covering; every other primitive
-||| is unchecked.
-totalityOf : PrimFn arity -> Totality
-totalityOf (Div _) = notCovering
-totalityOf (Mod _) = notCovering
-totalityOf StrHead = notCovering
-totalityOf StrTail = notCovering
-totalityOf StrIndex = notCovering
-totalityOf Crash = notCovering
-totalityOf _ = unchecked
+wholes : List PrimType
+wholes = [ IntType, Int8Type, Int16Type, Int32Type, Int64Type, IntegerType
+         , Bits8Type, Bits16Type, Bits32Type, Bits64Type ]
 
-||| Every primitive, each once, with its name (Core.Primitives.Names' table),
-||| its type and its totality.
+numbers : List PrimType
+numbers = wholes ++ [DoubleType]
+
+ordered : List PrimType
+ordered = numbers ++ [StringType, CharType]
+
+-- The casts from a type: to every integer type but itself, and to what
+-- else it has one to. A Double and a String have none to a Char, nor a
+-- Char one to a Double.
+castsFrom : PrimType -> List Prim
+castsFrom from
+    = map (\to => MkPrim "prim__cast_\{show from}\{show to}" (Cast from to) (arrows [from] to) unchecked)
+          (filter (/= from) (wholes ++ others from))
+  where
+    others : PrimType -> List PrimType
+    others DoubleType = [StringType]
+    others StringType = [DoubleType]
+    others CharType = [StringType]
+    others _ = [DoubleType, StringType, CharType]
+
+||| Every primitive, each once, with its name, its type and its totality, in
+||| the order the context is given them (Core.InitPrimitives). A division
+||| and a remainder, which have no value at a zero divisor, the head, tail
+||| and index of a String, which have none past its end, and `crash` are not
+||| covering; every other primitive is unchecked.
 export
 allPrimitives : List Prim
-allPrimitives = map (\n => MkPrim n.called n.fn (typeOf n.fn) (totalityOf n.fn)) primitiveNames
+allPrimitives =
+    at numbers "add" Add arith unchecked ++
+    at numbers "sub" Sub arith unchecked ++
+    at numbers "mul" Mul arith unchecked ++
+    at numbers "negate" Neg (\t => arrows [t] t) unchecked ++
+    at numbers "div" Div arith notCovering ++
+    at wholes "mod" Mod arith notCovering ++
+    at wholes "shl" ShiftL arith unchecked ++
+    at wholes "shr" ShiftR arith unchecked ++
+    at wholes "and" BAnd arith unchecked ++
+    at wholes "or" BOr arith unchecked ++
+    at wholes "xor" BXOr arith unchecked ++
+    at ordered "lt" LT comparison unchecked ++
+    at ordered "lte" LTE comparison unchecked ++
+    at ordered "eq" EQ comparison unchecked ++
+    at ordered "gte" GTE comparison unchecked ++
+    at ordered "gt" GT comparison unchecked ++
+    [ MkPrim "prim__strLength" StrLength (arrows [StringType] IntType) unchecked
+    , MkPrim "prim__strHead" StrHead (arrows [StringType] CharType) notCovering
+    , MkPrim "prim__strTail" StrTail (arrows [StringType] StringType) notCovering
+    , MkPrim "prim__strIndex" StrIndex (arrows [StringType, IntType] CharType) notCovering
+    , MkPrim "prim__strCons" StrCons (arrows [CharType, StringType] StringType) unchecked
+    , MkPrim "prim__strAppend" StrAppend (arith StringType) unchecked
+    , MkPrim "prim__strReverse" StrReverse (arrows [StringType] StringType) unchecked
+    , MkPrim "prim__strSubstr" StrSubstr (arrows [IntType, IntType, StringType] StringType) unchecked
+    , MkPrim "prim__believe_me" BelieveMe believeMeTy unchecked
+    , MkPrim "prim__crash" Crash crashTy notCovering
+    , MkPrim "prim__doubleExp" DoubleExp double unchecked
+    , MkPrim "prim__doubleLog" DoubleLog double unchecked
+    , MkPrim "prim__doublePow" DoublePow (arith DoubleType) unchecked
+    , MkPrim "prim__doubleSin" DoubleSin double unchecked
+    , MkPrim "prim__doubleCos" DoubleCos double unchecked
+    , MkPrim "prim__doubleTan" DoubleTan double unchecked
+    , MkPrim "prim__doubleASin" DoubleASin double unchecked
+    , MkPrim "prim__doubleACos" DoubleACos double unchecked
+    , MkPrim "prim__doubleATan" DoubleATan double unchecked
+    , MkPrim "prim__doubleSqrt" DoubleSqrt double unchecked
+    , MkPrim "prim__doubleFloor" DoubleFloor double unchecked
+    , MkPrim "prim__doubleCeiling" DoubleCeiling double unchecked
+    ] ++
+    concatMap castsFrom ordered
+  where
+    arith, comparison : PrimType -> ClosedTerm
+    arith t = arrows [t, t] t
+    comparison t = arrows [t, t] IntType
+
+    double : ClosedTerm
+    double = arrows [DoubleType] DoubleType

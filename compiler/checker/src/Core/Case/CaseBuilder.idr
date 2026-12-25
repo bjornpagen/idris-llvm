@@ -1486,7 +1486,7 @@ mkPat un args orig (Ref fc Func n)
        -- constructors the tree reads one at a time where a clause asks
        -- (`predecessorPat`), never all of them here.
        Nothing <- literalCountIn defs orig
-         | Just (m, i) => pure (PCount (getLoc orig) m i)
+         | Just (m, i) => pure (predecessorPat (getLoc orig) m (i + 1))
        anything un orig orig
 mkPat un args orig (Bind fc x (Pi _ r e s) t)
     = if not (plainArrow r e) then anything un orig orig else PArrow fc x <$> mkPat (unifiedPart 0 un) [] s s <*> codomain (subst (Erased fc Placeholder) t)

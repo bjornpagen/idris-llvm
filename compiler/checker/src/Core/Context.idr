@@ -1291,6 +1291,11 @@ moduleNumber files m
                             put Files @{files} ({ numbers $= insert m n, next $= (+ 1) } t)
                             pure n
 
+||| Where a module's file is, once the module is settled.
+export
+foundFile : ModuleFiles -> ModuleIdent -> Maybe CheckedFile
+foundFile files m = lookup m files.numbers >>= \n => lookup n.number files.found
+
 export
 settledKey : ModuleFiles -> ModuleIdent -> Maybe Digest
 settledKey files m = lookup m files.numbers >>= \n => join (lookup n.number files.settled)

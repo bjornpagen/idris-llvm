@@ -37,10 +37,6 @@ record KindedName where
 %name KindedName kn
 
 export
-defaultKindedName : Name -> KindedName
-defaultKindedName nm = MkKindedName Nothing nm nm
-
-export
 Show KindedName where show = show . rawName
 
 export
@@ -692,33 +688,33 @@ substNames : NameMap (Term vars) -> Term vars -> Term vars
 substNames repls tm = if null repls then tm else fromMaybe tm (substNamesUnderOpt zero repls tm)
 
 -- The unknowns a term holds, each met with its name and its entry, folded
--- into an accumulator. A binder is visited by its type, and a let's by its
--- value too.
+-- into an accumulator.
 mutual
   foldMetasArgs : (Name -> Int -> acc -> acc) -> acc -> List (Term vars) -> acc
   foldMetasArgs f ns [] = ns
   foldMetasArgs f ns (t :: ts) = foldMetasArgs f (foldMetas f ns t) ts
+
+  foldMetasPi : (Name -> Int -> acc -> acc) -> acc -> PiInfo (Term vars) -> acc
+  foldMetasPi f ns (DefImplicit t) = foldMetas f ns t
+  foldMetasPi f ns _ = ns
+
+  foldMetasBinder : (Name -> Int -> acc -> acc) -> acc -> Binder (Term vars) -> acc
+  foldMetasBinder f ns (Lam _ _ p ty) = foldMetas f (foldMetasPi f ns p) ty
+  foldMetasBinder f ns (Let _ _ val ty) = foldMetas f (foldMetas f ns val) ty
+  foldMetasBinder f ns (Pi _ _ p ty) = foldMetas f (foldMetasPi f ns p) ty
+  foldMetasBinder f ns (PVar _ _ p ty) = foldMetas f (foldMetasPi f ns p) ty
+  foldMetasBinder f ns (PLet _ _ val ty) = foldMetas f (foldMetas f ns val) ty
+  foldMetasBinder f ns (PVTy _ _ ty) = foldMetas f ns ty
 
   export
   foldMetas : (Name -> Int -> acc -> acc) -> acc -> Term vars -> acc
   foldMetas f ns (Local fc x idx y) = ns
   foldMetas f ns (Ref fc x name) = ns
   foldMetas f ns (Meta fc n i xs) = foldMetasArgs f (f n i ns) xs
-  foldMetas f ns (Bind fc x (Let _ c val ty) scope)
-      = foldMetas f (foldMetas f (foldMetas f ns val) ty) scope
-  foldMetas f ns (Bind fc x (Lam _ _ _ ty) scope)
-      = foldMetas f (foldMetas f ns ty) scope
-  foldMetas f ns (Bind fc x (Pi _ _ _ ty) scope)
-      = foldMetas f (foldMetas f ns ty) scope
-  foldMetas f ns (Bind fc x (PVar _ _ _ ty) scope)
-      = foldMetas f (foldMetas f ns ty) scope
-  foldMetas f ns (Bind fc x (PLet _ _ _ ty) scope)
-      = foldMetas f (foldMetas f ns ty) scope
-  foldMetas f ns (Bind fc x (PVTy _ _ ty) scope)
-      = foldMetas f (foldMetas f ns ty) scope
+  foldMetas f ns (Bind fc x b scope) = foldMetas f (foldMetasBinder f ns b) scope
   foldMetas f ns (App fc fn arg)
       = foldMetas f (foldMetas f ns fn) arg
-  foldMetas f ns (As fc s as tm) = foldMetas f ns tm
+  foldMetas f ns (As fc s as tm) = foldMetas f (foldMetas f ns as) tm
   foldMetas f ns (TDelayed fc x y) = foldMetas f ns y
   foldMetas f ns (TDelay fc x t y)
       = foldMetas f (foldMetas f ns t) y

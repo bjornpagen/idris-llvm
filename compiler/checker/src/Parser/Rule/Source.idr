@@ -28,49 +28,21 @@ import Libraries.Text.Bounded
 ------------------------------------------------------------------------------
 
 export
-parseDebugInfo : PRead -> PState rem -> IO (PRes True rem (DebugInfo, Bounds))
-parseDebugInfo env st = do
-  let pos = dsPos st
-  t <- tapeTagIO env.tape pos
-  if t == TOK_DBG_LOC then go DebugLoc pos
-    else if t == TOK_DBG_FILE then go DebugFile pos
-    else if t == TOK_DBG_LINE then go DebugLine pos
-    else if t == TOK_DBG_COL then go DebugCol pos
-    else failExp ExpDebugInfo env st
-  where
-    go : DebugInfo -> Int -> IO (PRes True rem (DebugInfo, Bounds))
-    go di pos =
-      case !(stepToken env st) of
-        DOk lt s1 _ => do
-          b <- tapeBoundsAtIO env.tape pos
-          pure (DOk lt s1 (di, b))
-        DErr s1 sev es => pure (DErr s1 sev es)
-
-export
 parseConstant : PRead -> PState rem -> IO (PRes True rem Constant)
 parseConstant env st = do
   let pos = dsPos st
   t <- tapeTagIO env.tape pos
-  if t == TOK_SMALL_INT
+  if t == TOK_INT
     then do
-      ax <- tapeAuxIO env.tape pos
-      let v = smallIntVal ax
+      v <- tapeIntIO env.tape pos
       case !(stepToken env st) of
         DOk lt st1 _ => pure (DOk lt st1 (BI v))
         DErr st1 sev es => pure (DErr st1 sev es)
-    else if t == TOK_BIG_INT
-      then do
-        ax <- tapeAuxIO env.tape pos
-        let v = tapeBigInt env ax
-        case !(stepToken env st) of
-          DOk lt st1 _ => pure (DOk lt st1 (BI v))
-          DErr st1 sev es => pure (DErr st1 sev es)
     else if t == TOK_DOUBLE
       then do
-        ax <- tapeAuxIO env.tape pos
-        let v = tapeDouble env ax
+        raw <- tapeSliceIO env.tape pos
         case !(stepToken env st) of
-          DOk lt st1 _ => pure (DOk lt st1 (Db v))
+          DOk lt st1 _ => pure (DOk lt st1 (Db (cast raw)))
           DErr st1 sev es => pure (DErr st1 sev es)
     else if t == TOK_CHAR
       then do
@@ -119,20 +91,12 @@ parseIntLit : PRead -> PState rem -> IO (PRes True rem Integer)
 parseIntLit env st = do
   let pos = dsPos st
   t <- tapeTagIO env.tape pos
-  if t == TOK_SMALL_INT
+  if t == TOK_INT
     then do
-      ax <- tapeAuxIO env.tape pos
-      let v = smallIntVal ax
+      v <- tapeIntIO env.tape pos
       case !(stepToken env st) of
         DOk lt st1 _ => pure (DOk lt st1 v)
         DErr st1 sev es => pure (DErr st1 sev es)
-    else if t == TOK_BIG_INT
-      then do
-        ax <- tapeAuxIO env.tape pos
-        let v = tapeBigInt env ax
-        case !(stepToken env st) of
-          DOk lt st1 _ => pure (DOk lt st1 v)
-          DErr st1 sev es => pure (DErr st1 sev es)
     else failExp ExpInt env st
 
 ||| Split a UTF-8 byte slice `[off .. off + len)` in `SourceBuf` by line wraps
@@ -477,14 +441,12 @@ parseOpNonNS opening env st =
             ax <- tapeAuxIO env.tape pos
             finishOp lt1 (UN (Field (tapeIdent env ax))) st1
         else if isReservedTag t
-          then
-            case reservedAt (t - tokSymBase) of
-              Just r => do
-                loc <- tapeBoundsIO env.tape pos
-                case !(stepToken env st1) of
-                  DOk _ st3 _ => failAt loc (ExpCantUseReserved r) st3
-                  DErr st3 sev es => pure (DErr st3 sev es)
-              Nothing => failExp ExpOp env st1
+          then do
+            s <- tapeSliceIO env.tape pos
+            loc <- tapeBoundsIO env.tape pos
+            case !(stepToken env st1) of
+              DOk _ st3 _ => failAt loc (ExpCantUseReserved s) st3
+              DErr st3 sev es => pure (DErr st3 sev es)
         else failExp ExpOp env st1
   where
     finishOp : {0 r1 : Nat} -> (0 _ : Step True r1 rem) -> Name -> PState r1 -> IO (PRes True rem Name)

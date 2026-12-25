@@ -42,7 +42,7 @@ mutual
         {auto c : Ref Ctxt Defs} ->
         Env Term vars -> Term vars -> Core (Glued vars)
   chk env (Local fc r idx p)
-      = pure $ gnf env (binderType (getBinder p env))
+      = pure $ gnfLocal p env
   chk env (Ref fc nt n)
       = do Nothing <- unlisted nt n | Just tm => chk env (embed tm)
            defs <- get Ctxt

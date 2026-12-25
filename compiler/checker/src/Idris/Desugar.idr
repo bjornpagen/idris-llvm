@@ -1340,19 +1340,7 @@ mutual
              (do -- run the desugarer
                  ds <- traverse (desugarDecl ps) ds
                  pure (Right (concat ds)))
-             (\err => do -- no message: any error will do
-                         let Just msg = mmsg
-                             | _ => pure (Left Nothing)
-                         -- otherwise have a look at the displayed message
-                         logC "desugar.failing" 10 $
-                           do text <- errorText err
-                              pure "Failing block based on \{show msg} failed with \{text}"
-                         test <- checkError msg err
-                         pure $ Left $ do
-                              -- Unless the error is the expected one
-                              guard (not test)
-                              -- We should complain we had the wrong one
-                              pure (FailingWrongError d.fc msg (err ::: [])))
+             (\err => Left <$> wrongFailure "desugar.failing" d.fc mmsg (err ::: []))
            result <- given tried
            -- either fail or return the block that should fail during the elab phase
            case the (Either (Maybe Error) (List ImpDecl)) result of

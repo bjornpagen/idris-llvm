@@ -12,7 +12,6 @@ module Parser.Lex
 import Array
 import Data.Bits
 import Data.Buffer
-import Data.IORef
 import Data.List
 import Data.Nat
 import Data.String
@@ -25,7 +24,7 @@ import public Typecomb.Lex.Swar
 %default total
 
 ------------------------------------------------------------------------------
--- Lexer StopReason, DebugInfo, and Idris 2 TokTag Constants
+-- Lexer StopReason and Idris 2 TokTag Constants
 ------------------------------------------------------------------------------
 
 ||| Why lexing stopped before reaching the end of input.
@@ -34,34 +33,6 @@ data StopReason
   = NoRuleApply Int Int
   | ComposeNotClosing (Int, Int) (Int, Int)
 
-public export
-Eq StopReason where
-  NoRuleApply l1 c1 == NoRuleApply l2 c2 = l1 == l2 && c1 == c2
-  ComposeNotClosing a b == ComposeNotClosing c d = a == c && b == d
-  _ == _ = False
-
-public export
-data DebugInfo
-  = DebugLoc
-  | DebugFile
-  | DebugLine
-  | DebugCol
-
-export
-Eq DebugInfo where
-  DebugLoc  == DebugLoc  = True
-  DebugFile == DebugFile = True
-  DebugLine == DebugLine = True
-  DebugCol  == DebugCol  = True
-  _         == _         = False
-
-export
-Show DebugInfo where
-  show DebugLoc  = "__LOC__"
-  show DebugFile = "__FILE__"
-  show DebugLine = "__LINE__"
-  show DebugCol  = "__COL__"
-
 -- Non-keyword, non-reserved 1-byte token tags (1..24; keywords 32..72,
 -- symbols 73..110; Typecomb sentinel TOK_END_INPUT = 255).
 public export TOK_IDENT            : TokTag; TOK_IDENT            = 1
@@ -69,8 +40,8 @@ public export TOK_DOT_SEP          : TokTag; TOK_DOT_SEP          = 2
 public export TOK_HOLE             : TokTag; TOK_HOLE             = 3
 public export TOK_DOT_IDENT        : TokTag; TOK_DOT_IDENT        = 4
 public export TOK_SYMBOL           : TokTag; TOK_SYMBOL           = 5
-public export TOK_SMALL_INT        : TokTag; TOK_SMALL_INT        = 6
-public export TOK_BIG_INT          : TokTag; TOK_BIG_INT          = 7
+-- An integer: its aux is the radix, its bytes the literal as written.
+public export TOK_INT              : TokTag; TOK_INT              = 6
 public export TOK_DOUBLE           : TokTag; TOK_DOUBLE           = 8
 public export TOK_CHAR             : TokTag; TOK_CHAR             = 9
 public export TOK_STR_BEGIN_SINGLE : TokTag; TOK_STR_BEGIN_SINGLE = 10
@@ -90,44 +61,12 @@ public export TOK_DBG_LINE         : TokTag; TOK_DBG_LINE         = 23
 public export TOK_DBG_COL          : TokTag; TOK_DBG_COL          = 24
 
 public export %inline
-vectorLen : {k : Nat} -> Vector k a -> Nat
-vectorLen {k} _ = k
-
-public export
-tokSymEnd : TokTag
-tokSymEnd = tokSymBase + cast (vectorLen reservedAtTable)
-
-public export %inline
 isKeywordTag : TokTag -> Bool
 isKeywordTag t = t >= tokKwBase && t < tokSymBase
 
 public export %inline
 isReservedTag : TokTag -> Bool
-isReservedTag t = t >= tokSymBase && t < tokSymEnd
-
-public export %inline
-debugInfoTokTag : DebugInfo -> TokTag
-debugInfoTokTag DebugLoc  = TOK_DBG_LOC
-debugInfoTokTag DebugFile = TOK_DBG_FILE
-debugInfoTokTag DebugLine = TOK_DBG_LINE
-debugInfoTokTag DebugCol  = TOK_DBG_COL
-
-public export %inline
-smallIntVal : Bits32 -> Integer
-smallIntVal u =
-  let i32 : Int32 = cast u in
-  cast i32
-
-||| Pre-interning lexer output pairing `Typecomb.Core.Cursor.TokenTape` with
-||| cold overflow pools for arbitrary-precision integers and doubles.
-public export
-record RawIdrisTape where
-  constructor MkRawIdrisTape
-  tape       : TokenTape
-  biCount    : Nat
-  bigIntPool : Vector biCount Integer
-  dbCount    : Nat
-  doublePool : Vector dbCount Double
+isReservedTag t = t >= tokSymBase && t < TOK_END_INPUT
 
 ------------------------------------------------------------------------------
 -- Low-Level Byte & Identifier Helpers over Sentinel-Padded SourceBuf
@@ -260,79 +199,32 @@ scanNamespacedIdentIO src p col = do
 
 scanCharLitIO : SourceBuf -> Int -> Int -> Int -> IO (Maybe ScanPos)
 scanCharLitIO src p line col = do
-  let len = sourceLen src
-      p1  = p + 1
-  if p1 >= len
-    then pure Nothing
+  -- Past the end of the file a byte reads as 0, which no rule here takes.
+  b1 <- byteAtIO src (p + 1)
+  if b1 == 39 then pure Nothing
+    else if b1 /= 92 then stepScalarIO src (p + 1) line (col + 1) 0 >>= closing
     else do
-      b1 <- byteAtIO src p1
-      if b1 == 39
-        then pure Nothing
-        else if b1 == 92
-          then do
-            let p2 = p1 + 1
-            if p2 >= len
-              then pure Nothing
-              else case controlEscape !(byteAtIO src p2) !(byteAtIO src (p2 + 1)) !(byteAtIO src (p2 + 2)) of
-                Just (n, _) => do
-                  let w : Int = cast n
-                      qPos = p2 + w
-                  if qPos < len
-                    then do
-                      bq <- byteAtIO src qPos
-                      pure (if bq == 39 then Just (MkScanPos (qPos + 1) line (col + 2 + w + 1)) else Nothing)
-                    else pure Nothing
-                Nothing => do
-                  b2 <- byteAtIO src p2
-                  if b2 == 120 && p2 + 1 < len
-                    then do
-                      b3 <- byteAtIO src (p2 + 1)
-                      if isAsciiHex b3
-                        then do
-                          endD <- scanRunIO isAsciiHex src (p2 + 1)
-                          if endD < len
-                            then do
-                              bq <- byteAtIO src endD
-                              pure (if bq == 39 then Just (MkScanPos (endD + 1) line (col + (endD + 1 - p))) else Nothing)
-                            else pure Nothing
-                        else checkEscScalar p2
-                    else if b2 == 111 && p2 + 1 < len
-                      then do
-                        b3 <- byteAtIO src (p2 + 1)
-                        if isAsciiOct b3
-                          then do
-                            endD <- scanRunIO isAsciiOct src (p2 + 1)
-                            if endD < len
-                              then do
-                                bq <- byteAtIO src endD
-                                pure (if bq == 39 then Just (MkScanPos (endD + 1) line (col + (endD + 1 - p))) else Nothing)
-                              else pure Nothing
-                          else checkEscScalar p2
-                    else if isAsciiDigit b2
-                      then do
-                        endD <- swarScanDigitsIO src p2
-                        if endD < len
-                          then do
-                            bq <- byteAtIO src endD
-                            pure (if bq == 39 then Just (MkScanPos (endD + 1) line (col + (endD + 1 - p))) else Nothing)
-                          else pure Nothing
-                    else checkEscScalar p2
-        else do
-          MkScanPos p2 l2 c2 <- stepScalarIO src p1 line (col + 1) 0
-          if p2 < len
-            then do
-              bq <- byteAtIO src p2
-              pure (if bq == 39 then Just (MkScanPos (p2 + 1) l2 (c2 + 1)) else Nothing)
-            else pure Nothing
+      let body = p + 2
+      b2 <- byteAtIO src body
+      b3 <- byteAtIO src (body + 1)
+      b4 <- byteAtIO src (body + 2)
+      case controlEscape b2 b3 b4 of
+        Just (n, _) => closingAscii (body + cast n)
+        Nothing =>
+          if b2 == 120 && isAsciiHex b3 then scanRunIO isAsciiHex src (body + 1) >>= closingAscii
+            else if b2 == 111 && isAsciiOct b3 then scanRunIO isAsciiOct src (body + 1) >>= closingAscii
+            else if isAsciiDigit b2 then swarScanDigitsIO src body >>= closingAscii
+            else stepScalarIO src body line (col + 2) 0 >>= closing
   where
-    checkEscScalar : Int -> IO (Maybe ScanPos)
-    checkEscScalar p2 = do
-      MkScanPos p3 l3 c3 <- stepScalarIO src p2 line (col + 2) 0
-      if p3 < sourceLen src
-        then do
-          bq <- byteAtIO src p3
-          pure (if bq == 39 then Just (MkScanPos (p3 + 1) l3 (c3 + 1)) else Nothing)
-        else pure Nothing
+    -- The literal, if its closing quote stands where its body ends.
+    closing : ScanPos -> IO (Maybe ScanPos)
+    closing (MkScanPos q l c) = do
+      bq <- byteAtIO src q
+      pure (if bq == 39 then Just (MkScanPos (q + 1) l (c + 1)) else Nothing)
+
+    -- `closing` for an escape of ASCII bytes, given its end.
+    closingAscii : Int -> IO (Maybe ScanPos)
+    closingAscii q = closing (MkScanPos q line (col + (q - p)))
 
 ------------------------------------------------------------------------------
 -- Nested Block Comments (`{- ... -}`, SWAR Fast Path + Cold Buffer Memo)
@@ -720,7 +612,7 @@ scanStringPieceIO src isMulti k p line col = go (bytesFrom src p) p line col Fal
             else go k' (p1 + 1) l1 (c1 + 1) esc
 
 -- Single 64-bit load matcher for `__LOC__`, `__FILE__`, `__LINE__`, `__COL__`.
-matchDebugInfoIO : SourceBuf -> Int -> IO (Maybe (DebugInfo, Int))
+matchDebugInfoIO : SourceBuf -> Int -> IO (Maybe (TokTag, Int))
 matchDebugInfoIO src p = do
   let len = sourceLen src
   if p + 7 > len
@@ -728,11 +620,11 @@ matchDebugInfoIO src p = do
     else do
       w <- u64AtIO src p
       let w7 = prim__and_Bits64 w 0xffffffffffffff
-      if w7 == 26844865485365087 then pure (Just (DebugLoc, 7))      -- "__LOC__"
-        else if w7 == 26844904139480927 then pure (Just (DebugCol, 7)) -- "__COL__"
+      if w7 == 26844865485365087 then pure (Just (TOK_DBG_LOC, 7))      -- "__LOC__"
+        else if w7 == 26844904139480927 then pure (Just (TOK_DBG_COL, 7)) -- "__COL__"
         else if p + 8 <= len then
-          if w == 6872287750339845983 then pure (Just (DebugFile, 8))      -- "__FILE__"
-          else if w == 6872287758930173791 then pure (Just (DebugLine, 8)) -- "__LINE__"
+          if w == 6872287750339845983 then pure (Just (TOK_DBG_FILE, 8))      -- "__FILE__"
+          else if w == 6872287758930173791 then pure (Just (TOK_DBG_LINE, 8)) -- "__LINE__"
           else pure Nothing
         else pure Nothing
 
@@ -760,10 +652,6 @@ record LexCtx where
   lcSrc      : SourceBuf
   lcLen      : Int
   lcStopCol  : Bool
-  lcBigCnt   : IORef Int
-  lcBigs     : IORef (SnocList Integer)
-  lcDblCnt   : IORef Int
-  lcDbls     : IORef (SnocList Double)
 
 -- What a step at the cursor did: a token or a blank read and the state after it,
 -- or nothing, since no rule applies there.
@@ -798,25 +686,6 @@ openGroupLex tw stk p line col sLC ck tok w = do
   pure (LexMore tw' (MkGroupFrame ck sLC eLC :: stk) (p + w) line endC)
 
 %inline
-emitIntLex : LexCtx -> TapeWriter -> Integer -> Int -> Int -> Bits64 -> Bits64 -> IO TapeWriter
-emitIntLex ctx tw val off blen sLC eLC =
-  if val >= -2147483648 && val <= 2147483647 then
-    pushTapeTokIO tw TOK_SMALL_INT (cast {to = Bits32} (the Int32 (cast val))) off blen sLC eLC
-  else do
-    idx <- readIORef ctx.lcBigCnt
-    modifyIORef ctx.lcBigs (:< val)
-    writeIORef ctx.lcBigCnt (idx + 1)
-    pushTapeTokIO tw TOK_BIG_INT (cast idx) off blen sLC eLC
-
-%inline
-emitDoubleLex : LexCtx -> TapeWriter -> Double -> Int -> Int -> Bits64 -> Bits64 -> IO TapeWriter
-emitDoubleLex ctx tw val off blen sLC eLC = do
-  idx <- readIORef ctx.lcDblCnt
-  modifyIORef ctx.lcDbls (:< val)
-  writeIORef ctx.lcDblCnt (idx + 1)
-  pushTapeTokIO tw TOK_DOUBLE (cast idx) off blen sLC eLC
-
-%inline
 emitValidSymbolLex : LexCtx -> TapeWriter -> Int -> Int -> Bits64 -> Bits64 -> IO TapeWriter
 emitValidSymbolLex ctx tw p endP sLC eLC = do
   let blen = endP - p
@@ -840,12 +709,13 @@ emitOpLex ctx tw stk p line col sLC = do
   tw' <- emitValidSymbolLex ctx tw p endP sLC (packLC line endC)
   advLex tw' stk p endP line endC
 
-emitIntRangeLex : LexCtx -> TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits64 ->
-                  Int -> Int -> Integer -> IO LexStep
-emitIntRangeLex ctx tw stk p line col sLC digStart endP base = do
+-- The integer at `p`, whose digits (each `ok`) start at `digits`.
+emitIntLex : LexCtx -> TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits64 ->
+             (ok : Bits8 -> Bool) -> (digits : Int) -> (radix : Bits32) -> IO LexStep
+emitIntLex ctx tw stk p line col sLC ok digits radix = do
+  endP <- scanUnderscoredIO ok ctx.lcSrc digits
   let endC = col + (endP - p)
-  val <- parseRadixIntIO ctx.lcSrc digStart endP base
-  tw' <- emitIntLex ctx tw val p (endP - p) sLC (packLC line endC)
+  tw' <- pushTapeTokIO tw TOK_INT radix p (endP - p) sLC (packLC line endC)
   advLex tw' stk p endP line endC
 
 dispatchNormalIO : LexCtx -> TapeWriter -> List GroupFrame -> Int -> Int -> Int -> Bits8 ->
@@ -879,39 +749,19 @@ dispatchNormalIO ctx tw stk p line col b = do
       case !(scanDoubleLitIO src p) of
         Just endP => do
           let endC = col + (endP - p)
-          txt <- sliceUtf8IO src p endP
-          let dVal : Double = cast txt
-          tw' <- emitDoubleLex ctx tw dVal p (endP - p) sLC (packLC line endC)
+          tw' <- pushTapeTokIO tw TOK_DOUBLE 0 p (endP - p) sLC (packLC line endC)
           advLex tw' stk p endP line endC
-        Nothing =>
-          if b == 48 && p + 1 < len
-            then do
-              b1 <- byteAtIO src (p + 1)
-              let p2 = p + 2
-              if p2 < len
-                then do
-                  b2 <- byteAtIO src p2
-                  if b1 == 98 && (b2 == 48 || b2 == 49)
-                    then do
-                      endP <- scanUnderscoredIO (\x => x == 48 || x == 49) src p2
-                      emitIntRangeLex ctx tw stk p line col sLC p2 endP 2
-                    else if (b1 == 120 || b1 == 88) && isAsciiHex b2
-                      then do
-                        endP <- scanUnderscoredIO isAsciiHex src p2
-                        emitIntRangeLex ctx tw stk p line col sLC p2 endP 16
-                    else if b1 == 111 && isAsciiOct b2
-                      then do
-                        endP <- scanUnderscoredIO isAsciiOct src p2
-                        emitIntRangeLex ctx tw stk p line col sLC p2 endP 8
-                    else do
-                      endP <- scanUnderscoredIO isAsciiDigit src p
-                      emitIntRangeLex ctx tw stk p line col sLC p endP 10
-                else do
-                  endP <- scanUnderscoredIO isAsciiDigit src p
-                  emitIntRangeLex ctx tw stk p line col sLC p endP 10
-            else do
-              endP <- scanUnderscoredIO isAsciiDigit src p
-              emitIntRangeLex ctx tw stk p line col sLC p endP 10
+        Nothing => do
+          -- Past the end of the file a byte reads as 0, which is no digit.
+          b1 <- byteAtIO src (p + 1)
+          b2 <- byteAtIO src (p + 2)
+          if b == 48 && b1 == 98 && (b2 == 48 || b2 == 49)
+            then emitIntLex ctx tw stk p line col sLC (\x => x == 48 || x == 49) (p + 2) 2
+            else if b == 48 && (b1 == 120 || b1 == 88) && isAsciiHex b2
+              then emitIntLex ctx tw stk p line col sLC isAsciiHex (p + 2) 16
+            else if b == 48 && b1 == 111 && isAsciiOct b2
+              then emitIntLex ctx tw stk p line col sLC isAsciiOct (p + 2) 8
+            else emitIntLex ctx tw stk p line col sLC isAsciiDigit p 10
 
     ClDash =>
       if p + 1 < len
@@ -1075,8 +925,8 @@ dispatchNormalIO ctx tw stk p line col b = do
 
     ClUnder =>
       case !(matchDebugInfoIO src p) of
-        Just (di, w) => emitFixedLex tw stk p line col sLC (debugInfoTokTag di) w
-        Nothing      => emitFixedLex tw stk p line col sLC TOK_SYM_UNDERSCORE 1
+        Just (tag, w) => emitFixedLex tw stk p line col sLC tag w
+        Nothing       => emitFixedLex tw stk p line col sLC TOK_SYM_UNDERSCORE 1
 
     ClOp => emitOpLex ctx tw stk p line col sLC
 
@@ -1191,30 +1041,19 @@ lexFrom left ctx tw stk p line col = do
           LexFail r => pure (Left r)
           LexMore tw' stk' p' line' col' => lexFrom left' ctx tw' stk' p' line' col'
 
-||| Lex a sentinel-padded `SourceBuf` directly into a flat `TokenTape` (inside
-||| `RawIdrisTape`) using `Typecomb.Lex.Swar` and 64-bit SWAR vocabulary tables.
+||| Lex a sentinel-padded `SourceBuf` directly into a flat `TokenTape`
+||| using `Typecomb.Lex.Swar` and 64-bit SWAR vocabulary tables.
 export
-lexSourceBufIO : (stopOnColon : Bool) -> SourceBuf -> IO (Either StopReason RawIdrisTape)
+lexSourceBufIO : (stopOnColon : Bool) -> SourceBuf -> IO (Either StopReason TokenTape)
 lexSourceBufIO stopOnColon src = do
   let len = sourceLen src
   Just tw0 <- newTapeWriter (if stopOnColon then 0 else prim__shr_Int len 2 + 4)
     | Nothing => pure (Left (NoRuleApply 0 0))
-  biCnt  <- newIORef (the Int 0)
-  biList <- newIORef (the (SnocList Integer) [<])
-  dbCnt  <- newIORef (the Int 0)
-  dbList <- newIORef (the (SnocList Double) [<])
-  let ctx = MkLexCtx src len stopOnColon biCnt biList dbCnt dbList
-  Right tape <- lexFrom (cast len) ctx tw0 [] 0 0 0
-    | Left r => pure (Left r)
-  biSnoc <- readIORef biList
-  dbSnoc <- readIORef dbList
-  let bis = biSnoc <>> []
-      dbs = dbSnoc <>> []
-  pure (Right (MkRawIdrisTape tape (length bis) (fromList bis) (length dbs) (fromList dbs)))
+  lexFrom (cast len) (MkLexCtx src len stopOnColon) tw0 [] 0 0 0
 
-||| Lex a `String` into a `RawIdrisTape` via `sourceFromString`.
+||| Lex a `String` into a `TokenTape` via `sourceFromString`.
 export
-lexStringIO : (stopOnColon : Bool) -> String -> IO (Either StopReason RawIdrisTape)
+lexStringIO : (stopOnColon : Bool) -> String -> IO (Either StopReason TokenTape)
 lexStringIO stopOnColon str = do
   src <- sourceFromString str
   lexSourceBufIO stopOnColon src

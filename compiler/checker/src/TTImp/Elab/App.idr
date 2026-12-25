@@ -48,10 +48,9 @@ getNameType elabMode rigc env fc x
     = case defined x env of
            Just (MkIsDefined rigb lv) =>
               do rigSafe rigb rigc
-                 let binder = getBinder lv env
-                 let bty = binderType binder
+                 let MkBinderTail same shift b _ = getBinderTail lv env
                  when (isLinear rigb) $ update EST { linearUsed $= VarSet.insert (MkVar lv) }
-                 pure (Local fc (Just (isLet binder)) _ lv, gnf env bty)
+                 pure (Local fc (Just (isLet b)) _ lv, GlueTail same shift env (binderType b))
            Nothing =>
               do defs <- get Ctxt
                  [(pname, i, def)] <- lookupCtxtName x (gamma defs)

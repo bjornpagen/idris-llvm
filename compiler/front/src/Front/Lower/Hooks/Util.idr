@@ -15,7 +15,6 @@ import Core.TT
 import Core.TT.Binder
 import Core.TT.Primitive
 import Core.TT.Term
-import Core.TT.Term.Subst
 import Data.List
 import Data.List.HasLength
 import Data.Maybe
@@ -32,7 +31,6 @@ import Front.Lower.Types
 import Libraries.Data.List.SizeOf
 import UOp.Arena
 import UOp.Bits
-import UOp.ExtSym
 import UOp.Op
 import UOp.Typed
 import UOp.Types
@@ -203,59 +201,50 @@ lowerPartialApp cb fc nt fullN arity args lenv expTy b0 = do
   Just gd <- lookupCtxtExact fullN defs.gamma
     | Nothing => failE (refuse RefUnsupported fc ("undefined symbol " ++ show fullN ++ " in partial application")
                           "ensure the callee is defined and imported")
-  stepSupplied gd.type args lenv 0 (\_, lt => absurd lt) b0
+  stepSupplied (begin !(toFullNames gd.type)) args lenv 0 (\_, lt => absurd lt) b0
   where
-    stepSupplied : {0 vs : Scope} -> ClosedTerm -> List (Term vars) ->
+    stepSupplied : {0 vs : Scope} -> Past -> List (Term vars) ->
                    LocalEnv vs -> (n : Nat) -> (0 slots : Slots vs n) -> FnBuilder ->
                    Core (Either FrontErr (UOpId, FnBuilder))
-    stepSupplied remTy [] extEnv n slots bCur = do
+    stepSupplied past [] extEnv n slots bCur = do
       let need = minus arity n
-      ty <- declaredSpine need Env.empty remTy
+      ty <- declaredSpine need Env.empty (restOf past)
       EtaBody body _ <- pure (abstractRemaining fc nt fullN n slots need (weakenClosed extEnv ty))
         | MissingBinder => failE (refuse RefType fc ("partial application exceeds the declared type of " ++ show fullN)
                                "give the remaining parameters a concrete function type")
       cb.cbLowerExpr fc extEnv body expTy bCur
-    stepSupplied rawTy (arg :: rest) extEnv n slots bCur = do
-      ty <- normaliseHead rawTy
-      case ty of
-        Bind _ _ (Pi _ rig _ dom) cod =>
-          let ph = Erased fc Placeholder
-              pushVal : LocalVal -> ClosedTerm -> FnBuilder -> Core (Either FrontErr (UOpId, FnBuilder))
-              pushVal lv nextCod bNext =
-                let nm = MN (known Kx) 0 in
-                stepSupplied {vs = nm :: vs} nextCod rest (LCons {x = nm} lv extEnv)
-                  (S n) (extendSlots {x=nm} slots) bNext
-          in if isErased rig
-               then let sVal = substStaticEnv lenv arg in pushVal (VStatic sVal) (subst sVal cod) bCur
-               else bindL (bindStaticArg cb fc lenv rig dom arg bCur) $ \case
-                 Just (v, next) => pushVal v (subst (staticValTerm v) cod) next
-                 Nothing => do
-                     hasRt <- hasRuntimeArg lenv arg
-                     rel <- isRelevantInType 0 cod
-                     let sArg = substStaticEnv lenv arg
-                         isBarePh = case sArg of Erased _ Placeholder => True; _ => False
-                     if rel && not hasRt && not isBarePh && isPureClosedData sArg
-                       then do normArg <- normaliseTypeTerm sArg
-                               pushVal (VStatic normArg) (subst normArg cod) bCur
-                       else bindL (lowerTypeTerm fc dom) $ \domTy =>
-                            bindL (cb.cbLowerExpr fc lenv arg domTy bCur) $ \(u, b1) => do
-                              let mLocalRef : Maybe ClosedTerm
-                                  mLocalRef = case arg of
-                                    Local _ _ idx p => case lookupLocal idx lenv p of
-                                      VRefined _ _ stm => Just stm
-                                      _                => Nothing
-                                    _ => Nothing
-                              mRef <- case mLocalRef of
-                                Just stm => pure (Just stm)
-                                Nothing  =>
-                                  if rel && not hasRt
-                                    then do n <- normaliseTypeTerm (substStaticEnv lenv arg)
-                                            pure (if isStuckFunc n then Nothing else Just n)
-                                    else pure Nothing
-                              let lv = maybe (VRuntime u domTy) (VRefined u domTy) mRef
-                              pushVal lv (subst (fromMaybe ph mRef) cod) b1
-        _ => failE (refuse RefType fc ("cannot partially apply " ++ show fullN ++ " at non-function type " ++ show ty)
-                      "check the callee's declared arity and type")
+    stepSupplied past (arg :: rest) extEnv n slots bCur = do
+      Just (_ ** (rig, dom, cod, pass)) <- openPi past
+        | _ => failE (refuse RefType fc ("cannot partially apply " ++ show fullN ++ " at non-function type " ++ show !(normaliseHead (restOf past)))
+                        "check the callee's declared arity and type")
+      let ph = Erased fc Placeholder
+          pushVal : LocalVal -> ClosedTerm -> FnBuilder -> Core (Either FrontErr (UOpId, FnBuilder))
+          pushVal lv tm bNext =
+            let nm = MN (known Kx) 0 in
+            pass tm >>= \next => stepSupplied {vs = nm :: vs} next rest (LCons {x = nm} lv extEnv)
+              (S n) (extendSlots {x=nm} slots) bNext
+      if isErased rig
+        then let sVal = substStaticEnv lenv arg in pushVal (VStatic sVal) sVal bCur
+        else bindL (bindStaticArg cb fc lenv rig dom arg bCur) $ \case
+          Just (v, next) => pushVal v (staticValTerm v) next
+          Nothing => do
+            -- Only a rest that reads the argument asks for its term.
+            rel <- if needsNext past then isRelevantInType 0 cod else pure False
+            static <- if rel then not <$> hasRuntimeArg lenv arg else pure False
+            let source = if static then substStaticEnv lenv arg else ph
+                isBarePh = case source of Erased _ Placeholder => True; _ => False
+            index <- if static then normaliseTypeTerm source else pure ph
+            if not isBarePh && isPureClosedData source
+              then pushVal (VStatic index) index bCur
+              else bindL (lowerTypeTerm fc dom) $ \domTy =>
+                   bindL (cb.cbLowerExpr fc lenv arg domTy bCur) $ \(u, b1) =>
+                     let refined : Maybe ClosedTerm
+                         refined = if static then toMaybe (not (isStuckFunc index)) index else case arg of
+                           Local _ _ idx p => case lookupLocal idx lenv p of
+                             VRefined _ _ stm => Just stm
+                             _                => Nothing
+                           _ => Nothing
+                     in pushVal (maybe (VRuntime u domTy) (VRefined u domTy) refined) (fromMaybe ph refined) b1
 
 0 Emit : Nat -> Type
 Emit n = Vect n UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)

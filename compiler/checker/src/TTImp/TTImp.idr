@@ -85,10 +85,6 @@ mutual
   RawImp = RawImp' Name
 
   public export
-  IRawImp : Type
-  IRawImp = RawImp' KindedName
-
-  public export
   data RawImp' : Type -> Type where
        IVar : FC -> nm -> RawImp' nm
        IPi : FC -> RigCount -> PiInfo (RawImp' nm) -> Maybe Name ->
@@ -333,22 +329,6 @@ mutual
     show Macro = "%macro"
     show (SpecArgs ns) = "%spec " ++ showSep " " (map show ns)
 
-  export
-  Eq FnOpt where
-    Inline == Inline = True
-    NoInline == NoInline = True
-    Deprecate == Deprecate = True
-    TCInline == TCInline = True
-    (Hint x) == (Hint y) = x == y
-    (GlobalHint x) == (GlobalHint y) = x == y
-    ExternFn == ExternFn = True
-    (ForeignFn xs) == (ForeignFn ys) = True -- xs == ys
-    Invertible == Invertible = True
-    (Totality tot_lhs) == (Totality tot_rhs) = tot_lhs == tot_rhs
-    Macro == Macro = True
-    (SpecArgs ns) == (SpecArgs ns') = ns == ns'
-    _ == _ = False
-
   public export
   ImpTy : Type
   ImpTy = ImpTy' Name
@@ -462,10 +442,6 @@ mutual
   public export
   ImpClause : Type
   ImpClause = ImpClause' Name
-
-  public export
-  IImpClause : Type
-  IImpClause = ImpClause' KindedName
 
   public export
   data ImpClause' : Type -> Type where
@@ -1033,21 +1009,10 @@ public export
 Arg : Type
 Arg = Arg' Name
 
-public export
-IArg : Type
-IArg = Arg' KindedName
-
 export
 isExplicit : Arg' nm -> Maybe (FC, RawImp' nm)
 isExplicit (Explicit fc t) = Just (fc, t)
 isExplicit _ = Nothing
-
-export
-covering
-Show nm => Show (Arg' nm) where
-  show (Explicit fc t) = show t
-  show (Auto fc t) = "@{" ++ show t ++ "}"
-  show (Named fc n t) = "{" ++ show n ++ " = " ++ show t ++ "}"
 
 export
 getFnArgs : RawImp' nm -> List (Arg' nm) -> (RawImp' nm, List (Arg' nm))

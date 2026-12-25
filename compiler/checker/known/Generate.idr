@@ -64,19 +64,17 @@ byConstructor name type doc rhs es
     = ["", "||| " ++ doc, "public export", name ++ " : " ++ type]
       ++ map (\(i, e) => name ++ " " ++ fst e ++ " = " ++ rhs i e) (numbered es)
 
--- Each entry's position as a number, and its inverse: the entry a number
--- stands for, read from the table of every entry at its position, and
--- nothing for a number none has. The inverse is one bounds test and one
+-- The entry a position stands for, read from the table of every entry at
+-- its position, and nothing for a number none has: one bounds test and one
 -- read, never a chain of tests on the number, on either host.
-numbering : (to, from, type, toDoc, fromDoc : String) -> List Entry -> List String
-numbering to from type toDoc fromDoc es
-    = byConstructor to (type ++ " -> Int") toDoc (\i, _ => show i) es ++
-      [ "", "||| Every " ++ type ++ " at its position, the table `" ++ from ++ "` reads."
+atPosition : (from, type, doc : String) -> List Entry -> List String
+atPosition from type doc es
+    = [ "", "||| Every " ++ type ++ " at its position, the table `" ++ from ++ "` reads."
       , "public export", table ++ " : Vector " ++ show (length es) ++ " " ++ type
       , table ++ " = fromList" ] ++
       map (\(i, e) => (case i of Z => "  [ "; S _ => "  , ") ++ fst e) (numbered es) ++
       [ "  ]"
-      , "", "||| " ++ fromDoc, "public export", from ++ " : Int -> Maybe " ++ type
+      , "", "||| " ++ doc, "public export", from ++ " : Int -> Maybe " ++ type
       , from ++ " i = if i < 0 then Nothing else (\\f => " ++ table ++ " !! [<f]) <$> checkIndex "
           ++ show (length es) ++ " (integerToNat (cast i))" ]
   where
@@ -94,10 +92,6 @@ upperSnake s = pack (go True (unpack s))
       if isUpper c && not first
         then '_' :: c :: go False cs
         else toUpper c :: go False cs
-
--- Hex byte literal for an ASCII character.
-byteHex : Char -> String
-byteHex c = show (ord c)
 
 -- Group entries by byte length (all vocabularies are ASCII).
 groupByLen : List Entry -> List (Nat, List (String, List Char))
@@ -172,65 +166,24 @@ bufMatcher name type noun es =
      ] ++ concatMap clause groups
        ++ [name ++ " _ _ _ = pure Nothing"]
 
--- Emit `Bits8` tag numbering (0..k-1), offset token-tag numbering (`base..base+k-1`),
--- O(1) inverse table `Vector k <type>`, and named `TOK_*` constants.
-tokNumbering : (tagFn, tokTagFn, fromFn, baseName : String) -> (base : Nat) -> (type, prefixStr : String) -> List Entry -> List String
-tokNumbering tagFn tokTagFn fromFn baseName base type prefixStr es =
-  let table = fromFn ++ "Table" in
+-- Emit the token-tag numbering (`base..base+k-1`) and named `TOK_*` constants.
+-- It has no inverse: a token's text is its slice of the source.
+tokNumbering : (tokTagFn, baseName : String) -> (base : Nat) -> (type, prefixStr : String) -> List Entry -> List String
+tokNumbering tokTagFn baseName base type prefixStr es =
   [ ""
   , "||| Base `TokTag` offset for `" ++ type ++ "`."
   , "public export"
   , baseName ++ " : Bits8"
   , baseName ++ " = " ++ show base
   ] ++
-  byConstructor tagFn (type ++ " -> Bits8") ("Dense 0-based tag of a `" ++ type ++ "`.") (\i, _ => show i) es ++
+  byConstructor tokTagFn (type ++ " -> Bits8") ("Flat `TokTag` (`Bits8`) of a `" ++ type ++ "` in `TokenTape`.")
+                (\i, _ => show (base + i)) es ++
   [ ""
-  , "||| Flat `TokTag` (`Bits8`) of a `" ++ type ++ "` in `TokenTape`."
-  , "public export %inline"
-  , tokTagFn ++ " : " ++ type ++ " -> Bits8"
-  , tokTagFn ++ " x = " ++ baseName ++ " + " ++ tagFn ++ " x"
-  , ""
-  , "||| Every `" ++ type ++ "` at its dense tag, read by `" ++ fromFn ++ "`."
-  , "public export"
-  , table ++ " : Vector " ++ show (length es) ++ " " ++ type
-  , table ++ " = fromList"
-  ] ++
-  map (\(i, e) => (case i of Z => "  [ "; S _ => "  , ") ++ fst e) (numbered es) ++
-  [ "  ]"
-  , ""
-  , "||| Decode a 0-based `" ++ type ++ "` tag in O(1)."
-  , "public export"
-  , fromFn ++ " : Bits8 -> Maybe " ++ type
-  , fromFn ++ " b = index1 " ++ table ++ " <$> checkIndex " ++ show (length es) ++ " (cast b)"
-  , ""
   , "||| Flat `TokTag` constants for `" ++ type ++ "`."
   ] ++
   concatMap (\(i, e) =>
     let cname = prefixStr ++ upperSnake (fst e) in
     [ "public export", cname ++ " : Bits8", cname ++ " = " ++ show (base + i) ]) (numbered es)
-
--- Emit a 256-entry `Vector 256 Bits8` operator-byte table and O(1) `isOpByte : Bits8 -> Bool`.
-opByteDefs : List String
-opByteDefs =
-  let opChars = unpack operatorCharacters
-      opBytes = map ord opChars
-      row : Nat -> String
-      row r =
-        let vals = map (\c => let b = cast {to = Int} (r * 16 + c) in if elem b opBytes then "1" else "0") [0 .. 15] in
-        (if r == 0 then "  [ " else "  , ") ++ joinBy ", " vals
-  in [ ""
-     , "||| 256-entry byte classification table: 1 iff the byte is an operator character."
-     , "public export"
-     , "opByteTable : Vector 256 Bits8"
-     , "opByteTable = fromList"
-     ] ++ map row [0 .. 15] ++
-     [ "  ]"
-     , ""
-     , "||| Whether an ASCII byte is one an operator is spelled of (O(1), zero allocation)."
-     , "public export"
-     , "isOpByte : Bits8 -> Bool"
-     ] ++ map (\ch => "isOpByte " ++ byteHex ch ++ " = True") opChars ++
-     [ "isOpByte _ = False" ]
 
 -- The class the first character of a text gives it, as `identClasses`
 -- says: the first class one of whose initials the character is, `Other`
@@ -251,10 +204,10 @@ classNames : List String
 classNames = map fst identClasses ++ ["Other"]
 
 -- The classes of identifiers (`identClasses`): the type, its equality, the
--- characters of operators, the class a first character gives, printed from
--- the same table `classOfText` reads, and each known identifier's.
-classes : List Entry -> List String
-classes es
+-- characters of operators, and the class a first character gives, printed
+-- from the same table `classOfText` reads.
+classes : List String
+classes
     = [ "", "||| The class the first character of an identifier's text gives it."
       , "public export", "data IdentClass" ] ++
       map alternative (numbered classNames) ++
@@ -263,16 +216,14 @@ classes es
       [ "  _ == _ = False"
       , "", "||| Whether a character is one an operator is spelled of."
       , "public export"
-      , "isOpChar : Char -> Bool"
-      , "isOpChar c = let o = ord c in o >= 0 && o < 256 && isOpByte (cast o)"
+      , "isOpChar : Char -> Bool" ] ++
+      map (\c => "isOpChar " ++ show c ++ " = True") (unpack operatorCharacters) ++
+      [ "isOpChar _ = False"
       , "", "||| The class a text whose first character is this one has."
       , "public export", "initialClass : Char -> IdentClass"
       , "initialClass c" ] ++
       map test (numbered identClasses) ++
-      [ "      else Other"
-      , "", "||| The class of a known identifier, its text's."
-      , "public export", "knownClass : Known -> IdentClass" ] ++
-      map (\e => "knownClass " ++ fst e ++ " = " ++ classOfText (snd e)) es
+      [ "      else Other" ]
   where
     alternative : (Nat, String) -> String
     alternative (Z, c) = "  = " ++ c
@@ -287,9 +238,9 @@ classes es
     test (i, (c, is)) = (case i of Z => "    = if "; S _ => "      else if ") ++
                         joinBy " || " (map condition is) ++ " then " ++ c
 
--- `Core.Name.Known`: the identifiers, how each is spelled, the id each has
--- in every session's table, the identifier at an id, the first id no
--- identifier has, and the classes their texts give identifiers.
+-- `Core.Name.Known`: the identifiers, the classes their texts give
+-- identifiers, what is fixed of each identifier, the identifier at an id,
+-- and the first id no identifier has.
 knownModule : List Entry -> String
 knownModule es
     = unlines $
@@ -309,13 +260,27 @@ knownModule es
         , ""
         ] ++
         enumeration "Known" es ++
-        byConstructor "spelling" "Known -> String" "How the identifier is spelled."
-                      (\_, e => literal (snd e)) es ++
-        numbering "ordinal" "fromOrdinal" "Known"
-                  "The identifier's id in every session's table."
-                  "The known identifier at an id, if the id is one." es ++
-        opByteDefs ++
-        classes es ++
+        classes ++
+        [ ""
+        , "||| What is fixed of a known identifier: its id in every session's table"
+        , "||| (its ordinal), its text, and the class its text gives it."
+        , "public export"
+        , "data KnownIdent = MkKnownIdent Int String IdentClass"
+        ] ++
+        byConstructor "knownIdent" "Known -> KnownIdent" "What is fixed of the identifier."
+                      (\i, e => "MkKnownIdent " ++ show i ++ " " ++ literal (snd e) ++ " " ++ classOfText (snd e)) es ++
+        [ ""
+        , "||| The identifier's id in every session's table."
+        , "public export"
+        , "ordinal : Known -> Int"
+        , "ordinal k = let MkKnownIdent i _ _ = knownIdent k in i"
+        , ""
+        , "||| How the identifier is spelled."
+        , "public export"
+        , "spelling : Known -> String"
+        , "spelling k = let MkKnownIdent _ s _ = knownIdent k in s"
+        ] ++
+        atPosition "fromOrdinal" "Known" "The known identifier at an id, if the id is one." es ++
         [ ""
         , "||| The first id a text the vocabulary does not spell gets."
         , "public export"
@@ -323,27 +288,14 @@ knownModule es
         , "knownCount = " ++ show (length es)
         ]
 
--- An enumeration the lexer reads from text: the type, how the source
--- writes each, the one a text spells, and their equality.
-lexed : (type, noun, text, from : String) -> List Entry -> List String
-lexed type noun text from es
+-- An enumeration the lexer reads from text: the type, and how the source
+-- writes each.
+lexed : (type, noun, text : String) -> List Entry -> List String
+lexed type noun text es
     = [ "", "||| A " ++ noun ++ " the language reserves." ] ++
       enumeration type es ++
       byConstructor text (type ++ " -> String") ("How the source writes a " ++ noun ++ ".")
-                    (\_, e => literal (snd e)) es ++
-      [ ""
-      , "||| The " ++ noun ++ " a text spells, if it spells one."
-      , "public export"
-      , from ++ " : String -> Maybe " ++ type
-      ] ++
-      map (\e => from ++ " " ++ literal (snd e) ++ " = Just " ++ fst e) es ++
-      [ from ++ " _ = Nothing"
-      , ""
-      , "public export"
-      , "Eq " ++ type ++ " where"
-      ] ++
-      map (\e => "  " ++ fst e ++ " == " ++ fst e ++ " = True") es ++
-      [ "  _ == _ = False" ]
+                    (\_, e => literal (snd e)) es
 
 -- `Parser.Lexer.Reserved`: the words and the symbols the language
 -- reserves.
@@ -356,7 +308,6 @@ reservedModule ws ss
         , "||| kinds, never text."
         , "module Parser.Lexer.Reserved"
         , ""
-        , "import Array"
         , "import Data.Bits"
         , "import Typecomb.Core.Cursor"
         , ""
@@ -367,12 +318,12 @@ reservedModule ws ss
         , "TokTag : Type"
         , "TokTag = Bits8"
         ] ++
-        lexed "Keyword" "word" "keywordText" "keywordOf" ws ++
+        lexed "Keyword" "word" "keywordText" ws ++
         bufMatcher "keywordOfBuf" "Keyword" "word" ws ++
-        tokNumbering "keywordTag" "keywordTokTag" "keywordAt" "tokKwBase" 32 "Keyword" "TOK_" ws ++
-        lexed "Reserved" "symbol" "reservedText" "reservedOf" ss ++
+        tokNumbering "keywordTokTag" "tokKwBase" 32 "Keyword" "TOK_" ws ++
+        lexed "Reserved" "symbol" "reservedText" ss ++
         bufMatcher "reservedOfBuf" "Reserved" "symbol" ss ++
-        tokNumbering "reservedTag" "reservedTokTag" "reservedAt" "tokSymBase" (32 + length ws) "Reserved" "TOK_" ss
+        tokNumbering "reservedTokTag" "tokSymBase" (32 + length ws) "Reserved" "TOK_" ss
 
 -- `Parser.Lexer.Pragma`: the pragmas, how the source writes each, the one
 -- a text spells, their equality, and each one's tag in a TTC with its
@@ -394,11 +345,11 @@ pragmaModule ps
         , ""
         , "%default total"
         ] ++
-        lexed "KwPragma" "pragma" "spelling" "pragmaOf" ps ++
+        lexed "KwPragma" "pragma" "spelling" ps ++
         bufMatcher "pragmaOfBuf" "KwPragma" "pragma" ps ++
-        numbering "pragmaTag" "pragmaAt" "KwPragma"
-                  "The pragma's tag in a TTC."
-                  "The pragma at a tag, if the tag is one." ps
+        byConstructor "pragmaTag" "KwPragma -> Int" "The pragma's tag in a TTC." (\i, _ => show i) ps ++
+        atPosition "pragmaAt" "KwPragma" "The pragma at a tag, if the tag is one." ps ++
+        [ "", "public export", "Eq KwPragma where", "  p == q = pragmaTag p == pragmaTag q" ]
 
 -- `Parser.Lexer.Property`: the properties of a package description, how
 -- the description writes each, the one a word spells, and their equality. A
@@ -419,7 +370,10 @@ propertyModule ps
         , ""
         , "%default total"
         ] ++
-        lexed "Property" "property" "propertySpelling" "propertyOf" ps ++
+        lexed "Property" "property" "propertySpelling" ps ++
+        [ "", "public export", "Eq Property where" ] ++
+        map (\e => "  " ++ fst e ++ " == " ++ fst e ++ " = True") ps ++
+        [ "  _ == _ = False" ] ++
         bufMatcher "propertyOfBuf" "Property" "property" ps
 
 ||| Each module the vocabularies define: its path under the checkout's

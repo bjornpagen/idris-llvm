@@ -207,7 +207,7 @@ trusted = visit NameMap.empty
       True <- isProofTermTrusted (Ref EmptyFC Func n) | False => pure False
       maybe (pure ()) (\m => const () <$> installedKey EmptyFC m) (sourceOf gd.location)
       let next = insert n () seen
-      let rest = refs ++ keys (refersTo gd) ++ work
+      let rest = refs ++ map fst (refersTo gd) ++ work
       case gd.definition of
         TCon _ _ _ fl _ cs _ => if fl.external then pure False else visit next (fromMaybe [] cs ++ rest)
         _ => visit next rest

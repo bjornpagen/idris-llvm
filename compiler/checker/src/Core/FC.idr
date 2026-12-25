@@ -4,7 +4,6 @@ module Core.FC
 
 import Core.Name.Namespace
 
-import Data.Maybe
 import Libraries.Text.Bounded
 import Libraries.Text.PrettyPrint.Prettyprinter
 
@@ -82,11 +81,6 @@ NonEmptyFC = (OriginDesc, FilePos, FilePos)
 ------------------------------------------------------------------------
 -- Conversion between NonEmptyFC and FC
 
-||| NonEmptyFC always embeds into FC
-export
-justFC : NonEmptyFC -> FC
-justFC (fname, start, end) = MkFC fname start end
-
 ||| A view checking whether an arbitrary FC happens to be non-empty
 export
 isNonEmptyFC : FC -> Maybe NonEmptyFC
@@ -101,35 +95,6 @@ virtualiseFC (MkFC fn start end) = MkVirtualFC fn start end
 virtualiseFC fc = fc
 
 ------------------------------------------------------------------------
--- Projections
-
-export
-origin : NonEmptyFC -> OriginDesc
-origin (fn, _, _) = fn
-
-startPos : NonEmptyFC -> FilePos
-startPos (_, s, _) = s
-
-export
-startLine : NonEmptyFC -> Int
-startLine = fst . startPos
-
-export
-startCol : NonEmptyFC -> Int
-startCol = snd . startPos
-
-endPos : NonEmptyFC -> FilePos
-endPos (_, _, e) = e
-
-export
-endLine : NonEmptyFC -> Int
-endLine = fst . endPos
-
-export
-endCol : NonEmptyFC -> Int
-endCol = snd . endPos
-
-------------------------------------------------------------------------
 -- Smart constructors
 
 -- A value parsed from no input is nowhere.
@@ -141,22 +106,8 @@ boundToFC mbModIdent b
            Nothing => EmptyFC
 
 export
-(.toFC) : (o : OriginDesc) => WithBounds t -> FC
-x.toFC = boundToFC o x
-
-export
 boundToFC' : OriginDesc -> Bounds -> FC
 boundToFC' mbModIdent b = MkFC mbModIdent (startBounds b) (endBounds b)
-
-------------------------------------------------------------------------
--- Predicates
-
---- Return whether a given file position is within the file context (assuming we're
---- in the right file)
-export
-within : FilePos -> NonEmptyFC -> Bool
-within (x, y) (_, start, end)
-   = (x, y) >= start && (x, y) <= end
 
 ------------------------------------------------------------------------
 -- Constant values
@@ -174,9 +125,6 @@ mergeFC (MkFC fname1 start1 end1) (MkFC fname2 start2 end2) =
   then Just $ MkFC fname1 (min start1 start2) (max end1 end2)
   else Nothing
 mergeFC _ _ = Nothing
-
-
-%name FC fc
 
 ------------------------------------------------------------------------
 -- Instances

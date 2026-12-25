@@ -15,6 +15,7 @@ import TTImp.BindImplicits
 import TTImp.Elab.Check
 import TTImp.Elab.Utils
 import TTImp.Elab
+import TTImp.ProcessType
 import TTImp.TTImp
 
 import Data.Vect
@@ -96,19 +97,17 @@ checkCon {vars} opts nest env vis tn_in tn ty_raw
          log "declare.data.constructor" 5 $ "Checking constructor type " ++ show cn ++ " : " ++ show ty_raw
          log "declare.data.constructor" 10 $ "Updated " ++ show (tn_in, tn)
 
-         -- Check 'cn' is undefined
-         Nothing <- lookupCtxtExact cn (gamma !(get Ctxt))
-             | Just gdef => throw (AlreadyDefined fc cn)
+         idx <- undefinedEntry fc cn
          u <- uniVar fc
          ty <-
              wrapErrorC opts (InCon cn_in) $
-                   checkTerm !(resolveName cn) InType opts nest env
+                   checkTerm idx InType opts nest env
                               (IBindHere fc (PI erased) ty_raw)
                               (gType fc u)
 
          -- Check 'ty' returns something in the right family
          checkFamily fc cn tn env !(nf !(get Ctxt) env ty)
-         let fullty = abstractEnvType fc env ty
+         let fullty = abstractFullEnvType fc env ty
          logTermNF "declare.data.constructor" 5 ("Constructor " ++ show cn) Env.empty fullty
 
          traverse_ addToSave (keys (getMetas ty))
@@ -308,17 +307,14 @@ processDataLater {vars} eopts nest env fc def_vis mbtot dfc n_in ty_raw
     = do n <- inCurrentNS n_in
          ty_raw <- bindTypeNames fc [] (toList vars) ty_raw
 
-         -- Check 'n' is undefined
-         Nothing <- lookupCtxtExact n (gamma !(get Ctxt))
-             | Just gdef => throw (AlreadyDefined fc n)
-
+         idx <- undefinedEntry fc n
          u <- uniVar fc
          (ty, _) <-
              wrapErrorC eopts (InCon $ MkFCVal dfc n) $
-                    elabTerm !(resolveName n) InType eopts nest env
+                    elabTerm idx InType eopts nest env
                               (IBindHere fc (PI erased) ty_raw)
                               (Just (gType dfc u))
-         let fullty = abstractEnvType dfc env ty
+         let fullty = abstractFullEnvType dfc env ty
          logTermNF "declare.data" 5 ("data " ++ show n) Env.empty fullty
 
          checkIsType fc n env !(nf !(get Ctxt) env ty)
@@ -370,7 +366,7 @@ processDataDef {vars} eopts nest env fc def_vis mbtot dfc n_in mty_raw opts cons
                                 (Just (gType dfc u))
            checkIsType fc n env !(nf !(get Ctxt) env ty)
 
-           pure (keys (getMetas ty), abstractEnvType dfc env ty)
+           pure (keys (getMetas ty), abstractFullEnvType dfc env ty)
 
          let metas = maybe empty fst mmetasfullty
          let mfullty = map snd mmetasfullty

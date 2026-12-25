@@ -585,7 +585,7 @@ mutual
       checkArgs : List (Term vars) -> List (Term vars) -> Core SizeChange
       checkArgs Nil Nil = pure Same
       checkArgs rest Nil = case t of
-          Local _ _ idx p => do ty <- normalise defs env (binderType (getBinder p env))
+          Local _ _ idx p => do ty <- normalise defs env !(getTerm (gnfLocal p env))
                                 pure $ if !(noLarger defs 0 ty rest) then Same else Unknown
           _ => pure Unknown
       checkArgs (s :: ss) (t :: ts) = if sizeEq s t then checkArgs ss ts else pure Unknown

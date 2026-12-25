@@ -6,7 +6,6 @@ import Core.Context
 import Core.Env
 import public Core.Evaluation
 
-import Data.List.Quantifiers
 import Libraries.Data.List.SizeOf
 
 %default total

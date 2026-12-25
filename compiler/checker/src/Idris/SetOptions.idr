@@ -3,25 +3,20 @@
 module Idris.SetOptions
 
 import Core.Binary
+import Core.Context
 import Core.Directory
-import Core.Unify
+import Core.Options
 import Libraries.Utils.Path
-import Libraries.Data.List.Extra
 
 import Idris.CommandLine
 import Idris.Package.Types
-import Idris.Parser
-import Idris.Pretty
-import Idris.ProcessIdr
-import Idris.REPL.Common
-import Idris.Syntax
-import Idris.Version
 
+import Data.List
 import Data.List1
+import Data.Maybe
 import Data.String
 import Libraries.Utils.String
 
-import System
 import System.Directory
 import System.File
 

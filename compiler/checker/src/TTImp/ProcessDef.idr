@@ -25,7 +25,6 @@ import TTImp.Elab.Delayed
 import TTImp.Elab.Utils
 import TTImp.Impossible
 import TTImp.TTImp
-import TTImp.TTImp.Functor
 import TTImp.ProcessType
 import TTImp.Unelab
 import TTImp.WithClause
@@ -291,7 +290,6 @@ checkAlone : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> {auto dl :
              Int -> RigCount -> ClosedTerm -> Core Alone
 checkAlone n mult tm
     = do itm <- unelabNoPatvars Env.empty tm
-         let itm = map rawName itm
          -- Whether the clause is impossible is a question: what checking
          -- it did is taken back, whatever the answer.
          tried <- speculate [dl]
@@ -442,7 +440,7 @@ checkClauseLHS mult n opts nest env fc lhs_in
                   | _ => pure ()
              STerm _ soln <- treeOf body
                   | _ => pure ()
-             soln <- normaliseHoles defs Env.empty soln
+             soln <- normaliseOpts ({ asPatterns := RemovesAs } withHoles) defs Env.empty soln
              when !(Core.Core.anyM (isPattern before) (foldMetas (\_, j, js => j :: js) [] soln)) $
                 throw (BadDotPattern fc Env.empty NotConstructor soln soln)
 
@@ -726,7 +724,7 @@ calcRefs at fn
          let metas = CaseTree.getMetas tree_ct
          traverse_ addToSave (keys metas)
          let refs = addRefs at metas tree_ct
-         ignore $ addDef fn ({ refersToM := Just refs } gdef)
+         ignore $ addDef fn ({ refersToM := Just (NameMap.toList refs) } gdef)
          traverse_ (calcRefs at) (keys refs ++ keys (getRefs at gdef.type))
 
 warnUnreachable : {auto c : Ref Ctxt Defs} ->
@@ -896,7 +894,7 @@ processDef opts nest env fc n_in cs_in
     -- is refuted, anything standing at its other places.
     getClause : Int -> RigCount -> Either RawImp Clause -> Core (Maybe Clause)
     getClause n mult (Left rawlhs)
-        = catch (do lhsp <- getImpossibleTerm env nest rawlhs
+        = catch (do lhsp <- getImpossibleTerm nest rawlhs
                     (_, alone) <- tested (CompileTime mult CheckingCoverage) (Resolved n) noneUnified
                                     !(patsOf (Resolved n) lhsp)
                     Refuted <- checkAlone n mult (lhsOf fc n alone) | _ => pure Nothing

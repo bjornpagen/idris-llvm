@@ -258,16 +258,14 @@ collectCtorEqualities ctorTy scrutTy =
       concatMap (\(bp2, t2) => if bp == bp2 then injectiveEqualities t1 t2 else []) rs ++ pairEqual rs
 
 ||| Extract `Equal lhs rhs` field types from a constructor's Pi telescope,
-||| expressing references to earlier constructor binders `j` as `Ref Bound (MN Kx j)`
-||| (adjusted by `- skipped`). Only keeps equalities whose referenced binders all
-||| survive `skipped`.
+||| expressing references to earlier constructor binders `j` as `Ref Bound (MN Kx j)`.
 public export covering
-ctorEqWitnesses : Nat -> ClosedTerm -> List (ClosedTerm, ClosedTerm)
-ctorEqWitnesses skipped = go 0 []
+ctorEqWitnesses : ClosedTerm -> List (ClosedTerm, ClosedTerm)
+ctorEqWitnesses = go 0 []
   where
-    closeEarlier : {0 vs : Scope} -> Nat -> List (Maybe ClosedTerm) -> Term vs -> Maybe ClosedTerm
+    closeEarlier : {0 vs : Scope} -> Nat -> List ClosedTerm -> Term vs -> Maybe ClosedTerm
     closeEarlier d env (Local _ _ k _) =
-      if k >= d then join (getAt (minus k d) env) else Nothing
+      if k >= d then getAt (minus k d) env else Nothing
     closeEarlier d env (Ref fc nt n) = Just (Ref fc nt n)
     closeEarlier d env (App fc f a) = [| App (pure fc) (closeEarlier d env f) (closeEarlier d env a) |]
     closeEarlier d env (As fc u a p) = [| As (pure fc) (pure u) (closeEarlier d env a) (closeEarlier d env p) |]
@@ -292,16 +290,13 @@ ctorEqWitnesses skipped = go 0 []
         _                             => Nothing
       _ => Nothing
 
-    go : {0 vs : Scope} -> Nat -> List (Maybe ClosedTerm) -> Term vs -> List (ClosedTerm, ClosedTerm)
+    go : {0 vs : Scope} -> Nat -> List ClosedTerm -> Term vs -> List (ClosedTerm, ClosedTerm)
     go pos env (Bind _ _ (Pi _ _ _ dom) sc) =
-      let refHere = if pos >= skipped
-                      then Just (Ref EmptyFC Bound (MN (known Kx) (cast (minus pos skipped))))
-                      else Nothing
-          here = case eqSides dom of
+      let here = case eqSides dom of
                    Just (lhs, rhs) =>
                      maybe [] (\p => [p]) [| MkPair (closeEarlier 0 env lhs) (closeEarlier 0 env rhs) |]
                    Nothing => []
-      in here ++ go (S pos) (refHere :: env) sc
+      in here ++ go (S pos) (Ref EmptyFC Bound (MN (known Kx) (cast pos)) :: env) sc
     go _ _ _ = []
 
 ||| Match a constructor's return type against a closed scrutinee type to recover

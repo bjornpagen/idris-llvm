@@ -214,7 +214,7 @@ updatedRecord fc env rec grecty
            Nothing => case rec of
              IVar _ v => case defined v env of
                Just (MkIsDefined _ p) =>
-                 case getRecordType env !(getNF (gnf env (binderType (getBinder p env)))) of
+                 case getRecordType env !(getNF (gnfLocal p env)) of
                       Just n => pure n
                       Nothing => throw (RecordTypeNeeded fc env)
                Nothing => throw (RecordTypeNeeded fc env)

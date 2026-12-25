@@ -14,7 +14,6 @@
 module Core.WithData
 
 import Core.TT
-import Libraries.Text.Bounded
 
 %default total
 
@@ -81,24 +80,6 @@ record WithNameOpts a where
   opts : List DataOpt
   val : a
 
-||| A payload with a quantity and perhaps a name (a binder read back from a type).
-public export
-record WithRigMName a where
-  constructor MkWithRigMName
-  rig : RigCount
-  mName : Maybe (WithFC Name)
-  val : a
-
-||| A payload with its location, a quantity and perhaps a name (a binder of a
-||| constructor's type).
-public export
-record WithFCRigMName a where
-  constructor MkWithFCRigMName
-  fc : FC
-  rig : RigCount
-  mName : Maybe (WithFC Name)
-  val : a
-
 ||| A payload with documentation and its location (a constructor's name).
 public export
 record WithDocFC a where
@@ -129,24 +110,12 @@ record WithNameRigTot a where
   val : a
 
 ------------------------------------------------------------------------------------------
--- Each combination is functorial in its payload only
+-- The combinations mapped over, each in its payload only
 ------------------------------------------------------------------------------------------
 
 export
 Functor WithFC where
   map f (MkFCVal fc x) = MkFCVal fc (f x)
-
-export
-Functor WithName where
-  map f (MkWithName n x) = MkWithName n (f x)
-
-export
-Functor WithFCTyName where
-  map f (MkWithFCTyName fc n x) = MkWithFCTyName fc n (f x)
-
-export
-Functor WithFCNameArity where
-  map f (MkWithFCNameArity fc n a x) = MkWithFCNameArity fc n a (f x)
 
 export
 Functor WithRigName where
@@ -160,26 +129,6 @@ export
 Functor WithNameOpts where
   map f (MkWithNameOpts n o x) = MkWithNameOpts n o (f x)
 
-export
-Functor WithRigMName where
-  map f (MkWithRigMName r n x) = MkWithRigMName r n (f x)
-
-export
-Functor WithFCRigMName where
-  map f (MkWithFCRigMName fc r n x) = MkWithFCRigMName fc r n (f x)
-
-export
-Functor WithDocFC where
-  map f (MkWithDocFC d fc x) = MkWithDocFC d fc (f x)
-
-export
-Functor WithFCDocRigNames where
-  map f (MkWithFCDocRigNames fc d r ns x) = MkWithFCDocRigNames fc d r ns (f x)
-
-export
-Functor WithNameRigTot where
-  map f (MkWithNameRigTot n r t x) = MkWithNameRigTot n r t (f x)
-
 ------------------------------------------------------------------------------------------
 -- Location
 ------------------------------------------------------------------------------------------
@@ -192,10 +141,6 @@ setFC fc' = { fc := fc' }
 %inline export
 NoFC : a -> WithFC a
 NoFC = MkFCVal EmptyFC
-
-export
-(.withFC) : (o : OriginDesc) => WithBounds t -> WithFC t
-x.withFC = MkFCVal x.toFC x.val
 
 ------------------------------------------------------------------------------------------
 -- Names
@@ -226,14 +171,6 @@ doc :+ MkFCVal fc x = MkWithDocFC doc fc x
 export
 undocumented : WithFC a -> WithDocFC a
 undocumented x = "" :+ x
-
-------------------------------------------------------------------------------------------
--- Distribution over List
-------------------------------------------------------------------------------------------
-
-export
-distribData : WithFC (List a) -> List (WithFC a)
-distribData x = map (MkFCVal x.fc) x.val
 
 ------------------------------------------------------------------------------------------
 -- Equality: the payload, then the location

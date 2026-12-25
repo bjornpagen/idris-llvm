@@ -34,12 +34,17 @@ used idx _ = False
 public export
 data UnelabMode
      = Full
-     | NoSugar Bool -- uniqify names
+     -- Whether to uniqify names, and what to write where a hole is
+     | NoSugar Bool (FC -> Ident -> RawImp)
      | ImplicitHoles
+
+holeIn : UnelabMode -> FC -> Ident -> RawImp
+holeIn (NoSugar _ hole) = hole
+holeIn _ = IHole
 
 ||| The name a binder is written with under the names in scope.
 binderName : {auto c : Ref Ctxt Defs} -> UnelabMode -> Scope -> Name -> Core Name
-binderName (NoSugar True) vs n = uniqueLocal vs n
+binderName (NoSugar True _) vs n = uniqueLocal vs n
     where
       -- A machine name spelled as the name shows: by the name's own
       -- identifier where that is all it shows, and otherwise by the text
@@ -86,7 +91,7 @@ mutual
                Env Term vars ->
                Name ->
                List (Term vars) ->
-               Core (Maybe IRawImp)
+               Core (Maybe RawImp)
   unelabCase env n args
       = do defs <- get Ctxt
            Just glob <- lookupCtxtExact n (gamma defs)
@@ -145,7 +150,7 @@ mutual
       mkClause : FC -> Nat ->
                  List (Term vars) ->
                  (vs ** (Env Term vs, Term vs, Term vs)) ->
-                 Core (Maybe IImpClause)
+                 Core (Maybe ImpClause)
       mkClause fc argpos args (vs ** (clauseEnv, lhs, rhs))
           = do logTerm "unelab.case.clause" 20 "Unelaborating clause" lhs
                let patArgs = snd (getFnArgs lhs)
@@ -166,7 +171,7 @@ mutual
       ||| Once we have the scrutinee `e`, we can form `case e of` and so focus
       ||| on manufacturing the clauses.
       mkCase : List (vs ** (Env Term vs, Term vs, Term vs)) ->
-               (argpos : Nat) -> List (Term vars) -> Core (Maybe IRawImp)
+               (argpos : Nat) -> List (Term vars) -> Core (Maybe RawImp)
       mkCase pats argpos args
           = do unless (null args) $ log "unelab.case.clause" 20 $
                  unwords $ "Ignoring" :: map show args
@@ -186,18 +191,18 @@ mutual
              (umode : UnelabMode) ->
              (nest : List (Name, Nat)) ->
              Env Term vars -> Term vars ->
-             Core IRawImp
+             Core RawImp
   unelabTm umode nest env (Local fc _ idx p)
       = do let nm = nameAt p
            log "unelab.case" 20 $ "Found local name: " ++ show nm
-           pure (IVar fc (MkKindedName (Just Bound) nm nm))
-  unelabTm umode nest env (Ref fc nt n) = fst <$> unelabRef umode fc nt n
+           pure (IVar fc nm)
+  unelabTm umode nest env (Ref fc _ n) = fst <$> unelabRef umode fc n
   unelabTm umode nest env (Meta fc n i args)
       = do def <- lookupDefExact (Resolved i) (gamma !(get Ctxt))
            case (def, umode) of
                 (Nothing, ImplicitHoles) => pure (Implicit fc True)
                 (Just (BySearch {}), _) => pure (ISearch fc)
-                _ => IHole fc <$> rootIdent n
+                _ => holeIn umode fc <$> rootIdent n
   unelabTm umode nest env (Bind fc x b sc)
       = do x' <- binderName umode vars x
            let sc : Term (x' :: vars) = compat sc
@@ -208,7 +213,7 @@ mutual
       = do tm' <- unelabTm umode nest env tm
            p' <- unelabTm umode nest env p
            case (umode, p') of
-                (NoSugar _, IVar _ n) => pure (IAs fc (getLoc p) s n.rawName tm')
+                (NoSugar _ _, IVar _ n) => pure (IAs fc (getLoc p) s n tm')
                 _ => pure tm'
   unelabTm umode nest env (TDelayed fc r tm) = IDelayed fc r <$> unelabTm umode nest env tm
   unelabTm umode nest env (TDelay fc r _ tm) = IDelay fc <$> unelabTm umode nest env tm
@@ -220,26 +225,25 @@ mutual
 
   -- A global's name, and the type it is declared with.
   unelabRef : {auto c : Ref Ctxt Defs} ->
-              UnelabMode -> FC -> NameType -> Name ->
-              Core (IRawImp, Maybe ClosedTerm)
-  unelabRef umode fc nt n
+              UnelabMode -> FC -> Name ->
+              Core (RawImp, Maybe ClosedTerm)
+  unelabRef umode fc n
       = do defs <- get Ctxt
            Just ty <- lookupTyExact n (gamma defs)
                | Nothing => case umode of
                                  ImplicitHoles => pure (Implicit fc True, Nothing)
-                                 _ => pure (IVar fc (MkKindedName (Just nt) n n), Nothing)
+                                 _ => pure (IVar fc n, Nothing)
            fn <- getFullName n
            n' <- case umode of
-                      NoSugar _ => pure fn
                       -- Read back: a full name could find another past `%hide`.
                       ImplicitHoles => toResolvedNames n
-                      Full => aliasName fn
+                      _ => pure fn
            log "unelab.var" 50 $
              unwords [ "Found name:", show n
                      , " (aka " ++ show fn ++ ")"
                      , "sugared to", show n'
                      ]
-           pure (IVar fc (MkKindedName (Just nt) fn n'), Just ty)
+           pure (IVar fc n', Just ty)
 
   -- A term that is applied: with it, how many of the arguments to come are
   -- the parameters of the block it is declared in, which are not written, and
@@ -250,13 +254,13 @@ mutual
              (umode : UnelabMode) ->
              (nest : List (Name, Nat)) ->
              Env Term vars -> Term vars ->
-             Core (IRawImp, Nat, NF vars)
-  unelabFn umode nest env (Ref fc nt n)
-      = do (tm, ty) <- unelabRef umode fc nt n
+             Core (RawImp, Nat, NF vars)
+  unelabFn umode nest env (Ref fc _ n)
+      = do (tm, ty) <- unelabRef umode fc n
            defs <- get Ctxt
            fnty <- maybe (pure (NErased fc Placeholder)) (nfClosed defs env) ty
            case tm of
-                IVar _ k => pure (tm, maybe 0 id (lookup k.rawName nest), fnty)
+                IVar _ k => pure (tm, maybe 0 id (lookup k nest), fnty)
                 _ => pure (tm, 0, fnty)
   unelabFn umode nest env (App fc fn arg)
       = do (tm, hidden, scope) <- unelabApp umode nest env fc fn arg
@@ -293,7 +297,7 @@ mutual
               (umode : UnelabMode) ->
               (nest : List (Name, Nat)) ->
               Env Term vars -> FC -> (fn, arg : Term vars) ->
-              Core (IRawImp, Nat, Maybe (ScopeClosure vars))
+              Core (RawImp, Nat, Maybe (ScopeClosure vars))
   unelabApp umode nest env fc fn arg
       = do Nothing <- caseBlock umode
              | Just tm => pure (tm, 0, Nothing)
@@ -311,7 +315,7 @@ mutual
                                       _ => IApp fc fn' arg'
                         pure (tm, 0, scope)
     where
-      caseBlock : UnelabMode -> Core (Maybe IRawImp)
+      caseBlock : UnelabMode -> Core (Maybe RawImp)
       caseBlock Full
           = do let (Ref _ _ fnName, args) = getFnArgs (App fc fn arg)
                      | _ => pure Nothing
@@ -325,8 +329,8 @@ mutual
                  (umode : UnelabMode) ->
                  (nest : List (Name, Nat)) ->
                  FC -> Env Term vars -> (x : Name) ->
-                 Binder (Term vars) -> Term (x :: vars) -> IRawImp ->
-                 Core IRawImp
+                 Binder (Term vars) -> Term (x :: vars) -> RawImp ->
+                 Core RawImp
   unelabBinder umode nest fc env x b sctm sc
       = case b of
              Lam _ rig p ty => pure (ILam fc rig !(PiInfo.traverse written p) (Just x) !(written ty) sc)
@@ -336,11 +340,11 @@ mutual
              PLet _ rig val ty => pure (ILet fc EmptyFC rig x !(written ty) !(written val) sc)
              PVTy {} => pure sc
     where
-      written : Term vars -> Core IRawImp
+      written : Term vars -> Core RawImp
       written = unelabTm umode nest env
 
       isNoSugar : UnelabMode -> Bool
-      isNoSugar (NoSugar _) = True
+      isNoSugar (NoSugar _ _) = True
       isNoSugar _ = False
 
       isDefImp : PiInfo t -> Bool
@@ -360,13 +364,13 @@ mutual
 export
 unelabUniqueBinders : {vars : _} ->
                       {auto c : Ref Ctxt Defs} ->
-                      Env Term vars -> Term vars -> Core IRawImp
-unelabUniqueBinders = unelabTm (NoSugar True) []
+                      Env Term vars -> Term vars -> Core RawImp
+unelabUniqueBinders = unelabTm (NoSugar True IHole) []
 
 export
 unelabNoPatvars : {vars : _} ->
                   {auto c : Ref Ctxt Defs} ->
-                  Env Term vars -> Term vars -> Core IRawImp
+                  Env Term vars -> Term vars -> Core RawImp
 unelabNoPatvars = unelabTm ImplicitHoles []
 
 export
@@ -375,10 +379,10 @@ unelabNest : {vars : _} ->
              UnelabMode ->
              List (Name, Nat) ->
              Env Term vars ->
-             Term vars -> Core IRawImp
+             Term vars -> Core RawImp
 unelabNest mode nest env (Meta fc n i args)
     = do mkn <- intern (nameRoot n ++ showScope args)
-         pure (IHole fc mkn)
+         pure (holeIn mode fc mkn)
   where
     toName : Term vars -> Maybe Name
     toName (Local _ _ idx p) = Just (nameAt p)
@@ -397,5 +401,5 @@ export
 unelab : {vars : _} ->
          {auto c : Ref Ctxt Defs} ->
          Env Term vars ->
-         Term vars -> Core IRawImp
+         Term vars -> Core RawImp
 unelab = unelabNest Full []

@@ -177,11 +177,6 @@ stripDelay tm = tm
 
 data TypeMatch = Concrete | Poly | NoMatch
 
-Show TypeMatch where
-  show Concrete = "Concrete"
-  show Poly = "Poly"
-  show NoMatch = "NoMatch"
-
 mutual
   mightMatchD : {auto c : Ref Ctxt Defs} ->
                 {vars : _} ->

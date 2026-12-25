@@ -89,9 +89,9 @@ installedKey loc ident = do
     Just (Just d) => pure d
     Just Nothing => throw (GenericMsg loc ("unresolved or cyclic interface " ++ show ident))
     Nothing => do
-      Right checked <- nsToPathWith defs.files !extraSearchDirectories loc ident | Left err => throw err
+      checked <- installedFile loc ident m
       file <- openTTC defs.gamma.idents checked.file
-      update Files @{defs.files} { images $= insert m.number file }
+      update Files @{defs.files} { found $= insert m.number checked, images $= insert m.number file }
       settle Nothing
       for_ (ttcHead file).headDepDigests $ \(child, expected) => do
         actual <- installedKey loc child
@@ -117,8 +117,8 @@ installedKey loc ident = do
 -- Builds the lazy walk for an unimported module without closing over
 -- `IORef Unimported` or `Ref Ctxt Defs`, keeping mutable references acyclic.
 walkUnimported : Ref Files ModuleFiles -> Ref Interned Idents ->
-                 List (String, Found) -> FC -> ModuleIdent -> IO WalkedModule
-walkUnimported files idents dirs loc imp =
+                 FC -> ModuleIdent -> IO WalkedModule
+walkUnimported files idents loc imp =
   coreRunLazy (\() => walk)
               (\err => dieWalk ("fatal: the definitions of " ++ show imp ++
                                 ", which the program reaches, cannot be read: " ++
@@ -131,10 +131,9 @@ walkUnimported files idents dirs loc imp =
       case toPrim (fPutStrLn stderr msg) w of
         MkIORes _ w' => toPrim (exitWith {a = WalkedModule} (ExitFailure 1)) w')
     walk : Core WalkedModule
-    walk = do Right checked <- nsToPathWith files dirs loc imp
-                | Left err => throw err
+    walk = do checked <- settledFile files loc imp
               file <- moduleFile files idents checked
-              let next = map (\m => (miAsNamespace m, walkUnimported files idents dirs loc m))
+              let next = map (\m => (miAsNamespace m, walkUnimported files idents loc m))
                              (map path file.imports)
               pure (MkWalkedModule file.definitions next)
 
@@ -146,33 +145,30 @@ walkUnimported files idents dirs loc imp =
     failure _ = "its TTC cannot be read"
 
 reachImport : {auto c : Ref Ctxt Defs} ->
-              List (String, Found) -> FC -> IORef Unimported -> ModuleIdent -> Core ()
-reachImport dirs loc here imp
+              FC -> IORef Unimported -> ModuleIdent -> Core ()
+reachImport loc here imp
     = do defs <- get Ctxt
          coreLift (modifyIORef here
                      (reachUnimported (miAsNamespace imp)
-                        (walkUnimported defs.files defs.gamma.idents dirs loc imp)))
+                        (walkUnimported defs.files defs.gamma.idents loc imp)))
 
 -- Load once per module, visibility and alias. A repeated public import
--- still makes the module visible in the current namespace. No import changes
--- the directories (`dirs`), so a load searches those it started with.
+-- still makes the module visible in the current namespace.
 readModule : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
              {auto s : Ref Syn SyntaxInfo} ->
-             (dirs : List (String, Found)) -> -- the session's `ttcSearchDirectories`
              (full : Bool) -> -- load everything transitively (needed for REPL and compiling)
              FC ->
              (visible : Bool) -> -- Is import visible to top level module?
              (imp : ModuleIdent) -> -- Module name to import
              (as : Namespace) -> -- Namespace to import into
              Core ()
-readModule dirs full loc vis imp as
+readModule full loc vis imp as
     = do defs <- get Ctxt
          let False = any (\l => l.ident == imp && l.reexported == vis && l.readAs == as)
                          (allImported defs)
              | True => when vis (setVisible (miAsNamespace imp))
-         Right checked <- nsToPathWith defs.files dirs loc imp
-               | Left err => throw err
+         checked <- settledFile defs.files loc imp
          (_, syn, more) <- readTTCAs False {extra = SyntaxInfo} loc imp vis as checked
          extendSyn syn
 
@@ -181,16 +177,16 @@ readModule dirs full loc vis imp as
          when vis $ setVisible (miAsNamespace imp)
          traverse_ (\ mimp =>
                        if reexport mimp || full
-                          then readModule dirs full loc (reexport mimp) (path mimp) (nameAs mimp)
-                          else reachImport dirs loc defs.gamma.unimported (path mimp)) more
+                          then readModule full loc (reexport mimp) (path mimp) (nameAs mimp)
+                          else reachImport loc defs.gamma.unimported (path mimp)) more
          setNS modNS
 
 readImport : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
              {auto s : Ref Syn SyntaxInfo} ->
-             List (String, Found) -> Bool -> Import -> Core ()
-readImport dirs full imp
-    = do readModule dirs full (loc imp) True (path imp) (nameAs imp)
+             Bool -> Import -> Core ()
+readImport full imp
+    = do readModule full (loc imp) True (path imp) (nameAs imp)
          addImported imp
 
 prelude : Import
@@ -225,9 +221,8 @@ readAsMain mainIdent source
          -- Read the main file's top level imported modules, so we have access
          -- to their names (and any of their public imports)
          ustm <- get UST
-         dirs <- ttcSearchDirectories
          traverse_ (\ mimp =>
-                       do readModule dirs True emptyFC True (path mimp) (nameAs mimp)
+                       do readModule True emptyFC True (path mimp) (nameAs mimp)
                           addImported ({ reexport := True } mimp)) more
 
          -- also load the prelude, if required, so that we have access to it
@@ -235,7 +230,7 @@ readAsMain mainIdent source
          -- import of the prelude the main module's TTC holds is among those
          -- above.
          when (not (noprelude !getSession)) $
-              readModule dirs True emptyFC True (nsAsModuleIdent preludeNS) preludeNS
+              readModule True emptyFC True (nsAsModuleIdent preludeNS) preludeNS
 
          -- We're in the namespace from the first TTC, so use the next name
          -- from that for the fresh metavariable name generation
@@ -317,8 +312,7 @@ processMod sourceFileName msg sourcebytes origin
         -- Note: We should only import .ttc - assumption is that there's
         -- a phase before this which builds the dependency graph
         logTime 2 "Reading imports" $ do
-           dirs <- ttcSearchDirectories
-           traverse_ (readImport dirs False) allImports
+           traverse_ (readImport False) allImports
            holdProgram mod.headerLoc (map path allImports)
 
         update Ctxt { currentNS := miAsNamespace ns, ownNS := miAsNamespace origin }

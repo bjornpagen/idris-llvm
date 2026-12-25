@@ -7,7 +7,6 @@ import Core.Env
 import Idris.Syntax
 
 import TTImp.TTImp
-import TTImp.TTImp.Functor
 import TTImp.Unelab
 import TTImp.Utils
 
@@ -258,8 +257,11 @@ bareName nm = case dropNS nm of
 mutual
   toPTerm : {auto c : Ref Ctxt Defs} ->
             {auto s : Ref Syn SyntaxInfo} ->
-            (prec : Nat) -> IRawImp -> Core IPTerm
-  toPTerm p (IVar fc nm) = do
+            (prec : Nat) -> RawImp -> Core IPTerm
+  toPTerm p (IVar fc n) = do
+    -- A name the context does not hold is a bound variable's.
+    def <- lookupCtxtExact n (gamma !(get Ctxt))
+    nm <- MkKindedName (Just (maybe Bound getDefNameType def)) n <$> aliasName n
     t <- if fullNamespace !(getPPrint)
       then shownRef fc nm
       else sugarApp <$> shownRef fc ({ rawName $= bareName } nm)
@@ -274,12 +276,10 @@ mutual
                    bracket p tyPrec (PPi fc rig Implicit n' arg' ret')
            else toPTerm p ret
     where
+      -- A binder that has a name is used, or was written with it.
       needsBind : Maybe Name -> Bool
       needsBind (Just nm@(UN (Basic _)))
-          = let ret = map rawName ret
-                ns = findBindableNames False [] ret
-                allNs = findAllNames [] ret in
-                (nm `elem` allNs) && not (nm `elem` (map Builtin.fst ns))
+          = not (nm `elem` map Builtin.fst (findBindableNames False [] ret))
       needsBind _ = False
   toPTerm p (IPi fc rig pt n arg ret)
       = do arg' <- toPTerm appPrec arg
@@ -372,7 +372,7 @@ mutual
   ||| An application without the implicit arguments it was given.
   toPTermApp : {auto c : Ref Ctxt Defs} ->
                {auto s : Ref Syn SyntaxInfo} ->
-               IRawImp -> Core IPTerm
+               RawImp -> Core IPTerm
   toPTermApp (IApp fc f a)
       = do f' <- toPTermApp f
            a' <- toPTerm argPrec a
@@ -382,7 +382,7 @@ mutual
 
   toPFieldUpdate : {auto c : Ref Ctxt Defs} ->
                    {auto s : Ref Syn SyntaxInfo} ->
-                   IFieldUpdate' KindedName -> Core (PFieldUpdate' KindedName)
+                   IFieldUpdate -> Core (PFieldUpdate' KindedName)
   toPFieldUpdate (ISetField p v)
       = do v' <- toPTerm startPrec v
            pure (PSetField p v')
@@ -392,7 +392,7 @@ mutual
 
   toPClause : {auto c : Ref Ctxt Defs} ->
               {auto s : Ref Syn SyntaxInfo} ->
-              ImpClause' KindedName -> Core (PClause' KindedName)
+              ImpClause -> Core (PClause' KindedName)
   toPClause (PatClause fc lhs rhs)
       = pure (MkPatClause fc !(toPTerm startPrec lhs)
                              !(toPTerm startPrec rhs)
@@ -417,5 +417,5 @@ resugar env tm
 export
 pterm : {auto c : Ref Ctxt Defs} ->
         {auto s : Ref Syn SyntaxInfo} ->
-        IRawImp -> Core IPTerm
+        RawImp -> Core IPTerm
 pterm = toPTerm startPrec

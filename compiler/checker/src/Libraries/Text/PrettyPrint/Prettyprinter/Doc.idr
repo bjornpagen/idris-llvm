@@ -5,7 +5,6 @@ module Libraries.Text.PrettyPrint.Prettyprinter.Doc
 import Data.List
 import public Data.List1
 import Data.String
-import Libraries.Data.String.Extra
 
 %default total
 
@@ -207,7 +206,7 @@ pretty0 = prettyBy absurd
 
 export
 Pretty Void String where
-  pretty str = let str' = if "\n" `isSuffixOf` str then dropLast 1 str else str in
+  pretty str = let str' = if "\n" `isSuffixOf` str then substr 0 (length str `minus` 1) str else str in
                    vsep $ map (\ l => if l == "" then Empty else Text l) $ lines str'
 
 export

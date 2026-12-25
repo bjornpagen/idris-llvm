@@ -225,35 +225,9 @@ convertErrorS : {vars : _} ->
 convertErrorS InOrder loc env x y = convertError loc env x y
 convertErrorS Swapped loc env x y = convertError loc env y x
 
--- All metavariable indices syntactically reachable in a term, including
--- default-implicit expressions, pattern-let values, and as-pattern LHS terms.
-mutual
-  termPiMetas : IntMap () -> PiInfo (Term vs) -> IntMap ()
-  termPiMetas acc (DefImplicit t) = termMetas acc t
-  termPiMetas acc _ = acc
-
-  termBinderMetas : IntMap () -> Binder (Term vs) -> IntMap ()
-  termBinderMetas acc (Lam _ _ p ty) = termMetas (termPiMetas acc p) ty
-  termBinderMetas acc (Let _ _ val ty) = termMetas (termMetas acc val) ty
-  termBinderMetas acc (Pi _ _ p ty) = termMetas (termPiMetas acc p) ty
-  termBinderMetas acc (PVar _ _ p ty) = termMetas (termPiMetas acc p) ty
-  termBinderMetas acc (PLet _ _ val ty) = termMetas (termMetas acc val) ty
-  termBinderMetas acc (PVTy _ _ ty) = termMetas acc ty
-
-  termListMetas : IntMap () -> List (Term vs) -> IntMap ()
-  termListMetas acc [] = acc
-  termListMetas acc (t :: ts) = termListMetas (termMetas acc t) ts
-
-  termMetas : IntMap () -> Term vs -> IntMap ()
-  termMetas acc (Meta _ _ i xs) = termListMetas (IntMap.insert i () acc) xs
-  termMetas acc (Bind _ _ b sc) = termMetas (termBinderMetas acc b) sc
-  termMetas acc (App _ f a) = termMetas (termMetas acc f) a
-  termMetas acc (As _ _ a p) = termMetas (termMetas acc a) p
-  termMetas acc (TDelayed _ _ t) = termMetas acc t
-  termMetas acc (TDelay _ _ ty t) = termMetas (termMetas acc ty) t
-  termMetas acc (TForce _ _ t) = termMetas acc t
-  termMetas acc (Erased _ (Dotted t)) = termMetas acc t
-  termMetas acc _ = acc
+-- The unknowns a term holds, by their entries, added to a set.
+termMetas : IntMap () -> Term vs -> IntMap ()
+termMetas = foldMetas (\_, i => IntMap.insert i ())
 
 -- The unsolved unknowns a term reaches, through the solutions of those
 -- solved: what a search on it waits for, and where the occurs check looks
@@ -394,7 +368,7 @@ mutual
 
 envMetas : IntMap () -> Env Term vs -> IntMap ()
 envMetas acc [] = acc
-envMetas acc (b :: bs) = envMetas (termBinderMetas acc b) bs
+envMetas acc (b :: bs) = envMetas (foldr (flip termMetas) acc b) bs
 
 -- Conservative, strictly linear check for whether a value or term requires
 -- full quote + unify (contains or could unfold to a metavariable, function
@@ -1040,7 +1014,7 @@ mutual
                            !(nfClosed defs env ty) [] (NDCon nfc n t a) args'
   -- A constant solution may still exist when the local head cannot be inverted.
   unifyHoleApp sides mode loc env mname mref margs margs' tm@(NApp nfc hd@(NLocal _ _ p) args')
-      = do ty <- nf !(get Ctxt) env (binderType (getBinder p env))
+      = do ty <- getNF (gnfLocal p env)
            recover [] (unifyInvertible sides (lower mode) loc env mname mref margs margs'
                                        ty [] (NApp nfc hd) args')
                       (\_ => postponeS sides loc mode "Postponing hole application" env
@@ -1227,8 +1201,8 @@ mutual
     where
       isPatternVar : {vs : _} -> Env Term vs -> Term vs -> Bool
       isPatternVar env (Local _ _ _ p)
-          = case getBinder p env of
-                 PVar {} => True
+          = case getBinderTail p env of
+                 MkBinderTail _ _ (PVar {}) _ => True
                  _ => False
       isPatternVar _ _ = False
 
@@ -1250,10 +1224,8 @@ mutual
                     | _ => pure False
                let False = implbind flags
                     | True => pure False
-               let kept = filter (\a => isJust (shrink a th)) args
-               let dropped = filter (\a => isNothing (shrink a th)) args
-               let (_ :: _) = dropped
-                    | [] => pure False
+               let (kept, dropped@(_ :: _)) = partition (\a => isJust (shrink a th)) args
+                    | _ => pure False
                let True = all (isPatternVar env) dropped
                     | False => pure False
                Just _ <- patternEnvTm env args

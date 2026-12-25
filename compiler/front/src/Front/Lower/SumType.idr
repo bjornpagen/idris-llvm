@@ -640,14 +640,13 @@ lookupIOUnwrapFnVisited visited rawF = do
       mHit <- walkTree body $ \leaf, tree => case tree of
         Case idx _ _ [ConCase cn _ cargs (STerm _ rhs)] => do
           Just spec <- lookupIONewtypeCon cn | Nothing => pure Nothing
-          let nArgs = length cargs; skipped = minus (S spec.numParams) nArgs
-          True <- pure (nArgs >= 1 && nArgs <= S spec.numParams && spec.fieldIdx >= skipped && idx < ar) | False => pure Nothing
-          let fieldPos = minus spec.fieldIdx skipped
+          let nArgs = length cargs
+          True <- pure (nArgs == S spec.numParams && idx < ar) | False => pure Nothing
           case !(leafTerm leaf rhs) of
-            Local _ _ rIdx _ => pure (if rIdx == fieldPos then Just (Left (idx, Nothing, spec)) else Nothing)
+            Local _ _ rIdx _ => pure (if rIdx == spec.fieldIdx then Just (Left (idx, Nothing, spec)) else Nothing)
             App _ (Local _ _ fIdx _) (Local _ _ stVarIdx _) =>
               let stParam = minus stVarIdx nArgs in
-              pure (if fIdx == fieldPos && stVarIdx >= nArgs && stParam < ar && stParam /= idx
+              pure (if fIdx == spec.fieldIdx && stVarIdx >= nArgs && stParam < ar && stParam /= idx
                       then Just (Left (idx, Just stParam, spec)) else Nothing)
             _ => pure Nothing
         STerm _ rhs => map Right . extractAliasArgs 0 <$> leafTerm leaf rhs
@@ -735,14 +734,14 @@ lookupIOBindFnVisited visited rawF = do
           Just (dAr, valIdx, tokIdx) <- (case classifyDataCon fullR of
             Just DCMkIORes => pure (Just (3, 1, 2))
             _ => map (\s => (s.dconArity, s.valIdx, s.tokIdx)) <$> lookupReceiptCon fullR) | Nothing => pure Nothing
-          let nArgs = length cargs; skipped = minus dAr nArgs
-          True <- pure (nArgs >= 2 && nArgs <= dAr && valIdx >= skipped && tokIdx >= skipped && scrutIdx < hAr) | False => pure Nothing
+          let nArgs = length cargs
+          True <- pure (nArgs == dAr && scrutIdx < hAr) | False => pure Nothing
           (Ref _ Func exec2, e2Args) <- unwindApp <$> leafTerm leaf hRhs | _ => pure Nothing
           Just (e2Ar, e2Act, e2St, _) <- lookupExecArity exec2 | Nothing => pure Nothing
           True <- pure (length e2Args == e2Ar) | False => pure Nothing
           (Just (App _ (Local _ _ kInH _) (Local _ _ vIdx _)), Just (Local _ _ tIdx _)) <- pure (getAt e2Act e2Args, getAt e2St e2Args) | _ => pure Nothing
           let hKIdx = minus kInH nArgs
-          pure (if vIdx == minus valIdx skipped && tIdx == minus tokIdx skipped && kInH >= nArgs && hKIdx < hAr && hKIdx /= scrutIdx
+          pure (if vIdx == valIdx && tIdx == tokIdx && kInH >= nArgs && hKIdx < hAr && hKIdx /= scrutIdx
                   then Just (scrutIdx, hKIdx) else Nothing)
         _ => pure Nothing) | Nothing => pure Nothing
       (\okH => if okH then Just (scrutIdx, hKIdx) else Nothing) <$> checkRigs True hAr scrutIdx hKIdx hdef.type

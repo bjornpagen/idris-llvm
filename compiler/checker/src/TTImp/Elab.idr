@@ -109,11 +109,9 @@ getRigNeeded _ = linear
 -- away (since solved holes don't get written to .tti)
 normaliseHoleTypes : {auto c : Ref Ctxt Defs} ->
                      {auto u : Ref UST UState} ->
-                     Core ()
-normaliseHoleTypes
-    = do ust <- get UST
-         let hs = keys (holes ust)
-         defs <- get Ctxt
+                     List Int -> Core ()
+normaliseHoleTypes hs
+    = do defs <- get Ctxt
          traverse_ (normaliseH defs) hs
   where
     updateType : Defs -> Int -> GlobalDef -> Core ()
@@ -234,13 +232,16 @@ elabTermSubMarked {vars} defining mode opts nest env env' sub tm ty
          -- elaboration that saved it. A case block's is nested in that
          -- one, which still holds every hole the block leaves, so the
          -- block leaves them to it: each block finishing every hole outside
-         -- it would read a nest's holes once for each block they are in.
+         -- it would read a nest's holes once for each block they are in. A
+         -- local definition's leaves, likewise, the holes it saved, which
+         -- are those of the elaboration directly around it.
          when (not incase) $
-           do normaliseHoleTypes
+           do hs <- getHoles
+              normaliseHoleTypes (filter (\h => isNothing (IntMap.lookup h oldhs)) (IntMap.keys hs))
               -- Put the current hole state back to what it was (minus
               -- anything which has been solved in the meantime)
-              hs <- getHoles
-              restoreHoles (addHoles empty hs (toList oldhs))
+              restoreHoles (IntMap.fromList (filter (\h => isJust (IntMap.lookup (fst h) hs))
+                                                    (IntMap.toList oldhs)))
 
          -- Make a note to save all the user holes and the things they
          -- reference
@@ -258,16 +259,6 @@ elabTermSubMarked {vars} defining mode opts nest env env' sub tm ty
                           unified est)
               _ => do dumpConstraints "elab" 2 False
                       pure (chktm, chkty, unified est)
-  where
-    addHoles : (acc : IntMap (FC, Name)) ->
-               (allHoles : IntMap (FC, Name)) ->
-               List (Int, (FC, Name)) ->
-               IntMap (FC, Name)
-    addHoles acc allhs [] = acc
-    addHoles acc allhs ((n, x) :: hs)
-        = case lookup n allhs of
-               Nothing => addHoles acc allhs hs
-               Just _ => addHoles (insert n x acc) allhs hs
 
 export
 elabTermSub : {inner, vars : _} ->

@@ -126,7 +126,7 @@ auditMain mainMod mainName mainDef = do
     else do
       normMainTy <- normaliseTypeTerm mainDef.type
       let isIO = case fst (unwindApp normMainTy) of
-                   Ref _ (TyCon _) tn => case splitLeaf tn of Just (_, i) => i == known KIO; Nothing => False
+                   Ref _ (TyCon _) tn => classifyTyConName tn == Just STIO
                    _ => False
       pure (if isIO then Right ()
             else Left (refuse RefProgram mainFc ("main must be an IO action, got " ++ show normMainTy) "give main the type IO ()"))
@@ -182,7 +182,7 @@ isProofTermTrusted tm =
     -- There a primitive ends, and an installed library's assertion is taken.
     trustedDef : (stated : Bool) -> LowerState -> Name -> GlobalDef -> NameMap Bool -> Core Bool
     trustedDef stated st fullN gd types =
-      if gd.isEscapeHatch || (not stated || isUserFC st.userMods gd.location) && any id (values (refersTo gd) ++ values types) then pure False else
+      if gd.isEscapeHatch || (not stated || isUserFC st.userMods gd.location) && any id (map snd (refersTo gd) ++ values types) then pure False else
       case gd.definition of
         PMDef {} => case (gd.totality.isCovering, gd.refersToM) of
           (IsCovering, Just _) => checked fullN gd
@@ -208,7 +208,7 @@ isProofTermTrusted tm =
           Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => no
           let types = addRefs False assertion (getMetas gd.type) gd.type
           True <- trustedDef stated st fullN gd types | False => no
-          bfs (map (stated,) (keys (refersTo gd)) ++ ns ++ map (True,) (keys types)) seen'
+          bfs (map ((stated,) . fst) (refersTo gd) ++ ns ++ map (True,) (keys types)) seen'
 
     checkAll : List Name -> Core Bool
     checkAll = allM $ \r => do

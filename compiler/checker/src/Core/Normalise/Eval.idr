@@ -246,7 +246,7 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope}
     evalLocal o loc mrig (S idx) (Later p) stk (ConsL _ locs) = evalLocal o loc mrig idx p stk locs
 
     evalMeta : FC -> Name -> Int -> List (Closure free) -> Stack free -> Core (NF free)
-    evalMeta loc nm i args stk = evalRef (UnknownStays loc nm i args stk) (metaStack args stk)
+    evalMeta loc nm i args stk = evalRef (UnknownStays loc nm i args stk) stk
 
     -- Case-tree evaluation: scrutinise one local, open shared lets, keep the
     -- read value in its slot, and match alternatives.
@@ -265,39 +265,34 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope}
     -- The first alternative that matches a scrutinee, tried in order: through
     -- a dot, what it stands for; through a function, which only an arrow's
     -- codomain is where a pattern looks, its result at an argument nothing
-    -- is known of. A value an alternative cannot take apart stops the walk on
-    -- what stops the value (`blockerOf`), asked of the evaluation the
-    -- scrutinee was read at (`asked`); one no alternative takes, on what
-    -- nothing moves.
+    -- is known of (`triedOnResult`). A value an alternative cannot take
+    -- apart, or no alternative takes, stops the walk on what stops the value
+    -- (`blockerOf`), asked of the evaluation the scrutinee was read at
+    -- (`asked`).
     evalAlts : {0 args : Scope} -> {0 t : Scoped} -> (asked : AskedOf) -> LocalEnv free args ->
                NF free -> List (CaseAlt' t args) -> Core (Walked t free args)
     evalAlts asked loc val [] = do
       log "eval.casetree.stuck" 2 "Ran out of alternatives"
-      pure (StuckWith Rigid loc)
+      pure (StuckWith (rebase asked (blockerOf env val)) loc)
     evalAlts asked loc (NErased _ (Dotted tm)) alts = evalAlts asked loc !(opened tm) alts
     evalAlts asked loc (NBind fc _ (Lam {}) sc) alts
-        = evalAlts asked loc !(opened !(applyScopeWith scope defs sc (MkNFClosure topopts env (NErased fc Placeholder)))) alts
+        = evalAlts asked loc !(opened !(applyScopeWith scope defs sc (MkNFClosure topopts env (NErased fc Placeholder)))) (triedOnResult sc alts)
     evalAlts asked loc val (alt@(DefaultCase sc) :: _)
         = if concrete val then evalTree loc sc else evalStuck asked loc val alt
     evalAlts asked loc val@(NDCon _ _ tag' _ args') (ConCase _ tag args sc :: alts)
         = if tag == tag' then evalFields loc args' args sc else evalAlts asked loc val alts
     evalAlts asked loc val@(NTCon _ nm _ args') (ConCase nm' _ args sc :: alts)
         = if nm == nm' then evalFields loc args' args sc else evalAlts asked loc val alts
-    evalAlts asked loc val@(NPrimVal _ c) (ConCase nm _ [] sc :: alts)
-        = if map PrT (isConstantType (dropNS nm)) == Just c then evalTree loc sc else evalAlts asked loc val alts
-    evalAlts asked loc val@(NPrimVal {}) (ConCase {} :: alts) = evalAlts asked loc val alts
-    evalAlts asked loc val@(NType {}) (ConCase nm _ [] sc :: alts) = case knownRoot nm of
-        Just KType => evalTree loc sc
-        _ => evalAlts asked loc val alts
-    evalAlts asked loc val@(NType {}) (ConCase {} :: alts) = evalAlts asked loc val alts
-    evalAlts asked loc val@(NBind pfc x (Pi fc' r e aty) scty) (alt@(ConCase nm _ [_, _] sc) :: alts) = case knownRoot nm of
-        Just KArrow =>
-          if plainArrow r e
-             then outerWalked2 <$> evalTree (ConsL aty (ConsL (MkNFClosure topopts env (NBind pfc x (Lam fc' r e aty) scty)) loc)) sc
-             else evalStuck asked loc val alt
-        _ => evalAlts asked loc val alts
-    evalAlts asked loc val@(NBind _ _ (Pi {}) _) (ConCase {} :: alts) = evalAlts asked loc val alts
-    evalAlts asked loc (NDelay _ _ ty arg) (DelayCase _ _ sc :: _) = outerWalked2 <$> evalTree (ConsL ty (ConsL arg loc)) sc
+    evalAlts asked loc val@(NPrimVal _ c) (ConCase nm _ args sc :: alts)
+        = if map PrT (isConstantType nm) == Just c then evalFields loc [] args sc else evalAlts asked loc val alts
+    evalAlts asked loc val@(NType {}) (ConCase nm _ args sc :: alts)
+        = if nm == knownUN KType then evalFields loc [] args sc else evalAlts asked loc val alts
+    evalAlts asked loc val@(NBind pfc x (Pi fc' r e aty) scty) (alt@(ConCase nm _ args sc) :: alts)
+        = if nm /= knownUN KArrow then evalAlts asked loc val alts
+             else if plainArrow r e
+                then evalFields loc [(pfc, aty), (pfc, MkNFClosure topopts env (NBind pfc x (Lam fc' r e aty) scty))] args sc
+                else evalStuck asked loc val alt
+    evalAlts asked loc (NDelay fc _ ty arg) (DelayCase tyn argn sc :: _) = evalFields loc [(fc, ty), (fc, arg)] [tyn, argn] sc
     evalAlts asked loc val@(NPrimVal _ c') (ConstCase c sc :: alts)
         = if c == c' then evalTree loc sc else evalAlts asked loc val alts
     evalAlts asked loc val (alt :: _) = evalStuck asked loc val alt
@@ -371,9 +366,9 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope}
     evalRef s stk = case !(refDecision defs topopts scope (askedOf s stk)) of
       Withheld b => pure (stuckValue s b stk)
       Literal m i => pure (natValue (staysFC s) m i)
-      Computes op => evalOp s (primitiveTable topopts op) stk
+      Computes op => evalOp s (primitiveTable topopts op) (runsOn s stk)
       Walks flgs args body =>
-        do Right start <- evalNatural (staysFC s) (staysName s) flgs stk
+        do Right start <- evalNatural (staysFC s) (staysName s) flgs (runsOn s stk)
              | Left v => pure v
            evalBody s args body start
 
@@ -384,7 +379,7 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope}
              n <- toFullNames (staysName s)
              pure "Cannot reduce under-applied \{show n}"
            pure (stuckValue s (UnderApplied more) start)
-      AllGiven fcs locs rest =>
+      AllGiven locs rest =>
         do countWork { definitionRuns $= S }
            walkTree body (\leaf, tree =>
              do AtLeaf locs' leafAt <- evalTree locs tree
@@ -392,7 +387,7 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope}
                       do logC "eval.def.stuck" 50 $ do
                            n <- toFullNames (staysName s)
                            pure "evalTree failed on \{show n}"
-                         pure (stuckValue s b (respine fcs locs' rest))
+                         pure (stuckValue s b (respine start locs'))
                 eval Leaf locs' !(leafTerm leaf leafAt) rest)
 
 evalAt defs ev scope env = eval defs ev scope env

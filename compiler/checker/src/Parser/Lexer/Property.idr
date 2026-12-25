@@ -76,38 +76,6 @@ propertySpelling PropModules = "modules"
 propertySpelling PropMain = "main"
 propertySpelling PropExecutable = "executable"
 
-||| The property a text spells, if it spells one.
-public export
-propertyOf : String -> Maybe Property
-propertyOf "package" = Just PropPackage
-propertyOf "authors" = Just PropAuthors
-propertyOf "maintainers" = Just PropMaintainers
-propertyOf "license" = Just PropLicense
-propertyOf "brief" = Just PropBrief
-propertyOf "readme" = Just PropReadme
-propertyOf "homepage" = Just PropHomepage
-propertyOf "sourceloc" = Just PropSourceLoc
-propertyOf "bugtracker" = Just PropBugTracker
-propertyOf "options" = Just PropOptions
-propertyOf "opts" = Just PropOpts
-propertyOf "sourcedir" = Just PropSourceDir
-propertyOf "datadir" = Just PropDataDir
-propertyOf "builddir" = Just PropBuildDir
-propertyOf "outputdir" = Just PropOutputDir
-propertyOf "prebuild" = Just PropPrebuild
-propertyOf "postbuild" = Just PropPostbuild
-propertyOf "preinstall" = Just PropPreinstall
-propertyOf "postinstall" = Just PropPostinstall
-propertyOf "preclean" = Just PropPreclean
-propertyOf "postclean" = Just PropPostclean
-propertyOf "version" = Just PropVersion
-propertyOf "langversion" = Just PropLangVersion
-propertyOf "depends" = Just PropDepends
-propertyOf "modules" = Just PropModules
-propertyOf "main" = Just PropMain
-propertyOf "executable" = Just PropExecutable
-propertyOf _ = Nothing
-
 public export
 Eq Property where
   PropPackage == PropPackage = True

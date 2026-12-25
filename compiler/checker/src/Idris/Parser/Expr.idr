@@ -433,7 +433,7 @@ parseSimpleApp q indents env rec le st = do
                     [] => pure (DOk (stepAdd lt1 le2) s2 f)
                     _  => do
                       fc <- spanFCIO env sPos (dsPos s2)
-                      pure (DOk (stepAdd lt1 le2) s2 (applyArgs fc f (concat argss)))
+                      pure (DOk (stepAdd lt1 le2) s2 (applyArgs fc f argss))
 
 
 export
@@ -592,7 +592,7 @@ hasExplicitPiShape : PRead -> Int -> IO Bool
 hasExplicitPiShape env pos = do
   let p1 = pos + 1
   t1 <- tapeTagIO env.tape p1
-  let p2 = if t1 == TOK_SMALL_INT || t1 == TOK_BIG_INT then p1 + 1 else p1
+  let p2 = if t1 == TOK_INT then p1 + 1 else p1
   t2 <- tapeTagIO env.tape p2
   if t2 /= TOK_IDENT && t2 /= TOK_SYM_UNDERSCORE then pure False
     else

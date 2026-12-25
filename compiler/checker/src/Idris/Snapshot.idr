@@ -9,7 +9,7 @@
 ||| - One dependency & cycle walk (preserving import order & implicit Prelude)
 ||| - One KT128 (`idris-llvm/ttc-input/v1`) build-key & reuse transition
 ||| - One diagnostic & warning lifecycle
-||| - One checked result (`CheckedSnapshot`) with `reload` and exact metrics
+||| - One checked result (`CheckedSnapshot`) with `reload`
 module Idris.Snapshot
 
 import Core.Binary
@@ -104,8 +104,6 @@ record CachedImage where
   sourcePath   : String
   image        : Binary
   hadWarnings  : Bool
-  declarations : List (Name, FC)
-  directDeps   : List ModuleIdent
   byteSize     : Nat
 
 ||| Explicit lookup/insert hooks for a resident session's bounded image cache.
@@ -119,21 +117,16 @@ public export
 noMemoryCache : MemoryCacheHooks
 noMemoryCache = MkMemoryCacheHooks (\_, _ => pure Nothing) (\_, _ => pure ())
 
-||| Exact instrumentation counters collected during a snapshot check.
+||| How many modules a snapshot check elaborated, and took from the cache.
 public export
 record CheckStats where
   constructor MkCheckStats
-  headersParsed     : Nat
   modulesElaborated : Nat
-  modulesReusedDisk : Nat
   modulesReusedMem  : Nat
-  imagesLoaded      : Nat
-  bytesHashed       : Bits64
-  bytesCopied       : Bits64
 
 public export
 emptyCheckStats : CheckStats
-emptyCheckStats = MkCheckStats 0 0 0 0 0 0 0
+emptyCheckStats = MkCheckStats 0 0
 
 ||| Planned module in topological dependency order, holding the exact bytes
 ||| that were parsed for its header so elaboration never re-opens disk.
@@ -146,12 +139,6 @@ record PlannedMod where
   modImports  : List Import
   fromOverlay : Bool
 
-||| Dependency status recorded for every module touched by a snapshot walk.
-public export
-data DepGraphFact
-  = GraphComplete (List ModuleIdent)
-  | GraphIncomplete (List ModuleIdent) String
-
 ||| Unified output of `checkSnapshot` consumed by CLI builds, `--check`,
 ||| `--interface`, `--library`, `--build-pkg`, and `Idris.Resident`.
 public export
@@ -160,7 +147,7 @@ record CheckedSnapshot where
   dependencies : List String
   declarations : List (Name, FC)
   buildKeys    : SortedMap ModuleIdent BuildKey
-  depFacts     : SortedMap ModuleIdent DepGraphFact
+  directDeps   : SortedMap ModuleIdent (List ModuleIdent)
   warnings     : List Warning
   stats        : CheckStats
   reload       : Core ()
@@ -220,22 +207,22 @@ walkSnapshot : {auto c : Ref Ctxt Defs} ->
                {auto o : Ref ROpts REPLOpts} ->
                SourceSnapshot ->
                List (ModuleIdent, Maybe FileName) ->
-               Core (List PlannedMod, Nat)
+               Core (List PlannedMod)
 walkSnapshot snap roots =
   let declared = foldr (\(nm, mp), acc => SortedMap.insert nm (Declared mp) acc) SortedMap.empty roots
-  in go (map (Discover . fst) roots) declared [] 0
+  in go (map (Discover . fst) roots) declared []
   where
     active : Work -> Maybe ModuleIdent
     active (Finish m)   = Just m.modIdent
     active (Discover _) = Nothing
 
-    go : List Work -> SortedMap ModuleIdent Discovery -> List PlannedMod -> Nat -> Core (List PlannedMod, Nat)
-    go [] _ done hdrs = pure (reverse done, hdrs)
-    go (Finish m :: rest) seen done hdrs =
-      go rest (SortedMap.insert m.modIdent Settled seen) (m :: done) hdrs
-    go (Discover ident :: rest) seen done hdrs =
+    go : List Work -> SortedMap ModuleIdent Discovery -> List PlannedMod -> Core (List PlannedMod)
+    go [] _ done = pure (reverse done)
+    go (Finish m :: rest) seen done =
+      go rest (SortedMap.insert m.modIdent Settled seen) (m :: done)
+    go (Discover ident :: rest) seen done =
       case SortedMap.lookup ident seen of
-        Just Settled => go rest seen done hdrs
+        Just Settled => go rest seen done
         Just Visiting =>
           let chain = takeWhile (/= ident) (mapMaybe active rest)
           in throw (CyclicImports (ident :: reverse chain ++ [ident]))
@@ -245,16 +232,16 @@ walkSnapshot snap roots =
           expand source
         Nothing => do
           Just source <- resolveSnapshotSource snap Nothing ident
-            | Nothing => go rest (SortedMap.insert ident Settled seen) done hdrs
+            | Nothing => go rest (SortedMap.insert ident Settled seen) done
           expand source
       where
-        expand : (String, SourceBuf, Bool) -> Core (List PlannedMod, Nat)
+        expand : (String, SourceBuf, Bool) -> Core (List PlannedMod)
         expand (path, sb, isOv) = do
           header <- headerFrom path ident sb
           let deps = map (.path) header.imports
               close = Finish (MkPlannedMod path ident sb header.imports isOv)
           go (foldr ((::) . Discover) (close :: rest) deps)
-             (SortedMap.insert ident Visiting seen) done (S hdrs)
+             (SortedMap.insert ident Visiting seen) done
 
 ------------------------------------------------------------------------------
 -- Single Installed-Dependency Identity Lookup & Disk/Memory Reuse Decision
@@ -286,9 +273,9 @@ decideReuse : {auto c : Ref Ctxt Defs} ->
               String ->
               Core ReuseChoice
 decideReuse policy obs memCache isRoot fromOverlay ident expectedKey ttcFile =
-  if isRoot && isJust obs.needGoals then pure MustElaborate
+  if isRoot && (isJust obs.needGoals || obs.needDecls) then pure MustElaborate
   else do
-    -- 1. Check in-memory resident cache first (holds declarations too!).
+    -- The in-memory resident cache first.
     mMem <- memCache.lookupImage ident expectedKey
     case mMem of
       Just cached =>
@@ -300,8 +287,7 @@ decideReuse policy obs memCache isRoot fromOverlay ident expectedKey ttcFile =
   where
     checkDisk : Core ReuseChoice
     checkDisk =
-      if isRoot && obs.needDecls then pure MustElaborate
-      else if policy == PublishSessionOnly && fromOverlay then pure MustElaborate
+      if policy == PublishSessionOnly && fromOverlay then pure MustElaborate
       else do
         defs <- get Ctxt
         Just file <- verifyTTCSource defs.gamma.idents (OnDisk ttcFile)
@@ -329,24 +315,23 @@ checkSnapshot : {auto c : Ref Ctxt Defs} ->
                 List (ModuleIdent, Maybe FileName) ->
                 Core CheckedSnapshot
 checkSnapshot snap policy obs memCache primaryRoot roots = do
-  (mods, hdrsParsed) <- walkSnapshot snap roots
+  mods <- walkSnapshot snap roots
   -- Header parsing may record warnings into Ctxt before per-module checking;
   -- clear so each module owns its own warning lifecycle cleanly.
   update Ctxt { warnings := [] }
   let totalMods = length mods
       rootSet = foldl (\acc, (nm, _) => SortedSet.insert nm acc) SortedSet.empty roots
-      initStats = { headersParsed := hdrsParsed } emptyCheckStats
   files <- (.files) <$> get Ctxt
   pending <- traverse (\m => (\n => (n.number, the (Maybe Digest) Nothing)) <$> moduleNumber files m.modIdent) mods
-  update Files @{files} { settled := fromList pending, images := empty }
-  (keys, depsMap, rootDecls, allWarnings, stats, rootStore) <-
-    stepMods rootSet 1 totalMods mods SortedMap.empty SortedMap.empty [] [] initStats (pure ())
+  update Files @{files} { settled := fromList pending, images := empty,
+                         importsOf := empty, holders := empty, clashes := [] }
+  (keys, depsMap, rootDecls, allWarnings, stats) <-
+    stepMods rootSet 1 totalMods mods SortedMap.empty SortedMap.empty [] [] emptyCheckStats
   let reloadAct = case primaryRoot of
         Nothing => pure ()
         Just mainIdent => do
-          rootStore
           u <- newRef UST initUState
-          Right rootFile <- nsToPath EmptyFC mainIdent | Left err => throw err
+          rootFile <- settledFile files EmptyFC mainIdent
           ignore (readAsMain mainIdent rootFile.file)
       localDeps = mapMaybe (\m => if Just m.modIdent == primaryRoot then Nothing else Just m.modFile) mods
   pure (MkCheckedSnapshot
@@ -361,43 +346,36 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
     stepMods : SortedSet ModuleIdent ->
                Nat -> Nat -> List PlannedMod ->
                SortedMap ModuleIdent BuildKey ->
-               SortedMap ModuleIdent DepGraphFact ->
+               SortedMap ModuleIdent (List ModuleIdent) ->
                List (Name, FC) ->
                List Warning ->
                CheckStats ->
-               Core () ->
                Core (SortedMap ModuleIdent BuildKey,
-                     SortedMap ModuleIdent DepGraphFact,
+                     SortedMap ModuleIdent (List ModuleIdent),
                      List (Name, FC),
                      List Warning,
-                     CheckStats,
-                     Core ())
-    stepMods _ _ _ [] keys df decls ws st rootStore =
-      pure (keys, df, decls, ws, st, rootStore)
-    stepMods rootSet num totalLen (m :: ms) keys df decls ws st rootStore = do
+                     CheckStats)
+    stepMods _ _ _ [] keys df decls ws st =
+      pure (keys, df, decls, ws, st)
+    stepMods rootSet num totalLen (m :: ms) keys df decls ws st = do
       setCurrentElabSource m.modSource
       let isRoot = maybe (SortedSet.contains m.modIdent rootSet) (== m.modIdent) primaryRoot
-          directDepIds = map (.path) m.modImports
       defs0 <- get Ctxt
       depEntries <- traverse (resolveDep keys) m.modImports
       let effNativeKey = snap.nativeSourceKey <+> defs0.options.session.nativeSourceKey
           litCls  = classifyLitSource m.modFile
-      (bkey, srcBytes) <- coreLift (computeBuildKey ttcVersion defs0.options.session effNativeKey m.modIdent litCls m.modSource depEntries)
+      bkey <- coreLift (computeBuildKey ttcVersion defs0.options.session effNativeKey m.modIdent litCls m.modSource depEntries)
       ttcFile <- moduleFileName m.modIdent "ttc"
       choice <- decideReuse policy obs memCache isRoot m.fromOverlay m.modIdent bkey ttcFile
-      let stHash = { bytesHashed $= (+ srcBytes) } st
-          df' = SortedMap.insert m.modIdent (GraphComplete directDepIds) df
+      let df' = SortedMap.insert m.modIdent (map (.path) m.modImports) df
           keys' = SortedMap.insert m.modIdent bkey keys
       case choice of
         ReuseFromMemory cached => do
           installSessionTTC m.modIdent cached.sourcePath bkey cached.image
-          let decls' = if isRoot then cached.declarations else decls
-              st' = { modulesReusedMem $= S, imagesLoaded $= S } stHash
-          stepMods rootSet (S num) totalLen ms keys' df' decls' ws st' rootStore
+          stepMods rootSet (S num) totalLen ms keys' df' decls ws ({ modulesReusedMem $= S } st)
         ReuseFromDisk diskPath file => do
           registerDiskTTC m.modIdent diskPath file
-          let st' = { modulesReusedDisk $= S, imagesLoaded $= S } stHash
-          stepMods rootSet (S num) totalLen ms keys' df' decls ws st' rootStore
+          stepMods rootSet (S num) totalLen ms keys' df' decls ws st
         MustElaborate => do
           resetContext
           u <- newRef UST initUState
@@ -423,24 +401,15 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
             (e :: _) => throw e
             [] => do
               syn <- get Syn
-              let mDecls = if isRoot || obs.needDecls then concatMap declarationNames pdecls else []
+              let decls' = if isRoot then concatMap declarationNames pdecls else decls
                   depDigs = map (\e => (e.depIdent, e.depDigest)) depEntries
-              storeAct <- case policy of
+              case policy of
                 PublishDisk => do
                   makeBuildDirectory m.modIdent
                   mNum <- moduleNumber (!(get Ctxt)).files m.modIdent
                   writeToTTCWithKey syn m.modFile mNum ttcFile bkey depDigs hadWarns
-                  pure (pure ())
                 PublishSessionOnly => do
                   img <- buildSessionTTC syn bkey depDigs hadWarns
-                  let cached = MkCachedImage bkey m.modFile img hadWarns mDecls directDepIds (cast img.used)
-                  memCache.storeImage m.modIdent cached
-                  if isRoot && obs.needDecls
-                    then pure (installSessionTTC m.modIdent m.modFile bkey img)
-                    else do
-                      installSessionTTC m.modIdent m.modFile bkey img
-                      pure (pure ())
-              let decls' = if isRoot then mDecls else decls
-                  rootStore' = if isRoot then storeAct else rootStore
-                  st' = { modulesElaborated $= S } stHash
-              stepMods rootSet (S num) totalLen ms keys' df' decls' (ws ++ modWarnings) st' rootStore'
+                  memCache.storeImage m.modIdent (MkCachedImage bkey m.modFile img hadWarns (cast img.used))
+                  installSessionTTC m.modIdent m.modFile bkey img
+              stepMods rootSet (S num) totalLen ms keys' df' decls' (ws ++ modWarnings) ({ modulesElaborated $= S } st)

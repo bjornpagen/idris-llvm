@@ -436,12 +436,9 @@ encodeTTCWithKey extradata bkey depDigs hadWarnings
 replaceImage : CheckedFile -> BuildKey -> ModuleFiles -> ModuleFiles
 replaceImage image key files =
     let m = image.numbered in
-    let files = { found $= insert m.number image
-                , images $= delete m.number
-                , settled $= insert m.number (Just (buildKeyDigest key)) } files in
-    case lookup m.number files.importsOf of
-         Nothing => files
-         Just _ => { importsOf := empty, holders := empty, clashes := [] } files
+    { found $= insert m.number image
+    , images $= delete m.number
+    , settled $= insert m.number (Just (buildKeyDigest key)) } files
 
 ||| Encode a checked module into an immutable in-memory TTC `Binary` image.
 export
@@ -509,13 +506,11 @@ addGlobalDef modns asm (n, def)
 
          whenJust asm $ \ as => addContextAlias (asName modns as n) n
 
-foundFile : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Core CheckedFile
-foundFile m
-    = do defs <- get Ctxt
-         number <- moduleNumber defs.files m
-         Just checked <- lookup number.number . (.found) <$> get Files @{defs.files}
-           | Nothing => throw (ModuleNotFound emptyFC m)
-         pure checked
+||| The file of a module this snapshot settled, as every module read is.
+export
+settledFile : Ref Files ModuleFiles -> FC -> ModuleIdent -> Core CheckedFile
+settledFile files loc m
+    = maybe (throw (ModuleNotFound loc m)) pure (foundFile !(get Files @{files}) m)
 
 -- Whether a module imports another, itself or through what it imports.
 reads : ModuleFiles -> ModuleIdent -> ModuleIdent -> Bool
@@ -535,8 +530,8 @@ reads files from to = go empty [from]
 -- name has two definitions.
 holdNames : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Core ()
 holdNames m
-    = do checked <- foundFile m
-         defs <- get Ctxt
+    = do defs <- get Ctxt
+         checked <- settledFile defs.files emptyFC m
          files <- get Files @{defs.files}
          let Nothing = lookup checked.numbered.number files.importsOf
            | Just _ => pure ()
@@ -548,7 +543,7 @@ holdNames m
   where
     isHoleOf : Defs -> Name -> ModuleIdent -> Core Bool
     isHoleOf defs n o
-        = do checked <- foundFile o
+        = do checked <- settledFile defs.files emptyFC o
              file <- moduleFile defs.files defs.gamma.idents checked
              def <- traverseOpt (decode defs.gamma KeepsCoded) (lookup n file.definitions)
              pure $ case definition <$> def of

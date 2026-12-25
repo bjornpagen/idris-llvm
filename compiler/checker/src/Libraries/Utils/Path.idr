@@ -110,17 +110,15 @@ parse str = case unpack str of
     -- The names before a separator or the end, `run` the characters of the
     -- last of them, last first: none between two separators.
     ended : SnocList Body -> (run : List Char) -> SnocList Body
-    ended names run = if all isSpace run then names else case pack (reverse run) of
+    ended names run = if null run then names else case pack (reverse run) of
       ".." => names :< ParentDir
       "." => if isLin names then [<CurDir] else names
       name => names :< Normal name
 
     namesFrom : (root : Bool) -> SnocList Body -> (run : List Char) -> List Char -> Path
     namesFrom root names run [] = MkPath root (ended names run) (null run && isSnoc names)
-    namesFrom root names run (c :: cs)
-        = if c == '/'
-             then namesFrom root (ended names run) [] cs
-             else namesFrom root names (c :: run) cs
+    namesFrom root names run ('/' :: cs) = namesFrom root (ended names run) [] cs
+    namesFrom root names run (c :: cs) = namesFrom root names (c :: run) cs
 
 --------------------------------------------------------------------------------
 -- Utils

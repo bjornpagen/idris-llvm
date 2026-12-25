@@ -23,6 +23,13 @@ getHeadLoc (IAutoApp _ f _) = getHeadLoc f
 getHeadLoc (INamedApp _ f _ _) = getHeadLoc f
 getHeadLoc t = getFC t
 
+-- What a term may be read as: two match if one reading of each, in order,
+-- does. Binding a dependent pair's names makes its two readings alternatives.
+readings : RawImp -> List RawImp
+readings (IAlternative _ _ as) = as
+readings (ITypeOrValue fc ovl) = [typeReading fc ovl, valueReading fc ovl]
+readings _ = []
+
 mutual
   getMatch : (lhs : Bool) -> RawImp -> RawImp ->
              Core (List (Name, RawImp))
@@ -80,14 +87,6 @@ mutual
       = matchFail fc
   getMatch lhs f (IAutoApp fc f' a)
       = matchFail fc
-  -- Alternatives are okay as long as the alternatives correspond, and
-  -- one of them is okay
-  getMatch lhs (IAlternative _ _ as) (IAlternative fc _ as')
-      = matchAny fc lhs (zip as as')
-  -- So is the syntax for a type and its value alike, reading by reading.
-  getMatch lhs (ITypeOrValue tfc ovl) (ITypeOrValue fc ovl')
-      = matchAny fc lhs [(typeReading tfc ovl, typeReading fc ovl'),
-                         (valueReading tfc ovl, valueReading fc ovl')]
   getMatch lhs (IAs _ _ _ nm p) (IAs _ fc _ nm' p')
       = do ms <- getMatch lhs p p'
            mergeMatches ((nm, IAs fc emptyFC UseLeft nm' (Implicit fc True)) :: ms)
@@ -101,7 +100,7 @@ mutual
     if c == c'
     then pure []
     else matchFail fc'
-  getMatch lhs pat spec = matchFail (getFC spec)
+  getMatch lhs pat spec = matchAny (getFC spec) lhs (zip (readings pat) (readings spec))
 
   matchAny : FC -> (lhs : Bool) -> List (RawImp, RawImp) ->
              Core (List (Name, RawImp))

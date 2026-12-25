@@ -107,99 +107,6 @@ spelling KwUnhide = "unhide"
 spelling KwUnsafe = "unsafe"
 spelling KwWorld = "World"
 
-||| The pragma a text spells, if it spells one.
-public export
-pragmaOf : String -> Maybe KwPragma
-pragmaOf "allow_overloads" = Just KwAllowOverloads
-pragmaOf "auto_lazy" = Just KwAutoLazy
-pragmaOf "builtin" = Just KwBuiltin
-pragmaOf "charLit" = Just KwCharLit
-pragmaOf "declsLit" = Just KwDeclsLit
-pragmaOf "default" = Just KwDefault
-pragmaOf "defaulthint" = Just KwDefaultHint
-pragmaOf "deprecate" = Just KwDeprecate
-pragmaOf "doubleLit" = Just KwDoubleLit
-pragmaOf "export" = Just KwExport
-pragmaOf "extern" = Just KwExtern
-pragmaOf "foreign" = Just KwForeign
-pragmaOf "globalhint" = Just KwGlobalHint
-pragmaOf "hide" = Just KwHide
-pragmaOf "hint" = Just KwHint
-pragmaOf "inline" = Just KwInline
-pragmaOf "integerLit" = Just KwIntegerLit
-pragmaOf "language" = Just KwLanguage
-pragmaOf "logging" = Just KwLogging
-pragmaOf "macro" = Just KwMacro
-pragmaOf "MkWorld" = Just KwMkWorld
-pragmaOf "name" = Just KwName
-pragmaOf "nameLit" = Just KwNameLit
-pragmaOf "nf_metavar_threshold" = Just KwNfMetavarThreshold
-pragmaOf "noinline" = Just KwNoInline
-pragmaOf "nomangle" = Just KwNoMangle
-pragmaOf "pair" = Just KwPair
-pragmaOf "prefix_record_projections" = Just KwPrefixRecordProjections
-pragmaOf "rewrite" = Just KwRewrite
-pragmaOf "runElab" = Just KwRunElab
-pragmaOf "search" = Just KwSearch
-pragmaOf "spec" = Just KwSpec
-pragmaOf "start" = Just KwStart
-pragmaOf "stringLit" = Just KwStringLit
-pragmaOf "syntactic" = Just KwSyntactic
-pragmaOf "tcinline" = Just KwTCInline
-pragmaOf "transform" = Just KwTransform
-pragmaOf "TTImpLit" = Just KwTTImpLit
-pragmaOf "unbound_implicits" = Just KwUnboundImplicits
-pragmaOf "unhide" = Just KwUnhide
-pragmaOf "unsafe" = Just KwUnsafe
-pragmaOf "World" = Just KwWorld
-pragmaOf _ = Nothing
-
-public export
-Eq KwPragma where
-  KwAllowOverloads == KwAllowOverloads = True
-  KwAutoLazy == KwAutoLazy = True
-  KwBuiltin == KwBuiltin = True
-  KwCharLit == KwCharLit = True
-  KwDeclsLit == KwDeclsLit = True
-  KwDefault == KwDefault = True
-  KwDefaultHint == KwDefaultHint = True
-  KwDeprecate == KwDeprecate = True
-  KwDoubleLit == KwDoubleLit = True
-  KwExport == KwExport = True
-  KwExtern == KwExtern = True
-  KwForeign == KwForeign = True
-  KwGlobalHint == KwGlobalHint = True
-  KwHide == KwHide = True
-  KwHint == KwHint = True
-  KwInline == KwInline = True
-  KwIntegerLit == KwIntegerLit = True
-  KwLanguage == KwLanguage = True
-  KwLogging == KwLogging = True
-  KwMacro == KwMacro = True
-  KwMkWorld == KwMkWorld = True
-  KwName == KwName = True
-  KwNameLit == KwNameLit = True
-  KwNfMetavarThreshold == KwNfMetavarThreshold = True
-  KwNoInline == KwNoInline = True
-  KwNoMangle == KwNoMangle = True
-  KwPair == KwPair = True
-  KwPrefixRecordProjections == KwPrefixRecordProjections = True
-  KwRewrite == KwRewrite = True
-  KwRunElab == KwRunElab = True
-  KwSearch == KwSearch = True
-  KwSpec == KwSpec = True
-  KwStart == KwStart = True
-  KwStringLit == KwStringLit = True
-  KwSyntactic == KwSyntactic = True
-  KwTCInline == KwTCInline = True
-  KwTransform == KwTransform = True
-  KwTTImpLit == KwTTImpLit = True
-  KwUnboundImplicits == KwUnboundImplicits = True
-  KwUnhide == KwUnhide = True
-  KwUnsafe == KwUnsafe = True
-  KwWorld == KwWorld = True
-  _ == _ = False
-
 ||| The pragma the UTF-8 byte slice `[off, off + len)` in `SourceBuf` spells (64-bit SWAR, zero allocation).
 public export
 pragmaOfBuf : SourceBuf -> (off, len : Int) -> IO (Maybe KwPragma)
@@ -384,3 +291,7 @@ pragmaAtTable = fromList
 public export
 pragmaAt : Int -> Maybe KwPragma
 pragmaAt i = if i < 0 then Nothing else (\f => pragmaAtTable !! [<f]) <$> checkIndex 42 (integerToNat (cast i))
+
+public export
+Eq KwPragma where
+  p == q = pragmaTag p == pragmaTag q

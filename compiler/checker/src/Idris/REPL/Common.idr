@@ -2,9 +2,7 @@
 -- Copyright (c) 2020 Edwin Brady
 module Idris.REPL.Common
 
-import Core.Env
 import Core.InitPrimitives
-import Core.Unify
 
 import Idris.Error
 import Idris.Pretty
@@ -13,32 +11,13 @@ import Idris.Syntax
 
 import Data.String
 import System.File
-import Libraries.Data.NameMap
 
 %default covering
 
-||| Output informational messages, unless suppressed by a flag.
-||| This function should only be called with informational
-||| messages, an unhandled error is an example of what should
-||| *not* end up here.
-export
-iputStrLn : {auto c : Ref Ctxt Defs} ->
-            {auto o : Ref ROpts REPLOpts} ->
-            Doc IdrisAnn -> Core ()
-iputStrLn msg
-    = do opts <- get ROpts
-         case verbosity opts of
-              InfoLvl  => coreLift $ putStrLn (show msg)
-              -- output silenced
-              _ => pure ()
-
 ||| Sampled against `VerbosityLvl`.
-data MsgStatus = MsgStatusNone | MsgStatusError | MsgStatusInfo
+data MsgStatus = MsgStatusError | MsgStatusInfo
 
 doPrint : MsgStatus -> VerbosityLvl -> Bool
-doPrint MsgStatusNone  InfoLvl  = True
-doPrint MsgStatusNone  ErrorLvl = True
-doPrint MsgStatusNone  NoneLvl  = True
 doPrint MsgStatusError InfoLvl  = True
 doPrint MsgStatusError ErrorLvl = True
 doPrint MsgStatusError NoneLvl  = False
@@ -56,6 +35,14 @@ printWithStatus status msg
        when (doPrint status (verbosity opts)) $
          do doc <- msg
             coreLift $ putStrLn (show doc)
+
+||| Output informational messages, unless suppressed by a flag.
+||| This function should only be called with informational
+||| messages, an unhandled error is an example of what should
+||| *not* end up here.
+export
+iputStrLn : {auto o : Ref ROpts REPLOpts} -> Doc IdrisAnn -> Core ()
+iputStrLn msg = printWithStatus MsgStatusInfo (pure msg)
 
 -- Display an error message from checking a source file
 export

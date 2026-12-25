@@ -44,4 +44,4 @@ varSetFreelyEmbeddable = MkFreelyEmbeddable id
 
 export %hint
 varSetWeaken : Weaken VarSet
-varSetWeaken = MkWeaken NatSet.addZ (\ inn, vs => NatSet.addNs inn.size vs)
+varSetWeaken = MkWeaken (NatSet.addNs 1) (\ inn, vs => NatSet.addNs inn.size vs)

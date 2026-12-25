@@ -310,25 +310,14 @@ mutual
         let mems = fromMaybe [] (lookup (cast s.paPolySid) st.polyMems) in
         bindL (lowerPolySite rw k s mems) $ \() => lowerPendingPolySites rw
 
+-- The audit admits only a main of type IO t, so this call runs the action.
+-- Its result is dropped, even if it is another action.
 buildEntryWrapper : FC -> FnInfo -> LowerM FnGraph
 buildEntryWrapper fc mainInfo = do
-  let [] = mainInfo.paramTys
-    | _ => failE (refuse RefProgram fc "entry point main requires runtime arguments"
-                     "define main as an IO action with no parameters")
   let (_, b0) = initFnBuilder "idris_main" [] TUnit
   Right (mUid, b1) <- pure (emitCall (fcToLoc fc) mainInfo [] b0) | Left err => failE err
   case mainInfo.retTy of
     TUnit => finishRootM (YieldValue mUid, b1)
-    TClosure cid =>
-      bindL (requireClosHandle fc cid) $ \h =>
-        case h.closBinder of
-          RuntimeBinder TUnit Owned =>
-            let (wUid, b2) = emitConst CUnit b1 in
-            bindL (emitApplyHandleM fc h mUid [wUid] b2) $ \(_, b3) =>
-              finishRootM (YieldValue wUid, b3)
-          _ => failE (refuse RefProgram fc
-                        ("entry point main returned closure with non-IO parameter signature " ++ show h.argParams)
-                        "give main the type IO ()")
     _ => let (uUnit, b2) = emitConst CUnit b1 in finishRootM (YieldValue uUnit, b2)
 
 ||| Only executable programs acquire the zero-argument IO wrapper. A library

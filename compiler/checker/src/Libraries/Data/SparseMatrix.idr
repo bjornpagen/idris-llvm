@@ -25,16 +25,6 @@ namespace Vector
   Vector : Type -> Type
   Vector a = List (Nat, a)
 
-  ||| Turns a list into a sparse vector, discarding what is `Unknown`.
-  export
-  fromList : List SizeChange -> Vector SizeChange
-  fromList = go Z
-    where
-      go : Nat -> List SizeChange -> Vector SizeChange
-      go i [] = []
-      go i (Unknown :: xs) = go (S i) xs
-      go i (x :: xs) = (i, x) :: go (S i) xs
-
   export
   lookupOrd : Ord k => k -> List (k, a) -> Maybe a
   lookupOrd i [] = Nothing
@@ -48,10 +38,6 @@ namespace Vector1
   public export
   Vector1 : Type -> Type
   Vector1 a = List1 (Nat, a)
-
-  export
-  fromList : List SizeChange -> Maybe (Vector1 SizeChange)
-  fromList = Data.List1.fromList . Vector.fromList
 
   export
   lookupOrd : Ord k => k -> List1 (k, a) -> Maybe a
@@ -70,14 +56,20 @@ public export
 Matrix : Type -> Type
 Matrix a = Vector (Vector1 a)
 
+-- What `f` keeps of each element of a list, at the element's place.
+sparse : (a -> Maybe b) -> List a -> Vector b
+sparse f = go Z
+  where
+    go : Nat -> List a -> Vector b
+    go i [] = []
+    go i (x :: xs)
+        = case f x of
+               Nothing => go (S i) xs
+               Just y => (i, y) :: go (S i) xs
+
+||| The matrix of a list of rows: the elements that say something, in the
+||| rows that have one.
 export
 fromListList : List (List SizeChange) -> Matrix SizeChange
-fromListList = mapMaybe (\(i, xs) => map (i,) (Vector1.fromList xs)) . withIndex
-  where
-    -- may contain empty lists
-    withIndex : List (List a) -> List (Nat, List a)
-    withIndex = go Z
-      where
-        go : Nat -> List (List a) -> List (Nat, List a)
-        go i [] = []
-        go i (x :: xs) = (i, x) :: go (S i) xs
+fromListList
+    = sparse (Data.List1.fromList . sparse (\x => if x == Unknown then Nothing else Just x))

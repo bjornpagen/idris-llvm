@@ -5,10 +5,10 @@
 ||| where a primitive is partial or a number is too large for a type, stated
 ||| once, here. Two hosts run it: Chez Scheme, under stock Idris, and
 ||| idris-llvm's own code. A primitive declared partial (a string's head, a
-||| division) is reached through the prelude's own total function or method,
-||| which returns nothing where the primitive is undefined, so the checker
-||| asserts nothing of it. The numbers a type must not build in unary are
-||| held here by name, with what a proof reads of them.
+||| division) is reached through the prelude's own function or method, and
+||| only where the primitive is defined, so the checker asserts nothing of
+||| it. The number a type must not build in unary is held here by name, with
+||| what a proof reads of it.
 module Core.Primitives.Host
 
 import Data.Nat
@@ -16,22 +16,14 @@ import Data.Nat
 %default total
 
 ------------------------------------------------------------------------------
--- Numbers held by name
+-- A number held by name
 ------------------------------------------------------------------------------
 
 -- The type checker computes naturals in unary, so a type that held two to
--- 32 or to 1024 would build that number wherever the type is normalised or
--- compared, past what a type check affords. Each is exported by name alone:
--- it unfolds nowhere outside this module, so it is stuck in every type
--- there. A program computes either as any other number.
-
-||| 1024: neither a character's code nor a finite double's integer part
-||| reaches two to it on either host, a double's largest finite value being
-||| below 2^1024. It is the widest exponent of what one primitive computes
-||| from literals, which the frontend's bound on a computed literal names.
-export
-widestExponent : Nat
-widestExponent = 1024
+-- 32 would build that number wherever the type is normalised or compared,
+-- past what a type check affords. It is exported by name alone: the checker
+-- unfolds it nowhere outside this module, so it is stuck in every type
+-- there. A program computes it as any other number.
 
 ||| 2^32: the ratio of one limb's weight to the next in a TTC's integer
 ||| (`Core.Binary.Prims`).

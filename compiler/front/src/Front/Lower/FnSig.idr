@@ -179,15 +179,13 @@ templateKind = terminal False
         _ => domainKind dom
 
 export
-classifyPiSlot : RigCount -> ClosedTerm -> Term [x] -> LowerM BinderSlot
-classifyPiSlot rig dom cod =
+classifyPiSlot : RigCount -> ClosedTerm -> (dependent : Core Bool) -> LowerM BinderSlot
+classifyPiSlot rig dom dependent =
   if isErased rig
     then ok SlotErased
     else bindL (templateKind dom) $ \case
            Just kind => ok (SlotTemplate kind)
-           Nothing => do
-             rel <- isRelevantInType 0 cod
-             ok (if rel then SlotDependent else SlotRuntime)
+           Nothing => ok (if !dependent then SlotDependent else SlotRuntime)
 
 -- Ordinary runtime arguments occupy no slot in the specialization key.
 -- Find the source argument of a slot when reporting a rejected key.
@@ -251,7 +249,7 @@ entryClasses : FC -> Nat -> Past -> LowerM (List ParamClass, ClosedTerm)
 entryClasses _ Z past = ok ([], restOf past)
 entryClasses fc (S k) past = do
   Just (_ ** (rig, dom, cod, pass)) <- openPi past | _ => ok ([], !(normaliseHead (restOf past)))
-  bindL (classifyPiSlot rig dom cod) $ \slot =>
+  bindL (classifyPiSlot rig dom (isRelevantInType 0 cod)) $ \slot =>
     bindL (case slot of
              SlotErased     => ok PErased
              SlotTemplate _ => failE (refuse RefType fc "missing or runtime argument supplied to compile-time static parameter"
@@ -415,6 +413,19 @@ soleConstructor cn ar = do
       Ref _ (TyCon _) n => Just n
       _ => Nothing
 
+-- The body that a match runs for a known constructor, under its fields. The
+-- first arm that takes the constructor decides: one that matches again has no
+-- single body, and a default after it says nothing.
+chosenBody : {auto c : Ref Ctxt Defs} -> {0 t : Scoped} -> {0 vs : Scope} -> Leaves t -> Name -> List (CaseAlt' t vs) ->
+             Core (Maybe (fields : Scope ** Term (fields ++ (vs ++ Scope.empty))))
+chosenBody leaf obj (ConCase cn _ fields tree :: rest) = do
+  True <- (== obj) <$> toFullNames cn | False => chosenBody leaf obj rest
+  let STerm _ rhs = tree | _ => pure Nothing
+  body <- leafTerm leaf rhs
+  pure (Just (fields ** rewrite appendAssociative fields vs Scope.empty in body))
+chosenBody leaf _ (DefaultCase (STerm _ rhs) :: _) = (\body => Just ([] ** body)) <$> leafTerm leaf rhs
+chosenBody _ _ _ = pure Nothing
+
 -- Keep the actual receiver in scope. Dictionaries may inherit a field
 -- through another single-constructor dictionary. Project only a direct
 -- stored field, never run a method to discover what it would return.
@@ -429,80 +440,29 @@ formedConstructor seen tm = case unwindApp tm of
     Just def <- lookupCtxtExact full defs.gamma | _ => pure Nothing
     let PMDef _ ps body = def.definition | _ => pure Nothing
     let (before, extra) = splitAt (length ps) xs
-    Just env <- pure (arguments ps before) | _ => pure Nothing
+    Just env <- pure (bindFields ps before []) | _ => pure Nothing
     let applyExtra : Term vs -> Term vs
         applyExtra t = foldl (App EmptyFC) t extra
     let visited = full :: seen
     walkTree body (\leaf, tree => case tree of
       STerm _ rhs => do
-        raw <- leafTerm leaf rhs
-        let body = replace {p = Term} (appendNilRightNeutral ps) raw
-        formedConstructor visited (applyExtra (substs (mkSizeOf ps) env (Core.Name.Scoped.embed body)))
+        body <- leafTerm leaf rhs
+        formedConstructor visited (applyExtra (substs (mkSizeOf (ps ++ Scope.empty)) env (Core.Name.Scoped.embed body)))
       Case i _ _ alts => do
         True <- pure (runtimeField i def.type) | _ => pure Nothing
         let recv :: _ = drop i before | [] => pure Nothing
         Just (path, obj) <- formedConstructor visited recv | _ => pure Nothing
-        let (Ref _ (DataCon tag _) name, members) = unwindApp obj | _ => pure Nothing
-        fullObj <- toFullNames name
-        case alts of
-          [ConCase parent _ slots (STerm _ rhs)] => do
-            fullParent <- toFullNames parent
-            True <- pure (fullObj == fullParent) | _ => pure Nothing
-            rhsTm <- leafTerm leaf rhs
-            case rhsTm of
-              Local _ _ j _ =>
-                case !(soleConstructor parent (length slots)) of
-                  Just ctor =>
-                    if runtimeField j ctor
-                      then case drop j members of
-                             (member :: _) => formedConstructor path (applyExtra member)
-                             [] => pure Nothing
-                      else pure Nothing
-                  Nothing => pure Nothing
-              _ => case extendMembers slots members env of
-                Just fullEnv =>
-                  let body = replace {p = Term} (appendNilRightNeutral (Scope.addInner ps slots)) rhsTm
-                  in formedConstructor path (applyExtra (substs (mkSizeOf (Scope.addInner ps slots)) fullEnv (Core.Name.Scoped.embed body)))
-                Nothing => pure Nothing
-          _ => matchAlts leaf path env extra fullObj tag members alts
+        let (Ref _ (DataCon _ _) name, members) = unwindApp obj | _ => pure Nothing
+        Just (slots ** body) <- chosenBody leaf !(toFullNames name) alts | _ => pure Nothing
+        Just env <- pure (bindFields slots (if isNil slots then [] else members) env) | _ => pure Nothing
+        formedConstructor path (applyExtra (substs (mkSizeOf (slots ++ (ps ++ Scope.empty))) env (Core.Name.Scoped.embed body)))
       _ => pure Nothing)
   _ => fields seen tm
   where
-    arguments : (ps : Scope) -> List (Term vs) -> Maybe (SubstEnv ps vs)
-    arguments [] [] = Just []
-    arguments (_ :: ps) (a :: as) = (a ::) <$> arguments ps as
-    arguments _ _ = Nothing
-
-    extendArgs : (slots : Scope) -> List (Term vs) -> SubstEnv ps vs -> Maybe (SubstEnv (slots ++ ps) vs)
-    extendArgs [] [] base = Just base
-    extendArgs (_ :: ss) (a :: as) base = (a ::) <$> extendArgs ss as base
-    extendArgs _ _ _ = Nothing
-
-    extendMembers : (slots : Scope) -> List (Term vs) -> SubstEnv ps vs -> Maybe (SubstEnv (Scope.addInner ps slots) vs)
-    extendMembers slots members base =
-      if length slots <= length members
-        then extendArgs slots (drop (minus (length members) (length slots)) members) base
-        else Nothing
-
-    matchAlts : {0 t : Scoped} -> {ps : Scope} -> Leaves t -> List Name -> SubstEnv ps vs -> List (Term vs) -> Name -> Int -> List (Term vs) ->
-                List (CaseAlt' t ps) -> Core (Maybe (List Name, Term vs))
-    matchAlts _ _ _ _ _ _ _ [] = pure Nothing
-    matchAlts leaf path env extra fullObj tag members (ConCase cname ctag slots (STerm _ rhs) :: rest) = do
-      fullC <- toFullNames cname
-      if fullC == fullObj && ctag == tag
-        then case extendMembers slots members env of
-          Just fullEnv => do
-            raw <- leafTerm leaf rhs
-            let body = replace {p = Term} (appendNilRightNeutral (Scope.addInner ps slots)) raw
-            formedConstructor path (foldl (App EmptyFC) (substs (mkSizeOf (Scope.addInner ps slots)) fullEnv (Core.Name.Scoped.embed body)) extra)
-          Nothing => pure Nothing
-        else matchAlts leaf path env extra fullObj tag members rest
-    matchAlts leaf path env extra _ _ _ (DefaultCase (STerm _ rhs) :: _) = do
-      raw <- leafTerm leaf rhs
-      let body = replace {p = Term} (appendNilRightNeutral ps) raw
-      formedConstructor path (foldl (App EmptyFC) (substs (mkSizeOf ps) env (Core.Name.Scoped.embed body)) extra)
-    matchAlts leaf path env extra fullObj tag members (_ :: rest) =
-      matchAlts leaf path env extra fullObj tag members rest
+    bindFields : (xs : Scope) -> List (Term vs) -> SubstEnv ys vs -> Maybe (SubstEnv (xs ++ ys) vs)
+    bindFields [] [] env = Just env
+    bindFields (_ :: xs) (a :: as) env = (a ::) <$> bindFields xs as env
+    bindFields _ _ _ = Nothing
 
     fields : List Name -> Term vs -> Core (Maybe (List Name, Term vs))
     fields path value = do
@@ -554,9 +514,9 @@ mutual
             True <- pure (runtimeField i def.type) | False => pure Executes
             let val :: _ = drop i known | [] => pure Executes
             Just (path, obj) <- formedConstructor (name :: seen) val | Nothing => pure Executes
-            let (Ref _ (DataCon tag _) objName, _) = unwindApp obj | _ => pure Executes
-            fullObj <- toFullNames objName
-            formationAlts leaf path (map pureDataConClosed known) fullObj tag rest alts
+            let (Ref _ (DataCon _ _) objName, _) = unwindApp obj | _ => pure Executes
+            Just (slots ** body) <- chosenBody leaf !(toFullNames objName) alts | _ => pure Executes
+            formedTerm path rest (substPure (length slots) (map pureDataConClosed known) body)
           _ => pure Executes)
     where
       localArg : Term xs -> Bool
@@ -580,20 +540,6 @@ mutual
       substPure d vals (TForce fc r a) = TForce fc r (substPure d vals a)
       substPure d vals (As fc u a p) = As fc u (substPure d vals a) (substPure d vals p)
       substPure _ _ tm = tm
-
-      formationAlts : {0 t : Scoped} -> {0 xs : Scope} -> Leaves t -> List Name ->
-                      List (Maybe ClosedTerm) -> Name -> Int -> Nat ->
-                      List (CaseAlt' t xs) -> Core Formation
-      formationAlts _ _ _ _ _ _ [] = pure Executes
-      formationAlts leaf path vals fullObj tag rem (ConCase cname ctag slots (STerm _ rhs) :: rs) = do
-        fullC <- toFullNames cname
-        if fullC == fullObj && ctag == tag
-          then formedTerm path rem (substPure (length slots) vals !(leafTerm leaf rhs))
-          else formationAlts leaf path vals fullObj tag rem rs
-      formationAlts leaf path vals _ _ rem (DefaultCase (STerm _ rhs) :: _) =
-        formedTerm path rem (substPure 0 vals !(leafTerm leaf rhs))
-      formationAlts leaf path vals fullObj tag rem (_ :: rs) =
-        formationAlts leaf path vals fullObj tag rem rs
 
   -- A method projection is a value only if the exact field in this
   -- already-checked constructor still forms a value after application.
@@ -1195,7 +1141,7 @@ immediateSelector _ _ _ _ _ _ _ _ = pure Nothing
 nextBinder : Opening -> LowerM (Maybe (NextPi, BinderSlot, Maybe (ClosedTerm, Opening)))
 nextBinder (MkOpening past Nothing) = do
   Just binder@(_ ** (rig, dom, cod, _)) <- openPi past | _ => ok Nothing
-  map (map (\slot => Just (binder, slot, Nothing))) (classifyPiSlot rig (force dom) (force cod))
+  map (map (\slot => Just (binder, slot, Nothing))) (classifyPiSlot rig (force dom) (if needsNext past then isRelevantInType 0 (force cod) else pure False))
 nextBinder opening = ok opening.next
 
 export
@@ -1206,7 +1152,7 @@ export
 classifyArgs : Maybe GlobalDef -> FC -> Nat -> Opening -> List (Term vars, Maybe ClosedTerm) -> LocalEnv vars -> LowerM (Opening, Params, List RtArg)
 classifyArgs target fc (S k) opening (actual@(arg, _) :: restArgs) lenv = bindL (nextBinder opening) $ \case
     Just (binder@(x ** (rig, dom, cod, pass)), slot, latest) =>
-      let ph = Erased fc Placeholder; dom = force dom; cod = force cod
+      let ph = Erased fc Placeholder; dom = force dom
           pastTo : List (Term vars, Maybe ClosedTerm) -> ParamStep -> List RtArg -> ClosedTerm -> Core (Either FrontErr (Opening, Params, List RtArg))
           pastTo later step args v = do
             let known = latest >>= \(at, rest) => toMaybe (not (needsNext opening.past) || same at v) rest
@@ -1226,7 +1172,7 @@ classifyArgs target fc (S k) opening (actual@(arg, _) :: restArgs) lenv = bindL 
            SlotTemplate kind => do
              Right (Checked _ (Residual _ capTm0 caps)) <- templateInputs fc lenv rig kind arg
                | Left err => failE err
-               | Right (Checked _ Demand) => more (if isJust (shrink cod (Drop Refl)) then Pass True rig dom else Unfixed dom) [RtExpr lenv arg] ph
+               | Right (Checked _ Demand) => more (if isJust (shrink (force cod) (Drop Refl)) then Pass True rig dom else Unfixed dom) [RtExpr lenv arg] ph
                | Right (Checked _ TrySelector) => do
                    Just (step, caps) <- immediateSelector fc target k lenv rig cod arg restArgs
                      | Nothing => more (Pass True rig dom) [RtExpr lenv arg] ph

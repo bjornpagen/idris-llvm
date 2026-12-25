@@ -19,7 +19,6 @@ import Data.String
 
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
-import Libraries.Data.String.Extra
 import Libraries.Text.PrettyPrint.Prettyprinter
 
 %default covering
@@ -721,7 +720,7 @@ getNonCoveringRefs fc n
    = do defs <- get Ctxt
         Just d <- lookupCtxtExact n (gamma defs)
            | Nothing => throw (UndefinedName fc n)
-        refs <- Core.Core.mapMaybeM (referred defs) (toList (refersTo d))
+        refs <- Core.Core.mapMaybeM (referred defs) (unasserted d)
         -- Case blocks aren't recursive, so we're safe!
         cbad <- traverse (getNonCoveringRefs fc . fst) (filter (isCase . fullname . snd) refs)
         pure (map fst (filter (notCovering (BlockedHint `elem` flags d) . snd) refs) ++ concat cbad)
@@ -731,9 +730,8 @@ getNonCoveringRefs fc n
     isCase (CaseBlock {}) = True
     isCase _ = False
 
-    referred : Defs -> (Name, Bool) -> Core (Maybe (Name, GlobalDef))
-    referred defs (n, True) = pure Nothing -- under an `assert_total`
-    referred defs (n, False) = map (n,) <$> lookupCtxtExact n (gamma defs)
+    referred : Defs -> Name -> Core (Maybe (Name, GlobalDef))
+    referred defs n = map (n,) <$> lookupCtxtExact n (gamma defs)
 
     -- An implementation being made (its hint is blocked) names its methods
     -- before their bodies: what it misses through them is not recorded.

@@ -32,6 +32,7 @@ import Front.Diag
 import Front.Lower.Audit
 import Front.Lower.Env
 import Front.Lower.FnSig
+import Front.Lower.RelParam
 import Front.Lower.State
 import Front.Lower.Unify
 import Front.Prims.Hooks
@@ -807,7 +808,7 @@ walkHeadPi mSas rawN ar = do
     go Z ty _ = pure (Just (MkParams [] ty))
     go (S k) raw sas = do
       Bind fc x (Pi _ rig _ dom) cod <- normaliseHead raw | _ => pure Nothing
-      Right slot <- classifyPiSlot rig dom cod | Left _ => pure Nothing
+      Right slot <- classifyPiSlot rig dom (isRelevantInType 0 cod) | Left _ => pure Nothing
       case slot of
         SlotRuntime => map (before (x, Pass False rig dom)) <$> go k (subst (Erased fc Placeholder) cod) sas
         SlotErased => do
@@ -964,7 +965,7 @@ checkPureHeadClosure rName starts = do
         DCon {}     => isTrustedTotal gd
         TCon {}     => isTrustedTotal gd
         Builtin pfn => primIsPureTotal pfn && isTrustedTotal gd
-        PMDef {}    => isTrustedTotal gd && isJust gd.refersToM && not (any id (values (refersTo gd)))
+        PMDef {}    => isTrustedTotal gd && isJust gd.refersToM && not (any snd (refersTo gd))
         _           => False
 
     step : Name -> Core (Either RewriteReject (List Name))
@@ -972,7 +973,7 @@ checkPureHeadClosure rName starts = do
       defs <- get Ctxt
       Just gd <- lookupCtxtExact fullN defs.gamma
         | Nothing => pure (reject rName (RjImpureHead fullN) ("unknown head " ++ show fullN))
-      pure (if checkOne fullN gd then Right (keys (refersTo gd))
+      pure (if checkOne fullN gd then Right (map fst (refersTo gd))
             else reject rName (RjImpureHead fullN) ("impure or partial head " ++ show fullN))
 
 mutual
@@ -999,8 +1000,8 @@ mutual
 defDeps : GlobalDef -> List Name
 defDeps gd = case gd.definition of
   Builtin _ => []
-  TCon _ _ _ _ _ (Just cs) _ => keys (refersTo gd) ++ termRefs gd.type ++ cs
-  _ => keys (refersTo gd) ++ termRefs gd.type
+  TCon _ _ _ _ _ (Just cs) _ => map fst (refersTo gd) ++ termRefs gd.type ++ cs
+  _ => map fst (refersTo gd) ++ termRefs gd.type
 
 -- A namespace can only rule a definition out, never grant authority.
 -- Local rules require exact `PhysicalIdrSrc` module identity in `st.userMods`;
@@ -1163,7 +1164,7 @@ admitRuleSet rawNames = do
           if elem fullN lhsHs
             then pure (reject rName (RjReentryCycle fullN) ("re-entry cycle to " ++ show fullN))
             else case !(lookupCtxtExact fullN defs.gamma) of
-              Just gd => pure (Right (keys (refersTo gd)))
+              Just gd => pure (Right (map fst (refersTo gd)))
               Nothing => pure (Right [])
 
         go : Defs -> Nat -> List Name -> List AdmittedRule -> Core (Either RewriteReject ())
