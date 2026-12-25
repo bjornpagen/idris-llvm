@@ -473,13 +473,19 @@ checkUpdates = do
   lam <- checked "lambda" PhPreDefunc exampleClosEnv (lowerToArena fnLambdaCapture)
   program <- compile exampleClosEnv lam
   r51 <- assertEq "closure family discharged" [] program.closures
+  apart <- checked "isolated" PhPreDefunc exampleClosEnv (lowerToArena fnIsolatedOuterConst) >>= compile exampleClosEnv
+  outApart <- invoke apart [mkVBits W64 Signed 9] emptyHeap
+  r51c <- case outApart of
+            OutReturned (VBits W64 Signed x) hEnd =>
+              assertEq "isolated regions keep their own constants" (39, 0) (rawBits x, hEnd.liveAllocCount)
+            _ => Left "FAIL: isolated_outer_const failed"
   outLam <- invoke program [mkVBits W64 Signed 19, mkVBits W64 Signed 23] emptyHeap
   r51b <- case outLam of
             OutReturned (VBits W64 Signed x) hEnd =>
               if rawBits x == 42 then assertEq "lowered LAMBDA + APPLY == 42 & 0 leaks" 0 hEnd.liveAllocCount
               else Left ("FAIL: lambda_capture returned " ++ show (rawBits x))
             _ => Left "FAIL: lambda_capture failed"
-  Right [r43, r44, r45, r46, r47, r48, r49, r50, r51, r51b]
+  Right [r43, r44, r45, r46, r47, r48, r49, r50, r51, r51b, r51c]
 
 checkRewrites : Either String (List String)
 checkRewrites = do
@@ -500,11 +506,14 @@ checkRewrites = do
   _ <- assertEq "folded value == 42" 42 (rawBits x)
   r53 <- assertEq "constant selection eliminates ALU and control" False
     (any (\n => elem n.op [OpAlu, OpSwitch]) (concatMap (.nodes) m.fns))
+  fenced <- compile [] (lowerToArena fnBarrierNoStaleField)
+  r53b <- assertEq "a field is read again after a fence" 2
+    (count (\n => n.op == OpField) (concatMap (.nodes) fenced.fns))
   r54 <- assertEq "intrinsic effects preserve I/O, exit, failure and arithmetic"
     [effIO, effExit, effCrash, pureEff]
     (map localEffects [InstExtCall (BuiltinCall SymIoPutStr), InstExtCall (BuiltinCall SymExit),
        InstGuard GuardNonZero CrashDivisionByZero (MkLoc "divide" 1 1), InstAlu AluAdd])
-  Right [batch, home, r53, r54]
+  Right [batch, home, r53, r53b, r54]
 
 reject : {0 ph : Phase} -> {0 tenv : TypeEnv} -> {0 cenv : ClosEnv} -> {0 sigs : List FnSig} ->
          String -> VerifyError -> Either VerifyError (VerifiedFn ph tenv cenv sigs) -> Either String String

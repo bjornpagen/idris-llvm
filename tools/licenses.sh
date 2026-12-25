@@ -46,7 +46,7 @@ NOTICE -- the attribution notices, which quote the parties' own
 *.lock */pnpm-lock.yaml bench/report.html -- a file a tool generates whole
 */.gitignore -- git's list of what a build leaves
 */rustc-commit tests/ordered-admission/cases.txt -- a datum a program reads whole
-*/packages */programs */heap-free */libm-lines */targets */about */compilers */variants */limits */no-prelude */compile-only -- a mark or a datum of a fixture or a benchmark, which its harness reads
+*/packages */programs */libm-lines */targets */about */compilers */variants */limits */no-prelude */compile-only -- a mark or a datum of a fixture or a benchmark, which its harness reads
 */allowlist */allowed */uncovered */without-fixture -- a list a spec test reads
 tests/*/*.idr tests/*.mlir tests/*.ll -- a fixture's source, whose line numbers reach its expected output
 upstream/*/*.mlir upstream/*/*.ll upstream/*/*.sh upstream/*/*.idr upstream/*/*.c upstream/*/*.cc -- a reproducer, which its report quotes and its upstream test copies

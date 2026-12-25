@@ -301,11 +301,13 @@ fnConstFoldTarget = MkTypedFn "const_fold_target" [(TInt W64 Signed, Borrow)] (T
 public export
 fnBarrierNoStaleField : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostFrames
 fnBarrierNoStaleField = MkTypedFn "barrier_no_stale_field" [(TSum 1, Borrow)] (TInt W64 Signed) $
-  SLet (EFieldVal 1 1 0 (TInt W64 Signed) Here) $
-  SSync FenceSystem $
-  SLet (EFieldVal 1 1 0 (TInt W64 Signed) (There Here)) $
-  SLet (EAluBin AluAdd (There Here) Here (TInt W64 Signed)) $
-  TReturn Here
+  SLet (ETag Here) $
+  TSwitch Here [(0, SLet (EConst (CBits W64 Signed 0)) (TReturn Here))]
+    ( SLet (EFieldVal 1 1 0 (TInt W64 Signed) (There Here)) $
+      SSync FenceSystem $
+      SLet (EFieldVal 1 1 0 (TInt W64 Signed) (There (There Here))) $
+      SLet (EAluBin AluAdd (There Here) Here (TInt W64 Signed)) $
+      TReturn Here )
 
 -- Isolated regions (`SLambda`, `SMemoDelay`, `SArrayUpdate`) MUST NOT
 --     hash-cons pure constants to outer-region `UOpId`s.
@@ -330,19 +332,4 @@ fnIsolatedOuterConst = MkTypedFn "isolated_outer_const" [(TInt W64 Signed, Borro
   SLet (EAluBin AluAdd Here (There Here) (TInt W64 Signed)) $
   -- ctx = [xPlus20(0), xPlus10(1), tenM(2), memo(3), lam(4), ten(5), x(6)]
   SLet (EAluBin AluAdd Here (There (There (There (There (There Here))))) (TInt W64 Signed)) $
-  TReturn Here
-
--- Structured region ops (`SRange`, `SReduce`) MUST flush cached heap reads
---     both on child entry and after completion (no stale `OpField` reuse).
-
-public export
-fnRangeNoStaleField : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostFrames
-fnRangeNoStaleField = MkTypedFn "range_no_stale_field" [(TSum 1, Borrow), (TInt W64 Signed, Borrow)] (TInt W64 Signed) $
-  SLet (EFieldVal 1 1 0 (TInt W64 Signed) Here) $
-  SRange AxisLoop (There (There Here))
-    ( SLet (EFieldVal 1 1 0 (TInt W64 Signed) (There (There Here))) $
-      SLet (EConst CUnit) $
-      TReturn Here ) $
-  SLet (EFieldVal 1 1 0 (TInt W64 Signed) (There Here)) $
-  SLet (EAluBin AluAdd (There Here) Here (TInt W64 Signed)) $
   TReturn Here
