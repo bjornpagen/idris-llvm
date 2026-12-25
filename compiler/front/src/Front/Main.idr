@@ -115,10 +115,17 @@ errorToRefusal : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
                  {auto o : Ref ROpts REPLOpts} -> SourceOptions -> Error -> Core FrontErr
 errorToRefusal cfg err = do
   txt <- Idris.Error.errorText err
+  -- The search passes over a package that another build checked, with a warning.
+  update Ctxt { warnings := [] }
+  traverse_ (\p => findPkgDirs p anyBounds) ("prelude" :: "base" :: cfg.packages)
+  defs <- get Ctxt
   let refused = \k => refuse k (fromMaybe EmptyFC (getErrorLoc err)) txt
+      stale = mapMaybe (\case GenericWarn EmptyFC text => Just text; _ => Nothing) (reverse defs.warnings)
+      missing = \other => if null stale then other else joinBy "\n" stale
   pure $ case err of
     Unsupported _ _    => refused RefUnsupported "remove the unsupported construct"
-    ModuleNotFound _ _ => refused (if elem "contrib" cfg.packages then RefProgram else RefElaboration) "ensure all imported modules are available"
+    ModuleNotFound _ _ => refused (if elem "contrib" cfg.packages then RefProgram else RefElaboration) (missing "ensure all imported modules are available")
+    CantFindPackage _  => refused RefElaboration (missing "install it, or name its directory with --package-path")
     _                  => refused RefElaboration "fix the Idris 2 type or elaboration error"
 
 prepare : {auto c : Ref Ctxt Defs} -> SourceOptions -> String -> Core ModuleIdent

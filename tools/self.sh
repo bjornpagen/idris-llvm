@@ -78,7 +78,7 @@ snapshot() {
     [ -s "$run/stage0/idris-llvm_app/idris-llvm.so" ] ||
     { echo "expected pinned Chez seed at $idris_llvm" >&2; exit 1; }
   # The package reader needs the original stock prefix, before stage 1.
-  IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_TIMEOUT="$timeout_cmd" \
+  IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_TIMEOUT="$timeout_cmd" IDRIS_LLVM_SHA256="$sha256_tool" \
     "$timeout_cmd" 300 "${IDRIS_LLVM_TOOL:-$root/dev}" self-plan "$run"
   compiler_plan "$run" || { echo "invalid compiler plan" >&2; exit 1; }
 }

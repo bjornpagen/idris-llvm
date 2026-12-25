@@ -267,8 +267,8 @@ data Error : Type where
 export
 Show TTCErrorMsg where
   show (Format file ver exp) =
-    let age = if ver < exp then "older" else "newer" in
-        "TTC data is in an " ++ age ++ " format, file: " ++ file ++ ", expected version: " ++ show exp ++ ", actual version: " ++ show ver
+    file ++ " was checked by another build of this compiler (" ++ show ver ++ ", this is " ++ show exp ++
+      "); rebuild the package or project it belongs to"
   show (EndOfBuffer when) = "End of buffer when reading " ++ when
   show (Corrupt ty) = "Corrupt TTC data for " ++ ty
 

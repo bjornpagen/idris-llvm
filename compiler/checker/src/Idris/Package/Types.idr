@@ -9,7 +9,6 @@ import Data.List
 import Data.List1
 import Data.Maybe
 import Data.String
-import Idris.Version
 
 %default total
 
@@ -63,6 +62,11 @@ export
 anyBounds : PkgVersionBounds
 anyBounds = MkPkgVersionBounds Nothing True Nothing True
 
+||| The release of Idris the checker derives from.
+export
+idrisVersion : PkgVersion
+idrisVersion = MkPkgVersion (0 ::: [8, 0])
+
 export %inline
 defaultVersion : PkgVersion
 defaultVersion = MkPkgVersion $ 0 ::: []
@@ -77,27 +81,6 @@ inBounds mv bounds
      maybe True (\v' => if bounds.upperInclusive
                            then v <= v'
                            else v < v') bounds.upperBound
-
-namespace Version
-  ||| Check if a Version is within the bounds of a PkgVersionBounds.
-  |||
-  ||| In addition to comparing major, minor, and patch version numbers,
-  ||| a Version with a tag is always considered larger than one with the
-  ||| same major, minor, and patch numbers but no tag.
-  |||
-  ||| Therefore, Version 0.1.0-abcd will be within the bounds >0.1.0 && <0.2.0.
-  ||| Similarly, Version 0.2.0-abcd will be _outside_ the bounds
-  ||| >0.1.0 && <=0.2.0.
-  export
-  inBounds : Version -> PkgVersionBounds -> Bool
-  inBounds (MkVersion (maj, min, patch) tag) bounds
-     = let v = MkPkgVersion (maj ::: [min, patch]) in
-       maybe True (\v' => if bounds.lowerInclusive
-                             then v >= v'
-                             else v > v' || (v == v' && tag /= Nothing)) bounds.lowerBound &&
-       maybe True (\v' => if bounds.upperInclusive
-                             then v < v' || (v == v' && tag == Nothing)
-                             else v < v') bounds.upperBound
 
 ------------------------------------------------------------------------------
 -- Dependencies

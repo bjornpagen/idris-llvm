@@ -10,6 +10,7 @@ import public Core.Binary.Prims
 import Core.BuildKey
 import Core.Case.CaseTree
 import Core.Context.Log
+import public Core.Identity
 import Core.Options
 import Core.TTC
 import Core.UnifyState
@@ -33,16 +34,6 @@ import Libraries.Data.NameMap
 import public Libraries.Utils.Binary
 
 %default covering
-
-||| Raise this for every change that can alter what a checked module holds: a
-||| fix in the checker as much as a change of format. A build key names no
-||| other part of the compiler, so a module checked before a fix is reused
-||| after it unless the number differs. It is the date and a count within the
-||| day, after a leading 1 that no stock Idris version has, so a TTC that
-||| stock Idris wrote is refused and never misread.
-export
-ttcVersion : Int
-ttcVersion = 1_2026_12_25_09
 
 record TTCFile ctx extra where
   constructor MkTTCFile

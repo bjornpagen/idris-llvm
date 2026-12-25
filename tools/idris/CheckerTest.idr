@@ -10,6 +10,7 @@ import Data.Maybe
 import Data.String
 import Language.JSON
 import Manifest
+import SelfPlan
 import System
 import System.Directory
 import System.File
@@ -163,7 +164,20 @@ testDeletedImport budget cli tmp = inDir tmp "delimp" $ \dir => do
   Right () <- removeFile (!(interfaceDir dir) ++ "Leaf.ttc") | Left err => issue "delimp" (show err)
   expectReq budget cli "delimp" dir ["--total"] (\rc, m => rc == 3 && isInfixOf "Leaf" m) "expected missing Leaf"
 
--- 7. Resident snapshot checker adversarial suite against hosted checker packages
+-- 7. A checker's number follows from its sources, wherever they are
+testIdentity : Budget -> List String -> String -> IO Bool
+testIdentity _ _ tmp = inDir tmp "identity" $ \dir => do
+  pkg <- readSources "idris-llvm-checker" !(packageInfo (manifest "idris-llvm-checker"))
+  let copied = \own => copySources dir own pkg *> checkerIdentity dir own
+      source = dir ++ "/a/Core/Unify.idr"
+  a <- copied (dir ++ "/a")
+  b <- copied (dir ++ "/b")
+  writeStr source (!(text source) ++ " ")
+  changed <- checkerIdentity dir (dir ++ "/a")
+  if a == b && changed /= a then pure True
+    else issue "identity" ("two copies gave " ++ a ++ " and " ++ b ++ ", one byte more " ++ changed)
+
+-- 8. Resident snapshot checker adversarial suite against hosted checker packages
 export
 runResident : String -> IO Bool
 runResident hosted = do
@@ -212,6 +226,6 @@ run compiler packages = do
   rc <- scratch $ \tmp => do
     oks <- traverse (\t => t budget cli tmp)
              [ testT02FixedAndSkewedTimestamps, testCorruptAndTruncatedTtc
-             , testOptionSensitivity, testDraftIsolationAndParity, testDeletedImport ]
+             , testOptionSensitivity, testDraftIsolationAndParity, testDeletedImport, testIdentity ]
     pure (if all id oks then 0 else 1)
   pure (rc == 0)

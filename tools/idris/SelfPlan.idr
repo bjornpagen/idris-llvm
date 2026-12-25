@@ -74,10 +74,34 @@ copyDeclared dir src dest files = do
   invoke ["tar","-xf",archive,"-C",dest]
   invoke ["rm",archive]
 
+||| The number of a checker built from the sources in `own`. It follows from the
+||| bytes of those files, of the libraries they use and of all their manifests,
+||| which name and order them, so no path or time enters it.
+export
+checkerIdentity : (scratch, own : String) -> IO String
+checkerIdentity scratch own = do
+  Just sha <- getEnv "IDRIS_LLVM_SHA256" | _ => die "missing SHA-256"
+  let digests : List String -> IO (List String)
+      digests files = do
+        (out, 0) <- System.Escaped.run (sha :: files) | _ => die "cannot identify the checker's sources"
+        pure (map (substr 0 64) (lines out))
+      list = scratch ++ "/checker.sha256"
+      from = \pkg => if pkg.name == "idris-llvm-checker" then own else location pkg.name ++ "/" ++ pkg.dir
+      inputs = \pkg => manifest pkg.name :: map (\file => from pkg ++ "/" ++ file ++ ".idr") pkg.files
+  Right () <- writeFile list (unlines !(digests (concatMap inputs !(packageOrder ["idris-llvm-checker"]))))
+    | Left err => die (show err)
+  [digest] <- digests [list] | _ => die "cannot identify the checker"
+  pure ("0x" ++ substr 0 15 digest)
+
 export
 copySources : String -> String -> Sources -> IO ()
-copySources dir dest pkg =
+copySources dir dest pkg = do
   copyDeclared dir (location pkg.name ++ "/" ++ pkg.dir) dest (map (++ ".idr") pkg.files)
+  when (pkg.name == "idris-llvm-checker") $ do
+    identity <- checkerIdentity dir dest
+    Right () <- appendFile (dest ++ "/Core/Identity.idr") ("ttcVersion = " ++ identity ++ "\n")
+      | Left err => die (show err)
+    pure ()
 
 snapshot : String -> String -> Sources -> IO ()
 snapshot dir dest pkg = do

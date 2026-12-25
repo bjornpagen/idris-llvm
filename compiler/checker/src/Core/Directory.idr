@@ -6,11 +6,10 @@ import Core.Binary
 import Core.Context.Log
 import Core.Options
 
-import Idris.Version
+import Idris.Package.Types
 
 import Parser.Unlit
 
-import Libraries.Data.Version
 import Libraries.Utils.Path
 
 import System.Directory
@@ -24,7 +23,7 @@ export
 pkgGlobalDirectory : {auto c : Ref Ctxt Defs} -> Core String
 pkgGlobalDirectory =
   do d <- getDirs
-     pure (prefix_dir d </> "idris2-" ++ showVersion False version)
+     pure (prefix_dir d </> "idris2-" ++ show idrisVersion)
 
 export
 pkgLocalDirectory : {auto c : Ref Ctxt Defs} -> Core String

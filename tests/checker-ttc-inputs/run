@@ -118,6 +118,31 @@ reject warm --build-pkg "$tmp/warm/c.ipkg"
 reject cold --build-pkg "$tmp/cold/c.ipkg"
 reject claim -p actions -p laws --check "$tmp/cold/Claim.idr"
 require_success client x --build-pkg "$tmp/warm/c.ipkg"
+require_success client x --build-pkg "$tmp/warm/c.ipkg"
+if grep -q Building "$tmp/setup.log"; then echo 'checked an unchanged package again' >&2; failed=1; fi
+
+# Another build of the compiler differs in the number that begins the names
+# of its interfaces' directories and stands in the head of each file.
+actions="$tmp/x/$version/actions-0.1.0"
+foreign() {
+  refusal "$1-package" 3 "$2" client x --build-pkg "$tmp/warm/c.ipkg"
+  refusal "$1-source" 3 "$2" client x -p actions -p laws --check "$tmp/warm/Proof.idr"
+}
+mkdir "$tmp/other"
+mv "$actions"/[0-9]* "$tmp/other"
+for part in "$tmp/other"/*; do mv "$part" "$actions/9${part##*/}"; done
+foreign directory 'Reinstall actions'
+for part in "$actions"/9*; do mv "$part" "$tmp/other"; done
+for part in "$tmp/other"/*; do name=${part##*/}; mv "$part" "$actions/${name#9}"; done
+head=$(find "$actions" -name Actions.ttc)
+cp "$head" "$tmp/Actions.ttc"
+printf '\377' | dd of="$head" bs=1 seek=11 conv=notrunc 2> "$tmp/setup.log"
+foreign head 'actions-0.1.0.*another build'
+cp "$tmp/Actions.ttc" "$head"
+require_success client x --build-pkg "$tmp/warm/c.ipkg"
+# The same package installed again at the same path is seen.
+require_success compile --prefix "$tmp/x" --package-path "$stdlib" --install-pkg "$tmp/y/a.ipkg"
+foreign refreshed 'stale interface Laws.*Actions'
 
 # Keep names and package versions fixed. A stale projection would read
 # the newly inserted False bit instead of the True element.

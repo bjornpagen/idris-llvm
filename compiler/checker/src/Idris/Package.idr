@@ -37,7 +37,6 @@ import Idris.ProcessIdr
 import Idris.REPL.Common
 import Idris.SetOptions
 import Idris.Syntax
-import Idris.Version
 
 import public Idris.Package.Types
 
@@ -827,8 +826,8 @@ assertIdrisCompatibility : PkgDesc -> Core ()
 assertIdrisCompatibility pkg
     = do let Just requiredBounds = pkg.langversion
            | Nothing => pure ()
-         unless (inBounds version requiredBounds) $
-           throw (GenericMsg emptyFC "\{pkg.name} requires Idris2 \{show requiredBounds} but the installed version of Idris2 is \{show Version.version}.")
+         unless (inBounds (Just idrisVersion) requiredBounds) $
+           throw (GenericMsg emptyFC "\{pkg.name} requires Idris2 \{show requiredBounds} but the installed version of Idris2 is \{show idrisVersion}.")
 
 ||| A checked main in the current context, with its output path resolved
 ||| after all package options have taken effect.
