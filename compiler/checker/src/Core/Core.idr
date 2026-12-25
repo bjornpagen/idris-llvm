@@ -241,7 +241,6 @@ data Error : Type where
      CantFindPackage : String -> Error
      LazyImplicitFunction : FC -> Error
      LazyPatternVar :  FC -> Error
-     LitFail : FC -> Error
      LexFail : FC -> String -> Error
      ParseFail : List1 (FC, String) -> Error
      ModuleNotFound : FC -> ModuleIdent -> Error
@@ -351,7 +350,6 @@ getErrorLoc (FileErr _ _) = Nothing
 getErrorLoc (CantFindPackage _) = Nothing
 getErrorLoc (LazyImplicitFunction loc) = Just loc
 getErrorLoc (LazyPatternVar loc) = Just loc
-getErrorLoc (LitFail loc) = Just loc
 getErrorLoc (LexFail loc _) = Just loc
 getErrorLoc (ParseFail ((loc, _) ::: _)) = Just loc
 getErrorLoc (ModuleNotFound loc _) = Just loc
@@ -439,7 +437,6 @@ mutual
   killErrorLoc (CantFindPackage x) = CantFindPackage x
   killErrorLoc (LazyImplicitFunction fc) = LazyImplicitFunction emptyFC
   killErrorLoc (LazyPatternVar fc) = LazyPatternVar emptyFC
-  killErrorLoc (LitFail fc) = LitFail emptyFC
   killErrorLoc (LexFail fc x) = LexFail emptyFC x
   killErrorLoc (ParseFail xs) = ParseFail $ map ((emptyFC,) . snd) $ xs
   killErrorLoc (ModuleNotFound fc x) = ModuleNotFound emptyFC x

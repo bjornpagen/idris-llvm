@@ -115,7 +115,6 @@ mutual
   eqError (TTCError x1) (TTCError x2) = x1 == x2
   eqError (FileErr x1 y1) (FileErr x2 y2) = x1 == x2 && y1 == y2
   eqError (CantFindPackage x1) (CantFindPackage x2) = x1 == x2
-  eqError (LitFail fc1) (LitFail fc2) = fc1 == fc2
   eqError (LexFail fc1 x1) (LexFail fc2 x2) = fc1 == fc2 && x1 == x2
   eqError (ParseFail xs1) (ParseFail xs2) = xs1 == xs2
   eqError (ModuleNotFound fc1 x1) (ModuleNotFound fc2 x2) = fc1 == fc2 && x1 == x2
@@ -759,9 +758,6 @@ perrorRaw (LazyImplicitFunction fc)
     = pure $ errorDesc (reflow "Implicit lazy functions are not yet supported.") <+> line <+> !(ploc fc)
 perrorRaw (LazyPatternVar fc)
     = pure $ errorDesc (reflow "Defining lazy functions via pattern matching is not yet supported.") <+> line <+> !(ploc fc)
-perrorRaw (LitFail fc)
-    = pure $ errorDesc (reflow "Can't parse literate.")
-        <+> line <+> !(ploc fc)
 perrorRaw (LexFail fc msg)
     = pure $ errorDesc (pretty0 msg) <+> line <+> !(ploc fc)
 perrorRaw (ParseFail ((fc, msg) ::: Nil))
