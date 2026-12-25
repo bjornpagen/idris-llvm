@@ -113,13 +113,7 @@ transposeModel frames m n xs = concatMap turn (rowsOf frames (m * n) xs)
     turn : List Int -> List Int
     turn frame = columns (rowsOf m n frame) 0 n
 
--- The scan of a row from `z`, every accumulator kept.
-scanRow : (Int -> Int -> Int) -> Int -> List Int -> List Int
-scanRow g z [] = []
-scanRow g z (x :: xs) = let a = g z x in a :: scanRow g a xs
-
--- The step every scan and fold below folds with: not commutative, so an
--- order other than the elements' shows.
+-- A noncommutative step exposes a fold that visits elements out of order.
 mix : Int -> Int -> Int
 mix acc x = (acc * 31 + x) `mod` 1000003
 
@@ -248,14 +242,6 @@ nests fe s =
      map toList (toList byMatrix) == rowsOf (volume fe) (a * b) xs &&
      map toList (toList byElement) == map (:: []) xs &&
      toList (merge [<b] byRow) == xs && toList (merge [<a, b] byMatrix) == xs && toList (merge [<] byElement) == xs
-
-scans : Extents f -> Int -> Bool
-scans fe s =
-  let (n, s1) = len s
-      (zs, s2) = elems (volume fe) s1
-      (xs, _) = elems (volume fe * n) s2
-  in toList (scanLast mix (arrayOf fe zs) (arrayOf (fe :< n) xs)) ==
-       concat (zipWith (scanRow mix) zs (rowsOf (volume fe) n xs))
 
 -- The actions run once each in row-major order: each element is how many
 -- ran before it.
@@ -437,7 +423,6 @@ main = do
   report "transpose" k seed (overFrames transposes)
   report "update" k seed (overFrames updates)
   report "nest and merge" k seed (overFrames nests)
-  report "scanLast" k seed (overFrames scans)
   checkAllIO (overFrames tabulatesIO) k seed >>= putStrLn . line "tabulateIO" k
   report "withArray, shape and grow" k seed (overFrames grows)
   report "map, foldl and traverse" k seed (overFrames traverses)

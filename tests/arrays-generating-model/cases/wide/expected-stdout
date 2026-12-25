@@ -6,7 +6,6 @@ pad: 2000 of 2000 agree
 transpose: 2000 of 2000 agree
 update: 2000 of 2000 agree
 nest and merge: 2000 of 2000 agree
-scanLast: 2000 of 2000 agree
 tabulateIO: 2000 of 2000 agree
 withArray, shape and grow: 2000 of 2000 agree
 map, foldl and traverse: 2000 of 2000 agree

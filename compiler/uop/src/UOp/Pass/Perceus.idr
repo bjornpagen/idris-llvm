@@ -915,7 +915,9 @@ identify (AtCtor t) c with (t == c) proof equal
 -- again at the whole sum. A later refinement can never narrow a visit.
 record Pressure (0 s : Type) where
   constructor Needed
-  scope : STNatMap s Domain
+  -- Keep the consumer that required the transfer even when the failure
+  -- is several forwarding calls upstream of the actual projection.
+  scope : STNatMap s (Domain,Nat)
   jobs : STWorklist s Requeue
 
 strengthen : Domain -> Maybe Domain -> Maybe Domain
@@ -945,10 +947,10 @@ advanceDomain (AtCtor i) (AtCtor j) with (i == j) proof same
   _ | True = Left (Refl, cong AtCtor (equalNatSound i j same))
 
 
-request : Pressure s -> Domain -> Nat -> ST s ()
-request asks want k = do
-  Just d <- map (strengthen want) (lookupNatMap asks.scope k) | Nothing => pure ()
-  insertNatMap asks.scope k d
+request : Pressure s -> Domain -> Nat -> Nat -> ST s ()
+request asks want consumer k = do
+  Just d <- map (strengthen want . map fst) (lookupNatMap asks.scope k) | Nothing => pure ()
+  insertNatMap asks.scope k (d,consumer)
   _ <- pushWorklist asks.jobs k
   pure ()
 
@@ -1090,6 +1092,8 @@ record Supply (0 s : Type) where
   boundaries : STRef s (List (Nat,Nat))
   failures : STNatMap s (List (Nat,Obstacle))
   resetTags : STNatMap s Domain
+  inbound : STNatMap s Domain
+  needsTag : STRef s (List (Nat,Nat,Nat,Obstacle))
   projections : STRef s (SortedMap FieldKey Domain)
   sealedInputs : STRef s Bool
   childLost : STRef s (List (Nat,FieldKey,Nat,Obstacle))
@@ -1373,8 +1377,8 @@ noSibling r path absent with (history r path)
   _ | Earlier present = absurd (absent present)
   _ | Unavailable = Refl
 
-indexSupply : StrMap Endpoint -> Supply s -> FnGraph -> ST s ()
-indexSupply names links f = do
+indexSupply : Demands -> StrMap Endpoint -> Supply s -> FnGraph -> ST s ()
+indexSupply calls names links f = do
   Just fn <- pure (smLookup f.fnName names) | Nothing => pure ()
   let cap = definitionCapacity f
       height = regionCapacity f
@@ -1480,22 +1484,31 @@ indexSupply names links f = do
         pure (AtCtor 0)
       -- Each independently retained prefix starts a new lifetime. Its
       -- old owner must be gone before the next copy or the final offer.
-      detach : RegionId -> Maybe (RegionId,Nat) -> UOpId ->
+      detach : Nat -> RegionId -> Maybe (RegionId,Nat) -> UOpId ->
                List (UOpId,UOpId,FieldKey) -> ST s Bool
-      detach _ _ _ [] = pure True
-      detach atUse after owner ((parent,v,(sid,c,i)) :: rest) = do
+      detach _ _ _ _ [] = pure True
+      detach dst atUse after owner ((parent,v,(sid,c,i)) :: rest) = do
         observed <- fieldTag parent v sid
-        KnownField _ <- pure (identify observed c) | MissingField => pure False
+        -- A narrowed private entry may have no switch left. Its tag
+        -- obligation is discharged only after every caller was indexed.
+        True <- (case identify observed c of
+          KnownField _ => pure True
+          MissingField => do
+            EveryCtor <- pure observed | _ => pure False
+            True <- pure (fn.internal && any (\a => a.argId == parent) (fromMaybe [] f.rootArgs)) | False => pure False
+            Just (_,k) <- lookupNatMap origin parent | Nothing => pure False
+            modifySTRef links.needsTag ((k,c,dst,AtValue f.fnName v Unproven) ::)
+            pure True) | False => pure False
         table <- readSTRef paths
         Just (RetainedPaths _) <- pure (Data.SortedMap.lookup (parent,c,i) table) | _ => pure False
         Just seen <- lookupNatMap exposures v
-          | Nothing => ifST (isNil rest) (pure False) (detach atUse after owner rest)
+          | Nothing => ifST (isNil rest) (pure False) (detach dst atUse after owner rest)
         Just copy <- findDom fst atUse !(lookupNatMapOr retained v []) | Nothing => pure False
         Just (retire,_) <- findDom (fst . fst) atUse !(lookupNatMapOr released owner []) | Nothing => pure False
         let False = (case seen of Escaped => True; _ => False) | True => pure False
         True <- maybe (pure True) (\pos => before pos copy) after | False => pure False
         True <- before copy retire | False => pure False
-        detach atUse (Just retire) v rest
+        detach dst atUse (Just retire) v rest
       intact : RegionId -> Nat -> UOpId -> RegionId -> ST s ()
       intact r dst root home = do
         Just threat <- lookupNatMap copies root | Nothing => pure ()
@@ -1545,7 +1558,7 @@ indexSupply names links f = do
           consNatMap links.failures dst (c,AtValue f.fnName root Unproven)
         -- Require a distinct credit and retirement of every backing
         -- before accepting a projected field as a new exclusive source.
-        True <- detach r Nothing root edges | False => refuse dst u Unproven
+        True <- detach dst r Nothing root edges | False => refuse dst u Unproven
         case edges of
           [] => link dst source
           ((_,_,key) :: more) =>
@@ -1554,6 +1567,16 @@ indexSupply names links f = do
       actuals : RegionId -> Nat -> List UOpId -> ST s ()
       actuals _ _ [] = pure ()
       actuals r dst (u :: us) = offer True r dst u >> actuals r (S dst) us
+      incoming : Nat -> List UOpId -> ST s ()
+      incoming _ [] = pure ()
+      incoming dst (u :: us) = do
+        d <- supplier u
+        modifyNatMap links.inbound dst (\old => Just (maybe d (cover d) old))
+        incoming (S dst) us
+      transfer : RegionId -> Endpoint -> List UOpId -> ST s ()
+      transfer r dest args = do
+        whenST (dest.internal && (not fn.internal || externalCalls calls f.fnName /= 0)) (incoming dest.inputs args)
+        actuals r dest.inputs args
   forEachST f.regions $ \r => do
     whenJustST r.parent (\p => consNatMap children p r.rgnId)
     pos <- readSTRef next
@@ -1668,9 +1691,9 @@ indexSupply names links f = do
         InstJump r => do
           Just slot <- lookupNatMap sites r | Nothing => pure ()
           actuals n.home slot n.src
-        InstCall name => whenJustST (smLookup name names) (\dst => actuals n.home dst.inputs n.src)
+        InstCall name => whenJustST (smLookup name names) (\dst => transfer n.home dst n.src)
         InstTailCall name => whenJustST (smLookup name names) (\dst => do
-          actuals n.home dst.inputs n.src
+          transfer n.home dst n.src
           exits <- testBitST returns n.home
           whenST exits (link fn.result dst.result))
         InstReturn => do
@@ -1780,10 +1803,11 @@ slotLabel names fs k = case foldl owner Nothing fs of
       if k < end then "r" ++ show r.rgnId ++ " argument " ++ show (S (minus k start))
       else args end rs ns
 
-refusal : StrMap Endpoint -> List FnGraph -> Nat -> Obstacle -> UniquenessRefusal
-refusal names fs k why =
+refusal : StrMap Endpoint -> List FnGraph -> Nat -> Nat -> Obstacle -> UniquenessRefusal
+refusal names fs k consumer why =
   MkUniquenessRefusal ("cannot establish exclusive ownership for " ++ label k ++
-    " from " ++ cause why) "transfer the sole owner without retaining aliases"
+    " from " ++ cause why ++ if consumer == k then "" else " required by " ++ label consumer)
+    "transfer the sole owner without retaining aliases"
   where
     label : Nat -> String
     label = slotLabel names fs
@@ -1814,7 +1838,7 @@ checkUniquenessPromises : (m : UIRModule) ->
                           Either UniquenessRefusal ()
 checkUniquenessPromises m _ =
   if not (any hasUniqueSumParam m.fns) then Right ()
-  else let (names, size) = indexSlots (observeCalls m) in runST $ \s => do
+  else let calls = observeCalls m; (names, size) = indexSlots calls in runST $ \s => do
     up <- newSTNatMap {s} size
     down <- newSTNatMap size
     lost <- newSTNatMap size
@@ -1828,12 +1852,19 @@ checkUniquenessPromises m _ =
     outside <- newSTRef []
     failures <- newSTNatMap size
     tags <- newSTNatMap size
+    inbound <- newSTNatMap size
+    needsTag <- newSTRef []
     projects <- newSTRef (the (SortedMap FieldKey Domain) Data.SortedMap.empty)
     sealed <- newSTRef True
     childLost <- newSTRef []
     let variants = keyIndex fst (map (\(t,cs) => (t,length cs)) m.sums)
-    let links = Links up down lost starts ends retains loans uses selected variants fields outside failures tags projects sealed childLost
-    forEachST m.fns (indexSupply names links)
+    let links = Links up down lost starts ends retains loans uses selected variants fields outside failures tags inbound needsTag projects sealed childLost
+    forEachST m.fns (indexSupply calls names links)
+    forEachST !(readSTRef needsTag) $ \(k,c,dst,why) => do
+      fact <- lookupNatMapOr links.inbound k EveryCtor
+      case identify fact c of
+        KnownField _ => pure ()
+        MissingField => insertNatMap lost dst why
     closeLoans links
     spread starts down
     -- Start exactly at reached resets. Traverse their predecessors
@@ -1841,7 +1872,7 @@ checkUniquenessPromises m _ =
     required <- pure (Needed !(newSTNatMap size) !(newSTWorklist size))
     forEachBitST (visitedSet ends) $ \k => do
       True <- isVisited starts k | False => pure ()
-      request required !(lookupNatMapOr tags k EveryCtor) k
+      request required !(lookupNatMapOr tags k EveryCtor) k k
     inventory <- readSTRef projects
     closed <- readSTRef sealed
     table <- newSTRef (the (SortedMap FieldKey (Maybe Domain, List Nat)) Data.SortedMap.empty)
@@ -1852,32 +1883,32 @@ checkUniquenessPromises m _ =
           let (prior,sites) = fromMaybe (Nothing,[]) (Data.SortedMap.lookup key old)
           Just d <- pure (strengthen want prior) | Nothing => pure ()
           writeSTRef table (Data.SortedMap.insert key (Just d,sites) old)
-          forEachST sites (request required d)
-        reach : Domain -> (Nat,FieldKey,List FieldKey) -> ST s ()
-        reach want (root,key@(_,c,_),rest) = case rest of
+          forEachST sites (\i => request required d i i)
+        reach : Nat -> Domain -> (Nat,FieldKey,List FieldKey) -> ST s ()
+        reach dst want (root,key@(_,c,_),rest) = case rest of
           [] => do
             let fact = fromMaybe EveryCtor (Data.SortedMap.lookup key inventory)
             unlessST (closed && restricts want fact) $ do
-              request required (AtCtor c) root
+              request required (AtCtor c) dst root
               demand want key
           _ => do
-            request required (AtCtor c) root
+            request required (AtCtor c) dst root
             pressFields demand want key rest
     drainWorklist (size + size) required.jobs $ \k => do
-      want <- lookupNatMapOr required.scope k EveryCtor
+      (want,consumer) <- lookupNatMapOr required.scope k (EveryCtor,k)
       whenJustST !(lookupNatMap lost k) (\why => writeSTRef fault (Just (k,why)))
       forEachST !(lookupNatMapOr failures k []) $ \(c,why) =>
         unlessST (restricts want (AtCtor c)) (writeSTRef fault (Just (k,why)))
       forEachST !(lookupNatMapOr up k []) $ \source => case source of
-        SameValue i => request required want i
+        SameValue i => request required want consumer i
         BorrowedParent _ => pure ()
-      forEachST !(lookupNatMapOr selected k []) (reach want)
+      forEachST !(lookupNatMapOr selected k []) (reach k want)
       forEachST !(lookupNatMapOr fields k []) $ \(key@(_,c,_),src) => do
         let PossibleSite = arrival want c | ExcludedSite _ => pure ()
         old <- readSTRef table
         let (d,sites) = fromMaybe (Nothing,[]) (Data.SortedMap.lookup key old)
         writeSTRef table (Data.SortedMap.insert key (d,src :: sites) old)
-        whenJustST d (\needed => request required needed src)
+        whenJustST d (\needed => request required needed src src)
     keys <- readSTRef table
     roots <- readSTRef outside
     let active = mapMaybe (\(key,val) => if isJust (fst val) then Just key else Nothing) (Data.SortedMap.toList keys)
@@ -1885,13 +1916,15 @@ checkUniquenessPromises m _ =
       whenST (any (\(a,_,_) => a == t) active && !(containsNatMap required.scope k))
         (writeSTRef fault (Just (k,AtBoundary)))
     forEachST !(readSTRef childLost) $ \(k,leaf,pc,why) => do
-      Just want <- lookupNatMap required.scope k | Nothing => pure ()
+      Just (want,_) <- lookupNatMap required.scope k | Nothing => pure ()
       let PossibleSite = arrival want pc | ExcludedSite _ => pure ()
       whenST (maybe False (isJust . fst) (Data.SortedMap.lookup leaf keys))
         (writeSTRef fault (Just (k,why)))
     case !(readSTRef fault) of
       Nothing => pure (Right ())
-      Just (k,why) => pure (Left (refusal names m.fns k why))
+      Just (k,why) => do
+        (_,consumer) <- lookupNatMapOr required.scope k (EveryCtor,k)
+        pure (Left (refusal names m.fns k consumer why))
 
 -- 5. Top-level memory pass orchestration
 

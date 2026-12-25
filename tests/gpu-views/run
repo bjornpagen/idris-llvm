@@ -10,7 +10,7 @@ w=$(mktemp -d "${TMPDIR:-/tmp}/gpu-views.XXXXXXXX")
 export PATH="$toolchain/idris2/bin:$toolchain/chez/bin:$PATH" IDRIS2_PREFIX="$toolchain/idris2" CHEZ="$toolchain/chez/bin/scheme"
 api=$(basename "$("$timeout_cmd" 10 idris2 --libdir)")
 export IDRIS2_PACKAGE_PATH="${IDRIS_LLVM_DEVICE_PREFIX:-$root/build/hosted/devices/host}/$api:$IDRIS2_PREFIX/$api"
-"$timeout_cmd" 180 idris2 --total -p idris-linear -p idris-concurrency -p idris-array -p idris-array-device -p idris-llvm-pipeline -p idris-llvm-emit -p idris-llvm-device --build-dir "$w/ttc" --output-dir "$w" -o emit Main.idr
+"$timeout_cmd" 180 idris2 --total -p idris-linear -p idris-concurrency -p idris-array -p idris-array-device -p idris-llvm-pipeline -p idris-llvm-emit -p idris-llvm-device --build-dir "$w/ttc" --output-dir "$w" -o emit Kernels.idr
 "$timeout_cmd" 30 "$w/emit" > "$w/kernels.metal"
 "$timeout_cmd" 30 "$toolchain/llvm/bin/clang" -isysroot "$(xcrun --sdk macosx --show-sdk-path)" -mmacosx-version-min=15.0 -fobjc-arc -UNDEBUG -Wall -Werror -framework Foundation -framework Metal -lobjc Probe.m -o "$w/probe"
 "$timeout_cmd" 30 "$w/probe" "$w/kernels.metal"

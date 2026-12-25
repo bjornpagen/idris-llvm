@@ -518,64 +518,6 @@ zipArray _ (Empty e empty) _ = Empty e empty
 zipArray _ _ (Empty e empty) = Empty e empty
 zipArray f (Stored e xs) (Stored _ ys) = zipStored f e xs ys (volume e) Refl
 
-foldFrame : (b -> a -> b) -> Array f b -> Array (f :< n) a -> Extents (f :< n) -> Array f b
-foldFrame _ z (Empty _ _) _ = z
-foldFrame g z (Stored _ slots) (fe :< len) =
-  tabulate fe (\q => unsafePerformIO (fromPrim (foldSlotsL g slots (offset fe q * cast len) len (z !! q))))
-
-||| For each index `p` of the frame, in row-major order, the left fold over
-||| the last axis from the frame's element of `z`:
-||| `g (... (g (z !! p) (x !! (p :< 0))) ...) (x !! (p :< n - 1))`.
-export
-foldLast : (b -> a -> b) -> Array f b -> Array (f :< n) a -> Array f b
-foldLast g z x = foldFrame g z x (shape x)
-
-||| The scan of a run of `left` slots of `source` from `at` on, from `acc`,
-||| each accumulator put in the same slot of `target`.
-scanRun : (b -> a -> b) -> b -> (source : ArrayData a) -> (target : ArrayData b) -> (at : Int) -> (left : Nat) -> PrimIO ()
-scanRun g acc source target at Z w = MkIORes () w
-scanRun g acc source target at (S left) w =
-  let MkIORes x w = prim__arrayGet source at w
-      next = g acc x
-      MkIORes _ w = prim__arraySet target at next w
-  in scanRun g next source target (at + 1) left w
-
-||| The scans of `rows` runs of `width` slots, each from the slot of
-||| `starts` of its row.
-scanRows : (b -> a -> b) -> (starts : ArrayData b) -> (row : Int) -> (source : ArrayData a) -> (target : ArrayData b) ->
-           (at, across : Int) -> (width, rows : Nat) -> PrimIO ()
-scanRows g starts row source target at across width Z w = MkIORes () w
-scanRows g starts row source target at across width (S rows) w =
-  let MkIORes acc w = prim__arrayGet starts row w
-      MkIORes _ w = scanRun g acc source target at width w
-  in scanRows g starts (row + 1) source target (at + across) across width rows w
-
-scanInit : (b -> a -> b) -> Extents (f :< n) -> ArrayData b -> ArrayData a -> (width, rows : Nat) ->
-           PrimIO (Array (f :< n) b)
-scanInit g e starts slots width rows w =
-  let MkIORes z0 w = prim__arrayGet starts 0 w
-      MkIORes target w = prim__newArray (cast (volume e)) z0 w
-      MkIORes _ w = scanRows g starts 0 slots target 0 (cast width) width rows w
-  in MkIORes (Stored e target) w
-
-0 emptyFrameScan : (fe' : Extents f) -> (fe : Extents f) -> (n : Nat) -> volume fe' = Z -> volume (fe :< n) = Z
-emptyFrameScan fe' fe n emptyF =
-  trans (volumeIsCount (fe :< n))
-    (rewrite sym (volumeIsCount fe') in rewrite emptyF in Refl)
-
-scanned : (b -> a -> b) -> Array f b -> Array (f :< n) a -> Extents (f :< n) -> Array (f :< n) b
-scanned _ _ (Empty e empty) _ = Empty e empty
-scanned _ (Empty fe' emptyF) _ (fe :< n) = Empty (fe :< n) (emptyFrameScan fe' fe n emptyF)
-scanned g (Stored _ starts) (Stored _ slots) (fe :< n) = case start (fe :< n) of
-  Elementless empty => Empty (fe :< n) empty
-  From _ => unsafePerformIO (fromPrim (scanInit g (fe :< n) starts slots n (volume fe)))
-
-||| At `p :< j`, the left fold from `z !! p` over `x !! (p :< 0)` to
-||| `x !! (p :< j)`, inclusive.
-export
-scanLast : (b -> a -> b) -> Array f b -> Array (f :< n) a -> Array (f :< n) b
-scanLast g z x = scanned g z x (shape x)
-
 copySlice : Extents c -> ArrayData a -> (from : Int) -> (len : Nat) -> PrimIO (Array c a)
 copySlice ec src from len w =
   let MkIORes first w = prim__arrayGet src from w
@@ -808,23 +750,18 @@ export
 (++) : Array (f :< n) a -> Array (f :< m) a -> Array (f :< n + m) a
 x ++ y = appended x y (shape x) (shape y)
 
-padInit : Extents (f :< lo + n + hi) -> a -> Array (f :< n) a -> (padLo, width, padHi, rows : Nat) ->
-          PrimIO (Array (f :< lo + n + hi) a)
-padInit e v x padLo width padHi rows w =
-  let MkIORes target w = prim__newArray (cast (volume e)) v w
-      MkIORes _ w = copyArrRows x (cast width) target (cast padLo) (cast (padLo + width + padHi)) width rows w
-  in MkIORes (Stored e target) w
-
-padded : (lo, hi : Nat) -> a -> Array (f :< n) a -> Extents (f :< n) -> Array (f :< lo + n + hi) a
-padded lo hi v x (fe :< n) = case start (fe :< lo + n + hi) of
-  Elementless empty => Empty (fe :< lo + n + hi) empty
-  From _ => unsafePerformIO (fromPrim (padInit (fe :< lo + n + hi) v x lo n hi (volume fe)))
-
-||| `lo` copies of `v`, the elements, then `hi` copies of `v`, along the last
-||| axis.
-export
-pad : (lo, hi : Nat) -> a -> Array (f :< n) a -> Array (f :< lo + n + hi) a
-pad lo hi v x = padded lo hi v x (shape x)
+-- A padded row always has fresh slots. Its source and the source's
+-- extents can still be shared, even when the caller consumes a handle.
+padded : (lo, hi : Nat) -> a -> Array (f :< n) a -> Extents (f :< n) -> LArray (f :< lo + n + hi) a
+padded lo hi v x (fe :< n) with (lo + n + hi)
+  _ | stride =
+    let e : Extents (f :< stride) = fe :< stride in
+    case start e of
+      Elementless empty => LEmpty e empty
+      From _ => unsafePerformIO $ fromPrim $ \w =>
+        let MkIORes target w = prim__newArray (cast (volume e)) v w
+            MkIORes _ w = copyArrRows x (cast n) target (cast lo) (cast stride) n (volume fe) w
+        in MkIORes (LStored e target) w
 
 updateInit : Extents s -> ArrayData a -> (at : Int) -> a -> PrimIO (Array s a)
 updateInit e slots at v w =
@@ -855,15 +792,6 @@ copySlotsL e slots w =
   let MkIORes first w = prim__arrayGet slots 0 w
       MkIORes target w = prim__newArray (cast (volume e)) first w
       MkIORes _ w = copyRun slots 1 1 target 1 1 (pred (volume e)) w
-  in MkIORes (LStored e target) w
-
-||| Fresh linear slots with `k` more positions on the last axis, copying `n`
-||| positions per row from `slots` and filling the new positions with `v`.
-growSlotsL : Extents f -> (n, k : Nat) -> a -> ArrayData a -> PrimIO (LArray (f :< n + k) a)
-growSlotsL fe n k v slots w =
-  let e = fe :< n + k
-      MkIORes target w = prim__newArray (cast (volume e)) v w
-      MkIORes _ w = copyRows slots 0 (cast n) target 0 (cast (n + k)) n (volume fe) w
   in MkIORes (LStored e target) w
 
 ||| Write `v` into `slot` in place, returning `slots` so the caller depends on
@@ -1080,12 +1008,12 @@ namespace LArray
   ||| is consumed.
   export
   grow : (k : Nat) -> a -> (1 _ : LArray (f :< n) a) -> LArray (f :< n + k) a
-  grow k v (LEmpty (fe :< n) _) = case start (fe :< n + k) of
-    Elementless empty => LEmpty (fe :< n + k) empty
-    From _ => unsafePerformIO (fromPrim (freshlyL (fe :< n + k) v))
-  grow k v (LStored (fe :< n) slots) = case start (fe :< n + k) of
-    Elementless empty => LEmpty (fe :< n + k) empty
-    From _ => unsafePerformIO (fromPrim (growSlotsL fe n k v slots))
+  grow k v arr = let MkBang x = freeze arr in padded 0 k v x (Array.Core.shape x)
+
+||| Pad each row with `lo` copies of `v` on the left and `hi` on the right.
+export
+pad : (lo, hi : Nat) -> a -> Array (f :< n) a -> Array (f :< lo + n + hi) a
+pad lo hi v x = let MkBang y = LArray.freeze (padded lo hi v x (shape x)) in y
 
 ||| What a frozen axis holds at a natural position: its end, or an element,
 ||| which leaves room for the position after it. The handle comes back
@@ -1197,7 +1125,7 @@ export
 traverseLArray : (Index s -> a -> (1 _ : t) -> Res a (const t)) -> (1 _ : t) -> (1 _ : LArray s a) ->
                  LPair t (LArray s a)
 traverseLArray _ st (LEmpty e empty) = st # LEmpty e empty
-traverseLArray f st (LStored ([<] :< n) slots) = traverseLoop1 f ([<] :< n) slots 0 0 n Refl st
+traverseLArray f st (LStored e@([<] :< n) slots) = traverseLoop1 f e slots 0 0 n Refl st
 traverseLArray f st (LStored e slots) = case start e of
   Elementless empty => st # LEmpty e empty
   From i => traverseLoop f e slots i 0 (volume e) st
@@ -1308,12 +1236,6 @@ export
 data ROFlat : (0 n : Nat) -> Type -> Type where
   MkROFlat : (slots : ArrayData a) -> ROFlat n a
 
-||| Uniquely owned linear unboxed flat array of `cap` elements (`0 cap` erased),
-||| supporting in-place `Int`-indexed mutation and O(1) zero-copy `freezeLFlat`.
-export
-data LFlat : (0 cap : Nat) -> Type -> Type where
-  MkLFlat : (slots : ArrayData a) -> LFlat cap a
-
 seqTok : Int -> (1 _ : Tok r) -> Tok r
 seqTok _ tok = tok
 
@@ -1363,13 +1285,6 @@ public export
 clampNonNegInt : Int -> Int
 clampNonNegInt n = if n < 0 then 0 else n
 
-||| Allocate a fresh `Flat r (cast (clampNonNegInt n)) a` using a machine `Int`
-||| capacity (clamped to `>= 0`).
-export
-newFlatInt : (n : Int) -> a -> (1 _ : Tok r) -> Res (Flat r (cast (clampNonNegInt n)) a) (const (Tok r))
-newFlatInt n v tok =
-  pairTok (MkFlat (unsafePerformIO (fromPrim (prim__newArray (clampNonNegInt n) v)))) tok
-
 ||| Read element at machine `Int` index `i` from a region-scoped `Flat`.
 export
 readFlat : Flat r cap a -> Int -> (1 _ : Tok r) -> Res a (const (Tok r))
@@ -1387,12 +1302,6 @@ export
 swapFlat : Flat r cap a -> Int -> Int -> (1 _ : Tok r) -> Tok r
 swapFlat (MkFlat slots) i j tok =
   seqTok (unsafePerformIO (fromPrim (swapFlatPrim slots i j))) tok
-
-||| Atomically swap `v` into index `i`, returning the previous element.
-export
-exchangeFlat : Flat r cap a -> Int -> a -> (1 _ : Tok r) -> Res a (const (Tok r))
-exchangeFlat (MkFlat slots) i v tok =
-  pairTok (unsafePerformIO (fromPrim (exchangeRaw slots i v))) tok
 
 ||| Freeze a `Flat r cap a` into an immutable `Vector k a` in O(1) with ZERO
 ||| copy, justified by `Closed r` (write token permanently consumed) and erased
@@ -1420,66 +1329,12 @@ export
 readRO : ROFlat n a -> Int -> a
 readRO (MkROFlat slots) i = readSlot slots i
 
-||| Run a linear continuation with a fresh uniquely owned `LFlat cap a`.
-export
-withLFlat : (cap : Nat) -> a -> (1 _ : (1 _ : LFlat cap a) -> !* b) -> !* b
-withLFlat cap v k =
-  k (MkLFlat (unsafePerformIO (fromPrim (prim__newArray (cast cap) v))))
-
-||| Read element at machine `Int` index `i` from a linear `LFlat`, returning it
-||| with the array.
-export
-readLFlat : (1 _ : LFlat cap a) -> Int -> Res a (const (LFlat cap a))
-readLFlat (MkLFlat slots) i = readSlot slots i # MkLFlat slots
-
-||| Write `v` at machine `Int` index `i` in a linear `LFlat` in place.
-export
-writeLFlat : (1 _ : LFlat cap a) -> Int -> a -> LFlat cap a
-writeLFlat (MkLFlat slots) i v =
-  MkLFlat (unsafePerformIO (fromPrim (writeSlot slots i v)))
-
-||| Swap elements `i` and `j` in a linear `LFlat` in place.
-export
-swapLFlat : (1 _ : LFlat cap a) -> Int -> Int -> LFlat cap a
-swapLFlat (MkLFlat slots) i j =
-  MkLFlat (unsafePerformIO (fromPrim (swapSlots slots i j)))
-
-||| Consume a linear `LFlat cap a` and freeze its leading `k <= cap` elements
-||| into an immutable `Vector k a` in O(1) with ZERO copy.
-export
-freezeLFlat : (k : Nat) -> {auto 0 fits : LTE k cap} -> (1 _ : LFlat cap a) -> !* (Vector k a)
-freezeLFlat Z (MkLFlat _) = MkBang (Empty ([<] :< Z) Refl)
-freezeLFlat (S m) (MkLFlat slots) = MkBang (Stored ([<] :< S m) slots)
-
-fillFlatPrim : ArrayData a -> Int -> Int -> a -> PrimIO Int
-fillFlatPrim slots i end v w =
-  if i >= end then MkIORes 0 w
-  else let MkIORes _ w1 = prim__arraySet slots i v w
-       in fillFlatPrim slots (assert_smaller i (i + 1)) end v w1
-
 copyFlatPrim : ArrayData a -> Int -> ArrayData a -> Int -> Int -> PrimIO Int
 copyFlatPrim src si dst di left w =
   if left <= 0 then MkIORes 0 w
   else let MkIORes x w1 = prim__arrayGet src si w
            MkIORes _ w2 = prim__arraySet dst di x w1
        in copyFlatPrim src (si + 1) dst (di + 1) (assert_smaller left (left - 1)) w2
-
-||| Fill `[start, start + count)` of a `Flat` array with `v` in a tight unboxed
-||| `Int` loop.
-export
-fillFlatRange : Flat r cap a -> (start, count : Int) -> a -> (1 _ : Tok r) -> Tok r
-fillFlatRange (MkFlat slots) start count v tok =
-  if count <= 0 then tok
-  else seqTok (unsafePerformIO (fromPrim (fillFlatPrim slots start (start + count) v))) tok
-
-||| Copy `count` elements from `src[srcOff..]` into `dst[dstOff..]` in a tight
-||| unboxed `Int` loop.
-export
-copyFlatRange : Flat r capS a -> (srcOff : Int) -> Flat r capD a -> (dstOff, count : Int) ->
-                (1 _ : Tok r) -> Tok r
-copyFlatRange (MkFlat src) srcOff (MkFlat dst) dstOff count tok =
-  if count <= 0 then tok
-  else seqTok (unsafePerformIO (fromPrim (copyFlatPrim src srcOff dst dstOff count))) tok
 
 ||| Copy `count` elements from immutable `ROFlat` `src[srcOff..]` into `dst[dstOff..]`.
 export
@@ -1492,14 +1347,6 @@ copyROToFlat (MkROFlat src) srcOff (MkFlat dst) dstOff count tok =
 ------------------------------------------------------------------------------
 -- Direct-Style Zero-Box Linear Region Kernel (`PrimIO` / `IORes` Receipt)
 ------------------------------------------------------------------------------
-
-||| Run a rank-2 region-polymorphic direct-style computation using Idris 2's
-||| zero-box linear `PrimIO` / `IORes` receipt threading. Every `readFlatW`,
-||| `writeFlatW`, and scalar-record return lowers directly to unboxed loads,
-||| stores, and CPU registers with zero receipt cells and zero closures.
-export
-runFlatW : ((0 r : Type) -> PrimIO a) -> a
-runFlatW f = unsafePerformIO (fromPrim (f ()))
 
 ||| Two-phase rank-2 region runner: `build` mutates region-scoped `Flat r`
 ||| arrays via zero-box `PrimIO`, permanently ending the mutable phase upon
@@ -1545,23 +1392,11 @@ swapFlatW (MkFlat slots) i j w =
   let MkIORes _ w1 = swapSlots slots i j w
   in MkIORes () w1
 
-||| Atomically swap `v` into index `i`, returning the previous element.
-export
-exchangeFlatW : Flat r cap a -> Int -> a -> PrimIO a
-exchangeFlatW (MkFlat slots) i v w = exchangeRaw slots i v w
-
 fillFlatWPrim : ArrayData a -> Int -> Int -> a -> PrimIO ()
 fillFlatWPrim slots i end v w =
   if i >= end then MkIORes () w
   else let MkIORes _ w1 = prim__arraySet slots i v w
        in fillFlatWPrim slots (assert_smaller i (i + 1)) end v w1
-
-copyFlatWPrim : ArrayData a -> Int -> ArrayData a -> Int -> Int -> PrimIO ()
-copyFlatWPrim src si dst di left w =
-  if left <= 0 then MkIORes () w
-  else let MkIORes x w1 = prim__arrayGet src si w
-           MkIORes _ w2 = prim__arraySet dst di x w1
-       in copyFlatWPrim src (si + 1) dst (di + 1) (assert_smaller left (left - 1)) w2
 
 ||| Fill `[start, start + count)` of a `Flat` array with `v` in a tight unboxed
 ||| `Int` loop.
@@ -1570,23 +1405,6 @@ fillFlatWRange : Flat r cap a -> (start, count : Int) -> a -> PrimIO ()
 fillFlatWRange (MkFlat slots) start count v w =
   if count <= 0 then MkIORes () w
   else fillFlatWPrim slots start (start + count) v w
-
-||| Copy `count` elements from `src[srcOff..]` into `dst[dstOff..]` in a tight
-||| unboxed `Int` loop.
-export
-copyFlatWRange : Flat r capS a -> (srcOff : Int) -> Flat r capD a -> (dstOff, count : Int) ->
-                 PrimIO ()
-copyFlatWRange (MkFlat src) srcOff (MkFlat dst) dstOff count w =
-  if count <= 0 then MkIORes () w
-  else copyFlatWPrim src srcOff dst dstOff count w
-
-||| Copy `count` elements from immutable `ROFlat` `src[srcOff..]` into `dst[dstOff..]`.
-export
-copyROToFlatW : ROFlat capS a -> (srcOff : Int) -> Flat r capD a -> (dstOff, count : Int) ->
-                PrimIO ()
-copyROToFlatW (MkROFlat src) srcOff (MkFlat dst) dstOff count w =
-  if count <= 0 then MkIORes () w
-  else copyFlatWPrim src srcOff dst dstOff count w
 
 tabIntAfter : (Int -> IO a) -> ArrayData a -> Int -> Int -> PrimIO ()
 tabIntAfter act slots i end w =

@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Direct-style linear region programming (`Tok r`, `Closed r`, `Flat r cap a`,
-||| `ROFlat n a`, `LFlat cap a`, `FlatRef r a`) with zero monadic closures,
+||| `ROFlat n a`, `FlatRef r a`) with zero monadic closures,
 ||| erased region/length indices, machine-`Int` array access, total raw-`Int`
 ||| loop combinators, and O(1) zero-copy freezing via linear consumption of the
 ||| region write capability.
