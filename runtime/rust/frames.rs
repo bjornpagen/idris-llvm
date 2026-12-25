@@ -17,7 +17,6 @@ struct Chunk {
 pub(crate) struct Stack {
     top: *mut u8,
     limit: *mut u8,
-    first: *mut u8,
     newest: *mut Chunk,
     spare: *mut Chunk,
 }
@@ -25,7 +24,6 @@ pub(crate) struct Stack {
 pub(crate) const EMPTY: Stack = Stack {
     top: null_mut(),
     limit: null_mut(),
-    first: null_mut(),
     newest: null_mut(),
     spare: null_mut(),
 };
@@ -55,7 +53,7 @@ unsafe fn grow(s: &mut Stack, frame: usize) -> *mut u8 {
         let header = size_of::<Chunk>();
         let (chunk, end) = if !s.spare.is_null() && capacity(s.spare) - header >= frame {
             let spare = s.spare;
-            s.spare = null_mut();
+            s.spare = (*spare).older;
             (spare, (*spare).end)
         } else {
             let older = if s.newest.is_null() {
@@ -72,14 +70,16 @@ unsafe fn grow(s: &mut Stack, frame: usize) -> *mut u8 {
             end,
         });
         s.newest = chunk;
-        s.first = chunk.add(1).cast();
         s.limit = end;
-        s.top = s.first.add(frame);
-        s.first
+        let first = chunk.add(1).cast::<u8>();
+        s.top = first.add(frame);
+        first
     }
 }
 
-// The oldest chunk stays active when emptied. Keep only the largest spare.
+// The oldest chunk stays active when emptied. The spare is the chunk that
+// growth from here would take, so a repeated descent needs no more memory.
+// Wasm takes back only its top block, so it keeps every spare, linked.
 #[cold]
 #[inline(never)]
 unsafe fn retire(s: &mut Stack) {
@@ -90,17 +90,14 @@ unsafe fn retire(s: &mut Stack) {
             return;
         }
         s.newest = older;
-        s.first = older.add(1).cast();
         s.limit = (*older).end;
         s.top = (*chunk).older_top;
-        if s.spare.is_null() {
-            s.spare = chunk;
-        } else if capacity(s.spare) >= capacity(chunk) {
-            memory::release(chunk.cast());
-        } else {
+        if cfg!(not(target_arch = "wasm64")) && !s.spare.is_null() {
             memory::release(s.spare.cast());
-            s.spare = chunk;
+            s.spare = null_mut();
         }
+        (*chunk).older = s.spare;
+        s.spare = chunk;
     }
 }
 
@@ -122,7 +119,7 @@ unsafe fn push_on(s: &mut Stack, bytes: i64) -> *mut u8 {
 unsafe fn pop_on(s: &mut Stack, bytes: i64) {
     unsafe {
         s.top = s.top.wrapping_sub(bytes as usize);
-        if s.top == s.first && !s.newest.is_null() {
+        if s.top == s.newest.wrapping_add(1).cast() {
             retire(s);
         }
     }
@@ -200,7 +197,7 @@ pub unsafe extern "C" fn idris_rt_frame_pop(bytes: i64) {
         if let Some(local) = crate::platform::local::sole() {
             let s = &mut (*local.cast::<memory::Local>()).frames;
             let next = s.top.wrapping_sub(bytes as usize);
-            if next != s.first {
+            if next != s.newest.wrapping_add(1).cast() {
                 s.top = next;
                 return;
             }
@@ -217,14 +214,12 @@ pub unsafe extern "C" fn idris_rt_frame_pop(bytes: i64) {
 pub(crate) unsafe fn release() {
     unsafe {
         let s = &mut *active();
-        if !s.spare.is_null() {
-            memory::release(s.spare.cast());
-        }
-        let mut chunk = s.newest;
-        while !chunk.is_null() {
-            let older = (*chunk).older;
-            memory::release(chunk.cast());
-            chunk = older;
+        for mut chunk in [s.spare, s.newest] {
+            while !chunk.is_null() {
+                let older = (*chunk).older;
+                memory::release(chunk.cast());
+                chunk = older;
+            }
         }
         *s = EMPTY;
     }

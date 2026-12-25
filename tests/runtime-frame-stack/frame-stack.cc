@@ -1,23 +1,31 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// The thread's frame stack (runtime/Alloc/Frames.cc) against a model of
+// The thread's frame stack (runtime/rust/frames.rs) against a model of
 // what the runtime says it means: a stack of frames, each the bytes its
 // push took, contiguous within a chunk, read below where the top frame ends
 // (idris_rt_frame_top) and given back by its size (idris_rt_frame_pop).
-// Each case runs operations as compiled code does: a push of a frame of a
-// size drawn from a word to past a chunk, whose bytes it writes; a pop,
-// which reads the top frame where it ends, checks every byte of it, and
-// gives it back; and a bounce, pushes and pops alternating, which at a
-// chunk's edge takes the spare. After every push the top is where the new
-// frame ends, and after every pop where the frame below ends. At a case's
-// end every frame is popped. A fixed list of cases foresees only the chunk
-// edges its author thought of; this searches them.
+// Each case draws pushes and pops, and ends when every frame is popped. A
+// frame is a word to past a chunk, written whole and checked byte for byte
+// before its pop. After a push the top is where the new frame ends, and
+// after a pop where the frame below ends. One descent is also made twice in
+// a heap with room for it: the second needs no more.
 #include "checked.h"
 #include "prop.h"
 #include "runtime.h"
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/resource.h>
+
+// The runtime reads its heap's size from the host's limit on address space.
+// Linked before the system's, this states one on a host that takes none.
+// It is written to agree with glibc's declaration too, which differs in the
+// first parameter and in noexcept, but it has not been compiled on Linux.
+extern "C" int getrlimit(decltype(RLIMIT_AS), struct rlimit *limit)
+    noexcept(noexcept(getrlimit(RLIMIT_AS, nullptr))) {
+  limit->rlim_cur = limit->rlim_max = 128 << 20;
+  return 0;
+}
 
 namespace {
 
@@ -29,14 +37,8 @@ constexpr prop::Mutant popKeepsTop{"leaves the top where the popped frame ended"
 
 // A word, the unit every frame is a multiple of, as the compiler sizes it.
 constexpr size_t word = 8;
-// The most frames a case keeps pushed, and the most operations it runs.
-constexpr unsigned frameLimit = 256;
+// The most operations a case draws, and so the most frames it holds.
 constexpr unsigned stepLimit = 300;
-
-// A case's classes: whether its frames stayed within one chunk or crossed a
-// chunk's edge.
-constexpr const char *edgeNames[] = {"within one chunk", "crossed a chunk's edge"};
-constexpr prop::Classes edges = prop::classesOf<edgeNames>();
 
 // A frame the model holds: where its push put it, its size, and the seed of
 // the bytes written there.
@@ -52,27 +54,15 @@ uint8_t byteOf(const Frame &frame, size_t at) {
 
 class Model {
 public:
-  bool runCase(FuzzedDataProvider &provider, prop::Tally &tally) {
+  bool runCase(FuzzedDataProvider &provider) {
     depth_ = 0;
-    crossed_ = false;
     bool holds = true;
-    for (unsigned step = 0; holds && step < stepLimit && provider.remaining_bytes() > 0; ++step) {
-      switch (provider.ConsumeIntegralInRange<unsigned>(0, 2)) {
-      case 0:
-        holds = depth_ < frameLimit ? push(sizeOf(provider), provider.ConsumeIntegral<uint8_t>())
-                                    : pop();
-        break;
-      case 1:
-        holds = depth_ > 0 ? pop() : push(sizeOf(provider), provider.ConsumeIntegral<uint8_t>());
-        break;
-      default:
-        holds = bounce(sizeOf(provider), provider.ConsumeIntegralInRange<unsigned>(1, 4));
-        break;
-      }
-    }
+    for (unsigned step = 0; holds && step < stepLimit && provider.remaining_bytes() > 0; ++step)
+      holds = depth_ == 0 || provider.ConsumeBool()
+                  ? push(sizeOf(provider), provider.ConsumeIntegral<uint8_t>())
+                  : pop();
     while (holds && depth_ > 0)
       holds = pop();
-    tally.classify({&edges, crossed_ ? 1u : 0u});
     return holds;
   }
 
@@ -86,16 +76,12 @@ private:
   }
 
   bool push(size_t size, uint8_t seed) {
-    char *before = idris_rt_frame_top();
     char *base = idris_rt_frame_push(static_cast<int64_t>(size));
     if (reinterpret_cast<uintptr_t>(base) % word != 0) {
       prop::explain("push of %zu at depth %u: its frame starts off a word, at %p", size, depth_,
                     static_cast<void *>(base));
       return false;
     }
-    // A frame not at the old top is in a new chunk or the spare.
-    if (base != before)
-      crossed_ = true;
     if (idris_rt_frame_top() != base + size) {
       prop::explain("push of %zu at depth %u: the top is not where the frame ends", size, depth_);
       return false;
@@ -109,15 +95,8 @@ private:
 
   bool pop() {
     Frame frame = frames_[--depth_];
-    char *top = idris_rt_frame_top();
-    if (top != frame.base + frame.size) {
-      prop::explain("pop at depth %u: the top is not where the top frame, of %zu, ends", depth_,
-                    frame.size);
-      return false;
-    }
-    const char *start = top - frame.size;
     for (size_t at = 0; at < frame.size; ++at)
-      if (static_cast<uint8_t>(start[at]) != byteOf(frame, at)) {
+      if (static_cast<uint8_t>(frame.base[at]) != byteOf(frame, at)) {
         prop::explain("pop at depth %u: byte %zu of a frame of %zu is not the one its push wrote",
                       depth_, at, frame.size);
         return false;
@@ -136,27 +115,29 @@ private:
     return true;
   }
 
-  // Pushes and pops alternating, each frame of `size`: at a chunk's edge,
-  // the chunk each push takes is the one the pop before it kept.
-  bool bounce(size_t size, unsigned times) {
-    for (unsigned i = 0; i < times && depth_ < frameLimit; ++i)
-      if (!push(size, static_cast<uint8_t>(i)) || !pop())
-        return false;
-    return true;
-  }
-
-  Frame frames_[frameLimit];
+  Frame frames_[stepLimit];
   unsigned depth_ = 0;
-  bool crossed_ = false;
 };
 
 Model model;
 
+// Out of memory ends the process, with status 111.
+void descend() {
+  constexpr unsigned frames = 900'000;
+  for (unsigned i = 0; i < frames; ++i)
+    idris_rt_frame_push(48);
+  for (unsigned i = 0; i < frames; ++i)
+    idris_rt_frame_pop(48);
+}
+
 int properties(int argc, char **argv) {
   prop::Run run(argc, argv);
-  run.property("frame-stack", popKeepsTop, [](FuzzedDataProvider &provider, prop::Tally &tally) {
-    return model.runCase(provider, tally);
+  run.property("frame-stack", popKeepsTop, [](FuzzedDataProvider &provider, prop::Tally &) {
+    return model.runCase(provider);
   });
+  // After the cases: a pop that loses its place would hide its fault from them.
+  descend();
+  descend();
   return run.finish();
 }
 

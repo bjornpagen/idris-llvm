@@ -1,14 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# The thread's frame stack holds to a model of what the runtime says it
-# means, on every case frame-stack.cc draws: frames pushed by their size
-# from a word to past a chunk, each read back byte for byte below where the
-# top frame ends and popped by its size, the top after each push where the
-# new frame ends and after each pop where the frame below ends, at a
-# chunk's edge and alternating there included. Each run draws from a fresh
-# seed, which a failure names; then the property runs with a planted fault
-# (the model's top left where the popped frame ended) and must catch it.
+# The thread's frame stack holds to the model in frame-stack.cc on every case
+# drawn from a fresh seed, which a failure names; then the property runs with
+# a planted fault and must catch it.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 . "$root/tools/prop/prop.sh"
 prop_build "$here/frame-stack.cc" "$work/frame-stack" || exit "$?"
