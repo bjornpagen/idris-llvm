@@ -1,0 +1,36 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+set -eu
+cc=$1; shift
+src=$(dirname "$0")/Main.idr
+exercise() {
+  for key in 0 1 2 3 x; do printf '%s\n' "$key" | "$1"; done
+}
+exercise ./prog > result
+# Partition count changes machine code. Compare identical partitions at
+# different budgets, and separately exercise the actual multi-unit link.
+for n in 1 3 5 13 13; do
+  ( cd "$(mktemp -d ./round.XXXXXX)"
+    width=$n
+    if ! "$cc" "$@" --tool-processes="$n" --cgu=1 "$src" -o prog 2>err; then
+      max=$(sed -n "s/^idris-llvm: error: requested $n exceeds available capacity \\([0-9]*\\)$/\\1/p" err)
+      [ "$max" -gt 0 ] && [ "$max" -lt "$n" ] || { cat err >&2; exit 1; }
+      width=$max
+      "$cc" "$@" --tool-processes="$width" --cgu=1 "$src" -o prog
+    fi
+    cmp ../prog prog
+    exercise ./prog > out
+    cmp ../result out
+    if [ "$n" = 5 ]; then
+      "$cc" "$@" --tool-processes="$width" "$src" -o parallel
+      exercise ./parallel > multiple
+      cmp ../result multiple
+    fi
+    for form in llvm obj; do
+      "$cc" "$@" --emit="$form" "$src" -o "$form"
+      [ -s "$form" ]
+      if [ "$n" = 1 ]; then cp "$form" ..; else cmp "$form" "../$form"; fi
+    done )
+done
+cat result

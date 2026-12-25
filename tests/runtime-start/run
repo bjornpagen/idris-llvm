@@ -9,21 +9,21 @@
 # without what the program needs cannot run it, 126, refused before the
 # program runs, and named.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-build_program "$here/start.c" "$work/start" || exit "$?"
+set -ef
+rt=${IDRIS_LLVM_RUNTIME_DIR:-$root/build/dev/runtime}
+lib=${IDRIS_RT_TEST_ARCHIVE:-$rt/libidris_rt_checked.a}
+cc=${1:-${IDRIS_LLVM_HOSTED:-$root/build/hosted/current}/exec/idris-llvm}
+bounded "$cc" --tool-processes=1 --print-link-flags > "$work/link"
+bounded "$root/.toolchain/llvm/bin/clang" -O2 @"$lib.c-flags" "$here/start.c" \
+  ${2:+"$2"} "$lib" @"$work/link" -o "$work/start"
 # start MODE: the program in MODE on a 256 KiB process stack; its status,
 # stdout and stderr.
 start() {
-  ( ulimit -s 256 && bounded "$work/start" "$1" ) > "$work/out" 2> "$work/err"
-  say "$1: exit $?"
+  rc=0
+  ( ulimit -s 256 && bounded "$work/start" "$1" ) > "$work/out" 2> "$work/err" || rc=$?
+  say "$1: exit $rc"
   sed 's/^/  stdout | /' "$work/out"
   sed 's/^/  stderr | /' "$work/err"
 }
 # A million frames, which the process's 256 KiB stack would not hold.
-start million
-start exit-0
-start exit-255
-start crash
-start said
-start memory
-start cpu
-start cpu-two
+for mode in million exit-0 exit-255 crash said memory cpu cpu-two; do start "$mode"; done

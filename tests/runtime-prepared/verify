@@ -1,0 +1,48 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+set -efu
+export LC_ALL=C
+here=$(dirname "$0")
+cc=$1; shift
+rt=$IDRIS_LLVM_RUNTIME_DIR
+llvm=$IDRIS_LLVM_ROOT/.toolchain/llvm/bin
+start=$here/../runtime-start
+./prog
+# The compiler imports the optimized body before the archive. Exercise
+# its entry, the archive alone, and the distinct checked entry.
+entry() {
+  IDRIS_RT_TEST_ARCHIVE=$rt/$1 sh "$start/run" "$cc" "${2:-}" > entry
+  diff -u "$start/expected" entry
+}
+entry libidris_rt.a
+entry libidris_rt.a "$rt/idris_rt.thin.o"
+entry libidris_rt_checked.a
+echo 'int idris_flagless(void) { return 0; }' | "$llvm/clang" -xc -c -emit-llvm - -o flagless.bc
+if "$cc" "$@" --tool-processes=1 --runtime="$PWD/flagless.bc" "$here/Main.idr" -o bad >diag 2>&1; then exit 1; fi
+grep -Fq "unknown option: --runtime=$PWD/flagless.bc" diag
+test ! -e bad
+case $(uname -s) in Darwin) os=macos;; Linux) os=linux;; *) exit 1;; esac
+prefix=$(cat "$rt/symbol-prefix")
+sed -e '/^#/d' -e '/^$/d' "$here/allowed" "$here/$os/allowed" > allow
+allowed() {
+  while read -r pattern; do case "$1" in $pattern) return 0;; esac; done < allow
+  return 1
+}
+for s in dlopen dlsym _Znwm __cxa_throw __cxa_atexit idris_rt_not_a_symbol; do
+  if allowed "$s"; then exit 1; fi
+done
+# Check every archive member, including those a tiny client's link strips.
+imports() {
+  for kind in defined undefined; do
+    "$llvm/llvm-nm" --extern-only --format=just-symbols "--$kind-only" "$@" > raw
+    sed -e '/^$/d' -e '/:$/d' -e "s/^$prefix//" raw > names
+    sort -u names > "$kind"
+  done
+  comm -23 undefined defined > needs
+  grep -qx idris_rt_program_built needs
+  while read -r s; do allowed "$s" || { echo "unexpected import $s" >&2; exit 1; }; done < needs
+}
+imports "$rt/libidris_rt.a" "$rt/idris_rt.thin.o"
+imports "$rt/libidris_rt_checked.a"
+echo 'runtime entry, linkage and imports verified'

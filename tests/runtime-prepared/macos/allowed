@@ -6,6 +6,11 @@
 # check select's macros expand to, and what snmalloc's Apple platform calls
 # for its memory, its waits on an address and its entropy.
 __error
+_NSGetEnviron
+kevent
+kevent64
+kqueue
+sysctlbyname
 __stack_chk_fail
 __stack_chk_guard
 _tlv_bootstrap

@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+set -eu
+. "$IDRIS_LLVM_ROOT/tools/host.sh"
+./prog > info
+printf '%s\n' "$ncpu_total" > count
+tail -n +4 info | cmp count -
+head -n 3 info

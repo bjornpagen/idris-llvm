@@ -15,7 +15,7 @@
  *   memory         running out of memory
  *   cpu, cpu-two   a processor that lacks one or two features the program
  *                  requires: refused before the body runs, and named */
-#include "shipped.h"
+#include "idris_rt.h"
 
 #include <stdint.h>
 #include <string.h>
@@ -77,8 +77,15 @@ static void body(void) {
  * small, would not hold them. */
 const idris_rt_built idris_rt_program_built = {UINT64_C(64) << 20, 0, 0, "start", 5};
 
+#if IDRIS_RT_CHECKED
+static void release(void) {}
+#endif
+
 int main(int argc, char **argv) {
-  static idris_rt_program program;
+  static idris_rt_joined_program program;
+#if IDRIS_RT_CHECKED
+  program.release_cells = release;
+#endif
   program.body = body;
   if (argc > 1)
     mode = argv[1];
@@ -90,5 +97,5 @@ int main(int argc, char **argv) {
   /* Two such bits, each named. */
   if (strcmp(mode, "cpu-two") == 0)
     program.cpu_features = UINT64_C(1) << 61 | UINT64_C(1) << 63;
-  idris_rt_start(&program, argc, argv);
+  idris_rt_joined_start(&program, argc, argv);
 }

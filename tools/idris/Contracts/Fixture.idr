@@ -65,28 +65,33 @@ libraries budget tools dir tmp = do
       Right more <- install lib version fs | Left e => pure (Left e)
       pure (Right (["--package-path", pfx ++ version] ++ flags ++ more))
 
-runCases : Budget -> String -> List (String, String) -> IO Outcome
-runCases budget tmp [] = pure (Passed "")
-runCases budget tmp ((name, dir) :: cases) = do
+runCases : Tools -> Budget -> String -> List (String, String) -> IO Outcome
+runCases tools budget tmp [] = pure (Passed "")
+runCases tools budget tmp ((name, dir) :: cases) = do
   let label = "case " ++ name
   input <- firstExists [dir ++ "/stdin"]
+  -- A relational oracle gets the actual compiler, flags and private executable.
+  -- Its exit, output and deadline obey exactly the ordinary case contract.
+  let oracle = dir ++ "/verify"
+  args <- if !(exists oracle) then pure (["sh", oracle, tools.compiler] ++ tools.flags)
+                              else pure [tmp ++ "/prog"]
   Right res <- invoke budget label tmp (fromMaybe "/dev/null" input)
-               (tmp ++ "/out") (tmp ++ "/err") [tmp ++ "/prog"]
+               (tmp ++ "/out") (tmp ++ "/err") args
     | Left e => pure e
   Nothing <- checkCase dir res | Just msg => pure (Failed (label ++ ": " ++ msg))
-  runCases budget tmp cases
+  runCases tools budget tmp cases
 
 -- Exit 3 without a declared refusal stays visible in the summary.
-complete : Budget -> String -> Expectation -> Step -> IO Outcome
-complete budget tmp (Refuse kind msg) res =
+complete : Tools -> Budget -> String -> Expectation -> Step -> IO Outcome
+complete tools budget tmp (Refuse kind msg) res =
   pure (refusal kind msg res.status !(diagnostic res))
-complete budget tmp expected res = do
+complete tools budget tmp expected res = do
   0 <- pure res.status
     | 3 => do line :: _ <- lines <$> diagnostic res | [] => pure (Unsupported "unsupported")
               pure (Unsupported line)
     | code => pure (Failed ("compiler exit " ++ show code ++ ": " ++ substr 0 200 !(diagnostic res)))
   let Run cases = expected | _ => pure (Unrun "compiled only: runtime checks require the separate run script")
-  runCases budget tmp cases
+  runCases tools budget tmp cases
 
 execute : Tools -> Budget -> String -> String -> String -> IO Outcome
 execute tools budget dir tmp main = do
@@ -97,7 +102,7 @@ execute tools budget dir tmp main = do
   let args = [tools.compiler, "--tool-processes=1", main, "-o", tmp ++ "/prog"] ++ tools.flags ++
              concatMap (\p => ["-p", p]) packages ++ libraries
   Right compiled <- command budget "compiler" tmp args | Left e => pure e
-  complete budget tmp expected compiled
+  complete tools budget tmp expected compiled
 
 -- A generated variant is required to compile. Track the variant by index
 -- so manifest values remain arguments and never become paths.
