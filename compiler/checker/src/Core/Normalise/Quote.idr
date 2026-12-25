@@ -61,24 +61,25 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope} (defs : Defs) (env : Env Te
 
     quoteBinder : {0 bound : Scope} -> Depth -> LookupScope ->
                   SizeOf bound -> Binder (Closure free) -> Core (Binder (Term (bound ++ free)))
-    quoteBinder depth scope sz b = case b of
-      Lam fc r p ty => typed (Lam fc r) p ty
-      Pi fc r p ty => typed (Pi fc r) p ty
-      PVar fc r p ty => typed (PVar fc r) p ty
-      Let fc r val ty => Let fc r <$> quoteArg depth scope sz val <*> quoteArg depth scope sz ty
-      PLet fc r val ty => PLet fc r <$> quoteArg depth scope sz val <*> quoteArg depth scope sz ty
-      PVTy fc r ty => PVTy fc r <$> quoteArg depth scope sz ty
-      where
-        typed : (PiInfo (Term (bound ++ free)) -> Term (bound ++ free) -> Binder (Term (bound ++ free))) ->
-                PiInfo (Closure free) -> Closure free -> Core (Binder (Term (bound ++ free)))
-        typed f p ty = do ty' <- quoteArg depth scope sz ty
-                          (`f` ty') <$> quotePi depth scope sz p
+    quoteBinder depth scope sz = traverse (quoteArg depth scope sz)
+
+    -- A binder's scope at the variable it binds. One that is only a shared
+    -- `let`'s variable is that variable, as an argument is (`quoteArg`): its
+    -- value is written at the `let`, and written here too, a nest of such
+    -- `let`s would double at each. One applied is its value applied: the
+    -- totality check follows a `let`'s variable only where it stands alone
+    -- (`CallGraph.findSC`), and would lose the calls its value makes.
+    quoteScope : {0 bound : Scope} -> Depth -> LookupScope ->
+                 SizeOf bound -> ScopeClosure free -> Closure free -> Core (Term (bound ++ free))
+    quoteScope depth scope sz (Sharing val sc) var = quoteScope depth scope sz sc (MkSharedClosure var val)
+    quoteScope depth scope sz (Evaluating o ev env' locs sc []) var
+        = quoteArg depth scope sz (mkClosure o ev (ConsL var locs) env' sc)
+    quoteScope depth scope sz sc var = quoteNF depth scope sz !(applyScopeWith scope defs sc var)
 
     quoteNF : {0 bound : Scope} -> Depth -> LookupScope ->
               SizeOf bound -> NF free -> Core (Term (bound ++ free))
     quoteNF depth scope sz (NBind fc n b sc)
-        = do scNF <- applyScopeWith scope defs sc (toClosure defaultOpts env (Ref fc Bound (levelName (cast (size sz)))))
-             sc' <- quoteNF depth scope (suc sz) scNF
+        = do sc' <- quoteScope depth scope (suc sz) sc (toClosure defaultOpts env (Ref fc Bound (levelName (cast (size sz)))))
              (\b' => Bind fc n b' sc') <$> quoteBinder depth scope sz b
     quoteNF depth scope sz (NApp fc f args)
         = do f' <- quoteHead depth scope sz fc f

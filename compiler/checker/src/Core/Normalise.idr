@@ -110,15 +110,13 @@ export
 normaliseOpts : {auto c : Ref Ctxt Defs} ->
                 {0 free : Scope} ->
                 Evaluation -> Defs -> Env Term free -> Term free -> Core (Term free)
-normaliseOpts opts defs env tm
-    = quote defs env !(nfOpts opts defs env tm)
+normaliseOpts opts defs env tm = quote defs env !(nfOpts opts defs env tm)
 
 export
 normaliseHoles : {auto c : Ref Ctxt Defs} ->
                  {0 free : Scope} ->
                  Defs -> Env Term free -> Term free -> Core (Term free)
-normaliseHoles defs env tm
-    = quote defs env !(nfOpts withHoles defs env tm)
+normaliseHoles = normaliseOpts withHoles
 
 ||| `normaliseHoles` of a term that was in that form when it was made. Only an
 ||| unknown solved since can change it, so one that holds none is as it stands.
@@ -142,8 +140,7 @@ export
 normaliseArgHoles : {auto c : Ref Ctxt Defs} ->
                     {0 free : Scope} ->
                     Defs -> Env Term free -> Term free -> Core (Term free)
-normaliseArgHoles defs env tm
-    = quote defs env !(nfOpts withArgHoles defs env tm)
+normaliseArgHoles = normaliseOpts withArgHoles
 
 -- Normalise, but without normalising the types of binders. Dealing with
 -- binders is the slow part of normalisation so whenever we can avoid it, it's
