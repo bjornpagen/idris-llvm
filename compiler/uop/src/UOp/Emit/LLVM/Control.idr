@@ -6,7 +6,6 @@ module UOp.Emit.LLVM.Control
 import Data.List
 import Data.Maybe
 import Linear.ST
-import UOp.DisplayName
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.LLVM.Types
@@ -37,13 +36,12 @@ formatCrashLoc loc =
 emitCrashCall : FnCtx s -> Loc -> CrashPayload LlvmVal -> ST s ()
 emitCrashCall fc loc payload = do
   let ctx = fc.emit
-  fnTxt <- internTextConstant ctx.mod (displayFnName fc.fg.fnName)
   plTxt <- internTextConstant ctx.mod (formatCrashLoc loc)
   let code = \cause => ci32 (cast (crashCauseCode cause))
       (nm, argTys, args) : (String, List LlvmTy, List LlvmVal) = case payload of
-        UserMessage msg => ("idris_rt_crash_message_at", [lPtr, lPtr, lPtr], [msg, fnTxt, plTxt])
-        ExitStatus n    => ("idris_rt_crash_operand_at", [lI32, lI64, lPtr, lPtr], [code CrashExitStatusOutOfRange, n, fnTxt, plTxt])
-        BareCrash cause => ("idris_rt_crash_at", [lI32, lPtr, lPtr], [code cause, fnTxt, plTxt])
+        UserMessage msg => ("idris_rt_crash_message_at", [lPtr, lPtr], [msg, plTxt])
+        ExitStatus n    => ("idris_rt_crash_operand_at", [lI32, lI64, lPtr], [code CrashExitStatusOutOfRange, n, plTxt])
+        BareCrash cause => ("idris_rt_crash_at", [lI32, lPtr], [code cause, plTxt])
   sym <- declRt ctx.mod nm lVoid argTys EffDefault True True False
   ignore (emitCall ctx CCC lVoid sym args)
 

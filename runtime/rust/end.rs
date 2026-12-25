@@ -204,7 +204,7 @@ fn cause(code: i32) {
         5 => b"a byte range outside the buffer",
         6 => b"cast of a non-finite Double",
         7 => b"a pointer read as a string holds none",
-        8 => b"no clause matched in",
+        8 => b"no clause matched",
         9 => b"a suspension forced itself",
         10 => b"exit status",
         11 => b"a premise no total definition proved does not hold",
@@ -221,27 +221,16 @@ unsafe fn site(place: *const Text) {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_crash_at(code: i32, function: *const Text, place: *const Text) -> ! {
+unsafe extern "C" fn idris_rt_crash_at(code: i32, place: *const Text) -> ! {
     unsafe {
         site(place);
     }
     cause(code);
-    if code == 8 {
-        write(b" ");
-        unsafe {
-            text(function);
-        }
-    }
     status(1)
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_crash_operand_at(
-    code: i32,
-    value: i64,
-    _function: *const Text,
-    place: *const Text,
-) -> ! {
+unsafe extern "C" fn idris_rt_crash_operand_at(code: i32, value: i64, place: *const Text) -> ! {
     unsafe {
         site(place);
     }
@@ -256,11 +245,7 @@ unsafe extern "C" fn idris_rt_crash_operand_at(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_crash_message_at(
-    message: *const Str,
-    _function: *const Text,
-    place: *const Text,
-) -> ! {
+unsafe extern "C" fn idris_rt_crash_message_at(message: *const Str, place: *const Text) -> ! {
     unsafe {
         site(place);
         write(slice::from_raw_parts(Str::data(message), (*message).bytes));

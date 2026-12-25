@@ -32,11 +32,11 @@ static int64_t deep(int64_t n) {
 }
 
 /* A site's texts, laid out as idris_rt_text: the static texts of the
- * program the lowering writes, one per place and per function. */
+ * program the lowering writes, one per place. */
 static const struct {
   uint32_t length;
   char bytes[16];
-} place = {14, "Main.idr:3:7: "}, function = {9, "Main.main"};
+} place = {14, "Main.idr:3:7: "};
 
 /* The text a crash says, laid out as idris_rt_str is in a program's static
  * data: the header, uncounted, the two lengths, then the bytes, which the
@@ -48,7 +48,7 @@ static const struct {
 } said = {{{IDRIS_RT_START_UNCOUNTED, IDRIS_RT_INFO_UNTAGGED}, 14, 14}, "the text given"};
 
 static void crashAt(int32_t cause) {
-  idris_rt_crash_at(cause, (void *)&function, (void *)&place);
+  idris_rt_crash_at(cause, (void *)&place);
 }
 
 static void body(void) {
@@ -66,7 +66,7 @@ static void body(void) {
     /* The first cause of the specification's list, division by zero. */
     crashAt(0);
   } else if (strcmp(mode, "said") == 0) {
-    idris_rt_crash_message_at(&said.str, (void *)&function, (void *)&place);
+    idris_rt_crash_message_at(&said.str, (void *)&place);
   } else if (strcmp(mode, "memory") == 0) {
     idris_rt_out_of_memory();
   }

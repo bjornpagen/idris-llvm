@@ -265,7 +265,7 @@ mutual
   lowerStaticCase : {0 t : Scoped} -> LowerCallbacks -> FC -> Leaves t -> LocalEnv vars ->
                     NF [] -> List (CaseAlt' t vars) -> LowerTarget -> FnBuilder ->
                     LowerM RegionEnd
-  lowerStaticCase _ fc _ _ _ [] _ b0 = ok (CrashAt CrashNoClauseMatched (fcToLoc fc), b0)
+  lowerStaticCase _ fc _ _ _ [] _ b0 = emitUnmatchedCrash fc b0
   lowerStaticCase cb fc leaf lenv val (alt :: rest) tgt b0 = do
         False <- undecided val alt
           | True => failE (refuse RefUnsupported fc "type case on a type its patterns do not decide"
@@ -485,7 +485,7 @@ mutual
                      CaseTree' t (Scope.addInner vars cargs) -> FnBuilder -> Core (Either FrontErr RegionEnd)
       lowerCtorArm ci srcName srcErased mShId cargs sc ba =
         if ci.isImpossible
-          then ok (CrashAt CrashNoClauseMatched (fcToLoc fc), ba)
+          then emitUnmatchedCrash fc ba
         else if maybe False (/= ci.ctorId) mShId
           then ok (CrashAt CrashPremiseFalse (fcToLoc fc), ba)
         else bindL (pure (bindConFieldsWith fc ci srcErased scrutUid ba)) $ \(fVals, bb) =>
@@ -723,7 +723,7 @@ mutual
                     Ref _ (DataCon tag ar) dname => do
                       fullD <- toFullNames dname
                       let matchAlt : List (CaseAlt' t vars) -> Core (Either FrontErr RegionEnd)
-                          matchAlt [] = ok (CrashAt CrashNoClauseMatched (fcToLoc fc), bx)
+                          matchAlt [] = inFunction consumer (emitUnmatchedCrash fc bx)
                           matchAlt (DefaultCase sc :: _) = inFunction consumer (lowerTree cb fc leaf lenv sc tgt bx)
                           matchAlt (ConCase cname t cargs sc :: rest) = do
                             fullC <- toFullNames cname

@@ -260,11 +260,11 @@ int64_t idris_rt_str_put_big(idris_rt_str *s, int64_t offset, idris_rt_big value
 // the decimal text of an Integer written to standard output
 void idris_rt_io_put_big(idris_rt_big value);
 // ends the program as a crash of a cause of the closed set, at its site
-IDRIS_RT_NORETURN __attribute__((cold)) void idris_rt_crash_at(int32_t cause, const idris_rt_text *function, const idris_rt_text *place);
+IDRIS_RT_NORETURN __attribute__((cold)) void idris_rt_crash_at(int32_t cause, const idris_rt_text *place);
 // ends the program as a crash of a cause whose line reads the operand its guard found false, at its site
-IDRIS_RT_NORETURN __attribute__((cold)) void idris_rt_crash_operand_at(int32_t cause, int64_t operand, const idris_rt_text *function, const idris_rt_text *place);
+IDRIS_RT_NORETURN __attribute__((cold)) void idris_rt_crash_operand_at(int32_t cause, int64_t operand, const idris_rt_text *place);
 // ends the program as a crash of the text a trusted library gave idris_crash, at its site
-IDRIS_RT_NORETURN __attribute__((cold)) void idris_rt_crash_message_at(const idris_rt_str *message, const idris_rt_text *function, const idris_rt_text *place);
+IDRIS_RT_NORETURN __attribute__((cold)) void idris_rt_crash_message_at(const idris_rt_str *message, const idris_rt_text *place);
 // ends the program as out of memory, for a size no allocation can meet
 IDRIS_RT_NORETURN __attribute__((cold)) void idris_rt_out_of_memory(void);
 // the next frame's bytes on the thread's frame stack, contiguous within a chunk: the frame's first byte

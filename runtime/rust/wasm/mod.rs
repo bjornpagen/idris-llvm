@@ -337,16 +337,16 @@ pub(crate) unsafe fn release(cell: *mut u8) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn idris_rt_crash_at(_: u32, _: usize, _: usize) -> ! {
+extern "C" fn idris_rt_crash_at(_: u32, _: usize) -> ! {
     wasm64::unreachable()
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn idris_rt_crash_message_at(_: usize, _: usize, _: usize) -> ! {
+extern "C" fn idris_rt_crash_message_at(_: usize, _: usize) -> ! {
     wasm64::unreachable()
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn idris_rt_crash_operand_at(_: u32, _: u64, _: usize, _: usize) -> ! {
+extern "C" fn idris_rt_crash_operand_at(_: u32, _: u64, _: usize) -> ! {
     wasm64::unreachable()
 }

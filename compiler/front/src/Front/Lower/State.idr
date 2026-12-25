@@ -363,7 +363,7 @@ record FnScope where
   inDecEqCore : Bool
   userCallFc  : Maybe FC
   diagCallFc  : Maybe FC
-  inCovering  : Bool
+  partialName : Maybe Name -- crashes at a missing clause under this name
   curFnNames  : List Name
   curFnType   : Opened
   curFnArity  : Nat
@@ -478,7 +478,7 @@ export
 initialLowerState : Buffer -> List ModuleIdent -> Bool -> RustRegistry -> LowerState
 initialLowerState buf mods tracing imports =
   MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty
-    empty empty NameMap.empty mods (MkFnScope True False Nothing Nothing False [] (Settled False) 0)
+    empty empty NameMap.empty mods (MkFnScope True False Nothing Nothing Nothing [] (Settled False) 0)
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty NameMap.empty tracing empty empty empty empty
     imports NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty
@@ -763,8 +763,8 @@ sourceAt st fc def =
 export
 functionScope : Name -> GlobalDef -> CallOrigin -> ClosedTerm -> Nat -> FnScope
 functionScope n def origin ty arity =
-  let coveringFn = case def.totality.isCovering of IsCovering => True; _ => False
-  in MkFnScope origin.inUser (isDecEqCoreNS n) origin.crashFc origin.diagFc coveringFn (names ty) (Raw zero [] ty) arity
+  let partialFn = case def.totality.isCovering of IsCovering => Nothing; _ => Just n
+  in MkFnScope origin.inUser (isDecEqCoreNS n) origin.crashFc origin.diagFc partialFn (names ty) (Raw zero [] ty) arity
   where
     names : Term vars -> List Name
     names (Bind _ x (Pi {}) sc) = x :: names sc

@@ -77,8 +77,9 @@ public export
 emitUnmatchedCrash : FC -> FnBuilder -> LowerM RegionEnd
 emitUnmatchedCrash fc b = do
   st <- get LSt
-  let cause = if st.activeFn.inCovering then CrashPremiseFalse else CrashNoClauseMatched
-  ok (CrashAt cause (crashLoc st fc), b)
+  let Just fn = st.activeFn.partialName | Nothing => ok (CrashAt CrashPremiseFalse (crashLoc st fc), b)
+      (text, b1) = emitConst (CStr ("no clause matched in " ++ show fn)) b
+  ok (CrashMessage (crashLoc st fc) text, b1)
 
 ||| Whether a constructor's return-type indices may meet a closed scrutinee type.
 ||| False is a proof that the arm is impossible. An index that is open or stuck gives True.

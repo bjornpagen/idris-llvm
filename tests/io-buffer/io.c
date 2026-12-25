@@ -106,11 +106,11 @@ static void writeEach(void) {
 }
 
 /* A site's texts, laid out as idris_rt_text: the static texts of the
- * program the lowering writes, one per place and per function. */
+ * program the lowering writes, one per place. */
 static const struct {
   uint32_t length;
   char bytes[16];
-} place = {14, "Main.idr:3:7: "}, function = {9, "Main.main"};
+} place = {14, "Main.idr:3:7: "};
 
 static const char *mode = "";
 
@@ -125,7 +125,7 @@ static void body(void) {
   } else {
     writeEach();
     /* The first cause of the specification's list, division by zero. */
-    idris_rt_crash_at(0, (void *)&function, (void *)&place);
+    idris_rt_crash_at(0, (void *)&place);
   }
 }
 
