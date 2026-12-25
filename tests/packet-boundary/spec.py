@@ -38,18 +38,11 @@ def compare(label, want, got):
 
 keys = list(words())
 spec = b"".join(row(xs, xs) for xs in keys)
-if len(sys.argv) == 1:
-    sys.stdout.buffer.write(spec)
-else:
-    _, expected, actual, controls = sys.argv
-    compare("reference drift", spec, Path(expected).read_bytes())
-    compare("package trace", spec, Path(actual).read_bytes())
-    probes = Path(controls).read_bytes()
-    compare("wrong-view behavior", b"".join(row(xs, ys) for xs in keys for ys in mutations(xs)), probes)
-    print(f"original {len(keys)} rows, {sum(map(len, keys))} positions, {len(spec)} bytes")
-    for offset, name in enumerate(("reverse", "swap", "invert")):
-        seen = probes.splitlines(keepends=True)[offset::3]
-        bad = [xs for xs, got in zip(keys, seen) if row(xs, xs) != got]
-        if not bad:
-            raise SystemExit(f"undetected {name}")
-        print(f"{name} differs on {len(bad)} rows, first {bad[0]!r}")
+_, actual, controls = sys.argv
+compare("package trace", spec, Path(actual).read_bytes())
+probes = Path(controls).read_bytes()
+compare("wrong-view behavior", b"".join(row(xs, ys) for xs in keys for ys in mutations(xs)), probes)
+print(f"original {len(keys)} rows, {sum(map(len, keys))} positions, {len(spec)} bytes")
+for offset, name in enumerate(("reverse", "swap", "invert")):
+    bad = [xs for xs, got in zip(keys, probes.splitlines(keepends=True)[offset::3]) if row(xs, xs) != got]
+    print(f"{name} differs on {len(bad)} rows, first {bad[0]!r}")

@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+cp -R "$root/libs/idris-test" "$work/lib"
+# The library stands beside the suite, so the suite reads it as source.
+sed -i.old 's/, idris-test$//' "$work/lib/idris-test-self.ipkg"
+packages=$(echo "$IDRIS_LLVM_HOSTED"/host/idris2-*)
+step_limit=600
+pinned_idris --build "$work/lib/idris-test-self.ipkg" > "$work/log" 2>&1 || { show "$work/log"; exit 1; }
+PATH="$chez_prefix/bin:$PATH" bounded "$work/lib/build/exec/idris-test-self" > "$work/log" 2>&1 || { show "$work/log"; exit 1; }
+tail -1 "$work/log"

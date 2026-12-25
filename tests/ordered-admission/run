@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+python3 -I "$here/check.py" > "$work/out" || { cat "$work/out"; exit 1; }
+say "each case answers as the contract says"

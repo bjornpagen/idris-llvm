@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+[ -n "${CHROMIUM:-}" ] || cannot_run "CHROMIUM names no headless browser"
+sh "$root/tests/idris2ts/run" browser

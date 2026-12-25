@@ -33,10 +33,6 @@
     "typescript": "7.1.1-rc"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "test": "pnpm build && node --test test/*.test.mjs",
-    "test:mapper": "pnpm build && node --test test/mapper.mjs",
-    "test:wasm": "pnpm build && node --test test/wasm.mjs",
-    "test:browser": "pnpm build && node --test test/browser.mjs"
+    "build": "tsc -p tsconfig.json"
   }
 }

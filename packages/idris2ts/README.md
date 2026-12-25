@@ -145,16 +145,8 @@ the reachable implementation. Verify both steps when adding an operation.
 
 ## Verification
 
-From this package with `IDRIS_LLVM_ROOT` set, run
-
-```sh
-timeout 60 pnpm test
-timeout 120 pnpm run test:mapper
-timeout 180 pnpm run test:wasm
-CHROMIUM=/path/to/chrome timeout 180 pnpm run test:browser
-```
-
-The Wasm test installs local tarballs offline in an isolated consumer. Set
+`./dev test --filter 'idris2ts*'` runs the tests on a copy of the installed
+package. Set `CHROMIUM` to a headless browser for the browser test. The Wasm test installs local tarballs offline in an isolated consumer. Set
 `EFFECT_VERSION=4.1.7` for the stable peer when it is in the pnpm store.
 Set `TSC` to test a project's own TypeScript executable. The browser test
 uses an ephemeral profile and a loopback HTTP server.
