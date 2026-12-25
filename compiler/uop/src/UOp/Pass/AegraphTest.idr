@@ -31,13 +31,16 @@ int x = mkVBits W64 Signed x
 lit : UOpId -> Integer -> UOpNode
 lit u x = mkConstNode u 0 (CBits W64 Signed (maskBits W64 x))
 
+export
 alu : UOpId -> Ty -> (op : AluOp) -> (args : List UOpId) ->
       {auto 0 ok : aluArity op = length args} -> UOpNode
 alu u t op args {ok} = bindNode u t 0 args (InstAlu op) {arity = ok}
 
+export
 select : UOpId -> Ty -> UOpId -> UOpId -> UOpId -> UOpNode
 select u t c x y = bindNode u t 0 [c,x,y] InstWhere
 
+export
 body : String -> List Ty -> Ty -> List UOpId -> List UOpNode -> UOpId -> FnGraph
 body name params r stmts nodes value =
   let args = zipWith (\i,t => MkBlockArg i t Borrow) [0..length params] params
@@ -45,6 +48,7 @@ body name params r stmts nodes value =
   in MkFnGraph name r 0 (nodes ++ [(mkTermNode term 0 [value] InstReturn).node])
        [MkRegionNode 0 Nothing RgnFnBody args [] stmts term]
 
+export
 checked : HwTarget -> FnGraph -> Tested FnGraph
 checked hw fg = do
   let m = MkUIRModule fg.fnName [] [] [fg]
@@ -53,13 +57,17 @@ checked hw fg = do
   expect (fg.fnName ++ " unstable rewrite") True ((out,stats) == rewriteModuleWithStats hw m)
   pure result
 
+export
 count : FnGraph -> Instruction -> Nat
 count g ins = length (filter (\n => n.instr == ins) g.nodes)
 
+export
+result : FnGraph -> List Val -> Tested Val
+result g args = map fst (evalFn (MkUIRModule g.fnName [] [] [g]) g.fnName args emptyHeap)
+
+export
 returns : FnGraph -> List Val -> Val -> Tested ()
-returns g args wanted = do
-  (v, _) <- evalFn (MkUIRModule g.fnName [] [] [g]) g.fnName args emptyHeap
-  expect (g.fnName ++ show args) wanted v
+returns g args wanted = result g args >>= expect (g.fnName ++ show args) wanted
 
 edges : List (Integer, Integer)
 edges = [(0,0), (1,-1), (-3,12), (42,-17), (9223372036854775807,-9223372036854775808)]

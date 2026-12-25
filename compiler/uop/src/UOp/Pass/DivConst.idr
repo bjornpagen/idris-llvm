@@ -3,11 +3,11 @@
 ||| Exact branchless constant division/modulo magic-number synthesizer and pure
 ||| `UOp` peephole transformer.
 |||
-||| Implements Granlund-Montgomery unsigned division (`UDivPlan`), Lemire
-||| `fastmod` unsigned remainder (`URemPlan`), modular-inverse divisibility
-||| testing (`DivisibilityPlan`, `x % d == 0`), exact signed Euclidean
-||| division/modulo (`UOp.Bits.bitEuclidDivMod`) via Warren §10-6 XOR-symmetry,
-||| and Minotaur/Hydra branchless range-check / `abs` / monus / mask-select.
+||| Implements Granlund-Montgomery unsigned division (`UDivPlan`),
+||| modular-inverse divisibility testing (`DivisibilityPlan`, `x % d == 0`),
+||| exact signed Euclidean division (`UOp.Bits.bitEuclidDivMod`) via Warren
+||| §10-6 XOR-symmetry, and Minotaur/Hydra branchless range-check / `abs` /
+||| monus / mask-select. A remainder is the operand less its quotient's multiple.
 module UOp.Pass.DivConst
 
 import Data.List
@@ -28,13 +28,6 @@ public export ceilLog2 : Width -> Integer -> Nat; ceilLog2 w d = ceilLog2Go 0 1 
 ctzGo : Nat -> Integer -> Nat
 ctzGo Z _ = 0; ctzGo (S f) d = if d > 0 && d `mod` 2 == 0 then S (ctzGo f (d `div` 2)) else 0
 public export countTrailingZeros : Width -> Integer -> Nat; countTrailingZeros w d = ctzGo (widthBits w) d
-
-||| Exact upper `w` bits of unsigned `2w`-bit product `floor((a * b) / 2^w)`.
-public export bitMulHiU : Width -> Integer -> Integer -> Integer
-bitMulHiU w a b = maskBits w ((maskBits w a * maskBits w b) `div` widthMod w)
-
-public export bitRotR : Width -> Integer -> Nat -> Integer
-bitRotR w x k = let bw : Integer = cast (widthBits w); s = (the Integer (cast k)) `mod` bw; u = maskBits w x in if s == 0 then u else bitOr w (bitShr w Unsigned u s) (bitShl w Unsigned u (bw - s))
 
 ||| Modular inverse `d^(-1) mod 2^w` for odd `d` via 6-step Hensel lifting.
 public export modInvPow2 : Width -> Integer -> Integer
@@ -68,31 +61,7 @@ planUDivConst w dRaw maxNRaw =
                        in Just (UDivPreShiftMul tz ((pow2I (bw + s') `div` dOdd) + 1) s')
                      else Just (UDivFullGM (((wMod * (pow2I l - d)) `div` d) + 1) s)
 
-public export evalUDivPlan : Width -> UDivPlan -> Integer -> Integer
-evalUDivPlan w UDivId                  n = maskBits w n
-evalUDivPlan w (UDivShift k)           n = bitShr w Unsigned n (cast k)
-evalUDivPlan w (UDivFastMul m s)       n = bitShr w Unsigned (bitMulHiU w n m) (cast s)
-evalUDivPlan w (UDivPreShiftMul k m s) n = bitShr w Unsigned (bitMulHiU w (bitShr w Unsigned n (cast k)) m) (cast s)
-evalUDivPlan w (UDivFullGM m s)        n =
-  let u = maskBits w n; t = bitMulHiU w u m
-  in bitShr w Unsigned (bitAdd w t (bitShr w Unsigned (bitSub w u t) 1)) (cast s)
-
--- 2. Unsigned constant remainder (Lemire SPE 2019 `fastmod` + quotient fallback)
-public export data URemPlan = URemZero | URemMask Integer | URemFastMod64 Integer Integer | URemViaDiv UDivPlan Integer
-public export planURemConst : (w : Width) -> (d, maxN : Integer) -> Maybe URemPlan
-planURemConst w dRaw maxN =
-  let d = maskBits w dRaw
-  in if d == 0 then Nothing else if d == 1 then Just URemZero
-     else let tz = countTrailingZeros w d
-          in if pow2I tz == d then Just (URemMask (d - 1))
-             else case w of W64 => map (\p => URemViaDiv p d) (planUDivConst W64 d maxN); _ => Just (URemFastMod64 (((widthMod W64 - 1) `div` d) + 1) d)
-
-public export evalURemPlan : Width -> URemPlan -> Integer -> Integer
-evalURemPlan _ URemZero _ = 0; evalURemPlan w (URemMask mask) n = bitAnd w n mask
-evalURemPlan w (URemFastMod64 m64 d) n = maskBits w (bitMulHiU W64 (bitMul W64 (maskBits w n) m64) d)
-evalURemPlan w (URemViaDiv dp d) n = bitSub w n (bitMul w (evalUDivPlan w dp n) d)
-
--- 3. Exact modular-inverse divisibility test `n % d == 0` (Granlund-Montgomery Thm 9.1)
+-- 2. Exact modular-inverse divisibility test `n % d == 0` (Granlund-Montgomery Thm 9.1)
 public export data DivisibilityPlan = DivAlways | DivMaskZero Integer | DivModInvOdd Integer Integer | DivModInvEven Nat Integer Integer
 public export planDivisibleConst : (w : Width) -> (d : Integer) -> Maybe DivisibilityPlan
 planDivisibleConst w dRaw =
@@ -103,15 +72,8 @@ planDivisibleConst w dRaw =
              else let dInv = modInvPow2 w (d `div` pow2I tz); qMax = (widthMod w - 1) `div` d
                   in Just (if tz == 0 then DivModInvOdd dInv qMax else DivModInvEven tz dInv qMax)
 
-public export evalDivisibilityPlan : Width -> DivisibilityPlan -> Integer -> Bool
-evalDivisibilityPlan _ DivAlways _ = True; evalDivisibilityPlan w (DivMaskZero m) n = bitAnd w n m == 0
-evalDivisibilityPlan w (DivModInvOdd dInv qMax) n = bitULe w (bitMul w n dInv) qMax
-evalDivisibilityPlan w (DivModInvEven k dInv qMax) n = bitULe w (bitRotR w (bitMul w n dInv) k) qMax
-
--- 4. Exact signed Euclidean division/modulo (Warren §10-6 XOR-symmetry)
+-- 3. Exact signed Euclidean division/modulo (Warren §10-6 XOR-symmetry)
 public export data EuclidDivPlan = EDivId | EDivNeg | EDivShrS Nat | EDivNegShrS Nat | EDivIntMin | EDivXorMul Bool Integer Nat
-public export data EuclidModPlan = EModZero | EModMask Integer | EModFastMod64 Integer Integer | EModViaDiv EuclidDivPlan Integer
-
 ||| Exact branchless signed Euclidean division matching `UOp.Bits.bitEuclidDiv`
 ||| on every bit pattern (including `INT_MIN` and negative multiples `-k*d`).
 public export planEuclidDivConst : (w : Width) -> (d : Integer) -> Maybe EuclidDivPlan
@@ -124,34 +86,7 @@ planEuclidDivConst w dRaw =
              else let s = minus (ceilLog2 w absD) 1; m = (pow2I (widthBits w + s) `div` absD) + 1
                   in Just (EDivXorMul (d < 0) m s)
 
-public export planEuclidModConst : (w : Width) -> (d : Integer) -> Maybe EuclidModPlan
-planEuclidModConst w dRaw =
-  let d = toSigned w dRaw; absD = abs d
-  in if d == 0 then Nothing else if absD == 1 then Just EModZero
-     else let tz = countTrailingZeros w absD
-          in if pow2I tz == absD then Just (EModMask (absD - 1))
-             else case w of
-               W64 => map (\p => EModViaDiv p absD) (planEuclidDivConst W64 absD)
-               _   => Just (EModFastMod64 (((widthMod W64 - 1) `div` absD) + 1) absD)
-
-public export evalEuclidDivPlan : Width -> EuclidDivPlan -> Integer -> Integer
-evalEuclidDivPlan w EDivId a = maskBits w a; evalEuclidDivPlan w EDivNeg a = bitNeg w a
-evalEuclidDivPlan w (EDivShrS k) a = bitShr w Signed a (cast k)
-evalEuclidDivPlan w (EDivNegShrS k) a = bitNeg w (bitShr w Signed a (cast k))
-evalEuclidDivPlan w EDivIntMin a = bitShr w Unsigned a (cast (minus (widthBits w) 1))
-evalEuclidDivPlan w (EDivXorMul neg m sh) a =
-  let s = bitShr w Signed a (cast (minus (widthBits w) 1))
-      q = bitXor w (bitShr w Unsigned (bitMulHiU w (bitXor w a s) m) (cast sh)) s
-  in if neg then bitNeg w q else q
-
-public export evalEuclidModPlan : Width -> EuclidModPlan -> Integer -> Integer
-evalEuclidModPlan _ EModZero _ = 0; evalEuclidModPlan w (EModMask mask) a = bitAnd w a mask
-evalEuclidModPlan w (EModFastMod64 m64 absD) a =
-  let s = bitShr w Signed a (cast (minus (widthBits w) 1)); r' = maskBits w (bitMulHiU W64 (bitMul W64 (bitXor w a s) m64) absD)
-  in bitAdd w (bitXor w r' s) (bitAnd w absD s)
-evalEuclidModPlan w (EModViaDiv dp absD) a = bitSub w a (bitMul w (evalEuclidDivPlan w dp a) absD)
-
--- 5. Pure UOp peephole transformer (DivConst + Minotaur/Hydra branchless idioms)
+-- 4. Pure UOp peephole transformer (DivConst + Minotaur/Hydra branchless idioms)
 public export
 data PeepExpr : Type where
   PVar : UOpId -> PeepExpr
