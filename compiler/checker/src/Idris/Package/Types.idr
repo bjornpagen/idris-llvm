@@ -123,7 +123,6 @@ record PkgDesc where
   executable : Maybe String
   options : Maybe (FC, String)
   sourcedir : Maybe String
-  datadir : Maybe String
   builddir : Maybe String
   outputdir : Maybe String
   ||| Package scripts, in declaration order, with their locations.
@@ -134,7 +133,7 @@ initPkgDesc : String -> PkgDesc
 initPkgDesc pname
     = MkPkgDesc pname Nothing Nothing
                 [] []
-                Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+                Nothing Nothing Nothing Nothing Nothing Nothing
                 [<]
 
 ||| The description an installed package keeps, as the `.ipkg` reader takes it.

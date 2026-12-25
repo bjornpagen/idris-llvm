@@ -2083,10 +2083,6 @@ addPackageSearchPath dir =
    in update Ctxt { options->dirs->package_search_paths $= ((::) newPath) . filter (/= newPath) }
 
 export
-addDataDir : {auto c : Ref Ctxt Defs} -> String -> Core ()
-addDataDir dir = update Ctxt { options->dirs->data_dirs $= (++ [dir]) }
-
-export
 setBuildDir : {auto c : Ref Ctxt Defs} -> String -> Core ()
 setBuildDir dir = update Ctxt { options->dirs->build_dir := dir }
 

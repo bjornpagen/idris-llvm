@@ -53,8 +53,6 @@ record Dirs where
   extra_dirs : List String -- places to look for import files
   package_search_paths : List Path -- paths at which to look for packages
   package_dirs : List PackageDir -- the packages the build added, at the versions it required
-  lib_dirs : List String -- places to look for libraries (for code generation)
-  data_dirs : List String -- places to look for data file
 
 public export
 record PairNames where
@@ -139,7 +137,7 @@ record Options where
 
 defaultDirs : Dirs
 defaultDirs = MkDirs Nothing "build" "depends" Nothing
-                     "/usr/local" ["."] [] [] [] []
+                     "/usr/local" ["."] [] []
 
 defaultPPrint : PPrinter
 defaultPPrint = MkPPOpts

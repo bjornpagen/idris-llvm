@@ -643,7 +643,7 @@ addField (PMainMod loc n)    pkg = do put MainMod (Just !(internModule (loc, n))
 addField (PExecutable e)     pkg = pure $ { executable := Just e } pkg
 addField (POpts fc e)        pkg = pure $ { options := Just (fc, e) } pkg
 addField (PSourceDir fc a)   pkg = pure $ { sourcedir := Just a } pkg
-addField (PDataDir fc a)     pkg = pure $ { datadir := Just a } pkg
+addField (PDataDir fc _)     pkg = pkg <$ recordWarning (GenericWarn fc "datadir is ignored: programs find no data files through a package")
 addField (PBuildDir fc a)    pkg = pure $ { builddir := Just a } pkg
 addField (POutputDir fc a)   pkg = pure $ { outputdir := Just a } pkg
 addField (PUnsupported fc r) pkg = pure $ { unsupported $= (:< (fc, r)) } pkg
@@ -728,7 +728,6 @@ addDeps pkg = do
           , "Searched for packages in:" ] ++ map (indent 2) (!pkgLocalDirectory :: map show dirs))))
   log "package.depends" 10 $ "all depends: \{show allPkgs}"
   traverse_ addPackageDir allPkgs
-  traverse_ addDataDir ((\pkg => pkg.dir </> "data") <$> allPkgs)
   where
     named : PackageDir -> String
     named p = "\{p.name}-\{show (fromMaybe defaultVersion p.version)}"
@@ -857,7 +856,6 @@ buildPackage file bindings = do
   refuseUnsupported pkg
   assertIdrisCompatibility pkg
   whenJust pkg.builddir setBuildDir
-  whenJust pkg.datadir addDataDir
   setOutputDir pkg.outputdir
   processOptions pkg.options
   withWarnings $ addDeps pkg
