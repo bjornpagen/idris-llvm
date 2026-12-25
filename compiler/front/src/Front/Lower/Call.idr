@@ -182,8 +182,7 @@ mutual
                     bindL (emitApplyHandleM fc srcH capU [] b1) $ \(rawRes, b2) =>
                     bindL (coerceTransport fc untrusted rawRes srcCodTm srcH.retTy dstCodTm dstH.retTy b2) $ \(res', b3) =>
                       pure (finishBody loc (YieldValue res', b3))
-                  _ => failE (refuse RefType fc "closure transport binder mismatch"
-                                "ensure transported functions have compatible arity")
+                  _ => failOrCrash "closure transport binder mismatch" "ensure transported functions have compatible arity"
           (TSum srcSid, TSum dstSid) =>
             bindL (lookupSumInfo srcSid) $ \mSrc =>
             bindL (lookupSumInfo dstSid) $ \mDst =>

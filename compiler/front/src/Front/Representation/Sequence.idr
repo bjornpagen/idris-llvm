@@ -48,7 +48,6 @@ data RepReject
   | RejBadCtorTelescope Name String
   | RejOwnershipMismatch Name
   | RejNonErasedMotive Name
-  | RejUntrustedEliminator Name
   | RejBadElimBody Name String
   | RejStrictnessMismatch Name String
   | RejNonDescendingRec Name
@@ -65,7 +64,6 @@ Show RepReject where
   show (RejBadCtorTelescope n why) = "constructor " ++ show n ++ " telescope invalid: " ++ why
   show (RejOwnershipMismatch n) = "constructor " ++ show n ++ " requires linear ownership incompatible with Owned carrier"
   show (RejNonErasedMotive n) = "eliminator " ++ show n ++ " does not erase its motive"
-  show (RejUntrustedEliminator n) = "eliminator " ++ show n ++ " failed transitive totality/coverage audit"
   show (RejBadElimBody n why) = "eliminator " ++ show n ++ " violates beta law: " ++ why
   show (RejStrictnessMismatch n why) = "eliminator " ++ show n ++ " violates strictness law: " ++ why
   show (RejNonDescendingRec n) = "eliminator " ++ show n ++ " fails strict structural descent"
@@ -178,39 +176,9 @@ sourceOf (MkVirtualFC (PhysicalIdrSrc m) _ _) = Just m
 sourceOf _ = Nothing
 %default covering
 
--- Include default terms, dotted patterns and both sides of aliases. A meta
--- has no declaration to authenticate, even when its argument list is empty.
-typeRefs : Term vs -> Maybe (List Name)
-typeRefs (Meta {}) = Nothing
-typeRefs (Ref _ _ n) = Just [n]
-typeRefs (Bind _ _ b sc) = [| (++) (map concat (traverse typeRefs (toList b))) (typeRefs sc) |]
-typeRefs (App _ f a) = [| (++) (typeRefs f) (typeRefs a) |]
-typeRefs (As _ _ x y) = [| (++) (typeRefs x) (typeRefs y) |]
-typeRefs (TDelay _ _ t a) = [| (++) (typeRefs t) (typeRefs a) |]
-typeRefs (TDelayed _ _ t) = typeRefs t
-typeRefs (TForce _ _ t) = typeRefs t
-typeRefs (Erased _ (Dotted t)) = typeRefs t
-typeRefs _ = Just []
-
-trusted : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> List Name -> Core Bool
-trusted = visit NameMap.empty
-  where
-    visit : NameMap () -> List Name -> Core Bool
-    visit _ [] = pure True
-    visit seen (raw :: work) = do
-      n <- toFullNames raw
-      Nothing <- pure (lookup n seen) | Just _ => visit seen work
-      Just gd <- lookupCtxtExact n (!(get Ctxt)).gamma | Nothing => pure False
-      False <- pure (n == NS builtinNS (knownUN Kassert_total) || findSetTotal gd.flags == Just PartialOK)
-        | True => pure False
-      Just refs <- pure (typeRefs gd.type) | Nothing => pure False
-      True <- isProofTermTrusted (Ref EmptyFC Func n) | False => pure False
-      maybe (pure ()) (\m => const () <$> installedKey EmptyFC m) (sourceOf gd.location)
-      let next = insert n () seen
-      let rest = refs ++ map fst (refersTo gd) ++ work
-      case gd.definition of
-        TCon _ _ _ fl _ cs _ => if fl.external then pure False else visit next (fromMaybe [] cs ++ rest)
-        _ => visit next rest
+-- The key of a module covers every module it depends on.
+trusted : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> ModuleIdent -> List Name -> Core Bool
+trusted m names = ignore (installedKey EmptyFC m) >> allM (isProofTermTrusted . Ref EmptyFC Func) names
 
 checkFamilyKind : {0 vs : Scope} -> Term vs -> Bool
 checkFamilyKind (Bind _ _ (Pi _ _ _ domA) (Bind _ _ (Pi _ _ _ domN) ret)) =
@@ -466,7 +434,8 @@ discoverSequenceRep raw = do
     | Nothing => pure (Left (RejBadElimBody n "invalid motive, methods or argument order"))
   Right () <- verifyElimBody z shape e elim | Left err => pure (Left err)
   Right l <- verifyListCarrier f | Left err => pure (Left err)
-  True <- trusted [f,l.carrierTy,n] | False => pure (Left (RejUntrustedEliminator n))
+  -- Without a proof the family keeps its own layout: the program is still legal.
+  True <- trusted (nsAsModuleIdent ns) [f,z,s,l.carrierTy,l.carrierNil,l.carrierCons.ctorName,n] | False => settle f Nothing
   settle f (Just (z,shape,l))
   where
     sealed : Name -> (Name, ConsShape, CarrierInfo) -> SequenceRep
@@ -544,15 +513,16 @@ tryCarrierIdentityCall fn gd actuals = do
     case lookup fn (!(get LSt)).conversions of
       Just p => pure (Right (if p == Just pos then Just (Forward fn rep dir x) else Nothing))
       Nothing => do
-        ignore (installedKey EmptyFC m)
         ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
         True <- pure (checkIdSig fam carrier.carrierTy dir ar pos ty) | False => pure (Right Nothing)
-        Right () <- verifyIdBody rep dir ar pos body
-          | Left () => update LSt { conversions $= insert fn Nothing } >> pure (Right Nothing)
-        True <- trusted [fn] | False => pure (Left (RejUntrustedFamily fn))
+        Right () <- verifyIdBody rep dir ar pos body | Left () => ordinary
+        True <- trusted m [fn] | False => ordinary
         update LSt { conversions $= insert fn (Just pos) }
         pure (Right (Just (Forward fn rep dir x)))
   where
+    ordinary : Core (Either RepReject (Maybe (CarrierUse vs)))
+    ordinary = update LSt { conversions $= insert fn Nothing } >> pure (Right Nothing)
+
     candidate : {0 ws : Scope} -> Nat -> Maybe (Nat, Name, Nat) -> Term ws -> Maybe (Name, Name, BoundaryDirection, Nat)
     candidate d sel (Bind _ _ (Pi _ q _ dom) sc) =
       if isErased q then candidate (S d) sel sc

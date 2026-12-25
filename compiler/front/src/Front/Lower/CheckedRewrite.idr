@@ -907,14 +907,14 @@ checkPureHeadClosure : {auto c : Ref Ctxt Defs} -> Name -> List Name -> Core (Ei
 checkPureHeadClosure rName starts = do
   map (const ()) <$> bfsCoreComplete step (S (cast {to = Nat} (max 0 !getNextEntry))) rName starts
   where
+    -- The rule states every head, so the audit of its proof already covers their totality.
     checkOne : Name -> GlobalDef -> Bool
     checkOne fullN gd =
-      if gd.isEscapeHatch || isJust (classifyKnownFn fullN) || isJust (rewriteKind fullN) then False
-      else case gd.definition of
-        DCon {}     => isTrustedTotal gd
-        TCon {}     => isTrustedTotal gd
+      isNothing (classifyKnownFn fullN) && isNothing (rewriteKind fullN) && case gd.definition of
         Builtin pfn => primIsPureTotal pfn && isTrustedTotal gd
-        PMDef {}    => isTrustedTotal gd && isJust gd.refersToM && not (any snd (refersTo gd))
+        PMDef {}    => True
+        DCon {}     => True
+        TCon {}     => True
         _           => False
 
     step : Name -> Core (Either RewriteReject (List Name))

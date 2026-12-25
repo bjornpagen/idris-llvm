@@ -174,10 +174,10 @@ isProofTermTrusted tm =
     checked fullN gd = (\case IsTerminating => True; _ => False) <$> checkTotal gd.location fullN
 
     -- A name only `stated` in a type must end, or the type can prove anything.
-    -- There a primitive ends, and an installed library's assertion is taken.
-    trustedDef : (stated : Bool) -> LowerState -> Name -> GlobalDef -> NameMap Bool -> Core Bool
-    trustedDef stated st fullN gd types =
-      if gd.isEscapeHatch || (not stated || isUserFC st.userMods gd.location) && any id (map snd (refersTo gd) ++ values types) then pure False else
+    -- There a primitive ends.
+    trustedDef : (stated : Bool) -> Name -> GlobalDef -> NameMap Bool -> Core Bool
+    trustedDef stated fullN gd types =
+      if gd.isEscapeHatch || any id (map snd (refersTo gd) ++ values types) then pure False else
       case gd.definition of
         PMDef {} => case (gd.totality.isCovering, gd.refersToM) of
           (IsCovering, Just _) => checked fullN gd
@@ -202,7 +202,7 @@ isProofTermTrusted tm =
         (_, known) => if not stated && isJust known then pure False else do
           Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => no
           let types = addRefs False assertion (getMetas gd.type) gd.type
-          True <- trustedDef stated st fullN gd types | False => no
+          True <- trustedDef stated fullN gd types | False => no
           bfs (map ((stated,) . fst) (refersTo gd) ++ ns ++ map (True,) (keys types)) seen'
 
     checkAll : List Name -> Core Bool
