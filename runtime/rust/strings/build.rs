@@ -64,7 +64,7 @@ pub(super) unsafe extern "C" fn idris_rt_utf8_count(p: *const u8, n: usize) -> u
     }
 }
 
-unsafe fn copy(p: *const u8, n: usize, scalars: usize) -> *const Str {
+pub(super) unsafe fn copy(p: *const u8, n: usize, scalars: usize) -> *const Str {
     unsafe {
         let s = alloc(n, scalars);
         if n != 0 {
@@ -139,16 +139,9 @@ pub(crate) unsafe fn encode(c: i32, out: *mut u8) -> usize {
 #[cold]
 #[inline(never)]
 unsafe fn encode_non_ascii(u: u32, out: *mut u8) -> usize {
-    let n = 2 + (u >= 0x800) as usize + (u >= 0x10000) as usize;
+    let n = super::idris_rt_str_scalar_bytes(u as i32) as usize;
     unsafe {
-        let tag = if n == 2 {
-            0xc0
-        } else if n == 3 {
-            0xe0
-        } else {
-            0xf0
-        };
-        out.write(tag | (u >> (6 * (n - 1))) as u8);
+        out.write((0xf00 >> n) as u8 | (u >> (6 * (n - 1))) as u8);
         for i in 1..n {
             out.add(i)
                 .write(0x80 | ((u >> (6 * (n - 1 - i))) & 63) as u8);

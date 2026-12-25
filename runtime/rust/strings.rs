@@ -58,20 +58,13 @@ fn width(lead: u8) -> usize {
 #[inline(never)]
 unsafe fn decode(p: *const u8) -> i32 {
     unsafe {
-        let lead = *p as i32;
-        if lead < 0x80 {
-            return lead;
+        let bits = |i, mask: u8| (*p.add(i) & mask) as i32;
+        match width(*p) {
+            1 => bits(0, 127),
+            2 => bits(0, 31) << 6 | bits(1, 63),
+            3 => bits(0, 15) << 12 | bits(1, 63) << 6 | bits(2, 63),
+            _ => bits(0, 7) << 18 | bits(1, 63) << 12 | bits(2, 63) << 6 | bits(3, 63),
         }
-        let b = (*p.add(1) & 63) as i32;
-        if lead < 0xe0 {
-            return (lead & 31) << 6 | b;
-        }
-        let c = (*p.add(2) & 63) as i32;
-        if lead < 0xf0 {
-            return (lead & 15) << 12 | b << 6 | c;
-        }
-        let d = (*p.add(3) & 63) as i32;
-        (lead & 7) << 18 | b << 12 | c << 6 | d
     }
 }
 
@@ -108,21 +101,6 @@ impl Text<'_> {
         unsafe { advance_utf8(self.bytes.as_ptr(), at, count) }
     }
 
-    unsafe fn copy(&self, begin: usize, end: usize, scalars: usize) -> *const Str {
-        let n = end - begin;
-        unsafe {
-            let out = alloc(n, scalars);
-            if n != 0 {
-                ptr::copy_nonoverlapping(
-                    self.bytes.as_ptr().add(begin),
-                    Str::data(out).cast_mut(),
-                    n,
-                );
-            }
-            out
-        }
-    }
-
     unsafe fn substr(&self, first: usize, count: usize) -> *const Str {
         if count == 0 {
             return unsafe { alloc(0, 0) };
@@ -133,7 +111,7 @@ impl Text<'_> {
         } else {
             unsafe { self.advance(begin, count) }
         };
-        unsafe { self.copy(begin, end, count) }
+        unsafe { build::copy(self.bytes.as_ptr().add(begin), end - begin, count) }
     }
 }
 
@@ -278,5 +256,5 @@ pub(crate) unsafe extern "C" fn idris_rt_str_drop_bytes(s: *const Str, offset: i
     } else {
         text.scalars - unsafe { build::idris_rt_utf8_count(text.bytes.as_ptr(), at) }
     };
-    unsafe { text.copy(at, text.bytes.len(), scalars) }
+    unsafe { build::copy(text.bytes.as_ptr().add(at), n, scalars) }
 }
