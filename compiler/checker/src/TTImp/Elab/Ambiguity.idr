@@ -99,12 +99,6 @@ expandAmbigName mode nest env orig args (IVar fc x) exp
         = UniqueDefault (IPrimVal fc (Db x))
     uniqType n [(_, _, IQuote fc tm)] (MkPrimNs _ _ _ _ (Just dt) _ _)
         = UniqueDefault (IQuote fc tm)
-        {-
-    uniqType n [(_, _, IQuoteName fc tm)] (MkPrimNs _ _ _ _ _ (Just dn) _)
-        = UniqueDefault (IQuoteName fc tm)
-    uniqType n [(_, _, IQuoteDecl fc tm)] (MkPrimNs _ _ _ _ _ _ (Just ddl))
-        = UniqueDefault (IQuoteDecl fc tm)
-        -}
     uniqType _ _ _ = Unique
 
     buildAlt : RawImp -> List (FC, Maybe (Maybe Name), RawImp) ->
@@ -251,73 +245,39 @@ couldBeFn defs ty (IVar _ n) = couldBeName defs ty n
 couldBeFn defs ty (IAlternative {}) = pure Concrete
 couldBeFn defs ty _ = pure Poly
 
--- Returns Nothing if there's no possibility the expression's type matches
--- the target type
--- Just (True, app) if it's a match on concrete return type
--- Just (False, app) if it might be a match due to being polymorphic
+-- Whether an application could have the target type, where its head is known
 couldBe : {auto c : Ref Ctxt Defs} ->
           {vars : _} ->
-          Defs -> NF vars -> RawImp -> Core (Maybe (Bool, RawImp))
-couldBe {vars} defs ty@(NTCon _ n _ _) app
-   = case !(couldBeFn {vars} defs ty (getFn app)) of
-          Concrete => pure $ Just (True, app)
-          Poly => pure $ Just (False, app)
-          NoMatch => pure Nothing
-couldBe {vars} defs ty@(NPrimVal {}) app
-   = case !(couldBeFn {vars} defs ty (getFn app)) of
-          Concrete => pure $ Just (True, app)
-          Poly => pure $ Just (False, app)
-          NoMatch => pure Nothing
-couldBe {vars} defs ty@(NType {}) app
-   = case !(couldBeFn {vars} defs ty (getFn app)) of
-          Concrete => pure $ Just (True, app)
-          Poly => pure $ Just (False, app)
-          NoMatch => pure Nothing
-couldBe defs ty app = pure $ Just (False, app)
+          Defs -> NF vars -> RawImp -> Core TypeMatch
+couldBe defs ty@(NTCon {}) app = couldBeFn defs ty (getFn app)
+couldBe defs ty@(NPrimVal {}) app = couldBeFn defs ty (getFn app)
+couldBe defs ty@(NType {}) app = couldBeFn defs ty (getFn app)
+couldBe defs ty app = pure Poly
 
-
-notOverloadable : Defs -> (Bool, RawImp) -> Core Bool
-notOverloadable defs (True, fn) = pure True
-notOverloadable defs (concrete, fn) = notOverloadableFn (getFn fn)
-  where
-    notOverloadableFn : RawImp -> Core Bool
-    notOverloadableFn (IVar _ n)
-        = do Just gdef <- lookupCtxtExact n (gamma defs)
-                  | Nothing => pure True
-             pure False -- If the name exists, and doesn't have a concrete type
-                        -- but another possibility does, remove it from the set
-                        -- no matter what
-                        -- (not (Overloadable `elem` flags gdef))
-    notOverloadableFn _ = pure True
-
-filterCore : (a -> Core Bool) -> List a -> Core (List a)
-filterCore f [] = pure []
-filterCore f (x :: xs)
-    = do p <- f x
-         xs' <- filterCore f xs
-         if p then pure (x :: xs')
-              else pure xs'
-
+-- The meanings the target type leaves, narrowed at each attempt from all of
+-- them: one whose type matches rules out one whose type only might, but may
+-- no longer match itself once more of the target is known.
 pruneByType : {vars : _} ->
               {auto c : Ref Ctxt Defs} ->
               Env Term vars -> NF vars -> List RawImp ->
               Core (List RawImp)
 pruneByType env target alts
     = do defs <- get Ctxt
-         matches_in <- traverse (couldBe defs (stripDelay target)) alts
-         let matches = mapMaybe id matches_in
+         matches <- traverse (\alt => (, alt) <$> couldBe defs (stripDelay target) alt) alts
+         let sure = any (\case { (Concrete, _) => True; _ => False }) matches
+         res <- map snd <$> filterM (keeps defs sure) matches
          logNF "elab.prune" 10 "Prune by" env target
-         log "elab.prune" 10 (show matches)
-         res <- if any Builtin.fst matches
-                -- if there's any concrete matches, drop the non-concrete
-                -- matches marked as '%allow_overloads' from the possible set
-                   then do keep <- filterCore (notOverloadable defs) matches
-                           log "elab.prune" 10 $ "Keep " ++ show keep
-                           pure (map snd keep)
-                   else pure (map snd matches)
-         if isNil res
-            then pure alts -- if none of them work, better to show all the errors
-            else pure res
+         log "elab.prune" 10 $ "Keep " ++ show res
+         -- if none of them work, better to show all the errors
+         pure (if isNil res then alts else res)
+  where
+    keeps : Defs -> (sure : Bool) -> (TypeMatch, RawImp) -> Core Bool
+    keeps defs sure (Concrete, _) = pure True
+    keeps defs sure (NoMatch, _) = pure False
+    keeps defs False (Poly, _) = pure True
+    keeps defs True (Poly, alt) = case getFn alt of
+      IVar _ n => isNothing <$> lookupCtxtExact n (gamma defs)
+      _ => pure True
 
 getName : RawImp -> Maybe Name
 getName (IVar _ n) = Just n
@@ -395,9 +355,7 @@ checkAlternativeDelayed : {vars : _} ->
                           (delayed : Bool) -> (expected : Glued vars) ->
                           Core (Term vars, Glued vars)
 checkAlternativeDelayed rig elabinfo nest env fc uniq alts solvemode delayed expected
-    = do alts' <- if delayed
-                     then pruneByType env !(getNF expected) alts
-                     else pure alts
+    = do alts' <- pruneByType env !(getNF expected) alts
 
          logGlueNF "elab.ambiguous" 5 (fastConcat
              [ "Ambiguous elaboration"
@@ -427,6 +385,18 @@ checkAlternativeDelayed rig elabinfo nest env fc uniq alts solvemode delayed exp
                  logTermNF "elab.ambiguous" 10 "Result" env (fst res)
                  pure res)) alts')
 
+-- The expected type, or an unknown for it where there is none.
+expectedOr : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+             FC -> Env Term vars -> Maybe (Glued vars) -> Core (Glued vars)
+expectedOr fc env (Just expected) = pure expected
+expectedOr fc env Nothing
+    = do nm <- genName (known KaltTy)
+         u <- uniVar fc
+         gnf env <$> metaVar fc erased env nm (TType fc u)
+
+solveMode : ElabInfo -> UnifyInfo
+solveMode elabinfo = if onLHS (elabMode elabinfo) then inLHS else inTerm
+
 export
 checkAlternative : {vars : _} ->
                    {auto c : Ref Ctxt Defs} ->
@@ -440,34 +410,17 @@ checkAlternative : {vars : _} ->
                    FC -> AltType -> List RawImp -> Maybe (Glued vars) ->
                    Core (Term vars, Glued vars)
 checkAlternative rig elabinfo nest env fc (UniqueDefault def) alts mexpected
-    = do expected <- maybe (do nm <- genName (known KaltTy)
-                               u <- uniVar fc
-                               ty <- metaVar fc erased env nm (TType fc u)
-                               pure (gnf env ty))
-                           pure mexpected
-         let solvemode = case elabMode elabinfo of
-                              InLHS c => inLHS
-                              _ => inTerm
+    = do expected <- expectedOr fc env mexpected
          delayOnFailure fc rig env expected ambiguous Ambiguity $
              \dl, delayed, exp =>
-               checkDefaultDelayed {dl} rig elabinfo nest env fc def alts solvemode delayed exp
+               checkDefaultDelayed {dl} rig elabinfo nest env fc def alts (solveMode elabinfo) delayed exp
 checkAlternative rig elabinfo nest env fc uniq alts mexpected
-    = do alts' <- maybe (Core.pure alts)
-                        (\exp => pruneByType env !(getNF exp) alts) mexpected
-         case (mexpected, alts') of
-           (Just _, [alt]) => checkImp rig elabinfo nest env alt mexpected
-           _ =>
-             do expected <- maybe (do nm <- genName (known KaltTy)
-                                      u <- uniVar fc
-                                      ty <- metaVar fc erased env nm (TType fc u)
-                                      pure (gnf env ty))
-                                  pure mexpected
-                let solvemode = case elabMode elabinfo of
-                                      InLHS c => inLHS
-                                      _ => inTerm
-                delayOnFailure fc rig env expected ambiguous Ambiguity $
-                     \dl, delayed, exp =>
-                       checkAlternativeDelayed {dl} rig elabinfo nest env fc uniq alts' solvemode delayed exp
+    = do Just [alt] <- traverseOpt (\exp => pruneByType env !(getNF exp) alts) mexpected
+           | _ => do expected <- expectedOr fc env mexpected
+                     delayOnFailure fc rig env expected ambiguous Ambiguity $
+                       \dl, delayed, exp =>
+                         checkAlternativeDelayed {dl} rig elabinfo nest env fc uniq alts (solveMode elabinfo) delayed exp
+         checkImp rig elabinfo nest env alt mexpected
 
 ------------------------------------------------------------------------------
 -- The syntax that writes a type and a value of it alike
@@ -714,14 +667,8 @@ checkTypeOrValue : {vars : _} ->
                    FC -> Overlaid -> Maybe (Glued vars) ->
                    Core (Term vars, Glued vars)
 checkTypeOrValue rig elabinfo nest env fc ovl mexpected
-    = do expected <- maybe (do nm <- genName (known KaltTy)
-                               u <- uniVar fc
-                               ty <- metaVar fc erased env nm (TType fc u)
-                               pure (gnf env ty))
-                           pure mexpected
-         let solvemode = case elabMode elabinfo of
-                              InLHS c => inLHS
-                              _ => inTerm
+    = do expected <- expectedOr fc env mexpected
+         let solvemode = solveMode elabinfo
          solveConstraints solvemode Normal
          case (ovl, elabMode elabinfo, !(sortOf expected)) of
               (PairOf l r, InLHS _, _) =>
