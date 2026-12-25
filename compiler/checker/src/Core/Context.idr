@@ -2051,11 +2051,6 @@ getDirs
          pure (dirs (options defs))
 
 export
-addPackageDir: {auto c : Ref Ctxt Defs} -> PackageDir -> Core ()
-addPackageDir pkg
-    = update Ctxt { options->dirs->package_dirs $= ((::) pkg) . filter (\p => p.dir /= pkg.dir) }
-
-export
 addPackageSearchPath: {auto c : Ref Ctxt Defs} -> String -> Core ()
 addPackageSearchPath dir =
   let newPath = parse dir

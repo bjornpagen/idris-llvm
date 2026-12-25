@@ -13,6 +13,7 @@ import Parser.Unlit
 import Libraries.Utils.Path
 
 import System.Directory
+import System.File
 
 %default total
 
@@ -43,16 +44,17 @@ ttcBuildDirectory =
      pure (build_dir d </> "ttc" </> show ttcVersion)
 
 export
-libInstallDirectory : {auto c : Ref Ctxt Defs} -> String -> Core String
-libInstallDirectory lib =
-  do gbdir <- pkgGlobalDirectory
-     pure (gbdir </> lib)
-
-export
 ttcInstallDirectory : {auto c : Ref Ctxt Defs} -> String -> Core String
-ttcInstallDirectory lib =
-  do libDir <- libInstallDirectory lib
-     pure (libDir </> show ttcVersion)
+ttcInstallDirectory lib = pure (!pkgGlobalDirectory </> lib </> show ttcVersion)
+
+-- The file that numbers a package's current folder of modules is read here alone,
+-- so a build sees one install. A package laid out by hand has that folder instead.
+export
+addPackageDir : {auto c : Ref Ctxt Defs} -> PackageDir -> Core ()
+addPackageDir pkg =
+  do let at = pkg.dir </> show ttcVersion
+     ttc <- either (const at) (concat . (at ::) . map ("." ++) . snd) <$> coreLift (readFilePage 0 (limit 1) at)
+     update Ctxt { options->dirs->package_dirs $= ((pkg, ttc) ::) . filter (\p => (fst p).dir /= pkg.dir) }
 
 -- The directories an installed module's TTC is searched for in, each with
 -- what finding one there says of it.
@@ -60,7 +62,7 @@ extraSearchDirectories : {auto c : Ref Ctxt Defs} -> Core (List (String, Found))
 extraSearchDirectories =
   do d <- getDirs
      pure (map (\x => (x </> show ttcVersion, InExtraDir x)) (extra_dirs d)
-           ++ map (\p => (p.dir </> show ttcVersion, InPackage p)) (package_dirs d))
+           ++ map (\(p, ttc) => (ttc, InPackage p)) (package_dirs d))
 
 ------------------------------------------------------------------------
 
@@ -113,7 +115,11 @@ installedFile loc ns m = extraSearchDirectories >>= firstFound (ModuleIdent.toPa
     firstFound file ((dir, w) :: dirs)
         = do let path = cleanPath (dir </> file)
              Right ok <- coreLift $ openFile path Read
-               | Left _ => firstFound file dirs
+               | Left _ => do
+                   let InPackage p = w | _ => firstFound file dirs
+                   True <- coreLift (exists dir)
+                     | False => throw (GenericMsg loc "package \{p.name} was replaced during this build, or is damaged: \{dir} is gone")
+                   firstFound file dirs
              coreLift $ closeFile ok
              pure (MkCheckedFile (OnDisk path) w m)
 

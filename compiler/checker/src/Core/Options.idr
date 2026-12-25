@@ -52,7 +52,7 @@ record Dirs where
   prefix_dir : String -- installation prefix, for finding data files (e.g. run time support)
   extra_dirs : List String -- places to look for import files
   package_search_paths : List Path -- paths at which to look for packages
-  package_dirs : List PackageDir -- the packages the build added, at the versions it required
+  package_dirs : List (PackageDir, String) -- the packages the build added, each with its folder of modules
 
 public export
 record PairNames where

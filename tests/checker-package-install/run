@@ -24,14 +24,17 @@ pkg install a '' '' A Extra
 pkg build user ', a' 'import Extra' User
 pkg install a '' '' A
 refused 'Extra not found' build user ', a' 'import Extra' User
-ttc=$(basename "$at"/a-0/*/)
-mkdir "$at/a-0/$ttc/B.ttc"
-echo mine > "$at/a-0/$ttc/B.ttc/keep"
+cur=$(basename "$at"/a-0/*/)
+ttc=${cur%.*}
+mkdir "$at/a-0/$cur/B.ttc"
+echo mine > "$at/a-0/$cur/B.ttc/keep"
 cp -R "$at" "$tmp/before"
-refused a-0 install a '' 'data T = MkT' A B
+refused 'cannot install to' install a '' 'data T = MkT' A B
 diff -r "$at" "$tmp/before"
 pkg install all ', a' ''
 pkg build user ', all' 'import A' User
+echo gone > "$at/a-0/$ttc"
+refused 'package a was replaced' build user ', a' 'import A' User
 echo 'installs replace whole packages'
 
 deps=

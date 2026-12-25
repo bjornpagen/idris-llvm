@@ -339,6 +339,7 @@ frontErrExit (ErrDiag _) = ExitFailure 3; frontErrExit (ErrIO _) = ExitFailure 1
 packageError : Error -> String
 packageError err = "fatal: package build failed: " ++ case err of
   FileErr path cause => path ++ ": " ++ show cause
+  UserError text => text
   _ => show (getErrorLoc err)
 
 -- The checker reports its own failures, and nothing of the build has started.
