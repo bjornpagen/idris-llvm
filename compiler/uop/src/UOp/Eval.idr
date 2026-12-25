@@ -635,7 +635,6 @@ record Heap where
   cafs           : List (CtorTag, ArrAddr)
   frames         : List EvalFrame
   traceRev       : List Event
-  liveAllocCount : Nat
   allocsMade     : Nat
   rcOpsCount     : Nat
 
@@ -643,7 +642,37 @@ public export
 emptyHeap : Heap
 emptyHeap =
   MkHeap (MkCellAddr 1) (MkArrAddr 1) (MkHoleAddr 1) (MkMemoAddr 1)
-         [] [] [] [] [] [] [] 0 0 0
+         [] [] [] [] [] [] [] 0 0
+
+-- A token still owns its bytes. Static cells and the slots of CAFs are
+-- permanent, so no program owes their release.
+public export
+heldCell : CellState -> Bool
+heldCell (CellLive _ _ _ _)  = True
+heldCell (CellToken _ _ _)   = True
+heldCell (CellStatic _ _ _)  = False
+heldCell CellDead            = False
+
+public export
+heldArr : List (CtorTag, ArrAddr) -> (ArrAddr, ArrState) -> Bool
+heldArr roots (a, ArrLive _ _) = not (any ((== a) . snd) roots)
+heldArr _     (_, ArrDead)     = False
+
+public export
+heldMemo : MemoState -> Bool
+heldMemo (MemoLive _ _) = True
+heldMemo MemoDead       = False
+
+||| How many entries of a table still await release.
+public export
+owed : (e -> Bool) -> List e -> Nat
+owed _    []        = 0
+owed held (x :: xs) = ifThenElse (held x) 1 0 + owed held xs
+
+||| Allocations not yet released, read off the tables: no step keeps a count.
+public export
+(.liveAllocCount) : Heap -> Nat
+h.liveAllocCount = owed (heldCell . snd) h.cells + (owed (heldArr h.cafs) h.arrays + owed (heldMemo . snd) h.memos)
 
 public export
 heapTrace : Heap -> List Event
@@ -671,7 +700,7 @@ public export
 setAssoc : Eq k => k -> v -> List (k, v) -> List (k, v)
 setAssoc k v [] = [(k, v)]
 setAssoc k v ((k', v') :: rest) =
-  if k == k' then (k, v) :: rest else (k', v') :: setAssoc k v rest
+  if k == k' then (k', v) :: rest else (k', v') :: setAssoc k v rest
 
 public export
 listGet : Nat -> List a -> Maybe a
@@ -691,7 +720,6 @@ allocCell sid cid fs h =
   let a = h.nextCell
       h' = { nextCell := bumpCell a
            , cells := (a, CellLive 0 sid cid fs) :: h.cells
-           , liveAllocCount := S h.liveAllocCount
            , allocsMade := S h.allocsMade
            } h
   in (a, h')
@@ -731,7 +759,6 @@ allocSlots slots h =
   let a = h.nextArr
       h' = { nextArr := bumpArr a
            , arrays := (a, ArrLive 0 slots) :: h.arrays
-           , liveAllocCount := S h.liveAllocCount
            , allocsMade := S h.allocsMade
            } h
   in (a, h')
@@ -755,7 +782,6 @@ allocMemo payload h =
   let a = h.nextMemo
       h' = { nextMemo := bumpMemo a
            , memos := (a, MemoLive 0 payload) :: h.memos
-           , liveAllocCount := S h.liveAllocCount
            , allocsMade := S h.allocsMade
            } h
   in (a, h')
@@ -788,33 +814,6 @@ peekHole a h =
     Just HoleEmpty => Left (FaultPrematureHoleRead a)
     Just HoleTaken => Left (FaultUseAfterFree (AddrHole a))
     Just (HoleFilled v) => Right v
-
-||| Atomic slot <-> slot swap on an array cell: total on `i == k`, 0 RC ops, 0 allocs.
-public export
-swapSlot : Heap -> ArrAddr -> Nat -> Nat -> Either MachineFault Heap
-swapSlot h a i k =
-  case lookup a h.arrays of
-    Nothing => Left (FaultMissingArr a)
-    Just ArrDead => Left (FaultUseAfterFree (AddrArr a))
-    Just (ArrLive extra slots) =>
-      if i == k then
-        case listGet i slots of
-          Nothing => Left (FaultOutOfBounds a (cast i))
-          Just SlotVacated => Left (FaultVacatedSlotRead a i)
-          Just (SlotVal _) => Right h
-      else
-        case (listGet i slots, listGet k slots) of
-          (Just (SlotVal vi), Just (SlotVal vk)) =>
-            case listSet i (SlotVal vk) slots of
-              Nothing => Left (FaultOutOfBounds a (cast i))
-              Just s1 =>
-                case listSet k (SlotVal vi) s1 of
-                  Nothing => Left (FaultOutOfBounds a (cast k))
-                  Just slots' => Right ({ arrays := setAssoc a (ArrLive extra slots') h.arrays } h)
-          (Just SlotVacated, _) => Left (FaultVacatedSlotRead a i)
-          (_, Just SlotVacated) => Left (FaultVacatedSlotRead a k)
-          (Nothing, _) => Left (FaultOutOfBounds a (cast i))
-          (_, Nothing) => Left (FaultOutOfBounds a (cast k))
 
 ||| Atomic slot <-> SSA value exchange: returns old value, 0 hidden release, 0 allocs.
 public export
@@ -998,7 +997,6 @@ dropTokenVal _  _     (VToken (Just a)) h =
     Just CellDead => Left (FaultDoubleFree (AddrCell a))
     Just (CellToken _ _ _) =>
       Right ({ cells := setAssoc a CellDead h.cells
-             , liveAllocCount := minus h.liveAllocCount 1
              } h)
     Just (CellLive extra _ _ _) => Left (FaultBadFreeCount (AddrCell a) (S extra))
     Just (CellStatic _ _ _) => Left (FaultDropStaticCell a)
@@ -1025,6 +1023,17 @@ dropTokenVal dk _ (VClosure _ _ _) _ = Left (FaultTokenDropKind dk)
 slotVal : ArraySlot -> Maybe Val
 slotVal (SlotVal v) = Just v
 slotVal SlotVacated = Nothing
+
+-- Give up one credit: the owners left beside this one, or `Nothing` when it
+-- was the last and the storage goes. A static drop of a unique value was
+-- proved, so it counts no RC operation.
+releaseCredit : ValueDropKind -> HeapAddr -> Nat -> Heap -> Either MachineFault (Maybe Nat, Heap)
+releaseCredit VDUnshare    a Z     _ = Left (FaultUnshareOnUnique a)
+releaseCredit VDUniqueDeep a (S k) _ = Left (FaultBadFreeCount a (S (S k)))
+releaseCredit VDUniqueDeep _ Z     h = Right (Nothing, h)
+releaseCredit VDFull       _ Z     h = Right (Nothing, { rcOpsCount := S h.rcOpsCount } h)
+releaseCredit VDFull       _ (S k) h = Right (Just k, { rcOpsCount := S h.rcOpsCount } h)
+releaseCredit VDUnshare    _ (S k) h = Right (Just k, { rcOpsCount := S h.rcOpsCount } h)
 
 dropValBounded : Nat -> DropKind -> Val -> Heap -> Either MachineFault Heap
 dropValueBounded : Nat -> ValueDropKind -> Val -> Heap -> Either MachineFault Heap
@@ -1068,114 +1077,42 @@ dropValueBounded bound dk (VCell a) h =
         VDFull       => Right h
         VDUnshare    => Right h
         VDUniqueDeep => Left (FaultDropStaticCell a)
-    Just (CellLive Z _ _ fs) =>
-      case dk of
-        VDUnshare => Left (FaultUnshareOnUnique (AddrCell a))
-        VDFull =>
-          let h1 = { cells := setAssoc a CellDead h.cells
-                   , liveAllocCount := minus h.liveAllocCount 1
-                   , rcOpsCount := S h.rcOpsCount
-                   } h
-          in dropListBounded bound fs h1
-        VDUniqueDeep =>
-          let h1 = { cells := setAssoc a CellDead h.cells
-                   , liveAllocCount := minus h.liveAllocCount 1
-                   } h
-          in dropListBounded bound fs h1
-    Just (CellLive (S k) sid cid fs) =>
-      case dk of
-        VDUniqueDeep => Left (FaultBadFreeCount (AddrCell a) (S (S k)))
-        VDFull =>
-          Right ({ cells := setAssoc a (CellLive k sid cid fs) h.cells
-                 , rcOpsCount := S h.rcOpsCount
-                 } h)
-        VDUnshare =>
-          Right ({ cells := setAssoc a (CellLive k sid cid fs) h.cells
-                 , rcOpsCount := S h.rcOpsCount
-                 } h)
+    Just (CellLive extra sid cid fs) => case releaseCredit dk (AddrCell a) extra h of
+      Left err => Left err
+      Right (Nothing, h1) => dropListBounded bound fs ({ cells := setAssoc a CellDead h1.cells } h1)
+      Right (Just k, h1)  => Right ({ cells := setAssoc a (CellLive k sid cid fs) h1.cells } h1)
 dropValueBounded bound dk (VArray a _) h =
   case lookup a h.arrays of
     Nothing => Left (FaultMissingArr a)
     Just ArrDead => Left (FaultDoubleFree (AddrArr a))
-    Just (ArrLive Z slots) =>
-      case dk of
-        VDUnshare => Left (FaultUnshareOnUnique (AddrArr a))
-        VDFull =>
-          let h1 = { arrays := setAssoc a ArrDead h.arrays
-                   , liveAllocCount := minus h.liveAllocCount 1
-                   , rcOpsCount := S h.rcOpsCount
-                   } h
-          in dropListBounded bound (mapMaybe slotVal slots) h1
-        VDUniqueDeep =>
-          let h1 = { arrays := setAssoc a ArrDead h.arrays
-                   , liveAllocCount := minus h.liveAllocCount 1
-                   } h
-          in dropListBounded bound (mapMaybe slotVal slots) h1
-    Just (ArrLive (S k) slots) =>
-      case dk of
-        VDUniqueDeep => Left (FaultBadFreeCount (AddrArr a) (S (S k)))
-        VDFull =>
-          Right ({ arrays := setAssoc a (ArrLive k slots) h.arrays
-                 , rcOpsCount := S h.rcOpsCount
-                 } h)
-        VDUnshare =>
-          Right ({ arrays := setAssoc a (ArrLive k slots) h.arrays
-                 , rcOpsCount := S h.rcOpsCount
-                 } h)
+    Just (ArrLive extra slots) => case releaseCredit dk (AddrArr a) extra h of
+      Left err => Left err
+      Right (Nothing, h1) => dropListBounded bound (mapMaybe slotVal slots) ({ arrays := setAssoc a ArrDead h1.arrays } h1)
+      Right (Just k, h1)  => Right ({ arrays := setAssoc a (ArrLive k slots) h1.arrays } h1)
 dropValueBounded bound dk (VMemo a) h =
   case lookup a h.memos of
     Nothing => Left (FaultMissingMemo a)
     Just MemoDead => Left (FaultDoubleFree (AddrMemo a))
-    Just (MemoLive Z payload) =>
-      case dk of
-        VDUnshare => Left (FaultUnshareOnUnique (AddrMemo a))
-        VDFull =>
-          let released = { memos := setAssoc a MemoDead h.memos
-                         , liveAllocCount := minus h.liveAllocCount 1
-                         , rcOpsCount := S h.rcOpsCount
-                         } h
-          in case payload of
-            MemoUneval _ _ caps => dropListBounded bound caps released
-            MemoForced v        => dropValBounded bound DropFull v released
-            MemoEvaluating      => Right released
-        VDUniqueDeep =>
-          let released = { memos := setAssoc a MemoDead h.memos
-                         , liveAllocCount := minus h.liveAllocCount 1
-                         } h
-          in case payload of
-            MemoUneval _ _ caps => dropListBounded bound caps released
-            MemoForced v        => dropValBounded bound DropFull v released
-            MemoEvaluating      => Right released
-    Just (MemoLive (S k) payload) =>
-      case dk of
-        VDUniqueDeep => Left (FaultBadFreeCount (AddrMemo a) (S (S k)))
-        VDFull =>
-          Right ({ memos := setAssoc a (MemoLive k payload) h.memos
-                 , rcOpsCount := S h.rcOpsCount
-                 } h)
-        VDUnshare =>
-          Right ({ memos := setAssoc a (MemoLive k payload) h.memos
-                 , rcOpsCount := S h.rcOpsCount
-                 } h)
+    Just (MemoLive extra payload) => case releaseCredit dk (AddrMemo a) extra h of
+      Left err => Left err
+      Right (Nothing, h1) =>
+        let released = { memos := setAssoc a MemoDead h1.memos } h1
+        in case payload of
+          MemoUneval _ _ caps => dropListBounded bound caps released
+          MemoForced v        => dropValBounded bound DropFull v released
+          MemoEvaluating      => Right released
+      Right (Just k, h1) => Right ({ memos := setAssoc a (MemoLive k payload) h1.memos } h1)
 dropValueBounded bound dk (VHole ha) h =
-  case dk of
-    VDUnshare => Left (FaultUnshareOnUnique (AddrHole ha))
-    VDFull =>
-      case lookup ha h.holes of
+  let taken : Either MachineFault Heap
+      taken = case lookup ha h.holes of
         Nothing => Left (FaultMissingHole ha)
         Just HoleEmpty => Left (FaultPrematureHoleRead ha)
         Just HoleTaken => Left (FaultDoubleFree (AddrHole ha))
-        Just (HoleFilled v) =>
-          let h1 = { holes := setAssoc ha HoleTaken h.holes } h
-          in dropValBounded bound DropFull v h1
-    VDUniqueDeep =>
-      case lookup ha h.holes of
-        Nothing => Left (FaultMissingHole ha)
-        Just HoleEmpty => Left (FaultPrematureHoleRead ha)
-        Just HoleTaken => Left (FaultDoubleFree (AddrHole ha))
-        Just (HoleFilled v) =>
-          let h1 = { holes := setAssoc ha HoleTaken h.holes } h
-          in dropValBounded bound DropFull v h1
+        Just (HoleFilled v) => dropValBounded bound DropFull v ({ holes := setAssoc ha HoleTaken h.holes } h)
+  in case dk of
+    VDUnshare    => Left (FaultUnshareOnUnique (AddrHole ha))
+    VDFull       => taken
+    VDUniqueDeep => taken
 dropValueBounded _ _ VUnit h        = Right h
 dropValueBounded _ _ (VBool _) h    = Right h
 dropValueBounded _ _ (VBits _ _ _) h = Right h
@@ -1197,19 +1134,19 @@ dropVal dk v h = dropValBounded (heapBound h) dk v h
 
 ||| `OpReuse`: overwrites a `CellToken` in place (0 allocs!) or allocates fresh on `NullToken`.
 public export
-reuseCell : Val -> Nat -> Nat -> List Val -> Heap -> Either MachineFault (Val, Heap)
-reuseCell (VToken Nothing) sid cid fs h =
-  let (a, h1) = allocCell sid cid fs h
+reuseCell : Val -> CtorTag -> List Val -> Heap -> Either MachineFault (Val, Heap)
+reuseCell (VToken Nothing) tag fs h =
+  let (a, h1) = allocCell tag.sumId tag.ctorId fs h
   in Right (VCell a, h1)
-reuseCell (VToken (Just a)) sid cid fs h =
+reuseCell (VToken (Just a)) tag fs h =
   case lookup a h.cells of
     Nothing => Left (FaultMissingCell a)
     Just CellDead => Left (FaultUseAfterFree (AddrCell a))
     Just (CellToken _ _ _) =>
-      Right (VCell a, { cells := setAssoc a (CellLive 0 sid cid fs) h.cells } h)
+      Right (VCell a, { cells := setAssoc a (CellLive 0 tag.sumId tag.ctorId fs) h.cells } h)
     Just (CellLive extra _ _ _) => Left (FaultBadFreeCount (AddrCell a) (S extra))
     Just (CellStatic _ _ _) => Left (FaultDropStaticCell a)
-reuseCell _ _ _ _ _ = Left (FaultMismatch MismatchReuseNotToken)
+reuseCell _ _ _ _ = Left (FaultMismatch MismatchReuseNotToken)
 
 -- Only the storage is held. Its old bytes are available for skipped
 -- writes but never carry another credit for the children.
@@ -1242,7 +1179,7 @@ evalReset _ _ _ = Left (FaultMismatch MismatchResetArity)
 -- A successful expansion consumes one initializer per clear bit before
 -- the last hole across the 64 mask bits and preserves the entire suffix.
 data Expanded : Nat -> Bits64 -> List Val -> List Val -> Type where
-  Done   : Expanded Z m vs vs
+  Spent  : Expanded Z m vs vs
   Suffix : Expanded k 0 vs vs
   Given  : (0 clear : (m .&. 1 == 0) = True) -> Expanded k (shiftR m 1) vs fs ->
            Expanded (S k) m (v :: vs) (v :: fs)
@@ -1262,7 +1199,7 @@ expandConFields mask vs hp = do
   where
     expand : (k : Nat) -> (m : Bits64) -> (vs : List Val) -> Heap ->
              Either MachineFault (fs : List Val ** (Heap, Expanded k m vs fs))
-    expand Z     _ vs hp' = Right (vs ** (hp', Done))
+    expand Z     _ vs hp' = Right (vs ** (hp', Spent))
     expand (S _) 0 vs hp' = Right (vs ** (hp', Suffix))
     expand (S k) m vs hp' with (m .&. 1 == 0) proof bit
       _ | False = do
@@ -1463,7 +1400,7 @@ evalReuse tag plan tok fs h = do
     _ => Left (FaultMismatch MismatchReuseNotToken)
   case fields of
     [] => map (VAtom tag.sumId tag.ctorId,) (dropVal DropMaybeToken tok h1)
-    _ => reuseCell tok tag.sumId tag.ctorId fields h1
+    _ => reuseCell tok tag fields h1
   where
     merge : Bits64 -> List Val -> List Val -> Either MachineFault (List Val)
     merge 0 _ xs = Right xs
@@ -1473,6 +1410,7 @@ evalReuse tag plan tok fs h = do
 
 -- Exact pure ALU, Cast, Guard, and External Runtime evaluation
 
+public export
 switchValue : Val -> Maybe Integer
 switchValue (VBits w s word) = Just (interpWord w s word)
 switchValue (VBool b) = Just (if b then 1 else 0)
@@ -1644,16 +1582,19 @@ data EvalOutcome
   | OutFault MachineFault Heap
 
 ||| Abnormal activation stop (makes `Left (OutReturned ...)` unrepresentable).
+public export
 data EvalStop
   = StopExited Int Heap
   | StopCrashed CrashCause Loc Heap
   | StopFault MachineFault Heap
 
+public export
 stopToOutcome : EvalStop -> EvalOutcome
 stopToOutcome (StopExited code h) = OutExited code h
 stopToOutcome (StopCrashed c l h) = OutCrashed c l h
 stopToOutcome (StopFault f h)     = OutFault f h
 
+public export
 reportCrash : CrashPayload Val -> Loc -> Heap -> EvalStop
 reportCrash (BareCrash cause) loc h =
   StopCrashed cause loc ({ traceRev := EvCrash cause loc :: h.traceRev } h)
@@ -2061,71 +2002,17 @@ evalPureNode nd vs = case nd.instr of
     unavailable : Either MachineFault Val
     unavailable = Left (FaultMismatch (MismatchUnavailableNode nd.nodeId))
 
-evalValue : UOpNode -> List Val -> Heap -> Either MachineFault Val
-evalValue nd vs h = case nd.instr of
-  InstConst _        => evalPureNode nd vs
-  InstAlu _          => evalPureNode nd vs
-  InstCast _         => evalPureNode nd vs
-  InstWhere          => evalPureNode nd vs
-  InstTag            => case vs of
-    [v] => evalTagVal v h
-    _   => Left (FaultMismatch MismatchTagTarget)
-  InstField _ _ idx  => case vs of
-    [v] => evalFieldVal idx v h
-    _   => Left (FaultMismatch MismatchFieldTarget)
-  InstArrayIndex     => case vs of
-    arr :: idxs => evalArrayIndexVal arr idxs h
-    []          => Left (FaultMismatch MismatchArrayIndexTarget)
-  InstArrayView rk   => case vs of
-    base :: off :: rest => let (exts, strs) = splitAt rk rest in evalArrayViewVal base off exts strs
-    _                   => Left (FaultMismatch MismatchArrayViewTarget)
-  InstGuard _ _ _    => unavailable
-  InstSwitch _ _     => unavailable
-  InstCon _ _ _      => unavailable
-  InstLambda _ _     => unavailable
-  InstApply          => unavailable
-  InstMemoDelay _ _  => unavailable
-  InstMemoForce _    => unavailable
-  InstArrayBuild _ _ => unavailable
-  InstRange _ _      => unavailable
-  InstReduce _ _ _   => unavailable
-  InstSync _      => unavailable
-  InstAlloc _        => unavailable
-  InstLoad           => unavailable
-  InstStore          => unavailable
-  InstExchange _ _   => unavailable
-  InstArrayUpdate _  => unavailable
-  InstShuffle _      => unavailable
-  InstDup            => unavailable
-  InstDrop _         => unavailable
-  InstIsUnique       => unavailable
-  InstReset _        => unavailable
-  InstReuse _ _ _    => unavailable
-  InstHole _         => unavailable
-  InstFrameOp _ _    => unavailable
-  InstCall _         => unavailable
-  InstTailCall _     => unavailable
-  InstExtCall _      => unavailable
-  InstReturn         => unavailable
-  InstJump _         => unavailable
-  InstCrash _ _      => unavailable
-  where
-    unavailable : Either MachineFault Val
-    unavailable = Left (FaultMismatch (MismatchUnavailableNode nd.nodeId))
-
-evalBinding : UOpNode -> List (Ty, Val) -> Heap -> Either MachineFault (Val, Heap)
-evalBinding nd operands h = case viewBufferAccess nd.instr nd.ty operands of
-  Just access => evalAccess access h
-  Nothing => map (, h) (evalValue nd (map snd operands) h)
-
 -- Flat Arena Evaluator (`runFn` / `runFnChecked`)
 
+public export
 ValEnv : Type
 ValEnv = List (UOpId, Definition, Val)
 
+public export
 setVal : UOpNode -> Val -> ValEnv -> ValEnv
 setVal n v env = (n.nodeId, Result n, v) :: env
 
+public export
 bindParams : RegionId -> List BlockArg -> List Val -> ValEnv -> Maybe ValEnv
 bindParams _ [] [] env = Just env
 bindParams r (p :: ps) (v :: vs) env = bindParams r ps vs ((p.argId, Argument r p, v) :: env)
@@ -2133,12 +2020,15 @@ bindParams _ _ _ _ = Nothing
 
 -- Fastest axis first. An empty axis list visits the scalar coordinate
 -- once. A nonpositive extent anywhere visits no coordinate at all.
+public export
 Coordinate : Type
 Coordinate = List (Integer, Integer)
 
+public export
 firstCoordinate : List Integer -> Maybe Coordinate
 firstCoordinate es = if any (<= 0) es then Nothing else Just (map (0,) (reverse es))
 
+public export
 advance : Coordinate -> Maybe Coordinate
 advance [] = Nothing
 advance ((i, n) :: rest) =
@@ -2146,453 +2036,347 @@ advance ((i, n) :: rest) =
   else map ((0, n) ::) (advance rest)
 
 ||| Remaining linear activation fuel proven `<= budget` (proof erased at runtime).
+public export
 record FuelRem (0 budget : Nat) where
   constructor MkFuelRem
   rem     : Nat
   0 bound : LTE rem budget
 
+public export
+demandOne : FnGraph -> Nat -> UOpId -> ValEnv -> Either MachineFault ((Ty, Val), ValEnv)
+public export
+demandMany : FnGraph -> Nat -> List UOpId -> ValEnv -> Either MachineFault (List (Ty, Val), ValEnv)
+
+demandOne _ Z _ _ = Left FaultOutOfFuel
+demandOne fg (S bound) u env = case lookup u env of
+  Just (def, v) => Right ((defTy def, v), env)
+  Nothing => case lookupNode u fg.nodes of
+    Nothing => Left (FaultMissingNode u)
+    Just nd => do
+      unless (floatingRecipe nd) (Left (FaultMismatch (MismatchUnestablishedNode u)))
+      (vs, env1) <- demandMany fg bound nd.src env
+      v <- evalPureNode nd (map snd vs)
+      Right ((nd.ty, v), setVal nd v env1)
+
+demandMany _ _ [] env = Right ([], env)
+demandMany fg bound (u :: us) env = do
+  (v, env1) <- demandOne fg bound u env
+  (vs, env2) <- demandMany fg bound us env1
+  Right (v :: vs, env2)
+
+public export
 demandOperands : FnGraph -> List UOpId -> ValEnv -> Either MachineFault (List (Ty, Val), ValEnv)
-demandOperands fg = goMany (S (length fg.nodes))
+demandOperands fg = demandMany fg (S (length fg.nodes))
+
+||| What an instruction does once its operands are read: finish, or run a
+||| region and go on from its result.
+public export
+data Next : Type where
+  Done  : Either EvalStop (Val, Heap) -> Next
+  ||| Code that sees only its arguments: closure, delayed value, update body, callee.
+  Apart : FnGraph -> RegionId -> List Val -> Heap -> (Val -> Heap -> Either EvalStop (Val, Heap)) -> Next
+  ||| A body of this activation, once per coordinate: build, range, reduce.
+  Each  : {0 acc : Type} -> RegionId -> Maybe Coordinate -> (acc -> Val -> Either MachineFault acc) -> acc ->
+          (acc -> Heap -> (Val, Heap)) -> Heap -> Next
+
+public export
+orFault : Heap -> Either MachineFault a -> Either EvalStop a
+orFault _ (Right x) = Right x
+orFault h (Left f)  = Left (StopFault f h)
+
+public export
+next : List FnGraph -> (self : FnGraph) -> UOpNode -> List (Ty, Val) -> Heap -> Next
+next prog self nd operands h = case nd.instr of
+  InstConst _ => value (evalPureNode nd vs)
+  InstAlu _   => value (evalPureNode nd vs)
+  InstCast _  => value (evalPureNode nd vs)
+  InstWhere   => value (evalPureNode nd vs)
+  InstTag => case vs of
+    [v] => value (evalTagVal v h)
+    _   => wrong MismatchTagTarget
+  InstField _ _ idx => case vs of
+    [v] => value (evalFieldVal idx v h)
+    _   => wrong MismatchFieldTarget
+  InstArrayIndex => case vs of
+    arr :: idxs => value (evalArrayIndexVal arr idxs h)
+    []          => wrong MismatchArrayIndexTarget
+  InstArrayView rk => case vs of
+    base :: off :: rest => let (exts, strs) = splitAt rk rest in value (evalArrayViewVal base off exts strs)
+    _                   => wrong MismatchArrayViewTarget
+  InstLoad            => access
+  InstStore           => access
+  InstExchange _ _    => access
+  InstSync ArriveCta  => wrong MissingParticipants
+  InstSync ArriveWarp => wrong MissingParticipants
+  InstSync _          => value (Right VUnit)
+  InstGuard gk cause loc => case vs of
+    [] => wrong MismatchGuardMissingVal
+    v :: _ => Done (orFault h (checkGuardVal gk vs) >>= \passed =>
+      if passed then Right (v, h) else Left (reportCrash (guardFailure cause v) loc h))
+  InstCon sid cid kind => step $ do
+    Filled fields h1 _ <- expandConFields (holeMask kind) vs h
+    Right (construct kind (MkCtorTag sid cid) fields h1)
+  InstHole HoleRoot => step (Right (mapFst VHole (allocHole h)))
+  InstHole (HoleField idx) => case vs of
+    [VCell a] => value $ case lookup a h.cells of
+      Nothing => Left (FaultMissingCell a)
+      Just (CellLive _ _ _ fs) => case listGet idx fs of
+        Just (VHole hole) => Right (VHole hole)
+        _ => Left (FaultMismatch MismatchHoleFieldNotHole)
+      Just (CellStatic _ _ _) => Left (FaultMismatch MismatchHoleFieldNotHole)
+      Just (CellToken _ _ _)  => Left (FaultUseAfterFree (AddrCell a))
+      Just CellDead           => Left (FaultUseAfterFree (AddrCell a))
+    _ => wrong MismatchHoleFieldTarget
+  InstHole HoleFill => case vs of
+    [VHole a, val] => effect (fillHole a val h)
+    _              => wrong MismatchHoleFillOperands
+  InstHole HoleTake => case vs of
+    [VHole a] => step (takeHole a h)
+    _         => wrong MismatchHoleTakeOperands
+  InstLambda _ body => value (Right (VClosure self body vs))
+  InstApply => case vs of
+    VClosure owner body caps :: args => Apart owner body (args ++ caps) h (\v, h1 => Right (v, h1))
+    _ => wrong MismatchApplyTarget
+  InstAlloc AllocBuilder => value (Right (VBuilder ""))
+  InstAlloc AllocCaf => case vs of
+    [VAtom sid cid] => step (Right (activateCaf (MkCtorTag sid cid) h))
+    _ => wrong MismatchCafInitializer
+  InstAlloc AllocIORef => case vs of
+    [v] => step (map (newArray [v]) (dupVal v h))
+    _   => wrong MismatchIORefInitializer
+  InstAlloc AllocHeapUncounted => zeroed
+  InstAlloc AllocHeapObject    => zeroed
+  InstAlloc AllocBuffer        => zeroed
+  InstAlloc AllocArena         => zeroed
+  InstAlloc AllocLocal         => zeroed
+  InstAlloc AllocShared        => zeroed
+  InstAlloc AllocPeer          => zeroed
+  InstArrayBuild rank body => case traverse asIndex vs of
+    Left f => step (Left f)
+    Right sizes => if length sizes /= rank then wrong MismatchArrayBuildRank else
+      let layout = case nd.ty of TArray _ _ => denseShape sizes; _ => LinearStorage in
+      Each body (firstCoordinate sizes) (\built, v => Right (v :: built)) []
+        (\built, h1 => mapFst (\a => VArray a layout) (allocArray (reverse built) h1)) h
+  InstRange _ body => case vs of
+    [VBits W64 Signed n] =>
+      Each body (firstCoordinate [toSignedWord W64 n]) (\_, _ => Right ()) () (\_, h1 => (VUnit, h1)) h
+    _ => wrong MismatchRangeExtent
+  InstReduce reducer _ body => case vs of
+    [VBits W64 Signed n, seed] =>
+      Each body (firstCoordinate [toSignedWord W64 n]) (evalAcOp reducer.operation) seed MkPair h
+    _ => wrong MismatchReduceOperands
+  InstArrayUpdate body => case vs of
+    [VArray a LinearStorage, VBits W64 Signed n] =>
+      let i = toSignedWord W64 n in
+      if i < 0 then step (Left (FaultOutOfBounds a i)) else case vacateSlot h a (cast i) of
+        Left f => step (Left f)
+        Right (old, h1) => Apart self body [old] h1
+          (\new, h2 => orFault h2 (map (VUnit,) (refillSlot h2 a (cast i) new)))
+    _ => wrong MismatchArrayUpdateOperands
+  InstMemoDelay _ body => step (Right (mapFst VMemo (allocMemo (MemoUneval self body vs) h)))
+  -- Evaluation transfers the captures to the body. The cache owns the
+  -- result and every observer receives a separate credit, including the first.
+  InstMemoForce loc => case vs of
+    [VMemo a] => case liveMemo a h of
+      Left f => step (Left f)
+      Right (_, MemoEvaluating) => Done (Left (reportCrash (BareCrash CrashSuspensionForcedItself) loc h))
+      Right (_, MemoForced v)   => step (observe v h)
+      Right (extra, MemoUneval creator body caps) =>
+        Apart creator body caps ({ memos := setAssoc a (MemoLive extra MemoEvaluating) h.memos } h) $ \v, h1 =>
+          orFault h1 $ do
+            (count, _) <- liveMemo a h1
+            observe v ({ memos := setAssoc a (MemoLive count (MemoForced v)) h1.memos } h1)
+    _ => wrong MismatchMemoForceTarget
+  InstShuffle _ => case vs of
+    [v, _] => value (Right v)
+    _      => wrong MismatchShuffleOperands
+  InstDup => case vs of
+    [v] => effect (dupVal v h)
+    _   => wrong MismatchDupArity
+  InstDrop dk => case vs of
+    [v] => effect (dropVal dk v h)
+    _   => wrong MismatchDropArity
+  InstIsUnique => case vs of
+    [v] => value (map VBool (isUniqueVal v h))
+    _   => wrong MismatchIsUniqueArity
+  InstReset mode => step (evalReset mode vs h)
+  InstReuse sid cid plan => case vs of
+    tok :: fs => step (evalReuse (MkCtorTag sid cid) plan tok fs h)
+    []        => wrong MismatchReuseMissingToken
+  InstFrameOp fk n => step (evalFrameOp fk n nd.ty vs h)
+  InstExtCall target => Done (orFault h (evalExt target vs h) >>= \case
+    Left code   => Left (StopExited code ({ traceRev $= (EvExit code ::) } h))
+    Right ended => Right ended)
+  InstCall callee => case find (\f => f.fnName == callee) prog of
+    Nothing => step (Left (FaultMissingFn nd.nodeId))
+    Just fg => Apart fg fg.root vs h (\v, h1 => Right (v, h1))
+  -- Terminators are illegal inside a statement spine
+  InstReturn     => wrong (MismatchTermInStmts OpReturn)
+  InstJump _     => wrong (MismatchTermInStmts OpJump)
+  InstSwitch _ _ => wrong (MismatchTermInStmts OpSwitch)
+  InstTailCall _ => wrong (MismatchTermInStmts OpTailCall)
+  InstCrash _ _  => wrong (MismatchTermInStmts OpCrash)
   where
-    mutual
-      goOne : Nat -> UOpId -> ValEnv -> Either MachineFault ((Ty, Val), ValEnv)
-      goOne Z _ _ = Left FaultOutOfFuel
-      goOne (S bound) u env =
-        case lookup u env of
-          Just (def, v) => Right ((defTy def, v), env)
-          Nothing =>
-            case lookupNode u fg.nodes of
-              Nothing => Left (FaultMissingNode u)
-              Just nd => do
-                unless (floatingRecipe nd) (Left (FaultMismatch (MismatchUnestablishedNode u)))
-                (vs, env1) <- goMany bound nd.src env
-                v <- evalPureNode nd (map snd vs)
-                Right ((nd.ty, v), setVal nd v env1)
+    vs : List Val
+    vs = map snd operands
 
-      goMany : Nat -> List UOpId -> ValEnv -> Either MachineFault (List (Ty, Val), ValEnv)
-      goMany _ [] env = Right ([], env)
-      goMany bound (u :: us) env = do
-        (v, env1) <- goOne bound u env
-        (vs, env2) <- goMany bound us env1
-        Right (v :: vs, env2)
+    step : Either MachineFault (Val, Heap) -> Next
+    step r = Done (orFault h r)
 
-demandVals : FnGraph -> List UOpId -> ValEnv -> Either MachineFault (List Val, ValEnv)
-demandVals fg us env = map (\(vs, e) => (map snd vs, e)) (demandOperands fg us env)
+    value : Either MachineFault Val -> Next
+    value r = step (map (, h) r)
+
+    effect : Either MachineFault Heap -> Next
+    effect r = step (map (VUnit,) r)
+
+    wrong : MismatchKind -> Next
+    wrong k = step (Left (FaultMismatch k))
+
+    access : Next
+    access = case viewBufferAccess nd.instr nd.ty operands of
+      Just found => step (evalAccess found h)
+      Nothing    => wrong (MismatchUnavailableNode nd.nodeId)
+
+    newArray : List Val -> Heap -> (Val, Heap)
+    newArray xs h1 = mapFst (\a => VArray a LinearStorage) (allocArray xs h1)
+
+    observe : Val -> Heap -> Either MachineFault (Val, Heap)
+    observe v h1 = map (v,) (dupVal v h1)
+
+    zeroed : Next
+    zeroed = case vs of
+      [VBits W64 Signed word] =>
+        let n = toSignedWord W64 word in step $ do
+          when (n < 0) (Left (FaultNegativeAlloc n))
+          zero <- zeroElement nd.ty
+          Right (newArray (replicate (cast n) zero) h)
+      _ => wrong MismatchAllocCount
+
+||| Only a jump enters a region again with that region's old values in reach.
+||| Every other region starts from the environment around it, or from nothing.
+public export
+pruneEnvForRegion : FnGraph -> RegionId -> ValEnv -> ValEnv
+pruneEnvForRegion fg rid =
+  filter (\(_, def, _) => let home = defHome def in home /= rid && dominates fg.regions home rid)
 
 mutual
 
   -- Build, range and reduction thread fuel linearly across iterations so nested
   -- loops cannot multiply the step budget exponentially.
+  public export
   evalIndexed : (fuel : Nat) -> (0 _ : Accessible LT fuel) ->
                 List FnGraph -> FnGraph -> RegionId -> Maybe Coordinate ->
                 ValEnv -> Heap -> (a -> Val -> Either MachineFault a) -> a ->
                 Either EvalStop (a, Heap, FuelRem fuel)
   evalIndexed fuel _ _ _ _ Nothing _ h _ acc = Right (acc, h, MkFuelRem fuel reflexive)
   evalIndexed Z _ _ _ _ (Just _) _ h _ _ = Left (StopFault FaultOutOfFuel h)
-  evalIndexed (S k) (Access rec) prog fg body (Just point) env h step acc =
+  evalIndexed (S k) (Access rec) prog fg body (Just point) env h step acc = do
     let args = foldl (\vs, (i, _) => mkVBits W64 Signed i :: vs) [] point
-    in case evalRegion k (rec k reflexive) prog fg body args env h of
-      Left stop => Left stop
-      Right (v, h1, MkFuelRem r1 le1) =>
-        case step acc v of
-          Left f => Left (StopFault f h1)
-          Right acc1 =>
-            case evalIndexed r1 (rec r1 (LTESucc le1)) prog fg body (advance point) env h1 step acc1 of
-              Left stop => Left stop
-              Right (res, h2, MkFuelRem r2 le2) =>
-                Right (res, h2, MkFuelRem r2 (lteSuccRight (transitive le2 le1)))
-
-  -- Evaluation transfers the captures to the body. The cache owns the
-  -- result and every observer receives a separate credit, including the first.
-  evalMemo : (fuel : Nat) -> (0 _ : Accessible LT fuel) ->
-             List FnGraph -> MemoAddr -> Loc -> Heap ->
-             Either EvalStop (Val, Heap, FuelRem fuel)
-  evalMemo fuel acc prog a loc h = do
-    Right (extra, payload) <- pure (liveMemo a h) | Left f => Left (StopFault f h)
-    case payload of
-      MemoEvaluating => Left (reportCrash (BareCrash CrashSuspensionForcedItself) loc h)
-      MemoForced v => observe v h (MkFuelRem fuel reflexive)
-      MemoUneval creator body caps =>
-        let busy = { memos := setAssoc a (MemoLive extra MemoEvaluating) h.memos } h
-        in case evalRegion fuel acc prog creator body caps [] busy of
-          Left stop => Left stop
-          Right (v, hp, rem) => do
-            Right (count, _) <- pure (liveMemo a hp) | Left f => Left (StopFault f hp)
-            observe v ({ memos := setAssoc a (MemoLive count (MemoForced v)) hp.memos } hp) rem
-    where
-      observe : Val -> Heap -> FuelRem fuel -> Either EvalStop (Val, Heap, FuelRem fuel)
-      observe v hp rem = case dupVal v hp of
-        Left f => Left (StopFault f hp)
-        Right retained => Right (v, retained, rem)
-
-  evalStmtNode : (cur : Nat) -> (0 _ : Accessible LT cur) ->
-                 List FnGraph -> FnGraph -> UOpNode -> ValEnv -> Heap ->
-                 Either EvalStop (Val, ValEnv, Heap, FuelRem cur)
-  evalStmtNode cur acc prog fg nd env h =
-    let stay : Val -> ValEnv -> Heap -> Either EvalStop (Val, ValEnv, Heap, FuelRem cur)
-        stay v e1 h1 = Right (v, e1, h1, MkFuelRem cur reflexive)
-        runBinding : Either EvalStop (Val, ValEnv, Heap, FuelRem cur)
-        runBinding = case demandOperands fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right (vs, env1) => case evalBinding nd vs h of
-            Left f => Left (StopFault f h)
-            Right (v, h1) => stay v env1 h1
-        allocZeroed : Either EvalStop (Val, ValEnv, Heap, FuelRem cur)
-        allocZeroed = case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right ([VBits W64 Signed word], env1) =>
-            let sn = toSignedWord W64 word
-            in if sn < 0 then Left (StopFault (FaultNegativeAlloc sn) h)
-               else case zeroElement nd.ty of
-                 Left f => Left (StopFault f h)
-                 Right v =>
-                   let (a, h1) = allocArray (replicate (cast sn) v) h
-                   in stay (VArray a LinearStorage) env1 h1
-          Right _ => Left (StopFault (FaultMismatch MismatchAllocCount) h)
-    in case nd.instr of
-      InstSync ArriveCta => Left (StopFault (FaultMismatch MissingParticipants) h)
-      InstSync ArriveWarp => Left (StopFault (FaultMismatch MissingParticipants) h)
-      InstSync _ => stay VUnit env h
-      InstGuard gk cause loc =>
-        case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right (vs, env1) =>
-            case checkGuardVal gk vs of
-              Left f => Left (StopFault f h)
-              Right passed => case vs of
-                [] => Left (StopFault (FaultMismatch MismatchGuardMissingVal) h)
-                v :: _ => if passed then stay v env1 h else Left (reportCrash (guardFailure cause v) loc h)
-      InstCon sid cid kind =>
-        case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right (inits, env1) => do
-            Right (Filled fields h1 _) <- pure (expandConFields (holeMask kind) inits h)
-              | Left f => Left (StopFault f h)
-            let (v, h2) = construct kind (MkCtorTag sid cid) fields h1
-            stay v env1 h2
-      InstHole HoleRoot =>
-        let (ha, h1) = allocHole h in stay (VHole ha) env h1
-      InstHole (HoleField idx) =>
-        case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right ([VCell a], env1) =>
-            case lookup a h.cells of
-              Nothing => Left (StopFault (FaultMissingCell a) h)
-              Just (CellLive _ _ _ fs) =>
-                case listGet idx fs of
-                  Just (VHole ha) => stay (VHole ha) env1 h
-                  _ => Left (StopFault (FaultMismatch MismatchHoleFieldNotHole) h)
-              Just (CellStatic _ _ _) => Left (StopFault (FaultMismatch MismatchHoleFieldNotHole) h)
-              Just (CellToken _ _ _) => Left (StopFault (FaultUseAfterFree (AddrCell a)) h)
-              Just CellDead => Left (StopFault (FaultUseAfterFree (AddrCell a)) h)
-          Right _ => Left (StopFault (FaultMismatch MismatchHoleFieldTarget) h)
-      InstHole HoleFill =>
-        case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right ([VHole ha, val], env1) =>
-            case fillHole ha val h of
-              Left f => Left (StopFault f h)
-              Right h1 => stay VUnit env1 h1
-          Right _ => Left (StopFault (FaultMismatch MismatchHoleFillOperands) h)
-      InstHole HoleTake =>
-        case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right ([VHole ha], env1) =>
-            case takeHole ha h of
-              Left f => Left (StopFault f h)
-              Right (v, h1) => stay v env1 h1
-          Right _ => Left (StopFault (FaultMismatch MismatchHoleTakeOperands) h)
-      InstLambda _ lamR =>
-        case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right (caps, env1) => stay (VClosure fg lamR caps) env1 h
-      InstApply =>
-        case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right (VClosure owner lamR caps :: args, env1) =>
-            case evalRegion cur acc prog owner lamR (args ++ caps) [] h of
-              Left stop => Left stop
-              Right (v, h1, rem) => Right (v, env1, h1, rem)
-          Right _ => Left (StopFault (FaultMismatch MismatchApplyTarget) h)
-      InstAlloc AllocBuilder => stay (VBuilder "") env h
-      InstAlloc AllocCaf => do
-        Just (sid, cid) <- pure (cafIdentity (\u => lookupNode u fg.nodes) nd)
-          | Nothing => Left (StopFault (FaultMismatch MismatchCafInitializer) h)
-        let (ref, h1) = activateCaf (MkCtorTag sid cid) h
-        stay ref env h1
-      InstAlloc AllocIORef => do
-        Right (values, env1) <- pure (demandVals fg nd.src env)
-          | Left f => Left (StopFault f h)
-        let [v] = values | _ => Left (StopFault (FaultMismatch MismatchIORefInitializer) h)
-        Right retained <- pure (dupVal v h) | Left f => Left (StopFault f h)
-        let (a, h1) = allocArray [v] retained
-        stay (VArray a LinearStorage) env1 h1
-      InstAlloc AllocHeapUncounted => allocZeroed
-      InstAlloc AllocHeapObject    => allocZeroed
-      InstAlloc AllocBuffer        => allocZeroed
-      InstAlloc AllocArena         => allocZeroed
-      InstAlloc AllocLocal         => allocZeroed
-      InstAlloc AllocShared        => allocZeroed
-      InstAlloc AllocPeer          => allocZeroed
-      InstArrayBuild rank bodyR => do
-        Right (values, env1) <- pure (demandVals fg nd.src env)
-          | Left f => Left (StopFault f h)
-        Right sizes <- pure (traverse asIndex values) | Left f => Left (StopFault f h)
-        unless (length sizes == rank) (Left (StopFault (FaultMismatch MismatchArrayBuildRank) h))
-        (vs, h1, rem) <- evalIndexed cur acc prog fg bodyR (firstCoordinate sizes) env1 h
-                                     (\ac, v => Right (v :: ac)) []
-        let (a, h2) = allocArray (reverse vs) h1
-        let layout = case nd.ty of TArray _ _ => denseShape sizes; _ => LinearStorage
-        Right (VArray a layout, env1, h2, rem)
-      InstRange _ bodyR =>
-        case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right ([VBits W64 Signed word], env1) => do
-            (_, h1, rem) <- evalIndexed cur acc prog fg bodyR
-                                        (firstCoordinate [toSignedWord W64 word]) env1 h
-                                        (\_, _ => Right ()) ()
-            Right (VUnit, env1, h1, rem)
-          Right _ => Left (StopFault (FaultMismatch MismatchRangeExtent) h)
-      InstReduce step _ bodyR =>
-        case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right ([VBits W64 Signed word, seed], env1) => do
-            (v, h1, rem) <- evalIndexed cur acc prog fg bodyR
-                                        (firstCoordinate [toSignedWord W64 word]) env1 h
-                                        (evalAcOp step.operation) seed
-            Right (v, env1, h1, rem)
-          Right _ => Left (StopFault (FaultMismatch MismatchReduceOperands) h)
-      InstArrayUpdate updR =>
-        case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right ([VArray a LinearStorage, VBits W64 Signed idx], env1) =>
-            let si = toSignedWord W64 idx
-            in if si < 0 then Left (StopFault (FaultOutOfBounds a si) h)
-               else case vacateSlot h a (cast si) of
-                 Left f => Left (StopFault f h)
-                 Right (oldElem, hVacated) =>
-                   case evalRegion cur acc prog fg updR [oldElem] [] hVacated of
-                     Left stop => Left stop
-                     Right (newElem, hAfter, rem) =>
-                       case refillSlot hAfter a (cast si) newElem of
-                         Left f => Left (StopFault f hAfter)
-                         Right hRefilled => Right (VUnit, env1, hRefilled, rem)
-          Right _ => Left (StopFault (FaultMismatch MismatchArrayUpdateOperands) h)
-      InstMemoDelay _ memoR =>
-        case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right (caps, env1) =>
-            let (a, h1) = allocMemo (MemoUneval fg memoR caps) h
-            in stay (VMemo a) env1 h1
-      InstMemoForce loc =>
-        case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right ([VMemo a], env1) => do
-            (v, h1, rem) <- evalMemo cur acc prog a loc h
-            Right (v, env1, h1, rem)
-          Right _ => Left (StopFault (FaultMismatch MismatchMemoForceTarget) h)
-      InstShuffle _ =>
-        case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right ([v, _], env1) => stay v env1 h
-          Right _ => Left (StopFault (FaultMismatch MismatchShuffleOperands) h)
-      InstDup =>
-        case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right ([v], env1) =>
-            case dupVal v h of
-              Left f => Left (StopFault f h)
-              Right h1 => stay VUnit env1 h1
-          Right _ => Left (StopFault (FaultMismatch MismatchDupArity) h)
-      InstDrop dk =>
-        case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right ([v], env1) =>
-            case dropVal dk v h of
-              Left f => Left (StopFault f h)
-              Right h1 => stay VUnit env1 h1
-          Right _ => Left (StopFault (FaultMismatch MismatchDropArity) h)
-      InstIsUnique =>
-        case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right ([v], env1) =>
-            case isUniqueVal v h of
-              Left f => Left (StopFault f h)
-              Right b => stay (VBool b) env1 h
-          Right _ => Left (StopFault (FaultMismatch MismatchIsUniqueArity) h)
-      InstReset mode =>
-        case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right (vs, env1) =>
-            case evalReset mode vs h of
-              Left f => Left (StopFault f h)
-              Right (tok, h1) => stay tok env1 h1
-      InstReuse sid cid plan =>
-        case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right (tok :: fs, env1) =>
-            case evalReuse (MkCtorTag sid cid) plan tok fs h of
-              Left f => Left (StopFault f h)
-              Right (v, h1) => stay v env1 h1
-          Right ([], _) => Left (StopFault (FaultMismatch MismatchReuseMissingToken) h)
-      InstFrameOp fk n =>
-        case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right (vs, env1) =>
-            case evalFrameOp fk n nd.ty vs h of
-              Left f => Left (StopFault f h)
-              Right (v, h1) => stay v env1 h1
-      InstExtCall target =>
-        case demandVals fg nd.src env of
-          Left f => Left (StopFault f h)
-          Right (vs, env1) =>
-            case evalExt target vs h of
-              Left f => Left (StopFault f h)
-              Right (Left code) =>
-                let hE = { traceRev := EvExit code :: h.traceRev } h
-                in Left (StopExited code hE)
-              Right (Right (v, h1)) => stay v env1 h1
-      InstCall calleeNm =>
-        case (find (\f => f.fnName == calleeNm) prog, demandVals fg nd.src env) of
-          (Nothing, _) => Left (StopFault (FaultMissingFn nd.nodeId) h)
-          (_, Left f) => Left (StopFault f h)
-          (Just callee, Right (vs, env1)) =>
-            case evalRegion cur acc prog callee callee.root vs [] h of
-              Left stop => Left stop
-              Right (v, h1, rem) => Right (v, env1, h1, rem)
-      -- Value/projection/buffer bindings scheduled on the statement spine
-      InstConst _      => runBinding
-      InstAlu _        => runBinding
-      InstCast _       => runBinding
-      InstWhere        => runBinding
-      InstField _ _ _  => runBinding
-      InstTag          => runBinding
-      InstArrayIndex   => runBinding
-      InstArrayView _  => runBinding
-      InstLoad         => runBinding
-      InstStore        => runBinding
-      InstExchange _ _ => runBinding
-      -- Terminators are illegal inside a statement spine
-      InstReturn       => Left (StopFault (FaultMismatch (MismatchTermInStmts OpReturn)) h)
-      InstJump _       => Left (StopFault (FaultMismatch (MismatchTermInStmts OpJump)) h)
-      InstSwitch _ _   => Left (StopFault (FaultMismatch (MismatchTermInStmts OpSwitch)) h)
-      InstTailCall _   => Left (StopFault (FaultMismatch (MismatchTermInStmts OpTailCall)) h)
-      InstCrash _ _    => Left (StopFault (FaultMismatch (MismatchTermInStmts OpCrash)) h)
+    (v, h1, MkFuelRem r1 le1) <- evalRegion k (rec k reflexive) prog fg body args env h
+    acc1 <- orFault h1 (step acc v)
+    (res, h2, MkFuelRem r2 le2) <- evalIndexed r1 (rec r1 (LTESucc le1)) prog fg body (advance point) env h1 step acc1
+    Right (res, h2, MkFuelRem r2 (lteSuccRight (transitive le2 le1)))
 
   -- Structurally recursive on the statement spine: straight-line statements spend
   -- zero activation fuel, and sub-activations thread remaining fuel linearly.
+  public export
   evalStmts : {0 cap : _} -> (0 _ : Accessible LT (S cap)) ->
               (cur : Nat) -> (0 _ : LTE cur cap) ->
               List FnGraph -> FnGraph -> List UOpId -> ValEnv -> Heap ->
               Either EvalStop (ValEnv, Heap, FuelRem cur)
   evalStmts _ cur _ _ _ [] env h = Right (env, h, MkFuelRem cur reflexive)
-  evalStmts acc@(Access rec) cur ok prog fg (uid :: rest) env h =
-    case lookupNode uid fg.nodes of
-      Nothing => Left (StopFault (FaultMissingNode uid) h)
-      Just nd =>
-        case evalStmtNode cur (rec cur (LTESucc ok)) prog fg nd env h of
-          Left stop => Left stop
-          Right (v, env1, h1, MkFuelRem r1 le1) =>
-            case evalStmts acc r1 (transitive le1 ok) prog fg rest (setVal nd v env1) h1 of
-              Left stop => Left stop
-              Right (env2, h2, MkFuelRem r2 le2) =>
-                Right (env2, h2, MkFuelRem r2 (transitive le2 le1))
+  evalStmts acc@(Access rec) cur ok prog fg (uid :: rest) env h = do
+    let Just nd = lookupNode uid fg.nodes | Nothing => Left (StopFault (FaultMissingNode uid) h)
+    (operands, env1) <- orFault h (demandOperands fg nd.src env)
+    (v, h1, MkFuelRem r1 le1) <- follow cur (rec cur (LTESucc ok)) prog fg env1 (next prog fg nd operands h)
+    (env2, h2, MkFuelRem r2 le2) <- evalStmts acc r1 (transitive le1 ok) prog fg rest (setVal nd v env1) h1
+    Right (env2, h2, MkFuelRem r2 (transitive le2 le1))
 
-  -- Only the enclosing activations survive. Simultaneous jump operands
-  -- have already been read from the old environment.
-  pruneEnvForRegion : FnGraph -> RegionId -> ValEnv -> ValEnv
-  pruneEnvForRegion fg rid =
-    filter (\(_, def, _) => let home = defHome def in home /= rid && dominates fg.regions home rid)
+  public export
+  follow : (cur : Nat) -> (0 _ : Accessible LT cur) -> List FnGraph -> FnGraph -> ValEnv -> Next ->
+           Either EvalStop (Val, Heap, FuelRem cur)
+  follow cur _ _ _ _ (Done r) = map (\(v, h) => (v, h, MkFuelRem cur reflexive)) r
+  follow cur acc prog _ _ (Apart owner body args h finish) = do
+    (v, h1, rem) <- evalRegion cur acc prog owner body args [] h
+    (w, h2) <- finish v h1
+    Right (w, h2, rem)
+  follow cur acc prog fg env (Each body at step seed finish h) = do
+    (result, h1, rem) <- evalIndexed cur acc prog fg body at env h step seed
+    let (v, h2) = finish result h1
+    Right (v, h2, rem)
 
+  public export
   evalRegion : (fuel : Nat) -> (0 _ : Accessible LT fuel) ->
                List FnGraph -> FnGraph -> RegionId -> List Val -> ValEnv -> Heap ->
                Either EvalStop (Val, Heap, FuelRem fuel)
   evalRegion Z _ _ _ _ _ _ h = Left (StopFault FaultOutOfFuel h)
-  evalRegion (S k) acc@(Access rec) prog fg rid argVals outerEnv h =
-    case lookupRegion rid fg.regions of
-      Nothing => Left (StopFault (FaultMissingRegion rid) h)
-      Just rn => case bindParams rid rn.args argVals (pruneEnvForRegion fg rid outerEnv) of
-        Nothing => Left (StopFault (FaultMismatch (MismatchRegionArgCount rid)) h)
-        Just env0 => case evalStmts acc k reflexive prog fg rn.stmts env0 h of
-          Left early => Left early
-          Right (env1, h1, MkFuelRem r1 le1) =>
-            case evalTerm r1 (rec r1 (LTESucc le1)) prog fg rn.term env1 h1 of
-              Left stop => Left stop
-              Right (v, h2, MkFuelRem r2 le2) =>
-                Right (v, h2, MkFuelRem r2 (lteSuccRight (transitive le2 le1)))
+  evalRegion (S k) acc@(Access rec) prog fg rid args env h = do
+    let Just rn = lookupRegion rid fg.regions | Nothing => Left (StopFault (FaultMissingRegion rid) h)
+    let Just env0 = bindParams rid rn.args args env
+      | Nothing => Left (StopFault (FaultMismatch (MismatchRegionArgCount rid)) h)
+    (env1, h1, MkFuelRem r1 le1) <- evalStmts acc k reflexive prog fg rn.stmts env0 h
+    (v, h2, MkFuelRem r2 le2) <- evalTerm r1 (rec r1 (LTESucc le1)) prog fg rn.term env1 h1
+    Right (v, h2, MkFuelRem r2 (lteSuccRight (transitive le2 le1)))
 
+  public export
   evalTerm : (fuel : Nat) -> (0 _ : Accessible LT fuel) ->
              List FnGraph -> FnGraph -> UOpId -> ValEnv -> Heap ->
              Either EvalStop (Val, Heap, FuelRem fuel)
-  evalTerm fuel acc prog fg tid env h =
-    let nonTerm : UOpNode -> Either EvalStop (Val, Heap, FuelRem fuel)
-        nonTerm tn = Left (StopFault (FaultMismatch (MismatchNonTermOp tn.op)) h)
-    in case lookupNode tid fg.nodes of
-      Nothing => Left (StopFault (FaultMissingNode tid) h)
-      Just tn =>
-        case tn.instr of
-          InstReturn =>
-            case demandVals fg tn.src env of
-              Left f => Left (StopFault f h)
-              Right ([v], _) => Right (v, h, MkFuelRem fuel reflexive)
-              Right ([], _)  => Right (VUnit, h, MkFuelRem fuel reflexive)
-              Right _ => Left (StopFault (FaultMismatch MismatchReturnArity) h)
-          InstJump targetR =>
-            case demandVals fg tn.src env of
-              Left f => Left (StopFault f h)
-              Right (vs, env1) => evalRegion fuel acc prog fg targetR vs env1 h
-          InstSwitch arms defR =>
-            case demandVals fg tn.src env of
-              Left f => Left (StopFault f h)
-              Right ([value], env1) =>
-                case switchValue value of
-                  Just k => evalRegion fuel acc prog fg (dispatch k arms defR) [] env1 h
-                  Nothing => Left (StopFault (FaultMismatch MismatchSwitchScrutinee) h)
-              Right _ => Left (StopFault (FaultMismatch MismatchSwitchScrutinee) h)
-          InstTailCall calleeNm =>
-            case (find (\f => f.fnName == calleeNm) prog, demandVals fg tn.src env) of
-              (Nothing, _) => Left (StopFault (FaultMissingFn tn.nodeId) h)
-              (_, Left f) => Left (StopFault f h)
-              (Just callee, Right (vs, _)) =>
-                evalRegion fuel acc prog callee callee.root vs [] h
-          InstCrash cause loc => case demandVals fg tn.src env of
-            Left f => Left (StopFault f h)
-            Right (vs, _) => case crashPayload cause vs of
-              Nothing => Left (StopFault (FaultMismatch MismatchCrashOperand) h)
-              Just payload => Left (reportCrash payload loc h)
-          InstConst _        => nonTerm tn
-          InstAlu _          => nonTerm tn
-          InstCast _         => nonTerm tn
-          InstWhere          => nonTerm tn
-          InstGuard _ _ _    => nonTerm tn
-          InstCon _ _ _      => nonTerm tn
-          InstField _ _ _    => nonTerm tn
-          InstTag            => nonTerm tn
-          InstLambda _ _     => nonTerm tn
-          InstApply          => nonTerm tn
-          InstMemoDelay _ _  => nonTerm tn
-          InstMemoForce _    => nonTerm tn
-          InstArrayBuild _ _ => nonTerm tn
-          InstArrayIndex     => nonTerm tn
-          InstArrayView _    => nonTerm tn
-          InstRange _ _      => nonTerm tn
-          InstReduce _ _ _   => nonTerm tn
-          InstSync _      => nonTerm tn
-          InstAlloc _        => nonTerm tn
-          InstLoad           => nonTerm tn
-          InstStore          => nonTerm tn
-          InstExchange _ _   => nonTerm tn
-          InstArrayUpdate _  => nonTerm tn
-          InstShuffle _      => nonTerm tn
-          InstDup            => nonTerm tn
-          InstDrop _         => nonTerm tn
-          InstIsUnique       => nonTerm tn
-          InstReset _        => nonTerm tn
-          InstReuse _ _ _    => nonTerm tn
-          InstHole _         => nonTerm tn
-          InstFrameOp _ _    => nonTerm tn
-          InstCall _         => nonTerm tn
-          InstExtCall _      => nonTerm tn
+  evalTerm fuel acc prog fg tid env h = do
+    let Just tn = lookupNode tid fg.nodes | Nothing => Left (StopFault (FaultMissingNode tid) h)
+    (operands, env1) <- orFault h (demandOperands fg tn.src env)
+    let vs : List Val
+        vs = map snd operands
+        nonTerm : Either EvalStop (Val, Heap, FuelRem fuel)
+        nonTerm = Left (StopFault (FaultMismatch (MismatchNonTermOp tn.op)) h)
+    case tn.instr of
+      InstReturn => case vs of
+        [v] => Right (v, h, MkFuelRem fuel reflexive)
+        []  => Right (VUnit, h, MkFuelRem fuel reflexive)
+        _   => Left (StopFault (FaultMismatch MismatchReturnArity) h)
+      InstJump target => evalRegion fuel acc prog fg target vs (pruneEnvForRegion fg target env1) h
+      InstSwitch arms other => case map switchValue vs of
+        [Just k] => evalRegion fuel acc prog fg (dispatch k arms other) [] env1 h
+        _ => Left (StopFault (FaultMismatch MismatchSwitchScrutinee) h)
+      InstTailCall callee => case find (\f => f.fnName == callee) prog of
+        Nothing => Left (StopFault (FaultMissingFn tn.nodeId) h)
+        Just to => evalRegion fuel acc prog to to.root vs [] h
+      InstCrash cause loc => case crashPayload cause vs of
+        Nothing => Left (StopFault (FaultMismatch MismatchCrashOperand) h)
+        Just payload => Left (reportCrash payload loc h)
+      InstConst _        => nonTerm
+      InstAlu _          => nonTerm
+      InstCast _         => nonTerm
+      InstWhere          => nonTerm
+      InstGuard _ _ _    => nonTerm
+      InstCon _ _ _      => nonTerm
+      InstField _ _ _    => nonTerm
+      InstTag            => nonTerm
+      InstLambda _ _     => nonTerm
+      InstApply          => nonTerm
+      InstMemoDelay _ _  => nonTerm
+      InstMemoForce _    => nonTerm
+      InstArrayBuild _ _ => nonTerm
+      InstArrayIndex     => nonTerm
+      InstArrayView _    => nonTerm
+      InstRange _ _      => nonTerm
+      InstReduce _ _ _   => nonTerm
+      InstSync _         => nonTerm
+      InstAlloc _        => nonTerm
+      InstLoad           => nonTerm
+      InstStore          => nonTerm
+      InstExchange _ _   => nonTerm
+      InstArrayUpdate _  => nonTerm
+      InstShuffle _      => nonTerm
+      InstDup            => nonTerm
+      InstDrop _         => nonTerm
+      InstIsUnique       => nonTerm
+      InstReset _        => nonTerm
+      InstReuse _ _ _    => nonTerm
+      InstHole _         => nonTerm
+      InstFrameOp _ _    => nonTerm
+      InstCall _         => nonTerm
+      InstExtCall _      => nonTerm
 
 ||| Execute a flat arena function on the checked reference oracle.
 public export
@@ -2601,23 +2385,31 @@ runFn fuel prog fg args h =
   either stopToOutcome (\(v, h1, _) => OutReturned v h1)
     (evalRegion fuel (sizeAccessible fuel) prog fg fg.root args [] h)
 
+public export
 openHole : HoleState -> Bool
 openHole HoleEmpty      = True
 openHole (HoleFilled _) = True
 openHole HoleTaken      = False
 
-||| Execute a function, drop its returned value, and fault with `FaultMemoryLeak`
+||| A normal return releases the result, then what each CAF holds.
+public export
+settle : Val -> Heap -> Either MachineFault Heap
+settle v h = dropVal DropFull v h >>= \h1 => foldlM root ({ cafs := [] } h1) (map snd h1.cafs)
+  where
+    root : Heap -> ArrAddr -> Either MachineFault Heap
+    root h a = dropVal DropFull (VArray a LinearStorage) h
+
+||| Execute a function, `settle` it, and fault with `FaultMemoryLeak`
 ||| if any heap allocations, unconsumed TRMC holes, or unpopped frames remain.
 public export
 runFnChecked : Nat -> List FnGraph -> FnGraph -> List Val -> Heap -> EvalOutcome
 runFnChecked fuel prog fg args h =
   case runFn fuel prog fg args h of
     OutReturned v h1 =>
-      case dropVal DropFull v h1 of
+      case settle v h1 of
         Left f => OutFault f h1
         Right h2 =>
-          let leaked = h2.liveAllocCount + length (filter (openHole . snd) h2.holes) + length h2.frames
-          in if leaked > 0
-               then OutFault (FaultMemoryLeak leaked) h2
-               else OutReturned v h2
+          case h2.liveAllocCount + (owed (openHole . snd) h2.holes + length h2.frames) of
+            Z => OutReturned v h2
+            leaked@(S _) => OutFault (FaultMemoryLeak leaked) h2
     other => other
