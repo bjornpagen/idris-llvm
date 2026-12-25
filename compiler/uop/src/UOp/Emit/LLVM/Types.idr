@@ -299,10 +299,11 @@ Eq LlvmMemEff where
   EffArgMemRead == EffArgMemRead = True
   _             == _             = False
 
-public export
-showCC : CallConv -> String
-showCC CCC    = ""
-showCC CCTail = "tailcc "
+-- WebAssembly has no tailcc, and on x86-64 it returns only three integers.
+export
+showCC : HwTarget -> CallConv -> String
+showCC _  CCC    = ""
+showCC hw CCTail = if isX86Target (hwTargetId hw) || hwBackend hw == BackendWasm64 then "swifttailcc " else "tailcc "
 
 public export
 showMemEff : LlvmMemEff -> String
@@ -320,13 +321,13 @@ record ExternDecl where
   dsoLocal : Bool
   cc       : CallConv
 
-formatExternDecl : Bool -> Maybe Nat -> ExternDecl -> String
-formatExternDecl hidden mGrp d =
+formatExternDecl : HwTarget -> Bool -> Maybe Nat -> ExternDecl -> String
+formatExternDecl hw hidden mGrp d =
   let vis = (if d.dsoLocal then "dso_local " else "") ++ (if hidden then "hidden " else "")
       ra  = if d.retAttrs == "" then "" else d.retAttrs ++ " "
       ps  = fastJoinBy ", " (map (\(t, a) => if a == "" then showLlvmTy t else showLlvmTy t ++ " " ++ a) d.params)
       ga  = maybe "" (\g => " #" ++ show g) mGrp
-  in "declare " ++ vis ++ showCC d.cc ++ ra ++ showLlvmTy d.retTy ++ " " ++ llvmGlobalRef d.name ++ "(" ++ ps ++ ")" ++ ga
+  in "declare " ++ vis ++ showCC hw d.cc ++ ra ++ showLlvmTy d.retTy ++ " " ++ llvmGlobalRef d.name ++ "(" ++ ps ++ ")" ++ ga
 
 ||| Unified per-function call signature computed once at module entry.
 public export
@@ -1129,7 +1130,7 @@ declareExternWith hidden mod decl = do
     Just _  => pure decl.name
     Nothing => do
       mGrp <- internAttrGroup mod decl.fnAttrs
-      ignore (pushSTVec mod.externDecls (formatExternDecl hidden mGrp decl))
+      ignore (pushSTVec mod.externDecls (formatExternDecl mod.opts.target.hw hidden mGrp decl))
       modifySTRef mod.externSeenRef (smInsert decl.name ())
       pure decl.name
 

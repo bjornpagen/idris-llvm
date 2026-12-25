@@ -405,13 +405,6 @@ emitInsertValue ctx agg val i = do
   emitLine ctx (r ++ " = insertvalue " ++ showLlvmTy agg.ty ++ " " ++ agg.repr ++ ", " ++ showLlvmTy val.ty ++ " " ++ val.repr ++ ", " ++ show i)
   pure (mkReg agg.ty r)
 
--- WebAssembly supports swifttailcc for musttail across different argument
--- lists. The native tailcc convention is unavailable on this target.
-export
-targetCC : LlvmEmitOptions -> CallConv -> String
-targetCC opts CCTail = if hwBackend opts.target.hw == BackendWasm64 then "swifttailcc " else showCC CCTail
-targetCC _ cc = showCC cc
-
 -- The Rust runtime returns predicates as i1 and takes an unsigned byte
 -- at exit. Its C ABI extends both on Darwin and Wasm, only the byte on
 -- x86-64 Linux. These attributes belong on declarations and calls alike.
@@ -433,7 +426,7 @@ emitCallText ctx transfer cc rt ret ref args =
   let verb = case transfer of
                ReplaceFrame => "musttail call "
                RetainFrame => "call "
-      rhs = verb ++ targetCC ctx.mod.opts cc ++ ret ++ " " ++ ref
+      rhs = verb ++ showCC ctx.mod.opts.target.hw cc ++ ret ++ " " ++ ref
             ++ "(" ++ fastJoinBy ", " args ++ ")"
   in case rt of
     LVoid => do emitLine ctx rhs; pure unitVal
@@ -495,7 +488,7 @@ emitHelperFn mod name retTy retAttrs params cc tier noInline body = do
   (dbgHdr, dbgLoc) <- attachFnDebug mod name name Nothing
   let (pStrs, argVals) = mkP 0 params
       hdr = define ("internal " ++ (if mod.opts.emitNvptxIr then "" else "dso_local ")
-            ++ targetCC mod.opts cc ++ (if retAttrs == "" then "" else retAttrs ++ " ")
+            ++ showCC mod.opts.target.hw cc ++ (if retAttrs == "" then "" else retAttrs ++ " ")
             ++ showLlvmTy retTy ++ " " ++ llvmGlobalRef name
             ++ "(" ++ fastJoinBy ", " pStrs ++ ")") dbgHdr
   withHelperFnBuf mod hdr dbgLoc (\subCtx => body subCtx argVals)

@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# x86-64 has the fewest registers for a result. LLVM refuses a guaranteed
+# tail call whose result does not fit them, on any host.
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+for cpu in zen3 zen4 zen5; do
+  bounded "$idris_llvm" --prefix "$checkout_prefix" --target="$cpu" --emit=asm -o "$work/$cpu.s" "$here/Main.idr" 2>&1 || say "$cpu: not compiled"
+done

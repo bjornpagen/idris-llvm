@@ -143,7 +143,7 @@ emitModuleFn mod hasMainEntry idx = do
                ShardSingle => (if hasMainEntry then "internal " else "") ++ (if mod.opts.emitNvptxIr then "" else "dso_local ")
                _           => if mod.opts.emitNvptxIr then "hidden " else "dso_local hidden "
       ra   = case valueAttrs mod.layouts fg.retTy of "" => ""; a => a ++ " "
-      hdr  = "\n" ++ define (qual ++ targetCC mod.opts sig.cc ++ ra ++ showLlvmTy sig.retTy
+      hdr  = "\n" ++ define (qual ++ showCC mod.opts.target.hw sig.cc ++ ra ++ showLlvmTy sig.retTy
              ++ " " ++ sig.globalRef ++ "(" ++ formatParamList mod.layouts fg.params ++ ")")
              (dbgHdr ++ profMd)
   withEmittedFnBuf mod hdr dbgLoc (\fb => emitFunctionBody (MkEmitCtx mod fb) fg sig.cc)

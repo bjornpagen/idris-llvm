@@ -337,7 +337,7 @@ respond cc call (Fallible l r) =
 invoke : ModCtx s -> (String -> String -> String) -> Exported -> String
 invoke ctx define op =
   let (reads, operands) = unzip (zipWith argument [0 .. length op.arguments] op.arguments)
-      cc = targetCC ctx.opts op.entry.cc
+      cc = showCC ctx.opts.target.hw op.entry.cc
   in fastUnlines $
     [define ("internal i32 @__idris_invoke_" ++ show op.index ++ "()") ""] ++ concat reads ++
     [ "%state = call i32 @idris_wasm_ready()"

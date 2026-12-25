@@ -610,7 +610,8 @@ public export
 Show StackReport where
   show r = "maxFrame=" ++ show r.maxFrameBytes ++ "B maxStack=" ++ show r.maxStackBytes ++ "B"
 
--- tailcc moves the argument area on a replacement. The anchor is just
+-- Both tail conventions move the argument area on a replacement, and take
+-- the same arguments in registers on x86-64. The anchor is just
 -- above the incoming arguments, including padding. The saved PC on x86
 -- is charged by the ordinary caller and stays constant on a replacement.
 returnSlot : TargetProfile -> Nat

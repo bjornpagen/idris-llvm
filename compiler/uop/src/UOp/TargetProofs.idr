@@ -785,6 +785,14 @@ hwVectorBits hw = case hwCaps hw of
   CapsMetal g => g.vectorBits
   CapsPtx g   => g.vectorBits
 
+||| How many leaves an unboxed result may have. A guaranteed tail call has no
+||| frame of its own to return through, so every leaf needs a register. The
+||| scarcest are the integer registers of x86-64: four under swifttailcc, and
+||| only three under tailcc. arm64 has eight. A builder has four leaves.
+export
+hwResultLeaves : HwTarget -> Nat
+hwResultLeaves hw = if hwBackend hw == BackendWasm64 then 1 else 4
+
 export
 hwWarpWidth : HwTarget -> Maybe Nat
 hwWarpWidth hw = case hwCaps hw of

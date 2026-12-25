@@ -25,9 +25,23 @@ render : Nat -> String
 render Z = "."
 render (S k) = "(" ++ render k ++ ")"
 
+-- Four integers, the widest unboxed result, returned by tail calls that no
+-- loop replaces.
+mutual
+  ping, pung : Nat -> Int32 -> Int32 -> ((Int32, Int32), (Int32, Int32))
+  ping Z a b = ((a, b), (b, a))
+  ping (S k) a b = if a > b then pong k (a - b) b a else pung k (b + 1) a
+  pung Z a b = ((b, b), (a, a))
+  pung (S k) a b = if a == b then ping k a (b + 7) else pong k b a 5
+
+  pong : Nat -> Int32 -> Int32 -> Int32 -> ((Int32, Int32), (Int32, Int32))
+  pong Z a b c = ((a, b), (c, a))
+  pong (S k) a b c = if c > b then pung k (a * 3 + c) b else ping k (a - c) b
+
 main : IO ()
 main = do
   line <- getLine
   let n = integerToNat (cast line)
   printLn (grow n)
   putStrLn (render n)
+  printLn (ping n 5 3)
