@@ -11,6 +11,7 @@ import Core.Value
 
 import Data.Maybe
 import Data.SnocList
+import Data.SortedMap
 
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
@@ -328,10 +329,7 @@ searchIfHole fc defaults trying ispair track def top env arg
               | Nothing => throw (CantSolveGoal fc (gamma !(get Ctxt)) Env.empty top Nothing)
          let Hole _ _ = definition gdef
               | _ => pure (Found ()) -- already solved
-         top' <- if ispair
-                    then do let ty = gdef.type
-                            normaliseScope defs Env.empty ty
-                    else pure top
+         top' <- if ispair then normaliseScope defs Env.empty gdef.type else pure top
 
          andThen (searchType fc rig defaults trying track def False top' env
                              !(normaliseScope defs env (argType arg))) $ \argdef =>
@@ -645,19 +643,12 @@ searchLocalVars : {vars : _} ->
                   (target : NF vars) -> Core (Searched (Term vars))
 searchLocalVars fc rig defaults trying track def top env target
     = do defs <- get Ctxt
-         usable <- traverse (evaluated defs) (getUsableEnv fc rig zero env)
+         -- Each usable local with its type evaluated, once
+         usable <- traverse (traversePair (nf defs env)) (getUsableEnv fc rig zero env)
          candidates <- filterM (candidate . snd) usable
-         let elabs = map (\t => searchLocalWith fc rig defaults trying track def
-                                              top env t target)
-                         candidates
-         exactlyOne fc env top target elabs
+         exactlyOne fc env top target
+             (map (\t => searchLocalWith fc rig defaults trying track def top env t target) candidates)
   where
-    -- A usable local with its type evaluated, once.
-    evaluated : Defs -> (Term vars, Term vars) -> Core (Term vars, NF vars)
-    evaluated defs (prf, ty)
-        = do nty <- nf defs env ty
-             pure (prf, nty)
-
     -- Whether a local of the type can be found for the target: for the
     -- goal of a family, where its type may meet the family (`mayMeet`);
     -- for any other target, every local.
@@ -666,15 +657,21 @@ searchLocalVars fc rig defaults trying track def top env target
                          NTCon _ goal _ _ => mayMeet goal env nty
                          _ => pure True
 
+-- The arguments of a goal its hints have asked about, evaluated, each at its
+-- place in the goal, innermost first. Every hint is tried from the state the
+-- first was, so what one read the next may.
+data GoalRead : Type where
+
 -- Whether a goal can unify with the type a hint gives. Two type constructors,
 -- or two constants, unify only where they are one, whatever the unknowns
 -- become. The last argument is read first, as `unifyArgs` does, and a goal's
 -- argument is evaluated only where the hint gives one of the two there.
-mayUnify : {auto c : Ref Ctxt Defs} -> Defs -> NF vars -> Term vs -> Core Bool
-mayUnify defs goal ty
+mayUnify : {auto c : Ref Ctxt Defs} -> {auto asked : Ref GoalRead (SortedMap (List Nat) (NF vars))} ->
+           (at : List Nat) -> NF vars -> Term vs -> Core Bool
+mayUnify at goal ty
     = case (goal, getFnArgs ty) of
            (NTCon _ n _ args, (Ref _ (TyCon _) m, tys)) =>
-             if n == m then each (map snd args) tys else pure False
+             if n == m then each 0 (map snd args) tys else pure False
            (NTCon {}, (PrimVal {}, _)) => pure False
            (NPrimVal {}, (Ref _ (TyCon _) _, _)) => pure False
            (NPrimVal _ c, (PrimVal _ d, _)) => pure (c == d)
@@ -685,16 +682,20 @@ mayUnify defs goal ty
     fixed (PrimVal {}) = True
     fixed _ = False
 
-    each : List (Closure vars) -> List (Term vs) -> Core Bool
-    each (x :: xs) (t :: ts)
-        = do True <- each xs ts | False => pure False
+    each : Nat -> List (Closure vars) -> List (Term vs) -> Core Bool
+    each i (x :: xs) (t :: ts)
+        = do True <- each (S i) xs ts | False => pure False
              let True = fixed (getFn t) | False => pure True
-             mayUnify defs !(evalClosure defs x) t
-    each _ _ = pure True
+             Nothing <- lookup (i :: at) <$> get GoalRead | Just v => mayUnify (i :: at) v t
+             v <- evalClosure !(get Ctxt) x
+             update GoalRead (insert (i :: at) v)
+             mayUnify (i :: at) v t
+    each _ _ _ = pure True
 
 searchName : {vars : _} ->
              {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
+             {auto asked : Ref GoalRead (SortedMap (List Nat) (NF vars))} ->
              FC -> RigCount ->
              (defaults : Bool) -> List (Term vars) ->
              (track : Track) ->
@@ -704,10 +705,9 @@ searchName : {vars : _} ->
              Core (Searched (Term vars))
 searchName fc rigc defaults trying track def top env target (n, ndef)
     = do defs <- get Ctxt
-         let ty = ndef.type
-         True <- givenBy ty
+         True <- givenBy ndef.type
              | False => throw (CantSolveGoal fc (gamma defs) Env.empty top Nothing)
-         nty <- nfClosed defs env ty
+         nty <- nfClosed defs env ndef.type
          logNF "auto" 10 ("Searching Name " ++ show n) env nty
          (args, appTy) <- mkArgs fc rigc env nty
          ures <- unify inTerm fc env target appTy
@@ -727,7 +727,7 @@ searchName fc rigc defaults trying track def top env target (n, ndef)
   where
     givenBy : forall vs. Term vs -> Core Bool
     givenBy (Bind _ _ (Pi {}) sc) = givenBy sc
-    givenBy ty = mayUnify !(get Ctxt) target ty
+    givenBy ty = mayUnify [] target ty
 
 searchNames : {vars : _} ->
               {auto c : Ref Ctxt Defs} ->
@@ -738,12 +738,10 @@ searchNames : {vars : _} ->
               (defining : Name) -> (topTy : ClosedTerm) ->
               Env Term vars -> Bool -> List Name ->
               (target : NF vars) -> Core (Searched (Term vars))
-searchNames fc rigc defaults trying track defining topty env ambig [] target
-    = throw (CantSolveGoal fc (gamma !(get Ctxt)) Env.empty topty Nothing)
-searchNames fc rigc defaults trying track defining topty env ambig (n :: ns) target
+searchNames fc rigc defaults trying track defining topty env ambig names target
     = do defs <- get Ctxt
-         visnsm <- traverse (visible (gamma defs) (currentNS defs :: nestedNS defs)) (n :: ns)
-         let visns = mapMaybe id visnsm
+         visns <- mapMaybe id <$> traverse (visible (gamma defs) (currentNS defs :: nestedNS defs)) names
+         asked <- newRef GoalRead empty
          let elabs = map (searchName fc rigc defaults trying track defining topty env target) visns
          if ambig
             then anyOne fc env topty elabs
@@ -863,9 +861,7 @@ searchType {vars} fc rigc defaults trying track def checkdets top env target
                                   andThen (visit tyn (map snd args)) $ \track' =>
                                     do groups <- getSearchData fc defaults tyn
                                        -- Check determining arguments are okay for 'args'
-                                       when checkdets $
-                                           checkConcreteDets fc defaults env top
-                                                             (NTCon tfc tyn a args)
+                                       when checkdets $ checkConcreteDets fc defaults env top nty
                                        if defaults && checkdets
                                           then tryGroups track' Nothing nty groups
                                           else tryUnifyUnambig
