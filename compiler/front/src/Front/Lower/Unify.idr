@@ -6,6 +6,7 @@ module Front.Lower.Unify
 import Algebra
 import Core.FC
 import Core.Name
+import Core.Name.Naturals
 import Core.Name.Scoped
 import Core.Primitives.Names
 import Core.TT
@@ -371,27 +372,39 @@ headConflict a b = case (headKind a, headKind b) of
   (Just x, Just y) => x /= y && (x == 0 || y == 0 || ((x == 2 || y == 2) && x /= 4 && y /= 4))
   _ => False
 
-||| Whether two terms may be equal. False is a proof that a constructor, a literal
-||| or a form differs. A part that is open or not evaluated gives True.
+-- An evaluated natural is its maker applied to a number.
+bare : Term vs -> Term vs
+bare t = case stripWrap t of
+  App _ (Ref _ Func f) n@(PrimVal _ (BI i)) => case naturalOperationNamed f of Just OfInteger => if i >= 0 then n else t; _ => t
+  u => u
+
+||| Whether two terms may be equal. False is a proof that the sides differ, on
+||| which a cast tests its value; everything stuck, open, delayed or erased is True.
 public export covering
 termCompat : {0 vs, ws : Scope} -> Term vs -> Term ws -> Bool
-termCompat rawP rawV = case (stripWrap rawP, stripWrap rawV) of
+termCompat rawP rawV = case (bare rawP, bare rawV) of
   (Erased _ _, _) => True
   (_, Erased _ _) => True
-  (TDelayed _ r1 a, TDelayed _ r2 b) => if r1 == r2 then termCompat a b else compatible r1 r2
+  (TDelayed _ _ a, TDelayed _ _ b) => termCompat a b
+  (Bind _ _ (Pi _ _ _ a) b, Bind _ _ (Pi _ _ _ c) d) => termCompat a c && termCompat b d
   (pat, val) => case (unwindApp pat, unwindApp val) of
     ((Ref _ (TyCon _) pn, pArgs), (Ref _ (TyCon _) vn, vArgs)) =>
-      pn == vn && length pArgs == length vArgs && all (\(p, v) => termCompat p v) (zip pArgs vArgs)
-    ((Ref _ (DataCon ptag _) pn, pArgs), (Ref _ (DataCon vtag _) vn, vArgs)) =>
-      ptag == vtag && pn == vn && length pArgs == length vArgs && all (\(p, v) => termCompat p v) (zip pArgs vArgs)
+      pn == vn && all (\(p, v) => termCompat p v) (zip pArgs vArgs)
+    ((Ref _ (DataCon _ _) pn, pArgs), (Ref _ (DataCon _ _) vn, vArgs)) =>
+      pn == vn && all (\(p, v) => termCompat p v) (zip pArgs vArgs)
     ((Ref _ (DataCon _ _) pn, pArgs), (PrimVal _ (BI n), [])) =>
       case natConVsInt pn pArgs n of
-        Just (Left True)       => True
+        Just (Left same)       => same
         Just (Right (subP, m)) => termCompat {ws = []} subP (PrimVal EmptyFC (BI m))
-        _                      => False
+        Nothing                => True
     ((PrimVal _ (BI _), []), (Ref _ (DataCon _ _) _, _)) => termCompat val pat
+    -- Not a number is itself, though it does not compare equal.
+    ((PrimVal _ (Db _), []), (PrimVal _ (Db _), [])) => True
     ((PrimVal _ c1, []), (PrimVal _ c2, [])) => c1 == c2
-    ((ph, _), (vh, _)) => not (headConflict ph vh)
+    -- A primitive type is a constant or a name.
+    ((PrimVal _ (PrT c), []), (Ref _ (TyCon _) n, _)) => isConstantType n == Just c
+    ((Ref _ (TyCon _) n, _), (PrimVal _ (PrT c), [])) => isConstantType n == Just c
+    _ => True
 
 ||| Match a constructor's return-type arguments at relevant positions against concrete
 ||| `tyArgs`, returning `Nothing` when the return pattern conflicts (impossible ctor).

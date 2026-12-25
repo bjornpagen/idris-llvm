@@ -230,28 +230,6 @@ equalityHead tn = do
   pure (elem full [NS builtinNS (knownUN KEqual), NS builtinNS (knownUN KHomoEq),
                    NS builtinNS (knownUN KHeteroEq)])
 
-||| An untrusted equality cast must check the result at this call site.
-export
-checkUntrustedPremise : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                        Name -> GlobalDef -> List (Term vars) -> LocalEnv vars -> Core (Maybe RewriteKind)
-checkUntrustedPremise fullN gdef callArgs lenv = case rewriteKind fullN of
-  Just rw => checkArgs rw gdef.type callArgs
-  Nothing => pure Nothing
-  where
-    -- The declared domain can retain either elaboration of (=), or its
-    -- unfolded Equal head. The preceding erased indices are ordinary values.
-    equalityDomain : {0 vs : Scope} -> Term vs -> Core Bool
-    equalityDomain dom = case fst (unwindApp dom) of
-      Ref _ _ tn => equalityHead tn
-      _ => pure False
-
-    checkArgs : {0 vs : Scope} -> RewriteKind -> Term vs -> List (Term vars) -> Core (Maybe RewriteKind)
-    checkArgs rw (Bind _ _ (Pi _ rig _ dom) cod) (a :: as) = do
-      if isErased rig && !(equalityDomain dom)
-        then if !(isProofTermTrusted (substStaticEnv lenv a)) then pure Nothing else pure (Just rw)
-        else checkArgs rw cod as
-    checkArgs rw _ _ = pure (Just rw)
-
 -- Recognize witnesses whose only constructor identifies two indices,
 -- including user-defined equalities. A normal erased parameter transports
 -- nothing, even when supplied by a partial definition.

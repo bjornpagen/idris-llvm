@@ -392,15 +392,14 @@ branchGuard loc cause okB onOk b0 = do
   (badA, b2) <- switchArm b1 (\bb => Right (CrashAt cause loc, bb))
   finishRootE (BranchOn okB [(1, okA)] badA, b2)
 
-ensureFinNarrowBigFn : FC -> CrashCause -> Integer -> Ty -> LowerM FnInfo
+ensureFinNarrowBigFn : FC -> CrashCause -> Maybe Integer -> Ty -> LowerM FnInfo
 ensureFinNarrowBigFn fc cause bound dstTy = let loc = fcToLoc fc in
   ensureSynthFn ("__idr_fin_narrow_big[" ++ show dstTy ++ "," ++ show bound ++ "," ++ show cause ++ "@" ++ show loc ++ "]") "fin_narrow_big"
     [(TBig, Borrow)] dstTy $ \_, _, [xP], b0 =>
-      if bound <= 0 then finishRootE (CrashAt cause loc, b0)
-      else narrowBelow loc xP bound dstTy b0 >>= \(okB, value, b1) => branchGuard loc cause okB value b1
-
-ensureFinBoundFn : FC -> Integer -> LowerM FnInfo
-ensureFinBoundFn fc bound = ensureFinNarrowBigFn fc CrashPremiseFalse bound TUnit
+      case bound of
+        Nothing => uncurry (\zero => natCmpZero loc AluSLe zero xP) (emitConst (CBig 0) b0) >>= \(okB, b1) => branchGuard loc cause okB (Right . emitConst CUnit) b1
+        Just bnd => if bnd <= 0 then finishRootE (CrashAt cause loc, b0)
+          else narrowBelow loc xP bnd dstTy b0 >>= \(okB, value, b1) => branchGuard loc cause okB value b1
 
 public export
 ensureFinCrashFn : FC -> Ty -> LowerM FnInfo
@@ -419,9 +418,7 @@ emitFinCoerce {cause} fc mDstBound uid actTy expTy b0 =
       call1 : Core (Either FrontErr FnInfo) -> List UOpId -> Core (Either FrontErr (Maybe (UOpId, FnBuilder)))
       call1 mkFn as = bindL mkFn $ \info => pure (map Just (emitCall loc info as b0))
   in case (actTy, expTy) of
-    (TBig, TBig) => case mDstBound of
-      Just bnd => bindL (ensureFinBoundFn fc bnd) $ \info => pure (map (\(_, b1) => Just (uid, b1)) (emitCall loc info [uid] b0))
-      Nothing => ok (Just (uid, b0))
+    (TBig, TBig) => bindL (ensureFinNarrowBigFn fc cause mDstBound TUnit) $ \info => pure (map (\(_, b1) => Just (uid, b1)) (emitCall loc info [uid] b0))
     (TUnit, _) => if mDstBound == Just 0 && isJust (finBoundOfTy expTy)
       then call1 (ensureFinCrashFn fc expTy) []
       else ok $ case expTy of
@@ -430,7 +427,7 @@ emitFinCoerce {cause} fc mDstBound uid actTy expTy b0 =
         TInt w Unsigned => Just (emitConst (CBits w Unsigned 0) b0)
         TBig            => Just (emitConst (CBig 0) b0)
         _               => Nothing
-    (TBig, _) => maybe (ok Nothing) (\tyBnd => call1 (ensureFinNarrowBigFn fc cause (maybe tyBnd (min tyBnd) mDstBound) expTy) [uid]) (finBoundOfTy expTy)
+    (TBig, _) => maybe (ok Nothing) (\tyBnd => call1 (ensureFinNarrowBigFn fc cause (Just (maybe tyBnd (min tyBnd) mDstBound)) expTy) [uid]) (finBoundOfTy expTy)
     (_, TBig) => maybe (ok Nothing) (\_ => pure (emitFinUnwrap loc uid actTy b0 >>= \(raw, _, b1) => map Just (emitCast loc CastNumWiden TBig raw b1))) (finBoundOfTy actTy)
     _ => case (finBoundOfTy actTy, finBoundOfTy expTy) of
       (Just srcBnd, Just tyBnd) => let bnd = maybe tyBnd (min tyBnd) mDstBound in
@@ -491,32 +488,3 @@ ensureFinStrengthenFn fc maySid _ dstTy Nothing = let loc = fcToLoc fc in
       (fits, value, b2) <- narrowBelow loc xP bnd dstTy b1
       (both, b3) <- emitWhere loc under fits under b2
       branchMaybe loc sums maySid both value b3
-
-||| When an untrusted `rewrite`/`replace` targets a fixed-bound `Fin N` (or a
-||| single-constructor container holding `Fin N` field(s)), emit a runtime
-||| `< N` check crashing with `premise_false` at `fc` if violated.
-public export
-emitUntrustedFinCheck : FC -> UOpId -> ClosedTerm -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
-emitUntrustedFinCheck fc valUid retT TBig b0 = do
-  Just bnd <- extractFinBound retT | Nothing => ok (valUid, b0)
-  bindL (ensureFinBoundFn fc bnd) $ \info => pure (map (\(_, b1) => (valUid, b1)) (emitCall (fcToLoc fc) info [valUid] b0))
-emitUntrustedFinCheck fc valUid retT (TSum sid) b0 = case fst (unwindApp !(normaliseHead retT)) of
-  Ref _ (TyCon _) _ => bindL (lookupSumInfo sid) $ \case
-    Just sinfo => case sinfo.ctors of
-      [c0] => map (\b => (valUid, b)) <$> (sumCtorFieldTerms fc retT c0.ctorName >>= checkFields c0 0 b0)
-      _ => ok (valUid, b0)
-    Nothing => ok (valUid, b0)
-  _ => ok (valUid, b0)
-  where
-    checkFields : CtorInfo -> Nat -> FnBuilder -> List ClosedTerm -> Core (Either FrontErr FnBuilder)
-    checkFields _ _ b [] = ok b
-    checkFields ci i b (dom :: doms) = case !(extractFinBound dom) of
-      Just bnd =>
-        bindL (pure (emitField (fcToLoc fc) ci i valUid b)) $ \(fUid, b1) =>
-        bindL (pure (operandTy (fcToLoc fc) b1 fUid)) $ \fTy =>
-        if fTy == TBig
-          then bindL (ensureFinBoundFn fc bnd) $ \info =>
-               bindL (pure (emitCall (fcToLoc fc) info [fUid] b1)) $ \(_, b2) => checkFields ci (S i) b2 doms
-          else checkFields ci (S i) b1 doms
-      Nothing => checkFields ci (S i) b doms
-emitUntrustedFinCheck _ valUid _ _ b0 = ok (valUid, b0)

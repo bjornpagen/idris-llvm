@@ -206,7 +206,7 @@ lowerExternalHook cb fc (HookStrNat sh) fullN args lenv expTy b0 =
 lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
   let coerceBig : CrashCause -> Maybe Integer -> UOpId -> FnBuilder -> Core (Either FrontErr (UOpId, FnBuilder))
       coerceBig cause mBnd u b1 =
-        if expTy == TBig then ok (u, b1)
+        if expTy == TBig && isNothing mBnd then ok (u, b1)
         else bindL (emitFinCoerce {cause} fc mBnd u TBig expTy b1) $ \case
           Just res => ok res
           Nothing  => ok (u, b1)

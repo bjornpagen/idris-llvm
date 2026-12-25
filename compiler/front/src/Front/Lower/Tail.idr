@@ -829,7 +829,7 @@ mutual
                           lowerExecMode DestSubTail cb fc kEnv (App fc (Local fc Nothing 2 (Later (Later First))) (Local fc Nothing 0 First)) h.retTy b3
           Nothing => case gdef.definition of
             PMDef _ pmArgs body =>
-              if isJust !(checkUntrustedPremise fullN gdef args lenv) then ok Nothing
+              if isJust (rewriteKind fullN) then ok Nothing
               else tryUnfoldInlineIO cb fc lenv fullN gdef pmArgs body args b0 (ok Nothing)
                      (\ib => map (\okP => if okP then Just Nothing else Nothing) (inlineIsPureAction 8 ib))
                      (\finalEnv, rhsTm, b1 => do

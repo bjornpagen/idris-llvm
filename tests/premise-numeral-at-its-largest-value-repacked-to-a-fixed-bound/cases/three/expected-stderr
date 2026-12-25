@@ -1,1 +1,1 @@
-prog: fatal: Main.idr:20:12: a premise no total definition proved does not hold
+prog: fatal: Main.idr:23:12: a premise no total definition proved does not hold
