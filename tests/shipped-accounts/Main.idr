@@ -1,32 +1,50 @@
 module Main
 
--- graft takes apart each cell of its list and builds it again around a
--- tree, a self call's result in its tail: the tree is allocated before the
--- cell is taken apart, and the cell taken apart is spent at once on the new
--- one, whose tail is a hole the next step writes, so graft holds nothing
--- at any allocation: its frame bound is zero, and it opens no account.
--- Grown, which the run prints from Grow.idr, holds Tree and grown, which
--- holds the cell it took apart while it makes a tree of some two thousand
--- cells: a function whose bound is a list cell's bytes, past the size at
--- which it calls the runtime instead of inlining it.
+-- Prints Grown, the module of the large case: the family Tree, and grown,
+-- which takes apart each cell of its list, recurses on the rest and,
+-- before it builds the cell again, makes a complete tree of Node cells
+-- `depth` levels deep over the element it took out, every leaf that
+-- element. A Node cell is not a list cell's size, so grown holds the cell
+-- it took apart, as a reuse token, while the tree is made: its frame bound
+-- is a list cell's bytes, not zero. The root's number is the length of
+-- what the call gave, so the call's result is read before the cell that
+-- holds it is built, and no self call writes into a cell built before it,
+-- which would spend the token before the tree is allocated. The tree is
+-- written out in grown's one clause, each node with a number of its own,
+-- so no two nodes are one value and none is static data: some two
+-- thousand cells made. The object check counts actual allocator references
+-- because release increments are emitted inline even for large functions.
 
 import Prelude
-import Grown
 
-graft : List Tree -> List Tree
-graft [] = []
-graft (t :: ts) = Node t 0 Leaf :: graft ts
+%default total
 
-plant : Int -> List Tree -> List Tree
-plant 0 acc = acc
-plant n acc = plant (n - 1) (Node Leaf n Leaf :: acc)
+depth : Nat
+depth = 11
 
-weigh : List Tree -> Int -> Int
-weigh [] acc = acc
-weigh (Node (Node _ v _) _ _ :: ts) acc = weigh ts (acc + v)
-weigh (_ :: ts) acc = weigh ts acc
+-- The tree of `d` levels under the node numbered `k`: a node's children
+-- are numbered 2k and 2k + 1, so every node's number is its own.
+tree : Nat -> Int -> String
+tree Z _ = "t"
+tree (S d) k = "(Node " ++ tree d (2 * k) ++ " " ++ show k ++ " " ++ tree d (2 * k + 1) ++ ")"
+
+-- The tree of `d` levels whose root, node 1, is numbered by the length of
+-- `r`, the rest of the list the call gave.
+root : Nat -> String
+root Z = "t"
+root (S d) = "(Node " ++ tree d 2 ++ " (cast (length r)) " ++ tree d 3 ++ ")"
 
 main : IO ()
-main = do
-  printLn (weigh (graft (plant 100 [])) 0)
-  printLn (weigh (grown (plant 100 [])) 0)
+main =
+  traverse_ putStrLn
+    [ "module Grown"
+    , ""
+    , "import Prelude"
+    , ""
+    , "public export"
+    , "data Tree = Leaf | Node Tree Int Tree"
+    , ""
+    , "export"
+    , "grown : List Tree -> List Tree"
+    , "grown [] = []"
+    , "grown (t :: ts) = let r = grown ts in " ++ root depth ++ " :: r" ]

@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+set -eu
+cc=$1; shift
+src=$(dirname "$0")
+llvm=$IDRIS_LLVM_ROOT/.toolchain/llvm/bin
+references() {
+  "$llvm/llvm-nm" --no-llvm-bc --undefined-only --just-symbol-name "$1"
+}
+"$llvm/clang" -O2 -c "$src/calls.c" -o calls.o
+references calls.o > entries
+for suffix in enter held leave; do grep -Eq "^_?idris_rt_peak_$suffix$" entries; done
+./prog > Grown.idr
+cp "$src/Consumer.idr" Main.idr
+"$cc" "$@" --tool-processes=1 --save-request=tree.uir Main.idr -o tree
+./tree
+# Replay precisely the program we ran, without source package selection.
+if [ "${1-}" = --prefix ]; then shift 2; fi
+"$cc" "$@" --emit=obj tree.uir -o tree.o
+references tree.o > refs
+# Checked increments are calls. Release increments now expand in the
+# emitter. Witness the large body in both via the actual allocation sites.
+if [ "${1-}" = --checked ]; then grep -q 'idris_rt_inc_' refs; fi
+"$llvm/llvm-objdump" -r tree.o > relocations
+awk '/idris_rt_cell([^a-zA-Z0-9_]|$)/ {n++} END {exit n < 2047}' relocations
+awk 'NR==FNR {entry[$1]=1; next} $1 in entry {print; bad=1} END {exit bad}' entries refs
