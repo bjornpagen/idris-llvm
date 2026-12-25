@@ -59,29 +59,6 @@ export
 transferSlots : LayoutTable -> KnownTag -> List FieldSlot
 transferSlots layouts kt = filter (requiresCredit layouts . (.ty)) (ctorFields kt.ctor)
 
-public export
-record DropSpecStats where
-  constructor MkDropSpecStats
-  dropsSpecialized, dupsEliminatedOnUnique, deadFieldDropsInlined, tokenDropsEmitted, unsharesEmitted : Nat
-
-public export
-Eq DropSpecStats where
-  a == b = [a.dropsSpecialized, a.dupsEliminatedOnUnique, a.deadFieldDropsInlined, a.tokenDropsEmitted, a.unsharesEmitted]
-        == [b.dropsSpecialized, b.dupsEliminatedOnUnique, b.deadFieldDropsInlined, b.tokenDropsEmitted, b.unsharesEmitted]
-
-public export
-Show DropSpecStats where
-  show s = "DropSpec{drops=" ++ show s.dropsSpecialized ++ ", dupsSaved=" ++ show s.dupsEliminatedOnUnique
-        ++ ", deadDrops=" ++ show s.deadFieldDropsInlined ++ ", tokDrops=" ++ show s.tokenDropsEmitted
-        ++ ", unshares=" ++ show s.unsharesEmitted ++ "}"
-
-public export zeroDropSpecStats : DropSpecStats; zeroDropSpecStats = MkDropSpecStats 0 0 0 0 0
-public export addDropSpecStats : DropSpecStats -> DropSpecStats -> DropSpecStats
-addDropSpecStats a b = MkDropSpecStats
-  (a.dropsSpecialized + b.dropsSpecialized) (a.dupsEliminatedOnUnique + b.dupsEliminatedOnUnique)
-  (a.deadFieldDropsInlined + b.deadFieldDropsInlined) (a.tokenDropsEmitted + b.tokenDropsEmitted)
-  (a.unsharesEmitted + b.unsharesEmitted)
-
 -- 2. Flat `Linear.ST` Arena Edit State & Known-Tag Inference
 
 -- Only this module holds write access to the forward and reverse maps.
@@ -382,7 +359,7 @@ anchoredFieldsOfCellST st xId kt preKeep = do
 -- named projection. The reset carries these in physical layout order.
 public export
 emitHotUnpackPrefixST : LayoutTable -> UOpId -> KnownTag -> List FieldTransfer ->
-                        STNatMap s UOpId -> RegionId -> EditST s -> ST s (UOpId, List UOpId, Nat, Nat)
+                        STNatMap s UOpId -> RegionId -> EditST s -> ST s (UOpId, List UOpId)
 emitHotUnpackPrefixST layouts xId kt absorbed existing hotR st = do
   loads <- newSTVec 8
   drops <- newSTVec 8
@@ -402,7 +379,7 @@ emitHotUnpackPrefixST layouts xId kt absorbed existing hotR st = do
   tok <- freshStmtNodeST st TReuseTok hotR (xId :: grants) (InstReset (TakeFields kt.sumId kt.ctorId))
   ls <- toListSTVec loads
   ds <- toListSTVec drops
-  pure (tok, ls ++ (tok :: ds), length ds, length absorbed)
+  pure (tok, ls ++ (tok :: ds))
 
 public export
 emitColdUnsharePrefixST : UOpId -> List FieldTransfer -> RegionId -> EditST s -> ST s (List UOpId)
@@ -557,7 +534,7 @@ findDropSpecInRegionST layouts st rCap rn = go [] rn.stmts
                 pure (Just (MkDropSpecPlan sid xId kt pre tail absGrps))) (go (sid :: preRev) rest)) mkt
         _ => go (sid :: preRev) rest) mnd
 
-applyDropSpecPlanST : LayoutTable -> RegionNode -> DropSpecPlan -> EditST s -> ST s DropSpecStats
+applyDropSpecPlanST : LayoutTable -> RegionNode -> DropSpecPlan -> EditST s -> ST s ()
 applyDropSpecPlanST layouts rn plan st = do
   let curR = rn.rgnId
   nCap <- readSTRef st.nextNode; absBits <- newSTBitSet nCap; forEachST (map dupId plan.absorbed) (setBitST absBits)
@@ -565,7 +542,7 @@ applyDropSpecPlanST layouts rn plan st = do
   existingF <- anchoredFieldsOfCellST st plan.cellId plan.knownTag preKeep
   joinR <- freshRgnIdST st; uniqR <- freshRgnIdST st; sharedR <- freshRgnIdST st
   uniqNd <- freshStmtNodeST st TBool curR [plan.cellId] InstIsUnique
-  (tokId, hotPfx, deadCnt, savedCnt) <- emitHotUnpackPrefixST layouts plan.cellId plan.knownTag plan.absorbed existingF uniqR st
+  (tokId, hotPfx) <- emitHotUnpackPrefixST layouts plan.cellId plan.knownTag plan.absorbed existingF uniqR st
   tokDrop <- freshStmtNodeST st TUnit uniqR [tokId] (InstDrop DropToken)
   jmpU <- freshTermNodeST st uniqR [] (InstJump joinR)
   putRgnST st (MkRegionNode uniqR (Just curR) RgnSwitchArm [] [] (hotPfx ++ [tokDrop]) jmpU)
@@ -576,7 +553,6 @@ applyDropSpecPlanST layouts rn plan st = do
   moveTailToJoinST plan.tail joinR Nothing st
   putRgnST st (branchAt rn plan.tail preKeep joinR uniqNd swId)
   delNodesST st (plan.dropNodeId :: (map dupId plan.absorbed))
-  pure (MkDropSpecStats 1 savedCnt deadCnt 1 1)
 
 -- One observation per node. An open destination makes the initial
 -- ownership check fail, so only complete rows can authorize edits.
@@ -647,10 +623,10 @@ export
 0 noTransfers : (f : FnGraph) -> measureBody f = Counts a b 0 0 -> filter Destination.takesFields f.nodes = []
 noTransfers f same = snd (snd (snd (observed f _ same)) Refl Refl)
 
-specializeST : LayoutTable -> EditST s -> Nat -> ST s DropSpecStats
+specializeST : LayoutTable -> EditST s -> Nat -> ST s Bool
 specializeST layouts st drops =
-  ifST (drops == 0) (pure zeroDropSpecStats) (do
-    accRef <- newSTRef zeroDropSpecStats
+  ifST (drops == 0) (pure False) (do
+    changed <- newSTRef False
     cursor <- newSTRef Z
     whileFuelST (S drops) (do
       rCap <- readSTRef st.nextRgn
@@ -659,11 +635,11 @@ specializeST layouts st drops =
       case mFound of
         Nothing => pure False
         Just (rn, pl) => do
-          ds <- applyDropSpecPlanST layouts rn pl st
+          applyDropSpecPlanST layouts rn pl st
           writeSTRef cursor rn.rgnId
-          modifySTRef accRef (\a => addDropSpecStats a ds)
+          writeSTRef changed True
           pure True)
-    readSTRef accRef)
+    readSTRef changed)
 
 -- The two edits own one arena. A nonempty expansion creates new cells
 -- and removes old ones. Count the live drops at that boundary without
@@ -671,31 +647,13 @@ specializeST layouts st drops =
 export
 withDrops : LayoutTable -> (fg : FnGraph) -> (counts : Census) ->
             (0 current : measureBody fg = counts) ->
-            ({0 s : Type} -> Nat -> EditST s -> ST s (Maybe a)) ->
+            ({0 s : Type} -> Nat -> EditST s -> ST s Bool) ->
             Maybe (List UOpNode, List RegionNode)
 withDrops layouts fg (Counts resets drops _ _) _ expand =
   if (drops == 0 && resets == 0) || isNil fg.regions then Nothing
   else runST (\s => do
     st <- initEditST {s} fg
-    edits <- expand resets st
-    n <- case edits of
-      Nothing => pure drops
-      Just _ => foldNatMap (\i, _, nd => case nd.instr of InstDrop DropFull => S i; _ => i) 0 st.nodeMap
-    stats <- specializeST layouts st n
-    ifST (isNothing edits && stats.dropsSpecialized == 0)
-      (pure Nothing) (map Just (materializeBodyST st)))
-
-public export specializeDropsFnWithStats : LayoutTable -> FnGraph -> (FnGraph, DropSpecStats)
-specializeDropsFnWithStats layouts fg =
-  let drops = foldl (\n, nd => case nd.instr of InstDrop DropFull => S n; _ => n) 0 fg.nodes in
-  if drops == 0 || isNil fg.regions then (fg, zeroDropSpecStats)
-  else runST (\s => do
-    st <- initEditST {s} fg
-    stats <- specializeST layouts st drops
-    g <- ifST (stats.dropsSpecialized == 0) (pure fg) (materializeFnST fg st)
-    pure (g, stats))
-
-public export specializeDropsWithStats : LayoutTable -> UIRModule -> (UIRModule, DropSpecStats)
-specializeDropsWithStats layouts mod =
-  let (fns', st) = foldl (\(fs, acc), fg => let (fg', ds) = specializeDropsFnWithStats layouts fg in (the (List FnGraph) (fg' :: fs), addDropSpecStats acc ds)) ([], zeroDropSpecStats) mod.fns
-  in ({ fns := reverse fns' } mod, st)
+    expanded <- expand resets st
+    n <- if not expanded then pure drops else foldNatMap (\i, _, nd => case nd.instr of InstDrop DropFull => S i; _ => i) 0 st.nodeMap
+    specialized <- specializeST layouts st n
+    ifST (expanded || specialized) (map Just (materializeBodyST st)) (pure Nothing))

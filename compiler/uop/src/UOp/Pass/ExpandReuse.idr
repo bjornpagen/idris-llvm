@@ -32,28 +32,7 @@ import public UOp.Pass.DropSpec
 %hide Prelude.(>>)
 %default total
 
--- 1. Statistics & Linear.ST Cloning Helpers
-
-public export
-record ExpandReuseStats where
-  constructor MkExpandReuseStats
-  resetsExpanded, sameRegionExpanded, crossRegionExpanded, branchesEliminated, dupsRemovedOnHot, storesSkippedOnHot, coldConsEmitted : Nat
-
-public export
-Eq ExpandReuseStats where
-  a == b = [a.resetsExpanded, a.sameRegionExpanded, a.crossRegionExpanded, a.branchesEliminated, a.dupsRemovedOnHot, a.storesSkippedOnHot, a.coldConsEmitted]
-        == [b.resetsExpanded, b.sameRegionExpanded, b.crossRegionExpanded, b.branchesEliminated, b.dupsRemovedOnHot, b.storesSkippedOnHot, b.coldConsEmitted]
-
-public export
-Show ExpandReuseStats where
-  show s = "ExpandReuse{exp=" ++ show s.resetsExpanded ++ ", same=" ++ show s.sameRegionExpanded ++ ", cross=" ++ show s.crossRegionExpanded
-        ++ ", brSaved=" ++ show s.branchesEliminated ++ ", hotDupsSaved=" ++ show s.dupsRemovedOnHot ++ ", storesSkipped=" ++ show s.storesSkippedOnHot ++ ", coldCons=" ++ show s.coldConsEmitted ++ "}"
-
-public export zeroExpandReuseStats : ExpandReuseStats; zeroExpandReuseStats = MkExpandReuseStats 0 0 0 0 0 0 0
-public export addExpandReuseStats : ExpandReuseStats -> ExpandReuseStats -> ExpandReuseStats
-addExpandReuseStats a b = MkExpandReuseStats (a.resetsExpanded + b.resetsExpanded) (a.sameRegionExpanded + b.sameRegionExpanded)
-  (a.crossRegionExpanded + b.crossRegionExpanded) (a.branchesEliminated + b.branchesEliminated)
-  (a.dupsRemovedOnHot + b.dupsRemovedOnHot) (a.storesSkippedOnHot + b.storesSkippedOnHot) (a.coldConsEmitted + b.coldConsEmitted)
+-- 1. Linear.ST Cloning Helpers
 
 public export popcount64 : Bits64 -> Nat
 popcount64 = cast . countBits64
@@ -196,13 +175,13 @@ findExpandInRegionST layouts st nCap rCap rn = go [] rn.stmts
         _ => go (sid :: preRev) rest) mnd
 
 setupHotColdST : LayoutTable -> RegionId -> UOpId -> KnownTag -> List UOpId -> List FieldTransfer ->
-                 RegionId -> RegionId -> EditST s -> ST s (List UOpId, UOpId, UOpId, List UOpId, Nat, List UOpId)
+                 RegionId -> RegionId -> EditST s -> ST s (List UOpId, UOpId, UOpId, List UOpId, List UOpId)
 setupHotColdST layouts curR xId kt pre absGrps hotR coldR st = do
   nCap <- nodeBoundST st; absBits <- newSTBitSet nCap; forEachST (map dupId absGrps) (setBitST absBits)
   preAnc <- filterNotBitST absBits pre
   existingF <- anchoredFieldsOfCellST st xId kt preAnc; uniqNd <- freshStmtNodeST st TBool curR [xId] InstIsUnique
-  (tokHot, hotPfx, _, savedHot) <- emitHotUnpackPrefixST layouts xId kt absGrps existingF hotR st
-  coldPfx <- emitColdUnsharePrefixST xId absGrps coldR st; pure (preAnc, uniqNd, tokHot, hotPfx, savedHot, coldPfx)
+  (tokHot, hotPfx) <- emitHotUnpackPrefixST layouts xId kt absGrps existingF hotR st
+  coldPfx <- emitColdUnsharePrefixST xId absGrps coldR st; pure (preAnc, uniqNd, tokHot, hotPfx, coldPfx)
 
 -- Specializing the token proves it present. Only the matching
 -- constructor may inherit the old tag and the skipped writes.
@@ -211,14 +190,14 @@ heldReuse kt sid cid bits =
   if sid == kt.sumId && cid == kt.ctorId then SameCtor bits else RetagCell
 
 applySameRegionST : LayoutTable -> RegionNode -> UOpId -> UOpId -> UOpId -> KnownTag -> List UOpId -> List UOpId ->
-                    TailPlan -> List FieldTransfer -> List UOpNode -> Nat -> Nat -> Bits64 -> List UOpId -> EditST s -> ST s ExpandReuseStats
+                    TailPlan -> List FieldTransfer -> List UOpNode -> Nat -> Nat -> Bits64 -> List UOpId -> EditST s -> ST s ()
 applySameRegionST layouts rn resetId reuseId xId kt pre midIds tail absGrps midPures rSid rCid uMask rFields st = do
   let curR = rn.rgnId
   midNodes <- lookupNodesST st midIds
   let plan = heldReuse kt rSid rCid uMask
   mDirectTerm <- directReturnTailST st tail reuseId
   hotR <- freshRgnIdST st; coldR <- freshRgnIdST st
-  (preAnc, uniqNd, tokHot, hotPfx, savedHot, coldPfx) <- setupHotColdST layouts curR xId kt pre absGrps hotR coldR st
+  (preAnc, uniqNd, tokHot, hotPfx, coldPfx) <- setupHotColdST layouts curR xId kt pre absGrps hotR coldR st
   nMapH <- cloneFlatSliceST hotR (midPures ++ midNodes) [(resetId, tokHot)] st; hFields <- remapIdsST nMapH rFields; hMids <- remapIdsST nMapH midIds
   resHot <- freshStmtNodeST st (TSum rSid) hotR (tokHot :: hFields) (InstReuse rSid rCid plan)
   nMapC <- cloneFlatSliceST coldR (midPures ++ midNodes) [] st; cFields <- remapIdsST nMapC rFields; cMids <- remapIdsST nMapC midIds
@@ -243,10 +222,9 @@ applySameRegionST layouts rn resetId reuseId xId kt pre midIds tail absGrps midP
       moveTailToJoinST tail joinR (Just (reuseId, resParam)) st
       putRgnST st (branchAt rn tail preAnc joinR uniqNd swId)
       delNodesST st (resetId :: reuseId :: (map dupId absGrps) ++ midIds ++ map (.nodeId) midPures)
-  pure (MkExpandReuseStats 1 1 0 1 savedHot (popcount64 (reuseMask plan)) 1)
 
 cloneSubtreeArmST : Bool -> UOpId -> KnownTag -> RegionId -> RegionId -> List UOpNode -> List UOpId -> UOpNode ->
-                    List RegionNode -> List UOpNode -> UOpId -> List UOpId -> EditST s -> ST s (Nat, Nat)
+                    List RegionNode -> List UOpNode -> UOpId -> List UOpId -> EditST s -> ST s ()
 cloneSubtreeArmST isHot resetId kt curR armR midPures midIds termNd descRgns descNodes tokHot pfxStmts st = do
   rCap <- regionBoundST st; nCap <- nodeBoundST st; midNodes <- lookupNodesST st midIds
   rMap <- fromListNatMap rCap [(curR, armR)]; forEachST descRgns (\r => do nr <- freshRgnIdST st; insertNatMap rMap r.rgnId nr)
@@ -254,7 +232,6 @@ cloneSubtreeArmST isHot resetId kt curR armR midPures midIds termNd descRgns des
       keptNodes = filter (not . skipCold) (midPures ++ midNodes ++ [termNd] ++ descNodes)
   nMap <- fromListNatMap nCap (if isHot then [(resetId, tokHot)] else []); allocNodeIdsST keptNodes nMap st
   forEachST descRgns (\r => forEachST r.args (\a => do u <- freshNodeIdST st; insertNatMap nMap a.argId u))
-  skRef <- newSTRef (the Nat 0); cnRef <- newSTRef (the Nat 0)
   forEachST keptNodes (\nd => do
     nid <- lookupNatMapOr nMap nd.nodeId nd.nodeId; hm <- lookupNatMapOr rMap nd.home nd.home
     let copyNode = do ss <- remapSrcM (\u => lookupNatMapOr nMap u u) nd.src
@@ -265,8 +242,8 @@ cloneSubtreeArmST isHot resetId kt curR armR midPures midIds termNd descRgns des
         (ifST isHot
           (do fs' <- remapIdsST nMap fs
               let plan = heldReuse kt rSid rCid uMask
-              putNodeST st (mkStmtNode nid (TSum rSid) hm (tokHot :: fs') (InstReuse rSid rCid plan)).node; modifySTRef skRef (+ popcount64 (reuseMask plan)))
-          (do fs' <- remapIdsST nMap fs; putNodeST st (mkStmtNode nid (TSum rSid) hm fs' (InstCon rSid rCid FreshCell)).node; modifySTRef cnRef S))
+              putNodeST st (mkStmtNode nid (TSum rSid) hm (tokHot :: fs') (InstReuse rSid rCid plan)).node)
+          (do fs' <- remapIdsST nMap fs; putNodeST st (mkStmtNode nid (TSum rSid) hm fs' (InstCon rSid rCid FreshCell)).node))
       (InstDrop DropMaybeToken, [t]) => ifST (isHot && t == resetId)
         (putNodeST st (mkStmtNode nid TUnit hm [tokHot] (InstDrop DropToken)).node) copyNode
       _ => copyNode)
@@ -281,27 +258,28 @@ cloneSubtreeArmST isHot resetId kt curR armR midPures midIds termNd descRgns des
     ss' <- remapIdsST nMap ids
     decls <- mapListST (\(i, child) => do c <- lookupNatMapOr rMap child child; pure (i, c)) (retainBindings r ids).decls
     putRgnST st (MkRegionNode nr (Just par) r.kind args decls ss' rtm'))
-  sk <- readSTRef skRef; cn <- readSTRef cnRef; pure (sk, cn)
 
 applyCrossSubtreeST : LayoutTable -> RegionNode -> UOpId -> UOpId -> KnownTag -> List UOpId -> List UOpId ->
-                      List FieldTransfer -> List UOpNode -> List RegionNode -> List UOpNode -> EditST s -> ST s ExpandReuseStats
+                      List FieldTransfer -> List UOpNode -> List RegionNode -> List UOpNode -> EditST s -> ST s ()
 applyCrossSubtreeST layouts rn resetId xId kt pre midIds absGrps midPures descRgns descNodes st = do
   mTerm <- nodeAtST st rn.term
-  maybe (pure zeroExpandReuseStats) (\termNd => do
+  whenJustST mTerm (\termNd => do
     let curR = rn.rgnId
     hotR <- freshRgnIdST st; coldR <- freshRgnIdST st
-    (preAnc, uniqNd, tokHot, hotPfx, savedHot, coldPfx) <- setupHotColdST layouts curR xId kt pre absGrps hotR coldR st
-    (skips, _) <- cloneSubtreeArmST True resetId kt curR hotR midPures midIds termNd descRgns descNodes tokHot hotPfx st
-    (_, coldCons) <- cloneSubtreeArmST False resetId kt curR coldR midPures midIds termNd descRgns descNodes tokHot coldPfx st
+    (preAnc, uniqNd, tokHot, hotPfx, coldPfx) <- setupHotColdST layouts curR xId kt pre absGrps hotR coldR st
+    cloneSubtreeArmST True resetId kt curR hotR midPures midIds termNd descRgns descNodes tokHot hotPfx st
+    cloneSubtreeArmST False resetId kt curR coldR midPures midIds termNd descRgns descNodes tokHot coldPfx st
     swId <- freshTermNodeST st curR [uniqNd] (InstSwitch [(1, hotR)] coldR)
     putRgnST st ({ stmts $= (++ [uniqNd]), term := swId } (retainBindings rn preAnc))
     delNodesST st (resetId :: termNd.nodeId :: (map dupId absGrps) ++ midIds ++ map (.nodeId) midPures ++ map (.nodeId) descNodes)
-    delRgnsST st (map (.rgnId) descRgns); pure (MkExpandReuseStats 1 0 1 coldCons savedHot skips coldCons)) mTerm
+    delRgnsST st (map (.rgnId) descRgns))
 
-expandST : LayoutTable -> Nat -> EditST s -> ST s (Maybe ExpandReuseStats)
+-- The answer tells whether any reset was expanded.
+export
+expandST : LayoutTable -> Nat -> EditST s -> ST s Bool
 expandST layouts resets st =
-  ifST (resets == 0) (pure Nothing) (do
-    accRef <- newSTRef zeroExpandReuseStats
+  ifST (resets == 0) (pure False) (do
+    changed <- newSTRef False
     cursor <- newSTRef Z
     whileFuelST (S resets) (do
       nCap <- nodeBoundST st; rCap <- regionBoundST st
@@ -311,27 +289,11 @@ expandST layouts resets st =
         Nothing => pure False
         Just (rn, PlanSameRegion rId uId xId kt pre mid post aG mP rS rC mask fields) => do
           writeSTRef cursor rn.rgnId
-          es <- applySameRegionST layouts rn rId uId xId kt pre mid post aG mP rS rC mask fields st; modifySTRef accRef (\a => addExpandReuseStats a es); pure True
+          applySameRegionST layouts rn rId uId xId kt pre mid post aG mP rS rC mask fields st; writeSTRef changed True; pure True
         Just (rn, PlanCrossSubtree rId xId kt pre mid aG mP dR dN) => do
           writeSTRef cursor rn.rgnId
-          es <- applyCrossSubtreeST layouts rn rId xId kt pre mid aG mP dR dN st; modifySTRef accRef (\a => addExpandReuseStats a es); pure True)
-    stats <- readSTRef accRef
-    pure (if stats.resetsExpanded == 0 then Nothing else Just stats))
-
-public export expandResetReuseFnWithStats : LayoutTable -> FnGraph -> (FnGraph, ExpandReuseStats)
-expandResetReuseFnWithStats layouts fg =
-  let resets = foldl (\n, nd => if nd.instr == InstReset ReleaseFields then S n else n) 0 fg.nodes in
-  if resets == 0 || isNil fg.regions then (fg, zeroExpandReuseStats)
-  else runST (\s => do
-    st <- initEditST {s} fg
-    Just stats <- expandST layouts resets st | Nothing => pure (fg, zeroExpandReuseStats)
-    g <- materializeFnST fg st
-    pure (g, stats))
-
-public export expandResetReuseWithStats : LayoutTable -> UIRModule -> (UIRModule, ExpandReuseStats)
-expandResetReuseWithStats layouts mod =
-  let (fns', st) = foldl (\(fs, acc), fg => let (fg', es) = expandResetReuseFnWithStats layouts fg in (fg' :: fs, addExpandReuseStats acc es)) (the (List FnGraph) [], zeroExpandReuseStats) mod.fns
-  in ({ fns := reverse fns' } mod, st)
+          applyCrossSubtreeST layouts rn rId xId kt pre mid aG mP dR dN st; writeSTRef changed True; pure True)
+    readSTRef changed)
 
 -- The editor may split the root's body but cannot issue new binders.
 -- Retain the original arguments at their actual position in the inventory.
@@ -726,11 +688,10 @@ valuesAt rights layouts fg =
   IndexedValues cap (indexWith cap (\d => (d, support d)) fg)
   where
     support : Definition -> Backing
-    support (Argument _ a) = case a.argMode of
-      Borrow => case Data.List.lookup a.argId rights.via of
-        Just (v, vs) => Through v vs
-        Nothing => Pinned
-      _ => if requiresCredit layouts a.argTy then Spent else Pinned
+    -- A restored field with no credit left is still read through its cell.
+    support (Argument _ a) = if a.argMode /= Borrow && requiresCredit layouts a.argTy
+      then maybe Spent (\(cell, _) => Through cell []) (SM.lookup a.argId rights.origins.fields)
+      else maybe Pinned (uncurry Through) (Data.List.lookup a.argId rights.via)
     support (Result n) =
       if isImmortalVal n || not (requiresCredit layouts n.ty) then Pinned
       else case loanParents n of [] => Spent; v :: vs => Through v vs

@@ -13,6 +13,19 @@ stats n = do
   (c, s) <- stats (n - 1)
   pure (c + 1, s + (n `mod` 7))
 
+-- A field read before the call and spent after it is still a part of its
+-- record until the record, alone or shared, gives up its list and dies.
+record Work where
+  constructor MkWork
+  step, a, b, c : Integer
+  rest : List Integer
+
+walk : Int -> Work -> Work -> (Work, List Integer)
+walk n w other = if n <= 0 then (w, other.rest) else
+  let k = w.step
+      (kept, out) = walk (n - 1) other w
+  in (kept, reverseOnto (k :: out) w.rest)
+
 readInt : IO Int
 readInt = go 0
   where
@@ -26,3 +39,5 @@ main = do
   n <- readInt
   r <- stats n
   printLn r
+  let (kept, out) = walk n (MkWork 3 0 0 0 [1]) (MkWork 5 0 0 0 [7])
+  printLn (kept.step, sum out)

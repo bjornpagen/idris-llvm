@@ -71,19 +71,11 @@ specialize layouts m = do
   _ <- assertOk "specialized ownership" answer
   Right (revisedModule m revision)
 
--- The production revision carries proofs. Collect edit counters at
--- the component boundaries, without re-admitting a shallow transfer
--- as an initial owner.
-componentEdits : LayoutTable -> UIRModule -> (UIRModule, ExpandReuseStats, DropSpecStats)
-componentEdits table m =
-  let (expanded, es) = expandResetReuseWithStats table m
-      (done, ds) = specializeDropsWithStats table expanded
-  in (done, es, ds)
-
+-- Neither pass finds anything left to edit. The rows are not admitted
+-- again, since a shallow transfer has no standing as an initial owner.
 stable : LayoutTable -> UIRModule -> Bool
 stable table m =
-  let (done, es, ds) = componentEdits table m
-  in es == zeroExpandReuseStats && ds == zeroDropSpecStats && done == m
+  all (\f => isNothing (withDrops table f (measureBody f) Refl (expandST table))) m.fns
 
 showM : ReuseMetrics -> String
 showM m = "dups=" ++ show m.totalDups ++ "(hot=" ++ show m.hotPathDups ++ "), drops=" ++ show m.totalDrops
@@ -257,13 +249,11 @@ runDropSpecSuite = do
   rbOpt <- specialize rbLay rbMem
   rbMemFn <- findFn "rbtree_insert" rbMem; rbOptFn <- findFn "rbtree_insert" rbOpt
   let mPre = measureReuseMetrics rbMemFn; mOpt = measureReuseMetrics rbOptFn
-      (_, rbEdits, _) = componentEdits rbLay rbMem
   r1 <- assertEq ("RBTree metrics | pre: " ++ showM mPre ++ " | post: " ++ showM mOpt)
-          ([1, 3, 0, 0, 0], [0, 0, 1, 3, 3, 1, 0, 4, 1], True)
+          ([1, 3, 0, 0, 0], [0, 0, 1, 3, 3, 1, 0, 4, 1])
           ([mPre.unexpandedResets, mPre.unexpandedReuses, mPre.shallowResets, mPre.knownNonNullReuses, mPre.isUniqueSwitches],
            [mOpt.unexpandedResets, mOpt.unexpandedReuses, mOpt.shallowResets, mOpt.knownNonNullReuses, mOpt.sameCtorReuses,
-            mOpt.isUniqueSwitches, mOpt.hotPathDups, mOpt.maxMaskPopcount, mOpt.minHotFieldWrites],
-           rbEdits.resetsExpanded >= 1 && rbEdits.dupsRemovedOnHot >= 4)
+            mOpt.isUniqueSwitches, mOpt.hotPathDups, mOpt.maxMaskPopcount, mOpt.minHotFieldWrites])
 
   -- RBTree UNIQUE insert(40,400), UNIQUE update(30->999), SHARED insert(40,400), STATIC root insert(30,300)
   let (tU1, hU1a) = mkSampleTree emptyHeap; (k40, hU1b) = mkBoxH 40 hU1a; (v400, hU1c) = mkBoxH 400 hU1b; ab1 = hU1c.allocsMade
@@ -309,11 +299,9 @@ runDropSpecSuite = do
   ihPreFn <- findFn "inc_hd" lmMem; ihOptFn <- findFn "inc_hd" lmOpt
   let lmPM = measureReuseMetrics lmPreFn; lmM = measureReuseMetrics lmOptFn
       ihPM = measureReuseMetrics ihPreFn; ihM = measureReuseMetrics ihOptFn
-      (_, listEdits, _) = componentEdits lmLay lmMem
   r6 <- assertEq ("List.map pre(" ++ showM lmPM ++ ")->post(" ++ showM lmM ++ ") | inc_hd pre(" ++ showM ihPM ++ ")->post(" ++ showM ihM ++ ")")
-          (2, [0, 0, 1, 1, 0], [0, 0, 1, 1, 1])
-          (listEdits.sameRegionExpanded,
-           [lmM.unexpandedResets, lmM.unexpandedReuses, lmM.knownNonNullReuses, lmM.sameCtorReuses, lmM.hotPathDups],
+          ([0, 0, 1, 1, 0], [0, 0, 1, 1, 1])
+          ([lmM.unexpandedResets, lmM.unexpandedReuses, lmM.knownNonNullReuses, lmM.sameCtorReuses, lmM.hotPathDups],
            [ihM.unexpandedResets, ihM.unexpandedReuses, ihM.knownNonNullReuses, ihM.maxMaskPopcount, ihM.minHotFieldWrites])
 
   let (lu, hLu0) = buildListHeap [10, 20, 30, 40] emptyHeap; allocsLu = hLu0.allocsMade
@@ -337,11 +325,10 @@ runDropSpecSuite = do
   astOpt <- specialize astLay astMem
   astPreFn <- findFn "ast_map_expr" astMem; astOptFn <- findFn "ast_map_expr" astOpt
   let astM = measureReuseMetrics astOptFn
-      (_, es, ds) = componentEdits astLay astMem
-  r8 <- assertEq ("Ast.mapExpr pre(" ++ showM (measureReuseMetrics astPreFn) ++ ")->post(" ++ showM astM ++ ") | " ++ show ds)
-          (True, True, True, True)
-          (es.resetsExpanded >= 3 && astM.knownNonNullReuses >= 3, ds.dropsSpecialized >= 2,
-           ds.dupsEliminatedOnUnique >= 2, ds.deadFieldDropsInlined >= 1)
+  r8 <- assertEq ("Ast.mapExpr pre(" ++ showM (measureReuseMetrics astPreFn) ++ ")->post(" ++ showM astM ++ ")")
+          [0, 0, 5, 3, 5, 0, 3]
+          [astM.unexpandedResets, astM.unexpandedReuses, astM.shallowResets, astM.knownNonNullReuses,
+           astM.isUniqueSwitches, astM.hotPathDups, astM.hotPathDrops]
 
   let mkAst : Heap -> (Val, Heap)
       mkAst h0 =
@@ -372,9 +359,8 @@ runDropSpecSuite = do
   hB1 <- assertOk "dup barrier list" (dupVal bList hB0)
   (bRes, hB2) <- evalFn negOpt "barrier_test" [bList] hB1
   hB3 <- assertOk "drop barrier orig" (dropVal DropFull bList hB2)
-  let (_, _, negDrops) = componentEdits negLay negPre
-      idemOk = stable rbLay rbOpt && stable lmLay lmOpt && stable astLay astOpt
+  let idemOk = stable rbLay rbOpt && stable lmLay lmOpt && stable astLay astOpt
   r10 <- assertEq "Safety barrier + self-recursive drop guard (0 spec) + universal pass idempotence"
-           (0, mkVBits W64 Signed 7, 0, True) (negDrops.dropsSpecialized, bRes, hB3.liveAllocCount, idemOk)
+           (True, mkVBits W64 Signed 7, 0, True) (stable negLay negPre, bRes, hB3.liveAllocCount, idemOk)
 
   Right [r1, r2, r3, r4, r5, r6, r7, r8, r9, r10]
