@@ -157,9 +157,7 @@ parameters {vars : Scope}
            exptynf <- case expty of
                            Bind _ _ (Pi {}) _ => pure expty
                            _ => do d <- get Ctxt
-                                   xnf <- nf d env expty
-                                   quoteType d env xnf
-           defs <- get Ctxt
+                                   quoteType d env !(nf d env expty)
            case exptynf of
                 Bind bfc bn (Pi fc' rigp _ pty) psc =>
                    do uni <- uniVar fc'
@@ -169,22 +167,17 @@ parameters {vars : Scope}
                       let rigb = rigl `min` rigp
                       lambdaUnifyResult <- convert fc elabinfo env (gnf env tyv) (gnf env pty)
                       (env', nest') <- extendScope ScopeLam fc rigb info' n nest env tyv
-                      pscnf <- normaliseHoles defs env' $ compat psc
                       (scopev, scopet) <- inScope fc env' (\e' =>
                                             check {e=e'} rig elabinfo nest' env' scope
-                                                  (Just (gnf env' pscnf)))
+                                                  (Just (gnf env' (compat psc))))
                       let elaboratedPiType = Bind fc n (Pi fc' rigb info' tyv) !(getTerm scopet)
                       logTermNF "elab.binder" 10 "Lambda type" env exptynf
                       logGlueNF "elab.binder" 10 "Got scope type" env' scopet
 
-                      -- Currently, the fc a PLam holds (and that ILam gets as a consequence)
-                      -- is the file context of the argument to the lambda. This fits nicely
-                      -- in this exact use, but is likely a bug.
-
                       -- We've already checked the argument and scope types,
                       -- so we just need to check multiplicities
                       when (rigb /= rigp) $
-                          throw (CantConvert fc (gamma defs) env
+                          throw (CantConvert fc (gamma !(get Ctxt)) env
                                     elaboratedPiType
                                     originalPiType)
                       let lamTerm = Bind fc n (Lam fc' rigb info' tyv) scopev
@@ -218,16 +211,21 @@ parameters {vars : Scope}
            -- that waits for a type fails the first check, which generalises,
            -- and may be kept by the second, which leaves holes to the scope.
            valRes <- attempt [dl, e] $
-                       runDelays isCaseBlock $
+                       runDelays isCaseBlock $ attempt [dl, e] $
                          check valRig ({ preciseInf := True } elabinfo) nest env nVal valExp
+           -- `same`: the value itself failed, and would be checked as it was.
+           -- Done again at each of n nested `let`s, that is 2^n checks.
+           let again : (same : Bool) -> Error -> Core (Term vars, RigCount)
+               again same err
+                   = if misusesLinear err
+                        then (, linear) . fst <$> runDelays {keep = pure . needsType} isCaseBlock
+                                                    (check linear elabinfo nest env nVal valExp)
+                        else if same then throw err
+                        else (, valRig) . fst <$> check valRig elabinfo nest env nVal valExp
            (valv, rigb) <- case valRes of
-                                Right (v, _) => pure (v, valRig)
-                                Left err => if misusesLinear err
-                                               then do (v, _) <- runDelays {keep = pure . needsType} isCaseBlock $
-                                                                   check linear elabinfo nest env nVal valExp
-                                                       pure (v, linear)
-                                               else do (v, _) <- check valRig elabinfo nest env nVal valExp
-                                                       pure (v, valRig)
+                                Right (Right (v, _)) => pure (v, valRig)
+                                Right (Left err) => again (preciseInf elabinfo) err
+                                Left err => again False err
            (env', nest') <- extendScope ScopeLam fc rigb Explicit n nest env tyv
            expScope <- traverseOpt (\ty => gnf env' . weaken <$> getTerm ty) expty
            (scopev, gscopet) <- inScope fc env' (\e' =>
