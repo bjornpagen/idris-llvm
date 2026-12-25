@@ -119,8 +119,6 @@ IDRIS_RT_INLINE const char *idris_rt_text_bytes(const idris_rt_text *text) {
 /* What only the driver knows of the program: the one constant of the
  * object it compiles after the program's, which every executable links. */
 extern const idris_rt_built idris_rt_program_built;
-/* Its name, which the driver defines it by. */
-#define IDRIS_RT_PROGRAM_BUILT_NAME "idris_rt_program_built"
 
 /* The thread's frame stack, where a recursion on a cycle of calls keeps its
  * depth: frames contiguous within chunks, each its fields and its tag with
@@ -197,19 +195,6 @@ typedef idris_rt_program idris_rt_joined_program;
  *
  * A failing call sets the runtime's saved errno, which base's errno and
  * file errors read. */
-
-/* The mark of what runs before the processor test (the page-size check, the
- * test, and what they write and how they end the process): idris-llvm finds
- * a function annotated with it by this name, and keeps it compiled for the
- * target's baseline, where every other takes the program's CPU. */
-#define IDRIS_RT_BASELINE_MARK "idris-rt-baseline"
-#define IDRIS_RT_BASELINE __attribute__((annotate(IDRIS_RT_BASELINE_MARK)))
-
-/* The mark of the function the kernel calls on a fault, on the signal
- * stack: idris-llvm finds it by this name and sizes the signal stack by the
- * deepest path of calls from it, as it sizes the stack by the program's. */
-#define IDRIS_RT_HANDLER_MARK "idris-rt-handler"
-#define IDRIS_RT_HANDLER __attribute__((annotate(IDRIS_RT_HANDLER_MARK)))
 
 /* What a reserved stack is to hold, for the runner: the bytes of the deepest
  * path of calls the code run on it can make, its largest frame, which the
