@@ -272,6 +272,7 @@ readAsMain mainIdent source
          update UST { nextName := nextName ustm }
 
          setNS replNS
+         update Ctxt { ownNS := miAsNamespace mainIdent }
          setNestedNS replNestedNS
          pure loading
 
@@ -360,8 +361,9 @@ processMod sourceFileName msg sourcebytes origin
         logTime 2 "Reading imports" $ do
            cache <- coreLift (newIORef empty)
            traverse_ (readImport cache False) allImports
+           holdProgram mod.headerLoc (map path allImports ++ keys !(coreLift (readIORef cache)))
 
-        setNS (miAsNamespace ns)
+        update Ctxt { currentNS := miAsNamespace ns, ownNS := miAsNamespace origin }
         errs <- logTime 2 "Processing decls" $
                     processDecls (decls mod)
         totErrs <- logTime 3 ("Totality check overall")

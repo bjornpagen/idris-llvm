@@ -206,8 +206,10 @@ mutual
       used : RigCount -> Usage vars
       used r = if isLinear r then [MkVar prf] else []
 
-  lcheck rig env (Ref fc nt fn)
-      = do logC "quantity" 15 $ do pure "lcheck Ref \{show (nt)} \{show !(toFullNames fn)}"
+  lcheck rig env tm@(Ref fc nt fn)
+      = do Nothing <- unlisted tm
+             | Just tm' => lcheck rig env tm'
+           logC "quantity" 15 $ do pure "lcheck Ref \{show (nt)} \{show !(toFullNames fn)}"
            ty <- lcheckDef fc rig env fn
            pure (Ref fc nt fn, gnfClosed env ty, [])
 
@@ -310,8 +312,10 @@ mutual
       checkUsageOK used named r = when (isLinear r && not (isLinear used))
                                        (throw (LinearUsed fc named nm))
 
-  lcheck rig env (App fc f a)
-      = do logC "quantity" 15 $ do pure "lcheck App \{show !(toFullNames f)} \{show !(toFullNames a)}"
+  lcheck rig env tm@(App fc f a)
+      = do Nothing <- unlisted tm
+             | Just tm' => lcheck rig env tm'
+           logC "quantity" 15 $ do pure "lcheck App \{show !(toFullNames f)} \{show !(toFullNames a)}"
            (f', gfty, fused) <- lcheck rig env f
            defs <- get Ctxt
            fty <- getNF gfty
@@ -674,6 +678,17 @@ mutual
       substMeta (Bind bfc n (Let _ c val ty) sc) as drop env
           = substMeta (subst val sc) as drop env
       substMeta rhs as drop env = apply fc (substs drop env rhs) as
+
+  ||| What an unknown read from a file stands for, where this context has no
+  ||| entry for it: the file names it and holds no type for it, so it is
+  ||| checked as its solution, like one with an entry.
+  unlisted : {vars : _} -> {auto c : Ref Ctxt Defs} -> Term vars -> Core (Maybe (Term vars))
+  unlisted tm = case getFnArgs tm of
+      (Ref fc Func n@(NS _ (MN _ _)), args) =>
+          do Just gdef <- lookupCtxtExact n (gamma !(get Ctxt)) | _ => pure Nothing
+             let Erased {} = gdef.type | _ => pure Nothing
+             map (\fn => expandMeta fc fn args) <$> metaSolution (definition gdef)
+      _ => pure Nothing
 
   lcheckMeta : {vars : _} ->
                {auto c : Ref Ctxt Defs} ->

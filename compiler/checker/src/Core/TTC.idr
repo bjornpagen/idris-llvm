@@ -898,22 +898,20 @@ refName r = resolvedName r.inContext r.resolving ids !nameNumber
 ||| A metavariable's name as a writer writes it: the full name of the
 ||| definition at its entry, or the name it holds where the context has none
 ||| there; its entry is not written, since the reader's context numbers it.
-metaName : Context -> Name -> Int -> Core Name
-metaName gam x i
-    = case !(lookupCtxtExact (Resolved i) gam) of
-           Nothing => pure x
-           Just gdef => pure (fullname gdef)
+metaName : Context -> Name -> Maybe Int -> Core Name
+metaName gam x Nothing = pure x
+metaName gam x (Just i) = maybe x fullname <$> lookupCtxtExact (Resolved i) gam
 
 ||| A metavariable's name and entry as a reader reads them: the name the
-||| file holds, and the entry the context resolves it to, or none (0) where
-||| the context does not hold it.
-readMeta : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core (Name, Int)
+||| file holds, and the entry the context resolves it to, or none, where a
+||| decode refers to it by that name (`Core.TT.Stored`).
+readMeta : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core (Name, Maybe Int)
 readMeta r
     = do k <- nameNumber
          let x = tableName ids k
          case !(resolvedName r.inContext r.resolving ids k) of
-              Resolved i => pure (x, i)
-              _ => pure (x, 0)
+              Resolved i => pure (x, Just i)
+              _ => pure (x, Nothing)
 
 ------------------------------------------------------------------------------
 -- The arena's columns

@@ -38,7 +38,8 @@ mkImplName : {auto c : Ref Ctxt Defs} -> FC -> Name -> List RawImp -> Core Name
 mkImplName fc n ps
     = do display <- intern (show n ++ " implementation at " ++ replaceSep (show fc))
          root <- intern ("__Impl_" ++ show n ++ "_" ++ showSep "_" (map show ps))
-         pure (DN display (UN $ Basic root))
+         defs <- get Ctxt
+         pure (DN display (NS (ownNS defs) (UN $ Basic root)))
 
 bindConstraints : FC -> PiInfo RawImp ->
                   List (Maybe Name, RawImp) -> RawImp -> RawImp
@@ -374,7 +375,8 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
              root <- intern (show n ++ "_" ++ show iname ++ "_" ++
                              (if named then show impName_in else "") ++
                              showSep "_" (map show ps))
-             pure (DN display (UN $ Basic root))
+             defs <- get Ctxt
+             pure (DN display (NS (ownNS defs) (UN $ Basic root)))
 
     applyCon : Name -> Name -> Core (Name, RawImp)
     applyCon impl n

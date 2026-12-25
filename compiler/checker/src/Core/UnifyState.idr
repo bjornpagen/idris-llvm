@@ -370,7 +370,7 @@ resetNextVar : {auto u : Ref UST UState} ->
                Core ()
 resetNextVar = update UST { nextName := 0 }
 
--- Generate a global name based on the given root, in the current namespace
+-- Generate a global name based on the given root, in the file's namespace
 export
 genName : {auto c : Ref Ctxt Defs} ->
           {auto u : Ref UST UState} ->
@@ -378,8 +378,8 @@ genName : {auto c : Ref Ctxt Defs} ->
 genName root
     = do ust <- get UST
          put UST ({ nextName $= (+1) } ust)
-         n <- inCurrentNS (MN root (nextName ust))
-         pure n
+         defs <- get Ctxt
+         pure (NS (ownNS defs) (MN root (nextName ust)))
 
 -- Generate a global name based on the given name, in the current namespace
 export

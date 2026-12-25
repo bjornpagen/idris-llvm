@@ -41,9 +41,8 @@ lookupReached n
                                               coreLift (modifyIORef here (applyWalked walked))) walks
                           walkAll here
 
-||| Records whether a definition the check met terminates, where it is
-||| held: in the context, or in what the context reaches without importing
-||| it, for as long as the context is.
+||| Records whether a definition the check met terminates, in the context,
+||| for as long as what the context binds stands.
 export
 setReachedTerminating : {auto c : Ref Ctxt Defs} ->
                         FC -> Name -> Terminating -> Core ()
@@ -52,10 +51,9 @@ setReachedTerminating loc n tot
          case getNameID n (gamma defs) of
               Just _ => setTerminating loc n tot
               Nothing =>
-                do Just def <- lookupReached n
+                do Just _ <- lookupReached n
                      | Nothing => throw (UndefinedName loc n)
-                   coreLift (modifyIORef defs.gamma.unimported
-                               (decodedUnimported n ({ totality->isTerminating := tot } def)))
+                   update Ctxt { gamma->reachedVerdicts $= insert n tot }
 
 -- Check that the names a function refers to are terminating
 export

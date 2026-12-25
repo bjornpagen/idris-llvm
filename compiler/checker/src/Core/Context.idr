@@ -82,6 +82,9 @@ initCtxtS ids work s
             , workDone = work
             , resolvedIn = resolving
             , unimported = unimporting
+            , reachedVerdicts = empty
+            , program = empty
+            , holders = empty
             }
 
 initCtxt : Ref Interned Idents -> Ref Tally WorkDone -> Core Context
@@ -156,16 +159,6 @@ getPosition n ctxt = case getNameID n ctxt of
 -- If we're not at the top level, add it to the staging area.
 -- Either way the position is defined from here on: its name is its
 -- definition's.
-export
-addCtxt : Name -> GlobalDef -> Context -> Core (Int, Context)
-addCtxt n val ctxt_in
-    = if branchDepth ctxt_in == 0
-         then do (idx, ctxt) <- getPosition n ctxt_in
-                 setEntry ctxt idx (Decoded val)
-                 pure (idx, ctxt)
-         else do (idx, ctxt) <- getPosition n ctxt_in
-                 pure (idx, { staging $= insert idx (Decoded val) } ctxt)
-
 addEntry : Name -> ContextEntry -> Context -> Core (Int, Context)
 addEntry n entry ctxt_in
     = if branchDepth ctxt_in == 0
@@ -194,6 +187,39 @@ entryById idx ctxt
          else case lookup idx (staging ctxt) of
                    Just entry => pure (Just entry)
                    Nothing => entryAt ctxt idx
+
+||| Whether a name so defined is defined, not only declared: another module
+||| may define a name one declares.
+export
+isDefined : Def -> Bool
+isDefined None = False
+isDefined (TCon _ _ _ _ _ Nothing _) = False
+isDefined (Hole {}) = False
+isDefined _ = True
+
+-- Every definition the checked module makes is written here. Where files of
+-- the program already hold a name a user wrote, it is refused if this context
+-- has not read it from one of them, and so is a definition of a name that two
+-- of them hold and this context has only declared.
+export
+addCtxt : Name -> GlobalDef -> Context -> Core (Int, Context)
+addCtxt n val ctxt
+    = do unless (null others) $
+           do was <- maybe (pure Nothing) (\idx => entryById idx ctxt) (getNameID n ctxt)
+              old <- traverseOpt (decode ctxt KeepsCoded) was
+              when (maybe True completedTwice old) $
+                throw (AlreadyDefined (location val) (fullname val))
+         addEntry n (Decoded val) ctxt
+  where
+    others : List ModuleIdent
+    others = case userNameRoot (fullname val) of
+      Nothing => []
+      Just _ => filter (\m => isJust (lookup m (program ctxt)))
+                       (fromMaybe [] (lookup (fullname val) (holders ctxt)))
+
+    completedTwice : GlobalDef -> Bool
+    completedTwice old = not (isDefined (definition old)) && isDefined (definition val)
+                           && length others > 1
 
 -- Fast-path lookup by resolved index with explicit `LookupScope`: skips
 -- `staging` when `branchDepth == 0`, avoids `(idx, entry)` tuple allocation,
@@ -250,14 +276,18 @@ lookupCtxtExactI n ctxt
 lookupUnimportedWith : LookupScope -> Name -> Context -> Core (Maybe GlobalDef)
 lookupUnimportedWith scope n@(NS ns _) ctxt = rounds (allParents ns)
   where
+    judged : GlobalDef -> GlobalDef
+    judged def = maybe def (\tot => { totality->isTerminating := tot } def)
+                       (lookup n (reachedVerdicts ctxt))
+
     found : Unimported -> Core (Maybe GlobalDef)
     found u = case unimportedEntry n u of
       Nothing => pure Nothing
-      Just (Decoded def) => pure (returnDef scope def)
+      Just (Decoded def) => pure (returnDef scope (judged def))
       Just entry =>
         do def <- decode ctxt KeepsCoded entry
            coreLift (modifyIORef ctxt.unimported (decodedUnimported n def))
-           pure (returnDef scope def)
+           pure (returnDef scope (judged def))
 
     rounds : List Namespace -> Core (Maybe GlobalDef)
     rounds [] = found !(coreLift (readIORef ctxt.unimported))
@@ -457,8 +487,11 @@ resolvedName gam names tables k
          Nothing <- coreLift (readArray names at)
            | Just r => pure r
          let n = tableName tables k
+         -- Only a loaded module's entry: a file names no other, and an entry
+         -- of the module being checked may be taken back and numbered again.
          case getNameID n gam of
-              Just i => do let r = Resolved i
+              Just i => if i >= firstEntry gam then pure n else
+                        do let r = Resolved i
                            ignore (coreLift (writeArray names at r))
                            pure r
               Nothing => pure n
@@ -935,231 +968,130 @@ HasNames Warning where
   resolved gam (Deprecated fc x y) = Deprecated fc x <$> traverseOpt (traversePair (resolved gam)) y
   resolved gam (GenericWarn fc x) = pure (GenericWarn fc x)
 
+-- What is made of a name: the full one, or the entry it resolves to.
+data Naming = ToFull | ToResolved
+
+naming : HasNames a => Naming -> Context -> a -> Core a
+naming ToFull = full
+naming ToResolved = resolved
+
+onNamesError : Naming -> Context -> Error -> Core Error
+onNamesError to gam (Fatal err) = Fatal <$> onNamesError to gam err
+onNamesError to _ (CantConvert fc gam rho s t)
+  = CantConvert fc gam <$> naming to gam rho <*> naming to gam s <*> naming to gam t
+onNamesError to _ (CantSolveEq fc gam rho s t)
+  = CantSolveEq fc gam <$> naming to gam rho <*> naming to gam s <*> naming to gam t
+onNamesError to gam (PatternVariableUnifies fc fct rho n s)
+  = PatternVariableUnifies fc fct <$> naming to gam rho <*> naming to gam n <*> naming to gam s
+onNamesError to gam (CyclicMeta fc rho n s)
+  = CyclicMeta fc <$> naming to gam rho <*> naming to gam n <*> naming to gam s
+onNamesError to _ (WhenUnifying fc gam rho s t err)
+  = WhenUnifying fc gam <$> naming to gam rho <*> naming to gam s <*> naming to gam t <*> onNamesError to gam err
+onNamesError to gam (ValidCase fc rho (Left tm))
+  = ValidCase fc <$> naming to gam rho <*> (Left <$> naming to gam tm)
+onNamesError to gam (ValidCase fc rho (Right err))
+  = ValidCase fc <$> naming to gam rho <*> (Right <$> onNamesError to gam err)
+onNamesError to gam (UndefinedName fc n) = UndefinedName fc <$> naming to gam n
+onNamesError to gam (InvisibleName fc n mns) = InvisibleName fc <$> naming to gam n <*> pure mns
+onNamesError to gam (BadTypeConType fc n) = BadTypeConType fc <$> naming to gam n
+onNamesError to gam (BadDataConType fc n n') = BadDataConType fc <$> naming to gam n <*> naming to gam n'
+onNamesError to gam (NotCovering fc n cov) = NotCovering fc <$> naming to gam n <*> naming to gam cov
+onNamesError to gam (NotTotal fc n pr) = NotTotal fc <$> naming to gam n <*> naming to gam pr
+onNamesError to gam ImpossibleCase = pure ImpossibleCase
+onNamesError to gam (LinearUsed fc k n) = LinearUsed fc k <$> naming to gam n
+onNamesError to gam (LinearMisuse fc n x y) = LinearMisuse fc <$> naming to gam n <*> pure x <*> pure y
+onNamesError to gam (BorrowPartial fc rho s t) = BorrowPartial fc <$> naming to gam rho <*> naming to gam s <*> naming to gam t
+onNamesError to gam (BorrowPartialType fc rho s) = BorrowPartialType fc <$> naming to gam rho <*> naming to gam s
+onNamesError to gam (AmbiguousName fc xs) = AmbiguousName fc <$> traverse (naming to gam) xs
+onNamesError to gam (AmbiguousElab fc rho xs)
+  = AmbiguousElab fc <$> naming to gam rho <*> traverse (\ (gam, t) => (gam,) <$> naming to gam t) xs
+onNamesError to gam (AmbiguousSearch fc rho s xs)
+  = AmbiguousSearch fc <$> naming to gam rho <*> naming to gam s <*> traverse (naming to gam) xs
+onNamesError to gam (AllFailed xs) = AllFailed <$> failed xs
+  where
+    failed : List (Maybe Name, Error) -> Core (List (Maybe Name, Error))
+    failed [] = pure []
+    failed ((mn, err) :: es)
+        = do mn' <- traverseOpt (naming to gam) mn
+             err' <- onNamesError to gam err
+             pure ((mn', err') :: !(failed es))
+onNamesError to gam (RecordTypeNeeded fc rho) = RecordTypeNeeded fc <$> naming to gam rho
+onNamesError to gam (DuplicatedRecordUpdatePath fc xs) = pure (DuplicatedRecordUpdatePath fc xs)
+onNamesError to gam (NotRecordField fc x mn) = NotRecordField fc x <$> traverseOpt (naming to gam) mn
+onNamesError to gam (NotRecordType fc n) = NotRecordType fc <$> naming to gam n
+onNamesError to gam (IncompatibleFieldUpdate fc xs) = pure (IncompatibleFieldUpdate fc xs)
+onNamesError to gam (InvalidArgs fc rho xs s) = InvalidArgs fc <$> naming to gam rho <*> traverse (naming to gam) xs <*> naming to gam s
+onNamesError to gam (TryWithImplicits fc rho xs)
+  = TryWithImplicits fc <$> naming to gam rho
+     <*> for xs (\ (n, t) => (,) <$> naming to gam n <*> naming to gam t)
+onNamesError to gam (BadUnboundImplicit fc rho n s) = BadUnboundImplicit fc <$> naming to gam rho <*> naming to gam n <*> naming to gam s
+onNamesError to _ (CantSolveGoal fc gam rho s Nothing)
+  = CantSolveGoal fc gam <$> naming to gam rho <*> naming to gam s <*> pure Nothing
+onNamesError to _ (CantSolveGoal fc gam rho s (Just err))
+  = CantSolveGoal fc gam <$> naming to gam rho <*> naming to gam s <*> (Just <$> onNamesError to gam err)
+onNamesError to gam (DeterminingArg fc n x rho s)
+  = DeterminingArg fc <$> naming to gam n <*> pure x <*> naming to gam rho <*> naming to gam s
+onNamesError to _ (GrowingSearch fc gam e l hs)
+  = GrowingSearch fc gam <$> naming to gam e <*> naming to gam l <*> traverse (naming to gam) hs
+onNamesError to gam (UnsolvedHoles xs) = UnsolvedHoles <$> traverse (traversePair (naming to gam)) xs
+onNamesError to gam (CantInferArgType fc rho n n1 s)
+  = CantInferArgType fc <$> naming to gam rho <*> naming to gam n <*> naming to gam n1 <*> naming to gam s
+onNamesError to gam (SolvedNamedHole fc rho n s) = SolvedNamedHole fc <$> naming to gam rho <*> naming to gam n <*> naming to gam s
+onNamesError to gam (VisibilityError fc x n y n1) = VisibilityError fc x <$> naming to gam n <*> pure y <*> naming to gam n1
+onNamesError to gam (NonLinearPattern fc n) = NonLinearPattern fc <$> naming to gam  n
+onNamesError to gam (BadPattern fc n) = BadPattern fc <$> naming to gam n
+onNamesError to gam (NoDeclaration fc n) = NoDeclaration fc <$> naming to gam n
+onNamesError to gam (AlreadyDefined fc n) = AlreadyDefined fc <$> naming to gam n
+onNamesError to gam (NotFunctionType fc rho s) = NotFunctionType fc <$> naming to gam rho <*> naming to gam s
+onNamesError to gam (RewriteNoChange fc rho s t) = RewriteNoChange fc <$> naming to gam rho <*> naming to gam s <*> naming to gam t
+onNamesError to gam (NotRewriteRule fc rho s) = NotRewriteRule fc <$> naming to gam rho <*> naming to gam s
+onNamesError to gam (CaseCompile fc n x) = CaseCompile fc <$> naming to gam n <*> naming to gam x
+onNamesError to gam (MatchTooSpecific fc rho s) = MatchTooSpecific fc <$> naming to gam rho <*> naming to gam s
+onNamesError to gam (BadDotPattern fc rho x s t)
+  = BadDotPattern fc <$> naming to gam rho <*> pure x <*> naming to gam s <*> naming to gam t
+onNamesError to gam (BadImplicit fc x) = pure (BadImplicit fc x)
+onNamesError to gam (GenericMsg fc x) = pure (GenericMsg fc x)
+onNamesError to gam (GenericMsgSol fc x y z) = pure (GenericMsgSol fc x y z)
+onNamesError to gam (TTCError x) = pure (TTCError x)
+onNamesError to gam (FileErr x y) = pure (FileErr x y)
+onNamesError to gam (CantFindPackage x) = pure (CantFindPackage x)
+onNamesError to gam (LazyImplicitFunction fc) = pure (LazyImplicitFunction fc)
+onNamesError to gam (LazyPatternVar fc) = pure (LazyPatternVar fc)
+onNamesError to gam (LitFail fc) = pure (LitFail fc)
+onNamesError to gam (LexFail fc x) = pure (LexFail fc x)
+onNamesError to gam (ParseFail xs) = pure (ParseFail xs)
+onNamesError to gam (ModuleNotFound fc x) = pure (ModuleNotFound fc x)
+onNamesError to gam (CyclicImports xs) = pure (CyclicImports xs)
+onNamesError to gam ForceNeeded = pure ForceNeeded
+onNamesError to gam (InternalError x) = pure (InternalError x)
+onNamesError to gam ProgramRefused = pure ProgramRefused
+onNamesError to gam (Unsupported fc r) = pure (Unsupported fc r)
+onNamesError to gam (UserError x) = pure (UserError x)
+onNamesError to gam (BadMultiline fc x) = pure (BadMultiline fc x)
+onNamesError to gam (FailingDidNotFail fc) = pure (FailingDidNotFail fc)
+onNamesError to gam (FailingWrongError fc x (e ::: es))
+    = do e' <- onNamesError to gam e
+         pure (FailingWrongError fc x (e' ::: !(errors es)))
+  where
+    errors : List Error -> Core (List Error)
+    errors [] = pure []
+    errors (err :: errs) = pure (!(onNamesError to gam err) :: !(errors errs))
+onNamesError to gam (InType fc n err) = InType fc <$> naming to gam n <*> onNamesError to gam err
+onNamesError to gam (InCon n err) = InCon <$> traverse (naming to gam) n <*> onNamesError to gam err
+onNamesError to gam (InLHS fc n err) = InLHS fc <$> naming to gam n <*> onNamesError to gam err
+onNamesError to gam (InRHS fc n err) = InRHS fc <$> naming to gam n <*> onNamesError to gam err
+onNamesError to gam (WarningAsError wrn) = WarningAsError <$> naming to gam wrn
+onNamesError to gam (OperatorBindingMismatch fc expected actual (Left opName) rhs candidates)
+    = OperatorBindingMismatch fc expected actual
+        <$> (Left <$> naming to gam opName) <*> pure rhs <*> pure candidates
+onNamesError to gam (OperatorBindingMismatch fc expected actual (Right opName) rhs candidates)
+    = OperatorBindingMismatch fc expected actual
+        <$> (Right <$> naming to gam opName) <*> pure rhs <*> pure candidates
+
 export
 HasNames Error where
-  full gam (Fatal err) = Fatal <$> full gam err
-  full _ (CantConvert fc gam rho s t)
-    = CantConvert fc gam <$> full gam rho <*> full gam s <*> full gam t
-  full _ (CantSolveEq fc gam rho s t)
-    = CantSolveEq fc gam <$> full gam rho <*> full gam s <*> full gam t
-  full gam (PatternVariableUnifies fc fct rho n s)
-    = PatternVariableUnifies fc fct <$> full gam rho <*> full gam n <*> full gam s
-  full gam (CyclicMeta fc rho n s)
-    = CyclicMeta fc <$> full gam rho <*> full gam n <*> full gam s
-  full _ (WhenUnifying fc gam rho s t err)
-    = WhenUnifying fc gam <$> full gam rho <*> full gam s <*> full gam t <*> full gam err
-  full gam (ValidCase fc rho (Left tm))
-    = ValidCase fc <$> full gam rho <*> (Left <$> full gam tm)
-  full gam (ValidCase fc rho (Right err))
-    = ValidCase fc <$> full gam rho <*> (Right <$> full gam err)
-  full gam (UndefinedName fc n) = UndefinedName fc <$> full gam n
-  full gam (InvisibleName fc n mns) = InvisibleName fc <$> full gam n <*> pure mns
-  full gam (BadTypeConType fc n) = BadTypeConType fc <$> full gam n
-  full gam (BadDataConType fc n n') = BadDataConType fc <$> full gam n <*> full gam n'
-  full gam (NotCovering fc n cov) = NotCovering fc <$> full gam n <*> full gam cov
-  full gam (NotTotal fc n pr) = NotTotal fc <$> full gam n <*> full gam pr
-  full gam ImpossibleCase = pure ImpossibleCase
-  full gam (LinearUsed fc k n) = LinearUsed fc k <$> full gam n
-  full gam (LinearMisuse fc n x y) = LinearMisuse fc <$> full gam n <*> pure x <*> pure y
-  full gam (BorrowPartial fc rho s t) = BorrowPartial fc <$> full gam rho <*> full gam s <*> full gam t
-  full gam (BorrowPartialType fc rho s) = BorrowPartialType fc <$> full gam rho <*> full gam s
-  full gam (AmbiguousName fc xs) = AmbiguousName fc <$> traverse (full gam) xs
-  full gam (AmbiguousElab fc rho xs)
-    = AmbiguousElab fc <$> full gam rho <*> traverse (\ (gam, t) => (gam,) <$> full gam t) xs
-  full gam (AmbiguousSearch fc rho s xs)
-    = AmbiguousSearch fc <$> full gam rho <*> full gam s <*> traverse (full gam) xs
-  full gam (AllFailed xs) = AllFailed <$> failed xs
-    where
-      failed : List (Maybe Name, Error) -> Core (List (Maybe Name, Error))
-      failed [] = pure []
-      failed ((mn, err) :: es)
-          = do mn' <- traverseOpt (full gam) mn
-               err' <- full gam err
-               pure ((mn', err') :: !(failed es))
-  full gam (RecordTypeNeeded fc rho) = RecordTypeNeeded fc <$> full gam rho
-  full gam (DuplicatedRecordUpdatePath fc xs) = pure (DuplicatedRecordUpdatePath fc xs)
-  full gam (NotRecordField fc x mn) = NotRecordField fc x <$> traverseOpt (full gam) mn
-  full gam (NotRecordType fc n) = NotRecordType fc <$> full gam n
-  full gam (IncompatibleFieldUpdate fc xs) = pure (IncompatibleFieldUpdate fc xs)
-  full gam (InvalidArgs fc rho xs s) = InvalidArgs fc <$> full gam rho <*> traverse (full gam) xs <*> full gam s
-  full gam (TryWithImplicits fc rho xs)
-    = TryWithImplicits fc <$> full gam rho
-       <*> for xs (\ (n, t) => (,) <$> full gam n <*> full gam t)
-  full gam (BadUnboundImplicit fc rho n s) = BadUnboundImplicit fc <$> full gam rho <*> full gam n <*> full gam s
-  full _ (CantSolveGoal fc gam rho s Nothing)
-    = CantSolveGoal fc gam <$> full gam rho <*> full gam s <*> pure Nothing
-  full _ (CantSolveGoal fc gam rho s (Just err))
-    = CantSolveGoal fc gam <$> full gam rho <*> full gam s <*> (Just <$> full gam err)
-  full gam (DeterminingArg fc n x rho s)
-    = DeterminingArg fc <$> full gam n <*> pure x <*> full gam rho <*> full gam s
-  full _ (GrowingSearch fc gam e l hs)
-    = GrowingSearch fc gam <$> full gam e <*> full gam l <*> traverse (full gam) hs
-  full gam (UnsolvedHoles xs) = UnsolvedHoles <$> traverse (traversePair (full gam)) xs
-  full gam (CantInferArgType fc rho n n1 s)
-    = CantInferArgType fc <$> full gam rho <*> full gam n <*> full gam n1 <*> full gam s
-  full gam (SolvedNamedHole fc rho n s) = SolvedNamedHole fc <$> full gam rho <*> full gam n <*> full gam s
-  full gam (VisibilityError fc x n y n1) = VisibilityError fc x <$> full gam n <*> pure y <*> full gam n1
-  full gam (NonLinearPattern fc n) = NonLinearPattern fc <$> full gam  n
-  full gam (BadPattern fc n) = BadPattern fc <$> full gam n
-  full gam (NoDeclaration fc n) = NoDeclaration fc <$> full gam n
-  full gam (AlreadyDefined fc n) = AlreadyDefined fc <$> full gam n
-  full gam (NotFunctionType fc rho s) = NotFunctionType fc <$> full gam rho <*> full gam s
-  full gam (RewriteNoChange fc rho s t) = RewriteNoChange fc <$> full gam rho <*> full gam s <*> full gam t
-  full gam (NotRewriteRule fc rho s) = NotRewriteRule fc <$> full gam rho <*> full gam s
-  full gam (CaseCompile fc n x) = CaseCompile fc <$> full gam n <*> full gam x
-  full gam (MatchTooSpecific fc rho s) = MatchTooSpecific fc <$> full gam rho <*> full gam s
-  full gam (BadDotPattern fc rho x s t)
-    = BadDotPattern fc <$> full gam rho <*> pure x <*> full gam s <*> full gam t
-  full gam (BadImplicit fc x) = pure (BadImplicit fc x)
-  full gam (GenericMsg fc x) = pure (GenericMsg fc x)
-  full gam (GenericMsgSol fc x y z) = pure (GenericMsgSol fc x y z)
-  full gam (TTCError x) = pure (TTCError x)
-  full gam (FileErr x y) = pure (FileErr x y)
-  full gam (CantFindPackage x) = pure (CantFindPackage x)
-  full gam (LazyImplicitFunction fc) = pure (LazyImplicitFunction fc)
-  full gam (LazyPatternVar fc) = pure (LazyPatternVar fc)
-  full gam (LitFail fc) = pure (LitFail fc)
-  full gam (LexFail fc x) = pure (LexFail fc x)
-  full gam (ParseFail xs) = pure (ParseFail xs)
-  full gam (ModuleNotFound fc x) = pure (ModuleNotFound fc x)
-  full gam (CyclicImports xs) = pure (CyclicImports xs)
-  full gam ForceNeeded = pure ForceNeeded
-  full gam (InternalError x) = pure (InternalError x)
-  full gam ProgramRefused = pure ProgramRefused
-  full gam (Unsupported fc r) = pure (Unsupported fc r)
-  full gam (UserError x) = pure (UserError x)
-  full gam (BadMultiline fc x) = pure (BadMultiline fc x)
-  full gam (FailingDidNotFail fc) = pure (FailingDidNotFail fc)
-  full gam (FailingWrongError fc x (e ::: es))
-      = do e' <- full gam e
-           pure (FailingWrongError fc x (e' ::: !(errors es)))
-    where
-      errors : List Error -> Core (List Error)
-      errors [] = pure []
-      errors (err :: errs) = pure (!(full gam err) :: !(errors errs))
-  full gam (InType fc n err) = InType fc <$> full gam n <*> full gam err
-  full gam (InCon n err) = InCon <$> traverse (full gam) n <*> full gam err
-  full gam (InLHS fc n err) = InLHS fc <$> full gam n <*> full gam err
-  full gam (InRHS fc n err) = InRHS fc <$> full gam n <*> full gam err
-  full gam (WarningAsError wrn) = WarningAsError <$> full gam wrn
-  full gam (OperatorBindingMismatch fc expected actual (Left opName) rhs candidates)
-      = OperatorBindingMismatch fc expected actual
-          <$> (Left <$> full gam opName) <*> pure rhs <*> pure candidates
-  full gam (OperatorBindingMismatch fc expected actual (Right opName) rhs candidates)
-      = OperatorBindingMismatch fc expected actual
-          <$> (Right <$> full gam opName) <*> pure rhs <*> pure candidates
-
-  resolved gam (Fatal err) = Fatal <$> resolved gam err
-  resolved _ (CantConvert fc gam rho s t)
-    = CantConvert fc gam <$> resolved gam rho <*> resolved gam s <*> resolved gam t
-  resolved _ (CantSolveEq fc gam rho s t)
-    = CantSolveEq fc gam <$> resolved gam rho <*> resolved gam s <*> resolved gam t
-  resolved gam (PatternVariableUnifies fc fct rho n s)
-    = PatternVariableUnifies fc fct <$> resolved gam rho <*> resolved gam n <*> resolved gam s
-  resolved gam (CyclicMeta fc rho n s)
-    = CyclicMeta fc <$> resolved gam rho <*> resolved gam n <*> resolved gam s
-  resolved _ (WhenUnifying fc gam rho s t err)
-    = WhenUnifying fc gam <$> resolved gam rho <*> resolved gam s <*> resolved gam t <*> resolved gam err
-  resolved gam (ValidCase fc rho (Left tm))
-    = ValidCase fc <$> resolved gam rho <*> (Left <$> resolved gam tm)
-  resolved gam (ValidCase fc rho (Right err))
-    = ValidCase fc <$> resolved gam rho <*> (Right <$> resolved gam err)
-  resolved gam (UndefinedName fc n) = UndefinedName fc <$> resolved gam n
-  resolved gam (InvisibleName fc n mns) = InvisibleName fc <$> resolved gam n <*> pure mns
-  resolved gam (BadTypeConType fc n) = BadTypeConType fc <$> resolved gam n
-  resolved gam (BadDataConType fc n n') = BadDataConType fc <$> resolved gam n <*> resolved gam n'
-  resolved gam (NotCovering fc n cov) = NotCovering fc <$> resolved gam n <*> resolved gam cov
-  resolved gam (NotTotal fc n pr) = NotTotal fc <$> resolved gam n <*> resolved gam pr
-  resolved gam ImpossibleCase = pure ImpossibleCase
-  resolved gam (LinearUsed fc k n) = LinearUsed fc k <$> resolved gam n
-  resolved gam (LinearMisuse fc n x y) = LinearMisuse fc <$> resolved gam n <*> pure x <*> pure y
-  resolved gam (BorrowPartial fc rho s t) = BorrowPartial fc <$> resolved gam rho <*> resolved gam s <*> resolved gam t
-  resolved gam (BorrowPartialType fc rho s) = BorrowPartialType fc <$> resolved gam rho <*> resolved gam s
-  resolved gam (AmbiguousName fc xs) = AmbiguousName fc <$> traverse (resolved gam) xs
-  resolved gam (AmbiguousElab fc rho xs)
-    = AmbiguousElab fc <$> resolved gam rho <*> traverse (\ (gam, t) => (gam,) <$> resolved gam t) xs
-  resolved gam (AmbiguousSearch fc rho s xs)
-    = AmbiguousSearch fc <$> resolved gam rho <*> resolved gam s <*> traverse (resolved gam) xs
-  resolved gam (AllFailed xs) = AllFailed <$> failed xs
-    where
-      failed : List (Maybe Name, Error) -> Core (List (Maybe Name, Error))
-      failed [] = pure []
-      failed ((mn, err) :: es)
-          = do mn' <- traverseOpt (resolved gam) mn
-               err' <- resolved gam err
-               pure ((mn', err') :: !(failed es))
-  resolved gam (RecordTypeNeeded fc rho) = RecordTypeNeeded fc <$> resolved gam rho
-  resolved gam (DuplicatedRecordUpdatePath fc xs) = pure (DuplicatedRecordUpdatePath fc xs)
-  resolved gam (NotRecordField fc x mn) = NotRecordField fc x <$> traverseOpt (resolved gam) mn
-  resolved gam (NotRecordType fc n) = NotRecordType fc <$> resolved gam n
-  resolved gam (IncompatibleFieldUpdate fc xs) = pure (IncompatibleFieldUpdate fc xs)
-  resolved gam (InvalidArgs fc rho xs s) = InvalidArgs fc <$> resolved gam rho <*> traverse (resolved gam) xs <*> resolved gam s
-  resolved gam (TryWithImplicits fc rho xs)
-    = TryWithImplicits fc <$> resolved gam rho
-       <*> for xs (\ (n, t) => (,) <$> resolved gam n <*> resolved gam t)
-  resolved gam (BadUnboundImplicit fc rho n s) = BadUnboundImplicit fc <$> resolved gam rho <*> resolved gam n <*> resolved gam s
-  resolved _ (CantSolveGoal fc gam rho s Nothing)
-    = CantSolveGoal fc gam <$> resolved gam rho <*> resolved gam s <*> pure Nothing
-  resolved _ (CantSolveGoal fc gam rho s (Just err))
-    = CantSolveGoal fc gam <$> resolved gam rho <*> resolved gam s <*> (Just <$> resolved gam err)
-  resolved gam (DeterminingArg fc n x rho s)
-    = DeterminingArg fc <$> resolved gam n <*> pure x <*> resolved gam rho <*> resolved gam s
-  resolved _ (GrowingSearch fc gam e l hs)
-    = GrowingSearch fc gam <$> resolved gam e <*> resolved gam l <*> traverse (resolved gam) hs
-  resolved gam (UnsolvedHoles xs) = UnsolvedHoles <$> traverse (traversePair (resolved gam)) xs
-  resolved gam (CantInferArgType fc rho n n1 s)
-    = CantInferArgType fc <$> resolved gam rho <*> resolved gam n <*> resolved gam n1 <*> resolved gam s
-  resolved gam (SolvedNamedHole fc rho n s) = SolvedNamedHole fc <$> resolved gam rho <*> resolved gam n <*> resolved gam s
-  resolved gam (VisibilityError fc x n y n1) = VisibilityError fc x <$> resolved gam n <*> pure y <*> resolved gam n1
-  resolved gam (NonLinearPattern fc n) = NonLinearPattern fc <$> resolved gam  n
-  resolved gam (BadPattern fc n) = BadPattern fc <$> resolved gam n
-  resolved gam (NoDeclaration fc n) = NoDeclaration fc <$> resolved gam n
-  resolved gam (AlreadyDefined fc n) = AlreadyDefined fc <$> resolved gam n
-  resolved gam (NotFunctionType fc rho s) = NotFunctionType fc <$> resolved gam rho <*> resolved gam s
-  resolved gam (RewriteNoChange fc rho s t) = RewriteNoChange fc <$> resolved gam rho <*> resolved gam s <*> resolved gam t
-  resolved gam (NotRewriteRule fc rho s) = NotRewriteRule fc <$> resolved gam rho <*> resolved gam s
-  resolved gam (CaseCompile fc n x) = CaseCompile fc <$> resolved gam n <*> resolved gam x
-  resolved gam (MatchTooSpecific fc rho s) = MatchTooSpecific fc <$> resolved gam rho <*> resolved gam s
-  resolved gam (BadDotPattern fc rho x s t)
-    = BadDotPattern fc <$> resolved gam rho <*> pure x <*> resolved gam s <*> resolved gam t
-  resolved gam (BadImplicit fc x) = pure (BadImplicit fc x)
-  resolved gam (GenericMsg fc x) = pure (GenericMsg fc x)
-  resolved gam (GenericMsgSol fc x y z) = pure (GenericMsgSol fc x y z)
-  resolved gam (TTCError x) = pure (TTCError x)
-  resolved gam (FileErr x y) = pure (FileErr x y)
-  resolved gam (CantFindPackage x) = pure (CantFindPackage x)
-  resolved gam (LazyImplicitFunction fc) = pure (LazyImplicitFunction fc)
-  resolved gam (LazyPatternVar fc) = pure (LazyPatternVar fc)
-  resolved gam (LitFail fc) = pure (LitFail fc)
-  resolved gam (LexFail fc x) = pure (LexFail fc x)
-  resolved gam (ParseFail xs) = pure (ParseFail xs)
-  resolved gam (ModuleNotFound fc x) = pure (ModuleNotFound fc x)
-  resolved gam (CyclicImports xs) = pure (CyclicImports xs)
-  resolved gam ForceNeeded = pure ForceNeeded
-  resolved gam (InternalError x) = pure (InternalError x)
-  resolved gam ProgramRefused = pure ProgramRefused
-  resolved gam (Unsupported fc r) = pure (Unsupported fc r)
-  resolved gam (UserError x) = pure (UserError x)
-  resolved gam (BadMultiline fc x) = pure (BadMultiline fc x)
-  resolved gam (FailingDidNotFail fc) = pure (FailingDidNotFail fc)
-  resolved gam (FailingWrongError fc x (e ::: es))
-      = do e' <- resolved gam e
-           pure (FailingWrongError fc x (e' ::: !(errors es)))
-    where
-      errors : List Error -> Core (List Error)
-      errors [] = pure []
-      errors (err :: errs) = pure (!(resolved gam err) :: !(errors errs))
-  resolved gam (InType fc n err) = InType fc <$> resolved gam n <*> resolved gam err
-  resolved gam (InCon n err) = InCon <$> traverse (resolved gam) n <*> resolved gam err
-  resolved gam (InLHS fc n err) = InLHS fc <$> resolved gam n <*> resolved gam err
-  resolved gam (InRHS fc n err) = InRHS fc <$> resolved gam n <*> resolved gam err
-  resolved gam (WarningAsError wrn) = WarningAsError <$> resolved gam wrn
-  resolved gam (OperatorBindingMismatch fc expected actual (Left opName) rhs candidates)
-      = OperatorBindingMismatch fc expected actual
-          <$> (Left <$> resolved gam opName) <*> pure rhs <*> pure candidates
-  resolved gam (OperatorBindingMismatch fc expected actual (Right opName) rhs candidates)
-      = OperatorBindingMismatch fc expected actual
-          <$> (Right <$> resolved gam opName) <*> pure rhs <*> pure candidates
+  full = onNamesError ToFull
+  resolved = onNamesError ToResolved
 
 export
 HasNames Totality where
@@ -1246,6 +1178,12 @@ record ModuleFiles where
   found : IntMap CheckedFile
   identified : IntMap IdentifiedFile
   reached : IntMap ReadUnimported
+  -- Of each module whose names `holders` has, by its number, its imports.
+  importsOf : IntMap (List ModuleIdent)
+  -- The modules whose files hold each name a user wrote.
+  holders : NameMap (List ModuleIdent)
+  -- Two modules that each define a name, neither reading the other.
+  clashes : List (Name, ModuleIdent, ModuleIdent)
 
 %prefix_record_projections on
 
@@ -1266,6 +1204,7 @@ record Defs where
   gamma : Context
   mutData : List Name -- Currently declared but undefined data types
   currentNS : Namespace -- namespace for current definitions
+  ownNS : Namespace -- the checked file's own, which no other file has
   nestedNS : List Namespace -- other nested namespaces we can look in
   options : Options
   toSave : NameMap ()
@@ -1328,6 +1267,7 @@ initDefsWith ids files work
            { gamma = gam
            , mutData = []
            , currentNS = mainNS
+           , ownNS = mainNS
            , nestedNS = []
            , options = opts
            , toSave = empty
@@ -1353,7 +1293,7 @@ export
 initDefs : Core Defs
 initDefs
     = do ids <- newRef Interned !(coreLift seededSession)
-         files <- newRef Files (MkModuleFiles empty 0 empty empty empty)
+         files <- newRef Files (MkModuleFiles empty 0 empty empty empty empty empty [])
          work <- newRef Tally (MkWorkDone 0 0 0 0 0)
          initDefsWith ids files work
 
@@ -1562,14 +1502,17 @@ addDef n def
          put Ctxt ({ gamma := gam' } defs)
          pure idx
 
+writeEntry : {auto c : Ref Ctxt Defs} -> Name -> ContextEntry -> Core Int
+writeEntry n entry
+    = do defs <- get Ctxt
+         (idx, gam') <- addEntry n entry (gamma defs)
+         put Ctxt ({ gamma := gam' } defs)
+         pure idx
+
 export
 addContextEntry : {auto c : Ref Ctxt Defs} ->
                   ModuleNumber -> FileTables -> Name -> Binary -> Core Int
-addContextEntry m tables n def
-    = do defs <- get Ctxt
-         (idx, gam') <- addEntry n (Coded m n tables def) (gamma defs)
-         put Ctxt ({ gamma := gam' } defs)
-         pure idx
+addContextEntry m tables n def = writeEntry n (Coded m n tables def)
 
 export
 addContextAlias : {auto c : Ref Ctxt Defs} ->
@@ -1826,24 +1769,28 @@ prettyName (WithBlock outer idx)
 prettyName (NS ns n) = prettyName n
 prettyName n = pure (show n)
 
-export
-setIsEscapeHatch : {auto c : Ref Ctxt Defs} ->
-  FC -> Name -> Core ()
-setIsEscapeHatch fc n
+-- The definition `n` names, which there must be.
+definitionOf : {auto c : Ref Ctxt Defs} -> FC -> Name -> Core GlobalDef
+definitionOf fc n
     = do defs <- get Ctxt
          Just def <- lookupCtxtExact n (gamma defs)
               | Nothing => throw (UndefinedName fc n)
-         ignore $ addDef n ({ isEscapeHatch := True } def)
+         pure def
+
+-- What is recorded of a definition there is: it defines nothing, so it is
+-- written past the check of a new one (`addCtxt`).
+changeDef : {auto c : Ref Ctxt Defs} -> FC -> Name -> (GlobalDef -> GlobalDef) -> Core ()
+changeDef fc n change = ignore $ writeEntry n (Decoded (change !(definitionOf fc n)))
+
+export
+setIsEscapeHatch : {auto c : Ref Ctxt Defs} ->
+  FC -> Name -> Core ()
+setIsEscapeHatch fc n = changeDef fc n { isEscapeHatch := True }
 
 export
 setFlag : {auto c : Ref Ctxt Defs} ->
         FC -> Name -> DefFlag -> Core ()
-setFlag fc n fl
-    = do defs <- get Ctxt
-         Just def <- lookupCtxtExact n (gamma defs)
-              | Nothing => throw (UndefinedName fc n)
-         let flags' = fl :: filter (/= fl) (flags def)
-         ignore $ addDef n ({ flags := flags' } def)
+setFlag fc n fl = changeDef fc n { flags $= \fs => fl :: filter (/= fl) fs }
 
 export
 setNameFlag : {auto c : Ref Ctxt Defs} ->
@@ -1858,74 +1805,41 @@ setNameFlag fc n fl
 export
 unsetFlag : {auto c : Ref Ctxt Defs} ->
             FC -> Name -> DefFlag -> Core ()
-unsetFlag fc n fl
-    = do defs <- get Ctxt
-         Just def <- lookupCtxtExact n (gamma defs)
-              | Nothing => throw (UndefinedName fc n)
-         let flags' = filter (/= fl) (flags def)
-         ignore $ addDef n ({ flags := flags' } def)
+unsetFlag fc n fl = changeDef fc n { flags $= filter (/= fl) }
 
 export
 hasFlag : {auto c : Ref Ctxt Defs} ->
           FC -> Name -> DefFlag -> Core Bool
-hasFlag fc n fl
-    = do defs <- get Ctxt
-         Just def <- lookupCtxtExact n (gamma defs)
-              | Nothing => throw (UndefinedName fc n)
-         pure (fl `elem` flags def)
+hasFlag fc n fl = pure (fl `elem` flags !(definitionOf fc n))
 
 export
 hasSetTotal : {auto c : Ref Ctxt Defs} -> FC -> Name -> Core Bool
-hasSetTotal fc n
-    = do defs <- get Ctxt
-         Just def <- lookupCtxtExact n (gamma defs)
-             | Nothing => throw (UndefinedName fc n)
-         pure $ isJust $ findSetTotal def.flags
+hasSetTotal fc n = pure $ isJust $ findSetTotal (flags !(definitionOf fc n))
 
 export
 setSizeChange : {auto c : Ref Ctxt Defs} ->
                 FC -> Name -> List SCCall -> Core ()
-setSizeChange loc n sc
-    = do defs <- get Ctxt
-         Just def <- lookupCtxtExact n (gamma defs)
-              | Nothing => throw (UndefinedName loc n)
-         ignore $ addDef n ({ sizeChange := sc } def)
+setSizeChange loc n sc = changeDef loc n { sizeChange := sc }
 
 export
 setCovering : {auto c : Ref Ctxt Defs} ->
               FC -> Name -> Covering -> Core ()
-setCovering loc n tot
-    = do defs <- get Ctxt
-         Just def <- lookupCtxtExact n (gamma defs)
-              | Nothing => throw (UndefinedName loc n)
-         ignore $ addDef n ({ totality->isCovering := tot } def)
+setCovering loc n tot = changeDef loc n { totality->isCovering := tot }
 
 export
 setTerminating : {auto c : Ref Ctxt Defs} ->
                  FC -> Name -> Terminating -> Core ()
-setTerminating loc n tot
-    = do defs <- get Ctxt
-         Just def <- lookupCtxtExact n (gamma defs)
-              | Nothing => throw (UndefinedName loc n)
-         ignore $ addDef n ({ totality->isTerminating := tot } def)
+setTerminating loc n tot = changeDef loc n { totality->isTerminating := tot }
 
 export
 getTotality : {auto c : Ref Ctxt Defs} ->
               FC -> Name -> Core Totality
-getTotality loc n
-    = do defs <- get Ctxt
-         Just def <- lookupCtxtExact n (gamma defs)
-              | Nothing => throw (UndefinedName loc n)
-         pure $ totality def
+getTotality loc n = totality <$> definitionOf loc n
 
 export
 setVisibility : {auto c : Ref Ctxt Defs} ->
                 FC -> Name -> Visibility -> Core ()
-setVisibility fc n vis
-    = do defs <- get Ctxt
-         Just def <- lookupCtxtExact n (gamma defs)
-              | Nothing => throw (UndefinedName fc n)
-         ignore $ addDef n ({ visibility := specified vis } def)
+setVisibility fc n vis = changeDef fc n { visibility := specified vis }
 
 public export
 record SearchData where
@@ -2172,25 +2086,18 @@ withExtendedNS ns act
 export
 inCurrentNS : {auto c : Ref Ctxt Defs} ->
               Name -> Core Name
-inCurrentNS (UN n)
+inCurrentNS n
     = do defs <- get Ctxt
-         pure (NS (currentNS defs) (UN n))
-inCurrentNS n@(CaseBlock {})
-    = do defs <- get Ctxt
-         pure (NS (currentNS defs) n)
-inCurrentNS n@(WithBlock {})
-    = do defs <- get Ctxt
-         pure (NS (currentNS defs) n)
-inCurrentNS n@(Nested {})
-    = do defs <- get Ctxt
-         pure (NS (currentNS defs) n)
-inCurrentNS n@(MN {})
-    = do defs <- get Ctxt
-         pure (NS (currentNS defs) n)
-inCurrentNS n@(DN {})
-    = do defs <- get Ctxt
-         pure (NS (currentNS defs) n)
-inCurrentNS n = pure n
+         pure $ case n of
+              NS {} => n
+              PV {} => n
+              Resolved _ => n
+              -- Two files may share a namespace, a header and an owner and
+              -- number alike, so what is generated names the file it is from.
+              CaseBlock {} => NS (ownNS defs) n
+              WithBlock {} => NS (ownNS defs) n
+              Nested at inner => NS (currentNS defs) (Nested at (NS (ownNS defs) inner))
+              _ => NS (currentNS defs) n
 
 export
 setVisible : {auto c : Ref Ctxt Defs} ->

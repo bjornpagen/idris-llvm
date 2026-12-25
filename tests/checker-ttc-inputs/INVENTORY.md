@@ -12,7 +12,7 @@ cyclic or stale installed dependency fails the check before lowering.
 
 | Tag | Field | Encoding | Why It Affects Output / Validity |
 |---|---|---|---|
-| `0x01` | Format & Schema Version | `U64 LE` `ttcVersion` (`1_2026_12_21_00`) + `U32 LE` `buildKeySchemaVersion` (`1`) | Invalidates cached TTCs across TTC format or key-schema changes. |
+| `0x01` | Format & Schema Version | `U64 LE` `ttcVersion` (`1_2026_12_24_00`) + `U32 LE` `buildKeySchemaVersion` (`1`) | Invalidates cached TTCs across TTC format or key-schema changes. |
 | `0x02` | Resolved `ModuleIdent` | `U64 LE` byte len + UTF-8 canonical module name | Module name vs file name check, namespace qualification, and `PhysicalIdrSrc` locations depend on the resolved module identity. |
 | `0x03` | Literate Source Class | `U8` (`0` plain `.idr`, `1` `.lidr`, `2` `.md`, `3` `.org`, `4` `.tex`, `5` `.typ`) | `isLitFile` changes which lines the lexer parses as Idris code; raw filesystem path/mtime is excluded so moving build roots never causes false misses while changing literate mode always invalidates. |
 | `0x04` | Exact Logical Source Bytes | `U64 LE` `sourceLen sb` + borrowed slice `[0, sourceLen sb)` directly from `SourceBuf` | Exact program text hashed zero-copy without trailing 16-byte `0x00` parser sentinels or UTF-8 re-encoding. |

@@ -17,7 +17,9 @@ import Hash.KT128.Raw
 import Idris.Syntax.Pragmas
 
 import Data.Buffer
+import Data.List
 import Data.Maybe
+import Data.SortedMap
 import System
 import System.Escape
 import System.File
@@ -44,7 +46,7 @@ import public Libraries.Utils.Binary
 ||| blob (`writeTTCFile`), which upstream's do not.
 export
 ttcVersion : Int
-ttcVersion = 1_2026_12_21_00
+ttcVersion = 1_2026_12_24_00
 
 export
 checkTTCVersion : String -> Int -> Int -> Core ()
@@ -504,10 +506,13 @@ encodeTTCWithKey extradata bkey depDigs hadWarnings
 ||| Tables, byte offsets and lazy definitions belong to one image. Replacing
 ||| that image invalidates them even when the module number stays the same.
 replaceImage : ModuleNumber -> Maybe CheckedFile -> ModuleFiles -> ModuleFiles
-replaceImage m image =
-    { found $= maybe (delete m.number) (insert m.number) image
-    , identified $= delete m.number
-    , reached $= delete m.number }
+replaceImage m image files =
+    let files = { found $= maybe (delete m.number) (insert m.number) image
+                , identified $= delete m.number
+                , reached $= delete m.number } files in
+    case lookup m.number files.importsOf of
+         Nothing => files
+         Just _ => { importsOf := empty, holders := empty, clashes := [] } files
 
 ||| Encode a checked module into an immutable in-memory TTC `Binary` image.
 export
@@ -570,22 +575,84 @@ addGlobalDef modns m tables asm (n, def)
                         (\ p => do x <- decode (gamma defs) KeepsCoded (snd p)
                                    pure (Just x))
                         codedentry
-         unless (completeDef entry) $
+         unless (maybe False (isDefined . definition) entry) $
            ignore $ addContextEntry m tables n def
 
          whenJust asm $ \ as => addContextAlias (asName modns as n) n
 
+foundFile : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Core CheckedFile
+foundFile m
+    = do defs <- get Ctxt
+         number <- moduleNumber defs.files m
+         Just checked <- lookup number.number . (.found) <$> get Files @{defs.files}
+           | Nothing => throw (ModuleNotFound emptyFC m)
+         pure checked
+
+-- Whether a module imports another, itself or through what it imports.
+reads : ModuleFiles -> ModuleIdent -> ModuleIdent -> Bool
+reads files from to = go empty [from]
   where
-    -- If the definition already exists, don't overwrite it with an empty
-    -- definition or hole. This might happen if a function is declared in one
-    -- module and defined in another.
-    completeDef : Maybe GlobalDef -> Bool
-    completeDef Nothing = False
-    completeDef (Just def)
-        = case definition def of
-               None => False
-               Hole {} => False
-               _ => True
+    go : SortedMap ModuleIdent () -> List ModuleIdent -> Bool
+    go seen [] = False
+    go seen (m :: ms)
+        = if isJust (lookup m seen) then go seen ms else
+          let next = fromMaybe [] (lookup m files.numbers >>= \k => lookup k.number files.importsOf) in
+              elem to next || go (insert m () seen) (next ++ ms)
+
+-- Adds the names a module's file holds to the session's `holders`, once a
+-- session and after those of the modules it imports. Another module that
+-- holds one is read by this one, which defines what that one declares; or
+-- both hold a copy of one hole (`saveMetas`), of a module both read; or the
+-- name has two definitions.
+holdNames : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Core ()
+holdNames m
+    = do checked <- foundFile m
+         defs <- get Ctxt
+         files <- get Files @{defs.files}
+         let Nothing = lookup checked.numbered.number files.importsOf
+           | Just _ => pure ()
+         file <- readDefinitionsWith defs.files defs.gamma.idents checked
+         let imports = map path file.imports
+         traverse_ holdNames imports
+         update Files @{defs.files} { importsOf $= insert checked.numbered.number imports }
+         traverse_ (hold defs) (filter (isJust . userNameRoot) (map fst file.definitions))
+  where
+    isHoleOf : Defs -> Name -> ModuleIdent -> Core Bool
+    isHoleOf defs n o
+        = do checked <- foundFile o
+             file <- readDefinitionsWith defs.files defs.gamma.idents checked
+             def <- traverseOpt (decode defs.gamma KeepsCoded . Coded checked.numbered n file.tables)
+                                (lookup n file.definitions)
+             pure $ case definition <$> def of
+                         Just (Hole {}) => True
+                         _ => False
+
+    hold : Defs -> Name -> Core ()
+    hold defs n
+        = do files <- get Files @{defs.files}
+             let others = fromMaybe [] (lookup n files.holders)
+             traverse_ (\o => unless (reads files m o) $
+                 do let both = filter (\h => reads files m h && reads files o h) others
+                    False <- anyM (isHoleOf defs n) both
+                      | True => pure ()
+                    update Files @{defs.files} { clashes $= ((n, m, o) ::) }) others
+             update Files @{defs.files} { holders $= insert n (m :: others) }
+
+||| Takes `modules`, all the checked module imports or reaches, as its
+||| program, and refuses it where two of them define one name.
+export
+holdProgram : {auto c : Ref Ctxt Defs} -> FC -> List ModuleIdent -> Core ()
+holdProgram loc modules
+    = do traverse_ holdNames modules
+         defs <- get Ctxt
+         files <- get Files @{defs.files}
+         let program = SortedMap.fromList (map (\m => (m, ())) modules)
+         put Ctxt ({ gamma $= { program := program, holders := files.holders } } defs)
+         let within = \m => isJust (lookup m program)
+         let clashes = filter (\(_, m, o) => within m && within o) files.clashes
+         whenJust (head' (sortBy (\x, y => contentOrder (fst x) (fst y)) clashes)) $ \(n, m, o) =>
+           throw (GenericMsg loc (show n ++ " is defined in both " ++ min (show m) (show o)
+                                  ++ " and " ++ max (show m) (show o)))
 
 addTypeHint : {auto c : Ref Ctxt Defs} ->
               FC -> (Name, Name, Bool) -> Core ()
@@ -665,6 +732,7 @@ readTTCAs nestedns loc modNS reexp importAs checked
             step => do
                ttc <- readBody bin hdr ex
                traverse_ (addGlobalDef modNS checked.numbered hdr.ids as) (context ttc)
+               resetFirstEntry
                setNS (currentNS ttc)
                when nestedns $ setNestedNS (nestedNS ttc)
                case step of
@@ -682,7 +750,6 @@ readTTCAs nestedns loc modNS reexp importAs checked
                  _ => pure ()
 
                when (not reexp) clearSavedHints
-               resetFirstEntry
 
                update UST { nextName := nextVar ttc }
                pure (loading, ex, hdr.dependencies, hdr.depDigests)

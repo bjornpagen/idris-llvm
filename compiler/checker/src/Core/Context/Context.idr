@@ -611,8 +611,7 @@ export
 unimportedEntry : Name -> Unimported -> Maybe ContextEntry
 unimportedEntry n u = lookup n u.definitions
 
-||| A definition of a module walked, as this context decoded it, with what
-||| the termination check found of it.
+||| A definition of a module walked, as this context decoded it.
 export
 decodedUnimported : Name -> GlobalDef -> Unimported -> Unimported
 decodedUnimported n def = { definitions $= insert n (Decoded def) }
@@ -673,5 +672,13 @@ record Context where
     -- them reads of a module it reaches is a fact of the module, which no
     -- restore of a context undoes.
     unimported : IORef Unimported
+    -- What the termination check found of the definitions `unimported` holds.
+    -- It follows from what this context binds, so restoring a context
+    -- restores it, where what was read of their files stays read.
+    reachedVerdicts : NameMap Terminating
+    -- The modules the checked one imports or reaches, by their files, and
+    -- the modules of the session whose files hold each name a user wrote.
+    program : SortedMap ModuleIdent ()
+    holders : NameMap (List ModuleIdent)
 
 %name Context gam

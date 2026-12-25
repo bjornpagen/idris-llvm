@@ -72,7 +72,7 @@ public export
 data NodeOf : Type -> Type where
   SLocal : (isLet : Maybe Bool) -> (idx : Nat) -> NodeOf c
   SRef : NameType -> Name -> NodeOf c
-  SMeta : Name -> Int -> List c -> NodeOf c
+  SMeta : Name -> (heldAt : Maybe Int) -> List c -> NodeOf c
   SBind : Name -> SBinderOf c -> (scope : c) -> NodeOf c
   SApp : (fn : c) -> (arg : c) -> NodeOf c
   SAs : UseSide -> (as : c) -> (pat : c) -> NodeOf c
@@ -236,7 +236,7 @@ hashNodeRaw (SLocal (Just False) i) = stepNodeHash (stepNodeHash 0 (cast i)) 1
 hashNodeRaw (SLocal (Just True) i) = stepNodeHash (stepNodeHash 0 (cast i)) 2
 hashNodeRaw (SRef nt n) = stepNodeHash (stepNodeHash 1 (cast (hashName n))) (hashNameType nt)
 hashNodeRaw (SBind x b s) = stepNodeHash (stepNodeHash (stepNodeHash 3 (cast s)) (hashBinder b)) (cast (hashName x))
-hashNodeRaw (SMeta n i xs) = hashNatList (stepNodeHash (stepNodeHash 2 (cast i)) (cast (hashName n))) xs
+hashNodeRaw (SMeta n _ xs) = hashNatList (stepNodeHash 2 (cast (hashName n))) xs
 hashNodeRaw (SAs u a p) = stepNodeHash (stepNodeHash (stepNodeHash 5 (cast p)) (cast a)) (useTag u)
 hashNodeRaw (SDelayed r t) = stepNodeHash (stepNodeHash 6 (cast t)) (lazyTag r)
 hashNodeRaw (SDelay d ty t) = stepNodeHash (stepNodeHash (stepNodeHash (stepNodeHash 7 (cast t)) (cast ty)) (lazyTag d.reason)) (originTag d.origin)
@@ -727,7 +727,7 @@ mutual
   frozenTerm (Ref fc nt n) st = intern (SRef nt n) 1 0 (locate fc st)
   frozenTerm (Meta fc n i args) st
       = let MkPart st1 is ns bs = frozenTerms args (locate fc st) in
-            intern (SMeta n i is) (S ns) bs st1
+            intern (SMeta n (Just i) is) (S ns) bs st1
   frozenTerm (Bind fc x b sc) st
       = let MkPart st1 b' nb bb = frozenBinder b (locate fc st)
             MkPart st2 s ns bs = frozenTerm sc st1 in
@@ -736,6 +736,8 @@ mutual
       = let MkPart st1 i n b = frozenTerm f (locate fc st)
             MkPart st2 j m c = frozenTerm a st1 in
             intern (SApp i j) (S (n + m)) (maximum b c) st2
+  -- A hole its clause has bound names nothing outside the clause.
+  frozenTerm (As _ _ (Meta _ (PV _ _) _ _) p) st = frozenTerm p st
   frozenTerm (As fc u a p) st
       = let MkPart st1 i n b = frozenTerm a (locate fc st)
             MkPart st2 j m c = frozenTerm p st1 in
@@ -1020,9 +1022,10 @@ mutual
       = let 0 own = ownSlot (replace {p = \k => LTE (slot + k) (locCount a)} laid fits) in
             Ref (locAt a (natToFinLT slot {prf = fst own})) nt n
   decodeAt a s m acc b within slot fits (SMeta n i xs) laid held
-      = let 0 own = ownSlot (replace {p = \k => LTE (slot + k) (locCount a)} laid fits) in
-            Meta (locAt a (natToFinLT slot {prf = fst own})) n i
-                 (decodeAll a s m acc b within xs (onlySmaller laid) held (S slot) (snd own))
+      = let 0 own = ownSlot (replace {p = \k => LTE (slot + k) (locCount a)} laid fits)
+            loc = locAt a (natToFinLT slot {prf = fst own})
+            args = decodeAll a s m acc b within xs (onlySmaller laid) held (S slot) (snd own) in
+            maybe (apply loc (Ref loc Func n) args) (\at => Meta loc n at args) i
   decodeAt a s m acc b within slot fits (SBind x bnd sc) laid held
       = let 0 own = ownSlot (replace {p = \k => LTE (slot + k) (locCount a)} laid fits)
             0 ps = twoParts {o = S slot} (snd own) in

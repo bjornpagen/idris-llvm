@@ -109,7 +109,7 @@ testCorruptAndTruncatedTtc : Budget -> List String -> String -> IO Bool
 testCorruptAndTruncatedTtc budget cli tmp = inDir tmp "corrupt" $ \dir => do
   writeT02 dir "1" "1"
   True <- expectReq budget cli "corrupt" dir ["--total"] (\rc, _ => rc == 0) "initial build failed" | False => pure False
-  let viaTtc = dir ++ "/out.uir.idris-build/ttc/12026122100/Via.ttc"
+  let viaTtc = dir ++ "/out.uir.idris-build/ttc/12026122400/Via.ttc"
   True <- exists viaTtc | False => issue "corrupt" ("expected TTC at " ++ viaTtc)
   -- (a) Truncate Via.ttc -> must rebuild cleanly and still catch invalid Leaf=2!
   writeStr viaTtc "TT2short"
@@ -160,7 +160,7 @@ testDeletedImport budget cli tmp = inDir tmp "delimp" $ \dir => do
   writeT02 dir "1" "1"
   True <- expectReq budget cli "delimp" dir ["--total"] (\rc, _ => rc == 0) "initial build failed" | False => pure False
   ignore (removeFile (dir ++ "/Leaf.idr"))
-  ignore (removeFile (dir ++ "/out.uir.idris-build/ttc/12026122100/Leaf.ttc"))
+  ignore (removeFile (dir ++ "/out.uir.idris-build/ttc/12026122400/Leaf.ttc"))
   expectReq budget cli "delimp" dir ["--total"] (\rc, _ => rc /= 0) "deleted Leaf module was still accepted via stale Via/Main TTC!"
 
 -- 7. Resident snapshot checker adversarial suite against hosted checker packages
