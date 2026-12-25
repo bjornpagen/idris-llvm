@@ -145,6 +145,14 @@ ctorShellForCod fc tm cod = do
 indexOf : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> LocalEnv vars -> (Term vars, Maybe ClosedTerm) -> Core ClosedTerm
 indexOf lenv (a, made) = maybe (maskIndicesClosed False (substStaticEnv lenv a)) pure made
 
+-- No layout is read from the type of an erased binder that nothing past it
+-- mentions. What only such a type names is never evaluated.
+unread : Term vs -> Term vs
+unread (Bind fc x (Pi pfc rig info dom) sc) =
+  let rest = unread sc; spare = isErased rig && isJust (shrink rest (Drop Refl))
+  in Bind fc x (Pi pfc rig info (if spare then Erased fc Placeholder else dom)) rest
+unread ty = ty
+
 ||| Check whether bound variable 0 in `cod` is representation-relevant after
 ||| substituting any immediately following erased static-domain call arguments.
 ||| Those arguments come back with the indices this made.
@@ -378,6 +386,12 @@ prepareLambdaBody = prepareStaticGo 1
 -- a value from values. This covers dictionaries and eta-reduced aliases.
 data Formation = PartialFn | ReadyData | Executes
 
+total
+isValue : Formation -> Bool
+isValue PartialFn = True
+isValue ReadyData = True
+isValue Executes = False
+
 export total
 opaqueProducer : List Name -> Name -> Bool
 opaqueProducer seen n =
@@ -600,27 +614,22 @@ mutual
     (Bind _ _ (Lam {}) body, []) => case extra of
       Z => pure PartialFn
       S k => formedTerm seen k body
-    (Bind _ _ (Lam _ rig _ _) body, a :: rest) => do
-      True <- (if isErased rig then pure True else valueField seen a) | False => pure Executes
-      formedTerm seen extra (foldl (App EmptyFC) (subst a body) rest)
-    (Bind _ _ (Let _ rig val _) body, []) => do
-      True <- (if isErased rig then pure True else valueField seen val) | False => pure Executes
-      formedTerm seen extra body
-    (Bind _ _ (PLet _ rig val _) body, []) => do
-      True <- (if isErased rig then pure True else valueField seen val) | False => pure Executes
-      formedTerm seen extra body
+    (Bind _ _ (Lam _ rig _ _) body, a :: rest) => given rig a (foldl (App EmptyFC) (subst a body) rest)
+    (Bind _ _ (Let _ rig val _) body, []) => given rig val body
+    (Bind _ _ (PLet _ rig val _) body, []) => given rig val body
     (Local {}, []) => pure (if extra == 0 then ReadyData else Executes)
     _ => do ready <- inertField 0 LNil t
             pure (if extra == 0 && ready then ReadyData else Executes)
     where
+      given : RigCount -> Term vs -> Term xs -> Core Formation
+      given rig v next = if !(if isErased rig then pure True else valueField seen v) then formedTerm seen extra next else pure Executes
+
       literal : Name -> List (Term vs) -> Maybe Integer
       literal full [n] = evalClosedNat (App EmptyFC (Ref EmptyFC Func full) n)
       literal _ _ = Nothing
 
   valueField : {auto c : Ref Ctxt Defs} -> List Name -> Term vs -> Core Bool
-  valueField seen t = do
-    Executes <- formedTerm seen 0 t | _ => pure True
-    pure False
+  valueField seen t = isValue <$> formedTerm seen 0 t
 
 -- Type readback is not an evaluator for stored data. Admit its
 -- constructor shell as a value only when the original live fields
@@ -631,28 +640,13 @@ constructorTree tm = case unwindApp tm of
     if length args == ar then inertArgs constructorTree cn args else pure False
   _ => pure False
 
--- A saturated call must happen before supplying its result. Only a
--- prefix known to form a value can disappear as an execution boundary.
-data Activation : (0 result : Formation) -> Type where
-  Invoke : Activation Executes
-  Formed : {0 result : Formation} -> (0 ready : Not (result = Executes)) -> Activation result
-
-total
-activation : (result : Formation) -> Activation result
-activation Executes = Invoke
-activation PartialFn = Formed (\case Refl impossible)
-activation ReadyData = Formed (\case Refl impossible)
-
 -- Lowering a full spine prepays its extra arguments. The proper prefixes
 -- must already be values after consuming their inputs, including the
 -- initial saturated call. Otherwise preserve ordinary application order.
 export
 canApplyBefore : {auto c : Ref Ctxt Defs} -> GlobalDef -> List (Term vs) -> List (Term vs) -> Core Bool
 canApplyBefore _ _ [] = pure True
-canApplyBefore def args (_ :: more) = do
-  case activation !(formation [] def args (length more)) of
-    Invoke => pure False
-    Formed _ => pure True
+canApplyBefore def args (_ :: more) = isValue <$> formation [] def args (length more)
 
 -- A composed value need not materialise its intermediate functions. The
 -- checked source must be exactly the forward application of the last two
@@ -697,9 +691,7 @@ formedClosure : {auto c : Ref Ctxt Defs} -> Ty -> LocalEnv vs ->
 formedClosure (TClosure _) env tm = do
   False <- hasRuntimeArg env tm | True => pure Nothing
   let value = substStaticEnv env tm
-  case activation !(formedTerm [] 0 value) of
-    Invoke => pure Nothing
-    Formed _ => forward value
+  if !(valueField [] value) then forward value else pure Nothing
 formedClosure _ _ _ = pure Nothing
 
 -- Absence of runtime arguments says nothing about the work done by the
@@ -712,24 +704,22 @@ tryUnfoldStaticApp _ (_ :: _) _ _ = pure Nothing
 tryUnfoldStaticApp def [] args env = do
   let PMDef _ ps body = def.definition | _ => pure Nothing
   let values = map (substStaticEnv env) args
-  case activation !(formation [] def values 0) of
-    Invoke => pure Nothing
-    Formed _ => do
-      Just bindings <- pure (prependLocalsExact ps (map VStatic values) LNil) | Nothing => pure Nothing
-      walkTree body (\leaf, tree => case tree of
-        STerm _ rhs => do
-          let value = substStaticEnv bindings !(leafTerm leaf rhs)
-          pure (Just (fromMaybe value !(forward value)))
-        Case i _ _ [ConCase cn _ fields (STerm _ rhs)] => do
-          -- Match the receiver prepared at argument formation. Only an
-          -- unused, inert reconstruction (or erased let) can disappear.
-          let source :: _ = drop i args | _ => pure Nothing
-          receiver <- substStaticEnv env <$> prepareStatic env source
-          Just (_, members) <- fieldsOf [] cn receiver | _ => pure Nothing
-          Just inner <- pure (prependLocalsExact (fields ++ ps) (map VStatic (members ++ values)) LNil)
-            | Nothing => pure Nothing
-          pure (Just (substStaticEnv inner !(leafTerm leaf rhs)))
-        _ => pure Nothing)
+  True <- isValue <$> formation [] def values 0 | False => pure Nothing
+  Just bindings <- pure (prependLocalsExact ps (map VStatic values) LNil) | Nothing => pure Nothing
+  walkTree body (\leaf, tree => case tree of
+    STerm _ rhs => do
+      let value = substStaticEnv bindings !(leafTerm leaf rhs)
+      pure (Just (fromMaybe value !(forward value)))
+    Case i _ _ [ConCase cn _ fields (STerm _ rhs)] => do
+      -- Match the receiver prepared at argument formation. Only an
+      -- unused, inert reconstruction (or erased let) can disappear.
+      let source :: _ = drop i args | _ => pure Nothing
+      receiver <- substStaticEnv env <$> prepareStatic env source
+      Just (_, members) <- fieldsOf [] cn receiver | _ => pure Nothing
+      Just inner <- pure (prependLocalsExact (fields ++ ps) (map VStatic (members ++ values)) LNil)
+        | Nothing => pure Nothing
+      pure (Just (substStaticEnv inner !(leafTerm leaf rhs)))
+    _ => pure Nothing)
 
 -- The representation of Type carries no bits. Its non-erased producer
 -- must satisfy the same formation rule as any other strict input.
@@ -746,18 +736,10 @@ readyTemplate env rig arg =
     _ => valueField [] arg
   where
     ready : ClosedTerm -> Nat -> Core Bool
-    ready fn n = do
-      Executes <- formedTerm [] n fn | _ => pure True
-      pure False
+    ready fn n = isValue <$> formedTerm [] n fn
     readyWith : ClosedTerm -> List (Term vars) -> Core Bool
-    readyWith fn xs = do
-      hasRt <- anyM (hasRuntimeArg env) xs
-      if hasRt
-        then ready fn (length xs)
-        else do
-          let app = foldl (App EmptyFC) fn (map (substStaticEnv env) xs)
-          Executes <- formedTerm [] 0 app | _ => pure True
-          pure False
+    readyWith fn xs =
+      if !(anyM (hasRuntimeArg env) xs) then ready fn (length xs) else valueField [] (foldl (App EmptyFC) fn (map (substStaticEnv env) xs))
 
 export
 specializeArg : LocalEnv vars -> RigCount -> ClosedTerm -> Term vars -> LowerM Bool
@@ -1218,7 +1200,7 @@ classifyArgs {callee} target fc (S k) opening (actual@(arg, _) :: restArgs) lenv
       in case slot of
            SlotErased => do
              isArrShape <- if mentionsArrayCore cod then isShapeDomain dom else pure False
-             bindL (if isArrShape then ok (True, restArgs) else checkRelWithLater fc cod restArgs lenv) $ \(inType, later) => do
+             bindL (if isArrShape then ok (True, restArgs) else checkRelWithLater fc (unread cod) restArgs lenv) $ \(inType, later) => do
                -- The callee's own type may leave this argument out while a layout its body needs depends on it.
                rel <- if inType || not !(returnsType dom) then pure inType else maybe (pure False) (`bodyReads` S k) callee
                if rel
