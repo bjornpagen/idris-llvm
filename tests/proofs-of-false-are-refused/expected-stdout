@@ -31,3 +31,8 @@ erased-by-tag refused
 erased-by-index accepted
 equation-hides-a-negative refused
 indexed-over-itself accepted
+dot-in-a-clause refused
+dot-in-a-lambda refused
+dot-in-a-local-function refused
+dot-by-a-repeated-name refused
+dot-forced accepted

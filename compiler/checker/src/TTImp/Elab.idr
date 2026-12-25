@@ -32,72 +32,66 @@ findPLetRenames tm = NameMap.empty
 
 -- What the binders of a left-hand side met so far made of its scope,
 -- innermost first: each binder kept, perhaps under a new name, or gone, its
--- variable now the erased term at the binder's place; past the first
--- binder touched, the scope as it was.
+-- variable now the one it named; past the first binder touched, the scope as
+-- it was.
 data Pruned : (xs, ys : Scope) -> Type where
   Untouched : Pruned xs xs
   Kept : Pruned xs ys -> Pruned (n :: xs) (m :: ys)
-  Gone : FC -> Pruned xs ys -> Pruned (n :: xs) ys
+  Gone : Var ys -> Pruned xs ys -> Pruned (n :: xs) ys
 
 keep : Pruned xs ys -> Pruned (n :: xs) (n :: ys)
 keep Untouched = Untouched
 keep pr = Kept pr
 
--- Where a variable went: to the erased term at its binder, or kept.
-prunedVar : Pruned xs ys -> {idx : Nat} -> (0 p : IsVar nm idx xs) -> Either FC (Var ys)
-prunedVar Untouched p = Right (MkVar p)
-prunedVar (Kept pr) First = Right first
+-- Whether a variable's own binder went, and the variable it is now.
+prunedVar : Pruned xs ys -> {idx : Nat} -> (0 p : IsVar nm idx xs) -> (Bool, Var ys)
+prunedVar Untouched p = (False, MkVar p)
+prunedVar (Kept pr) First = (False, first)
 prunedVar (Kept pr) (Later p) = map later (prunedVar pr p)
-prunedVar (Gone fc pr) First = Left fc
-prunedVar (Gone fc pr) (Later p) = prunedVar pr p
+prunedVar (Gone v pr) First = (True, v)
+prunedVar (Gone v pr) (Later p) = prunedVar pr p
 
 -- A term read in the scope its binders made: what nothing touched is
--- shared, the rest rewritten once.
+-- shared, the rest rewritten once. A name that went is on no pattern.
 pruned : Pruned xs ys -> Term xs -> Term ys
 pruned Untouched tm = tm
-pruned pr (Local fc r idx p)
-    = case prunedVar pr p of
-           Left fc' => Erased fc' Placeholder
-           Right v => localOf fc r v
+pruned pr (Local fc r idx p) = localOf fc r (snd (prunedVar pr p))
 pruned pr (Ref fc nt name) = Ref fc nt name
 pruned pr (Meta fc name i args) = Meta fc name i (map (pruned pr) args)
 pruned pr (Bind fc x b scope) = Bind fc x (map (pruned pr) b) (pruned (Kept pr) scope)
 pruned pr (App fc fn arg) = App fc (pruned pr fn) (pruned pr arg)
+pruned pr (As fc s as@(Local _ _ _ p) pat)
+    = if fst (prunedVar pr p) then pruned pr pat else As fc s (pruned pr as) (pruned pr pat)
 pruned pr (As fc s as pat) = As fc s (pruned pr as) (pruned pr pat)
 pruned pr (TDelayed fc r ty) = TDelayed fc r (pruned pr ty)
 pruned pr (TDelay fc r ty arg) = TDelay fc r (pruned pr ty) (pruned pr arg)
 pruned pr (TForce fc r tm) = TForce fc r (pruned pr tm)
 pruned pr (PrimVal fc c) = PrimVal fc c
-pruned pr (Erased fc Placeholder) = Erased fc Placeholder
-pruned pr (Erased fc Impossible) = Erased fc Impossible
-pruned pr (Erased fc (Dotted t)) = Erased fc (Dotted (pruned pr t))
+pruned pr (Erased fc why) = Erased fc (map (pruned pr) why)
 pruned pr (TType fc u) = TType fc u
 
--- A left-hand side's binders renamed, in one walk of its binder chain. A
--- binder a pattern-let names (`findPLetRenames`) takes that name, and the
--- pattern-let then goes, its variable read as an erased term. What the
--- binders met so far made of the scope is carried down (`Pruned`) and each
--- part of the term read in it once, where rewriting the rest of the term at
--- each binder renamed or dropped cost the binders times the term: a case
--- block's clauses bind every local in scope this way.
+-- A left-hand side's binders renamed. A binder a pattern-let names
+-- (`findPLetRenames`) takes that name, and the pattern-let then goes, its
+-- variable read as the binder's. One walk carries down what the binders made
+-- of the scope and reads each part of the term in it once: a case block's
+-- clauses bind every local in scope this way.
 doPLetRenames : {vars : _} ->
                 NameMap (RigCount, Name) ->
                 Term vars -> Term vars
 doPLetRenames renames tm
-    = if NameMap.null renames then tm else go Untouched NameMap.empty tm
+    = if NameMap.null renames then tm else go Untouched tm
   where
-    go : {0 xs, ys : Scope} -> Pruned xs ys -> (dropped : NameMap ()) -> Term xs -> Term ys
-    go pr dropped (Bind fc n b@(PLet {}) sc)
-        = case NameMap.lookup n dropped of
-               Just _ => go (Gone fc pr) dropped sc
-               Nothing => Bind fc n (map (pruned pr) b) (go (keep pr) dropped sc)
-    go pr dropped (Bind fc n b sc)
+    go : {xs : _} -> {0 ys : Scope} -> Pruned xs ys -> Term xs -> Term ys
+    go pr (Bind fc n b@(PLet _ _ (Local _ _ _ p) _) sc)
+        = if map snd (NameMap.lookup (nameAt p) renames) == Just n
+             then go (Gone (snd (prunedVar pr p)) pr) sc
+             else Bind fc n (map (pruned pr) b) (go (keep pr) sc)
+    go pr (Bind fc n b sc)
         = case NameMap.lookup n renames of
-               Just (c, n') =>
-                 Bind fc n' (setMultiplicity (map (pruned pr) b) (c `max` multiplicity b))
-                         (go (Kept pr) (NameMap.insert n' () dropped) sc)
-               Nothing => Bind fc n (map (pruned pr) b) (go (keep pr) dropped sc)
-    go pr dropped tm = pruned pr tm
+               Just (c, n') => Bind fc n' (setMultiplicity (map (pruned pr) b) (c `max` multiplicity b))
+                                    (go (Kept pr) sc)
+               Nothing => Bind fc n (map (pruned pr) b) (go (keep pr) sc)
+    go pr tm = pruned pr tm
 
 getRigNeeded : ElabMode -> RigCount
 getRigNeeded InType = erased -- unrestricted usage in types

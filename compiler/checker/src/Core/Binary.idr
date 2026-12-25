@@ -42,7 +42,7 @@ import public Libraries.Utils.Binary
 ||| stock Idris wrote is refused and never misread.
 export
 ttcVersion : Int
-ttcVersion = 1_2026_12_25_08
+ttcVersion = 1_2026_12_25_09
 
 record TTCFile ctx extra where
   constructor MkTTCFile

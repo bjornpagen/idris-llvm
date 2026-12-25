@@ -1805,9 +1805,9 @@ saysBeyond n said found = read empty [] (zip said !(patsOf n found))
     read : NameMap ClosedTerm -> (again : List (Pat, Pat)) -> List (Pat, Pat) ->
            Core (List (Pat, Maybe Name))
     read known [] [] = pure []
-    -- `convert` takes an erased part (a function type's bound variable, a name
-    -- whose `x@_` went) for anything. It hides nothing: each variable of
-    -- `found` also stands at a place of its own, which is read by itself.
+    -- `convert` takes an erased part (a function type's bound variable) for
+    -- anything. It hides nothing: each variable of `found` also stands at a
+    -- place of its own, which is read by itself.
     read known ((p, q) :: again) []
         = do let here = substNames known (mkTerm [] p); there = mkTerm [] q
              -- A term may run for ever, so it is run only against another.

@@ -202,3 +202,26 @@ data Every : {0 a : Type} -> (0 xs : List a) -> Type where
   None : Every {a} []
   More : (0 x : a) -> Every xs -> Every (x :: xs)
 data Tree : Type where Node : (xs : List Tree) -> Every xs -> Tree
+-- refused dot-in-a-clause: nothing makes the second number the first
+f : (x, y : Nat) -> x = y
+f x@_ .(x) = Refl
+-- refused dot-in-a-lambda: a clause of a new function, given x from outside
+f : (x, y : Nat) -> x = y
+f x = \ .(x) => Refl
+-- refused dot-in-a-local-function: its unknowns depend on n
+f : Nat -> (x, y : Nat) -> x = y
+f n = g where
+  g : (x, y : Nat) -> x = y
+  g x@_ .(x) = Refl
+-- refused dot-by-a-repeated-name: the second x asks for the value of the first
+f : (x, y : Nat) -> x = y
+f x@_ x = Refl
+-- accepted dot-forced: by Refl or by an index, `_` standing for what they give
+data Sum : Nat -> Type where MkSum : (a, b : Nat) -> Sum (a + b)
+f : {m, n : Nat} -> S m = n -> Nat
+f {m} {n = .(S _)} Refl = m
+g : (n : Nat) -> Sum n -> Nat
+g .(a + _) (MkSum a b) = a
+h : (m, n : Nat) -> m = n -> Nat
+h m n p with (p)
+  h m .(m) p | Refl = m
