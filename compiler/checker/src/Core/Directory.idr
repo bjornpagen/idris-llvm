@@ -39,21 +39,20 @@ pkgLocalDirectory =
 
 export
 ttcBuildDirectory : {auto c : Ref Ctxt Defs} -> Core String
-ttcBuildDirectory =
-  do d <- getDirs
-     pure (build_dir d </> "ttc" </> show ttcVersion)
+ttcBuildDirectory = pure ((!getDirs).build_dir </> "ttc" </> show ttcVersion)
 
 export
 ttcInstallDirectory : {auto c : Ref Ctxt Defs} -> String -> Core String
 ttcInstallDirectory lib = pure (!pkgGlobalDirectory </> lib </> show ttcVersion)
 
 -- The file that numbers a package's current folder of modules is read here alone,
--- so a build sees one install. A package laid out by hand has that folder instead.
+-- so a build sees one install. A package laid out by hand has that folder instead,
+-- which a host may read as one empty line.
 export
 addPackageDir : {auto c : Ref Ctxt Defs} -> PackageDir -> Core ()
 addPackageDir pkg =
   do let at = pkg.dir </> show ttcVersion
-     ttc <- either (const at) (concat . (at ::) . map ("." ++) . snd) <$> coreLift (readFilePage 0 (limit 1) at)
+     ttc <- either (const at) (concat . (at ::) . map ("." ++) . filter (/= "") . snd) <$> coreLift (readFilePage 0 (limit 1) at)
      update Ctxt { options->dirs->package_dirs $= ((pkg, ttc) ::) . filter (\p => (fst p).dir /= pkg.dir) }
 
 -- The directories an installed module's TTC is searched for in, each with
