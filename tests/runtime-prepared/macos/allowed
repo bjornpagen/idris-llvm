@@ -1,10 +1,9 @@
 # What the prepared runtime may need on arm64 macOS beyond ../allowed,
 # in the same form.
 #
-# libSystem: errno's location, the stack protector, thread-local
-# variables, the zero fill code generation calls on Darwin, the descriptor
-# check select's macros expand to, and what snmalloc's Apple platform calls
-# for its memory, its waits on an address and its entropy.
+# libSystem: errno's location, the stack protector, the zero fill code
+# generation calls on Darwin, and what snmalloc's Apple platform calls for
+# its waits on an address and its entropy.
 __error
 _NSGetEnviron
 kevent
@@ -13,11 +12,7 @@ kqueue
 sysctlbyname
 __stack_chk_fail
 __stack_chk_guard
-_tlv_bootstrap
 bzero
-__darwin_check_fd_set_overflow
-mach_task_self_
-mach_vm_map
 __ulock_wait
 __ulock_wake
 CCRandomGenerateBytes

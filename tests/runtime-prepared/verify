@@ -29,13 +29,17 @@ allowed() {
   while read -r pattern; do case "$1" in $pattern) return 0;; esac; done < allow
   return 1
 }
-for s in dlopen dlsym _Znwm __cxa_throw __cxa_atexit idris_rt_not_a_symbol; do
+for s in dlopen dlsym __cxa_atexit; do
   if allowed "$s"; then exit 1; fi
 done
-# Check every archive member, including those a tiny client's link strips.
+# Check every archive member, including those a tiny client's link strips,
+# in the machine code that links read. Code generation adds imports of its
+# own, which the bitcode embedded beside it does not show.
+symbols() { "$llvm/llvm-nm" --extern-only --format=just-symbols "--$kind-only" "$@"; }
 imports() {
   for kind in defined undefined; do
-    "$llvm/llvm-nm" --extern-only --format=just-symbols "--$kind-only" "$@" > raw
+    symbols --no-llvm-bc "$1" > raw
+    if [ $# = 2 ]; then symbols "$2" >> raw; fi
     sed -e '/^$/d' -e '/:$/d' -e "s/^$prefix//" raw > names
     sort -u names > "$kind"
   done

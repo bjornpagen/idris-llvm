@@ -2,6 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module ArchiveTest
 
+import Archive
 import Data.List
 import Data.String
 import Platform
@@ -10,162 +11,101 @@ import System.File
 
 %default total
 
-data Sample = Clean | External | Constructor | Destructor | Blind | Local | Teardown
-            | PrivateEntry | PrivateNew | PublicNew | WithNew | PrivateCounter
-data Layout = Plain | Carried | Mixed Sample
+-- One library of a sound runtime with members taken out and with members of
+-- this C source put in, and source added to the thin module. The check has
+-- to name every fault expected here, and find none where none is.
+record Trial where
+  constructor Change
+  build : Build
+  out : List String
+  new : List (String, String)
+  thin : String
+  expected : List String
 
--- Only the unresolved ABI symbol matters. The fixture needs no C++ library.
-source : Sample -> String
-source sample = entry sample ++ body sample
+-- The smallest runtime that has every member and every name asked of it.
+source : String -> String
+source "idris_rt.o" = "void idris_rt_launch(void) {}"
+source "idris_rt_entry.o" = "void idris_rt_launch(void); void idris_rt_start(void) { idris_rt_launch(); }"
+source "idris_rt_checked.o" = "int CELLS_HELD; void idris_rt_launch_checked(void) {}"
+source "idris_rt_checked_entry.o" =
+  "void idris_rt_launch_checked(void); void idris_rt_start_checked(void) { idris_rt_launch_checked(); }"
+source "idris_rt_shard.o" = "void idris_rt_shard_open(void) {}"
+source "idris_rt_reactor_native.o" = "void idris_rt_reactor_start(void) {}"
+source _ = "typedef int nothing;"
+
+local, startup, teardown, external, provider, counter : String
+local = "static _Thread_local int depth; int deeper(void) { return ++depth; }"
+startup = "extern void init(void); __attribute__((constructor)) static void start(void) { init(); }"
+teardown = "extern void done(void); __attribute__((destructor)) static void end(void) { done(); }"
+external = "extern void *_Znwm(unsigned long); void *cell(void) { return _Znwm(4); }"
+provider = "void *_Znwm(unsigned long n) { return 0; }"
+counter = "__attribute__((used)) static int CELLS_HELD;"
+
+trials : List Trial
+trials = Change Release [] [] "" [] :: concatMap both [Release, Checked] ++
+  [ Change Release [] [("cpu.c.o", counter), ("idris_rt.o", source "idris_rt.o" ++ " void idris_rt_later(void) {}")] ""
+      ["CELLS_HELD", "thin.o: no idris_rt_later"]
+  , Change Release [] [] (local ++ startup ++ external) ["thin.o: @depth", "thin.o: @llvm.global_ctors", "no _Znwm"]
+  , Change Release [] [] (teardown ++ counter) ["thin.o: @llvm.global_", "CELLS_HELD"] ]
   where
-    start, provider : String
-    start = "int idris_rt_start(void) { return 0; }\n"
-    provider = "void *_Znwm(unsigned long n) { return 0; }"
-
-    entry : Sample -> String
-    entry Blind = ""
-    entry PrivateEntry = "__attribute__((used)) static " ++ start
-    entry PrivateNew = ""
-    entry PublicNew = ""
-    entry _ = start
-
-    body : Sample -> String
-    body Clean = ""
-    body External = "extern void *_Znwm(unsigned long); void *cell(void) { return _Znwm(4); }"
-    body Constructor = "extern void init(void); __attribute__((constructor)) static void start(void) { init(); }"
-    body Destructor = "extern void done(void); __attribute__((destructor)) static void end(void) { done(); }"
-    body Local = "static _Thread_local int depth; int deeper(void) { return ++depth; }"
-    body Teardown = "void _malloc_thread_cleanup(void) {}"
-    body Blind = "int other(void) { return 0; }"
-    body PrivateEntry = ""
-    body PrivateNew = "__attribute__((used)) static " ++ provider
-    body PublicNew = provider
-    body WithNew = provider
-    body PrivateCounter = "__attribute__((used)) static int CELLS_HELD;"
-
-record Tools where
-  constructor Setup
-  bin, timeout, cli, dir : String
+    both : Build -> List Trial
+    both b =
+      [ Change b (members b) [] "" (map ("no member " ++) (members b))
+      , Change b []
+          [ ("extra.o", source ""), ("idris_rt_shard.o", source ""), ("Simd.cc.o", local), ("cpu.c.o", startup)
+          , ("Snmalloc.cc.o", teardown), ("simdutf.cpp.o", "void _malloc_thread_cleanup(void) {}")
+          , ("idris_rt" ++ suffix b ++ "_entry.o",
+             "__attribute__((used)) static void idris_rt_start" ++ suffix b ++ "(void) {}") ] ""
+          [ "extra member extra.o", "no idris_rt_shard_open", "(Simd.cc.o)", "(cpu.c.o)", "(Snmalloc.cc.o)"
+          , "_malloc_thread_cleanup", "no idris_rt_start" ++ suffix b ]
+      , Change b [] [("Simd.cc.o", external), ("cpu.c.o", "__attribute__((used)) static " ++ provider)] "" ["no _Znwm"]
+      , Change b [] [("Simd.cc.o", external), ("cpu.c.o", provider)] "" [] ]
 
 covering
-invoke : Tools -> String -> List String -> IO ()
-invoke tools name args = do
-  (output, 0) <- System.Escaped.run ([tools.timeout, "60", tools.bin ++ name] ++ args)
-    | (text, status) => die (name ++ " exited " ++ show status ++ "\n" ++ text)
-  pure ()
+compile : String -> List String -> String -> String -> IO ()
+compile triple flags out text = do
+  Right () <- writeFile (out ++ ".c") text | Left err => die (show err)
+  ignore (tool "clang" (["--target=" ++ triple, "-O2", "-c", out ++ ".c", "-o", out] ++ flags))
 
 covering
-member : Tools -> String -> String -> Layout -> Sample -> IO ()
-member t triple label layout sample = do
-  let out = t.dir ++ "/" ++ label ++ ".o"
-      apple = isInfixOf "-apple-" triple
-      args = ["--target=" ++ triple, "-O2", "-c"]
-      carry = if apple then ["-fembed-bitcode=all"] else ["-flto=full", "-ffat-lto-objects"]
-  case layout of
-    Plain => compile sample args out
-    Carried => compile sample (args ++ carry) out
-    Mixed other => do
-      let section = if apple then "__LLVM,__bitcode" else ".llvm.lto"
-      let native = t.dir ++ "/native.o"
-      let bc = t.dir ++ "/other.bc"
-      compile sample args native
-      compile other ("-emit-llvm" :: args) bc
-      invoke t "llvm-objcopy" ["--add-section", section ++ "=" ++ bc, native, out]
-  where
-    covering
-    compile : Sample -> List String -> String -> IO ()
-    compile s opts out = do
-      let file = t.dir ++ "/sample.c"
-      Right () <- writeFile file (source s ++ "\n") | Left err => die (show err)
-      invoke t "clang" (opts ++ [file, "-o", out])
-
-data Verdict = Accept | Reject String
+archive : String -> Build -> List String -> IO ()
+archive dir build files = do
+  let path = dir ++ "/libidris_rt" ++ suffix build ++ ".a"
+  (_, 0) <- System.Escaped.run ["rm", "-f", path] | _ => die ("cannot remove " ++ path)
+  ignore (tool "llvm-ar" (["rcs", path] ++ map ((dir ++ "/") ++) files))
 
 covering
-verdict : Tools -> String -> String -> String -> Verdict -> IO Bool
-verdict t label mode path expected = do
-  (report, status) <- System.Escaped.run [t.timeout, "120", t.cli, "archive-check", mode, path]
-  let (code, description, named) = case expected of
-        Accept => (0, "", True)
-        Reject s => (1, ", naming " ++ s, isInfixOf s report)
-  if status == code && named
-    then do putStrLn (label ++ ": exit " ++ show status ++ description); pure True
-    else do putStrLn (label ++ ": got " ++ show status ++ ", expected " ++ show code ++ description)
-            putStr report
-            pure False
+attempt : String -> Platform -> String -> Trial -> IO Bool
+attempt dir p triple trial = do
+  for_ trial.new $ \(m, text) => compile triple [] (dir ++ "/new/" ++ m) text
+  archive dir trial.build ((members trial.build \\ (trial.out ++ map fst trial.new)) ++ map (("new/" ++) . fst) trial.new)
+  compile triple ["-emit-llvm"] (dir ++ "/idris_rt.thin.o") (source "idris_rt.o" ++ trial.thin)
+  found <- faults p dir
+  archive dir trial.build (members trial.build)
+  let good = null found == null trial.expected && all (\reason => any (isInfixOf reason) found) trial.expected
+  unless good (putStrLn (triple ++ ": expected " ++ show trial.expected ++ ", got " ++ show found))
+  pure good
 
 covering
-archive : Tools -> String -> String -> List String -> Verdict -> IO Bool
-archive t label mode members expected = do
-  let path = t.dir ++ "/" ++ label ++ ".a"
-  invoke t "llvm-ar" (["rcs", path] ++ map (\m => t.dir ++ "/" ++ m ++ ".o") members)
-  verdict t label mode path expected
-
-Row : Type
-Row = (String, Layout, Sample, Verdict)
-
-hostRows : List Row
-hostRows =
-  [ ("clean", Plain, Clean, Accept)
-  , ("cxx", Plain, External, Reject "_Znwm")
-  , ("ctor", Plain, Constructor, Reject "ctor.o")
-  , ("dtor", Plain, Destructor, Reject "dtor.o")
-  , ("blind", Plain, Blind, Reject "idris_rt_start")
-  , ("tls", Plain, Local, Reject "tls.o")
-  , ("teardown", Plain, Teardown, Reject "_malloc_thread_cleanup") ]
-
-formatRows : String -> String -> String -> List Row
-formatRows ctor dtor tls =
-  [ ("clean", Plain, Clean, Accept)
-  , ("cxx", Plain, External, Reject "_Znwm")
-  , ("ctor", Plain, Constructor, Reject ctor)
-  , ("dtor", Plain, Destructor, Reject dtor)
-  , ("carried-clean", Carried, Clean, Accept)
-  , ("carried-cxx", Carried, External, Reject "_Znwm")
-  , ("carried-ctor", Carried, Constructor, Reject ctor)
-  , ("native-cxx-bitcode-clean", Mixed Clean, External, Reject "_Znwm")
-  , ("native-clean-bitcode-cxx", Mixed External, Clean, Reject "_Znwm")
-  , ("private-entry", Plain, PrivateEntry, Reject "idris_rt_start")
-  , ("private-counter", Plain, PrivateCounter, Reject "CELLS_HELD")
-  , ("missing-native-entry", Mixed Clean, Blind, Reject "idris_rt_start")
-  , ("missing-bitcode-entry", Mixed Blind, Clean, Reject "idris_rt_start")
-  , ("native-needs-new", Mixed WithNew, External, Reject "_Znwm")
-  , ("bitcode-needs-new", Mixed External, WithNew, Reject "_Znwm")
-  , ("tls", Plain, Local, Reject tls)
-  , ("teardown", Plain, Teardown, Reject "_malloc_thread_cleanup") ]
-
-covering
-cases : Tools -> String -> String -> List Row -> IO Bool
-cases t mode triple rows = do
-  oks <- for rows $ \(name, layout, sample, expected) => do
-    let label = if mode == "wrapper" then name else mode ++ "-" ++ name
-    member t triple label layout sample
-    archive t label mode [label] expected
-  pure (all id oks)
+suite : String -> Platform -> String -> IO (List Bool)
+suite dir p triple = do
+  for_ (union (members Release) (members Checked)) $ \m => compile triple [] (dir ++ "/" ++ m) (source m)
+  for_ [Release, Checked] $ \b => archive dir b (members b)
+  for trials (attempt dir p triple)
 
 export
 covering
 run : List String -> IO Bool
 run [runtime] = do
-  Just root <- getEnv "IDRIS_LLVM_ROOT" | Nothing => die "missing IDRIS_LLVM_ROOT"
-  Just timeout <- getEnv "IDRIS_LLVM_TIMEOUT" | Nothing => die "missing IDRIS_LLVM_TIMEOUT"
-  Just tool <- getEnv "IDRIS_LLVM_TOOL" | Nothing => die "missing IDRIS_LLVM_TOOL"
-  let tc = root ++ "/.toolchain"
-  host <- target tc
+  real <- Archive.check ["wrapper", runtime]
   (tmp, 0) <- System.run "mktemp -d" | _ => die "cannot create archive test directory"
-  let t = Setup (tc ++ "/llvm/bin/") timeout tool (trim tmp)
-  real <- verdict t "runtime" "wrapper" runtime Accept
-  localChecks <- cases t "wrapper" host.triple hostRows
-  elf <- cases t "elf" "x86_64-unknown-linux-musl" (formatRows ".init_array" ".fini_array" ".tbss")
-  macho <- cases t "macho" "x86_64-apple-macosx14.0" (formatRows "__mod_init_func" "__mod_init_func" "__thread_bss")
-  wrong <- archive t "macho-as-elf" "elf" ["macho-cxx"] (Reject "idris_rt_start")
-  arm <- cases t "macho" "arm64-apple-macosx14.0" [("arm64-embedded", Carried, Clean, Accept)]
-  pair <- archive t "clean-then-cxx" "wrapper" ["clean", "cxx"] (Reject "_Znwm")
-  member t host.triple "private" Plain PrivateNew
-  member t host.triple "public" Plain PublicNew
-  hidden <- archive t "private-provider" "wrapper" ["private", "cxx"] (Reject "_Znwm")
-  visible <- archive t "public-provider" "wrapper" ["public", "cxx"] Accept
-  empty <- archive t "empty" "wrapper" [] (Reject "idris_rt_start")
-  (_, status) <- System.Escaped.run ["rm", "-rf", t.dir]
-  pure (status == 0 && real && localChecks && elf && macho && wrong && arm && pair && hidden && visible && empty)
+  let dir = trim tmp
+  (_, 0) <- System.Escaped.run ["mkdir", dir ++ "/new"] | _ => die "cannot create archive test directory"
+  elf <- suite dir LinuxX64 "x86_64-unknown-linux-gnu"
+  macho <- suite dir (Apple "14.0") "arm64-apple-macosx14.0"
+  foreign <- faults LinuxX64 dir
+  (_, status) <- System.Escaped.run ["rm", "-rf", dir]
+  let good = real && all id (elf ++ macho) && any (isInfixOf "file format mach-o") foreign && status == 0
+  putStrLn ("runtime archive contracts: " ++ show (length (elf ++ macho)) ++ " runtimes, " ++ (if good then "passed" else "failed"))
+  pure good
 run _ = do putStrLn "archive-test RUNTIME_ARCHIVE"; pure False
