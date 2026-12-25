@@ -26,10 +26,10 @@ raise one.
    module's function table.
 3. **Typed errors outside the core.** `Either String` and `Maybe String` remain
    in `UOp/Pass`, `UOp/Emit` and `compiler/front`.
-4. **Meaning, not only shape.** `lowerToArenaSound` proves structural facts
-   about the lowered graph. Still unproved: that lowering and `UOp.Rewrite`
-   preserve what a program does, faults included, and that the evaluator's
-   memory checks at each step add up to no leak over a whole program.
+4. **Meaning, not only shape.** Still unproved: that the graph `Front.Builder`
+   finishes does what was asked of it, that the rules `UOp.Pass.Rewrite` applies
+   preserve what a program does, faults included, and that the evaluator's memory
+   checks at each step add up to no leak over a whole program.
 5. **Evaluator values.** `Eval.Val` is untyped, so the evaluator checks value
    tags at run time. Index it by `Ty`.
 6. **Wire laws.** The wire theorems assume `WirePrimLaws`. Prove the number,

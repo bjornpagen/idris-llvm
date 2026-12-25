@@ -260,7 +260,7 @@ runHardwareChecks = do
   let mxf4BlockTy : Ty = TVec 16 (TPacked4 P4E2M1)
   r72i <- assertEq "TVec 16 (TPacked4 P4E2M1) layout == 16 bytes" (the Nat 16) (tySizeAlign mxf4BlockTy).byteSize
   let lop3Res : Either MachineFault Val
-      lop3Res = evalAlu (AluLop3 (the Bits8 0xEA))
+      lop3Res = evalAlu (AluLop3 (the Bits8 0xEA)) (TInt W32 Unsigned)
                   [mkVBits W32 Unsigned 0xF0F0, mkVBits W32 Unsigned 0xCCCC, mkVBits W32 Unsigned 0x00FF]
   r72j <- assertEq "AluLop3 0xEA eval ((a & b) | c)"
             (the (Either MachineFault Val) (Right (mkVBits W32 Unsigned 0xC0FF)))

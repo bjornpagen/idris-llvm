@@ -1504,29 +1504,6 @@ literal (VF64 b) = Just (CF64 b)
 literal _ = Nothing
 
 public export
-0 literalOfConst : (c : ConstVal) ->
-  literal (constToVal c) =
-    case c of
-      CBits w s n => Just (CBits w s (maskBits w n))
-      CBool b     => Just (CBool b)
-      CChar ch    => Just (CChar ch)
-      CFin b v    => Just (CFin b v)
-      CBig n      => Just (CBig n)
-      CF64 b      => Just (CF64 b)
-      CUnit       => Nothing
-      CStr _      => Nothing
-      CAtom _ _   => Nothing
-literalOfConst (CBits w s n) = cong (\r => Just (CBits w s r)) (rawBitsOfWord w n)
-literalOfConst (CBool _)     = Refl
-literalOfConst (CChar _)     = Refl
-literalOfConst (CFin _ _)    = Refl
-literalOfConst (CBig _)      = Refl
-literalOfConst (CF64 _)      = Refl
-literalOfConst CUnit         = Refl
-literalOfConst (CStr _)      = Refl
-literalOfConst (CAtom _ _)   = Refl
-
-public export
 literalAlu : AluOp -> List Val -> Maybe ConstVal
 literalAlu op vs = traverse literal vs >>= evalAluConst op
 
@@ -1542,53 +1519,47 @@ evalLut4 wTbl wDst sDst idx tbl =
   let sh = (rawBits idx `mod` 16) * 4
   in Right (mkVBits wDst sDst (bitShr wTbl Unsigned (rawBits tbl) sh))
 
-evalAluExtra : AluOp -> List Val -> Either MachineFault Val
-evalAluExtra AluSqrt  [VF64 a] = Right (VF64 (f64UnOp sqrt a))
-evalAluExtra AluSin   [VF64 a] = Right (VF64 (f64UnOp sin a))
-evalAluExtra AluCos   [VF64 a] = Right (VF64 (f64UnOp cos a))
-evalAluExtra AluTan   [VF64 a] = Right (VF64 (f64UnOp tan a))
-evalAluExtra AluASin  [VF64 a] = Right (VF64 (f64UnOp asin a))
-evalAluExtra AluACos  [VF64 a] = Right (VF64 (f64UnOp acos a))
-evalAluExtra AluATan  [VF64 a] = Right (VF64 (f64UnOp atan a))
-evalAluExtra AluExp   [VF64 a] = Right (VF64 (f64UnOp exp a))
-evalAluExtra AluLog   [VF64 a] = Right (VF64 (f64UnOp log a))
-evalAluExtra AluFloor [VF64 a] = Right (VF64 (f64UnOp floor a))
-evalAluExtra AluCeil  [VF64 a] = Right (VF64 (f64UnOp ceiling a))
-evalAluExtra AluRecip [VF64 a] = Right (VF64 (f64UnOp (1.0 /) a))
-evalAluExtra AluExp2  [VF64 a] = Right (VF64 (f64UnOp (pow 2.0) a))
-evalAluExtra AluLog2  [VF64 a] = Right (VF64 (f64UnOp (\x => log x / log 2.0) a))
-evalAluExtra AluRsqrt [VF64 a] = Right (VF64 (f64UnOp (\x => 1.0 / sqrt x) a))
-evalAluExtra AluFAdd  [VF64 a, VF64 b] = Right (VF64 (f64BinOp (+) a b))
-evalAluExtra AluFSub  [VF64 a, VF64 b] = Right (VF64 (f64BinOp (-) a b))
-evalAluExtra AluFMul  [VF64 a, VF64 b] = Right (VF64 (f64BinOp (*) a b))
-evalAluExtra AluFDiv  [VF64 a, VF64 b] = Right (VF64 (f64BinOp (/) a b))
-evalAluExtra AluFPow  [VF64 a, VF64 b] = Right (VF64 (f64BinOp pow a b))
-evalAluExtra AluFLt   [VF64 a, VF64 b] =
+evalAluExtra : AluOp -> Ty -> List Val -> Either MachineFault Val
+evalAluExtra AluSqrt  _ [VF64 a] = Right (VF64 (f64UnOp sqrt a))
+evalAluExtra AluSin   _ [VF64 a] = Right (VF64 (f64UnOp sin a))
+evalAluExtra AluCos   _ [VF64 a] = Right (VF64 (f64UnOp cos a))
+evalAluExtra AluTan   _ [VF64 a] = Right (VF64 (f64UnOp tan a))
+evalAluExtra AluASin  _ [VF64 a] = Right (VF64 (f64UnOp asin a))
+evalAluExtra AluACos  _ [VF64 a] = Right (VF64 (f64UnOp acos a))
+evalAluExtra AluATan  _ [VF64 a] = Right (VF64 (f64UnOp atan a))
+evalAluExtra AluExp   _ [VF64 a] = Right (VF64 (f64UnOp exp a))
+evalAluExtra AluLog   _ [VF64 a] = Right (VF64 (f64UnOp log a))
+evalAluExtra AluFloor _ [VF64 a] = Right (VF64 (f64UnOp floor a))
+evalAluExtra AluCeil  _ [VF64 a] = Right (VF64 (f64UnOp ceiling a))
+evalAluExtra AluRecip _ [VF64 a] = Right (VF64 (f64UnOp (1.0 /) a))
+evalAluExtra AluExp2  _ [VF64 a] = Right (VF64 (f64UnOp (pow 2.0) a))
+evalAluExtra AluLog2  _ [VF64 a] = Right (VF64 (f64UnOp (\x => log x / log 2.0) a))
+evalAluExtra AluRsqrt _ [VF64 a] = Right (VF64 (f64UnOp (\x => 1.0 / sqrt x) a))
+evalAluExtra AluFAdd  _ [VF64 a, VF64 b] = Right (VF64 (f64BinOp (+) a b))
+evalAluExtra AluFSub  _ [VF64 a, VF64 b] = Right (VF64 (f64BinOp (-) a b))
+evalAluExtra AluFMul  _ [VF64 a, VF64 b] = Right (VF64 (f64BinOp (*) a b))
+evalAluExtra AluFDiv  _ [VF64 a, VF64 b] = Right (VF64 (f64BinOp (/) a b))
+evalAluExtra AluFPow  _ [VF64 a, VF64 b] = Right (VF64 (f64BinOp pow a b))
+evalAluExtra AluFLt   _ [VF64 a, VF64 b] =
   Right (VBool (not (isNaNF64Bits a || isNaNF64Bits b) && f64BitsToDouble a < f64BitsToDouble b))
-evalAluExtra AluFLe   [VF64 a, VF64 b] =
+evalAluExtra AluFLe   _ [VF64 a, VF64 b] =
   Right (VBool (not (isNaNF64Bits a || isNaNF64Bits b) && f64BitsToDouble a <= f64BitsToDouble b))
-evalAluExtra AluMin   [VF64 a, VF64 b] = Right (VF64 (f64MinBits a b))
-evalAluExtra AluMax   [VF64 a, VF64 b] = Right (VF64 (f64MaxBits a b))
-evalAluExtra AluFma   [VF64 a, VF64 b, VF64 c] =
+evalAluExtra AluMin   _ [VF64 a, VF64 b] = Right (VF64 (f64MinBits a b))
+evalAluExtra AluMax   _ [VF64 a, VF64 b] = Right (VF64 (f64MaxBits a b))
+evalAluExtra AluFma   _ [VF64 a, VF64 b, VF64 c] =
   Right (VF64 (doubleToF64Bits (f64BitsToDouble a * f64BitsToDouble b + f64BitsToDouble c)))
-evalAluExtra AluLut4 [VBits wIdx _ idx, VBits wTbl sTbl tbl] =
-  if widthBits wIdx <= widthBits wTbl
-    then evalLut4 wTbl wTbl sTbl idx tbl
-    else Left (FaultMismatch (MismatchAluOperands AluLut4))
-evalAluExtra op vs = Left (aluFault op vs)
-
-public export
-evalAlu : AluOp -> List Val -> Either MachineFault Val
-evalAlu op vs = case literalAlu op vs of
-  Just c => Right (constToVal c)
-  Nothing => evalAluExtra op vs
-
-evalAluWithTy : AluOp -> Ty -> List Val -> Either MachineFault Val
-evalAluWithTy AluLut4 (TInt wDst sDst) [VBits wIdx _ idx, VBits wTbl _ tbl] =
+evalAluExtra AluLut4 (TInt wDst sDst) [VBits wIdx _ idx, VBits wTbl _ tbl] =
   if widthBits wIdx <= widthBits wTbl && widthBits wDst <= widthBits wTbl
     then evalLut4 wTbl wDst sDst idx tbl
     else Left (FaultMismatch (MismatchAluOperands AluLut4))
-evalAluWithTy op _ vs = evalAlu op vs
+evalAluExtra op _ vs = Left (aluFault op vs)
+
+||| The declared type picks the result width where the operands do not.
+public export
+evalAlu : AluOp -> Ty -> List Val -> Either MachineFault Val
+evalAlu op t vs = case literalAlu op vs of
+  Just c => Right (constToVal c)
+  Nothing => evalAluExtra op t vs
 
 -- Storage moves the exact payload, including signed zeros and NaN bits.
 scalarStorage : Ty -> Maybe (Width, Integer -> Val)
@@ -2045,7 +2016,7 @@ evalPureNode nd vs = case nd.instr of
   InstConst c => case vs of
     [] => Right (constToVal c)
     _ :: _ => unavailable
-  InstAlu aop => evalAluWithTy aop nd.ty vs
+  InstAlu aop => evalAlu aop nd.ty vs
   InstCast cop => case vs of
     [v] => evalCast cop nd.ty v
     _   => Left (FaultMismatch (MismatchCastOperands cop))
@@ -2141,29 +2112,6 @@ evalValue nd vs h = case nd.instr of
   where
     unavailable : Either MachineFault Val
     unavailable = Left (FaultMismatch (MismatchUnavailableNode nd.nodeId))
-
-public export
-0 observeChoice : Val -> Val -> Val -> Either MachineFault Val
-observeChoice (VBool b) x y = Right (if b then x else y)
-observeChoice _ _ _ = Left (FaultMismatch MismatchExpectedBool)
-
-||| The binding lemma observes the value at its original evaluation point.
-||| In particular, projections consult the same heap as the flat evaluator.
-public export
-0 observeBinding : Binding tenv ctx gctx t -> Env ctx Val -> Heap -> Either MachineFault Val
-observeBinding (EConst c) _ _ = Right (constToVal c)
-observeBinding (EAluUnary op v _) env _ = evalAlu op [lookupVar env v]
-observeBinding (EAluBin op x y _) env _ = evalAlu op [lookupVar env x, lookupVar env y]
-observeBinding (EAluDiv op _ x y) env _ = evalAlu op [lookupVar env x, lookupVar env y]
-observeBinding (EAluTernary op x y z _) env _ = evalAlu op [lookupVar env x, lookupVar env y, lookupVar env z]
-observeBinding (ECast op v t) env _ = evalCast op t (lookupVar env v)
-observeBinding (EWhere a c x y) env _ =
-  observeChoice (lookupVar env c) (lookupVar env x) (lookupVar env y)
-observeBinding (ETag v) env h = evalTagVal (lookupVar env v) h
-observeBinding (EFieldVal _ _ i _ v) env h = evalFieldVal i (lookupVar env v) h
-observeBinding (EArrayIndex _ xs ix) env h = evalArrayIndexVal (lookupVar env xs) (lookupVectVars env ix) h
-observeBinding (EArrayView _ xs _ off sizes strides) env _ =
-  evalArrayViewVal (lookupVar env xs) (lookupVar env off) (lookupVectVars env sizes) (lookupVectVars env strides)
 
 evalBinding : UOpNode -> List (Ty, Val) -> Heap -> Either MachineFault (Val, Heap)
 evalBinding nd operands h = case viewBufferAccess nd.instr nd.ty operands of

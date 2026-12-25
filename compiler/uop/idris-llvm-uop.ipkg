@@ -33,7 +33,6 @@ modules
   , UOp.DecideTest
   , UOp.Eval
   , UOp.Props
-  , UOp.Rewrite
   , UOp.Proofs
   , UOp.WireProofs
   , UOp.LowerProofs
