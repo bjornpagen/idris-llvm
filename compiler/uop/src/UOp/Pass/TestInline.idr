@@ -9,6 +9,7 @@ import Data.List
 import Data.Maybe
 import UOp.Arena
 import UOp.Bits
+import UOp.Check
 import UOp.Eval
 import UOp.ExtSym
 import UOp.Op
@@ -163,13 +164,13 @@ mkNonEscapingMemoMod =
 signed : Integer -> Val
 signed = mkVBits W64 Signed
 
-checkedEntry : UIRModule -> Either String FnGraph
+checkedEntry : UIRModule -> Tested FnGraph
 checkedEntry m = assertOk ("verify @" ++ m.entryName) (verifyModule PhPostDefunc noImports m) *> findFn m.entryName m
 
-eval : UIRModule -> FnGraph -> List Val -> Heap -> Either String Val
+eval : UIRModule -> FnGraph -> List Val -> Heap -> Tested Val
 eval m f args heap = map fst (evalFn m f.fnName args heap)
 
-inlined : UIRModule -> Either String (UIRModule, FnGraph, InlineStats)
+inlined : UIRModule -> Tested (UIRModule, FnGraph, InlineStats)
 inlined m = do
   _ <- assertOk ("input @" ++ m.entryName) (verifyModule PhPreDefunc noImports m)
   closed <- assertOk "verify closed input" (verifyModule PhPostDefunc noImports m)
@@ -349,13 +350,13 @@ mkIfConvMinMod =
   in MkUIRModule fg.fnName [] [] [fg]
 
 -- Follow the wrapper's call. The worker's generated name is immaterial.
-writer : UIRModule -> (StrWriterStats -> Nat) -> Nat -> List Val -> String -> Either String String
+writer : UIRModule -> (StrWriterStats -> Nat) -> Nat -> List Val -> String -> Tested String
 writer m lowered puts args expected = do
-  source <- either (Left . show) Right (admitSource noImports (LibraryImage []) m.entryName m)
+  source <- assertOk "admit writer" (admitSource noImports (LibraryImage []) m.entryName m)
   let (out, stats) = lowerStringWritersWithStats m
   wrapper <- checkedEntry out
   let [callee] = map (.callee) (mapMaybe directCall wrapper.nodes)
-    | _ => Left ("expected a single writer call in @" ++ m.entryName)
+    | _ => Left (Broken ("expected a single writer call in @" ++ m.entryName))
   worker <- findFn callee out
   value <- eval out wrapper args emptyHeap
   finished <- assertOk ("full pipeline @" ++ m.entryName) (runMiddleEnd targetAppleM6 noImports source)
@@ -369,12 +370,12 @@ writer m lowered puts args expected = do
     calls sym f = length (filter (\n => n.instr == InstExtCall (BuiltinCall sym)) f.nodes)
 
 public export
-runInlineAndStrWriterSuite : Either String (List String)
+runInlineAndStrWriterSuite : Tested (List String)
 runInlineAndStrWriterSuite = do
   (m1, f1, st1) <- inlined mkGuardLeafMod
   quotient <- eval m1 f1 [signed 42, signed 6] emptyHeap
   let OutCrashed CrashDivisionByZero _ _ = runFn 512 m1.fns f1 [signed 42, signed 0] emptyHeap
-    | _ => Left "inlined division by zero must crash at its guard"
+    | _ => Left (Broken "inlined division by zero must crash at its guard")
   c1 <- assertEq "Guarded leaf is inlined and preserves division by zero"
     (1, 0, signed 7) (st1.callsInlined, countOp OpCall f1, quotient)
 
@@ -431,7 +432,7 @@ runInlineAndStrWriterSuite = do
   let (outSkip, stSkip) = lowerStringWritersWithStats mkSwitchSkipSelfMod
   fSkip <- checkedEntry outSkip
   let OutCrashed CrashNoClauseMatched _ _ = runFn 512 outSkip.fns fSkip [VBool True, signed 2] emptyHeap
-    | _ => Left "discarding arm after self-call must preserve eager crash"
+    | _ => Left (Broken "discarding arm after self-call must preserve eager crash")
   let (_, stGuard) = lowerStringWritersWithStats mkSwitchGuardAfterSelfMod
   let (_, stDup) = lowerStringWritersWithStats mkSwitchDupSelfMod
   c10c <- assertEq "Switch self-rec refuses discarding arm, trailing effect, and duplicate self use"
@@ -441,7 +442,7 @@ runInlineAndStrWriterSuite = do
   let (outNSkip, stNSkip) = lowerStringWritersWithStats mkNestedSwitchSkipSelfMod
   fNSkip <- checkedEntry outNSkip
   let OutCrashed CrashNoClauseMatched _ _ = runFn 512 outNSkip.fns fNSkip [VBool True, VBool False, signed 2] emptyHeap
-    | _ => Left "nested discarding leaf after self-call must preserve eager crash"
+    | _ => Left (Broken "nested discarding leaf after self-call must preserve eager crash")
   c10f <- assertEq "Nested switch self-rec refuses deep discarding leaf" 0 stNSkip.selfRecLowered
 
   (inl, branch, _) <- inlined mkIfConvMinMod
@@ -454,8 +455,8 @@ runInlineAndStrWriterSuite = do
     (countOp OpSwitch branch, countOp OpWhere branch, countOp OpWhere f11,
      any (\n => n.instr == InstAlu AluMin) f11.nodes, right, left)
 
-  let runPipe = \nm, m => either (Left . show) (\s => Right (map pipelineStats (runMiddleEnd targetAppleM6 noImports s)))
-                                  (admitSource noImports (LibraryImage []) nm m)
+  let runPipe = \nm, m => map (\s => map pipelineStats (runMiddleEnd targetAppleM6 noImports s))
+                              (assertOk "admit" (admitSource noImports (LibraryImage []) nm m))
       refused = \r => case r of Left (ErrRefusal _) => True; _ => False
   closed12 <- assertOk "verify retained input" (verifyModule PhPostDefunc noImports (mkRetainedPeelMod True True))
   Element (p12, _) ok12 <- assertOk "verify retained plan" (planWorkers OptNotesOff noImports closed12)

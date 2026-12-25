@@ -7,6 +7,7 @@ import Data.List
 import Data.Maybe
 import UOp.Arena
 import UOp.Bits
+import UOp.Check
 import UOp.Eval
 import UOp.ExtSym
 import UOp.Module
@@ -25,9 +26,6 @@ import UOp.Pass.TestPipe
 
 %default total
 %hide Prelude.count
-
-expect : (Eq a, Show a) => String -> a -> a -> Either String ()
-expect label wanted got = map (const ()) (assertEq label wanted got)
 
 i64 : Ty
 i64 = i64Ty
@@ -84,12 +82,12 @@ encode (PairWrap l r x) h =
       (c,h3) = cell 2 1 [integer x] h2
   in cell 1 5 [a,b,c] h3
 
-resolve : Heap -> Val -> Either String Val
+resolve : Heap -> Val -> Tested Val
 resolve h (VHole a) = assertOk "read initialized destination" (peekHole a h)
 resolve _ v = Right v
 
-decode : Nat -> Heap -> Val -> Either String Tree
-decode Z _ _ = Left "cyclic tree"
+decode : Nat -> Heap -> Val -> Tested Tree
+decode Z _ _ = Left (Broken "cyclic tree")
 decode (S n) h v = do
   value <- resolve h v
   case value of
@@ -102,13 +100,13 @@ decode (S n) h v = do
         Unary (interpWord W64 Signed x) <$> decode n h r
       Just (CellLive _ 1 4 [VCell b]) => case lookup b h.cells of
         Just (CellLive _ 2 0 [x]) => Wrapped <$> decode n h x
-        _ => Left "missing wrapped subtree"
+        _ => Left (Broken "missing wrapped subtree")
       Just (CellLive _ 1 5 [l,r,VCell b]) => case lookup b h.cells of
         Just (CellLive _ 2 1 [VBits W64 Signed x]) =>
           PairWrap <$> decode n h l <*> decode n h r <*> pure (interpWord W64 Signed x)
-        _ => Left "missing sibling tag"
-      _ => Left ("invalid tree cell " ++ show a)
-    _ => Left ("invalid tree " ++ show value)
+        _ => Left (Broken "missing sibling tag")
+      _ => Left (Refused "invalid tree cell" a)
+    _ => Left (Refused "invalid tree" value)
 
 shapes : Bool -> Nat -> List Tree
 shapes _ Z = [Leaf]
@@ -260,13 +258,13 @@ insertTree = MkUIRModule "insert" trees [] [MkFnGraph "insert" tree 0
    arm 1 0 [5] 6, arm 2 0 [7,8,9] 11, arm 3 2 [13,12,14] 15, arm 4 2 [] 17,
    arm 5 4 [19,18,20] 21, arm 6 4 [22,23,24] 25]]
 
-entry : UIRModule -> Either String FnGraph
+entry : UIRModule -> Tested FnGraph
 entry m = findFn m.entryName m
 
-evaluate : UIRModule -> List Val -> Heap -> Either String (Val, Heap)
+evaluate : UIRModule -> List Val -> Heap -> Tested (Val, Heap)
 evaluate m args h = evalFn m m.entryName args h
 
-checkTree : String -> UIRModule -> (Tree -> Tree) -> (Tree -> String) -> Tree -> Either String ()
+checkTree : String -> UIRModule -> (Tree -> Tree) -> (Tree -> String) -> Tree -> Tested ()
 checkTree label m expected output t = do
   let (arg,h) = encode t emptyHeap
   (val,h1) <- evaluate m [arg] h
@@ -279,13 +277,13 @@ checkTree label m expected output t = do
   h3 <- case f.params of
     [(_,Borrow)] => assertOk "drop input" (dropVal DropFull arg h2)
     [(_,Owned)] => Right h2
-    _ => Left "unexpected tree calling convention"
+    _ => Left (Broken "unexpected tree calling convention")
   expect (label ++ " live cells") 0 h3.liveAllocCount
 
-checkInsert : UIRModule -> Either String ()
+checkInsert : UIRModule -> Tested ()
 checkInsert m = go [5,2,8,1,3,7,9,4,6,8,2] Leaf (VAtom 1 0) emptyHeap
   where
-    go : List Integer -> Tree -> Val -> Heap -> Either String ()
+    go : List Integer -> Tree -> Val -> Heap -> Tested ()
     go [] _ current h = do
       done <- assertOk "drop final tree" (dropVal DropFull current h)
       expect "insertion live cells" 0 done.liveAllocCount
@@ -306,12 +304,12 @@ loops : FnGraph -> Nat
 loops g = length (filter (\r => r.kind == RgnLoop) g.regions)
 
 -- Every suspension must be justified by the credits for this exact graph.
-framed : Nat -> UIRModule -> Either String UIRModule
+framed : Nat -> UIRModule -> Tested UIRModule
 framed cycles m = do
   let layouts = computeLayouts m targetAppleM6
   linked <- assertOk "post TRMC" (checkLinked PhPostTRMC noImports m)
   paid <- assertOk "destination and credit" (verifySpecializations layouts m linked)
-  (output ** (stats,loans)) <- runFrameCyclePlanningWithStats m layouts paid
+  (output ** (stats,loans)) <- assertOk "frame planning" (runFrameCyclePlanningWithStats m layouts paid)
   after <- assertOk "post frames" (checkLinked PhPostFrames noImports output)
   _ <- assertOk "frame ownership" (verifyFrameCredits layouts paid output after loans)
   let cg = computeCallGraphSccs output
@@ -331,7 +329,7 @@ framed cycles m = do
   expect "unbounded residual non-tail cycles" False (any hasUnbounded cg.sccs)
   Right output
 
-lower : UIRModule -> Either String UIRModule
+lower : UIRModule -> Tested UIRModule
 lower m = do
   let layouts = computeLayouts m targetAppleM6
   linked <- assertOk "post memory" (checkLinked PhPostMemory noImports m)
@@ -340,7 +338,7 @@ lower m = do
   expect "one TRMC plan" 1 stats.trmcLoopsLowered
   Right result
 
-reject : Walk -> Either String ()
+reject : Walk -> Tested ()
 reject kind = do
   let m = walk kind
       layouts = computeLayouts m targetAppleM6
@@ -350,12 +348,12 @@ reject kind = do
   expect "unsafe split destination" 0 stats.trmcLoopsLowered
 
 public export
-runTailTrmcSuite : Either String (List String)
+runTailTrmcSuite : Tested (List String)
 runTailTrmcSuite = do
   let source = walk MapNodes
       layouts = computeLayouts source targetAppleM6
   f <- entry source
-  Just g <- pure (lowerTrmcInFn layouts f) | Nothing => Left "missing single loop"
+  Just g <- pure (lowerTrmcInFn layouts f) | Nothing => Left (Broken "missing single loop")
   let one = { fns := [g] } source
   _ <- assertOk "single loop" (verifyModule PhPostTRMC noImports one)
   _ <- assertOk "single loop post frames" (verifyModule PhPostFrames noImports one)
@@ -367,7 +365,7 @@ runTailTrmcSuite = do
   split <- lower source
   e <- entry split
   [w] <- pure (filter (\g => g.fnName /= split.entryName) split.fns)
-    | _ => Left "expected exactly one split worker"
+    | _ => Left (Broken "expected exactly one split worker")
   for_ [e,w] $ \f => expect "left call retained and right branch transferred" [0,0,1,1,1]
     [holes HoleRoot f, holes HoleTake f, count (\n => n.op == OpCall) f,
      holes (HoleField 2) f, count (\n => n.instr == InstTailCall w.fnName) f]
@@ -421,8 +419,8 @@ runTailTrmcSuite = do
   _ <- assertOk "valid unchanged scalar" (verifyModulePerceus layouts valid good)
   shape <- assertOk "reuse mask shape" (checkLinked PhPostMemory noImports stale)
   Left (ErrOwnershipInFunction _ (ErrUnverifiedCredit _ _)) <- pure (verifyModulePerceus layouts stale shape)
-    | Left err => Left ("wrong reuse refusal " ++ show err)
-    | Right _ => Left "accepted a replaced subtree as unchanged"
+    | Left err => Left (Refused "wrong reuse refusal" err)
+    | Right _ => Left (Broken "accepted a replaced subtree as unchanged")
   Right ["PASS: single loop and split worker destinations", "PASS: frame credits and call cycles",
          "PASS: in-order IO and exact tree values", "PASS: insertion with two hole indices",
          "PASS: nested and recycled parents", "PASS: mixed arms and repeated lowering",

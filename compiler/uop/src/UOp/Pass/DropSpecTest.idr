@@ -15,6 +15,7 @@ import Data.List
 import Data.Maybe
 import UOp.Arena
 import UOp.Bits
+import UOp.Check
 import UOp.Eval
 import UOp.ExtSym
 import UOp.Module
@@ -60,7 +61,7 @@ literal : UOpId -> RegionId -> ConstVal -> UOpNode
 literal u r v = bindNode u (constTy v) r [] (InstConst v)
 
 -- Shallow field transfers require the post-expansion ownership check.
-specialize : LayoutTable -> UIRModule -> Either String UIRModule
+specialize : LayoutTable -> UIRModule -> Tested UIRModule
 specialize layouts m = do
   linked <- assertOk "memory linkage" (checkLinked PhPostMemory noImports m)
   paid <- assertOk "initial ownership" (verifyModulePerceus layouts m linked)
@@ -103,12 +104,12 @@ mkStaticCell sid cid fs h =
 mkBoxH : Integer -> Heap -> (Val, Heap)
 mkBoxH n h = let (a, h1) = allocCell 2 0 [mkVBits W64 Signed n] h in (VCell a, h1)
 
-readBoxH : Heap -> Val -> Either String Integer
+readBoxH : Heap -> Val -> Tested Integer
 readBoxH h (VCell a) = case lookup a h.cells of
   Just (CellLive _ 2 0 [VBits W64 Signed n]) => Right (toSignedWord W64 n)
   Just (CellStatic 2 0 [VBits W64 Signed n]) => Right (toSignedWord W64 n)
-  _ => Left ("bad box@" ++ show a)
-readBoxH _ v = Left ("not box: " ++ show v)
+  _ => Left (Refused "bad box" a)
+readBoxH _ v = Left (Refused "not box" v)
 
 mkNodeH : Bool -> Val -> Integer -> Integer -> Val -> Heap -> (Val, Heap)
 mkNodeH col l k v r h0 =
@@ -116,25 +117,25 @@ mkNodeH col l k v r h0 =
       (a, h3) = allocCell 1 1 [VBool col, l, kb, vb, r] h2
   in (VCell a, h3)
 
-readTreeH : Nat -> Heap -> Val -> Either String (List (Integer, Integer))
-readTreeH Z _ _ = Left "tree depth"
+readTreeH : Nat -> Heap -> Val -> Tested (List (Integer, Integer))
+readTreeH Z _ _ = Left (Broken "tree depth")
 readTreeH (S _) _ (VAtom 1 0) = Right []
 readTreeH (S d) h (VCell a) = case lookup a h.cells of
   Just (CellLive _ 1 1 [VBool _, l, kb, vb, r]) => do ls <- readTreeH d h l; k <- readBoxH h kb; v <- readBoxH h vb; rs <- readTreeH d h r; Right (ls ++ [(k, v)] ++ rs)
   Just (CellStatic 1 1 [VBool _, l, kb, vb, r]) => do ls <- readTreeH d h l; k <- readBoxH h kb; v <- readBoxH h vb; rs <- readTreeH d h r; Right (ls ++ [(k, v)] ++ rs)
-  _ => Left ("bad tree@" ++ show a)
-readTreeH _ _ v = Left ("not tree: " ++ show v)
+  _ => Left (Refused "bad tree" a)
+readTreeH _ _ v = Left (Refused "not tree" v)
 
-evalAstVal : Nat -> Heap -> Val -> Either String Integer
-evalAstVal Z _ _ = Left "ast depth"
+evalAstVal : Nat -> Heap -> Val -> Tested Integer
+evalAstVal Z _ _ = Left (Broken "ast depth")
 evalAstVal (S d) h (VCell a) = case lookup a h.cells of
   Just (CellLive _ 1 0 [VBits W64 Signed n]) => Right (toSignedWord W64 n)
   Just (CellLive _ 1 1 [l, r]) => do lv <- evalAstVal d h l; rv <- evalAstVal d h r; Right (lv + rv)
   Just (CellLive _ 1 2 [nm, rhs, bd]) => do nv <- readBoxH h nm; rv <- evalAstVal d h rhs; bv <- evalAstVal d h bd; Right (nv * 100 + rv + bv)
   Just (CellLive _ 1 3 [tg, sub]) => do tv <- readBoxH h tg; sv <- evalAstVal d h sub; Right (tv + sv)
   Just (CellLive _ 1 4 [sub]) => map (* 2) (evalAstVal d h sub)
-  _ => Left ("bad ast@" ++ show a)
-evalAstVal _ _ v = Left ("not ast: " ++ show v)
+  _ => Left (Refused "bad ast" a)
+evalAstVal _ _ v = Left (Refused "not ast" v)
 
 ------------------------------------------------------------------------------
 -- 2. Fixtures: RBTree.insert, List.map + inc_hd, Ast.mapExpr, Safety Negatives
@@ -248,7 +249,7 @@ mkStaticTree h0 =
   in mkStaticCell 1 1 [VBool True, l, k20, v200, VAtom 1 0] h5
 
 public export
-runDropSpecSuite : Either String (List String)
+runDropSpecSuite : Tested (List String)
 runDropSpecSuite = do
   -- 1. RBTree.insert: Perceus -> ExpandResetReuse + DropSpec
   let rbPre = mkRBTreeMod; rbLay = computeLayouts rbPre targetAppleM6

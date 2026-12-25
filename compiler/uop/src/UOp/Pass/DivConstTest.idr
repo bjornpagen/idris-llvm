@@ -8,6 +8,7 @@ import Data.List
 import Data.Maybe
 import UOp.Arena
 import UOp.Bits
+import UOp.Check
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.DivConst
@@ -44,7 +45,7 @@ rangeInts : Nat -> Integer -> List Integer -> List Integer
 rangeInts Z _ acc = acc
 rangeInts (S k) cur acc = rangeInts k (cur + 1) (cur :: acc)
 
-testDivConstExact : Either String String
+testDivConstExact : Tested String
 testDivConstExact =
   let zeroNone = isNothing (planUDivConst W64 0 100) && isNothing (planURemConst W64 0 100)
         && isNothing (planDivisibleConst W64 0) && isNothing (planEuclidDivConst W64 0) && isNothing (planEuclidModConst W64 0)
@@ -65,7 +66,7 @@ testDivConstExact =
         _ => False
   in if zeroNone && okW8 && checkW W16 && checkW W32 && checkW W64 && fast7
        then Right "PASS: DivConst exact UDiv/URem/fastmod/Divisible/EuclidDivMod (W8 exhaustive + W16/W32/W64)"
-       else Left "FAIL: DivConst exact bit-level verification"
+       else Left (Broken "DivConst exact bit-level verification")
 
 -- 2. DivConst pure UOp peephole transformer differential evaluation
 data PVal = PInt Width Signedness Integer | PBool Bool
@@ -130,15 +131,15 @@ mkFn ps ret ns resId =
     goP _ [] = []
     goP i (t :: ts) = MkBlockArg i t Owned :: goP (S i) ts
 
-rewriteScalar : FnGraph -> Either String FnGraph
+rewriteScalar : FnGraph -> Tested FnGraph
 rewriteScalar f = do
   let input = MkUIRModule f.fnName [] [] [f]
-  Right _ <- pure (checkLinked PhPreDefunc noImports input) | Left err => Left (show err)
+  _ <- assertOk "scalar input" (checkLinked PhPreDefunc noImports input)
   let (output, _) = rewriteModuleWithStats targetAppleHost input
-  Right _ <- pure (checkLinked PhPreDefunc noImports output) | Left err => Left (show err)
+  _ <- assertOk "scalar output" (checkLinked PhPreDefunc noImports output)
   case output.fns of
     [g] => Right g
-    _ => Left "scalar rewrite lost the sole definition"
+    _ => Left (Broken "scalar rewrite lost the sole definition")
 
 reachAny : (UOpNode -> Bool) -> FnGraph -> Bool
 reachAny p fg = case lookupRegion fg.root fg.regions of
@@ -163,7 +164,7 @@ recognized g = isJust $ do
   n <- node u
   tryPeepNodeWith node id node n n
 
-testDivConstPeepholes : Either String String
+testDivConstPeepholes : Tested String
 testDivConstPeepholes = do
   let i64 = TInt W64 Signed; u64 = TInt W64 Unsigned; i32 = TInt W32 Signed; u32 = TInt W32 Unsigned
       cN : UOpId -> ConstVal -> UOpNode
@@ -206,8 +207,8 @@ testDivConstPeepholes = do
               ,("mask-select", not (recognized fSel), sameEval fSel oSel selVs)]
   case filter (\(_, missed, same) => missed || not same) cases of
     [] => Right "PASS: DivConst pure UOp peepholes (div/mod, divisibility, range, abs, monus, mask-select)"
-    failures => Left ("FAIL: DivConst (case, missed, same result): " ++ show failures)
+    failures => Left (Refused "DivConst (case, missed, same result)" failures)
 
 export
-runDivConstSuite : Either String (List String)
+runDivConstSuite : Tested (List String)
 runDivConstSuite = sequence [testDivConstExact, testDivConstPeepholes]

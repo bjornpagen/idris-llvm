@@ -11,6 +11,7 @@ import Data.String
 import System
 import UOp.Arena
 import UOp.Bits
+import UOp.Check
 import UOp.Codec
 import UOp.Effects
 import UOp.Eval
@@ -41,6 +42,7 @@ import UOp.Wire
 import UOp.WireProofs
 import UOp.BoundsCheck
 
+%hide UOp.Check.assertEq
 %default total
 
 assertEq : (Eq a, Show a) => String -> a -> a -> Either String String
@@ -635,14 +637,14 @@ main = do
      Delay checkWire,
      Delay runHardwareChecks,
      Delay contracts,
-     Delay runPassSuite,
-     Delay runDivConstSuite,
-     Delay runTailTrmcSuite,
+     Delay (mapFst show runPassSuite),
+     Delay (mapFst show runDivConstSuite),
+     Delay (mapFst show runTailTrmcSuite),
      Delay runScheduleTestSuite,
      Delay (sequence runContractSuite),
      Delay runDequantSimSuite,
      Delay runRouterSimSuite,
      Delay runPtxContractSuite,
-     Delay runDropSpecSuite,
-     Delay runSoAUnboxSuite,
-     Delay runScalarSuite]
+     Delay (mapFst show runDropSpecSuite),
+     Delay (mapFst show runSoAUnboxSuite),
+     Delay (mapFst show runScalarSuite)]

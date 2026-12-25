@@ -31,6 +31,7 @@ modules
   , UOp.Request
   , UOp.Decide
   , UOp.DecideTest
+  , UOp.Check
   , UOp.Eval
   , UOp.Props
   , UOp.Proofs

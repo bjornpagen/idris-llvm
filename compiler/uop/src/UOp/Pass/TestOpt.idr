@@ -10,6 +10,7 @@ import UOp.Arena
 import UOp.Pass.ExpandReuse
 import UOp.Pass.Demand
 import UOp.Bits
+import UOp.Check
 import UOp.Eval
 import UOp.ExtSym
 import UOp.Module
@@ -263,13 +264,7 @@ sharedViews n use =
     branch : Nat -> UOpNode
     branch i = bindNode (i+4) listTy 0 [0,if i == 1 then 2 else i+3,3] InstWhere
 
-checkOwnership : LayoutTable -> UIRModule -> Either String ()
-checkOwnership table m = do
-  linked <- assertOk "check lowered graph" (checkLinked PhPostMemory noImports m)
-  _ <- assertOk "check ownership" (verifyModulePerceus table m linked)
-  Right ()
-
-checkViews : Nat -> ViewUse -> Either String ()
+checkViews : Nat -> ViewUse -> Tested ()
 checkViews n use = do
   let m = sharedViews n use
       layouts = computeLayouts m targetAppleM6
@@ -279,12 +274,11 @@ checkViews n use = do
   case use of
     TailView => do
       target <- findFn "read" out
-      _ <- assertEq "tail path includes an owned value" [(listTy,Owned)] target.params
-      Right ()
+      expect "tail path includes an owned value" [(listTy,Owned)] target.params
     _ => Right ()
   traverse_ (observe out) [(True,True,41),(True,False,11),(False,False,22)]
   where
-    observe : UIRModule -> (Bool,Bool,Integer) -> Either String ()
+    observe : UIRModule -> (Bool,Bool,Integer) -> Tested ()
     observe m (c,d,expected) = do
       let (x,h) = allocCell 1 1 [mkVBits W64 Signed 11,VAtom 1 0] emptyHeap
           (y,h0) = allocCell 1 1 [mkVBits W64 Signed 22,VAtom 1 0] h
@@ -292,19 +286,18 @@ checkViews n use = do
       values <- case (use,v) of
         (ReturnView,_) => readListVal 2 h1 v
         (PackViews,VCell a) => do
-          Just (CellLive _ 3 0 vs) <- pure (lookup a h1.cells) | _ => Left "missing shared results"
+          Just (CellLive _ 3 0 vs) <- pure (lookup a h1.cells) | _ => Left (Broken "missing shared results")
           concat <$> traverse (readListVal 2 h1) vs
         (TailView,VBits W64 Signed i) => Right [interpWord W64 Signed i]
-        _ => Left "wrong shared result type"
+        _ => Left (Broken "wrong shared result type")
       h2 <- assertOk "release result" (dropVal DropFull v h1)
       h3 <- assertOk "release left" (dropVal DropFull (VCell x) h2)
       h4 <- assertOk "release right" (dropVal DropFull (VCell y) h3)
       let copies : Nat = case use of PackViews => 3; _ => 1
-      _ <- assertEq "view contents and balanced references" (replicate copies expected, 0)
+      expect "view contents and balanced references" (replicate copies expected, 0)
              (values,h4.liveAllocCount)
-      Right ()
 
-checkEvalContracts : Either String String
+checkEvalContracts : Tested String
 checkEvalContracts = do
   let faultOf : Either MachineFault a -> Maybe MachineFault
       faultOf = either Just (const Nothing)
@@ -329,9 +322,9 @@ checkEvalContracts = do
                   [bindNode 0 TUnit 0 [] (InstConst CUnit), (mkTermNode 1 0 [0] InstReturn).node]
                   [MkRegionNode 0 Nothing RgnFnBody [] [] [] 1]
   OutFault (FaultMemoryLeak 1) _ <- pure (runFnChecked 16 [retUnit] retUnit [] hLeak)
-    | _ => Left "runFnChecked must detect leaked live allocations"
+    | _ => Left (Broken "runFnChecked must detect leaked live allocations")
   OutFault (FaultMemoryLeak 1) _ <- pure (runFnChecked 16 [retUnit] retUnit [] h0)
-    | _ => Left "runFnChecked must detect unconsumed TRMC holes"
+    | _ => Left (Broken "runFnChecked must detect unconsumed TRMC holes")
   f2 <- assertOk "SIToFP 2" (evalCast CastSIToFP TF64 (mkVBits W64 Signed 2))
   f3 <- assertOk "SIToFP 3" (evalCast CastSIToFP TF64 (mkVBits W64 Signed 3))
   f4 <- assertOk "SIToFP 4" (evalCast CastSIToFP TF64 (mkVBits W64 Signed 4))
@@ -359,7 +352,7 @@ checkEvalContracts = do
   Right "PASS: checked Eval contracts (linear dup, token/hole drops, leak detection, FMA/Lut4/AcOp/casts, VBits)"
 
 public export
-runOptAndMemorySuite : Either String (List String)
+runOptAndMemorySuite : Tested (List String)
 runOptAndMemorySuite = do
   let ids = the (List Bits8) [0..119]
   o1 <- assertEq "public builtins retain their canonical IDs" [0,8,10,119]
@@ -368,10 +361,7 @@ runOptAndMemorySuite = do
           (True, replicate 4 Nothing)
           (all (\i => maybe True (\sym => symCode sym == i) (symFromCode i)) ids, map symFromCode [12..15])
 
-  let algMod = mkAlgebraMod
-  _ <- assertOk "verify pre-rewrite algebra_test" (verifyModule PhPostDefunc noImports algMod)
-  let (algRw, algSt) = rewriteModuleWithStats targetAppleM6 algMod
-  _ <- assertOk "verify post-rewrite algebra_test" (verifyModule PhPostDefunc noImports algRw)
+  (algRw, algSt) <- through PhPostDefunc PhPostDefunc (rewriteModuleWithStats targetAppleM6) mkAlgebraMod
   algFg <- findFn "algebra_test" algRw
   o3 <- assertEq "algebra_test folds all ExtCall/SymStrConcat/Field/Tag/Con away"
           ([0, 0, 0, 0], True, True)
@@ -383,23 +373,17 @@ runOptAndMemorySuite = do
   o4 <- assertEq "algebra branches yield 52 and 19"
           (mkVBits W64 Signed 52, mkVBits W64 Signed 19) (aPostT, aPostF)
 
-  let cseMod = mkCseBarrierMod
-  _ <- assertOk "verify pre-rewrite cse_barrier_test" (verifyModule PhPostDefunc noImports cseMod)
-  let (cseRw, cseSt) = rewriteModuleWithStats targetAppleM6 cseMod
-  _ <- assertOk "verify post-rewrite cse_barrier_test" (verifyModule PhPostDefunc noImports cseRw)
+  (cseRw, cseSt) <- through PhPostDefunc PhPostDefunc (rewriteModuleWithStats targetAppleM6) mkCseBarrierMod
   cseFg <- findFn "cse_barrier_test" cseRw
   o5 <- assertEq "CSE deduplicates pre-barrier Field+ALU and preserves post-barrier Field"
           (2, 2, True)
           (countOp OpField cseFg, countOp OpAlu cseFg, cseSt.csed >= 2)
 
-  let zoneMod = mkZoneMod
-  _ <- assertOk "verify pre-rewrite zone_guards_test" (verifyModule PhPostDefunc noImports zoneMod)
-  let (zoneRw, zoneSt) = rewriteModuleWithStats targetAppleM6 zoneMod
-  _ <- assertOk "verify post-rewrite zone_guards_test" (verifyModule PhPostDefunc noImports zoneRw)
+  (zoneRw, zoneSt) <- through PhPostDefunc PhPostDefunc (rewriteModuleWithStats targetAppleM6) mkZoneMod
   zoneFg <- findFn "zone_guards_test" zoneRw
   let boundary = [mkVBits W64 Signed 9, mkVBits W64 Signed 10, mkVBits W8 Unsigned 0]
   OutCrashed CrashIndexOutOfBounds site _ <- pure (runFn 200 zoneRw.fns zoneFg boundary emptyHeap)
-    | _ => Left "lost the guard for a two-byte read at the last position"
+    | _ => Left (Broken "lost the guard for a two-byte read at the last position")
   o6 <- assertEq "bounds facts remove work and preserve the first failing location"
           (True, twoByteRead) (zoneSt.guardsEliminated > 0, site)
   (zPost1, _) <- evalFn zoneRw  "zone_guards_test" [mkVBits W64 Signed 5, mkVBits W64 Signed 10, mkVBits W8 Unsigned 200] emptyHeap
@@ -407,10 +391,7 @@ runOptAndMemorySuite = do
   o7 <- assertEq "zone checks preserve both outcomes"
           (mkVBits W64 Signed 205, mkVBits W64 Signed 0) (zPost1, zPost2)
 
-  let seMod = mkSwitchAndEtaMod
-  _ <- assertOk "verify pre-rewrite switch_eta" (verifyModule PhPostDefunc noImports seMod)
-  let (seRw, seSt) = rewriteModuleWithStats targetAppleM6 seMod
-  _ <- assertOk "verify post-rewrite switch_eta" (verifyModule PhPostDefunc noImports seRw)
+  (seRw, seSt) <- through PhPostDefunc PhPostDefunc (rewriteModuleWithStats targetAppleM6) mkSwitchAndEtaMod
   swFg  <- findFn "const_switch" seRw
   etaFg <- findFn "con_eta" seRw
   o8 <- assertEq "const_switch folds switch+crashes away and con_eta eliminates OpCon"
@@ -419,9 +400,10 @@ runOptAndMemorySuite = do
   (swV, _) <- evalFn seRw "const_switch" [] emptyHeap
   let (etaAddr, hEta) = allocCell 1 1 [mkVBits W64 Signed 99, VAtom 1 0] emptyHeap
   (etaPost, _) <- evalFn seRw  "con_eta" [VCell etaAddr] hEta
+  etaList <- readListVal 10 hEta etaPost
   o9 <- assertEq "const_switch returns 42 and con_eta preserves exact list value"
-          (mkVBits W64 Signed 42, VCell etaAddr, Right [99])
-          (swV, etaPost, readListVal 10 hEta etaPost)
+          (mkVBits W64 Signed 42, VCell etaAddr, [99])
+          (swV, etaPost, etaList)
 
   let memMod = mkMemorySuiteMod
   let lt = computeLayouts memMod targetAppleM6

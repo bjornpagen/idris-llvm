@@ -8,6 +8,7 @@ import Data.List
 import Data.Maybe
 import UOp.Arena
 import UOp.Bits
+import UOp.Check
 import UOp.Eval
 import UOp.ExtSym
 import UOp.Op
@@ -44,52 +45,44 @@ body name params r stmts nodes value =
   in MkFnGraph name r 0 (nodes ++ [(mkTermNode term 0 [value] InstReturn).node])
        [MkRegionNode 0 Nothing RgnFnBody args [] stmts term]
 
-expect : String -> Bool -> Either String ()
-expect _ True = Right ()
-expect msg False = Left msg
-
-checked : HwTarget -> FnGraph -> Either String FnGraph
+checked : HwTarget -> FnGraph -> Tested FnGraph
 checked hw fg = do
   let m = MkUIRModule fg.fnName [] [] [fg]
-  Right _ <- pure (verifyModule PhPostDefunc noImports m)
-    | Left e => Left (fg.fnName ++ " input " ++ show e)
-  let (out, stats) = rewriteModuleWithStats hw m
-  Right _ <- pure (verifyModule PhPostDefunc noImports out)
-    | Left e => Left (fg.fnName ++ " output " ++ show e)
-  let [result] = out.fns | _ => Left (fg.fnName ++ " lost function")
-  expect (fg.fnName ++ " unstable rewrite") ((out,stats) == rewriteModuleWithStats hw m)
+  (out, stats) <- through PhPostDefunc PhPostDefunc (rewriteModuleWithStats hw) m
+  let [result] = out.fns | _ => Left (Broken (fg.fnName ++ " lost function"))
+  expect (fg.fnName ++ " unstable rewrite") True ((out,stats) == rewriteModuleWithStats hw m)
   pure result
 
 count : FnGraph -> Instruction -> Nat
 count g ins = length (filter (\n => n.instr == ins) g.nodes)
 
-returns : FnGraph -> List Val -> Val -> Either String ()
+returns : FnGraph -> List Val -> Val -> Tested ()
 returns g args wanted = do
   (v, _) <- evalFn (MkUIRModule g.fnName [] [] [g]) g.fnName args emptyHeap
-  map (const ()) (assertEq (g.fnName ++ show args) wanted v)
+  expect (g.fnName ++ show args) wanted v
 
 edges : List (Integer, Integer)
 edges = [(0,0), (1,-1), (-3,12), (42,-17), (9223372036854775807,-9223372036854775808)]
 
-arithmetic : FnGraph -> (Integer -> Integer -> Integer) -> Either String ()
+arithmetic : FnGraph -> (Integer -> Integer -> Integer) -> Tested ()
 arithmetic g f = traverse_ (\(x,y) => returns g [int x,int y] (int (f x y))) edges
 
 -- FMA changes the number of roundings. The target's price does not
 -- authorize either contracting an ordinary sum or splitting an explicit FMA.
-rounding : Either String ()
+rounding : Tested ()
 rounding = traverse_ forTarget [targetAppleM6, targetWasm64]
   where
-    forTarget : HwTarget -> Either String ()
+    forTarget : HwTarget -> Tested ()
     forTarget hw = do
       let ternary = body "rounding" [TF64,TF64,TF64] TF64 []
       fused <- checked hw (ternary [alu 3 TF64 AluFma [0,1,2]] 3)
-      expect "explicit FMA lost its single rounding" (count fused (InstAlu AluFma) == 1)
+      expect "explicit FMA lost its single rounding" True (count fused (InstAlu AluFma) == 1)
       for_ [(3,2),(2,3)] $ \(x,y) => do
         separate <- checked hw (ternary [alu 3 TF64 AluFMul [0,1], alu 4 TF64 AluFAdd [x,y]] 4)
-        expect "unauthorized contraction" (count separate (InstAlu AluFma) == 0 &&
+        expect "unauthorized contraction" True (count separate (InstAlu AluFma) == 0 &&
           count separate (InstAlu AluFMul) == 1 && count separate (InstAlu AluFAdd) == 1)
 
-algebra : Either String ()
+algebra : Tested ()
 algebra = do
   g <- checked targetAppleM6 (body "cancel" [i64,i64] i64 []
     [lit 2 5, lit 3 (-5), lit 4 0, alu 5 i64 AluAdd [0,2], alu 6 i64 AluAdd [5,3],
@@ -97,18 +90,18 @@ algebra = do
      alu 10 i64 AluSub [8,9], alu 11 i64 AluNeg [1], alu 12 i64 AluNeg [11],
      alu 13 i64 AluAdd [10,12]] 13)
   arithmetic g (+)
-  expect "uncancelled integer work" (count g (InstAlu AluAdd) == 1 &&
+  expect "uncancelled integer work" True (count g (InstAlu AluAdd) == 1 &&
     all (\op => count g (InstAlu op) == 0) [AluMul,AluSub,AluNeg,AluXor])
   stable <- checked targetAppleM6 g
-  expect "normal form was rewritten" (g == stable)
+  expect "normal form was rewritten" True (g == stable)
   bits <- checked targetAppleM6 (body "absorb" [i64,i64] i64 []
     [alu 2 i64 AluBitNot [0], alu 3 i64 AluBitNot [1], alu 4 i64 AluAnd [2,3],
      alu 5 i64 AluOr [0,1], alu 6 i64 AluAnd [0,5], alu 7 i64 AluAdd [4,6]] 7)
-  expect "absorption or De Morgan missed" (count bits (InstAlu AluBitNot) == 1 &&
+  expect "absorption or De Morgan missed" True (count bits (InstAlu AluBitNot) == 1 &&
     count bits (InstAlu AluAnd) == 0)
   arithmetic bits (\x,y => x - 1 - bitOr W64 x y)
 
-strength : Either String ()
+strength : Tested ()
 strength = do
   let pair = body "strength" [i64,i64] i64 []
   chain <- checked targetAppleM6 (pair
@@ -118,28 +111,28 @@ strength = do
      alu 6 i64 AluAdd [4,5]] 6)
   for_ [chain,factors] $ \g => do
     arithmetic g (\x,_ => x*8)
-    expect "constant multiply remained" (count g (InstAlu AluMul) == 0 && count g (InstAlu AluShlS) > 0)
+    expect "constant multiply remained" True (count g (InstAlu AluMul) == 0 && count g (InstAlu AluShlS) > 0)
   shared <- checked targetAppleM6 (pair
     [lit 2 1, lit 3 5, alu 4 i64 AluAdd [0,2], alu 5 i64 AluMul [4,3], alu 6 i64 AluAdd [4,5]] 6)
   arithmetic shared (\x,_ => (x+1)*6)
-  expect "shared producer lost" (count shared (InstAlu AluMul) == 0 && count shared (InstAlu AluShlS) == 1)
+  expect "shared producer lost" True (count shared (InstAlu AluMul) == 0 && count shared (InstAlu AluShlS) == 1)
 
-choices : Either String ()
+choices : Tested ()
 choices = do
   let pair = body "minmax" [i64,i64] i64 []
   g <- checked targetAppleM6 (pair
     [alu 2 TBool AluSLt [0,1], select 3 i64 2 0 1, select 4 i64 2 1 0, alu 5 i64 AluSub [4,3]] 5)
   arithmetic g (\x,y => max x y - min x y)
-  expect "signed min/max" (count g InstWhere == 0 && count g (InstAlu AluMin) == 1 &&
+  expect "signed min/max" True (count g InstWhere == 0 && count g (InstAlu AluMin) == 1 &&
     count g (InstAlu AluMax) == 1)
   low <- checked targetAppleM6 (body "unsigned" [u64,u64] u64 []
     [alu 2 TBool AluULe [0,1], select 3 u64 2 0 1] 3)
-  expect "unsigned min" (count low InstWhere == 0 && count low (InstAlu AluMin) == 1)
+  expect "unsigned min" True (count low InstWhere == 0 && count low (InstAlu AluMin) == 1)
   let unsigned = mkVBits W64 Unsigned
   returns low [unsigned (-1), unsigned 7] (unsigned 7)
   rev <- checked targetAppleM6 (body "flip" [TBool,i64,i64] i64 []
     [alu 3 TBool AluNot [0], select 4 i64 3 1 2] 4)
-  expect "inverted choice" (count rev (InstAlu AluNot) == 0)
+  expect "inverted choice" True (count rev (InstAlu AluNot) == 0)
   for_ [True, False] $ \c => returns rev [VBool c,int 7,int 8] (int (if c then 8 else 7))
   let bitChoice = \bit,k => checked targetAppleM6 (body "bit" [u8] u64 []
         [mkConstNode 1 0 (CBits W8 Unsigned k), mkConstNode 2 0 (CBits W8 Unsigned 0),
@@ -149,7 +142,7 @@ choices = do
   lsb <- bitChoice (alu 3 u8 AluAnd [0,1]) 1
   msb <- bitChoice (alu 3 u8 AluShrU [0,1]) 7
   many <- bitChoice (alu 3 u8 AluAnd [0,1]) 3
-  for_ [lsb,msb] $ \g => expect "single bit widening"
+  for_ [lsb,msb] $ \g => expect "single bit widening" True
     (count g InstWhere == 0 && count g (InstCast CastZExt) == 1)
   for_ [0..255] $ \x => do
     let arg = [mkVBits W8 Unsigned x]
@@ -164,7 +157,7 @@ choices = do
                  lookupCse (barrierHeapReads sc) n = Nothing)
 writesEvict sc n read = (Refl, barrierEvictsHeapCse sc n read)
 
-memory : Either String ()
+memory : Tested ()
 memory = do
   g <- checked targetAppleM6 (body "store" [i64,i64] i64 [2,3,4,6,7]
     [bindNode 2 (TIORef i64) 0 [0] (InstAlloc AllocIORef),
@@ -173,10 +166,10 @@ memory = do
      bindNode 7 i64 0 [2] InstLoad, alu 8 i64 AluAdd [0,1],
      alu 9 i64 AluAdd [3,4], alu 10 i64 AluAdd [9,7], alu 11 i64 AluAdd [10,8]] 11)
   arithmetic g (\x,y => 4*x + 2*y)
-  expect "mutable observations or pure common value lost"
+  expect "mutable observations or pure common value lost" True
     (count g InstLoad == 3 && count g InstStore == 1 && count g (InstAlu AluAdd) == 4)
 
-strict : Either String ()
+strict : Tested ()
 strict = do
   g <- checked targetAppleM6 (body "guard" [i64,i64] i64 [2]
     [bindNode 2 i64 0 [1] (InstGuard GuardNonZero CrashDivisionByZero (MkLoc "rate" 4 7)),
@@ -184,12 +177,10 @@ strict = do
   returns g [int 10,int 2] (int 0)
   case runFn 128 [g] g [int 10,int 0] emptyHeap of
     OutCrashed CrashDivisionByZero (MkLoc "rate" 4 7) _ => Right ()
-    _ => Left "absorbing zero discarded the divisor guard or moved its failure"
+    _ => Left (Broken "absorbing zero discarded the divisor guard or moved its failure")
 
 export
-runScalarSuite : Either String (List String)
+runScalarSuite : Tested (List String)
 runScalarSuite = for [("rounding",rounding), ("algebra",algebra), ("strength",strength),
                       ("choices",choices), ("memory",memory), ("strict",strict)] $ \(label,result) =>
-  case result of
-    Right () => Right ("PASS: " ++ label)
-    Left why => Left ("FAIL: " ++ label ++ " " ++ why)
+  ("PASS: " ++ label) <$ result

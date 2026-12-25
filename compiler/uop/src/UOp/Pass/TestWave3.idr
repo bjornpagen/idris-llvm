@@ -12,6 +12,7 @@ import Data.String
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
+import UOp.Check
 import UOp.Eval
 import UOp.ExtSym
 import UOp.Module
@@ -44,7 +45,7 @@ bn : UOpId -> Ty -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
 bn u t h xs ins {arity} = allocatedNode u t h xs ins {arity}
 
 -- 1. OptNotes: structured emission, filtering, and zero codegen delta.
-checkOptNotes : Either String (List String)
+checkOptNotes : Tested (List String)
 checkOptNotes = do
   let demo = mkFullPipelineDemoMod
   src <- assertOk "admit demo for opt-notes" (admitSource noImports ProgramImage "TestWave3" demo)
@@ -74,7 +75,7 @@ checkOptNotes = do
   traverse id [c1, c2, c3]
 
 -- 2. ProfileHints: report + edge parsing, generation-suffix stripping, and untrusted safety.
-checkProfileHints : Either String (List String)
+checkProfileHints : Tested (List String)
 checkProfileHints = do
   let sampleReport = unlines
         [ "# comment line"
@@ -149,12 +150,9 @@ mkScalarSplitMod =
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 i64Ty Borrow] [] [2, 3] 4 ]
   in MkUIRModule "split_entry" [(0, [[i64Ty, i64Ty]])] [] [sumAcc, entry]
 
-checkScalarSplit : Either String (List String)
+checkScalarSplit : Tested (List String)
 checkScalarSplit = do
-  let m0 = mkScalarSplitMod
-  _ <- assertOk "verify pre-ScalarSplit" (verifyModule PhPostArrays noImports m0)
-  let (m1, st) = runScalarSplit m0
-  _ <- assertOk "verify post-ScalarSplit" (verifyModule PhPostArrays noImports m1)
+  (m1, st) <- through PhPostArrays PhPostArrays runScalarSplit mkScalarSplitMod
   accFn   <- findFn "sum_acc" m1
   entryFn <- findFn "split_entry" m1
   (v0, h0) <- evalFn m1 "split_entry" [mkVBits W64 Signed 0] emptyHeap
@@ -171,22 +169,22 @@ checkScalarSplit = do
   pure [c1, c2]
 
 -- 4. Layout alignment-sorted packing for SLInlineProd and SLInlineOption.
-checkPackedLayouts : Either String String
+checkPackedLayouts : Tested String
 checkPackedLayouts = do
   let spec = MkUIRModule "pack_layout"
         [ (1, [[u8Ty, i64Ty, u8Ty]])       -- desc align => [i64, u8, u8] = 16B (was 24B!)
         , (2, [[], [i64Ty, u8Ty]])         -- asc align after i8 tag => [i8_tag, u8, i64] = 16B (was 24B!)
         ] [] []
       tbl = computeLayouts spec targetAppleM6
-  Just pInfo <- pure (findSum 1 tbl) | Nothing => Left "missing packed prod layout"
-  Just oInfo <- pure (findSum 2 tbl) | Nothing => Left "missing packed option layout"
+  Just pInfo <- pure (findSum 1 tbl) | Nothing => Left (Broken "missing packed prod layout")
+  Just oInfo <- pure (findSum 2 tbl) | Nothing => Left (Broken "missing packed option layout")
   assertEq "alignment-sorted inline product and option pack into 16 bytes"
     (SLInlineProd [(1, i64Ty), (0, u8Ty), (2, u8Ty)] (MkSizeAlign 16 A8),
      SLInlineOption 0 1 [(1, u8Ty), (0, i64Ty)] (MkSizeAlign 16 A8))
     (pInfo.repr, oInfo.repr)
 
 -- 5. Rewrite: pure allocating builtins don't flush heapCse, and pure calls CSE.
-checkPureCallAndAllocCse : Either String String
+checkPureCallAndAllocCse : Tested String
 checkPureCallAndAllocCse = do
   let sums : List (Nat, List (List Ty))
       sums = [(1, [[], [i64Ty, listTy]])]
@@ -208,9 +206,7 @@ checkPureCallAndAllocCse = do
         , (mkTermNode 10 0 [9] InstReturn).node ]
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 listTy Borrow, MkBlockArg 1 TBig Borrow] [] [2, 3, 4, 5, 6] 10 ]
       m0 = MkUIRModule "cse_pure_entry" sums [] [helper, caller]
-  _ <- assertOk "verify pre-CSE pure call" (verifyModule PhPostDefunc noImports m0)
-  let (m1, _) = rewriteModuleWithStats targetAppleM6 m0
-  _ <- assertOk "verify post-CSE pure call" (verifyModule PhPostDefunc noImports m1)
+  (m1, _) <- through PhPostDefunc PhPostDefunc (rewriteModuleWithStats targetAppleM6) m0
   fn1 <- findFn "cse_pure_entry" m1
   let (cAddr, h0) = allocCell 1 1 [mkVBits W64 Signed 20, VAtom 1 0] emptyHeap
   (v, _) <- evalFn m1 "cse_pure_entry" [VCell cAddr, VBig 5] h0
@@ -219,7 +215,7 @@ checkPureCallAndAllocCse = do
     (countOp OpField fn1, countOp OpCall fn1, v)
 
 -- 6. Borrow: always-aliased external call argument bypasses FBIP reservation.
-checkAliasedBorrow : Either String String
+checkAliasedBorrow : Tested String
 checkAliasedBorrow = do
   let sums : List (Nat, List (List Ty))
       sums = [(1, [[], [i64Ty, listTy]])]
@@ -243,14 +239,13 @@ checkAliasedBorrow = do
       lt = computeLayouts m0 targetAppleM6
   _ <- assertOk "verify pre-borrow aliased" (verifyModule PhPostArrays noImports m0)
   let out = runMemoryPass (observeCalls m0) lt
-  linked <- assertOk "verify post-memory aliased" (checkLinked PhPostMemory noImports out)
-  _ <- assertOk "verify Perceus aliased" (verifyModulePerceus lt out linked)
+  checkOwnership lt out
   hFn <- findFn "aliased_helper" out
   assertEq "always-aliased helper parameters infer Borrow instead of FBIP reservation"
     [(listTy, Borrow), (listTy, Borrow)] hFn.params
 
 -- 7. InlineSwitch: uniform OpJump boolean switch collapses directly to OpJump.
-checkJoinBoolSwitchCollapse : Either String String
+checkJoinBoolSwitchCollapse : Tested String
 checkJoinBoolSwitchCollapse = do
   let fg = MkFnGraph "join_bool_sw" i64Ty 0
         [ (mkTermNode 1 0 [0] (InstSwitch [(1, 2)] 3)).node
@@ -281,7 +276,7 @@ checkJoinBoolSwitchCollapse = do
     (changed, countOp OpSwitch fg1, vT, vF)
 
 -- 8. TailTrmc: borrowed-temp post-call DropFull promotes loop arg and lowers TRMC.
-checkPostDropTrmc : Either String String
+checkPostDropTrmc : Tested String
 checkPostDropTrmc = do
   let sums : List (Nat, List (List Ty))
       sums = [(1, [[], [i64Ty, listTy]])]
@@ -328,7 +323,7 @@ checkPostDropTrmc = do
      h3.liveAllocCount)
 
 public export
-runWave3Suite : Either String (List String)
+runWave3Suite : Tested (List String)
 runWave3Suite = do
   n <- checkOptNotes
   p <- checkProfileHints

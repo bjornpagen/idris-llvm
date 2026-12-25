@@ -8,6 +8,7 @@ import Data.Maybe
 import Data.Nat
 import UOp.Arena
 import UOp.Bits
+import UOp.Check
 import UOp.Eval
 import UOp.ExtSym
 import UOp.Module
@@ -89,20 +90,16 @@ uninhabitedClosure =
             SLet (EConst CUnit) (TReturn Here)
   in { sums := [(0,[[TClosure 0]])] } m
 
-entry : UIRModule -> Either String FnGraph
-entry m = maybe (Left "missing entry") Right (find (\f => f.fnName == m.entryName) m.fns)
+entry : UIRModule -> Tested FnGraph
+entry m = findFn m.entryName m
 
-runValue : UIRModule -> List Val -> Either String Integer
+runValue : UIRModule -> List Val -> Tested Integer
 runValue m args = do
-  fg <- entry m
-  case runFn 256 m.fns fg args emptyHeap of
-    OutReturned (VBits W64 Signed raw) _ => Right (interpWord W64 Signed raw)
-    OutReturned v _ => Left ("unexpected return value " ++ show v)
-    OutCrashed c _ _ => Left ("crashed " ++ show c)
-    OutExited c _ => Left ("exited " ++ show c)
-    OutFault f _ => Left ("fault " ++ show f)
+  (VBits W64 Signed raw, _) <- evalFn m m.entryName args emptyHeap
+    | (v, _) => Left (Refused "unexpected return value" v)
+  Right (interpWord W64 Signed raw)
 
-close : UIRModule -> Either String (UIRModule,DefuncStats)
+close : UIRModule -> Tested (UIRModule,DefuncStats)
 close m = do
   input <- assertOk m.entryName (verifyModule PhPreDefunc noImports m)
   (result,stats) <- assertOk "defunctionalization" (defunctionalizeModuleChecked input)
@@ -112,12 +109,12 @@ close m = do
      all (all (closedTys Functions) . snd) result.sums)
   Right (result,stats)
 
-answer : String -> UIRModule -> UIRModule -> List Val -> Integer -> Either String String
+answer : String -> UIRModule -> UIRModule -> List Val -> Integer -> Tested String
 answer name source closed args expected = do
   _ <- assertEq (name ++ " source") expected !(runValue source args)
   assertEq (name ++ " result") expected !(runValue closed args)
 
-closureChecks : Either String (List String)
+closureChecks : Tested (List String)
 closureChecks = do
   let i = mkVBits W64 Signed
       args = [i 100,i 3,i 7]
@@ -135,10 +132,10 @@ closureChecks = do
       atom = \n => case n.instr of InstConst (CAtom _ _) => True; _ => False
       stored = \n => case n.instr of InstCon _ _ FreshCell => length n.src == 2; _ => False
   [dispatch] <- pure (filter isTag joined.fns)
-    | _ => Left "expected one tag dispatcher"
-  [(sid, _)] <- pure joined.sums | _ => Left "expected one closure family"
+    | _ => Left (Broken "expected one tag dispatcher")
+  [(sid, _)] <- pure joined.sums | _ => Left (Broken "expected one closure family")
   Just layout <- pure (findSum sid (computeLayouts joined targetAppleM6))
-    | Nothing => Left "missing closure layout"
+    | Nothing => Left (Broken "missing closure layout")
   copy <- assertOk "decode closed module" (decodeModule (encodeModule joined))
   let malformed = { closures := [MkClosSig unary TBool] } single
   traverse id
@@ -202,7 +199,7 @@ checkPermutation fields =
          map (.byteOffset) (ctorFields c) == [8,16,24,32] && validSlots c && matchesFields c fields &&
          map (.sumId) layouts.sums == [99] && isNothing (findSum 0 layouts)
 
-layoutChecks : Either String (List String)
+layoutChecks : Tested (List String)
 layoutChecks = do
   let cons = [word,TStr,TInt W8 Unsigned,TSum 4]
       packed = [TInt W8 Unsigned,TStr,TInt W16 Signed,word,TSum 4,TF32]
@@ -215,10 +212,10 @@ layoutChecks = do
          (17,[[],[TSum 16]]), (18,[[],[TInt W8 Unsigned]]),
          (29,[[],[word],[]])] [] []
       table = computeLayouts spec targetAppleM6
-      fetch : Nat -> Either String SumLayoutInfo
-      fetch = \id => maybe (Left ("missing layout " ++ show id)) Right (findSum id table)
-      ctor : SumLayoutInfo -> Nat -> Either String CtorLayout
-      ctor = \s, c => maybe (Left ("missing constructor " ++ show c)) Right (findCtor c s)
+      fetch : Nat -> Tested SumLayoutInfo
+      fetch = \id => maybe (Left (Refused "missing layout" id)) Right (findSum id table)
+      ctor : SumLayoutInfo -> Nat -> Tested CtorLayout
+      ctor = \s, c => maybe (Left (Refused "missing constructor" c)) Right (findCtor c s)
       slots : CtorLayout -> List (Nat,Nat,Nat,Bool)
       slots = map (\s => (s.logicalIdx,s.byteOffset,s.byteSize,s.isDmpPtr)) . ctorFields
   voidTy <- fetch 0
@@ -301,7 +298,7 @@ layoutChecks = do
     , assertEq "24 field permutations and sparse layout lookup" (24,True) (length allPerms, all checkPermutation allPerms) ]
 
 public export
-runPassSuite : Either String (List String)
+runPassSuite : Tested (List String)
 runPassSuite = do
   closures <- closureChecks
   layouts <- layoutChecks

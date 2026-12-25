@@ -10,6 +10,7 @@ import UOp.Pass.ExpandReuse
 import UOp.Pass.Demand
 import UOp.Pass.Transition
 import UOp.Bits
+import UOp.Check
 import UOp.Eval
 import UOp.ExtSym
 import UOp.Module
@@ -23,34 +24,38 @@ import UOp.Pass.Pipeline
 %default total
 
 public export
-assertEq : (Eq a, Show a) => String -> a -> a -> Either String String
-assertEq lbl expected actual =
-  if expected == actual
-    then Right ("PASS: " ++ lbl)
-    else Left ("FAIL: " ++ lbl ++ "\n  expected: " ++ show expected ++ "\n  actual:   " ++ show actual)
-
-public export
-assertOk : Show e => String -> Either e a -> Either String a
-assertOk _ (Right x) = Right x
-assertOk lbl (Left err) = Left ("FAIL: " ++ lbl ++ " -> " ++ show err)
-
-public export
 countOp : Op -> FnGraph -> Nat
 countOp o fg = length (filter (\n => n.op == o) fg.nodes)
 
 public export
-findFn : String -> UIRModule -> Either String FnGraph
-findFn nm m = maybe (Left ("missing function " ++ nm)) Right (find (\fg => fg.fnName == nm) m.fns)
+findFn : String -> UIRModule -> Tested FnGraph
+findFn nm m = maybe (Left (Broken ("missing function " ++ nm))) Right (find (\fg => fg.fnName == nm) m.fns)
 
 public export
-evalFn : UIRModule -> String -> List Val -> Heap -> Either String (Val, Heap)
+evalFn : UIRModule -> String -> List Val -> Heap -> Tested (Val, Heap)
 evalFn m fnNm args h = do
   fg <- findFn fnNm m
   case runFn 20000 m.fns fg args h of
     OutReturned v h1 => Right (v, h1)
-    OutFault f _     => Left ("eval fault in " ++ fnNm ++ ": " ++ show f)
-    OutExited c _    => Left ("eval exit in " ++ fnNm ++ ": " ++ show c)
-    OutCrashed c _ _ => Left ("eval crash in " ++ fnNm ++ ": " ++ show c)
+    OutFault f _     => Left (Refused ("eval fault in " ++ fnNm) f)
+    OutExited c _    => Left (Refused ("eval exit in " ++ fnNm) c)
+    OutCrashed c _ _ => Left (Refused ("eval crash in " ++ fnNm) c)
+
+||| Run a pass between two admissions of the program it is given.
+export
+through : Phase -> Phase -> (UIRModule -> (UIRModule, stats)) -> UIRModule -> Tested (UIRModule, stats)
+through before after pass m = do
+  _ <- assertOk ("input of " ++ m.entryName) (verifyModule before noImports m)
+  let (out, stats) = pass m
+  _ <- assertOk ("output of " ++ m.entryName) (verifyModule after noImports out)
+  Right (out, stats)
+
+||| Placed memory pays every credit on the linked graph.
+export
+checkOwnership : LayoutTable -> UIRModule -> Tested ()
+checkOwnership table m = do
+  linked <- assertOk "check lowered graph" (checkLinked PhPostMemory noImports m)
+  () <$ assertOk "check ownership" (verifyModulePerceus table m linked)
 
 public export
 i64Ty, u32Ty, u8Ty, listTy : Ty
@@ -70,8 +75,8 @@ extCall : BuiltinSym -> Instruction
 extCall bs = InstExtCall (BuiltinCall bs)
 
 public export
-readListVal : Nat -> Heap -> Val -> Either String (List Integer)
-readListVal Z _ _ = Left "readListVal depth exceeded"
+readListVal : Nat -> Heap -> Val -> Tested (List Integer)
+readListVal Z _ _ = Left (Broken "readListVal depth exceeded")
 readListVal (S k) _ (VAtom 1 0) = Right []
 readListVal (S k) h (VCell a) =
   case lookup a h.cells of
@@ -82,8 +87,8 @@ readListVal (S k) h (VCell a) =
     Just (CellLive _ 1 1 [VBits W64 Signed hd, tl]) => do
       rest <- readListVal k h tl
       Right (interpWord W64 Signed hd :: rest)
-    _ => Left ("unexpected cell at addr " ++ show a)
-readListVal _ _ v = Left ("unexpected list val: " ++ show v)
+    _ => Left (Refused "unexpected cell at addr" a)
+readListVal _ _ v = Left (Refused "unexpected list val" v)
 
 public export
 buildListHeap : List Integer -> Heap -> (Val, Heap)
@@ -335,7 +340,7 @@ mkFullPipelineDemoMod =
        [applyAdderFg, checkedStepFg, buildRangeFg, incHdFg, keepOddFg, sumListFg,
         staticCellFg, fibFg, arrayPipeFg, mainFg]
 
-mutualCalls : UIRModule -> Either String (List String)
+mutualCalls : UIRModule -> Tested (List String)
 mutualCalls m = do
   let ready = exposeTailCalls m
       layouts = computeLayouts ready targetAppleM6
@@ -352,7 +357,7 @@ mutualCalls m = do
   values <- assertEq "even and odd arms" (mkVBits W64 Signed 1, mkVBits W64 Signed 0) (a,b)
   Right [transfers, values]
 
-pipeline : UIRModule -> Either String (List String)
+pipeline : UIRModule -> Tested (List String)
 pipeline m = do
   raw <- assertOk "decode module" (decodeModule (encodeModule m))
   names <- assertEq "wire preserves source coordinates through ingress" True (m == raw)
@@ -399,7 +404,7 @@ pipeline m = do
 
 -- The zero arm is unreachable at every call. Its exclusion is still
 -- the evidence that makes division in the default arm well formed.
-divisionWitness : Either String String
+divisionWitness : Tested String
 divisionWitness = do
   let fee = MkFnGraph "fee" u32Ty 0
         [ bindNode 1 u32Ty 0 [0] InstTag
@@ -417,13 +422,13 @@ divisionWitness = do
         [ MkRegionNode 0 Nothing RgnFnBody [] [] [] 1 ]
       m = MkUIRModule "order" [(1,[[],[]])] [] [fee,order]
   entered <- assertOk "admit guarded fee" (checkLinked PhPostDefunc noImports m)
-  change <- optimizeTransitions m
+  change <- assertOk "plan transitions" (optimizeTransitions m)
   _ <- assertOk "preserve divisor evidence" (checkRevision PhPostDefunc noImports m entered change)
   (price, _) <- evalFn (revisedModule m change) "order" [] emptyHeap
   assertEq "a private constructor dispatch still protects its divisor" (mkVBits W32 Unsigned 10) price
 
 public export
-runTailAndPipelineSuite : Either String (List String)
+runTailAndPipelineSuite : Tested (List String)
 runTailAndPipelineSuite = do
   guarded <- divisionWitness
   edges <- mutualCalls mkMutualTailMod

@@ -10,6 +10,7 @@ import Data.Nat
 import UOp.Arena
 import UOp.Pass.ExpandReuse
 import UOp.Bits
+import UOp.Check
 import UOp.Eval
 import UOp.ExtSym
 import UOp.Module
@@ -29,12 +30,6 @@ import UOp.Pass.TestPipe
 
 verifyMod : Phase -> UIRModule -> Either VerifyError ()
 verifyMod ph m = map (const ()) (verifyModule ph noImports m)
-
-verifyModPerceus : UIRModule -> Either String ()
-verifyModPerceus m = do
-  linked <- assertOk "linked linear graph" (checkLinked PhPostMemory noImports m)
-  _ <- assertOk "linear graph ownership" (verifyModulePerceus (computeLayouts m targetAppleM6) m linked)
-  Right ()
 
 countOpWithTy : Op -> Ty -> FnGraph -> Nat
 countOpWithTy o t fg = length (filter (\n => n.op == o && n.ty == t) fg.nodes)
@@ -81,7 +76,7 @@ fnIsGpuSimdReady fg =
             InstAlloc _          => False
             _                    => True)
 
-evalEmpty : UIRModule -> String -> List Val -> Either String (Val, Heap)
+evalEmpty : UIRModule -> String -> List Val -> Tested (Val, Heap)
 evalEmpty m fnNm args = evalFn m fnNm args emptyHeap
 
 i32Ty : Ty
@@ -151,7 +146,7 @@ checkFlatProductContract fp =
                      _                       => False
       in idxOk && scOk && projOk && go (S k) rest
 
-testClassifierAndSearch : Either String (List String)
+testClassifierAndSearch : Tested (List String)
 testClassifierAndSearch = do
   let sums : List (Nat, List (List Ty)) =
         [ (1, [[TF64, TF64]])                              -- PairF64
@@ -790,19 +785,18 @@ mkRank2GridMod =
 
 -- Complete Verification Runner
 
-checkSizes : UIRModule -> String -> (Integer -> Integer) -> List Integer -> Either String ()
+checkSizes : UIRModule -> String -> (Integer -> Integer) -> List Integer -> Tested ()
 checkSizes m name term = traverse_ check
   where
-    check : Integer -> Either String ()
+    check : Integer -> Tested ()
     check n = do
       (v, h) <- evalEmpty m name [mkVBits W64 Signed n]
-      _ <- assertEq (name ++ " size " ++ show n)
+      expect (name ++ " size " ++ show n)
              (mkVBits W64 Signed (sum (map term (take (cast n) [0..n]))), 0) (v, length h.cells)
-      Right ()
 
 -- A body-local index consumes an anchored read. Column splitting would
 -- clone that read, so the ordinary schedule has to lower the intact body.
-scheduleReads : UIRModule -> Either String String
+scheduleReads : UIRModule -> Tested String
 scheduleReads m = do
   let (out, st) = runSoAUnboxWithStats m
   _ <- assertEq (m.entryName ++ " keeps scheduled reads intact") (True, 0) (out == m, st.arraysUnboxed)
@@ -830,21 +824,21 @@ liveHeapCount lays h =
     isLiveMemo (_, MemoLive _ _) = True
     isLiveMemo _ = False
 
-checkLinear : UIRModule -> List Val -> Integer -> Either String (UIRModule, UIRModule, String)
+checkLinear : UIRModule -> List Val -> Integer -> Tested (UIRModule, UIRModule, String)
 checkLinear m args expected = do
   _ <- assertOk "initialized linear storage" (verifyMod PhPostDefunc m)
   let (out, _) = runSoAUnboxWithStats m
   _ <- assertOk "linear array after column planning" (verifyMod PhPostArrays out)
   let lays  = computeLayouts out targetAppleM6
       owned = runMemoryPass (observeCalls out) lays
-  _ <- verifyModPerceus owned
+  checkOwnership lays owned
   (v, h) <- evalEmpty owned m.entryName args
   msg <- assertEq (m.entryName ++ " observes the old fields and releases all storage")
            (mkVBits W64 Signed expected,0) (v,liveHeapCount lays h)
   Right (out,owned,msg)
 
 public export
-runSoAUnboxSuite : Either String (List String)
+runSoAUnboxSuite : Tested (List String)
 runSoAUnboxSuite = do
   clsMsgs <- testClassifierAndSearch
 
@@ -857,11 +851,8 @@ runSoAUnboxSuite = do
   rDotPost <- scheduleReads dotPre
   rSax <- scheduleReads mkSaxpyF64Mod
 
-  let nbPre = mkNBodyVec3Mod
-  _ <- assertOk "nbody_energy pre-pass verify" (verifyMod PhPostDefunc nbPre)
-  nbPreFn <- findFn "nbody_energy" nbPre
-  let (nbPost, nbSt) = runSoAUnboxWithStats nbPre
-  _ <- assertOk "nbody_energy post-pass verify" (verifyMod PhPostDefunc nbPost)
+  nbPreFn <- findFn "nbody_energy" mkNBodyVec3Mod
+  (nbPost, nbSt) <- through PhPostDefunc PhPostDefunc runSoAUnboxWithStats mkNBodyVec3Mod
   nbPostFn <- findFn "nbody_energy" nbPost
   rNb <- assertEq "nbody_energy Vec3: GPU flips False->True, 0 OpCon, 0 OpField, 3 TArray TF64 cols, 6 direct scalar loads"
            ([False, True], MkSoAStats 1 3 6 0 0, [0, 0, 3, 6])
@@ -874,10 +865,7 @@ runSoAUnboxSuite = do
 
   rN32 <- scheduleReads mkNestedF32Mod
 
-  let evPre = mkEvalNestedViewI64Mod
-  _ <- assertOk "eval_nested_view pre-pass verify" (verifyMod PhPostDefunc evPre)
-  let (evPost, evSt) = runSoAUnboxWithStats evPre
-  _ <- assertOk "eval_nested_view post-pass verify" (verifyMod PhPostDefunc evPost)
+  (evPost, evSt) <- through PhPostDefunc PhPostDefunc runSoAUnboxWithStats mkEvalNestedViewI64Mod
   evPostFn <- findFn "eval_nested_view" evPost
   _ <- checkSizes evPost "eval_nested_view" (\i => (i + 1) * i * 3 + i * 5 + 2) [0, 1, 4, 8]
   rEv <- assertEq "eval_nested_view: 3 scalar cols, 3 scalar views, 0 OpCon, 0 OpField, bit-exact Eval + 0 heap cells"
@@ -905,10 +893,7 @@ runSoAUnboxSuite = do
   view <- refused "array view escaping through a call" OpCall mkEscapeViewMod
   let negMsgs = ext :: view :: declines
 
-  let mixPre = mkMixedLocalAndEscapeMod
-  _ <- assertOk "mixed pre-pass verify" (verifyMod PhPostDefunc mixPre)
-  let (mixPost, mixSt) = runSoAUnboxWithStats mixPre
-  _ <- assertOk "mixed post-pass verify" (verifyMod PhPostDefunc mixPost)
+  (mixPost, mixSt) <- through PhPostDefunc PhPostDefunc runSoAUnboxWithStats mkMixedLocalAndEscapeMod
   mixPostFn <- findFn "mixed" mixPost
   rMix <- assertEq "mixed function: unboxes local (2 cols), safely declines escaping (1 OpCon kept)"
             (MkSoAStats 1 2 2 0 1, [2, 1, 1])
@@ -921,10 +906,7 @@ runSoAUnboxSuite = do
   rCh <- scheduleReads mkChainedPassThroughMod
   traverse_ checkChain [0,1,5,10]
 
-  let whPre = mkWhereConMod
-  _ <- assertOk "where_con pre-pass verify" (verifyMod PhPostDefunc whPre)
-  let (whPost, whSt) = runSoAUnboxWithStats whPre
-  _ <- assertOk "where_con post-pass verify" (verifyMod PhPostDefunc whPost)
+  (whPost, whSt) <- through PhPostDefunc PhPostDefunc runSoAUnboxWithStats mkWhereConMod
   whPostFn <- findFn "where_con" whPost
   _ <- checkSizes whPost "where_con" (\i => if i < 3 then 3 * i + 1 else 11 * i + 5) [0, 2, 6, 10]
   rWh <- assertEq "where_con: OpWhere over 2 OpCons splits into 2 scalar OpWheres, 0 OpCon, Eval exact"
@@ -940,18 +922,15 @@ runSoAUnboxSuite = do
   (lboPost, owned, rLbo) <- checkLinear mkLoadBeforeOverwriteMod [at 0, at 0] 42
   update <- findFn owned.entryName owned
   OutCrashed CrashIndexOutOfBounds first _ <- pure (runFn 4000 owned.fns update [at 1, at 1] emptyHeap)
-    | _ => Left "both invalid indices must report the read first"
+    | _ => Left (Broken "both invalid indices must report the read first")
   OutCrashed CrashIndexOutOfBounds second _ <- pure (runFn 4000 owned.fns update [at 0, at 1] emptyHeap)
-    | _ => Left "a valid read must reach the invalid write"
+    | _ => Left (Broken "a valid read must reach the invalid write")
   _ <- assertEq "first failing access retains its site" (readSite,writeSite) (first,second)
   initialized <- findFn lboPost.entryName lboPost
   _ <- assertEq "bounded update initializes both columns and eliminates product storage"
          (2, 0) (countOpWithTy OpArrayBuild (TLArray 1 i64Ty) initialized, countOp OpCon initialized)
 
-  let g2Pre = mkRank2GridMod
-  _ <- assertOk "grid2d_vec3 pre-pass verify" (verifyMod PhPostDefunc g2Pre)
-  let (g2Post, g2St) = runSoAUnboxWithStats g2Pre
-  _ <- assertOk "grid2d_vec3 post-pass verify" (verifyMod PhPostDefunc g2Post)
+  (g2Post, g2St) <- through PhPostDefunc PhPostDefunc runSoAUnboxWithStats mkRank2GridMod
   g2PostFn <- findFn "grid2d_vec3" g2Post
   rG2 <- assertEq "grid2d_vec3 (rank=2): 3 TArray 2 TF64 cols, 0 OpCon, 0 OpField, GPU=True"
            (MkSoAStats 1 3 3 0 0, [0, 0, 3], True)
@@ -967,27 +946,24 @@ runSoAUnboxSuite = do
 
   Right (clsMsgs ++ [rDotPre, rDotPost, rSax, rNb, rN32, rEv, rLin] ++ negMsgs ++ [rMix, rCh, rWh, rLbo, rG2, rIdem])
   where
-    checkChain : Integer -> Either String ()
+    checkChain : Integer -> Tested ()
     checkChain n = do
       (v, _) <- evalEmpty mkChainedPassThroughMod "chained_nested" [mkVBits W64 Signed n]
-      _ <- assertEq "whole nested product" (mkVBits W64 Signed (2 * n * n + 9 * n)) v
-      Right ()
+      expect "whole nested product" (mkVBits W64 Signed (2 * n * n + 9 * n)) v
 
-    refused : String -> Op -> UIRModule -> Either String String
+    refused : String -> Op -> UIRModule -> Tested String
     refused name op m = case verifyMod PhPostDefunc m of
       Left (ErrInFunction fn (ErrTypeMismatch u _)) => do
         f <- findFn fn m
-        Just n <- pure (lookupNode u f.nodes) | Nothing => Left ("unknown operand in " ++ name)
+        Just n <- pure (lookupNode u f.nodes) | Nothing => Left (Broken ("unknown operand in " ++ name))
         assertEq ("rejected " ++ name) (m.entryName,op) (fn,n.op)
-      Left e => Left ("unrelated refusal for " ++ name ++ ": " ++ show e)
-      Right _ => Left ("admitted " ++ name)
+      Left e => Left (Refused ("unrelated refusal for " ++ name) e)
+      Right _ => Left (Broken ("admitted " ++ name))
 
-    checkNegatives : List (String, UIRModule) -> Either String (List String)
+    checkNegatives : List (String, UIRModule) -> Tested (List String)
     checkNegatives [] = Right []
     checkNegatives ((nm, m) :: rest) = do
-      _ <- assertOk (nm ++ " pre-pass verify") (verifyMod PhPostDefunc m)
-      let (out, st) = runSoAUnboxWithStats m
-      _ <- assertOk (nm ++ " post-pass verify") (verifyMod PhPostDefunc out)
+      (out, st) <- through PhPostDefunc PhPostDefunc runSoAUnboxWithStats m
       msg <- assertEq (nm ++ " safely declined (untouched, declined=1)")
                (MkSoAStats 0 0 0 0 1, True) (st, out == m)
       rs <- checkNegatives rest
