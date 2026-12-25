@@ -13,6 +13,7 @@ import Linear.ST
 import UOp.DisplayName
 import UOp.Arena
 import UOp.Emit.Driver
+import UOp.Emit.Error
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.Drop
@@ -327,20 +328,17 @@ emitCtxShardST ctx hasSharedPop shard = do
 ||| graph as well as a failure of the sink.
 export
 consumeLlvmShards :
-  {0 f : CguShard -> Type} -> (AdmitError -> e) ->
+  {0 f : CguShard -> Type} ->
   (modUir : UIRModule) -> (tbl : LayoutTable) -> LlvmEmitOptions -> (plan : ShardPlan modUir tbl) ->
-  ((sh : CguShard) -> List String -> IO (Either e (f sh))) ->
-  IO (Either e (OrderedUnits plan (codeUnits plan) f))
-consumeLlvmShards broken modUir tbl opts plan sink with (codeUnits plan)
-  _ | [] = pure (Right EndUnits)
+  ((sh : CguShard) -> List String -> Build (f sh)) -> Build (OrderedUnits plan (codeUnits plan) f)
+consumeLlvmShards modUir tbl opts plan sink with (codeUnits plan)
+  _ | [] = pure EndUnits
   _ | shards@(_ :: _) = go (buildPlanIndex modUir tbl opts shards) shards
     where
-      go : PlanIndex -> (rem : List CguShard) -> IO (Either e (OrderedUnits plan rem f))
-      go _ [] = pure (Right EndUnits)
-      go idx@(MkPlanIndex _ _ _ _ _ pop) (sh :: rest) =
-        case runST (\s => ctxFromPlanIndex {s} modUir tbl opts idx (length sh.fnEntries) >>= \ctx => emitCtxShardST ctx pop sh) of
-          Left err => pure (Left (broken err))
-          Right ir => do
-            Right item <- sink sh ir | Left err => pure (Left err)
-            Right more <- go idx rest | Left err => pure (Left err)
-            pure (Right (NextUnit (MkShardReceipt item) more))
+      go : PlanIndex -> (rem : List CguShard) -> Build (OrderedUnits plan rem f)
+      go _ [] = pure EndUnits
+      go idx@(MkPlanIndex _ _ _ _ _ pop) (sh :: rest) = do
+        ir <- liftEither $ mapFst BrokenGraph $
+                runST (\s => ctxFromPlanIndex {s} modUir tbl opts idx (length sh.fnEntries) >>= \ctx => emitCtxShardST ctx pop sh)
+        item <- sink sh ir
+        NextUnit (MkShardReceipt item) <$> go idx rest

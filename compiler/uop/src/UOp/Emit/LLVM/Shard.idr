@@ -7,6 +7,7 @@
 ||| as a unit so internal tail calls never cross codegen units.
 module UOp.Emit.LLVM.Shard
 
+import Data.Either
 import Data.List
 import Data.Maybe
 import Data.Nat
@@ -14,6 +15,7 @@ import Data.String
 import public Concurrent.Process
 import Linear.ST
 import UOp.Arena
+import UOp.Emit.Error
 import UOp.Emit.LLVM.Release
 import UOp.Op
 import UOp.Pass.Layout
@@ -31,10 +33,8 @@ public export
 data CguPolicy = WithinBudget | ExactUnits Nat
 
 export
-parseCguPolicy : String -> Either String CguPolicy
-parseCguPolicy raw = case parseProcessRequest raw of
-  Right n => Right (ExactUnits (requestedProcesses n))
-  Left _ => Left ("invalid --cgu value: " ++ raw ++ " (expected positive integer)")
+parseCguPolicy : String -> Maybe CguPolicy
+parseCguPolicy = map (ExactUnits . requestedProcesses) . eitherToMaybe . parseProcessRequest
 
 ||| Disjoint shard emission role: prevents contradictory `(isMulti=False, isRoot=False)` states.
 public export
@@ -58,13 +58,13 @@ Show ShardRole where
 
 ||| Single-artifact jobs have no executor. A fixed partition is exact.
 export
-resolveCguCount : Maybe ProcessBudget -> CguPolicy -> Nat -> Either String Nat
+resolveCguCount : Maybe ProcessBudget -> CguPolicy -> Nat -> Either CompileError Nat
 resolveCguCount budget policy functions =
   let limit = min (maybe 1 budgetProcesses budget) (max 1 functions)
   in case policy of
        WithinBudget => Right limit
        ExactUnits n => if n > 0 && n <= limit then Right n
-                       else Left ("--cgu exceeds available partitions: " ++ show limit)
+                       else Left (UnitLimit limit)
 
 -- 3. Shard Plan
 

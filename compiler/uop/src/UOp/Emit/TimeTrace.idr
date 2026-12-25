@@ -11,6 +11,7 @@ import Data.List
 import Data.String
 import System.Clock
 import System.File
+import UOp.Emit.Error
 
 %default total
 
@@ -31,21 +32,21 @@ data TimeTracer
   | TracerOn String Integer (IORef (List TraceSpan))
 
 export
-nowMicros : IO Integer
+nowMicros : HasIO io => io Integer
 nowMicros = do
-  t <- clockTime Monotonic
+  t <- liftIO (clockTime Monotonic)
   pure (seconds t * 1000000 + div (nanoseconds t) 1000)
 
 export
-startTracer : Maybe String -> IO TimeTracer
+startTracer : HasIO io => Maybe FileName -> io TimeTracer
 startTracer Nothing = pure TracerOff
 startTracer (Just path) = do
   t0 <- nowMicros
   ref <- newIORef (the (List TraceSpan) [])
-  pure (TracerOn path t0 ref)
+  pure (TracerOn path.text t0 ref)
 
 export
-recordSpanUs : TimeTracer -> String -> String -> Integer -> Integer -> List (String, String) -> IO ()
+recordSpanUs : HasIO io => TimeTracer -> String -> String -> Integer -> Integer -> List (String, String) -> io ()
 recordSpanUs TracerOff _ _ _ _ _ = pure ()
 recordSpanUs (TracerOn _ originUs ref) name cat t0 t1 detail =
   let s = if t0 >= originUs then t0 - originUs else 0
@@ -53,7 +54,7 @@ recordSpanUs (TracerOn _ originUs ref) name cat t0 t1 detail =
   in modifyIORef ref (MkTraceSpan name cat s d detail ::)
 
 export
-traceIO : TimeTracer -> String -> String -> List (String, String) -> IO a -> IO a
+traceIO : HasIO io => TimeTracer -> String -> String -> List (String, String) -> io a -> io a
 traceIO TracerOff _ _ _ act = act
 traceIO tr@(TracerOn _ _ _) name cat detail act = do
   t0 <- nowMicros
@@ -63,7 +64,7 @@ traceIO tr@(TracerOn _ _ _) name cat detail act = do
   pure res
 
 export
-tracePure : TimeTracer -> String -> String -> List (String, String) -> (() -> a) -> IO a
+tracePure : HasIO io => TimeTracer -> String -> String -> List (String, String) -> (() -> a) -> io a
 tracePure TracerOff _ _ _ f = pure (f ())
 tracePure tr@(TracerOn _ _ _) name cat detail f = do
   t0 <- nowMicros
@@ -137,7 +138,7 @@ formatDetail [] = ""
 formatDetail kvs = " [" ++ joinFast ", " (map (\(k, v) => k ++ "=" ++ v) kvs) ++ "]"
 
 export
-finishTracer : TimeTracer -> IO ()
+finishTracer : HasIO io => TimeTracer -> io ()
 finishTracer TracerOff = pure ()
 finishTracer (TracerOn path originUs ref) = do
   tEnd <- nowMicros

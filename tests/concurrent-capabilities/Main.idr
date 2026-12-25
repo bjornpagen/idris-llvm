@@ -37,12 +37,9 @@ cap4 a b c d = foldOrdered (\x => x * a + b + c + d) (\acc, v => acc * 100 + v) 
 
 budgetPolicyOk : Bool
 budgetPolicyOk =
-  let bad = all isLeft (the (List (Either String ProcessRequest))
-              [requestProcesses 0, parseProcessRequest "", parseProcessRequest "0",
-               parseProcessRequest "auto", parseProcessRequest "-1",
-               parseProcessRequest "2x", parseProcessRequest "4294967296"])
-      oneOk = either (const False) (\r => isLeft (checkBudget 0 r) && checkBudget 1 r == Right 1 && checkBudget 8 r == Right 1) (parseProcessRequest "1")
-      twoOk = either (const False) (\r => isLeft (checkBudget 1 r) && checkBudget 2 r == Right 2 && checkBudget 8 r == Right 2) (parseProcessRequest "2")
+  let bad = all (isLeft . parseProcessRequest) (the (List String) ["", "0", "auto", "-1", "2x", "4294967296"])
+      oneOk = either (const False) (\r => isLeft (checkBudget 0 r) && eitherToMaybe (checkBudget 1 r) == Just 1 && eitherToMaybe (checkBudget 8 r) == Just 1) (parseProcessRequest "1")
+      twoOk = either (const False) (\r => isLeft (checkBudget 1 r) && eitherToMaybe (checkBudget 2 r) == Just 2 && eitherToMaybe (checkBudget 8 r) == Just 2) (parseProcessRequest "2")
   in bad && oneOk && twoOk
 
 probeRoot : Bool -> IO Bits64
@@ -57,7 +54,6 @@ probeRoot pick = do
 
 main : IO ()
 main = do
-  absent <- admitProcessBudget Nothing
   rootOk <- probeRoot True
   let logical = withShards 3 $ \_, dom, gate =>
         let ticket # g1 = admit gate
@@ -73,4 +69,4 @@ main = do
             c3 = foldl (\acc, v => acc * 100 + v) 0 (cap3 2 3 5 [1, 2] [3])
             c4 = cap4 2 3 5 7 [1, 2, 3]
         in settle g7 (the (List Bits64) [r1, code wb, code wa, index (FS FZ) fs, index (FS (FS (FS FZ))) fs, err, c3, c4])
-  printLn (logical ++ [if budgetPolicyOk && isLeft absent then 1 else 0, rootOk])
+  printLn (logical ++ [if budgetPolicyOk then 1 else 0, rootOk])

@@ -88,10 +88,7 @@ checkNonRegularData : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} 
 checkNonRegularData _ _ _ [] = pure (Right ())
 checkNonRegularData fc tyN paramPos (cn :: cns) = do
   Just cTy <- constructorType cn | Nothing => checkNonRegularData fc tyN paramPos cns
-  case checkCtor [] 0 (peelRetArgs 0 cTy) cTy of
-    Just msg => pure (Left (refuse RefPolymorphism fc msg
-                  "keep recursive data type parameters regular instead of growing them"))
-    Nothing  => checkNonRegularData fc tyN paramPos cns
+  maybe (checkNonRegularData fc tyN paramPos cns) (pure . Left) (checkCtor [] 0 (peelRetArgs 0 cTy) cTy)
   where
     peelRetArgs : {vs : Scope} -> Nat -> Term vs -> List (Nat, Maybe Nat)
     peelRetArgs d (Bind _ nm (Pi {}) sc) = peelRetArgs {vs = nm :: vs} (S d) sc
@@ -107,20 +104,22 @@ checkNonRegularData fc tyN paramPos (cn :: cns) = do
     mentionsSnoc (App _ f x) = mentionsSnoc f || mentionsSnoc x
     mentionsSnoc _           = False
 
-    checkArgs : {vs : Scope} -> Nat -> List (Nat, Maybe Nat) -> Nat -> List (Term vs) -> Maybe String
+    checkArgs : {vs : Scope} -> Nat -> List (Nat, Maybe Nat) -> Nat -> List (Term vs) -> Maybe FrontErr
     checkArgs _ _ _ [] = Nothing
     checkArgs depth retBinds idx (a :: as) =
       let growsParam = case lookup idx retBinds of
                          Just (Just bPos) => termSize a > 1 && bPos < depth && elem (minus (minus depth 1) bPos) (freeIndicesTerm 0 a)
                          _ => False
       in if growsParam
-           then let s = pack (stripIdx (unpack (show a))) in
-                if mentionsSnoc a then Just ("non-regular recursive type " ++ show tyN ++ " has a shape whose rank no analysis fixes: " ++ s)
-                else if NatSet.elem idx paramPos then Just ("non-regular recursive data type " ++ show tyN ++ " grows parameter to " ++ s)
+           then let shown = pack (stripIdx (unpack (show a)))
+                    grows = \what => Just (refuse RefPolymorphism fc (what ++ shown)
+                                             "keep recursive data type parameters regular instead of growing them") in
+                if mentionsSnoc a then grows ("non-regular recursive type " ++ show tyN ++ " has a shape whose rank no analysis fixes: ")
+                else if NatSet.elem idx paramPos then grows ("non-regular recursive data type " ++ show tyN ++ " grows parameter to ")
                 else checkArgs depth retBinds (S idx) as
            else checkArgs depth retBinds (S idx) as
 
-    findGrowth : {vs : Scope} -> Nat -> List (Nat, Maybe Nat) -> Term vs -> Maybe String
+    findGrowth : {vs : Scope} -> Nat -> List (Nat, Maybe Nat) -> Term vs -> Maybe FrontErr
     findGrowth depth retBinds tm@(App {}) = case unwindApp tm of
       (Ref _ (TyCon _) tn, args) => if tn == tyN then checkArgs depth retBinds 0 args else head' (mapMaybe (findGrowth depth retBinds) args)
       (h, args) => findGrowth depth retBinds h <|> head' (mapMaybe (findGrowth depth retBinds) args)
@@ -128,7 +127,7 @@ checkNonRegularData fc tyN paramPos (cn :: cns) = do
       (if isErased rig then Nothing else findGrowth depth retBinds dom) <|> findGrowth {vs = nm :: vs} (S depth) retBinds sc
     findGrowth _ _ _ = Nothing
 
-    checkCtor : (vs : Scope) -> Nat -> List (Nat, Maybe Nat) -> Term vs -> Maybe String
+    checkCtor : (vs : Scope) -> Nat -> List (Nat, Maybe Nat) -> Term vs -> Maybe FrontErr
     checkCtor vs d retBinds (Bind _ nm (Pi _ rig _ dom) sc) =
       (if isErased rig then Nothing else findGrowth {vs} d retBinds dom) <|> checkCtor (nm :: vs) (S d) retBinds sc
     checkCtor _ _ _ _ = Nothing

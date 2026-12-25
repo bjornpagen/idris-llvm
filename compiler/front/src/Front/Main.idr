@@ -69,34 +69,28 @@ send bytes = do
 -- Keep only the current wire record as a list. Grow one packed buffer
 -- before opening the file so allocation errors leave the destination alone.
 writeModule : {0 imports : RustRegistry} -> (hw : HwTarget) -> String -> (source : SourceGraph imports) ->
-              (0 reads : Replays hw source.origin source.input.mod) -> IO (Either String ())
+              (0 reads : Replays hw source.origin source.input.mod) -> Build ()
 writeModule hw path source _ = do
   let request = encodeRequestHeader hw source.origin source.input.mod
   let header = case source.product of
         ProgramImage => request
         LibraryImage image => libraryMagic ++ encodeNat (length image) ++ image ++ request
   let size = cast {to = Int} (length header)
-  Just buf <- newBuffer size | Nothing => failed size
-  fillBuf buf 0 header
+  Just buf <- newBuffer size | Nothing => throwE (NoSpace size)
+  liftIO (fillBuf buf 0 header)
   writeFns buf size size source.input.mod.fns
   where
-    failed : Int -> IO (Either String ())
-    failed n = pure (Left ("failed to allocate " ++ show n ++ "-byte output buffer"))
-
-    writeFns : Buffer -> Int -> Int -> List FnGraph -> IO (Either String ())
-    writeFns buf _ used [] = do
-      Right () <- writeBufferToFile path buf used
-        | Left (ferr, _) => pure (Left ("failed writing " ++ path ++ ": " ++ show ferr))
-      pure (Right ())
+    writeFns : Buffer -> Int -> Int -> List FnGraph -> Build ()
+    writeFns buf _ used [] = onFile (WriteRequest path) (mapFst fst <$> writeBufferToFile path buf used)
     writeFns buf cap used (fg :: rest) = do
       let body = encodeFnBody fg
-      let end = used + cast (length body)
-      if end < used then failed end else do
-        let size = if end > cap then max end (cap + cap) else cap
-        Just dst <- the (IO (Maybe Buffer)) (if size == cap then pure (Just buf) else resizeBuffer buf size)
-          | Nothing => failed size
-        fillBuf dst used body
-        writeFns dst size end rest
+          end = used + cast (length body)
+          size = if end > cap then max end (cap + cap) else cap
+      when (end < used) (throwE (NoSpace end))
+      Just dst <- the (Build (Maybe Buffer)) (if size == cap then pure (Just buf) else resizeBuffer buf size)
+        | Nothing => throwE (NoSpace size)
+      liftIO (fillBuf dst used body)
+      writeFns dst size end rest
 
 addPkgIfPresent : {auto c : Ref Ctxt Defs} -> String -> Core ()
 addPkgIfPresent pkgName = whenJust (head' !(findPkgDirs pkgName anyBounds)) addPackageDir
@@ -105,7 +99,7 @@ addPkgIfPresent pkgName = whenJust (head' !(findPkgDirs pkgName anyBounds)) addP
 -- the implicit Prelude import still allows explicit imports from either.
 configureLibraries : {auto c : Ref Ctxt Defs} -> SourceOptions -> Core ()
 configureLibraries cfg = do
-  whenJust cfg.prefixDir $ \dir => setPrefix dir >> pkgGlobalDirectory >>= addPackageSearchPath
+  whenJust cfg.prefixDir $ \dir => setPrefix dir.text >> pkgGlobalDirectory >>= addPackageSearchPath
   traverse_ addPackageSearchPath cfg.pkgPaths
   addPkgIfPresent "prelude"
   addPkgIfPresent "base"
@@ -131,7 +125,7 @@ prepare : {auto c : Ref Ctxt Defs} -> SourceOptions -> String -> Core ModuleIden
 prepare cfg inputPath = do
     configureInput cfg
     let (dir, fname) = case cfg.sourceDir of
-          Just sdir => (sdir, inputPath)
+          Just dir => (dir.text, inputPath)
           Nothing   => fromMaybe (".", inputPath) (splitParent inputPath)
     setWorkingDir dir
     ctxtPathToNS fname
@@ -313,9 +307,7 @@ compilePackage tracer cfg optimize cmd file inputs = do
         Right source <- pure admitted
           | Left err => pure (Left (ErrIO (show err)))
         pure (Right (Just (app.destination, source), publish)))
-    (\err => do
-      msg <- Idris.Error.errorText err
-      pure (Left (ErrIO ("package build failed: " ++ msg))))
+    (\err => Left <$> errorToRefusal cfg err)
 
 resolveOutputPath : String -> IO String
 resolveOutputPath p = if isAbsolute p then pure p else maybe p (</> p) <$> currentDir
@@ -326,12 +318,12 @@ resolvePkgPaths : Bool -> SourceOptions -> IO SourceOptions
 resolvePkgPaths probe cfg = do
   paths <- traverse resolveOutputPath cfg.pkgPaths
   pref <- case cfg.prefixDir of
-    Just p => Just <$> resolveOutputPath p
+    Just p => fileName <$> resolveOutputPath p.text
     Nothing => if not probe then pure Nothing else do
       Just cwd <- currentDir | Nothing => pure Nothing
       let cand = cwd </> "build" </> "idris2"
       okDir <- exists cand
-      pure (if okDir then Just cand else Nothing)
+      pure (if okDir then fileName cand else Nothing)
   pure ({ prefixDir := pref, pkgPaths := paths } cfg)
 
 frontErrExit : FrontErr -> ExitCode
@@ -342,64 +334,63 @@ packageError err = "fatal: package build failed: " ++ case err of
   FileErr path cause => path ++ ": " ++ show cause
   _ => show (getErrorLoc err)
 
-finishCoreErr : (Error -> String) -> ExitCode -> Error -> IO a
-finishCoreErr fmtErr errCode err = ignore (fPutStrLn stderr (fmtErr err)) >> exitWith errCode
+-- The checker reports its own failures, and nothing of the build has started.
+checked : (Error -> String) -> ExitCode -> Core (Either FrontErr a) -> Build a
+checked render code act = liftIO $ coreRun act (stop code . render)
+  (either (\e => stop (frontErrExit e) (formatFrontErr e)) pure)
+  where
+    stop : ExitCode -> String -> IO b
+    stop status text = ignore (fPutStrLn stderr text) >> exitWith status
 
-finishCoreOk : Either FrontErr a -> IO a
-finishCoreOk (Right result) = pure result
-finishCoreOk (Left ferr) = ignore (fPutStrLn stderr (formatFrontErr ferr)) >> exitWith (frontErrExit ferr)
+save : {0 imports : RustRegistry} -> TimeTracer -> HwTarget -> SourceGraph imports -> String -> Build ()
+save tracer hw source path = traceIO tracer "front.save_request" "front" [] $ do
+  Because reads <- liftEither (mapFst (NotWritable path) (requestReads hw source.origin source.input.mod))
+  writeModule hw path source reads
 
-save : {0 imports : RustRegistry} -> HwTarget -> SourceGraph imports -> String -> IO ()
-save hw source path = do
-  Right (Because reads) <- pure (requestReads hw source.origin source.input.mod)
-    | Left err => failExit ("cannot write " ++ path ++ ": " ++ show err)
-  Right () <- writeModule hw path source reads | Left err => failExit err
-  pure ()
-
-buildSource : SourceOptions -> SourceProduct -> Delivery -> CompileCli -> BuildInputs -> String -> IO ()
+buildSource : SourceOptions -> SourceProduct -> Delivery -> CompileCli -> BuildInputs -> String -> Build ()
 buildSource cfg product delivery cli inputs path = do
   tracer <- startTracer cli.timeTrace
-  Just cwd <- currentDir | Nothing => failExit "cannot determine working directory"
+  Just cwd <- currentDir | Nothing => throwE (NoPlace StartDirectory)
   let out = if cli.outputPath == "" || cli.outputPath == "-" then "a.out" else cli.outputPath
-  buildDir <- resolveOutputPath (out ++ ".idris-build")
-  source <- coreRun (compileFile tracer cfg cli.optimize inputs product path buildDir)
-    (\err => finishCoreErr (\e => "unsupported (elaboration): checker error at " ++ show (getErrorLoc e)) (ExitFailure 3) err)
-    finishCoreOk
-  True <- changeDir cwd | False => failExit "cannot return to the output directory"
+  buildDir <- liftIO (resolveOutputPath (out ++ ".idris-build"))
+  source <- checked (\e => "unsupported (elaboration): checker error at " ++ show (getErrorLoc e)) (ExitFailure 3)
+              (compileFile tracer cfg cli.optimize inputs product path buildDir)
+  True <- changeDir cwd | False => throwE (NoPlace OutputDirectory)
   when cfg.dumpUir $ putStr (printModuleAscii source.input.mod)
   case delivery of
-    RequestOnly => traceIO tracer "front.save_request" "front" [] (save inputs.profile.hw source cli.outputPath)
+    RequestOnly => save tracer inputs.profile.hw source cli.outputPath
     GenerateCode capture => do
-      traverse_ (\p => traceIO tracer "front.save_request" "front" [] (save inputs.profile.hw source p)) capture
+      traverse_ (save tracer inputs.profile.hw source . (.text)) capture
       runModuleTraced tracer cli inputs source
   finishTracer tracer
+
+perform : CliAction -> Build ()
+perform (ActQuery q tid) = runQuery q tid
+perform (ActReplay cli) = replay cli
+perform (ActPackage opts cmd cli) = do
+  tracer <- startTracer cli.timeTrace
+  cfg <- liftIO (resolvePkgPaths False opts)
+  inputs <- loadInputs cli
+  (program, publish) <- checked packageError (ExitFailure 3)
+                          (compilePackage tracer cfg cli.optimize cmd cli.inputPath inputs)
+  for_ program $ \(out, source) => do
+    when cfg.dumpUir $ putStr (printModuleAscii source.input.mod)
+    runModuleTraced tracer ({ outputPath := out } cli) inputs source
+  checked packageError (ExitFailure 1)
+    (do tP <- beginSpan tracer; publish; endSpan tracer "front.publish_pkg" "front" [] tP; pure (Right ()))
+  finishTracer tracer
+perform (ActSource opts command cli) = do
+  cfg <- liftIO (resolvePkgPaths True opts)
+  path <- liftIO (resolveOutputPath cli.inputPath)
+  inputs <- loadInputs cli
+  case command of
+    CheckDraft => checked packageError (ExitFailure 3) (checkDraft cfg inputs path)
+    DescribeAPI => checked packageError (ExitFailure 3) (checkInterface cfg inputs path)
+    Lower product delivery => buildSource cfg product delivery cli inputs path
 
 main : IO ()
 main = do
   args <- drop 1 <$> getArgs
-  case UOp.Emit.Driver.parseCli args of
-    Left msg => ignore (fPutStrLn stderr ("usage error: " ++ msg ++ "\n" ++ UOp.Emit.Driver.usageText)) >> exitWith (ExitFailure 2)
-    Right (ActQuery q tid) => runQuery q tid
-    Right (ActReplay cli) => replay cli
-    Right (ActPackage opts cmd cli) => do
-      tracer <- startTracer cli.timeTrace
-      cfg <- resolvePkgPaths False opts
-      inputs <- loadInputs cli
-      (program, publish) <- coreRun (compilePackage tracer cfg cli.optimize cmd cli.inputPath inputs)
-        (\err => finishCoreErr packageError (ExitFailure 1) err)
-        finishCoreOk
-      for_ program $ \(out, source) => do
-        when cfg.dumpUir $ putStr (printModuleAscii source.input.mod)
-        runModuleTraced tracer ({ outputPath := out } cli) inputs source
-      coreRun (do tP <- beginSpan tracer; publish; endSpan tracer "front.publish_pkg" "front" [] tP; pure (Right ()))
-        (\err => finishCoreErr packageError (ExitFailure 1) err)
-        finishCoreOk
-      finishTracer tracer
-    Right (ActSource opts command cli) => do
-      cfg <- resolvePkgPaths True opts
-      path <- resolveOutputPath cli.inputPath
-      inputs <- loadInputs cli
-      case command of
-        CheckDraft => coreRun (checkDraft cfg inputs path) (\err => finishCoreErr packageError (ExitFailure 3) err) finishCoreOk
-        DescribeAPI => coreRun (checkInterface cfg inputs path) (\err => finishCoreErr packageError (ExitFailure 3) err) finishCoreOk
-        Lower product delivery => buildSource cfg product delivery cli inputs path
+  case parseCli args of
+    Left wrong => ignore (fPutStrLn stderr ("usage error: " ++ show wrong ++ "\n" ++ usageText)) >> exitWith (ExitFailure 2)
+    Right action => runBuild (perform action)

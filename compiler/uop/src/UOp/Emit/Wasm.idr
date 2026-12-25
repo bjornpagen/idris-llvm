@@ -13,6 +13,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.Contract
 import UOp.Emit.Driver
+import UOp.Emit.Error
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.Module
 import UOp.Emit.LLVM.Types
@@ -38,74 +39,10 @@ record Arm where
 
 data Reply = Direct Field | Fallible Arm Arm
 
-||| Closed wasm64 freestanding boundary refusal causes.
-public export
-data WasmRefusal
-  = RefUnsupportedWireTy Ty
-  | RefCompositeWireTy
-  | RefTypeMismatch Ty Ty
-  | RefExpectedSum Ty
-  | RefExpectedTaggedEither
-  | RefMissingLibraryRoot
-  | RefContractArityMismatch
-  | RefNativeRustImport String
-  | RefUnavailableBuiltin BuiltinSym
-  | RefCafLifetime
-  | RefResidualMemoDelay
-  | RefResidualMemoForce
-  | RefResidualMemoValue
-  | RefMissingType
-  | RefMissingCtorField
-  | RefCtorArityMismatch
-  | RefMissingLayout
-  | RefCtorCountMismatch
-  | RefInconsistentShape
+refuse : String -> WasmRefusal -> Either CompileError a
+refuse fn why = Left (WasmRefused fn why)
 
-public export
-Show WasmRefusal where
-  show (RefUnsupportedWireTy t)  = "unsupported wire type " ++ show t
-  show RefCompositeWireTy        = "composite wire type"
-  show (RefTypeMismatch exp got) = "contract expects " ++ show exp ++ ", operation has " ++ show got
-  show (RefExpectedSum t)        = "contract expects a sum, operation has " ++ show t
-  show RefExpectedTaggedEither   = "expected a tagged Either result"
-  show RefMissingLibraryRoot     = "missing library root"
-  show RefContractArityMismatch  = "contract arity mismatch"
-  show (RefNativeRustImport nm)  = "native Rust import " ++ nm
-  show (RefUnavailableBuiltin s) = "unavailable runtime primitive " ++ symName s
-  show RefCafLifetime            = "CAF storage requires the native program lifetime"
-  show RefResidualMemoDelay      = "memo delay after closure conversion"
-  show RefResidualMemoForce      = "memo force after closure conversion"
-  show RefResidualMemoValue      = "memo value after closure conversion"
-  show RefMissingType            = "missing type"
-  show RefMissingCtorField       = "missing constructor field"
-  show RefCtorArityMismatch      = "constructor arity mismatch"
-  show RefMissingLayout          = "missing layout"
-  show RefCtorCountMismatch      = "constructor count mismatch"
-  show RefInconsistentShape      = "inconsistent shape"
-
-||| Closed wasm64 emission error sum.
-public export
-data WasmError
-  = ErrWasmContract ContractError
-  | ErrWasmRefusal String WasmRefusal
-  | ErrWasmExpectedComposite
-  | ErrWasmUnknownLayout
-  | ErrWasmEmit AdmitError
-
-public export
-Show WasmError where
-  show (ErrWasmContract e) = show e
-  show (ErrWasmRefusal fn why) =
-    "unsupported (wasm): " ++ show why ++ "\n  where: " ++ fn
-    ++ "\n  why: wasm\n  guidance: use a closed data type with freestanding operations"
-  show ErrWasmExpectedComposite = "expected a composite shape"
-  show ErrWasmUnknownLayout     = "unknown library layout"
-  show (ErrWasmEmit err)        = show err
-
-refuse : String -> WasmRefusal -> Either WasmError a
-refuse fn why = Left (ErrWasmRefusal fn why)
-
-field : String -> Ty -> Either WasmError Field
+field : String -> Ty -> Either CompileError Field
 field _ TUnit = Right Empty
 field _ TBool = Right Bit
 field _ (TInt w _) = Right (Word w)
@@ -114,7 +51,7 @@ field _ TStr = Right Text
 field _ TBuffer = Right Bytes
 field fn t = refuse fn (RefUnsupportedWireTy t)
 
-payloadTy : String -> WireTag -> Either WasmError Ty
+payloadTy : String -> WireTag -> Either CompileError Ty
 payloadTy _ WUnit = Right TUnit
 payloadTy _ WBool = Right TBool
 payloadTy _ WInt = Right (TInt W64 Signed)
@@ -147,7 +84,7 @@ decodeLibrary hw bs = do
         (source, m) <- decodeRequest hw code
         pure (contract, source, m)
 
-checkField : LayoutTable -> String -> WireShape -> Ty -> Either WasmError Field
+checkField : LayoutTable -> String -> WireShape -> Ty -> Either CompileError Field
 checkField _ fn (Primitive tag) ty = do
   expected <- payloadTy fn tag
   if ty == expected then field fn ty
@@ -155,7 +92,7 @@ checkField _ fn (Primitive tag) ty = do
 checkField tbl _ shape (TSum sid) = Right (Composite sid shape (llvmTy tbl (TSum sid)))
 checkField _ fn _ ty = refuse fn (RefExpectedSum ty)
 
-replyOf : LayoutTable -> FnGraph -> WireShape -> Maybe WireShape -> Either WasmError Reply
+replyOf : LayoutTable -> FnGraph -> WireShape -> Maybe WireShape -> Either CompileError Reply
 replyOf tbl entry ok Nothing = Direct <$> checkField tbl entry.fnName ok entry.retTy
 replyOf tbl entry ok (Just err) = do
   TSum sid <- pure entry.retTy | _ => refuse entry.fnName RefExpectedTaggedEither
@@ -180,7 +117,7 @@ roots e = e.arguments ++ case e.reply of
   Direct f => [f]
   Fallible l r => [l.payload, r.payload]
 
-signature : ModCtx s -> WireOp -> Either WasmError Exported
+signature : ModCtx s -> WireOp -> Either CompileError Exported
 signature ctx op = do
   let name = if op.id == 0 then ctx.uir.entryName else libraryRoot op.id
   Just sig <- pure (smLookup name ctx.fnSigByName)
@@ -194,7 +131,7 @@ signature ctx op = do
 -- Target-specific runtime dependencies have to be known before linking.
 -- Heap cells, internal algebraic data and the frame stack all live in
 -- linear memory. External primitives need an explicit freestanding ABI.
-checkNode : String -> UOpNode -> Either WasmError ()
+checkNode : String -> UOpNode -> Either CompileError ()
 checkNode fn n = case n.instr of
   InstExtCall (RustCall nm) => refuse fn (RefNativeRustImport nm)
   InstExtCall (BuiltinCall s) =>
@@ -242,7 +179,7 @@ shapeKey (Named n) = "n" ++ n
 shapeKey (Sequence s) = "l" ++ shapeKey s
 shapeKey (Optional s) = "m" ++ shapeKey s
 
-variants : List WireDef -> WireShape -> Either WasmError (Nat, List (List WireShape))
+variants : List WireDef -> WireShape -> Either CompileError (Nat, List (List WireShape))
 variants defs (Named n) = do
   Just d <- pure (find (\d => d.name == n) defs) | Nothing => refuse n RefMissingType
   let kind : Nat = case d.constructors of
@@ -251,7 +188,7 @@ variants defs (Named n) = do
   pure (kind, d.constructors)
 variants _ (Optional s) = Right (1, [[], [s]])
 variants _ (Sequence s) = Right (2, [[], [s, Sequence s]])
-variants _ _ = Left ErrWasmExpectedComposite
+variants _ s@(Primitive _) = refuse (shapeKey s) RefInconsistentShape
 
 descriptor : String -> Nat -> Nat -> Nat -> String -> String
 descriptor ty a b c ref = ty ++ " { i64 " ++ show a ++ ", i64 " ++ show b ++ ", i64 "
@@ -261,7 +198,7 @@ array : String -> String -> List String -> String
 array name ty items = name ++ " = private constant [" ++ show (length items) ++ " x "
                    ++ ty ++ "] [" ++ fastJoinBy ", " items ++ "]"
 
-slotSpec : LayoutTable -> String -> CtorLayout -> (Nat, WireShape) -> Either WasmError (String, Field)
+slotSpec : LayoutTable -> String -> CtorLayout -> (Nat, WireShape) -> Either CompileError (String, Field)
 slotSpec tbl fn cl (i, shape) = do
   Just slot <- pure (findLogicalField i cl) | _ => refuse fn RefMissingCtorField
   f <- checkField tbl fn shape slot.ty
@@ -274,7 +211,7 @@ slotSpec tbl fn cl (i, shape) = do
   pure (descriptor "%idris_slot" slot.byteOffset slot.byteSize kind ref, f)
 
 ctorSpec : LayoutTable -> SumLayoutInfo -> (CtorLayout, List WireShape) ->
-           Either WasmError (String, String, List Field)
+           Either CompileError (String, String, List Field)
 ctorSpec tbl si (cl, shapes) = do
   let fn = shapeRef si.sumId ++ "_" ++ show cl.ctorId
   True <- pure (length shapes == length (ctorFields cl)) | False => refuse fn RefCtorArityMismatch
@@ -286,7 +223,7 @@ ctorSpec tbl si (cl, shapes) = do
              show (length stored) ++ ", ptr " ++ fn ++ " }"
   pure (fields, ctor, map snd slots)
 
-sumSpec : LayoutTable -> List WireDef -> Nat -> WireShape -> Either WasmError (String, List Field)
+sumSpec : LayoutTable -> List WireDef -> Nat -> WireShape -> Either CompileError (String, List Field)
 sumSpec tbl defs sid shape = do
   let fn = shapeRef sid
   Just si <- pure (findSum sid tbl) | Nothing => refuse fn RefMissingLayout
@@ -300,13 +237,13 @@ sumSpec tbl defs sid shape = do
 
 -- Each round visits at least one previously unseen layout. Recursive
 -- fields reference their descriptor directly and never expand the graph.
-descriptors : LayoutTable -> List WireDef -> List Field -> Either WasmError (List String)
+descriptors : LayoutTable -> List WireDef -> List Field -> Either CompileError (List String)
 descriptors tbl defs fs = do
   (seen, queue) <- collect [] fs
   go (length tbl.sums) seen queue
   where
     collect : List (Nat, String) -> List Field ->
-              Either WasmError (List (Nat, String), List (Nat, WireShape))
+              Either CompileError (List (Nat, String), List (Nat, WireShape))
     collect seen [] = Right (seen, [])
     collect seen (Composite sid s _ :: rest) = case lookup sid seen of
       Just key => if shapeKey s == key then collect seen rest else refuse (shapeRef sid) RefInconsistentShape
@@ -315,9 +252,9 @@ descriptors tbl defs fs = do
         pure (more, (sid, s) :: queue)
     collect seen (_ :: rest) = collect seen rest
 
-    go : Nat -> List (Nat, String) -> List (Nat, WireShape) -> Either WasmError (List String)
+    go : Nat -> List (Nat, String) -> List (Nat, WireShape) -> Either CompileError (List String)
     go _ _ [] = Right []
-    go Z _ _ = Left ErrWasmUnknownLayout
+    go Z _ ((sid, _) :: _) = refuse (shapeRef sid) RefMissingLayout
     go (S n) seen queue = do
       specs <- traverse (uncurry (sumSpec tbl defs)) queue
       (more, next) <- collect seen (concatMap snd specs)
@@ -439,16 +376,16 @@ boundary ctx attrs ops ds =
     branch i = ["call" ++ i ++ ":", "%r" ++ i ++ " = call i32 @__idris_invoke_" ++ i ++ "()", "ret i32 %r" ++ i]
 
 export
-emitWasm : UIRModule -> LayoutTable -> LlvmEmitOptions -> List Bits8 -> Either WasmError (List String)
+emitWasm : UIRModule -> LayoutTable -> LlvmEmitOptions -> List Bits8 -> Either CompileError (List String)
 emitWasm m layouts opts contract = do
-  (ops, defs) <- either (Left . ErrWasmContract) Right (decodeRelease contract)
+  (ops, defs) <- mapFst WasmContract (decodeRelease contract)
   () <- traverse_ (\f => traverse_ (checkNode f.fnName) f.nodes) m.fns
   runST (\s => do
       ctx <- newModCtx {s} m layouts opts
       Right entries <- pure (traverse (signature ctx) ops) | Left e => pure (Left e)
       Right ds <- pure (descriptors layouts defs (concatMap roots entries)) | Left e => pure (Left e)
       emitAllST ctx
-      Nothing <- readSTRef ctx.errRef | Just err => pure (Left (ErrWasmEmit err))
+      Nothing <- readSTRef ctx.errRef | Just err => pure (Left (BrokenGraph err))
       -- Reuse the byte constant encoder, dropping its leading array marker.
       let quoted = formatLlvmBytes contract
       ident <- internMd ctx ("!{!\"idris2ts\", !" ++ substr 1 (length quoted) quoted ++ "}")

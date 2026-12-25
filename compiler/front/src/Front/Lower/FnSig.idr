@@ -765,17 +765,26 @@ specializeArg env rig dom arg = bindL (templateKind dom) $ \case
   Just _ => Right <$> readyTemplate env rig arg
   Nothing => ok False
 
+-- Why an argument cannot become a value before the rest arrive.
+data Unready = MissingLexical | LinearArgument | TypeDependent | StaticArgument
+
+Show Unready where
+  show MissingLexical = "incomplete lexical"
+  show LinearArgument = "linear"
+  show TypeDependent  = "type-dependent"
+  show StaticArgument = "static"
+
 -- Arguments of a partial application become values before the remaining
 -- arguments arrive. Nest the pending computations in source order. Each
 -- computation remains in the caller's scope, while the residual term sees
 -- one fresh variable per result.
 data Supplied : Scope -> Scope -> Type where
-  Deferred : String -> Supplied vars vs
+  Deferred : Unready -> Supplied vars vs
   Ready : Term vs -> Supplied vars vs
   Compute : (x : Name) -> Term vars -> Ty -> Supplied vars (x :: vs) -> Supplied vars vs
 
 total
-bindSupplied : FC -> LocalEnv vars -> Supplied vars vs -> Either String (Term vs, List (RtArg, Ty))
+bindSupplied : FC -> LocalEnv vars -> Supplied vars vs -> Either Unready (Term vs, List (RtArg, Ty))
 bindSupplied fc env (Deferred why) = Left why
 bindSupplied fc env (Ready t) = Right (t, [])
 bindSupplied fc env (Compute x a ty rest) = do
@@ -841,7 +850,7 @@ prepareInputs fc env tm@(App {}) = do
            Supplied vars vs -> List (Term vars) -> Core (Either FrontErr (Supplied vars vs))
 
     supply Z _ _ acc [] = ok (Ready acc)
-    supply (S _) _ _ _ [] = ok (Deferred "incomplete lexical")
+    supply (S _) _ _ _ [] = ok (Deferred MissingLexical)
     supply inherited ty inject acc (a :: rest) = do
       Bind _ _ (Pi _ rig _ dom) cod <- normaliseHead ty
         | _ => failE (refuse RefType fc "partial application exceeds its type"
@@ -849,16 +858,16 @@ prepareInputs fc env tm@(App {}) = do
       ready <- if inherited /= 0 || isErased rig then pure True else valueField [] a
       if ready
         then supply (minus inherited 1) (subst (substStaticEnv env a) cod) inject (App fc acc (inject a)) rest
-        else if isLinear rig then ok (Deferred "linear")
+        else if isLinear rig then ok (Deferred LinearArgument)
         else do
-          False <- isRelevantInType 0 cod | True => ok (Deferred "type-dependent")
+          False <- isRelevantInType 0 cod | True => ok (Deferred TypeDependent)
           let nextTy = subst (Erased fc Placeholder) cod
           Right kind <- templateKind dom | Left err => failE err
           child <- the (Core (Maybe (Nat, ClosedTerm, Term vars, List (Term vars)))) $ case kind of
             Just StrictData => supplyView a
             _ => pure Nothing
           case (kind, child) of
-            (Just TypeOnly, _) => ok (Deferred "static")
+            (Just TypeOnly, _) => ok (Deferred StaticArgument)
             (_, Just (n, inner, fn, actuals)) =>
               bindL (supply n inner inject (inject fn) actuals) $ \nested =>
                 feed nextTy inject acc nested rest
@@ -910,7 +919,7 @@ prepareResidual fc env rig arg inert = do
   bindL (prepareInputs fc env prepared) $ \pending =>
     case bindSupplied fc env pending of
       Left why => if not inert then ok Nothing else
-        failE (refuse RefUnsupported fc ("unresolved " ++ why ++ " argument in a static partial application")
+        failE (refuse RefUnsupported fc ("unresolved " ++ show why ++ " argument in a static partial application")
                  "bind the computation to a local value before partially applying the function")
       Right (_, []) => do
         True <- pure inert | False => ok Nothing

@@ -31,11 +31,9 @@ isForbiddenPragma : KwPragma -> Bool
 isForbiddenPragma k = k `elem` [KwBuiltin, KwExtern, KwForeign, KwInline, KwNoInline,
                                 KwPair, KwSpec, KwTCInline, KwTransform, KwUnsafe]
 
-escapeHatchDisplay : String -> Maybe String
-escapeHatchDisplay "prim__believe_me" = Just "prim__believe_me"; escapeHatchDisplay "believe_me" = Just "Builtin.believe_me"
-escapeHatchDisplay "prim__crash" = Just "prim__crash";           escapeHatchDisplay "idris_crash" = Just "Builtin.idris_crash"
-escapeHatchDisplay "assert_total" = Just "Builtin.assert_total"; escapeHatchDisplay "assert_smaller" = Just "Builtin.assert_smaller"
-escapeHatchDisplay "assert_linear" = Just "Builtin.assert_linear"; escapeHatchDisplay _ = Nothing
+namesHatch : String -> Bool
+namesHatch name = name `elem` ["prim__believe_me", "believe_me", "prim__crash", "idris_crash",
+                               "assert_total", "assert_smaller", "assert_linear"]
 
 checkPragmaList : List PragmaUse -> Either FrontErr ()
 checkPragmaList [] = Right ()
@@ -74,10 +72,11 @@ checkEscapes fallbackFc sp = go sp.identifiers
   where
     go : List Ident -> Either FrontErr ()
     go [] = Right ()
-    go (idn :: rest) = case escapeHatchDisplay idn.text of
-      Just disp => Left (refuse RefEscapeHatch fallbackFc ("escape hatch " ++ disp ++ " is forbidden in user code")
-                           "remove unchecked casts, crashes, and totality assertions")
-      Nothing   => go rest
+    go (idn :: rest) =
+      if not (namesHatch idn.text) then go rest else
+        let shown = if isPrefixOf "prim__" idn.text then idn.text else "Builtin." ++ idn.text in
+        Left (refuse RefEscapeHatch fallbackFc ("escape hatch " ++ shown ++ " is forbidden in user code")
+                "remove unchecked casts, crashes, and totality assertions")
 
 -- A freshly parsed root has its own spelling. A reloaded root is among
 -- the local imports, in the order the context records them.

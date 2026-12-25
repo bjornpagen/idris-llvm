@@ -17,6 +17,7 @@ import UOp.Arena
 import UOp.Codec
 import UOp.Emit.Analysis
 import UOp.Emit.Driver
+import public UOp.Emit.Error
 import UOp.Emit.TimeTrace
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Drop
@@ -35,11 +36,14 @@ import UOp.Types
 
 %default covering
 
+||| The one place where a failed build is told to the user.
 export
-failExit : String -> IO a
-failExit msg = do
-  ignore (fPutStrLn stderr ("idris-llvm: error: " ++ msg))
-  exitWith (ExitFailure 1)
+runBuild : Build a -> IO a
+runBuild build = runEitherT build >>= either stop pure
+  where
+    stop : CompileError -> IO a
+    stop (MiddleEnd (ErrRefusal d)) = ignore (fPutStrLn stderr (formatDiag d)) >> exitWith (ExitFailure 3)
+    stop e = ignore (fPutStrLn stderr ("idris-llvm: error: " ++ show e)) >> exitWith (ExitFailure 1)
 
 readBufBytes : Buffer -> Int -> List Bits8 -> IO (List Bits8)
 readBufBytes buf i acc =
@@ -48,13 +52,11 @@ readBufBytes buf i acc =
     b <- getBits8 buf i
     readBufBytes buf (i - 1) (b :: acc)
 
-readBinaryFile : String -> IO (Either String (List Bits8))
+readBinaryFile : String -> Build (List Bits8)
 readBinaryFile path = do
-  Right buf <- createBufferFromFile path
-    | Left err => pure (Left ("cannot open input file '" ++ path ++ "': " ++ show err))
+  buf <- onFile (OpenRequest path) (createBufferFromFile path)
   sz <- rawSize buf
-  bs <- readBufBytes buf (sz - 1) []
-  pure (Right bs)
+  liftIO (readBufBytes buf (sz - 1) [])
 
 export
 targetProduct : TargetProfile -> SourceProduct
@@ -62,84 +64,42 @@ targetProduct tp = case hwBackend tp.hw of
   BackendWasm64 => PublicLibrary
   _             => MainProgram
 
-request : TargetProfile -> (imports : RustRegistry) -> List Bits8 -> Either String (SourceGraph imports)
+request : TargetProfile -> (imports : RustRegistry) -> List Bits8 -> Either CompileError (SourceGraph imports)
 request tp imports bytes = case targetProduct tp of
   PublicLibrary => do
-    (api, source, m) <- either (Left . show) Right (decodeLibrary tp.hw bytes)
-    either (Left . show) Right (admitSource imports (LibraryImage api) source m)
+    (api, source, m) <- mapFst BadRequest (decodeLibrary tp.hw bytes)
+    mapFst NotAdmitted (admitSource imports (LibraryImage api) source m)
   MainProgram => do
-    (source, m) <- either (Left . show) Right (decodeRequest tp.hw bytes)
-    either (Left . show) Right (admitSource imports ProgramImage source m)
+    (source, m) <- mapFst BadRequest (decodeRequest tp.hw bytes)
+    mapFst NotAdmitted (admitSource imports ProgramImage source m)
 
-parentDir : String -> Maybe String
-parentDir p =
-  let rev = dropWhile (== '/') (reverse (unpack p))
-  in case break (== '/') rev of
-       (_, [])        => Nothing
-       (_, _ :: rest) =>
-         let up = pack (reverse rest)
-         in Just (if up == "" then "/" else up)
-
-basenameOfPath : String -> String
-basenameOfPath "" = "a.out"
-basenameOfPath p  =
-  case reverse (unpack p) of
-    [] => "a.out"
-    cs => case pack (reverse (fst (break (== '/') cs))) of
-            "" => "a.out"
-            nm => nm
-
-findRepoRootFrom : Nat -> String -> IO (Maybe String)
+findRepoRootFrom : Nat -> String -> IO (Maybe FileName)
 findRepoRootFrom Z _ = pure Nothing
-findRepoRootFrom (S k) dir = do
-  ok <- exists (dir ++ "/.toolchain/llvm/bin/clang")
-  if ok
-    then pure (Just dir)
-    else case parentDir dir of
-      Nothing => pure Nothing
-      Just up => if up == dir then pure Nothing else findRepoRootFrom k up
+findRepoRootFrom (S k) dir =
+  if !(exists (dir ++ "/.toolchain/llvm/bin/clang")) then pure (fileName dir) else case parentDir dir of
+    Nothing => pure Nothing
+    Just up => if up.text == dir then pure Nothing else findRepoRootFrom k up.text
 
 discoverRoot : IO String
 discoverRoot = do
-  mEnv <- getEnv "IDRIS_LLVM_ROOT"
-  case mEnv of
-    Just r => if r /= "" then pure r else walkCwd
-    Nothing => walkCwd
-  where
-    walkCwd : IO String
-    walkCwd = do
-      Just cwd <- currentDir | Nothing => pure "."
-      mFound <- findRepoRootFrom 16 cwd
-      case mFound of
-        Just r  => pure r
-        Nothing => do
-          argv0 <- head' <$> getArgs
-          case argv0 >>= parentDir of
-            Just exeDir => fromMaybe cwd <$> findRepoRootFrom 16 exeDir
-            Nothing     => pure cwd
+  Nothing <- (>>= fileName) <$> getEnv "IDRIS_LLVM_ROOT" | Just root => pure root.text
+  Just cwd <- currentDir | Nothing => pure "."
+  Nothing <- findRepoRootFrom 16 cwd | Just root => pure root.text
+  Just exeDir <- (\args => head' args >>= parentDir) <$> getArgs | Nothing => pure cwd
+  maybe cwd (.text) <$> findRepoRootFrom 16 exeDir.text
 
 discoverRuntimeDir : String -> IO String
 discoverRuntimeDir root = do
-  mEnv <- getEnv "IDRIS_LLVM_RUNTIME_DIR"
-  case mEnv of
-    Just d => if d /= "" then pure d else probe
-    Nothing => probe
+  Nothing <- (>>= fileName) <$> getEnv "IDRIS_LLVM_RUNTIME_DIR" | Just dir => pure dir.text
+  let devDir = root ++ "/build/dev/runtime"
+      relDir = root ++ "/build/release/runtime"
+  True <- pure (not !(complete devDir)) | False => pure devDir
+  pure (if !(complete relDir) then relDir else devDir)
   where
     complete : String -> IO Bool
     complete dir = do
       True <- exists (dir ++ "/libidris_rt.a") | False => pure False
       exists (dir ++ "/idris_rt.thin.o")
-
-    probe : IO String
-    probe = do
-      let devDir = root ++ "/build/dev/runtime"
-          relDir = root ++ "/build/release/runtime"
-      okDev <- complete devDir
-      if okDev
-        then pure devDir
-        else do
-          okRel <- complete relDir
-          pure (if okRel then relDir else devDir)
 
 discoverToolchain : IO ToolchainPaths
 discoverToolchain = do
@@ -147,55 +107,37 @@ discoverToolchain = do
   rtDir <- discoverRuntimeDir root
   let gmp = root ++ "/.toolchain/sysroot/usr/lib/libgmp.a"
   hasGmp <- exists gmp
-  pure (MkToolchainPaths (root ++ "/.toolchain/llvm/bin") rtDir (if hasGmp then Just gmp else Nothing))
+  pure (MkToolchainPaths (root ++ "/.toolchain/llvm/bin") rtDir (if hasGmp then fileName gmp else Nothing))
 
 -- Output sent to stdout must not borrow a filename beside the input. Two
 -- compilers can read the same module, including from a read-only directory.
-stdoutTemp : IO String
-stdoutTemp = do
-  Right path <- runCommand "temporary output" Nothing ["mktemp"]
-    | _ => failExit "cannot create temporary output"
-  pure (trim path)
+stdoutTemp : Build String
+stdoutTemp = trim <$> runStep "temporary output" ["mktemp"]
 
-writeTextOrStdout : String -> String -> IO ()
+writeTextOrStdout : String -> String -> Build ()
 writeTextOrStdout path content =
-  if path == "" || path == "-"
-    then putStr content
-    else do
-      Right () <- writeFile path content
-        | Left err => failExit ("cannot write '" ++ path ++ "': " ++ show err)
-      pure ()
+  if path == "" || path == "-" then putStr content else onFile (WriteOutput path) (writeFile path content)
 
-resolveRuntimeTarget : ToolchainPaths -> TargetSpec -> IO TargetProfile
+resolveRuntimeTarget : ToolchainPaths -> TargetSpec -> Build TargetProfile
 resolveRuntimeTarget tc SpecHost = do
   let path = tc.runtimeDir ++ "/rust-target"
-  Right txt <- readFile path
-    | Left err => failExit ("cannot read host target descriptor " ++ path ++ ": " ++ show err)
-  case parseRuntimeHostTarget (trim txt) of
-    Just tid => pure (targetProfileFor tid)
-    Nothing => failExit ("unrecognized host target descriptor in " ++ path ++ ": " ++ trim txt)
+  txt <- trim <$> onFile (ReadHostTarget path) (readFile path)
+  maybe (throwE (UnknownHost path txt)) (pure . targetProfileFor) (parseRuntimeHostTarget txt)
 resolveRuntimeTarget _ (SpecConcrete tid) = pure (targetProfileFor tid)
 
 export
-runQuery : QueryKind -> TargetSpec -> IO ()
+runQuery : QueryKind -> TargetSpec -> Build ()
 runQuery QueryHelp _ = putStr usageText
-runQuery QueryCpuFlags SpecHost = do
-  tc <- discoverToolchain
-  tp <- resolveRuntimeTarget tc SpecHost
-  putStrLn (cpuFlagsForTarget tp)
-runQuery QueryCpuFlags (SpecConcrete tid) = putStrLn (cpuFlagsForTarget (targetProfileFor tid))
-runQuery QueryTargetTriple SpecHost = do
-  tc <- discoverToolchain
-  tp <- resolveRuntimeTarget tc SpecHost
-  putStrLn (targetTriple tp.targetId)
-runQuery QueryTargetTriple (SpecConcrete tid) = putStrLn (targetTriple tid)
-runQuery (QueryLinkFlags request) spec = do
-  tc <- discoverToolchain
+runQuery query spec = do
+  tc <- liftIO discoverToolchain
   tp <- resolveRuntimeTarget tc spec
-  let isWasm = hwBackend tp.hw == BackendWasm64
-  flags <- either failExit pure (linkFlagsForTarget tp request)
-  let gmpSuf = if isWasm then "" else maybe "" (\g => " " ++ g) tc.gmpArchive
-  putStrLn (flags ++ gmpSuf)
+  case query of
+    QueryHelp => putStr usageText
+    QueryCpuFlags => putStrLn (cpuFlagsForTarget tp)
+    QueryTargetTriple => putStrLn (targetTriple tp.targetId)
+    QueryLinkFlags request => do
+      flags <- liftEither (linkFlagsForTarget tp request)
+      putStrLn (flags ++ if hwBackend tp.hw == BackendWasm64 then "" else maybe "" ((" " ++) . (.text)) tc.gmpArchive)
 
 trimTrailingSlashes : String -> String
 trimTrailingSlashes s =
@@ -204,15 +146,12 @@ trimTrailingSlashes s =
        [] => "/"
        _  => pack cs
 
-resolveLtoCacheDir : LtoCachePolicy -> IO (Maybe String)
+resolveLtoCacheDir : LtoCachePolicy -> Build (Maybe FileName)
 resolveLtoCacheDir LtoCacheDisabled = pure Nothing
-resolveLtoCacheDir (LtoCacheDir d)  = pure (Just (trimTrailingSlashes (trim d)))
-resolveLtoCacheDir LtoCacheDefault  = do
-  mTmp <- getEnv "TMPDIR"
-  let base = case mTmp of
-               Just t  => if trim t /= "" then trimTrailingSlashes (trim t) else "/tmp"
-               Nothing => "/tmp"
-  pure (Just (base ++ "/idris-llvm-lto-cache"))
+resolveLtoCacheDir (LtoCacheDir dir) = pure (fileName (trimTrailingSlashes (trim dir.text)))
+resolveLtoCacheDir LtoCacheDefault = do
+  base <- maybe "/tmp" (trimTrailingSlashes . trim . (.text)) . (>>= fileName) <$> getEnv "TMPDIR"
+  pure (fileName (base ++ "/idris-llvm-lto-cache"))
 
 -- One verification covers the ordered providers. The binding key belongs
 -- to the compiler cache, never to a public name or a saved graph.
@@ -223,25 +162,24 @@ record NativeBindings where
   providers : List RustPackage
   tools : ToolchainPaths
 
-loadRust : HwTarget -> ToolchainPaths -> List String -> IO NativeBindings
+loadRust : HwTarget -> ToolchainPaths -> List String -> Build NativeBindings
 loadRust hw tc paths = do
-  Just cwd <- currentDir | Nothing => failExit "cannot resolve Rust package directory"
+  Just cwd <- currentDir | Nothing => throwE (NoPlace RustDirectory)
   let dirs = map (\p => if isPrefixOf "/" p then p else cwd ++ "/" ++ p) paths
-  Right ids <- runCommand "Rust package verification" Nothing
+  ids <- runStep "Rust package verification"
     (["env", "IDRIS_LLVM_RUNTIME_DIR=" ++ tc.runtimeDir, "rust2idris", "verify",
       "--native-bindings", show (hwPageBytes hw)] ++ dirs)
-    | Left msg => failExit msg
-  let (key :: digests) = words ids | [] => failExit "missing Rust package binding key"
+  let (key :: digests) = words ids | [] => throwE BadRustReceipt
   unless (length key == 64 && all isHexDigit (unpack key) && length dirs == length digests) $
-    failExit "invalid Rust package binding receipt"
+    throwE BadRustReceipt
   providers <- traverse load (zip dirs digests)
   pure (MkNativeBindings key providers tc)
   where
-    load : (String, String) -> IO RustPackage
+    load : (String, String) -> Build RustPackage
     load (dir, digest) = do
-      Right bs <- readBinaryFile (dir ++ "/native/imports.r2i") | Left msg => failExit msg
-      pkg <- either (failExit . show) pure (decodeRustPackage hw dir bs)
-      unless (pkg.digest == digest) (failExit ("Rust package contract changed at " ++ dir))
+      bs <- readBinaryFile (dir ++ "/native/imports.r2i")
+      pkg <- liftEither (mapFst BadRustPackage (decodeRustPackage hw dir bs))
+      unless (pkg.digest == digest) (throwE (RustChanged dir))
       pure pkg
 
 public export
@@ -253,55 +191,44 @@ record BuildInputs where
   budget : Maybe ProcessBudget
 
 export
-loadInputs : CompileCli -> IO BuildInputs
+loadInputs : CompileCli -> Build BuildInputs
 loadInputs cli = do
   -- A refused request must cost nothing, so capacity is measured before any other work.
-  budget <- traverse (\n => admitProcessBudget (Just n) >>= either failExit pure) cli.toolProcesses
+  budget <- traverse (MkEitherT . map (mapFst BadBudget) . admitProcessBudget) cli.toolProcesses
   case (cli.targetSpec, cli.rustPackages) of
     (SpecConcrete tid, []) => pure (MkBuildInputs (targetProfileFor tid) noImports Nothing budget)
     (target, dirs) => do
-      tc <- discoverToolchain
+      tc <- liftIO discoverToolchain
       tp <- resolveRuntimeTarget tc target
-      case dirs of
-        [] => pure (MkBuildInputs tp noImports Nothing budget)
-        _ => do
-          bindings <- loadRust tp.hw tc dirs
-          Right imports <- pure (rustLeaves bindings.providers) | Left msg => failExit (show msg)
-          pure (MkBuildInputs tp imports (Just bindings) budget)
+      if isNil dirs then pure (MkBuildInputs tp noImports Nothing budget) else do
+        bindings <- loadRust tp.hw tc dirs
+        imports <- liftEither (mapFst RustConflict (rustLeaves bindings.providers))
+        pure (MkBuildInputs tp imports (Just bindings) budget)
 
-emitOptNotesOutput : OptNotesTarget -> List OptNote -> IO ()
+emitOptNotesOutput : OptNotesTarget -> List OptNote -> Build ()
 emitOptNotesOutput OptNotesNone _ = pure ()
-emitOptNotesOutput (OptNotesStderr _) notes =
-  ignore (fPutStr stderr (renderOptNotesReport notes))
-emitOptNotesOutput (OptNotesFile path _) notes = do
-  Right () <- writeFile path (renderOptNotesReport notes)
-    | Left err => failExit ("cannot write opt-notes file '" ++ path ++ "': " ++ show err)
-  pure ()
+emitOptNotesOutput (OptNotesStderr _) notes = ignore (fPutStr stderr (renderOptNotesReport notes))
+emitOptNotesOutput (OptNotesFile path _) notes =
+  onFile (WriteOptNotes path) (writeFile path (renderOptNotesReport notes))
 
-loadProfileHints : Maybe String -> IO ProfileHints
-loadProfileHints Nothing = pure emptyProfileHints
-loadProfileHints (Just path) = do
-  Right txt <- readFile path
-    | Left err => failExit ("cannot read profile file '" ++ path ++ "': " ++ show err)
-  pure (parseProfileHints txt)
+loadProfileHints : Maybe FileName -> Build ProfileHints
+loadProfileHints = maybe (pure emptyProfileHints)
+  (\path => parseProfileHints <$> onFile (ReadProfile path.text) (readFile path.text))
 
 emitImage : {0 f : CguShard -> Type} -> TimeTracer -> ImageKind -> (m : UIRModule) -> (tbl : LayoutTable) ->
             LlvmEmitOptions -> (plan : ShardPlan m tbl) ->
-            ((sh : CguShard) -> List String -> IO (Either String (f sh))) ->
-            IO (Either String (All f (codeUnits plan)))
+            ((sh : CguShard) -> List String -> Build (f sh)) -> Build (All f (codeUnits plan))
 emitImage tr ProgramImage m tbl opts plan sink =
   traceIO tr "llvm.emit_write_shards" "llvm" [("fns", show (length m.fns)), ("cgus", show (length (codeUnits plan)))] $
-    map (map unitPayloads) (consumeLlvmShards show m tbl opts plan sink)
+    map unitPayloads (consumeLlvmShards m tbl opts plan sink)
 emitImage tr (LibraryImage contract) m tbl opts plan sink with (codeUnits plan)
   _ | [sh] = do
-    Right ir <- tracePure tr "llvm.emit_wasm_ir" "llvm" [] (\() => emitWasm m tbl opts contract)
-      | Left err => pure (Left (show err))
-    Right w <- sink sh ir | Left err => pure (Left err)
-    pure (Right [w])
-  _ | _ = pure (Left "wasm64 expects one library module")
+    ir <- liftEither =<< tracePure tr "llvm.emit_wasm_ir" "llvm" [] (\() => emitWasm m tbl opts contract)
+    (:: []) <$> sink sh ir
+  _ | _ = throwE WrongUnits
 
 emitProgram : TimeTracer -> CompileCli -> ProfileHints -> (inputs : BuildInputs) -> (src : SourceGraph inputs.leaves) ->
-              PipelineResult inputs.leaves inputs.profile.hw src -> IO ()
+              PipelineResult inputs.leaves inputs.profile.hw src -> Build ()
 emitProgram tracer cli prof (MkBuildInputs tp imports bindings budget) src planned = do
   let product = src.product
       packages = maybe [] (.providers) bindings
@@ -314,18 +241,17 @@ emitProgram tracer cli prof (MkBuildInputs tp imports bindings budget) src plann
   emitOptNotesOutput cli.optNotes (pipelineOptNotes planned)
   case cli.emit of
     EmitUir => writeTextOrStdout cli.outputPath (printModuleAscii mod)
-    EmitMetal => failExit "Metal emission is handled by UOp.Emit.Metal (use --emit=llvm/obj/asm/exe here)"
-    EmitPtx => failExit "PTX emission is handled by UOp.Emit.PTX (use --emit=llvm/obj/asm/exe here)"
+    EmitMetal => throwE MetalElsewhere
+    EmitPtx => throwE PtxElsewhere
     _ => do
       let isWasm = hwBackend tp.hw == BackendWasm64
           isPtx  = hwBackend tp.hw == BackendPTX
-      when (cli.emit == EmitExe && hwBackend tp.hw == BackendCpu && isNothing budget) $
-        failExit "missing tool process budget request"
-      count <- either failExit pure (resolveCguCount budget cli.cguPolicy (length mod.fns))
-      tc <- maybe discoverToolchain (pure . (.tools)) bindings
+      when (cli.emit == EmitExe && hwBackend tp.hw == BackendCpu && isNothing budget) (throwE NoBudget)
+      count <- liftEither (resolveCguCount budget cli.cguPolicy (length mod.fns))
+      tc <- maybe (liftIO discoverToolchain) (pure . (.tools)) bindings
       let wantStdout  = (cli.emit == EmitLlvm || cli.emit == EmitAsm)
                         && (cli.outputPath == "" || cli.outputPath == "-")
-          progName    = if wantStdout then "a.out" else basenameOfPath cli.outputPath
+          progName    = if wantStdout then "a.out" else baseName cli.outputPath
           emitOpts    = MkLlvmEmitOptions tp cli.checkedRuntime cli.optimize
                           isPtx cli.debugInfo progName imports prof
       plan <- tracePure tracer "llvm.partition_shards" "llvm"
@@ -334,72 +260,53 @@ emitProgram tracer cli prof (MkBuildInputs tp imports bindings budget) src plann
                           (releaseGroups layouts emitOpts) count)
       let cguCount = length (codeUnits plan)
       case cli.cguPolicy of
-        ExactUnits n => when (cguCount /= n) $ failExit "cannot produce requested nonempty CGUs"
+        ExactUnits n => when (cguCount /= n) (throwE EmptyUnits)
         WithinBudget => pure ()
-      when (cguCount == 0 || (cli.emit /= EmitExe && cguCount /= 1)) $ failExit "invalid code generation unit count"
-      when (isWasm && cli.checkedRuntime) $ failExit "the native checked runtime cannot be linked into wasm64"
+      when (cguCount == 0 || (cli.emit /= EmitExe && cguCount /= 1)) $ throwE WrongUnits
+      when (isWasm && cli.checkedRuntime) $ throwE CheckedWasm
       if wantStdout && cli.emit == EmitLlvm && not cli.optimize
-        then do
-          Right _ <- emitImage {f=const ()} tracer product (emissionModule planned) (emissionLayouts planned)
-                       emitOpts plan (\_, ir => map (either (Left . show) Right) (putIr stdout ir))
-            | Left err => failExit err
-          pure ()
+        then ignore $ emitImage {f=const ()} tracer product (emissionModule planned) (emissionLayouts planned)
+                        emitOpts plan (\_, ir => onFile WriteStdout (putIr stdout ir))
         else do
-          Right reactor <- reactorFrames tc packages | Left err => failExit err
+          reactor <- reactorFrames tc packages
           cacheDir <- resolveLtoCacheDir cli.ltoCache
           actualOut <- if wantStdout then stdoutTemp else pure cli.outputPath
           let drvOpts = MkDriverOptions tp cli.emit cli.optimize cli.checkedRuntime
-                                cli.enableLto cacheDir cli.debugInfo tracer progName actualOut tc budget False packages reactor
-          Right res <- runStagedPipeline (emissionModule planned) plan drvOpts
-                         (\_, sink => emitImage tracer product (emissionModule planned) (emissionLayouts planned) emitOpts plan sink)
-            | Left err => do
-                when wantStdout $ ignore (removeFile actualOut)
-                failExit err
+                                cli.enableLto cacheDir cli.debugInfo tracer progName actualOut tc budget packages reactor
+          result <- tryError $ runStagedPipeline (emissionModule planned) plan drvOpts
+                      (\_, sink => emitImage tracer product (emissionModule planned) (emissionLayouts planned) emitOpts plan sink)
+          text <- if wantStdout then readFile actualOut <* removeFile actualOut else pure (Right "")
+          res <- liftEither result
           when cli.showStats $
             ignore (fPutStr stderr (describeTargetProfile tp
                      ++ "llvm: cpus=" ++ maybe "none" (show . budgetProcesses) budget ++ " cgu=" ++ show cguCount
                      ++ (if isWasm then "" else " " ++ show res.stackReport) ++ "\n"))
-          when wantStdout $ do
-            txt <- readFile actualOut
-            ignore (removeFile actualOut)
-            case txt of
-              Left err => failExit ("cannot read temp output: " ++ show err)
-              Right s => putStr s
-
-failPipeline : PipelineError -> IO a
-failPipeline (ErrRefusal d) = ignore (fPutStrLn stderr (formatDiag d)) >> exitWith (ExitFailure 3)
-failPipeline err = failExit ("middle-end failed: " ++ show err)
+          putStr =<< onFile ReadCopy (pure text)
 
 export
-runModuleTraced : TimeTracer -> CompileCli -> (inputs : BuildInputs) -> SourceGraph inputs.leaves -> IO ()
+runModuleTraced : TimeTracer -> CompileCli -> (inputs : BuildInputs) -> SourceGraph inputs.leaves -> Build ()
 runModuleTraced tracer cli inputs source = do
   prof <- loadProfileHints cli.profilePath
   let opts = MkPipelineOptions (optNotesConfigOf cli.optNotes) prof
       nFns = [("fns", show (length source.input.mod.fns))]
-  Right scheduled <- tracePure tracer "middle.defunc_inline_arrays" "middle" nFns
-                       (\() => scheduleSourceWith opts inputs.profile.hw inputs.leaves source)
-    | Left err => failPipeline err
-  Right rewritten <- tracePure tracer "middle.rewrite_caf_str_susp" "middle"
-                       [("fns", show (length (arrayModule scheduled).fns))]
-                       (\() => rewriteArraysWith opts inputs.leaves scheduled)
-    | Left err => failPipeline err
-  Right prepared <- tracePure tracer "middle.layout_perceus_reuse" "middle" []
-                      (\() => lowerPreparedMemoryWith opts source rewritten)
-    | Left err => failPipeline err
-  Right planned <- tracePure tracer "middle.tail_frames_verify" "middle" []
-                     (\() => finishMiddleEnd prepared)
-    | Left err => failPipeline err
+  scheduled <- stage "middle.defunc_inline_arrays" nFns
+                 (\() => scheduleSourceWith opts inputs.profile.hw inputs.leaves source)
+  rewritten <- stage "middle.rewrite_caf_str_susp" [("fns", show (length (arrayModule scheduled).fns))]
+                 (\() => rewriteArraysWith opts inputs.leaves scheduled)
+  prepared <- stage "middle.layout_perceus_reuse" [] (\() => lowerPreparedMemoryWith opts source rewritten)
+  planned <- stage "middle.tail_frames_verify" [] (\() => finishMiddleEnd prepared)
   emitProgram tracer cli prof inputs source planned
+  where
+    stage : String -> List (String, String) -> (() -> Either PipelineError a) -> Build a
+    stage name detail run = liftEither . mapFst MiddleEnd =<< tracePure tracer name "middle" detail run
 
 export
-replay : CompileCli -> IO ()
+replay : CompileCli -> Build ()
 replay cli = do
   tracer <- startTracer cli.timeTrace
   inputs <- traceIO tracer "front.load_inputs" "front" [] (loadInputs cli)
-  Right bytes <- traceIO tracer "front.read_request" "front" [] (readBinaryFile cli.inputPath)
-    | Left err => failExit err
-  Right source <- tracePure tracer "front.decode_admit" "front" []
-                    (\() => request inputs.profile inputs.leaves bytes)
-    | Left err => failExit ("decode failed: " ++ err)
+  bytes <- traceIO tracer "front.read_request" "front" [] (readBinaryFile cli.inputPath)
+  source <- liftEither =<< tracePure tracer "front.decode_admit" "front" []
+                             (\() => request inputs.profile inputs.leaves bytes)
   runModuleTraced tracer cli inputs source
   finishTracer tracer
