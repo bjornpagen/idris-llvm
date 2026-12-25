@@ -538,15 +538,19 @@ data UnimportedModule = Unwalked (IO WalkedModule) | Walked
 ||| and the termination check meet those here. None is in the indexed
 ||| context: no branch that backtracks forgets one, and no name of a file is
 ||| resolved to an index a restored context hands out again (`resolvedIn`).
-export
+public export
 record Unimported where
   constructor MkUnimported
   modules : SortedMap Namespace UnimportedModule
   definitions : NameMap ContextEntry
+  ||| Other modules' definitions, imported or not, found to refer, however
+  ||| far, only to given definitions of other modules, so to no type of the
+  ||| checked one. None is known once that gives what another declared.
+  apart : Maybe (NameMap ())
 
 export
 noneUnimported : Unimported
-noneUnimported = MkUnimported empty empty
+noneUnimported = MkUnimported empty empty (Just empty)
 
 ||| Reaches a module, with the walk that reads it, unless it is reached
 ||| already.

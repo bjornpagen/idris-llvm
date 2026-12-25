@@ -14,12 +14,6 @@ import Data.String
 trimmedChars : String -> List Char
 trimmedChars = reverse . dropWhile isSpace . reverse . dropWhile isSpace . unpack
 
-||| The string without the whitespace it starts or ends with (base's
-||| `trim`).
-export
-trimSpace : String -> String
-trimSpace = pack . trimmedChars
-
 ||| Decimal digits after an optional `+`, whitespace around them trimmed
 ||| (base's `parsePositive`).
 export
@@ -38,10 +32,3 @@ parseSigned s = case trimmedChars s of
   '-' :: cs => negate . fromInteger <$> parseNumWithoutSign cs 0
   '+' :: cs => fromInteger <$> parseNumWithoutSign cs 0
   cs => fromInteger <$> parseNumWithoutSign cs 0
-
-stripSurrounds : (lead : Nat) -> (tail : Nat) -> String -> String
-stripSurrounds lead tail str = substr lead (length str `minus` (lead + tail)) str
-
-export
-stripQuotes : String -> String
-stripQuotes = stripSurrounds 1 1

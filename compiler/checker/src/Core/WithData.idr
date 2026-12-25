@@ -133,10 +133,6 @@ Functor WithNameOpts where
 -- Location
 ------------------------------------------------------------------------------------------
 
-export
-setFC : FC -> WithFC a -> WithFC a
-setFC fc' = { fc := fc' }
-
 ||| A payload with no location.
 %inline export
 NoFC : a -> WithFC a
@@ -166,11 +162,6 @@ namespace WithNameRigTot
 export
 (:+) : String -> WithFC a -> WithDocFC a
 doc :+ MkFCVal fc x = MkWithDocFC doc fc x
-
-||| A located payload with no documentation.
-export
-undocumented : WithFC a -> WithDocFC a
-undocumented x = "" :+ x
 
 ------------------------------------------------------------------------------------------
 -- Equality: the payload, then the location

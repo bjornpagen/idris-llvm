@@ -547,11 +547,6 @@ export %inline
 ignore : Core a -> Core ()
 ignore a = map (\_ => ()) a
 
-export
-%inline
-coreLift_ : IO a -> Core ()
-coreLift_ op = ignore (coreLift op)
-
 -- Monad (specialised)
 export %inline
 (>>=) : Core a -> (a -> Core b) -> Core b

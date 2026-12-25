@@ -439,10 +439,6 @@ export
 (Semigroup v) => Monoid (NameMap v) where
   neutral = empty
 
-export
-filterBy : (Name -> Bool) -> NameMap v -> NameMap v
-filterBy test = foldlWithKey (\acc, k, v => if test k then insert k v acc else acc) empty
-
 cMapMaybeM : Monad m => (Name -> m (Maybe a)) -> NameMap a -> CNode v -> m (NameMap a)
 cMapMaybeM test acc (Leaf1 _ k _) = addOne acc k
   where

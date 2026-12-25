@@ -93,11 +93,6 @@ measured [] = emptyNS
 measured [a] = MkNS 1 (stepNsHash 0 (cast (identId a))) [a]
 measured ids = MkNS (lenIdents 0 ids) (hashIdents ids) ids
 
-||| How many identifiers a namespace has.
-export %inline
-nsDepth : Namespace -> Nat
-nsDepth (MkNS d _ _) = cast d
-
 ||| Precomputed 64-bit hash of the namespace's identifiers.
 export %inline
 nsHash : Namespace -> Bits64
@@ -349,10 +344,6 @@ typesNS = nsOf [known KPrelude, known KTypes]
 export
 basicsNS : Namespace
 basicsNS = nsOf [known KPrelude, known KBasics]
-
-export
-primIONS : Namespace
-primIONS = nsOf [known KPrimIO]
 
 export
 reflectionTTNS : Namespace

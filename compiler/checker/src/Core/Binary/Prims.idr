@@ -171,14 +171,6 @@ interface TTC a where -- TTC = TT intermediate code/interface file
   -- names in full, written from content, never as a session's ids.
   fromBuf : {auto b : BinCursor} -> {auto ids : FileTables} -> Core a
 
--- Create a new cursor, initialised with one `blockSize` chunk
-export
-initBinary : Core BinCursor
-initBinary
-    = do Just buf <- coreLift $ newBuffer blockSize
-             | Nothing => throw (InternalError "Buffer creation failed")
-         coreLift $ newCursor buf blockSize
-
 export
 initBinaryS : Int -> Core BinCursor
 initBinaryS s

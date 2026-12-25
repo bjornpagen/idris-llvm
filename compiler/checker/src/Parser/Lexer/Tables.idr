@@ -9,42 +9,9 @@ import Array
 import Core.Name.Known
 import Data.Bits
 import Data.Nat
-import Data.Nat.Order.Properties
 import Data.So
 
 %default total
-
-------------------------------------------------------------------------------
--- Erased slice/progress proofs (shared by all byte-level lexers & decoders)
-------------------------------------------------------------------------------
-
-public export
-0 shrinkRemLT : (n, p, q : Nat) -> LT p q -> LTE q n -> LT (minus n q) (minus n p)
-shrinkRemLT Z _ _ (LTESucc _) fits = absurd fits
-shrinkRemLT (S k) Z (S q) (LTESucc _) (LTESucc _) = LTESucc (minusLTE q k)
-shrinkRemLT (S k) (S p) (S q) (LTESucc lt) (LTESucc fits) = shrinkRemLT k p q lt fits
-
-public export
-0 addMinusEq : (p, q : Nat) -> LTE p q -> p + minus q p = q
-addMinusEq p q le = trans (plusCommutative p (minus q p)) (plusMinusLte p q le)
-
-public export
-0 sliceFits : (p, q, n : Nat) -> LTE p q -> LTE q n -> LTE (p + minus q p) n
-sliceFits p q n le qle = replace {p = \m => LTE m n} (sym (addMinusEq p q le)) qle
-
-||| Apply a proved byte-slice matcher `f` to half-open range `[p, q)` inside `Vector n Bits8`.
-public export %inline
-matchSlice : {n : Nat} ->
-             (Vector n Bits8 -> (off, len : Nat) -> (0 fits : LTE (off + len) n) -> Maybe a) ->
-             Vector n Bits8 -> (p, q : Nat) -> Maybe a
-matchSlice {n} f src p q =
-  case choose (p < S q) of
-    Left pq => case choose (q < S n) of
-      Left qn => f src p (minus q p)
-                   (sliceFits p q n (fromLteSucc (ltOpReflectsLT p (S q) pq))
-                                    (fromLteSucc (ltOpReflectsLT q (S n) qn)))
-      Right _ => Nothing
-    Right _ => Nothing
 
 ------------------------------------------------------------------------------
 -- Lead byte dispatch classes (closed 23-way minterm sum: unboxed tag 0..22)
@@ -167,18 +134,6 @@ peekByte {n} src p = case choose (p < n) of
   Left below => index1 src (natToFinLt p @{below})
   Right _    => 0
 
-||| True iff bytes `[p, p + 2)` equal `(b0, b1)` within `n` (zero allocation).
-public export %inline
-match2 : {n : Nat} -> Vector n Bits8 -> (p : Nat) -> Bits8 -> Bits8 -> Bool
-match2 {n} src p b0 b1 =
-  S p < n && peekByte src p == b0 && peekByte src (S p) == b1
-
-||| True iff bytes `[p, p + 3)` equal `(b0, b1, b2)` within `n` (zero allocation).
-public export %inline
-match3 : {n : Nat} -> Vector n Bits8 -> (p : Nat) -> Bits8 -> Bits8 -> Bits8 -> Bool
-match3 {n} src p b0 b1 b2 =
-  p + 2 < n && peekByte src p == b0 && peekByte src (S p) == b1 && peekByte src (p + 2) == b2
-
 ||| True iff bytes at `p` start with `k` copies of byte `ch`.
 public export
 matchRepeat : {n : Nat} -> Vector n Bits8 -> (p : Nat) -> Bits8 -> (k : Nat) -> Bool
@@ -229,70 +184,10 @@ controlEscape 83 80 _  = Just (2, 32)  -- SP
 controlEscape _ _ _ = Nothing
 
 ------------------------------------------------------------------------------
--- Exact UTF-8 scalar validation and non-ASCII classification helpers
+-- Non-ASCII classification helpers
 ------------------------------------------------------------------------------
-
-||| Validated UTF-8 byte width of a Unicode scalar (1..4).
-||| Ill-formed bytes report `W1` so recovery steps by one byte without
-||| swallowing a following ASCII delimiter or valid token.
-public export
-data ScalarWidth = W1 | W2 | W3 | W4
-
-public export %inline
-scalarWidthNat : ScalarWidth -> Nat
-scalarWidthNat W1 = 1
-scalarWidthNat W2 = 2
-scalarWidthNat W3 = 3
-scalarWidthNat W4 = 4
-
-public export %inline
-isUtf8Cont : Bits8 -> Bool
-isUtf8Cont b = (b .&. 0xC0) == 0x80
-
-||| Exact RFC 3629 UTF-8 scalar width at `p` with lead byte `b0` (rejects
-||| overlong encodings, UTF-16 surrogates U+D800..U+DFFF, values > U+10FFFF,
-||| truncated sequences, stray continuation bytes, and bytes 0xF5..0xFF).
-public export
-utf8ScalarWidth : {n : Nat} -> Vector n Bits8 -> (p : Nat) -> Bits8 -> ScalarWidth
-utf8ScalarWidth {n} src p b0 =
-  if b0 < 0x80 then W1
-  else if b0 >= 0xC2 && b0 <= 0xDF then
-    if S p < n && isUtf8Cont (peekByte src (S p)) then W2 else W1
-  else if b0 == 0xE0 then
-    if p + 2 < n && let b1 = peekByte src (S p) in b1 >= 0xA0 && b1 <= 0xBF && isUtf8Cont (peekByte src (p + 2))
-      then W3 else W1
-  else if (b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF) then
-    if p + 2 < n && isUtf8Cont (peekByte src (S p)) && isUtf8Cont (peekByte src (p + 2))
-      then W3 else W1
-  else if b0 == 0xED then
-    if p + 2 < n && let b1 = peekByte src (S p) in b1 >= 0x80 && b1 <= 0x9F && isUtf8Cont (peekByte src (p + 2))
-      then W3 else W1
-  else if b0 == 0xF0 then
-    if p + 3 < n && let b1 = peekByte src (S p) in b1 >= 0x90 && b1 <= 0xBF
-                      && isUtf8Cont (peekByte src (p + 2)) && isUtf8Cont (peekByte src (p + 3))
-      then W4 else W1
-  else if b0 >= 0xF1 && b0 <= 0xF3 then
-    if p + 3 < n && isUtf8Cont (peekByte src (S p)) && isUtf8Cont (peekByte src (p + 2))
-                      && isUtf8Cont (peekByte src (p + 3))
-      then W4 else W1
-  else if b0 == 0xF4 then
-    if p + 3 < n && let b1 = peekByte src (S p) in b1 >= 0x80 && b1 <= 0x8F
-                      && isUtf8Cont (peekByte src (p + 2)) && isUtf8Cont (peekByte src (p + 3))
-      then W4 else W1
-  else W1
 
 ||| True iff the UTF-8 scalar at `p` (with lead byte `b0 >= 0x80`) is `U+00A0` (NBSP).
 public export %inline
 isUtf8Nbsp : {n : Nat} -> Vector n Bits8 -> (p : Nat) -> Bits8 -> Bool
 isUtf8Nbsp {n} src p b0 = b0 == 0xC2 && (S p < n) && peekByte src (S p) == 0xA0
-
-||| True iff the bytes at `p` (with lead byte `b0 >= 0x80`) form a well-formed
-||| UTF-8 Unicode scalar with code point > 160 (U+00A1..U+10FFFF).
-public export %inline
-isUtf8Above160 : {n : Nat} -> Vector n Bits8 -> (p : Nat) -> Bits8 -> Bool
-isUtf8Above160 src p b0 =
-  case utf8ScalarWidth src p b0 of
-    W1 => False
-    W2 => b0 >= 0xC3 || peekByte src (S p) > 0xA0
-    W3 => True
-    W4 => True

@@ -219,12 +219,6 @@ locateNVar s (MkNVar p) = nvarAt {k = size s} (locateIsVar s p)
 ------------------------------------------------------------------------
 -- Scope checking
 
-export
-isDeBruijn : Nat -> (vars : List Name) -> Maybe (Var vars)
-isDeBruijn Z (_ :: _) = pure first
-isDeBruijn (S k) (_ :: vs) = later <$> isDeBruijn k vs
-isDeBruijn _ _ = Nothing
-
 ||| The innermost variable of the scope that has the name. The names are
 ||| compared as values; the variable's proof names the scope's own, which
 ||| is the same name.

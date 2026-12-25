@@ -335,9 +335,10 @@ mutual
   -- A pair met again inside its own bodies is compared once more at any
   -- arguments, and from there on by the arguments alone: the pairs are
   -- finitely many, so walks inside walks end. One function called twice is a
-  -- pair too: an argument it has no use for is no difference, unless it holds
-  -- an unknown that only the arguments can solve. `Nothing` where the bodies
-  -- do not tell.
+  -- pair too: arguments that convert with nothing unfolded give one value, so
+  -- its body is not walked; an argument it has no use for is no difference,
+  -- unless it holds an unknown that only the arguments can solve. `Nothing`
+  -- where the bodies do not tell.
   chkConvCaseBlock : {auto c : Ref Ctxt Defs} ->
                      {0 vars : Scope} ->
                      Comparison -> Ref QVar Int -> Defs -> Env Term vars ->
@@ -348,7 +349,11 @@ mutual
               | Nothing => pure Nothing
            Just pair <- bothLocal defs n n'
               | Nothing => pure Nothing
-           unknown <- if fst pair == snd pair then anyM holdsUnknown (nargs ++ nargs') else pure False
+           let same = fst pair == snd pair
+           alike <- if same then allConv (MkComparison ReturnsReducing Nothing) q defs env id nargs nargs' else pure False
+           let False = alike
+              | True => pure (Just True)
+           unknown <- if same then anyM holdsUnknown (nargs ++ nargs') else pure False
            let False = unknown
               | True => pure Nothing
            Just (PMDef _ args body) <- lookupDefExact (fst pair) (gamma defs)
@@ -370,7 +375,7 @@ mutual
                 Nothing => bodies AtCalls nargs nargs'
                 Just AtCalls => do True <- allConv ask q defs env id nargs nargs'
                                       | False => pure (Just False)
-                                   let False = fst pair == snd pair
+                                   let False = same
                                       | True => pure (Just True)
                                    any <- freshFor env args
                                    bodies AtAll any any

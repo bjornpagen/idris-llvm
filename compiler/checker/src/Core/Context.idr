@@ -203,6 +203,7 @@ addCtxt n val ctxt
               old <- traverseOpt (decode ctxt KeepsCoded) was
               when (maybe True completedTwice old) $
                 throw (AlreadyDefined (location val) (fullname val))
+              coreLift (modifyIORef ctxt.unimported { apart := Nothing })
          addEntry n (Decoded val) ctxt
   where
     others : List ModuleIdent
@@ -1676,13 +1677,6 @@ lookupTyExact = lookupExactBy (.type)
 export
 lookupTyName : Name -> Context -> Core (List (Name, Int, ClosedTerm))
 lookupTyName = lookupNameBy (.type)
-
-export
-lookupDefTyExact : Name -> Context -> Core (Maybe (Def, ClosedTerm))
-lookupDefTyExact n gam
-  = do Just gdef <- lookupCtxtExact n gam
-            | Nothing => pure Nothing
-       pure (Just (definition gdef, gdef.type))
 
 -- private names are only visible in this namespace if their namespace
 -- is the current namespace (or an outer one)

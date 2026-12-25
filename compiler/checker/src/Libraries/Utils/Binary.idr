@@ -58,10 +58,6 @@ snapshotCursor (MkBinCursor bufRef locRef sizeRef usedRef)
          u <- readIORef usedRef
          pure (MkBin b l s u)
 
-%inline export
-blockSize : Int
-blockSize = 655360
-
 export
 readFromFile : (fname : String) -> IO (Either FileError Binary)
 readFromFile fname

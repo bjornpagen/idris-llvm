@@ -52,17 +52,27 @@ referred def = case (definition def, refersToM def) of
     named : Name -> Core (List Name)
     named con = maybe [] (\d => keys (getRefs (UN Underscore) d.type)) <$> lookupReached con
 
+-- Whether the checked module, and no file it reads, was first to name `n`.
+ownName : Context -> Name -> Bool
+ownName gam n = maybe False (>= gam.firstEntry) (getNameID n gam)
+
 -- Whether one of `checked`, or a definition still to be given, is reachable
 -- from `start` through what each definition met refers to. A search that
 -- finds none has met every name any of them reaches, so each reaches none,
--- and is kept, so each is searched once; one that finds one stops there.
+-- and is kept, so each is searched once; one that finds one stops there. The
+-- names of other modules are kept for every type of this one (`apart`).
 reachesAny : {auto c : Ref Ctxt Defs} ->
              (checked : List Name) -> IORef (NameMap ()) -> List Name -> Core Bool
 reachesAny checked reachingNone start = go empty start
   where
+    keep : List Name -> NameMap () -> NameMap ()
+    keep ns kept = foldl (\m, n => insert n () m) kept ns
+
     go : NameMap () -> List Name -> Core Bool
     go met [] = do
-      coreLift (modifyIORef reachingNone (\none => foldl (\m, n => insert n () m) none (keys met)))
+      gam <- gamma <$> get Ctxt
+      coreLift (modifyIORef gam.unimported { apart $= map (keep (filter (not . ownName gam) (keys met))) })
+      coreLift (modifyIORef reachingNone (keep (keys met)))
       pure False
     go met (n_in :: ns) = do
       n <- getFullName n_in
@@ -312,8 +322,9 @@ calcPositive loc n
              | bad => pure (bad, dcons)
          logC "totality.positivity" 30 $
               do pure $ "Now checking constructors of " ++ show !(toFullNames n)
-         none <- coreLift (newIORef empty)
-         known <- coreLift (newIORef [])
          full <- traverse getFullName (n :: tns)
+         others <- apart <$> coreLift (readIORef defs.gamma.unimported)
+         none <- coreLift (newIORef (if all (ownName defs.gamma) full then fromMaybe empty others else empty))
+         known <- coreLift (newIORef [])
          t <- every (checkCon loc defs (MkQuestion (reachesAny full none) known)) dcons
          pure (t, dcons)

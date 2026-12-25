@@ -834,10 +834,6 @@ initSyntax
 export
 data Syn : Type where
 
-export
-withSyn : {auto s : Ref Syn SyntaxInfo} -> Core a -> Core a
-withSyn = wrapRef Syn (\_ => pure ())
-
 ||| Remove a fixity from the context
 export
 removeFixity :
