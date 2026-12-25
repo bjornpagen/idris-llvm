@@ -816,7 +816,7 @@ snapshotCheck svc vid mWid = withViewProjCore svc vid $ \ref, st, vw, proj => do
                maybe (pure Nothing) (\e => let t' = st.tick + 1 in
                  coreLift (writeIORef ref ({ tick := t', cache $= SortedMap.insert k ({ lastTick := t' } e) } st) *> pure (Just e.image)))
                  (SortedMap.lookup k st.cache))
-            (\modId, img => coreLift (readIORef ref >>= writeIORef ref . cacheInsert (MkCacheKey scope (show modId) img.buildKey) img))
+            (\modId, bk, img => coreLift (readIORef ref >>= writeIORef ref . cacheInsert (MkCacheKey scope (show modId) bk) img))
       ((cov, deps, diagSet), stats, mInputs) <- withProjectCtxt proj $ do
         ovList <- traverse (\(nm, path, sb, _) => (,(path, sb)) <$> internModName nm) (SortedMap.toList vw0.overlays)
         delList <- traverse internModName (SortedSet.toList vw0.deleted)

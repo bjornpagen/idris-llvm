@@ -98,7 +98,6 @@ singleOverlaySnapshot ident path sb nk =
 public export
 record CachedImage where
   constructor MkCachedImage
-  buildKey     : BuildKey
   sourcePath   : String
   image        : Binary
   hadWarnings  : Bool
@@ -109,11 +108,11 @@ public export
 record MemoryCacheHooks where
   constructor MkMemoryCacheHooks
   lookupImage : ModuleIdent -> BuildKey -> Core (Maybe CachedImage)
-  storeImage  : ModuleIdent -> CachedImage -> Core ()
+  storeImage  : ModuleIdent -> BuildKey -> CachedImage -> Core ()
 
 public export
 noMemoryCache : MemoryCacheHooks
-noMemoryCache = MkMemoryCacheHooks (\_, _ => pure Nothing) (\_, _ => pure ())
+noMemoryCache = MkMemoryCacheHooks (\_, _ => pure Nothing) (\_, _, _ => pure ())
 
 ||| How many modules a snapshot check elaborated, and took from the cache.
 public export
@@ -276,8 +275,7 @@ decideReuse policy obs memCache isRoot fromOverlay ident expectedKey ttcFile =
     mMem <- memCache.lookupImage ident expectedKey
     case mMem of
       Just cached =>
-        if cached.buildKey == expectedKey
-           && not (obs.needWarnings && cached.hadWarnings)
+        if not (obs.needWarnings && cached.hadWarnings)
           then pure (ReuseFromMemory cached)
           else checkDisk
       Nothing => checkDisk
@@ -400,6 +398,6 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
                   writeToTTCWithKey syn m.modFile mNum ttcFile bkey depDigs hadWarns
                 PublishSessionOnly => do
                   img <- buildSessionTTC syn bkey depDigs hadWarns
-                  memCache.storeImage m.modIdent (MkCachedImage bkey m.modFile img hadWarns (cast img.used))
+                  memCache.storeImage m.modIdent bkey (MkCachedImage m.modFile img hadWarns (cast img.used))
                   installSessionTTC m.modIdent m.modFile bkey img
               stepMods rootSet (S num) totalLen ms keys' decls' (ws ++ told) ({ modulesElaborated $= S } st)
