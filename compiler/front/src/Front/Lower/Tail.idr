@@ -226,7 +226,6 @@ isExecBranchBody (IBTerm tm) = case unwindApp tm of
     pure $ case classifyKnownFn fullN of
       Just (FnControl CtrlIfThenElse) => case args of
         [_, _, t, f] => isJust (unwrapDelayedArg t) && isJust (unwrapDelayedArg f)
-        [_, t, f]    => isJust (unwrapDelayedArg t) && isJust (unwrapDelayedArg f)
         _            => False
       Just (FnControl CtrlMaybe) => case args of
         [_, _, n, j, _] => isJust (unwrapDelayedArg n) && isJust (unwrapDelayedArg j)
@@ -376,12 +375,11 @@ mutual
           Just (FnControl CtrlIOBind) => case args of [_, _, act, k] => if isLamVal k then isPureActionArg d act else pure False; _ => pure False
           Just (FnControl CtrlIOPure) => case args of [_, x] => isPureActionArg d x; _ => pure False
           Just (FnControl CtrlIOMap)  => case args of [_, _, fTm, act] => if isLamVal fTm then isPureActionArg d act else pure False; _ => pure False
-          Just (FnControl CtrlIfThenElse) =>
-            let checkIf : Term vars -> Term vars -> Term vars -> Core Bool
-                checkIf c t f = case (unwrapDelayedArg t, unwrapDelayedArg f) of
-                  (Just ti, Just fi) => if !(isPureActionArg d c) && !(isPureActionArm d ti) then isPureActionArm d fi else pure False
-                  _ => pure False
-            in case args of [_, c, t, f] => checkIf c t f; [c, t, f] => checkIf c t f; _ => pure False
+          Just (FnControl CtrlIfThenElse) => case args of
+            [_, c, t, f] => case (unwrapDelayedArg t, unwrapDelayedArg f) of
+              (Just ti, Just fi) => if !(isPureActionArg d c) && !(isPureActionArm d ti) then isPureActionArm d fi else pure False
+              _ => pure False
+            _ => pure False
           Just _ => pure False
           Nothing => case !(matchBindSpec Nothing fullN args) of
             Just (_, act, _) => isPureActionArg d act
@@ -644,7 +642,6 @@ mutual
           (CtrlIOBind, [t0, t1, act, k])    => bindThen False callFc (resultOf fullN [t0, t1]) act k
           (CtrlIOMap, [t0, t1, fTm, actTm]) => bindThen True callFc (resultOf fullN [t0, t1, fTm]) actTm fTm
           (CtrlIfThenElse, [_, c, t, f]) => execIf callFc c t f
-          (CtrlIfThenElse, [c, t, f])    => execIf callFc c t f
           (CtrlEither, [t0, t1, t2, f, g, e]) => lowerTwoCtorMode m True cb callFc fullN [t0, t1, t2, f, g] f g e lenv innerTy b0 fallback
           (CtrlMaybe, [t0, t1, n, j, mTm])    => lowerTwoCtorMode m False cb callFc fullN [t0, t1, n, j] n j mTm lenv innerTy b0 fallback
           _ => fallback
@@ -957,12 +954,10 @@ mutual
     lowerExecMode DestTail cb fc lenv tm innerTy b0
   lowerTail cb fc lenv tm (TargetSubIOReturn innerTy) b0 =
     lowerExecMode DestSubTail cb fc lenv tm innerTy b0
-  lowerTail cb fc lenv (Bind _ _ (Let _ rig val ty) sc) tgt b0 =
-    bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) =>
-      lowerTail cb fc (LCons lv lenv) sc tgt b1
-  lowerTail cb fc lenv (Bind _ _ (PLet _ rig val ty) sc) tgt b0 =
-    bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) =>
-      lowerTail cb fc (LCons lv lenv) sc tgt b1
+  lowerTail cb fc lenv (Bind _ x (Let _ rig val ty) sc) tgt b0 =
+    lowerLet cb fc lenv x rig val ty sc (targetTy tgt) b0 YieldValue (\env, b1 => lowerTail cb fc env sc tgt b1)
+  lowerTail cb fc lenv (Bind _ x (PLet _ rig val ty) sc) tgt b0 =
+    lowerLet cb fc lenv x rig val ty sc (targetTy tgt) b0 YieldValue (\env, b1 => lowerTail cb fc env sc tgt b1)
   lowerTail _ fc _ (Erased _ Impossible) _ b0 = do
     st <- get LSt
     ok (CrashAt CrashPremiseFalse (crashLoc st fc), b0)
@@ -985,19 +980,15 @@ mutual
             TargetReturn retTy    => lowerResolvedFuncApp DestTail cb fc rfc fullN known args lenv retTy b0
             TargetSubReturn retTy => lowerResolvedFuncApp DestSubTail cb fc rfc fullN known args lenv retTy b0
             _                     => fallbackExpr
+          twoCtor : Bool -> List (Term vars) -> Term vars -> Term vars -> Term vars -> Core (Either FrontErr RegionEnd)
+          twoCtor isEither pre l r scrut = matchTwoCtorControl isEither cb callFc fullN pre l r scrut lenv b0 lowerCall $
+            \_, mL, c1, t1, aIn, bIn, u, b1 => emitTwoCtorSwitch cb callFc mL c1 t1 aIn bIn u lenv tgt b1
       case known of
         Just (FnControl CtrlAnd)        => case args of [a, b]       => lowerShortCircuitBool cb callFc True a b lenv tgt b0; _ => lowerCall
         Just (FnControl CtrlOr)         => case args of [a, b]       => lowerShortCircuitBool cb callFc False a b lenv tgt b0; _ => lowerCall
-        Just (FnControl CtrlIfThenElse) => case args of [_, c, t, f] => lowerIfThenElse cb callFc c t f lenv tgt b0
-                                                        [c, t, f]    => lowerIfThenElse cb callFc c t f lenv tgt b0; _ => lowerCall
-        Just (FnControl CtrlEither)     => case args of
-          [t0, t1, t2, f, g, e] => matchTwoCtorControl True cb callFc fullN [t0, t1, t2, f, g] f g e lenv b0 lowerCall
-                                     (\_, mL, c1, t1, aIn, bIn, u, b1 => emitTwoCtorSwitch cb callFc mL c1 t1 aIn bIn u lenv tgt b1)
-          _ => lowerCall
-        Just (FnControl CtrlMaybe)      => case args of
-          [t0, t1, n, j, mTm] => matchTwoCtorControl False cb callFc fullN [t0, t1, n, j] n j mTm lenv b0 lowerCall
-                                   (\_, mL, c1, t1, aIn, bIn, u, b1 => emitTwoCtorSwitch cb callFc mL c1 t1 aIn bIn u lenv tgt b1)
-          _ => lowerCall
+        Just (FnControl CtrlIfThenElse) => case args of [_, c, t, f] => lowerIfThenElse cb callFc c t f lenv tgt b0; _ => lowerCall
+        Just (FnControl CtrlEither)     => case args of [t0, t1, t2, f, g, e] => twoCtor True [t0, t1, t2, f, g] f g e; _ => lowerCall
+        Just (FnControl CtrlMaybe)      => case args of [t0, t1, n, j, mTm] => twoCtor False [t0, t1, n, j] n j mTm; _ => lowerCall
         _ => lowerCall
     _ => fallbackExpr
     where

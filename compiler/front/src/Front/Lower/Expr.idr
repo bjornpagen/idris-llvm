@@ -203,12 +203,10 @@ mutual
   lowerApp cb fc lenv (Bind _ _ (Lam _ rig _ domTy) sc) (a :: as) expTy b0 =
     bindL (bindLocalArg cb fc lenv rig a domTy b0) $ \(lv, b1) =>
       lowerApp cb fc (LCons lv lenv) sc (map weaken as) expTy b1
-  lowerApp cb fc lenv (Bind _ _ (Let _ rig val ty) sc) args expTy b0 =
-    bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) =>
-      lowerApp cb fc (LCons lv lenv) sc (map weaken args) expTy b1
-  lowerApp cb fc lenv (Bind _ _ (PLet _ rig val ty) sc) args expTy b0 =
-    bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) =>
-      lowerApp cb fc (LCons lv lenv) sc (map weaken args) expTy b1
+  lowerApp cb fc lenv (Bind _ x (Let _ rig val ty) sc) args expTy b0 =
+    lowerLet cb fc lenv x rig val ty sc expTy b0 id (\env, b1 => lowerApp cb fc env sc (map weaken args) expTy b1)
+  lowerApp cb fc lenv (Bind _ x (PLet _ rig val ty) sc) args expTy b0 =
+    lowerLet cb fc lenv x rig val ty sc expTy b0 id (\env, b1 => lowerApp cb fc env sc (map weaken args) expTy b1)
   lowerApp cb fc lenv (Local _ _ idx p) args expTy b0 = case lookupLocal idx lenv p of
     VRuntime uid ty    =>
       bindL (applyClosureArgs cb fc lenv uid ty args b0) $ \(u, t, b1) => coerceUnionVal fc u t expTy b1
@@ -249,12 +247,8 @@ mutual
     case inner of
       As _ _ _ p             => lowerApp cb fc lenv (TForce tfc r p) args expTy b0
       TDelay _ _ _ body      => lowerApp cb fc lenv body args expTy b0
-      Bind _ _ (Let _ rig val ty) sc =>
-        bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) =>
-          lowerApp cb fc (LCons lv lenv) (TForce tfc r sc) (map weaken args) expTy b1
-      Bind _ _ (PLet _ rig val ty) sc =>
-        bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) =>
-          lowerApp cb fc (LCons lv lenv) (TForce tfc r sc) (map weaken args) expTy b1
+      Bind bfc x b@(Let {}) sc => lowerApp cb fc lenv (Bind bfc x b (TForce tfc r sc)) args expTy b0
+      Bind bfc x b@(PLet {}) sc => lowerApp cb fc lenv (Bind bfc x b (TForce tfc r sc)) args expTy b0
       Local _ _ idx p => case lookupLocal idx lenv p of
         VStatic sTm => lowerApp cb fc lenv (TForce tfc r (weakenClosed lenv sTm)) args expTy b0
         VStaticCap capTm capVals =>
@@ -286,14 +280,15 @@ mutual
       bindL (applyClosureArgs cb fc lenv fnUid fnTy args b1) $ \(u, t, b2) =>
         coerceUnionVal fc u t expTy b2
 
+  ||| The one lowering of a `let` for a value, a function applied and a tail: inside
+  ||| the delay it belongs to, or bound before `scope` lowers the rest.
+  public export
   lowerLet : LowerCallbacks -> FC -> LocalEnv vars -> (x : Name) -> RigCount -> Term vars -> Term vars ->
-             Term (x :: vars) -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
-  lowerLet cb fc lenv x rig val ty sc expTy b0 =
-    case (expTy, unwrapDelayedLet sc) of
-      (TMemo _, Just innerSc) =>
-        lowerMemoDelay cb fc lenv (Erased fc Placeholder) (Bind fc x (Let fc rig val ty) innerSc) expTy b0
-      _ => bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) =>
-             lowerExpr cb fc (LCons lv lenv) sc expTy b1
+             Term (x :: vars) -> Ty -> FnBuilder -> (value : UOpId -> a) ->
+             (scope : LocalEnv (x :: vars) -> FnBuilder -> Core (Either FrontErr (a, FnBuilder))) -> LowerM (a, FnBuilder)
+  lowerLet cb fc lenv x rig val ty sc expTy b0 value scope = case (case expTy of TMemo _ => unwrapDelayedLet sc; _ => Nothing) of
+    Just body => bindL (lowerMemoDelay cb fc lenv (Erased fc Placeholder) (Bind fc x (Let fc rig val ty) body) expTy b0) $ \(u, b1) => ok (value u, b1)
+    Nothing => bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) => scope (LCons lv lenv) b1
 
   public export
   lowerExpr : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder ->
@@ -315,8 +310,8 @@ mutual
       ignore (cb.cbRecordConst u c ty b1)
       coerceUnionVal fc u ty expTy b1
   lowerExpr cb fc lenv tm@(Bind _ _ (Lam _ rig _ _) sc) e b = lowerLambda cb fc lenv tm rig sc e b
-  lowerExpr cb fc lenv (Bind _ x (Let _ rig v t) sc) e b   = lowerLet cb fc lenv x rig v t sc e b
-  lowerExpr cb fc lenv (Bind _ x (PLet _ rig v t) sc) e b  = lowerLet cb fc lenv x rig v t sc e b
+  lowerExpr cb fc lenv (Bind _ x (Let _ rig v t) sc) e b   = lowerLet cb fc lenv x rig v t sc e b id (\env, b1 => lowerExpr cb fc env sc e b1)
+  lowerExpr cb fc lenv (Bind _ x (PLet _ rig v t) sc) e b  = lowerLet cb fc lenv x rig v t sc e b id (\env, b1 => lowerExpr cb fc env sc e b1)
   lowerExpr cb fc lenv (TDelay _ _ tyTm argTm) expTy b0    = lowerMemoDelay cb fc lenv tyTm argTm expTy b0
   lowerExpr cb fc lenv (TForce tfc _ inner) expTy b0 =
     let useFc = if tfc == EmptyFC then fc else tfc in
