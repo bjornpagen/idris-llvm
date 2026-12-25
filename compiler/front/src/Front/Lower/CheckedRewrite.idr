@@ -904,8 +904,7 @@ parseTermFO rName depth False tm = case unwindApp tm of
 covering
 checkPureHeadClosure : {auto c : Ref Ctxt Defs} -> Name -> List Name -> Core (Either RewriteReject ())
 checkPureHeadClosure rName starts = do
-  defs <- get Ctxt
-  map (const ()) <$> bfsCoreComplete step (S (cast {to = Nat} (max 0 defs.gamma.nextEntry))) rName starts
+  map (const ()) <$> bfsCoreComplete step (S (cast {to = Nat} (max 0 !getNextEntry))) rName starts
   where
     checkOne : Name -> GlobalDef -> Bool
     checkOne fullN gd =
@@ -989,7 +988,7 @@ checkLocalRewriteAuthority rName ruleDef lhsHead allHeads = do
       if nameNS rName /= nameNS lhsHead || not (local lhsHead lhsDef)
         then pure (reject rName (RjImportedAuthority lhsHead)
                      ("cross-module rewrite rule " ++ show rName ++ " over " ++ show lhsHead))
-        else map (const ()) <$> bfsCoreComplete step (S (cast (max 0 defs.gamma.nextEntry))) rName (rName :: allHeads)
+        else map (const ()) <$> bfsCoreComplete step (S (cast (max 0 !getNextEntry))) rName (rName :: allHeads)
 
 covering
 parseCandidateRule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
@@ -1105,7 +1104,7 @@ admitRuleSet rawNames = do
     checkDefsReentry rs = do
       defs <- get Ctxt
       let lhsHs = map (.lhsHead) rs
-          budget = S (cast {to = Nat} (max 0 defs.gamma.nextEntry))
+          budget = S (cast {to = Nat} (max 0 !getNextEntry))
       go defs budget lhsHs rs
       where
         stepRule : Defs -> Name -> List Name -> Name -> Core (Either RewriteReject (List Name))

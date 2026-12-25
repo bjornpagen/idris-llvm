@@ -69,9 +69,10 @@ initCtxtS ids work s
     = do aref <- coreLift (Array.World.new s)
          resolving <- coreLift (Array.World.new 64)
          unimporting <- coreLift (newIORef noneUnimported)
+         next <- coreLift (newIORef 0)
          pure $ MkContext
             { firstEntry = 0
-            , nextEntry = 0
+            , nextEntry = next
             , resolvedAs = empty
             , possibles = empty
             , content = aref
@@ -111,11 +112,10 @@ written ctxt idx slot = do
 
 newEntry : Name -> Context -> Core (Int, Context)
 newEntry n ctxt
-    = do let idx = nextEntry ctxt
-         -- An index a restored Defs hands out again is claimed afresh; a
-         -- fresh one is one past the last.
+    = do idx <- coreLift (readIORef ctxt.nextEntry)
+         coreLift (writeIORef ctxt.nextEntry (idx + 1))
          written ctxt idx (ClaimedFor n)
-         pure (idx, { nextEntry := idx + 1, resolvedAs $= insert n idx,
+         pure (idx, { resolvedAs $= insert n idx,
                       possibles $= addPossible (MkPossibleName n n idx) } ctxt)
 
 ||| The slot at `idx`: none for an index the context never made. Its type is
@@ -471,7 +471,7 @@ resolvedName gam names tables k
            | Just r => pure r
          let n = tableName tables k
          -- Only a loaded module's entry: a file names no other, and an entry
-         -- of the module being checked may be taken back and numbered again.
+         -- of the module being checked may be taken back.
          case getNameID n gam of
               Just i => if i >= firstEntry gam then pure n else
                         do let r = Resolved i
@@ -2050,7 +2050,7 @@ getNextEntry : {auto c : Ref Ctxt Defs} ->
                Core Int
 getNextEntry
     = do defs <- get Ctxt
-         pure (nextEntry (gamma defs))
+         coreLift (readIORef defs.gamma.nextEntry)
 
 -- Set the 'first entry' index (i.e. the first entry in the current file)
 -- to the place we currently are in the context
@@ -2058,8 +2058,8 @@ export
 resetFirstEntry : {auto c : Ref Ctxt Defs} ->
                   Core ()
 resetFirstEntry
-    = do defs <- get Ctxt
-         put Ctxt ({ gamma->firstEntry := nextEntry (gamma defs) } defs)
+    = do next <- getNextEntry
+         update Ctxt { gamma->firstEntry := next }
 
 export
 getFullName : {auto c : Ref Ctxt Defs} ->

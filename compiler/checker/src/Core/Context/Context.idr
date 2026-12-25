@@ -444,8 +444,7 @@ data ContextEntry : Type where
 ||| What a context holds at a position it made: the name the position was
 ||| claimed for, while nothing is defined there (a declaration whose type is
 ||| being checked, which the blocks in that type are named by), or its
-||| entry. Claiming writes the name, so a position a restored context hands
-||| out again holds nothing of what was defined there before.
+||| entry.
 ||| Label for the session's tally of the work elaboration does.
 export
 data Tally : Type where
@@ -536,8 +535,7 @@ data UnimportedModule = Unwalked (IO WalkedModule) | Walked
 ||| of an import may reduce through the definitions of the modules that
 ||| import imports privately, and may call into any of them; the elaborator
 ||| and the termination check meet those here. None is in the indexed
-||| context: no branch that backtracks forgets one, and no name of a file is
-||| resolved to an index a restored context hands out again (`resolvedIn`).
+||| context: no branch that backtracks forgets one.
 public export
 record Unimported where
   constructor MkUnimported
@@ -629,16 +627,15 @@ public export
 record Context where
     constructor MkContext
     firstEntry : Int -- First entry in the current source file
-    nextEntry : Int
-    -- A branch shares the root until it binds a name. Restoring the
-    -- context restores exactly the positions visible at that point.
+    -- The next position to claim, one count for every context made from this
+    -- one: a position names one claim for as long as `content` lives, so what
+    -- still holds a position of a trial taken back reaches no other claim.
+    nextEntry : IORef Int
+    -- Restoring a context restores exactly the names bound at that point.
     resolvedAs : NameMap Int
     -- Map from usernames to all the possible names in all namespaces
     possibles : UserNameMap (List PossibleName)
-    -- Each position's slot (`ContextSlot`), indexed by Int. Its size is the
-    -- high-water mark of nextEntry: restoring a saved Defs rolls nextEntry
-    -- back while the table keeps its slots, and the indices from there on
-    -- are handed out again.
+    -- Each position's slot (`ContextSlot`), below `nextEntry`.
     content : WorldArray ContextSlot
     -- Branching depth, in a backtracking elaborator. 0 is top level; at lower
     -- levels we need to stage updates rather than add directly to the
