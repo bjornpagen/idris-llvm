@@ -1,78 +1,22 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# Dedicated runner for the compiler-internal Front.Lower.CheckedRewrite
-# witness suite. Kept under tests/checked-rewrite/witness/Main.idr so app
-# contract auto-discovery (tests/*/Main.idr) does not attempt to compile it
-# as a standalone user application without compiler packages.
-set -eu
-unset CDPATH
-
-root=${IDRIS_LLVM_ROOT:-$(cd "$(dirname "$0")/../.." && pwd -P)}
-. "$root/tools/toolchain.sh"
-tc="$toolchain"
-stock="$tc/idris2/idris2-0.8.0"
-app="$tc/idris2/bin/idris2_app"
-scheme="$tc/chez/bin/scheme"
-timer=${IDRIS_LLVM_TIMEOUT:-$timeout_cmd}
-
-[ -x "$scheme" ] && [ -f "$app/idris2.so" ] || {
-  echo "missing pinned toolchain under $tc; run ./dev bootstrap first" >&2
-  exit 2
+# The witness program of Front.Lower.CheckedRewrite. It needs the compiler's
+# own packages, so it is kept in witness/, where no fixture is looked for.
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+set -e
+step_limit=300
+packages=$(echo "$IDRIS_LLVM_HOSTED"/host/idris2-*)
+check() {
+  pinned_idris -p base -p typecomb -p idris-llvm-checker -p idris-llvm-pipeline -p idris-llvm-emit \
+    -p idris-linear -p idris-array -p idris-concurrency -p idris-hash "$@" >&2
 }
-
-pkg=${IDRIS_LLVM_HOST_PKGS:-}
-if [ -z "$pkg" ]; then
-  for cand in \
-    "${IDRIS_LLVM_PREFIX:-}/idris2-0.8.0" \
-    "$root/build/hosted/current/host/idris2-0.8.0"
-  do
-    if [ -n "$cand" ] && [ -d "$cand/idris-llvm-checker-0.8.0" ]; then
-      pkg="$cand"
-      break
-    fi
-  done
-fi
-[ -n "$pkg" ] && [ -d "$pkg/idris-llvm-checker-0.8.0" ] || {
-  echo "missing hosted compiler packages (set IDRIS_LLVM_HOST_PKGS or IDRIS_LLVM_PREFIX)" >&2
-  exit 2
-}
-
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/checked-rewrite.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/home" "$tmp/tmp" "$tmp/prefix" "$tmp/front-build" "$tmp/pkg" "$tmp/test-build" "$tmp/bin"
-
-run_idris() {
-  pkg_path=$1
-  shift
-  "$timer" 120 /usr/bin/env -i \
-    HOME="$tmp/home" TMPDIR="$tmp/tmp" PATH="$tc/chez/bin:/usr/bin:/bin" LC_ALL=C \
-    CHEZ="$scheme" IDRIS2_PREFIX="$tmp/prefix" IDRIS2_PACKAGE_PATH="$pkg_path" \
-    IDRIS2_DATA="$stock/support" IDRIS2_LIBS="$stock/lib" IDRIS2_INC_SRC="$app" \
-    LD_LIBRARY_PATH="$app" DYLD_LIBRARY_PATH="$app" \
-    "$scheme" --program "$app/idris2.so" "$@"
-}
-
-# 1. Typecheck Front.Lower.CheckedRewrite under %default total against live main sources.
-run_idris "$pkg:$stock" \
-  --source-dir "$root/compiler/front/src" \
-  --build-dir "$tmp/front-build" \
-  -p base -p typecomb -p idris-llvm-checker -p idris-llvm-pipeline -p idris-llvm-emit \
-  -p idris-linear -p idris-array -p idris-concurrency -p idris-hash \
+check --source-dir "$root/compiler/front/src" --build-dir "$work/front" \
   --check "$root/compiler/front/src/Front/Lower/CheckedRewrite.idr"
-
-# 2. Package built CheckedRewrite + transitive Front deps and build/execute the witness suite.
-cp -R "$tmp/front-build/ttc" "$tmp/pkg/t3-front-0.1.0"
-run_idris "$tmp/pkg:$pkg:$stock" \
-  --source-dir "$root/tests/checked-rewrite/witness" \
-  --build-dir "$tmp/test-build" \
-  --output-dir "$tmp/bin" \
-  -p base -p typecomb -p idris-llvm-checker -p idris-llvm-pipeline -p idris-llvm-emit \
-  -p idris-linear -p idris-array -p idris-concurrency -p idris-hash -p t3-front \
-  -o checked-rewrite-witness \
-  "$root/tests/checked-rewrite/witness/Main.idr"
-
-"$timer" 60 /usr/bin/env -i \
-  HOME="$tmp/home" TMPDIR="$tmp/tmp" PATH="$tc/chez/bin:/usr/bin:/bin" LC_ALL=C \
-  LD_LIBRARY_PATH="$app" DYLD_LIBRARY_PATH="$app" \
-  "$tmp/bin/checked-rewrite-witness"
+mkdir "$work/packages"
+cp -R "$work/front/ttc" "$work/packages/t3-front-0.1.0"
+packages=$work/packages:$packages
+check -p t3-front --source-dir "$here/witness" --build-dir "$work/test" --output-dir "$work/bin" \
+  -o witness "$here/witness/Main.idr"
+PATH="$chez_prefix/bin:$PATH" bounded "$work/bin/witness" > "$work/out" || { cat "$work/out"; exit 1; }
+grep -v '^PASS: ' "$work/out"

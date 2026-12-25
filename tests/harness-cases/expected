@@ -1,4 +1,3 @@
-[SEPARATE] manual/run (outside contracts)
 [PASSED] holds-cause
 [PASSED] holds-crash
 [PASSED] holds-exit
@@ -8,11 +7,17 @@
 [TIMED_OUT] hung -- a: preparation timed out
 [FAILED] killed -- case default: expected exit 0, got 139 (stderr="")
 [FAILED] lost -- lost/Main.idr: File Not Found
-[UNRUN] manual -- compiled only: runtime checks require the separate run script
+[FAILED] manual/run -- diff: manual/expected: No such file or directory
+[UNRUN] manual -- compiled only, and no expected result says what a run must do
+[COMPILED] marked -- not run, as its compile-only mark says
 [FAILED] misspelt -- invalid case entries: ["input/expected-stdot"]
 [FAILED] no-crash -- case input: expected exit 1, got 0 (stderr="")
 [FAILED] no-ending -- case input: unrecognized expected-ending "ended somehow\n"
 [FAILED] none -- empty cases directory
+[UNSUPPORTED] script-elsewhere/run -- needs another machine
+[FAILED] script-exit/run -- exit 9: yes
+[PASSED] script-holds/run
+[FAILED] script-wrong/run -- 1c1 < no --- > yes
 [FAILED] unread -- invalid case entries: ["a-file"]
 [FAILED] unsaid-crash -- case input: stderr mismatch (got "prog: fatal: Main.idr:15:12: division by zero\n", want "")
 [FAILED] unsaid-output -- case input: stdout mismatch (got "20\n", want "")
@@ -21,4 +26,4 @@
 [FAILED] wrong-output -- case input: stdout mismatch (got "25\n", want "20\n")
 [FAILED] wrong-site -- case input: stderr mismatch (got "prog: fatal: Main.idr:15:12: division by zero\n", want "prog: fatal: Main.idr:16:3: division by zero\n")
 [FAILED] wrong-stream -- case input: stdout mismatch (got "", want "prog: fatal: Main.idr:15:12: division by zero\n")
-suite summary: passed=4 failed=16 unsupported=0 timed_out=1 unrun=1
+suite summary: passed=5 failed=19 unsupported=1 timed_out=1 unrun=1 compiled=1

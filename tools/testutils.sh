@@ -18,6 +18,9 @@ export IDRIS_LLVM_RUNTIME_DIR="${IDRIS_LLVM_RUNTIME_DIR:-$IDRIS_LLVM_HOSTED/runt
 
 say() { printf '%s\n' "$*"; }
 
+# This machine cannot run the script, and says why.
+cannot_run() { say "$*"; exit 77; }
+
 # The program's own standard error, and none of what a shell says of a
 # child a signal ended, which differs from one shell to the next.
 bounded() {

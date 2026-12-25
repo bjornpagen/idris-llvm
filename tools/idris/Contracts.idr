@@ -80,17 +80,20 @@ record Progress where
   constructor Pending
   remaining : List String
   ready : SortedMap String String
+  bad : Bool
   tags : List String
 
 advance : Bool -> Progress -> IO Progress
-advance verbose p@(Pending [] _ _) = pure p
-advance verbose p@(Pending (name :: xs) results tags) = do
+advance verbose p@(Pending [] _ _ _) = pure p
+advance verbose p@(Pending (name :: xs) results bad tags) = do
   let Just line = lookup name results | Nothing => pure p
   let tag :: _ = words line | [] => die ("empty worker result for " ++ name)
   when (verbose || tag /= "[PASSED]") $ do
     putStr line
     fflush stdout
-  advance verbose (Pending xs (delete name results) (tag :: tags))
+  -- A machine may be unable to run a script. A program has no such excuse.
+  let fine = elem tag ["[PASSED]", "[COMPILED]"] || tag == "[UNSUPPORTED]" && isSuffixOf "/run" name
+  advance verbose (Pending xs (delete name results) (bad || not fine) (tag :: tags))
 
 receive : Bool -> IORef Progress -> String -> IO ()
 receive verbose progress line = do
@@ -105,18 +108,25 @@ error msg = do
   ignore (fPutStrLn stderr ("error: " ++ msg))
   pure 2
 
-fixtureWorker : Integer -> Options -> String -> String -> String -> String -> IO Int
-fixtureWorker start o timer compiler dir name = do
+worker : Integer -> Options -> String -> String -> String -> String -> IO Int
+worker start o timer compiler dir name = do
   pfx <- traverse absolute o.packageRoot
   let flags = maybe [] (\p => ["--prefix", p]) pfx ++ o.flags
       tools = Programs !(absolute compiler) pfx flags timer o.timeout
   scratch $ \tmp => do
-    outcome <- fixture tools (dir ++ "/" ++ name) tmp start
+    outcome <- case split (== '/') name of
+      test ::: ["run"] => script tools (dir ++ "/" ++ test) tmp
+      _ => fixture tools (dir ++ "/" ++ name) tmp start
     elapsed <- now
     let (tag, msg) = report outcome
         detail = if null msg then "" else " -- " ++ joinBy " " (lines msg)
     putStr (name ++ "\t[" ++ tag ++ "] " ++ name ++ " (" ++ duration (elapsed - start) ++ ")" ++ detail ++ "\n")
     pure 0
+
+-- The device scripts belong to the device checks, and harness-cases judges
+-- this driver, so ./dev test starts it before the driver judges anything.
+elsewhere : List String
+elsewhere = ["gpu-views", "harness-cases", "metal-array-plan"]
 
 -- The processes run this same Idris driver. No fixture name becomes an
 -- option or shell expression, and the timer covers every compiler and case.
@@ -129,15 +139,17 @@ suite start o path args = do
     | _ => error ("cannot enumerate " ++ path)
   groups <- for (sort (lines found)) $ \entry => do
     let name = last (split (== '/') entry)
-    for_ ["run", "check.py", "spec.py", "check.mjs"] $ \file =>
-      when !(exists (entry ++ "/" ++ file)) (putStrLn ("[SEPARATE] " ++ name ++ "/" ++ file ++ " (outside contracts)"))
-    for [name, name ++ "/near", name ++ "/exclusive"] $ \n => do
+    -- The runtime scripts choose their own archive, so they run once.
+    script <- if not (elem "--checked" o.flags && !(exists (entry ++ "/run"))) then pure Nothing
+              else if elem name elsewhere then putStrLn ("[SEPARATE] " ++ name ++ "/run (not started by the suite)") $> Nothing
+              else pure (Just (name ++ "/run"))
+    (script ::) <$> for [name, name ++ "/near", name ++ "/exclusive"] (\n => do
       file <- firstExists (map ((path ++ "/" ++ n ++ "/") ++) ["Main.idr", "Main.idr.in", "variants"])
       -- Cases whose program is gone are still a fixture, and it fails.
       let cases = path ++ "/" ++ n ++ "/cases"
       left <- if isNothing file && !(directory cases) then fst <$> System.run (escapeCmd ["find", cases, "-type", "f"])
                                                       else pure ""
-      pure (if isNothing file && null left then Nothing else Just n)
+      pure (if isNothing file && null left then Nothing else Just n))
   let entries = catMaybes (concat groups)
   False <- pure (null entries) | True => error ("no contract fixtures in " ++ path ++ " matching " ++ show pattern)
   ncpu <- getEnv "IDRIS_LLVM_NCPU"
@@ -146,7 +158,7 @@ suite start o path args = do
   tool <- fromMaybe self <$> getEnv "IDRIS_LLVM_TOOL"
   False <- pure (isSuffixOf ".so" tool)
     | True => error "set IDRIS_LLVM_TOOL to the absolute path of the driver launcher"
-  progress <- newIORef (Pending entries empty [])
+  progress <- newIORef (Pending entries empty False [])
   -- Own the worker workspace here too, so a worker that exits before
   -- reporting its result cannot strand its build directory.
   status <- scratch $ \tmp => do
@@ -154,13 +166,13 @@ suite start o path args = do
                   args ++ ["--worker"]
     System.runProcessingOutput (receive o.verbose progress)
         ("printf '%s\\0' " ++ escapeCmd entries ++ " | " ++ escapeCmd workers)
-  Pending missing ready tags <- readIORef progress
+  Pending missing ready bad tags <- readIORef progress
   elapsed <- now
   putStrLn ("suite summary: " ++ unwords (map (\k => toLower k ++ "=" ++ show (count (== "[" ++ k ++ "]") tags)) kinds) ++
             " (" ++ duration (elapsed - start) ++ ")")
   if status /= 0 || not (null missing) || not (null (Data.SortedMap.toList ready))
     then error ("incomplete contract worker results, exit " ++ show status ++ ", waiting for " ++ show (take 3 missing))
-    else pure (if all (== "[PASSED]") tags then 0 else 1)
+    else pure (if bad then 1 else 0)
 
 export
 runContracts : List String -> IO Int
@@ -172,4 +184,4 @@ runContracts args = do
     | Nothing => error "set IDRIS_LLVM_TIMEOUT to the timeout executable"
   start <- now
   path <- absolute dir
-  maybe (suite start o path args) (fixtureWorker start o timer compiler path) o.worker
+  maybe (suite start o path args) (worker start o timer compiler path) o.worker

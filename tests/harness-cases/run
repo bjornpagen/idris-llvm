@@ -46,6 +46,17 @@ echo 1 1 > "$work/hung/limits"
 echo 'exec sleep 9' > "$work/hung/prepare"
 fixture manual
 : > "$dir/run"
+fixture marked
+: > "$dir/compile-only"
+script() {
+  mkdir "$work/$1"
+  printf '%s\n' '. "$IDRIS_LLVM_ROOT/tools/testutils.sh"' "$2" > "$work/$1/run"
+  echo "$3" > "$work/$1/expected"
+}
+script script-holds 'say yes' yes
+script script-wrong 'say yes' no
+script script-exit 'say yes; exit 9' yes
+script script-elsewhere 'cannot_run "needs another machine"' yes
 fixture unread cases
 : > "$work/unread/cases/a-file"
 fixture none cases
@@ -55,6 +66,5 @@ host=${IDRIS_LLVM_HOSTED:-$root/build/hosted/current}
 rc=0
 "${IDRIS_LLVM_TOOL:-$root/dev}" contracts --suite "$work" --compiler "${1:-$host/exec/idris-llvm}" \
   --prefix "${2:-$host/prefix}" --checked --filter='*' -v > "$work/timed" || rc=$?
-sed -E "s/ \([0-9.]+s\)//g; s|$work/||" "$work/timed" | tee "$work/results"
-[ "$rc" = 1 ]
-diff -u "$here/expected" "$work/results"
+sed -E "s/ \([0-9.]+s\)//g; s|$work/||" "$work/timed" | tee "$work/seen"
+diff "$here/expected" "$work/seen" && [ "$rc" = 1 ]

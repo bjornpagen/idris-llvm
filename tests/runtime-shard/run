@@ -1,18 +1,14 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-set -eu
-here=$(cd "$(dirname "$0")" && pwd -P)
-root=$(cd "$here/../.." && pwd -P)
-. "$root/tools/toolchain.sh"
-runtime=${IDRIS_LLVM_RUNTIME_DIR:-${IDRIS_LLVM_HOSTED:-$root/build/dev}/runtime}
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+set -e
+runtime=$IDRIS_LLVM_RUNTIME_DIR
 target=$(stamp_field "$llvm_prefix" triple)
 cxx="$toolchain/runtimes"
 cxx_lib="$cxx/lib/$target"
 cxx_site="$cxx/include/$target/c++/v1"
 [ -d "$cxx_lib" ] || cxx_lib="$cxx/lib"
-work=$(mktemp -d "${TMPDIR:-/tmp}/idris-shard.XXXXXXXX")
-trap 'rm -rf "$work"' EXIT
 
 "$timeout_cmd" 60 "$idris2" --source-dir "$here" --build-dir "$work/ttc" \
   --total --check "$here/PartitionProof.idr" > "$work/proof.log" ||

@@ -14,7 +14,7 @@ import System.File.Buffer
 %default total
 
 public export
-data Outcome = Passed String | Failed String | Unsupported String | TimedOut String | Unrun String
+data Outcome = Passed String | Failed String | Unsupported String | TimedOut String | Unrun String | Compiled String
 
 export
 report : Outcome -> (String, String)
@@ -23,10 +23,11 @@ report (Failed s) = ("FAILED", s)
 report (Unsupported s) = ("UNSUPPORTED", s)
 report (TimedOut s) = ("TIMED_OUT", s)
 report (Unrun s) = ("UNRUN", s)
+report (Compiled s) = ("COMPILED", s)
 
 export
 kinds : List String
-kinds = map (fst . report . ($ "")) [Passed, Failed, Unsupported, TimedOut, Unrun]
+kinds = map (fst . report . ($ "")) [Passed, Failed, Unsupported, TimedOut, Unrun, Compiled]
 
 export
 now : IO Integer

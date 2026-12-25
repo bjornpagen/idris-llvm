@@ -14,14 +14,9 @@
 # address-space limit the first runs in, found by halving, and a few MiB
 # above it, the second runs to its end too: its release needs no more than
 # the cells it frees. Whether the host takes a limit on address space is
-# asked of the host; where it takes none (macOS refuses one), the
-# transcript says the limited runs are not run, which no expectation of a
-# host that takes one has.
+# asked of the host; one that takes none (macOS) cannot run this.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-(ulimit -v 1048576) 2> /dev/null || {
-  say "host: takes no limit on address space; the limited runs are not run"
-  exit 0
-}
+(ulimit -v 1048576) 2> /dev/null || cannot_run "this host takes no limit on address space"
 say "host: takes a limit on address space"
 
 levels=2000000

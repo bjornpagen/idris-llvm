@@ -11,16 +11,11 @@
 # is not run and the transcript says so in the same words on every host.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 for pal in pal_posix pal_apple; do
-  if grep -q 'mprotect(.*) != 0' "$snmalloc_source/src/snmalloc/pal/$pal.h" 2> /dev/null; then
-    say "$pal: a refused commit is reported"
-  else
-    say "$pal: a refused commit is not reported"
-  fi
+  grep -q 'mprotect(.*) != 0' "$snmalloc_source/src/snmalloc/pal/$pal.h" ||
+    { say "$pal: a refused commit is not reported"; exit 1; }
+  say "$pal: a refused commit is reported"
 done
-if ! (ulimit -v 262144) 2> /dev/null; then
-  say "out of memory: status 111, or the host takes no address-space limit"
-  exit 0
-fi
+(ulimit -v 262144) 2> /dev/null || cannot_run "out of memory: this host takes no limit on address space"
 mkdir -p "$work/grow"
 cat > "$work/grow/Main.idr" <<'IDRIS'
 module Main
@@ -46,7 +41,5 @@ if [ "$compiled" -ne 0 ]; then
 fi
 (ulimit -v 262144 && bounded "$work/grow/build/exec/grow") < /dev/null > /dev/null 2> "$work/grow.err"
 status=$?
-case $status in
-  111) say "out of memory: status 111, or the host takes no address-space limit" ;;
-  *) say "out of memory: status $status"; show "$work/grow.err" ;;
-esac
+say "out of memory: status $status"
+[ "$status" = 111 ] || show "$work/grow.err"

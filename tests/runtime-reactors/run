@@ -1,13 +1,10 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-set -eu
-root=$(cd "$(dirname "$0")/../.." && pwd -P)
-. "$root/tools/toolchain.sh"
-runtime=${IDRIS_LLVM_RUNTIME_DIR:-${IDRIS_LLVM_HOSTED:-$root/build/dev}/runtime}
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+set -e
+runtime=$IDRIS_LLVM_RUNTIME_DIR
 rustc=$(project_rustc)
-work=$(mktemp -d "${TMPDIR:-/tmp}/idris-reactor.XXXXXXXX")
-trap 'rm -rf "$work"' EXIT
 "$timeout_cmd" 40 "$rustc" --edition 2024 -Dwarnings -O --crate-name reactor --crate-type rlib \
   "$root/runtime/rust/reactor/lib.rs" -o "$work/libreactor.rlib"
 for archive in idris_rt idris_rt_checked; do

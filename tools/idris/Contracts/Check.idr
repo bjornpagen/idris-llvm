@@ -12,7 +12,7 @@ import System.Directory
 %default total
 
 public export
-data Expectation = Refuse String String | Manual | Run (List (String, String))
+data Expectation = Refuse String String | Manual | CompileOnly | Run (List (String, String))
 
 -- Only leading comments describe the contract. A line annotation is
 -- advisory. Kind and optional message are the observable refusal.
@@ -49,7 +49,7 @@ discover dir main = do
     let run = Run [("default", dir)]
     if isJust explicit then pure (Right run)
      else if !(exists (dir ++ "/run")) then pure (Right Manual)
-     else if !(exists (dir ++ "/compile-only")) then pure (Right (Run []))
+     else if !(exists (dir ++ "/compile-only")) then pure (Right CompileOnly)
      else pure (Right run)
   where
     stated : List String

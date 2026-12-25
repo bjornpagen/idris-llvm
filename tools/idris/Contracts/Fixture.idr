@@ -90,8 +90,10 @@ complete tools budget tmp expected res = do
     | 3 => do line :: _ <- lines <$> diagnostic res | [] => pure (Unsupported "unsupported")
               pure (Unsupported line)
     | code => pure (Failed ("compiler exit " ++ show code ++ ": " ++ substr 0 200 !(diagnostic res)))
-  let Run cases = expected | _ => pure (Unrun "compiled only: runtime checks require the separate run script")
-  runCases tools budget tmp cases
+  case expected of
+    Run cases => runCases tools budget tmp cases
+    CompileOnly => pure (Compiled "not run, as its compile-only mark says")
+    _ => pure (Unrun "compiled only, and no expected result says what a run must do")
 
 execute : Tools -> Budget -> String -> String -> String -> IO Outcome
 execute tools budget dir tmp main = do
@@ -124,6 +126,24 @@ variants tools budget dir tmp i (value :: rest) = do
     Unsupported msg => pure (Unsupported (tag ++ msg))
     Unrun msg => pure (Unrun (tag ++ msg))
     other => pure (Failed (tag ++ snd (report other)))
+
+-- A script answers on standard output, which is held against its expected
+-- file here and nowhere else. Status 77 says this machine cannot run it.
+export
+script : Tools -> String -> String -> IO Outcome
+script tools dir tmp = do
+  let budget = Limit tools.timer (fromMaybe 900000000 tools.timeout) Nothing
+      given = ("IDRIS_LLVM_COMPILER=" ++ tools.compiler) :: maybe [] (\p => ["IDRIS_LLVM_PREFIX=" ++ p]) tools.packageRoot
+  Right res <- command budget "script" tmp ("env" :: given ++ ["sh", dir ++ "/run"]) | Left e => pure e
+  let answer = tmp ++ "/answer"
+  Right () <- writeFile answer !(text res.output) | Left err => pure (Failed (show err))
+  case res.status of
+    0 => do Right same <- command budget "diff" tmp ["diff", dir ++ "/expected", answer] | Left e => pure e
+            if same.status == 0 then pure (Passed "") else Failed <$> diagnostic same
+    77 => pure (Unsupported !(text res.output))
+    code => do
+      said <- lines <$> diagnostic res
+      pure (Failed ("exit " ++ show code ++ ": " ++ unwords (drop (length said `minus` 12) said)))
 
 limits : Tools -> Integer -> List String -> Maybe Budget
 limits tools start [step, totalTime] = do

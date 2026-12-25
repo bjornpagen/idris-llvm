@@ -25,10 +25,7 @@ limited() {
 command -v systemd-run > /dev/null 2>&1 &&
   limited sh -c 'group=$(sed -n "s/^0:://p" /proc/self/cgroup) && cat "/sys/fs/cgroup$group/memory.max"' \
     > "$work/probe" 2> /dev/null &&
-  [ "$(cat "$work/probe")" = "$limit" ] || {
-  say "host: holds no command it runs to a memory limit; the limited runs are not run"
-  exit 0
-}
+  [ "$(cat "$work/probe")" = "$limit" ] || cannot_run "this host holds no command it runs to a memory limit"
 say "host: holds a command it runs to a memory limit of $limit bytes"
 
 # under NAME MAIN: the program MAIN (its Main.idr's text) built and run in

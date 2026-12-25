@@ -8,7 +8,7 @@
 # else is adapted from Idris (NOTICE) is BSD-3-Clause, and each of its files names its own holder: Idris's (Edwin
 # Brady and the Idris contributors) on a file copied from Idris, ours on
 # one written here. This script is the one place that knows the scope,
-# which is every file git tracks or would track, less the exclusions
+# which is every file of the tree that git would track, less the exclusions
 # below, each with its reason: a file of a new kind is in scope at once,
 # and named until its kind's comment syntax is here.
 #
@@ -80,7 +80,10 @@ compiler/checker/* libs/idris-json/* compiler/front/src/Front/Holes.idr -- BSD-3
 EOF
 }
 
-git -c core.quotePath=false ls-files -co --exclude-standard | LC_ALL=C sort -u > "$work/tree"
+# An empty repository elsewhere, so that a tree with no .git is listed too.
+git init -q --bare "$work/git" || exit 1
+git --git-dir="$work/git" --work-tree=. -c core.quotePath=false ls-files -o --exclude-standard | LC_ALL=C sort > "$work/tree"
+[ -s "$work/tree" ] || { echo "licenses: no file found"; exit 1; }
 exclusions > "$work/exclusions"
 kinds > "$work/kinds"
 parts > "$work/parts"
