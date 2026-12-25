@@ -145,11 +145,11 @@ ensureStrCharAtFn loc =
 ensureNamedSum : FC -> List String -> String -> List ClosedTerm -> LowerM Nat
 ensureNamedSum fc nsParts nm args = do ns <- mkNS nsParts; idn <- intern nm; ensureSum fc (NS ns (UN (Basic idn))) args
 
-lowerNatBin : LowerCallbacks -> FC -> LocalEnv vars -> List (Term vars) -> FnBuilder ->
-              (UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)) -> LowerM (UOpId, FnBuilder)
-lowerNatBin cb fc lenv (aTm :: bTm :: _) b0 f =
-  bindL (cb.cbLowerExpr fc lenv aTm TBig b0) $ \(aU, b1) => bindL (cb.cbLowerExpr fc lenv bTm TBig b1) $ \(bU, b2) => pure (f aU bU b2)
-lowerNatBin _ fc _ _ _ _ = failE (refuse RefPrimitive fc "Nat binary primitive expects 2 Nats" "apply to 2 Nats")
+lowerTwo : LowerCallbacks -> FC -> Ty -> Ty -> LocalEnv vars -> List (Term vars) -> FnBuilder ->
+           (UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)) -> LowerM (UOpId, FnBuilder)
+lowerTwo cb fc aTy bTy lenv (aTm :: bTm :: _) b0 f =
+  bindL (cb.cbLowerExpr fc lenv aTm aTy b0) $ \(aU, b1) => bindL (cb.cbLowerExpr fc lenv bTm bTy b1) $ \(bU, b2) => pure (f aU bU b2)
+lowerTwo _ fc _ _ _ _ _ _ = failE (refuse RefPrimitive fc "binary primitive expects 2 arguments" "apply to 2 arguments")
 
 lowerListToStr : LowerCallbacks -> FC -> PrimType -> Ty -> Term vars -> LocalEnv vars -> FnBuilder -> LowerM (UOpId, FnBuilder)
 lowerListToStr cb fc pt elemTy xsTm lenv b0 =
@@ -177,31 +177,23 @@ lowerStrNatHook cb fc StrFastUnpack (sTm :: _) lenv _ b0 =
       (blen, b2) <- emitBuiltin (fcToLoc fc) SymStrBytesLength [sU] b1
       let (z0, b3) = emitConst (CBits W64 Signed 0) b2
       emitCall (fcToLoc fc) info [sU, z0, blen] b3
-lowerStrNatHook cb fc StrIsPrefixOf (pTm :: sTm :: _) lenv _ b0 =
-  let loc = fcToLoc fc in
-  bindL (cb.cbLowerExpr fc lenv pTm TStr b0) $ \(pU, b1) =>
-  bindL (cb.cbLowerExpr fc lenv sTm TStr b1) $ \(sU, b2) =>
-  bindL (ensureStrIsPrefixFn loc) $ \info =>
-    pure (emitCall loc info [pU, sU] b2)
-lowerStrNatHook cb fc StrCharAt (sTm :: iTm :: _) lenv _ b0 =
-  let loc = fcToLoc fc in
-  bindL (cb.cbLowerExpr fc lenv sTm TStr b0) $ \(sU, b1) =>
-  bindL (cb.cbLowerExpr fc lenv iTm ti64 b1) $ \(iU, b2) =>
-  bindL (ensureStrCharAtFn loc) $ \info =>
-    pure (emitCall loc info [sU, iU] b2)
+lowerStrNatHook cb fc StrIsPrefixOf args lenv _ b0 = bindL (ensureStrIsPrefixFn (fcToLoc fc)) $ \info =>
+  lowerTwo cb fc TStr TStr lenv args b0 (\p, s => emitCall (fcToLoc fc) info [p, s])
+lowerStrNatHook cb fc StrCharAt args lenv _ b0 = bindL (ensureStrCharAtFn (fcToLoc fc)) $ \info =>
+  lowerTwo cb fc TStr ti64 lenv args b0 (\s, i => emitCall (fcToLoc fc) info [s, i])
 lowerStrNatHook cb fc NatFromBig (xTm :: _) lenv _ b0 =
   bindL (cb.cbLowerExpr fc lenv xTm TBig b0) $ \(xU, b1) => pure (emitBuiltin (fcToLoc fc) SymNatFromBig [xU] b1)
 lowerStrNatHook cb fc NatToBig (xTm :: _) lenv _ b0 = cb.cbLowerExpr fc lenv xTm TBig b0
-lowerStrNatHook cb fc NatPlus  args lenv _ b0 = lowerNatBin cb fc lenv args b0 (\a, b, s => emitBuiltin (fcToLoc fc) SymBigAdd [a, b] s)
-lowerStrNatHook cb fc NatMinus args lenv _ b0 = lowerNatBin cb fc lenv args b0 $ \a, b, s => do
+lowerStrNatHook cb fc NatPlus  args lenv _ b0 = lowerTwo cb fc TBig TBig lenv args b0 (\a, b, s => emitBuiltin (fcToLoc fc) SymBigAdd [a, b] s)
+lowerStrNatHook cb fc NatMinus args lenv _ b0 = lowerTwo cb fc TBig TBig lenv args b0 $ \a, b, s => do
   (d, s1) <- emitBuiltin (fcToLoc fc) SymBigSub [a, b] s
   emitBuiltin (fcToLoc fc) SymNatFromBig [d] s1
-lowerStrNatHook cb fc NatMult  args lenv _ b0 = lowerNatBin cb fc lenv args b0 (\a, b, s => emitBuiltin (fcToLoc fc) SymBigMul [a, b] s)
-lowerStrNatHook cb fc NatEq    args lenv _ b0 = lowerNatBin cb fc lenv args b0 (natCmpZero (fcToLoc fc) AluEq)
-lowerStrNatHook cb fc NatLte   args lenv _ b0 = lowerNatBin cb fc lenv args b0 (natCmpZero (fcToLoc fc) AluSLe)
+lowerStrNatHook cb fc NatMult  args lenv _ b0 = lowerTwo cb fc TBig TBig lenv args b0 (\a, b, s => emitBuiltin (fcToLoc fc) SymBigMul [a, b] s)
+lowerStrNatHook cb fc NatEq    args lenv _ b0 = lowerTwo cb fc TBig TBig lenv args b0 (natCmpZero (fcToLoc fc) AluEq)
+lowerStrNatHook cb fc NatLte   args lenv _ b0 = lowerTwo cb fc TBig TBig lenv args b0 (natCmpZero (fcToLoc fc) AluSLe)
 lowerStrNatHook cb fc NatCmp   args lenv (TSum ordSid) b0 = do
   st <- get LSt
-  lowerNatBin cb fc lenv args b0 $ \a, b, s => do
+  lowerTwo cb fc TBig TBig lenv args b0 $ \a, b, s => do
     let loc = fcToLoc fc
     (ord, s1) <- emitBuiltin loc SymBigCmp [a, b] s
     let (z32, s2) = emitConst (CBits W32 Signed 0) s1
@@ -214,7 +206,7 @@ lowerStrNatHook cb fc NatCmp   args lenv (TSum ordSid) b0 = do
     emitWhere loc isLt cLT eg s8
 lowerStrNatHook cb fc (NatDivMod sym) args lenv _ b0 = do
   st <- get LSt; let loc = crashLoc st fc
-  lowerNatBin cb fc lenv args b0 $ \a, b, s => do
+  lowerTwo cb fc TBig TBig lenv args b0 $ \a, b, s => do
     (d, s1) <- emitGuardVal GuardNonZero CrashPremiseFalse loc b [] s
     emitBuiltin loc sym [a, d] s1
 lowerStrNatHook _ fc _ _ _ _ _ =
@@ -224,40 +216,29 @@ bindM : Core (Either FrontErr (Maybe a)) -> (a -> Core (Either FrontErr (Maybe b
 bindM m k = bindL m (maybe (ok Nothing) k)
 
 rank1AxisBound : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core (Maybe (Maybe Integer))
-rank1AxisBound rawS = case unwindApp !(normaliseHead rawS) of
-  (Ref _ (DataCon _ _) dn, [_, xs, nTm]) => check1 dn xs nTm
-  (Ref _ (DataCon _ _) dn, [xs, nTm])    => check1 dn xs nTm
-  _ => pure Nothing
-  where
-    check1 : Name -> ClosedTerm -> ClosedTerm -> Core (Maybe (Maybe Integer))
-    check1 dn xs nTm = if classifyDataCon !(toFullNames dn) /= Just DCSnoc then pure Nothing
-      else case fst (unwindApp !(normaliseHead xs)) of
-        Ref _ (DataCon _ _) ln =>
-          if classifyDataCon !(toFullNames ln) == Just DCLin
-            then Just <$> closedNatBound nTm
-            else pure Nothing
-        _ => pure Nothing
+rank1AxisBound rawS = do
+  (Ref _ (DataCon _ _) dn, args) <- unwindApp <$> normaliseHead rawS | _ => pure Nothing
+  let nTm :: xs :: _ = reverse args | _ => pure Nothing
+  Ref _ (DataCon _ _) ln <- pure (fst (unwindApp !(normaliseHead xs))) | _ => pure Nothing
+  let True = (classifyDataCon !(toFullNames dn), classifyDataCon !(toFullNames ln)) == (Just DCSnoc, Just DCLin) | False => pure Nothing
+  Just <$> closedNatBound nTm
 
 isIndexCon : String -> Name -> Bool
 isIndexCon lf n = case splitLeaf n of
   Just ([c, b, a], l) => a.text == "Array" && b.text == "Core" && c.text == "Index" && l.text == lf; _ => False
 
 extractIndex1 : {auto c : Ref Ctxt Defs} -> Term vars -> Core (Maybe (Term vars))
-extractIndex1 tm = case unwindApp tm of
-  (Ref _ (DataCon _ _) dn, as) => case reverse as of
-    (valTm :: qTm :: _) => do
-      pureQ <- case qTm of Local {} => pure True; Ref _ (DataCon _ _) qn => isIndexCon "Lin" <$> toFullNames qn; _ => pure False
-      pure (if pureQ && isIndexCon ":<" !(toFullNames dn) then Just valTm else Nothing)
-    _ => pure Nothing
-  _ => pure Nothing
+extractIndex1 tm = do
+  let (Ref _ (DataCon _ _) dn, args) = unwindApp tm | _ => pure Nothing
+      valTm :: qTm :: _ = reverse args | _ => pure Nothing
+  pureQ <- case qTm of Local {} => pure True; Ref _ (DataCon _ _) qn => isIndexCon "Lin" <$> toFullNames qn; _ => pure False
+  pure (if pureQ && isIndexCon ":<" !(toFullNames dn) then Just valTm else Nothing)
 
 arrayElement : Nat -> LowerM (Maybe Ty)
-arrayElement arrSid = bindL (lookupSumInfo arrSid) $ \case
-  Just si => ok $ case (si.isUnion, si.ctors) of
-    (False, [c0, c1]) => case (c0.fieldTys, c1.fieldTys) of
-      ([TSum e0], [TSum e1, TIOArray el]) => if e0 == e1 then Just el else Nothing; _ => Nothing
+arrayElement arrSid = bindL (lookupSumInfo arrSid) $ \info =>
+  ok $ case map (\si => (si.isUnion, map (.fieldTys) si.ctors)) info of
+    Just (False, [[TSum e0], [TSum e1, TIOArray el]]) => if e0 == e1 then Just el else Nothing
     _ => Nothing
-  Nothing => ok Nothing
 
 public export total
 emitFinUnwrap : Loc -> UOpId -> Ty -> FnBuilder -> Either FrontErr (UOpId, Width, FnBuilder)
@@ -267,14 +248,46 @@ emitFinUnwrap _   u (TInt w Unsigned) b0 = Right (u, w, b0)
 emitFinUnwrap loc _ ty _ =
   Left (refuseAt RefType loc ("expected bounded unsigned Fin scalar, got " ++ show ty) "internal Fin scalar unwrap")
 
+-- The low 62 bits of a number, and whether they are all of it: each number
+-- from 0 below 2^62 is held in the word itself, so nothing is allocated.
+lowBits : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, UOpId, FnBuilder)
+lowBits loc x b0 = do
+  let (mask, b1) = emitConst (CBits W64 Unsigned (pow2Width W64 `div` 4 - 1)) b0
+  (raw, b2) <- emitCast loc CastNumNarrow (TInt W64 Unsigned) x b1
+  (low, b3) <- emitPrimAlu loc AluAnd (TInt W64 Unsigned) [raw, mask] b2
+  (back, b4) <- emitCast loc CastNumWiden TBig low b3
+  (whole, b5) <- natCmpZero loc AluEq x back b4
+  Right (low, whole, b5)
+
+||| Whether a natural is under `below`, and its value at the type. One that a
+||| false proof took from an integer can be negative.
+narrowBelow : Loc -> UOpId -> (below : Integer) -> Ty -> FnBuilder ->
+              Either FrontErr (UOpId, FnBuilder -> Either FrontErr (UOpId, FnBuilder), FnBuilder)
+narrowBelow loc x below ty b0 = do
+  (raw, natural, under, b1) <- if below <= pow2Width W64 `div` 4
+    then do
+      (low, whole, b1) <- lowBits loc x b0
+      (under, b2) <- uncurry (\lim => emitPrimAlu loc AluULt TBool [low, lim]) (emitConst (CBits W64 Unsigned below) b1)
+      Right (low, whole, under, b2)
+    else do
+      (natural, b1) <- uncurry (\zero => natCmpZero loc AluSLe zero x) (emitConst (CBig 0) b0)
+      (under, b2) <- uncurry (natCmpZero loc AluSLt x) (emitConst (CBig below) b1)
+      (raw, b3) <- emitCast loc CastNumNarrow (TInt W64 Unsigned) x b2
+      Right (raw, natural, under, b3)
+  (fits, b2) <- emitWhere loc natural under natural b1
+  Right (fits, \b => case ty of TBig => Right (x, b); TUnit => Right (emitConst CUnit b); _ => emitFinWrap loc raw below ty b, b2)
+
 emitFinToI64 : Loc -> UOpId -> Ty -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitFinToI64 _   _ TUnit b0 = Right (emitConst (CBits W64 Signed 0) b0)
-emitFinToI64 loc u TBig  b0 = emitCast loc CastNumNarrow ti64 u b0
+emitFinToI64 loc u TBig  b0 = do
+  -- A false proof can put any number below an array's length. One that is more
+  -- than its low bits becomes an index no array has, for the guard to refuse.
+  (low, whole, b1) <- lowBits loc u b0
+  (raw, b2) <- emitCast loc CastBitcast ti64 low b1
+  uncurry (emitWhere loc whole raw) (emitConst (CBits W64 Signed (pow2Width W64 `div` 4)) b2)
 emitFinToI64 loc u ty    b0 = do
   (raw, w, b1) <- emitFinUnwrap loc u ty b0
-  if w == W64
-    then emitCast loc CastBitcast ti64 raw b1
-    else emitCast loc CastZExt ti64 raw b1
+  emitCast loc (if w == W64 then CastBitcast else CastZExt) ti64 raw b1
 
 ensureIdx1DFn : Loc -> Nat -> Ty -> Ty -> LowerM FnInfo
 ensureIdx1DFn loc arrSid jTy elTy =
@@ -296,12 +309,9 @@ ensureDecEqFn fc argTy decSid [TSum eqSid] [TClosure noCid] =
   bindL (requireClosHandle fc noCid) $ \noH => case noH.closBinder of
     RuntimeBinder {} =>
       let isNat = argTy == TBig
-          key = if isNat
-                  then "__idr_nat_deceq[" ++ show decSid ++ "," ++ show eqSid ++ "," ++ show noCid ++ "]"
-                  else "__idr_fin_deceq[" ++ show argTy ++ "," ++ show decSid ++ "," ++ show eqSid ++ "," ++ show noCid ++ "]"
-          label = if isNat then "nat_deceq" else "fin_deceq"
+          key = "__idr_deceq[" ++ show argTy ++ "," ++ show decSid ++ "," ++ show eqSid ++ "," ++ show noCid ++ "]"
           mode = if isNat then Borrow else Owned
-      in map Just <$> ensureSynthFn key label [(argTy, mode), (argTy, mode)] (TSum decSid) (\sums, _, [aP, bP], b0 =>
+      in map Just <$> ensureSynthFn key "deceq" [(argTy, mode), (argTy, mode)] (TSum decSid) (\sums, _, [aP, bP], b0 =>
         let loc = fcToLoc fc
             mkYes : FnBuilder -> Either FrontErr (UOpId, FnBuilder)
             mkYes ba = do (r, ba1) <- construct loc sums eqSid 0 [] ba; construct loc sums decSid 0 [r] ba1
@@ -319,15 +329,11 @@ ensureDecEqFn fc argTy decSid [TSum eqSid] [TClosure noCid] =
 ensureDecEqFn _ _ _ _ _ = ok Nothing
 
 emitNatDecEq : LowerCallbacks -> FC -> Ty -> Nat -> Term vars -> Term vars -> LocalEnv vars -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
-emitNatDecEq cb fc argTy decSid aTm bTm lenv b0 = bindL (lookupSumInfo decSid) $ \case
-  Just sinfo => case sinfo.ctors of
-    [cYes, cNo] =>
-      bindM (ensureDecEqFn fc argTy decSid cYes.fieldTys cNo.fieldTys) $ \info =>
-      bindL (cb.cbLowerExpr fc lenv aTm argTy b0) $ \(aU, b1) =>
-      bindL (cb.cbLowerExpr fc lenv bTm argTy b1) $ \(bU, b2) =>
-        pure (map Just (emitCall (fcToLoc fc) info [aU, bU] b2))
-    _ => ok Nothing
-  Nothing => ok Nothing
+emitNatDecEq cb fc argTy decSid aTm bTm lenv b0 = bindL (lookupSumInfo decSid) $ \sinfo => case map (.ctors) sinfo of
+  Just [cYes, cNo] =>
+    bindM (ensureDecEqFn fc argTy decSid cYes.fieldTys cNo.fieldTys) $ \info =>
+      map Just <$> lowerTwo cb fc argTy argTy lenv [aTm, bTm] b0 (\a, b => emitCall (fcToLoc fc) info [a, b])
+  _ => ok Nothing
 
 isStdDecMod : {auto c : Ref Ctxt Defs} -> Name -> Core Bool
 isStdDecMod n = let ns = nameNS !(toFullNames n) in pure (hasNsPrefix2 "Decidable" "Equality" ns || hasNsPrefix2 "Data" "Fin" ns)
@@ -354,50 +360,22 @@ tryLowerNatDecEq cb fc dk fullN args lenv (TSum decSid) b0 = case (dk, args) of
   (DecEqFin, [aTm, bTm])    => emitNatDecEq cb fc TBig decSid aTm bTm lenv b0
   (DecEqStd, [aTm, bTm])    => do
     defs <- get Ctxt
-    isNat <- case !(lookupCtxtExact fullN defs.gamma) of
-      Just gd => case !(normaliseHead gd.type) of
-        Bind _ _ (Pi _ _ _ dom) _ => case fst (unwindApp !(normaliseHead dom)) of
-          Ref _ (TyCon _) tn => pure (classifyTyConName !(toFullNames tn) == Just STNat); _ => pure False
-        _ => pure False
-      Nothing => pure False
-    if isNat then emitNatDecEq cb fc TBig decSid aTm bTm lenv b0 else ok Nothing
+    Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => ok Nothing
+    Bind _ _ (Pi _ _ _ dom) _ <- normaliseHead gd.type | _ => ok Nothing
+    Ref _ (TyCon _) tn <- pure (fst (unwindApp !(normaliseHead dom))) | _ => ok Nothing
+    if classifyTyConName !(toFullNames tn) == Just STNat then emitNatDecEq cb fc TBig decSid aTm bTm lenv b0 else ok Nothing
   (DecEqCore, [tyTm, dictTm, aTm, bTm]) => do
     let tyCl = substStaticEnv lenv tyTm
-    mArgTy <- case unwindApp !(normaliseHead tyCl) of
-      (Ref _ (TyCon _) tn, tArgs) => case classifyTyConName !(toFullNames tn) of
-        Just STNat => pure (Just TBig)
-        Just STFin => case tArgs of
-          [nTm] => Just . maybe TBig finTyForBound <$> closedNatBound nTm
-          _     => pure (Just TBig)
-        _ => pure Nothing
-      _ => pure Nothing
-    case mArgTy of
-      Nothing => ok Nothing
-      Just argTy => do
-        isStdDict <- case unwindApp !(normaliseTypeTerm (substStaticEnv lenv dictTm)) of
-          (Ref _ _ dn, dArgs) => if !(isStdDecMod dn) then pure True
-            else case dArgs of (_ :: mTm :: _) => (case fst (unwindApp mTm) of Ref _ _ mn => isStdDecMod mn; _ => pure False); _ => pure False
-          _ => pure False
-        if isStdDict then emitNatDecEq cb fc argTy decSid aTm bTm lenv b0 else ok Nothing
+    Ref _ (TyCon _) tn <- pure (fst (unwindApp !(normaliseHead tyCl))) | _ => ok Nothing
+    let known = classifyTyConName !(toFullNames tn)
+        True = known == Just STNat || known == Just STFin | False => ok Nothing
+    (Ref _ _ dn, dArgs) <- pure (unwindApp !(normaliseTypeTerm (substStaticEnv lenv dictTm))) | _ => ok Nothing
+    isStdDict <- if !(isStdDecMod dn) then pure True
+      else case dArgs of (_ :: mTm :: _) => (case fst (unwindApp mTm) of Ref _ _ mn => isStdDecMod mn; _ => pure False); _ => pure False
+    argTy <- maybe TBig finTyForBound <$> extractFinBound tyCl
+    if isStdDict then emitNatDecEq cb fc argTy decSid aTm bTm lenv b0 else ok Nothing
   _ => ok Nothing
 tryLowerNatDecEq _ _ _ _ _ _ _ _ = ok Nothing
-
-||| Whether a natural is under `below`, and its value at the type. One that a
-||| false proof took from an integer can be negative: its low bits are tested too.
-narrowBelow : Loc -> UOpId -> (below : Integer) -> Ty -> FnBuilder ->
-              Either FrontErr (UOpId, FnBuilder -> Either FrontErr (UOpId, FnBuilder), FnBuilder)
-narrowBelow loc x below ty b0 = do
-  (fits, b1) <- uncurry (natCmpZero loc AluSLt x) (emitConst (CBig below) b0)
-  (raw, b2) <- emitCast loc CastNumNarrow (TInt W64 Unsigned) x b1
-  let value : FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-      value b = case ty of
-        TBig => Right (x, b); TUnit => Right (emitConst CUnit b); _ => emitFinWrap loc raw below ty b
-  if below >= pow2Width W64 then Right (fits, value, b2) else do
-    let (lim, b3) = emitConst (CBits W64 Unsigned below) b2
-        (no, b4) = emitConst (CBool False) b3
-    (low, b5) <- emitPrimAlu loc AluULt TBool [raw, lim] b4
-    (both, b6) <- emitWhere loc fits low no b5
-    Right (both, value, b6)
 
 branchMaybe : Loc -> IntMap SumInfo -> Nat -> UOpId ->
               (FnBuilder -> Either FrontErr (UOpId, FnBuilder)) ->

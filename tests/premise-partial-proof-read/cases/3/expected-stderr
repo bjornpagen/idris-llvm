@@ -1,1 +1,1 @@
-prog: fatal: Main.idr:30:20: array index out of bounds
+prog: fatal: Main.idr:21:12: array index out of bounds
