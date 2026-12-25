@@ -31,6 +31,7 @@ import public Typecomb.Lex.Swar
 public export
 data StopReason
   = NoRuleApply Int Int
+  | NotUtf8 Int Int
   | ComposeNotClosing (Int, Int) (Int, Int)
 
 -- Non-keyword, non-reserved 1-byte token tags (1..24; keywords 32..72,
@@ -1051,9 +1052,17 @@ lexSourceBufIO stopOnColon src = do
     | Nothing => pure (Left (NoRuleApply 0 0))
   lexFrom (cast len) (MkLexCtx src len stopOnColon) tw0 [] 0 0 0
 
-||| Lex a `String` into a `TokenTape` via `sourceFromString`.
+||| The first byte of a file that starts no UTF-8 character. Every later reading
+||| of the file as text would put U+FFFD in its place.
 export
-lexStringIO : (stopOnColon : Bool) -> String -> IO (Either StopReason TokenTape)
-lexStringIO stopOnColon str = do
-  src <- sourceFromString str
-  lexSourceBufIO stopOnColon src
+checkUtf8IO : SourceBuf -> IO (Either StopReason ())
+checkUtf8IO src = go (bytesFrom src 0) (MkScanPos 0 0 0)
+  where
+    go : (left : Nat) -> ScanPos -> IO (Either StopReason ())
+    go Z _ = pure (Right ())
+    go (S left) (MkScanPos p l c) = do
+      b <- byteAtIO src p
+      next <- stepScalarIO src p l c 0
+      if p >= sourceLen src then pure (Right ())
+        else if b >= 0x80 && next.pos == p + 1 then pure (Left (NotUtf8 l c))
+        else go left next

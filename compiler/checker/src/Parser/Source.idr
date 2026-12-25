@@ -650,15 +650,13 @@ parseBlockWithOptHeaderAfter mincol env acc le st hd item = parseBlockWithOptHea
 ------------------------------------------------------------------------------
 
 export
-fromLitError : OriginDesc -> LiterateError -> Error
-fromLitError origin (MkLitErr l c _) = LitFail (MkFC origin (l, c) (l, c + 1))
-
-export
 fromLexError : OriginDesc -> StopReason -> Error
 fromLexError origin (ComposeNotClosing begin end)
     = LexFail (MkFC origin begin end) "Bracket is not properly closed."
 fromLexError origin (NoRuleApply l c)
     = LexFail (MkFC origin (l, c) (l, c + 1)) "Can't recognise token."
+fromLexError origin (NotUtf8 l c)
+    = LexFail (MkFC origin (l, c) (l, c + 1)) "The file is not valid UTF-8 here."
 
 export
 fromParsingErrors : OriginDesc -> List1 ParsingError -> Error
@@ -1115,18 +1113,10 @@ runParserBytes : {auto c : Ref Ctxt Defs} -> {0 e : Bool} ->
                  SourceBuf ->
                  ({0 rem : Nat} -> PRead -> (0 acc : Accessible LT rem) -> PState rem -> IO (PRes e rem Module)) ->
                  Core (Either Error (List Warning, List PragmaUse, SourceSpelling, Module))
-runParserBytes origin Nothing stopOnColon src rule = do
-  Right raw <-
-    coreResult (\w => case toPrim (lexSourceBufIO stopOnColon src) w of MkIORes r w' => MkIORes (Right r) w')
+runParserBytes origin lit stopOnColon src rule = do
+  Right () <- (if stopOnColon then pure (Right ()) else coreLift (checkUtf8IO src))
+    | Left err => pure (Left (fromLexError origin err))
+  let codeOf = \style => sliceUtf8IO src 0 (sourceLen src) >>= sourceFromString . extractCode style
+  Right raw <- coreLift (maybe (pure src) codeOf lit >>= lexSourceBufIO stopOnColon)
     | Left err => pure (Left (fromLexError origin err))
   runRawTapeWith origin raw rule
-runParserBytes origin (Just lit) stopOnColon src rule = do
-  str <-
-    coreResult (\w => case toPrim (sliceUtf8IO src 0 (sourceLen src)) w of MkIORes r w' => MkIORes (Right r) w')
-  case unlit (Just lit) str of
-    Left err => pure (Left (fromLitError origin err))
-    Right code => do
-      Right raw <-
-        coreResult (\w => case toPrim (lexStringIO stopOnColon code) w of MkIORes r w' => MkIORes (Right r) w')
-        | Left err => pure (Left (fromLexError origin err))
-      runRawTapeWith origin raw rule

@@ -65,8 +65,3 @@ isLitFile fname = choiceMap isStyle supportedStyles
      if any hasSuffix (file_extensions style)
       then Just style
       else Nothing
-
-export
-unlit : Maybe LiterateStyle -> String -> Either LiterateError String
-unlit Nothing  str = Right str
-unlit (Just s) str = unlit s str

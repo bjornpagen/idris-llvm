@@ -601,6 +601,8 @@ parsePkgFileIO : String -> IO (Either Error (String, List DescField))
 parsePkgFileIO fname = do
   Right src <- sourceFromFile fname
     | Left err => pure (Left (FileErr fname err))
+  Right () <- checkUtf8IO src
+    | Left err => pure (Left (fromLexError (PhysicalPkgSrc fname) err))
   case !(lexPkgBufIO src) of
     Left err => pure (Left (fromLexError (PhysicalPkgSrc fname) err))
     Right tape =>

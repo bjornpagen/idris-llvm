@@ -23,29 +23,6 @@ import Parser.Support.Escaping
 
 %default total
 
-public export
-data LitToken
-  = CodeBlock String String String
-  | Any String
-  | CodeLine String String
-
-export
-Show LitToken where
-  showPrec d (CodeBlock l r x) = showCon d "CodeBlock" $ showArg l ++ showArg r ++ showArg x
-  showPrec d (Any x)           = showCon d "Any" $ showArg x
-  showPrec d (CodeLine m x)    = showCon d "CodeLine" $ showArg m ++ showArg x
-
-public export
-record LiterateError where
-  constructor MkLitErr
-  line   : Int
-  column : Int
-  input  : String
-
-export
-Show LiterateError where
-  show (MkLitErr line col input) = "\{input}:\{show line}:\{show col}"
-
 ||| Description of literate styles.
 public export
 record LiterateStyle where
@@ -136,9 +113,10 @@ skipSpaces src p (S r) = case matchSpaceBytes src p of
 
 ||| Given a 'literate specification' extract the code from the
 ||| literate source file (`litStr`) that follows the presented style.
+export
 extractCode : (specification : LiterateStyle)
            -> (litStr        : String)
-           -> Either LiterateError String
+           -> String
 extractCode (MkLitStyle delims markers _) str =
   let sb@(MkSourceBytes n src _) = utf8Bytes str
       cdelims = map (\(l, r) => (utf8Bytes l, utf8Bytes r)) delims
@@ -146,7 +124,7 @@ extractCode (MkLitStyle delims markers _) str =
       MkBang out =
         withCapacity (max 16 n) (the Bits8 0) (\v =>
           loop src cdelims cmarkers 0 (MkBB v) (wellFounded (minus n 0)))
-  in Right out
+  in out
   where
     tryDelims : {n : Nat} -> Vector n Bits8 -> List (SourceBytes, SourceBytes) -> (p : Nat) ->
                 Maybe (Nat, Maybe (Nat, Nat))
@@ -216,10 +194,3 @@ extractCode (MkLitStyle delims markers _) str =
                      let nxt = if S p < n && peekByte src (S p) == 10 then S (S p) else S p in
                      stepNext nxt bb
                    else stepNext (scanUntilNL src p (minus n p)) bb
-
-||| Synonym for `extractCode`.
-export
-unlit : (specification : LiterateStyle)
-     -> (litStr        : String)
-     -> Either LiterateError String
-unlit = extractCode
