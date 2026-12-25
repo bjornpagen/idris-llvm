@@ -25,6 +25,10 @@ report (TimedOut s) = ("TIMED_OUT", s)
 report (Unrun s) = ("UNRUN", s)
 
 export
+kinds : List String
+kinds = map (fst . report . ($ "")) [Passed, Failed, Unsupported, TimedOut, Unrun]
+
+export
 now : IO Integer
 now = do
   MkClock s ns <- clockTime Monotonic
@@ -35,6 +39,12 @@ duration : Integer -> String
 duration us =
   let cs = (us + 5000) `div` 10000 in
   show (cs `div` 100) ++ "." ++ padLeft 2 '0' (show (cs `mod` 100)) ++ "s"
+
+export
+absolute : String -> IO String
+absolute path = do
+  Just cwd <- currentDir | Nothing => die "cannot locate the working directory"
+  pure (if isPrefixOf "/" path then path else cwd ++ "/" ++ path)
 
 export
 directory : String -> IO Bool
@@ -111,9 +121,7 @@ export
 covering
 scratch : (String -> IO Int) -> IO Int
 scratch act = do
-  Just cwd <- currentDir | Nothing => die "cannot locate contract workspace"
-  base <- fromMaybe "/tmp" <$> getEnv "TMPDIR"
-  let root = if isPrefixOf "/" base then base else cwd ++ "/" ++ base
+  root <- absolute (fromMaybe "/tmp" !(getEnv "TMPDIR"))
   (path, 0) <- System.run (escapeCmd ["mktemp", "-d", root ++ "/contracts.XXXXXXXX"])
     | _ => die "cannot create contract workspace"
   let [dir] = lines path | _ => die "invalid contract workspace path"

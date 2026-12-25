@@ -116,10 +116,7 @@ variants tools budget dir tmp i (value :: rest) = do
     | Left err => pure err
   0 <- pure step.status
     | _ => pure (Failed (tag ++ "preparation failed: " ++ substr 0 200 !(text step.errors)))
-  Right source <- openFile main Read | Left e => pure (Failed (show e))
-  filled <- nonempty source
-  closeFile source
-  True <- pure filled | False => pure (Failed (tag ++ "preparation failed: empty source"))
+  False <- null . trim <$> text main | True => pure (Failed (tag ++ "preparation failed: empty source"))
   result <- execute tools budget dir (tmp ++ "/" ++ show i) main
   case result of
     Passed _ => variants tools budget dir tmp (S i) rest
@@ -127,12 +124,6 @@ variants tools budget dir tmp i (value :: rest) = do
     Unsupported msg => pure (Unsupported (tag ++ msg))
     Unrun msg => pure (Unrun (tag ++ msg))
     other => pure (Failed (tag ++ snd (report other)))
-  where
-    nonempty : File -> IO Bool
-    nonempty file = do
-      False <- fEOF file | True => pure False
-      Right s <- fGetLine file | Left _ => pure False
-      if null (trim s) then nonempty file else pure True
 
 limits : Tools -> Integer -> List String -> Maybe Budget
 limits tools start [step, totalTime] = do
@@ -146,8 +137,7 @@ limits _ _ _ = Nothing
 export
 fixture : Tools -> String -> String -> Integer -> IO Outcome
 fixture runner dir tmp start = do
-  let tools = if !(exists (dir ++ "/no-prelude")) && not (elem "--no-prelude" runner.flags)
-                 then { flags $= ("--no-prelude" ::) } runner else runner
+  let tools = if !(exists (dir ++ "/no-prelude")) then { flags $= ("--no-prelude" ::) } runner else runner
   let path = dir ++ "/limits"
   bounds <- if !(exists path)
                then (limits tools start . words) <$> text path

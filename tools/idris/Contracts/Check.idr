@@ -38,21 +38,22 @@ discover dir main = do
   if !(directory cases)
    then do
     Right names <- listDir cases | Left e => pure (Left (show e))
-    let fields = ["stdin", "expected-stdout", "expected-stderr", "expected-ending", "libm-lines"]
     problems <- for names $ \name => do
-      Right files <- listDir (cases ++ "/" ++ name) | Left _ => pure [name]
-      pure (map ((name ++ "/") ++) (filter (not . flip elem fields) files))
+      Right files@(_ :: _) <- listDir (cases ++ "/" ++ name) | _ => pure [name]
+      pure (map ((name ++ "/") ++) (filter (not . flip elem ("stdin" :: "libm-lines" :: stated)) files))
     [] <- pure (concat problems) | bad => pure (Left ("invalid case entries: " ++ show bad))
     False <- pure (null names) | True => pure (Left "empty cases directory")
     pure (Right (Run (map (\n => (n, cases ++ "/" ++ n)) (sort names))))
    else do
-    let fields = ["expected-stdout", "expected-stderr", "expected-ending"]
-    explicit <- firstExists (map ((dir ++ "/") ++) fields)
+    explicit <- firstExists (map ((dir ++ "/") ++) stated)
     let run = Run [("default", dir)]
     if isJust explicit then pure (Right run)
      else if !(exists (dir ++ "/run")) then pure (Right Manual)
      else if !(exists (dir ++ "/compile-only")) then pure (Right (Run []))
      else pure (Right run)
+  where
+    stated : List String
+    stated = ["expected-stdout", "expected-stderr", "expected-ending"]
 
 export
 refusal : String -> String -> Int -> String -> Outcome
@@ -109,11 +110,12 @@ matches indices got want =
       (x == y || (elem n indices && close (trim (raw x)) (trim (raw y)))) && eq (S n) xs ys
     eq _ _ _ = False
 
+-- A stream the case says nothing about has to be empty.
 covering
 compareFile : String -> String -> String -> List Nat -> IO (Maybe String)
 compareFile label actual expected indices = do
   got <- bytes actual
-  want <- bytes expected
+  want <- if !(exists expected) then bytes expected else pure []
   pure $ if matches indices got want then Nothing
     else Just (label ++ " mismatch (got " ++ show (raw (take 120 got))
                ++ ", want " ++ show (raw (take 120 want)) ++ ")")
@@ -125,17 +127,16 @@ checkCase dir result = do
   Right finish <- pure (ending !(optional (dir ++ "/expected-ending")))
     | Left err => pure (Just err)
   let code = case finish of Crash _ => 1; Status n => n
-      out = dir ++ "/expected-stdout"
       err = dir ++ "/expected-stderr"
   True <- pure (result.status == code)
     | False => pure (Just ("expected exit " ++ show code ++ ", got " ++ show result.status
                            ++ " (stderr=" ++ show (raw (take 160 !(bytes result.errors))) ++ ")"))
   Just indices <- pure (traverse (parsePositive {a=Nat}) (words !(optional (dir ++ "/libm-lines"))))
     | Nothing => pure (Just "invalid libm-lines")
-  mismatch <- if !(exists out) then compareFile "stdout" result.output out indices else pure Nothing
-  let Nothing = mismatch | Just msg => pure (Just msg)
-  if !(exists err) then compareFile "stderr" result.errors err [] else do
-    let Crash cause = finish | _ => pure Nothing
+  Nothing <- compareFile "stdout" result.output (dir ++ "/expected-stdout") indices | wrong => pure wrong
+  let stderr = compareFile "stderr" result.errors err []
+  if !(exists err) then stderr else do
+    let Crash cause = finish | _ => stderr
     let Just why = lookup cause [("division_by_zero", "division by zero"),
                                  ("head_of_empty_string", "head of an empty string")]
           | Nothing => pure (Just ("missing expected-stderr for " ++ cause))

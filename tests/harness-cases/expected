@@ -4,14 +4,21 @@
 [PASSED] holds-exit
 [PASSED] holds-output
 [FAILED] holds-output/near -- case input: stdout mismatch (got "20\n", want "21\n")
+[FAILED] hollow -- invalid case entries: ["input"]
+[TIMED_OUT] hung -- a: preparation timed out
+[FAILED] killed -- case default: expected exit 0, got 139 (stderr="")
+[FAILED] lost -- lost/Main.idr: File Not Found
 [UNRUN] manual -- compiled only: runtime checks require the separate run script
 [FAILED] misspelt -- invalid case entries: ["input/expected-stdot"]
 [FAILED] no-crash -- case input: expected exit 1, got 0 (stderr="")
 [FAILED] no-ending -- case input: unrecognized expected-ending "ended somehow\n"
 [FAILED] none -- empty cases directory
 [FAILED] unread -- invalid case entries: ["a-file"]
+[FAILED] unsaid-crash -- case input: stderr mismatch (got "prog: fatal: Main.idr:15:12: division by zero\n", want "")
+[FAILED] unsaid-output -- case input: stdout mismatch (got "20\n", want "")
 [FAILED] wrong-cause -- case input: expected crash head_of_empty_string, got "prog: fatal: Main.idr:15:12: division by zero"
 [FAILED] wrong-exit -- case input: expected exit 0, got 7 (stderr="")
 [FAILED] wrong-output -- case input: stdout mismatch (got "25\n", want "20\n")
 [FAILED] wrong-site -- case input: stderr mismatch (got "prog: fatal: Main.idr:15:12: division by zero\n", want "prog: fatal: Main.idr:16:3: division by zero\n")
-suite summary: passed=4 failed=10 unsupported=0 timed_out=0 unrun=1
+[FAILED] wrong-stream -- case input: stdout mismatch (got "", want "prog: fatal: Main.idr:15:12: division by zero\n")
+suite summary: passed=4 failed=16 unsupported=0 timed_out=1 unrun=1

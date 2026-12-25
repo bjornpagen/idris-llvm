@@ -17,7 +17,7 @@ import System.Escape
 
 record Options where
   constructor Opt
-  unit, suite, compiler, packageRoot : Maybe String
+  worker, suite, compiler, packageRoot : Maybe String
   glob : Maybe String
   timeout : Maybe Integer
   jobs : Maybe Nat
@@ -28,13 +28,12 @@ defaults : Options
 defaults = Opt Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] False
 
 usage : String
-usage = "contracts [--uop-tests BIN] [--suite DIR --compiler BIN] " ++
-        "[--prefix DIR] [--no-prelude] [--checked] [--filter GLOB] [--timeout SECONDS] [-j N] [-v]"
+usage = "contracts --suite DIR --compiler BIN [--prefix DIR] [--checked] [--filter GLOB] [--timeout SECONDS] [-j N] [-v]"
 
 data Entry = Direct | Test
 
 option : Entry -> Options -> String -> String -> Either String Options
-option Direct o "--uop-tests" value = Right ({ unit := Just value } o)
+option Direct o "--worker" name = Right ({ worker := Just name } o)
 option Direct o "--suite" value = Right ({ suite := Just value } o)
 option Direct o "--compiler" value = Right ({ compiler := Just value } o)
 option Direct o "--prefix" value = Right ({ packageRoot := Just value } o)
@@ -55,7 +54,6 @@ option Direct _ flag _ = Left ("unknown option " ++ flag)
 options : Entry -> Options -> List String -> Either String Options
 options mode o [] = Right o
 options mode o ("--checked" :: xs) = options mode ({ flags $= ("--checked" ::) } o) xs
-options mode o ("--no-prelude" :: xs) = options mode ({ flags $= ("--no-prelude" ::) } o) xs
 options mode o ("-v" :: xs) = options mode ({ verbose := True } o) xs
 options mode o ("--verbose" :: xs) = options mode ({ verbose := True } o) xs
 options mode o (flag :: xs) =
@@ -76,34 +74,23 @@ export
 unfiltered : List String -> Either String Bool
 unfiltered args = isNothing . glob <$> options Test defaults args
 
-record Counts where
-  constructor Totals
-  passed, failed, unsupported, timedOut, unrun : Nat
-
-tally : Counts -> String -> Counts
-tally c "[PASSED]" = { passed $= S } c
-tally c "[UNSUPPORTED]" = { unsupported $= S } c
-tally c "[TIMED_OUT]" = { timedOut $= S } c
-tally c "[UNRUN]" = { unrun $= S } c
-tally c _ = { failed $= S } c
-
 -- Print each result once in discovery order. A missing worker cannot be
 -- mistaken for a completed run, even if another wrote two results.
 record Progress where
   constructor Pending
   remaining : List String
   ready : SortedMap String String
-  counts : Counts
+  tags : List String
 
-advance : Bool -> List String -> SortedMap String String -> Counts -> IO Progress
-advance verbose [] results c = pure (Pending [] results c)
-advance verbose names@(name :: xs) results c = do
-  let Just line = lookup name results | Nothing => pure (Pending names results c)
+advance : Bool -> Progress -> IO Progress
+advance verbose p@(Pending [] _ _) = pure p
+advance verbose p@(Pending (name :: xs) results tags) = do
+  let Just line = lookup name results | Nothing => pure p
   let tag :: _ = words line | [] => die ("empty worker result for " ++ name)
   when (verbose || tag /= "[PASSED]") $ do
     putStr line
     fflush stdout
-  advance verbose xs (delete name results) (tally c tag)
+  advance verbose (Pending xs (delete name results) (tag :: tags))
 
 receive : Bool -> IORef Progress -> String -> IO ()
 receive verbose progress line = do
@@ -111,33 +98,20 @@ receive verbose progress line = do
   unless (null name) $ do
     p <- readIORef progress
     when (isJust (lookup name p.ready)) (die ("duplicate worker result for " ++ name))
-    let ready = insert name (pack (drop 1 (unpack recordLine))) p.ready
-    writeIORef progress !(advance verbose p.remaining ready p.counts)
-
-absolute : String -> String -> String
-absolute root path = if isPrefixOf "/" path then path else root ++ "/" ++ path
+    writeIORef progress !(advance verbose ({ ready $= insert name (pack (drop 1 (unpack recordLine))) } p))
 
 error : String -> IO Int
 error msg = do
   ignore (fPutStrLn stderr ("error: " ++ msg))
   pure 2
 
-worker : String -> String -> Options -> IO Int
-worker timer name o = do
-  let Just dir = o.suite | Nothing => error "worker needs a suite"
-  let Just compiler = o.compiler | Nothing => error "--suite requires --compiler"
-  Just cwd <- currentDir | Nothing => error "cannot resolve suite path"
-  let path = absolute cwd
-  pfx <- case o.packageRoot of
-    Just root => pure (Just (path root))
-    Nothing => do
-      Just host <- getEnv "IDRIS_LLVM_HOSTED" | Nothing => pure Nothing
-      pure (if null host then Nothing else Just (host ++ "/prefix"))
+fixtureWorker : Integer -> Options -> String -> String -> String -> String -> IO Int
+fixtureWorker start o timer compiler dir name = do
+  pfx <- traverse absolute o.packageRoot
   let flags = maybe [] (\p => ["--prefix", p]) pfx ++ o.flags
-      tools = Programs (path compiler) pfx flags timer o.timeout
-  start <- now
+      tools = Programs !(absolute compiler) pfx flags timer o.timeout
   scratch $ \tmp => do
-    outcome <- fixture tools (path dir ++ "/" ++ name) tmp start
+    outcome <- fixture tools (dir ++ "/" ++ name) tmp start
     elapsed <- now
     let (tag, msg) = report outcome
         detail = if null msg then "" else " -- " ++ joinBy " " (lines msg)
@@ -146,12 +120,10 @@ worker timer name o = do
 
 -- The processes run this same Idris driver. No fixture name becomes an
 -- option or shell expression, and the timer covers every compiler and case.
-suite : Integer -> Options -> String -> String -> List String -> IO Int
-suite start o timer dir args = do
-  True <- directory dir | False => error ("suite directory not found: " ++ dir)
-  Just cwd <- currentDir | Nothing => error "cannot determine working directory"
-  let path = absolute cwd dir
-      pattern = fromMaybe "*" o.glob
+suite : Integer -> Options -> String -> List String -> IO Int
+suite start o path args = do
+  True <- directory path | False => error ("suite directory not found: " ++ path)
+  let pattern = fromMaybe "*" o.glob
   (found, 0) <- System.run (escapeCmd ["find", path, "-mindepth", "1", "-maxdepth", "1",
                                        "-type", "d", "-name", pattern, "-print"])
     | _ => error ("cannot enumerate " ++ path)
@@ -161,68 +133,43 @@ suite start o timer dir args = do
       when !(exists (entry ++ "/" ++ file)) (putStrLn ("[SEPARATE] " ++ name ++ "/" ++ file ++ " (outside contracts)"))
     for [name, name ++ "/near", name ++ "/exclusive"] $ \n => do
       file <- firstExists (map ((path ++ "/" ++ n ++ "/") ++) ["Main.idr", "Main.idr.in", "variants"])
-      pure (map (const n) file)
+      -- Cases whose program is gone are still a fixture, and it fails.
+      let cases = path ++ "/" ++ n ++ "/cases"
+      left <- if isNothing file && !(directory cases) then fst <$> System.run (escapeCmd ["find", cases, "-type", "f"])
+                                                      else pure ""
+      pure (if isNothing file && null left then Nothing else Just n)
   let entries = catMaybes (concat groups)
-  False <- pure (null entries) | True => error ("no contract fixtures in " ++ dir ++ " matching " ++ show pattern)
+  False <- pure (null entries) | True => error ("no contract fixtures in " ++ path ++ " matching " ++ show pattern)
   ncpu <- getEnv "IDRIS_LLVM_NCPU"
   let jobs = max 1 (fromMaybe 1 (o.jobs <|> (ncpu >>= parsePositive)))
   self :: _ <- getArgs | [] => error "missing tool path"
   tool <- fromMaybe self <$> getEnv "IDRIS_LLVM_TOOL"
   False <- pure (isSuffixOf ".so" tool)
     | True => error "set IDRIS_LLVM_TOOL to the absolute path of the driver launcher"
-  progress <- newIORef (Pending entries empty (Totals 0 0 0 0 0))
+  progress <- newIORef (Pending entries empty [])
   -- Own the worker workspace here too, so a worker that exits before
   -- reporting its result cannot strand its build directory.
   status <- scratch $ \tmp => do
-    let workers = ["env", "TMPDIR=" ++ tmp, "xargs", "-0", "-n", "1", "-P", show jobs, tool, "contracts",
-                   "--worker", timer] ++ args
+    let workers = ["env", "TMPDIR=" ++ tmp, "xargs", "-0", "-n", "1", "-P", show jobs, tool, "contracts"] ++
+                  args ++ ["--worker"]
     System.runProcessingOutput (receive o.verbose progress)
         ("printf '%s\\0' " ++ escapeCmd entries ++ " | " ++ escapeCmd workers)
-  Pending missing ready c <- readIORef progress
+  Pending missing ready tags <- readIORef progress
   elapsed <- now
-  putStrLn ("suite summary: passed=" ++ show c.passed ++ " failed=" ++ show c.failed ++
-            " unsupported=" ++ show c.unsupported ++ " timed_out=" ++ show c.timedOut ++
-            " unrun=" ++ show c.unrun ++ " (" ++ duration (elapsed - start) ++ ")")
+  putStrLn ("suite summary: " ++ unwords (map (\k => toLower k ++ "=" ++ show (count (== "[" ++ k ++ "]") tags)) kinds) ++
+            " (" ++ duration (elapsed - start) ++ ")")
   if status /= 0 || not (null missing) || not (null (Data.SortedMap.toList ready))
     then error ("incomplete contract worker results, exit " ++ show status ++ ", waiting for " ++ show (take 3 missing))
-    else pure (if c.failed + c.unsupported + c.timedOut + c.unrun == 0 then 0 else 1)
-
-unitCheck : String -> Maybe Integer -> String -> IO Int
-unitCheck timer timeout bin = do
-  True <- exists bin | False => error ("uop test binary not found: " ++ bin)
-  scratch $ \tmp => do
-    let budget = Limit timer (fromMaybe 30000000 timeout) Nothing
-    start <- now
-    Right res <- command budget "uop" tmp [bin]
-      | Left (TimedOut _) => do ignore (fPutStrLn stderr ("[TIMEOUT] " ++ bin ++ " after " ++ duration budget.step))
-                                pure 1
-      | Left failure => do ignore (fPutStrLn stderr ("[FAIL] " ++ bin ++ " " ++ snd (report failure)))
-                           pure 1
-    elapsed <- now
-    putStr !(text res.output)
-    ignore (fPutStr stderr !(text res.errors))
-    let took = " (" ++ duration (elapsed - start) ++ ")"
-    if res.status == 0 then do putStrLn ("[PASS] " ++ bin ++ took)
-                               pure 0
-      else do ignore (fPutStrLn stderr ("[FAIL] " ++ bin ++ " exited with " ++ show res.status ++ took))
-              pure 1
+    else pure (if all (== "[PASSED]") tags then 0 else 1)
 
 export
 runContracts : List String -> IO Int
-runContracts ("--worker" :: timer :: rest) = do
-  let name :: rev = reverse rest | [] => error "missing fixture"
-  let Right o = options Direct defaults (reverse rev) | Left msg => error msg
-  worker timer name o
 runContracts ["--help"] = putStrLn usage $> 0
 runContracts args = do
   let Right o = options Direct defaults args | Left msg => error msg
-  False <- pure (isNothing o.unit && isNothing o.suite)
-    | True => error "provide --uop-tests and/or --suite"
-  False <- pure (isJust o.suite && isNothing o.compiler)
-    | True => error "--suite requires --compiler"
+  let (Just dir, Just compiler) = (o.suite, o.compiler) | _ => error "--suite and --compiler are both required"
   Just timer <- getEnv "IDRIS_LLVM_TIMEOUT"
     | Nothing => error "set IDRIS_LLVM_TIMEOUT to the timeout executable"
   start <- now
-  a <- maybe (pure 0) (unitCheck timer o.timeout) o.unit
-  b <- maybe (pure 0) (\d => suite start o timer d args) o.suite
-  pure (max a b)
+  path <- absolute dir
+  maybe (suite start o path args) (fixtureWorker start o timer compiler path) o.worker

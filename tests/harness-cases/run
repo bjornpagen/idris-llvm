@@ -31,6 +31,19 @@ case_of wrong-site 0 expected-ending 'crashed division_by_zero' \
 case_of no-crash 5 expected-stdout 20 expected-ending 'crashed division_by_zero' expected-stderr "$fatal"
 case_of no-ending 5 expected-stdout 20 expected-ending 'ended somehow'
 case_of misspelt 5 expected-stdot 20
+case_of unsaid-output 5
+case_of unsaid-crash 0 expected-ending 'exited 1'
+case_of wrong-stream 0 expected-ending 'crashed division_by_zero' expected-stdout "$fatal"
+case_of lost 5 expected-stdout 20
+rm "$work/lost/Main.idr"
+fixture hollow cases/input
+fixture killed
+echo 'kill -SEGV $$' > "$dir/verify"
+: > "$dir/expected-stdout"
+mkdir "$work/hung"
+echo a > "$work/hung/variants"
+echo 1 1 > "$work/hung/limits"
+echo 'exec sleep 9' > "$work/hung/prepare"
 fixture manual
 : > "$dir/run"
 fixture unread cases
@@ -41,7 +54,7 @@ case_of holds-output/near 5 expected-stdout 21
 host=${IDRIS_LLVM_HOSTED:-$root/build/hosted/current}
 rc=0
 "${IDRIS_LLVM_TOOL:-$root/dev}" contracts --suite "$work" --compiler "${1:-$host/exec/idris-llvm}" \
-  --prefix "${2:-$host/prefix}" --checked --filter='*' -v > "$work/results" || rc=$?
-cat "$work/results"
+  --prefix "${2:-$host/prefix}" --checked --filter='*' -v > "$work/timed" || rc=$?
+sed -E "s/ \([0-9.]+s\)//g; s|$work/||" "$work/timed" | tee "$work/results"
 [ "$rc" = 1 ]
-sed -E 's/ \([0-9.]+s\)//g' "$work/results" | diff -u "$here/expected" -
+diff -u "$here/expected" "$work/results"
