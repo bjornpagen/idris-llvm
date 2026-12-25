@@ -11,7 +11,7 @@ import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.String
-import Hash.XXH3
+import Test.Search.Random
 import System
 import System.Directory
 import System.File
@@ -81,7 +81,7 @@ compileAndRunBothIO src stdinTxt pkgs = do
   Right root <- findRepoRoot
     | Left err => pure (Left err)
   pid <- getPID
-  let tag = hashString (src ++ "\n---STDIN---\n" ++ stdinTxt)
+  let tag = labelHash (src ++ "\n---STDIN---\n" ++ stdinTxt)
       tmpDir = "/tmp/idris-llvm-fw-" ++ show pid ++ "-" ++ show tag
       mainPath = tmpDir ++ "/Main.idr"
       inPath   = tmpDir ++ "/stdin.txt"

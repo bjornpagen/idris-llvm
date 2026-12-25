@@ -6,7 +6,7 @@ version = 0.1.0
 brief = "Dependently-typed search, swarm, stateful, and interleaving property testing extending Test.Golden"
 authors = "idris-llvm"
 
-depends = base, contrib, test, idris-linear, idris-array, idris-hash
+depends = base, contrib, test, idris-linear, idris-array
 
 modules = Test.Search,
           Test.Search.Finite,

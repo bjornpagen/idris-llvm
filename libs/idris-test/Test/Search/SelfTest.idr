@@ -71,9 +71,12 @@ testTape = do
         (\(b, n) => if n <= 2 then Right [Single b] else Left "oob")
         show [] [MkKill "bad-box" "refuses (True,2)" (\(b, n) => if b && n == 2 then Left "caught" else Right ())])
       exhOk = isPassed (exhProp.run "exh-box" 1) && all isKilled (exhProp.verifyKills "exh-box")
+  replay <- check "empty, ASCII and Unicode labels replay the original seeds" $
+    the (List Bits64) (map (raw . floorSeed) ["", "tape-shortlex", "a🪶z"]) ==
+      [15073162240914660774, 9942656083156016966, 3146727623708882056]
   r3 <- check "enumerate visits all 6 branches of Bool x [0..2] in exact order" enumOk
   r4 <- check "mutateTape + Exhaust property (with Kill verification) work end-to-end" (mutOk && exhOk)
-  pure (r1 && r2 && r3 && r4)
+  pure (r1 && r2 && replay && r3 && r4)
 
 ------------------------------------------------------------------------------
 -- 2. Dependent Weighted Draw & Swarm 18-Gate Omission Tiers

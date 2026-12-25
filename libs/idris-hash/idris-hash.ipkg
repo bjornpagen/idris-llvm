@@ -3,7 +3,7 @@
 package idris-hash
 version = 0.1.0
 
-brief = "Native RFC 9861 KT128 hashing, XXH3 128-bit hashing, and a linear Robin Hood hash table over LArray"
+brief = "Native RFC 9861 KT128 hashing and a linear Robin Hood hash table over LArray"
 authors = "idris-llvm"
 
 depends = base, idris-linear, idris-array
@@ -11,5 +11,4 @@ depends = base, idris-linear, idris-array
 modules = Hash.KT128,
           Hash.KT128.Internal,
           Hash.KT128.Raw,
-          Hash.XXH3,
           Linear.Hash

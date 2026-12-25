@@ -8,7 +8,6 @@ import Data.Bits
 import Data.List
 import Data.Nat
 import Data.String
-import Hash.XXH3
 import Test.Search.Tape
 
 %default total
@@ -35,10 +34,10 @@ exact h = MkEquivalence
   h
   show
 
-||| Exact structural equality hashing via `hashString . show`.
+||| Exact structural equality hashing the displayed label.
 public export
 exactShow : (Eq a, Show a) => Equivalence a
-exactShow = exact (hashString . show)
+exactShow = exact (labelHash . show)
 
 public export
 exactNat : Equivalence Nat
@@ -58,7 +57,7 @@ exactBool = exact (\b => if b then 1 else 0)
 
 public export
 exactString : Equivalence String
-exactString = exact hashString
+exactString = exact labelHash
 
 ||| Compare through a projection capturing only what the contract promises.
 public export

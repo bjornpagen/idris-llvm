@@ -131,7 +131,7 @@ futures over a live Unix socket.
 - [idris-array](libs/idris-array/) — shape-indexed arrays, `Array.ML` views/sessions, linear arrays/vectors/bytes/parsers and rank-2 `Linear.ST`.
 - [idris-array-device](libs/idris-array-device/) — typed array views lowered to verified CPU, Metal and PTX kernels.
 - [idris-concurrency](libs/idris-concurrency/) — scoped tasks, linear permits, ordered `firstResult`, logical shards and capability-checked physical homes.
-- [idris-hash](libs/idris-hash/) — XXH3 and KT128 hashing and linear Robin Hood hash tables.
+- [idris-hash](libs/idris-hash/) — KT128 hashing and linear Robin Hood hash tables.
 - [idris-json](libs/idris-json/) — total JSON values, bounded lexer, parser and renderer (BSD-3-Clause, derived from Idris 2).
 - [idris-test](libs/idris-test/) — dependently-typed search, swarm, stateful and interleaving property testing.
 

@@ -10,7 +10,6 @@ import Data.Fin.Properties
 import Data.Nat
 import Data.So
 import Data.Vect
-import Hash.XXH3
 
 %default total
 
@@ -105,9 +104,22 @@ record Seed (0 k : StreamKind) where
   constructor MkSeed
   raw : Bits64
 
+||| Search labels are sequences of Unicode scalars. Keep the mixing order
+||| stable so a recorded label and case number replay the original sample.
+export
+labelHash : String -> Bits64
+labelHash s =
+  let seed = xor (cast (prim__strLength s) * 11400714785074694791) 2870177450012600261
+      h = foldl step seed (unpack s)
+      x = xor h (shiftR h 37) * 0x165667919E3779F9
+  in xor x (shiftR x 32)
+  where
+    step : Bits64 -> Char -> Bits64
+    step acc c = xor (acc + cast (ord c) + 2870177450012600261) (shiftR acc 31) * 11400714785074694791
+
 public export
 floorSeed : String -> Seed LabelStream
-floorSeed label = MkSeed (mix64 (hashString label))
+floorSeed label = MkSeed (mix64 (labelHash label))
 
 public export
 steeredSeed : Seed LabelStream -> Seed LabelStream

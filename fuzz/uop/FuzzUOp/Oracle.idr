@@ -10,7 +10,6 @@ import Data.List
 import Data.Maybe
 import Data.Nat
 import Data.String
-import Hash.XXH3
 import Test.Search
 import UOp.Arena
 import UOp.Bits
