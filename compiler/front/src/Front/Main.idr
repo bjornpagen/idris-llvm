@@ -68,8 +68,9 @@ send bytes = do
 
 -- Keep only the current wire record as a list. Grow one packed buffer
 -- before opening the file so allocation errors leave the destination alone.
-writeModule : {0 imports : RustRegistry} -> HwTarget -> String -> SourceGraph imports -> IO (Either String ())
-writeModule hw path source = do
+writeModule : {0 imports : RustRegistry} -> (hw : HwTarget) -> String -> (source : SourceGraph imports) ->
+              (0 reads : Replays hw source.origin source.input.mod) -> IO (Either String ())
+writeModule hw path source _ = do
   let request = encodeRequestHeader hw source.origin source.input.mod
   let header = case source.product of
         ProgramImage => request
@@ -350,7 +351,9 @@ finishCoreOk (Left ferr) = ignore (fPutStrLn stderr (formatFrontErr ferr)) >> ex
 
 save : {0 imports : RustRegistry} -> HwTarget -> SourceGraph imports -> String -> IO ()
 save hw source path = do
-  Right () <- writeModule hw path source | Left err => failExit err
+  Right (Because reads) <- pure (requestReads hw source.origin source.input.mod)
+    | Left err => failExit ("cannot write " ++ path ++ ": " ++ show err)
+  Right () <- writeModule hw path source reads | Left err => failExit err
   pure ()
 
 buildSource : SourceOptions -> SourceProduct -> Delivery -> CompileCli -> BuildInputs -> String -> IO ()

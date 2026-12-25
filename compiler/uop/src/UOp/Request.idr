@@ -5,11 +5,15 @@
 module UOp.Request
 
 import Data.List
+import Decidable.Equality
 import UOp.Arena
 import UOp.Contract
 import UOp.HashName
+import UOp.Module
 import UOp.TargetProofs
+import UOp.Types
 import UOp.Wire
+import UOp.WireProofs
 
 %default total
 
@@ -63,25 +67,77 @@ mapWire : Either WireError a -> Either RequestError a
 mapWire (Left e)  = Left (ErrRequestWire e)
 mapWire (Right x) = Right x
 
+-- The magic, the target and its GPU profile are checked before the payload.
+openRequest : HwTarget -> List Bits8 -> Either RequestError (List Bits8)
+openRequest hw bytes = do
+  payload <- mapWire (readWirePrefix (ErrBadMagic ContainerRequest) requestMagic bytes)
+  (got, rest) <- mapWire (decodeByte payload)
+  case decEq got (concreteTargetCode (hwTargetId hw)) of
+    No _  => Left (ErrTargetMismatch (hwTargetId hw) (concreteTargetFromCode got) got)
+    Yes _ => case executionProfile (hwTargetId hw) of
+      Nothing => Right rest
+      Just p  => do
+        (code, tail) <- mapWire (decodeByte rest)
+        case decEq code (gpuProfileCode p) of
+          Yes _ => Right tail
+          No _  => Left (ErrProfileMismatch p code)
+
+-- These reserved wire namespaces once selected replacement bodies.
+-- Replaying one as ordinary code would silently lose the request.
+export
+admit : String -> UIRModule -> Either RequestError (String, UIRModule)
+admit source m =
+  case find (\f => fastHasPrefix "idris_batch_" f.fnName || fastHasPrefix "idris_at_home_" f.fnName) m.fns of
+    Nothing => Right (source, m)
+    Just f  => Left (ErrUnboundPlacement f.fnName)
+
 export
 decodeRequest : HwTarget -> List Bits8 -> Either RequestError (String, UIRModule)
 decodeRequest hw bytes = do
-  payload <- mapWire (readWirePrefix ContainerRequest requestMagic bytes)
-  (gotByte, rest) <- mapWire (decodeByte payload)
-  let expected = hwTargetId hw
-  if gotByte == concreteTargetCode expected
-    then do
-      payload <- case executionProfile expected of
-        Nothing => Right rest
-        Just p => do
-          (code, tail) <- mapWire (decodeByte rest)
-          if code == gpuProfileCode p then Right tail else Left (ErrProfileMismatch p code)
-      (source, body) <- mapWire (decodeString payload)
-      m <- mapWire (decodeModule body)
-      -- These reserved wire namespaces once selected replacement bodies.
-      -- Replaying one as ordinary code would silently lose the request.
-      Nothing <- pure (find (\f => fastHasPrefix "idris_batch_" f.fnName ||
-                                   fastHasPrefix "idris_at_home_" f.fnName) m.fns)
-        | Just f => Left (ErrUnboundPlacement f.fnName)
-      Right (source, m)
-    else Left (ErrTargetMismatch expected (concreteTargetFromCode gotByte) gotByte)
+  payload <- openRequest hw bytes
+  (source, body) <- mapWire (decodeString payload)
+  m <- mapWire (decodeModule body)
+  admit source m
+
+0 opened : (hw : HwTarget) -> (payload : List Bits8) ->
+           openRequest hw (Request.requestMagic ++ targetKey hw ++ payload) = Right payload
+opened hw payload with (decEq (concreteTargetCode (hwTargetId hw)) (concreteTargetCode (hwTargetId hw)))
+  _ | No neq = void (neq Refl)
+  _ | Yes _ with (executionProfile (hwTargetId hw))
+    _ | Nothing = Refl
+    _ | Just p with (decEq (gpuProfileCode p) (gpuProfileCode p))
+      _ | No neq = void (neq Refl)
+      _ | Yes _  = Refl
+
+0 pushed : (as : List Bits8) -> {0 bs, tail, all : List Bits8} -> bs ++ tail = all -> (as ++ bs) ++ tail = as ++ all
+pushed as {bs} {tail} same = trans (sym (appendAssociative as bs tail)) (cong (as ++) same)
+
+0 replayed : openRequest hw bytes = Right payload -> decodeString payload = Right (source, body) ->
+             decodeModule body = Right m -> decodeRequest hw bytes = admit source m
+replayed frame name body = rewrite frame in rewrite name in rewrite body in Refl
+
+-- A writer emits the header, then one function at a time.
+0 streamed : (hw : HwTarget) -> (source : String) -> (m : UIRModule) ->
+             encodeRequestHeader hw source m ++ encodeListElems Wire.encodeFnBody m.fns =
+             Request.requestMagic ++ targetKey hw ++ encodeString source ++ encodeModule m
+streamed hw source m =
+  cong (\key => requestMagic ++ concreteTargetCode (hwTargetId hw) :: key) $
+  pushed (maybe [] (\p => [gpuProfileCode p]) (executionProfile (hwTargetId hw))) {bs = encodeString source ++ encodeModuleHeader m []} $
+  pushed (encodeString source) {bs = encodeModuleHeader m []} $
+  cong (uirModMagic ++) $
+  pushed (encodeString m.entryName) $ pushed (encodeList encodeSumDecl m.sums) $
+  pushed (encodeList encodeClosSig m.closures) $ pushed (encodeNat (length m.fns)) Refl
+
+||| A request written for this module is replayed as this module.
+public export
+Replays : HwTarget -> String -> UIRModule -> Type
+Replays hw source m =
+  decodeRequest hw (encodeRequestHeader hw source m ++ encodeListElems Wire.encodeFnBody m.fns) = admit source m
+
+export
+requestReads : (hw : HwTarget) -> (source : String) -> (m : UIRModule) -> Either WireError (Proven (Replays hw source m))
+requestReads hw source m = do
+  name <- wireStringRoundtrip source
+  Because body <- wireModuleRoundtrip m
+  Right (Because (trans (cong (decodeRequest hw) (streamed hw source m))
+    (replayed (opened hw (encodeString source ++ encodeModule m)) (back name (encodeModule m)) body)))

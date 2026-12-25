@@ -22,35 +22,7 @@ import UOp.Wire
 
 %default total
 
-||| Primitive numeric and string-packing round-trip laws (the leaf codecs over
-||| `Bits64`/`Integer`/`Char` arithmetic plus primitive `pack . unpack = id`;
-||| string list framing and all structural codecs are proved universally below).
-public export
-record WirePrimLaws where
-  constructor MkWirePrimLaws
-  0 natLaw     : (n : Nat) -> (rest : List Bits8) -> decodeNat (encodeNat n ++ rest) = Right (n, rest)
-  0 intLaw     : (i : Integer) -> (rest : List Bits8) -> decodeInteger (encodeInteger i ++ rest) = Right (i, rest)
-  0 b64Law     : (b : Bits64) -> (rest : List Bits8) -> decodeBits64LE (encodeBits64LE b ++ rest) = Right (b, rest)
-  0 charLaw    : (c : Char) -> (rest : List Bits8) -> decodeChar (encodeChar c ++ rest) = Right (c, rest)
-  0 packUnpack : (s : String) -> pack (unpack s) = s
-
-||| Primitive converse-canonicality laws for the leaf numeric codecs and
-||| `unpack . pack = id`; all structural framing, tags, types, instructions,
-||| and regions are proved canonical universally below.
-public export
-record WirePrimCanon where
-  constructor MkWirePrimCanon
-  0 natCanon   : (bs : List Bits8) -> (n : Nat) -> (rest : List Bits8) ->
-                 decodeNat bs = Right (n, rest) -> encodeNat n ++ rest = bs
-  0 intCanon   : (bs : List Bits8) -> (i : Integer) -> (rest : List Bits8) ->
-                 decodeInteger bs = Right (i, rest) -> encodeInteger i ++ rest = bs
-  0 b64Canon   : (bs : List Bits8) -> (b : Bits64) -> (rest : List Bits8) ->
-                 decodeBits64LE bs = Right (b, rest) -> encodeBits64LE b ++ rest = bs
-  0 charCanon  : (bs : List Bits8) -> (c : Char) -> (rest : List Bits8) ->
-                 decodeChar bs = Right (c, rest) -> encodeChar c ++ rest = bs
-  0 unpackPack : (cs : List Char) -> unpack (pack cs) = cs
-
--- Canonicality predicate for fixed-width constant payloads
+-- What decoding a literal guarantees of it
 
 public export
 CanonConst : ConstVal -> Type
@@ -62,152 +34,82 @@ CanonInstr : Instruction -> Type
 CanonInstr (InstConst c) = CanonConst c
 CanonInstr _             = ()
 
-public export
-data AllElems : (a -> Type) -> List a -> Type where
-  AllNil  : AllElems p []
-  AllCons : p x -> AllElems p xs -> AllElems p (x :: xs)
-
-public export
-CanonNodes : List UOpNode -> Type
-CanonNodes = AllElems (\nd => CanonInstr nd.instr)
-
-public export
-CanonFns : List FnGraph -> Type
-CanonFns = AllElems (\fg => CanonNodes fg.nodes)
-
 0 decEqRefl : {0 a : Type} -> (dec : (x, y : a) -> Dec (x = y)) -> (x : a) -> dec x x = Yes Refl
 decEqRefl dec x with (dec x x)
   _ | Yes Refl = Refl
   _ | No neq   = void (neq Refl)
 
-0 rejectNonCanonDec : (w : Width) -> (s : Signedness) -> (n : Integer) -> (rest : List Bits8) ->
-                      (0 bad : Not (n = maskBits w n)) -> (0 d : Dec (n = maskBits w n)) ->
-                      checkCanonBitsDec w s n rest d = Left (ErrNonCanonicalBits w n)
-rejectNonCanonDec _ _ _ _ bad (Yes eq) = void (bad eq)
-rejectNonCanonDec _ _ _ _ _   (No  _)  = Refl
+-- Round trips. Each walks the value once, compares its strings, characters,
+-- integers and 64-bit words with what their digits give back, and returns the
+-- proof that the whole value is read back, or the constant that is not.
 
--- Combinator round-trip proofs
-
-public export
-0 wireTagRoundtrip : (k : TagKind) -> (enc : a -> Bits8) -> (dec : Bits8 -> Maybe a) ->
-                     (0 law : (x : a) -> dec (enc x) = Just x) ->
-                     (x : a) -> (rest : List Bits8) ->
-                     decodeTag k dec (enc x :: rest) = Right (x, rest)
-wireTagRoundtrip _ enc dec law x rest = rewrite law x in Refl
+0 ahead : {0 enc : a -> List Bits8} -> Reads enc dec x -> (more, rest : List Bits8) ->
+          dec ((enc x ++ more) ++ rest) = Right (x, more ++ rest)
+ahead (Back law) more rest = trans (cong dec (sym (appendAssociative (enc x) more rest))) (law (more ++ rest))
 
 public export
-0 wirePairRoundtrip :
-  {0 e : Type} ->
-  (encA : a -> List Bits8) -> (decA : List Bits8 -> Either e (a, List Bits8)) ->
-  (encB : b -> List Bits8) -> (decB : List Bits8 -> Either e (b, List Bits8)) ->
-  (0 lawA : (x : a) -> (r : List Bits8) -> decA (encA x ++ r) = Right (x, r)) ->
-  (0 lawB : (y : b) -> (r : List Bits8) -> decB (encB y ++ r) = Right (y, r)) ->
-  (p : (a, b)) -> (rest : List Bits8) ->
-  decodePair decA decB (encodePair encA encB p ++ rest) = Right (p, rest)
-wirePairRoundtrip encA decA encB decB lawA lawB (x, y) rest =
-  rewrite sym (appendAssociative (encA x) (encB y) rest) in
-  rewrite lawA x (encB y ++ rest) in
-  rewrite lawB y rest in Refl
+wirePairRoundtrip : {0 encA : a -> List Bits8} -> {0 encB : b -> List Bits8} ->
+                    ((x : a) -> Either WireError (Reads encA decA x)) ->
+                    ((y : b) -> Either WireError (Reads encB decB y)) ->
+                    (p : (a, b)) -> Either WireError (Reads (encodePair encA encB) (decodePair decA decB) p)
+wirePairRoundtrip lawA lawB (x, y) = do
+  hx <- lawA x
+  hy <- lawB y
+  Right (Back (\rest => rewrite ahead hx (encB y) rest in rewrite back hy rest in Refl))
 
 public export
-0 wireMaybeRoundtrip :
-  (enc : a -> List Bits8) -> (dec : List Bits8 -> Either WireError (a, List Bits8)) ->
-  (0 law : (x : a) -> (r : List Bits8) -> dec (enc x ++ r) = Right (x, r)) ->
-  (m : Maybe a) -> (rest : List Bits8) ->
-  decodeMaybe dec (encodeMaybe enc m ++ rest) = Right (m, rest)
-wireMaybeRoundtrip _ _ _ Nothing _ = Refl
-wireMaybeRoundtrip _ _ law (Just x) rest = rewrite law x rest in Refl
+wireMaybeRoundtrip : {0 enc : a -> List Bits8} -> ((x : a) -> Either WireError (Reads enc dec x)) ->
+                     (m : Maybe a) -> Either WireError (Reads (encodeMaybe enc) (decodeMaybe dec) m)
+wireMaybeRoundtrip _   Nothing  = Right (Back (\_ => Refl))
+wireMaybeRoundtrip law (Just x) = do
+  hx <- law x
+  Right (Back (\rest => rewrite back hx rest in Refl))
+
+wireListElemsRoundtrip : {0 enc : a -> List Bits8} -> ((x : a) -> Either WireError (Reads enc dec x)) ->
+                         (xs : List a) ->
+                         Either WireError (Proven ((rest : List Bits8) ->
+                           decodeListElems dec (length xs) (encodeListElems enc xs ++ rest) = Right (xs, rest)))
+wireListElemsRoundtrip _   []        = Right (Because (\_ => Refl))
+wireListElemsRoundtrip law (x :: xs) = do
+  hx <- law x
+  Because hxs <- wireListElemsRoundtrip law xs
+  Right (Because (\rest => rewrite ahead hx (encodeListElems enc xs) rest in rewrite hxs rest in Refl))
 
 public export
-0 wireListElemsRoundtrip :
-  {0 e : Type} ->
-  (enc : a -> List Bits8) -> (dec : List Bits8 -> Either e (a, List Bits8)) ->
-  (0 law : (x : a) -> (r : List Bits8) -> dec (enc x ++ r) = Right (x, r)) ->
-  (xs : List a) -> (rest : List Bits8) ->
-  decodeListElems dec (length xs) (encodeListElems enc xs ++ rest) = Right (xs, rest)
-wireListElemsRoundtrip _ _ _ [] _ = Refl
-wireListElemsRoundtrip enc dec law (x :: xs) rest =
-  rewrite sym (appendAssociative (enc x) (encodeListElems enc xs) rest) in
-  rewrite law x (encodeListElems enc xs ++ rest) in
-  rewrite wireListElemsRoundtrip enc dec law xs rest in Refl
+wireListRoundtrip : {0 enc : a -> List Bits8} -> ((x : a) -> Either WireError (Reads enc dec x)) ->
+                    (xs : List a) -> Either WireError (Reads (encodeList enc) (decodeList dec) xs)
+wireListRoundtrip law xs = do
+  Because hxs <- wireListElemsRoundtrip law xs
+  Right (Back (\rest => rewrite ahead (nat (length xs)) (encodeListElems enc xs) rest in hxs rest))
 
+||| A string is written as its characters, so packing them must give it back.
 public export
-0 wireListElemsPredRoundtrip :
-  {0 e : Type} -> {0 p : a -> Type} ->
-  (enc : a -> List Bits8) -> (dec : List Bits8 -> Either e (a, List Bits8)) ->
-  (0 law : (x : a) -> (0 _ : p x) -> (r : List Bits8) -> dec (enc x ++ r) = Right (x, r)) ->
-  (xs : List a) -> (0 ok : AllElems p xs) -> (rest : List Bits8) ->
-  decodeListElems dec (length xs) (encodeListElems enc xs ++ rest) = Right (xs, rest)
-wireListElemsPredRoundtrip _ _ _ [] AllNil _ = Refl
-wireListElemsPredRoundtrip enc dec law (x :: xs) (AllCons px pxs) rest =
-  rewrite sym (appendAssociative (enc x) (encodeListElems enc xs) rest) in
-  rewrite law x px (encodeListElems enc xs ++ rest) in
-  rewrite wireListElemsPredRoundtrip enc dec law xs pxs rest in Refl
-
-public export
-0 wireListPredRoundtrip :
-  {0 p : a -> Type} ->
-  (0 laws : WirePrimLaws) ->
-  (enc : a -> List Bits8) -> (dec : List Bits8 -> Either WireError (a, List Bits8)) ->
-  (0 law : (x : a) -> (0 _ : p x) -> (r : List Bits8) -> dec (enc x ++ r) = Right (x, r)) ->
-  (xs : List a) -> (0 ok : AllElems p xs) -> (rest : List Bits8) ->
-  decodeList dec (encodeList enc xs ++ rest) = Right (xs, rest)
-wireListPredRoundtrip laws enc dec law xs ok rest =
-  rewrite sym (appendAssociative (encodeNat (length xs)) (encodeListElems enc xs) rest) in
-  rewrite laws.natLaw (length xs) (encodeListElems enc xs ++ rest) in
-  wireListElemsPredRoundtrip enc dec law xs ok rest
-
-public export
-0 wireListRoundtrip :
-  (0 laws : WirePrimLaws) ->
-  (enc : a -> List Bits8) -> (dec : List Bits8 -> Either WireError (a, List Bits8)) ->
-  (0 law : (x : a) -> (r : List Bits8) -> dec (enc x ++ r) = Right (x, r)) ->
-  (xs : List a) -> (rest : List Bits8) ->
-  decodeList dec (encodeList enc xs ++ rest) = Right (xs, rest)
-wireListRoundtrip laws enc dec law xs rest =
-  rewrite sym (appendAssociative (encodeNat (length xs)) (encodeListElems enc xs) rest) in
-  rewrite laws.natLaw (length xs) (encodeListElems enc xs ++ rest) in
-  wireListElemsRoundtrip enc dec law xs rest
-
-||| Derived string round-trip: follows directly from `natLaw`, `charLaw`, and `packUnpack`.
-public export
-0 wireStringRoundtrip : (0 laws : WirePrimLaws) -> (s : String) -> (rest : List Bits8) ->
-                        decodeString (encodeString s ++ rest) = Right (s, rest)
-wireStringRoundtrip laws s rest =
-  rewrite wireListRoundtrip laws encodeChar decodeChar laws.charLaw (unpack s) rest in
-  rewrite laws.packUnpack s in Refl
+wireStringRoundtrip : (s : String) -> Either WireError (Reads Wire.encodeString Wire.decodeString s)
+wireStringRoundtrip s = do
+  chars <- wireListRoundtrip charReads (unpack s)
+  Because same <- agree (ErrUnwritable (CStr s)) (pack (unpack s)) s
+  Right (Back (\rest =>
+    readAsLaw encodeString s rest $
+    trans (cong (`bindE` \r => Right (pack (fst r), ErrNonCanonicalStr)) (back chars rest))
+          (cong (\t => Right (t, ErrNonCanonicalStr)) same)))
 
 -- Universal fuel-free `Ty` round-trip proof over `SizeAccessible`
 
-0 decodeNatBoundAuxRight :
-  (bs : List Bits8) -> (res : Either WireError (Nat, List Bits8)) ->
-  (0 eq : decodeNat bs = res) -> (n : _) -> (r : List Bits8) ->
-  res = Right (n, r) ->
-  (q : LTE (length r) (length bs) ** decodeNatBoundAux bs res eq = Right (n, Element r q))
-decodeNatBoundAuxRight bs (Right (n, r)) eq n r Refl = (decodeNatLe bs n r eq ** Refl)
-decodeNatBoundAuxRight _  (Left _)       _  _ _ prf  = absurd prf
+0 boundedLaw : (res : Either WireError (a, List Bits8)) -> (0 canon : Yields (Wrote enc bs) res) ->
+               res = Right (x, rest) ->
+               (q : LTE (length rest) (length bs) ** bounded enc bs res canon = Right (x, Element rest q))
+boundedLaw (Right _) _ Refl = (_ ** Refl)
+boundedLaw (Left _)  _ prf  = absurd prf
 
-0 wireNatBoundLaw :
-  (0 laws : WirePrimLaws) -> (n : _) -> (rest : List Bits8) ->
+0 wireNatBoundLaw : (n : _) -> (rest : List Bits8) ->
   (q : LTE (length rest) (length (encodeNat n ++ rest)) **
     decodeNatBound (encodeNat n ++ rest) = Right (n, Element rest q))
-wireNatBoundLaw laws n rest =
-  decodeNatBoundAuxRight (encodeNat n ++ rest) (decodeNat (encodeNat n ++ rest)) Refl n rest (laws.natLaw n rest)
+wireNatBoundLaw n rest = boundedLaw _ _ (decodeNatLaw n rest)
 
-0 decodeB64BoundAuxRight :
-  (bs : List Bits8) -> (res : Either WireError (Bits64, List Bits8)) ->
-  (0 eq : decodeBits64LE bs = res) -> (v : Bits64) -> (r : List Bits8) ->
-  res = Right (v, r) ->
-  (q : LTE (length r) (length bs) ** decodeBits64LEBoundAux bs res eq = Right (v, Element r q))
-decodeB64BoundAuxRight bs (Right (v, r)) eq v r Refl = (decodeBits64LELe bs v r eq ** Refl)
-decodeB64BoundAuxRight _  (Left _)       _  _ _ prf  = absurd prf
-
-0 wireB64BoundLaw :
-  (0 laws : WirePrimLaws) -> (v : Bits64) -> (rest : List Bits8) ->
-  (q : LTE (length rest) (length (encodeBits64LE v ++ rest)) **
-    decodeBits64LEBound (encodeBits64LE v ++ rest) = Right (v, Element rest q))
-wireB64BoundLaw laws v rest =
-  decodeB64BoundAuxRight (encodeBits64LE v ++ rest) (decodeBits64LE (encodeBits64LE v ++ rest)) Refl v rest (laws.b64Law v rest)
+0 wireWordBoundLaw : (b : Bits64) -> (rest : List Bits8) -> decodeBits64LE (encodeBits64LE b ++ rest) = Right (b, rest) ->
+  (q : LTE (length rest) (length (encodeBits64LE b ++ rest)) **
+    decodeBits64LEBound (encodeBits64LE b ++ rest) = Right (b, Element rest q))
+wireWordBoundLaw _ _ = boundedLaw _ _
 
 0 encodeTyOntoApp : (t : Ty) -> (acc : List Bits8) -> encodeTy t ++ acc = encodeTyOnto t acc
 0 encodeTyElemsOntoApp : (ts : List Ty) -> (acc : List Bits8) -> encodeTyElems ts ++ acc = encodeTyElemsOnto ts acc
@@ -272,174 +174,218 @@ wireOwnershipDecodeRoundtrip Borrow = Refl
 wireOwnershipDecodeRoundtrip Owned  = Refl
 wireOwnershipDecodeRoundtrip Unique = Refl
 
-mutual
-  0 wireTyAccRoundtrip :
-    (0 laws : WirePrimLaws) -> (t : Ty) -> (rest : List Bits8) ->
-    (acc : SizeAccessible (encodeTyOnto t rest)) ->
-    (p : LT (length rest) (length (encodeTyOnto t rest)) **
-      decodeTyAcc (encodeTyOnto t rest) acc = Right (t, Element rest p))
-  wireTyAccRoundtrip _ TUnit rest (Access _) = (LTESucc reflexive ** Refl)
-  wireTyAccRoundtrip _ TBool rest (Access _) = (LTESucc reflexive ** Refl)
-  wireTyAccRoundtrip _ (TInt w s) rest (Access _) =
-    (LTESucc (lteSuccRight (lteSuccRight reflexive)) **
-      rewrite widthCodeRoundtrip w in rewrite signedCodeRoundtrip s in Refl)
-  wireTyAccRoundtrip _ TF64 rest (Access _) = (LTESucc reflexive ** Refl)
-  wireTyAccRoundtrip _ TChar rest (Access _) = (LTESucc reflexive ** Refl)
-  wireTyAccRoundtrip _ TBig rest (Access _) = (LTESucc reflexive ** Refl)
-  wireTyAccRoundtrip _ TStr rest (Access _) = (LTESucc reflexive ** Refl)
-  wireTyAccRoundtrip _ TBuilder rest (Access _) = (LTESucc reflexive ** Refl)
-  wireTyAccRoundtrip laws (TSum sid) rest (Access _) =
-    let (q ** eqN) = wireNatBoundLaw laws sid rest
-    in (LTESucc q ** rewrite eqN in Refl)
-  wireTyAccRoundtrip laws (TProd xs) rest (Access rec) =
-    let (q ** eqN) = wireNatBoundLaw laws (length xs) (encodeTyElemsOnto xs rest)
-        (q2 ** eqL) = wireTyListAccRoundtrip laws xs rest (rec (encodeTyElemsOnto xs rest) (LTESucc q))
-    in (LTESucc (transitive q2 q) ** rewrite eqN in rewrite eqL in Refl)
-  wireTyAccRoundtrip laws (TArray rk a) rest (Access rec) =
-    let (q ** eqN) = wireNatBoundLaw laws rk (encodeTyOnto a rest)
-        (p2 ** eqA) = wireTyAccRoundtrip laws a rest (rec (encodeTyOnto a rest) (LTESucc q))
-    in (transitive p2 (lteSuccRight q) ** rewrite eqN in rewrite eqA in Refl)
-  wireTyAccRoundtrip laws (TLArray rk a) rest (Access rec) =
-    let (q ** eqN) = wireNatBoundLaw laws rk (encodeTyOnto a rest)
-        (p2 ** eqA) = wireTyAccRoundtrip laws a rest (rec (encodeTyOnto a rest) (LTESucc q))
-    in (transitive p2 (lteSuccRight q) ** rewrite eqN in rewrite eqA in Refl)
-  wireTyAccRoundtrip _ TBuffer rest (Access _) = (LTESucc reflexive ** Refl)
-  wireTyAccRoundtrip laws (TIORef a) rest (Access rec) =
-    let (p1 ** eqA) = wireTyAccRoundtrip laws a rest (rec (encodeTyOnto a rest) (LTESucc reflexive))
-    in (lteSuccRight p1 ** rewrite eqA in Refl)
-  wireTyAccRoundtrip laws (TIOArray a) rest (Access rec) =
-    let (p1 ** eqA) = wireTyAccRoundtrip laws a rest (rec (encodeTyOnto a rest) (LTESucc reflexive))
-    in (lteSuccRight p1 ** rewrite eqA in Refl)
-  wireTyAccRoundtrip laws (TClosure cid) rest (Access _) =
-    let (q ** eqN) = wireNatBoundLaw laws cid rest
-    in (LTESucc q ** rewrite eqN in Refl)
-  wireTyAccRoundtrip laws (TMemo a) rest (Access rec) =
-    let (p1 ** eqA) = wireTyAccRoundtrip laws a rest (rec (encodeTyOnto a rest) (LTESucc reflexive))
-    in (lteSuccRight p1 ** rewrite eqA in Refl)
-  wireTyAccRoundtrip laws (THolePtr a) rest (Access rec) =
-    let (p1 ** eqA) = wireTyAccRoundtrip laws a rest (rec (encodeTyOnto a rest) (LTESucc reflexive))
-    in (lteSuccRight p1 ** rewrite eqA in Refl)
-  wireTyAccRoundtrip _ TReuseTok rest (Access _) = (LTESucc reflexive ** Refl)
-  wireTyAccRoundtrip _ TF32 rest (Access _) = (LTESucc reflexive ** Refl)
-  wireTyAccRoundtrip _ TF16 rest (Access _) = (LTESucc reflexive ** Refl)
-  wireTyAccRoundtrip _ TBF16 rest (Access _) = (LTESucc reflexive ** Refl)
-  wireTyAccRoundtrip _ TF8E4M3 rest (Access _) = (LTESucc reflexive ** Refl)
-  wireTyAccRoundtrip _ TF8E5M2 rest (Access _) = (LTESucc reflexive ** Refl)
-  wireTyAccRoundtrip _ (TPacked4 k) rest (Access _) =
-    (LTESucc (lteSuccRight reflexive) ** rewrite wirePacked4DecodeRoundtrip k in Refl)
-  wireTyAccRoundtrip laws (TVec n a) rest (Access rec) =
-    let (q ** eqN) = wireNatBoundLaw laws n (encodeTyOnto a rest)
-        (p2 ** eqA) = wireTyAccRoundtrip laws a rest (rec (encodeTyOnto a rest) (LTESucc q))
-    in (transitive p2 (lteSuccRight q) ** rewrite eqN in rewrite eqA in Refl)
-  wireTyAccRoundtrip laws (TFin b) rest (Access _) =
-    let (q ** eqB) = wireB64BoundLaw laws b rest
-    in (LTESucc q ** rewrite eqB in Refl)
+0 TyReads : Ty -> Type
+TyReads t = (rest : List Bits8) -> (acc : SizeAccessible (encodeTyOnto t rest)) ->
+            (p : LT (length rest) (length (encodeTyOnto t rest)) **
+              decodeTyAcc (encodeTyOnto t rest) acc = Right (t, Element rest p))
 
-  0 wireTyListAccRoundtrip :
-    (0 laws : WirePrimLaws) -> (xs : List Ty) -> (rest : List Bits8) ->
-    (acc : SizeAccessible (encodeTyElemsOnto xs rest)) ->
-    (q : LTE (length rest) (length (encodeTyElemsOnto xs rest)) **
-      decodeTyListAcc (length xs) (encodeTyElemsOnto xs rest) acc = Right (xs, Element rest q))
-  wireTyListAccRoundtrip _ [] rest _ = (reflexive ** Refl)
-  wireTyListAccRoundtrip laws (x :: xs) rest (Access rec) =
-    let (p1 ** eqX) = wireTyAccRoundtrip laws x (encodeTyElemsOnto xs rest) (Access rec)
-        (q2 ** eqXs) = wireTyListAccRoundtrip laws xs rest (rec (encodeTyElemsOnto xs rest) p1)
-    in (transitive q2 (lteSuccLeft p1) ** rewrite eqX in rewrite eqXs in Refl)
+0 TysRead : List Ty -> Type
+TysRead ts = (rest : List Bits8) -> (acc : SizeAccessible (encodeTyElemsOnto ts rest)) ->
+             (q : LTE (length rest) (length (encodeTyElemsOnto ts rest)) **
+               decodeTyListAcc (length ts) (encodeTyElemsOnto ts rest) acc = Right (ts, Element rest q))
+
+mutual
+  wireTyAccRoundtrip : (t : Ty) -> Either WireError (Proven (TyReads t))
+  wireTyAccRoundtrip TUnit = Right (Because (\_, (Access _) => (LTESucc reflexive ** Refl)))
+  wireTyAccRoundtrip TBool = Right (Because (\_, (Access _) => (LTESucc reflexive ** Refl)))
+  wireTyAccRoundtrip TF64 = Right (Because (\_, (Access _) => (LTESucc reflexive ** Refl)))
+  wireTyAccRoundtrip TChar = Right (Because (\_, (Access _) => (LTESucc reflexive ** Refl)))
+  wireTyAccRoundtrip TBig = Right (Because (\_, (Access _) => (LTESucc reflexive ** Refl)))
+  wireTyAccRoundtrip TStr = Right (Because (\_, (Access _) => (LTESucc reflexive ** Refl)))
+  wireTyAccRoundtrip TBuilder = Right (Because (\_, (Access _) => (LTESucc reflexive ** Refl)))
+  wireTyAccRoundtrip TBuffer = Right (Because (\_, (Access _) => (LTESucc reflexive ** Refl)))
+  wireTyAccRoundtrip TReuseTok = Right (Because (\_, (Access _) => (LTESucc reflexive ** Refl)))
+  wireTyAccRoundtrip TF32 = Right (Because (\_, (Access _) => (LTESucc reflexive ** Refl)))
+  wireTyAccRoundtrip TF16 = Right (Because (\_, (Access _) => (LTESucc reflexive ** Refl)))
+  wireTyAccRoundtrip TBF16 = Right (Because (\_, (Access _) => (LTESucc reflexive ** Refl)))
+  wireTyAccRoundtrip TF8E4M3 = Right (Because (\_, (Access _) => (LTESucc reflexive ** Refl)))
+  wireTyAccRoundtrip TF8E5M2 = Right (Because (\_, (Access _) => (LTESucc reflexive ** Refl)))
+  wireTyAccRoundtrip (TInt w s) = Right (Because (\_, (Access _) =>
+    (LTESucc (lteSuccRight (lteSuccRight reflexive)) **
+      rewrite widthCodeRoundtrip w in rewrite signedCodeRoundtrip s in Refl)))
+  wireTyAccRoundtrip (TPacked4 k) = Right (Because (\_, (Access _) =>
+    (LTESucc (lteSuccRight reflexive) ** rewrite wirePacked4DecodeRoundtrip k in Refl)))
+  wireTyAccRoundtrip (TSum n) = Right (Because (\rest, (Access _) =>
+    let (q ** eqN) = wireNatBoundLaw n rest
+    in (LTESucc q ** rewrite eqN in Refl)))
+  wireTyAccRoundtrip (TClosure n) = Right (Because (\rest, (Access _) =>
+    let (q ** eqN) = wireNatBoundLaw n rest
+    in (LTESucc q ** rewrite eqN in Refl)))
+  wireTyAccRoundtrip (TFin b) = do
+    word <- bits64Reads b
+    Right (Because (\rest, (Access _) =>
+      let (q ** eqB) = wireWordBoundLaw b rest (back word rest)
+      in (LTESucc q ** rewrite eqB in Refl)))
+  wireTyAccRoundtrip (TProd ts) = do
+    Because elems <- wireTyListAccRoundtrip ts
+    Right (Because (\rest, (Access rec) =>
+      let (q ** eqN) = wireNatBoundLaw (length ts) (encodeTyElemsOnto ts rest)
+          (q2 ** eqL) = elems rest (rec (encodeTyElemsOnto ts rest) (LTESucc q))
+      in (LTESucc (transitive q2 q) ** rewrite eqN in rewrite eqL in Refl)))
+  wireTyAccRoundtrip (TArray n a) = do
+    Because elem <- wireTyAccRoundtrip a
+    Right (Because (\rest, (Access rec) =>
+      let (q ** eqN) = wireNatBoundLaw n (encodeTyOnto a rest)
+          (p2 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc q))
+      in (transitive p2 (lteSuccRight q) ** rewrite eqN in rewrite eqA in Refl)))
+  wireTyAccRoundtrip (TLArray n a) = do
+    Because elem <- wireTyAccRoundtrip a
+    Right (Because (\rest, (Access rec) =>
+      let (q ** eqN) = wireNatBoundLaw n (encodeTyOnto a rest)
+          (p2 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc q))
+      in (transitive p2 (lteSuccRight q) ** rewrite eqN in rewrite eqA in Refl)))
+  wireTyAccRoundtrip (TVec n a) = do
+    Because elem <- wireTyAccRoundtrip a
+    Right (Because (\rest, (Access rec) =>
+      let (q ** eqN) = wireNatBoundLaw n (encodeTyOnto a rest)
+          (p2 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc q))
+      in (transitive p2 (lteSuccRight q) ** rewrite eqN in rewrite eqA in Refl)))
+  wireTyAccRoundtrip (TIORef a) = do
+    Because elem <- wireTyAccRoundtrip a
+    Right (Because (\rest, (Access rec) =>
+      let (p1 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc reflexive))
+      in (lteSuccRight p1 ** rewrite eqA in Refl)))
+  wireTyAccRoundtrip (TIOArray a) = do
+    Because elem <- wireTyAccRoundtrip a
+    Right (Because (\rest, (Access rec) =>
+      let (p1 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc reflexive))
+      in (lteSuccRight p1 ** rewrite eqA in Refl)))
+  wireTyAccRoundtrip (TMemo a) = do
+    Because elem <- wireTyAccRoundtrip a
+    Right (Because (\rest, (Access rec) =>
+      let (p1 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc reflexive))
+      in (lteSuccRight p1 ** rewrite eqA in Refl)))
+  wireTyAccRoundtrip (THolePtr a) = do
+    Because elem <- wireTyAccRoundtrip a
+    Right (Because (\rest, (Access rec) =>
+      let (p1 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc reflexive))
+      in (lteSuccRight p1 ** rewrite eqA in Refl)))
+
+  wireTyListAccRoundtrip : (ts : List Ty) -> Either WireError (Proven (TysRead ts))
+  wireTyListAccRoundtrip []        = Right (Because (\_, _ => (reflexive ** Refl)))
+  wireTyListAccRoundtrip (t :: ts) = do
+    Because first <- wireTyAccRoundtrip t
+    Because others <- wireTyListAccRoundtrip ts
+    Right (Because (\rest, (Access rec) =>
+      let (p1 ** eqT) = first (encodeTyElemsOnto ts rest) (Access rec)
+          (q2 ** eqTs) = others rest (rec (encodeTyElemsOnto ts rest) p1)
+      in (transitive q2 (lteSuccLeft p1) ** rewrite eqT in rewrite eqTs in Refl)))
 
 ||| Universal `Ty` wire round-trip: `decodeTy (encodeTy t ++ rest) = Right (t, rest)`.
 public export
-0 wireTyRoundtrip : (0 laws : WirePrimLaws) -> (t : Ty) -> (rest : List Bits8) ->
-                    decodeTy (encodeTy t ++ rest) = Right (t, rest)
-wireTyRoundtrip laws t rest =
-  rewrite encodeTyOntoApp t rest in
-  let (_ ** eq) = wireTyAccRoundtrip laws t rest (sizeAccessible (encodeTyOnto t rest))
-  in rewrite eq in Refl
+wireTyRoundtrip : (t : Ty) -> Either WireError (Reads Wire.encodeTy Wire.decodeTy t)
+wireTyRoundtrip t = do
+  Because onto <- wireTyAccRoundtrip t
+  Right (Back (\rest =>
+    rewrite encodeTyOntoApp t rest in
+    let (_ ** eq) = onto rest (sizeAccessible (encodeTyOnto t rest))
+    in rewrite eq in Refl))
 
--- Universal Loc, ConstVal, HoleKind, Instruction, UOpNode, RegionNode, FnGraph proofs
-
-public export
-0 wireLocRoundtrip : (0 laws : WirePrimLaws) -> (l : Loc) -> (rest : List Bits8) ->
-                     decodeLoc (encodeLoc l ++ rest) = Right (l, rest)
-wireLocRoundtrip laws (MkLoc f ln cl) rest =
-  rewrite sym (appendAssociative (encodeString f) (encodeNat ln ++ encodeNat cl) rest) in
-  rewrite wireStringRoundtrip laws f ((encodeNat ln ++ encodeNat cl) ++ rest) in
-  rewrite sym (appendAssociative (encodeNat ln) (encodeNat cl) rest) in
-  rewrite laws.natLaw ln (encodeNat cl ++ rest) in
-  rewrite laws.natLaw cl rest in Refl
+-- Loc, ConstVal, HoleKind, Instruction, UOpNode, RegionNode and FnGraph
 
 public export
-0 wireConstRoundtrip : (0 laws : WirePrimLaws) -> (c : ConstVal) -> (0 ok : CanonConst c) ->
-                       (rest : List Bits8) ->
-                       decodeConst (encodeConst c ++ rest) = Right (c, rest)
-wireConstRoundtrip _ CUnit _ _ = Refl
-wireConstRoundtrip _ (CBool False) _ _ = Refl
-wireConstRoundtrip _ (CBool True) _ _ = Refl
-wireConstRoundtrip laws (CBits w s n) ok rest =
-  rewrite ok in
+wireLocRoundtrip : (l : Loc) -> Either WireError (Reads Wire.encodeLoc Wire.decodeLoc l)
+wireLocRoundtrip (MkLoc f ln cl) = do
+  file <- wireStringRoundtrip f
+  Right (Back (\rest =>
+    rewrite ahead file (encodeNat ln ++ encodeNat cl) rest in
+    rewrite ahead (nat ln) (encodeNat cl) rest in
+    rewrite decodeNatLaw cl rest in Refl))
+
+0 bitsLaw : (w : Width) -> (s : Signedness) -> (n : Integer) -> maskBits w n = n ->
+            Reads Wire.encodeInteger Wire.decodeInteger n -> Reads Wire.encodeConst Wire.decodeConst (CBits w s n)
+bitsLaw w s n masked digits = Back (\rest =>
+  rewrite masked in
   rewrite widthCodeRoundtrip w in
   rewrite signedCodeRoundtrip s in
-  rewrite laws.intLaw n rest in
-  rewrite ok in
-  rewrite decEqRefl decEq n in Refl
-wireConstRoundtrip laws (CF64 b) _ rest = rewrite laws.b64Law b rest in Refl
-wireConstRoundtrip laws (CChar c) _ rest = rewrite laws.charLaw c rest in Refl
-wireConstRoundtrip laws (CBig n) _ rest = rewrite laws.intLaw n rest in Refl
-wireConstRoundtrip laws (CStr s) _ rest = rewrite wireStringRoundtrip laws s rest in Refl
-wireConstRoundtrip laws (CAtom s c) _ rest =
-  rewrite sym (appendAssociative (encodeNat s) (encodeNat c) rest) in
-  rewrite laws.natLaw s (encodeNat c ++ rest) in
-  rewrite laws.natLaw c rest in Refl
-wireConstRoundtrip laws (CFin b v) _ rest =
-  rewrite sym (appendAssociative (encodeBits64LE b) (encodeBits64LE v) rest) in
-  rewrite laws.b64Law b (encodeBits64LE v ++ rest) in
-  rewrite laws.b64Law v rest in Refl
+  rewrite back digits rest in
+  rewrite masked in
+  rewrite decEqRefl decEq n in Refl)
+
+literalReads : (w : Width) -> (s : Signedness) -> (n : Integer) -> (0 digits : Reads Wire.encodeInteger Wire.decodeInteger n) ->
+               Dec (maskBits w n = n) -> Either WireError (Reads Wire.encodeConst Wire.decodeConst (CBits w s n))
+literalReads w s n digits (Yes masked) = Right (Back (back (bitsLaw w s n masked digits)))
+literalReads w s n _      (No _)       = Left (ErrNonCanonicalBits w n)
+
+public export
+wireConstRoundtrip : (c : ConstVal) -> Either WireError (Reads Wire.encodeConst Wire.decodeConst c)
+wireConstRoundtrip CUnit         = Right (Back (\_ => Refl))
+wireConstRoundtrip (CBool False) = Right (Back (\_ => Refl))
+wireConstRoundtrip (CBool True)  = Right (Back (\_ => Refl))
+wireConstRoundtrip (CBits w s n) = do
+  digits <- integerReads n
+  literalReads w s n digits (decEq (maskBits w n) n)
+wireConstRoundtrip (CF64 b) = do
+  word <- bits64Reads b
+  Right (Back (\rest => rewrite back word rest in Refl))
+wireConstRoundtrip (CChar c) = do
+  char <- charReads c
+  Right (Back (\rest => rewrite back char rest in Refl))
+wireConstRoundtrip (CBig n) = do
+  digits <- integerReads n
+  Right (Back (\rest => rewrite back digits rest in Refl))
+wireConstRoundtrip (CStr s) = do
+  chars <- wireStringRoundtrip s
+  Right (Back (\rest => rewrite back chars rest in Refl))
+wireConstRoundtrip (CAtom s c) = Right (Back (\rest =>
+  rewrite ahead (nat s) (encodeNat c) rest in
+  rewrite decodeNatLaw c rest in Refl))
+wireConstRoundtrip (CFin b v) = do
+  bound <- bits64Reads b
+  value <- bits64Reads v
+  Right (Back (\rest => rewrite ahead bound (encodeBits64LE v) rest in rewrite back value rest in Refl))
+
+0 refusal : (w : Width) -> (s : Signedness) -> (n : Integer) -> Not (n = maskBits w n) ->
+            Reads Wire.encodeInteger Wire.decodeInteger n -> (rest : List Bits8) ->
+            decodeConst (constTagCode CTBits :: widthCode w :: signedCode s :: encodeInteger n ++ rest) =
+            Left (ErrNonCanonicalBits w n)
+refusal w s n bad digits rest =
+  rewrite widthCodeRoundtrip w in
+  rewrite signedCodeRoundtrip s in
+  rewrite back digits rest in noBits (decEq n (maskBits w n))
+  where
+    noBits : (d : Dec (n = maskBits w n)) -> checkCanonBitsDec w s n rest d = Left (ErrNonCanonicalBits w n)
+    noBits (Yes eq) = void (bad eq)
+    noBits (No _)   = Refl
 
 ||| Non-canonical `CBits` wire payloads (`n /= maskBits w n`) are always rejected.
 public export
-0 wireConstRejectsNonCanon :
-  (0 laws : WirePrimLaws) -> (w : Width) -> (s : Signedness) -> (n : Integer) ->
-  (0 bad : Not (n = maskBits w n)) -> (rest : List Bits8) ->
-  decodeConst (constTagCode CTBits :: widthCode w :: signedCode s :: encodeInteger n ++ rest) =
-  Left (ErrNonCanonicalBits w n)
-wireConstRejectsNonCanon laws w s n bad rest =
-  rewrite widthCodeRoundtrip w in
-  rewrite signedCodeRoundtrip s in
-  rewrite laws.intLaw n rest in
-  rejectNonCanonDec w s n rest bad (decEq n (maskBits w n))
-
-public export
-0 wireHoleKindRoundtrip : (0 laws : WirePrimLaws) -> (hk : HoleKind) -> (rest : List Bits8) ->
-                          decodeHoleKind (encodeHoleKind hk ++ rest) = Right (hk, rest)
-wireHoleKindRoundtrip _ HoleRoot _ = Refl
-wireHoleKindRoundtrip laws (HoleField i) rest = rewrite laws.natLaw i rest in Refl
-wireHoleKindRoundtrip _ HoleFill _ = Refl
-wireHoleKindRoundtrip _ HoleTake _ = Refl
+wireConstRejectsNonCanon : (w : Width) -> (s : Signedness) -> (n : Integer) -> (0 bad : Not (n = maskBits w n)) ->
+  Either WireError (Proven ((rest : List Bits8) ->
+    decodeConst (constTagCode CTBits :: widthCode w :: signedCode s :: encodeInteger n ++ rest) =
+    Left (ErrNonCanonicalBits w n)))
+wireConstRejectsNonCanon w s n bad = do
+  digits <- integerReads n
+  Right (Because (refusal w s n bad digits))
 
 0 openRoundtrip : (m : Bits64) -> (0 nz : (m == 0) = False) -> (rest : List Bits8) ->
                   openFormation m rest = Right (OpenFields m nz, rest)
 openRoundtrip m nz rest with (m == 0)
   openRoundtrip m Refl rest | False = Refl
 
-0 wireFormationRoundtrip : (0 laws : WirePrimLaws) -> (fm : Formation) -> (rest : List Bits8) ->
-                           decodeFormation (encodeFormation fm ++ rest) = Right (fm, rest)
-wireFormationRoundtrip _ FreshCell _ = Refl
-wireFormationRoundtrip _ StaticCell _ = Refl
-wireFormationRoundtrip laws (OpenFields m nz) rest =
-  rewrite laws.b64Law m rest in openRoundtrip m nz rest
+wireFormationRoundtrip : (fm : Formation) -> Either WireError (Reads Wire.encodeFormation Wire.decodeFormation fm)
+wireFormationRoundtrip FreshCell  = Right (Back (\_ => Refl))
+wireFormationRoundtrip StaticCell = Right (Back (\_ => Refl))
+wireFormationRoundtrip (OpenFields m nz) = do
+  mask <- bits64Reads m
+  Right (Back (\rest => rewrite back mask rest in openRoundtrip m nz rest))
 
-0 wireReusePlanRoundtrip : (0 laws : WirePrimLaws) -> (plan : ReusePlan) -> (rest : List Bits8) ->
-                           decodeReusePlan (encodeReusePlan plan ++ rest) = Right (plan, rest)
-wireReusePlanRoundtrip laws (TryReuse m) rest = rewrite laws.b64Law m rest in Refl
-wireReusePlanRoundtrip _ RetagCell _ = Refl
-wireReusePlanRoundtrip laws (SameCtor m) rest = rewrite laws.b64Law m rest in Refl
-wireReusePlanRoundtrip laws (OpenReuse True k h) rest =
-  rewrite sym (appendAssociative (encodeBits64LE k) (encodeBits64LE h) rest) in
-  rewrite laws.b64Law k (encodeBits64LE h ++ rest) in
-  rewrite laws.b64Law h rest in Refl
-wireReusePlanRoundtrip laws (OpenReuse False k h) rest =
-  rewrite sym (appendAssociative (encodeBits64LE k) (encodeBits64LE h) rest) in
-  rewrite laws.b64Law k (encodeBits64LE h ++ rest) in
-  rewrite laws.b64Law h rest in Refl
+wireReusePlanRoundtrip : (plan : ReusePlan) -> Either WireError (Reads Wire.encodeReusePlan Wire.decodeReusePlan plan)
+wireReusePlanRoundtrip RetagCell = Right (Back (\_ => Refl))
+wireReusePlanRoundtrip (TryReuse m) = do
+  mask <- bits64Reads m
+  Right (Back (\rest => rewrite back mask rest in Refl))
+wireReusePlanRoundtrip (SameCtor m) = do
+  mask <- bits64Reads m
+  Right (Back (\rest => rewrite back mask rest in Refl))
+wireReusePlanRoundtrip (OpenReuse True k h) = do
+  kept <- bits64Reads k
+  holes <- bits64Reads h
+  Right (Back (\rest => rewrite ahead kept (encodeBits64LE h) rest in rewrite back holes rest in Refl))
+wireReusePlanRoundtrip (OpenReuse False k h) = do
+  kept <- bits64Reads k
+  holes <- bits64Reads h
+  Right (Back (\rest => rewrite ahead kept (encodeBits64LE h) rest in rewrite back holes rest in Refl))
 
 public export
 0 wireFpRoundtrip : (fp : FpContract) -> fpFromCode (fpCode fp) = Just fp
@@ -499,696 +445,452 @@ stepRoundtrip (MkScalarStep _ _ (ReduceFMax {flt = AFF32})) = Refl
 stepRoundtrip (MkScalarStep _ _ (ReduceFMax {flt = AFF64})) = Refl
 
 public export
-0 instructionRoundtrip : (0 laws : WirePrimLaws) -> (ins : Instruction) -> (0 ok : CanonInstr ins) ->
-                         (rest : List Bits8) ->
-                         decodeFields (instructionOp ins) (encodeFields ins ++ rest) = Right (ins, rest)
-instructionRoundtrip _ InstWhere _ _ = Refl
-instructionRoundtrip _ InstTag _ _ = Refl
-instructionRoundtrip _ InstApply _ _ = Refl
-instructionRoundtrip _ InstArrayIndex _ _ = Refl
-instructionRoundtrip _ InstDup _ _ = Refl
-instructionRoundtrip _ InstIsUnique _ _ = Refl
-instructionRoundtrip _ (InstReset ReleaseFields) _ _ = Refl
-instructionRoundtrip laws (InstReset (TakeFields s c)) _ rest =
-  rewrite sym (appendAssociative (encodeNat s) (encodeNat c) rest) in
-  rewrite laws.natLaw s (encodeNat c ++ rest) in
-  rewrite laws.natLaw c rest in Refl
-instructionRoundtrip _ InstReturn _ _ = Refl
-instructionRoundtrip laws (InstConst c) ok rest = rewrite wireConstRoundtrip laws c ok rest in Refl
-instructionRoundtrip _ (InstAlu a) _ rest = rewrite wireAluRoundtrip a rest in Refl
-instructionRoundtrip _ (InstCast c) _ _ = rewrite wireCastRoundtrip c in Refl
-instructionRoundtrip laws (InstGuard g c l) _ rest =
-  rewrite wireGuardRoundtrip g in
-  rewrite wireCrashRoundtrip c in
-  rewrite wireLocRoundtrip laws l rest in Refl
-instructionRoundtrip laws (InstCrash c l) _ rest =
-  rewrite wireCrashRoundtrip c in
-  rewrite wireLocRoundtrip laws l rest in Refl
-instructionRoundtrip laws (InstCall nm) _ rest = rewrite wireStringRoundtrip laws nm rest in Refl
-instructionRoundtrip laws (InstTailCall nm) _ rest = rewrite wireStringRoundtrip laws nm rest in Refl
-instructionRoundtrip _ (InstExtCall (BuiltinCall s)) _ _ = rewrite symCodeRoundtrip s in Refl
-instructionRoundtrip laws (InstExtCall (RustCall key)) _ rest =
-  rewrite wireStringRoundtrip laws key rest in Refl
-instructionRoundtrip laws (InstJump r) _ rest = rewrite laws.natLaw r rest in Refl
-instructionRoundtrip laws (InstSwitch arms d) _ rest =
-  rewrite sym (appendAssociative (encodeNat (length arms) ++ encodeListElems (encodePair encodeInteger encodeNat) arms) (encodeNat d) rest) in
-  rewrite sym (appendAssociative (encodeNat (length arms)) (encodeListElems (encodePair encodeInteger encodeNat) arms) (encodeNat d ++ rest)) in
-  rewrite laws.natLaw (length arms) (encodeListElems (encodePair encodeInteger encodeNat) arms ++ (encodeNat d ++ rest)) in
-  rewrite wireListElemsRoundtrip (encodePair encodeInteger encodeNat) (decodePair decodeInteger decodeNat) (wirePairRoundtrip encodeInteger decodeInteger encodeNat decodeNat laws.intLaw laws.natLaw) arms (encodeNat d ++ rest) in
-  rewrite laws.natLaw d rest in Refl
-instructionRoundtrip laws (InstCon s c m) _ rest =
-  rewrite sym (appendAssociative (encodeNat s) (encodeNat c ++ encodeFormation m) rest) in
-  rewrite laws.natLaw s ((encodeNat c ++ encodeFormation m) ++ rest) in
-  rewrite sym (appendAssociative (encodeNat c) (encodeFormation m) rest) in
-  rewrite laws.natLaw c (encodeFormation m ++ rest) in
-  rewrite wireFormationRoundtrip laws m rest in Refl
-instructionRoundtrip laws (InstField s c f) _ rest =
-  rewrite sym (appendAssociative (encodeNat s) (encodeNat c ++ encodeNat f) rest) in
-  rewrite laws.natLaw s ((encodeNat c ++ encodeNat f) ++ rest) in
-  rewrite sym (appendAssociative (encodeNat c) (encodeNat f) rest) in
-  rewrite laws.natLaw c (encodeNat f ++ rest) in
-  rewrite laws.natLaw f rest in Refl
-instructionRoundtrip laws (InstLambda c r) _ rest =
-  rewrite sym (appendAssociative (encodeNat c) (encodeNat r) rest) in
-  rewrite laws.natLaw c (encodeNat r ++ rest) in
-  rewrite laws.natLaw r rest in Refl
-instructionRoundtrip laws (InstMemoDelay False r) _ rest = rewrite laws.natLaw r rest in Refl
-instructionRoundtrip laws (InstMemoDelay True r) _ rest = rewrite laws.natLaw r rest in Refl
-instructionRoundtrip laws (InstMemoForce l) _ rest =
-  rewrite wireLocRoundtrip laws l rest in Refl
-instructionRoundtrip laws (InstArrayBuild rk r) _ rest =
-  rewrite sym (appendAssociative (encodeNat rk) (encodeNat r) rest) in
-  rewrite laws.natLaw rk (encodeNat r ++ rest) in
-  rewrite laws.natLaw r rest in Refl
-instructionRoundtrip laws (InstArrayView rk) _ rest = rewrite laws.natLaw rk rest in Refl
-instructionRoundtrip laws (InstRange ax r) _ rest =
-  rewrite wireAxisRoundtrip ax in rewrite laws.natLaw r rest in Refl
-instructionRoundtrip laws (InstReduce step fp r) _ rest =
-  rewrite wireAcOpRoundtrip step.operation in rewrite wireFpRoundtrip fp in
-  rewrite sym (appendAssociative (encodeTy step.stateTy) (encodeNat r) rest) in
-  rewrite wireTyRoundtrip laws step.stateTy (encodeNat r ++ rest) in
-  rewrite laws.natLaw r rest in
-  rewrite stepRoundtrip step in Refl
-instructionRoundtrip _ (InstAlloc ak) _ _ = rewrite wireAllocRoundtrip ak in Refl
-instructionRoundtrip _ InstLoad _ _ = Refl
-instructionRoundtrip _ InstStore _ _ = Refl
-instructionRoundtrip laws (InstArrayUpdate r) _ rest = rewrite laws.natLaw r rest in Refl
-instructionRoundtrip _ (InstDrop dk) _ _ = rewrite wireDropRoundtrip dk in Refl
-instructionRoundtrip laws (InstReuse s c m) _ rest =
-  rewrite sym (appendAssociative (encodeNat s) (encodeNat c ++ encodeReusePlan m) rest) in
-  rewrite laws.natLaw s ((encodeNat c ++ encodeReusePlan m) ++ rest) in
-  rewrite sym (appendAssociative (encodeNat c) (encodeReusePlan m) rest) in
-  rewrite laws.natLaw c (encodeReusePlan m ++ rest) in
-  rewrite wireReusePlanRoundtrip laws m rest in Refl
-instructionRoundtrip laws (InstHole hk) _ rest = rewrite wireHoleKindRoundtrip laws hk rest in Refl
-instructionRoundtrip laws (InstFrameOp fk n) _ rest =
-  rewrite wireFrameRoundtrip fk in rewrite laws.natLaw n rest in Refl
-instructionRoundtrip _ (InstSync sc) _ _ = rewrite wireSyncRoundtrip sc in Refl
-instructionRoundtrip _ (InstExchange sc ch) _ _ =
-  rewrite wireMemScopeRoundtrip sc in rewrite wireCacheHintRoundtrip ch in Refl
-instructionRoundtrip _ (InstShuffle sm) _ _ = rewrite wireShuffleRoundtrip sm in Refl
+instructionRoundtrip : (ins : Instruction) ->
+                       Either WireError (Reads Wire.encodeFields (decodeFields (instructionOp ins)) ins)
+instructionRoundtrip InstWhere      = Right (Back (\_ => Refl))
+instructionRoundtrip InstTag        = Right (Back (\_ => Refl))
+instructionRoundtrip InstApply      = Right (Back (\_ => Refl))
+instructionRoundtrip InstArrayIndex = Right (Back (\_ => Refl))
+instructionRoundtrip InstDup        = Right (Back (\_ => Refl))
+instructionRoundtrip InstIsUnique   = Right (Back (\_ => Refl))
+instructionRoundtrip InstReturn     = Right (Back (\_ => Refl))
+instructionRoundtrip InstLoad       = Right (Back (\_ => Refl))
+instructionRoundtrip InstStore      = Right (Back (\_ => Refl))
+instructionRoundtrip (InstReset ReleaseFields) = Right (Back (\_ => Refl))
+instructionRoundtrip (InstReset (TakeFields s c)) = Right (Back (\rest =>
+  rewrite ahead (nat s) (encodeNat c) rest in
+  rewrite decodeNatLaw c rest in Refl))
+instructionRoundtrip (InstConst c) = do
+  const <- wireConstRoundtrip c
+  Right (Back (\rest => rewrite back const rest in Refl))
+instructionRoundtrip (InstAlu a)  = Right (Back (\rest => rewrite wireAluRoundtrip a rest in Refl))
+instructionRoundtrip (InstCast c) = Right (Back (\_ => rewrite wireCastRoundtrip c in Refl))
+instructionRoundtrip (InstGuard g c l) = do
+  loc <- wireLocRoundtrip l
+  Right (Back (\rest =>
+    rewrite wireGuardRoundtrip g in
+    rewrite wireCrashRoundtrip c in
+    rewrite back loc rest in Refl))
+instructionRoundtrip (InstCrash c l) = do
+  loc <- wireLocRoundtrip l
+  Right (Back (\rest => rewrite wireCrashRoundtrip c in rewrite back loc rest in Refl))
+instructionRoundtrip (InstCall nm) = do
+  name <- wireStringRoundtrip nm
+  Right (Back (\rest => rewrite back name rest in Refl))
+instructionRoundtrip (InstTailCall nm) = do
+  name <- wireStringRoundtrip nm
+  Right (Back (\rest => rewrite back name rest in Refl))
+instructionRoundtrip (InstExtCall (BuiltinCall s)) = Right (Back (\_ => rewrite symCodeRoundtrip s in Refl))
+instructionRoundtrip (InstExtCall (RustCall key)) = do
+  name <- wireStringRoundtrip key
+  Right (Back (\rest => rewrite back name rest in Refl))
+instructionRoundtrip (InstJump r) = Right (Back (\rest => rewrite decodeNatLaw r rest in Refl))
+instructionRoundtrip (InstSwitch arms d) = do
+  keys <- wireListRoundtrip (wirePairRoundtrip integerReads natReads) arms
+  Right (Back (\rest =>
+    rewrite ahead keys (encodeNat d) rest in
+    rewrite decodeNatLaw d rest in Refl))
+instructionRoundtrip (InstCon s c m) = do
+  formation <- wireFormationRoundtrip m
+  Right (Back (\rest =>
+    rewrite ahead (nat s) (encodeNat c ++ encodeFormation m) rest in
+    rewrite ahead (nat c) (encodeFormation m) rest in
+    rewrite back formation rest in Refl))
+instructionRoundtrip (InstField s c f) = Right (Back (\rest =>
+  rewrite ahead (nat s) (encodeNat c ++ encodeNat f) rest in
+  rewrite ahead (nat c) (encodeNat f) rest in
+  rewrite decodeNatLaw f rest in Refl))
+instructionRoundtrip (InstLambda c r) = Right (Back (\rest =>
+  rewrite ahead (nat c) (encodeNat r) rest in
+  rewrite decodeNatLaw r rest in Refl))
+instructionRoundtrip (InstMemoDelay False r) = Right (Back (\rest => rewrite decodeNatLaw r rest in Refl))
+instructionRoundtrip (InstMemoDelay True r)  = Right (Back (\rest => rewrite decodeNatLaw r rest in Refl))
+instructionRoundtrip (InstMemoForce l) = do
+  loc <- wireLocRoundtrip l
+  Right (Back (\rest => rewrite back loc rest in Refl))
+instructionRoundtrip (InstArrayBuild rk r) = Right (Back (\rest =>
+  rewrite ahead (nat rk) (encodeNat r) rest in
+  rewrite decodeNatLaw r rest in Refl))
+instructionRoundtrip (InstArrayView rk) = Right (Back (\rest => rewrite decodeNatLaw rk rest in Refl))
+instructionRoundtrip (InstRange ax r) = Right (Back (\rest =>
+  rewrite wireAxisRoundtrip ax in rewrite decodeNatLaw r rest in Refl))
+instructionRoundtrip (InstReduce step fp r) = do
+  state <- wireTyRoundtrip step.stateTy
+  Right (Back (\rest =>
+    rewrite wireAcOpRoundtrip step.operation in rewrite wireFpRoundtrip fp in
+    rewrite ahead state (encodeNat r) rest in
+    rewrite decodeNatLaw r rest in
+    rewrite stepRoundtrip step in Refl))
+instructionRoundtrip (InstAlloc ak)      = Right (Back (\_ => rewrite wireAllocRoundtrip ak in Refl))
+instructionRoundtrip (InstArrayUpdate r) = Right (Back (\rest => rewrite decodeNatLaw r rest in Refl))
+instructionRoundtrip (InstDrop dk)       = Right (Back (\_ => rewrite wireDropRoundtrip dk in Refl))
+instructionRoundtrip (InstReuse s c m) = do
+  plan <- wireReusePlanRoundtrip m
+  Right (Back (\rest =>
+    rewrite ahead (nat s) (encodeNat c ++ encodeReusePlan m) rest in
+    rewrite ahead (nat c) (encodeReusePlan m) rest in
+    rewrite back plan rest in Refl))
+instructionRoundtrip (InstHole HoleRoot)      = Right (Back (\_ => Refl))
+instructionRoundtrip (InstHole (HoleField i)) = Right (Back (\rest => rewrite decodeNatLaw i rest in Refl))
+instructionRoundtrip (InstHole HoleFill)      = Right (Back (\_ => Refl))
+instructionRoundtrip (InstHole HoleTake)      = Right (Back (\_ => Refl))
+instructionRoundtrip (InstFrameOp fk n) = Right (Back (\rest =>
+  rewrite wireFrameRoundtrip fk in rewrite decodeNatLaw n rest in Refl))
+instructionRoundtrip (InstSync sc) = Right (Back (\_ => rewrite wireSyncRoundtrip sc in Refl))
+instructionRoundtrip (InstExchange sc ch) = Right (Back (\_ =>
+  rewrite wireMemScopeRoundtrip sc in rewrite wireCacheHintRoundtrip ch in Refl))
+instructionRoundtrip (InstShuffle sm) = Right (Back (\_ => rewrite wireShuffleRoundtrip sm in Refl))
 
-0 resultRoundtrip : (0 laws : WirePrimLaws) -> (nd : UOpNode) -> (rest : List Bits8) ->
-                    decodeResult nd.instr (encodeResult nd ++ rest) = Right (nd.ty, rest)
-resultRoundtrip laws nd rest with (intrinsicResult nd.instr) proof known
-  _ | Nothing = wireTyRoundtrip laws nd.ty rest
-  _ | Just t = cong (\x => Right (x, rest)) (trans (sym (cong (pick nd.ty) known)) (fixedTy nd))
-
-public export
-0 wireNodeRoundtrip : (0 laws : WirePrimLaws) -> (nd : UOpNode) -> (0 ok : CanonInstr nd.instr) ->
-                      (rest : List Bits8) ->
-                      decodeNode (encodeNode nd ++ rest) = Right (nd, rest)
-wireNodeRoundtrip laws nd ok rest =
-  rewrite sym (appendAssociative (encodeNat nd.nodeId) (opCode nd.op :: (encodeNat nd.home ++ encodeList encodeNat nd.src ++ encodeFields nd.instr ++ encodeResult nd)) rest) in
-  rewrite laws.natLaw nd.nodeId (opCode nd.op :: ((encodeNat nd.home ++ encodeList encodeNat nd.src ++ encodeFields nd.instr ++ encodeResult nd) ++ rest)) in
-  rewrite opCodeRoundtrip nd.op in
-  rewrite sym (appendAssociative (encodeNat nd.home) (encodeList encodeNat nd.src ++ encodeFields nd.instr ++ encodeResult nd) rest) in
-  rewrite laws.natLaw nd.home ((encodeList encodeNat nd.src ++ encodeFields nd.instr ++ encodeResult nd) ++ rest) in
-  rewrite sym (appendAssociative (encodeList encodeNat nd.src) (encodeFields nd.instr ++ encodeResult nd) rest) in
-  rewrite wireListRoundtrip laws encodeNat decodeNat laws.natLaw nd.src ((encodeFields nd.instr ++ encodeResult nd) ++ rest) in
-  rewrite sym (appendAssociative (encodeFields nd.instr) (encodeResult nd) rest) in
-  rewrite instructionRoundtrip laws nd.instr ok (encodeResult nd ++ rest) in
-  rewrite resultRoundtrip laws nd rest in
-  rewrite allocatedReadback nd in Refl
+0 resultLaw : (nd : UOpNode) -> Reads Wire.encodeTy Wire.decodeTy nd.ty ->
+              (rest : List Bits8) -> decodeResult nd.instr (encodeResult nd ++ rest) = Right (nd.ty, rest)
+resultLaw nd law rest with (intrinsicResult nd.instr) proof known
+  _ | Nothing = back law rest
+  _ | Just t  = cong (\x => Right (x, rest)) (trans (sym (cong (pick nd.ty) known)) (fixedTy nd))
 
 public export
-0 wireReductionRoundtrip : (0 laws : WirePrimLaws) -> (step : ScalarStep) ->
-                           (u : UOpId) -> (fp : FpContract) -> (home : RegionId) ->
-                           (extent, seed : UOpId) -> (body : RegionId) -> (rest : List Bits8) ->
-                           let nd = allocatedNode u step.stateTy home [extent, seed] (InstReduce step fp body)
-                           in decodeNode (encodeNode nd ++ rest) = Right (nd, rest)
-wireReductionRoundtrip laws step u fp home extent seed body rest =
-  wireNodeRoundtrip laws _ () rest
+wireNodeRoundtrip : (nd : UOpNode) -> Either WireError (Reads Wire.encodeNode Wire.decodeNode nd)
+wireNodeRoundtrip nd = do
+  srcs <- wireListRoundtrip natReads nd.src
+  fields <- instructionRoundtrip nd.instr
+  ty <- wireTyRoundtrip nd.ty
+  Right (Back (\rest =>
+    rewrite ahead (nat nd.nodeId) (opCode nd.op :: (encodeNat nd.home ++ encodeList encodeNat nd.src ++ encodeFields nd.instr ++ encodeResult nd)) rest in
+    rewrite opCodeRoundtrip nd.op in
+    rewrite ahead (nat nd.home) (encodeList encodeNat nd.src ++ encodeFields nd.instr ++ encodeResult nd) rest in
+    rewrite ahead srcs (encodeFields nd.instr ++ encodeResult nd) rest in
+    rewrite ahead fields (encodeResult nd) rest in
+    rewrite resultLaw nd ty rest in
+    rewrite allocatedReadback nd in Refl))
 
 public export
-0 wireParameterRoundtrip : (0 laws : WirePrimLaws) -> (p : (Ty, OwnershipMode)) -> (rest : List Bits8) ->
-                           decodeParameter (encodeParameter p ++ rest) = Right (p, rest)
-wireParameterRoundtrip laws (ty, m) rest =
-  rewrite sym (appendAssociative (encodeTy ty) [ownershipCode m] rest) in
-  rewrite wireTyRoundtrip laws ty (ownershipCode m :: rest) in
-  rewrite wireOwnershipDecodeRoundtrip m in Refl
+wireParameterRoundtrip : (p : (Ty, OwnershipMode)) -> Either WireError (Reads Wire.encodeParameter Wire.decodeParameter p)
+wireParameterRoundtrip (t, m) = do
+  ty <- wireTyRoundtrip t
+  Right (Back (\rest =>
+    rewrite ahead ty [ownershipCode m] rest in
+    rewrite wireOwnershipDecodeRoundtrip m in Refl))
 
 public export
-0 wireClosSigRoundtrip : (0 laws : WirePrimLaws) -> (sig : ClosSig) -> (rest : List Bits8) ->
-                         decodeClosSig (encodeClosSig sig ++ rest) = Right (sig, rest)
-wireClosSigRoundtrip laws (MkClosSig ps t) rest =
-  rewrite sym (appendAssociative (encodeList encodeParameter ps) (encodeTy t) rest) in
-  rewrite wireListRoundtrip laws encodeParameter decodeParameter (wireParameterRoundtrip laws) ps (encodeTy t ++ rest) in
-  rewrite wireTyRoundtrip laws t rest in Refl
+wireClosSigRoundtrip : (sig : ClosSig) -> Either WireError (Reads Wire.encodeClosSig Wire.decodeClosSig sig)
+wireClosSigRoundtrip (MkClosSig ps t) = do
+  params <- wireListRoundtrip wireParameterRoundtrip ps
+  ty <- wireTyRoundtrip t
+  Right (Back (\rest => rewrite ahead params (encodeTy t) rest in rewrite back ty rest in Refl))
 
 public export
-0 wireBlockArgRoundtrip : (0 laws : WirePrimLaws) -> (arg : BlockArg) -> (rest : List Bits8) ->
-                          decodeBlockArg (encodeBlockArg arg ++ rest) = Right (arg, rest)
-wireBlockArgRoundtrip laws (MkBlockArg i ty m) rest =
-  rewrite sym (appendAssociative (encodeNat i) (encodeParameter (ty, m)) rest) in
-  rewrite laws.natLaw i ((encodeParameter (ty, m)) ++ rest) in
-  rewrite wireParameterRoundtrip laws (ty, m) rest in Refl
+wireBlockArgRoundtrip : (arg : BlockArg) -> Either WireError (Reads Wire.encodeBlockArg Wire.decodeBlockArg arg)
+wireBlockArgRoundtrip (MkBlockArg i ty m) = do
+  param <- wireParameterRoundtrip (ty, m)
+  Right (Back (\rest =>
+    rewrite ahead (nat i) (encodeParameter (ty, m)) rest in
+    rewrite back param rest in Refl))
 
 public export
-0 wireRegionRoundtrip : (0 laws : WirePrimLaws) -> (rn : RegionNode) -> (rest : List Bits8) ->
-                        decodeRegion (encodeRegion rn ++ rest) = Right (rn, rest)
-wireRegionRoundtrip laws (MkRegionNode rid par knd args decls ss tm) rest =
-  rewrite sym (appendAssociative (encodeNat rid) (encodeMaybe encodeNat par ++ [rgnKindCode knd] ++ encodeList encodeBlockArg args ++ encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) rest) in
-  rewrite laws.natLaw rid ((encodeMaybe encodeNat par ++ [rgnKindCode knd] ++ encodeList encodeBlockArg args ++ encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) ++ rest) in
-  rewrite sym (appendAssociative (encodeMaybe encodeNat par) ([rgnKindCode knd] ++ encodeList encodeBlockArg args ++ encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) rest) in
-  rewrite wireMaybeRoundtrip encodeNat decodeNat laws.natLaw par (([rgnKindCode knd] ++ encodeList encodeBlockArg args ++ encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) ++ rest) in
-  rewrite wireRgnKindRoundtrip knd in
-  rewrite sym (appendAssociative (encodeList encodeBlockArg args) (encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) rest) in
-  rewrite wireListRoundtrip laws encodeBlockArg decodeBlockArg (wireBlockArgRoundtrip laws) args ((encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) ++ rest) in
-  rewrite sym (appendAssociative (encodeList (encodePair encodeNat encodeNat) decls) (encodeList encodeNat ss ++ encodeNat tm) rest) in
-  rewrite wireListRoundtrip laws (encodePair encodeNat encodeNat) (decodePair decodeNat decodeNat)
-            (wirePairRoundtrip encodeNat decodeNat encodeNat decodeNat laws.natLaw laws.natLaw) decls ((encodeList encodeNat ss ++ encodeNat tm) ++ rest) in
-  rewrite sym (appendAssociative (encodeList encodeNat ss) (encodeNat tm) rest) in
-  rewrite wireListRoundtrip laws encodeNat decodeNat laws.natLaw ss (encodeNat tm ++ rest) in
-  rewrite laws.natLaw tm rest in Refl
+wireRegionRoundtrip : (rn : RegionNode) -> Either WireError (Reads Wire.encodeRegion Wire.decodeRegion rn)
+wireRegionRoundtrip (MkRegionNode rid par knd args decls ss tm) = do
+  parent <- wireMaybeRoundtrip natReads par
+  params <- wireListRoundtrip wireBlockArgRoundtrip args
+  declared <- wireListRoundtrip (wirePairRoundtrip natReads natReads) decls
+  stmts <- wireListRoundtrip natReads ss
+  Right (Back (\rest =>
+    rewrite ahead (nat rid) (encodeMaybe encodeNat par ++ [rgnKindCode knd] ++ encodeList encodeBlockArg args ++ encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) rest in
+    rewrite ahead parent ([rgnKindCode knd] ++ encodeList encodeBlockArg args ++ encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) rest in
+    rewrite wireRgnKindRoundtrip knd in
+    rewrite ahead params (encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) rest in
+    rewrite ahead declared (encodeList encodeNat ss ++ encodeNat tm) rest in
+    rewrite ahead stmts (encodeNat tm) rest in
+    rewrite decodeNatLaw tm rest in Refl))
 
 public export
-0 wireFnBodyRoundtrip : (0 laws : WirePrimLaws) -> (fg : FnGraph) -> (0 ok : CanonNodes fg.nodes) ->
-                        (rest : List Bits8) ->
-                        decodeFnBody (encodeFnBody fg ++ rest) = Right (fg, rest)
-wireFnBodyRoundtrip laws (MkFnGraph nm rt root nds rgs) ok rest =
-  rewrite sym (appendAssociative (encodeString nm) (encodeTy rt ++ encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest) in
-  rewrite wireStringRoundtrip laws nm ((encodeTy rt ++ encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) ++ rest) in
-  rewrite sym (appendAssociative (encodeTy rt) (encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest) in
-  rewrite wireTyRoundtrip laws rt ((encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) ++ rest) in
-  rewrite sym (appendAssociative (encodeNat root) (encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest) in
-  rewrite laws.natLaw root ((encodeList encodeNode nds ++ encodeList encodeRegion rgs) ++ rest) in
-  rewrite sym (appendAssociative (encodeList encodeNode nds) (encodeList encodeRegion rgs) rest) in
-  rewrite wireListPredRoundtrip laws encodeNode decodeNode (wireNodeRoundtrip laws) nds ok (encodeList encodeRegion rgs ++ rest) in
-  rewrite wireListRoundtrip laws encodeRegion decodeRegion (wireRegionRoundtrip laws) rgs rest in Refl
+wireFnBodyRoundtrip : (fg : FnGraph) -> Either WireError (Reads Wire.encodeFnBody Wire.decodeFnBody fg)
+wireFnBodyRoundtrip (MkFnGraph nm rt root nds rgs) = do
+  name <- wireStringRoundtrip nm
+  ty <- wireTyRoundtrip rt
+  nodes <- wireListRoundtrip wireNodeRoundtrip nds
+  regions <- wireListRoundtrip wireRegionRoundtrip rgs
+  Right (Back (\rest =>
+    rewrite ahead name (encodeTy rt ++ encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest in
+    rewrite ahead ty (encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest in
+    rewrite ahead (nat root) (encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest in
+    rewrite ahead nodes (encodeList encodeRegion rgs) rest in
+    rewrite back regions rest in Refl))
 
 ||| The node type supplies each reduction's accumulator when decoding.
 public export
-0 wireFnRoundtrip : (0 laws : WirePrimLaws) -> (fg : FnGraph) -> (0 ok : CanonNodes fg.nodes) ->
-                    decodeFn (encodeFn fg) = Right fg
-wireFnRoundtrip laws fg ok =
-  rewrite sym (appendNilRightNeutral (encodeFnBody fg)) in
-  rewrite wireFnBodyRoundtrip laws fg ok [] in Refl
+wireFnRoundtrip : (fg : FnGraph) -> Either WireError (Proven (decodeFn (encodeFn fg) = Right fg))
+wireFnRoundtrip fg = do
+  body <- wireFnBodyRoundtrip fg
+  Right (Because (rewrite sym (appendNilRightNeutral (encodeFnBody fg)) in rewrite back body [] in Refl))
 
 public export
-0 wireModuleRoundtrip : (0 laws : WirePrimLaws) -> (m : UIRModule) -> (0 ok : CanonFns m.fns) ->
-                        decodeModule (encodeModule m) = Right m
-wireModuleRoundtrip laws (MkUIRModule entry sums closures fns) ok =
-  let 0 sumLaw : (s : (Nat, List (List Ty))) -> (r : List Bits8) ->
-                 decodeSumDecl (encodeSumDecl s ++ r) = Right (s, r)
-      sumLaw = wirePairRoundtrip encodeNat decodeNat
-                 (encodeList (encodeList encodeTy)) (decodeList (decodeList decodeTy))
-                 laws.natLaw
-                 (wireListRoundtrip laws (encodeList encodeTy) (decodeList decodeTy)
-                   (wireListRoundtrip laws encodeTy decodeTy (wireTyRoundtrip laws)))
-  in rewrite wireStringRoundtrip laws entry (encodeList encodeSumDecl sums ++ encodeList encodeClosSig closures ++ encodeNat (length fns) ++ encodeListElems encodeFnBody fns) in
-     rewrite wireListRoundtrip laws encodeSumDecl decodeSumDecl sumLaw sums (encodeList encodeClosSig closures ++ encodeNat (length fns) ++ encodeListElems encodeFnBody fns) in
-     rewrite wireListRoundtrip laws encodeClosSig decodeClosSig (wireClosSigRoundtrip laws) closures (encodeNat (length fns) ++ encodeListElems encodeFnBody fns) in
-     rewrite laws.natLaw (length fns) (encodeListElems encodeFnBody fns) in
-     rewrite sym (appendNilRightNeutral (encodeListElems encodeFnBody fns)) in
-     rewrite wireListElemsPredRoundtrip encodeFnBody decodeFnBody (wireFnBodyRoundtrip laws) fns ok [] in Refl
+wireModuleRoundtrip : (m : UIRModule) -> Either WireError (Proven (decodeModule (encodeModule m) = Right m))
+wireModuleRoundtrip (MkUIRModule entry sums closures fns) = do
+  name <- wireStringRoundtrip entry
+  products <- wireListRoundtrip (wirePairRoundtrip natReads (wireListRoundtrip (wireListRoundtrip wireTyRoundtrip))) sums
+  families <- wireListRoundtrip wireClosSigRoundtrip closures
+  Because bodies <- wireListElemsRoundtrip wireFnBodyRoundtrip fns
+  Right (Because (
+    rewrite back name (encodeList encodeSumDecl sums ++ encodeList encodeClosSig closures ++ encodeNat (length fns) ++ encodeListElems encodeFnBody fns) in
+    rewrite back products (encodeList encodeClosSig closures ++ encodeNat (length fns) ++ encodeListElems encodeFnBody fns) in
+    rewrite back families (encodeNat (length fns) ++ encodeListElems encodeFnBody fns) in
+    rewrite decodeNatLaw (length fns) (encodeListElems encodeFnBody fns) in
+    rewrite sym (appendNilRightNeutral (encodeListElems encodeFnBody fns)) in
+    rewrite bodies [] in Refl))
 
--- Converse canonicality proofs (`decode bs = Right (x, rest) -> encode x ++ rest = bs`)
+-- Converse canonicality: whatever a decoder answers is written back as the bytes it took
 
-public export
-0 readWirePrefixCanon : (k : ContainerKind) -> (pref, bs, rest : List Bits8) ->
-                        readWirePrefix k pref bs = Right rest -> pref ++ rest = bs
-readWirePrefixCanon _ [] _ _ Refl = Refl
-readWirePrefixCanon _ (_ :: _) [] _ prf = absurd prf
-readWirePrefixCanon k (x :: xs) (b :: bs) rest prf with (decEq x b)
-  _ | No _   = absurd prf
-  _ | Yes eq = rewrite eq in cong (b ::) (readWirePrefixCanon k xs bs rest prf)
+0 answered : Yields p m -> m = Right x -> p x
+answered (Gave ok) Refl = ok
+
+0 join : (as : List Bits8) -> {0 mid : List Bits8} -> as ++ mid = bs -> cs ++ rest = mid -> (as ++ cs) ++ rest = bs
+join as first Refl = trans (sym (appendAssociative as cs rest)) first
+
+0 tagged : {0 mid, tail : List Bits8} -> b :: mid = bs -> tail = mid -> b :: tail = bs
+tagged first Refl = first
 
 public export
-0 decodeByteCanon : (bs : List Bits8) -> (b : Bits8) -> (rest : List Bits8) ->
-                    decodeByte bs = Right (b, rest) -> encodeByte b ++ rest = bs
-decodeByteCanon [] _ _ prf = absurd prf
-decodeByteCanon (_ :: _) _ _ Refl = Refl
+0 decodeByteCanon : Canonical Wire.encodeByte Wire.decodeByte
+decodeByteCanon []       = Failed
+decodeByteCanon (_ :: _) = Gave Refl
 
 public export
-0 decodeBoolCanon : (bs : List Bits8) -> (x : Bool) -> (rest : List Bits8) ->
-                    decodeBool bs = Right (x, rest) -> encodeBool x ++ rest = bs
-decodeBoolCanon [] _ _ prf = absurd prf
-decodeBoolCanon (b :: bs) x rest prf with (decEq b 0)
-  _ | Yes eq = case prf of Refl => rewrite eq in Refl
+0 decodeBoolCanon : Canonical Wire.encodeBool Wire.decodeBool
+decodeBoolCanon [] = Failed
+decodeBoolCanon (b :: bs) with (decEq b 0)
+  _ | Yes eq = Gave (cong (:: bs) (sym eq))
   _ | No _ with (decEq b 1)
-    _ | Yes eq = case prf of Refl => rewrite eq in Refl
-    _ | No _   = absurd prf
+    _ | Yes eq = Gave (cong (:: bs) (sym eq))
+    _ | No _   = Failed
 
 public export
 0 decodeTagCanon :
-  (k : TagKind) -> (code : a -> Bits8) -> (fromCode : Bits8 -> Maybe a) ->
+  {0 k : TagKind} -> {code : a -> Bits8} -> {fromCode : Bits8 -> Maybe a} ->
   (0 canon : (b : Bits8) -> (x : a) -> fromCode b = Just x -> code x = b) ->
-  (bs : List Bits8) -> (x : a) -> (rest : List Bits8) ->
-  decodeTag k fromCode bs = Right (x, rest) -> code x :: rest = bs
-decodeTagCanon _ _ _ _ [] _ _ prf = absurd prf
-decodeTagCanon _ code fromCode canon (b :: bs) x rest prf with (fromCode b) proof hit
-  _ | Nothing = absurd prf
-  _ | Just y  = case prf of Refl => rewrite canon b y hit in Refl
+  Canonical (\x => [code x]) (decodeTag k fromCode)
+decodeTagCanon _ [] = Failed
+decodeTagCanon canon (b :: bs) with (fromCode b) proof hit
+  _ | Nothing = Failed
+  _ | Just x  = Gave (cong (:: bs) (canon b x hit))
 
 public export
-0 decodeOpCanon : (bs : List Bits8) -> (o : Op) -> (rest : List Bits8) ->
-                  decodeTag TagOp UOp.Op.opFromCode bs = Right (o, rest) -> opCode o :: rest = bs
-decodeOpCanon = decodeTagCanon TagOp opCode UOp.Op.opFromCode opFromCodeCanon
+0 decodeOpCanon : Canonical (\o => [opCode o]) (Wire.decodeTag TagOp UOp.Op.opFromCode)
+decodeOpCanon = decodeTagCanon opFromCodeCanon
 
 public export
-0 decodePairCanon :
-  {0 e : Type} ->
-  (encA : a -> List Bits8) -> (decA : List Bits8 -> Either e (a, List Bits8)) ->
-  (encB : b -> List Bits8) -> (decB : List Bits8 -> Either e (b, List Bits8)) ->
-  (0 canonA : (bs : List Bits8) -> (x : a) -> (r : List Bits8) -> decA bs = Right (x, r) -> encA x ++ r = bs) ->
-  (0 canonB : (bs : List Bits8) -> (y : b) -> (r : List Bits8) -> decB bs = Right (y, r) -> encB y ++ r = bs) ->
-  (bs : List Bits8) -> (p : (a, b)) -> (rest : List Bits8) ->
-  decodePair decA decB bs = Right (p, rest) -> encodePair encA encB p ++ rest = bs
-decodePairCanon encA decA encB decB canonA canonB bs p rest prf with (decA bs) proof hA
-  _ | Left _ = absurd prf
-  _ | Right (x, r1) with (decB r1) proof hB
-    _ | Left _ = absurd prf
-    _ | Right (y, r2) =
-      case prf of
-        Refl =>
-          rewrite sym (appendAssociative (encA x) (encB y) r2) in
-          rewrite canonB r1 y r2 hB in
-          canonA bs x r1 hA
+0 decodePairCanon : {encA : a -> List Bits8} -> Canonical encA decA -> Canonical encB decB ->
+                    Canonical (encodePair encA encB) (decodePair decA decB)
+decodePairCanon canonA canonB bs =
+  andThen (canonA bs) $ \(x, r1), ex =>
+  andThen (canonB r1) $ \(y, _), ey => Gave $ join (encA x) ex ey
 
 public export
-0 decodeMaybeCanon :
-  (enc : a -> List Bits8) -> (dec : List Bits8 -> Either WireError (a, List Bits8)) ->
-  (0 canon : (bs : List Bits8) -> (x : a) -> (r : List Bits8) -> dec bs = Right (x, r) -> enc x ++ r = bs) ->
-  (bs : List Bits8) -> (m : Maybe a) -> (rest : List Bits8) ->
-  decodeMaybe dec bs = Right (m, rest) -> encodeMaybe enc m ++ rest = bs
-decodeMaybeCanon _ _ _ [] _ _ prf = absurd prf
-decodeMaybeCanon enc dec canon (b :: bs) m rest prf with (decEq b 0)
-  _ | Yes eq = case prf of Refl => rewrite eq in Refl
+0 decodeMaybeCanon : {enc : a -> List Bits8} -> Canonical enc dec -> Canonical (encodeMaybe enc) (decodeMaybe dec)
+decodeMaybeCanon _ [] = Failed
+decodeMaybeCanon canon (b :: bs) with (decEq b 0)
+  _ | Yes eq = Gave (cong (:: bs) (sym eq))
   _ | No _ with (decEq b 1)
-    _ | No _ = absurd prf
-    _ | Yes eq with (dec bs) proof hX
-      _ | Left _ = absurd prf
-      _ | Right (x, r1) = case prf of Refl => rewrite eq in cong (1 ::) (canon bs x r1 hX)
+    _ | Yes eq = andThen (canon bs) $ \(_, _), ex => Gave $ cons (sym eq) ex
+    _ | No _   = Failed
+
+WroteAll : (a -> List Bits8) -> Nat -> List Bits8 -> (List a, List Bits8) -> Type
+WroteAll enc n bs (xs, rest) = (length xs = n, encodeListElems enc xs ++ rest = bs)
+
+0 decodeListElemsCanon : {enc : a -> List Bits8} -> Canonical enc dec ->
+                         (n : _) -> (bs : List Bits8) -> Yields (WroteAll enc n bs) (decodeListElems dec n bs)
+decodeListElemsCanon _ Z _ = Gave (Refl, Refl)
+decodeListElemsCanon canon (S k) bs =
+  andThen (canon bs) $ \(x, r1), ex =>
+  andThen (decodeListElemsCanon canon k r1) $ \(_, _), (len, exs) => Gave (cong S len, join (enc x) ex exs)
 
 public export
-0 decodeListElemsCanon :
-  {0 e : Type} ->
-  (enc : a -> List Bits8) -> (dec : List Bits8 -> Either e (a, List Bits8)) ->
-  (0 canon : (bs : List Bits8) -> (x : a) -> (r : List Bits8) -> dec bs = Right (x, r) -> enc x ++ r = bs) ->
-  (n : _) -> (bs : List Bits8) -> (xs : List a) -> (rest : List Bits8) ->
-  decodeListElems dec n bs = Right (xs, rest) -> (length xs = n, encodeListElems enc xs ++ rest = bs)
-decodeListElemsCanon _ _ _ Z _ _ _ Refl = (Refl, Refl)
-decodeListElemsCanon enc dec canon (S k) bs xs rest prf with (dec bs) proof hX
-  _ | Left _ = absurd prf
-  _ | Right (x, r1) with (decodeListElems dec k r1) proof hXs
-    _ | Left _ = absurd prf
-    _ | Right (ys, r2) =
-      case prf of
-        Refl =>
-          let (lenEq, bytesEq) = decodeListElemsCanon enc dec canon k r1 ys rest hXs
-          in (cong S lenEq,
-              rewrite sym (appendAssociative (enc x) (encodeListElems enc ys) rest) in
-              rewrite bytesEq in canon bs x r1 hX)
+0 decodeListCanon : {enc : a -> List Bits8} -> Canonical enc dec -> Canonical (encodeList enc) (decodeList dec)
+decodeListCanon canon bs =
+  andThen (decodeNatCanon bs) $ \(n, r1), en =>
+  implies (decodeListElemsCanon canon n r1) $ \(_, _), (len, exs) => rewrite len in join (encodeNat n) en exs
 
 public export
-0 decodeListCanon :
-  (0 canon : WirePrimCanon) ->
-  (enc : a -> List Bits8) -> (dec : List Bits8 -> Either WireError (a, List Bits8)) ->
-  (0 elemCanon : (bs : List Bits8) -> (x : a) -> (r : List Bits8) -> dec bs = Right (x, r) -> enc x ++ r = bs) ->
-  (bs : List Bits8) -> (xs : List a) -> (rest : List Bits8) ->
-  decodeList dec bs = Right (xs, rest) -> encodeList enc xs ++ rest = bs
-decodeListCanon canon enc dec elemCanon bs xs rest prf with (decodeNat bs) proof hN
-  _ | Left _ = absurd prf
-  _ | Right (n, r1) =
-    let (lenEq, elemsEq) = decodeListElemsCanon enc dec elemCanon n r1 xs rest prf
-    in rewrite lenEq in
-       rewrite sym (appendAssociative (encodeNat n) (encodeListElems enc xs) rest) in
-       rewrite elemsEq in
-       canon.natCanon bs n r1 hN
+0 decodeStringCanon : Canonical Wire.encodeString Wire.decodeString
+decodeStringCanon bs = readAsCanon encodeString _ bs
 
-public export
-0 decodeStringCanon : (0 canon : WirePrimCanon) -> (bs : List Bits8) -> (s : String) -> (rest : List Bits8) ->
-                      decodeString bs = Right (s, rest) -> encodeString s ++ rest = bs
-decodeStringCanon canon bs s rest prf with (decodeList decodeChar bs) proof hL
-  _ | Left _ = absurd prf
-  _ | Right (cs, r1) =
-    case prf of
-      Refl =>
-        rewrite canon.unpackPack cs in
-        decodeListCanon canon encodeChar decodeChar canon.charCanon bs cs r1 hL
+WroteTy : List Bits8 -> (Ty, Subset (List Bits8) p) -> Type
+WroteTy bs (t, Element r _) = encodeTyOnto t r = bs
 
-0 decodeNatBoundAuxCanon :
-  (bs : List Bits8) -> (res : Either WireError (Nat, List Bits8)) ->
-  (0 eq : decodeNat bs = res) -> (n : _) -> (r : List Bits8) ->
-  (0 q : LTE (length r) (length bs)) ->
-  decodeNatBoundAux bs res eq = Right (n, Element r q) ->
-  decodeNat bs = Right (n, r)
-decodeNatBoundAuxCanon _ (Left _)        _  _ _ _ prf = absurd prf
-decodeNatBoundAuxCanon _ (Right (_, _))  eq _ _ _ prf = case prf of Refl => eq
-
-0 decodeNatBoundCanon :
-  (0 canon : WirePrimCanon) -> (bs : List Bits8) -> (n : _) -> (r : List Bits8) ->
-  (0 q : LTE (length r) (length bs)) ->
-  decodeNatBound bs = Right (n, Element r q) ->
-  encodeNat n ++ r = bs
-decodeNatBoundCanon canon bs n r q prf =
-  canon.natCanon bs n r (decodeNatBoundAuxCanon bs (decodeNat bs) Refl n r q prf)
-
-0 decodeB64BoundAuxCanon :
-  (bs : List Bits8) -> (res : Either WireError (Bits64, List Bits8)) ->
-  (0 eq : decodeBits64LE bs = res) -> (v : Bits64) -> (r : List Bits8) ->
-  (0 q : LTE (length r) (length bs)) ->
-  decodeBits64LEBoundAux bs res eq = Right (v, Element r q) ->
-  decodeBits64LE bs = Right (v, r)
-decodeB64BoundAuxCanon _ (Left _)        _  _ _ _ prf = absurd prf
-decodeB64BoundAuxCanon _ (Right (_, _))  eq _ _ _ prf = case prf of Refl => eq
-
-0 decodeB64BoundCanon :
-  (0 canon : WirePrimCanon) -> (bs : List Bits8) -> (v : Bits64) -> (r : List Bits8) ->
-  (0 q : LTE (length r) (length bs)) ->
-  decodeBits64LEBound bs = Right (v, Element r q) ->
-  encodeBits64LE v ++ r = bs
-decodeB64BoundCanon canon bs v r q prf =
-  canon.b64Canon bs v r (decodeB64BoundAuxCanon bs (decodeBits64LE bs) Refl v r q prf)
-
-0 stepDecodeTyListCanon :
-  (n : _) -> (bs : List Bits8) ->
-  (rec : (y : List Bits8) -> LT (length y) (length bs) -> SizeAccessible y) ->
-  (ts : List Ty) -> (r : List Bits8) -> (0 q : LTE (length r) (length bs)) ->
-  decodeTyListAcc (S n) bs (Access rec) = Right (ts, Element r q) ->
-  (0 ihHead : (t : Ty) -> (r1 : List Bits8) -> (0 p1 : LT (length r1) (length bs)) ->
-              decodeTyAcc bs (Access rec) = Right (t, Element r1 p1) -> encodeTyOnto t r1 = bs) ->
-  (0 ihTail : (r1 : List Bits8) -> (0 p1 : LT (length r1) (length bs)) ->
-              (xs : List Ty) -> (r2 : List Bits8) -> (0 q2 : LTE (length r2) (length r1)) ->
-              decodeTyListAcc n r1 (rec r1 p1) = Right (xs, Element r2 q2) ->
-              (length xs = n, encodeTyElemsOnto xs r2 = r1)) ->
-  (length ts = S n, encodeTyElemsOnto ts r = bs)
-stepDecodeTyListCanon n bs rec ts r q prf ihHead ihTail with (decodeTyAcc bs (Access rec)) proof hT
-  _ | Left _ = absurd prf
-  _ | Right (t, Element r1 p1) with (decodeTyListAcc n r1 (rec r1 p1)) proof hTs
-    _ | Left _ = absurd prf
-    _ | Right (xs, Element r2 q2) = case prf of
-      Refl =>
-        let (lenEq, tailEq) = ihTail r1 p1 xs r q2 hTs
-        in (cong S lenEq, rewrite tailEq in ihHead t r1 p1 Refl)
+WroteTys : Nat -> List Bits8 -> (List Ty, Subset (List Bits8) p) -> Type
+WroteTys n bs (ts, Element r _) = (length ts = n, encodeTyElemsOnto ts r = bs)
 
 mutual
-  0 decodeTyAccCanon :
-    (0 canon : WirePrimCanon) -> (bs : List Bits8) -> (acc : SizeAccessible bs) ->
-    (t : Ty) -> (r : List Bits8) -> (0 p : LT (length r) (length bs)) ->
-    decodeTyAcc bs acc = Right (t, Element r p) -> encodeTyOnto t r = bs
-  decodeTyAccCanon _ [] _ _ _ _ prf = absurd prf
-  decodeTyAccCanon canon (tag :: rest) (Access rec) t r p prf with (tyTagFromCode tag) proof hit
-    _ | Nothing = absurd prf
-    _ | Just TyTUnit     = case prf of Refl => rewrite tyTagFromCodeCanon tag TyTUnit hit in Refl
-    _ | Just TyTBool     = case prf of Refl => rewrite tyTagFromCodeCanon tag TyTBool hit in Refl
-    _ | Just TyTF64      = case prf of Refl => rewrite tyTagFromCodeCanon tag TyTF64 hit in Refl
-    _ | Just TyTChar     = case prf of Refl => rewrite tyTagFromCodeCanon tag TyTChar hit in Refl
-    _ | Just TyTBig      = case prf of Refl => rewrite tyTagFromCodeCanon tag TyTBig hit in Refl
-    _ | Just TyTStr      = case prf of Refl => rewrite tyTagFromCodeCanon tag TyTStr hit in Refl
-    _ | Just TyTBuilder  = case prf of Refl => rewrite tyTagFromCodeCanon tag TyTBuilder hit in Refl
-    _ | Just TyTBuffer   = case prf of Refl => rewrite tyTagFromCodeCanon tag TyTBuffer hit in Refl
-    _ | Just TyTReuseTok = case prf of Refl => rewrite tyTagFromCodeCanon tag TyTReuseTok hit in Refl
-    _ | Just TyTF32      = case prf of Refl => rewrite tyTagFromCodeCanon tag TyTF32 hit in Refl
-    _ | Just TyTF16      = case prf of Refl => rewrite tyTagFromCodeCanon tag TyTF16 hit in Refl
-    _ | Just TyTBF16     = case prf of Refl => rewrite tyTagFromCodeCanon tag TyTBF16 hit in Refl
-    _ | Just TyTF8E4M3   = case prf of Refl => rewrite tyTagFromCodeCanon tag TyTF8E4M3 hit in Refl
-    _ | Just TyTF8E5M2   = case prf of Refl => rewrite tyTagFromCodeCanon tag TyTF8E5M2 hit in Refl
+  0 decodeTyAccCanon : (bs : List Bits8) -> (acc : SizeAccessible bs) -> Yields (WroteTy bs) (decodeTyAcc bs acc)
+  decodeTyAccCanon [] _ = Failed
+  decodeTyAccCanon (tag :: rest) (Access rec) with (tyTagFromCode tag) proof hit
+    _ | Nothing = Failed
+    _ | Just TyTUnit     = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTUnit hit))
+    _ | Just TyTBool     = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTBool hit))
+    _ | Just TyTF64      = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTF64 hit))
+    _ | Just TyTChar     = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTChar hit))
+    _ | Just TyTBig      = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTBig hit))
+    _ | Just TyTStr      = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTStr hit))
+    _ | Just TyTBuilder  = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTBuilder hit))
+    _ | Just TyTBuffer   = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTBuffer hit))
+    _ | Just TyTReuseTok = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTReuseTok hit))
+    _ | Just TyTF32      = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTF32 hit))
+    _ | Just TyTF16      = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTF16 hit))
+    _ | Just TyTBF16     = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTBF16 hit))
+    _ | Just TyTF8E4M3   = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTF8E4M3 hit))
+    _ | Just TyTF8E5M2   = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTF8E5M2 hit))
     _ | Just TyTInt with (rest)
-      _ | [] = absurd prf
+      _ | [] = Failed
       _ | b1 :: r1 with (widthFromCode b1) proof hw
-        _ | Nothing = absurd prf
+        _ | Nothing = Failed
         _ | Just w with (r1)
-          _ | [] = absurd prf
+          _ | [] = Failed
           _ | b2 :: r2 with (signedFromCode b2) proof hs
-            _ | Nothing = absurd prf
-            _ | Just s = case prf of
-              Refl =>
-                rewrite tyTagFromCodeCanon tag TyTInt hit in
-                rewrite widthFromCodeCanon b1 w hw in
-                rewrite signedFromCodeCanon b2 s hs in Refl
-    _ | Just TyTSum with (decodeNatBound rest) proof hN
-      _ | Left _ = absurd prf
-      _ | Right (sid, Element r1 q) = case prf of
-        Refl =>
-          rewrite tyTagFromCodeCanon tag TyTSum hit in
-          cong (tag ::) (decodeNatBoundCanon canon rest sid r1 q hN)
-    _ | Just TyTProd with (decodeNatBound rest) proof hN
-      _ | Left _ = absurd prf
-      _ | Right (n, Element r1 q) with (decodeTyListAcc n r1 (rec r1 (LTESucc q))) proof hL
-        _ | Left _ = absurd prf
-        _ | Right (ts, Element r2 q2) = case prf of
-          Refl =>
-            let (lenEq, bytesEq) = decodeTyListAccCanon canon n r1 (rec r1 (LTESucc q)) ts r2 q2 hL
-            in rewrite tyTagFromCodeCanon tag TyTProd hit in
-               rewrite lenEq in
-               rewrite bytesEq in
-               cong (tag ::) (decodeNatBoundCanon canon rest n r1 q hN)
-    _ | Just TyTArray with (decodeNatBound rest) proof hN
-      _ | Left _ = absurd prf
-      _ | Right (rk, Element r1 q) with (decodeTyAcc r1 (rec r1 (LTESucc q))) proof hA
-        _ | Left _ = absurd prf
-        _ | Right (el, Element r2 p2) = case prf of
-          Refl =>
-            rewrite tyTagFromCodeCanon tag TyTArray hit in
-            rewrite decodeTyAccCanon canon r1 (rec r1 (LTESucc q)) el r2 p2 hA in
-            cong (tag ::) (decodeNatBoundCanon canon rest rk r1 q hN)
-    _ | Just TyTLArray with (decodeNatBound rest) proof hN
-      _ | Left _ = absurd prf
-      _ | Right (rk, Element r1 q) with (decodeTyAcc r1 (rec r1 (LTESucc q))) proof hA
-        _ | Left _ = absurd prf
-        _ | Right (el, Element r2 p2) = case prf of
-          Refl =>
-            rewrite tyTagFromCodeCanon tag TyTLArray hit in
-            rewrite decodeTyAccCanon canon r1 (rec r1 (LTESucc q)) el r2 p2 hA in
-            cong (tag ::) (decodeNatBoundCanon canon rest rk r1 q hN)
-    _ | Just TyTIORef with (decodeTyAcc rest (rec rest (LTESucc reflexive))) proof hA
-      _ | Left _ = absurd prf
-      _ | Right (el, Element r1 p1) = case prf of
-        Refl =>
-          rewrite tyTagFromCodeCanon tag TyTIORef hit in
-          cong (tag ::) (decodeTyAccCanon canon rest (rec rest (LTESucc reflexive)) el r1 p1 hA)
-    _ | Just TyTIOArray with (decodeTyAcc rest (rec rest (LTESucc reflexive))) proof hA
-      _ | Left _ = absurd prf
-      _ | Right (el, Element r1 p1) = case prf of
-        Refl =>
-          rewrite tyTagFromCodeCanon tag TyTIOArray hit in
-          cong (tag ::) (decodeTyAccCanon canon rest (rec rest (LTESucc reflexive)) el r1 p1 hA)
-    _ | Just TyTClosure with (decodeNatBound rest) proof hN
-      _ | Left _ = absurd prf
-      _ | Right (cid, Element r1 q) = case prf of
-        Refl =>
-          rewrite tyTagFromCodeCanon tag TyTClosure hit in
-          cong (tag ::) (decodeNatBoundCanon canon rest cid r1 q hN)
-    _ | Just TyTMemo with (decodeTyAcc rest (rec rest (LTESucc reflexive))) proof hA
-      _ | Left _ = absurd prf
-      _ | Right (el, Element r1 p1) = case prf of
-        Refl =>
-          rewrite tyTagFromCodeCanon tag TyTMemo hit in
-          cong (tag ::) (decodeTyAccCanon canon rest (rec rest (LTESucc reflexive)) el r1 p1 hA)
-    _ | Just TyTHolePtr with (decodeTyAcc rest (rec rest (LTESucc reflexive))) proof hA
-      _ | Left _ = absurd prf
-      _ | Right (el, Element r1 p1) = case prf of
-        Refl =>
-          rewrite tyTagFromCodeCanon tag TyTHolePtr hit in
-          cong (tag ::) (decodeTyAccCanon canon rest (rec rest (LTESucc reflexive)) el r1 p1 hA)
+            _ | Nothing = Failed
+            _ | Just s = Gave $
+              rewrite tyTagFromCodeCanon tag TyTInt hit in
+              rewrite widthFromCodeCanon b1 w hw in
+              rewrite signedFromCodeCanon b2 s hs in Refl
     _ | Just TyTPacked4 with (rest)
-      _ | [] = absurd prf
+      _ | [] = Failed
       _ | b1 :: r1 with (packed4Decode b1) proof hk
-        _ | Nothing = absurd prf
-        _ | Just k = case prf of
-          Refl =>
-            rewrite tyTagFromCodeCanon tag TyTPacked4 hit in
-            rewrite packed4DecodeCanon b1 k hk in Refl
-    _ | Just TyTVec with (decodeNatBound rest) proof hN
-      _ | Left _ = absurd prf
-      _ | Right (n, Element r1 q) with (decodeTyAcc r1 (rec r1 (LTESucc q))) proof hA
-        _ | Left _ = absurd prf
-        _ | Right (el, Element r2 p2) = case prf of
-          Refl =>
-            rewrite tyTagFromCodeCanon tag TyTVec hit in
-            rewrite decodeTyAccCanon canon r1 (rec r1 (LTESucc q)) el r2 p2 hA in
-            cong (tag ::) (decodeNatBoundCanon canon rest n r1 q hN)
-    _ | Just TyTFin with (decodeBits64LEBound rest) proof hB
-      _ | Left _ = absurd prf
-      _ | Right (b, Element r1 q) = case prf of
-        Refl =>
-          rewrite tyTagFromCodeCanon tag TyTFin hit in
-          cong (tag ::) (decodeB64BoundCanon canon rest b r1 q hB)
+        _ | Nothing = Failed
+        _ | Just k = Gave (cong2 (\t, p => t :: p :: r1) (tyTagFromCodeCanon tag TyTPacked4 hit) (packed4DecodeCanon b1 k hk))
+    _ | Just TyTProd =
+      andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(n, Element r1 q), en =>
+      andThen (decodeTyListAccCanon n r1 (rec r1 (LTESucc q))) $ \(ts, Element r2 _), (len, ets) =>
+      Gave $ cons (tyTagFromCodeCanon tag TyTProd hit) (trans (cong (\k => encodeNat k ++ encodeTyElemsOnto ts r2) len) (trans (cong (encodeNat n ++) ets) en))
+    _ | Just TyTSum =
+      andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(_, Element _ _), en =>
+      Gave $ cons (tyTagFromCodeCanon tag TyTSum hit) en
+    _ | Just TyTClosure =
+      andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(_, Element _ _), en =>
+      Gave $ cons (tyTagFromCodeCanon tag TyTClosure hit) en
+    _ | Just TyTArray =
+      andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(n, Element r1 q), en =>
+      andThen (decodeTyAccCanon r1 (rec r1 (LTESucc q))) $ \(_, Element _ _), et =>
+      Gave $ cons (tyTagFromCodeCanon tag TyTArray hit) (trans (cong (encodeNat n ++) et) en)
+    _ | Just TyTLArray =
+      andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(n, Element r1 q), en =>
+      andThen (decodeTyAccCanon r1 (rec r1 (LTESucc q))) $ \(_, Element _ _), et =>
+      Gave $ cons (tyTagFromCodeCanon tag TyTLArray hit) (trans (cong (encodeNat n ++) et) en)
+    _ | Just TyTVec =
+      andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(n, Element r1 q), en =>
+      andThen (decodeTyAccCanon r1 (rec r1 (LTESucc q))) $ \(_, Element _ _), et =>
+      Gave $ cons (tyTagFromCodeCanon tag TyTVec hit) (trans (cong (encodeNat n ++) et) en)
+    _ | Just TyTIORef =
+      andThen (decodeTyAccCanon rest (rec rest (LTESucc reflexive))) $ \(_, Element _ _), et =>
+      Gave $ cons (tyTagFromCodeCanon tag TyTIORef hit) et
+    _ | Just TyTIOArray =
+      andThen (decodeTyAccCanon rest (rec rest (LTESucc reflexive))) $ \(_, Element _ _), et =>
+      Gave $ cons (tyTagFromCodeCanon tag TyTIOArray hit) et
+    _ | Just TyTMemo =
+      andThen (decodeTyAccCanon rest (rec rest (LTESucc reflexive))) $ \(_, Element _ _), et =>
+      Gave $ cons (tyTagFromCodeCanon tag TyTMemo hit) et
+    _ | Just TyTHolePtr =
+      andThen (decodeTyAccCanon rest (rec rest (LTESucc reflexive))) $ \(_, Element _ _), et =>
+      Gave $ cons (tyTagFromCodeCanon tag TyTHolePtr hit) et
+    _ | Just TyTFin =
+      andThen (boundedCanon (decodeBits64LE rest) (decodeBits64LECanon rest)) $ \(_, Element _ _), en =>
+      Gave $ cons (tyTagFromCodeCanon tag TyTFin hit) en
 
-  0 decodeTyListAccCanon :
-    (0 canon : WirePrimCanon) -> (n : _) -> (bs : List Bits8) -> (acc : SizeAccessible bs) ->
-    (ts : List Ty) -> (r : List Bits8) -> (0 q : LTE (length r) (length bs)) ->
-    decodeTyListAcc n bs acc = Right (ts, Element r q) ->
-    (length ts = n, encodeTyElemsOnto ts r = bs)
-  decodeTyListAccCanon _ Z _ _ _ _ _ Refl = (Refl, Refl)
-  decodeTyListAccCanon canon (S n) bs acc@(Access rec) ts r q prf =
-    stepDecodeTyListCanon n bs rec ts r q prf
-      (\t, r1, p1, hT => decodeTyAccCanon canon bs acc t r1 p1 hT)
-      (\r1, p1, xs, r2, q2, hTs => decodeTyListAccCanon canon n r1 (rec r1 p1) xs r2 q2 hTs)
-
-public export
-0 decodeTyCanon : (0 canon : WirePrimCanon) -> (bs : List Bits8) -> (t : Ty) -> (rest : List Bits8) ->
-                  decodeTy bs = Right (t, rest) -> encodeTy t ++ rest = bs
-decodeTyCanon canon bs t rest prf with (decodeTyAcc bs (sizeAccessible bs)) proof hA
-  _ | Left _ = absurd prf
-  _ | Right (t', Element r p) = case prf of
-    Refl =>
-      rewrite encodeTyOntoApp t' r in
-      decodeTyAccCanon canon bs (sizeAccessible bs) t' r p hA
-
-public export
-0 decodeLocCanon : (0 canon : WirePrimCanon) -> (bs : List Bits8) -> (l : Loc) -> (rest : List Bits8) ->
-                   decodeLoc bs = Right (l, rest) -> encodeLoc l ++ rest = bs
-decodeLocCanon canon bs l rest prf with (decodeString bs) proof hF
-  _ | Left _ = absurd prf
-  _ | Right (f, r1) with (decodeNat r1) proof hLn
-    _ | Left _ = absurd prf
-    _ | Right (ln, r2) with (decodeNat r2) proof hCl
-      _ | Left _ = absurd prf
-      _ | Right (cl, r3) = case prf of
-        Refl =>
-          rewrite sym (appendAssociative (encodeString f) (encodeNat ln ++ encodeNat cl) r3) in
-          rewrite sym (appendAssociative (encodeNat ln) (encodeNat cl) r3) in
-          rewrite canon.natCanon r2 cl r3 hCl in
-          rewrite canon.natCanon r1 ln r2 hLn in
-          decodeStringCanon canon bs f r1 hF
+  0 decodeTyListAccCanon : (n : _) -> (bs : List Bits8) -> (acc : SizeAccessible bs) ->
+                           Yields (WroteTys n bs) (decodeTyListAcc n bs acc)
+  decodeTyListAccCanon Z _ _ = Gave (Refl, Refl)
+  decodeTyListAccCanon (S n) bs acc@(Access rec) =
+    andThen (decodeTyAccCanon bs acc) $ \(t, Element r1 p1), et =>
+    andThen (decodeTyListAccCanon n r1 (rec r1 p1)) $ \(_, Element _ _), (len, ets) =>
+    Gave (cong S len, trans (cong (encodeTyOnto t) ets) et)
 
 public export
-0 decodeConstCanon : (0 canon : WirePrimCanon) -> (bs : List Bits8) -> (c : ConstVal) -> (rest : List Bits8) ->
-                     decodeConst bs = Right (c, rest) -> (CanonConst c, encodeConst c ++ rest = bs)
-decodeConstCanon canon bs c rest prf with (decodeTag TagConst constTagFromCode bs) proof hTag
-  _ | Left _ = absurd prf
-  _ | Right (CTUnit, r0) = case prf of
-    Refl => ((), decodeTagCanon TagConst constTagCode constTagFromCode constTagFromCodeCanon bs CTUnit r0 hTag)
-  _ | Right (CTBool, r0) with (decodeBool r0) proof hB
-    _ | Left _ = absurd prf
-    _ | Right (b, r1) = case prf of
-      Refl => ((), rewrite decodeBoolCanon r0 b r1 hB in
-                   decodeTagCanon TagConst constTagCode constTagFromCode constTagFromCodeCanon bs CTBool r0 hTag)
-  _ | Right (CTBits, r0) with (decodeTag TagWidth widthFromCode r0) proof hW
-    _ | Left _ = absurd prf
-    _ | Right (w, r1) with (decodeTag TagSigned signedFromCode r1) proof hS
-      _ | Left _ = absurd prf
-      _ | Right (s, r2) with (decodeInteger r2) proof hI
-        _ | Left _ = absurd prf
-        _ | Right (n, r3) with (decEq n (maskBits w n))
-          _ | No _ = absurd prf
-          _ | Yes eq = case prf of
-            Refl =>
-              (sym eq,
-               rewrite sym eq in
-               rewrite canon.intCanon r2 n r3 hI in
-               rewrite decodeTagCanon TagSigned signedCode signedFromCode signedFromCodeCanon r1 s r2 hS in
-               rewrite decodeTagCanon TagWidth widthCode widthFromCode widthFromCodeCanon r0 w r1 hW in
-               decodeTagCanon TagConst constTagCode constTagFromCode constTagFromCodeCanon bs CTBits r0 hTag)
-  _ | Right (CTF64, r0) with (decodeBits64LE r0) proof hF
-    _ | Left _ = absurd prf
-    _ | Right (bits, r1) = case prf of
-      Refl => ((), rewrite canon.b64Canon r0 bits r1 hF in
-                   decodeTagCanon TagConst constTagCode constTagFromCode constTagFromCodeCanon bs CTF64 r0 hTag)
-  _ | Right (CTChar, r0) with (decodeChar r0) proof hC
-    _ | Left _ = absurd prf
-    _ | Right (ch, r1) = case prf of
-      Refl => ((), rewrite canon.charCanon r0 ch r1 hC in
-                   decodeTagCanon TagConst constTagCode constTagFromCode constTagFromCodeCanon bs CTChar r0 hTag)
-  _ | Right (CTBig, r0) with (decodeInteger r0) proof hI
-    _ | Left _ = absurd prf
-    _ | Right (n, r1) = case prf of
-      Refl => ((), rewrite canon.intCanon r0 n r1 hI in
-                   decodeTagCanon TagConst constTagCode constTagFromCode constTagFromCodeCanon bs CTBig r0 hTag)
-  _ | Right (CTStr, r0) with (decodeString r0) proof hS
-    _ | Left _ = absurd prf
-    _ | Right (s, r1) = case prf of
-      Refl => ((), rewrite decodeStringCanon canon r0 s r1 hS in
-                   decodeTagCanon TagConst constTagCode constTagFromCode constTagFromCodeCanon bs CTStr r0 hTag)
-  _ | Right (CTAtom, r0) with (decodeNat r0) proof hS
-    _ | Left _ = absurd prf
-    _ | Right (s, r1) with (decodeNat r1) proof hC
-      _ | Left _ = absurd prf
-      _ | Right (ct, r2) = case prf of
-        Refl =>
-          ((),
-           rewrite sym (appendAssociative (encodeNat s) (encodeNat ct) r2) in
-           rewrite canon.natCanon r1 ct r2 hC in
-           rewrite canon.natCanon r0 s r1 hS in
-           decodeTagCanon TagConst constTagCode constTagFromCode constTagFromCodeCanon bs CTAtom r0 hTag)
-  _ | Right (CTFin, r0) with (decodeBits64LE r0) proof hB
-    _ | Left _ = absurd prf
-    _ | Right (b, r1) with (decodeBits64LE r1) proof hV
-      _ | Left _ = absurd prf
-      _ | Right (v, r2) = case prf of
-        Refl =>
-          ((),
-           rewrite sym (appendAssociative (encodeBits64LE b) (encodeBits64LE v) r2) in
-           rewrite canon.b64Canon r1 v r2 hV in
-           rewrite canon.b64Canon r0 b r1 hB in
-           decodeTagCanon TagConst constTagCode constTagFromCode constTagFromCodeCanon bs CTFin r0 hTag)
+0 decodeTyCanon : Canonical Wire.encodeTy Wire.decodeTy
+decodeTyCanon bs =
+  andThen (decodeTyAccCanon bs (sizeAccessible bs)) $ \(t, Element r _), et => Gave $ trans (encodeTyOntoApp t r) et
 
 public export
-0 decodeHoleKindCanon : (0 canon : WirePrimCanon) -> (bs : List Bits8) -> (hk : HoleKind) -> (rest : List Bits8) ->
-                        decodeHoleKind bs = Right (hk, rest) -> encodeHoleKind hk ++ rest = bs
-decodeHoleKindCanon _ [] _ _ prf = absurd prf
-decodeHoleKindCanon canon (b :: bs) hk rest prf with (decEq b 0)
-  _ | Yes eq = case prf of Refl => rewrite eq in Refl
+0 decodeLocCanon : Canonical Wire.encodeLoc Wire.decodeLoc
+decodeLocCanon bs =
+  andThen (decodeStringCanon bs) $ \(file, r1), ef =>
+  andThen (decodeNatCanon r1) $ \(line, r2), el =>
+  andThen (decodeNatCanon r2) $ \(_, _), ec => Gave $ join (encodeString file) ef (join (encodeNat line) el ec)
+
+WroteConst : List Bits8 -> (ConstVal, List Bits8) -> Type
+WroteConst bs (c, rest) = (CanonConst c, encodeConst c ++ rest = bs)
+
+0 checkedCanon : (w : Width) -> (s : Signedness) -> (n : Integer) -> (rest : List Bits8) ->
+                 (bits : Dec (n = maskBits w n)) ->
+                 constTagCode CTBits :: widthCode w :: signedCode s :: encodeInteger n ++ rest = bs ->
+                 Yields (WroteConst bs) (checkCanonBitsDec w s n rest bits)
+checkedCanon w s n rest (Yes eq) all = Gave (sym eq, rewrite sym eq in all)
+checkedCanon _ _ _ _    (No _)   _   = Failed
+
+public export
+0 decodeConstCanon : (bs : List Bits8) -> Yields (WroteConst bs) (decodeConst bs)
+decodeConstCanon bs = andThen (decodeTagCanon constTagFromCodeCanon bs) $ \(tag, r0), e0 => case tag of
+  CTUnit => Gave ((), e0)
+  CTBool => andThen (decodeBoolCanon r0) $ \(_, _), e => Gave ((), tagged e0 e)
+  CTBits =>
+    andThen (decodeTagCanon widthFromCodeCanon r0) $ \(w, r1), ew =>
+    andThen (decodeTagCanon signedFromCodeCanon r1) $ \(s, r2), es =>
+    andThen (decodeIntegerCanon r2) $ \(n, r3), en =>
+    checkedCanon w s n r3 _ (tagged e0 (tagged ew (tagged es en)))
+  CTF64  => andThen (decodeBits64LECanon r0) $ \(_, _), e => Gave ((), tagged e0 e)
+  CTChar => andThen (decodeCharCanon r0) $ \(_, _), e => Gave ((), tagged e0 e)
+  CTBig  => andThen (decodeIntegerCanon r0) $ \(_, _), e => Gave ((), tagged e0 e)
+  CTStr  => andThen (decodeStringCanon r0) $ \(_, _), e => Gave ((), tagged e0 e)
+  CTAtom =>
+    andThen (decodeNatCanon r0) $ \(s, r1), es =>
+    andThen (decodeNatCanon r1) $ \(_, _), ec => Gave ((), tagged e0 (join (encodeNat s) es ec))
+  CTFin  =>
+    andThen (decodeBits64LECanon r0) $ \(b, r1), eb =>
+    andThen (decodeBits64LECanon r1) $ \(_, _), ev => Gave ((), tagged e0 (join (encodeBits64LE b) eb ev))
+
+public export
+0 decodeHoleKindCanon : Canonical Wire.encodeHoleKind Wire.decodeHoleKind
+decodeHoleKindCanon [] = Failed
+decodeHoleKindCanon (b :: bs) with (decEq b 0)
+  _ | Yes eq = Gave (cong (:: bs) (sym eq))
   _ | No _ with (decEq b 1)
-    _ | Yes eq with (decodeNat bs) proof hI
-      _ | Left _ = absurd prf
-      _ | Right (i, r1) = case prf of Refl => rewrite eq in cong (1 ::) (canon.natCanon bs i r1 hI)
+    _ | Yes eq = andThen (decodeNatCanon bs) $ \(_, _), ei => Gave $ cons (sym eq) ei
     _ | No _ with (decEq b 2)
-      _ | Yes eq = case prf of Refl => rewrite eq in Refl
+      _ | Yes eq = Gave (cong (:: bs) (sym eq))
       _ | No _ with (decEq b 3)
-        _ | Yes eq = case prf of Refl => rewrite eq in Refl
-        _ | No _   = absurd prf
+        _ | Yes eq = Gave (cong (:: bs) (sym eq))
+        _ | No _   = Failed
 
-0 openFormationCanon : (m : Bits64) -> (r : List Bits8) -> (fm : Formation) -> (rest : List Bits8) ->
-                       openFormation m r = Right (fm, rest) -> (r = rest, encodeFormation fm = 2 :: encodeBits64LE m)
-openFormationCanon m r fm rest prf with (m == 0)
-  _ | True  = absurd prf
-  _ | False = case prf of Refl => (Refl, Refl)
-
-public export
-0 decodeFormationCanon : (0 canon : WirePrimCanon) -> (bs : List Bits8) -> (fm : Formation) -> (rest : List Bits8) ->
-                         decodeFormation bs = Right (fm, rest) -> encodeFormation fm ++ rest = bs
-decodeFormationCanon _ [] _ _ prf = absurd prf
-decodeFormationCanon canon (b :: bs) fm rest prf with (decEq b 0)
-  _ | Yes eq = case prf of Refl => rewrite eq in Refl
-  _ | No _ with (decEq b 1)
-    _ | Yes eq = case prf of Refl => rewrite eq in Refl
-    _ | No _ with (decEq b 2)
-      _ | No _ = absurd prf
-      _ | Yes eq with (decodeBits64LE bs) proof hM
-        _ | Left _ = absurd prf
-        _ | Right (m, r1) =
-          let (rEq, fEq) = openFormationCanon m r1 fm rest prf
-          in rewrite fEq in rewrite eq in rewrite sym rEq in cong (2 ::) (canon.b64Canon bs m r1 hM)
+0 openFormationCanon : (m : Bits64) -> (rest : List Bits8) -> encodeBits64LE m ++ rest = bs ->
+                       Yields (Wrote Wire.encodeFormation (2 :: bs)) (openFormation m rest)
+openFormationCanon m rest em with (m == 0)
+  _ | True  = Failed
+  _ | False = Gave (cong (2 ::) em)
 
 public export
-0 decodeReusePlanCanon : (0 canon : WirePrimCanon) -> (bs : List Bits8) -> (pl : ReusePlan) -> (rest : List Bits8) ->
-                         decodeReusePlan bs = Right (pl, rest) -> encodeReusePlan pl ++ rest = bs
-decodeReusePlanCanon _ [] _ _ prf = absurd prf
-decodeReusePlanCanon canon (b :: bs) pl rest prf with (decEq b 0)
-  _ | Yes eq with (decodeBits64LE bs) proof hM
-    _ | Left _ = absurd prf
-    _ | Right (m, r1) = case prf of Refl => rewrite eq in cong (0 ::) (canon.b64Canon bs m r1 hM)
+0 decodeFormationCanon : Canonical Wire.encodeFormation Wire.decodeFormation
+decodeFormationCanon [] = Failed
+decodeFormationCanon (b :: bs) with (decEq b 0)
+  _ | Yes eq = Gave (cong (:: bs) (sym eq))
   _ | No _ with (decEq b 1)
-    _ | Yes eq = case prf of Refl => rewrite eq in Refl
+    _ | Yes eq = Gave (cong (:: bs) (sym eq))
     _ | No _ with (decEq b 2)
-      _ | Yes eq with (decodeBits64LE bs) proof hM
-        _ | Left _ = absurd prf
-        _ | Right (m, r1) = case prf of Refl => rewrite eq in cong (2 ::) (canon.b64Canon bs m r1 hM)
+      _ | Yes eq = rewrite eq in andThen (decodeBits64LECanon bs) $ \(m, r1), em => openFormationCanon m r1 em
+      _ | No _   = Failed
+
+public export
+0 decodeReusePlanCanon : Canonical Wire.encodeReusePlan Wire.decodeReusePlan
+decodeReusePlanCanon [] = Failed
+decodeReusePlanCanon (b :: bs) with (decEq b 0)
+  _ | Yes eq = andThen (decodeBits64LECanon bs) $ \(_, _), em => Gave $ cons (sym eq) em
+  _ | No _ with (decEq b 1)
+    _ | Yes eq = Gave (cong (:: bs) (sym eq))
+    _ | No _ with (decEq b 2)
+      _ | Yes eq = andThen (decodeBits64LECanon bs) $ \(_, _), em => Gave $ cons (sym eq) em
       _ | No _ with (decEq b 3)
-        _ | Yes eq with (decodeBits64LE bs) proof hK
-          _ | Left _ = absurd prf
-          _ | Right (k, r1) with (decodeBits64LE r1) proof hH
-            _ | Left _ = absurd prf
-            _ | Right (h, r2) = case prf of
-              Refl => rewrite eq in
-                rewrite sym (appendAssociative (encodeBits64LE k) (encodeBits64LE h) r2) in
-                rewrite canon.b64Canon r1 h r2 hH in
-                cong (3 ::) (canon.b64Canon bs k r1 hK)
+        _ | Yes eq =
+          andThen (decodeBits64LECanon bs) $ \(k, r1), ek =>
+          andThen (decodeBits64LECanon r1) $ \(_, _), eh => Gave $ cons (sym eq) (join (encodeBits64LE k) ek eh)
         _ | No _ with (decEq b 4)
-          _ | No _ = absurd prf
-          _ | Yes eq with (decodeBits64LE bs) proof hK
-            _ | Left _ = absurd prf
-            _ | Right (k, r1) with (decodeBits64LE r1) proof hH
-              _ | Left _ = absurd prf
-              _ | Right (h, r2) = case prf of
-                Refl => rewrite eq in
-                  rewrite sym (appendAssociative (encodeBits64LE k) (encodeBits64LE h) r2) in
-                  rewrite canon.b64Canon r1 h r2 hH in
-                  cong (4 ::) (canon.b64Canon bs k r1 hK)
+          _ | No _ = Failed
+          _ | Yes eq =
+            andThen (decodeBits64LECanon bs) $ \(k, r1), ek =>
+            andThen (decodeBits64LECanon r1) $ \(_, _), eh => Gave $ cons (sym eq) (join (encodeBits64LE k) ek eh)
 
 0 scalarStepFields : (ac : AcOp) -> (t : Ty) -> (step : ScalarStep) ->
                      scalarStep ac t = Just step -> (step.operation = ac, step.stateTy = t)
@@ -1196,337 +898,141 @@ scalarStepFields ac t step prf with (decideReduceTyping ac t)
   _ | Nothing = absurd prf
   _ | Just ok = case prf of Refl => (Refl, Refl)
 
+public export
+WroteFields : Op -> List Bits8 -> (Instruction, List Bits8) -> Type
+WroteFields op bs (ins, rest) = (instructionOp ins = op, CanonInstr ins, encodeFields ins ++ rest = bs)
+
 ||| Full instruction-field converse canonicality across all 38 opcodes, connecting
 ||| every sub-enum `*FromCodeCanon` theorem, `symFromCodeCanon`, and `decodeAluOpCanon`.
 public export
-0 decodeFieldsCanon :
-  (0 canon : WirePrimCanon) -> (op : Op) -> (bs : List Bits8) ->
-  (ins : Instruction) -> (rest : List Bits8) ->
-  decodeFields op bs = Right (ins, rest) ->
-  (instructionOp ins = op, CanonInstr ins, encodeFields ins ++ rest = bs)
-decodeFieldsCanon _ OpWhere      _ _ _ Refl = (Refl, (), Refl)
-decodeFieldsCanon _ OpTag        _ _ _ Refl = (Refl, (), Refl)
-decodeFieldsCanon _ OpApply      _ _ _ Refl = (Refl, (), Refl)
-decodeFieldsCanon _ OpArrayIndex _ _ _ Refl = (Refl, (), Refl)
-decodeFieldsCanon _ OpDup        _ _ _ Refl = (Refl, (), Refl)
-decodeFieldsCanon _ OpIsUnique   _ _ _ Refl = (Refl, (), Refl)
-decodeFieldsCanon _ OpReturn     _ _ _ Refl = (Refl, (), Refl)
-decodeFieldsCanon _ OpLoad       _ _ _ Refl = (Refl, (), Refl)
-decodeFieldsCanon _ OpStore      _ _ _ Refl = (Refl, (), Refl)
-decodeFieldsCanon canon OpReset bs ins rest prf with (decodeByte bs) proof hB
-  _ | Left _ = absurd prf
-  _ | Right (tag, r0) with (decEq tag 0)
-    _ | Yes eq = case prf of
-      Refl => (Refl, (), decodeByteCanon bs 0 r0 (rewrite sym eq in hB))
-    _ | No _ with (decEq tag 1)
-      _ | No _ = absurd prf
-      _ | Yes eq with (decodeNat r0) proof hS
-        _ | Left _ = absurd prf
-        _ | Right (s, r1) with (decodeNat r1) proof hC
-          _ | Left _ = absurd prf
-          _ | Right (c, r2) = case prf of
-            Refl =>
-              (Refl, (),
-               rewrite sym (appendAssociative (encodeNat s) (encodeNat c) r2) in
-               rewrite canon.natCanon r1 c r2 hC in
-               rewrite canon.natCanon r0 s r1 hS in
-               decodeByteCanon bs 1 r0 (rewrite sym eq in hB))
-decodeFieldsCanon canon OpConst bs ins rest prf with (decodeConst bs) proof hC
-  _ | Left _ = absurd prf
-  _ | Right (c, r1) = case prf of
-    Refl =>
-      let (okC, eqC) = decodeConstCanon canon bs c r1 hC
-      in (Refl, okC, eqC)
-decodeFieldsCanon _ OpAlu bs ins rest prf with (decodeAluOp bs) proof hA
-  _ | Left _ = absurd prf
-  _ | Right (a, r1) = case prf of Refl => (Refl, (), decodeAluOpCanon bs a r1 hA)
-decodeFieldsCanon _ OpCast bs ins rest prf with (decodeTag TagCast castOpFromCode bs) proof hC
-  _ | Left _ = absurd prf
-  _ | Right (c, r1) = case prf of
-    Refl => (Refl, (), decodeTagCanon TagCast castOpCode castOpFromCode castOpFromCodeCanon bs c r1 hC)
-decodeFieldsCanon canon OpGuard bs ins rest prf with (decodeTag TagGuard guardKindFromCode bs) proof hG
-  _ | Left _ = absurd prf
-  _ | Right (g, r1) with (decodeTag TagCrash crashCauseFromCode r1) proof hC
-    _ | Left _ = absurd prf
-    _ | Right (c, r2) with (decodeLoc r2) proof hL
-      _ | Left _ = absurd prf
-      _ | Right (l, r3) = case prf of
-        Refl =>
-          (Refl, (),
-           rewrite decodeLocCanon canon r2 l r3 hL in
-           rewrite decodeTagCanon TagCrash crashCauseCode crashCauseFromCode crashCauseFromCodeCanon r1 c r2 hC in
-           decodeTagCanon TagGuard guardKindCode guardKindFromCode guardKindFromCodeCanon bs g r1 hG)
-decodeFieldsCanon canon OpCrash bs ins rest prf with (decodeTag TagCrash crashCauseFromCode bs) proof hC
-  _ | Left _ = absurd prf
-  _ | Right (c, r1) with (decodeLoc r1) proof hL
-    _ | Left _ = absurd prf
-    _ | Right (l, r2) = case prf of
-      Refl =>
-        (Refl, (),
-         rewrite decodeLocCanon canon r1 l r2 hL in
-         decodeTagCanon TagCrash crashCauseCode crashCauseFromCode crashCauseFromCodeCanon bs c r1 hC)
-decodeFieldsCanon canon OpCall bs ins rest prf with (decodeString bs) proof hS
-  _ | Left _ = absurd prf
-  _ | Right (nm, r1) = case prf of Refl => (Refl, (), decodeStringCanon canon bs nm r1 hS)
-decodeFieldsCanon canon OpTailCall bs ins rest prf with (decodeString bs) proof hS
-  _ | Left _ = absurd prf
-  _ | Right (nm, r1) = case prf of Refl => (Refl, (), decodeStringCanon canon bs nm r1 hS)
-decodeFieldsCanon canon OpExtCall bs ins rest prf with (decodeByte bs) proof hB
-  _ | Left _ = absurd prf
-  _ | Right (tag, r1) with (decEq tag 0)
-    _ | Yes eq with (decodeString r1) proof hK
-      _ | Left _ = absurd prf
-      _ | Right (key, r2) = case prf of
-        Refl =>
-          (Refl, (),
-           rewrite decodeStringCanon canon r1 key r2 hK in
-           decodeByteCanon bs 0 r1 (rewrite sym eq in hB))
-    _ | No _ with (decEq tag 1)
-      _ | No _ = absurd prf
-      _ | Yes eq with (decodeTag TagBuiltinSym symFromCode r1) proof hS
-        _ | Left _ = absurd prf
-        _ | Right (s, r2) = case prf of
-          Refl =>
-            (Refl, (),
-             rewrite decodeTagCanon TagBuiltinSym symCode symFromCode symFromCodeCanon r1 s r2 hS in
-             decodeByteCanon bs 1 r1 (rewrite sym eq in hB))
-decodeFieldsCanon canon OpJump bs ins rest prf with (decodeNat bs) proof hR
-  _ | Left _ = absurd prf
-  _ | Right (r, r1) = case prf of Refl => (Refl, (), canon.natCanon bs r r1 hR)
-decodeFieldsCanon canon OpSwitch bs ins rest prf with (decodeList (decodePair decodeInteger decodeNat) bs) proof hA
-  _ | Left _ = absurd prf
-  _ | Right (arms, r1) with (decodeNat r1) proof hD
-    _ | Left _ = absurd prf
-    _ | Right (d, r2) = case prf of
-      Refl =>
-        (Refl, (),
-         rewrite sym (appendAssociative (encodeList (encodePair encodeInteger encodeNat) arms) (encodeNat d) r2) in
-         rewrite canon.natCanon r1 d r2 hD in
-         decodeListCanon canon (encodePair encodeInteger encodeNat) (decodePair decodeInteger decodeNat)
-           (decodePairCanon encodeInteger decodeInteger encodeNat decodeNat canon.intCanon canon.natCanon)
-           bs arms r1 hA)
-decodeFieldsCanon canon OpCon bs ins rest prf with (decodeNat bs) proof hS
-  _ | Left _ = absurd prf
-  _ | Right (s, r1) with (decodeNat r1) proof hC
-    _ | Left _ = absurd prf
-    _ | Right (c, r2) with (decodeFormation r2) proof hM
-      _ | Left _ = absurd prf
-      _ | Right (m, r3) = case prf of
-        Refl =>
-          (Refl, (),
-           rewrite sym (appendAssociative (encodeNat s) (encodeNat c ++ encodeFormation m) r3) in
-           rewrite sym (appendAssociative (encodeNat c) (encodeFormation m) r3) in
-           rewrite decodeFormationCanon canon r2 m r3 hM in
-           rewrite canon.natCanon r1 c r2 hC in
-           canon.natCanon bs s r1 hS)
-decodeFieldsCanon canon OpField bs ins rest prf with (decodeNat bs) proof hS
-  _ | Left _ = absurd prf
-  _ | Right (s, r1) with (decodeNat r1) proof hC
-    _ | Left _ = absurd prf
-    _ | Right (c, r2) with (decodeNat r2) proof hF
-      _ | Left _ = absurd prf
-      _ | Right (f, r3) = case prf of
-        Refl =>
-          (Refl, (),
-           rewrite sym (appendAssociative (encodeNat s) (encodeNat c ++ encodeNat f) r3) in
-           rewrite sym (appendAssociative (encodeNat c) (encodeNat f) r3) in
-           rewrite canon.natCanon r2 f r3 hF in
-           rewrite canon.natCanon r1 c r2 hC in
-           canon.natCanon bs s r1 hS)
-decodeFieldsCanon canon OpLambda bs ins rest prf with (decodeNat bs) proof hC
-  _ | Left _ = absurd prf
-  _ | Right (c, r1) with (decodeNat r1) proof hR
-    _ | Left _ = absurd prf
-    _ | Right (r, r2) = case prf of
-      Refl =>
-        (Refl, (),
-         rewrite sym (appendAssociative (encodeNat c) (encodeNat r) r2) in
-         rewrite canon.natCanon r1 r r2 hR in
-         canon.natCanon bs c r1 hC)
-decodeFieldsCanon canon OpMemoDelay bs ins rest prf with (decodeBool bs) proof hB
-  _ | Left _ = absurd prf
-  _ | Right (b, r1) with (decodeNat r1) proof hR
-    _ | Left _ = absurd prf
-    _ | Right (r, r2) = case prf of
-      Refl =>
-        (Refl, (),
-         rewrite sym (appendAssociative (encodeBool b) (encodeNat r) r2) in
-         rewrite canon.natCanon r1 r r2 hR in
-         decodeBoolCanon bs b r1 hB)
-decodeFieldsCanon canon OpMemoForce bs ins rest prf with (decodeLoc bs) proof hL
-  _ | Left _ = absurd prf
-  _ | Right (l, r1) = case prf of Refl => (Refl, (), decodeLocCanon canon bs l r1 hL)
-decodeFieldsCanon canon OpArrayBuild bs ins rest prf with (decodeNat bs) proof hK
-  _ | Left _ = absurd prf
-  _ | Right (rk, r1) with (decodeNat r1) proof hR
-    _ | Left _ = absurd prf
-    _ | Right (r, r2) = case prf of
-      Refl =>
-        (Refl, (),
-         rewrite sym (appendAssociative (encodeNat rk) (encodeNat r) r2) in
-         rewrite canon.natCanon r1 r r2 hR in
-         canon.natCanon bs rk r1 hK)
-decodeFieldsCanon canon OpArrayView bs ins rest prf with (decodeNat bs) proof hK
-  _ | Left _ = absurd prf
-  _ | Right (rk, r1) = case prf of Refl => (Refl, (), canon.natCanon bs rk r1 hK)
-decodeFieldsCanon canon OpRange bs ins rest prf with (decodeTag TagAxis axisKindFromCode bs) proof hA
-  _ | Left _ = absurd prf
-  _ | Right (ax, r1) with (decodeNat r1) proof hR
-    _ | Left _ = absurd prf
-    _ | Right (r, r2) = case prf of
-      Refl =>
-        (Refl, (),
-         rewrite canon.natCanon r1 r r2 hR in
-         decodeTagCanon TagAxis axisKindCode axisKindFromCode axisKindFromCodeCanon bs ax r1 hA)
-decodeFieldsCanon canon OpReduce bs ins rest prf with (decodeTag TagAcOp acOpFromCode bs) proof hAc
-  _ | Left _ = absurd prf
+0 decodeFieldsCanon : (op : Op) -> (bs : List Bits8) -> Yields (WroteFields op bs) (decodeFields op bs)
+decodeFieldsCanon OpWhere      _ = Gave (Refl, (), Refl)
+decodeFieldsCanon OpTag        _ = Gave (Refl, (), Refl)
+decodeFieldsCanon OpApply      _ = Gave (Refl, (), Refl)
+decodeFieldsCanon OpArrayIndex _ = Gave (Refl, (), Refl)
+decodeFieldsCanon OpDup        _ = Gave (Refl, (), Refl)
+decodeFieldsCanon OpIsUnique   _ = Gave (Refl, (), Refl)
+decodeFieldsCanon OpReturn     _ = Gave (Refl, (), Refl)
+decodeFieldsCanon OpLoad       _ = Gave (Refl, (), Refl)
+decodeFieldsCanon OpStore      _ = Gave (Refl, (), Refl)
+decodeFieldsCanon OpReset [] = Failed
+decodeFieldsCanon OpReset (tag :: r0) with (decEq tag 0)
+  _ | Yes eq = Gave (Refl, (), cong (:: r0) (sym eq))
+  _ | No _ with (decEq tag 1)
+    _ | No _ = Failed
+    _ | Yes eq =
+      andThen (decodeNatCanon r0) $ \(s, r1), es =>
+      andThen (decodeNatCanon r1) $ \(_, _), ec => Gave (Refl, (), cons (sym eq) (join (encodeNat s) es ec))
+decodeFieldsCanon OpConst bs = andThen (decodeConstCanon bs) $ \(_, _), (ok, e) => Gave (Refl, ok, e)
+decodeFieldsCanon OpAlu bs with (decodeAluOp bs) proof hA
+  _ | Left _ = Failed
+  _ | Right (a, r1) = Gave (Refl, (), decodeAluOpCanon bs a r1 hA)
+decodeFieldsCanon OpCast bs = andThen (decodeTagCanon castOpFromCodeCanon bs) $ \(_, _), e => Gave (Refl, (), e)
+decodeFieldsCanon OpGuard bs =
+  andThen (decodeTagCanon guardKindFromCodeCanon bs) $ \(_, r1), eg =>
+  andThen (decodeTagCanon crashCauseFromCodeCanon r1) $ \(_, r2), ec =>
+  andThen (decodeLocCanon r2) $ \(_, _), el => Gave (Refl, (), tagged eg (tagged ec el))
+decodeFieldsCanon OpCrash bs =
+  andThen (decodeTagCanon crashCauseFromCodeCanon bs) $ \(_, r1), ec =>
+  andThen (decodeLocCanon r1) $ \(_, _), el => Gave (Refl, (), tagged ec el)
+decodeFieldsCanon OpCall bs = andThen (decodeStringCanon bs) $ \(_, _), e => Gave (Refl, (), e)
+decodeFieldsCanon OpTailCall bs = andThen (decodeStringCanon bs) $ \(_, _), e => Gave (Refl, (), e)
+decodeFieldsCanon OpExtCall [] = Failed
+decodeFieldsCanon OpExtCall (tag :: r1) with (decEq tag 0)
+  _ | Yes eq = andThen (decodeStringCanon r1) $ \(_, _), ek => Gave (Refl, (), cons (sym eq) ek)
+  _ | No _ with (decEq tag 1)
+    _ | No _ = Failed
+    _ | Yes eq = andThen (decodeTagCanon symFromCodeCanon r1) $ \(_, _), es => Gave (Refl, (), cons (sym eq) es)
+decodeFieldsCanon OpJump bs = andThen (decodeNatCanon bs) $ \(_, _), e => Gave (Refl, (), e)
+decodeFieldsCanon OpSwitch bs =
+  andThen (decodeListCanon (decodePairCanon decodeIntegerCanon decodeNatCanon) bs) $ \(arms, r1), ea =>
+  andThen (decodeNatCanon r1) $ \(_, _), ed =>
+  Gave (Refl, (), join (encodeList (encodePair encodeInteger encodeNat) arms) ea ed)
+decodeFieldsCanon OpCon bs =
+  andThen (decodeNatCanon bs) $ \(s, r1), es =>
+  andThen (decodeNatCanon r1) $ \(c, r2), ec =>
+  andThen (decodeFormationCanon r2) $ \(_, _), em => Gave (Refl, (), join (encodeNat s) es (join (encodeNat c) ec em))
+decodeFieldsCanon OpField bs =
+  andThen (decodeNatCanon bs) $ \(s, r1), es =>
+  andThen (decodeNatCanon r1) $ \(c, r2), ec =>
+  andThen (decodeNatCanon r2) $ \(_, _), ef => Gave (Refl, (), join (encodeNat s) es (join (encodeNat c) ec ef))
+decodeFieldsCanon OpLambda bs =
+  andThen (decodeNatCanon bs) $ \(c, r1), ec =>
+  andThen (decodeNatCanon r1) $ \(_, _), er => Gave (Refl, (), join (encodeNat c) ec er)
+decodeFieldsCanon OpMemoDelay bs =
+  andThen (decodeBoolCanon bs) $ \(b, r1), eb =>
+  andThen (decodeNatCanon r1) $ \(_, _), er => Gave (Refl, (), join (encodeBool b) eb er)
+decodeFieldsCanon OpMemoForce bs = andThen (decodeLocCanon bs) $ \(_, _), e => Gave (Refl, (), e)
+decodeFieldsCanon OpArrayBuild bs =
+  andThen (decodeNatCanon bs) $ \(rk, r1), ek =>
+  andThen (decodeNatCanon r1) $ \(_, _), er => Gave (Refl, (), join (encodeNat rk) ek er)
+decodeFieldsCanon OpArrayView bs = andThen (decodeNatCanon bs) $ \(_, _), e => Gave (Refl, (), e)
+decodeFieldsCanon OpRange bs =
+  andThen (decodeTagCanon axisKindFromCodeCanon bs) $ \(_, r1), ea =>
+  andThen (decodeNatCanon r1) $ \(_, _), er => Gave (Refl, (), tagged ea er)
+decodeFieldsCanon OpReduce bs with (decodeTag TagAcOp acOpFromCode bs) proof hAc
+  _ | Left _ = Failed
   _ | Right (ac, r1) with (decodeTag TagFpContract fpFromCode r1) proof hFp
-    _ | Left _ = absurd prf
+    _ | Left _ = Failed
     _ | Right (fp, more) with (decodeTy more) proof hTy
-      _ | Left _ = absurd prf
+      _ | Left _ = Failed
       _ | Right (t, tail) with (decodeNat tail) proof hR
-        _ | Left _ = absurd prf
+        _ | Left _ = Failed
         _ | Right (r, r2) with (scalarStep ac t) proof hSt
-          _ | Nothing = absurd prf
-          _ | Just step = case prf of
-            Refl =>
-              let (opEq, tyEq) = scalarStepFields ac t step hSt
-              in (Refl, (),
-                  rewrite opEq in
-                  rewrite tyEq in
-                  rewrite sym (appendAssociative (encodeTyOnto t []) (encodeNat r) rest) in
-                  rewrite canon.natCanon tail r rest hR in
-                  rewrite decodeTyCanon canon more t tail hTy in
-                  rewrite decodeTagCanon TagFpContract fpCode fpFromCode fpFromCodeCanon r1 fp more hFp in
-                  decodeTagCanon TagAcOp acOpCode acOpFromCode acOpFromCodeCanon bs ac r1 hAc)
-decodeFieldsCanon _ OpAlloc bs ins rest prf with (decodeTag TagAlloc allocKindFromCode bs) proof hA
-  _ | Left _ = absurd prf
-  _ | Right (ak, r1) = case prf of
-    Refl => (Refl, (), decodeTagCanon TagAlloc allocKindCode allocKindFromCode allocKindFromCodeCanon bs ak r1 hA)
-decodeFieldsCanon canon OpArrayUpdate bs ins rest prf with (decodeNat bs) proof hR
-  _ | Left _ = absurd prf
-  _ | Right (r, r1) = case prf of Refl => (Refl, (), canon.natCanon bs r r1 hR)
-decodeFieldsCanon _ OpDrop bs ins rest prf with (decodeTag TagDrop dropKindFromCode bs) proof hD
-  _ | Left _ = absurd prf
-  _ | Right (dk, r1) = case prf of
-    Refl => (Refl, (), decodeTagCanon TagDrop dropKindCode dropKindFromCode dropKindFromCodeCanon bs dk r1 hD)
-decodeFieldsCanon canon OpReuse bs ins rest prf with (decodeNat bs) proof hS
-  _ | Left _ = absurd prf
-  _ | Right (s, r1) with (decodeNat r1) proof hC
-    _ | Left _ = absurd prf
-    _ | Right (c, r2) with (decodeReusePlan r2) proof hM
-      _ | Left _ = absurd prf
-      _ | Right (m, r3) = case prf of
-        Refl =>
-          (Refl, (),
-           rewrite sym (appendAssociative (encodeNat s) (encodeNat c ++ encodeReusePlan m) r3) in
-           rewrite sym (appendAssociative (encodeNat c) (encodeReusePlan m) r3) in
-           rewrite decodeReusePlanCanon canon r2 m r3 hM in
-           rewrite canon.natCanon r1 c r2 hC in
-           canon.natCanon bs s r1 hS)
-decodeFieldsCanon canon OpHole bs ins rest prf with (decodeHoleKind bs) proof hH
-  _ | Left _ = absurd prf
-  _ | Right (hk, r1) = case prf of Refl => (Refl, (), decodeHoleKindCanon canon bs hk r1 hH)
-decodeFieldsCanon canon OpFrameOp bs ins rest prf with (decodeTag TagFrame frameKindFromCode bs) proof hF
-  _ | Left _ = absurd prf
-  _ | Right (fk, r1) with (decodeNat r1) proof hN
-    _ | Left _ = absurd prf
-    _ | Right (n, r2) = case prf of
-      Refl =>
-        (Refl, (),
-         rewrite canon.natCanon r1 n r2 hN in
-         decodeTagCanon TagFrame frameKindCode frameKindFromCode frameKindFromCodeCanon bs fk r1 hF)
-decodeFieldsCanon _ OpSync bs ins rest prf with (decodeTag TagSync syncFromCode bs) proof hS
-  _ | Left _ = absurd prf
-  _ | Right (sc, r1) = case prf of
-    Refl => (Refl, (), decodeTagCanon TagSync syncCode syncFromCode syncFromCodeCanon bs sc r1 hS)
-decodeFieldsCanon _ OpExchange bs ins rest prf with (decodeTag TagMemScope memScopeFromCode bs) proof hS
-  _ | Left _ = absurd prf
-  _ | Right (sc, r1) with (decodeTag TagCacheHint cacheHintFromCode r1) proof hC
-    _ | Left _ = absurd prf
-    _ | Right (ch, r2) = case prf of
-      Refl =>
-        (Refl, (),
-         rewrite decodeTagCanon TagCacheHint cacheHintCode cacheHintFromCode cacheHintFromCodeCanon r1 ch r2 hC in
-         decodeTagCanon TagMemScope memScopeCode memScopeFromCode memScopeFromCodeCanon bs sc r1 hS)
-decodeFieldsCanon _ OpShuffle bs ins rest prf with (decodeTag TagShuffle shuffleModeFromCode bs) proof hS
-  _ | Left _ = absurd prf
-  _ | Right (sm, r1) = case prf of
-    Refl => (Refl, (), decodeTagCanon TagShuffle shuffleModeCode shuffleModeFromCode shuffleModeFromCodeCanon bs sm r1 hS)
+          _ | Nothing = Failed
+          _ | Just step =
+            let (opEq, tyEq) = scalarStepFields ac t step hSt
+            in Gave (Refl, (),
+                rewrite opEq in
+                rewrite tyEq in
+                tagged (answered (decodeTagCanon acOpFromCodeCanon bs) hAc) $
+                tagged (answered (decodeTagCanon fpFromCodeCanon r1) hFp) $
+                join (encodeTy t) (answered (decodeTyCanon more) hTy) (answered (decodeNatCanon tail) hR))
+decodeFieldsCanon OpAlloc bs = andThen (decodeTagCanon allocKindFromCodeCanon bs) $ \(_, _), e => Gave (Refl, (), e)
+decodeFieldsCanon OpArrayUpdate bs = andThen (decodeNatCanon bs) $ \(_, _), e => Gave (Refl, (), e)
+decodeFieldsCanon OpDrop bs = andThen (decodeTagCanon dropKindFromCodeCanon bs) $ \(_, _), e => Gave (Refl, (), e)
+decodeFieldsCanon OpReuse bs =
+  andThen (decodeNatCanon bs) $ \(s, r1), es =>
+  andThen (decodeNatCanon r1) $ \(c, r2), ec =>
+  andThen (decodeReusePlanCanon r2) $ \(_, _), em => Gave (Refl, (), join (encodeNat s) es (join (encodeNat c) ec em))
+decodeFieldsCanon OpHole bs = andThen (decodeHoleKindCanon bs) $ \(_, _), e => Gave (Refl, (), e)
+decodeFieldsCanon OpFrameOp bs =
+  andThen (decodeTagCanon frameKindFromCodeCanon bs) $ \(_, r1), ef =>
+  andThen (decodeNatCanon r1) $ \(_, _), en => Gave (Refl, (), tagged ef en)
+decodeFieldsCanon OpSync bs = andThen (decodeTagCanon syncFromCodeCanon bs) $ \(_, _), e => Gave (Refl, (), e)
+decodeFieldsCanon OpExchange bs =
+  andThen (decodeTagCanon memScopeFromCodeCanon bs) $ \(_, r1), es =>
+  andThen (decodeTagCanon cacheHintFromCodeCanon r1) $ \(_, _), ec => Gave (Refl, (), tagged es ec)
+decodeFieldsCanon OpShuffle bs = andThen (decodeTagCanon shuffleModeFromCodeCanon bs) $ \(_, _), e => Gave (Refl, (), e)
 
 public export
-0 decodeParameterCanon : (0 canon : WirePrimCanon) -> (bs : List Bits8) ->
-                         (p : (Ty, OwnershipMode)) -> (rest : List Bits8) ->
-                         decodeParameter bs = Right (p, rest) -> encodeParameter p ++ rest = bs
-decodeParameterCanon canon bs p rest prf with (decodeTy bs) proof hT
-  _ | Left _ = absurd prf
-  _ | Right (ty, r1) with (decodeTag TagOwnership ownershipDecode r1) proof hM
-    _ | Left _ = absurd prf
-    _ | Right (mode, r2) = case prf of
-      Refl =>
-        rewrite sym (appendAssociative (encodeTy ty) [ownershipCode mode] r2) in
-        rewrite decodeTagCanon TagOwnership ownershipCode ownershipDecode ownershipDecodeCanon r1 mode r2 hM in
-        decodeTyCanon canon bs ty r1 hT
+0 decodeParameterCanon : Canonical Wire.encodeParameter Wire.decodeParameter
+decodeParameterCanon bs =
+  andThen (decodeTyCanon bs) $ \(ty, r1), et =>
+  andThen (decodeTagCanon ownershipDecodeCanon r1) $ \(_, _), em => Gave $ join (encodeTy ty) et em
 
 public export
-0 decodeClosSigCanon : (0 canon : WirePrimCanon) -> (bs : List Bits8) ->
-                       (sig : ClosSig) -> (rest : List Bits8) ->
-                       decodeClosSig bs = Right (sig, rest) -> encodeClosSig sig ++ rest = bs
-decodeClosSigCanon canon bs sig rest prf with (decodeList decodeParameter bs) proof hPs
-  _ | Left _ = absurd prf
-  _ | Right (ps, r1) with (decodeTy r1) proof hTy
-    _ | Left _ = absurd prf
-    _ | Right (ty, r2) = case prf of
-      Refl =>
-        rewrite sym (appendAssociative (encodeList encodeParameter ps) (encodeTy ty) r2) in
-        rewrite decodeTyCanon canon r1 ty r2 hTy in
-        decodeListCanon canon encodeParameter decodeParameter (decodeParameterCanon canon) bs ps r1 hPs
+0 decodeClosSigCanon : Canonical Wire.encodeClosSig Wire.decodeClosSig
+decodeClosSigCanon bs =
+  andThen (decodeListCanon decodeParameterCanon bs) $ \(ps, r1), eps =>
+  andThen (decodeTyCanon r1) $ \(_, _), et => Gave $ join (encodeList encodeParameter ps) eps et
 
 public export
-0 decodeBlockArgCanon : (0 canon : WirePrimCanon) -> (bs : List Bits8) ->
-                        (arg : BlockArg) -> (rest : List Bits8) ->
-                        decodeBlockArg bs = Right (arg, rest) -> encodeBlockArg arg ++ rest = bs
-decodeBlockArgCanon canon bs arg rest prf with (decodeNat bs) proof hId
-  _ | Left _ = absurd prf
-  _ | Right (aid, r1) with (decodeParameter r1) proof hP
-    _ | Left _ = absurd prf
-    _ | Right ((ty, mode), r2) = case prf of
-      Refl =>
-        rewrite sym (appendAssociative (encodeNat aid) (encodeParameter (ty, mode)) r2) in
-        rewrite decodeParameterCanon canon r1 (ty, mode) r2 hP in
-        canon.natCanon bs aid r1 hId
+0 decodeBlockArgCanon : Canonical Wire.encodeBlockArg Wire.decodeBlockArg
+decodeBlockArgCanon bs =
+  andThen (decodeNatCanon bs) $ \(arg, r1), ea =>
+  andThen (decodeParameterCanon r1) $ \((_, _), _), ep => Gave $ join (encodeNat arg) ea ep
 
 public export
-0 decodeRegionCanon : (0 canon : WirePrimCanon) -> (bs : List Bits8) ->
-                      (rn : RegionNode) -> (rest : List Bits8) ->
-                      decodeRegion bs = Right (rn, rest) -> encodeRegion rn ++ rest = bs
-decodeRegionCanon canon bs rn rest prf with (decodeNat bs) proof hId
-  _ | Left _ = absurd prf
-  _ | Right (rid, r1) with (decodeMaybe decodeNat r1) proof hPar
-    _ | Left _ = absurd prf
-    _ | Right (par, r2) with (decodeTag TagRgnKind rgnKindFromCode r2) proof hKnd
-      _ | Left _ = absurd prf
-      _ | Right (knd, r3) with (decodeList decodeBlockArg r3) proof hArgs
-        _ | Left _ = absurd prf
-        _ | Right (args, r4) with (decodeList (decodePair decodeNat decodeNat) r4) proof hDecls
-          _ | Left _ = absurd prf
-          _ | Right (decls, r5) with (decodeList decodeNat r5) proof hSs
-            _ | Left _ = absurd prf
-            _ | Right (ss, r6) with (decodeNat r6) proof hTm
-              _ | Left _ = absurd prf
-              _ | Right (tm, r7) = case prf of
-                Refl =>
-                  rewrite sym (appendAssociative (encodeNat rid) (encodeMaybe encodeNat par ++ [rgnKindCode knd] ++ encodeList encodeBlockArg args ++ encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) r7) in
-                  rewrite sym (appendAssociative (encodeMaybe encodeNat par) ([rgnKindCode knd] ++ encodeList encodeBlockArg args ++ encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) r7) in
-                  rewrite sym (appendAssociative (encodeList encodeBlockArg args) (encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) r7) in
-                  rewrite sym (appendAssociative (encodeList (encodePair encodeNat encodeNat) decls) (encodeList encodeNat ss ++ encodeNat tm) r7) in
-                  rewrite sym (appendAssociative (encodeList encodeNat ss) (encodeNat tm) r7) in
-                  rewrite canon.natCanon r6 tm r7 hTm in
-                  rewrite decodeListCanon canon encodeNat decodeNat canon.natCanon r5 ss r6 hSs in
-                  rewrite decodeListCanon canon (encodePair encodeNat encodeNat) (decodePair decodeNat decodeNat)
-                            (decodePairCanon encodeNat decodeNat encodeNat decodeNat canon.natCanon canon.natCanon)
-                            r4 decls r5 hDecls in
-                  rewrite decodeListCanon canon encodeBlockArg decodeBlockArg (decodeBlockArgCanon canon) r3 args r4 hArgs in
-                  rewrite decodeTagCanon TagRgnKind rgnKindCode rgnKindFromCode rgnKindFromCodeCanon r2 knd r3 hKnd in
-                  rewrite decodeMaybeCanon encodeNat decodeNat canon.natCanon r1 par r2 hPar in
-                  canon.natCanon bs rid r1 hId
+0 decodeRegionCanon : Canonical Wire.encodeRegion Wire.decodeRegion
+decodeRegionCanon bs =
+  andThen (decodeNatCanon bs) $ \(rid, r1), e1 =>
+  andThen (decodeMaybeCanon decodeNatCanon r1) $ \(par, r2), e2 =>
+  andThen (decodeTagCanon rgnKindFromCodeCanon r2) $ \(_, r3), e3 =>
+  andThen (decodeListCanon decodeBlockArgCanon r3) $ \(args, r4), e4 =>
+  andThen (decodeListCanon (decodePairCanon decodeNatCanon decodeNatCanon) r4) $ \(decls, r5), e5 =>
+  andThen (decodeListCanon decodeNatCanon r5) $ \(ss, r6), e6 =>
+  andThen (decodeNatCanon r6) $ \(_, _), e7 =>
+  Gave $ join (encodeNat rid) e1 $ join (encodeMaybe encodeNat par) e2 $ tagged e3 $
+  join (encodeList encodeBlockArg args) e4 $ join (encodeList (encodePair encodeNat encodeNat) decls) e5 $
+  join (encodeList encodeNat ss) e6 e7

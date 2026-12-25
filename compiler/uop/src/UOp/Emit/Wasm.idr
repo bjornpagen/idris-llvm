@@ -136,7 +136,7 @@ payloadTy fn _ = refuse fn RefCompositeWireTy
 export
 decodeLibrary : HwTarget -> List Bits8 -> Either RequestError (List Bits8, String, UIRModule)
 decodeLibrary hw bs = do
-  afterMagic <- either (Left . ErrRequestWire) Right (readWirePrefix ContainerLibrary libraryMagic bs)
+  afterMagic <- either (Left . ErrRequestWire) Right (readWirePrefix (ErrBadMagic ContainerLibrary) libraryMagic bs)
   (n, body) <- either (Left . ErrLibraryContract) Right (extent afterMagic)
   let (contract, code) = splitAt n body
   if length contract /= n

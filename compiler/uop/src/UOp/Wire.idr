@@ -14,6 +14,7 @@ import Data.Nat
 import Decidable.Equality
 import UOp.Arena
 import UOp.Bits
+import public UOp.Digits
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
@@ -166,12 +167,14 @@ data WireError
   | ErrNonCanonicalNat
   | ErrNonCanonicalInt
   | ErrNegativeZero
+  | ErrNonCanonicalStr
   | ErrInvalidUnicodeScalar Integer
   | ErrNonCanonicalBits Width Integer
   | ErrEmptyFieldMask
   | ErrInvalidReductionStep AcOp Ty
   | ErrAlu AluWireErr
   | ErrNodeRead NodeReadError
+  | ErrUnwritable ConstVal
 
 public export
 Eq WireError where
@@ -182,12 +185,14 @@ Eq WireError where
   ErrNonCanonicalNat        == ErrNonCanonicalNat        = True
   ErrNonCanonicalInt        == ErrNonCanonicalInt        = True
   ErrNegativeZero           == ErrNegativeZero           = True
+  ErrNonCanonicalStr        == ErrNonCanonicalStr        = True
   ErrInvalidUnicodeScalar a == ErrInvalidUnicodeScalar b = a == b
   ErrNonCanonicalBits w1 n1 == ErrNonCanonicalBits w2 n2 = w1 == w2 && n1 == n2
   ErrEmptyFieldMask         == ErrEmptyFieldMask         = True
   ErrInvalidReductionStep a1 t1 == ErrInvalidReductionStep a2 t2 = a1 == a2 && t1 == t2
   ErrAlu a                  == ErrAlu b                  = a == b
   ErrNodeRead a             == ErrNodeRead b             = a == b
+  ErrUnwritable a           == ErrUnwritable b           = a == b
   _                         == _                         = False
 
 public export
@@ -199,12 +204,14 @@ Show WireError where
   show ErrNonCanonicalNat          = "noncanonical uleb128"
   show ErrNonCanonicalInt          = "noncanonical integer magnitude"
   show ErrNegativeZero             = "negative zero"
+  show ErrNonCanonicalStr          = "noncanonical string"
   show (ErrInvalidUnicodeScalar u) = "invalid Unicode scalar value: " ++ show u
   show (ErrNonCanonicalBits w n)   = "noncanonical " ++ show w ++ "-bit literal: " ++ show n
   show ErrEmptyFieldMask           = "empty field mask"
   show (ErrInvalidReductionStep ac t) = "invalid reduction combiner " ++ acOpName ac ++ " for " ++ show t
   show (ErrAlu e)                  = show e
   show (ErrNodeRead e)             = show e
+  show (ErrUnwritable _)           = "a constant would be read back as another"
 
 ||| Combined decode-and-verify error for verified binary ingress.
 public export
@@ -223,21 +230,89 @@ Show WireVerifyError where
   show (ErrWire e)   = show e
   show (ErrVerify e) = show e
 
-public export
-readWirePrefix : ContainerKind -> List Bits8 -> List Bits8 -> Either WireError (List Bits8)
-readWirePrefix _ [] bytes = Right bytes
-readWirePrefix k (_ :: _) [] = Left (ErrBadMagic k)
-readWirePrefix k (x :: xs) (b :: bs) =
-  case decEq x b of
-    Yes _ => readWirePrefix k xs bs
-    No  _ => Left (ErrBadMagic k)
-
 ||| Definitional `Either` bind so structural codec round-trip proofs reduce
 ||| directly without dictionary-passing overhead.
 public export
 bindE : Either e a -> (a -> Either e b) -> Either e b
 bindE (Left e)  _ = Left e
 bindE (Right x) f = f x
+
+||| Consumes exactly `pref`, or fails with `other`.
+public export
+readWirePrefix : (other : WireError) -> (pref, bs : List Bits8) -> Either WireError (List Bits8)
+readWirePrefix _ [] bytes = Right bytes
+readWirePrefix other (_ :: _) [] = Left other
+readWirePrefix other (x :: xs) (b :: bs) =
+  case decEq x b of
+    Yes _ => readWirePrefix other xs bs
+    No  _ => Left other
+
+||| What a decoder promises of its answer, if it gives one.
+public export
+data Yields : (a -> Type) -> Either e a -> Type where
+  Failed : Yields p (Left err)
+  Gave   : {0 a : Type} -> {0 p : a -> Type} -> {0 x : a} -> (0 ok : p x) -> Yields p (Right x)
+
+public export
+0 andThen : Yields p m -> ((x : a) -> p x -> Yields q (k x)) -> Yields q (bindE m k)
+andThen Failed    _ = Failed
+andThen (Gave ok) f = f _ ok
+
+export
+0 implies : Yields p m -> ((x : a) -> p x -> q x) -> Yields q m
+implies Failed    _ = Failed
+implies (Gave ok) f = Gave (f _ ok)
+
+export
+0 cons : {0 x, y : Bits8} -> {0 xs, ys : List Bits8} -> x = y -> xs = ys -> x :: xs = y :: ys
+cons Refl Refl = Refl
+
+public export
+Wrote : (a -> List Bits8) -> List Bits8 -> (a, List Bits8) -> Type
+Wrote enc bs (x, rest) = enc x ++ rest = bs
+
+||| Whatever `dec` answers is written back as the very bytes it took.
+public export
+Canonical : (a -> List Bits8) -> (List Bits8 -> Either WireError (a, List Bits8)) -> Type
+Canonical enc dec = (bs : List Bits8) -> Yields (Wrote enc bs) (dec bs)
+
+0 readWirePrefixCanon : (other : WireError) -> (pref, bs : List Bits8) ->
+                        Yields (\rest => pref ++ rest = bs) (readWirePrefix other pref bs)
+readWirePrefixCanon _ [] _ = Gave Refl
+readWirePrefixCanon _ (_ :: _) [] = Failed
+readWirePrefixCanon other (x :: xs) (b :: bs) with (decEq x b)
+  _ | No _   = Failed
+  _ | Yes eq = implies (readWirePrefixCanon other xs bs) $ \_, ok => cons eq ok
+
+0 readWirePrefixLaw : (other : WireError) -> (pref, rest : List Bits8) ->
+                      readWirePrefix other pref (pref ++ rest) = Right rest
+readWirePrefixLaw _ [] _ = Refl
+readWirePrefixLaw other (x :: xs) rest with (decEq x x)
+  _ | Yes _ = readWirePrefixLaw other xs rest
+  _ | No neq = void (neq Refl)
+
+||| Evidence that is not read at run time.
+public export
+data Proven : Type -> Type where
+  Because : (0 evidence : p) -> Proven p
+
+||| What `enc` writes for `x`, `dec` reads back as `x`, whatever follows it.
+public export
+data Reads : (a -> List Bits8) -> (List Bits8 -> Either WireError (a, List Bits8)) -> a -> Type where
+  Back : (0 law : (rest : List Bits8) -> dec (enc x ++ rest) = Right (x, rest)) -> Reads enc dec x
+
+export
+0 back : {0 enc : a -> List Bits8} -> Reads enc dec x -> (rest : List Bits8) -> dec (enc x ++ rest) = Right (x, rest)
+back (Back law) = law
+
+||| No program can prove `cast (cast c) = c` for a variable `c` of a primitive
+||| type, whose operations do not reduce on it. For the value at hand the
+||| two sides are compared, and the comparison is the evidence.
+export
+agree : DecEq a => WireError -> (x, y : a) -> Either WireError (Proven (x = y))
+agree err x y = case decEq x y of
+  Yes same => Right (Because same)
+  No _     => Left err
 
 -- Primitive byte-stream codecs (abstract `export` for numeric primitives)
 
@@ -265,172 +340,192 @@ decodeBool (b :: bs) =
       Yes _ => Right (True, bs)
       No  _ => Left (ErrInvalidTag TagBool b)
 
+0 decodeBoolLaw : (x : Bool) -> (rest : List Bits8) -> decodeBool (encodeBool x ++ rest) = Right (x, rest)
+decodeBoolLaw False _ = Refl
+decodeBoolLaw True  _ = Refl
+
+-- A leaf is decoded by guessing its value and then consuming exactly the
+-- bytes that value is written as. No other spelling of it is accepted, and
+-- each guess carries the error that names the other spellings.
+
+public export
+readAs : (a -> List Bits8) -> Either WireError (a, WireError) -> List Bits8 -> Either WireError (a, List Bits8)
+readAs enc guess bs =
+  bindE guess $ \(x, other) =>
+  bindE (readWirePrefix other (enc x) bs) $ \rest =>
+  Right (x, rest)
+
+export
+0 readAsLaw : (enc : a -> List Bits8) -> (x : a) -> (rest : List Bits8) ->
+              guess = Right (x, other) -> readAs enc guess (enc x ++ rest) = Right (x, rest)
+readAsLaw enc x rest Refl = rewrite readWirePrefixLaw other (enc x) rest in Refl
+
+export
+0 readAsCanon : (enc : a -> List Bits8) -> (guess : Either WireError (a, WireError)) ->
+                Canonical enc (readAs enc guess)
+readAsCanon _ (Left _) _ = Failed
+readAsCanon enc (Right (x, other)) bs = andThen (readWirePrefixCanon other (enc x) bs) $ \_, ok => Gave ok
+
+-- Digits spell a number unless the bytes end first.
+spelled : Maybe Nat -> (Nat -> (a, WireError)) -> Either WireError (a, WireError)
+spelled Nothing  _ = Left ErrEOF
+spelled (Just n) f = Right (f n)
+
+export
+decodeNat : List Bits8 -> Either WireError (Nat, List Bits8)
+decodeNat bs = readAs encodeNat (spelled (readNat bs) (, ErrNonCanonicalNat)) bs
+
+export
+0 decodeNatLaw : (n : _) -> (rest : List Bits8) -> decodeNat (encodeNat n ++ rest) = Right (n, rest)
+decodeNatLaw n rest = readAsLaw encodeNat n rest (cong (`spelled` (, ErrNonCanonicalNat)) (readNatLaw n rest))
+
+export
+nat : (n : Nat) -> Reads Digits.encodeNat Wire.decodeNat n
+nat n = Back (decodeNatLaw n)
+
+export
+natReads : (n : Nat) -> Either WireError (Reads Digits.encodeNat Wire.decodeNat n)
+natReads n = Right (nat n)
+
+export
+0 decodeNatCanon : Canonical Digits.encodeNat Wire.decodeNat
+decodeNatCanon bs = readAsCanon encodeNat _ bs
+
 export
 encodeBits64LE : Bits64 -> List Bits8
-encodeBits64LE v = go 8 (cast {to = Integer} v)
-  where
-    go : Nat -> Integer -> List Bits8
-    go Z _ = []
-    go (S k) n = cast (n `mod` 256) :: go k (n `div` 256)
+encodeBits64LE v = encodeBytes 8 (cast v)
+
+readBits64LE : List Bits8 -> Either WireError (Bits64, WireError)
+readBits64LE bs = spelled (readBytes 8 bs) $ \n => (cast n, ErrNonCanonicalBits W64 (cast n))
 
 export
 decodeBits64LE : List Bits8 -> Either WireError (Bits64, List Bits8)
-decodeBits64LE (b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 :: bs) =
-  let n : Integer =
-          cast b0
-        + cast b1 * 256
-        + cast b2 * 65536
-        + cast b3 * 16777216
-        + cast b4 * 4294967296
-        + cast b5 * 1099511627776
-        + cast b6 * 281474976710656
-        + cast b7 * 72057594037927936
-  in Right (cast n, bs)
-decodeBits64LE _ = Left ErrEOF
+decodeBits64LE bs = readAs encodeBits64LE (readBits64LE bs) bs
 
 export
-0 decodeBits64LELe : (bs : List Bits8) -> (v : Bits64) -> (r : List Bits8) ->
-                     decodeBits64LE bs = Right (v, r) -> LTE (length r) (length bs)
-decodeBits64LELe (_ :: _ :: _ :: _ :: _ :: _ :: _ :: _ :: _) _ _ Refl =
-  lteSuccRight (lteSuccRight (lteSuccRight (lteSuccRight
-    (lteSuccRight (lteSuccRight (lteSuccRight (lteSuccRight reflexive)))))))
-decodeBits64LELe [] _ _ prf = absurd prf
-decodeBits64LELe [_] _ _ prf = absurd prf
-decodeBits64LELe [_, _] _ _ prf = absurd prf
-decodeBits64LELe [_, _, _] _ _ prf = absurd prf
-decodeBits64LELe [_, _, _, _] _ _ prf = absurd prf
-decodeBits64LELe [_, _, _, _, _] _ _ prf = absurd prf
-decodeBits64LELe [_, _, _, _, _, _] _ _ prf = absurd prf
-decodeBits64LELe [_, _, _, _, _, _, _] _ _ prf = absurd prf
+0 decodeBits64LECanon : Canonical Wire.encodeBits64LE Wire.decodeBits64LE
+decodeBits64LECanon bs = readAsCanon encodeBits64LE _ bs
+
+||| A leaf's decoding with the erased witness that no byte was added, so nested
+||| decoders recurse by well-founded induction on `SizeAccessible` with zero fuel.
+public export
+bounded : (0 enc : a -> List Bits8) -> (0 bs : List Bits8) -> (res : Either WireError (a, List Bits8)) ->
+          (0 canon : Yields (Wrote enc bs) res) ->
+          Either WireError (a, Subset (List Bits8) (\r => LTE (length r) (length bs)))
+bounded _   _  (Left err)     _     = Left err
+bounded enc bs (Right (x, r)) canon = Right (x, Element r (within canon))
+  where
+    0 shorter : (pref : List Bits8) -> {0 all : List Bits8} -> pref ++ r = all -> LTE (length r) (length all)
+    shorter []          Refl = reflexive
+    shorter (_ :: pref) Refl = lteSuccRight (shorter pref Refl)
+
+    0 within : Yields (Wrote enc bs) (the (Either WireError (a, List Bits8)) (Right (x, r))) -> LTE (length r) (length bs)
+    within (Gave ok) = shorter (enc x) ok
 
 public export
-decodeBits64LEBoundAux : (bs : List Bits8) -> (res : Either WireError (Bits64, List Bits8)) ->
-                         (0 eq : decodeBits64LE bs = res) ->
-                         Either WireError (Bits64, Subset (List Bits8) (\r => LTE (length r) (length bs)))
-decodeBits64LEBoundAux _  (Left err)     _  = Left err
-decodeBits64LEBoundAux bs (Right (v, r)) eq = Right (v, Element r (decodeBits64LELe bs v r eq))
+WroteBounded : (a -> List Bits8) -> List Bits8 -> (a, Subset (List Bits8) p) -> Type
+WroteBounded enc bs (x, Element rest _) = enc x ++ rest = bs
+
+export
+0 boundedCanon : (res : Either WireError (a, List Bits8)) -> (ok : Yields (Wrote enc bs) res) ->
+                 Yields (WroteBounded enc bs) (bounded enc bs res ok)
+boundedCanon (Left _)       _         = Failed
+boundedCanon (Right (_, _)) (Gave ok) = Gave ok
+
+public export
+decodeNatBound : (bs : List Bits8) -> Either WireError (Nat, Subset (List Bits8) (\r => LTE (length r) (length bs)))
+decodeNatBound bs = bounded encodeNat bs (decodeNat bs) (decodeNatCanon bs)
 
 public export
 decodeBits64LEBound : (bs : List Bits8) ->
                       Either WireError (Bits64, Subset (List Bits8) (\r => LTE (length r) (length bs)))
-decodeBits64LEBound bs = decodeBits64LEBoundAux bs (decodeBits64LE bs) Refl
+decodeBits64LEBound bs = bounded encodeBits64LE bs (decodeBits64LE bs) (decodeBits64LECanon bs)
 
-encodeIntegerMag : Nat -> Integer -> List Bits8
-encodeIntegerMag Z _ = []
-encodeIntegerMag (S k) n =
-  if n == 0 then []
-  else cast (n `mod` 256) :: encodeIntegerMag k (n `div` 256)
-
--- Each nonzero quotient is strictly smaller than the input. Use that
--- value as a structural bound, consuming one step per output byte.
-export
-encodeNat : Nat -> List Bits8
-encodeNat n = go n (cast n)
-  where
-    go : Nat -> Integer -> List Bits8
-    go Z _ = [0]
-    go (S k) x = if x < 128 then [cast x]
-                 else (cast (x `mod` 128) .|. 0x80) :: go k (x `div` 128)
-
-decodeNatGo : Integer -> Integer -> List Bits8 -> Either WireError (Nat, List Bits8)
-decodeNatGo _ _ [] = Left ErrEOF
-decodeNatGo mul acc (b :: bs) =
-  let lo : Integer = cast (b .&. 0x7F)
-      acc' = acc + lo * mul
-  -- The final group may be zero only in the one-byte encoding of zero.
-  in if (b .&. 0x80) == 0
-       then if b == 0 && mul /= 1 then Left ErrNonCanonicalNat
-            else Right (cast acc', bs)
-       else decodeNatGo (mul * 128) acc' bs
-
-0 noRedundantGroup : (mul, acc : Integer) -> (suffix : List Bits8) ->
-                     (0 multi : (mul /= 1) = True) ->
-                     decodeNatGo mul acc (0 :: suffix) = Left ErrNonCanonicalNat
-noRedundantGroup mul acc suffix multi = rewrite multi in Refl
-
-0 decodeNatGoLe : (mul, acc : Integer) -> (bs : List Bits8) -> (n : Nat) -> (r : List Bits8) ->
-                  decodeNatGo mul acc bs = Right (n, r) -> LTE (length r) (length bs)
-decodeNatGoLe _ _ [] _ _ prf = absurd prf
-decodeNatGoLe mul acc (b :: bs) n r prf with ((b .&. 0x80) == 0)
-  _ | True with (b == 0 && mul /= 1)
-    _ | True  = absurd prf
-    _ | False = case prf of Refl => lteSuccRight reflexive
-  _ | False = lteSuccRight (decodeNatGoLe (mul * 128) (acc + cast (b .&. 0x7F) * mul) bs n r prf)
-
-||| Fuel-free structurally recursive unsigned LEB128 decoder over `List Bits8`.
-export
-decodeNat : List Bits8 -> Either WireError (Nat, List Bits8)
-decodeNat = decodeNatGo 1 0
-
-||| Soundness witness: `decodeNat` never lengthens the remaining byte stream.
-export
-0 decodeNatLe : (bs : List Bits8) -> (n : Nat) -> (r : List Bits8) ->
-                decodeNat bs = Right (n, r) -> LTE (length r) (length bs)
-decodeNatLe = decodeNatGoLe 1 0
-
+||| The integer of a sign and a magnitude.
 public export
-decodeNatBoundAux : (bs : List Bits8) -> (res : Either WireError (Nat, List Bits8)) ->
-                    (0 eq : decodeNat bs = res) ->
-                    Either WireError (Nat, Subset (List Bits8) (\r => LTE (length r) (length bs)))
-decodeNatBoundAux _  (Left err)     _  = Left err
-decodeNatBoundAux bs (Right (n, r)) eq = Right (n, Element r (decodeNatLe bs n r eq))
-
-||| `decodeNat` paired with its erased non-increasing length witness so nested
-||| decoders recurse by well-founded induction on `SizeAccessible` with zero fuel.
-public export
-decodeNatBound : (bs : List Bits8) ->
-                 Either WireError (Nat, Subset (List Bits8) (\r => LTE (length r) (length bs)))
-decodeNatBound bs = decodeNatBoundAux bs (decodeNat bs) Refl
+signed : (negative : Bool) -> (magnitude : Nat) -> Integer
+signed negative magnitude = if negative then negate (cast magnitude) else cast magnitude
 
 export
 encodeInteger : Integer -> List Bits8
 encodeInteger x =
-  let neg = x < 0
-      mag = abs x
-      bs = encodeIntegerMag (cast mag) mag
-  in encodeBool neg ++ encodeNat (length bs) ++ bs
+  let bs = encodeMagnitude (cast (abs x))
+  in encodeBool (x < 0) ++ encodeNat (length bs) ++ bs
+
+-- Zero has an empty magnitude and a positive sign.
+readInteger : List Bits8 -> Either WireError (Integer, WireError)
+readInteger bs =
+  bindE (decodeBool bs) $ \(negative, bs1) =>
+  bindE (decodeNat bs1) $ \(count, bs2) =>
+  spelled (readBytes count bs2) $ \magnitude =>
+  (signed negative magnitude, if count == 0 then ErrNegativeZero else ErrNonCanonicalInt)
 
 export
 decodeInteger : List Bits8 -> Either WireError (Integer, List Bits8)
-decodeInteger bs =
-  bindE (decodeBool bs) $ \(neg, bs1) =>
-  bindE (decodeNat bs1) $ \(cnt, bs2) =>
-  bindE (readMag cnt 1 0 bs2) $ \(mag, bs3) =>
-  -- Zero has an empty magnitude and a positive sign.
-  if neg && mag == 0 then Left ErrNegativeZero
-    else Right (if neg then negate mag else mag, bs3)
-  where
-    readMag : Nat -> Integer -> Integer -> List Bits8 -> Either WireError (Integer, List Bits8)
-    readMag Z _ acc rest = Right (acc, rest)
-    readMag (S k) mul acc [] = Left ErrEOF
-    -- Only the last (most significant) byte must be nonzero.
-    readMag (S Z) _ _ (0 :: _) = Left ErrNonCanonicalInt
-    readMag (S k) mul acc (b :: rest) =
-      readMag k (mul * 256) (acc + cast b * mul) rest
+decodeInteger bs = readAs encodeInteger (readInteger bs) bs
 
-    0 noHighZero : (lower, suffix : List Bits8) -> (mul, acc : Integer) ->
-                   readMag (S (length lower)) mul acc (lower ++ 0 :: suffix) =
-                   Left ErrNonCanonicalInt
-    noHighZero [] suffix mul acc = Refl
-    noHighZero (b :: lower) suffix mul acc =
-      noHighZero lower suffix (mul * 256) (acc + cast b * mul)
-
-0 noNegativeZero : (suffix : List Bits8) ->
-                   decodeInteger (1 :: 0 :: suffix) = Left ErrNegativeZero
-noNegativeZero suffix = Refl
+export
+0 decodeIntegerCanon : Canonical Wire.encodeInteger Wire.decodeInteger
+decodeIntegerCanon bs = readAsCanon encodeInteger _ bs
 
 export
 encodeChar : Char -> List Bits8
-encodeChar c = encodeNat (cast (ord c))
+encodeChar c = encodeNat (cast c)
+
+-- A number that is no Unicode scalar value casts to another's character.
+scalar : Nat -> List Bits8 -> Either WireError (Char, List Bits8)
+scalar cp rest =
+  let c : Char = cast cp
+  in if cast c == cp then Right (c, rest) else Left (ErrInvalidUnicodeScalar (cast cp))
 
 export
 decodeChar : List Bits8 -> Either WireError (Char, List Bits8)
-decodeChar bs =
-  bindE (decodeNat bs) $ \(cp, rest) =>
-  let u : Integer = cast cp
-  in if not (isUnicodeScalar u)
-       then Left (ErrInvalidUnicodeScalar u)
-       else Right (chr (cast cp), rest)
+decodeChar bs = bindE (decodeNat bs) $ \(cp, rest) => scalar cp rest
+
+0 scalarCanon : (cp : _) -> (rest : List Bits8) -> encodeNat cp ++ rest = bs ->
+                Yields (Wrote Wire.encodeChar bs) (scalar cp rest)
+scalarCanon cp rest ok with (the Nat (cast (the Char (cast cp))) == cp) proof agree
+  _ | False = Failed
+  _ | True  = Gave (trans (cong (\n => encodeNat n ++ rest) (equalNatSound _ cp agree)) ok)
+
+export
+0 decodeCharCanon : Canonical Wire.encodeChar Wire.decodeChar
+decodeCharCanon bs = andThen (decodeNatCanon bs) $ \(cp, rest), ok => scalarCanon cp rest ok
+
+export
+bits64Reads : (b : Bits64) -> Either WireError (Reads Wire.encodeBits64LE Wire.decodeBits64LE b)
+bits64Reads b = do
+  Because same <- agree (ErrUnwritable (CF64 b)) (cast (kept 8 (cast b))) b
+  Right (Back (\rest =>
+    readAsLaw {guess = readBits64LE (encodeBits64LE b ++ rest)} encodeBits64LE b rest $
+    rewrite readBytesLaw 8 (cast b) rest in
+    cong (\w => Right (w, ErrNonCanonicalBits W64 (cast (kept 8 (cast b))))) same))
+
+0 readIntegerLaw : (negative : Bool) -> (n : _) -> (rest : List Bits8) ->
+                   let bs = encodeMagnitude n; count = length bs in
+                   readInteger ((encodeBool negative ++ encodeNat count ++ bs) ++ rest) =
+                   Right (signed negative n, if count == 0 then ErrNegativeZero else ErrNonCanonicalInt)
+readIntegerLaw negative n rest =
+  rewrite sym (appendAssociative (encodeBool negative) (encodeNat (length (encodeMagnitude n)) ++ encodeMagnitude n) rest) in
+  rewrite sym (appendAssociative (encodeNat (length (encodeMagnitude n))) (encodeMagnitude n) rest) in
+  rewrite decodeBoolLaw negative (encodeNat (length (encodeMagnitude n)) ++ encodeMagnitude n ++ rest) in
+  rewrite decodeNatLaw (length (encodeMagnitude n)) (encodeMagnitude n ++ rest) in
+  rewrite magnitudeLaw n rest in Refl
+
+export
+integerReads : (i : Integer) -> Either WireError (Reads Wire.encodeInteger Wire.decodeInteger i)
+integerReads i = do
+  Because same <- agree (ErrUnwritable (CBig i)) (signed (i < 0) (cast (abs i))) i
+  Right (Back (\rest => readAsLaw encodeInteger i rest $
+    trans (readIntegerLaw (i < 0) (cast (abs i)) rest) (rewrite same in Refl)))
+
+export
+charReads : (c : Char) -> Either WireError (Reads Wire.encodeChar Wire.decodeChar c)
+charReads c = do
+  Because same <- agree (ErrUnwritable (CChar c)) (cast (the Nat (cast c))) c
+  Right (Back (\rest =>
+    rewrite decodeNatLaw (cast c) rest in
+    rewrite same in rewrite equalNatSelf (cast c) in Refl))
 
 public export
 encodeListElems : (a -> List Bits8) -> List a -> List Bits8
@@ -464,8 +559,7 @@ encodeString s = encodeList encodeChar (unpack s)
 public export
 decodeString : List Bits8 -> Either WireError (String, List Bits8)
 decodeString bs =
-  bindE (decodeList decodeChar bs) $ \(cs, rest) =>
-  Right (pack cs, rest)
+  readAs encodeString (bindE (decodeList decodeChar bs) $ \r => Right (pack (fst r), ErrNonCanonicalStr)) bs
 
 public export
 encodePair : (a -> List Bits8) -> (b -> List Bits8) -> (a, b) -> List Bits8
@@ -1172,7 +1266,7 @@ encodeFn fg = uirMagic ++ encodeFnBody fg
 public export
 decodeFn : List Bits8 -> Either WireError FnGraph
 decodeFn bytes =
-  bindE (readWirePrefix ContainerFn uirMagic bytes) $ \rest =>
+  bindE (readWirePrefix (ErrBadMagic ContainerFn) uirMagic bytes) $ \rest =>
   bindE (decodeFnBody rest) $ \(fg, trailing) =>
   case trailing of
     [] => Right fg
@@ -1211,7 +1305,7 @@ encodeModule m = encodeModuleHeader m (encodeListElems encodeFnBody m.fns)
 public export
 decodeModule : List Bits8 -> Either WireError UIRModule
 decodeModule bytes =
-  bindE (readWirePrefix ContainerModule uirModMagic bytes) $ \rest =>
+  bindE (readWirePrefix (ErrBadMagic ContainerModule) uirModMagic bytes) $ \rest =>
   bindE (decodeString rest) $ \(entry, r1) =>
   bindE (decodeList decodeSumDecl r1) $ \(sums, r2) =>
   bindE (decodeList decodeClosSig r2) $ \(families, r3) =>

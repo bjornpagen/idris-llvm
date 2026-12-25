@@ -24,6 +24,7 @@ modules
   , UOp.HashName
   , UOp.DisplayName
   , UOp.Arena
+  , UOp.Digits
   , UOp.Wire
   , UOp.Contract
   , UOp.Rust

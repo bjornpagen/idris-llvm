@@ -32,5 +32,3 @@ raise one.
    checks at each step add up to no leak over a whole program.
 5. **Evaluator values.** `Eval.Val` is untyped, so the evaluator checks value
    tags at run time. Index it by `Ty`.
-6. **Wire laws.** The wire theorems assume `WirePrimLaws`. Prove the number,
-   integer, 64-bit and character laws of the leaf codecs.

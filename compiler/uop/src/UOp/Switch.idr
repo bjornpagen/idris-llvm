@@ -61,23 +61,26 @@ origin (Shared _) (Back p) = Right (Back p)
 origin (Past _) Front = Right Front
 origin (Past e) (Back p) = map Back (origin e p)
 
-0 less : (x, y : Nat) -> compareNat x y = LT -> LT x y
-less Z Z Refl impossible
-less Z (S _) _ = LTESucc LTEZero
-less (S _) Z Refl impossible
-less (S x) (S y) prf = LTESucc (less x y prf)
+export
+0 compareLess : (x, y : Nat) -> compareNat x y = LT -> LT x y
+compareLess Z Z Refl impossible
+compareLess Z (S _) _ = LTESucc LTEZero
+compareLess (S _) Z Refl impossible
+compareLess (S x) (S y) prf = LTESucc (compareLess x y prf)
 
-0 same : (x, y : Nat) -> compareNat x y = EQ -> x = y
-same Z Z _ = Refl
-same Z (S _) Refl impossible
-same (S _) Z Refl impossible
-same (S x) (S y) prf = cong S (same x y prf)
+export
+0 compareSame : (x, y : Nat) -> compareNat x y = EQ -> x = y
+compareSame Z Z _ = Refl
+compareSame Z (S _) Refl impossible
+compareSame (S _) Z Refl impossible
+compareSame (S x) (S y) prf = cong S (compareSame x y prf)
 
-0 greater : (x, y : Nat) -> compareNat x y = GT -> LT y x
-greater Z Z Refl impossible
-greater Z (S _) Refl impossible
-greater (S _) Z _ = LTESucc LTEZero
-greater (S x) (S y) prf = LTESucc (greater x y prf)
+export
+0 compareGreater : (x, y : Nat) -> compareNat x y = GT -> LT y x
+compareGreater Z Z Refl impossible
+compareGreater Z (S _) Refl impossible
+compareGreater (S _) Z _ = LTESucc LTEZero
+compareGreater (S x) (S y) prf = LTESucc (compareGreater x y prf)
 
 -- The erased gaps witness strict destination order. Equal child heights
 -- bound the path rebuilt for any occurrence, even with sparse labels.
@@ -120,31 +123,31 @@ insertDestination : (r : Nat) -> (k : Integer) -> (t : Tree n lo hi) ->
 insertDestination r k (Leaf _) low high =
   Element (Split r (Just k) (Leaf low) (Leaf high)) (\_ => Added)
 insertDestination r k (Two i a l h) low high with (compareNat r i) proof c
-  _ | EQ = Element (Fit (Two i Nothing l h)) (\_ => through l (Shared (same r i c)))
-  _ | LT = case insertDestination r k l low (less r i c) of
+  _ | EQ = Element (Fit (Two i Nothing l h)) (\_ => through l (Shared (compareSame r i c)))
+  _ | LT = case insertDestination r k l low (compareLess r i c) of
     Element (Fit u) p => Element (Fit (Two i a u h)) (\xs => p ((i,a) :: collect MkPair h xs))
     Element (Split j b u v) p =>
       Element (Fit (Three j b i a u v h)) (\xs => p ((i,a) :: collect MkPair h xs))
-  _ | GT = case insertDestination r k h (greater r i c) high of
+  _ | GT = case insertDestination r k h (compareGreater r i c) high of
     Element (Fit u) p => Element (Fit (Two i a l u)) (\xs => through l (Past (p xs)))
     Element (Split j b u v) p =>
       Element (Fit (Three i a j b l u v)) (\xs => through l (Past (p xs)))
 insertDestination r k (Three i a j b l m h) low high with (compareNat r i) proof c
-  _ | EQ = Element (Fit (Three i Nothing j b l m h)) (\_ => through l (Shared (same r i c)))
-  _ | LT = case insertDestination r k l low (less r i c) of
+  _ | EQ = Element (Fit (Three i Nothing j b l m h)) (\_ => through l (Shared (compareSame r i c)))
+  _ | LT = case insertDestination r k l low (compareLess r i c) of
     Element (Fit u) p => Element (Fit (Three i a j b u m h))
         (\xs => p ((i,a) :: collect MkPair m ((j,b) :: collect MkPair h xs)))
     Element (Split s z u v) p => Element (Split i a (Two s z u v) (Two j b m h))
         (\xs => p ((i,a) :: collect MkPair m ((j,b) :: collect MkPair h xs)))
   _ | GT with (compareNat r j) proof e
     _ | EQ = Element (Fit (Three i a j Nothing l m h))
-        (\_ => through l (Past (through m (Shared (same r j e)))))
-    _ | LT = case insertDestination r k m (greater r i c) (less r j e) of
+        (\_ => through l (Past (through m (Shared (compareSame r j e)))))
+    _ | LT = case insertDestination r k m (compareGreater r i c) (compareLess r j e) of
       Element (Fit u) p => Element (Fit (Three i a j b l u h))
           (\xs => through l (Past (p ((j,b) :: collect MkPair h xs))))
       Element (Split s z u v) p => Element (Split s z (Two i a l u) (Two j b v h))
           (\xs => through l (Past (p ((j,b) :: collect MkPair h xs))))
-    _ | GT = case insertDestination r k h (greater r j e) high of
+    _ | GT = case insertDestination r k h (compareGreater r j e) high of
       Element (Fit u) p => Element (Fit (Three i a j b l m u))
           (\xs => through l (Past (through m (Past (p xs)))))
       Element (Split s z u v) p => Element (Split j b (Two i a l m) (Two s z u v))

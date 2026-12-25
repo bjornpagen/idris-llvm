@@ -140,11 +140,7 @@ export
 extent : List Bits8 -> Either ContractError (Nat, List Bits8)
 extent bs = case decodeNat (take 5 bs) of
   Left _ => Left ErrInvalidExtent
-  Right (n, _) =>
-    let encoded = encodeNat n
-    in if n <= 4294967295 && isPrefixOf encoded bs
-         then Right (n, drop (length encoded) bs)
-         else Left ErrInvalidExtent
+  Right (n, rest) => if n <= 4294967295 then Right (n, rest ++ drop 5 bs) else Left ErrInvalidExtent
 
 -- Validate before making a host String. Replacing a malformed scalar would
 -- give distinct wire identifiers the same name.

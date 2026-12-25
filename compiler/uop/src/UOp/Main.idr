@@ -67,6 +67,7 @@ sums = map (\sm => (sm.sumId, sm.ctors)) exampleTypeEnv.sums
 
 checked : String -> Phase -> ClosEnv -> FnGraph -> Either String FnGraph
 checked label ph closures g = do
+  Because _ <- assertRight (label ++ " is read back as written") (wireFnRoundtrip g)
   v <- assertRight (label ++ " wire decode") (decodeVerifiedFn ph exampleTypeEnv closures [] (encodeFn g))
   _ <- assertEq (label ++ " wire round trip") True (g == v.graph)
   Right v.graph
@@ -591,6 +592,11 @@ checkWire = do
   let sampleMod = MkUIRModule "hello" sums [] [fnHello, lowerToArena fnKeepOddTRMC, lowerToArena fnUpdateHeadFBIP]
   modDec <- assertRight "UIRModule wire decode" (decodeVerifiedModule PhPostTRMC noImports (encodeModule sampleMod))
   r72e <- assertEq "UIRModule verified wire round trip" True (sampleMod == modDec.mod)
+  _ <- assertRight "constants at the edges of their types are read back as written" $
+         traverse_ (\c => map (const ()) (wireConstRoundtrip c))
+           [ CBig 0, CBig (-1), CBig 18446744073709551616, CBig (-18446744073709551616)
+           , CBits W64 Unsigned 18446744073709551615, CF64 0, CF64 0xFFFFFFFFFFFFFFFF, CFin 0xFFFFFFFFFFFFFFFF 0
+           , CChar '\0', CChar '\xD7FF', CChar '\xE000', CChar '\x10FFFF', CStr "", CStr "a\0\xE000\x10FFFF" ]
   r72f <- assertEq "DMP pointer-first sort puts TSum/TStr before scalars"
             [(1, TSum 1), (3, TStr), (0, TInt W64 Signed), (2, TF32)]
             (sortFieldsWithReprs (const Nothing) isDmpPtrTy [(0, TInt W64 Signed), (1, TSum 1), (2, TF32), (3, TStr)])
