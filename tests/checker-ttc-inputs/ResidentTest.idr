@@ -1,26 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Executable adversarial test & search driver for `Idris.Resident`
-||| (`neon/01-idris-llvm.md`).
-|||
-||| Verifies all 9 operations (`project-open`, `view-open`, `apply-batch`,
-||| `snapshot-check`, `affected-modules`, `subscribe`, `await-revision`,
-||| `cancel`, `release`) plus:
-||| - Overlapping views A, B, and composed A+B sharing untouched dependency
-|||   under matching `TrustScope` (true in-memory reuse) vs refusal across
-|||   mismatched `TrustScope`
-||| - Exact `added` / `cleared` diagnostic deltas with source ranges &
-|||   `coordConventionV1`
-||| - Conservative `affected-modules` (complete vs incomplete graph expansion)
-||| - Exclusive mutable owner enforcement (`ErrNotViewOwner`)
-||| - Reverse completion order, stale `apply r2` before `r1`, and wrong-snapshot fencing (`CovStaleFenced`)
-||| - Shared in-flight work with cancellable waiters (partial vs full cancel)
-||| - Fair round-robin scheduling (`nextFairView`)
-||| - Bounded capacity refusals + LRU eviction (`maxCachedModules = 1`) proving
-|||   eviction changes only latency, never snapshot/diagnostics/build keys
-||| - Crash & replay (`exportReplayLog` -> fresh `ResidentService`)
-||| - In-place installed-prefix replacement (depth > 16, valid transitive TTCs, stale & unreadable refusal)
-||| - Zero view/waiter/subscriber retention after closing all views (`release`)
+||| The contract of `Idris.Resident`, on projects written to a work directory.
 module Main
 
 import Core.Binary
@@ -99,7 +79,7 @@ buildPkgTtc bdir seqDecl = do
   pure (bdir ++ "/ttc/" ++ show ttcVersion)
 
 -- Three distinct generated names deliberately share a trie path. Restoring
--- a trial must forget its shadow and permit a different use of the slot.
+-- a trial must forget its shadow and never give its positions again.
 resolution : IO ()
 resolution = runCore $ do
   c <- newRef Ctxt !initDefs
@@ -124,13 +104,56 @@ resolution = runCore $ do
   u <- resolveName d
   commit
   restored <- get Ctxt
-  coreLift $ require (u == j && getNameID a restored.gamma == Just i &&
+  coreLift $ require (not (elem u [i, j, k]) && getNameID a restored.gamma == Just i &&
     getNameID b restored.gamma == Nothing && getNameID d restored.gamma == Just u)
     "name leaked across rollback"
   v <- resolveName b
   allNames <- get Ctxt
   coreLift $ require (map (\n => getNameID n allNames.gamma) [a,b,d] == map Just [i,v,u])
     "collision bucket lost a name"
+
+-- With every credit taken by joined requests, a check returns its own and no other.
+credits : ResidentService -> Bits64 -> CacheKey -> IO ()
+credits svc view key = do
+  let full : IO ()
+      full = expectErr "maxQueueDepth exhaustion" (\e => case e of { ErrCapacityExceeded _ => True; _ => False }) (registerWaiter svc view key)
+  ids <- traverse (\_ => fst <$> ok (registerWaiter svc view key)) (the (List Nat) [1..4])
+  full
+  for_ (take 2 ids) $ \w => do
+    done <- ok (runCore (snapshotCheck svc view (Just w)))
+    require (done.coverage == CovComplete) "a joined request was not answered"
+  (live, _, _) <- waiterCounts svc
+  require (live == 2) "one check must return one of the joined credits"
+  for_ (the (List Nat) [1..2]) $ \_ => ok (registerWaiter svc view key)
+  full
+
+-- The second of two failures has its own message, and clears the first one's.
+ownMessage : DiagnosticDelta -> DiagnosticDelta -> IO ()
+ownMessage first second =
+  require (second.cleared == first.active && second.added == second.active && length second.active == 1
+           && not (any (\d => elem d.message (map (.message) first.active)) second.active))
+          "a second failure answered with the first one's message"
+
+-- A module's warning reads the same alone and under a later module that has names of its own,
+-- in a project named by a relative path.
+ownWarning : String -> IO ()
+ownWarning workDir = do
+  let dir = workDir ++ "/warn"
+  ignore (createDir dir)
+  True <- changeDir workDir | False => die "FAIL(resident): cannot enter the work directory"
+  writeStr (dir ++ "/Early.idr") (unlines ["module Early", "public export", "data N = O | K N", "export", "f : N -> N", "f O = O", "f (K k) = k", "f n = n"])
+  writeStr (dir ++ "/Late.idr") (unlines (["module Late", "import Early"] ++
+    concatMap (\i => ["late" ++ show i ++ " : N", "late" ++ show i ++ " = f O"]) (the (List Nat) [1..12])))
+  let told : String -> IO (List String)
+      told root = do
+        svc <- newResidentService defaultResidentLimits
+        p <- ok (projectOpen svc "warn" Nothing Nothing [] (MkTrustScope ttcVersion Total True False True Nothing) [(root, Just (root ++ ".idr"))])
+        v <- ok (viewOpen svc p.payload 1)
+        r <- ok (runCore (snapshotCheck svc v.payload Nothing))
+        pure (map (.message) (fst r.payload).active)
+  alone <- told "Early"
+  under <- told "Late"
+  require (length alone == 1 && alone == under) ("one warning told two ways: " ++ show alone ++ show under)
 
 main : IO ()
 main = do
@@ -155,16 +178,15 @@ main = do
       chk = \s, v, mw => ok (runCore (snapshotCheck s v mw))
       await = \s, v, r => ok (runCore (awaitRevision s v r))
       deliv = \s, v, ep, r, sn => deliverCheckedDiagnostics {io = IO} s v ep r sn CovComplete SortedMap.empty SortedSet.empty
-      isNotOwner, isUnknownView, isInvalidWaiter, isCapacity : ResidentError -> Bool
+      isNotOwner, isUnknownView, isInvalidWaiter : ResidentError -> Bool
       isNotOwner (ErrNotViewOwner _ _) = True
       isNotOwner _                     = False
       isUnknownView (ErrUnknownView _) = True
       isUnknownView _                  = False
       isInvalidWaiter (ErrInvalidWaiter _ _) = True
       isInvalidWaiter _                      = False
-      isCapacity (ErrCapacityExceeded _) = True
-      isCapacity _                       = False
 
+  ownWarning workDir
   svc <- newResidentService (MkResidentLimits 4 8 64 16777216 32 16 65536)
 
   -- 1. project-open & view-open (A, B, and A+B)
@@ -309,8 +331,7 @@ main = do
   chkLastQ <- chk svcQ vQ (Just lastQ)
   require (chkLastQ.coverage == CovCancelled) "live retained cancellation must not be forgotten"
   expectErr "consumed retained cancellation duplicate" isInvalidWaiter (runCore (snapshotCheck svcQ vQ (Just lastQ)))
-  _ <- traverse (\_ => ok (registerWaiter svcQ vQ keyQ)) [1..4]
-  expectErr "maxQueueDepth exhaustion" isCapacity (registerWaiter svcQ vQ keyQ)
+  credits svcQ vQ keyQ
   _ <- ok (release svcQ vQ 4001)
   require (!(waiterCounts svcQ) == (0, 0, 0)) "release after exhaustion reclaims all waiters"
   vQ2 <- (.payload) <$> ok (viewOpen svcQ pQ.payload 4002)
@@ -394,9 +415,20 @@ main = do
   awMiss2 <- await svcP vP 0
   require (awMiss1.coverage == CovExpandedIncompleteGraph && awMiss2.coverage == CovExpandedIncompleteGraph
            && awStale.snapshot /= awMiss1.snapshot && awMiss1.snapshot == awMiss2.snapshot) "missing TTC or aliased failures"
+  ownMessage (fst awStale.payload) (fst awMiss1.payload)
   installVer v1Ttc deepTtc
   awRoll <- await svcP vP 0
   require (awRoll.coverage == CovComplete && awRoll.snapshot == aw1.snapshot) "rollback after in-place prefix change"
+  again <- ok (projectOpen svcP cDir Nothing Nothing [MkPackageDir "dep" Nothing deepPkg] scopeNoPrel [("Client", Just (cDir ++ "/Client.idr"))])
+  require (again.payload == pP.payload) "one workspace opened again took another project's place"
+  -- A source file on disk is an input too: an edit under the same revision is another snapshot
+  let client = \rhs => writeStr (cDir ++ "/Client.idr") (unlines ["module Client", "import Obs", "public export", "useObs : V", "useObs = " ++ rhs])
+  client "B"
+  awDisk <- await svcP vP 0
+  require (awDisk.coverage == CovExpandedIncompleteGraph && awDisk.snapshot /= aw1.snapshot) "source changed on disk was answered from before"
+  client "A"
+  awBack <- await svcP vP 0
+  require (awBack.coverage == CovComplete && awBack.snapshot /= aw1.snapshot && awBack.snapshot /= awDisk.snapshot) "two sources on disk under one snapshot"
   _ <- ok (applyBatch svcP vP 5001 [EditPut "Client" (cDir ++ "/Client.idr")
              (unlines ["module Client", "import Obs", "useObs : V", "useObs = B"])])
   bad <- await svcP vP 1
@@ -429,5 +461,6 @@ main = do
   let ret = relEnd.payload
   require (ret.openViews == 0 && ret.activeWaiters == 0 && ret.subscriberEvents == 0 && ret.fencedStaleCount >= 3 && ret.sharedInFlightHit >= 2)
           ("retained stats invalid: views=" ++ show ret.openViews ++ " waiters=" ++ show ret.activeWaiters)
+  require (null !(exportReplayLog svc)) "edits kept after their view was released"
   putStrLn ("PASS: resident_snapshot_all_9_ops_and_adversarial_search retainedCachedModules="
             ++ show ret.cachedModules ++ " retainedCacheBytes=" ++ show ret.cachedBytes ++ " evictionsTight=" ++ show tightRet.evictions)

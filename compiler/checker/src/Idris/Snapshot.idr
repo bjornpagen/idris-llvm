@@ -17,6 +17,7 @@ import Core.Options
 import Core.UnifyState
 import Hash.KT128
 
+import Idris.Error
 import Idris.Parser
 import Idris.ProcessIdr
 import Idris.REPL.Common
@@ -143,9 +144,9 @@ record CheckedSnapshot where
   constructor MkCheckedSnapshot
   dependencies : List String
   declarations : List (Name, FC)
-  buildKeys    : SortedMap ModuleIdent BuildKey
-  directDeps   : SortedMap ModuleIdent (List ModuleIdent)
-  warnings     : List Warning
+  plan         : List PlannedMod
+  -- Told while its own module's names and source were at hand.
+  warnings     : List (FC, String)
   stats        : CheckStats
   reload       : Core ()
 
@@ -321,8 +322,7 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
   pending <- traverse (\m => (\n => (n.number, the (Maybe Digest) Nothing)) <$> moduleNumber files m.modIdent) mods
   update Files @{files} { settled := fromList pending, images := empty,
                          importsOf := empty, holders := empty, clashes := [] }
-  (keys, depsMap, rootDecls, allWarnings, stats) <-
-    stepMods rootSet 1 totalMods mods SortedMap.empty SortedMap.empty [] [] emptyCheckStats
+  (rootDecls, allWarnings, stats) <- stepMods rootSet 1 totalMods mods SortedMap.empty [] [] emptyCheckStats
   let reloadAct = case primaryRoot of
         Nothing => pure ()
         Just mainIdent => do
@@ -333,8 +333,7 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
   pure (MkCheckedSnapshot
           localDeps
           rootDecls
-          keys
-          depsMap
+          mods
           allWarnings
           stats
           reloadAct)
@@ -342,18 +341,12 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
     stepMods : SortedSet ModuleIdent ->
                Nat -> Nat -> List PlannedMod ->
                SortedMap ModuleIdent BuildKey ->
-               SortedMap ModuleIdent (List ModuleIdent) ->
                List (Name, FC) ->
-               List Warning ->
+               List (FC, String) ->
                CheckStats ->
-               Core (SortedMap ModuleIdent BuildKey,
-                     SortedMap ModuleIdent (List ModuleIdent),
-                     List (Name, FC),
-                     List Warning,
-                     CheckStats)
-    stepMods _ _ _ [] keys df decls ws st =
-      pure (keys, df, decls, ws, st)
-    stepMods rootSet num totalLen (m :: ms) keys df decls ws st = do
+               Core (List (Name, FC), List (FC, String), CheckStats)
+    stepMods _ _ _ [] _ decls ws st = pure (decls, ws, st)
+    stepMods rootSet num totalLen (m :: ms) keys decls ws st = do
       setCurrentElabSource m.modSource
       let isRoot = maybe (SortedSet.contains m.modIdent rootSet) (== m.modIdent) primaryRoot
       defs0 <- get Ctxt
@@ -363,15 +356,14 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
       bkey <- coreLift (computeBuildKey ttcVersion defs0.options.session effNativeKey m.modIdent litCls m.modSource depEntries)
       ttcFile <- moduleFileName m.modIdent "ttc"
       choice <- decideReuse policy obs memCache isRoot m.fromOverlay m.modIdent bkey ttcFile
-      let df' = SortedMap.insert m.modIdent (map (.path) m.modImports) df
-          keys' = SortedMap.insert m.modIdent bkey keys
+      let keys' = SortedMap.insert m.modIdent bkey keys
       case choice of
         ReuseFromMemory cached => do
           installSessionTTC m.modIdent cached.sourcePath bkey cached.image
-          stepMods rootSet (S num) totalLen ms keys' df' decls ws ({ modulesReusedMem $= S } st)
+          stepMods rootSet (S num) totalLen ms keys' decls ws ({ modulesReusedMem $= S } st)
         ReuseFromDisk diskPath file => do
           registerDiskTTC m.modIdent diskPath file
-          stepMods rootSet (S num) totalLen ms keys' df' decls ws st
+          stepMods rootSet (S num) totalLen ms keys' decls ws st
         MustElaborate => do
           resetContext
           u <- newRef UST initUState
@@ -391,6 +383,8 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
           curDefs <- get Ctxt
           let modWarnings = reverse curDefs.warnings
               hadWarns = not (null modWarnings)
+          told <- if not obs.needWarnings then pure [] else for modWarnings $ \w =>
+            (fromMaybe EmptyFC (getErrorLoc (WarningAsError w)),) . show <$> displayWarning w
           warnErrs <- emitWarningsAndErrors errs
           let allErrs = warnErrs ++ errs
           case allErrs of
@@ -408,4 +402,4 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
                   img <- buildSessionTTC syn bkey depDigs hadWarns
                   memCache.storeImage m.modIdent (MkCachedImage bkey m.modFile img hadWarns (cast img.used))
                   installSessionTTC m.modIdent m.modFile bkey img
-              stepMods rootSet (S num) totalLen ms keys' df' decls' (ws ++ modWarnings) ({ modulesElaborated $= S } st)
+              stepMods rootSet (S num) totalLen ms keys' decls' (ws ++ told) ({ modulesElaborated $= S } st)
