@@ -36,3 +36,4 @@ for await (const line of createInterface({ input: createReadStream('calls') })) 
   console.log([h, at, status, out, size, 'x' + result, ...observations].join(' '))
   stale = h
 }
+if (api.memory.grow(0n) > 128n) throw new Error('memory grew without bound')

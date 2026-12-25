@@ -47,6 +47,7 @@ invalid = ["80", "c080", "eda080", "f4908080", "f09d84"]
 
 packed : List Call
 packed = concatMap samples [0..33] ++ sample "000000" 1 ++ sample (word 5) 3 ++ sample "0000000000" 4
+         ++ map settle [5..12]
   where
     sample : String -> Integer -> List Call
     sample input err =
@@ -58,6 +59,10 @@ packed = concatMap samples [0..33] ++ sample "000000" 1 ++ sample (word 5) 3 ++ 
       let block = fastConcat (replicate n "61") in
       concatMap (\suffix => sample (blob (block ++ suffix)) 0) ["00", "c3a9", "e69687", "f09fa680"] ++
       concatMap (\suffix => sample (blob (block ++ suffix)) 2) invalid
+
+    -- The lengths take every remainder modulo a word.
+    settle : Nat -> Call
+    settle n = Send 2 [blob (fastConcat (replicate n "61"))] (Success (word (1000000 * cast (S n))))
 
 -- Include every proper prefix of the nested list and the entire deep spine.
 nested : List Call
@@ -129,9 +134,7 @@ lifecycle Invoke = []
 lifecycle Lifecycle = ["0", "0", "2", "0", "2", "0", "0"]
 
 positive : String -> Bool
-positive s = case parseInteger {a=Integer} s of
-  Just n => n > 0
-  Nothing => False
+positive s = maybe False (> 0) (parseInteger {a=Integer} s)
 
 observed : Protocol -> Reply -> List String -> Bool
 observed mode expected (handle :: input :: status :: output :: len :: payload :: probes) =
@@ -139,13 +142,10 @@ observed mode expected (handle :: input :: status :: output :: len :: payload ::
     case expected of
       Success reply => status == "0" && same reply
       Refusal reply => status == "1" && same reply
-      Malformed => status == "2" && output == "0" && (case mode of
-        Lifecycle => len == "0"
-        Invoke => True)
+      Malformed => status == "2" && output == "0" && len == "0"
   where
     same : String -> Bool
-    same reply = payload == "x" ++ reply && len == show (size reply) &&
-                 (case mode of Lifecycle => positive output; Invoke => True)
+    same reply = payload == "x" ++ reply && len == show (size reply) && positive output
 observed _ _ _ = False
 
 issue : String -> IO Bool
@@ -230,33 +230,18 @@ library d name extra mode calls = do
   when ok $ putStrLn ("[PASS] " ++ name ++ " (" ++ show (length calls) ++ " calls)")
   pure ok
 
-position : List Bits8 -> List Bits8 -> Nat -> Maybe Nat
-position needle [] i = Nothing
-position needle full@(_ :: xs) i =
-  if isPrefixOf needle full then Just i else position needle xs (S i)
-
-data Fault = Truncated | WrongReply
-
-reject : Driver -> Fault -> List Bits8 -> IO Bool
-reject d fault contents = do
+reject : Driver -> String -> List Bits8 -> IO Bool
+reject d cause contents = do
   let n : Int = cast (length contents)
   Just b <- newBuffer n | Nothing => issue "cannot allocate envelope"
-  fill b 0 contents
+  traverse_ (uncurry (setBits8 b)) (zip [0 .. n] contents)
   Right () <- writeBufferToFile (d.tmp ++ "/library.uir") b n
     | Left _ => issue "cannot write envelope"
   Right res <- replay d | Left e => issue (snd (report e))
   False <- exists (d.tmp ++ "/library.wasm") | True => issue "published invalid module"
-  case fault of
-    Truncated => if res.status > 0 && res.status < 128 then pure True else issue "expected clean rejection"
-    WrongReply => do
-      msg <- text res.errors
-      if res.status == 1 && isInfixOf "contract expects i8, operation has str" msg then pure True
-        else issue ("expected reply-type diagnostic: " ++ msg)
-  where
-    fill : Buffer -> Int -> List Bits8 -> IO ()
-    fill b i [] = pure ()
-    fill b i (x :: xs) = do setBits8 b i x
-                            fill b (i + 1) xs
+  msg <- text res.errors
+  if res.status > 0 && res.status < 128 && isInfixOf cause msg then pure True
+    else issue ("expected clean rejection " ++ cause ++ ": " ++ msg)
 
 envelope : Driver -> IO Bool
 envelope d = do
@@ -264,15 +249,14 @@ envelope d = do
   section <- bytes (d.tmp ++ "/section")
   True <- pure (isPrefixOf [73,68,82,67,1,0] section && isSuffixOf [12,1,12,0] section)
     | False => issue "unexpected IDRC header or reply"
-  Just start <- pure (position section image 0) | Nothing => issue "contract missing from envelope"
-  True <- pure (start >= 6) | False => issue "missing envelope header"
+  let start = length (takeWhile (not . isPrefixOf section) (tails image))
+  True <- pure (start >= 6 && start < length image) | False => issue "misplaced contract"
   Right () <- removeFile (d.tmp ++ "/library.wasm") | Left err => issue (show err)
   let end = start + length section
-  True <- reject d Truncated (drop end image) | False => pure False
-  True <- reject d Truncated (take start image) | False => pure False
-  True <- reject d Truncated (take (minus (length image) 1) image) | False => pure False
+      cuts = [drop end image, take start image, take (minus (length image) 1) image]
+  True <- all id <$> traverse (reject d "") cuts | False => pure False
   let (before, _ :: after) = splitAt (minus end 4) image | _ => issue "missing reply"
-  reject d WrongReply (before ++ 3 :: after)
+  reject d "contract expects i8, operation has str" (before ++ 3 :: after)
 
 check : Driver -> IO Bool
 check d = do
@@ -287,10 +271,9 @@ run : List String -> IO Bool
 run [compiler, packages] = do
   Just cwd <- currentDir | Nothing => issue "missing current directory"
   Just timer <- getEnv "IDRIS_LLVM_TIMEOUT" | Nothing => issue "missing IDRIS_LLVM_TIMEOUT"
-  result <- scratch $ \tmp => do
+  (== 0) <$> scratch (\tmp => do
     let path = \s => if isPrefixOf "/" s then s else cwd ++ "/" ++ s
     ok <- check (Toolchain (path compiler) (path packages) (cwd ++ "/tests/wasm-library")
                  tmp (Limit timer 30000000 Nothing))
-    pure (if ok then 0 else 1)
-  pure (result == 0)
+    pure (if ok then 0 else 1))
 run _ = issue "expected compiler and package prefix"

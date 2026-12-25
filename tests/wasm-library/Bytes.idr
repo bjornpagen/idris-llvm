@@ -19,3 +19,16 @@ sample bytes =
 export
 echo : (bytes : Packed) -> Packed
 echo bytes = bytes
+
+-- The shorter string is read again after the longer one's last use, so
+-- each round drops its two strings in the reverse of the order it made them.
+export
+settle : (text : String) -> Bits32
+settle text = go 1000000 0
+  where
+    go : Nat -> Bits32 -> Bits32
+    go Z n = n
+    go (S k) n =
+      let a = text ++ (if n > 1000 then "x" else "y")
+          extra = if a ++ "z" == a then 0 else cast (length a)
+      in go k (n + extra)
