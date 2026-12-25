@@ -30,6 +30,7 @@ import Front.Lower.CheckedRewrite
 import Front.Lower.Env
 import Front.Lower.Expr
 import Front.Lower.FnSig
+import Front.Lower.RelParam
 import Front.Lower.State
 import Front.Lower.SumType
 import Front.Lower.Tail
@@ -85,27 +86,19 @@ isPrimEqTy TChar = True;      isPrimEqTy TStr = True;     isPrimEqTy TBig = True
 isPrimEqTy TBool = True
 isPrimEqTy _ = False
 
-record FnLookupRes where
-  constructor MkFnLookupRes
-  lOrigin : CallOrigin
-  lKey    : SpecKey
-  lHit    : Maybe SpecStatus
-  lStack  : SpecStack
-
 rejectSpec : SpecKey -> FrontErr -> LowerM FnInfo
 rejectSpec key err = do
-  st <- get LSt
-  put LSt ({ instances $= putSpec key (SpecRejected err) } st)
+  update LSt { instances $= putSpec key (SpecRejected err) }
   failE err
 
 -- The key contains closed, normalized data. Report the call before
 -- substitution so the recursive change remains visible to the caller.
 describeGrowth : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> {auto s : Ref Syn SyntaxInfo} ->
-                 Name -> ClosedTerm -> List StaticArg -> LocalEnv vs -> List (Term vs) ->
+                 Name -> List (Name, ParamStep) -> LocalEnv vs -> List (Term vs) ->
                  Nat -> StaticArg -> StaticArg -> Core String
-describeGrowth nm ty sas env args slot prev next = do
+describeGrowth nm steps env args slot prev next = do
   st <- get LSt
-  let params = maybe [] names st.activeFn.curFnTy
+  let params = st.activeFn.curFnNames
       inner = minus (envSize env).size st.activeFn.curFnArity
       localName : Nat -> LocalVal -> ClosedTerm
       localName i _ =
@@ -113,16 +106,12 @@ describeGrowth nm ty sas env args slot prev next = do
         in Ref EmptyFC Bound (fromMaybe (UN Underscore) name)
       start = "repeated specialization growth in " ++ show nm ++ ", slot " ++ show (S slot)
            ++ " grew from " ++ show (staticArgSize prev) ++ " to " ++ show (staticArgSize next) ++ " term nodes"
-  Right (Just (param, arg)) <- specializationArg ty sas slot args | _ => pure start
+  let Just (param, arg) = specializationArg slot steps args | _ => pure start
   term <- case closeUnderEnv localName env arg of
-    t@(Meta {}) => toResolvedNames t >>= normaliseTypeTerm
+    t@(Meta {}) => normaliseTypeTerm t
     t => toFullNames t
   pure (start ++ ". The call passes " ++ show param ++ " as " ++ show term ++ rankChange prev next)
   where
-    names : Term vars -> List Name
-    names (Bind _ x (Pi {}) sc) = x :: names sc
-    names _ = []
-
     rankChange : StaticArg -> StaticArg -> String
     rankChange (SAStatic x) (SAStatic y) = case (shapeRank x, shapeRank y) of
       (Just a, Just b) => ", growing it by " ++ show (minus b a) ++ " each round"
@@ -144,9 +133,9 @@ mutual
   rwHooks : Ref RW RewriteSession -> RewriteHooks
   rwHooks rw = MkRewriteHooks
     (\fc, fn, erasedSArgs => do
-      Just fullSArgs <- expandErasedStaticArgs fn erasedSArgs
+      Just params <- expandErasedStaticArgs fn erasedSArgs
         | Nothing => ok Nothing
-      map Just <$> ensureFnMode rw False fc fn fullSArgs LNil [])
+      map Just <$> ensureFnMode rw False fc fn (Just params) LNil [])
     (\_, cn, wantTy => case wantTy of
       TSum sid => do
         st <- get LSt
@@ -164,7 +153,7 @@ mutual
   cbs : Ref RW RewriteSession -> LowerCallbacks
   -- Partial applications evaluate their supplied arguments eagerly. Request
   -- the recursive callbacks only when a lowering operation actually runs.
-  cbs rw = MkCallbacks (ensureFnMode rw False) (ensureFnMode rw True)
+  cbs rw = MkCallbacks (\fc, fn => ensureFnMode rw False fc fn . Just) (\fc, fn => ensureFnMode rw True fc fn . Just)
              (\fc, env, tm, ty, b => lowerExpr (cbs rw) fc env tm ty b)
              (\fc, env, tm, tgt, b => lowerTail (cbs rw) fc env tm tgt b)
              (\fc, env, tm, ty, b => lowerExecIO (cbs rw) fc env tm ty b)
@@ -179,35 +168,34 @@ mutual
                 recordSessionCon rw u cn args lenv rtUids retTy b)
              (\u, c, ty, b => recordSessionConst rw u c ty b)
 
-  ensureFnMode : {0 vs : Scope} -> Ref RW RewriteSession -> Bool -> FC -> Name -> List StaticArg -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
-  ensureFnMode rw execIO fc fullN staticArgs lenv args = do
+  ensureFnMode : {0 vs : Scope} -> Ref RW RewriteSession -> Bool -> FC -> Name -> Maybe Params -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
+  ensureFnMode rw execIO fc fullN params lenv args = do
     defs <- get Ctxt
     Just gdef <- lookupCtxtExact fullN defs.gamma
       | Nothing => failE (refuse RefUnsupported fc ("undefined function " ++ show fullN)
                             "ensure all referenced definitions are imported")
-    let inputs = map (\a => (a, operand a)) staticArgs
-    MkFnLookupRes origin key mHit curStack <- do
+    let staticArgs = maybe [] (mapMaybe (stepKey . snd) . (.steps)) params
+        inputs = map (\a => (a, operand a)) staticArgs
+    (origin, key, mHit, curStack) <- do
       st <- get LSt
       let raw = sourceAt st fc gdef
-          siteFc = do u <- raw.crashFc
-                      guard (isCrashCapableLib fullN gdef)
-                      pure u
+          siteFc = if isCrashCapableLib fullN gdef then raw.crashFc else Nothing
           site = map (\u => let MkLoc file line col = fcToLoc u in (file, line, col)) siteFc
           effOrigin = { crashFc := siteFc } raw
           k = (fullN, execIO, site, map snd inputs)
-      pure (MkFnLookupRes effOrigin k (lookupSpec k st.instances) st.specStack)
+      pure (effOrigin, k, lookupSpec k st.instances, st.specStack)
     case mHit of
       Just (SpecResolved info) => ok info
       Just (SpecPending info)  => ok info
       Just (SpecRejected err)  => failE err
-      Nothing => case enterSpecialization fullN inputs curStack of
+      Nothing => pastWritten (bimap fst (map (map (.chainDepth)) . (>>= head') . NameMap.lookup fullN)) fullN (\most => enterSpecialization most fullN inputs curStack) >>= \case
         Left (slot, prev, next) => do
-          msg <- describeGrowth fullN gdef.type staticArgs lenv args slot prev next
+          msg <- describeGrowth fullN (maybe [] (.steps) params) lenv args slot prev next
           rejectSpec key (refuse RefPolymorphism (fromMaybe fc origin.diagFc) msg
                             "keep recursive type arguments stable and pass changing state as runtime data")
         Right active => case gdef.definition of
           PMDef _ original source =>
-            bindL (classifyFnParams fc (length original) gdef.type staticArgs) $ \(ps, retTyTerm) =>
+            bindL (maybe (toFullNames gdef.type >>= \ty => entryClasses fc (length original) (begin ty)) (\p => map (map (, p.result)) (paramClasses fc p.steps)) params) $ \(ps, retTyTerm) =>
               bindL (projectBody fc original gdef.type source ps) $ \(pmArgs ** (fnTy, pClasses, body)) =>
               bindL (lowerTypeTerm fc retTyTerm) $ \rawRetTy =>
               bindL (case (execIO, rawRetTy) of
@@ -217,10 +205,8 @@ mutual
                              RuntimeBinder TUnit Owned => ok (True, h.retTy)
                              _ => ok (False, rawRetTy)
                        _ => ok (False, rawRetTy)) $ \(isIOFn, retTy) =>
-              if execIO && not isIOFn then ensureFnMode rw False fc fullN staticArgs lenv args else do
-              let rtParams = concatMap (\case PRuntime t m _ => [(t, m)]
-                                              PStaticCap _ ts => map (\t => (t, Owned)) ts
-                                              _ => []) pClasses
+              if execIO && not isIOFn then ensureFnMode rw False fc fullN params lenv args else do
+              let rtParams = runtimeParams pClasses
                   badFromEq = isFromEqEscape fullN
                               && case rtParams of ((t0, _) :: _) => not (isPrimEqTy t0); [] => False
               if badFromEq
@@ -229,17 +215,18 @@ mutual
                        "define DecEq by pattern matching instead of FromEq")
                 else do
                   let current = functionScope fullN gdef origin fnTy (length pmArgs)
-                  (info, saved) <- do
+                  (info, saved, key) <- do
                     st1 <- get LSt
+                    let (key, seen) = sharedKey key st1.operandMap
                     let fnIdx   = st1.nextFn
                         mangled = "idr_" ++ mangleIdent (show fullN) ++ (if isIOFn then "__io__f" else "__f") ++ show fnIdx
                         fnInfo  = MkFnInfo fnIdx mangled rtParams retTy
                     when (st1.traceLower && mod (cast {to = Int} fnIdx) 1000 == 0) $
                       coreLift (ignore $ fPutStrLn stderr ("[trace] fn#" ++ show fnIdx ++ " sums=" ++ show st1.nextSum ++ " " ++ show fullN))
-                    put LSt ({ nextFn := S fnIdx, instances $= putSpec key (SpecPending fnInfo)
+                    put LSt ({ nextFn := S fnIdx, operandMap := seen, instances $= putSpec key (SpecPending fnInfo)
                              , specStack := active, activeFn := current
                              } st1)
-                    pure (fnInfo, st1.activeFn)
+                    pure (fnInfo, st1.activeFn, key)
                   let (paramUids, b0) = initFnBuilder info.mangledName rtParams retTy
                       bodyFc = if gdef.location == EmptyFC then fc else gdef.location
                       bodyTgt = if isIOFn then TargetIOReturn retTy else TargetReturn retTy
@@ -265,8 +252,8 @@ mutual
                                      Nothing => pure keep
                                      Just RunThen => pure (if !(sequenceInputs gdef.type ps) then add RunThen else keep)
                                      Just step => pure (add step)
-                          put LSt (installBody info builder fg
-                            ({ instances $= putSpec key (SpecResolved info), actionFlows := flows } st3))
+                          update LSt (installBody info builder fg .
+                            { instances $= putSpec key (SpecResolved info), actionFlows := flows })
                           ok info
           ForeignDef _ _ => rejectSpec key (refuse RefForeign fc ("foreign declaration " ++ show fullN ++ " is forbidden")
                               "foreign C/Scheme declarations are not supported; use pure Idris or supported runtime primitives")
@@ -523,7 +510,7 @@ exportWrapper fc i info =
 otherExports : Ref RW RewriteSession -> FC -> Nat -> List Name -> List FnGraph -> LowerM (List FnGraph)
 otherExports _ _ _ [] acc = ok (reverse acc)
 otherExports rw fc i (name :: names) acc =
-  bindL (ensureFnMode rw False fc name [] LNil []) $ \callee =>
+  bindL (ensureFnMode rw False fc name Nothing LNil []) $ \callee =>
   bindL (exportWrapper fc i callee) $ \wrapper =>
   otherExports rw fc (S i) names (wrapper :: acc)
 
@@ -565,7 +552,7 @@ lowerModule entry mainMod doTrace rewriteRules imports = do
                                ("checked rewrite rule rejected: " ++ show rej)
                                "fix or remove the invalid --rewrite-rule declaration")
       rw <- newRef RW (initRewriteSession rwRules)
-      bindL (ensureFnMode rw execIO mainDef.location mainName [] LNil []) $ \mainInfo =>
+      bindL (ensureFnMode rw execIO mainDef.location mainName Nothing LNil []) $ \mainInfo =>
         bindL (entryFunction rw entry mainDef.location mainInfo) $ \(root, wrappers) =>
         bindL (lowerPendingPolySites rw) $ \() => do
         when doTrace $ do

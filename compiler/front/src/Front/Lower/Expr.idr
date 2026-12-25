@@ -72,7 +72,6 @@ inferAppHeadTy fc lenv (Local _ _ idx p) = case lookupLocal idx lenv p of
   VRefined _ ty _ => ok (Just ty)
   VErased         => ok Nothing
 inferAppHeadTy fc lenv (As _ _ _ p) = inferAppHeadTy fc lenv p
-inferAppHeadTy fc lenv (Erased _ (Dotted t)) = inferAppHeadTy fc lenv t
 inferAppHeadTy fc lenv (TDelay _ _ tyTm _) =
   bindL (lowerTypeTerm fc (substStaticEnv lenv tyTm)) $ \inner => ok (Just (TMemo inner))
 inferAppHeadTy fc lenv (TForce _ _ inner) =
@@ -91,8 +90,8 @@ inferAppHeadTy fc lenv tm@(App {}) = inferUnwound fc lenv (unwindApp tm)
           let ar = length pmArgs in
           if length hArgs >= ar
             then let (callArgs, extraArgs) = splitAt ar hArgs in
-                 bindL (partitionCallArgs ufc ar gdef.type callArgs uenv) $ \(_, _, retT) =>
-                 bindL (lowerTypeTerm ufc retT) $ \retTy =>
+                 bindL (partitionCallArgs ufc ar gdef callArgs uenv) $ \(params, _) =>
+                 bindL (lowerTypeTerm ufc params.result) $ \retTy =>
                    peelAppRetTys ufc retTy extraArgs
             else ok Nothing
         _ => ok Nothing
@@ -246,18 +245,16 @@ mutual
                               "import the declaration of the type")
       True <- pure (length args == ar)
         | False => failE (refuse RefType loc ("too many arguments to " ++ show name) "check the type constructor arity")
-      bindL (partitionCallArgs loc ar decl.type args lenv) $ \(_, actuals, _) =>
-        bindL (lowerRtArgList cb loc actuals b0) $ \(_, b1) =>
+      bindL (partitionCallArgs loc ar decl args lenv) $ \(params, actuals) =>
+        bindL (evaluateArgs cb loc params.steps actuals b0) $ \b1 =>
           let (u, b2) = emitConst CUnit b1 in coerceUnionVal loc u TUnit expTy b2
   lowerApp cb fc lenv (Ref rfc Func fn) args expTy b0 =
     lowerFuncApp cb fc rfc fn args lenv expTy b0
   lowerApp cb fc lenv (As _ _ _ pat) args expTy b0        = lowerApp cb fc lenv pat args expTy b0
-  lowerApp cb fc lenv (Erased _ (Dotted t)) args expTy b0 = lowerApp cb fc lenv t args expTy b0
   lowerApp cb fc lenv (TForce tfc r inner) args expTy b0 =
     let useFc = if tfc == EmptyFC then fc else tfc in
     case inner of
       As _ _ _ p             => lowerApp cb fc lenv (TForce tfc r p) args expTy b0
-      Erased _ (Dotted t)    => lowerApp cb fc lenv (TForce tfc r t) args expTy b0
       TDelay _ _ _ body      => lowerApp cb fc lenv body args expTy b0
       Bind _ _ (Let _ rig val ty) sc =>
         bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) =>
@@ -339,7 +336,6 @@ mutual
         Right (fUid, resTy, b2) <- pure (emitMemoForce (crashLoc st useFc) tUid b1) | Left err => failE err
         coerceUnionVal fc fUid resTy expTy b2
   lowerExpr cb fc lenv (As _ _ _ pat) expTy b0             = lowerExpr cb fc lenv pat expTy b0
-  lowerExpr cb fc lenv (Erased _ (Dotted t)) expTy b0      = lowerExpr cb fc lenv t expTy b0
   lowerExpr _ _ _ (Erased _ Placeholder) TUnit b0          = ok (emitConst CUnit b0)
   lowerExpr _ fc _ (Erased _ Placeholder) ty _ =
     failE (refuse RefUnsupported fc ("missing runtime value for " ++ show ty)

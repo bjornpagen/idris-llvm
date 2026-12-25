@@ -416,7 +416,7 @@ processDataDef {vars} eopts nest env fc def_vis mbtot dfc n_in mty_raw opts cons
                         case mfullty of
                           Nothing => pure (mw, vis, tot, nty)
                           Just fullty =>
-                              do ok <- convert defs Env.empty fullty nty
+                              do ok <- convert !(get Ctxt) Env.empty fullty nty
                                  if ok then pure (mw, vis, tot, fullty)
                                        else do logTermNF "declare.data" 1 "Previous" Env.empty nty
                                                logTermNF "declare.data" 1 "Now" Env.empty fullty

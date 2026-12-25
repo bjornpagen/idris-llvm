@@ -1,0 +1,22 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# Each part of `programs` is a module checked under `%default total`, and its
+# first line is the answer the language's rules give. A refused one, taken,
+# proves a false equation or gives a value of an empty type. The accepted
+# ones stand near them, so that refusing everything is no answer.
+set -u
+cc=$1; shift
+programs=$(dirname "$0")/programs
+sed -n 's/^-- [a-z]* \([a-z0-9-]*\).*/\1/p' "$programs" > names
+while read -r name; do
+  mkdir "$name" || exit 1
+  { printf 'module Main\n%%default total\n'; sed -n "/^-- [a-z]* $name\(:.*\)*\$/,/^-- /p" "$programs"; } > "$name/Main.idr"
+  "$cc" "$@" --check --source-dir "$name" "$name/Main.idr" > log 2>&1
+  case $? in
+    0) got=accepted ;;
+    3) got=$(grep -q '^unsupported (elaboration)' log && echo refused || head -1 log) ;;
+    *) got="broken: $(head -1 log)" ;;
+  esac
+  echo "$name $got"
+done < names

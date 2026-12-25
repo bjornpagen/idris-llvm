@@ -34,9 +34,11 @@ interface Quote tm where
     quoteCleared : {auto c : Ref Ctxt Defs} ->
                    {0 vars : Scope} ->
                    Defs -> Env Term vars -> tm vars -> Core (Term vars)
-    quoteLHS : {auto c : Ref Ctxt Defs} ->
-               {0 vars : Scope} ->
-               Defs -> Env Term vars -> tm vars -> Core (Term vars)
+    ||| A type quoted to be kept: as `quoteCleared`, but a `let` stays a `let`,
+    ||| its value written once however often its variable is used.
+    quoteType : {auto c : Ref Ctxt Defs} ->
+                {0 vars : Scope} ->
+                Defs -> Env Term vars -> tm vars -> Core (Term vars)
     ||| Quoting with stuck applications followed at most `limit` deep.
     quoteWithin : {auto c : Ref Ctxt Defs} ->
                   {0 vars : Scope} ->
@@ -55,37 +57,24 @@ genName n
          put QVar (i + 1)
          pure (MN n i)
 
-||| Whether pattern read-back is still at the top LHS application or inside
-||| one of its arguments, where `NRef` applications read back unreduced.
-public export
-data PatDepth = TopPattern | SubPattern
-
 ||| Indexed read-back mode: complete terms (`RTerms`, unit state, zero mode
-||| flag), complete LHS patterns (`RPat`, carrying `PatDepth`), or depth-bounded
-||| terms (`RWithin`, carrying an unboxed `Int` limit and returning `Maybe a`).
-||| Bounded patterns and coercing a bounded failure into a whole quotation are
-||| unrepresentable.
+||| flag), or depth-bounded terms (`RWithin`, carrying an unboxed `Int` limit
+||| and returning `Maybe a`). Coercing a bounded failure into a whole
+||| quotation is unrepresentable.
 public export
-data ReadSpec = RTerms | RPat | RWithin
+data ReadSpec = RTerms | RWithin
 
-public export
-0 patTop : PatDepth -> Bool
-patTop TopPattern = True
-patTop SubPattern = False
 public export
 0 SpecBudget : ReadSpec -> Type
 SpecBudget RTerms = ()
-SpecBudget RPat = PatDepth
 SpecBudget RWithin = Int
 public export
 0 specMode : (s : ReadSpec) -> SpecBudget s -> ReadMode
 specMode RTerms _ = ReadsTerms
-specMode RPat d = ReadsPatterns (patTop d)
 specMode RWithin _ = ReadsTerms
 public export
 0 SpecCarrier : ReadSpec -> Type -> Type
 SpecCarrier RTerms a = a
-SpecCarrier RPat a = a
 SpecCarrier RWithin a = Maybe a
 public export
 0 MaybePred : (0 _ : a -> Type) -> Maybe a -> Type
@@ -94,7 +83,6 @@ MaybePred p (Just x) = p x
 public export
 0 SpecPred : (s : ReadSpec) -> (0 _ : a -> Type) -> SpecCarrier s a -> Type
 SpecPred RTerms p = p
-SpecPred RPat p = p
 SpecPred RWithin p = MaybePred p
 
 ||| Outermost `Subset` erases proofs uniformly across complete and bounded modes
@@ -105,12 +93,10 @@ SpecOut s a p = Subset (SpecCarrier s a) (SpecPred s p)
 
 pureOut : (s : ReadSpec) -> (x : a) -> (0 _ : p x) -> SpecOut s a p
 pureOut RTerms x px = Element x px
-pureOut RPat x px = Element x px
 pureOut RWithin x px = Element (Just x) px
 0 liftPred : (s : ReadSpec) -> (0 _ : (x : a) -> p x -> q x) ->
              (v : SpecCarrier s a) -> SpecPred s p v -> SpecPred s q v
 liftPred RTerms f x px = f x px
-liftPred RPat f x px = f x px
 liftPred RWithin _ Nothing _ = ()
 liftPred RWithin f (Just x) px = f x px
 reprove : (0 s : ReadSpec) -> (0 _ : (x : a) -> p x -> q x) -> SpecOut s a p -> SpecOut s a q
@@ -118,7 +104,6 @@ reprove s f (Element v pv) = Element v (liftPred s f v pv)
 mapOut : (s : ReadSpec) -> (f : a -> b) -> (0 _ : (x : a) -> p x -> q (f x)) ->
          SpecOut s a p -> SpecOut s b q
 mapOut RTerms f g (Element x px) = Element (f x) (g x px)
-mapOut RPat f g (Element x px) = Element (f x) (g x px)
 mapOut RWithin _ _ (Element Nothing _) = Element Nothing ()
 mapOut RWithin f g (Element (Just x) px) = Element (Just (f x)) (g x px)
 
@@ -129,7 +114,6 @@ bindOut : (s : ReadSpec) -> SpecOut s a p ->
           ((s' : ReadSpec) -> SpecBudget s' -> Subset a p -> Core (SpecOut s b q)) ->
           Core (SpecOut s b q)
 bindOut RTerms (Element x px) k = k RTerms () (Element x px)
-bindOut RPat (Element x px) k = k RPat SubPattern (Element x px)
 bindOut RWithin (Element Nothing _) _ = pure (Element Nothing ())
 bindOut RWithin (Element (Just x) px) k = k RWithin 0 (Element x px)
 
@@ -163,6 +147,7 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope} (defs : Defs) (env : Env Te
     quoteArg s bud src level bounds qb a@(MkNFClosure {}) = quoteArgEval s bud src level bounds qb a Refl
     quoteArg s bud src level bounds qb a@(MkNatClosure {}) = quoteArgEval s bud src level bounds qb a Refl
     quoteArg s bud src level bounds qb a@(MkReadClosure {}) = quoteArgEval s bud src level bounds qb a Refl
+    quoteArg s bud src level bounds qb a@(MkMarkedClosure {}) = quoteArgEval s bud src level bounds qb a Refl
 
     quoteArgs : {0 bound : Scope} -> (s : ReadSpec) -> (bud : SpecBudget s) ->
                 (src : Source) -> (level : Int) -> (0 bounds : Bounds bound) ->
@@ -254,23 +239,7 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope} (defs : Defs) (env : Env Te
     quoteApp RTerms () src level bounds qb fc f args
         = do Element f' pf <- quoteHead RTerms () src level bounds qb fc f
              Element args' pa <- quoteArgsWithFC RTerms () src level bounds qb args
-             pure (Element (applyStackWithFC f' args') (QApp pf Refl pa))
-    quoteApp RPat TopPattern src level bounds qb fc f args
-        = do Element f' pf <- quoteHead RPat TopPattern src level bounds qb fc f
-             Element args' pa <- quoteArgsWithFC RPat SubPattern src level bounds qb args
-             pure (Element (applyStackWithFC f' args') (QApp pf Refl pa))
-    quoteApp RPat SubPattern src level bounds qb fc f args
-        = do Element f' pf <- quoteHead RPat SubPattern src level bounds qb fc f
-             case f of
-               NRef _ _ =>
-                 do Element args' pa <- quoteArgsWithFC RPat SubPattern (reducingSource src) level bounds qb (writtenStack args)
-                    pure (Element (applyStackWithFC f' args') (QAppUnreduced pf Refl pa))
-               NLocal {} =>
-                 do Element args' pa <- quoteArgsWithFC RPat SubPattern src level bounds qb args
-                    pure (Element (applyStackWithFC f' args') (QApp pf Refl pa))
-               NMeta {} =>
-                 do Element args' pa <- quoteArgsWithFC RPat SubPattern src level bounds qb args
-                    pure (Element (applyStackWithFC f' args') (QApp pf Refl pa))
+             pure (Element (applyStackWithFC f' args') (QApp pf pa))
     quoteApp RWithin lim src level bounds qb fc f args
         = do rhead <- quoteHead RWithin lim src level bounds qb fc f
              case rhead of
@@ -278,7 +247,7 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope} (defs : Defs) (env : Env Te
                Element (Just f') pf =>
                  if lim <= 0 then pure (Element Nothing ())
                  else do rargs <- quoteArgsWithFC RWithin (lim - 1) src level bounds qb args
-                         pure (mapOut RWithin (applyStackWithFC f') (\_, pa => QApp pf Refl pa) rargs)
+                         pure (mapOut RWithin (applyStackWithFC f') (\_, pa => QApp pf pa) rargs)
 
     quoteDCon : {0 bound : Scope} -> (s : ReadSpec) -> (bud : SpecBudget s) ->
                 (src : Source) -> (level : Int) -> (0 bounds : Bounds bound) ->
@@ -289,10 +258,6 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope} (defs : Defs) (env : Env Te
       _ | Just (m, i) = pure (Element (natTerm fc m i) (QNatural lit))
       _ | Nothing = do Element as pa <- quoteArgsWithFC RTerms () src level bounds qb args
                        pure (Element (applyStackWithFC (Ref fc (DataCon t ar) n) as) (QDCon lit pa))
-    quoteDCon RPat d src level bounds qb fc n t ar args
-        = do Element as pa <- quoteArgsWithFC RPat d src level bounds qb args
-             pure (Element (applyStackWithFC (Ref fc (DataCon t ar) n) as)
-                           (QDCon (case d of TopPattern => Refl; SubPattern => Refl) pa))
     quoteDCon RWithin lim src level bounds qb fc n t ar args with (literalIn ReadsTerms args) proof lit
       _ | Just (m, i) = pure (Element (Just (natTerm fc m i)) (QNatural lit))
       _ | Nothing = do res <- quoteArgsWithFC RWithin lim src level bounds qb args
@@ -346,7 +311,7 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope} (defs : Defs) (env : Env Te
     quoteNF s _ _ _ _ _ (NType fc u) = pure (pureOut s (TType fc u) QType)
 
 ||| Single typed read-back entry point indexed by `ReadSpec` (complete term,
-||| LHS pattern at `PatDepth`, or depth-bounded term), scope (`bound ++ vars`),
+||| or depth-bounded term), scope (`bound ++ vars`),
 ||| erased `bounds`, sealed `QuoteBounds`, and `ReadsBack` evidence.
 export
 readBack : {auto c : Ref Ctxt Defs} -> {0 bound, vars : Scope} ->
@@ -373,7 +338,7 @@ export
 Quote NF where
   quote defs env tm = (.fst) <$> quoteNF defs env RTerms () (Live ReturnsEvery) 0 None (emptyQuoteBounds 0) tm
   quoteCleared defs env tm = (.fst) <$> quoteNF defs env RTerms () (Live ReturnsReducing) 0 None (emptyQuoteBounds 0) tm
-  quoteLHS defs env tm = (.fst) <$> quoteNF defs env RPat TopPattern (Live ReturnsEvery) 0 None (emptyQuoteBounds 0) tm
+  quoteType defs env tm = quoteCleared defs env (partsShareLets tm)
   quoteWithin limit defs env tm
       = do Element res _ <- quoteNF defs env RWithin (cast limit) (Live ReturnsEvery) 0 None (emptyQuoteBounds 0) tm
            pure (case res of Nothing => TooDeep; Just t => WithinDepth t)
@@ -385,7 +350,7 @@ export
 Quote Term where
   quote _ _ tm = pure tm
   quoteCleared _ _ tm = pure tm
-  quoteLHS _ _ tm = pure tm
+  quoteType _ _ tm = pure tm
   quoteWithin _ _ _ tm = pure (WithinDepth tm)
   quoteWithinCleared _ _ _ tm = pure (WithinDepth tm)
 
@@ -393,36 +358,41 @@ export
 Quote Closure where
   quote defs env c = quote defs env !(evalClosure defs c)
   quoteCleared defs env c = quoteCleared defs env !(evalClosureCleared defs c)
-  quoteLHS defs env c = quoteLHS defs env !(evalClosure defs c)
+  quoteType defs env c = quoteCleared defs env (toSharedLets c)
   quoteWithin limit defs env c = quoteWithin limit defs env !(evalClosure defs c)
   quoteWithinCleared limit defs env c = quoteWithinCleared limit defs env !(evalClosureCleared defs c)
 
+||| A type read back with its head open, and the head of what each of its Pis
+||| ends in. The value is walked, so each argument's type is read back once,
+||| not once for every Pi before it.
+export
+quoteSpine : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} -> Defs -> Env Term vars -> NF vars -> Core (Term vars)
+quoteSpine defs env = walk 0 None (emptyQuoteBounds 0)
+  where
+    walk : {0 bound : Scope} -> (level : Int) -> (0 bounds : Bounds bound) -> QuoteBounds level bounds ->
+           NF vars -> Core (Term (bound ++ vars))
+    walk level bounds qb (NBind fc x b@(Pi {}) sc)
+        = do Element b' _ <- quoteBinder (clearDefs defs) env RTerms () (Live ReturnsEvery) level bounds qb b
+             scNF <- applyScope defs sc (toClosure defaultOpts env (Ref fc Bound (levelName level)))
+             Bind fc x b' <$> walk (level + 1) (Add x (levelName level) bounds) (pushBound x level qb) scNF
+    walk level bounds qb v = (.fst) <$> quoteNF (clearDefs defs) env RTerms () (Live ReturnsEvery) level bounds qb v
+
 ||| The binders a metavariable's type opens for a solution that abstracts
 ||| `n` variables: `n` Pis, each with its places, name, quantity and how it
-||| is given, and every let among them or after the last, as it stands.
-||| A Pi's type is not here, since a solution binds each variable it
-||| abstracts at a placeholder type, and neither is the type past them
-||| (`Unabstracted`), which no solution reads. A type that opens fewer Pis than
-||| that ends `Unabstracted` early, and the solution's maker answers that it is
-||| too short.
+||| is given. A Pi's type is not here, since a solution binds each variable
+||| it abstracts at a placeholder type, and neither is a let, whose variable
+||| no solution uses, nor the type past them (`Unabstracted`). A type that
+||| opens fewer Pis than that ends `Unabstracted` early, and the solution's
+||| maker answers that it is too short.
 public export
 data Abstracted : Scoped where
   Unabstracted : Abstracted vars
   AbstractsPi : (fc : FC) -> (x : Name) -> (pfc : FC) -> RigCount -> PiInfo (Term vars) ->
             Abstracted (x :: vars) -> Abstracted vars
-  AbstractsLet : (fc : FC) -> (x : Name) -> (lfc : FC) -> RigCount -> (val, ty : Term vars) ->
-             Abstracted (x :: vars) -> Abstracted vars
-
-||| The binders a type opens as it is written.
-abstractedIn : Nat -> Term vars -> Abstracted vars
-abstractedIn (S n) (Bind fc x (Pi pfc c p _) sc) = AbstractsPi fc x pfc c p (abstractedIn n sc)
-abstractedIn n (Bind fc x (Let lfc c val ty) sc) = AbstractsLet fc x lfc c val ty (abstractedIn n sc)
-abstractedIn _ _ = Unabstracted
 
 -- The binders a value opens, read one Pi at a time: of each, only how it
 -- is given is read back, and nothing past the `n`th. What stands where a
--- Pi was wanted is read back whole, and its binders as written, as is a
--- let past the last Pi.
+-- Pi was wanted opens none, and is read back whole, which need not end.
 abstractedFrom : {auto _ : Ref Ctxt Defs} ->
                  {0 bound, vars : Scope} ->
                  Nat -> Defs -> (level : Int) -> (0 bounds : Bounds bound) -> QuoteBounds level bounds ->
@@ -434,20 +404,27 @@ abstractedFrom (S n) defs level bounds qb env (NBind fc x (Pi pfc c p _) sc)
          Element p' _ <- quotePi defs env RTerms () (Live ReturnsReducing) level bounds qb p
          pure (AbstractsPi fc x pfc c p' sc')
 abstractedFrom _ _ _ _ _ _ (NErased {}) = pure Unabstracted
-abstractedFrom Z defs level bounds qb env v@(NBind _ _ (Let {}) _)
-    = abstractedIn Z . fst <$> quoteNF defs env RTerms () (Live ReturnsReducing) level bounds qb v
 abstractedFrom Z _ _ _ _ _ _ = pure Unabstracted
-abstractedFrom n defs level bounds qb env v
-    = abstractedIn n . fst <$> quoteNF defs env RTerms () (Live ReturnsReducing) level bounds qb v
+abstractedFrom _ defs level bounds qb env v
+    = const Unabstracted <$> quoteNF defs env RTerms () (Live ReturnsReducing) level bounds qb v
+
+-- The binders a type opens: a Pi written there is one its value opens, so
+-- only what stands past the written ones is evaluated.
+abstractedIn : {auto _ : Ref Ctxt Defs} -> {0 vars : Scope} ->
+               Nat -> Defs -> Env Term vars -> Term vars -> Core (Abstracted vars)
+abstractedIn (S n) defs env (Bind fc x b@(Pi pfc c p _) sc)
+    = do sc' <- abstractedIn n defs (b :: env) sc
+         p' <- traverse (\t => quoteCleared defs env (toClosure defaultOpts env t)) p
+         pure (AbstractsPi fc x pfc c p' sc')
+abstractedIn n defs env tm = abstractedFrom n defs 0 None (emptyQuoteBounds 0) env !(nf defs env tm)
 
 ||| The binders a closed type opens for a solution that abstracts `n`
-||| variables: read off its normal form where that opens with a Pi, which
-||| a type that computes a function type needs, and as written otherwise.
+||| variables, where it is a Pi or computes one.
 export
 abstractedBy : {auto c : Ref Ctxt Defs} ->
            Defs -> Nat -> ClosedTerm -> Core (Abstracted Scope.empty)
+abstractedBy defs n tm@(Bind _ _ (Pi {}) _) = abstractedIn n defs Env.empty tm
 abstractedBy defs n tm
-    = do tmnf <- nf defs Env.empty tm
-         case tmnf of
-              NBind _ _ (Pi {}) _ => abstractedFrom n defs 0 None (emptyQuoteBounds 0) Env.empty tmnf
-              _ => pure (abstractedIn n tm)
+    = case !(nf defs Env.empty tm) of
+           v@(NBind _ _ (Pi {}) _) => abstractedFrom n defs 0 None (emptyQuoteBounds 0) Env.empty v
+           _ => pure Unabstracted

@@ -10,9 +10,11 @@ import public Core.Name
 import        Core.Options
 import public Core.Options.Log
 import public Core.TT
+import        Core.Binary.Checked
 import        Core.Binary.Tables
 import        Core.TT.Stored
 
+import Hash.KT128
 import Libraries.Utils.Binary
 import Libraries.Utils.Path
 import Libraries.Text.PrettyPrint.Prettyprinter
@@ -415,9 +417,7 @@ newDef fc n rig vars ty vis def
         , fullname = n
         , type = ty
         , eraseArgs = NatSet.empty
-        , safeErase = NatSet.empty
         , specArgs = NatSet.empty
-        , inferrable = NatSet.empty
         , multiplicity = rig
         , localVars = vars
         , visibility = vis
@@ -705,7 +705,7 @@ HasNames Pat where
 -- A definition's terms, by their lifetime
 ------------------------------------------------------------------------------
 
--- Every reader of a definition's case tree, clause patterns or clauses
+-- Every reader of a definition's case tree or stored clauses
 -- asks one of the functions below, and none tells a live term from a
 -- stored one: a live term is read as it is, and a stored one is decoded
 -- where it is read, a case tree's leaf once (`storedLeaf`). Its type is
@@ -721,29 +721,21 @@ decodedTree tree = runIdentity (traverseTree (\s, r => Id (Stored.decode s r)) (
 ||| stored one decodes to.
 export
 data TreeOf : Body args -> CaseTree args -> Type where
-  LiveTreeOf : TreeOf (LiveBody tree pats clauses) tree
-  StoredTreeOf : TreeOf (StoredBody roots pats clauses) (decodedTree roots)
+  LiveTreeOf : TreeOf (LiveBody tree clauses) tree
+  StoredTreeOf : TreeOf (StoredBody roots clauses) (decodedTree roots)
 
 ||| A pattern-matching definition's case tree, with what it was read from:
 ||| every reader of a definition's case tree reads it here. Total, so that
 ||| a total program reads it directly.
 export total
 readTreeOf : {args : Scope} -> (body : Body args) -> Core (Subset (CaseTree args) (TreeOf body))
-readTreeOf (LiveBody tree _ _) = pure (Element tree LiveTreeOf)
-readTreeOf (StoredBody roots _ _) = pure (Element (decodedTree roots) StoredTreeOf)
+readTreeOf (LiveBody tree _) = pure (Element tree LiveTreeOf)
+readTreeOf (StoredBody roots _) = pure (Element (decodedTree roots) StoredTreeOf)
 
 ||| A pattern-matching definition's case tree.
 export
 treeOf : {args : _} -> Body args -> Core (CaseTree args)
 treeOf body = (.fst) <$> readTreeOf body
-
-||| Each clause's arguments as the case builder read them, in the order of
-||| the clauses.
-export
-clausePatsOf : Body args -> Core (List (List Pat))
-clausePatsOf (LiveBody _ ps _) = pure ps
-clausePatsOf (StoredBody _ ps _)
-    = pure (map (\p => runIdentity (traversePats (Id . Stored.decode zero) p)) ps)
 
 -- The size of a scope a variable is bound beyond.
 tailSize : SizeOf (x :: vs) -> SizeOf vs
@@ -758,15 +750,18 @@ traverseEnv g s [] = pure []
 traverseEnv g s (b :: env)
     = let s' = tailSize s in (::) <$> traverse (g s') b <*> traverseEnv g s' env
 
-||| The clauses as checked: each left- and right-hand side, with the
-||| environment that names their variables.
+||| A clause's left- and right-hand side, with the environment that names
+||| their variables.
 export
-clausesOf : Body args -> Core (List (vs : Scope ** (Env Term vs, Term vs, Term vs)))
-clausesOf (LiveBody _ _ cs) = pure (map sides cs)
-  where
-    sides : Clause -> (vs : Scope ** (Env Term vs, Term vs, Term vs))
-    sides (MkClause env lhs rhs _) = (_ ** (env, lhs, rhs))
-clausesOf (StoredBody _ _ cs) = pure (map decodeClause cs)
+clauseSides : Clause -> (vs : Scope ** (Env Term vs, Term vs, Term vs))
+clauseSides (MkClause env lhs rhs _) = (_ ** (env, lhs, rhs))
+
+||| The clauses as checked, where the definition holds them: `Nothing` is a
+||| stored definition whose file has none, never one without clauses.
+export
+clausesOf : Body args -> Maybe (List (vs : Scope ** (Env Term vs, Term vs, Term vs)))
+clausesOf (LiveBody _ cs) = Just (map clauseSides cs)
+clausesOf (StoredBody _ cs) = map decodeClause <$> cs
   where
     decodeClause : (vs : Scope ** (Env Root vs, Root vs, Root vs)) ->
                    (vs : Scope ** (Env Term vs, Term vs, Term vs))
@@ -814,8 +809,8 @@ storedLeafHead l = pure (storedHead l.root)
 ||| the first time it is walked.
 export
 walkTree : Body args -> ({0 t : Scoped} -> Leaves t -> CaseTree' t args -> Core r) -> Core r
-walkTree (LiveBody ct _ _) k = k (MkLeaves liveLeaf liveHead) ct
-walkTree (StoredBody ct _ _) k
+walkTree (LiveBody ct _) k = k (MkLeaves liveLeaf liveHead) ct
+walkTree (StoredBody ct _) k
     = do leaves <- slotted ct
          k (MkLeaves storedLeaf storedLeafHead) leaves
   where
@@ -1110,6 +1105,17 @@ HasNames a => HasNames (Maybe a) where
   resolved gam Nothing = pure Nothing
   resolved gam (Just x) = pure $ Just !(resolved gam x)
 
+||| An `import` of a module: where it is written, whether it re-exports,
+||| the module, and the namespace it is imported as. The parser makes it and
+||| the TTC keeps it, so a reader of a module's imports reads this fact.
+public export
+record Import where
+  constructor MkImport
+  loc : FC
+  reexport : Bool
+  path : ModuleIdent
+  nameAs : Namespace
+
 %prefix_record_projections off
 
 ||| Live dependencies keep their source path for diagnostics and a private
@@ -1141,23 +1147,35 @@ record CheckedFile where
   foundIn : Found
   numbered : ModuleNumber
 
-||| A module's TTC file as the session read it: its tables, its identifiers
-||| as the session numbers them, and where the file's body starts after
-||| them, so a later read of the file starts there.
+||| What the head of a module's TTC file says: its build key, whether the
+||| module was checked with warnings, and the key of each module it imports.
 public export
-record IdentifiedFile where
-  constructor MkIdentifiedFile
-  tables : FileTables
-  bodyAt : Integer
+record TTCHead where
+  constructor MkTTCHead
+  headKey : Digest
+  headHadWarnings : Bool
+  headDepDigests : List (ModuleIdent, Digest)
 
-||| A module some context reached without importing it, as the session read
-||| its file: the modules it imports, and its definitions by full name, as
-||| the file holds them.
+||| What a module's TTC file holds, in the file's order, for every reader:
+||| its names and definitions are entries any context takes as they are, and
+||| its syntax, whose type is above this module, stays the file's bytes.
 public export
-record ReadUnimported where
-  constructor MkReadUnimported
-  imports : List ModuleIdent
+record ModuleFile where
+  constructor MkModuleFile
+  tables : FileTables
+  imports : List Import
+  uses : List PragmaUse
+  spelling : SourceSpelling
+  syntax : Binary
   definitions : List (Name, ContextEntry)
+  autos : List (Name, Bool)
+  hints : List (Name, Name, Bool)
+  nextVar : Int
+  inside : Namespace
+  nested : List Namespace
+  pairs : Maybe PairNames
+  rewrites : Maybe RewriteNames
+  prims : PrimNames
 
 ||| Label for the session's table of what it found of the modules' files.
 export
@@ -1167,36 +1185,27 @@ data Files : Type where
 ||| kept by every context the session makes (a module's, a reload's, a
 ||| branch's): each module's number, given where the session first finds
 ||| the module, the one table its name keys; and by that number, where the
-||| module's file is, its identifiers once read, and the modules a context
-||| reached without importing them, as read (`ReadUnimported`). What it found
-||| of a module's file goes when the session writes that file.
+||| module's file is, and the file itself once read, which every reader
+||| takes from here. A file the session writes is found where it was written,
+||| as a settled module has a file, and what was read goes when a snapshot begins.
 public export
 record ModuleFiles where
   constructor MkModuleFiles
   numbers : SortedMap ModuleIdent ModuleNumber
   next : Int
   found : IntMap CheckedFile
-  identified : IntMap IdentifiedFile
-  reached : IntMap ReadUnimported
+  images : IntMap (CheckedTTC TTCHead ModuleFile)
   -- Of each module whose names `holders` has, by its number, its imports.
   importsOf : IntMap (List ModuleIdent)
   -- The modules whose files hold each name a user wrote.
   holders : NameMap (List ModuleIdent)
   -- Two modules that each define a name, neither reading the other.
   clashes : List (Name, ModuleIdent, ModuleIdent)
+  -- The key of each module this snapshot verified or made, or `Nothing`
+  -- until it has. All it imports have the keys its file records.
+  settled : IntMap (Maybe Digest)
 
 %prefix_record_projections on
-
-||| An `import` of a module: where it is written, whether it re-exports,
-||| the module, and the namespace it is imported as. The parser makes it and
-||| the TTC keeps it, so a reader of a module's imports reads this fact.
-public export
-record Import where
-  constructor MkImport
-  loc : FC
-  reexport : Bool
-  path : ModuleIdent
-  nameAs : Namespace
 
 public export
 record Defs where
@@ -1293,7 +1302,7 @@ export
 initDefs : Core Defs
 initDefs
     = do ids <- newRef Interned !(coreLift seededSession)
-         files <- newRef Files (MkModuleFiles empty 0 empty empty empty empty empty [])
+         files <- newRef Files (MkModuleFiles empty 0 empty empty empty empty [] empty)
          work <- newRef Tally (MkWorkDone 0 0 0 0 0)
          initDefsWith ids files work
 
@@ -1308,6 +1317,10 @@ moduleNumber files m
               Nothing => do let n = MkModuleNumber t.next
                             put Files @{files} ({ numbers $= insert m n, next $= (+ 1) } t)
                             pure n
+
+export
+settledKey : ModuleFiles -> ModuleIdent -> Maybe Digest
+settledKey files m = lookup m files.numbers >>= \n => join (lookup n.number files.settled)
 
 ||| The identifier spelled so, from the session's table: the one met before,
 ||| or a new one. Text becomes an identifier only here, where it enters the
@@ -1502,17 +1515,13 @@ addDef n def
          put Ctxt ({ gamma := gam' } defs)
          pure idx
 
+export
 writeEntry : {auto c : Ref Ctxt Defs} -> Name -> ContextEntry -> Core Int
 writeEntry n entry
     = do defs <- get Ctxt
          (idx, gam') <- addEntry n entry (gamma defs)
          put Ctxt ({ gamma := gam' } defs)
          pure idx
-
-export
-addContextEntry : {auto c : Ref Ctxt Defs} ->
-                  ModuleNumber -> FileTables -> Name -> Binary -> Core Int
-addContextEntry m tables n def = writeEntry n (Coded m n tables def)
 
 export
 addContextAlias : {auto c : Ref Ctxt Defs} ->
@@ -1537,9 +1546,7 @@ addBuiltin n ty tot op
          , fullname = n
          , type = ty
          , eraseArgs = NatSet.empty
-         , safeErase = NatSet.empty
          , specArgs = NatSet.empty
-         , inferrable = NatSet.empty
          , multiplicity = top
          , localVars = Scope.empty
          , visibility = specified Public

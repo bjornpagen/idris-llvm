@@ -120,7 +120,6 @@ isPureClosedData (TType _ _)            = True
 isPureClosedData (Ref _ (TyCon _) _)    = True
 isPureClosedData (Ref _ (DataCon _ _) _)= True
 isPureClosedData (Erased _ Placeholder) = True
-isPureClosedData (Erased _ (Dotted t))  = isPureClosedData t
 isPureClosedData (As _ _ _ p)           = isPureClosedData p
 isPureClosedData tm@(App {}) = case unwindApp tm of
   (Ref _ (DataCon _ _) _, as) => all isPureClosedData as

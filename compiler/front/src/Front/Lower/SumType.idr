@@ -86,10 +86,7 @@ checkNonRegularData : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} 
                       FC -> Name -> NatSet -> List Name -> Core (Either FrontErr ())
 checkNonRegularData _ _ _ [] = pure (Right ())
 checkNonRegularData fc tyN paramPos (cn :: cns) = do
-  defs <- get Ctxt
-  fullC <- toFullNames cn
-  Just cdef <- lookupCtxtExact fullC defs.gamma | Nothing => checkNonRegularData fc tyN paramPos cns
-  cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
+  Just cTy <- constructorType cn | Nothing => checkNonRegularData fc tyN paramPos cns
   case checkCtor [] 0 (peelRetArgs 0 cTy) cTy of
     Just msg => pure (Left (refuse RefPolymorphism fc msg
                   "keep recursive data type parameters regular instead of growing them"))
@@ -143,39 +140,14 @@ unionMember ty info =
   let fields = if ty == TUnit then [] else [ty]
   in find (\ci => ci.fieldTys == fields) info.ctors
 
-grows : TypeArguments -> TypeArguments -> Bool
-grows before after = go False before after
-  where
-    go : Bool -> TypeArguments -> TypeArguments -> Bool
-    go larger [] [] = larger
-    go larger (x :: xs) (y :: ys) =
-      if x == y then go larger xs ys else properSubterm x y && go True xs ys
-    go _ _ _ = False
-
--- An input container can hold a tree whose children use the same
--- container at a larger type. The first embedding records that change.
--- Only another extension of that very chain witnesses repeated growth.
--- Exact cycles have already closed through the reserved layout.
-visitLayout : TypeArguments -> List LayoutVisit -> Maybe LayoutVisit
-visitLayout args = walk (Initial args)
-  where
-    walk : LayoutVisit -> List LayoutVisit -> Maybe LayoutVisit
-    walk visit [] = Just visit
-    walk visit (Initial old :: rest) =
-      walk (if grows old args then Extended args else visit) rest
-    walk visit (Extended old :: rest) =
-      if grows old args then Nothing else walk visit rest
-
--- A linear receipt consumes its World. MkIORes stores an unrestricted
--- result, so the surviving value has no claim on exclusive storage.
--- Keep that distinction until the parameter and its layout agree.
-data Representation = Whole Ty | Receipt Ty | Mixed Ty
+-- Consuming a receipt consumes its World, not its unrestricted payload.
+-- A collapsed family inherits that restriction from any carrying branch.
+data Representation = Whole Ty | Carried Ty
 
 total
 physical : Representation -> Ty
 physical (Whole t) = t
-physical (Receipt t) = t
-physical (Mixed t) = t
+physical (Carried t) = t
 
 -- Equal machine layouts need not grant the same ownership. A fresh sum
 -- wrapper has its own storage, a collapsed family inherits only the claims
@@ -191,8 +163,7 @@ mergeRep : (x,y : Representation) -> (0 same : physical x = physical y) ->
            (0 rest : (t : Ty) -> y = Whole t -> All (Equal (Whole t)) xs) ->
            Agreement (x :: xs)
 mergeRep (Whole t) (Whole t) Refl rest = Common (Whole t) (\_, Refl => Refl :: rest t Refl)
-mergeRep (Receipt t) (Receipt _) _ _ = Common (Receipt t) (\_, eq => case eq of Refl impossible)
-mergeRep x _ _ _ = Common (Mixed (physical x)) (\_, eq => case eq of Refl impossible)
+mergeRep x _ _ _ = Common (Carried (physical x)) (\_, eq => case eq of Refl impossible)
 
 total
 agreement : (x : Representation) -> (xs : List Representation) -> Agreement (x :: xs)
@@ -203,21 +174,30 @@ agreement x (y :: xs) = case agreement y xs of
     No _ => Separate
     Yes eq => mergeRep x rep eq same
 
+-- One call cannot promise sole ownership of an environment introduced
+-- later by defunctionalization. Captured values keep their own obligations.
+total
+sourceCell : Ty -> Bool
+sourceCell (TClosure _) = False
+sourceCell t = isManagedTy t
+
 total
 parameter : RigCount -> Representation -> (Ty, OwnershipMode)
-parameter q (Whole t) = (t, if isLinear q && isManagedTy t then Unique else Owned)
-parameter _ (Receipt t) = (t, Owned)
-parameter _ (Mixed t) = (t, Owned)
+parameter q (Whole t) = (t, if sourceCell t && isLinear q then Unique else Owned)
+parameter _ (Carried t) = (t, Owned)
 
 total
 0 uniqueSource : (q : RigCount) -> (rep : Representation) ->
                  snd (parameter q rep) = Unique ->
-                 (rep = Whole (physical rep), isLinear q && isManagedTy (physical rep) = True)
-uniqueSource _ (Receipt _) Refl impossible
-uniqueSource _ (Mixed _) Refl impossible
-uniqueSource q (Whole t) eq with (isLinear q && isManagedTy t) proof check
+                 (rep = Whole (physical rep), sourceCell (physical rep) && isLinear q = True)
+uniqueSource _ (Carried _) Refl impossible
+uniqueSource q (Whole t) eq with (sourceCell t && isLinear q) proof check
   _ | True = (Refl, Refl)
   _ | False = case eq of Refl impossible
+
+total
+0 callMode : (q : RigCount) -> (k : Nat) -> parameter q (Whole (TClosure k)) = (TClosure k, Owned)
+callMode _ _ = Refl
 
 -- Check whether a closed type-function application pattern in a constructor's
 -- return type (e.g. `KnotTy k` in `SKnot`) has at least one branch that can
@@ -231,7 +211,6 @@ closedPatArg tm =
       TType fc u => TType fc u
       App fc f a => App fc (closedPatArg f) (closedPatArg a)
       As _ _ _ p => closedPatArg p
-      Erased _ (Dotted p) => closedPatArg p
       _ => Erased EmptyFC Placeholder
     _ => Erased EmptyFC Placeholder
 
@@ -301,19 +280,6 @@ normHeadIn env raw = case getFn raw of
   Meta {}      => normaliseIn env raw
   _            => toFullNames raw
 
-cachedLookup : {auto ls : Ref LSt LowerState} ->
-               (LowerState -> NameMap a) ->
-               ((NameMap a -> NameMap a) -> LowerState -> LowerState) ->
-               Name -> Core a -> Core a
-cachedLookup getMap updMap key compute = do
-  st <- get LSt
-  case NameMap.lookup key (getMap st) of
-    Just cached => pure cached
-    Nothing => do
-      res <- compute
-      update LSt (updMap (NameMap.insert key res))
-      pure res
-
 isUnitHead : {auto c : Ref Ctxt Defs} -> Term vs -> Core Bool
 isUnitHead (PrimVal _ (PrT WorldType)) = pure True
 isUnitHead ty = case unwindApp ty of
@@ -372,12 +338,10 @@ instantiateCtorBinders fc bMap pos rawTy = case !(normaliseTypeTerm rawTy) of
     in ((pos, isErased rig, dom) ::) <$> instantiateCtorBinders fc bMap (S pos) (subst sub cod)
   _ => pure []
 
-instantiateDConField : {auto c : Ref Ctxt Defs} -> Name -> List (Nat, Nat) -> Nat ->
+instantiateDConField : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> Name -> List (Nat, Nat) -> Nat ->
                        List ClosedTerm -> Core (Maybe ClosedTerm)
 instantiateDConField dconName paramBinds targetIdx tyArgs = do
-  defs <- get Ctxt
-  Just cdef <- lookupCtxtExact dconName defs.gamma | Nothing => pure Nothing
-  cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
+  Just cTy <- constructorType dconName | Nothing => pure Nothing
   let bMap = foldl (\m, (bp, tyP) => maybe m (\t => insert (cast bp) t m) (getAt tyP tyArgs)) IntMap.empty paramBinds
   map (\(_, _, dom) => dom) . find (\(p, _, _) => p == targetIdx) <$> instantiateCtorBinders EmptyFC bMap 0 cTy
 
@@ -399,7 +363,7 @@ lookupDConSpec : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
 lookupDConSpec getMap updMap lookupTy getDCon getAr rawD = do
   fullD <- toFullNames rawD
   False <- pure (isJust (classifyDataCon fullD)) | True => pure Nothing
-  cachedLookup getMap updMap fullD $ do
+  cachedNameMap getMap updMap fullD $ do
     defs <- get Ctxt
     Just cdef <- lookupCtxtExact fullD defs.gamma | Nothing => pure Nothing
     DCon _ dArity _ <- pure cdef.definition | _ => pure Nothing
@@ -426,7 +390,7 @@ lookupReceiptTy : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
 lookupReceiptTy rawN = do
   fullN <- toFullNames rawN
   False <- pure (isJust (classifyTyConName fullN)) | True => pure Nothing
-  cachedLookup (.receiptTyMap) (\f, s => { receiptTyMap $= f } s) fullN $ do
+  cachedNameMap (.receiptTyMap) (\f, s => { receiptTyMap $= f } s) fullN $ do
     Just (fullD, arity, dArity, cTy) <- singleCtorTCon fullN 2 | Nothing => pure Nothing
     let walk : {vs : Scope} -> Env Term vs -> Nat -> List Nat -> Maybe (Nat, NatSet) ->
                Maybe (Nat, Core (Maybe (Maybe Nat))) -> Term vs -> Core (Maybe ReceiptSpec)
@@ -522,7 +486,7 @@ mutual
   lookupIONewtypeTyVisited visited rawN = do
     fullN <- toFullNames rawN
     False <- pure (isJust (classifyTyConName fullN) || elem fullN visited) | True => pure Nothing
-    cachedLookup (.ioNewtypeTyMap) (\f, s => { ioNewtypeTyMap $= f } s) fullN $ do
+    cachedNameMap (.ioNewtypeTyMap) (\f, s => { ioNewtypeTyMap $= f } s) fullN $ do
       Just (fullD, arity, dArity, cTy) <- singleCtorTCon fullN 1 | Nothing => pure Nothing
       let walk : {vs : Scope} -> Env Term vs -> Nat -> List Nat ->
                  Maybe (Nat, List (Nat, Nat) -> Core (Maybe UnitTokenCond)) -> Term vs -> Core (Maybe IONewtypeSpec)
@@ -546,7 +510,7 @@ lookupIONewtypeTy : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -
 lookupIONewtypeTy = lookupIONewtypeTyVisited []
 
 public export
-instantiateIONewtypeField : {auto c : Ref Ctxt Defs} -> IONewtypeSpec -> List ClosedTerm -> Core (Maybe ClosedTerm)
+instantiateIONewtypeField : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> IONewtypeSpec -> List ClosedTerm -> Core (Maybe ClosedTerm)
 instantiateIONewtypeField spec args =
   if length args /= spec.numParams then pure Nothing
   else instantiateDConField spec.dconName spec.paramBinds spec.fieldIdx args
@@ -599,14 +563,6 @@ isUnitStateAction : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -
                     ClosedTerm -> Core Bool
 isUnitStateAction ty = isJust <$> extractUnitActionInnerTy ty
 
-public export
-retTypeOfCall : {auto c : Ref Ctxt Defs} -> ClosedTerm -> List (Term vars) -> LocalEnv vars -> Core (Maybe ClosedTerm)
-retTypeOfCall curTy [] _ = pure (Just curTy)
-retTypeOfCall curTy (a :: as) lenv = do
-  Bind _ _ (Pi _ rig _ _) cod <- normaliseHead curTy | _ => pure Nothing
-  let sub = if isErased rig then substStaticEnv lenv a else Erased EmptyFC Placeholder
-  retTypeOfCall (subst sub cod) as lenv
-
 extractAliasArgs : {0 vs : Scope} -> Nat -> Term vs -> Maybe (Name, Nat, List (Either Nat Bool))
 extractAliasArgs extra (Bind _ _ (Lam {}) sc) = extractAliasArgs (S extra) sc
 extractAliasArgs extra tm = case unwindApp tm of
@@ -646,7 +602,7 @@ lookupIOUnwrapFnVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerSt
 lookupIOUnwrapFnVisited visited rawF = do
   fullF <- toFullNames rawF
   False <- pure (elem fullF visited) | True => pure Nothing
-  cachedLookup (.ioUnwrapFnMap) (\f, s => { ioUnwrapFnMap $= f } s) fullF (compute fullF)
+  cachedNameMap (.ioUnwrapFnMap) (\f, s => { ioUnwrapFnMap $= f } s) fullF (compute fullF)
   where
     extractDomUnitParam : {vs : Scope} -> Nat -> Env Term vs -> IONewtypeSpec -> Term vs -> Core (Maybe (Maybe Nat))
     extractDomUnitParam pos env spec rawDom = case spec.tokenCond of
@@ -733,6 +689,12 @@ lookupExecArity rawF = do
     Just (FnControl CtrlToPrim) => pure (Just (3, 1, 2, Nothing))
     _ => (\case Just (IOExec ar a s u) => Just (ar, a, s, u); _ => Nothing) <$> lookupIOUnwrapFn fullF
 
+||| An action at `actIdx` and a continuation at `kIdx`, all else erased.
+export
+checkRigs : {auto c : Ref Ctxt Defs} -> (linearAct : Bool) -> Nat -> Nat -> Nat -> ClosedTerm -> Core Bool
+checkRigs linearAct ar actIdx kIdx ty = allPiArgs (\pos, rig, () => pure (if pos /= actIdx && pos /= kIdx then isErased rig
+  else not (isErased rig) && (pos == actIdx && linearAct || not (isLinear rig)))) ty (replicate ar ())
+
 ||| Recognize a unit-state monadic bind (`PrimIO.io_bind`, `Prelude.IO.(>>=)`,
 ||| `Linear.ST.stBind`, or a forwarding implementation method to one).
 lookupIOBindFnVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
@@ -740,16 +702,8 @@ lookupIOBindFnVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerStat
 lookupIOBindFnVisited visited rawF = do
   fullF <- toFullNames rawF
   False <- pure (elem fullF visited) | True => pure Nothing
-  cachedLookup (.ioBindFnMap) (\f, s => { ioBindFnMap $= f } s) fullF (compute fullF)
+  cachedNameMap (.ioBindFnMap) (\f, s => { ioBindFnMap $= f } s) fullF (compute fullF)
   where
-    checkRigsWith : Bool -> Nat -> Nat -> Nat -> Nat -> ClosedTerm -> Core Bool
-    checkRigsWith _ _ Z _ _ _ = pure True
-    checkRigsWith allowLinFirst pos (S rem) firstIdx kIdx rawTy = do
-      Bind _ _ (Pi _ rig _ _) cod <- normaliseHead rawTy | _ => pure False
-      let okHere = if pos == firstIdx then not (isErased rig) && (allowLinFirst || not (isLinear rig))
-                   else if pos == kIdx then not (isErased rig) && not (isLinear rig) else isErased rig
-      if okHere then checkRigsWith allowLinFirst (S pos) rem firstIdx kIdx (subst (Erased EmptyFC Placeholder) cod) else pure False
-
     primitiveIOBind : Name -> GlobalDef -> Core Bool
     primitiveIOBind n decl = do
       let NS ns (UN (Basic _)) = n | _ => pure False
@@ -758,7 +712,7 @@ lookupIOBindFnVisited visited rawF = do
       let MkFC (PhysicalIdrSrc source) _ _ = decl.location | _ => pure False
       st <- get LSt
       True <- pure (nsAsModuleIdent ns == source && not (isUserFC st.userMods decl.location) && !(toFullNames decl.fullname) == n) | False => pure False
-      checkRigsWith False 0 4 2 3 decl.type
+      checkRigs False 4 2 3 decl.type
 
     unwrapWrapperCon : {0 vs : Scope} -> Nat -> Term vs -> Core (Maybe (Term vs, Maybe Nat))
     unwrapWrapperCon actIdx tm = do
@@ -791,7 +745,7 @@ lookupIOBindFnVisited visited rawF = do
           pure (if vIdx == minus valIdx skipped && tIdx == minus tokIdx skipped && kInH >= nArgs && hKIdx < hAr && hKIdx /= scrutIdx
                   then Just (scrutIdx, hKIdx) else Nothing)
         _ => pure Nothing) | Nothing => pure Nothing
-      (\okH => if okH then Just (scrutIdx, hKIdx) else Nothing) <$> checkRigsWith True 0 hAr scrutIdx hKIdx hdef.type
+      (\okH => if okH then Just (scrutIdx, hKIdx) else Nothing) <$> checkRigs True hAr scrutIdx hKIdx hdef.type
 
     matchStructuralBind : {0 vs : Scope} -> Nat -> Term vs -> Core (Maybe (Maybe Nat))
     matchStructuralBind ar rhs = do
@@ -831,7 +785,7 @@ lookupIOBindFnVisited visited rawF = do
           Nothing => pure Nothing
           Just (Left mUnitP) =>
             let actIdx = minus ar 2; kIdx = minus ar 1 in
-            (\okR => if okR then Just (MkIOBindSpec ar actIdx kIdx mUnitP) else Nothing) <$> checkRigsWith False 0 ar actIdx kIdx gdef.type
+            (\okR => if okR then Just (MkIOBindSpec ar actIdx kIdx mUnitP) else Nothing) <$> checkRigs False ar actIdx kIdx gdef.type
           Just (Right (target, extra, argIdxs)) => do
             Just tSpec <- lookupIOBindFnVisited (fullF :: visited) target | Nothing => pure Nothing
             let totalAr = ar + extra; nSupplied = length argIdxs
@@ -841,7 +795,7 @@ lookupIOBindFnVisited visited rawF = do
             Just mappedU <- pure (mapAliasUnitPos ar extra argIdxs tSpec.mUnitParamIdx) | Nothing => pure Nothing
             let finalAr = totalAr + minus tSpec.bindArity nSupplied
             True <- pure (finalAr >= 2 && actPos == minus finalAr 2 && kPos == minus finalAr 1) | False => pure Nothing
-            (\okR => if okR then Just (MkIOBindSpec finalAr actPos kPos mappedU) else Nothing) <$> checkRigsWith False 0 finalAr actPos kPos gdef.type
+            (\okR => if okR then Just (MkIOBindSpec finalAr actPos kPos mappedU) else Nothing) <$> checkRigs False finalAr actPos kPos gdef.type
 
 public export
 lookupIOBindFn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
@@ -859,9 +813,7 @@ sumCtorFieldTerms fc sumTyTm ctorName = do
       Right (Just _) <- toFullNames tn >>= discoverSequenceRep | _ => pure (snd (unwindApp normSum))
       pure [a]
     (_, args) => pure args
-  defs <- get Ctxt
-  Just cdef <- lookupCtxtExact ctorName defs.gamma | Nothing => pure []
-  cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
+  Just cTy <- constructorType ctorName | Nothing => pure []
   let allPos = foldl (flip NatSet.insert) NatSet.empty [0 .. length tArgs]
       bMap = fromMaybe IntMap.empty (binderParamMap allPos tArgs cTy)
   mapMaybe (\(_, isE, dom) => if isE then Nothing else Just dom) <$> instantiateCtorBinders fc bMap 0 cTy
@@ -905,10 +857,9 @@ reconstructKeyTerm nodes = map fst . (\case Just (t, []) => Just (t, ()); _ => N
 sumSourceTerm : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                 Nat -> Core (Maybe (Name, List ClosedTerm, ClosedTerm))
 sumSourceTerm sid = do
-  st <- get LSt
-  Just (Right (tyN, Right argKeys), _) <- pure (find (\(_, s) => s == sid) (SortedMap.toList st.sumIdMap)) | _ => pure Nothing
-  defs <- get Ctxt
-  Just (TCon ar _ _ _ _ _ _) <- lookupDefExact tyN defs.gamma | _ => pure Nothing
+  Just tyN <- pure ((.tyName) <$> lookup (cast sid) (!(get LSt)).sumInfos) | _ => pure Nothing
+  Just (Right argKeys, _) <- pure (find (\(_, s) => s == sid) (SortedMap.toList (!(family tyN)).sums)) | _ => pure Nothing
+  Just (TCon ar _ _ _ _ _ _) <- lookupDefExact tyN (!(get Ctxt)).gamma | _ => pure Nothing
   Just argTms <- sequence <$> traverse reconstructKeyTerm argKeys | Nothing => pure Nothing
   pure (Just (tyN, argTms, foldl (App EmptyFC) (Ref EmptyFC (TyCon ar) tyN) argTms))
 
@@ -1027,17 +978,16 @@ mutual
         Common rep _ => ok rep
         Separate => do
           let uniq = dedupTys (map physical (x :: xs))
-              key : SumKey = Right (fullN, Left uniq)
-          st <- get LSt
-          case lookup key st.sumIdMap of
+          fam <- family fullN
+          case lookup (Left uniq) fam.sums of
             Just sid => ok (Whole (TSum sid))
             Nothing => do
-              let sid = st.nextSum
+              let sid = (!(get LSt)).nextSum
                   mkC = \cid, t => if t == TUnit then MkCtorInfo sid fullN cid 0 [] [] False
                                    else MkCtorInfo sid fullN cid 1 [False] [t] False
                   cInfos = zipWith mkC [0 .. length uniq] uniq
-              put LSt ({ nextSum := S sid, sumIdMap $= insert key sid
-                       , sumInfos $= insert (cast sid) (MkSumInfo sid fullN cInfos True) } st)
+              note fullN { sums $= insert (Left uniq) sid }
+              update LSt { nextSum := S sid, sumInfos $= insert (cast sid) (MkSumInfo sid fullN cInfos True) }
               ok (Whole (TSum sid))
     where
       failUnk : Core (Either FrontErr Representation)
@@ -1048,24 +998,13 @@ mutual
       lowerAll []        = ok []
       lowerAll (t :: ts) = bindL (representation fc t) $ \ty => bindL (lowerAll ts) $ \rs => ok (ty :: rs)
 
-  -- A stored field needs a concrete layout even under a lazy wrapper.
-  -- Type arguments inside a known head may still be phantom.
-  storedFieldType : FC -> Name -> Nat -> ClosedTerm -> LowerM ClosedTerm
-  storedFieldType fc ctor pos raw = case !(normaliseHead raw) of
-    Erased _ (Dotted inner) => storedFieldType fc ctor pos inner
-    Erased _ _ => failE (refuse RefDependentField fc
-      ("the stored field at argument " ++ show (S pos) ++ " of " ++ show ctor ++ " has no known runtime type")
-      "bind the field type in the constructor result or use a closed sum")
-    TDelayed loc reason inner => map (TDelayed loc reason) <$> storedFieldType fc ctor pos inner
-    ty => ok ty
-
   lowerCtorFields : FC -> Name -> IntMap ClosedTerm -> Nat -> ClosedTerm -> LowerM (List Bool, List Ty)
   lowerCtorFields fc ctorName bindMap pos rawTy = instantiateCtorBinders fc bindMap pos rawTy >>= go
     where
       go : List (Nat, Bool, ClosedTerm) -> Core (Either FrontErr (List Bool, List Ty))
       go [] = ok ([], [])
       go ((_, True, _) :: rest) = map (mapFst (True ::)) <$> go rest
-      go ((p, False, dom) :: rest) = bindL (storedFieldType fc ctorName p dom) $ \case
+      go ((p, False, dom) :: rest) = case !(normaliseHead dom) of
         TType _ _ => if isJust (lookup (cast p) bindMap)
           then map (\(es, fs) => (False :: es, TUnit :: fs)) <$> go rest
           else failE (refuse RefDependentField fc ("constructor " ++ show ctorName ++ " stores a non-erased Type field")
@@ -1109,21 +1048,21 @@ mutual
     relPos <- extractHoInstClosed fullN rawArgs >>= relevantParamPos fullN
     keyArgs <- maskNonParams 0 relPos rawArgs
     let args = map termKey keyArgs
-        key : SumKey = Right (fullN, Right args)
-    st <- get LSt
-    case lookup key st.sumIdMap of
+    fam <- family fullN
+    case lookup (Right args) fam.sums of
       Just sid => ok sid
       Nothing => do
+        st <- get LSt
         let parents = fromMaybe [] (NameMap.lookup fullN st.openSums)
-        Just visit <- pure (visitLayout args parents)
-          | Nothing => failE (refuse RefPolymorphism fc ("recursive layout grows in " ++ show fullN)
+        Right visit <- pastWritten id fullN (\most => visitLayout most args parents)
+          | Left _ => failE (refuse RefPolymorphism fc ("recursive layout grows in " ++ show fullN)
                           "keep recursive data type parameters regular instead of growing them")
         let sid = st.nextSum; dcons = fromMaybe [] mCons
         when st.traceLower $ coreLift (ignore $ fPutStrLn stderr ("[sum#" ++ show sid ++ "] " ++ show fullN))
         Right () <- checkNonRegularData fc fullN (typeArgPositions 0 tdef.type) dcons | Left err => failE err
-        put LSt ({ nextSum := S sid, sumIdMap $= insert key sid
-                 , openSums $= NameMap.insert fullN (visit :: parents)
-                 , sumInfos $= insert (cast sid) (MkSumInfo sid fullN [] False) } st)
+        note fullN { sums $= insert (Right args) sid }
+        update LSt { nextSum := S sid, openSums $= NameMap.insert fullN (visit :: parents)
+                   , sumInfos $= insert (cast sid) (MkSumInfo sid fullN [] False) }
         fields <- lowerCtors fc sid relPos keyArgs 0 dcons
         later <- get LSt
         let done = { openSums := st.openSums } later
@@ -1155,16 +1094,16 @@ mutual
   ensurePolySum : FC -> ClosedTerm -> LowerM Nat
   ensurePolySum fc rawTy = do
     masked <- maskIndicesClosed False rawTy
-    let key : SumKey = Left (termKey masked)
+    let key = termKey masked
     st <- get LSt
-    case lookup key st.sumIdMap of
+    case lookup key st.polySums of
       Just sid => ok sid
       Nothing => do
         let sid = st.nextSum
         pn <- intern ("PolyFn_" ++ show sid)
         let nm = UN (Basic pn)
         put LSt ({ nextSum := S sid
-                 , sumIdMap $= insert key sid
+                 , polySums $= insert key sid
                  , sumInfos $= insert (cast sid) (MkSumInfo sid nm [] False)
                  , polyTys $= insert (cast sid) masked
                  , polyMems $= insert (cast sid) []
@@ -1184,7 +1123,9 @@ mutual
     ty <- normaliseHead rawTy
     case ty of
       TType _ _          => ok (Whole TUnit)
-      Erased _ _         => ok (Whole TUnit)
+      -- Unit would lose the value: conversions cannot tell it from Fin 1.
+      Erased _ _         => failE (refuse RefPolymorphism fc "a value here has no known runtime type"
+        "match the value that fixes this type first, or use a closed sum")
       PrimVal _ (PrT pt) => ok (Whole (primTypeToTy pt))
       TDelayed _ _ inner => map (Whole . TMemo) <$> lowerTypeTerm fc inner
       Bind _ _ (Pi {}) _ => bindL (monomorphic fc ty) $ \case
@@ -1204,7 +1145,7 @@ mutual
                 mb <- closedNatBound nTm
                 ok (Whole (maybe TBig finTyForBound mb))
               _ => ok (Whole TBig)
-            Just STIORes     => map Receipt <$> headArg id
+            Just STIORes     => map Carried <$> headArg id
             Just STIO        => bindL (headArg id) $ \rTy => bindL (ensureClosHandle (RuntimeBinder TUnit Owned) rTy) $ \h => ok (Whole (TClosure h.closId))
             Just STArrayData => map Whole <$> headArg TIOArray
             Just STMut       => map Whole <$> headArg TIORef
@@ -1225,7 +1166,7 @@ mutual
                     Right a' <- canonicalizeSeqType normaliseHead a | Left rej => failE (refuseSequenceRep fc rej)
                     map (Whole . TSum) <$> ensureSum fc listTy [a']
               in case !(instantiateUnitReceipt fullN args) of
-                Just valTy => map Receipt <$> lowerTypeTerm fc valTy
+                Just valTy => map Carried <$> lowerTypeTerm fc valTy
                 Nothing => case !(lookupIONewtypeTy fullN) of
                   Just spec =>
                     if !(condHoldsForTyArgs spec.tokenCond args)

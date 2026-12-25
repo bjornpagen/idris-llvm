@@ -175,6 +175,33 @@ abstractFullEnvType fc (b :: env) tm
     = let bnd = Pi fc (multiplicity b) Explicit (binderType b)
       in abstractFullEnvType fc env (Bind fc _ bnd tm)
 
+||| How many arguments a type is written with.
+export
+writtenArity : Term vars -> Nat
+writtenArity (Bind _ _ (Pi {}) sc) = S (writtenArity sc)
+writtenArity _ = Z
+
+||| A type under its first arguments: what they add to the scope, and the rest
+||| of the type in it. `abstractFullEnvType` closes it again.
+export
+openType : {vars : _} -> Nat -> Env Term vars -> Term vars ->
+           (own : Scope ** (SizeOf own, Env Term (own ++ vars), Term (own ++ vars)))
+openType n env ty = go zero n env ty
+  where
+    go : {own : Scope} -> SizeOf own -> Nat -> Env Term (own ++ vars) -> Term (own ++ vars) ->
+         (all : Scope ** (SizeOf all, Env Term (all ++ vars), Term (all ++ vars)))
+    go size (S k) env (Bind _ x b@(Pi {}) sc) = go {own = x :: own} (suc size) k (b :: env) sc
+    go size _ env tm = (own ** (size, env, tm))
+
+||| A type `abstractFullEnvType` closed over an environment, read in it.
+export
+inEnv : Env Term vars -> ClosedTerm -> Maybe (Term vars)
+inEnv [] ty = Just ty
+inEnv (_ :: env) ty
+    = case inEnv env ty of
+           Just (Bind _ _ _ sc) => Just (compat sc)
+           _ => Nothing
+
 export
 mkExplicit : Env Term vs -> Env Term vs
 mkExplicit [] = Env.empty
@@ -221,76 +248,96 @@ pairUp : {vars : Scope} -> Covered Term vars -> Covered Term vars ->
 pairUp (_ ** (tha, a)) (_ ** (thb, b))
     = let (u ** (thu, l, r)) = keepBoth tha thb in (u ** (thu, thin a l, thin b r))
 
-mutual
-  coverPi : {vars : Scope} -> PiInfo (Term vars) ->
-            (kept : Scope ** (Thin kept vars, PiInfo (Term kept)))
-  coverPi Implicit = ([] ** (none, Implicit))
-  coverPi Explicit = ([] ** (none, Explicit))
-  coverPi AutoImplicit = ([] ** (none, AutoImplicit))
-  coverPi (DefImplicit t) = let (k ** (th, t')) = cover t in (k ** (th, DefImplicit t'))
+||| What a term is covered as: a type, where a `let` nothing uses is no part
+||| of it, or a value, whose `let`s all run.
+public export
+data CoveredAs = AType | AValue
 
-  coverPiTy : {vars : Scope} -> PiInfo (Term vars) -> Term vars ->
+-- A binder and its scope as one term.
+bindUp : {vars : Scope} -> CoveredAs -> FC -> (x : Name) ->
+         (kept : Scope ** (Thin kept vars, Binder (Term kept))) ->
+         Covered Term (x :: vars) -> Covered Term vars
+bindUp AType _ _ (_ ** (_, Let {})) (kept ** (Drop th, sc)) = (kept ** (th, sc))
+bindUp _ fc x (_ ** (thb, b)) covered
+    = let (_ ** (ths, sc)) = popped covered
+          (u ** (thu, l, r)) = keepBoth thb ths in
+          (u ** (thu, Bind fc x (map (\t => thin t l) b) (thin sc (Keep r))))
+
+mutual
+  coverPi : {vars : Scope} -> CoveredAs -> PiInfo (Term vars) ->
+            (kept : Scope ** (Thin kept vars, PiInfo (Term kept)))
+  coverPi _ Implicit = ([] ** (none, Implicit))
+  coverPi _ Explicit = ([] ** (none, Explicit))
+  coverPi _ AutoImplicit = ([] ** (none, AutoImplicit))
+  coverPi how (DefImplicit t) = let (k ** (th, t')) = cover how t in (k ** (th, DefImplicit t'))
+
+  coverPiTy : {vars : Scope} -> CoveredAs -> PiInfo (Term vars) -> Term vars ->
               (kept : Scope ** (Thin kept vars, PiInfo (Term kept), Term kept))
-  coverPiTy p ty
-      = let (_ ** (thp, p')) = coverPi p
-            (_ ** (tht, ty')) = cover ty
+  coverPiTy how p ty
+      = let (_ ** (thp, p')) = coverPi how p
+            (_ ** (tht, ty')) = cover AType ty
             (u ** (thu, l, r)) = keepBoth thp tht in
             (u ** (thu, map (\t => thin t l) p', thin ty' r))
 
   ||| A binder over the part of its scope its terms mention.
-  coverBinder : {vars : Scope} -> Binder (Term vars) ->
+  coverBinder : {vars : Scope} -> CoveredAs -> Binder (Term vars) ->
                 (kept : Scope ** (Thin kept vars, Binder (Term kept)))
-  coverBinder (Lam fc c p ty)
-      = let (k ** (th, p', ty')) = coverPiTy p ty in (k ** (th, Lam fc c p' ty'))
-  coverBinder (Let fc c val ty)
-      = let (k ** (th, val', ty')) = pairUp (cover val) (cover ty) in (k ** (th, Let fc c val' ty'))
-  coverBinder (Pi fc c p ty)
-      = let (k ** (th, p', ty')) = coverPiTy p ty in (k ** (th, Pi fc c p' ty'))
-  coverBinder (PVar fc c p ty)
-      = let (k ** (th, p', ty')) = coverPiTy p ty in (k ** (th, PVar fc c p' ty'))
-  coverBinder (PLet fc c val ty)
-      = let (k ** (th, val', ty')) = pairUp (cover val) (cover ty) in (k ** (th, PLet fc c val' ty'))
-  coverBinder (PVTy fc c ty)
-      = let (k ** (th, ty')) = cover ty in (k ** (th, PVTy fc c ty'))
+  coverBinder how (Lam fc c p ty)
+      = let (k ** (th, p', ty')) = coverPiTy how p ty in (k ** (th, Lam fc c p' ty'))
+  coverBinder how (Let fc c val ty)
+      = let (k ** (th, val', ty')) = pairUp (cover how val) (cover AType ty) in (k ** (th, Let fc c val' ty'))
+  coverBinder how (Pi fc c p ty)
+      = let (k ** (th, p', ty')) = coverPiTy how p ty in (k ** (th, Pi fc c p' ty'))
+  coverBinder how (PVar fc c p ty)
+      = let (k ** (th, p', ty')) = coverPiTy how p ty in (k ** (th, PVar fc c p' ty'))
+  coverBinder how (PLet fc c val ty)
+      = let (k ** (th, val', ty')) = pairUp (cover how val) (cover AType ty) in (k ** (th, PLet fc c val' ty'))
+  coverBinder _ (PVTy fc c ty)
+      = let (k ** (th, ty')) = cover AType ty in (k ** (th, PVTy fc c ty'))
 
-  coverAll : {vars : Scope} -> List (Term vars) ->
+  coverAll : {vars : Scope} -> CoveredAs -> List (Term vars) ->
              (kept : Scope ** (Thin kept vars, List (Term kept)))
-  coverAll [] = ([] ** (none, []))
-  coverAll (t :: ts)
-      = let (_ ** (tht, t')) = cover t
-            (_ ** (thts, ts')) = coverAll ts
+  coverAll _ [] = ([] ** (none, []))
+  coverAll how (t :: ts)
+      = let (_ ** (tht, t')) = cover how t
+            (_ ** (thts, ts')) = coverAll how ts
             (u ** (thu, l, r)) = keepBoth tht thts in
             (u ** (thu, thin t' l :: map (\x => thin x r) ts'))
 
   ||| A term over the part of its scope it mentions.
   export
-  cover : {vars : Scope} -> Term vars -> Covered Term vars
-  cover (Local fc r idx p)
+  cover : {vars : Scope} -> CoveredAs -> Term vars -> Covered Term vars
+  cover _ (Local fc r idx p)
       = let (x ** th) = onlyAt vars idx p in ([x] ** (th, Local fc r Z First))
-  cover (Ref fc nt n) = ([] ** (none, Ref fc nt n))
-  cover (Meta fc n i args)
-      = let (k ** (th, args')) = coverAll args in (k ** (th, Meta fc n i args'))
-  cover (Bind fc x b sc)
-      = let (_ ** (thb, b')) = coverBinder b
-            (_ ** (ths, sc')) = popped (cover sc)
-            (u ** (thu, l, r)) = keepBoth thb ths in
-            (u ** (thu, Bind fc x (map (\t => thin t l) b') (thin sc' (Keep r))))
-  cover (App fc f a)
-      = let (k ** (th, f', a')) = pairUp (cover f) (cover a) in (k ** (th, App fc f' a'))
-  cover (As fc s a p)
-      = let (k ** (th, a', p')) = pairUp (cover a) (cover p) in (k ** (th, As fc s a' p'))
-  cover (TDelayed fc r t)
-      = let (k ** (th, t')) = cover t in (k ** (th, TDelayed fc r t'))
-  cover (TDelay fc r ty t)
-      = let (k ** (th, ty', t')) = pairUp (cover ty) (cover t) in (k ** (th, TDelay fc r ty' t'))
-  cover (TForce fc r t)
-      = let (k ** (th, t')) = cover t in (k ** (th, TForce fc r t'))
-  cover (PrimVal fc c) = ([] ** (none, PrimVal fc c))
-  cover (Erased fc Placeholder) = ([] ** (none, Erased fc Placeholder))
-  cover (Erased fc Impossible) = ([] ** (none, Erased fc Impossible))
-  cover (Erased fc (Dotted t))
-      = let (k ** (th, t')) = cover t in (k ** (th, Erased fc (Dotted t')))
-  cover (TType fc u) = ([] ** (none, TType fc u))
+  cover _ (Ref fc nt n) = ([] ** (none, Ref fc nt n))
+  cover how (Meta fc n i args)
+      = let (k ** (th, args')) = coverAll how args in (k ** (th, Meta fc n i args'))
+  cover how (Bind fc x b sc)
+      = bindUp how fc x (coverBinder how b) (cover how sc)
+  cover how (App fc f a)
+      = let (k ** (th, f', a')) = pairUp (cover how f) (cover how a) in (k ** (th, App fc f' a'))
+  cover how (As fc s a p)
+      = let (k ** (th, a', p')) = pairUp (cover how a) (cover how p) in (k ** (th, As fc s a' p'))
+  cover how (TDelayed fc r t)
+      = let (k ** (th, t')) = cover how t in (k ** (th, TDelayed fc r t'))
+  cover how (TDelay fc r ty t)
+      = let (k ** (th, ty', t')) = pairUp (cover AType ty) (cover how t) in (k ** (th, TDelay fc r ty' t'))
+  cover how (TForce fc r t)
+      = let (k ** (th, t')) = cover how t in (k ** (th, TForce fc r t'))
+  cover _ (PrimVal fc c) = ([] ** (none, PrimVal fc c))
+  cover _ (Erased fc Placeholder) = ([] ** (none, Erased fc Placeholder))
+  cover _ (Erased fc Impossible) = ([] ** (none, Erased fc Impossible))
+  cover how (Erased fc (Dotted t))
+      = let (k ** (th, t')) = cover how t in (k ** (th, Erased fc (Dotted t')))
+  cover _ (TType fc u) = ([] ** (none, TType fc u))
+
+||| A type in a part of its scope, where it mentions no more than that.
+export
+shrinkType : {vars : Scope} -> Term vars -> Thin new vars -> Maybe (Term new)
+shrinkType ty th
+    = case shrink ty th of
+           Just ty' => Just ty'
+           Nothing => let (_ ** (part, ty')) = cover AType ty in shrink (thin ty' part) th
 
 ||| A part of an environment's variables, closed under their binders: each
 ||| variable kept, with its binder over the variables kept before it, which
@@ -303,7 +350,7 @@ closed env Refl = (vars ** (Refl, Refl, env))
 closed (b :: env) (Drop th)
     = let (us ** (u, e, env')) = closed env th in (us ** (Drop u, e, env'))
 closed {vars = x :: _} (b :: env) (Keep th)
-    = let (_ ** (thb, b')) = coverBinder b
+    = let (_ ** (thb, b')) = coverBinder AValue b
           (_ ** (thm, l, r)) = keepBoth th thb
           (us ** (u, e, env')) = closed env thm in
           (x :: us ** (Keep u, Keep (chain l e), map (\t => thin t (chain r e)) b' :: env'))

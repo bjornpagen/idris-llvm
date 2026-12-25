@@ -38,7 +38,6 @@ mutual
   termSize (TDelayed _ _ t)      = S (termSize t)
   termSize (TDelay _ _ ty a)     = S (termSize ty + termSize a)
   termSize (TForce _ _ t)        = S (termSize t)
-  termSize (Erased _ (Dotted t)) = S (termSize t)
   termSize _                     = 1
 
   termSizeB : Binder (Term vars) -> Nat
@@ -179,7 +178,6 @@ peelPiBinders d tm                    k = k d tm
 public export
 stripWrap : {0 vs : Scope} -> Term vs -> Term vs
 stripWrap (As _ _ _ p)          = stripWrap p
-stripWrap (Erased _ (Dotted p)) = stripWrap p
 stripWrap t                     = t
 
 outerIndexRef : {0 ss : Scope} -> Term ss -> Maybe Nat
@@ -202,7 +200,6 @@ indexLinks ctor ty = peelPiBinders 0 ctor $ \d, ret =>
     hasIdx (Ref _ Bound (MN _ k)) = k >= 0
     hasIdx (App _ f a) = hasIdx f || hasIdx a
     hasIdx (As _ _ _ p) = hasIdx p
-    hasIdx (Erased _ (Dotted p)) = hasIdx p
     hasIdx (TDelayed _ _ t) = hasIdx t
     hasIdx _ = False
 
@@ -222,7 +219,6 @@ collectCtorRefinements ctorTy scrutTy = peelPiBinders 0 ctorTy (\d, retPat => ma
     peelSucc : {0 ss : Scope} -> Nat -> Term ss -> Maybe (Nat, Nat)
     peelSucc d (App _ (Ref _ (DataCon _ _) cn) arg) = case knownRoot (dropAllNS cn) of Just KS => peelSucc (S d) arg; _ => Nothing
     peelSucc d (As _ _ _ p)                         = peelSucc d p
-    peelSucc d (Erased _ (Dotted p))                = peelSucc d p
     peelSucc d tm                                   = (\outIdx => (outIdx, d)) <$> outerIndexRef tm
 
     matchPat : {0 bs, ss : Scope} -> Nat -> Term bs -> Term ss -> List (Nat, Nat, Nat)
@@ -233,8 +229,6 @@ collectCtorRefinements ctorTy scrutTy = peelPiBinders 0 ctorTy (\d, retPat => ma
     matchPat k (App _ f1 a1) (App _ f2 a2) = matchPat k f1 f2 ++ matchPat k a1 a2
     matchPat k (As _ _ _ p1) t2            = matchPat k p1 t2
     matchPat k t1 (As _ _ _ p2)            = matchPat k t1 p2
-    matchPat k (Erased _ (Dotted p1)) t2   = matchPat k p1 t2
-    matchPat k t1 (Erased _ (Dotted p2))   = matchPat k t1 p2
     matchPat _ _ _                         = []
 
 ||| Extract outer variable equalities implied by unifying two terms under
@@ -285,7 +279,6 @@ ctorEqWitnesses skipped = go 0 []
     closeEarlier d env (Ref fc nt n) = Just (Ref fc nt n)
     closeEarlier d env (App fc f a) = [| App (pure fc) (closeEarlier d env f) (closeEarlier d env a) |]
     closeEarlier d env (As fc u a p) = [| As (pure fc) (pure u) (closeEarlier d env a) (closeEarlier d env p) |]
-    closeEarlier d env (Erased fc (Dotted p)) = Erased fc . Dotted <$> closeEarlier d env p
     closeEarlier _ _ (Erased fc Placeholder) = Just (Erased fc Placeholder)
     closeEarlier _ _ (Erased fc Impossible) = Just (Erased fc Impossible)
     closeEarlier _ _ (PrimVal fc c) = Just (PrimVal fc c)
@@ -336,8 +329,6 @@ collectCtorStaticBinds ctorTy scrutTy = peelPiBinders 0 ctorTy (\d, retPat => ma
     matchSt : {0 bs : Scope} -> Nat -> Term bs -> ClosedTerm -> List (Nat, ClosedTerm)
     matchSt k (As _ _ _ p1) t2                 = matchSt k p1 t2
     matchSt k t1 (As _ _ _ p2)                 = matchSt k t1 p2
-    matchSt k (Erased _ (Dotted p1)) t2        = matchSt k p1 t2
-    matchSt k t1 (Erased _ (Dotted p2))        = matchSt k t1 p2
     matchSt _ _ (Erased _ _)                   = []
     matchSt k (Local _ _ dbIdx _) t2           = maybe [] (\bp => [(bp, t2)]) (binderPos k dbIdx)
     matchSt k (TDelayed _ r a) (TDelayed _ s b) = if r == s then matchSt k a b else []
@@ -362,8 +353,6 @@ collectCtorExtractions ctorTy scrutTy = peelPiBinders 0 ctorTy (\d, retPat => ma
     matchEx : {0 bs, ss : Scope} -> Nat -> Term bs -> Term ss -> List (Nat, Nat, Name, Nat, Nat)
     matchEx k (As _ _ _ p1) t2            = matchEx k p1 t2
     matchEx k t1 (As _ _ _ p2)            = matchEx k t1 p2
-    matchEx k (Erased _ (Dotted p1)) t2   = matchEx k p1 t2
-    matchEx k t1 (Erased _ (Dotted p2))   = matchEx k t1 p2
     matchEx k (App _ f1 a1) (App _ f2 a2) = matchEx k f1 f2 ++ matchEx k a1 a2
     matchEx k t1@(App {}) t2 =
       case (unwindApp t1, outerIndexRef t2) of

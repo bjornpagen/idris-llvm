@@ -10,6 +10,7 @@ import Core.Unify
 import Core.Value
 
 import Data.Maybe
+import Data.SnocList
 
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
@@ -424,8 +425,9 @@ getUsableEnv {vars = v :: vs} {done} fc rigc p (b :: env)
                                rewrite appendAssociative done (Scope.single v) vs in rest
             else rewrite appendAssociative done (Scope.single v) vs in rest
 
-||| The search data of the goals headed by `target`: the arguments that
-||| determine an instance, and the hints to try, in groups. The determining
+||| The hints to try for the goals headed by `target`, in groups, each with
+||| whether two of it may both succeed; the next group is tried where none
+||| of one does (`tryGroups`). The determining
 ||| arguments and whether a hint of it may be ambiguous are its type
 ||| constructor's to say, as the context holds it: its own definitions,
 ||| those of the modules it imports (`lookupCtxtExactI`), never one of a
@@ -451,12 +453,12 @@ getDetArgs fc defaults target
 
 getSearchData : {auto c : Ref Ctxt Defs} ->
                 FC -> (defaults : Bool) -> Name ->
-                Core SearchData
+                Core (List (Bool, List Name))
 getSearchData fc defaults target
     = do defs <- get Ctxt
          Just (_, def) <- lookupCtxtExactI target (gamma defs)
            | Nothing => throw (UndefinedName fc target)
-         let TCon _ _ dets u _ _ _ = definition def
+         let TCon _ _ _ u _ _ _ = definition def
            | _ => throw (UndefinedName fc target)
          let noHidden = NameMap.null (hidden (gamma defs))
          hs <- case lookup !(toFullNames target) (typeHints defs) of
@@ -464,19 +466,19 @@ getSearchData fc defaults target
                        Nothing => pure []
          if defaults
             then do defns <- map fst <$> filterVisible noHidden (gamma defs)
-                                           (filter isDefault (toList (autoHints defs)))
-                    pure (MkSearchData NatSet.empty [(False, defns)])
+                                           (filter snd (toList (autoHints defs)))
+                    pure [(False, defns)]
             else do opens <- map fst <$> filterVisible noHidden (gamma defs)
                                            (toList (openHints defs))
                     autos <- map fst <$> filterVisible noHidden (gamma defs)
-                                           (filter (not . isDefault) (toList (autoHints defs)))
-                    let tyhs = map fst (filter direct hs)
-                    let chasers = map fst (filter (not . direct) hs)
-                    pure (MkSearchData dets (filter (isCons . snd)
+                                           (filter (not . snd) (toList (autoHints defs)))
+                    let tyhs = map fst (filter snd hs)
+                    let chasers = map fst (filter (not . snd) hs)
+                    pure (filter (isCons . snd)
                                [(False, opens),
                                 (False, autos),
                                 (not (uniqueAuto u), tyhs),
-                                (True, chasers)]))
+                                (True, chasers)])
   where
     ||| We don't want hidden (by `%hide`) names to appear in the search.
     ||| Lookup has to be done by a full qualified name, not a resolved ID.
@@ -489,12 +491,6 @@ getSearchData fc defaults target
     filterVisible : forall a. Bool -> Context -> List (Name, a) -> Core (List (Name, a))
     filterVisible True _ xs = pure xs
     filterVisible False ctxt xs = filterM (\x => notHidden x ctxt) xs
-
-    isDefault : (Name, Bool) -> Bool
-    isDefault = snd
-
-    direct : (Name, Bool) -> Bool
-    direct = snd
 
 -- A local is usable if it contains no holes in a determining argument position
 usableLocal : {vars : _} ->
@@ -552,7 +548,7 @@ searchLocalWith : {vars : _} ->
                   (target : NF vars) -> Core (Searched (Term vars))
 searchLocalWith {vars} fc rigc defaults trying track def top env (prf, nty) target
     = do defs <- get Ctxt
-         findPos defs pure nty target
+         findPos defs [<] nty target
   where
     clearEnvType : {idx : Nat} -> (0 p : IsVar nm idx vs) ->
                    FC -> Env Term vs -> Env Term vs
@@ -565,24 +561,42 @@ searchLocalWith {vars} fc rigc defaults trying track def top env (prf, nty) targ
         = clearEnvType p fc env
     clearEnv _ env = env
 
-    findDirect : Defs ->
-                 (Term vars -> Core (Term vars)) ->
+    unfound : Defs -> Core a
+    unfound defs = throw (CantSolveGoal fc (gamma defs) Env.empty top Nothing)
+
+    -- What projections, each with its pair's types, find in the local. It writes
+    -- all those types out, so it is made once, for a part whose type fits; a
+    -- `let` in one stays a `let`, as in the types themselves.
+    part : Defs -> SnocList (Name, Closure vars, Closure vars) -> Core (Term vars)
+    part defs [<] = pure prf
+    part defs path = quote defs env (partsShareLets !(nf defs env !(foldlC project prf path)))
+      where
+        project : Term vars -> (Name, Closure vars, Closure vars) -> Core (Term vars)
+        project arg (proj, xty, yty) = pure $ apply fc (Ref fc Func proj)
+            [!(quoteType defs env xty), !(quoteType defs env yty), arg]
+
+    -- Two families never unify, and saying so would write both types out.
+    clash : NF vars -> NF vars -> Bool
+    clash (NTCon _ n _ _) (NTCon _ goal _ _) = n /= goal
+    clash _ _ = False
+
+    findDirect : Defs -> SnocList (Name, Closure vars, Closure vars) ->
                  NF vars ->  -- local's type
                  (target : NF vars) ->
                  Core (Searched (Term vars))
-    findDirect defs f ty target
-        = do (args, appTy) <- mkArgs fc rigc env ty
-             fprf <- f prf
-             logTermNF "auto" 10 "Trying" env fprf
+    findDirect defs path ty target
+        = do when (clash ty target) $ unfound defs
+             (args, appTy) <- mkArgs fc rigc env ty
+             logTermNF "auto" 10 "Trying" env prf
              logNF "auto" 10 "Type" env ty
              logNF "auto" 10 "For target" env target
              ures <- unify inTerm fc env target appTy
              let Nothing = constraints ures
-                 | _ => throw (CantSolveGoal fc (gamma defs) Env.empty top Nothing)
+                 | _ => unfound defs
              -- We can only use the local if its type is not an unsolved hole
              if !(usableLocal defaults env ty)
                 then do
-                   let candidate = apply fc fprf (map metaApp args)
+                   let candidate = apply fc !(part defs path) (map metaApp args)
                    logTermNF "auto" 10 "Local var candidate " env candidate
                    -- Clear the local from the environment to avoid getting
                    -- into a loop repeatedly applying it
@@ -594,62 +608,34 @@ searchLocalWith {vars} fc rigc defaults trying track def top env (prf, nty) targ
                                        (impLast args)) $ \_ =>
                      pure (Found candidate)
                 else do logNF "auto" 10 "Can't use " env ty
-                        throw (CantSolveGoal fc (gamma defs) Env.empty top Nothing)
+                        unfound defs
 
-    findPos : Defs ->
-              (Term vars -> Core (Term vars)) ->
+    findPos : Defs -> SnocList (Name, Closure vars, Closure vars) ->
               NF vars ->  -- local's type
               (target : NF vars) ->
               Core (Searched (Term vars))
-    findPos defs f nty@(NTCon pfc pn _ [(_, xty), (_, yty)]) target
-        = tryUnifyUnambig (findDirect defs f nty target) $
-             do fname <- maybe (throw (CantSolveGoal fc (gamma defs) Env.empty top Nothing))
-                               pure
-                               !fstName
-                sname <- maybe (throw (CantSolveGoal fc (gamma defs) Env.empty top Nothing))
-                               pure
-                               !sndName
-                if !(isPairType pn)
-                   then do xtytm <- quoteCleared defs env xty
-                           ytytm <- quoteCleared defs env yty
-                           exactlyOne fc env top target
-                            [(do xtynf <- evalClosure defs xty
-                                 findPos defs
-                                     (\arg => normalise defs env $ apply fc (Ref fc Func fname)
-                                                        [xtytm,
-                                                         ytytm,
-                                                         !(f arg)])
-                                     xtynf target),
-                             (do ytynf <- evalClosure defs yty
-                                 findPos defs
-                                     (\arg => normalise defs env $ apply fc (Ref fc Func sname)
-                                                        [xtytm,
-                                                         ytytm,
-                                                         !(f arg)])
-                                     ytynf target)]
-                   else throw (CantSolveGoal fc (gamma defs) Env.empty top Nothing)
+    findPos defs path nty@(NTCon _ pn _ [(_, xty), (_, yty)]) target
+        = tryUnifyUnambig (findDirect defs path nty target) $
+             do Just fname <- fstName | _ => unfound defs
+                Just sname <- sndName | _ => unfound defs
+                True <- isPairType pn | _ => unfound defs
+                exactlyOne fc env top target
+                    [evalClosure defs xty >>= \t => findPos defs (path :< (fname, xty, yty)) t target,
+                     evalClosure defs yty >>= \t => findPos defs (path :< (sname, xty, yty)) t target]
     findPos defs f nty target
         = findDirect defs f nty target
 
--- Whether a local whose type's normal form is the given one can be found
--- for a goal of the family `goal`. Its own family may unify with the
--- goal, and so may an unknown, a function type (its arguments are made
--- unknowns first) and a pair type (`findPos` looks inside). A type headed
--- by another family, a primitive, a universe, a local, a stuck
--- application or a delay fails the unification `findDirect` makes,
--- whatever its arguments (a clash, or a constraint it refuses), and an
--- erased type is never usable (`usableLocal`): such a local is no
--- candidate, and is not tried.
-mayMeet : {auto c : Ref Ctxt Defs} -> (goal : Name) -> NF vars -> Core Bool
-mayMeet goal (NTCon _ n _ _) = if n == goal then pure True else isPairType n
-mayMeet goal (NPrimVal {}) = pure False
-mayMeet goal (NType {}) = pure False
-mayMeet goal (NApp _ (NLocal {}) _) = pure False
-mayMeet goal (NApp _ (NRef {}) _) = pure False
-mayMeet goal (NDelayed {}) = pure False
-mayMeet goal (NErased _ (Dotted t)) = mayMeet goal t
-mayMeet goal (NErased {}) = pure False
-mayMeet goal _ = pure True
+-- Whether a local of the type can be found for a goal of the family `goal`:
+-- what it gives is of the family or a pair (`findPos`), or is fixed by a
+-- pattern. An unknown is not: `findDirect` would solve it to the goal, and
+-- take a function that is only called for an instance.
+mayMeet : {vars : _} -> {auto c : Ref Ctxt Defs} -> Name -> Env Term vars -> NF vars -> Core Bool
+mayMeet goal _ (NTCon _ n _ _) = if n == goal then pure True else isPairType n
+mayMeet goal _ (NApp _ (NMeta (PV {}) _ _) _) = pure True
+mayMeet goal env (NBind fc _ (Pi {}) sc)
+    = mayMeet goal env !(applyScope !(get Ctxt) sc (toClosure defaultOpts env (Erased fc Placeholder)))
+mayMeet goal env (NErased _ (Dotted t)) = mayMeet goal env t
+mayMeet _ _ _ = pure False
 
 searchLocalVars : {vars : _} ->
                   {auto c : Ref Ctxt Defs} ->
@@ -680,16 +666,34 @@ searchLocalVars fc rig defaults trying track def top env target
     -- for any other target, every local.
     candidate : NF vars -> Core Bool
     candidate nty = case target of
-                         NTCon _ goal _ _ => mayMeet goal nty
+                         NTCon _ goal _ _ => mayMeet goal env nty
                          _ => pure True
 
-isPairNF : {auto c : Ref Ctxt Defs} -> {vars : _} ->
-           Env Term vars -> NF vars -> Defs -> Core Bool
-isPairNF env (NTCon _ n _ _) defs
-    = isPairType n
-isPairNF env (NBind fc b (Pi {}) sc) defs
-    = isPairNF env !(applyScope defs sc (toClosure defaultOpts env (Erased fc Placeholder))) defs
-isPairNF _ _ _ = pure False
+-- Whether a goal can unify with the type a hint gives. Two type constructors,
+-- or two constants, unify only where they are one, whatever the unknowns
+-- become. The last argument is read first, as `unifyArgs` does, and a goal's
+-- argument is evaluated only where the hint gives one of the two there.
+mayUnify : {auto c : Ref Ctxt Defs} -> Defs -> NF vars -> Term vs -> Core Bool
+mayUnify defs goal ty
+    = case (goal, getFnArgs ty) of
+           (NTCon _ n _ args, (Ref _ (TyCon _) m, tys)) =>
+             if n == m then each (map snd args) tys else pure False
+           (NTCon {}, (PrimVal {}, _)) => pure False
+           (NPrimVal {}, (Ref _ (TyCon _) _, _)) => pure False
+           (NPrimVal _ c, (PrimVal _ d, _)) => pure (identicalConstants c d)
+           _ => pure True
+  where
+    fixed : Term vs -> Bool
+    fixed (Ref _ (TyCon _) _) = True
+    fixed (PrimVal {}) = True
+    fixed _ = False
+
+    each : List (Closure vars) -> List (Term vs) -> Core Bool
+    each (x :: xs) (t :: ts)
+        = do True <- each xs ts | False => pure False
+             let True = fixed (getFn t) | False => pure True
+             mayUnify defs !(evalClosure defs x) t
+    each _ _ = pure True
 
 searchName : {vars : _} ->
              {auto c : Ref Ctxt Defs} ->
@@ -704,13 +708,17 @@ searchName : {vars : _} ->
 searchName fc rigc defaults trying track def top env target (n, ndef)
     = do defs <- get Ctxt
          let ty = ndef.type
+         True <- givenBy ty
+             | False => throw (CantSolveGoal fc (gamma defs) Env.empty top Nothing)
          nty <- nfClosed defs env ty
          logNF "auto" 10 ("Searching Name " ++ show n) env nty
          (args, appTy) <- mkArgs fc rigc env nty
          ures <- unify inTerm fc env target appTy
          let Nothing = constraints ures
              | _ => throw (CantSolveGoal fc (gamma defs) Env.empty top Nothing)
-         ispair <- isPairNF env nty defs
+         ispair <- case appTy of
+                        NTCon _ pn _ _ => isPairType pn
+                        _ => pure False
          let candidate = apply fc (Ref fc (getDefNameType ndef) n) (map metaApp args)
          logTermNF "auto" 10 "Candidate " env candidate
          -- Work right to left, because later arguments may solve earlier
@@ -719,6 +727,10 @@ searchName fc rigc defaults trying track def top env target (n, ndef)
                                            ({ via := ByHint n } track) def top env)
                              (impLast args)) $ \_ =>
            pure (Found candidate)
+  where
+    givenBy : forall vs. Term vs -> Core Bool
+    givenBy (Bind _ _ (Pi {}) sc) = givenBy sc
+    givenBy ty = mayUnify !(get Ctxt) target ty
 
 searchNames : {vars : _} ->
               {auto c : Ref Ctxt Defs} ->
@@ -803,16 +815,13 @@ checkConcreteDets : {vars : _} ->
                     Core ()
 checkConcreteDets fc defaults env top (NTCon tfc tyn a args)
     = do defs <- get Ctxt
-         if !(isPairType tyn)
-            then case args of
-                      [(_, aty), (_, bty)] =>
-                          do anf <- evalClosure defs aty
-                             bnf <- evalClosure defs bty
-                             checkConcreteDets fc defaults env top anf
-                             checkConcreteDets fc defaults env top bnf
-                      _ => do dets <- getDetArgs fc defaults tyn
-                              concreteDets fc defaults env top 0 dets (map snd args)
-            else
+         case (!(isPairType tyn), args) of
+            (True, [(_, aty), (_, bty)]) =>
+              do anf <- evalClosure defs aty
+                 bnf <- evalClosure defs bty
+                 checkConcreteDets fc defaults env top anf
+                 checkConcreteDets fc defaults env top bnf
+            _ =>
               do dets <- getDetArgs fc defaults tyn
                  logC "auto.determining" 10 $
                    do pure $ "Determining arguments for " ++ show !(toFullNames tyn)
@@ -842,7 +851,7 @@ searchType fc rigc defaults trying track def checkdets top env (Bind nfc x b@(Pi
         searchType fc rigc defaults [] ({ bound $= S } track) def checkdets top
                    (b :: env) sc
 searchType fc rigc defaults trying track def checkdets top env (Bind nfc x b@(Let fc' c val ty) sc)
-    = map (Bind nfc x b) <$>
+    = map (letUsed nfc x b) <$>
         searchType fc rigc defaults [] ({ bound $= S } track) def checkdets top
                    (b :: env) sc
 searchType {vars} fc rigc defaults trying track def checkdets top env target
@@ -855,16 +864,16 @@ searchType {vars} fc rigc defaults trying track def checkdets top env target
                        if a == length args
                           then do logNF "auto" 10 "Next target" env nty
                                   andThen (visit tyn (map snd args)) $ \track' =>
-                                    do sd <- getSearchData fc defaults tyn
+                                    do groups <- getSearchData fc defaults tyn
                                        -- Check determining arguments are okay for 'args'
                                        when checkdets $
                                            checkConcreteDets fc defaults env top
                                                              (NTCon tfc tyn a args)
                                        if defaults && checkdets
-                                          then tryGroups track' Nothing nty (hintGroups sd)
+                                          then tryGroups track' Nothing nty groups
                                           else tryUnifyUnambig
                                                  (searchLocalVars fc rigc defaults trying' track' def top env nty)
-                                                 (tryGroups track' Nothing nty (hintGroups sd))
+                                                 (tryGroups track' Nothing nty groups)
                           else throw (CantSolveGoal fc (gamma defs) Env.empty top Nothing)
                    _ => do logNF "auto" 10 "Next target: " env nty
                            searchLocalVars fc rigc defaults trying' track def top env nty

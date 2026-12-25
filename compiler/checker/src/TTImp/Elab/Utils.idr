@@ -19,44 +19,19 @@ import Libraries.Data.SnocList.SizeOf
 
 %default covering
 
-detagSafe : {auto c : Ref Ctxt Defs} ->
-            Defs -> ClosedNF -> Core Bool
-detagSafe defs (NTCon _ n _ args)
-    = do Just (TCon _ _ _ _ _ _ (Just detags)) <- lookupDefExact n (gamma defs)
-              | _ => pure False
-         args' <- traverse (evalClosure defs . snd) args
-         pure $ NatSet.isEmpty detags || notErased 0 detags args'
-  where
-    -- if any argument positions are in the non-empty(!) detaggable set, and unerased, then
-    -- detagging is safe
-    notErased : Nat -> NatSet -> List ClosedNF -> Bool
-    notErased i ns [] = False
-    notErased i ns (NErased _ Impossible :: rest)
-        = notErased (i + 1) ns rest -- Can't detag here, look elsewhere
-    notErased i ns (_ :: rest) -- Safe to detag via this argument
-        = elem i ns || notErased (i + 1) ns rest
-detagSafe defs _ = pure False
-
 findErasedFrom : {auto c : Ref Ctxt Defs} ->
-                 Defs -> Nat -> ClosedNF -> Core (NatSet, NatSet)
-findErasedFrom defs pos (NBind fc x (Pi _ c _ aty) scf)
-    = do -- In the scope, use 'Erased fc Impossible' to mean 'argument is erased'.
-         -- It's handy here, because we can use it to tell if a detaggable
-         -- argument position is available
-         sc <- applyScope defs scf (toClosure defaultOpts Env.empty (Erased fc (ifThenElse (isErased c) Impossible Placeholder)))
-         (erest, dtrest) <- findErasedFrom defs (1 + pos) sc
-         let dt' = if !(detagSafe defs !(evalClosure defs aty))
-                      then (insert pos dtrest) else dtrest
-         pure $ if isErased c
-                   then (insert pos erest, dt')
-                   else (erest, dt')
-findErasedFrom defs pos tm = pure (NatSet.empty, NatSet.empty)
+                 Defs -> Nat -> ClosedNF -> Core NatSet
+findErasedFrom defs pos (NBind fc x (Pi _ c _ _) scf)
+    = do sc <- applyScope defs scf (toClosure defaultOpts Env.empty (Erased fc Placeholder))
+         rest <- findErasedFrom defs (1 + pos) sc
+         pure $ if isErased c then insert pos rest else rest
+findErasedFrom defs pos tm = pure NatSet.empty
 
 -- Find the argument positions in the given type which are guaranteed to be
 -- erasable
 export
 findErased : {auto c : Ref Ctxt Defs} ->
-             ClosedTerm -> Core (NatSet, NatSet)
+             ClosedTerm -> Core NatSet
 findErased tm
     = do defs <- get Ctxt
          tmnf <- nf defs Env.empty tm
@@ -69,10 +44,8 @@ updateErasable n
     = do defs <- get Ctxt
          Just gdef <- lookupCtxtExact n (gamma defs)
               | Nothing => pure ()
-         (es, dtes) <- findErased gdef.type
-         ignore $ addDef n $
-                    { eraseArgs := es,
-                      safeErase := dtes } gdef
+         es <- findErased gdef.type
+         ignore $ addDef n $ { eraseArgs := es } gdef
 
 export
 wrapErrorC : List ElabOpt -> (Error -> Error) -> Core a -> Core a

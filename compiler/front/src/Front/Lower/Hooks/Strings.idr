@@ -264,39 +264,12 @@ arrayElement arrSid = bindL (lookupSumInfo arrSid) $ \case
   Nothing => ok Nothing
 
 public export total
-finBoundOfTy : Ty -> Maybe Integer
-finBoundOfTy (TFin b)            = Just (cast b)
-finBoundOfTy (TInt W8 Unsigned)  = Just 256
-finBoundOfTy (TInt W16 Unsigned) = Just 65536
-finBoundOfTy (TInt W32 Unsigned) = Just 4294967296
-finBoundOfTy (TInt W64 Unsigned) = Just 18446744073709551616
-finBoundOfTy _                   = Nothing
-
-public export total
 emitFinUnwrap : Loc -> UOpId -> Ty -> FnBuilder -> Either FrontErr (UOpId, Width, FnBuilder)
 emitFinUnwrap loc u (TFin b) b0 =
   let w = finBoundWidth b in map (\(v, b1) => (v, w, b1)) (emitCast loc CastBitcast (TInt w Unsigned) u b0)
 emitFinUnwrap _   u (TInt w Unsigned) b0 = Right (u, w, b0)
 emitFinUnwrap loc _ ty _ =
   Left (ErrDiag (MkDiag RefType ("expected bounded unsigned Fin scalar, got " ++ show ty) loc "internal Fin scalar unwrap"))
-
-public export total
-emitResizeUInt : Loc -> UOpId -> Width -> Width -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-emitResizeUInt loc u w1 w2 b =
-  if w1 == w2 then Right (u, b)
-  else if widthBits w1 < widthBits w2 then emitCast loc CastZExt (TInt w2 Unsigned) u b
-  else emitCast loc CastTrunc (TInt w2 Unsigned) u b
-
-public export total
-emitFinWrap : Loc -> UOpId -> Width -> Ty -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-emitFinWrap loc u w (TFin b) b0 = do
-  let w2 = finBoundWidth b
-  (r, b1) <- emitResizeUInt loc u w w2 b0
-  emitCast loc CastBitcast (TFin b) r b1
-emitFinWrap loc u w (TInt w2 Unsigned) b0 = emitResizeUInt loc u w w2 b0
-emitFinWrap _   _ _ TUnit              b0 = Right (emitConst CUnit b0)
-emitFinWrap loc _ _ ty                 _  =
-  Left (ErrDiag (MkDiag RefType ("expected bounded Fin destination, got " ++ show ty) loc "internal Fin scalar wrap"))
 
 emitFinToI64 : Loc -> UOpId -> Ty -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitFinToI64 _   _ TUnit b0 = Right (emitConst (CBits W64 Signed 0) b0)
@@ -413,13 +386,22 @@ tryLowerNatDecEq cb fc dk fullN args lenv (TSum decSid) b0 = case (dk, args) of
   _ => ok Nothing
 tryLowerNatDecEq _ _ _ _ _ _ _ _ = ok Nothing
 
-narrowBigToTy : Loc -> UOpId -> Ty -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-narrowBigToTy _ _ TUnit b = Right (emitConst CUnit b)
-narrowBigToTy loc xP (TInt w Unsigned) b = emitCast loc CastNumNarrow (TInt w Unsigned) xP b
-narrowBigToTy loc xP (TFin bnd) b = do
-  (raw, b1) <- emitCast loc CastNumNarrow (TInt (finBoundWidth bnd) Unsigned) xP b
-  emitCast loc CastBitcast (TFin bnd) raw b1
-narrowBigToTy _ xP _ b = Right (xP, b)
+||| Whether a natural is under `below`, and its value at the type. One that a
+||| false proof took from an integer can be negative: its low bits are tested too.
+narrowBelow : Loc -> UOpId -> (below : Integer) -> Ty -> FnBuilder ->
+              Either FrontErr (UOpId, FnBuilder -> Either FrontErr (UOpId, FnBuilder), FnBuilder)
+narrowBelow loc x below ty b0 = do
+  (fits, b1) <- uncurry (natCmpZero loc AluSLt x) (emitConst (CBig below) b0)
+  (raw, b2) <- emitCast loc CastNumNarrow (TInt W64 Unsigned) x b1
+  let value : FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+      value b = case ty of
+        TBig => Right (x, b); TUnit => Right (emitConst CUnit b); _ => emitFinWrap loc raw below ty b
+  if below >= pow2Width W64 then Right (fits, value, b2) else do
+    let (lim, b3) = emitConst (CBits W64 Unsigned below) b2
+        (no, b4) = emitConst (CBool False) b3
+    (low, b5) <- emitPrimAlu loc AluULt TBool [raw, lim] b4
+    (both, b6) <- emitWhere loc fits low no b5
+    Right (both, value, b6)
 
 branchMaybe : Loc -> IntMap SumInfo -> Nat -> UOpId ->
               (FnBuilder -> Either FrontErr (UOpId, FnBuilder)) ->
@@ -441,23 +423,10 @@ ensureFinNarrowBigFn fc cause bound dstTy = let loc = fcToLoc fc in
   ensureSynthFn ("__idr_fin_narrow_big[" ++ show dstTy ++ "," ++ show bound ++ "," ++ show cause ++ "@" ++ show loc ++ "]") "fin_narrow_big"
     [(TBig, Borrow)] dstTy $ \_, _, [xP], b0 =>
       if bound <= 0 then finishRootE (CrashAt cause loc, b0)
-      else let (bndU, b1) = emitConst (CBig bound) b0 in
-           natCmpZero loc AluSLt xP bndU b1 >>= \(okB, b2) =>
-           branchGuard loc cause okB (narrowBigToTy loc xP dstTy) b2
+      else narrowBelow loc xP bound dstTy b0 >>= \(okB, value, b1) => branchGuard loc cause okB value b1
 
 ensureFinBoundFn : FC -> Integer -> LowerM FnInfo
 ensureFinBoundFn fc bound = ensureFinNarrowBigFn fc CrashPremiseFalse bound TUnit
-
-ensureFinCheckIntFn : FC -> Ty -> Width -> Integer -> Ty -> LowerM FnInfo
-ensureFinCheckIntFn fc srcTy srcW bound dstTy = let loc = fcToLoc fc in
-  ensureSynthFn ("__idr_fin_check_int[" ++ show srcTy ++ "," ++ show dstTy ++ "," ++ show bound ++ "@" ++ show loc ++ "]") "fin_check_int"
-    [(srcTy, Owned)] dstTy $ \_, _, [xP], b0 =>
-      if bound <= 0 then finishRootE (CrashAt CrashPremiseFalse loc, b0)
-      else do
-        (uSrc, _, b1) <- emitFinUnwrap loc xP srcTy b0
-        let (bndU, b2) = emitConst (CBits srcW Unsigned bound) b1
-        (okB, b3) <- emitPrimAlu loc AluULt TBool [uSrc, bndU] b2
-        branchGuard loc CrashPremiseFalse okB (emitFinWrap loc uSrc srcW dstTy) b3
 
 public export
 ensureFinCrashFn : FC -> Ty -> LowerM FnInfo
@@ -467,23 +436,19 @@ ensureFinCrashFn fc dstTy = let loc = fcToLoc fc in
 
 ||| Coerce between any two `Fin` scalar representations (`TUnit`, `TFin b`,
 ||| `TInt w Unsigned`, `TBig`), checking `< dstBound` whenever narrowing could
-||| violate the target bound (or when `checkNarrow` is set for an explicit bound).
+||| violate the target bound or an explicit one.
 public export
 emitFinCoerce : {default CrashPremiseFalse cause : CrashCause} ->
-                FC -> Bool -> Maybe Integer -> UOpId -> Ty -> Ty -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
-emitFinCoerce {cause} fc checkNarrow mDstBound uid actTy expTy b0 =
+                FC -> Maybe Integer -> UOpId -> Ty -> Ty -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
+emitFinCoerce {cause} fc mDstBound uid actTy expTy b0 =
   let loc = fcToLoc fc
       call1 : Core (Either FrontErr FnInfo) -> List UOpId -> Core (Either FrontErr (Maybe (UOpId, FnBuilder)))
       call1 mkFn as = bindL mkFn $ \info => pure (map Just (emitCall loc info as b0))
-      unwrapWrap : Core (Either FrontErr (Maybe (UOpId, FnBuilder)))
-      unwrapWrap = pure (emitFinUnwrap loc uid actTy b0 >>= \(raw, w, b1) => map Just (emitFinWrap loc raw w expTy b1))
-      finWidth : Ty -> Width
-      finWidth (TFin b) = finBoundWidth b; finWidth (TInt w Unsigned) = w; finWidth _ = W64
   in case (actTy, expTy) of
-    (TBig, TBig) => case (checkNarrow, mDstBound) of
-      (True, Just bnd) => bindL (ensureFinBoundFn fc bnd) $ \info => pure (map (\(_, b1) => Just (uid, b1)) (emitCall loc info [uid] b0))
-      _ => ok (Just (uid, b0))
-    (TUnit, _) => if checkNarrow && mDstBound == Just 0 && (expTy == TUnit || case expTy of TFin _ => True; _ => False)
+    (TBig, TBig) => case mDstBound of
+      Just bnd => bindL (ensureFinBoundFn fc bnd) $ \info => pure (map (\(_, b1) => Just (uid, b1)) (emitCall loc info [uid] b0))
+      Nothing => ok (Just (uid, b0))
+    (TUnit, _) => if mDstBound == Just 0 && isJust (finBoundOfTy expTy)
       then call1 (ensureFinCrashFn fc expTy) []
       else ok $ case expTy of
         TUnit           => Just (uid, b0)
@@ -491,22 +456,16 @@ emitFinCoerce {cause} fc checkNarrow mDstBound uid actTy expTy b0 =
         TInt w Unsigned => Just (emitConst (CBits w Unsigned 0) b0)
         TBig            => Just (emitConst (CBig 0) b0)
         _               => Nothing
-    (TBig, TUnit) =>
-      if checkNarrow || isJust mDstBound
-        then call1 (ensureFinNarrowBigFn fc cause (fromMaybe 1 mDstBound) TUnit) [uid]
-        else ok (Just (emitConst CUnit b0))
     (TBig, _) => maybe (ok Nothing) (\tyBnd => call1 (ensureFinNarrowBigFn fc cause (maybe tyBnd (min tyBnd) mDstBound) expTy) [uid]) (finBoundOfTy expTy)
     (_, TBig) => maybe (ok Nothing) (\_ => pure (emitFinUnwrap loc uid actTy b0 >>= \(raw, _, b1) => map Just (emitCast loc CastNumWiden TBig raw b1))) (finBoundOfTy actTy)
-    (_, TUnit) => maybe (ok Nothing) (\_ =>
-      if checkNarrow || isJust mDstBound
-        then call1 (ensureFinCheckIntFn fc actTy (finWidth actTy) (fromMaybe 1 mDstBound) TUnit) [uid]
-        else ok (Just (emitConst CUnit b0))) (finBoundOfTy actTy)
     _ => case (finBoundOfTy actTy, finBoundOfTy expTy) of
-      (Just srcBnd, Just tyDstBnd) =>
-        let dstBnd = maybe tyDstBnd (min tyDstBnd) mDstBound in
-        if actTy == expTy && srcBnd <= dstBnd then ok (Just (uid, b0))
-        else if srcBnd <= dstBnd || not checkNarrow then unwrapWrap
-        else call1 (ensureFinCheckIntFn fc actTy (finWidth actTy) dstBnd expTy) [uid]
+      (Just srcBnd, Just tyBnd) => let bnd = maybe tyBnd (min tyBnd) mDstBound in
+        if bnd <= 0 then call1 (ensureFinCrashFn fc expTy) []
+        else if actTy == expTy && srcBnd <= bnd then ok (Just (uid, b0))
+        else pure $ do
+          (raw, _, b1) <- emitFinUnwrap loc uid actTy b0
+          b2 <- emitBelow loc raw srcBnd bnd b1
+          Just <$> emitFinWrap loc raw (min srcBnd bnd) expTy b2
       _ => ok Nothing
 
 public export
@@ -516,20 +475,23 @@ ensureFinStrengthenFn fc maySid srcTy dstTy (Just bnd) = let loc = fcToLoc fc in
   ensureSynthFn ("__idr_fin_strengthen[" ++ show maySid ++ "," ++ show srcTy ++ "," ++ show dstTy ++ "," ++ show bnd ++ "]") "fin_strengthen"
     [(srcTy, srcMode)] (TSum maySid) $ \sums, _, [xP], b0 =>
       if bnd <= 0 then construct loc sums maySid 0 [] b0 >>= \(n, b1) => finishRootE (YieldValue n, b1)
-      else case srcTy of
-        TBig => let (bndU, b1) = emitConst (CBig bnd) b0 in
-                natCmpZero loc AluSLt xP bndU b1 >>= \(okB, b2) =>
-                branchMaybe loc sums maySid okB (narrowBigToTy loc xP dstTy) b2
+      else let lim = maybe bnd (min bnd) (finBoundOfTy dstTy) in case srcTy of
+        TBig => narrowBelow loc xP lim dstTy b0 >>= \(okB, value, b1) => branchMaybe loc sums maySid okB value b1
         _ => do
           (uSrc, srcW, b1) <- emitFinUnwrap loc xP srcTy b0
-          let (bndU, b2) = emitConst (CBits srcW Unsigned bnd) b1
+          let (bndU, b2) = emitConst (CBits srcW Unsigned lim) b1
           (okB, b3) <- emitPrimAlu loc AluULt TBool [uSrc, bndU] b2
-          branchMaybe loc sums maySid okB (emitFinWrap loc uSrc srcW dstTy) b3
-ensureFinStrengthenFn fc maySid _ _ Nothing = let loc = fcToLoc fc in
+          branchMaybe loc sums maySid okB (emitFinWrap loc uSrc lim dstTy) b3
+ensureFinStrengthenFn fc maySid _ dstTy Nothing = let loc = fcToLoc fc in
   ensureSynthFn ("__idr_fin_strengthen_dyn[" ++ show maySid ++ "]") "fin_strengthen_dyn"
-    [(TBig, Borrow), (TBig, Borrow)] (TSum maySid) $ \sums, _, [nP, xP], b0 =>
-      natCmpZero loc AluSLt xP nP b0 >>= \(okB, b1) =>
-      branchMaybe loc sums maySid okB (\ba => Right (xP, ba)) b1
+    [(TBig, Borrow), (TBig, Borrow)] (TSum maySid) $ \sums, _, [nP, xP], b0 => do
+      (under, b1) <- natCmpZero loc AluSLt xP nP b0
+      let Just bnd = finBoundOfTy dstTy
+        | Nothing => branchMaybe loc sums maySid under (\b => Right (xP, b)) b1
+      -- A false proof can state a smaller bound: the value must fit its representation too.
+      (fits, value, b2) <- narrowBelow loc xP bnd dstTy b1
+      (both, b3) <- emitWhere loc under fits under b2
+      branchMaybe loc sums maySid both value b3
 
 ||| When an untrusted `rewrite`/`replace` targets a fixed-bound `Fin N` (or a
 ||| single-constructor container holding `Fin N` field(s)), emit a runtime

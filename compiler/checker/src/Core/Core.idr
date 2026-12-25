@@ -569,7 +569,7 @@ export %inline
                                     r))
 
 export %inline
-(>>) : Core () -> Core a -> Core a
+(>>) : Core () -> Lazy (Core a) -> Core a
 ma >> mb = ma >>= (\_ => mb)
 
 -- Flipped bind
@@ -867,9 +867,19 @@ mapTermM f = goTerm where
     goTerm (TDelay fc la ty arg) = f =<< TDelay fc la <$> goTerm ty <*> goTerm arg
     goTerm (TForce fc la t) = f =<< TForce fc la <$> goTerm t
     goTerm tm@(PrimVal {}) = f tm
+    goTerm (Erased fc (Dotted t)) = f =<< Erased fc . Dotted <$> goTerm t
     goTerm tm@(Erased {}) = f tm
     goTerm tm@(TType {}) = f tm
 
+-- A dot tells the pattern matcher not to look. A type or a body reads the
+-- term itself, so none is kept where a pattern becomes a type.
+export
+total
+undotted : {vars : _} -> Term vars -> Core (Term vars)
+undotted = mapTermM plain where
+    plain : {vs : _} -> Term vs -> Core (Term vs)
+    plain (Erased _ (Dotted t)) = pure t
+    plain t = pure t
 
 export
 anyM : (a -> Core Bool) -> List a -> Core Bool

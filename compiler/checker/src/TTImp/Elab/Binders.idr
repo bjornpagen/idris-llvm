@@ -155,10 +155,10 @@ parameters {vars : Scope}
            solveConstraints solvemode Normal
            expty <- getTerm expty_in
            exptynf <- case expty of
-                           Bind {} => pure expty
+                           Bind _ _ (Pi {}) _ => pure expty
                            _ => do d <- get Ctxt
                                    xnf <- nf d env expty
-                                   quoteCleared d env xnf
+                                   quoteType d env xnf
            defs <- get Ctxt
            case exptynf of
                 Bind bfc bn (Pi fc' rigp _ pty) psc =>
@@ -214,14 +214,16 @@ parameters {vars : Scope}
            -- Try checking at the given multiplicity; if that doesn't work,
            -- try checking at Rig1 (meaning that we're using a linear variable
            -- so the resulting binding should be linear)
-           -- Also elaborate any case blocks in the value via runDelays
+           -- Also elaborate any case blocks in the value via runDelays. One
+           -- that waits for a type fails the first check, which generalises,
+           -- and may be kept by the second, which leaves holes to the scope.
            valRes <- attempt [dl, e] $
                        runDelays isCaseBlock $
                          check valRig ({ preciseInf := True } elabinfo) nest env nVal valExp
            (valv, rigb) <- case valRes of
                                 Right (v, _) => pure (v, valRig)
                                 Left err => if misusesLinear err
-                                               then do (v, _) <- runDelays isCaseBlock $
+                                               then do (v, _) <- runDelays {keep = pure . needsType} isCaseBlock $
                                                                    check linear elabinfo nest env nVal valExp
                                                        pure (v, linear)
                                                else do (v, _) <- check valRig elabinfo nest env nVal valExp

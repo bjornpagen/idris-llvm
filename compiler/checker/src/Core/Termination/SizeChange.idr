@@ -39,11 +39,12 @@
 |||      idempotent decreases — so M_pi cannot be a non-decreasing idempotent.
 |||      Conversely, `Endless` is returned only on a real composed closed walk p
 |||      satisfying `isIdempotentGraph w p && not (decreasesGraph w p)`.
-|||   4. Shared `CallPath` and `settle`: `CallPath` shares walk prefixes as a
-|||      binary tree and flattens to `CallSeq` only when reporting failure.
-|||      `settle` marks visited functions `IsTerminating` only when every
-|||      transitive reference and call dependency is already terminating,
-|||      primitive, or itself settled in this check.
+|||   4. Shared `CallPath`: it shares walk prefixes as a binary tree and
+|||      flattens to `CallSeq` only when reporting failure.
+|||   5. One walk settles all it visits (`unjudged`): it visits whatever
+|||      its functions refer to, so where none of them refers to what may not
+|||      end and no loop of theirs fails, each one's own walk, a part of this
+|||      one, says the same.
 module Core.Termination.SizeChange
 
 import Array
@@ -76,8 +77,9 @@ import Linear.Notation
 -- 1. Public types and shared call paths
 ------------------------------------------------------------------------
 
-||| A change in (g y₀ ⋯ yₙ) with respect to (f x₀ ⋯ xₙ): row `i` is callee
-||| argument `yᵢ`, column `j` is caller argument `xⱼ`.
+||| A change in (g y₁ ⋯ yₙ) with respect to (f x₁ ⋯ xₙ): row `i` is callee
+||| argument `yᵢ`, column `j` is caller argument `xⱼ`. Row and column 0 are how
+||| many Delays deep the result is asked for, one more argument that decreases.
 Change : Type
 Change = Libraries.Data.SparseMatrix.Matrix SizeChange
 
@@ -924,47 +926,52 @@ setPrefixTerminating ((l, f) :: p) g = do
   setReachedTerminating l f (NotTerminating (BadPath p g))
   setPrefixTerminating p g
 
-addFunctions : {auto c : Ref Ctxt Defs} ->
-               List GlobalDef -> NameMap (FC, Name) -> Work ->
-               Core (Either Terminating (Work, NameMap (FC, Name)))
-addFunctions [] pred work = pure $ Right (work, pred)
-addFunctions (d1 :: ds) pred work = do
-  calls <- foldlC resolveCall [] d1.sizeChange
-  let Nothing = find isNonTerminating calls
-     | Just (d2, l, _) => do
-         let g = d2.fullname
-         let init = prefixCallSeq pred d1.fullname ++ [(l, g)]
-         setPrefixTerminating init g
-         pure $ Left (NotTerminating (BadPath init g))
-  let (ds', pred', work') = foldl addCall (ds, pred, work) (filter isUnchecked calls)
-  addFunctions ds' pred' work'
+||| References outside `assert_total`.
+unasserted : NameMap Bool -> List Name
+unasserted = foldlNames (\acc, n, underAssert => if underAssert then acc else n :: acc) []
+
+||| Names referred to outside `assert_total`, including nested case blocks.
+addCases : {auto c : Ref Ctxt Defs} -> List Name -> Core (List Name)
+addCases ns = go empty ns
   where
-    resolveCall : List (GlobalDef, FC, Change) -> SCCall -> Core (List (GlobalDef, FC, Change))
-    resolveCall acc (MkSCCall g ch l) = do
-      Just d2 <- lookupReached g | Nothing => throw (UndefinedName l g)
-      pure ((d2, l, ch) :: acc)
+    go : NameMap () -> List Name -> Core (List Name)
+    go all [] = pure (keys all)
+    go all (n :: rest) =
+      case lookup n all of
+        Just _  => go all rest
+        Nothing =>
+          if caseFn !(getFullName n)
+            then case !(lookupReached n) of
+                   Just def => go (insert n () all) (unasserted (refersTo def) ++ rest)
+                   Nothing  => go (insert n () all) rest
+            else go (insert n () all) rest
 
-    addCall : (List GlobalDef, NameMap (FC, Name), Work) -> (GlobalDef, FC, Change) ->
-              (List GlobalDef, NameMap (FC, Name), Work)
-    addCall (q, p, w) (d2, l, ch) =
-      let w' = insert (d1.fullname, d2.fullname, ch) l w in
-      case lookup d2.fullname p of
-        Just _  => (q, p, w')
-        Nothing => (d2 :: q, insert d2.fullname (l, d1.fullname) p, w')
+||| Every function with no verdict yet that those of `todo` call or refer to
+||| outside `assert_total`, in however many steps: each visited once, with the
+||| one it was met from, and the calls among them. Or, where one refers to what
+||| may not end, that one and why.
+unjudged : {auto c : Ref Ctxt Defs} ->
+           (todo : List GlobalDef) -> NameMap (FC, Name) -> Work ->
+           Core (NameMap (FC, Name), Either (Name, Terminating) Work)
+unjudged [] pred work = pure (pred, Right work)
+unjudged (d :: ds) pred work = do
+  names <- addCases (map fnCall d.sizeChange ++ unasserted (refersTo d))
+  IsTerminating <- totRefs names
+    | bad => pure (pred, Left (d.fullname, bad))
+  new <- mapMaybe (>>= unmet) <$> traverse lookupReached names
+  let pred' = foldl (\met, u => insert u.fullname (d.location, d.fullname) met) pred new
+  work' <- foldlC (addCall pred') work d.sizeChange
+  unjudged (new ++ ds) pred' work'
+  where
+    unmet : GlobalDef -> Maybe GlobalDef
+    unmet u = case (definition u, terminates u, lookup u.fullname pred) of
+      (PMDef {}, Unchecked, Nothing) => if caseFn u.fullname then Nothing else Just u
+      _ => Nothing
 
-    isNonTerminating : (GlobalDef, _, _) -> Bool
-    isNonTerminating (d2, _, _) = case d2.totality.isTerminating of
-      NotTerminating _ => True
-      _                => False
-
-    isUnchecked : (GlobalDef, _, _) -> Bool
-    isUnchecked (d2, _, _) = case d2.totality.isTerminating of
-      Unchecked => True
-      _         => False
-
-initWork : {auto c : Ref Ctxt Defs} -> GlobalDef ->
-           Core (Either Terminating (Work, NameMap (FC, Name)))
-initWork def = addFunctions [def] (insert def.fullname (def.location, def.fullname) empty) empty
+    addCall : NameMap (FC, Name) -> Work -> SCCall -> Core Work
+    addCall met acc (MkSCCall g_in ch l) = do
+      Just g <- map fullname <$> lookupReached g_in | Nothing => throw (UndefinedName l g_in)
+      pure (if isJust (lookup g met) then insert (d.fullname, g, ch) l acc else acc)
 
 record Component where
   constructor MkComponent
@@ -1107,135 +1114,9 @@ components work =
       Just (MkComponent (map (index1 names) fs)
                         (fs >>= \u => let nu = index1 names u in map (\(_, sc) => (nu, sc)) (index1 adj u)))
 
-||| References outside `assert_total`.
-unasserted : NameMap Bool -> List Name
-unasserted = foldlNames (\acc, n, underAssert => if underAssert then acc else n :: acc) []
-
-||| Names referred to outside `assert_total`, including nested case blocks.
-addCases : {auto c : Ref Ctxt Defs} -> List Name -> Core (List Name)
-addCases ns = go empty ns
-  where
-    go : NameMap () -> List Name -> Core (List Name)
-    go all [] = pure (keys all)
-    go all (n :: rest) =
-      case lookup n all of
-        Just _  => go all rest
-        Nothing =>
-          if caseFn !(getFullName n)
-            then case !(lookupReached n) of
-                   Just def => go (insert n () all) (unasserted (refersTo def) ++ rest)
-                   Nothing  => go (insert n () all) rest
-            else go (insert n () all) rest
-
-||| Mark as `IsTerminating` every function visited by a passing check whose
-||| transitive reference and call dependencies are already terminating,
-||| primitive, or settled in this pass, so later checks do not re-traverse them.
-settle : {auto c : Ref Ctxt Defs} -> List Name -> Core ()
-settle visited = do
-  let seen = Libraries.Data.NameMap.fromList (map (\n => (n, ())) visited)
-  deps <- explore seen visited empty
-  let entries = NameMap.toList deps
-  let idOf = indexBy fst entries
-  let unsettledVec = propagateUnsettled entries idOf
-  markSettled 0 (length entries) Refl entries unsettledVec
-  where
-    primitive : Def -> Bool
-    primitive (Builtin _)      = True
-    primitive (ExternDef _)    = True
-    primitive (ForeignDef _ _) = True
-    primitive _                = False
-
-    callFree : GlobalDef -> Bool
-    callFree d = case definition d of
-      PMDef {} => isNil d.sizeChange
-      _        => False
-
-    dependencies : NameMap () -> Name -> Core (Maybe (List Name))
-    dependencies seen n = do
-      Just def <- lookupReached n | Nothing => pure Nothing
-      let PMDef {} = definition def
-        | d => pure (if primitive d then Just [] else Nothing)
-      go (keys (refersTo def) ++ map (\(MkSCCall g _ _) => g) def.sizeChange) []
-      where
-        go : List Name -> List Name -> Core (Maybe (List Name))
-        go [] acc = pure (Just acc)
-        go (r :: rs) acc = do
-          Just d <- lookupReached r | Nothing => go rs acc
-          case isTerminating (totality d) of
-            IsTerminating    => go rs acc
-            NotTerminating _ => pure Nothing
-            Unchecked =>
-              if isJust (lookup d.fullname seen) || callFree d
-                then go rs (d.fullname :: acc)
-                else if primitive (definition d)
-                       then go rs acc
-                       else pure Nothing
-
-    explore : NameMap () -> List Name -> NameMap (Maybe (List Name)) ->
-              Core (NameMap (Maybe (List Name)))
-    explore _ [] acc = pure acc
-    explore seen (n :: ns) acc =
-      case lookup n acc of
-        Just _  => explore seen ns acc
-        Nothing => do
-          ds <- dependencies seen n
-          explore seen (fromMaybe [] ds ++ ns) (insert n ds acc)
-
-    addUsers : {m : Nat} -> NameMap (Fin m) -> Fin m -> List Name ->
-               (1 _ : LArray [<m] (List (Fin m))) -> LArray [<m] (List (Fin m))
-    addUsers _ _ [] arr = arr
-    addUsers idOf user (d :: ds) arr =
-      case lookup d idOf of
-        Just di => addUsers idOf user ds (LArray.modify1 arr di (user ::))
-        Nothing => addUsers idOf user ds arr
-
-    buildUsers : {m : Nat} -> NameMap (Fin m) ->
-                 (done : Nat) -> (es : List (Name, Maybe (List Name))) ->
-                 (0 _ : done + length es = m) ->
-                 List (Fin m) ->
-                 (1 _ : LArray [<m] (List (Fin m))) ->
-                 Res (List (Fin m)) (const (LArray [<m] (List (Fin m))))
-    buildUsers _ _ [] _ seeds arr = seeds # arr
-    buildUsers idOf done ((_, Nothing) :: es) fits seeds arr =
-      let 0 next = trans (plusSuccRightSucc done (length es)) fits
-      in buildUsers idOf (S done) es next (finAt done (length es) fits :: seeds) arr
-    buildUsers idOf done ((_, Just ds) :: es) fits seeds arr =
-      let 0 next = trans (plusSuccRightSucc done (length es)) fits
-      in buildUsers idOf (S done) es next seeds (addUsers idOf (finAt done (length es) fits) ds arr)
-
-    spreadDense : {m : Nat} -> List (Fin m) ->
-                  (1 _ : LArray [<m] (List (Fin m))) ->
-                  (1 _ : LArray [<m] Bool) -> !* (Array.Core.Vector m Bool)
-    spreadDense [] users unsettled =
-      let MkBang _ = LArray.freeze users in LArray.freeze unsettled
-    spreadDense (i :: rest) users unsettled =
-      let already # unsettled1 = LArray.read1 unsettled i in
-      if already
-        then spreadDense rest users unsettled1
-        else let unsettled2 = LArray.write1 unsettled1 i True
-                 us # users1 = LArray.read1 users i
-             in spreadDense (us ++ rest) users1 unsettled2
-
-    propagateUnsettled : (es : List (Name, Maybe (List Name))) ->
-                         NameMap (Fin (length es)) ->
-                         Array.Core.Vector (length es) Bool
-    propagateUnsettled es idOf =
-      unrestricted $ LArray.withArray [<length es] (the (List (Fin (length es))) []) $ \users0 =>
-        let seeds # users1 = buildUsers idOf 0 es Refl [] users0 in
-        LArray.withArray [<length es] False (\unsettled0 => spreadDense seeds users1 unsettled0)
-
-    markSettled : {m : Nat} -> (done, left : Nat) -> (0 _ : done + left = m) ->
-                  List (Name, Maybe (List Name)) -> Array.Core.Vector m Bool -> Core ()
-    markSettled _ Z _ _ _ = pure ()
-    markSettled _ (S _) _ [] _ = pure ()
-    markSettled done (S left) fits ((n, _) :: rest) unsettledVec = do
-      let 0 next = trans (plusSuccRightSucc done left) fits
-      when (not (index1 unsettledVec (finAt done left fits))) $
-        setReachedTerminating EmptyFC n IsTerminating
-      markSettled (S done) left next rest unsettledVec
-
 ||| Check whether `n` terminates under the Lee-Jones-Ben-Amram criterion across
-||| every unchecked function reachable from it.
+||| every unchecked function reachable from it, each of which it settles where
+||| it does.
 export
 calcTerminating : {auto c : Ref Ctxt Defs} -> FC -> Name -> Core Terminating
 calcTerminating loc n = do
@@ -1243,18 +1124,18 @@ calcTerminating loc n = do
   logC "totality.termination.calc" 7 $ do pure $ "Calculating termination: " ++ show !(toFullNames n)
   Just def <- lookupCtxtExact n (gamma defs)
     | Nothing => throw (UndefinedName loc n)
-  IsTerminating <- totRefs !(addCases (unasserted (refersTo def)))
-    | bad => pure bad
-  Right (work, pred) <- initWork def
-    | Left bad => pure bad
-  let Nothing = reported (components work >>= \c => loopsTerminate c.calls c.members)
-    | Just (g, loop) =>
-        let loopSeq = callSeq loop in
-        ifThenElse (def.fullname == g)
-          (pure $ NotTerminating (RecPath loopSeq))
-          (do setReachedTerminating EmptyFC g (NotTerminating (RecPath loopSeq))
-              let init = prefixCallSeq pred g
-              setPrefixTerminating init g
-              pure $ NotTerminating (BadPath init g))
-  settle (keys pred)
-  pure IsTerminating
+  let Unchecked = terminates def
+    | promised => pure promised
+  (pred, walked) <- unjudged [def] (insert def.fullname (def.location, def.fullname) empty) empty
+  let Just (g, why) = either Just endless walked
+    | Nothing => do traverse_ (\m => setReachedTerminating EmptyFC m IsTerminating) (keys pred)
+                    pure IsTerminating
+  if def.fullname == g then pure why else do
+    setReachedTerminating EmptyFC g why
+    let init = prefixCallSeq pred g
+    setPrefixTerminating init g
+    pure $ NotTerminating (BadPath init g)
+  where
+    endless : Work -> Maybe (Name, Terminating)
+    endless work = map (NotTerminating . RecPath . callSeq) <$>
+      reported (components work >>= \c => loopsTerminate c.calls c.members)

@@ -141,6 +141,10 @@ mutual
        ||| the read back binds the `let` to, so the value is read back once,
        ||| at its `let`, however often its variable is used.
        MkSharedClosure : (variable : Closure free) -> (value : Closure free) -> Closure free
+       ||| A closure the conversion check found to convert with the one other
+       ||| closure of the same mark (`Convert.markOf`). To every other reader
+       ||| it is the closure it holds, which has its own environment.
+       MkMarkedClosure : (mark : Int) -> (value : Closure free) -> Closure free
 
   ||| A binder's scope, as data the evaluator applies to the argument the
   ||| binder binds (`Eval.applyScope`): the scope of a binder the evaluator
@@ -160,14 +164,9 @@ mutual
                     Env Term free -> LocalEnv free vars ->
                     Term (x :: Scope.addInner ext vars) -> List (FC, Closure free) -> ScopeClosure free
        Applied : Defs -> (opts : Evaluation) -> Env Term free -> ScopeClosure free -> List (FC, Closure free) -> ScopeClosure free
-       ||| The scope of a `let` the evaluation shares: the term evaluated with
-       ||| the argument bound where the `let` bound it, shared with the
-       ||| `let`'s value (`MkSharedClosure`).
-       Sharing : {0 x : Name} -> {0 vars : Scope} -> {0 ext : Scope} ->
-                 (o : Outer free ext) ->
-                 (opts : Evaluation) ->
-                 Env Term free -> LocalEnv free vars -> (value : Closure free) ->
-                 Term (x :: Scope.addInner ext vars) -> List (FC, Closure free) -> ScopeClosure free
+       ||| The scope of a `let` the evaluation shares: its argument is
+       ||| shared with the `let`'s value (`MkSharedClosure`).
+       Sharing : (value : Closure free) -> ScopeClosure free -> ScopeClosure free
 
   -- The head of a value: things you can apply arguments to
   public export

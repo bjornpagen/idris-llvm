@@ -13,13 +13,13 @@ import TTImp.BindImplicits
 import TTImp.Elab.Check
 import TTImp.Elab
 import TTImp.ProcessDecls
+import TTImp.ProcessType
 import TTImp.TTImp
-import TTImp.TTImp.Functor
-import TTImp.Unelab
 import TTImp.Utils
 
-import Control.Monad.State
 import Libraries.Data.ANameMap
+import Libraries.Data.List.Extra
+import Libraries.Data.List.SizeOf
 import Libraries.Data.NameMap
 
 %default covering
@@ -96,20 +96,11 @@ addDefaults fc impName params allms defs body
         = dropGot (filter (/= n) ms) ds
     dropGot ms (_ :: ds) = dropGot ms ds
 
-getMethImps : {vars : _} ->
-              {auto c : Ref Ctxt Defs} ->
-              Env Term vars -> Term vars ->
-              Core (List (Name, RigCount, Maybe RawImp, RawImp))
-getMethImps env (Bind fc x (Pi fc' c Implicit ty) sc)
-    = do rty <- map (map rawName) $ unelabNoSugar env ty
-         ts <- getMethImps (Pi fc' c Implicit ty :: env) sc
-         pure ((x, c, Nothing, rty) :: ts)
-getMethImps env (Bind fc x (Pi fc' c (DefImplicit def) ty) sc)
-    = do rty <- map (map rawName) $ unelabNoSugar env ty
-         rdef <- map (map rawName) $ unelabNoSugar env def
-         ts <- getMethImps (Pi fc' c (DefImplicit def) ty :: env) sc
-         pure ((x, c, Just rdef, rty) :: ts)
-getMethImps env tm = pure []
+-- The implicit arguments an implementation's type gives.
+ownImplicits : Term vars -> List Name
+ownImplicits (Bind _ n (Pi _ _ Implicit _) sc) = n :: ownImplicits sc
+ownImplicits (Bind _ n (Pi _ _ (DefImplicit _) _) sc) = n :: ownImplicits sc
+ownImplicits _ = []
 
 export
 elabImplementation : {vars : _} ->
@@ -151,16 +142,11 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
          Just conty <- lookupTyExact (iconstructor cdata) (gamma defs)
               | Nothing => throw (UndefinedName vfc (iconstructor cdata))
 
-         let impsp = nub (concatMap findIBinds ps ++
-                          concatMap findIBinds (map snd cons))
-
          logTerm "elab.implementation" 3 ("Found interface " ++ show cn) ity
          log "elab.implementation" 3 $
                  "\n  with params: " ++ show (params cdata)
                  ++ "\n  specialised to: " ++ show ps
-                 ++ "\n  and parents: " ++ show (parents cdata)
-                 ++ "\n  using implicits: " ++ show impsp
-                 ++ "\n  and methods: " ++ show (map val (methods cdata)) ++ "\n"
+                 ++ "\n  and methods: " ++ show (map (.nameVal) (methods cdata)) ++ "\n"
                  ++ "\nConstructor: " ++ show (iconstructor cdata) ++ "\n"
          logTerm "elab.implementation" 3 "Constructor type: " conty
          log "elab.implementation" 5 $ "Making implementation " ++ show impName
@@ -202,20 +188,22 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                                       (Just (gType vfc u))
                    let fullty = abstractFullEnvType vfc env ty
                    let declared = gdef.type
-                   ok <- convert defs Env.empty fullty declared
+                   ok <- convert !(get Ctxt) Env.empty fullty declared
                    unless ok $ do logTermNF "elab.implementation" 1 "Previous" Env.empty declared
                                   logTermNF "elab.implementation" 1 "Now" Env.empty fullty
                                   throw (CantConvert (getFC impTy) (gamma defs) Env.empty fullty declared)
+                   -- The body is written with this header's names
+                   updateTy tidx fullty
 
          -- If the body is empty, we're done for now (just declaring that
          -- the implementation exists and define it later)
          when (defPass pass) $
            whenJust mbody $ \body_in => do
                defs <- get Ctxt
-               Just impTyc <- lookupTyExact impName (gamma defs)
+               Just impTyc <- (>>= inEnv env) <$> lookupTyExact impName (gamma defs)
                     | Nothing => throw (InternalError ("Can't happen, can't find type of " ++ show impName))
-               methImps <- getMethImps Env.empty impTyc
-               log "elab.implementation" 3 $ "Bind implicits to each method: " ++ show methImps
+               let imps = ownImplicits impTyc
+               log "elab.implementation" 3 $ "Implicits given to each method: " ++ show imps
 
                -- 1.5. Lookup default definitions and add them to the body
                let (body, missing)
@@ -237,36 +225,34 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                traverse_ (\n => do n' <- checkUnambig vfc n
                                    addOpenHint n') nusing
 
-               -- 2. Elaborate top level function types for this interface
-               defs <- get Ctxt
-               fns <- topMethTypes [] impName methImps impsp
-                                      (implParams cdata) (params cdata)
-                                      (map (.nameVal) (methods cdata))
-                                      (methods cdata)
-               traverse_ (processDecl [] nest env) (map mkTopMethDecl fns)
+               -- Make sure we don't use this name to solve parent constraints
+               -- when elaborating the record, or we'll end up in a cycle!
+               setFlag vfc impName BlockedHint
 
-               -- 3. Build the record for the implementation
-               let mtops = map (fst . snd) fns
-               let con = iconstructor cdata
-               let ilhs = impsApply (IVar EmptyFC impName)
-                                    (map (\(x, _) => (x, IBindVar vfc x)) methImps)
-               -- RHS is the constructor applied to a search for the necessary
-               -- parent constraints, then the method implementations
+               -- 2. Declare a top level function for each method, at the type
+               -- the constructor gives its field, and build the record of them
+               -- for the implementation: the constructor applied to a search
+               -- for the necessary parent constraints, then the methods
+               mtops <- traverse (\m => methName m.nameVal >>= inCurrentNS) (methods cdata)
+               idx <- resolveName impName
+               let (_ ** (size, given, target)) = openType (writtenArity impTyc) env impTyc
+               let args = snd (getFnArgs target)
                defs <- get Ctxt
-               let fldTys = getFieldArgs !(normaliseHoles defs Env.empty conty)
-               log "elab.implementation" 5 $ "Field types " ++ show fldTys
-               let irhs = apply (autoImpsApply (IVar vfc con) $ map (const (ISearch vfc)) (parents cdata))
-                                (map (mkMethField methImps fldTys) fns)
+               let result = resultAt zero [] args (embed conty)
+               True <- convert defs given target result
+                    | False => throw (CantConvert vfc (gamma defs) given target result)
+               fields <- overFields zero [] args
+                            (map (implField (methods cdata) idx imps (weakenNs size nest) given) (fieldBinders args conty))
+                            (embed conty)
+               let ilhs = impsApply (IVar EmptyFC impName)
+                                    (map (\x => (x, IBindVar vfc x)) imps)
+               let irhs = foldl (\ f, field => field f) (IVar vfc (iconstructor cdata)) fields
                let impFn = IDef vfc impName [PatClause vfc ilhs irhs]
                log "elab.implementation" 5 $ "Implementation record: " ++ show impFn
 
                -- If it's a named implementation, add it as a global hint while
                -- elaborating the record and bodies
                when named $ addOpenHint impName
-
-               -- Make sure we don't use this name to solve parent constraints
-               -- when elaborating the record, or we'll end up in a cycle!
-               setFlag vfc impName BlockedHint
 
                -- Update nested names so we elaborate the body in the right
                -- environment
@@ -281,7 +267,7 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                setFlag vfc impName (SetTotal PartialOK)
 
                -- 4. Elaborate the method bodies
-               upds <- traverse methNameUpdate fns
+               upds <- traverse methNameUpdate (zip (map (.nameVal) (methods cdata)) mtops)
                body' <- traverse (updateBody upds) body
 
                log "elab.implementation" 10 $ "Implementation body: " ++ show body'
@@ -309,26 +295,21 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                       \fn, nt => applyToFull (virtualiseFC ifc)
                                      (Ref (virtualiseFC ifc) nt (Resolved n')) env))
 
-    -- For the method fields in the record, get the arguments we need to abstract
-    -- over
-    getFieldArgs : Term vs -> List (Name, List (Name, RigCount, PiInfo RawImp))
-    getFieldArgs (Bind _ x (Pi _ _ _ ty) sc)
-        = (x, getArgs ty) :: getFieldArgs sc
-      where
-        getArgs : Term vs' -> List (Name, RigCount, PiInfo RawImp)
-        getArgs (Bind _ x (Pi _ c p _) sc)
-            = (x, c, forgetDef p) :: getArgs sc
-        getArgs _ = []
-    getFieldArgs _ = []
+    -- The arguments of a method's field, which its function is given
+    getArgs : Term vs -> List (Name, RigCount, PiInfo RawImp)
+    getArgs (Bind _ x (Pi _ c p _) sc) = (x, c, forgetDef p) :: getArgs sc
+    getArgs _ = []
+
+    -- The constructor's arguments that are fields
+    fieldBinders : List (Term scope) -> Term vs -> List (Name, RigCount, PiInfo RawImp)
+    fieldBinders target (Bind _ x (Pi _ c p _) sc)
+        = maybe ((x, c, forgetDef p) ::) (const id) (standsFor sc target) (fieldBinders target sc)
+    fieldBinders _ _ = []
 
     impsApply : RawImp -> List (Name, RawImp) -> RawImp
     impsApply fn [] = fn
     impsApply fn ((n, arg) :: ns)
         = impsApply (INamedApp vfc fn n arg) ns
-
-    autoImpsApply : RawImp -> List RawImp -> RawImp
-    autoImpsApply f [] = f
-    autoImpsApply f (x :: xs) = autoImpsApply (IAutoApp (getFC f) f x) xs
 
     mkLam : List (Name, RigCount, PiInfo RawImp) -> RawImp -> RawImp
     mkLam [] tm = tm
@@ -346,28 +327,6 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
     applyTo tm ((x, c, DefImplicit _) :: xs)
         = applyTo (INamedApp EmptyFC tm x (IVar EmptyFC x)) xs
 
-    -- When applying the method in the field for the record, eta expand
-    -- the expected arguments based on the field type, so that implicits get
-    -- inserted in the right place
-    mkMethField : List (Name, a) ->
-                  List (Name, List (Name, RigCount, PiInfo RawImp)) ->
-                  (Name, Name, List (Ident, Ident), RigCount, Maybe TotalReq, RawImp) -> RawImp
-    mkMethField methImps fldTys (topn, n, upds, c, treq, ty)
-        = let argns = map applyUpdate (maybe [] id (lookup (dropNS topn) fldTys))
-              imps = map fst methImps in
-              -- Pass through implicit arguments to the function which are also
-              -- implicit arguments to the declaration
-              mkLam argns
-                    (impsApply
-                         (applyTo (IVar EmptyFC n) argns)
-                         (map (\n => (n, IVar vfc n)) imps))
-      where
-        applyUpdate : (Name, RigCount, PiInfo RawImp) ->
-                      (Name, RigCount, PiInfo RawImp)
-        applyUpdate (UN (Basic n), c, p)
-            = maybe (UN (Basic n), c, p) (\n' => (UN (Basic n'), c, p)) (lookup n upds)
-        applyUpdate t = t
-
     methName : Name -> Core Name
     methName (NS _ n) = methName n
     methName n
@@ -378,106 +337,56 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
              defs <- get Ctxt
              pure (DN display (NS (ownNS defs) (UN $ Basic root)))
 
-    applyCon : Name -> Name -> Core (Name, RawImp)
-    applyCon impl n
-        = do mn <- inCurrentNS !(methName n)
-             pure (dropNS n, IVar vfc mn)
+    -- A method's own arguments, named apart from the implementation's
+    -- implicits, since its function is given both by name
+    apart : (imps, own : List Name) -> Term vs -> Core (Term vs)
+    apart imps own (Bind fc x b@(Pi {}) sc)
+        = do x' <- the (Core Name) $ case x of
+                        UN (Basic i) =>
+                          if x `elem` imps
+                             then UN . Basic <$> genUniqueIdent (mapMaybe ident (imps ++ own)) i
+                             else pure x
+                        _ => pure x
+             pure $ Bind fc x' b (compat !(apart imps own sc))
+      where
+        ident : Name -> Maybe Ident
+        ident (UN (Basic i)) = Just i
+        ident _ = Nothing
+    apart imps own ty = pure ty
 
-    bindImps : List (Name, RigCount, Maybe RawImp, RawImp) -> RawImp -> RawImp
-    bindImps [] ty = ty
-    bindImps ((n, c, Just def, t) :: ts) ty
-        = IPi vfc c (DefImplicit def) (Just n) t (bindImps ts ty)
-    bindImps ((n, c, Nothing, t) :: ts) ty
-        = IPi vfc c Implicit (Just n) t (bindImps ts ty)
-
-    -- Return method name, specialised method name, implicit name updates,
-    -- and method type. Also return how the method name should be updated
-    -- in later method types (specifically, putting implicits in)
-    topMethType : List (Name, RawImp) ->
-                  Name -> List (Name, RigCount, Maybe RawImp, RawImp) ->
-                  List Ident -> List Name -> List Name -> List Name ->
-                  Method ->
-                  Core ((Name, Name, List (Ident, Ident), RigCount, Maybe TotalReq, RawImp),
-                           List (Name, RawImp))
-    topMethType methupds impName methImps impsp imppnames pnames allmeths meth
-        = do -- Get the specialised type by applying the method to the
-             -- parameters
-             n <- inCurrentNS !(methName meth.nameVal)
-             let varsList = toList vars
-
-             -- Avoid any name clashes between parameters and method types by
-             -- renaming IBindVars in the method types which appear in the
-             -- parameters
-             let upds' = !(traverse (applyCon impName) allmeths)
-             let mty_in = substNames varsList upds' meth.val
-             (upds, mty_in) <- runStateT [] (renameIBinds impsp (findImplicits mty_in) mty_in)
-             -- Finally update the method type so that implicits from the
-             -- parameters are passed through to any earlier methods which
-             -- appear in the type
-             let mty_in = substNames varsList methupds mty_in
-
-             -- Substitute _ in for the implicit parameters, then
-             -- substitute in the explicit parameters.
-             let mty_iparams
-                   = substBindVars varsList
-                                (map (\n => (n, Implicit vfc False)) imppnames)
-                                mty_in
-             let mty_params
-                   = substNames varsList (zip pnames ps) mty_iparams
-             log "elab.implementation" 5 $ "Substitute implicits " ++ show imppnames ++
-                     " parameters " ++ show (zip pnames ps) ++
-                     " "  ++ show mty_in ++ " is " ++
-                     show mty_params
-
-             let mbase = bindImps methImps $
-                         bindConstraints vfc AutoImplicit cons $
-                         mty_params
-             let ibound = findImplicits mbase
-
-             mty <- bindTypeNamesUsed ifc ibound varsList mbase
-
-             log "elab.implementation" 3 $
-                     "Method " ++ show meth.nameVal ++ " ==> " ++
-                     show n ++ " : " ++ show mty
-             log "elab.implementation" 3 $ "    (initially " ++ show mty_in ++ ")"
-             log "elab.implementation" 5 $ "Updates " ++ show methupds
-             log "elab.implementation" 5 $ "From " ++ show mbase
-             log "elab.implementation" 3 $ "Name updates " ++ show upds
-             log "elab.implementation" 3 $ "Param names: " ++ show pnames
-             log "elab.implementation" 10 $ "Used names " ++ show ibound
-             let ibinds = map fst methImps
-             let methupds' = if isNil ibinds then []
-                             else [(n, impsApply (IVar vfc n)
-                                     (map (\x => (x, IBindVar vfc x)) ibinds))]
-
-             pure ((meth.nameVal, n, upds, meth.rig, meth.totReq, mty), methupds')
-
-    topMethTypes : List (Name, RawImp) ->
-                   Name -> List (Name, RigCount, Maybe RawImp, RawImp) ->
-                   List Ident ->
-                   List Name -> List Name -> List Name ->
-                   List Method ->
-                   Core (List (Name, Name, List (Ident, Ident), RigCount, Maybe TotalReq, RawImp))
-    topMethTypes upds impName methImps impsp imppnames pnames allmeths [] = pure []
-    topMethTypes upds impName methImps impsp imppnames pnames allmeths (m :: ms)
-        = do (m', newupds) <- topMethType upds impName methImps impsp imppnames pnames allmeths m
-             ms' <- topMethTypes (newupds ++ upds) impName methImps impsp imppnames pnames allmeths ms
-             pure (m' :: ms')
-
-    mkTopMethDecl : (Name, Name, List (Ident, Ident), RigCount, Maybe TotalReq, RawImp) -> ImpDecl
-    mkTopMethDecl (mn, n, upds, c, treq, mty)
-        = do let opts = if isJust $ findTotality opts_in
+    -- What the record gives for a field of the constructor, and the field's
+    -- value. A parent is searched for by the record, and by a method's type
+    -- where the type mentions it. A method's function is declared at its
+    -- field's type, and the record gives the function eta expanded over the
+    -- field's arguments, so that implicits get inserted in the right place.
+    implField : {scope : _} -> List Method -> Int -> (imps : List Name) ->
+                NestedNames scope -> Env Term scope ->
+                (Name, RigCount, PiInfo RawImp) -> Term scope ->
+                Core (RawImp -> RawImp, Core (Term scope))
+    implField _ idx imps nest given (_, _, AutoImplicit) ty
+        = pure (\f => IAutoApp vfc f (ISearch vfc),
+                checkTerm idx InType [] nest given (ISearch vfc) (gnf given ty))
+    implField declared _ imps _ given (meth, rig, _) field
+        = do n <- inCurrentNS !(methName meth)
+             ty <- apart imps (map fst (getArgs field)) field
+             let treq = findBy (\m => m.totReq <* guard (dropNS m.nameVal == meth)) declared
+             let opts = if isJust $ findTotality opts_in
                           then opts_in
                           else maybe opts_in (\t => Totality t :: opts_in) treq
-             IClaim $ MkFCVal vfc $ MkIClaimData c vis opts $ MkWithFCTyName EmptyFC (NoFC n) mty
+             idx <- undefinedEntry vfc n
+             declareType vars [] vfc vfc rig vis opts n idx given ty
+             let args = getArgs ty
+             let arg = mkLam args
+                         (impsApply (applyTo (IVar EmptyFC n) args)
+                                    (map (\i => (i, IVar vfc i)) imps))
+             pure (\f => IApp vfc f arg,
+                   pure (applyToFull vfc (Ref vfc Func (Resolved idx)) given))
 
-    -- Given the method type (result of topMethType) return the mapping from
-    -- top level method name to current implementation's method name
-    methNameUpdate : (Name, Name, t) -> Core (Name, Name)
-    methNameUpdate (UN mn, fn, _) = pure (UN mn, fn)
-    methNameUpdate (NS _ mn, fn, p) = methNameUpdate (mn, fn, p)
-    methNameUpdate (mn, fn, p) = pure (UN (Basic !(rootIdent mn)), fn) -- probably impossible
-
+    -- The mapping from a method's name to the implementation's function for it
+    methNameUpdate : (Name, Name) -> Core (Name, Name)
+    methNameUpdate (UN mn, fn) = pure (UN mn, fn)
+    methNameUpdate (NS _ mn, fn) = methNameUpdate (mn, fn)
+    methNameUpdate (mn, fn) = pure (UN (Basic !(rootIdent mn)), fn) -- probably impossible
 
     findMethName : List (Name, Name) -> FC -> Name -> Core Name
     findMethName ns fc n

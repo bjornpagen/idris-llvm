@@ -17,6 +17,7 @@ modules =
     Algebra.ZeroOneOmega,
     Core.AutoSearch,
     Core.Binary,
+    Core.Binary.Checked,
     Core.Binary.Prims,
     Core.Binary.Tables,
     Core.BuildKey,

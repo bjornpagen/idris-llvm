@@ -15,9 +15,10 @@ module Core.Evaluation
 ||| is a type and every one whose body every module sees or that Idris
 ||| proved ends, whichever module is main, an implementation kept folded
 ||| but where a match takes it apart, and over the live context what its
-||| visibility shows; or every one.
+||| visibility shows; or every one. The positivity check trusts what
+||| `assert_total` is given, so it unfolds what is visible but keeps that.
 public export
-data Unfolding = ByVisibility | ForTypes | Unrestricted
+data Unfolding = ByVisibility | ForTypes | Unrestricted | KeepsAssertions
 
 ||| Whether an evaluation runs every definition it unfolds (computing every
 ||| primitive, or only those every backend computes alike), or only those its
@@ -28,12 +29,15 @@ data Unfolding = ByVisibility | ForTypes | Unrestricted
 ||| would be the host's that runs the checker, not the runtime's (Chez's
 ||| `ash` shifts by any count, and one of 2^62 places exhausts its memory).
 |||
-||| Flattened into an 8-constructor pure enum so `Evaluation` is an unmanaged
+||| `RunsSharingLets` runs as `RunsAllPrimitives` and shares each `let`.
+|||
+||| Flattened into a pure enum so `Evaluation` is an unmanaged
 ||| inline product with zero heap allocation and zero RC traffic.
 public export
 data Running
   = RunsAllPrimitives
   | RunsSharedPrimitives
+  | RunsSharingLets
   | InlinesForTotalityEveryHole
   | InlinesForTotalityRelevantHoles
   | ReducesOnlyEveryHole
@@ -47,12 +51,14 @@ public export
 runsAll : Running -> Bool
 runsAll RunsAllPrimitives = True
 runsAll RunsSharedPrimitives = True
+runsAll RunsSharingLets = True
 runsAll _ = False
 
 ||| What an evaluation does with a `let` it meets (`Run.letHandling`): puts
 ||| its value in, at every use of its variable, running every definition;
 ||| keeps it, its variable standing for itself, only reducing; or, inlining
-||| for the totality check, shares it: its variable is its value wherever it
+||| for the totality check or reading a type back, shares it: its variable
+||| is its value wherever it
 ||| is evaluated, so every reduction is the value's, and the `let` is kept
 ||| for a read back, which reads the variable. Put in there, its value was
 ||| read back at every use, and a chain of lets each used twice by the next
@@ -79,6 +85,7 @@ public export
 delayedRunning : Running -> Running
 delayedRunning RunsAllPrimitives = ReducesOnlyEveryHole
 delayedRunning RunsSharedPrimitives = ReducesOnlyEveryHole
+delayedRunning RunsSharingLets = ReducesOnlyEveryHole
 delayedRunning InlinesForTotalityEveryHole = InlinesForTotalityEveryHole
 delayedRunning InlinesForTotalityRelevantHoles = InlinesForTotalityEveryHole
 delayedRunning ReducesOnlyEveryHole = ReducesOnlyEveryHole
@@ -96,6 +103,7 @@ public export
 writtenRunning : Running -> Running
 writtenRunning RunsAllPrimitives = ReducesTypesEveryHole
 writtenRunning RunsSharedPrimitives = ReducesTypesEveryHole
+writtenRunning RunsSharingLets = ReducesTypesEveryHole
 writtenRunning r = delayedRunning r
 
 ||| The four normalisers, by what each one's result is a normal form of.

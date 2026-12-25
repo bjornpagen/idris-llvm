@@ -151,7 +151,7 @@ Ord Ty where
 
 public export
 RelevanceKey : Type
-RelevanceKey = ((Name, Bool), List (Nat, List KeyNode))
+RelevanceKey = (Name, (Bool, Bool), List (Nat, List KeyNode))
 
 public export
 TypeArguments : Type
@@ -160,20 +160,102 @@ TypeArguments = List (List KeyNode)
 public export
 data LayoutVisit = Initial TypeArguments | Extended TypeArguments
 
+export
+Eq LayoutVisit where
+  Initial x == Initial y = x == y
+  Extended x == Extended y = x == y
+  _ == _ = False
+
+-- What a scan of one type does, in source order. Verdicts, visited marks
+-- and cuts depend on the path to the type, so none of them is kept.
 public export
-SumKey : Type
-SumKey = Either (List KeyNode) (Name, Either (List Ty) TypeArguments)
+data ScanStep : Type where
+  Asks   : {0 x : Name} -> Term [x] -> ScanStep
+  Visits : (Name, TypeArguments) -> List ClosedTerm -> List Name -> ScanStep
+  Unsettled : ScanStep
+
+-- All that lowering keeps about one type constructor. A scan, a walk and a layout
+-- write here, so read the record again after a step that may start one.
+public export
+record Family where
+  constructor MkFamily
+  kind      : Maybe SpecialTyCon
+  isInterface : Maybe Bool
+  functions : Maybe NatSet
+  mayHide   : Maybe Bool
+  hides     : SortedMap TypeArguments (Maybe Bool)
+  relevant  : SortedMap ((Bool, Bool), List (Nat, List KeyNode)) NatSet
+  scans     : SortedMap TypeArguments (List ClosedTerm, List ScanStep)
+  sums      : SortedMap (Either (List Ty) TypeArguments) Nat
+  written   : Maybe Nat
+
+public export total
+constToSwitchKey : Constant -> Maybe Integer
+constToSwitchKey (I n) = Just (cast n);   constToSwitchKey (I8 n) = Just (cast n);  constToSwitchKey (I16 n) = Just (cast n)
+constToSwitchKey (I32 n) = Just (cast n); constToSwitchKey (I64 n) = Just (cast n); constToSwitchKey (B8 n) = Just (cast n)
+constToSwitchKey (B16 n) = Just (cast n); constToSwitchKey (B32 n) = Just (cast n); constToSwitchKey (B64 n) = Just (cast n)
+constToSwitchKey (Ch c) = Just (cast (ord c)); constToSwitchKey _ = Nothing
+
+-- What a literal is compared by. A type of 256 values ends by itself.
+literalSize : Constant -> Nat
+literalSize (BI n) = cast (abs n)
+literalSize (I8 _) = 0
+literalSize (B8 _) = 0
+literalSize c = maybe (length (show c)) (cast . abs) (constToSwitchKey c)
+
+||| The largest literal of a key.
+export
+largest : Nat -> List KeyNode -> Nat
+largest = foldl (\most => \case Literal c => max most (literalSize c); _ => most)
+
+||| `before` is left when nodes are dropped from `after`. A literal past `written`, if given,
+||| also stands for every smaller one. No path of types is endless without two such steps.
+export total
+grows : (written : Maybe Nat) -> TypeArguments -> TypeArguments -> Bool
+grows written before after = before /= after && length before == length after && all id (zipWith embeds before after)
+  where
+    covers : KeyNode -> KeyNode -> Bool
+    covers (Literal x) (Literal y) = x == y || maybe False (\most => max most (literalSize x) < literalSize y) written
+    covers x y = x == y
+
+    embeds : List KeyNode -> List KeyNode -> Bool
+    embeds [] _ = True
+    embeds _ [] = False
+    embeds (x :: xs) (y :: ys) = if covers x y then embeds xs ys else embeds (x :: xs) ys
+
+-- An input container can hold a tree whose children use the same
+-- container at a larger type. The first embedding records that change.
+-- Only another extension of that very chain witnesses repeated growth.
+-- Exact cycles have already closed through the reserved layout.
+export
+visitLayout : (written : Maybe Nat) -> TypeArguments -> List LayoutVisit -> Either TypeArguments LayoutVisit
+visitLayout written args = walk (Initial args)
+  where
+    walk : LayoutVisit -> List LayoutVisit -> Either TypeArguments LayoutVisit
+    walk visit [] = Right visit
+    walk visit (Initial old :: rest) =
+      walk (if grows written old args then Extended args else visit) rest
+    walk visit (Extended old :: rest) =
+      if grows written old args then Left old else walk visit rest
+
+-- Keys that hold equal operands hold one: the first that was made.
+export
+sharedKey : SpecKey -> SortedMap Operand Operand -> (SpecKey, SortedMap Operand Operand)
+sharedKey (n, io, site, operands) seen =
+  let (kept, seen) = foldr {acc = (List Operand, SortedMap Operand Operand)} (\o, (kept, seen) => maybe (o :: kept, SortedMap.insert o o seen)
+        (\same => (same :: kept, seen)) (SortedMap.lookup o seen)) ([], seen) operands
+  in ((n, io, site, kept), seen)
 
 public export
 ApplyKey : Type
 ApplyKey = (Nat, Either (List KeyNode) (Ty, Bits8), Ty)
 
 export
-lookupSpec : SpecKey -> Specializations -> Maybe SpecStatus
+lookupSpec : (Name, k) -> NameMap (SortedMap k v) -> Maybe v
 lookupSpec (n, key) table = NameMap.lookup n table >>= SortedMap.lookup key
 
 export
-putSpec : SpecKey -> SpecStatus -> Specializations -> Specializations
+putSpec : Ord k => (Name, k) -> v -> NameMap (SortedMap k v) -> NameMap (SortedMap k v)
 putSpec (n, key) status table =
   let bucket = fromMaybe SortedMap.empty (NameMap.lookup n table)
   in NameMap.insert n (SortedMap.insert key status bucket) table
@@ -185,6 +267,40 @@ data ParamClass
   | PStaticCap ClosedTerm (List Ty)
   | PErased
   | PRuntime Ty OwnershipMode (Maybe ClosedTerm)
+
+-- One binder of a function's type as its call site classified it. The
+-- specialization key and the callee's parameter both come from this value.
+public export
+data ParamStep : Type where
+  Erase   : ParamStep
+  Const   : ClosedTerm -> ParamStep
+  Inert   : ClosedTerm -> ParamStep
+  Capture : ClosedTerm -> List Ty -> ParamStep
+  Absent  : ParamStep
+  Pass    : (keyed : Bool) -> RigCount -> ClosedTerm -> ParamStep
+  Unfixed : ClosedTerm -> ParamStep
+  Depend  : {x : Name} -> RigCount -> ClosedTerm -> Term [x] -> Either ClosedTerm (Maybe ClosedTerm) -> ParamStep
+
+public export
+record Params where
+  constructor MkParams
+  steps  : List (Name, ParamStep)
+  result : ClosedTerm
+
+export total
+before : (Name, ParamStep) -> Params -> Params
+before step = { steps $= (step ::) }
+
+export total
+stepKey : ParamStep -> Maybe StaticArg
+stepKey Erase                    = Just SAErased
+stepKey (Const v)                = Just (SAStatic v)
+stepKey (Inert v)                = Just (SAStatic v)
+stepKey (Capture tm caps)        = Just (SACap tm caps)
+stepKey Absent                   = Just SAUnbound
+stepKey (Pass keyed _ _)         = if keyed then Just (SARuntime Nothing) else Nothing
+stepKey (Unfixed _)              = Just (SARuntime Nothing)
+stepKey (Depend _ _ _ value)     = Just (either SAStatic SARuntime value)
 
 public export
 record PolyMember where
@@ -215,6 +331,16 @@ public export
 SpecStack : Type
 SpecStack = NameMap (List (List ArgGrowth))
 
+-- The enclosing function's type, opened as far as a case arm has needed it.
+-- `Open` keeps the rest of the type and the parameter value it was opened at,
+-- so the next arm opens again only what its refinement changed. `Settled`
+-- is the answer: whether an erased parameter's type has no constructor.
+public export
+data Opened : Type where
+  Raw     : ClosedTerm -> Opened
+  Open    : Term [x] -> (at : ClosedTerm) -> Opened -> Opened
+  Settled : Bool -> Opened
+
 -- Pattern matching and primitive admission consult the same lexical
 -- function, whether it is named or exposed inside a selector.
 public export
@@ -225,7 +351,8 @@ record FnScope where
   userCallFc  : Maybe FC
   diagCallFc  : Maybe FC
   inCovering  : Bool
-  curFnTy     : Maybe ClosedTerm
+  curFnNames  : List Name
+  curFnType   : Opened
   curFnArity  : Nat
 
 ||| Call-site origin split into runtime crash attribution (only carried when the
@@ -307,7 +434,6 @@ record CarrierInfo where
 public export
 record SeqCache where
   constructor MkSeqCache
-  modules : SortedMap ModuleIdent (Maybe Digest)
   owners : Maybe (SortedMap Namespace (List Name))
   ordinary : NameMap ()
   layouts : SortedMap (Name, Digest, Digest) (Name, ConsShape, CarrierInfo)
@@ -315,30 +441,29 @@ record SeqCache where
 
 public export
 emptySeqCache : SeqCache
-emptySeqCache = MkSeqCache empty Nothing NameMap.empty empty empty
+emptySeqCache = MkSeqCache Nothing NameMap.empty empty empty
 
 public export
 record LowerState where
   constructor MkLowerState
   scratchBuf  : Buffer
   nextSum     : Nat
-  sumIdMap    : SortedMap SumKey Nat
+  polySums    : SortedMap (List KeyNode) Nat
   openSums    : NameMap (List LayoutVisit)
   sumInfos    : IntMap SumInfo
   closTable   : ClosTable
   nextFn      : Nat
   fnMap       : StringMap SpecStatus
   instances   : Specializations
+  operandMap  : SortedMap Operand Operand
   fnGraphs    : IntMap FnGraph
   actionFlows : StringMap ActionFlow
   specStack   : SpecStack
   userMods    : List ModuleIdent
   activeFn    : FnScope
-  relParamMap : SortedMap RelevanceKey NatSet
+  families    : NameMap Family
+  openings    : NameMap Opening
   fnRelParamMap : NameMap (Maybe (Nat, NatSet))
-  hoParamMap  : NameMap NatSet
-  mayExistentialMap : NameMap Bool
-  existentialMap    : SortedMap (Name, TypeArguments) Bool
   trustedMap  : NameMap Bool
   traceLower  : Bool
   polyTys          : IntMap ClosedTerm
@@ -353,20 +478,38 @@ record LowerState where
   ioUnwrapFnMap    : NameMap (Maybe IOUnwrapKind)
   ioBindFnMap      : NameMap (Maybe IOBindSpec)
   inlineAcyclicMap : NameMap Bool
-  constructorTypes : NameMap ClosedTerm
+  constructorTypes : NameMap (Maybe ClosedTerm)
   seqCache : SeqCache
 
 export
 initialLowerState : Buffer -> List ModuleIdent -> Bool -> RustRegistry -> LowerState
 initialLowerState buf mods tracing imports =
-  MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty
-    empty empty NameMap.empty mods (MkFnScope True False Nothing Nothing False Nothing 0)
-    empty NameMap.empty NameMap.empty NameMap.empty empty NameMap.empty tracing empty empty empty empty
+  MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty
+    empty empty NameMap.empty mods (MkFnScope True False Nothing Nothing False [] (Settled False) 0)
+    NameMap.empty NameMap.empty NameMap.empty NameMap.empty tracing empty empty empty empty
     imports NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty
     NameMap.empty NameMap.empty NameMap.empty emptySeqCache
 
 public export
 data LSt : Type where
+
+export
+family : {auto ls : Ref LSt LowerState} -> Name -> Core Family
+family fullN = do
+  let Nothing = NameMap.lookup fullN (!(get LSt)).families | Just known => pure known
+  let new = MkFamily (classifyTyConName fullN) Nothing Nothing Nothing empty empty empty empty Nothing
+  update LSt { families $= NameMap.insert fullN new }
+  pure new
+
+export
+note : {auto ls : Ref LSt LowerState} -> Name -> (Family -> Family) -> Core ()
+note fullN f = family fullN >>= \fam => update LSt { families $= NameMap.insert fullN (f fam) }
+
+||| An answer that is worked out when it is first asked for.
+export
+noted : {auto ls : Ref LSt LowerState} -> Maybe a -> (a -> Family -> Family) -> Name -> Core a -> Core a
+noted (Just known) _ _ _ = pure known
+noted Nothing keep fullN compute = do res <- compute; note fullN (keep res); pure res
 
 public export
 LowerM : Type -> Type
@@ -377,8 +520,8 @@ LowerM a = {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
 public export
 record LowerCallbacks where
   constructor MkCallbacks
-  cbEnsureFn    : {0 vs : Scope} -> FC -> Name -> List StaticArg -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
-  cbEnsureFnIO  : {0 vs : Scope} -> FC -> Name -> List StaticArg -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
+  cbEnsureFn    : {0 vs : Scope} -> FC -> Name -> Params -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
+  cbEnsureFnIO  : {0 vs : Scope} -> FC -> Name -> Params -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
   cbLowerExpr   : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars -> Ty ->
                   FnBuilder -> LowerM (UOpId, FnBuilder)
   cbLowerTail   : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars ->
@@ -447,7 +590,7 @@ staticArgSize (SACap tm _)  = termSize tm
 -- Substitution often leaves only a constructor spine. Such terms read
 -- back unchanged except for expansion of indexed names. A local under
 -- a binder still needs readback to restore its level and location.
-data Readback = Unchanged | ExpandNames | Evaluate
+data Readback = Unchanged | ExpandNames | Relocate | Evaluate
 
 nameWork : Name -> Readback
 nameWork (Resolved _) = ExpandNames
@@ -457,9 +600,11 @@ combineWork : Readback -> Readback -> Readback
 combineWork Unchanged b = b
 combineWork a Unchanged = a
 combineWork ExpandNames ExpandNames = ExpandNames
-combineWork _ _ = Evaluate
+combineWork Evaluate _ = Evaluate; combineWork _ Evaluate = Evaluate
+combineWork _ _ = Relocate
 
 readbackWork : (applied : Bool) -> Term vars -> Readback
+readbackWork False (Local {}) = Relocate
 readbackWork _ (App _ f x) = case readbackWork True f of
   Evaluate => Evaluate
   work => combineWork work (readbackWork False x)
@@ -481,33 +626,42 @@ readbackWork False (Bind _ _ (Pi _ _ _ dom) cod) = case readbackWork False dom o
   work => combineWork work (readbackWork False cod)
 readbackWork _ _ = Evaluate
 
-public export
-normaliseTypeTerm : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
-normaliseTypeTerm tm = case readbackWork False tm of
+-- Whether an argument put in a type can be evaluated or dropped there.
+export
+computes : Term vars -> Bool
+computes (Local {}) = True; computes (TDelayed _ _ t) = computes t
+computes tm = case readbackWork False tm of Evaluate => True; _ => False
+
+-- The one evaluation of lowering. Case trees match a type constructor by its
+-- resolved name, and lowering's own terms hold full names.
+export
+evaluateIn : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Evaluation -> (seen : Defs -> Defs) -> Env Term vs -> Term vs -> Core (NF vs)
+evaluateIn ev seen env tm = toResolvedNames tm >>= nfOpts ev (seen !(get Ctxt)) env
+
+-- A term's head opens by the definitions `seen` leaves, its parts by none.
+export
+readBy : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Evaluation -> (seen : Defs -> Defs) -> Env Term vs -> Term vs -> Core (Term vs)
+readBy ev seen env tm = evaluateIn ev seen env tm >>= quote (clearDefs !(get Ctxt)) env >>= toFullNames
+
+||| A closed type with its head opened. At `clearDefs`, as read inside another type.
+export
+readTypeBy : {auto c : Ref Ctxt Defs} -> (seen : Defs -> Defs) -> ClosedTerm -> Core ClosedTerm
+readTypeBy seen tm = case readbackWork False tm of
   Unchanged => pure tm
   ExpandNames => toFullNames tm
-  Evaluate => do
-    defs <- get Ctxt
-    v <- nfOpts (evaluationOf OfNormaliseTypes) defs Env.empty tm
-    quote (clearDefs defs) Env.empty v >>= toFullNames
+  _ => readBy (evaluationOf OfNormaliseTypes) seen Env.empty tm
+
+public export
+normaliseTypeTerm : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
+normaliseTypeTerm = readTypeBy id
 
 public export
 unfoldPiSpine : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Env Term vs -> Term vs -> Core (Term vs)
-unfoldPiSpine env tm = do
-  defs <- get Ctxt
-  v <- nfOpts (evaluationOf OfNormaliseTypes) defs env tm
-  t <- quote (clearDefs defs) env v
-  case t of
-    Bind fc x b@(Pi {}) sc => Bind fc x b <$> unfoldPiSpine (b :: env) sc
-    _ => pure t
+unfoldPiSpine env tm = evaluateIn (evaluationOf OfNormaliseTypes) id env tm >>= quoteSpine !(get Ctxt) env
 
 public export
 normaliseIn : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Env Term vs -> Term vs -> Core (Term vs)
-normaliseIn env tm = do
-  defs <- get Ctxt
-  tmR <- toResolvedNames tm
-  v <- nfOpts withAll defs env tmR
-  quote (clearDefs defs) env v >>= toFullNames
+normaliseIn = readBy withAll id
 
 public export
 normaliseFullTerm : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
@@ -519,7 +673,6 @@ evalClosedNat (Ref _ (DataCon _ _) dn)           = case knownRoot (dropAllNS dn)
 evalClosedNat (App _ (Ref _ (DataCon _ _) dn) x) = case knownRoot (dropAllNS dn) of Just KS => (+ 1) <$> evalClosedNat x; _ => Nothing
 evalClosedNat (App _ (Ref _ Func fn) x)          = case knownRoot (dropAllNS fn) of Just KintegerToNat => evalClosedNat x; Just Kprim__integerToNat => evalClosedNat x; _ => Nothing
 evalClosedNat (PrimVal _ (BI n))                 = if n >= 0 then Just n else Nothing
-evalClosedNat (Erased _ (Dotted t))              = evalClosedNat t
 evalClosedNat (As _ _ _ p)                       = evalClosedNat p
 evalClosedNat _                                  = Nothing
 
@@ -535,10 +688,7 @@ closedNatBound tm = case evalClosedNat tm of
 public export
 normaliseHead : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
 normaliseHead rawTy = do
-  rawR <- case getFn rawTy of
-            Ref _ Func _ => toResolvedNames rawTy
-            _            => pure rawTy
-  ty0 <- normaliseTypeTerm rawR
+  ty0 <- normaliseTypeTerm rawTy
   case getFn ty0 of
     Ref _ Func _ => normaliseFullTerm ty0
     _            => pure ty0
@@ -584,9 +734,10 @@ mkNS : {auto c : Ref Ctxt Defs} -> List String -> Core Namespace
 mkNS segs = unsafeFoldNamespace . reverse <$> traverse intern segs
 
 public export
-isInterfaceTyCon : {auto s : Ref Syn SyntaxInfo} -> Name -> Core Bool
-isInterfaceTyCon nm = (\syn => not (isNil (lookupName nm syn.ifaces))) <$> get Syn
+isInterfaceTyCon : {auto s : Ref Syn SyntaxInfo} -> {auto ls : Ref LSt LowerState} -> Name -> Family -> Core Bool
+isInterfaceTyCon nm fam = noted fam.isInterface (\b => { isInterface := Just b }) nm ((\syn => not (isNil (lookupName nm syn.ifaces))) <$> get Syn)
 
+export
 fcModuleIdent : FC -> Maybe ModuleIdent
 fcModuleIdent (MkFC (PhysicalIdrSrc mi) _ _)        = Just mi
 fcModuleIdent (MkVirtualFC (PhysicalIdrSrc mi) _ _) = Just mi
@@ -624,28 +775,21 @@ export
 functionScope : Name -> GlobalDef -> CallOrigin -> ClosedTerm -> Nat -> FnScope
 functionScope n def origin ty arity =
   let coveringFn = case def.totality.isCovering of IsCovering => True; _ => False
-  in MkFnScope origin.inUser (isDecEqCoreNS n) origin.crashFc origin.diagFc coveringFn (Just ty) arity
+  in MkFnScope origin.inUser (isDecEqCoreNS n) origin.crashFc origin.diagFc coveringFn (names ty) (Raw ty) arity
+  where
+    names : Term vars -> List Name
+    names (Bind _ x (Pi {}) sc) = x :: names sc
+    names _ = []
 
 public export total
 pickCallFc : LowerState -> FC -> FC -> FC
 pickCallFc st fc rfc = if rfc == EmptyFC || (isUserFC st.userMods fc && not (isUserFC st.userMods rfc)) then fc else rfc
 
--- Drop the root so transparent wrappers do not count as growth. Node
--- boundaries prevent a name or literal from matching another's spelling.
-export total
-properSubterm : List KeyNode -> List KeyNode -> Bool
-properSubterm small (_ :: children) = seek children
-  where
-    seek : List KeyNode -> Bool
-    seek [] = False
-    seek xs@(_ :: rest) = isPrefixOf small xs || seek rest
-properSubterm _ [] = False
-
 ||| Index the active path by exact name. Within a name each slot keeps
 ||| the longest chain, even when a nearer embedding has a shorter one.
 public export total
-enterSpecialization : Name -> List (StaticArg, Operand) -> SpecStack -> Either (Nat, StaticArg, StaticArg) SpecStack
-enterSpecialization nm sArgs stack = do
+enterSpecialization : (written : Maybe Nat) -> Name -> List (StaticArg, Operand) -> SpecStack -> Either (Nat, StaticArg, StaticArg) SpecStack
+enterSpecialization written nm sArgs stack = do
   let active = fromMaybe [] (NameMap.lookup nm stack)
   row <- slots 0 sArgs active
   Right (NameMap.insert nm (row :: active) stack)
@@ -655,8 +799,7 @@ enterSpecialization nm sArgs stack = do
     choose : Nat -> List KeyNode -> Maybe ArgGrowth -> List ArgGrowth -> Maybe ArgGrowth
     choose size key best [] = best
     choose size key best (p :: _) =
-      if p.termNodes > 0 && p.termNodes < size && maybe True (\b => p.chainDepth > b.chainDepth) best
-         && properSubterm p.subKey key
+      if p.termNodes > 0 && size > 0 && maybe True (\b => p.chainDepth > b.chainDepth) best && grows written [p.subKey] [key]
         then Just p else best
 
     slots : Nat -> List (StaticArg, Operand) -> List (List ArgGrowth) -> Either (Nat, StaticArg, StaticArg) (List ArgGrowth)

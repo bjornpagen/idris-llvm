@@ -165,17 +165,15 @@ mutual
                         then throw (UndefinedName fc n)
                         else throw $ GenericMsg fc "\{show n} does not match expected type"
               | ts => throw $ AmbiguousName fc (map fst ts)
-           tynf <- nf defs Env.empty gdef.type
-           -- #899 we need to make sure that type & data constructors are marked
-           -- as such so that the coverage checker actually uses the matches in
-           -- `impossible` branches to generate parts of the case tree.
-           -- When `head` is `Func`, the pattern will be marked as forced and
-           -- the coverage checker will considers that all the cases have been
-           -- covered!
+           -- #899 type & data constructors are marked as such, so that the
+           -- coverage checker splits on them. An argument with any other head
+           -- says nothing of its value, so it stands for every value.
            let nameType = getDefNameType gdef
-           processArgs (isJust $ isCon nameType)
-                       (Ref fc nameType (Resolved i))
-                       tynf exps autos named
+           let con = isJust (isCon nameType)
+           let True = con || isNothing mty
+                | False => nextVar fc
+           tynf <- nf defs Env.empty gdef.type
+           processArgs con (Ref fc nameType (Resolved i)) tynf exps autos named
 
   mkTerm : {auto c : Ref Ctxt Defs} ->
            {auto s : Ref Syn SyntaxInfo} ->
@@ -201,8 +199,7 @@ mutual
         = go fn exps (MkFCVal fc arg :: autos) named
       go (INamedApp fc fn nm arg) exps autos named
         = go fn exps autos ((nm, MkFCVal fc arg) :: named)
-      go (IMustUnify fc r tm) exps autos named
-        = Erased fc . Dotted <$> go tm exps autos named
+      go (IMustUnify fc _ _) _ _ _ = nextVar fc
       go (IPrimVal fc c) _ _ _
           = do let tm = PrimVal fc c
                True <- isValidPrimType

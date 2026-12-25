@@ -526,7 +526,6 @@ firstOrder False (PrimVal _ (PrT WorldType)) = False
 firstOrder False (PrimVal _ (PrT _)) = True
 firstOrder False (Local {}) = True
 firstOrder app (As _ _ _ p) = firstOrder app p
-firstOrder app (Erased _ (Dotted t)) = firstOrder app t
 firstOrder _ (Ref _ (TyCon _) tn) = isFirstOrderTyHead tn
 firstOrder _ (App _ f a) = firstOrder True f && firstOrder False a
 firstOrder _ _ = False
@@ -799,28 +798,28 @@ universalArg _ = Nothing
 covering
 walkHeadPi : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
              {auto ls : Ref LSt LowerState} ->
-             Maybe (List StaticArg) -> Name -> Nat -> Core (Maybe (List Bool))
+             Maybe (List StaticArg) -> Name -> Nat -> Core (Maybe Params)
 walkHeadPi mSas rawN ar = do
   fullN <- toFullNames rawN
   defs <- get Ctxt
   Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => pure Nothing
   go ar gd.type mSas
   where
-    go : Nat -> ClosedTerm -> Maybe (List StaticArg) -> Core (Maybe (List Bool))
+    go : Nat -> ClosedTerm -> Maybe (List StaticArg) -> Core (Maybe Params)
     go Z _ (Just (_ :: _)) = pure Nothing
-    go Z _ _ = pure (Just [])
+    go Z ty _ = pure (Just (MkParams [] ty))
     go (S k) raw sas = do
-      Bind fc _ (Pi _ rig _ dom) cod <- normaliseHead raw | _ => pure Nothing
+      Bind fc x (Pi _ rig _ dom) cod <- normaliseHead raw | _ => pure Nothing
       Right slot <- classifyPiSlot rig dom cod | Left _ => pure Nothing
       case slot of
-        SlotRuntime => map (False ::) <$> go k (subst (Erased fc Placeholder) cod) sas
+        SlotRuntime => map (before (x, Pass False rig dom)) <$> go k (subst (Erased fc Placeholder) cod) sas
         SlotErased => do
           Just Universal <- pure (universalArg dom) | Nothing => pure Nothing
           case sas of
             -- Keep each open type neutral and distinct while classifying the remaining slots.
-            Nothing => map (True ::) <$> go k (subst (Ref fc Bound (MN (known Kx) (cast k))) cod) Nothing
-            Just (SAStatic v :: rest) => map (True ::) <$> go k (subst v cod) (Just rest)
-            Just (SAErased :: rest) => map (True ::) <$> go k (subst (Erased fc Placeholder) cod) (Just rest)
+            Nothing => let hole = Ref fc Bound (MN (known Kx) (cast k)) in map (before (x, Const hole)) <$> go k (subst hole cod) Nothing
+            Just (SAStatic v :: rest) => map (before (x, Const v)) <$> go k (subst v cod) (Just rest)
+            Just (SAErased :: rest) => map (before (x, Erase)) <$> go k (subst (Erased fc Placeholder) cod) (Just rest)
             _ => pure Nothing
         _ => pure Nothing
 
@@ -828,13 +827,13 @@ walkHeadPi mSas rawN ar = do
 ||| Reuses `walkHeadPi` (`FnSig.classifyPiSlot`) as its sole authority.
 export covering
 expandErasedStaticArgs : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-                         {auto ls : Ref LSt LowerState} -> Name -> List StaticArg -> Core (Maybe (List StaticArg))
+                         {auto ls : Ref LSt LowerState} -> Name -> List StaticArg -> Core (Maybe Params)
 expandErasedStaticArgs rawN sas = do
   fullN <- toFullNames rawN
   defs <- get Ctxt
   Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => pure Nothing
   let PMDef _ pmArgs _ = gd.definition | _ => pure Nothing
-  map (const sas) <$> walkHeadPi (Just sas) fullN (length pmArgs)
+  walkHeadPi (Just sas) fullN (length pmArgs)
 
 ||| Extract and pair erased call arguments via `walkHeadPi` (`FnSig.classifyPiSlot`).
 covering
@@ -843,8 +842,8 @@ extractErasedArgs : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
                     Maybe (List StaticArg) -> Name -> List (Term vs) -> LocalEnv vs ->
                     Core (Maybe (List ErasedArg))
 extractErasedArgs mSas fullN args lenv = do
-  Just flags <- walkHeadPi mSas fullN (length args) | Nothing => pure Nothing
-  go flags args mSas
+  Just params <- walkHeadPi mSas fullN (length args) | Nothing => pure Nothing
+  go (map (isJust . stepKey . snd) params.steps) args mSas
   where
     go : List Bool -> List (Term vs) -> Maybe (List StaticArg) -> Core (Maybe (List ErasedArg))
     go [] [] (Just []) = pure (Just [])
@@ -934,7 +933,6 @@ parseTermFO rName depth _ (Local _ _ idx _) =
   pure $ maybe (reject rName RjUnsupportedShape "out-of-scope local variable") (Right . PVar) (binderPos depth idx)
 parseTermFO _ _ False (PrimVal _ c) = pure (Right (PConst c))
 parseTermFO rName depth inErased (As _ _ _ p) = parseTermFO rName depth inErased p
-parseTermFO rName depth inErased (Erased _ (Dotted t)) = parseTermFO rName depth inErased t
 parseTermFO rName _ True _ = pure (reject rName (RjTypeSpecialized 0) "specialized erased argument")
 parseTermFO rName depth False tm = case unwindApp tm of
   (Ref _ (DataCon _ _) cn, args) => toFullNames cn >>= \fullC => splitHead KCon fullC args
@@ -951,9 +949,9 @@ parseTermFO rName depth False tm = case unwindApp tm of
 
     splitHead : AppKind -> Name -> List (Term vs) -> Core (Either RewriteReject FOPat)
     splitHead kind fullN args = do
-      Just erFlags <- walkHeadPi Nothing fullN (length args)
+      Just params <- walkHeadPi Nothing fullN (length args)
         | Nothing => pure (reject rName RjUnsupportedShape ("unable to classify first-order slots of " ++ show fullN))
-      Right (erPs, rtPs) <- splitArgs erFlags args | Left err => pure (Left err)
+      Right (erPs, rtPs) <- splitArgs (map (isJust . stepKey . snd) params.steps) args | Left err => pure (Left err)
       pure (Right (PApp kind fullN erPs rtPs))
 
 covering
@@ -979,11 +977,6 @@ checkPureHeadClosure rName starts = do
         | Nothing => pure (reject rName (RjImpureHead fullN) ("unknown head " ++ show fullN))
       pure (if checkOne fullN gd then Right (keys (refersTo gd))
             else reject rName (RjImpureHead fullN) ("impure or partial head " ++ show fullN))
-
-fcSourceMod : FC -> Maybe ModuleIdent
-fcSourceMod (MkFC (PhysicalIdrSrc mi) _ _)        = Just mi
-fcSourceMod (MkVirtualFC (PhysicalIdrSrc mi) _ _) = Just mi
-fcSourceMod _                                     = Nothing
 
 mutual
   piRefs : PiInfo (Term vs) -> List Name
@@ -1021,17 +1014,17 @@ checkLocalRewriteAuthority : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt Lowe
 checkLocalRewriteAuthority rName ruleDef lhsHead allHeads = do
   defs <- get Ctxt
   st <- get LSt
-  Just owner <- pure (fcSourceMod ruleDef.location)
+  Just owner <- pure (fcModuleIdent ruleDef.location)
     | Nothing => pure (reject rName (RjImportedAuthority rName) "missing rewrite rule source")
   let external = mapMaybe (\l => if isNothing l.localSource then Just l.ident else Nothing) defs.allImported
       local : Name -> GlobalDef -> Bool
-      local n gd = fcSourceMod gd.location == Just owner &&
+      local n gd = fcModuleIdent gd.location == Just owner &&
                    not (any (\mi => isPrefixOf (reverse (unsafeUnfoldNamespace (miAsNamespace mi)))
                                                (reverse (nameNS n))) external)
       allowed : Name -> GlobalDef -> Bool
       allowed n gd = local n gd || case gd.definition of
         Builtin _ => True
-        _ => fcSourceMod gd.location == Just (nsAsModuleIdent builtinNS) && case gd.definition of
+        _ => fcModuleIdent gd.location == Just (nsAsModuleIdent builtinNS) && case gd.definition of
           TCon {} => n == NS builtinNS (knownUN KEqual)
           DCon {} => n == NS builtinNS (knownUN KRefl)
           PMDef {} => isAnyEqTyCon n

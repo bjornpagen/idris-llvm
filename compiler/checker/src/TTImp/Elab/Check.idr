@@ -6,6 +6,7 @@ module TTImp.Elab.Check
 -- reading and writing elaboration state
 
 import Core.Env
+import Core.GetType
 import Core.Normalise
 import Core.Unify
 import Core.Value
@@ -21,8 +22,6 @@ import Libraries.Data.NameMap
 import Libraries.Data.UserNameMap
 import Libraries.Data.WithDefault
 
-import Libraries.Data.List.SizeOf
-
 import Libraries.Data.VarSet
 
 %default covering
@@ -30,18 +29,16 @@ import Libraries.Data.VarSet
 public export
 data ElabMode = InType | InLHS RigCount | InExpr | InTransform
 
--- Reading a pattern needs its constructors. A type can compute during
--- conversion. A live application must keep the formation of the dictionary
+-- A pattern's literal is its value already (`checkApp`). A type can compute
+-- during conversion. A live application must keep the formation of the dictionary
 -- and the invocation of its method, even if readback would give a constant.
 export total
-readLiteralAt : ElabMode -> Term vs -> (LiteralSite -> Core (Term vs)) -> Core (Term vs)
-readLiteralAt (InLHS _) _ read = read OnLeftHandSide
-readLiteralAt InType _ read = read InTerm
-readLiteralAt InExpr tm _ = pure tm
-readLiteralAt InTransform tm _ = pure tm
+readLiteralAt : ElabMode -> Term vs -> Core (Term vs) -> Core (Term vs)
+readLiteralAt InType _ read = read
+readLiteralAt _ tm _ = pure tm
 
 export total
-0 preservesApplication : (tm : Term vs) -> (read : LiteralSite -> Core (Term vs)) ->
+0 preservesApplication : (tm : Term vs) -> (read : Core (Term vs)) ->
                          readLiteralAt InExpr tm read = pure tm
 preservesApplication _ _ = Refl
 
@@ -165,9 +162,11 @@ record EState (vars : Scope) where
   marks : List Name
                   -- the holes standing for arguments the patterns leave to
                   -- unification (`leftToUnification`)
-  unified : Unified
-                  -- where those holes stand in the pattern, read by
-                  -- `checkBindHere` before their solutions are put in
+  unified : (Bool, Unified)
+                  -- whether an expression stands where no pattern can
+                  -- (`checkDots`), and where those holes stand in the
+                  -- pattern, read by `checkBindHere` before their solutions
+                  -- are put in
 
   unambiguousNames : UserNameMap (Name, Int, GlobalDef)
                   -- Mapping from userNameRoot to fully resolved names.
@@ -194,7 +193,7 @@ initEStateSub n env sub = MkEState
     , saveHoles = empty
     , unambiguousNames = empty
     , marks = []
-    , unified = noneUnified
+    , unified = (False, noneUnified)
     }
 
 export
@@ -280,7 +279,7 @@ strengthenedEState {n} {vars} c e fc env
              ynf <- normaliseHoles defs env y
              case (shrinkPi p (Drop Refl),
                    removeArg xnf,
-                   shrink ynf (Drop Refl)) of
+                   shrinkType ynf (Drop Refl)) of
                (Just p', Just x', Just y') =>
                     pure (f, NameBinding fc c p' x' y')
                _ => throw (BadUnboundImplicit fc env f y)
@@ -290,7 +289,7 @@ strengthenedEState {n} {vars} c e fc env
              znf <- normaliseHoles defs env z
              case (shrinkPi p (Drop Refl),
                    shrink xnf (Drop Refl),
-                   shrink ynf (Drop Refl),
+                   shrinkType ynf (Drop Refl),
                    shrink znf (Drop Refl)) of
                (Just p', Just x', Just y', Just z') =>
                     pure (f, AsBinding c p' x' y' z')
@@ -438,12 +437,10 @@ searchVar : {vars : _} ->
             Env Term vars -> NestedNames vars -> Name -> Term vars -> Core (Term vars)
 searchVar fc rig def env nest n ty
     = do defs <- get Ctxt
-         (vars' ** (bind, env')) <- envHints (keys (localHints defs)) env
-         -- Initial the search with an environment which binds the applied
-         -- local hints
-         (_, tm) <- newSearch fc rig def env' n
-                              (weakenNs (mkSizeOf vars') ty)
-         pure (bind tm)
+         -- The type alone binds the applied local hints: the search tries
+         -- them, and only its result, which leaves out those it does not
+         -- use, is a part of the program.
+         snd <$> newSearch fc rig def env n !(foldlC bindHint ty (keys (localHints defs)))
   where
     useVars : {vars : _} ->
               List (Term vars) -> Term vars -> Term vars
@@ -465,27 +462,17 @@ searchVar fc rig def env nest n ty
                                          then Just t
                                          else find x xs
 
-    envHints : List Name -> Env Term vars ->
-               Core (vars' ** (Term (vars' ++ vars) -> Term vars, Env Term (vars' ++ vars)))
-    envHints [] env = pure (Scope.empty ** (id, env))
-    envHints (n :: ns) env
-        = do (vs ** (f, env')) <- envHints ns env
-             let Just (nestn, argns, tmf) = find !(toFullNames n) (names nest)
-                 | Nothing => pure (vs ** (f, env'))
+    bindHint : Term vars -> Name -> Core (Term vars)
+    bindHint sc n
+        = do let Just (nestn, _, tmf) = find !(toFullNames n) (names nest)
+                 | Nothing => pure sc
              let n' = maybe n id nestn
              defs <- get Ctxt
              Just ndef <- lookupCtxtExact n' (gamma defs)
-                 | Nothing => pure (vs ** (f, env'))
-             let nt = getDefNameType ndef
-             let s = mkSizeOf vs
-             let app' = weakenNs s (tmf fc nt)
-             let ty = ndef.type
-             let tyenv = useVars (getArgs app') (embed ty)
-             let binder = Let fc top app' tyenv
-             varn <- toFullNames n'
-             pure ((varn :: vs) **
-                    (\t => f (Bind fc varn binder t),
-                       binder :: env'))
+                 | Nothing => pure sc
+             let app = tmf fc (getDefNameType ndef)
+             let tyenv = useVars (getArgs app) (embed ndef.type)
+             pure (Bind fc !(toFullNames n') (Let fc top app tyenv) (weaken sc))
 
 -- Elaboration info (passed to recursive calls)
 public export
@@ -731,24 +718,21 @@ checkExp : {vars : _} ->
 checkExp rig elabinfo env fc tm got (Just exp)
     = do vs <- convertWithLazy True fc elabinfo env got exp
          case constraints vs of
-              Nothing => case addLazy vs of
-                         NoLazy => do logTerm "elab" 5 "Solved" tm
-                                      pure (tm, got)
-                         AddForce r => do logTerm "elab" 5 "Force" tm
-                                          logGlue "elab" 5 "Got" got
-                                          logGlue "elab" 5 "Exp" exp
-                                          pure (TForce fc r tm, exp)
-                         AddDelay r => do ty <- getTerm got
-                                          logTerm "elab" 5 "Delay" tm
-                                          pure (TDelay fc (MkDelaying r ByElaborator) ty tm, exp)
+              Nothing => do logTerm "elab" 5 "Solved" tm
+                            coerced tm (addLazy vs)
               Just cs =>
                     do logTerm "elab" 5 "Not solved" tm
                        cty <- getTerm exp
                        ctm <- newConstant fc rig env tm cty cs
                        dumpConstraints "elab" 5 False
-                       case addLazy vs of
-                            NoLazy => pure (ctm, got)
-                            AddForce r => pure (TForce fc r tm, exp)
-                            AddDelay r => do ty <- getTerm got
-                                             pure (TDelay fc (MkDelaying r ByElaborator) ty tm, exp)
+                       coerced ctm (addLazy vs)
+  where
+    delayed : LazyReason -> Term vars -> Glued vars -> Core (Term vars, Glued vars)
+    delayed r tm ty = pure (TDelay fc (MkDelaying r ByElaborator) !(getTerm ty) tm, exp)
+
+    coerced : (same : Term vars) -> AddLazy -> Core (Term vars, Glued vars)
+    coerced same NoLazy = pure (same, got)
+    coerced _ (AddForce r) = pure (TForce fc r tm, exp)
+    coerced _ (AddDelay r) = delayed r tm got
+    coerced _ (Redelay r r') = delayed r' (TForce fc r tm) !(getType env (TForce fc r tm))
 checkExp rig elabinfo env fc tm got Nothing = pure (tm, got)

@@ -17,19 +17,20 @@ export
 registerDot : {vars : _} ->
               {auto c : Ref Ctxt Defs} ->
               {auto u : Ref UST UState} ->
+              {auto e : Ref EST (EState vars)} ->
               RigCount -> Env Term vars ->
               FC -> DotReason ->
               Term vars -> Glued vars ->
               Core (Term vars, Glued vars)
 registerDot rig env fc reason wantedTm gexpty
     = do nm <- genName (known KdotTm)
+         update EST $ leftToUnification (InLHS rig) nm
          expty <- getTerm gexpty
          metaval <- metaVar fc rig env nm expty
          addDot fc env nm wantedTm reason metaval
-         let tm = case reason of
-                    UserDotted => Erased fc (Dotted metaval)
-                    _ => metaval
-         pure (tm, gexpty)
+         let UserDotted = reason | _ => pure (metaval, gexpty)
+         update UST { openDots $= (<|> Just []) }
+         pure (Erased fc (Dotted metaval), gexpty)
 
 export
 checkDot : {vars : _} ->

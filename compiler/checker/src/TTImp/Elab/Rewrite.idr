@@ -86,7 +86,7 @@ elabRewrite loc env expected rulety
          logTerm "elab.rewrite" 5 "Rewritten to" rwexp_sc
 
          let pred = Bind loc parg (Lam loc top Explicit
-                          !(quoteCleared defs env lty))
+                          !(quoteType defs env lty))
                           (refsToLocals (Add parg parg None) rwexp_sc)
          gpredty <- getType env pred
          predty <- getTerm gpredty

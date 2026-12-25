@@ -387,7 +387,7 @@ caseBlock {vars} rigc elabinfo fc nest env opts scr scrtm scrty caseRig alts exp
          -- pretty much unreadable!
          casefnty <- normaliseSizeLimit defs 10 Env.empty casefnty
          (casefnty, taking) <- takenAs splitOn casefnty
-         (erasedargs, _) <- findErased casefnty
+         erasedargs <- findErased casefnty
 
          logEnv "elab.case" 10 "Case env" env
          logTermNF "elab.case" 2 ("Case function type: " ++ show casen) Env.empty casefnty
@@ -625,10 +625,10 @@ checkCaseDelayed rig elabinfo nest env fc opts scr scrty_in alts exp
            log "elab.case" 5 $ "Checking " ++ show scr ++ " at " ++ show chrig
 
            (scrtm_in, gscrty, caseRig) <- recover [dl, e]
-              (do c <- runDelays (const True) $ check chrig elabinfo nest env scr (Just (gnf env scrtyv))
+              (do c <- runDelays {keep = pure . needsType} (const True) $ check chrig elabinfo nest env scr (Just (gnf env scrtyv))
                   pure (fst c, snd c, chrig))
             $ \e => if misusesLinear e
-                       then do c <- runDelays (const True) $ check linear elabinfo nest env scr
+                       then do c <- runDelays {keep = pure . needsType} (const True) $ check linear elabinfo nest env scr
                                         (Just (gnf env scrtyv))
                                pure (fst c, snd c, linear)
                        else throw e

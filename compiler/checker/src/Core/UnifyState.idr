@@ -3,6 +3,7 @@
 
 module Core.UnifyState
 
+import Core.Case.CaseTree
 import Core.Context.Log
 import Core.Env
 import Core.Normalise
@@ -283,11 +284,9 @@ record UState where
                             -- 'Int' is the 'Resolved' name
   guesses : Guesses
   currentHoles : IntMap (FC, Name) -- Holes introduced this elaboration session
-  delayedHoles : IntMap (FC, Name) -- Holes left unsolved after an elaboration,
-                                   -- so we need to check again at the end whether
-                                   -- they have been solved later. Doesn't include
-                                   -- user defined hole names, which don't need
-                                   -- to have been solved
+  delayedHoles : List (List (Int, (FC, Name)))
+                                   -- The holes each elaboration left, latest
+                                   -- first. `holes` says which are still open
   constraints : IntMap Constraint -- map for finding constraints by ID
   noSolve : IntMap () -- Names not to solve
                       -- If we're checking an LHS, then checking an argument can't
@@ -296,6 +295,7 @@ record UState where
   polyConstraints : List PolyConstraint -- constraints which need to be solved
                       -- successfully to check an LHS is polymorphic enough
   dotConstraints : List (Name, DotReason, Constraint) -- dot pattern constraints
+  openDots : Maybe (List Int) -- Made, solved or retyped since the pattern being checked got a dot
   nextName : Int
   blockOrdinals : NameMap Nat -- per definition, the blocks named in it
   nextConstraint : Int
@@ -322,11 +322,12 @@ initUState = MkUState
   { holes = empty
   , guesses = noGuesses
   , currentHoles = empty
-  , delayedHoles = empty
+  , delayedHoles = []
   , constraints = empty
   , noSolve = empty
   , polyConstraints = []
   , dotConstraints = []
+  , openDots = Nothing
   , nextName = 0
   , blockOrdinals = empty
   , nextConstraint = 0
@@ -430,13 +431,13 @@ genWithName owner
 
 addHoleName : {auto u : Ref UST UState} ->
               FC -> Name -> Int -> Core ()
-addHoleName fc n i = update UST { holes $= insert i (fc, n),
+addHoleName fc n i = update UST { holes $= insert i (fc, n), openDots $= map (i ::),
                                   currentHoles $= insert i (fc, n) }
 
 addGuessName : {auto u : Ref UST UState} ->
                FC -> Name -> Int -> Core ()
 addGuessName fc n i
-    = update UST { guesses $= placeGuess InReady i (fc, n) }
+    = update UST { guesses $= placeGuess InReady i (fc, n), openDots $= map (i ::) }
 
 -- The searches of a set are ready again: an unknown they wait on changed,
 -- so their next retry may not fail as the last did.
@@ -526,7 +527,7 @@ dropHoleTables : Int -> UState -> UState
 dropHoleTables n
     = { holes $= delete n,
         currentHoles $= delete n,
-        delayedHoles $= delete n }
+        openDots $= map (n ::) }
 
 ||| A hole solved: every search its class holds back is retried.
 export
@@ -584,7 +585,29 @@ removeGuess n
         let ust' = case takeGuess n ust.guesses of
                         Just (_, gs') => { guesses := gs' } ust
                         Nothing => ust in
-            wake n UnknownSolved ust'
+            wake n UnknownSolved ({ openDots $= map (n ::) } ust')
+
+-- A dot is its pattern's. Types and solutions made while the pattern is
+-- checked keep it, and an outer definition may read them, or a guess may
+-- still wait, so once the pattern is read its dots go from all of them.
+export
+closeDots : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> (outer : Maybe (List Int)) -> Core ()
+closeDots outer
+    = do noted <- openDots <$> get UST
+         update UST { openDots := outer }
+         traverse_ close (fromMaybe [] noted)
+  where
+    plain : Def -> Core Def
+    plain (PMDef info [] (LiveBody (STerm k tm) cs))
+        = (\t => PMDef info [] (LiveBody (STerm k t) cs)) <$> undotted tm
+    plain (Guess tm envb cs) = (\t => Guess t envb cs) <$> undotted tm
+    plain def = pure def
+
+    close : Int -> Core ()
+    close i = whenJust !(lookupCtxtExact (Resolved i) (gamma !(get Ctxt))) $ \def =>
+                do ty <- undotted def.type
+                   body <- plain def.definition
+                   ignore $ addDef (Resolved i) ({ type := ty, definition := body } def)
 
 -- Get all of the hole data
 export
@@ -592,7 +615,7 @@ getHoles : {auto u : Ref UST UState} ->
            Core (IntMap (FC, Name))
 getHoles = holes <$> get UST
 
--- Get all of the guess data
+export
 getGuesses : {auto u : Ref UST UState} ->
            Core (IntMap (FC, Name))
 getGuesses = (allGuesses . guesses) <$> get UST
@@ -930,21 +953,20 @@ recover ledger trial handler
               | Left err => handler err
          pure res
 
--- Note that the given hole name arises from a type declaration, so needs
--- to be resolved later
-addDelayedHoleName : {auto u : Ref UST UState} ->
-                     (Int, (FC, Name)) -> Core ()
-addDelayedHoleName (idx, h) = update UST { delayedHoles $= insert idx h }
+isWritten : (Int, (FC, Name)) -> Bool
+isWritten (_, _, n) = isUserName n
 
+-- An unsolved implicit is an error once no written hole left with it is
+-- open: until then, filling that hole may still solve it.
 export
 checkDelayedHoles : {auto u : Ref UST UState} ->
                     Core (Maybe Error)
 checkDelayedHoles
     = do ust <- get UST
-         let hs = toList (delayedHoles ust)
-         if (not (isNil hs))
-            then do pure (Just (UnsolvedHoles (map snd hs)))
-            else pure Nothing
+         let left = map (filter (\h => isJust (lookup (fst h) ust.holes))) ust.delayedHoles
+         pure $ case concat (reverse (filter (not . any isWritten) left)) of
+                     [] => Nothing
+                     hs => Just (UnsolvedHoles (map snd hs))
 
 -- A hole is 'valid' - i.e. okay to leave unsolved for later - as long as it's
 -- not guarded by a unification problem (in which case, report that the unification
@@ -996,15 +1018,11 @@ checkUserHolesAfter base now
          let gs = toList gs_map
          log "unify.unsolved" 10 $ "Unsolved guesses " ++ show gs
          List.traverse_ (checkValidHole base) gs
-         hs_map <- getCurrentHoles
-         let hs = toList hs_map
-         let hs' = if any isUserName (map (snd . snd) hs)
-                      then [] else hs
-         when (now && not (isNil hs')) $
+         hs <- toList <$> getCurrentHoles
+         when (now && not (isNil hs || any isWritten hs)) $
               throw (UnsolvedHoles (map snd (nubBy nameEq hs)))
-         -- Note the hole names, to ensure they are resolved
-         -- by the end of elaborating the current source file
-         traverse_ addDelayedHoleName hs'
+         -- Resolved by the end of the source file (`checkDelayedHoles`)
+         unless (isNil hs) $ update UST { delayedHoles $= (hs ::) }
   where
     nameEq : (a, b, Name) -> (a, b, Name) -> Bool
     nameEq (_, _, x) (_, _, y) = x == y

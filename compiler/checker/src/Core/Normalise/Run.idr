@@ -222,6 +222,7 @@ public export
 letHandling : Running -> LetHandling
 letHandling RunsAllPrimitives = PutsIn
 letHandling RunsSharedPrimitives = PutsIn
+letHandling RunsSharingLets = Shares
 letHandling InlinesForTotalityEveryHole = Shares
 letHandling InlinesForTotalityRelevantHoles = Shares
 letHandling ReducesOnlyEveryHole = Keeps
@@ -240,6 +241,15 @@ public export
 sharesLets : LetHandling -> Bool
 sharesLets Shares = True
 sharesLets _ = False
+
+||| Whether an applied function stays, as a `let` of its argument: where
+||| totality is checked, so that an argument the function drops, run all the
+||| same, is seen. Anywhere else the argument is put in.
+public export
+keepsApplied : Running -> Bool
+keepsApplied InlinesForTotalityEveryHole = True
+keepsApplied InlinesForTotalityRelevantHoles = True
+keepsApplied _ = False
 
 ||| Whether a value is a `let` the evaluation shares (`Eval.opened`).
 public export
@@ -303,6 +313,7 @@ runsDefinition : Running -> (alwaysReduces : Bool) -> Asked ->
                  RigCount -> List DefFlag -> Bool
 runsDefinition RunsAllPrimitives _ _ _ _ = True
 runsDefinition RunsSharedPrimitives _ _ _ _ = True
+runsDefinition RunsSharingLets _ _ _ _ = True
 runsDefinition InlinesForTotalityEveryHole always a _ flags
     = always || solvesEveryHole a || elem TCInline flags
 runsDefinition InlinesForTotalityRelevantHoles always a rigd flags
@@ -363,6 +374,7 @@ slotAsked (MkNFClosure {}) = OfTheRun
 slotAsked (MkNatClosure {}) = OfTheRun
 slotAsked (MkReadClosure applied _ _ _) = slotAsked applied
 slotAsked (MkSharedClosure _ val) = slotAsked val
+slotAsked (MkMarkedClosure _ val) = slotAsked val
 
 ||| Whose evaluation answers what reading a closure on its own met
 ||| (`ClosureRuns`): each closure is read at its own evaluation; a count
@@ -374,6 +386,7 @@ closureAsked (MkNFClosure opts _ _) = OfEvaluation opts
 closureAsked (MkNatClosure {}) = OfTheRun
 closureAsked (MkReadClosure _ opts _ _) = OfEvaluation opts
 closureAsked (MkSharedClosure _ val) = closureAsked val
+closureAsked (MkMarkedClosure _ val) = closureAsked val
 
 ||| The evaluation a run at `ev` asks a question of.
 public export
@@ -631,6 +644,7 @@ tableOf : Evaluation -> TableKind
 tableOf ev = case ev.running of
   RunsAllPrimitives => EveryPrimitive
   RunsSharedPrimitives => SharedOnly
+  RunsSharingLets => EveryPrimitive
   _ => CoercionsOnly
 
 ||| Whether two tables compute the same primitives.
@@ -701,6 +715,10 @@ isOpen : BodyView e -> Bool
 isOpen (Open _) = True
 isOpen (Hidden _ _) = False
 
+public export
+asserts : GlobalDef -> Bool
+asserts d = fullname d == NS builtinNS (knownUN Kassert_total)
+
 ||| Whether the evaluation unfolds a definition the live context holds,
 ||| which it meets by name or as a hole's solution: every one, or those the
 ||| program's visibility shows. A type's normalisation unfolds by what the
@@ -713,6 +731,7 @@ unfolds : Defs -> Evaluation -> GlobalDef -> Bool
 unfolds defs opts res = case opts.unfolding of
   Unrestricted => True
   ByVisibility => visibleIn defs res
+  KeepsAssertions => visibleIn defs res && not (asserts res)
   ForTypes => visibleIn defs res
 
 ||| Whether an evaluation unfolds a definition a fixed table holds
@@ -724,23 +743,27 @@ unfoldsEntry : Defs -> Evaluation -> Decoded -> Bool
 unfoldsEntry defs ev e = case ev.unfolding of
   Unrestricted => True
   ByVisibility => visibleIn defs e.global
+  KeepsAssertions => visibleIn defs e.global && not (asserts e.global)
   ForTypes => case (e.anImplementation, e.typeComputes) of
     (Implementation, _) => False
     (NoImplementation, ComputesAType) => True
     (NoImplementation, ComputesNoType) => isOpen (bodyView e)
 
 ||| How an alternative meets the form a scrutinee shows, as the evaluator
-||| tries it (`Eval.tryAlt`): through a dot, to what it stands for; a
+||| tries it (`Eval.tryAlt`): through a dot, to what it stands for; through
+||| a function, which only an arrow's codomain is where a pattern looks, to
+||| its result at an argument nothing is known of; a
 ||| constructor's or type constructor's fields bound to the alternative's
 ||| names, where it matches by tag or by name; the alternative's subtree,
 ||| where a primitive type, the type of types, a constant or a default
-||| matches; the arrow's domain and codomain bound; a delay's type and value
+||| matches; the domain and codomain of a `plainArrow` bound; a delay's type and value
 ||| bound; no match, so the next alternative is tried; or stuck, so none
 ||| is. The evaluator dispatches on `altView`, and every rule of a run names
 ||| its value, so no case of the evaluator is a fall-through.
 public export
 data AltView : (free : Scope) -> (t : Scoped) -> (more : Scope) -> Type where
   ThroughDot : NF free -> AltView free t more
+  ThroughResult : ScopeClosure free -> (arg : Closure free) -> AltView free t more
   Fields : (args' : List (Closure free)) -> (args : List Name) -> CaseTree' t (Scope.addInner more args) -> AltView free t more
   Subtree : CaseTree' t more -> AltView free t more
   DelayParts : {0 tyn, argn : Name} -> (ty, arg : Closure free) -> CaseTree' t (tyn :: argn :: more) -> AltView free t more
@@ -786,6 +809,7 @@ stackClosures ((_, c) :: cs) = c :: stackClosures cs
 public export
 altView : Evaluation -> Env Term free -> NF free -> CaseAlt' t more -> AltView free t more
 altView opts env (NErased _ (Dotted tm)) alt = ThroughDot tm
+altView opts env (NBind fc _ (Lam {}) sc) alt = ThroughResult sc (MkNFClosure opts env (NErased fc Placeholder))
 altView opts env (NDCon _ nm tag' arity args') (ConCase x tag args sc)
     = if tag == tag' then Fields (conFields opts env args') args sc else Misses
 altView opts env (NTCon _ nm arity args') (ConCase nm' tag args sc)
@@ -800,7 +824,7 @@ altView opts env (NType {}) (ConCase nm tag [] sc)
 altView opts env (NType {}) (ConCase {}) = Misses
 altView opts env (NBind pfc x (Pi fc' r e aty) scty) (ConCase nm tag [s, t] sc)
     = case knownRoot nm of
-        Just KArrow => Fields [aty, MkNFClosure opts env (NBind pfc x (Lam fc' r e aty) scty)] [s, t] sc
+        Just KArrow => if not (plainArrow r e) then Stuck else Fields [aty, MkNFClosure opts env (NBind pfc x (Lam fc' r e aty) scty)] [s, t] sc
         _ => Misses
 altView opts env (NBind pfc x (Pi fc' r e aty) scty) (ConCase nm tag args sc) = Misses
 altView opts env (NDelay _ _ ty arg) (DelayCase tyn argn sc) = DelayParts ty arg sc
@@ -927,6 +951,7 @@ foldsView (Live _) ev val = Kept Refl
 foldsView (Fixed tbl) ev (NApp fc (NRef (StuckOn b) n) args) with (ev.unfolding) proof u
   _ | ForTypes = Unfoldable u
   _ | ByVisibility = Kept (rewrite u in Refl)
+  _ | KeepsAssertions = Kept (rewrite u in Refl)
   _ | Unrestricted = Kept (rewrite u in Refl)
 foldsView (Fixed _) ev (NApp _ (NRef BoundName _) _) = Kept Refl
 foldsView (Fixed _) ev (NApp _ (NLocal {}) _) = Kept Refl
@@ -955,33 +980,6 @@ implementationIn tbl n = case tbl.find n of
       Hidden _ _ => Nothing
     NoImplementation => Nothing
   Nothing => Nothing
-
-||| Whether a definition always reduces: what a context that shows only
-||| such definitions shows (`Context.clearDefs`).
-public export
-reducesAlways : Decoded -> Bool
-reducesAlways e = case runOf e of
-  WalksTree tf => alwaysReduce tf.info
-  _ => False
-
-||| A fixed table that shows only the definitions that always reduce, as
-||| `clearDefs` makes the live context show them.
-public export
-reducingTable : Table -> Table
-reducingTable tbl = { find := shown } tbl
-  where
-    shown : (n : Name) -> Maybe (Subset Decoded (tbl.Finds n))
-    shown n = case tbl.find n of
-      Just found => if reducesAlways found.fst then Just found else Nothing
-      Nothing => Nothing
-
-||| Where a run finds the definitions that always reduce: the live context
-||| through the definitions record `clearDefs` gives; a fixed table by the
-||| entries it shows of them (`reducingTable`).
-public export
-reducingSource : Source -> Source
-reducingSource (Live _) = Live ReturnsReducing
-reducingSource (Fixed tbl) = Fixed (reducingTable tbl)
 
 ||| The identifier of the read-back's binder names, made once: a nullary
 ||| definition is computed when the program loads.
@@ -1014,24 +1012,6 @@ headLocalAt depth hl fc mrig {idx} p = Local fc mrig (depth + idx) (weakenIsVarH
 public export
 headLocal : (bound : Scope) -> FC -> Maybe Bool -> {idx : Nat} -> (0 _ : IsVar nm idx free) -> Term (bound ++ free)
 headLocal bound fc mrig p = headLocalAt (length bound) (hasLength bound) fc mrig p
-
-||| A reference read back under the binders the read-back is under: under
-||| none, the reference itself. A
-||| bound reference is one of the read-back's binders only when it is that
-||| binder's name, compared whole, as every other reader resolves a bound
-||| name (`refsToLocals`). The conversion check, the unifier, the case
-||| builder and the compiler's frontend make bound machine names of their
-||| own, each numbering from zero as the read-back numbers its binders, so
-||| a number alone took such a name for the binder of that number: the
-||| conversion check's eta step equated `\x => \z => k (\y => y) z` with
-||| `\x => k (\y => x)`. Identifiers are interned, so the whole comparison
-||| is two comparisons of integers. The binders are machine names
-||| (`levelName`), so a name of another form is none of them.
-public export
-headRef : {0 free : Scope} -> Bounds bound -> FC -> NameType -> Name -> Term (bound ++ free)
-headRef None fc nt n = Ref fc nt n
-headRef bounds fc Bound n@(MN {}) = refsToLocals bounds (Ref fc Bound n)
-headRef bounds fc nt n = Ref fc nt n
 
 0 boundNameAt : {0 bound : Scope} -> {depth : Nat} ->
                 HasLength depth bound -> (idx : Nat) -> LT idx depth -> Name
@@ -1066,7 +1046,6 @@ seqLength (SeqAdd rest) = S (seqLength rest)
 export
 data QuoteBounds : (next : Int) -> {0 bound : Scope} -> (0 bs : Bounds bound) -> Type where
   QLevels  : (next : Int) -> (depth : Nat) -> (0 _ : SeqBounds next depth bs) -> QuoteBounds next bs
-  QGeneral : (depth : Nat) -> (0 _ : HasLength depth bound) -> (bs : Bounds bound) -> QuoteBounds next bs
 
 export
 emptyQuoteBounds : (base : Int) -> QuoteBounds base None
@@ -1075,43 +1054,12 @@ export
 pushBound : (x : Name) -> (level : Int) -> {0 bound : Scope} -> {0 bs : Bounds bound} ->
             QuoteBounds level bs -> QuoteBounds (level + 1) (Add x (levelName level) bs)
 pushBound x level (QLevels _ depth seq) = QLevels (level + 1) (S depth) (SeqAdd seq)
-pushBound x level (QGeneral depth hl bs) = QGeneral (S depth) (S hl) (Add x (levelName level) bs)
-
-data SeqParse : (cur : Int) -> {0 b : Scope} -> (0 bs : Bounds b) -> Type where
-  IsSeq  : (depth : Nat) -> (0 _ : SeqBounds cur depth bs) -> SeqParse cur bs
-  NotSeq : (depth : Nat) -> (0 _ : HasLength depth b) -> SeqParse cur {b} bs
-
-||| Parse an external `Bounds bound` at `level` into a sealed `QuoteBounds` once at the boundary.
-export
-parseBounds : (level : Int) -> {0 bound : Scope} -> (bounds : Bounds bound) -> QuoteBounds level bounds
-parseBounds level None = QLevels level Z SeqNone
-parseBounds level bs = case parseSeq level bs of
-  IsSeq depth seq => QLevels level depth seq
-  NotSeq depth hl => QGeneral depth hl bs
-  where
-    notSeq : {0 x, n : Name} -> {0 b : Scope} -> {0 cur : Int} -> (rest : Bounds b) -> SeqParse cur (Add x n rest)
-    notSeq rest = let MkSizeOf d hl = Bounds.sizeOf rest in NotSeq (S d) (S hl)
-    parseSeq : (cur : Int) -> {0 b : Scope} -> (bs : Bounds b) -> SeqParse cur bs
-    parseSeq cur None = IsSeq Z SeqNone
-    parseSeq cur (Add x (MN ident i) rest) =
-      let prev = cur - 1 in
-      case decEq i prev of
-        Yes iEq => case decEq ident levelIdent of
-          Yes idEq => case decEq (prev + 1) cur of
-            Yes stepEq => case parseSeq prev rest of
-              IsSeq d seq => IsSeq (S d) (rewrite sym stepEq in rewrite iEq in rewrite idEq in SeqAdd seq)
-              NotSeq d hl => NotSeq (S d) (S hl)
-            No _ => notSeq rest
-          No _ => notSeq rest
-        No _ => notSeq rest
-    parseSeq cur (Add _ _ rest) = notSeq rest
 
 export
 headLocalQB : {0 next : Int} -> {0 bound, free : Scope} -> {0 bs : Bounds bound} ->
               QuoteBounds next bs -> FC -> Maybe Bool -> {idx : Nat} -> (0 _ : IsVar nm idx free) ->
               Term (bound ++ free)
 headLocalQB (QLevels _ depth seq) fc mrig p = headLocalAt depth (seqLength seq) fc mrig p
-headLocalQB (QGeneral depth hl _) fc mrig p = headLocalAt depth hl fc mrig p
 
 0 hasLengthDet : {0 ys : List a} -> {0 m, n : Nat} -> (h1 : HasLength m ys) -> (h2 : HasLength n ys) ->
                  (the (k : Nat ** HasLength k ys) (m ** h1)) = (n ** h2)
@@ -1122,9 +1070,10 @@ export
                   (qb : QuoteBounds next bs) -> (fc : FC) -> (mrig : Maybe Bool) ->
                   {idx : Nat} -> (0 p : IsVar nm idx free) -> headLocalQB qb fc mrig p = headLocal bound fc mrig p
 headLocalQBEq {bound} (QLevels _ _ seq) fc mrig p = cong (\(k ** h) => headLocalAt k h fc mrig p) (hasLengthDet (seqLength seq) (hasLength bound))
-headLocalQBEq {bound} (QGeneral _ hl _) fc mrig p = cong (\(k ** h) => headLocalAt k h fc mrig p) (hasLengthDet hl (hasLength bound))
 
-||| A reference read back under `QuoteBounds` in O(1) for sequential level binders (`QLevels`).
+||| A reference read back under `QuoteBounds` in O(1). A bound machine name is
+||| one of the read-back's binders only when its identifier is theirs too:
+||| the conversion check, the unifier and others number their own from zero.
 export
 headRefQB : {0 next : Int} -> {0 bound, free : Scope} -> {0 bs : Bounds bound} ->
             QuoteBounds next bs -> FC -> NameType -> Name -> Term (bound ++ free)
@@ -1137,51 +1086,44 @@ headRefQB (QLevels next depth seq) fc Bound n@(MN ident lvl) =
             Right _ => Ref fc Bound n
      else Ref fc Bound n
 headRefQB (QLevels _ _ _) fc nt n = Ref fc nt n
-headRefQB (QGeneral _ _ bs) fc nt n = headRef bs fc nt n
 
 export
 0 headRefQBNil : {0 next : Int} -> {0 free : Scope} -> (qb : QuoteBounds next None) -> (fc : FC) ->
                  (nt : NameType) -> (n : Name) -> headRefQB {free} qb fc nt n = Ref fc nt n
 headRefQBNil (QLevels _ Z SeqNone) fc nt n = Refl
-headRefQBNil (QGeneral Z Z None) fc nt n = Refl
 
-||| Whether a head is a reference.
-public export
-isRef : NHead vars -> Bool
-isRef (NRef {}) = True
-isRef _ = False
-
-||| What a read-back reads a value back as: a term; or the patterns of a
-||| left-hand side, at an application's top level or below it, where an
-||| application's arguments under a reference are read as they were
-||| written (`writtenStack`), seeing only the definitions that always
-||| reduce (`argsUnreduced`), so that what a run read of them under every
-||| definition is not read back in their place.
+||| What a read-back reads a value back as: a term.
 public export
 data ReadMode : Type where
   ReadsTerms : ReadMode
-  ReadsPatterns : (topLevel : Bool) -> ReadMode
-
-||| Whether a read-back reads an application's arguments seeing only the
-||| definitions that always reduce: reading patterns, under a reference,
-||| below the top level.
-public export
-argsUnreduced : ReadMode -> NHead vars -> Bool
-argsUnreduced ReadsTerms f = False
-argsUnreduced (ReadsPatterns topLevel) f = not topLevel && isRef f
-
-||| The mode a read-back reads an application's arguments in: below the
-||| top level.
-public export
-argsMode : ReadMode -> ReadMode
-argsMode ReadsTerms = ReadsTerms
-argsMode (ReadsPatterns _) = ReadsPatterns False
 
 ||| A delay's part as the read-back evaluates it: solving holes only.
 public export
 toHolesOnly : Closure vs -> Closure vs
 toHolesOnly (MkClosure o opts locs env tm) = MkClosure o ({ running $= delayedRunning } opts) locs env tm
 toHolesOnly c = c
+
+sharingLets : Evaluation -> Evaluation
+sharingLets opts = case opts.running of
+  RunsAllPrimitives => { running := RunsSharingLets } opts
+  _ => opts
+
+||| A closure that shares each `let` it would put in.
+export
+toSharedLets : Closure vs -> Closure vs
+toSharedLets (MkClosure o opts locs env tm) = MkClosure o (sharingLets opts) locs env tm
+toSharedLets c = c
+
+||| A value, its head as it was evaluated, whose parts share their `let`s.
+export
+partsShareLets : NF vs -> NF vs
+partsShareLets (NBind fc x b (Evaluating o opts env locs sc stk))
+    = NBind fc x (map toSharedLets b) (Evaluating o (sharingLets opts) env locs sc stk)
+partsShareLets (NBind fc x b sc) = NBind fc x (map toSharedLets b) sc
+partsShareLets (NApp fc f args) = NApp fc f (map (mapSnd toSharedLets) args)
+partsShareLets (NTCon fc n ar args) = NTCon fc n ar (map (mapSnd toSharedLets) args)
+partsShareLets (NDelayed fc r v) = NDelayed fc r (partsShareLets v)
+partsShareLets v = v
 
 ------------------------------------------------------------------------------
 -- Closed naturals, held by their counts
@@ -1235,8 +1177,7 @@ writtenCount m t = literalCount [m] t
 
 ||| The literal a read-back of terms reads a constructor's fields back as
 ||| (`natTerm`): a successor's one field the predecessor of a closed
-||| natural held as its count (`MkNatClosure`) is that natural. A pattern
-||| is read as the constructors a case tree matches on.
+||| natural held as its count (`MkNatClosure`) is that natural.
 public export
 literalIn : ReadMode -> List (FC, Closure free) -> Maybe (Name, Integer)
 literalIn ReadsTerms [(_, MkNatClosure m i)] = Just (m.maker, i)
@@ -1572,15 +1513,9 @@ underApplied : (ev : Evaluation) -> TypeComputing -> Stays free -> ClosedTerm ->
 underApplied ev ComputesAType (NameStays fc n) ty env more stk = case ev.unfolding of
   ForTypes => maybe (Left (UnderApplied more)) Right (etaExpansion ev env fc n ty stk)
   ByVisibility => Left (Waiting OfTheRun (OnRef (askedOf (NameStays fc n) stk)))
+  KeepsAssertions => Left (Waiting OfTheRun (OnRef (askedOf (NameStays fc n) stk)))
   Unrestricted => Left (Waiting OfTheRun (OnRef (askedOf (NameStays fc n) stk)))
 underApplied _ _ _ _ _ more _ = Left (UnderApplied more)
-
-||| A stack as it was written: each argument a run read as what was applied
-||| there (`appliedOf`).
-public export
-writtenStack : Stack free -> Stack free
-writtenStack [] = []
-writtenStack ((fc, cl) :: stk) = (fc, appliedOf cl) :: writtenStack stk
 
 ------------------------------------------------------------------------------
 -- What a run decides of a reference, and what a reader of a stopped run asks
@@ -1714,15 +1649,20 @@ mutual
            Evaluates src defs ev o env locs (Ref fc nt n) stk v
     EMeta : MetaRuns src defs ev env fc m i (metaArgs o ev locs env args) stk v ->
             Evaluates src defs ev o env locs (Meta fc m i args) stk v
-    ELam : Evaluates src defs ev o env (ConsL (snd thunk) locs) sc stk v ->
+    ELam : (0 _ : keepsApplied ev.running = False) ->
+           Evaluates src defs ev o env (ConsL (Builtin.snd thunk) locs) sc stk v ->
            Evaluates src defs ev o env locs (Bind fc x (Lam lfc r p ty) sc) (thunk :: stk) v
+    ELamShared : (0 _ : keepsApplied ev.running = True) ->
+                 Evaluates src defs ev o env locs (Bind fc x (Lam lfc r p ty) sc) (thunk :: stk)
+                   (NBind fc x (Let lfc r (Builtin.snd thunk) (mkClosure o ev locs env ty))
+                      (Sharing (Builtin.snd thunk) (Evaluating o ev env locs sc stk)))
     ELetKept : (0 _ : letHandling ev.running = Keeps) ->
                Evaluates src defs ev o env locs (Bind fc x (Let lfc r val ty) sc) stk
                  (NBind fc x (Let lfc r (mkClosure o ev locs env val) (mkClosure o ev locs env ty)) (Evaluating o ev env locs sc stk))
     ELetShared : (0 _ : letHandling ev.running = Shares) ->
                  Evaluates src defs ev o env locs (Bind fc x (Let lfc r val ty) sc) stk
                    (NBind fc x (Let lfc r (mkClosure o ev locs env val) (mkClosure o ev locs env ty))
-                      (Sharing o ev env locs (mkClosure o ev locs env val) sc stk))
+                      (Sharing (mkClosure o ev locs env val) (Evaluating o ev env locs sc stk)))
     ELetPutIn : (0 _ : letHandling ev.running = PutsIn) ->
                 Evaluates src defs ev o env (ConsL (mkClosure o ev locs env val) locs) sc stk v ->
                 Evaluates src defs ev o env locs (Bind fc x (Let lfc r val ty) sc) stk v
@@ -1755,8 +1695,12 @@ mutual
   ||| `applyToStack`: a value applied to a stack.
   public export
   data Applies : Source -> Defs -> Evaluation -> {0 free : Scope} -> Env Term free -> NF free -> Stack free -> NF free -> Type where
-    ALam : ScopeRuns src defs sc (snd arg) v' -> Applies src defs ev env v' stk v ->
+    ALam : (0 _ : keepsApplied ev.running = False) ->
+           ScopeRuns src defs sc (Builtin.snd arg) v' -> Applies src defs ev env v' stk v ->
            Applies src defs ev env (NBind fc x (Lam lfc r p ty) sc) (arg :: stk) v
+    ALamShared : (0 _ : keepsApplied ev.running = True) ->
+                 Applies src defs ev env (NBind fc x (Lam lfc r p ty) sc) (arg :: stk)
+                   (NBind fc x (Let lfc r (Builtin.snd arg) ty) (Applied defs ev env (Sharing (Builtin.snd arg) sc) stk))
     ALetKept : (0 _ : KeptLet (letHandling ev.running)) ->
                Applies src defs ev env (NBind fc x (Let lfc r val ty) sc) stk
                  (NBind fc x (Let lfc r val ty) (Applied defs ev env sc stk))
@@ -1804,8 +1748,7 @@ mutual
                   ScopeRuns src defs (Evaluating o opts env locs sc stk) arg v
     SApplied : ScopeRuns src defs sc arg v' -> Applies src defs' opts env v' stk v ->
                ScopeRuns src defs (Applied defs' opts env sc stk) arg v
-    SSharing : Evaluates src defs opts o env (ConsL (MkSharedClosure arg val) locs) sc stk v ->
-               ScopeRuns src defs (Sharing o opts env locs val sc stk) arg v
+    SSharing : ScopeRuns src defs sc (MkSharedClosure arg val) v -> ScopeRuns src defs (Sharing val sc) arg v
 
   ||| `evalClosure`: a closure evaluated, applied to nothing.
   public export
@@ -1815,6 +1758,7 @@ mutual
     CNatural : ClosureRuns src defs (MkNatClosure m i) (natValue EmptyFC m (i - 1))
     CRead : Applies src defs opts env nf [] v -> ClosureRuns src defs (MkReadClosure cl opts env nf) v
     CShared : ClosureRuns src defs val v -> ClosureRuns src defs (MkSharedClosure var val) v
+    CMarked : ClosureRuns src defs val v -> ClosureRuns src defs (MkMarkedClosure mark val) v
 
   ||| `evalLocClosure`: a local's closure applied to a stack, a term at its
   ||| own evaluation, a value at the run's; what a run read, as what was
@@ -1827,6 +1771,7 @@ mutual
     LCRead : Applies src defs (askedEvaluation ev (slotAsked cl)) env' nf stk v ->
              LocClosureRuns src defs ev stk (MkReadClosure cl opts env' nf) v
     LCShared : LocClosureRuns src defs ev stk val v -> LocClosureRuns src defs ev stk (MkSharedClosure var val) v
+    LCMarked : LocClosureRuns src defs ev stk val v -> LocClosureRuns src defs ev stk (MkMarkedClosure mark val) v
 
   ||| `evalLocal`: a local applied to a stack.
   public export
@@ -1982,6 +1927,9 @@ mutual
     ViaDot : (0 _ : altView opts env val alt = ThroughDot tm) -> OpenedRuns src defs ev tm tm' ->
              AltRuns src defs ev env asked loc opts fc stk tm' alt res ->
              AltRuns src defs ev env asked loc opts fc stk val alt res
+    ViaResult : (0 _ : altView opts env val alt = ThroughResult sc arg) -> ScopeRuns src defs sc arg v ->
+                OpenedRuns src defs ev v v' -> AltRuns src defs ev env asked loc opts fc stk v' alt res ->
+                AltRuns src defs ev env asked loc opts fc stk val alt res
     ViaFields : (0 _ : altView opts env val alt = Fields args' args sc) ->
                 (0 _ : caseBound args' args loc = Nothing) ->
                 AltRuns src defs ev env asked loc opts fc stk val alt (Matched (StuckWith Rigid loc))
@@ -2103,13 +2051,8 @@ mutual
             BinderReadsBack src defs mode level bounds env b b' ->
             ReadsBack src defs mode level bounds env (NBind fc n b sc) (Bind fc n b' sc')
     QApp : HeadReadsBack src defs mode level bounds env fc f f' ->
-           (0 _ : argsUnreduced mode f = False) ->
-           ArgsReadBackFC src defs (argsMode mode) level bounds env args args' ->
+           ArgsReadBackFC src defs mode level bounds env args args' ->
            ReadsBack src defs mode level bounds env (NApp fc f args) (applyStackWithFC f' args')
-    QAppUnreduced : HeadReadsBack src defs mode level bounds env fc f f' ->
-                    (0 _ : argsUnreduced mode f = True) ->
-                    ArgsReadBackFC (reducingSource src) defs (argsMode mode) level bounds env (writtenStack args) args' ->
-                    ReadsBack src defs mode level bounds env (NApp fc f args) (applyStackWithFC f' args')
     QDCon : (0 _ : literalIn mode args = Nothing) -> ArgsReadBackFC src defs mode level bounds env args args' ->
             ReadsBack src defs mode level bounds env (NDCon fc n t ar args) (applyStackWithFC (Ref fc (DataCon t ar) n) args')
     QNatural : (0 _ : literalIn mode args = Just (m, i)) -> ReadsBack src defs mode level bounds env (NDCon fc n t ar args) (natTerm fc m i)

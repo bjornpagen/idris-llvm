@@ -38,6 +38,7 @@ import Data.String
 import Libraries.Data.IntMap
 import Libraries.Utils.Binary
 import public Typecomb.Core.Cursor
+import Libraries.Data.NameMap
 
 %default covering
 
@@ -264,19 +265,19 @@ walkSnapshot snap roots =
 -- Single Installed-Dependency Identity Lookup & Disk/Memory Reuse Decision
 ------------------------------------------------------------------------------
 
-resolveDep : (FC -> ModuleIdent -> Core Digest) ->
+resolveDep : {auto c : Ref Ctxt Defs} ->
              SortedMap ModuleIdent BuildKey -> Import -> Core DepKeyEntry
-resolveDep installed keys imp =
+resolveDep keys imp =
   case SortedMap.lookup imp.path keys of
     Just bk => pure (entry LocalSource (buildKeyDigest bk))
-    Nothing => entry InstalledTTC <$> installed imp.loc imp.path
+    Nothing => entry InstalledTTC <$> installedKey imp.loc imp.path
   where
     entry : DepOrigin -> Digest -> DepKeyEntry
     entry = MkDepKeyEntry imp.path imp.reexport imp.nameAs
 
 data ReuseChoice
   = ReuseFromMemory CachedImage
-  | ReuseFromDisk String
+  | ReuseFromDisk String (CheckedTTC TTCHead ModuleFile)
   | MustElaborate
 
 decideReuse : {auto c : Ref Ctxt Defs} ->
@@ -308,10 +309,11 @@ decideReuse policy obs memCache isRoot fromOverlay ident expectedKey ttcFile =
       else if policy == PublishSessionOnly && fromOverlay then pure MustElaborate
       else do
         defs <- get Ctxt
-        Just (hd, _) <- verifyTTCSource defs.gamma.idents (OnDisk ttcFile)
+        Just file <- verifyTTCSource defs.gamma.idents (OnDisk ttcFile)
           | Nothing => pure MustElaborate
-        if hd.headBuildKey == expectedKey && not (obs.needWarnings && hd.headHadWarnings)
-          then pure (ReuseFromDisk ttcFile)
+        let hd = ttcHead file
+        if hd.headKey == buildKeyDigest expectedKey && not (obs.needWarnings && hd.headHadWarnings)
+          then pure (ReuseFromDisk ttcFile file)
           else pure MustElaborate
 
 ------------------------------------------------------------------------------
@@ -339,10 +341,11 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
   let totalMods = length mods
       rootSet = foldl (\acc, (nm, _) => SortedSet.insert nm acc) SortedSet.empty roots
       initStats = { headersParsed := hdrsParsed } emptyCheckStats
-  extDirs <- extraSearchDirectories
-  seen <- coreLift (newIORef (SortedMap.fromList (map (\m => (m.modIdent, the (Maybe Digest) Nothing)) mods)))
+  files <- (.files) <$> get Ctxt
+  pending <- traverse (\m => (\n => (n.number, the (Maybe Digest) Nothing)) <$> moduleNumber files m.modIdent) mods
+  update Files @{files} { settled := fromList pending, images := empty }
   (keys, depsMap, rootDecls, allWarnings, stats, rootStore) <-
-    stepMods (extDirs, seen) rootSet 1 totalMods mods SortedMap.empty SortedMap.empty [] [] initStats (pure ())
+    stepMods rootSet 1 totalMods mods SortedMap.empty SortedMap.empty [] [] initStats (pure ())
   let reloadAct = case primaryRoot of
         Nothing => pure ()
         Just mainIdent => do
@@ -361,8 +364,7 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
           stats
           reloadAct)
   where
-    stepMods : (List (String, Found), CheckedDeps) ->
-               SortedSet ModuleIdent ->
+    stepMods : SortedSet ModuleIdent ->
                Nat -> Nat -> List PlannedMod ->
                SortedMap ModuleIdent BuildKey ->
                SortedMap ModuleIdent DepGraphFact ->
@@ -376,34 +378,32 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
                      List Warning,
                      CheckStats,
                      Core ())
-    stepMods _ _ _ _ [] keys df decls ws st rootStore =
+    stepMods _ _ _ [] keys df decls ws st rootStore =
       pure (keys, df, decls, ws, st, rootStore)
-    stepMods installed@(dirs, seen) rootSet num totalLen (m :: ms) keys df decls ws st rootStore = do
+    stepMods rootSet num totalLen (m :: ms) keys df decls ws st rootStore = do
       let isRoot = maybe (SortedSet.contains m.modIdent rootSet) (== m.modIdent) primaryRoot
           directDepIds = map (.path) m.modImports
       defs0 <- get Ctxt
-      let resolve = installedKey defs0.files defs0.gamma.idents dirs seen
-      depEntries <- traverse (resolveDep resolve keys) m.modImports
+      depEntries <- traverse (resolveDep keys) m.modImports
       let effNativeKey = snap.nativeSourceKey <+> defs0.options.session.nativeSourceKey
           semOpts = semanticBuildOpts ttcVersion defs0.options.session defs0.options.elabDirectives effNativeKey
           litCls  = classifyLitSource m.modFile
       (bkey, srcBytes) <- coreLift (computeBuildKey semOpts m.modIdent litCls m.modSource depEntries)
       ttcFile <- moduleFileName m.modIdent "ttc"
       choice <- decideReuse policy obs memCache isRoot m.fromOverlay m.modIdent bkey ttcFile
-      coreLift (modifyIORef seen (SortedMap.insert m.modIdent (Just (buildKeyDigest bkey))))
       let stHash = { bytesHashed $= (+ srcBytes) } st
           df' = SortedMap.insert m.modIdent (GraphComplete directDepIds) df
           keys' = SortedMap.insert m.modIdent bkey keys
       case choice of
         ReuseFromMemory cached => do
-          installSessionTTC m.modIdent cached.sourcePath cached.image
+          installSessionTTC m.modIdent cached.sourcePath bkey cached.image
           let decls' = if isRoot then cached.declarations else decls
               st' = { modulesReusedMem $= S, imagesLoaded $= S } stHash
-          stepMods installed rootSet (S num) totalLen ms keys' df' decls' ws st' rootStore
-        ReuseFromDisk diskPath => do
-          registerDiskTTC m.modIdent diskPath
+          stepMods rootSet (S num) totalLen ms keys' df' decls' ws st' rootStore
+        ReuseFromDisk diskPath file => do
+          registerDiskTTC m.modIdent diskPath file
           let st' = { modulesReusedDisk $= S, imagesLoaded $= S } stHash
-          stepMods installed rootSet (S num) totalLen ms keys' df' decls ws st' rootStore
+          stepMods rootSet (S num) totalLen ms keys' df' decls ws st' rootStore
         MustElaborate => do
           clearCtxt
           addPrimitives
@@ -446,11 +446,11 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
                   let cached = MkCachedImage bkey m.modFile img hadWarns mDecls directDepIds (cast img.used)
                   memCache.storeImage m.modIdent cached
                   if isRoot && obs.needDecls
-                    then pure (installSessionTTC m.modIdent m.modFile img)
+                    then pure (installSessionTTC m.modIdent m.modFile bkey img)
                     else do
-                      installSessionTTC m.modIdent m.modFile img
+                      installSessionTTC m.modIdent m.modFile bkey img
                       pure (pure ())
               let decls' = if isRoot then mDecls else decls
                   rootStore' = if isRoot then storeAct else rootStore
                   st' = { modulesElaborated $= S } stHash
-              stepMods installed rootSet (S num) totalLen ms keys' df' decls' (ws ++ modWarnings) st' rootStore'
+              stepMods rootSet (S num) totalLen ms keys' df' decls' (ws ++ modWarnings) st' rootStore'

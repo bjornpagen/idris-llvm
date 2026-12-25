@@ -306,7 +306,7 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
                    -- EtaExpand implicits on both sides:
                    -- First, obtain all the implicit names in the prefix of
                    -- See idris-lang/Idris2#3467
-                   (lhs, rhs) <- etaExpandImplicits fc' ty' lhs rhs
+                   (lhs, rhs) <- etaExpandImplicits fc' (writtenImplicits ty') lhs rhs
 
                    log "declare.record.projection.clause" 5 $ "Projection " ++ show lhs ++ " = " ++ show rhs
                    processDecl [] nest env

@@ -399,50 +399,47 @@ substFree bound ps n written
                    _ => written
          else written
 
--- A variable, substituted when explicit variable names are and left alone
--- when bound variable names are.
-substVar : (bvar : Bool) -> (bound : List Name) -> List (Name, RawImp) ->
-           FC -> Name -> RawImp
-substVar False bound ps fc n = substFree bound ps n (IVar fc n)
-substVar True bound ps fc n = IVar fc n
+-- A variable, substituted unless it is bound.
+substVar : (bound : List Name) -> List (Name, RawImp) -> FC -> Name -> RawImp
+substVar bound ps fc n = substFree bound ps n (IVar fc n)
 
 mutual
-  -- Substitute for either an explicit variable name, or a bound variable name
-  substNames' : Bool -> List Name -> List (Name, RawImp) ->
+  -- Substitute for an explicit variable name
+  export
+  substNames : List Name -> List (Name, RawImp) ->
                 RawImp -> RawImp
-  substNames' bvar bound ps (IVar fc n) = substVar bvar bound ps fc n
-  substNames' True bound ps (IBindVar fc n) = substFree bound ps n (IBindVar fc n)
-  substNames' bvar bound ps (IPi fc r p mn argTy retTy)
+  substNames bound ps (IVar fc n) = substVar bound ps fc n
+  substNames bound ps (IPi fc r p mn argTy retTy)
       = let bound' = maybe bound (\n => n :: bound) mn in
-            IPi fc r p mn (substNames' bvar bound ps argTy)
-                          (substNames' bvar bound' ps retTy)
-  substNames' bvar bound ps (ILam fc r p mn argTy scope)
+            IPi fc r p mn (substNames bound ps argTy)
+                          (substNames bound' ps retTy)
+  substNames bound ps (ILam fc r p mn argTy scope)
       = let bound' = maybe bound (\n => n :: bound) mn in
-            ILam fc r p mn (substNames' bvar bound ps argTy)
-                           (substNames' bvar bound' ps scope)
-  substNames' bvar bound ps (ILet fc lhsFC r n nTy nVal scope)
+            ILam fc r p mn (substNames bound ps argTy)
+                           (substNames bound' ps scope)
+  substNames bound ps (ILet fc lhsFC r n nTy nVal scope)
       = let bound' = n :: bound in
-            ILet fc lhsFC r n (substNames' bvar bound ps nTy)
-                              (substNames' bvar bound ps nVal)
-                              (substNames' bvar bound' ps scope)
-  substNames' bvar bound ps (ICase fc opts y ty xs)
+            ILet fc lhsFC r n (substNames bound ps nTy)
+                              (substNames bound ps nVal)
+                              (substNames bound' ps scope)
+  substNames bound ps (ICase fc opts y ty xs)
       = ICase fc opts
-          (substNames' bvar bound ps y) (substNames' bvar bound ps ty)
-          (substNamesClauses bvar bound ps xs)
-  substNames' bvar bound ps (ILocal fc xs y)
+          (substNames bound ps y) (substNames bound ps ty)
+          (substNamesClauses bound ps xs)
+  substNames bound ps (ILocal fc xs y)
       = let bound' = definedInBlock emptyNS xs ++ bound in
-            ILocal fc (substNamesDecls bvar bound ps xs)
-                      (substNames' bvar bound' ps y)
-  substNames' bvar bound ps (IApp fc fn arg)
-      = IApp fc (substNames' bvar bound ps fn) (substNames' bvar bound ps arg)
-  substNames' bvar bound ps (INamedApp fc fn y arg)
-      = INamedApp fc (substNames' bvar bound ps fn) y (substNames' bvar bound ps arg)
-  substNames' bvar bound ps (IAutoApp fc fn arg)
-      = IAutoApp fc (substNames' bvar bound ps fn) (substNames' bvar bound ps arg)
-  substNames' bvar bound ps (IWithApp fc fn arg)
-      = IWithApp fc (substNames' bvar bound ps fn) (substNames' bvar bound ps arg)
-  substNames' bvar bound ps (IAlternative fc y xs)
-      = IAlternative fc y (substNamesAll bvar bound ps xs)
+            ILocal fc (substNamesDecls bound ps xs)
+                      (substNames bound' ps y)
+  substNames bound ps (IApp fc fn arg)
+      = IApp fc (substNames bound ps fn) (substNames bound ps arg)
+  substNames bound ps (INamedApp fc fn y arg)
+      = INamedApp fc (substNames bound ps fn) y (substNames bound ps arg)
+  substNames bound ps (IAutoApp fc fn arg)
+      = IAutoApp fc (substNames bound ps fn) (substNames bound ps arg)
+  substNames bound ps (IWithApp fc fn arg)
+      = IWithApp fc (substNames bound ps fn) (substNames bound ps arg)
+  substNames bound ps (IAlternative fc y xs)
+      = IAlternative fc y (substNamesAll bound ps xs)
   -- The dependent pair's type reading binds its name over its second part
   -- and its value reading refers to it, so where that name is substituted
   -- the two readings are two terms, and the site is the generic
@@ -450,131 +447,117 @@ mutual
   -- substituted: its variables as variables, its part under the type
   -- reading's binder and outside it; the rest of a reading is holes, which
   -- hold no name.
-  substNames' bvar bound ps (ITypeOrValue fc (DPairOf opFC nameFC n r))
-      = let under = substNames' bvar (n :: bound) ps r
+  substNames bound ps (ITypeOrValue fc (DPairOf opFC nameFC n r))
+      = let under = substNames (n :: bound) ps r
             same = ITypeOrValue fc (DPairOf opFC nameFC n under) in
             case lookup n ps of
                  Just _ =>
                    if n `elem` bound
                       then same
-                      else let var = substVar bvar bound ps
+                      else let var = substVar bound ps
                                value = dpairValueReading var opFC nameFC (getFC r) n
-                                         (substNames' bvar bound ps r) in
+                                         (substNames bound ps r) in
                                IAlternative fc (UniqueDefault value)
                                  [dpairTypeReading var opFC nameFC n under, value]
                  Nothing => same
-  substNames' bvar bound ps (ITypeOrValue fc (PairOf l r))
-      = ITypeOrValue fc (PairOf (substNames' bvar bound ps l) (substNames' bvar bound ps r))
-  substNames' bvar bound ps (ITypeOrValue fc UnitOf)
+  substNames bound ps (ITypeOrValue fc (PairOf l r))
+      = ITypeOrValue fc (PairOf (substNames bound ps l) (substNames bound ps r))
+  substNames bound ps (ITypeOrValue fc UnitOf)
       = ITypeOrValue fc UnitOf
-  substNames' bvar bound ps (ICoerced fc y)
-      = ICoerced fc (substNames' bvar bound ps y)
-  substNames' bvar bound ps (IAs fc nameFC s y pattern)
-      = IAs fc nameFC s y (substNames' bvar bound ps pattern)
-  substNames' bvar bound ps (IMustUnify fc r pattern)
-      = IMustUnify fc r (substNames' bvar bound ps pattern)
-  substNames' bvar bound ps (IDelayed fc r t)
-      = IDelayed fc r (substNames' bvar bound ps t)
-  substNames' bvar bound ps (IDelay fc t)
-      = IDelay fc (substNames' bvar bound ps t)
-  substNames' bvar bound ps (IForce fc t)
-      = IForce fc (substNames' bvar bound ps t)
-  substNames' bvar bound ps (IUpdate fc updates tm)
-      = IUpdate fc (substNamesUpdates bvar bound ps updates)
-                   (substNames' bvar bound ps tm)
-  substNames' bvar bound ps tm = tm
+  substNames bound ps (ICoerced fc y)
+      = ICoerced fc (substNames bound ps y)
+  substNames bound ps (IAs fc nameFC s y pattern)
+      = IAs fc nameFC s y (substNames bound ps pattern)
+  substNames bound ps (IMustUnify fc r pattern)
+      = IMustUnify fc r (substNames bound ps pattern)
+  substNames bound ps (IDelayed fc r t)
+      = IDelayed fc r (substNames bound ps t)
+  substNames bound ps (IDelay fc t)
+      = IDelay fc (substNames bound ps t)
+  substNames bound ps (IForce fc t)
+      = IForce fc (substNames bound ps t)
+  substNames bound ps (IUpdate fc updates tm)
+      = IUpdate fc (substNamesUpdates bound ps updates)
+                   (substNames bound ps tm)
+  substNames bound ps tm = tm
 
-  substNamesAll : Bool -> List Name -> List (Name, RawImp) ->
+  substNamesAll : List Name -> List (Name, RawImp) ->
                   List RawImp -> List RawImp
-  substNamesAll bvar bound ps [] = []
-  substNamesAll bvar bound ps (t :: ts)
-      = substNames' bvar bound ps t :: substNamesAll bvar bound ps ts
+  substNamesAll bound ps [] = []
+  substNamesAll bound ps (t :: ts)
+      = substNames bound ps t :: substNamesAll bound ps ts
 
-  substNamesMaybe : Bool -> List Name -> List (Name, RawImp) ->
+  substNamesMaybe : List Name -> List (Name, RawImp) ->
                     Maybe RawImp -> Maybe RawImp
-  substNamesMaybe bvar bound ps Nothing = Nothing
-  substNamesMaybe bvar bound ps (Just t) = Just (substNames' bvar bound ps t)
+  substNamesMaybe bound ps Nothing = Nothing
+  substNamesMaybe bound ps (Just t) = Just (substNames bound ps t)
 
-  substNamesUpdates : Bool -> List Name -> List (Name, RawImp) ->
+  substNamesUpdates : List Name -> List (Name, RawImp) ->
                       List IFieldUpdate -> List IFieldUpdate
-  substNamesUpdates bvar bound ps [] = []
-  substNamesUpdates bvar bound ps (ISetField path t :: upds)
-      = ISetField path (substNames' bvar bound ps t) :: substNamesUpdates bvar bound ps upds
-  substNamesUpdates bvar bound ps (ISetFieldApp path t :: upds)
-      = ISetFieldApp path (substNames' bvar bound ps t) :: substNamesUpdates bvar bound ps upds
+  substNamesUpdates bound ps [] = []
+  substNamesUpdates bound ps (ISetField path t :: upds)
+      = ISetField path (substNames bound ps t) :: substNamesUpdates bound ps upds
+  substNamesUpdates bound ps (ISetFieldApp path t :: upds)
+      = ISetFieldApp path (substNames bound ps t) :: substNamesUpdates bound ps upds
 
-  substNamesClause' : Bool -> List Name -> List (Name, RawImp) ->
+  export
+  substNamesClause : List Name -> List (Name, RawImp) ->
                       ImpClause -> ImpClause
-  substNamesClause' bvar bound ps (PatClause fc lhs rhs)
+  substNamesClause bound ps (PatClause fc lhs rhs)
       = let bound' = map snd (findBindableNames True bound lhs)
                      ++ findIBindVars lhs
                      ++ bound in
-            PatClause fc (substNames' bvar [] [] lhs)
-                         (substNames' bvar bound' ps rhs)
-  substNamesClause' bvar bound ps (WithClause fc lhs rig wval prf flags cs)
+            PatClause fc (substNames [] [] lhs)
+                         (substNames bound' ps rhs)
+  substNamesClause bound ps (WithClause fc lhs rig wval prf flags cs)
       = let bound' = map snd (findBindableNames True bound lhs)
                      ++ findIBindVars lhs
                      ++ bound in
-            WithClause fc (substNames' bvar [] [] lhs) rig
-                          (substNames' bvar bound' ps wval) prf flags cs
-  substNamesClause' bvar bound ps (ImpossibleClause fc lhs)
-      = ImpossibleClause fc (substNames' bvar bound [] lhs)
+            WithClause fc (substNames [] [] lhs) rig
+                          (substNames bound' ps wval) prf flags cs
+  substNamesClause bound ps (ImpossibleClause fc lhs)
+      = ImpossibleClause fc (substNames bound [] lhs)
 
-  substNamesClauses : Bool -> List Name -> List (Name, RawImp) ->
+  substNamesClauses : List Name -> List (Name, RawImp) ->
                       List ImpClause -> List ImpClause
-  substNamesClauses bvar bound ps [] = []
-  substNamesClauses bvar bound ps (cl :: cls)
-      = substNamesClause' bvar bound ps cl :: substNamesClauses bvar bound ps cls
+  substNamesClauses bound ps [] = []
+  substNamesClauses bound ps (cl :: cls)
+      = substNamesClause bound ps cl :: substNamesClauses bound ps cls
 
-  substNamesTys : Bool -> List Name -> List (Name, RawImp) ->
+  substNamesTys : List Name -> List (Name, RawImp) ->
                   List ImpTy -> List ImpTy
-  substNamesTys bvar bound ps [] = []
-  substNamesTys bvar bound ps (MkWithFCTyName fc n t :: tys)
-      = MkWithFCTyName fc n (substNames' bvar bound ps t) :: substNamesTys bvar bound ps tys
+  substNamesTys bound ps [] = []
+  substNamesTys bound ps (MkWithFCTyName fc n t :: tys)
+      = MkWithFCTyName fc n (substNames bound ps t) :: substNamesTys bound ps tys
 
-  substNamesData' : Bool -> List Name -> List (Name, RawImp) ->
+  substNamesData' : List Name -> List (Name, RawImp) ->
                     ImpData -> ImpData
-  substNamesData' bvar bound ps (MkImpData fc n con opts dcons)
-      = MkImpData fc n (substNamesMaybe bvar bound ps con) opts
-                  (substNamesTys bvar bound ps dcons)
-  substNamesData' bvar bound ps (MkImpLater fc n con)
-      = MkImpLater fc n (substNames' bvar bound ps con)
+  substNamesData' bound ps (MkImpData fc n con opts dcons)
+      = MkImpData fc n (substNamesMaybe bound ps con) opts
+                  (substNamesTys bound ps dcons)
+  substNamesData' bound ps (MkImpLater fc n con)
+      = MkImpLater fc n (substNames bound ps con)
 
-  substNamesDecl' : Bool -> List Name -> List (Name, RawImp ) ->
+  substNamesDecl' : List Name -> List (Name, RawImp ) ->
                    ImpDecl -> ImpDecl
-  substNamesDecl' bvar bound ps (IClaim (MkFCVal fc (MkIClaimData rig vis opts (MkWithFCTyName tfc tn ty))))
+  substNamesDecl' bound ps (IClaim (MkFCVal fc (MkIClaimData rig vis opts (MkWithFCTyName tfc tn ty))))
       = IClaim (MkFCVal fc (MkIClaimData rig vis opts
-                              (MkWithFCTyName tfc tn (substNames' bvar bound ps ty))))
-  substNamesDecl' bvar bound ps (IDef fc n cs)
-      = IDef fc n (substNamesClauses bvar bound ps cs)
-  substNamesDecl' bvar bound ps (IData fc vis mbtot d)
-      = IData fc vis mbtot (substNamesData' bvar bound ps d)
-  substNamesDecl' bvar bound ps (IFail fc msg ds)
-      = IFail fc msg (substNamesDecls bvar bound ps ds)
-  substNamesDecl' bvar bound ps (INamespace fc ns ds)
-      = INamespace fc ns (substNamesDecls bvar bound ps ds)
-  substNamesDecl' bvar bound ps d = d
+                              (MkWithFCTyName tfc tn (substNames bound ps ty))))
+  substNamesDecl' bound ps (IDef fc n cs)
+      = IDef fc n (substNamesClauses bound ps cs)
+  substNamesDecl' bound ps (IData fc vis mbtot d)
+      = IData fc vis mbtot (substNamesData' bound ps d)
+  substNamesDecl' bound ps (IFail fc msg ds)
+      = IFail fc msg (substNamesDecls bound ps ds)
+  substNamesDecl' bound ps (INamespace fc ns ds)
+      = INamespace fc ns (substNamesDecls bound ps ds)
+  substNamesDecl' bound ps d = d
 
-  substNamesDecls : Bool -> List Name -> List (Name, RawImp) ->
+  substNamesDecls : List Name -> List (Name, RawImp) ->
                     List ImpDecl -> List ImpDecl
-  substNamesDecls bvar bound ps [] = []
-  substNamesDecls bvar bound ps (d :: ds)
-      = substNamesDecl' bvar bound ps d :: substNamesDecls bvar bound ps ds
-
-export
-substNames : List Name -> List (Name, RawImp) ->
-             RawImp -> RawImp
-substNames = substNames' False
-
-export
-substBindVars : List Name -> List (Name, RawImp) ->
-                RawImp -> RawImp
-substBindVars = substNames' True
-
-export
-substNamesClause : List Name -> List (Name, RawImp) ->
-                   ImpClause -> ImpClause
-substNamesClause = substNamesClause' False
+  substNamesDecls bound ps [] = []
+  substNamesDecls bound ps (d :: ds)
+      = substNamesDecl' bound ps d :: substNamesDecls bound ps ds
 
 mutual
   substLoc : FC -> RawImp -> RawImp
@@ -690,23 +673,24 @@ mutual
   substLocDecls fc' [] = []
   substLocDecls fc' (d :: ds) = substLocDecl fc' d :: substLocDecls fc' ds
 
+||| The implicit arguments a type as written begins with.
+export
+writtenImplicits : RawImp -> List Name
+writtenImplicits (IPi _ _ Explicit _        _ ty) = []
+writtenImplicits (IPi _ _ _        (Just n) _ ty) = n :: writtenImplicits ty
+writtenImplicits _                                = []
+
 export
 etaExpandImplicits : {auto c : Ref Ctxt Defs} ->
                      {auto u : Ref UST UState} ->
-                     FC -> (ty, lhs, rhs : RawImp) ->
+                     FC -> (imps : List Name) -> (lhs, rhs : RawImp) ->
                      Core (RawImp, RawImp)
-etaExpandImplicits fc ty lhs rhs
-    = do let imps = collectImplicits ty
-         namedImps <- for imps $ \nm => (nm,) <$> genVarName (known Karg)
+etaExpandImplicits fc imps lhs rhs
+    = do namedImps <- for imps $ \nm => (nm,) <$> genVarName (known Karg)
          let lhsArgs = namedImps <&> makeArg True
          let rhsArgs = namedImps <&> makeArg False
          pure (apply lhs lhsArgs, apply rhs rhsArgs)
   where
-    collectImplicits : RawImp -> List Name
-    collectImplicits (IPi _ _ Explicit _        _ ty) = []
-    collectImplicits (IPi _ _ _        (Just n) _ ty) = n :: collectImplicits ty
-    collectImplicits _                                = []
-
     ivar : (bind : Bool) -> Name -> RawImp
     ivar True  = IBindVar fc
     ivar False = IVar fc

@@ -46,7 +46,8 @@ mutual
     tm => case unwindApp tm of
       (Ref _ (TyCon _) tn, args@(_ :: _)) => do
         fullN <- toFullNames tn
-        if isJust (classifyTyConName fullN) || !(isInterfaceTyCon fullN) then pure False else do
+        fam <- family fullN
+        if isJust fam.kind || !(isInterfaceTyCon fullN fam) then pure False else do
           relPos <- extractHoInstClosed fullN args >>= relevantParamPos fullN
           if NatSet.isEmpty relPos then pure False else allRelTypeData 0 relPos args
       _ => pure False
@@ -68,8 +69,10 @@ isStaticDomain rawDom = case !(normaliseHead rawDom) of
   dom => case unwindApp dom of
     (Ref _ (TyCon _) tn, args) => do
       fullN <- toFullNames tn
-      if !(isInterfaceTyCon fullN) || !(isTypeData dom) || !(hasExistentialField fullN args)
-        then ok True
+      existential <- if !(isInterfaceTyCon fullN !(family fullN)) || !(isTypeData dom) then pure (Just True) else hasExistentialField fullN args
+      if existential == Just True then ok True
+        else if isNothing existential then failE (refuse RefPolymorphism (getLoc dom) ("recursive type grows in " ++ show fullN)
+                                                    "keep recursive data type parameters regular instead of growing them")
         else case (isBuiltinPair fullN, args) of
           (True, [a, b]) => bindL (isStaticDomain a) $ \sa => if sa then isStaticDomain b else ok False
           _              => ok False
@@ -102,10 +105,6 @@ mutual
       Ref _ (DataCon _ _) fn => checkCallArgs fn args
       _ => if !(hasRuntimeArg lenv h) then pure True else anyM (hasRuntimeArg lenv) args
     where
-      anyM : (Term vars -> Core Bool) -> List (Term vars) -> Core Bool
-      anyM _ []        = pure False
-      anyM f (x :: xs) = if !(f x) then pure True else anyM f xs
-
       walkPiArgs : ClosedTerm -> List (Term vars) -> Core Bool
       walkPiArgs _ [] = pure False
       walkPiArgs rawTy (a :: as) = case !(normaliseTypeTerm rawTy) of
@@ -182,6 +181,15 @@ containsErased (TForce _ _ t)         = containsErased t
 containsErased (As _ _ _ p)           = containsErased p
 containsErased _                      = False
 
+||| Whether a closed type holds a part a run does not know, a function type's
+||| parts among it. One that holds none and does not compute is undefined, or
+||| waits on a match its patterns do not decide.
+export
+holdsUnknown : Term vs -> Bool
+holdsUnknown (Bind _ _ (Pi _ _ _ d) s) = holdsUnknown d || holdsUnknown s
+holdsUnknown (App _ f a) = holdsUnknown f || holdsUnknown a
+holdsUnknown t = containsErased t
+
 mentionsTType : Term vs -> Bool
 mentionsTType (TType _ _)            = True
 mentionsTType (App _ f a)            = mentionsTType f || mentionsTType a
@@ -230,7 +238,7 @@ maskTyConApp : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                (Term vs -> Core (Term vs)) -> Core (Term vs)
 maskTyConApp afc h tn args getFinB getHo maskElem = do
   fullN <- toFullNames tn
-  case (classifyTyConName fullN, args) of
+  case ((!(family fullN)).kind, args) of
     (Just STFin, [nTm]) => App afc h . finLayoutIndex <$> getFinB nTm
     (Just stc, _) => foldl (App afc) h <$> maskPosList (\i => NatSet.elem i (specialTyConRelPos stc)) maskElem 0 args
     (Nothing, _) => do
@@ -268,8 +276,7 @@ maskIndicesDeep unfoldPriv env tm@(App afc _ _) =
       case (isBasicsCompose fullN, args) of
         (True, [_, _, _, f, g]) => maskIndicesDeep unfoldPriv env (mkComposeLam afc f g)
         _ => if not !(isNonRecTypeAlias fullN) then maskFn else do
-               defs <- get Ctxt; tmR <- toResolvedNames tm
-               tm' <- nfOpts withAll defs env tmR >>= quote (clearDefs defs) env >>= toFullNames
+               tm' <- normaliseIn env tm
                if case fst (unwindApp tm') of Ref _ Func fn' => fn' /= fullN; _ => True
                  then maskIndicesDeep unfoldPriv env tm' else maskFn
     _ => foldl (App afc) !(maskIndicesDeep unfoldPriv env h) <$> traverse (maskIndicesDeep unfoldPriv env) args
@@ -280,15 +287,13 @@ maskIndicesDeep unfoldPriv env (Bind fc x b@(Lam bfc rig info _) sc) =
   maybe (etaWrapLam fc x bfc r' info <$> maskIndicesDeep unfoldPriv (b :: env) sc) (maskIndicesDeep unfoldPriv env) (etaDrop sc)
 maskIndicesDeep unfoldPriv env (TDelayed fc r t)      = TDelayed fc r <$> maskIndicesDeep unfoldPriv env t
 maskIndicesDeep unfoldPriv env (As fc u a p)          = As fc u a <$> maskIndicesDeep unfoldPriv env p
-maskIndicesDeep unfoldPriv env (Erased fc (Dotted t)) = Erased fc . Dotted <$> maskIndicesDeep unfoldPriv env t
 maskIndicesDeep unfoldPriv env (Ref rfc Func fn) = do
   fullN <- toFullNames fn
   t' <- normaliseFullTerm (Ref rfc Func fullN)
   if case fst (unwindApp t') of Ref _ Func fn' => fn' /= fullN; _ => True
     then maskIndicesDeep unfoldPriv env (Core.Name.Scoped.embed t') else pure (Ref rfc Func fn)
 maskIndicesDeep unfoldPriv env tm@(Meta _ _ _ _) = do
-  defs <- get Ctxt; tmR <- toResolvedNames tm
-  tm' <- nfOpts (evaluationOf OfNormaliseTypes) defs env tmR >>= quote (clearDefs defs) env >>= toFullNames
+  tm' <- readBy (evaluationOf OfNormaliseTypes) id env tm
   case tm' of Meta {} => pure tm'; _ => maskIndicesDeep unfoldPriv env tm'
 maskIndicesDeep _ _ other = pure other
 
@@ -329,7 +334,6 @@ mutual
         maybe (etaWrapLam fc x bfc r' info <$> maskScoped unfoldPriv b sc) (maskIndicesClosed unfoldPriv) (etaDrop sc)
       TDelayed fc r t      => TDelayed fc r <$> maskIndicesClosed unfoldPriv t
       As fc u a p          => As fc u a <$> maskIndicesClosed unfoldPriv p
-      Erased fc (Dotted t) => Erased fc . Dotted <$> maskIndicesClosed unfoldPriv t
       other                => pure other
     where
       maskScoped : {x : Name} -> Bool -> Binder ClosedTerm -> Term [x] -> Core (Term [x])

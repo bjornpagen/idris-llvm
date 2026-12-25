@@ -8,6 +8,7 @@ import Core.Context.Log
 import Core.Env
 import Core.Normalise
 import Core.Normalise.Run
+import Core.Termination.References
 import Core.Value
 
 import Control.WellFounded
@@ -19,7 +20,6 @@ import Data.String
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import Libraries.Data.String.Extra
-import Libraries.Data.List.SizeOf
 import Libraries.Text.PrettyPrint.Prettyprinter
 
 %default covering
@@ -195,7 +195,7 @@ fitting defs env base nfty n
               DCon _ arity _
                   => do (argtys, ret, next) <- instantiate defs arity base
                                                  !(nf defs Env.empty gdef.type)
-                        Just ms <- conflictNF next nfty ret
+                        Just ms <- conflictNF nfty ret
                             | Nothing => pure Conflicts
                         makers <- concat <$> traverse (literalMakers defs . snd) ms
                         pure $ if conflictMatch makers ms
@@ -209,52 +209,51 @@ fitting defs env base nfty n
     argTypeIn ms ty = substAll ms (embed ty)
 
     mutual
-      conflictArgs : Int -> List (Closure vars) -> List ClosedClosure ->
+      conflictArgs : List (Closure vars) -> List ClosedClosure ->
                      Core (Maybe (List (Name, Term vars)))
-      conflictArgs _ [] [] = pure (Just [])
-      conflictArgs i (c :: cs) (c' :: cs')
-          = do Just ms <- conflictField i c c'
+      conflictArgs [] [] = pure (Just [])
+      conflictArgs (c :: cs) (c' :: cs')
+          = do Just ms <- conflictField c c'
                     | Nothing => pure Nothing
-               Just ms' <- conflictArgs i cs cs'
+               Just ms' <- conflictArgs cs cs'
                     | Nothing => pure Nothing
                pure (Just (ms ++ ms'))
-      conflictArgs _ _ _ = pure (Just [])
+      conflictArgs _ _ = pure (Just [])
 
       -- Two held counts hold no name to match: they conflict exactly where
       -- the counts differ (`FieldView`); any other two fields are taken
       -- apart.
-      conflictField : Int -> Closure vars -> ClosedClosure -> Core (Maybe (List (Name, Term vars)))
-      conflictField i c c' = case (fieldView c, fieldView c') of
+      conflictField : Closure vars -> ClosedClosure -> Core (Maybe (List (Name, Term vars)))
+      conflictField c c' = case (fieldView c, fieldView c') of
         (HeldField k, HeldField k') => pure (if k == k' then Just [] else Nothing)
-        _ => conflictNF i !(evalClosure defs c) !(evalClosure defs c')
+        _ => conflictNF !(evalClosure defs c) !(evalClosure defs c')
 
       -- If the constructor type (the ClosedNF) matches the variable type,
       -- then there may be a way to construct it, so return the matches in
       -- the indices.
       -- If any of those matches clash, the constructor is not valid
       -- e.g, Eq x x matches Eq Z (S Z), with x = Z and x = S Z
-      -- conflictNF returns the list of matches, for checking
-      conflictNF : Int -> NF vars -> ClosedNF ->
+      -- conflictNF returns the list of matches, for checking. An arrow is no
+      -- family and no primitive; two arrows, taken apart no further, tell nothing.
+      conflictNF : NF vars -> ClosedNF ->
                    Core (Maybe (List (Name, Term vars)))
-      conflictNF i t (NBind fc x b sc)
-          = do x' <- freshName x i
-               conflictNF (i + 1) t
-                      !(applyScope defs sc (toClosure defaultOpts Env.empty (Ref fc Bound x')))
-      conflictNF i nf (NApp _ (NRef BoundName n) [])
+      conflictNF nf (NApp _ (NRef BoundName n) [])
           = pure (Just [(n, !(quote defs env nf))])
-      conflictNF i (NDCon _ n t a args) (NDCon _ n' t' a' args')
+      conflictNF (NDCon _ n t a args) (NDCon _ n' t' a' args')
           = if t == t'
-               then conflictArgs i (map snd args) (map snd args')
+               then conflictArgs (map snd args) (map snd args')
                else pure Nothing
-      conflictNF i (NTCon _ n a args) (NTCon _ n' a' args')
+      conflictNF (NTCon _ n a args) (NTCon _ n' a' args')
           = if n == n'
-               then conflictArgs i (map snd args) (map snd args')
+               then conflictArgs (map snd args) (map snd args')
                else pure Nothing
-      conflictNF i (NPrimVal _ c) (NPrimVal _ c')
+      conflictNF (NPrimVal _ c) (NPrimVal _ c')
           = if c == c'
                then pure (Just [])
                else pure Nothing
-      conflictNF _ _ _ = pure (Just [])
+      conflictNF (NTCon {}) (NBind _ _ (Pi {}) _) = pure Nothing
+      conflictNF (NPrimVal {}) (NBind _ _ (Pi {}) _) = pure Nothing
+      conflictNF _ _ = pure (Just [])
 
 -- A type that is a family applied to its indices: the only kind 'isEmpty'
 -- takes apart, since only a family has constructors to try.
@@ -457,94 +456,21 @@ altMatch (ConCase n t _ _) (ConCase n' t' _ _) = t == t'
 altMatch (ConstCase c _) (ConstCase c' _) = c == c'
 altMatch _ _ = False
 
--- Given a type and a list of case alternatives, return the
--- well-typed alternatives which were *not* in the list
-getMissingAlts : {auto c : Ref Ctxt Defs} ->
-                 {vars : _} ->
-                 FC -> Defs -> NF vars -> List (CaseAlt vars) ->
-                 Core (List (CaseAlt vars))
--- If it's a primitive other than WorldVal, there's too many to reasonably
--- check, so require a catch all
-getMissingAlts fc defs (NPrimVal _ $ PrT WorldType) alts
-    = if isNil alts
-         then pure [DefaultCase Unmatched]
-         else pure []
-getMissingAlts fc defs (NPrimVal _ c) alts
-  = do log "coverage.missing" 50 $ "Looking for missing alts at type " ++ show c
-       if any isDefault alts
-         then do log "coverage.missing" 20 "Found default"
-                 pure []
-         else pure [DefaultCase Unmatched]
--- Similarly for types
-getMissingAlts fc defs (NType {}) alts
-    = do log "coverage.missing" 50 "Looking for missing alts at type Type"
-         if any isDefault alts
-           then do log "coverage.missing" 20 "Found default"
-                   pure []
-           else pure [DefaultCase Unmatched]
-getMissingAlts fc defs nfty alts
-    = do log "coverage.missing" 50 $ "Getting constructors for: " ++ show nfty
-         logNF "coverage.missing" 20 "Getting constructors for" (mkEnv fc _) nfty
-         allCons <- getCons defs nfty
-         pure (filter (noneOf alts)
-                 (map (mkAlt fc Unmatched) allCons))
+-- The alternatives of a case, with one for each value of its type: where the
+-- type's constructors are known (`getCons`), a default becomes theirs, and a
+-- constructor without an alternative is missing; where they are not, the
+-- default stays, and is missing if there is none.
+everyAlt : {vars : _} ->
+           FC -> Maybe (List DataCon) -> List (CaseAlt vars) -> List (CaseAlt vars)
+everyAlt fc Nothing alts
+    = if any isDefault alts then alts else alts ++ [DefaultCase Unmatched]
+everyAlt fc (Just cons) alts
+    = let given = dropRep (concatMap rep alts) in
+          given ++ filter (\c => not (any (altMatch c) given)) (map (mkAlt fc Unmatched) cons)
   where
-    -- Return whether the alternative c matches none of the given cases in alts
-    noneOf : List (CaseAlt vars) -> CaseAlt vars -> Bool
-    noneOf alts c = not $ any (altMatch c) alts
-
--- Mapping of variable to constructor tag already matched for it
-KnownVars : Scope -> Type -> Type
-KnownVars vars a = List (Var vars, a)
-
-weakenNs : SizeOf args -> KnownVars vars a -> KnownVars (args ++ vars) a
-weakenNs args [] = []
-weakenNs args ((v, t) :: xs)
-  = (weakenNs args v, t) :: weakenNs args xs
-
-findTag : {idx, vars : _} ->
-          (0 p : IsVar n idx vars) -> KnownVars vars a -> Maybe a
-findTag v [] = Nothing
-findTag v ((v', t) :: xs)
-    = if MkVar v == v'
-         then Just t
-         else findTag v xs
-
-addNot : {idx, vars : _} ->
-         (0 p : IsVar n idx vars) -> Int -> KnownVars vars (List Int) ->
-         KnownVars vars (List Int)
-addNot v t [] = [(MkVar v, [t])]
-addNot v t ((v', ts) :: xs)
-    = if MkVar v == v'
-         then ((v', t :: ts) :: xs)
-         else ((v', ts) :: addNot v t xs)
-
-tagIsNot : List Int -> CaseAlt vars -> Bool
-tagIsNot ts (ConCase _ t' _ _) = not (t' `elem` ts)
-tagIsNot ts (ConstCase {}) = True
-tagIsNot ts (DelayCase {}) = True
-tagIsNot ts (DefaultCase _) = False
-
--- Replace a default case with explicit branches for the constructors.
--- This is easier than checking whether a default is needed when traversing
--- the tree (just one constructor lookup up front).
-replaceDefaults : {auto c : Ref Ctxt Defs} ->
-                  {vars : _} ->
-                  FC -> Defs -> NF vars -> List (CaseAlt vars) ->
-                  Core (List (CaseAlt vars))
--- Leave it alone if it's a primitive type though, since we need the catch
--- all case there
-replaceDefaults fc defs (NPrimVal {}) cs = pure cs
-replaceDefaults fc defs (NType {}) cs = pure cs
-replaceDefaults fc defs nfty cs
-    = do cs' <- traverse rep cs
-         pure (dropRep (concat cs'))
-  where
-    rep : CaseAlt vars -> Core (List (CaseAlt vars))
-    rep (DefaultCase sc)
-        = do allCons <- getCons defs nfty
-             pure (map (mkAlt fc sc) allCons)
-    rep c = pure [c]
+    rep : CaseAlt vars -> List (CaseAlt vars)
+    rep (DefaultCase sc) = map (mkAlt fc sc) cons
+    rep c = [c]
 
     dropRep : List (CaseAlt vars) -> List (CaseAlt vars)
     dropRep [] = []
@@ -698,104 +624,64 @@ sameCon (n, t) (n', t')
 -- when we reach a leaf we know what patterns were used to get there,
 -- and return those patterns.
 -- The returned patterns are those arising from the *missing* cases.
--- A split of a variable that stands for a pattern variable refines it,
--- throughout what the walk has built; a split of one that stands for what a
--- split further up built is taken only by the alternative of that
--- constructor, delay or constant, and binds its arguments to the parts the
--- first split built.
+-- What a variable stands for says which alternatives a split of it can take:
+-- a pattern variable every one, each refining it throughout what the walk
+-- has built; what a split further up built only the first that matches it, as
+-- in evaluation, its arguments bound to the parts the first split built; if
+-- none does, evaluation ends there too, and the case is missing.
 buildArgs : {auto c : Ref Ctxt Defs} ->
             {vars : _} ->
             FC -> Defs ->
-            KnownVars vars Int -> -- Things which have definitely match
-            KnownVars vars (List Int) -> -- Things an argument *can't* be
-                                    -- (because a previous case matches)
             (next : Int) -> -- the number of the next pattern variable a
                             -- split names
             Standing outer vars -> CaseTree vars -> Core (List (List ClosedTerm))
-buildArgs fc defs known not next standing cs@(Case idx el ty altsIn)
-  -- If we've already matched on 'el' in this branch, restrict the alternatives
-  -- to the tag we already know. Otherwise, add missing cases and filter out
-  -- the ones it can't possibly be (the 'not') because a previous case
-  -- has matched.
+buildArgs fc defs next standing (Case idx el ty altsIn)
     = do let fenv = mkEnv fc _
          nfty <- nf defs fenv ty
-         alts <- replaceDefaults fc defs nfty altsIn
-         let alts' = alts ++ !(getMissingAlts fc defs nfty alts)
-         let altsK = maybe alts' (\t => filter (tagIs t) alts')
-                              (findTag el known)
-         let altsN = maybe altsK (\ts => filter (tagIsNot ts) altsK)
-                              (findTag el not)
-         buildArgsAlt not altsN
+         logNF "coverage.missing" 20 "Getting constructors for" fenv nfty
+         alts <- pure (everyAlt fc !(getCons defs nfty) altsIn)
+         case standsFor el standing of
+              Unsplit x => concat <$> traverse (refining x) alts
+              built => firstOf built alts
   where
-    buildArgAlt : KnownVars vars (List Int) ->
-                  CaseAlt vars -> Core (List (List ClosedTerm))
-    buildArgAlt not' (ConCase n t args sc)
-        = do let l = mkSizeOf args
-             case standsFor el standing of
-                  Unsplit x =>
-                     do let (parts, next') = freshParts args next
-                        buildArgs fc defs (weakenNs l ((MkVar el, t) :: known))
-                                  (weakenNs l not') next'
-                                  (refineStanding x (ConApplied n t parts)
-                                                  (bindParts args parts standing))
-                                  sc
-                  ConApplied n' t' parts =>
-                     do same <- sameCon (n, t) (n', t')
-                        if same
-                           then buildArgs fc defs (weakenNs l ((MkVar el, t) :: known))
-                                          (weakenNs l not') next
-                                          (bindParts args parts standing) sc
-                           else pure []
-                  -- A delay or a constant, which no constructor's
-                  -- alternative matches.
-                  DelayBuilt {} => pure []
-                  ConstBuilt {} => pure []
-    buildArgAlt not' (DelayCase t a sc)
-        = let l = mkSizeOf [t, a] in
-              case standsFor el standing of
-                   Unsplit x =>
-                      let tyPart = freshPart next
-                          argPart = freshPart (next + 1) in
-                          buildArgs fc defs (weakenNs l known) (weakenNs l not')
-                                    (next + 2)
-                                    (refineStanding x (DelayBuilt tyPart argPart)
-                                                    (bindParts [t, a] [tyPart, argPart] standing))
-                                    sc
-                   DelayBuilt tyPart argPart =>
-                      buildArgs fc defs (weakenNs l known) (weakenNs l not') next
-                                (bindParts [t, a] [tyPart, argPart] standing) sc
-                   -- A constructor or a constant, which no delay is.
-                   ConApplied {} => pure []
-                   ConstBuilt {} => pure []
-    buildArgAlt not' (ConstCase c sc)
-        = case standsFor el standing of
-               Unsplit x =>
-                  buildArgs fc defs known not' next
-                            (refineStanding x (ConstBuilt c) standing) sc
-               ConstBuilt c' =>
-                  if c == c'
-                     then buildArgs fc defs known not' next standing sc
-                     else pure []
-               -- A constructor or a delay, which no constant is.
-               ConApplied {} => pure []
-               DelayBuilt {} => pure []
-    buildArgAlt not' (DefaultCase sc)
-        = buildArgs fc defs known not' next standing sc
+    refining : Name -> CaseAlt vars -> Core (List (List ClosedTerm))
+    refining x (ConCase n t args sc)
+        = let (parts, next') = freshParts args next in
+              buildArgs fc defs next'
+                        (refineStanding x (ConApplied n t parts)
+                                        (bindParts args parts standing))
+                        sc
+    refining x (DelayCase t a sc)
+        = let tyPart = freshPart next
+              argPart = freshPart (next + 1) in
+              buildArgs fc defs (next + 2)
+                        (refineStanding x (DelayBuilt tyPart argPart)
+                                        (bindParts [t, a] [tyPart, argPart] standing))
+                        sc
+    refining x (ConstCase c sc)
+        = buildArgs fc defs next (refineStanding x (ConstBuilt c) standing) sc
+    refining x (DefaultCase sc) = buildArgs fc defs next standing sc
 
-    buildArgsAlt : KnownVars vars (List Int) -> List (CaseAlt vars) ->
-                   Core (List (List ClosedTerm))
-    buildArgsAlt not' [] = pure []
-    buildArgsAlt not' (c@(ConCase _ t _ _) :: cs)
-        = pure $ !(buildArgAlt not' c) ++
-                 !(buildArgsAlt (addNot el t not') cs)
-    buildArgsAlt not' (c :: cs)
-        = pure $ !(buildArgAlt not' c) ++ !(buildArgsAlt not' cs)
+    firstOf : Built -> List (CaseAlt vars) -> Core (List (List ClosedTerm))
+    firstOf built [] = buildArgs fc defs next standing Unmatched
+    firstOf built (DefaultCase sc :: _) = buildArgs fc defs next standing sc
+    firstOf built@(ConApplied n t parts) (ConCase n' t' args sc :: alts)
+        = if !(sameCon (n, t) (n', t'))
+             then buildArgs fc defs next (bindParts args parts standing) sc
+             else firstOf built alts
+    firstOf (DelayBuilt tyPart argPart) (DelayCase t a sc :: _)
+        = buildArgs fc defs next (bindParts [t, a] [tyPart, argPart] standing) sc
+    firstOf built@(ConstBuilt c) (ConstCase c' sc :: alts)
+        = if c == c'
+             then buildArgs fc defs next standing sc
+             else firstOf built alts
+    firstOf built (_ :: alts) = firstOf built alts
 
-buildArgs fc defs known not next standing (STerm _ vs)
+buildArgs fc defs next standing (STerm _ vs)
     = pure [] -- matched, so return nothing
-buildArgs fc defs known not next standing Unmatched
+buildArgs fc defs next standing Unmatched
     = pure [builtTerms fc (argumentsOf standing)] -- unmatched, so return it
-buildArgs fc defs known not next standing Impossible
+buildArgs fc defs next standing Impossible
     = pure [] -- not a possible match, so return nothing
 
 -- Traverse a case tree and return pattern clauses which are not
@@ -810,7 +696,7 @@ getMissing : {vars : _} ->
              Core (List ClosedTerm)
 getMissing fc n ty ctree
    = do defs <- get Ctxt
-        pats <- buildArgs fc defs [] [] 0 (Arguments (unsplit vars)) ctree
+        pats <- buildArgs fc defs 0 (Arguments (unsplit vars)) ctree
         pats <- for pats $ trimArgs defs [<] !(nf defs Env.empty ty)
         unless (null pats) $
           logC "coverage.missing" 20 $ map unlines $
@@ -840,7 +726,7 @@ getNonCoveringRefs fc n
 
         -- Case blocks aren't recursive, so we're safe!
         cbad <- traverse (getNonCoveringRefs fc) cases
-        topbad <- filterM (notCovering defs) ds
+        topbad <- filterM (notCovering defs (BlockedHint `elem` flags d)) ds
         pure (topbad ++ concat cbad)
   where
     isCase : Name -> Bool
@@ -852,10 +738,12 @@ getNonCoveringRefs fc n
     noAssert (n, True) = Nothing
     noAssert (n, False) = Just n
 
-    notCovering : Defs -> Name -> Core Bool
-    notCovering defs n
+    -- An implementation being made (its hint is blocked) names its methods
+    -- before their bodies: what it misses through them is not recorded.
+    notCovering : Defs -> (making : Bool) -> Name -> Core Bool
+    notCovering defs making n
         = case !(lookupCtxtExact n (gamma defs)) of
-               Just def => case isCovering (totality def) of
+               Just def => case isCovering (if making then totality def else asPromised def) of
                                 IsCovering => pure False
                                 _ => pure True
                _ => pure False

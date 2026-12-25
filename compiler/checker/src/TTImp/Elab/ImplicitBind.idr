@@ -29,18 +29,19 @@ mkOuterHole : {vars : _} ->
               {auto u : Ref UST UState} ->
               FC -> RigCount ->
               Name -> Env Term vars -> Maybe (Glued vars) ->
-              Core (Term vars, Term vars)
+              Core (Term vars, Term vars, Maybe (Glued vars))
 mkOuterHole loc rig n topenv (Just expty_in)
     = do est <- get EST
          let sub = subEnv est
          expected <- getTerm expty_in
-         case shrink expected sub of
+         case shrinkType expected sub of
               -- Can't shrink so rely on unification with expected type later
-              Nothing => mkOuterHole loc rig n topenv Nothing
+              Nothing => do (tm, ty, _) <- mkOuterHole loc rig n topenv Nothing
+                            pure (tm, ty, Just expty_in)
               Just exp' =>
                   do let env = outerEnv est
                      tm <- implBindVar loc rig env n exp'
-                     pure (thin tm sub, thin exp' sub)
+                     pure (thin tm sub, thin exp' sub, Nothing)
 mkOuterHole loc rig n topenv Nothing
     = do est <- get EST
          let sub = subEnv est
@@ -51,13 +52,14 @@ mkOuterHole loc rig n topenv Nothing
          log "elab.implicits" 10 $ "Made metavariable for type of " ++ show n ++ ": " ++ show nm
          put EST (addBindIfUnsolved nm loc rig Explicit topenv (thin ty sub) (TType loc u) est)
          tm <- implBindVar loc rig env n ty
-         pure (thin tm sub, thin ty sub)
+         pure (thin tm sub, thin ty sub, Nothing)
 
 -- Make a hole standing for the pattern variable, which we'll instantiate
 -- with a bound pattern variable later.
 -- Returns the hole term, its expected type (this is the type we'll use when
--- we see the name later) and the type the binder will need to be when we
--- instantiate it.
+-- we see the name later), the type the binder will need to be when we
+-- instantiate it, and the expected type where the hole's is still to unify
+-- with it: made at that type, it is that type.
 export
 mkPatternHole : {vars' : _} ->
                 {auto e : Ref EST (EState vars')} ->
@@ -65,10 +67,10 @@ mkPatternHole : {vars' : _} ->
                 {auto u : Ref UST UState} ->
                 FC -> RigCount -> Name -> Env Term vars' -> BindMode ->
                 Maybe (Glued vars') ->
-                Core (Term vars', Term vars', Term vars')
+                Core (Term vars', Term vars', Term vars', Maybe (Glued vars'))
 mkPatternHole loc rig n env (PI _) exp
-    = do (tm, exp) <- mkOuterHole loc rig n env exp
-         pure (tm, exp, exp)
+    = do (tm, exp, still) <- mkOuterHole loc rig n env exp
+         pure (tm, exp, exp, still)
 mkPatternHole {vars'} loc rig n topenv imode (Just expty_in)
     = do est <- get EST
          let sub = subEnv est
@@ -80,7 +82,8 @@ mkPatternHole {vars'} loc rig n topenv imode (Just expty_in)
                   do tm <- implBindVar loc rig env n exp'
                      pure (apply loc (thin tm sub) (mkArgs [<] sub),
                            expected,
-                           thin exp' sub)
+                           thin exp' sub,
+                           Nothing)
   where
     mkArgs : {0 vs : _} -> SizeOf seen -> Thin newvars vs -> List (Term (seen <>> vs))
     mkArgs p Refl = []
@@ -136,7 +139,7 @@ bindUnsolved {vars} fc elabmode _
                    Thin outer vs -> Thin outer vars ->
                    Term vs -> Core (Term vs)
     makeBoundVar n loc rig p env sub subvars expected
-        = case shrink expected sub of
+        = case shrinkType expected sub of
                Nothing => do tmn <- toFullNames expected
                              throw (GenericMsg fc ("Can't bind implicit " ++ show n ++ " of type " ++ show tmn))
                Just exp' =>
@@ -424,7 +427,7 @@ checkBindVar rig elabinfo nest env fc nm topexp
 
          case lookup n (boundNames est) of
               Nothing =>
-                do (tm, exp, bty) <- mkPatternHole fc rig n env
+                do (tm, exp, bty, still) <- mkPatternHole fc rig n env
                                               (implicitMode elabinfo)
                                               topexp
                    -- In PI mode, it's invertible like any other pi bound thing
@@ -435,7 +438,7 @@ checkBindVar rig elabinfo nest env fc nm topexp
                    update EST { boundNames $= ((n, NameBinding fc rig Explicit tm exp) ::),
                                 toBind $= ((n, NameBinding fc rig Explicit tm bty) :: ) }
 
-                   checkExp rig elabinfo env fc tm (gnf env exp) topexp
+                   checkExp rig elabinfo env fc tm (gnf env exp) still
               Just bty =>
                 do -- Check rig is consistent with the one in bty, and
                    -- update if necessary
@@ -508,50 +511,36 @@ unifiedParts = InParts . placed 0
 
 -- Where a pattern's holes for the arguments it leaves to unification
 -- (`marks`) stand, read before their solutions are put in place, along the
--- parts the case tree splits a pattern into: the arguments of a data or type
--- constructor, an as-pattern's pattern, a delay's type and value, an arrow's
--- domain and codomain. Any other hole that is solved is read through its
--- solution: an argument checked after the ones beside it stands as a hole
--- its pattern solves. Where it reads no further, nothing is unified: the
--- case tree reads a function's application (a literal) as a pattern of
--- another shape, whose parts are not its arguments.
-mutual
-  unifiedIn : {auto c : Ref Ctxt Defs} ->
-              (marks : List Name) -> Term vars -> Core Unified
-  unifiedIn marks (Meta _ n i _)
-      = if n `elem` marks
-           then pure Entirely
-           else do defs <- get Ctxt
-                   Just (PMDef _ [] body) <- lookupDefExact (Resolved i) (gamma defs)
-                        | _ => pure noneUnified
-                   STerm _ soln <- treeOf body
-                        | _ => pure noneUnified
-                   unifiedInSolution marks soln
-  unifiedIn marks (As _ _ _ p) = unifiedIn marks p
-  unifiedIn marks (TDelay _ _ ty v)
-      = pure (unifiedParts [!(unifiedIn marks ty), !(unifiedIn marks v)])
-  unifiedIn marks (Bind _ _ (Pi _ _ _ s) t)
-      = pure (unifiedParts [!(unifiedIn marks s), !(unifiedIn marks t)])
-  unifiedIn marks tm@(App {})
-      = case getFnArgs tm of
-             (Ref _ (DataCon {}) _, args) => unifiedParts <$> traverse (unifiedIn marks) args
-             (Ref _ (TyCon {}) _, args) => unifiedParts <$> traverse (unifiedIn marks) args
-             _ => pure noneUnified
-  unifiedIn marks _ = pure noneUnified
-
-  -- A hole's solution past the binders it makes of the hole's arguments.
-  unifiedInSolution : {auto c : Ref Ctxt Defs} ->
-                      (marks : List Name) -> Term vs -> Core Unified
-  unifiedInSolution marks (Bind _ _ (Lam {}) sc) = unifiedInSolution marks sc
-  unifiedInSolution marks (Bind _ _ (Let {}) sc) = unifiedInSolution marks sc
-  unifiedInSolution marks tm = unifiedIn marks tm
-
--- What of a left-hand side, the function it defines applied to its
--- arguments, is left to unification, by place among the arguments.
-unifiedLHS : {auto c : Ref Ctxt Defs} ->
-             (marks : List Name) -> Term vars -> Core Unified
-unifiedLHS [] _ = pure noneUnified
-unifiedLHS marks tm = unifiedParts <$> traverse (unifiedIn marks) (getArgs tm)
+-- parts the case tree splits a pattern into, from the function a left-hand
+-- side defines (`top`). Any other solved hole is read through its solution,
+-- past its binders: what waited for an argument further left stands as one.
+unifiedIn : {auto c : Ref Ctxt Defs} ->
+            (marks : List Name) -> (top : Bool) -> Term vars -> Core Unified
+unifiedIn marks top (Meta _ n i _)
+    = do let False = n `elem` marks
+               | True => pure Entirely
+         defs <- get Ctxt
+         Just (PMDef _ [] body) <- lookupDefExact (Resolved i) (gamma defs)
+              | _ => pure noneUnified
+         STerm _ soln <- treeOf body
+              | _ => pure noneUnified
+         solution soln
+  where
+    solution : Term vs -> Core Unified
+    solution (Bind _ _ (Lam {}) sc) = solution sc
+    solution (Bind _ _ (Let {}) sc) = solution sc
+    solution tm = unifiedIn marks top tm
+unifiedIn marks _ (As _ _ _ p) = unifiedIn marks False p
+unifiedIn marks _ (Erased _ (Dotted p)) = unifiedIn marks False p
+unifiedIn marks _ (TDelay _ _ ty v) = unifiedParts <$> traverse (unifiedIn marks False) [ty, v]
+unifiedIn marks _ (Bind _ _ (Pi _ _ _ s) t)
+    = pure (unifiedParts [!(unifiedIn marks False s), !(unifiedIn marks False t)])
+unifiedIn marks top tm
+    = do let (Ref _ nt _, args) = getFnArgs tm
+               | _ => pure noneUnified
+         if top || isJust (isCon nt)
+            then unifiedParts <$> traverse (unifiedIn marks False) args
+            else pure noneUnified
 
 export
 checkBindHere : {vars : _} ->
@@ -624,10 +613,10 @@ checkBindHere rig elabinfo nest env fc bindmode tm exp
          -- What the pattern leaves to unification, where it stands, read
          -- while each hole for it is still a hole (`normaliseHoles`, below,
          -- puts the solutions in their places).
-         unified <- unifiedLHS (marks !(get EST)) tmv
-         update EST { unified := unified }
-         checkDots -- Check dot patterns unifying with the claimed thing
-                   -- before binding names
+         unified <- if onLHS (elabMode elabinfo) then unifiedIn (marks !(get EST)) True tmv else pure noneUnified
+         dotted <- checkDots -- Check dot patterns unifying with the claimed
+                             -- thing before binding names
+         update EST { unified := (dotted, unified) }
 
          logTerm "elab.implicits" 5 "Binding names" tmv
          logTermNF "elab.implicits" 5 "Normalised" env tmv

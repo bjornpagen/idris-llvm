@@ -13,6 +13,7 @@ import Idris.Syntax
 
 import Data.String
 import System.File
+import Libraries.Data.NameMap
 
 %default covering
 

@@ -769,17 +769,15 @@ Show IPTerm where
 
 public export 0
 Method : Type
-Method = WithNameRigTot RawImp
+Method = WithNameRigTot ()
 
 public export
 record IFaceInfo where
   constructor MkIFaceInfo
   iconstructor : Name
-  implParams : List Name
   params : List Name
-  parents : List RawImp
   methods : List Method
-     -- ^ name, whether a data method, and desugared type (without constraint)
+     -- ^ the constructor holds their types
   defaults : List (Name, List ImpClause)
 
 -- If you update this, update 'extendSyn' in Desugar to keep it up to date

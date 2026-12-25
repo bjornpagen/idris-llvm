@@ -124,6 +124,7 @@ normaliseHoleTypes
                          WithinDepth ty' => pure ty'
                          TooDeep => normaliseHoles defs Env.empty ty
              ignore $ addDef (Resolved i) ({ type := ty' } def)
+             update UST { openDots $= map (i ::) }
 
     normaliseH : Defs -> Int -> Core ()
     normaliseH defs i
@@ -142,8 +143,8 @@ addHoleToSave n
          addToSave n
          traverse_ addToSave ms
 
--- Elaborate a term, returning with it and its type what of it, as a
--- pattern, is left to unification (`unified`).
+-- Elaborate a term, returning with it and its type whether it, as a
+-- pattern, has a dot, and what of it is left to unification (`unified`).
 export
 elabTermSubMarked : {inner, vars : _} ->
                      {auto c : Ref Ctxt Defs} ->
@@ -155,7 +156,7 @@ elabTermSubMarked : {inner, vars : _} ->
                      NestedNames vars -> Env Term vars ->
                      Env Term inner -> Thin inner vars ->
                      RawImp -> Maybe (Glued vars) ->
-                     Core (Term vars, Glued vars, Unified)
+                     Core (Term vars, Glued vars, Bool, Unified)
 elabTermSubMarked {vars} defining mode opts nest env env' sub tm ty
     = do let incase = elem InCase opts
          let inTrans = elem InTrans opts
@@ -207,23 +208,25 @@ elabTermSubMarked {vars} defining mode opts nest env env' sub tm ty
 
          dumpConstraints "elab" 4 False
          defs <- get Ctxt
-         chktm <- normaliseArgHoles defs env chktm
-         -- Solving a hole may expose a type-level literal. Pattern
-         -- literals were settled before checking the left hand side.
-         chktm <- readLiteralAt mode chktm $ \site => case site of
-              OnLeftHandSide => pure chktm
-              InTerm => settleLiterals !getPrimitiveNames env chktm
-
-         -- Linearity and hole checking.
-         -- on the LHS, all holes need to have been solved
+         -- A left-hand side was put in that form when its names were bound.
          chktm <- case mode of
-              InLHS _ => do when (not incase) $ checkUserHolesAfter constart True
+              InLHS _ => fillHoles defs env chktm
+              InTransform => fillHoles defs env chktm
+              _ => normaliseArgHoles defs env chktm
+         -- Solving a hole may expose a type-level literal.
+         chktm <- readLiteralAt mode chktm $
+              settleLiterals !getPrimitiveNames env chktm
+
+         -- Linearity and hole checking. On the LHS, all holes need to have been
+         -- solved. A case block may leave holes; a guess would match anything.
+         chktm <- case mode of
+              InLHS _ => do if not incase then checkUserHolesAfter constart True
+                               else when (any (>= constart) (keys !getGuesses)) $ throw
+                                 (CaseCompile (getFC tm) !(getFullName (Resolved defining)) UnknownType)
                             pure chktm
-              InTransform => do when (not incase) $ checkUserHolesAfter constart True
-                                pure chktm
-              -- elsewhere, all unification problems must be
-              -- solved, though we defer that if it's a case block since we
-              -- might learn a bit more later.
+              InTransform => do checkUserHolesAfter constart True; pure chktm
+              -- elsewhere, all unification problems must be solved, though a
+              -- case block defers that, since we might learn a bit more later.
               _ => if (not incase)
                       then do checkUserHolesAfter constart inTrans
                               linearCheck (getFC tm) rigc env chktm

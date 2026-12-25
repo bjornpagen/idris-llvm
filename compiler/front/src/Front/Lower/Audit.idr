@@ -144,7 +144,6 @@ auditAfterLower mainMod mainDef = do
 -- references, even when a total helper takes it as the proof argument.
 completeProof : {0 vs : Scope} -> Term vs -> Bool
 completeProof (Meta {}) = False
-completeProof (Erased _ (Dotted tm)) = completeProof tm
 completeProof (Erased _ _) = False
 completeProof (Bind _ _ b sc) = all completeProof b && completeProof sc
 completeProof (App _ f a) = completeProof f && completeProof a
@@ -163,11 +162,14 @@ export
 isProofTermTrusted : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> ClosedTerm -> Core Bool
 isProofTermTrusted tm =
   if not (completeProof tm) then pure False else
-    let refs = getRefs (NS builtinNS (knownUN Kassert_total)) tm in
+    let refs = getRefs assertion tm in
     if any id (values refs) then pure False else checkAll (keys refs)
   where
+    assertion : Name
+    assertion = NS builtinNS (knownUN Kassert_total)
+
     markUntrusted : Name -> Core Bool
-    markUntrusted k = get LSt >>= \st => put LSt ({ trustedMap $= insert k False } st) >> pure False
+    markUntrusted k = update LSt { trustedMap $= insert k False } >> pure False
 
     -- Generated functions can still be unchecked. Failure to establish
     -- termination or positivity leaves the runtime check in place.
@@ -178,9 +180,11 @@ isProofTermTrusted tm =
         t => pure t
       pure $ case result of IsTerminating => True; _ => False
 
-    trustedDef : Name -> GlobalDef -> Core Bool
-    trustedDef fullN gd =
-      if gd.isEscapeHatch || any id (values (refersTo gd)) then pure False else
+    -- A name only `stated` in a type must end, or the type can prove anything.
+    -- There a primitive ends, and an installed library's assertion is taken.
+    trustedDef : (stated : Bool) -> LowerState -> Name -> GlobalDef -> NameMap Bool -> Core Bool
+    trustedDef stated st fullN gd types =
+      if gd.isEscapeHatch || (not stated || isUserFC st.userMods gd.location) && any id (values (refersTo gd) ++ values types) then pure False else
       case gd.definition of
         PMDef {} => case (gd.totality.isCovering, gd.refersToM) of
           (IsCovering, Just _) => checked fullN gd
@@ -189,38 +193,31 @@ isProofTermTrusted tm =
         DCon {} => pure (isTrustedTotal gd)
         Builtin BelieveMe => pure False
         Builtin Crash => pure False
-        Builtin _ => pure (isTrustedTotal gd)
+        Builtin _ => pure (stated || isTrustedTotal gd)
         _ => pure False
 
-    bfs : List Name -> NameMap () -> Core Bool
+    -- What types state waits at the end, so a name in both is met as a proof's.
+    bfs : List (Bool, Name) -> NameMap () -> Core Bool
     bfs [] _ = pure True
-    bfs (n :: ns) seen = do
-      fullN <- toFullNames n
-      case lookup fullN seen of
-        Just () => bfs ns seen
-        Nothing => do
-          st <- get LSt; let seen' = insert fullN () seen
-          case lookup fullN st.trustedMap of
-            Just True  => bfs ns seen'
-            Just False => pure False
-            Nothing => do
-              defs <- get Ctxt
-              Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => markUntrusted fullN
-              if !(trustedDef fullN gd)
-                then bfs (keys (refersTo gd) ++ ns) seen'
-                else markUntrusted fullN
+    bfs ((stated, n) :: ns) seen = do
+      fullN <- toFullNames n; st <- get LSt; defs <- get Ctxt
+      let seen' = insert fullN () seen
+          no = if stated then pure False else markUntrusted fullN
+      case (lookup fullN seen, lookup fullN st.trustedMap) of
+        (Just (), _) => bfs ns seen
+        (_, Just True) => bfs ns seen'
+        (_, known) => if not stated && isJust known then pure False else do
+          Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => no
+          let types = addRefs False assertion (getMetas gd.type) gd.type
+          True <- trustedDef stated st fullN gd types | False => no
+          bfs (map (stated,) (keys (refersTo gd)) ++ ns ++ map (True,) (keys types)) seen'
 
     checkAll : List Name -> Core Bool
-    checkAll [] = pure True
-    checkAll (r :: rs) = do
+    checkAll = allM $ \r => do
       fullR <- toFullNames r; st <- get LSt
-      case lookup fullR st.trustedMap of
-        Just True  => checkAll rs
-        Just False => pure False
-        Nothing => do
-          ok <- bfs [fullR] empty
-          st1 <- get LSt; put LSt ({ trustedMap $= insert fullR ok } st1)
-          if ok then checkAll rs else pure False
+      let Nothing = lookup fullR st.trustedMap | Just known => pure known
+      ok <- bfs [(False, fullR)] empty
+      update LSt { trustedMap $= insert fullR ok }; pure ok
 
 public export
 data RewriteKind = RwImpl | RwReplace

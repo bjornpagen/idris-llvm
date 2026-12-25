@@ -34,6 +34,7 @@ import Data.Either
 import Data.List
 import Data.String
 import Data.Maybe
+import Libraries.Data.IntMap
 import Libraries.Data.NameMap
 import Libraries.Data.WithDefault
 import Libraries.Text.PrettyPrint.Prettyprinter
@@ -50,7 +51,7 @@ impossibleErrOK defs (CantSolveEq fc gam env l r)
     = do let defs = { gamma := gam } defs
          mismatchNF StopAtDelays defs !(nf defs env l) !(nf defs env r)
 impossibleErrOK defs (CyclicMeta {}) = pure True
-impossibleErrOK defs (AllFailed errs)
+impossibleErrOK defs (AllFailed errs@(_ :: _))
     = allM (impossibleErrOK defs) (map snd errs)
 impossibleErrOK defs (WhenUnifying _ _ _ _ _ err)
     = impossibleErrOK defs err
@@ -87,12 +88,12 @@ extendEnv env p nest tm ty = go env p nest tm Pre ty
                  (Thin inner vars',
                   Env Term vars', NestedNames vars',
                   Term vars', Term vars'))
-    go env p nest (Bind _ n (PVar fc c pi tmty) sc) prf (Bind _ _ (PVTy {}) tysc)
-        = go (PVar fc c pi tmty :: env) (Drop p) (weaken (dropName n nest)) sc (Ext prf) tysc
+    go env p nest (Bind _ n b@(PVar {}) sc) prf (Bind _ _ (PVTy {}) tysc)
+        = go (!(traverse undotted b) :: env) (Drop p) (weaken (dropName n nest)) sc (Ext prf) tysc
     -- PLet on the left becomes Let on the right, to give it computational force
     go env p nest (Bind _ n (PLet fc c tmval tmty) sc) prf (Bind _ _ (PLet {}) tysc)
-        = go (Let fc c tmval tmty :: env) (Drop p) (weaken (dropName n nest)) sc (Ext prf) tysc
-    go env p nest tm prf ty = pure (_ ** (p, env, nest, tm, compatTerm prf ty))
+        = go (Let fc c !(undotted tmval) !(undotted tmty) :: env) (Drop p) (weaken (dropName n nest)) sc (Ext prf) tysc
+    go env p nest tm prf ty = pure (_ ** (p, env, nest, tm, !(undotted (compatTerm prf ty))))
 
 -- Find names which are applied to a function in a Rig1/Rig0 position,
 -- so that we know how they should be bound on the right hand side of the
@@ -213,9 +214,9 @@ checkLHS : {vars : _} ->
                  (vars' ** (Thin vars vars',
                            Env Term vars', NestedNames vars',
                            Term vars', Term vars',
-                           -- what of it the clause leaves to
-                           -- unification
-                           Unified)))
+                           -- whether it has a dot, and what of it the
+                           -- clause leaves to unification
+                           (Bool, Unified))))
 checkLHS {vars} trans mult n opts nest env fc lhs_in
     = do defs <- get Ctxt
          logRaw "declare.def.lhs" 30 "Raw LHS: " lhs_in
@@ -242,35 +243,27 @@ checkLHS {vars} trans mult n opts nest env fc lhs_in
          let lhsMode = if trans
                           then InTransform
                           else InLHS mult
+         outer <- openDots <$> get UST
+         update UST { openDots := Nothing }
          (lhstm, lhstyg, unified) <-
              wrapErrorC opts (InLHS fc !(getFullName (Resolved n))) $
                      elabTermSubMarked n lhsMode opts nest env env Refl
                                 (IBindHere fc PATTERN lhs) Nothing
          logTerm "declare.def.lhs" 5 "Checked LHS term" lhstm
-         lhsty <- getTerm lhstyg
-
-         defs <- get Ctxt
-         let lhsenv = letToLam env
-         -- we used to fully normalise the LHS, to make sure fromInteger
-         -- patterns were allowed, but now they're fully normalised anyway
-         -- so we only need to do the holes. If there's a lot of type level
-         -- computation, this is a huge saving!
-         lhstm <- normaliseHoles defs lhsenv lhstm
-         lhsty <- normaliseHoles defs env lhsty
+         lhsty <- fillHoles !(get Ctxt) env !(getTerm lhstyg)
+         closeDots outer
          linvars_in <- findLinear True 0 linear lhstm
-         logTerm "declare.def.lhs" 10 "Checked LHS term after normalise" lhstm
          log "declare.def.lhs" 5 $ "Linearity of names in " ++ show n ++ ": " ++
                  show linvars_in
 
          linvars <- combineLinear fc linvars_in
          let lhstm_lin = setLinear linvars lhstm
-         let lhsty_lin = setLinear linvars lhsty
 
          logTerm "declare.def.lhs" 3 "LHS term" lhstm_lin
-         logTerm "declare.def.lhs" 5 "LHS type" lhsty_lin
+         logTerm "declare.def.lhs" 5 "LHS type" lhsty
 
          (vars' ** (sub', env', nest', lhstm', lhsty')) <-
-             extendEnv env Refl nest lhstm_lin lhsty_lin
+             extendEnv env Refl nest lhstm_lin lhsty
          pure (lhs, (vars' ** (sub', env', nest', lhstm', lhsty', unified)))
 
 -- Return whether any of the pattern variables are in an empty type, where
@@ -287,6 +280,171 @@ hasEmptyPat defs env (Bind fc x b sc)
    = pure $ !(isEmpty defs env !(nf defs env (binderType b)))
             || !(hasEmptyPat defs (b :: env) sc)
 hasEmptyPat defs env _ = pure False
+
+-- What becomes of a left-hand side checked by itself: no value fits it; it
+-- is this pattern, the implicits and all that its constructors' types say
+-- filled in; or an error that is no mismatch leaves that open.
+data Alone = Refuted | Stands ClosedTerm | Undecided
+
+checkAlone : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> {auto dl : Ref DLY DelayedElabs} ->
+             {auto s : Ref Syn SyntaxInfo} -> {auto o : Ref ROpts REPLOpts} ->
+             Int -> RigCount -> ClosedTerm -> Core Alone
+checkAlone n mult tm
+    = do itm <- unelabNoPatvars Env.empty tm
+         let itm = map rawName itm
+         -- Whether the clause is impossible is a question: what checking
+         -- it did is taken back, whatever the answer.
+         tried <- speculate [dl]
+           (do ctxt <- get Ctxt
+               log "declare.def.impossible" 3 $ "Checking for impossibility: " ++ show itm
+               autoimp <- isUnboundImplicits
+               setUnboundImplicits True
+               (_, lhstm) <- bindNames False itm
+               setUnboundImplicits autoimp
+               (lhstm, _) <- elabTerm n (InLHS mult) [] (MkNested []) Env.empty
+                                (IBindHere (getLoc tm) COVERAGE lhstm) Nothing
+               defs <- get Ctxt
+               if !(hasEmptyPat defs Env.empty lhstm)
+                  then do log "declare.def.impossible" 5 "Some empty pat"
+                          pure Refuted
+                  else do log "declare.def.impossible" 5 "No empty pat"
+                          let empty = clearDefs ctxt
+                          Stands <$> closeEnv empty !(nf empty Env.empty lhstm))
+         case outcomeOf tried of
+              Right answer => pure answer
+              Left err =>
+                do defs <- get Ctxt
+                   if !(impossibleErrOK defs err)
+                      then do logC "declare.def.impossible" 5 $
+                                do text <- errorText err
+                                   pure "impossible because \{text}"
+                              pure Refuted
+                      else pure Undecided
+  where
+    closeEnv : Defs -> ClosedNF -> Core ClosedTerm
+    closeEnv defs (NBind bfc x (PVar {}) sc)
+        = closeEnv defs !(applyScope defs sc (toClosure defaultOpts Env.empty (Ref bfc Bound x)))
+    closeEnv defs nf = quote defs Env.empty nf
+
+lhsOf : FC -> Int -> List Pat -> ClosedTerm
+lhsOf fc n ps = apply fc (Ref fc Func (Resolved n)) (map (mkTerm []) ps)
+
+-- A clause may say no more than the places its match tests say: its
+-- right-hand side is taken wherever they fit. What they say is found by
+-- checking them by themselves (`alone`), anything standing at the others, and
+-- what is found has to be the clause's patterns (`said`) at some values of its
+-- variables. A constructor beyond that stands only where each other one of
+-- its family is refuted: then it is one of the things the tests say. What
+-- the clause solved outside itself stays solved for these questions, and
+-- nothing they solve is kept. Tests that are typed only by what stands at an
+-- erased place refute nothing: a value of another type can pass them.
+saysNoMore : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> {auto dl : Ref DLY DelayedElabs} ->
+             {auto s : Ref Syn SyntaxInfo} -> {auto o : Ref ROpts REPLOpts} ->
+             FC -> Int -> RigCount -> (said, alone : List Pat) -> Core ()
+saysNoMore fc n mult said alone
+    = do answer <- checkAlone n mult (lhsOf fc n alone)
+         let Just found = standing answer
+              | Nothing => pure ()
+         places@((p, _) :: _) <- saysBeyond (Resolved n) said found
+              | [] => pure ()
+         Just more <- forced (typed answer) found places
+              | Nothing => refuse (reason p) (mkTerm [] p)
+         saysNoMore fc n mult said more
+  where
+    refuse : DotReason -> ClosedTerm -> Core ()
+    refuse why tm = throw (BadDotPattern (getLoc tm) Env.empty why tm tm)
+
+    -- Where the tests cannot be checked by themselves, since what types them
+    -- stands at an erased place, they say what they are and nothing else.
+    standing : Alone -> Maybe ClosedTerm
+    standing Refuted = Nothing
+    standing (Stands found) = Just found
+    standing Undecided = Just (lhsOf fc n (snd (varied 0 alone)))
+
+    typed : Alone -> Bool
+    typed (Stands _) = True
+    typed _ = False
+
+    reason : Pat -> DotReason
+    reason (PLoc {}) = NonLinearVar
+    reason (PUnmatchable {}) = NotConstructor
+    reason (PCon _ _ _ a ps) = if a == length ps then ErasedArg else UnderAppliedCon
+    reason (PTyCon _ _ a ps) = if a == length ps then ErasedArg else UnderAppliedCon
+    reason _ = ErasedArg
+
+    refuted : Alone -> Core Bool
+    refuted Refuted = pure True
+    refuted _ = pure False
+
+    -- The constructors found, with one more where `v` stands.
+    put : Name -> ClosedTerm -> Pat -> Core (List Pat)
+    put v found p
+        = snd <$> tested (CompileTime erased Evaluating) (Resolved n) noneUnified
+                    !(patsOf (Resolved n) (substNames (insert v (mkTerm [] p) empty) found))
+
+    -- What is found, with one constructor beyond it that has to stand where
+    -- it does. Filling one place may force another: `Refl`, its sides. So the
+    -- only one of its family goes first.
+    forced : (typed : Bool) -> ClosedTerm -> List (Pat, Maybe Name) -> Core (Maybe (List Pat))
+    forced typed found places
+        = do (sole, several) <- partition (null . snd . snd) . catMaybes <$> traverse shaped places
+             Just (v, this, _) <- first (if typed then sole ++ several else sole)
+                  | Nothing => pure Nothing
+             Just <$> put v found this
+      where
+        shaped : (Pat, Maybe Name) -> Core (Maybe (Name, Pat, List Pat))
+        shaped (p, at) = maybe (pure Nothing) (\v => map (v,) <$> forms p) at
+
+        first : List (Name, Pat, List Pat) -> Core (Maybe (Name, Pat, List Pat))
+        first [] = pure Nothing
+        first (at@(v, _, others) :: ps)
+            = do True <- allM (\other => do refuted !(checkAlone n mult (lhsOf fc n !(put v found other)))) others
+                      | False => first ps
+                 pure (Just at)
+
+-- A clause's left-hand side, which says no more than its match tests.
+checkClauseLHS : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> {auto dl : Ref DLY DelayedElabs} ->
+                 {auto s : Ref Syn SyntaxInfo} -> {auto o : Ref ROpts REPLOpts} ->
+                 (mult : RigCount) ->
+                 Int -> List ElabOpt -> NestedNames vars -> Env Term vars ->
+                 FC -> RawImp ->
+                 Core (RawImp,
+                       (vars' ** (Thin vars vars',
+                                 Env Term vars', NestedNames vars',
+                                 Term vars', Term vars', Unified)))
+checkClauseLHS mult n opts nest env fc lhs_in
+    = do before <- getNextEntry
+         holes <- getHoles
+         guesses <- getGuesses
+         (lhs, (vars' ** (sub, env', nest', lhstm, lhsty, dotted, unified))) <-
+             checkLHS False mult n opts nest env fc lhs_in
+         wrapErrorC opts (InLHS fc !(getFullName (Resolved n))) $
+           do said <- patsOf (Resolved n) (close fc (known Kcov) env' lhstm)
+              (wrote, alone) <- tested (CompileTime mult Evaluating) (Resolved n) unified said
+              when (dotted || wrote) $ saysNoMore fc n mult said alone
+              traverse_ (namesNoPattern before) (keys holes ++ keys guesses)
+         pure (lhs, (vars' ** (sub, env', nest', lhstm, lhsty, unified)))
+  where
+    isPattern : (before : Int) -> Int -> Core Bool
+    isPattern before i
+        = do let True = i >= before
+                  | False => pure False
+             Just ImpBind <- lookupDefExact (Resolved i) (gamma !(get Ctxt))
+                  | _ => pure False
+             pure True
+
+    -- An unknown of the term around the clause has one value whatever the
+    -- clause is matched with, so the clause's own variables are not in it.
+    namesNoPattern : (before : Int) -> Int -> Core ()
+    namesNoPattern before i
+        = do defs <- get Ctxt
+             Just (PMDef _ [] body) <- lookupDefExact (Resolved i) (gamma defs)
+                  | _ => pure ()
+             STerm _ soln <- treeOf body
+                  | _ => pure ()
+             soln <- normaliseHoles defs Env.empty soln
+             when !(Core.Core.anyM (isPattern before) (foldMetas (\_, j, js => j :: js) [] soln)) $
+                throw (BadDotPattern fc Env.empty NotConstructor soln soln)
 
 -- For checking with blocks as nested names
 applyEnv : {vars : _} ->
@@ -314,7 +472,8 @@ checkClause : {vars : _} ->
 checkClause mult vis totreq n opts nest env (ImpossibleClause fc lhs)
     = do lhs_raw <- lhsInCurrentNS nest lhs
          recover [dl]
-           (do autoimp <- isUnboundImplicits
+           (do outer <- openDots <$> get UST
+               autoimp <- isUnboundImplicits
                setUnboundImplicits True
                (_, lhs) <- bindNames False lhs_raw
                setUnboundImplicits autoimp
@@ -325,10 +484,10 @@ checkClause mult vis totreq n opts nest env (ImpossibleClause fc lhs)
                            elabTerm n (InLHS mult) opts nest env
                                       (IBindHere fc COVERAGE lhs) Nothing
                defs <- get Ctxt
-               lhs <- normaliseHoles defs env lhstm
-               if !(hasEmptyPat defs env lhs)
+               closeDots outer
+               if !(hasEmptyPat defs env lhstm)
                   then pure (Left lhs_raw)
-                  else throw (ValidCase fc env (Left lhs)))
+                  else throw (ValidCase fc env (Left lhstm)))
            (\err =>
               case err of
                    ValidCase {} => throw err
@@ -338,7 +497,7 @@ checkClause mult vis totreq n opts nest env (ImpossibleClause fc lhs)
                               else throw (ValidCase fc env (Right err)))
 checkClause {vars} mult vis totreq n opts nest env (PatClause fc lhs_in rhs)
     = do (_, (vars'  ** (sub', env', nest', lhstm', lhsty', unified))) <-
-             checkLHS False mult n opts nest env fc lhs_in
+             checkClauseLHS mult n opts nest env fc lhs_in
          let rhsMode = if isErased mult then InType else InExpr
          log "declare.def.clause" 5 $ "Checking RHS " ++ show rhs
          logEnv "declare.def.clause" 5 "In env" env'
@@ -352,7 +511,7 @@ checkClause {vars} mult vis totreq n opts nest env (PatClause fc lhs_in rhs)
 checkClause {vars} mult vis totreq n opts nest env
     (WithClause ifc lhs_in rig wval_raw mprf flags cs)
     = do (lhs, (vars'  ** (sub', env', nest', lhspat, reqty, unified))) <-
-             checkLHS False mult n opts nest env ifc lhs_in
+             checkClauseLHS mult n opts nest env ifc lhs_in
          let wmode
                = if isErased mult || isErased rig then InType else InExpr
 
@@ -373,8 +532,8 @@ checkClause {vars} mult vis totreq n opts nest env
          -- binders of what they mention (`closed`). The value and its type
          -- are each covered and thinned into that part, and its binders
          -- built over it as it is made, so nothing is strengthened into it.
-         let (_ ** (valIn, wvalOver)) = cover wval
-         let (_ ** (tyIn, wvalTyOver)) = cover wvalTy
+         let (_ ** (valIn, wvalOver)) = cover AValue wval
+         let (_ ** (tyIn, wvalTyOver)) = cover AType wvalTy
          let (_ ** (bothIn, valInBoth, tyInBoth)) = keepBoth valIn tyIn
          let (_ ** (needIn, bothInNeed, _)) = keepBoth bothIn sub'
          let (wevars ** (withSub, needInWith, wvalEnv)) = closed env' needIn
@@ -569,7 +728,7 @@ calcRefs at fn
          traverse_ addToSave (keys metas)
          let refs = addRefs at metas tree_ct
          ignore $ addDef fn ({ refersToM := Just refs } gdef)
-         traverse_ (calcRefs at) (keys refs)
+         traverse_ (calcRefs at) (keys refs ++ keys (getRefs at gdef.type))
 
 warnUnreachable : {auto c : Ref Ctxt Defs} ->
                   Clause -> Core ()
@@ -658,6 +817,13 @@ processDef opts nest env fc n_in cs_in
                      then erased
                      else linear
        nidx <- resolveName n
+       -- The erased positions found where the type was declared may be
+       -- too few: a type that reaches its binders through a definition
+       -- declared before and defined after is stuck there. A clause is
+       -- checked against the whole spine, so it is complete now.
+       updateErasable (Resolved nidx)
+       Just gdef <- lookupCtxtExact (Resolved nidx) (gamma !(get Ctxt))
+         | Nothing => throw (NoDeclaration fc n)
 
        -- Dynamically rebind default totality requirement to this function's totality requirement
        -- and use this requirement when processing `with` blocks
@@ -666,10 +832,11 @@ processDef opts nest env fc n_in cs_in
        cs <- withTotality treq $
              traverse (checkClause mult (collapseDefault $ visibility gdef) treq
                                    nidx opts nest env) cs_in
+       let clauses = rights cs
 
-       (cargs ** (tree_ct, clausePats, unreachable)) <-
+       (cargs ** (tree_ct, covers, unreachable)) <-
            logTime 3 ("Building compile time case tree for " ++ show n) $
-              definitionTree fc mult n ty (rights cs)
+              definitionTree fc mult n ty clauses
 
        traverse_ warnUnreachable unreachable
 
@@ -678,14 +845,8 @@ processDef opts nest env fc n_in cs_in
                   pure ("Case tree for " ++ show n ++ ": " ++ show t)
 
        ignore $ addDef (Resolved nidx)
-                ({ definition := PMDef defaultPI cargs (LiveBody tree_ct clausePats (rights cs))
+                ({ definition := PMDef defaultPI cargs (LiveBody tree_ct clauses)
                  } gdef)
-       -- The erased positions found where the type was declared may be
-       -- too few: a type that reaches its binders through a definition
-       -- declared before and defined after is stuck there. Its clauses
-       -- were checked against the whole spine, so it is complete now.
-       updateErasable (Resolved nidx)
-
        when (collapseDefault (visibility gdef) == Public) $
            do let rmetas = getMetas tree_ct
               log "declare.def" 10 $ "Saving from " ++ show n ++ ": " ++ show (keys rmetas)
@@ -699,11 +860,11 @@ processDef opts nest env fc n_in cs_in
        logTime 3 ("Building size change graphs " ++ show n) $
          when (not (InCase `elem` opts)) $
            do calcRefs atotal (Resolved nidx)
-              sc <- calculateSizeChange fc n
+              sc <- calculateSizeChange n clauses
               setSizeChange fc n sc
-              checkIfGuarded fc n
 
-       cov <- logTime 3 ("Checking Coverage " ++ show n) $ checkCoverage nidx ty mult cs
+       cov <- logTime 3 ("Checking Coverage " ++ show n) $
+                checkCoverage nidx ty mult (toMaybe (covers && all isRight cs) (cargs ** tree_ct)) clauses cs
        setCovering fc n cov
   where
     -- Move `withTotality` to Core.Context if we need it elsewhere
@@ -731,79 +892,40 @@ processDef opts nest env fc n_in cs_in
     catchAll (MkClause env lhs _ _)
        = all simplePat (getArgs lhs)
 
-    -- Return 'Nothing' if the clause is impossible, otherwise return the
-    -- checked clause (with implicits filled in, so that we can see if they
-    -- match any of the given clauses)
-    checkImpossible : Int -> RigCount -> ClosedTerm ->
-                      Core (Maybe ClosedTerm)
-    checkImpossible n mult tm
-        = do itm <- unelabNoPatvars Env.empty tm
-             let itm = map rawName itm
-             -- Whether the clause is impossible is a question: what checking
-             -- it did is taken back, whatever the answer.
-             tried <- speculate [dl]
-               (do ctxt <- get Ctxt
-                   log "declare.def.impossible" 3 $ "Checking for impossibility: " ++ show itm
-                   autoimp <- isUnboundImplicits
-                   setUnboundImplicits True
-                   (_, lhstm) <- bindNames False itm
-                   setUnboundImplicits autoimp
-                   (lhstm, _) <- elabTerm n (InLHS mult) [] (MkNested []) Env.empty
-                                    (IBindHere fc COVERAGE lhstm) Nothing
-                   defs <- get Ctxt
-                   lhs <- normaliseHoles defs Env.empty lhstm
-                   if !(hasEmptyPat defs Env.empty lhs)
-                      then do log "declare.def.impossible" 5 "Some empty pat"
-                              pure Nothing
-                      else do log "declare.def.impossible" 5 "No empty pat"
-                              let empty = clearDefs ctxt
-                              rtm <- closeEnv empty !(nf empty Env.empty lhs)
-                              pure (Just rtm))
-             case outcomeOf tried of
-                  Right answer => pure answer
-                  Left err =>
-                    do defs <- get Ctxt
-                       if !(impossibleErrOK defs err)
-                              then do
-                                logC "declare.def.impossible" 5 $
-                                  do text <- errorText err
-                                     pure "impossible because \{text}"
-                                pure Nothing
-                              else pure (Just tm)
-      where
-        closeEnv : Defs -> ClosedNF -> Core ClosedTerm
-        closeEnv defs (NBind _ x (PVar {}) sc)
-            = closeEnv defs !(applyScope defs sc (toClosure defaultOpts Env.empty (Ref fc Bound x)))
-        closeEnv defs nf = quote defs Env.empty nf
-
-    getClause : Either RawImp Clause -> Core (Maybe Clause)
-    getClause (Left rawlhs)
+    -- The pattern built may match more than the clause's text, whose own
+    -- refutation is not of it: it covers only where what a match tests of it
+    -- is refuted, anything standing at its other places.
+    getClause : Int -> RigCount -> Either RawImp Clause -> Core (Maybe Clause)
+    getClause n mult (Left rawlhs)
         = catch (do lhsp <- getImpossibleTerm env nest rawlhs
-                    log "declare.def.impossible" 3 $ "Generated impossible LHS: " ++ show lhsp
+                    (_, alone) <- tested (CompileTime mult CheckingCoverage) (Resolved n) noneUnified
+                                    !(patsOf (Resolved n) lhsp)
+                    Refuted <- checkAlone n mult (lhsOf fc n alone) | _ => pure Nothing
                     pure $ Just $ MkClause Env.empty lhsp (Erased (getFC rawlhs) Impossible) noneUnified)
                 (\e => do text <- errorText e
                           log "declare.def" 5 $ "Error in getClause " ++ text
                           recordWarning $ GenericWarn (fromMaybe (getFC rawlhs) $ getErrorLoc e) text
                           pure Nothing)
-    getClause (Right c) = pure (Just c)
+    getClause _ _ (Right c) = pure (Just c)
 
+    -- `built` is the definition's own tree, where coverage is checked by it:
+    -- no other is built then.
     checkCoverage : Int -> ClosedTerm -> RigCount ->
-                    List (Either RawImp Clause) ->
+                    (built : Maybe (args ** CaseTree args)) ->
+                    List Clause -> List (Either RawImp Clause) ->
                     Core Covering
-    checkCoverage n ty mult cs
-        = do covcs' <- traverse getClause cs -- Make stand in LHS for impossible clauses
+    checkCoverage n ty mult built clauses cs
+        = do covcs' <- traverse (getClause n mult) cs -- Make stand in LHS for impossible clauses
              logC "declare.def" 5 $
                do pure $ unlines $ "Using clauses :"
                             :: map (("  " ++) . show) !(traverse toFullNames covcs')
              let covcs = mapMaybe id covcs'
              -- A catch-all clause leaves no case missing, so the tree that
              -- finds missing cases is built only where no clause is one.
-             missCase <- if any catchAll covcs
+             missCase <- if any catchAll clauses
                             then do logC "declare.def" 3 $ do pure "Catch all case in \{show !(getFullName (Resolved n))}"
                                     pure []
-                            else do (_ ** (ctree, _, _)) <-
-                                        getPMDef fc (CompileTime mult CheckingCoverage) (Resolved n) ty covcs
-                                    countWork { coverageTrees $= S }
+                            else do (_ ** ctree) <- maybe (coverageTree covcs) pure built
                                     logC "declare.def" 3 $ do pure $ "Working from " ++ show !(toFullNames ctree)
                                     getMissing fc (Resolved n) ty ctree
              logC "declare.def" 3 $
@@ -812,15 +934,23 @@ processDef opts nest env fc n_in cs_in
                                  show !(getFullName (Resolved n)) ++ ":\n" ++
                                 showSep "\n" (map show mc))
              -- Filter out the ones which are impossible
-             missImp <- traverse (checkImpossible n mult) missCase
-             -- Filter out the ones which are actually matched (perhaps having
-             -- come up due to some overlapping patterns)
-             missMatch <- traverse (checkMatched (not $ isErased mult) covcs) (mapMaybe id missImp)
-                                              -- ^ Do not check coverage for erased arguments
-                                              -- only in non-erased functions (Issues #1998, #3357)
+             missImp <- for missCase $ \tm => do
+                          pure $ case !(checkAlone n mult tm) of
+                               Refuted => Nothing
+                               Stands found => Just found
+                               Undecided => Just tm
+             -- Only a clause with a body can handle a missing case. Erasure
+             -- can turn a refuted pattern into a match for a real input.
+             missMatch <- traverse (checkMatched (not $ isErased mult) clauses) (mapMaybe id missImp)
              let miss = catMaybes missMatch
              if isNil miss
                 then do [] <- getNonCoveringRefs fc (Resolved n)
                            | ns => toFullNames (NonCoveringCall ns)
                         pure IsCovering
                 else pure (MissingCases miss)
+      where
+        coverageTree : List Clause -> Core (args ** CaseTree args)
+        coverageTree covcs
+            = do (_ ** (ctree, _)) <- getPMDef fc (CompileTime mult CheckingCoverage) (Resolved n) ty covcs
+                 countWork { coverageTrees $= S }
+                 pure (_ ** ctree)

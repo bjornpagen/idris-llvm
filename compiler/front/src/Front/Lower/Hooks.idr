@@ -207,7 +207,7 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
   let coerceBig : CrashCause -> Maybe Integer -> UOpId -> FnBuilder -> Core (Either FrontErr (UOpId, FnBuilder))
       coerceBig cause mBnd u b1 =
         if expTy == TBig then ok (u, b1)
-        else bindL (emitFinCoerce {cause} fc True mBnd u TBig expTy b1) $ \case
+        else bindL (emitFinCoerce {cause} fc mBnd u TBig expTy b1) $ \case
           Just res => ok res
           Nothing  => ok (u, b1)
       constFin : Bool -> Integer -> Maybe ConstVal
@@ -227,20 +227,13 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
                 inertN <- inertValue lenv nTm
                 let call = \srcTy, callArgs, bEnd =>
                       bindL (ensureFinStrengthenFn fc maySid srcTy dstFinTy mBnd) $ \info => pure (emitCall (fcToLoc fc) info callArgs bEnd)
-                case (isStrengthen, mBnd) of
-                  (False, Just _) =>
-                    bindL (cb.cbLowerExpr fc lenv xTm TBig b0) $ \(xU, b1) =>
-                    bindL (if inertN then ok b1 else map snd <$> cb.cbLowerExpr fc lenv nTm TBig b1) $ call TBig [xU]
-                  (False, Nothing) =>
-                    bindL (cb.cbLowerExpr fc lenv xTm TBig b0) $ \(xU, b1) =>
-                    bindL (cb.cbLowerExpr fc lenv nTm TBig b1) $ \(nU, b2) => call TBig [nU, xU] b2
-                  (True, Just bnd) =>
-                    let srcTy = finTyForBound (bnd + 1) in
-                    bindL (if inertN then ok b0 else map snd <$> cb.cbLowerExpr fc lenv nTm TBig b0) $ \b1 =>
-                    bindL (cb.cbLowerExpr fc lenv xTm srcTy b1) $ \(xU, b2) => call srcTy [xU] b2
-                  (True, Nothing) =>
-                    bindL (cb.cbLowerExpr fc lenv nTm TBig b0) $ \(nU, b1) =>
-                    bindL (cb.cbLowerExpr fc lenv xTm TBig b1) $ \(xU, b2) => call TBig [nU, xU] b2
+                    srcTy = if isStrengthen then maybe TBig (finTyForBound . (+ 1)) mBnd else TBig
+                    lowerN : FnBuilder -> Core (Either FrontErr (List UOpId, FnBuilder))
+                    lowerN b = if inertN && isJust mBnd then ok ([], b) else
+                      bindL (cb.cbLowerExpr fc lenv nTm TBig b) $ \(nU, b1) => ok (if isJust mBnd then [] else [nU], b1)
+                if isStrengthen
+                  then bindL (lowerN b0) $ \(ns, b1) => bindL (cb.cbLowerExpr fc lenv xTm srcTy b1) $ \(xU, b2) => call srcTy (ns ++ [xU]) b2
+                  else bindL (cb.cbLowerExpr fc lenv xTm srcTy b0) $ \(xU, b1) => bindL (lowerN b1) $ \(ns, b2) => call srcTy (ns ++ [xU]) b2
               _ => bad
             _ => bad
           _ => bad

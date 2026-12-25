@@ -20,22 +20,18 @@ import Libraries.Data.NatSet
 
 export
 TTC IFaceInfo where
-  toBuf (MkIFaceInfo ic impps ps cs ms ds)
+  toBuf (MkIFaceInfo ic ps ms ds)
       = do toBuf ic
-           toBuf impps
            toBuf ps
-           toBuf cs
            toBuf ms
            toBuf ds
 
   fromBuf
       = do ic <- fromBuf
-           impps <- fromBuf
            ps <- fromBuf
-           cs <- fromBuf
            ms <- fromBuf
            ds <- fromBuf
-           pure (MkIFaceInfo ic impps ps cs ms ds)
+           pure (MkIFaceInfo ic ps ms ds)
 
 export
 TTC BindingModifier where

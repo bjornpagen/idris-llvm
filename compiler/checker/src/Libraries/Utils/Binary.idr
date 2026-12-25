@@ -32,10 +32,6 @@ record BinCursor where
   usedRef : IORef Int
 
 export
-newBinary : Buffer -> Int -> Binary
-newBinary b s = MkBin b 0 s 0
-
-export
 newCursor : Buffer -> Int -> IO BinCursor
 newCursor b s
     = do bufRef <- newIORef b
@@ -65,22 +61,6 @@ snapshotCursor (MkBinCursor bufRef locRef sizeRef usedRef)
 %inline export
 blockSize : Int
 blockSize = 655360
-
-export
-avail : Binary -> Int
-avail c = (size c - loc c) - 1
-
-export
-toRead : Binary -> Int
-toRead c = used c - loc c
-
-export
-appended : Int -> Binary -> Binary
-appended i (MkBin b loc s used) = MkBin b (loc + i) s (used + i)
-
-export
-incLoc : Int -> Binary -> Binary
-incLoc i c = { loc $= (+ i) } c
 
 export
 writeToFile : (fname : String) -> Binary -> IO (Either FileError ())

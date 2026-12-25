@@ -50,7 +50,6 @@ import Core.Normalise.Decoded
 import Core.Normalise.Run
 import Core.Primitives
 import Core.Primitives.Host
-import Core.Termination
 import Core.TT
 import Core.TT.Stored
 import Core.Value
@@ -829,6 +828,7 @@ mutual
     CountHeldOnly : HeldOnly (MkNatClosure m i)
     ReadHeldOnly : HeldOnly (MkReadClosure cl ev env v)
     SharedHeldOnly : HeldOnly var -> HeldOnly val -> HeldOnly (MkSharedClosure var val)
+    MarkedHeldOnly : HeldOnly val -> HeldOnly (MkMarkedClosure mark val)
 
   ||| Every local of an environment held only (`HeldOnly`).
   public export
@@ -852,6 +852,8 @@ mutual
     let Element var' hvar = heldOnly var
         Element val' hval = heldOnly val in
         Element (MkSharedClosure var' val') (SharedHeldOnly hvar hval)
+  heldOnly (MkMarkedClosure mark val) =
+    let Element val' held = heldOnly val in Element (MkMarkedClosure mark val') (MarkedHeldOnly held)
 
   covering
   localsHeldOnly : LocalEnv free vs -> Subset (LocalEnv free vs) LocalsHeldOnly
@@ -1404,13 +1406,6 @@ record Host where
   constructorFit : (ctx : Frozen) -> {vars : Scope} -> (env : Env Term vars) -> (0 _ : Abstract env) ->
                    (t : Term vars) -> (con : Name) -> Core (Fit vars)
 
-  -- Termination.
-
-  ||| `Core.Termination.checkTerminating`.
-  checkTerminating : {auto c : Ref Ctxt Defs} -> FC -> Name -> Core Terminating
-  ||| `Core.Termination.checkPositive`.
-  checkPositive : {auto c : Ref Ctxt Defs} -> FC -> Name -> Core Terminating
-
   -- The error printer, Idris's one renderer of an error (`Idris.Error.perror`).
 
   ||| `Idris.REPL.Common.emitError`: the evaluator again, since an error is
@@ -1435,8 +1430,6 @@ host = MkHost
   , typeComputesOf = \def => computesTypeOf !(get Ctxt) def
   , anImplementationOf = \def => implementationOf !(get Ctxt) def
   , constructorFit = constructorFitIn
-  , checkTerminating
-  , checkPositive
   , emitError
   , errorText
   }

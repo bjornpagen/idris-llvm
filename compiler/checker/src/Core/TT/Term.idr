@@ -515,11 +515,10 @@ mutual
   eqBinder (PVTy _ c ty) (PVTy _ c' ty') = c == c' && eqTerm ty ty'
   eqBinder _ _ = False
 
-  -- Pairwise, as `zip` pairs: what one list holds past the other's end is
-  -- not compared.
   eqTerms : List (Term vs) -> List (Term vs') -> Bool
   eqTerms (t :: ts) (u :: us) = eqTerm t u && eqTerms ts us
-  eqTerms _ _ = True
+  eqTerms [] [] = True
+  eqTerms _ _ = False
 
   export
   eqTerm : Term vs -> Term vs' -> Bool
@@ -529,8 +528,8 @@ mutual
   eqTerm (Bind _ _ b sc) (Bind _ _ b' sc') = eqBinder b b' && eqTerm sc sc'
   eqTerm (App _ f a) (App _ f' a') = eqTerm f f' && eqTerm a a'
   eqTerm (As _ _ a p) (As _ _ a' p') = eqTerm a a' && eqTerm p p'
-  eqTerm (TDelayed _ _ t) (TDelayed _ _ t') = eqTerm t t'
-  eqTerm (TDelay _ _ t x) (TDelay _ _ t' x') = eqTerm t t' && eqTerm x x'
+  eqTerm (TDelayed _ r t) (TDelayed _ r' t') = r == r' && eqTerm t t'
+  eqTerm (TDelay _ d t x) (TDelay _ d' t' x') = d.reason == d'.reason && eqTerm t t' && eqTerm x x'
   eqTerm (TForce _ _ t) (TForce _ _ t') = eqTerm t t'
   eqTerm (PrimVal _ c) (PrimVal _ c') = identicalConstants c c'
   eqTerm (Erased _ Impossible) (Erased _ Impossible) = True

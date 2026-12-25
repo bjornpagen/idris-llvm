@@ -25,6 +25,7 @@ import Libraries.Data.List.LengthMatch
 import Libraries.Data.List01
 import Libraries.Data.List01.Quantifiers
 import Libraries.Data.NameMap
+import Libraries.Data.NatSet
 
 import Decidable.Equality
 
@@ -193,49 +194,22 @@ updateColumns : {vars, todo : _} ->
 updateColumns env nf [] = pure []
 updateColumns {todo = pvar :: ns} env (NBind fc _ (Pi _ c _ farg) fsc) (Unknown :: ts)
     = do defs <- get Ctxt
-         pure (Known c !(quoteCleared defs env farg)
+         pure (Known c !(quoteType defs env farg)
                  :: !(updateColumns env !(applyScope defs fsc (toClosure defaultOpts env (Ref fc Bound pvar))) ts))
 updateColumns env nf (Unknown :: ts)
     = do defs <- get Ctxt
-         pure (Stuck !(quoteCleared defs env nf) :: ts)
+         pure (Stuck !(quoteType defs env nf) :: ts)
 updateColumns env nf ts = pure ts
 
-updatePats : {vars, todo : _} ->
-             {auto c : Ref Ctxt Defs} ->
-             Env Term vars ->
-             NF vars -> NamedPats todo vars -> Core (NamedPats todo vars)
-updatePats env nf ps = withTypes ps <$> updateColumns env nf (typesOf ps)
-
--- The columns' types once the tree knows the value `tm` of the column `a`:
--- each names `a` no more, and one stuck on a function type that `tm` makes
--- a function type takes its type from it, as do the columns after it that
+-- The columns' types once the tree knows the values of these columns: each
+-- names them no more, and one stuck on a function type that they make a
+-- function type takes its type from it, as do the columns after it that
 -- wait for it (`updateColumns`).
 refineColumns : {vars, todo : _} ->
-                {auto c : Ref Ctxt Defs} ->
-                FC -> Name -> Term vars -> ColumnTypes todo vars ->
-                Core (ColumnTypes todo vars)
-refineColumns fc a tm [] = pure []
-refineColumns fc a tm (Known r ty :: ts)
-    = (Known r (substName a tm ty) ::) <$> refineColumns fc a tm ts
-refineColumns {todo = pvar :: _} fc a tm (Stuck fty :: ts)
-    = do defs <- get Ctxt
-         let env = mkEnv fc vars
-         let fty' = substName a tm fty
-         case !(nf defs env fty') of
-              NBind pfc _ (Pi _ r _ farg) fsc =>
-                 do ts' <- updateColumns env !(applyScope defs fsc (toClosure defaultOpts env (Ref pfc Bound pvar))) ts
-                    ty <- quoteCleared defs env farg
-                    (Known r ty ::) <$> refineColumns fc a tm ts'
-              _ => (Stuck fty' ::) <$> refineColumns fc a tm ts
-refineColumns fc a tm (Unknown :: ts) = (Unknown ::) <$> refineColumns fc a tm ts
-
--- Simultaneous column refinement for a map of replacements, walking each
--- `Known` column type once instead of once per binding.
-refineColumnsMap : {vars, todo : _} ->
                    {auto c : Ref Ctxt Defs} ->
                    FC -> NameMap (Term vars) -> ColumnTypes todo vars ->
                    Core (ColumnTypes todo vars)
-refineColumnsMap fc repls ts = if null repls then pure ts else go ts
+refineColumns fc repls ts = if null repls then pure ts else go ts
   where
     go : {t : _} -> ColumnTypes t vars -> Core (ColumnTypes t vars)
     go [] = pure []
@@ -248,48 +222,19 @@ refineColumnsMap fc repls ts = if null repls then pure ts else go ts
              case !(nf defs env fty') of
                   NBind pfc _ (Pi _ r _ farg) fsc =>
                      do rest' <- updateColumns env !(applyScope defs fsc (toClosure defaultOpts env (Ref pfc Bound pvar))) rest
-                        ty <- quoteCleared defs env farg
+                        ty <- quoteType defs env farg
                         (Known r ty ::) <$> go rest'
                   _ => (Stuck fty' ::) <$> go rest
     go (Unknown :: rest) = (Unknown ::) <$> go rest
 
-substInPatInfo : {pvar, vars, todo : _} ->
-                 {auto c : Ref Ctxt Defs} ->
-                 FC -> Name -> Term vars -> PatInfo pvar vars ->
-                 NamedPats todo vars ->
-                 Core (PatInfo pvar vars, NamedPats todo vars)
-substInPatInfo fc n tm p ps
-    = case argType p of
-           Known c ty =>
-                do defs <- get Ctxt
-                   tynf <- nf defs (mkEnv fc vars) ty
-                   case tynf of
-                        NApp {} =>
-                           pure ({ argType := Known c (substName n tm ty) } p, ps)
-                        -- Got a concrete type, and that's all we need, so stop
-                        _ => pure (p, ps)
-           Stuck fty =>
-             do defs <- get Ctxt
-                let env = mkEnv fc vars
-                case !(nf defs env (substName n tm fty)) of
-                     NBind pfc _ (Pi _ c _ farg) fsc =>
-                       pure ({ argType := Known c !(quoteCleared defs env farg) } p,
-                                 !(updatePats env
-                                       !(applyScope defs fsc (toClosure defaultOpts env
-                                             (Ref pfc Bound pvar))) ps))
-                     _ => pure (p, ps)
-           Unknown => pure (p, ps)
-
--- Substitute the name with a term in the pattern types, and reduce further
--- (this aims to resolve any 'Stuck' pattern types)
+-- A clause's columns once its pattern gives the column `n` the value `tm`:
+-- its copies of their types are refined as the tree's own are, and evaluated
+-- only where the tree may split on them (`sameType`).
 substInPats : {vars, todo : _} ->
               {auto c : Ref Ctxt Defs} ->
               FC -> Name -> Term vars -> NamedPats todo vars ->
               Core (NamedPats todo vars)
-substInPats fc n tm [] = pure []
-substInPats fc n tm (p :: ps)
-    = do (p', ps') <- substInPatInfo fc n tm p ps
-         pure (p' :: !(substInPats fc n tm ps'))
+substInPats fc n tm ps = withTypes ps <$> refineColumns fc (NameMap.singleton n tm) (typesOf ps)
 
 getPat : {idx : Nat} ->
          (0 el : IsVar nm idx ps) -> NamedPats ps ns -> PatInfo nm ns
@@ -475,6 +420,31 @@ namesFrom (PDelay _ _ t p) = namesFrom t ++ namesFrom p
 namesFrom (PLoc _ n) = [n]
 namesFrom _ = []
 
+-- Whether the tree looks at a pattern of an argument at this quantity. At
+-- quantity 0 a pattern a clause writes on an erased argument is a match, a
+-- constant or a type as much as a constructor; and at any quantity to the tree
+-- coverage is checked by, where it is not the one evaluated: an erased proof
+-- is what tells it a later column's type. What unification fixed there
+-- stays a variable, including a constructor or count whose variables are
+-- already bound: a `where` helper whose enclosing `let` solved an erased
+-- index cannot split on that forced shape without fabricating an unreachable
+-- alternative against its abstracted signature.
+looksAt : Phase -> Unified -> RigCount -> Bool
+looksAt (CompileTime _ CheckingCoverage) (InParts _) _ = True
+looksAt (CompileTime cr Evaluating) (InParts _) r = isErased cr || not (isErased r)
+looksAt _ Entirely r = not (isErased r)
+
+-- Whether a pattern is one a tree splits on: a constructor only where it has
+-- all its arguments, a delay only where a clause wrote it, since that runs it.
+splits : Unified -> (p : Pat) -> Maybe (IsConPat p)
+splits _ (PCon _ _ _ a xs)     = toMaybe (a == length xs) Oh
+splits _ (PTyCon _ _ a xs)     = toMaybe (a == length xs) Oh
+splits _ (PConst {})           = Just Oh
+splits _ (PArrow {})           = Just Oh
+splits (InParts _) (PDelay {}) = Just Oh
+splits _ (PCount {})           = Just Oh
+splits _ _                     = Nothing
+
 clauseType : Phase -> (p : PatClause (a :: as) vars) -> ClauseType p
 -- If it's irrelevant, a constructor, and there's no names we haven't seen yet
 -- and don't see later, treat it as a variable
@@ -482,47 +452,15 @@ clauseType : Phase -> (p : PatClause (a :: as) vars) -> ClauseType p
 clauseType phase (MkPatClause pvars (MkInfo arg _ ty un :: rest) pid rhs)
     = maybe VarClause (\isCon => ConClause @{isCon}) $ getClauseType phase arg ty
   where
-    -- At quantity 0 a pattern a clause writes on an erased argument is a
-    -- match, a constant or a type as much as a constructor (below): nothing
-    -- there was made must-unify. What unification fixed there stays a
-    -- variable, including a constructor or count whose variables are already
-    -- bound: a `where` helper whose enclosing `let` solved an erased index
-    -- cannot split on that forced shape without fabricating an unreachable
-    -- alternative against its abstracted signature.
-    matchesErased : Phase -> Unified -> Bool
-    matchesErased (CompileTime cr _) (InParts _) = isErased cr
-    matchesErased (CompileTime cr _) Entirely = False
-
-    -- used when we are tempted to split on a constructor: is
-    -- this actually a fully applied one?
-    splitCon : Nat -> List Pat -> Maybe (So True)
-    splitCon arity xs = toMaybe (arity == length xs) Oh
-
-    -- used to get the remaining clause types
-    clauseType' : (p : Pat) -> Maybe (IsConPat p)
-    clauseType' (PCon _ _ _ a xs) = splitCon a xs
-    clauseType' (PTyCon _ _ a xs) = splitCon a xs
-    clauseType' (PConst _ x)      = Just Oh
-    clauseType' (PArrow _ _ s t)  = Just Oh
-    clauseType' (PDelay {})       = Just Oh
-    clauseType' (PCount {})       = Just Oh
-    clauseType' _                 = Nothing
-
     getClauseType : Phase -> (p : Pat) -> ArgType vars -> Maybe (IsConPat p)
-    getClauseType phase (PCon _ _ _ a xs) (Known r t)
-        = if (isErased r && not (matchesErased phase un) &&
-             all (namesIn (pvars ++ concatMap namesFrom (getPatInfo rest))) xs)
+    getClauseType phase (PCon fc n t a xs) (Known r _)
+        = if not (looksAt phase un r) &&
+             all (namesIn (pvars ++ concatMap namesFrom (getPatInfo rest))) xs
              then Nothing
-             else splitCon a xs
-    -- A count pattern is a fully applied constructor's that binds no
-    -- name.
-    getClauseType phase (PCount {}) (Known r t)
-        = if isErased r && not (matchesErased phase un) then Nothing else Just Oh
+             else splits un (PCon fc n t a xs)
     getClauseType phase (PAs _ _ p) t = getClauseType phase p t
-    getClauseType phase l (Known r t) = if isErased r && not (matchesErased phase un)
-      then Nothing
-      else clauseType' l
-    getClauseType phase l _ = clauseType' l
+    getClauseType phase l (Known r _) = if looksAt phase un r then splits un l else Nothing
+    getClauseType phase l _ = splits un l
 
 partition : {a, as, vars : _} ->
             Phase -> (ps : List01 ne (PatClause (a :: as) vars)) -> Partitions ps
@@ -605,16 +543,12 @@ splitValue fc (ByType n arity) parts _
 splitValue fc (ByArrow x) [dom, cod] (ConsMatch (ConsMatch NilMatch))
     = Bind fc x (Pi fc top Explicit (Ref fc Bound dom)) (Ref fc Bound cod)
 
--- The columns' types once the tree knows the values of these columns.
--- Applies all replacements simultaneously in one pass per column type
--- (leftmost binding wins on duplicate keys, matching sequential substitution).
+-- `refineColumns` at a list, whose first value for a name counts.
 refineAll : {vars, todo : _} ->
             {auto c : Ref Ctxt Defs} ->
             FC -> List (Name, Term vars) -> ColumnTypes todo vars ->
             Core (ColumnTypes todo vars)
-refineAll _ [] ts = pure ts
-refineAll fc [(n, t)] ts = refineColumns fc n t ts
-refineAll fc vs ts = refineColumnsMap fc (foldr (\(n, t), m => insert n t m) empty vs) ts
+refineAll fc vs ts = refineColumns fc (foldr (\(n, t), m => insert n t m) empty vs) ts
 
 -- Disjoint equations discovered by matching a constructor's return type `ret`
 -- (which names `parts`) against the scrutinee's type `ty` (in outer `vars`):
@@ -629,8 +563,17 @@ record Fixes (vars : Scope) where
 noFixes : Fixes vars
 noFixes = MkFixes empty []
 
+-- A part that two places give a term each is both, so where one is a column
+-- standing alone, that column is the other: `Refl` at `b = True` gives its
+-- part `b` and `True`, and so gives `b` as `True`.
 mergeFixes : Fixes vars -> Fixes vars -> Fixes vars
-mergeFixes (MkFixes p1 c1) (MkFixes p2 c2) = MkFixes (mergeLeft p1 p2) (c1 ++ c2)
+mergeFixes (MkFixes p1 c1) (MkFixes p2 c2)
+    = MkFixes (mergeLeft p1 p2) (c1 ++ c2 ++ concatMap (\(n, t) => maybe [] (same t) (lookup n p2)) (NameMap.toList p1))
+  where
+    same : Term vars -> Term vars -> List (Name, Term vars)
+    same (Ref _ Bound n) t = [(n, t)]
+    same t (Ref _ Bound n) = [(n, t)]
+    same _ _ = []
 
 -- What a constructor's return type `ret`, its parts named in it, fixes
 -- where the scrutinee, of type `ty`, is that constructor applied, the two
@@ -690,7 +633,7 @@ fixParts fc l ty (Just ret) given pts
          let pfs' = map (weakenNs l) pfs
          let cfs' = map (\(n, t) => (n, substNames pfs' (weakenNs l t))) cfs
          let allMap = foldr (\(n, t), m => insert n t m) pfs' cfs'
-         pts' <- refineColumnsMap fc allMap pts
+         pts' <- refineColumns fc allMap pts
          pure (MkSplit (substNames pfs' given) cfs' pts')
 
 -- A match is found by comparing names, tags and constants as values; the
@@ -728,15 +671,22 @@ checkGroupMatch _ _ _ = NoMatch
 
 data PName : Type where
 
-nextName : {auto i : Ref PName Int} ->
+-- What building a tree keeps: the next part's number, and whether the tree
+-- is so far the one the coverage check would build too.
+record Building where
+  constructor MkBuilding
+  nextPart : Int
+  covers : Bool
+
+nextName : {auto i : Ref PName Building} ->
            Ident -> Core Name
 nextName root
-    = do x <- get PName
-         put PName (x + 1)
+    = do x <- nextPart <$> get PName
+         update PName { nextPart $= (+ 1) }
          pure (MN root x)
 
 nextNames : {vars : _} ->
-            {auto i : Ref PName Int} ->
+            {auto i : Ref PName Building} ->
             {auto c : Ref Ctxt Defs} ->
             FC -> Ident ->
             -- what of the pattern split is unified, and the place among its
@@ -759,9 +709,9 @@ nextNames fc root un k (p :: pats) fty
                                 pure (Just !(applyScope defs fsc (toClosure defaultOpts env (Ref pfc Bound n))),
                                       Unknown)
                               _ => pure (Just !(applyScope defs fsc (toClosure defaultOpts env (Ref pfc Bound n))),
-                                         Known c !(quoteCleared defs env farg))
+                                         Known c !(quoteType defs env farg))
                    Just t =>
-                      pure (Nothing, Stuck !(quoteCleared defs env t))
+                      pure (Nothing, Stuck !(quoteType defs env t))
           (args ** (l, m, ps, ret)) <- nextNames fc root un (S k) pats (fst fa_tys)
           let argTy = case snd fa_tys of
                            Unknown => Unknown
@@ -808,7 +758,7 @@ updatePatNames ns (pi :: ps)
     update p = p
 
 groupCons : {a, vars, todo : _} ->
-            {auto i : Ref PName Int} ->
+            {auto i : Ref PName Building} ->
             {auto ct : Ref Ctxt Defs} ->
             FC -> Name ->
             List Name -> (scrut : Term vars) ->
@@ -826,7 +776,7 @@ groupCons fc fn pvars scrut (x :: xs) {isCons = p :: ps}
         = do defs <- get Ctxt
              nf defs (mkEnv fc vars')
                 (Bind fc (MN (known K_) 0) (Pi fc top Explicit (TType fc (MN (known Ktop) 0)))
-                   (Bind fc (MN (known K_) 1) (Pi fc top Explicit (Erased fc Placeholder))
+                   (Bind fc (MN (known K_) 1) (Pi fc top Explicit (TType fc (MN (known Ktop) 0)))
                       (TType fc (MN (known Ktop) 0))))
     conType by
         = do defs <- get Ctxt
@@ -1041,26 +991,63 @@ getScore fc phase name npss
               CaseCompile _ _ err => pure $ Left err
               err => throw err
 
+-- Whether a type is computed far enough to say what its values are.
+computed : NF vars -> Bool
+computed (NApp {}) = False
+computed (NErased {}) = False
+computed _ = True
+
+-- Whether the tree coverage is checked by should split another column before
+-- this one, which the clauses test while the tree does not know its type yet:
+-- the clauses each know it from their own patterns, and the tree learns it
+-- where it splits what they know it from. A split before that is of no
+-- family, and leaves a default missing.
+waits : {ns : _} ->
+        {auto c : Ref Ctxt Defs} ->
+        FC -> Phase -> ArgType ns -> List01 True (NamedPats (p :: ps) ns) -> Core Bool
+waits fc (CompileTime _ CheckingCoverage) ty npss
+    = if any (tests . getFirstPat) (forget npss)
+         then case ty of
+                   Known _ t => do defs <- get Ctxt
+                                   pure (not (computed !(nf defs (mkEnv fc ns) t)))
+                   _ => pure True
+         else pure False
+  where
+    tests : Pat -> Bool
+    tests (PAs _ _ p) = tests p
+    tests (PLoc {}) = False
+    tests (PUnmatchable {}) = False
+    tests _ = True
+waits _ _ _ _ = pure False
+
 ||| Pick the leftmost matchable thing with all constructors in the
-||| same family, or all variables, or all the same type constructor.
+||| same family, or all variables, or all the same type constructor. One that
+||| `waits` is picked where nothing after it can be.
 pickNextViable : {p, ns, ps : _} ->
                  {auto c : Ref Ctxt Defs} ->
-                 FC -> Phase -> Name -> List01 True (NamedPats (p :: ps) ns) ->
+                 FC -> Phase -> Name -> ColumnTypes (p :: ps) ns ->
+                 List01 True (NamedPats (p :: ps) ns) ->
                  Core (n ** NVar n (p :: ps))
 -- last possible variable
-pickNextViable {ps = []} fc phase fn npss
+pickNextViable {ps = []} fc phase fn _ npss
     = if samePat npss
          then pure (_ ** MkNVar First)
          else do Right () <- getScore fc phase fn npss
                        | Left err => throw (CaseCompile fc fn err)
                  pure (_ ** MkNVar First)
-pickNextViable {ps = q :: qs} fc phase fn npss
-    = if samePat npss
-         then pure (_ ** MkNVar First)
-         else case !(getScore fc phase fn npss) of
-                   Right () => pure (_ ** MkNVar First)
-                   _ => do (_ ** MkNVar var) <- pickNextViable fc phase fn (map tail npss)
-                           pure (_ ** MkNVar (Later var))
+pickNextViable {p} {ps = q :: qs} fc phase fn (ty :: ts) npss
+    = do viable <- if samePat npss then pure (Right ()) else getScore fc phase fn npss
+         let Right () = viable
+             | Left _ => later
+         if !(waits fc phase ty npss)
+            then catch later $ \case
+                   CaseCompile {} => pure (_ ** MkNVar First)
+                   err => throw err
+            else pure (_ ** MkNVar First)
+  where
+    later : Core (n ** NVar n (p :: q :: qs))
+    later = do (_ ** MkNVar var) <- pickNextViable fc phase fn ts (map tail npss)
+               pure (_ ** MkNVar (Later var))
 
 moveFirst : {idx : Nat} -> (0 el : IsVar nm idx ps) -> NamedPats ps ns ->
             NamedPats (nm :: dropIsVar ps el) ns
@@ -1209,6 +1196,22 @@ arrange {todo = _ :: _} phase ts cs@(c :: _)
                           (arranged placed <$> cs)
          else inOrder order (keptOrLast (getNPs c)) ts cs
 
+-- A kept definition's own tree is the program that runs, which tests what
+-- unification found where it stands: put off, a type it computes stays
+-- stuck while it is unsolved (`Data.Fun.Fun`).
+runs : Phase -> Bool
+runs (CompileTime r Evaluating) = not (isErased r)
+runs _ = False
+
+-- Whether `arrange` puts a column of these clauses after the others.
+putsOff : {todo : _} -> Phase -> List01 True (PatClause todo vars) -> Bool
+putsOff phase cs@(c :: _) = typed (getNPs c) && (let (_ ** _ ** placed) = arrangement phase cs in later placed)
+  where
+    later : Arrangement now after todo' -> Bool
+    later NoColumns = False
+    later (InPlace placed) = later placed
+    later (Postponed _) = True
+
 -- What a tree may assume of a variable a case further up has matched: the
 -- alternative of this constructor was taken, or the default, past these
 -- constructors.
@@ -1275,7 +1278,7 @@ mutual
      cover the input (i.e. the "fallthrough" pattern, which at the top
      level will be an error). -}
   match : {vars, todo : _} ->
-          {auto i : Ref PName Int} ->
+          {auto i : Ref PName Building} ->
           {auto c : Ref Ctxt Defs} ->
           FC -> Name -> Phase ->
           ColumnTypes todo vars ->
@@ -1283,11 +1286,14 @@ mutual
           IMaybe ne (CaseTree vars) ->
           Core (CaseTree vars)
   match fc fn phase ts clauses err
-      = let (_ ** (ts', clauses')) = arrange phase ts clauses in
-            step fc fn phase ts' clauses' err
+      = if runs phase
+           then do update PName { covers $= (&& not (putsOff phase clauses)) }
+                   step fc fn phase ts clauses err
+           else let (_ ** (ts', clauses')) = arrange phase ts clauses in
+                    step fc fn phase ts' clauses' err
 
   step : {vars, todo : _} ->
-         {auto i : Ref PName Int} ->
+         {auto i : Ref PName Building} ->
          {auto c : Ref Ctxt Defs} ->
          FC -> Name -> Phase ->
          ColumnTypes todo vars ->
@@ -1298,7 +1304,7 @@ mutual
   -- inspect next has a concrete type that is the same in all cases, and
   -- has the most distinct constructors (via pickNextViable)
   step {todo = _ :: _} fc fn phase ts clauses err
-      = do (n ** MkNVar next) <- pickNextViable fc phase fn (getNPs <$> clauses)
+      = do (n ** MkNVar next) <- pickNextViable fc phase fn ts (getNPs <$> clauses)
            log "compile.casetree.pick" 25 $ "Picked " ++ show n ++ " as the next split"
            let clauses' = shuffleVars next <$> clauses
            log "compile.casetree.clauses" 25 $
@@ -1318,7 +1324,7 @@ mutual
   -- columns' types are `ts`, which each alternative refines by the value it
   -- gives the column.
   caseGroups : {pvar, vars, todo : _} ->
-               {auto i : Ref PName Int} ->
+               {auto i : Ref PName Building} ->
                {auto c : Ref Ctxt Defs} ->
                FC -> Name -> Phase ->
                {idx : Nat} -> (0 p : IsVar pvar idx vars) -> Term vars ->
@@ -1359,13 +1365,13 @@ mutual
                cs' <- altGroups cs
                pure (DelayCase tyarg valarg crest :: cs')
       altGroups (ConstGroup c rest :: cs)
-          = do ts' <- refineColumns fc pvar (PrimVal fc c) ts
+          = do ts' <- refineColumns fc (NameMap.singleton pvar (PrimVal fc c)) ts
                crest <- match fc fn phase ts' rest errorCase
                cs' <- altGroups cs
                pure (ConstCase c crest :: cs')
 
   conRule : {a, vars, todo : _} ->
-            {auto i : Ref PName Int} ->
+            {auto i : Ref PName Building} ->
             {auto c : Ref Ctxt Defs} ->
             FC -> Name -> Phase ->
             ColumnTypes (a :: todo) vars ->
@@ -1377,19 +1383,24 @@ mutual
   -- the same variable (pprf) for the first argument. If not, the result
   -- will be a broken case tree... so we should find a way to express this
   -- in the type if we can.
-  conRule {a} fc fn phase (aty :: ts) cs@(MkPatClause pvars (MkInfo pat pprf _ _ :: pats) pid rhs :: rest) err
+  conRule {a, vars} fc fn phase (aty :: ts) cs@(MkPatClause pvars (MkInfo pat pprf _ _ :: pats) pid rhs :: rest) err
       = do Element refinedcs _ <- pullOut <$> traverseList01 (substInClause fc) (pushIn cs isCons)
            -- The scrutinee's type is the column's, as the tree knows it
            -- here (`ColumnTypes`), never a clause's copy, which names that
-           -- clause's pattern variables.
-           ty <- case aty of
-                      Known _ t => pure t
-                      _ => throw (CaseCompile fc fn UnknownType)
+           -- clause's pattern variables. The tree is lowered, so its `let`s
+           -- are put in.
+           defs <- get Ctxt
+           tynf <- the (Core (NF vars)) $ case aty of
+                        Known _ t => nfCleared defs (mkEnv fc vars) t
+                        _ => throw (CaseCompile fc fn UnknownType)
+           ty <- quoteCleared defs (mkEnv fc vars) tynf
+           -- Coverage's own tree would split another column first (`waits`).
+           unless (computed tynf) $ update PName { covers := False }
            groups <- groupCons fc fn pvars ty refinedcs
            caseGroups fc fn phase pprf ty ts groups err
 
   varRule : {a, vars, todo : _} ->
-            {auto i : Ref PName Int} ->
+            {auto i : Ref PName Building} ->
             {auto c : Ref Ctxt Defs} ->
             FC -> Name -> Phase ->
             ColumnTypes (a :: todo) vars ->
@@ -1424,12 +1435,12 @@ mutual
       -- replace the name with the relevant variable on the rhs, deferring
       -- erased columns when a later runtime column binds the same pattern name
       updateVar (MkPatClause pvars (MkInfo (PLoc pfc n) prf fty _ :: pats) pid rhs)
-          = let defer = deferErasedBind fty n pats
-                pvars' = if defer then pvars else n :: pvars
-                rhs' = if defer then rhs else substName n (Local pfc (Just False) _ prf) rhs
-            in pure $ MkPatClause pvars'
-                        !(substInPats fc a (Local pfc (Just False) _ prf) pats)
-                        pid rhs'
+          = do let val = Local pfc (Just False) _ prf
+               pats' <- substInPats fc a val pats
+               if deferErasedBind fty n pats
+                  then do update PName { covers := False }
+                          pure $ MkPatClause pvars pats' pid rhs
+                  else pure $ MkPatClause (n :: pvars) pats' pid (substName n val rhs)
       -- If it's an as pattern, replace the name with the relevant variable on
       -- the rhs then continue with the inner pattern
       updateVar (MkPatClause pvars (MkInfo (PAs pfc n pat) prf fty un :: pats) pid rhs)
@@ -1443,7 +1454,7 @@ mutual
                         !(substInPats fc a (mkTerm vars pat) pats) pid rhs
 
   mixture : {a, vars, todo : _} ->
-            {auto i : Ref PName Int} ->
+            {auto i : Ref PName Building} ->
             {auto c : Ref Ctxt Defs} ->
             {ps : List01 ne (PatClause (a :: todo) vars)} ->
             FC -> Name -> Phase ->
@@ -1460,84 +1471,76 @@ mutual
   mixture fc fn phase ts NoClauses err
       = pure err
 
+-- A pattern the tree cannot split matches everything: right only where
+-- unification found it or it is erased, so any other is refused.
+anything : Unified -> (whole, part : ClosedTerm) -> Core Pat
+anything Entirely _ part = PUnmatchable (getLoc part) <$> undotted part
+anything _ _ part@(Erased {}) = PUnmatchable (getLoc part) <$> undotted part
+anything _ whole _ = throw (BadDotPattern (getLoc whole) Env.empty NotConstructor whole whole)
+
 mkPat : {auto c : Ref Ctxt Defs} ->
-        (matchable : Bool) -> List Pat -> ClosedTerm -> ClosedTerm -> Core Pat
+        Unified -> (args : List ClosedTerm) -> (whole, head : ClosedTerm) -> Core Pat
+
+partPats : {auto c : Ref Ctxt Defs} -> Unified -> (i : Nat) -> List ClosedTerm -> Core (List Pat)
+partPats un i [] = pure []
+partPats un i (tm :: tms) = (::) <$> mkPat (unifiedPart i un) [] tm tm <*> partPats un (S i) tms
+
 mkPat _ [] orig (Ref fc Bound n) = pure $ PLoc fc n
-mkPat True args orig (Ref fc (DataCon t a) n) = pure $ PCon fc n t a args
-mkPat True args orig (Ref fc (TyCon a) n) = pure $ PTyCon fc n a args
-mkPat True args orig (Ref fc Func n)
+mkPat un args orig (Ref fc (DataCon t a) n) = PCon fc n t a <$> partPats un 0 args
+mkPat un args orig (Ref fc (TyCon a) n) = PTyCon fc n a <$> partPats un 0 args
+mkPat un args orig (Ref fc Func n)
   = do defs <- get Ctxt
        -- A closed natural's literal is a pattern of its count, whose
        -- constructors the tree reads one at a time where a clause asks
        -- (`predecessorPat`), never all of them here.
-       case !(literalCountIn defs orig) of
-         Just (m, i) => pure (PCount (getLoc orig) m i)
-         Nothing => function
+       Nothing <- literalCountIn defs orig
+         | Just (m, i) => pure (PCount (getLoc orig) m i)
+       anything un orig orig
+mkPat un args orig (Bind fc x (Pi _ r e s) t)
+    = if not (plainArrow r e) then anything un orig orig else PArrow fc x <$> mkPat (unifiedPart 0 un) [] s s <*> codomain (subst (Erased fc Placeholder) t)
   where
-   function : Core Pat
-   function = do
-       prims <- getPrimitiveNames
-       mtm <- normalisePrims OnLeftHandSide isPConst prims n args orig Env.empty
-       case mtm of
-         Just tm => if tm /= orig -- check we made progress; if there's an
-                                  -- unresolved interface, we might be stuck
-                                  -- and we'd loop forever
-                       then mkPat True [] tm tm
-                       else -- Possibly this should be an error instead?
-                            pure $ PUnmatchable (getLoc orig) orig
-         Nothing =>
-           do log "compile.casetree" 10 $
-                "Unmatchable function: " ++ show n
-              pure $ PUnmatchable (getLoc orig) orig
-mkPat True args orig (Bind fc x (Pi _ _ _ s) t)
-    -- For (b:Nat) -> b, the codomain looks like b [__], but we want `b` as the pattern
-    = case subst (Erased fc Placeholder) t of
-        App _ t'@(Ref fc Bound n) (Erased {}) => pure $ PArrow fc x !(mkPat True [] s s) !(mkPat False [] t' t')
-        t' => pure $ PArrow fc x !(mkPat True [] s s) !(mkPat False [] t' t')
-mkPat True args orig (App fc fn arg)
-    = do parg <- mkPat True [] arg arg
-         mkPat True (parg :: args) orig fn
-mkPat True args orig (As fc _ (Ref _ Bound n) ptm)
-    = pure $ PAs fc n !(mkPat True [] ptm ptm)
-mkPat True args orig (As fc _ _ ptm)
-    = mkPat True [] orig ptm
-mkPat True args orig (TDelay fc r ty p)
-    = pure $ PDelay fc r !(mkPat True [] orig ty) !(mkPat True [] orig p)
-mkPat True args orig (PrimVal fc $ PrT c) -- Primitive type constant
+    -- The evaluator gives a codomain as a function of the argument, so only
+    -- a name is compared: `(b : Nat) -> b`'s, `b [__]` here, is `b`. A type
+    -- without a variable is tested as the function's result. One with a
+    -- variable is not: its value could be of the argument.
+    codomain : ClosedTerm -> Core Pat
+    codomain (App _ (Ref vfc Bound n) (Erased {})) = pure $ PLoc vfc n
+    codomain (Ref vfc Bound n) = pure $ PLoc vfc n
+    codomain t' = do p <- mkPat (unifiedPart 1 un) [] t' t'
+                     if ground p then pure p else anything (unifiedPart 1 un) orig t'
+      where
+        ground : Pat -> Bool
+        ground (PCon _ _ _ _ ps) = all ground ps
+        ground (PTyCon _ _ _ ps) = all ground ps
+        ground (PArrow _ _ s t) = ground s && ground t
+        ground (PConst {}) = True
+        ground (PCount {}) = True
+        ground _ = False
+mkPat un args orig (App fc fn arg) = mkPat un (arg :: args) orig fn
+mkPat un args orig (As fc _ (Ref _ Bound n) ptm) = PAs fc n <$> mkPat un [] ptm ptm
+mkPat un args orig (As fc _ _ ptm) = mkPat un [] ptm ptm
+-- A dot is no wildcard: what an erased pattern says may rest on its place.
+mkPat _ _ _ (Erased _ (Dotted tm)) = mkPat Entirely [] tm tm
+-- A delay's type is its argument's, which no clause writes.
+mkPat un args orig (TDelay fc r ty p)
+    = PDelay fc r <$> mkPat Entirely [] ty ty <*> mkPat (unifiedPart 1 un) [] p p
+mkPat un args orig (PrimVal fc $ PrT c) -- Primitive type constant
     = pure $ PTyCon fc (knownUN (primTypeKnown c)) 0 []
-mkPat True args orig (PrimVal fc c) = pure $ PConst fc c -- Non-type constant
-mkPat True args orig (TType fc _) = pure $ PTyCon fc (knownUN KType) 0 []
-mkPat _ args orig tm
-   = do log "compile.casetree" 10 $
-          "Catchall: marking " ++ show tm ++ " as unmatchable"
-        pure $ PUnmatchable (getLoc orig) orig
+mkPat un args orig (PrimVal fc c) = pure $ PConst fc c -- Non-type constant
+mkPat un args orig (TType fc _) = pure $ PTyCon fc (knownUN KType) 0 []
+mkPat un args orig tm = anything un orig orig
 
-argToPat : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core Pat
-argToPat tm = mkPat True [] tm tm
-
--- Compute the initial column types for a function once in `args` directly,
--- avoiding both per-clause normalisation/quoting and `embed` AST copies.
+-- A function's initial column types, made once for all its clauses.
 mkColTypes : {auto c : Ref Ctxt Defs} ->
              Defs -> FC -> (args : Scope) -> ClosedTerm ->
              Core (ColumnTypes args args)
 mkColTypes defs fc args ty
     = do let env = mkEnv fc args
-         let empty = clearDefs defs
-         nty <- nfClosed defs env ty
-         mkTypes empty env args (Just nty)
+         updateColumns env !(nfClosed defs env ty) (unknowns args)
   where
-    mkTypes : Defs -> Env Term args -> (todo : Scope) -> Maybe (NF args) ->
-              Core (ColumnTypes todo args)
-    mkTypes empty env [] _ = pure []
-    mkTypes empty env (arg :: rest) Nothing
-        = (CaseBuilder.Unknown ::) <$> mkTypes empty env rest Nothing
-    mkTypes empty env (arg :: rest) (Just (NBind pfc _ (Pi _ c _ farg) fsc))
-        = do argTy <- quote empty env farg
-             scNF <- applyScope defs fsc (toClosure defaultOpts env (Ref pfc Bound arg))
-             (Known c argTy ::) <$> mkTypes empty env rest (Just scNF)
-    mkTypes empty env (arg :: rest) (Just t)
-        = do stuckTy <- quote empty env t
-             (Stuck stuckTy ::) <$> mkTypes empty env rest Nothing
+    unknowns : (todo : Scope) -> ColumnTypes todo args
+    unknowns [] = []
+    unknowns (_ :: todo) = CaseBuilder.Unknown :: unknowns todo
 
 mkPatClause : {auto c : Ref Ctxt Defs} ->
               FC -> Name ->
@@ -1572,7 +1575,7 @@ mkPatClause fc fn args colTys pid un (ps, rhs)
 patCompile : {auto c : Ref Ctxt Defs} ->
              FC -> Name -> Phase ->
              ClosedTerm -> List01 True (Unified, List Pat, ClosedTerm) ->
-             Core (args ** CaseTree args)
+             Core (args ** (CaseTree args, Bool))
 patCompile fc fn phase ty (p :: ps)
     = do let (ns ** n) = getNames 0 (fst (snd p))
          defs <- get Ctxt
@@ -1585,9 +1588,9 @@ patCompile fc fn phase ty (p :: ps)
                 ++ show (indent 2 $ vcat $ pretty <$> pats)
          -- higher verbosity: dump the raw data structure
          log "compile.casetree" 10 $ show pats
-         i <- newRef PName (the Int 0)
+         i <- newRef PName (MkBuilding 0 (runs phase))
          cases <- match fc fn phase colTys pats Nothing
-         pure (_ ** cases)
+         pure (_ ** (cases, covers !(get PName)))
   where
     mkPatClausesFrom : Int -> (args : Scope) -> ColumnTypes args args ->
                        List01 ne (Unified, List Pat, ClosedTerm) ->
@@ -1614,7 +1617,7 @@ toPatClause fc n (un, lhs, rhs)
                     (np, _) <- getPosition n (gamma defs)
                     (fnp, _) <- getPosition fn (gamma defs)
                     if np == fnp
-                       then pure (un, !(traverse argToPat args), rhs)
+                       then pure (un, !(partPats un 0 args), rhs)
                        else throw (GenericMsg ffc ("Wrong function name in pattern LHS " ++ show (n, fn)))
            (f, args) => throw (GenericMsg fc "Not a function name in pattern LHS")
 
@@ -1626,7 +1629,7 @@ toPatClause fc n (un, lhs, rhs)
 simpleCase : {auto c : Ref Ctxt Defs} ->
              FC -> Phase -> Name -> ClosedTerm ->
              (clauses : List01 True (Unified, ClosedTerm, ClosedTerm)) ->
-             Core (args ** (CaseTree args, List (List Pat)))
+             Core (args ** (CaseTree args, Bool))
 simpleCase fc phase fn ty clauses
     = do logC "compile.casetree" 5 $
                 do cs <- traverse (\ (_,c,d) => [| MkPair (toFullNames c) (toFullNames d) |]) (forget clauses)
@@ -1634,11 +1637,7 @@ simpleCase fc phase fn ty clauses
                      indent 2 $ vcat $ flip map cs $ \ lrhs =>
                        byShow (fst lrhs) <++> pretty "=" <++> byShow (snd lrhs))
          ps <- traverseList01 (toPatClause fc fn) clauses
-         (_ ** t) <- patCompile fc fn phase ty ps
-         pure (_ ** (t, map clausePats (forget ps)))
-  where
-    clausePats : (Unified, List Pat, ClosedTerm) -> List Pat
-    clausePats (_, ps, _) = ps
+         patCompile fc fn phase ty ps
 
 mutual
   findReachedAlts : CaseAlt ns' -> List Int
@@ -1661,13 +1660,13 @@ identifyUnreachableDefaults : {auto c : Ref Ctxt Defs} ->
                               {vars : _} ->
                               FC -> Defs -> NF vars -> List (CaseAlt vars) ->
                               Core (SortedSet Int)
--- Leave it alone if it's a primitive type though, since we need the catch
--- all case there
-identifyUnreachableDefaults fc defs (NPrimVal {}) cs = pure empty
-identifyUnreachableDefaults fc defs (NType {}) cs = pure empty
+-- Where the type does not say its constructors, the catch all is needed.
 identifyUnreachableDefaults fc defs nfty cs
-    = do cs' <- traverse rep cs
-         let (cs'', extraClauseIdxs) = dropRep (concat cs') empty
+    = do let True = any isDefault cs
+             | False => pure empty
+         Just cons <- getCons defs nfty
+             | Nothing => pure empty
+         let (cs'', extraClauseIdxs) = dropRep (concatMap (rep cons) cs) empty
          let extraClauseIdxs' =
            if (length cs == (length cs'' + 1))
               then extraClauseIdxs
@@ -1679,11 +1678,9 @@ identifyUnreachableDefaults fc defs nfty cs
              "Marking the following clause indices as unreachable under the current branch of the tree: " ++ (show extraClauseIdxs')
          pure extraClauseIdxs'
   where
-    rep : CaseAlt vars -> Core (List (CaseAlt vars))
-    rep (DefaultCase sc)
-        = do allCons <- getCons defs nfty
-             pure (map (mkAlt fc sc) allCons)
-    rep c = pure [c]
+    rep : List DataCon -> CaseAlt vars -> List (CaseAlt vars)
+    rep cons (DefaultCase sc) = map (mkAlt fc sc) cons
+    rep cons c = [c]
 
     dropRep : List (CaseAlt vars) -> SortedSet Int -> (List (CaseAlt vars), SortedSet Int)
     dropRep [] extra = ([], extra)
@@ -1725,18 +1722,19 @@ findExtraDefaults fc defs (Case idx el ty altsIn)
 
 findExtraDefaults fc defs ctree = pure []
 
--- Returns the case tree, and a list of the clauses that aren't reachable
+-- Returns the case tree, whether it is the one coverage is checked by too,
+-- and a list of the clauses that aren't reachable
 export
 getPMDef : {auto c : Ref Ctxt Defs} ->
            FC -> Phase -> Name -> ClosedTerm -> List Clause ->
-           Core (args ** (CaseTree args, List (List Pat), List Clause))
+           Core (args ** (CaseTree args, Bool, List Clause))
 -- If there's no clauses, make a definition with the right number of arguments
 -- for the type, which we can use in coverage checking to ensure that one of
 -- the arguments has an empty type
 getPMDef fc phase fn ty []
     = do log "compile.casetree.getpmdef" 20 "getPMDef: No clauses!"
          defs <- get Ctxt
-         pure (!(getArgs 0 !(nf defs Env.empty ty)) ** (Unmatched, [], []))
+         pure (!(getArgs 0 !(nf defs Env.empty ty)) ** (Unmatched, True, []))
   where
     getArgs : Int -> ClosedNF -> Core (List Name)
     getArgs i (NBind fc x (Pi {}) sc)
@@ -1748,7 +1746,7 @@ getPMDef fc phase fn ty clauses@(_ :: _)
     = do defs <- get Ctxt
          labelled <- labelPat 0 (fromList clauses)
          let cs = map (toClosed defs) labelled
-         (_ ** (t, pats)) <- simpleCase fc phase fn ty cs
+         (_ ** (t, covers)) <- simpleCase fc phase fn ty cs
          logC "compile.casetree.getpmdef" 20 $
            do pure $ "Compiled to: " ++ show !(toFullNames t)
          let reached = findReached t
@@ -1756,7 +1754,7 @@ getPMDef fc phase fn ty clauses@(_ :: _)
            "Reached clauses: " ++ (show reached)
          extraDefaults <- findExtraDefaults fc defs t
          let unreachable = getUnreachable 0 (reached \\ extraDefaults) clauses
-         pure (_ ** (t, pats, unreachable))
+         pure (_ ** (t, covers, unreachable))
   where
     getUnreachable : Int -> List Int -> List Clause -> List Clause
     getUnreachable i is [] = []
@@ -1777,32 +1775,152 @@ getPMDef fc phase fn ty clauses@(_ :: _)
     toClosed defs (pname, MkClause env lhs rhs un)
           = (un, close fc pname env lhs, close fc pname env rhs)
 
--- A clause as the tree its definition keeps reads it. Only the coverage
--- check needs an argument a clause leaves to unification split after the
--- patterns that fix it, and it builds a tree of its own. Above quantity 0
--- the tree a definition keeps is the program that runs (this compiler's
--- frontend translates it, testing in the order the tree splits), and it
--- takes an erased argument as a variable where later patterns bind the names
--- in it; moved after them, that argument is split, and a type the definition
--- computes stops reducing while it is unsolved (the length in `Data.Fun`'s
--- `Fun` and `chain`, which base's `Data.Nat.Order.lte` leaves unsolved, so
--- that `lte` no longer checks). So that tree is built from the clauses
--- with nothing unified, and splits in the arguments' order, as upstream's run
--- time tree did (its clauses carried none). At quantity 0 nothing runs
--- and every argument a clause matches is split, and the tree splits such an
--- argument last, as the coverage check's does.
-saved : RigCount -> Clause -> Clause
-saved mult cl@(MkClause env lhs rhs _)
-    = if isErased mult then cl else MkClause env lhs rhs noneUnified
-
 ||| The tree a definition at quantity `mult` keeps, built from its checked
-||| clauses (`saved`): with each clause's patterns as the builder read
-||| them, and the clauses no pattern reaches. Built where the definition's
+||| clauses, with what `getPMDef` says of it. Built where the definition's
 ||| clauses are checked, and again where the linearity check changes a
 ||| case block's.
 export
 definitionTree : {auto c : Ref Ctxt Defs} ->
                  FC -> RigCount -> Name -> ClosedTerm -> List Clause ->
-                 Core (args ** (CaseTree args, List (List Pat), List Clause))
+                 Core (args ** (CaseTree args, Bool, List Clause))
 definitionTree fc mult n ty cs
-    = getPMDef fc (CompileTime mult Evaluating) n ty (map (saved mult) cs)
+    = getPMDef fc (CompileTime mult Evaluating) n ty cs
+
+||| The patterns a tree reads in a left-hand side of `n`, what it could not
+||| split (`anything`) among them, every name in them resolved.
+export
+patsOf : {auto c : Ref Ctxt Defs} -> Name -> (lhs : ClosedTerm) -> Core (List Pat)
+patsOf n lhs
+    = do (_, ps, _) <- toPatClause (getLoc lhs) n (Entirely, lhs, lhs)
+         traverse toResolvedNames ps
+
+||| Any value at all.
+anyAt : FC -> Pat
+anyAt fc = PUnmatchable fc (Erased fc Placeholder)
+
+||| Patterns with a variable of its own at each place where anything stands,
+||| numbered from `k`, and the next number.
+export
+varied : (k : Int) -> List Pat -> (Int, List Pat)
+varied k [] = (k, [])
+varied k (p :: ps) = let (k, p) = one k p; (k, ps) = varied k ps in (k, p :: ps)
+  where
+    one : Int -> Pat -> (Int, Pat)
+    one k (PAs fc x p) = PAs fc x <$> one k p
+    one k (PCon fc c t a qs) = PCon fc c t a <$> varied k qs
+    one k (PTyCon fc c a qs) = PTyCon fc c a <$> varied k qs
+    one k (PArrow fc x s t) = let (k, s) = one k s in PArrow fc x s <$> one k t
+    one k (PDelay fc r ty q) = PDelay fc r ty <$> one k q
+    one k (PUnmatchable fc (Erased {})) = (k + 1, PLoc fc (MN (known Karg) k))
+    one k p = (k, p)
+
+||| What a tree made for `phase` tests of patterns of `n`, a function or a
+||| constructor in one, anything standing at the places it does not take apart;
+||| and whether the clause wrote something at such a place that is neither a
+||| variable nor `_`.
+export
+tested : {auto c : Ref Ctxt Defs} ->
+         Phase -> (n : Name) -> Unified -> List Pat -> Core (Bool, List Pat)
+tested phase n un ps
+    = do defs <- get Ctxt
+         gone <- maybe NatSet.empty eraseArgs <$> lookupCtxtExact n (gamma defs)
+         parts gone 0 ps
+  where
+    writes : Unified -> Pat -> Bool
+    writes Entirely _ = False
+    writes _ (PLoc {}) = False
+    writes _ (PUnmatchable _ (Erased {})) = False
+    writes _ _ = True
+
+    part : RigCount -> Unified -> Pat -> Core (Bool, Pat)
+    part r un (PAs _ _ p) = part r un p
+    part r un p
+        = if looksAt phase un r && isJust (splits un p)
+             then case p of
+                PCon fc c t a qs => map (PCon fc c t a) <$> tested phase c un qs
+                PTyCon fc c a qs => map (PTyCon fc c a) <$> tested phase c un qs
+                PArrow fc x s t =>
+                   do (more, s) <- part top (unifiedPart 0 un) s
+                      (more', t) <- part top (unifiedPart 1 un) t
+                      pure (more || more', PArrow fc x s t)
+                PDelay fc r ty q => map (PDelay fc r (anyAt fc)) <$> part top (unifiedPart 1 un) q
+                _ => pure (False, p)
+             else pure (writes un p, anyAt (getLoc (mkTerm [] p)))
+
+    parts : NatSet -> Nat -> List Pat -> Core (Bool, List Pat)
+    parts gone i [] = pure (False, [])
+    parts gone i (p :: ps)
+        = do (more, p) <- part (if i `elem` gone then erased else top) (unifiedPart i un) p
+             (more', ps) <- parts gone (S i) ps
+             pure (more || more', p :: ps)
+
+||| A constructor's pattern with any arguments, and those of every other
+||| constructor of its family; nothing for a pattern whose family has no end.
+export
+forms : {auto c : Ref Ctxt Defs} -> Pat -> Core (Maybe (Pat, List Pat))
+forms (PDelay fc r _ _) = pure (Just (PDelay fc r (anyAt fc) (anyAt fc), []))
+forms (PCon fc n t a ps)
+    = do defs <- get Ctxt
+         Just ty <- lookupTyExact n (gamma defs)
+              | Nothing => pure Nothing
+         Just cons <- getCons defs !(returned defs !(nf defs Env.empty ty))
+              | _ => pure Nothing
+         let (this, others) = partition (\d => d.tag == t) cons
+         pure (toMaybe (a == length ps && not (null this)) (con (MkDataCon n t a), map con others))
+  where
+    con : DataCon -> Pat
+    con d = PCon fc d.name d.tag d.arity (replicate d.arity (anyAt fc))
+
+    returned : Defs -> ClosedNF -> Core ClosedNF
+    returned defs (NBind bfc _ (Pi {}) sc)
+        = returned defs !(applyScope defs sc (toClosure defaultOpts Env.empty (Erased bfc Placeholder)))
+    returned _ ty = pure ty
+forms _ = pure Nothing
+
+||| A clause's patterns that say more than `found`, the pattern its tested
+||| places make, each with the variable `found` has there, if it has one.
+||| None does where `found` is the clause's patterns at some values of its
+||| variables: one it has twice has one value, and a term it cannot take
+||| apart is what `found` has there.
+export
+saysBeyond : {auto c : Ref Ctxt Defs} ->
+             Name -> List Pat -> (found : ClosedTerm) -> Core (List (Pat, Maybe Name))
+saysBeyond n said found = read empty [] (zip said !(patsOf n found))
+  where
+    taken : Pat -> Maybe (Either Constant Name, List Pat)
+    taken (PAs _ _ p) = taken p
+    taken (PCon _ c _ _ ps) = Just (Right c, ps)
+    taken (PTyCon _ c _ ps) = Just (Right c, ps)
+    taken (PConst _ c) = Just (Left c, [])
+    taken (PArrow _ _ s t) = Just (Right arrowConName, [s, t])
+    taken (PDelay _ _ _ p) = Just (Right (knownUN KDelay), [p])
+    taken (PCount fc m i) = Just (Right m.succ, [predecessorPat fc m i])
+    taken _ = Nothing
+
+    read : NameMap ClosedTerm -> (again : List (Pat, Pat)) -> List (Pat, Pat) ->
+           Core (List (Pat, Maybe Name))
+    read known [] [] = pure []
+    -- `convert` takes an erased part (a function type's bound variable, a name
+    -- whose `x@_` went) for anything. It hides nothing: each variable of
+    -- `found` also stands at a place of its own, which is read by itself.
+    read known ((p, q) :: again) []
+        = do let here = substNames known (mkTerm [] p); there = mkTerm [] q
+             -- A term may run for ever, so it is run only against another.
+             same <- if here == there then pure True else convert !(get Ctxt) Env.empty here there
+             (if same then id else ((p, Nothing) ::)) <$> read known again []
+    read known again ((PAs fc n p, q) :: ps) = read known again ((PLoc fc n, q) :: (p, q) :: ps)
+    read known again ((PLoc fc n, q) :: ps)
+        = case lookup n known of
+               Nothing => read (insert n (mkTerm [] q) known) again ps
+               Just _ => read known ((PLoc fc n, q) :: again) ps
+    read known again ((PUnmatchable _ (Erased {}), _) :: ps) = read known again ps
+    read known again ((p@(PCount _ _ i), PCount _ _ j) :: ps)
+        = (if i == j then id else ((p, Nothing) ::)) <$> read known again ps
+    read known again ((p, q) :: ps)
+        = case (taken p, taken q) of
+               (Nothing, _) => read known ((p, q) :: again) ps
+               (Just (c, as), Just (d, bs)) =>
+                  if c == d && length as == length bs
+                     then read known again (zip as bs ++ ps)
+                     else ((p, Nothing) ::) <$> read known again ps
+               _ => ((p, case q of { PLoc _ v => Just v; _ => Nothing }) ::) <$> read known again ps

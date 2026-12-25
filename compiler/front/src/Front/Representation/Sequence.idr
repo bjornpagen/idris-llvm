@@ -8,7 +8,6 @@ import Algebra
 import Core.Case.CaseTree
 import Core.Context
 import Core.Core
-import Core.Directory
 import Core.Env
 import Core.FC
 import Core.Name
@@ -19,7 +18,6 @@ import Core.TT
 import Core.TT.Binder
 import Core.TT.Term
 import Data.List
-import Data.IORef
 import Data.SortedMap
 import Data.Maybe
 import Front.Diag
@@ -156,7 +154,6 @@ isEtaLocalIdx want = peel 0
 
     peel : {0 ws : Scope} -> Nat -> Term ws -> Bool
     peel d (As _ _ _ p)           = peel d p
-    peel d (Erased _ (Dotted p))  = peel d p
     peel d (Bind _ _ (Lam {}) sc) = peel (S d) sc
     peel d tm = let (h, args) = unwindApp tm in isLocalIdx (want + d) h && checkArgs d args
 
@@ -181,20 +178,6 @@ sourceOf (MkFC (PhysicalIdrSrc m) _ _) = Just m
 sourceOf (MkVirtualFC (PhysicalIdrSrc m) _ _) = Just m
 sourceOf _ = Nothing
 %default covering
-
--- Only completed transitive checks enter the lowering snapshot.
-authenticate : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> ModuleIdent -> Core Digest
-authenticate m = do
-  seen <- seqCache <$> get LSt
-  case lookup m seen.modules of
-    Just (Just d) => pure d
-    _ => do
-      defs <- get Ctxt
-      table <- coreLift (newIORef seen.modules)
-      d <- installedKey defs.files defs.gamma.idents !ttcSearchDirectories table EmptyFC m
-      verified <- coreLift (readIORef table)
-      update LSt { seqCache->modules := verified }
-      pure d
 
 -- Include default terms, dotted patterns and both sides of aliases. A meta
 -- has no declaration to authenticate, even when its argument list is empty.
@@ -223,7 +206,7 @@ trusted = visit NameMap.empty
         | True => pure False
       Just refs <- pure (typeRefs gd.type) | Nothing => pure False
       True <- isProofTermTrusted (Ref EmptyFC Func n) | False => pure False
-      maybe (pure ()) (\m => const () <$> authenticate m) (sourceOf gd.location)
+      maybe (pure ()) (\m => const () <$> installedKey EmptyFC m) (sourceOf gd.location)
       let next = insert n () seen
       let rest = refs ++ keys (refersTo gd) ++ work
       case gd.definition of
@@ -474,8 +457,9 @@ discoverSequenceRep raw = do
   Nothing <- pure (classifyTyConName f) | _ => pure (Right Nothing)
   let owner = nsAsModuleIdent ns
   let list = nsAsModuleIdent !(mkNS ["Prelude", "Basics"])
-  case (lookup owner cache.modules, lookup list cache.modules) of
-    (Just (Just a), Just (Just b)) => case lookup (f,a,b) cache.layouts of
+  files <- get Files @{(!(get Ctxt)).files}
+  case (settledKey files owner, settledKey files list) of
+    (Just a, Just b) => case lookup (f,a,b) cache.layouts of
       Just (z,s,l) => pure (Right (Just (MkSequenceRep f z s l)))
       Nothing => classify f ns owner list
     _ => classify f ns owner list
@@ -509,8 +493,8 @@ discoverSequenceRep raw = do
       Right () <- verifyElimBody z shape e elim | Left err => pure (Left err)
       Right l <- verifyListCarrier f | Left err => pure (Left err)
       True <- trusted [f,l.carrierTy,n] | False => pure (Left (RejUntrustedEliminator n))
-      a <- authenticate owner
-      b <- authenticate list
+      a <- installedKey EmptyFC owner
+      b <- installedKey EmptyFC list
       update LSt { seqCache->layouts $= insert (f,a,b) (z,shape,l) }
       pure (Right (Just (MkSequenceRep f z shape l)))
 
@@ -584,7 +568,7 @@ tryCarrierIdentityCall fn actuals = do
     Just x <- pure (getAt pos actuals) | Nothing => pure (Right Nothing)
     False <- pure (NatSet.elem pos gd.eraseArgs) | True => pure (Right Nothing)
     Just m <- pure (sourceOf gd.location) | Nothing => pure (Left (RejNotOwnerScoped fn))
-    d <- authenticate m
+    d <- installedKey EmptyFC m
     case lookup (fn,d) (!(get LSt)).seqCache.conversions of
       Just p => pure (Right (if p == Just pos then Just (Forward fn rep dir x) else Nothing))
       Nothing => do

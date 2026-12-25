@@ -273,13 +273,13 @@ recoverable (InRHS _ _ err) = recoverable err
 recoverable (WhenUnifying _ _ _ _ _ err) = recoverable err
 recoverable _ = pure True
 
-data RetryError
-     = RecoverableErrors
-     | AllErrors
-
-Show RetryError where
-  show RecoverableErrors = "RecoverableErrors"
-  show AllErrors = "AllErrors"
+||| Whether an elaboration failed because a type to match on is not known,
+||| so that checking what is around it may settle the type.
+export
+needsType : Error -> Bool
+needsType (CaseCompile _ _ UnknownType) = True
+needsType (ValidCase _ _ (Right err)) = needsType err
+needsType _ = False
 
 -- What a pass learnt of a delayed elaborator that failed recoverably: the
 -- unification state's solvedCount when its failing attempt began, and its
@@ -317,17 +317,17 @@ retryDelayed' : {vars : _} ->
                 {auto u : Ref UST UState} ->
                 {auto dl : Ref DLY DelayedElabs} ->
                 {auto e : Ref EST (EState vars)} ->
-                RetryError ->
+                (keep : Error -> Core Bool) ->
                 (progress : Bool) ->
                 Failures ->
                 DelayedElabs ->
                 DelayedElabs ->
                 Core (Bool, Failures, DelayedElabs)
-retryDelayed' errmode p fs acc [] = pure (p, fs, reverse acc)
-retryDelayed' errmode p fs acc (d@(_, i, hints, elab) :: ds)
+retryDelayed' keep p fs acc [] = pure (p, fs, reverse acc)
+retryDelayed' keep p fs acc (d@(_, i, hints, elab) :: ds)
     = do defs <- get Ctxt
          Just Delayed <- lookupDefExact (Resolved i) (gamma defs)
-              | _ => retryDelayed' errmode p fs acc ds
+              | _ => retryDelayed' keep p fs acc ds
          before <- solvedCount <$> get UST
          case knownFailure fs i before of
               Just f =>
@@ -335,30 +335,25 @@ retryDelayed' errmode p fs acc (d@(_, i, hints, elab) :: ds)
                     failed f
               Nothing => attempt before
   where
-    better : Error -> Error -> Error
-    better e (GenericMsg {}) = e
-    better (GenericMsg {}) e = e
-    better e _ = e
+    saysLittle : Error -> Bool
+    saysLittle (GenericMsg {}) = True
+    saysLittle err = needsType err
 
-    -- A recoverable failure is kept, with what was unsolved when its
-    -- attempt began, for a later pass to try again; with all errors, the
-    -- failure is reported, or a more helpful one a later elaborator gives.
+    -- A failure `keep` accepts is kept, with what was unsolved when its
+    -- attempt began, for a later pass to try again. Any other is reported,
+    -- or, where it says little, a more helpful one a later elaborator gives.
     failed : Failed -> Core (Bool, Failures, DelayedElabs)
     failed f
-        = do logC "elab" 5 $ do pure $ show errmode ++ ":Error in " ++ show !(getFullName (Resolved i))
+        = do logC "elab" 5 $ do pure $ "Error in " ++ show !(getFullName (Resolved i))
                                        ++ " at " ++ show (getErrorLoc (failure f))
-             case errmode of
-               RecoverableErrors =>
-                  if not !(recoverable (failure f))
-                     then throw (failure f)
-                     else retryDelayed' errmode p (insert i f fs) (d :: acc) ds
-               AllErrors =>
-                  -- we've got an error, but see if we get a more
-                  -- helpful one with a later elaborator
-                  recover [dl, e]
-                     (do ignore $ retryDelayed' errmode p fs [] ds
-                         throw (failure f))
-                     (\err' => throw (better (failure f) err'))
+             if !(keep (failure f))
+                then retryDelayed' keep p (insert i f fs) (d :: acc) ds
+                else if not (saysLittle (failure f))
+                then throw (failure f)
+                else recover [dl, e]
+                       (do ignore $ retryDelayed' keep p fs [] ds
+                           throw (failure f))
+                       (\err' => throw (if saysLittle err' then failure f else err'))
 
     attempt : Int -> Core (Bool, Failures, DelayedElabs)
     attempt before
@@ -374,11 +369,11 @@ retryDelayed' errmode p fs acc (d@(_, i, hints, elab) :: ds)
 
                updateDef (Resolved i) (const (Just
                     (PMDef (MkPMDefInfo NotHole True)
-                           Scope.empty (LiveBody (STerm 0 tm) [] []))))
+                           Scope.empty (LiveBody (STerm 0 tm) []))))
                logTerm "elab.update" 5 ("Resolved delayed hole " ++ show i) tm
                logTermNF "elab.update" 5 ("Resolved delayed hole NF " ++ show i) Env.empty tm
                removeHole i
-               retryDelayed' errmode True (delete i fs) acc ds')
+               retryDelayed' keep True (delete i fs) acc ds')
            (\err => failed (MkFailed before err))
 
 export
@@ -393,11 +388,11 @@ retryDelayed mode ds = go IntMap.empty ds
   where
     go : Failures -> DelayedElabs -> Core ()
     go fs ds
-        = do (p, fs, ds) <- retryDelayed' RecoverableErrors False fs [] ds -- try everything again
+        = do (p, fs, ds) <- retryDelayed' recoverable False fs [] ds -- try everything again
              solveConstraints mode Normal -- maybe we can resolve some interfaces now
              if p
                 then go fs ds -- progress, go around again
-                else ignore $ retryDelayed' AllErrors False fs [] ds -- fail on all errors
+                else ignore $ retryDelayed' (const (pure False)) False fs [] ds -- fail on all errors
 
 -- Run an elaborator, then the delayed elaborators arising from it that
 -- have the given priority. The others stay delayed, for whatever retries
@@ -406,13 +401,14 @@ retryDelayed mode ds = go IntMap.empty ds
 -- run here). Each attempt starts the cell afresh, so they are kept aside
 -- and put back after the retry, as the ones from before this elaborator
 -- are: a delayed elaborator dropped never runs, and its hole is left
--- unsolved.
+-- unsolved. One whose failure `keep` accepts stays delayed with them.
 export
 runDelays : {vars : _} ->
             {auto c : Ref Ctxt Defs} ->
             {auto u : Ref UST UState} ->
             {auto dl : Ref DLY DelayedElabs} ->
             {auto e : Ref EST (EState vars)} ->
+            {default (const (pure False)) keep : Error -> Core Bool} ->
             (DelayReason -> Bool) -> Core a -> Core a
 runDelays pri elab
     = do olddelayed <- get DLY
@@ -421,12 +417,11 @@ runDelays pri elab
          (now, later) <- partition hasPri <$> get DLY
          put DLY (the DelayedElabs [])
          log "elab.delay" 2 $ "Rerunning delayed in elaborator"
-         recover [dl, e]
-                (ignore $ retryDelayed' AllErrors False IntMap.empty []
-                                          (reverse now))
+         (_, _, waiting) <- recover [dl, e]
+                (retryDelayed' keep False IntMap.empty [] (reverse now))
                 (\err => do put DLY olddelayed
                             throw err)
-         update DLY (++ (later ++ olddelayed))
+         put DLY (reverse waiting ++ later ++ olddelayed)
          pure tm
   where
     hasPri : (DelayReason, d) -> Bool

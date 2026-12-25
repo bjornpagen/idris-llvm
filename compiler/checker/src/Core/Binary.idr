@@ -5,6 +5,7 @@
 ||| everything, not just the things in the current file).
 module Core.Binary
 
+import public Core.Binary.Checked
 import public Core.Binary.Prims
 import Core.BuildKey
 import Core.Case.CaseTree
@@ -46,12 +47,7 @@ import public Libraries.Utils.Binary
 ||| blob (`writeTTCFile`), which upstream's do not.
 export
 ttcVersion : Int
-ttcVersion = 1_2026_12_24_00
-
-export
-checkTTCVersion : String -> Int -> Int -> Core ()
-checkTTCVersion file ver exp
-  = when (ver /= exp) (throw $ TTCError $ Format file ver exp)
+ttcVersion = 1_2026_12_25_01
 
 record TTCFile ctx extra where
   constructor MkTTCFile
@@ -141,21 +137,8 @@ decodeBlob tables blob
     = do b <- openBinary blob
          fromBuf {ids = tables}
 
-public export
-record TTCHead where
-  constructor MkTTCHead
-  headTotalReq      : TotalReq
-  headBuildKey      : BuildKey
-  headHadWarnings   : Bool
-
 putDigest : {auto b : BinCursor} -> Digest -> Core ()
 putDigest {b} d = writeFixed b 32 (\buf, loc => ignore (writeDigest buf loc d))
-
-getDigest : {auto b : BinCursor} -> Core Digest
-getDigest {b} = do
-  Just (Just d) <- readFixed b 32 (\buf, loc => readDigest buf loc)
-    | _ => corrupt "KT128 Digest"
-  pure d
 
 ||| The checksum covers the build key, warning state and dependencies
 ||| together with the definitions. Only framing precedes it.
@@ -166,26 +149,6 @@ writeTTCHead len digest
          toBuf @{Wasteful} ttcVersion
          toBuf @{Wasteful} len
          putDigest digest
-
-||| A TTC file's head, as `writeTTCHead` writes it, its version checked.
-readTTCHead : {auto b : BinCursor} -> String -> Binary -> Core TTCHead
-readTTCHead file raw
-    = do hdr <- getText
-         when (hdr /= "TT2") $
-           corrupt ("TTC header in " ++ file ++ " " ++ show hdr)
-         ver <- fromBuf @{Wasteful} {ids = noFileTables}
-         checkTTCVersion file ver ttcVersion
-         len <- fromBuf @{Wasteful} {ids = noFileTables}
-         digest <- getDigest
-         at <- getLoc
-         unless (len > 0 && len == raw.used - at) (corrupt ("TTC size in " ++ file))
-         Just sl <- coreLift (slice raw.buf at len) | Nothing => corrupt "TTC payload"
-         actual <- coreLift (hashRawSlices [sl])
-         unless (actual == digest) (corrupt ("TTC integrity in " ++ file))
-         req <- fromBuf {ids = noFileTables}
-         bk  <- buildKeyFromDigest <$> getDigest
-         hw  <- fromBuf {ids = noFileTables}
-         pure (MkTTCHead req bk hw)
 
 ||| Emit a length-prefixed slice from a frozen scratch buffer using `ByteRange`
 ||| as the single offset/length authority.
@@ -260,7 +223,7 @@ writeTTCFile b (MkScratch scratch) file_in
            toBuf {b} (pragmaUses file)
            toBuf {b} (sourceSpelling file)
            -- The extra data is a blob of its own, so that a reader that
-           -- does not know its type passes over it (`readDefinitionsWith`).
+           -- does not know its type passes over it (`moduleFile`).
            -- Appended into the shared scratch buffer so no extra blob buffer
            -- is allocated.
            exRange <- captureRange scratch (toBuf {b = scratch} (extraData file))
@@ -276,52 +239,34 @@ writeTTCFile b (MkScratch scratch) file_in
            toBuf {b} (rewritenames file)
            toBuf {b} (primnames file)
 
-||| A module's file's tables, read where the file's head ends: its
-||| identifiers, interned in the session's table, its names and its
-||| locales, read the first time the session reads the file, and passed
-||| over at every later read, which starts at the body as the session found
-||| it.
-tablesOfWith : Ref Files ModuleFiles -> Ref Interned Idents ->
-               {auto b : BinCursor} ->
-               ModuleNumber -> Core FileTables
-tablesOfWith files idents m
-    = do Nothing <- lookup m.number . (.identified) <$> get Files @{files}
-           | Just known => do setLoc (cast known.bodyAt)
-                              pure known.tables
-         spellings <- getSpellings {ids = idents}
-         tables <- getTables spellings
-         at <- getLoc
-         update Files @{files} { identified $= insert m.number (MkIdentifiedFile tables (cast at)) }
-         pure tables
+||| A file read whole and checked. Its body is read where it is first needed
+||| (`moduleFile`), so a file only its key is asked of costs its head.
+export
+openTTC : Ref Interned Idents -> TTCSource -> Core (CheckedTTC TTCHead ModuleFile)
+openTTC idents src
+    = do raw <- bytesOf src
+         checkTTC ttcVersion (sourcePath src) raw $ \b =>
+           do ignore (fromBuf {a = TotalReq} {ids = noFileTables})
+              key <- getDigest
+              warned <- fromBuf {ids = noFileTables}
+              MkTTCHead key warned <$> readDepDigests {ids = idents}
+  where
+    bytesOf : TTCSource -> Core Binary
+    bytesOf (InSession _ image) = pure image
+    bytesOf (OnDisk fname)
+        = do Right bytes <- coreLift $ readFromFile fname
+               | Left err => throw (InternalError (fname ++ ": " ++ show err))
+             pure bytes
 
-||| A change of visibility needs syntax and source facts, but the context
-||| already holds the definitions. The cursor points just past this prefix.
-record TTCPrefix where
-  constructor MkTTCPrefix
-  requirement : TotalReq
-  ids : FileTables
-  dependencies : List Import
-  depDigests : List (ModuleIdent, Digest)
-  uses : List PragmaUse
-  spelling : SourceSpelling
-  blob : Binary
-
-readPrefix : Ref Files ModuleFiles -> Ref Interned Idents ->
-             CheckedFile -> Binary -> BinCursor -> Core TTCPrefix
-readPrefix files idents checked raw b
-    = do hd <- readTTCHead (sourcePath checked.file) raw
-         depDigs <- readDepDigests {ids = idents}
-         ids <- tablesOfWith files idents checked.numbered
+readBody : Ref Interned Idents -> ModuleNumber -> TTCHead -> BinCursor -> Core ModuleFile
+readBody idents m head b
+    = do tables <- getTables !(getSpellings {ids = idents})
          deps <- the (Core (List Import)) fromBuf
-         unless (reverse (map (.path) deps) == map fst depDigs) (corrupt "TTC import edges")
+         unless (reverse (map (.path) deps) == map fst head.headDepDigests) (corrupt "TTC import edges")
          uses <- fromBuf
          spelling <- fromBuf
          blob <- fromBuf
-         pure (MkTTCPrefix hd.headTotalReq ids deps depDigs uses spelling blob)
-
-readBody : BinCursor -> TTCPrefix -> extra -> Core (TTCFile (List (Name, Binary)) extra)
-readBody b (MkTTCPrefix req ids imp _ uses spelling _) ex
-    = do defs <- fromBuf
+         defs <- the (Core (List (Name, Binary))) fromBuf
          autohs <- fromBuf
          typehs <- fromBuf
          nextv <- fromBuf
@@ -330,44 +275,25 @@ readBody b (MkTTCPrefix req ids imp _ uses spelling _) ex
          pns <- fromBuf
          rws <- fromBuf
          prims <- fromBuf
-         pure (MkTTCFile ttcVersion req defs autohs typehs imp uses spelling
-                         nextv cns nns pns rws prims ex)
+         pure (MkModuleFile tables deps uses spelling blob
+                 (map (\(n, bin) => (n, Coded m n tables bin)) defs)
+                 autohs typehs nextv cns nns pns rws prims)
 
-%prefix_record_projections off
-
-||| What the TTC file of a module holds for a reader that does not import
-||| it, whose extra data it passes over: its tables, the module's imports,
-||| its compiled dependency digests, the pragmas it writes, and its
-||| definitions by full name.
-public export
-record ModuleFile where
-  constructor MkModuleFile
-  tables : FileTables
-  imports : List Import
-  depDigests : List (ModuleIdent, Digest)
-  pragmas : List PragmaUse
-  definitions : List (Name, Binary)
-
-%prefix_record_projections on
-
-||| Open a fresh cursor for each read, including lazy transitive imports.
-openInterface : TTCSource -> Core (Binary, BinCursor)
-openInterface (InSession _ image) = pure (image, !(openBinary image))
-openInterface (OnDisk fname)
-    = do Right buffer <- coreLift $ readFromFile fname
-               | Left err => throw (InternalError (fname ++ ": " ++ show err))
-         pure (buffer, !(openBinary buffer))
-
-||| A module's TTC file, as a reader that does not import the module sees it,
-||| using only the session's file and identifier tables.
+||| A module's TTC file, read once a session. A module it imports may have
+||| been made since, so each reader's file must still have the settled keys.
 export
-readDefinitionsWith : Ref Files ModuleFiles -> Ref Interned Idents ->
-                      CheckedFile -> Core ModuleFile
-readDefinitionsWith files idents checked
-    = do (raw, bin) <- openInterface checked.file
-         hdr <- readPrefix files idents checked raw bin
-         ttc <- readBody bin hdr ()
-         pure (MkModuleFile hdr.ids hdr.dependencies hdr.depDigests hdr.uses (context ttc))
+moduleFile : Ref Files ModuleFiles -> Ref Interned Idents -> CheckedFile -> Core ModuleFile
+moduleFile files idents found
+    = do known <- get Files @{files}
+         let m = found.numbered
+         file <- maybe (openTTC idents found.file) pure (lookup m.number known.images)
+         let head = ttcHead file
+         unless (join (lookup m.number known.settled) == Just head.headKey
+                 && all (\(d, key) => settledKey known d == Just key) head.headDepDigests) $
+           throw (GenericMsg EmptyFC (sourcePath found.file ++ " changed after it was verified; build again"))
+         (body, file) <- ttcBody file (readBody idents m head)
+         update Files @{files} { images $= insert m.number file }
+         pure body
 
 -- Pull out the list of GlobalDefs that we want to save, each written by
 -- its full name (`writeGlobal`) sequentially into one shared growable
@@ -505,11 +431,14 @@ encodeTTCWithKey extradata bkey depDigs hadWarnings
 
 ||| Tables, byte offsets and lazy definitions belong to one image. Replacing
 ||| that image invalidates them even when the module number stays the same.
-replaceImage : ModuleNumber -> Maybe CheckedFile -> ModuleFiles -> ModuleFiles
-replaceImage m image files =
-    let files = { found $= maybe (delete m.number) (insert m.number) image
-                , identified $= delete m.number
-                , reached $= delete m.number } files in
+||| A snapshot makes a module once, before all that import it, so its key
+||| settles here and no settled module is above it.
+replaceImage : CheckedFile -> BuildKey -> ModuleFiles -> ModuleFiles
+replaceImage image key files =
+    let m = image.numbered in
+    let files = { found $= insert m.number image
+                , images $= delete m.number
+                , settled $= insert m.number (Just (buildKeyDigest key)) } files in
     case lookup m.number files.importsOf of
          Nothing => files
          Just _ => { importsOf := empty, holders := empty, clashes := [] } files
@@ -529,23 +458,24 @@ buildSessionTTC extra bkey depDigs hadWarnings
 ||| Install an immutable in-memory TTC `Binary` image into the current session.
 export
 installSessionTTC : {auto c : Ref Ctxt Defs} ->
-                    ModuleIdent -> String -> Binary -> Core ()
-installSessionTTC name path image
+                    ModuleIdent -> String -> BuildKey -> Binary -> Core ()
+installSessionTTC name path key image
     = do defs <- get Ctxt
          m <- moduleNumber defs.files name
          let checked = MkCheckedFile (InSession path ({ loc := 0 } image)) InBuild m
-         update Files @{defs.files} (replaceImage m (Just checked))
+         update Files @{defs.files} (replaceImage checked key)
 
-||| Register a verified on-disk TTC file in the current session, invalidating
-||| any stale cached tables or lazy definitions for `name`.
+||| Register an on-disk TTC file in the current session as it was read and
+||| checked, in place of what the session held of `name`.
 export
 registerDiskTTC : {auto c : Ref Ctxt Defs} ->
-                  ModuleIdent -> String -> Core ()
-registerDiskTTC name path
+                  ModuleIdent -> String -> CheckedTTC TTCHead ModuleFile -> Core ()
+registerDiskTTC name path file
     = do defs <- get Ctxt
          m <- moduleNumber defs.files name
          let checked = MkCheckedFile (OnDisk path) InBuild m
-         update Files @{defs.files} (replaceImage m (Just checked))
+         update Files @{defs.files} (replaceImage checked (buildKeyFromDigest (ttcHead file).headKey))
+         update Files @{defs.files} { images $= insert m.number file }
 
 ||| Atomically publish a checked module's TTC file to disk with its KT128
 ||| input `BuildKey` and full payload integrity digest.
@@ -562,13 +492,12 @@ writeToTTCWithKey extradata sourceFileName m ttcFileName bkey depDigs hadWarning
          defs <- get Ctxt
          Right () <- coreLift $ writeSegmentsAtomic ttcFileName parts
                | Left err => throw (InternalError (ttcFileName ++ ": " ++ show err))
-         update Files @{defs.files} (replaceImage m Nothing)
+         update Files @{defs.files} (replaceImage (MkCheckedFile (OnDisk ttcFileName) InBuild m) bkey)
 
 addGlobalDef : {auto c : Ref Ctxt Defs} ->
-               (modns : ModuleIdent) -> ModuleNumber -> FileTables ->
-               (importAs : Maybe Namespace) ->
-               (Name, Binary) -> Core ()
-addGlobalDef modns m tables asm (n, def)
+               (modns : ModuleIdent) -> (importAs : Maybe Namespace) ->
+               (Name, ContextEntry) -> Core ()
+addGlobalDef modns asm (n, def)
     = do defs <- get Ctxt
          codedentry <- lookupContextEntry n (gamma defs)
          entry <- maybe (pure Nothing)
@@ -576,7 +505,7 @@ addGlobalDef modns m tables asm (n, def)
                                    pure (Just x))
                         codedentry
          unless (maybe False (isDefined . definition) entry) $
-           ignore $ addContextEntry m tables n def
+           ignore $ writeEntry n def
 
          whenJust asm $ \ as => addContextAlias (asName modns as n) n
 
@@ -611,7 +540,7 @@ holdNames m
          files <- get Files @{defs.files}
          let Nothing = lookup checked.numbered.number files.importsOf
            | Just _ => pure ()
-         file <- readDefinitionsWith defs.files defs.gamma.idents checked
+         file <- moduleFile defs.files defs.gamma.idents checked
          let imports = map path file.imports
          traverse_ holdNames imports
          update Files @{defs.files} { importsOf $= insert checked.numbered.number imports }
@@ -620,9 +549,8 @@ holdNames m
     isHoleOf : Defs -> Name -> ModuleIdent -> Core Bool
     isHoleOf defs n o
         = do checked <- foundFile o
-             file <- readDefinitionsWith defs.files defs.gamma.idents checked
-             def <- traverseOpt (decode defs.gamma KeepsCoded . Coded checked.numbered n file.tables)
-                                (lookup n file.definitions)
+             file <- moduleFile defs.files defs.gamma.idents checked
+             def <- traverseOpt (decode defs.gamma KeepsCoded) (lookup n file.definitions)
              pure $ case definition <$> def of
                          Just (Hole {}) => True
                          _ => False
@@ -638,21 +566,28 @@ holdNames m
                     update Files @{defs.files} { clashes $= ((n, m, o) ::) }) others
              update Files @{defs.files} { holders $= insert n (m :: others) }
 
-||| Takes `modules`, all the checked module imports or reaches, as its
+||| Takes `imports` and all they import in turn as the checked module's
 ||| program, and refuses it where two of them define one name.
 export
 holdProgram : {auto c : Ref Ctxt Defs} -> FC -> List ModuleIdent -> Core ()
-holdProgram loc modules
-    = do traverse_ holdNames modules
+holdProgram loc imports
+    = do traverse_ holdNames imports
          defs <- get Ctxt
          files <- get Files @{defs.files}
-         let program = SortedMap.fromList (map (\m => (m, ())) modules)
+         let program = closure files empty imports
          put Ctxt ({ gamma $= { program := program, holders := files.holders } } defs)
          let within = \m => isJust (lookup m program)
          let clashes = filter (\(_, m, o) => within m && within o) files.clashes
          whenJust (head' (sortBy (\x, y => contentOrder (fst x) (fst y)) clashes)) $ \(n, m, o) =>
            throw (GenericMsg loc (show n ++ " is defined in both " ++ min (show m) (show o)
                                   ++ " and " ++ max (show m) (show o)))
+  where
+    closure : ModuleFiles -> SortedMap ModuleIdent () -> List ModuleIdent -> SortedMap ModuleIdent ()
+    closure files seen [] = seen
+    closure files seen (m :: ms)
+        = if isJust (lookup m seen) then closure files seen ms else
+          let next = fromMaybe [] (lookup m files.numbers >>= \k => lookup k.number files.importsOf) in
+              closure files (insert m () seen) (next ++ ms)
 
 addTypeHint : {auto c : Ref Ctxt Defs} ->
               FC -> (Name, Name, Bool) -> Core ()
@@ -710,14 +645,13 @@ readTTCAs : TTC extra =>
             Bool -> -- set nested namespaces (for records, to use at the REPL)
             FC ->
             ModuleIdent -> Bool -> Namespace -> CheckedFile ->
-            Core (Loaded, extra, List Import, List (ModuleIdent, Digest))
+            Core (Loaded, extra, List Import)
 readTTCAs nestedns loc modNS reexp importAs checked
     = do defs <- get Ctxt
-         (raw, bin) <- openInterface checked.file
-         hdr <- readPrefix defs.files defs.gamma.idents checked raw bin
-         ex <- decodeBlob hdr.ids hdr.blob
+         file <- moduleFile defs.files defs.gamma.idents checked
+         ex <- decodeBlob file.tables file.syntax
          let localSource = case checked.foundIn of
-                             InBuild => Just (hdr.uses, hdr.spelling)
+                             InBuild => Just (file.uses, file.spelling)
                              _ => Nothing
              loading = MkLoaded modNS reexp importAs localSource
          put Ctxt ({ allImported $= (loading ::) } defs)
@@ -728,39 +662,33 @@ readTTCAs nestedns loc modNS reexp importAs checked
                      then Nothing
                      else Just importAs
          case importStep modNS as (allImported defs) of
-            VisibilityOnly => pure (loading, ex, [], hdr.depDigests)
+            VisibilityOnly => pure (loading, ex, [])
             step => do
-               ttc <- readBody bin hdr ex
-               traverse_ (addGlobalDef modNS checked.numbered hdr.ids as) (context ttc)
+               traverse_ (addGlobalDef modNS as) file.definitions
                resetFirstEntry
-               setNS (currentNS ttc)
-               when nestedns $ setNestedNS (nestedNS ttc)
+               setNS file.inside
+               when nestedns $ setNestedNS file.nested
                case step of
                  FirstImport => do
-                    case (localSource, hdr.spelling.holes) of
+                    case (localSource, file.spelling.holes) of
                       (Just _, _) => pure ()
                       (_, []) => pure ()
                       (_, sites) => update Ctxt { externalHoleSites $= (sites ++) }
-                    traverse_ (addTypeHint loc) (typeHints ttc)
-                    traverse_ addAutoHint (autoHints ttc)
+                    traverse_ (addTypeHint loc) file.hints
+                    traverse_ addAutoHint file.autos
                     -- Set up pair/rewrite etc names
-                    updatePair (pairnames ttc)
-                    updateRewrite (rewritenames ttc)
-                    updatePrims (primnames ttc)
+                    updatePair file.pairs
+                    updateRewrite file.rewrites
+                    updatePrims file.prims
                  _ => pure ()
 
                when (not reexp) clearSavedHints
 
-               update UST { nextName := nextVar ttc }
-               pure (loading, ex, hdr.dependencies, hdr.depDigests)
+               update UST { nextName := file.nextVar }
+               pure (loading, ex, file.imports)
 
-||| Inspect the same verified bytes for local reuse and installed dependencies.
+||| A file read and checked, for local reuse or an installed dependency, or
+||| nothing where it cannot be.
 export
-verifyTTCSource : Ref Interned Idents -> TTCSource ->
-                  Core (Maybe (TTCHead, List (ModuleIdent, Digest)))
-verifyTTCSource idents src = catch (do
-  (raw, b) <- openInterface src
-  hd <- readTTCHead {b} (sourcePath src) raw
-  deps <- readDepDigests {b} {ids = idents}
-  if !(getLoc {b}) < raw.used then pure (Just (hd, deps)) else pure Nothing)
-  (\_ => pure Nothing)
+verifyTTCSource : Ref Interned Idents -> TTCSource -> Core (Maybe (CheckedTTC TTCHead ModuleFile))
+verifyTTCSource idents src = catch (Just <$> openTTC idents src) (\_ => pure Nothing)

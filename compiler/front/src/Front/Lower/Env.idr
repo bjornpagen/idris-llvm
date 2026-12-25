@@ -5,6 +5,7 @@ module Front.Lower.Env
 
 import Algebra
 import Core.Context
+import Core.Core
 import Core.Env
 import Core.FC
 import Core.Name
@@ -69,6 +70,40 @@ total
 0 closedField : (source : ClosedTerm) -> staticValTerm (VStaticCap source []) = source
 closedField _ = Refl
 
+-- A function's type past some arguments. `uses` has the variables that the
+-- rest, and each rest after it, mentions, or nothing if the rest computes.
+public export
+data Past : Type where
+  MkPast : SizeOf vs -> SubstEnv vs [] -> Term vs -> (uses : List NatSet) -> Past
+
+public export
+NextPi : Type
+NextPi = (x : Name ** (RigCount, Lazy ClosedTerm, Lazy (Term [x]), ClosedTerm -> Core Past))
+
+-- A function carrying a dictionary in either direction may be specialized
+-- when its production is inert. This application decision is independent
+-- of a first-class function's representation in a stored field.
+public export
+data TemplateKind = TypeOnly | StrictData
+
+||| Authoritative classification of one `Pi` binder in a function telescope.
+||| The call site records it in a `ParamStep`, which the callee reads.
+public export
+data BinderSlot
+  = SlotErased
+  | SlotTemplate TemplateKind
+  | SlotDependent
+  | SlotRuntime
+
+-- A function's type as its latest call opened it: the next binder, its kind,
+-- and the rest at the value it was opened at. An equal value finds that rest,
+-- with its answers. A question that fails leaves nothing.
+public export
+record Opening where
+  constructor MkOpening
+  past : Past
+  next : Maybe (NextPi, BinderSlot, Maybe (ClosedTerm, Opening))
+
 ||| Length- and scope-indexed lexical environment matching `Term vars`.
 public export
 data LocalEnv : Scope -> Type where
@@ -121,7 +156,6 @@ mapBoundRefs : (FC -> Ident -> Int -> ClosedTerm) -> ClosedTerm -> ClosedTerm
 mapBoundRefs f t@(Ref fc Bound (MN nm k)) = if k >= 0 then f fc nm k else t
 mapBoundRefs f (App fc fn a) = App fc (mapBoundRefs f fn) (mapBoundRefs f a)
 mapBoundRefs f (As fc u a p) = As fc u (mapBoundRefs f a) (mapBoundRefs f p)
-mapBoundRefs f (Erased fc (Dotted p)) = Erased fc (Dotted (mapBoundRefs f p))
 mapBoundRefs f (TDelayed fc r t) = TDelayed fc r (mapBoundRefs f t)
 mapBoundRefs _ t = t
 

@@ -144,11 +144,7 @@ checkRunElab : {vars : _} ->
                RigCount -> ElabInfo -> NestedNames vars -> Env Term vars ->
                FC -> RawImp -> Maybe (Glued vars) -> Core (Term vars, Glued vars)
 checkRunElab rig info nest env fc script exp = do
-  expected <- case exp of
-    Just ty => getTerm ty
-    Nothing => do
-      name <- genName (known KScriptTy)
-      metaVar fc erased env name (TType fc !(uniVar fc))
+  expected <- maybe (pure Nothing) atHead exp >>= maybe unknown pure
   elabTy <- appCon fc !(get Ctxt) (NS reflectionNS (knownUN KElab)) [expected]
   (tm, _) <- runDelays (const True) $
       check rig info nest env script (Just (gnf env elabTy))
@@ -156,4 +152,14 @@ checkRunElab rig info nest env fc script exp = do
   act <- nfOpts withAll !(get Ctxt) env tm
   value <- elabScript rig fc nest env act
   term <- quoteCleared !(get Ctxt) env value
-  pure (term, gnf env expected)
+  checkExp rig info env fc term (gnf env expected) exp
+  where
+    unknown : Core (Term vars)
+    unknown = metaVar fc erased env !(genName (known KScriptTy)) (TType fc !(uniVar fc))
+
+    -- A delay of unknown reason stays at the head of what is expected: in
+    -- the script's type an unknown could be solved to a type around it.
+    atHead : Glued vars -> Core (Maybe (Term vars))
+    atHead ty = case !(getNF ty) of
+      NDelayed _ LUnknown _ => pure Nothing
+      _ => Just <$> getTerm ty

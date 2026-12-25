@@ -10,12 +10,15 @@ import Idris.Syntax
 
 import TTImp.BindImplicits
 import TTImp.ProcessDecls
+import TTImp.ProcessType
 import TTImp.Elab.Check
 import TTImp.TTImp
 import TTImp.Utils
 
 import Libraries.Data.ANameMap
 import Libraries.Data.List.Extra
+import Libraries.Data.List.SizeOf
+import Libraries.Data.List.Thin
 import Libraries.Data.WithDefault
 
 %default covering
@@ -157,38 +160,95 @@ getMethDecl {vars} env nest params mnames (c, nm, ty)
              else IPi fc r p mn arg (stripParams ps ret)
     stripParams ps ty = ty
 
--- bind the auto implicit for the interface - put it first, as it may be needed
--- in other method variables, including implicit variables
-bindIFace : FC -> RawImp -> RawImp -> RawImp
-bindIFace fc ity sc = IPi fc top AutoImplicit (Just constructorBindName) ity sc
+||| The interface's argument a binder of its constructor stands for: the one
+||| where the constructor's result has the binder. The result has no field, so
+||| for a field there is none. The constructor can bind fewer arguments than the
+||| interface, as elaborating a method's type can solve one.
+export
+standsFor : {0 vars, vs : Scope} -> Term (x :: vs) -> (target : List (Term vars)) -> Maybe (Term vars)
+standsFor sc target = go Z sc
+  where
+    -- An argument whose type starts with implicits is there eta expanded
+    isBinder : {0 inner : Scope} -> (lams, i : Nat) -> Term inner -> Bool
+    isBinder lams i (Bind _ _ (Lam {}) body) = isBinder (S lams) (S i) body
+    isBinder lams i tm
+        = case getFnArgs tm of
+               (Local _ _ idx _, args) => idx == i && length args == lams
+               _ => False
+
+    go : {0 inner : Scope} -> Nat -> Term inner -> Maybe (Term vars)
+    go i (Bind _ _ (Pi {}) sc) = go (S i) sc
+    go i result = findBy (\ (r, arg) => arg <$ guard (isBinder Z i r))
+                         (zip (snd (getFnArgs result)) target)
+
+||| The constructor's result at the interface's arguments `target`.
+export
+resultAt : SizeOf dropped -> SubstEnv dropped vars -> (target : List (Term vars)) ->
+           Term (dropped ++ vars) -> Term vars
+resultAt s given target (Bind fc _ (Pi {}) sc)
+    = resultAt (suc s) (fromMaybe (Erased fc Placeholder) (standsFor sc target) :: given) target sc
+resultAt s given _ result = substs s given result
+
+||| Gives each field of an interface's constructor, its parents and then its
+||| methods, to the function that has a use for it, at the interface's
+||| arguments `target`. A field's type is read at the values of the fields
+||| before it, and its function answers what the caller collects and how to
+||| make the field's value, which is made only where a later field's type
+||| mentions it.
+export
+overFields : SizeOf dropped -> SubstEnv dropped vars -> (target : List (Term vars)) ->
+             List (Term vars -> Core (a, Core (Term vars))) ->
+             Term (dropped ++ vars) -> Core (List a)
+overFields s given target fields (Bind _ _ (Pi _ _ _ ty) sc)
+    = case (standsFor sc target, fields) of
+           (Just arg, _) => overFields (suc s) (arg :: given) target fields sc
+           (Nothing, []) => throw (InternalError "An interface's constructor has more fields than its interface")
+           (Nothing, field :: fields) =>
+             do (got, value) <- field (substs s given ty)
+                rest <- case shrink sc (Drop Refl) of
+                             Just sc' => overFields s given target fields sc'
+                             Nothing => do val <- value
+                                           overFields (suc s) (val :: given) target fields sc
+                pure (got :: rest)
+overFields _ _ _ [] _ = pure []
+overFields _ _ _ _ _ = throw (InternalError "An interface's constructor has fewer fields than its interface")
+
+-- Declares the function that reads a field of an implementation, at the type
+-- the constructor gives the field, and defines it. Its value is the function
+-- at the implementation in scope.
+fieldFunction : {vars, scope : _} ->
+                {auto c : Ref Ctxt Defs} ->
+                {auto u : Ref UST UState} ->
+                {auto dl : Ref DLY DelayedElabs} ->
+                {auto s : Ref Syn SyntaxInfo} ->
+                {auto o : Ref ROpts REPLOpts} ->
+                FC -> Env Term vars -> NestedNames vars ->
+                RigCount -> Visibility -> List FnOpt ->
+                Name -> (lhs, rhs : RawImp) ->
+                Env Term scope -> Term scope -> Core ((), Core (Term scope))
+fieldFunction fc env nest rig vis opts n lhs rhs given ty
+    = do idx <- undefinedEntry fc n
+         declareType vars [] fc fc rig vis opts n idx given ty
+         processDecl [] nest env (IDef fc n [PatClause fc lhs rhs])
+         pure ((), pure (applyToFull fc (Ref fc Func (Resolved idx)) given))
 
 -- Get the top level function for implementing a method
-getMethToplevel : {vars : _} ->
-                  {auto c : Ref Ctxt Defs} ->
-                  {auto u : Ref UST UState} ->
-                  Env Term vars -> Visibility ->
-                  Name -> Name ->
-                  (allmeths : List Name) ->
-                  (bindNames : List Name) ->
-                  (params : List (Name, (RigCount, RawImp))) ->
-                  (Name, Signature) ->
-                  Core (List ImpDecl)
-getMethToplevel {vars} env vis iname cname allmeths bindNames params (mname, sig)
-    = do let paramNames = map fst params
-         let ity = apply (IVar vfc iname) (map (IVar EmptyFC) paramNames)
-         -- Make the constraint application explicit for any method names
-         -- which appear in other method types
-         let ty_constr =
-             substNames (toList vars) (map applyCon allmeths) sig.type
-         ty_imp <- bindTypeNames EmptyFC [] (toList vars) (bindPs params $ bindIFace vfc ity ty_constr)
-         cn <- traverse inCurrentNS sig.name
-         let tydecl = IClaim (MkFCVal vfc $ MkIClaimData sig.count vis (if sig.isData then [Inline, Invertible]
-                                            else [Inline])
-                                      (MkWithFCTyName vfc cn ty_imp))
+methodFunction : {vars, scope : _} ->
+                 {auto c : Ref Ctxt Defs} ->
+                 {auto u : Ref UST UState} ->
+                 {auto dl : Ref DLY DelayedElabs} ->
+                 {auto s : Ref Syn SyntaxInfo} ->
+                 {auto o : Ref ROpts REPLOpts} ->
+                 Env Term vars -> NestedNames vars -> Visibility ->
+                 (cname : Name) -> (bindNames, methNames : List Name) ->
+                 (params : List (Name, (RigCount, RawImp))) ->
+                 Env Term scope -> (Name, Signature) ->
+                 Term scope -> Core ((), Core (Term scope))
+methodFunction env nest vis cname bindNames methNames params given (mname, sig) ty
+    = do cn <- inCurrentNS sig.name.val
          let conapp = apply (IVar vfc cname) (map (IBindVar EmptyFC) bindNames)
-
          let lhs = INamedApp vfc
-                             (IVar cn.fc cn.val) -- See #3409
+                             (IVar sig.name.fc cn) -- See #3409
                              constructorBindName
                              conapp
          let rhs = IVar EmptyFC mname
@@ -196,63 +256,56 @@ getMethToplevel {vars} env vis iname cname allmeths bindNames params (mname, sig
          -- EtaExpand implicits on both sides:
          -- First, obtain all the implicit names in the prefix of
          -- See idris-lang/Idris2#3474
-         (lhs, rhs) <- etaExpandImplicits vfc sig.type lhs rhs
+         (lhs, rhs) <- etaExpandImplicits vfc (implicits ty) lhs rhs
 
-         let fnclause = PatClause vfc lhs rhs
-         let fndef = IDef vfc cn.val [fnclause]
-         pure [tydecl, fndef]
+         warnShadowing vfc !(bindTypeNames EmptyFC [] (methNames ++ toList vars) (bindPs params sig.type))
+         fieldFunction vfc env nest sig.count vis
+                       (if sig.isData then [Inline, Invertible] else [Inline])
+                       cn lhs rhs given ty
   where
     vfc : FC
     vfc = virtualiseFC sig.name.fc
 
-    -- Bind the type parameters given explicitly - there might be information
-    -- in there that we can't infer after all
     bindPs : List (Name, (RigCount, RawImp)) -> RawImp -> RawImp
     bindPs [] ty = ty
     bindPs ((n, rig, pty) :: ps) ty
         = IPi (getFC pty) rig Implicit (Just n) pty (bindPs ps ty)
 
-    applyCon : Name -> (Name, RawImp)
-    applyCon n
-      = (n, INamedApp vfc (IVar vfc n) constructorBindName (IVar vfc constructorBindName))
+    implicits : Term vs -> List Name
+    implicits (Bind _ _ (Pi _ _ Explicit _) _) = []
+    implicits (Bind _ n (Pi {}) sc) = n :: implicits sc
+    implicits _ = []
 
 -- Get the function for chasing a constraint. This is one of the
 -- arguments to the record, appearing before the method arguments.
-getConstraintHint : {vars : _} ->
-                    {auto c : Ref Ctxt Defs} ->
-                    FC -> Env Term vars -> Visibility ->
-                    Name -> Name ->
-                    (constraints : List Name) ->
-                    (allmeths : List Name) ->
-                    (params : List (Name, RigCount, RawImp)) ->
-                    (Name, RawImp) -> Core (Name, List ImpDecl)
-getConstraintHint {vars} fc env vis iname cname constraints meths params (cn, con)
-    = do let pNames = map fst params
-         let ity = apply (IVar fc iname) (map (IVar fc) pNames)
-         let fty = mkTy fc Implicit (map jname params) $
-                   mkTy fc Explicit [(Nothing, top, ity)] con
-         ty_imp <- bindTypeNames fc [] (pNames ++ meths ++ toList vars) fty
-         hintDisplay <- intern ("Constraint " ++ show con)
+constraintHint : {vars, scope : _} ->
+                 {auto c : Ref Ctxt Defs} ->
+                 {auto u : Ref UST UState} ->
+                 {auto dl : Ref DLY DelayedElabs} ->
+                 {auto s : Ref Syn SyntaxInfo} ->
+                 {auto o : Ref ROpts REPLOpts} ->
+                 FC -> Env Term vars -> NestedNames vars -> Visibility ->
+                 Name -> (cname : Name) ->
+                 (constraints : List Name) ->
+                 (allmeths : List Name) ->
+                 Env Term scope -> (Name, RawImp) ->
+                 Term scope -> Core ((), Core (Term scope))
+constraintHint fc env nest vis iname cname constraints meths given (cn, con) ty
+    = do hintDisplay <- intern ("Constraint " ++ show con)
          hintRoot <- intern ("__" ++ show iname ++ "_" ++ show con)
-         let hintname = DN hintDisplay (UN (Basic hintRoot))
-
-         let tydecl = IClaim (MkFCVal fc $ MkIClaimData top vis [Inline, Hint False]
-                             (MkWithFCTyName EmptyFC (NoFC hintname) ty_imp))
-
+         hintname <- inCurrentNS (DN hintDisplay (UN (Basic hintRoot)))
          let conapp = apply (impsBind (IVar fc cname) constraints)
                             (map (const (Implicit fc True)) meths)
-
-         let fnclause = PatClause fc (IApp fc (IVar fc hintname) conapp)
-                                     (IVar fc cn)
-         let fndef = IDef fc hintname [fnclause]
-         pure (hintname, [tydecl, fndef])
+         hint <- fieldFunction fc env nest top vis [Inline, Hint False] hintname
+                               (IApp fc (IVar fc hintname) conapp) (IVar fc cn)
+                               given ty
+         setFlag fc hintname TCInline
+         pure hint
   where
-
     impsBind : RawImp -> List Name -> RawImp
     impsBind fn [] = fn
     impsBind fn (n :: ns)
         = impsBind (IAutoApp fc fn (IBindVar fc n)) ns
-
 
 -- The constructor's name is made from the interface's text, so its
 -- identifiers are new to the session's table.
@@ -270,26 +323,16 @@ mkCon loc n
 
 updateIfaceSyn : {auto c : Ref Ctxt Defs} ->
                  {auto s : Ref Syn SyntaxInfo} ->
-                 Name -> Name -> List Name -> List Name -> List RawImp ->
+                 Name -> Name -> List Name ->
                  List Signature -> List (Name, List ImpClause) ->
                  Core ()
-updateIfaceSyn iname cn impps ps cs ms ds
-    = do ms' <- traverse totMeth ms
-         let info = MkIFaceInfo cn impps ps cs ms' ds
+updateIfaceSyn iname cn ps ms ds
+    = do let info = MkIFaceInfo cn ps (map method ms) ds
          update Syn { ifaces     $= addName iname info,
                       saveIFaces $= (iname :: ) }
  where
-    totMeth : Signature -> Core Method
-    totMeth decl
-        = do let treq = findTotality decl.flags
-             pure $ MkWithNameRigTot decl.name decl.count treq decl.type
-
--- Read the implicitly added parameters from an interface type, so that we
--- know to substitute an implicit in when defining the implementation
-getImplParams : Term vars -> List Name
-getImplParams (Bind _ n (Pi _ _ Implicit _) sc)
-    = n :: getImplParams sc
-getImplParams _ = []
+    method : Signature -> Method
+    method decl = MkWithNameRigTot decl.name decl.count (findTotality decl.flags) ()
 
 export
 elabInterface : {vars : _} ->
@@ -318,20 +361,13 @@ elabInterface {vars} ifc def_vis env nest constraints iname params dets mcon bod
          let meth_names = map (val . name) meth_decls
 
          elabAsData conName meth_names meth_sigs
-         elabConstraintHints conName meth_names
-         elabMethods conName meth_names meth_sigs
+         elabFields conName meth_names meth_sigs
          ds <- traverse (elabDefault meth_decls) defaults
 
          ns_meths <- traverse (\mt => do n <- traverse inCurrentNS mt.name
                                          pure ({ name := n } mt)) meth_decls
-         defs <- get Ctxt
-         Just ty <- lookupTyExact ns_iname (gamma defs)
-              | Nothing => throw (UndefinedName ifc iname)
-         let implParams = getImplParams ty
-
          updateIfaceSyn ns_iname conName
-                        implParams paramNames (map snd constraints)
-                        ns_meths ds
+                        paramNames ns_meths ds
   where
     vfc : FC
     vfc = virtualiseFC ifc
@@ -365,19 +401,27 @@ elabInterface {vars} ifc def_vis env nest constraints iname params dets mcon bod
              log "elab.interface" 5 $ "Making interface data type " ++ show dt
              processDecls nest env [dt]
 
-    elabMethods : (conName : Name) -> List Name -> List Signature -> Core ()
-    elabMethods conName methNames methSigs
-        = do bindNames <- for methNames $ \ n => rootIdent n >>= genVarName
+    -- Declare and define the functions that read an implementation's fields.
+    -- The constructor's type is the one elaboration of the fields' types.
+    elabFields : (conName : Name) -> List Name -> List Signature -> Core ()
+    elabFields conName methNames methSigs
+        = do hints <- nameConstraints constraints
+             bindNames <- for methNames $ \ n => rootIdent n >>= genVarName
+             defs <- get Ctxt
+             Just conty <- lookupTyExact conName (gamma defs)
+                  | Nothing => throw (UndefinedName ifc conName)
+             let fields = length hints + length methSigs
+             let (own ** (_, ps, fieldTys)) = openType (writtenArity conty `minus` fields) Env.empty conty
+             let given : PiInfo (Term (own ++ Scope.empty)) -> Env Term (Interface.constructorBindName :: own ++ Scope.empty)
+                 given info = Pi vfc top info (resultAt zero [] [] fieldTys) :: ps
              -- Methods have same visibility as data declaration
-             fnsm <- traverse (getMethToplevel env (collapseDefault def_vis)
-                                               iname conName
-                                               methNames
-                                               bindNames
-                                               params)
-                              (zip bindNames methSigs)
-             let fns = concat fnsm
-             log "elab.interface" 5 $ "Top level methods: " ++ show fns
-             traverse_ (processDecl [] nest env) fns
+             let vis = collapseDefault def_vis
+             ignore $ overFields zero [] []
+                        (map (constraintHint vfc env nest vis iname conName
+                                             (map fst hints) methNames (given Explicit)) hints ++
+                         map (methodFunction env nest vis conName bindNames methNames params (given AutoImplicit))
+                             (zip bindNames methSigs))
+                        (weaken fieldTys)
              traverse_ (\n => do mn <- inCurrentNS n
                                  setFlag vfc mn Inline
                                  setFlag vfc mn TCInline
@@ -395,32 +439,13 @@ elabInterface {vars} ifc def_vis env nest constraints iname params dets mcon bod
              dn_in <- (\ i => MN i 0) <$> intern ("Default implementation of " ++ show n)
              dn <- inCurrentNS dn_in
 
-             (rig, dty) <-
-                       case findBy (\ d => d <$ guard (n == d.name.val)) tydecls of
-                          Just d => pure (d.count, d.type)
-                          Nothing => throw (GenericMsg dfc ("No method named " ++ show n ++ " in interface " ++ show iname))
-
-             let ity = apply (IVar vdfc iname) (map (IVar vdfc) paramNames)
-
-             -- Substitute the method names with their top level function
-             -- name, so they don't get implicitly bound in the name
-             methNameMap <- traverse (\d =>
-                                do let n = d.name.val
-                                   cn <- inCurrentNS n
-                                   pure (n, applyParams (IVar vdfc cn) paramNames))
-                               tydecls
-             let dty = bindPs params      -- bind parameters
-                     $ bindIFace vdfc ity -- bind interface (?!)
-                     $ substNames (toList vars) methNameMap dty
-
-             dty_imp <- bindTypeNames dfc [] (map (val . name) tydecls ++ toList vars) dty
-             log "elab.interface.default" 5 $ "Default method " ++ show dn ++ " : " ++ show dty_imp
-
-             let dtydecl = IClaim $ MkFCVal vdfc
-                                  $ MkIClaimData rig (collapseDefault def_vis) []
-                                  $ MkWithFCTyName EmptyFC (NoFC dn) dty_imp
-
-             processDecl [] nest env dtydecl
+             Just sig <- pure (findBy (\ d => d <$ guard (n == d.name.val)) tydecls)
+                  | Nothing => throw (GenericMsg dfc ("No method named " ++ show n ++ " in interface " ++ show iname))
+             defs <- get Ctxt
+             Just dty <- lookupTyExact !(inCurrentNS n) (gamma defs)
+                  | Nothing => throw (UndefinedName dfc n)
+             idx <- undefinedEntry vdfc dn
+             declareType vars [] vdfc vdfc sig.count (collapseDefault def_vis) [] dn idx Env.empty dty
 
              cs' <- traverse (changeName dn) cs
              log "elab.interface.default" 5 $ "Default method body " ++ show cs'
@@ -433,19 +458,6 @@ elabInterface {vars} ifc def_vis env nest constraints iname params dets mcon bod
       where
         vdfc : FC
         vdfc = virtualiseFC dfc
-
-        -- Bind the type parameters given explicitly - there might be information
-        -- in there that we can't infer after all
-        bindPs : List (Name, (RigCount, RawImp)) -> RawImp -> RawImp
-        bindPs [] ty = ty
-        bindPs ((n, (rig, pty)) :: ps) ty
-          = IPi (getFC pty) rig Implicit (Just n) pty (bindPs ps ty)
-
-        applyParams : RawImp -> List Name -> RawImp
-        applyParams tm [] = tm
-        applyParams tm (n@(UN (Basic _)) :: ns)
-            = applyParams (INamedApp vdfc tm n (IBindVar vdfc n)) ns
-        applyParams tm (_ :: ns) = applyParams tm ns
 
         changeNameTerm : Name -> RawImp -> Core RawImp
         changeNameTerm dn (IVar fc n')
@@ -471,17 +483,3 @@ elabInterface {vars} ifc def_vis env nest constraints iname params dets mcon bod
                  <*> traverse (changeName dn) cs
         changeName dn (ImpossibleClause fc lhs)
             = ImpossibleClause fc <$> changeNameTerm dn lhs
-
-    elabConstraintHints : (conName : Name) -> List Name ->
-                          Core ()
-    elabConstraintHints conName meth_names
-        = do nconstraints <- nameConstraints constraints
-             chints <- traverse (getConstraintHint vfc env (collapseDefault def_vis)
-                                                 iname conName
-                                                 (map fst nconstraints)
-                                                 meth_names
-                                                 params) nconstraints
-             log "elab.interface" 5 $ "Constraint hints from " ++ show constraints ++ ": " ++ show chints
-             List.traverse_ (processDecl [] nest env) (concatMap snd chints)
-             traverse_ (\n => do mn <- inCurrentNS n
-                                 setFlag vfc mn TCInline) (map fst chints)

@@ -17,15 +17,17 @@ record DataCon where
   tag   : Int
   arity : Nat
 
-||| Given a normalised type, get all the possible constructors for that
-||| type family, with their type, name, tag, and arity.
+||| The data constructors a case on a value of a normalised type can meet, or
+||| `Nothing` where the type does not say: a primitive's and `Type`'s values
+||| are too many to list, and a type that does not compute yet may become
+||| any. A delay and the world are each one alternative of their own.
 export
-getCons : Defs -> NF vars -> Core (List DataCon)
+getCons : Defs -> NF vars -> Core (Maybe (List DataCon))
 getCons defs (NTCon _ tn _ _)
     = case !(lookupDefExact tn (gamma defs)) of
            Just (TCon _ _ _ _ _ cons _) =>
                 do cs' <- traverse addTy (fromMaybe [] cons)
-                   pure (catMaybes cs')
+                   pure (Just (catMaybes cs'))
            _ => throw (InternalError "Called `getCons` on something that is not a Type constructor")
   where
     addTy : Name -> Core (Maybe DataCon)
@@ -35,7 +37,9 @@ getCons defs (NTCon _ tn _ _)
              case gdef.definition of
                   DCon t arity _ => pure . Just $ MkDataCon cn t arity
                   _ => pure Nothing
-getCons defs _ = pure []
+getCons defs (NDelayed {}) = pure (Just [])
+getCons defs (NPrimVal _ (PrT WorldType)) = pure (Just [])
+getCons defs _ = pure Nothing
 
 -- The alternatives are walked by functions of their own, so that every
 -- recursive call is on a part of its argument.

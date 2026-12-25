@@ -24,6 +24,7 @@ import Data.Maybe
 import Front.Builder
 import Front.Diag
 import Front.Lower.Env
+import Front.Lower.RelParam
 import Front.Lower.State
 import Front.Prims.Arith
 import Front.Representation.Sequence
@@ -36,13 +37,6 @@ import UOp.Typed
 import UOp.Types
 
 %default covering
-
-public export total
-constToSwitchKey : Constant -> Maybe Integer
-constToSwitchKey (I n) = Just (cast n);   constToSwitchKey (I8 n) = Just (cast n);  constToSwitchKey (I16 n) = Just (cast n)
-constToSwitchKey (I32 n) = Just (cast n); constToSwitchKey (I64 n) = Just (cast n); constToSwitchKey (B8 n) = Just (cast n)
-constToSwitchKey (B16 n) = Just (cast n); constToSwitchKey (B32 n) = Just (cast n); constToSwitchKey (B64 n) = Just (cast n)
-constToSwitchKey (Ch c) = Just (cast (ord c)); constToSwitchKey _ = Nothing
 
 ||| Project all non-erased fields of a matched constructor arm using an explicit
 ||| source erased-argument mask (supporting certified sequence representations).
@@ -163,40 +157,35 @@ hasEmptyErasedWitness : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerStat
                         LocalEnv vars -> Core Bool
 hasEmptyErasedWitness lenv = do
   st <- get LSt
-  case st.activeFn.curFnTy of
-    Nothing => pure False
-    Just fnTy =>
-      let ss = localSubsts lenv
-          pVals = drop (minus (length ss) st.activeFn.curFnArity) ss
-      in walkTele fnTy pVals
+  let ss = localSubsts lenv
+  (empty, opened) <- openAt st.activeFn.curFnType (drop (minus (length ss) st.activeFn.curFnArity) ss)
+  update LSt { activeFn.curFnType := opened }
+  pure empty
   where
-    isPlaceholder : ClosedTerm -> Bool
-    isPlaceholder (Erased _ _) = True
-    isPlaceholder _            = False
-
     anyCtorCompat : ClosedTerm -> List Name -> Core Bool
     anyCtorCompat _ [] = pure False
     anyCtorCompat domTy (cn :: rs) = do
-      defs <- get Ctxt
-      fullC <- toFullNames cn
-      Just cdef <- lookupCtxtExact fullC defs.gamma | Nothing => pure True
-      cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
+      Just cTy <- constructorType cn | Nothing => pure True
       if !(ctorIndexCompat cTy domTy) /= IdxDisjoint then pure True else anyCtorCompat domTy rs
 
     isUninhabited : ClosedTerm -> Core Bool
     isUninhabited rawDom = do
       normDom <- normaliseTypeTerm rawDom
       (Ref _ (TyCon _) tn, dArgs@(_ :: _)) <- pure (unwindApp normDom) | _ => pure False
-      if all isPlaceholder dArgs then pure False else do
+      if all (\case Erased _ _ => True; _ => False) dArgs then pure False else do
         defs <- get Ctxt
         Just (TCon _ _ _ _ _ (Just dcons@(_ :: _)) _) <- lookupDefExact !(toFullNames tn) defs.gamma | _ => pure False
         not <$> anyCtorCompat normDom dcons
 
-    walkTele : ClosedTerm -> List ClosedTerm -> Core Bool
-    walkTele _ [] = pure False
-    walkTele rawTy (v :: vs) = do
-      Bind _ _ (Pi _ rig _ dom) sc <- normaliseTypeTerm rawTy | _ => pure False
-      if isErased rig && !(isUninhabited dom) then pure True else walkTele (subst v sc) vs
+    openAt : Opened -> List ClosedTerm -> Core (Bool, Opened)
+    openAt opened [] = pure (False, opened)
+    openAt (Settled empty) _ = pure (empty, Settled empty)
+    openAt (Raw ty) (v :: vs) = do
+      Bind _ _ (Pi _ rig _ dom) sc <- normaliseTypeTerm ty | _ => pure (False, Settled False)
+      if isErased rig && !(isUninhabited dom) then pure (True, Settled True) else map (Open sc v) <$> openAt (Raw (subst v sc)) vs
+    openAt (Open sc at rest) (v :: vs) =
+      let keep = same at v || isJust (shrink sc (Drop Refl))
+      in map (Open sc v) <$> openAt (if keep then rest else Raw (subst v sc)) vs
 
 -- Two outer indices that name the same unshifted constructor binder agree.
 -- Prefer the first other runtime variable in lexical order.
@@ -272,9 +261,7 @@ refineEnvForCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                    Name -> List LocalVal -> FnBuilder ->
                    Core (Either FrontErr (Maybe (LocalEnv vars, List LocalVal, List (Nat, Either Nat ClosedTerm), Maybe ClosedTerm, FnBuilder)))
 refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
-  defs <- get Ctxt
-  Just cdef <- lookupCtxtExact fullC defs.gamma | Nothing => ok (Just (lenv, fVals, [], Nothing, bIn))
-  cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
+  Just cTy <- constructorType fullC | Nothing => ok (Just (lenv, fVals, [], Nothing, bIn))
   let rawScrut = substStaticEnv lenv scrutTyTerm
   closedScrut0 <- normaliseTypeTerm rawScrut
   False <- (== IdxDisjoint) <$> ctorIndexCompat cTy closedScrut0 | True => ok Nothing
@@ -359,6 +346,16 @@ quoteStaticArgs : {auto c : Ref Ctxt Defs} -> List (FC, Closure []) -> Scope -> 
 quoteStaticArgs args cargs = do
   qArgs <- traverse quoteClosedArg args
   pure (Just (map VStatic (drop (minus (length qArgs) (length cargs)) qArgs)))
+
+||| Whether an alternative is neither matched nor missed: a type that does not
+||| compute, or an arrow against a function type it does not decide.
+public export
+undecided : {auto c : Ref Ctxt Defs} -> NF [] -> CaseAlt' t vars -> Core Bool
+undecided (NApp {}) (ConCase {}) = pure True
+undecided (NForce {}) (ConCase {}) = pure True
+undecided (NErased {}) (ConCase {}) = pure True
+undecided (NBind _ _ (Pi _ r e _) _) (ConCase cname _ _ _) = (\f => f == knownUN KArrow && not (plainArrow r e)) <$> toFullNames cname
+undecided _ _ = pure False
 
 ||| Match one static `CaseAlt'` against a normalised compile-time value `NF []`,
 ||| returning the list of `LocalVal` bindings for the alternative when it matches.

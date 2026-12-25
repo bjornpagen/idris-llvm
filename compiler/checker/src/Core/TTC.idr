@@ -16,10 +16,12 @@ import Parser.Lexer.Pragma
 import Data.Buffer
 
 import Data.DPair
+import Data.Fin
 import Data.IOArray
 import Data.IORef
 import Data.List
 import Data.List1
+import Data.Nat
 import Data.SortedMap
 import Libraries.Data.List.SizeOf
 import Libraries.Data.NameMap
@@ -1043,26 +1045,20 @@ rowOf fc
 
 ||| A definition's locations as its arena holds them: each distinct row
 ||| once, in the order it is first met, and each slot's row by its number
-||| among them, in order. Two slots at one location name one row, so the
-||| reader makes that location once. Fused into one pass to avoid allocating
-||| an intermediate list of all location rows.
+||| among them, in order, so the reader makes a location once. A slot at the
+||| location of the one before is of its row, which is not looked up again.
 distinctLocationRows : {auto sp : Spelling} -> List FC -> Core (List Row, List Nat)
-distinctLocationRows = go SortedMap.empty 0 [<] [<]
+distinctLocationRows [] = pure ([], [])
+distinctLocationRows (fc :: fcs) = do r <- rowOf fc; go (SortedMap.singleton r 0) 1 [<r] [<0] fc 0 fcs
   where
-    go : SortedMap Row Nat -> (next : Nat) -> (found : SnocList Row) -> (named : SnocList Nat) ->
-         List FC -> Core (List Row, List Nat)
-    go _ _ found named [] = pure (found <>> [], named <>> [])
-    go seen next found named (fc :: fcs)
-        = do r <- rowOf fc
+    go : SortedMap Row Nat -> Nat -> SnocList Row -> SnocList Nat -> FC -> Nat -> List FC -> Core (List Row, List Nat)
+    go _ _ found named _ _ [] = pure (found <>> [], named <>> [])
+    go seen next found named before row (fc :: fcs)
+        = if fc == before then go seen next found (named :< row) before row fcs else do
+             r <- rowOf fc
              case SortedMap.lookup r seen of
-                  Just i => go seen next found (named :< i) fcs
-                  Nothing => go (SortedMap.insert r next seen) (S next) (found :< r) (named :< next) fcs
-
-||| Each row's start line as how far it is from the row's before it, the
-||| first's from 0.
-startLines : {auto b : BinCursor} -> Int -> List Row -> Core ()
-startLines previous [] = pure ()
-startLines previous ((_, sl, _, _, _) :: rows) = do putEitherSign (sl - previous); startLines sl rows
+                  Just i => go seen next found (named :< i) fc i fcs
+                  Nothing => go (SortedMap.insert r next seen) (S next) (found :< r) (named :< next) fc next fcs
 
 ||| A definition's arena, column by column: the nodes, by id, each after
 ||| the nodes it holds; each node's location slots, then its bound; then a
@@ -1075,28 +1071,82 @@ writeArena : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> FrozenTe
 writeArena gam a
     = do putNatural a.nodeCount
          writeNodes gam 0 a.nodes
-         traverse_ putNatural a.sizes
-         traverse_ putNatural a.bounds
+         putNaturals a.sizes
+         putNaturals a.bounds
          (rows, named) <- distinctLocationRows a.locations
+         let starts = map (\(_, sl, _, _, _) => sl) rows
          putNatural (length rows)
-         traverse_ (\(k, _, _, _, _) => putNatural k) rows
-         startLines 0 rows
-         traverse_ (\(_, _, sc, _, _) => putEitherSign sc) rows
-         traverse_ (\(_, sl, _, el, _) => putEitherSign (el - sl)) rows
-         traverse_ (\(_, _, _, _, ec) => putEitherSign ec) rows
+         putNaturals (map (\(k, _, _, _, _) => k) rows)
+         putNaturals (map unsignedOf (zipWith (-) starts (0 :: starts)))
+         putNaturals (map (\(_, _, sc, _, _) => unsignedOf sc) rows)
+         putNaturals (map (\(_, sl, _, el, _) => unsignedOf (el - sl)) rows)
+         putNaturals (map (\(_, _, _, _, ec) => unsignedOf ec) rows)
          putNatural a.locCount
-         traverse_ putNatural named
+         putNaturals named
+
+||| A definition's nodes, by id, each linked to its children, and its
+||| locations, while its roots are read.
+record Arena where
+  constructor MkArena
+  linked : IOArray Linked
+  places : Places
+
+eachOfBinder : (a -> Core b) -> SBinderOf a -> Core (SBinderOf b)
+eachOfBinder at (BLam c p ty) = do p <- PiInfo.traverse at p; BLam c p <$> at ty
+eachOfBinder at (BLet c v ty) = do v <- at v; BLet c v <$> at ty
+eachOfBinder at (BPi c p ty) = do p <- PiInfo.traverse at p; BPi c p <$> at ty
+eachOfBinder at (BPVar c p ty) = do p <- PiInfo.traverse at p; BPVar c p <$> at ty
+eachOfBinder at (BPLet c v ty) = do v <- at v; BPLet c v <$> at ty
+eachOfBinder at (BPVTy c ty) = BPVTy c <$> at ty
+
+-- A node, each child as `at` gives it.
+eachChild : (a -> Core b) -> NodeOf a -> Core (NodeOf b)
+eachChild at (SLocal l i) = pure (SLocal l i)
+eachChild at (SRef nt n) = pure (SRef nt n)
+eachChild at (SMeta n i cs) = SMeta n i <$> traverse at cs
+eachChild at (SBind x b sc) = do b <- eachOfBinder at b; SBind x b <$> at sc
+eachChild at (SApp f x) = do f <- at f; SApp f <$> at x
+eachChild at (SAs u a p) = do a <- at a; SAs u a <$> at p
+eachChild at (SDelayed r t) = SDelayed r <$> at t
+eachChild at (SDelay d ty t) = do ty <- at ty; SDelay d ty <$> at t
+eachChild at (SForce r t) = SForce r <$> at t
+eachChild at (SPrim k) = pure (SPrim k)
+eachChild at (SErased Placeholder) = pure (SErased Placeholder)
+eachChild at (SErased Impossible) = pure (SErased Impossible)
+eachChild at (SErased (Dotted t)) = (\t => SErased (Dotted t)) <$> at t
+eachChild at (SType u) = pure (SType u)
+
+-- The nodes from id `i` up, each linked to its children, which are before
+-- it. The first whose slots or bound are not its own, or that holds one not
+-- before it, ends the reading.
+linkFrom : {n : Nat} -> IOArray Linked -> Vector n (Node n) -> (slots, bounds : Vector n Nat) ->
+           (left, i : Nat) -> (0 _ : left + i = n) -> Core ()
+linkFrom made nodes slots bounds Z i _ = pure ()
+linkFrom made nodes slots bounds (S left) i at
+    = do let c : Fin n = natToFinLT i {prf = nextBelow left i at}
+         node <- eachChild before (index1 nodes c)
+         let Just whole = link (index1 slots c) (index1 bounds c) node
+           | Nothing => corrupt "Arena"
+         _ <- coreLift (writeArray made (cast i) whole)
+         linkFrom made nodes slots bounds left (S i) (trans (sym (plusSuccRightSucc left i)) at)
+  where
+    before : Fin n -> Core Linked
+    before c = do Just whole <- coreLift (readArray made (cast (finToNat c)))
+                    | Nothing => corrupt "Arena"
+                  pure whole
 
 ||| A definition's arena, as `writeArena` writes it: its references
 ||| resolved in the reader's context as its nodes are read, each distinct
-||| location made once, and what a read relies on decided once
-||| (`arenaOf`).
+||| location made once, and what a read relies on decided once (`link`,
+||| `placesOf`).
 readArena : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core Arena
 readArena r
     = do n <- getNatural
          nodes <- readCells n (SErased Placeholder) (readNode r n)
          slots <- getNaturals n
          bounds <- getNaturals n
+         made <- coreLift (newArray (cast n))
+         linkFrom made nodes slots bounds n 0 (plusZeroRightNeutral n)
          d <- getNatural
          atLocale <- getNaturals d
          sls <- getRunning d
@@ -1105,9 +1155,9 @@ readArena r
          ecs <- getEitherSigns d
          l <- getNatural
          rows <- getNaturals l
-         let Just a = arenaOf nodes slots bounds ids.locales atLocale sls scs els ecs rows
+         let Just places = placesOf ids.locales atLocale sls scs els ecs rows
            | Nothing => corrupt "Arena"
-         pure a
+         pure (MkArena made places)
 
 ------------------------------------------------------------------------------
 -- Terms' places
@@ -1122,7 +1172,9 @@ readRoot : {auto b : BinCursor} -> Arena -> SizeOf vars -> Core (Root vars)
 readRoot a s
     = do node <- getNatural
          slot <- getNatural
-         let Just r = rootIn a s (MkPos node slot)
+         Just c <- coreLift (readArray a.linked (cast node))
+           | Nothing => corrupt "Root"
+         let Just r = rootIn a.places c s slot
            | Nothing => corrupt "Root"
          pure r
 
@@ -1250,84 +1302,6 @@ mutual
                      3 => DefaultCase <$> readTreeRoot r a s m
                      _ => corrupt "CaseAlt"
 
--- A clause's argument as the case builder read it, its names as a reader
--- resolves them but a variable's (`PLoc`) and an arrow's binder's, and a
--- term it cannot match its place.
-mutual
-  writePatPos : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> Pat' (Pos []) -> Core ()
-  writePatPos gam (PAs fc x p) = do tag 0; toBuf fc; writeFull gam x; writePatPos gam p
-  writePatPos gam (PCon fc x t arity ps)
-      = do tag 1; toBuf fc; writeFull gam x; toBuf t; toBuf arity; writePatsPos gam ps
-  writePatPos gam (PTyCon fc x arity ps)
-      = do tag 2; toBuf fc; writeFull gam x; toBuf arity; writePatsPos gam ps
-  writePatPos gam (PConst fc c) = do tag 3; toBuf fc; toBuf c
-  writePatPos gam (PArrow fc x s t) = do tag 4; toBuf fc; toBuf x; writePatPos gam s; writePatPos gam t
-  writePatPos gam (PDelay fc d t p) = do tag 5; toBuf fc; toBuf d; writePatPos gam t; writePatPos gam p
-  writePatPos gam (PLoc fc x) = do tag 6; toBuf fc; toBuf x
-  writePatPos gam (PUnmatchable fc tm) = do tag 7; toBuf fc; writePos tm
-  writePatPos gam (PCount fc m i)
-      = do tag 8; toBuf fc; writeFull gam m.maker; writeFull gam m.zero; writeFull gam m.succ; toBuf i
-
-  writePatsPos : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> List (Pat' (Pos [])) -> Core ()
-  writePatsPos gam ps = do putNatural (length ps); writeEachPatPos gam ps
-
-  writeEachPatPos : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> List (Pat' (Pos [])) -> Core ()
-  writeEachPatPos gam [] = pure ()
-  writeEachPatPos gam (p :: ps) = do writePatPos gam p; writeEachPatPos gam ps
-
-mutual
-  total
-  readPatRoot : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Arena ->
-                (n : Nat) -> Core (Pat' (Root []))
-  readPatRoot r a n
-      = do t <- getTag
-           case n of
-                Z => corrupt "TTC: a part that reads nothing"
-                S m => case t of
-                     0 => do fc <- fromBuf; x <- refName r
-                             PAs fc x <$> readPatRoot r a m
-                     1 => do fc <- fromBuf; x <- refName r; tg <- fromBuf; arity <- fromBuf
-                             k <- getNatural
-                             PCon fc x tg arity <$> readPatsRoot r a k [] m
-                     2 => do fc <- fromBuf; x <- refName r; arity <- fromBuf
-                             k <- getNatural
-                             PTyCon fc x arity <$> readPatsRoot r a k [] m
-                     3 => [| PConst fromBuf fromBuf |]
-                     4 => do fc <- fromBuf; x <- fromBuf
-                             s <- readPatRoot r a m
-                             PArrow fc x s <$> readPatRoot r a m
-                     5 => do fc <- fromBuf; d <- fromBuf
-                             t <- readPatRoot r a m
-                             PDelay fc d t <$> readPatRoot r a m
-                     6 => [| PLoc fromBuf fromBuf |]
-                     7 => [| PUnmatchable fromBuf (readRoot a zero) |]
-                     8 => do fc <- fromBuf; mk <- refName r; z <- refName r; s <- refName r
-                             PCount fc (MkNaturalMaker mk z s) <$> fromBuf
-                     _ => corrupt "Pat"
-
-  total
-  readPatsRoot : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Arena ->
-                 (count : Nat) -> List (Pat' (Root [])) ->
-                 (n : Nat) -> Core (List (Pat' (Root [])))
-  readPatsRoot r a Z acc _ = pure (reverse acc)
-  readPatsRoot r a (S k) acc n
-      = do p <- readPatRoot r a n
-           readPatsRoot r a k (p :: acc) n
-
-||| Each clause's arguments as the case builder read them.
-readClausePats : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Arena -> Core (List (List (Pat' (Root []))))
-readClausePats r a
-    = do k <- getNatural
-         n <- remaining
-         clauses k n []
-  where
-    clauses : Nat -> Nat -> List (List (Pat' (Root []))) -> Core (List (List (Pat' (Root []))))
-    clauses Z _ acc = pure (reverse acc)
-    clauses (S j) n acc
-        = do k <- getNatural
-             ps <- readPatsRoot r a k [] n
-             clauses j n (ps :: acc)
-
 ||| A clause as checked: the names of its environment's variables, the
 ||| environment, and the places of its two sides.
 writeClausePos : {auto b : BinCursor} -> {auto sp : Spelling} ->
@@ -1436,7 +1410,6 @@ writeFlag gam TCInline = tag 5
 writeFlag gam (SetTotal x) = do tag 6; toBuf x
 writeFlag gam BlockedHint = tag 7
 writeFlag gam Macro = tag 8
-writeFlag gam AllGuarded = tag 10
 writeFlag gam (ConType ci) = do tag 11; toBuf ci
 writeFlag gam (NaturalPrimitive (x ** c))
     = do tag 12; toBuf x
@@ -1452,7 +1425,6 @@ readFlag r
            6 => SetTotal <$> fromBuf
            7 => pure BlockedHint
            8 => pure Macro
-           10 => pure AllGuarded
            11 => ConType <$> fromBuf
            -- The constructors are read in the order they were written, into
            -- the shape the operation's value has.
@@ -1488,43 +1460,49 @@ frozenClause : (vs : Scope ** (Env Term vs, Term vs, Term vs)) -> Freeze (vs : S
 frozenClause (vs ** (env, lhs, rhs)) = do env' <- frozenEnv env; lhs' <- freeze lhs; rhs' <- freeze rhs
                                           pure (vs ** (env', lhs', rhs'))
 
+||| The clauses a file holds of a definition of this name: only a case
+||| block's are read from a file (`Body`).
+frozenClauses : Name -> Body args -> Freeze (Maybe (List (vs : Scope ** (Env Pos vs, Pos vs, Pos vs))))
+frozenClauses n body
+    = case (caseFn n, clausesOf body) of
+           (True, Just cs) => Just <$> traverse frozenClause cs
+           _ => pure Nothing
+
 ||| A definition, written: its terms frozen into the definition's arena (a
-||| pattern-matching definition's case tree, clause patterns and clauses,
-||| read from what it holds, live or stored; a guess's term), and what
+||| pattern-matching definition's case tree and clauses, read from what it
+||| holds, live or stored; a guess's term), and what
 ||| writes it once the arena is written, each term its place there.
 frozenDefinition : {auto b : BinCursor} -> {auto sp : Spelling} ->
-                   Context -> Def -> Core (Freeze (Core ()))
-frozenDefinition gam (PMDef pi args body)
+                   Context -> Name -> Def -> Core (Freeze (Core ()))
+frozenDefinition gam n (PMDef pi args body)
     = do ct <- treeOf body
-         ps <- clausePatsOf body
-         cs <- clausesOf body
          pure $ do ct' <- traverseTree (\_, t => freeze t) (mkSizeOf args) ct
-                   ps' <- traverse (traversePats freeze) ps
-                   cs' <- traverse frozenClause cs
+                   cs <- frozenClauses n body
                    pure $ do tag 1; toBuf pi; toBuf args
                              writeTreePos gam ct'
-                             putNatural (length ps'); traverse_ (writePatsPos gam) ps'
-                             putNatural (length cs'); traverse_ writeClausePos cs'
-frozenDefinition gam (Guess tm envb cs)
+                             case cs of
+                                  Nothing => tag 0
+                                  Just cs' => do tag 1; putNatural (length cs'); traverse_ writeClausePos cs'
+frozenDefinition gam _ (Guess tm envb cs)
     = pure ((\t => do tag 8; writePos t; toBuf envb; toBuf cs) <$> freeze tm)
-frozenDefinition gam None = pure (pure (tag 0))
-frozenDefinition gam (ExternDef a) = pure (pure (do tag 2; toBuf a))
-frozenDefinition gam (ForeignDef a cs) = pure (pure (do tag 3; toBuf a; toBuf cs))
-frozenDefinition gam (Builtin {arity} a) = pure (pure (do tag 12; toBuf arity; toBuf a))
-frozenDefinition gam (DCon t arity nt) = pure (pure (do tag 4; toBuf t; toBuf arity; toBuf nt))
+frozenDefinition gam _ None = pure (pure (tag 0))
+frozenDefinition gam _ (ExternDef a) = pure (pure (do tag 2; toBuf a))
+frozenDefinition gam _ (ForeignDef a cs) = pure (pure (do tag 3; toBuf a; toBuf cs))
+frozenDefinition gam _ (Builtin {arity} a) = pure (pure (do tag 12; toBuf arity; toBuf a))
+frozenDefinition gam _ (DCon t arity nt) = pure (pure (do tag 4; toBuf t; toBuf arity; toBuf nt))
 -- A type's constructors are kept by their full names, which is how a
 -- reader holds them: only the types it is mutual with are resolved.
-frozenDefinition gam (TCon arity parampos detpos u ms datacons dets)
+frozenDefinition gam _ (TCon arity parampos detpos u ms datacons dets)
     = do datacons' <- traverseOpt (Core.traverse (full gam)) datacons
          pure $ pure $ do tag 5; toBuf arity; toBuf parampos; toBuf detpos; toBuf u
                           putNatural (length ms); traverse_ (writeFull gam) ms
                           toBuf datacons'
                           toBuf dets
-frozenDefinition gam (Hole locs p) = pure (pure (do tag 6; toBuf locs; toBuf (implbind p)))
-frozenDefinition gam (BySearch c n) = pure (pure (do tag 7; toBuf c; writeFull gam n))
-frozenDefinition gam ImpBind = pure (pure (tag 9))
-frozenDefinition gam Context.Delayed = pure (pure (tag 10))
-frozenDefinition gam (UniverseLevel i) = pure (pure (do tag 11; toBuf i))
+frozenDefinition gam _ (Hole locs p) = pure (pure (do tag 6; toBuf locs; toBuf (implbind p)))
+frozenDefinition gam _ (BySearch c n) = pure (pure (do tag 7; toBuf c; writeFull gam n))
+frozenDefinition gam _ ImpBind = pure (pure (tag 9))
+frozenDefinition gam _ Context.Delayed = pure (pure (tag 10))
+frozenDefinition gam _ (UniverseLevel i) = pure (pure (do tag 11; toBuf i))
 
 readDefinition : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Arena -> Core Def
 readDefinition r a
@@ -1534,10 +1512,12 @@ readDefinition r a
                    args <- fromBuf
                    n <- remaining
                    ct <- readTreeRoot r a (mkSizeOf args) n
-                   ps <- readClausePats r a
-                   cs <- readCounted (readClauseRoot a)
+                   cs <- case !getTag of
+                              0 => pure Nothing
+                              1 => Just <$> readCounted (readClauseRoot a)
+                              _ => corrupt "Clauses"
                    slots <- coreLift (newIORef Nothing)
-                   pure (PMDef pi args (StoredBody (MkStoredTree ct slots) ps cs))
+                   pure (PMDef pi args (StoredBody (MkStoredTree ct slots) cs))
            2 => ExternDef <$> fromBuf
            3 => [| ForeignDef fromBuf fromBuf |]
            4 => [| DCon fromBuf fromBuf fromBuf |]
@@ -1565,7 +1545,7 @@ frozenGlobal : {auto b : BinCursor} -> {auto sp : Spelling} ->
 frozenGlobal gam gdef
     = do let user = isUserName (fullname gdef)
          let ty = if user then gdef.type else Erased (location gdef) Placeholder
-         defAt <- frozenDefinition gam (definition gdef)
+         defAt <- frozenDefinition gam (fullname gdef) (definition gdef)
          let cov = if user then (totality gdef).isCovering else IsCovering
          pure (frozenArena (do tyAt <- freeze ty
                                d <- defAt
@@ -1609,9 +1589,7 @@ writeGlobal gam gdef
          writeDef
          when (isUserName (fullname gdef)) $
             do toBuf (eraseArgs gdef)
-               toBuf (safeErase gdef)
                toBuf (specArgs gdef)
-               toBuf (inferrable gdef)
                toBuf (localVars gdef)
                toBuf (visibility gdef)
                writeTerminating gam (totality gdef).isTerminating
@@ -1643,9 +1621,7 @@ readGlobal r
          def <- readDefinition r a
          if isUserName name
             then do eargs <- fromBuf
-                    seargs <- fromBuf
                     specargs <- fromBuf
-                    iargs <- fromBuf
                     vars <- fromBuf
                     vis <- fromBuf
                     term <- readTerminating r
@@ -1656,9 +1632,9 @@ readGlobal r
                     c <- fromBuf
                     sc <- readCounted (readCall r)
                     owner <- readBelonging r
-                    pure (MkGlobalDef loc name ty eargs seargs specargs iargs
+                    pure (MkGlobalDef loc name ty eargs specargs
                                       mul vars vis (MkTotality term cov) hatch fl refs inv c True def sc owner)
-            else pure (MkGlobalDef loc name ty NatSet.empty NatSet.empty NatSet.empty NatSet.empty
+            else pure (MkGlobalDef loc name ty NatSet.empty NatSet.empty
                                    mul Scope.empty (specified Public) unchecked False [] refs
                                    False False True def [] OwnDefinition)
   where

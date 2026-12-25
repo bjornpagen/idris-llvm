@@ -564,6 +564,7 @@ castValue loc cop dstTy v b = do
 export
 emitCast : Loc -> CastOp -> Ty -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitCast loc cop dstTy src b = do
+  False <- pure (case dstTy of TFin _ => True; _ => False) | True => Left (badOperand loc "only emitFinWrap makes a Fin")
   v <- resolveOperand loc b src
   castValue loc cop dstTy v b
 
@@ -591,6 +592,40 @@ emitWhere loc c t f b = do
     else Right $ case decideBool (isManagedTy ty) of
       IsTrue _ => emitStmt InstWhere ty [c,t,f] b
       IsFalse scalar => emitPure (PKWhere ty c t f {scalar}) b
+
+public export total
+finBoundOfTy : Ty -> Maybe Integer
+finBoundOfTy TUnit             = Just 1
+finBoundOfTy (TFin b)          = Just (cast b)
+finBoundOfTy (TInt w Unsigned) = Just (pow2Width w)
+finBoundOfTy _                 = Nothing
+
+||| Raw bits known to be under `below` stop unless they are under `bnd` as well.
+export
+emitBelow : Loc -> UOpId -> (below, bnd : Integer) -> FnBuilder -> Either FrontErr FnBuilder
+emitBelow loc raw below bnd b0 = if below <= bnd then Right b0 else do
+  TInt w Unsigned <- operandTy loc b0 raw | t => Left (badOperand loc ("expected raw Fin bits, got " ++ show t))
+  let (lim, b1) = emitConst (CBits w Unsigned bnd) b0
+      (one, b2) = emitConst (CBits W8 Unsigned 1) b1
+      (zero, b3) = emitConst (CBits W8 Unsigned 0) b2
+  (fits, b4) <- emitPrimAlu loc AluULt TBool [raw, lim] b3
+  (flag, b5) <- emitWhere loc fits one zero b4
+  snd <$> emitGuardVal GuardNonZero CrashPremiseFalse loc flag [] b5
+
+||| The only maker of a bounded `Fin`, whose bound LLVM trusts. `below` is the one
+||| the raw bits keep; where the type asks for less, bits that do not fit stop.
+export
+emitFinWrap : Loc -> UOpId -> (below : Integer) -> Ty -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitFinWrap loc raw below ty b0 = do
+  Just bnd <- pure (finBoundOfTy ty) | Nothing => Left (badOperand loc ("expected bounded Fin destination, got " ++ show ty))
+  b1 <- emitBelow loc raw below bnd b0
+  case ty of
+    TFin b => do
+      (bits, b2) <- emitIntConvert loc (finBoundWidth b) Unsigned raw b1
+      v <- resolveOperand loc b2 bits
+      castValue loc CastBitcast ty v b2
+    TInt v _ => emitIntConvert loc v Unsigned raw b1
+    _ => Right (emitConst CUnit b1)
 
 checkCell : Loc -> CtorInfo -> UOpId -> FnBuilder -> Either FrontErr ()
 checkCell loc ci cell b = do

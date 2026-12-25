@@ -1,0 +1,191 @@
+-- refused predeclared-negative: D is an argument's domain inside E, which D holds
+data D : Type
+data E : Type where MkE : D -> E
+data D : Type where MkD : (E -> Void) -> D
+-- refused dictionary-negative: the interface's record holds a function from N
+data Empty : Type where
+interface J a where
+  constructor MkJ
+  jm : a -> Empty
+data N : Type where MkN : J N -> N
+-- refused computed-negative: a type computed from an index is D -> Void
+data D : Type
+El : Bool -> Type
+data D : Type where MkD : (b : Bool) -> El b -> D
+El True = D -> Void
+El False = Void
+-- accepted computed-positive
+data D : Type where MkD : (b : Bool) -> (if b then Nat else Bool) -> D
+-- refused repeated-variable: one name twice asks for one value, here of two types
+f : Nat -> Bool -> Void
+f n n impossible
+-- refused callee-not-covering: g is as partial as f, whose clauses come later
+data Pos : Nat -> Type where P : Pos (S k)
+partial
+f : (n : Nat) -> Pos n
+g : (n : Nat) -> Pos n
+g n = f n
+f (S k) = P
+-- refused size-through-function: h may give back any Bad
+data Bad : Type where MkB : ((a : Type) -> a -> Maybe a) -> Bad
+f : Maybe Bad -> Nat
+f Nothing = 0
+f (Just (MkB h)) = f (h Bad (MkB h))
+-- refused call-in-dropped-argument: evaluation is strict, so f n runs
+f : Nat -> Nat
+f n = (\x : Nat => the Nat 0) $ f n
+-- refused case-of-extra-argument: one case tree, given two different arguments
+f : Nat -> Nat -> Nat
+f n = case n of { Z => S; S k => plus k }
+g : Nat -> Nat -> Nat
+g n = case n of { Z => S; S k => plus k }
+p : (n, x, y : Nat) -> f n x = g n y
+p n x y = Refl
+-- refused type-names-itself: a type that is its own domain
+data Empty : Type where
+Bad : Nat -> Type
+Bad n = Bad n -> Empty
+-- refused arrow-result-ignored: Nat -> Bool is not Nat -> Nat
+f : Type -> Nat
+f (Nat -> Nat) = 1
+f _ = 0
+wrong : Main.f (Nat -> Bool) = 1
+wrong = Refl
+-- refused arrow-result-unknown: T n is Nat for one n only
+T : Nat -> Type
+T Z = Nat
+T (S _) = Bool
+f : Type -> Nat
+f (Nat -> Nat) = 1
+f _ = 0
+wrong : Main.f ((n : Nat) -> T n) = 0
+wrong = Refl
+-- accepted arrow-result-tested: each function type has its own clause
+f : Type -> Nat
+f (Nat -> Nat) = 1
+f (Nat -> Bool) = 2
+f _ = 0
+right : (Main.f (Nat -> Nat), Main.f (Nat -> Bool), Main.f (Nat -> Char)) = (1, 2, 0)
+right = Refl
+-- refused erased-literal-matched: Z1 says n is a successor, not that it is 3
+data F : Nat -> Type where Z1 : F (S n)
+g : (0 n : Nat) -> F n -> Either (n = 3) ()
+g (S (S (S Z))) Z1 = Left Refl
+g _ _ = Right ()
+-- accepted erased-forced: Z1 says as much
+data F : Nat -> Type where Z1 : F (S n)
+g : (0 n : Nat) -> F n -> Nat
+g (S _) Z1 = 1
+-- accepted equation-over-a-number: Refl gives b, and nothing counts up to it
+g : {0 b : Nat} -> (0 _ : 1000000000 = b) -> Nat
+g Refl = 1
+-- refused erased-case-missing: True False STrue has no clause
+data Sing : Bool -> Type where { STrue : Sing True; SFalse : Sing False }
+T : Bool -> Type
+T True = Bool
+T False = Nat
+f : (0 b : Bool) -> (x : T b) -> Sing b -> Nat
+f True True STrue = 1
+-- accepted erased-forced-by-equality: the proof makes the first argument True
+T : Bool -> Type
+T True = Bool
+T False = Nat
+q : (0 b : Bool) -> (x : T b) -> (0 _ : b = True) -> Nat
+q True True Refl = 1
+q True False Refl = 2
+-- refused erased-local-twice: j stands for two numbers MkE does not relate
+data E2 : Nat -> Nat -> Type where MkE : E2 (S a) (S b)
+g : {0 m, n : Nat} -> E2 m n -> Either (m = n) ()
+g {m = S j} {n = S j} MkE = Left Refl
+-- refused erased-proof-chosen: the first clause is VF's, and p is VL
+data V : Nat -> Type where { VF : V 0; VL : V (S k) }
+f : (i : Nat) -> (0 p : V i) -> Either (i = 0) ()
+f (.(0)) VF = Left Refl
+f _ _ = Right ()
+isL : Either a b -> Bool
+isL (Left _) = True
+isL (Right _) = False
+wrong : isL (Main.f 2 VL) = True
+wrong = Refl
+-- refused erased-impossible: Z rules out nothing where it is not tested
+data F : Nat -> Type where { Z1 : F (S n); S1 : F n -> F (S n) }
+f : (0 n : Nat) -> F n -> Void
+f Z Z1 impossible
+f Z (S1 _) impossible
+-- refused delay-of-itself: forcing f calls f, and nothing is produced
+f : Inf (Nat -> Void)
+f = Delay (\x => f x)
+-- accepted stream-through-a-call: every turn gives an element first
+data S : Type -> Type where (::) : a -> Inf (S a) -> S a
+f : Nat -> S Nat
+g : Nat -> S Nat
+f n = n :: g n
+g n = plus n 1 :: f (S n)
+-- refused distinct-indices: the result of store determines its index, but projecting the cell loses it
+record Slot (n : Nat) where
+  constructor Mk
+  cell : Nat
+store : (n : Nat) -> Slot n
+store Z = Mk Z
+store (S k) = Mk (S k)
+0 collapse : (a, b : Nat) -> (store a).cell = (store b).cell
+collapse a b = Refl
+0 wrong : Z = S Z
+wrong = collapse 0 1
+-- accepted same-index: a projection at one index still computes
+record Slot (n : Nat) where
+  constructor Mk
+  cell : Nat
+store : (n : Nat) -> Slot n
+store Z = Mk Z
+store (S k) = Mk (S k)
+0 same : (a : Nat) -> (store a).cell = a
+same Z = Refl
+same (S k) = Refl
+-- refused wrong-domain: a function on a singleton cannot transport a Boolean family
+data One = Only
+data Key : (One -> Type) -> Type where Known : Key f
+carry : {f : One -> Type} -> {x,y : One} -> {auto k : Key f} -> f x -> f y
+carry {x=Only} {y=Only} p = p
+bad : (g : Bool -> Type) -> g False -> g True
+bad g p = carry p
+family : Bool -> Type
+family False = Unit
+family True = Void
+boom : Void
+boom = bad family ()
+-- accepted same-domain: transport at an actual singleton argument
+data One = Only
+data Key : (One -> Type) -> Type where Known : Key f
+carry : {f : One -> Type} -> {x,y : One} -> {auto k : Key f} -> f x -> f y
+carry {x=Only} {y=Only} p = p
+good : (g : One -> Type) -> (x : One) -> g Only -> g x
+good g x p = carry p
+-- refused erased-counterexample: refuting two mismatches does not cover either valid pair
+data Q : Nat -> Type where { QZ : Q Z; QS : {0 n : Nat} -> Q (S n) }
+f : (n : Nat) -> (0 a : Q n) -> Void
+f Z QS impossible
+f (S _) QZ impossible
+boom : Void
+boom = f 0 QZ
+-- accepted erased-refutation: no inhabitant can satisfy both indices
+data L : Nat -> Nat -> Type where { L0 : L Z (S n); LS : L m n -> L (S m) (S n) }
+f : (0 m : Nat) -> L m m -> Void
+f _ L0 impossible
+f (S k) (LS x) = f k x
+-- refused erased-by-tag: True is typed only by the erased x, and Green has its tag
+data Color = Red | Green
+P : Bool -> Type
+P True = Bool
+P False = Color
+data Ex : Type where Ev : (0 x : Bool) -> P x -> Ex
+f : Ex -> Nat
+f (Ev True True) = 1
+f _ = 0
+wrong : Main.f (Ev False Green) = 1
+wrong = Refl
+-- accepted erased-by-index: the number decides which proof stands beside it
+data InB : Nat -> List a -> Type where { InFirst : InB Z (x :: xs); InLater : InB k xs -> InB (S k) (x :: xs) }
+at : (n : Nat) -> (xs : List a) -> (0 ok : InB n xs) -> a
+at Z (x :: xs) InFirst = x
+at (S k) (x :: xs) (InLater p) = at k xs p

@@ -119,8 +119,11 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
     eval o env locs (Meta loc name idx args) stk lift
         = evalMeta env loc name idx (metaArgs o topopts locs env args) stk (\y => lift (EMeta y))
     eval o env locs (Bind loc x b scope) stk lift with (bindView b stk)
-      eval o env locs (Bind loc x (Lam lfc q p ty) scope) (thunk :: rest) lift | ApplyLam lfc q p ty thunk rest
-          = eval o env (ConsL (snd thunk) locs) scope rest (\y => lift (ELam y))
+      eval o env locs (Bind loc x (Lam lfc q p ty) scope) (thunk :: rest) lift | ApplyLam lfc q p ty thunk rest with (keepsApplied topopts.running) proof shares
+        _ | False = eval o env (ConsL (snd thunk) locs) scope rest (\y => lift (ELam shares y))
+        _ | True = pure (Element (NBind loc x (Let lfc q (snd thunk) (mkClosure o topopts locs env ty))
+                                        (Sharing (snd thunk) (Evaluating o topopts env locs scope rest)))
+                                 (lift (ELamShared shares)))
       eval o env locs (Bind loc x (Let lfc q val ty) scope) stk lift | HandleLet lfc q val ty
           = evalLet o env locs loc x lfc q val ty scope stk lift
       eval o env locs (Bind loc x b scope) stk lift | FloatBinder fl
@@ -174,7 +177,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
                           (lift (ELetKept handling)))
       _ | Shares
           = pure (Element (NBind loc x (Let lfc q (mkClosure o topopts locs env val) (mkClosure o topopts locs env ty))
-                                 (Sharing o topopts env locs (mkClosure o topopts locs env val) scope stk))
+                                 (Sharing (mkClosure o topopts locs env val) (Evaluating o topopts env locs scope stk)))
                           (lift (ELetShared handling)))
       _ | PutsIn
           = eval o env (ConsL (mkClosure o topopts locs env val) locs) scope stk (\y => lift (ELetPutIn handling y))
@@ -188,9 +191,11 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
                    (0 lift : {v : NF free} -> Applies src defs topopts env nf stk v -> r v) ->
                    Core (Subset (NF free) r)
     applyToStack env (NBind loc x b sc) stk lift with (bindView b stk)
-      applyToStack env (NBind loc x (Lam lfc q p ty) sc) (arg :: rest) lift | ApplyLam lfc q p ty arg rest
-          = do Element arg' ra <- scopeRun defs src sc (snd arg)
-               applyToStack env arg' rest (\y => lift (ALam ra y))
+      applyToStack env (NBind loc x (Lam lfc q p ty) sc) (arg :: rest) lift | ApplyLam lfc q p ty arg rest with (keepsApplied topopts.running) proof shares
+        _ | False = do Element arg' ra <- scopeRun defs src sc (snd arg)
+                       applyToStack env arg' rest (\y => lift (ALam shares ra y))
+        _ | True = pure (Element (NBind loc x (Let lfc q (snd arg) ty) (Applied defs topopts env (Sharing (snd arg) sc) rest))
+                                 (lift (ALamShared shares)))
       applyToStack env (NBind loc x (Let lfc q val ty) sc) stk lift | HandleLet lfc q val ty
           = applyLet env loc x lfc q val ty sc stk lift
       applyToStack env (NBind loc x b sc) stk lift | FloatBinder fl
@@ -279,6 +284,8 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
         = applyRun defs (askedEvaluation topopts (slotAsked applied)) src env' nf stk (\y => lift (LCRead y))
     evalLocClosure stk (MkSharedClosure _ val) lift
         = evalLocClosure stk val (\y => lift (LCShared y))
+    evalLocClosure stk (MkMarkedClosure _ val) lift
+        = evalLocClosure stk val (\y => lift (LCMarked y))
 
     -- Direct indexed scope lookup: walks `locs` in O(idx) with zero allocation,
     -- and unfolds outer `Let` binders directly in their defining tail scope
@@ -384,6 +391,10 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
       _ | ThroughDot tm = do Element tm' ro <- opened tm
                              Element res run <- tryAlt env asked loc ev fc0 stk tm' alt
                              pure (Element res (ViaDot view ro run))
+      _ | ThroughResult sc arg = do Element v rs <- scopeRun defs src sc arg
+                                    Element v' ro <- opened v
+                                    Element res run <- tryAlt env asked loc ev fc0 stk v' alt
+                                    pure (Element res (ViaResult view rs ro run))
       _ | Fields args' args sc with (caseBound args' args loc) proof bound
         _ | Nothing = pure (Element (Matched (StuckWith Rigid loc)) (ViaFields view bound))
         _ | Just loc' = do Element w run <- evalTree env loc' ev fc0 stk sc
@@ -496,14 +507,18 @@ closureRun defs src (MkReadClosure applied ev env nf)
 closureRun defs src (MkSharedClosure _ val)
     = do Element v rv <- closureRun defs src val
          pure (Element v (CShared rv))
+closureRun defs src (MkMarkedClosure _ val)
+    = do Element v rv <- closureRun defs src val
+         pure (Element v (CMarked rv))
 
 scopeRun defs src (Evaluating o ev env locs scope stk) arg
     = eval defs ev src o env (ConsL arg locs) scope stk (\y => SEvaluating y)
 scopeRun defs src (Applied defs' ev env sc stk) arg
     = do Element v' run <- scopeRun defs src sc arg
          applyToStack defs' ev src env v' stk (\y => SApplied run y)
-scopeRun defs src (Sharing o ev env locs val scope stk) arg
-    = eval defs ev src o env (ConsL (MkSharedClosure arg val) locs) scope stk (\y => SSharing y)
+scopeRun defs src (Sharing val sc) arg
+    = do Element v run <- scopeRun defs src sc (MkSharedClosure arg val)
+         pure (Element v (SSharing run))
 
 ------------------------------------------------------------------------------
 -- Reference decisions, blockers, and definition execution

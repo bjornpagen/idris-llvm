@@ -41,8 +41,8 @@ insertImpLam : {auto c : Ref Ctxt Defs} ->
                Core RawImp
 insertImpLam {vars} env tm (Just ty) = bindLam tm ty
   where
-    -- If we can decide whether we need implicit lambdas without looking
-    -- at the normal form, do so
+    -- If a type written as a term decides whether we need implicit lambdas,
+    -- its normal form is not looked at. A value is not read back for it.
     bindLamTm : RawImp -> Term vs -> Core (Maybe RawImp)
     bindLamTm tm@(ILam _ _ Implicit _ _ _) (Bind fc n (Pi _ _ Implicit _) sc)
         = pure (Just tm)
@@ -72,12 +72,15 @@ insertImpLam {vars} env tm (Just ty) = bindLam tm ty
                TForce {} => pure Nothing
                Meta {} => pure Nothing -- might be solved
                Bind _ _ (Lam {}) _ => pure Nothing
+               Bind _ _ (Let {}) _ => pure Nothing
                _ => pure $ Just tm
 
     bindLamNF : RawImp -> NF vars -> Core RawImp
     bindLamNF tm@(ILam _ _ Implicit _ _ _) (NBind fc n (Pi _ _ Implicit _) sc)
         = pure tm
     bindLamNF tm@(ILam _ _ AutoImplicit _ _ _) (NBind fc n (Pi _ _ AutoImplicit _) sc)
+        = pure tm
+    bindLamNF tm@(ILam _ _ (DefImplicit _) _ _ _) (NBind fc n (Pi _ _ (DefImplicit _) _) sc)
         = pure tm
     bindLamNF tm (NBind fc n (Pi fc' c Implicit ty) sc)
         = do defs <- get Ctxt
@@ -102,11 +105,8 @@ insertImpLam {vars} env tm (Just ty) = bindLam tm ty
 
     bindLam : RawImp -> Glued vars -> Core RawImp
     bindLam tm gty
-        = do ty <- getTerm gty
-             Just tm' <- bindLamTm tm ty
-                | Nothing =>
-                    do nf <- getNF gty
-                       bindLamNF tm nf
+        = do let True = isFromTerm gty | False => bindLamNF tm !(getNF gty)
+             Just tm' <- bindLamTm tm !(getTerm gty) | Nothing => bindLamNF tm !(getNF gty)
              pure tm'
 insertImpLam env tm _ = pure tm
 
@@ -133,6 +133,25 @@ wildcardHole rig env fc Nothing
          nm <- genName (known K_)
          metaval <- metaVar fc rig env nm ty
          pure (nm, metaval, ty, gnf env ty)
+
+-- A type as a search's goal, with no `let` of its own: what the search finds
+-- goes under the goal's `let`s, into the program, and a hint's argument
+-- cannot name their variables. A type written without one stays as written.
+getGoal : {vars : _} -> {auto c : Ref Ctxt Defs} ->
+          Env Term vars -> Glued vars -> Core (Term vars)
+getGoal env ty
+    = do let True = isFromTerm ty
+             | False => cleared
+         tm <- getTerm ty
+         if opensLet tm then cleared else pure tm
+  where
+    cleared : Core (Term vars)
+    cleared = quoteCleared !(get Ctxt) env !(getNF ty)
+
+    opensLet : Term vs -> Bool
+    opensLet (Bind _ _ (Let {}) _) = True
+    opensLet (Bind _ _ (Pi {}) sc) = opensLet sc
+    opensLet _ = False
 
 checkTerm : {vars : _} ->
             {auto c : Ref Ctxt Defs} ->
@@ -186,7 +205,7 @@ checkTerm rig elabinfo nest env (INamedApp fc fn nm arg) exp
 checkTerm rig elabinfo nest env (ISearch fc) (Just gexpty)
     = do est <- get EST
          nm <- genName (known Ksearch)
-         expty <- getTerm gexpty
+         expty <- getGoal env gexpty
          sval <- searchVar fc rig (Resolved (defining est)) env nest nm expty
          pure (sval, gexpty)
 checkTerm rig elabinfo nest env (ISearch fc) Nothing

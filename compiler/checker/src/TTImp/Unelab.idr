@@ -84,7 +84,8 @@ mutual
            Just argpos <- walkTree body (\_, ct => pure (findArgPos ct))
                 | _ => pure Nothing
            if length args == length pargs
-              then do pats <- clausesOf body
+              then do let Just pats = clausesOf body
+                        | Nothing => pure Nothing
                       mkCase pats argpos args
               else pure Nothing
     where

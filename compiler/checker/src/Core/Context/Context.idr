@@ -127,23 +127,24 @@ Show Clause where
       = show vars ++ ": " ++ show lhs ++ " = " ++ show rhs
 
 ||| A pattern-matching definition's terms, held by their lifetime: its case
-||| tree; each clause's arguments as the case builder read them, in the
-||| order of the clauses, whose index a leaf of the tree (`STerm`) names
-||| (none for a definition with no clauses); and the clauses as checked,
-||| each left- and right-hand side with the names in its environment, in
-||| full (not erased), for display, for the size changes the termination
-||| check finds and for specialised definitions. Live while the current
+||| tree, and its clauses as checked, in their order, whose index a leaf of
+||| the tree (`STerm`) names (none for a definition with no clauses): each
+||| left- and right-hand side with the names in its environment, in full (not
+||| erased). Live while the current
 ||| module elaborates the definition, each clause whole, with what its
 ||| left-hand side leaves to unification, so the tree can be built from
 ||| the clauses again once the linearity check has decided their lets (a
 ||| case block's are decided after its tree is built); stored once it is
-||| read from a TTC, every term a root of the definition's one arena.
+||| read from a TTC, every term a root of the definition's one arena. A
+||| file holds the clauses of a case block alone: they show the block, and
+||| the size changes of the definition it stands in are found in them; no
+||| other stored definition has any to give (`clausesOf`).
 ||| Never a mix: a stored definition holds no live tree, a live one no root.
 public export
 data Body : Scoped where
-    LiveBody : CaseTree args -> List (List Pat) -> List Clause -> Body args
-    StoredBody : StoredTree args -> List (List (Pat' (Root []))) ->
-                 List (vs : Scope ** (Env Root vs, Root vs, Root vs)) -> Body args
+    LiveBody : CaseTree args -> List Clause -> Body args
+    StoredBody : StoredTree args -> Maybe (List (vs : Scope ** (Env Root vs, Root vs, Root vs))) ->
+                 Body args
 
 public export
 data Def : Type where
@@ -224,8 +225,8 @@ Show Def where
                 ]
     where
       showBody : Body args -> String
-      showBody (LiveBody ct _ _) = show ct
-      showBody (StoredBody ct _ _) = showTree showRoot ct.roots
+      showBody (LiveBody ct _) = show ct
+      showBody (StoredBody ct _) = showTree showRoot ct.roots
   show (DCon t a nt)
       = "DataCon " ++ show t ++ " " ++ show a
            ++ maybe "" (\n => " (newtype by " ++ show n ++ ")") nt
@@ -277,9 +278,6 @@ data DefFlag
     | SetTotal TotalReq
     | BlockedHint -- a hint, but blocked for the moment (so don't use)
     | Macro
-    | AllGuarded -- safe to treat as a constructor for the purposes of
-         -- productivity checking. All clauses are guarded by constructors,
-         -- and there are no other function applications
     | ConType ConInfo
          -- Is it a special type of constructor, e.g. a nil or cons shaped
          -- thing, that can be compiled specially?
@@ -301,7 +299,6 @@ Eq DefFlag where
     (==) (SetTotal x) (SetTotal y) = x == y
     (==) BlockedHint BlockedHint = True
     (==) Macro Macro = True
-    (==) AllGuarded AllGuarded = True
     (==) (ConType x) (ConType y) = x == y
     (==) (NaturalPrimitive (x ** c)) (NaturalPrimitive (y ** c')) = x == y && sameConstructors c c'
     (==) _ _ = False
@@ -317,7 +314,6 @@ Show DefFlag where
   show (SetTotal x) = show x
   show BlockedHint = "blockedhint"
   show Macro = "macro"
-  show AllGuarded = "allguarded"
   show (ConType ci) = "contype " ++ show ci
   show (NaturalPrimitive (x ** _)) = "natural " ++ show x
 
@@ -378,11 +374,7 @@ record GlobalDef where
   ||| lookup of a definition reads its type, most many times over.
   type : ClosedTerm
   eraseArgs : NatSet -- which argument positions to erase at runtime
-  safeErase : NatSet -- which argument positions are safe to assume
-                       -- erasable without 'dotting', because their types
-                       -- are collapsible relative to non-erased arguments
   specArgs : NatSet -- arguments to specialise by
-  inferrable : NatSet -- arguments which can be inferred from elsewhere in the type
   multiplicity : RigCount
   localVars : Scope -- environment name is defined in
   visibility : WithDefault Visibility Private
@@ -523,11 +515,13 @@ data WalkedModule : Type where
                    WalkedModule
 
 -- A module that a module the context imports imports, and that no import of
--- the context reads: the walk that reads its definitions, until it is walked.
+-- the context reads: the walk that reads its definitions, until none is
+-- needed, since it is walked or the context imports it after all.
 data UnimportedModule = Unwalked (IO WalkedModule) | Walked
 
 ||| What a context reaches without importing it: each such module, by its
-||| namespace, and the definitions of those walked, by full name, as their
+||| namespace, beside each the context imports, with nothing left to walk,
+||| and the definitions of those walked, by full name, as their
 ||| files hold them until a lookup decodes one, then decoded in this context
 ||| with what the termination check found of it. A public export definition
 ||| of an import may reduce through the definitions of the modules that
@@ -554,10 +548,11 @@ reachUnimported ns walk u
            Nothing => { modules $= insert ns (Unwalked walk) } u
            Just _ => u
 
-||| The context imports the module, so its definitions are the context's own.
+||| The context imports the module, so its definitions are the context's own,
+||| and no import of another module reaches it again.
 export
 importedHere : Namespace -> Unimported -> Unimported
-importedHere ns = { modules $= delete ns }
+importedHere ns = { modules $= insert ns Walked }
 
 ||| The walk of the nearest module reached and not walked whose namespace
 ||| holds the given one (the namespace itself first, then each that encloses

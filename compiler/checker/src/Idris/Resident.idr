@@ -627,11 +627,7 @@ withProjectCtxt proj k = do
   k
 
 collectInstalled : {auto c : Ref Ctxt Defs} -> List String -> Core InstalledDeps
-collectInstalled mods = do
-  defs <- get Ctxt
-  extDirs <- extraSearchDirectories
-  seen <- coreLift (newIORef SortedMap.empty)
-  traverse (\nm => (nm,) <$> (internModName nm >>= installedKey defs.files defs.gamma.idents extDirs seen EmptyFC)) mods
+collectInstalled = traverse (\nm => (nm,) <$> (internModName nm >>= installedKey EmptyFC))
 
 verifyInstalled : ProjectState -> InstalledDeps -> Core Bool
 verifyInstalled proj expected = catch (withProjectCtxt proj $ do

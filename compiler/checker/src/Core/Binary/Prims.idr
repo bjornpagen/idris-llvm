@@ -30,10 +30,6 @@ import System.File
 
 %default total
 
--- A label for binary states
-export
-data Bin : Type where
-
 ||| A TTC's tables as its writer meets them: each identifier, name and
 ||| locale numbered in the order it is first written, backed by flat growable
 ||| `WorldArray`s for O(1) dense identifier/entry lookups and in-place appends
@@ -77,11 +73,6 @@ initSpelling = mkSpelling 256 64 64 256 8
 export
 emptySpelling : Core Spelling
 emptySpelling = mkSpelling 0 0 0 0 0
-
-||| The label of a writer's tables of a TTC's identifiers, names and
-||| locales.
-export
-data Spelt : Type where
 
 ||| The number of a full name in the file's table: the one it was given,
 ||| or the next, given now. A resolved name is no full name: the writer
@@ -393,6 +384,22 @@ TTC String where
   toBuf = putText
   fromBuf = getText
 
+-- How many bytes a number takes as `putNatural` writes it.
+naturalBytes : Int -> Int
+naturalBytes n = if n < 128 then 1 else if n < 16384 then 2 else 10
+
+-- Those bytes, put where there is room for them.
+setNatural : Buffer -> (loc, n : Int) -> IO ()
+setNatural buf loc n
+    = if n < 128
+         then setBits8 buf loc (cast n)
+         else if n < 16384
+                 then do setBits8 buf loc (cast (prim__or_Int (prim__and_Int n 127) 128))
+                         setBits8 buf (loc + 1) (cast (prim__shr_Int n 7))
+                 else do setBits8 buf loc 255
+                         setBits8 buf (loc + 1) 255
+                         setInt buf (loc + 2) n
+
 ||| A number of no sign: below 128 one byte; below 16384 two, the low seven
 ||| bits first with the high bit set; any other two bytes 255 and the
 ||| number whole, which no shorter form begins with. A number of a file's
@@ -401,16 +408,31 @@ export
 putNatural : {auto b : BinCursor} -> Nat -> Core ()
 putNatural {b} k
     = let n = cast {to = Int} k in
-      if n < 128
-         then tag n
-         else if n < 16384
-                 then writeFixed b 2 (\buf, loc => do
-                        setBits8 buf loc (cast (prim__or_Int (prim__and_Int n 127) 128))
-                        setBits8 buf (loc + 1) (cast (prim__shr_Int n 7)))
-                 else writeFixed b 10 (\buf, loc => do
-                        setBits8 buf loc 255
-                        setBits8 buf (loc + 1) 255
-                        setInt buf (loc + 2) n)
+      writeFixed b (naturalBytes n) (\buf, loc => setNatural buf loc n)
+
+-- Not by `writeFixed`: the loop would be a value it is given, built as an
+-- action for each number and then run.
+||| A column of numbers, each as `putNatural` writes one. Their bytes are
+||| counted first, so the buffer has room for all of them or none is written.
+export
+putNaturals : {auto b : BinCursor} -> List Nat -> Core ()
+putNaturals {b} ks = coreResult $ \w =>
+  let need = foldl (\n, k => n + naturalBytes (cast k)) 0 ks
+      MkIORes loc w1 = toPrim (readIORef b.locRef) w
+      MkIORes room w2 = toPrim (ensureSpaceIO b need loc) w1 in
+  case room of
+    Nothing => MkIORes (Left (InternalError "Buffer expansion failed")) w2
+    Just buf =>
+      let MkIORes () w3 = toPrim (cells buf loc ks) w2
+          MkIORes () w4 = toPrim (advanceWriteIO b loc need) w3 in
+      MkIORes (Right ()) w4
+  where
+    cells : Buffer -> Int -> List Nat -> IO ()
+    cells buf loc [] = pure ()
+    cells buf loc (k :: ks)
+        = do let n = cast {to = Int} k
+             setNatural buf loc n
+             cells buf (loc + naturalBytes n) ks
 
 -- The scalar reader reports the exact byte reached by a failed read.
 -- A column commits only successful reads and rejects the whole column
@@ -458,6 +480,7 @@ getNatural {b} = coreResult $ \w =>
 -- A number of either sign as one of none: twice it, or twice its negation
 -- less one, so that one near zero of either sign is short.
 
+export
 unsignedOf : Int -> Nat
 unsignedOf n = cast (if n >= 0 then 2 * n else -2 * n - 1)
 

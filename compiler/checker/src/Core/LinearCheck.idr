@@ -17,7 +17,10 @@ import Libraries.Data.List.SizeOf
 import Libraries.Data.SnocList.SizeOf
 
 import Array
+import Data.List
+import Data.Nat
 import Data.Vect
+import Linear.Notation
 
 %default covering
 
@@ -26,6 +29,21 @@ import Data.Vect
 -- uses in 0/1/ω, which is all a check of it reads.
 Usage : Scoped
 Usage vars = List (Var vars)
+
+-- Order is unobservable. Interleaving only walks as far as the shorter
+-- input, so adding one argument never copies the accumulated spine.
+total
+weight : (a -> Nat) -> List a -> Nat
+weight w [] = Z
+weight w (x :: xs) = w x + weight w xs
+
+total
+0 conserved : (w : a -> Nat) -> (xs, ys : List a) ->
+              weight w (interleave xs ys) = weight w xs + weight w ys
+conserved w [] ys = Refl
+conserved w (x :: xs) ys =
+  trans (cong (w x +) (trans (conserved w ys xs) (plusCommutative (weight w ys) (weight w xs))))
+        (plusAssociative (w x) (weight w xs) (weight w ys))
 
 ||| The quantity each binder of a scope is used at, by its position.
 Uses : Scoped
@@ -42,15 +60,14 @@ closeScope (MkVar (Later p) :: us) = let (q, outer) = closeScope us in (q, MkVar
 binderOf : Var vars -> Index [<length vars]
 binderOf (MkVar p) = [<finIdx p]
 
-||| The quantity each binder of a scope is used at: the uses grouped by the
-||| binder each names, and each group summed in 0/1/ω, every use one, in
-||| one pass over the uses.
+||| Accumulate directly into the one slot each use names.
 usesOf : {vars : _} -> Usage vars -> Uses vars
-usesOf us = sumUses (map binderOf us)
+usesOf us = unrestricted $ LArray.withArray [<length vars] erased $ \slots =>
+  LArray.freeze (tally us slots)
   where
-    sumUses : List (Index [<length vars]) -> Uses vars
-    sumUses owners = accumulate (|+|) (fill [<length vars] erased) (Array.fromList owners)
-                                (fill [<length owners] linear)
+    tally : Usage vars -> (1 _ : LArray [<length vars] RigCount) -> LArray [<length vars] RigCount
+    tally [] slots = slots
+    tally (MkVar p :: rest) slots = tally rest (LArray.modify1 slots (finIdx p) (|+| linear))
 
 ||| The number of uses a message about a binder names. A quantity keeps no
 ||| count past one, so the uses of a binder used many times are counted for
@@ -58,7 +75,7 @@ usesOf us = sumUses (map binderOf us)
 usesNamed : RigCount -> Var vars -> Usage vars -> Nat
 usesNamed Rig0 _ _ = 0
 usesNamed Rig1 _ _ = 1
-usesNamed RigW v us = length (filter (== v) us)
+usesNamed RigW v us = weight (\u => if u == v then 1 else 0) us
 
 ||| The quantity a let's value is read at: once, whatever its binder's
 ||| quantity, as the let evaluates it once, unless the binder is erased.
@@ -182,6 +199,43 @@ mutual
              (f, []) => pure False
              (f, args) => updateHoleUsageArgs useInHole var zs (f :: args)
 
+-- Update holes even when checking an erased context. A missing use can
+-- belong to a hole or to the enclosing case, but neither excuses two.
+checkUse : {0 vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+           FC -> Name -> (binderRig, rig, used : RigCount) -> Var vars -> Usage vars ->
+           Lazy (Usage vars) -> Term vars -> Lazy Bool -> Core ()
+checkUse fc nm binderRig rig used pos usage zs tm affine = do
+  when (isLinear binderRig) $ do
+    found <- if !(hasOpenHoles) then updateHoleUsage (holeUseOf used) pos (force zs) tm
+                                else pure False
+    when (isLinear rig && not (isLinear used) && not (isErased used && (found || force affine))) $
+      throw (LinearUsed fc (usesNamed used pos usage) nm)
+
+data UseSite : Scoped where
+  InTerm : FC -> UseSite vars
+  InClause : List (Term vars) -> UseSite vars
+
+-- A local named on a case LHS may also be used outside that case.
+isLocArg : Var vars -> List (Term vars) -> Bool
+isLocArg p [] = False
+isLocArg p (Local _ _ idx _ :: args) = idx == varIdx p || isLocArg p args
+isLocArg p (As _ _ tm pat :: args) = isLocArg p (tm :: pat :: args)
+isLocArg p (_ :: args) = isLocArg p args
+
+checkEnvUsage : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+                UseSite (done <>> vars) -> SizeOf done -> RigCount ->
+                Env Term vars -> Usage (done <>> vars) -> Uses (done <>> vars) ->
+                Term (done <>> vars) -> Core ()
+checkEnvUsage site s rig [] _ _ _ = pure ()
+checkEnvUsage site s rig {vars = nm :: xs} (b :: env) usage uses tm = do
+  let pos = mkVarChiply s
+      used = uses !! binderOf pos
+  case site of
+    InTerm fc => checkUse fc nm (multiplicity b) rig used pos usage [] tm False
+    InClause args => checkUse (getLoc (binderType b)) nm (multiplicity b) rig used pos
+                              usage [] tm (isLocArg pos args)
+  checkEnvUsage site (s :< nm) rig env usage uses tm
+
 -- Linearity checking of an already checked term. This serves two purposes:
 --  + Checking correct usage of linear bindings
 --  + updating hole types to reflect usage counts correctly
@@ -272,25 +326,10 @@ mutual
            (sc', sct, usedsc) <- lcheck rig (b' :: env') sc
 
            let (used_in, usedOutside) = closeScope usedsc
-           holeFound <- if isLinear (multiplicity b')
-                           then if !(hasOpenHoles)
-                                   then updateHoleUsage (holeUseOf used_in)
-                                                 first
-                                                 (map weaken (getErased env'))
-                                                 sc'
-                                   else pure False
-                           else pure False
-
-           -- if there's a hole, assume it will contain the missing usage
-           -- if there is none already
-           let used = if isLinear ((multiplicity b') |*| rig) &&
-                         holeFound && isErased used_in
-                         then linear
-                         else used_in
-
-           checkUsageOK used (usesNamed used first usedsc) ((multiplicity b') |*| rig)
+           checkUse fc nm (multiplicity b') rig used_in first usedsc
+                    (map weaken (getErased env')) sc' False
            defs <- get Ctxt
-           discharge defs env fc nm b' bt sc' sct (usedb ++ usedOutside)
+           discharge defs env fc nm b' bt sc' sct (interleave usedb usedOutside)
     where
       rig : RigCount
       rig = case b of
@@ -303,14 +342,10 @@ mutual
                          then erased
                          else linear
 
-      checkUsageOK : RigCount -> Lazy Nat -> RigCount -> Core ()
-      checkUsageOK used named r = when (isLinear r && not (isLinear used))
-                                       (throw (LinearUsed fc named nm))
-
   lcheck rig env tm@(App fc f a)
-      = do let (Ref rc nt n, args) = getFnArgs tm | _ => lcheckApp rig env fc f a
+      = do let Ref rc nt n = getFn tm | _ => lcheckApp rig env fc f a
            Just fn <- unlisted nt n | _ => lcheckApp rig env fc f a
-           lcheck rig env (expandMeta rc fn args)
+           lcheck rig env (expandMeta rc fn (getArgs tm))
 
   lcheck rig env (As fc s as pat)
       = do log "quantity" 15 "lcheck As"
@@ -400,30 +435,14 @@ mutual
   discharge defs env fc nm (PVTy fc' c ty) gbindty scope gscopety used
        = pure (Bind fc nm (PVTy fc' c ty) scope, gbindty, used)
 
-  data ArgUsage
-       = UseAny -- RigW so we don't care
-       | Use0 -- argument position not used
-       | Use1 -- argument position used exactly once
-       | UseKeep -- keep as is
-       | UseUnknown -- hole, so can't tell
-
-  Show ArgUsage where
-    show UseAny = "any"
-    show Use0 = "0"
-    show Use1 = "1"
-    show UseKeep = "keep"
-    show UseUnknown = "unknown"
-
-  -- Check argument usage in case blocks. Returns a list of how each argument
-  -- in the case block is used, to build the appropriate type for the outer
-  -- block; each clause as checked, its lets at the quantities their values
-  -- decide (`letQuantity`); and whether any clause's right-hand side is
-  -- other than it was.
+  -- Each clause proposes the actual quantities of the case function.
+  -- Matching a constructor consumes its linear argument. Only a local
+  -- left unused by the entire clause can give that use back to the caller.
   getArgUsage : {auto c : Ref Ctxt Defs} ->
                 {auto e : Ref UST UState} ->
                 FC -> RigCount -> ClosedTerm ->
                 List (vs ** (Env Term vs, Term vs, Term vs)) ->
-                Core (List ArgUsage, List (vs ** (Env Term vs, Term vs, Term vs)), Bool)
+                Core (List RigCount, List (vs ** (Env Term vs, Term vs, Term vs)), Bool)
   getArgUsage topfc rig ty pats
       = do let (_ ** tel) = telescope ty
            checked <- traverse (getPUsage tel) pats
@@ -431,7 +450,8 @@ mutual
            let changed = any (\(_, _, ch) => ch) checked
            case map (\(u, _, _) => u) checked of
                 [] => pure ([], clauses, changed)
-                (u :: us) => pure (map snd (toList !(combine u us)), clauses, changed)
+                (u :: us) => do traverse_ (agree u) us
+                                pure (map snd (toList u), clauses, changed)
     where
       -- The type's arguments, each with its name and quantity: the one
       -- coordinate every clause's usage is laid along, so the clauses'
@@ -443,7 +463,7 @@ mutual
 
       getCaseUsage : Vect k (Name, RigCount) -> Env Term vs -> List (Term vs) ->
                      Uses vs -> Term vs ->
-                     Core (Vect k (Name, ArgUsage))
+                     Core (Vect k (Name, RigCount))
       getCaseUsage tel env (As _ _ _ p :: args) uses rhs
           = getCaseUsage tel env (p :: args) uses rhs
       getCaseUsage ((n, rig) :: tel) env (arg :: args) uses rhs
@@ -454,63 +474,13 @@ mutual
                       holeFound <- if !(hasOpenHoles)
                                       then updateHoleUsage (holeUseOf used_in) (MkVar p) [] rhs
                                       else pure False
-                      let ause = case used_in of
-                                      Rig0 => if holeFound then UseUnknown else Use0
-                                      _ => Use1
-                      pure ((n, ause) :: rest)
-                 _ => do rest <- getCaseUsage tel env args uses rhs
-                         pure $ if isErased rig
-                            then ((n, Use0) :: rest)
-                            else ((n, UseKeep) :: rest)
-      -- An argument no pattern of the clause binds keeps its quantity.
-      getCaseUsage tel env [] uses rhs = pure (map (\ (n, _) => (n, UseKeep)) tel)
+                      pure ((n, if isErased used_in && not holeFound then erased else rig) :: rest)
+                 _ => pure ((n, rig) :: !(getCaseUsage tel env args uses rhs))
+      getCaseUsage tel env [] uses rhs = pure tel
       getCaseUsage [] env (_ :: _) uses rhs = pure []
 
-      checkUsageOK : FC -> RigCount -> Lazy Nat -> Name -> Bool -> RigCount -> Core ()
-      checkUsageOK fc used named nm isloc rig
-          = when (isLinear rig && ((isloc && used == RigW) || (not isloc && not (isLinear used))))
-                 (throw (LinearUsed fc named nm))
-
-      -- Is the variable one of the lhs arguments; i.e. do we treat it as
-      -- affine rather than linear
-      isLocArg : Var vars -> List (Term vars) -> Bool
-      isLocArg p [] = False
-      isLocArg p (Local _ _ idx _ :: args)
-          = idx == varIdx p || isLocArg p args
-      isLocArg p (As _ _ tm pat :: args)
-          = isLocArg p (tm :: pat :: args)
-      isLocArg p (_ :: args) = isLocArg p args
-
-      -- As checkEnvUsage in general, but it's okay for local variables to
-      -- remain unused (since in that case, they must be used outside the
-      -- case block)
-      checkEnvUsage : {vars : _} ->
-                      SizeOf done ->
-                      RigCount ->
-                      Env Term vars -> Usage (done <>> vars) -> Uses (done <>> vars) ->
-                      List (Term (done <>> vars)) ->
-                      Term (done <>> vars) -> Core ()
-      checkEnvUsage s rig [] usage uses args tm = pure ()
-      checkEnvUsage s rig {done} {vars = nm :: xs} (b :: env) usage uses args tm
-          = do let pos = mkVarChiply s
-               let used_in = uses !! binderOf pos
-
-               holeFound <- if isLinear (multiplicity b)
-                               then if !(hasOpenHoles)
-                                       then updateHoleUsage (holeUseOf used_in) pos [] tm
-                                       else pure False
-                               else pure False
-               let used = if isLinear ((multiplicity b) |*| rig) &&
-                             holeFound && isErased used_in
-                             then linear
-                             else used_in
-               checkUsageOK (getLoc (binderType b))
-                            used (usesNamed used pos usage) nm (isLocArg pos args)
-                                    ((multiplicity b) |*| rig)
-               checkEnvUsage (s :< nm) rig env usage uses args tm
-
       getPUsage : Vect k (Name, RigCount) -> (vs ** (Env Term vs, Term vs, Term vs)) ->
-                  Core (Vect k (Name, ArgUsage), (vs ** (Env Term vs, Term vs, Term vs)), Bool)
+                  Core (Vect k (Name, RigCount), (vs ** (Env Term vs, Term vs, Term vs)), Bool)
       getPUsage tel (_ ** (penv, lhs, rhs))
           = do logEnv "quantity" 10 "Env" penv
                logTerm "quantity" 10 "LHS" lhs
@@ -519,39 +489,17 @@ mutual
                log "quantity" 10 $ "Used: " ++ show used
                let args = getArgs lhs
                let uses = usesOf used
-               checkEnvUsage [<] rig penv used uses args rhs'
+               checkEnvUsage (InClause args) [<] rig penv used uses rhs'
                ause <- getCaseUsage tel penv args uses rhs
                log "quantity" 10 $ "Arg usage: " ++ show ause
                pure (ause, (_ ** (penv, lhs, rhs')), rhs /= rhs')
 
-      combineUsage : (Name, ArgUsage) -> (Name, ArgUsage) ->
-                     Core (Name, ArgUsage)
-      combineUsage (n, Use0) (_, Use1)
-          = throw (GenericMsg topfc ("Inconsistent usage of " ++ show n ++ " in case branches"))
-      combineUsage (n, Use1) (_, Use0)
-          = throw (GenericMsg topfc ("Inconsistent usage of " ++ show n ++ " in case branches"))
-      combineUsage (n, UseAny) _ = pure (n, UseAny)
-      combineUsage _ (n, UseAny) = pure (n, UseAny)
-      combineUsage (n, UseKeep) _ = pure (n, UseKeep)
-      combineUsage _ (n, UseKeep) = pure (n, UseKeep)
-      combineUsage (n, UseUnknown) _ = pure (n, UseUnknown)
-      combineUsage _ (n, UseUnknown) = pure (n, UseUnknown)
-      combineUsage x y = pure x
-
-      combineUsages : Vect k (Name, ArgUsage) -> Vect k (Name, ArgUsage) ->
-                      Core (Vect k (Name, ArgUsage))
-      combineUsages [] [] = pure []
-      combineUsages (u :: us) (v :: vs)
-          = do u' <- combineUsage u v
-               us' <- combineUsages us vs
-               pure (u' :: us')
-
-      combine : Vect k (Name, ArgUsage) -> List (Vect k (Name, ArgUsage)) ->
-                Core (Vect k (Name, ArgUsage))
-      combine x [] = pure x
-      combine x (y :: ys)
-          = do ys' <- combine y ys
-               combineUsages x ys'
+      agree : Vect k (Name, RigCount) -> Vect k (Name, RigCount) -> Core ()
+      agree [] [] = pure ()
+      agree ((n, x) :: xs) ((_, y) :: ys) = do
+        unless (x == y) $
+          throw (GenericMsg topfc ("Inconsistent usage of " ++ show n ++ " in case branches"))
+        agree xs ys
 
   lcheckDef : {auto c : Ref Ctxt Defs} ->
               {auto u : Ref UST UState} ->
@@ -561,18 +509,20 @@ mutual
       = do defs <- get Ctxt
            Just def <- lookupCtxtExact n (gamma defs)
                 | Nothing => throw (UndefinedName fc n)
-           rigSafe (multiplicity def) rig
-           if linearChecked def
+           when (def.multiplicity < rig) $
+             do throw (LinearMisuse fc !(getFullName n) def.multiplicity rig)
+           -- No use counts at quantity 0, so the clauses would say nothing there.
+           if linearChecked def || isErased rig
               then pure def.type
               else case definition def of
                         -- Not checked yet, so defined here: live, and indexed.
                         -- A definition read from a TTC was checked where it
                         -- was defined.
-                        PMDef info _ body@(LiveBody _ _ cs) =>
+                        PMDef info _ (LiveBody _ cs) =>
                             do let Just idx = getNameID n (gamma defs)
                                      | Nothing => throw (UndefinedName fc n)
                                let ty = def.type
-                               (u, checked, changed) <- getArgUsage (getLoc ty) rig ty !(clausesOf body)
+                               (u, checked, changed) <- getArgUsage (getLoc ty) rig ty (map clauseSides cs)
                                when changed $ keepChecked idx info ty (zipWith rechecked cs checked)
                                log "quantity" 5 $ "Overall arg usage " ++ show u
                                let ty' = updateUsage u ty
@@ -598,24 +548,14 @@ mutual
           = do defs <- get Ctxt
                Just def <- lookupCtxtExact (Resolved idx) (gamma defs)
                     | Nothing => throw (UndefinedName fc n)
-               (args ** (tree, ps, _)) <- definitionTree def.location (multiplicity def) def.fullname ty cs
-               ignore $ addDef (Resolved idx) ({ definition := PMDef info args (LiveBody tree ps cs) } def)
+               (args ** (tree, _)) <- definitionTree def.location (multiplicity def) def.fullname ty cs
+               ignore $ addDef (Resolved idx) ({ definition := PMDef info args (LiveBody tree cs) } def)
 
-      updateUsage : List ArgUsage -> Term ns -> Term ns
+      updateUsage : List RigCount -> Term ns -> Term ns
       updateUsage (u :: us) (Bind bfc n (Pi fc c e ty) sc)
-          = let sc' = updateUsage us sc
-                c' = case u of
-                          Use0 => erased
-                          Use1 => linear -- ignore usage elsewhere, we checked here
-                          UseUnknown => c -- don't know, assumed unchanged and update hole types
-                          UseKeep => c -- matched here, so count usage elsewhere
-                          UseAny => c in -- no constraint, so leave alone
-                Bind bfc n (Pi fc c' e ty) sc'
+          = Bind bfc n (Pi fc u e ty) (updateUsage us sc)
       updateUsage _ ty = ty
 
-      rigSafe : RigCount -> RigCount -> Core ()
-      rigSafe a b = when (a < b) $
-                      do throw (LinearMisuse fc !(getFullName n) a b)
 
   ||| A solved metavariable applied to its arguments, as the term its
   ||| solution makes of them: each argument the solution abstracts
@@ -652,7 +592,7 @@ mutual
                    do let checkRig = rigf |*| rig
                       (a', gaty, aused) <- lcheck checkRig env a
                       sc' <- applyScope defs scdone (toClosure defaultOpts env a')
-                      pure (App fc f' a', glueBack defs env sc', fused ++ aused)
+                      pure (App fc f' a', glueBack defs env sc', interleave aused fused)
                 NApp _ (NRef _ n) _ =>
                       do Just _ <- lookupCtxtExact n (gamma defs)
                               | _ => throw (UndefinedName fc n)
@@ -685,7 +625,7 @@ mutual
            sc' <- applyScope defs sc (toClosure defaultOpts env arg')
            (tm, gty, u) <- lcheckMeta rig env fc n idx args
                                       (arg' :: chk) sc'
-           pure (tm, gty, aused ++ u)
+           pure (tm, gty, interleave aused u)
   lcheckMeta rig env fc n idx (arg :: args) chk nty
       = do defs <- get Ctxt
            ty <- quoteCleared defs env nty
@@ -696,34 +636,6 @@ mutual
       = do defs <- get Ctxt
            pure (Meta fc n idx (reverse chk), glueBack defs env nty, [])
 
-
-checkEnvUsage : {vars : _} ->
-                {auto c : Ref Ctxt Defs} ->
-                {auto u : Ref UST UState} ->
-                FC -> SizeOf done -> RigCount ->
-                Env Term vars -> Usage (done <>> vars) -> Uses (done <>> vars) ->
-                Term (done <>> vars) ->
-                Core ()
-checkEnvUsage fc s rig [] usage uses tm = pure ()
-checkEnvUsage fc s rig {vars = nm :: xs} (b :: env) usage uses tm
-    = do let pos = mkVarChiply s
-         let used_in = uses !! binderOf pos
-
-         holeFound <- if isLinear (multiplicity b)
-                         then if !(hasOpenHoles)
-                                 then updateHoleUsage (holeUseOf used_in) pos [] tm
-                                 else pure False
-                         else pure False
-         let used = if isLinear ((multiplicity b) |*| rig) &&
-                       holeFound && isErased used_in
-                       then linear
-                       else used_in
-         checkUsageOK used (usesNamed used pos usage) ((multiplicity b) |*| rig)
-         checkEnvUsage fc (s :< nm) rig env usage uses tm
-  where
-    checkUsageOK : RigCount -> Lazy Nat -> RigCount -> Core ()
-    checkUsageOK used named r = when (isLinear r && not (isLinear used))
-                                     (throw (LinearUsed fc named nm))
 
 -- Linearity check an elaborated term.
 export
@@ -738,5 +650,5 @@ linearCheck fc rig env tm
          logEnv "quantity" 5 "In env" env
          (tm', _, used) <- lcheck rig env tm
          log "quantity" 5 $ "Used: " ++ show used
-         checkEnvUsage fc [<] rig env used (usesOf used) tm'
+         checkEnvUsage (InTerm fc) [<] rig env used (usesOf used) tm'
          pure tm'

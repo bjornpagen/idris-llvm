@@ -46,8 +46,13 @@ processFailing eopts nest env fc mmsg decls
          -- * Nothing     if the block correctly failed
          -- * Just err    if it either did not fail or failed with an invalid error message
          tried <- speculate [dl, s] $ catch
-               (do -- Run the elaborator
-                   before <- getTotalityErrors
+               (do -- What the file left unsolved before the block is not its failure
+                   update UST { delayedHoles := [] }
+                   -- Run the elaborator
+                   -- Judged in a trial of its own, so that no function of
+                   -- this file has a verdict when the block is judged.
+                   Gave before _ <- speculate [] getTotalityErrors
+                     | Threw err => throw err
                    traverse_ (processDecl eopts nest env) decls
                    after <- getTotalityErrors
                    let errs = after \\ before
@@ -55,7 +60,6 @@ processFailing eopts nest env fc mmsg decls
                      | [] => do -- We better have unsolved holes
                                 -- checkUserHoles True -- do we need this one too?
 
-                                 -- should we only look at the ones introduced in the block?
                                 Nothing <- checkDelayedHoles
                                   | Just err => throw err
 

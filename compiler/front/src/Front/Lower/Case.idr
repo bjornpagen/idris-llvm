@@ -189,13 +189,13 @@ mutual
   lowerStaticCase : {0 t : Scoped} -> LowerCallbacks -> FC -> Leaves t -> LocalEnv vars ->
                     NF [] -> List (CaseAlt' t vars) -> LowerTarget -> FnBuilder ->
                     LowerM RegionEnd
-  lowerStaticCase cb fc leaf lenv val alts tgt b0 = go val alts
-    where
-      go : NF [] -> List (CaseAlt' t vars) -> Core (Either FrontErr RegionEnd)
-      go _ [] = ok (CrashAt CrashNoClauseMatched (fcToLoc fc), b0)
-      go v (alt :: rest) =
-        case !(matchStaticAlt fc v alt) of
-          Nothing   => go v rest
+  lowerStaticCase _ fc _ _ _ [] _ b0 = ok (CrashAt CrashNoClauseMatched (fcToLoc fc), b0)
+  lowerStaticCase cb fc leaf lenv val (alt :: rest) tgt b0 = do
+        False <- undecided val alt
+          | True => failE (refuse RefUnsupported fc "type case on a type its patterns do not decide"
+                             "match no erased, linear or implicit function type against an arrow, or pass an explicit tag")
+        case !(matchStaticAlt fc val alt) of
+          Nothing   => lowerStaticCase cb fc leaf lenv val rest tgt b0
           Just vals => case alt of
             DefaultCase sc    => lowerTree cb fc leaf lenv sc tgt b0
             ConstCase _ sc    => lowerTree cb fc leaf lenv sc tgt b0
@@ -284,14 +284,15 @@ mutual
   lowerFinCase cb fc leaf lenv mScrutIdx scrutUid scrutTy mShell scrutTyTerm alts mDef tgt b0 = do
     let loc = fcToLoc fc
     Right (uVal, w, b1) <- pure (emitFinUnwrap loc scrutUid scrutTy b0) | Left err => failE err
-    let predTy = finTyForBound (fromMaybe 2 (finBoundOfTy scrutTy) - 1)
+    let predBnd = fromMaybe 2 (finBoundOfTy scrutTy) - 1
+        predTy = finTyForBound predBnd
         (zU, b2) = emitConst (CBits w Unsigned 0) b1
     Right (isZ, b3) <- pure (emitPrimAlu loc AluEq TBool [uVal, zU] b2) | Left err => failE err
     let mkFinPred : FnBuilder -> Either FrontErr (UOpId, FnBuilder)
         mkFinPred b = case predTy of
           TUnit => Right (emitConst CUnit b)
           _ => let (oneU, ba) = emitConst (CBits w Unsigned 1) b in
-               emitPrimAlu loc AluSub (TInt w Unsigned) [uVal, oneU] ba >>= \(subU, bb) => emitFinWrap loc subU w predTy bb
+               emitPrimAlu loc AluSub (TInt w Unsigned) [uVal, oneU] ba >>= \(subU, bb) => emitFinWrap loc subU predBnd predTy bb
     lowerZeroSuccCase cb fc leaf lenv mScrutIdx scrutUid predTy mShell scrutTyTerm alts mDef tgt isZ True
       (== Just DCFZ) (== Just DCFS) mkFinPred b3
 
@@ -609,13 +610,21 @@ mutual
         scrutTyAct = do st0 <- leafTerm leaf scrutTyLeaf; pure (replace {p = Term} (appendNilRightNeutral vars) st0)
     in case lookupLocal idx lenv p of
       VStatic sTm => do
-        -- Case trees match a type constructor by its resolved name.
-        val <- toResolvedNames sTm >>= nfOpts withAll !(get Ctxt) Env.empty
+        val <- evaluateIn withAll id Env.empty sTm
+        -- An unevaluated head proves no mismatch with a constructor. A type
+        -- that waits on what a run does not know has the sole arm the rest of
+        -- the match leaves it; one that holds no such part (`holdsUnknown`)
+        -- has no arm yet.
+        let unevaluated : String -> Core (Either FrontErr RegionEnd)
+            unevaluated origin = do
+              let erased = lowerErasedCase cb fc leaf lenv (Just idx) origin scrutTyAct alts tgt b0
+              False <- pure (holdsUnknown sTm) | True => erased
+              TType {} <- normaliseHead (substStaticEnv lenv !scrutTyAct) | _ => erased
+              lowerStaticCase cb fc leaf lenv val alts tgt b0
         case val of
           NErased _ _ => lowerErasedCase cb fc leaf lenv (Just idx) "VStatic/NErased" scrutTyAct alts tgt b0
-          -- An unevaluated head proves no mismatch with a constructor.
-          NApp {} => lowerErasedCase cb fc leaf lenv (Just idx) "VStatic/NApp" scrutTyAct alts tgt b0
-          NForce {} => lowerErasedCase cb fc leaf lenv (Just idx) "VStatic/NForce" scrutTyAct alts tgt b0
+          NApp {} => unevaluated "VStatic/NApp"
+          NForce {} => unevaluated "VStatic/NForce"
           _ => lowerStaticCase cb fc leaf lenv val alts tgt b0
       VStaticCap capTm capVals => do
         consumer <- activeFn <$> get LSt
@@ -634,7 +643,7 @@ mutual
                     -- Check its domain, never normalise a payload to guess.
                     LNil <- pure bEnv | _ => runtime
                     TType {} <- normaliseHead domain | _ => runtime
-                    ty <- toResolvedNames bTm >>= nfOpts withAll !(get Ctxt) Env.empty
+                    ty <- evaluateIn withAll id Env.empty bTm
                     lowerStaticCase cb fc leaf lenv ty alts tgt bx
                   bindCapLet : {0 x : Name} -> RigCount -> Term bvars -> Term bvars -> Term (x :: bvars) -> Core (Either FrontErr RegionEnd)
                   bindCapLet rig val ty sc =
@@ -642,7 +651,6 @@ mutual
                     else fallback
               in case bTm of
                 As _ _ _ p                      => matchCapTerm seen bEnv p bx
-                Erased _ (Dotted t)             => matchCapTerm seen bEnv t bx
                 TForce _ _ (TDelay _ _ _ inner) => matchCapTerm seen bEnv inner bx
                 Bind _ _ (Let _ rig val ty) sc  => bindCapLet rig val ty sc
                 Bind _ _ (PLet _ rig val ty) sc => bindCapLet rig val ty sc
@@ -696,18 +704,18 @@ mutual
                       let (callArgs, extraArgs) = splitAt ar hArgs
                           callFc = if rfc == EmptyFC then fc else rfc
                       True <- canApplyBefore gdef callArgs extraArgs | False => fallback
-                      bindL (partitionCallArgs callFc ar gdef.type callArgs bEnv) $ \(sArgs, rtTerms, retT) =>
-                        bindL (classifyFnParams callFc ar gdef.type sArgs) $ \(pClasses, _) =>
+                      bindL (partitionCallArgs callFc ar gdef callArgs bEnv) $ \(params, rtTerms) =>
+                        bindL (paramClasses callFc params.steps) $ \pClasses =>
                           let prepExtra : Core (Either FrontErr (Maybe (List ParamClass, List RtArg)))
                               prepExtra = if isNil extraArgs then ok (Just ([], []))
-                                          else bindL (partitionCallArgs callFc (length extraArgs) retT extraArgs bEnv) $ \(exS, exRt, _) =>
-                                               bindL (classifyFnParams callFc (length extraArgs) retT exS) $ \(exC, _) =>
+                                          else bindL (classifyArgs Nothing callFc (length extraArgs) !(unopened params.result) extraArgs bEnv) $ \(_, extra, exRt) =>
+                                               bindL (paramClasses callFc extra.steps) $ \exC =>
                                                  ok (if length exC == length extraArgs then Just (exC, exRt) else Nothing)
                           in bindL prepExtra $ \case
                                Nothing => fallback
                                Just (exClasses, exRtTerms) =>
-                                 bindL (lowerRtArgList cb callFc rtTerms bx) $ \(rtUids, bx1) =>
-                                 bindL (lowerRtArgList cb callFc exRtTerms bx1) $ \(exUids, bx2) =>
+                                 bindL (lowerRtArgList cb callFc rtTerms (map fst (runtimeParams pClasses)) bx) $ \(rtUids, bx1) =>
+                                 bindL (lowerRtArgList cb callFc exRtTerms (map fst (runtimeParams exClasses)) bx1) $ \(exUids, bx2) =>
                                  bindL (bindPmArgs callFc pmArgs pClasses rtUids) $ \pmEnv =>
                                  bindL (paramLocals callFc exClasses exUids) $ \extraVals => do
                                    st0 <- get LSt

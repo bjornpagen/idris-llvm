@@ -15,16 +15,12 @@ import Data.DPair
 %prefix_record_projections off
 
 ||| What a pattern-matching definition's body is to a reader, decoded once,
-||| where the frontend's reading read the definition: its case tree, each
-||| clause's patterns as the case builder read them, and the right-hand side
-||| of its clause, in that clause's scope, when it has exactly one.
+||| where the frontend's reading read the definition: its case tree.
 public export
 record Matched where
   constructor MkMatched
   args : Scope
   tree : CaseTree args
-  pats : List (List Pat)
-  onlyClause : Maybe (vs : Scope ** Term vs)
 
 ||| Does a definition match on its arguments (a `PMDef`)?
 public export
@@ -38,7 +34,7 @@ matching _ = False
 ||| nothing, which no pattern-matching definition has.
 public export
 data BodyRead : Def -> Maybe Matched -> Type where
-  TreeRead : (0 _ : TreeOf body tree) -> BodyRead (PMDef info args body) (Just (MkMatched args tree pats only))
+  TreeRead : (0 _ : TreeOf body tree) -> BodyRead (PMDef info args body) (Just (MkMatched args tree))
   NoTree : (0 _ : matching defn = False) -> BodyRead defn Nothing
 
 ||| A body decoded as a tree is a pattern-matching definition's, and the

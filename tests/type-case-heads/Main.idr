@@ -29,3 +29,5 @@ main = do
   printLn (f (List Nat))
   printLn (f (List (List Int)))
   printLn (f (Maybe Nat))
+  printLn (f (Nat -> Bool))
+  printLn (f (Nat -> Nat -> Nat))

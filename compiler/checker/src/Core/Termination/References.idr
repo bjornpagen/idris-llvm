@@ -55,6 +55,21 @@ setReachedTerminating loc n tot
                      | Nothing => throw (UndefinedName loc n)
                    update Ctxt { gamma->reachedVerdicts $= insert n tot }
 
+||| Whether a function ends and covers, as far as is known: the verdicts
+||| recorded with its body or, while it has none, its declaration's promise,
+||| which the file that gives the body is held to.
+export
+asPromised : GlobalDef -> Totality
+asPromised def = case (definition def, findSetTotal (flags def)) of
+  (None, Just Total) => MkTotality IsTerminating IsCovering
+  (None, Just CoveringOnly) => MkTotality (NotTerminating (BadCall [fullname def])) IsCovering
+  (None, _) => MkTotality (NotTerminating (BadCall [fullname def])) (NonCoveringCall [fullname def])
+  _ => totality def
+
+export
+terminates : GlobalDef -> Terminating
+terminates = isTerminating . asPromised
+
 -- Check that the names a function refers to are terminating
 export
 totRefs : {auto c : Ref Ctxt Defs} ->
@@ -65,7 +80,7 @@ totRefs (n :: ns)
          -- A name that is no definition, a variable, has no totality.
          Just d <- lookupReached n
               | Nothing => pure rest
-         case isTerminating (totality d) of
+         case terminates d of
               IsTerminating => pure rest
               Unchecked => do
                 logC "totality" 20 $ do pure $ "Totality unchecked for " ++ show !(toFullNames n)
@@ -74,8 +89,3 @@ totRefs (n :: ns)
                           NotTerminating (BadCall ns)
                              => toFullNames $ NotTerminating (BadCall (n :: ns))
                           _ => toFullNames $ NotTerminating (BadCall [n])
-
-export
-totRefsIn : {auto c : Ref Ctxt Defs} ->
-            Term vars -> Core Terminating
-totRefsIn ty = totRefs (keys (getRefs (Resolved (-1)) ty))

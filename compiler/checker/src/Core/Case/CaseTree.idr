@@ -72,6 +72,14 @@ public export
 CaseAlt : Scoped
 CaseAlt = CaseAlt' Term
 
+||| Whether an arrow pattern matches a function type: it says nothing of the
+||| argument's quantity or of who writes it, so it stands for the arrow of an
+||| explicit, unrestricted argument, and leaves any other undecided.
+public export
+plainArrow : RigCount -> PiInfo ty -> Bool
+plainArrow r Explicit = r == top
+plainArrow _ _ = False
+
 -- A case tree with `g` applied to each term it holds, given the size of
 -- the scope the term is in, each alternative's subtree in the scope its
 -- pattern extends; the alternatives in a list of their own, so that every
@@ -106,30 +114,23 @@ isDefault : CaseAlt' t vars -> Bool
 isDefault (DefaultCase _) = True
 isDefault _ = False
 
--- A clause's argument as the case builder read it. A term it holds (one a
--- pattern cannot match) is held as the definition holds its terms: `Pat`
--- holds a live term, a stored definition's a root of its arena.
+-- A clause's argument as the case builder read it.
 public export
-data Pat' : Type -> Type where
-     PAs : FC -> Name -> Pat' tm -> Pat' tm
+data Pat : Type where
+     PAs : FC -> Name -> Pat -> Pat
      PCon : FC -> Name -> (tag : Int) -> (arity : Nat) ->
-            List (Pat' tm) -> Pat' tm
-     PTyCon : FC -> Name -> (arity : Nat) -> List (Pat' tm) -> Pat' tm
-     PConst : FC -> (c : Constant) -> Pat' tm
-     PArrow : FC -> (x : Name) -> Pat' tm -> Pat' tm -> Pat' tm
-     PDelay : FC -> Delaying -> Pat' tm -> Pat' tm -> Pat' tm
-     PLoc : FC -> Name -> Pat' tm
-     PUnmatchable : FC -> tm -> Pat' tm
+            List Pat -> Pat
+     PTyCon : FC -> Name -> (arity : Nat) -> List Pat -> Pat
+     PConst : FC -> (c : Constant) -> Pat
+     PArrow : FC -> (x : Name) -> Pat -> Pat -> Pat
+     PDelay : FC -> Delaying -> Pat -> Pat -> Pat
+     PLoc : FC -> Name -> Pat
+     PUnmatchable : FC -> ClosedTerm -> Pat
      ||| A closed natural of at least one, held by its count: its maker's
      ||| successor `count` times over its zero, so a pattern holds the
      ||| count's digits, never its value; read a successor at a time only
      ||| where a clause's constructor asks (`predecessorPat`).
-     PCount : FC -> NaturalMaker -> (count : Integer) -> Pat' tm
-
-||| A clause's argument holding live terms.
-public export
-Pat : Type
-Pat = Pat' ClosedTerm
+     PCount : FC -> NaturalMaker -> (count : Integer) -> Pat
 
 ||| A closed natural held as its count i >= 1, read back as a term: the
 ||| function that made it applied to the count, which evaluates back to it.
@@ -143,33 +144,8 @@ natTerm fc n i = App fc (Ref fc Func n) (PrimVal fc (BI i))
 ||| maker's zero for a count of one. A count pattern is read a constructor
 ||| at a time through this alone.
 public export
-predecessorPat : FC -> NaturalMaker -> (count : Integer) -> Pat' tm
+predecessorPat : FC -> NaturalMaker -> (count : Integer) -> Pat
 predecessorPat fc m i = if i - 1 >= 1 then PCount fc m (i - 1) else PCon fc m.zero zeroTag 0 []
-
--- A pattern with `g` applied to each term it holds; the patterns a pattern
--- holds are in a list of their own, so that every recursive call is on a
--- part of its argument. This is how a pattern's terms change lifetime.
-mutual
-  traversePat : Applicative f => (a -> f b) -> Pat' a -> f (Pat' b)
-  traversePat g (PAs fc n p) = PAs fc n <$> traversePat g p
-  traversePat g (PCon fc n tag ar ps) = PCon fc n tag ar <$> traversePats g ps
-  traversePat g (PTyCon fc n ar ps) = PTyCon fc n ar <$> traversePats g ps
-  traversePat g (PConst fc c) = pure (PConst fc c)
-  traversePat g (PArrow fc x s t) = PArrow fc x <$> traversePat g s <*> traversePat g t
-  traversePat g (PDelay fc r t p) = PDelay fc r <$> traversePat g t <*> traversePat g p
-  traversePat g (PLoc fc n) = pure (PLoc fc n)
-  traversePat g (PUnmatchable fc x) = PUnmatchable fc <$> g x
-  traversePat g (PCount fc m i) = pure (PCount fc m i)
-
-  export
-  traversePats : Applicative f => (a -> f b) -> List (Pat' a) -> f (List (Pat' b))
-  traversePats g [] = pure []
-  traversePats g (p :: ps) = (::) <$> traversePat g p <*> traversePats g ps
-
-export
-isPConst : Pat -> Maybe Constant
-isPConst (PConst _ c) = Just c
-isPConst _ = Nothing
 
 public export
 0 isConPat : Pat -> Bool
@@ -370,6 +346,11 @@ mutual
   mkTerm vars (PAs fc x y) = mkTerm vars y
   mkTerm vars (PCon fc x tag arity xs)
       = apply fc (Ref fc (DataCon tag arity) x) (mkTerms vars xs)
+  -- A type with a syntax of its own is a constructor only here.
+  mkTerm vars (PTyCon fc x Z [])
+      = case knownRoot x of
+             Just KType => TType fc (MN (known Ktop) 0)
+             _ => maybe (Ref fc (TyCon Z) x) (PrimVal fc . PrT) (isConstantType x)
   mkTerm vars (PTyCon fc x arity xs)
       = apply fc (Ref fc (TyCon arity) x) (mkTerms vars xs)
   mkTerm vars (PConst fc c) = PrimVal fc c

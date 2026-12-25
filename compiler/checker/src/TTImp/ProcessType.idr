@@ -64,44 +64,6 @@ initDef fc n env ty (ForeignFn cs :: opts)
          pure (ForeignDef a cs')
 initDef fc n env ty (_ :: opts) = initDef fc n env ty opts
 
--- Find the inferrable argument positions in a type. This is useful for
--- generalising partially evaluated definitions and (potentially) in interactive
--- editing
-findInferrable : {auto c : Ref Ctxt Defs} ->
-                 Defs -> ClosedNF -> Core NatSet
-findInferrable defs ty = fi 0 0 [] NatSet.empty ty
-  where
-    mutual
-      -- Add to the inferrable arguments from the given type. An argument is
-      -- inferrable if it's guarded by a constructor, or on its own
-      findInf : NatSet -> List (Name, Nat) ->
-                ClosedNF -> Core NatSet
-      findInf acc pos (NApp _ (NRef BoundName n) [])
-          = case lookup n pos of
-                 Nothing => pure acc
-                 Just p => if p `elem` acc then pure acc else pure (NatSet.insert p acc)
-      findInf acc pos (NDCon _ _ _ _ args)
-          = do args' <- traverse (evalClosure defs) (openFields (map snd args))
-               findInfs acc pos args'
-      findInf acc pos (NTCon _ _ _ args)
-          = do args' <- traverse (evalClosure defs . snd) args
-               findInfs acc pos args'
-      findInf acc pos (NDelayed _ _ t) = findInf acc pos t
-      findInf acc _ _ = pure acc
-
-      findInfs : NatSet -> List (Name, Nat) -> List ClosedNF -> Core NatSet
-      findInfs acc pos [] = pure acc
-      findInfs acc pos (n :: ns) = findInf !(findInfs acc pos ns) pos n
-
-    fi : Nat -> Int -> List (Name, Nat) -> NatSet -> ClosedNF -> Core NatSet
-    fi pos i args acc (NBind fc x (Pi _ _ _ aty) sc)
-        = do let argn = MN (known Kinf) i
-             sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Ref fc Bound argn))
-             acc' <- findInf acc args !(evalClosure defs aty)
-             rest <- fi (1 + pos) (1 + i) ((argn, pos) :: args) acc' sc'
-             pure rest
-    fi pos i args acc ret = findInf acc args ret
-
 checkForShadowing : (env : SortedMap Ident FC) -> RawImp -> SortedMap Ident (FC, FC)
 checkForShadowing env (IPi fc _ _ nm argTy retTy)
     = do let argShadowing = checkForShadowing empty argTy
@@ -122,45 +84,45 @@ outerOf (NS _ n) = outerOf n
 outerOf (Nested (outer, _) _) = Just outer
 outerOf _ = Nothing
 
+||| The entry of a name to be defined, refused where it is defined already.
 export
-processType : {vars : _} ->
+undefinedEntry : {auto c : Ref Ctxt Defs} -> FC -> Name -> Core Int
+undefinedEntry fc n
+    = do idx <- resolveName n
+         defs <- get Ctxt
+         Nothing <- lookupCtxtExact (Resolved idx) (gamma defs)
+              | Just gdef => throw (AlreadyDefined fc n)
+         pure idx
+
+||| Record a warning for each argument of a type as written whose name hides
+||| an earlier one's.
+export
+warnShadowing : {auto c : Ref Ctxt Defs} -> FC -> RawImp -> Core ()
+warnShadowing fc ty
+    = when (showShadowingWarning !getSession) $
+         whenJust (fromList $ map (\ (n, at) => (n.text, at)) $ sortBy (\x, y => contentOrder (fst x) (fst y))
+                     $ SortedMap.toList $ checkForShadowing empty ty)
+             $ recordWarning . ShadowingLocalBindings fc
+
+||| Declares a name at a type already checked, over the arguments in `env`.
+||| `locals` is the scope the declaration stands in.
+export
+declareType : {vars : _} ->
               {auto c : Ref Ctxt Defs} ->
               {auto u : Ref UST UState} ->
               {auto dl : Ref DLY DelayedElabs} ->
               {auto s : Ref Syn SyntaxInfo} ->
               {auto o : Ref ROpts REPLOpts} ->
-              List ElabOpt -> NestedNames vars -> Env Term vars ->
-              FC -> RigCount -> Visibility ->
-              List FnOpt -> ImpTy -> Core ()
-processType {vars} eopts nest env fc rig vis opts ty_raw
-    = do let typeName = ty_raw.tyName
-         n <- inCurrentNS typeName.val
-         let tfc = ty_raw.fc
-
-         log "declare.type" 1 $ "Processing " ++ show n
-         log "declare.type" 5 $ unwords ["Checking type decl:", show rig, show n, ":", show ty_raw]
-         idx <- resolveName n
-
-         -- Check 'n' is undefined
-         defs <- get Ctxt
-         Nothing <- lookupCtxtExact (Resolved idx) (gamma defs)
-              | Just gdef => throw (AlreadyDefined fc n)
-
-         u <- uniVar fc
-         ty <-
-             wrapErrorC eopts (InType fc n) $
-                   checkTerm idx InType (HolesOkay :: eopts) nest env
-                             (IBindHere fc (PI erased) ty_raw.val)
-                             (gType fc u)
-         logTermNF "declare.type" 3 ("Type of " ++ show n) Env.empty (abstractFullEnvType tfc env ty)
+              (locals : Scope) -> List ElabOpt -> FC -> (tfc : FC) ->
+              RigCount -> Visibility -> List FnOpt ->
+              Name -> (entry : Int) -> Env Term vars -> Term vars -> Core ()
+declareType locals eopts fc tfc rig vis opts n idx env ty
+    = do logTermNF "declare.type" 3 ("Type of " ++ show n) Env.empty (abstractFullEnvType tfc env ty)
 
          def <- initDef fc n env ty opts
          let fullty = abstractFullEnvType tfc env ty
 
-         (erased, dterased) <- findErased fullty
-         defs <- get Ctxt
-         let cleared = clearDefs defs
-         infargs <- findInferrable cleared !(nf defs Env.empty fullty)
+         erased <- findErased fullty
 
          -- A function a local block (`where`, a local definition) declares
          -- is a block of the definition elaborated around it, whose entry
@@ -170,10 +132,8 @@ processType {vars} eopts nest env fc rig vis opts ty_raw
                            Nothing => pure OwnDefinition
          ignore $ addDef (Resolved idx)
                 ({ eraseArgs := erased,
-                   safeErase := dterased,
-                   inferrable := infargs,
                    belongsTo := belonging }
-                 (newDef fc n rig vars fullty (specified vis) def))
+                 (newDef fc n rig locals fullty (specified vis) def))
          -- Flag it as checked, because we're going to check the clauses
          -- from the top level.
          -- But, if it's a case block, it'll be checked as part of the top
@@ -201,7 +161,28 @@ processType {vars} eopts nest env fc rig vis opts ty_raw
          addToSave n
          log "declare.type" 10 $ "Saving from " ++ show n ++ ": " ++ show (keys (getMetas ty))
 
-         when (showShadowingWarning !getSession) $
-            whenJust (fromList $ map (\ (n, at) => (n.text, at)) $ sortBy (\x, y => contentOrder (fst x) (fst y))
-                        $ SortedMap.toList $ checkForShadowing empty ty_raw.val)
-                $ recordWarning . ShadowingLocalBindings fc
+export
+processType : {vars : _} ->
+              {auto c : Ref Ctxt Defs} ->
+              {auto u : Ref UST UState} ->
+              {auto dl : Ref DLY DelayedElabs} ->
+              {auto s : Ref Syn SyntaxInfo} ->
+              {auto o : Ref ROpts REPLOpts} ->
+              List ElabOpt -> NestedNames vars -> Env Term vars ->
+              FC -> RigCount -> Visibility ->
+              List FnOpt -> ImpTy -> Core ()
+processType {vars} eopts nest env fc rig vis opts ty_raw
+    = do n <- inCurrentNS ty_raw.tyName.val
+
+         log "declare.type" 1 $ "Processing " ++ show n
+         log "declare.type" 5 $ unwords ["Checking type decl:", show rig, show n, ":", show ty_raw]
+         idx <- undefinedEntry fc n
+
+         u <- uniVar fc
+         ty <-
+             wrapErrorC eopts (InType fc n) $
+                   checkTerm idx InType (HolesOkay :: eopts) nest env
+                             (IBindHere fc (PI erased) ty_raw.val)
+                             (gType fc u)
+         declareType vars eopts fc ty_raw.fc rig vis opts n idx env ty
+         warnShadowing fc ty_raw.val

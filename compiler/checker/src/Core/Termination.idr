@@ -3,66 +3,15 @@
 module Core.Termination
 
 import Core.Context.Log
-import Core.Env
-import Core.Normalise
-import Core.Value
 
 import Core.Termination.CallGraph
 import Core.Termination.Positivity
+import Core.Termination.References
 import Core.Termination.SizeChange
 
 import Libraries.Data.NameMap
 
 %default covering
-
--- Check if all branches end up as constructor arguments, with no other
--- function application, and set 'AllGuarded' if so.
--- This is to check whether a function can be considered a constructor form
--- for the sake of termination checking (and might have other uses...)
-export
-checkIfGuarded : {auto c : Ref Ctxt Defs} ->
-                 FC -> Name -> Core ()
-checkIfGuarded fc n
-    = do logC "totality.termination.guarded" 6 $ do pure $ "Check if Guarded: " ++ show !(toFullNames n)
-         defs <- get Ctxt
-         Just (PMDef _ _ body) <- lookupDefExact n (gamma defs)
-              | _ => pure ()
-         t <- allGuarded !(clausesOf body)
-         when t $ setFlag fc n AllGuarded
-  where
-    guardedNF : Defs -> Env Term vars -> NF vars -> Core Bool
-    guardedNF defs env (NDCon _ _ _ _ args) = pure True
-    guardedNF defs env (NApp _ (NRef _ n) args)
-        = do Just gdef <- lookupCtxtExact n (gamma defs)
-                  | Nothing => pure False
-             pure (AllGuarded `elem` flags gdef)
-    guardedNF defs env _ = pure False
-
-    checkNotFn : Defs -> Name -> Core Bool
-    checkNotFn defs n
-        = do Just gdef <- lookupCtxtExact n (gamma defs)
-                  | Nothing => pure False
-             case definition gdef of
-                  DCon {} => pure True
-                  _ => pure (multiplicity gdef == erased
-                              || (AllGuarded `elem` flags gdef))
-
-    guarded : {vars : _} -> Env Term vars -> Term vars -> Core Bool
-    guarded env tm
-        = do defs <- get Ctxt
-             tmnf <- nfCleared defs env tm
-             if !(guardedNF defs env tmnf)
-                then do Just gdef <- lookupCtxtExact n (gamma defs)
-                             | Nothing => pure False
-                        allM (checkNotFn defs) (keys (refersTo gdef))
-                else pure False
-
-    allGuarded : List (vs ** (Env Term vs, Term vs, Term vs)) -> Core Bool
-    allGuarded [] = pure True
-    allGuarded ((_ ** (env, lhs, rhs)) :: ps)
-        = if !(guarded env rhs)
-             then allGuarded ps
-             else pure False
 
 -- Check whether a function is terminating, and record in the context
 export
@@ -77,6 +26,48 @@ checkTerminating loc n
                     setTerminating loc n tot'
                     pure tot'
               t => pure t
+
+||| Makes ready to judge a function whose body this file gives and whose
+||| declaration an earlier file made: the only one with a verdict before its
+||| file is judged. Where the promise was that it ends, its users were judged
+||| to end by it, and its body may call them: all the body reaches is judged
+||| again with it, so a call back to it is met. A function it reaches with no
+||| body yet could be given one that calls back where neither file sees the
+||| other, so reaching one breaks the promise.
+export
+reopen : {auto c : Ref Ctxt Defs} -> Name -> Core ()
+reopen n
+    = do Just def <- lookupCtxtExact n (gamma !(get Ctxt))
+              | Nothing => pure ()
+         case (definition def, isTerminating (totality def)) of
+              (PMDef {}, IsTerminating) => case !(reached empty [n]) of
+                   Left bare => setTerminating EmptyFC n (NotTerminating (BadCall [bare]))
+                   Right met => traverse_ (\m => setReachedTerminating EmptyFC m Unchecked) (keys met)
+              (PMDef {}, NotTerminating _) => setTerminating EmptyFC n Unchecked
+              _ => pure ()
+  where
+    reached : NameMap () -> List Name -> Core (Either Name (NameMap ()))
+    reached met [] = pure (Right met)
+    reached met (m :: ms)
+        = do Just def <- lookupReached m
+                  | Nothing => reached met ms
+             case (definition def, lookup (fullname def) met) of
+                  (None, _) => pure (Left (fullname def))
+                  (PMDef {}, Nothing) =>
+                      reached (insert (fullname def) () met) (map fnCall (sizeChange def) ++ ms)
+                  _ => reached met ms
+
+||| Records a type that is not strictly positive, before any function is
+||| judged by the values of it that it builds. One found positive is judged
+||| again in its turn, since what its constructors name is not judged yet.
+export
+refuteType : {auto c : Ref Ctxt Defs} -> Name -> Core ()
+refuteType n
+    = do Just (TCon {}) <- lookupDefExact n (gamma !(get Ctxt))
+              | _ => pure ()
+         (NotTerminating why, cons) <- calcPositive EmptyFC n
+              | _ => pure ()
+         traverse_ (\m => setTerminating EmptyFC m (NotTerminating why)) (n :: cons)
 
 -- Check whether a data type satisfies the strict positivity condition, and
 -- record in the context
@@ -95,29 +86,15 @@ checkPositive loc n_in
                      pure tot'
               t => pure t
 
-
 -- Check and record totality of the given name; positivity if it's a data
 -- type, termination if it's a function
 export
 checkTotal : {auto c : Ref Ctxt Defs} ->
              FC -> Name -> Core Terminating
 checkTotal loc n_in
-    = do defs <- get Ctxt
-         let Just nidx = getNameID n_in (gamma defs)
-             | Nothing => throw (UndefinedName loc n_in)
-         let n = Resolved nidx
-         tot <- getTotality loc n
-         logC "totality" 5 $ do pure $ "Checking totality: " ++ show !(toFullNames n)
-         defs <- get Ctxt
-         case isTerminating tot of
-              Unchecked => do
-                  mgdef <- lookupCtxtExact n (gamma defs)
-                  case definition <$> mgdef of
-                       Just (TCon {})
-                           => checkPositive loc n
-                       _ => do whenJust (refersToM =<< mgdef) $ \ refs =>
-                                 logC "totality" 5 $
-                                   do pure $ "  Mutually defined with:"
-                                                ++ show !(traverse toFullNames (keys refs))
-                               checkTerminating loc n
-              t => pure t
+    = do Just (idx, def) <- lookupCtxtExactI n_in (gamma !(get Ctxt))
+              | Nothing => throw (UndefinedName loc n_in)
+         logC "totality" 5 $ do pure $ "Checking totality: " ++ show !(toFullNames n_in)
+         case definition def of
+              TCon {} => checkPositive loc (Resolved idx)
+              _ => checkTerminating loc (Resolved idx)

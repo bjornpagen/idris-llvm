@@ -59,8 +59,8 @@ getTerm (GlueClosed _ tm) = pure (embed tm)
 getTerm (GlueClosedWith _ args tm) = pure (useVarsClosed args (embed tm))
 getTerm (GlueType loc u) = pure (TType loc u)
 getTerm (GlueErased loc) = pure (Erased loc Placeholder)
-getTerm (GlueNF defs env nf) = quoteCleared defs env nf
-getTerm (GlueClosure defs env clos) = quoteCleared defs env clos
+getTerm (GlueNF defs env nf) = quoteType defs env nf
+getTerm (GlueClosure defs env clos) = quoteType defs env clos
 
 export
 getNF : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} -> Glued vars -> Core (NF vars)
@@ -139,6 +139,14 @@ normaliseHoles : {auto c : Ref Ctxt Defs} ->
                  Defs -> Env Term free -> Term free -> Core (Term free)
 normaliseHoles defs env tm
     = quote defs env !(nfOpts withHoles defs env tm)
+
+||| `normaliseHoles` of a term that was in that form when it was made. Only an
+||| unknown solved since can change it, so one that holds none is as it stands.
+export
+fillHoles : {auto c : Ref Ctxt Defs} -> {0 free : Scope} ->
+            Defs -> Env Term free -> Term free -> Core (Term free)
+fillHoles defs env tm
+    = if foldMetas (\_, _, _ => True) False tm then normaliseHoles defs env tm else pure tm
 
 ||| The normal form, its stuck applications followed at most `limit` deep,
 ||| or `TooDeep`, where the caller keeps the term another way: the limit
@@ -504,17 +512,8 @@ literalFormOf (NTCon _ tn _ _)
          pure (if !(naturalType gdef) then AsCount else Built)
 literalFormOf _ = pure Built
 
-||| Where a literal is read: on a left-hand side, where it is the
-||| constructors it matches (reduced with every definition, read back as a
-||| pattern), or in a term, at its form (`literalFormOf` of the type the
-||| literal's conversion is applied to).
-public export
-data LiteralSite = OnLeftHandSide | InTerm
-
 export
 normalisePrims : {auto c : Ref Ctxt Defs} -> {0 vs : Scope} ->
-                 -- where the literal is read
-                 LiteralSite ->
                  -- view to check whether an argument is a constant
                  (arg -> Maybe Constant) ->
                  -- list of primitives
@@ -527,7 +526,7 @@ normalisePrims : {auto c : Ref Ctxt Defs} -> {0 vs : Scope} ->
                  Env Term vs ->         -- evaluation environment
                  -- output only evaluated if primitive
                  Core (Maybe (Term vs))
-normalisePrims site viewConstant prims n args tm env
+normalisePrims viewConstant prims n args tm env
    = do let True = isPrimName prims !(getFullName n) -- is a primitive
               | _ => pure Nothing
         let (mc :: _) = reverse args -- with at least one argument
@@ -535,35 +534,24 @@ normalisePrims site viewConstant prims n args tm env
         let (Just _) = viewConstant mc -- that is a constant
               | _ => pure Nothing
         -- A literal is its one form where its type writes its values as the
-        -- literal is, at every magnitude, and on a left-hand side, whose
-        -- literals are the constructors it matches; one its type's
-        -- conversion builds keeps its conversion, at every magnitude, so
-        -- its cost never grows with the literal.
-        form <- formAt site
-        let all = onLeftHandSide site
+        -- literal is, at every magnitude; one its type's conversion builds
+        -- keeps its conversion, at every magnitude, so its cost never grows
+        -- with the literal. A left-hand side's is a pattern (`checkApp`).
+        form <- formAt
         defs <- get Ctxt
-        let opts = if all then withAll else defaultOpts
-        v <- nfOpts ({ running := RunsSharedPrimitives } opts) defs env tm
+        v <- nfOpts ({ running := RunsSharedPrimitives } defaultOpts) defs env tm
         AsWritten <- pure (heldAs form v)
           | _ => pure Nothing
-        tm' <- readBack all defs v
-        when all $
-          do full <- readBack all defs !(nfOpts opts defs env tm)
-             when (full /= tm') $
-               throw (GenericMsg (getLoc tm)
-                        ("Can't match on a literal whose value depends on the backend: "
-                         ++ "its conversion applies a primitive other than Integer's "
-                         ++ "arithmetic or a cast from Integer"))
+        tm' <- quote defs env v
         makers <- literalMakers defs tm'
-        pure (if all || not (appliesFunction makers tm') then Just tm' else Nothing)
+        pure (toMaybe (not (appliesFunction makers tm')) tm')
   where
     -- A term's literal takes its form from the type its conversion is
     -- applied to, the conversion's first argument, as the term holds it:
     -- the type the literal's elaboration solved, which the application's
     -- own result type may not yet show.
-    formAt : LiteralSite -> Core LiteralForm
-    formAt OnLeftHandSide = pure AsWritten
-    formAt InTerm = case getFnArgs tm of
+    formAt : Core LiteralForm
+    formAt = case getFnArgs tm of
       (_, ty :: _ :: _) => do defs <- get Ctxt
                               literalFormOf !(nf defs env ty)
       _ => pure Built
@@ -577,18 +565,6 @@ normalisePrims site viewConstant prims n args tm env
     heldAs : LiteralForm -> NF vs -> LiteralForm
     heldAs AsCount v = maybe Built (const AsWritten) (countedOf v)
     heldAs form _ = form
-
-    -- Upstream's reading of a left-hand side: reduced with every
-    -- definition, read back as a pattern, and checked to match only what
-    -- every backend computes alike.
-    onLeftHandSide : LiteralSite -> Bool
-    onLeftHandSide OnLeftHandSide = True
-    onLeftHandSide InTerm = False
-
-    -- A normal form read back as a pattern, or as a term.
-    readBack : Bool -> Defs -> NF vs -> Core (Term vs)
-    readBack True defs nf = quoteLHS defs env nf
-    readBack False defs nf = quote defs env nf
 
     -- Whether a term applies a function anywhere: a reference to a
     -- definition that is neither a constructor nor a type, nor one of the
@@ -641,7 +617,7 @@ settleLiterals prims env tm@(App _ _ _)
     -- its implementation and a constant, at a type that writes its values
     -- as the literal is.
     settled : Term vs -> List (Term vs) -> Core (Maybe (Term vs))
-    settled (Ref _ Func n) args@(_ :: _ :: _) = normalisePrims InTerm constantOf prims n args tm env
+    settled (Ref _ Func n) args@(_ :: _ :: _) = normalisePrims constantOf prims n args tm env
     settled _ _ = pure Nothing
 settleLiterals prims env (As fc s a p) = pure (As fc s !(settleLiterals prims env a) !(settleLiterals prims env p))
 settleLiterals prims env (TDelayed fc r t) = pure (TDelayed fc r !(settleLiterals prims env t))

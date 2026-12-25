@@ -40,12 +40,13 @@ load : String -> String -> String -> IO Image
 load name desc path = do
   Right file <- readFromFile path | _ => die path
   Right pkg <- readFromFile desc | _ => die desc
-  let verify : Core (Maybe (TTCHead, List (ModuleIdent, Digest)))
+  let verify : Core (Maybe (CheckedTTC TTCHead ModuleFile))
       verify = do ids <- newRef Interned !(coreLift seededSession)
                   verifyTTCSource ids (InSession path file)
-  Just (hd, deps) <- coreRun verify (const (die path)) pure | _ => die ("invalid TTC " ++ path)
+  Just checked <- coreRun verify (const (die path)) pure | _ => die ("invalid TTC " ++ path)
+  let hd = ttcHead checked
   pure (MkImage (unsafeFoldModuleIdent [ident name]) !(bytes pkg)
-                (buildKeyDigest hd.headBuildKey) deps !(bytes file))
+                hd.headKey hd.headDepDigests !(bytes file))
 
 named : String -> String -> Name
 named ns n = NS (unsafeFoldNamespace [ident ns]) (UN (Basic (ident n)))

@@ -39,7 +39,7 @@ bindAs : {vars : _} ->
 bindAs rig elabinfo env fc nameFC side n_in (pattm, patty) topexp
     = do est <- get EST
          let n = PV n_in (defining est)
-         (tm, exp, bty) <- mkPatternHole nameFC rig n env
+         (tm, exp, bty, _) <- mkPatternHole nameFC rig n env
                                  (implicitMode elabinfo)
                                  topexp
          log "elab.as" 5 $ "Added as pattern name " ++ show (n, (rigAs side rig, tm, exp, bty))

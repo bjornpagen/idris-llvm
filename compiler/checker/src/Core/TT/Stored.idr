@@ -20,15 +20,14 @@
 ||| another by name, never by a node of another arena, so nothing is shared
 ||| across definitions and no column grows under a read.
 |||
-||| A read relies on facts of the columns: a child is a node of the arena,
-||| a node's slots are its own and its parts', its bound bounds its locals,
-||| a location's locale is in the table, a row names one of the locations,
-||| and a root's slots are in the column and its scope holds its locals.
-||| Freezing lays every one, but the columns are `idris-array`'s arrays, of
-||| which a type knows nothing element by element, and a TTC is bytes, so
-||| `arenaOf` and `rootIn` decide them, once, where the columns are read,
-||| and every read after takes them, erased or in its type, and checks
-||| nothing.
+||| A read relies on facts of the nodes and the locations: how many slots a
+||| node's unfolding has, how many variables bound its locals, that a
+||| location's locale is in the table, that a slot names one of the
+||| locations, and that a root's slots are among them and its scope holds its
+||| locals. The numbers are the file's. The first two are decided of each node
+||| as it is linked to its children (`link`), the others by `placesOf` and
+||| `rootIn`, once, where the file is read. Every read after takes them,
+||| erased or in its type, and checks nothing.
 module Core.TT.Stored
 
 import Core.TT
@@ -36,7 +35,6 @@ import Core.Binary.Tables
 
 import Array
 
-import Control.WellFounded
 import Data.DPair
 import Data.Fin
 import Data.Fin.Properties
@@ -65,9 +63,9 @@ data SBinderOf : Type -> Type where
   BPLet : RigCount -> (val : c) -> (ty : c) -> SBinderOf c
   BPVTy : RigCount -> (ty : c) -> SBinderOf c
 
-||| A node of a stored term without its location, its children the nodes
-||| below it: by id while a definition is frozen, by position in its arena
-||| once it is.
+||| A node of a stored term without its location, its children by id while a
+||| definition is frozen and while a file is read, and the nodes themselves
+||| once it is linked.
 public export
 data NodeOf : Type -> Type where
   SLocal : (isLet : Maybe Bool) -> (idx : Nat) -> NodeOf c
@@ -83,12 +81,13 @@ data NodeOf : Type -> Type where
   SErased : WhyErased c -> NodeOf c
   SType : Name -> NodeOf c
 
-||| A binder of an arena of `n` nodes.
+||| A binder of an arena of `n` nodes, as a file holds it.
 public export
 SBinder : Nat -> Type
 SBinder n = SBinderOf (Fin n)
 
-||| A node of an arena of `n` nodes: each child is one of them.
+||| A node of an arena of `n` nodes, as a file holds it: each child is one of
+||| them.
 public export
 Node : Nat -> Type
 Node n = NodeOf (Fin n)
@@ -167,7 +166,7 @@ eqNode (SDelayed r t) (SDelayed r' t') = t == t' && lazyTag r == lazyTag r'
 eqNode (SDelay d ty t) (SDelay d' ty' t')
     = t == t' && ty == ty' && lazyTag d.reason == lazyTag d'.reason && originTag d.origin == originTag d'.origin
 eqNode (SForce r t) (SForce r' t') = t == t' && lazyTag r == lazyTag r'
-eqNode (SPrim k) (SPrim k') = k == k'
+eqNode (SPrim k) (SPrim k') = identicalConstants k k'
 eqNode (SErased w) (SErased w') = eqErased w w'
 eqNode (SType u) (SType u') = u == u'
 eqNode _ _ = False
@@ -334,174 +333,111 @@ ntInsert h k val NTEmpty = NT (NTLeaf1 h k val)
 ntInsert h k val (NT root) = NT (ntNodeInsert h k val root)
 
 ------------------------------------------------------------------------------
--- What an arena holds of each node
+-- What a stored node holds
 ------------------------------------------------------------------------------
 
--- A node's location slots beyond its own, in the preorder `freeze` lays
--- them, given each child's (`sz`): a part's slots are a child's, and a
--- binder's own location is one more.
+-- What a node holds, in the preorder `freeze` lays its location slots: a
+-- local; a location beside its own, which a binder has; or a child, in a
+-- scope so many variables deeper.
+data Held : Type -> Type where
+  AVar : Nat -> Held c
+  ALoc : Held c
+  AChild : (deeper : Nat) -> c -> Held c
 
-public export
-piSlots : (Fin n -> Nat) -> PiInfo (Fin n) -> Nat
-piSlots sz Implicit = 0
-piSlots sz Explicit = 0
-piSlots sz AutoImplicit = 0
-piSlots sz (DefImplicit d) = sz d
+piHeld : PiInfo c -> List (Held c) -> List (Held c)
+piHeld (DefImplicit d) hs = AChild 0 d :: hs
+piHeld _ hs = hs
 
-public export
-binderSlots : (Fin n -> Nat) -> SBinder n -> Nat
-binderSlots sz (BLam _ p ty) = S (piSlots sz p + sz ty)
-binderSlots sz (BLet _ v ty) = S (sz v + sz ty)
-binderSlots sz (BPi _ p ty) = S (piSlots sz p + sz ty)
-binderSlots sz (BPVar _ p ty) = S (piSlots sz p + sz ty)
-binderSlots sz (BPLet _ v ty) = S (sz v + sz ty)
-binderSlots sz (BPVTy _ ty) = S (sz ty)
+binderHeld : SBinderOf c -> List (Held c) -> List (Held c)
+binderHeld (BLam _ p ty) hs = piHeld p (AChild 0 ty :: hs)
+binderHeld (BLet _ v ty) hs = AChild 0 v :: AChild 0 ty :: hs
+binderHeld (BPi _ p ty) hs = piHeld p (AChild 0 ty :: hs)
+binderHeld (BPVar _ p ty) hs = piHeld p (AChild 0 ty :: hs)
+binderHeld (BPLet _ v ty) hs = AChild 0 v :: AChild 0 ty :: hs
+binderHeld (BPVTy _ ty) hs = AChild 0 ty :: hs
 
-public export
-listSlots : (Fin n -> Nat) -> List (Fin n) -> Nat
-listSlots sz [] = 0
-listSlots sz (c :: cs) = sz c + listSlots sz cs
+heldBy : NodeOf c -> List (Held c)
+heldBy (SLocal _ idx) = [AVar idx]
+heldBy (SMeta _ _ cs) = map (AChild 0) cs
+heldBy (SBind _ b sc) = ALoc :: binderHeld b [AChild 1 sc]
+heldBy (SApp f x) = [AChild 0 f, AChild 0 x]
+heldBy (SAs _ a p) = [AChild 0 a, AChild 0 p]
+heldBy (SDelayed _ t) = [AChild 0 t]
+heldBy (SDelay _ ty t) = [AChild 0 ty, AChild 0 t]
+heldBy (SForce _ t) = [AChild 0 t]
+heldBy (SErased (Dotted t)) = [AChild 0 t]
+heldBy _ = []
 
-partSlots : (Fin n -> Nat) -> Node n -> Nat
-partSlots sz (SLocal _ _) = 0
-partSlots sz (SRef _ _) = 0
-partSlots sz (SMeta _ _ xs) = listSlots sz xs
-partSlots sz (SBind _ b sc) = binderSlots sz b + sz sc
-partSlots sz (SApp f x) = sz f + sz x
-partSlots sz (SAs _ a p) = sz a + sz p
-partSlots sz (SDelayed _ t) = sz t
-partSlots sz (SDelay _ ty t) = sz ty + sz t
-partSlots sz (SForce _ t) = sz t
-partSlots sz (SPrim _) = 0
-partSlots sz (SErased Placeholder) = 0
-partSlots sz (SErased Impossible) = 0
-partSlots sz (SErased (Dotted t)) = sz t
-partSlots sz (SType _) = 0
+||| A stored term without its locations: a node that holds its children,
+||| each shared by its every occurrence.
+export
+data Stored : Type where
+  Link : (node : NodeOf Stored) -> Stored
 
--- What a node's bound says of it, given each child's (`bd`): every local
--- it holds is below the number of variables of any scope at least that
--- long. A local is below it, a child's bound is at most it, and a
--- binder's scope, one variable deeper, is bound by one more.
+-- What reading found of a node: the location slots of its unfolding, its
+-- own and its parts', and a bound, a number of variables that is enough for
+-- a scope it is read in, not always the fewest: a local is below it, and a
+-- child's is at most it, and one more in a binder's scope.
+mutual
+  data Laid : Stored -> (slots, bound : Nat) -> Type where
+    IsLaid : AllLaid (heldBy node) m b -> Laid (Link node) (S m) b
 
-public export
-piBounded : (Fin n -> Nat) -> PiInfo (Fin n) -> Nat -> Type
-piBounded bd Implicit b = ()
-piBounded bd Explicit b = ()
-piBounded bd AutoImplicit b = ()
-piBounded bd (DefImplicit d) b = LTE (bd d) b
+  data AllLaid : List (Held Stored) -> (slots, bound : Nat) -> Type where
+    LNil : AllLaid [] 0 b
+    LVar : LT i b -> AllLaid hs m b -> AllLaid (AVar i :: hs) m b
+    LLoc : AllLaid hs m b -> AllLaid (ALoc :: hs) (S m) b
+    LChild : Laid c k e -> LTE e (d + b) -> AllLaid hs m b -> AllLaid (AChild d c :: hs) (k + m) b
 
-public export
-binderBounded : (Fin n -> Nat) -> SBinder n -> Nat -> Type
-binderBounded bd (BLam _ p ty) b = (piBounded bd p b, LTE (bd ty) b)
-binderBounded bd (BLet _ v ty) b = (LTE (bd v) b, LTE (bd ty) b)
-binderBounded bd (BPi _ p ty) b = (piBounded bd p b, LTE (bd ty) b)
-binderBounded bd (BPVar _ p ty) b = (piBounded bd p b, LTE (bd ty) b)
-binderBounded bd (BPLet _ v ty) b = (LTE (bd v) b, LTE (bd ty) b)
-binderBounded bd (BPVTy _ ty) b = LTE (bd ty) b
-
-public export
-listBounded : (Fin n -> Nat) -> List (Fin n) -> Nat -> Type
-listBounded bd [] b = ()
-listBounded bd (c :: cs) b = (LTE (bd c) b, listBounded bd cs b)
-
-public export
-bounded : (Fin n -> Nat) -> Node n -> Nat -> Type
-bounded bd (SLocal _ idx) b = LT idx b
-bounded bd (SRef _ _) b = ()
-bounded bd (SMeta _ _ xs) b = listBounded bd xs b
-bounded bd (SBind _ bnd sc) b = (binderBounded bd bnd b, LTE (bd sc) (S b))
-bounded bd (SApp f x) b = (LTE (bd f) b, LTE (bd x) b)
-bounded bd (SAs _ a p) b = (LTE (bd a) b, LTE (bd p) b)
-bounded bd (SDelayed _ t) b = LTE (bd t) b
-bounded bd (SDelay _ ty t) b = (LTE (bd ty) b, LTE (bd t) b)
-bounded bd (SForce _ t) b = LTE (bd t) b
-bounded bd (SPrim _) b = ()
-bounded bd (SErased Placeholder) b = ()
-bounded bd (SErased Impossible) b = ()
-bounded bd (SErased (Dotted t)) b = LTE (bd t) b
-bounded bd (SType _) b = ()
-
--- What a read arena holds of its node at `c`: its slots are its own and
--- its parts', and its bound bounds its locals and its children's.
-0 Laid : Vector n (Node n) -> Vector n Nat -> Vector n Nat -> Fin n -> Type
-Laid nodes slots bounds c
-    = (index1 slots c = S (partSlots (index1 slots) (index1 nodes c)),
-       bounded (index1 bounds) (index1 nodes c) (index1 bounds c))
+-- A node while its arena is read, with the slots and the bound the file
+-- gives it.
+export
+record Linked where
+  constructor MkLinked
+  stored : Stored
+  slots : Nat
+  bound : Nat
+  0 laid : Laid stored slots bound
 
 ------------------------------------------------------------------------------
 -- The arena
 ------------------------------------------------------------------------------
 
-||| One definition's terms. `nodes` holds each distinct subterm once, a
-||| child before every node above it; `slots` holds, for each node, the
-||| location slots of its unfolding (one for each occurrence of a node in
-||| it, and one more for each binder, which has a location of its own);
-||| `bounds` holds, for each node, the fewest variables a scope it is read
-||| in has; `locations` holds each distinct location of the definition
-||| once, made where the arena is read, each in its own locale, since a
-||| definition's terms are not all its module's: the elaborator puts in
-||| terms made in another module (an interface's default, an inlined
-||| solution), with their locations there; and `locationAt` holds, for each
-||| slot, in the preorder of each term's unfolding, the terms in the order
-||| they were frozen, which of them is its. What it holds of each node
-||| (`Laid`) is decided once, as it is read, and a slot's location is one
-||| of the locations by its type, so a read through it checks nothing and a
-||| decode makes no location.
+||| The locations of one definition's terms: each distinct one once, made
+||| where the arena is read, each in its own locale, since a definition's
+||| terms are not all its module's: the elaborator puts in terms made in
+||| another module (an interface's default, an inlined solution), with their
+||| locations there; and, for each slot, in the preorder of each term's
+||| unfolding, the terms in the order they were frozen, which of them is
+||| its, by its type, so a read of one checks nothing.
 export
-record Arena where
-  constructor MkArena
-  nodeCount : Nat
-  nodes : Vector nodeCount (Node nodeCount)
-  slots : Vector nodeCount Nat
-  bounds : Vector nodeCount Nat
+record Places where
+  constructor MkPlaces
   locationCount : Nat
   locations : Vector locationCount FC
   locCount : Nat
   locationAt : Vector locCount (Fin locationCount)
-  0 laid : (c : Fin nodeCount) -> Laid nodes slots bounds c
 
-nodeAt : (a : Arena) -> Fin (nodeCount a) -> Node (nodeCount a)
-nodeAt a = index1 (nodes a)
+||| The location of a slot: the one the slot names.
+locAt : (a : Places) -> (slot : Nat) -> (0 _ : LT slot (locCount a)) -> FC
+locAt a slot below = index1 (locations a) (index1 (locationAt a) (natToFinLT slot))
 
-sizeAt : (a : Arena) -> Fin (nodeCount a) -> Nat
-sizeAt a = index1 (slots a)
-
-boundAt : (a : Arena) -> Fin (nodeCount a) -> Nat
-boundAt a = index1 (bounds a)
-
-||| The location of a slot: the arena's own, which the slot names.
-locAt : (a : Arena) -> Fin (locCount a) -> FC
-locAt a r = index1 (locations a) (index1 (locationAt a) r)
-
-0 sized : (a : Arena) -> (c : Fin (nodeCount a)) ->
-          sizeAt a c = S (partSlots (sizeAt a) (nodeAt a c))
-sized a c = fst (laid a c)
-
-0 boundedAt : (a : Arena) -> (c : Fin (nodeCount a)) ->
-              bounded (boundAt a) (nodeAt a c) (boundAt a c)
-boundedAt a c = snd (laid a c)
-
-||| A stored term in scope `vars`: its arena, its node, the slot its first
-||| location is at, and, as reading found them, that its unfolding's
-||| locations are in the arena and that the scope bounds its locals. Only
-||| `rootIn` makes one.
+||| A stored term in scope `vars`: its definition's locations, its node, the
+||| slot its first location is at, and, as reading found them, that its
+||| unfolding's locations are among them and that the scope bounds its
+||| locals. Only `rootIn` makes one.
 export
 data Root : Scoped where
-  MkRoot : (arena : Arena) -> (node : Fin (nodeCount arena)) -> (slot : Nat) ->
-           (0 fits : LTE (slot + sizeAt arena node) (locCount arena)) ->
-           (0 scoped : LTE (boundAt arena node) (length vars)) -> Root vars
+  MkRoot : (places : Places) -> (node : Stored) -> (slot : Nat) -> (0 laid : Laid node m b) ->
+           (0 fits : LTE (slot + m) (locCount places)) -> (0 scoped : LTE b (length vars)) -> Root vars
+
 
 ------------------------------------------------------------------------------
--- Deciding what an arena holds
+-- Deciding what a file holds
 ------------------------------------------------------------------------------
 
 -- A fact decided at run time, its proof erased.
 data Holds : Type -> Type where
   Holding : (0 _ : p) -> Holds p
-
-both : Maybe (Holds p) -> Maybe (Holds q) -> Maybe (Holds (p, q))
-both (Just (Holding x)) (Just (Holding y)) = Just (Holding (x, y))
-both _ _ = Nothing
 
 0 equalReflects : (x, y : Nat) -> So (x == y) -> x = y
 equalReflects Z Z _ = Refl
@@ -521,45 +457,74 @@ atMost x y = case choose (x < S y) of
   Left below => Just (Holding (fromLteSucc (ltOpReflectsLT x (S y) below)))
   Right _ => Nothing
 
-piHolds : (bd : Fin n -> Nat) -> (p : PiInfo (Fin n)) -> (b : Nat) -> Maybe (Holds (piBounded bd p b))
-piHolds bd Implicit b = Just (Holding ())
-piHolds bd Explicit b = Just (Holding ())
-piHolds bd AutoImplicit b = Just (Holding ())
-piHolds bd (DefImplicit d) b = atMost (bd d) b
+-- The slots of what a node of bound `b` holds.
+record Sum (b : Nat) (hs : List (Held Stored)) where
+  constructor MkSum
+  slots : Nat
+  0 laid : AllLaid hs slots b
 
-binderHolds : (bd : Fin n -> Nat) -> (bnd : SBinder n) -> (b : Nat) -> Maybe (Holds (binderBounded bd bnd b))
-binderHolds bd (BLam _ p ty) b = both (piHolds bd p b) (atMost (bd ty) b)
-binderHolds bd (BLet _ v ty) b = both (atMost (bd v) b) (atMost (bd ty) b)
-binderHolds bd (BPi _ p ty) b = both (piHolds bd p b) (atMost (bd ty) b)
-binderHolds bd (BPVar _ p ty) b = both (piHolds bd p b) (atMost (bd ty) b)
-binderHolds bd (BPLet _ v ty) b = both (atMost (bd v) b) (atMost (bd ty) b)
-binderHolds bd (BPVTy _ ty) b = atMost (bd ty) b
+nothing : Maybe (Sum b [])
+nothing = Just (MkSum 0 LNil)
 
-listHolds : (bd : Fin n -> Nat) -> (cs : List (Fin n)) -> (b : Nat) -> Maybe (Holds (listBounded bd cs b))
-listHolds bd [] b = Just (Holding ())
-listHolds bd (c :: cs) b = both (atMost (bd c) b) (listHolds bd cs b)
+-- A child before the rest, when the node's bound, as the file gives it, is
+-- enough for the child's. The two are compared, and no bound is worked out:
+-- a damaged file's may be too large to count to.
+child : {b : Nat} -> (d : Nat) -> (c : Linked) -> Maybe (Sum b hs) -> Maybe (Sum b (AChild d c.stored :: hs))
+child d c rest
+    = do MkSum slots laid <- rest
+         Holding within <- atMost c.bound (d + b)
+         pure (MkSum (c.slots + slots) (LChild c.laid within laid))
 
-boundHolds : (bd : Fin n -> Nat) -> (nd : Node n) -> (b : Nat) -> Maybe (Holds (bounded bd nd b))
-boundHolds bd (SLocal _ idx) b = atMost (S idx) b
-boundHolds bd (SRef _ _) b = Just (Holding ())
-boundHolds bd (SMeta _ _ xs) b = listHolds bd xs b
-boundHolds bd (SBind _ bnd sc) b = both (binderHolds bd bnd b) (atMost (bd sc) (S b))
-boundHolds bd (SApp f x) b = both (atMost (bd f) b) (atMost (bd x) b)
-boundHolds bd (SAs _ a p) b = both (atMost (bd a) b) (atMost (bd p) b)
-boundHolds bd (SDelayed _ t) b = atMost (bd t) b
-boundHolds bd (SDelay _ ty t) b = both (atMost (bd ty) b) (atMost (bd t) b)
-boundHolds bd (SForce _ t) b = atMost (bd t) b
-boundHolds bd (SPrim _) b = Just (Holding ())
-boundHolds bd (SErased Placeholder) b = Just (Holding ())
-boundHolds bd (SErased Impossible) b = Just (Holding ())
-boundHolds bd (SErased (Dotted t)) b = atMost (bd t) b
-boundHolds bd (SType _) b = Just (Holding ())
+children : {b : Nat} -> (cs : List Linked) -> Maybe (Sum b (map (AChild 0) (map Linked.stored cs)))
+children [] = nothing
+children (c :: cs) = child 0 c (children cs)
 
-laidHolds : (nodes : Vector n (Node n)) -> (slots, bounds : Vector n Nat) -> (c : Fin n) ->
-            Maybe (Holds (Laid nodes slots bounds c))
-laidHolds nodes slots bounds c
-    = both (sameAs (index1 slots c) (S (partSlots (index1 slots) (index1 nodes c))))
-           (boundHolds (index1 bounds) (index1 nodes c) (index1 bounds c))
+piSum : {b : Nat} -> (p : PiInfo Linked) -> Maybe (Sum b hs) -> Maybe (Sum b (piHeld (map Linked.stored p) hs))
+piSum Implicit s = s
+piSum Explicit s = s
+piSum AutoImplicit s = s
+piSum (DefImplicit d) s = child 0 d s
+
+binderSum : {b : Nat} -> SBinderOf Linked -> Maybe (Sum b hs) -> (bnd : SBinderOf Stored ** Maybe (Sum b (binderHeld bnd hs)))
+binderSum (BLam c p ty) s = (BLam c (map stored p) ty.stored ** piSum p (child 0 ty s))
+binderSum (BLet c v ty) s = (BLet c v.stored ty.stored ** child 0 v (child 0 ty s))
+binderSum (BPi c p ty) s = (BPi c (map stored p) ty.stored ** piSum p (child 0 ty s))
+binderSum (BPVar c p ty) s = (BPVar c (map stored p) ty.stored ** piSum p (child 0 ty s))
+binderSum (BPLet c v ty) s = (BPLet c v.stored ty.stored ** child 0 v (child 0 ty s))
+binderSum (BPVTy c ty) s = (BPVTy c ty.stored ** child 0 ty s)
+
+-- The node, when the file's numbers are its own: its slots exactly, and a
+-- bound that is enough.
+counted : (slots, bound : Nat) -> (nd : NodeOf Stored) -> Maybe (Sum bound (heldBy nd)) -> Maybe Linked
+counted slots bound nd held
+    = do MkSum m laid <- held
+         Holding same <- sameAs slots (S m)
+         pure (MkLinked (Link nd) slots bound (replace {p = \k => Laid (Link nd) k bound} (sym same) (IsLaid laid)))
+
+||| A node of the children linked before it, with the slots and the bound a
+||| file gives it. Nothing when they are not the node's. What is counted here
+||| is a sum of numbers the file gives the children, so it is never longer
+||| than they are, however often a child is held.
+export
+link : (slots, bound : Nat) -> NodeOf Linked -> Maybe Linked
+link s b (SLocal l i)
+    = do Holding below <- atMost (S i) b
+         counted s b (SLocal l i) (Just (MkSum 0 (LVar below LNil)))
+link s b (SRef nt n) = counted s b (SRef nt n) nothing
+link s b (SMeta n i cs) = counted s b (SMeta n i (map stored cs)) (children cs)
+link s b (SBind x bnd sc)
+    = let (bnd ** held) = binderSum {b} bnd (child 1 sc nothing) in
+          counted s b (SBind x bnd sc.stored) (map (\(MkSum m laid) => MkSum (S m) (LLoc laid)) held)
+link s b (SApp f x) = counted s b (SApp f.stored x.stored) (child 0 f (child 0 x nothing))
+link s b (SAs u a p) = counted s b (SAs u a.stored p.stored) (child 0 a (child 0 p nothing))
+link s b (SDelayed r t) = counted s b (SDelayed r t.stored) (child 0 t nothing)
+link s b (SDelay d ty t) = counted s b (SDelay d ty.stored t.stored) (child 0 ty (child 0 t nothing))
+link s b (SForce r t) = counted s b (SForce r t.stored) (child 0 t nothing)
+link s b (SPrim k) = counted s b (SPrim k) nothing
+link s b (SErased Placeholder) = counted s b (SErased Placeholder) nothing
+link s b (SErased Impossible) = counted s b (SErased Impossible) nothing
+link s b (SErased (Dotted t)) = counted s b (SErased (Dotted t.stored)) (child 0 t nothing)
+link s b (SType u) = counted s b (SType u) nothing
 
 0 finToNatSame : (c, d : Fin n) -> finToNat c = finToNat d -> c = d
 finToNatSame FZ FZ _ = Refl
@@ -798,9 +763,6 @@ frozenArena (MkFreeze run)
 -- Reading an arena
 ------------------------------------------------------------------------------
 
-0 sizeSuc : {0 x : t} -> {0 vars : List t} -> (s : SizeOf vars) -> size (suc {a = x} s) = S (size s)
-sizeSuc (MkSizeOf _ _) = Refl
-
 0 atLength : (s : SizeOf vars) -> size s = length vars
 atLength {vars} (MkSizeOf _ h) = hasLengthUnique h (hasLength vars)
 
@@ -809,29 +771,27 @@ atLength {vars} (MkSizeOf _ h) = hasLengthUnique h (hasLength vars)
 0 noneAbove : {0 p : Fin n -> Type} -> (c : Fin n) -> LTE n (finToNat c) -> p c
 noneAbove c above = void (succNotLTEpred (transitive (elemSmallerThanBound c) above))
 
-||| The arena a TTC's columns hold: the nodes, by id, each with the
-||| location slots of its unfolding and its bound; a row of the location
-||| columns for each distinct location, its locale a number into the
-||| module's table of locales; and, for each slot, the number of its
-||| location's row. Each location is made here, once, so the arena holds it
-||| and every decode of its terms shares it. Nothing when a node's slots or
-||| bound are not what its parts make them, a row's locale is not in the
-||| table, or a slot names no row: the writer froze the columns, interning
-||| a child before its parent, counting each node's slots and bound from
-||| its children's and each location once, so only a file this compiler
-||| did not write gives nothing.
+-- The next position of a count of `n`, `left` more after it.
 export
-arenaOf : {n, k, d, l : Nat} -> (nodes : Vector n (Node n)) -> (slots, bounds : Vector n Nat) ->
-          (locales : Vector k Locale) -> (atLocale : Vector d Nat) ->
-          (startLines, startCols, endLines, endCols : Vector d Int) -> (rows : Vector l Nat) -> Maybe Arena
-arenaOf nodes slots bounds locales atLocale sls scs els ecs rows
-    = do Holding laid <- everyBelow (laidHolds nodes slots bounds) n reflexive noneAbove
-         Holding inLocales <- everyBelow {p = \r => LTE (index1 atLocale r) k}
+0 nextBelow : (left, i : Nat) -> S left + i = n -> LT i n
+nextBelow left i Refl = LTESucc (rewrite plusCommutative left i in lteAddRight i)
+
+||| The locations a TTC's columns hold: a row for each distinct location, its
+||| locale a number into the module's table of locales, and, for each slot,
+||| the number of its location's row. Each location is made here, once, so
+||| that every decode shares it. Nothing when a row's locale is not in the
+||| table or a slot names no row, which only a file this compiler did not
+||| write gives.
+export
+placesOf : {k, d, l : Nat} -> (locales : Vector k Locale) -> (atLocale : Vector d Nat) ->
+           (startLines, startCols, endLines, endCols : Vector d Int) -> (rows : Vector l Nat) -> Maybe Places
+placesOf locales atLocale sls scs els ecs rows
+    = do Holding inLocales <- everyBelow {p = \r => LTE (index1 atLocale r) k}
                                          (\r => atMost (index1 atLocale r) k) d reflexive noneAbove
          Holding named <- everyBelow {p = \s => LT (index1 rows s) d}
                                      (\s => atMost (S (index1 rows s)) d) l reflexive noneAbove
-         pure (MkArena n nodes slots bounds d (tabulate [<d] (located inLocales)) l
-                       (tabulate [<l] (\[<s] => natToFinLT (index1 rows s) {prf = named s})) laid)
+         pure (MkPlaces d (tabulate [<d] (located inLocales)) l
+                        (tabulate [<l] (\[<s] => natToFinLT (index1 rows s) {prf = named s})))
   where
     -- The location a row holds, made of its numbers: none, or one in its
     -- locale, from its start to its end.
@@ -842,17 +802,15 @@ arenaOf nodes slots bounds locales atLocale sls scs els ecs rows
                           (index1 sls r, index1 scs r)
                           (index1 els r, index1 ecs r)
 
-||| The root of an arena at a term's place in it, in a scope of `s`
-||| variables. Nothing for a place outside the arena, or whose term's
-||| locations or locals the arena does not hold as the scope needs, which
-||| only a file this compiler did not write gives.
+||| The root of a node, its first location at a slot, in a scope of `s`
+||| variables. Nothing when the locations or the scope do not hold its term's,
+||| which only a file this compiler did not write gives.
 export
-rootIn : (a : Arena) -> SizeOf vars -> Pos vars -> Maybe (Root vars)
-rootIn a s (MkPos n slot)
-    = do c <- checkIndex (nodeCount a) n
-         Holding fits <- atMost (slot + sizeAt a c) (locCount a)
-         Holding scoped <- atMost (boundAt a c) (size s)
-         pure (MkRoot a c slot fits (replace {p = LTE (boundAt a c)} (atLength s) scoped))
+rootIn : Places -> Linked -> SizeOf vars -> (slot : Nat) -> Maybe (Root vars)
+rootIn places (MkLinked node slots bound laid) s slot
+    = do Holding fits <- atMost (slot + slots) (locCount places)
+         Holding scoped <- atMost bound (size s)
+         pure (MkRoot places node slot laid fits (rewrite sym (atLength s) in scoped))
 
 ------------------------------------------------------------------------------
 -- Decoding
@@ -874,220 +832,142 @@ inScope Z (LTESucc _) impossible
 inScope {idx = Z} (S _) _ = First
 inScope {idx = S k} (S p) (LTESucc lt) = Later (inScope p lt)
 
--- A local variable, below the length of its scope, as the arena's bounds
--- say: its proof is that bound, erased.
-decodeLocal : FC -> Maybe Bool -> (idx : Nat) -> (0 s : SizeOf vars) -> (0 _ : LT idx (size s)) ->
-              Term vars
-decodeLocal fc l idx s below
-    = Local {name = nameBelow (hasLength s) below} fc l idx (inScope (hasLength s) below)
+-- Where a decode stands in a node of bound `b`: the slot of the next thing
+-- the node holds, and, erased, what was found of those left (`hs`): that
+-- they and the `r` slots after the node are among the locations.
+record Rest (a : Places) (b : Nat) (hs : List (Held Stored)) (r : Nat) where
+  constructor MkRest
+  slot : Nat
+  0 m : Nat
+  0 laid : AllLaid hs m b
+  0 fits : LTE (slot + (m + r)) (locCount a)
 
--- How a node's location slots sit in the column. A node of `S r` slots at
--- `slot` has its own slot inside the column, and its parts' after it; two
--- parts laid one after the other from `o` are each inside what both fill;
--- and each part of a node has fewer slots than the node.
+-- The slot after a node, the `r` slots from it among the locations.
+After : Places -> Nat -> Type
+After a r = Subset Nat (\slot => LTE (slot + r) (locCount a))
+
+0 noneLeft : AllLaid [] m b -> m = 0
+noneLeft LNil = Refl
+
+past : Rest a b [] r -> After a r
+past (MkRest slot m laid fits) = Element slot (replace {p = \k => LTE (slot + (k + r)) (locCount a)} (noneLeft laid) fits)
 
 0 ownSlot : LTE (slot + S r) l -> (LT slot l, LTE (S slot + r) l)
 ownSlot fits = let fits' = replace {p = \k => LTE k l} (sym (plusSuccRightSucc slot r)) fits in
                    (transitive (LTESucc (lteAddRight slot)) fits', fits')
 
-0 twoParts : LTE (o + (x + y)) l -> (LTE (o + x) l, LTE ((o + x) + y) l)
-twoParts fits = let fits' = replace {p = \k => LTE k l} (plusAssociative o x y) fits in
-                    (transitive (lteAddRight (o + x)) fits', fits')
+-- What was found of a list's first part, and of the rest.
+0 firstVar : AllLaid (AVar i :: hs) m b -> LT i b
+firstVar (LVar below _) = below
 
-0 firstSmaller : m = S (x + y) -> LT x m
-firstSmaller same = replace {p = LT x} (sym same) (LTESucc (lteAddRight x))
+0 afterVar : AllLaid (AVar i :: hs) m b -> AllLaid hs m b
+afterVar (LVar _ hs) = hs
 
-0 secondSmaller : m = S (x + y) -> LT y m
-secondSmaller same
-    = replace {p = LT y} (sym same) (LTESucc (replace {p = LTE y} (plusCommutative y x) (lteAddRight y)))
+0 afterLoc : AllLaid (ALoc :: hs) m b -> (k ** (AllLaid hs k b, m = S k))
+afterLoc (LLoc hs) = (_ ** (hs, Refl))
 
-0 onlySmaller : m = S x -> LT x m
-onlySmaller same = replace {p = LT x} (sym same) reflexive
+record Front (d : Nat) (c : Stored) (hs : List (Held Stored)) (m, b : Nat) where
+  constructor MkFront
+  {k, e, rest : Nat}
+  laid : Laid c k e
+  within : LTE e (d + b)
+  others : AllLaid hs rest b
+  whole : m = k + rest
 
-0 inside : LT x y -> LT y m -> LT x m
-inside lt lt' = transitive lt (lteSuccLeft lt')
+0 front : AllLaid (AChild d c :: hs) m b -> Front d c hs m b
+front (LChild c within hs) = MkFront c within hs Refl
 
-0 partOf : LTE x y -> LT y m -> LT x m
-partOf le lt = transitive (LTESucc le) lt
-
--- Decoding a stored term is a recursion over the location slots of the
--- unfolding left to decode: each child has fewer than the node above it,
--- as the arena holds, so the recursion descends a measure. A child's first
--- location follows the locations of the children before it, whose counts
--- the slots column gives; each location read is in the column, and each
--- local is in its scope, as the arena and the root hold.
+-- Decoding a stored term is a recursion over its nodes, the slots in
+-- preorder, so that each decode gives, with its term, the slot after it,
+-- where the next one starts; each location read is there, and each local is
+-- in its scope, as reading found.
 mutual
-  decodeChild : (a : Arena) -> (0 s : SizeOf vars) -> (0 m : Nat) -> (0 _ : Accessible LT m) ->
-                (c : Fin (nodeCount a)) -> (0 _ : LT (sizeAt a c) m) -> (slot : Nat) ->
-                (0 _ : LTE (slot + sizeAt a c) (locCount a)) ->
-                (0 _ : LTE (boundAt a c) (size s)) -> Term vars
-  decodeChild a s m (Access rec) c lt slot fits within
-      = decodeNode a s c (rec (sizeAt a c) lt) slot fits within
+  decodeChild : (a : Places) -> {0 hs : List (Held Stored)} -> (0 vars : Scope) -> (d : Nat) -> (c : Stored) ->
+          (0 _ : LTE (d + b) (length vars)) -> Rest a b (AChild d c :: hs) r -> (Term vars, Rest a b hs r)
+  decodeChild a vars d c scoped (MkRest slot m laid fits)
+      = let 0 f = front laid
+            (t, Element next left) = decodeNode a vars c f.laid (transitive f.within scoped) slot
+                                                (replace {p = \j => LTE (slot + j) (locCount a)}
+                                                         (trans (cong (+ r) f.whole) (sym (plusAssociative f.k f.rest r))) fits) in
+            (t, MkRest next f.rest f.others left)
 
-  decodeAll : (a : Arena) -> (0 s : SizeOf vars) -> (0 m : Nat) -> (0 _ : Accessible LT m) ->
-              (0 b : Nat) -> (0 _ : LTE b (size s)) ->
-              (cs : List (Fin (nodeCount a))) -> (0 _ : LT (listSlots (sizeAt a) cs) m) ->
-              (0 _ : listBounded (boundAt a) cs b) -> (slot : Nat) ->
-              (0 _ : LTE (slot + listSlots (sizeAt a) cs) (locCount a)) ->
-              List (Term vars)
-  decodeAll a s m acc b within [] _ _ slot _ = []
-  decodeAll a s m acc b within (c :: cs) lt held slot fits
-      = let 0 ps = twoParts fits
-            0 ltc = partOf (lteAddRight (sizeAt a c)) lt
-            0 ltcs = partOf (replace {p = LTE (listSlots (sizeAt a) cs)}
-                                     (plusCommutative (listSlots (sizeAt a) cs) (sizeAt a c))
-                                     (lteAddRight (listSlots (sizeAt a) cs))) lt in
-            decodeChild a s m acc c ltc slot (fst ps) (transitive (fst held) within)
-              :: decodeAll a s m acc b within cs ltcs (snd held) (slot + sizeAt a c) (snd ps)
+  -- A list's terms, the ones before them in `ts`, last first.
+  decodeAll : (a : Places) -> (0 vars : Scope) -> (cs : List Stored) -> (0 _ : LTE b (length vars)) ->
+              (ts : List (Term vars)) -> Rest a b (map (AChild 0) cs) r -> (List (Term vars), Rest a b [] r)
+  decodeAll a vars [] scoped ts l = (reverse ts, l)
+  decodeAll a vars (c :: cs) scoped ts l
+      = let (t, l) = decodeChild a vars 0 c scoped l in decodeAll a vars cs scoped (t :: ts) l
 
-  decodePi : (a : Arena) -> (0 s : SizeOf vars) -> (0 m : Nat) -> (0 _ : Accessible LT m) ->
-             (0 b : Nat) -> (0 _ : LTE b (size s)) ->
-             (p : PiInfo (Fin (nodeCount a))) -> (0 _ : LT (piSlots (sizeAt a) p) m) ->
-             (0 _ : piBounded (boundAt a) p b) -> (slot : Nat) ->
-             (0 _ : LTE (slot + piSlots (sizeAt a) p) (locCount a)) ->
-             PiInfo (Term vars)
-  decodePi a s m acc b within Implicit _ _ slot _ = Implicit
-  decodePi a s m acc b within Explicit _ _ slot _ = Explicit
-  decodePi a s m acc b within AutoImplicit _ _ slot _ = AutoImplicit
-  decodePi a s m acc b within (DefImplicit d) lt held slot fits
-      = DefImplicit (decodeChild a s m acc d lt slot fits (transitive held within))
+  decodePi : (a : Places) -> {0 hs : List (Held Stored)} -> (0 vars : Scope) -> (p : PiInfo Stored) ->
+             (0 _ : LTE b (length vars)) -> Rest a b (piHeld p hs) r -> (PiInfo (Term vars), Rest a b hs r)
+  decodePi a vars Implicit scoped l = (Implicit, l)
+  decodePi a vars Explicit scoped l = (Explicit, l)
+  decodePi a vars AutoImplicit scoped l = (AutoImplicit, l)
+  decodePi a vars (DefImplicit d) scoped l = let (t, l) = decodeChild a vars 0 d scoped l in (DefImplicit t, l)
 
-  -- A binder from its own location's slot, its parts after it.
-  decodeBinder : (a : Arena) -> (0 s : SizeOf vars) -> (0 m : Nat) -> (0 _ : Accessible LT m) ->
-                 (0 b : Nat) -> (0 _ : LTE b (size s)) ->
-                 (bnd : SBinder (nodeCount a)) -> (0 _ : LT (binderSlots (sizeAt a) bnd) m) ->
-                 (0 _ : binderBounded (boundAt a) bnd b) -> (slot : Nat) ->
-                 (0 _ : LTE (slot + binderSlots (sizeAt a) bnd) (locCount a)) ->
-                 Binder (Term vars)
-  decodeBinder a s m acc b within (BLam c p ty) lt held slot fits
-      = let 0 own = ownSlot fits
-            0 ps = twoParts {o = S slot} (snd own) in
-            Lam (locAt a (natToFinLT slot {prf = fst own})) c
-                (decodePi a s m acc b within p (inside (firstSmaller Refl) lt) (fst held) (S slot) (fst ps))
-                (decodeChild a s m acc ty (inside (secondSmaller Refl) lt) (S slot + piSlots (sizeAt a) p)
-                             (snd ps) (transitive (snd held) within))
-  decodeBinder a s m acc b within (BLet c v ty) lt held slot fits
-      = let 0 own = ownSlot fits
-            0 ps = twoParts {o = S slot} (snd own) in
-            Let (locAt a (natToFinLT slot {prf = fst own})) c
-                (decodeChild a s m acc v (inside (firstSmaller Refl) lt) (S slot) (fst ps)
-                             (transitive (fst held) within))
-                (decodeChild a s m acc ty (inside (secondSmaller Refl) lt) (S slot + sizeAt a v)
-                             (snd ps) (transitive (snd held) within))
-  decodeBinder a s m acc b within (BPi c p ty) lt held slot fits
-      = let 0 own = ownSlot fits
-            0 ps = twoParts {o = S slot} (snd own) in
-            Pi (locAt a (natToFinLT slot {prf = fst own})) c
-               (decodePi a s m acc b within p (inside (firstSmaller Refl) lt) (fst held) (S slot) (fst ps))
-               (decodeChild a s m acc ty (inside (secondSmaller Refl) lt) (S slot + piSlots (sizeAt a) p)
-                            (snd ps) (transitive (snd held) within))
-  decodeBinder a s m acc b within (BPVar c p ty) lt held slot fits
-      = let 0 own = ownSlot fits
-            0 ps = twoParts {o = S slot} (snd own) in
-            PVar (locAt a (natToFinLT slot {prf = fst own})) c
-                 (decodePi a s m acc b within p (inside (firstSmaller Refl) lt) (fst held) (S slot) (fst ps))
-                 (decodeChild a s m acc ty (inside (secondSmaller Refl) lt) (S slot + piSlots (sizeAt a) p)
-                              (snd ps) (transitive (snd held) within))
-  decodeBinder a s m acc b within (BPLet c v ty) lt held slot fits
-      = let 0 own = ownSlot fits
-            0 ps = twoParts {o = S slot} (snd own) in
-            PLet (locAt a (natToFinLT slot {prf = fst own})) c
-                 (decodeChild a s m acc v (inside (firstSmaller Refl) lt) (S slot) (fst ps)
-                              (transitive (fst held) within))
-                 (decodeChild a s m acc ty (inside (secondSmaller Refl) lt) (S slot + sizeAt a v)
-                              (snd ps) (transitive (snd held) within))
-  decodeBinder a s m acc b within (BPVTy c ty) lt held slot fits
+  decodeBinder : (a : Places) -> {0 hs : List (Held Stored)} -> (0 vars : Scope) -> FC -> (bnd : SBinderOf Stored) ->
+                 (0 _ : LTE b (length vars)) -> Rest a b (binderHeld bnd hs) r -> (Binder (Term vars), Rest a b hs r)
+  decodeBinder a vars fc (BLam c p ty) scoped l
+      = let (p, l) = decodePi a vars p scoped l
+            (ty, l) = decodeChild a vars 0 ty scoped l in (Lam fc c p ty, l)
+  decodeBinder a vars fc (BLet c v ty) scoped l
+      = let (v, l) = decodeChild a vars 0 v scoped l
+            (ty, l) = decodeChild a vars 0 ty scoped l in (Let fc c v ty, l)
+  decodeBinder a vars fc (BPi c p ty) scoped l
+      = let (p, l) = decodePi a vars p scoped l
+            (ty, l) = decodeChild a vars 0 ty scoped l in (Pi fc c p ty, l)
+  decodeBinder a vars fc (BPVar c p ty) scoped l
+      = let (p, l) = decodePi a vars p scoped l
+            (ty, l) = decodeChild a vars 0 ty scoped l in (PVar fc c p ty, l)
+  decodeBinder a vars fc (BPLet c v ty) scoped l
+      = let (v, l) = decodeChild a vars 0 v scoped l
+            (ty, l) = decodeChild a vars 0 ty scoped l in (PLet fc c v ty, l)
+  decodeBinder a vars fc (BPVTy c ty) scoped l
+      = let (ty, l) = decodeChild a vars 0 ty scoped l in (PVTy fc c ty, l)
+
+  decodeNode : (a : Places) -> (0 vars : Scope) -> (c : Stored) -> (0 _ : Laid c m b) -> (0 _ : LTE b (length vars)) ->
+               (slot : Nat) -> (0 _ : LTE (slot + (m + r)) (locCount a)) -> (Term vars, After a r)
+  decodeNode a vars (Link nd) (IsLaid laid) scoped slot fits
       = let 0 own = ownSlot fits in
-            PVTy (locAt a (natToFinLT slot {prf = fst own})) c
-                 (decodeChild a s m acc ty (inside (onlySmaller Refl) lt) (S slot) (snd own)
-                              (transitive held within))
+            decodeAt a vars scoped (locAt a slot (fst own)) nd (MkRest (S slot) _ laid (snd own))
 
-  decodeNode : (a : Arena) -> (0 s : SizeOf vars) -> (c : Fin (nodeCount a)) ->
-               (0 _ : Accessible LT (sizeAt a c)) -> (slot : Nat) ->
-               (0 _ : LTE (slot + sizeAt a c) (locCount a)) ->
-               (0 _ : LTE (boundAt a c) (size s)) -> Term vars
-  decodeNode a s c acc slot fits within
-      = decodeAt a s (sizeAt a c) acc (boundAt a c) within slot fits (nodeAt a c) (sized a c) (boundedAt a c)
-
-  -- A node, at its first location's slot, of `m` slots and bound `b`.
-  decodeAt : (a : Arena) -> (0 s : SizeOf vars) -> (0 m : Nat) -> (0 _ : Accessible LT m) ->
-             (0 b : Nat) -> (0 _ : LTE b (size s)) -> (slot : Nat) ->
-             (0 _ : LTE (slot + m) (locCount a)) ->
-             (nd : Node (nodeCount a)) -> (0 _ : m = S (partSlots (sizeAt a) nd)) ->
-             (0 _ : bounded (boundAt a) nd b) -> Term vars
-  decodeAt a s m acc b within slot fits (SLocal l idx) laid held
-      = let 0 own = ownSlot (replace {p = \k => LTE (slot + k) (locCount a)} laid fits) in
-            decodeLocal (locAt a (natToFinLT slot {prf = fst own})) l idx s (transitive held within)
-  decodeAt a s m acc b within slot fits (SRef nt n) laid held
-      = let 0 own = ownSlot (replace {p = \k => LTE (slot + k) (locCount a)} laid fits) in
-            Ref (locAt a (natToFinLT slot {prf = fst own})) nt n
-  decodeAt a s m acc b within slot fits (SMeta n i xs) laid held
-      = let 0 own = ownSlot (replace {p = \k => LTE (slot + k) (locCount a)} laid fits)
-            loc = locAt a (natToFinLT slot {prf = fst own})
-            args = decodeAll a s m acc b within xs (onlySmaller laid) held (S slot) (snd own) in
-            maybe (apply loc (Ref loc Func n) args) (\at => Meta loc n at args) i
-  decodeAt a s m acc b within slot fits (SBind x bnd sc) laid held
-      = let 0 own = ownSlot (replace {p = \k => LTE (slot + k) (locCount a)} laid fits)
-            0 ps = twoParts {o = S slot} (snd own) in
-            Bind (locAt a (natToFinLT slot {prf = fst own})) x
-                 (decodeBinder a s m acc b within bnd (firstSmaller laid) (fst held) (S slot) (fst ps))
-                 (decodeChild {vars = x :: vars} a (suc s) m acc sc (secondSmaller laid)
-                              (S slot + binderSlots (sizeAt a) bnd) (snd ps)
-                              (replace {p = LTE (boundAt a sc)} (sym (sizeSuc {x} s))
-                                       (transitive (snd held) (LTESucc within))))
-  decodeAt a s m acc b within slot fits (SApp f x) laid held
-      = let 0 own = ownSlot (replace {p = \k => LTE (slot + k) (locCount a)} laid fits)
-            0 ps = twoParts {o = S slot} (snd own) in
-            App (locAt a (natToFinLT slot {prf = fst own}))
-                (decodeChild a s m acc f (firstSmaller laid) (S slot) (fst ps) (transitive (fst held) within))
-                (decodeChild a s m acc x (secondSmaller laid) (S slot + sizeAt a f) (snd ps)
-                             (transitive (snd held) within))
-  decodeAt a s m acc b within slot fits (SAs u p t) laid held
-      = let 0 own = ownSlot (replace {p = \k => LTE (slot + k) (locCount a)} laid fits)
-            0 ps = twoParts {o = S slot} (snd own) in
-            As (locAt a (natToFinLT slot {prf = fst own})) u
-               (decodeChild a s m acc p (firstSmaller laid) (S slot) (fst ps) (transitive (fst held) within))
-               (decodeChild a s m acc t (secondSmaller laid) (S slot + sizeAt a p) (snd ps)
-                            (transitive (snd held) within))
-  decodeAt a s m acc b within slot fits (SDelayed r t) laid held
-      = let 0 own = ownSlot (replace {p = \k => LTE (slot + k) (locCount a)} laid fits) in
-            TDelayed (locAt a (natToFinLT slot {prf = fst own})) r
-                     (decodeChild a s m acc t (onlySmaller laid) (S slot) (snd own) (transitive held within))
-  decodeAt a s m acc b within slot fits (SDelay d ty t) laid held
-      = let 0 own = ownSlot (replace {p = \k => LTE (slot + k) (locCount a)} laid fits)
-            0 ps = twoParts {o = S slot} (snd own) in
-            TDelay (locAt a (natToFinLT slot {prf = fst own})) d
-                   (decodeChild a s m acc ty (firstSmaller laid) (S slot) (fst ps) (transitive (fst held) within))
-                   (decodeChild a s m acc t (secondSmaller laid) (S slot + sizeAt a ty) (snd ps)
-                                (transitive (snd held) within))
-  decodeAt a s m acc b within slot fits (SForce r t) laid held
-      = let 0 own = ownSlot (replace {p = \k => LTE (slot + k) (locCount a)} laid fits) in
-            TForce (locAt a (natToFinLT slot {prf = fst own})) r
-                   (decodeChild a s m acc t (onlySmaller laid) (S slot) (snd own) (transitive held within))
-  decodeAt a s m acc b within slot fits (SPrim k) laid held
-      = let 0 own = ownSlot (replace {p = \k => LTE (slot + k) (locCount a)} laid fits) in
-            PrimVal (locAt a (natToFinLT slot {prf = fst own})) k
-  decodeAt a s m acc b within slot fits (SErased Placeholder) laid held
-      = let 0 own = ownSlot (replace {p = \k => LTE (slot + k) (locCount a)} laid fits) in
-            Erased (locAt a (natToFinLT slot {prf = fst own})) Placeholder
-  decodeAt a s m acc b within slot fits (SErased Impossible) laid held
-      = let 0 own = ownSlot (replace {p = \k => LTE (slot + k) (locCount a)} laid fits) in
-            Erased (locAt a (natToFinLT slot {prf = fst own})) Impossible
-  decodeAt a s m acc b within slot fits (SErased (Dotted t)) laid held
-      = let 0 own = ownSlot (replace {p = \k => LTE (slot + k) (locCount a)} laid fits) in
-            Erased (locAt a (natToFinLT slot {prf = fst own}))
-                   (Dotted (decodeChild a s m acc t (onlySmaller laid) (S slot) (snd own)
-                                        (transitive held within)))
-  decodeAt a s m acc b within slot fits (SType u) laid held
-      = let 0 own = ownSlot (replace {p = \k => LTE (slot + k) (locCount a)} laid fits) in
-            TType (locAt a (natToFinLT slot {prf = fst own})) u
+  decodeAt : (a : Places) -> (0 vars : Scope) -> (0 _ : LTE b (length vars)) ->
+             FC -> (nd : NodeOf Stored) -> Rest a b (heldBy nd) r -> (Term vars, After a r)
+  decodeAt a vars scoped fc (SLocal l idx) l'
+      = let 0 below = transitive (firstVar l'.laid) scoped in
+            (Local {name = nameBelow (hasLength vars) below} fc l idx (inScope (hasLength vars) below), past (MkRest l'.slot l'.m (afterVar l'.laid) l'.fits))
+  decodeAt a vars scoped fc (SRef nt n) l = (Ref fc nt n, past l)
+  decodeAt a vars scoped fc (SMeta n i cs) l
+      = let (args, l) = decodeAll a vars cs scoped [] l in
+            (maybe (apply fc (Ref fc Func n) args) (\at => Meta fc n at args) i, past l)
+  decodeAt a vars scoped fc (SBind x bnd sc) (MkRest slot m laid fits)
+      = let 0 rest = afterLoc laid
+            0 own = ownSlot (replace {p = \k => LTE (slot + (k + r)) (locCount a)} (snd (snd rest)) fits)
+            (b, l) = decodeBinder a vars (locAt a slot (fst own)) bnd scoped (MkRest (S slot) (fst rest) (fst (snd rest)) (snd own))
+            (t, l) = decodeChild a (x :: vars) 1 sc (LTESucc scoped) l in (Bind fc x b t, past l)
+  decodeAt a vars scoped fc (SApp f x) l
+      = let (f, l) = decodeChild a vars 0 f scoped l
+            (x, l) = decodeChild a vars 0 x scoped l in (App fc f x, past l)
+  decodeAt a vars scoped fc (SAs u p t) l
+      = let (p, l) = decodeChild a vars 0 p scoped l
+            (t, l) = decodeChild a vars 0 t scoped l in (As fc u p t, past l)
+  decodeAt a vars scoped fc (SDelayed r t) l = let (t, l) = decodeChild a vars 0 t scoped l in (TDelayed fc r t, past l)
+  decodeAt a vars scoped fc (SDelay d ty t) l
+      = let (ty, l) = decodeChild a vars 0 ty scoped l
+            (t, l) = decodeChild a vars 0 t scoped l in (TDelay fc d ty t, past l)
+  decodeAt a vars scoped fc (SForce r t) l = let (t, l) = decodeChild a vars 0 t scoped l in (TForce fc r t, past l)
+  decodeAt a vars scoped fc (SPrim k) l = (PrimVal fc k, past l)
+  decodeAt a vars scoped fc (SErased Placeholder) l = (Erased fc Placeholder, past l)
+  decodeAt a vars scoped fc (SErased Impossible) l = (Erased fc Impossible, past l)
+  decodeAt a vars scoped fc (SErased (Dotted t)) l = let (t, l) = decodeChild a vars 0 t scoped l in (Erased fc (Dotted t), past l)
+  decodeAt a vars scoped fc (SType u) l = (TType fc u, past l)
 
 ||| The term a root stands for, with its locations, in its own scope.
 export
 decode : (0 _ : SizeOf vars) -> Root vars -> Term vars
-decode s (MkRoot a c slot fits scoped)
-    = decodeNode a s c (wellFounded (sizeAt a c)) slot fits
-                 (replace {p = LTE (boundAt a c)} (sym (atLength s)) scoped)
+decode {vars} _ (MkRoot a c slot laid fits scoped)
+    = fst (decodeNode {r = 0} a vars c laid scoped slot
+                      (replace {p = \k => LTE (slot + k) (locCount a)} (sym (plusZeroRightNeutral _)) fits))
 
 export
 {vars : _} -> Show (Root vars) where
@@ -1116,32 +996,20 @@ resultHead tm = case getFn tm of
                      _ => HeadOther
 
 -- The head of an application's spine and of a type's result, read off the
--- nodes without decoding them, each step to a child with fewer location
--- slots, as the arena holds.
-mutual
-  spineHead : (a : Arena) -> (c : Fin (nodeCount a)) -> (0 _ : Accessible LT (sizeAt a c)) -> ResultHead
-  spineHead a c acc = spineAt a (sizeAt a c) acc (nodeAt a c) (sized a c)
+-- nodes without decoding them.
+spineHead : Stored -> ResultHead
+spineHead (Link (SApp f _)) = spineHead f
+spineHead (Link (SRef (TyCon _) tn)) = HeadFamily tn
+spineHead _ = HeadOther
 
-  spineAt : (a : Arena) -> (0 m : Nat) -> (0 _ : Accessible LT m) -> (nd : Node (nodeCount a)) ->
-            (0 _ : m = S (partSlots (sizeAt a) nd)) -> ResultHead
-  spineAt a m (Access rec) (SApp f _) laid = spineHead a f (rec (sizeAt a f) (firstSmaller laid))
-  spineAt a m acc (SRef (TyCon _) tn) _ = HeadFamily tn
-  spineAt a m acc _ _ = HeadOther
-
-mutual
-  afterPis : (a : Arena) -> (c : Fin (nodeCount a)) -> (0 _ : Accessible LT (sizeAt a c)) -> ResultHead
-  afterPis a c acc = pisAt a (sizeAt a c) acc (nodeAt a c) (sized a c)
-
-  pisAt : (a : Arena) -> (0 m : Nat) -> (0 _ : Accessible LT m) -> (nd : Node (nodeCount a)) ->
-          (0 _ : m = S (partSlots (sizeAt a) nd)) -> ResultHead
-  pisAt a m (Access rec) (SBind _ b@(BPi {}) sc) laid
-      = afterPis a sc (rec (sizeAt a sc) (secondSmaller {x = binderSlots (sizeAt a) b} laid))
-  pisAt a m acc (SType _) _ = HeadUniverse
-  pisAt a m acc (SRef Func n) _ = HeadAlias n
-  pisAt a m acc nd laid = spineAt a m acc nd laid
+afterPis : Stored -> ResultHead
+afterPis (Link (SBind _ (BPi _ _ _) sc)) = afterPis sc
+afterPis (Link (SType _)) = HeadUniverse
+afterPis (Link (SRef Func n)) = HeadAlias n
+afterPis c = spineHead c
 
 ||| What a stored type computes, as `resultHead` says of the live one, read
 ||| off its nodes without decoding it.
 export
 storedHead : Root vars -> ResultHead
-storedHead (MkRoot a c _ _ _) = afterPis a c (wellFounded (sizeAt a c))
+storedHead (MkRoot _ c _ _ _ _) = afterPis c
