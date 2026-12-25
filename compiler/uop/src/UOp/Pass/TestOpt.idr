@@ -327,22 +327,20 @@ checkEvalContracts = do
     | _ => Left (Broken "runFnChecked must detect unconsumed TRMC holes")
   f2 <- assertOk "SIToFP 2" (evalCast CastSIToFP TF64 (mkVBits W64 Signed 2))
   f3 <- assertOk "SIToFP 3" (evalCast CastSIToFP TF64 (mkVBits W64 Signed 3))
-  f4 <- assertOk "SIToFP 4" (evalCast CastSIToFP TF64 (mkVBits W64 Signed 4))
-  f10 <- assertOk "FMA 2*3+4" (evalAlu AluFma TF64 [f2, f3, f4])
-  i10 <- assertOk "FPToSI 10" (evalCast CastFPToSI i64Ty f10)
+  fused <- assertOk "FMA" (evalAlu AluFma TF64 [VF64 0x3FF0000000000001, VF64 0x3FEFFFFFFFFFFFFE, VF64 0xBFF0000000000000])
   lut <- assertOk "Lut4 nibble 2" (evalAlu AluLut4 (TInt W64 Unsigned) [mkVBits W8 Unsigned 2, mkVBits W64 Unsigned 0x0000000000000B00])
   acBool <- assertOk "AcOp bool xor" (evalAcOp AcXor (VBool True) (VBool False))
   acF64  <- assertOk "AcOp f64 add"  (evalAcOp AcAdd f2 f3)
   acF64I <- assertOk "FPToSI 5"      (evalCast CastFPToSI i64Ty acF64)
-  _ <- assertEq "FMA/Lut4/AcOp roundtrip, width/non-finite rejection, and VBits normalization"
-         (mkVBits W64 Signed 10,
+  _ <- assertEq "FMA rounds once, Lut4/AcOp roundtrip, width/non-finite rejection, and VBits normalization"
+         (VF64 0xB970000000000000,
           mkVBits W64 Unsigned 0xB,
           VBool True,
           mkVBits W64 Signed 5,
           Just (FaultMismatch (MismatchAcOp AcAdd)),
           Just (FaultMismatch (MismatchCastNonFinite CastFPToSI)),
           mkVBits W8 Unsigned 1)
-         (i10,
+         (fused,
           lut,
           acBool,
           acF64I,

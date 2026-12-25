@@ -22,10 +22,10 @@ import UOp.Emit.LLVM.Constants
 %hide Prelude.(>>)
 %default total
 
--- 1. Exact IEEE-754 Float Constant Formatting & Narrowing (RNE)
+-- 1. Binary64 constants
 
-hexBits : Nat -> Bits64 -> String
-hexBits nDigs x = pack (go nDigs [])
+hexBits : Bits64 -> String
+hexBits x = pack (go 16 [])
   where
     go : Nat -> List Char -> List Char
     go Z acc = acc
@@ -33,66 +33,6 @@ hexBits nDigs x = pack (go nDigs [])
       let sh : Bits64 = cast (k * 4)
           nib : Bits8 = cast (prim__and_Bits64 (prim__shr_Bits64 x sh) 15)
       in go k (acc ++ [hexNibble nib])
-
--- Exact IEEE-754 binary64 -> (expBits, mantBits) round-to-nearest-even conversion
--- covering f32 (8, 23), f16 (5, 10), and bf16 (8, 7).
-f64ToSmallFloat : (eb : Nat) -> (mb : Nat) -> Bits64 -> Bits64
-f64ToSmallFloat eb mb bits =
-  let shl : Bits64 -> Nat -> Bits64
-      shl v s = prim__shl_Bits64 v (cast s)
-      shr : Bits64 -> Nat -> Bits64
-      shr v s = prim__shr_Bits64 v (cast s)
-      sign   = shr bits 63
-      e64    = prim__and_Bits64 (shr bits 52) 0x7FF
-      m64    = prim__and_Bits64 bits 0xFFFFFFFFFFFFF
-      tot    = eb + mb
-      bias   = the Integer (cast (shl 1 (minus eb 1))) - 1
-      maxExp = the Integer (cast (shl 1 eb)) - 1
-      drop   = minus 52 mb
-      sBit   = shl sign tot
-      infVal = prim__or_Bits64 sBit (shl (cast maxExp) mb)
-  in if e64 == 0x7FF then
-       if m64 == 0 then infVal
-       else prim__or_Bits64 infVal (prim__or_Bits64 (shl 1 (minus mb 1)) (shr m64 drop))
-     else if e64 == 0 then sBit
-     else
-       let newExp = (the Integer (cast e64) - 1023) + bias
-       in if newExp >= maxExp then infVal
-          else if newExp > 0 then
-            let mant = shr m64 drop
-                rem  = prim__and_Bits64 m64 (shl 1 drop - 1)
-                half = shl 1 (minus drop 1)
-                up   = rem > half || (rem == half && prim__and_Bits64 mant 1 == 1)
-                m1   = mant + (if up then 1 else 0)
-            in if m1 >= shl 1 mb then
-                 let e1 = newExp + 1
-                 in if e1 >= maxExp then infVal else prim__or_Bits64 sBit (shl (cast e1) mb)
-               else prim__or_Bits64 sBit (prim__or_Bits64 (shl (cast newExp) mb) m1)
-          else
-            let shift = the Nat (cast (1 - newExp))
-            in if shift > S mb then sBit
-               else
-                 let sig  = prim__or_Bits64 (shl 1 52) m64
-                     tsh  = drop + shift
-                     mant = shr sig tsh
-                     rem  = prim__and_Bits64 sig (shl 1 tsh - 1)
-                     half = shl 1 (minus tsh 1)
-                     up   = rem > half || (rem == half && prim__and_Bits64 mant 1 == 1)
-                     m1   = mant + (if up then 1 else 0)
-                 in prim__or_Bits64 sBit m1
-
-public export emitFloatConst : Ty -> Bits64 -> LlvmVal
-emitFloatConst TF64 bits = mkConst lF64 ("0x" ++ hexBits 16 bits)
-emitFloatConst TF32 bits =
-  let b32 = if prim__shr_Bits64 bits 32 /= 0 then f64ToSmallFloat 8 23 bits else prim__and_Bits64 bits 0xFFFFFFFF
-  in mkConst lF32 ("bitcast (i32 " ++ show (cast {to = Integer} b32) ++ " to float)")
-emitFloatConst TF16 bits =
-  let b16 = if prim__shr_Bits64 bits 16 /= 0 then f64ToSmallFloat 5 10 bits else prim__and_Bits64 bits 0xFFFF
-  in mkConst lF16 ("0xH" ++ hexBits 4 b16)
-emitFloatConst TBF16 bits =
-  let b16 = if prim__shr_Bits64 bits 16 /= 0 then f64ToSmallFloat 8 7 bits else prim__and_Bits64 bits 0xFFFF
-  in mkConst lBF16 ("0xR" ++ hexBits 4 b16)
-emitFloatConst _ bits = mkConst lF64 ("0x" ++ hexBits 16 bits)
 
 -- 2. Min/Max, Total Shifts, and Euclidean Division
 
@@ -146,7 +86,7 @@ emitConst ctx nd cv = case cv of
   CBits _ _ n   => case llvmTy ctx.mod.layouts nd.ty of
     LInt bw => pure (makeMaskedIntConst bw n)
     _       => pure unitVal
-  CF64 bits     => pure (emitFloatConst nd.ty bits)
+  CF64 bits     => pure (mkConst lF64 ("0x" ++ hexBits bits))
   CChar c       => pure (ci32 (cast (ord c)))
   CFin b v      => pure (mkConstInt (widthBits (finBoundWidth b)) (cast v))
   CBig n        => emitBigIntConst ctx.mod n

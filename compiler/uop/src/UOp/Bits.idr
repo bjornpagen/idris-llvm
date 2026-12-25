@@ -312,10 +312,6 @@ shr64 : Nat -> Bits64 -> Bits64
 shr64 Z     v = v
 shr64 (S k) v = shr64 k (shiftR v 1)
 
-shl64 : Nat -> Bits64 -> Bits64
-shl64 Z     v = v
-shl64 (S k) v = shl64 k (shiftL v 1)
-
 clz64 : Bits64 -> Integer
 clz64 v =
   if v == 0 then 64
@@ -371,11 +367,9 @@ bitBswap W64 a =
 public export
 bitRotl : Width -> Integer -> Integer -> Integer
 bitRotl w a b =
-  let bw : Integer = cast (widthBits w)
-      k  : Nat     = cast (maskBits w b `mod` bw)
-      v  = toBits64 w a
-  in if k == 0 then fromBits64 w v
-     else fromBits64 w (shl64 k v .|. shr64 (minus (widthBits w) k) v)
+  let bw = widthBits w
+      v  = shiftL (maskBits w a) (cast (maskBits w b `mod` cast bw))
+  in maskBits w (v + shiftR v bw)
 
 ||| Exact high half of widening multiplication (`(a * b) >> widthBits w`).
 ||| Integer division by the positive radix already rounds negative products down.
@@ -500,17 +494,13 @@ public export
 bitEuclidMod : Width -> Integer -> Integer -> Integer
 bitEuclidMod w a b = snd (bitEuclidDivMod w a b)
 
-pow2 : Nat -> Integer
-pow2 Z     = 1
-pow2 (S k) = 2 * pow2 k
-
 ||| Total logical left shift by an unsigned shift count.
 movedLeft : Width -> Integer -> Integer -> Integer
 movedLeft w a places =
   let bw : Integer = cast (widthBits w)
       p = maskBits w places
   in if p >= bw then 0
-     else maskBits w (maskBits w a * pow2 (cast p))
+     else maskBits w (maskBits w a * shiftL 1 (cast p))
 
 ||| Total right shift by an unsigned shift count (arithmetic if `Signed`, logical if `Unsigned`).
 movedRight : Width -> Signedness -> Integer -> Integer -> Integer
@@ -518,14 +508,14 @@ movedRight w Unsigned a places =
   let bw : Integer = cast (widthBits w)
       p = maskBits w places
   in if p >= bw then 0
-     else maskBits w (maskBits w a `div` pow2 (cast p))
+     else maskBits w (maskBits w a `div` shiftL 1 (cast p))
 movedRight w Signed a places =
   let bw : Integer = cast (widthBits w)
       p = maskBits w places
       sa = toSigned w a
   in if p >= bw then
        if sa < 0 then maskBits w (-1) else 0
-     else maskBits w (sa `div` pow2 (cast p))
+     else maskBits w (sa `div` shiftL 1 (cast p))
 
 ||| Total Idris shift matching runtime/rust/numeric/.
 ||| Negative signed shift amounts reverse direction; `INT_MIN` shifts out everything.
@@ -673,6 +663,65 @@ f64NegInfBits = 0xFFF0000000000000
 public export
 f64QuietNaNBits : Bits64
 f64QuietNaNBits = 0x7FF8000000000000
+
+||| A binary format: its stored fraction bits, its sign bit, and the unit
+||| `2^-unit`, its least subnormal, of which each finite value is a multiple.
+export
+record Format where
+  constructor MkFormat
+  frac, unit : Nat
+  sign : Integer
+
+export
+binary16, bfloat16, binary32, binary64 : Format
+binary16 = MkFormat 10   24 0x8000
+bfloat16 = MkFormat  7  133 0x8000
+binary32 = MkFormat 23  149 0x80000000
+binary64 = MkFormat 52 1074 0x8000000000000000
+
+infOf : Format -> Integer
+infOf f = f.sign - shiftL 1 f.frac
+
+export
+unitsOf : Format -> Integer -> Integer
+unitsOf f x =
+  let size = x `mod` f.sign
+      one = shiftL 1 f.frac
+      scale = integerToNat (shiftR size f.frac)
+      n = if scale == 0 then size else shiftL (size `mod` one + one) (minus scale 1)
+  in if x >= f.sign then negate n else n
+
+||| The bits of `n / 2^scale`, rounded once with a tie to even. `below` is
+||| the sign of a zero `n`. Consecutive patterns are consecutive values, so
+||| a carry out of the fraction needs no case of its own.
+||| A number beyond the listed powers is infinite in every format here.
+export
+roundBits : Format -> (below : Bool) -> (n : Integer) -> (scale : Nat) -> Integer
+roundBits f below n scale =
+  let size = shiftL (abs n) (S f.unit)
+      lead = foldl (\k, d => if shiftR size (k + d) == 0 then k else k + d) 0
+               [4096, 2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1]
+      cut = max scale (minus lead (S f.frac))
+      odd = shiftR size (S cut) `mod` 2
+      near = shiftR (size + shiftL 1 cut - 1 + odd) (S cut) + shiftL (natToInteger (minus cut scale)) f.frac
+  in (if n < 0 || (n == 0 && below) then f.sign else 0) + min (infOf f) near
+
+||| `a * b + c` rounded once.
+export
+fusedBits : Format -> (a, b, c : Integer) -> Integer
+fusedBits f a b c =
+  let inf = infOf f
+      nan = inf + shiftL 1 (minus f.frac 1)
+      size : Integer -> Integer
+      size x = x `mod` f.sign
+      flips = (a >= f.sign) /= (b >= f.sign)
+      units = unitsOf f
+  in if size a > inf || size b > inf || size c > inf then nan
+     else if size a == inf || size b == inf then
+       if size a == 0 || size b == 0 || (size c == inf && (c >= f.sign) /= flips) then nan
+       else if flips then f.sign + inf else inf
+     else if size c == inf then c
+     else roundBits f (flips && c >= f.sign) (units a * units b + shiftL (units c) f.unit) (f.unit + f.unit)
 
 public export
 0 maskZero : (w : Width) -> maskBits w 0 = 0

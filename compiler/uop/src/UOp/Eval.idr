@@ -1485,7 +1485,10 @@ evalAluExtra AluFLe   _ [VF64 a, VF64 b] =
 evalAluExtra AluMin   _ [VF64 a, VF64 b] = Right (VF64 (f64MinBits a b))
 evalAluExtra AluMax   _ [VF64 a, VF64 b] = Right (VF64 (f64MaxBits a b))
 evalAluExtra AluFma   _ [VF64 a, VF64 b, VF64 c] =
-  Right (VF64 (doubleToF64Bits (f64BitsToDouble a * f64BitsToDouble b + f64BitsToDouble c)))
+  Right (VF64 (cast (fusedBits binary64 (cast a) (cast b) (cast c))))
+evalAluExtra AluFma   _ [VF32 a, VF32 b, VF32 c] = Right (VF32 (cast (fusedBits binary32 (cast a) (cast b) (cast c))))
+evalAluExtra AluFma   _ [VF16 a, VF16 b, VF16 c] = Right (VF16 (cast (fusedBits binary16 (cast a) (cast b) (cast c))))
+evalAluExtra AluFma   _ [VBF16 a, VBF16 b, VBF16 c] = Right (VBF16 (cast (fusedBits bfloat16 (cast a) (cast b) (cast c))))
 evalAluExtra AluLut4 (TInt wDst sDst) [VBits wIdx _ idx, VBits wTbl _ tbl] =
   if widthBits wIdx <= widthBits wTbl && widthBits wDst <= widthBits wTbl
     then evalLut4 wTbl wDst sDst idx tbl
