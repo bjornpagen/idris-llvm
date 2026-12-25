@@ -38,7 +38,6 @@ static idris_rt_header *header(const void *o) { return (idris_rt_header *)o; }
 static uint32_t count(const void *o) { return header(o)->count; }
 static uint64_t live(void) { return prop_held(); }
 static void **slot(void *cell, size_t offset) { return (void **)((char *)cell + offset); }
-static void *word(int64_t small) { return (void *)(uintptr_t)((uint64_t)small << 1 | 1); }
 static const idris_rt_str *text(const char *s) { return idris_rt_str_from_utf8(s, strlen(s)); }
 
 /* A box of `objs` object slots and one plain word after them. */
@@ -71,7 +70,7 @@ static idris_rt_header persistentNil = {0, 0};
 
 /* Each kind of counted word's entry on the words its kind admits besides a
  * counted cell, which it leaves alone: static data for every kind, NULL for
- * a cell or NULL, a small big for a big. */
+ * a cell or NULL. */
 static void noOps(void) {
   void *statics[] = {&persistentCons, &persistentNil};
   uint64_t before = live();
@@ -80,26 +79,17 @@ static void noOps(void) {
     void *o = statics[i];
     idris_rt_inc_cell(o);
     never = never && !idris_rt_last_cell(o) && !idris_rt_last_cell(o);
-    idris_rt_inc_maybe_cell(o);
     never = never && !idris_rt_last_maybe_cell(o);
-    idris_rt_inc_big((idris_rt_big)(uintptr_t)o);
-    never = never && !idris_rt_last_big((idris_rt_big)(uintptr_t)o);
   }
-  idris_rt_inc_maybe_cell(NULL);
   never = never && !idris_rt_last_maybe_cell(NULL);
-  void *smalls[] = {word(21), word(-4)};
-  for (size_t i = 0; i < sizeof smalls / sizeof smalls[0]; ++i) {
-    idris_rt_inc_big((idris_rt_big)(uintptr_t)smalls[i]);
-    never = never && !idris_rt_last_big((idris_rt_big)(uintptr_t)smalls[i]);
-  }
-  check(never, "no kind's last is true of NULL, a small big or static data");
+  check(never, "no kind's last is true of NULL or static data");
   check(!idris_rt_is_unique(&persistentCons.header) && !idris_rt_is_unique(&persistentNil),
         "static data is not exclusive");
   check(persistentCons.header.count == 0 && persistentNil.count == 0,
         "static data keeps count 0 through every kind's inc and dec");
   check(persistentCons.header.info == (1u | 1u << 16) && persistentCons.head == 7,
         "static data is not written");
-  check(live() == before, "NULL, small bigs and static data are no cells held");
+  check(live() == before, "NULL and static data are no cells held");
 }
 
 static void balance(void) {

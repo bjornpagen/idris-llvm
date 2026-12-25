@@ -81,6 +81,7 @@ pub(crate) unsafe fn reallocate(block: *mut u8, size: usize) -> *mut u8 {
 #[cfg(not(idris_rt_checked))]
 pub(super) mod cache {
     use super::{Local, current, heap, release_on};
+    use crate::memory::counting::idris_rt_last_maybe_cell;
     use core::ptr;
 
     const BINS: usize = 16;
@@ -180,18 +181,10 @@ pub(super) mod cache {
                 cell.cast::<*mut u8>().write(head);
                 head = cell;
                 count += 1;
-                if next.is_null() {
+                if !idris_rt_last_maybe_cell(next) {
                     break;
                 }
-                let rc = next.cast::<u32>().read();
-                if rc == 1 {
-                    cell = next;
-                    continue;
-                }
-                if rc.wrapping_sub(2) < u32::MAX - 2 {
-                    next.cast::<u32>().write(rc - 1);
-                }
-                break;
+                cell = next;
             }
             (*bin).head = head;
             (*bin).count = count;

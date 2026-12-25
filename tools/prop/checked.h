@@ -43,8 +43,8 @@ inline void prop_drop_cell(const void *o) {
 }
 
 inline void prop_drop_big(idris_rt_big b) {
-  if (idris_rt_last_big(b))
-    idris_rt_free_token(reinterpret_cast<idris_rt_header *>(static_cast<uintptr_t>(b)));
+  if (!idris_rt_word_is_small(b))
+    prop_drop_cell(reinterpret_cast<const void *>(static_cast<uintptr_t>(b)));
 }
 
 inline void prop_drop_any(const void *o) {
@@ -76,8 +76,8 @@ static inline void prop_drop_cell(const void *o) {
 }
 
 static inline void prop_drop_big(idris_rt_big b) {
-  if (idris_rt_last_big(b))
-    idris_rt_free_token((idris_rt_header *)(uintptr_t)b);
+  if (!idris_rt_word_is_small(b))
+    prop_drop_cell((const void *)(uintptr_t)b);
 }
 
 static inline void prop_drop_any(const void *o) {

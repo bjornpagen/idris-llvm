@@ -6,7 +6,6 @@
 use super::{Header, free_cell};
 #[cfg(idris_rt_checked)]
 use crate::end;
-use core::ptr;
 
 #[inline(always)]
 unsafe fn count(cell: *mut Header) -> u32 {
@@ -28,16 +27,11 @@ unsafe fn claimed(_cell: *mut Header) {
     }
 }
 
-#[inline(always)]
-fn counted(n: u32) -> bool {
-    n.wrapping_sub(1) < u32::MAX - 1
-}
-
 #[unsafe(export_name = "idris_rt_inc_cell")]
 pub(crate) unsafe extern "C" fn inc_cell(cell: *mut u8) {
     let cell = cell.cast::<Header>();
     let n = unsafe { count(cell) };
-    if counted(n) {
+    if n.wrapping_sub(1) < u32::MAX - 1 {
         unsafe { (*cell).count = n + 1 };
     }
 }
@@ -64,27 +58,8 @@ pub(crate) unsafe fn drop_leaf(cell: *mut u8) {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_inc_maybe_cell(word: *mut u8) {
-    if !word.is_null() {
-        unsafe { inc_cell(word) };
-    }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_last_maybe_cell(word: *mut u8) -> bool {
+pub(super) unsafe extern "C" fn idris_rt_last_maybe_cell(word: *mut u8) -> bool {
     !word.is_null() && unsafe { idris_rt_last_cell(word) }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_inc_big(word: i64) {
-    if word & 1 == 0 {
-        unsafe { inc_cell(ptr::with_exposed_provenance_mut(word as usize)) };
-    }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_last_big(word: i64) -> bool {
-    word & 1 == 0 && unsafe { idris_rt_last_cell(ptr::with_exposed_provenance_mut(word as usize)) }
 }
 
 #[unsafe(no_mangle)]
@@ -93,11 +68,8 @@ unsafe extern "C" fn idris_rt_is_unique(cell: *mut Header) -> bool {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_unshare(cell: *mut Header) {
-    let n = unsafe { count(cell) };
-    if counted(n) {
-        unsafe { (*cell).count = n - 1 };
-    }
+unsafe extern "C" fn idris_rt_unshare(cell: *mut u8) {
+    unsafe { idris_rt_last_cell(cell) };
 }
 
 #[inline(never)]
@@ -159,7 +131,7 @@ unsafe extern "C" fn idris_rt_free_spine(mut cell: *mut u8, next_off: i64, size:
     loop {
         let next = unsafe { cell.add(off).cast::<*mut u8>().read() };
         unsafe { idris_rt_free_sized(cell.cast(), size) };
-        if next.is_null() || !unsafe { idris_rt_last_cell(next) } {
+        if !unsafe { idris_rt_last_maybe_cell(next) } {
             break;
         }
         cell = next;

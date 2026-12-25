@@ -205,16 +205,10 @@ void idris_rt_io_handle_free(int64_t handle);
 IDRIS_RT_FRESH idris_rt_header * idris_rt_cell(int64_t size);
 // one more owned reference to a word of its kind
 void idris_rt_inc_cell(idris_rt_header *word);
-// one more owned reference to a word of its kind
-void idris_rt_inc_maybe_cell(idris_rt_header *word);
-// one more owned reference to a word of its kind
-void idris_rt_inc_big(idris_rt_big word);
 // one owned reference less to a word of its kind: true when it was the last, the cell then dead and nothing it holds released
 bool idris_rt_last_cell(idris_rt_header *word);
 // one owned reference less to a word of its kind: true when it was the last, the cell then dead and nothing it holds released
 bool idris_rt_last_maybe_cell(idris_rt_header *word);
-// one owned reference less to a word of its kind: true when it was the last, the cell then dead and nothing it holds released
-bool idris_rt_last_big(idris_rt_big word);
 // whether a counted cell holds the only reference to itself: its count is 1
 bool idris_rt_is_unique(const idris_rt_header *cell);
 // one reference less to a cell found shared, never its last

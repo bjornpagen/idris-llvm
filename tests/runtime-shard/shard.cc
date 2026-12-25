@@ -84,8 +84,9 @@ idris_rt_big makeBig(uint64_t seed, size_t limbs, bool negative) noexcept {
 }
 
 void releaseBig(idris_rt_big b) noexcept {
-  if (idris_rt_last_big(b)) {
-    idris_rt_free_token(reinterpret_cast<idris_rt_header *>(b));
+  auto *hdr = reinterpret_cast<idris_rt_header *>(b);
+  if (!idris_rt_word_is_small(b) && idris_rt_last_cell(hdr)) {
+    idris_rt_free_token(hdr);
   }
 }
 
@@ -647,7 +648,7 @@ void verifyAndFreePayload(uint64_t word, uint64_t seed, OwnershipCtx *ctx) noexc
     ctx->errors.fetch_add(1, std::memory_order_relaxed);
   }
   releaseBig(ref);
-  if (!idris_rt_last_big(b)) {
+  if (!idris_rt_last_cell(hdr)) {
     ctx->errors.fetch_add(1, std::memory_order_relaxed);
   }
   idris_rt_free_token(hdr);
