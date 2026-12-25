@@ -452,7 +452,7 @@ isStrictlyLinearTy (TProd ts) = linear ts
     linear (t :: rest) = isStrictlyLinearTy t || linear rest
 isStrictlyLinearTy _            = False
 
--- Niche decoding & count-free sentinel model
+-- Niche decoding
 
 -- A constructor with no payload uses its tag as the word. When the
 -- payload is last, its tag is already the exclusive bound on atoms.
@@ -464,25 +464,6 @@ public export
 decodeNicheWord : (payload, atoms, word : Nat) -> Nat
 decodeNicheWord payload atoms word =
   if word < atomLimit payload atoms then word else payload
-
-public export
-isEvenNat : Nat -> Bool
-isEvenNat Z         = True
-isEvenNat (S Z)     = False
-isEvenNat (S (S k)) = isEvenNat k
-
-||| Count-free word predicate matching the runtime RC model:
-||| `0`, `1`, and odd words (`2k + 1`, small 63-bit Big/Nat) are never counted heap cells.
-public export
-wordHoldsHeapCell : (word : Nat) -> Bool
-wordHoldsHeapCell Z     = False
-wordHoldsHeapCell (S Z) = False
-wordHoldsHeapCell w     = isEvenNat w
-
-||| Saturated (`rc >= sat`) and static (`rc == 0`) headers are never mutated or freed.
-public export
-headerIsCounted : (rc : Nat) -> (saturated : Nat) -> Bool
-headerIsCounted rc sat = rc > 0 && rc < sat
 
 -- Only language storage has a type here. Rust releases are explicit
 -- calls, so the last reference to a cell cannot invoke user code.

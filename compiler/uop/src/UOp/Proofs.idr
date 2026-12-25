@@ -9,7 +9,7 @@
 |||    heap independence and selection on the executable scalar evaluator).
 ||| 4. Perceus heap-conservation & linear capability proofs directly over `UOp.Eval`
 |||    (`swapSlot`, `exchangeSlot`, `resetCell`, `reuseCell`, `fillHole`, `takeHole`).
-||| 5. General niche layout round-trip proofs (arbitrary parameters) + sentinels.
+||| 5. General niche layout round-trip proofs (arbitrary parameters).
 ||| 6. Binary `.uir` wire codec bijections for sub-enums and primitives.
 ||| 7. Phase boundaries and universal `TypeEnv` reachability/closure theorems.
 module UOp.Proofs
@@ -1239,11 +1239,7 @@ public export
   fillHole a v h = Left (FaultDoubleHoleFill a)
 holeDoubleFillFaults h a v0 v prf = rewrite prf in Refl
 
--- 5. General Niche Layout Round-Trip Proofs & Count-Free Sentinels
-
-0 andFalseR : (b : Bool) -> (b && False) = False
-andFalseR False = Refl
-andFalseR True  = Refl
+-- 5. General Niche Layout Round-Trip Proofs
 
 -- The two disjoint domains used by tag extraction and reference counting.
 public export
@@ -1274,37 +1270,6 @@ public export
               (tag < S atoms) = True -> (tag == payload) = False ->
               decodeNicheWord payload atoms tag = tag
 nicheAtom u n tag valid distinct = rewrite atomOrdinal u n tag valid distinct in Refl
-
-public export
-0 nicheZeroUncounted : wordHoldsHeapCell 0 = False
-nicheZeroUncounted = Refl
-
-public export
-0 nicheOneUncounted : wordHoldsHeapCell 1 = False
-nicheOneUncounted = Refl
-
-0 evenDoubleOddFalse : (k : Nat) -> isEvenNat (S (k + k)) = False
-evenDoubleOddFalse Z = Refl
-evenDoubleOddFalse (S k) = rewrite sym (plusSuccRightSucc k k) in evenDoubleOddFalse k
-
-public export
-0 oddSmallBigUncounted : (k : Nat) -> wordHoldsHeapCell (S (k + k)) = False
-oddSmallBigUncounted Z = Refl
-oddSmallBigUncounted (S k) = rewrite sym (plusSuccRightSucc k k) in evenDoubleOddFalse k
-
-public export
-0 staticCountUncounted : (sat : Nat) -> headerIsCounted 0 sat = False
-staticCountUncounted _ = Refl
-
-public export
-0 saturatedCountUncounted : (sat : Nat) -> headerIsCounted sat sat = False
-saturatedCountUncounted Z = Refl
-saturatedCountUncounted (S k) =
-  rewrite ltIrrefl (S k) in rewrite andFalseR (S k > 0) in Refl
-  where
-    ltIrrefl : (n : Nat) -> (n < n) = False
-    ltIrrefl Z = Refl
-    ltIrrefl (S m) = ltIrrefl m
 
 -- 6. Binary `.uir` Wire Codec Bijection Proofs
 

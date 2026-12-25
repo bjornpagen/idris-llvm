@@ -492,3 +492,11 @@ public export
 effectsToBitsElim e =
   eqBoolReflect _ _ $
     allEffectsSound (\x => canEliminate x == (effectsToBits x == 0)) Refl e
+
+||| Totality clears `diverge` (`mustprogress`) but never `crash`: an eager
+||| computation that may crash still has to run.
+public export
+0 totalityPreservesCrash : (e : Effects) -> e.crash = True ->
+                           canEliminate ({ diverge := False } e) = False
+totalityPreservesCrash (MkEffects False True _ _ _) Refl = Refl
+totalityPreservesCrash (MkEffects True  True _ _ _) Refl = Refl

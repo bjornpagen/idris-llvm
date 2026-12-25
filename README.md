@@ -80,8 +80,8 @@ in-place updates are refused with a structured `unsupported` diagnostic giving
 the construct, location, rule and guidance.
 
 The middle end uses `%default total`. Its
-[machine-checked proofs](compiler/uop/src/UOp/Proof/) cover properties of
-memory operations, layouts, arithmetic and device schedules. The
+[machine-checked proofs](compiler/uop/src/UOp/Proof/) cover layouts,
+device targets, tensor maps and quantization. The
 [execution contract](ARCHITECTURE.md) documents the assumptions behind those
 proofs and the remaining trust boundary in LLVM and the runtime.
 
