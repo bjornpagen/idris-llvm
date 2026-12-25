@@ -67,19 +67,18 @@ dispatch ("test" :: args) = do
   Just dir <- getEnv "IDRIS_LLVM_HOSTED" | Nothing => die "missing private compiler"
   let compiler = dir ++ "/exec/idris-llvm"
       packages = dir ++ "/prefix"
-  when full $ do
-    require (GpuGate.run ["--self-test"])
-    require (PackageTest.run compiler packages)
-    require (CheckerTest.run compiler packages)
-    require (CheckerTest.runResident dir)
-    require ((== 0) <$> System.runProcessingOutput putStr "sh tests/harness-cases/run")
+  -- Each runs whatever became of the one before, so none hides the rest.
+  early <- if full then sequence [GpuGate.run ["--self-test"], PackageTest.run compiler packages,
+                                  CheckerTest.run compiler packages, CheckerTest.runResident dir,
+                                  (== 0) <$> System.runProcessingOutput putStr "sh tests/harness-cases/run"]
+                   else pure []
   let suite = ["--suite","tests","--compiler",compiler,"--prefix",packages] ++ args
   putStrLn "Checked runtime"
   checked <- runContracts ("--checked" :: suite)
   release <- if full && not (elem "--checked" args)
                 then putStrLn "Release runtime" *> runContracts suite
                 else pure 0
-  unless (checked == 0 && release == 0) exitFailure
+  unless (all id early && checked == 0 && release == 0) exitFailure
 dispatch [goal] = runBuild goal
 dispatch _ = usage >> exitFailure
 

@@ -118,13 +118,13 @@ testCorruptAndTruncatedTtc budget cli tmp = inDir tmp "corrupt" $ \dir => do
   good <- bytes viaTtc
   let sz : Int = cast (length good)
   when (sz <= 100) (die "short Via.ttc")
-  for_ [4, sz - 4] $ \i => do
+  repaired <- for [4, sz - 4] $ \i => do
     Right buf <- createBufferFromFile viaTtc | Left err => die (show err)
     setBits8 buf i (!(getBits8 buf i) + 1)
     Right () <- writeBufferToFile viaTtc buf sz | Left (err, _) => die (show err)
-    Right (0, _) <- compileReq budget cli dir ["--total"] | _ => die "corrupt Via.ttc rebuild failed"
-    unless (!(bytes viaTtc) == good) (die ("Via.ttc not restored at " ++ show i))
-  pure True
+    Right (0, _) <- compileReq budget cli dir ["--total"] | _ => issue "corrupt" "corrupt Via.ttc rebuild failed"
+    if !(bytes viaTtc) == good then pure True else issue "corrupt" ("Via.ttc not restored at " ++ show i)
+  pure (all id repaired)
 
 -- 4. Option sensitivity (--total, --no-prelude) without touching source timestamps
 testOptionSensitivity : Budget -> List String -> String -> IO Bool
