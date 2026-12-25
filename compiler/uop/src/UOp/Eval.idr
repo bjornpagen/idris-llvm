@@ -1558,6 +1558,7 @@ evalCast op dst v = case literalCast op dst v of
 public export
 checkGuardVal : GuardKind -> List Val -> Either MachineFault Bool
 checkGuardVal GuardNonZero [VBits _ _ word] = Right (rawBits word /= 0)
+checkGuardVal GuardNonZero [VBig n] = Right (n /= 0)
 checkGuardVal GuardInBounds [VBits W64 Signed i, VBits W64 Signed len] =
   let si = toSignedWord W64 i
       sl = toSignedWord W64 len

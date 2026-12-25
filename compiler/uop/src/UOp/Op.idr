@@ -1595,42 +1595,16 @@ public export
 crashTypesOk : CrashCause -> List Ty -> Bool
 crashTypesOk cause ts = maybe False payloadOk (crashPayload cause ts)
 
-||| Compatibility relation between a guard's crash cause and its reported subject type.
+||| A guard may name a cause whose crash accepts what the failed guard reports.
 public export
-data GuardCauseOk : CrashCause -> Ty -> Type where
-  GCDivisionByZero : GuardCauseOk CrashDivisionByZero r
-  GCIndexOutOfBounds : GuardCauseOk CrashIndexOutOfBounds r
-  GCStringIndex : GuardCauseOk CrashStringIndexOutOfRange r
-  GCHeadEmpty : GuardCauseOk CrashHeadOfEmptyString r
-  GCTailEmpty : GuardCauseOk CrashTailOfEmptyString r
-  GCByteRange : GuardCauseOk CrashByteRangeOutsideBuffer r
-  GCNonFiniteCast : GuardCauseOk CrashNonFiniteCast r
-  GCNotAString : GuardCauseOk CrashNotAString r
-  GCNoClauseMatched : GuardCauseOk CrashNoClauseMatched r
-  GCSuspensionSelf : GuardCauseOk CrashSuspensionForcedItself r
-  GCExitStatus : GuardCauseOk CrashExitStatusOutOfRange (TInt W64 Signed)
-  GCPremiseFalse : GuardCauseOk CrashPremiseFalse r
-  GCUserMessage : GuardCauseOk CrashUserMessage TStr
+0 GuardCauseOk : CrashCause -> Ty -> Type
+GuardCauseOk cause r = payloadOk (guardFailure cause r) = True
 
 public export
 decideGuardCauseOk : (cause : CrashCause) -> (r : Ty) -> Maybe (GuardCauseOk cause r)
-decideGuardCauseOk CrashDivisionByZero         _ = Just GCDivisionByZero
-decideGuardCauseOk CrashIndexOutOfBounds       _ = Just GCIndexOutOfBounds
-decideGuardCauseOk CrashStringIndexOutOfRange  _ = Just GCStringIndex
-decideGuardCauseOk CrashHeadOfEmptyString      _ = Just GCHeadEmpty
-decideGuardCauseOk CrashTailOfEmptyString      _ = Just GCTailEmpty
-decideGuardCauseOk CrashByteRangeOutsideBuffer _ = Just GCByteRange
-decideGuardCauseOk CrashNonFiniteCast          _ = Just GCNonFiniteCast
-decideGuardCauseOk CrashNotAString             _ = Just GCNotAString
-decideGuardCauseOk CrashNoClauseMatched        _ = Just GCNoClauseMatched
-decideGuardCauseOk CrashSuspensionForcedItself _ = Just GCSuspensionSelf
-decideGuardCauseOk CrashExitStatusOutOfRange   r = case decEqTy r (TInt W64 Signed) of
-  Yes Refl => Just GCExitStatus
-  No  _    => Nothing
-decideGuardCauseOk CrashPremiseFalse           _ = Just GCPremiseFalse
-decideGuardCauseOk CrashUserMessage            r = case decEqTy r TStr of
-  Yes Refl => Just GCUserMessage
-  No  _    => Nothing
+decideGuardCauseOk cause r with (payloadOk (guardFailure cause r))
+  _ | True  = Just Refl
+  _ | False = Nothing
 
 ||| Strictly typed guard relation (single source of truth for `Typed` and `Arena.verifyFn`).
 ||| `GuardFinite` admits every `IsArithFloat` (`TF16`, `TBF16`, `TF32`, `TF64`).
@@ -1638,6 +1612,7 @@ public export
 data GuardTyping : GuardKind -> CrashCause -> List Ty -> Ty -> Type where
   GTNonZero  : {auto 0 cOk : GuardCauseOk cause (TInt w s)} ->
                GuardTyping GuardNonZero  cause [TInt w s] (TInt w s)
+  GTNonZeroBig : {auto 0 cOk : GuardCauseOk cause TBig} -> GuardTyping GuardNonZero cause [TBig] TBig
   GTInBounds : {auto 0 cOk : GuardCauseOk cause (TInt W64 Signed)} ->
                GuardTyping GuardInBounds cause [TInt W64 Signed, TInt W64 Signed] (TInt W64 Signed)
   GTInRange  : {auto 0 cOk : GuardCauseOk cause (TInt W64 Signed)} ->
@@ -1654,6 +1629,7 @@ data GuardTyping : GuardKind -> CrashCause -> List Ty -> Ty -> Type where
 public export
 0 guardTypingArity : GuardTyping k cause ts res -> guardArity k = length ts
 guardTypingArity GTNonZero  = Refl
+guardTypingArity GTNonZeroBig = Refl
 guardTypingArity GTInBounds = Refl
 guardTypingArity GTInRange  = Refl
 guardTypingArity GTNonEmpty = Refl
@@ -1668,6 +1644,7 @@ decideGuardTyping GuardNonZero cause [TInt w s] (TInt w' s') =
   case (decEqWidth w w', decEqSignedness s s', decideGuardCauseOk cause (TInt w s)) of
     (Yes Refl, Yes Refl, Just cOk) => Just (GTNonZero {cOk})
     _ => Nothing
+decideGuardTyping GuardNonZero cause [TBig] TBig = map (\cOk => GTNonZeroBig {cOk}) (decideGuardCauseOk cause TBig)
 decideGuardTyping GuardNonZero _ _ _ = Nothing
 decideGuardTyping GuardInBounds cause [TInt W64 Signed, TInt W64 Signed] (TInt W64 Signed) =
   map (\cOk => GTInBounds {cOk}) (decideGuardCauseOk cause (TInt W64 Signed))

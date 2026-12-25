@@ -422,6 +422,7 @@ public export
                (0 ok : GuardTyping g cause (valTy :: extraTys) valTy) ->
                (0 extras : AllVars ctx extraTys) -> FactCtx (valTy :: ctx)
 guardFacts GTNonZero        NilV                         = [FNonZero Here]
+guardFacts GTNonZeroBig     NilV                         = []
 guardFacts GTInBounds       (ConsV len NilV)             = [FInBounds Here (There len)]
 guardFacts GTInRange        (ConsV off (ConsV len NilV)) = [FInRange Here (There off) (There len)]
 guardFacts GTNonEmpty       NilV                         = [FNonEmpty Here]

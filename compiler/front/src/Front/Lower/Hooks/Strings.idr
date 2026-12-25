@@ -215,10 +215,8 @@ lowerStrNatHook cb fc NatCmp   args lenv (TSum ordSid) b0 = do
 lowerStrNatHook cb fc (NatDivMod sym) args lenv _ b0 = do
   st <- get LSt; let loc = crashLoc st fc
   lowerNatBin cb fc lenv args b0 $ \a, b, s => do
-    let (z, s1) = emitConst (CBig 0) s
-    (ord, s2) <- emitBuiltin loc SymBigCmp [b, z] s1
-    (_, s3) <- emitGuardVal GuardNonZero CrashPremiseFalse loc ord [] s2
-    emitBuiltin loc sym [a, b] s3
+    (d, s1) <- emitGuardVal GuardNonZero CrashPremiseFalse loc b [] s
+    emitBuiltin loc sym [a, d] s1
 lowerStrNatHook _ fc _ _ _ _ _ =
   failE (refuse RefPrimitive fc "string/Nat primitive received unexpected arity or type" "check primitive arguments")
 

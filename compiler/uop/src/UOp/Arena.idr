@@ -2772,6 +2772,7 @@ establishesUnary : GuardKind -> UOpNode -> Bool
 establishesUnary needed n = case n.instr of
   InstConst c => case (needed, c) of
     (GuardNonZero, CBits w _ v) => nonzero (LiteralBits w v)
+    (GuardNonZero, CBig v) => v /= 0
     (GuardFinite, CF64 bits) => isFiniteF64Bits bits
     _ => False
   InstGuard kind _ _ => (needed == GuardNonZero || needed == GuardFinite) && kind == needed

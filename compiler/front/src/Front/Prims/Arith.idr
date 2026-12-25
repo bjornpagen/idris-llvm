@@ -174,7 +174,10 @@ lowerPrimValue fc pfn args st = case (classifyPrimFn pfn, args) of
       emitPrimAlu (fcToLoc fc) (case s of Signed => sOp; Unsigned => uOp) (TInt w s) [a, b] st
     PCF64 => maybe (Left (refuse RefPrimitive fc ("unsupported " ++ show pfn ++ " on " ++ show pt) "use integral types"))
                    (\fop => emitPrimAlu (fcToLoc fc) fop TF64 [a, b] st) mFOp
-    PCBig => emitBuiltin (fcToLoc fc) bigSym [a, b] st
+    PCBig => do
+      (d, st1) <- if aluRequiresNonZero sOp then emitGuardVal GuardNonZero CrashDivisionByZero (fcToLoc fc) b [] st
+                                            else Right (b, st)
+      emitBuiltin (fcToLoc fc) bigSym [a, d] st1
     _     => Left (refuse RefPrimitive fc ("unsupported " ++ show pfn ++ " on " ++ show pt) "use numeric types")
   (PSNumUnary pt iOp mFOp bigSym, [a]) => case classifyPrim pt of
     PCInt w s => emitPrimAlu (fcToLoc fc) iOp (TInt w s) [a] st

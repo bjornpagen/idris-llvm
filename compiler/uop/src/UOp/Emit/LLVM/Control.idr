@@ -115,7 +115,7 @@ emitGuard fc nd kind cc loc srcs = do
   where
     buildGuardCond : EmitCtx s -> LlvmVal -> GuardCondition LlvmVal -> ST s LlvmVal
     buildGuardCond ctx v0 NonZeroInt = case llvmIntBits v0.ty of
-      Just w => emitICmp ctx "ne" v0 (mkConstInt w 0)
+      Just w => (if nd.ty == TBig then emitBigIntConst ctx.mod 0 else pure (mkConstInt w 0)) >>= emitICmp ctx "ne" v0
       Nothing => failEmitVal ctx (malformed nd)
     buildGuardCond ctx i (SignedIndexBelow len) = do
       lo <- emitICmp ctx "sge" i (ci64 0)
