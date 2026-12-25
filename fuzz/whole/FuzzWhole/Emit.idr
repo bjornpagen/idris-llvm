@@ -429,7 +429,7 @@ emitSTCmdLines cmd = case cmd of
     [ "  vp <- popSTVec vecInt"
     , "  _ <- pushSTVec logs (\"vpop=\" ++ maybe \"none\" show vp)"
     ]
-  CmdVecWrite i v => ["  writeSTVec vecInt " ++ show i ++ " (" ++ parenI v ++ " + seed)"]
+  CmdVecWrite i v => ["  _ <- replaceSTVec vecInt " ++ show i ++ " (" ++ parenI v ++ " + seed)"]
   CmdVecRead i    =>
     [ "  vr <- readSTVec vecInt " ++ show i
     , "  _ <- pushSTVec logs (\"vec[" ++ show i ++ "]=\" ++ maybe \"none\" show vr)"

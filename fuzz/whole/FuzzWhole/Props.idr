@@ -60,7 +60,7 @@ killWrongModelArith = MkKill
   "corrupting Int/Int64 arithmetic in the model must be caught against compiled native binaries"
   (\p =>
     if hasSignedArith p
-      then verify3WayNative (evalPrimProgBadArith p) (emitPrimProg p) (primProgStdin p) []
+      then checkMutant (evalPrimProg p) (evalPrimProgBadArith p) (emitPrimProg p) (primProgStdin p) []
       else Right ())
 
 killWrongUtf8Len : Kill PrimProg
@@ -69,7 +69,7 @@ killWrongUtf8Len = MkKill
   "counting UTF-8 bytes instead of Unicode scalars for String length must be caught against native runtime"
   (\p =>
     if hasMultiByteLen p
-      then verify3WayNative (evalPrimProgBadUtf8Len p) (emitPrimProg p) (primProgStdin p) []
+      then checkMutant (evalPrimProg p) (evalPrimProgBadUtf8Len p) (emitPrimProg p) (primProgStdin p) []
       else Right ())
 
 public export
@@ -119,7 +119,7 @@ killWrongAdtClosure = MkKill
   "off-by-1 closure capture evaluation must be caught against compiled native binaries"
   (\p =>
     if hasCalledClosure p
-      then verify3WayNative (evalAdtProgBadClosure p) (emitAdtProg p) (show p.seedInput ++ "\n") []
+      then checkMutant (evalAdtProg p) (evalAdtProgBadClosure p) (emitAdtProg p) (show p.seedInput ++ "\n") []
       else Right ())
 
 public export
@@ -199,7 +199,7 @@ killWrongSTArrayUpdate = MkKill
   "dropping STArray updates must be caught against compiled native binaries"
   (\p =>
     if hasEffectiveArrWrite p
-      then verify3WayNative (evalSTProgBadArray p) (emitSTProg p) (show p.seedInput ++ "\n") ["idris-linear", "idris-array"]
+      then checkMutant (evalSTProg p) (evalSTProgBadArray p) (emitSTProg p) (show p.seedInput ++ "\n") ["idris-linear", "idris-array"]
       else Right ())
 
 public export
