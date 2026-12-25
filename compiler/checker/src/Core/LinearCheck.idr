@@ -6,6 +6,7 @@ import Core.Case.CaseBuilder
 import Core.Case.CaseTree
 import Core.Context.Log
 import Core.Env
+import Core.GetType
 import Core.Normalise
 import Core.Options
 import Core.UnifyState
@@ -206,9 +207,8 @@ mutual
       used : RigCount -> Usage vars
       used r = if isLinear r then [MkVar prf] else []
 
-  lcheck rig env tm@(Ref fc nt fn)
-      = do Nothing <- unlisted tm
-             | Just tm' => lcheck rig env tm'
+  lcheck rig env (Ref fc nt fn)
+      = do Nothing <- unlisted nt fn | Just tm => lcheck rig env (embed tm)
            logC "quantity" 15 $ do pure "lcheck Ref \{show (nt)} \{show !(toFullNames fn)}"
            ty <- lcheckDef fc rig env fn
            pure (Ref fc nt fn, gnfClosed env ty, [])
@@ -228,13 +228,8 @@ mutual
            -- a metavariable. The type is read only where the answer
            -- depends on it.
            solution <- metaSolution (definition gdef)
-           expand <- branchZero
-                       (do let ty = gdef.type
-                           pure (case ty of
-                                      Erased {} => solution -- defined elsewhere, need to expand
-                                      _ => Nothing))
-                       (pure solution)
-                       rig
+           let elsewhere = case gdef.type of { Erased {} => solution; _ => Nothing }
+           let expand = branchZero elsewhere solution rig
            logC "quantity" 10 $ do
              def <- case definition gdef of
                          PMDef _ margs body =>
@@ -313,40 +308,9 @@ mutual
                                        (throw (LinearUsed fc named nm))
 
   lcheck rig env tm@(App fc f a)
-      = do Nothing <- unlisted tm
-             | Just tm' => lcheck rig env tm'
-           logC "quantity" 15 $ do pure "lcheck App \{show !(toFullNames f)} \{show !(toFullNames a)}"
-           (f', gfty, fused) <- lcheck rig env f
-           defs <- get Ctxt
-           fty <- getNF gfty
-           case undot fty of
-                NBind _ _ (Pi _ rigf _ ty) scdone =>
-                     -- if the argument is borrowed, it's okay to use it in
-                     -- unrestricted context, because we'll be out of the
-                     -- application without spending it
-                   do let checkRig = rigf |*| rig
-                      (a', gaty, aused) <- lcheck checkRig env a
-                      sc' <- applyScope defs scdone (toClosure defaultOpts env a')
-                      pure (App fc f' a',
-                            glueBack defs env sc',
-                            fused ++ aused)
-                NApp _ (NRef _ n) _ =>
-                      do Just _ <- lookupCtxtExact n (gamma defs)
-                              | _ => throw (UndefinedName fc n)
-                         tfty <- getTerm gfty
-                         needFunctionType f' gfty
-                _ =>
-                  needFunctionType f' gfty
-    where
-      needFunctionType : Term vars -> Glued vars -> Core _
-      needFunctionType f gfty =
-        do tfty <- getTerm gfty
-           throw (GenericMsg fc ("Linearity checking failed on " ++ show !(toFullNames f) ++
-                 " (" ++ show !(toFullNames tfty) ++ " not a function type)"))
-
-      undot : NF vars -> NF vars
-      undot (NErased _ (Dotted tm)) = tm
-      undot tm = tm
+      = do let (Ref rc nt n, args) = getFnArgs tm | _ => lcheckApp rig env fc f a
+           Just fn <- unlisted nt n | _ => lcheckApp rig env fc f a
+           lcheck rig env (expandMeta rc fn args)
 
   lcheck rig env (As fc s as pat)
       = do log "quantity" 15 "lcheck As"
@@ -653,15 +617,6 @@ mutual
       rigSafe a b = when (a < b) $
                       do throw (LinearMisuse fc !(getFullName n) a b)
 
-  ||| The term a metavariable is solved with, when it is solved: a
-  ||| definition of no arguments whose tree is a term.
-  metaSolution : Def -> Core (Maybe ClosedTerm)
-  metaSolution (PMDef _ [] body)
-      = do STerm _ fn <- treeOf body
-               | _ => pure Nothing
-           pure (Just fn)
-  metaSolution _ = pure Nothing
-
   ||| A solved metavariable applied to its arguments, as the term its
   ||| solution makes of them: each argument the solution abstracts
   ||| substituted, and the rest applied to what that leaves.
@@ -679,16 +634,40 @@ mutual
           = substMeta (subst val sc) as drop env
       substMeta rhs as drop env = apply fc (substs drop env rhs) as
 
-  ||| What an unknown read from a file stands for, where this context has no
-  ||| entry for it: the file names it and holds no type for it, so it is
-  ||| checked as its solution, like one with an entry.
-  unlisted : {vars : _} -> {auto c : Ref Ctxt Defs} -> Term vars -> Core (Maybe (Term vars))
-  unlisted tm = case getFnArgs tm of
-      (Ref fc Func n@(NS _ (MN _ _)), args) =>
-          do Just gdef <- lookupCtxtExact n (gamma !(get Ctxt)) | _ => pure Nothing
-             let Erased {} = gdef.type | _ => pure Nothing
-             map (\fn => expandMeta fc fn args) <$> metaSolution (definition gdef)
-      _ => pure Nothing
+  -- An application whose head is no such unknown: asked once for a spine.
+  lcheckApp : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+              RigCount -> Env Term vars -> FC -> Term vars -> Term vars -> Core (Term vars, Glued vars, Usage vars)
+  lcheckApp rig env fc f a
+      = do logC "quantity" 15 $ do pure "lcheck App \{show !(toFullNames f)} \{show !(toFullNames a)}"
+           (f', gfty, fused) <- case f of
+                App gc g b => lcheckApp rig env gc g b
+                _ => lcheck rig env f
+           defs <- get Ctxt
+           fty <- getNF gfty
+           case undot fty of
+                NBind _ _ (Pi _ rigf _ ty) scdone =>
+                     -- if the argument is borrowed, it's okay to use it in
+                     -- unrestricted context, because we'll be out of the
+                     -- application without spending it
+                   do let checkRig = rigf |*| rig
+                      (a', gaty, aused) <- lcheck checkRig env a
+                      sc' <- applyScope defs scdone (toClosure defaultOpts env a')
+                      pure (App fc f' a', glueBack defs env sc', fused ++ aused)
+                NApp _ (NRef _ n) _ =>
+                      do Just _ <- lookupCtxtExact n (gamma defs)
+                              | _ => throw (UndefinedName fc n)
+                         needFunctionType f' gfty
+                _ => needFunctionType f' gfty
+    where
+      needFunctionType : Term vars -> Glued vars -> Core _
+      needFunctionType f gfty = do
+           tfty <- getTerm gfty
+           throw (GenericMsg fc ("Linearity checking failed on " ++ show !(toFullNames f) ++
+                 " (" ++ show !(toFullNames tfty) ++ " not a function type)"))
+
+      undot : NF vars -> NF vars
+      undot (NErased _ (Dotted tm)) = tm
+      undot tm = tm
 
   lcheckMeta : {vars : _} ->
                {auto c : Ref Ctxt Defs} ->

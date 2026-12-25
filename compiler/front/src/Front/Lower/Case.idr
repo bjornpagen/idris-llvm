@@ -328,7 +328,7 @@ mutual
   lowerRuntimeCase cb fc leaf lenv mScrutIdx scrutUid scrutTy mShell scrutTyTerm alts tgt b0 =
     case alts of
       [DefaultCase sc]   => lowerTree cb fc leaf lenv sc tgt b0
-      [DelayCase _ _ sc] => do
+      (DelayCase _ _ sc :: _) => do
         st <- get LSt
         Right (fUid, elemTy, b1) <- pure (emitMemoForce (crashLoc st fc) scrutUid b0) | Left err => failE err
         lowerTree cb fc leaf (LCons VErased (LCons (VRuntime fUid elemTy) lenv)) sc tgt b1
@@ -562,7 +562,7 @@ mutual
               Nothing    => failE (refuse RefUnsupported fc ("unknown sum#" ++ show sid ++ " in case") "report this issue")
               Just sinfo =>
                 if sinfo.isUnion
-                  then case find (\case ConCase {} => True; _ => False) alts of
+                  then case find (\case DefaultCase _ => False; _ => True) alts of
                     Just (ConCase cn _ _ _) => do
                       fullC <- toFullNames cn
                       let dc = classifyDataCon fullC
@@ -573,8 +573,8 @@ mutual
                             ty@(TSum _) => dispatchUnionMember sinfo ty
                             ty => failE (refuse RefUnsupported fc ("cannot match " ++ show fullC ++ " on " ++ show ty)
                                            "refine the type index before matching the value")
-                    _ => maybe (ok (CrashAt CrashNoClauseMatched (fcToLoc fc), b0))
-                               (\sc => lowerTree cb fc leaf lenv sc tgt b0) mDef
+                    Just (ConstCase c _) => dispatchUnionMember sinfo (maybe scrutTy primTypeToTy (primType c))
+                    _ => maybe (emitUnmatchedCrash fc b0) (\sc => lowerTree cb fc leaf lenv sc tgt b0) mDef
                   else case sinfo.ctors of
                     [ci] => lowerSoleCtor ci alts
                     _ => do
@@ -609,8 +609,8 @@ mutual
         scrutTyAct = do st0 <- leafTerm leaf scrutTyLeaf; pure (replace {p = Term} (appendNilRightNeutral vars) st0)
     in case lookupLocal idx lenv p of
       VStatic sTm => do
-        defs <- get Ctxt
-        val <- nfOpts withAll defs Env.empty sTm
+        -- Case trees match a type constructor by its resolved name.
+        val <- toResolvedNames sTm >>= nfOpts withAll !(get Ctxt) Env.empty
         case val of
           NErased _ _ => lowerErasedCase cb fc leaf lenv (Just idx) "VStatic/NErased" scrutTyAct alts tgt b0
           -- An unevaluated head proves no mismatch with a constructor.
@@ -634,8 +634,7 @@ mutual
                     -- Check its domain, never normalise a payload to guess.
                     LNil <- pure bEnv | _ => runtime
                     TType {} <- normaliseHead domain | _ => runtime
-                    defs <- get Ctxt
-                    ty <- nfOpts withAll defs Env.empty bTm
+                    ty <- toResolvedNames bTm >>= nfOpts withAll !(get Ctxt) Env.empty
                     lowerStaticCase cb fc leaf lenv ty alts tgt bx
                   bindCapLet : {0 x : Name} -> RigCount -> Term bvars -> Term bvars -> Term (x :: bvars) -> Core (Either FrontErr RegionEnd)
                   bindCapLet rig val ty sc =

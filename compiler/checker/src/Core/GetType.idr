@@ -2,6 +2,7 @@
 -- Copyright (c) 2020 Edwin Brady
 module Core.GetType
 
+import Core.Case.CaseTree
 import Core.Context
 import Core.Env
 import Core.Normalise
@@ -16,6 +17,26 @@ import Core.Value
 -- the rare occasions it's necessary doesn't seem to cost too much, but keep an
 -- eye on it...
 
+||| The term a metavariable is solved with, when it is solved: a
+||| definition of no arguments whose tree is a term.
+export
+metaSolution : {auto c : Ref Ctxt Defs} -> Def -> Core (Maybe ClosedTerm)
+metaSolution (PMDef _ [] body)
+    = do STerm _ fn <- treeOf body | _ => pure Nothing
+         pure (Just fn)
+metaSolution _ = pure Nothing
+
+||| What an unknown read from a file stands for, where this context has no
+||| entry for it: the file names it and holds no type for it, so a reader of
+||| its type reads its solution.
+export
+unlisted : {auto c : Ref Ctxt Defs} -> NameType -> Name -> Core (Maybe ClosedTerm)
+unlisted Func n@(NS _ (MN _ _))
+    = do Just gdef <- lookupCtxtExact n (gamma !(get Ctxt)) | _ => pure Nothing
+         let Erased {} = gdef.type | _ => pure Nothing
+         metaSolution (definition gdef)
+unlisted _ _ = pure Nothing
+
 mutual
   chk : {vars : _} ->
         {auto c : Ref Ctxt Defs} ->
@@ -23,7 +44,8 @@ mutual
   chk env (Local fc r idx p)
       = pure $ gnf env (binderType (getBinder p env))
   chk env (Ref fc nt n)
-      = do defs <- get Ctxt
+      = do Nothing <- unlisted nt n | Just tm => chk env (embed tm)
+           defs <- get Ctxt
            Just ty <- lookupTyExact n (gamma defs)
                | Nothing => throw (UndefinedName fc n)
            pure $ gnfClosed env ty
