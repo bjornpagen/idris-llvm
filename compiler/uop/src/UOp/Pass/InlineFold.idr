@@ -82,8 +82,7 @@ clearFoldScratchST sc = do
 public export
 foldLocalConFieldsST : ConstructorRows -> FnGraph -> ST s (FnGraph, Bool)
 foldLocalConFieldsST sumTbl fg0 =
-  ifST (any (\nd => nd.op == OpReset || nd.op == OpReuse || nd.op == OpHole) fg0.nodes
-        || not (any (\nd => nd.op == OpField || nd.op == OpTag || nd.op == OpCon) fg0.nodes))
+  ifST (not (anyList (\nd => nd.op == OpField || nd.op == OpTag || nd.op == OpCon) fg0.nodes))
     (pure (fg0, False))
     (do gRef       <- newSTRef fg0
         anyPRef    <- newSTRef False
@@ -201,7 +200,7 @@ foldLocalConFieldsST sumTbl fg0 =
 public export
 foldConstSwitchesST : FnGraph -> ST s (FnGraph, Bool)
 foldConstSwitchesST fg0 =
-  ifST (not (any (\nd => nd.op == OpSwitch) fg0.nodes)) (pure (fg0, False)) (do
+  ifST (not (anyList (\nd => nd.op == OpSwitch) fg0.nodes)) (pure (fg0, False)) (do
     gRef    <- newSTRef fg0
     anyCRef <- newSTRef False
     nm      <- newSTTable (definitionCapacity fg0)

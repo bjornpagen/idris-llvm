@@ -144,6 +144,15 @@ public export
 0 barrierIsBlockOp : isBlockOp OpSync = True
 barrierIsBlockOp = Refl
 
+-- The Prelude's `any` and `all` test every element and keep a frame for
+-- each. A scan of a whole body stops at its answer.
+public export
+anyList, allList : (a -> Bool) -> List a -> Bool
+anyList _ [] = False
+anyList p (x :: xs) = p x || anyList p xs
+allList _ [] = True
+allList p (x :: xs) = p x && allList p xs
+
 public export
 isCallNode : UOpNode -> Bool
 isCallNode = isJust . directCall

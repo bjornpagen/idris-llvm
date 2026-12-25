@@ -50,8 +50,8 @@ data Consumer : (0 rows : ConstructorRows) -> Type where
 record Planner (0 s : Type) (rows : ConstructorRows) (env : TypeEnv) where
   constructor Search
   demands   : Demands
-  uReach    : StrMap ()
   originals : StrMap (Nat, FnGraph, Maybe Survival, Work)
+  promised  : STBitSet s
   consumers : STTable s (Maybe (Consumer rows))
   heads     : STTable s (Slots BlockArg, SwitchInput, Instruction, Nat)
   emit      : STRef s (SM.SortedMap (Nat, List (Maybe (Nat, Nat))) (Maybe (Worker, Work)), List FnGraph, Nat, InlineStats)
@@ -86,7 +86,7 @@ consumerST : {rows : ConstructorRows} -> {env : TypeEnv} -> Planner s rows env -
 consumerST {rows} {env} st i surv f work = do
   Just root <- pure (fastRootRegion f) | Nothing => pure Nothing
   let (selfs, other) = partition (\n => maybe False ((== f.fnName) . (.callee)) (directCall n)) f.nodes
-  mFold <- ifST (null selfs) (pure Nothing) (foldSlotST rows env f root selfs)
+  mFold <- ifST (null selfs) (pure Nothing) (foldSlotST rows f root selfs)
   let slots = map (\(k, a) => fromMaybe (PlainSlot a) (invariantSlot selfs other k a <|> (mFold >>= \(sid ** wit) => matchFoldSlot k a sid wit))) (zip [0 .. length root.args] root.args)
   pure (if any isActiveSlot slots then Just (Reads i f surv work (if null selfs then Acyclic else SelfRec) slots) else Nothing)
   where
@@ -140,8 +140,9 @@ register st build = readSTRef st.emit >>= (\(sel, ws, ni, sts) => let w = AtWork
       (\f => writeSTRef st.emit (sel, f :: ws, S ni, sts) >> pure (Just (w, f)))))
 hasUniqueRgn : FnGraph -> Bool
 hasUniqueRgn f = any (\r => any (\a => a.argMode == Unique) r.args) f.regions
-keepsPromises : StrMap () -> FnGraph -> FnGraph -> Bool
-keepsPromises ur orig spec = all (\n => maybe True (\ct => isNothing (smLookup ct.callee ur) || any (\m => map (.callee) (directCall m) == Just ct.callee) spec.nodes) (directCall n)) orig.nodes
+keepsPromises : Planner s rows env -> FnGraph -> FnGraph -> ST s Bool
+keepsPromises st orig spec = allListST (\n => maybe (pure True) (\(name, i, _) => map (\p => not p || anyList (\m => map (.callee) (directCall m) == Just name) spec.nodes) (testBitST st.promised i))
+  (directCall n >>= (\ct => map (ct.callee,) (smLookup ct.callee st.originals)))) orig.nodes
 request : Planner s rows env -> Consumer rows -> List (ParamArg rows env) -> SpecReq -> ST s (Maybe (Worker, Work, Nat))
 request st (Reads fnId body surv origW rec _) args req = readSTRef st.emit >>= (\(sel0, ws0, ni0, sts0) =>
   let key = (fnId, map argShape args)
@@ -152,7 +153,7 @@ request st (Reads fnId body surv origW rec _) args req = readSTRef st.emit >>= (
     (_, Just (Just (w, tw))) => pure (Just (w, tw, 0))
     (DirectSpec _, Just Nothing) => pure Nothing
     _ => register st (\w => specializeST w body args ret) >>= maybe (pure Nothing) (\(w, f) =>
-      let sw@(MkWork sfo _ _) = measure f in ifST (okW sw && keepsPromises st.uReach body f)
+      let sw@(MkWork sfo _ _) = measure f in (if okW sw then keepsPromises st body f else pure False) >>= \ok => ifST ok
         (modifySTRef st.emit (\(sel, ws, ni, sts) => (SM.insert key (Just (w, sw)) sel, ws, ni, { specsCreated $= S } sts)) >> pure (Just (w, sw, sfo)))
         (writeSTRef st.emit (SM.insert key Nothing sel0, ws0, ni0, sts0) >> pure Nothing)))
 tailResult : Planner s rows env -> UOpNode -> Maybe UOpNode
@@ -169,7 +170,8 @@ fuseProducer : {rows : ConstructorRows} -> {env : TypeEnv} -> Planner s rows env
                Consumer rows -> UOpNode -> List (ParamArg rows env) -> UOpId -> ST s (Maybe (UOpNode, Maybe (Consumer rows)))
 fuseProducer st scope cal@(Reads calId calBody calSurv calW@(MkWork cfo _ _) _ calSlots) site args prev = do
   Just (first, name) <- singleProducer scope site prev | Nothing => pure Nothing
-  Just (srcId, srcFn, Just prodSurv, srcW@(MkWork pfo _ pcn)) <- pure (if name == calBody.fnName || isJust (smLookup name st.uReach) then Nothing else smLookup name st.originals) | _ => pure Nothing
+  Just (srcId, srcFn, Just prodSurv, srcW@(MkWork pfo _ pcn)) <- pure (if name == calBody.fnName then Nothing else smLookup name st.originals) | _ => pure Nothing
+  False <- testBitST st.promised srcId | True => pure Nothing
   Just (sid ** (mFwds, sp)) <- pure (splitFuse prev calSlots args) | Nothing => pure Nothing
   let (pos, shapes, carry) = splitMeta sp
       key = (srcId, pos, (calId, shapes))
@@ -200,30 +202,28 @@ visit st callerNm scope edits site cal@(Reads _ calBody _ _ _ calSlots) previous
     p :: rest => fuseProducer st scope cal site args p >>= maybe direct (\(fresh, next) =>
       setBitST edits.removed p >> replaceCall edits fresh >> whenJustST next (\c => visit st callerNm scope edits fresh c rest))
 planBody : {rows : ConstructorRows} -> {env : TypeEnv} -> Planner s rows env -> FnGraph -> ST s FnGraph
-planBody st f = ifST (not (any isCallNode f.nodes) || isGpuKernelFn f) (pure f) $ do
+planBody st f = ifST (not (anyList isCallNode f.nodes) || isGpuKernelFn f) (pure f) $ do
   (scope, edits) <- (,) <$> indexScope f <*> callEdits f
   visitCalls scope f (\site, rest => testBitST edits.removed site.nodeId >>= (\rem => unlessST rem (consumerAt st site >>= maybe (pure ()) (\cal => visit st f.fnName scope edits site cal rest))))
   map (maybe f conservativeDce) (editedCalls edits f)
-uniqueReachOf : List FnGraph -> StrMap ()
-uniqueReachOf fns = let (hasU, seed) = foldl (\(u, acc), f => if hasUniqueRgn f then (True, smInsert f.fnName () acc) else (u, acc)) (False, smEmpty) fns in if not hasU then smEmpty else go (length fns) seed where
-  go : Nat -> StrMap () -> StrMap ()
-  go Z cur = cur
-  go (S k) cur = let (ch, next) = foldl (\(c, acc), f => if isJust (smLookup f.fnName acc) then (c, acc) else if any (\n => maybe False (\ct => isJust (smLookup ct.callee acc)) (directCall n)) f.nodes then (True, smInsert f.fnName () acc) else (c, acc)) (False, cur) fns in if ch then go k next else next
 
 export planConstructorDemandsWithNotes : {0 reg : RustRegistry} -> OptNotesConfig -> (0 base : VerifiedModule PhPostDefunc reg) ->
                                          WorkerInputs base -> Either String (ConstructorPlan, List OptNote)
 planConstructorDemandsWithNotes noteCfg _ inputs = runST (\s => do
   let demands = workerDemands inputs
       m = demandProgram demands
-      uReach = uniqueReachOf m.fns
-      (n, originals, fixedRev) = foldl (\(i, om, fx), f =>
-        let priv = privateBoundary demands f.fnName
-            surv = if priv && not (hasUniqueRgn f) then Just (if externalCalls demands f.fnName <= 1 && isNothing (smLookup f.fnName uReach) then Retires else Survives) else Nothing
-        in (S i, smInsert f.fnName (i, f, surv, measure f) om, if priv then fx else i :: fx)) (0, smEmpty, []) m.fns
+      n = length m.fns
       rows = constructorRows m.sums
       startId = foldl (\acc, f => if fastHasPrefix "__idris_demand_" f.fnName then maybe acc (max acc . S) (parseNatSuffix f.fnName 15) else acc) n m.fns
-  err <- newSTRef {s} (the (Maybe String) Nothing)
-  st <- the (ST s (Planner s rows (moduleTypeEnv m))) (pure (Search demands uReach originals !(newSTTable n) !(newSTTable n)
+  (table, names) <- indexFnsST {s} n m.fns
+  promised <- carriersST hasUniqueRgn table !(callEdgesST n table names)
+  (_, originals, fixedRev) <- foldListST (\(i, om, fx), f => do
+    carries <- testBitST promised i
+    let priv = privateBoundary demands f.fnName
+        surv = if priv && not (hasUniqueRgn f) then Just (if externalCalls demands f.fnName <= 1 && not carries then Retires else Survives) else Nothing
+    pure (S i, smInsert f.fnName (i, f, surv, measure f) om, if priv then fx else i :: fx)) (0, smEmpty, []) m.fns
+  err <- newSTRef (the (Maybe String) Nothing)
+  st <- the (ST s (Planner s rows (moduleTypeEnv m))) (pure (Search demands originals promised !(newSTTable n) !(newSTTable n)
     !(newSTRef (SM.empty, [], startId, emptyInlineStats)) !(newSTRef SM.empty) !(newOptNoteLog noteCfg) err))
   bodies <- mapListST (planBody st) m.fns
   readSTRef err >>= maybe (readSTRef st.emit >>= (\(_, ws, _, sts) =>

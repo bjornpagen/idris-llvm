@@ -449,7 +449,7 @@ visit env owner sweep arm u = do
 sweepCaller : STInlineEnv s -> Nat -> STRef s (SM.SortedMap Action ()) -> Sites -> ST s Progress
 sweepCaller env i history sites = do
   Just f <- lookupST env.fnsTbl i | Nothing => pure Stable
-  True <- pure (case sites of LocalCalls => any isCallNode f.nodes; _ => True) | False => pure Stable
+  True <- pure (case sites of LocalCalls => anyList isCallNode f.nodes; _ => True) | False => pure Stable
   scope <- indexBody f
   curNodes <- newSTRef (length f.nodes)
   curRgns  <- newSTRef (length f.regions)
@@ -557,7 +557,7 @@ supplies env components = do
   forEachST (reverse components) (\group => forEachST group (\i => do
     Just g <- lookupST env.fnsTbl i | Nothing => pure ()
     incoming <- lookupST inputs i
-    whenST (isJust incoming || any (isJust . matchConOrAtom) g.nodes) (do
+    whenST (isJust incoming || anyList (isJust . matchConOrAtom) g.nodes) (do
       ns <- loadNodeTblST g.nodes
       let capacity = definitionCapacity g
       vs <- newSTTable capacity

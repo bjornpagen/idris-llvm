@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Structural function inline classifier (`FnInlineInfo`, `classifyFn`)
+||| Structural function inline classifier (`FnInlineInfo`, `classifyFnST`)
 ||| backed by flat O(1) `Linear.ST` node tables (100% total, spelling-free).
 module UOp.Pass.InlineScore
 
@@ -180,8 +180,7 @@ stepScan (MkScan cur mf ex jn cnt) nd =
         (LeafClean, InstMemoDelay False _) => SingleDelay
         (_, InstMemoDelay False _) => SoftBlocked
         (_, InstCrash CrashPremiseFalse _) => cur
-        _ => if op == OpDup || op == OpDrop || op == OpReset || op == OpReuse
-                || op == OpSync || isNoClauseCrash nd then HardBlocked
+        _ => if op == OpSync || isNoClauseCrash nd then HardBlocked
              else if isBlockOp op then SoftBlocked
              else if op == OpCall || op == OpTailCall || op == OpCrash then case cur of
                LeafClean    => NonLeafClean
@@ -242,6 +241,3 @@ classifyFnST fg = case fastRootRegion fg of
                     && rStmts <= (if maybe False (\r => r.op == OpCon) rv0 then 48 else 24)
     pure (MkFnInlineInfo opCls scShape uUse rShape hasExit hasMF nRgns nNodes rStmts leafTiny1 swParamIdx)
 
-public export
-classifyFn : FnGraph -> FnInlineInfo
-classifyFn fg = runST (\s => classifyFnST {s} fg)

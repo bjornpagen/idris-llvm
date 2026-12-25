@@ -310,9 +310,7 @@ tryThreadKnownConJoinST rLim rCap nm rm reachBits ownerR jr jrs fg =
 public export
 simplifyJoinsST : FnGraph -> ST s (FnGraph, Nat)
 simplifyJoinsST fg0 =
-  ifST (any (\nd => nd.op == OpDup || nd.op == OpDrop || nd.op == OpReset
-                    || nd.op == OpReuse || nd.op == OpHole) fg0.nodes
-        || not (any (\nd => nd.op == OpJump) fg0.nodes))
+  ifST (not (anyList (\nd => nd.op == OpJump) fg0.nodes))
     (pure (fg0, 0))
     (do gRef   <- newSTRef fg0
         cntRef <- newSTRef (the Nat 0)

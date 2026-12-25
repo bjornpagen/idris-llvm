@@ -33,9 +33,6 @@ dceFn : FnGraph -> FnGraph
 dceFn fg = Builtin.fst (dceAndCompactFn noCallPermissions fg)
 isSelfCall : String -> UOpNode -> Bool
 isSelfCall nm n = maybe False ((== nm) . (.callee)) (directCall n)
-allList : (a -> Bool) -> List a -> Bool
-allList _ [] = True
-allList p (x :: xs) = p x && allList p xs
 decMaybe : Dec a -> Maybe a
 decMaybe (Yes x) = Just x
 decMaybe (No _) = Nothing
@@ -200,15 +197,15 @@ data FoldWitness : (0 rows : ConstructorRows) -> (0 sid : Nat) -> (0 cnm : Strin
 
 ||| Recognize a closed monomorphic tail-fold over one owned sum parameter, proving
 ||| complete constructor coverage and schema agreement once.
-export foldSlotST : (rows : ConstructorRows) -> TypeEnv -> (f : FnGraph) -> RegionNode -> List UOpNode -> ST s (Maybe (sid : Nat ** FoldWitness rows sid f.fnName))
-foldSlotST rows env f root allSelfs = do
+export foldSlotST : (rows : ConstructorRows) -> (f : FnGraph) -> RegionNode -> List UOpNode -> ST s (Maybe (sid : Nat ** FoldWitness rows sid f.fnName))
+foldSlotST rows f root allSelfs = do
   [tagId] <- pure root.stmts | _ => pure Nothing
   True <- pure (null root.decls && all (\a => a.argMode == Owned) root.args && all safeRegion f.regions) | False => pure Nothing
   let (mTag, mSw, tUses, rSrcs) = foldl (\(mt, ms, tu, rs), n => (if n.nodeId == tagId then Just n else mt, if n.nodeId == root.term then Just n else ms, if elem tagId n.src then S tu else tu, if n.home == f.root && n.nodeId /= tagId then n.src :: rs else rs)) (the (Maybe UOpNode, Maybe UOpNode, Nat, List (List UOpId)) (Nothing, Nothing, 0, [])) f.nodes
   (Just tagN, Just swN) <- pure (mTag, mSw) | _ => pure Nothing
   (InstTag, [x], InstSwitch arms defR, [sc]) <- pure (tagN.instr, tagN.src, swN.instr, swN.src) | _ => pure Nothing
   Just (slotIdx, MkBlockArg _ (TSum sid) Owned) <- pure (parameterAt root x) | _ => pure Nothing
-  Just sm <- pure (lookupSum sid env.sums) | Nothing => pure Nothing
+  Just ctors <- pure (SM.lookup sid rows) | Nothing => pure Nothing
   True <- pure (sc == tagId && tUses == 1 && not (any (elem x) rSrcs) && acyclicTransfers f) | False => pure Nothing
   Just grouped <- pure (traverse (\c => map (\ar => (ar, c)) (topArmOf f.root f.regions c.home)) allSelfs) | Nothing => pure Nothing
   let rMap = SM.fromList (map (\r => (r.rgnId, r)) f.regions)
@@ -230,7 +227,7 @@ foldSlotST rows env f root allSelfs = do
             let okN = \n => if n.instr == InstTailCall f.fnName then length n.src == length root.args && all (\(k, u) => k == slotIdx || SM.lookup u fMap /= Just rf) (zip [0 .. length n.src] n.src) else n.op /= OpReturn && n.op /= OpTailCall && not (any (\u => SM.lookup u fMap == Just rf) n.src)
             ifST (all (== rf) moreRf && all okN plan.armNodes)
               (map (map (\(_ ** more) => (True ** CovRec (MkStep armR rf recOk rowOk subs plan.armNodes plan.armRegions (decideBool (allList (\n => n.instr == InstTailCall f.fnName || pureStepInstr n.instr) plan.armNodes))) more))) (build (S cid) rest)) (pure Nothing)
-  Just (True ** cov) <- build 0 sm.ctors | _ => pure Nothing
+  Just (True ** cov) <- build 0 (slotsList ctors) | _ => pure Nothing
   pure (Just (sid ** MkFoldWitness slotIdx cov))
 
 ||| Typed consumer slot classification and formal partition shared with `InlineSpec`.

@@ -121,19 +121,28 @@ public export
 subCallCountsST : STInlineEnv s -> List UOpNode -> ST s ()
 subCallCountsST env nds = targetsST env.fnByName nds (decCallCountST env)
 
--- A reset can require exclusive access at a Unique sum parameter. Any
+||| The callees of every body, one entry per call.
+export
+callEdgesST : Nat -> STTable s FnGraph -> StrMap Nat -> ST s (STIdTable s (List Nat))
+callEdgesST n fns names = do
+  edges <- newSTIdTable n (the (List Nat) [])
+  forRangeST 0 n (\i => whenJustST !(lookupST fns i) (\f =>
+    targetsST names f.nodes (\j => modifyIdTable edges i (j ::))))
+  pure edges
+
+-- A reset can require exclusive access at a Unique parameter. Any
 -- transitive caller may carry that obligation, even from an uncalled body.
--- Tarjan returns callees first, so each component sees the complete answer
--- for every edge leaving it. Verification roots do not fix an external ABI.
-retainPromisesST : STInlineEnv s -> STIdTable s (List Nat) -> List (List Nat) -> ST s ()
-retainPromisesST env edges groups =
-  forEachST groups (\group => do
-    needed <- anyListST (\i => do
-      Just f <- lookupST env.fnsTbl i | Nothing => pure False
-      ifST (hasUniqueSumParam f) (pure True) (do
-        callees <- readIdTableOr edges i []
-        anyListST (testBitST env.retained) callees)) group
-    whenST needed (forEachST group (setBitST env.retained)))
+-- Verification roots do not fix an external ABI.
+export
+carriersST : (FnGraph -> Bool) -> STTable s FnGraph -> STIdTable s (List Nat) -> ST s (STBitSet s)
+carriersST asks fns edges = do
+  callers <- newSTIdTable (idTableCap edges) (the (List Nat) [])
+  reached <- newVisitWorklist (idTableCap edges)
+  forRangeST 0 (idTableCap edges) (\i => do
+    whenJustST !(lookupST fns i) (\f => whenST (asks f) (pushAllWorklist reached [i]))
+    forEachST !(readIdTableOr edges i []) (\j => modifyIdTable callers j (i ::)))
+  drainVisitOnce reached (\i => readIdTableOr callers i [] >>= pushAllWorklist reached)
+  pure (visitedSet reached)
 
 -- Propagate obligations over every edge, including those through workers.
 -- Only original functions can independently require a generated body.
@@ -156,22 +165,18 @@ buildInitialEnvWithOptsST noteCfg prof allowRet mod sumTbl initial originals roo
   infoTbl  <- newSTTable nFns
   ccTbl    <- newSTTable nFns
   fixed    <- newSTBitSet nFns
-  retained <- newSTBitSet nFns
+  -- A specialized worker can disconnect its entire original call chain.
+  -- Count edges and build the SCC graph from the same traversal, so those
+  -- retired callers never keep a live helper artificially multi-use.
+  edges    <- callEdgesST nFns fnsTbl fnByName
+  retained <- carriersST hasUniqueSumParam fnsTbl edges
   statsRef <- newSTRef initial
   noteLog  <- newOptNoteLog noteCfg
   copiedRet <- newSTRef False
   let env = MkSTInlineEnv mod.entryName mod.sums sumTbl fnsTbl nFns fnByName fixed
                           retained ccTbl infoTbl statsRef noteLog prof allowRet copiedRet
-  -- A specialized worker can disconnect its entire original call chain.
-  -- Count edges and build the SCC graph from the same traversal, so those
-  -- retired callers never keep a live helper artificially multi-use.
-  edges <- newSTIdTable nFns (the (List Nat) [])
   forEachST roots (setBitST fixed)
-  forRangeST 0 nFns (\i => do
-    Just fg <- lookupST fnsTbl i | Nothing => pure ()
-    targetsST fnByName fg.nodes (\j => modifyIdTable edges i (j ::)))
   components <- strongComponentsST edges
-  retainPromisesST env edges components
   forEachST roots (setBitST retained)
   forEachST priorRetained (setBitST retained)
   live <- rootWorklist env originals

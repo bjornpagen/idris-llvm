@@ -98,9 +98,7 @@ checkConvertibleRgnST nm ps rm hasChild sizes anchors cap rn = do
 public export
 ifConvertPureSwitchesST : FnGraph -> ST s (FnGraph, Bool)
 ifConvertPureSwitchesST fg0 =
-  ifST (any (\nd => nd.op == OpDup || nd.op == OpDrop || nd.op == OpReset
-                    || nd.op == OpReuse || nd.op == OpHole) fg0.nodes
-        || not (any (\nd => nd.op == OpSwitch) fg0.nodes))
+  ifST (not (anyList (\nd => nd.op == OpSwitch) fg0.nodes))
     (pure (fg0, False))
     (do gRef    <- newSTRef fg0
         anyCRef <- newSTRef False
@@ -177,7 +175,7 @@ Eq BoolExit where
 public export
 collapseBoolSwitchesST : FnGraph -> ST s (FnGraph, Bool)
 collapseBoolSwitchesST fg =
-  ifST (not (any (\nd => nd.op == OpSwitch) fg.nodes)) (pure (fg, False)) (do
+  ifST (not (anyList (\nd => nd.op == OpSwitch) fg.nodes)) (pure (fg, False)) (do
     nm       <- loadNodeTblST fg.nodes
     rm       <- loadRgnTblST fg.regions
     let cap = definitionCapacity fg

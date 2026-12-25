@@ -35,6 +35,10 @@ export
 slotAt : Nat -> Slots a -> Maybe a
 slotAt k (BoundSlots n xs) = map (index1 xs) (checkIndex n k)
 
+export
+slotsList : Slots a -> List a
+slotsList row = mapMaybe (\k => slotAt k row) [0 .. row.width]
+
 public export
 ConstructorRows : Type
 ConstructorRows = SM.SortedMap Nat (Slots (List Ty))
@@ -69,22 +73,12 @@ maxRgnCapI = foldl (\m, rn => max m (S rn.rgnId)) 0
 public export
 allListST : (a -> ST s Bool) -> List a -> ST s Bool
 allListST _ [] = pure True
-allListST p xs = do
-  okRef <- newSTRef True
-  forEachST xs (\x => do
-    ok <- readSTRef okRef
-    whenST ok (do b <- p x; unlessST b (writeSTRef okRef False)))
-  readSTRef okRef
+allListST p (x :: xs) = p x >>= \ok => ifST ok (allListST p xs) (pure False)
 
 public export
 anyListST : (a -> ST s Bool) -> List a -> ST s Bool
 anyListST _ [] = pure False
-anyListST p xs = do
-  foundRef <- newSTRef False
-  forEachST xs (\x => do
-    f <- readSTRef foundRef
-    unlessST f (do b <- p x; whenST b (writeSTRef foundRef True)))
-  readSTRef foundRef
+anyListST p (x :: xs) = p x >>= \found => ifST found (pure True) (anyListST p xs)
 
 public export
 lookupOrST : STTable s a -> Nat -> a -> ST s a
