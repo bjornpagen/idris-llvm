@@ -6,16 +6,12 @@ import Core.Case.CaseTree
 import Core.Case.Util
 import Core.Context.Log
 import Core.Env
-import Core.Name.Naturals
 import Core.Normalise
-import Core.Options
 import Core.Value
 
 import Idris.Pretty.Annotations
 
 import Data.DPair
-import Data.List.Quantifiers
-import Data.SortedSet
 import Data.String
 import Data.Vect
 import Libraries.Data.IMaybe
@@ -26,8 +22,6 @@ import Libraries.Data.List01
 import Libraries.Data.List01.Quantifiers
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
-
-import Decidable.Equality
 
 import Libraries.Text.PrettyPrint.Prettyprinter
 
@@ -275,10 +269,6 @@ covering
           :: prettyAll xs
 
 Weaken ArgType where
-  weaken (Known c ty) = Known c (weaken ty)
-  weaken (Stuck fty) = Stuck (weaken fty)
-  weaken Unknown = Unknown
-
   weakenNs s (Known c ty) = Known c (weakenNs s ty)
   weakenNs s (Stuck fty) = Stuck (weakenNs s fty)
   weakenNs s Unknown = Unknown
@@ -287,9 +277,6 @@ Weaken (PatInfo p) where
   weakenNs s (MkInfo p el fty un) = MkInfo p (weakenIsVar s el) (weakenNs s fty) un
 
 Weaken (NamedPats todo) where
-  weaken [] = []
-  weaken (p :: ps) = weaken p :: weaken ps
-
   weakenNs ns [] = []
   weakenNs ns (p :: ps) = weakenNs ns p :: weakenNs ns ps
 
@@ -343,6 +330,19 @@ HasNames (PatClause todo vars) where
 
   resolved gam (MkPatClause ns nps i rhs)
      = [| MkPatClause (traverse (resolved gam) ns) (resolved gam nps) (pure i) (resolved gam rhs) |]
+
+-- Whether a pattern is one a tree can split on: a constructor only where it
+-- has all its arguments.
+0 isConPat : Pat -> Bool
+isConPat (PAs _ _ p) = isConPat p
+isConPat (PCon _ _ _ a xs) = a == length xs
+isConPat (PTyCon _ _ a xs) = a == length xs
+isConPat (PLoc {}) = False
+isConPat (PUnmatchable {}) = False
+isConPat _ = True
+
+0 IsConPat : Pat -> Type
+IsConPat = So . isConPat
 
 0 IsConClause : PatClause (a :: todo) vars -> Type
 IsConClause (MkPatClause _ (MkInfo pat _ _ _ :: _) _ _) = IsConPat pat
@@ -433,11 +433,11 @@ looksAt (CompileTime _ CheckingCoverage) (InParts _) _ = True
 looksAt (CompileTime cr Evaluating) (InParts _) r = isErased cr || not (isErased r)
 looksAt _ Entirely r = not (isErased r)
 
--- Whether a pattern is one a tree splits on: a constructor only where it has
--- all its arguments, a delay only where a clause wrote it, since that runs it.
+-- Whether a pattern is one a tree splits on: a delay only where a clause wrote
+-- it, since that runs it.
 splits : Unified -> (p : Pat) -> Maybe (IsConPat p)
-splits _ (PCon _ _ _ a xs)     = toMaybe (a == length xs) Oh
-splits _ (PTyCon _ _ a xs)     = toMaybe (a == length xs) Oh
+splits _ (PCon _ _ _ a xs)     = either Just (const Nothing) (choose (a == length xs))
+splits _ (PTyCon _ _ a xs)     = either Just (const Nothing) (choose (a == length xs))
 splits _ (PConst {})           = Just Oh
 splits _ (PArrow {})           = Just Oh
 splits (InParts _) (PDelay {}) = Just Oh
@@ -506,12 +506,6 @@ data Group : List Name -> -- pattern variables still to process
                   Group todo vars
      ConstGroup : Constant -> List01 True (PatClause todo vars) ->
                   Group todo vars
-
-covering
-{vars : _} -> {todo : _} -> Show (Group todo vars) where
-  show (ConGroup c t _ cs) = "Con " ++ show c ++ ": " ++ show cs
-  show (DelayGroup _ cs) = "Delay: " ++ show cs
-  show (ConstGroup c cs) = "Const " ++ show c ++ ": " ++ show cs
 
 -- The constructor a split takes a column apart by, as a clause's pattern
 -- names it: a data constructor, a type constructor, or the arrow of a
@@ -621,14 +615,14 @@ mutual
 -- parts' types (never into itself, and never leaks into `Split.fixed`, since
 -- outer columns cannot mention `parts`).
 fixParts : {parts, vars : _} -> {auto c : Ref Ctxt Defs} ->
-           FC -> SizeOf parts -> (ty : Term vars) -> (ret : Maybe (NF vars)) ->
+           FC -> SizeOf parts -> (ty : NF vars) -> (ret : Maybe (NF vars)) ->
            (given : Term (parts ++ vars)) -> ColumnTypes parts (parts ++ vars) ->
            Core (Split parts vars)
 fixParts fc l ty Nothing given pts = pure (MkSplit given [] pts)
 fixParts fc l ty (Just ret) given pts
     = do defs <- get Ctxt
          let env = mkEnv fc vars
-         MkFixes pfs cfs <- fixedBy defs env parts ret !(nf defs env ty)
+         MkFixes pfs cfs <- fixedBy defs env parts ret ty
          let pfs' = map (weakenNs l) pfs
          let cfs' = map (\(n, t) => (n, substNames pfs' (weakenNs l t))) cfs
          let allMap = foldr (\(n, t), m => insert n t m) pfs' cfs'
@@ -653,7 +647,6 @@ checkGroupMatch (CName x tag) ps (ConGroup {newargs} x' tag' sp (MkPatClause pvs
     = case checkLengthMatch ps newargs of
            Nothing => NoMatch
            Just prf => if x == x' && tag == tag' then ConMatch prf else NoMatch
-checkGroupMatch (CName x tag) ps _ = NoMatch
 checkGroupMatch CDelay [] (DelayGroup sp (MkPatClause pvs pats pid rhs :: rest))
     = DelayMatch
 checkGroupMatch (CConst c) [] (ConstGroup c' (MkPatClause pvs pats pid rhs :: rest))
@@ -751,12 +744,11 @@ updatePatNames ns (pi :: ps)
 groupCons : {a, vars, todo : _} ->
             {auto i : Ref PName Building} ->
             {auto ct : Ref Ctxt Defs} ->
-            FC -> Name ->
-            List Name -> (scrut : Term vars) ->
+            FC -> List Name -> (scrut : NF vars) ->
             (cs : List01 True (PatClause (a :: todo) vars)) ->
             (0 isCons : All IsConClause cs) =>
             Core (List01 True (Group todo vars))
-groupCons fc fn pvars scrut (x :: xs) {isCons = p :: ps}
+groupCons fc pvars scrut (x :: xs) {isCons = p :: ps}
     = foldlC (uncurry . gc scrut) !(gc scrut [] x p) $ pushIn xs ps
   where
     -- The type of the constructor a split is by, whose arguments are the
@@ -776,7 +768,7 @@ groupCons fc fn pvars scrut (x :: xs) {isCons = p :: ps}
              nfClosed defs (mkEnv fc vars') t
 
     addConG : {vars', todo' : _} ->
-              Term vars' -> Unified -> (pargs : List Pat) -> SplitBy pargs ->
+              NF vars' -> Unified -> (pargs : List Pat) -> SplitBy pargs ->
               NamedPats todo' vars' ->
               Int -> (rhs : Term vars') ->
               (acc : List01 ne (Group todo' vars')) ->
@@ -813,7 +805,7 @@ groupCons fc fn pvars scrut (x :: xs) {isCons = p :: ps}
     -- evaluation when case analysis reaches it (dealt with in the evaluator
     -- and compiler)
     addDelayG : {vars', todo' : _} ->
-                Term vars' -> Unified -> Delaying -> Pat -> Pat -> NamedPats todo' vars' ->
+                NF vars' -> Unified -> Delaying -> Pat -> Pat -> NamedPats todo' vars' ->
                 Int -> (rhs : Term vars') ->
                 (acc : List01 ne (Group todo' vars')) ->
                 Core (List01 True (Group todo' vars'))
@@ -863,7 +855,7 @@ groupCons fc fn pvars scrut (x :: xs) {isCons = p :: ps}
         = (g ::) <$> addConstG c pats pid rhs gs
 
     addGroup : {vars, todo, idx : _} ->
-               Term vars -> Unified -> (pat : Pat) -> (0 _ : IsConPat pat) =>
+               NF vars -> Unified -> (pat : Pat) -> (0 _ : IsConPat pat) =>
                (0 p : IsVar nm idx vars) ->
                NamedPats todo vars -> Int -> Term vars ->
                List01 ne (Group todo vars) ->
@@ -872,14 +864,10 @@ groupCons fc fn pvars scrut (x :: xs) {isCons = p :: ps}
     -- variable we're doing the case split on
     addGroup sty un (PAs fc n p) pprf pats pid rhs acc
          = addGroup sty un p pprf pats pid (substName n (Local fc (Just True) idx pprf) rhs) acc
-    addGroup sty un (PCon cfc n t a pargs) pprf pats pid rhs acc
-         = if a == length pargs
-              then addConG sty un pargs (ByData n t a) pats pid rhs acc
-              else throw (CaseCompile cfc fn (NotFullyApplied n))
-    addGroup sty un (PTyCon cfc n a pargs) pprf pats pid rhs acc
-         = if a == length pargs
-           then addConG sty un pargs (ByType n a) pats pid rhs acc
-           else throw (CaseCompile cfc fn (NotFullyApplied n))
+    addGroup sty un (PCon _ n t a pargs) pprf pats pid rhs acc
+         = addConG sty un pargs (ByData n t a) pats pid rhs acc
+    addGroup sty un (PTyCon _ n a pargs) pprf pats pid rhs acc
+         = addConG sty un pargs (ByType n a) pats pid rhs acc
     addGroup sty un (PArrow _ x s t) pprf pats pid rhs acc
          = addConG sty un [s, t] (ByArrow x) pats pid rhs acc
     -- Go inside the delay; we'll flag the case as needing to force its
@@ -894,7 +882,7 @@ groupCons fc fn pvars scrut (x :: xs) {isCons = p :: ps}
          = addConG sty un [predecessorPat fc m i] (ByData m.succ succTag 1) pats pid rhs acc
 
     gc : {a, vars, todo : _} ->
-         Term vars ->
+         NF vars ->
          List01 ne (Group todo vars) ->
          (p : PatClause (a :: todo) vars) ->
          (0 _ : IsConClause p) ->
@@ -905,43 +893,34 @@ groupCons fc fn pvars scrut (x :: xs) {isCons = p :: ps}
 getFirstPat : NamedPats (p :: ps) ns -> Pat
 getFirstPat (p :: _) = pat p
 
-getFirstArgType : NamedPats (p :: ps) ns -> ArgType ns
-getFirstArgType (p :: _) = argType p
-
 -- Check whether all the initial patterns have the same concrete, known
 -- and matchable type, which is multiplicity > 0.
 -- If so, it's okay to match on it
 sameType : {ns : _} ->
            {auto c : Ref Ctxt Defs} ->
-           FC -> Phase -> Name ->
-           Env Term ns -> List01 ne (NamedPats (p :: ps) ns) ->
-           Core ()
-sameType fc phase fn env [] = pure ()
-sameType {ns} fc phase fn env (p :: xs)
-    = do defs <- get Ctxt
-         case getFirstArgType p of
-              Known _ t => sameTypeAs phase
-                                      !(nf defs env t)
-                                      (map getFirstArgType xs)
-              ty => throw (CaseCompile fc fn DifferingTypes)
+           FC -> List01 True (NamedPats (p :: ps) ns) -> Core Bool
+sameType fc (pi :: xs)
+    = do let Known _ t = argType (getPat First pi)
+              | _ => pure False
+         sameTypeAs !(nf !(get Ctxt) (mkEnv fc ns) t) xs
   where
-    headEq : NF ns -> NF ns -> Phase -> Bool
-    headEq (NBind _ _ (Pi {}) _) (NBind _ _ (Pi {}) _) _ = True
-    headEq (NTCon _ n _ _) (NTCon _ n' _ _) _ = n == n'
-    headEq (NPrimVal _ c) (NPrimVal _ c') _ = c == c'
-    headEq (NType {}) (NType {}) _ = True
-    headEq (NErased _ (Dotted x)) y ph = headEq x y ph
-    headEq x (NErased _ (Dotted y)) ph = headEq x y ph
-    headEq _ _ _ = False
+    headEq : NF ns -> NF ns -> Bool
+    headEq (NBind _ _ (Pi {}) _) (NBind _ _ (Pi {}) _) = True
+    headEq (NTCon _ n _ _) (NTCon _ n' _ _) = n == n'
+    headEq (NPrimVal _ c) (NPrimVal _ c') = c == c'
+    headEq (NType {}) (NType {}) = True
+    headEq (NErased _ (Dotted x)) y = headEq x y
+    headEq x (NErased _ (Dotted y)) = headEq x y
+    headEq _ _ = False
 
-    sameTypeAs : forall ne. Phase -> NF ns -> List01 ne (ArgType ns) -> Core ()
-    sameTypeAs _ ty [] = pure ()
-    sameTypeAs ph ty (Known r t :: xs) =
-         do defs <- get Ctxt
-            if headEq ty !(nf defs env t) phase
-               then sameTypeAs ph ty xs
-               else throw (CaseCompile fc fn DifferingTypes)
-    sameTypeAs p ty _ = throw (CaseCompile fc fn DifferingTypes)
+    sameTypeAs : forall ne. NF ns -> List01 ne (NamedPats (p :: ps) ns) -> Core Bool
+    sameTypeAs ty [] = pure True
+    sameTypeAs ty (pi :: xs)
+        = do let Known _ t = argType (getPat First pi)
+                  | _ => pure False
+             True <- headEq ty <$> nf !(get Ctxt) (mkEnv fc ns) t
+                  | False => pure False
+             sameTypeAs ty xs
 
 -- Check whether all the initial patterns are the same, or are all a variable.
 -- If so, we'll match it to refine later types and move on
@@ -971,16 +950,11 @@ samePat (pi :: xs)
     samePatAs (PLoc fc n) (PLoc _ _ :: ps) = samePatAs (PLoc fc n) ps
     samePatAs x y = False
 
-getScore : {ns : _} ->
-           {auto c : Ref Ctxt Defs} ->
-           FC -> Phase -> Name ->
-           List01 True (NamedPats (p :: ps) ns) ->
-           Core (Either CaseError ())
-getScore fc phase name npss
-    = catch (Right () <$ sameType fc phase name (mkEnv fc ns) npss)
-            $ \case
-              CaseCompile _ _ err => pure $ Left err
-              err => throw err
+-- Whether the tree can split on the first column of these clauses.
+viable : {ns : _} ->
+         {auto c : Ref Ctxt Defs} ->
+         FC -> List01 True (NamedPats (p :: ps) ns) -> Core Bool
+viable fc npss = if samePat npss then pure True else sameType fc npss
 
 -- Whether a type is computed far enough to say what its values are.
 computed : NF vars -> Bool
@@ -1021,15 +995,12 @@ pickNextViable : {p, ns, ps : _} ->
                  Core (n ** NVar n (p :: ps))
 -- last possible variable
 pickNextViable {ps = []} fc phase fn _ npss
-    = if samePat npss
-         then pure (_ ** MkNVar First)
-         else do Right () <- getScore fc phase fn npss
-                       | Left err => throw (CaseCompile fc fn err)
-                 pure (_ ** MkNVar First)
+    = do True <- viable fc npss
+              | False => throw (CaseCompile fc fn DifferingTypes)
+         pure (_ ** MkNVar First)
 pickNextViable {p} {ps = q :: qs} fc phase fn (ty :: ts) npss
-    = do viable <- if samePat npss then pure (Right ()) else getScore fc phase fn npss
-         let Right () = viable
-             | Left _ => later
+    = do True <- viable fc npss
+              | False => later
          if !(waits fc phase ty npss)
             then catch later $ \case
                    CaseCompile {} => pure (_ ** MkNVar First)
@@ -1203,31 +1174,30 @@ putsOff phase cs@(c :: _) = typed (getNPs c) && (let (_ ** _ ** placed) = arrang
     later (InPlace placed) = later placed
     later (Postponed _) = True
 
+-- What an alternative tells its value by, a constant or a constructor's name,
+-- a delay being the one constructor of its type; nothing for the default.
+total
+keyOf : CaseAlt vars -> Maybe (Either Constant Name)
+keyOf (ConCase n _ _ _) = Just (Right n)
+keyOf (DelayCase {}) = Just (Right (knownUN KDelay))
+keyOf (ConstCase c _) = Just (Left c)
+keyOf (DefaultCase _) = Nothing
+
 -- What a tree may assume of a variable a case further up has matched: the
--- alternative of this constructor was taken, or the default, past these
--- constructors.
-data Matched = IsCon Name | NoneOf (List Name)
+-- alternative of this key was taken, or the default, past these keys.
+data Matched = Is (Either Constant Name) | NoneOf (List (Either Constant Name))
 
 -- The alternatives of a case on the matched variable that can still be
--- taken: under a constructor's alternative, that constructor's, or else the
--- default; under the default, all but the matched constructors'. A data or
--- type constructor is told apart by its name, which is how the evaluator
--- matches a type constructor.
+-- taken: under a key's alternative, that key's, or else the default; under
+-- the default, all but the matched keys'. Keys are compared as the evaluator
+-- compares a value with an alternative's constant or type constructor.
 total
 taken : Matched -> List (CaseAlt vars) -> List (CaseAlt vars)
-taken (IsCon n) alts
-    = case filter isThat alts of
+taken (Is k) alts
+    = case filter ((Just k ==) . keyOf) alts of
            (a :: _) => [a]
            [] => filter isDefault alts
-  where
-    isThat : CaseAlt vars -> Bool
-    isThat (ConCase n' _ _ _) = n == n'
-    isThat _ = False
-taken (NoneOf ns) alts = filter (not . matchedCon) alts
-  where
-    matchedCon : CaseAlt vars -> Bool
-    matchedCon (ConCase n _ _ _) = n `elem` ns
-    matchedCon _ = False
+taken (NoneOf ks) alts = filter (maybe True (not . (`elem` ks)) . keyOf) alts
 
 -- A case none of whose alternatives can be taken, which no evaluation
 -- reaches, keeps its own: every case the builder makes has an alternative.
@@ -1323,41 +1293,36 @@ mutual
                List01 True (Group todo vars) -> IMaybe ne (CaseTree vars) ->
                Core (CaseTree vars)
   caseGroups fc fn phase el ty ts gs errorCase
-      = Case idx el (resolveNames vars ty) <$> altGroups gs
+      = do alts <- altGroups gs
+           let other = DefaultCase . pruneCase (MkVar el) (NoneOf (mapMaybe keyOf alts)) <$> errorCase
+           pure (Case idx el (resolveNames vars ty) (alts ++ toList other))
     where
-      -- The constructors this case matches.
-      matched : forall ne. List01 ne (Group todo vars) -> List Name
-      matched [] = []
-      matched (ConGroup cn _ _ _ :: cs) = cn :: matched cs
-      matched (_ :: cs) = matched cs
-
       -- The fallthrough tree is copied into every alternative. Each copy is
-      -- reached only with 'el' known to be that alternative's constructor
-      -- (or, for the default, none of the others), so its own cases on 'el'
-      -- keep only the alternatives that can still be taken. Without this a
-      -- function whose clauses alternate between a constructor and a
-      -- wildcard in one argument gets a tree exponential in the number of
-      -- clauses.
+      -- reached only with 'el' known to match that alternative (or, for the
+      -- default, none of the others), so its own cases on 'el' keep only the
+      -- alternatives that can still be taken. Without this a function whose
+      -- clauses alternate between a pattern and a wildcard in one argument
+      -- gets a tree exponential in the number of clauses.
+      fallthrough : SizeOf parts -> Either Constant Name -> IMaybe ne (CaseTree (parts ++ vars))
+      fallthrough l key = pruneCase (weakenNs l (MkVar el)) (Is key) . weakenNs l <$> errorCase
+
       altGroups : forall ne. List01 ne (Group todo vars) -> Core (List (CaseAlt vars))
-      altGroups [] = pure $ toList $
-          DefaultCase . pruneCase (MkVar el) (NoneOf (matched gs)) <$> errorCase
+      altGroups [] = pure []
       altGroups (ConGroup {newargs} cn tag sp rest :: cs)
           = do let l = mkSizeOf newargs
                ts' <- refineAll fc ((pvar, sp.given) :: sp.fixed) (weakenNs l ts)
-               crest <- match fc fn phase (sp.partTypes ++ ts') rest
-                          (map (pruneCase (weakenNs l (MkVar el)) (IsCon cn) . weakenNs l)
-                               errorCase)
+               crest <- match fc fn phase (sp.partTypes ++ ts') rest (fallthrough l (Right cn))
                cs' <- altGroups cs
                pure (ConCase cn tag newargs crest :: cs')
       altGroups (DelayGroup {tyarg} {valarg} sp rest :: cs)
           = do let l = mkSizeOf [tyarg, valarg]
                ts' <- refineAll fc ((pvar, sp.given) :: sp.fixed) (weakenNs l ts)
-               crest <- match fc fn phase (sp.partTypes ++ ts') rest (map (weakenNs l) errorCase)
+               crest <- match fc fn phase (sp.partTypes ++ ts') rest (fallthrough l (Right (knownUN KDelay)))
                cs' <- altGroups cs
                pure (DelayCase tyarg valarg crest :: cs')
       altGroups (ConstGroup c rest :: cs)
           = do ts' <- refineColumns fc (NameMap.singleton pvar (PrimVal fc c)) ts
-               crest <- match fc fn phase ts' rest errorCase
+               crest <- match fc fn phase ts' rest (pruneCase (MkVar el) (Is (Left c)) <$> errorCase)
                cs' <- altGroups cs
                pure (ConstCase c crest :: cs')
 
@@ -1387,7 +1352,7 @@ mutual
            ty <- quoteCleared defs (mkEnv fc vars) tynf
            -- Coverage's own tree would split another column first (`waits`).
            unless (computed tynf) $ update PName { covers := False }
-           groups <- groupCons fc fn pvars ty refinedcs
+           groups <- groupCons fc pvars !(nf defs (mkEnv fc vars) ty) refinedcs
            caseGroups fc fn phase pprf ty ts groups err
 
   varRule : {a, vars, todo : _} ->
@@ -1435,9 +1400,8 @@ mutual
       -- If it's an as pattern, replace the name with the relevant variable on
       -- the rhs then continue with the inner pattern
       updateVar (MkPatClause pvars (MkInfo (PAs pfc n pat) prf fty un :: pats) pid rhs)
-          = do pats' <- substInPats fc a (mkTerm _ pat) pats
-               let rhs' = substName n (Local pfc (Just True) _ prf) rhs
-               updateVar (MkPatClause pvars (MkInfo pat prf fty un :: pats') pid rhs')
+          = updateVar (MkPatClause pvars (MkInfo pat prf fty un :: pats) pid
+                         (substName n (Local pfc (Just True) _ prf) rhs))
       -- match anything, name won't appear in rhs but need to update
       -- LHS pattern types based on what we've learned
       updateVar (MkPatClause pvars (MkInfo pat prf fty _ :: pats) pid rhs)
@@ -1568,7 +1532,7 @@ patCompile : {auto c : Ref Ctxt Defs} ->
              ClosedTerm -> List01 True (Unified, List Pat, ClosedTerm) ->
              Core (args ** (CaseTree args, Bool))
 patCompile fc fn phase ty (p :: ps)
-    = do let (ns ** n) = getNames 0 (fst (snd p))
+    = do let ns = getNames 0 (fst (snd p))
          defs <- get Ctxt
          colTys <- mkColTypes defs fc ns ty
          pats <- mkPatClausesFrom 0 ns colTys (p :: ps)
@@ -1592,11 +1556,9 @@ patCompile fc fn phase ty (p :: ps)
              ps' <- mkPatClausesFrom (i + 1) ns colTys ps
              pure (p' :: ps')
 
-    getNames : Int -> List Pat -> (ns : Scope ** SizeOf ns)
-    getNames i [] = ([] ** zero)
-    getNames i (x :: xs) =
-      let (ns ** n) = getNames (i + 1) xs
-      in (MN (known Karg) i :: ns ** suc n)
+    getNames : Int -> List Pat -> Scope
+    getNames i [] = []
+    getNames i (_ :: xs) = MN (known Karg) i :: getNames (i + 1) xs
 
 toPatClause : {auto c : Ref Ctxt Defs} ->
               FC -> Name -> (Unified, ClosedTerm, ClosedTerm) ->
@@ -1642,75 +1604,27 @@ mutual
   findReached (STerm i _) = [i]
   findReached _ = []
 
--- Replace a default case with explicit branches for the constructors.
--- This is easier than checking whether a default is needed when traversing
--- the tree (just one constructor lookup up front).
--- Unreachable defaults are those that when replaced by all possible constructors
--- followed by a removal of duplicate cases there is one _fewer_ total case alts.
-identifyUnreachableDefaults : {auto c : Ref Ctxt Defs} ->
-                              {vars : _} ->
-                              FC -> Defs -> NF vars -> List (CaseAlt vars) ->
-                              Core (SortedSet Int)
--- Where the type does not say its constructors, the catch all is needed.
-identifyUnreachableDefaults fc defs nfty cs
-    = do let True = any isDefault cs
-             | False => pure empty
-         Just cons <- getCons defs nfty
-             | Nothing => pure empty
-         let (cs'', extraClauseIdxs) = dropRep (concatMap (rep cons) cs) empty
-         let extraClauseIdxs' =
-           if (length cs == (length cs'' + 1))
-              then extraClauseIdxs
-              else empty
-         -- if a clause is unreachable under all the branches it can be found under
-         -- then it is entirely unreachable.
-         when (not $ null extraClauseIdxs') $
-           log "compile.casetree.clauses" 25 $
-             "Marking the following clause indices as unreachable under the current branch of the tree: " ++ (show extraClauseIdxs')
-         pure extraClauseIdxs'
-  where
-    rep : List DataCon -> CaseAlt vars -> List (CaseAlt vars)
-    rep cons (DefaultCase sc) = map (mkAlt fc sc) cons
-    rep cons c = [c]
-
-    dropRep : List (CaseAlt vars) -> SortedSet Int -> (List (CaseAlt vars), SortedSet Int)
-    dropRep [] extra = ([], extra)
-    dropRep (c@(ConCase n t args sc) :: rest) extra
-          -- assumption is that there's no defaultcase in 'rest' because
-          -- we've just removed it
-        = let (filteredClauses, extraCases) = partition (not . tagIs t) rest
-              extraClauses = extraCases >>= findReachedAlts
-              (rest', extra') = dropRep filteredClauses $ fromList extraClauses
-          in  (c :: rest', extra `union` extra')
-    dropRep (c :: rest) extra
-        = let (rest', extra') = dropRep rest extra
-          in  (c :: rest', extra')
-
-||| Find unreachable default paths through the tree for each clause.
-||| This is accomplished by expanding default clases into all concrete constructions
-||| and then listing the clauses reached.
-||| This list of clauses can be substracted from the list of "reachable" clauses
-||| and if it turns out that the number of unreachable ways to use a clause is equal
-||| to the number of ways to reach a RHS for that clause then the clause is totally
-||| superfluous (it will never be reached).
+||| The clauses at the leaves of the defaults no value reaches, once for each
+||| leaf: a default past an alternative for every constructor of the type. Where
+||| the type does not say its constructors, the default is needed. A clause with
+||| as many such leaves as it has in the whole tree is never reached.
 findExtraDefaults : {auto c : Ref Ctxt Defs} ->
                     {vars : _} ->
                     FC -> Defs -> CaseTree vars ->
                     Core (List Int)
-findExtraDefaults fc defs (Case idx el ty altsIn)
-  = do let fenv = mkEnv fc vars
-       nfty <- nf defs fenv ty
-       extraCases <- identifyUnreachableDefaults fc defs nfty altsIn
-       extraCases' <- concat <$> traverse findExtraAlts altsIn
-       pure (Prelude.toList extraCases ++ extraCases')
+findExtraDefaults fc defs (Case idx el ty alts)
+    = concat <$> traverse extra alts
   where
-    findExtraAlts : CaseAlt vars -> Core (List Int)
-    findExtraAlts (ConCase x tag args ctree) = findExtraDefaults fc defs ctree
-    findExtraAlts (DelayCase x arg ctree) = findExtraDefaults fc defs ctree
-    findExtraAlts (ConstCase x ctree) = findExtraDefaults fc defs ctree
-    -- already handled defaults by elaborating them to all possible cons
-    findExtraAlts (DefaultCase ctree) = pure []
-
+    extra : CaseAlt vars -> Core (List Int)
+    extra (ConCase x tag args ctree) = findExtraDefaults fc defs ctree
+    extra (DelayCase x arg ctree) = findExtraDefaults fc defs ctree
+    extra (ConstCase x ctree) = findExtraDefaults fc defs ctree
+    extra (DefaultCase ctree)
+        = do Just cons@(_ :: _) <- getCons defs !(nf defs (mkEnv fc vars) ty)
+                  | _ => pure []
+             pure (if all (\con => any (tagIs con.tag) (filter (not . isDefault) alts)) cons
+                      then findReached ctree
+                      else [])
 findExtraDefaults fc defs ctree = pure []
 
 -- Returns the case tree, whether it is the one coverage is checked by too,

@@ -7,7 +7,6 @@ import Core.TT
 
 import Data.DPair
 import Data.List
-import Data.So
 import Data.String
 import Idris.Pretty.Annotations
 
@@ -146,21 +145,6 @@ public export
 predecessorPat : FC -> NaturalMaker -> (count : Integer) -> Pat
 predecessorPat fc m i = if i - 1 >= 1 then PCount fc m (i - 1) else PCon fc m.zero zeroTag 0 []
 
-public export
-0 isConPat : Pat -> Bool
-isConPat (PAs _ _ p) = isConPat p
-isConPat (PCon {}) = True
-isConPat (PTyCon {}) = True
-isConPat (PConst {}) = True
-isConPat (PArrow {}) = True
-isConPat (PDelay {}) = True
-isConPat (PCount {}) = True
-isConPat _ = False
-
-public export
-0 IsConPat : Pat -> Type
-IsConPat = So . isConPat
-
 -- A case tree shown with each term it holds shown by `sh`, in the scope
 -- the term is in.
 showCT : ({vs : Scope} -> t vs -> String) ->
@@ -201,10 +185,6 @@ showTree sh = showCT sh ""
 export
 {vars : _} -> Show (CaseTree vars) where
   show = showCT showTerm ""
-
-export
-{vars : _} -> Show (CaseAlt vars) where
-  show = showCA showTerm ""
 
 -- A pattern shown with the patterns it holds shown by a function of its
 -- own, so that every recursive call is on a part of its argument.
