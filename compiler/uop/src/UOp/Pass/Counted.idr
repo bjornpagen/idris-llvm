@@ -541,7 +541,7 @@ storeRange f = do
   let prune : List UOpId -> UOpId -> List UOpId
       prune gone u = if any (\n => elem u n.src && not (elem n.nodeId gone)) fg.nodes
                        then gone else u :: gone
-      dead = foldl prune [step.term] [next, f.one]
+      dead := foldl prune [step.term] [next, f.one]
       rewriteNode : UOpNode -> Maybe UOpNode
       rewriteNode n =
         if n.nodeId == root.term then Just (mkPureNode root.term TUnit bodyId [] (InstConst CUnit)).node

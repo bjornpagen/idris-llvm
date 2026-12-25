@@ -71,7 +71,7 @@ total
 closedField _ = Refl
 
 -- A function's type past some arguments. `uses` has the variables that the
--- rest, and each rest after it, mentions, or nothing if the rest computes.
+-- rest past each binder mentions, or nothing if the rest computes.
 public export
 data Past : Type where
   MkPast : SizeOf vs -> SubstEnv vs [] -> Term vs -> (uses : List NatSet) -> Past

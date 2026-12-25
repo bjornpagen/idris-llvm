@@ -46,23 +46,26 @@ givesData (Bind _ _ (Pi {}) sc) = givesData sc
 givesData ty = case fst (unwindApp ty) of Ref _ (TyCon _) _ => True; PrimVal _ (PrT _) => True; _ => False
 
 -- Keep the pending erasures at the scope in which we found each Pi.
--- Substitution cannot change a Pi or universe head. A reducible head
--- still sees exactly the preceding binders replaced by placeholders.
+-- Substitution cannot change a Pi, a universe or a type constructor at the
+-- head. A reducible head still sees exactly the values of the binders before.
+public export
 data PiHead : Type where
   NonPi : PiHead
   Arrow : {0 vs : Scope} -> {x : Name} ->
           SizeOf vs -> SubstEnv vs [] -> RigCount -> Term vs -> Term (x :: vs) -> PiHead
 
+opened : {auto c : Ref Ctxt Defs} -> SizeOf vs -> SubstEnv vs [] -> Term vs -> Core PiHead
+opened sz env t = (\case Bind _ _ (Pi _ rig _ dom) sc => Arrow zero [] rig dom sc; _ => NonPi) <$> normaliseHead (substs sz env (Core.Name.Scoped.embed t))
+
+export
 piHead : {auto c : Ref Ctxt Defs} -> SizeOf vs -> SubstEnv vs [] -> Term vs -> Core PiHead
 piHead sz env (Bind _ _ (Pi _ rig _ dom) sc) = pure (Arrow sz env rig dom sc)
 piHead _ _ (TType {}) = pure NonPi
-piHead sz env t = do
-  Bind _ _ (Pi _ rig _ dom) sc <- normaliseTypeTerm (substs sz env (Core.Name.Scoped.embed t))
-    | _ => pure NonPi
-  pure (Arrow zero [] rig dom sc)
+piHead sz env t = case getFn t of Ref _ (TyCon _) _ => pure NonPi; _ => opened sz env t
 
-usesOf : Term vs -> List NatSet
-usesOf ty = if computes ty then [] else uncurry (::) (go ty)
+-- What a type mentions, and what it does past each of its binders.
+usesOf : Term vs -> Maybe (NatSet, List NatSet)
+usesOf ty = toMaybe (not (computes ty)) (go ty)
   where
     go : {0 ws : Scope} -> Term ws -> (NatSet, List NatSet)
     go (Bind _ _ (Pi _ _ _ dom) sc) = let (next, later) = go sc in (NatSet.union (freeIndicesSet 0 dom) (NatSet.popZ next), next :: later)
@@ -70,7 +73,7 @@ usesOf ty = if computes ty then [] else uncurry (::) (go ty)
 
 export
 begin : ClosedTerm -> Past
-begin ty = MkPast zero [] ty (usesOf ty)
+begin ty = MkPast zero [] ty (maybe [] snd (usesOf ty))
 
 export
 restOf : Past -> ClosedTerm
@@ -79,7 +82,7 @@ restOf (MkPast sz env rest _) = substs sz env (Core.Name.Scoped.embed rest)
 ||| Whether the type after the next binder mentions it, or may.
 export
 needsNext : Past -> Bool
-needsNext (MkPast _ _ _ (_ :: used :: _)) = NatSet.elem 0 used
+needsNext (MkPast _ _ _ (used :: _)) = NatSet.elem 0 used
 needsNext _ = True
 
 letGo : Nat -> NatSet -> SubstEnv vs [] -> SubstEnv vs []
@@ -88,19 +91,16 @@ letGo i used (v :: env) = (if NatSet.elem i used then v else Erased EmptyFC Plac
 
 advance : {auto c : Ref Ctxt Defs} -> (uses : List NatSet) -> SizeOf vs -> SubstEnv vs [] -> Term (x :: vs) -> ClosedTerm -> Core Past
 advance uses sz env sc v = do
-  let left = case uses of _ :: more@(_ :: _ :: _) => more; _ => usesOf sc
-  (v, env) <- case left of
-    [] => pure (v, env)
-    used :: _ => (, letGo 1 used env) <$> (if NatSet.elem 0 used then readTypeBy clearDefs v else pure (Erased EmptyFC Placeholder))
-  pure (MkPast (suc sz) (v :: env) sc left)
+  let Just (used, later) = case uses of next :: later => Just (next, later); [] => usesOf sc
+    | Nothing => pure (MkPast (suc sz) (v :: env) sc [])
+  v <- if NatSet.elem 0 used then readTypeBy clearDefs v else pure (Erased EmptyFC Placeholder)
+  pure (MkPast (suc sz) (v :: letGo 1 used env) sc later)
 
 ||| The next binder, with its domain and codomain closed, and the way past it.
 export
 openPi : {auto c : Ref Ctxt Defs} -> Past -> Core (Maybe NextPi)
 openPi (MkPast sz env ty uses) = do
-  Arrow {x} sz env rig dom sc <- (case (uses, ty) of
-    (_ :: _, Bind _ _ (Pi _ rig _ dom) sc) => pure (Arrow sz env rig dom sc)
-    _ => (\case Bind _ _ (Pi _ rig _ dom) sc => Arrow zero [] rig dom sc; _ => NonPi) <$> normaliseHead (substs sz env (Core.Name.Scoped.embed ty))) | NonPi => pure Nothing
+  Arrow {x} sz env rig dom sc <- (if isNil uses then opened sz env ty else piHead sz env ty) | NonPi => pure Nothing
   pure (Just (x ** (rig, Delay (substs sz env (Core.Name.Scoped.embed dom)), Delay (substTerm (the (SizeOf [x]) (suc zero)) sz env (Core.Name.Scoped.embed sc)), advance uses sz env sc)))
 
 -- `put` gives what stands for an argument, by position and quantity, or stops.

@@ -16,6 +16,7 @@ import Core.Normalise
 import Core.Primitives.Names
 import Core.TT.Primitive
 import Core.TT.Term
+import Core.TT.Term.Subst
 import Core.Value
 import Data.Buffer
 import Data.List
@@ -29,6 +30,7 @@ import Front.Prims.Types
 import public Idris.Syntax
 import Libraries.Data.ANameMap
 import Libraries.Data.IntMap
+import Libraries.Data.List.SizeOf
 import Libraries.Data.StringMap
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
@@ -343,12 +345,13 @@ SpecStack = NameMap (List (List ArgGrowth))
 
 -- The enclosing function's type, opened as far as a case arm has needed it.
 -- `Open` keeps the rest of the type and the parameter value it was opened at,
--- so the next arm opens again only what its refinement changed. `Settled`
+-- so the next arm opens again only what its refinement changed. The values
+-- wait in an environment, so opening a binder copies nothing after it. `Settled`
 -- is the answer: whether an erased parameter's type has no constructor.
 public export
 data Opened : Type where
-  Raw     : ClosedTerm -> Opened
-  Open    : Term [x] -> (at : ClosedTerm) -> Opened -> Opened
+  Raw     : SizeOf vs -> SubstEnv vs [] -> Term vs -> Opened
+  Open    : SizeOf vs -> SubstEnv vs [] -> Term (x :: vs) -> (at : ClosedTerm) -> Opened -> Opened
   Settled : Bool -> Opened
 
 -- Pattern matching and primitive admission consult the same lexical
@@ -577,69 +580,65 @@ staticArgSize (SARuntime _) = 0
 staticArgSize (SAStatic tm) = termSize tm
 staticArgSize (SACap tm _)  = termSize tm
 
--- Substitution often leaves only a constructor spine. Such terms read
--- back unchanged except for expansion of indexed names. A local under
--- a binder still needs readback to restore its level and location.
-data Readback = Unchanged | ExpandNames | Relocate | Evaluate
+-- What a reading of a type meets below its head: whether a name to make full,
+-- and the functions, which stay as they are unless every context reduces them.
+Parts : Type
+Parts = (Bool, List Name)
 
-nameWork : Name -> Readback
-nameWork (Resolved _) = ExpandNames
-nameWork _ = Unchanged
+named : Name -> Parts -> Parts
+named n = mapFst (|| case n of Resolved _ => True; _ => False)
 
-combineWork : Readback -> Readback -> Readback
-combineWork Unchanged b = b
-combineWork a Unchanged = a
-combineWork ExpandNames ExpandNames = ExpandNames
-combineWork Evaluate _ = Evaluate; combineWork _ Evaluate = Evaluate
-combineWork _ _ = Relocate
+-- Nothing if a part computes in every context.
+partsOf : (applied : Bool) -> Term vars -> Parts -> Maybe Parts
+partsOf False (Local {}) ps = Just ps
+partsOf _ (App _ f x) ps = partsOf True f ps >>= partsOf False x
+-- A bare primitive type can read back as a constant or universe.
+partsOf False (Ref _ (TyCon Z) n) ps = maybe (Just (named n ps)) (const Nothing) (knownRoot n)
+partsOf _ (Ref _ Func n) ps = Just (named n (mapSnd (n ::) ps))
+partsOf _ (Ref _ _ n) ps = Just (named n ps)
+partsOf False (TType _ n) ps = Just (named n ps)
+partsOf False (TDelayed _ _ t) ps = partsOf False t ps
+partsOf False (Bind _ _ (Pi _ _ (DefImplicit _) _) _) _ = Nothing
+partsOf False (Bind _ _ (Pi _ _ _ dom) cod) ps = partsOf False dom ps >>= partsOf False cod
+partsOf False (Erased _ (Dotted _)) _ = Nothing
+partsOf False tm ps = case tm of PrimVal {} => Just ps; Erased {} => Just ps; _ => Nothing
+partsOf _ _ _ = Nothing
 
-readbackWork : (applied : Bool) -> Term vars -> Readback
-readbackWork False (Local {}) = Relocate
-readbackWork _ (App _ f x) = case readbackWork True f of
-  Evaluate => Evaluate
-  work => combineWork work (readbackWork False x)
-readbackWork False (Ref _ (TyCon Z) n) =
-  -- A bare primitive type can read back as a constant or universe.
-  case knownRoot n of
-    Nothing => nameWork n
-    Just _ => Evaluate
-readbackWork _ (Ref _ (TyCon _) n) = nameWork n
-readbackWork _ (Ref _ (DataCon _ _) n) = nameWork n
-readbackWork False (PrimVal _ _) = Unchanged
-readbackWork False (Erased _ Placeholder) = Unchanged
-readbackWork False (Erased _ Impossible) = Unchanged
-readbackWork False (TType _ n) = nameWork n
-readbackWork False (TDelayed _ _ t) = readbackWork False t
-readbackWork False (Bind _ _ (Pi _ _ (DefImplicit _) _) _) = Evaluate
-readbackWork False (Bind _ _ (Pi _ _ _ dom) cod) = case readbackWork False dom of
-  Evaluate => Evaluate
-  work => combineWork work (readbackWork False cod)
-readbackWork _ _ = Evaluate
-
--- Whether an argument put in a type can be evaluated or dropped there.
+-- Whether a part of a type computes, so that what it mentions is not settled.
 export
 computes : Term vars -> Bool
-computes (Local {}) = True; computes (TDelayed _ _ t) = computes t
-computes tm = case readbackWork False tm of Evaluate => True; _ => False
+computes tm = isNothing (partsOf False tm (False, []))
 
--- The one evaluation of lowering. Case trees match a type constructor by its
--- resolved name, and lowering's own terms hold full names.
+-- Nothing if a reading evaluates the type, else whether it has a name to make full.
+settled : {auto c : Ref Ctxt Defs} -> Term vars -> Core (Maybe Bool)
+settled tm = do
+  let False = opens tm | True => pure Nothing
+      Just (toName, fns) = partsOf False tm (False, []) | Nothing => pure Nothing
+  gam <- (.gamma) <$> get Ctxt
+  reduced <- anyM (\n => maybe False (\d => case d.definition of PMDef info _ _ => info.alwaysReduce; _ => False) <$> lookupCtxtExact n gam) fns
+  pure (toMaybe (not reduced) toName)
+  where
+    opens : Term vs -> Bool
+    opens (TDelayed _ _ t) = opens t
+    opens t = case getFn t of Ref _ Func _ => True; Local {} => True; _ => False
+
+-- The one evaluation of lowering.
 export
 evaluateIn : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Evaluation -> (seen : Defs -> Defs) -> Env Term vs -> Term vs -> Core (NF vs)
-evaluateIn ev seen env tm = toResolvedNames tm >>= nfOpts ev (seen !(get Ctxt)) env
+evaluateIn ev seen env tm = nfOpts ev (seen !(get Ctxt)) env tm
 
 -- A term's head opens by the definitions `seen` leaves, its parts by none.
 export
 readBy : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Evaluation -> (seen : Defs -> Defs) -> Env Term vs -> Term vs -> Core (Term vs)
-readBy ev seen env tm = evaluateIn ev seen env tm >>= quote (clearDefs !(get Ctxt)) env >>= toFullNames
+readBy ev seen env tm = evaluateIn ev seen env tm >>= quoteCleared !(get Ctxt) env >>= toFullNames
 
 ||| A closed type with its head opened. At `clearDefs`, as read inside another type.
 export
 readTypeBy : {auto c : Ref Ctxt Defs} -> (seen : Defs -> Defs) -> ClosedTerm -> Core ClosedTerm
-readTypeBy seen tm = case readbackWork False tm of
-  Unchanged => pure tm
-  ExpandNames => toFullNames tm
-  _ => readBy defaultOpts seen Env.empty tm
+readTypeBy seen tm = settled tm >>= \case
+  Just False => pure tm
+  Just True  => toFullNames tm
+  Nothing    => readBy defaultOpts seen Env.empty tm
 
 public export
 normaliseTypeTerm : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
@@ -765,7 +764,7 @@ export
 functionScope : Name -> GlobalDef -> CallOrigin -> ClosedTerm -> Nat -> FnScope
 functionScope n def origin ty arity =
   let coveringFn = case def.totality.isCovering of IsCovering => True; _ => False
-  in MkFnScope origin.inUser (isDecEqCoreNS n) origin.crashFc origin.diagFc coveringFn (names ty) (Raw ty) arity
+  in MkFnScope origin.inUser (isDecEqCoreNS n) origin.crashFc origin.diagFc coveringFn (names ty) (Raw zero [] ty) arity
   where
     names : Term vars -> List Name
     names (Bind _ x (Pi {}) sc) = x :: names sc

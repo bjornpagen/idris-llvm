@@ -84,75 +84,70 @@ emitFreeSized ctx c bs = do
 
 -- 2. Inline Perceus RC Fast Paths & Op::Dup / Op::IsUnique / Op::Reset
 
-||| Single-branch inline RC increment/decrement: `sub(cnt, 1) <u 0xFFFFFFFE`
-||| excludes both static (`cnt == 0`) and saturated (`cnt == 0xFFFFFFFF`) cells.
-public export
-emitAdjustCountFast : EmitCtx s -> LlvmVal -> Bool -> ST s ()
-emitAdjustCountFast ctx cell inc =
-  ifST ctx.mod.opts.checkedRuntime
-    (do fn <- declRt ctx.mod (if inc then "idris_rt_inc_cell" else "idris_rt_unshare") lVoid [lPtr] EffDefault False False False
-        _ <- emitCall ctx CCC lVoid fn [cell]
-        pure ())
-    (do cnt <- loadAt ctx lI32 cell 0 4
-        sub1 <- emitBinOp ctx "sub" cnt (ci32 1)
-        ok <- emitICmp ctx "ult" sub1 (mkConstInt 32 0xFFFFFFFE)
-        emitIfTrue ctx ok (if inc then "inc.f" else "unsh.f") $ do
-          nv <- ifST inc (emitBinOp ctx "add" cnt (ci32 1)) (pure sub1)
-          storeAt ctx nv cell 0 4)
+-- A count is static (0), unique (1), shared or saturated (all ones). One switch
+-- names the states: a resting cell keeps its count, a unique cell can run its
+-- own arm, and any other count takes the step.
+stepCount : EmitCtx s -> LlvmVal -> (tag : String) -> (step : Integer) -> (unique : Maybe (ST s ())) -> ST s LlvmVal
+stepCount ctx cell tag step unique = do
+  cnt <- loadAt ctx lI32 cell 0 4
+  stepBB <- mkBB ctx (tag ++ ".step")
+  lasts <- mapListST (\body => map (,body) (mkBB ctx (tag ++ ".last"))) (toList unique)
+  doneBB <- mkBB ctx (tag ++ ".done")
+  emitSwitch ctx cnt stepBB ([(ci32 0, doneBB), (mkConstInt 32 (-1), doneBB)] ++ map (\(bb, _) => (ci32 1, bb)) lasts)
+  forEachST ((stepBB, emitBinOp ctx "add" cnt (mkConstInt 32 step) >>= \n => storeAt ctx n cell 0 4) :: lasts) (\(bb, body) => do
+    setInsertPoint ctx bb
+    body
+    ended <- hasTerminator ctx
+    unlessST ended (emitBr ctx doneBB))
+  setInsertPoint ctx doneBB
+  pure cnt
+
+checkedCount : EmitCtx s -> LlvmVal -> String -> LlvmTy -> LlvmMemEff -> ST s LlvmVal
+checkedCount ctx cell name ret eff = do
+  fn <- declRt ctx.mod name ret [lPtr] eff False False False
+  emitCall ctx CCC ret fn [cell]
+
+emitRetain : EmitCtx s -> LlvmVal -> ST s ()
+emitRetain ctx cell = ignore $
+  ifST ctx.mod.opts.checkedRuntime (checkedCount ctx cell "idris_rt_inc_cell" lVoid EffDefault)
+    (stepCount ctx cell "inc" 1 Nothing)
 
 public export
 emitUnshareFast : EmitCtx s -> LlvmVal -> ST s ()
-emitUnshareFast ctx cell = emitAdjustCountFast ctx cell False
+emitUnshareFast ctx cell = ignore $
+  ifST ctx.mod.opts.checkedRuntime (checkedCount ctx cell "idris_rt_unshare" lVoid EffDefault)
+    (stepCount ctx cell "unsh" (-1) Nothing)
 
 public export
 emitIsUniqueFast : EmitCtx s -> LlvmVal -> ST s LlvmVal
 emitIsUniqueFast ctx cell =
-  ifST ctx.mod.opts.checkedRuntime
-    (do fn <- declRt ctx.mod "idris_rt_is_unique" lI1 [lPtr] EffArgMemRead False False False
-        emitCall ctx CCC lI1 fn [cell])
+  ifST ctx.mod.opts.checkedRuntime (checkedCount ctx cell "idris_rt_is_unique" lI1 EffArgMemRead)
     (do cnt <- loadAt ctx lI32 cell 0 4
         emitICmp ctx "eq" cnt (ci32 1))
 
-||| Single-branch decrement-or-last test: `sub(cnt, 2) <u 0xFFFFFFFD` decrements
-||| shared counts (`2..0xFFFFFFFE`) while returning `cnt == 1` for unique cells.
+||| Give up one reference and run `body` when it was the last.
 public export
-emitLastCellFast : EmitCtx s -> LlvmVal -> ST s LlvmVal
-emitLastCellFast ctx cell =
+emitOnLast : EmitCtx s -> LlvmVal -> String -> ST s () -> ST s ()
+emitOnLast ctx cell tag body =
   ifST ctx.mod.opts.checkedRuntime
-    (do fn <- declRt ctx.mod "idris_rt_last_cell" lI1 [lPtr] EffDefault False False False
-        emitCall ctx CCC lI1 fn [cell])
-    (do cnt <- loadAt ctx lI32 cell 0 4
-        sub2 <- emitBinOp ctx "sub" cnt (ci32 2)
-        shared <- emitICmp ctx "ult" sub2 (mkConstInt 32 0xFFFFFFFD)
-        emitIfTrue ctx shared "last.dec" $ do
-          sub1 <- emitBinOp ctx "sub" cnt (ci32 1)
-          storeAt ctx sub1 cell 0 4
-        emitICmp ctx "eq" cnt (ci32 1))
+    (do dying <- checkedCount ctx cell "idris_rt_last_cell" lI1 EffDefault
+        emitIfTrue ctx dying tag body)
+    (ignore (stepCount ctx cell tag (-1) (Just body)))
 
+||| A word with a clear low bit is the address of a heap integer.
 public export
-emitLastMaybeCellFast : EmitCtx s -> LlvmVal -> ST s LlvmVal
-emitLastMaybeCellFast ctx cell =
-  ifST ctx.mod.opts.checkedRuntime
-    (do fn <- declRt ctx.mod "idris_rt_last_maybe_cell" lI1 [lPtr] EffDefault False False False
-        emitCall ctx CCC lI1 fn [cell])
-    (do nn <- emitICmp ctx "ne" cell nullPtr
-        emitIfValue ctx nn (boolVal False) "lastm" (emitLastCellFast ctx cell))
-
-public export
-emitLastBigFast : EmitCtx s -> LlvmVal -> ST s LlvmVal
-emitLastBigFast ctx word =
-  ifST ctx.mod.opts.checkedRuntime
-    (do fn <- declRt ctx.mod "idris_rt_last_big" lI1 [lI64] EffDefault False False False
-        emitCall ctx CCC lI1 fn [word])
-    (do low <- emitBinOp ctx "and" word (ci64 1)
-        isHeap <- emitICmp ctx "eq" low (ci64 0)
-        emitIfValue ctx isHeap (boolVal False) "lastb" $ do
-          p <- emitCastInst ctx "inttoptr" word lPtr
-          emitLastCellFast ctx p)
+emitOnHeapBig : EmitCtx s -> LlvmVal -> String -> (LlvmVal -> ST s ()) -> ST s ()
+emitOnHeapBig ctx word tag body = do
+  low <- emitBinOp ctx "and" word (ci64 1)
+  isHeap <- emitICmp ctx "eq" low (ci64 0)
+  emitIfTrue ctx isHeap tag (emitCastInst ctx "inttoptr" word lPtr >>= body)
 
 public export
 emitIsDyingSum : EmitCtx s -> LlvmVal -> Maybe SumLayoutInfo -> ST s LlvmVal
-emitIsDyingSum ctx cell msi = emitOnSumHeapValue ctx cell msi (boolVal False) "sh" (emitLastCellFast ctx cell)
+emitIsDyingSum ctx cell msi = emitOnSumHeapValue ctx cell msi (boolVal False) "sh" $
+  ifST ctx.mod.opts.checkedRuntime (checkedCount ctx cell "idris_rt_last_cell" lI1 EffDefault)
+    (do cnt <- stepCount ctx cell "last" (-1) (Just (pure ()))
+        emitICmp ctx "eq" cnt (ci32 1))
 
 mutual
   emitDupFuel : Nat -> EmitCtx s -> LlvmVal -> Ty -> ST s ()
@@ -160,16 +155,7 @@ mutual
   emitDupFuel (S fuel) ctx val ty =
     whenST (isManagedTy ty) $ case ty of
       TProd els => dupProdFuel fuel ctx val 0 els
-      TBig =>
-        ifST ctx.mod.opts.checkedRuntime
-          (do fn <- declRt ctx.mod "idris_rt_inc_big" lVoid [lI64] EffDefault False False False
-              _ <- emitCall ctx CCC lVoid fn [val]
-              pure ())
-          (do low <- emitBinOp ctx "and" val (ci64 1)
-              isHeap <- emitICmp ctx "eq" low (ci64 0)
-              emitIfTrue ctx isHeap "incb" $ do
-                p <- emitCastInst ctx "inttoptr" val lPtr
-                emitAdjustCountFast ctx p True)
+      TBig => emitOnHeapBig ctx val "incb" (emitRetain ctx)
       TSum sid => do
         whenJustST (findSum sid ctx.mod.layouts) (\si =>
           whenST si.needsRC $ case si.repr of
@@ -190,14 +176,10 @@ mutual
                     emitIfElse ctx is0 "dup.eith"
                       (emitDupFuel fuel ctx fv t0)
                       (emitDupFuel fuel ctx fv t1))
-            _ => emitOnSumHeap ctx val (Just si) "dup" (emitAdjustCountFast ctx val True))
-      _ =>
-        ifST ctx.mod.opts.checkedRuntime
-          (do fn <- declRt ctx.mod "idris_rt_inc_maybe_cell" lVoid [lPtr] EffDefault False False False
-              _ <- emitCall ctx CCC lVoid fn [val]
-              pure ())
-          (do nn <- emitICmp ctx "ne" val nullPtr
-              emitIfTrue ctx nn "incm" (emitAdjustCountFast ctx val True))
+            _ => emitOnSumHeap ctx val (Just si) "dup" (emitRetain ctx val))
+      _ => do
+        nn <- emitICmp ctx "ne" val nullPtr
+        emitIfTrue ctx nn "incm" (emitRetain ctx val)
 
   dupProdFuel : Nat -> EmitCtx s -> LlvmVal -> Nat -> List Ty -> ST s ()
   dupProdFuel _ _ _ _ [] = pure ()

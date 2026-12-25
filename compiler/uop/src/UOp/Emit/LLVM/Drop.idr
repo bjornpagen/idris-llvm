@@ -433,9 +433,9 @@ dropIfNonZero _ (DropVal _) _ act = act
 
 dropManagedCell : EmitCtx s -> DropMode -> LlvmVal -> ST s () -> ST s ()
 dropManagedCell ctx (DropVal DropUnshare) val _   = emitUnshareFast ctx val
-dropManagedCell ctx mode                  val act = dropIfNonZero ctx mode val $ do
-  isL <- emitLastMaybeCellFast ctx val
-  emitIfTrue ctx isL "drop.cell" act
+dropManagedCell ctx _                     val act = do
+  nn <- emitICmp ctx "ne" val nullPtr
+  emitIfTrue ctx nn "drop.nn" (emitOnLast ctx val "drop.cell" act)
 
 dropObjArrayLoop : EmitCtx s -> LlvmVal -> Ty -> Ty -> (LlvmVal -> ST s ()) -> ST s ()
 dropObjArrayLoop ctx val arrTy elTy onElem = do
@@ -492,9 +492,7 @@ mutual
                     (dropTyFuel k sink ctx fv mode t1))
         _ => dropIfNonZero ctx mode val $ case mode of
           DropVal DropUnshare => emitOnSumHeap ctx val (Just si) "unsh" (emitUnshareFast ctx val)
-          _ => emitOnSumHeap ctx val (Just si) "niche" $ do
-            isL <- emitLastCellFast ctx val
-            emitIfTrue ctx isL "drop.sum" $
+          _ => emitOnSumHeap ctx val (Just si) "niche" $ emitOnLast ctx val "drop.sum" $
               ifST (sumNeedsReleaseHelper ctx.mod.layouts si)
                 (sink sid val)
                 (case si.uniformCellBytes of
@@ -522,9 +520,8 @@ mutual
     isL <- emitCall ctx CCC lI1 lfn [cell]
     emitIfTrue ctx isL "drop.bld" (freeStrCall ctx cell)
   dropTyFuel _ _ ctx val (DropVal DropUnshare) TBig = emitUnshareFast ctx val
-  dropTyFuel _ _ ctx val mode TBig = dropIfNonZero ctx mode val $ do
-    isL <- emitLastBigFast ctx val
-    emitIfTrue ctx isL "drop.big" (do p <- emitCastInst ctx "inttoptr" val lPtr; freeTokCall ctx p)
+  dropTyFuel _ _ ctx val mode TBig = dropIfNonZero ctx mode val $
+    emitOnHeapBig ctx val "drop.heap" (\p => emitOnLast ctx p "drop.big" (freeTokCall ctx p))
   dropTyFuel _ _ ctx val mode TStr = dropManagedCell ctx mode val (freeStrCall ctx val)
   dropTyFuel _ _ ctx val DropSlot TReuseTok = pure ()
   dropTyFuel _ _ ctx val mode TReuseTok = dropManagedCell ctx mode val (freeTokCall ctx val)

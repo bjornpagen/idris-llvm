@@ -281,8 +281,9 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope}
         = if concrete val then evalTree loc sc else evalStuck asked loc val alt
     evalAlts asked loc val@(NDCon _ _ tag' _ args') (ConCase _ tag args sc :: alts)
         = if tag == tag' then evalFields loc args' args sc else evalAlts asked loc val alts
+    -- A constructor's name may be written full or resolved, so what is compared is its entry.
     evalAlts asked loc val@(NTCon _ nm _ args') (ConCase nm' _ args sc :: alts)
-        = if nm == nm' then evalFields loc args' args sc else evalAlts asked loc val alts
+        = if !(resolved (gamma defs) nm) == !(resolved (gamma defs) nm') then evalFields loc args' args sc else evalAlts asked loc val alts
     evalAlts asked loc val@(NPrimVal _ c) (ConCase nm _ args sc :: alts)
         = if map PrT (isConstantType nm) == Just c then evalFields loc [] args sc else evalAlts asked loc val alts
     evalAlts asked loc val@(NType {}) (ConCase nm _ args sc :: alts)

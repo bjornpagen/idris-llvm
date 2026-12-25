@@ -275,13 +275,7 @@ mentionsArrayCore _                          = False
 
 export
 ctorErasedArgFlags : {auto c : Ref Ctxt Defs} -> Name -> Nat -> Core (Maybe (List Bool))
-ctorErasedArgFlags cn ar = do
-  defs <- get Ctxt
-  mDef <- lookupCtxtExact cn defs.gamma
-  mDef' <- case mDef of
-             Just d  => pure (Just d)
-             Nothing => toFullNames cn >>= \fullC => lookupCtxtExact fullC defs.gamma
-  pure (map (\d => peel ar d.type) mDef')
+ctorErasedArgFlags cn ar = map (peel ar . (.type)) <$> lookupCtxtExact cn (!(get Ctxt)).gamma
   where
     peel : {0 vs : Scope} -> Nat -> Term vs -> List Bool
     peel Z _ = []

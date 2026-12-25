@@ -28,6 +28,8 @@ import Front.Lower.RelParam
 import Front.Lower.State
 import Front.Representation.Sequence
 import Libraries.Data.IntMap
+import Libraries.Data.List.SizeOf
+import Libraries.Data.NatSet
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
@@ -177,12 +179,13 @@ hasEmptyErasedWitness lenv = do
     openAt : Opened -> List ClosedTerm -> Core (Bool, Opened)
     openAt opened [] = pure (False, opened)
     openAt (Settled empty) _ = pure (empty, Settled empty)
-    openAt (Raw ty) (v :: vs) = do
-      Bind _ _ (Pi _ rig _ dom) sc <- normaliseTypeTerm ty | _ => pure (False, Settled False)
-      if isErased rig && !(isUninhabited dom) then pure (True, Settled True) else map (Open sc v) <$> openAt (Raw (subst v sc)) vs
-    openAt (Open sc at rest) (v :: vs) =
-      let keep = same at v || isJust (shrink sc (Drop Refl))
-      in map (Open sc v) <$> openAt (if keep then rest else Raw (subst v sc)) vs
+    openAt (Raw sz env ty) (v :: vs) = do
+      Arrow sz env rig dom sc <- piHead sz env ty | NonPi => pure (False, Settled False)
+      if isErased rig && !(isUninhabited (substs sz env (Core.Name.Scoped.embed dom))) then pure (True, Settled True)
+        else map (Open sz env sc v) <$> openAt (Raw (suc sz) (v :: env) sc) vs
+    openAt (Open sz env sc at rest) (v :: vs) =
+      let keep = same at v || not (NatSet.elem 0 (freeIndicesSet 0 sc))
+      in map (Open sz env sc v) <$> openAt (if keep then rest else Raw (suc sz) (v :: env) sc) vs
 
 -- Two outer indices that name the same unshifted constructor binder agree.
 -- Prefer the first other runtime variable in lexical order.
@@ -330,9 +333,7 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
     ok (Just (refEnv0, fVals', indexLinks cTy normScrut, Just cTy, bOut2))
 
 quoteClosedArg : {auto c : Ref Ctxt Defs} -> (FC, Closure []) -> Core ClosedTerm
-quoteClosedArg (_, cl) = do
-  defs <- get Ctxt
-  quote (clearDefs defs) Env.empty cl >>= toFullNames
+quoteClosedArg (_, cl) = quoteCleared !(get Ctxt) Env.empty cl >>= toFullNames
 
 quoteStaticArgs : {auto c : Ref Ctxt Defs} -> List (FC, Closure []) -> Core (Maybe (List LocalVal))
 quoteStaticArgs args = Just . map VStatic <$> traverse quoteClosedArg args
@@ -365,8 +366,7 @@ matchStaticAlt _ (NPrimVal _ (PrT pt)) (ConCase cname _ cargs _) =
   (\f => if f == knownUN (primTypeKnown pt) then Just (replicate (length cargs) VErased) else Nothing) <$> toFullNames cname
 matchStaticAlt fc v@(NBind _ _ (Pi {}) _) (ConCase cname _ cargs _) = do
   True <- (== knownUN KArrow) <$> toFullNames cname | False => pure Nothing
-  defs <- get Ctxt
-  qPi <- quote (clearDefs defs) Env.empty v >>= toFullNames
+  qPi <- quoteCleared !(get Ctxt) Env.empty v >>= toFullNames
   pure $ Just $ case qPi of
     Bind _ _ (Pi _ _ _ d) c => [VStatic d, VStatic (subst (Erased fc Placeholder) c)]
     _                       => replicate (length cargs) VErased

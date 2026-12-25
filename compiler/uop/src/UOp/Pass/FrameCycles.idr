@@ -239,9 +239,7 @@ buildFastWorker layouts source m fastNm fastMap = do
             Just fn => goNodes nxt rest (retargetCall nd fn (nd.src ++ [bId]) :: acc) terms
             Nothing => goNodes nxt rest (nd :: acc) terms
         _ => goNodes nxt rest (nd :: acc) terms
-      built = goNodes (capN + 6) source.nodes [] SM.empty
-      bodyNodes = fst built
-      termCalls = snd built
+      (bodyNodes, termCalls) := goNodes (capN + 6) source.nodes [] SM.empty
       rewriteRgn : RegionNode -> RegionNode
       rewriteRgn rn =
         let rn1 = case SM.lookup rn.term termCalls of

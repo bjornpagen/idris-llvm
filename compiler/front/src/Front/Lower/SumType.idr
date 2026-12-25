@@ -35,6 +35,7 @@ import Front.Prims.Hooks
 import Front.Prims.Types
 import Front.Representation.Sequence
 import Libraries.Data.IntMap
+import Libraries.Data.List.SizeOf
 import Data.SortedMap
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
@@ -333,20 +334,22 @@ dconRetTyCon ty = case !(normaliseHead ty) of
     Ref _ (TyCon _) tn => Just <$> toFullNames tn
     _ => pure Nothing
 
-instantiateCtorBinders : {auto c : Ref Ctxt Defs} -> FC -> IntMap ClosedTerm -> Nat -> ClosedTerm ->
-                         Core (List (Nat, Bool, ClosedTerm))
-instantiateCtorBinders fc bMap pos rawTy = case !(normaliseTypeTerm rawTy) of
-  Bind _ _ (Pi _ rig _ dom) cod =>
-    let sub = fromMaybe (Erased fc Placeholder) (lookup (cast pos) bMap)
-    in ((pos, isErased rig, dom) ::) <$> instantiateCtorBinders fc bMap (S pos) (subst sub cod)
-  _ => pure []
+instantiateCtorBinders : {auto c : Ref Ctxt Defs} -> FC -> IntMap ClosedTerm -> ClosedTerm ->
+                         Core (List (Nat, Bool, Lazy ClosedTerm))
+instantiateCtorBinders fc bMap = go zero []
+  where
+    go : SizeOf vs -> SubstEnv vs [] -> Term vs -> Core (List (Nat, Bool, Lazy ClosedTerm))
+    go sz env ty = do
+      Arrow n sub rig dom sc <- piHead sz env ty | NonPi => pure []
+      ((size n, isErased rig, delay (substs n sub (Core.Name.Scoped.embed dom))) ::) <$>
+        go (suc n) (fromMaybe (Erased fc Placeholder) (lookup (cast (size n)) bMap) :: sub) sc
 
 instantiateDConField : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> Name -> List (Nat, Nat) -> Nat ->
                        List ClosedTerm -> Core (Maybe ClosedTerm)
 instantiateDConField dconName paramBinds targetIdx tyArgs = do
   Just cTy <- constructorType dconName | Nothing => pure Nothing
   let bMap = foldl (\m, (bp, tyP) => maybe m (\t => insert (cast bp) t m) (getAt tyP tyArgs)) IntMap.empty paramBinds
-  map (\(_, _, dom) => dom) . find (\(p, _, _) => p == targetIdx) <$> instantiateCtorBinders EmptyFC bMap 0 cTy
+  map (\(_, _, dom) => force dom) . find (\(p, _, _) => p == targetIdx) <$> instantiateCtorBinders EmptyFC bMap cTy
 
 singleCtorTCon : {auto c : Ref Ctxt Defs} -> Name -> Nat -> Core (Maybe (Name, Nat, Nat, ClosedTerm))
 singleCtorTCon fullN extraFields = do
@@ -818,7 +821,7 @@ sumCtorFieldTerms fc sumTyTm ctorName = do
   Just cTy <- constructorType ctorName | Nothing => pure []
   let allPos = foldl (flip NatSet.insert) NatSet.empty [0 .. length tArgs]
       bMap = fromMaybe IntMap.empty (binderParamMap allPos tArgs cTy)
-  mapMaybe (\(_, isE, dom) => if isE then Nothing else Just dom) <$> instantiateCtorBinders fc bMap 0 cTy
+  mapMaybe (\(_, isE, dom) => if isE then Nothing else Just (force dom)) <$> instantiateCtorBinders fc bMap cTy
 
 mkVarAt : (vs : Scope) -> Nat -> Maybe (Var vs)
 mkVarAt [] _            = Nothing
@@ -1000,10 +1003,10 @@ mutual
       lowerAll []        = ok []
       lowerAll (t :: ts) = bindL (representation fc t) $ \ty => bindL (lowerAll ts) $ \rs => ok (ty :: rs)
 
-  lowerCtorFields : FC -> Name -> IntMap ClosedTerm -> Nat -> ClosedTerm -> LowerM (List Bool, List Ty)
-  lowerCtorFields fc ctorName bindMap pos rawTy = instantiateCtorBinders fc bindMap pos rawTy >>= go
+  lowerCtorFields : FC -> Name -> IntMap ClosedTerm -> ClosedTerm -> LowerM (List Bool, List Ty)
+  lowerCtorFields fc ctorName bindMap rawTy = instantiateCtorBinders fc bindMap rawTy >>= go
     where
-      go : List (Nat, Bool, ClosedTerm) -> Core (Either FrontErr (List Bool, List Ty))
+      go : List (Nat, Bool, Lazy ClosedTerm) -> Core (Either FrontErr (List Bool, List Ty))
       go [] = ok ([], [])
       go ((_, True, _) :: rest) = map (mapFst (True ::)) <$> go rest
       go ((p, False, dom) :: rest) = case !(normaliseHead dom) of
@@ -1028,7 +1031,7 @@ mutual
       | _ => failE (refuse RefType fc ("expected a data constructor for " ++ show fullC) "check this data declaration")
     mFields <- case binderParamMap paramPos tyArgs cTy of
       Nothing   => ok Nothing
-      Just bMap => if !(tyFnPatternsMatch fc paramPos tyArgs cTy) then map Just <$> lowerCtorFields fc fullC bMap 0 cTy else ok Nothing
+      Just bMap => if !(tyFnPatternsMatch fc paramPos tyArgs cTy) then map Just <$> lowerCtorFields fc fullC bMap cTy else ok Nothing
     bindL (pure mFields) $ \mf => bindL (lowerCtors fc sid paramPos tyArgs (S cid) cns) $ \rest =>
       ok (maybe (MkCtorInfo sid fullC cid ar [] [] True) (\(es, fs) => MkCtorInfo sid fullC cid ar es fs False) mf :: rest)
 

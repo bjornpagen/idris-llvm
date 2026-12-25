@@ -249,20 +249,24 @@ record BuildInputs where
   profile : TargetProfile
   leaves : RustRegistry
   bindings : Maybe NativeBindings
+  budget : Maybe ProcessBudget
 
 export
 loadInputs : CompileCli -> IO BuildInputs
-loadInputs cli = case (cli.targetSpec, cli.rustPackages) of
-  (SpecConcrete tid, []) => pure (MkBuildInputs (targetProfileFor tid) noImports Nothing)
-  (target, dirs) => do
-    tc <- discoverToolchain
-    tp <- resolveRuntimeTarget tc target
-    case dirs of
-      [] => pure (MkBuildInputs tp noImports Nothing)
-      _ => do
-        bindings <- loadRust tp.hw tc dirs
-        Right imports <- pure (rustLeaves bindings.providers) | Left msg => failExit (show msg)
-        pure (MkBuildInputs tp imports (Just bindings))
+loadInputs cli = do
+  -- A refused request must cost nothing, so capacity is measured before any other work.
+  budget <- traverse (\n => admitProcessBudget (Just n) >>= either failExit pure) cli.toolProcesses
+  case (cli.targetSpec, cli.rustPackages) of
+    (SpecConcrete tid, []) => pure (MkBuildInputs (targetProfileFor tid) noImports Nothing budget)
+    (target, dirs) => do
+      tc <- discoverToolchain
+      tp <- resolveRuntimeTarget tc target
+      case dirs of
+        [] => pure (MkBuildInputs tp noImports Nothing budget)
+        _ => do
+          bindings <- loadRust tp.hw tc dirs
+          Right imports <- pure (rustLeaves bindings.providers) | Left msg => failExit (show msg)
+          pure (MkBuildInputs tp imports (Just bindings) budget)
 
 emitOptNotesOutput : OptNotesTarget -> List OptNote -> IO ()
 emitOptNotesOutput OptNotesNone _ = pure ()
@@ -297,7 +301,7 @@ emitImage tr (LibraryImage contract) m tbl opts plan sink with (codeUnits plan)
 
 emitProgram : TimeTracer -> CompileCli -> ProfileHints -> (inputs : BuildInputs) -> (src : SourceGraph inputs.leaves) ->
               PipelineResult inputs.leaves inputs.profile.hw src -> IO ()
-emitProgram tracer cli prof (MkBuildInputs tp imports bindings) src planned = do
+emitProgram tracer cli prof (MkBuildInputs tp imports bindings budget) src planned = do
   let product = src.product
       packages = maybe [] (.providers) bindings
       mod = emissionModule planned
@@ -314,9 +318,8 @@ emitProgram tracer cli prof (MkBuildInputs tp imports bindings) src planned = do
     _ => do
       let isWasm = hwBackend tp.hw == BackendWasm64
           isPtx  = hwBackend tp.hw == BackendPTX
-      budget <- if cli.emit == EmitExe && hwBackend tp.hw == BackendCpu
-                   then admitProcessBudget cli.toolProcesses >>= either failExit (pure . Just)
-                   else pure Nothing
+      when (cli.emit == EmitExe && hwBackend tp.hw == BackendCpu && isNothing budget) $
+        failExit "missing tool process budget request"
       count <- either failExit pure (resolveCguCount budget cli.cguPolicy (length mod.fns))
       tc <- maybe discoverToolchain (pure . (.tools)) bindings
       let wantStdout  = (cli.emit == EmitLlvm || cli.emit == EmitAsm)

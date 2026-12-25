@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Deterministic size-balanced LPT (Longest Processing Time) partitioning of a
-||| `UIRModule` into sharded LLVM Codegen Units (`--cgu=N`) in flat `Linear.ST`.
+||| Deterministic partitioning of a `UIRModule` into LLVM Codegen Units (`--cgu=N`)
+||| of equal weight in flat `Linear.ST`.
 |||
 ||| The entry unit owns all static cells. Each release component moves
 ||| as a unit so internal tail calls never cross codegen units.
@@ -12,13 +12,13 @@ import Data.Maybe
 import Data.Nat
 import Data.String
 import public Concurrent.Process
-import Concurrent.Partition
 import Linear.ST
 import UOp.Arena
 import UOp.Emit.LLVM.Release
 import UOp.Op
 import UOp.Pass.Layout
 import UOp.Pass.ProfileHints
+import UOp.Pass.STTables
 import UOp.Types
 
 %hide Prelude.(>>)
@@ -66,7 +66,7 @@ resolveCguCount budget policy functions =
        ExactUnits n => if n > 0 && n <= limit then Right n
                        else Left ("--cgu exceeds available partitions: " ++ show limit)
 
--- 3. Shard Plan & Total O(N log N) Bottom-Up Merge Sort
+-- 3. Shard Plan
 
 ||| Classification of a release component: acyclic direct release (`CCC`, 1 arg),
 ||| singleton linear self-loop spine (`CCC`, 1 arg, zero frame stack), or general
@@ -131,10 +131,11 @@ eachReleaseTarget lays si visit = whenST (si.maxCellBytes > 0) $
   forEachST si.ctors (\cl => forEachST (ctorFields cl) (\slot =>
     whenST (managedSlot lays slot) (forEachST (releaseTargets lays slot.ty) visit)))
 
--- Sorting changes the order of jobs, never the function table they index.
-data ShardJob : (0 n : Nat) -> Type where
-  EmitFn : (i, weight : Nat) -> (0 slot : LT i n) -> ShardJob n
-  EmitReleases : ReleaseGroup -> ShardJob n
+data ShardJob = EmitFn Nat Nat | EmitReleases ReleaseGroup
+
+jobWeight : ShardJob -> Nat
+jobWeight (EmitFn _ w) = w
+jobWeight (EmitReleases g) = g.weight
 
 public export
 record CguShard where
@@ -153,156 +154,65 @@ export
 codeUnits : ShardPlan m lays -> List CguShard
 codeUnits (Partition units) = units
 
-mergeBy : (a -> a -> Bool) -> List a -> List a -> List a
-mergeBy _   []        ys        = ys
-mergeBy _   xs        []        = xs
-mergeBy leq (x :: xs) (y :: ys) =
-  if leq x y then x :: mergeBy leq xs (y :: ys)
-  else y :: mergeBy leq (x :: xs) ys
-
-mergePairs : (a -> a -> Bool) -> List (List a) -> List (List a)
-mergePairs leq (a :: b :: rest) = mergeBy leq a b :: mergePairs leq rest
-mergePairs _   xs               = xs
-
-mergeSortBy : (a -> a -> Bool) -> List a -> List a
-mergeSortBy _   [] = []
-mergeSortBy leq xs = go xs (map (\x => [x]) xs)
-  where
-    go : List a -> List (List a) -> List a
-    go _        []       = []
-    go _        [r]      = r
-    go []       (r :: _) = r
-    go (_ :: f) runs     = go f (mergePairs leq runs)
-
 zipFnIdx : Nat -> List FnGraph -> List (Nat, FnGraph)
 zipFnIdx _ []        = []
 zipFnIdx i (f :: fs) = (i, f) :: zipFnIdx (S i) fs
 
--- At equal cost later functions go first, then release groups in input order.
-lptOrder : ShardJob n -> ShardJob n -> Bool
-lptOrder (EmitFn i w _) (EmitFn j v _) = w > v || (w == v && i >= j)
-lptOrder (EmitFn _ w _) (EmitReleases g) = w >= g.weight
-lptOrder (EmitReleases g) (EmitFn _ v _) = g.weight > v
-lptOrder (EmitReleases g) (EmitReleases h) = g.weight >= h.weight
+-- What the partition reads of one function: its price, whether it stays with the
+-- entry, and the ordinals it calls.
+record FnRow where
+  constructor MkFnRow
+  weight : Nat
+  pinned : Bool
+  callees : List Nat
 
--- Each bracket spans consecutive buckets. Store only the loser at a fork.
--- The erased comparison fixes the winning path, including leftmost ties.
-record Bucket where
-  constructor UnitLoad
-  slot, work : Nat
-  defs : List ReleaseGroup
-
-data Bracket : (0 winner : Bucket) -> Type where
-  Sole : Bracket b
-  Earlier : Bracket l -> (r : Bucket) -> Bracket r ->
-            (0 order : (l.work <= r.work) = True) -> Bracket l
-  Later : (l : Bucket) -> Bracket l -> Bracket r ->
-          (0 order : (l.work <= r.work) = False) -> Bracket r
-
-record Race where
-  constructor Leader
-  winner : Bucket
-  path : Bracket winner
-
-compete : Race -> Race -> Race
-compete (Leader l ls) (Leader r rs) with (l.work <= r.work) proof order
-  _ | True = Leader l (Earlier ls r rs order)
-  _ | False = Leader r (Later l ls rs order)
-
--- The low powers of two are the ranges closest to zero. Combining
--- equal-size neighbours makes each assignment logarithmic in fanout.
-carry : Race -> List (Maybe Race) -> List (Maybe Race)
-carry t [] = [Just t]
-carry t (Nothing :: ts) = Just t :: ts
-carry t (Just r :: ts) = Nothing :: carry (compete t r) ts
-
-ready : Bucket -> Nat -> List (Maybe Race) -> Race
-ready root Z ts = foldl (\t,r => maybe t (compete t) r) (Leader root Sole) ts
-ready root (S n) ts = ready root n (carry (Leader (UnitLoad (S n) 0 []) Sole) ts)
-
-charge : ShardJob n -> (b : Bucket) -> Bracket b -> Race
-charge (EmitFn _ w _) (UnitLoad i n ds) Sole = Leader (UnitLoad i (n + w) ds) Sole
-charge (EmitReleases g) (UnitLoad i n ds) Sole = Leader (UnitLoad i (n + g.weight) (g :: ds)) Sole
-charge job b (Earlier l r rs _) = compete (charge job b l) (Leader r rs)
-charge job b (Later l ls r _) = compete (Leader l ls) (charge job b r)
-
-assign : STArray s n Nat -> Race -> List (ShardJob n) -> ST s Race
-assign _ t [] = pure t
-assign owners (Leader b path) (job :: js) = do
-  case job of
-    EmitFn i _ slot => writeSTArray owners i b.slot {ok = slot}
-    EmitReleases _ => pure ()
-  assign owners (charge job b path) js
-
-buckets : (b : Bucket) -> Bracket b -> List Bucket -> List Bucket
-buckets b Sole rest = b :: rest
-buckets b (Earlier l r rs _) rest = buckets b l (buckets r rs rest)
-buckets b (Later l ls r _) rest = buckets l ls (buckets b r rest)
-
-0 finalSlot : (i : Nat) -> (gs : List FnGraph) -> endAt i gs = i + length gs
-finalSlot i [] = sym (plusZeroRightNeutral i)
-finalSlot i (_ :: gs) = trans (finalSlot (S i) gs) (plusSuccRightSucc i (length gs))
-
-0 inTable : (i : Nat) -> (gs : List FnGraph) -> endAt (S i) gs = n -> LT i n
-inTable i gs full = replace {p = LTE (S i)} full (through (S i) gs)
-
--- Price each function where its ordinal is known. A CAF pins the whole
--- definition to the entry unit, so only the length of the suffix matters.
--- Under a loaded profile, hot functions also co-locate into shard 0 so LLVM
+-- Static cells belong to the entry unit, and so does every function which fills
+-- one. Under a loaded profile, hot functions also co-locate there so LLVM
 -- optimizes hot caller/callee pairs intra-CGU and lays hot code contiguously.
-enqueue : ProfileHints -> STVec s (ShardJob n) -> String -> Nat ->
-          (i : Nat) -> (gs : List FnGraph) -> (0 full : endAt i gs = n) -> ST s Nat
-enqueue _ _ _ pinned _ [] _ = pure pinned
-enqueue prof jobs entry pinned i (g :: gs) full = do
-  let w = S (4 * length g.regions)
-  next <- ifST ((entry /= "" && g.fnName == entry) || fnHotness prof g.fnName == HotHint)
-               (pure (pinned + w + length g.nodes)) (offer w g.nodes)
-  enqueue prof jobs entry next (S i) gs full
+fnRow : ProfileHints -> String -> StrMap Nat -> FnGraph -> FnRow
+fnRow prof entry ordinals g =
+  foldl step (MkFnRow (S (4 * length g.regions)) (g.fnName == entry || fnHotness prof g.fnName == HotHint) []) g.nodes
   where
-    offer : Nat -> List UOpNode -> ST s Nat
-    offer weight [] = do
-      _ <- pushSTVec jobs (EmitFn i weight (inTable i gs full))
-      pure pinned
-    offer weight (x :: xs) = case x.instr of
-      InstAlloc AllocCaf => pure (pinned + S weight + length xs)
-      _ => offer (S weight) xs
+    call : String -> FnRow -> FnRow
+    call nm r = maybe r (\i => { callees $= (i ::) } r) (smLookup nm ordinals)
 
--- Graph transforms keep call names but can move a definition to a new
--- ordinal. Resolve that ordinal and its owner together at the scatter
--- which establishes source order inside each bucket.
-record Location where
-  constructor Placed
-  ordinal, owner : Nat
+    step : FnRow -> UOpNode -> FnRow
+    step r nd = let next = { weight $= S } r in case nd.instr of
+      InstCall nm => call nm next
+      InstTailCall nm => call nm next
+      InstAlloc AllocCaf => { pinned := True } next
+      _ => next
 
-scatter : STArray s n Nat -> STArray s k (List (Nat, FnGraph)) ->
-          (i : Nat) -> (gs : List FnGraph) -> (0 full : endAt i gs = n) ->
-          StrMap Location -> ST s (StrMap Location)
-scatter _ _ _ [] _ names = pure names
-scatter owners rows i (g :: gs) full names = do
-  b <- readSTArray owners i {ok = inTable i gs full}
-  modifySTArrayNat rows b ((i,g) ::)
-  scatter owners rows (S i) gs full (smInsert g.fnName (Placed i b) names)
+-- Callees come before their callers, next to the last of them. A run of this order
+-- cuts few calls, and seldom parts a function from its only caller.
+callOrder : STIdTable s FnRow -> List Nat -> ST s (List Nat)
+callOrder rows roots = do
+  let n = idTableCap rows
+  seen <- newSTBitSet n
+  order <- newSTVec n
+  let visit : Nat -> Nat -> ST s ()
+      visit Z _ = pure ()
+      visit (S depth) i = unlessST !(testBitST seen i) $ do
+        setBitST seen i
+        whenJustST !(readIdTable rows i) (\r => forEachST r.callees (visit depth))
+        ignore (pushSTVec order i)
+  forEachST roots (visit (S n))
+  toListSTVec order
 
-collectExternalCallees : StrMap Location -> STBitSet s -> Nat -> List (Nat, FnGraph) -> ST s (List Nat)
-collectExternalCallees names seen myShard entries = do
-  clearAllST seen
-  forEachST entries (\(_, fg) => calls fg.nodes)
-  out <- newSTVec 16
-  forEachBitST seen (\idx => do _ <- pushSTVec out idx; pure ())
-  toListSTVec out
-  where
-    use : String -> ST s ()
-    use nm = whenJustST (smLookup nm names) (\loc =>
-      whenST (loc.owner /= myShard) (setBitST seen loc.ordinal))
+-- Each unit takes one run of the jobs. It ends with its share of the weight, or
+-- when every later unit needs one of the jobs left.
+assign : STIdTable s Nat -> STIdTable s (List ReleaseGroup) -> (whole, unit, before, left : Nat) ->
+         List ShardJob -> ST s ()
+assign _ _ _ _ _ _ [] = pure ()
+assign owners helpers whole unit before left (job :: js) = do
+  let units = idTableCap helpers
+      here = if units * before >= whole * S unit || units >= S unit + left then S unit else unit
+  case job of
+    EmitFn i _ => writeIdTable owners i here
+    EmitReleases g => modifyIdTable helpers here (g ::)
+  assign owners helpers whole here (before + jobWeight job) (pred left) js
 
-    calls : List UOpNode -> ST s ()
-    calls [] = pure ()
-    calls (nd :: ns) = case nd.instr of
-      InstCall nm => do use nm; calls ns
-      InstTailCall nm => do use nm; calls ns
-      _ => calls ns
-
--- 4. Deterministic LPT Partitioning in Flat Linear.ST
+-- 4. Partitioning in Flat Linear.ST
 
 export
 singleUnit : UIRModule -> List ReleaseGroup -> CguShard
@@ -313,31 +223,40 @@ singleUnit uir helpers = MkCguShard 0 ShardSingle (zipFnIdx 0 uir.fns) helpers [
 public export
 partitionModuleWithProfile : ProfileHints -> (uir : UIRModule) -> (0 lays : LayoutTable) -> List ReleaseGroup ->
                              Nat -> ShardPlan uir lays
-partitionModuleWithProfile prof uir lays helpers reqK with (length uir.fns) proof count
- _ | nFns =
+partitionModuleWithProfile prof uir lays helpers reqK =
   if reqK <= 1
        then Partition [singleUnit uir helpers]
        else
          runST (\s => do
-           bucketFns <- newSTArray {s} reqK (the (List (Nat, FnGraph)) [])
-           fnOwner <- newSTArray {s} nFns (the Nat 0)
-           unpinned <- newSTVec {s} {a = ShardJob nFns} nFns
-           forEachST helpers (\g => do _ <- pushSTVec unpinned (EmitReleases g); pure ())
-           pinned <- enqueue prof unpinned uir.entryName 0 0 uir.fns (trans (finalSlot 0 uir.fns) count)
-           tasks <- toListSTVec unpinned
-           Leader winner path <- assign fnOwner (ready (UnitLoad 0 pinned []) (pred reqK) []) (mergeSortBy lptOrder tasks)
-           names <- scatter fnOwner bucketFns 0 uir.fns (trans (finalSlot 0 uir.fns) count) smEmpty
+           let entries = zipFnIdx 0 uir.fns
+               nFns = length entries
+               ordinals = foldl (\m, (i, g) => smInsert g.fnName i m) smEmpty entries
+           rows <- fromPairsIdTable {s} nFns (MkFnRow 0 False []) (map (map (fnRow prof uir.entryName ordinals)) entries)
+           order <- callOrder rows (toList (smLookup uir.entryName ordinals) ++ map fst entries)
+           priced <- mapListST (\i => (i,) <$> readIdTableOr rows i (MkFnRow 0 True [])) order
+           let (kept, free) = partition (\(_, r) => r.pinned) priced
+               jobs = map EmitReleases helpers ++ map (\(i, r) => EmitFn i r.weight) free
+               first = foldl (\w, (_, r) => w + r.weight) 0 kept
+           owners <- newSTIdTable {s} nFns (the Nat 0)
+           unitHelpers <- newSTIdTable {s} reqK (the (List ReleaseGroup) [])
+           assign owners unitHelpers (foldl (\w, job => w + jobWeight job) first jobs) 0 first (length jobs) jobs
+           unitFns <- newSTIdTable {s} reqK (the (List (Nat, FnGraph)) [])
+           forEachST (reverse entries) (\(i, g) => do
+             b <- readIdTableOr owners i 0
+             modifyIdTable unitFns b ((i, g) ::))
            seen <- newSTBitSet {s} nFns
            units <- newSTVec {s} reqK
-           forEachST (buckets winner path []) (\b => do
-             gs <- fromMaybe [] <$> readSTArrayNat bucketFns b.slot
-             whenST (b.slot == 0 || not (isNil gs && isNil b.defs)) $ do
-               let es = reverse gs
-                   role = if b.slot == 0 then ShardMultiRoot else ShardMultiLeaf
-               calls <- collectExternalCallees names seen b.slot es
+           forRangeST 0 reqK (\b => do
+             es <- readIdTableOr unitFns b []
+             defs <- readIdTableOr unitHelpers b []
+             whenST (b == 0 || not (isNil es && isNil defs)) $ do
+               clearAllST seen
+               forEachST es (\(i, _) => whenJustST !(readIdTable rows i) (\r => forEachST r.callees (\c =>
+                 whenST (!(readIdTableOr owners c 0) /= b) (setBitST seen c))))
+               calls <- newSTVec 16
+               forEachBitST seen (\c => ignore (pushSTVec calls c))
                sid <- lenSTVec units
-               _ <- pushSTVec units (MkCguShard sid role es b.defs calls)
-               pure ())
+               ignore (pushSTVec units (MkCguShard sid (if b == 0 then ShardMultiRoot else ShardMultiLeaf) es (reverse defs) !(toListSTVec calls))))
            result <- toListSTVec units
            case result of
              [sh] => pure (Partition [{ role := ShardSingle, releases := helpers } sh])

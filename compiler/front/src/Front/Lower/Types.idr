@@ -309,8 +309,7 @@ mutual
         case h of
           Ref _ (TyCon _) tn => maskTyConApp afc h tn args closedNatBound extractHoInstClosed (maskIndicesClosed True)
           Ref _ (DataCon _ _) dn => do
-            fullD <- toFullNames dn; defs <- get Ctxt
-            erFlags <- maybe (pure (replicate (length args) False)) (\d => ctorErasedFlags (length args) d.type) !(lookupCtxtExact fullD defs.gamma)
+            erFlags <- maybe (pure (replicate (length args) False)) (ctorErasedFlags (length args) . (.type)) !(lookupCtxtExact dn (!(get Ctxt)).gamma)
             foldl (App afc) h <$> traverse (\(isEr, x) => if isEr then pure (Erased EmptyFC Placeholder) else maskIndicesClosed unfoldPriv x) (zip erFlags args)
           Ref _ Func fn => do
             fullN <- toFullNames fn
