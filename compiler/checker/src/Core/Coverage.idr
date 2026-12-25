@@ -48,9 +48,13 @@ conflictMatch makers ((x, tm) :: ms) = conflictArgs x tm ms || conflictMatch mak
 
     -- A variable under constructors. A closed natural's literal holds no
     -- variable, so it is not presented (`literalCount`).
+    under : Nat -> Term vars -> Bool
+
     findN : Nat -> Term vars -> Bool
     findN i (Local _ _ i' _) = i == i'
-    findN i tm
+    findN i tm = under i tm
+
+    under i tm
         = let (Ref _ (DataCon {}) _, args) = getFnArgs tm
                    | _ => False in
               any (findN i) args
@@ -60,14 +64,8 @@ conflictMatch makers ((x, tm) :: ms) = conflictArgs x tm ms || conflictMatch mak
     -- naturals' literals mismatch exactly where their counts differ, read
     -- at once (`literalCount`).
     conflictTm : Term vars -> Term vars -> Bool
-    conflictTm (Local _ _ i _) tm
-        = let (Ref _ (DataCon {}) _, args) = getFnArgs tm
-                   | _ => False in
-              any (findN i) args
-    conflictTm tm (Local _ _ i _)
-        = let (Ref _ (DataCon {}) _, args) = getFnArgs tm
-                   | _ => False in
-              any (findN i) args
+    conflictTm (Local _ _ i _) tm = under i tm
+    conflictTm tm (Local _ _ i _) = under i tm
     conflictTm tm tm'
         = case (literalCount makers tm, literalCount makers tm') of
             (Just k, Just k') => k /= k'
@@ -712,7 +710,9 @@ getMissing fc n ty ctree
 -- For the given name, get the names it refers to which are not themselves
 -- covering.
 -- Also need to go recursively into case blocks, since we only calculate
--- references for them at the top level clause
+-- references for them at the top level clause.
+-- An implementation being made (its hint is blocked) names its methods
+-- before their bodies: it is asked about again once it has them.
 export
 getNonCoveringRefs : {auto c : Ref Ctxt Defs} ->
                      FC -> Name -> Core (List Name)
@@ -720,10 +720,11 @@ getNonCoveringRefs fc n
    = do defs <- get Ctxt
         Just d <- lookupCtxtExact n (gamma defs)
            | Nothing => throw (UndefinedName fc n)
+        let False = BlockedHint `elem` flags d | True => pure []
         refs <- Core.Core.mapMaybeM (referred defs) (unasserted d)
         -- Case blocks aren't recursive, so we're safe!
         cbad <- traverse (getNonCoveringRefs fc . fst) (filter (isCase . fullname . snd) refs)
-        pure (map fst (filter (notCovering (BlockedHint `elem` flags d) . snd) refs) ++ concat cbad)
+        pure (map fst (filter (notCovering . isCovering . asPromised . snd) refs) ++ concat cbad)
   where
     isCase : Name -> Bool
     isCase (NS _ n) = isCase n
@@ -733,13 +734,9 @@ getNonCoveringRefs fc n
     referred : Defs -> Name -> Core (Maybe (Name, GlobalDef))
     referred defs n = map (n,) <$> lookupCtxtExact n (gamma defs)
 
-    -- An implementation being made (its hint is blocked) names its methods
-    -- before their bodies: what it misses through them is not recorded.
-    notCovering : (making : Bool) -> GlobalDef -> Bool
-    notCovering making def
-        = case isCovering (if making then totality def else asPromised def) of
-               IsCovering => False
-               _ => True
+    notCovering : Covering -> Bool
+    notCovering IsCovering = False
+    notCovering _ = True
 
 -- Does the second term match against the first?
 -- 'Erased' matches against anything, we assume that's a Rig0 argument that

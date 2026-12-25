@@ -2,6 +2,7 @@
 -- Copyright (c) 2020 Edwin Brady
 module Idris.Elab.Implementation
 
+import Core.Coverage
 import Core.Env
 import Core.Unify
 
@@ -149,10 +150,9 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
          -- Make the constraints auto implicit arguments, which can be explicitly
          -- given when using named implementations
          --    (cs : Constraints) -> Impl params
-         -- Don't make it a hint if it's a named implementation
-         let opts = if named
-                       then [Inline]
-                       else [Inline, Hint True]
+         -- Don't make it a hint if it's a named implementation. What it is
+         -- stated to be is what a use before its body is promised.
+         let opts = Inline :: [Hint True | not named] ++ filter isTotalityReq opts_in
 
          let initTy = bindImpls is $ bindConstraints vfc AutoImplicit cons
                          (apply (IVar vfc iname) ps)
@@ -266,6 +266,12 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
 
                log "elab.implementation" 10 $ "Implementation body: " ++ show body'
                traverse_ (processDecl [] nest' env) body'
+
+               -- The implementation covers where its methods, which have
+               -- bodies now, do: all but those the interface states partial.
+               stated <- traverse resolveName [fn | (m, fn) <- zip (methods cdata) mtops, m.totReq == Just PartialOK]
+               missed <- filterM (\n => pure $ not (elem !(resolveName n) stated)) !(getNonCoveringRefs vfc impName)
+               unless (isNil missed) $ setCovering vfc impName !(toFullNames (NonCoveringCall missed))
 
                -- inline flag has done its job, and outside the interface
                -- it can hurt, so unset it now
@@ -389,18 +395,10 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
     updateApp ns (IVar fc n)
         = do n' <- findMethName ns fc n
              pure (IVar fc n')
-    updateApp ns (IApp fc f arg)
-        = do f' <- updateApp ns f
-             pure (IApp fc f' arg)
-    updateApp ns (IWithApp fc f arg)
-        = do f' <- updateApp ns f
-             pure (IWithApp fc f' arg)
-    updateApp ns (IAutoApp fc f arg)
-        = do f' <- updateApp ns f
-             pure (IAutoApp fc f' arg)
-    updateApp ns (INamedApp fc f x arg)
-        = do f' <- updateApp ns f
-             pure (INamedApp fc f' x arg)
+    updateApp ns (IApp fc f arg) = (\f' => IApp fc f' arg) <$> updateApp ns f
+    updateApp ns (IWithApp fc f arg) = (\f' => IWithApp fc f' arg) <$> updateApp ns f
+    updateApp ns (IAutoApp fc f arg) = (\f' => IAutoApp fc f' arg) <$> updateApp ns f
+    updateApp ns (INamedApp fc f x arg) = (\f' => INamedApp fc f' x arg) <$> updateApp ns f
     updateApp ns tm
         = throw (GenericMsg (getFC tm) "Invalid method definition")
 
