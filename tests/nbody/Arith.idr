@@ -112,54 +112,6 @@ public export
 (/) = prim__div_Double
 
 public export
-div : Int -> Int -> Int
-div = prim__div_Int
-
-public export
-mod : Int -> Int -> Int
-mod = prim__mod_Int
-
-public export
-abs : Ordered a => a -> a
-abs x = if x < fromInt 0 then negate x else x
-
-public export
-toDouble : Int -> Double
-toDouble = prim__cast_IntDouble
-
-public export
-truncate : Double -> Int
-truncate = prim__cast_DoubleInt
-
-public export
-exp : Double -> Double
-exp = prim__doubleExp
-
-public export
-log : Double -> Double
-log = prim__doubleLog
-
-public export
-sin : Double -> Double
-sin = prim__doubleSin
-
-public export
-cos : Double -> Double
-cos = prim__doubleCos
-
-public export
-atan : Double -> Double
-atan = prim__doubleATan
-
-public export
-pow : Double -> Double -> Double
-pow = prim__doublePow
-
-public export
-floor : Double -> Double
-floor = prim__doubleFloor
-
-public export
 sqrt : Double -> Double
 sqrt = prim__doubleSqrt
 
@@ -168,23 +120,8 @@ show : Double -> String
 show = prim__cast_DoubleString
 
 public export
-showInt : Int -> String
-showInt = prim__cast_IntString
-
-public export
 printDouble : Double -> IO ()
 printDouble x = putStrLn (show x)
-
-public export
-printInt : Int -> IO ()
-printInt n = putStrLn (showInt n)
-
-public export
-label : String -> Double -> IO ()
-label s x = do
-  putStr s
-  putStr ": "
-  printDouble x
 
 ||| A non-negative decimal number from stdin, up to the first other character.
 public export

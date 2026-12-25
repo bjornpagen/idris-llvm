@@ -145,7 +145,9 @@ limits _ _ _ = Nothing
 
 export
 fixture : Tools -> String -> String -> Integer -> IO Outcome
-fixture tools dir tmp start = do
+fixture runner dir tmp start = do
+  let tools = if !(exists (dir ++ "/no-prelude")) && not (elem "--no-prelude" runner.flags)
+                 then { flags $= ("--no-prelude" ::) } runner else runner
   let path = dir ++ "/limits"
   bounds <- if !(exists path)
                then (limits tools start . words) <$> text path
