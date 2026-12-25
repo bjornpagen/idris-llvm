@@ -12,11 +12,13 @@ import Core.Termination.References
 import Core.Value
 
 import Control.WellFounded
+import Data.List
 import Data.Maybe
 import Data.Nat
 import Data.So
 import Data.String
 
+import Libraries.Data.IntMap
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import Libraries.Text.PrettyPrint.Prettyprinter
@@ -115,90 +117,157 @@ mutual
   termSize (TForce _ _ t) = S (termSize t)
   termSize _ = 1
 
--- A fresh name for a binder of a constructor's type, numbered `i`, in case
--- a user has bound the same name twice somehow: both references could
--- appear in one result. A user name's printed form is its identifier's
--- text, so only another name's is interned.
-freshName : {auto c : Ref Ctxt Defs} -> Name -> Int -> Core Name
-freshName (UN (Basic j)) i = pure (MN j i)
-freshName x i = pure (MN !(intern (show x)) i)
+-- The name of an argument a search has not determined, by its number.
+unknown : Int -> Name
+unknown = MN (known Kcov)
 
--- A constructor's type with each of its `arity` arguments a fresh name,
--- numbered from `i`: the arguments' types, the type it returns, and the
--- next number. The arity is the count of the binders of the type's normal
--- form, which the constructor was declared with, so the walk descends it.
-instantiate : {auto c : Ref Ctxt Defs} ->
-              Defs -> (arity : Nat) -> Int -> ClosedNF ->
-              Core (List ClosedTerm, ClosedNF, Int)
-instantiate defs (S k) i (NBind fc x b sc)
-    = do x' <- freshName x i
-         ty <- quote defs Env.empty (binderType b)
-         (tys, ret, next) <- instantiate defs k (i + 1)
-                               !(applyScope defs sc (toClosure defaultOpts Env.empty (Ref fc Bound x')))
-         pure (ty :: tys, ret, next)
-instantiate defs _ i ret = pure ([], ret, i)
-
--- Two parts of a type that every value of it holds equal.
-export
-data Equation : Scoped where
-     MkEquation : (lhs : Term vars) -> (rhs : Term vars) -> Equation vars
-
--- A term with each fresh name the first part of a pair names replaced by
--- the second. The fresh names of a search are numbered past those of every
--- type it is inside, so what one is replaced by mentions no other of them.
+-- The numbers of the undetermined arguments a term mentions, in the order
+-- they were made.
 total
-substAll : List (Name, Term vars) -> Term vars -> Term vars
+unknowns : Term vars -> List Int
+unknowns tm = sort (mapMaybe number (keys (getRefs (UN Underscore) tm)))
+  where
+    number : Name -> Maybe Int
+    number (MN x i) = if x == known Kcov then Just i else Nothing
+    number _ = Nothing
+
+-- What every value of a type holds of the names in it: each stands for a term.
+0 Facts : Scoped
+Facts vars = List (Name, Term vars)
+
+-- What a search knows of the values of a type, or of a constructor's
+-- arguments taken together: there are none, or every one holds these facts.
+-- A type with one constructor holds those its constructor's return type
+-- holds (`Refl`'s two sides are equal) and those its arguments' types hold
+-- (a pair's parts'); one with more holds none here.
+data Inhabitants : Scoped where
+     NoValue : Inhabitants vars
+     Holding : Facts vars -> Inhabitants vars
+
+data Questions : Type where
+
+-- What a search has made and learned: the number of its next unknown, and
+-- the answer for each type it has asked about, under the type's size. A
+-- type's own unknowns are numbered from zero there, so types that differ
+-- only in which arguments are undetermined are one question.
+record Search (vars : Scope) where
+  constructor MkSearch
+  next : Int
+  answers : IntMap (List (Term vars, Inhabitants vars))
+
+newUnknown : {auto s : Ref Questions (Search vars)} -> Core Int
+newUnknown = do i <- next <$> get Questions
+                update Questions { next $= (+ 1) }
+                pure i
+
+-- Terms and facts with their unknowns numbered anew.
+total
+renamed : NameMap Name -> Term vars -> Term vars
+renamed to = substNames (map (Ref EmptyFC Bound) to)
+
+total
+renamedIn : NameMap Name -> Inhabitants vars -> Inhabitants vars
+renamedIn to NoValue = NoValue
+renamedIn to (Holding facts) = Holding (map (\(x, tm) => (fromMaybe x (lookup x to), renamed to tm)) facts)
+
+total
+renaming : List Int -> List Int -> NameMap Name
+renaming is js = fromList (zip (map unknown is) (map unknown js))
+
+-- A constructor's type with each of its `arity` arguments a new unknown:
+-- the arguments' types, and the type it returns. The arity is the count of
+-- the binders of the type's normal form, which the constructor was declared
+-- with, so the walk descends it.
+instantiate : {auto c : Ref Ctxt Defs} -> {auto s : Ref Questions (Search vars)} ->
+              Defs -> (arity : Nat) -> ClosedNF -> Core (List ClosedTerm, ClosedNF)
+instantiate defs (S k) (NBind fc _ b sc)
+    = do x <- unknown <$> newUnknown
+         ty <- quote defs Env.empty (binderType b)
+         (tys, ret) <- instantiate defs k !(applyScope defs sc (toClosure defaultOpts Env.empty (Ref fc Bound x)))
+         pure (ty :: tys, ret)
+instantiate defs _ ret = pure ([], ret)
+
+-- A term with each name of the facts replaced by what it stands for, in
+-- turn. An unknown is made once, so what one stands for captures no other.
+total
+substAll : Facts vars -> Term vars -> Term vars
 substAll [] tm = tm
 substAll ((x, v) :: ms) tm = substAll ms (substName x v tm)
 
--- The parts of a type a constructor's return type puts at one of its
--- arguments, two by two: each two are equal, since the argument is one
+-- The facts with each name once, what it stands for read under those after it.
+total
+settled : Facts vars -> Facts vars
+settled = foldr (\(x, tm), rest => (x, substAll rest tm) :: filter ((/= x) . fst) rest) []
+
+-- Whether a name occurs in a term.
+total
+occurs : Name -> Term vars -> Bool
+occurs x tm = isJust (lookup x (getRefs (UN Underscore) tm))
+
+-- The facts two equal parts of a type hold: a name equal to a term it does
+-- not occur in is that term, and two applications of one constructor are
+-- equal only where their arguments are. Any other two say nothing here,
+-- which loses facts and never invents one.
+mutual
+  total
+  solveEquation : Term vars -> Term vars -> Facts vars
+  solveEquation (Ref _ Bound x) tm = if occurs x tm then [] else [(x, tm)]
+  solveEquation tm (Ref _ Bound x) = if occurs x tm then [] else [(x, tm)]
+  solveEquation tm tm' = fromMaybe [] (sameSpine tm tm')
+
+  -- Two applications of one constructor to as many arguments, argument by
+  -- argument, peeled together so that each call is on a part of its
+  -- arguments; Nothing for two terms of any other shape.
+  total
+  sameSpine : Term vars -> Term vars -> Maybe (Facts vars)
+  sameSpine (App _ f a) (App _ f' a') = map (++ solveEquation a a') (sameSpine f f')
+  sameSpine (Ref _ (DataCon {}) n) (Ref _ (DataCon {}) n')
+      = if n == n' then Just [] else Nothing
+  sameSpine (Ref _ (TyCon {}) n) (Ref _ (TyCon {}) n')
+      = if n == n' then Just [] else Nothing
+  sameSpine _ _ = Nothing
+
+-- The facts of a constructor's return type: the parts of a type it puts at
+-- one of its arguments are equal, two by two, since the argument is one
 -- value (`Refl`'s two sides, both at its `x`).
 total
-sameArgument : List (Name, Term vars) -> List (Equation vars)
+sameArgument : Facts vars -> Facts vars
 sameArgument [] = []
 sameArgument ((x, tm) :: ms)
-    = map (MkEquation tm . snd) (filter ((== x) . fst) ms) ++ sameArgument ms
+    = concatMap (solveEquation tm . snd) (filter ((== x) . fst) ms) ++ sameArgument ms
 
 -- What a constructor's type says of building a value of a given type: it
 -- cannot, its return type conflicting with the type, or it may, and then
 -- takes arguments of these types, each argument its return type
 -- determines replaced by what the type has there (an argument it does not
--- determine stays a fresh name, which conflicts with nothing). A fit also
--- holds the equations its return type holds of the type, two parts of the
--- type it puts at one of its arguments being equal (`Refl`'s, at
--- `MkHead Nothing (y :: z) = MkHead Nothing ts`, that the two sides are),
--- and the next number for a fresh name.
-public export
+-- determine stays unknown, which conflicts with nothing). A fit also has
+-- the facts its return type holds of the type (`Refl`'s, at `MkHead Nothing
+-- (y :: z) = MkHead Nothing ts`, that `ts` is `y :: z`).
 data Fit : Scoped where
      Conflicts : Fit vars
-     Fits : (argTypes : List (Term vars)) -> (holds : List (Equation vars)) ->
-            (next : Int) -> Fit vars
+     Fits : (argTypes : List (Term vars)) -> Facts vars -> Fit vars
 
 -- How a constructor builds a value of the type, if it can: whether any
 -- part of the type conflicts with the constructor's return type in such a
 -- way that they can't possibly be equal (i.e. mismatched constructor), and
--- otherwise the types of its arguments, their fresh names numbered from
--- `base`. A name that is no data constructor tells nothing, so it fits,
--- with nothing to look into.
-export
+-- otherwise the types of its arguments. A name that is no data constructor
+-- tells nothing, so it fits, with nothing to look into.
 fitting : {vars : _} ->
-          {auto c : Ref Ctxt Defs} ->
-          Defs -> Env Term vars -> (base : Int) -> NF vars -> Name -> Core (Fit vars)
-fitting defs env base nfty n
+          {auto c : Ref Ctxt Defs} -> {auto s : Ref Questions (Search vars)} ->
+          Defs -> Env Term vars -> NF vars -> Name -> Core (Fit vars)
+fitting defs env nfty n
     = do Just gdef <- lookupCtxtExact n (gamma defs)
-              | Nothing => pure (Fits [] [] base)
+              | Nothing => pure (Fits [] [])
          case definition gdef of
               DCon _ arity _
-                  => do (argtys, ret, next) <- instantiate defs arity base
-                                                 !(nf defs Env.empty gdef.type)
+                  => do (argtys, ret) <- instantiate defs arity !(nf defs Env.empty gdef.type)
                         Just ms <- conflictNF nfty ret
                             | Nothing => pure Conflicts
                         makers <- concat <$> traverse (literalMakers defs . snd) ms
                         pure $ if conflictMatch makers ms
                                   then Conflicts
-                                  else Fits (map (argTypeIn ms) argtys) (sameArgument ms) next
-              _ => pure (Fits [] [] base)
+                                  else Fits (map (argTypeIn ms) argtys) (sameArgument ms)
+              _ => pure (Fits [] [])
   where
     -- An argument's type in the scope of the type built, each argument the
     -- constructor's return type determines replaced by what the type has.
@@ -252,174 +321,99 @@ fitting defs env base nfty n
       conflictNF (NPrimVal {}) (NBind _ _ (Pi {}) _) = pure Nothing
       conflictNF _ _ = pure (Just [])
 
--- A type that is a family applied to its indices: the only kind 'isEmpty'
--- takes apart, since only a family has constructors to try.
-data OfFamily : NF vars -> Type where
-     FamilyApplied : OfFamily (NTCon fc n a args)
+-- Whether a type, a normal form and its term `tm` of `nodes` nodes, has a
+-- value, and what every value of it holds of the names in it: the search for
+-- a constructor that can build one. Only a family has constructors to try.
+-- Its arguments' types are looked into only while they have fewer nodes, so
+-- the search descends the nodes, whose accessibility it carries, and what it
+-- finds is a fact of the type alone: it is found once, and a type asked
+-- about again, whatever its unknowns are, has the same answer. An answer's
+-- other unknowns stand for one value, so each use of it has its own.
+inhabitantsOf : {vars : _} ->
+                {auto c : Ref Ctxt Defs} -> {auto s : Ref Questions (Search vars)} ->
+                Defs -> Env Term vars -> NF vars -> (tm : Term vars) ->
+                (nodes : Nat) -> (0 _ : Accessible LT nodes) ->
+                Core (Inhabitants vars)
+inhabitantsOf defs env nfty tm nodes (Access fewer)
+    = do let NTCon _ n _ _ = nfty | _ => pure (Holding [])
+         Just (TCon _ _ _ flags _ (Just cons) _) <- lookupDefExact n (gamma defs)
+           | _ => pure (Holding [])
+         let False = external flags | True => pure (Holding [])
+         let own = unknowns tm
+         let numbers = take (length own) [0..]
+         let question = renamed (renaming own numbers) tm
+         logTerm "coverage.empty" 20 "Has a value" question
+         known <- fromMaybe [] . lookup (cast nodes) . answers <$> get Questions
+         case lookup question known of
+              Just answer =>
+                do let others = filter (not . (`elem` numbers)) (unknownsIn answer)
+                   others' <- traverse (const newUnknown) others
+                   pure (renamedIn (renaming (numbers ++ others) (own ++ others')) answer)
+              Nothing =>
+                do logTerm "coverage.empty" 10 "Looking for a value of" question
+                   answer <- ofNames <$> byConstructors cons
+                   -- Numbers are made in order, so another unknown's is past
+                   -- those the type's own are given.
+                   update Questions { answers $= insertWith (++) (cast nodes)
+                                                [(question, renamedIn (renaming own numbers) answer)] }
+                   pure answer
+  where
+    unknownsIn : Inhabitants vars -> List Int
+    unknownsIn NoValue = []
+    unknownsIn (Holding facts) = nub (concatMap (unknowns . snd) facts)
 
--- Whether a name occurs in a term.
-total
-occurs : Name -> Term vars -> Bool
-occurs x tm = isJust (lookup x (getRefs (UN Underscore) tm))
+    -- Of what the values hold, what is about the names in the type.
+    ofNames : Inhabitants vars -> Inhabitants vars
+    ofNames NoValue = NoValue
+    ofNames (Holding facts) = Holding (filter (\f => occurs (fst f) tm) facts)
 
--- What equations between parts of a type say of its fresh names, the
--- arguments a search for a value has not determined: a fresh name equal to
--- a term it does not occur in is that term, and two applications of one
--- constructor are equal only where their arguments are. Any other equation
--- says nothing here, which loses facts and never invents one.
-mutual
-  total
-  solveEquation : Term vars -> Term vars -> List (Name, Term vars)
-  solveEquation (Ref _ Bound x) tm = if occurs x tm then [] else [(x, tm)]
-  solveEquation tm (Ref _ Bound x) = if occurs x tm then [] else [(x, tm)]
-  solveEquation tm tm' = fromMaybe [] (sameSpine tm tm')
+    -- What the values of the arguments hold together, or that they have
+    -- none, one of their types being empty.
+    argsHold : List (Term vars) -> Core (Inhabitants vars)
+    argsHold [] = pure (Holding [])
+    argsHold (ty :: tys)
+        = do nfty@(NTCon {}) <- nf defs env ty
+               | _ => argsHold tys
+             tm <- quote defs env nfty
+             let size = termSize tm
+             Holding facts <- case choose (size < nodes) of
+                                   Left lt => inhabitantsOf defs env nfty tm size
+                                                (fewer size (ltOpReflectsLT size nodes lt))
+                                   Right _ => pure (Holding [])
+               | NoValue => pure NoValue
+             Holding held <- argsHold tys
+               | NoValue => pure NoValue
+             pure (Holding (facts ++ held))
 
-  -- Two applications of one constructor to as many arguments, argument by
-  -- argument, peeled together so that each call is on a part of its
-  -- arguments; Nothing for two terms of any other shape.
-  total
-  sameSpine : Term vars -> Term vars -> Maybe (List (Name, Term vars))
-  sameSpine (App _ f a) (App _ f' a') = map (++ solveEquation a a') (sameSpine f f')
-  sameSpine (Ref _ (DataCon {}) n) (Ref _ (DataCon {}) n')
-      = if n == n' then Just [] else Nothing
-  sameSpine (Ref _ (TyCon {}) n) (Ref _ (TyCon {}) n')
-      = if n == n' then Just [] else Nothing
-  sameSpine _ _ = Nothing
+    -- What every value the constructor builds of the type holds, or that it
+    -- builds none: its return type conflicts with the type, or one of its
+    -- arguments' types is empty, as it is or read under what the others hold
+    -- of the unknowns. Only the arguments whose types name an unknown so
+    -- solved are read again.
+    built : Name -> Core (Inhabitants vars)
+    built con
+        = do Fits argtys facts <- fitting defs env nfty con
+               | Conflicts => pure NoValue
+             Holding held <- argsHold argtys
+               | NoValue => pure NoValue
+             let solved = settled (facts ++ held)
+             Holding _ <- argsHold (map (substAll solved)
+                                        (filter (\ty => any (\f => occurs (fst f) ty) solved) argtys))
+               | NoValue => pure NoValue
+             pure (Holding solved)
 
--- The fresh names a type's equations solve, each with what it stands for.
-total
-forcedBy : List (Equation vars) -> List (Name, Term vars)
-forcedBy [] = []
-forcedBy (MkEquation lhs rhs :: eqs) = solveEquation lhs rhs ++ forcedBy eqs
-
--- Whether a term names one of the fresh names solved.
-total
-mentionsSolved : List (Name, Term vars) -> Term vars -> Bool
-mentionsSolved solved ty = any (\s => occurs (fst s) ty) solved
-
--- What the search knows of the values of a type, or of a constructor's
--- arguments taken together: there are none, or every one holds these
--- equations of the type's parts. A type with one constructor holds those
--- its constructor's return type holds (`Refl`'s) and those its arguments'
--- types hold (a pair's parts'); one with more holds none here.
-data Inhabitants : Scoped where
-     NoValue : Inhabitants vars
-     Holding : (equations : List (Equation vars)) -> Inhabitants vars
-
--- What the values hold, and these equations besides.
-total
-holdingAlso : List (Equation vars) -> Inhabitants vars -> Inhabitants vars
-holdingAlso _ NoValue = NoValue
-holdingAlso eqs (Holding held) = Holding (eqs ++ held)
-
--- Whether a type of a family, of `nodes` nodes, has a value, and what every
--- value of it holds: the search for a constructor that can build one. Its
--- arguments' types are looked into only while they have fewer nodes, so the
--- search descends the nodes, whose accessibility it carries. Each search
--- takes the number of its first fresh name, `next`, and gives the number
--- past every fresh name it made, so no two fresh names of the whole search
--- are the same, and putting into a type what one stands for captures no
--- other.
-mutual
-  inhabitantsOf : {vars : _} ->
-                  {auto c : Ref Ctxt Defs} ->
-                  Defs -> Env Term vars -> (next : Int) ->
-                  (nfty : NF vars) -> (0 _ : OfFamily nfty) ->
-                  (nodes : Nat) -> (0 _ : Accessible LT nodes) ->
-                  Core (Inhabitants vars, Int)
-  inhabitantsOf defs env next nfty@(NTCon _ n _ _) _ nodes acc
-      = do Just nty <- lookupDefExact n (gamma defs)
-             | _ => pure (Holding [], next)
-           case nty of
-                TCon _ _ _ flags _ (Just cons) _
-                     => if not (external flags)
-                           then byConstructors defs env next nfty nodes acc cons
-                           else pure (Holding [], next)
-                _ => pure (Holding [], next)
-
-  -- A type with one constructor holds what that constructor holds of it
-  -- when it builds a value; with more, a value is built by any one of them,
-  -- and what one holds another need not, so the type holds nothing here.
-  byConstructors : {vars : _} ->
-                   {auto c : Ref Ctxt Defs} ->
-                   Defs -> Env Term vars -> (next : Int) -> NF vars ->
-                   (nodes : Nat) -> (0 _ : Accessible LT nodes) ->
-                   List Name -> Core (Inhabitants vars, Int)
-  byConstructors defs env next nfty nodes acc [con]
-      = built defs env next nfty nodes acc con
-  byConstructors defs env next nfty nodes acc cons
-      = someBuilds defs env next nfty nodes acc cons
-
-  -- Whether one of the constructors builds a value of the type.
-  someBuilds : {vars : _} ->
-               {auto c : Ref Ctxt Defs} ->
-               Defs -> Env Term vars -> (next : Int) -> NF vars ->
-               (nodes : Nat) -> (0 _ : Accessible LT nodes) ->
-               List Name -> Core (Inhabitants vars, Int)
-  someBuilds defs env next nfty nodes acc [] = pure (NoValue, next)
-  someBuilds defs env next nfty nodes acc (con :: cons)
-      = do (NoValue, next) <- built defs env next nfty nodes acc con
-             | (Holding _, next) => pure (Holding [], next)
-           someBuilds defs env next nfty nodes acc cons
-
-  -- What every value the constructor builds of the type holds, or that it
-  -- builds none: its return type conflicts with the type, or one of its
-  -- arguments' types is empty, as it is or read under what the others hold
-  -- of the fresh names, each of which stands for one value of an argument.
-  -- Only the arguments whose types name a fresh name so solved are read
-  -- again, each still only while it has fewer nodes than the type.
-  built : {vars : _} ->
-          {auto c : Ref Ctxt Defs} ->
-          Defs -> Env Term vars -> (next : Int) -> NF vars ->
-          (nodes : Nat) -> (0 _ : Accessible LT nodes) ->
-          Name -> Core (Inhabitants vars, Int)
-  built defs env next nfty nodes acc con
-      = case !(fitting defs env next nfty con) of
-             Conflicts => pure (NoValue, next)
-             Fits argtys eqs next
-                 => do (Holding held, next) <- argsHold defs env next nodes acc argtys
-                         | (NoValue, next) => pure (NoValue, next)
-                       let holds = eqs ++ held
-                       let solved = forcedBy holds
-                       (Holding _, next) <- argsHold defs env next nodes acc
-                                              (map (substAll solved)
-                                                   (filter (mentionsSolved solved) argtys))
-                         | (NoValue, next) => pure (NoValue, next)
-                       pure (Holding holds, next)
-
-  -- What the values of the arguments hold together, or that they have none,
-  -- one of their types being empty.
-  argsHold : {vars : _} ->
-             {auto c : Ref Ctxt Defs} ->
-             Defs -> Env Term vars -> (next : Int) ->
-             (nodes : Nat) -> (0 _ : Accessible LT nodes) ->
-             List (Term vars) -> Core (Inhabitants vars, Int)
-  argsHold defs env next nodes acc [] = pure (Holding [], next)
-  argsHold defs env next nodes acc (ty :: tys)
-      = do (Holding eqs, next) <- argHolds defs env next nodes acc ty
-             | (NoValue, next) => pure (NoValue, next)
-           (held, next) <- argsHold defs env next nodes acc tys
-           pure (holdingAlso eqs held, next)
-
-  -- What the values of an argument's type hold, looked into only when the
-  -- type has fewer nodes than the type it is an argument of: the search's
-  -- bound, so that a family whose arguments do not get smaller is not taken
-  -- apart again. The family is written out where it is used, not named by
-  -- an as-pattern, since the case below is a function of its own that sees
-  -- the name apart from what it matched.
-  argHolds : {vars : _} ->
-             {auto c : Ref Ctxt Defs} ->
-             Defs -> Env Term vars -> (next : Int) ->
-             (nodes : Nat) -> (0 _ : Accessible LT nodes) ->
-             Term vars -> Core (Inhabitants vars, Int)
-  argHolds defs env next nodes (Access rec) ty
-      = do NTCon nfc nn na nargs <- nf defs env ty
-             | _ => pure (Holding [], next)
-           argNodes <- termSize <$> quote defs env (NTCon nfc nn na nargs)
-           case choose (argNodes < nodes) of
-                Left lt => inhabitantsOf defs env next (NTCon nfc nn na nargs) FamilyApplied
-                                         argNodes (rec argNodes (ltOpReflectsLT argNodes nodes lt))
-                Right _ => pure (Holding [], next)
+    -- A type with one constructor holds what that constructor holds of it
+    -- when it builds a value; with more, a value is built by any one of them,
+    -- and what one holds another need not, so the type holds nothing here.
+    byConstructors : List Name -> Core (Inhabitants vars)
+    byConstructors [] = pure NoValue
+    byConstructors [con] = built con
+    byConstructors (con :: cons)
+        = do NoValue <- built con
+               | Holding _ => pure (Holding [])
+             NoValue <- byConstructors cons
+               | Holding _ => pure (Holding [])
+             pure NoValue
 
 -- Return whether the given type is definitely empty: no constructor can
 -- build a value of it, since its return type conflicts with the type, or
@@ -439,12 +433,13 @@ export
 isEmpty : {vars : _} ->
           {auto c : Ref Ctxt Defs} ->
           Defs -> Env Term vars -> NF vars -> Core Bool
-isEmpty defs env nfty@(NTCon {})
-    = do nodes <- termSize <$> quote defs env nfty
-         (NoValue, _) <- inhabitantsOf defs env 0 nfty FamilyApplied nodes (wellFounded nodes)
-           | (Holding _, _) => pure False
+isEmpty defs env nfty
+    = do tm <- quote defs env nfty
+         let nodes = termSize tm
+         s <- newRef Questions (MkSearch (foldl max (-1) (unknowns tm) + 1) empty)
+         NoValue <- inhabitantsOf defs env nfty tm nodes (wellFounded nodes)
+           | Holding _ => pure False
          pure True
-isEmpty defs env _ = pure False
 
 altMatch : CaseAlt vars -> CaseAlt vars -> Bool
 altMatch _ (DefaultCase _) = True
