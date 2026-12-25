@@ -12,7 +12,6 @@ import Data.String
 import Idris.Syntax
 
 import Libraries.Data.NameMap
-import Libraries.Utils.String
 
 %default total
 

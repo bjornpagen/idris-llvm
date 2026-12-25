@@ -14,7 +14,8 @@ import Data.Vect
 -- its name: what `prim__add_Int` means while the compiler runs is what the
 -- runtime that runs the compiler gives it, not an Idris program written to
 -- agree with it. So each operation below applies `prim__...` of the same
--- name to the constants, and decides only whether it applies: it applies
+-- name to the constants, or the prelude's `compare`, which is made of those,
+-- and decides only whether it applies: it applies
 -- where every host computes the runtime's one meaning, and stays applied
 -- elsewhere. So a partial primitive (division by zero, the head of an
 -- empty string), a cast of an infinity, a NaN or a String and a
@@ -462,85 +463,33 @@ neg (BI x) = pure $ BI (prim__negate_Integer x)
 neg (Db x) = number (prim__negate_Double x)
 neg _ = Nothing
 
-lt : Constant -> Constant -> Maybe Constant
-lt (I x) (I y) = pure $ I (prim__lt_Int x y)
-lt (I8 x) (I8 y) = pure $ I (prim__lt_Int8 x y)
-lt (I16 x) (I16 y) = pure $ I (prim__lt_Int16 x y)
-lt (I32 x) (I32 y) = pure $ I (prim__lt_Int32 x y)
-lt (I64 x) (I64 y) = pure $ I (prim__lt_Int64 x y)
-lt (BI x) (BI y) = pure $ I (prim__lt_Integer x y)
-lt (B8 x) (B8 y) = pure $ I (prim__lt_Bits8 x y)
-lt (B16 x) (B16 y) = pure $ I (prim__lt_Bits16 x y)
-lt (B32 x) (B32 y) = pure $ I (prim__lt_Bits32 x y)
-lt (B64 x) (B64 y) = pure $ I (prim__lt_Bits64 x y)
-lt (Str x) (Str y) = pure $ I (prim__lt_String x y)
-lt (Ch x) (Ch y) = pure $ I (prim__lt_Char x y)
-lt (Db x) (Db y) = pure $ I (prim__lt_Double x y)
-lt _ _ = Nothing
+-- How two constants of one type are ordered. No constant is a NaN, so two
+-- Doubles have one order as any other two do.
+ordering : Constant -> Constant -> Maybe Ordering
+ordering (I x) (I y) = Just (compare x y)
+ordering (I8 x) (I8 y) = Just (compare x y)
+ordering (I16 x) (I16 y) = Just (compare x y)
+ordering (I32 x) (I32 y) = Just (compare x y)
+ordering (I64 x) (I64 y) = Just (compare x y)
+ordering (BI x) (BI y) = Just (compare x y)
+ordering (B8 x) (B8 y) = Just (compare x y)
+ordering (B16 x) (B16 y) = Just (compare x y)
+ordering (B32 x) (B32 y) = Just (compare x y)
+ordering (B64 x) (B64 y) = Just (compare x y)
+ordering (Str x) (Str y) = Just (compare x y)
+ordering (Ch x) (Ch y) = Just (compare x y)
+ordering (Db x) (Db y) = Just (compare x y)
+ordering _ _ = Nothing
 
-lte : Constant -> Constant -> Maybe Constant
-lte (I x) (I y) = pure $ I (prim__lte_Int x y)
-lte (I8 x) (I8 y) = pure $ I (prim__lte_Int8 x y)
-lte (I16 x) (I16 y) = pure $ I (prim__lte_Int16 x y)
-lte (I32 x) (I32 y) = pure $ I (prim__lte_Int32 x y)
-lte (I64 x) (I64 y) = pure $ I (prim__lte_Int64 x y)
-lte (BI x) (BI y) = pure $ I (prim__lte_Integer x y)
-lte (B8 x) (B8 y) = pure $ I (prim__lte_Bits8 x y)
-lte (B16 x) (B16 y) = pure $ I (prim__lte_Bits16 x y)
-lte (B32 x) (B32 y) = pure $ I (prim__lte_Bits32 x y)
-lte (B64 x) (B64 y) = pure $ I (prim__lte_Bits64 x y)
-lte (Str x) (Str y) = pure $ I (prim__lte_String x y)
-lte (Ch x) (Ch y) = pure $ I (prim__lte_Char x y)
-lte (Db x) (Db y) = pure $ I (prim__lte_Double x y)
-lte _ _ = Nothing
+comparison : (Ordering -> Bool) -> Constant -> Constant -> Maybe Constant
+comparison holds x y = (\o => I (if holds o then 1 else 0)) <$> ordering x y
 
-eq : Constant -> Constant -> Maybe Constant
-eq (I x) (I y) = pure $ I (prim__eq_Int x y)
-eq (I8 x) (I8 y) = pure $ I (prim__eq_Int8 x y)
-eq (I16 x) (I16 y) = pure $ I (prim__eq_Int16 x y)
-eq (I32 x) (I32 y) = pure $ I (prim__eq_Int32 x y)
-eq (I64 x) (I64 y) = pure $ I (prim__eq_Int64 x y)
-eq (BI x) (BI y) = pure $ I (prim__eq_Integer x y)
-eq (B8 x) (B8 y) = pure $ I (prim__eq_Bits8 x y)
-eq (B16 x) (B16 y) = pure $ I (prim__eq_Bits16 x y)
-eq (B32 x) (B32 y) = pure $ I (prim__eq_Bits32 x y)
-eq (B64 x) (B64 y) = pure $ I (prim__eq_Bits64 x y)
-eq (Str x) (Str y) = pure $ I (prim__eq_String x y)
-eq (Ch x) (Ch y) = pure $ I (prim__eq_Char x y)
-eq (Db x) (Db y) = pure $ I (prim__eq_Double x y)
-eq _ _ = Nothing
-
-gte : Constant -> Constant -> Maybe Constant
-gte (I x) (I y) = pure $ I (prim__gte_Int x y)
-gte (I8 x) (I8 y) = pure $ I (prim__gte_Int8 x y)
-gte (I16 x) (I16 y) = pure $ I (prim__gte_Int16 x y)
-gte (I32 x) (I32 y) = pure $ I (prim__gte_Int32 x y)
-gte (I64 x) (I64 y) = pure $ I (prim__gte_Int64 x y)
-gte (BI x) (BI y) = pure $ I (prim__gte_Integer x y)
-gte (B8 x) (B8 y) = pure $ I (prim__gte_Bits8 x y)
-gte (B16 x) (B16 y) = pure $ I (prim__gte_Bits16 x y)
-gte (B32 x) (B32 y) = pure $ I (prim__gte_Bits32 x y)
-gte (B64 x) (B64 y) = pure $ I (prim__gte_Bits64 x y)
-gte (Str x) (Str y) = pure $ I (prim__gte_String x y)
-gte (Ch x) (Ch y) = pure $ I (prim__gte_Char x y)
-gte (Db x) (Db y) = pure $ I (prim__gte_Double x y)
-gte _ _ = Nothing
-
-gt : Constant -> Constant -> Maybe Constant
-gt (I x) (I y) = pure $ I (prim__gt_Int x y)
-gt (I8 x) (I8 y) = pure $ I (prim__gt_Int8 x y)
-gt (I16 x) (I16 y) = pure $ I (prim__gt_Int16 x y)
-gt (I32 x) (I32 y) = pure $ I (prim__gt_Int32 x y)
-gt (I64 x) (I64 y) = pure $ I (prim__gt_Int64 x y)
-gt (BI x) (BI y) = pure $ I (prim__gt_Integer x y)
-gt (B8 x) (B8 y) = pure $ I (prim__gt_Bits8 x y)
-gt (B16 x) (B16 y) = pure $ I (prim__gt_Bits16 x y)
-gt (B32 x) (B32 y) = pure $ I (prim__gt_Bits32 x y)
-gt (B64 x) (B64 y) = pure $ I (prim__gt_Bits64 x y)
-gt (Str x) (Str y) = pure $ I (prim__gt_String x y)
-gt (Ch x) (Ch y) = pure $ I (prim__gt_Char x y)
-gt (Db x) (Db y) = pure $ I (prim__gt_Double x y)
-gt _ _ = Nothing
+lt, lte, eq, gte, gt : Constant -> Constant -> Maybe Constant
+lt = comparison (== LT)
+lte = comparison (/= GT)
+eq = comparison (== EQ)
+gte = comparison (/= LT)
+gt = comparison (== GT)
 
 -- A Double's root, floor and ceiling fold: IEEE 754 defines each as one
 -- double, the root rounded correctly and the floor and ceiling exact, so

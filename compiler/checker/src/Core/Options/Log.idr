@@ -11,7 +11,6 @@ import Data.String
 import Libraries.Utils.String
 import Data.These
 import Libraries.Text.PrettyPrint.Prettyprinter
-import Libraries.Text.PrettyPrint.Prettyprinter.Util
 
 %default total
 

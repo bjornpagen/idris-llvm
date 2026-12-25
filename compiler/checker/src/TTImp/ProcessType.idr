@@ -16,7 +16,6 @@ import TTImp.ProcessFnOpt
 import TTImp.TTImp
 
 import Data.String
-import Libraries.Utils.String
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import Data.SortedMap

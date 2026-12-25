@@ -21,12 +21,16 @@ import Parser.Lexer.Tables
 
 %default total
 
+||| Bytes being written, whatever their number.
+public export
 data ByteBuf : Type where
   MkBB : {0 k : Nat} -> (1 vec : Vec k Bits8) -> ByteBuf
 
+export
 pushB : Bits8 -> (1 _ : ByteBuf) -> ByteBuf
 pushB b (MkBB v) = MkBB (push v b)
 
+export
 freezeBB : (1 _ : ByteBuf) -> !* String
 freezeBB (MkBB v) =
   case Linear.Vec.size v of

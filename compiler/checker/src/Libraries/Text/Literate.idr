@@ -19,6 +19,7 @@ import Linear.Bytes
 import Linear.Notation
 import Linear.Vec
 import Parser.Lexer.Tables
+import Parser.Support.Escaping
 
 %default total
 
@@ -68,21 +69,9 @@ shrinkRem Z _ _ (LTESucc _) fits = absurd fits
 shrinkRem (S k) Z (S q) (LTESucc _) (LTESucc _) = LTESucc (minusLTE q k)
 shrinkRem (S k) (S p) (S q) (LTESucc lt) (LTESucc fits) = shrinkRem k p q lt fits
 
-data ByteBuf : Type where
-  MkBB : {0 k : Nat} -> (1 vec : Vec k Bits8) -> ByteBuf
-
-pushB : Bits8 -> (1 _ : ByteBuf) -> ByteBuf
-pushB b (MkBB v) = MkBB (push v b)
-
 appendSlice : {n : Nat} -> Vector n Bits8 -> (start, len : Nat) -> (1 _ : ByteBuf) -> ByteBuf
 appendSlice _ _ Z bb = bb
 appendSlice src cur (S r) bb = appendSlice src (S cur) r (pushB (peekByte src cur) bb)
-
-freezeBB : (1 _ : ByteBuf) -> !* String
-freezeBB (MkBB v) =
-  case Linear.Vec.size v of
-    Val _ # v' => case Linear.Vec.freeze v' of
-      MkBang arr => MkBang (bytesToString arr)
 
 matchVecAt : {n, m : Nat} -> Vector n Bits8 -> (p : Nat) -> Vector m Bits8 -> Bool
 matchVecAt {n} {m} src p pat =
