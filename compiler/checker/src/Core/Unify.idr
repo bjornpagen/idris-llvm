@@ -556,31 +556,29 @@ unifyArgs mode loc env (cx :: cxs) (cy :: cys)
          union res cs
 unifyArgs mode loc env _ _ = ufail loc ""
 
--- Get the variables in an application argument list; fail if any arguments
--- are not variables, fail if there's any repetition of variables
--- We use this to check that the pattern unification rule is applicable
--- when solving a metavariable applied to arguments
--- We return a list (because the order matters) and a set (for easy
--- querying)
-getVars : List (NF vars) -> Maybe (List (Var vars), VarSet vars)
-getVars = go [<] VarSet.empty where
+-- The set selects binders in scope order. Abstraction needs *argument*
+-- order, including permutations. A missing image invalidates the whole
+-- spine: skipping even one would move every following lambda.
+patternSpine : {vars : Scope} -> (a -> Maybe (Var vars)) -> List a ->
+               Maybe (sub ** (List (Var sub), Thin sub vars))
+patternSpine {vars} asVar = collect [<] VarSet.empty where
+  project : {sub : _} -> Thin sub vars -> SnocList (Var vars) ->
+            List (Var sub) -> Maybe (List (Var sub))
+  project th [<] acc = Just acc
+  project th (vs :< v) acc = do
+    x <- shrink v th
+    project th vs (x :: acc)
 
-  go : SnocList (Var vars) -> VarSet vars ->
-       List (NF vars) -> Maybe (List (Var vars), VarSet vars)
-  go acc got [] = Just (acc <>> [], got)
-  go acc got (NErased fc (Dotted t) :: xs) = go acc got (t :: xs)
-  go acc got (NApp fc (NLocal r idx p) [] :: xs)
-    = let v := MkVar p in
-      if v `VarSet.elem` got then Nothing
-         else go (acc :< v) (VarSet.insert v got) xs
-  go acc got (NAs _ _ _ p :: xs) = go acc got (p :: xs)
-  go acc _ (_ :: xs) = Nothing
-
--- Update the variable list to point into the sub environment
--- (All of these will succeed because the Thin we have comes from
--- the list of variable uses! It's not stated in the type, though.)
-updateVars : List (Var {a = Name} vars) -> Thin newvars vars -> List (Var newvars)
-updateVars vs th = mapMaybe (\ v => shrink v th) vs
+  collect : SnocList (Var vars) -> VarSet vars -> List a ->
+            Maybe (sub ** (List (Var sub), Thin sub vars))
+  collect vs used [] = do
+    let (sub ** th) = fromVarSet vars used
+    images <- project th vs []
+    Just (sub ** (images, th))
+  collect vs used (x :: xs) = do
+    v <- asVar x
+    if v `VarSet.elem` used then Nothing
+       else collect (vs :< v) (VarSet.insert v used) xs
 
 {- Applying the pattern unification rule is okay if:
    * Arguments are all distinct local variables
@@ -597,46 +595,25 @@ updateVars vs th = mapMaybe (\ v => shrink v th) vs
    Also, return the list of arguments the metavariable was applied to, to
    make sure we use them in the right order when we build the solution.
 -}
-patternEnv : {auto c : Ref Ctxt Defs} ->
-             {auto u : Ref UST UState} ->
-             {vars : _} ->
-             Env Term vars -> List (Closure vars) ->
+patternEnv : {auto c : Ref Ctxt Defs} -> {vars : _} ->
+             List (Closure vars) ->
              Core (Maybe (newvars ** (List (Var newvars),
                                      Thin newvars vars)))
-patternEnv {vars} env args
+patternEnv args
     = do defs <- get Ctxt
          args' <- traverse (evalClosureCleared defs) args
-         pure $
-           case getVars args' of
-             Nothing => Nothing
-             Just (vslist, vsset) =>
-               let (newvars ** svs) = fromVarSet _ vsset in
-                 Just (newvars ** (updateVars vslist svs, svs))
+         pure (patternSpine asLocal args')
+  where
+    asLocal : NF vs -> Maybe (Var vs)
+    asLocal (NErased _ (Dotted t)) = asLocal t
+    asLocal (NAs _ _ _ p) = asLocal p
+    asLocal (NApp _ (NLocal _ _ p) []) = Just (MkVar p)
+    asLocal _ = Nothing
 
-getVarsTm : List (Term vars) -> Maybe (List (Var vars), VarSet vars)
-getVarsTm = go [<] VarSet.empty where
-
-  go : SnocList (Var vars) -> VarSet vars ->
-       List (Term vars) -> Maybe (List (Var vars), VarSet vars)
-  go acc got [] = Just (acc <>> [], got)
-  go acc got (Local fc r idx p :: xs)
-    = let v := MkVar p in
-      if v `VarSet.elem` got then Nothing
-         else go (acc :< v) (VarSet.insert v got) xs
-  go acc _ (_ :: xs) = Nothing
-
-patternEnvTm : {auto c : Ref Ctxt Defs} ->
-               {auto u : Ref UST UState} ->
-               {vars : _} ->
-               Env Term vars -> List (Term vars) ->
-               Core (Maybe (newvars ** (List (Var newvars),
-                                       Thin newvars vars)))
-patternEnvTm {vars} env args
-    = pure $ case getVarsTm args of
-           Nothing => Nothing
-           Just (vslist, vsset) =>
-             let (newvars ** svs) = fromVarSet _ vsset in
-                 Just (newvars ** (updateVars vslist svs, svs))
+patternEnvTm : {vars : _} -> List (Term vars) ->
+               Maybe (sub ** (List (Var sub), Thin sub vars))
+patternEnvTm = patternSpine (\case Local _ _ _ p => Just (MkVar p)
+                                   _ => Nothing)
 
 -- Check that the metavariable doesn't occur in the solution. It is a hole,
 -- so it occurs where it is one of the unsolved unknowns the solution
@@ -880,7 +857,7 @@ updateSolution : {vars : _} ->
                  Env Term vars -> Term vars -> Term vars -> Core Bool
 updateSolution env (Meta fc mname idx args) soln
     = do defs <- get Ctxt
-         case !(patternEnvTm env args) of
+         case patternEnvTm args of
               Nothing => pure False
               Just (newvars ** (locs, submv)) =>
                   case shrink soln submv of
@@ -888,7 +865,7 @@ updateSolution env (Meta fc mname idx args) soln
                        Just stm =>
                           do Just hdef <- lookupCtxtExact (Resolved idx) (gamma defs)
                                   | Nothing => throw (InternalError "Can't happen: no definition")
-                             tryInstantiate fc inTerm env (isJust !(openDots <$> get UST)) mname idx (length args) hdef (toList locs) soln stm
+                             tryInstantiate fc inTerm env (isJust !(openDots <$> get UST)) mname idx (length args) hdef locs soln stm
 updateSolution env metavar soln
     = pure False
 
@@ -1084,7 +1061,7 @@ mutual
                    -- the meantime look out for cycles when normalising (which
                    -- is cheap enough because we only need to look out for
                    -- metavariables)
-                   do progress <- tryInstantiate loc mode env (isJust ust.openDots) mname mref (length margs) hdef (toList locs) solfull stm
+                   do progress <- tryInstantiate loc mode env (isJust ust.openDots) mname mref (length margs) hdef locs solfull stm
                       pure $ toMaybe progress solvedHole
     where
       inNoSolve : Int -> IntMap () -> Bool
@@ -1124,7 +1101,7 @@ mutual
                        qtm <- quoteCleared defs env tmnf
                        pure $ "Unifying: " ++ show mname ++ " " ++ show qargs ++
                               " with " ++ show qtm)
-           case !(patternEnv env args) of
+           case !(patternEnv args) of
                 Nothing =>
                   do Just hdef <- lookupCtxtExact (Resolved mref) (gamma defs)
                         | _ => postponePatVar sides mode loc env mname mref margs margs' tmnf
@@ -1226,9 +1203,9 @@ mutual
                     | _ => pure False
                let True = all (isPatternVar env) dropped
                     | False => pure False
-               Just _ <- patternEnvTm env args
+               let Just _ = patternEnvTm args
                     | Nothing => pure False
-               Just (kvs ** (_, kth)) <- patternEnvTm env kept
+               let Just (kvs ** (_, kth)) = patternEnvTm kept
                     | Nothing => pure False
                let (us ** (uth, _, kenv)) = closed env kth
                let True = all (\a => isNothing (shrink a uth)) dropped
