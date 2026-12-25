@@ -144,14 +144,14 @@ stage() {
   interfaces idris-llvm-front "$out/$compiler.idris-build/ttc"
 }
 
+# Apple's diff exits 0 after reporting a file that faces a folder. It also
+# follows links, which would compare a stage with itself.
 compare() {
-  a=$run/stage2/$compiler
-  b=$run/stage3/$compiler
-  cmp "$a" "$b"
-  cmp "$a.uirm" "$b.uirm"
-  [ -s "$a.uirm" ] || { echo "empty UIRM for $compiler" >&2; exit 1; }
-  diff -rq "$a.idris-build" "$b.idris-build"
-  diff -rq "$run/stage2/prefix" "$run/stage3/prefix"
+  for output in "$compiler" "$compiler.uirm" "$compiler.idris-build" prefix; do
+    a=$run/stage2/$output b=$run/stage3/$output
+    faults=$(diff -rq "$a" "$b" 2>&1 && find "$a" "$b" ! -type d ! \( -type f -links 1 -size +0c \)) &&
+      [ -z "$faults" ] || { echo "different, linked or empty: $faults" >&2; exit 1; }
+  done
 }
 
 client() (
@@ -161,7 +161,7 @@ client() (
   compile revision Self.idr -p idris-json --total
   compile dev Main.idr -p idris-json
   cd "$out"
-  phase run "$out/revision" "$(cat toolchain.lock.json)" "$(cat expected)"
+  phase run "$out/revision" "$(cat toolchain.lock.json)"
   cmp expected run-stdout
   # The tool works in a checkout, using the runtime from its publication.
   cd "$root"

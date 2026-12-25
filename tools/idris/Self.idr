@@ -7,16 +7,11 @@ import System
 
 %default total
 
-||| Exercise the installed parser and check its result against the revision
-||| the bootstrap independently selected from the lock file.
-export
-checkRevision : String -> String -> Either String String
-checkRevision contents expected = do
-  Just (JString actual) <- pure (parse contents >>= lookup "llvm" >>= lookup "revision")
-    | _ => Left "missing LLVM revision in toolchain lock"
-  if actual == expected then Right actual else Left "incorrect LLVM revision"
-
+||| Exercise the installed parser. The bootstrap compares the printed
+||| revision with the one it independently selected from the lock file.
 main : IO ()
 main = do
-  [_, contents, expected] <- getArgs | _ => exitFailure
-  either die putStrLn (checkRevision contents expected)
+  [_, contents] <- getArgs | _ => exitFailure
+  Just (JString revision) <- pure (parse contents >>= lookup "llvm" >>= lookup "revision")
+    | _ => die "missing LLVM revision in toolchain lock"
+  putStrLn revision
