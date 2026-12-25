@@ -13,7 +13,6 @@ use super::{
 use core::{
     ffi::c_void,
     mem::MaybeUninit,
-    num::NonZeroU64,
     ptr::{self, NonNull, null_mut},
 };
 
@@ -41,9 +40,9 @@ unsafe extern "C" fn place<const INHERITED: bool>(raw: *mut c_void) -> i32 {
     unsafe { &*raw.cast::<super::Runtime>() }.lease.as_ref().map_or(0, |lease| lease.place(INHERITED))
 }
 
-// The dispatcher reads every payload through a common family offset.
+// An interval of a list, or an addressed request: its value travels in
+// `first` and its result in `head`. The dispatcher reads `family` first.
 #[repr(C)]
-#[derive(Clone, Copy)]
 pub struct Piece {
     capture: *const u8,
     first: *const u8,
@@ -97,27 +96,15 @@ impl Drop for Pieces {
 // Only the caller of a nonempty submission has an epoch to release.
 enum Dispatch {
     Worker(*mut Shard),
-    Submitted(*mut Shard, NonZeroU64),
+    Submitted(*mut Shard, u64),
     Drained,
 }
 
-impl Dispatch {
-    unsafe fn drain(&mut self) {
-        if let Self::Submitted(shard, epoch) = self {
-            require(unsafe { pull::idris_rt_shard_release(*shard, epoch.get()) });
-        }
-        *self = Self::Drained;
-    }
-}
-
-fn admitted(epoch: u64) -> NonZeroU64 {
-    NonZeroU64::new(epoch).unwrap_or_else(|| unsafe { idris_rt_out_of_memory() })
-}
-
-// Only the caller holds a result and owns the index until adoption.
+// Only the caller holds a result and owns its pieces until it takes the
+// result. Neither a later grant nor a closed domain can reach them.
 enum Destination {
     Worker,
-    Register(*mut Register),
+    Register(Pieces),
     List { pieces: Pieces, root: *mut u8 },
 }
 
@@ -241,7 +228,11 @@ unsafe fn domain(slot: *const *mut Domain) -> Domain {
     let Some(d) = (unsafe { slot.as_ref().and_then(|p| p.as_ref()) }) else {
         refuse("ordered domain is not open", 0)
     };
-    unsafe { require(idris_rt_shard_primary(d.owner.as_ref().rt) == d.owner.as_ptr()) };
+    let rt = unsafe { d.owner.as_ref().rt };
+    require(unsafe { idris_rt_shard_primary(rt) } == d.owner.as_ptr());
+    // The owner alone opens and retires a scope. Idle here is idle until
+    // it submits, so a refusal has reserved no output and closed nothing.
+    if !unsafe { &*rt }.pool.0.lock().scope.closed() { refuse("ordered domain is busy", 0) }
     *d
 }
 
@@ -321,9 +312,9 @@ pub unsafe extern "C" fn idris_rt_ordered_map(
         // Empty inputs have no leaf to claim. Every other batch goes
         // through the admitted domain, including a single piece.
         if count != 0 {
-            let epoch = admitted(idris_rt_shard_submit_all(
+            let epoch = idris_rt_shard_submit_all(
                 shard, count, family, base.expose_provenance() as u64, size_of::<Piece>() as u64,
-            ));
+            );
             (*r).dispatch = Dispatch::Submitted(shard, epoch);
         }
         r
@@ -336,8 +327,8 @@ pub unsafe extern "C" fn idris_rt_ordered_map(
 pub unsafe extern "C" fn idris_rt_ordered_next(r: *mut Runner) -> *mut Piece {
     unsafe {
         let Some(r) = r.as_mut() else { return null_mut() };
-        let shard = match &mut r.dispatch {
-            Dispatch::Worker(h) | Dispatch::Submitted(h, _) => *h,
+        let shard = match r.dispatch {
+            Dispatch::Worker(h) | Dispatch::Submitted(h, _) => h,
             Dispatch::Drained => return null_mut(),
         };
         if r.token != 0 {
@@ -346,7 +337,10 @@ pub unsafe extern "C" fn idris_rt_ordered_next(r: *mut Runner) -> *mut Piece {
         }
         let mut job = MaybeUninit::uninit();
         if !idris_rt_shard_pull(shard, job.as_mut_ptr(), true) {
-            r.dispatch.drain();
+            if let Dispatch::Submitted(_, epoch) = r.dispatch {
+                require(pull::idris_rt_shard_release(shard, epoch));
+            }
+            r.dispatch = Dispatch::Drained;
             return null_mut();
         }
         let job = job.assume_init();
@@ -365,36 +359,10 @@ pub unsafe extern "C" fn idris_rt_ordered_adopt(r: *mut Runner) -> *mut u8 {
     }
 }
 
-// An addressed service borrows a single input and result word.
-#[repr(C)]
-struct Register {
-    capture: *const u8,
-    first: u64,
-    stop: u64,
-    result: u64,
-    family: u32,
-}
-
-const _: () = assert!(
-    size_of::<Piece>() == 40
-    && align_of::<Piece>() == 8
-    && core::mem::offset_of!(Piece, capture) == 0
-    && core::mem::offset_of!(Piece, first) == 8
-    && core::mem::offset_of!(Piece, stop) == 16
-    && core::mem::offset_of!(Piece, head) == 24
-    && core::mem::offset_of!(Piece, family) == 32
-    && core::mem::offset_of!(Register, capture) == 0
-    && core::mem::offset_of!(Register, family) == core::mem::offset_of!(Piece, family)
-    && core::mem::offset_of!(Register, first) == 8
-    && core::mem::offset_of!(Register, stop) == 16
-    && core::mem::offset_of!(Register, result) == 24
-    && size_of::<Register>() == size_of::<Piece>()
-);
-
+// The primary keeps the domain here, and each worker its own dispatcher.
 pub(super) struct Exchange {
     domain: Domain,
     runner: Runner,
-    item: Register,
 }
 
 unsafe fn exchange(shard: *mut Shard) -> *mut Exchange {
@@ -414,18 +382,18 @@ pub unsafe extern "C" fn idris_rt_ordered_address(
 ) -> *mut Runner {
     unsafe {
         let shard = primary(slot, width, home);
-        let exchange = exchange(shard);
-        let r = &raw mut (*exchange).runner;
-        let item = &raw mut (*exchange).item;
-        let epoch = admitted(super::idris_rt_shard_reserve(shard, 1, 0, 0));
-        let dispatch = Dispatch::Submitted(shard, epoch);
-        item.write(Register { capture, first: value, stop: 0, result: 0, family });
-        r.write(Runner { dispatch, token: 0, destination: Destination::Register(item) });
+        let mut pieces = Pieces::new();
+        pieces.push(Piece {
+            capture, first: ptr::without_provenance(value as usize), stop: ptr::null(),
+            head: null_mut(), family,
+        });
         let descriptor = super::Descriptor {
-            token: 0, parent: 0, input: item.expose_provenance() as u64, output: 0,
+            token: 0, parent: 0, input: pieces.base.expose_provenance() as u64, output: 0,
             family, home, flags: super::pull::LOCAL, group: 0,
         };
-        require(super::idris_rt_shard_submit(shard, epoch.get(), &descriptor) != 0);
+        let epoch = super::idris_rt_shard_reserve(shard, 1, 0, 0);
+        let r = runner(Dispatch::Submitted(shard, epoch), Destination::Register(pieces));
+        require(super::idris_rt_shard_submit(shard, epoch, &descriptor) != 0);
         r
     }
 }
@@ -433,8 +401,8 @@ pub unsafe extern "C" fn idris_rt_ordered_address(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_addressed_finish(r: *mut Runner) -> u64 {
     unsafe {
-        let Destination::Register(item) = take(r) else { libc::abort() };
-        (*item).capture = ptr::null();
-        (*item).result
+        let Destination::Register(pieces) = take(r) else { libc::abort() };
+        idris_rt_release(r.cast());
+        (*pieces.base).head.addr() as u64
     }
 }

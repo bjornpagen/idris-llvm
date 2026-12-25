@@ -16,4 +16,3 @@ libc = { version = "=0.2.191", default-features = false }
 
 [profile.release]
 panic = "abort"
-codegen-units = 1

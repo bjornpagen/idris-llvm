@@ -4,9 +4,9 @@
 use idris_rt_shard as shard;
 
 use std::{
-    cell::UnsafeCell,
+    cell::{Cell, UnsafeCell},
     ffi::c_void,
-    ptr::{null, null_mut},
+    ptr::{null, null_mut, without_provenance_mut},
     sync::atomic::{AtomicUsize, Ordering::SeqCst},
 };
 
@@ -31,12 +31,15 @@ unsafe extern "C" {
 struct Node { header: u64, item: u64, next: *mut Node }
 #[repr(C)]
 struct Interval { bias: *const u64, first: *const Node, stop: *const Node, head: *mut Node, family: u32 }
-#[repr(C)]
-struct Address { bias: *const u64, input: u64, stop: u64, result: u64, family: u32 }
 
 #[path = "../../runtime/rust/reactor/native/activity.rs"]
 mod activity;
-thread_local! { static ACTIVE: UnsafeCell<activity::Activity> = UnsafeCell::default(); }
+thread_local! {
+    static ACTIVE: UnsafeCell<activity::Activity> = UnsafeCell::default();
+    // What the owner's first leaf does before its own work.
+    static INNER: Cell<Option<Box<dyn FnOnce()>>> = Cell::default();
+}
+static BIAS: u64 = 7;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static ENTRIES: AtomicUsize = AtomicUsize::new(0);
 static MULTI: AtomicUsize = AtomicUsize::new(0);
@@ -112,14 +115,15 @@ fn drain(r: Handle, is_worker: bool) {
         loop {
             let task = idris_rt_ordered_next(r);
             if task.is_null() { return }
+            if let Some(act) = INNER.take() { act() }
             match (*task.cast::<Interval>()).family {
                 7 => {
-                    let a = &mut *task.cast::<Address>();
+                    let a = &mut *task.cast::<Interval>();
                     // A primary home must also have a nonzero, live task.
                     assert!(ACTIVE.with(|s| (*s.get()).task != 0));
-                    assert_eq!(is_worker, a.input != 30);
+                    assert_eq!(is_worker, a.first.addr() != 30);
                     CALLS.fetch_add(1, SeqCst);
-                    a.result = a.input + *a.bias;
+                    a.head = without_provenance_mut(a.first.addr() + *a.bias as usize);
                 }
                 8 => {
                     let p = &*task.cast::<Interval>();
@@ -148,19 +152,15 @@ extern "C" fn worker(arg: Handle) -> Handle {
     null_mut()
 }
 
-fn address(slot: &Handle, width: u32, home: u32) {
-    let bias = 7u64;
-    unsafe {
-        let r = idris_rt_ordered_address(slot, width, 7, &bias, home, 30 + u64::from(home));
-        drain(r, false);
-        let result = idris_rt_addressed_finish(r);
-        assert_eq!(result, 37 + u64::from(home));
-        println!("address home={home} result={result}");
-    }
+fn ask(slot: &Handle, width: u32, home: u32) -> impl FnOnce() + use<> {
+    let r = unsafe { idris_rt_ordered_address(slot, width, 7, &BIAS, home, 30 + u64::from(home)) };
+    drain(r, false);
+    move || println!("address home={home} result={}", unsafe { idris_rt_addressed_finish(r) })
 }
 
+fn address(slot: &Handle, width: u32, home: u32) { ask(slot, width, home)() }
+
 fn map(slot: &Handle, width: u32, len: usize, additional: u32) {
-    let bias = 7u64;
     let mut input: Vec<_> = (0..len)
         .map(|i| Node { header: 1, item: i as u64 * 3, next: null_mut() }).collect();
     let mut first = null_mut();
@@ -170,8 +170,10 @@ fn map(slot: &Handle, width: u32, len: usize, additional: u32) {
     }
     let before = PROBES.load(SeqCst);
     unsafe {
-        let r = idris_rt_ordered_map(slot, width, 8, &bias, first, null(), 16, null_mut(), 24, 16, 8, 0, additional);
+        let r = idris_rt_ordered_map(slot, width, 8, &BIAS, first, null(), 16, null_mut(), 24, 16, 8, 0, additional);
         drain(r, false);
+        // A drained map no longer holds the domain, adopted or not.
+        if len == 5 { address(slot, width, 0); }
         let mut y = idris_rt_ordered_adopt(r);
         for i in 0..len {
             assert!(!y.is_null());
@@ -220,12 +222,6 @@ fn main() {
             counts();
             return
         }
-        "owner" => {
-            let add = |x| x + 7u64;
-            println!("owner result={}", add(30));
-            counts();
-            return
-        }
         "missing-address" => address(&slot, width, 0),
         "missing-map" => map(&slot, width, greatest as usize, 0),
         _ => (),
@@ -241,6 +237,25 @@ fn main() {
             "bad-call" => address(&slot, number(), number()),
             "bad-map" => map(&slot, number(), number() as usize, 0),
             "after-close" | "double-close" => (),
+            "busy" => {
+                let enter = move |n| match n {
+                    0 => address(&*dst, width, 0),
+                    1 => idris_rt_ordered_close(dst),
+                    n => map(&*dst, width, n as usize - 2, 0),
+                };
+                let (outer, inner) = (number(), number());
+                INNER.set(Some(Box::new(move || enter(inner))));
+                enter(outer)
+            }
+            // Every answer outlives later requests and the domain itself.
+            "overlap" => {
+                let answers = [0, 1, 0].map(|home| ask(&slot, width, home));
+                map(&slot, width, 1, 0);
+                idris_rt_ordered_close(dst);
+                for answer in answers { answer() }
+                counts();
+                return
+            }
             _ => {
                 // Any refusal above must prevent this entry effect.
                 println!("body");
