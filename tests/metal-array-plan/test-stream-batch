@@ -23,7 +23,7 @@ fi
   -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE -UNDEBUG -Wall -Wextra -Werror \
   -I"$root/packages/device-hosts" "$PYTHONPATH/decode.cc" "$runtime/libidris_ml_metal.a" \
   "$archive" "$sysroot/usr/lib/libgmp.a" "$llvm_prefix/lib/libc++.a" "$llvm_prefix/lib/libc++abi.a" \
-  -nostdlib++ -o "$work/decode"
+  -framework Foundation -framework Metal -lobjc -nostdlib++ -o "$work/decode"
 "$timeout_cmd" 180 python3 -B - "$work" "$runtime/idris-ml-run" <<'PY'
 from pathlib import Path
 from copy import deepcopy
@@ -38,6 +38,9 @@ requests = gpup.hash(b'GPUP host test-only request')
 build = gpup.hash(b'GPUP host test-only producer')
 
 def storage(name,role,size=16,back=1,**other):
+    if back==6:
+        data=Path(other['file']).read_bytes()
+        other.update(file_bytes=len(data),file_key=gpup.hash(data))
     return dict(id=name,role=role,size=size,align=16,back=back,**other)
 
 def view(n,access,columns=4,offset=0):
@@ -145,7 +148,7 @@ ks = [kernel('stage1',code,[1,1,1,2],16),kernel('stage2',code,[1,1,2,2])]
 for k in ks: k['params'].append(dict(kind=3,dtype=8,access=0,align=4))
 ks[1]['params'].append(dict(kind=2,dtype=1,access=0,align=4))
 p = plan([storage('x',3,back=2),storage('b_static',3,back=2),
-          storage('w_st',1,back=3,file='weights.st',tensor='w_st'),
+          storage('w_st',1,back=6,file='weights.st',tensor='w_st'),
           storage('w_cli',1,back=2),storage('tmp',5),storage('y',4),storage('y2',4)],
          [view(i,a) for i,a in enumerate([1,1,1,1,3,2,2])],ks,
          [dispatch(0,0,[0,2,1,4,0],True),dispatch(1,1,[4,3,5,6,0,0x3f400000],True)],[5,6])
@@ -172,6 +175,27 @@ warm(run(p1+common+['--batch-manifest','batch']),4,7,2,32,2)
 for i in range(4):
     assert tuple(Path(f+str(i)).read_bytes() for f in ('u','v'))==oracle(i,alt if i==2 else sta)
 
+# Two valid shards have equal names, lengths and mtimes. No such observation
+# identifies the bytes accepted by the trusted producer.
+tensor_file('other.st',w_st=wc)
+pair=deepcopy(p)
+pair['allocs'][3]=storage('w_cli',1,back=6,file='other.st',tensor='w_st')
+control=seal('weights.gpup',pair)+['--prepare','--extent','N=4','--input','b_static=bias',
+                                  '--input','x=in0','--calls','2']
+a,b=map(Path,['weights.st','other.st'])
+original,other=a.read_bytes(),b.read_bytes()
+assert len(original)==len(other)
+for first,second in [(original,other),(original[:-1]+bytes([original[-1]^1]),other),
+                     (other,original),(original,other)]:
+    for file,body in [(a,first),(b,second)]:
+        file.write_bytes(body)
+        os.utime(file,(1700000000,1700000000))
+    if first==original:
+        run(control+['--output','y=exact'])
+        assert Path('exact').read_bytes()==oracle(0)[0]
+    else:
+        assert '[prepare]' not in run(control+['--output','y=keep'],1,'safetensors digest mismatch')
+
 # Offsets in two tensors vary each dispatch. One compiled pipeline must suffice.
 step=b'''#include <metal_stdlib>
 using namespace metal;
@@ -189,7 +213,7 @@ kernel void affine_step(
 n=90
 tensor_file('dag.st',scales=[1.0]*n,adds=[0.25]*n)
 roots=[storage('x',3,back=2),storage('y',4)]+[
-    storage(key,1,4*n,3,file='dag.st',tensor=key) for key in ('scales','adds')]
+    storage(key,1,4*n,6,file='dag.st',tensor=key) for key in ('scales','adds')]
 roots+=[storage('s%d'%i,5) for i in range(n-1)]
 vs=[view(0,1),view(1,2)]+[view(i+4,3) for i in range(n-1)]
 calls=[]
@@ -199,6 +223,9 @@ for i in range(n):
     calls.append(dispatch(i,0,[0 if not i else i+1,off,off+1,1 if i==n-1 else i+2]))
 dag=plan(roots,vs,[kernel('affine_step',step,[1,1,1,2])],calls,[1])
 p3=seal('dag.gpup',dag)
+bad=deepcopy(dag)
+bad['allocs'][3]['file_key']=gpup.hash(b'conflict')
+run(seal('clash.gpup',bad),1,'conflicting safetensors identity')
 empty=plan([storage('out',4,size=0)],[dict(view(0,2),rows=0)],[],[],[0])
 empty_cmd=seal('empty.gpup',empty)
 empty_log=run(empty_cmd+['--prepare','--output','out=empty.bin'])
@@ -220,8 +247,13 @@ for u,v in [('stem','Stem'),('caf\u00e9','cafe\u0301'),('R\u00c9SUM\u00c9','re\u
         run(two_args+out)
         assert Path(u).is_file() and Path(v).is_file() and not Path(u).samefile(v)
 assert not list(Path('.').glob('.idris-ml.*'))
+os.link('keep','same-identity')
+run(two_args+['--output','a=keep','--output','b=same-identity'],1,'duplicate --output')
+os.link('no-dispatch.gpup','same-plan')
+run(two_args+['--output','a=same-plan'],1,'duplicate --output')
 run(seal('exports.gpup',plan([],[],[],[],[])),1,'missing output export')
-subprocess.run(['./decode'],check=True,timeout=20)
+subprocess.run(['./decode',gpup.hash(b'#pragma clang fp contract(off)\n'+code).hex()],
+               check=True,timeout=20)
 data=[i*2.0+j*0.5-3 for i in range(4) for j in range(4)]
 Path('dagin').write_bytes(floats(data))
 args3=['--stream-in','x=dagin','--stream-out','y=dagout','--count','4']
@@ -339,6 +371,8 @@ for table,index,change,reason in [
     ('allocs',0,dict(align=3),'alignment'),
     ('allocs',2,dict(tensor='not_a_weight'),'missing tensor'),
     ('allocs',2,dict(size=12),'safetensors size'),
+    ('allocs',2,dict(file_bytes=12),'safetensors file size'),
+    ('allocs',2,dict(file_key=bytes(32)),'invalid safetensors binding'),
     ('allocs',1,dict(id='x'),'duplicate name'),
     ('dispatches',1,dict(deps=[]),'unordered overlapping'),
     ('dispatches',1,dict(deps=[0,0]),'sorted earlier'),
@@ -399,6 +433,12 @@ def malformed(test,key,reason):
 for end in [0,1,7,8,15,55,79,143,175,176,len(raw)-1]:
     malformed(raw[:end],p1[-1],'GPUP')
 malformed(raw+b'x',p1[-1],'GPUP')
+# Replace the sealed storage with the exact retired path + tensor encoding.
+pos=raw.index(b'\x06\x0a\0\0\0weights.st')
+old=bytearray(raw[:pos]+b'\x03'+raw[pos+1:pos+15]+raw[pos+55:])
+for i in (8,16):
+    struct.pack_into('<Q',old,i,struct.unpack_from('<Q',old,i)[0]-40)
+malformed(*rehash(bytes(old)),'unknown backing')
 changed=raw.replace(b'gid < n',b'gid > n',1)
 malformed(changed,p1[-1],'untrusted')
 malformed(*rehash(changed),'code digest mismatch')

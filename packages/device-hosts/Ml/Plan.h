@@ -166,14 +166,12 @@ std::string formatError(const PlanError& err);
 // two logical views map to one physical Metal buffer with zero copy.
 struct ZeroInit {};
 struct CallerSupplied { bool typed_file; };
-struct PinnedShard;
 struct SafetensorsSlice {
   std::string file;
   uint64_t offset = 0;
   uint64_t bytes = 0;
   DType dtype;
-  std::shared_ptr<const PinnedShard> shard;
-  bool read(void* dst) const;
+  size_t image;
 };
 struct AliasOf {
   AllocIdx parent_alloc_idx = 0;
@@ -278,8 +276,6 @@ struct PhysicalBufferSpec {
   BufferRole role = BufferRole::ScratchWorkspace;
   uint64_t byte_size = 0;
   uint64_t alignment = 16;
-  // Backing source of the owning allocation (ZeroInit for pooled scratch).
-  BackingSource backing = ZeroInit{};
   std::vector<AllocIdx> member_allocs;
 };
 
@@ -294,6 +290,7 @@ struct ResolvedAlloc {
 // Only a checked, externally bound artifact can create an execution plan.
 class ValidatedPlan {
  public:
+  ValidatedPlan(ValidatedPlan&&) = default;
   static std::expected<ValidatedPlan, PlanError> decode(
       std::string_view bytes, std::string_view expected, const std::filesystem::path& dir);
   bool validPayload(AllocIdx idx, std::span<const uint8_t> bytes) const;
@@ -326,8 +323,10 @@ class ValidatedPlan {
   std::optional<ExtentIdx> findExtent(std::string_view name) const;
 
  private:
+  friend class MetalSession;
   ValidatedPlan() = default;
-
+  // Immutable at admission and consumed exactly once by a prepared session.
+  std::vector<std::unique_ptr<const char[]>> weights_;
   ExecutionPlan plan_;
   std::vector<ResolvedAlloc> resolved_allocs_;
   std::vector<PhysicalBufferSpec> physical_buffers_;

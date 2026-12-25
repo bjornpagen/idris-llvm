@@ -12,10 +12,8 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cerrno>
 #include <chrono>
 #include <cstring>
-#include <limits>
 #include <sstream>
 #include <unordered_map>
 
@@ -86,8 +84,8 @@ DeviceInfo queryDeviceInfo(id<MTLDevice> dev) {
   return info;
 }
 
-// Safe math still permits contraction within one expression. Compile every
-// source under the same no-contract preamble. Only explicit operations fuse.
+// Safe math still permits contraction within one expression. No later
+// directive may override the plan's no-contract preamble.
 bool fixedMath(std::string_view src) {
   if (src.contains("_Pragma") || src.contains("__pragma") || src.contains('\\') ||
       src.contains("##") || src.contains('\0')) return false;
@@ -184,7 +182,8 @@ struct MetalSession::Impl {
 
     for (size_t i = 0; i < n_phys; ++i) {
       const PhysicalBufferSpec& pb = phys_specs[i];
-      assert(!std::holds_alternative<AliasOf>(pb.backing));
+      const auto& backing = plan.allocations()[pb.member_allocs.front()].backing;
+      assert(!std::holds_alternative<AliasOf>(backing));
       const uint64_t alloc_len = std::max<uint64_t>(pb.byte_size, 16u);
       const std::string where =
           "phys_buf[" + std::to_string(i) + "](" +
@@ -227,29 +226,20 @@ struct MetalSession::Impl {
       void* ptr = [buf contents];
       assert(ptr != nullptr);
 
-      if (std::holds_alternative<ZeroInit>(pb.backing) ||
-          std::holds_alternative<CallerSupplied>(pb.backing)) {
-        std::memset(ptr, 0, static_cast<size_t>(alloc_len));
-      } else if (const auto* st = std::get_if<SafetensorsSlice>(&pb.backing)) {
-        if (st->bytes < alloc_len) {
-          std::memset(static_cast<uint8_t*>(ptr) + st->bytes, 0,
-                      static_cast<size_t>(alloc_len - st->bytes));
-        }
-        if (!st->read(ptr)) return std::unexpected(PlanError{
-            "changed or unreadable safetensors payload",where,
-            ErrorRule::SafetensorsIo,"pin immutable weights through preparation"});
+      if (const auto* st = std::get_if<SafetensorsSlice>(&backing)) {
+        // The immutable image is exactly what passed the plan seal and
+        // directory check. Binding never resolves a filename a second time.
+        std::memcpy(ptr,plan.weights_[st->image].get()+st->offset,st->bytes);
+        std::memset(static_cast<uint8_t*>(ptr)+st->bytes,0,alloc_len-st->bytes);
         h2d += st->bytes;
-        if (pb.role == BufferRole::ReadOnlyWeight) {
-          weight_xfer += st->bytes;
-          for (AllocIdx aidx : pb.member_allocs) {
-            new_weight_init[aidx] = true;
-          }
-        }
-      }
+        weight_xfer += st->bytes;
+        new_weight_init[pb.member_allocs.front()] = true;
+      } else std::memset(ptr,0,alloc_len);
 
       new_bufs.push_back(buf);
     }
 
+    plan.weights_.clear();
     phys_buffers = std::move(new_bufs);
     bytes_by_role = role_bytes;
     total_allocated_bytes = total_bytes;
@@ -291,11 +281,9 @@ struct MetalSession::Impl {
         MTLCompileOptions* opts = makeCompileOptions();
         if (!opts) return std::unexpected(PlanError{"Metal 4 unavailable", k.id,
             ErrorRule::DeviceUnsupported, "use a Metal 4 device and compiler"});
-        NSString* ns_src =
-            [[NSString alloc] initWithBytes:src.data()
-                                     length:src.size()
-                                   encoding:NSUTF8StringEncoding];
-        if (!ns_src) {
+        NSString* unit = [NSString stringWithUTF8String:src.c_str()];
+        const char* utf8 = unit.UTF8String;
+        if (!utf8 || src != utf8) {
           return std::unexpected(PlanError{
               "Metal source is not valid UTF-8",
               "kernel." + k.id,
@@ -305,7 +293,6 @@ struct MetalSession::Impl {
         }
 
         NSError* comp_err = nil;
-        NSString* unit = [@"#pragma clang fp contract(off)\n" stringByAppendingString:ns_src];
         lib = [device newLibraryWithSource:unit options:opts error:&comp_err];
         if (!lib) {
           const double ms =
@@ -571,8 +558,7 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
                        ErrorRule::UnknownReference, "use a ValidatedPlan AllocIdx"};
     }
     const AllocSpec& a = allocs[idx];
-    const bool weight = impl_->plan.allocations()[impl_->plan.resolvedAllocs()[idx].root_alloc_idx].role ==
-                        BufferRole::ReadOnlyWeight;
+    const bool weight = allocs[impl_->plan.resolvedAllocs()[idx].root_alloc_idx].role==BufferRole::ReadOnlyWeight;
     const bool supplied = std::holds_alternative<CallerSupplied>(a.backing);
     const struct { bool bad; const char* what; ErrorRule why; } rules[] = {
         {(seen[idx] & kind) != 0u, "duplicate transfer for one allocation", ErrorRule::CallerBufferMismatch},
@@ -603,7 +589,18 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
   };
   for (const auto& w : inputs.initial_weights) validate(w,Weight);
   for (const auto& in : inputs.caller_inputs) validate(in,Input);
-  for (const auto& o : inputs.caller_outputs) refused = refused ? refused : check(o.alloc_idx, o.dst.size(), Output);
+  for (const auto& o : inputs.caller_outputs) {
+    if (refused || (refused = check(o.alloc_idx,o.dst.size(),Output))) break;
+    const auto overlaps = [&](std::span<const uint8_t> bytes) {
+      const auto a = reinterpret_cast<uintptr_t>(o.dst.data()), b = reinterpret_cast<uintptr_t>(bytes.data());
+      return !bytes.empty() && !o.dst.empty() && (a<b ? b-a<o.dst.size() : a-b<bytes.size());
+    };
+    const auto reads = [&](const BufferUpload& in) { return overlaps(in.data); };
+    if (std::ranges::any_of(inputs.initial_weights,reads) || std::ranges::any_of(inputs.caller_inputs,reads) ||
+        std::ranges::any_of(inputs.caller_outputs,[&](const auto& prev) { return &prev < &o && overlaps(prev.dst); }))
+      refused = PlanError{"overlapping host transfer",allocs[o.alloc_idx].id,
+                          ErrorRule::BindingConflict,"supply disjoint writable destinations"};
+  }
   for (AllocIdx i = 0; !refused && i < allocs.size(); ++i) {
     const AllocSpec& a = allocs[i];
     const bool owed = std::holds_alternative<CallerSupplied>(a.backing) && a.byte_size > 0u &&

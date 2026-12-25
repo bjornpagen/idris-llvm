@@ -66,6 +66,20 @@ label s =
 digest : Digest -> Block
 digest d = Put 32 (\b,i => writeDigest b i d)
 
+-- A model is a single immutable image shared by all its tensor bindings.
+-- Resolve relative names from the plan directory, exactly as at admission.
+export
+weightsFile : String -> String -> IO Block
+weightsFile dir path = do
+  let file = case unpack path of
+        '/' :: _ => path
+        _ => dir ++ "/" ++ path
+  Right buf <- createBufferFromFile file | Left _ => pure (Invalid ("cannot read weights " ++ file))
+  n <- rawSize buf
+  True <- pure (n >= 8) | False => pure (Invalid "truncated weights file")
+  key <- hashRawSlices [!(wholeBuffer buf)]
+  pure (byte 6 <+> label path <+> extent (cast n) <+> digest key)
+
 export
 codeBytes : String -> Block
 codeBytes src =

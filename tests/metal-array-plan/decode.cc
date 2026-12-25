@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Bjorn Pagen
 // Exhaust framing and profile keys against the actual production decoder.
 // The test deliberately vouches for semantic mutations after re-hashing them.
-#include "Ml/Plan.h"
+#include "Ml/MetalSession.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -35,8 +35,9 @@ static std::string fixture(const char* file) {
   return {std::istreambuf_iterator<char>(s),{}};
 }
 
-int main() {
-  using idris::ml::ValidatedPlan;
+int main(int argc,char** argv) {
+  using namespace idris::ml;
+  assert(argc==2);
   size_t prefixes = 0, sections = 0;
   for (auto name : {"two.gpup","dag.gpup","empty.gpup"}) {
     auto bytes = fixture(name);
@@ -79,11 +80,15 @@ int main() {
     assert(!ValidatedPlan::decode(bomb,authorize(bomb),"."));
     if (plan->kernels().empty()) continue;
     const auto& program = plan->program(plan->kernels().front());
-    const auto at = bytes.find(program.source);
+    constexpr std::string_view prefix = "#pragma clang fp contract(off)\n";
+    assert(program.source.starts_with(prefix));
+    if (std::string_view(name)=="two.gpup") assert(program.digest==argv[1]);
+    const auto emitted = std::string_view(program.source).substr(prefix.size());
+    const auto at = bytes.find(emitted);
     assert(at != std::string::npos);
     bytes[at] ^= 1;
     assert(!ValidatedPlan::decode(bytes,authorize(bytes),"."));
-    assert(bytes[at] != program.source.front());
+    assert(bytes[at] != emitted.front());
   }
 
   constexpr int family[] = {16,19,21,22,23};
@@ -97,5 +102,33 @@ int main() {
       assert(ValidatedPlan::decode(empty,authorize(empty),".").has_value() == (key==family[p]));
     }
   }
-  std::printf("GPUP decoder: %zu truncations, %zu resealed section cuts, 1280 family/profile pairs, framing and code controls passed\n",prefixes,sections);
+  auto image = fixture("weights.gpup"), key = authorize(image), saved = fixture("weights.st");
+  auto plan = ValidatedPlan::decode(image,key,".");
+  assert(plan);
+  std::ofstream("weights.st",std::ios::binary) << fixture("other.st");
+  assert(!ValidatedPlan::decode(image,key,"."));
+  auto session = MetalSession::create(std::move(*plan));
+  assert(session);
+  auto x = fixture("in0"), bias = fixture("bias"), exact = fixture("exact");
+  std::array<uint8_t,32> output{};
+  auto span = [](auto& s){ return std::span(reinterpret_cast<uint8_t*>(s.data()),s.size()); };
+  CallInputs call;
+  call.extents.values = {4};
+  call.caller_inputs = {{0,span(x)},{1,span(bias)}};
+  for (auto other : {span(x),span(output).subspan(1,16)}) {
+    call.caller_outputs = {{5,span(output).first(16)},{6,other}};
+    auto conflict = session->execute(call);
+    assert(!conflict && conflict.error().why==ErrorRule::BindingConflict && !session->cachedPipelineCount());
+  }
+  call.caller_outputs.back().dst = span(output).last(16);
+  for (auto warm : {false,true}) {
+    output.fill(0);
+    auto result = session->execute(call);
+    assert(result && exact.size()==16 && !std::memcmp(output.data(),exact.data(),16));
+    assert(session->pipelineInfo(0)->cache_key.code_digest==argv[1]);
+    if (warm) assert(!result->weight_bytes_transferred && !result->compilations_made && !result->allocations_made);
+  }
+  std::ofstream("weights.st",std::ios::binary) << saved;
+  assert(ValidatedPlan::decode(image,key,"."));
+  std::printf("GPUP decoder: %zu truncations, %zu resealed section cuts, 1280 family/profile pairs, binding, snapshot and code controls passed\n",prefixes,sections);
 }

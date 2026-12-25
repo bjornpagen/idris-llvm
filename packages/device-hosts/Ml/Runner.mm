@@ -3,6 +3,7 @@
 #include "MetalSession.h"
 #include "Plan.h"
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
@@ -113,41 +114,29 @@ std::optional<std::pair<std::string_view, std::string_view>> splitEq(
   return std::make_pair(sv.substr(0, eq), sv.substr(eq + 1u));
 }
 
-bool parseI64Strict(std::string_view sv, int64_t& out) {
+template<class Int> bool integer(std::string_view sv, Int& out) {
   if (sv.empty()) return false;
-  int64_t v = 0;
-  const auto [end, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
-  if (ec != std::errc{} || end != sv.data() + sv.size()) return false;
-  out = v;
-  return true;
+  const auto [end, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), out);
+  return ec == std::errc{} && end == sv.data() + sv.size();
 }
 
-bool parseU64Positive(std::string_view sv, uint64_t& out) {
-  if (sv.empty()) return false;
-  uint64_t v = 0;
-  const auto [end, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
-  if (ec != std::errc{} || end != sv.data() + sv.size() || v < 1u) {
-    return false;
-  }
-  out = v;
-  return true;
+std::expected<std::ifstream,std::string> openPayload(
+    const std::filesystem::path& path, uint64_t expected, const char* kind) {
+  std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+  if (!ifs) return std::unexpected("cannot open file: " + path.string());
+  const std::streamoff sz = ifs.tellg();
+  if (sz < 0 || static_cast<uint64_t>(sz) != expected)
+    return std::unexpected("expected a " + std::to_string(expected) + "-byte " + kind + " at " + path.string());
+  if (!ifs.seekg(0)) return std::unexpected("cannot seek: " + path.string());
+  return ifs;
 }
 
 bool readFileBytes(const std::filesystem::path& path, uint64_t expected,
                    std::vector<uint8_t>& out, std::string& err) {
-  std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-  if (!ifs) {
-    err = "cannot open file: " + path.string();
-    return false;
-  }
-  const std::streamoff sz = ifs.tellg();
-  if (sz < 0 || static_cast<uint64_t>(sz) != expected) {
-    err = "expected a " + std::to_string(expected) + "-byte payload at " + path.string();
-    return false;
-  }
-  ifs.seekg(0, std::ios::beg);
-  out.resize(static_cast<size_t>(sz));
-  if (sz > 0 && !ifs.read(reinterpret_cast<char*>(out.data()), sz)) {
+  auto file = openPayload(path,expected,"payload");
+  if (!file) { err = file.error(); return false; }
+  out.resize(expected);
+  if (expected && !file->read(reinterpret_cast<char*>(out.data()),static_cast<std::streamsize>(expected))) {
     err = "failed reading bytes from: " + path.string();
     return false;
   }
@@ -192,16 +181,21 @@ class Results {
     ~Slot() { finish(); if (!tmp.empty()) unlink(tmp.c_str()); }
   };
   std::map<fs::path, Slot> slots;
-  std::map<fs::path, bool> used;
-  std::map<std::pair<dev_t,ino_t>, Namespace> missing;
+  using Identity = std::pair<dev_t,ino_t>;
+  std::map<Identity,bool> used;
+  std::map<Identity,Namespace> missing;
  public:
   bool bind(const fs::path& p, bool out = false) {
     std::error_code ec;
     if (p.empty() || p.string().find('\0') != std::string::npos) return false;
     const auto key = fs::weakly_canonical(fs::absolute(p), ec);
     if (ec) return false;
-    auto [it, fresh] = used.emplace(key, out);
-    if (!fresh) return !out && !it->second;
+    // Existing paths can be hard links. Only read/read identity is shareable.
+    struct stat file{};
+    if (!stat(key.c_str(), &file)) {
+      const auto [it,fresh] = used.emplace(Identity{file.st_dev,file.st_ino},out);
+      if (!fresh) return !out && !it->second;
+    } else if (!out || errno != ENOENT) return false;
     if (!out) return true;
     const auto type = fs::symlink_status(p, ec).type();
     if ((type != fs::file_type::not_found && type != fs::file_type::regular) ||
@@ -265,11 +259,11 @@ int run(int argc, char** argv) {
   std::optional<std::string_view> expected;
   std::optional<std::filesystem::path> batch_manifest_path;
   std::vector<std::pair<std::string, int64_t>> cli_extents;
-  std::vector<std::pair<std::string, std::filesystem::path>> cli_inputs;
-  std::vector<std::pair<std::string, std::filesystem::path>> cli_weights;
-  std::vector<std::pair<std::string, std::filesystem::path>> cli_outputs;
-  std::vector<std::pair<std::string, std::filesystem::path>> cli_stream_inputs;
-  std::vector<std::pair<std::string, std::filesystem::path>> cli_stream_outputs;
+  using Files = std::vector<std::pair<std::string, fs::path>>;
+  Files cli_inputs, cli_weights, cli_outputs, cli_stream_inputs, cli_stream_outputs;
+  const std::map<std::string_view,Files*> bindings{
+      {"--input",&cli_inputs}, {"--weight",&cli_weights}, {"--output",&cli_outputs},
+      {"--stream-in",&cli_stream_inputs}, {"--stream-out",&cli_stream_outputs}};
   std::optional<uint64_t> stream_count;
   int calls = 1;
   bool has_calls = false;
@@ -293,62 +287,27 @@ int run(int argc, char** argv) {
         return 2;
       }
       int64_t v = 0;
-      if (!parseI64Strict(kv->second, v)) {
+      if (!integer(kv->second, v)) {
         std::cerr << "idris-ml-run: invalid integer in --extent\n";
         return 2;
       }
       cli_extents.emplace_back(std::string(kv->first), v);
-    } else if (arg == "--input" && i + 1 < argc) {
+    } else if (auto it = bindings.find(arg); it != bindings.end() && i + 1 < argc) {
       const auto kv = splitEq(argv[++i]);
       if (!kv) {
-        std::cerr << "idris-ml-run: invalid --input, expected ID=FILE\n";
+        std::cerr << "idris-ml-run: invalid " << arg << ", expected ID=FILE\n";
         return 2;
       }
-      cli_inputs.emplace_back(std::string(kv->first),
-                              std::filesystem::path(kv->second));
-    } else if (arg == "--stream-in" && i + 1 < argc) {
-      const auto kv = splitEq(argv[++i]);
-      if (!kv) {
-        std::cerr << "idris-ml-run: invalid --stream-in, expected ID=FILE\n";
-        return 2;
-      }
-      cli_stream_inputs.emplace_back(std::string(kv->first),
-                                     std::filesystem::path(kv->second));
-    } else if (arg == "--weight" && i + 1 < argc) {
-      const auto kv = splitEq(argv[++i]);
-      if (!kv) {
-        std::cerr << "idris-ml-run: invalid --weight, expected ID=FILE\n";
-        return 2;
-      }
-      cli_weights.emplace_back(std::string(kv->first),
-                               std::filesystem::path(kv->second));
-    } else if (arg == "--output" && i + 1 < argc) {
-      const auto kv = splitEq(argv[++i]);
-      if (!kv) {
-        std::cerr << "idris-ml-run: invalid --output, expected ID=FILE\n";
-        return 2;
-      }
-      cli_outputs.emplace_back(std::string(kv->first),
-                               std::filesystem::path(kv->second));
-    } else if (arg == "--stream-out" && i + 1 < argc) {
-      const auto kv = splitEq(argv[++i]);
-      if (!kv) {
-        std::cerr << "idris-ml-run: invalid --stream-out, expected ID=FILE\n";
-        return 2;
-      }
-      cli_stream_outputs.emplace_back(std::string(kv->first),
-                                      std::filesystem::path(kv->second));
+      it->second->emplace_back(kv->first,kv->second);
     } else if (arg == "--count" && !stream_count && i + 1 < argc) {
       uint64_t n = 0;
-      if (!parseU64Positive(argv[++i], n)) {
+      if (!integer(argv[++i], n) || !n) {
         std::cerr << "idris-ml-run: --count must be >= 1\n";
         return 2;
       }
       stream_count = n;
     } else if (arg == "--calls" && !has_calls && i + 1 < argc) {
-      const std::string_view count(argv[++i]);
-      const auto [end, ec] = std::from_chars(count.data(), count.data() + count.size(), calls);
-      if (ec != std::errc{} || end != count.data() + count.size() || calls < 1) {
+      if (!integer(argv[++i],calls) || calls < 1) {
         std::cerr << "idris-ml-run: --calls must be >= 1\n";
         return 2;
       }
@@ -514,7 +473,7 @@ int run(int argc, char** argv) {
         return false;
       }
       auto& bytes = uploads[*idx].emplace();
-      std::string error;
+      std::string error = "missing payload or input aliases an output";
       if (!results.bind(path) || !readFileBytes(path, slots[*idx].byte_size, bytes, error)) {
         std::cerr << "idris-ml-run: " << error << "\n";
         return false;
@@ -528,12 +487,20 @@ int run(int argc, char** argv) {
   };
   if (!load(cli_weights, BufferRole::ReadOnlyWeight) ||
       !load(cli_inputs, BufferRole::CallerInput)) return 1;
+  const auto prepare = [&] {
+    if (!do_prepare) return true;
+    auto m = sess.prepare();
+    if (!m) std::cerr << "idris-ml-run: fatal: " << formatError(m.error()) << "\n";
+    else printCallMetrics("prepare", *m);
+    return m.has_value();
+  };
 
-  if (stream_mode) {
-    const uint64_t count = *stream_count;
+  // A fixed request is a stream whose input and output slots never rebind.
+  if (!manifest_mode) {
+    const auto count = stream_count.value_or(static_cast<uint64_t>(calls));
     struct StreamInSlot {
       AllocIdx alloc_idx = 0;
-      std::filesystem::path path;
+      fs::path path;
       std::ifstream ifs;
       std::vector<uint8_t> buf;
     };
@@ -556,32 +523,10 @@ int run(int argc, char** argv) {
                   << id << "'\n";
         return 1;
       }
-      const uint64_t expected_total = count * item_bytes;
-      std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-      if (!ifs) {
-        std::cerr << "idris-ml-run: cannot open stream input file: "
-                  << path.string() << "\n";
-        return 1;
-      }
-      const std::streamoff sz = ifs.tellg();
-      if (sz < 0 || static_cast<uint64_t>(sz) != expected_total) {
-        std::cerr << "idris-ml-run: expected a " << expected_total
-                  << "-byte stream (" << count << " x " << item_bytes
-                  << "B) at " << path.string() << "\n";
-        return 1;
-      }
-      ifs.seekg(0, std::ios::beg);
-      if (!ifs) {
-        std::cerr << "idris-ml-run: failed seeking stream input file: "
-                  << path.string() << "\n";
-        return 1;
-      }
+      auto file = openPayload(path,count*item_bytes,"stream");
+      if (!file) { std::cerr << "idris-ml-run: " << file.error() << "\n"; return 1; }
       is_streamed_in[*idx] = true;
-      StreamInSlot slot;
-      slot.alloc_idx = *idx;
-      slot.path = path;
-      slot.ifs = std::move(ifs);
-      slot.buf.resize(static_cast<size_t>(item_bytes));
+      StreamInSlot slot{*idx,path,std::move(*file),std::vector<uint8_t>(item_bytes)};
       // Reject late invalid index payloads before the first submission.
       // execute() validates again on the bytes actually submitted.
       if (sess.plan().hasIndexLaw(*idx)) {
@@ -631,14 +576,11 @@ int run(int argc, char** argv) {
       stream_out_slots.push_back(std::move(slot));
     }
 
-    if (do_prepare) {
-      const auto pm = sess.prepare();
-      if (!pm) {
-        std::cerr << "idris-ml-run: fatal: " << formatError(pm.error()) << "\n";
-        return 1;
-      }
-      printCallMetrics("prepare", *pm);
+    if (auto checked = resolvePlanDispatches(sess.plan(),ext); !checked) {
+      std::cerr << "idris-ml-run: " << formatError(checked.error()) << "\n";
+      return 1;
     }
+    if (!prepare()) return 1;
 
     CallInputs ci;
     ci.extents = std::move(ext);
@@ -693,11 +635,11 @@ int run(int argc, char** argv) {
         std::chrono::duration<double, std::milli>(Clock::now() - batch_t0)
             .count();
     if (publish() != 0) return 1;
-    printBatchSummary(summary);
+    if (stream_mode) printBatchSummary(summary);
     return 0;
   }
 
-  if (manifest_mode) {
+  {
     struct ManifestItem {
       size_t line_no = 0;
       std::vector<std::pair<AllocIdx, std::vector<uint8_t>>> inputs;
@@ -760,14 +702,15 @@ int run(int argc, char** argv) {
                     << ": empty tab-separated column\n";
           return 1;
         }
-        if (tok.starts_with("in:")) {
-          const auto kv = splitEq(tok.substr(3u));
-          if (!kv) {
-            std::cerr << "idris-ml-run: batch manifest line " << line_no
-                      << ": invalid column '" << tok
-                      << "', expected in:<id>=<path>\n";
-            return 1;
-          }
+        const auto colon = tok.find(':');
+        const auto key = tok.substr(0,colon);
+        const auto kv = colon == std::string_view::npos ? std::nullopt : splitEq(tok.substr(colon+1));
+        if (!kv) {
+          std::cerr << "idris-ml-run: batch manifest line " << line_no
+                    << ": invalid column '" << tok << "', expected direction:id=value\n";
+          return 1;
+        }
+        if (key == "in") {
           const auto idx = sess.plan().findAlloc(kv->first);
           if (!idx || slots[*idx].role != BufferRole::CallerInput ||
               !std::holds_alternative<CallerSupplied>(slots[*idx].backing) ||
@@ -789,14 +732,7 @@ int run(int argc, char** argv) {
             std::cerr << "idris-ml-run: invalid indirect indices in batch\n";
             return 1;
           }
-        } else if (tok.starts_with("out:")) {
-          const auto kv = splitEq(tok.substr(4u));
-          if (!kv) {
-            std::cerr << "idris-ml-run: batch manifest line " << line_no
-                      << ": invalid column '" << tok
-                      << "', expected out:<id>=<path>\n";
-            return 1;
-          }
+        } else if (key == "out") {
           const auto idx = sess.plan().findAlloc(kv->first);
           const std::filesystem::path out_path(kv->second);
           if (!idx || slots[*idx].role != BufferRole::CallerOutput ||
@@ -808,17 +744,10 @@ int run(int argc, char** argv) {
           }
           seen_out[*idx] = true;
           item.outputs.emplace_back(*idx, out_path);
-        } else if (tok.starts_with("ext:")) {
-          const auto kv = splitEq(tok.substr(4u));
-          if (!kv) {
-            std::cerr << "idris-ml-run: batch manifest line " << line_no
-                      << ": invalid column '" << tok
-                      << "', expected ext:<name>=<val>\n";
-            return 1;
-          }
+        } else if (key == "ext") {
           const auto eidx = sess.plan().findExtent(kv->first);
           int64_t v = 0;
-          if (!eidx || seen_ext[*eidx] || !parseI64Strict(kv->second, v)) {
+          if (!eidx || seen_ext[*eidx] || !integer(kv->second, v)) {
             std::cerr << "idris-ml-run: batch manifest line " << line_no
                       << ": invalid or duplicate extent '" << kv->first
                       << "'\n";
@@ -863,14 +792,7 @@ int run(int argc, char** argv) {
       return 1;
     }
 
-    if (do_prepare) {
-      const auto pm = sess.prepare();
-      if (!pm) {
-        std::cerr << "idris-ml-run: fatal: " << formatError(pm.error()) << "\n";
-        return 1;
-      }
-      printCallMetrics("prepare", *pm);
-    }
+    if (!prepare()) return 1;
 
     std::vector<std::vector<uint8_t>> item_out_bufs(slots.size());
     for (const ManifestItem& mi : items) {
@@ -949,49 +871,6 @@ int run(int argc, char** argv) {
     return 0;
   }
 
-  CallInputs ci;
-  ci.extents = std::move(ext);
-  for (AllocIdx idx = 0; idx < slots.size(); ++idx) {
-    const AllocSpec& a = slots[idx];
-    if (!std::holds_alternative<CallerSupplied>(a.backing)) continue;
-    if (a.role != BufferRole::CallerInput && a.role != BufferRole::ReadOnlyWeight) continue;
-    if (a.byte_size == 0 && !uploads[idx]) continue;
-    if (!uploads[idx]) {
-      std::cerr << "idris-ml-run: expected one " << a.byte_size
-                << "-byte payload for '" << a.id << "'\n";
-      return 1;
-    }
-    auto& dest = a.role == BufferRole::CallerInput ? ci.caller_inputs : ci.initial_weights;
-    dest.push_back(BufferUpload{idx, *uploads[idx]});
-  }
-
-  if (do_prepare) {
-    const auto pm = sess.prepare();
-    if (!pm) {
-      std::cerr << "idris-ml-run: fatal: " << formatError(pm.error()) << "\n";
-      return 1;
-    }
-    printCallMetrics("prepare", *pm);
-  }
-
-  for (OutputSlot& os : output_slots) {
-    os.buf.resize(slots[os.alloc_idx].byte_size);
-    ci.caller_outputs.push_back(BufferDownload{os.alloc_idx, os.buf});
-  }
-  for (int c = 0; c < calls; ++c) {
-    const auto m = sess.execute(ci);
-    if (!m) {
-      std::cerr << "idris-ml-run: fatal: call " << (c + 1) << ": "
-                << formatError(m.error()) << "\n";
-      return 1;
-    }
-    if (!quiet) {
-      printCallMetrics("call " + std::to_string(c + 1), *m);
-    }
-    ci.initial_weights.clear();
-  }
-
-  return publish();
 }
 
 }  // namespace

@@ -12,6 +12,7 @@
 #include <bit>
 #include <cassert>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 #include <sstream>
 #include <unordered_map>
@@ -35,15 +36,26 @@ std::string formatError(const PlanError& err) {
 }
 
 struct PinnedShard {
+  std::string path;
   int fd;
   struct stat identity{};
-  explicit PinnedShard(const std::string& path) : fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) {
+  explicit PinnedShard(std::string name) : path(std::move(name)),
+      fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)) {
     if (fd >= 0 && ::fstat(fd, &identity) != 0) identity = {};
   }
   ~PinnedShard() { if (fd >= 0) ::close(fd); }
   PinnedShard(const PinnedShard&) = delete;
   PinnedShard& operator=(const PinnedShard&) = delete;
-  bool current(const std::string& path) const {
+  // Do not materialize virtual holes from a claimed dense receipt.
+  bool sparse() const {
+#ifdef SEEK_HOLE
+    auto hole = ::lseek(fd,0,SEEK_HOLE);
+    return hole >= 0 && hole < identity.st_size;
+#else
+    return false;
+#endif
+  }
+  bool current() const {
     struct stat now{};
     if (!S_ISREG(identity.st_mode) || ::lstat(path.c_str(), &now)) return false;
 #ifdef __APPLE__
@@ -53,6 +65,15 @@ struct PinnedShard {
 #endif
     return now.st_dev == identity.st_dev && now.st_ino == identity.st_ino &&
            now.st_size == identity.st_size && a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+  }
+  bool read(char* dst, size_t len, size_t offset = 0) const {
+    for (size_t done = 0; done < len;) {
+      auto got = ::pread(fd,dst+done,len-done,static_cast<off_t>(offset+done));
+      if (got < 0 && errno == EINTR) continue;
+      if (got <= 0) return false;
+      done += static_cast<size_t>(got);
+    }
+    return current();
   }
 };
 
@@ -160,37 +181,8 @@ bool checkedMulU64(uint64_t a, uint64_t b, uint64_t& out) {
 bool isPowerOfTwo(uint64_t v) { return v != 0u && (v & (v - 1u)) == 0u; }
 
 bool parseU64Strict(std::string_view sv, uint64_t& out) {
-  if (sv.empty()) return false;
-  uint64_t v = 0;
-  for (char c : sv) {
-    if (c < '0' || c > '9') return false;
-    const uint64_t d = static_cast<uint64_t>(c - '0');
-    if (v > (std::numeric_limits<uint64_t>::max() - d) / 10u) return false;
-    v = v * 10u + d;
-  }
-  out = v;
-  return true;
-}
-
-bool preadAll(int fd, void* dst, size_t nbytes, uint64_t offset, int& err_out) {
-  auto* out = static_cast<uint8_t*>(dst);
-  size_t done = 0;
-  while (done < nbytes) {
-    const ssize_t got =
-        ::pread(fd, out + done, nbytes - done,
-                static_cast<off_t>(offset + static_cast<uint64_t>(done)));
-    if (got < 0) {
-      if (errno == EINTR) continue;
-      err_out = errno;
-      return false;
-    }
-    if (got == 0) {
-      err_out = EIO;
-      return false;
-    }
-    done += static_cast<size_t>(got);
-  }
-  return true;
+  const auto [p,ec] = std::from_chars(sv.data(),sv.data()+sv.size(),out);
+  return ec == std::errc{} && p == sv.data()+sv.size();
 }
 
 std::optional<DType> parseSafetensorsDType(std::string_view sv) {
@@ -265,22 +257,17 @@ struct JsonCursor {
   }
 };
 
-// Inspect and read through one pinned descriptor. Check the complete metadata
-// object so a duplicate tensor or overlapping slice cannot hide behind a hit.
-std::expected<SafetensorsTensorInfo, PlanError> inspect(
-    const PinnedShard& shard, const std::string& path, Bytes tensor) {
+// Parse one directory per verified shard. A duplicate tensor or overlapping
+// range cannot hide behind a hit, even if a caller wants just one name.
+using Directory = std::unordered_map<std::string,SafetensorsTensorInfo>;
+std::expected<Directory, PlanError> directory(Bytes image, uint64_t len, const std::string& path) {
   const auto corrupt = [&]() { return bad("invalid safetensors header or slice", path, ErrorRule::SafetensorsIo); };
-  if (!shard.current(path) || shard.identity.st_size < 8 || tensor.empty()) return corrupt();
-  const auto len = static_cast<uint64_t>(shard.identity.st_size);
-  char head[8];
-  int err = 0;
-  if (!preadAll(shard.fd, head, sizeof head, 0, err)) return corrupt();
-  const uint64_t n = Cursor{Bytes(head, sizeof head)}.q();
-  if (!n || n > len - 8 || n > 64u * 1024u * 1024u) return corrupt();
-  std::string body(n, '\0');
-  if (!preadAll(shard.fd, body.data(), body.size(), 8, err) || !utf8(body)) return corrupt();
+  Cursor head{image};
+  auto body = head.take(head.size());
+  if (!head.ok || body.empty() || body.size() > 64u * 1024u * 1024u || !utf8(body)) return corrupt();
+  const auto n = body.size();
   JsonCursor cur{body};
-  std::optional<SafetensorsTensorInfo> found;
+  Directory table;
   std::unordered_set<std::string> names;
   std::vector<std::pair<uint64_t,uint64_t>> spans;
   if (!cur.consume('{')) return corrupt();
@@ -328,7 +315,7 @@ std::expected<SafetensorsTensorInfo, PlanError> inspect(
         *end > len-8-n || !checkedMulU64(elements,dtypeInfo(*dtype).elem_bytes,bytes) ||
         bytes != *end - *begin) return corrupt();
     spans.emplace_back(*begin,*end);
-    if (*key == tensor) found = SafetensorsTensorInfo{*key,*dtype,std::move(shape),8+n+*begin,bytes,len};
+    table.emplace(*key,SafetensorsTensorInfo{*key,*dtype,std::move(shape),8+n+*begin,bytes,len});
   } while (cur.consume(','));
   if (!cur.consume('}')) return corrupt();
   cur.skipWs();
@@ -338,9 +325,8 @@ std::expected<SafetensorsTensorInfo, PlanError> inspect(
     if (start != next) return corrupt();
     next = end;
   }
-  if (cur.pos != body.size() || next != len-8-n || !shard.current(path)) return corrupt();
-  if (!found) return bad("missing tensor", path, ErrorRule::UnknownReference);
-  return *found;
+  if (cur.pos != body.size() || next != len-8-n) return corrupt();
+  return table;
 }
 
 struct Param { uint8_t kind, type, access; uint64_t alignment; };
@@ -353,12 +339,19 @@ uint64_t groups(const GridAxisRule& g, uint64_t extent) {
 
 std::expected<SafetensorsTensorInfo, PlanError> inspectSafetensorsTensor(
     const std::filesystem::path& path, std::string_view tensor) {
-  return inspect(PinnedShard(path.string()), path.string(), tensor);
-}
-
-bool SafetensorsSlice::read(void* dst) const {
-  int err = 0;
-  return shard->current(file) && preadAll(shard->fd, dst, bytes, offset, err) && shard->current(file);
+  PinnedShard file(path.string());
+  const auto corrupt = [&] { return bad("invalid safetensors header",path.string(),ErrorRule::SafetensorsIo); };
+  std::string header(8,'\0');
+  if (!file.current() || file.identity.st_size < 8 || !file.read(header.data(),8)) return corrupt();
+  const auto n = Cursor{header}.q(), len = static_cast<uint64_t>(file.identity.st_size);
+  if (n > len - 8 || n > 64u * 1024u * 1024u) return corrupt();
+  header.resize(n+8);
+  if (!file.read(header.data()+8,n,8)) return corrupt();
+  auto table = directory(header,len,path.string());
+  if (!table) return std::unexpected(table.error());
+  auto item = table->find(std::string(tensor));
+  if (item == table->end()) return bad("missing tensor",path.string(),ErrorRule::UnknownReference);
+  return std::move(item->second);
 }
 
 std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
@@ -394,7 +387,8 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
   plan.name = a.text();
   auto& allocs = plan.allocations;
   auto& resolved = vp.resolved_allocs_;
-  std::unordered_map<std::string,std::shared_ptr<const PinnedShard>> shards;
+  struct Shard { uint64_t size; Bytes key; size_t image; Directory table; };
+  std::unordered_map<std::string,Shard> shards;
   std::unordered_set<std::string> seen;
   const auto n_allocs = a.count(23);
   for (AllocIdx i = 0; i < n_allocs; ++i) {
@@ -419,16 +413,36 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
         x.backing = CallerSupplied{backing == 5};
         break;
       }
-      case 3: {
+      case 6: {
         const auto file = (dir / a.text()).string();
+        const auto len = a.size();
+        const auto key = a.take(32);
         const auto tensor = a.text();
-        if (!a.ok || role != 1) return bad("invalid safetensors binding",x.id);
-        auto& shard = shards[file];
-        if (!shard) shard = std::make_shared<PinnedShard>(file);
-        auto info = inspect(*shard,file,tensor);
-        if (!info) return std::unexpected(info.error());
-        if (info->byte_length != x.byte_size) return bad("safetensors size mismatch",x.id);
-        x.backing = SafetensorsSlice{file,info->file_offset,x.byte_size,info->dtype,shard};
+        if (!a.ok || role != 1 || len < 8 || key.find_first_not_of('\0') == Bytes::npos)
+          return bad("invalid safetensors binding",x.id);
+        auto [it,fresh] = shards.try_emplace(file);
+        auto& shard = it->second;
+        if (fresh) {
+          PinnedShard source(file);
+          if (!source.current() || source.identity.st_size != static_cast<int64_t>(len) || source.sparse())
+            return bad("safetensors file size mismatch",file,ErrorRule::SafetensorsIo);
+          std::unique_ptr<char[]> data(new (std::nothrow) char[len]);
+          if (!data || !source.read(data.get(),len))
+            return bad("cannot capture safetensors",file,ErrorRule::SafetensorsIo);
+          const Bytes image(data.get(),len);
+          if (std::memcmp(digest(image).data(),key.data(),32))
+            return bad("safetensors digest mismatch",file,ErrorRule::SafetensorsIo);
+          auto meta = directory(image,len,file);
+          if (!meta) return std::unexpected(meta.error());
+          shard = {len,key,vp.weights_.size(),std::move(*meta)};
+          vp.weights_.push_back(std::move(data));
+        } else if (len != shard.size || key != shard.key)
+          return bad("conflicting safetensors identity",file,ErrorRule::SafetensorsIo);
+        const auto item = shard.table.find(tensor);
+        if (item == shard.table.end()) return bad("missing tensor",file,ErrorRule::UnknownReference);
+        const auto& info = item->second;
+        if (info.byte_length != x.byte_size) return bad("safetensors size mismatch",x.id);
+        x.backing = SafetensorsSlice{file,info.file_offset,x.byte_size,info.dtype,shard.image};
         break;
       }
       case 4: {
@@ -515,8 +529,11 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
       return bad("invalid code or entry");
     auto key = digest(data);
     if (std::memcmp(advertised.data(),key.data(),32)) return bad("kernel code digest mismatch");
-    program.digest = hex(key);
-    program.source = data;
+    // The wire authenticates emitted bytes. Cache exactly the unit given to
+    // the platform compiler, including the fixed arithmetic policy.
+    if (metal) program.source = "#pragma clang fp contract(off)\n";
+    program.source += data;
+    program.digest = hex(metal ? digest(program.source) : key);
     program.numeric = c.byte();
     program.features = c.q();
     required |= program.features;
@@ -795,7 +812,7 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
     }
     if (pool == pools.end()) {
       r.phys_buf_idx = static_cast<PhysBufIdx>(pools.size());
-      pools.push_back({r.phys_buf_idx,x.role,x.byte_size,x.alignment,x.backing,{i}});
+      pools.push_back({r.phys_buf_idx,x.role,x.byte_size,x.alignment,{i}});
     } else {
       r.phys_buf_idx = pool->phys_idx;
       pool->byte_size = std::max(pool->byte_size,x.byte_size);
@@ -808,12 +825,11 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
 
 std::expected<ValidatedPlan, PlanError> readPlan(const std::filesystem::path& path, Bytes expected) {
   PinnedShard file(path.string());
-  if (!file.current(path.string()) || file.identity.st_size < 176 || expected.size() != 64)
+  if (!file.current() || file.identity.st_size < 176 || expected.size() != 64)
     return bad("invalid GPUPlan file or trusted digest",path.string());
   // Validate the envelope before allocating a buffer for a potentially sparse file.
   std::array<char,176> header;
-  int err = 0;
-  if (!preadAll(file.fd,header.data(),header.size(),0,err)) return bad("truncated GPUP header");
+  if (!file.read(header.data(),header.size())) return bad("truncated GPUP header");
   Cursor h{Bytes(header.data(),header.size())};
   const auto length = static_cast<uint64_t>(file.identity.st_size);
   if (h.take(4) != "GPUP" || h.n() != 1 || h.q() != length) return bad("invalid GPUP header");
@@ -827,17 +843,11 @@ std::expected<ValidatedPlan, PlanError> readPlan(const std::filesystem::path& pa
   Digest advertised;
   std::memcpy(advertised.data(),header.data()+144,advertised.size());
   if (hex(advertised) != expected) return bad("untrusted GPUPlan digest");
-#ifdef SEEK_HOLE
-  // A dense terminal projection has no implicit file holes. Do not fault
-  // in a claimed virtual extent just to reject an invalid section.
-  auto hole = ::lseek(file.fd,0,SEEK_HOLE);
-  if (hole >= 0 && hole < file.identity.st_size) return bad("sparse GPUPlan");
-#endif
+  if (file.sparse()) return bad("sparse GPUPlan");
   std::unique_ptr<char[]> bytes(new (std::nothrow) char[length]);
   if (!bytes) return bad("plan buffer unavailable",path.string(),ErrorRule::AllocationFailed);
   std::memcpy(bytes.get(),header.data(),header.size());
-  if (!preadAll(file.fd,bytes.get()+header.size(),length-header.size(),header.size(),err) ||
-      !file.current(path.string()))
+  if (!file.read(bytes.get()+header.size(),length-header.size(),header.size()))
     return bad("changed GPUPlan file");
   return ValidatedPlan::decode(Bytes(bytes.get(),length),expected,path.parent_path());
 }

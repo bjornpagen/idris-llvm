@@ -155,15 +155,17 @@ keysFor name xs =
 resolve : Registry a -> String -> Either String (Nat,a)
 resolve m s = maybe (Left ("unbound GPU reference " ++ s)) Right (M.lookup s m)
 
-storage : String -> String -> DagAlloc -> Either String Block
-storage src dst a = do
+storage : String -> Maybe Block -> DagAlloc -> Either String Block
+storage src weights a = do
   let align : Bits64 = cast a.align
   unless (a.align > 0 && (align .&. (align - 1)) == 0) (Left "invalid GPU alignment")
   back <- case a.backing of
     BackZero => Right (byte 1)
     BackCaller => Right (byte 2)
-    BackSafetensors path ten => if path == src && roleCode a.role == 1
-      then Right (byte 3 <+> label dst <+> label ten) else Left "inconsistent weight source"
+    BackSafetensors path ten => do
+      Just image <- pure weights | Nothing => Left "missing weight image"
+      unless (path == src && roleCode a.role == 1) (Left "inconsistent weight source")
+      pure (image <+> label ten)
     BackFile => Right (byte 5)
   pure (label a.id <+> byte (roleCode a.role) <+> extent a.bytes <+> extent a.align <+> back)
 
@@ -343,7 +345,10 @@ issue : {p : GpuProfileId} -> Origin p -> Program -> List DagAlloc -> String ->
         WeightSet -> IO (Either String (String,Image))
 issue {p} src code allocs path w = do
   let physical = if code.launches == 0 then map ({backing := BackZero}) allocs else allocs
-  let Right storageRows = traverse (storage path w.safetensorsPath) physical
+  weights <- if any (\a => case a.backing of BackSafetensors _ _ => True; _ => False) physical
+                then Just <$> weightsFile w.outDir w.safetensorsPath
+                else pure Nothing
+  let Right storageRows = traverse (storage path weights) physical
         | Left err => pure (Left err)
   Right artifact <- seal p src code.featuresUsed
     [label w.planName <+> table id storageRows,code.layouts,code.definitions,code.runs,code.results]

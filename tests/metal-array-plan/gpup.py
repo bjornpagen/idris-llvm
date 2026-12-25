@@ -56,7 +56,11 @@ def codec(p, raw=None):
     boundaries = [176]
     fields(p,'Tname')
     for a in items(p,'allocs','Tid Brole Qsize Qalign Bback'):
-        if a['back']==3: fields(a,'Tfile Ttensor')
+        if a['back']==6:
+            fields(a,'Tfile Qfile_bytes')
+            if reading: a['file_key']=take(32)
+            else: b.write(a['file_key'])
+            fields(a,'Ttensor')
         if a['back']==4: fields(a,'Iparent Qoffset')
     boundaries.append(b.tell())
     list(items(p,'views','Tid Ialloc Bdtype Btrans Baccess Irank Qoffset Qrows Qcols qrs qcs'))
