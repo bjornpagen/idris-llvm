@@ -740,28 +740,26 @@ mutual
   addRefsArgs ua at ns [] = ns
   addRefsArgs ua at ns (t :: ts) = addRefsArgs ua at (addRefs ua at ns t) ts
 
+  addRefsBinder : (underAssert : Bool) -> (aTotal : Name) ->
+                  NameMap Bool -> Binder (Term vars) -> NameMap Bool
+  addRefsBinder ua at ns (Let _ _ val ty) = addRefs ua at (addRefs ua at ns val) ty
+  addRefsBinder ua at ns (Lam _ _ _ ty) = addRefs ua at ns ty
+  addRefsBinder ua at ns (Pi _ _ _ ty) = addRefs ua at ns ty
+  addRefsBinder ua at ns (PVar _ _ _ ty) = addRefs ua at ns ty
+  addRefsBinder ua at ns (PLet _ _ _ ty) = addRefs ua at ns ty
+  addRefsBinder ua at ns (PVTy _ _ ty) = addRefs ua at ns ty
+
   export
   addRefs : (underAssert : Bool) -> (aTotal : Name) ->
             NameMap Bool -> Term vars -> NameMap Bool
   addRefs ua at ns (Local fc x idx y) = ns
-  addRefs ua at ns (Ref fc x name) = insert name ua ns
+  addRefs ua at ns (Ref fc x name) = insertWith (\new, old => new && old) name ua ns
   addRefs ua at ns (Meta fc n i xs) = addRefsArgs ua at ns xs
-  addRefs ua at ns (Bind fc x (Let _ c val ty) scope)
-      = addRefs ua at (addRefs ua at (addRefs ua at ns val) ty) scope
-  addRefs ua at ns (Bind fc x (Lam _ _ _ ty) scope)
-      = addRefs ua at (addRefs ua at ns ty) scope
-  addRefs ua at ns (Bind fc x (Pi _ _ _ ty) scope)
-      = addRefs ua at (addRefs ua at ns ty) scope
-  addRefs ua at ns (Bind fc x (PVar _ _ _ ty) scope)
-      = addRefs ua at (addRefs ua at ns ty) scope
-  addRefs ua at ns (Bind fc x (PLet _ _ _ ty) scope)
-      = addRefs ua at (addRefs ua at ns ty) scope
-  addRefs ua at ns (Bind fc x (PVTy _ _ ty) scope)
-      = addRefs ua at (addRefs ua at ns ty) scope
-  addRefs ua at ns (App _ (App _ (Ref fc _ name) x) y)
+  addRefs ua at ns (Bind fc x b scope) = addRefs ua at (addRefsBinder ua at ns b) scope
+  addRefs ua at ns (App _ (App _ fn@(Ref _ _ name) x) y)
       = if name == at
            then addRefs True at (insert name True ns) y
-           else addRefs ua at (addRefs ua at (insert name ua ns) x) y
+           else addRefs ua at (addRefs ua at (addRefs ua at ns fn) x) y
   addRefs ua at ns (App fc fn arg)
       = addRefs ua at (addRefs ua at ns fn) arg
   addRefs ua at ns (As fc s as tm) = addRefs ua at ns tm
@@ -774,9 +772,8 @@ mutual
   addRefs ua at ns (Erased fc _) = ns
   addRefs ua at ns (TType fc u) = ns
 
--- As above, but for references. Also flag whether a name is under an
--- 'assert_total' because we may need to know that in coverage/totality
--- checking
+-- As above, but for references, each with whether every use of the name is
+-- under an 'assert_total': coverage and totality checking skip only those.
 export
 getRefs : (aTotal : Name) -> Term vars -> NameMap Bool
 getRefs at tm = addRefs False at empty tm
