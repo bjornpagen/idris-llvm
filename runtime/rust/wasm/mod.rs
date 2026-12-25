@@ -61,8 +61,9 @@ impl Call {
         if bytes > isize::MAX as usize {
             return None;
         }
-        let at = self.cursor.checked_add(7)? & !7;
-        let end = at.checked_add(bytes)?;
+        // Whole words, so that the end of one cell is the start of the next.
+        let at = self.cursor;
+        let end = at.checked_add(bytes)?.checked_next_multiple_of(8)?;
         let pages = end.div_ceil(PAGE);
         let need = pages.saturating_sub(wasm64::memory_size(0));
         if need != 0 && wasm64::memory_grow(0, need) == usize::MAX {

@@ -22,12 +22,8 @@ static REGION: Region = Region;
 // as the decoded cells and output buffer.
 unsafe impl GlobalAlloc for Region {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let align = layout.align() - 1;
-        context(|c| {
-            let at = c.reserve(layout.size().checked_add(align)?)?;
-            Some(((at + align) & !align) as *mut u8)
-        })
-        .unwrap_or(ptr::null_mut())
+        assert!(layout.align() <= 8);
+        context(|c| c.reserve(layout.size())).unwrap_or(0) as *mut u8
     }
 
     unsafe fn dealloc(&self, _: *mut u8, _: Layout) {}
