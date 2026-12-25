@@ -116,29 +116,32 @@ isBindAllExpPattern : Name -> Bool
 isBindAllExpPattern (UN Underscore) = True
 isBindAllExpPattern _ = False
 
+-- What the walk along a function's type knows of the type's rest: nothing
+-- yet; that its return type is known, and so every binder to come; or that,
+-- besides, the arguments left do not fit it, so that the application is refused
+-- and no argument need wait. The flag: an argument before waits for the rest.
+data Rest = Unread | Known Bool | Unfit Bool
+
 -- Defer elaborating anything which will be easier given a known target
 -- type (ambiguity, cases, etc)
-needsDelayExpr : {auto c : Ref Ctxt Defs} ->
-                 (knownRet : Bool) -> RawImp ->
-                 Core Bool
-needsDelayExpr False _ = pure False
-needsDelayExpr True (IVar fc n)
+needsDelayExpr : {auto c : Ref Ctxt Defs} -> RawImp -> Core Bool
+needsDelayExpr (IVar fc n)
     = do defs <- get Ctxt
          pure $ case !(lookupCtxtName n (gamma defs)) of
                      (_ :: _ :: _) => True
                      _ => False
-needsDelayExpr True (IApp _ f _) = needsDelayExpr True f
-needsDelayExpr True (IAutoApp _ f _) = needsDelayExpr True f
-needsDelayExpr True (INamedApp _ f _ _) = needsDelayExpr True f
-needsDelayExpr True (ILam {}) = pure True
-needsDelayExpr True (ICase {}) = pure True
-needsDelayExpr True (ILocal {}) = pure True
-needsDelayExpr True (IUpdate {}) = pure True
-needsDelayExpr True (IAlternative {}) = pure True
-needsDelayExpr True (ITypeOrValue {}) = pure True
-needsDelayExpr True (ISearch {}) = pure True
-needsDelayExpr True (IRewrite {}) = pure True
-needsDelayExpr True _ = pure False
+needsDelayExpr (IApp _ f _) = needsDelayExpr f
+needsDelayExpr (IAutoApp _ f _) = needsDelayExpr f
+needsDelayExpr (INamedApp _ f _ _) = needsDelayExpr f
+needsDelayExpr (ILam {}) = pure True
+needsDelayExpr (ICase {}) = pure True
+needsDelayExpr (ILocal {}) = pure True
+needsDelayExpr (IUpdate {}) = pure True
+needsDelayExpr (IAlternative {}) = pure True
+needsDelayExpr (ITypeOrValue {}) = pure True
+needsDelayExpr (ISearch {}) = pure True
+needsDelayExpr (IRewrite {}) = pure True
+needsDelayExpr _ = pure False
 
 -- On the LHS, for any concrete thing, we need to make sure we know
 -- its type before we proceed so that we can reject it if the type turns
@@ -157,12 +160,11 @@ needsDelayLHS (IType _) = True
 needsDelayLHS (IWithUnambigNames _ _ t) = needsDelayLHS t
 needsDelayLHS _ = False
 
-needsDelay : {auto c : Ref Ctxt Defs} ->
-             ElabMode ->
-             (knownRet : Bool) -> RawImp ->
-             Core Bool
+needsDelay : {auto c : Ref Ctxt Defs} -> ElabMode -> Rest -> RawImp -> Core Bool
+needsDelay _ (Unfit _) _ = pure False
 needsDelay (InLHS _) _ tm = pure (needsDelayLHS tm)
-needsDelay _ kr tm = needsDelayExpr kr tm
+needsDelay _ (Known _) tm = needsDelayExpr tm
+needsDelay _ Unread _ = pure False
 
 checkValidPattern : {vars : Scope} ->
                     {auto c : Ref Ctxt Defs} ->
@@ -267,22 +269,6 @@ mkImplicitArg elabinfo _ env fc defs (DefImplicit arg) _ argRig tm x aty
          then mkImplicitMeta elabinfo env fc defs AutoImplicit argRig tm x aty
          else quoteCleared defs env arg
 
--- Complete an application once no explicit arguments remain.
--- Only non-user implicit `as` bindings added by the compiler are allowed
--- here; any user-supplied leftover is an error.
-finishApp : {vars : Scope} ->
-            {auto c : Ref Ctxt Defs} ->
-            {auto u : Ref UST UState} ->
-            RigCount -> ElabInfo -> Env Term vars -> FC -> Maybe (Glued vars) ->
-            Term vars -> NF vars ->
-            List RawImp -> List (Name, RawImp) ->
-            Core (Term vars, Glued vars)
-finishApp rig elabinfo env fc expty tm ty autoargs namedargs
-    = do defs <- get Ctxt
-         if all isImplicitAs (autoargs ++ map snd (filter (not . isBindAllExpPattern . fst) namedargs))
-            then checkExp rig elabinfo env fc tm (glueBack defs env ty) expty
-            else throw (InvalidArgs fc env (map (const (knownUN KAutoMark)) autoargs ++ map fst namedargs) tm)
-
 -- An application whose argument was checked after the rest of it: the
 -- argument is the solution of the hole that stood for it.
 settleArg : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
@@ -336,21 +322,19 @@ parameters {vars : Scope}
            (env : Env Term vars)
            (fc : FC)
            (expty : Maybe (Glued vars))
-  mutual
-    makeImplicit : (pinfo : PiInfo (Closure vars)) -> (0 _ : ImplicitPi pinfo) ->
-                   RigCount -> (fntm : Term vars) ->
-                   Name -> Closure vars -> ScopeClosure vars ->
-                   (expargs : List RawImp) ->
-                   (autoargs : List RawImp) ->
-                   (namedargs : List (Name, RawImp)) ->
-                   (knownret : Bool) ->
-                   Core (Term vars, Glued vars)
-    makeImplicit pinfo prf argRig tm x aty sc expargs autoargs namedargs kr
-        = do defs <- get Ctxt
-             argtm <- mkImplicitArg elabinfo nest env fc defs pinfo prf argRig tm x aty
-             fnty <- applyScope defs sc (toClosure defaultOpts env argtm)
-             checkAppWith (App fc tm argtm) fnty expargs autoargs namedargs kr
+  -- Complete an application once no explicit arguments remain.
+  -- Only implicit `as` bindings the compiler added may be left. An error that
+  -- names no argument goes to the one of this application that waits.
+  finishApp : Term vars -> NF vars -> List RawImp -> List (Name, RawImp) -> Rest ->
+              Core (Term vars, Glued vars)
+  finishApp tm ty autoargs namedargs rest
+      = do defs <- get Ctxt
+           let True = all isImplicitAs (autoargs ++ map snd (filter (not . isBindAllExpPattern . fst) namedargs))
+                 | False => throw (InvalidArgs fc env (case rest of
+                      { Known True => []; Unfit True => []; _ => map (const (knownUN KAutoMark)) autoargs ++ map fst namedargs }) tm)
+           checkExp rig elabinfo env fc tm (glueBack defs env ty) expty
 
+  mutual
     -- Handle an implicit Pi binder (`Implicit`, `AutoImplicit`, or `DefImplicit`).
     -- If no arguments remain and an expected type is present, stop when plicities
     -- line up; otherwise consume a matching named argument or synthesize the implicit.
@@ -360,32 +344,29 @@ parameters {vars : Scope}
                        (expargs : List RawImp) ->
                        (autoargs : List RawImp) ->
                        (namedargs : List (Name, RawImp)) ->
-                       (knownret : Bool) ->
+                       Rest ->
                        Core (Term vars, Glued vars)
-    checkImplicitApp pinfo prf argRig tm ty x aty sc [] [] [] kr
-        = case expty of
-               Just expty_in =>
+    checkImplicitApp pinfo prf argRig tm ty x aty sc expargs autoargs namedargs rest
+        = case (findNamed x namedargs, expargs, autoargs, namedargs, expty) of
+               (Just ((_, arg), namedargs'), _) =>
+                 checkRestApp argRig tm x aty sc arg expargs autoargs namedargs' rest
+               (Nothing, [], [], [], Just expty_in) =>
                  do exptyNF <- getNF expty_in
                     defs <- get Ctxt
                     case !(matchExpectedImplicit defs env (preciseInf elabinfo) pinfo prf exptyNF) of
-                         PlicityMatched =>
-                           checkExp rig elabinfo env fc tm (glueBack defs env ty) expty
-                         TryPreciseInf =>
-                           -- in 'preciseInf' mode blunder on anyway, and hope
-                           -- that we can resolve the implicits
-                           recover [dl, e]
-                             (checkExp rig elabinfo env fc tm (glueBack defs env ty) expty)
-                             (\_ => makeImplicit pinfo prf argRig tm x aty sc [] [] [] kr)
-                         SynthesizeImplicit =>
-                           makeImplicit pinfo prf argRig tm x aty sc [] [] [] kr
-               Nothing =>
-                 makeImplicit pinfo prf argRig tm x aty sc [] [] [] kr
-    checkImplicitApp pinfo prf argRig tm _ x aty sc expargs autoargs namedargs kr
-        = case findNamed x namedargs of
-               Just ((_, arg), namedargs') =>
-                 checkRestApp argRig tm x aty sc arg expargs autoargs namedargs' kr
-               Nothing =>
-                 makeImplicit pinfo prf argRig tm x aty sc expargs autoargs namedargs kr
+                         PlicityMatched => finishApp tm ty [] [] rest
+                         -- in 'preciseInf' mode blunder on anyway, and hope
+                         -- that we can resolve the implicits
+                         TryPreciseInf => recover [dl, e] (finishApp tm ty [] [] rest) (\_ => synthesize)
+                         SynthesizeImplicit => synthesize
+               _ => synthesize
+      where
+        synthesize : Core (Term vars, Glued vars)
+        synthesize
+            = do defs <- get Ctxt
+                 argtm <- mkImplicitArg elabinfo nest env fc defs pinfo prf argRig tm x aty
+                 fnty <- applyScope defs sc (toClosure defaultOpts env argtm)
+                 checkAppWith (App fc tm argtm) fnty expargs autoargs namedargs rest
 
     -- Check the rest of an application given the argument type and the
     -- raw argument. We choose elaboration order depending on whether we know
@@ -399,20 +380,23 @@ parameters {vars : Scope}
                    (expargs : List RawImp) ->
                    (autoargs : List RawImp) ->
                    (namedargs : List (Name, RawImp)) ->
-                   (knownret : Bool) ->
+                   Rest ->
                    Core (Term vars, Glued vars)
-    checkRestApp argRig tm x aty sc arg expargs autoargs namedargs knownret
+    checkRestApp argRig tm x aty sc arg expargs autoargs namedargs known
        = do defs <- get Ctxt
-            kr <- if knownret
-                     then pure True
-                     else do sc' <- applyScope defs sc (toClosure defaultOpts env (Erased fc Placeholder))
-                             concrete defs env sc'
+            rest <- case known of
+                         Unread => do sc' <- applyScope defs sc (toClosure defaultOpts env (Erased fc Placeholder))
+                                      pure (if !(concrete defs env sc') then Known False else Unread)
+                         _ => pure known
             -- In theory we can check the arguments in any order. But it turns
             -- out that it's sometimes better to do the rightmost arguments
             -- first to give ambiguity resolution more to work with. So
             -- we do that if the target type is unknown, or if we see that
             -- the raw term is otherwise worth delaying.
-            if (isHoleApp !(evalClosure defs aty) && kr) || !(needsDelay (elabMode elabinfo) kr arg)
+            untyped <- case rest of
+                            Known _ => isHoleApp <$> evalClosure defs aty
+                            _ => pure False
+            if untyped || !(needsDelay (elabMode elabinfo) rest arg)
                then recover [dl, e]
                       (do defs <- get Ctxt
                           nm <- genMVName x
@@ -421,7 +405,7 @@ parameters {vars : Scope}
                           let fntm = App fc tm metaval
                           logTerm "elab" 10 "...as" metaval
                           fnty <- applyScope defs sc (toClosure defaultOpts env metaval)
-                          (tm, gty) <- checkAppWith fntm fnty expargs autoargs namedargs kr
+                          (tm, gty) <- checkAppWith fntm fnty expargs autoargs namedargs (case rest of { Known _ => Known True; _ => rest })
                           defs <- get Ctxt
                           aty' <- nf defs env metaty
                           logNF "elab" 10 ("Now trying " ++ show nm ++ " " ++ show arg) env aty'
@@ -452,15 +436,14 @@ parameters {vars : Scope}
                     -- if the type isn't resolved, we might encounter an
                     -- implicit that we can't use yet because we don't know
                     -- about it. In that case, use checkLtoR
-                      (\err => case err of
-                                    InvalidArgs {} => checkLtoR kr arg
+                      (\err => case (err, rest) of
+                                    (InvalidArgs _ _ [] _, Known waits) => checkLtoR (Unfit waits)
+                                    (InvalidArgs {}, _) => checkLtoR rest
                                     _ => throw err)
-               else checkLtoR kr arg
+               else checkLtoR rest
       where
-        checkLtoR : Bool -> -- return type is known
-                    RawImp -> -- argument currently being checked
-                    Core (Term vars, Glued vars)
-        checkLtoR kr arg
+        checkLtoR : Rest -> Core (Term vars, Glued vars)
+        checkLtoR rest
           = do defs <- get Ctxt
                logNF "elab" 10 ("Full function type") env
                         (NBind fc x (Pi fc argRig Explicit aty) sc)
@@ -477,65 +460,70 @@ parameters {vars : Scope}
                defs <- get Ctxt
                let fntm = App fc tm argv
                fnty <- applyScope defs sc (toClosure defaultOpts env argv)
-               checkAppWith fntm fnty expargs autoargs namedargs kr
+               checkAppWith fntm fnty expargs autoargs namedargs rest
 
     -- Check an application of 'fntm', with type 'fnty' to the given list
     -- of explicit and implicit arguments.
-    -- Returns the checked term and its (weakly) normalised type
-    checkAppWith' : (fntm : Term vars) -> (fnty : NF vars) ->
-                    (expargs : List RawImp) ->
-                    (autoargs : List RawImp) ->
-                    (namedargs : List (Name, RawImp)) ->
-                    (knownret : Bool) -> -- Do we know what the return type is yet?
-                                 -- if we do, we might be able to use it to work
-                                 -- out the types of arguments before elaborating them
-                    Core (Term vars, Glued vars)
+    -- Returns the checked term and its (weakly) normalised type. On the LHS, an
+    -- under-applied constructor ought to be forced by another pattern: this is
+    -- asked last, since what is asked outlives an application that then fails.
+    checkAppWith, checkAppWith' : (fntm : Term vars) -> (fnty : NF vars) ->
+                                  (expargs, autoargs : List RawImp) ->
+                                  (namedargs : List (Name, RawImp)) -> Rest ->
+                                  Core (Term vars, Glued vars)
+    checkAppWith tm ty expargs autoargs namedargs rest
+       = do (tm, ty) <- checkAppWith' tm ty expargs autoargs namedargs rest
+            let (True, Ref _ t _, args) = (onLHS (elabMode elabinfo), getFnArgs tm)
+                  | _ => pure (tm, ty)
+            if maybe True (== length args) (isCon t)
+               then pure (tm, ty)
+               else registerDot rig env fc UnderAppliedCon tm ty
      -- Explicit Pi, we use provided unnamed explicit argument
     checkAppWith' tm (NBind tfc x (Pi _ rigb Explicit aty) sc)
-                  (arg :: expargs') autoargs namedargs kr
-       = checkRestApp (rigMult rig rigb) tm x aty sc arg expargs' autoargs namedargs kr
+                  (arg :: expargs') autoargs namedargs rest
+       = checkRestApp (rigMult rig rigb) tm x aty sc arg expargs' autoargs namedargs rest
     -- Explicit Pi, no unnamed explicit argument left: try named, bind-all, or finish
     checkAppWith' tm ty@(NBind tfc x (Pi _ rigb Explicit aty) sc)
-                  [] autoargs namedargs kr
+                  [] autoargs namedargs rest
        = case findNamed x namedargs of
               -- We found a compatible named argument
               Just ((_, arg), namedargs') =>
-                checkRestApp (rigMult rig rigb) tm x aty sc arg [] autoargs namedargs' kr
+                checkRestApp (rigMult rig rigb) tm x aty sc arg [] autoargs namedargs' rest
               Nothing =>
                 case findBindAllExpPattern namedargs of
                      Just arg => -- Bind-all-explicit pattern is present - implicitly bind
-                       checkRestApp (rigMult rig rigb) tm x aty sc arg [] autoargs namedargs kr
+                       checkRestApp (rigMult rig rigb) tm x aty sc arg [] autoargs namedargs rest
                      Nothing =>
-                       finishApp rig elabinfo env fc expty tm ty autoargs namedargs
+                       finishApp tm ty autoargs namedargs rest
     -- Function type is delayed:
     --   RHS: force the term
     --   LHS: strip off delay but only for explicit functions and disallow any further patterns
     checkAppWith' tm (NDelayed dfc r ty@(NBind _ _ (Pi _ _ i _) sc))
-                  expargs autoargs namedargs kr
+                  expargs autoargs namedargs rest
         = if onLHS (elabMode elabinfo)
              then do when (isImplicit i) $ throw (LazyImplicitFunction fc)
                      unless (isNil expargs && isNil autoargs && isNil namedargs) $
                        throw (LazyPatternVar fc)
-                     (tm, gfty) <- checkAppWith' tm ty expargs autoargs namedargs kr
+                     (tm, gfty) <- checkAppWith' tm ty expargs autoargs namedargs rest
                      fty <- getTerm gfty
                      pure (tm, gnf env (TDelayed dfc r fty))
-             else checkAppWith' (TForce dfc r tm) ty expargs autoargs namedargs kr
+             else checkAppWith' (TForce dfc r tm) ty expargs autoargs namedargs rest
     -- Check next unnamed auto implicit argument
     checkAppWith' tm (NBind tfc x (Pi _ rigb AutoImplicit aty) sc)
-                  expargs (arg :: autoargs') namedargs kr
-        = checkRestApp (rigMult rig rigb) tm x aty sc arg expargs autoargs' namedargs kr
+                  expargs (arg :: autoargs') namedargs rest
+        = checkRestApp (rigMult rig rigb) tm x aty sc arg expargs autoargs' namedargs rest
     -- Check next implicit, auto (with no unnamed auto args), or default argument
     checkAppWith' tm ty@(NBind tfc x (Pi _ rigb Implicit aty) sc)
-                  expargs autoargs namedargs kr
-        = checkImplicitApp Implicit IsImp (rigMult rig rigb) tm ty x aty sc expargs autoargs namedargs kr
+                  expargs autoargs namedargs rest
+        = checkImplicitApp Implicit IsImp (rigMult rig rigb) tm ty x aty sc expargs autoargs namedargs rest
     checkAppWith' tm ty@(NBind tfc x (Pi _ rigb AutoImplicit aty) sc)
-                  expargs [] namedargs kr
-        = checkImplicitApp AutoImplicit IsAuto (rigMult rig rigb) tm ty x aty sc expargs [] namedargs kr
+                  expargs [] namedargs rest
+        = checkImplicitApp AutoImplicit IsAuto (rigMult rig rigb) tm ty x aty sc expargs [] namedargs rest
     checkAppWith' tm ty@(NBind tfc x (Pi _ rigb pinfo@(DefImplicit aval) aty) sc)
-                  expargs autoargs namedargs kr
-        = checkImplicitApp pinfo IsDef (rigMult rig rigb) tm ty x aty sc expargs autoargs namedargs kr
+                  expargs autoargs namedargs rest
+        = checkImplicitApp pinfo IsDef (rigMult rig rigb) tm ty x aty sc expargs autoargs namedargs rest
     -- Invent a function type if we have extra explicit arguments but type is further unknown
-    checkAppWith' tm ty (arg :: expargs) autoargs namedargs kr
+    checkAppWith' tm ty (arg :: expargs) autoargs namedargs rest
         = -- Invent a function type, and hope that we'll know enough to solve it
           -- later when we unify with expty
           do logNF "elab.with" 10 "Function type" env ty
@@ -556,36 +544,15 @@ parameters {vars : Scope}
              let expfnty = gnf env (Bind fc argn (Pi fc top Explicit argTy) (weaken retTy))
              logGlue "elab.with" 10 "Expected function type" expfnty
              whenJust expty (logGlue "elab.with" 10 "Expected result type")
-             res <- checkAppWith' fntm fnty expargs autoargs namedargs kr
+             res <- checkAppWith' fntm fnty expargs autoargs namedargs rest
              cres <- Check.convert fc elabinfo env (glueBack defs env ty) expfnty
              let Nothing = constraints cres
                 | Just cs => do ctm <- newConstant fc rig env (fst res) !(getTerm (snd res)) cs
                                 pure (ctm, snd res)
              pure res
     -- Only non-user implicit `as` bindings are allowed to be present as arguments at this stage
-    checkAppWith' tm ty [] autoargs namedargs _
-        = finishApp rig elabinfo env fc expty tm ty autoargs namedargs
-
-    ||| Entrypoint for checkAppWith: run the elaboration first and, if we're
-    ||| on the LHS and the result is an under-applied constructor then insist
-    ||| that it ought to be forced by another pattern somewhere else in the LHS.
-    checkAppWith : (fntm : Term vars) -> (fnty : NF vars) ->
-                   (expargs : List RawImp) ->
-                   (autoargs : List RawImp) ->
-                   (namedargs : List (Name, RawImp)) ->
-                   (knownret : Bool) ->
-                   Core (Term vars, Glued vars)
-    checkAppWith tm ty expargs autoargs namedargs knownret
-      = do res <- checkAppWith' tm ty expargs autoargs namedargs knownret
-           let Just _ = isLHS (elabMode elabinfo)
-                 | Nothing => pure res
-           let (Ref _ t _, args) = getFnArgs (fst res)
-                 | _ => pure res
-           let Just a = isCon t
-                 | _ => pure res
-           if a == length args
-             then pure res
-             else registerDot rig env fc UnderAppliedCon (fst res) (snd res)
+    checkAppWith' tm ty [] autoargs namedargs rest
+        = finishApp tm ty autoargs namedargs rest
 
 -- Normalising holes can contract a beta redex before strict lowering
 -- sees its actuals. Name the function with a typed let at live calls.
@@ -784,7 +751,7 @@ checkApp rig elabinfo nest env fc (IVar fc' n) expargs autoargs namedargs exp
                           " to " ++ show expargs ++ "\n\tFunction type " ++
                           (show !(toFullNames fnty)) ++ "\n\tExpected app type "
                                 ++ show exptyt))
-        (tm, ty) <- checkAppWith rig elabinfo nest env fc exp ntm nty expargs autoargs namedargs False
+        (tm, ty) <- checkAppWith rig elabinfo nest env fc exp ntm nty expargs autoargs namedargs Unread
         result <- readLiteralAt (elabMode elabinfo) tm $
           fromMaybe tm <$> normalisePrims isIPrimVal n expargs tm env
         pure (result, ty)
@@ -803,5 +770,5 @@ checkApp rig elabinfo nest env fc fn expargs autoargs namedargs exp
    = do (fntm, fnty_in) <- checkImp rig elabinfo nest env fn Nothing
         fnty <- getNF fnty_in
         (head, settle) <- applicationHead (elabMode elabinfo) rig fc fntm fnty_in
-        (tm, ty) <- checkAppWith rig elabinfo nest env fc exp head fnty expargs autoargs namedargs False
+        (tm, ty) <- checkAppWith rig elabinfo nest env fc exp head fnty expargs autoargs namedargs Unread
         pure (settle tm, ty)
