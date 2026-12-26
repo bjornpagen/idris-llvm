@@ -90,7 +90,7 @@ emitAluExpr st nd op =
     (AluSplat, [a])  => one (mslTyInfo ty).name a
     (AluRecip, [a])  => two "/" ((mslTyInfo ty).name ++ "(1.0f)") a
     (AluSub, [a,b])  => Right (mslArithmetic ty "-" a b)
-    (AluFSub, [a,b]) => two "-" a b
+    (AluFSub, [a,b]) => if ty == TF32 then call "::idris_add" a ("-(" ++ b ++ ")") else two "-" a b
     (AluUDiv, [a,b]) => two "/" a b
     (AluFDiv, [a,b]) => two "/" a b
     (AluURem, [a,b]) => two "%" a b

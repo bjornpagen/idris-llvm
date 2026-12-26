@@ -272,6 +272,37 @@ usesMPP spec = case spec.launch of
     _ => False
   _ => False
 
+-- Metal can flush inputs and results. At biased exponent 26 even half
+-- the gap below a power of two exceeds every subnormal. Unsigned offset
+-- keeps zero pairs native. Smaller nonzero operands add in units of 2^-149.
+-- Two normals with exponent sum >= 128 cannot underflow. Otherwise round
+-- the doubled significand product once, at the coarser of 24 bits and 2^-149.
+gradualF32 : String
+gradualF32 = """
+  inline float idris_lift(float a) {
+      uint x = as_type<uint>(a), m = x & 0x7fffffffu;
+      return m < 0x800000u ? copysign(float(m), a) : as_type<float>(x + (149u << 23));
+  }
+  inline float idris_add(float a, float b) {
+      if (max(as_type<uint>(a) << 1, as_type<uint>(b) << 1) - 1u >= (26u << 24) - 1u) return a + b;
+      float r = idris_lift(a) + idris_lift(b);
+      uint t = as_type<uint>(r);
+      return as_type<float>((t << 1) < (150u << 24) ? (t & 0x80000000u) | uint(abs(r)) : t - (149u << 23));
+  }
+  inline float idris_mul(float a, float b) {
+      uint x = as_type<uint>(a) & 0x7fffffffu, y = as_type<uint>(b) & 0x7fffffffu;
+      uint e = x >> 23, f = y >> 23;
+      if ((min(e, f) && e + f >= 128u) || !min(x, y) || max(x, y) > 0x7f800000u) return a * b;
+      uint sign = (as_type<uint>(a) ^ as_type<uint>(b)) & 0x80000000u;
+      if (max(x, y) == 0x7f800000u) return as_type<float>(sign | 0x7f800000u);
+      ulong p = 2ul * ((x & 0x7fffffu) | (e ? 0x800000u : 0u)) * ((y & 0x7fffffu) | (f ? 0x800000u : 0u));
+      int t = 152 - int(max(e, 1u) + max(f, 1u));
+      int s = min(50, max(40 - int(clz(p)), t));
+      uint q = uint((p + ((1ul << (s - 1)) - 1ul) + ((p >> s) & 1ul)) >> s);
+      return as_type<float>(sign | (q + (uint(max(0, s - t)) << 23)));
+  }
+  """
+
 -- A single M5 module can contain both cooperative and SIMD-group products.
 export
 emitMetal : {p : GpuProfileId} -> {auto 0 apple : gpuBackend p = BackendMetal} ->
@@ -284,4 +315,5 @@ emitMetal {p} kernels = do
     ++ (if mpp then "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n" else "")
     ++ "#pragma clang fp contract(off)\nusing namespace metal;\n"
     ++ (if mpp then "using namespace mpp::tensor_ops;\n" else "")
+    ++ (if any (\k => any (\n => n.ty == TF32) k.body.nodes) kernels then gradualF32 ++ "\n" else "")
     ++ fastConcat sources

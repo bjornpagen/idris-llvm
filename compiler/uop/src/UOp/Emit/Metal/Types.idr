@@ -25,65 +25,35 @@ import UOp.Types
 public export
 record MslTyInfo where
   constructor MkMslTyInfo
-  name                  : String
-  zeroLit               : String
-  bitWidth              : Nat
-  isFloat               : Bool
-  isInt                 : Bool
-  isSigned              : Bool
-  supportsSimdIntrinsic : Bool
-
-public export
-record MslScalarLayout where
-  constructor MkMslScalarLayout
   name     : String
   zeroLit  : String
   bitWidth : Nat
-  isFloat  : Bool
-  isInt    : Bool
   isSigned : Bool
 
 public export
-mslScalarLayout : Ty -> MslScalarLayout
-mslScalarLayout TBool               = MkMslScalarLayout "bool"   "false"        8  False False False
-mslScalarLayout TF8E4M3             = MkMslScalarLayout "uchar"  "uchar(0)"     8  False True  False
-mslScalarLayout TF8E5M2             = MkMslScalarLayout "uchar"  "uchar(0)"     8  False True  False
-mslScalarLayout (TPacked4 _)        = MkMslScalarLayout "uchar"  "uchar(0)"     8  False True  False
-mslScalarLayout (TVec n el)         =
-  let ei = mslScalarLayout el
-      nm = if n == 2 || n == 3 || n == 4 then ei.name ++ show n else "array<" ++ ei.name ++ ", " ++ show n ++ ">"
-  in MkMslScalarLayout nm (nm ++ "(0)") (n * ei.bitWidth) ei.isFloat ei.isInt ei.isSigned
-mslScalarLayout TF16                = MkMslScalarLayout "half"   "half(0.0h)"   16 True  False True
-mslScalarLayout TBF16               = MkMslScalarLayout "bfloat" "bfloat(0.0f)" 16 True  False True
-mslScalarLayout TF32                = MkMslScalarLayout "float"  "0.0f"         32 True  False True
-mslScalarLayout (TInt W8  Unsigned) = MkMslScalarLayout "uchar"  "uchar(0)"     8  False True  False
-mslScalarLayout (TInt W8  Signed)   = MkMslScalarLayout "char"   "char(0)"      8  False True  True
-mslScalarLayout (TInt W16 Unsigned) = MkMslScalarLayout "ushort" "ushort(0)"    16 False True  False
-mslScalarLayout (TInt W16 Signed)   = MkMslScalarLayout "short"  "short(0)"     16 False True  True
-mslScalarLayout (TInt W32 Unsigned) = MkMslScalarLayout "uint"   "0u"           32 False True  False
-mslScalarLayout (TInt W32 Signed)   = MkMslScalarLayout "int"    "0"            32 False True  True
-mslScalarLayout (TInt W64 Unsigned) = MkMslScalarLayout "ulong"  "0ul"          64 False True  False
-mslScalarLayout (TInt W64 Signed)   = MkMslScalarLayout "long"   "0l"           64 False True  True
-mslScalarLayout (TArray _ el)       = mslScalarLayout el
-mslScalarLayout (TLArray _ el)      = mslScalarLayout el
-mslScalarLayout _                   = MkMslScalarLayout "uint"   "0u"           32 False True  False
-
-||| Metal type descriptor whose `supportsSimdIntrinsic` delegates directly to
-||| `UOp.Emit.GpuCommon.tySupportsWarpSimdCombine BackendMetal` so SIMD
-||| capability has one authority and can never drift across `Ty` constructors.
-public export
 mslTyInfo : Ty -> MslTyInfo
-mslTyInfo ty =
-  let s = mslScalarLayout ty
-  in MkMslTyInfo s.name s.zeroLit s.bitWidth s.isFloat s.isInt s.isSigned
-                 (tySupportsWarpSimdCombine BackendMetal ty)
-
-||| Erased compile-time witness that `(mslTyInfo ty).supportsSimdIntrinsic`
-||| agrees with `tySupportsWarpSimdCombine BackendMetal ty` on every `Ty`.
-public export
-0 mslTyInfoSimdMatchesAuthority : (ty : Ty) ->
-  (mslTyInfo ty).supportsSimdIntrinsic = tySupportsWarpSimdCombine BackendMetal ty
-mslTyInfoSimdMatchesAuthority _ = Refl
+mslTyInfo TBool               = MkMslTyInfo "bool"   "false"        8  False
+mslTyInfo TF8E4M3             = MkMslTyInfo "uchar"  "uchar(0)"     8  False
+mslTyInfo TF8E5M2             = MkMslTyInfo "uchar"  "uchar(0)"     8  False
+mslTyInfo (TPacked4 _)        = MkMslTyInfo "uchar"  "uchar(0)"     8  False
+mslTyInfo (TVec n el) =
+  let ei = mslTyInfo el
+      nm = if n == 2 || n == 3 || n == 4 then ei.name ++ show n else "array<" ++ ei.name ++ ", " ++ show n ++ ">"
+  in MkMslTyInfo nm (nm ++ "(0)") (n * ei.bitWidth) ei.isSigned
+mslTyInfo TF16                = MkMslTyInfo "half"   "half(0.0h)"   16 True
+mslTyInfo TBF16               = MkMslTyInfo "bfloat" "bfloat(0.0f)" 16 True
+mslTyInfo TF32                = MkMslTyInfo "float"  "0.0f"         32 True
+mslTyInfo (TInt W8  Unsigned) = MkMslTyInfo "uchar"  "uchar(0)"     8  False
+mslTyInfo (TInt W8  Signed)   = MkMslTyInfo "char"   "char(0)"      8  True
+mslTyInfo (TInt W16 Unsigned) = MkMslTyInfo "ushort" "ushort(0)"    16 False
+mslTyInfo (TInt W16 Signed)   = MkMslTyInfo "short"  "short(0)"     16 True
+mslTyInfo (TInt W32 Unsigned) = MkMslTyInfo "uint"   "0u"           32 False
+mslTyInfo (TInt W32 Signed)   = MkMslTyInfo "int"    "0"            32 True
+mslTyInfo (TInt W64 Unsigned) = MkMslTyInfo "ulong"  "0ul"          64 False
+mslTyInfo (TInt W64 Signed)   = MkMslTyInfo "long"   "0l"           64 True
+mslTyInfo (TArray _ el)       = mslTyInfo el
+mslTyInfo (TLArray _ el)      = mslTyInfo el
+mslTyInfo _                   = MkMslTyInfo "uint"   "0u"           32 False
 
 public export
 mslIdentity : FoldIdentity -> Ty -> String
@@ -91,26 +61,19 @@ mslIdentity pad t =
   let i = mslTyInfo t
       nm = i.name
       ones = nm ++ "(~" ++ nm ++ "(0))"
+      signedBound = \upper => case i.bitWidth of
+        8  => if upper then "char(127)" else "char(-128)"
+        16 => if upper then "short(32767)" else "short(-32768)"
+        32 => if upper then "2147483647" else "(-2147483647 - 1)"
+        _  => if upper then "9223372036854775807l" else "(-9223372036854775807l - 1l)"
   in case pad of
        AddZero => i.zeroLit
        NoBits => i.zeroLit
        NegativeZero => nm ++ "(-0.0f)"
        MulOne => nm ++ "(1)"
        AllBits => if t == TBool then "true" else ones
-       DomainMax =>
-         if not i.isSigned then ones
-         else case i.bitWidth of
-                8  => "char(127)"
-                16 => "short(32767)"
-                32 => "2147483647"
-                _  => "9223372036854775807l"
-       DomainMin =>
-         if not i.isSigned then i.zeroLit
-         else case i.bitWidth of
-                8  => "char(-128)"
-                16 => "short(-32768)"
-                32 => "(-2147483647 - 1)"
-                _  => "(-9223372036854775807l - 1l)"
+       DomainMax => if i.isSigned then signedBound True else ones
+       DomainMin => if i.isSigned then signedBound False else i.zeroLit
 
 -- Integer operations wrap at their declared width. Use unsigned arithmetic
 -- at least as wide as uint so narrow operands cannot promote to signed int.
@@ -134,8 +97,8 @@ mslArithmetic ty op a b =
 export
 mslCombine : ScalarStep -> String -> String -> String
 mslCombine step a b = case step.operation of
-  AcAdd => mslArithmetic step.stateTy "+" a b
-  AcMul => mslArithmetic step.stateTy "*" a b
+  AcAdd => if step.stateTy == TF32 then "::idris_add(" ++ a ++ ", " ++ b ++ ")" else mslArithmetic step.stateTy "+" a b
+  AcMul => if step.stateTy == TF32 then "::idris_mul(" ++ a ++ ", " ++ b ++ ")" else mslArithmetic step.stateTy "*" a b
   AcMin => "min(" ++ a ++ ", " ++ b ++ ")"
   AcMax => "max(" ++ a ++ ", " ++ b ++ ")"
   AcAnd => "(" ++ a ++ " & " ++ b ++ ")"
