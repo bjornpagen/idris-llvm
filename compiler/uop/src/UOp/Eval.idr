@@ -387,25 +387,19 @@ activateCaf tag h = case lookup tag h.cafs of
 
 public export
 fillHole : Addr Holes -> Val -> Heap -> Either MachineFault Heap
-fillHole a v h = case stateAt a h of
-  Left err => Left err
-  Right (Live extra (Hole Nothing)) => Right (put a (Live extra (Hole (Just v))) h)
-  Right (Live _ (Hole (Just _)))    => Left (FaultDoubleHoleFill a)
-  Right (Static _)                  => Left (FaultDoubleHoleFill a)
-  Right Dead                        => Left (FaultDoubleHoleFill a)
+fillHole a v h = stateAt a h >>= \case
+  Live extra (Hole Nothing) => Right (put a (Live extra (Hole (Just v))) h)
+  _ => Left (FaultDoubleHoleFill a)
 
 public export
 peekHole : Addr Holes -> Heap -> Either MachineFault Val
-peekHole a h = case contents a h of
-  Left err => Left err
-  Right (Hole Nothing, _)  => Left (FaultPrematureHoleRead a)
-  Right (Hole (Just v), _) => Right v
+peekHole a h = do
+  (Hole v, _) <- contents a h
+  maybe (Left (FaultPrematureHoleRead a)) Right v
 
 public export
 takeHole : Addr Holes -> Heap -> Either MachineFault (Val, Heap)
-takeHole a h = case peekHole a h of
-  Left err => Left err
-  Right v  => Right (v, put a Dead h)
+takeHole a h = map (, put a Dead h) (peekHole a h)
 
 public export
 slotOf : Integer -> List (ArraySlot e) -> Maybe (ArraySlot e)
@@ -506,17 +500,11 @@ dupAll (v :: vs) h = dupVal v h >>= dupAll vs
 public export
 isUniqueVal : Val -> Heap -> Either MachineFault Bool
 isUniqueVal v h = case owns v of
-  Plain         => Right False
-  Inline        => Right False
-  Captures      => Right False
-  Writer        => Right False
-  Destination _ => Right False
-  Storage _     => Right False
   Credit a      => stateAt a h >>= \case
     Live extra _ => Right (extra == 0)
     Static _     => Right False
-    Token _ _    => Left (FaultUseAfterFree a)
-    Dead         => Left (FaultUseAfterFree a)
+    _            => Left (FaultUseAfterFree a)
+  _ => Right False
 
 ||| Detach the storage. Only a non-null token carries a payload for
 ||| the instruction to release or transfer to its established projections.
@@ -526,13 +514,11 @@ isUniqueVal v h = case owns v of
 public export
 resetCell : Value (TSum sid) -> Heap -> Either MachineFault (Maybe (Addr Cells), Heap)
 resetCell (VPlain _ _ _) h = Right (Nothing, h)
-resetCell (VCell a) h = case stateAt a h of
-  Left err => Left err
-  Right (Live Z (Cell tag fs)) => Right (Just a, put a (Token tag fs) h)
-  Right (Live (S k) c) => Right (Nothing, put a (Live k c) ({ rcOpsCount $= S } h))
-  Right (Static _)     => Right (Nothing, h)
-  Right (Token _ _)    => Left (FaultUseAfterFree a)
-  Right Dead           => Left (FaultUseAfterFree a)
+resetCell (VCell a) h = stateAt a h >>= \case
+  Live Z (Cell tag fs) => Right (Just a, put a (Token tag fs) h)
+  Live (S k) c => Right (Nothing, put a (Live k c) ({ rcOpsCount $= S } h))
+  Static _ => Right (Nothing, h)
+  _ => Left (FaultUseAfterFree a)
 
 -- Only the storage is held. Its old bytes are available for skipped
 -- writes but never carry another credit for the children.
@@ -556,11 +542,10 @@ valueDropToKind VDUnshare    = DropUnshare
 public export
 dropToken : (nullable : Bool) -> Maybe (Addr Cells) -> Heap -> Either MachineFault Heap
 dropToken nullable Nothing h = if nullable then Right h else Left FaultDropNullToken
-dropToken _ (Just a) h = stateAt a h >>= \case
-  Token _ _    => Right (put a Dead h)
-  Dead         => Left (FaultDoubleFree a)
-  Live extra _ => Left (FaultBadFreeCount a (S extra))
-  Static _     => Left (FaultDropStatic a)
+dropToken _ (Just a) h = case tokenPayload a h of
+  Left (FaultUseAfterFree _) => Left (FaultDoubleFree a)
+  Left err => Left err
+  Right _ => Right (put a Dead h)
 
 -- Give up one credit: the owners left beside this one, or `Nothing` when it
 -- was the last and the storage goes. A static drop of a unique value was
@@ -608,7 +593,7 @@ release bound dk v h with (owns v)
     Dead                   => Left (FaultDoubleFree a)
   release bound dk _ h | Credit a = stateAt a h >>= \case
     Dead => Left (FaultDoubleFree a)
-    Token _ _ => Left (case dk of VDUnshare => FaultUseAfterFree a; VDFull => FaultDoubleFree a; VDUniqueDeep => FaultDoubleFree a)
+    Token _ _ => Left (case dk of VDUnshare => FaultUseAfterFree a; _ => FaultDoubleFree a)
     Static _ => case dk of VDFull => Right h; VDUnshare => Right h; VDUniqueDeep => Left (FaultDropStatic a)
     Live extra c => releaseCredit dk a extra h >>= \case
       (Nothing, h1) => free bound a c h1
@@ -623,25 +608,34 @@ dropVal dk v h = release (length h.objects) dk v h
 public export
 reuseCell : Maybe (Addr Cells) -> CtorTag -> List Field -> Heap -> Either MachineFault (Addr Cells, Heap)
 reuseCell Nothing tag fs h = Right (allocate (Cell tag fs) h)
-reuseCell (Just a) tag fs h = case tokenPayload a h of
-  Left err => Left err
-  Right _  => Right (a, put a (Live 0 (Cell tag fs)) h)
+reuseCell (Just a) tag fs h = tokenPayload a h $> (a, put a (Live 0 (Cell tag fs)) h)
 
 evalReset : ResetMode -> Value (TSum sid) -> Heap -> Either MachineFault (Value TReuseTok, Heap)
-evalReset ReleaseFields v h = do
-  (tok, detached) <- resetCell v h
-  case tok of
-    Nothing => Right (VToken Nothing, detached)
-    Just a  => do
-      (tag, fs) <- tokenPayload a detached
-      map (VToken tok,) (releaseAll (length detached.objects) (children (Cell tag fs)) detached)
--- The ownership checker proves slot coverage and provenance, including
--- projections passed through frames. All were demanded before detaching.
-evalReset (TakeFields sid cid) v h = do
-  (Just a, detached) <- resetCell v h | (Nothing, _) => Left FaultMissingToken
-  (tag, _) <- tokenPayload a detached
-  unless (tag == MkCtorTag sid cid) (Left (FaultWrongCell tag))
-  Right (VToken (Just a), detached)
+evalReset mode v h = do
+  (Just a, detached) <- resetCell v h
+    | (Nothing, rest) => case mode of
+        ReleaseFields => Right (VToken Nothing, rest)
+        TakeFields _ _ => Left FaultMissingToken
+  (tag, fs) <- tokenPayload a detached
+  case mode of
+    TakeFields s c => unless (tag == MkCtorTag s c) (Left (FaultWrongCell tag))
+    ReleaseFields => Right ()
+  -- Destinations are evaluator storage. Preserve the bytes for skipped
+  -- writes, never the address of a consumed slot or a second child credit.
+  (payload, stored) <- if any (\case Open _ => True; Whole _ => False) fs
+    then do (vs, next) <- settle fs detached
+            let saved = map Whole vs
+            Right (saved, put a (Token tag saved) next)
+    else Right (fs, detached)
+  case mode of
+    TakeFields _ _ => Right (VToken (Just a), stored)
+    ReleaseFields => map (VToken (Just a),) (releaseAll (length stored.objects) (children (Cell tag payload)) stored)
+  where
+    settle : List Field -> Heap -> Either MachineFault (List Val, Heap)
+    settle [] hp = Right ([], hp)
+    settle (Whole val :: rest) hp = map (mapFst (val ::)) (settle rest hp)
+    settle (Open slot :: rest) hp = takeHole slot hp >>= \(val,hp') =>
+      map (mapFst (val ::)) (settle rest hp')
 
 -- A successful expansion consumes one initializer per clear bit before
 -- the last hole across the 64 mask bits and preserves the entire suffix.
