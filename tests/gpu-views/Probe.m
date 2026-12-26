@@ -15,7 +15,7 @@ int main(int argc, char **argv) { @autoreleasepool {
   opts.mathMode = MTLMathModeSafe;
   id<MTLLibrary> lib = [gpu newLibraryWithSource:src options:opts error:NULL];
   assert(lib && queue);
-  for (NSString *name in @[@"simple",@"pair",@"ordered",@"narrow",@"reverse",@"skip",@"wide",@"relu",@"clamp",@"ratios"]) {
+  for (NSString *name in @[@"simple",@"pair",@"ordered",@"narrow",@"reverse",@"skip",@"wide",@"relu",@"clamp",@"ratios",@"empty"]) {
     id<MTLFunction> fn = [lib newFunctionWithName:name];
     id<MTLComputePipelineState> p = [gpu newComputePipelineStateWithFunction:fn error:NULL];
     assert(p);
@@ -28,7 +28,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     for (int i=0; i<128; ++i) {
       x[i] = order || wide ? 1 : 1 + 0x1p-23f;
       w[i] = order || act ? 0 : wide ? (i < 33 ? 0x1p25f : -0x1p25f) : 1 - 0x1p-23f;
-      b[i] = order ? 0 : wide ? 1 : -1;
+      b[i] = order ? 0 : wide ? 1 : [name isEqual:@"empty"] ? -0.0f : -1;
       extra[i] = 7;
       if (wide) want[i] = 1;
     }

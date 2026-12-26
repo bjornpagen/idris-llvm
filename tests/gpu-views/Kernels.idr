@@ -37,6 +37,6 @@ main = do
   let conv = \nm,w,c,o,k => directConv2dBiasActGraph nm 1 w c o 1 k 0 0 1 1 ActLinear
       up = \nm,c,o,s => directConvTranspose2dBiasConcatGraph nm 1 1 1 1 c o s
       cases = [conv "simple" 1 1 1 1, conv "pair" 2 1 2 1, conv "ordered" 3 8 2 2,
-               conv "narrow" 1 1 4 1, up "reverse" 1 1 0, up "skip" 1 1 1, up "wide" 2 33 0,
+               conv "narrow" 1 1 4 1, up "reverse" 1 1 0, up "skip" 1 1 1, up "wide" 2 33 0, conv "empty" 1 0 1 1,
                biasActGraph "relu" 1 2 ActRelu, biasActGraph "clamp" 1 2 ActReluClamp01, quotients]
   either die putStr (traverse plan cases >>= mapFst show . emitMetal)

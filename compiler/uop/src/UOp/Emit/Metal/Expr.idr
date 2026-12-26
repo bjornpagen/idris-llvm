@@ -50,11 +50,10 @@ reinterpret _ dst _ x = "as_type<" ++ mslType dst ++ ">(" ++ x ++ ")"
 -- Extensions select the interpretation of the source bits independently
 -- of their storage type. Reinterpret at the original width before Metal
 -- can promote a narrow operand.
-wordView : Signedness -> UOpId -> Ty -> Either MetalFault (String -> String)
-wordView sign _ (TInt w stored) =
-  if sign == stored then Right id
-  else Right (reinterpret (TInt w stored) (TInt w sign) BitcastIntSign)
-wordView _ u t = Left (MetalIntegerOperand u t)
+wordView : Signedness -> UOpId -> Ty -> String -> Either MetalFault String
+wordView sign _ (TInt w stored) x =
+  Right (if sign == stored then x else reinterpret (TInt w stored) (TInt w sign) BitcastIntSign x)
+wordView _ u t _ = Left (MetalIntegerOperand u t)
 
 emitAluExpr : MetalState -> UOpNode -> AluOp -> Either MetalFault String
 emitAluExpr st nd op =
@@ -64,6 +63,7 @@ emitAluExpr st nd op =
       two : String -> String -> String -> Either MetalFault String
       two = \s, a, b => Right ("(" ++ a ++ " " ++ s ++ " " ++ b ++ ")")
       call = \f, a, b => one f (a ++ ", " ++ b)
+      cmp = \s, a, b => two s ("::idris_cmp(" ++ a ++ ", " ++ b ++ ")") "0"
       -- Arithmetic sign operations can flush subnormal inputs with either sign.
       neg = \x => if ty == TF32 then "as_type<float>(as_type<uint>(" ++ x ++ ") ^ 0x80000000u)"
                   else "as_type<" ++ mslType ty ++ ">(ushort(as_type<ushort>(" ++ x ++ ") ^ 0x8000u))"
@@ -92,15 +92,15 @@ emitAluExpr st nd op =
     (AluFDiv, [a,b]) => divide a b
     (AluURem, [a,b]) => two "%" a b
     (AluEq, [a,b])   => two "==" a b
-    (AluFEq, [a,b])  => two "==" a b
+    (AluFEq, [a,b])  => cmp "==" a b
     (AluNe, [a,b])   => two "!=" a b
-    (AluFNe, [a,b])  => two "!=" a b
+    (AluFNe, [a,b])  => cmp "!=" a b
     (AluSLt, [a,b])  => two "<" a b
     (AluULt, [a,b])  => two "<" a b
-    (AluFLt, [a,b])  => two "<" a b
+    (AluFLt, [a,b])  => cmp "<" a b
     (AluSLe, [a,b])  => two "<=" a b
     (AluULe, [a,b])  => two "<=" a b
-    (AluFLe, [a,b])  => two "<=" a b
+    (AluFLe, [a,b])  => cmp "<=" a b
     (AluFPow, [a,b]) => call "pow" a b
     (AluRotl, [a,b]) => call "rotate" a b
     (AluMulHi, [a,b]) => call "mulhi" a b
@@ -145,14 +145,11 @@ indexExpr st (Address base [] []) = nameOf st base ++ "[0]"
 indexExpr st (Address base origins terms) =
   let word = \u => "ulong(" ++ nameOf st u ++ ")"
       term = \(i, stride) => word i ++ " * " ++ word stride
-      linear = joinBy " + " (map word origins ++ map term terms)
+      linear = joinBy " + " (foldr ((::) . word) (map term terms) origins)
   in nameOf st base ++ "[" ++ linear ++ "]"
 
-public export
-emitExpressionM : IndexedGraph -> Nat -> UOpNode -> MetalState -> Either MetalFault MetalState
-emitExpressionM ig indent nd st =
-  if isEmitted st nd.nodeId then Right st
-  else
+bindExpressionM : IndexedGraph -> Nat -> UOpNode -> MetalState -> Either MetalFault MetalState
+bindExpressionM ig indent nd st =
     let nm = mslType nd.ty
         vn   = "v" ++ show nd.nodeId
         bindDecl : String -> MetalState
@@ -165,24 +162,22 @@ emitExpressionM ig indent nd st =
          InstAlu AluEuclidDiv => euclid indent nd False st
          InstAlu AluEuclidMod => euclid indent nd True st
          InstAlu op => bindDecl <$> emitAluExpr st nd op
-         InstCast cop =>
-           case nd.src of
-             [s0] => do
-               srcTy <- mapFst MetalDevice (valueTyM ig s0)
-               let x = nameOf st s0
-                   convert = \v => bindDecl ("static_cast<" ++ nm ++ ">(" ++ v ++ ")")
-               case cop of
-                 CastBitcast => case decideBitcast srcTy nd.ty of
-                   Just ok => Right (bindDecl (reinterpret srcTy nd.ty ok x))
-                   Nothing => Left (MetalDevice (BadBitcast nd.nodeId srcTy nd.ty))
-                 CastZExt => (\view => convert (view x)) <$> wordView Unsigned s0 srcTy
-                 CastSExt => (\view => convert (view x)) <$> wordView Signed s0 srcTy
-                 _ => Right (convert x)
-             _ => Left (metalArity nd)
-         InstWhere =>
-           case nd.src of
-             [c, t, f] => Right (bindDecl ("select(" ++ nameOf st f ++ ", " ++ nameOf st t ++ ", " ++ nameOf st c ++ ")"))
-             _         => Left (metalArity nd)
+         InstCast cop => do
+           let [s0] = nd.src | _ => Left (metalArity nd)
+           srcTy <- mapFst MetalDevice (valueTyM ig s0)
+           let x = nameOf st s0
+               convert = \v => bindDecl ("static_cast<" ++ nm ++ ">(" ++ v ++ ")")
+               extend = \sign => convert <$> wordView sign s0 srcTy x
+           case cop of
+             CastBitcast => case decideBitcast srcTy nd.ty of
+               Just ok => Right (bindDecl (reinterpret srcTy nd.ty ok x))
+               Nothing => Left (MetalDevice (BadBitcast nd.nodeId srcTy nd.ty))
+             CastZExt => extend Unsigned
+             CastSExt => extend Signed
+             _ => Right (convert x)
+         InstWhere => do
+           let [c, t, f] = nd.src | _ => Left (metalArity nd)
+           Right (bindDecl ("select(" ++ nameOf st f ++ ", " ++ nameOf st t ++ ", " ++ nameOf st c ++ ")"))
          InstArrayView _ => do
            view <- mapFst MetalDevice (gpuView ig nd.nodeId)
            pure (bindVar nd.nodeId (nameOf st view.base) st)
@@ -192,17 +187,22 @@ emitExpressionM ig indent nd st =
            pure (bindDecl (indexExpr st addr))
          _ => Left (MetalDevice (UnsupportedOp nd.nodeId nd.op))
 
+-- Anchored statements may already have a binding. Recipe demand has
+-- checked this before descending into the operands of each missing node.
+public export
+emitExpressionM : IndexedGraph -> Nat -> UOpNode -> MetalState -> Either MetalFault MetalState
+emitExpressionM ig indent nd st =
+  if isEmitted st nd.nodeId then Right st else bindExpressionM ig indent nd st
+
 export
 demandM : FnGraph -> IndexedGraph -> Nat -> List UOpId -> MetalState -> Either MetalFault MetalState
-demandM fg ig indent = demandGpu MetalDevice fg ig isEmitted (emitExpressionM ig indent)
+demandM fg ig indent = demandGpu MetalDevice fg ig isEmitted (bindExpressionM ig indent)
 
 public export
 emitStmtsSpanM : IndexedGraph -> List UOpId -> Nat ->
                  (UOpNode -> Nat -> MetalState -> Either MetalFault MetalState) ->
                  MetalState -> Either MetalFault MetalState
-emitStmtsSpanM ig stmts indent emitStmtFn st0 = foldlM step st0 stmts
-  where
-    step : MetalState -> UOpId -> Either MetalFault MetalState
-    step st sid = do
-      Just n <- pure (findNodeM ig sid) | Nothing => Left (MetalDevice (MissingStatement sid))
-      emitStmtFn n indent st
+emitStmtsSpanM ig stmts indent emitStmtFn st0 =
+  foldlM (\st, sid => do
+    Just n <- pure (findNodeM ig sid) | Nothing => Left (MetalDevice (MissingStatement sid))
+    emitStmtFn n indent st) st0 stmts

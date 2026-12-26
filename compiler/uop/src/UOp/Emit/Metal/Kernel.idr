@@ -248,7 +248,8 @@ appendKernel u (spec, dot, text) =
       Metal4CoopMatrix => {matrix := True, mpp := True} next
       _ => {matrix := True} next
     _ => let divides = \n => n.ty /= TF16 && (n.instr == InstAlu AluFDiv || n.instr == InstAlu AluRecip)
-         in {scalar := u.scalar || any (isFloatTy . (.ty)) spec.body.nodes,
+         in {scalar := u.scalar || any (isFloatTy . (.ty)) spec.body.nodes ||
+                       any (any (isFloatTy . (.argTy)) . (.args)) spec.body.regions,
              dot := u.dot || dot, division := u.division || any divides spec.body.nodes} next
 
 -- Metal can flush inputs and results. At biased exponent 26 even half
@@ -284,13 +285,26 @@ scalarMath = """
   // The involution orders signed zeros and subnormals. The group step
   // sees only numbers because each lane starts at the admitted infinite seed.
   inline int idris_order(int x) { return x < 0 ? x ^ 0x7fffffff : x; }
+  template<class T> int idris_key(T a) {
+      using U = conditional_t<sizeof(T) == 4, uint, ushort>;
+      return idris_order(as_type<int>(uint(as_type<U>(a)) << (32 - 8 * sizeof(T))));
+  }
+  // Predicates equate both zeros. Unordered satisfies only != among
+  // the four predicates emitted here. No FP comparison can flush an input.
+  template<class T> int idris_cmp(T a, T b) {
+      int x = idris_key(a), y = idris_key(b), inf = idris_key(T(INFINITY));
+      if (min(x, y) < ~inf || max(x, y) > inf) return 2;
+      x += int(x < 0);
+      y += int(y < 0);
+      return int(x > y) - int(x < y);
+  }
   template<class T> T idris_limit(T a, T b, bool low) {
-      int x = as_type<int>(float(a)), y = as_type<int>(float(b));
-      return (uint(x) << 1) > 0xff000000u ? b :
-             (uint(y) << 1) > 0xff000000u || (idris_order(x) < idris_order(y)) == low ? a : b;
+      int x = idris_key(a), y = idris_key(b), inf = idris_key(T(INFINITY));
+      if (x < ~inf || x > inf) return b;
+      return y < ~inf || y > inf || (x < y) == low ? a : b;
   }
   inline float idris_group(float a, bool low) {
-      int i = idris_order(as_type<int>(a));
+      int i = idris_key(a);
       return as_type<float>(idris_order(low ? simd_min(i) : simd_max(i)));
   }
   // Scale by an even power so sqrt can return a normal at the declared
