@@ -230,14 +230,14 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                mtops <- traverse (\m => methName m.nameVal >>= inCurrentNS) (methods cdata)
                idx <- resolveName impName
                let (_ ** (size, given, target)) = openType (writtenArity impTyc) env impTyc
-               let args = snd (getFnArgs target)
+               let args = getArgs target
                defs <- get Ctxt
-               let result = resultAt zero [] args (embed conty)
+               let ctor = constructorAt args (embed conty)
+               let result = resultAt ctor
                True <- convert defs given target result
                     | False => throw (CantConvert vfc (gamma defs) given target result)
-               fields <- overFields zero [] args
-                            (map (implField (methods cdata) idx imps (weakenNs size nest) given) (fieldBinders args conty))
-                            (embed conty)
+               fields <- overFields ctor
+                            (map (implField (methods cdata) idx imps (weakenNs size nest) given) (fieldBinders ctor))
                let ilhs = impsApply (IVar EmptyFC impName)
                                     (map (\x => (x, IBindVar vfc x)) imps)
                let irhs = foldl (\ f, field => field f) (IVar vfc (iconstructor cdata)) fields
@@ -293,17 +293,6 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
         = do n' <- resolveName n
              pure (Resolved n', (Nothing, nestedIn $ \fn, nt =>
                       applyToFull (virtualiseFC ifc) (Ref (virtualiseFC ifc) nt (Resolved n')) env))
-
-    -- The arguments of a method's field, which its function is given
-    getArgs : Term vs -> List (Name, RigCount, PiInfo RawImp)
-    getArgs (Bind _ x (Pi _ c p _) sc) = (x, c, forgetDef p) :: getArgs sc
-    getArgs _ = []
-
-    -- The constructor's arguments that are fields
-    fieldBinders : List (Term scope) -> Term vs -> List (Name, RigCount, PiInfo RawImp)
-    fieldBinders target (Bind _ x (Pi _ c p _) sc)
-        = maybe ((x, c, forgetDef p) ::) (const id) (standsFor sc target) (fieldBinders target sc)
-    fieldBinders _ _ = []
 
     impsApply : RawImp -> List (Name, RawImp) -> RawImp
     impsApply fn [] = fn
@@ -363,14 +352,14 @@ elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named i
                 checkTerm idx InType [] nest given (ISearch vfc) (gnf given ty))
     implField declared _ imps _ given (meth, rig, _) field
         = do n <- inCurrentNS !(methName meth)
-             ty <- apart imps (map fst (getArgs field)) field
+             ty <- apart imps (map fst (fieldBinders (constructorAt [] field))) field
              let treq = findBy (\m => m.totReq <* guard (dropNS m.nameVal == meth)) declared
              let opts = if isJust $ findTotality opts_in
                           then opts_in
                           else maybe opts_in (\t => Totality t :: opts_in) treq
              idx <- undefinedEntry vfc n
              declareType vars [] vfc vfc rig vis opts n idx given ty
-             let args = getArgs ty
+             let args = fieldBinders (constructorAt [] ty)
              let arg = mkLam args
                          (impsApply (applyTo (IVar EmptyFC n) args)
                                     (map (\i => (i, IVar vfc i)) imps))

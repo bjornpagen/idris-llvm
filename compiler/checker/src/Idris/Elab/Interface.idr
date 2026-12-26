@@ -4,6 +4,7 @@ module Idris.Elab.Interface
 
 import Core.Env
 import Core.Unify
+import Data.SortedMap as SM
 
 import Idris.REPL.Opts
 import Idris.Syntax
@@ -137,58 +138,66 @@ getMethDecl paramNames bound (c, nm, ty)
              else IPi fc r p mn arg (stripParams ps ret)
     stripParams ps ty = ty
 
-||| The interface's argument a binder of its constructor stands for: the one
-||| where the constructor's result has the binder. The result has no field, so
-||| for a field there is none. The constructor can bind fewer arguments than the
-||| interface, as elaborating a method's type can solve one.
-export
-standsFor : {0 vars, vs : Scope} -> Term (x :: vs) -> (target : List (Term vars)) -> Maybe (Term vars)
-standsFor sc target = go Z sc
+-- Only constructor parameters occur in the result. Index by binder position,
+-- adjusting under eta expansion. The right fold gives earlier hits precedence.
+argumentsAt : Nat -> Term vs -> List (Term vars) -> SM.SortedMap Nat (Term vars)
+argumentsAt _ _ [] = SM.empty
+argumentsAt n (Bind _ _ (Pi {}) sc) target = argumentsAt (S n) sc target
+argumentsAt n tm target = foldr (\ (r, arg), m => maybe m (\i => SM.insert i arg m) (position 0 r))
+                                SM.empty (zip (getArgs tm) target)
   where
-    -- An argument whose type starts with implicits is there eta expanded
-    isBinder : {0 inner : Scope} -> (lams, i : Nat) -> Term inner -> Bool
-    isBinder lams i (Bind _ _ (Lam {}) body) = isBinder (S lams) (S i) body
-    isBinder lams i tm
-        = case getFnArgs tm of
-               (Local _ _ idx _, args) => idx == i && length args == lams
-               _ => False
+    position : {0 inner : Scope} -> Nat -> Term inner -> Maybe Nat
+    position d (Bind _ _ (Lam {}) body) = position (S d) body
+    position d t = case getFnArgs t of
+      (Local _ _ i _, args) => minus (d + n) (S i) <$ guard (d <= i && i < d + n && length args == d)
+      _ => Nothing
 
-    go : {0 inner : Scope} -> Nat -> Term inner -> Maybe (Term vars)
-    go i (Bind _ _ (Pi {}) sc) = go (S i) sc
-    go i result = findBy (\ (r, arg) => arg <$ guard (isBinder Z i r))
-                         (zip (snd (getFnArgs result)) target)
-
-||| The constructor's result at the interface's arguments `target`.
 export
-resultAt : SizeOf dropped -> SubstEnv dropped vars -> (target : List (Term vars)) ->
-           Term (dropped ++ vars) -> Term vars
-resultAt s given target (Bind fc _ (Pi {}) sc)
-    = resultAt (suc s) (fromMaybe (Erased fc Placeholder) (standsFor sc target) :: given) target sc
-resultAt s given _ result = substs s given result
+data AppliedConstructor : Scope -> Type where
+  AppliedTo : Term vars -> SM.SortedMap Nat (Term vars) -> AppliedConstructor vars
 
-||| Gives each field of an interface's constructor, its parents and then its
-||| methods, to the function that has a use for it, at the interface's
-||| arguments `target`. A field's type is read at the values of the fields
-||| before it, and its function answers what the caller collects and how to
-||| make the field's value, which is made only where a later field's type
-||| mentions it.
 export
-overFields : SizeOf dropped -> SubstEnv dropped vars -> (target : List (Term vars)) ->
-             List (Term vars -> Core (a, Core (Term vars))) ->
-             Term (dropped ++ vars) -> Core (List a)
-overFields s given target fields (Bind _ _ (Pi _ _ _ ty) sc)
-    = case (standsFor sc target, fields) of
-           (Just arg, _) => overFields (suc s) (arg :: given) target fields sc
-           (Nothing, []) => throw (InternalError "An interface's constructor has more fields than its interface")
-           (Nothing, field :: fields) =>
-             do (got, value) <- field (substs s given ty)
-                rest <- case shrink sc (Drop Refl) of
-                             Just sc' => overFields s given target fields sc'
-                             Nothing => do val <- value
-                                           overFields (suc s) (val :: given) target fields sc
-                pure (got :: rest)
-overFields _ _ _ [] _ = pure []
-overFields _ _ _ _ _ = throw (InternalError "An interface's constructor has fewer fields than its interface")
+constructorAt : List (Term vars) -> Term vars -> AppliedConstructor vars
+constructorAt target tm = AppliedTo tm (argumentsAt 0 tm target)
+
+export
+fieldBinders : AppliedConstructor vars -> List (Name, RigCount, PiInfo RawImp)
+fieldBinders (AppliedTo tm args) = go 0 tm
+  where
+    go : Nat -> Term vs -> List (Name, RigCount, PiInfo RawImp)
+    go i (Bind _ x (Pi _ c p _) sc) =
+      maybe ((x, c, forgetDef p) ::) (const id) (SM.lookup i args) (go (S i) sc)
+    go _ _ = []
+
+export
+resultAt : AppliedConstructor vars -> Term vars
+resultAt (AppliedTo tm args) = go 0 zero [] tm
+  where
+    go : Nat -> SizeOf ds -> SubstEnv ds vars -> Term (ds ++ vars) -> Term vars
+    go i sz env (Bind fc _ (Pi {}) sc) =
+      go (S i) (suc sz) (fromMaybe (Erased fc Placeholder) (SM.lookup i args) :: env) sc
+    go _ sz env t = substs sz env t
+
+||| Visit parents then methods. Dropping an unused field preserves the indices
+||| of later binders, so both paths advance one original constructor position.
+export
+overFields : AppliedConstructor vars -> List (Term vars -> Core (a, Core (Term vars))) -> Core (List a)
+overFields (AppliedTo tm args) fields = go 0 zero [] fields tm
+  where
+    go : Nat -> SizeOf ds -> SubstEnv ds vars ->
+         List (Term vars -> Core (a, Core (Term vars))) -> Term (ds ++ vars) -> Core (List a)
+    go i sz env fs (Bind _ _ (Pi _ _ _ ty) sc) = case (SM.lookup i args, fs) of
+      (Just arg, _) => go (S i) (suc sz) (arg :: env) fs sc
+      (Nothing, []) => throw (InternalError "An interface's constructor has more fields than its interface")
+      (Nothing, field :: rest) => do
+        (got, value) <- field (substs sz env ty)
+        more <- case shrink sc (Drop Refl) of
+          Just sc' => go (S i) sz env rest sc'
+          Nothing => do val <- value
+                        go (S i) (suc sz) (val :: env) rest sc
+        pure (got :: more)
+    go _ _ _ [] _ = pure []
+    go _ _ _ _ _ = throw (InternalError "An interface's constructor has fewer fields than its interface")
 
 -- Declares the function that reads a field of an implementation, at the type
 -- the constructor gives the field, and defines it. Its value is the function
@@ -386,16 +395,16 @@ elabInterface {vars} ifc def_vis env nest constraints iname params dets mcon bod
                   | Nothing => throw (UndefinedName ifc conName)
              let fields = length hints + length methSigs
              let (own ** (_, ps, fieldTys)) = openType (writtenArity conty `minus` fields) Env.empty conty
+             let result = resultAt (constructorAt [] fieldTys)
              let given : PiInfo (Term (own ++ Scope.empty)) -> Env Term (Interface.constructorBindName :: own ++ Scope.empty)
-                 given info = Pi vfc top info (resultAt zero [] [] fieldTys) :: ps
+                 given info = Pi vfc top info result :: ps
              -- Methods have same visibility as data declaration
              let vis = collapseDefault def_vis
-             ignore $ overFields zero [] []
+             ignore $ overFields (constructorAt [] (weaken fieldTys))
                         (map (constraintHint vfc env nest vis iname conName
                                              (map fst hints) methNames (given Explicit)) hints ++
                          map (methodFunction env nest vis conName bindNames params (given AutoImplicit))
                              (zip bindNames methSigs))
-                        (weaken fieldTys)
              traverse_ (\n => do mn <- inCurrentNS n
                                  setFlag vfc mn Inline
                                  setFlag vfc mn TCInline
