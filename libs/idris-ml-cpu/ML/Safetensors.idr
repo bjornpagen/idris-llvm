@@ -16,6 +16,7 @@ import Data.Fin.Properties
 import Data.List
 import Data.Nat
 import Data.Nat.Order.Properties
+import Data.SortedMap as SM
 import Data.String
 import Language.JSON
 import Linear.Bytes
@@ -43,15 +44,26 @@ Show TensorMeta where
   show m = m.name ++ " : " ++ m.dtype ++ " " ++ show m.shape ++
            " [" ++ show m.byteStart ++ ", " ++ show m.byteEnd ++ ")"
 
-||| Parsed `.safetensors` file holding its immutable backing bytes, the byte
-||| offset where tensor payload storage begins (`8 + hdrLen`), and the parsed
-||| tensor directory.
-public export
-record SafetensorsFile where
-  constructor MkSafetensorsFile
-  source   : SourceBytes
-  dataBase : Nat
-  tensors  : List TensorMeta
+||| Only the parser pairs the directory in header order with its name index.
+||| Both refer to the same entries and the same immutable payload.
+export
+data SafetensorsFile = MkSafetensorsFile SourceBytes Nat (List TensorMeta) (SM.SortedMap String TensorMeta)
+
+namespace SafetensorsFile
+  export source : SafetensorsFile -> SourceBytes
+  source (MkSafetensorsFile sb _ _ _) = sb
+  export (.source) : SafetensorsFile -> SourceBytes
+  (.source) = source
+
+  export dataBase : SafetensorsFile -> Nat
+  dataBase (MkSafetensorsFile _ base _ _) = base
+  export (.dataBase) : SafetensorsFile -> Nat
+  (.dataBase) = dataBase
+
+  export tensors : SafetensorsFile -> List TensorMeta
+  tensors (MkSafetensorsFile _ _ entries _) = entries
+  export (.tensors) : SafetensorsFile -> List TensorMeta
+  (.tensors) = tensors
 
 ||| Decoded FP32 tensor widened losslessly to IEEE-754 `Double`s.
 public export
@@ -69,11 +81,7 @@ shapeElements = foldl (*) 1
 ||| Look up a tensor directory entry by exact name.
 export
 findTensor : SafetensorsFile -> String -> Maybe TensorMeta
-findTensor st target = go st.tensors
-  where
-    go : List TensorMeta -> Maybe TensorMeta
-    go [] = Nothing
-    go (m :: ms) = if m.name == target then Just m else go ms
+findTensor (MkSafetensorsFile _ _ _ byName) target = SM.lookup target byName
 
 ||| Number of tensors recorded in the header (excluding `__metadata__`).
 export
@@ -167,24 +175,16 @@ decodeF32Bytes b0 b1 b2 b3 =
 -- Header parsing
 ------------------------------------------------------------------------------
 
-byteAt0 : SourceBytes -> Nat -> Bits8
-byteAt0 sb i = case checkIndex sb.len i of
-  Just fi => index1 sb.bytes fi
-  Nothing => 0
-
-readU64LE : SourceBytes -> Nat -> Maybe Bits64
-readU64LE sb off = case checkIndex sb.len (off + 7) of
-  Nothing => Nothing
-  Just _  =>
-    let b : Nat -> Bits64
-        b k = cast (byteAt0 sb (off + k))
-        lo = prim__or_Bits64
-               (prim__or_Bits64 (b 0) (prim__shl_Bits64 (b 1) 8))
-               (prim__or_Bits64 (prim__shl_Bits64 (b 2) 16) (prim__shl_Bits64 (b 3) 24))
-        hi = prim__or_Bits64
-               (prim__or_Bits64 (prim__shl_Bits64 (b 4) 32) (prim__shl_Bits64 (b 5) 40))
-               (prim__or_Bits64 (prim__shl_Bits64 (b 6) 48) (prim__shl_Bits64 (b 7) 56))
-    in Just (prim__or_Bits64 lo hi)
+-- The little-endian length occupies the first eight bytes. Establish the
+-- bound once, then accumulate from the most significant byte down.
+headerLength : (sb : SourceBytes) -> (0 fits : LTE 8 sb.len) -> Bits64
+headerLength sb fits = go 8 fits 0
+  where
+    go : (n : Nat) -> (0 _ : LTE n sb.len) -> Bits64 -> Bits64
+    go Z _ acc = acc
+    go (S i) ok acc =
+      let b = index1 sb.bytes (natToFinLT i {prf = ok})
+      in go i (lteSuccLeft ok) (prim__or_Bits64 (prim__shl_Bits64 acc 8) (cast b))
 
 parseJsonNat : String -> JSON -> Either String Nat
 parseJsonNat ctx (JNumber x) =
@@ -228,39 +228,30 @@ parseTensorEntry dataBase fileLen (name, obj) = do
     else Left (name ++ ": data_offsets [" ++ show bStart ++ ", " ++ show bEnd ++
                "] exceed file length " ++ show fileLen ++ " (dataBase=" ++ show dataBase ++ ")")
 
-parseHeaderEntries : Nat -> Nat -> List (String, JSON) -> List TensorMeta -> Either String (List TensorMeta)
-parseHeaderEntries _ _ [] acc = Right (reverse acc)
-parseHeaderEntries dataBase fileLen ((k, v) :: rest) acc =
-  if k == "__metadata__"
-    then parseHeaderEntries dataBase fileLen rest acc
-    else do
-      when (any (\m => m.name == k) acc) (Left ("duplicate tensor " ++ k))
-      meta <- parseTensorEntry dataBase fileLen (k, v)
-      parseHeaderEntries dataBase fileLen rest (meta :: acc)
-
 ||| Parse a `.safetensors` archive already loaded into immutable `SourceBytes`.
 export
 parseSafetensors : SourceBytes -> Either String SafetensorsFile
 parseSafetensors sb = do
-  Just hdrLen64 <- pure (readU64LE sb 0)
-    | Nothing => Left ("safetensors file too short (" ++ show sb.len ++ " bytes; need >= 8)")
-  if hdrLen64 > 0x7FFFFFFF
-    then Left ("safetensors JSON header too large: " ++ show hdrLen64 ++ " bytes")
-    else do
-      let hdrLen : Nat = cast hdrLen64
-      let dataBase : Nat = 8 + hdrLen
-      if dataBase > sb.len
-        then Left ("safetensors header length " ++ show hdrLen ++
-                   " exceeds file length " ++ show sb.len)
-        else do
-          let hdrStr = sliceUtf8 sb 8 (cast hdrLen)
-          Just root <- pure (Language.JSON.parse hdrStr)
-            | Nothing => Left "safetensors header is not valid JSON"
-          case root of
-            JObject fields => do
-              metas <- parseHeaderEntries dataBase sb.len fields []
-              Right (MkSafetensorsFile sb dataBase metas)
-            _ => Left "safetensors JSON header root must be an object"
+  Yes fits <- pure (isLTE 8 sb.len)
+    | No _ => Left ("safetensors file too short (" ++ show sb.len ++ " bytes; need >= 8)")
+  let hdrLen64 = headerLength sb fits
+  when (hdrLen64 > 0x7FFFFFFF) (Left ("safetensors JSON header too large: " ++ show hdrLen64 ++ " bytes"))
+  let hdrLen : Nat = cast hdrLen64
+      base = 8 + hdrLen
+  when (base > sb.len) (Left ("safetensors header length " ++ show hdrLen ++ " exceeds file length " ++ show sb.len))
+  Just root <- pure (Language.JSON.parse (sliceUtf8 sb 8 (cast hdrLen)))
+    | Nothing => Left "safetensors header is not valid JSON"
+  JObject fields <- pure root | _ => Left "safetensors JSON header root must be an object"
+  directory base fields [] SM.empty
+  where
+    directory : Nat -> List (String, JSON) -> List TensorMeta -> SM.SortedMap String TensorMeta ->
+                Either String SafetensorsFile
+    directory base [] rev byName = Right (MkSafetensorsFile sb base (reverse rev) byName)
+    directory base (("__metadata__", _) :: rest) rev byName = directory base rest rev byName
+    directory base (field@(key, _) :: rest) rev byName = do
+      Nothing <- pure (SM.lookup key byName) | Just _ => Left ("duplicate tensor " ++ key)
+      meta <- parseTensorEntry base sb.len field
+      directory base rest (meta :: rev) (SM.insert key meta byName)
 
 ||| Read and parse a `.safetensors` file from disk via `Linear.Bytes.fileBytes`.
 export
@@ -330,12 +321,16 @@ decodeF32Checked st meta n = do
                           show (absStart + 4 * n) ++ ") exceeds file size " ++ show st.source.len)
             Yes fits => Right (decodeF32Vector st.source absStart n fits)
 
+requireTensor : SafetensorsFile -> String -> Either String TensorMeta
+requireTensor st name = case findTensor st name of
+  Nothing => Left ("safetensors: missing tensor '" ++ name ++ "'")
+  Just meta => Right meta
+
 ||| Load an `"F32"` tensor by name, returning `(shape, (n ** Vector n Double))`.
 export
 loadF32Tensor : SafetensorsFile -> (name : String) -> Either String (List Nat, DPair Nat (\n => Vector n Double))
 loadF32Tensor st name = do
-  Just meta <- pure (findTensor st name)
-    | Nothing => Left ("safetensors: missing tensor '" ++ name ++ "'")
+  meta <- requireTensor st name
   let n = shapeElements meta.shape
   vec <- decodeF32Checked st meta n
   Right (meta.shape, (n ** vec))
@@ -344,11 +339,8 @@ loadF32Tensor st name = do
 export
 loadF32TensorRec : SafetensorsFile -> (name : String) -> Either String F32Tensor
 loadF32TensorRec st name = do
-  Just meta <- pure (findTensor st name)
-    | Nothing => Left ("safetensors: missing tensor '" ++ name ++ "'")
-  let n = shapeElements meta.shape
-  vec <- decodeF32Checked st meta n
-  Right (MkF32Tensor meta.shape n vec)
+  (dims, (n ** vec)) <- loadF32Tensor st name
+  Right (MkF32Tensor dims n vec)
 
 ||| Load an `"F32"` tensor and verify that its shape matches `expectedShape`
 ||| exactly, returning a `Vector` statically sized to `shapeElements expectedShape`.
@@ -356,8 +348,7 @@ export
 loadF32TensorExact : SafetensorsFile -> (name : String) -> (expectedShape : List Nat) ->
                      Either String (Vector (shapeElements expectedShape) Double)
 loadF32TensorExact st name expectedShape = do
-  Just meta <- pure (findTensor st name)
-    | Nothing => Left ("safetensors: missing tensor '" ++ name ++ "'")
+  meta <- requireTensor st name
   if meta.shape /= expectedShape
     then Left (name ++ ": expected shape " ++ show expectedShape ++ ", got " ++ show meta.shape)
     else decodeF32Checked st meta (shapeElements expectedShape)
@@ -368,8 +359,7 @@ export
 loadF32TensorSized : SafetensorsFile -> (name : String) -> (expectedLen : Nat) ->
                      Either String (List Nat, Vector expectedLen Double)
 loadF32TensorSized st name expectedLen = do
-  Just meta <- pure (findTensor st name)
-    | Nothing => Left ("safetensors: missing tensor '" ++ name ++ "'")
+  meta <- requireTensor st name
   if shapeElements meta.shape /= expectedLen
     then Left (name ++ ": expected " ++ show expectedLen ++ " elements, got shape " ++ show meta.shape)
     else do
