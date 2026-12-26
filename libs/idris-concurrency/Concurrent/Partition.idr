@@ -33,6 +33,8 @@ data Output : (0 epoch : Type) -> (0 lo, hi : Nat) -> Type where
 export
 data Written : (0 epoch : Type) -> (0 lo, hi : Nat) -> (0 answer : List b) -> Type where
   Filled : (ys : List b) -> (0 exact : endAt lo ys = hi) -> Written epoch lo hi ys
+  Joined : (1 left : Written epoch lo mid xs) -> (1 right : Written epoch mid hi ys) ->
+           Written epoch lo hi (xs ++ ys)
 
 export
 split : (1 dest : Output epoch lo hi) -> (0 cut : Nat) ->
@@ -43,16 +45,23 @@ split Vacant cut left right = Vacant # Vacant
 export
 join : (1 left : Written epoch lo mid xs) -> (1 right : Written epoch mid hi ys) ->
        Written epoch lo hi (xs ++ ys)
-join (Filled xs Refl) (Filled ys end) =
-  Filled (xs ++ ys) (trans (adjacent _ xs ys) end)
+join = Joined
 
 export
 write : (1 dest : Output epoch lo hi) -> (xs : List b) ->
         (0 exact : endAt lo xs = hi) -> Written epoch lo hi xs
 write Vacant xs exact = Filled xs exact
 
+-- Append each slice once. Joining a growing left prefix must not copy it.
+data Drained b = Rows (List b)
+
+drain : {0 xs : List b} -> (1 receipt : Written epoch lo hi xs) -> List b -> Drained b
+drain (Filled ys _) [] = Rows ys
+drain (Filled ys _) rest = Rows (ys ++ rest)
+drain (Joined l r) rest = let Rows ys = drain r rest in drain l ys
+
 export
 withOutput : {0 size : Nat} -> {0 answer : List b} ->
              (1 fill : (0 epoch : Type) -> (1 dst : Output epoch 0 size) ->
                        Written epoch 0 size answer) -> List b
-withOutput fill = let Filled ys _ = fill () Vacant in ys
+withOutput fill = let Rows ys = drain (fill () Vacant) [] in ys

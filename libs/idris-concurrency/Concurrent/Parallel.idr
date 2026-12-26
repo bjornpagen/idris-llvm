@@ -3,6 +3,7 @@
 module Concurrent.Parallel
 
 import public Concurrent.Partition
+import Data.List
 
 %default total
 
@@ -26,29 +27,16 @@ mapSlice : (f : a -> b) -> (xs : List a) ->
 mapSlice f xs dst = write dst (map f xs) (outputSize _ f xs)
 
 export
-0 orderedJoin : (f : a -> b) -> (xs, ys : List a) ->
-                map f (xs ++ ys) = map f xs ++ map f ys
-orderedJoin f [] ys = Refl
-orderedJoin f (x :: xs) ys = cong (f x ::) (orderedJoin f xs ys)
-
--- Equality transport consumes the original capability once.
-align : (0 eq : hi = limit) -> (1 out : Output epoch lo hi) -> Output epoch lo limit
-align Refl out = out
-
-finish : (0 bound : hi = limit) -> (0 exact : answer = expected) ->
-         (1 out : Written epoch lo hi answer) -> Written epoch lo limit expected
-finish Refl Refl out = out
-
-export
 mapSchedule : (f : a -> b) -> Schedule xs ->
               (1 dst : Output epoch lo (endAt lo xs)) ->
               Written epoch lo (endAt lo xs) (map f xs)
 mapSchedule f (Slice xs) dst = mapSlice f xs dst
 mapSchedule {lo} f (Beside {xs} {ys} x y) dst =
-  let left # right = Concurrent.Partition.split (align (adjacent lo xs ys) dst)
-                           (endAt lo xs) (through lo xs) (through (endAt lo xs) ys)
-  in finish (sym (adjacent lo xs ys)) (sym (orderedJoin f xs ys))
-            (join (mapSchedule f x left) (mapSchedule f y right))
+  rewrite adjacent lo xs ys in
+  rewrite mapAppend f xs ys in
+  let left # right = Concurrent.Partition.split (rewrite sym (adjacent lo xs ys) in dst)
+                          (endAt lo xs) (through lo xs) (through (endAt lo xs) ys)
+  in join (mapSchedule f x left) (mapSchedule f y right)
 
 ||| Preserve the user-specified fold order, including for floating point.
 export
