@@ -506,23 +506,6 @@ mutual
       updateUsage _ ty = ty
 
 
-  ||| A solved metavariable applied to its arguments, as the term its
-  ||| solution makes of them: each argument the solution abstracts
-  ||| substituted, and the rest applied to what that leaves.
-  expandMeta : {vars : _} ->
-               FC -> ClosedTerm -> List (Term vars) -> Term vars
-  expandMeta fc fn args = substMeta (embed fn) args zero Subst.empty
-    where
-      substMeta : {drop, vs : _} ->
-                  Term (drop ++ vs) -> List (Term vs) ->
-                  SizeOf drop -> SubstEnv drop vs ->
-                  Term vs
-      substMeta (Bind bfc n (Lam _ c e ty) sc) (a :: as) drop env
-          = substMeta sc as (suc drop) (a :: env)
-      substMeta (Bind bfc n (Let _ c val ty) sc) as drop env
-          = substMeta (subst val sc) as drop env
-      substMeta rhs as drop env = apply fc (substs drop env rhs) as
-
   -- An application whose head is no such unknown: asked once for a spine.
   lcheckApp : {vars : _} -> {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
               RigCount -> Env Term vars -> FC -> Term vars -> Term vars -> Core (Term vars, Glued vars, Usage vars)

@@ -5,6 +5,7 @@ module Core.Termination.CallGraph
 import Core.Case.CaseTree
 import Core.Context.Log
 import Core.Env
+import Core.GetType
 import Core.Normalise
 import Core.Normalise.Run
 import Core.Options
@@ -12,7 +13,6 @@ import Core.Value
 
 import Core.Termination.Positivity
 
-import Libraries.Data.List.SizeOf
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import Libraries.Data.SparseMatrix
@@ -511,21 +511,8 @@ mutual
   -- otherwise try to expand RHS meta
   compareNew rs ls s@(Meta n _ i args) t = do
     Just gdef <- lookupCtxtExact (Resolved i) (gamma defs) | _ => pure Unknown
-    let (PMDef _ [] body) = definition gdef | _ => pure Unknown
-    STerm _ tm <- treeOf body | _ => pure Unknown
-    sizeCompare (Solution :: rs) ls (substMeta (embed tm) args zero Subst.empty) t
-    where
-      -- The solution applied to the arguments: each one it abstracts
-      -- substituted, and the rest applied to what that leaves.
-      substMeta : {0 drop, vs : _} ->
-                  Term (drop ++ vs) -> List (Term vs) ->
-                  SizeOf drop -> SubstEnv drop vs ->
-                  Term vs
-      substMeta (Bind bfc n (Lam _ c e ty) sc) (a :: as) drop env
-          = substMeta sc as (suc drop) (a :: env)
-      substMeta (Bind bfc n (Let _ c val ty) sc) as drop env
-          = substMeta (subst val sc) as drop env
-      substMeta rhs as drop env = apply (getLoc s) (substs drop env rhs) as
+    Just tm <- metaSolution (definition gdef) | _ => pure Unknown
+    sizeCompare (Solution :: rs) ls (expandMeta (getLoc s) tm args) t
 
   -- Against a closed natural's literal, only a closed natural is smaller
   -- or the same, by its count, read at once (`literalCountIn`,

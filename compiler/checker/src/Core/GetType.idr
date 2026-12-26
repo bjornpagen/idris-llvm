@@ -8,6 +8,8 @@ import Core.Env
 import Core.Normalise
 import Core.Value
 
+import Libraries.Data.List.SizeOf
+
 %default covering
 
 -- Get the type of an already typechecked thing.
@@ -25,6 +27,21 @@ metaSolution (PMDef _ [] body)
     = do STerm _ fn <- treeOf body | _ => pure Nothing
          pure (Just fn)
 metaSolution _ = pure Nothing
+
+||| A solved metavariable applied to its arguments, as the term its
+||| solution makes of them: each argument the solution abstracts
+||| substituted, and the rest applied to what that leaves.
+export
+expandMeta : FC -> ClosedTerm -> List (Term vars) -> Term vars
+expandMeta fc fn args = substMeta (embed fn) args zero Subst.empty
+  where
+    substMeta : {0 drop : _} -> Term (drop ++ vars) -> List (Term vars) ->
+                SizeOf drop -> SubstEnv drop vars -> Term vars
+    substMeta (Bind bfc n (Lam _ c e ty) sc) (a :: as) drop env
+        = substMeta sc as (suc drop) (a :: env)
+    substMeta (Bind bfc n (Let _ c val ty) sc) as drop env
+        = substMeta (subst val sc) as drop env
+    substMeta rhs as drop env = apply fc (substs drop env rhs) as
 
 ||| What an unknown read from a file stands for, where this context has no
 ||| entry for it: the file names it and holds no type for it, so a reader of
