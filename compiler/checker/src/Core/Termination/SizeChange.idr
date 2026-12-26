@@ -76,6 +76,7 @@ import Data.List1
 import Data.Nat
 import Data.So
 import Data.SortedMap
+import Data.SortedSet
 import Data.Vect
 
 import Decidable.Equality
@@ -509,21 +510,6 @@ decreases : {len : Nat} -> Width len -> (g : BitGraph len) -> (left : Nat) -> (p
 decreases _ _ Z _ = False
 decreases w g (S left) p = decreasesGraph w p || decreases w g left (composeGraph w p g)
 
-total
-prependCalls : {m, len : Nat} -> {f, h : Fin m} -> Width len -> Walk len f h ->
-               List (Fin m, BitGraph len, CallPath) ->
-               List (k : Fin m ** Walk len f k) ->
-               List (k : Fin m ** Walk len f k)
-prependCalls _ _ [] todo = todo
-prependCalls w walk ((k, cg, cp) :: cs) todo =
-  (k ** andThen w walk (MkWalk cg cp)) :: prependCalls w walk cs todo
-
-total
-initialTodo : {m, len : Nat} -> {f : Fin m} ->
-              List (Fin m, BitGraph len, CallPath) -> List (k : Fin m ** Walk len f k)
-initialTodo [] = []
-initialTodo ((k, cg, cp) :: cs) = (k ** MkWalk cg cp) :: initialTodo cs
-
 ||| Explore all walks from `f` inside its SCC, shorter ones first, passing over
 ||| each that covers one met at the same function. See module header for the
 ||| proof that this preserves the exact Lee-Jones-Ben-Amram verdict. The walks
@@ -539,7 +525,7 @@ search _ _ _ _ _ [] _ _ [] = Decreasing
 search {room} cap w f out met fresh@(_ :: more) since (Access rec) [] =
   search cap w f out met [] Refl
          (rec room (rewrite sym since in LTESucc (rewrite plusCommutative (length more) room in lteAddRight room)))
-         (foldl (\todo, (h ** walk) => prependCalls w walk (index1 out h) todo) [] fresh)
+         (foldl (\todo, (h ** walk) => map (\(k, g, p) => (k ** andThen w walk (MkWalk g p))) (index1 out h) ++ todo) [] fresh)
 search cap w f out met fresh since (Access rec) ((h ** walk@(MkWalk g p)) :: todo) =
   case meet cap h g met of
     Nothing => search cap w f out met fresh since (Access rec) todo
@@ -568,43 +554,24 @@ buildCalls w names revResolved =
     fill ((i, j, ch, loc) :: rest) arr =
       fill rest (LArray.modify1 arr i ((j, graphOfChange w ch, Call loc (index1 names j)) ::))
 
-total
-searchAll : {m, len : Nat} -> (cap : Nat) -> Width len ->
-            Array.Core.Vector m (List (Fin m, BitGraph len, CallPath)) ->
-            (done, left : Nat) -> (0 _ : done + left = m) ->
-            List Name -> List (Name, Loops)
-searchAll _ _ _ _ Z _ _ = []
-searchAll _ _ _ _ (S _) _ [] = []
-searchAll cap w out done (S left) fits (nm :: nms) =
-  let 0 next = trans (plusSuccRightSucc done left) fits
-      f = finAt done left fits
-      Evidence _ met = nothingMet {cap, len} m
-      res = search cap w f out met [] Refl (wellFounded _) (initialTodo (index1 out f))
-  in (nm, res) :: searchAll cap w out (S done) left next nms
-
-||| Decide the Lee-Jones-Ben-Amram criterion for each function of an SCC,
-||| dropping calls that leave the component (they lie on no closed walk).
+||| Decide the Lee-Jones-Ben-Amram criterion for each function of an SCC.
 export total
 loopsTerminate : List (Name, SCCall) -> List Name -> List (Name, Loops)
 loopsTerminate calls mems = runFor (length mems) Refl
   where
-    resolve : {m : Nat} -> NameMap (Fin m) ->
-              List (Fin m, Fin m, Change, FC) -> (Name, SCCall) ->
-              List (Fin m, Fin m, Change, FC)
-    resolve idOf acc (caller, call) =
-      case (lookup caller idOf, lookup (fnCall call) idOf) of
-        (Just i, Just j) => (i, j, fnArgs call, fnLoc call) :: acc
-        _ => acc
-
     runFor : (m : Nat) -> (0 _ : length mems = m) -> List (Name, Loops)
     runFor m eq =
       let idOf = replace {p = \k => NameMap (Fin k)} eq (indexBy id mems)
           names = replace {p = \k => Array.Core.Vector k Name} eq (Array.fromList mems)
-          revResolved = foldl (resolve idOf) [] calls
-          n = argCountResolved revResolved
-      in if n <= 64
-           then let w = Narrow n in searchAll n w (buildCalls w names revResolved) 0 m Refl mems
-           else let w = Wide n (wordsFor n) in searchAll 64 w (buildCalls w names revResolved) 0 m Refl mems
+          resolved = mapMaybe (\(f, c) => [| (\i, j => (i, j, fnArgs c, fnLoc c)) (lookup f idOf) (lookup (fnCall c) idOf) |]) calls
+          n = argCountResolved resolved
+          searched : {len : Nat} -> (cap : Nat) -> Width len -> List (Name, Loops)
+          searched cap w =
+            let out = buildCalls w names (reverse resolved)
+                Evidence _ met = nothingMet {cap, len} m
+                from = \f => search cap w f out met [] Refl (wellFounded _) (map (\(k, g, p) => (k ** MkWalk g p)) (index1 out f))
+            in mapMaybe (\nm => (\f => (nm, from f)) <$> lookup nm idOf) mems
+      in if n <= 64 then searched n (Narrow n) else searched 64 (Wide n (wordsFor n))
 
 ||| Pick the greatest failing function by `contentOrder` so diagnostics are
 ||| independent of SCC discovery order and session interning IDs.
@@ -772,7 +739,7 @@ tarjanSCC adj =
           in MkBang meta.found
 
 ||| Exact Tarjan SCC decomposition of `work`, preserving `byContent` edge order
-||| per vertex and dropping singleton SCCs with no self-loop.
+||| per vertex: of each component the calls inside it, if there are any.
 components : Work -> List Component
 components work =
   case sortBy byContent (SortedMap.toList work) of
@@ -805,22 +772,13 @@ components work =
     buildAdj idOf revEdges =
       unrestricted (LArray.withArray [<m] [] (\arr => LArray.freeze (fillAdj idOf revEdges arr)))
 
-    hasSelfLoop : {m : Nat} -> Fin m -> List (Fin m, SCCall) -> Bool
-    hasSelfLoop _ [] = False
-    hasSelfLoop v ((w, _) :: cs) = finToNat w == finToNat v || hasSelfLoop v cs
-
     toComponent : {m : Nat} -> Array.Core.Vector m Name ->
                   Array.Core.Vector m (List (Fin m, SCCall)) ->
                   List (Fin m) -> Maybe Component
-    toComponent _ _ [] = Nothing
-    toComponent names adj [v] =
-      let cs = index1 adj v in
-      if hasSelfLoop v cs
-        then let nv = index1 names v in Just (MkComponent [nv] (map (\(_, sc) => (nv, sc)) cs))
-        else Nothing
     toComponent names adj fs =
-      Just (MkComponent (map (index1 names) fs)
-                        (fs >>= \u => let nu = index1 names u in map (\(_, sc) => (nu, sc)) (index1 adj u)))
+      let own = SortedSet.fromList fs
+          calls = [ (index1 names u, sc) | u <- fs, (v, sc) <- index1 adj u, contains v own ]
+      in if null calls then Nothing else Just (MkComponent (map (index1 names) fs) calls)
 
 ||| The arguments of each function that go on for ever: of all of them, those
 ||| each call hands on to one of the callee's such, no larger.
