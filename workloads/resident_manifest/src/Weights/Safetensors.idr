@@ -266,11 +266,6 @@ mutual
   afterVal (_ :: _) _ [] = Left JsonUnexpectedEof
   afterVal (_ :: _) _ (tok :: _) = Left (JsonUnexpectedToken (showTok tok))
 
-parseJson : String -> Either JsonError JsonVal
-parseJson src =
-  do toks <- lexGo ModeTop [<] (unpack src)
-     expectVal [] toks
-
 public export
 data SafetensorsError
   = StFileError String FileError
@@ -347,17 +342,18 @@ export
 byteSize : TensorMeta -> Nat
 byteSize tm = minus tm.endOffset tm.beginOffset
 
-lookupField : String -> List (String, JsonVal) -> Maybe JsonVal
-lookupField k [] = Nothing
-lookupField k ((x, v) :: xs) = if k == x then Just v else lookupField k xs
+indexedObject : String -> JsonVal ->
+                Either SafetensorsError (List (String, JsonVal), Nat, SortedMap String JsonVal)
+indexedObject ctx (JObj fs) =
+  let entries = SortedMap.fromList fs
+      n = length fs
+  in if length (SortedMap.keys entries) == n then Right (fs, n, entries)
+       else Left (StSchemaError ctx "duplicate key")
+indexedObject ctx _ = Left (StSchemaError ctx "expected JSON object")
 
 export
 expectObj : String -> JsonVal -> Either SafetensorsError (List (String, JsonVal))
-expectObj ctx (JObj fs) =
-  let names = SortedMap.keys (SortedMap.fromList (map (\(k, _) => (k, ())) fs))
-  in if length names == length fs then Right fs
-       else Left (StSchemaError ctx "duplicate key")
-expectObj ctx _         = Left (StSchemaError ctx "expected JSON object")
+expectObj ctx = map fst . indexedObject ctx
 
 expectStr : String -> JsonVal -> Either SafetensorsError String
 expectStr _   (JStr s) = Right s
@@ -376,7 +372,7 @@ expectNatList ctx _         = Left (StSchemaError ctx "expected JSON array of in
 
 export
 field : String -> List (String, JsonVal) -> Either SafetensorsError JsonVal
-field k fs = maybe (Left (StSchemaError k "missing field")) Right (lookupField k fs)
+field k fs = maybe (Left (StSchemaError k "missing field")) Right (List.lookup k fs)
 
 tensor : String -> (String, JsonVal) -> Either SafetensorsError TensorMeta
 tensor shard (k, v) = do
@@ -396,10 +392,14 @@ checkRanges off (tm :: rest) =
   if off == tm.beginOffset then checkRanges tm.endOffset rest
     else Left (StSchemaError tm.key ("expected start offset " ++ show off))
 
+parseObject : String -> String -> Either SafetensorsError (List (String, JsonVal))
+parseObject name raw =
+  let json = lexGo ModeTop [<] (unpack raw) >>= expectVal []
+  in either (Left . StJsonError name) (expectObj name) json
+
 header : String -> String -> Either SafetensorsError (List TensorMeta)
 header shard raw = do
-  root <- either (Left . StJsonError shard) Right (parseJson raw)
-  fs <- expectObj shard root
+  fs <- parseObject shard raw
   ts <- traverse (tensor shard) (filter ((/= "__metadata__") . fst) fs)
   checkRanges 0 (sortBy (\a, b => compare (a.beginOffset, a.endOffset) (b.beginOffset, b.endOffset)) ts)
   Right ts
@@ -438,24 +438,15 @@ readShardHeader dir shard =
              | Left err => pure (Left err)
            header shard <$> getString hdr 0 (cast len)
 
-readSmallTextFile : String -> IO (Either SafetensorsError String)
-readSmallTextFile path =
-  do Right buf <- createBufferFromFile path
-       | Left err => pure (Left (StFileError path err))
-     sz <- rawSize buf
-     if sz < 0
-       then pure (Left (StFileError path FileReadError))
-       else do txt <- getString buf 0 sz
-               pure (Right txt)
-
 export
 readObject : String -> String -> IO (Either SafetensorsError (List (String, JsonVal)))
 readObject dir name = do
-  Right raw <- readSmallTextFile (joinPath dir name)
-    | Left err => pure (Left err)
-  pure $ do
-    root <- either (Left . StJsonError name) Right (parseJson raw)
-    expectObj name root
+  let path = joinPath dir name
+  Right buf <- createBufferFromFile path
+    | Left err => pure (Left (StFileError path err))
+  sz <- rawSize buf
+  if sz < 0 then pure (Left (StFileError path FileReadError))
+            else parseObject name <$> getString buf 0 sz
 
 public export
 record Manifest where
@@ -476,26 +467,32 @@ loadManifest : String -> IO (Either SafetensorsError Manifest)
 loadManifest dir = do
   Right idx <- readObject dir "model.safetensors.index.json"
     | Left err => pure (Left err)
-  Right pairs <- pure $ do
-    fields <- field "weight_map" idx >>= expectObj "weight_map"
-    traverse (\(k, v) => map (k,) (expectStr k v)) fields
+  Right (n, weights, shards) <- pure $ do
+    (fields, count, weights) <- field "weight_map" idx >>= indexedObject "weight_map"
+    files <- foldlM (\m, (k, v) => (\sh => SortedMap.insert sh () m) <$> expectStr k v)
+                    SortedMap.empty fields
+    Right (count, weights, SortedMap.keys files)
     | Left err => pure (Left err)
-  let shards = SortedMap.keys (SortedMap.fromList (map (\(_, sh) => (sh, ())) pairs))
   Right ts <- loadShards dir shards [<]
     | Left err => pure (Left err)
   pure $ do
-    if sort pairs /= sort (map (\tm => (tm.key, tm.shardFile)) ts)
-      then Left (StSchemaError "weight_map" "tensor keys or shards disagree with headers")
-      else Right ()
-    let bytes = sum (map byteSize ts)
-    case lookupField "metadata" idx of
-      Nothing => Right ()
-      Just meta => do
-        fs <- expectObj "metadata" meta
-        case lookupField "total_size" fs of
-          Nothing => Right ()
-          Just size => do
-            reported <- expectNat "total_size" size
-            if bytes == reported then Right ()
-              else Left (StSchemaError "total_size" ("headers account for " ++ show bytes ++ " bytes"))
+    Just bytes <- pure (account weights n ts 0)
+      | Nothing => Left (StSchemaError "weight_map" "tensor keys or shards disagree with headers")
+    for_ (List.lookup "metadata" idx) $ \meta => do
+      fs <- expectObj "metadata" meta
+      for_ (List.lookup "total_size" fs) $ \size => do
+        reported <- expectNat "total_size" size
+        unless (bytes == reported) $
+          Left (StSchemaError "total_size" ("headers account for " ++ show bytes ++ " bytes"))
     Right (MkManifest (length shards) ts bytes)
+  where
+    -- Each shard is read once and has unique keys. Matching every pair and
+    -- exhausting the declared count therefore covers the entire weight map.
+    account : SortedMap String JsonVal -> Nat -> List TensorMeta -> Nat -> Maybe Nat
+    account _ Z [] bytes = Just bytes
+    account entries (S n) (tm :: rest) bytes = do
+      JStr shard <- SortedMap.lookup tm.key entries
+        | _ => Nothing
+      guard (shard == tm.shardFile)
+      account entries n rest (bytes + byteSize tm)
+    account _ _ _ _ = Nothing
