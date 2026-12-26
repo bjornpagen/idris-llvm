@@ -45,7 +45,10 @@ split Vacant cut left right = Vacant # Vacant
 export
 join : (1 left : Written epoch lo mid xs) -> (1 right : Written epoch mid hi ys) ->
        Written epoch lo hi (xs ++ ys)
-join = Joined
+-- Normalize only constant-time list constructors. Longer prefixes stay suspended.
+join (Filled [] Refl) right = right
+join (Filled [x] Refl) (Filled ys end) = Filled (x :: ys) end
+join left right = Joined left right
 
 export
 write : (1 dest : Output epoch lo hi) -> (xs : List b) ->

@@ -21,16 +21,10 @@ data Schedule : List a -> Type where
   Beside : Schedule xs -> Schedule ys -> Schedule (xs ++ ys)
 
 export
-mapSlice : (f : a -> b) -> (xs : List a) ->
-           (1 dst : Output epoch lo (endAt lo xs)) ->
-           Written epoch lo (endAt lo xs) (map f xs)
-mapSlice f xs dst = write dst (map f xs) (outputSize _ f xs)
-
-export
 mapSchedule : (f : a -> b) -> Schedule xs ->
               (1 dst : Output epoch lo (endAt lo xs)) ->
               Written epoch lo (endAt lo xs) (map f xs)
-mapSchedule f (Slice xs) dst = mapSlice f xs dst
+mapSchedule f (Slice xs) dst = write dst (map f xs) (outputSize _ f xs)
 mapSchedule {lo} f (Beside {xs} {ys} x y) dst =
   rewrite adjacent lo xs ys in
   rewrite mapAppend f xs ys in
