@@ -1732,18 +1732,17 @@ lookupNode u (n :: ns) = if n.nodeId == u then Just n else lookupNode u ns
 
 ||| Dominance check on verified acyclic region trees.
 public export
-dominates : List RegionNode -> RegionId -> RegionId -> Bool
-dominates rgns anc cur = go rgns cur
+climb : (table, bound : List RegionNode) -> (anc, r : RegionId) -> Bool
+climb _ [] anc r = r == anc
+climb table (_ :: rest) anc r = r == anc || climbOn (lookupRegion r table >>= (.parent))
   where
-    go : List RegionNode -> RegionId -> Bool
-    go [] r = r == anc
-    go (_ :: rest) r =
-      if r == anc then True
-      else case lookupRegion r rgns of
-        Nothing => False
-        Just rn => case rn.parent of
-                     Nothing => False
-                     Just p  => go rest p
+    climbOn : Maybe RegionId -> Bool
+    climbOn Nothing = False
+    climbOn (Just p) = climb table rest anc p
+
+public export
+dominates : List RegionNode -> RegionId -> RegionId -> Bool
+dominates rgns = climb rgns rgns
 
 -- Independent Complete Structural + Type Arena Verifier
 

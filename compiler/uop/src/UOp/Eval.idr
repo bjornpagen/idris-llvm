@@ -303,12 +303,6 @@ setAssoc k v ((k', v') :: rest) =
   if k == k' then (k', v) :: rest else (k', v') :: setAssoc k v rest
 
 public export
-listGet : Nat -> List a -> Maybe a
-listGet _ [] = Nothing
-listGet Z (x :: _) = Just x
-listGet (S k) (_ :: xs) = listGet k xs
-
-public export
 setAt : Nat -> a -> List a -> List a
 setAt _ _ [] = []
 setAt Z v (_ :: xs) = v :: xs
@@ -415,7 +409,7 @@ takeHole a h = case peekHole a h of
 
 public export
 slotOf : Integer -> List (ArraySlot e) -> Maybe (ArraySlot e)
-slotOf i slots = if i < 0 then Nothing else listGet (cast i) slots
+slotOf i slots = if i < 0 then Nothing else getAt (cast i) slots
 
 public export
 slotIn : Addr (Arrays e) -> Integer -> List (ArraySlot e) -> (Contents (Arrays e) -> Heap) ->
@@ -772,9 +766,11 @@ reportCrash _ (ExitStatus (TInt W64 Signed ** code)) loc h =
   StopCrashed CrashExitStatusOutOfRange loc ({ traceRev := EvCrashExit loc (number code) :: h.traceRev } h)
 reportCrash u _ _ h = StopFault (FaultIllTyped (Node u)) h
 
+public export
 data Reply = Prints (Value TStr) | Gives Val | Exits Integer
 
 -- The caller has compared the operands with the symbol's signature.
+public export
 builtin : BuiltinSym -> List Val -> Maybe Reply
 builtin SymIoPutStr       [(TStr ** s)] = Just (Prints s)
 builtin SymIoPutChar      [(_ ** VChar c)] = Just (Prints (VStr [c]))
@@ -850,11 +846,11 @@ writeLE : Nat -> Integer -> List (ArraySlot (TInt W8 Unsigned))
 writeLE Z _ = []
 writeLE (S k) x = SlotVal (word W8 Unsigned x) :: writeLE k (x `div` 256)
 
-readBytes : Addr (Arrays (TInt W8 Unsigned)) -> Integer -> (t : Ty) -> Heap -> Either MachineFault (Value t, Heap)
+readBytes : Addr (Arrays (TInt W8 Unsigned)) -> Integer -> (t : Ty) -> Heap -> Either MachineFault (Value t)
 readBytes a i t h = do
   let Just (w, _, decode) = scalarStorage t | Nothing => Left (FaultScalar Unmodelled)
   raw <- bytesAt a i w h >>= readLE a i . fst
-  Right (decode raw, h)
+  Right (decode raw)
 
 writeBytes : {t : Ty} -> Addr (Arrays (TInt W8 Unsigned)) -> Integer -> Value t -> Heap -> Either MachineFault Heap
 writeBytes a i v h = do
@@ -889,16 +885,12 @@ located a at [] [] = Right at
 located a at ((n, stride) :: axes) (i :: is) =
   if i < 0 || i >= n then Left (FaultOutOfBounds a i) else located a (at + i * stride) axes is
 
-evalTagVal : Value (TSum sid) -> Heap -> Either MachineFault Nat
-evalTagVal (VPlain _ cid _) _ = Right cid
-evalTagVal (VCell a) h = map (\(Cell tag _, _) => tag.ctorId) (contents a h)
-
 fieldOf : Nat -> Value (TSum sid) -> Heap -> Either MachineFault Field
 fieldOf idx v h = do
   fs <- case v of
     VPlain _ _ vs => Right (map Whole vs)
     VCell a       => map (\(Cell _ fs, _) => fs) (contents a h)
-  maybe (Left (FaultFieldOutOfBounds idx)) Right (listGet idx fs)
+  maybe (Left (FaultFieldOutOfBounds idx)) Right (getAt idx fs)
 
 frameTop : List EvalFrame -> Integer
 frameTop [] = 0
@@ -1072,8 +1064,8 @@ demandMany fg bound (u :: us) env = do
   Right (v :: vs, env2)
 
 public export
-demandOperands : FnGraph -> List UOpId -> ValEnv -> Either MachineFault (List Val, ValEnv)
-demandOperands fg = demandMany fg (S (length fg.nodes))
+demandOperands : FnGraph -> List UOpId -> ValEnv -> Either MachineFault (List Val)
+demandOperands fg us env = map fst (demandMany fg (S (length fg.nodes)) us env)
 
 ||| What a build makes of its elements: an array of its extents, or a row.
 public export
@@ -1101,8 +1093,35 @@ loopResult (Building (InRow row) built) h = mapFst (VArray row) (allocArray (rev
 loopResult Ranging h = (VUnit, h)
 loopResult (Reducing _ sofar) h = (sofar, h)
 
-||| What an instruction does once its operands are read: finish, or run a
-||| region and go on from its result.
+extent : {e : Ty} -> Addr (Arrays e) -> Heap -> Either MachineFault (Value (TInt W64 Signed))
+extent a h = map (\(Slots slots, _) => word W64 Signed (cast (length slots))) (contents a h)
+
+readTag : Site -> (t : Ty) -> List Val -> Heap -> Either MachineFault (Value t)
+readTag _ (TInt W32 Unsigned) [(_ ** VPlain _ cid _)] _ = Right (word W32 Unsigned (cast cid))
+readTag _ (TInt W32 Unsigned) [(_ ** VCell a)] h = map (\(Cell tag _, _) => word W32 Unsigned (cast tag.ctorId)) (contents a h)
+readTag site _ _ _ = Left (FaultIllTyped site)
+
+readField : Site -> Nat -> (t : Ty) -> List Val -> Heap -> Either MachineFault (Value t)
+readField site idx t [(TSum _ ** v)] h = fieldOf idx v h >>= (\case
+  Whole x   => Right x
+  Open hole => peekHole hole h) >>= found t site
+readField site _ _ _ _ = Left (FaultIllTyped site)
+
+load : Site -> (t : Ty) -> List Val -> Heap -> Either MachineFault (Value t)
+load _ (TInt W64 Signed) [(_ ** VArray OfShared a)] h = extent a h
+load _ (TInt W64 Signed) [(_ ** VArray OfBuffer a)] h = extent a h
+load _ t [(_ ** VArray OfBuffer a), (TInt W64 Signed ** i)] h = readBytes a (number i) t h
+load site t vs h = case slotNamed vs of
+  Just ((e ** (a, i)), []) => heldSlot a i h >>= \(v, _) => found t site (e ** v)
+  _ => Left (FaultIllTyped site)
+
+||| Where a terminator sends its region: out of the run, back to who runs it, to
+||| another region of the function, or into another function.
+public export
+data Leave = Stop EvalStop | Give Val | Jump RegionId | Pick RegionId | Become FnGraph
+
+||| What an instruction does once its operands are read: finish, run a region
+||| and go on from its result, or end the region it stands in.
 public export
 data Next : (0 bodies : List RegionId) -> Ty -> Type where
   Done  : Either EvalStop (Value t, Heap) -> Next bodies t
@@ -1110,6 +1129,8 @@ data Next : (0 bodies : List RegionId) -> Ty -> Type where
   Apart : FnGraph -> RegionId -> List Val -> Heap -> (Val -> Heap -> Either EvalStop (Value t, Heap)) -> Next bodies t
   ||| A body of this activation, once per coordinate: build, range, reduce.
   Each  : (body : RegionId) -> {auto 0 own : Elem body bodies} -> Maybe Coordinate -> Loop t -> Heap -> Next bodies t
+  ||| A terminator: where it leads, and the fault it is inside a statement spine.
+  Leaves : (misplaced : EvalStop) -> Leave -> Next bodies t
 
 public export
 orFault : Heap -> Either MachineFault a -> Either EvalStop a
@@ -1141,8 +1162,11 @@ next prog self nd operands h = run nd.instr nd.ty operands
     illTyped : Next rs t
     illTyped = step (Left (FaultIllTyped site))
 
-    misplaced : Op -> Next rs t
-    misplaced op = step (Left (FaultMisplaced op))
+    unfit : Leave
+    unfit = Stop (StopFault (FaultIllTyped site) h)
+
+    leaves : Leave -> Next rs t
+    leaves = Leaves (StopFault (FaultMisplaced nd.op) h)
 
     result : {t : Ty} -> RegionId -> Val -> Heap -> Either EvalStop (Value t, Heap)
     result r v h1 = orFault h1 (map (, h1) (found t (Leaving r) v))
@@ -1156,9 +1180,6 @@ next prog self nd operands h = run nd.instr nd.ty operands
       zero <- zeroElement e
       Right (mapFst (VArray row) (allocArray (replicate (cast n) zero) h))
 
-    extent : {e : Ty} -> Addr (Arrays e) -> Either MachineFault (Value (TInt W64 Signed))
-    extent a = map (\(Slots slots, _) => word W64 Signed (cast (length slots))) (contents a h)
-
     built : (body : RegionId) -> {auto 0 own : Elem body rs} -> {e : Ty} -> List Integer -> Shape t e -> Next rs t
     built body sizes shape = Each body (firstCoordinate sizes) (Building shape []) h
 
@@ -1167,12 +1188,8 @@ next prog self nd operands h = run nd.instr nd.ty operands
     run i@(InstAlu _) t vs = value (evalPure nd.nodeId t i vs)
     run i@(InstCast _) t vs = value (evalPure nd.nodeId t i vs)
     run InstWhere t vs = value (evalPure nd.nodeId t InstWhere vs)
-    run InstTag (TInt W32 Unsigned) [(TSum _ ** v)] = value (map (word W32 Unsigned . cast) (evalTagVal v h))
-    run InstTag _ _ = illTyped
-    run (InstField _ _ idx) _ [(TSum _ ** v)] = back $ map (, h) $ fieldOf idx v h >>= \case
-      Whole x   => Right x
-      Open hole => peekHole hole h
-    run (InstField _ _ _) _ _ = illTyped
+    run InstTag t vs = value (readTag site t vs h)
+    run (InstField _ _ idx) t vs = value (readField site idx t vs h)
     run InstArrayIndex _ ((TArray n e ** VView a off axes) :: at) = case indices at >>= toVect n of
       Just is => back (located a off axes is >>= \i => map (\(v, _) => ((e ** v), h)) (heldSlot a i h))
       Nothing => illTyped
@@ -1184,12 +1201,7 @@ next prog self nd operands h = run nd.instr nd.ty operands
           _ => illTyped
         _ => illTyped
     run (InstArrayView _) _ _ = illTyped
-    run InstLoad (TInt W64 Signed) [(_ ** VArray OfShared a)] = value (extent a)
-    run InstLoad (TInt W64 Signed) [(_ ** VArray OfBuffer a)] = value (extent a)
-    run InstLoad t [(_ ** VArray OfBuffer a), (TInt W64 Signed ** i)] = step (readBytes a (number i) t h)
-    run InstLoad _ vs = case slotNamed vs of
-      Just ((e ** (a, i)), []) => back (map (\(v, _) => ((e ** v), h)) (heldSlot a i h))
-      _ => illTyped
+    run InstLoad t vs = value (load site t vs h)
     run InstStore TUnit [(_ ** VArray OfBuffer a), (TInt W64 Signed ** i), (_ ** v)] = effect (writeBytes a (number i) v h)
     run InstStore TUnit vs = case slotNamed vs of
       Just ((e ** (a, i)), [v]) => effect (found e site v >>= \x => storeSlot a i x h)
@@ -1294,12 +1306,18 @@ next prog self nd operands h = run nd.instr nd.ty operands
     run (InstCall callee) _ vs = case find (\f => f.fnName == callee) prog of
       Nothing => step (Left (FaultMissingFn nd.nodeId))
       Just fg => Apart fg fg.root vs h (result fg.root)
-    -- Terminators are illegal inside a statement spine
-    run InstReturn _ _ = misplaced OpReturn
-    run (InstJump _) _ _ = misplaced OpJump
-    run (InstSwitch _ _) _ _ = misplaced OpSwitch
-    run (InstTailCall _) _ _ = misplaced OpTailCall
-    run (InstCrash _ _) _ _ = misplaced OpCrash
+    run InstReturn _ vs = leaves $ case vs of
+      []  => Give (TUnit ** VUnit)
+      [v] => Give v
+      _   => unfit
+    run (InstJump target) _ _ = leaves (Jump target)
+    run (InstSwitch arms other) _ vs = leaves $ case map switchValue vs of
+      [Just k] => Pick (dispatch k arms other)
+      _        => unfit
+    run (InstTailCall callee) _ _ = leaves $
+      maybe (Stop (StopFault (FaultMissingFn nd.nodeId) h)) Become (find (\f => f.fnName == callee) prog)
+    run (InstCrash cause loc) _ vs = leaves $
+      maybe unfit (\payload => Stop (reportCrash nd.nodeId payload loc h)) (crashPayload cause vs)
 
 ||| Only a jump leaves regions, so only a jump drops what they computed: the
 ||| values of the regions it leaves and of the target's last round. An arm or a
@@ -1336,9 +1354,9 @@ mutual
   evalStmts _ cur _ _ _ [] env h = Right (env, h, MkFuelRem cur reflexive)
   evalStmts acc@(Access rec) cur ok prog fg (uid :: rest) env h = do
     let Just nd = lookupNode uid fg.nodes | Nothing => Left (StopFault (FaultMissingNode uid) h)
-    (operands, env1) <- orFault h (demandOperands fg nd.src env)
-    (v, h1, MkFuelRem r1 le1) <- follow cur (rec cur (LTESucc ok)) prog fg env1 (next prog fg nd operands h)
-    (env2, h2, MkFuelRem r2 le2) <- evalStmts acc r1 (transitive le1 ok) prog fg rest (setVal nd v env1) h1
+    operands <- orFault h (demandOperands fg nd.src env)
+    (v, h1, MkFuelRem r1 le1) <- follow cur (rec cur (LTESucc ok)) prog fg env (next prog fg nd operands h)
+    (env2, h2, MkFuelRem r2 le2) <- evalStmts acc r1 (transitive le1 ok) prog fg rest (setVal nd v env) h1
     Right (env2, h2, MkFuelRem r2 (transitive le2 le1))
 
   public export
@@ -1351,8 +1369,9 @@ mutual
     Right (w, h2, rem)
   follow cur acc prog fg env (Each body at loop h) = do
     (ended, h1, rem) <- evalIndexed cur acc prog fg body at env h loop
-    let (v, h2) = loopResult ended h1
-    Right (v, h2, rem)
+    let done = loopResult ended h1
+    Right (fst done, snd done, rem)
+  follow _ _ _ _ _ (Leaves misplaced _) = Left misplaced
 
   public export
   evalRegion : (fuel : Nat) -> (0 _ : Accessible LT fuel) ->
@@ -1372,58 +1391,20 @@ mutual
              Either EvalStop (Val, Heap, FuelRem fuel)
   evalTerm fuel acc prog fg tid env h = do
     let Just tn = lookupNode tid fg.nodes | Nothing => Left (StopFault (FaultMissingNode tid) h)
-    (vs, env1) <- orFault h (demandOperands fg tn.src env)
-    let nonTerm, illTyped : Either EvalStop (Val, Heap, FuelRem fuel)
-        nonTerm = Left (StopFault (FaultMisplaced tn.op) h)
-        illTyped = Left (StopFault (FaultIllTyped (Node tid)) h)
-    case tn.instr of
-      InstReturn => case vs of
-        [v] => Right (v, h, MkFuelRem fuel reflexive)
-        []  => Right ((TUnit ** VUnit), h, MkFuelRem fuel reflexive)
-        _   => illTyped
-      InstJump target => evalRegion fuel acc prog fg target vs (pruneEnvForRegion fg target env1) h
-      InstSwitch arms other => case map switchValue vs of
-        [Just k] => evalRegion fuel acc prog fg (dispatch k arms other) [] env1 h
-        _ => illTyped
-      InstTailCall callee => case find (\f => f.fnName == callee) prog of
-        Nothing => Left (StopFault (FaultMissingFn tn.nodeId) h)
-        Just to => evalRegion fuel acc prog to to.root vs [] h
-      InstCrash cause loc => case crashPayload cause vs of
-        Nothing => illTyped
-        Just payload => Left (reportCrash tid payload loc h)
-      InstConst _        => nonTerm
-      InstAlu _          => nonTerm
-      InstCast _         => nonTerm
-      InstWhere          => nonTerm
-      InstGuard _ _ _    => nonTerm
-      InstCon _ _ _      => nonTerm
-      InstField _ _ _    => nonTerm
-      InstTag            => nonTerm
-      InstLambda _ _     => nonTerm
-      InstApply          => nonTerm
-      InstMemoDelay _ _  => nonTerm
-      InstMemoForce _    => nonTerm
-      InstArrayBuild _ _ => nonTerm
-      InstArrayIndex     => nonTerm
-      InstArrayView _    => nonTerm
-      InstRange _ _      => nonTerm
-      InstReduce _ _ _   => nonTerm
-      InstSync _         => nonTerm
-      InstAlloc _        => nonTerm
-      InstLoad           => nonTerm
-      InstStore          => nonTerm
-      InstExchange _ _   => nonTerm
-      InstArrayUpdate _  => nonTerm
-      InstShuffle _      => nonTerm
-      InstDup            => nonTerm
-      InstDrop _         => nonTerm
-      InstIsUnique       => nonTerm
-      InstReset _        => nonTerm
-      InstReuse _ _ _    => nonTerm
-      InstHole _         => nonTerm
-      InstFrameOp _ _    => nonTerm
-      InstCall _         => nonTerm
-      InstExtCall _      => nonTerm
+    vs <- orFault h (demandOperands fg tn.src env)
+    goOn fuel acc prog fg tn.op env vs h (next prog fg tn vs h)
+
+  public export
+  goOn : (fuel : Nat) -> (0 _ : Accessible LT fuel) -> List FnGraph -> FnGraph -> Op -> ValEnv -> List Val -> Heap ->
+         Next bodies t -> Either EvalStop (Val, Heap, FuelRem fuel)
+  goOn _ _ _ _ op _ _ h (Done _) = Left (StopFault (FaultMisplaced op) h)
+  goOn _ _ _ _ op _ _ h (Apart _ _ _ _ _) = Left (StopFault (FaultMisplaced op) h)
+  goOn _ _ _ _ op _ _ h (Each _ _ _ _) = Left (StopFault (FaultMisplaced op) h)
+  goOn _ _ _ _ _ _ _ _ (Leaves _ (Stop stop)) = Left stop
+  goOn fuel _ _ _ _ _ _ h (Leaves _ (Give v)) = Right (v, h, MkFuelRem fuel reflexive)
+  goOn fuel acc prog fg _ env vs h (Leaves _ (Jump target)) = evalRegion fuel acc prog fg target vs (pruneEnvForRegion fg target env) h
+  goOn fuel acc prog fg _ env _ h (Leaves _ (Pick arm)) = evalRegion fuel acc prog fg arm [] env h
+  goOn fuel acc prog _ _ _ vs h (Leaves _ (Become to)) = evalRegion fuel acc prog to to.root vs [] h
 
 ||| Execute a flat arena function on the checked reference oracle.
 public export

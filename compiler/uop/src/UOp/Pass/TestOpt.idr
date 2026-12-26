@@ -329,6 +329,12 @@ checkEvalContracts = do
     | _ => Left (Broken "runFnChecked must detect leaked live allocations")
   OutFault (FaultMemoryLeak 1) _ <- pure (runFnChecked 16 [retUnit] retUnit [] h0)
     | _ => Left (Broken "runFnChecked must detect unconsumed TRMC holes")
+  let placed : List UOpId -> UOpId -> Maybe MachineFault
+      placed stmts end = case runFn 16 [] ({ regions := [MkRegionNode 0 Nothing RgnFnBody [] [] stmts end] } retUnit) [] emptyHeap of
+        OutFault f _ => Just f
+        _ => Nothing
+  _ <- assertEq "a terminator ends a region and nothing else does"
+         (Just (FaultMisplaced OpReturn), Just (FaultMisplaced OpConst)) (placed [1] 1, placed [] 0)
   let fillCaf : FnGraph
       fillCaf = MkFnGraph "fill_caf" TUnit 0
                   [ bindNode 1 i64Ty 0 [] (InstConst (CBits W64 Signed 7)), bindNode 2 listTy 0 [] (InstConst (CAtom 1 0))
