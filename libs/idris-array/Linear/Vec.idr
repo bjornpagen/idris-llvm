@@ -26,7 +26,6 @@
 module Linear.Vec
 
 import Array
-import Data.Fin.Properties
 import Data.Nat
 import Data.Singleton
 import Data.So
@@ -68,11 +67,12 @@ export
 capacity : (1 _ : Vec n a) -> Res Nat (const (Vec n a))
 capacity (MkVec n fits v cells) = let Val c # cells = LArray.lastExtent cells in c # MkVec n fits v cells
 
-||| An element's position as a `Fin` position of the backing array: the same
-||| number, below the capacity since the elements fit. No `Index` cell is
-||| constructed.
+-- Extend the bound by the unused slots, leaving the position unchanged.
+0 withSpare : LTE n cap -> n + minus cap n = cap
+withSpare {n} {cap} fits = trans (plusCommutative n (minus cap n)) (plusMinusLte n cap fits)
+
 slot : Fin n -> (0 fits : LTE n cap) -> Fin cap
-slot i fits = natToFinLT (finToNat i) {prf = transitive (elemSmallerThanBound i) fits}
+slot {n} {cap} i fits = replace {p = Fin} (withSpare fits) (weakenN (minus cap n) i)
 
 ||| The element at `i`, with the vector given back.
 export
@@ -167,10 +167,7 @@ dropTail keep (S d) fits fill cells =
 export
 truncate : (k : Nat) -> (0 le : LTE k n) -> (1 _ : Vec n a) -> Vec k a
 truncate k le (MkVec {cap} n fits fill cells) =
-  dropTail k (minus n k)
-    (replace {p = \m => LTE m cap}
-      (sym (trans (plusCommutative k (minus n k)) (plusMinusLte k n le))) fits)
-    fill cells
+  dropTail k (minus n k) (replace {p = \m => LTE m cap} (sym (withSpare le)) fits) fill cells
 
 ||| The `n` elements in cells with room for `k` more.
 reserved : (n : Nat) -> a -> (1 _ : Room (n + k) a) -> Vec n a
