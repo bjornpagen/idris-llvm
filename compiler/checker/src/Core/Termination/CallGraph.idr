@@ -130,10 +130,10 @@ Eq Guardedness where
 Ord Guardedness where
   compare x y = compare (rank x) (rank y)
 
--- The label of the set of the normal form's `let`s whose value's calls have
--- been read, by the `let`'s place among the normal form's binders and the
--- guardedness it was read at: a value is read once at each guardedness its
--- variable is used at, however often it is used (`findSC`).
+-- The label of the set of the normal form's variables that have been read, by
+-- the binder's place among the normal form's binders and the guardedness it was
+-- read at: a `let`'s value is read once at each guardedness its variable is
+-- used at, however often it is used (`findSC`).
 data LetsRead : Type where
 
 -- Each kind of node that holds terms is compared by a function of its own,
@@ -389,9 +389,9 @@ mutual
            Term vars -> -- RHS
            SnocList SCCall -> Core (SnocList SCCall)
   -- A `let`'s value runs at the `let`, used or not, so its calls are read
-  -- there, and again where its variable is used at another guardedness
-  -- (`letCalls`); not so a function, nor a value of quantity 0. A function
-  -- that waits for arguments runs only those it has.
+  -- there, and again where its variable is used at another guardedness; not so
+  -- a function, nor a value of quantity 0. A function that waits for arguments
+  -- runs only those it has.
   -- The types a function or a function type writes, and a default, are part
   -- of the value: their calls count, and no Delay around them guards them.
   findSC {vars} defs env inner g pats (Bind fc n b sc) found
@@ -424,10 +424,18 @@ mutual
   -- A type under Inf is to a type what a value under Delay is to a value
   findSC defs env inner g pats (TDelayed _ r ty) found
       = findSC defs env inner (if r == LInf && g /= Unguarded then InDelay else g) pats ty found
-  findSC {vars} defs env inner g pats tm found
+  -- A variable a `let` of the normal form binds stands for its value: the calls
+  -- its value makes, read once at each guardedness it is used at, so only the
+  -- first use looks for the binder. The normal form refers to a shared value
+  -- only where it stands unapplied. Any other variable makes no call.
+  findSC defs env inner g pats (Local _ _ idx p) found
+      = do let key = (minus inner (S idx), g)
+           False <- pure (idx >= inner || contains key !(get LetsRead)) | True => pure found
+           update LetsRead (SortedSet.insert key)
+           let Just val = letValueAt p env | Nothing => pure found
+           findSC defs env inner g pats val found
+  findSC defs env inner g pats tm found
       = do let (fn, args) = getFnArgs tm
-           Nothing <- letCalls fn args
-               | Just res => pure res
            let Ref fc nt cn = fn
                | Meta _ _ _ held => inArgs Unguarded (held ++ args) found
                | _ => inArgs Unguarded (if isNil args then [] else fn :: args) found
@@ -441,24 +449,6 @@ mutual
       where
         inArgs : Guardedness -> List (Term vars) -> SnocList SCCall -> Core (SnocList SCCall)
         inArgs h args found = foldlC (\acc, arg => findSC defs env inner h pats arg acc) found args
-
-        -- A variable a `let` of the normal form binds stands for its value:
-        -- the calls its value makes, read once at each guardedness it is
-        -- used at. The normal form refers to a shared value only where it
-        -- stands unapplied.
-        letCalls : Term vars -> List (Term vars) -> Core (Maybe (SnocList SCCall))
-        letCalls (Local fc _ idx p) []
-            = if idx >= inner then pure Nothing else
-                case letValueAt p env of
-                     Just val =>
-                       do let key = (minus inner (S idx), g)
-                          seen <- get LetsRead
-                          if SortedSet.contains key seen
-                             then pure (Just found)
-                             else do put LetsRead (SortedSet.insert key seen)
-                                     Just <$> findSC defs env inner g pats val found
-                     Nothing => pure Nothing
-        letCalls _ _ = pure Nothing
 
   -- Where a comparison stands: the steps from the term checked (the RHS)
   -- to the subterm compared, and from the argument it might be smaller
@@ -743,8 +733,9 @@ mutual
                    do ps <- traverse toFullNames pats
                       pure ("Looking in case args " ++ show ps)
           logTermNF "totality" 10 "        =" env tm
-          -- a literal is its value, as a pattern holds it
-          rhs <- settleLiterals env !(normaliseOpts tcOnly defs env tm)
+          -- a literal is its value, as a pattern holds it: settled before the
+          -- normal form copies it, and after for those that unfolding brings
+          rhs <- settleLiterals env !(normaliseOpts tcOnly defs env !(settleLiterals env tm))
           lr <- newRef LetsRead SortedSet.empty
           findSC defs env 0 g pats (delazy defs rhs) found
 
