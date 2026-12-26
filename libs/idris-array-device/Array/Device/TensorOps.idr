@@ -25,16 +25,6 @@ import UOp.Types
 
 %default total
 
-------------------------------------------------------------------------------
--- Public Closed Configuration ADTs & Arithmetic Contracts
-------------------------------------------------------------------------------
-
-||| Relaxed FMA + reassociation floating-point contract enabling hardware
-||| matrix engines (`simdgroup_matrix` WMMA on Apple Metal / Tensor Cores on PTX).
-public export
-fpContractRelaxedMma : FpContract
-fpContractRelaxedMma = MkFpContract True True False False False
-
 ||| Pointwise activation applied after bias addition.
 public export
 data Activation
@@ -1147,7 +1137,7 @@ projectChannel r body cin input weights bias base offset stride ch = do
 ||| verified GPU kernel with ZERO intermediate pre-shuffle scratch workspace.
 |||
 ||| Computes the exact same result as:
-||| 1. `denseGraph [h*w, cin] x [cin, sh * sw * cout] -> [h*w, sh * sw * cout]`
+||| 1. `denseProduct [h*w, cin] x [cin, sh * sw * cout] -> [h*w, sh * sw * cout]`
 ||| 2. `pixelShuffleBiasConcatGraph h w sh sw cout cskip`
 |||
 ||| Buffer slots:

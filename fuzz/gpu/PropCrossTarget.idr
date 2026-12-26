@@ -158,12 +158,12 @@ checkPtxStructural c mutate = do
       dt = if c.bf16 then PrecBF16F32 else PrecF16F32
       layout = if c.transposed then RhsTransposed else RhsNormal
       fp = if c.matrix then MkFpContract True True False False False else fpContractStrict
-      fg = denseGraph "fuzz_product" (FixedRows c.m) c.n c.k dt layout fp 0
+      fg = denseProduct "fuzz_product" (FixedRows c.m) c.n c.k dt layout fp 0
       ty = if c.bf16 then TBF16 else TF16
       inp = \slot,size => BufferArg slot ParamReadOnly (TLArray 1 ty) (2 * size)
       args : List LaunchArg
       args = [inp 1 (c.m*c.k), inp 2 (c.k*c.n), BufferArg 3 ParamReadWrite (TLArray 1 TF32) (4*c.m*c.n)]
-  vk <- verifyKernel (gpuProfileTarget p) fg
+  vk <- verifySource (gpuProfileTarget p) fg
   let other = if c.tier == PtxSm86 then ProfPtxSm100a else ProfPtxSm86
   Left (PlanProfileError _) <- pure (planGpuKernel other ReqElement vk)
     | _ => Left "verified kernel accepted by a different profile"

@@ -5,7 +5,7 @@
 module Array.Device.DagPlan
 
 import public Array.ML.Contract
-import UOp.Arena
+import UOp.Schedule.Apply
 import UOp.TargetProofs
 
 %default total
@@ -45,7 +45,7 @@ public export
 record DagKernel where
   constructor MkDagKernel
   id : String
-  graph : FnGraph
+  kernel : KernelSource
   arith : ArithPolicy
   deps : List String
   bindings : List DagBinding

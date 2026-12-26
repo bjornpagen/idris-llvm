@@ -1507,7 +1507,11 @@ planGpuKernel p req kernel = do
           (_, FormOnlineVocabStage1 {}) => Left (PlanUnsupported "online vocab stage-1 requires matrix realization, not ReqElement")
           _                            => Right ()
         _ => Right ()
-      elementLaunch {p} fg ig dests width
+      case productGrid kernel of
+        Nothing => elementLaunch {p} fg ig dests width
+        Just (row,col,b) =>
+          let axis = \site,extent => MkElementAxis site (ruleForExtent SkipAxis extent elementWidth) elementWidth
+          in Right (MapElement2D (axis row b.rows) (axis col b.cols), [])
     ReqWarpReduce => do
       when (not (all (null . (.decls)) fg.regions)) (Left (PlanUnsupported "warp reduction requires straight-line regions"))
       pick <- matchWarpLaunch p fg ig width

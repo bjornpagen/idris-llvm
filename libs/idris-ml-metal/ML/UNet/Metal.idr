@@ -11,6 +11,7 @@ import Data.List
 import Data.Nat
 import Data.String
 import ML.UNet
+import UOp.Arena
 import UOp.TargetProofs
 
 %default total
@@ -114,6 +115,16 @@ record Schedule where
   ups : Vect 5 UpRoute
   patchBytes : Nat
 
+ordered : String -> FnGraph -> List String -> List DagBinding -> DagKernel
+ordered name fg = MkDagKernel name (generalKernel fg) StrictOrder
+
+-- The two read views and the result occupy the same positions for
+-- packed convolutions and channel expansion, with one arithmetic grant.
+projection : String -> Nat -> Nat -> Nat -> List String -> String -> String -> String -> DagKernel
+projection name m n k deps x w y =
+  let op = denseProduct name (FixedRows m) n k PrecF32 RhsNormal (arithmetic relaxedMma) 0
+  in MkDagKernel name op relaxedMma deps [BindBuf x AccRead, BindBuf w AccRead, BindBuf y AccWrite]
+
 emitConv3x3Relu : ConvRoute -> (safetensorsPath, name : String) -> (cout : Nat) ->
                   TensorRef -> PlanState -> (TensorRef, PlanState)
 emitConv3x3Relu route stPath name cout inp st0 =
@@ -134,10 +145,8 @@ emitConv3x3Relu route stPath name cout inp st0 =
        Spatial =>
          let convId = "conv_" ++ name
              st3 = allocScratch2D outAid outVid rows cout st2
-             kConv = MkDagKernel
-               convId
+             kConv = ordered convId
                (TO.directConv2dBiasActGraph convId h w cin cout 3 3 1 1 1 1 TO.ActRelu)
-               StrictOrder
                (optDeps inp.producerId)
                [ BindBuf inp.viewId AccRead
                , BindBuf wVid       AccRead
@@ -180,32 +189,12 @@ emitConv3x3Relu route stPath name cout inp st0 =
           acDeps      = case prev of
                           Nothing           => [gemmId]
                           Just (_, prevAct) => [gemmId, prevAct]
-          kIm2col = MkDagKernel
-            im2colId
+          kIm2col = ordered im2colId
             (TO.im2col2dSliceGraph im2colId h w cin 3 3 1 1 1 1 oyStart sh)
-            StrictOrder
-            imDeps
-            [ BindBuf inp.viewId AccRead
-            , BindBuf imVid      AccWrite
-            ]
-          kGemm = MkDagKernel
-            gemmId
-            (denseGraph gemmId (FixedRows sRows) cout kCols PrecF32 RhsNormal TO.fpContractRelaxedMma 0)
-            relaxedMma
-            gmDeps
-            [ BindBuf imVid  AccRead
-            , BindBuf wVid   AccRead
-            , BindBuf preVid AccWrite
-            ]
-          kAct = MkDagKernel
-            actId
-            (TO.biasActSliceGraph actId sRows cout outRowStart TO.ActRelu)
-            StrictOrder
-            acDeps
-            [ BindBuf preVid AccRead
-            , BindBuf bVid   AccRead
-            , BindBuf outVid AccWrite
-            ]
+            imDeps [BindBuf inp.viewId AccRead, BindBuf imVid AccWrite]
+          kGemm = projection gemmId sRows cout kCols gmDeps imVid wVid preVid
+          kAct = ordered actId (TO.biasActSliceGraph actId sRows cout outRowStart TO.ActRelu)
+            acDeps [BindBuf preVid AccRead, BindBuf bVid AccRead, BindBuf outVid AccWrite]
           st' = addKernel kAct (addKernel kGemm (addKernel kIm2col st))
       in emitStrips h w cin rows kCols wVid bVid outVid k (S sIdx) sh sRows imVid preVid (Just (gemmId, actId)) st'
 
@@ -224,14 +213,8 @@ emitMaxPool2x2 idx inp st0 =
       outAid = "s_pool_" ++ show idx
       outVid = "v_" ++ outAid
       st1 = allocScratch2D outAid outVid ouRows c st0
-      kPool = MkDagKernel
-        poolId
-        (TO.pool2dGraph poolId TO.PoolMax h w c 2 2 2 2)
-        StrictOrder
-        (optDeps inp.producerId)
-        [ BindBuf inp.viewId AccRead
-        , BindBuf outVid     AccWrite
-        ]
+      kPool = ordered poolId (TO.pool2dGraph poolId TO.PoolMax h w c 2 2 2 2)
+        (optDeps inp.producerId) [BindBuf inp.viewId AccRead, BindBuf outVid AccWrite]
       st2 = addKernel kPool st1
   in (MkTensorRef outVid (Just poolId) outH outW c, st2)
 
@@ -261,10 +244,8 @@ emitUpConcat2x2 route layerNm stPath idx cout inp skip st0 =
        Gather =>
          let st3 = allocScratch2D outAid outVid outRows cTotal st2
              upDeps = optDeps inp.producerId ++ optDeps skip.producerId
-             kUpcat = MkDagKernel
-               upId
+             kUpcat = ordered upId
                (TO.directConvTranspose2dBiasConcatGraph upId h w 2 2 cin cout cskip)
-               StrictOrder
                upDeps
                [ BindBuf inp.viewId  AccRead
                , BindBuf wVid        AccRead
@@ -280,20 +261,10 @@ emitUpConcat2x2 route layerNm stPath idx cout inp skip st0 =
              preVid  = "v_" ++ preAid
              st3 = allocScratch2D preAid preVid inRows  cols4  st2
              st4 = allocScratch2D outAid outVid outRows cTotal st3
-             kGemm = MkDagKernel
-               gemmId
-               (denseGraph gemmId (FixedRows inRows) cols4 cin PrecF32 RhsNormal TO.fpContractRelaxedMma 0)
-               relaxedMma
-               (optDeps inp.producerId)
-               [ BindBuf inp.viewId AccRead
-               , BindBuf wVid       AccRead
-               , BindBuf preVid     AccWrite
-               ]
+             kGemm = projection gemmId inRows cols4 cin (optDeps inp.producerId) inp.viewId wVid preVid
              upDeps = gemmId :: optDeps skip.producerId
-             kUpcat = MkDagKernel
-               upId
+             kUpcat = ordered upId
                (TO.pixelShuffleBiasConcatGraph upId h w 2 2 cout cskip)
-               StrictOrder
                upDeps
                [ BindBuf preVid      AccRead
                , BindBuf bVid        AccRead
@@ -323,10 +294,8 @@ emitHeadCrop layerNm stPath crop outViewId inp st0 =
       bVid    = "v_" ++ bAid
       st1 = allocWeight2D stPath (kernelTensorName layerNm) wAid wVid cin 1 st0
       st2 = allocWeight2D stPath (biasTensorName layerNm)   bAid bVid 1   1 st1
-      kHead = MkDagKernel
-        headId
+      kHead = ordered headId
         (TO.directConv2dCropBiasActGraph headId h w cin 1 1 1 0 0 1 1 crop crop crop crop TO.ActReluClamp01)
-        StrictOrder
         (optDeps inp.producerId)
         [ BindBuf inp.viewId AccRead
         , BindBuf wVid       AccRead

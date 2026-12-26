@@ -118,21 +118,9 @@ data DenseMode
 matrixArithmetic : FpContract
 matrixArithmetic = MkFpContract True True False False False
 
-denseArithmetic : DenseMode -> FpContract
-denseArithmetic DenseExact = fpContractStrict
-denseArithmetic DenseContractOnly = reduceOrder OrderStrictFmaOnly
-denseArithmetic DenseReassocOnly = reduceOrder OrderReassocOnly
-denseArithmetic (DenseRelaxedMma _ _) = matrixArithmetic
-denseArithmetic (DenseRelaxedMmaWiden _ _) = { allowAccWiden := True } matrixArithmetic
-
 bufferZero : (dt : BufferDType) -> RegionId -> BuildM (Operand (bufferTy dt))
 bufferZero (BufFloat dt) = floatValue (floatTy dt) {flt = floatProof dt} 0
 bufferZero BufI64 = extent 0
-
-denseModeLayout : DenseMode -> RhsLayout
-denseModeLayout (DenseRelaxedMma lay _)      = lay
-denseModeLayout (DenseRelaxedMmaWiden lay _) = lay
-denseModeLayout _                            = RhsNormal
 
 ||| Precision-to-mode legality invariant:
 ||| - `PrecBF16ViaF16F32` pairs strictly with live row-major M2 MMA verification.
@@ -287,11 +275,10 @@ record WorkloadSpec where
   name : String
   body : WorkloadBody
 
-||| Single-dispatch workload metadata table derived once from `WorkloadBody` so
-||| manifest kind, target profile, element dtypes, dimensions, expected launch,
-||| and expected MSL accumulator fragment can never drift across separate tag switches.
+||| The catalog fixes the expected launch and arithmetic before scheduling.
 record WorkloadMeta where
   constructor MkWorkloadMeta
+  wmKernel   : KernelSource
   wmKind     : ManifestKind
   wmProfile  : EmitProfile
   wmInDt     : BufferDType
@@ -313,87 +300,36 @@ gateUpRhsStride RhsNormal       _    fullCols _  = rootNat fullCols
 gateUpRhsStride RhsTransposed   _    _        cK = pure cK
 gateUpRhsStride (RhsBlockedN _) Refl _        _  impossible
 
-workloadMeta : WorkloadBody -> WorkloadMeta
-workloadMeta (WDense m n k prec (DenseRelaxedMma layout prof)) =
+denseCase : String -> Nat -> Nat -> Nat -> (prec : DensePrec) -> (mode : DenseMode) ->
+            {auto 0 modeOk : denseModeLegal prec mode = True} -> WorkloadMeta
+denseCase nm m n k prec mode =
   let ps = densePrecSpec prec
-      kd = case prof of
-             EmitM2Live => case ps.rounding of
-                             InputViaF16 => KindDenseBf16ViaF16
-                             InputExact  => case (ps.accDt, layout) of
-                                              (DtF16, RhsNormal)     => KindDenseF16Acc
-                                              (_,     RhsNormal)     => KindDense
-                                              (_,     RhsTransposed) => KindDenseBT
-                                              (_,     RhsBlockedN _) => KindDenseBlk64
-             _          => KindEmitOnly
-      af = case prof of
-             EmitM5Coop => AccFragCoopTensor
-             _               => case ps.accDt of
-                                  DtF16 => AccFragHalf8x8
-                                  _     => AccFragFloat8x8
-  in MkWorkloadMeta kd prof (BufFloat ps.inDt) (BufFloat ps.outDt) m n k ExpectTiledMma af
-workloadMeta (WDense m n k prec (DenseRelaxedMmaWiden layout prof)) =
-  let ps = densePrecSpec prec
-      kd = case prof of
-             EmitM2Live => case layout of
-                             RhsNormal     => KindDense
-                             RhsTransposed => KindDenseBT
-                             RhsBlockedN _ => KindDenseBlk64
-             _          => KindEmitOnly
-      af = case prof of
-             EmitM5Coop => AccFragCoopTensor
-             _               => AccFragFloat8x8
-  in MkWorkloadMeta kd prof (BufFloat ps.inDt) (BufFloat ps.outDt) m n k ExpectTiledMma af
-workloadMeta (WDense m n k prec DenseExact) =
-  let ps = densePrecSpec prec
-  in MkWorkloadMeta KindDenseExact EmitM2Live (BufFloat ps.inDt) (BufFloat ps.outDt) m n k ExpectElement2D AccFragScalar
-workloadMeta (WDense m n k prec DenseContractOnly) =
-  let ps = densePrecSpec prec
-  in MkWorkloadMeta KindDense EmitM2Live (BufFloat ps.inDt) (BufFloat ps.outDt) m n k ExpectElement2D AccFragScalar
-workloadMeta (WDense m n k prec DenseReassocOnly) =
-  let ps = densePrecSpec prec
-  in MkWorkloadMeta KindDense EmitM2Live (BufFloat ps.inDt) (BufFloat ps.outDt) m n k ExpectElement2D AccFragScalar
-workloadMeta (WF16AccOverflow m n k OverflowNativeF16Acc) =
-  MkWorkloadMeta KindF16AccOverflow EmitM2Live (BufFloat DtF16) (BufFloat DtF16) m n k ExpectTiledMma AccFragHalf8x8
-workloadMeta (WF16AccOverflow m n k OverflowWidenedF32Acc) =
-  MkWorkloadMeta KindF16AccOverflowWidened EmitM2Live (BufFloat DtF16) (BufFloat DtF16) m n k ExpectTiledMma AccFragFloat8x8
-workloadMeta (WGeGlu m n) =
-  MkWorkloadMeta KindGeGlu EmitM2Live (BufFloat DtF32) (BufFloat DtF32) m n 0 ExpectElement2D AccFragScalar
-workloadMeta (WGateUpGeGluFused m n k prec {unblocked} layout) =
-  let ps = densePrecSpec prec
-      kd = gateUpKind layout unblocked
-  in MkWorkloadMeta kd EmitM2Live (BufFloat ps.inDt) (BufFloat ps.outDt) m n k ExpectTiledMma AccFragFloat8x8
-workloadMeta (WGateUpBadConst m n k) =
-  MkWorkloadMeta KindGateUpBadConst EmitM2Live (BufFloat DtF32) (BufFloat DtF32) m n k ExpectElement2D AccFragScalar
-workloadMeta (WSoftmax m n SoftmaxOnlineReassocApprox) =
-  MkWorkloadMeta KindSoftmax EmitM2Live (BufFloat DtF32) (BufFloat DtF32) m n 0 ExpectGroupPerRow AccFragScalar
-workloadMeta (WSoftmax m n SoftmaxStrictFmaOnly) =
-  MkWorkloadMeta KindSoftmaxStrict EmitM2Live (BufFloat DtF32) (BufFloat DtF32) m n 0 ExpectElement1D AccFragScalar
-workloadMeta (WSoftmax m n SoftmaxTempReassocApprox) =
-  MkWorkloadMeta KindSoftmaxTemp EmitM2Live (BufFloat DtF32) (BufFloat DtF32) m n 0 ExpectGroupPerRow AccFragScalar
-workloadMeta (WSoftmax m n SoftmaxAuxStoreReassocApprox) =
-  MkWorkloadMeta KindSoftmaxAux EmitM2Live (BufFloat DtF32) (BufFloat DtF32) m n 0 ExpectElement1D AccFragScalar
-workloadMeta (WVocabOnline m n) =
-  MkWorkloadMeta KindVocabOnline EmitM2Live (BufFloat DtF32) (BufFloat DtF32) m n 0 ExpectGroupPerRow AccFragScalar
-workloadMeta (WRowSum m n RowSumF32Warp) =
-  MkWorkloadMeta KindRowSum EmitM2Live (BufFloat DtF32) (BufFloat DtF32) m n 0 ExpectWarpPerRow AccFragScalar
-workloadMeta (WRowSum m n RowSumF32StrictFmaOnly) =
-  MkWorkloadMeta KindRowSumStrict EmitM2Live (BufFloat DtF32) (BufFloat DtF32) m n 0 ExpectElement1D AccFragScalar
-workloadMeta (WRowSum m n RowSumI64Reassoc) =
-  MkWorkloadMeta KindRowSumI64 EmitM2Live BufI64 BufI64 m n 0 ExpectElement1D AccFragScalar
-workloadMeta (WRowSum m n RowSumBF16Reassoc) =
-  MkWorkloadMeta KindRowSumBF16 EmitM2Live (BufFloat DtBF16) (BufFloat DtBF16) m n 0 ExpectElement1D AccFragScalar
-workloadMeta (WPackBlk64 rows cols dt) =
-  MkWorkloadMeta KindPackBlk64 EmitM2Live (BufFloat dt) (BufFloat dt) rows cols 0 ExpectElement2D AccFragScalar
-workloadMeta (WVocabFusedS1 m n k _ prec _ maskMode) =
-  let ps = densePrecSpec prec
-      kd = case maskMode of
-             VocabUnmasked => KindVocabFusedS1
-             VocabMasked   => KindVocabFusedS1Masked
-  in MkWorkloadMeta kd EmitM2Live (BufFloat ps.inDt) (BufFloat DtF32) m n k ExpectTiledMma AccFragFloat8x8
-workloadMeta (WVocabFusedS2 rows chunks) =
-  MkWorkloadMeta KindVocabFusedS2 EmitM2Live (BufFloat DtF32) (BufFloat DtF32) rows chunks 0 ExpectGroupPerRow AccFragScalar
-workloadMeta (WScSparseTop64 rows dimD topK) =
-  MkWorkloadMeta KindScSparseTop64 EmitM2Live (BufFloat DtF16) (BufFloat DtF32) rows dimD topK ExpectElement2D AccFragScalar
+      build : RhsLayout -> FpContract -> ManifestKind -> EmitProfile -> ExpectedLaunch -> ExpectedAccFrag -> WorkloadMeta
+      build layout fp kind profile =
+        MkWorkloadMeta (denseProduct nm (FixedRows m) n k prec layout fp f64PosZeroBits)
+                       kind profile (BufFloat ps.inDt) (BufFloat ps.outDt) m n k
+      scalar : ManifestKind -> FpContract -> WorkloadMeta
+      scalar kind fp = build RhsNormal fp kind EmitM2Live ExpectElement2D AccFragScalar
+      matrix : RhsLayout -> EmitProfile -> FloatDType -> FpContract -> WorkloadMeta
+      matrix layout prof acc fp =
+        let kind = case (prof, ps.rounding, acc, layout) of
+              (EmitM2Live, InputViaF16, _, _) => KindDenseBf16ViaF16
+              (EmitM2Live, _, DtF16, RhsNormal) => KindDenseF16Acc
+              (EmitM2Live, _, _, RhsNormal) => KindDense
+              (EmitM2Live, _, _, RhsTransposed) => KindDenseBT
+              (EmitM2Live, _, _, RhsBlockedN _) => KindDenseBlk64
+              _ => KindEmitOnly
+            frag = case (prof, acc) of
+              (EmitM5Coop, _) => AccFragCoopTensor
+              (_, DtF16) => AccFragHalf8x8
+              _ => AccFragFloat8x8
+        in build layout fp kind prof ExpectTiledMma frag
+  in case mode of
+    DenseExact => scalar KindDenseExact fpContractStrict
+    DenseContractOnly => scalar KindDense (reduceOrder OrderStrictFmaOnly)
+    DenseReassocOnly => scalar KindDense (reduceOrder OrderReassocOnly)
+    DenseRelaxedMma layout prof => matrix layout prof ps.accDt matrixArithmetic
+    DenseRelaxedMmaWiden layout prof => matrix layout prof DtF32 ({allowAccWiden := True} matrixArithmetic)
 
 -- 3. Scoped UOp graph builders
 
@@ -446,10 +382,6 @@ emitGeGluF32 coeff r g u = do
   halfG   <- emitAlu AluFMul TF32 r [cHalf, g]
   geluG   <- emitAlu AluFMul TF32 r [halfG, oneTh]
   emitAlu AluFMul TF32 r [geluG, u]
-
-mkDenseFn : String -> Nat -> Nat -> Nat -> DensePrec -> DenseMode -> FnGraph
-mkDenseFn nm m n k prec mode =
-  denseGraph nm (FixedRows m) n k prec (denseModeLayout mode) (denseArithmetic mode) f64PosZeroBits
 
 ||| Elementwise GeGLU on packed GateUp output `H[m, 2*halfCols] -> Out[m, halfCols]`.
 mkGeGluFn : String -> Nat -> Nat -> FnGraph
@@ -934,32 +866,52 @@ mkScEmbedSparseTop64Fn nm rows dimD topK =
        stO <- emitStore col pOut.argId oIx red.ref
        closeGrid [pIdx,pProb,pEmb,pOut] cM cD i j [red.ref,stO] [body]
 
-buildWorkloadGraph : WorkloadSpec -> FnGraph
-buildWorkloadGraph w = case w.body of
-  WDense m n k prec mode                     => mkDenseFn w.name m n k prec mode
-  WF16AccOverflow m n k OverflowNativeF16Acc =>
-    mkDenseFn w.name m n k PrecF16 (DenseRelaxedMma RhsNormal EmitM2Live)
-  WF16AccOverflow m n k OverflowWidenedF32Acc =>
-    mkDenseFn w.name m n k PrecF16 (DenseRelaxedMmaWiden RhsNormal EmitM2Live)
-  WGeGlu m halfN                             => mkGeGluFn w.name m halfN
-  WGateUpGeGluFused m n k prec {accF32} {exactIn} lay {unblocked} =>
-    mkGateUpGeGluFusedFn w.name m n k prec {accF32} {exactIn} lay {unblocked}
-  WGateUpBadConst m n k                      => mkGateUpBadConstFn w.name m n k
-  WSoftmax _ _ SoftmaxOnlineReassocApprox    => mkSoftmaxFn w.name OrderReassocApprox
-  WSoftmax _ _ SoftmaxStrictFmaOnly          => mkSoftmaxFn w.name OrderStrictFmaOnly
-  WSoftmax _ _ SoftmaxTempReassocApprox      => mkSoftmaxTempFn w.name
-  WSoftmax _ _ SoftmaxAuxStoreReassocApprox  => mkSoftmaxAuxStoreFn w.name
-  WVocabOnline _ _                           => mkVocabOnlineFn w.name OrderReassocApprox
-  WRowSum _ _ RowSumF32Warp                  => mkRowSumFn w.name (BufFloat DtF32)  OrderReassocOnly
-  WRowSum _ _ RowSumF32StrictFmaOnly         => mkRowSumFn w.name (BufFloat DtF32)  OrderStrictFmaOnly
-  WRowSum _ _ RowSumI64Reassoc               => mkRowSumFn w.name BufI64            OrderReassocOnly
-  WRowSum _ _ RowSumBF16Reassoc              => mkRowSumFn w.name (BufFloat DtBF16) OrderReassocOnly
-  WPackBlk64 rows cols dt                    => mkPackBlk64Fn w.name rows cols dt
-  WVocabFusedS1 m n k chunks prec lay maskMd =>
-    let hasMask = case maskMd of VocabMasked => True; VocabUnmasked => False
-    in mkVocabFusedStage1Fn w.name m n k chunks prec lay hasMask
-  WVocabFusedS2 _ _                          => mkVocabOnlineMergeStage2Fn w.name
-  WScSparseTop64 rows dimD topK              => mkScEmbedSparseTop64Fn w.name rows dimD topK
+f32Case : FnGraph -> ManifestKind -> Nat -> Nat -> Nat -> ExpectedLaunch -> WorkloadMeta
+f32Case fg kind m n k launch =
+  MkWorkloadMeta (generalKernel fg) kind EmitM2Live (BufFloat DtF32) (BufFloat DtF32) m n k launch AccFragScalar
+
+workload : String -> WorkloadBody -> WorkloadMeta
+workload nm (WDense m n k prec mode {modeOk}) = denseCase nm m n k prec mode {modeOk}
+workload nm (WF16AccOverflow m n k OverflowNativeF16Acc) =
+  {wmKind := KindF16AccOverflow} (denseCase nm m n k PrecF16 (DenseRelaxedMma RhsNormal EmitM2Live))
+workload nm (WF16AccOverflow m n k OverflowWidenedF32Acc) =
+  {wmKind := KindF16AccOverflowWidened} (denseCase nm m n k PrecF16 (DenseRelaxedMmaWiden RhsNormal EmitM2Live))
+workload nm (WGateUpGeGluFused m n k prec {accF32} {exactIn} lay {unblocked}) =
+  let ps = densePrecSpec prec
+      fg = mkGateUpGeGluFusedFn nm m n k prec {accF32} {exactIn} lay {unblocked}
+  in MkWorkloadMeta (generalKernel fg) (gateUpKind lay unblocked) EmitM2Live
+                    (BufFloat ps.inDt) (BufFloat ps.outDt) m n k ExpectTiledMma AccFragFloat8x8
+workload nm (WVocabFusedS1 m n k chunks prec lay maskMode) =
+  let (kind, masked) = case maskMode of
+        VocabUnmasked => (KindVocabFusedS1, False)
+        VocabMasked => (KindVocabFusedS1Masked, True)
+      fg = mkVocabFusedStage1Fn nm m n k chunks prec lay masked
+  in MkWorkloadMeta (generalKernel fg) kind EmitM2Live (BufFloat (densePrecSpec prec).inDt)
+                    (BufFloat DtF32) m n k ExpectTiledMma AccFragFloat8x8
+workload nm (WRowSum m n variant) =
+  let (kind, dt, order, launch) = case variant of
+        RowSumF32Warp => (KindRowSum, BufFloat DtF32, OrderReassocOnly, ExpectWarpPerRow)
+        RowSumF32StrictFmaOnly => (KindRowSumStrict, BufFloat DtF32, OrderStrictFmaOnly, ExpectElement1D)
+        RowSumI64Reassoc => (KindRowSumI64, BufI64, OrderReassocOnly, ExpectElement1D)
+        RowSumBF16Reassoc => (KindRowSumBF16, BufFloat DtBF16, OrderReassocOnly, ExpectElement1D)
+  in MkWorkloadMeta (generalKernel (mkRowSumFn nm dt order)) kind EmitM2Live dt dt m n 0 launch AccFragScalar
+workload nm (WPackBlk64 m n dt) =
+  MkWorkloadMeta (generalKernel (mkPackBlk64Fn nm m n dt)) KindPackBlk64 EmitM2Live
+                 (BufFloat dt) (BufFloat dt) m n 0 ExpectElement2D AccFragScalar
+workload nm (WScSparseTop64 m n k) =
+  MkWorkloadMeta (generalKernel (mkScEmbedSparseTop64Fn nm m n k)) KindScSparseTop64 EmitM2Live
+                 (BufFloat DtF16) (BufFloat DtF32) m n k ExpectElement2D AccFragScalar
+workload nm (WGeGlu m n) = f32Case (mkGeGluFn nm m n) KindGeGlu m n 0 ExpectElement2D
+workload nm (WGateUpBadConst m n k) = f32Case (mkGateUpBadConstFn nm m n k) KindGateUpBadConst m n k ExpectElement2D
+workload nm (WVocabOnline m n) = f32Case (mkVocabOnlineFn nm OrderReassocApprox) KindVocabOnline m n 0 ExpectGroupPerRow
+workload nm (WVocabFusedS2 m n) = f32Case (mkVocabOnlineMergeStage2Fn nm) KindVocabFusedS2 m n 0 ExpectGroupPerRow
+workload nm (WSoftmax m n variant) =
+  let (kind, fg, launch) = case variant of
+        SoftmaxOnlineReassocApprox => (KindSoftmax, mkSoftmaxFn nm OrderReassocApprox, ExpectGroupPerRow)
+        SoftmaxStrictFmaOnly => (KindSoftmaxStrict, mkSoftmaxFn nm OrderStrictFmaOnly, ExpectElement1D)
+        SoftmaxTempReassocApprox => (KindSoftmaxTemp, mkSoftmaxTempFn nm, ExpectGroupPerRow)
+        SoftmaxAuxStoreReassocApprox => (KindSoftmaxAux, mkSoftmaxAuxStoreFn nm, ExpectElement1D)
+  in f32Case fg kind m n 0 launch
 
 ||| Wave 0 Gate 5 quantization honesty probe: builds a verified `w4a`-style
 ||| `uitofp((u32 >> 0) & 15) * sc` reduction graph over raw `u32` weights and
@@ -1295,7 +1247,7 @@ request {apple} meta = case meta.wmExpected of
 
 emitOneWorkload : WorkloadSpec -> Either String EmittedWorkload
 emitOneWorkload w =
-  let meta = workloadMeta w.body in
+  let meta = workload w.name w.body in
   case meta.wmProfile of
     EmitM2Live => emitOn ProfMetalM2Max meta
     _ => emitOn ProfMetalM5Ultra meta
@@ -1304,7 +1256,7 @@ emitOneWorkload w =
              WorkloadMeta -> Either String EmittedWorkload
     emitOn p {apple} meta = do
       let file = w.name ++ ".metal"
-      kernel <- verifyKernel (gpuProfileTarget p) (buildWorkloadGraph w)
+      kernel <- verifySource (gpuProfileTarget p) meta.wmKernel
       Right spec <- pure (planGpuKernel p (request {p} {apple} meta) kernel)
         | Left err => Left (w.name ++ ": " ++ show err)
       vl <- verifyLaunchContract w.name meta spec

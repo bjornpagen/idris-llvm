@@ -331,8 +331,8 @@ checkDecideWith srv mutateMsl c = do
   gpu <- execDecideSync srv ("decide_" ++ th.name) dom 1 tg msl
   unless (gpu.detOk && gpu.psoSimdWidth == 32 && gpu.psoTgMem <= 32768 && gpu.psoMaxThreads >= tg)
     (Left "invalid Metal result or device contract")
-  actual <- decodeOutcome dom gpu.rawFirstFail
-  cert <- mkDecideCertificate th (TgtMetal MetalM2) msl gpu.rawFirstFail 1
+  actual <- mapFst (\bad => "out-of-domain counterexample " ++ show bad) (decodeOutcome dom gpu.rawFirstFail)
+  cert <- mapFst (\bad => "out-of-domain certificate " ++ show bad) (mkDecideCertificate th (TgtMetal MetalM2) msl gpu.rawFirstFail 1)
   unless (cert.firstCounterexample == actual) (Left "certificate mismatch")
   case agree exactShow (MkSides ("cpu-evalDecide", answer) ("metal-m2-max", actual) []) of
     Left dis => Left (show c ++ ": " ++ show dis)

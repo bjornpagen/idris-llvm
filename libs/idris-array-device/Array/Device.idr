@@ -43,6 +43,7 @@ import UOp.Types
 public export
 data RowBinding = StaticRows | RuntimeRows
 
+export
 arithmetic : ArithPolicy -> FpContract
 arithmetic p = MkFpContract (allowsFmaContraction p) (allowsReductionReassoc p)
                             (allowsScaleFactoring p) (allowsApproxMath p) (allowsAccumWidening p)
@@ -88,7 +89,7 @@ checkView sources storage b = do
       then refuse InvalidBounds b.slotName "Supply backing storage covering every element of the view."
       else Right ()
 
-lower : RowBinding -> ExecutionPlanDesc -> Bits64 -> RowResult Bits64 -> Either Refusal FnGraph
+lower : RowBinding -> ExecutionPlanDesc -> Bits64 -> RowResult Bits64 -> Either Refusal KernelSource
 lower mode p bits outputs = do
   prec <- case p.precision.storageDType of
     F32 => Right PrecF32
@@ -99,17 +100,19 @@ lower mode p bits outputs = do
                StaticRows => FixedRows
                RuntimeRows => const ArgumentRows
   case (p.opKind, p.bindings) of
-    (OpProject m k n _, [a, b, _]) => do
+    (OpProject m k n _, [a, b, c]) => do
+      unless (a.rows == m && a.cols == k && b.rows == k && b.cols == n && c.rows == m && c.cols == n)
+        (refuse UnsupportedShape p.planName "Match each projection view to its ordered axes.")
       layout <- if dense b then Right RhsNormal
                 else if b.offset == 0 && b.rowStride == 1 && b.colStride == k then Right RhsTransposed
                 else refuse UnsupportedShape b.slotName "Use a contiguous RHS or its transpose."
       if dense a
-        then Right (denseGraph p.planName (rows m) n k prec layout (arithmetic p.arithPolicy) bits)
+        then Right (denseProduct p.planName (rows m) n k prec layout (arithmetic p.arithPolicy) bits)
         else refuse UnsupportedShape a.slotName "Use contiguous left-hand rows."
     (OpRowReduce ReduceSum m _ _ _, x :: _) =>
-      Right (rowGraph p.planName (rows m) x (Sum (arithmetic p.arithPolicy) bits outputs))
-    (OpScale m _ _, [x, _]) => Right (rowGraph p.planName (rows m) x (Scale bits))
-    (OpWeightedRows m _ _ _, _) => Right (weightedGraph p.planName (rows m) bits)
+      Right (generalKernel (rowGraph p.planName (rows m) x (Sum (arithmetic p.arithPolicy) bits outputs)))
+    (OpScale m _ _, [x, _]) => Right (generalKernel (rowGraph p.planName (rows m) x (Scale bits)))
+    (OpWeightedRows m _ _ _, _) => Right (generalKernel (weightedGraph p.planName (rows m) bits))
     _ => refuse UnsupportedShape p.planName "Use a projection, row sum, weighted rows or scale."
 
 ||| Only indexed shaders carry strides. The device host independently
@@ -213,6 +216,28 @@ denseArg vs (BindBuf s r) = do
   pure (SliceArg a v.byteOffset bytes owner.bytes owner.align
         (if access r == 1 then ParamReadOnly else ParamReadWrite) (TLArray 1 (snd (encoding v.dtype))))
 
+-- A contiguous slice can have the right byte count and still exchange
+-- the two weight axes. Dense sessions bind physical, prepacked shapes.
+denseArgs : Registry Port -> VerifiedKernel -> List DagBinding -> Either String (List LaunchArg)
+denseArgs vs kernel slots = do
+  args <- traverse (denseArg vs) slots
+  let Just (_,_,b) = productGrid kernel | Nothing => Right args
+      (BindBuf x _ :: BindBuf w _ :: BindBuf y _ :: rest) = slots | _ => Left "product ports"
+  a <- (.view) <$> viewAt vs x
+  r <- (.view) <$> viewAt vs w
+  c <- (.view) <$> viewAt vs y
+  let rows = case (b.rows, rest) of
+        (BoundNat m, []) => a.rows == m
+        (BoundArg 3, [BindI64 m]) => cast a.rows == m
+        _ => False
+      dims = case b.rhs of
+        RhsStrided False _ => (a.cols, c.cols)
+        RhsStrided True _ => (c.cols, a.cols)
+        RhsBlockedN width => (natCeilDiv c.cols width * a.cols, width)
+  unless (rows && a.rows == c.rows && b.inner == BoundNat a.cols && b.cols == BoundNat c.cols &&
+          (r.rows,r.cols) == dims) (Left "product view shape mismatch")
+  Right args
+
 record Render where
   constructor Rendered
   source : String
@@ -294,14 +319,14 @@ compile p abi vs ks (i,k) = do
   parents <- traverse (resolve ks) k.deps
   let deps = sort (map fst parents)
   unless (all (< i) deps && length deps == length (nub deps)) (Left "invalid dispatch dependencies")
-  verified <- verifyKernel (gpuProfileTarget p) k.graph
+  verified <- verifySource (gpuProfileTarget p) k.kernel
   let request : PlanRequest p = case (abi,k.arith) of
         (Indexed (OpProject {}) _, RelaxedMma _) => ReqMatrixAuto
         (Dense, RelaxedMma _) => ReqMatrixAuto
         _ => ReqElement
   Right spec <- pure (planGpuKernel p request verified) | Left err => Left (show err)
   law <- fpCode <$> requireArithmetic (arithmetic k.arith) spec
-  args <- case abi of Dense => traverse (denseArg vs) k.bindings; Indexed _ xs => Right xs
+  args <- case abi of Dense => denseArgs vs verified k.bindings; Indexed _ xs => Right xs
   Right ready <- pure (bindLaunch spec args) | Left e => Left (show e)
   case (abi, boundGrid ready) of
     (Indexed _ _,DispatchEmpty) => Right Nothing
@@ -386,7 +411,7 @@ emitWeightSets plan first more = do
   let Right () = distinctTargets "name" (map (.planName) targets) | Left err => pure (Left err)
   let Right () = distinctTargets "directory" (map (.outDir) targets) | Left err => pure (Left err)
   let Right program = prepare profile Dense plan.allocs plan.views plan.kernels | Left err => pure (Left err)
-  Right src <- origin profile (map (.graph) plan.kernels) | Left err => pure (Left err)
+  Right src <- origin profile (map (sourceGraph . (.kernel)) plan.kernels) | Left err => pure (Left err)
   Right plans <- sequence <$> traverse (issue src program plan.allocs first.safetensorsPath) targets
     | Left err => pure (Left err)
   Right () <- writePlans plans | Left err => pure (Left err)
@@ -405,7 +430,7 @@ arrayView : TensorBindingDesc -> DagView
 arrayView b = MkDagView b.slotName (rootId b) b.dtype b.rows b.cols b.rowStride b.colStride
                          (b.offset * dtypeBytes b.dtype) (b.orientation == Transposed)
 
-indexed : GpuProfileId -> ExecutionPlanDesc -> List Nat -> List LaunchArg -> FnGraph -> List Input ->
+indexed : GpuProfileId -> ExecutionPlanDesc -> List Nat -> List LaunchArg -> KernelSource -> List Input ->
           IO (Either String (Image, List Input))
 indexed profile p args bindings graph sources = do
   let allocs = nubBy (\a,b => a.id == b.id) (map arrayAllocation p.bindings)
@@ -413,7 +438,7 @@ indexed profile p args bindings graph sources = do
       op = MkDagKernel p.planName graph p.arithPolicy [] (slots ++ map (BindI64 . cast) args)
       abi = Indexed p.opKind bindings
   let Right prog = prepare profile abi allocs (map arrayView p.bindings) [op] | Left err => pure (Left err)
-  Right src <- origin profile [graph] | Left err => pure (Left err)
+  Right src <- origin profile [sourceGraph graph] | Left err => pure (Left err)
   Right (_,image) <- issue src prog allocs "" (MkWeightSet "" p.planName "") | Left err => pure (Left err)
   pure (Right (image, if prog.launches == 0 then [] else sources))
 
@@ -529,7 +554,7 @@ compileArray dir target mode call = do
       compiled <$> publish dir image
     Nothing => do
       let host = resolveHost SpecHost
-      let Right ir = verifyKernel (targetHardware host) kernel >>= flip emitArrayModule bindings
+      let Right ir = verifySource (targetHardware host) kernel >>= flip emitArrayModule bindings
             | Left err => pure (compiled (Left err))
       Right _ <- sequence <$> traverse (writeInput scratch dir) sources | Left err => pure (Left err)
       Right () <- writeText (dir ++ "/kernel.ll") ir | Left err => pure (Left err)

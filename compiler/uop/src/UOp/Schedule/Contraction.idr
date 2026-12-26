@@ -13,6 +13,7 @@ import UOp.Op
 import UOp.Pass.InlineUtil
 import UOp.Pass.Pipeline
 import UOp.Pass.Rangeify
+import UOp.Schedule.Apply
 import UOp.Schedule.Legality
 import UOp.Schedule.Search
 import UOp.Schedule.Spec
@@ -553,49 +554,84 @@ portModes fg (ProductForm d _ _) =
   in mode d.outBufSlot == Just Unique && mode d.lhsSlot == Just Borrow && mode d.rhsSlot == Just Borrow
 portModes _ _ = True
 
-||| The graph, its classification and the target come from the same plan.
+kernel : FnGraph -> UIRModule
+kernel fg = MkUIRModule fg.fnName [] [] [fg]
+
+-- A generated product already has closed regions. Keep its exact range
+-- sites on the checked graph. Only external graphs undergo array planning.
+data Admission : HwTarget -> FnGraph -> Type where
+  Planned : (0 plan : ArrayProgram UOp.ExtSym.noImports chip (DeviceGraph raw)) ->
+            (0 exact : (arrayModule plan).fns = [entryGraph]) -> Admission chip entryGraph
+  Declared : (0 ok : LinkedProof PhPostArrays UOp.ExtSym.noImports (kernel entryGraph)) ->
+             UOpId -> UOpId -> DenseBounds -> Admission chip entryGraph
+
 export
 data VerifiedKernel : Type where
-  MkVerifiedKernel : (chip : HwTarget) -> (0 plan : ArrayProgram UOp.ExtSym.noImports chip (DeviceGraph raw)) ->
-                     (fg : FnGraph) -> (0 exact : (arrayModule plan).fns = [fg]) -> (form : KernelForm) ->
-                     (0 owned : portModes fg form = True) -> VerifiedKernel
+  Checked : (chip : HwTarget) -> (fg : FnGraph) -> Admission chip fg ->
+            (form : KernelForm) -> (0 owned : portModes fg form = True) -> VerifiedKernel
 
 export
 kernelTarget : VerifiedKernel -> HwTarget
-kernelTarget (MkVerifiedKernel chip _ _ _ _ _) = chip
+kernelTarget (Checked chip _ _ _ _) = chip
 
 export
 (.graph) : VerifiedKernel -> FnGraph
-(.graph) (MkVerifiedKernel _ _ fg _ _ _) = fg
+(.graph) (Checked _ fg _ _ _) = fg
 
 export
 kernelForm : VerifiedKernel -> KernelForm
-kernelForm (MkVerifiedKernel _ _ _ _ form _) = form
+kernelForm (Checked _ _ _ form _) = form
 
-admitEntry : (target : HwTarget) -> (fg : FnGraph) ->
-             ArrayProgram UOp.ExtSym.noImports target (DeviceGraph (MkUIRModule fg.fnName [] [] [fg])) -> Either String VerifiedKernel
-admitEntry target fg plan with ((arrayModule plan).fns) proof exact
- admitEntry target fg plan | [entry] = do
-  if graphSignature entry /= graphSignature fg
-    then Left (fg.fnName ++ ": planning changed the device entry signature")
-    else Right ()
+export productGrid : VerifiedKernel -> Maybe (UOpId, UOpId, DenseBounds)
+productGrid (Checked _ _ (Declared _ y x b) _ _) = Just (y,x,b)
+productGrid _ = Nothing
+
+admit : (target : HwTarget) -> (entry : FnGraph) -> Admission target entry -> KernelForm -> Either String VerifiedKernel
+admit target entry admission form = do
   -- The caller owns all backing storage. An entry can write through an
   -- exclusive view but cannot consume a managed value or return a buffer.
   unless (isFnGpuAdmissible entry && isGpuScalarTy entry.retTy && all external entry.params)
-    (Left (fg.fnName ++ ": array kernel requires scalar values and caller-owned buffers"))
-  form <- classify entry
+    (Left (entry.fnName ++ ": array kernel requires scalar values and caller-owned buffers"))
   let IsTrue owned = decideBool (portModes entry form)
-        | IsFalse _ => Left (fg.fnName ++ ": product requires borrowed inputs and a unique output")
-  Right (MkVerifiedKernel target plan entry exact form owned)
+        | IsFalse _ => Left (entry.fnName ++ ": product requires borrowed inputs and a unique output")
+  Right (Checked target entry admission form owned)
   where
     external : (Ty, OwnershipMode) -> Bool
     external (t, Owned) = isGpuScalarTy t
     external _ = True
+
+admitEntry : (target : HwTarget) -> (fg : FnGraph) ->
+             ArrayProgram UOp.ExtSym.noImports target (DeviceGraph (kernel fg)) -> Either String VerifiedKernel
+admitEntry target fg plan with ((arrayModule plan).fns) proof exact
+ admitEntry target fg plan | [entry] = do
+  unless (graphSignature entry == graphSignature fg)
+    (Left (fg.fnName ++ ": planning changed the device entry signature"))
+  admit target entry (Planned plan exact) !(classify entry)
  admitEntry target fg plan | _ = Left (fg.fnName ++ ": device entry must be closed after planning")
 
 export
 verifyKernel : HwTarget -> FnGraph -> Either String VerifiedKernel
 verifyKernel target fg = do
-  Right plan <- pure (prepareArrays target noImports (MkUIRModule fg.fnName [] [] [fg]))
+  Right plan <- pure (prepareArrays target noImports (kernel fg))
     | Left err => Left (fg.fnName ++ ": " ++ show err)
   admitEntry target fg plan
+
+export
+verifySource : HwTarget -> KernelSource -> Either String VerifiedKernel
+verifySource target src = do
+  let fg = sourceGraph src
+      Just claim = productClaim src | Nothing => verifyKernel target fg
+  (d,seed,y,x) <- claim
+  Right ok <- pure (checkLinked PhPostArrays noImports (kernel fg)) | Left e => Left (show e)
+  row <- axis fg fg.root y d.mExtent
+  _ <- axis fg row x d.nExtent
+  Right bounds <- pure (directBounds fg d) | Left e => Left (show e)
+  checkProduct planning d bounds SameWidth
+  admit target fg (Declared ok y x bounds) (ProductForm d seed (Right bounds))
+  where
+    axis : FnGraph -> RegionId -> UOpId -> UOpId -> Either String RegionId
+    axis fg home site bound = do
+      Just n <- pure (lookupNode site fg.nodes) | Nothing => Left "missing product range"
+      InstRange AxisGlobal r <- pure n.instr | _ => Left "invalid product range"
+      unless (n.home == home && n.src == [bound]) (Left "product range binding mismatch")
+      pure r

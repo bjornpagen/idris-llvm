@@ -7,14 +7,18 @@ module UOp.Schedule.Apply
 import Data.Bits
 import Data.List
 import Data.Nat
+import Data.Vect
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
+import UOp.Schedule.Spec
 import UOp.Typed
 import UOp.Types
 
 %default total
+%hide UOp.TargetProofs.MmaGeom.m
+%hide UOp.TargetProofs.MmaGeom.k
 
 public export
 i64T : Ty
@@ -333,11 +337,14 @@ emitUnitRet r = do
   u <- emitRecipe r (PKConst CUnit)
   emitReturn r u
 
+buildResult : String -> Ty -> BuildM (List RegionNode, a) -> (FnGraph, a)
+buildResult nm retT (MkBuildM build) =
+  let ((rgns, value), st) = build (MkGraphAcc emptyBound (snd (allot emptyBound)) [])
+  in (MkFnGraph nm retT rootId (reverse st.nodesRev) rgns, value)
+
 export
 buildFnGraph : String -> Ty -> BuildM (List RegionNode) -> FnGraph
-buildFnGraph nm retT (MkBuildM build) =
-  let (rgns, st) = build (MkGraphAcc emptyBound (snd (allot emptyBound)) [])
-  in MkFnGraph nm retT rootId (reverse st.nodesRev) rgns
+buildFnGraph nm ty body = fst (buildResult nm ty (map (\rs => (rs, ())) body))
 
 export
 aluValue : (op : AluOp) -> (t : Ty) -> RegionId -> (xs : List UOpId) ->
@@ -358,3 +365,178 @@ emitReduce contract ac {t} {ok} parent count seed body ix stmts element = do
   ret <- emitReturn body element.ref
   result <- fresh $ \u => mkReduction u contract ac t {ok} parent count.ref seed.ref body
   pure (Result result, MkRegionNode body (Just parent) RgnReduceBody [ix.indexArg] [] stmts ret)
+
+export u64T : Ty
+u64T = TInt W64 Unsigned
+
+public export
+data FloatDType = DtF32 | DtF16 | DtBF16
+
+export floatTy : FloatDType -> Ty
+floatTy DtF32 = TF32
+floatTy DtF16 = TF16
+floatTy DtBF16 = TBF16
+
+export 0 floatProof : (dt : FloatDType) -> IsArithFloat (Apply.floatTy dt)
+floatProof DtF32 = AFF32
+floatProof DtF16 = AFF16
+floatProof DtBF16 = AFBF16
+
+export convertFloat : CastOp -> FloatDType -> RegionId -> UOpId -> BuildM UOpId
+convertFloat op dt r u = emitCast op (floatTy dt) r u {scalar = floatCast op (floatProof dt)}
+
+public export
+record DensePrecSpec where
+  constructor MkDensePrecSpec
+  inDt, accDt, outDt : FloatDType
+  rounding : MmaInputRounding
+
+public export
+data DensePrec = PrecF32 | PrecF16F32 | PrecF16 | PrecBF16F32 | PrecBF16ViaF16F32
+               | PrecF16F32CastF16 | PrecBF16F32CastBF16
+
+public export densePrecSpec : DensePrec -> DensePrecSpec
+densePrecSpec PrecF32             = MkDensePrecSpec DtF32  DtF32 DtF32  InputExact
+densePrecSpec PrecF16F32          = MkDensePrecSpec DtF16  DtF32 DtF32  InputExact
+densePrecSpec PrecF16             = MkDensePrecSpec DtF16  DtF16 DtF16  InputExact
+densePrecSpec PrecBF16F32         = MkDensePrecSpec DtBF16 DtF32 DtF32  InputExact
+densePrecSpec PrecBF16ViaF16F32   = MkDensePrecSpec DtBF16 DtF32 DtF32  InputViaF16
+densePrecSpec PrecF16F32CastF16   = MkDensePrecSpec DtF16  DtF32 DtF16  InputExact
+densePrecSpec PrecBF16F32CastBF16 = MkDensePrecSpec DtBF16 DtF32 DtBF16 InputExact
+
+public export isPow2Block : Nat -> Bool
+isPow2Block bn = bn == 32 || bn == 64 || bn == 128
+
+public export
+data RhsLayout : Type where
+  RhsNormal, RhsTransposed : RhsLayout
+  RhsBlockedN : (bn : Nat) -> {auto 0 validBn : isPow2Block bn = True} -> RhsLayout
+
+||| Storage is [N/bn,K,bn]. Only the active lanes of the last block are read.
+export
+emitBlockedNIndex : (bn : Nat) -> {auto 0 validBn : isPow2Block bn = True} ->
+                    RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
+emitBlockedNIndex bn r k j inner = do
+  width <- emitI64 (cast bn) r
+  mask <- emitI64 (cast bn - 1) r
+  shift <- emitU64 (if bn == 32 then 5 else if bn == 64 then 6 else 7) r
+  unsigned <- emitCast CastBitcast u64T r j
+  upper <- emitAlu AluShrU u64T r [unsigned, shift]
+  hi <- emitCast CastBitcast i64T r upper
+  span <- emitAlu AluMul i64T r [inner, width]
+  base <- emitAlu AluMul i64T r [hi, span]
+  off <- emitAlu AluMul i64T r [k, width]
+  lane <- emitAlu AluAnd i64T r [j, mask]
+  at <- emitAlu AluAdd i64T r [base, off]
+  emitAlu AluAdd i64T r [at, lane]
+
+-- Return the storage map and its address together. A transposed read
+-- interchanges the two indices and uses the reduction pitch.
+rhsRead : RhsLayout -> RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> BuildM (RhsStorage UOpId, UOpId)
+rhsRead RhsNormal r k j n _ = map (RhsStrided False n,) (rowIndex r k n j)
+rhsRead RhsTransposed r k j _ l = map (RhsStrided True l,) (rowIndex r j l k)
+rhsRead (RhsBlockedN bn {validBn}) r k j _ l =
+  map (Spec.RhsBlockedN bn,) (emitBlockedNIndex bn {validBn} r k j l)
+
+export emitRhsIndex : RhsLayout -> RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
+emitRhsIndex layout r k j n l = snd <$> rhsRead layout r k j n l
+
+export emitAccumOperand : DensePrecSpec -> RegionId -> UOpId -> BuildM UOpId
+emitAccumOperand ps r raw = case ps.rounding of
+  InputViaF16 => do
+    wide <- emitCast CastNumWiden TF32 r raw
+    half <- emitCast CastNumNarrow TF16 r wide
+    emitCast CastNumWiden TF32 r half
+  InputExact => if floatTy ps.inDt == floatTy ps.accDt then pure raw else convertFloat CastNumWiden ps.accDt r raw
+
+export rootNat : Nat -> BuildM UOpId
+rootNat n = emitI64 (cast n) rootId
+
+export rootDims : {0 arity : Nat} -> Vect arity Nat -> BuildM (Vect arity UOpId)
+rootDims = traverse rootNat
+
+export gridAxis : BuildM (r : RegionId ** IndexParam r)
+gridAxis = do
+  r <- freshRgn
+  i <- reductionIndex r
+  pure (r ** i)
+
+export
+globalRange : RegionId -> (r : RegionId) -> UOpId -> IndexParam r ->
+              List UOpId -> List RegionNode -> BuildM (UOpId, List RegionNode)
+globalRange parent r n i stmts nested = do
+  end <- emitUnitRet r
+  loop <- emitRange AxisGlobal parent n r
+  pure (loop, MkRegionNode r (Just parent) RgnRangeBody [i.indexArg] [] stmts end :: nested)
+
+public export
+data RowExtent = FixedRows Nat | ArgumentRows
+
+arrayBody : {0 arity : Nat} -> String -> RowExtent -> Vect arity (Ty, OwnershipMode) ->
+            (Vect arity UOpId -> UOpId -> BuildM ((UOpId, List RegionNode), a)) -> (FnGraph, a)
+arrayBody nm rows buffers body = buildResult nm TUnit $ do
+  ps <- traverse (uncurry blockParam) buffers
+  (bound, root) <- case rows of
+    FixedRows m => do c <- rootNat m; pure (c, toList ps)
+    ArgumentRows => do p <- blockParam i64T Borrow; pure (p.argId, toList ps ++ [p])
+  ((loop, regions), value) <- body (map argId ps) bound
+  ret <- emitUnitRet rootId
+  pure (MkRegionNode rootId Nothing RgnFnBody root [] [loop] ret :: regions, value)
+
+export
+arrayKernel : {0 arity : Nat} -> String -> RowExtent -> Vect arity (Ty, OwnershipMode) ->
+              (Vect arity UOpId -> UOpId -> BuildM (UOpId, List RegionNode)) -> FnGraph
+arrayKernel nm rows ps f = fst (arrayBody nm rows ps (\args,m => map (\rs => (rs, ())) (f args m)))
+
+-- Only this builder owns the association between a graph, its operand
+-- identities and the two range sites. External graphs arrive unclassified.
+export
+data KernelSource = Incoming FnGraph | Generated FnGraph (Either String (ContractionDesc, Bits32, UOpId, UOpId))
+
+export generalKernel : FnGraph -> KernelSource
+generalKernel = Incoming
+
+export sourceGraph : KernelSource -> FnGraph
+sourceGraph (Incoming g) = g
+sourceGraph (Generated g _) = g
+
+export productClaim : KernelSource -> Maybe (Either String (ContractionDesc, Bits32, UOpId, UOpId))
+productClaim (Incoming _) = Nothing
+productClaim (Generated _ d) = Just d
+
+export
+denseProduct : String -> RowExtent -> Nat -> Nat -> DensePrec -> RhsLayout -> FpContract -> Bits64 -> KernelSource
+denseProduct name rows cols inner prec layout law seed =
+  let ps = densePrecSpec prec
+      t = floatTy ps.inDt
+      out = floatTy ps.outDt
+      acc = floatTy ps.accDt
+      src = (TLArray 1 t, Borrow)
+      m = case rows of FixedRows height => height; ArgumentRows => 0
+      (graph, claim) = arrayBody name rows [src, src, (TLArray 1 out, Unique)] $ \[x,w,y], height => do
+        n <- rootNat cols
+        k <- extent inner rootId
+        ldN <- pitch cols n
+        ldK <- pitch inner k.ref
+        (row ** i) <- gridAxis
+        (col ** j) <- gridAxis
+        init <- floatValue (floatTy ps.accDt) {flt = floatProof ps.accDt} seed col
+        (term ** z) <- gridAxis
+        a <- rowIndex term i.counter ldK z.counter >>= emitLoad t term x
+        (rhs, index) <- rhsRead layout term z.counter j.counter ldN ldK
+        b <- emitLoad t term w index
+        lhs <- emitAccumOperand ps term a
+        weight <- emitAccumOperand ps term b
+        mul <- aluValue AluFMul (floatTy ps.accDt) term [lhs, weight]
+        (red, dot) <- emitReduce law AcAdd {ok = ReduceFAdd {flt = floatProof ps.accDt}} col k init term z [a,b] mul
+        value <- if acc == out then pure red.ref else convertFloat CastNumNarrow ps.outDt col red.ref
+        cell <- rowIndex col i.counter ldN j.counter
+        store <- emitStore col y cell value
+        (c, children) <- globalRange row col n j [red.ref, store] [dot]
+        (r, rs) <- globalRange rootId row height i [c] children
+        let d = MkContractionDesc height n k.ref ldK ldN rhs Nothing 0 1 2 t out acc ps.rounding FormDenseSingle law
+        let fact : (ContractionDesc, Bits32, UOpId, UOpId) = (d, f64BitsToF32Bits seed, r, c)
+        pure ((r,rs), fact)
+  in Generated graph $ if max m (max cols inner) > 0x7FFFFFFFFFFFFFFF then Left "product extent exceeds i64"
+     else if acc /= TF32 && seed /= 0 then Left "reduction requires +0 or a constant F32 seed"
+     else Right claim

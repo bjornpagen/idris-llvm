@@ -29,7 +29,7 @@ data Expectation
 public export
 record WorkloadCase where
   constructor Example
-  graph : FnGraph
+  kernel : KernelSource
   buffers : List LaunchArg
   expectation : Expectation
 
@@ -51,10 +51,11 @@ output t n = BufferArg 3 ParamReadWrite (TLArray 1 t) (n * deviceStride t)
 
 dense : String -> (m, n, k : Nat) -> DensePrec -> RhsLayout -> Expectation -> WorkloadCase
 dense nm m n k prec layout want =
-  let ty = floatTy (densePrecSpec prec).inDt
+  let ps = densePrecSpec prec
+      ty = floatTy ps.inDt
       fp = case want of DenseMma _ _ => relaxed; _ => fpContractStrict
-  in Example (denseGraph nm (FixedRows m) n k prec layout fp 0)
-             [input 1 ty (m*k), input 2 ty (n*k), output TF32 (m*n)] want
+  in Example (denseProduct nm (FixedRows m) n k prec layout fp 0)
+             [input 1 ty (m*k), input 2 ty (n*k), output (floatTy ps.outDt) (m*n)] want
 
 -- Same-width products additionally cover reversed parameter order and
 -- integer accumulation, which are outside the library's F32 result surface.
@@ -79,7 +80,7 @@ plain nm t mul {ar} {ok} zero m n k swap =
         st <- emitStore col c posC result.ref
         (inner, children) <- globalRange row col nN j [result.ref, st] [body]
         globalRange rootId row mN i [inner] children
-  in Example fg [input 1 t (if swap then n*k else m*k), input 2 t (if swap then m*k else n*k), output t (m*n)] Scalar
+  in Example (generalKernel fg) [input 1 t (if swap then n*k else m*k), input 2 t (if swap then m*k else n*k), output t (m*n)] Scalar
 
 foldRows : String -> (t : Ty) -> {auto 0 flt : IsArithFloat t} -> (op : AcOp) ->
            {auto 0 ok : ReduceTyping op t} -> Bits64 -> Expectation -> WorkloadCase
@@ -95,7 +96,7 @@ foldRows nm t {flt} op {ok} bits want =
         (result, body) <- emitReduce fp op {ok} row width z col q [v.ref] v
         st <- emitStore row y i.counter result.ref
         globalRange rootId row n i [result.ref,st] [body]
-  in Example fg [input 1 t 1024, output t 16] want
+  in Example (generalKernel fg) [input 1 t 1024, output t 16] want
 
 pairMap : String -> (a,b,c : Ty) -> (RegionId -> UOpId -> UOpId -> BuildM UOpId) -> Expectation -> WorkloadCase
 pairMap nm a b c f want =
@@ -106,7 +107,7 @@ pairMap nm a b c f want =
         v <- f r ax by
         st <- emitStore r z i.counter v
         globalRange rootId r n i [ax,by,st] []
-  in Example fg [input 1 a 64, input 2 b 64, output c 64] want
+  in Example (generalKernel fg) [input 1 a 64, input 2 b 64, output c 64] want
 
 bits64 : RegionId -> UOpId -> UOpId -> BuildM UOpId
 bits64 body x y = do
@@ -139,13 +140,13 @@ casts proved r x y = do
   emitAlu AluXor i32T r [int, !(emitCast CastBitcast i32T r f)]
 
 export
-badCast : FnGraph
-badCast = (pairMap "no_finite" (TInt W32 Unsigned) i32T i32T (casts False) Scalar).graph
+badCast : KernelSource
+badCast = (pairMap "no_finite" (TInt W32 Unsigned) i32T i32T (casts False) Scalar).kernel
 
 export
-badWarps : List FnGraph
-badWarps = [ (foldRows "warp_bmax" TBF16 AcMax f64NegInfBits WarpReduction).graph
-           , (foldRows "warp_bmin" TBF16 AcMin f64PosInfBits WarpReduction).graph ]
+badWarps : List KernelSource
+badWarps = [ (foldRows "warp_bmax" TBF16 AcMax f64NegInfBits WarpReduction).kernel
+           , (foldRows "warp_bmin" TBF16 AcMin f64PosInfBits WarpReduction).kernel ]
 
 export
 cases : PtxTier -> List WorkloadCase

@@ -235,34 +235,34 @@ ro slot dt n = BufferArg slot ParamReadOnly (TLArray 1 (elemTyOf dt)) (n * (if d
 rw : Nat -> ElemDType -> Nat -> LaunchArg
 rw slot dt n = BufferArg slot ParamReadWrite (TLArray 1 (elemTyOf dt)) (n * (if dt == EF16 then 2 else 4))
 
-prepare : String -> String -> FnGraph -> List LaunchArg -> PlanRequest ProfMetalM2Max ->
+prepare : String -> String -> KernelSource -> List LaunchArg -> PlanRequest ProfMetalM2Max ->
           Nat -> Nat -> Nat -> Bits64 -> Double -> Double -> String ->
           Bool -> Bits64 -> Double -> Either String EmittedPlan
 prepare kind dt fg args req m n k seed a b ops half ulps eps = do
-  vk <- verifyKernel (gpuProfileTarget ProfMetalM2Max) fg
+  vk <- verifySource (gpuProfileTarget ProfMetalM2Max) fg
   spec <- mapFst show (planGpuKernel ProfMetalM2Max req vk)
   bound <- mapFst show (bindLaunch spec args)
   let DispatchRun gx gy 1 tx ty 1 = boundGrid bound | _ => Left "expected nonempty 2D dispatch"
   msl <- emitMetal [boundSpec bound]
-  pure (MkEmittedPlan kind dt fg.fnName m n k seed a b ops tx ty gx gy 40 half ulps eps msl)
+  pure (MkEmittedPlan kind dt vk.graph.fnName m n k seed a b ops tx ty gx gy 40 half ulps eps msl)
 
 compileTensorCase : TensorCase -> Either String EmittedPlan
 compileTensorCase (TCaseElem1D dt n m pad padded ops a b seed) =
-  let fg = mkElem1DFn "fuzz_elem" dt n m pad padded ops a b
+  let fg = generalKernel (mkElem1DFn "fuzz_elem" dt n m pad padded ops a b)
       chain = joinBy "," ((if padded then ["PADSLICE"] else []) ++ map show ops)
   in prepare "ELEM1D" (show dt) fg [ro 1 dt n, ro 2 dt m, rw 3 dt n] ReqElement
              m n pad seed a b chain (dt==EF16) (if dt==EF16 then 4 else 8) (if dt==EF16 then 4.0e-3 else 1.0e-6)
 compileTensorCase (TCaseReduceRow op m n seed) =
-  prepare "REDUCE_ROW" "F32" (mkRowReduce "fuzz_reduce" EF32 m n op False)
+  prepare "REDUCE_ROW" "F32" (generalKernel $ mkRowReduce "fuzz_reduce" EF32 m n op False)
           [ro 1 EF32 (m*n),rw 2 EF32 m] ReqWarpReduce
           m n 1 seed 0.0 0.0 (show op) False 12 1.5e-6
 compileTensorCase (TCaseSoftmax dt m n seed) =
-  prepare "SOFTMAX" (show dt) (mkNorm "fuzz_softmax" dt m n True False)
+  prepare "SOFTMAX" (show dt) (generalKernel $ mkNorm "fuzz_softmax" dt m n True False)
           [ro 1 dt (m*n),rw 2 dt (m*n)] ReqGroupReduce
           m n 1 seed 0.0 0.0 "-" (dt==EF16) (if dt==EF16 then 4 else 12) (if dt==EF16 then 4.0e-3 else 1.5e-6)
 compileTensorCase (TCaseLayerNorm affine m n seed) =
   prepare (if affine then "LAYERNORM_AFFINE" else "LAYERNORM") "F32"
-          (mkNorm "fuzz_norm" EF32 m n False affine)
+          (generalKernel $ mkNorm "fuzz_norm" EF32 m n False affine)
           (if affine then [ro 1 EF32 (m*n),ro 2 EF32 n,ro 3 EF32 n,rw 4 EF32 (m*n)]
            else [ro 1 EF32 (m*n),rw 2 EF32 (m*n)]) ReqGroupReduce
           m n 1 seed 1.0e-5 0.0 "-" False 24 2.0e-6
@@ -273,13 +273,13 @@ compileTensorCase (TCaseGemm mode plan m n k seed) =
       args = [ro 1 dt (m*k),ro 2 dt (k*n),rw 3 out (m*n)] ++ (if bias then [ro 4 EF32 n] else [])
       prec = case mode of GmF16 => PrecF16F32CastF16; GmF16F32 => PrecF16F32; _ => PrecF32
       fp = case plan of Direct => fpContractStrict; Matrix => MkFpContract True True False False False
-      fg = if bias then mkBiased "fuzz_biased" m n k
-           else denseGraph "fuzz_gemm" (FixedRows m) n k prec RhsNormal fp 0
+      fg = if bias then generalKernel (mkBiased "fuzz_biased" m n k)
+           else denseProduct "fuzz_gemm" (FixedRows m) n k prec RhsNormal fp 0
       req = case plan of Direct => ReqElement; Matrix => ReqMatrixAuto
   in prepare (if bias then "GEMM_BIAS_RELU" else "GEMM") (if mode == GmF16F32 then "F16_F32" else show dt)
              fg args req m n k seed 0.0 0.0 "-" (out==EF16) (if out==EF16 then 8 else 24) (if out==EF16 then 6.0e-3 else 2.0e-6)
 compileTensorCase (TCaseGemv dt m k seed) =
-  prepare "GEMV" (show dt) (mkRowReduce "fuzz_gemv" dt m k RedAdd True)
+  prepare "GEMV" (show dt) (generalKernel $ mkRowReduce "fuzz_gemv" dt m k RedAdd True)
           [ro 1 dt (m*k),ro 2 dt k,rw 3 dt m] ReqWarpReduce
           m 1 k seed 0.0 0.0 "-" (dt==EF16) (if dt==EF16 then 8 else 24) (if dt==EF16 then 6.0e-3 else 2.0e-6)
 isOddDim : Nat -> Bool
