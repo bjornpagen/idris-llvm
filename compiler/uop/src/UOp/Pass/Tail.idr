@@ -463,6 +463,26 @@ isPureReadNode nd = case nd.instr of
     in canEliminate sym.effects && not (extSymInvalidatesHeapReads sym)
   _ => False
 
+-- One parameter receives, at every call, a field taken from itself.
+shrinksST : (UOpId -> ST s (Maybe UOpNode)) -> List BlockArg -> List (List UOpId) -> ST s Bool
+shrinksST look params calls = go 0 params
+  where
+    fieldOf : UOpId -> Nat -> Nat -> List UOpId -> ST s Bool
+    fieldOf p sid k inputs = do
+      let u :: _ = drop k inputs | [] => pure False
+      Just nd <- look u | Nothing => pure False
+      pure (case (nd.instr, nd.src) of
+        (InstField from _ _, [x]) => from == sid && x == p
+        _ => False)
+
+    go : Nat -> List BlockArg -> ST s Bool
+    go _ [] = pure False
+    go k (a :: rest) = case a.argTy of
+      TSum sid => do
+        ok <- allListST (fieldOf a.argId sid k) calls
+        ifST ok (pure True) (go (S k) rest)
+      _ => go (S k) rest
+
 -- A body is total when nothing it runs or calls, directly or not, can fail
 -- to return. A cycle of tail calls may still pass, as each member does.
 computeTotalPureFnsST : UIRModule -> STSet FnId s -> ST s (STSet FnId s)
@@ -473,23 +493,6 @@ computeTotalPureFnsST mod multi = do
   forEachST mod.fns (\fg => unlessST !(testBitST mayStay fg.fnId) (setBitST settled fg.fnId))
   pure settled
   where
-    decAt : STMap UOpId s UOpNode -> Nat -> UOpId -> Nat -> UOpNode -> ST s Bool
-    decAt ns k pId sid sc = case drop k sc.src of
-      u :: _ => do
-        Just nd <- lookupST ns u | Nothing => pure False
-        case (nd.instr, nd.src) of
-          (InstField fSid _ _, [src0]) => pure (fSid == sid && src0 == pId)
-          _ => pure False
-      [] => pure False
-
-    anyDec : STMap UOpId s UOpNode -> List UOpNode -> Nat -> List BlockArg -> ST s Bool
-    anyDec _ _ _ [] = pure False
-    anyDec ns selfNodes k (a :: rest) = case a.argTy of
-      TSum sid => do
-        ok <- allListST (decAt ns k a.argId sid) selfNodes
-        ifST ok (pure True) (anyDec ns selfNodes (S k) rest)
-      _ => anyDec ns selfNodes (S k) rest
-
     returnsST : FnGraph -> ST s Bool
     returnsST fg = do
       let False = any (\nd => not (isCallNode nd || isPureReadNode nd)) fg.nodes
@@ -499,7 +502,7 @@ computeTotalPureFnsST mod multi = do
         [] => pure True
         selfNodes => case fastRootRegion fg of
           Nothing => pure False
-          Just root => do ns <- loadNodeTblST fg.nodes; anyDec ns selfNodes 0 root.args
+          Just root => do ns <- loadNodeTblST fg.nodes; shrinksST (lookupST ns) root.args (map (.src) selfNodes)
 
 matchBoolWhereST : STFnArena s -> UOpNode -> UOpId -> ST s (Maybe (BoolAccumOp, UOpId))
 matchBoolWhereST arena comb callId = case (comb.instr, comb.ty, comb.src) of
@@ -592,7 +595,7 @@ lowerBoolAccumInFnST totalFns fg = do
        InstCall fn => if fn == fg.fnId then pure True else testBitST totalFns fn
        _ => pure (isPureReadNode nd)) fg.nodes)
     (pure False)
-  structDec <- ifST allPure (checkStructDec body.args arms arena) (pure False)
+  structDec <- ifST allPure (shrinksST (lookupNodeST arena) body.args (map (\arm => arm.call.src) arms)) (pure False)
   ifST structDec
     (do root <- allotST arena.nextRgn
         enterLoopST arena root body [] []
@@ -632,26 +635,6 @@ lowerBoolAccumInFnST totalFns fg = do
         rewriteStateLoopExitsST arena returns lp (testBitST changed)
           (\rid, val, _ => emitCombine rid lp.loopStateId val)
         Just <$> compactFnArenaST arena removed)
-  where
-    checkStructDec : List BlockArg -> List BoolArm -> STFnArena s -> ST s Bool
-    checkStructDec params as ar = anyParam 0 params
-      where
-        decAt : Nat -> UOpId -> Nat -> BoolArm -> ST s Bool
-        decAt k pId sid arm = case drop k arm.call.src of
-          u :: _ => do
-            Just nd <- lookupNodeST ar u | Nothing => pure False
-            case (nd.instr, nd.src) of
-              (InstField fSid _ _, [src0]) => pure (fSid == sid && src0 == pId)
-              _ => pure False
-          [] => pure False
-
-        anyParam : Nat -> List BlockArg -> ST s Bool
-        anyParam _ [] = pure False
-        anyParam k (a :: rest) = case a.argTy of
-          TSum sid => do
-            ok <- allListST (decAt k a.argId sid) as
-            ifST ok (pure True) (anyParam (S k) rest)
-          _ => anyParam (S k) rest
 
 -- 3. Top-level Tail pass orchestration
 
