@@ -10,8 +10,6 @@
 module Libraries.Data.List.Finite
 
 import Control.WellFounded
-import Data.DPair
-import Data.Fin
 import Data.List.Elem
 import Data.Nat
 import Data.Vect
@@ -90,22 +88,11 @@ export
   values = vects n values
   complete v = vectsComplete complete v
 
-||| Every number below a bound is among base's numbers below it.
-public export
-elemAllFins : (i : Fin m) -> Elem i (Data.Fin.List.allFins m)
-elemAllFins FZ = Here
-elemAllFins (FS i) = There (elemMap FS (elemAllFins i))
-
 export
-{m : Nat} -> Finite (Fin m) where
-  values = Data.Fin.List.allFins m
-  complete = elemAllFins
-
-||| The numbers below a bound, the largest first.
-public export
-below : Nat -> List Nat
-below Z = []
-below (S s) = s :: below s
+Finite Bool where
+  values = [False, True]
+  complete False = Here
+  complete True = There Here
 
 ||| Every pair of a value of one list and a value of another, the first
 ||| list's order outermost.

@@ -22,12 +22,20 @@
 |||      inside SCC(f), and a singleton SCC without a self-loop has no non-empty
 |||      closed walks. Dropping inter-SCC edges and loopless singletons leaves
 |||      the set of closed walks — and hence every idempotent in S — identical.
-|||   2. Powers of a closed walk (`decreases`): some power of g : f ->* f has
+|||   2. Calls that every loop decreases by (`contested`): let each function of
+|||      a component have some arguments that each call hands on, each to one
+|||      of the callee's no larger and no two to the same. No function then has
+|||      fewer than its caller, so round a loop all have as many, and a call
+|||      permutes them. Some power of a loop hands each on to itself, and
+|||      decreases one if a call in it does: no loop with that call is endless.
+|||      Such calls go, as those between components do. A function whose n
+|||      arguments come back in any order took n! graphs to say so.
+|||   3. Powers of a closed walk (`decreases`): some power of g : f ->* f has
 |||      a decreasing diagonal iff a Smaller arc of g lies on a cycle of
 |||      arguments, so on one through each argument at most once. The first n
 |||      powers therefore tell, where the idempotent among them may be the
 |||      least common multiple of the cycles' lengths away.
-|||   3. Dominance antichain pruning (`search`): Under the
+|||   4. Dominance pruning (`search`): Under the
 |||      entrywise information order A <= B (Unknown < Same < Smaller),
 |||      composition is monotone (A1 <= A2 /\ B1 <= B2 => A1;B1 <= A2;B2), and
 |||      so are powers. Thus whenever a walk w : f ->* h is
@@ -41,9 +49,9 @@
 |||      covers longer ones: taken depth first, a function whose n calls each
 |||      decrease another argument and pass it once more took over 2^n walks
 |||      to keep n.
-|||   4. Shared `CallPath`: it shares walk prefixes as a binary tree and
+|||   5. Shared `CallPath`: it shares walk prefixes as a binary tree and
 |||      flattens to `CallSeq` only when reporting failure.
-|||   5. One walk settles all it visits (`unjudged`): it visits whatever
+|||   6. One walk settles all it visits (`unjudged`): it visits whatever
 |||      its functions refer to, so where none of them refers to what may not
 |||      end and no loop of theirs fails, each one's own walk, a part of this
 |||      one, says the same.
@@ -60,6 +68,7 @@ import Libraries.Data.SparseMatrix
 
 import Control.WellFounded
 
+import Data.DPair
 import Data.Fin
 import Data.List
 import Data.List.Elem
@@ -138,10 +147,6 @@ indexBy keyOf xs = go 0 xs Refl empty
                    Just _ => acc
                    Nothing => insert k (finAt done (length ys) fits) acc
       in go (S done) ys next acc'
-
-total
-dropLArray : (1 _ : LArray s a) -> b -> !* b
-dropLArray arr res = let MkBang _ = LArray.freeze arr in MkBang res
 
 ------------------------------------------------------------------------
 -- 2. Bit-parallel size-change matrices & exact criterion predicates
@@ -394,282 +399,94 @@ graphOfChange (Wide n w) ch =
         else fillRows rows arr
 
 ------------------------------------------------------------------------
--- 3. Erased finiteness witness trie (`WordTrie`, `RowTrie`)
+-- 3. The graphs a search has met, and why it ends
 ------------------------------------------------------------------------
--- `BWord` and `RowKey` live solely at quantity 0. One generic `Ins` outcome
--- and one generic `insertWord` drive both `RowTrie` (matrix rows) and `search`
--- (function-id + matrix pairs), supplying the erased `Not (Elem key seen)`
--- witness for `Accessible LT room` termination without `assert_total`.
 
-data BWord : Nat -> Type where
-  BZero : BWord k
-  B0    : BWord k -> BWord (S k)
-  B1    : BWord k -> BWord (S k)
+-- What a graph is told apart by, a value of a finite type: the lowest `cap`
+-- bits of each of its words.
+total
+bits : (cap : Nat) -> Bits64 -> Vect cap Bool
+bits Z _ = []
+bits (S k) x = (bAnd x 1 == 0) :: bits k (prim__shr_Bits64 x 1)
 
 total
-0 bwordStep : Bool -> Bool -> BWord k -> BWord (S k)
-bwordStep True _ _ = BZero
-bwordStep False True w = B0 w
-bwordStep False False w = B1 w
+0 Key : (cap, len : Nat) -> Type
+Key cap len = Vect len (Vect cap Bool, Vect cap Bool)
 
 total
-0 toBWord : (k : Nat) -> Bits64 -> BWord k
-toBWord Z _ = BZero
-toBWord (S k) w = bwordStep (w == 0) (bAnd w 1 == 0) (toBWord k (prim__shr_Bits64 w 1))
+0 rowsFrom : (cap, done, left : Nat) -> (0 _ : done + left = len) -> BitGraph len -> Key cap left
+rowsFrom _ _ Z _ _ = []
+rowsFrom cap done (S left) fits g =
+  let r = index1 g (finAt done left fits)
+  in (bits cap r.le, bits cap r.lt) :: rowsFrom cap (S done) left (trans (plusSuccRightSucc done left) fits) g
 
 total
-0 bwords : (k : Nat) -> List (BWord k)
-bwords Z = [BZero]
-bwords (S k) = let ws = bwords k in BZero :: map B0 ws ++ map B1 ws
+0 key : (cap, len : Nat) -> BitGraph len -> Key cap len
+key cap len = rowsFrom cap 0 len Refl
+
+data Apart : a -> a -> Type where
+  Differ : (0 _ : Not (x = y)) -> Apart x y
 
 total
-0 bwordsComplete : {k : Nat} -> (x : BWord k) -> Elem x (bwords k)
-bwordsComplete {k = Z} BZero = Here
-bwordsComplete {k = S k} BZero = Here
-bwordsComplete {k = S k} (B0 w) = There (elemAppendLeft (elemMap B0 (bwordsComplete w)))
-bwordsComplete {k = S k} (B1 w) = There (elemAppendRight (elemMap B1 (bwordsComplete w)))
-
-{k : Nat} -> Finite (BWord k) where
-  values = bwords k
-  complete = bwordsComplete
-
-0 RowKey : (cap, len : Nat) -> Type
-RowKey cap len = Vect len (BWord cap, BWord cap)
+within : (0 f : a -> b) -> {0 x, y : a} -> Maybe (Apart (f x) (f y)) -> Maybe (Apart x y)
+within f = map (\(Differ no) => Differ (\eq => no (cong f eq)))
 
 total
-0 rowsFrom : {cap, len : Nat} -> (done, left : Nat) -> (0 _ : done + left = len) ->
-             BitGraph len -> RowKey cap left
-rowsFrom _ Z _ _ = []
-rowsFrom done (S left) fits g =
-  let 0 next = trans (plusSuccRightSucc done left) fits
-      r = index1 g (finAt done left fits)
-  in (toBWord cap r.le, toBWord cap r.lt) :: rowsFrom (S done) left next g
-
-data Ins : {0 a, t : Type} -> (0 mem : a -> t -> Type) -> (0 x : a) -> t -> Type where
-  Has : {0 a, t : Type} -> {0 mem : a -> t -> Type} -> {0 x : a} -> {0 tr : t} ->
-        (0 prf : mem x tr) -> Ins mem x tr
-  New : {0 a, t : Type} -> {0 mem : a -> t -> Type} -> {0 x : a} -> {0 tr : t} ->
-        (0 absent : Not (mem x tr)) ->
-        (trie : t) ->
-        (0 added : mem x trie) ->
-        (0 kept : (y : a) -> mem y tr -> mem y trie) ->
-        Ins mem x tr
-
-0 Covered : {0 a, t : Type} -> (0 mem : a -> t -> Type) -> List a -> t -> Type
-Covered mem seen tr = (x : a) -> Elem x seen -> mem x tr
+apartBits : (cap : Nat) -> (x, y : Bits64) -> Maybe (Apart (bits cap x) (bits cap y))
+apartBits Z _ _ = Nothing
+apartBits (S k) x y =
+  if x == y then Nothing else case decEq (bAnd x 1 == 0) (bAnd y 1 == 0) of
+    No no => Just (Differ (\eq => no (cong head eq)))
+    Yes _ => within tail (apartBits k (prim__shr_Bits64 x 1) (prim__shr_Bits64 y 1))
 
 total
-0 coveredStep : {0 a, t : Type} -> {0 mem : a -> t -> Type} ->
-                (0 x : a) -> {0 tr, tr' : t} ->
-                (0 added : mem x tr') ->
-                (0 kept : (y : a) -> mem y tr -> mem y tr') ->
-                {0 seen : List a} -> Covered mem seen tr ->
-                Covered mem (x :: seen) tr'
-coveredStep _ added _ _ _ Here = added
-coveredStep _ _ kept cov y (There e) = kept y (cov y e)
-
-data WordTrie : (0 k : Nat) -> Type -> Type where
-  WEmpty : WordTrie k v
-  WLeaf  : Bits64 -> v -> WordTrie k v
-  WNode  : Maybe v -> WordTrie k v -> WordTrie k v -> WordTrie (S k) v
+apartRow : (cap : Nat) -> (x, y : BitRow) -> Maybe (Apart (bits cap x.le, bits cap x.lt) (bits cap y.le, bits cap y.lt))
+apartRow cap x y = within fst (apartBits cap x.le y.le) <|> within snd (apartBits cap x.lt y.lt)
 
 total
-0 InW : {k : Nat} -> (b -> v -> Type) -> (BWord k, b) -> WordTrie k v -> Type
-InW _ _ WEmpty = Void
-InW mem (w, y) (WLeaf x val) = (w = toBWord k x, mem y val)
-InW mem (BZero, y) (WNode mv _ _) = maybe Void (mem y) mv
-InW mem (B0 w, y) (WNode _ l _) = InW mem (w, y) l
-InW mem (B1 w, y) (WNode _ _ r) = InW mem (w, y) r
+apartRows : {len : Nat} -> (cap, done, left : Nat) -> (0 fits : done + left = len) -> (g, e : BitGraph len) ->
+            Maybe (Apart (rowsFrom cap done left fits g) (rowsFrom cap done left fits e))
+apartRows _ _ Z _ _ _ = Nothing
+apartRows cap done (S left) fits g e =
+  within head (apartRow cap (index1 g (finAt done left fits)) (index1 e (finAt done left fits)))
+    <|> within tail (apartRows cap (S done) left (trans (plusSuccRightSucc done left) fits) g e)
+
+data Fewer : (Nat -> Type) -> Nat -> Type where
+  OneFewer : {0 room : Nat} -> p room -> Fewer p (S room)
+
+||| The graphs met at each of `m` functions, and how many more there is `room`
+||| for: no two of a function's are one, and they are of a finite type.
+data Met : (cap, len, m, room : Nat) -> Type where
+  None : Met cap len Z Z
+  At   : {0 cap, len, here, room : Nat} -> (gs : List (BitGraph len)) -> (0 distinct : NoDup (map (key cap len) gs)) ->
+         (0 fits : length (map (key cap len) gs) + here = length (values {a = Vect len (Vect cap Bool, Vect cap Bool)})) ->
+         Met cap len m room -> Met cap len (S m) (here + room)
 
 total
-0 keepZero : {0 k : Nat} -> {0 b, v : Type} -> {0 mem : b -> v -> Type} ->
-             {0 mv : Maybe v} -> {0 val : v} -> {0 l, r : WordTrie k v} ->
-             (0 f : (y : b) -> maybe Void (mem y) mv -> mem y val) ->
-             (p : (BWord (S k), b)) -> InW mem p (WNode mv l r) -> InW mem p (WNode (Just val) l r)
-keepZero f (BZero, y) e = f y e
-keepZero _ (B0 _, _) e = e
-keepZero _ (B1 _, _) e = e
+nothingMet : (m : Nat) -> Exists (Met cap len m)
+nothingMet Z = Evidence _ None
+nothingMet (S m) = let Evidence _ met = nothingMet m in Evidence _ (At [] [] Refl met)
 
+||| `g` met at `h`, unless it covers one met there: then every walk on from it
+||| covers one on from that.
 total
-0 keepLeft : {0 k : Nat} -> {0 b, v : Type} -> {0 mem : b -> v -> Type} ->
-             {0 mv : Maybe v} -> {0 l, l', r : WordTrie k v} ->
-             (0 f : (p : (BWord k, b)) -> InW mem p l -> InW mem p l') ->
-             (p : (BWord (S k), b)) -> InW mem p (WNode mv l r) -> InW mem p (WNode mv l' r)
-keepLeft _ (BZero, _) e = e
-keepLeft f (B0 w, y) e = f (w, y) e
-keepLeft _ (B1 _, _) e = e
-
-total
-0 keepRight : {0 k : Nat} -> {0 b, v : Type} -> {0 mem : b -> v -> Type} ->
-              {0 mv : Maybe v} -> {0 l, r, r' : WordTrie k v} ->
-              (0 f : (p : (BWord k, b)) -> InW mem p r -> InW mem p r') ->
-              (p : (BWord (S k), b)) -> InW mem p (WNode mv l r) -> InW mem p (WNode mv l r')
-keepRight _ (BZero, _) e = e
-keepRight _ (B0 _, _) e = e
-keepRight f (B1 w, y) e = f (w, y) e
-
-total
-0 leafEqZero : {0 k : Nat} -> {0 x : Bits64} -> (0 _ : (x == 0) = True) -> BZero = toBWord (S k) x
-leafEqZero eq0 = rewrite eq0 in Refl
-
-total
-0 leafEqLeft : {0 k : Nat} -> {0 x : Bits64} -> (0 _ : (x == 0) = False) -> (0 _ : (bAnd x 1 == 0) = True) ->
-               B0 (toBWord k (prim__shr_Bits64 x 1)) = toBWord (S k) x
-leafEqLeft eq0 eqb = rewrite eq0 in rewrite eqb in Refl
-
-total
-0 leafEqRight : {0 k : Nat} -> {0 x : Bits64} -> (0 _ : (x == 0) = False) -> (0 _ : (bAnd x 1 == 0) = False) ->
-                B1 (toBWord k (prim__shr_Bits64 x 1)) = toBWord (S k) x
-leafEqRight eq0 eqb = rewrite eq0 in rewrite eqb in Refl
-
-data SplitLeaf : (0 k : Nat) -> (0 x : Bits64) -> (0 val : v) -> Type where
-  MkSplit : {0 k : Nat} -> {0 v : Type} -> {0 x : Bits64} -> {0 val : v} ->
-            (mv : Maybe v) -> (l, r : WordTrie k v) ->
-            (0 toNode : {0 b : Type} -> {0 mem : b -> v -> Type} -> (p : (BWord (S k), b)) ->
-                        InW mem p (WLeaf x val) -> InW mem p (WNode mv l r)) ->
-            (0 fromNode : {0 b : Type} -> {0 mem : b -> v -> Type} -> (p : (BWord (S k), b)) ->
-                          InW mem p (WNode mv l r) -> InW mem p (WLeaf x val)) ->
-            SplitLeaf k x val
-
-total
-expandLeaf : {k : Nat} -> (x : Bits64) -> (val : v) -> SplitLeaf k x val
-expandLeaf x val with (x == 0) proof eq0
-  _ | True = MkSplit (Just val) WEmpty WEmpty
-               (\(_, _), (eq, pv) => rewrite trans eq (sym (leafEqZero eq0)) in pv)
-               (\p, e => case p of
-                  (BZero, _) => (leafEqZero eq0, e)
-                  (B0 _, _)  => absurd e
-                  (B1 _, _)  => absurd e)
-  _ | False with (bAnd x 1 == 0) proof eqb
-    _ | True = MkSplit Nothing (WLeaf (prim__shr_Bits64 x 1) val) WEmpty
-                 (\(_, _), (eq, pv) => rewrite trans eq (sym (leafEqLeft eq0 eqb)) in (Refl, pv))
-                 (\p, e => case p of
-                    (BZero, _) => absurd e
-                    (B0 _, _)  => let (eq', pv) = e in (trans (cong B0 eq') (leafEqLeft eq0 eqb), pv)
-                    (B1 _, _)  => absurd e)
-    _ | False = MkSplit Nothing WEmpty (WLeaf (prim__shr_Bits64 x 1) val)
-                  (\(_, _), (eq, pv) => rewrite trans eq (sym (leafEqRight eq0 eqb)) in (Refl, pv))
-                  (\p, e => case p of
-                     (BZero, _) => absurd e
-                     (B0 _, _)  => absurd e
-                     (B1 _, _)  => let (eq', pv) = e in (trans (cong B1 eq') (leafEqRight eq0 eqb), pv))
-
-mutual
-  total
-  insertWNode : {0 b, v : Type} -> {0 mem : b -> v -> Type} -> {0 y : b} ->
-                (k : Nat) -> (x : Bits64) ->
-                (fresh : v) -> (0 freshPrf : mem y fresh) ->
-                (step : (val : v) -> Ins mem y val) ->
-                (mv : Maybe v) -> (l, r : WordTrie k v) ->
-                Ins (InW mem) (toBWord (S k) x, y) (WNode mv l r)
-  insertWNode k x fresh freshPrf step mv l r with (x == 0)
-    _ | True = case mv of
-      Nothing => New id (WNode (Just fresh) l r) freshPrf (keepZero (\_, e => absurd e))
-      Just sub => case step sub of
-        Has prf => Has prf
-        New absent sub' added kept => New absent (WNode (Just sub') l r) added (keepZero kept)
-    _ | False with (bAnd x 1 == 0)
-      _ | True = case insertWord k (prim__shr_Bits64 x 1) fresh freshPrf step l of
-        Has prf => Has prf
-        New absent l' added kept => New absent (WNode mv l' r) added (keepLeft kept)
-      _ | False = case insertWord k (prim__shr_Bits64 x 1) fresh freshPrf step r of
-        Has prf => Has prf
-        New absent r' added kept => New absent (WNode mv l r') added (keepRight kept)
-
-  total
-  insertWord : {0 b, v : Type} -> {0 mem : b -> v -> Type} -> {0 y : b} ->
-               (k : Nat) -> (x : Bits64) ->
-               (fresh : v) -> (0 freshPrf : mem y fresh) ->
-               (step : (val : v) -> Ins mem y val) ->
-               (t : WordTrie k v) ->
-               Ins (InW mem) (toBWord k x, y) t
-  insertWord _ x fresh freshPrf _ WEmpty =
-    New id (WLeaf x fresh) (Refl, freshPrf) (\_, e => absurd e)
-  insertWord Z _ _ _ step (WLeaf x1 sub1) = case step sub1 of
-    Has prf => Has (Refl, prf)
-    New absent sub' added kept =>
-      New (\(_, p) => absent p) (WLeaf x1 sub') (Refl, added) (\(w', y'), (eq, p) => (eq, kept y' p))
-  insertWord (S k) x fresh freshPrf step (WLeaf x1 sub1) =
-    let MkSplit mv l r toN fromN = expandLeaf x1 sub1 in
-    case insertWNode k x fresh freshPrf step mv l r of
-      Has prf => Has (fromN _ prf)
-      New absent t' added kept =>
-        New (\e => absent (toN _ e)) t' added (\p, e => kept p (toN p e))
-  insertWord (S k) x fresh freshPrf step (WNode mv l r) =
-    insertWNode k x fresh freshPrf step mv l r
-
-data RowTrie : (0 cap, len, r : Nat) -> Type where
-  REmpty : RowTrie cap len r
-  RHere  : RowTrie cap len Z
-  RLazy  : (done : Nat) -> (0 fits : done + r = len) -> BitGraph len -> RowTrie cap len r
-  RStep  : WordTrie cap (WordTrie cap (RowTrie cap len r)) -> RowTrie cap len (S r)
-
-total
-0 InRows : {cap, len, r : Nat} -> RowKey cap r -> RowTrie cap len r -> Type
-InRows _ REmpty = Void
-InRows rs (RLazy done fits g) = (rs = rowsFrom done r fits g)
-InRows [] RHere = ()
-InRows ((wLe, wLt) :: rs) (RStep t) = InW (InW InRows) (wLe, (wLt, rs)) t
-
-total
-0 lazyToStep : {0 cap, len, r : Nat} -> (done1 : Nat) -> (0 fits1 : done1 + S r = len) ->
-               (g1 : BitGraph len) -> (rs' : RowKey cap (S r)) ->
-               InRows rs' (RLazy done1 fits1 g1) ->
-               InRows rs' (RStep (WLeaf (index1 g1 (finAt done1 r fits1)).le
-                                        (WLeaf (index1 g1 (finAt done1 r fits1)).lt
-                                               (RLazy (S done1) (trans (plusSuccRightSucc done1 r) fits1) g1))))
-lazyToStep done1 fits1 g1 rs' eq = rewrite eq in (Refl, (Refl, Refl))
-
-total
-0 stepToLazy : {0 cap, len, r : Nat} -> (done1 : Nat) -> (0 fits1 : done1 + S r = len) ->
-               (g1 : BitGraph len) -> (rs' : RowKey cap (S r)) ->
-               InRows rs' (RStep (WLeaf (index1 g1 (finAt done1 r fits1)).le
-                                        (WLeaf (index1 g1 (finAt done1 r fits1)).lt
-                                               (RLazy (S done1) (trans (plusSuccRightSucc done1 r) fits1) g1)))) ->
-               InRows rs' (RLazy done1 fits1 g1)
-stepToLazy done1 fits1 g1 ((_, _) :: _) (eqLe, (eqLt, eqRest)) =
-  rewrite eqLe in rewrite eqLt in rewrite eqRest in Refl
-
-total
-insertRows : {cap, len : Nat} -> (done, left : Nat) -> (0 fits : done + left = len) ->
-             (g : BitGraph len) -> (t : RowTrie cap len left) ->
-             Ins (InRows {cap} {len} {r = left}) (rowsFrom done left fits g) t
-insertRows _ Z _ _ REmpty = New id RHere () (\_, e => absurd e)
-insertRows _ Z _ _ RHere = Has ()
-insertRows _ Z _ _ (RLazy _ _ _) = Has Refl
-insertRows done (S left) fits g REmpty = New id (RLazy done fits g) Refl (\_, e => absurd e)
-insertRows done (S left) fits g (RLazy done1 fits1 g1) with (index1 g (finAt done left fits))
-  _ | r2 with (index1 g1 (finAt done1 left fits1)) proof eqr1
-    _ | r1 =
-      case insertWord cap r2.le
-             (WLeaf r2.lt (RLazy (S done) (trans (plusSuccRightSucc done left) fits) g)) (Refl, Refl)
-             (\sub => insertWord cap r2.lt (RLazy (S done) (trans (plusSuccRightSucc done left) fits) g) Refl
-                        (insertRows (S done) left (trans (plusSuccRightSucc done left) fits) g) sub)
-             (WLeaf r1.le (WLeaf r1.lt (RLazy (S done1) (trans (plusSuccRightSucc done1 left) fits1) g1))) of
-        Has prf =>
-          Has (stepToLazy done1 fits1 g1
-                 ((toBWord cap r2.le, toBWord cap r2.lt) :: rowsFrom (S done) left (trans (plusSuccRightSucc done left) fits) g)
-                 (rewrite eqr1 in prf))
-        New absent t' added kept =>
-          New (\e => absent (rewrite sym eqr1 in lazyToStep done1 fits1 g1
-                                       ((toBWord cap r2.le, toBWord cap r2.lt) :: rowsFrom (S done) left (trans (plusSuccRightSucc done left) fits) g) e))
-              (RStep t') added
-              (\rs', e => case rs' of
-                 ((be', bw') :: rest) =>
-                   kept (be', (bw', rest)) (rewrite sym eqr1 in lazyToStep done1 fits1 g1 ((be', bw') :: rest) e))
-insertRows done (S left) fits g (RStep t) with (index1 g (finAt done left fits))
-  _ | r2 =
-    case insertWord cap r2.le
-           (WLeaf r2.lt (RLazy (S done) (trans (plusSuccRightSucc done left) fits) g)) (Refl, Refl)
-           (\sub => insertWord cap r2.lt (RLazy (S done) (trans (plusSuccRightSucc done left) fits) g) Refl
-                      (insertRows (S done) left (trans (plusSuccRightSucc done left) fits) g) sub)
-           t of
-      Has prf => Has prf
-      New absent t' added kept =>
-        New absent (RStep t') added (\rs', e => case rs' of ((be', bw') :: rest) => kept (be', (bw', rest)) e)
-
-0 SeenKey : (m, cap, len : Nat) -> Type
-SeenKey m cap len = (BWord m, RowKey cap len)
+meet : (cap : Nat) -> {len : Nat} -> (h : Fin m) -> BitGraph len -> Met cap len m room ->
+       Maybe (Fewer (Met cap len m) room)
+meet cap FZ g (At {here} gs distinct fits met) =
+  if any (\e => weakerBitGraph len e g) gs then Nothing else do
+    Element _ notIn <- new gs
+    let 0 next = roomAfter distinct notIn here fits
+    Just (rewrite fst (snd next) in OneFewer (At (g :: gs) (notIn :: distinct) (snd (snd next)) met))
+  where
+    new : (es : List (BitGraph len)) -> Maybe (Subset () (\_ => Not (Elem (key cap len g) (map (key cap len) es))))
+    new [] = Just (Element () absurd)
+    new (e :: es) = do
+      Differ no <- apartRows cap 0 len Refl g e
+      Element _ notIn <- new es
+      Just (Element () (neitherHereNorThere no notIn))
+meet cap (FS h) g (At {here} gs distinct fits met) = case meet cap h g met of
+  Nothing => Nothing
+  Just (OneFewer {room = rest} met') => Just (rewrite sym (plusSuccRightSucc here rest) in OneFewer (At gs distinct fits met'))
 
 ------------------------------------------------------------------------
 -- 4. Component search (powers of closed walks + dominance antichain)
@@ -707,47 +524,28 @@ initialTodo : {m, len : Nat} -> {f : Fin m} ->
 initialTodo [] = []
 initialTodo ((k, cg, cp) :: cs) = (k ** MkWalk cg cp) :: initialTodo cs
 
-||| Explore all walks from `f` inside its SCC, shorter ones first, keeping at
-||| each reachable `h` the dominance antichain of weakest walks (`kept[h]`). See
-||| module header for the proof that dominance pruning preserves the exact
-||| Lee-Jones-Ben-Amram verdict. Only uncovered walks enter `trie` to witness
-||| well-founded descent, and `fresh`, to be extended once `todo` is done.
+||| Explore all walks from `f` inside its SCC, shorter ones first, passing over
+||| each that covers one met at the same function. See module header for the
+||| proof that this preserves the exact Lee-Jones-Ben-Amram verdict. The walks
+||| met wait in `fresh`, to be extended once `todo` is done; each takes a place
+||| of `room`, so the two together only shrink.
 total
 search : {m, len : Nat} -> (cap : Nat) -> (w : Width len) -> (f : Fin m) ->
-         (out : Array.Core.Vector m (List (Fin m, BitGraph len, CallPath))) ->
-         (0 seen : List (SeenKey m cap len)) -> (0 nd : NoDup seen) ->
-         (trie : WordTrie m (RowTrie cap len len)) ->
-         (0 cov : Covered (InW (InRows {cap} {len} {r = len})) seen trie) ->
-         (1 kept : LArray [<m] (List (BitGraph len))) ->
-         (0 room : Nat) ->
-         (0 fits : length seen + room = length (values {a = SeenKey m cap len})) ->
-         (fresh : List (h : Fin m ** Walk len f h)) ->
+         (out : Array.Core.Vector m (List (Fin m, BitGraph len, CallPath))) -> {0 room : Nat} ->
+         (met : Met cap len m room) -> (fresh : List (h : Fin m ** Walk len f h)) ->
          {0 start : Nat} -> (0 since : length fresh + room = start) -> (0 acc : Accessible LT start) ->
-         (todo : List (h : Fin m ** Walk len f h)) -> !* Loops
-search _ _ _ _ _ _ _ _ kept _ _ [] _ _ [] = dropLArray kept Decreasing
-search cap w f out seen nd trie cov kept room fits fresh@(_ :: more) since (Access rec) [] =
-  search cap w f out seen nd trie cov kept room fits [] Refl
+         (todo : List (h : Fin m ** Walk len f h)) -> Loops
+search _ _ _ _ _ [] _ _ [] = Decreasing
+search {room} cap w f out met fresh@(_ :: more) since (Access rec) [] =
+  search cap w f out met [] Refl
          (rec room (rewrite sym since in LTESucc (rewrite plusCommutative (length more) room in lteAddRight room)))
          (foldl (\todo, (h ** walk) => prependCalls w walk (index1 out h) todo) [] fresh)
-search cap w f out seen nd trie cov kept room fits fresh since (Access rec) ((h ** walk@(MkWalk g p)) :: todo) =
-  let es # kept1 = LArray.read1 kept h in
-  if any (\e => weakerBitGraph len e g) es
-    then search cap w f out seen nd trie cov kept1 room fits fresh since (Access rec) todo
-    else if finToNat h == finToNat f && not (decreases w g (arity w) g)
-      then dropLArray kept1 (Endless p)
-      else
-        let hBits : Bits64 = cast (finToNat h) in
-        case insertWord m hBits (RLazy 0 Refl g) Refl (insertRows 0 len Refl g) trie of
-          Has _ => search cap w f out seen nd trie cov kept1 room fits fresh since (Access rec) todo
-          New absent trie' added keepOld =>
-            let 0 notIn : Not (Elem (toBWord m hBits, rowsFrom {cap} 0 len Refl g) seen) = \e => absent (cov _ e)
-                0 next = roomAfter nd notIn room fits
-                kept2 = LArray.write1 kept1 h (g :: filter (\e => not (weakerBitGraph len g e)) es)
-            in search cap w f out ((toBWord m hBits, rowsFrom {cap} 0 len Refl g) :: seen) (notIn :: nd)
-                      trie' (coveredStep {mem = InW (InRows {cap} {len} {r = len})} (toBWord m hBits, rowsFrom {cap} 0 len Refl g) added keepOld cov)
-                      kept2 (fst next) (snd (snd next)) ((h ** walk) :: fresh)
-                      (trans (plusSuccRightSucc _ _) (replace {p = \r => length fresh + r = start} (fst (snd next)) since))
-                      (Access rec) todo
+search cap w f out met fresh since (Access rec) ((h ** walk@(MkWalk g p)) :: todo) =
+  case meet cap h g met of
+    Nothing => search cap w f out met fresh since (Access rec) todo
+    Just (OneFewer met') =>
+      if finToNat h == finToNat f && not (decreases w g (arity w) g) then Endless p
+        else search cap w f out met' ((h ** walk) :: fresh) (trans (plusSuccRightSucc _ _) since) (Access rec) todo
 
 total
 argCountResolved : List (Fin m, Fin m, Change, FC) -> Nat
@@ -780,12 +578,8 @@ searchAll _ _ _ _ (S _) _ [] = []
 searchAll cap w out done (S left) fits (nm :: nms) =
   let 0 next = trans (plusSuccRightSucc done left) fits
       f = finAt done left fits
-      startCalls = index1 out f
-      res = case startCalls of
-              [] => Decreasing
-              _  => unrestricted (LArray.withArray [<m] [] (\kept =>
-                      search cap w f out [] [] WEmpty (\_, e => absurd e) kept _ Refl [] Refl (wellFounded _)
-                             (initialTodo startCalls)))
+      Evidence _ met = nothingMet {cap, len} m
+      res = search cap w f out met [] Refl (wellFounded _) (initialTodo (index1 out f))
   in (nm, res) :: searchAll cap w out (S done) left next nms
 
 ||| Decide the Lee-Jones-Ben-Amram criterion for each function of an SCC,
@@ -1028,6 +822,34 @@ components work =
       Just (MkComponent (map (index1 names) fs)
                         (fs >>= \u => let nu = index1 names u in map (\(_, sc) => (nu, sc)) (index1 adj u)))
 
+||| The arguments of each function that go on for ever: of all of them, those
+||| each call hands on to one of the callee's such, no larger.
+threads : List (Name, SCCall) -> NameMap (List Nat) -> NameMap (List Nat)
+threads calls held =
+  let held' = foldl narrow held calls
+  in if map length (values held') == map length (values held) then held else threads calls held'
+  where
+    narrow : NameMap (List Nat) -> (Name, SCCall) -> NameMap (List Nat)
+    narrow held (f, call) =
+      let on = [ j | (i, row) <- fnArgs call, maybe True (elem i) (lookup (fnCall call) held), (j, _) <- forget row ]
+      in insert f (maybe on (filter (`elem` on)) (lookup f held)) held
+
+||| What is left of a component to search, without the calls no endless loop
+||| makes: they decrease one of the `threads`, and no call brings two together.
+contested : Component -> List Component
+contested c =
+  let held = threads c.calls empty
+      arcs = map (among held) c.calls
+      left = [ ((f, fnCall call, fnArgs call), fnLoc call)
+             | ((f, call), rows) <- zip c.calls arcs, not (any (elem Smaller) rows) ]
+  in if any (any ((> 1) . Prelude.List.length)) arcs || length left == length c.calls then [c]
+       else components (fromList left) >>= contested
+  where
+    among : NameMap (List Nat) -> (Name, SCCall) -> List (List SizeChange)
+    among held (f, call) =
+      let on = \g, i => maybe False (elem i) (lookup g held)
+      in [ [ s | (j, s) <- forget row, on f j ] | (i, row) <- fnArgs call, on (fnCall call) i ]
+
 ||| Check whether `n` terminates under the Lee-Jones-Ben-Amram criterion across
 ||| every unchecked function reachable from it, each of which it settles where
 ||| it does.
@@ -1052,4 +874,4 @@ calcTerminating loc n = do
   where
     endless : Work -> Maybe (Name, Terminating)
     endless work = map (NotTerminating . RecPath . callSeq) <$>
-      reported (components work >>= \c => loopsTerminate c.calls c.members)
+      reported (components work >>= contested >>= \c => loopsTerminate c.calls c.members)
