@@ -67,7 +67,8 @@ emitAluExpr st nd op =
       -- Arithmetic sign operations can flush subnormal inputs with either sign.
       neg = \x => if ty == TF32 then "as_type<float>(as_type<uint>(" ++ x ++ ") ^ 0x80000000u)"
                   else "as_type<" ++ mslType ty ++ ">(ushort(as_type<ushort>(" ++ x ++ ") ^ 0x8000u))"
-      reciprocal = two "/" (mslType ty ++ "(1.0f)")
+      divide = if ty == TF16 then two "/" else call "::idris_div"
+      unit = mslType ty ++ "(1.0f)"
       integral = \f, x => one (mslType ty) (f ++ "(::idris_integral(float(" ++ x ++ ")))")
   in case (op, map (nameOf st) nd.src) of
     (AluNeg, [a])    => Right (mslArithmetic ty "-" "0" a)
@@ -79,16 +80,16 @@ emitAluExpr st nd op =
     (AluFloor, [a])  => integral "floor" a
     (AluCeil, [a])   => integral "ceil" a
     (AluPopcnt, [a]) => one "popcount" a
-    (AluRsqrt, [a])  => reciprocal ("::idris_sqrt(" ++ a ++ ")")
+    (AluRsqrt, [a])  => two "/" unit ("::idris_sqrt(" ++ a ++ ")")
     (AluBswap, [a])  => Right (byteSwap ty a)
     (AluSplat, [a])  => one (mslType ty) a
-    (AluRecip, [a])  => reciprocal a
+    (AluRecip, [a])  => divide unit a
     (_, [a]) => if elem op [AluSin, AluCos, AluTan, AluASin, AluACos, AluATan, AluLog, AluClz, AluCtz, AluExp2, AluLog2]
                    then one (aluOpName op) a else Left ("unsupported unary Metal operation " ++ aluOpName op)
     (AluSub, [a,b])  => Right (mslArithmetic ty "-" a b)
     (AluFSub, [a,b]) => if ty == TF32 then call "::idris_add" a (neg b) else two "-" a b
     (AluUDiv, [a,b]) => two "/" a b
-    (AluFDiv, [a,b]) => two "/" a b
+    (AluFDiv, [a,b]) => divide a b
     (AluURem, [a,b]) => two "%" a b
     (AluEq, [a,b])   => two "==" a b
     (AluFEq, [a,b])  => two "==" a b

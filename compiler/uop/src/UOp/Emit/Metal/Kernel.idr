@@ -70,26 +70,12 @@ copyJumpArgsM indent ((a, v) :: rest) s = do
   pure (emitLine indent (nameOf s a.argId ++ " = " ++ tmp ++ ";") next)
 
 mutual
-  emitStmtsListM : GpuKernelSpec p -> IndexedGraph -> Nat -> List GpuSite -> Nat ->
-                   MetalState -> Either String MetalState
-  emitStmtsListM _ _ _ [] _ st = Right st
-  emitStmtsListM spec ig depth (site :: rest) indent st = do
-    st1 <- case site of
-      BindLabel child => declareM child indent st
-      EmitBinding n => emitStmtM spec ig depth n indent st
-    emitStmtsListM spec ig depth rest indent st1
-
   -- A range or reduction introduces its own jump scope.
   emitBodyM : GpuKernelSpec p -> IndexedGraph -> Nat -> RegionId -> Nat -> MetalExit ->
               MetalState -> Either String MetalState
   emitBodyM spec ig depth rid indent out st = do
     s <- emitRegionM spec ig depth rid indent (Control out []) ({pendingJoins := []} st)
     pure ({pendingJoins := st.pendingJoins} s)
-
-  emitReduceStepM : GpuKernelSpec p -> IndexedGraph -> Nat -> Reduction -> Nat ->
-                    String -> MetalState -> Either String MetalState
-  emitReduceStepM spec ig depth red indent acc =
-    emitBodyM spec ig depth red.bodyId indent (ReduceExit red acc)
 
   emitStmtM : GpuKernelSpec p -> IndexedGraph -> Nat -> UOpNode -> Nat -> MetalState -> Either String MetalState
   emitStmtM _ _ Z _ _ _ = Left "region nesting exceeded graph region count"
@@ -145,18 +131,9 @@ mutual
             init = mslType red.accTy ++ " " ++ av ++ " = " ++ nameOf st red.seed ++ ";"
             header = rangeHeader spec (BindSeqLoop False) iv (nameOf st red.extent)
             st1 = emitLines indent (init :: header) (bindVar p0 iv st)
-        st2 <- emitReduceStepM spec ig depth red (S indent) av st1
+        st2 <- emitBodyM spec ig depth red.bodyId (S indent) (ReduceExit red av) st1
         Right (bindVar nd.nodeId av (emitLine indent "}" st2))
       _         => Left ("unsupported statement op in Metal kernel: " ++ opName nd.op)
-
-  emitSwitchArmsM : GpuKernelSpec p -> IndexedGraph -> Nat -> Nat -> MetalControl ->
-                    List (RegionId, List Integer) -> MetalState -> Either String MetalState
-  emitSwitchArmsM _ _ _ _ _ [] st = Right st
-  emitSwitchArmsM spec ig depth indent control ((tgt, keys) :: rest) st0 = do
-    let st1 = emitLine indent "{" (emitLines indent (map (\key => "case " ++ show key ++ ":") keys) st0)
-    st2 <- emitRegionM spec ig depth tgt (S indent) control st1
-    let st3 = emitLine indent "} break;" st2
-    emitSwitchArmsM spec ig depth indent control rest st3
 
   flushPendingJoinsM : GpuKernelSpec p -> IndexedGraph -> Nat -> Nat -> Nat -> MetalControl ->
                        MetalState -> Either String MetalState
@@ -175,20 +152,17 @@ mutual
   emitRegionM : GpuKernelSpec p -> IndexedGraph -> Nat -> RegionId -> Nat -> MetalControl ->
                 MetalState -> Either String MetalState
   emitRegionM _ _ Z _ _ _ _ = Left "region nesting exceeded graph region count"
-  emitRegionM spec ig (S depth) rgnId indent control st0 =
-    case findRgnM ig rgnId of
-      Nothing => Left "missing region"
-      Just rn => do
-        let joinMark = length st0.pendingJoins
-        sites <- gpuSpine ig rn
-        st1 <- emitStmtsListM spec ig depth sites indent st0
-        case findNodeM ig rn.term of
-          Nothing => Left "missing terminator"
-          Just term => do
-            ready <- demandM spec.body ig indent term.src st1
-            st2 <- emitTermM spec ig depth rn term indent control ready
-            end <- flushPendingJoinsM spec ig depth joinMark indent control st2
-            pure ({emitted := st0.emitted} end)
+  emitRegionM spec ig (S depth) rgnId indent control st0 = do
+    Just rn <- pure (findRgnM ig rgnId) | Nothing => Left "missing region"
+    sites <- gpuSpine ig rn
+    st1 <- foldlM (\s, site => case site of
+      BindLabel child => declareM child indent s
+      EmitBinding n => emitStmtM spec ig depth n indent s) st0 sites
+    Just term <- pure (findNodeM ig rn.term) | Nothing => Left "missing terminator"
+    ready <- demandM spec.body ig indent term.src st1
+    st2 <- emitTermM spec ig depth rn term indent control ready
+    end <- flushPendingJoinsM spec ig depth (length st0.pendingJoins) indent control st2
+    pure ({emitted := st0.emitted} end)
 
   emitTermM : GpuKernelSpec p -> IndexedGraph -> Nat -> RegionNode -> UOpNode -> Nat -> MetalControl ->
               MetalState -> Either String MetalState
@@ -211,7 +185,10 @@ mutual
         case term.src of
           [sc] => do
             let st1 = emitLine indent ("switch (" ++ nameOf st sc ++ ") {") st
-            st2 <- emitSwitchArmsM spec ig depth indent control (gpuArms arms defR) st1
+            st2 <- foldlM (\s, (tgt, keys) => do
+              let labels = emitLines indent (map (\key => "case " ++ show key ++ ":") keys) s
+              body <- emitRegionM spec ig depth tgt (S indent) control (emitLine indent "{" labels)
+              pure (emitLine indent "} break;" body)) st1 (gpuArms arms defR)
             let st3 = emitLine indent "default: {" st2
             st4 <- emitRegionM spec ig depth defR (S indent) control st3
             Right (emitLines indent ["} break;", "}"] st4)
@@ -235,35 +212,26 @@ mutual
       finish : RegionId -> MetalState -> MetalState
       finish rid s = if null control.loops && null s.pendingJoins then s else route rid s
 
--- 2. Single-Kernel & Module Entrypoints
-
-emitGeneralMetalKernel : GpuKernelSpec p -> IndexedGraph -> MetalState -> Either String MetalState
-emitGeneralMetalKernel spec ig st0 =
-  let fg    = spec.body
-      depth = S (S (length fg.regions) * 3)
-      st1   = emitSignature spec ig False st0
-  in do
-    let st = if any (not . null . (.decls)) fg.regions then emitLine 1 "ulong dest_r;" st1 else st1
-    st2 <- emitRegionM spec ig depth fg.root 1 (Control KernelExit []) st
-    Right (emitLine 0 "}" st2)
-
 emitMetalKernel : GpuKernelSpec p -> Either String String
 emitMetalKernel spec = do
   let ig = indexKernel spec
   metalPrecision ig spec.body
-  let depth    = S (S (length spec.body.regions) * 3)
-      stmtFn   = \nd, ind, s => emitStmtM spec ig depth nd ind s
-      redStep  = emitReduceStepM spec ig depth
+  let fg = spec.body
+      depth = S (S (length fg.regions) * 3)
+      stmtFn = emitStmtM spec ig depth
+      redStep = \red, ind, acc => emitBodyM spec ig depth red.bodyId ind (ReduceExit red acc)
       st0      = emitLine 0 ("// " ++ spec.name ++ " " ++ formatLaunchDescriptor spec.launch) initMetalState
-      resSt    : Either String MetalState
-      resSt    = case spec.launch of
-                   MapTiledMma _ => emitTensorMmaKernel spec st0
-                   MapSingleGroup _ plan => emitMetalGroup spec ig plan Nothing stmtFn redStep st0
-                   MapGroupPerRow _ _ rp rows plan => emitMetalGroup spec ig plan (Just (rp, rows)) stmtFn redStep st0
-                   MapWarpPerRow _ _ rp rows wm => emitMetalWarp spec ig wm (Right (rp, rows)) stmtFn redStep st0
-                   MapGlobalReduce _ out wm => emitMetalWarp spec ig wm (Left out) stmtFn redStep st0
-                   _ => emitGeneralMetalKernel spec ig st0
-  map finishMetalLines resSt
+  result <- case spec.launch of
+    MapTiledMma _ => emitTensorMmaKernel spec st0
+    MapSingleGroup _ plan => emitMetalGroup spec ig plan Nothing stmtFn redStep st0
+    MapGroupPerRow _ _ rp rows plan => emitMetalGroup spec ig plan (Just (rp, rows)) stmtFn redStep st0
+    MapWarpPerRow _ _ rp rows wm => emitMetalWarp spec ig wm (Right (rp, rows)) stmtFn redStep st0
+    MapGlobalReduce _ out wm => emitMetalWarp spec ig wm (Left out) stmtFn redStep st0
+    _ => do
+      let sig = emitSignature spec ig False st0
+          st = if any (not . null . (.decls)) fg.regions then emitLine 1 "ulong dest_r;" sig else sig
+      emitLine 0 "}" <$> emitRegionM spec ig depth fg.root 1 (Control KernelExit []) st
+  pure (finishMetalLines result)
 
 usesMPP : GpuKernelSpec p -> Bool
 usesMPP spec = case spec.launch of
@@ -334,6 +302,32 @@ scalarMath = """
   }
   """
 
+divisionMath : String
+divisionMath = """
+  // Divide in units of the last result bit. The 24-bit significand shifted
+  // by at most 24 is exact in float. The signed remainder resolves ties
+  // and corrects truncation even if the quotient rounded up to an integer.
+  template<class T> T idris_div(T a, T b) {
+      using U = conditional_t<sizeof(T) == 4, uint, ushort>;
+      constexpr int p = sizeof(T) == 4 ? 23 : 7;
+      uint u = uint(as_type<U>(a)) << (23 - p), v = uint(as_type<U>(b)) << (23 - p);
+      uint x = u & 0x7fffffffu, y = v & 0x7fffffffu, sign = (u ^ v) & 0x80000000u;
+      int e = int(x >> 23), f = int(y >> 23);
+      if (e && f && e + 125 >= f) return a / b;
+      if (!min(x, y) || max(x, y) >= 0x7f800000u) return T(idris_integral(as_type<float>(u)) / idris_integral(as_type<float>(v)));
+      int l = e ? 0 : int(clz(x)) - 8, r = f ? 0 : int(clz(y)) - 8;
+      x = ((x << l) & 0x7fffffu) | 0x800000u;
+      y = ((y << r) & 0x7fffffu) | 0x800000u;
+      int d = max(e, 1) - max(f, 1) - l + r, k = max(-126, d - int(x < y)), n = p + d - k;
+      if (k > 127) return T(as_type<float>(sign | 0x7f800000u));
+      ulong num = ulong(x) << max(n, 0);
+      uint q = uint(float(num) / float(y));
+      int twice = 2 * as_type<int>(uint(num) - q * y);
+      q = n < 0 ? uint(n == -1 && x > y) : q + uint(twice > int(y) || (twice == int(y) && (q & 1u)));
+      return as_type<T>(U((sign >> (23 - p)) | ((uint(k + 126) << p) + q)));
+  }
+  """
+
 -- A single M5 module can contain both cooperative and SIMD-group products.
 export
 emitMetal : {p : GpuProfileId} -> {auto 0 apple : gpuBackend p = BackendMetal} ->
@@ -341,10 +335,12 @@ emitMetal : {p : GpuProfileId} -> {auto 0 apple : gpuBackend p = BackendMetal} -
 emitMetal {p} kernels = do
   sources <- emitKernelBatch emitMetalKernel kernels
   let mpp = any usesMPP kernels
+      divides = \n => n.ty /= TF16 && (n.instr == InstAlu AluFDiv || n.instr == InstAlu AluRecip)
   Right $ "// " ++ show p ++ "\n#include <metal_stdlib>\n#include <metal_simdgroup>\n"
     ++ (if any (.usesTensorMma) kernels then "#include <metal_simdgroup_matrix>\n" else "")
     ++ (if mpp then "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n" else "")
     ++ "#pragma clang fp contract(off)\nusing namespace metal;\n"
     ++ (if mpp then "using namespace mpp::tensor_ops;\n" else "")
     ++ (if any (\k => any (\n => isFloatTy n.ty) k.body.nodes) kernels then scalarMath ++ "\n" else "")
+    ++ (if any (\k => any divides k.body.nodes) kernels then divisionMath ++ "\n" else "")
     ++ fastConcat sources
