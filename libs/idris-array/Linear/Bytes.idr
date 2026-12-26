@@ -39,16 +39,12 @@ public export
 Bytes : (0 r : Type) -> (0 n : Nat) -> Type
 Bytes r n = Frozen r [<n] Bits8
 
-||| A buffer's byte at an index, read in the world's order.
-byteOf : Buffer -> Index [<n] -> IO Bits8
-byteOf buf [<i] = getBits8 buf (cast (finToNat i))
-
 ||| The first `n` bytes of a buffer, read once from the world, so that what
 ||| parses them after is pure; thawed, they are the linear array
 ||| `withFrozen` freezes.
 export
 bufferBytes : Buffer -> (n : Nat) -> IO (Array [<n] Bits8)
-bufferBytes buf n = tabulateIO [<n] (byteOf buf)
+bufferBytes buf n = tabulateIntIO n (getBits8 buf)
 
 ------------------------------------------------------------------------------
 -- Immutable UTF-8 source bytes
@@ -76,34 +72,18 @@ stringBytes str = do
   arr <- liftIO (bufferBytes buf n)
   pure (MkSourceBytes n arr buf)
 
-||| Read a file's raw bytes directly from disk into `SourceBytes`, avoiding
-||| intermediate `String` / `List Char` conversion.
+||| A short read can leave spare capacity beyond the vector's logical end.
 export
-fileBytes : HasIO io => String -> io (Either FileError SourceBytes)
-fileBytes path = do
-  Right fh <- openFile path Read
-    | Left err => pure (Left err)
-  Right sz <- fileSize fh
-    | Left err => do closeFile fh; pure (Left err)
-  let cap = if sz > 0 then sz else 0
-  Just buf <- newBuffer cap
-    | Nothing => do closeFile fh; pure (Left FileReadError)
-  res <- if cap == 0
-           then pure {f = io} (Right {a = FileError} (the Int 0))
-           else readBufferData {io} fh buf 0 cap
-  closeFile fh
-  case res of
-    Left err => pure (Left err)
-    Right got => do
-      let n : Nat = if got > 0 then cast got else 0
-      arr <- liftIO (bufferBytes buf n)
-      pure (Right (MkSourceBytes n arr buf))
+sourceLenInt : SourceBytes -> Int
+sourceLenInt sb = min (cast sb.len) (unsafePerformIO (rawSize sb.buf))
 
-||| Materialize the UTF-8 byte slice `[off, off + len)` from `SourceBytes`.
+||| Materialize up to `len` bytes from `off`, stopping at the logical end.
 export
 sliceString : HasIO io => SourceBytes -> (off, len : Int) -> io String
 sliceString sb off len =
-  if len <= 0 then pure "" else getString sb.buf off len
+  if len <= 0 || off < 0 then pure "" else
+  let end = sourceLenInt sb in
+  if off >= end then pure "" else getString sb.buf off (min len (end - off))
 
 ||| Pure view of a `String`'s UTF-8 bytes: allocates one private immutable
 ||| `Buffer` and `Vector`, never mutated after return.
@@ -114,58 +94,7 @@ utf8Bytes str = unsafePerformIO (stringBytes str)
 ||| Pure UTF-8 slice `[off, off + len)` from immutable `SourceBytes`.
 export
 sliceUtf8 : SourceBytes -> (off, len : Int) -> String
-sliceUtf8 sb off len =
-  if len <= 0 then "" else unsafePerformIO (getString sb.buf off len)
-
-||| Byte length of `SourceBytes` as a machine `Int` (O(1), zero `Nat`).
-export
-sourceLenInt : SourceBytes -> Int
-sourceLenInt sb = unsafePerformIO (rawSize sb.buf)
-
-||| Direct O(1) `Int`-indexed byte read from `SourceBytes`'s immutable backing
-||| `Buffer`, returning `0` past the end. Zero `Nat`, zero `Fin`.
-export
-readByteInt : SourceBytes -> Int -> Bits8
-readByteInt sb i =
-  let sz = unsafePerformIO (rawSize sb.buf) in
-  if i >= 0 && i < sz then unsafePerformIO (getBits8 sb.buf i) else 0
-
-||| Direct O(1) little-endian 16-bit read as `Bits32` (zero past end).
-export
-readU16LEInt : SourceBytes -> Int -> Bits32
-readU16LEInt sb i =
-  let sz = unsafePerformIO (rawSize sb.buf) in
-  if i >= 0 && i + 2 <= sz
-    then cast (unsafePerformIO (getBits16 sb.buf i))
-    else cast (readByteInt sb i) .|. (cast (readByteInt sb (i + 1)) `shiftL` 8)
-
-||| Direct O(1) little-endian 32-bit read as `Bits32` (zero past end).
-export
-readU32LEInt : SourceBytes -> Int -> Bits32
-readU32LEInt sb i =
-  let sz = unsafePerformIO (rawSize sb.buf) in
-  if i >= 0 && i + 4 <= sz
-    then unsafePerformIO (getBits32 sb.buf i)
-    else cast (readByteInt sb i)
-         .|. (cast (readByteInt sb (i + 1)) `shiftL` 8)
-         .|. (cast (readByteInt sb (i + 2)) `shiftL` 16)
-         .|. (cast (readByteInt sb (i + 3)) `shiftL` 24)
-
-||| Direct O(1) little-endian 64-bit read as `Bits64` (zero past end).
-export
-readU64LEInt : SourceBytes -> Int -> Bits64
-readU64LEInt sb i =
-  let sz = unsafePerformIO (rawSize sb.buf) in
-  if i >= 0 && i + 8 <= sz
-    then unsafePerformIO (getBits64 sb.buf i)
-    else cast (readU32LEInt sb i) .|. (cast (readU32LEInt sb (i + 4)) `shiftL` 32)
-
-||| Direct O(1) little-endian IEEE-754 binary64 read as `Double` (0.0 past end).
-export
-readF64LEInt : SourceBytes -> Int -> Double
-readF64LEInt sb i =
-  let sz = unsafePerformIO (rawSize sb.buf) in
-  if i >= 0 && i + 8 <= sz then unsafePerformIO (getDouble sb.buf i) else 0.0
+sliceUtf8 sb off len = unsafePerformIO (sliceString sb off len)
 
 ||| Immutable flat byte buffer loaded directly from disk with zero secondary
 ||| `Vector` copy. Supports O(1) machine-`Int` reads of bytes and LE scalars.
@@ -183,7 +112,7 @@ rawLen rb = rb.len
 ||| View an existing `SourceBytes` as `RawBytes` in O(1) with zero copy.
 export
 sourceAsRaw : SourceBytes -> RawBytes
-sourceAsRaw sb = MkRawBytes (unsafePerformIO (rawSize sb.buf)) sb.buf
+sourceAsRaw sb = MkRawBytes (sourceLenInt sb) sb.buf
 
 ||| Read a file directly into `RawBytes` in a single `readBufferData` syscall
 ||| with zero byte-by-byte copying.
@@ -205,53 +134,92 @@ fileRawBytes path = do
     Left err => pure (Left err)
     Right got => pure (Right (MkRawBytes (if got > 0 then got else 0) buf))
 
-||| Direct O(1) byte read from an immutable `Buffer`, returning `0` if out of
-||| range. Uses `rawSize` directly so LLVM collapses the bounds check with
-||| `getBits8`.
+||| Materialize exactly the bytes read into a vector after closing the file.
+export
+fileBytes : HasIO io => String -> io (Either FileError SourceBytes)
+fileBytes path = do
+  Right (MkRawBytes got buf) <- fileRawBytes path
+    | Left err => pure (Left err)
+  let n : Nat = cast got
+  arr <- liftIO (bufferBytes buf n)
+  pure (Right (MkSourceBytes n arr buf))
+
+-- Pass the logical end separately so a single read needs no temporary view.
+-- Integer tails retain the position of every byte, with zeros outside the input.
+byteAt : Buffer -> (end, i : Int) -> Bits8
+byteAt buf end i = if i >= 0 && i < end then unsafePerformIO (getBits8 buf i) else 0
+
+u16At : Buffer -> (end, i : Int) -> Bits32
+u16At buf end i =
+  if i >= end then 0
+  else if i >= 0 && end - i >= 2 then cast (unsafePerformIO (getBits16 buf i))
+  else cast (byteAt buf end i) .|. (cast (byteAt buf end (i + 1)) `shiftL` 8)
+
+u32At : Buffer -> (end, i : Int) -> Bits32
+u32At buf end i =
+  if i >= end then 0
+  else if i >= 0 && end - i >= 4 then unsafePerformIO (getBits32 buf i)
+  else u16At buf end i .|. (u16At buf end (i + 2) `shiftL` 16)
+
+u64At : Buffer -> (end, i : Int) -> Bits64
+u64At buf end i =
+  if i >= end then 0
+  else if i >= 0 && end - i >= 8 then unsafePerformIO (getBits64 buf i)
+  else cast (u32At buf end i) .|. (cast (u32At buf end (i + 4)) `shiftL` 32)
+
+f64At : Buffer -> (end, i : Int) -> Double
+f64At buf end i =
+  if i >= 0 && i < end && end - i >= 8 then unsafePerformIO (getDouble buf i) else 0.0
+
+||| Direct byte read, returning zero outside the buffer.
 export
 bufByteAt : Buffer -> Int -> Bits8
-bufByteAt buf i =
-  let sz = unsafePerformIO (rawSize buf) in
-  if i >= 0 && i < sz then unsafePerformIO (getBits8 buf i) else 0
+bufByteAt buf i = byteAt buf (unsafePerformIO (rawSize buf)) i
 
-||| Direct O(1) byte read from `RawBytes`, returning `0` if out of range.
+||| Byte reads return zero outside the logical input.
+export
+readByteInt : SourceBytes -> Int -> Bits8
+readByteInt sb i = byteAt sb.buf (sourceLenInt sb) i
+
 export
 rawByteAt : RawBytes -> Int -> Bits8
-rawByteAt rb i =
-  if i >= 0 && i < rb.len then unsafePerformIO (getBits8 rb.buf i) else 0
+rawByteAt rb i = byteAt rb.buf rb.len i
 
-||| Direct O(1) little-endian 16-bit read from `RawBytes` as `Bits32`.
+||| Little-endian 16-bit read with zero extension.
+export
+readU16LEInt : SourceBytes -> Int -> Bits32
+readU16LEInt sb i = u16At sb.buf (sourceLenInt sb) i
+
 export
 rawU16LE : RawBytes -> Int -> Bits32
-rawU16LE rb i =
-  if i >= 0 && i + 2 <= rb.len
-    then cast (unsafePerformIO (getBits16 rb.buf i))
-    else cast (rawByteAt rb i) .|. (cast (rawByteAt rb (i + 1)) `shiftL` 8)
+rawU16LE rb i = u16At rb.buf rb.len i
 
-||| Direct O(1) little-endian 32-bit read from `RawBytes` as `Bits32`.
+||| Little-endian 32-bit read with zero extension.
+export
+readU32LEInt : SourceBytes -> Int -> Bits32
+readU32LEInt sb i = u32At sb.buf (sourceLenInt sb) i
+
 export
 rawU32LE : RawBytes -> Int -> Bits32
-rawU32LE rb i =
-  if i >= 0 && i + 4 <= rb.len
-    then unsafePerformIO (getBits32 rb.buf i)
-    else cast (rawByteAt rb i)
-         .|. (cast (rawByteAt rb (i + 1)) `shiftL` 8)
-         .|. (cast (rawByteAt rb (i + 2)) `shiftL` 16)
-         .|. (cast (rawByteAt rb (i + 3)) `shiftL` 24)
+rawU32LE rb i = u32At rb.buf rb.len i
 
-||| Direct O(1) little-endian 64-bit read from `RawBytes` as `Bits64`.
+||| Little-endian 64-bit read with zero extension.
+export
+readU64LEInt : SourceBytes -> Int -> Bits64
+readU64LEInt sb i = u64At sb.buf (sourceLenInt sb) i
+
 export
 rawU64LE : RawBytes -> Int -> Bits64
-rawU64LE rb i =
-  if i >= 0 && i + 8 <= rb.len
-    then unsafePerformIO (getBits64 rb.buf i)
-    else cast (rawU32LE rb i) .|. (cast (rawU32LE rb (i + 4)) `shiftL` 32)
+rawU64LE rb i = u64At rb.buf rb.len i
 
-||| Direct O(1) little-endian IEEE-754 binary64 read from `RawBytes`.
+||| A partial binary64 has no value and reads as 0.0.
+export
+readF64LEInt : SourceBytes -> Int -> Double
+readF64LEInt sb i = f64At sb.buf (sourceLenInt sb) i
+
 export
 rawF64LE : RawBytes -> Int -> Double
-rawF64LE rb i =
-  if i >= 0 && i + 8 <= rb.len then unsafePerformIO (getDouble rb.buf i) else 0.0
+rawF64LE rb i = f64At rb.buf rb.len i
 
 writeBytesLoop : Buffer -> Vector n Bits8 -> (slot : Int) -> (i, left : Nat) -> (0 _ : i + left = n) -> IO ()
 writeBytesLoop _ _ _ _ Z _ = pure ()
