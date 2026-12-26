@@ -1,7 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| NVIDIA PTX (`sm_86` / `sm_100a` / `sm_120a`) pure scalar ALU, cast, select,
-||| constant, array-view, and array-index lowering.
+||| PTX scalar ALU, casts, selections, constants and array accesses.
 |||
 ||| Floating-point arithmetic defaults strictly to IEEE-754 `.rn` rounding
 ||| (`add.rn`, `sub.rn`, `mul.rn`, `div.rn`, `fma.rn`, `sqrt.rn`, `rcp.rn`).

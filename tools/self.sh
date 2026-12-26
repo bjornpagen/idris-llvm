@@ -33,7 +33,8 @@ unset IDRIS2_PREFIX IDRIS2_PACKAGE_PATH IDRIS2_PATH DESTDIR
 # Compare the staged bytes too. Two reads of the live checkout alone
 # cannot detect an intervening edit that was copied and then undone.
 source_paths() {
-  printf '%s\0' toolchain.lock.json dev tools/self.sh tools/toolchain.sh tools/host.sh tools/idris/MetalProbe.m
+  printf '%s\0' toolchain.lock.json dev tools/self.sh tools/toolchain.sh tools/host.sh tools/idris/MetalProbe.m \
+    packages/device-hosts/Ml/MetalAdmission.h
   find compiler libs third_party/typecomb/idris tools/idris .toolchain/idris2/src/libs/prelude .toolchain/idris2/src/libs/base \
     -name 'build*' -prune -o \( -name '*.idr' -o -name '*.ipkg' \) -print0
 }
@@ -60,9 +61,7 @@ snapshot() {
   tar -xf "$run/source.tar" -C "$run/source"
   rm "$run/source.tar"
   cp "$run/source/toolchain.lock.json" "$run/client/"
-  cp -R "$run/source/tools/idris" "$run/src/dev"
-  mkdir "$run/src/dev/Core"
-  cp "$run/source/compiler/checker/src/Core/ParallelCheck.idr" "$run/src/dev/Core/"
+  dev_sources "$run/source" "$run/src/dev"
   "$root/tools/verify-pins.sh" lock llvm revision > "$run/client/expected"
   test -s "$run/client/expected"
   cp "$run/source/tools/host.sh" "$run/"

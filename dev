@@ -51,20 +51,17 @@ fi
 
 # A rebuild of the compiler always starts from the checked-out Idris source.
 # Other commands can use the tool installed with the last verified compiler.
+dev_sources "$root" "$work/src"
 if [ "${1-}" != self ] && native=$(cd "$root/build/self/native" 2>/dev/null && pwd -P) &&
     native_ready && [ -x "$release/client/dev" ] && [ -s "$release/client/dev" ] &&
-    [ -d "$release/src/dev" ] && diff -rq -x Core "$root/tools/idris" "$release/src/dev" >/dev/null 2>&1 &&
-    cmp -s "$root/compiler/checker/src/Core/ParallelCheck.idr" "$release/src/dev/Core/ParallelCheck.idr"; then
+    diff -rq "$work/src" "$release/src/dev" >/dev/null 2>&1; then
   export IDRIS_LLVM_TOOL="$release/client/dev"
 else
   stock="$root/.toolchain/idris2/bin/idris2"
   [ -x "$stock" ] || { echo 'Run ./dev bootstrap first.' >&2; exit 1; }
-  export IDRIS_LLVM_TOOL="$work/dev"
-  cp -R tools/idris/. "$work/"
-  mkdir -p "$work/Core"
-  cp compiler/checker/src/Core/ParallelCheck.idr "$work/Core/"
-  cp -R libs/idris-json/Language libs/idris-json/Text "$work/"
-  "$timeout_cmd" 180 "$stock" --quiet --build "$work/dev.ipkg" >&2
+  export IDRIS_LLVM_TOOL="$work/src/dev"
+  cp -R libs/idris-json/Language libs/idris-json/Text "$work/src/"
+  "$timeout_cmd" 180 "$stock" --quiet --build "$work/src/dev.ipkg" >&2
 fi
 "$IDRIS_LLVM_TOOL" "$@"
 [ -n "$product" ] || exit 0

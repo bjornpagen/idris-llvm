@@ -7,6 +7,7 @@
 #define IDRIS_ML_METAL_SESSION_H
 
 #include "Plan.h"
+#include "MetalAdmission.h"
 
 #include <array>
 #include <cstdint>
@@ -18,19 +19,13 @@
 
 namespace idris::ml {
 
-struct DeviceInfo {
+struct DeviceInfo : IdrisMetalFacts {
   std::string name;
   uint64_t registry_id = 0;
   uint64_t recommended_max_working_set_bytes = 0;
   uint64_t max_buffer_length = 0;
   uint64_t max_threadgroup_memory_length = 0;
   bool has_unified_memory = false;
-  bool supports_apple7 = false;
-  bool supports_apple8 = false;
-  bool supports_apple9 = false;
-  bool supports_apple10 = false;
-  bool supports_metal3 = false;
-  bool supports_metal4 = false;
 };
 
 // Strictly excludes runtime data (token IDs, routing histograms, step numbers,

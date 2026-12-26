@@ -52,35 +52,14 @@ tyElemBytes TF32         = 4
 tyElemBytes TF64         = 8
 tyElemBytes _            = 8
 
-||| Physical GPU core-count SKU used strictly for measured tuning provenance;
-||| never enters shader or kernel identity.
-public export
-data AppleM5Cores = M5Cores64 | M5Cores80
-
-public export
-Eq AppleM5Cores where
-  M5Cores64 == M5Cores64 = True
-  M5Cores80 == M5Cores80 = True
-  _         == _         = False
-
+||| A measured winner is local to a physical device within the compiled profile.
 public export
 data GpuTuningSku : GpuProfileId -> Type where
-  SkuM2Max30   : GpuTuningSku ProfMetalM2Max
-  SkuM2Max38   : GpuTuningSku ProfMetalM2Max
-  SkuM5Ultra   : AppleM5Cores -> GpuTuningSku ProfMetalM5Ultra
-  SkuPtxSm86   : GpuTuningSku ProfPtxSm86
-  SkuPtxSm100a : GpuTuningSku ProfPtxSm100a
-  SkuPtxSm120a : GpuTuningSku ProfPtxSm120a
+  MeasuredOn : (p : GpuProfileId) -> (device : Bits64) -> GpuTuningSku p
 
 public export
 showTuningSku : GpuTuningSku p -> String
-showTuningSku SkuM2Max30              = "metal-m2-max:30c"
-showTuningSku SkuM2Max38              = "metal-m2-max:38c"
-showTuningSku (SkuM5Ultra M5Cores64)  = "metal-m5-ultra:64c"
-showTuningSku (SkuM5Ultra M5Cores80)  = "metal-m5-ultra:80c"
-showTuningSku SkuPtxSm86              = "sm_86"
-showTuningSku SkuPtxSm100a            = "sm_100a"
-showTuningSku SkuPtxSm120a            = "sm_120a"
+showTuningSku (MeasuredOn p device) = show p ++ ":" ++ show device
 
 ||| Active CPU compilation profiles (retains MacM6 CPU key 6 and x86 Zen3/4/5).
 public export
@@ -123,36 +102,28 @@ cpuMaxRegs _             = 32
 
 public export
 data ProfileRefusal
-  = RefusedRetiredTarget ConcreteTarget
-  | RefusedNonGpuTarget ConcreteTarget
+  = RefusedNonGpuTarget ConcreteTarget
   | RefusedNonCpuTarget ConcreteTarget
   | RefusedProfileMismatch GpuProfileId ConcreteTarget
 
 public export
 Show ProfileRefusal where
-  show (RefusedRetiredTarget t)     = "retired target refused: " ++ targetName t
   show (RefusedNonGpuTarget t)      = "non-GPU target refused by GPU planner: " ++ targetName t
   show (RefusedNonCpuTarget t)      = "non-CPU target refused by CPU planner: " ++ targetName t
   show (RefusedProfileMismatch p t) = "target " ++ targetName t ++ " does not match profile " ++ show p
 
-||| Admit ONLY the five active GPU wire families (16, 19, 21, 22, 23).
-||| Refuses all CPU/Wasm targets (0..14) and all retired GPU keys (15,17,18,20,24,25).
 public export
 admitGpuProfile : ConcreteTarget -> Either ProfileRefusal GpuProfileId
 admitGpuProfile t = maybe (Left (RefusedNonGpuTarget t)) Right (executionProfile t)
 
 public export
-0 admitGpuProfileRoundtrip : (p : GpuProfileId) -> admitGpuProfile (gpuFamily p) = Right p
-admitGpuProfileRoundtrip ProfMetalM2Max   = Refl
-admitGpuProfileRoundtrip ProfMetalM5Ultra = Refl
-admitGpuProfileRoundtrip ProfPtxSm86      = Refl
-admitGpuProfileRoundtrip ProfPtxSm100a    = Refl
-admitGpuProfileRoundtrip ProfPtxSm120a    = Refl
+0 admitGpuProfileRoundtrip : (p : GpuProfileId) -> admitGpuProfile (TgtGpu p) = Right p
+admitGpuProfileRoundtrip _ = Refl
 
 public export
 verifyGpuTarget : (p : GpuProfileId) -> (t : HwTarget) ->
-                  Either ProfileRefusal (hwTargetId t = gpuFamily p)
-verifyGpuTarget p t = case decEq (hwTargetId t) (gpuFamily p) of
+                  Either ProfileRefusal (hwTargetId t = TgtGpu p)
+verifyGpuTarget p t = case decEq (hwTargetId t) (TgtGpu p) of
   Yes eq => Right eq
   No _   => case admitGpuProfile (hwTargetId t) of
     Left err => Left err
@@ -167,7 +138,7 @@ admitCpuProfile (TgtX86 t)        = Right (CpuX86 t)
 admitCpuProfile t                 = Left (RefusedNonCpuTarget t)
 
 -- Authoritative hardware limits separating per-thread, per-group, per-SM,
--- static vs opt-in dynamic shared storage, and SM100a TMEM.
+-- static vs opt-in dynamic shared storage, and Blackwell TMEM.
 
 ||| A post-compile or driver-queried hardware fact. Modeled estimates cannot
 ||| inhabit `Known` and cannot satisfy a launch clearance obligation.
@@ -235,12 +206,6 @@ record GpuLimits where
   shared             : SharedLimits
   sm                 : Maybe SmLimits
   tmem               : Maybe TmemLimits
-  supportsCpAsync    : Bool
-  supportsTma        : Bool
-  supportsNativeBf16 : Bool
-  supportsMxf4Warp   : Bool
-  supportsTcgen05    : Bool
-  supportsMetal4Coop : Bool
   mmaM, mmaN, mmaK   : Nat
 
 public export
@@ -260,60 +225,40 @@ sharedAlignOf (MetalTgLim _ al)         = al
 
 public export
 gpuLimits : GpuProfileId -> GpuLimits
-gpuLimits ProfMetalM2Max = MkGpuLimits
+gpuLimits (ProfMetal _) = MkGpuLimits
   (MkGridLimits 4294967295 4294967295 4294967295 (Just 4294967295))
   (MkGroupLimits 1024 1024 1024 1024 32 16384 31 0 1 False)
   (MetalTgLim 32768 16)
   Nothing Nothing
-  False False False False False False
   8 8 8
-gpuLimits ProfMetalM5Ultra = MkGpuLimits
-  (MkGridLimits 4294967295 4294967295 4294967295 (Just 4294967295))
-  (MkGroupLimits 1024 1024 1024 1024 32 16384 31 0 1 False)
-  (MetalTgLim 32768 16)
-  Nothing Nothing
-  False False True False False True
-  8 8 8
-gpuLimits ProfPtxSm86 = MkGpuLimits
+gpuLimits (ProfPtx PtxSm86) = MkGpuLimits
   (MkGridLimits 2147483647 65535 65535 Nothing)
   (MkGroupLimits 1024 1024 64 1024 32 0 128 16 1 False)
   (PtxSharedLim 102400 101376 49152 16 0)
   (Just (MkSmLimits 1536 48 65536 255 8 4))
   Nothing
-  True False True False False False
   16 8 16
-gpuLimits ProfPtxSm100a = MkGpuLimits
+gpuLimits (ProfPtx (PtxBlackwell _)) = MkGpuLimits
   (MkGridLimits 2147483647 65535 65535 Nothing)
   (MkGroupLimits 1024 1024 64 1024 32 0 128 16 16 False)
   (PtxSharedLim 233472 232448 49152 16 128)
   (Just (MkSmLimits 2048 64 65536 255 8 4))
   (Just (MkTmemLimits 262144 512 32))
-  True True True False True False
   16 16 16
-gpuLimits ProfPtxSm120a = MkGpuLimits
-  (MkGridLimits 2147483647 65535 65535 Nothing)
-  (MkGroupLimits 1024 1024 64 1024 32 0 128 16 1 False)
-  (PtxSharedLim 131072 101376 49152 16 128)
-  (Just (MkSmLimits 1536 48 65536 255 8 4))
-  Nothing
-  True True True True False False
-  16 8 16
 
-||| Erased compile-time consistency proof across all 5 active GPU profiles.
 public export
 0 allGpuLimitsConsistent :
-  ( maxStaticSharedOf (gpuLimits ProfPtxSm86).shared = 49152
-  , maxBlockSharedOf (gpuLimits ProfPtxSm86).shared = 101376
-  , maxBlockSharedOf (gpuLimits ProfPtxSm100a).shared = 232448
-  , maxBlockSharedOf (gpuLimits ProfPtxSm120a).shared = 101376
-  , maxStaticSharedOf (gpuLimits ProfMetalM2Max).shared = 32768
-  , isJust (gpuLimits ProfPtxSm100a).tmem = True
-  , isJust (gpuLimits ProfPtxSm120a).tmem = False
-  , isJust (gpuLimits ProfPtxSm86).tmem = False
-  , (gpuLimits ProfMetalM2Max).group.allowsCrossBlockSpin = False
-  , (gpuLimits ProfMetalM5Ultra).group.allowsCrossBlockSpin = False
+  ( maxStaticSharedOf (gpuLimits (ProfPtx PtxSm86)).shared = 49152
+  , maxBlockSharedOf (gpuLimits (ProfPtx PtxSm86)).shared = 101376
+  , isJust (gpuLimits (ProfPtx PtxSm86)).tmem = False
+  , (a : BlackwellArch) ->
+    ( maxBlockSharedOf (gpuLimits (ProfPtx (PtxBlackwell a))).shared = 232448
+    , isJust (gpuLimits (ProfPtx (PtxBlackwell a))).tmem = True )
+  , (t : MetalTier) ->
+    ( maxStaticSharedOf (gpuLimits (ProfMetal t)).shared = 32768
+    , (gpuLimits (ProfMetal t)).group.allowsCrossBlockSpin = False )
   )
-allGpuLimitsConsistent = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+allGpuLimitsConsistent = (Refl, Refl, Refl, \_ => (Refl, Refl), \_ => (Refl, Refl))
 
 -- Reduction padding and closed 9-dimension numeric contract.
 
@@ -596,14 +541,11 @@ public export
 mmaFragment : GpuProfileId -> ContractionDesc -> Maybe MmaInputFmt
 mmaFragment p d = case (p, d.inputRounding, d.inputTy) of
   (_, InputExact, TF16)                 => Just FmtF16
-  (ProfMetalM2Max, InputExact, TF32)    => Just FmtF32
-  (ProfMetalM2Max, InputExact, TBF16)   => Just FmtBf16Widen
-  (ProfMetalM2Max, InputViaF16, TBF16)  => Just FmtBf16ViaF16
-  (ProfMetalM5Ultra, InputExact, TF32)  => Just FmtF32
-  (ProfMetalM5Ultra, InputExact, TBF16) => Just FmtBf16Native
-  (ProfPtxSm86, InputExact, TBF16)      => Just FmtBf16Native
-  (ProfPtxSm100a, InputExact, TBF16)    => Just FmtBf16Native
-  (ProfPtxSm120a, InputExact, TBF16)    => Just FmtBf16Native
+  (ProfMetal _, InputExact, TF32)          => Just FmtF32
+  (ProfMetal MetalM2, InputExact, TBF16)   => Just FmtBf16Widen
+  (ProfMetal MetalM2, InputViaF16, TBF16)  => Just FmtBf16ViaF16
+  (ProfMetal (MetalFamily _), InputExact, TBF16) => Just FmtBf16Native
+  (ProfPtx _, InputExact, TBF16)           => Just FmtBf16Native
   _                                     => Nothing
 
 public export
@@ -613,7 +555,6 @@ data ContractionTileKind
   | TileMetal4Coop
   | TileAmpereMma
   | TileBlackwellTcgen05
-  | TileBlackwellWarpMma
   | TileCpuRegBlock
 
 tileKindCode : ContractionTileKind -> Bits8
@@ -622,7 +563,6 @@ tileKindCode TileSimdgroupMma     = 1
 tileKindCode TileMetal4Coop       = 2
 tileKindCode TileAmpereMma        = 3
 tileKindCode TileBlackwellTcgen05 = 4
-tileKindCode TileBlackwellWarpMma = 5
 tileKindCode TileCpuRegBlock      = 6
 
 public export
@@ -636,7 +576,6 @@ Show ContractionTileKind where
   show TileMetal4Coop       = "Metal4Coop"
   show TileAmpereMma        = "AmpereMma"
   show TileBlackwellTcgen05 = "BlackwellTcgen05"
-  show TileBlackwellWarpMma = "BlackwellWarpMma"
   show TileCpuRegBlock      = "CpuRegBlock"
 
 public export

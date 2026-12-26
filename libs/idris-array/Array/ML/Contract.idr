@@ -7,6 +7,7 @@
 ||| a device never relaxes accumulation order, contraction, or precision.
 module Array.ML.Contract
 
+import public Array.Gpu
 import Data.List
 import Data.String
 
@@ -252,32 +253,18 @@ Show ArithPolicy where
 
 ||| Explicit target backend requested by the caller.
 public export
-data DeviceTarget
-  = TargetCpuNative
-  | TargetMetalApple
-  | TargetMetalM5Ultra
-  | TargetNvidiaSm86
-  | TargetNvidiaSm100a
-  | TargetNvidiaSm120a
+data DeviceTarget = TargetCpuNative | TargetGpu GpuProfileId
 
 public export
 Eq DeviceTarget where
   TargetCpuNative    == TargetCpuNative    = True
-  TargetMetalApple   == TargetMetalApple   = True
-  TargetNvidiaSm86   == TargetNvidiaSm86   = True
-  TargetMetalM5Ultra == TargetMetalM5Ultra = True
-  TargetNvidiaSm100a == TargetNvidiaSm100a = True
-  TargetNvidiaSm120a == TargetNvidiaSm120a = True
+  TargetGpu p        == TargetGpu q        = p == q
   _                  == _                  = False
 
 public export
 deviceTargetTag : DeviceTarget -> String
 deviceTargetTag TargetCpuNative    = "cpu"
-deviceTargetTag TargetMetalApple   = "metal-m2-max"
-deviceTargetTag TargetMetalM5Ultra = "metal-m5-ultra"
-deviceTargetTag TargetNvidiaSm86   = "sm_86"
-deviceTargetTag TargetNvidiaSm100a = "sm_100a"
-deviceTargetTag TargetNvidiaSm120a = "sm_120a"
+deviceTargetTag (TargetGpu p) = show p
 
 public export
 Show DeviceTarget where
@@ -352,17 +339,11 @@ Show Refusal where
 public export
 parseDeviceTarget : String -> Either Refusal DeviceTarget
 parseDeviceTarget "cpu"   = Right TargetCpuNative
-parseDeviceTarget "metal-m2-max" = Right TargetMetalApple
-parseDeviceTarget "metal-m5-ultra" = Right TargetMetalM5Ultra
-parseDeviceTarget "sm_86" = Right TargetNvidiaSm86
-parseDeviceTarget "sm_100a" = Right TargetNvidiaSm100a
-parseDeviceTarget "sm_120a" = Right TargetNvidiaSm120a
-parseDeviceTarget other   =
-  Left (MkRefusal
-    ("unknown device target '" ++ other ++ "'")
-    "Array.ML.Contract.parseDeviceTarget"
-    UnsupportedTarget
-    "Pass one of: cpu, metal-m2-max, metal-m5-ultra, sm_86, sm_100a, sm_120a.")
+parseDeviceTarget name = case parseGpuProfile name of
+  Just p => Right (TargetGpu p)
+  Nothing => Left (MkRefusal ("unknown device target '" ++ name ++ "'")
+    "Array.ML.Contract.parseDeviceTarget" UnsupportedTarget
+    ("Pass one of: cpu, " ++ joinBy ", " (map show allGpuProfiles) ++ "."))
 
 ------------------------------------------------------------------------------
 -- Memory placement and explicit packing policy

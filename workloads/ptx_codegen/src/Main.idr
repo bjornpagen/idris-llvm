@@ -25,8 +25,8 @@ import Workloads
 
 emitCase : (tier : PtxTier) -> WorkloadCase -> Either String String
 emitCase tier wc = do
-  vk <- mapFst show (verifySource (gpuProfileTarget (ptxProfile tier)) wc.kernel)
-  spec <- mapFst show (planGpuKernel (ptxProfile tier) (request wc.expectation) vk)
+  vk <- mapFst show (verifySource (gpuProfileTarget (ProfPtx tier)) wc.kernel)
+  spec <- mapFst show (planGpuKernel (ProfPtx tier) (request wc.expectation) vk)
   ready <- mapFst show (bindLaunch spec wc.buffers)
   let DispatchRun {} = boundGrid ready | _ => Left "nonempty workload was skipped"
   case wc.expectation of
@@ -53,13 +53,14 @@ emitCase tier wc = do
 
 negative : PtxTier -> Either String ()
 negative tier = do
-  let p = ptxProfile tier
+  let p = ProfPtx tier
       hw = gpuProfileTarget p
       product = denseProduct "refuse" (FixedRows 64) 64 32 PrecF16F32
-      wrong = if tier == PtxSm86 then ProfPtxSm120a else ProfPtxSm86
   vk <- mapFst show (verifySource hw (product RhsNormal relaxed 0))
-  Left (PlanProfileError _) <- pure (planGpuKernel wrong ReqElement vk)
-    | _ => Left "replayed a different device profile"
+  for_ {b = ()} (filter (/= tier) allPtxTiers) $ \other => do
+    Left (PlanProfileError _) <- pure (planGpuKernel (ProfPtx other) ReqElement vk)
+      | _ => Left ("replayed as " ++ ptxArch other)
+    Right ()
   for_ {b = ()} [RhsNormal, RhsTransposed] $ \layout =>
     for_ {b = ()} [fpContractStrict, {allowFma := False} relaxed, {allowReassoc := False} relaxed] $ \fp => do
       strict <- mapFst show (verifySource hw (product layout fp 0))
@@ -79,7 +80,7 @@ negative tier = do
   _ <- mapFst show (admitStaticBill p atCap)
   Left (ErrSharedOverflow _ _) <- pure (admitStaticBill p ({dynamicSharedBytes := S bytes} atCap))
     | _ => Left "opt-in scratch crossed the limit"
-  Left _ <- pure (admitStaticBill p ({tmemCols := if tier == PtxSm100a then 63 else 64} spec.staticBill))
+  Left _ <- pure (admitStaticBill p ({tmemCols := if tier == PtxSm86 then 64 else 63} spec.staticBill))
     | _ => Left "unauthorized TMEM allocation"
   -- A packed word and an index do not describe an E2M1 conversion.
   Left _ <- pure (parsePtxParamTy (TLArray 1 (TPacked4 P4E2M1))) | _ => Left "packed input interpreted as a scalar"
@@ -96,8 +97,7 @@ negative tier = do
 
 runCase : String -> PtxTier -> WorkloadCase -> IO Bool
 runCase dir tier wc = do
-  let target = targetCpuFlag (TgtPtx tier)
-      name = target ++ "-" ++ (sourceGraph wc.kernel).fnName
+  let name = ptxArch tier ++ "-" ++ (sourceGraph wc.kernel).fnName
   case emitCase tier wc of
     Left err => do putStrLn ("FAIL " ++ name ++ " " ++ err); pure False
     Right src => do
@@ -108,13 +108,23 @@ runCase dir tier wc = do
 
 runTier : String -> PtxTier -> IO Bool
 runTier dir tier = do
-  rs <- traverse (runCase dir tier) (cases tier)
+  rs <- traverse (runCase dir tier) cases
+  k40 <- case tier of
+    PtxSm86 => runCase dir tier tail40
+    PtxBlackwell _ => do
+      let p = ProfPtx tier
+      let Right vk = verifySource (gpuProfileTarget p) tail40.kernel
+            | Left e => do putStrLn ("FAIL tail40 " ++ show e); pure False
+      let Left (PlanUnsupported AlignK16) = planGpuKernel p ReqMatrixAuto vk
+            | _ => do putStrLn "FAIL tail40 expected K alignment refusal"; pure False
+      putStrLn ("REFUSED " ++ ptxArch tier ++ "-tail40 " ++ show AlignK16)
+      pure True
   case negative tier of
-    Left err => do putStrLn ("FAIL " ++ targetCpuFlag (TgtPtx tier) ++ " " ++ err); pure False
-    Right () => do putStrLn ("REFUSALS PASS " ++ targetCpuFlag (TgtPtx tier)); pure (all id rs)
+    Left err => do putStrLn ("FAIL " ++ ptxArch tier ++ " " ++ err); pure False
+    Right () => do putStrLn ("REFUSALS PASS " ++ ptxArch tier); pure (k40 && all id rs)
 
 main : IO ()
 main = do
   [_,dir] <- getArgs | _ => do putStrLn "usage: ptx-codegen OUTPUT_DIRECTORY"; exitFailure
-  ok <- traverse (runTier dir) (the (List PtxTier) [PtxSm86,PtxSm100a,PtxSm120a])
+  ok <- traverse (runTier dir) allPtxTiers
   unless (all id ok) exitFailure

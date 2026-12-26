@@ -45,6 +45,8 @@ double toMiB(uint64_t bytes) {
 
 void printDeviceInfo(const DeviceInfo& d) {
   std::cout << "[device] name=\"" << d.name << "\""
+            << " target=" << (d.target ? d.target : "unsupported")
+            << " model=" << d.model << " macOS=" << d.os_build << " sdk=" << d.sdk
             << " registry_id=0x" << std::hex << d.registry_id << std::dec
             << " unified=" << (d.has_unified_memory ? "true" : "false")
             << " working_set=" << std::fixed << std::setprecision(1)
@@ -55,6 +57,7 @@ void printDeviceInfo(const DeviceInfo& d) {
             << ",Apple8:" << (d.supports_apple8 ? 1 : 0)
             << ",Apple9:" << (d.supports_apple9 ? 1 : 0)
             << ",Apple10:" << (d.supports_apple10 ? 1 : 0)
+            << ",Apple11:" << d.supports_apple11
             << ",Metal3:" << (d.supports_metal3 ? 1 : 0)
             << ",Metal4:" << (d.supports_metal4 ? 1 : 0) << "]\n";
 }

@@ -45,6 +45,14 @@ host_path() {
   return 1
 }
 
+# dev_sources FROM TO: the dev tool's sources and the modules it shares.
+dev_sources() {
+  cp -R "$1/tools/idris" "$2"
+  mkdir "$2/Core" "$2/Array"
+  cp "$1/compiler/checker/src/Core/ParallelCheck.idr" "$2/Core/"
+  cp "$1/libs/idris-array/Array/Gpu.idr" "$2/Array/"
+}
+
 # The macOS host's developer directory: Xcode's command line tools
 # (xcode-select --install), whose compilers and SDK the toolchain is built
 # with and against, whichever developer directory xcode-select names. With

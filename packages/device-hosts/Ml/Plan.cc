@@ -162,6 +162,36 @@ struct Cursor {
   bool done() const { return ok && rest.empty(); }
 };
 
+// Check the same envelope for in-memory input and before loading a file.
+struct Envelope {
+  std::array<uint64_t,5> sizes;
+  const Product* product;
+  uint64_t features;
+};
+
+std::expected<Envelope, PlanError> envelope(Cursor& h, uint64_t length) {
+  if (length < 176 || length > INT64_MAX || h.take(4) != "GPUP" || h.n() != 2 || h.q() != length)
+    return bad("invalid GPUP magic, version, flags or total length");
+  Envelope header{};
+  uint64_t tail = length - 176;
+  for (auto& size : header.sizes) {
+    size = h.size();
+    if (size > tail) return bad("section exceeds GPUPlan length");
+    tail -= size;
+  }
+  if (tail) return bad("trailing bytes");
+  const auto target = h.byte();
+  header.product = productFor(static_cast<Profile>(h.byte()));
+  if (!header.product || header.product->target != target || h.byte() != header.product->language ||
+      h.byte() != 0 || h.n() != 18) return bad("wrong GPU profile, language or wire");
+  header.features = h.q();
+  if ((header.features & header.product->features) != header.features || h.q() != 1)
+    return bad("unsupported GPU features or credits");
+  for (int i = 0; i < 2; ++i)
+    if (h.take(32).find_first_not_of('\0') == Bytes::npos) return bad("missing producer identity");
+  return header;
+}
+
 bool named(std::unordered_set<std::string>& names, const std::string& name) {
   return !name.empty() && names.insert(name).second;
 }
@@ -359,20 +389,9 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
   if (bytes.size() < 176 || bytes.size() > INT64_MAX || expected.size() != 64)
     return bad("missing trusted digest or truncated GPUPlan");
   Cursor h{bytes};
-  if (h.take(4) != "GPUP" || h.n() != 1 || h.q() != bytes.size())
-    return bad("invalid GPUP magic, version, flags or total length");
-  std::array<uint64_t,5> sizes{};
-  for (auto& n : sizes) n = h.size();
-  const auto family = h.byte(), profile = h.byte(), abi = h.byte();
-  constexpr uint8_t families[]{0,16,19,21,22,23}, languages[]{0,1,1,2,3,3};
-  constexpr uint8_t allowed[]{0,5,7,5,29,21};
-  if (!profile || profile > 5 || family != families[profile] || abi != languages[profile] ||
-      h.byte() != 0 || h.n() != 18) return bad("wrong GPU profile, language or wire");
-  const auto features = h.q();
-  if ((features & allowed[profile]) != features || h.q() != 1)
-    return bad("unsupported GPU features or credits");
-  for (int i = 0; i < 2; ++i)
-    if (h.take(32).find_first_not_of('\0') == Bytes::npos) return bad("missing producer identity");
+  auto header = envelope(h,bytes.size());
+  if (!header) return std::unexpected(header.error());
+  const auto& [sizes,product,features] = *header;
   const auto body = digest(bytes.substr(0,144), bytes.substr(176));
   if (!h.ok || hex(body) != expected || std::memcmp(h.take(32).data(), body.data(), 32))
     return bad("untrusted GPUPlan digest");
@@ -382,8 +401,8 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
 
   ValidatedPlan vp;
   auto& plan = vp.plan_;
-  plan.profile = static_cast<Profile>(profile);
-  const bool metal = profile <= 2;
+  plan.profile = product->profile;
+  const bool metal = product->language == 1;
   plan.name = a.text();
   auto& allocs = plan.allocations;
   auto& resolved = vp.resolved_allocs_;
@@ -832,14 +851,7 @@ std::expected<ValidatedPlan, PlanError> readPlan(const std::filesystem::path& pa
   if (!file.read(header.data(),header.size())) return bad("truncated GPUP header");
   Cursor h{Bytes(header.data(),header.size())};
   const auto length = static_cast<uint64_t>(file.identity.st_size);
-  if (h.take(4) != "GPUP" || h.n() != 1 || h.q() != length) return bad("invalid GPUP header");
-  uint64_t tail = length - header.size();
-  for (int i=0; i<5; ++i) {
-    auto n = h.q();
-    if (n > tail) return bad("section exceeds GPUPlan length");
-    tail -= n;
-  }
-  if (tail) return bad("trailing bytes");
+  if (auto parsed = envelope(h,length); !parsed) return std::unexpected(parsed.error());
   Digest advertised;
   std::memcpy(advertised.data(),header.data()+144,advertised.size());
   if (hex(advertised) != expected) return bad("untrusted GPUPlan digest");

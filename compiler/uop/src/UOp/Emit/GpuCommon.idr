@@ -3,7 +3,7 @@
 ||| Single checked GPU physical realization shared by Metal, PTX, and GPUPlan v1:
 ||| profile-indexed sealed static certificates (`GpuKernelSpec p`), zero-replan
 ||| dynamic bindings (`BoundLaunch p spec`), post-compile clearance (`ClearedLaunch`),
-||| memoized O(V) footprint/cooperation verification, and bit-exact literal codecs.
+||| shared footprint/cooperation checks, and bit-exact literal codecs.
 module UOp.Emit.GpuCommon
 
 import Data.Bits
@@ -158,7 +158,7 @@ Show PlanRefusal where
   show CoopPitches = "Metal 4 coop dimensions or pitches exceed int32"
   show DenseF32 = "NVIDIA MMA requires dense FP32 accumulation and output"
   show StridedB = "matrix engine requires strided RHS"
-  show AlignK16 = "SM100a tcgen05 requires K divisible by 16"
+  show AlignK16 = "tcgen05 requires K divisible by 16"
   show WarpPackedK = "warp MMA requires tight ldA/ldC and K divisible by 8"
   show WarpPackedN = "warp MMA requires tight ldB and N divisible by 8"
   show WarpTransposed = "warp MMA requires transposed ldB == K"
@@ -275,11 +275,10 @@ record TcGen05Packing where
 ||| Profile-indexed matrix engine: cross-profile engines are untypeable.
 public export
 data MatrixEngine : GpuProfileId -> Type where
-  AppleMatrix         : {auto 0 isMetal : gpuBackend p = BackendMetal} -> MatrixEngine p
-  Metal4CoopMatrix    : MatrixEngine ProfMetalM5Ultra
-  AmpereMatrix        : AmperePacking -> MatrixEngine ProfPtxSm86
-  TcGen05Matrix       : TcGen05Packing -> MatrixEngine ProfPtxSm100a
-  BlackwellWarpMatrix : AmperePacking -> MatrixEngine ProfPtxSm120a
+  AppleMatrix      : MatrixEngine (ProfMetal tier)
+  Metal4CoopMatrix : MatrixEngine (ProfMetal (MetalFamily family))
+  AmpereMatrix     : AmperePacking -> MatrixEngine (ProfPtx PtxSm86)
+  TcGen05Matrix    : TcGen05Packing -> MatrixEngine (ProfPtx (PtxBlackwell arch))
 
 packWarpMma : GpuLimits -> ContractionSchedule -> MmaInputFmt -> Bool -> Maybe AmperePacking
 packWarpMma lim s fmt trB = do
@@ -303,26 +302,24 @@ packWarpMma lim s fmt trB = do
 
 export
 matrixEngine : (p : GpuProfileId) -> ContractionSchedule -> MmaInputFmt -> Bool -> Maybe (MatrixEngine p)
-matrixEngine ProfMetalM2Max s _ _ = case s.tileKind of
-  TileSimdgroupMma => guard (not (s.stageLhsSmem || s.stageRhsSmem) && s.threadsY == 1) $> AppleMatrix
+matrixEngine (ProfMetal tier) s fmt _ = do
+  guard (not (s.stageLhsSmem || s.stageRhsSmem) && s.threadsY == 1)
+  case s.tileKind of
+    TileSimdgroupMma => Just AppleMatrix
+    TileMetal4Coop => case tier of
+      MetalM2 => Nothing
+      MetalFamily _ => guard (fmt == FmtF32 || fmt == FmtF16 || fmt == FmtBf16Native) $> Metal4CoopMatrix
+    _ => Nothing
+matrixEngine (ProfPtx PtxSm86) s fmt trB = case s.tileKind of
+  TileAmpereMma => AmpereMatrix <$> packWarpMma (gpuLimits (ProfPtx PtxSm86)) s fmt trB
   _ => Nothing
-matrixEngine ProfMetalM5Ultra s fmt _ = case s.tileKind of
-  TileSimdgroupMma => guard (not (s.stageLhsSmem || s.stageRhsSmem) && s.threadsY == 1) $> AppleMatrix
-  TileMetal4Coop   => guard (not (s.stageLhsSmem || s.stageRhsSmem) && s.threadsY == 1
-                             && (fmt == FmtF32 || fmt == FmtF16 || fmt == FmtBf16Native)) $> Metal4CoopMatrix
-  _ => Nothing
-matrixEngine ProfPtxSm86 s fmt trB = case s.tileKind of
-  TileAmpereMma => AmpereMatrix <$> packWarpMma (gpuLimits ProfPtxSm86) s fmt trB
-  _ => Nothing
-matrixEngine ProfPtxSm100a s fmt _ = case s.tileKind of
+matrixEngine (ProfPtx (PtxBlackwell arch)) s fmt _ = case s.tileKind of
   TileBlackwellTcgen05 => do
     t <- case fmt of FmtF16 => Just AmpereF16; FmtBf16Native => Just AmpereBF16; _ => Nothing
     guard (s.stageLhsSmem && s.stageRhsSmem && s.threadsY == 1 && s.tmemCols >= 32)
     let (ba, bb) = stageBytes 2 s
-    pure (TcGen05Matrix (MkTcGen05Packing t s.tmemCols (natDiv s.tileK (gpuLimits ProfPtxSm100a).mmaK) ba bb))
-  _ => Nothing
-matrixEngine ProfPtxSm120a s fmt trB = case s.tileKind of
-  TileBlackwellWarpMma => BlackwellWarpMatrix <$> packWarpMma (gpuLimits ProfPtxSm120a) s fmt trB
+    let lim = gpuLimits (ProfPtx (PtxBlackwell arch))
+    pure (TcGen05Matrix (MkTcGen05Packing t s.tmemCols (natDiv s.tileK lim.mmaK) ba bb))
   _ => Nothing
 
 ||| Sealed checked GPU contraction. Private constructor prevents post-validation
@@ -581,18 +578,17 @@ privateBytesPerThread b = case b.space of
   LanePrivate => b.count * deviceStride b.ty
   _           => 0
 
--- 5. Memoized O(V) Footprints, Checked Intervals & Storage Validation
+-- 5. Footprints, Checked Intervals & Storage Validation
 
 data IndexValue = FixedIndex Integer | ScalarAt Nat
 
-data CoordBinOp = CAdd | CSub | CMul | CMin | CMax | CEuclidDiv | CEuclidMod
+data CoordBinOp = CAdd | CSub | CMul | CMin | CMax | CEuclidDiv | CEuclidMod | CUnion
 
 data Coordinate
   = Point IndexValue
   | Sweep IndexValue
-  | Gather Nat Coordinate
-  | CoordBin CoordBinOp Coordinate Coordinate
-  | CoordSelect Coordinate Coordinate
+  | Gather UOpId Nat Coordinate
+  | CoordBin UOpId CoordBinOp Coordinate Coordinate
 
 data Access
   = VectorAt StoragePort Ty Coordinate
@@ -602,28 +598,34 @@ data Access
 
 data Footprint = OnTrips (List IndexValue) UOpId Access
 
-checkFootprint : DomainEnv -> Footprint -> Either PlanFailure ()
-checkFootprint env (OnTrips trips u access) = do
+-- One binding, one graph. Only successful intervals are shared; the first
+-- active footprint to demand a bad coordinate still reports its own site.
+Ranges : Type
+Ranges = SM.SortedMap UOpId (Integer, Integer)
+
+checkFootprint : DomainEnv -> Ranges -> Footprint -> Either PlanFailure Ranges
+checkFootprint env seen (OnTrips trips u access) = do
   extents <- traverse value trips
   when (any (< 0) extents) (refuse (NegativeTrip u))
-  unless (any (== 0) extents) $ case access of
+  if any (== 0) extents then Right seen else case access of
     Published width maxLanes bufCount ix => do
       n <- value width
-      (lo, hi) <- range ix
+      (next, (lo, hi)) <- range seen ix
       unless (0 <= lo && hi < n && n <= cast maxLanes && n <= cast bufCount)
         (refuse (OutsidePublished u))
+      Right next
     Collective axes lane => do
       traverse_ complete axes
-      traverse_ source lane
+      maybe (Right seen) source lane
     VectorAt port t ix => do
-      (lo, hi) <- range ix
-      budget port t lo hi
+      (next, (lo, hi)) <- range seen ix
+      budget port t lo hi $> next
     ViewAt slot t starts axes => do
       sVals <- traverse value starts
       startsRange <- checkBacking (i64RangeSum (map (\x => (x, x)) sVals))
-      ds <- traverse project axes
+      (next, ds) <- project seen axes
       (totLo, totHi) <- checkBacking (i64RangeSum ds >>= i64RangeAdd startsRange)
-      budget (AtSlot slot) t totLo totHi
+      budget (AtSlot slot) t totLo totHi $> next
   where
     value : IndexValue -> Either PlanFailure Integer
     value (FixedIndex n) = Right n
@@ -636,25 +638,27 @@ checkFootprint env (OnTrips trips u access) = do
       n <- value bound
       unless (n >= 0 && size > 0 && natMod (cast n) size == 0) (refuse (PartialLanes u))
 
-    range : Coordinate -> Either PlanFailure (Integer, Integer)
-    range (Point x) = value x >>= (\i => checkBacking (checkedI64Range (i, i)))
-    range (Sweep n) = do
+    range : Ranges -> Coordinate -> Either PlanFailure (Ranges, (Integer, Integer))
+    range m (Point x) = do
+      i <- value x
+      (m,) <$> checkBacking (checkedI64Range (i, i))
+    range cache (Sweep n) = do
       m <- value n
       unless (m > 0) (refuse (EmptySweep u))
-      checkBacking (checkedI64Range (0, m - 1))
-    range (Gather slot positions) = do
-      (lo, hi) <- range positions
+      (cache,) <$> checkBacking (checkedI64Range (0, m - 1))
+    range m (Gather key slot positions) = do
+      Nothing <- pure (SM.lookup key m) | Just r => Right (m, r)
+      (next, (lo, hi)) <- range m positions
       unless (lo >= 0 && lo <= hi) (refuse (BadGather slot))
       Just keys <- checkBacking (env.indexBounds slot (cast lo) (S (cast hi))) | Nothing => Left (PlanStorageError (MissingIndex slot))
-      checkBacking (checkedI64Range (cast keys.low, cast keys.high))
-    range (CoordSelect t f) = do
-      (t0, t1) <- range t
-      (f0, f1) <- range f
-      Right (min t0 f0, max t1 f1)
-    range (CoordBin op x y) = do
-      rA@(a0, a1) <- range x
-      rB@(b0, b1) <- range y
-      case op of
+      r <- checkBacking (checkedI64Range (cast keys.low, cast keys.high))
+      Right (SM.insert key r next, r)
+    range m (CoordBin key op x y) = do
+      Nothing <- pure (SM.lookup key m) | Just r => Right (m, r)
+      (left, rA@(a0, a1)) <- range m x
+      (next, rB@(b0, b1)) <- range left y
+      r <- case op of
+        CUnion => Right (min a0 b0, max a1 b1)
         CAdd => checkBacking (i64RangeAdd rA rB)
         CSub => checkBacking (i64RangeSub rA rB)
         CMul => checkBacking (i64RangeMul rA rB)
@@ -668,19 +672,23 @@ checkFootprint env (OnTrips trips u access) = do
         CEuclidMod => do
           unless (b0 > 0) (refuse (NonPositiveModulus u))
           Right (0, max 0 (if a0 >= 0 then min a1 (b1 - 1) else b1 - 1))
+      Right (SM.insert key r next, r)
 
-    source : Coordinate -> Either PlanFailure ()
+    source : Coordinate -> Either PlanFailure Ranges
     source ix = do
-      (lo, hi) <- range ix
-      unless (lo >= 0 && hi < 32) (refuse (BadShuffle u))
+      (next, (lo, hi)) <- range seen ix
+      unless (lo >= 0 && hi < 32) (refuse (BadShuffle u)) $> next
 
-    project : (Coordinate, IndexValue, IndexValue) -> Either PlanFailure (Integer, Integer)
-    project (index, extent, stride) = do
-      (lo, hi) <- range index
+    project : Ranges -> List (Coordinate, IndexValue, IndexValue) -> Either PlanFailure (Ranges, List (Integer, Integer))
+    project m [] = Right (m, [])
+    project m ((index, extent, stride) :: rest) = do
+      (next, (lo, hi)) <- range m index
       n <- value extent
       unless (lo >= 0 && hi < n) (refuse (OutsideView u))
       s <- value stride
-      checkBacking (i64RangeMul (lo, hi) (s, s))
+      d <- checkBacking (i64RangeMul (lo, hi) (s, s))
+      (done, ds) <- project next rest
+      Right (done, d :: ds)
 
     budget : StoragePort -> Ty -> Integer -> Integer -> Either PlanFailure ()
     budget port t lo hi = when (hi >= lo) $ do
@@ -869,16 +877,17 @@ record GpuJump where
   transfer : TransferClass
   moves    : List (BlockArg, UOpId)
 
-public export PendingJoin : Type
-PendingJoin = (RegionNode, SS.SortedSet UOpId)
+public export PendingJoin : Type -> Type
+PendingJoin binding = (RegionNode, SM.SortedMap UOpId binding)
 
 -- gpuSpine checked the declaring parent. A region's joins form the top
 -- segment of the stack, above the still-visible joins of its ancestors.
-export localJoin : RegionId -> List PendingJoin -> Maybe (RegionId, SS.SortedSet UOpId, List PendingJoin)
+export localJoin : RegionId -> List (PendingJoin binding) ->
+                   Maybe (RegionId, SM.SortedMap UOpId binding, List (PendingJoin binding))
 localJoin owner ((r, scope) :: rest) = guard (r.parent == Just owner) $> (r.rgnId, scope, rest)
 localJoin _ [] = Nothing
 
-export gpuJump : IndexedGraph -> RegionNode -> List RegionId -> List PendingJoin ->
+export gpuJump : IndexedGraph -> RegionNode -> List RegionId -> List (PendingJoin binding) ->
                  RegionId -> List UOpId -> Either DeviceFault GpuJump
 gpuJump ig source loops joins dest actuals = do
   Just target <- pure (findRgnM ig dest) | Nothing => Left (MissingRegion dest)
@@ -1002,7 +1011,7 @@ record Trip where
 Spans : Type
 Spans = SM.SortedMap RegionId Trip
 
-||| Memoized O(V) coordinate and footprint builder (eliminates O(2^D) shared-DAG blowup).
+||| Keep each computed coordinate keyed by its defining occurrence.
 footprints : (p : GpuProfileId) -> FnGraph -> IndexedGraph -> RegionNode -> SM.SortedMap UOpId SharedBuffer ->
              SM.SortedMap Nat OutputWrites -> LaunchMapping p -> Bool -> Either PlanFailure (List Footprint)
 footprints p fg ig root scratch written launch partitioned = do
@@ -1010,7 +1019,6 @@ footprints p fg ig root scratch written launch partitioned = do
   case launch of
     MapScalar => Right ()
     _ => traverse_ checkSpin fg.regions
-  -- Precompute coordinates in O(V) via single memoized pass over nodes.
   let coordMap = buildCoords spans fg.nodes
   when (gpuBackend p == BackendMetal && any unsupportedFence fg.nodes)
        (Left (PlanLegalityError ErrUnsupportedFence))
@@ -1061,47 +1069,41 @@ footprints p fg ig root scratch written launch partitioned = do
     coordAt : SM.SortedMap UOpId Coordinate -> UOpId -> Maybe Coordinate
     coordAt cm u = SM.lookup u cm <|> (Point <$> value u)
 
-    -- Memoized topological/iterative coordinate resolution: O(V log V) worst-case.
     buildCoords : Spans -> List UOpNode -> SM.SortedMap UOpId Coordinate
-    buildCoords counts nodes =
-      let seedArgs = foldl (\m, (u, (rid, _, _)) =>
-            case (if rid == fg.root then Point <$> value u else Sweep <$> (SM.lookup rid counts >>= (value . extent))) of
-              Just c  => SM.insert u c m
-              Nothing => m) SM.empty (SM.toList ig.argMap)
-      in foldl step seedArgs nodes
+    buildCoords counts = foldl step $ foldl (\m, (u, (r, _, _)) =>
+      if r == fg.root then m else maybe m (\v => SM.insert u (Sweep v) m)
+        (SM.lookup r counts >>= (value . extent))) SM.empty (SM.toList ig.argMap)
       where
         step : SM.SortedMap UOpId Coordinate -> UOpNode -> SM.SortedMap UOpId Coordinate
         step m n =
-          let c = case (n.ty, n.src, n.instr) of
-                    (TInt W64 Signed, [src, pos], InstLoad) =>
-                      [| Gather (rootSlotM ig root Borrow src) (coordAt m pos) |]
-                    (TInt W64 Signed, [i], InstCast CastSExt) => do
-                      index <- findNodeM ig i
-                      (TInt W32 Signed, InstLoad, [src, pos]) <- pure (index.ty, index.instr, index.src)
-                        | _ => Nothing
-                      [| Gather (rootSlotM ig root Borrow src) (coordAt m pos) |]
-                    (TInt W64 Signed, [a, b], InstAlu op) => do
-                      cop <- coordBinOp op
-                      [| CoordBin (pure cop) (coordAt m a) (coordAt m b) |]
-                    (TInt W64 Signed, [_, t, f], InstWhere) =>
-                      [| CoordSelect (coordAt m t) (coordAt m f) |]
-                    _ => Point <$> value n.nodeId
+          let at = coordAt m
+              load = \src, pos => Gather n.nodeId <$> rootSlotM ig root Borrow src <*> at pos
+              c = case (n.ty, n.src, n.instr) of
+                (TInt W64 Signed, [src, pos], InstLoad) => load src pos
+                (TInt W64 Signed, [i], InstCast CastSExt) => do
+                  index <- findNodeM ig i
+                  (TInt W32 Signed, InstLoad, [src, pos]) <- pure (index.ty, index.instr, index.src) | _ => Nothing
+                  load src pos
+                (TInt W64 Signed, [a, b], InstAlu op) => CoordBin n.nodeId <$> coordBinOp op <*> at a <*> at b
+                (TInt W64 Signed, [_, t, f], InstWhere) => CoordBin n.nodeId CUnion <$> at t <*> at f
+                _ => Nothing
           in maybe m (\v => SM.insert n.nodeId v m) c
 
     immutable : SM.SortedMap UOpId Coordinate -> UOpId -> List UOpId -> Maybe Access
     immutable cm buf ix = do
       let view = SM.lookup buf ig.views
-      Right (Address raw origins terms) <- pure (indexAddress view buf ix) | Left _ => Nothing
+          raw = maybe buf (.base) view
       slot <- rootSlotM ig root Borrow raw
       TArray _ t <- findValueTyM ig raw | _ => Nothing
       case view of
-        Nothing => case origins of
+        Nothing => case ix of
           []  => Just (VectorAt (AtSlot slot) t (Point (FixedIndex 0)))
           [i] => VectorAt (AtSlot slot) t <$> coordAt cm i
           _   => Nothing
         Just v => do
+          Right (_, origins, terms) <- pure (viewIndexAxes v ix) | Left _ => Nothing
           starts <- traverse value origins
-          axes <- traverse (\(e, i, s) => [| (,,) (coordAt cm i) (value e) (value s) |]) (zip v.extents terms)
+          axes <- traverse (\(i, e, s) => [| (,,) (coordAt cm i) (value e) (value s) |]) terms
           pure (ViewAt slot t starts axes)
 
     shared : Spans -> SharedBuffer -> UOpNode -> UOpId -> Coordinate -> Maybe Access
@@ -1195,22 +1197,16 @@ matchExtentM ig root u = do
     Just c  => guard (c >= 0)
     Nothing => map (const ()) (rootSlotM ig root Borrow u)
 
-readOnlyStep : IndexedGraph -> RegionNode -> RegionId -> UOpId -> Maybe ()
-readOnlyStep ig root rid u = do
+rowStep : IndexedGraph -> RegionNode -> RegionId -> (UOpId -> Bool) -> UOpId -> Maybe ()
+rowStep ig root rid owns u = do
   n <- findNodeM ig u
   guard (n.home == rid)
   case (n.instr, n.src) of
+    (InstStore, [b, i, _]) => guard (owns i) *> (rootSlotM ig root Unique b $> ())
     (InstLoad, [buf, _])   => map (const ()) (rootSlotM ig root Borrow buf)
     (InstArrayView _, _)   => rootSlotM ig root Borrow (maybe u (.base) (SM.lookup u ig.views)) $> ()
     (InstArrayIndex, b::_) => rootSlotM ig root Borrow (maybe b (.base) (SM.lookup b ig.views)) $> ()
     _                      => guard (opRole n.op == RolePure)
-
-rowPost : IndexedGraph -> RegionNode -> RegionId -> (UOpId -> Bool) -> UOpId -> Maybe ()
-rowPost ig root rid owns u = do
-  n <- findNodeM ig u
-  case (n.instr, n.src) of
-    (InstStore, [buf, ix, _]) => guard (n.home == rid && owns ix) *> map (const ()) (rootSlotM ig root Unique buf)
-    _                         => readOnlyStep ig root rid u
 
 admitFold : IndexedGraph -> UOpId -> UOpId -> Reduction -> Maybe CooperativeFold
 admitFold ig owner iv red with (paddingOf ig.nodeMap red) proof valid
@@ -1226,7 +1222,7 @@ matchFold ig root work n = do
   iv <- singleInduction body
   valueTy <- returnedValue ig.nodeMap body >>= findValueTyM ig
   guard (valueTy == red.accTy)
-  _ <- traverse (readOnlyStep ig root red.bodyId) body.stmts
+  traverse_ (rowStep ig root red.bodyId (const False)) body.stmts
   admitFold ig n.nodeId iv red
 
 matchWarpReduceGraph : FnGraph -> IndexedGraph -> RegionNode -> RegionNode -> Maybe UOpId -> Maybe WarpReduceMatch
@@ -1235,8 +1231,8 @@ matchWarpReduceGraph fg ig root work row = do
   reduction <- matchFold ig root work.rgnId red
   let (before, rest) = break (== red.nodeId) work.stmts
   (_ :: after) <- pure rest | _ => Nothing
-  _ <- traverse (readOnlyStep ig root work.rgnId) before
-  _ <- traverse (rowPost ig root work.rgnId (maybe (const True) (==) row)) after
+  traverse_ (rowStep ig root work.rgnId (const False)) before
+  traverse_ (rowStep ig root work.rgnId (maybe (const True) (==) row)) after
   pure (MkWarpReduceMatch reduction before after)
 
 matchRowWrite : IndexedGraph -> RegionNode -> RegionId -> Maybe UOpId -> List UOpNode -> Maybe RowWrite
@@ -1252,7 +1248,7 @@ matchRowWrite ig root wid row nodes = case nodes of
       stores <- traverse (findNodeM ig) body.stmts
       guard (any (\s => s.op == OpStore) stores)
       let colAddr = \ix => maybe (ix == col) (\r => denseIndex ig.nodeMap r width col ix) row
-      _ <- traverse (rowPost ig root bid colAddr) body.stmts
+      traverse_ (rowStep ig root bid colAddr) body.stmts
       pure (ColumnLoop body col width)
     _ => leader
   _ => leader
@@ -1261,7 +1257,7 @@ matchRowWrite ig root wid row nodes = case nodes of
     leader = do
       guard (any (\s => s.op == OpStore) nodes)
       let post = map (.nodeId) nodes
-      _ <- traverse (rowPost ig root wid (maybe (const True) (==) row)) post
+      traverse_ (rowStep ig root wid (maybe (const True) (==) row)) post
       pure (LeaderStores post)
 
 matchMetalGroup : (p : GpuProfileId) -> {auto 0 isMetal : gpuBackend p = BackendMetal} ->
@@ -1404,7 +1400,6 @@ scheduleMma p ig d vs = do
       RhsStrided _ _ <- pure rhsStor | _ => refuse StridedB
       dense kind
       when (mod k 16 /= 0) (refuse AlignK16)
-    BlackwellWarpMatrix _ => warp kind k n ldA ldC rhsStor
   Right (MapTiledMma (MkCheckedContraction d vs (cast m) (cast n) (cast k)
                         (cast ldA) (cast ldC) kind rhsStor fmt selected engine))
   where
@@ -1722,7 +1717,7 @@ bindLaunch {p} (MkGpuKernelSpec fg ig ps lm nc storage scratch baseBill proofBil
     ProductDomains vc b shape => checkBacking (checkProduct env vc b shape)
     DirectDomains writes fps => do
       checkBacking (traverse_ (\(i, t, s) => checkDomain env (AtSlot i) t s) writes)
-      traverse_ (checkFootprint env) fps
+      foldlM (checkFootprint env) SM.empty fps $> ()
   let dynGrid = case grid of DispatchEmpty => Nothing; DispatchRun x y z _ _ _ => Just (x, y, z)
       bill = { grid := dynGrid } baseBill
   Right adm <- pure (admitStaticBill p bill) | Left err => Left (PlanLegalityError err)

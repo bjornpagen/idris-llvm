@@ -6,6 +6,7 @@
 ||| All proofs operate over the closed UOp IR and erase to zero runtime cost.
 module UOp.TargetProofs
 
+import public Array.Gpu
 import Data.Bits
 import Data.Fin
 import Data.List
@@ -150,47 +151,7 @@ DecEq X86Tier where
   decEq Zen5 Zen3 = No (\case Refl impossible)
   decEq Zen5 Zen4 = No (\case Refl impossible)
 
-public export
-data MetalTier = MetalM2 | MetalM5
-
-metalTag : MetalTier -> Nat
-metalTag MetalM2 = 1
-metalTag MetalM5 = 4
-
-public export
-Eq MetalTier where
-  a == b = metalTag a == metalTag b
-
-public export
-DecEq MetalTier where
-  decEq a b with (decNat (metalTag a) (metalTag b))
-    decEq a b | No neq = No (\eq => neq (cong metalTag eq))
-    decEq MetalM2 MetalM2 | Yes _ = Yes Refl
-    decEq MetalM5 MetalM5 | Yes _ = Yes Refl
-
-public export
-data PtxTier = PtxSm86 | PtxSm100a | PtxSm120a
-
-public export
-Eq PtxTier where
-  PtxSm86   == PtxSm86   = True
-  PtxSm100a == PtxSm100a = True
-  PtxSm120a == PtxSm120a = True
-  _         == _         = False
-
-public export
-DecEq PtxTier where
-  decEq PtxSm86   PtxSm86   = Yes Refl
-  decEq PtxSm100a PtxSm100a = Yes Refl
-  decEq PtxSm120a PtxSm120a = Yes Refl
-  decEq PtxSm86   PtxSm100a = No (\case Refl impossible)
-  decEq PtxSm86   PtxSm120a = No (\case Refl impossible)
-  decEq PtxSm100a PtxSm86   = No (\case Refl impossible)
-  decEq PtxSm100a PtxSm120a = No (\case Refl impossible)
-  decEq PtxSm120a PtxSm86   = No (\case Refl impossible)
-  decEq PtxSm120a PtxSm100a = No (\case Refl impossible)
-
-||| Closed 20-variant sum of concrete compilation targets.
+||| GPU callers supply the exact same profile as the array planner.
 ||| Unresolved host requests live in `TargetSpec` and can never reach passes or profiles.
 public export
 data ConcreteTarget
@@ -199,8 +160,7 @@ data ConcreteTarget
   | TgtArm64Linux Arm64LinuxTier
   | TgtX86 X86Tier
   | TgtWasm64
-  | TgtMetal MetalTier
-  | TgtPtx PtxTier
+  | TgtGpu GpuProfileId
 
 concreteFamilyTag : ConcreteTarget -> Nat
 concreteFamilyTag (TgtMac _)        = 0
@@ -208,8 +168,7 @@ concreteFamilyTag (TgtIos _)        = 1
 concreteFamilyTag (TgtArm64Linux _) = 2
 concreteFamilyTag (TgtX86 _)        = 3
 concreteFamilyTag TgtWasm64         = 4
-concreteFamilyTag (TgtMetal _)      = 5
-concreteFamilyTag (TgtPtx _)        = 6
+concreteFamilyTag (TgtGpu _)        = 5
 
 public export
 concreteTargetCode : ConcreteTarget -> Bits8
@@ -228,11 +187,7 @@ concreteTargetCode (TgtX86 Zen3)               = 11
 concreteTargetCode (TgtX86 Zen4)               = 12
 concreteTargetCode (TgtX86 Zen5)               = 13
 concreteTargetCode TgtWasm64                   = 14
-concreteTargetCode (TgtMetal MetalM2)          = 16
-concreteTargetCode (TgtMetal MetalM5)          = 19
-concreteTargetCode (TgtPtx PtxSm86)            = 21
-concreteTargetCode (TgtPtx PtxSm100a)          = 22
-concreteTargetCode (TgtPtx PtxSm120a)          = 23
+concreteTargetCode (TgtGpu p)                  = gpuTargetCode p
 
 public export
 concreteTargetFromCode : Bits8 -> Maybe ConcreteTarget
@@ -251,11 +206,12 @@ concreteTargetFromCode 11 = Just (TgtX86 Zen3)
 concreteTargetFromCode 12 = Just (TgtX86 Zen4)
 concreteTargetFromCode 13 = Just (TgtX86 Zen5)
 concreteTargetFromCode 14 = Just TgtWasm64
-concreteTargetFromCode 16 = Just (TgtMetal MetalM2)
-concreteTargetFromCode 19 = Just (TgtMetal MetalM5)
-concreteTargetFromCode 21 = Just (TgtPtx PtxSm86)
-concreteTargetFromCode 22 = Just (TgtPtx PtxSm100a)
-concreteTargetFromCode 23 = Just (TgtPtx PtxSm120a)
+concreteTargetFromCode 16 = Just (TgtGpu (ProfMetal MetalM2))
+concreteTargetFromCode 21 = Just (TgtGpu (ProfPtx PtxSm86))
+concreteTargetFromCode 22 = Just (TgtGpu (ProfPtx (PtxBlackwell Sm100a)))
+concreteTargetFromCode 26 = Just (TgtGpu (ProfMetal (MetalFamily Apple10)))
+concreteTargetFromCode 27 = Just (TgtGpu (ProfMetal (MetalFamily Apple11)))
+concreteTargetFromCode 28 = Just (TgtGpu (ProfPtx (PtxBlackwell Sm103a)))
 concreteTargetFromCode _  = Nothing
 
 public export
@@ -279,10 +235,7 @@ DecEq ConcreteTarget where
       Yes Refl => Yes Refl
       No neq   => No (\case Refl => neq Refl)
     decEq TgtWasm64 TgtWasm64 | Yes _ = Yes Refl
-    decEq (TgtMetal x) (TgtMetal y) | Yes _ = case decEq x y of
-      Yes Refl => Yes Refl
-      No neq   => No (\case Refl => neq Refl)
-    decEq (TgtPtx x) (TgtPtx y) | Yes _ = case decEq x y of
+    decEq (TgtGpu x) (TgtGpu y) | Yes _ = case decEq x y of
       Yes Refl => Yes Refl
       No neq   => No (\case Refl => neq Refl)
 
@@ -293,13 +246,10 @@ allConcreteTargets =
   , TgtIos IosIPad, TgtIos IosIPhone18Pro
   , TgtArm64Linux Arm64Linux4K, TgtArm64Linux Arm64Linux16K
   , TgtX86 Zen3, TgtX86 Zen4, TgtX86 Zen5
-  , TgtWasm64
-  , TgtMetal MetalM2, TgtMetal MetalM5
-  , TgtPtx PtxSm86, TgtPtx PtxSm100a, TgtPtx PtxSm120a
-  ]
+  , TgtWasm64 ] ++ map TgtGpu allGpuProfiles
 
 public export
-0 concreteTargetCount : length UOp.TargetProofs.allConcreteTargets = 20
+0 concreteTargetCount : length UOp.TargetProofs.allConcreteTargets = 21
 concreteTargetCount = Refl
 
 public export
@@ -319,11 +269,12 @@ concreteTargetCodeRoundtrip (TgtX86 Zen3)                 = Refl
 concreteTargetCodeRoundtrip (TgtX86 Zen4)                 = Refl
 concreteTargetCodeRoundtrip (TgtX86 Zen5)                 = Refl
 concreteTargetCodeRoundtrip TgtWasm64                     = Refl
-concreteTargetCodeRoundtrip (TgtMetal MetalM2)            = Refl
-concreteTargetCodeRoundtrip (TgtMetal MetalM5)            = Refl
-concreteTargetCodeRoundtrip (TgtPtx PtxSm86)              = Refl
-concreteTargetCodeRoundtrip (TgtPtx PtxSm100a)            = Refl
-concreteTargetCodeRoundtrip (TgtPtx PtxSm120a)            = Refl
+concreteTargetCodeRoundtrip (TgtGpu (ProfMetal MetalM2)) = Refl
+concreteTargetCodeRoundtrip (TgtGpu (ProfMetal (MetalFamily Apple10))) = Refl
+concreteTargetCodeRoundtrip (TgtGpu (ProfMetal (MetalFamily Apple11))) = Refl
+concreteTargetCodeRoundtrip (TgtGpu (ProfPtx PtxSm86)) = Refl
+concreteTargetCodeRoundtrip (TgtGpu (ProfPtx (PtxBlackwell Sm100a))) = Refl
+concreteTargetCodeRoundtrip (TgtGpu (ProfPtx (PtxBlackwell Sm103a))) = Refl
 
 ||| CLI / user-level target selection separating unresolved host discovery from
 ||| concrete hardware targets.
@@ -387,12 +338,9 @@ parseCpuTargetSpec _                        = Nothing
 
 public export
 parseTargetSpec : String -> Maybe TargetSpec
-parseTargetSpec "metal-m2-max"   = Just (SpecConcrete (TgtMetal MetalM2))
-parseTargetSpec "metal-m5-ultra" = Just (SpecConcrete (TgtMetal MetalM5))
-parseTargetSpec "sm_86"          = Just (SpecConcrete (TgtPtx PtxSm86))
-parseTargetSpec "sm_100a"        = Just (SpecConcrete (TgtPtx PtxSm100a))
-parseTargetSpec "sm_120a"        = Just (SpecConcrete (TgtPtx PtxSm120a))
-parseTargetSpec name         = parseCpuTargetSpec name
+parseTargetSpec name = case parseCpuTargetSpec name of
+  Just cpu => Just cpu
+  Nothing => SpecConcrete . TgtGpu <$> parseGpuProfile name
 
 -- Parse the runtime's `rust-target` descriptor (`["<triple>",{"page_size_bytes":<n>,...}]`)
 -- written by tools/runtime-rust.sh into its concrete host target.
@@ -430,7 +378,7 @@ public export
 isDarwinTarget : ConcreteTarget -> Bool
 isDarwinTarget (TgtMac _)   = True
 isDarwinTarget (TgtIos _)   = True
-isDarwinTarget (TgtMetal _) = True
+isDarwinTarget (TgtGpu (ProfMetal _)) = True
 isDarwinTarget _            = False
 
 public export
@@ -458,7 +406,7 @@ isTaggedMacTarget _              = False
 
 -- Closed architectural enums & sentinel-free capability records
 
-public export data Mxf4Mode     = Mxf4SwUnpack | Mxf4NativeSm120 | Mxf4Tcgen05Sm100
+public export data Mxf4Mode     = Mxf4SwUnpack | Mxf4Tcgen05
 
 public export
 record MmaGeom where
@@ -502,14 +450,18 @@ data TargetCaps
   | CapsPtx GpuCaps
 
 public export
+gpuBackend : GpuProfileId -> BackendKind
+gpuBackend (ProfMetal _) = BackendMetal
+gpuBackend (ProfPtx _) = BackendPTX
+
+public export
 targetBackend : ConcreteTarget -> BackendKind
 targetBackend (TgtMac _)        = BackendCpu
 targetBackend (TgtIos _)        = BackendCpu
 targetBackend (TgtArm64Linux _) = BackendCpu
 targetBackend (TgtX86 _)        = BackendCpu
 targetBackend TgtWasm64         = BackendWasm64
-targetBackend (TgtMetal _)      = BackendMetal
-targetBackend (TgtPtx _)        = BackendPTX
+targetBackend (TgtGpu p)        = gpuBackend p
 
 public export
 sme2Mma : MmaGeom
@@ -560,8 +512,7 @@ metalCaps _ = MkGpuCaps Page16K 128 1024 32 32768 (LTESucc (LTESucc LTEZero)) (L
 public export
 ptxCaps : PtxTier -> GpuCaps
 ptxCaps PtxSm86   = MkGpuCaps Page4K 128 1024 32 101376 (LTESucc (LTESucc LTEZero)) (LTESucc LTEZero) (Just ptxAmpereMma)    False True
-ptxCaps PtxSm100a = MkGpuCaps Page4K 128 1024 32 232448 (LTESucc (LTESucc LTEZero)) (LTESucc LTEZero) (Just ptxBlackwellMma) False True
-ptxCaps PtxSm120a = MkGpuCaps Page4K 128 1024 32 101376 (LTESucc (LTESucc LTEZero)) (LTESucc LTEZero) (Just ptxBlackwellMma) False True
+ptxCaps (PtxBlackwell _) = MkGpuCaps Page4K 128 1024 32 232448 (LTESucc (LTESucc LTEZero)) (LTESucc LTEZero) (Just ptxBlackwellMma) False True
 
 public export
 targetCaps : ConcreteTarget -> TargetCaps
@@ -570,8 +521,8 @@ targetCaps (TgtIos t)        = CapsCpu (iosCaps t)
 targetCaps (TgtArm64Linux t) = CapsCpu (arm64LinuxCaps t)
 targetCaps (TgtX86 t)        = CapsCpu (x86Caps t)
 targetCaps TgtWasm64         = CapsWasm64
-targetCaps (TgtMetal t)      = CapsMetal (metalCaps t)
-targetCaps (TgtPtx t)        = CapsPtx (ptxCaps t)
+targetCaps (TgtGpu (ProfMetal t)) = CapsMetal (metalCaps t)
+targetCaps (TgtGpu (ProfPtx t)) = CapsPtx (ptxCaps t)
 
 -- Backend-specific tier capabilities (never polluted across families)
 
@@ -586,21 +537,19 @@ metalAllowsCrossTgSpin _ = False
 public export
 ptxHasTma : PtxTier -> Bool
 ptxHasTma PtxSm86   = False
-ptxHasTma PtxSm100a = True
-ptxHasTma PtxSm120a = True
+ptxHasTma (PtxBlackwell _) = True
 
 public export
 ptxHasTmem : PtxTier -> Bool
-ptxHasTmem PtxSm100a = True
-ptxHasTmem _         = False
+ptxHasTmem (PtxBlackwell _) = True
+ptxHasTmem PtxSm86 = False
 
 public export
 ptxMxf4Mode : PtxTier -> Mxf4Mode
 ptxMxf4Mode PtxSm86   = Mxf4SwUnpack
-ptxMxf4Mode PtxSm120a = Mxf4NativeSm120
-ptxMxf4Mode PtxSm100a = Mxf4Tcgen05Sm100
+ptxMxf4Mode (PtxBlackwell _) = Mxf4Tcgen05
 
--- Mechanized geometry soundness invariant proved across ALL 20 concrete targets
+-- Geometry is a property of every concrete target.
 
 public export
 GpuGeomValid : GpuCaps -> Type
@@ -638,11 +587,9 @@ targetGeomValid (TgtX86 Zen3)                 = ((16 ** (LTESucc LTEZero, Refl))
 targetGeomValid (TgtX86 Zen4)                 = ((16 ** (LTESucc LTEZero, Refl)), (8 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
 targetGeomValid (TgtX86 Zen5)                 = ((16 ** (LTESucc LTEZero, Refl)), (8 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
 targetGeomValid TgtWasm64                     = ()
-targetGeomValid (TgtMetal MetalM2)            = (Refl, Refl, LTESucc LTEZero, (metalMma ** (Refl, (2 ** (LTESucc LTEZero, Refl)))))
-targetGeomValid (TgtMetal MetalM5)            = (Refl, Refl, LTESucc LTEZero, (metalMma ** (Refl, (2 ** (LTESucc LTEZero, Refl)))))
-targetGeomValid (TgtPtx PtxSm86)              = (Refl, Refl, LTESucc LTEZero, (ptxAmpereMma ** (Refl, (4 ** (LTESucc LTEZero, Refl)))))
-targetGeomValid (TgtPtx PtxSm100a)            = (Refl, Refl, LTESucc LTEZero, (ptxBlackwellMma ** (Refl, (8 ** (LTESucc LTEZero, Refl)))))
-targetGeomValid (TgtPtx PtxSm120a)            = (Refl, Refl, LTESucc LTEZero, (ptxBlackwellMma ** (Refl, (8 ** (LTESucc LTEZero, Refl)))))
+targetGeomValid (TgtGpu (ProfMetal _)) = (Refl, Refl, LTESucc LTEZero, (metalMma ** (Refl, (2 ** (LTESucc LTEZero, Refl)))))
+targetGeomValid (TgtGpu (ProfPtx PtxSm86)) = (Refl, Refl, LTESucc LTEZero, (ptxAmpereMma ** (Refl, (4 ** (LTESucc LTEZero, Refl)))))
+targetGeomValid (TgtGpu (ProfPtx (PtxBlackwell _))) = (Refl, Refl, LTESucc LTEZero, (ptxBlackwellMma ** (Refl, (8 ** (LTESucc LTEZero, Refl)))))
 
 ||| Sealed hardware descriptor. Constructible ONLY via `targetHardware`,
 ||| carrying zero text fields, zero sentinel numbers, and a machine-checked
@@ -658,79 +605,13 @@ export
 targetHardware : ConcreteTarget -> HwTarget
 targetHardware tid = MkHwTarget tid (targetCaps tid) (targetGeomValid tid)
 
-||| Exact five active GPU execution profiles. Retired keys (15,17,18,20,24,25)
-||| and non-GPU targets have no constructor here and are refused at admission.
-public export
-data GpuProfileId
-  = ProfMetalM2Max
-  | ProfMetalM5Ultra
-  | ProfPtxSm86
-  | ProfPtxSm100a
-  | ProfPtxSm120a
-
-public export
-allGpuProfiles : List GpuProfileId
-allGpuProfiles =
-  [ProfMetalM2Max, ProfMetalM5Ultra, ProfPtxSm86, ProfPtxSm100a, ProfPtxSm120a]
-
-public export
-gpuProfileCode : GpuProfileId -> Bits8
-gpuProfileCode ProfMetalM2Max   = 1
-gpuProfileCode ProfMetalM5Ultra = 2
-gpuProfileCode ProfPtxSm86      = 3
-gpuProfileCode ProfPtxSm100a    = 4
-gpuProfileCode ProfPtxSm120a    = 5
-
-public export
-Eq GpuProfileId where
-  a == b = gpuProfileCode a == gpuProfileCode b
-
-public export
-DecEq GpuProfileId where
-  decEq a b with (decEq (gpuProfileCode a) (gpuProfileCode b))
-    decEq a b | No neq = No (\eq => neq (cong gpuProfileCode eq))
-    decEq ProfMetalM2Max   ProfMetalM2Max   | Yes _ = Yes Refl
-    decEq ProfMetalM5Ultra ProfMetalM5Ultra | Yes _ = Yes Refl
-    decEq ProfPtxSm86      ProfPtxSm86      | Yes _ = Yes Refl
-    decEq ProfPtxSm100a    ProfPtxSm100a    | Yes _ = Yes Refl
-    decEq ProfPtxSm120a    ProfPtxSm120a    | Yes _ = Yes Refl
-
-public export
-Show GpuProfileId where
-  show ProfMetalM2Max   = "metal-m2-max"
-  show ProfMetalM5Ultra = "metal-m5-ultra"
-  show ProfPtxSm86      = "sm_86"
-  show ProfPtxSm100a    = "sm_100a"
-  show ProfPtxSm120a    = "sm_120a"
-
-||| Wire family key for each active GPU profile (16, 19, 21, 22, 23).
-public export
-gpuFamily : GpuProfileId -> ConcreteTarget
-gpuFamily ProfMetalM2Max   = TgtMetal MetalM2
-gpuFamily ProfMetalM5Ultra = TgtMetal MetalM5
-gpuFamily ProfPtxSm86      = TgtPtx PtxSm86
-gpuFamily ProfPtxSm100a    = TgtPtx PtxSm100a
-gpuFamily ProfPtxSm120a    = TgtPtx PtxSm120a
-
 public export
 gpuProfileTarget : GpuProfileId -> HwTarget
-gpuProfileTarget = targetHardware . gpuFamily
-
-public export
-gpuBackend : GpuProfileId -> BackendKind
-gpuBackend ProfMetalM2Max   = BackendMetal
-gpuBackend ProfMetalM5Ultra = BackendMetal
-gpuBackend ProfPtxSm86      = BackendPTX
-gpuBackend ProfPtxSm100a    = BackendPTX
-gpuBackend ProfPtxSm120a    = BackendPTX
+gpuProfileTarget = targetHardware . TgtGpu
 
 public export
 executionProfile : ConcreteTarget -> Maybe GpuProfileId
-executionProfile (TgtMetal MetalM2) = Just ProfMetalM2Max
-executionProfile (TgtMetal MetalM5) = Just ProfMetalM5Ultra
-executionProfile (TgtPtx PtxSm86) = Just ProfPtxSm86
-executionProfile (TgtPtx PtxSm100a) = Just ProfPtxSm100a
-executionProfile (TgtPtx PtxSm120a) = Just ProfPtxSm120a
+executionProfile (TgtGpu p) = Just p
 executionProfile _ = Nothing
 
 export
@@ -871,7 +752,7 @@ export targetWasm64 : HwTarget
 targetWasm64 = targetHardware TgtWasm64
 
 export targetPtxSm86 : HwTarget
-targetPtxSm86 = targetHardware (TgtPtx PtxSm86)
+targetPtxSm86 = gpuProfileTarget (ProfPtx PtxSm86)
 
 -- Total boundary display & LLVM descriptor functions (NEVER stored in HwTarget)
 
@@ -899,11 +780,7 @@ targetName (TgtX86 Zen3)                 = "zen3"
 targetName (TgtX86 Zen4)                 = "zen4"
 targetName (TgtX86 Zen5)                 = "zen5"
 targetName TgtWasm64                     = "wasm64"
-targetName (TgtMetal MetalM2)            = "metal-m2-max"
-targetName (TgtMetal MetalM5)            = "metal-m5-ultra"
-targetName (TgtPtx PtxSm86)              = "sm_86"
-targetName (TgtPtx PtxSm100a)            = "sm_100a"
-targetName (TgtPtx PtxSm120a)            = "sm_120a"
+targetName (TgtGpu p) = show p
 
 public export
 targetTriple : ConcreteTarget -> String
@@ -912,8 +789,8 @@ targetTriple (TgtIos _)        = "arm64-apple-ios"
 targetTriple (TgtArm64Linux _) = "aarch64-unknown-linux-gnu"
 targetTriple (TgtX86 _)        = "x86_64-unknown-linux-gnu"
 targetTriple TgtWasm64         = "wasm64-unknown-unknown"
-targetTriple (TgtMetal _)      = "air64-apple-macos"
-targetTriple (TgtPtx _)        = "nvptx64-nvidia-cuda"
+targetTriple (TgtGpu (ProfMetal _)) = "air64-apple-macos"
+targetTriple (TgtGpu (ProfPtx _)) = "nvptx64-nvidia-cuda"
 
 public export
 targetCpuFlag : ConcreteTarget -> String
@@ -932,11 +809,8 @@ targetCpuFlag (TgtX86 Zen3)                 = "znver3"
 targetCpuFlag (TgtX86 Zen4)                 = "znver4"
 targetCpuFlag (TgtX86 Zen5)                 = "znver5"
 targetCpuFlag TgtWasm64                     = "generic"
-targetCpuFlag (TgtMetal MetalM2)            = "metal4.0"
-targetCpuFlag (TgtMetal MetalM5)            = "metal4.0"
-targetCpuFlag (TgtPtx PtxSm86)              = "sm_86"
-targetCpuFlag (TgtPtx PtxSm100a)            = "sm_100a"
-targetCpuFlag (TgtPtx PtxSm120a)            = "sm_120a"
+targetCpuFlag (TgtGpu (ProfMetal _)) = "metal4.0"
+targetCpuFlag (TgtGpu (ProfPtx tier)) = ptxArch tier
 
 public export
 targetFeatures : ConcreteTarget -> String
@@ -959,20 +833,18 @@ targetFeatures tid =
        TgtX86 Zen4                 => "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c,+cx16,+crc32,+adx,+avx512f,+avx512vl,+avx512bw,+avx512dq,+avx512vnni,+avx512bf16"
        TgtX86 Zen5                 => "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c,+cx16,+crc32,+adx,+avx512f,+avx512vl,+avx512bw,+avx512dq,+avx512vnni,+avx512bf16,+avx512vbmi,+avx512vbmi2"
        TgtWasm64                   => "+simd128,+bulk-memory,+tail-call"
-       TgtMetal _                  => ""
-       TgtPtx PtxSm86              => "+ptx80,+sm_86"
-       TgtPtx PtxSm100a            => "+ptx87,+sm_100a"
-       TgtPtx PtxSm120a            => "+ptx87,+sm_120a"
+       TgtGpu (ProfMetal _)       => ""
+       TgtGpu (ProfPtx tier)      => "+ptx" ++ pack (filter isDigit (unpack (ptxIsa tier))) ++ ",+" ++ ptxArch tier
 
 public export
 targetDataLayout : ConcreteTarget -> String
 targetDataLayout (TgtMac _)        = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"
 targetDataLayout (TgtIos _)        = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"
-targetDataLayout (TgtMetal _)      = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"
+targetDataLayout (TgtGpu (ProfMetal _)) = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"
 targetDataLayout (TgtArm64Linux _) = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32"
 targetDataLayout (TgtX86 _)        = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 targetDataLayout TgtWasm64         = "e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"
-targetDataLayout (TgtPtx _)        = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-i128:128:128-f32:32:32-f64:64:64-v16:16:16-v32:32:32-v64:64:64-v128:128:128-n16:32:64"
+targetDataLayout (TgtGpu (ProfPtx _)) = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-i128:128:128-f32:32:32-f64:64:64-v16:16:16-v32:32:32-v64:64:64-v128:128:128-n16:32:64"
 
 public export
 0 hwTargetGeometrySound : (t : ConcreteTarget) -> TargetGeomValid (targetCaps t)

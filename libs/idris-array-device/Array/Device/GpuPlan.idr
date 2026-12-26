@@ -99,12 +99,18 @@ materialize (Put n write) =
     True <- write buf 0 | False => pure (Left "invalid digest range")
     pure (Right buf)
 
-request : GpuProfileId -> FnGraph -> Block
-request p f =
+-- Feed each complete length-prefixed request before encoding the next.
+-- Only one graph's wire bytes need to coexist with the executable.
+requests : HwTarget -> RawStream s -> List FnGraph -> IO (Either String ())
+requests _ _ [] = pure (Right ())
+requests hw stream (f :: fs) = do
   let m = kernelModule f []
-      payload = encodeRequestHeader (gpuProfileTarget p) f.fnName m ++ encodeFnBody (moduleBodies m) f
-      n = length payload in
-  extent n <+> Put n (\b,i => fill b i payload)
+      payload = encodeRequestHeader hw f.fnName m ++ encodeFnBody (moduleBodies m) f
+      n = length payload
+  Right buf <- materialize (extent n <+> Put n (\b,i => fill b i payload))
+    | Left e => pure (Left e)
+  updateRaw stream !(wholeBuffer buf)
+  requests hw stream fs
   where
     fill : Buffer -> Int -> List Bits8 -> IO Bool
     fill b i [] = pure True
@@ -123,27 +129,21 @@ origin p graphs = do
     | Nothing => pure (Left "missing IDRIS_LLVM_GPU_BUILD_RECEIPT")
   Right receipt <- createBufferFromFile path | Left _ => pure (Left "unreadable GPU build receipt")
   False <- (== 0) <$> rawSize receipt | True => pure (Left "empty GPU build receipt")
-  Right req <- materialize (foldMap (request p) graphs) | Left e => pure (Left e)
-  pure (Right (Issued !(hashRawSlices [!(wholeBuffer req)]) !(hashRawSlices [!(wholeBuffer receipt)])))
+  (Right (), req) <- withRaw (\_, h => requests (gpuProfileTarget p) h graphs)
+    | (Left e, _) => pure (Left e)
+  pure (Right (Issued req !(hashRawSlices [!(wholeBuffer receipt)])))
 
 size : Block -> Block
 size (Invalid e) = Invalid e
 size (Put n _) = extent n
 
-language : GpuProfileId -> Bits8
-language ProfMetalM2Max = 1
-language ProfMetalM5Ultra = 1
-language ProfPtxSm86 = 2
-language ProfPtxSm100a = 3
-language ProfPtxSm120a = 3
-
 export
 seal : (p : GpuProfileId) -> Origin p -> Bits64 -> Vect 5 Block -> IO (Either String (Buffer, Digest))
 seal p (Issued req build) features sections = do
   let payload = foldMap id sections
-      header = word64 0x0000000150555047 <+> size (Put 176 (\_,_ => pure True) <+> payload)
-          <+> foldMap size sections <+> byte (concreteTargetCode (gpuFamily p)) <+> byte (gpuProfileCode p)
-          <+> byte (language p) <+> byte 0 <+> count32 (cast wireVersion)
+      header = word64 0x0000000250555047 <+> size (Put 176 (\_,_ => pure True) <+> payload)
+          <+> foldMap size sections <+> byte (gpuTargetCode p) <+> byte (gpuProfileCode p)
+          <+> byte (gpuLanguageCode p) <+> byte 0 <+> count32 (cast wireVersion)
           <+> word64 features <+> word64 1 <+> digest req <+> digest build
   Right buf <- materialize (header <+> Put 32 (\_,_ => pure True) <+> payload)
     | Left e => pure (Left e)

@@ -7,7 +7,6 @@ import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
-import Data.SortedSet as SS
 import Data.String
 import UOp.Arena
 import UOp.Bits
@@ -204,13 +203,12 @@ record MetalState where
   constructor MkMetalState
   linesRev      : List String
   varMap        : SM.SortedMap UOpId String
-  emitted       : SS.SortedSet UOpId
-  pendingJoins  : List PendingJoin
+  pendingJoins  : List (PendingJoin String)
   callsDot      : Bool
 
 public export
 initMetalState : MetalState
-initMetalState = MkMetalState [] SM.empty SS.empty [] False
+initMetalState = MkMetalState [] SM.empty [] False
 
 public export
 indentStr : Nat -> String
@@ -226,9 +224,7 @@ emitLines ind ls st = foldl (\s, l => emitLine ind l s) st ls
 
 public export
 bindVar : UOpId -> String -> MetalState -> MetalState
-bindVar u nm st =
-  { varMap  := SM.insert u nm st.varMap
-  , emitted := SS.insert u st.emitted } st
+bindVar u nm st = { varMap := SM.insert u nm st.varMap } st
 
 public export
 paramAt : GpuKernelSpec p -> Nat -> Either MetalFault KernelParam
@@ -242,7 +238,7 @@ nameOf st u = fromMaybe ("v" ++ show u) (SM.lookup u st.varMap)
 
 public export
 isEmitted : MetalState -> UOpId -> Bool
-isEmitted st u = SS.contains u st.emitted
+isEmitted st u = isJust (SM.lookup u st.varMap)
 
 export
 usesGrid2 : GpuKernelSpec p -> Bool

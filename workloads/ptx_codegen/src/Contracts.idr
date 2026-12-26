@@ -519,7 +519,7 @@ formatErrPreview xs = fastConcat (intersperse "; " (take 3 xs))
                       ++ (if length xs > 3 then " (+" ++ show (minus (length xs) 3) ++ " more)" else "")
 
 public export
-checkPtxContract : (tier : PtxTier) -> Expectation -> GpuKernelSpec (ptxProfile tier) -> String -> ContractSummary
+checkPtxContract : (tier : PtxTier) -> Expectation -> GpuKernelSpec (ProfPtx tier) -> String -> ContractSummary
 checkPtxContract tier want spec ptx =
   let ls         = map stripLineComment (lines ptx)
       decls      = concatMap registers ls
@@ -534,9 +534,11 @@ checkPtxContract tier want spec ptx =
       has        = flip isInfixOf (fastUnlines ls)
       needs      = \s => chk s (has s) "missing"
       omit       = \s => chk s (not (has s)) "forbidden"
-      tc         = tier == PtxSm100a && spec.usesTensorMma
+      tc         = case tier of PtxSm86 => False; PtxBlackwell _ => True
+      matrix     = case want of DenseMma _ _ => True; _ => False
       common     = [ needs (".version " ++ ptxIsa tier ++ "\n")
-                   , needs (".target " ++ targetCpuFlag (TgtPtx tier) ++ "\n")
+                   , needs (".target " ++ ptxArch tier ++ "\n")
+                   , chk "matrix" (matrix == spec.usesTensorMma) "wrong contraction plan"
                    , needs ".address_size 64", needs (".visible .entry " ++ spec.name ++ "(")
                    , needs (".reqntid " ++ block), omit ".local", omit ".ftz", omit "multimem."
                    , omit "st.release.sys", omit "st.global.wt", omit "ld.acquire.sys", omit "nanosleep"
@@ -547,7 +549,7 @@ checkPtxContract tier want spec ptx =
                          ("declared " ++ show totalShB ++ " bytes")
                    , chk "registers" (null regErrs) (formatErrPreview regErrs)
                    , chk "operands" (null insnErrs) (formatErrPreview insnErrs) ]
-      limited = if tc then [] else map omit ["tcgen05", "tmem", "mbarrier."]
+      limited = if tc && matrix then [] else map omit ["tcgen05", "tmem", "mbarrier."]
       check = case want of
         DenseMma dt tr => if tc then
           map needs [".reqntid 128, 1, 1", "mbarrier.init.shared::cta.b64", "tcgen05.alloc.cta_group::1",

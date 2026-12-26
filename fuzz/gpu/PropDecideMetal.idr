@@ -305,7 +305,7 @@ lower p th = do
 
 audit : DecideTheorem -> PtxTier -> Either String ()
 audit th tier = do
-  sp <- lower (ptxProfile tier) th
+  sp <- lower (ProfPtx tier) th
   out <- mapFst show (emitPTX tier [sp])
   let text = out.ptxSource
   unless (balancedBraces text && not (isInfixOf ".local" text) && isInfixOf "min.u32" text)
@@ -317,8 +317,8 @@ checkDecideWith srv mutateMsl c = do
   let dynamic = \op => { pred := CmpU32 CmpEq (BinU32 op (LitU32 1) (Var 0)) (LitU32 0) } th
   Left ErrDynamicDiv <- pure (lowerDecideGraph (dynamic U32Div)) | _ => Left "dynamic div gate"
   Left ErrDynamicRem <- pure (lowerDecideGraph (dynamic U32Rem)) | _ => Left "dynamic rem gate"
-  traverse_ (audit th) $ the (List PtxTier) [PtxSm86,PtxSm100a,PtxSm120a]
-  spec <- lower ProfMetalM2Max th
+  traverse_ (audit th) allPtxTiers
+  spec <- lower (ProfMetal MetalM2) th
   let dst = \n => BufferArg 1 ParamReadWrite (TLArray 1 (TInt W32 Unsigned)) n
   Left _ <- pure (bindLaunch spec [dst 3]) | _ => Left "admitted a truncated result word"
   bound <- mapFst show (bindLaunch spec [dst 4])
@@ -332,7 +332,7 @@ checkDecideWith srv mutateMsl c = do
   unless (gpu.detOk && gpu.psoSimdWidth == 32 && gpu.psoTgMem <= 32768 && gpu.psoMaxThreads >= tg)
     (Left "invalid Metal result or device contract")
   actual <- mapFst (\bad => "out-of-domain counterexample " ++ show bad) (decodeOutcome dom gpu.rawFirstFail)
-  cert <- mapFst (\bad => "out-of-domain certificate " ++ show bad) (mkDecideCertificate th (TgtMetal MetalM2) msl gpu.rawFirstFail 1)
+  cert <- mapFst (\bad => "out-of-domain certificate " ++ show bad) (mkDecideCertificate th (TgtGpu (ProfMetal MetalM2)) msl gpu.rawFirstFail 1)
   unless (cert.firstCounterexample == actual) (Left "certificate mismatch")
   case agree exactShow (MkSides ("cpu-evalDecide", answer) ("metal-m2-max", actual) []) of
     Left dis => Left (show c ++ ": " ++ show dis)

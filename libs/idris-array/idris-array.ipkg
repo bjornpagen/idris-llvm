@@ -10,6 +10,7 @@ depends = base, idris-linear
 
 modules = Array,
           Array.Core,
+          Array.Gpu,
           Array.ML.Contract,
           Array.ML.View,
           Array.ML.Ops,

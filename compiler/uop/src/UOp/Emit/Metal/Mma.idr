@@ -300,7 +300,7 @@ tensorView dst ty ptr dims pitch =
   "auto t" ++ dst ++ " = tensor<device " ++ ty ++ ", dextents<int32_t, 2>, tensor_inline>("
     ++ ptr ++ ", dextents<int32_t, 2>(" ++ dims ++ "), array<int32_t, 2>{1, int32_t(" ++ pitch ++ ")});"
 
-emitMetal4CoopTensorMma : MetalMmaPlanInfo ProfMetalM5Ultra -> MetalState -> Either MetalFault MetalState
+emitMetal4CoopTensorMma : MetalMmaPlanInfo (ProfMetal (MetalFamily fam)) -> MetalState -> Either MetalFault MetalState
 emitMetal4CoopTensorMma plan st2 = do
   let m  = plan.contr
       tc = m.sched

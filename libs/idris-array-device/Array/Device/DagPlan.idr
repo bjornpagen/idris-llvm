@@ -44,11 +44,27 @@ data DagBinding = BindBuf String DagAccess | BindI64 Integer
 public export
 record DagKernel where
   constructor MkDagKernel
-  id : String
   kernel : KernelSource
   arith : ArithPolicy
-  deps : List String
   bindings : List DagBinding
+
+||| A dispatch owns its place in the dependency order. Repeating an
+||| invocation cannot change the kernel, arguments, access or arithmetic.
+public export
+record Dispatch (a : Type) where
+  constructor Run
+  id : String
+  deps : List String
+  action : a
+
+public export
+data Later = Local DagKernel | RepeatFirst
+
+public export
+record Series where
+  constructor Begin
+  first : Dispatch DagKernel
+  rest : List (Dispatch Later)
 
 public export
 record DagPlan where
@@ -57,7 +73,7 @@ record DagPlan where
   name : String
   allocs : List DagAlloc
   views : List DagView
-  kernels : List DagKernel
+  kernels : List Series
 
 public export
 record WeightSet where

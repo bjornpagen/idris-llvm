@@ -91,10 +91,10 @@ int main(int argc,char** argv) {
     assert(bytes[at] != emitted.front());
   }
 
-  constexpr int family[] = {16,19,21,22,23};
-  constexpr int language[] = {1,1,2,3,3};
+  constexpr int family[] = {16,-1,21,22,-1,26,27,28}; // -1: a retired profile
+  constexpr int language[] = {1,1,2,3,3,1,1,4};
   auto empty = fixture("empty.gpup");
-  for (int p=0; p<5; ++p) {
+  for (int p=0; p<8; ++p) {
     empty[57] = static_cast<char>(p+1);
     empty[58] = static_cast<char>(language[p]);
     for (int key=0; key<256; ++key) {
@@ -130,5 +130,5 @@ int main(int argc,char** argv) {
   }
   std::ofstream("weights.st",std::ios::binary) << saved;
   assert(ValidatedPlan::decode(image,key,"."));
-  std::printf("GPUP decoder: %zu truncations, %zu resealed section cuts, 1280 family/profile pairs, binding, snapshot and code controls passed\n",prefixes,sections);
+  std::printf("GPUP decoder: %zu truncations, %zu resealed section cuts, 2048 family/profile pairs, binding, snapshot and code controls passed\n",prefixes,sections);
 }

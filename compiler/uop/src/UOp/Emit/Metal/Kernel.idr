@@ -4,7 +4,7 @@
 module UOp.Emit.Metal.Kernel
 
 import Data.List
-import Data.SortedSet
+import Data.SortedMap as SM
 import Data.String
 import UOp.Arena
 import UOp.Emit.GpuCommon
@@ -45,7 +45,7 @@ declareM r indent st = do
   s <- foldlM alloc st r.args
   -- The join's parameters live across both scopes. The statements
   -- following its declaration are private to the first scope.
-  pure (if r.kind == RgnJoin then emitLine indent "{" ({pendingJoins := (r,s.emitted) :: s.pendingJoins} s) else s)
+  pure (if r.kind == RgnJoin then emitLine indent "{" ({pendingJoins := (r,s.varMap) :: s.pendingJoins} s) else s)
   where
     alloc : MetalState -> BlockArg -> Either MetalFault MetalState
     alloc s (MkBlockArg u TUnit _) = Right (bindVar u "0u" s)
@@ -140,7 +140,7 @@ mutual
             let hdr = (decl ++ seed ++ ";") :: rangeHeader spec (BindSeqLoop False) iv n
             body <- emitBodyM spec ig depth red.bodyId (S indent) (ReduceExit red av) (emitLines indent hdr start)
             pure (emitLine indent "}" body)
-        pure (bindVar nd.nodeId av ({emitted := st.emitted} result))
+        pure (bindVar nd.nodeId av ({varMap := st.varMap} result))
       _         => Left (MetalDevice (UnsupportedOp nd.nodeId nd.op))
 
   flushPendingJoinsM : GpuKernelSpec p -> IndexedGraph -> Nat -> RegionId -> Nat -> MetalControl ->
@@ -148,7 +148,7 @@ mutual
   flushPendingJoinsM spec ig depth owner indent control st = do
     Just (jid, scope, rest) <- pure (localJoin owner st.pendingJoins) | Nothing => Right st
     let S d = depth | Z => Left (MetalDevice (PendingJoinDepth (length st.pendingJoins)))
-        start = emitLine indent ("} if (dest_r == " ++ show jid ++ "ul) {") ({ pendingJoins := rest, emitted := scope } st)
+        start = emitLine indent ("} if (dest_r == " ++ show jid ++ "ul) {") ({ pendingJoins := rest, varMap := scope } st)
     body <- emitRegionM spec ig d jid (S indent) control start
     flushPendingJoinsM spec ig d owner indent control (emitLine indent "}" body)
 
@@ -165,7 +165,7 @@ mutual
     ready <- demandM spec.body ig indent term.src st1
     st2 <- emitTermM spec ig depth rn term indent control ready
     end <- flushPendingJoinsM spec ig depth rgnId indent control st2
-    pure ({emitted := st0.emitted} end)
+    pure ({varMap := st0.varMap} end)
 
   emitTermM : GpuKernelSpec p -> IndexedGraph -> Nat -> RegionNode -> UOpNode -> Nat -> MetalControl ->
               MetalState -> Either MetalFault MetalState
@@ -366,7 +366,7 @@ divisionMath = """
   }
   """
 
--- A single M5 module can contain both cooperative and SIMD-group products.
+-- A family module can contain both cooperative and SIMD-group products.
 export
 emitMetal : {p : GpuProfileId} -> {auto 0 apple : gpuBackend p = BackendMetal} ->
             List (GpuKernelSpec p) -> Either MetalFault String

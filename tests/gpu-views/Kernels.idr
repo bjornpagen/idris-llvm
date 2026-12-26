@@ -26,10 +26,10 @@ quotients = arrayKernel "ratios" (FixedRows 4) [(TLArray 1 TF32, Borrow), (TLArr
   put <- emitStore r out i.counter !(convertFloat CastNumWiden DtF32 r b)
   globalRange rootId r n i [x,y,put] []
 
-plan : FnGraph -> Either String (GpuKernelSpec ProfMetalM2Max)
+plan : FnGraph -> Either String (GpuKernelSpec (ProfMetal MetalM2))
 plan graph = do
-  kernel <- mapFst show (verifyKernel (gpuProfileTarget ProfMetalM2Max) graph)
-  mapFst show (planGpuKernel ProfMetalM2Max ReqElement kernel)
+  kernel <- mapFst show (verifyKernel (gpuProfileTarget (ProfMetal MetalM2)) graph)
+  mapFst show (planGpuKernel (ProfMetal MetalM2) ReqElement kernel)
 
 main : IO ()
 main = do

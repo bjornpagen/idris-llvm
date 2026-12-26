@@ -57,7 +57,8 @@ verifyReports dir args = do
       empty = length (filter ((== "EMPTY") . col 24) rows)
   unless (length (nub (map (col 0) live)) == length live && sort expected == sort actual &&
           empty < length live && all ((== "emit_only") . col 1) unrun &&
-          sort (map (col 0) unrun) == ["m5_dense_256x2816x2816_bf16_f32", "m5coop_dense_256x2816x2816_f16_f32"]) $
+          sort (map (col 0) unrun) == [ "metal_apple" ++ family ++ row | family <- ["10", "11"],
+            row <- ["_coop_dense_256x2816x2816_f16_f32", "_simd_dense_256x2816x2816_bf16_f32"] ]) $
     die "incomplete contraction results"
   for_ rows $ \r => do
     let ok = if col 6 r == "0"
@@ -71,7 +72,7 @@ verifyReports dir args = do
           all (\r => take 7 (drop 3 r) == ["PASS","1","14","14","0","14","14"] && positive (col 22 r)) sustained) $
     die "incomplete sustained measurements"
   putStrLn ("Measured " ++ show (length live `minus` empty) ++ ", empty " ++ show empty ++
-            ", M5 unrun " ++ show (length unrun) ++ ", sustained 8/8")
+            ", Apple10 and Apple11 unrun " ++ show (length unrun) ++ ", sustained 8/8")
 
 export
 run : List String -> List String -> IO Bool

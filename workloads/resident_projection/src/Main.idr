@@ -15,7 +15,8 @@ import System.File
 %default total
 
 usage : String
-usage = "resident_projection DIR cpu|metal-m2-max|metal-m5-ultra|sm_86|sm_100a|sm_120a static|dynamic product|relaxed-product|half|relaxed-half|bf16|transpose|gram|sum|parallel-sum|scaled|fanout|scale|windows|segments|scatter M K N"
+usage = "resident_projection DIR " ++ joinBy "|" ("cpu" :: map show allGpuProfiles)
+     ++ " static|dynamic product|relaxed-product|half|relaxed-half|bf16|transpose|gram|sum|parallel-sum|scaled|fanout|scale|windows|segments|scatter M K N"
 
 refuse : String -> Either Refusal a
 refuse msg = Left (MkRefusal msg "resident_projection" UnsupportedShape usage)
@@ -104,10 +105,15 @@ main = do
   _ :: args <- getArgs | [] => exitFailure
   case args of
     ["--help"] => putStrLn usage
+    ["--route", name] => case parseDeviceTarget name of
+      Left err => report err
+      Right TargetCpuNative => putStrLn "cpu"
+      Right (TargetGpu (ProfMetal _)) => putStrLn "metal"
+      Right (TargetGpu (ProfPtx _)) => putStrLn "ptx"
     _ => case request args of
       Left err => report err
       Right (dir, target, mode, call) => do
         Right () <- compileArray dir target mode call | Left err => report err
         case target of
           TargetCpuNative => putStrLn (dir ++ "/plan.json")
-          _ => pure () -- compileArray already returned the independent GPUP receipt.
+          TargetGpu _ => pure () -- compileArray already returned the independent GPUP receipt.

@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 // Resident Apple Metal host runtime implementation.
-#import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
-
 #include "MetalSession.h"
 
 #include <mach/mach.h>
 #include <mach/task_info.h>
-#include <sys/sysctl.h>
 
 #include <algorithm>
 #include <cassert>
@@ -60,7 +56,8 @@ std::string sanitizeMessage(std::string s, size_t max_len = 512u) {
 }
 
 DeviceInfo queryDeviceInfo(id<MTLDevice> dev) {
-  DeviceInfo info;
+  DeviceInfo info{};
+  static_cast<IdrisMetalFacts&>(info) = idrisMetalFacts(dev);
   info.name = nsStringToStd(dev.name);
   info.registry_id = static_cast<uint64_t>(dev.registryID);
   info.recommended_max_working_set_bytes =
@@ -69,18 +66,6 @@ DeviceInfo queryDeviceInfo(id<MTLDevice> dev) {
   info.max_threadgroup_memory_length =
       static_cast<uint64_t>(dev.maxThreadgroupMemoryLength);
   info.has_unified_memory = static_cast<bool>(dev.hasUnifiedMemory);
-  info.supports_apple7 =
-      static_cast<bool>([dev supportsFamily:MTLGPUFamilyApple7]);
-  info.supports_apple8 =
-      static_cast<bool>([dev supportsFamily:MTLGPUFamilyApple8]);
-  info.supports_apple9 =
-      static_cast<bool>([dev supportsFamily:MTLGPUFamilyApple9]);
-  if (@available(macOS 26.0, *)) {
-    info.supports_apple10 = [dev supportsFamily:MTLGPUFamilyApple10];
-    info.supports_metal4 = [dev supportsFamily:MTLGPUFamilyMetal4];
-  }
-  info.supports_metal3 =
-      static_cast<bool>([dev supportsFamily:MTLGPUFamilyMetal3]);
   return info;
 }
 
@@ -98,17 +83,6 @@ bool fixedMath(std::string_view src) {
         line != "#pragma clang loop unroll(full)") return false;
   }
   return true;
-}
-
-MTLCompileOptions* makeCompileOptions() {
-  if (@available(macOS 26.0, *)) {
-    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-    opts.languageVersion = MTLLanguageVersion4_0;
-    opts.mathMode = MTLMathModeSafe;
-    opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
-    return opts;
-  }
-  return nil;
 }
 
 struct CachedLibrary {
@@ -278,7 +252,7 @@ struct MetalSession::Impl {
       } else {
         if (!fixedMath(src)) return std::unexpected(PlanError{"invalid Metal source directive", k.id,
             ErrorRule::ShaderCompileFailed, "use the emitter's fixed arithmetic policy"});
-        MTLCompileOptions* opts = makeCompileOptions();
+        MTLCompileOptions* opts = idrisMetalOptions();
         if (!opts) return std::unexpected(PlanError{"Metal 4 unavailable", k.id,
             ErrorRule::DeviceUnsupported, "use a Metal 4 device and compiler"});
         NSString* unit = [NSString stringWithUTF8String:src.c_str()];
@@ -468,21 +442,13 @@ static std::expected<DeviceInfo, PlanError> probeDevice(id<MTLDevice> dev,
                                              "select a machine with a Metal GPU"});
   const DeviceInfo facts = queryDeviceInfo(dev);
   if (!profile) return facts;
-  // The SoC inventory confirms the requested SKU. Only the actual GPU and
-  // pipeline can establish features, SIMD width, and dispatch limits.
-  char soc[128]{};
-  size_t len = sizeof(soc);
-  const bool m2 = *profile == Profile::M2Max;
-  if ((!m2 && *profile != Profile::M5Ultra) ||
-      !facts.registry_id || !facts.has_unified_memory || !facts.supports_metal4 ||
-      (m2 ? !facts.supports_apple8 || facts.supports_apple9 : !facts.supports_apple10) ||
-      sysctlbyname("machdep.cpu.brand_string", soc, &len, nullptr, 0) != 0 ||
-      std::string_view(soc, strnlen(soc, sizeof(soc))) != (m2 ? "Apple M2 Max" : "Apple M5 Ultra")) {
+  const auto* requested = productFor(*profile);
+  if (!requested || !facts.target || requested->name != facts.target) {
     return std::unexpected(PlanError{
         "selected Metal profile does not match this machine or device",
         "MetalSession::probe",
         ErrorRule::DeviceUnsupported,
-        "run on the selected Apple SoC with Metal 4 capability",
+        "select a reviewed Mac with Metal 4 and a matching SDK and GPU family",
     });
   }
   return facts;

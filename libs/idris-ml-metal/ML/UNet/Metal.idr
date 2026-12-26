@@ -31,58 +31,34 @@ record PlanState where
   fixedAllocsRev   : List DagAlloc
   scratchAllocsRev : List DagAlloc
   viewsRev         : List DagView
-  kernelsRev       : List DagKernel
+  kernelsRev       : List Series
 
-emptyState : PlanState
-emptyState = MkPlanState [] [] [] []
+addKernel : Dispatch DagKernel -> PlanState -> PlanState
+addKernel k st = { kernelsRev $= (Begin k [] ::) } st
 
-addFixedAlloc : DagAlloc -> PlanState -> PlanState
-addFixedAlloc a st = { fixedAllocsRev $= (a ::) } st
+data LayerStorage = Workspace | Weight String String
 
-addScratchAlloc : DagAlloc -> PlanState -> PlanState
-addScratchAlloc a st = { scratchAllocsRev $= (a ::) } st
-
-addView : DagView -> PlanState -> PlanState
-addView v st = { viewsRev $= (v ::) } st
-
-addKernel : DagKernel -> PlanState -> PlanState
-addKernel k st = { kernelsRev $= (k ::) } st
-
-||| Register a scratch allocation and its contiguous 2D FP32 view.
-allocScratch2D : (allocId, viewId : String) -> (rows, cols : Nat) ->
-                 PlanState -> PlanState
-allocScratch2D aid vid rows cols st =
-  let a = MkDagAlloc aid ScratchWorkspace (f32Bytes (rows * cols)) defaultAlign BackZero
+||| Each layer allocation determines its sole contiguous view.
+allocate : String -> Nat -> Nat -> LayerStorage -> PlanState -> (String, PlanState)
+allocate aid rows cols storage st =
+  let vid = "v_" ++ aid
       v = contiguousView vid aid F32 rows cols
-  in addView v (addScratchAlloc a st)
+      alloc = \role => MkDagAlloc aid role (f32Bytes (rows * cols)) defaultAlign
+      next = { viewsRev $= (v ::) } st
+  in (vid, case storage of
+       Workspace => { scratchAllocsRev $= (alloc ScratchWorkspace BackZero ::) } next
+       Weight path key => { fixedAllocsRev $= (alloc ResidentReadOnly (BackSafetensors path key) ::) } next)
 
-||| Register a read-only safetensors weight allocation and its contiguous 2D view.
-allocWeight2D : (safetensorsPath, tensorName, allocId, viewId : String) ->
-                (rows, cols : Nat) -> PlanState -> PlanState
-allocWeight2D stPath tensorName aid vid rows cols st =
-  let a = MkDagAlloc aid ResidentReadOnly (f32Bytes (rows * cols)) defaultAlign
-                     (BackSafetensors stPath tensorName)
-      v = contiguousView vid aid F32 rows cols
-  in addView v (addFixedAlloc a st)
+||| Pixel shuffle expands the weight columns while the bias stays per channel.
+weights : String -> String -> Nat -> Nat -> Nat -> PlanState -> (String, String, PlanState)
+weights path name rows cols channels st =
+  let (w,a) = allocate ("w_" ++ name ++ "_k") rows cols (Weight path (kernelTensorName name)) st
+      (b,z) = allocate ("w_" ++ name ++ "_b") 1 channels (Weight path (biasTensorName name)) a
+  in (w,b,z)
 
-||| Insertion sort descending by `bytes` (tie-break by `id`) for First-Fit-
-||| Decreasing scratch buffer pooling in `ValidatedPlan`.
+||| First-fit decreasing scratch pooling breaks equal-size ties by id.
 sortScratchDesc : List DagAlloc -> List DagAlloc
-sortScratchDesc [] = []
-sortScratchDesc (x :: xs) = insertDesc x (sortScratchDesc xs)
-  where
-    comesBefore : DagAlloc -> DagAlloc -> Bool
-    comesBefore a b =
-      if a.bytes /= b.bytes
-        then a.bytes > b.bytes
-        else a.id < b.id
-
-    insertDesc : DagAlloc -> List DagAlloc -> List DagAlloc
-    insertDesc item [] = [item]
-    insertDesc item (y :: ys) =
-      if comesBefore item y
-        then item :: y :: ys
-        else y :: insertDesc item ys
+sortScratchDesc = sortBy (\a,b => if a.bytes == b.bytes then compare a.id b.id else compare b.bytes a.bytes)
 
 ------------------------------------------------------------------------------
 -- Primitive Stage Emitters (Conv3x3+ReLU, MaxPool2x2, UpConv2x2+Concat, Head)
@@ -115,36 +91,30 @@ record Schedule where
   ups : Vect 5 UpRoute
   patchBytes : Nat
 
-ordered : String -> FnGraph -> List String -> List DagBinding -> DagKernel
-ordered name fg = MkDagKernel name (generalKernel fg) StrictOrder
+ordered : String -> FnGraph -> List String -> List DagBinding -> Dispatch DagKernel
+ordered name fg deps args = Run name deps (MkDagKernel (generalKernel fg) StrictOrder args)
 
 -- The two read views and the result occupy the same positions for
 -- packed convolutions and channel expansion, with one arithmetic grant.
-projection : String -> Nat -> Nat -> Nat -> List String -> String -> String -> String -> DagKernel
+projection : String -> Nat -> Nat -> Nat -> List String -> String -> String -> String -> Dispatch DagKernel
 projection name m n k deps x w y =
   let op = denseProduct name (FixedRows m) n k PrecF32 RhsNormal (arithmetic relaxedMma) 0
-  in MkDagKernel name op relaxedMma deps [BindBuf x AccRead, BindBuf w AccRead, BindBuf y AccWrite]
+  in Run name deps (MkDagKernel op relaxedMma [BindBuf x AccRead, BindBuf w AccRead, BindBuf y AccWrite])
 
-emitConv3x3Relu : ConvRoute -> (safetensorsPath, name : String) -> (cout : Nat) ->
-                  TensorRef -> PlanState -> (TensorRef, PlanState)
-emitConv3x3Relu route stPath name cout inp st0 =
+emitConv3x3Relu : Nat -> ConvRoute -> (safetensorsPath, name : String) -> (cout : Nat) ->
+                  TensorRef -> PlanState -> Either String (TensorRef, PlanState)
+emitConv3x3Relu budget route stPath name cout inp st0 =
   let h        = inp.height
       w        = inp.width
       cin      = inp.channels
       rows     = h * w
       kCols    = 9 * cin
-      wAid     = "w_" ++ name ++ "_k"
-      wVid     = "v_" ++ wAid
-      bAid     = "w_" ++ name ++ "_b"
-      bVid     = "v_" ++ bAid
       outAid   = "s_out_" ++ name
-      outVid   = "v_" ++ outAid
-      st1 = allocWeight2D stPath (kernelTensorName name) wAid wVid kCols cout st0
-      st2 = allocWeight2D stPath (biasTensorName name)   bAid bVid 1 cout st1
+      (wVid,bVid,st2) = weights stPath name kCols cout cout st0
   in case route of
        Spatial =>
          let convId = "conv_" ++ name
-             st3 = allocScratch2D outAid outVid rows cout st2
+             (outVid,st3) = allocate outAid rows cout Workspace st2
              kConv = ordered convId
                (TO.directConv2dBiasActGraph convId h w cin cout 3 3 1 1 1 1 TO.ActRelu)
                (optDeps inp.producerId)
@@ -154,49 +124,41 @@ emitConv3x3Relu route stPath name cout inp st0 =
                , BindBuf outVid     AccWrite
                ]
              st4 = addKernel kConv st3
-         in (MkTensorRef outVid (Just convId) h w cout, st4)
-       Packed k =>
-         let strips = S k
-             sh = divNatNZ h (S k) ItIsSucc
+         in Right (MkTensorRef outVid (Just convId) h w cout, st4)
+       Packed k => do
+         unless (modNatNZ h (S k) ItIsSucc == 0) (Left "unequal im2col strips")
+         let sh = divNatNZ h (S k) ItIsSucc
              sRows  = sh * w
-             imAid  = "s_im2col_" ++ name
-             imVid  = "v_" ++ imAid
-             preAid = "s_pre_" ++ name
-             preVid = "v_" ++ preAid
-             st3 = allocScratch2D imAid  imVid  sRows kCols st2
-             st4 = allocScratch2D preAid preVid sRows cout  st3
-             st5 = allocScratch2D outAid outVid rows  cout  st4
-             (lastProd, st6) = emitStrips h w cin rows kCols wVid bVid outVid strips 0 sh sRows imVid preVid Nothing st5
-         in (MkTensorRef outVid lastProd h w cout, st6)
+         -- The grant covers each im2col allocation, not total session memory.
+         unless (f32Bytes (sRows * kCols) <= budget) (Left "im2col strip exceeds grant")
+         let (imVid,st3) = allocate ("s_im2col_" ++ name) sRows kCols Workspace st2
+             (preVid,st4) = allocate ("s_pre_" ++ name) sRows cout Workspace st3
+             (outVid,st5) = allocate outAid rows cout Workspace st4
+             tag : String -> Nat -> String
+             tag stem i = stem ++ name ++ (if k == 0 then "" else "_s" ++ show i)
+             im = tag "im2col_"
+             gm = tag "gemm_"
+             ac = tag "act_"
+             packRows : Nat -> List String -> Dispatch DagKernel
+             packRows i deps = ordered (im i)
+               (TO.im2col2dSliceGraph (im i) h w cin 3 3 1 1 1 1 (i * sh) sh)
+               deps [BindBuf inp.viewId AccRead, BindBuf imVid AccWrite]
+             activate : Nat -> List String -> Dispatch Later
+             activate i prev = local (ordered (ac i) (TO.biasActSliceGraph (ac i) sRows cout (i * sRows) TO.ActRelu)
+               (gm i :: prev) [BindBuf preVid AccRead, BindBuf bVid AccRead, BindBuf outVid AccWrite])
+             -- Only the packing and activation kernels carry strip offsets.
+             strips : Nat -> List (Dispatch Later) -> List (Dispatch Later)
+             strips Z tail = tail
+             strips (S i) tail = let prior = ac i in strips i
+               (local (packRows (S i) [gm i]) :: Run (gm (S i)) [im (S i), prior] RepeatFirst ::
+                activate (S i) [prior] :: tail)
+             gemm = projection (gm 0) sRows cout kCols [im 0] imVid wVid preVid
+             batch = Begin gemm (activate 0 [] :: strips k [])
+             st6 = addKernel (packRows 0 (optDeps inp.producerId)) st5
+         Right (MkTensorRef outVid (Just (ac k)) h w cout, { kernelsRev $= (batch ::) } st6)
   where
-    emitStrips : (h, w, cin, rows, kCols : Nat) -> (wVid, bVid, outVid : String) ->
-                 (rem, sIdx, sh, sRows : Nat) -> (imVid, preVid : String) ->
-                 Maybe (String, String) -> PlanState -> (Maybe String, PlanState)
-    emitStrips _ _ _ _ _ _ _ _ Z _ _ _ _ _ prev st = (map snd prev, st)
-    emitStrips h w cin rows kCols wVid bVid outVid (S k) sIdx sh sRows imVid preVid prev st =
-      let sfx         = if sIdx == 0 && k == 0 then "" else "_s" ++ show sIdx
-          oyStart     = sIdx * sh
-          outRowStart = oyStart * w
-          im2colId    = "im2col_" ++ name ++ sfx
-          gemmId      = "gemm_" ++ name ++ sfx
-          actId       = "act_" ++ name ++ sfx
-          imDeps      = case prev of
-                          Nothing           => optDeps inp.producerId
-                          Just (prevGm, _)  => [prevGm]
-          gmDeps      = case prev of
-                          Nothing           => [im2colId]
-                          Just (_, prevAct) => [im2colId, prevAct]
-          acDeps      = case prev of
-                          Nothing           => [gemmId]
-                          Just (_, prevAct) => [gemmId, prevAct]
-          kIm2col = ordered im2colId
-            (TO.im2col2dSliceGraph im2colId h w cin 3 3 1 1 1 1 oyStart sh)
-            imDeps [BindBuf inp.viewId AccRead, BindBuf imVid AccWrite]
-          kGemm = projection gemmId sRows cout kCols gmDeps imVid wVid preVid
-          kAct = ordered actId (TO.biasActSliceGraph actId sRows cout outRowStart TO.ActRelu)
-            acDeps [BindBuf preVid AccRead, BindBuf bVid AccRead, BindBuf outVid AccWrite]
-          st' = addKernel kAct (addKernel kGemm (addKernel kIm2col st))
-      in emitStrips h w cin rows kCols wVid bVid outVid k (S sIdx) sh sRows imVid preVid (Just (gemmId, actId)) st'
+    local : Dispatch DagKernel -> Dispatch Later
+    local (Run key deps op) = Run key deps (Local op)
 
 ||| Emit one 2x2 stride-2 MaxPool2D stage (`pool_<i>`):
 ||| `[h, w, c] -> [h/2, w/2, c]` (`strict_order`).
@@ -207,12 +169,9 @@ emitMaxPool2x2 idx inp st0 =
       c      = inp.channels
       outH   = divNatNZ h 2 ItIsSucc
       outW   = divNatNZ w 2 ItIsSucc
-      inRows = h * w
       ouRows = outH * outW
       poolId = "pool_" ++ show idx
-      outAid = "s_pool_" ++ show idx
-      outVid = "v_" ++ outAid
-      st1 = allocScratch2D outAid outVid ouRows c st0
+      (outVid,st1) = allocate ("s_pool_" ++ show idx) ouRows c Workspace st0
       kPool = ordered poolId (TO.pool2dGraph poolId TO.PoolMax h w c 2 2 2 2)
         (optDeps inp.producerId) [BindBuf inp.viewId AccRead, BindBuf outVid AccWrite]
       st2 = addKernel kPool st1
@@ -232,17 +191,11 @@ emitUpConcat2x2 route layerNm stPath idx cout inp skip st0 =
       cols4   = 4 * cout
       cTotal  = cout + cskip
       upId    = "upcat_" ++ show idx
-      wAid    = "w_" ++ layerNm ++ "_k"
-      wVid    = "v_" ++ wAid
-      bAid    = "w_" ++ layerNm ++ "_b"
-      bVid    = "v_" ++ bAid
       outAid  = "s_upcat_" ++ show idx
-      outVid  = "v_" ++ outAid
-      st1 = allocWeight2D stPath (kernelTensorName layerNm) wAid wVid cin cols4 st0
-      st2 = allocWeight2D stPath (biasTensorName layerNm)   bAid bVid 1 cout    st1
+      (wVid,bVid,st2) = weights stPath layerNm cin cols4 cout st0
   in case route of
        Gather =>
-         let st3 = allocScratch2D outAid outVid outRows cTotal st2
+         let (outVid,st3) = allocate outAid outRows cTotal Workspace st2
              upDeps = optDeps inp.producerId ++ optDeps skip.producerId
              kUpcat = ordered upId
                (TO.directConvTranspose2dBiasConcatGraph upId h w 2 2 cin cout cskip)
@@ -257,10 +210,8 @@ emitUpConcat2x2 route layerNm stPath idx cout inp skip st0 =
          in (MkTensorRef outVid (Just upId) outH outW cTotal, st4)
        Expand =>
          let gemmId  = "gemm_t" ++ show idx
-             preAid  = "s_pre_t" ++ show idx
-             preVid  = "v_" ++ preAid
-             st3 = allocScratch2D preAid preVid inRows  cols4  st2
-             st4 = allocScratch2D outAid outVid outRows cTotal st3
+             (preVid,st3) = allocate ("s_pre_t" ++ show idx) inRows cols4 Workspace st2
+             (outVid,st4) = allocate outAid outRows cTotal Workspace st3
              kGemm = projection gemmId inRows cols4 cin (optDeps inp.producerId) inp.viewId wVid preVid
              upDeps = gemmId :: optDeps skip.producerId
              kUpcat = ordered upId
@@ -283,17 +234,8 @@ emitHeadCrop layerNm stPath crop outViewId inp st0 =
   let h       = inp.height
       w       = inp.width
       cin     = inp.channels
-      inRows  = h * w
-      outH    = minus h (2 * crop)
-      outW    = minus w (2 * crop)
-      outRows = outH * outW
       headId  = "head_crop"
-      wAid    = "w_" ++ layerNm ++ "_k"
-      wVid    = "v_" ++ wAid
-      bAid    = "w_" ++ layerNm ++ "_b"
-      bVid    = "v_" ++ bAid
-      st1 = allocWeight2D stPath (kernelTensorName layerNm) wAid wVid cin 1 st0
-      st2 = allocWeight2D stPath (biasTensorName layerNm)   bAid bVid 1   1 st1
+      (wVid,bVid,st2) = weights stPath layerNm cin 1 1 st0
       kHead = ordered headId
         (TO.directConv2dCropBiasActGraph headId h w cin 1 1 1 0 0 1 1 crop crop crop crop TO.ActReluClamp01)
         (optDeps inp.producerId)
@@ -303,14 +245,6 @@ emitHeadCrop layerNm stPath crop outViewId inp st0 =
         , BindBuf outViewId  AccWrite
         ]
   in addKernel kHead st2
-
-||| The patch limit applies to each im2col allocation, not total session memory.
-checkPatch : Nat -> ConvRoute -> TensorRef -> Either String ()
-checkPatch _ Spatial _ = Right ()
-checkPatch budget (Packed k) x = do
-  unless (modNatNZ x.height (S k) ItIsSucc == 0) (Left "unequal im2col strips")
-  let rows = divNatNZ x.height (S k) ItIsSucc
-  unless (rows * x.width * 9 * x.channels * 4 <= budget) (Left "im2col strip exceeds grant")
 
 record Cursor where
   constructor Walk
@@ -331,9 +265,8 @@ lower path budget (l :: rest) cur x st = do
     Conv3x3Same cin cout ActRelu => do
       route :: routes <- pure cur.conv | [] => Left "missing convolution route"
       unless (cin == x.channels) (Left "wrong convolution width")
-      checkPatch budget route x
-      let (y, next) = emitConv3x3Relu route path l.name cout x st
-          stack = case l.saveSkipAs of
+      (y, next) <- emitConv3x3Relu budget route path l.name cout x st
+      let stack = case l.saveSkipAs of
                     Nothing => cur.saved
                     Just label => (label, y) :: cur.saved
       unless (fits y l.outH l.outW l.outC) (Left "invalid convolution shape")
@@ -378,7 +311,7 @@ unetPlan tier schedule planName safetensorsPath h w crop = do
       yOuAlloc = MkDagAlloc "y_out" CallerOutput (f32Bytes outRows) defaultAlign BackZero
       xInView  = contiguousView "v_x_in"  "x_in"  F32 inRows  1
       yOuView  = contiguousView "v_y_out" "y_out" F32 outRows 1
-      st0 = addView yOuView (addView xInView (addFixedAlloc yOuAlloc (addFixedAlloc xInAlloc emptyState)))
+      st0 = MkPlanState [yOuAlloc,xInAlloc] [] [yOuView,xInView] []
       x0  = MkTensorRef "v_x_in" Nothing cfg.height cfg.width 1
       cursor = Walk (toList schedule.convs) (toList schedule.ups) 1 1 []
   done <- lower safetensorsPath schedule.patchBytes (unetSpecFromBase cfg.baseH cfg.baseW crop) cursor x0 st0

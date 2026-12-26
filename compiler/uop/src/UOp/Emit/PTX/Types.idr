@@ -25,24 +25,6 @@ import UOp.Types
 
 %default total
 
-public export
-ptxProfile : PtxTier -> GpuProfileId
-ptxProfile PtxSm86 = ProfPtxSm86
-ptxProfile PtxSm100a = ProfPtxSm100a
-ptxProfile PtxSm120a = ProfPtxSm120a
-
-public export
-0 profileTarget : (t : PtxTier) -> gpuFamily (ptxProfile t) = TgtPtx t
-profileTarget PtxSm86 = Refl
-profileTarget PtxSm100a = Refl
-profileTarget PtxSm120a = Refl
-
-public export
-ptxIsa : PtxTier -> String
-ptxIsa PtxSm86 = "8.0"
-ptxIsa PtxSm100a = "8.7"
-ptxIsa PtxSm120a = "8.7"
-
 -- 1. PTX Register Classes and Closed Parsed Type Descriptors
 
 public export
@@ -522,7 +504,7 @@ formatPtxArithmetic : PtxRemainderMode -> String
 formatPtxArithmetic (RemMmaCpAsyncZeroFill _ _) =
   "arith=(mma_inputs_exact,f32_accum,rounding_unspecified,subnormals_unspecified,explicit_fma_contract,explicit_reduce_reassoc,no_sfu_approx)"
 formatPtxArithmetic (RemTcGen05Tile _ _) =
-  "arith=(tcgen05_cta1_f16_exact,tmem_f32_accum,explicit_fma_contract,explicit_reduce_reassoc,no_sfu_approx)"
+  "arith=(tcgen05_cta1_inputs_exact,tmem_f32_accum,explicit_fma_contract,explicit_reduce_reassoc,no_sfu_approx)"
 formatPtxArithmetic mode =
   let order = case mode of
                 RemWarpLockstepMask => "warp_tree"
@@ -536,8 +518,9 @@ formatPtxBindingPlan bp =
   let (bx, by, bz) = bp.blockDim
       (gx, gy, gz) = bp.gridRule
       hdrLine = "// @idris-ptx-binding entry=" ++ bp.entryName
-                ++ " arch=" ++ targetCpuFlag (TgtPtx bp.tier)
+                ++ " arch=" ++ ptxArch bp.tier
                 ++ " ptx=" ++ ptxIsa bp.tier
+                ++ " profile=" ++ show (ProfPtx bp.tier)
                 ++ " status=emitted dir=reqntid"
                 ++ " block=" ++ show bx ++ "x" ++ show by ++ "x" ++ show bz
                 ++ " grid=(" ++ show gx ++ "," ++ show gy ++ "," ++ show gz ++ ")"
@@ -559,20 +542,22 @@ Show PtxBindingPlan where
 -- 4. Pure PTX Kernel Emitter State & Instruction Combinators
 
 public export
+data PtxValue = BoundReg String | BoundUnit
+
+public export
 record PtxState where
   constructor MkPtxState
   regs           : PtxRegBank
   lblIdx         : Nat
   bodyRev        : List String
   outBufReg      : String
-  varMap         : SM.SortedMap UOpId String
-  emitted        : SS.SortedSet UOpId
+  varMap         : SM.SortedMap UOpId PtxValue
   sharedBufs     : SS.SortedSet UOpId
-  pendingJoins   : List PendingJoin
+  pendingJoins   : List (PendingJoin PtxValue)
 
 public export
 initPtxState : PtxState
-initPtxState = MkPtxState emptyRegBank 0 [] "" SM.empty SS.empty SS.empty []
+initPtxState = MkPtxState emptyRegBank 0 [] "" SM.empty SS.empty []
 
 public export
 insn : String -> PtxState -> PtxState
@@ -628,22 +613,21 @@ prmt d a b sel = insn ("prmt.b32 " ++ d ++ ", " ++ a ++ ", " ++ b ++ ", " ++ sel
 
 public export
 bindP : UOpId -> String -> PtxState -> PtxState
-bindP u r st = { varMap := SM.insert u r st.varMap, emitted := SS.insert u st.emitted } st
+bindP u r st = { varMap := SM.insert u (BoundReg r) st.varMap } st
 
 public export
 markUnitEmittedP : UOpId -> PtxState -> PtxState
-markUnitEmittedP u st = { emitted := SS.insert u st.emitted } st
+markUnitEmittedP u st = { varMap := SM.insert u BoundUnit st.varMap } st
 
 public export
 lookupRegP : PtxState -> UOpId -> Either PtxFault String
-lookupRegP st u =
-  case SM.lookup u st.varMap of
-    Just r  => Right r
-    Nothing => Left (PtxRegister u)
+lookupRegP st u = case SM.lookup u st.varMap of
+  Just (BoundReg r) => Right r
+  _ => Left (PtxRegister u)
 
 public export
 isEmittedP : PtxState -> UOpId -> Bool
-isEmittedP st u = SS.contains u st.emitted
+isEmittedP st u = isJust (SM.lookup u st.varMap)
 
 public export
 op2 : String -> String -> String -> PtxState -> PtxState
@@ -949,9 +933,7 @@ validatePtxLaunchPlan {p} plan = do
       unless (bt == 128 && bill.blockX == bt && bill.tmemCols >= n && natMod k 16 == 0)
          (Left (PtxTmemTile bt bill.tmemCols))
     _ => unless (bill.tmemCols == 0) (Left (PtxTmem bill.tmemCols))
-  let subWarps = natCeilDiv (natCeilDiv bt width) sm.subPartitions
-      chunk = sm.subPartitions * subWarps * width * sm.regGranularity
-  pure (min sm.maxRegsPerThread (natDiv sm.regsPerSm chunk * sm.regGranularity))
+  pure (ptxMaxRegsForWarps sm (natCeilDiv bt width))
   where
     checkGrid : GridDim -> GridAxisRule -> Nat -> Either PtxFault ()
     checkGrid ax (AxisConst n) width =
@@ -966,7 +948,7 @@ validatePtxLaunchPlan {p} plan = do
       let PParamScalar (PSInt _ _) = par.ty | _ => Left (PtxGridType sl)
       Right ()
 
-buildPtxBindingPlan : (tier : PtxTier) -> PtxLaunchPlan (ptxProfile tier) -> Nat -> PtxBindingPlan
+buildPtxBindingPlan : (tier : PtxTier) -> PtxLaunchPlan (ProfPtx tier) -> Nat -> PtxBindingPlan
 buildPtxBindingPlan tier plan regCap =
   let hdr          = plan.header
       bill         = hdr.kernel.staticBill
@@ -1022,7 +1004,7 @@ renderKernel plan st =
     fmtParams (p :: ps) = p ++ ",\n" ++ fmtParams ps
 
 export
-wrapPtxLaunchPlan : (tier : PtxTier) -> PtxLaunchPlan (ptxProfile tier) -> PtxState ->
+wrapPtxLaunchPlan : (tier : PtxTier) -> PtxLaunchPlan (ProfPtx tier) -> PtxState ->
                     Either PtxFault (String, PtxBindingPlan)
 wrapPtxLaunchPlan tier plan st = do
   cap <- validatePtxLaunchPlan plan

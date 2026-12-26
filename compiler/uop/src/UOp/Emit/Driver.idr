@@ -42,43 +42,37 @@ import UOp.Types
 
 -- 1. Hardware Target Profiles (single source of truth from UOp.TargetProofs)
 
-public export
-record TargetProfile where
-  constructor MkTargetProfile
-  targetId        : ConcreteTarget
-  hw              : HwTarget
-  features        : String
-  dataLayout      : String
-  redZoneBytes    : Nat
-  isDarwin        : Bool
-  prefer256BitVec : Bool
-  mitigationFlags : List String
+-- Cache the feature string used on every function. All selection, including
+-- LLVM's triple and layout, comes from the same admitted hardware value.
+export
+data TargetProfile = Profile HwTarget String
 
-arm64Mitigations : List String
-arm64Mitigations = ["-mbranch-protection=standard"]
-
-x86LinuxMitigations : List String
-x86LinuxMitigations = ["-fcf-protection=full"]
-
-public export
+export
 targetProfileFor : ConcreteTarget -> TargetProfile
-targetProfileFor tid =
-  let redZone : Nat = case tid of
-        TgtMac _ => 128
-        TgtIos _ => 128
-        TgtX86 _ => 128
-        _        => 0
-      prefer256 = case tid of
-        TgtX86 Zen3 => True
-        _           => False
-      mits = case tid of
-        TgtMac _        => arm64Mitigations
-        TgtIos _        => arm64Mitigations
-        TgtArm64Linux _ => arm64Mitigations
-        TgtX86 _        => x86LinuxMitigations
-        _               => []
-  in MkTargetProfile tid (targetHardware tid) (targetFeatures tid) (targetDataLayout tid)
-       redZone (isDarwinTarget tid) prefer256 mits
+targetProfileFor tid = Profile (targetHardware tid) (targetFeatures tid)
+
+export (.hw) : TargetProfile -> HwTarget
+(.hw) (Profile hw _) = hw
+export (.features) : TargetProfile -> String
+(.features) (Profile _ text) = text
+export (.targetId) : TargetProfile -> ConcreteTarget
+(.targetId) tp = hwTargetId tp.hw
+export (.isDarwin) : TargetProfile -> Bool
+(.isDarwin) tp = isDarwinTarget tp.targetId
+export (.prefer256BitVec) : TargetProfile -> Bool
+(.prefer256BitVec) tp = tp.targetId == TgtX86 Zen3
+
+(.redZoneBytes) : TargetProfile -> Nat
+(.redZoneBytes) tp = case tp.targetId of
+  TgtMac _ => 128
+  TgtIos _ => 128
+  TgtX86 _ => 128
+  _        => 0
+
+(.mitigationFlags) : TargetProfile -> List String
+(.mitigationFlags) tp = case tp.targetId of
+  TgtX86 _ => ["-fcf-protection=full"]
+  t => if isArm64Target t then ["-mbranch-protection=standard"] else []
 
 public export
 cpuFlagsForTarget : TargetProfile -> String
@@ -279,7 +273,7 @@ usageText =
   ++ "  --trace, --dump-uir           Trace lowering or print the source graph\n"
   ++ "  --emit=request -o <path>      Write the canonical request and stop\n"
   ++ "  --save-request=<path>         Save the canonical request and continue\n"
-  ++ "  --target=<host|apple-m1..m6|apple-ipad|apple-iphone18-pro|aarch64-linux-4k|aarch64-linux-16k|zen3|zen4|zen5|metal-m2-max|metal-m5-ultra|sm_86|sm_100a|sm_120a|wasm64-unknown-unknown>\n"
+  ++ "  --target=<host|apple-m1..m6|apple-ipad|apple-iphone18-pro|aarch64-linux-4k|aarch64-linux-16k|zen3|zen4|zen5|" ++ joinBy "|" (map show allGpuProfiles) ++ "|wasm64-unknown-unknown>\n"
   ++ "  --emit=<exe|obj|llvm|asm|uir|metal|ptx>\n"
   ++ "  --emit-llvm, --emit-ir        Alias for --emit=llvm (single-module dump)\n"
   ++ "  --tool-processes=N            Positive tool budget for native links and link flags\n"
@@ -1117,7 +1111,7 @@ emitProgramBuiltIR tp rawName maxStackBytes maxFrameBytes =
                    else "c\"" ++ escapeLlvmBytes progName ++ "\""
   in unlines
        [ "source_filename = \"idris_rt_program_built\""
-       , "target datalayout = \"" ++ tp.dataLayout ++ "\""
+       , "target datalayout = \"" ++ targetDataLayout tp.targetId ++ "\""
        , "target triple = \"" ++ targetTriple tp.targetId ++ "\""
        , ""
        , "@__idris_prog_name = private unnamed_addr constant [" ++ show nameLen ++ " x i8] " ++ arrInit ++ ", align 1"

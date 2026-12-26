@@ -121,10 +121,10 @@ lowerForTarget p th = do
   assertOk (th.name ++ " plan") (planGpuKernel p ReqWarpReduce vk)
 
 emitViaMetalM2 : DecideTheorem -> Tested String
-emitViaMetalM2 th = lowerForTarget ProfMetalM2Max th >>= \sp => assertOk (th.name ++ " Metal M2") (emitMetal [sp])
+emitViaMetalM2 th = lowerForTarget (ProfMetal MetalM2) th >>= \sp => assertOk (th.name ++ " Metal M2") (emitMetal [sp])
 
 emitViaPtxSm86 : DecideTheorem -> Tested String
-emitViaPtxSm86 th = lowerForTarget ProfPtxSm86 th >>= \sp => assertOk (th.name ++ " PTX sm_86") (map (.ptxSource) (emitPTX PtxSm86 [sp]))
+emitViaPtxSm86 th = lowerForTarget (ProfPtx PtxSm86) th >>= \sp => assertOk (th.name ++ " PTX sm_86") (map (.ptxSource) (emitPTX PtxSm86 [sp]))
 
 checkLoweredEvalParity : String -> DecideTheorem -> Tested String
 checkLoweredEvalParity lbl th = do
@@ -145,8 +145,8 @@ checkTheoremCodegen th =
   in case [| (emitViaMetalM2 th, emitViaPtxSm86 th) |] of
        Left why => [Left why]
        Right (msl, p86) =>
-         let certM = mkDecideCertificate th (TgtMetal MetalM2) msl rawExpect 120
-             certP = mkDecideCertificate th (TgtPtx PtxSm86) p86 rawExpect 95
+         let certM = mkDecideCertificate th (TgtGpu (ProfMetal MetalM2)) msl rawExpect 120
+             certP = mkDecideCertificate th (TgtGpu (ProfPtx PtxSm86)) p86 rawExpect 95
          in [ assertEq  (th.name ++ " Metal M2 balanced braces") True (balancedBraces msl)
             , assertHas (th.name ++ " Metal M2") ("kernel void decide_" ++ th.name) msl
             , assertHas (th.name ++ " Metal M2") "simd_min(" msl

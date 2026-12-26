@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Unified NVIDIA PTX (`sm_86` / `sm_100a` / `sm_120a`) warp and CTA reductions.
+||| PTX warp and CTA reductions.
 ||| The shared extractor supplies the full ordered prelude, lane body and single-writer postlude.
 module UOp.Emit.PTX.Reduce
 

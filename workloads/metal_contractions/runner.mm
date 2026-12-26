@@ -1,20 +1,18 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// Apple Metal 3.2 verification & benchmark harness for idris-llvm GPU contractions,
+// Apple Metal verification & benchmark harness for idris-llvm GPU contractions,
 // GeGLU epilogues, online softmax, row reductions, 1-pass and 2-stage fused vocab
 // reductions, blocked-64 weight packing, sparse top-64 gather-dot, and rotated
 // 14-step > 48 MiB SLC cold-DRAM sustained benchmarks.
 //
-// Compiles every runtime manifest shader live with MTLLanguageVersion3_2 +
-// MTLMathModeSafe, verifies outputs against an independent CPU FP64/FP32 oracle,
+// Uses the device host's Metal options and an independent CPU FP64/FP32 oracle,
 // records strictly separated monotonic wall elapsed (`steady_clock`) and hardware
 // GPU timestamps (`GPUEndTime - GPUStartTime`) with exact run completion counts,
 // defaults to continuous dispatch (`--pace-ms 0`; optional `--pace-ms <N>` labels
 // paced runs explicitly), and tracks exact macOS physical footprint
 // (`TASK_VM_INFO.phys_footprint` + `RUSAGE_INFO_V4.ri_lifetime_max_phys_footprint`).
 
-#import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
+#include "../../packages/device-hosts/Ml/MetalAdmission.h"
 
 #include <libproc.h>
 #include <mach/mach.h>
@@ -48,6 +46,8 @@
 namespace {
 
 using Clock = std::chrono::steady_clock;
+// The separate family catalog has no physical execution rows here.
+constexpr std::string_view liveProfile = "metal-m2-max";
 
 // ---------------------------------------------------------------------------
 // 1. Closed Boundary Types (Parse Once at manifest.tsv Boundary)
@@ -2993,19 +2993,17 @@ CompiledShader compileMetalShader(id<MTLDevice> dev,
   std::ostringstream ss;
   ss << ifs.rdbuf();
   const std::string src = ss.str();
+  if (!src.starts_with("// " + std::string(liveProfile) + "\n")) {
+    std::cerr << "runner: wrong Metal profile in " << metalPath << "\n";
+    std::exit(2);
+  }
   cs.metaNote = extractShaderMetaNote(src);
 
   const auto c0 = Clock::now();
-  MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-  if (@available(macOS 15.0, *)) {
-    opts.languageVersion = MTLLanguageVersion3_2;
-    opts.mathMode = MTLMathModeSafe;
-  } else {
-    opts.languageVersion = MTLLanguageVersion3_1;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    opts.fastMathEnabled = NO;
-#pragma clang diagnostic pop
+  MTLCompileOptions *opts = idrisMetalOptions();
+  if (!opts) {
+    std::cerr << "runner: Metal 4 compiler options unavailable\n";
+    std::exit(2);
   }
 
   NSError *compErr = nil;
@@ -4640,8 +4638,9 @@ int main(int argc, char **argv) {
   verifyLaunchBoundaryContract();
 
   id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-  if (!dev) {
-    std::cerr << "runner: fatal: no Metal GPU device available\n";
+  const char *target = dev ? idrisMetalFacts(dev).target : nullptr;
+  if (!target || liveProfile != target) {
+    std::cerr << "runner: expected a reviewed " << liveProfile << " device with Metal 4\n";
     return 2;
   }
   id<MTLCommandQueue> queue = [dev newCommandQueue];

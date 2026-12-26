@@ -231,8 +231,9 @@ empty_cmd=seal('empty.gpup',empty)
 empty_log=run(empty_cmd+['--prepare','--output','out=empty.bin'])
 assert 'no GPU submission' in empty_log and '[call ' not in empty_log
 assert Path('empty.bin').read_bytes()==b''
-run(seal('empty-m5.gpup',dict(empty,family=19,profile=2))+['--output','out=keep'],
-    1,'why=device_unsupported')
+for family,profile in [(26,6),(27,7)]:
+    run(seal('empty-other.gpup',dict(empty,family=family,profile=profile))+['--output','out=keep'],
+        1,'why=device_unsupported')
 # For missing paths the filesystem decides both case and canonical equivalence.
 two=plan([storage(x,4,size=0) for x in ('a','b')],
          [dict(view(i,2),rows=0) for i in range(2)],[],[],[0,1])
@@ -412,10 +413,11 @@ q['dispatches'][-1]['x']=1025
 run(seal('bad.gpup',q)+['--prepare',*args3[:2],'--stream-out','y=absent',*args3[4:]],
     1,'why=threadgroup_exceeded')
 assert not Path('absent').exists()
-q=deepcopy(p)
-q.update(family=19,profile=2)
-reject(q,'why=device_unsupported')
-for change in [dict(profile=0),dict(family=21),dict(profile=2),dict(family=17),dict(language=3),dict(wire=17)]:
+for family,profile in [(26,6),(27,7)]:
+    q=deepcopy(p)
+    q.update(family=family,profile=profile)
+    reject(q,'why=device_unsupported')
+for change in [dict(family=19,profile=2),dict(profile=0),dict(family=21),dict(profile=2),dict(family=17),dict(language=3),dict(wire=17)]:
     q=deepcopy(p)
     q.update(change)
     reject(q,'wrong GPU profile')

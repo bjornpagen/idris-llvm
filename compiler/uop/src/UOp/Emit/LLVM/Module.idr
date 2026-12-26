@@ -225,12 +225,10 @@ drainModuleWithNameST mod srcName = do
   sec4 <- drainBackST mod.helperFns (\_, body, acc => pure ("\n" :: body :: acc)) sec5
   sec3 <- drainPrefixed mod.externDecls (\_, line, acc => line :: "\n" :: acc) sec4
   sec2 <- drainPrefixed mod.globals (\_, line, acc => line :: "\n" :: acc) sec3
-  let (triple, dl) = if mod.opts.emitNvptxIr
-                       then (targetTriple (TgtPtx PtxSm86), targetDataLayout (TgtPtx PtxSm86))
-                       else (targetTriple mod.opts.target.targetId, mod.opts.target.dataLayout)
+  let tid = mod.opts.target.targetId
   pure (fastUnlines [ "source_filename = \"" ++ escapeLlvmString srcName ++ "\""
-                    , "target datalayout = \"" ++ dl ++ "\""
-                    , "target triple = \"" ++ triple ++ "\"" ] :: sec2)
+                    , "target datalayout = \"" ++ targetDataLayout tid ++ "\""
+                    , "target triple = \"" ++ targetTriple tid ++ "\"" ] :: sec2)
 
 public export
 renderModuleST : ModCtx s -> ST s (List String)

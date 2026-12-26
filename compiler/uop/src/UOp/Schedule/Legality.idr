@@ -31,7 +31,7 @@ natEqZeroSound Z     _ = Refl
 natEqZeroSound (S _) h = absurd h
 
 public export
-data RequiredFact = SubgroupWidth | StaticShared | PsoThreads | PtxRegisters | DynamicOptIn
+data RequiredFact = CompiledProfile | RegisterLimits | DynamicOptIn
 
 public export
 data LegalErr
@@ -64,6 +64,8 @@ data LegalErr
   | ErrUnsupportedFence
   | ErrGridSpinForbidden
   | ErrUnknownPostCompile RequiredFact
+  | ErrCompiledProfileMismatch GpuProfileId GpuProfileId
+  | ErrUnboundGrid
   | ErrSubgroupMismatch Nat Nat
 
 public export
@@ -97,11 +99,11 @@ Show LegalErr where
   show ErrUnsupportedFence              = "device or system fence unsupported on this profile"
   show ErrGridSpinForbidden              = "cross-block grid spin wait forbidden (unscheduled blocks cannot progress)"
   show (ErrUnknownPostCompile what)      = "launch clearance requires post-compile fact: " ++ case what of
-    SubgroupWidth => "subgroup width"
-    StaticShared => "compiled static shared bytes"
-    PsoThreads => "Metal PSO maxTotalThreadsPerThreadgroup"
-    PtxRegisters => "ptxas registers/thread"
+    CompiledProfile => "loaded GPU profile"
+    RegisterLimits => "SM register limits"
     DynamicOptIn => "CUDA dynamic shared opt-in attribute"
+  show (ErrCompiledProfileMismatch p got) = "expected " ++ show p ++ ", loaded " ++ show got
+  show ErrUnboundGrid                    = "launch requires a bound nonempty grid"
   show (ErrSubgroupMismatch got expW)    = "compiled subgroup width " ++ show got ++ " /= expected " ++ show expW
 
 ||| Exact 2D warp participation rule: a 2D block `(bx, by)` has uniform 32-lane
@@ -205,30 +207,30 @@ Eq StaticBill where
         && a.clusterBlocks == b.clusterBlocks && a.bufferSlots == b.bufferSlots
         && a.grid == b.grid
 
-public export
-record PostCompileFacts where
-  constructor MkPostCompileFacts
-  compiledRegsPerThread         : CompileFact Nat
-  compiledStaticSharedBytes     : CompileFact Nat
-  pipelineMaxThreadsPerGroup    : CompileFact Nat
-  driverDynamicSharedOptInBytes : CompileFact Nat
-  observedSubgroupWidth         : CompileFact Nat
+||| The host identifies the loaded artifact. Its observations belong to
+||| one exact profile, even when two profiles share every resource limit.
+export
+data PostCompileFacts = NoCompilation
+                      | MetalPipeline MetalTier Nat Nat Nat
+                      | PtxFunction PtxTier Nat Nat Nat Nat (CompileFact Nat)
 
-public export
-unknownPostCompile : PostCompileFacts
-unknownPostCompile =
-  MkPostCompileFacts UnknownPostCompile UnknownPostCompile UnknownPostCompile UnknownPostCompile UnknownPostCompile
+export unknownPostCompile : PostCompileFacts
+unknownPostCompile = NoCompilation
 
-||| Exact 4-sub-partition NVIDIA block register cap:
-||| `min maxRegsPerThread (natDiv 64 (natCeilDiv warpsPerBlock subPartitions) * regGranularity)`.
-||| E.g., for 9 warps/block on GA102/GB20x: `ceil(9/4)=3`, `floor(64/3)*8 = 21*8 = 168`.
+export metalPipeline : MetalTier -> (width, staticBytes, maxThreads : Nat) -> PostCompileFacts
+metalPipeline = MetalPipeline
+
+export ptxFunction : PtxTier -> (width, staticBytes, maxThreads, registers : Nat) ->
+                     (dynamicOptIn : CompileFact Nat) -> PostCompileFacts
+ptxFunction = PtxFunction
+
+||| Allocate whole register granules in the busiest 32-lane warp partition.
 public export
 ptxMaxRegsForWarps : SmLimits -> Nat -> Nat
 ptxMaxRegsForWarps sm Z = sm.maxRegsPerThread
 ptxMaxRegsForWarps sm warps =
-  let perSub = max 1 (natCeilDiv warps sm.subPartitions)
-      regUnitsPerSub = natDiv (natDiv sm.regsPerSm (sm.subPartitions * 32)) sm.regGranularity
-  in min sm.maxRegsPerThread (natDiv regUnitsPerSub perSub * sm.regGranularity)
+  let chunk = sm.subPartitions * natCeilDiv warps sm.subPartitions * 32 * sm.regGranularity
+  in min sm.maxRegsPerThread (natDiv sm.regsPerSm chunk * sm.regGranularity)
 
 isPow2Range : Nat -> Nat -> Nat -> Bool
 isPow2Range lo hi n = n >= lo && n <= hi && (let u : Bits64 = cast n in (u .&. (u - 1)) == 0)
@@ -292,60 +294,54 @@ admitStaticBill p b = do
           when (gz * b.blockZ > cap) (Left (ErrGridLimitOverflow (gz * b.blockZ) cap))
   Right (MkStaticAdmitted p b)
 
-||| Discharge post-compile facts from `ptxas`/CUDA driver or `MTLComputePipelineState`.
-||| Refuses `UnknownPostCompile` for every required fact — estimates never clear a launch.
+||| A static bill without a nonempty bound grid is never a submission.
 export
 clearForLaunch : (p : GpuProfileId) -> {0 bill : StaticBill} -> StaticAdmitted p bill ->
                  (facts : PostCompileFacts) -> Either LegalErr (LaunchCleared p bill facts)
 clearForLaunch p (MkStaticAdmitted _ b) f = do
-  let lim = gpuLimits p
-      th  = b.blockX * b.blockY * b.blockZ
-  Known obsSub <- pure f.observedSubgroupWidth
-    | UnknownPostCompile => Left (ErrUnknownPostCompile SubgroupWidth)
-  when (obsSub /= lim.group.subgroupWidth) (Left (ErrSubgroupMismatch obsSub lim.group.subgroupWidth))
-  Known compStatic <- pure f.compiledStaticSharedBytes
-    | UnknownPostCompile => Left (ErrUnknownPostCompile StaticShared)
-  case lim.shared of
-    MetalTgLim maxTg _ => do
-      Known psoMaxTh <- pure f.pipelineMaxThreadsPerGroup
-        | UnknownPostCompile => Left (ErrUnknownPostCompile PsoThreads)
-      when (th > psoMaxTh) (Left (ErrThreadsOverflow th psoMaxTh))
-      let tot = compStatic + b.dynamicSharedBytes
-      when (tot > maxTg) (Left (ErrSharedOverflow tot maxTg))
-    PtxSharedLim _ maxOptIn maxStatic _ _ => do
-      Known regs <- pure f.compiledRegsPerThread
-        | UnknownPostCompile => Left (ErrUnknownPostCompile PtxRegisters)
-      case lim.sm of
-        Nothing => Right ()
-        Just sm => do
-          let warps = max 1 (natCeilDiv th lim.group.subgroupWidth)
-              cap   = ptxMaxRegsForWarps sm warps
-          when (regs > cap) (Left (ErrRegsOverflow regs cap))
-      when (compStatic > maxStatic) (Left (ErrSharedOverflow compStatic maxStatic))
-      let tot = compStatic + b.dynamicSharedBytes
-      when (tot > maxOptIn) (Left (ErrSharedOverflow tot maxOptIn))
-      when (tot > maxStatic) $ do
-        Known optIn <- pure f.driverDynamicSharedOptInBytes
-          | UnknownPostCompile => Left (ErrUnknownPostCompile DynamicOptIn)
-        when (tot > optIn) (Left (ErrDynamicSharedNotOptedIn tot optIn))
+  case f of
+    NoCompilation => Left (ErrUnknownPostCompile CompiledProfile)
+    MetalPipeline tier w fixed cap => common (ProfMetal tier) w fixed cap
+    PtxFunction tier w fixed cap regs opt => do
+      common (ProfPtx tier) w fixed cap
+      let Just sm = lim.sm | Nothing => Left (ErrUnknownPostCompile RegisterLimits)
+          limit = ptxMaxRegsForWarps sm (natCeilDiv threads w)
+      when (regs > limit) (Left (ErrRegsOverflow regs limit))
+      -- The combined footprint triggers opt-in. The attribute covers dynamic bytes alone.
+      when (fixed + b.dynamicSharedBytes > maxStaticSharedOf lim.shared) $ do
+        Known allowed <- pure opt | UnknownPostCompile => Left (ErrUnknownPostCompile DynamicOptIn)
+        when (b.dynamicSharedBytes > allowed) (Left (ErrDynamicSharedNotOptedIn b.dynamicSharedBytes allowed))
   Right (MkLaunchCleared p b f)
+  where
+    lim : GpuLimits
+    lim = gpuLimits p
+    threads : Nat
+    threads = b.blockX * b.blockY * b.blockZ
+    common : GpuProfileId -> Nat -> Nat -> Nat -> Either LegalErr ()
+    common actual w fixed cap = do
+      when (actual /= p) (Left (ErrCompiledProfileMismatch p actual))
+      Just (S _, S _, S _) <- pure b.grid | _ => Left ErrUnboundGrid
+      when (w /= lim.group.subgroupWidth) (Left (ErrSubgroupMismatch w lim.group.subgroupWidth))
+      when (threads > cap) (Left (ErrThreadsOverflow threads cap))
+      -- The admitted bill already bounds both static and combined storage.
+      when (fixed > b.staticSharedBytes) (Left (ErrSharedOverflow fixed b.staticSharedBytes))
 
-||| Derive active blocks/SM only when exact post-compile facts are `Known`.
+||| Resource upper bound for a cleared PTX block, never measured occupancy.
 export
 deriveSmOccupancy : (p : GpuProfileId) -> StaticBill -> PostCompileFacts -> CompileFact Nat
-deriveSmOccupancy p b f = case (gpuLimits p).sm of
-  Nothing => UnknownPostCompile
-  Just sm => case (f.compiledRegsPerThread, f.compiledStaticSharedBytes) of
-    (Known regs, Known compSt) =>
-      let th      = max 1 (b.blockX * b.blockY * b.blockZ)
-          warps   = max 1 (natCeilDiv th (gpuLimits p).group.subgroupWidth)
-          limW    = natDiv sm.maxWarpsPerSm warps
-          limR    = if regs == 0 then limW else natDiv sm.regsPerSm (max 1 (warps * 32 * regs))
-          smCap   = case (gpuLimits p).shared of PtxSharedLim s _ _ _ _ => s; MetalTgLim s _ => s
-          totS    = compSt + b.dynamicSharedBytes
-          limS    = if totS == 0 then limW else natDiv smCap totS
-      in Known (min limW (min limR limS))
-    _ => UnknownPostCompile
+deriveSmOccupancy p b f@(PtxFunction _ w fixed _ regs _) =
+  let Right adm = admitStaticBill p b | _ => UnknownPostCompile
+      Right _ = clearForLaunch p adm f | _ => UnknownPostCompile
+      lim = gpuLimits p
+      Just sm = lim.sm | _ => UnknownPostCompile
+      PtxSharedLim cap _ _ _ _ = lim.shared | _ => UnknownPostCompile
+      warps = natCeilDiv (b.blockX * b.blockY * b.blockZ) w
+      limW = natDiv sm.maxWarpsPerSm warps
+      limR = if regs == 0 then limW else natDiv sm.regsPerSm (warps * w * regs)
+      totalBytes = fixed + b.dynamicSharedBytes
+      limS = if totalBytes == 0 then limW else natDiv cap totalBytes
+  in Known (min limW (min limR limS))
+deriveSmOccupancy _ _ _ = UnknownPostCompile
 
 -- 3. Closed Numeric Legality & Unified Contraction Schedule Checking
 
@@ -423,20 +419,19 @@ contractionGeometry p s =
             && divides (s.sgM * lim.mmaM) s.tileM
             && divides (s.sgN * lim.mmaN) s.tileN
             && divides lim.mmaK s.tileK
-      metal = gpuBackend p == BackendMetal && mma && not staged && not s.useXorSwizzle &&
+      metal = mma && not staged && not s.useXorSwizzle &&
               s.pipelineStages == 1 && s.smemPadElems == 0 && s.tmemCols == 0
-  in case s.tileKind of
-       TileCpuRegBlock      => False
-       TileScalarExact      => not staged && s.threadsX == s.tileN && s.threadsY == s.tileM
-       TileSimdgroupMma     => metal
-       TileMetal4Coop       => metal && lim.supportsMetal4Coop &&
+  in case (p, s.tileKind) of
+       (_, TileScalarExact) => not staged && s.threadsX == s.tileN && s.threadsY == s.tileM
+       (ProfMetal _, TileSimdgroupMma) => metal
+       (ProfMetal (MetalFamily _), TileMetal4Coop) => metal &&
          elem (s.tileM, s.tileN, s.threadsX) [(32,32,128), (64,64,128), (64,128,256), (128,128,256)]
-       TileAmpereMma        => p == ProfPtxSm86 && mma
-       TileBlackwellTcgen05 => lim.supportsTcgen05 && mma && s.tileM == 128 && s.tileN == 64 &&
+       (ProfPtx PtxSm86, TileAmpereMma) => mma
+       (ProfPtx (PtxBlackwell _), TileBlackwellTcgen05) => mma && s.tileM == 128 && s.tileN == 64 &&
          s.tileK == 16 && s.threadsX == 128 && s.tmemCols == 64 && s.stageLhsSmem &&
          s.stageRhsSmem && not s.useXorSwizzle && s.smemPadElems == 0 && s.pipelineStages == 1
          && not s.dynamicSharedOptIn
-       TileBlackwellWarpMma => p == ProfPtxSm120a && mma
+       _ => False
 
 public export
 contractionStaticBill : GpuProfileId -> ContractionDesc -> ContractionSchedule -> StaticBill
@@ -468,8 +463,7 @@ export
 checkContractionSchedule : (p : GpuProfileId) -> (desc : ContractionDesc) -> (seed : Bits32) ->
                            (sched : ContractionSchedule) -> Either LegalErr (ValidContractionSchedule p desc)
 checkContractionSchedule p desc seed sched = do
-  let lim    = gpuLimits p
-      staged = sched.stageLhsSmem || sched.stageRhsSmem
+  let staged = sched.stageLhsSmem || sched.stageRhsSmem
       expSh  = contractionSharedBytes p desc sched
   when (sched.tileM == 0 || sched.tileN == 0 || sched.tileK == 0) (Left (ErrBadTileFactor 0))
   when (isMmaTileKind sched.tileKind && mmaInputBytes p desc sched.tileKind == 0)
@@ -477,7 +471,7 @@ checkContractionSchedule p desc seed sched = do
   when (sched.pipelineStages == 0 || sched.pipelineStages > 4)
        (Left (ErrBadPipelineStages sched.pipelineStages))
   when (sched.pipelineStages > 1 && not staged) (Left ErrDoubleBufferNeedsShared)
-  when (sched.pipelineStages > 1 && not lim.supportsCpAsync) (Left ErrCpAsyncUnsupported)
+  when (sched.pipelineStages > 1 && gpuBackend p /= BackendPTX) (Left ErrCpAsyncUnsupported)
   let Yes shEq = decEq sched.sharedBytes (contractionSharedBytes p desc sched) | No _ => Left (ErrSharedMismatch sched.sharedBytes expSh)
   let IsTrue geom = decideBool (contractionGeometry p sched)
         | IsFalse _ => Left (ErrContractionGeometry sched.tileKind sched.threadsX sched.threadsY)

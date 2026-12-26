@@ -252,7 +252,24 @@ struct KernelSpec {
   std::vector<KernelIdx> depends_on;
 };
 
-enum class Profile : uint8_t { M2Max=1, M5Ultra, Sm86, Sm100a, Sm120a };
+enum class Profile : uint8_t { M2Max=1, Sm86=3, Sm100a=4, Apple10=6, Apple11=7, Sm103a=8 };
+struct Product {
+  Profile profile;
+  uint8_t target, language, features;
+  std::string_view name;
+};
+inline constexpr Product products[]{
+    {Profile::M2Max,  16, 1,  5, "metal-m2-max"},
+    {Profile::Apple10,26, 1,  7, "metal-apple10"},
+    {Profile::Apple11,27, 1,  7, "metal-apple11"},
+    {Profile::Sm86,   21, 2,  5, "nvidia-ampere-86"},
+    {Profile::Sm100a, 22, 3, 29, "nvidia-blackwell-100"},
+    {Profile::Sm103a, 28, 4, 29, "nvidia-blackwell-103"},
+};
+constexpr const Product* productFor(Profile p) {
+  for (const auto& product : products) if (product.profile == p) return &product;
+  return nullptr;
+}
 struct ExtentLaw { uint64_t minimum, maximum, multiple; };
 struct IndexLaw { AllocIdx alloc; bool csr; uint64_t limit; };
 

@@ -79,8 +79,9 @@ addRowChunk : String -> Nat -> PtxState -> PtxState
 addRowChunk _ Z = id
 addRowChunk r n = op3 "add.u32" r r (show n)
 
-emitWarpPlan : PtxKernelHeader profile -> CheckedContraction profile -> AmperePacking -> PtxState -> Either PtxFault PtxState
-emitWarpPlan hdr tile p st0 = do
+emitWarpMma : PtxKernelHeader (ProfPtx PtxSm86) -> CheckedContraction (ProfPtx PtxSm86) ->
+              AmperePacking -> Either PtxFault (PtxLaunchPlan (ProfPtx PtxSm86), PtxState)
+emitWarpMma hdr tile p = do
   let RhsStrided tr ldB = tile.rhsStorage | _ => Left (PtxStrides tile.rhsStorage)
   unless (tile.lhsStride == tile.inner && ldB == (if tr then tile.inner else tile.cols) &&
           tile.outStride == tile.cols && natMod tile.inner 8 == 0 && (tr || natMod tile.cols 8 == 0))
@@ -91,7 +92,7 @@ emitWarpPlan hdr tile p st0 = do
   aid <- operand hdr tile.desc.lhsSlot
   bid <- operand hdr tile.desc.rhsSlot
   cid <- operand hdr tile.desc.outBufSlot
-  st1 <- loadValidatedParamsP hdr st0
+  st1 <- loadValidatedParamsP hdr initPtxState
   rdA <- lookupRegP st1 aid
   rdB <- lookupRegP st1 bid
   rdC <- lookupRegP st1 cid
@@ -265,15 +266,9 @@ emitWarpPlan hdr tile p st0 = do
                $ op3 "add.u32" rR0 rR0 rGrp
                $ op3 "add.u32" rR0 rWm (show (mi * 16)) s
         in stAcc rR1 rC1 c3 $ stAcc rR1 rC0 c2 $ stAcc rR0 rC1 c1 $ stAcc rR0 rC0 c0 sa
-  Right (insn "ret;" (foldl storeTile s65 accs))
-
-emitWarpMma : PtxKernelHeader p -> CheckedContraction p -> AmperePacking -> Either PtxFault (PtxLaunchPlan p, PtxState)
-emitWarpMma hdr m plan = do
-  state <- emitWarpPlan hdr m plan initPtxState
-  let stages = m.sched.pipelineStages
-      slabs = [Reserve LeftStages (stages * plan.stageBA), Reserve RightStages (stages * plan.stageBB)]
-      launch = MkPtxLaunchPlan hdr slabs 16 (RemMmaCpAsyncZeroFill m.sched.tileN m.sched.tileK)
-  Right (launch, state)
+  let slabs = [Reserve LeftStages (stages * p.stageBA), Reserve RightStages (stages * p.stageBB)]
+      launch = MkPtxLaunchPlan hdr slabs 16 (RemMmaCpAsyncZeroFill sc.tileN sc.tileK)
+  Right (launch, insn "ret;" (foldl storeTile s65 accs))
 
 -- Only a complete session can hand back instructions. Warp 0 allocates
 -- and frees the CTA's columns. Lane 0 issues, all four warps await the
@@ -335,7 +330,7 @@ stageOperand lhs tr height stride src st =
     , "setp.lt.u32 %again, %idx, " ++ end ++ ";", "@%again bra.uni " ++ loop ++ ";"
     ]
 
-multiply : CheckedContraction ProfPtxSm100a -> Bool -> Nat -> String -> String ->
+multiply : CheckedContraction (ProfPtx (PtxBlackwell arch)) -> Bool -> Nat -> String -> String ->
            Session Allocated -> Session Complete
 multiply m tr ldB a b (Reserved s) =
   let sa = stageOperand True False m.rows m.lhsStride a s
@@ -351,7 +346,7 @@ multiply m tr ldB a b (Reserved s) =
     , "setp.lt.u64 %again, %k, " ++ show m.inner ++ ";", "@%again bra.uni next_k;"
     ]
 
-readOutput : CheckedContraction ProfPtxSm100a -> String -> Session Complete -> Session Drained
+readOutput : CheckedContraction (ProfPtx (PtxBlackwell arch)) -> String -> Session Complete -> Session Drained
 readOutput m c (Finished st) = Consumed $ writeOps st
   [ "and.b32 %team, %lane, 96;", "shl.b32 %team, %team, 16;", "add.u32 %team, %team, %tm;"
   , "cvt.u64.u32 %x, %lane;", "add.u64 %x, %x, %m;", "setp.lt.u64 %valid, %x, " ++ show m.rows ++ ";"
@@ -371,8 +366,8 @@ release (Consumed st) = writeOps st
   , "@%first tcgen05.dealloc.cta_group::1.sync.aligned.b32 %tm, 64;", "}", "ret;"
   ]
 
-emitTcGen05 : PtxKernelHeader ProfPtxSm100a -> CheckedContraction ProfPtxSm100a -> TcGen05Packing ->
-              Either PtxFault (PtxLaunchPlan ProfPtxSm100a, PtxState)
+emitTcGen05 : PtxKernelHeader (ProfPtx (PtxBlackwell arch)) -> CheckedContraction (ProfPtx (PtxBlackwell arch)) ->
+              TcGen05Packing -> Either PtxFault (PtxLaunchPlan (ProfPtx (PtxBlackwell arch)), PtxState)
 emitTcGen05 hdr m plan = do
   let RhsStrided tr ldB = m.rhsStorage | _ => Left (PtxStrides m.rhsStorage)
   unless (natMod m.inner 16 == 0 && m.outStride >= m.cols && plan.tmemCols == 64 &&
@@ -392,7 +387,6 @@ emitTensorMma : PtxKernelHeader p -> CheckedContraction p -> Either PtxFault (Pt
 emitTensorMma hdr m = do
   let CkDenseSingle = m.kind | _ => Left (PtxEpilogue m.kind)
   case m.engine of
-    AmpereMatrix plan        => emitWarpMma hdr m plan
-    BlackwellWarpMatrix plan => emitWarpMma hdr m plan
-    TcGen05Matrix plan       => emitTcGen05 hdr m plan
+    AmpereMatrix plan => emitWarpMma hdr m plan
+    TcGen05Matrix plan => emitTcGen05 hdr m plan
     _ => Left PtxEngine

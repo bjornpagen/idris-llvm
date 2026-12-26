@@ -43,12 +43,14 @@ record LlvmEmitOptions where
   target         : TargetProfile
   checkedRuntime : Bool
   optimize       : Bool
-  emitNvptxIr    : Bool
   debugInfo      : Bool
   programName    : String
   rustImports    : RustRegistry
   profileHints   : ProfileHints
   frameRoles     : FnFacts FrameRole
+
+export (.emitNvptxIr) : LlvmEmitOptions -> Bool
+(.emitNvptxIr) opts = hwBackend opts.target.hw == BackendPTX
 
 -- 2. Closed LLVM IR Type & Value Representations
 
@@ -119,26 +121,26 @@ llvmIntrSuffix t           = showLlvmTy t
 
 mutual
   llvmTyFuel : Nat -> LayoutTable -> Ty -> LlvmTy
-  llvmTyFuel Z _ _ = lPtr
-  llvmTyFuel (S k) lays t = case t of
+  llvmTyFuel Z _ (TSum _) = lPtr
+  llvmTyFuel (S k) lays (TSum sid) = case findSum sid lays of
+    Just si => case si.repr of
+      SLZeroWord                   => lI8
+      SLPureEnum nc                => LInt (enumBits nc)
+      SLNullPtrOption _ _ _ pty    => if pty == TBig then lI64 else lPtr
+      SLScalarNiche _ _ _ _ nw _   => LInt (widthBits nw)
+      SLScalarEither _ _ _ _ _ w _ => LInt (widthBits w)
+      SLBitPacked _ w _            => LInt (widthBits w)
+      SLInlineProd slots _         => LStruct False (llvmTyListFuel k lays (map snd slots))
+      SLInlineOption _ _ slots _   => LStruct False (lI8 :: llvmTyListFuel k lays (map snd slots))
+      SLInlineEither t0 _ _ _ _    => LStruct False [lI8, llvmTyFuel k lays t0]
+      _                            => lPtr
+    Nothing => lPtr
+  llvmTyFuel k lays t = case t of
     TUnit => lI8; TBool => lI1; TInt w _ => LInt (widthBits w)
     TF64 => lF64; TF32 => lF32; TF16 => lF16; TBF16 => lBF16
     TF8E4M3 => lI8; TF8E5M2 => lI8; TPacked4 _ => lI8
     TVec n el => LVec n (llvmTyFuel k lays el)
     TChar => lI32; TFin b => LInt (widthBits (finBoundWidth b)); TBig => lI64; TBuilder => lBuilderTy
-    TSum sid => case findSum sid lays of
-      Just si => case si.repr of
-        SLZeroWord                   => lI8
-        SLPureEnum nc                => LInt (enumBits nc)
-        SLNullPtrOption _ _ _ pty    => if pty == TBig then lI64 else lPtr
-        SLScalarNiche _ _ _ _ nw _   => LInt (widthBits nw)
-        SLScalarEither _ _ _ _ _ w _ => LInt (widthBits w)
-        SLBitPacked _ w _            => LInt (widthBits w)
-        SLInlineProd slots _         => LStruct False (llvmTyListFuel k lays (map snd slots))
-        SLInlineOption _ _ slots _  => LStruct False (lI8 :: llvmTyListFuel k lays (map snd slots))
-        SLInlineEither t0 _ _ _ _   => LStruct False [lI8, llvmTyFuel k lays t0]
-        _                           => lPtr
-      Nothing => lPtr
     TProd []  => lI8
     TProd els => LStruct False (llvmTyListFuel k lays els)
     _ => lPtr

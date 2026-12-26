@@ -235,12 +235,12 @@ ro slot dt n = BufferArg slot ParamReadOnly (TLArray 1 (elemTyOf dt)) (n * (if d
 rw : Nat -> ElemDType -> Nat -> LaunchArg
 rw slot dt n = BufferArg slot ParamReadWrite (TLArray 1 (elemTyOf dt)) (n * (if dt == EF16 then 2 else 4))
 
-prepare : String -> String -> KernelSource -> List LaunchArg -> PlanRequest ProfMetalM2Max ->
+prepare : String -> String -> KernelSource -> List LaunchArg -> PlanRequest (ProfMetal MetalM2) ->
           Nat -> Nat -> Nat -> Bits64 -> Double -> Double -> String ->
           Bool -> Bits64 -> Double -> Either String EmittedPlan
 prepare kind dt fg args req m n k seed a b ops half ulps eps = do
-  vk <- mapFst show (verifySource (gpuProfileTarget ProfMetalM2Max) fg)
-  spec <- mapFst show (planGpuKernel ProfMetalM2Max req vk)
+  vk <- mapFst show (verifySource (gpuProfileTarget (ProfMetal MetalM2)) fg)
+  spec <- mapFst show (planGpuKernel (ProfMetal MetalM2) req vk)
   bound <- mapFst show (bindLaunch spec args)
   let DispatchRun gx gy 1 tx ty 1 = boundGrid bound | _ => Left "expected nonempty 2D dispatch"
   msl <- mapFst show (emitMetal [boundSpec bound])

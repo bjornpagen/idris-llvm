@@ -27,14 +27,14 @@ import UOp.Types
 
 %default total
 
-data CrossFeat = CfSm86 | CfSm120a | CfSm100a | CfStrict | CfWarp | CfTensor
+data CrossFeat = CfSm86 | CfSm103a | CfSm100a | CfStrict | CfWarp | CfTensor
                | CfTransposed | CfBF16 | CfQuantMxfp4E8m0 | CfQuantFp8E4m3
                | CfQuantInt8Micro | CfSwizzleBankFree
 
 Finite CrossFeat where
   count = 12
   toFin CfSm86 = 0
-  toFin CfSm120a = 1
+  toFin CfSm103a = 1
   toFin CfSm100a = 2
   toFin CfStrict = 3
   toFin CfWarp = 4
@@ -46,7 +46,7 @@ Finite CrossFeat where
   toFin CfQuantInt8Micro = 10
   toFin CfSwizzleBankFree = 11
   fromFin 0 = CfSm86
-  fromFin 1 = CfSm120a
+  fromFin 1 = CfSm103a
   fromFin 2 = CfSm100a
   fromFin 3 = CfStrict
   fromFin 4 = CfWarp
@@ -58,7 +58,7 @@ Finite CrossFeat where
   fromFin 10 = CfQuantInt8Micro
   fromFin 11 = CfSwizzleBankFree
   toFrom CfSm86 = Refl
-  toFrom CfSm120a = Refl
+  toFrom CfSm103a = Refl
   toFrom CfSm100a = Refl
   toFrom CfStrict = Refl
   toFrom CfWarp = Refl
@@ -77,7 +77,7 @@ Eq CrossFeat where (==) = finiteEq
 
 Show CrossFeat where
   show CfSm86 = "sm86"
-  show CfSm120a = "sm120a"
+  show CfSm103a = "sm103a"
   show CfSm100a = "sm100a"
   show CfStrict = "strict"
   show CfWarp = "warp-mma"
@@ -96,7 +96,7 @@ record Product where
   m, n, k : Nat
 
 Show Product where
-  show c = targetCpuFlag (TgtPtx c.tier) ++ (if c.matrix then " matrix" else " strict")
+  show c = targetCpuFlag (TgtGpu (ProfPtx c.tier)) ++ (if c.matrix then " matrix" else " strict")
           ++ (if c.transposed then " NT" else " NN") ++ (if c.bf16 then " bf16 " else " f16 ")
           ++ show c.m ++ "x" ++ show c.n ++ "x" ++ show c.k
 
@@ -154,7 +154,7 @@ balancedBracesC s = go (unpack s) 0
 
 checkPtxStructural : Product -> (String -> String) -> Either String ()
 checkPtxStructural c mutate = do
-  let p = ptxProfile c.tier
+  let p = ProfPtx c.tier
       dt = if c.bf16 then PrecBF16F32 else PrecF16F32
       layout = if c.transposed then RhsTransposed else RhsNormal
       fp = if c.matrix then MkFpContract True True False False False else fpContractStrict
@@ -164,18 +164,18 @@ checkPtxStructural c mutate = do
       args : List LaunchArg
       args = [inp 1 (c.m*c.k), inp 2 (c.k*c.n), BufferArg 3 ParamReadWrite (TLArray 1 TF32) (4*c.m*c.n)]
   vk <- mapFst show (verifySource (gpuProfileTarget p) fg)
-  let other = if c.tier == PtxSm86 then ProfPtxSm100a else ProfPtxSm86
-  Left (PlanProfileError _) <- pure (planGpuKernel other ReqElement vk)
-    | _ => Left "verified kernel accepted by a different profile"
-  spec <- mapFst show (planGpuKernel (ptxProfile c.tier) (if c.matrix then ReqMatrixAuto else ReqElement) vk)
+  for_ (filter (/= c.tier) allPtxTiers) $ \other => case planGpuKernel (ProfPtx other) ReqElement vk of
+    Left (PlanProfileError _) => Right ()
+    _ => Left "verified kernel accepted by a different profile"
+  spec <- mapFst show (planGpuKernel (ProfPtx c.tier) (if c.matrix then ReqMatrixAuto else ReqElement) vk)
   bound <- mapFst show (bindLaunch spec args)
   emitted <- mapFst show (emitPTX c.tier [boundSpec bound])
   let [binding] = emitted.bindingPlans | _ => Left "missing or extra binding"
   let src = mutate emitted.ptxSource
-      dc = c.tier == PtxSm100a
+      dc = c.tier /= PtxSm86
       tc = c.matrix && dc
-      version = if c.tier == PtxSm86 then "8.0" else "8.7"
-      entry = ".version " ++ version ++ "\n.target " ++ targetCpuFlag (TgtPtx c.tier) ++ "\n.address_size 64\n"
+      version = case c.tier of PtxSm86 => "8.0"; PtxBlackwell Sm100a => "8.7"; PtxBlackwell Sm103a => "8.8"
+      entry = ".version " ++ version ++ "\n.target " ++ targetCpuFlag (TgtGpu (ProfPtx c.tier)) ++ "\n.address_size 64\n"
       body = filter (not . isPrefixOf "//") (map trim (lines src))
       has = flip isInfixOf (fastUnlines body)
       present : List String -> Bool
@@ -391,8 +391,8 @@ checkQuantOracle scaleDrift q =
 situationsOf : CrossTargetCase -> List (Situation CrossFeat)
 situationsOf c =
   let q = c.productCase
-      arch = case q.tier of PtxSm86 => CfSm86; PtxSm100a => CfSm100a; PtxSm120a => CfSm120a
-      engine = if q.matrix then (if q.tier == PtxSm100a then CfTensor else CfWarp) else CfStrict
+      arch = case q.tier of PtxSm86 => CfSm86; PtxBlackwell Sm100a => CfSm100a; PtxBlackwell Sm103a => CfSm103a
+      engine = if q.matrix then (if q.tier /= PtxSm86 then CfTensor else CfWarp) else CfStrict
       base = [arch,engine,CfQuantMxfp4E8m0,CfQuantFp8E4m3,CfQuantInt8Micro,CfSwizzleBankFree] ++
              (if q.transposed then [CfTransposed] else []) ++ (if q.bf16 then [CfBF16] else [])
   in map Single base ++ [Pair arch engine, Pair arch CfSwizzleBankFree]
@@ -416,8 +416,8 @@ pickVc xs = map (\i => index i xs) (genFin (S k))
 genCrossCase : Gen CrossTargetCase
 genCrossCase = do
   sw <- genSwarm {f = CrossFeat}
-  arch <- swarmChoice sw [CfSm86,CfSm120a,CfSm100a]
-  let tier = case arch of CfSm86 => PtxSm86; CfSm120a => PtxSm120a; _ => PtxSm100a
+  arch <- swarmChoice sw [CfSm86,CfSm103a,CfSm100a]
+  let tier = case arch of CfSm86 => PtxSm86; CfSm103a => PtxBlackwell Sm103a; _ => PtxBlackwell Sm100a
   matrix <- genBool
   tr <- genBool
   bf <- genBool
@@ -459,6 +459,9 @@ mutPtxDropBarrier = replaceFirstP "bar.sync 0;" ""
 mutPtxProfile : String -> String
 mutPtxProfile = replaceFirstP ".target sm_" ".target sm_9"
 
+mutPtxDialect : String -> String
+mutPtxDialect = replaceFirstP ".version 8.7" ".version 8.8"
+
 mutPtxRelease : String -> String
 mutPtxRelease = replaceFirstP "tcgen05.dealloc." "tcgen05.alloc."
 
@@ -478,6 +481,8 @@ crossTargetProperty =
             (\c => map (\_ => ()) (checkCrossCase mutPtxDropBarrier 0 0 c))
         , MkKill "wrong-target" "emitted target disagrees with the selected plan"
             (\c => map (\_ => ()) (checkCrossCase mutPtxProfile 0 0 c))
+        , MkKill "wrong-dialect" "one Blackwell target emitted in the dialect of the other"
+            (\c => map (\_ => ()) (checkCrossCase mutPtxDialect 0 0 c))
         , MkKill "unreleased-tmem" "completed MMA failed to release its columns"
             (\c => map (\_ => ()) (checkCrossCase mutPtxRelease 0 0 c))
         , MkKill "quant-e8m0-scale-drift"

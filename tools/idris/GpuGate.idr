@@ -2,6 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module GpuGate
 
+import Array.Gpu
 import Data.Buffer
 import Data.Either
 import Data.List
@@ -58,8 +59,7 @@ bounds (key :: dims) =
   else True
 bounds [] = True
 
--- Require the assembler dialect produced by the designated tier. In
--- particular sm_100a and sm_120a do not imply one another.
+-- Each architecture has one admitted assembler dialect.
 target : String -> Either String String
 target source = do
   text <- clean Code [] (unpack source)
@@ -68,8 +68,9 @@ target source = do
       count = \k => length (filter (== k) tokens)
   ([".version", isa] :: [".target", arch] :: [".address_size","64"] :: _) <- pure rows
     | _ => Left "missing canonical PTX header"
-  unless (elem (arch,isa) [("sm_86","8.0"),("sm_100a","8.7"),("sm_120a","8.7")] &&
-          all (\key => count key == 1) [".version",".target",".address_size"]) $
+  let Just tier = find (\t => ptxArch t == arch && ptxIsa t == isa) allPtxTiers
+        | Nothing => Left "unsupported or ambiguous PTX profile"
+  unless (all (\key => count key == 1) [".version",".target",".address_size"]) $
     Left "unsupported or ambiguous PTX profile"
   unless (count ".entry" > 0 && isInfixOf "{" text && balanced [] (unpack text)) $
     Left "missing .entry, quoted text or malformed PTX delimiters"
@@ -77,8 +78,8 @@ target source = do
   let req = filter (isPrefixOf [".reqntid"]) rows
   unless (length req == count ".entry" && length req == count ".reqntid" &&
           count ".maxntid" == 0 && all bounds req) $ Left "invalid .reqntid"
-  when (arch == "sm_86" && isInfixOf "cp.async.bulk" text) $ Left "TMA on sm_86"
-  when (arch /= "sm_100a" && isInfixOf "tcgen05" text) $ Left ("tcgen05 on " ++ arch)
+  when (tier == PtxSm86 && isInfixOf "cp.async.bulk" text) $ Left "TMA on sm_86"
+  when (tier == PtxSm86 && isInfixOf "tcgen05" text) $ Left ("tcgen05 on " ++ arch)
   Right arch
 
 selfTest : Bool
@@ -101,12 +102,13 @@ load path = do
   Right text <- readFile path | Left err => pure (Left (path ++ ": " ++ show err))
   if isSuffixOf ".metal" path
     then case lines text of
-      "// metal-m2-max" :: _ =>
-        if isInfixOf "metal_tensor" text || isInfixOf "mpp::" text
-          then pure (Left "M2 cannot authorize cooperative tensors")
-          else pure (Right (Right (path, "metal-m2-max")))
-      "// metal-m5-ultra" :: _ => pure (Right (Right (path, "metal-m5-ultra")))
-      _ => pure (Left "missing explicit Metal profile")
+      hdr :: _ => case find (\p => hdr == "// " ++ show p) allGpuProfiles of
+        Just (ProfMetal tier) =>
+          if tier == MetalM2 && (isInfixOf "metal_tensor" text || isInfixOf "mpp::" text)
+            then pure (Left "M2 cannot authorize cooperative tensors")
+            else pure (Right (Right (path, show (ProfMetal tier))))
+        _ => pure (Left "missing explicit Metal profile")
+      [] => pure (Left "missing explicit Metal profile")
     else if isSuffixOf ".ptx" path
       then case target text of
         Left err => pure (Left (path ++ ": " ++ err))

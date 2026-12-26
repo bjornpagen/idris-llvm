@@ -17,11 +17,10 @@ public export
   , pageKiB (x86Caps Zen3).pageSize = 4 )
 zen3FloorContract = (Refl, Refl, Refl, Refl, Refl)
 
-||| Both Metal profiles forbid cross-TG spinlocks.
+||| All Metal profiles forbid cross-TG spinlocks.
 public export
 0 metalForbidsCrossTgSpin : (t : MetalTier) -> metalAllowsCrossTgSpin t = False
-metalForbidsCrossTgSpin MetalM2 = Refl
-metalForbidsCrossTgSpin MetalM5 = Refl
+metalForbidsCrossTgSpin _ = Refl
 
 ||| ALL Metal tiers guarantee 32-wide SIMDgroups, 32 KiB TG SRAM, ICB, and unified memory.
 public export
@@ -31,8 +30,7 @@ public export
   , (metalCaps t).sharedMemBytes = 32768
   , (metalCaps t).hasUnifiedMemory = True
   , metalHasIcb t = True )
-allMetalFloorGeometry MetalM2 = (Refl, Refl, Refl, Refl)
-allMetalFloorGeometry MetalM5 = (Refl, Refl, Refl, Refl)
+allMetalFloorGeometry _ = (Refl, Refl, Refl, Refl)
 
 
 ||| Apple Silicon macOS & iOS floor across ALL Mac and iOS tiers:
@@ -53,12 +51,9 @@ appleSiliconFloorContract =
   , \case IosIPad        => (Refl, Refl, Refl, Refl)
           IosIPhone18Pro => (Refl, Refl, Refl, Refl) )
 
-||| Blackwell PTX tiers (`sm_120a` and `sm_100a`) enable TMA and native `kind::mxf4`,
-||| with `sm_100a` adding TMEM, `tcgen05.mma.kind::mxf4` and 232448B SMEM.
 public export
-0 blackwellNativeMxf4Proof :
-  ( ptxHasTma PtxSm120a = True,    ptxMxf4Mode PtxSm120a = Mxf4NativeSm120
-  , ptxHasTma PtxSm100a = True,    ptxHasTmem PtxSm100a = True
-  , ptxMxf4Mode PtxSm100a = Mxf4Tcgen05Sm100
-  , (ptxCaps PtxSm100a).sharedMemBytes = 232448 )
-blackwellNativeMxf4Proof = (Refl, Refl, Refl, Refl, Refl, Refl)
+0 blackwellNativeMxf4Proof : (a : BlackwellArch) ->
+  ( ptxHasTma (PtxBlackwell a) = True, ptxHasTmem (PtxBlackwell a) = True
+  , ptxMxf4Mode (PtxBlackwell a) = Mxf4Tcgen05
+  , (ptxCaps (PtxBlackwell a)).sharedMemBytes = 232448 )
+blackwellNativeMxf4Proof _ = (Refl, Refl, Refl, Refl)

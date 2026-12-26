@@ -31,13 +31,10 @@ import UOp.Emit.GpuCommon
 %default total
 
 0 hwProfilesConsistent :
-  ( (gpuLimits ProfPtxSm86).supportsCpAsync = True
-  , (gpuLimits ProfMetalM2Max).supportsCpAsync = False
-  , (gpuLimits ProfMetalM2Max).mmaM = 8
-  , (gpuLimits ProfMetalM5Ultra).supportsMetal4Coop = True
-  , (gpuLimits ProfPtxSm100a).supportsTcgen05 = True
-  , (gpuLimits ProfPtxSm120a).supportsTcgen05 = False )
-hwProfilesConsistent = (Refl, Refl, Refl, Refl, Refl, Refl)
+  ( (gpuLimits (ProfMetal MetalM2)).mmaM = 8
+  , parseTargetSpec "sm_120a" = Nothing
+  , parseTargetSpec "metal-m5-ultra" = Nothing )
+hwProfilesConsistent = (Refl, Refl, Refl)
 
 -- A padded stride maps each row to its own bank; hence no two rows collide.
 0 paddedBankId : (k : Nat) -> (r : Fin 32) ->
@@ -139,8 +136,8 @@ productDesc graph = do
   expect "positive zero accumulator" 0 bits
   Right desc
 
-widenedProduct : Nat -> FpContract -> FnGraph
-widenedProduct n contract = product TF32 TF16 contract (floatValue TF32 0 0) widen False 128 n 64
+widenedProduct : {default 64 k : Nat} -> Nat -> FpContract -> FnGraph
+widenedProduct n contract = product TF32 TF16 contract (floatValue TF32 0 0) widen False 128 n k
   where
     widen : UOpId -> UOpId -> BuildM (Operand TF32)
     widen x y = do
@@ -156,8 +153,8 @@ scalar = MkContractionSchedule 16 16 8 1 1 16 16 False False 0 1 False False 0 1
 
 checkWinner : FnGraph -> ContractionDesc -> Tested (List String)
 checkWinner g d = do
-  let p = ProfPtxSm86
-      key = buildMeasuredKey ProfPtxSm86 SkuPtxSm86 g d 0 1 2 3 (defaultGpuSchedule p d)
+  let p = ProfPtx PtxSm86
+      key = buildMeasuredKey (ProfPtx PtxSm86) (MeasuredOn _ 1) g d 0 1 2 3 (defaultGpuSchedule p d)
       winner = MkMeasuredWinner key 211 9
       check = verifyMeasuredWinner p d 0 key
       same = \k => map (const ()) (verifyMeasuredWinner p d 0 k ({key := k} winner))
@@ -176,7 +173,7 @@ checkWinner g d = do
     , assertErr "wrong tool" (\case ErrWinnerToolDigest => True; _ => False) (check ({key.toolDriverDigest := 4} winner))
     , assertErr "unknown workload extent" (\case ErrWinnerShape => True; _ => False) (check ({key.shapes := (DimUnknown, DimExact 128, DimExact 64)} winner))
     , assertErr "stale pitch" (\case ErrWinnerStride => True; _ => False) (check ({key.strides := (DimUnknown, RhsStrided False DimUnknown, DimUnknown)} winner))
-    , assertErr "wrong target" (\case ErrWinnerProfile ProfPtxSm120a ProfPtxSm86 => True; _ => False) (check ({key.profile := ProfPtxSm120a} winner))
+    , assertErr "wrong target" (\case ErrWinnerProfile (ProfPtx (PtxBlackwell Sm103a)) (ProfPtx PtxSm86) => True; _ => False) (check ({key.profile := ProfPtx (PtxBlackwell Sm103a)} winner))
     , assertErr "unmeasured" (\case ErrWinnerInvalidMetric => True; _ => False) (check ({samples := 0} winner))
     , assertErr "changed input conversion" (\case ErrWinnerNumeric => True; _ => False) (check ({key.numericContract.inputEnc := (d.inputTy,InputViaF16)} winner))
     , assertErr "changed scale policy" (\case ErrWinnerNumeric => True; _ => False) (check ({key.numericContract.permissions.allowScaleFactor $= not} winner))
@@ -188,6 +185,91 @@ checkWinner g d = do
     , assertErr "missing pitch on both sides" (\case ErrWinnerStride => True; _ => False) (same ({strides := (DimExact 64,RhsStrided False DimUnknown,DimExact 128)} key))
     , assertErr "winner rechecked" (\case ErrWinnerIllegal (ErrBadTileFactor 0) => True; _ => False) (same ({schedule.tileK := 0} key)) ]
 
+familyChecks : ContractionDesc -> AppleFamily -> List (Tested String)
+familyChecks d family =
+  let p = ProfMetal (MetalFamily family)
+      coop = defaultGpuSchedule p d
+      check = \s => map (const ()) (checkContractionSchedule p d 0 s)
+  in [ assertOk "Metal 4 supported" (check coop) *> assertEq (show p ++ " selects its coop tile") TileMetal4Coop coop.tileKind
+     , assertErr (show p ++ " untested coop geometry") (\case ErrContractionGeometry TileMetal4Coop x y => x == 128 && y == 1; _ => False)
+         (check ({ tileN := 96 } coop)) ]
+
+blackwellChecks : ContractionDesc -> ContractionSchedule -> BlackwellArch -> List (Tested String)
+blackwellChecks d ampere arch =
+  let p = ProfPtx (PtxBlackwell arch)
+      tile = defaultGpuSchedule p d
+      check = \s => map (const ()) (checkContractionSchedule p d 0 s)
+  in [ assertOk "tcgen05 supported" (check tile) *> assertEq (show p ++ " TMEM control slab included") 6176 tile.sharedBytes
+     , assertErr (show p ++ " wrong TMEM columns") (\case ErrContractionGeometry TileBlackwellTcgen05 x y => x == 128 && y == 1; _ => False)
+         (check ({ tmemCols := 32 } tile))
+     , assertErr (show p ++ " has no warp MMA") (\case ErrContractionGeometry TileAmpereMma x y => x == 128 && y == 1; _ => False)
+         (check (withExactSharedBytes p d ampere)) ]
+
+-- Facts of two profiles that differ in nothing but the profile.
+factsOf : GpuProfileId -> PostCompileFacts
+factsOf (ProfMetal tier) = metalPipeline tier 32 6176 128
+factsOf (ProfPtx tier) = ptxFunction tier 32 6176 128 64 UnknownPostCompile
+
+-- Every profile admits this bill, so only the facts can refuse its launch.
+compiledFactChecks : StaticBill -> Tested (List String)
+compiledFactChecks staged = traverse id $
+    [ loaded p q | p <- allGpuProfiles, q <- allGpuProfiles ]
+    ++ [ assertErr (show p ++ " not compiled") (\case ErrUnknownPostCompile CompiledProfile => True; _ => False)
+           (clear p bill unknownPostCompile) | p <- allGpuProfiles ]
+    ++ [ assertErr (show p ++ " grid " ++ show g) (\case ErrUnboundGrid => True; _ => False)
+           (clear p ({ grid := g } bill) (factsOf p))
+       | p <- allGpuProfiles, g <- [Nothing, Just (0,1,1), Just (1,0,1), Just (1,1,0)] ]
+    ++ [ assertErr (show p ++ " compiled width") (\case ErrSubgroupMismatch x y => x == 16 && y == 32; _ => False)
+           (clear p bill facts) | (p, facts) <- [(m2, metalPipeline MetalM2 16 6176 128), (ptx, function 16 6176 128 64)] ]
+    ++ [ assertErr (show p ++ " compiled thread cap") (\case ErrThreadsOverflow x y => x == 128 && y == 127; _ => False)
+           (clear p bill facts) | (p, facts) <- [(m2, metalPipeline MetalM2 32 6176 127), (ptx, function 32 6176 127 64)] ]
+    ++ [ assertErr (show p ++ " compiled scratch") (\case ErrSharedOverflow x y => x == 6177 && y == 6176; _ => False)
+           (clear p bill facts) | (p, facts) <- [(m2, metalPipeline MetalM2 32 6177 128), (ptx, function 32 6177 128 64)] ]
+    ++ [ cleared (show p ++ " with threads to spare") (clear p bill facts)
+       | (p, facts) <- [(m2, metalPipeline MetalM2 32 6176 1024), (ptx, function 32 6176 1024 64)] ]
+    ++ [ cleared "compiled PTX facts" (clear ptx ({ staticSharedBytes := 33408 } bill) (function 32 33408 128 32))
+       , assertErr "register limit" (\case ErrRegsOverflow x y => x == 256 && y == 255; _ => False)
+           (clear ptx bill (function 32 6176 128 256))
+       , assertErr "driver opt-in unknown" (\case ErrUnknownPostCompile DynamicOptIn => True; _ => False) (optIn UnknownPostCompile)
+       , assertErr "driver opt-in too small" (\case ErrDynamicSharedNotOptedIn x y => x == 60000 && y == 59999; _ => False) (optIn (Known 59999))
+       , cleared "driver opt-in sufficient" (optIn (Known 60000))
+       , assertEq "occupancy limited by shared memory" (Known 3) (deriveSmOccupancy ptx ({ staticSharedBytes := 33408 } bill) (function 32 33408 128 32))
+       , assertEq "no occupancy without a grid" UnknownPostCompile (deriveSmOccupancy ptx ({ grid := Nothing } bill) (factsOf ptx)) ]
+  where
+    m2, ptx : GpuProfileId
+    m2 = ProfMetal MetalM2
+    ptx = ProfPtx PtxSm86
+
+    bill : StaticBill
+    bill = { staticSharedBytes := 6176, grid := Just (64,1,1) } staged
+
+    function : (width, staticBytes, maxThreads, registers : Nat) -> PostCompileFacts
+    function w s t r = ptxFunction PtxSm86 w s t r UnknownPostCompile
+
+    clear : GpuProfileId -> StaticBill -> PostCompileFacts -> Either LegalErr ()
+    clear p b facts = do
+      admitted <- admitStaticBill p b
+      () <$ clearForLaunch p admitted facts
+
+    cleared : String -> Either LegalErr () -> Tested String
+    cleared claim result = ("PASS: " ++ claim) <$ assertOk claim result
+
+    optIn : CompileFact Nat -> Either LegalErr ()
+    optIn = clear ptx ({ dynamicSharedBytes := 60000 } bill) . ptxFunction PtxSm86 32 6176 128 64
+
+    -- 128 threads are 4 warps. With 64 registers a lane, 65536 registers hold 8 blocks.
+    occupancy : GpuProfileId -> GpuProfileId -> CompileFact Nat
+    occupancy p@(ProfPtx _) q = if p == q then Known 8 else UnknownPostCompile
+    occupancy (ProfMetal _) _ = UnknownPostCompile
+
+    loaded : GpuProfileId -> GpuProfileId -> Tested String
+    loaded p q = do
+      let claim = show p ++ " loads " ++ show q
+      expect (claim ++ ", occupancy") (occupancy p q) (deriveSmOccupancy p bill (factsOf q))
+      if p == q then cleared claim (clear p bill (factsOf q)) else
+        assertErr claim (\case ErrCompiledProfileMismatch want got => want == p && got == q; _ => False)
+          (clear p bill (factsOf q))
+
 -- Two padded half-input tiles occupy 128*(64+1) + 64*(128+1) elements.
 -- Double buffering exceeds the static PTX limit. Halving K admits it.
 runLegalityTests : Tested (List String)
@@ -196,21 +278,19 @@ runLegalityTests = do
   d <- productDesc g
   fma <- productDesc (widenedProduct 128 (MkFpContract True False False False False))
   reassoc <- productDesc (widenedProduct 128 (MkFpContract False True False False False))
-  let metal = ProfMetalM2Max
-      ptx = ProfPtxSm86
+  let metal = ProfMetal MetalM2
+      ptx = ProfPtx PtxSm86
       ampere = withExactSharedBytes ptx d (MkContractionSchedule 128 128 32 2 2 128 1 True True 1 2 False False 0 1 1 TileAmpereMma 0)
-      coop = { tileKind := TileMetal4Coop } (defaultGpuSchedule ProfMetalM5Ultra d)
-      sm100 = defaultGpuSchedule ProfPtxSm100a d
+      coop = defaultGpuSchedule (ProfMetal (MetalFamily Apple10)) d
+      sm100 = defaultGpuSchedule (ProfPtx (PtxBlackwell Sm100a)) d
       admit = checkContractionSchedule ptx d 0
-      facts = MkPostCompileFacts (Known 32) (Known 33408) UnknownPostCompile (Known 0) (Known 32)
   staged <- assertOk "padded double buffering" (admit ampere)
-  _ <- assertOk "compiled PTX facts" (clearForLaunch ptx staged.admitted facts)
-  _ <- assertOk "Metal 4 supported" (checkContractionSchedule ProfMetalM5Ultra d 0 coop)
-  _ <- assertOk "SM100a supported" (checkContractionSchedule ProfPtxSm100a d 0 sm100)
+  compiled <- compiledFactChecks staged.bill
   wins <- checkWinner g d
-  results <- traverse id
+  results <- traverse id $ concatMap (familyChecks d) (the (List AppleFamily) [Apple10,Apple11]) ++ concatMap (blackwellChecks d ampere) (the (List BlackwellArch) [Sm100a,Sm103a]) ++
     [ assertEq "both padded stages count" 33408 staged.sched.sharedBytes
-    , assertEq "TMEM control slab included" 6176 sm100.sharedBytes
+    , assertErr "tcgen05 unavailable on Ampere" (\case ErrContractionGeometry TileBlackwellTcgen05 x y => x == 128 && y == 1; _ => False)
+        (admit (withExactSharedBytes ptx d sm100))
     , assertErr "forged shared bill" (\case ErrSharedMismatch x y => x == 0 && y == 33408; _ => False) (admit ({sharedBytes := 0} ampere))
     , assertErr "static PTX storage limit" (\case ErrSharedOverflow x y => x == 66304 && y == 49152; _ => False)
         (admit (withExactSharedBytes ptx d ({ tileK := 64 } ampere)))
@@ -218,20 +298,10 @@ runLegalityTests = do
         (admitStaticBill metal ({ staticSharedBytes := 33152 } staged.bill))
     , assertErr "threadgroup limit" (\case ErrThreadsOverflow x y => x == 2048 && y == 1024; _ => False) (admit ({ tileM := 128, threadsY := 128 } scalar))
     , assertErr "partial warp" (\case ErrWarpMisaligned x y => x == 16 && y == 32; _ => False) (admitStaticBill metal ({ blockX := 16 } staged.bill))
-    , assertErr "register limit" (\case ErrRegsOverflow x y => x == 256 && y == 255; _ => False)
-        (clearForLaunch ptx staged.admitted ({compiledRegsPerThread := Known 256} facts))
-    , assertErr "unknown compile facts" (\case ErrUnknownPostCompile SubgroupWidth => True; _ => False)
-        (clearForLaunch ptx staged.admitted unknownPostCompile)
-    , assertErr "wrong subgroup width" (\case ErrSubgroupMismatch x y => x == 16 && y == 32; _ => False)
-        (clearForLaunch ptx staged.admitted ({observedSubgroupWidth := Known 16} facts))
     , assertErr "Zen3 register limit" (\case ErrRegsOverflow x y => x == 18 && y == 16; _ => False) (checkCpuSchedule (CpuX86 Zen3) d 8 8)
-    , assertErr "CPU cannot admit GPU" (\case RefusedNonCpuTarget (TgtPtx PtxSm86) => True; _ => False) (admitCpuProfile (TgtPtx PtxSm86))
+    , assertErr "CPU cannot admit GPU" (\case RefusedNonCpuTarget (TgtGpu (ProfPtx PtxSm86)) => True; _ => False) (admitCpuProfile (TgtGpu (ProfPtx PtxSm86)))
     , assertErr "GPU cannot admit CPU" (\case RefusedNonGpuTarget (TgtX86 Zen3) => True; _ => False) (admitGpuProfile (TgtX86 Zen3))
     , assertErr "wrong GPU engine" (\case ErrContractionGeometry TileMetal4Coop x y => x == 128 && y == 1; _ => False) (checkContractionSchedule metal d 0 coop)
-    , assertErr "untested coop geometry" (\case ErrContractionGeometry TileMetal4Coop x y => x == 128 && y == 1; _ => False)
-        (checkContractionSchedule ProfMetalM5Ultra d 0 ({ tileN := 96 } coop))
-    , assertErr "wrong TMEM columns" (\case ErrContractionGeometry TileBlackwellTcgen05 x y => x == 128 && y == 1; _ => False)
-        (checkContractionSchedule ProfPtxSm100a d 0 ({ tmemCols := 32 } sm100))
     , assertErr "Ampere MMA unavailable on Metal" (\case ErrContractionGeometry TileAmpereMma x y => x == 128 && y == 1; _ => False)
         (checkContractionSchedule metal d 0 (withExactSharedBytes metal d ({ pipelineStages := 1 } ampere)))
     , assertErr "asynchronous staging unsupported" (\case ErrCpAsyncUnsupported => True; _ => False)
@@ -247,26 +317,28 @@ runLegalityTests = do
     , assertErr "negative zero seed" (\case ErrSeedForbiddenMma bits => bits == 0x80000000; _ => False) (checkContractionSchedule ptx d 0x80000000 ampere)
     , assertErr "NaN seed" (\case ErrSeedForbiddenMma bits => bits == 0x7fc00000; _ => False) (checkContractionSchedule ptx d 0x7fc00000 ampere)
     , assertErr "no split-K protocol" (\case ErrSplitKForbidden 2 => True; _ => False) (admit ({splitK := 2} ampere)) ]
-  Right (wins ++ results)
+  Right (wins ++ compiled ++ results)
 
 checkBinding : Tested (List String)
 checkBinding = do
   let g = widenedProduct 128 relaxed
-      p = ProfPtxSm100a
+      p = ProfPtx (PtxBlackwell Sm100a)
+      other = ProfPtx (PtxBlackwell Sm103a)
   kernel <- assertOk "kernel admission" $ verifyKernel (gpuProfileTarget p) g
   ProductForm d seed _ <- pure (kernelForm kernel) | _ => Left (Broken "lost contraction at planning")
   let tile = defaultGpuSchedule p d
-      key = buildMeasuredKey ProfPtxSm100a SkuPtxSm100a kernel.graph d seed 1 2 3 tile
+      key = buildMeasuredKey (ProfPtx (PtxBlackwell Sm100a)) (MeasuredOn _ 1) kernel.graph d seed 1 2 3 tile
       winner = MkMeasuredWinner key 211 9
       input = TLArray 1 TF16
       output = TLArray 1 TF32
       lhs = SliceArg 0 0 16384 98304 16 ParamReadOnly input
       rhs = SliceArg 0 16384 16384 98304 16 ParamReadOnly input
       out = SliceArg 0 32768 65536 98304 16 ParamReadWrite output
-  spec <- assertOk "verified plan" (planGpuKernel ProfPtxSm100a (ReqMatrixWinner SkuPtxSm100a 1 2 3 tile winner) kernel)
+  spec <- assertOk "verified plan" (planGpuKernel (ProfPtx (PtxBlackwell Sm100a)) (ReqMatrixWinner (MeasuredOn _ 1) 1 2 3 tile winner) kernel)
   launch <- assertOk "adjacent slices" (bindLaunch spec [lhs,rhs,out])
-  let facts = MkPostCompileFacts (Known 64) (Known 6176) UnknownPostCompile (Known 0) (Known 32)
-  _ <- assertOk "matched compiled limits" (clearBoundLaunch launch facts)
+  _ <- assertOk "matched compiled limits" (clearBoundLaunch launch (factsOf p))
+  spare <- assertOk "function with threads to spare" $
+    clearBoundLaunch launch (ptxFunction (PtxBlackwell Sm100a) 32 6176 1024 64 UnknownPostCompile)
   let slot = MkKernelParam "indices" (TLArray 1 (TInt W32 Signed)) ParamReadOnly Borrow
       index = IndexArg W32 0 (Array.Core.tabulate [<1] (const 2147483647))
       large = IndexArg W32 0 (Array.Core.tabulate [<1] (const 2147483648))
@@ -283,8 +355,8 @@ checkBinding = do
                      AtSlot i => Left (MissingBuffer i)
                      _ => Right ())} planning
   _ <- assertOk "zero-K admission" $ checkProduct planning d k0 SameWidth
-  amp <- assertOk "kernel admission" $ verifyKernel (gpuProfileTarget ProfPtxSm86) (widenedProduct 127 relaxed)
-  black <- assertOk "kernel admission" $ verifyKernel (gpuProfileTarget ProfPtxSm120a) (widenedProduct 127 relaxed)
+  amp <- assertOk "kernel admission" $ verifyKernel (gpuProfileTarget (ProfPtx PtxSm86)) (widenedProduct 127 relaxed)
+  black <- assertOk "kernel admission" $ verifyKernel (gpuProfileTarget (ProfPtx (PtxBlackwell Sm103a))) (widenedProduct {k = 56} 128 relaxed)
   let packed : PlanFailure -> Bool = \case PlanUnsupported WarpPackedN => True; _ => False
   traverse id
     [ assertEq "bound grid" (Just (2,1,1)) (boundBill launch).grid
@@ -294,26 +366,41 @@ checkBinding = do
     , assertErr "zero-K still checks output span" (\case SpanOverflow ResultBuffers => True; _ => False)
         (checkProduct planning d ({rows := BoundNat 2, outPitch := BoundNat 0x2000000000000000} k0) SameWidth)
     , assertErr "shortest output slice" (\case ShortBuffer ResultBuffers => True; _ => False) (pair.requireBytes ResultBuffers 5)
-    , assertErr "SM86 packed N" packed (planGpuKernel ProfPtxSm86 ReqMatrixAuto amp)
-    , assertErr "SM120a packed N" packed (planGpuKernel ProfPtxSm120a ReqMatrixAuto black)
+    , assertErr "SM86 packed N" packed (planGpuKernel (ProfPtx PtxSm86) ReqMatrixAuto amp)
+    , assertErr "SM103a unaligned K" (\case PlanUnsupported AlignK16 => True; _ => False) (planGpuKernel (ProfPtx (PtxBlackwell Sm103a)) ReqMatrixAuto black)
     , assertEq "signed index maximum" 2147483647 keys.high
     , assertErr "sign extension must not wrap" (\case IndexWidth W32 => True; _ => False) (bad.indexBounds 0 0 1)
     , assertErr "snapshot substitution" (\case DuplicateSnapshot 1 => True; _ => False) (bindArguments [slot,slot] [index,large])
     , assertEq "bound TMEM columns" 64 (boundBill launch).tmemCols
-    , assertErr "wrong profile" (\case PlanProfileError (RefusedProfileMismatch ProfPtxSm86 (TgtPtx PtxSm100a)) => True; _ => False)
-        (planGpuKernel ProfPtxSm86 ReqElement kernel)
+    , assertErr "wrong profile" (\case PlanProfileError (RefusedProfileMismatch (ProfPtx PtxSm86) (TgtGpu (ProfPtx (PtxBlackwell Sm100a)))) => True; _ => False)
+        (planGpuKernel (ProfPtx PtxSm86) ReqElement kernel)
+    , assertErr "SM103a refuses an SM100a kernel" (\case PlanProfileError (RefusedProfileMismatch (ProfPtx (PtxBlackwell Sm103a)) (TgtGpu (ProfPtx (PtxBlackwell Sm100a)))) => True; _ => False)
+        (planGpuKernel (ProfPtx (PtxBlackwell Sm103a)) ReqElement kernel)
+    , assertErr "SM100a refuses an SM103a winner" (\case PlanWinnerError (ErrWinnerProfile (ProfPtx (PtxBlackwell Sm103a)) (ProfPtx (PtxBlackwell Sm100a))) => True; _ => False)
+        (planGpuKernel (ProfPtx (PtxBlackwell Sm100a)) (ReqMatrixWinner (MeasuredOn _ 1) 1 2 3 tile ({key.profile := ProfPtx (PtxBlackwell Sm103a)} winner)) kernel)
     , assertErr "no stale winner rescue" (\case PlanWinnerError ErrWinnerCompilerDigest => True; _ => False)
-        (planGpuKernel ProfPtxSm100a (ReqMatrixWinner SkuPtxSm100a 1 4 3 tile winner) kernel)
+        (planGpuKernel (ProfPtx (PtxBlackwell Sm100a)) (ReqMatrixWinner (MeasuredOn _ 1) 1 4 3 tile winner) kernel)
     , assertErr "altered pin does not replan" (\case PlanWinnerError ErrWinnerSchedule => True; _ => False)
-        (planGpuKernel ProfPtxSm100a (ReqMatrixWinner SkuPtxSm100a 1 2 3 scalar winner) kernel)
+        (planGpuKernel (ProfPtx (PtxBlackwell Sm100a)) (ReqMatrixWinner (MeasuredOn _ 1) 1 2 3 scalar winner) kernel)
+    , assertEq "a higher thread ceiling keeps the declared block" (Just (128,1,1)) $ case boundGrid (clearedBound spare) of
+        DispatchRun _ _ _ x y z => Just (x,y,z)
+        DispatchEmpty => Nothing
+    , assertErr "block of 1024 for the measured 128" (\case PlanWinnerError ErrWinnerSchedule => True; _ => False)
+        (planGpuKernel p (ReqMatrixWinner (MeasuredOn _ 1) 1 2 3 ({ threadsX := 1024 } tile) winner) kernel)
+    , assertErr "block of 1024 for a tile of 128" (\case PlanLegalityError (ErrContractionGeometry TileBlackwellTcgen05 x y) => x == 1024 && y == 1; _ => False)
+        (planGpuKernel p (ReqMatrixFixed ({ threadsX := 1024 } tile)) kernel)
     , assertErr "overlapping output" (\case PlanStorageError (Overlap 2) => True; _ => False)
         (bindLaunch spec [lhs,rhs,SliceArg 0 32752 65536 98304 16 ParamReadWrite output])
     , assertErr "short input" (\case PlanStorageError (ShortBuffer (AtSlot 0)) => True; _ => False)
         (bindLaunch spec [SliceArg 0 0 16383 98304 16 ParamReadOnly input,rhs,out])
     , assertErr "misaligned input" (\case PlanStorageError (Misaligned 0) => True; _ => False)
         (bindLaunch spec [SliceArg 0 1 16384 98304 16 ParamReadOnly input,rhs,out])
-    , assertErr "unknown launch fact" (\case PlanLegalityError (ErrUnknownPostCompile SubgroupWidth) => True; _ => False)
+    , assertErr "unknown launch fact" (\case PlanLegalityError (ErrUnknownPostCompile CompiledProfile) => True; _ => False)
         (clearBoundLaunch launch unknownPostCompile)
+    , assertErr "launch with the other Blackwell's function" (\case PlanLegalityError (ErrCompiledProfileMismatch want got) => want == p && got == other; _ => False)
+        (clearBoundLaunch launch (factsOf other))
+    -- Equal occupancy does not make a measurement on one a measurement on the other.
+    , assertEq "equal occupancy on both Blackwells" [Known 8, Known 8] [deriveSmOccupancy q (boundBill launch) (factsOf q) | q <- the (List GpuProfileId) [p, other]]
     , assertErr "strict request rejects relaxed matrix" (denied relaxed fpContractStrict)
         (requireArithmetic fpContractStrict spec)
     , assertEq "matrix law stays narrow" relaxed !(assertOk "arithmetic permission" $ requireArithmetic ({allowApproxMath := True} relaxed) spec)
@@ -329,7 +416,7 @@ runPropertySearch = do
    for_ permissions $ \contract =>
     for_ (the (List FnGraph) [floatProduct TF16 contract m n k, floatProduct TF32 contract m n k]) $ \graph => do
      d <- productDesc graph
-     let key = buildMeasuredKey ProfPtxSm86 SkuPtxSm86 graph d 0 1 2 3 scalar
+     let key = buildMeasuredKey (ProfPtx PtxSm86) (MeasuredOn _ 1) graph d 0 1 2 3 scalar
      _ <- assertEq "independent arithmetic permissions" True
            (d.fpContract == contract && key.shapes == (DimExact m,DimExact n,DimExact k))
      for_ allGpuProfiles $ \p => do
@@ -457,8 +544,8 @@ checkArithmetic = do
         st <- emitStore 0 y.argId i.ref v.ref
         end <- emitUnitRet 0
         pure [MkRegionNode 0 Nothing RgnFnBody [x,y] [] [hi.ref,v.ref,st] end,m,s]
-  k <- assertOk "kernel admission" $ verifyKernel (gpuProfileTarget ProfMetalM2Max) graph
-  spec <- assertOk "group plan" (planGpuKernel ProfMetalM2Max ReqGroupReduce k)
+  k <- assertOk "kernel admission" $ verifyKernel (gpuProfileTarget (ProfMetal MetalM2)) graph
+  spec <- assertOk "group plan" (planGpuKernel (ProfMetal MetalM2) ReqGroupReduce k)
   MapSingleGroup _ chain <- pure spec.launch | _ => Left (Broken "lost group folds")
   [mx, sm] <- pure chain.folds | _ => Left (Broken "lost reductions")
   BySeed <- pure mx.padding | _ => Left (Broken "max must pad with its seed")

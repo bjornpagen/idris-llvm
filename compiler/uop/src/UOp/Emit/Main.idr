@@ -243,14 +243,13 @@ emitProgram tracer cli prof (MkBuildInputs tp imports bindings budget) src plann
     EmitPtx => throwE PtxElsewhere
     _ => do
       let isWasm = hwBackend tp.hw == BackendWasm64
-          isPtx  = hwBackend tp.hw == BackendPTX
       when (cli.emit == EmitExe && hwBackend tp.hw == BackendCpu && isNothing budget) (throwE NoBudget)
       tc <- maybe (liftIO discoverToolchain) (pure . (.tools)) bindings
       let wantStdout  = (cli.emit == EmitLlvm || cli.emit == EmitAsm)
                         && (cli.outputPath == "" || cli.outputPath == "-")
           progName    = if wantStdout then "a.out" else baseName cli.outputPath
           emitOpts    = MkLlvmEmitOptions tp cli.checkedRuntime cli.optimize
-                          isPtx cli.debugInfo progName imports prof (emissionRoles planned)
+                          cli.debugInfo progName imports prof (emissionRoles planned)
       plan <- liftEither =<< tracePure tracer "llvm.partition_shards" "llvm"
                 [("fns", show (length mod.fns))]
                 (\() => partitionModuleWithProfile prof (emissionModule planned) (emissionLayouts planned)

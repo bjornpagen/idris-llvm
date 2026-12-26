@@ -80,12 +80,12 @@ emitBitonicTop8Router ks st0 =
       in foldl (\s, p => emitCmpDesc tmp ks p s) sMax bitonicMerge8Net
 
 0 blackwellProofBundle :
-  ( ptxIsa PtxSm86 = "8.0",   targetCpuFlag (TgtPtx PtxSm86) = "sm_86"
-  , ptxIsa PtxSm120a = "8.7", targetCpuFlag (TgtPtx PtxSm120a) = "sm_120a"
-  , ptxIsa PtxSm100a = "8.7", targetCpuFlag (TgtPtx PtxSm100a) = "sm_100a"
-  , (gpuLimits ProfPtxSm86).tmem = Nothing, (gpuLimits ProfPtxSm120a).tmem = Nothing
-  , (gpuLimits ProfPtxSm100a).tmem = Just (MkTmemLimits 262144 512 32) )
-blackwellProofBundle = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+  ( ptxIsa PtxSm86 = "8.0",   targetCpuFlag (TgtGpu (ProfPtx PtxSm86)) = "sm_86"
+  , ptxIsa (PtxBlackwell Sm103a) = "8.8", targetCpuFlag (TgtGpu (ProfPtx (PtxBlackwell Sm103a))) = "sm_103a"
+  , ptxIsa (PtxBlackwell Sm100a) = "8.7", targetCpuFlag (TgtGpu (ProfPtx (PtxBlackwell Sm100a))) = "sm_100a"
+  , (gpuLimits (ProfPtx PtxSm86)).tmem = Nothing
+  , (a : BlackwellArch) -> (gpuLimits (ProfPtx (PtxBlackwell a))).tmem = Just (MkTmemLimits 262144 512 32) )
+blackwellProofBundle = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, \_ => Refl)
 
 -- 2. Contract & Helper Utilities (Zero List/Vect Overload Ambiguity)
 
@@ -305,12 +305,12 @@ runRouterSimSuite =
 -- Exercise the ordinary checker, planner, and emitter. No hand-assembled entry.
 checkProfile : PtxTier -> Tested String
 checkProfile tier = do
-  let p = ptxProfile tier
-      tgt = TgtPtx tier
+  let p = ProfPtx tier
+      tgt = TgtGpu p
       label = targetCpuFlag tgt
   fg <- assertOk "lower division" (lowerDecideGraph warrenDiv7Theorem)
   vk <- assertOk ("verify " ++ label) (verifyKernel (gpuProfileTarget p) fg)
-  spec <- assertOk ("plan " ++ label) (planGpuKernel (ptxProfile tier) ReqWarpReduce vk)
+  spec <- assertOk ("plan " ++ label) (planGpuKernel (ProfPtx tier) ReqWarpReduce vk)
   result <- assertOk ("emit " ++ label) (emitPTX tier [spec])
   let [binding] = result.bindingPlans | _ => Left (Broken "expected one PTX entry")
       src = result.ptxSource
@@ -349,7 +349,7 @@ runPtxContractSuite =
       (_, stRouter) = emitBitonicTop8Router ["%k0","%k1","%k2","%k3","%k4","%k5","%k6","%k7"] src
       rBody = fastConcat (reverse stRouter.bodyRev)
   in traverse id
-       [ checkProfile PtxSm86, checkProfile PtxSm100a, checkProfile PtxSm120a, checkFaults
+       [ checkProfile PtxSm86, checkProfile (PtxBlackwell Sm100a), checkProfile (PtxBlackwell Sm103a), checkFaults
        , assertLacks "dequantizer preserves subnormals" ".ftz" (fastConcat stShift.bodyRev)
        , assertHas "E2M1 LUT low" "0x3E3C3800" (hex32 e2m1Lut0)
        , assertHas "E2M1 LUT high" "0x46444240" (hex32 e2m1Lut1)
@@ -362,7 +362,7 @@ runPtxContractSuite =
 
 main : IO ()
 main = do
-  putStrLn "=== idris-llvm NVIDIA 3-Tier (sm_86 / sm_120a / sm_100a) PTX Verification ==="
+  putStrLn "=== idris-llvm NVIDIA 3-Tier (sm_86 / sm_100a / sm_103a) PTX Verification ==="
   case (do ds <- runDequantSimSuite; rs <- runRouterSimSuite; ps <- runPtxContractSuite; Right (ds, rs, ps)) of
     Left err => do printLn err; putStrLn "FAILED"; exitWith (ExitFailure 1)
     Right (ds, rs, ps) => do

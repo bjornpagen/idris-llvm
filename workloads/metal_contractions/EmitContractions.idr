@@ -106,7 +106,12 @@ reduceOrder OrderStrictFmaOnly = MkFpContract True False False False False
 reduceOrder OrderReassocOnly   = MkFpContract False True False False False
 reduceOrder OrderReassocApprox = MkFpContract False True False True False
 
-data EmitProfile = EmitM2Live | EmitM5Simd | EmitM5Coop
+data EmitProfile = EmitM2Live | EmitSimd AppleFamily | EmitCoop AppleFamily
+
+metalTier : EmitProfile -> MetalTier
+metalTier EmitM2Live = MetalM2
+metalTier (EmitSimd f) = MetalFamily f
+metalTier (EmitCoop f) = MetalFamily f
 
 data DenseMode
   = DenseExact
@@ -320,7 +325,7 @@ denseCase nm m n k prec mode =
               (EmitM2Live, _, _, RhsBlockedN _) => KindDenseBlk64
               _ => KindEmitOnly
             frag = case (prof, acc) of
-              (EmitM5Coop, _) => AccFragCoopTensor
+              (EmitCoop _, _) => AccFragCoopTensor
               (_, DtF16) => AccFragHalf8x8
               _ => AccFragFloat8x8
         in build layout fp kind prof ExpectTiledMma frag
@@ -1032,9 +1037,6 @@ allWorkloads =
     -- Wave 0 Gate 4: Live silicon PrecF16 (simdgroup_half8x8 -> +Inf) vs widened (simdgroup_float8x8 -> 0.0h)
   , MkWorkloadSpec "f16_acc_overflow_1x1x2048"             (WF16AccOverflow 1 1 2048 OverflowNativeF16Acc)
   , MkWorkloadSpec "f16_acc_overflow_widened_1x1x2048"     (WF16AccOverflow 1 1 2048 OverflowWidenedF32Acc)
-    -- Target smoke-checks (emit_only)
-  , MkWorkloadSpec "m5_dense_256x2816x2816_bf16_f32"       (WDense 256 2816 2816 PrecBF16F32 (DenseRelaxedMma RhsNormal EmitM5Simd))
-  , MkWorkloadSpec "m5coop_dense_256x2816x2816_f16_f32"    (WDense 256 2816 2816 PrecF16F32  (DenseRelaxedMma RhsNormal EmitM5Coop))
     -- Wave C: Blocked-N packing (`W[N, K] -> W_blk[N/64, K, 64]`)
   , MkWorkloadSpec "pack_blk64_262144x2816_f16"            (WPackBlk64 262144 2816 DtF16)
   , MkWorkloadSpec "pack_blk64_262144x2816_bf16"           (WPackBlk64 262144 2816 DtBF16)
@@ -1054,7 +1056,16 @@ allWorkloads =
   , MkWorkloadSpec "vocab_fused_s2_merge_f32"                (WVocabFusedS2 256 64)
     -- Wave C: Explicit sparse top-64 continuous embedding gather-dot
   , MkWorkloadSpec "sc_embed_sparse_top64_256x2816_f16_f32"  (WScSparseTop64 256 2816 64)
-  ]
+  ] ++ concatMap familyWorkloads allGpuProfiles
+  where
+    familyWorkloads : GpuProfileId -> List WorkloadSpec
+    familyWorkloads p@(ProfMetal (MetalFamily f)) =
+      let stem = sanitizeKernelName (show p) in
+      [ MkWorkloadSpec (stem ++ "_simd_dense_256x2816x2816_bf16_f32")
+                       (WDense 256 2816 2816 PrecBF16F32 (DenseRelaxedMma RhsNormal (EmitSimd f)))
+      , MkWorkloadSpec (stem ++ "_coop_dense_256x2816x2816_f16_f32")
+                       (WDense 256 2816 2816 PrecF16F32 (DenseRelaxedMma RhsNormal (EmitCoop f))) ]
+    familyWorkloads _ = []
 
 -- 5. Boundary Verification, Kernel Extraction, Emission & Manifest Formatting
 
@@ -1122,7 +1133,7 @@ record EmittedWorkload where
   metalFile   : String
   mslSource   : String
   manifestRow : String
-  execution   : EmitProfile
+  execution   : MetalTier
   note        : String
   isF16MmaOut : Bool
   diagNote    : Maybe String
@@ -1236,50 +1247,34 @@ isBufF16 (BufFloat DtF16) = True
 isBufF16 _                = False
 
 -- A workload chooses its operation and profile explicitly. A failed choice is fatal.
-request : {p : GpuProfileId} -> {auto 0 apple : gpuBackend p = BackendMetal} -> WorkloadMeta -> PlanRequest p
-request {apple} meta = case meta.wmExpected of
-  ExpectGroupPerRow => ReqGroupReduce {isMetal = apple}
+request : WorkloadMeta -> PlanRequest (ProfMetal tier)
+request meta = case meta.wmExpected of
+  ExpectGroupPerRow => ReqGroupReduce
   ExpectWarpPerRow => ReqWarpReduce
   ExpectTiledMma => case meta.wmProfile of
-    EmitM5Simd => ReqMatrixFixed (MkContractionSchedule 64 64 32 2 2 128 1 False False 0 1 False False 0 1 1 TileSimdgroupMma 0)
+    EmitSimd _ => ReqMatrixFixed (MkContractionSchedule 64 64 32 2 2 128 1 False False 0 1 False False 0 1 1 TileSimdgroupMma 0)
     _ => ReqMatrixAuto
   _ => ReqElement
 
 emitOneWorkload : WorkloadSpec -> Either String EmittedWorkload
-emitOneWorkload w =
-  let meta = workload w.name w.body in
-  case meta.wmProfile of
-    EmitM2Live => emitOn ProfMetalM2Max meta
-    _ => emitOn ProfMetalM5Ultra meta
-  where
-    emitOn : (p : GpuProfileId) -> {auto 0 apple : gpuBackend p = BackendMetal} ->
-             WorkloadMeta -> Either String EmittedWorkload
-    emitOn p {apple} meta = do
-      let file = w.name ++ ".metal"
-      kernel <- mapFst show (verifySource (gpuProfileTarget p) meta.wmKernel)
-      Right spec <- pure (planGpuKernel p (request {p} {apple} meta) kernel)
-        | Left err => Left (w.name ++ ": " ++ show err)
-      vl <- verifyLaunchContract w.name meta spec
-      source <- mapFst show (emitMetal {p} {apple} [spec])
-      unless (containsSubstr ("kernel void " ++ w.name ++ "(") source) $
-        Left ("missing entry point " ++ w.name)
-      case meta.wmProfile of
-        EmitM2Live => Right ()
-        _ => unless (containsSubstr "// metal-m5-ultra" source) $
-               Left ("missing M5 profile " ++ w.name)
-      detAcc <- verifyEmittedMsl w.name meta.wmAccFrag source
-      let note = "contract=" ++ fpContractName (requiredArithmetic spec) ++ ",acc_frag=" ++ detectedAccFragStr detAcc
-          row = formatManifestRow w meta spec vl file
-          f16 = spec.usesTensorMma && isBufF16 meta.wmInDt && isBufF16 meta.wmOutDt
-          diag = if spec.usesTensorMma then Nothing else Just (w.name ++ " [" ++ vl.vlDescriptor ++ "; " ++ note ++ "]")
-      Right (MkEmittedWorkload w.name file source row meta.wmProfile note f16 diag)
-
-emitAllWorkloads : List WorkloadSpec -> Either String (List EmittedWorkload)
-emitAllWorkloads [] = Right []
-emitAllWorkloads (w :: ws) = do
-  x  <- emitOneWorkload w
-  xs <- emitAllWorkloads ws
-  Right (x :: xs)
+emitOneWorkload w = do
+  let meta = workload w.name w.body
+      tier = metalTier meta.wmProfile
+      p = ProfMetal tier
+      file = w.name ++ ".metal"
+  kernel <- mapFst show (verifySource (gpuProfileTarget p) meta.wmKernel)
+  Right spec <- pure (planGpuKernel (ProfMetal tier) (request meta) kernel)
+    | Left err => Left (w.name ++ ": " ++ show err)
+  vl <- verifyLaunchContract w.name meta spec
+  source <- mapFst show (emitMetal [spec])
+  unless (isPrefixOf ("// " ++ show p ++ "\n") source) (Left ("wrong profile for " ++ w.name))
+  unless (containsSubstr ("kernel void " ++ w.name ++ "(") source) (Left ("missing entry point " ++ w.name))
+  detAcc <- verifyEmittedMsl w.name meta.wmAccFrag source
+  let note = "contract=" ++ fpContractName (requiredArithmetic spec) ++ ",acc_frag=" ++ detectedAccFragStr detAcc
+      row = formatManifestRow w meta spec vl file
+      f16 = spec.usesTensorMma && isBufF16 meta.wmInDt && isBufF16 meta.wmOutDt
+      diag = if spec.usesTensorMma then Nothing else Just (w.name ++ " [" ++ vl.vlDescriptor ++ "; " ++ note ++ "]")
+  Right (MkEmittedWorkload w.name file source row tier note f16 diag)
 
 verifyWave0QuantHonesty : Either String String
 verifyWave0QuantHonesty = do
@@ -1312,16 +1307,12 @@ writeShaders dir (e :: es) = do
 
 writeManifests : String -> List EmittedWorkload -> IO (Either FileError ())
 writeManifests dir emitted = do
-  let (measured, unrun) = partition live emitted
+  let (measured, unrun) = partition ((== MetalM2) . (.execution)) emitted
   Right () <- save "emit-only.tsv" unrun | Left err => pure (Left err)
   putStrLn ("Hardware manifest " ++ show (length measured) ++
-            ", unrun M5 emission checks " ++ show (length unrun))
+            ", unrun family shaders " ++ show (length unrun))
   save "manifest.tsv" measured
   where
-    live : EmittedWorkload -> Bool
-    live w = case w.execution of
-      EmitM2Live => True
-      _ => False
     save : String -> List EmittedWorkload -> IO (Either FileError ())
     save file rows = writeFile (dir ++ "/" ++ file) (fastUnlines (manifestHeader :: map (.manifestRow) rows))
 
@@ -1361,7 +1352,7 @@ main = do
           putStrLn ("EmitContractions FAILED: " ++ err)
           exitWith (ExitFailure 1)
         Right quantMsg =>
-          case emitAllWorkloads allWorkloads of
+          case traverse emitOneWorkload allWorkloads of
             Left err => do
               putStrLn ("EmitContractions FAILED: " ++ err)
               exitWith (ExitFailure 1)

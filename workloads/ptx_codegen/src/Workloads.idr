@@ -149,13 +149,17 @@ badWarps = [ (foldRows "warp_bmax" TBF16 AcMax f64NegInfBits WarpReduction).kern
            , (foldRows "warp_bmin" TBF16 AcMin f64PosInfBits WarpReduction).kernel ]
 
 export
-cases : PtxTier -> List WorkloadCase
-cases tier =
+tail40 : WorkloadCase
+tail40 = dense "tail40" 65 72 40 PrecF16F32 RhsNormal (DenseMma "f16" False)
+
+export
+cases : List WorkloadCase
+cases =
   [ dense "f16" 64 64 32 PrecF16F32 RhsNormal (DenseMma "f16" False)
   , dense "bf16" 64 64 32 PrecBF16F32 RhsNormal (DenseMma "bf16" False)
   , dense "transpose_f16" 129 72 32 PrecF16F32 RhsTransposed (DenseMma "f16" True)
   , dense "transpose_bf16" 65 72 32 PrecBF16F32 RhsTransposed (DenseMma "bf16" True)
-  , dense "tail" 65 72 (if tier == PtxSm100a then 48 else 40) PrecF16F32 RhsNormal (DenseMma "f16" False)
+  , dense "tail48" 65 72 48 PrecF16F32 RhsNormal (DenseMma "f16" False)
   , dense "strict_f32" 64 64 32 PrecF32 RhsNormal Scalar
   , dense "strict_f16" 65 70 36 PrecF16F32 RhsNormal Scalar
   , dense "strict_tail" 65 72 40 PrecF32 RhsNormal Scalar

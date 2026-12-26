@@ -115,8 +115,8 @@ Stage 3 then builds and runs a client using `idris-json`, builds the native
 | ARM64 Linux | `idris-llvm` (LLVM) | Linux PIE executable, 4 KiB or 16 KiB pages, glibc — native on Linux; cross-compiled and verified objects on macOS. |
 | x86-64 Linux | `idris-llvm` (LLVM) | Linux PIE executable, 4 KiB pages, AVX2/FMA/BMI2 (`zen3` default; `zen4`/`zen5`), startup baseline CPU probe exiting `126` on unsupported hosts, glibc — native on Linux; cross-compiled and verified objects on macOS. |
 | [WebAssembly](#wasm64-libraries) | `idris-llvm` (LLVM) | Freestanding `wasm64-unknown-unknown` library with Memory64, `+simd128,+bulk-memory,+tail-call` and zero imports — executed in Node (`./dev wasm-test`). |
-| Apple Metal | `idris-llvm-device` (`./dev devices`, `libs/idris-array-device`) | Separate `metal-m2-max` and `metal-m5-ultra` profiles. Verify emitted shaders on the corresponding device. |
-| NVIDIA PTX | `idris-llvm-device` (`./dev devices`, `libs/idris-array-device`) | Ampere `sm_86` and Blackwell `sm_120a`/`sm_100a` kernels. `./dev gpu-check` requires `ptxas` for PTX inputs. |
+| Apple Metal | `idris-llvm-device` (`./dev devices`, `libs/idris-array-device`) | `metal-apple10`, `metal-apple11` and temporary `metal-m2-max`. Cooperative tensors require Apple10 or Apple11. Each profile needs its own physical execution evidence. |
+| NVIDIA PTX | `idris-llvm-device` (`./dev devices`, `libs/idris-array-device`) | `nvidia-ampere-86` (`sm_86`), `nvidia-blackwell-100` (`sm_100a`) and `nvidia-blackwell-103` (`sm_103a`). `./dev gpu-check` requires `ptxas`. Device execution remains a separate gate. |
 
 The [resident projection workload](workloads/resident_projection/README.md)
 runs typed array operations on CPU or Metal and emits PTX. The

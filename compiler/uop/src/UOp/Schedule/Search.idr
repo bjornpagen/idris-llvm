@@ -1438,16 +1438,15 @@ buildMeasuredKey p sku fg d seed srcD compD toolD tile =
 export
 defaultGpuSchedule : (p : GpuProfileId) -> ContractionDesc -> ContractionSchedule
 defaultGpuSchedule p desc = withExactSharedBytes p desc $ case p of
-  ProfMetalM2Max   => metalTile
-  ProfMetalM5Ultra => case (desc.form, desc.rhsStorage) of
+  ProfMetal MetalM2 => metalTile
+  ProfMetal (MetalFamily _) => case (desc.form, desc.rhsStorage) of
     (FormDenseSingle, RhsStrided _ _) =>
       if desc.accTy == TF32 && desc.outTy == TF32 && fpContractAllowsMma desc.fpContract
         then MkContractionSchedule 64 64 32 2 2 128 1 False False 0 1 False False 0 1 1 TileMetal4Coop 0
         else metalTile
     _ => metalTile
-  ProfPtxSm86      => MkContractionSchedule 64 64 32 2 2 128 1 True True 0 3 True False 0 1 1 TileAmpereMma 0
-  ProfPtxSm100a    => MkContractionSchedule 128 64 16 2 2 128 1 True True 0 1 False False 64 1 1 TileBlackwellTcgen05 0
-  ProfPtxSm120a    => MkContractionSchedule 64 64 32 2 2 128 1 True True 0 2 True False 0 1 1 TileBlackwellWarpMma 0
+  ProfPtx PtxSm86 => MkContractionSchedule 64 64 32 2 2 128 1 True True 0 3 True False 0 1 1 TileAmpereMma 0
+  ProfPtx (PtxBlackwell _) => MkContractionSchedule 128 64 16 2 2 128 1 True True 0 1 False False 64 1 1 TileBlackwellTcgen05 0
   where
     metalTile : ContractionSchedule
     metalTile = case (desc.rhsStorage, desc.form) of

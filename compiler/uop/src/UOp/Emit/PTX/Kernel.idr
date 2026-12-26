@@ -154,7 +154,7 @@ paramClass (PParamScalar sc) = ptxScalarRegClass sc
 declareP : RegionNode -> PtxState -> Either PtxFault PtxState
 declareP label st = do
   s <- foldlM alloc st label.args
-  pure (if label.kind == RgnJoin then {pendingJoins := (label,s.emitted) :: s.pendingJoins} s else s)
+  pure (if label.kind == RgnJoin then {pendingJoins := (label,s.varMap) :: s.pendingJoins} s else s)
   where
     alloc : PtxState -> BlockArg -> Either PtxFault PtxState
     alloc s arg = case arg.argTy of
@@ -344,7 +344,7 @@ mutual
     Just (jid, scope, rest) <- pure (localJoin owner st.pendingJoins) | Nothing => Right st
     let S d = depth | Z => Left (PtxDevice (PendingJoinDepth (length st.pendingJoins)))
     body <- emitRegionP spec ig d jid retTgt activeLoops
-              (label ("L_join_r" ++ show jid) ({ pendingJoins := rest, emitted := scope } st))
+              (label ("L_join_r" ++ show jid) ({ pendingJoins := rest, varMap := scope } st))
     flushPendingJoinsP spec ig d owner retTgt activeLoops body
 
   emitRegionP : GpuKernelSpec p -> IndexedGraph ->
@@ -359,7 +359,7 @@ mutual
     ready <- demandP spec.body ig term.src st1
     st2 <- emitTermP spec ig depth rn term retTgt activeLoops ready
     end <- flushPendingJoinsP spec ig depth rgnId retTgt activeLoops st2
-    pure ({emitted := st0.emitted} end)
+    pure ({varMap := st0.varMap} end)
 
   emitTermP : GpuKernelSpec p -> IndexedGraph ->
               Nat -> RegionNode -> UOpNode -> PtxReturnTarget p -> List (RegionId, String) ->
@@ -443,7 +443,7 @@ mutual
 
 -- 3. Single-Kernel & Module Entrypoints
 
-emitPtxKernelWithPlan : (tier : PtxTier) -> GpuKernelSpec (ptxProfile tier) -> Either PtxFault (String, PtxBindingPlan)
+emitPtxKernelWithPlan : (tier : PtxTier) -> GpuKernelSpec (ProfPtx tier) -> Either PtxFault (String, PtxBindingPlan)
 emitPtxKernelWithPlan tier spec = do
   let ig = indexKernel spec
   hdr <- validatePtxKernelHeader spec ig
@@ -470,11 +470,11 @@ emitPtxKernelWithPlan tier spec = do
   Right ("// " ++ formatLaunchDescriptor spec.launch ++ "\n" ++ formatPtxBindingPlan binding ++ body, binding)
 
 export
-emitPTX : (tier : PtxTier) -> List (GpuKernelSpec (ptxProfile tier)) -> Either PtxFault PtxEmitResult
+emitPTX : (tier : PtxTier) -> List (GpuKernelSpec (ProfPtx tier)) -> Either PtxFault PtxEmitResult
 emitPTX tier kernels = do
   emitted <- emitKernelBatch PtxDevice (emitPtxKernelWithPlan tier) kernels
   let (sources, plans) = unzip emitted
-      hdr = ".version " ++ ptxIsa tier ++ "\n.target " ++ targetCpuFlag (TgtPtx tier) ++ "\n.address_size 64\n\n"
+      hdr = ".version " ++ ptxIsa tier ++ "\n.target " ++ ptxArch tier ++ "\n.address_size 64\n\n"
       slab = if any (\b => b.optInDynamicSmem) plans
                then ".extern .shared .align 16 .b8 smem_dyn[];\n"
                else ""

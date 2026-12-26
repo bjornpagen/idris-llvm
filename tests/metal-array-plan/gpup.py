@@ -44,7 +44,7 @@ def codec(p, raw=None):
             fields(v,fmt)
             yield v
     if reading:
-        if take(8)!=b'GPUP\1\0\0\0' or scalar('Q')!=len(raw):
+        if take(8)!=b'GPUP\2\0\0\0' or scalar('Q')!=len(raw):
             raise ValueError('bad GPUP header')
         sizes = [scalar('Q') for _ in range(5)]
         fields(p,'Bfamily Bprofile Blanguage Bflags Iwire Qfeatures Qcredits')
@@ -103,7 +103,7 @@ def codec(p, raw=None):
         if sizes!=actual or b.tell()!=len(raw): raise ValueError('GPUP framing')
         return p
     b.seek(0)
-    b.write(struct.pack('<4sHH6Q',b'GPUP',1,0,boundaries[-1],*actual))
+    b.write(struct.pack('<4sHH6Q',b'GPUP',2,0,boundaries[-1],*actual))
     fields(p,'Bfamily Bprofile Blanguage Bflags Iwire Qfeatures Qcredits')
     b.write(p['requests']+p['build'])
     assert b.tell()==144

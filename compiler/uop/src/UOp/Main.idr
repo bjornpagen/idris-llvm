@@ -278,7 +278,7 @@ runHardwareChecks = do
   r72n <- assertEq "retired barrier and malformed rendezvous refuse" True
            (all (\raw => case decodeNode Nothing raw of Left _ => True; _ => False)
              [take 1 sig ++ [28] ++ drop 2 sig, take 4 sig, take 4 sig ++ [5] ++ drop 5 sig])
-  r72o <- assertEq "target bytes and tombstones" (map (cast {to = Bits8}) (the (List Nat) ([0..14] ++ [16,19,21,22,23])))
+  r72o <- assertEq "target bytes and tombstones" (map (cast {to = Bits8}) (the (List Nat) ([0..14] ++ [16,21,22,26,27,28])))
            (map concreteTargetCode (mapMaybe concreteTargetFromCode bytes))
   Right [r72i, r72j, r72k, r72l, r72m, r72n, r72o]
 
