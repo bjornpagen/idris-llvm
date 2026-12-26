@@ -64,30 +64,28 @@ seeded f st value =
   let seed = nameOf st f.red.seed
   in nameOf st f.red.extent ++ " > 0l ? " ++ mslCombine f.red.step seed value ++ " : " ++ seed
 
+openRow : GpuKernelSpec p -> String -> (UOpId, UOpId) -> MetalState -> Either String MetalState
+openRow spec index (rp, rows) st = do
+  root <- demandM spec.body (indexKernel spec) 1 [rows] st
+  let row = "v" ++ show rp
+  pure (emitLines 1 ["const long " ++ row ++ " = " ++ index ++ ";",
+                     "if (" ++ row ++ " < " ++ nameOf root rows ++ ") {"] (bindVar rp row root))
+
 export
 emitMetalGroup : GpuKernelSpec p -> IndexedGraph -> RowFoldPlan -> Maybe (UOpId, UOpId) ->
                  (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
                  (Reduction -> Nat -> String -> MetalState -> Either String MetalState) ->
                  MetalState -> Either String MetalState
 emitMetalGroup spec ig plan domain stmt step st = do
-  let fg = spec.body
-      parts = show (rowPartialCount spec.blockX)
-      st1 = emitSignature spec ig False st
-      init = emitLine 1 ("threadgroup uint partials[" ++ parts ++ "];") st1
-  start <- case domain of
-    Nothing => Right (emitLine 1 "{" init)
-    Just (rp, rows) => do
-      root <- demandM fg ig 1 [rows] init
-      let row = "v" ++ show rp
-      Right (emitLines 1
-        [ "const long " ++ row ++ " = long(tgid);"
-        , "if (" ++ row ++ " < " ++ nameOf root rows ++ ") {" ] (bindVar rp row root))
+  let parts = show (rowPartialCount spec.blockX)
+      init = emitLine 1 ("threadgroup uint partials[" ++ parts ++ "];") st
+  start <- maybe (Right (emitLine 1 "{" init)) (\row => openRow spec "long(tgid)" row init) domain
   results <- loops plan.folds start
   done <- case plan.output of
     LeaderStores post => emitStmtsSpanM ig post 3 stmt
                            (emitLine 2 "if (lid == 0u) {" results)
     ColumnLoop body col width => do
-      ready <- demandM fg ig 2 [width] results
+      ready <- demandM spec.body ig 2 [width] results
       let hdr = stripe col width "lid" "tg_size" ready
       emitStmtsSpanM ig body.stmts 3 stmt
         (emitLine 2 hdr (bindVar col ("v" ++ show col) ready))
@@ -121,36 +119,25 @@ emitMetalWarp : GpuKernelSpec p -> IndexedGraph -> WarpReduceMatch ->
                 (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
                 (Reduction -> Nat -> String -> MetalState -> Either String MetalState) ->
                 MetalState -> Either String MetalState
-emitMetalWarp spec ig plan dest stmt step st0 = do
+emitMetalWarp spec ig plan dest stmt step st = do
   let wm = plan.reduction
-  let fg = spec.body
-      tnm = mslType wm.red.accTy
       rv = "v" ++ show wm.redId
-      st1 = emitSignature spec ig True st0
   (ind, lane, stride, st2) <- case dest of
-    Left _ => Right (1, "lid", "tg_size", st1)
-    Right (rp, rows) => do
-      root <- demandM fg ig 1 [rows] st1
-      let row = "v" ++ show rp
-          header = "const long " ++ row ++ " = long(tgid) * long(tg_size >> 5u) + long(simd_id); if ("
-                   ++ row ++ " < " ++ nameOf root rows ++ ") {"
-      Right (2, "simd_lane", "32ul", emitLine 1 header (bindVar rp row root))
+    Left _ => Right (1, "lid", "tg_size", st)
+    Right row => pure (2, "simd_lane", "32ul", !(openRow spec "long(tgid) * long(tg_size >> 5u) + long(simd_id)" row st))
   pre <- emitStmtsSpanM ig plan.preS ind stmt st2
-  st3 <- demandM fg ig ind [wm.red.extent, wm.red.seed] pre
+  st3 <- demandM spec.body ig ind [wm.red.extent, wm.red.seed] pre
   st4 <- stripedLoop wm ind lane stride step st3
   let acc = "acc" ++ show wm.redId
       st6 = case dest of
         Left _ => emitGlobalCombine wm.red spec.blockX (paddingValue wm st3) rv acc st4
-        Right _ => emitLine ind (tnm ++ " " ++ rv ++ " = " ++ mslSimd wm.red.step acc ++ ";") st4
+        Right _ => emitLine ind (mslType wm.red.accTy ++ " " ++ rv ++ " = " ++ mslSimd wm.red.step acc ++ ";") st4
       finish = "if (" ++ lane ++ " == 0u) { " ++ rv ++ " = " ++ seeded wm st6 rv ++ ";"
   st7 <- emitStmtsSpanM ig plan.postS (S ind) stmt
                             (emitLine ind finish (bindVar wm.redId rv st6))
-  case dest of
-    Left out => do
-      st8 <- case out of
-        Nothing => Right st7
-        Just v => do
-          ready <- demandM fg ig 2 [v] st7
-          pure (emitLine 2 ("out_result[0] = " ++ nameOf ready v ++ ";") ready)
-      pure (emitLines 0 ["  }", "}"] st8)
-    Right _ => pure (emitLines 0 ["    }", "  }", "}"] st7)
+  done <- case dest of
+    Left (Just v) => do
+      ready <- demandM spec.body ig 2 [v] st7
+      pure (emitLine 2 ("out_result[0] = " ++ nameOf ready v ++ ";") ready)
+    _ => pure st7
+  pure (emitLines 0 (map (\i => indentStr i ++ "}") (reverse [0..ind])) done)

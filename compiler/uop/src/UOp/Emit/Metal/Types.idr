@@ -215,24 +215,20 @@ usesGrid2 spec = case spec.launch of
   _ => False
 
 export
-emitSignature : GpuKernelSpec p -> IndexedGraph -> Bool -> MetalState -> MetalState
-emitSignature spec ig includeGridSize st0 =
-  let nextSlot = length spec.params
+emitSignature : GpuKernelSpec p -> MetalState -> MetalState
+emitSignature spec st0 =
+  let ig = indexKernel spec
+      nextSlot = length spec.params
       pArgs = zipWith param [0..nextSlot] spec.params
       impArgs = if ig.hasImplicitOut
                   then ["device " ++ mslType spec.body.retTy
                         ++ "* out_result [[buffer(" ++ show nextSlot ++ ")]]"]
                   else []
       sfx = if usesGrid2 spec then "2" else ""
-      baseCoords : List (String, String) =
-        [ ("gid", "thread_position_in_grid")
+      coords = [ ("gid", "thread_position_in_grid")
         , ("lid", "thread_position_in_threadgroup")
         , ("tgid", "threadgroup_position_in_grid")
-        , ("tg_size", "threads_per_threadgroup")
-        ]
-      coords = if includeGridSize
-                 then baseCoords ++ [("grid_size", "threads_per_grid")]
-                 else baseCoords
+        , ("tg_size", "threads_per_threadgroup") ]
       cArgs = map (\(nm, attr) => "uint" ++ sfx ++ " " ++ nm ++ sfx ++ " [[" ++ attr ++ "]]") coords
       sgArgs = [ "uint simd_lane [[thread_index_in_simdgroup]]"
                , "uint simd_id [[simdgroup_index_in_threadgroup]]" ]

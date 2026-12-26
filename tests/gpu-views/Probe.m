@@ -15,13 +15,14 @@ int main(int argc, char **argv) { @autoreleasepool {
   opts.mathMode = MTLMathModeSafe;
   id<MTLLibrary> lib = [gpu newLibraryWithSource:src options:opts error:NULL];
   assert(lib && queue);
-  for (NSString *name in @[@"simple",@"pair",@"ordered",@"narrow",@"reverse",@"skip",@"wide",@"relu",@"clamp"]) {
+  for (NSString *name in @[@"simple",@"pair",@"ordered",@"narrow",@"reverse",@"skip",@"wide",@"relu",@"clamp",@"ratios"]) {
     id<MTLFunction> fn = [lib newFunctionWithName:name];
     id<MTLComputePipelineState> p = [gpu newComputePipelineStateWithFunction:fn error:NULL];
     assert(p);
     BOOL act = [name isEqual:@"relu"] || [name isEqual:@"clamp"], wide = [name isEqual:@"wide"];
     BOOL skip = [name isEqual:@"skip"], order = [name isEqual:@"ordered"];
-    int count = wide ? 33 : act || skip ? 2 : order || [name isEqual:@"pair"] || [name isEqual:@"narrow"] ? 4 : 1;
+    BOOL ratios = [name isEqual:@"ratios"];
+    int count = wide ? 33 : act || skip ? 2 : ratios || order || [name isEqual:@"pair"] || [name isEqual:@"narrow"] ? 4 : 1;
     float x[128], w[128], b[128], extra[128], want[128] = {};
     // Separate multiply rounds to 1, fused multiply-add produces -2^-46.
     for (int i=0; i<128; ++i) {
@@ -34,11 +35,18 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (order) { w[0]=0x1p25f; w[8]=-w[0]; w[16]=1; want[0]=want[2]=1; }
     if (skip) want[1]=7;
     if (act) { x[0]=want[0]=NAN; x[1]=-1; }
+    // Round to float first, then to bfloat. Direct bfloat rounds the first three differently.
+    if (ratios) {
+      x[0]=0x1.0102p0f; w[0]=0x1.0001fep0f; want[0]=1;
+      x[1]=0x1.7ffffep-126f; w[1]=128; want[1]=0x1p-132f;
+      x[2]=-0x1.000002p-126f; w[2]=256; want[2]=-0.0f;
+      x[3]=0x1p-149f; w[3]=0x1p-148f; want[3]=0.5f;
+    }
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:p];
     float *inputs[] = {x,w,b,extra};
-    int n = act ? 2 : skip ? 4 : 3;
+    int n = act || ratios ? 2 : skip ? 4 : 3;
     for (int i=0; i<n; ++i) [enc setBytes:inputs[i] length:sizeof x atIndex:i];
     id<MTLBuffer> out = [gpu newBufferWithLength:sizeof want options:MTLResourceStorageModeShared];
     memset(out.contents, 0x55, sizeof want);

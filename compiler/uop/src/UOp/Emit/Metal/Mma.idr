@@ -246,11 +246,7 @@ fmtFragTy FmtBf16ViaF16 = "half"
 fmtFragTy FmtBf16Native = "bfloat"
 
 fmtMatIn : MmaInputFmt -> String
-fmtMatIn FmtF32        = "simdgroup_float8x8"
-fmtMatIn FmtF16        = "simdgroup_half8x8"
-fmtMatIn FmtBf16Widen  = "simdgroup_float8x8"
-fmtMatIn FmtBf16ViaF16 = "simdgroup_half8x8"
-fmtMatIn FmtBf16Native = "simdgroup_bfloat8x8"
+fmtMatIn fmt = "simdgroup_" ++ fmtFragTy fmt ++ "8x8"
 
 fmtZeroLit : MmaInputFmt -> String
 fmtZeroLit FmtF32        = "0.0f"
@@ -420,38 +416,38 @@ emitMetal4CoopTensorMma plan st2 = do
     , "matmulOp.run(sA, sB, coopC); coopC.store(sC);"
     ] st2b
 
--- 4. Unified Zero-SRAM Direct-Register `simdgroup_matrix` Emitter
+-- The packed and strided reads share a single BF16 conversion.
+rawBf : MmaInputFmt -> Bool
+rawBf FmtBf16Widen = True
+rawBf FmtBf16ViaF16 = True
+rawBf _ = False
+
+fragment : MmaInputFmt -> String -> String
+fragment FmtBf16ViaF16 x = "half(" ++ x ++ ")"
+fragment _ x = x
 
 loadPairAssign : MmaInputFmt -> Bool -> String -> String -> List String
 loadPairAssign fmt aligned dst ptr =
   let p = if aligned then "" else "packed_"
-  in case fmt of
-       FmtBf16Widen =>
-         [ "const " ++ p ++ "ushort2 _u = *(device const " ++ p ++ "ushort2*)(" ++ ptr ++ ");"
-         , "const float2 _v = as_type<float2>(uint2(uint(_u.x) << 16u, uint(_u.y) << 16u));"
-         , dst ++ ".thread_elements()[0] = _v.x; " ++ dst ++ ".thread_elements()[1] = _v.y;" ]
-       FmtBf16ViaF16 =>
-         [ "const " ++ p ++ "ushort2 _u = *(device const " ++ p ++ "ushort2*)(" ++ ptr ++ ");"
-         , "const float2 _f = as_type<float2>(uint2(uint(_u.x) << 16u, uint(_u.y) << 16u));"
-         , dst ++ ".thread_elements()[0] = half(_f.x); " ++ dst ++ ".thread_elements()[1] = half(_f.y);" ]
-       _ =>
-         let vt = p ++ fmtFragTy fmt ++ "2"
-         in [ "const " ++ vt ++ " _v = *(device const " ++ vt ++ "*)(" ++ ptr ++ ");"
-            , dst ++ ".thread_elements()[0] = _v.x; " ++ dst ++ ".thread_elements()[1] = _v.y;" ]
+      vt = p ++ (if rawBf fmt then "ushort" else fmtFragTy fmt) ++ "2"
+      v = case fmt of FmtBf16ViaF16 => "_f"; _ => "_v"
+      read = "const " ++ vt ++ " " ++ (if rawBf fmt then "_u" else v) ++ " = *(device const " ++ vt ++ "*)(" ++ ptr ++ ");"
+      unpack = "const float2 " ++ v ++ " = as_type<float2>(uint2(uint(_u.x) << 16u, uint(_u.y) << 16u));"
+      put = \i,x => dst ++ ".thread_elements()[" ++ i ++ "] = " ++ fragment fmt (v ++ x) ++ ";"
+  in [read] ++ (if rawBf fmt then [unpack] else []) ++ [put "0" ".x" ++ " " ++ put "1" ".y"]
+
+offsetColumn : Nat -> String -> String
+offsetColumn 0 c = "ulong(" ++ c ++ ")"
+offsetColumn off c = "(ulong(" ++ c ++ ") + " ++ show off ++ "ul)"
 
 loadScalarExpr : MmaInputFmt -> String -> String
-loadScalarExpr FmtBf16Widen  e = "as_type<float>(uint(as_type<ushort>(" ++ e ++ ")) << 16u)"
-loadScalarExpr FmtBf16ViaF16 e = "half(as_type<float>(uint(as_type<ushort>(" ++ e ++ ")) << 16u))"
-loadScalarExpr FmtF32        e = "float(" ++ e ++ ")"
-loadScalarExpr FmtF16        e = "half(" ++ e ++ ")"
-loadScalarExpr FmtBf16Native e = "bfloat(" ++ e ++ ")"
+loadScalarExpr fmt e = if rawBf fmt then fragment fmt ("as_type<float>(uint(as_type<ushort>(" ++ e ++ ")) << 16u)")
+                       else fmtFragTy fmt ++ "(" ++ e ++ ")"
 
 blockedNIdxExpr : (bn : Nat) -> (sliceOff : Nat) -> (colExpr : String) -> (krExpr : String) -> String
 blockedNIdxExpr bn sliceOff colExpr krExpr =
   let bnUl = show bn ++ "ul"
-      cUl  = if sliceOff == 0
-               then "ulong(" ++ colExpr ++ ")"
-               else "(ulong(" ++ colExpr ++ ") + " ++ show sliceOff ++ "ul)"
+      cUl  = offsetColumn sliceOff colExpr
   in "(" ++ cUl ++ " / " ++ bnUl ++ ") * (ulong(dim_k) * " ++ bnUl ++ ") + "
      ++ krExpr ++ " * " ++ bnUl ++ " + (" ++ cUl ++ " % " ++ bnUl ++ ")"
 
@@ -470,25 +466,13 @@ streamRhsLoadLines plan sl =
                   then "gB + k * ld_b + ni * 8u"
                   else "gB + k * ld_b + ulong(ni * 8u) + " ++ show sl.sliceOff ++ "ul"
       in loadPairAssign plan.contr.inputFormat plan.alignedB "mB" ptr
-    (RhsStrided True _) =>
-      case plan.contr.inputFormat of
-        FmtBf16Widen =>
-          let off = if sl.sliceOff == 0
-                      then "ulong(ni * 8u) * ld_b + k"
-                      else "(ulong(ni * 8u) + " ++ show sl.sliceOff ++ "ul) * ld_b + k"
-          in [ "mB.thread_elements()[0] = as_type<float>(uint(gB0[" ++ off ++ "]) << 16u);"
-             , "mB.thread_elements()[1] = as_type<float>(uint(gB1[" ++ off ++ "]) << 16u);" ]
-        FmtBf16ViaF16 =>
-          let off = if sl.sliceOff == 0
-                      then "ulong(ni * 8u) * ld_b + k"
-                      else "(ulong(ni * 8u) + " ++ show sl.sliceOff ++ "ul) * ld_b + k"
-          in [ "mB.thread_elements()[0] = half(as_type<float>(uint(gB0[" ++ off ++ "]) << 16u));"
-             , "mB.thread_elements()[1] = half(as_type<float>(uint(gB1[" ++ off ++ "]) << 16u));" ]
-        _ =>
-          let row = if sl.sliceOff == 0
-                      then "ulong(col_base + sg_c + ni * 8u)"
-                      else "(ulong(col_base + sg_c + ni * 8u) + " ++ show sl.sliceOff ++ "ul)"
-          in [ "simdgroup_load(mB, " ++ plan.pB.name ++ " + " ++ row ++ " * ld_b + k, ld_b, ulong2(0), true);" ]
+    RhsStrided True _ =>
+      let fmt = plan.contr.inputFormat
+          off = \col => offsetColumn sl.sliceOff col ++ " * ld_b + k"
+          lane = \i => "mB.thread_elements()[" ++ i ++ "] = " ++ fragment fmt
+                       ("as_type<float>(uint(gB" ++ i ++ "[" ++ off "ni * 8u" ++ "]) << 16u)") ++ ";"
+      in if rawBf fmt then map lane ["0","1"]
+         else ["simdgroup_load(mB, " ++ plan.pB.name ++ " + " ++ off "col_base + sg_c + ni * 8u" ++ ", ld_b, ulong2(0), true);"]
     RhsBlockedN bn =>
       let bnUl = show bn ++ "ul"
           ptr  = if sl.sliceOff == 0
@@ -517,15 +501,11 @@ interiorRhsPtrLines plan bBufTy =
   case plan.contr.rhsStorage of
     (RhsStrided False _) =>
       [ "device const " ++ bBufTy ++ "* gB = " ++ plan.pB.name ++ " + ulong(l_row) * ld_b + col_base + sg_c + l_col;" ]
-    (RhsStrided True _) =>
-      case plan.contr.inputFormat of
-        FmtBf16Widen =>
-          [ "device const ushort* gB0 = (device const ushort*)" ++ plan.pB.name ++ " + ulong(col_base + sg_c + l_col) * ld_b + l_row;"
-          , "device const ushort* gB1 = gB0 + ld_b;" ]
-        FmtBf16ViaF16 =>
-          [ "device const ushort* gB0 = (device const ushort*)" ++ plan.pB.name ++ " + ulong(col_base + sg_c + l_col) * ld_b + l_row;"
-          , "device const ushort* gB1 = gB0 + ld_b;" ]
-        _ => []
+    RhsStrided True _ =>
+      if rawBf plan.contr.inputFormat
+        then [ "device const ushort* gB0 = (device const ushort*)" ++ plan.pB.name ++ " + ulong(col_base + sg_c + l_col) * ld_b + l_row;"
+             , "device const ushort* gB1 = gB0 + ld_b;" ]
+        else []
     RhsBlockedN bn =>
       let bnU  = show bn ++ "u"
           bnUl = show bn ++ "ul"
@@ -548,30 +528,26 @@ emitInteriorKLoop ind plan hasKRem st0 =
        then emitLine ind "}" (emitStreamWmmaStep (S ind) plan (emitLine ind "for (; kb + 8u <= dim_k; kb += 8u) { const ulong k = kb;" st2))
        else st2
 
-boundaryRhsExprs : MetalMmaPlanInfo p -> RhsSlice -> (String, String)
-boundaryRhsExprs plan sl =
-  case plan.contr.rhsStorage of
-    (RhsStrided False _) =>
-      if sl.sliceOff == 0
-        then ("gBk[cB0[ni]]", "gBk[cB1[ni]]")
-        else ("gBk[ulong(cB0[ni]) + " ++ show sl.sliceOff ++ "ul]", "gBk[ulong(cB1[ni]) + " ++ show sl.sliceOff ++ "ul]")
-    (RhsStrided True _) =>
-      if sl.sliceOff == 0
-        then (plan.pB.name ++ "[ulong(cB0[ni]) * ld_b + kr]", plan.pB.name ++ "[ulong(cB1[ni]) * ld_b + kr]")
-        else (plan.pB.name ++ "[(ulong(cB0[ni]) + " ++ show sl.sliceOff ++ "ul) * ld_b + kr]",
-              plan.pB.name ++ "[(ulong(cB1[ni]) + " ++ show sl.sliceOff ++ "ul) * ld_b + kr]")
-    RhsBlockedN bn =>
-      ( plan.pB.name ++ "[" ++ blockedNIdxExpr bn sl.sliceOff "cB0[ni]" "kr" ++ "]"
-      , plan.pB.name ++ "[" ++ blockedNIdxExpr bn sl.sliceOff "cB1[ni]" "kr" ++ "]" )
+-- At the column edge gBk already points at the current row. The K tail
+-- computes its row offset here. Transposed and blocked reads share both.
+rhsElement : MetalMmaPlanInfo p -> RhsSlice -> Bool -> String -> String
+rhsElement plan sl tail col =
+  let at = \ix => plan.pB.name ++ "[" ++ ix ++ "]"
+      k = if tail then "ulong(kr)" else "kr"
+      c = if sl.sliceOff == 0 then col else "ulong(" ++ col ++ ") + " ++ show sl.sliceOff ++ "ul"
+  in case plan.contr.rhsStorage of
+       RhsStrided False _ => if tail then at (k ++ " * ld_b + " ++ c) else "gBk[" ++ c ++ "]"
+       RhsStrided True _ => at (offsetColumn sl.sliceOff col ++ " * ld_b + kr")
+       RhsBlockedN bn => at (blockedNIdxExpr bn sl.sliceOff col k)
 
 emitBoundaryRhsSlice : Nat -> MetalMmaPlanInfo p -> RhsSlice -> MetalState -> MetalState
 emitBoundaryRhsSlice ind plan sl st0 =
   let zIn      = fmtZeroLit plan.contr.inputFormat
-      (e0, e1) = boundaryRhsExprs plan sl
+      e = \i => loadScalarExpr plan.contr.inputFormat (rhsElement plan sl False ("cB" ++ i ++ "[ni]"))
       st1      = emitLines ind
                    [ "{"
-                   , "  mB.thread_elements()[0] = okN0[ni] ? " ++ loadScalarExpr plan.contr.inputFormat e0 ++ " : " ++ zIn ++ ";"
-                   , "  mB.thread_elements()[1] = okN1[ni] ? " ++ loadScalarExpr plan.contr.inputFormat e1 ++ " : " ++ zIn ++ ";" ] st0
+                   , "  mB.thread_elements()[0] = okN0[ni] ? " ++ e "0" ++ " : " ++ zIn ++ ";"
+                   , "  mB.thread_elements()[1] = okN1[ni] ? " ++ e "1" ++ " : " ++ zIn ++ ";" ] st0
       st2      = emitMacLoop (S ind) sl.accName st1
   in emitLine ind "}" st2
 
@@ -611,31 +587,14 @@ emitBoundaryKLoop ind plan st0 =
       st4 = foldl (\s, sl => emitBoundaryRhsSlice (ind + 2) plan sl s) st3 (rhsSlicesOf plan.kindPlan)
   in emitLines ind ["  }", "}"] st4
 
-kTailRhsExprs : MetalMmaPlanInfo p -> RhsSlice -> (String, String)
-kTailRhsExprs plan sl =
-  case plan.contr.rhsStorage of
-    (RhsStrided False _) =>
-      if sl.sliceOff == 0
-        then (plan.pB.name ++ "[ulong(kr) * ld_b + gc0]", plan.pB.name ++ "[ulong(kr) * ld_b + gc0 + 1u]")
-        else (plan.pB.name ++ "[ulong(kr) * ld_b + ulong(gc0) + " ++ show sl.sliceOff ++ "ul]",
-              plan.pB.name ++ "[ulong(kr) * ld_b + ulong(gc0 + 1u) + " ++ show sl.sliceOff ++ "ul]")
-    (RhsStrided True _) =>
-      if sl.sliceOff == 0
-        then (plan.pB.name ++ "[ulong(gc0) * ld_b + kr]", plan.pB.name ++ "[ulong(gc0 + 1u) * ld_b + kr]")
-        else (plan.pB.name ++ "[(ulong(gc0) + " ++ show sl.sliceOff ++ "ul) * ld_b + kr]",
-              plan.pB.name ++ "[(ulong(gc0 + 1u) + " ++ show sl.sliceOff ++ "ul) * ld_b + kr]")
-    RhsBlockedN bn =>
-      ( plan.pB.name ++ "[" ++ blockedNIdxExpr bn sl.sliceOff "gc0" "ulong(kr)" ++ "]"
-      , plan.pB.name ++ "[" ++ blockedNIdxExpr bn sl.sliceOff "gc0 + 1u" "ulong(kr)" ++ "]" )
-
 emitKTailRhsSlice : Nat -> MetalMmaPlanInfo p -> RhsSlice -> MetalState -> MetalState
 emitKTailRhsSlice ind plan sl st0 =
   let inTy     = fmtFragTy plan.contr.inputFormat
       zIn      = fmtZeroLit plan.contr.inputFormat
-      (e0, e1) = kTailRhsExprs plan sl
+      e        = \c => loadScalarExpr plan.contr.inputFormat (rhsElement plan sl True c)
       st1      = emitLines ind
                    [ "{ " ++ inTy ++ " b0 = " ++ zIn ++ ", b1 = " ++ zIn ++ ";"
-                   , "  if (kr < dim_k) { if (gc0 < dim_n) b0 = " ++ loadScalarExpr plan.contr.inputFormat e0 ++ "; if (gc0 + 1u < dim_n) b1 = " ++ loadScalarExpr plan.contr.inputFormat e1 ++ "; }"
+                   , "  if (kr < dim_k) { if (gc0 < dim_n) b0 = " ++ e "gc0" ++ "; if (gc0 + 1u < dim_n) b1 = " ++ e "gc0 + 1u" ++ "; }"
                    , "  mB.thread_elements()[0] = b0; mB.thread_elements()[1] = b1;" ] st0
       st2      = emitMacLoop (S ind) sl.accName st1
   in emitLine ind "}" st2
@@ -846,6 +805,10 @@ emitOnlineVocabStage1Mma plan vp st1 =
   let m        = plan.contr
       tc       = m.sched
       mergeFn  = "idris_formb_merge_" ++ formBTag vp.fmaMode
+      shuffle = \mask => ["  {"] ++ map (\v =>
+        "    const " ++ (if v == "i" then "int " else "float ") ++ v ++ "1 = simd_shuffle_xor("
+         ++ v ++ "0, ushort(" ++ mask ++ "u));") ["m","d","w","i"] ++
+        ["    " ++ mergeFn ++ "(m0, d0, w0, i0, m1, d1, w1, i1, m0, d0, w0, i0);", "  }"]
       fullGrid = natMod m.rows tc.tileM == 0 && natMod m.cols tc.tileN == 0
       st2 = emitLines 1
               [ "constexpr uint BM = " ++ show tc.tileM ++ "u, BN = " ++ show tc.tileN ++ "u, BK = " ++ show tc.tileK ++ "u;"
@@ -875,25 +838,11 @@ emitOnlineVocabStage1Mma plan vp st1 =
       stT = emitKTraversal 2 plan fullGrid st2
       stP = emitLine 1 "}" (emitVocabAccPush 2 vp.fmaMode fullGrid vp.pMask stT)
       stR = emitLines 1
-              [ "#pragma clang loop unroll(full)"
+              ([ "#pragma clang loop unroll(full)"
               , "for (uint mi = 0u; mi < TM; ++mi) {"
               , "  float m0 = rm[mi], d0 = rd[mi], w0 = rw[mi];"
-              , "  int i0 = ri[mi];"
-              , "  {"
-              , "    const float m1 = simd_shuffle_xor(m0, ushort(1u));"
-              , "    const float d1 = simd_shuffle_xor(d0, ushort(1u));"
-              , "    const float w1 = simd_shuffle_xor(w0, ushort(1u));"
-              , "    const int i1 = simd_shuffle_xor(i0, ushort(1u));"
-              , "    " ++ mergeFn ++ "(m0, d0, w0, i0, m1, d1, w1, i1, m0, d0, w0, i0);"
-              , "  }"
-              , "  {"
-              , "    const float m1 = simd_shuffle_xor(m0, ushort(8u));"
-              , "    const float d1 = simd_shuffle_xor(d0, ushort(8u));"
-              , "    const float w1 = simd_shuffle_xor(w0, ushort(8u));"
-              , "    const int i1 = simd_shuffle_xor(i0, ushort(8u));"
-              , "    " ++ mergeFn ++ "(m0, d0, w0, i0, m1, d1, w1, i1, m0, d0, w0, i0);"
-              , "  }"
-              , "  if ((simd_lane & 9u) == 0u) {"
+              , "  int i0 = ri[mi];" ] ++ shuffle "1" ++ shuffle "8" ++
+              [ "  if ((simd_lane & 9u) == 0u) {"
               , "    const uint lr = sg_r + mi * 8u + l_row;"
               , "    _sm[lr][sg_id_n] = m0;"
               , "    _sd[lr][sg_id_n] = d0;"
@@ -922,7 +871,7 @@ emitOnlineVocabStage1Mma plan vp st1 =
               , "      " ++ vp.pPartArgmx.name ++ "[out_ix] = fi;"
               , "    }"
               , "  }"
-              , "}" ] stP
+              , "}" ]) stP
   in emitLine 0 "}" stR
 
 mmaContractComment : MetalMmaPlanInfo p -> String
@@ -940,10 +889,9 @@ export
 emitTensorMmaKernel : GpuKernelSpec p -> MetalState -> Either String MetalState
 emitTensorMmaKernel spec st0 = do
   let MapTiledMma m = spec.launch | _ => Left "Metal kernel has no selected MMA tile"
-      ig = indexKernel spec
   plan <- parseMetalMmaPlan spec m
   let emitHdr : MetalState -> MetalState
-      emitHdr s = emitSignature spec ig False (emitLine 0 (mmaContractComment plan) s)
+      emitHdr s = emitSignature spec (emitLine 0 (mmaContractComment plan) s)
   case m.engine of
     Metal4CoopMatrix => emitMetal4CoopTensorMma plan (emitHdr st0)
     AppleMatrix =>

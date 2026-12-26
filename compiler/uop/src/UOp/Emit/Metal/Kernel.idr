@@ -21,8 +21,6 @@ import UOp.Types
 
 %default total
 
--- 1. Structured Region & Statement Lowering (Strictly Decreasing on Region Depth)
-
 rangeHeader : GpuKernelSpec p -> RangeBinding -> String -> String -> List String
 rangeHeader spec binding iv extent =
   let dim = \case ElementX => if usesGrid2 spec then "2.x" else ""
@@ -68,6 +66,18 @@ copyJumpArgsM indent ((a, v) :: rest) s = do
       save = "const " ++ mslType a.argTy ++ " " ++ tmp ++ " = " ++ nameOf s v ++ ";"
   next <- copyJumpArgsM indent rest (emitLine indent save s)
   pure (emitLine indent (nameOf s a.argId ++ " = " ++ tmp ++ ";") next)
+
+-- Batch only direct pairs of reads. No other statement, branch or
+-- intermediate conversion can cross the ordered multiply and add.
+dotLoads : IndexedGraph -> Reduction -> Maybe (UOpNode, UOpNode)
+dotLoads ig red = do
+  (TF32, AcAdd) <- pure (red.accTy, red.step.operation) | _ => Nothing
+  r <- findRgnM ig red.bodyId
+  Right [EmitBinding x, EmitBinding y] <- pure (gpuSpine ig r) | _ => Nothing
+  ret <- findNodeM ig r.term
+  (InstLoad, InstLoad, InstReturn, [v]) <- pure (x.instr, y.instr, ret.instr, ret.src) | _ => Nothing
+  prod <- findNodeM ig v
+  guard (prod.instr == InstAlu AluFMul && prod.src == [x.nodeId, y.nodeId]) $> (x,y)
 
 mutual
   -- A range or reduction introduces its own jump scope.
@@ -128,11 +138,22 @@ mutual
         (red, p0) <- plannedReduction spec nd
         let av = "v" ++ show nd.nodeId
             iv = "v" ++ show p0
-            init = mslType red.accTy ++ " " ++ av ++ " = " ++ nameOf st red.seed ++ ";"
-            header = rangeHeader spec (BindSeqLoop False) iv (nameOf st red.extent)
-            st1 = emitLines indent (init :: header) (bindVar p0 iv st)
-        st2 <- emitBodyM spec ig depth red.bodyId (S indent) (ReduceExit red av) st1
-        Right (bindVar nd.nodeId av (emitLine indent "}" st2))
+            decl = mslType red.accTy ++ " " ++ av ++ " = "
+            seed = nameOf st red.seed
+            n = nameOf st red.extent
+            start = bindVar p0 iv st
+        result <- case dotLoads ig red of
+          Just (x,y) => do
+            let hdr = decl ++ "::idris_dot(" ++ seed ++ ", " ++ n ++ ", [&](long " ++ iv ++ ") {"
+            a <- emitStmtM spec ig depth x (S indent) (emitLine indent hdr start)
+            b <- emitStmtM spec ig depth y (S indent) a
+            let pair = "return float2(" ++ nameOf b x.nodeId ++ ", " ++ nameOf b y.nodeId ++ ");"
+            pure (emitLine indent "});" (emitLine (S indent) pair b))
+          Nothing => do
+            let hdr = (decl ++ seed ++ ";") :: rangeHeader spec (BindSeqLoop False) iv n
+            body <- emitBodyM spec ig depth red.bodyId (S indent) (ReduceExit red av) (emitLines indent hdr start)
+            pure (emitLine indent "}" body)
+        pure (bindVar nd.nodeId av ({emitted := st.emitted} result))
       _         => Left ("unsupported statement op in Metal kernel: " ++ opName nd.op)
 
   flushPendingJoinsM : GpuKernelSpec p -> IndexedGraph -> Nat -> Nat -> Nat -> MetalControl ->
@@ -220,7 +241,8 @@ emitMetalKernel spec = do
       depth = S (S (length fg.regions) * 3)
       stmtFn = emitStmtM spec ig depth
       redStep = \red, ind, acc => emitBodyM spec ig depth red.bodyId ind (ReduceExit red acc)
-      st0      = emitLine 0 ("// " ++ spec.name ++ " " ++ formatLaunchDescriptor spec.launch) initMetalState
+      preamble = emitLine 0 ("// " ++ spec.name ++ " " ++ formatLaunchDescriptor spec.launch) initMetalState
+      st0 = if spec.usesTensorMma then preamble else emitSignature spec preamble
   result <- case spec.launch of
     MapTiledMma _ => emitTensorMmaKernel spec st0
     MapSingleGroup _ plan => emitMetalGroup spec ig plan Nothing stmtFn redStep st0
@@ -228,8 +250,7 @@ emitMetalKernel spec = do
     MapWarpPerRow _ _ rp rows wm => emitMetalWarp spec ig wm (Right (rp, rows)) stmtFn redStep st0
     MapGlobalReduce _ out wm => emitMetalWarp spec ig wm (Left out) stmtFn redStep st0
     _ => do
-      let sig = emitSignature spec ig False st0
-          st = if any (not . null . (.decls)) fg.regions then emitLine 1 "ulong dest_r;" sig else sig
+      let st = if any (not . null . (.decls)) fg.regions then emitLine 1 "ulong dest_r;" st0 else st0
       emitLine 0 "}" <$> emitRegionM spec ig depth fg.root 1 (Control KernelExit []) st
   pure (finishMetalLines result)
 
@@ -269,6 +290,28 @@ scalarMath = """
       int s = min(50, max(40 - int(clz(p)), t));
       uint q = uint((p + ((1ul << (s - 1)) - 1ul) + ((p >> s) & 1ul)) >> s);
       return as_type<float>(sign | (q + (uint(max(0, s - t)) << 23)));
+  }
+  // Nonzero factors >= 2^-51 give rounded products on the 2^-126
+  // lattice, as is any seed of magnitude >= 2^-103. Each rounded sum
+  // stays on it. Unsigned decrement admits either sign of exact zero.
+  template<class Get> float idris_dot(float a, long n, Get get) {
+      long i = 0;
+      for (; n - i >= 32; i += 32) {
+          float2 xy[32];
+          uint low = ~0u;
+          #pragma unroll
+          for (int j = 0; j < 32; ++j) {
+              xy[j] = get(i + j);
+              uint2 m = (as_type<uint2>(xy[j]) << 1) - 1u;
+              low = min(low, min(m.x, m.y));
+          }
+          if (low >= 0x4bffffffu && (as_type<uint>(a) << 1) - 1u >= 0x17ffffffu) {
+              #pragma unroll
+              for (int j = 0; j < 32; ++j) a += xy[j].x * xy[j].y;
+          } else for (int j = 0; j < 32; ++j) a = idris_add(a, idris_mul(xy[j].x, xy[j].y));
+      }
+      for (; i < n; ++i) { float2 p = get(i); a = idris_add(a, idris_mul(p.x, p.y)); }
+      return a;
   }
   // The involution orders signed zeros and subnormals. The group step
   // sees only numbers because each lane starts at the admitted infinite seed.
@@ -313,7 +356,8 @@ divisionMath = """
       uint u = uint(as_type<U>(a)) << (23 - p), v = uint(as_type<U>(b)) << (23 - p);
       uint x = u & 0x7fffffffu, y = v & 0x7fffffffu, sign = (u ^ v) & 0x80000000u;
       int e = int(x >> 23), f = int(y >> 23);
-      if (e && f && e + 125 >= f) return a / b;
+      T z = a / b;
+      if (isnormal(float(z))) return z;
       if (!min(x, y) || max(x, y) >= 0x7f800000u) return T(idris_integral(as_type<float>(u)) / idris_integral(as_type<float>(v)));
       int l = e ? 0 : int(clz(x)) - 8, r = f ? 0 : int(clz(y)) - 8;
       x = ((x << l) & 0x7fffffu) | 0x800000u;
