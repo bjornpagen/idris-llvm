@@ -77,12 +77,14 @@ optDeps : Maybe String -> List String
 optDeps Nothing  = []
 optDeps (Just k) = [k]
 
-||| Packed n uses n+1 equal row strips. No implicit fallback on a bad split.
+||| Packed n uses n+1 equal row strips. Only the projection uses the
+||| caller's arithmetic policy. Packing and activation remain ordered.
 public export
-data ConvRoute = Spatial | Packed Nat
+data ConvRoute = Spatial | Packed Nat ArithPolicy
 
+||| Expanding the channels selects a layout. The caller chooses the sum order.
 public export
-data UpRoute = Gather | Expand
+data UpRoute = Gather | Expand ArithPolicy
 
 public export
 record Schedule where
@@ -91,15 +93,20 @@ record Schedule where
   ups : Vect 5 UpRoute
   patchBytes : Nat
 
-ordered : String -> FnGraph -> List String -> List DagBinding -> Dispatch DagKernel
-ordered name fg deps args = Run name deps (MkDagKernel (generalKernel fg) StrictOrder args)
+-- Every stage reads its inputs in parameter order and owns one final output.
+dispatch : String -> KernelSource -> ArithPolicy -> List String -> List String -> String -> Dispatch DagKernel
+dispatch name kernel policy deps inputs out =
+  let args : List DagBinding
+      args = foldr (\src, rest => BindBuf src AccRead :: rest) [BindBuf out AccWrite] inputs
+  in Run name deps (MkDagKernel kernel policy args)
 
--- The two read views and the result occupy the same positions for
--- packed convolutions and channel expansion, with one arithmetic grant.
-projection : String -> Nat -> Nat -> Nat -> List String -> String -> String -> String -> Dispatch DagKernel
-projection name m n k deps x w y =
-  let op = denseProduct name (FixedRows m) n k PrecF32 RhsNormal (arithmetic relaxedMma) 0
-  in Run name deps (MkDagKernel op relaxedMma [BindBuf x AccRead, BindBuf w AccRead, BindBuf y AccWrite])
+ordered : String -> FnGraph -> List String -> List String -> String -> Dispatch DagKernel
+ordered name fg deps inputs out = dispatch name (generalKernel fg) StrictOrder deps inputs out
+
+projection : ArithPolicy -> String -> Nat -> Nat -> Nat -> List String -> String -> String -> String -> Dispatch DagKernel
+projection policy name m n k deps x w y =
+  let op = denseProduct name (FixedRows m) n k PrecF32 RhsNormal (arithmetic policy) 0
+  in dispatch name op policy deps [x,w] y
 
 emitConv3x3Relu : Nat -> ConvRoute -> (safetensorsPath, name : String) -> (cout : Nat) ->
                   TensorRef -> PlanState -> Either String (TensorRef, PlanState)
@@ -117,15 +124,10 @@ emitConv3x3Relu budget route stPath name cout inp st0 =
              (outVid,st3) = allocate outAid rows cout Workspace st2
              kConv = ordered convId
                (TO.directConv2dBiasActGraph convId h w cin cout 3 3 1 1 1 1 TO.ActRelu)
-               (optDeps inp.producerId)
-               [ BindBuf inp.viewId AccRead
-               , BindBuf wVid       AccRead
-               , BindBuf bVid       AccRead
-               , BindBuf outVid     AccWrite
-               ]
+               (optDeps inp.producerId) [inp.viewId,wVid,bVid] outVid
              st4 = addKernel kConv st3
          in Right (MkTensorRef outVid (Just convId) h w cout, st4)
-       Packed k => do
+       Packed k policy => do
          unless (modNatNZ h (S k) ItIsSucc == 0) (Left "unequal im2col strips")
          let sh = divNatNZ h (S k) ItIsSucc
              sRows  = sh * w
@@ -142,17 +144,17 @@ emitConv3x3Relu budget route stPath name cout inp st0 =
              packRows : Nat -> List String -> Dispatch DagKernel
              packRows i deps = ordered (im i)
                (TO.im2col2dSliceGraph (im i) h w cin 3 3 1 1 1 1 (i * sh) sh)
-               deps [BindBuf inp.viewId AccRead, BindBuf imVid AccWrite]
+               deps [inp.viewId] imVid
              activate : Nat -> List String -> Dispatch Later
              activate i prev = local (ordered (ac i) (TO.biasActSliceGraph (ac i) sRows cout (i * sRows) TO.ActRelu)
-               (gm i :: prev) [BindBuf preVid AccRead, BindBuf bVid AccRead, BindBuf outVid AccWrite])
+               (gm i :: prev) [preVid,bVid] outVid)
              -- Only the packing and activation kernels carry strip offsets.
              strips : Nat -> List (Dispatch Later) -> List (Dispatch Later)
              strips Z tail = tail
              strips (S i) tail = let prior = ac i in strips i
                (local (packRows (S i) [gm i]) :: Run (gm (S i)) [im (S i), prior] RepeatFirst ::
                 activate (S i) [prior] :: tail)
-             gemm = projection (gm 0) sRows cout kCols [im 0] imVid wVid preVid
+             gemm = projection policy (gm 0) sRows cout kCols [im 0] imVid wVid preVid
              batch = Begin gemm (activate 0 [] :: strips k [])
              st6 = addKernel (packRows 0 (optDeps inp.producerId)) st5
          Right (MkTensorRef outVid (Just (ac k)) h w cout, { kernelsRev $= (batch ::) } st6)
@@ -173,7 +175,7 @@ emitMaxPool2x2 idx inp st0 =
       poolId = "pool_" ++ show idx
       (outVid,st1) = allocate ("s_pool_" ++ show idx) ouRows c Workspace st0
       kPool = ordered poolId (TO.pool2dGraph poolId TO.PoolMax h w c 2 2 2 2)
-        (optDeps inp.producerId) [BindBuf inp.viewId AccRead, BindBuf outVid AccWrite]
+        (optDeps inp.producerId) [inp.viewId] outVid
       st2 = addKernel kPool st1
   in (MkTensorRef outVid (Just poolId) outH outW c, st2)
 
@@ -199,29 +201,18 @@ emitUpConcat2x2 route layerNm stPath idx cout inp skip st0 =
              upDeps = optDeps inp.producerId ++ optDeps skip.producerId
              kUpcat = ordered upId
                (TO.directConvTranspose2dBiasConcatGraph upId h w 2 2 cin cout cskip)
-               upDeps
-               [ BindBuf inp.viewId  AccRead
-               , BindBuf wVid        AccRead
-               , BindBuf bVid        AccRead
-               , BindBuf skip.viewId AccRead
-               , BindBuf outVid      AccWrite
-               ]
+               upDeps [inp.viewId,wVid,bVid,skip.viewId] outVid
              st4 = addKernel kUpcat st3
          in (MkTensorRef outVid (Just upId) outH outW cTotal, st4)
-       Expand =>
+       Expand policy =>
          let gemmId  = "gemm_t" ++ show idx
              (preVid,st3) = allocate ("s_pre_t" ++ show idx) inRows cols4 Workspace st2
              (outVid,st4) = allocate outAid outRows cTotal Workspace st3
-             kGemm = projection gemmId inRows cols4 cin (optDeps inp.producerId) inp.viewId wVid preVid
+             kGemm = projection policy gemmId inRows cols4 cin (optDeps inp.producerId) inp.viewId wVid preVid
              upDeps = gemmId :: optDeps skip.producerId
              kUpcat = ordered upId
                (TO.pixelShuffleBiasConcatGraph upId h w 2 2 cout cskip)
-               upDeps
-               [ BindBuf preVid      AccRead
-               , BindBuf bVid        AccRead
-               , BindBuf skip.viewId AccRead
-               , BindBuf outVid      AccWrite
-               ]
+               upDeps [preVid,bVid,skip.viewId] outVid
              st5 = addKernel kUpcat (addKernel kGemm st4)
          in (MkTensorRef outVid (Just upId) outH outW cTotal, st5)
 
@@ -238,12 +229,7 @@ emitHeadCrop layerNm stPath crop outViewId inp st0 =
       (wVid,bVid,st2) = weights stPath layerNm cin 1 1 st0
       kHead = ordered headId
         (TO.directConv2dCropBiasActGraph headId h w cin 1 1 1 0 0 1 1 crop crop crop crop TO.ActReluClamp01)
-        (optDeps inp.producerId)
-        [ BindBuf inp.viewId AccRead
-        , BindBuf wVid       AccRead
-        , BindBuf bVid       AccRead
-        , BindBuf outViewId  AccWrite
-        ]
+        (optDeps inp.producerId) [inp.viewId,wVid,bVid] outViewId
   in addKernel kHead st2
 
 record Cursor where
