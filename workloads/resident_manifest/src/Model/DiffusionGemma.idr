@@ -5,7 +5,6 @@ module Model.DiffusionGemma
 
 import Data.List
 import Data.SortedMap
-import Data.String
 import Weights.Safetensors
 
 %default total
@@ -18,12 +17,7 @@ record Dimensions where
   hidden, vocab, shared, expert, experts : Nat
   heads, localKV, globalKV, localDim, globalDim : Nat
 
-record Decoder where
-  constructor MkDecoder
-  dims : Dimensions
-  layers : List Attention
-
-parseConfig : List (String, JsonVal) -> Either SafetensorsError Decoder
+parseConfig : List (String, JsonVal) -> Either SafetensorsError (Dimensions, List Attention)
 parseConfig root = do
   JStr "diffusion_gemma" <- field "model_type" root
     | _ => Left (StSchemaError "model_type" "expected diffusion_gemma")
@@ -41,7 +35,7 @@ parseConfig root = do
   JArr raw <- field "layer_types" fs
     | _ => Left (StSchemaError "layer_types" "expected an array")
   schedule <- traverse attention raw
-  if count == length schedule then Right (MkDecoder ds schedule)
+  if count == length schedule then Right (ds, schedule)
     else Left (StSchemaError "layer_types" "length disagrees with num_hidden_layers")
   where
     dimension : List (String, JsonVal) -> String -> Either SafetensorsError Nat
@@ -57,11 +51,7 @@ parseConfig root = do
 
 data Storage = Resident | Experts
 
-record Weight where
-  constructor W
-  storage : Storage
-  name : String
-  shape : List Nat
+data Weight = W Storage String (List Nat)
 
 mlp : String -> Dimensions -> List Weight
 mlp path d =
@@ -69,10 +59,9 @@ mlp path d =
   , W Resident (path ++ "up_proj.weight") [d.shared, d.hidden]
   , W Resident (path ++ "down_proj.weight") [d.hidden, d.shared] ]
 
-layerWeights : Dimensions -> Nat -> Attention -> List Weight
-layerWeights d i kind =
-  let path = "model.decoder.layers." ++ show i ++ "."
-      (width, kv, values) = case kind of
+layerWeights : Dimensions -> Attention -> List Weight
+layerWeights d kind =
+  let (width, kv, values) = case kind of
         Sliding => (d.localDim, d.localKV,
                     [W Resident "self_attn.v_proj.weight" [d.localKV * d.localDim, d.hidden]])
         Full => (d.globalDim, d.globalKV, [])
@@ -93,15 +82,14 @@ layerWeights d i kind =
         [ "input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm"
         , "post_feedforward_layernorm_1", "pre_feedforward_layernorm_2"
         , "post_feedforward_layernorm_2", "post_feedforward_layernorm" ]
-  in map (\w => {name := path ++ w.name} w) (values ++ weights ++ norms ++ mlp "mlp." d)
+  in values ++ weights ++ norms ++ mlp "mlp." d
 
-expected : Decoder -> List Weight
-expected (MkDecoder d layers) =
-  [ W Resident "model.decoder.embed_tokens.weight" [d.vocab, d.hidden]
-  , W Resident "model.decoder.norm.weight" [d.hidden]
-  , W Resident "model.decoder.self_conditioning.pre_norm.weight" [d.hidden] ]
-  ++ mlp "model.decoder.self_conditioning." d
-  ++ concat (zipWith (layerWeights d) [0 .. minus (length layers) 1] layers)
+globals : Dimensions -> List Weight
+globals d =
+  [ W Resident "embed_tokens.weight" [d.vocab, d.hidden]
+  , W Resident "norm.weight" [d.hidden]
+  , W Resident "self_conditioning.pre_norm.weight" [d.hidden] ]
+  ++ mlp "self_conditioning." d
 
 public export
 record DecoderSummary where
@@ -112,23 +100,28 @@ record DecoderSummary where
 export
 inspectDecoder : List (String, JsonVal) -> Manifest -> Either SafetensorsError DecoderSummary
 inspectDecoder config manifest = do
-  decoder <- parseConfig config
-  let actual = filter (isPrefixOf "model.decoder." . (.key)) manifest.tensors
-      byName = SortedMap.fromList (map (\tm => (tm.key, tm)) actual)
-      schema = expected decoder
-  (resident, experts) <- tally byName schema 0 0
-  if length schema == length actual
-    then Right (MkSummary (length decoder.layers) decoder.dims.experts (length actual) resident experts)
+  (d, layers) <- parseConfig config
+  -- Only decoder tensors count. Index relative names so tree comparisons skip the common root.
+  let root = "model.decoder."
+      skip = length root
+      (actual, byName) = foldl (\acc@(n, m), tm =>
+        if substr 0 skip tm.key == root
+          then (S n, SortedMap.insert (substr skip (length tm.key) tm.key) tm m) else acc)
+        (Z, SortedMap.empty) manifest.tensors
+      sliding = layerWeights d Sliding
+      full = layerWeights d Full
+  let tally : String -> Nat -> Nat -> Nat -> Nat -> List Weight -> Either SafetensorsError DecoderSummary
+      tally _ i n r e [] = Right (MkSummary i d.experts n r e)
+      tally path i n r e (W storage name shape :: ws) =
+        let key = path ++ name in case SortedMap.lookup key byName of
+          Nothing => Left (StSchemaError (root ++ key) "missing tensor")
+          Just tm => if tm.dtype /= BF16 || tm.shape /= shape
+            then Left (StSchemaError tm.key ("expected BF16 " ++ show shape))
+            else case storage of
+              Resident => tally path i (S n) (r + byteSize tm) e ws
+              Experts => tally path i (S n) r (e + byteSize tm) ws
+  start <- tally "" 0 0 0 0 (globals d)
+  result <- foldlM (\(MkSummary i _ n r e), kind =>
+    tally ("layers." ++ show i ++ ".") (S i) n r e (case kind of Sliding => sliding; Full => full)) start layers
+  if result.numTensors == actual then Right result
     else Left (StSchemaError "decoder" "unexpected tensors beyond configured layers")
-  where
-    tally : SortedMap String TensorMeta -> List Weight -> Nat -> Nat ->
-            Either SafetensorsError (Nat, Nat)
-    tally _ [] r e = Right (r, e)
-    tally byName (w :: ws) r e = do
-      Just tm <- pure (SortedMap.lookup w.name byName)
-        | Nothing => Left (StSchemaError w.name "missing tensor")
-      if tm.dtype /= BF16 || tm.shape /= w.shape
-        then Left (StSchemaError w.name ("expected BF16 " ++ show w.shape))
-        else case w.storage of
-          Resident => tally byName ws (r + byteSize tm) e
-          Experts => tally byName ws r (e + byteSize tm)
