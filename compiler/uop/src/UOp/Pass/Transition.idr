@@ -131,7 +131,7 @@ retain g = runST (\s => do
   ns <- loadNodeTblST {s} g.nodes
   rs <- loadRgnTblST g.regions
   let cap = regionCapacity g
-  reachableIds <- collectReachableRegionsST (length g.regions) cap ns rs g.root
+  reachableIds <- collectReachableRegionsST cap ns rs g.root
   keep <- newSTBitSet cap
   forEachST reachableIds (setBitST keep)
   nodes <- newSTBitSet (definitionCapacity g)

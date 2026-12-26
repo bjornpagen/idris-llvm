@@ -44,14 +44,13 @@ canPeelArmST : FnGraph -> RegionId -> UOpId -> Nat -> Nat -> Maybe (List a) -> B
                ST s (Maybe (PeelPlan a))
 canPeelArmST callee armR p0 sid cid fields isCall forbidP0Use = do
   let rCap = regionCapacity callee
-      rLim = S (length callee.regions)
   rm <- loadRgnTblST callee.regions
   mArm  <- lookupST rm armR
   mRoot <- lookupST rm callee.root
   case (mArm, mRoot) of
     (Just _, Just _) => do
       cMap    <- buildChildRgnTblST False callee.regions
-      subRgns <- collectSubtreeRegionsST rLim rCap cMap armR
+      subRgns <- collectSubtreeRegionsST rCap cMap armR
       let maxRgns  : Nat = if isCall then 8 else 12
           maxNodes : Nat = if isCall then 40 else 48
       ifST (length subRgns > maxRgns) (pure Nothing) (do
@@ -141,7 +140,7 @@ clone callee curR entryR args arm site startN startR = do
           Just p => pure p.armRegions
           Nothing => do
             children <- buildChildRgnTblST False callee.regions
-            collectSubtreeRegionsST (S (length callee.regions)) cRCap children entryR
+            collectSubtreeRegionsST cRCap children entryR
         rMap      <- newSTTable cRCap
         insertST rMap entryR curR
         nextRRef  <- newSTRef startR

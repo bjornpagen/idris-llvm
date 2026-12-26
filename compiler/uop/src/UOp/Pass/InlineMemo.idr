@@ -101,7 +101,7 @@ splice ix delay body d = do
                           pure (not (elem v n.src))) between) captures
   True <- pure free | False => pure Nothing
   kids <- buildChildRgnTblST False g.regions
-  sub <- collectSubtreeRegionsST (S (length g.regions)) cap kids body.rgnId
+  sub <- collectSubtreeRegionsST cap kids body.rgnId
   inside <- newSTBitSet cap
   forEachST sub (setBitST inside)
   False <- anyListST (\n => if n.op == OpTailCall then testBitST inside n.home else pure False) g.nodes
@@ -118,7 +118,7 @@ splice ix delay body d = do
     Just v => insertST subst d.force.nodeId !(lookupOrST subst v v)
     Nothing => do
       inner <- buildChildRgnTblST True g.regions
-      rs <- collectSubtreeRegionsST (S (length g.regions)) cap inner body.rgnId
+      rs <- collectSubtreeRegionsST cap inner body.rgnId
       forEachST rs (setBitST returns)
   True <- pure (isJust result || isJust target) | False => pure Nothing
   let killed = [delay.nodeId, d.force.nodeId, if isJust result then body.term else host.term]

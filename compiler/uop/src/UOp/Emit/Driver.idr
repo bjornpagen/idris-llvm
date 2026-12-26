@@ -893,11 +893,7 @@ releaseGraph tailBase g groups = do
 -- The same parent walk classifies these sites during tail lowering.
 callsST : StackGraph s -> STMap FnId s FnGraph -> STSet FnId s -> FnGraph -> ST s ()
 callsST g fns tailCC f = do
-  scopes <- ifST (any (isValueSubRgnKind . (.kind)) f.regions) (do
-    let cap = regionCapacity f
-    regions <- newSTNatMap cap
-    forEachST f.regions (\r => insertNatMap regions r.rgnId r)
-    Just <$> computeFnRetRgnsST regions f.regions cap) (pure Nothing)
+  leaves <- leavesFnST f
   caller <- testBitST tailCC f.fnId
   defs <- newSTRef (the (Maybe (STMap UOpId s Definition)) Nothing)
   forEachST f.nodes (\nd => do
@@ -906,9 +902,7 @@ callsST g fns tailCC f = do
           Just target => do
             transfer <- ifST isTail (do
               callee <- testBitST tailCC fn
-              outer <- case scopes of
-                Nothing => pure True
-                Just bits => testBitST bits nd.home
+              outer <- leaves nd.home
               pure (tailTransfer (returnSite outer)
                      (if caller then CCTail else CCC) (if callee then CCTail else CCC)
                      f.retTy target.retTy)) (pure RetainFrame)

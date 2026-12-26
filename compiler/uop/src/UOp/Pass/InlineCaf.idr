@@ -121,31 +121,6 @@ isLoopKind RgnReduceBody = True
 isLoopKind RgnArrayBody  = True
 isLoopKind _             = False
 
-buildInLoopRgnBitsST : FnGraph -> ST s (STSet RegionId s)
-buildInLoopRgnBitsST fg = do
-  let rCap = regionCapacity fg
-      rLim = S (length fg.regions)
-  rm     <- loadRgnTblST fg.regions
-  inLoop <- newSTBitSet rCap
-  forEachST fg.regions (\rn0 => do
-    curRef <- newSTRef (Just rn0.rgnId)
-    hitRef <- newSTRef False
-    whileFuelST rLim (do
-      mc <- readSTRef curRef
-      case mc of
-        Nothing => pure False
-        Just r  => do
-          mrn <- lookupST rm r
-          case mrn of
-            Nothing => do writeSTRef curRef Nothing; pure False
-            Just rn =>
-              ifST (isLoopKind rn.kind)
-                (do writeSTRef hitRef True; writeSTRef curRef Nothing; pure False)
-                (do writeSTRef curRef rn.parent; pure (isJust rn.parent)))
-    hit <- readSTRef hitRef
-    whenST hit (setBitST inLoop rn0.rgnId))
-  pure inLoop
-
 -- Every direct call counts, including those in memo bodies.
 computeInCycleBitsST : Bound Functions -> CallEdges s m -> ST s (STSet FnId s)
 computeInCycleBitsST end edges = do
@@ -241,7 +216,9 @@ memoizePureCafs mod =
                        (setBitST tableRoots fg.fnId)
            _ => pure ())
        forEachST mod.fns (\fg => do
-         loopRgns <- buildInLoopRgnBitsST fg
+         rm <- loadRgnTblST fg.regions
+         loopRgns <- regionsWhereST (\outer, r => isLoopKind r.kind || fromMaybe False outer)
+                       rm fg.regions (regionCapacity fg)
          tableCalls <- newSTRef (the (List (FnId, UOpId)) [])
          forEachST fg.nodes (\nd =>
            whenST (isCallNode nd) (

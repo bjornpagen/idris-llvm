@@ -199,60 +199,63 @@ isRgnDescendantST limit rm cur anc = do
   readSTRef resRef
 
 public export
-collectSubtreeRegionsST : Nat -> Bound Regions -> STMap RegionId s (List RegionId) -> RegionId -> ST s (List RegionId)
-collectSubtreeRegionsST limit rCap childTbl start = do
-  vis <- newSTBitSet (widen rCap start)
-  stk <- newSTVec 16
+collectSubtreeRegionsST : Bound Regions -> STMap RegionId s (List RegionId) -> RegionId -> ST s (List RegionId)
+collectSubtreeRegionsST rCap childTbl start = do
   out <- newSTVec 16
-  setBitST vis start
-  _ <- pushSTVec stk start
-  whileFuelST limit (do
-    mr <- popSTVec stk
-    case mr of
-      Nothing => pure False
-      Just r  => do
-        _ <- pushSTVec out r
-        mkids <- lookupST childTbl r
-        forEachST (reverse (fromMaybe [] mkids)) (\c => do
-          seen <- testBitST vis c
-          unlessST seen (do setBitST vis c; _ <- pushSTVec stk c; pure ()))
-        pure True)
+  todo <- newVisitWorklist (widen rCap start)
+  _ <- pushWorklist todo start
+  drainVisitOnce todo (\r => do
+    _ <- pushSTVec out r
+    kids <- lookupNatMapOr childTbl r []
+    pushAllWorklist todo (reverse kids))
   toListSTVec out
+
+||| What each region takes from the one around it, outermost first. A region
+||| that no root contains takes nothing.
+export
+inheritST : (Maybe a -> RegionNode -> ST s a) -> STMap RegionId s RegionNode -> List RegionNode -> Bound Regions ->
+            ST s (STMap RegionId s a)
+inheritST step rgnMap rgns rCap = do
+  inner <- buildChildRgnTblST False rgns
+  taken <- newSTTable rCap
+  todo <- newVisitWorklist rCap
+  let enter : Maybe a -> RegionNode -> ST s ()
+      enter outer r = do insertST taken r.rgnId !(step outer r); ignore (pushWorklist todo r.rgnId)
+  forEachST rgns (\r => whenST (isNothing r.parent) (enter Nothing r))
+  drainVisitOnce todo (\r => do
+    here <- lookupST taken r
+    kids <- lookupNatMapOr inner r []
+    forEachST kids (\k => whenJustST !(lookupST rgnMap k) (enter here)))
+  pure taken
+
+||| The regions whose inherited answer is yes.
+export
+regionsWhereST : (Maybe Bool -> RegionNode -> Bool) -> STMap RegionId s RegionNode -> List RegionNode ->
+                 Bound Regions -> ST s (STSet RegionId s)
+regionsWhereST step rgnMap rgns rCap = do
+  taken <- inheritST (\outer, r => pure (step outer r)) rgnMap rgns rCap
+  out <- newSTBitSet rCap
+  forEachST rgns (\r => whenST !(lookupNatMapOr taken r.rgnId False) (setBitST out r.rgnId))
+  pure out
 
 public export
 collectSubtreeRegions : Bool -> FnGraph -> RegionId -> List RegionId
 collectSubtreeRegions stopAtNested fg start = runST (\s => do
   cTbl <- buildChildRgnTblST {s} stopAtNested fg.regions
-  collectSubtreeRegionsST (S (length fg.regions)) (regionCapacity fg) cTbl start)
+  collectSubtreeRegionsST (regionCapacity fg) cTbl start)
 
 public export
-collectReachableRegionsST : Nat -> Bound Regions -> STMap UOpId s UOpNode -> STMap RegionId s RegionNode ->
+collectReachableRegionsST : Bound Regions -> STMap UOpId s UOpNode -> STMap RegionId s RegionNode ->
                             RegionId -> ST s (List RegionId)
-collectReachableRegionsST limit rCap nm rm rootR = do
-  vis <- newSTBitSet (widen rCap rootR)
-  stk <- newSTVec 16
+collectReachableRegionsST rCap nm rm rootR = do
   out <- newSTVec 16
-  setBitST vis rootR
-  _ <- pushSTVec stk rootR
-  let pushR : RegionId -> ST s ()
-      pushR r = do
-        seen <- testBitST vis r
-        unlessST seen (do setBitST vis r; _ <- pushSTVec stk r; pure ())
-  whileFuelST limit (do
-    mr <- popSTVec stk
-    case mr of
-      Nothing => pure False
-      Just r  => do
-        mrn <- lookupST rm r
-        whenJustST mrn (\rn => do
-          _ <- pushSTVec out r
-          forEachST (reverse rn.decls) (pushR . snd)
-          mTerm <- lookupST nm rn.term
-          whenJustST mTerm (\tn => forEachST (reverse (childRegionsOfNode tn)) pushR)
-          forEachST (reverse rn.stmts) (\sid => do
-            mnd <- lookupST nm sid
-            whenJustST mnd (\nd => forEachST (reverse (childRegionsOfNode nd)) pushR)))
-        pure True)
+  todo <- newVisitWorklist (widen rCap rootR)
+  _ <- pushWorklist todo rootR
+  drainVisitOnce todo (\r => whenJustST !(lookupST rm r) (\rn => do
+    _ <- pushSTVec out r
+    pushAllWorklist todo (reverse (map snd rn.decls))
+    forEachST (rn.term :: reverse rn.stmts) (\u =>
+      whenJustST !(lookupST nm u) (pushAllWorklist todo . reverse . childRegionsOfNode))))
   toListSTVec out
 
 public export

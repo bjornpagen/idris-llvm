@@ -230,7 +230,7 @@ tryThreadKnownConJoinST rLim rCap nm rm reachBits ownerR jr jrs fg =
                                 childTbl <- buildChildRgnTblST False fg.regions
                                 ownerTbl <- newSTTable rCap
                                 forEachST matches (\m => do
-                                  subs <- collectSubtreeRegionsST rLim rCap childTbl m.armR
+                                  subs <- collectSubtreeRegionsST rCap childTbl m.armR
                                   forEachST subs (\sr => insertST ownerTbl sr m))
                                 let nCap = definitionCapacity fg
                                 repTbl    <- newSTTable nCap
@@ -323,7 +323,7 @@ simplifyJoinsST fg0 =
           nm <- loadNodeTblST g.nodes
           ps <- argumentTableST nCap g.regions
           rm <- loadRgnTblST g.regions
-          rq <- collectReachableRegionsST rLim rCap nm rm g.root
+          rq <- collectReachableRegionsST rCap nm rm g.root
           m1 <- tryCollapseUniformJumpSwitchST nm ps rm rq g
           case m1 of
             Just g1 => do writeSTRef gRef g1; modifySTRef cntRef S; pure True

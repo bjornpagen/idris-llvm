@@ -2,7 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Shared tail-pass primitives in flat O(1) `Linear.ST` (`STTables`):
 ||| `STFnArena` mutable graph builder,
-||| O(R) memoized region-chain bitsets, iterative Tarjan call-graph SCCs over
+||| region predicates, iterative Tarjan call-graph SCCs over
 ||| sparse adjacency lists, trailing-gap safety checks, state-loop
 ||| wrapping, and self-recursive `OpTailCall` -> a loop label with `OpJump` promotion.
 module UOp.Pass.TailLoop
@@ -199,98 +199,40 @@ compactFnArenaST arena removedBS = do
     pure (retainBindings rn stmts)) fg.regions
   pure (normalizeDenseIds ({ nodes := nodes, regions := regions } fg))
 
--- Unified O(R) memoized region-chain bitset evaluator
+-- What a region says about every region inside it
 
-public export
-data RgnStep = RgnStopFalse | RgnStopTrue | RgnFollowParent
-
-||| Evaluate a parent-chain property across every region in strict O(R) using
-||| a 4-state `STIdTable` (0=unseen, 1=false, 2=true, 3=visiting) and `STVec`.
-public export
-computeRgnPredSetST : STMap RegionId s RegionNode -> List RegionNode -> Bound Regions ->
-                      (RegionNode -> RgnStep) -> ST s (STSet RegionId s)
-computeRgnPredSetST rgnMap rgns rCap stepFn = do
-  let rCnt = length rgns
-  state <- newSTIdTable rCap (the Nat 0)
-  outBS <- newSTBitSet rCap
-  trail <- newSTVec (max 4 (min rCnt 32))
-  curR  <- newSTRef (the (Maybe RegionId) Nothing)
-  resR  <- newSTRef (the Nat 1)
-  forEachST rgns (\rn0 => do
-    st0 <- readIdTable state rn0.rgnId
-    whenST (st0 == Just 0) $ do
-      clearSTVec trail
-      writeSTRef curR (Just rn0.rgnId)
-      writeSTRef resR 1
-      whileFuelST (S rCnt) $ do
-        mc <- readSTRef curR
-        case mc of
-          Nothing => pure False
-          Just cur => do
-            Just st <- readIdTable state cur | Nothing => do writeSTRef resR 1; pure False
-            ifST (st == 1 || st == 2)
-              (do writeSTRef resR st; pure False)
-              (ifST (st == 3)
-                (do writeSTRef resR 1; pure False)
-                (do writeIdTable state cur 3
-                    _ <- pushSTVec trail cur
-                    mRn <- lookupNatMap rgnMap cur
-                    case mRn of
-                      Nothing => do writeSTRef resR 1; pure False
-                      Just rn => case stepFn rn of
-                        RgnStopFalse    => do writeSTRef resR 1; pure False
-                        RgnStopTrue     => do writeSTRef resR 2; pure False
-                        RgnFollowParent => case rn.parent of
-                          Nothing => do writeSTRef resR 1; pure False
-                          Just p  => do writeSTRef curR (Just p); pure True))
-      ans <- readSTRef resR
-      tLen <- lenSTVec trail
-      forRangeST 0 tLen (\i => do
-        mR <- readSTVec trail i
-        whenJustST mR (\r => do
-          writeIdTable state r ans
-          whenST (ans == 2) (setBitST outBS r))))
-  pure outBS
-
+||| The regions whose return leaves the function.
 public export
 computeFnRetRgnsST : STMap RegionId s RegionNode -> List RegionNode -> Bound Regions -> ST s (STSet RegionId s)
-computeFnRetRgnsST rgnMap rgns rCap =
-  computeRgnPredSetST rgnMap rgns rCap (\rn =>
-    if isValueSubRgnKind rn.kind then RgnStopFalse
-    else case rn.parent of Nothing => RgnStopTrue; Just _ => RgnFollowParent)
+computeFnRetRgnsST = regionsWhereST (\outer, r => not (isValueSubRgnKind r.kind) && fromMaybe True outer)
 
 -- Linked verification has checked actuals and region result types.
 -- A tail call in a value body returns to that body, so it still contributes
 -- a non-tail edge to its enclosing function's call graph.
 export
+leavesFnST : FnGraph -> ST s (RegionId -> ST s Bool)
+leavesFnST fg =
+  ifST (not (any (isValueSubRgnKind . (.kind)) fg.regions)) (pure (const (pure True))) $ do
+    regions <- loadRgnTblST fg.regions
+    testBitST <$> computeFnRetRgnsST regions fg.regions (regionCapacity fg)
+
+export
 forEachCallST : FnGraph -> (FnId -> Bool -> ST s ()) -> ST s ()
 forEachCallST fg visit = do
-  returning <- ifST (any (isValueSubRgnKind . (.kind)) fg.regions)
-    (do let cap = regionCapacity fg
-        regions <- newSTNatMap cap
-        forEachST fg.regions (\r => insertNatMap regions r.rgnId r)
-        map Just (computeFnRetRgnsST regions fg.regions cap))
-    (pure Nothing)
+  leaves <- leavesFnST fg
   forEachST fg.nodes (\n => case n.instr of
     InstCall fn => visit fn False
-    InstTailCall fn => case returning of
-      Nothing => visit fn True
-      Just exits => testBitST exits n.home >>= visit fn
+    InstTailCall fn => leaves n.home >>= visit fn
     _ => pure ())
 
 public export
 computeInLoopRgnsST : STMap RegionId s RegionNode -> List RegionNode -> Bound Regions -> ST s (STSet RegionId s)
-computeInLoopRgnsST rgnMap rgns rCap =
-  computeRgnPredSetST rgnMap rgns rCap (\rn =>
-    if rn.kind == RgnLoop then RgnStopTrue
-    else case rn.parent of Nothing => RgnStopFalse; Just _ => RgnFollowParent)
+computeInLoopRgnsST = regionsWhereST (\outer, r => r.kind == RgnLoop || fromMaybe False outer)
 
 public export
 computeDescRgnsST : STMap RegionId s RegionNode -> List RegionNode -> Bound Regions -> RegionId -> ST s (STSet RegionId s)
 computeDescRgnsST rgnMap rgns rCap anc =
-  computeRgnPredSetST rgnMap rgns rCap (\rn =>
-    if rn.rgnId == anc then RgnStopTrue
-    else case rn.parent of Nothing => RgnStopFalse; Just _ => RgnFollowParent)
+  regionsWhereST (\outer, r => r.rgnId == anc || fromMaybe False outer) rgnMap rgns rCap
 
 -- Exact O(N + E) use-count table
 
