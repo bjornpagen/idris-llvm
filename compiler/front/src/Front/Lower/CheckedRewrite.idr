@@ -403,26 +403,6 @@ buildAcyclicReach edges =
           then reject u (RjPrecedenceCycle u) ("precedence cycle involving " ++ show u)
           else go step budget us (NameMap.insert u reached acc)
 
-||| Pure re-entry cycle check over an explicit callee graph (exposed for dense-DAG witnesses).
-public export
-checkReentryGraph : (Name -> List Name) -> Nat -> List Name -> List (Name, List Name) -> Either RewriteReject ()
-checkReentryGraph callees budget lhsHeads ruleRhs = go ruleRhs
-  where
-    lhsMap : NameMap ()
-    lhsMap = foldl (\m, h => NameMap.insert h () m) NameMap.empty lhsHeads
-
-    hitLhs : NameMap () -> List Name -> Maybe Name
-    hitLhs _ [] = Nothing
-    hitLhs reached (h :: hs) = if isJust (NameMap.lookup h reached) then Just h else hitLhs reached hs
-
-    go : List (Name, List Name) -> Either RewriteReject ()
-    go [] = Right ()
-    go ((rName, starts) :: rest) = case reachComplete callees budget starts of
-      Left stopped => reject rName (RjReachabilityIncomplete stopped) ("incomplete re-entry traversal at " ++ show stopped)
-      Right reached => case hitLhs reached (NameMap.keys lhsMap) of
-        Just cyc => reject rName (RjReentryCycle cyc) ("re-entry cycle back to rule head " ++ show cyc)
-        Nothing  => go rest
-
 ------------------------------------------------------------------------
 -- 3. Exhaustive Primitive Purity & First-Order Type Classification
 ------------------------------------------------------------------------

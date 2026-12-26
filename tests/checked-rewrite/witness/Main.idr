@@ -171,8 +171,6 @@ runPureWitnesses = do
       step : Name -> List Name
       step n = fromMaybe [] (NameMap.lookup n adjMap)
       rNm = fromMaybe ruleH (head' vs)
-      k12Catch = checkReentryGraph step 14 [ruleH] [(rNm, [rNm])]
-      k12FailClosed = checkReentryGraph step 5 [ruleH] [(rNm, [rNm])]
       primBad = not (any id [primIsPureTotal (Div IntType), primIsPureTotal (Mod IntType),
                   primIsPureTotal StrHead, primIsPureTotal StrTail, primIsPureTotal StrIndex,
                   primIsPureTotal BelieveMe, primIsPureTotal Crash,
@@ -215,8 +213,8 @@ runPureWitnesses = do
       isUnk = hasReject (\case RjOverlapUnknown _ => True; _ => False)
       isUnj = hasReject (\case RjUnjoinableOverlap _ => True; _ => False)
   pure
-    [ ("W1a dense K12 DAG (66 edges) re-entry cycle caught in <=14 pops", isRejectKind (RjReentryCycle ruleH) k12Catch)
-    , ("W1b insufficient reachability budget fails closed (never partial)", hasReject (\case RjReachabilityIncomplete _ => True; _ => False) k12FailClosed)
+    [ ("W1a dense K12 DAG (66 edges) reaches the rule head in 13 pops, one a vertex", either (const False) (isJust . NameMap.lookup ruleH) (reachComplete step 13 [rNm]))
+    , ("W1b insufficient reachability budget fails closed (never partial)", not (isRightE (reachComplete step 12 [rNm])))
     , ("W1c unifyFO f(S^63 x) vs f(S^63 y): budget 64 is Unknown, 65 is Unified", unifyFO 64 [(deepFx, deepFy)] == FOUnifyUnknown && isUnif (unifyFO 65 [(deepFx, deepFy)]))
     , ("W1d unifyFO f(S^63 Z) vs f(S^63 (S y)): budget 64 is Unknown, 65 is Disjoint", unifyFO 64 [(deepFZ, deepFSy)] == FOUnifyUnknown && unifyFO 65 [(deepFZ, deepFSy)] == FOUnifyDisjoint)
     , ("W1e checkPatternOverlaps rejects unify & norm Unknown fail-closed", isUnk (checkPatternOverlaps (\_, _ => 64) normBudgetFor [prOv1, prOv2]) && isUnk (checkPatternOverlaps (\_, _ => 64) normBudgetFor [prDj1, prDj2]) && isUnk (checkPatternOverlaps unifyBudgetFor (\_, _ => 0) [prOv1, prOv2]))
@@ -313,7 +311,7 @@ runW5Rev revFn boolTy resRev = do
   fakeRev <- mkNSName (miAsNamespace (unsafeFoldModuleIdent [!(intern "LocalMod")])) "rev"
   let revInfo = MkFnInfo 1 "idr_rev" [(TSum 0, Owned)] (TSum 0)
       eaBool = MkErasedArg (Ref fc0 (TyCon 0) boolTy) (SAStatic (Ref fc0 (TyCon 0) boolTy))
-  ([xsUid], bInit) <- pure (initFnBuilder "test_rev" [(TSum 0, Owned)] (TSum 0)) | _ => pure (Left "init_rev")
+  ([xsUid], bInit) <- pure (initFnBuilder (MkFnInfo 0 "test_rev" [(TSum 0, Owned)] (TSum 0))) | _ => pure (Left "init_rev")
   Right (uInner, bMid) <- pure (emitCall (MkLoc "test" 1 1) revInfo [xsUid] bInit) | Left _ => pure (Left "emit_rev")
   let act0 = recordPureCall bMid uInner revFn [eaInt] [xsUid] (TSum 0) emptyActive
       siteOk = MkRewriteSite fc0 revFn [eaInt] [uInner] (TSum 0)
@@ -363,10 +361,9 @@ runW5OrdPeel idFn keepFn keep2Fn peelFn mirFn resRen resKeep resKeep2 resPeel = 
       mirInfo = MkFnInfo 5 "idr_mirror" [(TSum 0, Owned)] (TSum 0); borMirInfo = MkFnInfo 6 "idr_borrow_mirror" [(TSum 0, Borrow)] (TSum 0)
       mHooks = MkRewriteHooks (\_, fn, _ => ok (if fn == mirFn then Just mirInfo else Nothing)) (\_, _, _ => ok Nothing)
       borHooks = MkRewriteHooks (\_, fn, _ => ok (if fn == mirFn then Just borMirInfo else Nothing)) (\_, _, _ => ok Nothing)
-  okHO <- case initFnBuilder "test_clos" [(TSum 1, Owned)] (TSum 1) of
-    ([clUid], bClos) => either (const False) isNothing <$> tryCheckedRewrite ExprPos rsRen dummyHooks emptyActive (MkRewriteSite fc0 idFn [eaInt] [clUid] (TSum 1)) bClos
-    _ => pure False
-  let (_, bOrd0) = initFnBuilder "test_order" [] (TSum 0)
+  ([clUid], bClos) <- pure (initFnBuilder (MkFnInfo 0 "test_clos" [(TSum 1, Owned)] (TSum 1))) | _ => pure (Left "init_clos")
+  okHO <- either (const False) isNothing <$> tryCheckedRewrite ExprPos rsRen dummyHooks emptyActive (MkRewriteSite fc0 idFn [eaInt] [clUid] (TSum 1)) bClos
+  let (_, bOrd0) = initFnBuilder (MkFnInfo 0 "test_order" [] (TSum 0))
   Right (uCrash, bOrd1) <- pure (emitCall (MkLoc "test" 2 1) crashInfo [] bOrd0) | Left _ => pure (Left "emit_crash")
   Right (uExit, bOrd2)  <- pure (emitCall (MkLoc "test" 3 1) exitInfo [] bOrd1)  | Left _ => pure (Left "emit_exit_ord")
   Right rOrd1 <- tryCheckedRewrite TailPos rsKeep dummyHooks emptyActive (MkRewriteSite fc0 keepFn [eaInt, eaInt] [uCrash, uExit] (TSum 0)) bOrd2 | Left _ => pure (Left "try_keep1")
@@ -376,12 +373,12 @@ runW5OrdPeel idFn keepFn keep2Fn peelFn mirFn resRen resKeep resKeep2 resPeel = 
         Right fg => case fg.regions of [rgn] => u == wantU && rgn.stmts == [uCrash, uExit]; _ => False
         Left _ => False
       chkOrder _ _ = False
-  ([xsUid], bInit) <- pure (initFnBuilder "test_peel" [(TSum 0, Owned)] (TSum 0)) | _ => pure (Left "init_peel")
+  ([xsUid], bInit) <- pure (initFnBuilder (MkFnInfo 0 "test_peel" [(TSum 0, Owned)] (TSum 0))) | _ => pure (Left "init_peel")
   Right (stPE, rPeelE) <- applyRewriteKernel ExprPos rsPeel mHooks emptyActive (MkRewriteSite fc0 peelFn [] [xsUid] (TSum 0)) bInit emptyRewriteStats | Left _ => pure (Left "kernel_peelE")
   Right (stPT, rPeelT) <- applyRewriteKernel TailPos rsPeel mHooks emptyActive (MkRewriteSite fc0 peelFn [] [xsUid] (TSum 0)) bInit stPE | Left _ => pure (Left "kernel_peelT")
   Right rPeelBor <- tryCheckedRewrite TailPos rsPeel borHooks emptyActive (MkRewriteSite fc0 peelFn [] [xsUid] (TSum 0)) bInit | Left _ => pure (Left "try_peelBor")
-  let rhsSubstOk = (case rPeelE of Just ((uM, bM), _) => either (const False) (\fg => any (\nd => nd.instr == InstCall "idr_mirror" && nd.src == [xsUid]) fg.nodes) (finishRoot (YieldValue uM, bM)); Nothing => False)
-        && (case rPeelT of Just ((TailTo fi us, bM), _) => fi.mangledName == "idr_mirror" && us == [xsUid] && isRightE (finishRoot (TailTo fi us, bM)); _ => False)
+  let rhsSubstOk = (case rPeelE of Just ((uM, bM), _) => either (const False) (\fg => any (\nd => nd.instr == InstCall mirInfo.fnId && nd.src == [xsUid]) fg.nodes) (finishRoot (YieldValue uM, bM)); Nothing => False)
+        && (case rPeelT of Just ((TailTo fi us, bM), _) => fi.fnId == mirInfo.fnId && fi.mangledName == mirInfo.mangledName && us == [xsUid] && isRightE (finishRoot (TailTo fi us, bM)); _ => False)
         && stPT.rwAttempts == 2 && stPT.rwMatches == 2 && stPT.rwExprRewrites == 1 && stPT.rwTailRewrites == 1
   pure $ Right [okHO, chkOrder uCrash rOrd1, chkOrder uExit rOrd2, isNothing rPeelBor, rhsSubstOk]
 
@@ -396,7 +393,7 @@ runW5TriZ zCon fFn resJ12 resTriA resTriB = do
   let zCtor = MkCtorInfo 0 zCon 0 0 [] [] False; fInfo = MkFnInfo 4 "idr_f" [(TSum 0, Owned)] (TSum 0)
       zHooks = MkRewriteHooks (\_, fn, _ => ok (if fn == fFn then Just fInfo else Nothing)) (\_, cn, _ => ok (if cn == zCon then Just zCtor else Nothing))
       zTm : ClosedTerm; zTm = Ref fc0 (DataCon 0 0) zCon
-      bTri0 = snd (initFnBuilder "test_tri" [] (TSum 0))
+      bTri0 = snd (initFnBuilder (MkFnInfo 0 "test_tri" [] (TSum 0)))
   Right (uZ0, bTri1) <- pure (emitCon (MkLoc "t" 4 1) zCtor [] bTri0) | Left _ => pure (Left "emit_triZ")
   let actTri1 = recordPureCon bTri1 uZ0 zCon [] [] (TSum 0) emptyActive
   Right (uFZ, bTri2) <- pure (emitCall (MkLoc "t" 4 2) fInfo [uZ0] bTri1) | Left _ => pure (Left "emit_triF")
@@ -411,7 +408,7 @@ runW5TriZ zCon fFn resJ12 resTriA resTriB = do
           u1 == uZ0 && u2 == uZ0 && u3 == uZ0 && u4 == uZ0 && stTA.rwStepsNormalized == 2 && isRightE (finishRoot (YieldValue u3, b3)) && isRightE (finishRoot (YieldValue u4, b4))
         _ => False
   rwZ <- newRef RW (initRewriteSession rsJoin)
-  ([nUid], bZ0) <- pure (initFnBuilder "test_zcon" [(TSum 0, Owned)] (TSum 0)) | _ => pure (Left "init_zcon")
+  ([nUid], bZ0) <- pure (initFnBuilder (MkFnInfo 0 "test_zcon" [(TSum 0, Owned)] (TSum 0))) | _ => pure (Left "init_zcon")
   Right (uCall, bZ1) <- pure (emitCall (MkLoc "test" 4 1) fInfo [nUid] bZ0) | Left _ => pure (Left "emit_zcall")
   Right () <- recordSessionCall rwZ uCall fFn [Erased fc0 Placeholder] [] LNil [nUid] (TSum 0) bZ1 | Left _ => pure (Left "sess_zcall")
   Right (uZ, bZ2) <- pure (emitCon (MkLoc "test" 5 1) zCtor [] bZ1) | Left _ => pure (Left "emit_zcon")
