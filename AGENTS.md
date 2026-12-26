@@ -59,8 +59,8 @@ cite no documents and no rule numbers.
   AVX2/FMA/BMI2 `zen3` default plus `zen4`/`zen5`). Linux programs use PIE on
   `glibc`. Keep the platform facts in `UOp.TargetProofs`. The device backends
   (`idris-llvm-device`) target Apple Metal (8×8×8 `simdgroup_matrix` and Metal
-  4.0 cooperative tensors) and NVIDIA PTX (`sm_86`, `sm_120a`, `sm_100a`).
-  The Apple profiles `metal-m2-max` and `metal-m5-ultra` are distinct.
+  4.0 cooperative tensors) and NVIDIA PTX (`sm_86`, `sm_100a`, `sm_103a`).
+  Keep `MetalM2`, `MetalFamily Apple10` and `MetalFamily Apple11` distinct.
   `tools/bootstrap.sh` builds the toolchain on supported native hosts.
 - Nothing assumes x86, arm64, Linux, ELF, glibc or a page size outside the
   target's entry in `tools/idris/Platform.idr`, `HwTarget`, and
@@ -145,20 +145,18 @@ cite no documents and no rule numbers.
   dispatches share one `OpExtCall` op; there are no `OpParam`, `OpJoin`,
   `OpLoop`, `OpWait`, `OpAsyncCopy`, `OpUnreachable`, `CUSTOM`, `VECTORIZE`,
   `GEP`, `STACK`, `AFTER`, `END`, `FORK`, or e-graph ops.
-- **Pure `%default total` Idris 2 middle-end (`compiler/uop/`).** All IR passes
-  live in `compiler/uop/src/UOp/Pass/` (layout, defunctionalization, inlining,
-  constant/algebraic rewrites, flow-sensitive Miné DBM zones, array fusion and
-  Rangeify, borrow inference, Perceus RC, FBIP reuse, static promotion,
-  TRMC destination loops,
-  bounded native-stack fast path and headerless LIFO frame stacks), backed by
-  machine-checked theorems in `UOp.Proof.*`, ownership/credit verifiers
-  (`ExpandReuse.idr`, `Destination.idr`, `FrameCredits.idr`), and the
-  proof-carrying roofline tensor scheduler in `UOp.Schedule.*`. Structural
-  properties (`ty`, `shape`, flow-insensitive `interval`, local 5-bit `effects`
-  = `IO|CRASH|DIVERGE|EXIT|WAIT`, `has_effectful_drop`, `is_send`,
-  `covered_promise`, `cost`) stay separate from immutable `TypeId`s — never
-  bake mutable optimization facts (`Hold`, `Unique`, `Static`) into immutable
-  `TypeId`s.
+- **Selective execution in the pure `%default total` Idris 2 middle end.**
+  Declare each transform's scope and phase in `UOp.Pass.Pipeline`. The scheduler
+  supplies its current subject and exactly the facts it may observe.
+  Replace bodies only through the edit boundary. Each skip needs a sufficient
+  reason for this input, branch, target and round. Unknowns run. Reuse
+  preserves the subject without entering the worker. Account for each
+  obligation once. Never invoke a raw transform or advance from incomplete
+  work. Preserve linkage, ownership and credit checks in `ExpandReuse`,
+  `Destination` and `FrameCredits`, and the proofs in `UOp.Proof.*` and
+  `UOp.Schedule.*`. Keep shape, intervals, effects, drop behavior,
+  sendability, cost and mutable facts such as `Hold`, `Unique` and `Static`
+  separate from immutable `TypeId`s.
 - **Pure Idris 2 emitters (`compiler/uop/src/UOp/Emit/`).** All backends live
   in pure Idris 2 (`UOp.Emit.Driver`, `UOp.Emit.LLVM.*`, `UOp.Emit.Wasm`,
   `UOp.Emit.Metal.*`, `UOp.Emit.PTX.*`), driving LLVM 24

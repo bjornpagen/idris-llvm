@@ -19,10 +19,9 @@ import UOp.Op
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import UOp.Pass.Layout
+import UOp.Pass.Perceus
 import UOp.Pass.SoAUnbox
 import UOp.Pass.Pipeline as Pipeline
-import UOp.Pass.Demand
 import UOp.Pass.TestPipe
 
 %default total
@@ -799,7 +798,7 @@ checkSizes m name term = traverse_ check
 -- clone that read, so the ordinary schedule has to lower the intact body.
 scheduleReads : UIRModule -> Tested String
 scheduleReads m = do
-  let (out, st) = runSoAUnboxWithStats m
+  (out, _, st) <- unboxed m
   _ <- assertEq (m.entryName ++ " keeps scheduled reads intact") (True, 0) (out == m, st.arraysUnboxed)
   program <- assertOk (m.entryName ++ " array scheduling") (Pipeline.prepareArrays targetAppleM6 noImports m)
   _ <- findFn m.entryName (Pipeline.arrayModule program)
@@ -807,12 +806,8 @@ scheduleReads m = do
 
 checkLinear : UIRModule -> List Val -> Integer -> Tested (UIRModule, UIRModule, String)
 checkLinear m args expected = do
-  _ <- assertOk "initialized linear storage" (verifyMod PhPostDefunc m)
-  let (out, _) = runSoAUnboxWithStats m
-  _ <- assertOk "linear array after column planning" (verifyMod PhPostArrays out)
-  let lays  = computeLayouts out targetAppleM6
-      owned = runMemoryPass (observeCalls out) lays
-  checkOwnership lays owned
+  (out, _) <- unboxed m
+  (owned, _) <- placed out
   (v, h) <- evalEmpty owned m.entryName args
   msg <- assertEq (m.entryName ++ " observes the old fields and releases all storage")
            (mkVBits W64 Signed expected,0) (v,h.liveAllocCount)
@@ -833,8 +828,7 @@ runSoAUnboxSuite = do
   rSax <- scheduleReads mkSaxpyF64Mod
 
   nbPreFn <- findFn "nbody_energy" mkNBodyVec3Mod
-  (nbPost, nbSt) <- through PhPostDefunc PhPostDefunc runSoAUnboxWithStats mkNBodyVec3Mod
-  nbPostFn <- findFn "nbody_energy" nbPost
+  (nbPost, nbPostFn, nbSt) <- unboxed mkNBodyVec3Mod
   rNb <- assertEq "nbody_energy Vec3: GPU flips False->True, 0 OpCon, 0 OpField, 3 TArray TF64 cols, 6 direct scalar loads"
            ([False, True], MkSoAStats 1 3 6 0 0, [0, 0, 3, 6])
            ([fnIsGpuSimdReady nbPreFn, fnIsGpuSimdReady nbPostFn],
@@ -846,8 +840,7 @@ runSoAUnboxSuite = do
 
   rN32 <- scheduleReads mkNestedF32Mod
 
-  (evPost, evSt) <- through PhPostDefunc PhPostDefunc runSoAUnboxWithStats mkEvalNestedViewI64Mod
-  evPostFn <- findFn "eval_nested_view" evPost
+  (evPost, evPostFn, evSt) <- unboxed mkEvalNestedViewI64Mod
   _ <- checkSizes evPost "eval_nested_view" (\i => (i + 1) * i * 3 + i * 5 + 2) [0, 1, 4, 8]
   rEv <- assertEq "eval_nested_view: 3 scalar cols, 3 scalar views, 0 OpCon, 0 OpField, bit-exact Eval + 0 heap cells"
            (MkSoAStats 1 3 3 0 0, [0, 0, 3, 3])
@@ -874,8 +867,7 @@ runSoAUnboxSuite = do
   view <- refused "array view escaping through a call" OpCall mkEscapeViewMod
   let negMsgs = ext :: view :: declines
 
-  (mixPost, mixSt) <- through PhPostDefunc PhPostDefunc runSoAUnboxWithStats mkMixedLocalAndEscapeMod
-  mixPostFn <- findFn "mixed" mixPost
+  (mixPost, mixPostFn, mixSt) <- unboxed mkMixedLocalAndEscapeMod
   rMix <- assertEq "mixed function: unboxes local (2 cols), safely declines escaping (1 OpCon kept)"
             (MkSoAStats 1 2 2 0 1, [2, 1, 1])
             (mixSt,
@@ -887,8 +879,7 @@ runSoAUnboxSuite = do
   rCh <- scheduleReads mkChainedPassThroughMod
   traverse_ (\n => checkLinear mkChainedPassThroughMod [mkVBits W64 Signed n] (2 * n * n + 9 * n)) [0,1,5,10]
 
-  (whPost, whSt) <- through PhPostDefunc PhPostDefunc runSoAUnboxWithStats mkWhereConMod
-  whPostFn <- findFn "where_con" whPost
+  (whPost, whPostFn, whSt) <- unboxed mkWhereConMod
   _ <- checkSizes whPost "where_con" (\i => if i < 3 then 3 * i + 1 else 11 * i + 5) [0, 2, 6, 10]
   rWh <- assertEq "where_con: OpWhere over 2 OpCons splits into 2 scalar OpWheres, 0 OpCon, Eval exact"
            (MkSoAStats 1 2 2 0 0, [0, 0, 2, 2])
@@ -911,8 +902,7 @@ runSoAUnboxSuite = do
   _ <- assertEq "bounded update initializes both columns and eliminates product storage"
          (2, 0) (countOpWithTy OpArrayBuild (TLArray 1 i64Ty) initialized, countOp OpCon initialized)
 
-  (g2Post, g2St) <- through PhPostDefunc PhPostDefunc runSoAUnboxWithStats mkRank2GridMod
-  g2PostFn <- findFn "grid2d_vec3" g2Post
+  (g2Post, g2PostFn, g2St) <- unboxed mkRank2GridMod
   rG2 <- assertEq "grid2d_vec3 (rank=2): 3 TArray 2 TF64 cols, 0 OpCon, 0 OpField, GPU=True"
            (MkSoAStats 1 3 3 0 0, [0, 0, 3], True)
            (g2St,
@@ -921,9 +911,10 @@ runSoAUnboxSuite = do
              countOpWithTy OpArrayBuild (TArray 2 TF64) g2PostFn],
             fnIsGpuSimdReady g2PostFn)
 
-  let allPostMods = [nbPost, evPost, linPost, mixPost, whPost, lboPost, g2Post]
-  let idemOk = all (\m => let (m2, st2) = runSoAUnboxWithStats m in m2 == m && st2.arraysUnboxed == 0) allPostMods
-  rIdem <- assertEq "universal pass idempotence across transformed modules" True idemOk
+  let done = [nbPost, evPost, linPost, mixPost, whPost, lboPost, g2Post]
+  again <- traverse unboxed done
+  rIdem <- assertEq "universal pass idempotence across transformed modules"
+             (True, map (const 0) done) (map fst again == done, map (\(_, _, st) => st.arraysUnboxed) again)
 
   Right (clsMsgs ++ [rDotPre, rDotPost, rSax, rNb, rN32, rEv, rLin] ++ negMsgs ++ [rMix, rCh, rWh, rLbo, rG2, rIdem])
   where
@@ -939,7 +930,7 @@ runSoAUnboxSuite = do
     checkNegatives : List (String, UIRModule) -> Tested (List String)
     checkNegatives [] = Right []
     checkNegatives ((nm, m) :: rest) = do
-      (out, st) <- through PhPostDefunc PhPostDefunc runSoAUnboxWithStats m
+      (out, _, st) <- unboxed m
       msg <- assertEq (nm ++ " safely declined (untouched, declined=1)")
                (MkSoAStats 0 0 0 0 1, True) (st, out == m)
       rs <- checkNegatives rest

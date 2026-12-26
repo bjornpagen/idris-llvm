@@ -9,6 +9,7 @@ import Data.Maybe
 import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
+import UOp.Pass
 import UOp.Pass.STTables
 import UOp.Bits
 import UOp.Op
@@ -79,9 +80,9 @@ clearFoldScratchST sc = do
   clearST sc.subst; clearST sc.tConsts; clearST sc.fields
   clearAllST sc.killed; clearAllST sc.erased
 
-public export
-foldLocalConFieldsST : ConstructorRows -> FnGraph -> ST s (FnGraph, Bool)
-foldLocalConFieldsST sumTbl fg0 =
+export
+foldLocalConFieldsST : ConstructorRows -> (1 edit : InlineEdit FoldFields) -> ST s (FnGraph, Bool)
+foldLocalConFieldsST sumTbl edit = finishInline edit (\fg0 =>
   ifST (not (anyList (\nd => nd.op == OpField || nd.op == OpTag || nd.op == OpCon) fg0.nodes))
     (pure (fg0, False))
     (do gRef       <- newSTRef fg0
@@ -193,13 +194,13 @@ foldLocalConFieldsST sumTbl fg0 =
             writeSTRef gRef ({ nodes := nds', regions := rgs' } g)
             pure True))
         gOut <- readSTRef gRef; anyP <- readSTRef anyPRef
-        pure (gOut, anyP))
+        pure (gOut, anyP)))
 
 -- 2. Constant switch folding
 
-public export
-foldConstSwitchesST : FnGraph -> ST s (FnGraph, Bool)
-foldConstSwitchesST fg0 =
+export
+foldConstSwitchesST : (1 edit : InlineEdit FoldSwitches) -> ST s (FnGraph, Bool)
+foldConstSwitchesST edit = finishInline edit (\fg0 =>
   ifST (not (anyList (\nd => nd.op == OpSwitch) fg0.nodes)) (pure (fg0, False)) (do
     gRef    <- newSTRef fg0
     anyCRef <- newSTRef False
@@ -244,4 +245,4 @@ foldConstSwitchesST fg0 =
           writeSTRef anyCRef True
           pure True)
     gOut <- readSTRef gRef; anyC <- readSTRef anyCRef
-    pure (gOut, anyC))
+    pure (gOut, anyC)))

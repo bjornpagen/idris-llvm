@@ -2,8 +2,8 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Exact Perceus DUP/DROP insertion, FBIP Reset+Reuse pairing (same-region and
 ||| cross-region switch-arm trees using target-exact 2-pass physical cell byte
-||| sizes from `UOp.Pass.Layout`), dead-parameter stripping, uniqueness
-||| promise verification, and top-level `runMemoryPass` orchestration on `Linear.ST`.
+||| sizes from `UOp.Pass.Layout`), uniqueness
+||| promise verification, and linked memory planning on `Linear.ST`.
 module UOp.Pass.Perceus
 
 import Array.Core
@@ -23,6 +23,7 @@ import UOp.Module
 import UOp.Op
 import UOp.Types
 import UOp.Typed
+import UOp.Pass
 import UOp.Pass.Demand
 import UOp.Pass.ExpandReuse
 import UOp.Pass.Layout
@@ -689,168 +690,7 @@ materializeFnST fg nTbl rTbl newVec = do
   ns' <- toListSTVec outNodes; rs' <- toListSTVec outRgns
   pure ({ nodes := ns', regions := rs' } fg)
 
--- 3. Each occurrence keeps its formal alive until its exact receiving slot
--- disappears. A forwarding cycle with no initial deletion stays intact.
-record Formals (0 ds : Demands) where
-  constructor Slots
-  first, arity : Nat
-  args : List BlockArg
-  0 ownerGraph : FnGraph
-  0 removable : canStripParams ds ownerGraph.fnId = True
-  0 root : ownerGraph.rootArgs = Just args
-  0 width : arity = length args
-
-indexFormals : (ds : Demands) -> (List (FnId, Formals ds), Nat)
-indexFormals ds = foldl add ([], 0) (demandProgram ds).fns
-  where
-    add : (List (FnId, Formals ds), Nat) -> FnGraph -> (List (FnId, Formals ds), Nat)
-    add acc@(rows, next) f with (canStripParams ds f.fnId) proof ok
-      _ | False = acc
-      _ | True with (f.rootArgs) proof found
-        _ | Just (x :: xs) =
-          let row = Slots next (length (x :: xs)) (x :: xs) f ok found Refl
-          in ((f.fnId, row) :: rows, next + row.arity)
-        _ | _ = acc
-
--- An unused capture beside an exclusive argument can otherwise keep
--- an alias alive across the transfer that needs the exclusive credit.
-omissible : BlockArg -> Bool
-omissible (MkBlockArg _ ty Owned) = not (isStrictlyLinearTy ty)
-omissible _ = False
-
-data Projection : Nat -> (0 formals : List BlockArg) -> Type where
-  Rest : Projection n bs
-  Save : Projection n bs -> Projection (S n) (b :: bs)
-  Omit : (0 permit : omissible b = True) -> Projection n bs -> Projection (S n) (b :: bs)
-
-project : (xs : List a) -> Projection (length xs) bs -> List a
-project xs Rest = xs
-project (x :: xs) (Save ps) = x :: project xs ps
-project (_ :: xs) (Omit _ ps) = project xs ps
-
-0 protect : BlockArg -> List BlockArg -> List BlockArg
-protect x rest = if omissible x then rest else x :: rest
-
-0 obligations : List BlockArg -> List BlockArg
-obligations [] = []
-obligations (x :: xs) = protect x (obligations xs)
-
-0 ignored : (x : BlockArg) -> (xs : List BlockArg) ->
-            omissible x = True -> xs = protect x xs
-ignored x xs permit with (omissible x)
-  ignored x xs Refl | True = Refl
-  ignored x xs Refl | False impossible
-
--- Every borrow, exclusive argument and linear token survives in order.
-0 preservesObligations : (xs : List BlockArg) -> (ps : Projection (length xs) xs) ->
-                         obligations (project xs ps) = obligations xs
-preservesObligations xs Rest = Refl
-preservesObligations (x :: xs) (Save ps) =
-  cong (protect x) (preservesObligations xs ps)
-preservesObligations (x :: xs) (Omit permit ps) =
-  trans (preservesObligations xs ps) (ignored x (obligations xs) permit)
-
-omitSlot : (b : BlockArg) -> Projection n bs -> Projection (S n) (b :: bs)
-omitSlot b ps with (omissible b) proof permit
-  _ | True = Omit permit ps
-  _ | False = Save ps
-
-projections : STWorklist Nat s VisitOnce -> Nat -> (xs : List BlockArg) -> ST s (Projection (length xs) xs)
-projections _ _ [] = pure Rest
-projections dead i (x :: xs) = do
-  more <- projections dead (S i) xs
-  if !(isVisited dead i) then pure (omitSlot x more)
-    else pure (case more of Rest => Rest; _ => Save more)
-
-record CallMask where
-  constructor MaskFor
-  arity : Nat
-  0 formals : List BlockArg
-  edits : Projection arity formals
-
-MaskTable : Type
-MaskTable = FnFacts (Maybe CallMask)
-
-select : MaskTable -> FnId -> (xs : List a) -> Maybe (List a)
-select masks fn xs = case factAt masks fn of
-  Just (MaskFor n _ ps) => applyAt n ps
-  Nothing => Nothing
-  where
-    applyAt : (n : Nat) -> Projection n bs -> Maybe (List a)
-    applyAt n ps with (n == length xs) proof eq
-      _ | True = Just (project xs (replace {p=(\k => Projection k bs)} (equalNatSound n (length xs) eq) ps))
-      _ | False = Nothing
-
--- Only operands of linked direct transfers may disappear. Other uses keep
--- their full count, including captures, ordered effects and explicit drops.
-usesOf : FnFacts (Maybe (Formals d)) -> STIdTable Nat s Nat -> STNatMap s (List Nat) -> FnGraph -> ST s ()
-usesOf formals uses callers f = do
-  Just root <- pure (factAt formals f.fnId) | Nothing => pure ()
-  ids <- newSTNatMap (definitionCapacity f)
-  -- Protected positions keep an irreducible use. A forwarding caller
-  -- cannot lose its actual while the receiving formal still exists.
-  _ <- foldListST (\k, a => do
-    insertNatMap ids a.argId k
-    unlessST (omissible a) (modifyIdTable uses k S)
-    pure (S k)) root.first root.args
-  forEachST f.nodes $ \n => do
-    let dst = do
-          ct <- directCall n
-          target <- factAt formals ct.callee
-          if length n.src == target.arity then Just target.first else Nothing
-    _ <- foldListST (\pos, u => do
-      Just k <- lookupNatMap ids u | Nothing => pure (map S pos)
-      modifyIdTable uses k S
-      whenJustST pos (\j => consNatMap callers j k)
-      pure (map S pos)) dst n.src
-    pure ()
-
-prepareCalls : Demands -> UIRModule
-prepareCalls demands =
-  let m = demandProgram demands
-      (rows, count) = indexFormals demands
-  in runST (\s => do
-    uses <- newSTIdTable {s} count Z
-    callers <- newSTNatMap count
-    forEachST m.fns (usesOf (factsFrom Nothing m.nextFn (map (map Just) rows)) uses callers)
-    dead <- newVisitWorklist count
-    forRangeST 0 count (\k => do
-      Just 0 <- readIdTable uses k | _ => pure ()
-      _ <- pushWorklist dead k; pure ())
-    drainVisitOnce dead $ \j => do
-      edges <- lookupNatMapOr callers j []
-      forEachST edges $ \k => do
-        Just (S n) <- readIdTable uses k | _ => pure ()
-        writeIdTable uses k n
-        whenST (n == 0) (do _ <- pushWorklist dead k; pure ())
-    masks <- foldListST (collect dead) [] rows
-    pure (if null masks then m else { fns $= map (projectCalls (factsFrom Nothing m.nextFn masks)) } m))
-  where
-    collect : STWorklist Nat s VisitOnce -> List (FnId, Maybe CallMask) -> (FnId, Formals demands) ->
-              ST s (List (FnId, Maybe CallMask))
-    collect dead masks (fn, slot) = do
-      ps <- projections dead slot.first slot.args
-      pure $ case ps of
-        Rest => masks
-        _ => (fn, Just (MaskFor slot.arity slot.args (replace {p=(\k => Projection k slot.args)} (sym slot.width) ps))) :: masks
-
-    projectCalls : MaskTable -> FnGraph -> FnGraph
-    projectCalls masks f = { nodes $= map strip, regions $= map binders } f
-      where
-        binders : RegionNode -> RegionNode
-        binders r = if r.rgnId /= f.root then r else
-          maybe r (\xs => { args := xs } r) (select masks f.fnId r.args)
-        strip : UOpNode -> UOpNode
-        strip n = fromMaybe n $ do
-          ct <- directCall n
-          xs <- select masks ct.callee n.src
-          pure (retargetCall n ct.callee xs)
-
-public export
-eliminateDeadParams : UIRModule -> UIRModule
-eliminateDeadParams = prepareCalls . observeCalls
-
--- 4. Uniqueness promise verification (`in_place` / `Unique` parameter checks)
+-- Uniqueness promise verification (`in_place` / `Unique` parameter checks)
 
 public export
 record UniquenessRefusal where
@@ -1992,57 +1832,44 @@ runMemoryModule noteCfg calls mod layouts borrowCnt reuse =
   else runST (\s => do
     counters <- newMemCounters {s} zeroMemoryStats
     noteLog <- newOptNoteLog noteCfg
-    outFns <- newSTVec (length mod.fns)
-    forEachST mod.fns (\fg => do
-      fg' <- case chooseRow reuse calls fg of
-        Shared _ done _ _ => pure done
-        Fresh => runPerceusOnFnST calls layouts counters (emitOptNoteST noteLog PassPerceusReuse fg.fnName) fg
-      _ <- pushSTVec outFns fg'; pure ())
-    fns' <- toListSTVec outFns; st <- readMemStats borrowCnt counters
+    fns' <- mapListST (\fg => case chooseRow reuse calls fg of
+      Shared _ done _ _ => pure done
+      Fresh => runPerceusOnFnST calls layouts counters (emitOptNoteST noteLog PassPerceusReuse fg.fnName) fg) mod.fns
+    st <- readMemStats borrowCnt counters
     notes <- readOptNotesST noteLog
     pure (({ fns := fns' } mod, st), notes))
-
--- Borrowing a fresh value across a returned call would require a drop
--- on the way back. Expose tail transfers before choosing ownership.
-preparedCallsWithNotes : OptNotesConfig -> (FnId -> Bool) -> Demands -> LayoutTable ->
-                         (CalleeModes, UIRModule, Nat, List OptNote)
-preparedCallsWithNotes noteCfg protected demands layouts =
-  runBorrowInferenceWithNotes noteCfg protected demands (exposeTailCalls (prepareCalls demands)) layouts
 
 -- Keep the input and its actual result together only while discharging
 -- the original promise. Stats always come from the selected module.
 export
-data MemoryRun : (0 layouts : LayoutTable) -> Type where
+data MemoryRun : (0 imports : RustRegistry) -> (0 layouts : LayoutTable) -> Type where
   Rows : (0 cfg : OptNotesConfig) -> (calls : CalleeModes) -> (source : UIRModule) -> (0 count : Nat) ->
          (result : ((UIRModule, MemoryStats), List OptNote)) -> (borrowNotes : List OptNote) ->
          (0 produced : runMemoryModule cfg calls source layouts count Nothing = result) ->
-         MemoryRun layouts
+         MemoryRun imports layouts
 
 export
-allocateRowsWithNotes : OptNotesConfig -> (FnId -> Bool) -> Demands -> (layouts : LayoutTable) -> MemoryRun layouts
-allocateRowsWithNotes noteCfg protected demands layouts =
-  let (calls, source, count, bNotes) = preparedCallsWithNotes noteCfg protected demands layouts in
-  Rows noteCfg calls source count (runMemoryModule noteCfg calls source layouts count Nothing) bNotes Refl
+allocateRowsWithNotes : (cfg : OptNotesConfig) -> (protect : FnId -> Bool) -> (layouts : LayoutTable) ->
+                        {0 side : Side} -> {0 d : Demands} ->
+                        (1 job : Pipeline.Start (MemoryAt (Allocate side)) (cfg, protect, layouts) d) ->
+                        (0 linked : LinkedProof PhPostArrays imports (demandProgram d)) -> MemoryRun imports layouts
+allocateRowsWithNotes cfg protect layouts job linked = case preparedCallsWithNotes cfg protect layouts job linked of
+  (calls, source, count, ns) => Rows cfg calls source count (runMemoryModule cfg calls source layouts count Nothing) ns Refl
 
 export
-memoryOutput : MemoryRun layouts -> (UIRModule, MemoryStats)
+memoryOutput : MemoryRun imports layouts -> (UIRModule, MemoryStats)
 memoryOutput (Rows _ _ _ _ (result, _) _ _) = result
 
 export
-memoryNotes : MemoryRun layouts -> List OptNote
+memoryNotes : MemoryRun imports layouts -> List OptNote
 memoryNotes (Rows _ _ _ _ (_, notes) borrowed _) = borrowed ++ notes
 
 export
-originalMemory : Demands -> (layouts : LayoutTable) -> MemoryRun layouts -> UIRModule
-originalMemory demands layouts (Rows _ current source _ ((owned, _), _) _ _) =
-  let (earlier, original, count, _) = preparedCallsWithNotes OptNotesOff (const False) demands layouts
-      rows = factsFrom Nothing source.nextFn (zipWith (\g, f => (g.fnId, Just (g, f))) source.fns owned.fns)
-  in fst (fst (runMemoryModule OptNotesOff earlier original layouts count (Just (Finished current rows))))
-
-public export
-runMemoryPassWithStats : Demands -> LayoutTable -> (UIRModule, MemoryStats)
-runMemoryPassWithStats demands layouts = memoryOutput (allocateRowsWithNotes OptNotesOff (const False) demands layouts)
-
-public export
-runMemoryPass : Demands -> LayoutTable -> UIRModule
-runMemoryPass demands layouts = Builtin.fst (runMemoryPassWithStats demands layouts)
+originalMemory : (layouts : LayoutTable) -> {0 d : Demands} ->
+                 (1 job : Pipeline.Start (MemoryAt OriginalConvention) (OptNotesOff, the (FnId -> Bool) (const False), layouts) d) ->
+                 (0 linked : LinkedProof PhPostArrays imports (demandProgram d)) -> MemoryRun imports layouts -> UIRModule
+originalMemory layouts job linked (Rows _ current source _ ((owned, _), _) _ _) =
+  case preparedCallsWithNotes OptNotesOff (const False) layouts job linked of
+    (earlier, original, count, _) =>
+      let rows = factsFrom Nothing source.nextFn (zipWith (\g, f => (g.fnId, Just (g, f))) source.fns owned.fns)
+      in fst (fst (runMemoryModule OptNotesOff earlier original layouts count (Just (Finished current rows))))

@@ -17,8 +17,8 @@ import UOp.Arena
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
+import UOp.Pass
 import UOp.Pass.DefuncGraph
-import UOp.Pass.Demand
 import UOp.Pass.InlineGraph
 import UOp.Pass.STTables
 import UOp.Switch
@@ -43,8 +43,9 @@ record Dispatch where
   order : List (RegionId, Nat)
   labels : SM.SortedMap Integer Nat
 
-dispatchOf : Demands -> Nat -> FnGraph -> Maybe Dispatch
-dispatchOf demands base g = do
+dispatchOf : FnId -> Nat -> FnGraph -> Maybe Dispatch
+dispatchOf entry base g = do
+  _ <- guard (not (exposedRoot entry g))
   r <- fastRootRegion g
   sw <- lookupNode r.term g.nodes
   InstSwitch cs def <- pure sw.instr | _ => Nothing
@@ -54,7 +55,6 @@ dispatchOf demands base g = do
   [v] <- pure tag.src | _ => Nothing
   (i, p) <- parameterAt r v
   TSum s <- pure p.argTy | _ => Nothing
-  _ <- guard (privateBoundary demands g.fnId)
   let start = S base
       (_, states, reversed, labels) =
         foldl add (S start, SM.insert def start SM.empty, [(def,start)], SM.empty) cs
@@ -71,14 +71,14 @@ dispatchOf demands base g = do
         Nothing => (S next, SM.insert r next states, (r, next) :: acc, install next)
 
 Workers : Type
-Workers = SM.SortedMap FnId Dispatch
+Workers = FnFacts (Maybe Dispatch)
 
 -- State zero seeds unconditional calls. The root denotes an unknown
 -- argument. Shared destinations occupy one state, independent of raw IDs.
-indexWorker : Demands -> (Nat, Workers) -> FnGraph -> (Nat, Workers)
-indexWorker demands acc@(base, ws) g = case dispatchOf demands base g of
+indexWorker : FnId -> (Nat, List (FnId, Dispatch)) -> FnGraph -> (Nat, List (FnId, Dispatch))
+indexWorker entry acc@(base, ws) g = case dispatchOf entry base g of
   Nothing => acc
-  Just d => (base + S (length d.order), SM.insert g.fnId d ws)
+  Just d => (base + S (length d.order), (g.fnId, d) :: ws)
 
 -- An arm guards only calls made inside it. Calls in other regions are
 -- conservatively unconditional, including calls made before dispatch.
@@ -87,33 +87,32 @@ transfers ws es g =
   let calls = mapMaybe site g.nodes in
   unlessST (null calls) (do
     ns <- loadNodeTblST g.nodes
-    let owner = SM.lookup g.fnId ws
-    forEachST calls (\(call, fn, d) => do
-      let (_, actual) = selectInput d.slot call.src
+    let owner = factAt ws g.fnId
+    forEachST calls (\(call, d, actual) => do
       arg <- case actual of
         Nothing => pure Nothing
         Just u => lookupST ns u
       let dest = case arg >>= matchConOrAtom of
             Just (sid, cid) => if sid == d.sid then fromMaybe (S d.base) (SM.lookup (cast cid) d.labels) else d.base
             Nothing => d.base
-      -- Forwarding the same formal to the same dispatch cannot add a state.
-      unlessST (g.fnId == fn && actual == Just d.formal) (do
-        let src = fromMaybe 0 (owner >>= (\a => SM.lookup call.home a.states))
-        consNatMap es src (dest, d.owner, d.root))))
+      let src = fromMaybe 0 (owner >>= (\a => SM.lookup call.home a.states))
+      consNatMap es src (dest, d.owner, d.root)))
   where
-    site : UOpNode -> Maybe (UOpNode, FnId, Dispatch)
-    site n = case n.instr of
-      InstCall fn => map (\d => (n, fn, d)) (SM.lookup fn ws)
-      InstTailCall fn => map (\d => (n, fn, d)) (SM.lookup fn ws)
-      _ => Nothing
+    site : UOpNode -> Maybe (UOpNode, Dispatch, Maybe UOpId)
+    site n = do
+      call <- directCall n
+      d <- factAt ws call.callee
+      let actual = listNth d.slot n.src
+      -- Forwarding the same formal to the same dispatch cannot add a state.
+      toMaybe (g.fnId /= call.callee || actual /= Just d.formal) (n, d, actual)
 
 -- The worklist deduplicates at insertion. Independently check closure
 -- over the recorded rows, including entry and every unknown-argument fan.
 -- Each edge names a region of the function that its target belongs to.
-reachable : Nat -> Workers -> List FnGraph -> ST s (Either VerifyError (STBitSet s))
-reachable cap ws fs = do
+reachable : Nat -> Workers -> List (FnId, Dispatch) -> List FnGraph -> ST s (Either VerifyError (STBitSet s))
+reachable cap ws rows fs = do
   es <- newSTNatMap cap
-  forEachST (SM.values ws) (\d => insertST es d.base (map (\(r, at) => (at, d.owner, r)) d.order))
+  forEachST rows (\(_, d) => insertST es d.base (map (\(r, at) => (at, d.owner, r)) d.order))
   forEachST fs (transfers ws es)
   wl <- newVisitWorklist cap
   _ <- pushWorklist wl 0
@@ -162,20 +161,19 @@ columns : FnGraph -> RegionNode -> Dispatch -> List Column
 columns g root d =
   let nm = SM.fromList (map (\n => (n.nodeId, n)) g.nodes)
       rm = SM.fromList (map (\r => (r.rgnId, r)) g.regions)
-  in gather (flip SM.lookup nm) (flip SM.lookup rm) g.regions g.root
+      readyArgs = SS.fromList (map (.argId) (filter (\a => a.argMode /= Unique && independentValue a.argTy) root.args))
+  in gather (flip SM.lookup nm) (flip SM.lookup rm) readyArgs g.regions g.root
   where
     gather : (UOpId -> Maybe UOpNode) -> (RegionId -> Maybe RegionNode) ->
-             List RegionNode -> RegionId -> List Column
-    gather _ _ [] _ = []
-    gather node region (_ :: more) here = case readColumn of
+             SS.SortedSet UOpId -> List RegionNode -> RegionId -> List Column
+    gather _ _ _ [] _ = []
+    gather node region param (_ :: more) here = case readColumn of
       Nothing => []
-      Just c => c :: gather node region more c.target.rgnId
+      Just c => c :: gather node region param more c.target.rgnId
       where
         ready : UOpId -> Bool
         ready u = case node u of
-          Nothing => case parameterAt root u of
-            Just (_, a) => a.argMode /= Unique && independentValue a.argTy
-            _ => False
+          Nothing => SS.contains u param
           Just n => case n.instr of
             InstConst (CAtom _ _) => True
             InstConst _ => independentValue n.ty
@@ -335,13 +333,14 @@ rebind f g = install f.rootArgs g.rootArgs Refl Refl
 -- Only rewritten entries are owed. Discovery reads the original module
 -- throughout. Retained rows are the original graph values.
 export
-optimizeTransitions : (m : UIRModule) -> Either VerifyError (BodyRevision (\_ => ()) m.fns)
-optimizeTransitions m = do
-  let demands = observeCalls m
-      (cap, ws) = foldl (indexWorker demands) (1, SM.empty) m.fns
-  if null ws then Right (Revised m.fns [] (unchanged m.fns)) else runST (\s => do
-    Right seen <- reachable {s} cap ws m.fns | Left err => pure (Left err)
-    lower seen ws m.fns [] [] (\_,_,rest => rest))
+optimizeTransitions : {0 side : Side} -> {0 v : VerifiedModule PhPostDefunc imports} ->
+                      (1 job : Pipeline.Start (TransitionsAt side) () v) -> Either VerifyError (BodyRevision (\_ => ()) v.mod.fns)
+optimizeTransitions job = takeInput job (\(Given (MkVerifiedModule m _)) => do
+    let (cap, rows) = foldl (indexWorker m.entry) (1, []) m.fns
+    if null rows then Right (Revised m.fns [] (unchanged m.fns)) else runST (\s => do
+      let ws = factsFrom Nothing m.nextFn (map (\(f, d) => (f, Just d)) rows)
+      Right seen <- reachable {s} cap ws rows m.fns | Left err => pure (Left err)
+      lower m.fns seen ws m.fns [] [] (\_,_,rest => rest)))
   where
     0 unchanged : (fs : List FnGraph) -> BodyEdits (\_ => ()) fs fs []
     unchanged [] = Unedited
@@ -349,7 +348,7 @@ optimizeTransitions m = do
 
     edit : STBitSet s -> Workers -> FnGraph -> ST s (Either VerifyError (Maybe FnGraph))
     edit seen ws g = do
-      Just d <- pure (SM.lookup g.fnId ws) | Nothing => pure (Right Nothing)
+      Just d <- pure (factAt ws g.fnId) | Nothing => pure (Right Nothing)
       full <- testBitST seen d.base
       live <- ifST full (pure d.order) (filterListST (testBitST seen . snd) d.order)
       pure $ if full || length live == length d.order
@@ -360,18 +359,18 @@ optimizeTransitions m = do
             Left only => Just <$> project g d only def rs
             Right _ => Right Nothing
 
-    lower : STBitSet s -> Workers -> (fs, out, todo : List FnGraph) ->
+    lower : (0 source : List FnGraph) -> STBitSet s -> Workers -> (fs, out, todo : List FnGraph) ->
             (0 resume : (xs,ys : List FnGraph) -> BodyEdits (\_ => ()) fs xs ys ->
-                       BodyEdits (\_ => ()) m.fns (reverseOnto xs out) (reverseOnto ys todo)) ->
-            ST s (Either VerifyError (BodyRevision (\_ => ()) m.fns))
-    lower _ _ [] out todo resume =
+                       BodyEdits (\_ => ()) source (reverseOnto xs out) (reverseOnto ys todo)) ->
+            ST s (Either VerifyError (BodyRevision (\_ => ()) source))
+    lower _ _ _ [] out todo resume =
       pure (Right (Revised (reverseOnto [] out) (reverseOnto [] todo) (resume [] [] Unedited)))
-    lower seen ws (f :: more) out todo resume = do
+    lower source seen ws (f :: more) out todo resume = do
       Right result <- edit seen ws f | Left err => pure (Left err)
       case result of
-        Nothing => lower seen ws more (f :: out) todo
+        Nothing => lower source seen ws more (f :: out) todo
           (\xs,ys,rest => resume (f :: xs) ys (RetainedBody () rest))
         Just changed => case rebind f changed of
           Left err => pure (Left err)
-          Right (Element g same) => lower seen ws more (g :: out) (g :: todo)
+          Right (Element g same) => lower source seen ws more (g :: out) (g :: todo)
             (\xs,ys,rest => resume (g :: xs) (g :: ys) (ReplacedBody same rest))

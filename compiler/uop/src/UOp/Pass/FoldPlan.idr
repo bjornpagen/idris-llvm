@@ -11,6 +11,7 @@ import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass
 import UOp.Pass.Borrow
 import UOp.Pass.Demand
 import UOp.Pass.FoldState
@@ -123,7 +124,7 @@ family sources (S fuel) (plan, key@(producer, consumer) :: rest) = do
          all (\(ty, mode) => mode == Owned && not (isStrictlyLinearTy ty)) g.params)
   slice <- projected sources.folds consumer g
   (next, todo) <- foldlM (reserve sources) (plan, rest) (dependencies slice)
-  (body, law) <- summarizeProducer g sources.folds consumer fn name slice next.workers
+  (body, law) <- summarizeProducer g sources.folds consumer fn name (RequestFold slice) next.workers
   let old = SM.insert producer Nothing (SM.insert consumer Nothing next.projected)
       laws = SM.insert fn (Just law) old
   family sources fuel (({generated $= (body ::), projected := laws} next), todo)
@@ -158,8 +159,9 @@ rewriteCaller sources (plan, done) (g, sites) =
     pure (p, maybe g normalizeDenseIds changed :: done))
 
 export
-synthesizeFolds : Demands -> Maybe (UIRModule, List (FnGraph, Ty, FoldForm))
-synthesizeFolds demands = do
+synthesizeFolds : PromotedCalls imports -> Maybe (UIRModule, List (FnGraph, Ty, FoldForm))
+synthesizeFolds calls = do
+  let demands = originalCalls calls
   let m = demandProgram demands
       sums = foldl (\ix, (sid, cs) => SM.insert sid (MkSumMeta sid cs False) ix) SM.empty m.sums
       folds = SM.fromList (mapMaybe (observer sums) m.fns)
@@ -172,7 +174,7 @@ synthesizeFolds demands = do
   let (plan, bodies) = foldl (rewriteCaller sources) (Workers count m.nextFn (moduleLabels m) SM.empty SS.empty [] SM.empty, []) sites
   guard (not (null plan.generated))
   let all = { fns := reverseOnto (reverse plan.generated) bodies, nextFn := plan.end } m
-      live = retireDetached demands (\fn => isJust (SM.lookup fn plan.projected)) all
+      live = retireProjections (RetireProjected (demands, (\fn => isJust (SM.lookup fn plan.projected)), all))
       obligation = \f => do
         Just (ty, form) <- SM.lookup f.fnId plan.projected | Nothing => Nothing
         pure (f, ty, form)
@@ -181,5 +183,5 @@ synthesizeFolds demands = do
     observer : SM.SortedMap Nat SumMeta -> FnGraph -> Maybe (FnId, FoldSpec)
     observer sums g = do
       spec <- recognizeFold sums g
-      guard (privateBoundary demands g.fnId)
+      guard (privateBoundary (originalCalls calls) g.fnId)
       pure (g.fnId, spec)

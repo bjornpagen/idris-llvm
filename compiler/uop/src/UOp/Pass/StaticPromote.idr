@@ -13,8 +13,11 @@ import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
 import UOp.Types
+import UOp.Pass
 import UOp.Pass.Layout
+import UOp.Pass.Rewrite
 import UOp.Pass.STTables
+import UOp.Pass.Sweep
 
 %hide Prelude.(>>)
 %default total
@@ -62,11 +65,21 @@ closedSumsST dependencies env fns = do
   let denied = visitedSet blocked
   pure (\sid => maybe (pure False) (\i => map not (testBitST denied i)) (lookupKey sid keys))
 
--- Literals and existing static cells are known before any dependencies
--- are recorded. Only a newly closed FreshCell needs to wake its users.
-promoteFnST : (Nat -> ST s Bool) -> FnGraph -> ST s (FnGraph, Nat)
-promoteFnST eligible fg =
-  ifST (isNil fg.nodes) (pure (fg, 0)) $ do
+-- Only a fresh constructor can become static. A reference to a static
+-- literal by itself does not require a worklist.
+canPromote : FnGraph -> Bool
+canPromote fg = any (\n => case n.instr of InstCon _ _ FreshCell => True; _ => False) fg.nodes
+
+data Candidate : (0 f : FnGraph) -> Type where
+  Fresh : (0 present : canPromote f = True) -> Candidate f
+
+inspect : (f : FnGraph) -> ST s (Verdict (canPromote f = False) (Candidate f))
+inspect f = pure $ case decideBool (canPromote f) of
+  IsTrue yes => Run (Fresh yes)
+  IsFalse no => Reuse no
+
+promoteFnST : (Nat -> ST s Bool) -> STRef s Nat -> (fg : FnGraph) -> Candidate fg -> ST s (Maybe (List UOpNode))
+promoteFnST eligible totalCells fg (Fresh _) = do
     let nCap = definitionCapacity fg
     ready    <- newVisitWorklist nCap
     elig     <- newSTVec 16
@@ -76,7 +89,7 @@ promoteFnST eligible fg =
         pure ()
       _ => whenST (isImmortalVal nd) (setBitST (visitedSet ready) nd.nodeId)
     nElig <- lenSTVec elig
-    ifST (nElig == 0) (pure (fg, 0)) $ do
+    ifST (nElig == 0) (pure Nothing) $ do
       waiting <- newSTTable nCap
       remDeps <- newSTArray nElig (the Nat 0)
       let markReady : UOpNode -> ST s ()
@@ -93,7 +106,7 @@ promoteFnST eligible fg =
               pure (S count)
         unk <- foldListST owe 0 nd.src
         ifST (unk == 0) (markReady nd) (writeSTArrayNat remDeps ci unk)
-      totalCells <- newSTRef (the Nat 0)
+      before <- readSTRef totalCells
       drainVisitOnce ready $ \u => do
         modifySTRef totalCells S
         forEachST !(lookupNatMapOr waiting u []) $ \ci => do
@@ -102,32 +115,39 @@ promoteFnST eligible fg =
           whenST (k == 0) $ do
             whenJustST !(readSTVec elig ci) markReady
       tot <- readSTRef totalCells
-      ifST (tot == 0) (pure (fg, 0)) $ do
-        outNodes <- newSTVec (length fg.nodes)
-        forEachST fg.nodes (\nd => do
-          p <- isVisited ready nd.nodeId
-          let nd' = case (p, nd.instr) of
-                (True, InstCon s c FreshCell) => (mkStmtNode nd.nodeId (TSum s) nd.home nd.src (InstCon s c StaticCell)).node
-                _ => nd
-          _ <- pushSTVec outNodes nd'
-          pure ())
-        nodes' <- toListSTVec outNodes
-        pure ({ nodes := nodes' } fg, tot)
+      ifST (tot == before) (pure Nothing) $ do
+        ns <- mapListST (\nd => case nd.instr of
+          InstCon sid c FreshCell => ifST !(isVisited ready nd.nodeId)
+            (pure (mkStmtNode nd.nodeId (TSum sid) nd.home nd.src (InstCon sid c StaticCell)).node)
+            (pure nd)
+          _ => pure nd) fg.nodes
+        pure (Just ns)
+
+export
+data Promotion : (0 imports : RustRegistry) -> (0 input : UIRModule) -> Type where
+  StaticCells : (out : UIRModule) -> (0 ok : LinkedProof PhPostArrays imports out) ->
+                Nat -> Promotion imports input
+
+export (.promoted) : Promotion imports m -> UIRModule
+(.promoted) (StaticCells m _ _) = m
+export (.promotedCount) : Promotion imports m -> Nat
+(.promotedCount) (StaticCells _ _ n) = n
+export
+0 promotionOk : (p : Promotion imports m) -> LinkedProof PhPostArrays imports p.promoted
+promotionOk (StaticCells _ ok _) = ok
 
 ||| The input phase excludes resets. Reuse pairing only sees the resulting
 ||| allocation forms, so a promoted cell cannot be its fresh destination.
-public export
-runStaticPromotion : TypeEnv -> VerifiedModule PhPostArrays imports -> (UIRModule, Nat)
-runStaticPromotion tenv (MkVerifiedModule mod _) =
-  if isNil mod.fns then (mod, 0)
-  else runST (\s => do
-    pf <- closedSumsST {s} promotionDependencies tenv mod.fns
-    outFns <- newSTVec (length mod.fns)
-    totRef <- newSTRef (the Nat 0)
-    forEachST mod.fns (\fg => do
-      (fg', c) <- promoteFnST pf fg
-      _ <- pushSTVec outFns fg'
-      modifySTRef totRef (+ c))
-    fns' <- toListSTVec outFns
-    tot  <- readSTRef totRef
-    pure ({ fns := fns' } mod, tot))
+export
+runStaticPromotion : {0 side : Side} -> {0 m : UIRModule} ->
+                     (1 job : Pipeline.Start (PromoteAt side) imports m) -> LinkedProof PhPostArrays imports m ->
+                     Either VerifyError (Promotion imports m)
+runStaticPromotion {imports} job linked = takeInput job (\(Given input) => do
+    let (revision, count) = runST (\s => do
+          eligible <- closedSumsST {s} promotionDependencies (moduleTypeEnv input) input.fns
+          tally <- newSTRef (the Nat 0)
+          done <- reviseNodes {stable = \f => canPromote f = False} {task = \f => Candidate f}
+                              input inspect (promoteFnST eligible tally)
+          pure (done, !(readSTRef tally)))
+    ok <- checkRevision PhPostArrays imports input linked revision
+    Right (StaticCells (revisedModule input revision) ok count))

@@ -19,6 +19,7 @@ import UOp.Types
 import UOp.Pass.Layout
 import UOp.Pass.Borrow
 import UOp.Pass.Destination
+import UOp.Pass.InlineUtil
 import UOp.Pass.STTables
 
 %hide Prelude.(>>)
@@ -85,38 +86,13 @@ nodeAtST st = lookupNatMap st.nodeMap
 -- with a single node-table deletion. Compact a reverse row when read,
 -- instead of copying a high-fanout row after every single removal.
 liveRow : Key k => STMap k s a -> STMap k s (List k) -> k -> ST s (List k)
-liveRow nodes rows at = do
-  xs <- lookupNatMapOr rows at []
-  ys <- live xs
-  pure ys
-  where
-    live : List k -> ST s (List k)
-    live [] = pure []
-    live (x :: xs) = do
-      present <- containsNatMap nodes x
-      tail <- live xs
-      pure (if present then x :: tail else tail)
+liveRow nodes rows at = lookupNatMapOr rows at [] >>= filterListST (containsNatMap nodes)
 
 export usersOfST : EditST s -> UOpId -> ST s (List UOpId)
 usersOfST st = liveRow st.nodeMap st.users
 
--- Region IDs grow monotonically. Search in ID order without allocating
--- a snapshot of the whole region table after every split.
-export
-findSplitST : EditST s -> (cursor : STRef s (Bound Regions)) -> (RegionNode -> ST s (Maybe a)) ->
-              ST s (Maybe (RegionNode, a))
-findSplitST st cursor plan = do
-  first <- readSTRef cursor; cap <- regionBoundST st
-  search first (minus cap.size first.size)
-  where
-    search : Bound Regions -> Nat -> ST s (Maybe (RegionNode, a))
-    search _ Z = pure Nothing
-    search at (S rest) = do
-      let (i, next) = allot at
-      Just rn <- lookupNatMap st.rgnMap i | Nothing => search next rest
-      Just pl <- plan rn | Nothing => search next rest
-      writeSTRef cursor at
-      pure (Just (rn, pl))
+export regionAtST : EditST s -> RegionId -> ST s (Maybe RegionNode)
+regionAtST st = lookupNatMap st.rgnMap
 
 -- An operand may occur more than once. The remaining consumers keep
 -- their order and multiplicity, even when other operands alias.
@@ -181,7 +157,7 @@ putRgnST st rn = do
   forEachST rn.args (\a => insertNatMap st.argMap a.argId a)
   insertNatMap st.rgnMap rn.rgnId rn
 
-public export initEditST : FnGraph -> ST s (EditST s)
+export initEditST : FnGraph -> ST s (EditST s)
 initEditST fg = do
   let nCap = definitionCapacity fg
       rCap = regionCapacity fg
@@ -220,30 +196,19 @@ public export delNodesST : EditST s -> List UOpId -> ST s ()
 delNodesST st ids = forEachST ids (deleteNatMap st.nodeMap)
 public export delRgnsST : EditST s -> List RegionId -> ST s (); delRgnsST st ids = forEachST ids (deleteNatMap st.rgnMap)
 
+export
 materializeBodyST : EditST s -> ST s (List UOpNode, List RegionNode)
-materializeBodyST st = do
-  ns <- valuesNatMap st.nodeMap
-  rs <- valuesNatMap st.rgnMap
-  pure (ns, rs)
+materializeBodyST st = pure (!(valuesNatMap st.nodeMap), !(valuesNatMap st.rgnMap))
 
-public export materializeFnST : FnGraph -> EditST s -> ST s FnGraph
-materializeFnST fg st = do
-  (ns, rs) <- materializeBodyST st
-  pure ({ nodes := ns, regions := rs } fg)
+export
+fullDropsST : EditST s -> ST s Nat
+fullDropsST st = foldIdMap (\i, _, nd => case nd.instr of InstDrop DropFull => S i; _ => i) 0 st.nodeMap
 
-public export remapIdsST : STMap UOpId s UOpId -> List UOpId -> ST s (List UOpId)
-remapIdsST _ [] = pure []
-remapIdsST nm (u :: us) = do u' <- lookupNatMapOr nm u u; map (u' ::) (remapIdsST nm us)
+export remapIdsST : STMap UOpId s UOpId -> List UOpId -> ST s (List UOpId)
+remapIdsST nm = mapListST (\u => lookupNatMapOr nm u u)
 
-public export filterNotBitST : STSet UOpId s -> List UOpId -> ST s (List UOpId)
-filterNotBitST _ [] = pure []
-filterNotBitST bs (u :: us) = do b <- testBitST bs u; rest <- filterNotBitST bs us; pure (if b then rest else u :: rest)
-
-public export lookupNodesST : EditST s -> List UOpId -> ST s (List UOpNode)
-lookupNodesST st ids = do
-  out <- newSTVec (length ids)
-  forEachST ids (\u => do mu <- nodeAtST st u; whenJustST mu (\n => do _ <- pushSTVec out n; pure ()))
-  toListSTVec out
+export lookupNodesST : EditST s -> List UOpId -> ST s (List UOpNode)
+lookupNodesST st = map reverse . foldListST (\ns, u => map (maybe ns (:: ns)) (nodeAtST st u)) []
 
 -- Only the selected subtree is traversed. The local sorts recover the
 -- dense arena's canonical ordinal order for region and node assignment.
@@ -251,30 +216,20 @@ export
 subtreeST : EditST s -> Bound Regions -> List RegionId -> ST s (STSet RegionId s, List RegionNode)
 subtreeST st cap roots = do
   work <- newVisitWorklist cap
-  ids <- newSTRef (the (List RegionId) [])
+  found <- newSTRef (the (List RegionNode) [])
   pushAllWorklist work roots
   drainVisitOnce work (\r => do
-    Just _ <- lookupNatMap st.rgnMap r | Nothing => pure ()
-    modifySTRef ids (r ::)
+    Just rn <- lookupNatMap st.rgnMap r | Nothing => pure ()
+    modifySTRef found (rn ::)
     kids <- lookupNatMapOr st.children r []
     pushAllWorklist work kids)
-  out <- newSTVec 8
-  rs <- readSTRef ids
-  forEachST (sort rs) (\r => do
-    Just n <- lookupNatMap st.rgnMap r | Nothing => pure ()
-    _ <- pushSTVec out n
-    pure ())
-  regions <- toListSTVec out
-  pure (visitedSet work, regions)
+  regions <- readSTRef found
+  pure (visitedSet work, sortBy (\a, b => compare a.rgnId b.rgnId) regions)
 
 export
 regionNodesST : EditST s -> List RegionNode -> ST s (List UOpNode)
 regionNodesST st regions = do
-  ids <- newSTRef (the (List UOpId) [])
-  forEachST regions (\r => do
-    ns <- lookupNatMapOr st.homes r.rgnId []
-    modifySTRef ids (ns ++))
-  ns <- readSTRef ids
+  ns <- foldListST (\acc, r => map (++ acc) (lookupNatMapOr st.homes r.rgnId [])) [] regions
   lookupNodesST st (sort ns)
 
 public export makeCloneBitsST : Bound Definitions -> List UOpId -> List UOpNode -> ST s (STSet UOpId s)
@@ -308,7 +263,7 @@ editKnownTagST layouts st = inferKnownTagST layouts st.nodeMap st.argMap st.rgnM
 
 -- 3. Soundness Barriers, Absorbed Dup Collection & Shared Unpack Emitters
 
-public export isFieldConsumeOp : UOpNode -> Bool
+isFieldConsumeOp : UOpNode -> Bool
 isFieldConsumeOp nd = case nd.op of
   OpDrop => True; OpReset => True; OpReuse => True; OpCon => True
   OpCall => True; OpTailCall => True; OpExtCall => True
@@ -316,7 +271,7 @@ isFieldConsumeOp nd = case nd.op of
   OpHole => case nd.instr of InstHole HoleFill => True; _ => False
   _ => retainsInSlot nd.instr
 
-public export isCellBarrier : UOpId -> UOpNode -> Bool
+isCellBarrier : UOpId -> UOpNode -> Bool
 isCellBarrier xId nd = (elem xId nd.src && (nd.op == OpDup || isFieldConsumeOp nd))
 
 public export fieldIdxOfCellST : EditST s -> UOpId -> KnownTag -> UOpId -> ST s (Maybe (Nat, Ty))
@@ -325,12 +280,11 @@ fieldIdxOfCellST st xId kt uid = map (\mnd => mnd >>= (\nd => case (nd.instr, nd
   _ => Nothing)) (nodeAtST st uid)
 
 -- Visit consumers backwards so an intervening use blocks absorption.
-public export
-collectAbsorbedDupsST : LayoutTable -> EditST s -> UOpId -> KnownTag ->
-                        List UOpId -> ST s (List FieldTransfer)
-collectAbsorbedDupsST layouts st xId kt preStmts = do
+export
+absorbReversedST : LayoutTable -> EditST s -> UOpId -> KnownTag -> List UOpId -> ST s (List FieldTransfer)
+absorbReversedST layouts st xId kt preRev = do
   blocked <- newSTBitSet (length (ctorFields kt.ctor))
-  walk blocked (reverse preStmts) []
+  walk blocked preRev []
   where
     walk : STBitSet s -> List UOpId -> List FieldTransfer -> ST s (List FieldTransfer)
     walk _ [] acc = pure acc
@@ -512,52 +466,6 @@ branchAt rn plan kept joinR probe sw =
 
 -- 4. Pass 1: IR-Level Drop Specialization (`specializeDrops`)
 
-record DropSpecPlan where
-  constructor MkDropSpecPlan
-  dropNodeId, cellId : UOpId; knownTag : KnownTag; preStmts : List UOpId; tail : TailPlan
-  absorbed : List FieldTransfer
-
-findDropSpecInRegionST : LayoutTable -> EditST s -> Nat -> RegionNode -> ST s (Maybe DropSpecPlan)
-findDropSpecInRegionST layouts st steps rn = go [] rn.stmts
-  where
-    go : List UOpId -> List UOpId -> ST s (Maybe DropSpecPlan)
-    go _ [] = pure Nothing
-    go preRev (sid :: rest) = do
-      mnd <- lookupNatMap st.nodeMap sid
-      maybe (go (sid :: preRev) rest) (\nd => case (nd.instr, nd.src) of
-        (InstDrop DropFull, [xId]) => do
-          mkt <- editKnownTagST layouts st steps rn.rgnId xId
-          maybe (go (sid :: preRev) rest) (\kt => do
-            let pre = reverse preRev
-            absGrps <- collectAbsorbedDupsST layouts st xId kt pre
-            let hasManaged = any (\sl => isTrackedLayoutTy sl.ty layouts) (ctorFields kt.ctor)
-                hasSelf = any (\sl => sl.ty == TSum kt.sumId) (ctorFields kt.ctor)
-            ifST (hasManaged && (not (isNil absGrps) || (not hasSelf && sumKind kt.sumInfo /= Single)))
-              (do
-                Just tail <- planTailST st rn pre rest Nothing | Nothing => go (sid :: preRev) rest
-                pure (Just (MkDropSpecPlan sid xId kt pre tail absGrps))) (go (sid :: preRev) rest)) mkt
-        _ => go (sid :: preRev) rest) mnd
-
-applyDropSpecPlanST : LayoutTable -> RegionNode -> DropSpecPlan -> EditST s -> ST s ()
-applyDropSpecPlanST layouts rn plan st = do
-  let curR = rn.rgnId
-  nCap <- readSTRef st.nextNode; absBits <- newSTBitSet nCap; forEachST (map dupId plan.absorbed) (setBitST absBits)
-  preKeep <- filterNotBitST absBits plan.preStmts
-  existingF <- anchoredFieldsOfCellST st plan.cellId plan.knownTag preKeep
-  joinR <- freshRgnIdST st; uniqR <- freshRgnIdST st; sharedR <- freshRgnIdST st
-  uniqNd <- freshStmtNodeST st TBool curR [plan.cellId] InstIsUnique
-  (tokId, hotPfx) <- emitHotUnpackPrefixST layouts plan.cellId plan.knownTag plan.absorbed existingF uniqR st
-  tokDrop <- freshStmtNodeST st TUnit uniqR [tokId] (InstDrop DropToken)
-  jmpU <- freshTermNodeST st uniqR [] (InstJump joinR)
-  putRgnST st (MkRegionNode uniqR (Just curR) RgnSwitchArm [] [] (hotPfx ++ [tokDrop]) jmpU)
-  coldPfx <- emitColdUnsharePrefixST plan.cellId plan.absorbed sharedR st
-  jmpS <- freshTermNodeST st sharedR [] (InstJump joinR)
-  putRgnST st (MkRegionNode sharedR (Just curR) RgnSwitchArm [] [] coldPfx jmpS)
-  swId <- freshTermNodeST st curR [uniqNd] (InstSwitch [(1, uniqR)] sharedR)
-  moveTailToJoinST plan.tail joinR Nothing st
-  putRgnST st (branchAt rn plan.tail preKeep joinR uniqNd swId)
-  delNodesST st (plan.dropNodeId :: (map dupId plan.absorbed))
-
 -- One observation per node. An open destination makes the initial
 -- ownership check fail, so only complete rows can authorize edits.
 public export
@@ -626,36 +534,3 @@ measuredNodes f c@(Counts _ _ (S _) _) same =
 export
 0 noTransfers : (f : FnGraph) -> measureBody f = Counts a b 0 0 -> filter Destination.takesFields f.nodes = []
 noTransfers f same = snd (snd (snd (observed f _ same)) Refl Refl)
-
-specializeST : LayoutTable -> EditST s -> Nat -> ST s Bool
-specializeST layouts st drops =
-  ifST (drops == 0) (pure False) (do
-    changed <- newSTRef False
-    cursor <- newSTRef emptyBound
-    whileFuelST (S drops) (do
-      rCap <- readSTRef st.nextRgn
-      mFound <- findSplitST st cursor (findDropSpecInRegionST layouts st rCap.size)
-      case mFound of
-        Nothing => pure False
-        Just (rn, pl) => do
-          applyDropSpecPlanST layouts rn pl st
-          writeSTRef changed True
-          pure True)
-    readSTRef changed)
-
--- The two edits own one arena. A nonempty expansion creates new cells
--- and removes old ones. Count the live drops at that boundary without
--- materializing, sorting and re-indexing the graph between the edits.
-export
-withDrops : LayoutTable -> (fg : FnGraph) -> (counts : Census) ->
-            (0 current : measureBody fg = counts) ->
-            ({0 s : Type} -> Nat -> EditST s -> ST s Bool) ->
-            Maybe (List UOpNode, List RegionNode)
-withDrops layouts fg (Counts resets drops _ _) _ expand =
-  if (drops == 0 && resets == 0) || isNil fg.regions then Nothing
-  else runST (\s => do
-    st <- initEditST {s} fg
-    expanded <- expand resets st
-    n <- if not expanded then pure drops else foldIdMap (\i, _, nd => case nd.instr of InstDrop DropFull => S i; _ => i) 0 st.nodeMap
-    specialized <- specializeST layouts st n
-    ifST (expanded || specialized) (map Just (materializeBodyST st)) (pure Nothing))

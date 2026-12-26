@@ -15,6 +15,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass
 import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
 import UOp.Pass.STTables
@@ -285,8 +286,8 @@ requireReaders ix = do
     writeSTRef ix.pending [])
 
 export
-indexBody : FnGraph -> ST s (BodyIndex s)
-indexBody g = do
+indexBody : (1 edit : InlineEdit OpenClone) -> ST s (BodyIndex s)
+indexBody edit = finishInline edit (\g => do
   let n = definitionCapacity g
   ns <- newSTTable n
   forEachST g.nodes (\v => insertST ns v.nodeId v)
@@ -299,7 +300,7 @@ indexBody g = do
   gone <- newSTBitSet n
   nRef <- newSTRef n
   rRef <- newSTRef (regionCapacity g)
-  pure (IndexedBody ns rs cursors pending readers seen counts gone nRef rRef)
+  pure (IndexedBody ns rs cursors pending readers seen counts gone nRef rRef))
 
 -- No id is issued twice, so a retired one never names a later occurrence.
 export

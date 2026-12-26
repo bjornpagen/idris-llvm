@@ -31,6 +31,7 @@ stripCodeChars True False ('"' :: cs) = ' ' :: stripCodeChars False False cs
 stripCodeChars True False (_ :: cs) = stripCodeChars True False cs
 stripCodeChars False _ ('"' :: cs) = ' ' :: stripCodeChars True False cs
 stripCodeChars False _ ('-' :: '-' :: _) = []
+stripCodeChars False _ ('|' :: '|' :: '|' :: _) = []
 stripCodeChars False _ (c :: cs) = c :: stripCodeChars False False cs
 
 cleanLine : String -> String
@@ -48,8 +49,8 @@ core =
   , ("ExtSym", 15, 2)
   , ("Module", 0, 0)
   , ("Op", 18, 13)
-  , ("Typed", 3, 25)
-  , ("Arena", 14, 103)
+  , ("Typed", 3, 24)
+  , ("Arena", 14, 101)
   , ("Wire", 2, 15)
   , ("Codec", 10, 2)
   , ("Value", 0, 3)
@@ -58,11 +59,45 @@ core =
   , ("Proofs", 1, 27)
   , ("LowerProofs", 0, 2)
   , ("WireProofs", 1, 3)
-  , ("TargetProofs", 10, 49)
+  , ("TargetProofs", 10, 48)
   ]
 
 banned : List String
-banned = ["Either String", "Maybe String", "SortedMap String", "UOpId = Nat", "RegionId = Nat", "Addr = Nat"]
+banned = ["Either String", "Maybe String", "SortedMap String", "UOpId = Nat", "RegionId = Nat", "Addr = Nat",
+          "believe_me", " assert_total", " assert_smaller"]
+
+-- The passes that code outside them may import.
+entries : List String
+entries = ["Pipeline", "Layout", "ProfileHints", "STTables", "InlineUtil", "InlineGraph", "TailLoop", "DropSpec", "FrameCycles", "RewritePure", "Rangeify"]
+
+-- How many exports of a pass hand out a graph or a module. Any other pass has
+-- none: a new stage goes through the pipeline.
+graphs : List (String, Nat)
+graphs =
+  [ ("ArraysFuse", 1), ("Borrow", 2), ("Counted", 1), ("Dce", 2), ("Defunc", 1), ("DefuncCollect", 1)
+  , ("DefuncGraph", 2), ("DefuncLift", 4), ("Demand", 2), ("ExpandReuse", 1), ("FoldPlan", 1), ("FoldWorker", 1)
+  , ("FrameCycles", 1), ("Inline", 2), ("InlineCaf", 1), ("InlineClone", 1), ("InlineEnv", 2), ("InlineFold", 2)
+  , ("InlineGraph", 4), ("InlineMemo", 1), ("InlineUtil", 2), ("Perceus", 2), ("Pipeline", 2), ("Rewrite", 1)
+  , ("RewritePure", 2), ("SoAUnbox", 1), ("StaticPromote", 1), ("StrWriter", 1), ("Suspension", 1), ("Sweep", 1)
+  , ("Tail", 2), ("TailLoop", 2) ]
+
+results : List String -> List (List String)
+results [] = []
+results (l :: ls) = if not (isPrefixOf "export" l || isPrefixOf "public export" l) then results ls else
+  let (name, more) = if elem l ["export", "public export"] then splitAt 1 ls else ([l], ls)
+      sig = words (unwords (name ++ takeWhile (isPrefixOf " ") more))
+      result = tokensOf (unwords (takeWhile (/= "->") (reverse sig)))
+  in if any (`elem` ["data", "record"]) (take 3 sig) then results ls else result :: results ls
+
+checkPass : String -> List (Nat, String) -> List Breach
+checkPass path code =
+  if any (\m => isInfixOf m path) ["Test", "Pipeline/Steps.idr", "src/UOp/Main.idr"] then []
+  else if isInfixOf "/UOp/Pass/" path then
+    let n = count (\r => elem "UIRModule" r || elem "FnGraph" r) (results (map snd code))
+        cap = maybe 0 snd (find (\(m, _) => isSuffixOf ("/" ++ m ++ ".idr") path) graphs)
+    in if n > cap then [Above path "graph export" n cap] else []
+  else [Holds path n l | (n, l) <- code, isPrefixOf "import" l, isInfixOf " UOp.Pass." l,
+        not (any (\m => isSuffixOf ("UOp.Pass." ++ m) l) entries)]
 
 ||| The lines of a source without their texts and comments.
 readCode : String -> IO (Either Breach (List String))
@@ -82,7 +117,8 @@ checkTree : String -> IO (List Breach)
 checkTree path =
   if isSuffixOf ".idr" path then do
     Right code <- readCode path | Left err => pure [err]
-    pure [Holds path n phrase | (n, line) <- zip [1 .. length code] code, phrase <- banned, isInfixOf phrase line]
+    let rows = zip [1 .. length code] code
+    pure ([Holds path n phrase | (n, line) <- rows, phrase <- banned, isInfixOf phrase line] ++ checkPass path rows)
   else do
     Right names <- listDir path | Left err => pure [Unreadable path err]
     concat <$> traverse (\name => checkTree (path ++ "/" ++ name)) names

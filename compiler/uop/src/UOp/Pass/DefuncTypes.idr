@@ -8,6 +8,7 @@ import UOp.Arena
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
+import UOp.Pass.InlineUtil
 import UOp.Typed
 import UOp.Types
 
@@ -64,8 +65,8 @@ mutual
 export
 allClosed : CloseStage -> FnGraph -> Bool
 allClosed k fg = closedTy k fg.retTy
-              && all (all (closedTy k . argTy) . args) fg.regions
-              && all (closedTy k . (.ty)) fg.nodes
+              && allList (allList (closedTy k . argTy) . args) fg.regions
+              && allList (closedTy k . (.ty)) fg.nodes
 
 export
 dispatchNameFor : Nat -> String

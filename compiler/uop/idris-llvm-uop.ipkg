@@ -70,19 +70,14 @@ modules
   , UOp.Pass.InlineGraph
   , UOp.Pass.InlineScore
   , UOp.Pass.InlineFold
-  , UOp.Pass.InlineSwitch
   , UOp.Pass.InlineClone
-  , UOp.Pass.InlineJoinUnbox
-  , UOp.Pass.InlineJoin
   , UOp.Pass.InlineMemo
   , UOp.Pass.InlineCaf
   , UOp.Pass.InlineEnv
-  , UOp.Pass.InlineFuse
   , UOp.Pass.Demand
-  , UOp.Pass.InlineSpec
   , UOp.Pass.Inline
   , UOp.Pass.Transition
-  , UOp.Pass.ScalarSplit
+  , UOp.Pass, UOp.Pass.Sweep
   , UOp.Pass.Zone
   , UOp.Pass.RewritePure
   , UOp.Pass.Dce
@@ -94,7 +89,6 @@ modules
   , UOp.Pass.StrWriter
   , UOp.Pass.SoAUnboxTypes
   , UOp.Pass.SoAUnboxPlan
-  , UOp.Pass.SoAUnboxApply
   , UOp.Pass.SoAUnbox
   , UOp.Pass.SoAUnboxTest
   , UOp.Pass.ArraysFuse
@@ -124,6 +118,7 @@ modules
   , UOp.Pass.TestInline
   , UOp.Pass.TestPipe
   , UOp.Pass.TestWave3
+  , UOp.Pass.Pipeline.Steps, UOp.Pass.SweepClients
   , UOp.Pass.Test
   , UOp.Emit.Analysis
   , UOp.Emit.LLVM.PieceLayout

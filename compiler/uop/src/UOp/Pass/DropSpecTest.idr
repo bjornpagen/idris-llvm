@@ -5,7 +5,7 @@
 ||| - `RBTree.insert` (unique, shared, static; 1 branch / 0 RC ops / 1 write hot path)
 ||| - `List.map` & `inc_hd` (same-region `ExpandResetReuse` + same-ctor reuse)
 ||| - `Ast.mapExpr` (nested sum drop specialization across intervening stmts, `c=0/1/2`)
-||| - Soundness barrier negative, self-recursive tail-drop guard, and idempotence.
+||| - Soundness barrier negative, and the self-recursive tail-drop guard.
 module UOp.Pass.DropSpecTest
 
 import Concurrent.Parallel
@@ -25,7 +25,6 @@ import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 import UOp.Pass.Layout
-import UOp.Pass.Demand
 import UOp.Pass.Perceus
 import UOp.Pass.DropSpec
 import UOp.Pass.ExpandReuse
@@ -61,8 +60,9 @@ rootTag u = bindNode u (TInt W32 Unsigned) 0 [0] InstTag
 literal : UOpId -> RegionId -> ConstVal -> UOpNode
 literal u r v = bindNode u (constTy v) r [] (InstConst v)
 
--- Shallow field transfers require the post-expansion ownership check.
-specialize : LayoutTable -> UIRModule -> Tested UIRModule
+-- Also names the functions it edited. Shallow field transfers require the post-expansion
+-- ownership check: they have no standing as initial owners, so a second round refuses them.
+specialize : LayoutTable -> UIRModule -> Tested (UIRModule, List String)
 specialize layouts m = do
   linked <- assertOk "memory linkage" (checkLinked PhPostMemory noImports m)
   paid <- assertOk "initial ownership" (verifyModulePerceus layouts m linked)
@@ -70,13 +70,7 @@ specialize layouts m = do
   verified <- assertOk "revised linkage" (checkRevision PhPostMemory noImports m linked revision)
   let Element answer _ = checkSpecializations layouts m linked paid revision verified
   _ <- assertOk "specialized ownership" answer
-  Right (revisedModule m revision)
-
--- Neither pass finds anything left to edit. The rows are not admitted
--- again, since a shallow transfer has no standing as an initial owner.
-stable : LayoutTable -> UIRModule -> Bool
-stable table m =
-  all (\f => isNothing (withDrops table f (measureBody f) Refl (expandST table))) m.fns
+  Right (revisedModule m revision, map (.fnName) revision.pending)
 
 showM : ReuseMetrics -> String
 showM m = "dups=" ++ show m.totalDups ++ "(hot=" ++ show m.hotPathDups ++ "), drops=" ++ show m.totalDrops
@@ -246,8 +240,8 @@ runDropSpecSuite : Tested (List String)
 runDropSpecSuite = do
   -- 1. RBTree.insert: Perceus -> ExpandResetReuse + DropSpec
   let rbPre = mkRBTreeMod; rbLay = computeLayouts rbPre targetAppleM6
-      rbMem = runMemoryPass (observeCalls rbPre) rbLay
-  rbOpt <- specialize rbLay rbMem
+  (rbMem, _) <- placed rbPre
+  (rbOpt, rbEdits) <- specialize rbLay rbMem
   rbMemFn <- findFn "rbtree_insert" rbMem; rbOptFn <- findFn "rbtree_insert" rbOpt
   let mPre = measureReuseMetrics rbMemFn; mOpt = measureReuseMetrics rbOptFn
   r1 <- assertEq ("RBTree metrics | pre: " ++ showM mPre ++ " | post: " ++ showM mOpt)
@@ -294,8 +288,8 @@ runDropSpecSuite = do
 
   -- 2. List.map & inc_hd (Mode 1 same-region ExpandResetReuse)
   let lmPre = mkListMapMod; lmLay = computeLayouts lmPre targetAppleM6
-      lmMem = runMemoryPass (observeCalls lmPre) lmLay
-  lmOpt <- specialize lmLay lmMem
+  (lmMem, _) <- placed lmPre
+  (lmOpt, lmEdits) <- specialize lmLay lmMem
   lmPreFn <- findFn "list_map_inc" lmMem; lmOptFn <- findFn "list_map_inc" lmOpt
   ihPreFn <- findFn "inc_hd" lmMem; ihOptFn <- findFn "inc_hd" lmOpt
   let lmPM = measureReuseMetrics lmPreFn; lmM = measureReuseMetrics lmOptFn
@@ -322,8 +316,8 @@ runDropSpecSuite = do
 
   -- 3. Ast.mapExpr: nested sum DropSpec (Ann c=0/1, Dup c=2) + ExpandReuse (Lit, Add, Let mask=1)
   let astPre = mkAstMapMod; astLay = computeLayouts astPre targetAppleM6
-      astMem = runMemoryPass (observeCalls astPre) astLay
-  astOpt <- specialize astLay astMem
+  (astMem, _) <- placed astPre
+  (astOpt, astEdits) <- specialize astLay astMem
   astPreFn <- findFn "ast_map_expr" astMem; astOptFn <- findFn "ast_map_expr" astOpt
   let astM = measureReuseMetrics astOptFn
   r8 <- assertEq ("Ast.mapExpr pre(" ++ showM (measureReuseMetrics astPreFn) ++ ")->post(" ++ showM astM ++ ")")
@@ -355,13 +349,16 @@ runDropSpecSuite = do
 
   -- 4. Safety negatives (barrier + self-recursive tail-drop guard) & universal idempotence
   let negPre = mkSafetyNegMod; negLay = computeLayouts negPre targetAppleM6
-  negOpt <- specialize negLay negPre
+  (negOpt, negEdits) <- specialize negLay negPre
   let (bList, hB0) = buildListHeap [1, 2] emptyHeap
   hB1 <- assertOk "dup barrier list" (dupVal bList hB0)
+  (negAgain, negLate) <- specialize negLay negOpt
+  let rounds = [either (const Nothing) (Just . snd) (specialize lay m) | (lay, m) <- [(rbLay, rbOpt), (lmLay, lmOpt), (astLay, astOpt)]]
+  _ <- assertEq "a second round edits nothing and takes no shallow reset" (True, [], [Nothing, Nothing, Nothing]) (negAgain == negOpt, negLate, rounds)
   (bRes, hB2) <- evalFn negOpt "barrier_test" [bList] hB1
   hB3 <- assertOk "drop barrier orig" (dropVal VDFull bList hB2)
-  let idemOk = stable rbLay rbOpt && stable lmLay lmOpt && stable astLay astOpt
-  r10 <- assertEq "Safety barrier + self-recursive drop guard (0 spec) + universal pass idempotence"
-           (True, mkVBits W64 Signed 7, 0, True) (stable negLay negPre, bRes, hB3.liveAllocCount, idemOk)
+  r10 <- assertEq "Safety barrier + self-recursive drop guard (0 spec), and exactly the resetting functions change"
+           (mkVBits W64 Signed 7, 0, [[], ["rbtree_insert"], ["list_map_inc", "inc_hd"], ["ast_map_expr"]])
+           (bRes, hB3.liveAllocCount, [negEdits, rbEdits, lmEdits, astEdits])
 
   Right [r1, r2, r3, r4, r5, r6, r7, r8, r9, r10]

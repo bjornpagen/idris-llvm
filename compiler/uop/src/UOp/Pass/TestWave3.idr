@@ -9,7 +9,6 @@ module UOp.Pass.TestWave3
 import Data.List
 import Data.Maybe
 import Data.String
-import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Check
@@ -19,18 +18,16 @@ import UOp.Id.Numbered
 import UOp.Module
 import UOp.Op
 import UOp.Pass.Borrow
-import UOp.Pass.Demand
 import UOp.Pass.ExpandReuse
-import UOp.Pass.Inline
-import UOp.Pass.InlineSwitch
+import UOp.Pass.InlineEnv
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import UOp.Pass.Perceus
 import UOp.Pass.Pipeline
 import UOp.Pass.ProfileHints
 import UOp.Pass.Rewrite
-import UOp.Pass.ScalarSplit
 import UOp.Pass.Tail
+import UOp.Pass.TestInline
 import UOp.Pass.TestPipe
 import UOp.TargetProofs
 import UOp.Typed
@@ -153,21 +150,77 @@ mkScalarSplitMod =
 
 checkScalarSplit : Tested (List String)
 checkScalarSplit = do
-  (m1, st) <- through PhPostArrays PhPostArrays runScalarSplit mkScalarSplitMod
+  (m1, entryFn, rest, st) <- simplified targetAppleM6 mkScalarSplitMod
   accFn   <- findFn "sum_acc" m1
-  entryFn <- findFn "split_entry" m1
   (v0, h0) <- evalFn m1 "split_entry" [mkVBits W64 Signed 0] emptyHeap
   (v1, h1) <- evalFn m1 "split_entry" [mkVBits W64 Signed 1] emptyHeap
   (v10, h10) <- evalFn m1 "split_entry" [mkVBits W64 Signed 10] emptyHeap
-  c1 <- assertEq "ScalarSplit splits accumulator pair and removes all Con/Field allocations"
-          [1, 2, 2, 0, 0, 0, 0]
-          [st.paramsSplit, st.callsRewritten, length accFn.params,
+  c1 <- assertEq "ScalarSplit splits accumulator pair and itself removes all Con/Field allocations"
+          (zeroRewriteStats, [1, 2, 2, 0, 0, 0, 0])
+          (rest, [st.paramsSplit, st.callsRewritten, length accFn.params,
            countOp OpCon accFn, countOp OpField accFn,
-           countOp OpCon entryFn, countOp OpField entryFn]
+           countOp OpCon entryFn, countOp OpField entryFn])
   c2 <- assertEq "ScalarSplit preserves exact triangle-sum semantics with 0 allocations"
           ([mkVBits W64 Signed 0, mkVBits W64 Signed 1, mkVBits W64 Signed 55], [0, 0, 0])
           ([v0, v1, v10], [h0.allocsMade, h1.allocsMade, h10.allocsMade])
   pure [c1, c2]
+
+-- Neither caller changes in the first round, nor in the split. Their callees only lose
+-- dead work in that round. From then on an unused call may go and two equal calls may
+-- become one, so an answer about a callee has to be compared with the one before the round.
+checkCalleeAnswers : Tested String
+checkCalleeAnswers = do
+  let body : FnId -> String -> List UOpId -> Ty -> List UOpNode -> UOpId -> FnGraph
+      body i nm stmts t nodes v =
+        let k = length nodes; end = idAt k
+        in MkFnGraph i nm i64Ty 0 (nodes ++ [(mkTermNode end 0 [v] InstReturn).node])
+             [MkRegionNode 0 Nothing RgnFnBody [MkBlockArg (idAt (k + 1)) t Borrow, MkBlockArg (idAt (k + 2)) i64Ty Borrow] [] stmts end]
+      succ = [bn 1 i64Ty 0 [] (InstConst (CBits W64 Signed 1)), bn 2 i64Ty 0 [5, 1] (InstAlu AluAdd)]
+      fns = [ body 2 "dead_read" [0] pairTy (bn 0 i64Ty 0 [4] (InstField 0 0 0) :: succ) 2
+            , body 3 "dead_concat" [0] TStr (bn 0 TStr 0 [4, 4] (InstExtCall (BuiltinCall SymStrConcat)) :: succ) 2
+            , body 4 "unused_call" [0] pairTy [bn 0 i64Ty 0 [2, 3] (InstCall 2)] 3
+            , body 5 "equal_calls" [0, 1] TStr
+                [bn 0 i64Ty 0 [4, 5] (InstCall 3), bn 1 i64Ty 0 [4, 5] (InstCall 3), bn 2 i64Ty 0 [0, 1] (InstAlu AluAdd)] 2 ]
+  (m1, _, _, st) <- simplified targetAppleM6 ({ fns $= (++ fns), nextFn := boundAt 6 } mkScalarSplitMod)
+  unused <- findFn "unused_call" m1
+  equal <- findFn "equal_calls" m1
+  (v, _) <- evalFn m1 "equal_calls" [(TStr ** VStr []), mkVBits W64 Signed 20] emptyHeap
+  assertEq "a callee's new answer reaches callers that did not change"
+    (1, 0, 1, mkVBits W64 Signed 42) (st.paramsSplit, countOp OpCall unused, countOp OpCall equal, v)
+
+-- A split asks for a second rewrite, which every function is owed. Nothing of `settle` is split, but its first rewrite
+-- only turns 0 + 0 into a second zero, and the next one sees that both arms are equal.
+checkSecondRewrite : Tested String
+checkSecondRewrite = do
+  let split = mkScalarSplitMod
+      settle = MkFnGraph 2 "settle" i64Ty 0
+        [ bn 2 i64Ty 0 [] (InstConst (CBits W64 Signed 0)), bn 3 i64Ty 0 [2, 2] (InstAlu AluAdd)
+        , bn 4 i64Ty 0 [1, 2, 3] InstWhere, bn 5 i64Ty 0 [0, 4] (InstAlu AluXor), (mkTermNode 6 0 [5] InstReturn).node ]
+        [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 i64Ty Borrow, MkBlockArg 1 TBool Borrow] [] [] 6 ]
+  (out, _) <- simplified targetAppleM6 (moduleOf split.entry split.sums [] (split.fns ++ [settle]))
+  done <- findFn "settle" out
+  runs <- traverse (\b => map fst (evalFn out "settle" [mkVBits W64 Signed 7, (_ ** VBool b)] emptyHeap)) [False, True]
+  assertEq "a split elsewhere does not keep a function from its second rewrite"
+    (0, [mkVBits W64 Signed 7, mkVBits W64 Signed 7]) (countOp OpWhere done, runs)
+
+-- The first round leaves `reread` as it is: the call between its two reads hides that both give the same field. The split
+-- makes them one parameter, so a function that the split edits is owed its second rewrite. Nodes are numbered before
+-- parameters, as a rewrite numbers them. With any other numbering the first round would count as a change.
+checkSplitEdit : Tested String
+checkSplitEdit = do
+  let split = mkScalarSplitMod
+      reread = MkFnGraph 2 "reread" i64Ty 0
+        [ bn 0 i64Ty 0 [6] (InstField 0 0 0), bn 1 i64Ty 0 [0] (InstCall split.entry), bn 2 i64Ty 0 [6] (InstField 0 0 0)
+        , bn 3 i64Ty 0 [0, 2] (InstAlu AluSub), bn 4 i64Ty 0 [1, 3] (InstAlu AluAdd), (mkTermNode 5 0 [4] InstReturn).node ]
+        [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 6 pairTy Owned] [] [0, 1, 2] 5 ]
+      caller = MkFnGraph 3 "reread_entry" i64Ty 0
+        [ bn 0 pairTy 0 [3, 3] (InstCon 0 0 FreshCell), bn 1 i64Ty 0 [0] (InstCall 2), (mkTermNode 2 0 [1] InstReturn).node ]
+        [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 3 i64Ty Borrow] [] [0, 1] 2 ]
+  (out, _) <- simplified targetAppleM6 (moduleOf split.entry split.sums [] (split.fns ++ [reread, caller]))
+  done <- findFn "reread" out
+  (v, _) <- evalFn out "reread_entry" [mkVBits W64 Signed 10] emptyHeap
+  assertEq "a function that the split edits gets its second rewrite"
+    (0, mkVBits W64 Signed 55) (countOp OpAlu done, v)
 
 -- 4. Layout alignment-sorted packing for SLInlineProd and SLInlineOption.
 checkPackedLayouts : Tested String
@@ -187,9 +240,7 @@ checkPackedLayouts = do
 -- 5. Rewrite: pure allocating builtins don't flush heapCse, and pure calls CSE.
 checkPureCallAndAllocCse : Tested String
 checkPureCallAndAllocCse = do
-  let sums : List (Nat, List (List Ty))
-      sums = [(1, [[], [i64Ty, listTy]])]
-      helper = MkFnGraph 0 "pure_head_plus1" i64Ty 0
+  let helper = MkFnGraph 0 "pure_head_plus1" i64Ty 0
         [ bn 1 i64Ty 0 [0] (InstField 1 1 0)
         , bn 2 i64Ty 0 []  (InstConst (CBits W64 Signed 1))
         , bn 3 i64Ty 0 [1, 2] (InstAlu AluAdd)
@@ -206,9 +257,8 @@ checkPureCallAndAllocCse = do
         , bn 9 i64Ty 0 [7, 8] (InstAlu AluAdd)
         , (mkTermNode 10 0 [9] InstReturn).node ]
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 listTy Borrow, MkBlockArg 1 TBig Borrow] [] [2, 3, 4, 5, 6] 10 ]
-      m0 = moduleOf 1 sums [] [helper, caller]
-  (m1, _) <- through PhPostDefunc PhPostDefunc (rewriteModuleWithStats targetAppleM6) m0
-  fn1 <- findFn "cse_pure_entry" m1
+      m0 = moduleOf 1 listSums [] [helper, caller]
+  (m1, fn1, _) <- simplified targetAppleM6 m0
   let (cAddr, h0) = allocCell 1 1 [mkVBits W64 Signed 20, (_ ** VPlain 1 0 [])] emptyHeap
   (v, _) <- evalFn m1 "cse_pure_entry" [(TSum 1 ** VCell cAddr), (_ ** VBig 5)] h0
   assertEq "pure allocating builtin preserves heapCse and pure calls deduplicate"
@@ -218,13 +268,11 @@ checkPureCallAndAllocCse = do
 -- 6. Borrow: always-aliased external call argument bypasses FBIP reservation.
 checkAliasedBorrow : Tested String
 checkAliasedBorrow = do
-  let sums : List (Nat, List (List Ty))
-      sums = [(1, [[], [i64Ty, listTy]])]
-      -- helper(a : Owned, b : Owned) reads a.0 and builds Cons(a.0 + b.0, Nil).
-      -- Both a and b are destructured in the same region as Con, so without the
-      -- always-aliased check both would stay Owned for FBIP. When every external
-      -- caller passes (x, x), neither can be unique on entry -> both infer Borrow!
-      helper = MkFnGraph 0 "aliased_helper" listTy 0
+  -- helper(a : Owned, b : Owned) reads a.0 and builds Cons(a.0 + b.0, Nil).
+  -- Both a and b are destructured in the same region as Con, so without the
+  -- always-aliased check both would stay Owned for FBIP. When every external
+  -- caller passes (x, x), neither can be unique on entry -> both infer Borrow!
+  let helper = MkFnGraph 0 "aliased_helper" listTy 0
         [ bn 2 i64Ty 0 [0] (InstField 1 1 0)
         , bn 3 i64Ty 0 [1] (InstField 1 1 0)
         , bn 4 i64Ty 0 [2, 3] (InstAlu AluAdd)
@@ -236,20 +284,17 @@ checkAliasedBorrow = do
         [ bn 1 listTy 0 [0, 0] (InstCall 0)
         , (mkTermNode 2 0 [1] InstReturn).node ]
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 listTy Borrow] [] [1] 2 ]
-      m0 = moduleOf 1 sums [] [helper, entry]
-      lt = computeLayouts m0 targetAppleM6
-  _ <- assertOk "verify pre-borrow aliased" (verifyModule PhPostArrays noImports m0)
-  let out = runMemoryPass (observeCalls m0) lt
-  checkOwnership lt out
+  (out, _) <- placed (moduleOf 1 listSums [] [helper, entry])
   hFn <- findFn "aliased_helper" out
   assertEq "always-aliased helper parameters infer Borrow instead of FBIP reservation"
     [(listTy, Borrow), (listTy, Borrow)] hFn.params
 
--- 7. InlineSwitch: uniform OpJump boolean switch collapses directly to OpJump.
+-- 7. A boolean switch whose arms, unreachable default included, jump to one join
+-- becomes that jump. The default keeps if-conversion from taking the arms first.
 checkJoinBoolSwitchCollapse : Tested String
 checkJoinBoolSwitchCollapse = do
   let fg = MkFnGraph 0 "join_bool_sw" i64Ty 0
-        [ (mkTermNode 1 0 [0] (InstSwitch [(1, 2)] 3)).node
+        [ (mkTermNode 1 0 [0] (InstSwitch [(1, 2), (0, 3)] 6)).node
         , (mkTermNode 4 1 [2] (InstSwitch [(1, 4)] 5)).node
         , bn 5 TBool 2 [] (InstConst (CBool True))
         , (mkTermNode 6 2 [5] (InstJump 1)).node
@@ -258,37 +303,34 @@ checkJoinBoolSwitchCollapse = do
         , bn 9 i64Ty 4 [] (InstConst (CBits W64 Signed 10))
         , (mkTermNode 10 4 [9] InstReturn).node
         , bn 11 i64Ty 5 [] (InstConst (CBits W64 Signed 20))
-        , (mkTermNode 12 5 [11] InstReturn).node ]
+        , (mkTermNode 12 5 [11] InstReturn).node
+        , bn 13 TBool 6 [] (InstConst (CBool False))
+        , (mkTermNode 14 6 [13] (InstJump 1)).node ]
         [ MkRegionNode 0 Nothing  RgnFnBody [MkBlockArg 0 TBool Borrow] [(0, 1)] [] 1
         , MkRegionNode 1 (Just 0) RgnJoin   [MkBlockArg 2 TBool Owned] [] [] 4
         , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [] 6
         , MkRegionNode 3 (Just 0) RgnSwitchArm [] [] [] 8
         , MkRegionNode 4 (Just 1) RgnSwitchArm [] [] [] 10
-        , MkRegionNode 5 (Just 1) RgnSwitchArm [] [] [] 12 ]
-      m0 = moduleOf 0 [] [] [fg]
-  _ <- assertOk "verify pre-collapse join switch" (verifyModule PhPostDefunc noImports m0)
-  let (fg1, changed) = runST (\_ => collapseBoolSwitchesST fg)
-      m1 = { fns := [fg1] } m0
-  _ <- assertOk "verify post-collapse join switch" (verifyModule PhPostDefunc noImports m1)
+        , MkRegionNode 5 (Just 1) RgnSwitchArm [] [] [] 12
+        , MkRegionNode 6 (Just 0) RgnSwitchArm [] [] [] 14 ]
+  (m1, fg1, _) <- inlined (moduleOf 0 [] [] [fg])
   (vT, _) <- evalFn m1 "join_bool_sw" [(_ ** VBool True)] emptyHeap
   (vF, _) <- evalFn m1 "join_bool_sw" [(_ ** VBool False)] emptyHeap
   assertEq "uniform OpJump boolean switch collapses to direct jump"
-    (True, 1, mkVBits W64 Signed 10, mkVBits W64 Signed 20)
-    (changed, countOp OpSwitch fg1, vT, vF)
+    (0, 1, 1, mkVBits W64 Signed 10, mkVBits W64 Signed 20)
+    (countOp OpSwitch fg1, countOp OpJump fg1, countOp OpWhere fg1, vT, vF)
 
 -- 8. TailTrmc: borrowed-temp post-call DropFull promotes loop arg and lowers TRMC.
 checkPostDropTrmc : Tested String
 checkPostDropTrmc = do
-  let sums : List (Nat, List (List Ty))
-      sums = [(1, [[], [i64Ty, listTy]])]
-      -- build_with_temp(n : i64, ctx : Borrow List) -> List:
-      --   if n <= 0 then Nil
-      --   else let tmp = Cons(n, Nil) -- owned temporary!
-      --            rest = build_with_temp(n - 1, tmp)
-      --            drop(tmp)          -- post-call DropFull!
-      --            res = Cons(n, rest)
-      --        in res
-      fg = MkFnGraph 0 "build_with_temp" listTy 0
+  -- build_with_temp(n : i64, ctx : Borrow List) -> List:
+  --   if n <= 0 then Nil
+  --   else let tmp = Cons(n, Nil) -- owned temporary!
+  --            rest = build_with_temp(n - 1, tmp)
+  --            drop(tmp)          -- post-call DropFull!
+  --            res = Cons(n, rest)
+  --        in res
+  let fg = MkFnGraph 0 "build_with_temp" listTy 0
         [ bn 2 i64Ty  0 [] (InstConst (CBits W64 Signed 0))
         , bn 3 TBool  0 [0, 2] (InstAlu AluSLe)
         , (mkTermNode 4 0 [3] (InstSwitch [(1, 1)] 2)).node
@@ -305,10 +347,9 @@ checkPostDropTrmc = do
         [ MkRegionNode 0 Nothing  RgnFnBody [MkBlockArg 0 i64Ty Borrow, MkBlockArg 1 listTy Borrow] [] [] 4
         , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 6
         , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [8, 11, 12, 13] 14 ]
-      m0 = moduleOf 0 sums [] [fg]
+      m0 = moduleOf 0 listSums [] [fg]
       lt = computeLayouts m0 targetAppleM6
-  _ <- assertOk "verify pre-TRMC post-drop" (verifyModule PhPostMemory noImports m0)
-  let (m1, st) = runTailPassWithStats m0 lt
+  (m1, st) <- tailed lt m0
   ok1 <- assertOk "verify post-TRMC post-drop" (checkLinked PhPostTRMC noImports m1)
   _ <- assertOk "verify TRMC ownership & destination credits" (verifySpecializations lt m1 ok1)
   fn1 <- findFn "build_with_temp" m1
@@ -334,4 +375,7 @@ runWave3Suite = do
   b <- checkAliasedBorrow
   j <- checkJoinBoolSwitchCollapse
   t <- checkPostDropTrmc
-  Right (n ++ p ++ s ++ [l, r, b, j, t])
+  d <- checkSecondRewrite
+  e <- checkSplitEdit
+  c <- checkCalleeAnswers
+  Right (n ++ p ++ s ++ [l, r, b, j, t, c, d, e])

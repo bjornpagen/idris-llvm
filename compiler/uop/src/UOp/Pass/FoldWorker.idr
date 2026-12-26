@@ -11,6 +11,7 @@ import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
+import UOp.Pass
 import UOp.Pass.STTables
 import UOp.Pass.Borrow
 import UOp.Pass.Layout
@@ -346,8 +347,9 @@ finish g out = do
 
 export
 summarizeProducer : (g : FnGraph) -> (0 rules : SM.SortedMap FnId FoldSpec) -> (0 observer : FnId) ->
-                    FnId -> String -> Reading rules observer g -> SM.SortedMap (FnId,FnId) (FnId, String) -> Maybe (FnGraph, Ty, FoldForm)
-summarizeProducer g _ _ fn name (ReadWith spec bodies links) workers = do
+                    FnId -> String -> (1 work : Requested (Reading rules observer g)) ->
+                    SM.SortedMap (FnId,FnId) (FnId, String) -> Maybe (FnGraph, Ty, FoldForm)
+summarizeProducer g _ _ fn name work workers = fromRequest work (\(ReadWith spec bodies links) => do
   root <- fastRootRegion g
   routes <- traverse (\(u, key) => map ((u,) . fst) (SM.lookup key workers)) links
   let targets = SM.fromList routes
@@ -358,9 +360,9 @@ summarizeProducer g _ _ fn name (ReadWith spec bodies links) workers = do
       edits = if whole && length calls > 1 then sharedCalls bodies g root.args calls else []
       retired = SM.fromList (map (\(u, _) => (u, [])) edits)
       start = Projected (definitionCapacity g) [] retired (SM.fromList edits)
-  out <- foldlM (lower targets) start g.nodes
+  out <- foldlM (lower spec bodies targets) start g.nodes
   worker <- finish ({fnId := fn, fnName := name, retTy := spec.result} g) out
-  case spec.basis >>= (\(op, seed) => closeFold op seed worker) of
+  case spec.basis >>= (\(op, seed) => closeFold (ProjectFold (op, seed, worker))) of
     Just loop => pure (loop, spec.result, if isClosedLoop loop then ClosedLoop else ScalarWorker)
     Nothing => do
       let body = normalizeDenseIds worker
@@ -368,15 +370,15 @@ summarizeProducer g _ _ fn name (ReadWith spec bodies links) workers = do
         (True, TInt w sign) => case affineLoop w sign body of
           Just loop => pure (loop, spec.result, ClosedLoop)
           Nothing => pure (body, spec.result, ScalarWorker)
-        _ => pure (body, spec.result, ScalarWorker)
+        _ => pure (body, spec.result, ScalarWorker))
   where
     scalar : (Ty, OwnershipMode) -> Bool
     scalar (TInt _ _, Owned) = True
     scalar (TBool, Owned) = True
     scalar _ = False
 
-    lower : SM.SortedMap UOpId FnId -> Output -> UOpNode -> Maybe Output
-    lower targets out n =
+    lower : FoldSpec -> SM.SortedMap UOpId Equation -> SM.SortedMap UOpId FnId -> Output -> UOpNode -> Maybe Output
+    lower spec bodies targets out n =
       let emit = \node => Just ({rev $= (node ::)} out) in
       case SM.lookup n.nodeId bodies of
         Just arm => instantiate n arm out

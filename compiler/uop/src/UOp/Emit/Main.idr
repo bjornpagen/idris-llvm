@@ -282,11 +282,11 @@ runModuleTraced tracer cli inputs source = do
   let opts = MkPipelineOptions (optNotesConfigOf cli.optNotes) prof
       nFns = [("fns", show (length source.input.mod.fns))]
   scheduled <- stage "middle.defunc_inline_arrays" nFns
-                 (\() => scheduleSourceWith opts inputs.profile.hw inputs.leaves source)
+                 (\() => execute (ScheduleSource opts inputs.profile.hw inputs.leaves source))
   rewritten <- stage "middle.rewrite_caf_str_susp" [("fns", show (length (arrayModule scheduled).fns))]
-                 (\() => rewriteArraysWith opts inputs.leaves scheduled)
-  prepared <- stage "middle.layout_perceus_reuse" [] (\() => lowerPreparedMemoryWith opts source rewritten)
-  planned <- stage "middle.tail_frames_verify" [] (\() => finishMiddleEnd prepared)
+                 (\() => execute (RewriteArrays inputs.leaves scheduled))
+  prepared <- stage "middle.layout_perceus_reuse" [] (\() => execute (PrepareMemory source rewritten))
+  planned <- stage "middle.tail_frames_verify" [] (\() => execute (PlanFrames prepared))
   emitProgram tracer cli prof inputs source planned
   where
     stage : String -> List (String, String) -> (() -> Either PipelineError a) -> Build a

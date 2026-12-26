@@ -8,10 +8,13 @@ import Data.List
 import Data.Maybe
 import Linear.ST
 import UOp.Arena
-import UOp.Bits
+import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Layout
+import UOp.Pass.SoAUnbox
+import UOp.Pass.SoAUnboxPlan
 import UOp.Pass.STTables
+import UOp.Pass.Sweep
 import UOp.Typed
 import UOp.Types
 
@@ -42,13 +45,6 @@ record ArrST (0 s : Type) where
   nodes   : STMap UOpId s UOpNode
   rgns    : STMap RegionId s RegionNode
 
-loadArrST : Bound Definitions -> FnGraph -> ST s (ArrST s)
-loadArrST nCap fg = do
-  nodes <- newSTNatMap nCap; rgns <- newSTNatMap (regionCapacity fg)
-  forEachST fg.nodes (\nd => insertNatMap nodes nd.nodeId nd)
-  forEachST fg.regions (\rn => insertNatMap rgns rn.rgnId rn)
-  pure (MkArrST nodes rgns)
-
 -- An induction parameter and a checked index both denote [0, extent)
 -- within their verified scope. A recursive argument gives no such fact.
 indexDomainST : ArrST s -> STMap UOpId s UOpId -> UOpNode -> ST s ()
@@ -65,25 +61,6 @@ indexDomainST st bounds n = case (n.instr, n.src) of
     bind rid exts = do
       Just body <- lookupNatMap st.rgns rid | Nothing => pure ()
       forEachST (zip body.params exts) (\(iv, ext) => insertNatMap bounds iv ext)
-
-extentLiteral : UOpNode -> Maybe Integer
-extentLiteral nd = case nd.instr of
-  InstConst (CBits W64 Signed raw) => Just (interpBits W64 Signed raw)
-  _ => Nothing
-
-export
-literalExtentST : STMap UOpId s UOpNode -> UOpId -> ST s (Maybe Integer)
-literalExtentST nodes u = map (>>= extentLiteral) (lookupNatMap nodes u)
-
--- Test the product by division. An empty axis suppresses allocation
--- of elements, including the suffix of a high-rank shape.
-export
-fitsExtentsST : (UOpId -> ST s (Maybe Integer)) -> Integer -> List UOpId -> ST s Bool
-fitsExtentsST upper capacity [] = pure (capacity > 0)
-fitsExtentsST upper capacity (u :: us) = do
-  Just k <- upper u | Nothing => pure False
-  if k <= 0 then pure True
-    else if k > capacity then pure False else fitsExtentsST upper (capacity `div` k) us
 
 record Pull where
   constructor MkPull
@@ -162,13 +139,15 @@ resolve subst = go []
 
 -- Every chosen producer owns a distinct statement-free body. A read is
 -- anchored, so its destination cannot itself be one of the removed bodies.
-fusePulls : FnGraph -> Maybe (Nat, FnGraph)
-fusePulls fg0 = runST (\s => do
+fusePulls : FnGraph -> ST s (Maybe (Nat, FnGraph))
+fusePulls fg0 = do
     let nCap = definitionCapacity fg0
-    st <- loadArrST {s} nCap fg0
+    let st = MkArrST !(newSTNatMap nCap) !(newSTNatMap (regionCapacity fg0))
+    forEachST fg0.regions (\r => insertNatMap st.rgns r.rgnId r)
     uses <- newSTIdTable nCap (the Nat 0)
     bounds <- newSTNatMap nCap
     forEachST fg0.nodes (\nd => do
+      insertNatMap st.nodes nd.nodeId nd
       forEachST nd.src (\u => modifyIdTable uses u S)
       indexDomainST st bounds nd)
     ps <- foldListST (\acc, n => do
@@ -197,59 +176,63 @@ fusePulls fg0 = runST (\s => do
     regions <- mapListST (expandStmtsST (\u => do
       live <- containsNatMap st.nodes u
       pure (if live then [u] else []))) rs
-    pure (Just (length ps, {nodes := nodes, regions := regions} fg0)))
+    pure (Just (length ps, {nodes := nodes, regions := regions} fg0))
 
 -- Build lowering can change the buffer operand but never introduces an
 -- exchange or update. Resolve only the original update IDs after lowering.
-verifyLinearMoves : List UOpId -> FnGraph -> Nat
-verifyLinearMoves [] _ = 0
-verifyLinearMoves updates fg =
-  let nCap = definitionCapacity fg
-      rCap = regionCapacity fg
-  in runST (\s => do
-       duped <- newSTBitSet {s} nCap; nodesTbl <- newSTNatMap nCap; rgnNodes <- newSTNatMap rCap
-       args <- argumentTableST nCap fg.regions
-       forEachST fg.nodes (\nd => do
-         insertNatMap nodesTbl nd.nodeId nd; consNatMap rgnNodes nd.home nd
-         case (nd.op, nd.src) of (OpDup, x :: _) => setBitST duped x; _ => pure ())
-       cntRef <- newSTRef (the Nat 0)
-       forEachST updates (\u => do
-         Just n <- lookupNatMap nodesTbl u | Nothing => pure ()
-         let (bufId :: restSrc) = n.src | [] => pure ()
-         Just (TLArray _ _) <- lookupValueTyST nodesTbl args bufId | _ => pure ()
-         isDup <- testBitST duped bufId
-         unlessST (isDup || elem bufId restSrc) (
-           case n.instr of
-             InstArrayUpdate updR => do
-               inR <- lookupNatMapOr rgnNodes updR []
-               unlessST (any (\inNd => elem bufId inNd.src) inR) (modifySTRef cntRef S)
-             _ => modifySTRef cntRef S))
-       readSTRef cntRef)
+verifyLinearMoves : List UOpId -> FnGraph -> ST s Nat
+verifyLinearMoves [] _ = pure 0
+verifyLinearMoves updates fg = do
+  let cap = definitionCapacity fg
+  duped <- newSTBitSet cap; nodes <- newSTNatMap cap; home <- newSTNatMap (regionCapacity fg)
+  args <- argumentTableST cap fg.regions
+  forEachST fg.nodes (\n => do
+    insertNatMap nodes n.nodeId n; consNatMap home n.home n
+    case (n.op, n.src) of (OpDup, x :: _) => setBitST duped x; _ => pure ())
+  foldListST (\count, u => do
+    Just n <- lookupNatMap nodes u | Nothing => pure count
+    let (buf :: rest) = n.src | [] => pure count
+    Just (TLArray _ _) <- lookupValueTyST nodes args buf | _ => pure count
+    False <- testBitST duped buf | True => pure count
+    False <- pure (elem buf rest) | True => pure count
+    case n.instr of
+      InstArrayUpdate r => do
+        body <- lookupNatMapOr home r []
+        pure (if any (\x => elem buf x.src) body then count else S count)
+      _ => pure (S count)) 0 updates
 
--- A round consumes at least one build and can expose a newly empty
--- producer body. Parallel inputs of a fold share one graph rewrite.
-lowerBuilds : Nat -> List UOpId -> FnGraph -> (FnGraph, ArraysStats)
-lowerBuilds builds updates fg = fuse builds 0 fg
+-- Every pull consumes one build and one index. Moves have independent
+-- accounting even in a function with no possible pulls.
+work : List UOpNode -> Nat -> Nat -> List UOpId -> Maybe (Nat, List UOpId)
+work [] builds reads updates = case (min builds reads, updates) of
+  (0, []) => Nothing
+  job => Just job
+work (n :: ns) b r us = case n.op of
+  OpArrayBuild => work ns (S b) r us
+  OpArrayIndex => work ns b (S r) us
+  OpExchange => work ns b r (n.nodeId :: us)
+  OpArrayUpdate => work ns b r (n.nodeId :: us)
+  _ => work ns b r us
+
+lower : STRef s ArraysStats -> (f : FnGraph) -> (Nat, List UOpId) -> ST s (Edit f)
+lower stats f (limit, updates) = fuse limit 0 f Keep
   where
-    finish : Nat -> FnGraph -> (FnGraph, ArraysStats)
-    finish done g = (g, MkArraysStats done (verifyLinearMoves updates g))
+    finish : Nat -> FnGraph -> Edit f -> ST s (Edit f)
+    finish n g edit = do
+      moves <- verifyLinearMoves updates g
+      modifySTRef stats (\st => MkArraysStats (st.arrayBuildsLowered + n) (st.larrayMovesVerified + moves))
+      pure edit
+    fuse : Nat -> Nat -> FnGraph -> Edit f -> ST s (Edit f)
+    fuse Z n g edit = finish n g edit
+    fuse (S k) n g edit = do
+      Just (count, next) <- fusePulls g | Nothing => finish n g edit
+      let changed = Replace next.root next.nodes next.regions
+      if n + count == limit then finish limit next changed else fuse k (n + count) next changed
 
-    fuse : Nat -> Nat -> FnGraph -> (FnGraph, ArraysStats)
-    fuse Z done g = finish done g
-    fuse (S rest) done g = case fusePulls g of
-      Nothing => finish done g
-      Just (n, next) => if done + n == builds then finish builds next else fuse rest (done + n) next
-
-||| One traversal identifies the exact work before allocating mutable
-||| tables. Only exchanges and updates can enter the private move list.
 export
-runArraysOnFn : FnGraph -> (FnGraph, ArraysStats)
-runArraysOnFn fg = collect fg.nodes 0 []
-  where
-    collect : List UOpNode -> Nat -> List UOpId -> (FnGraph, ArraysStats)
-    collect [] builds updates = lowerBuilds builds updates fg
-    collect (u :: us) builds updates = case u.op of
-      OpArrayBuild => collect us (S builds) updates
-      OpExchange => collect us builds (u.nodeId :: updates)
-      OpArrayUpdate => collect us builds (u.nodeId :: updates)
-      _ => collect us builds updates
+runArraysPassWithStats : {0 m : VerifiedModule PhPostDefunc imports} -> Unboxed m -> (UIRModule, ArraysStats)
+runArraysPassWithStats input = runST (\s => do
+  stats <- newSTRef {s} zeroArraysStats
+  done <- sweep {stable = \f => work f.nodes 0 0 [] = Nothing} {task = \_ => (Nat, List UOpId)}
+                (unboxedModule input) (\f => pure (planned (work f.nodes 0 0 []))) (lower stats) (\_ => pure ())
+  pure (output done, !(readSTRef stats)))

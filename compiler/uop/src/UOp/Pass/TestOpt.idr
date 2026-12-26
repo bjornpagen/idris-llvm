@@ -9,7 +9,6 @@ import Data.Maybe
 import UOp.Arena
 import UOp.Id.Numbered
 import UOp.Pass.ExpandReuse
-import UOp.Pass.Demand
 import UOp.Bits
 import UOp.Check
 import UOp.Eval
@@ -27,11 +26,6 @@ import UOp.Pass.Perceus
 import UOp.Pass.TestPipe
 
 %default total
-
--- Shared List Int64 sum layout: 0 = Nil [], 1 = Cons [i64, TSum 1]
-listSums : List (Nat, List (List Ty))
-listSums = [ (1, [[], [i64Ty, listTy]])
-           , (2, [[], []]) ]
 
 twoByteRead : Loc
 twoByteRead = MkLoc "test" 9 13
@@ -203,7 +197,7 @@ mkMemorySuiteMod =
         [ (mkTermNode 1 0 [0] InstReturn).node
         ]
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 (TSum 2) Owned] [] [] 1 ]
-  in moduleOf 3 listSums [] [headFg, callHeadFg, incHdFg, tailTargetFg, makeAndTailFg, enumFg]
+  in moduleOf 3 (listSums ++ [(2, [[], []])]) [] [headFg, callHeadFg, incHdFg, tailTargetFg, makeAndTailFg, enumFg]
 
 -- Only the Cons arm establishes the tag before retirement. The nested
 -- flag chooses between spending the reset token and releasing it.
@@ -269,10 +263,7 @@ sharedViews n use =
 checkViews : Nat -> ViewUse -> Tested ()
 checkViews n use = do
   let m = sharedViews n use
-      layouts = computeLayouts m targetAppleM6
-  _ <- assertOk "verify shared views" (verifyModule PhPostArrays noImports m)
-  let out = runMemoryPass (observeCalls m) layouts
-  checkOwnership layouts out
+  (out, _) <- placed m
   case use of
     TailView => do
       target <- findFn "read" out
@@ -390,8 +381,7 @@ runOptAndMemorySuite = do
           (True, replicate 4 Nothing)
           (all (\i => maybe True (\sym => symCode sym == i) (symFromCode i)) ids, map symFromCode [12..15])
 
-  (algRw, algSt) <- through PhPostDefunc PhPostDefunc (rewriteModuleWithStats targetAppleM6) mkAlgebraMod
-  algFg <- findFn "algebra_test" algRw
+  (algRw, algFg, algSt, _) <- simplified targetAppleM6 mkAlgebraMod
   o3 <- assertEq "algebra_test folds all ExtCall/SymStrConcat/Field/Tag/Con away"
           ([0, 0, 0, 0], True, True)
           ([countOp OpExtCall algFg,
@@ -402,14 +392,12 @@ runOptAndMemorySuite = do
   o4 <- assertEq "algebra branches yield 52 and 19"
           (mkVBits W64 Signed 52, mkVBits W64 Signed 19) (aPostT, aPostF)
 
-  (cseRw, cseSt) <- through PhPostDefunc PhPostDefunc (rewriteModuleWithStats targetAppleM6) mkCseBarrierMod
-  cseFg <- findFn "cse_barrier_test" cseRw
+  (_, cseFg, cseSt, _) <- simplified targetAppleM6 mkCseBarrierMod
   o5 <- assertEq "CSE deduplicates pre-barrier Field+ALU and preserves post-barrier Field"
           (2, 2, True)
           (countOp OpField cseFg, countOp OpAlu cseFg, cseSt.csed >= 2)
 
-  (zoneRw, zoneSt) <- through PhPostDefunc PhPostDefunc (rewriteModuleWithStats targetAppleM6) mkZoneMod
-  zoneFg <- findFn "zone_guards_test" zoneRw
+  (zoneRw, zoneFg, zoneSt, _) <- simplified targetAppleM6 mkZoneMod
   let boundary = [mkVBits W64 Signed 9, mkVBits W64 Signed 10, mkVBits W8 Unsigned 0]
   OutCrashed CrashIndexOutOfBounds site _ <- pure (runFn 200 zoneRw.fns zoneFg boundary emptyHeap)
     | _ => Left (Broken "lost the guard for a two-byte read at the last position")
@@ -420,8 +408,7 @@ runOptAndMemorySuite = do
   o7 <- assertEq "zone checks preserve both outcomes"
           (mkVBits W64 Signed 205, mkVBits W64 Signed 0) (zPost1, zPost2)
 
-  (seRw, seSt) <- through PhPostDefunc PhPostDefunc (rewriteModuleWithStats targetAppleM6) mkSwitchAndEtaMod
-  swFg  <- findFn "const_switch" seRw
+  (seRw, swFg, seSt, _) <- simplified targetAppleM6 mkSwitchAndEtaMod
   etaFg <- findFn "con_eta" seRw
   o8 <- assertEq "const_switch folds switch+crashes away and con_eta eliminates OpCon"
           [1, 0, 0, 0]
@@ -434,11 +421,7 @@ runOptAndMemorySuite = do
           (mkVBits W64 Signed 42, (TSum 1 ** VCell etaAddr), [99])
           (swV, etaPost, etaList)
 
-  let memMod = mkMemorySuiteMod
-  let lt = computeLayouts memMod targetAppleM6
-  _ <- assertOk "verify pre-memory suite" (verifyModule PhPostDefunc noImports memMod)
-  let (memOut, memSt) = runMemoryPassWithStats (observeCalls memMod) lt
-  checkOwnership lt memOut
+  (memOut, memSt) <- placed mkMemorySuiteMod
   headFn  <- findFn "head_or_zero"  memOut
   callHFn <- findFn "call_head"     memOut
   incHdFn <- findFn "inc_hd"        memOut
@@ -486,11 +469,7 @@ runOptAndMemorySuite = do
            (mkVBits W64 Signed 77, 0, mkVBits W64 Signed 55, 0)
            (mtPost, hMt.liveAllocCount, chPost, hCh2.liveAllocCount)
 
-  let crMod = mkCrossRegionReuseMod
-  let ltCr  = computeLayouts crMod targetAppleM6
-  _ <- assertOk "verify pre-memory maybe_inc" (verifyModule PhPostDefunc noImports crMod)
-  let (crOut, crSt) = runMemoryPassWithStats (observeCalls crMod) ltCr
-  checkOwnership ltCr crOut
+  (crOut, _) <- placed mkCrossRegionReuseMod
   crFn <- findFn "maybe_inc" crOut
   let maybeTokDrops = length (filter (\n => n.instr == InstDrop DropMaybeToken) crFn.nodes)
   o16 <- assertEq "maybe_inc emits cross-region Reset + Reuse + sibling Drop(MaybeToken)"

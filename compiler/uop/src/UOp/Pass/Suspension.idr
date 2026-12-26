@@ -14,9 +14,13 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass
+import UOp.Pass.OptNotes
 import UOp.Pass.DefuncCollect
 import UOp.Pass.DefuncLift
 import UOp.Pass.STTables
+import UOp.Pass.StrWriter
+import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 
@@ -35,7 +39,7 @@ record Family (0 s : Type) where
 record Registry (0 s : Type) where
   constructor RegistryOf
   base : Nat
-  groups : STRef s (List (Ty, Family s))
+  groups : STRef s (List (Family s))
   supply : STRef s (Bound Functions)
   staticCells : Bool
 
@@ -45,13 +49,13 @@ forceName sid = "__idris_force_" ++ show sid
 intern : Registry s -> Ty -> ST s (Family s)
 intern reg ty = do
   rows <- readSTRef reg.groups
-  Nothing <- pure (lookup ty rows) | Just f => pure f
-  let i = length rows
+  Nothing <- pure (find (\f => f.answer == ty) rows) | Just f => pure f
+  let sid = case rows of [] => reg.base; f :: _ => S f.sid
   fs <- newSTVec 4
   force <- allotST reg.supply
   resume <- allotST reg.supply
-  let f = Group (reg.base + i) ty force resume fs
-  writeSTRef reg.groups ((ty,f) :: rows)
+  let f = Group sid ty force resume fs
+  writeSTRef reg.groups (f :: rows)
   pure f
 
 closing : Registry s -> Closing s Suspensions
@@ -110,19 +114,23 @@ replace reg edit n = do
       pure (Right (mkStmtNode u ty h [ref,v] (InstCall family.force)).node)
     _ => map (map (\ty => withNodeTyAndSrc ty n (sameSrc n.src))) (closeType (closing reg) n.ty)
 
-prepare : Registry s -> (Nat, FnGraph) -> ST s (Either VerifyError FnGraph)
-prepare reg (i, f) =
-  if allClosed Suspensions f then pure (Right f)
-    else map (mapFst (ErrInFunction f.fnName)) $ do
+-- Number even the closed slots: lifted labels use the source ordinal,
+-- whereas the owning binder can have a gap. A failure stops the suffix.
+prepare : Registry s -> Nat -> List FnGraph -> List FnGraph -> ST s (Either VerifyError (List FnGraph))
+prepare _ _ rev [] = pure (Right rev)
+prepare reg i rev (f :: fs) =
+  if allClosed Suspensions f then prepare reg (S i) (f :: rev) fs else do
+    Right g <- closeBody | Left err => pure (Left (ErrInFunction f.fnName err))
+    prepare reg (S i) (g :: rev) fs
+  where
+    closeBody : ST s (Either VerifyError FnGraph)
+    closeBody = do
       let env = closing reg
       Right ret <- closeType env f.retTy | Left err => pure (Left err)
       Right rows <- closeRegions env f.regions | Left err => pure (Left err)
       let cap = definitionCapacity f
-      rm <- loadRgnTblST rows
-      next <- newSTRef cap
-      edits <- newSTTable cap
-      extras <- newSTVec 8
-      let edit = Editing i f.fnId f.root rm (length rows) next edits extras
+      edit <- pure (Editing i f.fnId f.root !(loadRgnTblST rows) (length rows)
+                            !(newSTRef cap) !(newSTTable cap) !(newSTVec 8))
       Right ns <- mapCheckedST (replace reg edit) f.nodes | Left err => pure (Left err)
       added <- toListSTVec edit.extra
       rs <- mapListST (expandStmtsST (\u => do
@@ -155,40 +163,28 @@ entryPoint f =
                , MkRegionNode runArm (Just entry) RgnSwitchArm [] [] [enter,value,filled,leave] miss ]
   in MkFnGraph f.force (forceName f.sid) answer entry nodes blocks
 
--- Evaluation is a zero-argument closure call over the same environment
--- representation, relocation and dispatcher as an ordinary application.
-finish : Registry s -> UIRModule -> ST s (Either VerifyError UIRModule)
-finish reg m = do
-  families <- map (map snd . reverse) (readSTRef reg.groups)
-  entries <- mapListST (\f => do
-    arms <- toListSTVec f.sites
-    let sig = MkClosSig [] f.answer
-    pure (f, MkResolvedFamily f.sid f.sid f.resume ("__idris_resume_" ++ show f.sid) sig arms)) families
-  rmap <- newSTTable emptyBound
-  nmap <- newSTTable emptyBound
-  todo <- newSTVec 32
-  regs <- newSTVec 32
-  nodes <- newSTVec 64
-  let sites = concatMap (\(f, fam) => map (\site => (site, f.answer)) fam.sites) entries
-  sources <- liftSourcesST fst sites m
-  Right impl <- mapCheckedST (\(site, answer) => do
-    Just src <- lookupST sources site.source | _ => pure (Left (ErrMissingNode site.lamNodeId))
-    map (mapFst (ErrInFunction site.liftedName)) (extractBodyST src site answer rmap nmap todo regs nodes))
-    (sortBy (\a, b => compareSites (fst a) (fst b)) sites) | Left err => pure (Left err)
-  Right fs <- finalizeSourcesST sources m.fns | Left err => pure (Left err)
-  groups <- mapListST (\(f, call) => do
-    let shapes = map (map fst . capParams) call.sites
-    body <- buildDispatcherST call
-    pure ((f.sid, [] :: [f.answer] :: shapes), the (List FnGraph) [entryPoint f, body])) entries
-  pure (Right (MkUIRModule m.entry !(readSTRef reg.supply) (m.sums ++ map fst groups) [] (fs ++ concatMap snd groups ++ impl)))
-
 export
-closeSuspensions : Bool -> UIRModule -> Either VerifyError UIRModule
-closeSuspensions statics m = runST (\s => do
-  let top = foldl (\k, (i,_) => max k (S i)) 0 m.sums
+closeSuspensions : {hw : HwTarget} -> Written hw cfg input -> Either VerifyError UIRModule
+closeSuspensions {hw} prior = runST (\s => do
+  let m = prior.written
+      top = foldl (\k, (i,_) => max k (S i)) 0 m.sums
   groups <- newSTRef {s} []
   supply <- newSTRef m.nextFn
-  let reg = RegistryOf top groups supply statics
+  let reg = RegistryOf top groups supply (hwBackend hw /= BackendWasm64)
   Right sums <- mapCheckedST (closeSum (closing reg)) m.sums | Left err => pure (Left err)
-  Right fns <- mapCheckedST (prepare reg) (indexFrom 0 m.fns) | Left err => pure (Left err)
-  finish reg ({ sums := sums, fns := fns } m))
+  Right rev <- prepare reg 0 [] m.fns | Left err => pure (Left err)
+  families <- readSTRef groups
+  -- Every conversion of a memo registers a family, including types in sums.
+  False <- pure (isNil families) | True => pure (Right ({ closures := [] } m))
+  -- Evaluation is a zero-argument closure call. Its lift and dispatcher
+  -- consume the same family, including the reserved Running/Cached tags.
+  entries <- mapReverseST (\f => do
+    arms <- toListSTVec f.sites
+    pure (f, MkResolvedFamily f.sid f.sid f.resume ("__idris_resume_" ++ show f.sid) (MkClosSig [] f.answer) arms)) families
+  let sites = concatMap (\(_, fam) => map (fam,) fam.sites) entries
+  Right (fs, impl) <- liftDelays (ForDelays ({ sums := sums, fns := reverse rev } m, sites)) | Left err => pure (Left err)
+  helpers <- mapListST (\(f, fam) => do
+    body <- dispatchDelay (ForDelays fam)
+    let shapes = map (map fst . capParams) fam.sites
+    pure ((f.sid, [] :: [f.answer] :: shapes), the (List FnGraph) [entryPoint f, body])) entries
+  pure (Right (MkUIRModule m.entry !(readSTRef supply) (sums ++ map fst helpers) [] (fs ++ concatMap snd helpers ++ impl))))

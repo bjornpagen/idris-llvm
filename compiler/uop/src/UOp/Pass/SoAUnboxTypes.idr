@@ -32,33 +32,16 @@ data SoAScalarTy : Ty -> Type where
 
 public export
 decideSoAScalarTy : (t : Ty) -> Maybe (SoAScalarTy t)
-decideSoAScalarTy TUnit         = Nothing
 decideSoAScalarTy TBool         = Just SoABool
 decideSoAScalarTy (TInt w s)    = Just (SoAInt w s)
 decideSoAScalarTy TF64          = Just SoAF64
-decideSoAScalarTy TChar         = Nothing
-decideSoAScalarTy TBig          = Nothing
-decideSoAScalarTy TStr          = Nothing
-decideSoAScalarTy TBuilder      = Nothing
-decideSoAScalarTy (TSum _)      = Nothing
-decideSoAScalarTy (TProd _)     = Nothing
-decideSoAScalarTy (TArray _ _)  = Nothing
-decideSoAScalarTy (TLArray _ _) = Nothing
-decideSoAScalarTy TBuffer       = Nothing
-decideSoAScalarTy (TIORef _)    = Nothing
-decideSoAScalarTy (TIOArray _)  = Nothing
-decideSoAScalarTy (TClosure _)  = Nothing
-decideSoAScalarTy (TMemo _)     = Nothing
-decideSoAScalarTy (THolePtr _)  = Nothing
-decideSoAScalarTy TReuseTok     = Nothing
 decideSoAScalarTy TF32          = Just SoAF32
 decideSoAScalarTy TF16          = Just SoAF16
 decideSoAScalarTy TBF16         = Just SoABF16
 decideSoAScalarTy TF8E4M3       = Just SoAF8E4M3
 decideSoAScalarTy TF8E5M2       = Just SoAF8E5M2
 decideSoAScalarTy (TPacked4 k)  = Just (SoAPacked4 k)
-decideSoAScalarTy (TVec _ _)    = Nothing
-decideSoAScalarTy (TFin _)      = Nothing
+decideSoAScalarTy _             = Nothing
 
 public export
 isSoAScalarTy : Ty -> Bool
@@ -239,12 +222,6 @@ listNthMapPrepend _    _     []        _ prf = absurd prf
 listNthMapPrepend fidx Z     (z :: _)  _ prf = (z ** (Refl, injective prf))
 listNthMapPrepend fidx (S k) (_ :: xs) y prf = listNthMapPrepend fidx k xs y prf
 
-plusZeroR : (n : Nat) -> n + 0 = n
-plusZeroR Z = Refl; plusZeroR (S n) = cong S (plusZeroR n)
-
-plusSuccR : (a, b : Nat) -> a + S b = S (a + b)
-plusSuccR Z _ = Refl; plusSuccR (S a) b = cong S (plusSuccR a b)
-
 mutual
   ||| Every flattened column at position `k` carries `colIdx = base + k`.
   public export
@@ -252,7 +229,7 @@ mutual
     (base : Nat) -> (ft : FlatTree) -> (k : Nat) -> (col : SoAColumn) ->
     listNth k (flattenTreeAt base ft) = Just col -> col.colIdx = base + k
   soaColumnIndexMatchesPosition base (FTLeaf ty ok) Z (MkSoAColumn ci path cty cok) prf =
-    case injective prf of Refl => sym (plusZeroR base)
+    case injective prf of Refl => sym (plusZeroRightNeutral base)
   soaColumnIndexMatchesPosition _ (FTLeaf _ _) (S _) _ prf = absurd prf
   soaColumnIndexMatchesPosition base (FTSum _ fs) k col prf = soaListIndexMatchesPosition base 0 fs k col prf
   soaColumnIndexMatchesPosition base (FTProd fs) k col prf = soaListIndexMatchesPosition base 0 fs k col prf
@@ -312,14 +289,12 @@ mutual
             ih = soaFieldProjectionSound base t k c0 eq0
         in case mapEq of
              Refl => case c0 of
-               MkSoAColumn _ _ _ _ => (0 ** c0.fieldPath ** base ** t ** (cong (:: c0.fieldPath) (sym (plusZeroR fidx)), Refl, ih))
+               MkSoAColumn _ _ _ _ => (0 ** c0.fieldPath ** base ** t ** (cong (:: c0.fieldPath) (sym (plusZeroRightNeutral fidx)), Refl, ih))
       InRight j _ eqR =>
         let (r' ** sp ** sb ** st ** (pEq, sEq, proj)) = soaListProjectionSound (base + leafCount t) (S fidx) ts j col eqR
-            idxEq : (S (fidx + r') = fidx + S r')
-            idxEq = sym (plusSuccR fidx r')
-        in (S r' ** sp ** sb ** st ** (trans pEq (cong (:: sp) idxEq), sEq, proj))
+        in (S r' ** sp ** sb ** st ** (trans pEq (cong (:: sp) (plusSuccRightSucc fidx r')), sEq, proj))
 
--- 3. FlatProduct Classifier, Statistics & Bundle
+-- 3. FlatProduct Classifier and Statistics
 
 ||| Verified flat single-constructor scalar product with K >= 2 leaf scalar columns.
 public export
@@ -333,10 +308,6 @@ public export
 0 soaColumnCountPreserved : (fp : FlatProduct) -> length fp.columns = leafCount fp.tree
 soaColumnCountPreserved fp = fp.colCountOk
 
-lookupSumCtors : Nat -> List (Nat, List (List Ty)) -> Maybe (List (List Ty))
-lookupSumCtors _ [] = Nothing
-lookupSumCtors sid ((k, cs) :: rest) = if k == sid then Just cs else lookupSumCtors sid rest
-
 mutual
   parseFlatTree : List (Nat, List (List Ty)) -> List (Nat, List (List Ty)) -> List Nat -> Ty -> Maybe FlatTree
   parseFlatTree allSums rem vis ty with (isSoAScalarTy ty) proof eq
@@ -344,7 +315,7 @@ mutual
     _ | False = case ty of
       TSum sid => if elem sid vis then Nothing else case rem of
         [] => Nothing
-        _ :: rest => case lookupSumCtors sid allSums of
+        _ :: rest => case Data.List.lookup sid allSums of
           Just [fields@(_ :: _)] => map (FTSum sid) (parseFlatTreeList allSums rest (sid :: vis) fields)
           _ => Nothing
       TProd fields@(_ :: _) => map FTProd (parseFlatTreeList allSums rem vis fields)
@@ -394,10 +365,3 @@ public export addSoAStats : SoAStats -> SoAStats -> SoAStats
 addSoAStats a b = MkSoAStats (a.arraysUnboxed + b.arraysUnboxed) (a.columnsEmitted + b.columnsEmitted)
   (a.fieldLoadsRewritten + b.fieldLoadsRewritten) (a.dropsRewritten + b.dropsRewritten)
   (a.candidatesDeclined + b.candidatesDeclined)
-
-||| SSA-register column bundle replacing one boxed AoS array with K scalar column arrays.
-public export
-record SoABundle where
-  constructor MkSoABundle
-  logicalArrId : UOpId
-  colArrIds    : List UOpId

@@ -18,8 +18,8 @@ import UOp.Module
 import UOp.Op
 import UOp.Pass.Defunc
 import UOp.Pass.Layout
+import UOp.Pass.Perceus
 import UOp.Pass.STTables
-import UOp.Pass.Tail
 
 import UOp.Pass.TestInline
 import UOp.Pass.TestOpt
@@ -127,8 +127,7 @@ closureChecks = do
   (nested, s3) <- close curried
   (pruned, _) <- close deadCapture
   (unused, s5) <- close uninhabitedClosure
-  let promoted = exposeTailCalls first
-  _ <- assertOk "tail transfer" (verifyModule PhPostDefunc noImports promoted)
+  (promoted, _) <- placed first
   tail <- entry promoted
   body <- entry joined
   let isTag = \f => any (\n => n.op == OpTag) f.nodes

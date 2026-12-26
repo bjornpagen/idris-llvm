@@ -20,6 +20,7 @@ import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 import UOp.Pass.ArraysFuse
+import UOp.Pass.Pipeline.Steps
 import UOp.Schedule.Spec
 import UOp.Schedule.Legality
 import UOp.Schedule.CostModel
@@ -382,7 +383,7 @@ checkBinding = do
         (planGpuKernel (ProfPtx (PtxBlackwell Sm100a)) (ReqMatrixWinner (MeasuredOn _ 1) 1 4 3 tile winner) kernel)
     , assertErr "altered pin does not replan" (\case PlanWinnerError ErrWinnerSchedule => True; _ => False)
         (planGpuKernel (ProfPtx (PtxBlackwell Sm100a)) (ReqMatrixWinner (MeasuredOn _ 1) 1 2 3 scalar winner) kernel)
-    , assertEq "a higher thread ceiling keeps the declared block" (Just (128,1,1)) $ case boundGrid (clearedBound spare) of
+    , assertEq "a higher thread ceiling keeps the declared block" (the (Maybe (Nat,Nat,Nat)) (Just (128,1,1))) $ case boundGrid (clearedBound spare) of
         DispatchRun _ _ _ x y z => Just (x,y,z)
         DispatchEmpty => Nothing
     , assertErr "block of 1024 for the measured 128" (\case PlanWinnerError ErrWinnerSchedule => True; _ => False)
@@ -508,10 +509,13 @@ checkApplication = do
         , (mkTermNode 10 1 [9] InstReturn).node ]
         [ MkRegionNode 0 Nothing RgnFnBody [] [] [1,3] 4
         , MkRegionNode 1 (Just 0) RgnArrayBody [MkBlockArg 5 ty Borrow] [] [] 10 ]
-      (lowered, stats) = runArraysOnFn pull
+      source = MkUIRModule pull.fnId (boundAt 1) [] [] [pull]
   OutReturned original _ <- pure (runFn 1000 [pull] pull [] emptyHeap)
     | _ => Left (Broken "source pull array did not return")
-  _ <- assertOk "verify array lowering" (verifyFn PhPostArrays emptyTypeEnv [] [] lowered)
+  input <- assertOk "admit array source" (verifyModule PhPostDefunc noImports source)
+  let (out, stats) = runArraysPassWithStats (columns input)
+  _ <- assertOk "verify array lowering" (verifyModule PhPostArrays noImports out)
+  [lowered] <- pure out.fns | _ => Left (Broken "lost pull array")
   OutReturned v _ <- pure (runFn 1000 [lowered] lowered [] emptyHeap)
     | _ => Left (Broken "pull array did not return")
   traverse id

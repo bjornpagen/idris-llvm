@@ -4,7 +4,7 @@
 ||| `STFnArena` mutable graph builder,
 ||| region predicates, iterative Tarjan call-graph SCCs over
 ||| sparse adjacency lists, trailing-gap safety checks, state-loop
-||| wrapping, and self-recursive `OpTailCall` -> a loop label with `OpJump` promotion.
+||| wrapping, and interprocedural transfer classification.
 module UOp.Pass.TailLoop
 
 import Data.Bits
@@ -164,26 +164,23 @@ deleteRegionST arena rid = do
   whenJustST old (unbindArgsST arena)
   deleteNatMap arena.rgnMap rid
 
+-- Read back to front so cons preserves insertion order across deleted slots.
+survivors : STVec s (Id space) -> STMap (Id space) s a -> ST s (List a)
+survivors order entries = do go !(lenSTVec order) []
+  where
+    go : Nat -> List a -> ST s (List a)
+    go Z acc = pure acc
+    go (S i) acc = do
+      Just u <- readSTVec order i | Nothing => go i acc
+      Just x <- lookupST entries u | Nothing => go i acc
+      go i (x :: acc)
+
 public export
 freezeFnArenaST : STFnArena s -> ST s FnGraph
 freezeFnArenaST arena = do
   rt   <- readSTRef arena.rootRef
-  nLen <- lenSTVec arena.nodeOrder
-  nOut <- newSTVec nLen
-  forRangeST 0 nLen (\i => do
-    mUid <- readSTVec arena.nodeOrder i
-    whenJustST mUid (\uid => do
-      mNd <- lookupNatMap arena.nodeMap uid
-      whenJustST mNd (\nd => do _ <- pushSTVec nOut nd; pure ())))
-  rLen <- lenSTVec arena.rgnOrder
-  rOut <- newSTVec rLen
-  forRangeST 0 rLen (\i => do
-    mRid <- readSTVec arena.rgnOrder i
-    whenJustST mRid (\rid => do
-      mRn <- lookupNatMap arena.rgnMap rid
-      whenJustST mRn (\rn => do _ <- pushSTVec rOut rn; pure ())))
-  nds  <- toListSTVec nOut
-  rgns <- toListSTVec rOut
+  nds  <- survivors arena.nodeOrder arena.nodeMap
+  rgns <- survivors arena.rgnOrder arena.rgnMap
   pure (MkFnGraph arena.fnId arena.fnName arena.retTy rt nds rgns)
 
 public export
@@ -424,56 +421,3 @@ nonTailGroups : UIRModule -> List (FnId, FnId)
 nonTailGroups m = concatMap (\scc => case scc of
   k :: _ => map (, k) scc
   [] => []) (suspendingGroups m)
-
--- Pure self-recursive `OpTailCall` -> a loop label with `OpJump` promotion
-
-public export
-lowerSelfTailLoopInFn : FnGraph -> Maybe FnGraph
-lowerSelfTailLoopInFn fg0 =
-  if isNil fg0.nodes || isNil fg0.regions
-     || any (\r => r.kind == RgnLoop) fg0.regions
-     || any (\nd => nd.op == OpHole) fg0.nodes
-    then Nothing
-  else runST (\s => do
-    arena   <- loadFnArenaST {s} fg0
-    rCap    <- readSTRef arena.nextRgn
-    fnRetBS <- computeFnRetRgnsST arena.rgnMap fg0.regions rCap
-    Just body <- lookupRegionST arena fg0.root | Nothing => pure Nothing
-    let paramLen = length body.args
-    hasNonTailRef <- newSTRef False
-    forEachST fg0.nodes (\nd => do
-      bad <- readSTRef hasNonTailRef
-      unlessST bad $
-        case nd.instr of
-          InstCall fn =>
-            whenST (fn == fg0.fnId) $ do
-              fr <- testBitST fnRetBS nd.home
-              whenST fr (writeSTRef hasNonTailRef True)
-          _ => pure ())
-    hasNonTail <- readSTRef hasNonTailRef
-    ifST hasNonTail (pure Nothing) $ do
-      selfTailVec <- newSTVec 8
-      forEachST fg0.regions (\rn => do
-        fr <- testBitST fnRetBS rn.rgnId
-        whenST fr $ do
-          mTn <- lookupNodeST arena rn.term
-          whenJustST mTn (\tn =>
-            case tn.instr of
-              InstTailCall fn =>
-                whenST (fn == fg0.fnId && length tn.src == paramLen)
-                  (do _ <- pushSTVec selfTailVec rn.rgnId; pure ())
-              _ => pure ()))
-      stCnt <- lenSTVec selfTailVec
-      ifST (stCnt == 0) (pure Nothing) $ do
-        root <- allotST arena.nextRgn
-        enterLoopST arena root body [] []
-        forRangeST 0 stCnt (\i => do
-          mRid <- readSTVec selfTailVec i
-          whenJustST mRid (\rid => do
-            mRn <- lookupRegionST arena rid
-            whenJustST mRn (\rn => do
-              mTn <- lookupNodeST arena rn.term
-              whenJustST mTn (\tn =>
-                putNodeST arena (mkTermNode tn.nodeId tn.home tn.src (InstJump body.rgnId)).node))))
-        fgOut <- freezeFnArenaST arena
-        pure (Just fgOut))

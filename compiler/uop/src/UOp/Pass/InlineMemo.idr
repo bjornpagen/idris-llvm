@@ -7,6 +7,7 @@ import Data.List
 import Data.Maybe
 import Linear.ST
 import UOp.Arena
+import UOp.Pass
 import UOp.Pass.STTables
 import UOp.Op
 import UOp.Pass.InlineGraph
@@ -152,8 +153,8 @@ tryDelay ix delay = do
 -- Any rewrite removes one actual delay and introduces none. Index every
 -- occurrence, including operands in unscheduled or currently dead code.
 export
-inlineNonEscapingMemosST : FnGraph -> ST s (FnGraph, Nat)
-inlineNonEscapingMemosST g = go (filter localDelay g.nodes) g 0
+inlineNonEscapingMemosST : (1 edit : InlineEdit InlineMemos) -> ST s (FnGraph, Nat)
+inlineNonEscapingMemosST edit = finishInline edit (\g => go (filter localDelay g.nodes) g 0)
   where
     localDelay : UOpNode -> Bool
     localDelay n = case n.instr of InstMemoDelay False _ => True; _ => False

@@ -6,10 +6,8 @@ module UOp.Pass.Rangeify
 
 import Data.List
 import UOp.Arena
-import UOp.ExtSym
 import UOp.Op
 import UOp.TargetProofs
-import UOp.Typed
 import UOp.Types
 import public UOp.Pass.ArraysFuse
 
@@ -37,25 +35,3 @@ isFnGpuAdmissible fg =
 public export
 0 gpuScalarIsParamTy : (t : Ty) -> isGpuScalarTy t = True -> isGpuParamTy t = True
 gpuScalarIsParamTy = UOp.TargetProofs.gpuScalarIsParamTy
-
-addArraysStats : ArraysStats -> ArraysStats -> ArraysStats
-addArraysStats a b = MkArraysStats
-  (a.arrayBuildsLowered  + b.arrayBuildsLowered)
-  (a.larrayMovesVerified + b.larrayMovesVerified)
-
-||| Only explicit counted domains and array builds have known bounds here.
-||| Recursive calls survive to memory planning. Late tail lowering can then
-||| preserve ownership, drops and frame obligations. Counting a kernel or a
-||| tile requires a consumer that actually implements it.
-public export
-runArraysPassWithStats : HwTarget -> UIRModule -> (UIRModule, ArraysStats)
-runArraysPassWithStats _ mod =
-  let (fns', st) = go mod.fns
-  in ({ fns := fns' } mod, st)
-  where
-    go : List FnGraph -> (List FnGraph, ArraysStats)
-    go [] = ([], zeroArraysStats)
-    go (fg :: rest) =
-      let (fg1, s1) = runArraysOnFn fg
-          (rs1, s2) = go rest
-      in (fg1 :: rs1, addArraysStats s1 s2)

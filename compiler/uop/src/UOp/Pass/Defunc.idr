@@ -13,9 +13,9 @@ import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass
 import public UOp.Pass.DefuncCollect
 import UOp.Pass.DefuncLift
-import UOp.Pass.Perceus
 import UOp.Pass.STTables
 import UOp.Typed
 import UOp.Types
@@ -36,40 +36,20 @@ rewriteBody families fg =
       | Left err => pure (Left err)
     pure (Right (MkFnGraph fg.fnId fg.fnName ret fg.root nodes rs))
 
--- Lift inside-out. A failed extraction cannot be skipped because later
--- sites already refer to this exact function and constructor ordinal.
-liftAll : List (ResolvedFamily, LambdaSite) -> UIRModule -> ST s (Either VerifyError (List FnGraph))
-liftAll sites m = do
-  sources <- liftSourcesST snd sites m
-  regions <- newSTTable emptyBound
-  nodes <- newSTTable emptyBound
-  stack <- newSTVec 32
-  rs <- newSTVec 32
-  ns <- newSTVec 64
-  Right lifted <- mapCheckedST (\at => map (mapFst (ErrInFunction (snd at).liftedName))
-    (liftOneLambdaST sources regions nodes stack rs ns at)) (sortBy (\a, b => compareSites (snd a) (snd b)) sites)
-    | Left err => pure (Left err)
-  map (map (++ lifted)) (finalizeSourcesST sources m.fns)
-
--- Admission fixes the full closure table before the direct-parameter
--- projection. That projection changes neither lambda nor apply signatures.
 -- Every family has a layout. Only an application needs a dispatcher.
 export
 defunctionalizeModuleChecked : VerifiedModule PhPreDefunc imports ->
                               Either VerifyError (UIRModule, DefuncStats)
 defunctionalizeModuleChecked input = runST (\s => do
-  let rows = input.mod.fns
-  Right packed <- ifST (all packedSource rows) (pure (Right rows)) (mapCheckedST {s} (\f =>
-    ifST (packedSource f) (pure (Right f)) (packSourceST f)) rows) | Left err => pure (Left err)
-  Right (m, families, needed, calls) <- collectPlan {s} (eliminateDeadParams ({ fns := packed } input.mod)) | Left err => pure (Left err)
-  ifST (null families) (pure (Right (m, MkDefuncStats 0 0 0 0))) $ do
+  Right (m, families, needed, calls) <- collectPlan {s} input | Left err => pure (Left err)
+  ifST (isNil families) (pure (Right (m, MkDefuncStats 0 0 0 0))) $ do
     let sites = concatMap (\f => map (f,) f.sites) families
         layouts = map (\f => (f.sumId, map (map fst . capParams) f.sites)) families
     table <- newSTTable (length families)
     forEachST families (\fam => insertST table fam.closId fam)
-    Right lifted <- liftAll sites m | Left err => pure (Left err)
-    workers <- mapListST buildClosureDispatcherST needed
+    Right (owners, lifted) <- liftClosures (ForClosures (m, sites)) | Left err => pure (Left err)
+    workers <- mapListST (\fam => dispatchClosure (ForClosures fam)) needed
     Right sums <- mapCheckedST (closeSum (Dispatch table)) (m.sums ++ layouts) | Left err => pure (Left err)
-    Right fs <- mapCheckedST (rewriteBody table) (lifted ++ workers) | Left err => pure (Left err)
+    Right fs <- mapCheckedST (rewriteBody table) (owners ++ lifted ++ workers) | Left err => pure (Left err)
     let typed = MkUIRModule m.entry m.nextFn sums [] fs
     pure (Right (typed, MkDefuncStats (length sites) calls (length layouts) (length needed))))

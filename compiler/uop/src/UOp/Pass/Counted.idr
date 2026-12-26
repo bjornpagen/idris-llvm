@@ -13,9 +13,11 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
-import UOp.Pass.Demand
 import UOp.Pass.InlineGraph
-import UOp.Pass.TailLoop
+import UOp.Pass.Layout
+import UOp.Pass.OptNotes
+import UOp.Pass.Sweep
+import UOp.Pass.Tail
 import UOp.Switch
 import UOp.TargetProofs
 import UOp.Typed
@@ -563,7 +565,7 @@ storeRange f = do
 -- Only a private function reached exclusively at index zero can discard
 -- its incoming index. One unknown call site withdraws that permission.
 Origins : Type
-Origins = SM.SortedMap FnId (Nat, FnGraph)
+Origins = SM.SortedMap FnId (Nat, Bool)
 
 recordStart : FnGraph -> Origins -> UOpNode -> Origins
 recordStart caller plans call = case call.instr of
@@ -574,43 +576,50 @@ recordStart caller plans call = case call.instr of
     enter : FnId -> Origins
     enter fn = case SM.lookup fn plans of
       Nothing => plans
-      Just (i, _) =>
+      Just (i, reached) =>
         let start = snd (selectInput i call.src) >>= (\u => lookupNode u caller.nodes)
         in case map (.instr) start of
-             Just (InstConst (CBits W64 Signed 0)) => plans
+             Just (InstConst (CBits W64 Signed 0)) =>
+               if reached || fn == caller.fnId then plans else SM.insert fn (i, True) plans
              _ => SM.delete fn plans
 
 -- The ordered realization works for arbitrary starts on every target.
 -- Only inspect other functions if we can actually use a zero-based range.
 ranges : UIRModule -> List OrderedFold -> Origins
-ranges m folds = case mapMaybe store folds of
-  [] => SM.empty
-  sites =>
-    let d = observeCalls m
-        eligible = SM.fromList (filter (canStripParams d . fst) sites)
-    in foldl (\acc, g => if null acc then acc else foldl (recordStart g) acc g.nodes) eligible m.fns
+ranges m folds = scan (SM.fromList (mapMaybe store folds)) m.fns
   where
-    store : OrderedFold -> Maybe (FnId, Nat, FnGraph)
+    store : OrderedFold -> Maybe (FnId, Nat, Bool)
     store f = do
+      [write] <- pure f.step.stmts | _ => Nothing
+      _ <- guard (not (exposedRoot m.entry f.source) && null f.state.carried)
+      Just InstStore <- pure (map (.instr) (lookupNode write f.source.nodes)) | _ => Nothing
       (i, _) <- parameterAt f.root (defId f.state.index.seed)
-      g <- storeRange f
-      pure (g.fnId, i, g)
+      pure (f.source.fnId, i, False)
+
+    scan : Origins -> List FnGraph -> Origins
+    scan acc [] = acc
+    scan acc (g :: gs) = if null acc then acc else scan (foldl (recordStart g) acc g.nodes) gs
+
+realizeFold : Origins -> (f : FnGraph) -> OrderedFold -> ST s (Edit f)
+realizeFold starts f plan =
+  let range = case SM.lookup f.fnId starts of
+                Just (_, True) => storeRange plan
+                _ => Nothing
+      g = case range of
+            Just r => r
+            Nothing => case closed plan of
+              Just c => c
+              Nothing => serial plan
+  in pure (Replace g.root g.nodes g.regions)
 
 export
-lowerCountedLoops : HwTarget -> UIRModule -> UIRModule
-lowerCountedLoops target m = case mapMaybe orderedFold m.fns of
+lowerCountedLoops : (layouts : LayoutTable) -> TailRun cfg program layouts -> UIRModule
+lowerCountedLoops layouts tails = let (m, _, _) = tailOutput tails in case mapMaybe orderedFold m.fns of
   [] => m
-  folds =>
-    let b = hwBackend target
-        plans = if b == BackendCpu || b == BackendWasm64 then ranges m folds else SM.empty
-        chosen = SM.fromList (map (choosePlan plans) folds)
-    in { fns := map (\g => fromMaybe g (SM.lookup g.fnId chosen)) m.fns } m
-  where
-    choosePlan : Origins -> OrderedFold -> (FnId, FnGraph)
-    choosePlan plans f =
-      let fn = f.source.fnId
-      in (fn, case SM.lookup fn plans of
-             Just (_, g) => g
-             Nothing => case closed f of
-               Just g => g
-               Nothing => serial f)
+  folds => runST (\s => do
+    let b = hwBackend layouts.target
+        starts = if b == BackendCpu || b == BackendWasm64 then ranges m folds else SM.empty
+        jobs = SM.fromList (map (\f => (f.source.fnId, f)) folds)
+    done <- sweep {s} {stable = \f => SM.lookup f.fnId jobs = Nothing} {task = \_ => OrderedFold}
+                  m (\f => pure (planned (SM.lookup f.fnId jobs))) (realizeFold starts) (\_ => pure ())
+    pure (output done))

@@ -92,8 +92,8 @@ hasUniqueSumParam g = not (isUniqueIdentityFn g) && any (any uniqueSumArg . (.ar
 export soleConsumer : Demands -> FnId -> Bool
 soleConsumer d fn = let uses = usesOf d fn in uses.outside == 1 && not (uses.fixed || uses.observesReturn)
 
-export observeCalls : UIRModule -> Demands
-observeCalls m = runST (\s => do
+callUses : UIRModule -> FnFacts Uses
+callUses m = runST (\s => do
   uses <- newSTIdTable {s} m.nextFn (Seen 0 False False)
   forEachST m.fns (\f => do
     whenST (exposedRoot m.entry f) (modifyIdTable uses f.fnId { fixed := True, observesReturn := True })
@@ -102,7 +102,22 @@ observeCalls m = runST (\s => do
       InstTailCall fn => unlessST (fn == f.fnId) (modifyIdTable uses fn { outside $= S, observesReturn := True })
       _ => pure ()))
   rows <- mapListST (\f => map (f.fnId,) (readIdTable uses f.fnId)) m.fns
-  pure (Observed m (factsFrom (Seen 0 True True) m.nextFn (mapMaybe (\(fn, row) => map (fn,) row) rows))))
+  pure (factsFrom (Seen 0 True True) m.nextFn (mapMaybe (\(fn, row) => map (fn,) row) rows)))
+
+export observeCalls : UIRModule -> Demands
+observeCalls m = Observed m (callUses m)
+
+export
+data PromotedCalls : (0 imports : RustRegistry) -> Type where
+  FromPromotion : (d : Demands) -> (0 ok : LinkedProof PhPostArrays imports (demandProgram d)) -> PromotedCalls imports
+
+export afterPromotion : Promotion imports input -> PromotedCalls imports
+afterPromotion p = FromPromotion (observeCalls p.promoted) (promotionOk p)
+export originalCalls : PromotedCalls imports -> Demands
+originalCalls (FromPromotion d _) = d
+export
+0 callsValid : (c : PromotedCalls imports) -> LinkedProof PhPostArrays imports (demandProgram (originalCalls c))
+callsValid (FromPromotion _ ok) = ok
 
 -- Acyclic single-constructor newtype unboxing.
 record WrapperInfo where
@@ -233,6 +248,15 @@ reusableValTy _ t = t == TBig || t == TStr || (not (isManagedTy t) && not (isStr
 
 reuseDeps : SumMeta -> Maybe (List Nat)
 reuseDeps sm = let fs = concat sm.ctors in if all (reusableValTy (const True)) fs then Just (collectSumIdsList fs []) else Nothing
+
+export
+immutableValuesST : UIRModule -> ST s (Ty -> Bool)
+immutableValuesST m = do
+  good <- filterListST !(closedSumsST reuseDeps (moduleTypeEnv m) []) (map fst m.sums)
+  let keys = ranks id good
+  pure (reusableValTy (\sid => isJust (lookupKey sid keys)))
+
+export
 safeBuiltin : BuiltinSym -> Bool
 safeBuiltin b = canEliminate (builtinExtSym b).effects && elem b
   [ SymBigAdd, SymBigSub, SymBigMul, SymBigNeg, SymBigAnd, SymBigOr, SymBigXor, SymBigCmp
@@ -401,8 +425,7 @@ discoverDemands imports p0 = do
           Nothing => pure
             ({ nonTriv $= (|| instructionOp nd.instr == OpSwitch), hasNonPure $= (|| not (isPureImmInstr nd.instr)), hasBar $= (|| isDemandBarrier nd.instr) } sm)) noSm fg.nodes
         writeIdTable adj self sm.peers; writeIdTable sums self (if isGpuKernelFn fg then { directCalls := [] } sm else sm))
-      good <- filterListST !(closedSumsST reuseDeps (moduleTypeEnv m0) []) (map fst m0.sums)
-      let keys = ranks id good; safe = reusableValTy (\sid => isJust (lookupKey sid keys))
+      safe <- immutableValuesST m0
       comps <- idComponentsST adj; status <- newSTIdTable m0.nextFn FnUnsafe; anySafe <- newSTRef False; anyReus <- newSTRef False
       bodies <- indexFnsST m0
       forEachST comps (\comp => case comp of

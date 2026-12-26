@@ -4,33 +4,34 @@
 module UOp.Pass.TestPipe
 
 import Data.Bits
+import Data.Either
 import Data.List
+import Linear.ST
 import UOp.Arena
 import UOp.Id.Numbered
-import UOp.Pass.ExpandReuse
-import UOp.Pass.Demand
-import UOp.Pass.Transition
+import UOp.Pass.DefuncTypes
+import UOp.Pass.Layout
+import UOp.Pass.Perceus
+import UOp.Pass.StaticPromote
+import UOp.Pass.Sweep
+import UOp.Pass.Tail
 import UOp.Bits
 import UOp.Check
 import UOp.Eval
 import UOp.ExtSym
-import UOp.Module
 import UOp.Op
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
 import UOp.Pass.Pipeline
+import public UOp.Pass.Pipeline.Steps
 
 %default total
 
 public export
 countOp : Op -> FnGraph -> Nat
 countOp o fg = length (filter (\n => n.op == o) fg.nodes)
-
-public export
-findFn : String -> UIRModule -> Tested FnGraph
-findFn nm m = maybe (Left (Broken ("missing function " ++ nm))) Right (find (\fg => fg.fnName == nm) m.fns)
 
 ||| The heap learns from the layout which sums are copied and not counted.
 public export
@@ -49,26 +50,6 @@ export
 moduleOf : FnId -> List (Nat, List (List Ty)) -> ClosEnv -> List FnGraph -> UIRModule
 moduleOf entry sums closures fns = MkUIRModule entry (spanning (.fnId) emptyBound fns) sums closures fns
 
-export
-(.entryName) : UIRModule -> String
-(.entryName) m = maybe "no entry" (.fnName) (find (\fg => fg.fnId == m.entry) m.fns)
-
-||| Run a pass between two admissions of the program it is given.
-export
-through : Phase -> Phase -> (UIRModule -> (UIRModule, stats)) -> UIRModule -> Tested (UIRModule, stats)
-through before after pass m = do
-  _ <- assertOk ("input of " ++ m.entryName) (verifyModule before noImports m)
-  let (out, stats) = pass m
-  _ <- assertOk ("output of " ++ m.entryName) (verifyModule after noImports out)
-  Right (out, stats)
-
-||| Placed memory pays every credit on the linked graph.
-export
-checkOwnership : LayoutTable -> UIRModule -> Tested ()
-checkOwnership table m = do
-  linked <- assertOk "check lowered graph" (checkLinked PhPostMemory noImports m)
-  () <$ assertOk "check ownership" (verifyModulePerceus table m linked)
-
 public export
 i64Ty, u32Ty, u8Ty, listTy : Ty
 i64Ty  = TInt W64 Signed
@@ -76,6 +57,7 @@ u32Ty  = TInt W32 Unsigned
 u8Ty   = TInt W8 Unsigned
 listTy = TSum 1
 
+export
 listSums : List (Nat, List (List Ty))
 listSums = [(1, [[], [i64Ty, listTy]])]
 
@@ -351,12 +333,8 @@ mkFullPipelineDemoMod =
 
 mutualCalls : UIRModule -> Tested (List String)
 mutualCalls m = do
-  let ready = exposeTailCalls m
-      layouts = computeLayouts ready targetAppleM6
-      owned = runMemoryPass (observeCalls ready) layouts
-  _ <- assertOk "verify mutual calls after ownership" (verifyModule PhPostMemory noImports owned)
-  let (out, _) = runTailPassWithStats owned layouts
-  _ <- assertOk "verify mutual tail calls" (verifyModule PhPostTRMC noImports out)
+  (memory, _) <- placed m
+  (out, _) <- tailed (computeLayouts m targetAppleM6) memory
   evenFn <- findFn "is_even" out
   oddFn <- findFn "is_odd" out
   transfers <- assertEq "both recursive edges transfer in tail position" [1,1,0,0]
@@ -373,7 +351,7 @@ pipeline m = do
   input <- assertOk "admit source" (admitSource noImports ProgramImage "TestPipe" raw)
   plan <- assertOk "prepare the full module" (prepareMiddleEnd targetAppleM6 noImports input)
   let memory = (memoryProgram plan).mod
-  result <- assertOk "lower frames" (finishMiddleEnd plan)
+  result <- assertOk "lower frames" (execute (PlanFrames plan))
   let physical = emissionModule result
       stats = pipelineStats result
       nodes = concatMap (.nodes) physical.fns
@@ -411,6 +389,23 @@ pipeline m = do
              (totalVal, h2.liveAllocCount)
   Right [names,wire,lowered,frames,loops,static,accum,arrayResult,fibValue,output,trmc,summary]
 
+-- Promotion checks again only the bodies it edits, and that answers for the whole module.
+promotion : Tested (List String)
+promotion = do
+  let m = moduleOf staticCellFg.fnId listSums [] [buildRangeFg, staticCellFg, fibFg]
+      -- Every body is entered and one is edited, once to itself and once to nothing.
+      edits = map (\ns => runST (\s => reviseNodes {s} {stable = \_ => Void} {task = \_ => ()} m (\_ => pure (Run ()))
+                (\f, _ => pure (if f.fnId == fibFg.fnId then Just ns else Nothing)))) [fibFg.nodes, []]
+  linked <- assertOk "admit three bodies" (checkLinked PhPostArrays noImports m)
+  cells <- assertOk "promote closed cells" (promoted m linked)
+  let changed = [g.fnName | (f, g) <- zip m.fns cells.promoted.fns, f /= g]
+      whole = map (\r => map (const ()) (verifyModule PhPostArrays noImports (revisedModule m r))) edits
+  traverse id
+    [ assertEq "only the closed cell is promoted" (["mk_static_cell"], 1) (changed, cells.promotedCount)
+    , assertEq "a revision holds the edited body and no other" [["fib"], ["fib"]] (map (map (.fnName) . (.pending)) edits)
+    , assertEq "its check answers like the whole one" (whole, [True, False])
+        (map (\r => map (const ()) (checkRevision PhPostArrays noImports m linked r)) edits, map isRight whole) ]
+
 -- The zero arm is unreachable at every call. Its exclusion is still
 -- the evidence that makes division in the default arm well formed.
 divisionWitness : Tested String
@@ -431,7 +426,7 @@ divisionWitness = do
         [ MkRegionNode 0 Nothing RgnFnBody [] [] [] 1 ]
       m = moduleOf 1 [(1,[[],[]])] [] [fee,order]
   entered <- assertOk "admit guarded fee" (checkLinked PhPostDefunc noImports m)
-  change <- assertOk "plan transitions" (optimizeTransitions m)
+  change <- assertOk "plan transitions" (transitions (MkVerifiedModule m entered))
   _ <- assertOk "preserve divisor evidence" (checkRevision PhPostDefunc noImports m entered change)
   (price, _) <- evalFn (revisedModule m change) "order" [] emptyHeap
   assertEq "a private constructor dispatch still protects its divisor" (mkVBits W32 Unsigned 10) price
@@ -440,6 +435,7 @@ public export
 runTailAndPipelineSuite : Tested (List String)
 runTailAndPipelineSuite = do
   guarded <- divisionWitness
+  cells <- promotion
   edges <- mutualCalls mkMutualTailMod
   result <- pipeline mkFullPipelineDemoMod
-  Right (guarded :: edges ++ result)
+  Right (guarded :: cells ++ edges ++ result)

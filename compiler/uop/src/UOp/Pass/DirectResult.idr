@@ -406,9 +406,9 @@ routeDirect demands = do
 ||| Recount only when a synthesized worker has changed the graph. Even a
 ||| fold-only change requires both the original and new ownership checks.
 export
-routeResults : Demands -> Either DirectError (Maybe (Demands, DirectReturns))
-routeResults demands = do
-  Just (m, observed) <- pure (synthesizeFolds demands) | Nothing => routeDirect demands
+routeResults : PromotedCalls imports -> Either DirectError (Maybe (Demands, DirectReturns))
+routeResults calls = do
+  Just (m, observed) <- pure (synthesizeFolds calls) | Nothing => routeDirect (originalCalls calls)
   let next = observeCalls m
   routed <- routeDirect next
   let (out, CheckedReturns transfers) = fromMaybe (next, noDirectReturns) routed

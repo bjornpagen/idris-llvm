@@ -52,10 +52,8 @@ body name params r stmts nodes value =
 export
 checked : HwTarget -> FnGraph -> Tested FnGraph
 checked hw fg = do
-  let m = moduleOf fg.fnId [] [] [fg]
-  (out, stats) <- through PhPostDefunc PhPostDefunc (rewriteModuleWithStats hw) m
+  (out, _) <- simplified hw (moduleOf fg.fnId [] [] [fg])
   let [result] = out.fns | _ => Left (Broken (fg.fnName ++ " lost function"))
-  expect (fg.fnName ++ " unstable rewrite") True ((out,stats) == rewriteModuleWithStats hw m)
   pure result
 
 export

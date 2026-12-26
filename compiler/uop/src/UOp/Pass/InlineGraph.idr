@@ -170,33 +170,18 @@ orMissing missing find key = map (maybe (Left (missing key)) Right) (find key)
 
 public export
 resolveSubstST : Nat -> STMap UOpId s UOpId -> UOpId -> ST s UOpId
-resolveSubstST limit subst u = do
-  curRef <- newSTRef u
-  whileFuelST limit (do
-    c <- readSTRef curRef
-    mv <- lookupST subst c
-    case mv of
-      Nothing => pure False
-      Just v  => ifST (v == c) (pure False) (do writeSTRef curRef v; pure True))
-  readSTRef curRef
+resolveSubstST Z _ u = pure u
+resolveSubstST (S k) subst u = do
+  Just v <- lookupST subst u | Nothing => pure u
+  if v == u then pure u else resolveSubstST k subst v
 
 public export
 isRgnDescendantST : Nat -> STMap RegionId s RegionNode -> RegionId -> RegionId -> ST s Bool
-isRgnDescendantST limit rm cur anc = do
-  curRef <- newSTRef (Just cur)
-  resRef <- newSTRef False
-  whileFuelST limit (do
-    mr <- readSTRef curRef
-    case mr of
-      Nothing => pure False
-      Just r  =>
-        ifST (r == anc)
-          (do writeSTRef resRef True; writeSTRef curRef Nothing; pure False)
-          (do mrn <- lookupST rm r
-              case mrn of
-                Nothing => do writeSTRef curRef Nothing; pure False
-                Just rn => do writeSTRef curRef rn.parent; pure (isJust rn.parent)))
-  readSTRef resRef
+isRgnDescendantST Z _ _ _ = pure False
+isRgnDescendantST (S k) rm cur anc = if cur == anc then pure True else do
+  Just rn <- lookupST rm cur | Nothing => pure False
+  let Just parent = rn.parent | Nothing => pure False
+  isRgnDescendantST k rm parent anc
 
 public export
 collectSubtreeRegionsST : Bound Regions -> STMap RegionId s (List RegionId) -> RegionId -> ST s (List RegionId)
@@ -262,15 +247,10 @@ public export
 findKnownConST : Nat -> STMap UOpId s UOpNode -> STMap RegionId s RegionNode -> RegionId -> UOpId ->
                  ST s (Maybe (Nat, Nat, List UOpId))
 findKnownConST rLim nm rm curR val = do
-  mnd <- lookupST nm val
-  case mnd of
-    Nothing => pure Nothing
-    Just nd => do
-      ok <- isRgnDescendantST rLim rm curR nd.home
-      ifST (not ok) (pure Nothing) (
-        case matchConOrAtom nd of
-          Nothing         => pure Nothing
-          Just (sid, cid) => pure (Just (sid, cid, if nd.op == OpCon then nd.src else [])))
+  Just nd <- lookupST nm val | Nothing => pure Nothing
+  True <- isRgnDescendantST rLim rm curR nd.home | False => pure Nothing
+  let Just (sid, cid) = matchConOrAtom nd | Nothing => pure Nothing
+  pure (Just (sid, cid, if nd.op == OpCon then nd.src else []))
 
 -- Cloning and compaction use the same partial substitution. A missing
 -- edge denies the entire edit, including when its old index is still live,
@@ -388,15 +368,19 @@ isDense fg = go 0 fg.nodes
     go i (n :: ns) = n.nodeId.ordinal == i && go (S i) ns
 
 public export
-normalizeDenseIds : FnGraph -> FnGraph
-normalizeDenseIds fg =
+denseReplacement : FnGraph -> Maybe FnGraph
+denseReplacement fg =
   if isDense fg
-    then fg
-    else runST (\s => do
+    then Nothing
+    else Just (runST (\s => do
       let ds = definitionsOf fg
       ns <- rankLive {s} defId ds (idExtent defId ds emptyBound) (\_ => pure True)
       rs <- rankLive (.rgnId) fg.regions (idExtent (.rgnId) fg.regions emptyBound) (\_ => pure True)
-      map (either (const fg) id) (packGraphST fg ns rs pure))
+      map (either (const fg) id) (packGraphST fg ns rs pure)))
+
+public export
+normalizeDenseIds : FnGraph -> FnGraph
+normalizeDenseIds fg = fromMaybe fg (denseReplacement fg)
 
 ||| The calls inside one module. Rewriting the module gives a value of
 ||| another type, so old edges cannot answer for new bodies.
@@ -424,6 +408,7 @@ callComponentsST (Calls edges) = idComponentsST edges
 ||| `fns` and everything that calls them, directly or not.
 export
 callersST : (m : UIRModule) -> CallEdges s m -> List FnGraph -> ST s (STSet FnId s)
+callersST m _ [] = newSTBitSet m.nextFn
 callersST m edges fns = do
   callers <- newSTIdTable m.nextFn (the (List FnId) [])
   reached <- newVisitWorklist m.nextFn
