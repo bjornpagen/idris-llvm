@@ -274,7 +274,7 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
           pure (foldl (\acc, x => App fc acc x) h args')
         _ => pure t0
   exposed <- normArgs closedScrut0
-  let stBinds = collectCtorStaticBinds cTy exposed
+  let stBinds = (meeting cTy exposed).binds
   let fillStatic : Nat -> List LocalVal -> List LocalVal
       fillStatic _ []              = []
       fillStatic i (VErased :: rs) = maybe VErased VStatic (lookup i stBinds) :: fillStatic (S i) rs
@@ -286,9 +286,11 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
   normScrut <- normArgs normScrut0
   normRef0 <- normaliseTypeTerm (closeWithRefinedRefs fc lenv scrutTyTerm)
   normRef <- normArgs normRef0
-  let pairs  = collectCtorRefinements cTy normScrut ++ collectCtorRefinements cTy normRef ++ collectCtorRefinements cTy scrutTyTerm
-      rawEqPairs = collectCtorEqualities cTy normScrut ++ collectCtorEqualities cTy normRef ++ collectCtorEqualities cTy scrutTyTerm
-      eqPairs = map (\(a, b) => (derefIndex a lenv, derefIndex b lenv)) rawEqPairs
+  let byIndex = meeting cTy normScrut
+      refined = meeting cTy normRef
+      met = byIndex <+> refined
+      pairs = refinements met
+      eqPairs = map (\(a, b) => (derefIndex a lenv, derefIndex b lenv)) (equalities byIndex ++ equalities refined)
       deferredEqs =
         map (\(a, b) => (Ref fc Bound (MN (known Kx) (cast a)), Ref fc Bound (MN (known Kx) (cast b))))
             (nubBy (==) (filter (\(a, b) => a < b) eqPairs))
@@ -305,14 +307,13 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
   Right (fromFields, bOut) <- pure (buildFromFields pairs bIn) | Left err => failE err
   let eqRefined = mapMaybe (\(outIdx, otherIdx) => (outIdx,) <$> runtimeAt otherIdx lenv) eqPairs
       known = fromFields ++ mapMaybe (equalRefinement pairs lenv) pairs ++ eqRefined
-  let exts = collectCtorExtractions cTy normScrut ++ collectCtorExtractions cTy scrutTyTerm
   let resolveExtract : List (Nat, Nat, Nat) -> FnBuilder -> Core (Either FrontErr (List (Nat, UOpId, Ty), FnBuilder))
       resolveExtract [] b = ok ([], b)
       resolveExtract ((outIdx, bPos, d) :: ps) b = do
         Right (rest, b1) <- resolveExtract ps b | Left err => failE err
         let skip = ok (rest, b1)
         if d /= 0 || isJust (lookup outIdx known) then skip else do
-          Just (rtIdx, _, cn, argIdx, nCArgs) <- pure (find (\(ri, bp, _, _, _) => bp == bPos && isJust (runtimeAt ri lenv)) exts) | Nothing => skip
+          Just (rtIdx, _, cn, argIdx, nCArgs) <- pure (find (\(ri, bp, _, _, _) => bp == bPos && isJust (runtimeAt ri lenv)) met.splits) | Nothing => skip
           case runtimeAt rtIdx lenv of
             Just (u, TSum sid) => do
               fullCn <- toFullNames cn; st <- get LSt
@@ -331,7 +332,7 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
             _ => skip
   bindL (resolveExtract pairs bOut) $ \(fromExt, bOut2) =>
     let refEnv0 = addEqWitnesses deferredEqs (refineLocalEnv (known ++ fromExt) lenv) in
-    ok (Just (refEnv0, fVals', indexLinks cTy normScrut, Just cTy, bOut2))
+    ok (Just (refEnv0, fVals', indexLinks byIndex, Just cTy, bOut2))
 
 quoteClosedArg : {auto c : Ref Ctxt Defs} -> (FC, Closure []) -> Core ClosedTerm
 quoteClosedArg (_, cl) = quoteCleared !(get Ctxt) Env.empty cl >>= toFullNames

@@ -27,6 +27,13 @@ stored v = [forged v]
 headOf : V (S k) -> Int
 headOf (VCons x _) = x
 
+twoLonger : {n : Nat} -> V n -> V (S (S n))
+twoLonger v = rewrite claim (S (S n)) n in v
+
+-- Only the match on the first cell gives the type of the second.
+firstTwo : V (S (S k)) -> Int
+firstTwo (VCons x (VCons y _)) = x + y
+
 fromChars : (cs : List Char) -> V (length cs)
 fromChars [] = VNil
 fromChars (c :: cs) = VCons (cast (ord c)) (fromChars cs)
@@ -34,6 +41,7 @@ fromChars (c :: cs) = VCons (cast (ord c)) (fromChars cs)
 main : IO ()
 main = do
   line <- getLine
-  case stored (fromChars (unpack line)) of
-    [w] => printLn (headOf w)
-    _ => putStrLn "none"
+  if length line > 1 then printLn (firstTwo (twoLonger (fromChars (unpack (substr 2 9 line))))) else
+    case stored (fromChars (unpack line)) of
+      [w] => printLn (headOf w)
+      _ => putStrLn "none"

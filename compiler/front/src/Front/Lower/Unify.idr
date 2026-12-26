@@ -179,15 +179,51 @@ outerIndexRef tm = case stripWrap tm of
   Ref _ Bound (MN _ outI) => if outI >= 0 then Just (cast outI) else Nothing
   _                       => Nothing
 
--- Match bare arguments of the same nominal family. Decomposing a type
--- function here would assume that it was injective.
+||| What a constructor's result type says when it meets the type of a value:
+||| beside each binder the term in its place, and for each outer index that must
+||| be a constructor `(index, binder, constructor, argument, arity)`. Only equal
+||| constructor heads are taken apart, since a type function need not be injective.
+public export
+record Meeting where
+  constructor MkMeeting
+  binds  : List (Nat, ClosedTerm)
+  splits : List (Nat, Nat, Name, Nat, Nat)
+
+public export
+Semigroup Meeting where
+  MkMeeting b s <+> MkMeeting c t = MkMeeting (b ++ c) (s ++ t)
+
+public export
+meeting : ClosedTerm -> ClosedTerm -> Meeting
+meeting ctorTy valTy = peelPiBinders 0 ctorTy (\d, ret => meet d ret valTy)
+  where
+    sameConstructor : {0 bs : Scope} -> Term bs -> ClosedTerm -> Bool
+    sameConstructor (App _ f _) (App _ g _) = sameConstructor f g
+    sameConstructor (Ref _ (TyCon _) x) (Ref _ (TyCon _) y) = x == y
+    sameConstructor (Ref _ (DataCon tx _) x) (Ref _ (DataCon ty _) y) = tx == ty && x == y
+    sameConstructor _ _ = False
+
+    split : {0 bs : Scope} -> Nat -> Term bs -> ClosedTerm -> List (Nat, Nat, Name, Nat, Nat)
+    split k pat val = case (unwindApp pat, outerIndexRef val) of
+      ((Ref _ (DataCon _ _) cn, args), Just idx) =>
+        mapMaybe (\(ai, a) => case a of
+          Local _ _ i _ => (\bp => (idx, bp, cn, ai, length args)) <$> binderPos k i
+          _             => Nothing) (zip [0 .. length args] args)
+      _ => []
+
+    meet : {0 bs : Scope} -> Nat -> Term bs -> ClosedTerm -> Meeting
+    meet _ _ (Erased _ _)            = MkMeeting [] []
+    meet k (As _ _ _ p) val          = meet k p val
+    meet k pat (As _ _ _ v)          = meet k pat v
+    meet k (Local _ _ i _) val       = MkMeeting (maybe [] (\bp => [(bp, val)]) (binderPos k i)) []
+    meet k (TDelayed _ r a) (TDelayed _ s b) = if r == s then meet k a b else MkMeeting [] []
+    meet k (App _ f a) (App _ g b)   = if sameConstructor f g then meet k f g <+> meet k a b else MkMeeting [] []
+    meet k pat val                   = MkMeeting [] (split k pat val)
+
+||| The binders an outer index, or a term over some, stands for.
 export
-indexLinks : ClosedTerm -> ClosedTerm -> List (Nat, Either Nat ClosedTerm)
-indexLinks ctor ty = peelPiBinders 0 ctor $ \d, ret =>
-  case (unwindApp ret, unwindApp ty) of
-    ((Ref _ (TyCon _) x, xs), (Ref _ (TyCon _) y, ys)) =>
-      if x == y then mapMaybe (link d) (zip xs ys) else []
-    _ => []
+indexLinks : Meeting -> List (Nat, Either Nat ClosedTerm)
+indexLinks met = mapMaybe (\(bp, val) => (bp,) <$> maybe (toMaybe (hasIdx val) (Right val)) (Just . Left) (outerIndexRef val)) met.binds
   where
     hasIdx : ClosedTerm -> Bool
     hasIdx (Ref _ Bound (MN _ k)) = k >= 0
@@ -196,33 +232,15 @@ indexLinks ctor ty = peelPiBinders 0 ctor $ \d, ret =>
     hasIdx (TDelayed _ _ t) = hasIdx t
     hasIdx _ = False
 
-    link : {0 vs : Scope} -> Nat -> (Term vs, ClosedTerm) -> Maybe (Nat, Either Nat ClosedTerm)
-    link n (Local _ _ i _, val) =
-      case outerIndexRef val of
-        Just idx => map (\bp => (bp, Left idx)) (binderPos n i)
-        Nothing  => if hasIdx val then map (\bp => (bp, Right val)) (binderPos n i) else Nothing
-    link _ _ = Nothing
-
-||| Match a constructor's return type against a scrutinee type (supporting both
-||| `Local` and `Ref Bound (MN Kx i)`) to map outer indices to `(ctorBinderPos, succDepth)`.
+||| Each outer index that is a binder under some successors: `(index, binder, successors)`.
 public export
-collectCtorRefinements : ClosedTerm -> Term vars -> List (Nat, Nat, Nat)
-collectCtorRefinements ctorTy scrutTy = peelPiBinders 0 ctorTy (\d, retPat => matchPat d retPat scrutTy)
+refinements : Meeting -> List (Nat, Nat, Nat)
+refinements met = mapMaybe (\(bp, val) => (\(idx, d) => (idx, bp, d)) <$> peelSucc 0 val) met.binds
   where
-    peelSucc : {0 ss : Scope} -> Nat -> Term ss -> Maybe (Nat, Nat)
+    peelSucc : Nat -> ClosedTerm -> Maybe (Nat, Nat)
     peelSucc d (App _ (Ref _ (DataCon _ _) cn) arg) = case knownRoot (dropAllNS cn) of Just KS => peelSucc (S d) arg; _ => Nothing
     peelSucc d (As _ _ _ p)                         = peelSucc d p
-    peelSucc d tm                                   = (\outIdx => (outIdx, d)) <$> outerIndexRef tm
-
-    matchPat : {0 bs, ss : Scope} -> Nat -> Term bs -> Term ss -> List (Nat, Nat, Nat)
-    matchPat k (Local _ _ dbIdx _) t2 =
-      case (binderPos k dbIdx, peelSucc 0 t2) of
-        (Just bp, Just (outIdx, d)) => [(outIdx, bp, d)]
-        _                           => []
-    matchPat k (App _ f1 a1) (App _ f2 a2) = matchPat k f1 f2 ++ matchPat k a1 a2
-    matchPat k (As _ _ _ p1) t2            = matchPat k p1 t2
-    matchPat k t1 (As _ _ _ p2)            = matchPat k t1 p2
-    matchPat _ _ _                         = []
+    peelSucc d tm                                   = (, d) <$> outerIndexRef tm
 
 ||| Extract outer variable equalities implied by unifying two terms under
 ||| constructor injectivity (e.g. `Found x` and `Found y` yield `(x, y)`).
@@ -239,24 +257,15 @@ injectiveEqualities raw1 raw2 = case (stripWrap raw1, stripWrap raw2) of
         if n1 == n2 && length as1 == length as2 then concat (zipWith injectiveEqualities as1 as2) else []
       _ => []
 
-||| Match a constructor's return type against a scrutinee type to collect outer
-||| variable equalities implied by repeated constructor binders (e.g. `Refl`
-||| matching `Found x = Found y` yields `(x, y)` by constructor injectivity).
+||| Outer indices that are equal because one binder stands for both (`Refl` at
+||| `Found x = Found y` yields `(x, y)`).
 public export covering
-collectCtorEqualities : ClosedTerm -> Term vars -> List (Nat, Nat)
-collectCtorEqualities ctorTy scrutTy =
-  pairEqual (peelPiBinders 0 ctorTy (\d, retPat => matchBinds d retPat scrutTy))
+equalities : Meeting -> List (Nat, Nat)
+equalities met = go met.binds
   where
-    matchBinds : {0 bs, ss : Scope} -> Nat -> Term bs -> Term ss -> List (Nat, Term ss)
-    matchBinds k raw1 raw2 = case (stripWrap raw1, stripWrap raw2) of
-      (Local _ _ dbIdx _, t2) => maybe [] (\bp => [(bp, t2)]) (binderPos k dbIdx)
-      (App _ f1 a1, App _ f2 a2) => matchBinds k f1 f2 ++ matchBinds k a1 a2
-      _ => []
-
-    pairEqual : {0 ss : Scope} -> List (Nat, Term ss) -> List (Nat, Nat)
-    pairEqual [] = []
-    pairEqual ((bp, t1) :: rs) =
-      concatMap (\(bp2, t2) => if bp == bp2 then injectiveEqualities t1 t2 else []) rs ++ pairEqual rs
+    go : List (Nat, ClosedTerm) -> List (Nat, Nat)
+    go [] = []
+    go ((bp, t) :: rest) = concatMap (\(other, u) => if bp == other then injectiveEqualities t u else []) rest ++ go rest
 
 ||| Extract `Equal lhs rhs` field types from a constructor's Pi telescope,
 ||| expressing references to earlier constructor binders `j` as `Ref Bound (MN Kx j)`.
@@ -299,54 +308,6 @@ ctorEqWitnesses = go 0 []
                    Nothing => []
       in here ++ go (S pos) (Ref EmptyFC Bound (MN (known Kx) (cast pos)) :: env) sc
     go _ _ _ = []
-
-||| Match a constructor's return type against a closed scrutinee type to recover
-||| instantiated static type arguments for erased constructor binders.
-public export
-collectCtorStaticBinds : ClosedTerm -> ClosedTerm -> List (Nat, ClosedTerm)
-collectCtorStaticBinds ctorTy scrutTy = peelPiBinders 0 ctorTy (\d, retPat => matchSt d retPat scrutTy)
-  where
-    -- Only matching injective heads let us project a static binder.
-    -- A stuck type family application gives no evidence about its arguments.
-    sameConstructor : {0 bs : Scope} -> Term bs -> ClosedTerm -> Bool
-    sameConstructor (App _ f _) (App _ g _) = sameConstructor f g
-    sameConstructor (Ref _ (TyCon _) x) (Ref _ (TyCon _) y) = x == y
-    sameConstructor (Ref _ (DataCon tx _) x) (Ref _ (DataCon ty _) y) = tx == ty && x == y
-    sameConstructor _ _ = False
-
-    matchSt : {0 bs : Scope} -> Nat -> Term bs -> ClosedTerm -> List (Nat, ClosedTerm)
-    matchSt k (As _ _ _ p1) t2                 = matchSt k p1 t2
-    matchSt k t1 (As _ _ _ p2)                 = matchSt k t1 p2
-    matchSt _ _ (Erased _ _)                   = []
-    matchSt k (Local _ _ dbIdx _) t2           = maybe [] (\bp => [(bp, t2)]) (binderPos k dbIdx)
-    matchSt k (TDelayed _ r a) (TDelayed _ s b) = if r == s then matchSt k a b else []
-    matchSt k (App _ f1 a1) (App _ f2 a2)      =
-      if sameConstructor f1 f2 then matchSt k f1 f2 ++ matchSt k a1 a2 else []
-    matchSt _ _ _                              = []
-
-||| Reverse constructor-extraction refinement: outer runtime variable `rtIdx`
-||| matched constructor `ctorName` at `cTy` argument index `argIdx` containing binder `bPos`.
-public export
-collectCtorExtractions : ClosedTerm -> Term vars -> List (Nat, Nat, Name, Nat, Nat)
-collectCtorExtractions ctorTy scrutTy = peelPiBinders 0 ctorTy (\d, retPat => matchEx d retPat scrutTy)
-  where
-    scanArgs : {0 bs : Scope} -> Nat -> Nat -> Name -> Nat -> Nat -> List (Term bs) -> List (Nat, Nat, Name, Nat, Nat)
-    scanArgs _ _ _ _ _ [] = []
-    scanArgs k rtIdx cn totalN ai (a :: as) =
-      let rest = scanArgs k rtIdx cn totalN (S ai) as in
-      case a of
-        Local _ _ dbIdx _ => maybe rest (\bp => (rtIdx, bp, cn, ai, totalN) :: rest) (binderPos k dbIdx)
-        _                 => rest
-
-    matchEx : {0 bs, ss : Scope} -> Nat -> Term bs -> Term ss -> List (Nat, Nat, Name, Nat, Nat)
-    matchEx k (As _ _ _ p1) t2            = matchEx k p1 t2
-    matchEx k t1 (As _ _ _ p2)            = matchEx k t1 p2
-    matchEx k (App _ f1 a1) (App _ f2 a2) = matchEx k f1 f2 ++ matchEx k a1 a2
-    matchEx k t1@(App {}) t2 =
-      case (unwindApp t1, outerIndexRef t2) of
-        ((Ref _ (DataCon _ _) cn, cArgs@(_ :: _)), Just rtIdx) => scanArgs k rtIdx cn (length cArgs) 0 cArgs
-        _ => []
-    matchEx _ _ _ = []
 
 ||| Compare a `Nat` constructor (`Z`/`S`) against a nonnegative integer literal.
 public export
