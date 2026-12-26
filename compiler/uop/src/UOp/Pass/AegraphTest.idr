@@ -180,9 +180,15 @@ memory = do
 
 strict : Tested ()
 strict = do
-  let doubled = body "doubled" [i64] i64 [65] (map (\i => alu (idAt (S i)) i64 AluAdd [idAt i, idAt i]) [0 .. 63] ++ [bindNode 65 TUnit 0 [63] (InstExtCall (BuiltinCall SymIoPutS))]) 64
+  let prints : Nat -> Nat -> UOpNode
+      prints u i = bindNode (idAt u) TUnit 0 [idAt i] (InstExtCall (BuiltinCall SymIoPutS))
+      doubled = body "doubled" [i64] i64 [65] (map (\i => alu (idAt (S i)) i64 AluAdd [idAt i, idAt i]) [0 .. 63] ++ [prints 65 63]) 64
+      chained = body "chained" [i64] i64 (map (\i => idAt (8000 + i)) [1 .. 8000])
+        (map (\i => alu (idAt (S i)) i64 AluAdd [idAt i, 0]) [0 .. 7999] ++ map (\i => prints (8000 + i) 8000) [1 .. 8000]) 8000
+  -- If every statement worked the chain out again, this would outlast the run's limit.
+  returns chained [int 1] (int 8001)
   OutReturned end h <- pure (runFn 128 [] doubled [int 1] emptyHeap) | _ => Left (Broken "doubling must return")
-  _ <- expect "64 doublings, each computed once per statement" (int 0, ["-9223372036854775808"]) (end, heapStdout h)
+  _ <- expect "64 doublings, each computed once" (int 0, ["-9223372036854775808"]) (end, heapStdout h)
   g <- checked targetAppleM6 (body "guard" [i64,i64] i64 [2]
     [bindNode 2 i64 0 [1] (InstGuard GuardNonZero CrashDivisionByZero (MkLoc "rate" 4 7)),
      alu 3 i64 AluEuclidDiv [0,2], lit 4 0, alu 5 i64 AluMul [3,4]] 5)

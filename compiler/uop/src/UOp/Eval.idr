@@ -938,8 +938,8 @@ typed ((_ ** v) :: vs) = v :: typed vs
 -- Only admitted scalar recipes can be evaluated on demand. Reading
 -- storage belongs to the statement below that establishes the result.
 public export
-evalPure : UOpId -> (t : Ty) -> Instruction -> List Val -> Either MachineFault (Value t)
-evalPure uid t instr vs = case instr of
+compute : UOpId -> (t : Ty) -> (i : Instruction) -> (0 pure : opCanHashCons (instructionOp i) = True) -> List Val -> Either MachineFault (Value t)
+compute uid t i pure vs = case i of
   InstConst c => case vs of
     [] => found t (Node uid) (constTy c ** constant c)
     _  => illTyped
@@ -957,44 +957,15 @@ evalPure uid t instr vs = case instr of
       b <- found t (Node uid) no
       Right (if c then a else b)
     _ => illTyped
-  InstGuard _ _ _    => misplaced
-  InstSwitch _ _     => misplaced
-  InstCon _ _ _      => misplaced
-  InstField _ _ _    => misplaced
-  InstTag            => misplaced
-  InstLambda _ _     => misplaced
-  InstApply          => misplaced
-  InstMemoDelay _ _  => misplaced
-  InstMemoForce _    => misplaced
-  InstArrayBuild _ _ => misplaced
-  InstArrayIndex     => misplaced
-  InstArrayView _    => misplaced
-  InstRange _ _      => misplaced
-  InstReduce _ _ _   => misplaced
-  InstSync _         => misplaced
-  InstAlloc _        => misplaced
-  InstLoad           => misplaced
-  InstStore          => misplaced
-  InstExchange _ _   => misplaced
-  InstArrayUpdate _  => misplaced
-  InstShuffle _      => misplaced
-  InstDup            => misplaced
-  InstDrop _         => misplaced
-  InstIsUnique       => misplaced
-  InstReset _        => misplaced
-  InstReuse _ _ _    => misplaced
-  InstHole _         => misplaced
-  InstFrameOp _ _    => misplaced
-  InstCall _         => misplaced
-  InstTailCall _     => misplaced
-  InstExtCall _      => misplaced
-  InstReturn         => misplaced
-  InstJump _         => misplaced
-  InstCrash _ _      => misplaced
   where
-    illTyped, misplaced : Either MachineFault (Value t)
+    illTyped : Either MachineFault (Value t)
     illTyped = Left (FaultIllTyped (Node uid))
-    misplaced = Left (FaultMisplaced (instructionOp instr))
+
+public export
+evalPure : UOpId -> (t : Ty) -> Instruction -> List Val -> Either MachineFault (Value t)
+evalPure uid t i vs with (opCanHashCons (instructionOp i)) proof pure
+  _ | True = compute uid t i pure vs
+  _ | False = Left (FaultMisplaced (instructionOp i))
 
 public export
 evalPureNode : (nd : UOpNode) -> List Val -> Either MachineFault (Value nd.ty)
@@ -1006,15 +977,32 @@ public export
 ValEnv : Type
 ValEnv = List (UOpId, Definition, Val)
 
+||| What a region can read: the arguments and results bound so far, and what the
+||| recipes asked for were worth over exactly these.
 public export
-setVal : (n : UOpNode) -> Value n.ty -> ValEnv -> ValEnv
-setVal n v env = (n.nodeId, Result n, (n.ty ** v)) :: env
+record Scope where
+  constructor MkScope
+  bound  : ValEnv
+  worked : List (UOpId, Val)
 
 public export
-bindParams : RegionId -> List BlockArg -> List Val -> ValEnv -> Either MachineFault ValEnv
+worth : UOpId -> Scope -> Maybe Val
+worth u env = map snd (lookup u env.bound) <|> lookup u env.worked
+
+||| Binding an id that was already read may change it, so nothing worked out stays.
+public export
+bind : UOpId -> Definition -> Val -> Scope -> Scope
+bind u d v env = MkScope ((u, d, v) :: env.bound) (maybe env.worked (const []) (worth u env))
+
+public export
+setVal : (n : UOpNode) -> Value n.ty -> Scope -> Scope
+setVal n v = bind n.nodeId (Result n) (n.ty ** v)
+
+public export
+bindParams : RegionId -> List BlockArg -> List Val -> Scope -> Either MachineFault Scope
 bindParams _ [] [] env = Right env
 bindParams r (p :: ps) (v :: vs) env =
-  found p.argTy (Entering r) v >>= \x => bindParams r ps vs ((p.argId, Argument r p, (p.argTy ** x)) :: env)
+  found p.argTy (Entering r) v >>= \x => bindParams r ps vs (bind p.argId (Argument r p) (p.argTy ** x) env)
 bindParams r _ _ _ = Left (FaultIllTyped (Entering r))
 
 -- Fastest axis first. An empty axis list visits the scalar coordinate
@@ -1042,20 +1030,20 @@ record FuelRem (0 budget : Nat) where
   0 bound : LTE rem budget
 
 public export
-demandOne : FnGraph -> Nat -> UOpId -> ValEnv -> Either MachineFault (Val, ValEnv)
+demandOne : FnGraph -> Nat -> UOpId -> Scope -> Either MachineFault (Val, Scope)
 public export
-demandMany : FnGraph -> Nat -> List UOpId -> ValEnv -> Either MachineFault (List Val, ValEnv)
+demandMany : FnGraph -> Nat -> List UOpId -> Scope -> Either MachineFault (List Val, Scope)
 
 demandOne _ Z _ _ = Left FaultOutOfFuel
-demandOne fg (S bound) u env = case lookup u env of
-  Just (_, v) => Right (v, env)
+demandOne fg (S bound) u env = case worth u env of
+  Just v => Right (v, env)
   Nothing => case lookupNode u fg.nodes of
     Nothing => Left (FaultMissingNode u)
     Just nd => do
       unless (floatingRecipe nd) (Left (FaultUnestablished u))
       (vs, env1) <- demandMany fg bound nd.src env
       v <- evalPureNode nd vs
-      Right ((nd.ty ** v), setVal nd v env1)
+      Right ((nd.ty ** v), { worked $= ((u, (nd.ty ** v)) ::) } env1)
 
 demandMany _ _ [] env = Right ([], env)
 demandMany fg bound (u :: us) env = do
@@ -1064,8 +1052,8 @@ demandMany fg bound (u :: us) env = do
   Right (v :: vs, env2)
 
 public export
-demandOperands : FnGraph -> List UOpId -> ValEnv -> Either MachineFault (List Val)
-demandOperands fg us env = map fst (demandMany fg (S (length fg.nodes)) us env)
+demandOperands : FnGraph -> List UOpId -> Scope -> Either MachineFault (List Val, Scope)
+demandOperands fg = demandMany fg (S (length fg.nodes))
 
 ||| What a build makes of its elements: an array of its extents, or a row.
 public export
@@ -1323,9 +1311,9 @@ next prog self nd operands h = run nd.instr nd.ty operands
 ||| values of the regions it leaves and of the target's last round. An arm or a
 ||| body starts inside the running region, whose values are all current.
 public export
-pruneEnvForRegion : FnGraph -> RegionId -> ValEnv -> ValEnv
-pruneEnvForRegion fg rid =
-  filter (\(_, def, _) => let home = defHome def in home /= rid && dominates fg.regions home rid)
+pruneEnvForRegion : FnGraph -> RegionId -> Scope -> Scope
+pruneEnvForRegion fg rid env =
+  MkScope (filter (\(_, def, _) => let home = defHome def in home /= rid && dominates fg.regions home rid) env.bound) []
 
 mutual
 
@@ -1334,7 +1322,7 @@ mutual
   public export
   evalIndexed : (fuel : Nat) -> (0 _ : Accessible LT fuel) ->
                 List FnGraph -> FnGraph -> RegionId -> Maybe Coordinate ->
-                ValEnv -> Heap -> Loop t -> Either EvalStop (Loop t, Heap, FuelRem fuel)
+                Scope -> Heap -> Loop t -> Either EvalStop (Loop t, Heap, FuelRem fuel)
   evalIndexed fuel _ _ _ _ Nothing _ h loop = Right (loop, h, MkFuelRem fuel reflexive)
   evalIndexed Z _ _ _ _ (Just _) _ h _ = Left (StopFault FaultOutOfFuel h)
   evalIndexed (S k) (Access rec) prog fg body (Just point) env h loop = do
@@ -1349,22 +1337,22 @@ mutual
   public export
   evalStmts : {0 cap : _} -> (0 _ : Accessible LT (S cap)) ->
               (cur : Nat) -> (0 _ : LTE cur cap) ->
-              List FnGraph -> FnGraph -> List UOpId -> ValEnv -> Heap ->
-              Either EvalStop (ValEnv, Heap, FuelRem cur)
+              List FnGraph -> FnGraph -> List UOpId -> Scope -> Heap ->
+              Either EvalStop (Scope, Heap, FuelRem cur)
   evalStmts _ cur _ _ _ [] env h = Right (env, h, MkFuelRem cur reflexive)
   evalStmts acc@(Access rec) cur ok prog fg (uid :: rest) env h = do
     let Just nd = lookupNode uid fg.nodes | Nothing => Left (StopFault (FaultMissingNode uid) h)
-    operands <- orFault h (demandOperands fg nd.src env)
-    (v, h1, MkFuelRem r1 le1) <- follow cur (rec cur (LTESucc ok)) prog fg env (next prog fg nd operands h)
-    (env2, h2, MkFuelRem r2 le2) <- evalStmts acc r1 (transitive le1 ok) prog fg rest (setVal nd v env) h1
+    (operands, env1) <- orFault h (demandOperands fg nd.src env)
+    (v, h1, MkFuelRem r1 le1) <- follow cur (rec cur (LTESucc ok)) prog fg env1 (next prog fg nd operands h)
+    (env2, h2, MkFuelRem r2 le2) <- evalStmts acc r1 (transitive le1 ok) prog fg rest (setVal nd v env1) h1
     Right (env2, h2, MkFuelRem r2 (transitive le2 le1))
 
   public export
-  follow : (cur : Nat) -> (0 _ : Accessible LT cur) -> List FnGraph -> FnGraph -> ValEnv -> Next bodies t ->
+  follow : (cur : Nat) -> (0 _ : Accessible LT cur) -> List FnGraph -> FnGraph -> Scope -> Next bodies t ->
            Either EvalStop (Value t, Heap, FuelRem cur)
   follow cur _ _ _ _ (Done r) = map (\(v, h) => (v, h, MkFuelRem cur reflexive)) r
   follow cur acc prog _ _ (Apart owner body args h finish) = do
-    (v, h1, rem) <- evalRegion cur acc prog owner body args [] h
+    (v, h1, rem) <- evalRegion cur acc prog owner body args (MkScope [] []) h
     (w, h2) <- finish v h1
     Right (w, h2, rem)
   follow cur acc prog fg env (Each body at loop h) = do
@@ -1375,7 +1363,7 @@ mutual
 
   public export
   evalRegion : (fuel : Nat) -> (0 _ : Accessible LT fuel) ->
-               List FnGraph -> FnGraph -> RegionId -> List Val -> ValEnv -> Heap ->
+               List FnGraph -> FnGraph -> RegionId -> List Val -> Scope -> Heap ->
                Either EvalStop (Val, Heap, FuelRem fuel)
   evalRegion Z _ _ _ _ _ _ h = Left (StopFault FaultOutOfFuel h)
   evalRegion (S k) acc@(Access rec) prog fg rid args env h = do
@@ -1387,15 +1375,15 @@ mutual
 
   public export
   evalTerm : (fuel : Nat) -> (0 _ : Accessible LT fuel) ->
-             List FnGraph -> FnGraph -> UOpId -> ValEnv -> Heap ->
+             List FnGraph -> FnGraph -> UOpId -> Scope -> Heap ->
              Either EvalStop (Val, Heap, FuelRem fuel)
   evalTerm fuel acc prog fg tid env h = do
     let Just tn = lookupNode tid fg.nodes | Nothing => Left (StopFault (FaultMissingNode tid) h)
-    vs <- orFault h (demandOperands fg tn.src env)
-    goOn fuel acc prog fg tn.op env vs h (next prog fg tn vs h)
+    (vs, env1) <- orFault h (demandOperands fg tn.src env)
+    goOn fuel acc prog fg tn.op env1 vs h (next prog fg tn vs h)
 
   public export
-  goOn : (fuel : Nat) -> (0 _ : Accessible LT fuel) -> List FnGraph -> FnGraph -> Op -> ValEnv -> List Val -> Heap ->
+  goOn : (fuel : Nat) -> (0 _ : Accessible LT fuel) -> List FnGraph -> FnGraph -> Op -> Scope -> List Val -> Heap ->
          Next bodies t -> Either EvalStop (Val, Heap, FuelRem fuel)
   goOn _ _ _ _ op _ _ h (Done _) = Left (StopFault (FaultMisplaced op) h)
   goOn _ _ _ _ op _ _ h (Apart _ _ _ _ _) = Left (StopFault (FaultMisplaced op) h)
@@ -1404,14 +1392,14 @@ mutual
   goOn fuel _ _ _ _ _ _ h (Leaves _ (Give v)) = Right (v, h, MkFuelRem fuel reflexive)
   goOn fuel acc prog fg _ env vs h (Leaves _ (Jump target)) = evalRegion fuel acc prog fg target vs (pruneEnvForRegion fg target env) h
   goOn fuel acc prog fg _ env _ h (Leaves _ (Pick arm)) = evalRegion fuel acc prog fg arm [] env h
-  goOn fuel acc prog _ _ _ vs h (Leaves _ (Become to)) = evalRegion fuel acc prog to to.root vs [] h
+  goOn fuel acc prog _ _ _ vs h (Leaves _ (Become to)) = evalRegion fuel acc prog to to.root vs (MkScope [] []) h
 
 ||| Execute a flat arena function on the checked reference oracle.
 public export
 runFn : Nat -> List FnGraph -> FnGraph -> List Val -> Heap -> EvalOutcome
 runFn fuel prog fg args h =
   either stopToOutcome (\(v, h1, _) => OutReturned v h1)
-    (evalRegion fuel (sizeAccessible fuel) prog fg fg.root args [] h)
+    (evalRegion fuel (sizeAccessible fuel) prog fg fg.root args (MkScope [] []) h)
 
 ||| A normal return releases the result, then what each CAF holds.
 public export
