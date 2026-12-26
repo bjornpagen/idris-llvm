@@ -9,6 +9,7 @@ root=${IDRIS_LLVM_ROOT:-$(CDPATH= cd -- "$here/.." && pwd)}
 export IDRIS_LLVM_ROOT=$root
 
 . "$root/tools/toolchain.sh"
+[ -n "$timeout_cmd" ] || { echo "$timeout_missing" >&2; exit 1; }
 # clang finds the system's headers and libraries only under this name.
 triple=$(stamp_field "$llvm_prefix" triple)
 
@@ -26,12 +27,8 @@ cannot_run() { say "$*"; exit 77; }
 # The program's own standard error, and none of what a shell says of a
 # child a signal ended, which differs from one shell to the next.
 bounded() {
-  if command -v timeout > /dev/null 2>&1; then
-    set -- timeout "${step_limit:-${IDRIS_LLVM_TEST_TIMEOUT:-30}}" "$@"
-  elif command -v gtimeout > /dev/null 2>&1; then
-    set -- gtimeout "${step_limit:-${IDRIS_LLVM_TEST_TIMEOUT:-30}}" "$@"
-  fi
-  ( sh -c '( exec "$@" 2>&3 ); exit $?' _ "$@" 2> /dev/null ) 3>&2
+  ( sh -c '( exec "$@" 2>&3 ); exit $?' _ \
+      "$timeout_cmd" "${step_limit:-${IDRIS_LLVM_TEST_TIMEOUT:-30}}" "$@" 2> /dev/null ) 3>&2
 }
 
 show() {
