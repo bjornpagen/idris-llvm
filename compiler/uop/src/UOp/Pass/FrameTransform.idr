@@ -698,18 +698,12 @@ splitOneCyclicCallSiteST sccId next supply memMap layouts (Built fg0 grants via)
         whenJustST mUn (\un =>
           whenST (not (requiresCredit layouts un.ty)
                && frameSize layouts un.ty > 0 && isCheapRematOp un) $ do
-            allOkRef <- newSTRef True
-            forEachST un.src (\srcU => do
-              ok0 <- readSTRef allOkRef
-              whenST ok0 $ do
-                inTd <- testBitST tailDefBS srcU
-                inCp <- testBitST capBS srcU
-                inRm <- testBitST rematBS srcU
-                unlessST (inTd || inCp || inRm) $ do
-                  mSn <- lookupNodeST callerArena srcU
-                  let isC = case mSn of Just sn => sn.op == OpConst && isImmortalVal sn; Nothing => False
-                  unlessST isC (writeSTRef allOkRef False))
-            allOk <- readSTRef allOkRef
+            allOk <- allListST (\srcU => do
+              inTd <- testBitST tailDefBS srcU
+              inCp <- testBitST capBS srcU
+              inRm <- testBitST rematBS srcU
+              mSn <- lookupNodeST callerArena srcU
+              pure (inTd || inCp || inRm || maybe False (\sn => sn.op == OpConst && isImmortalVal sn) mSn)) un.src
             whenST allOk $ do
               clearBitST capBS u
               setBitST rematBS u

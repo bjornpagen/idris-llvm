@@ -369,23 +369,10 @@ peelAccumLoopInPlaceST frFg =
         forEachST frFg.nodes (\nd => do
           inR <- testBitST inLoopRgnBS nd.home
           whenST inR (setBitST inLoopNdBS nd.nodeId))
-        closedRef <- newSTRef True
-        forEachST frFg.nodes (\nd => do
-          ok0 <- readSTRef closedRef
-          whenST ok0 $ do
-            inN <- testBitST inLoopNdBS nd.nodeId
-            whenST inN $ do
-              forEachST nd.src (\u => do
-                ok1 <- readSTRef closedRef
-                whenST ok1 $ do
-                  sIn <- testBitST inLoopNdBS u
-                  unlessST sIn (writeSTRef closedRef False))
-              forEachST (nodeRefRegions nd) (\t => do
-                ok2 <- readSTRef closedRef
-                whenST ok2 $ do
-                  tIn <- testBitST inLoopRgnBS t
-                  unlessST tIn (writeSTRef closedRef False)))
-        closed <- readSTRef closedRef
+        inside <- filterListST (testBitST inLoopNdBS . (.nodeId)) frFg.nodes
+        closed <- allListST (\nd => do
+          True <- allListST (testBitST inLoopNdBS) nd.src | False => pure False
+          allListST (testBitST inLoopRgnBS) (nodeRefRegions nd)) inside
         ifST (not closed) (pure (frFg, Nothing)) $ do
           forEachST frFg.nodes (\nd => do
             let InstJump target = nd.instr | _ => pure ()
