@@ -14,14 +14,7 @@ if (ulimit -v 524288) 2> /dev/null; then limit='ulimit -v 524288'; else limit=:;
 # strict NAME MAIN: the program MAIN (its Main.idr's text) built and run
 # under the limit where the host takes one; its name, status and stdout.
 strict() {
-  mkdir -p "$work/$1"
-  printf '%s\n' "$2" > "$work/$1/Main.idr"
-  compile_program "$work/$1/Main.idr" prog
-  if [ "$compiled" -ne 0 ]; then
-    say "$1: compile exit $compiled"
-    show "$work/compile.out" "$work/compile.err"
-    return
-  fi
+  say "$2" | build_text "$1" || exit 1
   (eval "$limit" && bounded "$work/$1/build/exec/prog") < /dev/null > "$work/$1.out" 2> "$work/$1.err"
   say "$1: status $?, prints $(cat "$work/$1.out")"
   [ -s "$work/$1.err" ] && show "$work/$1.err"

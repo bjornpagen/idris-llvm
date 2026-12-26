@@ -2,22 +2,15 @@
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
 # upstream/95-snmalloc-notify-using-result: a commit the kernel refuses is
-# reported, so the allocator hands out no page left inaccessible, and a
-# program that runs out of memory ends with its named out-of-memory ending
-# (status 111) instead of dying by SIGSEGV. The runtime's snmalloc, as the
-# toolchain exports it, returns mprotect's result in both platform layers;
-# where the host accepts an address-space limit, a program allocating past
-# a low one ends 111. Where it accepts none (macOS refuses one), that case
-# is not run and the transcript says so in the same words on every host.
+# reported, so a program that runs out of memory ends with its named ending
+# (status 111), not by a signal on a page left inaccessible.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 for pal in pal_posix pal_apple; do
   grep -q 'mprotect(.*) != 0' "$snmalloc_source/src/snmalloc/pal/$pal.h" ||
     { say "$pal: a refused commit is not reported"; exit 1; }
   say "$pal: a refused commit is reported"
 done
-(ulimit -v 262144) 2> /dev/null || cannot_run "out of memory: this host takes no limit on address space"
-mkdir -p "$work/grow"
-cat > "$work/grow/Main.idr" <<'IDRIS'
+build_text grow <<'IDRIS'
 module Main
 
 import Prelude
@@ -26,20 +19,26 @@ build : Int -> List Int -> List Int
 build 0 acc = acc
 build n acc = build (n - 1) (n :: acc)
 
-total_ : List Int -> Int -> Int
-total_ [] acc = acc
-total_ (x :: xs) acc = total_ xs (acc + x)
-
 main : IO ()
-main = printLn (total_ (build 100000000 []) 0)
+main = printLn (length (build 100000000 []))
 IDRIS
-compile_program "$work/grow/Main.idr" grow
-if [ "$compiled" -ne 0 ]; then
-  say "out of memory: the program does not compile"
-  show "$work/compile.out" "$work/compile.err"
-  exit 0
-fi
-(ulimit -v 262144 && bounded "$work/grow/build/exec/grow") < /dev/null > /dev/null 2> "$work/grow.err"
-status=$?
-say "out of memory: status $status"
-[ "$status" = 111 ] || show "$work/grow.err"
+set --
+limit='ulimit -v 262144'
+# macOS takes no such limit. There mprotect itself refuses past 256 MiB.
+(eval "$limit") 2> /dev/null || {
+  limit=:
+  set -- env DYLD_INSERT_LIBRARIES="$work/refuse.dylib"
+  "$llvm_bin/clang" --target="$triple" -O2 -dynamiclib -o "$work/refuse.dylib" -x c - <<'C' || exit 1
+#include <errno.h>
+#include <sys/mman.h>
+static size_t given;
+static int refuse(void *p, size_t n, int prot) {
+  if ((prot & PROT_WRITE) && (given += n) > 256 << 20) return errno = ENOMEM, -1;
+  return mprotect(p, n, prot);
+}
+__attribute__((used, section("__DATA,__interpose"))) static const void *swap[] = {(void *)refuse, (void *)mprotect};
+C
+}
+(eval "$limit" && bounded "$@" "$work/grow/build/exec/prog") < /dev/null > "$work/grow.out" 2>&1
+say "out of memory: status $?"
+cat "$work/grow.out"

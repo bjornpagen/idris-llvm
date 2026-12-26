@@ -1,3 +1,4 @@
 pal_posix: a refused commit is reported
 pal_apple: a refused commit is reported
 out of memory: status 111
+prog: fatal: out of memory

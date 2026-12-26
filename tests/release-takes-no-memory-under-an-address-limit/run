@@ -10,22 +10,17 @@
 # fresh comb has. In the first the small cell is each node's first field,
 # so a release frees it before the rest and waits on one cell at a time;
 # in the second it is the second field, so a release that kept its waiting
-# cells on a stack would hold all two million at once. Under the least
-# address-space limit the first runs in, found by halving, and a few MiB
-# above it, the second runs to its end too: its release needs no more than
-# the cells it frees. Whether the host takes a limit on address space is
-# asked of the host; one that takes none (macOS) cannot run this.
+# cells on a stack would hold all two million at once. In the least memory
+# the first runs in, found by halving, and a few MiB above it, the second
+# runs to its end too: its release needs no more than the cells it frees.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-(ulimit -v 1048576) 2> /dev/null || cannot_run "this host takes no limit on address space"
-say "host: takes a limit on address space"
 
 levels=2000000
 
 # comb NAME NODE SPINE: the program NAME whose comb's node is NODE (over
 # `acc`, the rest, and `small`) and whose first node's match is SPINE.
 comb() {
-  mkdir -p "$work/$1"
-  cat > "$work/$1/Main.idr" <<IDRIS
+  build_text "$1" <<IDRIS
 module Main
 
 import Prelude
@@ -45,18 +40,17 @@ main = do
     K _ => putStrLn "a leaf"
     $3 => putStrLn "a comb"
 IDRIS
-  compile_program "$work/$1/Main.idr" prog
-  if [ "$compiled" -ne 0 ]; then
-    say "$1: compile exit $compiled"
-    show "$work/compile.out" "$work/compile.err"
-    exit 0
-  fi
 }
 
-# under NAME KIB: NAME's run under an address-space limit of KIB KiB; its
-# status.
+# under NAME KIB: NAME's run in KIB KiB: under that limit on address space,
+# or, where the host takes none (macOS), by the most memory it held.
 under() {
-  (ulimit -v "$2" && echo "$levels" | bounded "$work/$1/build/exec/prog") > "$work/$1.out" 2> "$work/$1.err"
+  if (ulimit -v 1048576) 2> /dev/null; then
+    (ulimit -v "$2" && echo "$levels" | bounded "$work/$1/build/exec/prog") > "$work/$1.out" 2> "$work/$1.err"
+  else
+    echo "$levels" | peak_memory "$work/$1.kib" "$work/$1/build/exec/prog" > "$work/$1.out" 2> "$work/$1.err" &&
+      [ "$(cat "$work/$1.kib")" -le "$2" ]
+  fi
 }
 
 comb small-first 'N small acc' 'N _ _'
@@ -75,9 +69,8 @@ while [ $((high - low)) -gt 1024 ]; do
   mid=$(((low + high) / 2))
   if under small-first "$mid"; then high=$mid; else low=$mid; fi
 done
-under small-first "$high"
-say "small-first: status $?, prints $(cat "$work/small-first.out")"
-under small-second $((high + 4096))
-say "small-second, 4 MiB above that: status $?, prints $(cat "$work/small-second.out")"
-[ -s "$work/small-second.err" ] && show "$work/small-second.err"
-exit 0
+for name in small-first small-second; do
+  under "$name" $((high + 4096))
+  say "$name: status $?, prints $(cat "$work/$name.out")"
+  show "$work/$name.err"
+done

@@ -31,14 +31,7 @@ say "host: holds a command it runs to a memory limit of $limit bytes"
 # under NAME MAIN: the program MAIN (its Main.idr's text) built and run in
 # a scope held to the limit; its name, status and stdout, and its stderr.
 under() {
-  mkdir -p "$work/$1"
-  printf '%s\n' "$2" > "$work/$1/Main.idr"
-  compile_program "$work/$1/Main.idr" prog
-  if [ "$compiled" -ne 0 ]; then
-    say "$1: compile exit $compiled"
-    show "$work/compile.out" "$work/compile.err"
-    return
-  fi
+  say "$2" | build_text "$1" || exit 1
   limited "$work/$1/build/exec/prog" < /dev/null > "$work/$1.out" 2> "$work/$1.err"
   say "$1: status $?, prints $(paste -s -d ' ' "$work/$1.out")"
   sed 's/^/  stderr | /' "$work/$1.err"

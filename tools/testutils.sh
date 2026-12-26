@@ -99,6 +99,15 @@ compile_program() {
   compiled=$?
 }
 
+# build_text NAME: the program on standard input, compiled to
+# $work/NAME/build/exec/prog. A compiler that refuses it ends the script.
+build_text() {
+  mkdir -p "$work/$1"
+  cat > "$work/$1/Main.idr"
+  compile_program "$work/$1/Main.idr" prog
+  [ "$compiled" -eq 0 ] || { say "$1: compile exit $compiled"; show "$work/compile.out" "$work/compile.err"; exit 1; }
+}
+
 # run_program NAME PROGRAM INPUT: its exit status in $ran, its streams in
 # NAME.out and NAME.err.
 run_program() {

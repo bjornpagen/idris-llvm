@@ -1,3 +1,2 @@
-host: takes a limit on address space
 small-first: status 0, prints a comb
-small-second, 4 MiB above that: status 0, prints a comb
+small-second: status 0, prints a comb
