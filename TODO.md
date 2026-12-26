@@ -26,5 +26,3 @@ raise one.
    finishes does what was asked of it, that the rules `UOp.Pass.Rewrite` applies
    preserve what a program does, faults included, and that the evaluator's memory
    checks at each step add up to no leak over a whole program.
-5. **Evaluator values.** `Eval.Val` is untyped, so the evaluator checks value
-   tags at run time. Index it by `Ty`.
