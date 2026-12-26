@@ -4,16 +4,12 @@
 module Array.Device.Graph
 
 import Array.ML.Ops
-import Data.List
 import Data.Vect
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
-import UOp.Module
 import UOp.Op
 import public UOp.Schedule.Apply
-import UOp.Schedule.Spec
-import UOp.Typed
 import UOp.Types
 
 %default total
@@ -54,11 +50,13 @@ rowGraph nm rows x action =
     build : UOpId -> RowBody -> UOpId -> BuildM (UOpId, List RegionNode)
     build src body m = do
        n <- extent x.cols rootId
-       rs <- if x.rowStride == x.cols then pure n.ref else rootNat x.rowStride
+       let samePitch = x.rowStride == x.cols
+           directColumn = x.offset == 0 && x.colStride == 1
+       rs <- if samePitch then pure n.ref else rootNat x.rowStride
        (row ** idx) <- gridAxis
        let i = idx.counter
        (col ** j) <- gridAxis
-       ix <- if x.offset == 0 && x.colStride == 1
+       ix <- if directColumn
          then rowIndex col i rs j.counter
          else do
            [cs, off] <- rootDims [x.colStride, x.offset]
@@ -68,7 +66,8 @@ rowGraph nm rows x action =
        val <- loadValue TF32 col src ix
        (stmts, inner) <- case body of
          MapBody dst bits => do
-           out <- rowIndex col i n.ref j.counter
+           -- The fresh output uses i * n + j, irrespective of the source view.
+           out <- if samePitch && directColumn then pure ix else rowIndex col i n.ref j.counter
            store <- scaleInto col dst bits out val.ref
            (loop, children) <- globalRange row col n.ref j [val.ref, store] []
            pure (the (List UOpId) [loop], children)
