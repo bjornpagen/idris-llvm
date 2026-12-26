@@ -937,18 +937,22 @@ recover ledger trial handler
               | Left err => handler err
          pure res
 
-isWritten : (Int, (FC, Name)) -> Bool
-isWritten (_, _, n) = isUserName n
+isWritten : {auto c : Ref Ctxt Defs} -> (Int, (FC, Name)) -> Core Bool
+isWritten (i, _) = do
+  Just (Hole _ WrittenGoal) <- lookupDefExact (Resolved i) (gamma !(get Ctxt))
+    | _ => pure False
+  pure True
 
 -- An unsolved implicit is an error once no written hole left with it is
 -- open: until then, filling that hole may still solve it.
 export
-checkDelayedHoles : {auto u : Ref UST UState} ->
+checkDelayedHoles : {auto u : Ref UST UState} -> {auto c : Ref Ctxt Defs} ->
                     Core (Maybe Error)
 checkDelayedHoles
     = do ust <- get UST
          let left = map (filter (\h => isJust (lookup (fst h) ust.holes))) ust.delayedHoles
-         pure $ case concat (reverse (filter (not . any isWritten) left)) of
+         missing <- filterM (\hs => not <$> anyM isWritten hs) left
+         pure $ case concat (reverse missing) of
                      [] => Nothing
                      hs => Just (UnsolvedHoles (map snd hs))
 
@@ -988,8 +992,8 @@ checkUserHolesAfter base now
          log "unify.unsolved" 10 $ "Unsolved guesses " ++ show gs
          List.traverse_ (checkValidHole base) gs
          hs <- toList <$> getCurrentHoles
-         when (now && not (isNil hs || any isWritten hs)) $
-              throw (UnsolvedHoles (map snd (nubBy nameEq hs)))
+         when (now && not (isNil hs)) $
+              unless !(anyM isWritten hs) (throw (UnsolvedHoles (map snd (nubBy nameEq hs))))
          -- Resolved by the end of the source file (`checkDelayedHoles`)
          unless (isNil hs) $ update UST { delayedHoles $= (hs ::) }
   where
@@ -1019,7 +1023,7 @@ dumpHole s n hole
                   logString s.topic n $
                     "?" ++ show (fullname gdef) ++ " : "
                         ++ show !(normaliseHoles defs Env.empty ty)
-                        ++ if implbind p then " (ImplBind)" else ""
+                        ++ (case p of ImplicitBinder => " (ImplBind)"; _ => "")
                         ++ if invertible gdef then " (Invertible)" else ""
              BySearch _ _ =>
                   logString s.topic n $

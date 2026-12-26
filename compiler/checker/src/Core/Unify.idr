@@ -580,21 +580,8 @@ patternSpine {vars} asVar = collect [<] VarSet.empty where
     if v `VarSet.elem` used then Nothing
        else collect (vs :< v) (VarSet.insert v used) xs
 
-{- Applying the pattern unification rule is okay if:
-   * Arguments are all distinct local variables
-   * The metavariable name doesn't appear in the unifying term
-   * The local variables which appear in the term are all arguments to
-     the metavariable application (not checked here, checked with the
-     result of `patternEnv`)
-
-   Return the subset of the environment used in the arguments
-   to which the metavariable is applied. If this environment is enough
-   to check the term we're unifying with, and that term doesn't use the
-   metavariable name, we can safely apply the rule.
-
-   Also, return the list of arguments the metavariable was applied to, to
-   make sure we use them in the right order when we build the solution.
--}
+-- Distinctness and argument order are checked here. The solution must
+-- subsequently pass the occurs check and shrink into precisely this scope.
 patternEnv : {auto c : Ref Ctxt Defs} -> {vars : _} ->
              List (Closure vars) ->
              Core (Maybe (newvars ** (List (Var newvars),
@@ -653,14 +640,14 @@ occursCheck fc env mode mname mref tm
 -- the solution term (the Var newvars)
 data IVars : Scope -> Scoped where
      INil : IVars Scope.empty newvars
-     ICons : Maybe (Var newvars) -> IVars vs newvars ->
+     ICons : Var newvars -> IVars vs newvars ->
              IVars (v :: vs) newvars
 
 Weaken (IVars vs) where
   weakenNs s INil = INil
-  weakenNs s (ICons t ts) = ICons (weakenNs @{MaybeWeaken} s t) (weakenNs s ts)
+  weakenNs s (ICons t ts) = ICons (weakenNs s t) (weakenNs s ts)
 
-getIVars : IVars vs ns -> List (Maybe (Var ns))
+getIVars : IVars vs ns -> List (Var ns)
 getIVars INil = []
 getIVars (ICons v vs) = v :: getIVars vs
 
@@ -670,26 +657,46 @@ export
 letUsed : FC -> (x : Name) -> Binder (Term vars) -> Term (x :: vars) -> Term vars
 letUsed fc x b sc = fromMaybe (Bind fc x b sc) (shrink sc (Drop Refl))
 
--- Instantiate a metavariable by binding the variables in 'newvars'
--- and returning the term
--- If the type of the metavariable doesn't have enough arguments, fail, because
--- this wasn't valid for pattern unification
+-- A written goal is an obligation of its author. Two importers choosing
+-- different solutions would make incompatible equations provable by Refl.
+assignable : Context -> Int -> GlobalDef -> Bool
+assignable ctx i def = i >= ctx.firstEntry && case def.definition of
+  Hole _ WrittenGoal => False
+  Hole _ _ => True
+  PMDef info _ _ => case info.holeInfo of
+    SolvedHole _ => True
+    _ => False
+  _ => False
+
+data Assignment : (0 ctx : Context) -> Int -> Type where
+  LocalMeta : (def : GlobalDef) -> (0 ok : assignable ctx i def = True) -> Assignment ctx i
+
+assignment : (ctx : Context) -> (i : Int) -> Core (Maybe (Assignment ctx i))
+assignment ctx i = do
+  Just def <- lookupCtxtExactById i ctx | Nothing => pure Nothing
+  pure (permit def)
+  where
+    permit : GlobalDef -> Maybe (Assignment ctx i)
+    permit def with (assignable ctx i def) proof ok
+      _ | True = Just (LocalMeta def ok)
+      _ | False = Nothing
+
 tryInstantiate : {auto c : Ref Ctxt Defs} ->
               {auto u : Ref UST UState} ->
               {vars, newvars : _} ->
               FC -> UnifyInfo -> Env Term vars -> (dots : Bool) -> -- whether they stay
-              (metavar : Name) -> (mref : Int) -> (numargs : Nat) ->
-              (mdef : GlobalDef) ->
+              (mref : Int) -> (numargs : Nat) -> Assignment ctx mref ->
               List (Var newvars) -> -- Variable each argument maps to
               Term vars -> -- original, just for error message
               Term newvars -> -- shrunk environment
               Core Bool -- postpone if the type is yet unknown
-tryInstantiate {newvars} loc mode env dots mname mref num mdef locs otm tm
+tryInstantiate {newvars} loc mode env dots mref num (LocalMeta mdef _) locs otm tm
     = do logTerm "unify.instantiate" 5 ("Instantiating in " ++ show newvars) tm
          case fullname mdef of
               PV pv pi => throw (PatternVariableUnifies loc (getLoc otm) env (PV pv pi) otm)
               _ => pure ()
          defs <- get Ctxt
+         let mname = mdef.fullname
          let mty = mdef.type
          -- The binders the solution abstracts, one Pi for each variable
          -- it maps, as the type opens them where it computes a function
@@ -738,7 +745,7 @@ tryInstantiate {newvars} loc mode env dots mname mref num mdef locs otm tm
     aliasable : GlobalDef -> Bool
     aliasable def
         = invertible def && case definition def of
-                                 Hole _ flags => not (implbind flags)
+                                 Hole _ Inference => True
                                  BySearch {} => True
                                  Guess {} => True
                                  Delayed => True
@@ -772,9 +779,7 @@ tryInstantiate {newvars} loc mode env dots mname mref num mdef locs otm tm
 
     updateIVar : forall vs, newvars . IVars vs newvars -> Var newvars ->
                  Maybe (Var vs)
-    updateIVar (ICons Nothing rest) new
-        = later <$> updateIVar rest new
-    updateIVar (ICons (Just old) rest) new
+    updateIVar (ICons old rest) new
         = if new == old
              then Just first
              else later <$> updateIVar rest new
@@ -790,7 +795,7 @@ tryInstantiate {newvars} loc mode env dots mname mref num mdef locs otm tm
         = pure $ Meta fc n i !(traverse (updateIVars ivs) args)
     updateIVars {vs} ivs (Bind fc x b sc)
         = do b' <- updateIVarsB ivs b
-             sc' <- updateIVars (ICons (Just first) (weaken ivs)) sc
+             sc' <- updateIVars (ICons first (weaken ivs)) sc
              Just (Bind fc x b' sc')
       where
         updateIVarsPi : {vs, newvars : _} ->
@@ -839,11 +844,11 @@ tryInstantiate {newvars} loc mode env dots mname mref num mdef locs otm tm
             IVars vs newvars -> Term newvars -> Abstracted vs ->
             Core (Maybe (Term vs))
     mkDef (v :: vs) vars soln (AbstractsPi bfc x fc c info sc)
-       = do sc' <- mkDef vs (ICons (Just v) vars) soln sc
+       = do sc' <- mkDef vs (ICons v vars) soln sc
             pure $ (Bind bfc x (Lam fc c info (Erased bfc Placeholder)) <$> sc')
     mkDef [] vars soln _
        = do let Just soln' = updateIVars vars soln
-                | Nothing => ufail loc ("Can't make solution for " ++ show mname
+                | Nothing => ufail loc ("Can't make solution for " ++ show mdef.fullname
                                            ++ " " ++ show (getIVars vars, soln))
             pure (Just soln')
     mkDef _ _ _ _ = pure Nothing
@@ -857,15 +862,10 @@ updateSolution : {vars : _} ->
                  Env Term vars -> Term vars -> Term vars -> Core Bool
 updateSolution env (Meta fc mname idx args) soln
     = do defs <- get Ctxt
-         case patternEnvTm args of
-              Nothing => pure False
-              Just (newvars ** (locs, submv)) =>
-                  case shrink soln submv of
-                       Nothing => pure False
-                       Just stm =>
-                          do Just hdef <- lookupCtxtExact (Resolved idx) (gamma defs)
-                                  | Nothing => throw (InternalError "Can't happen: no definition")
-                             tryInstantiate fc inTerm env (isJust !(openDots <$> get UST)) mname idx (length args) hdef locs soln stm
+         Just site <- assignment defs.gamma idx | Nothing => pure False
+         let Just (newvars ** (locs, submv)) = patternEnvTm args | Nothing => pure False
+         let Just stm = shrink soln submv | Nothing => pure False
+         tryInstantiate fc inTerm env (isJust !(openDots <$> get UST)) idx (length args) site locs soln stm
 updateSolution env metavar soln
     = pure False
 
@@ -883,14 +883,6 @@ solveIfUndefined env (Erased _ (Dotted metavar)) soln
   = solveIfUndefined env metavar soln
 solveIfUndefined env metavar soln
     = pure False
-
-isDefInvertible : {auto c : Ref Ctxt Defs} ->
-                  FC -> Int -> Core Bool
-isDefInvertible fc i
-    = do defs <- get Ctxt
-         Just gdef <- lookupCtxtExact (Resolved i) (gamma defs)
-              | Nothing => throw (UndefinedName fc (Resolved i))
-         pure (invertible gdef)
 
 -- What a pair of terms that does not convert becomes: a constraint
 -- postponed until more is known, or an error.
@@ -1000,7 +992,7 @@ mutual
       = do defs <- get Ctxt
            Just mdef <- lookupCtxtExact (Resolved i) (gamma defs)
                 | Nothing => throw (UndefinedName nfc mname)
-           let inv = isPatName n || invertible mdef
+           let inv = isPatName n || (assignable defs.gamma i mdef && invertible mdef)
            if inv
               then recover [] (unifyInvertible sides (lower mode) loc env mname mref margs margs'
                                                !(nfClosed defs env mdef.type) margs2 (NApp nfc (NMeta n i margs2)) args2')
@@ -1035,44 +1027,17 @@ mutual
               else postponeS sides loc mode "Not in pattern fragment" env
                              x tm
 
-  solveHole : {auto c : Ref Ctxt Defs} ->
-              {auto u : Ref UST UState} ->
-              {newvars, vars : _} ->
-              FC -> UnifyInfo -> Env Term vars ->
-              (metaname : Name) -> (metaref : Int) ->
-              -- The hole's definition, as the caller found it
-              (hdef : GlobalDef) ->
-              (margs : List (Closure vars)) ->
-              (margs' : List (Closure vars)) ->
-              List (Var newvars) ->
-              Thin newvars vars ->
-              (solfull : Term vars) -> -- Original solution
-              (soln : Term newvars) -> -- Solution with shrunk environment
-              (solnf : NF vars) ->
-              Core (Maybe UnifyResult)
-  solveHole loc mode env mname mref hdef margs margs' locs submv solfull stm solnf
+  solveHole : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+              {newvars, vars : _} -> FC -> UnifyInfo -> Env Term vars ->
+              (mref : Int) -> Assignment ctx mref -> Nat -> List (Var newvars) ->
+              Term vars -> Term newvars -> NF vars -> Core (Maybe UnifyResult)
+  solveHole loc mode env mref site arity locs solfull stm solnf
       = do ust <- get UST
-           -- if the terms are the same, this isn't a solution
-           -- but they are already unifying, so just return
-           if solutionHeadSame solnf || inNoSolve mref (noSolve ust)
+           if solutionHeadSame solnf || isJust (IntMap.lookup mref ust.noSolve)
               then pure $ Just success
-              else -- Rather than doing the occurs check here immediately,
-                   -- we'll wait until all metavariables are resolved, and in
-                   -- the meantime look out for cycles when normalising (which
-                   -- is cheap enough because we only need to look out for
-                   -- metavariables)
-                   do progress <- tryInstantiate loc mode env (isJust ust.openDots) mname mref (length margs) hdef locs solfull stm
+              else do progress <- tryInstantiate loc mode env (isJust ust.openDots) mref arity site locs solfull stm
                       pure $ toMaybe progress solvedHole
     where
-      inNoSolve : Int -> IntMap () -> Bool
-      inNoSolve i ns
-          = case lookup i ns of
-                 Nothing => False
-                 Just _ => True
-
-      -- Only need to check the head metavar is the same, we've already
-      -- checked the rest if they are the same (and we couldn't instantiate it
-      -- anyway...)
       solutionHeadSame : NF vars -> Bool
       solutionHeadSame (NApp _ (NMeta _ shead _) _) = shead == mref
       solutionHeadSame _ = False
@@ -1094,6 +1059,10 @@ mutual
                   (NApp loc (NMeta mname mref margs) $ map (EmptyFC,) margs') tmnf
   unifyHole sides mode loc env fc mname mref margs margs' tmnf
       = do defs <- get Ctxt
+           Just site@(LocalMeta hdef _) <- assignment defs.gamma mref
+             | Nothing => postponePatVar sides mode loc env mname mref margs margs' tmnf
+           let Hole _ _ = definition hdef
+             | _ => postponePatVar sides mode loc env mname mref margs margs' tmnf
            let args = if isNil margs' then margs else margs ++ margs'
            logC "unify.hole" 10
                    (do args' <- traverse (evalClosureCleared defs) args
@@ -1103,21 +1072,11 @@ mutual
                               " with " ++ show qtm)
            case !(patternEnv args) of
                 Nothing =>
-                  do Just hdef <- lookupCtxtExact (Resolved mref) (gamma defs)
-                        | _ => postponePatVar sides mode loc env mname mref margs margs' tmnf
-                     let Hole _ _ = definition hdef
-                        | _ => postponePatVar sides mode loc env mname mref margs margs' tmnf
                      if invertible hdef
                         then unifyHoleApp sides mode loc env mname mref margs margs' tmnf
                         else postponePatVar sides mode loc env mname mref margs margs' tmnf
                 Just (newvars ** (locs, submv)) =>
-                  do Just hdef <- lookupCtxtExact (Resolved mref) (gamma defs)
-                         | _ => postponePatVar sides mode loc env mname mref margs margs' tmnf
-                     let Hole _ _ = definition hdef
-                         | _ => postponeS sides loc mode "Delayed hole" env
-                                          (NApp loc (NMeta mname mref margs) $ map (EmptyFC,) margs')
-                                          tmnf
-                     tm <- quoteWithin ReturnsReducing defs.options.elabDirectives.nfThreshold
+                  do tm <- quoteWithin ReturnsReducing defs.options.elabDirectives.nfThreshold
                                        defs env tmnf (quote defs env tmnf)
                      Just tm <- occursCheck loc env mode mname mref tm
                          | _ => postponeS sides loc mode "Occurs check failed" env
@@ -1126,9 +1085,7 @@ mutual
 
                      let solveOrElsePostpone : Term newvars -> Core UnifyResult
                          solveOrElsePostpone stm = do
-                           mbResult <- solveHole fc mode env mname mref hdef
-                                                 margs margs' locs submv
-                                                 tm stm tmnf
+                           mbResult <- solveHole fc mode env mref site (length margs) locs tm stm tmnf
                            flip fromMaybe (pure <$> mbResult) $
                              postponeS sides loc mode "Can't instantiate" env
                                        (NApp loc (NMeta mname mref margs) $ map (EmptyFC,) margs') tmnf
@@ -1189,16 +1146,9 @@ mutual
                   FC -> Name -> Int -> List (Term vs) -> Core Bool
       pruneMeta env th fc n i args
           = do defs <- get Ctxt
-               Just gdef <- lookupCtxtExact (Resolved i) (gamma defs)
+               Just (LocalMeta gdef _) <- assignment defs.gamma i
                     | Nothing => pure False
-               -- the elaborator's own, not a hole the programmer named or
-               -- one that stands for a name bound implicitly
-               let Hole _ flags = definition gdef
-                    | _ => pure False
-               let MN _ _ = dropNS n
-                    | _ => pure False
-               let False = implbind flags
-                    | True => pure False
+               let Hole _ Inference = definition gdef | _ => pure False
                let (kept, dropped@(_ :: _)) = partition (\a => isJust (shrink a th)) args
                     | _ => pure False
                let True = all (isPatternVar env) dropped
@@ -1215,7 +1165,7 @@ mutual
                     | Nothing => pure False
                n' <- genMVName (dropNS n)
                (_, ptm) <- newMeta fc (multiplicity gdef) kenv n' kty
-                                   (Hole (length kenv) flags) True
+                                   (Hole (length kenv) Inference) True
                logTerm "unify.hole" 10 ("Pruning " ++ show n ++ " to") (thin ptm uth)
                res <- unify (lower mode) fc env (Meta fc n i args) (thin ptm uth)
                pure (isNothing (constraints res))
@@ -1347,8 +1297,10 @@ mutual
                                        (NApp yfc (NLocal yr y yp) yargs)
   -- If they're both holes, solve the one with the bigger context
   unifyBothApps mode loc env xfc (NMeta xn xi xargs) xargs' yfc (NMeta yn yi yargs) yargs'
-      = do invx <- isDefInvertible loc xi
-           if xi == yi && (invx || umode mode == InSearch)
+      = do defs <- get Ctxt
+           Just xd <- lookupCtxtExactById xi defs.gamma | Nothing => throw (UndefinedName loc (Resolved xi))
+           let flex = assignable defs.gamma xi xd
+           if xi == yi && flex && (xd.invertible || umode mode == InSearch)
                                -- Invertible, (from auto implicit search)
                                -- so we can also unify the arguments.
               then unifyArgs mode loc env (xargs ++ map snd xargs')
@@ -1361,7 +1313,10 @@ mutual
                       let xbigger = xlocs > ylocs
                                       || (xlocs == ylocs &&
                                            length xargs' <= length yargs')
-                      if (xbigger || umode mode == InMatch) && not (pv xn)
+                      preferX <- if umode mode == InMatch then pure True
+                                   else if not flex || xbigger then pure flex
+                                   else isNothing <$> assignment defs.gamma yi
+                      if preferX && not (pv xn)
                         then unifyApp InOrder mode loc env xfc (NMeta xn xi xargs) xargs'
                                             (NApp yfc (NMeta yn yi yargs) yargs')
                         else unifyApp Swapped mode loc env yfc (NMeta yn yi yargs) yargs'
@@ -1749,10 +1704,10 @@ setInvertible : {auto c : Ref Ctxt Defs} ->
                 FC -> Name -> Core ()
 setInvertible fc n
     = do defs <- get Ctxt
-         Just gdef <- lookupCtxtExact n (gamma defs)
+         Just (idx, gdef) <- lookupCtxtExactI n (gamma defs)
               | Nothing => throw (UndefinedName fc n)
-         unless (invertible gdef) $
-           do i <- addDef n ({ invertible := True } gdef)
+         when (assignable defs.gamma idx gdef && not (invertible gdef)) $
+           do i <- addDef (Resolved idx) ({ invertible := True } gdef)
               madeInvertible i
 
 public export
@@ -2054,9 +2009,9 @@ giveUpConstraints
         = do defs <- get Ctxt
              case !(lookupDefExact (Resolved hid) (gamma defs)) of
                   Just (BySearch {}) =>
-                         updateDef (Resolved hid) (const (Just (Hole 0 (holeInit False))))
+                         updateDef (Resolved hid) (const (Just (Hole 0 Inference)))
                   Just (Guess {}) =>
-                         updateDef (Resolved hid) (const (Just (Hole 0 (holeInit False))))
+                         updateDef (Resolved hid) (const (Just (Hole 0 Inference)))
                   _ => pure ()
 
 ||| Checks each expression a left-hand side has where no pattern can stand

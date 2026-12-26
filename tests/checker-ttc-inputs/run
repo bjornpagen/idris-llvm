@@ -109,6 +109,27 @@ refusal() {
   cat "$log" >&2
   failed=1
 }
+# Two importers assigning different answers could compose the two Refls
+# into Z = S Z. Exercise the installed interface, then fill the goal.
+mkdir "$tmp/producer" "$tmp/readers"
+printf '%s\n' 'package openvalue' 'version = 0.1.0' 'depends = base' 'modules = Producer' > "$tmp/producer/openvalue.ipkg"
+for answer in '?missing' 'S Z'; do
+  printf '%s\n' 'module Producer' '%default total' 'public export' 'value : Nat' "value = $answer" > "$tmp/producer/Producer.idr"
+  require_success compile --prefix "$tmp/lib" --package-path "$stdlib" --install-pkg "$tmp/producer/openvalue.ipkg"
+  for rhs in 'Producer.value' Z 'S Z'; do
+    printf '%s\n' 'module Reader' 'import Producer' '%default total' \
+      "0 proofOfValue : Producer.value = $rhs" 'proofOfValue = Refl' > "$tmp/readers/Reader.idr"
+    set -- --prefix "$tmp/lib" --package-path "$stdlib" -p openvalue --check "$tmp/readers/Reader.idr"
+    if [ "$rhs" = Producer.value ] || [ "$rhs" = "$answer" ]; then
+      require_success compile "$@"
+    else
+      refusal "goal-$answer-$rhs" 3 'While processing right hand side of proofOfValue' compile "$@"
+    fi
+  done
+done
+printf '%s\n' 'module Same' '%default total' 'value : Nat' 'value = ?missing' \
+  '0 proofOfValue : Same.value = Z' 'proofOfValue = Refl' > "$tmp/readers/Same.idr"
+refusal local-goal 3 'While processing right hand side of proofOfValue' compile --prefix "$prefix" --check "$tmp/readers/Same.idr"
 reject() {
   label=$1
   shift

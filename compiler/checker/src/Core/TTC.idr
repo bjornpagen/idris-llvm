@@ -1365,7 +1365,9 @@ frozenDefinition gam _ (TCon arity parampos detpos u ms datacons dets)
                           putNatural (length ms); traverse_ (writeFull gam) ms
                           toBuf datacons'
                           toBuf dets
-frozenDefinition gam _ (Hole locs p) = pure (pure (do tag 6; toBuf locs; toBuf (implbind p)))
+frozenDefinition gam _ (Hole locs Inference) = pure (pure (do tag 6; toBuf locs))
+frozenDefinition gam _ (Hole locs ImplicitBinder) = pure (pure (do tag 12; toBuf locs))
+frozenDefinition gam _ (Hole locs WrittenGoal) = pure (pure (do tag 13; toBuf locs))
 frozenDefinition gam _ (BySearch c n) = pure (pure (do tag 7; toBuf c; writeFull gam n))
 frozenDefinition gam _ ImpBind = pure (pure (tag 9))
 frozenDefinition gam _ Context.Delayed = pure (pure (tag 10))
@@ -1389,9 +1391,9 @@ readDefinition r a
            3 => [| ForeignDef fromBuf fromBuf |]
            4 => [| DCon fromBuf fromBuf fromBuf |]
            5 => [| TCon fromBuf fromBuf fromBuf fromBuf (readCounted (refName r)) fromBuf fromBuf |]
-           6 => do l <- fromBuf
-                   p <- fromBuf
-                   pure (Hole l (holeInit p))
+           6 => pure (Hole !fromBuf Inference)
+           12 => pure (Hole !fromBuf ImplicitBinder)
+           13 => pure (Hole !fromBuf WrittenGoal)
            7 => [| BySearch fromBuf (refName r) |]
            8 => do tm <- Stored.decode zero <$> readRoot a zero
                    [| Guess (pure tm) fromBuf fromBuf |]

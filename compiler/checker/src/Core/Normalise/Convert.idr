@@ -192,6 +192,8 @@ mutual
       quickConvHead (NRef _ n) (NRef _ n')
           = if n == n' then pure True else isJust <$> bothLocal defs n n'
       quickConvHead (NMeta _ i _) (NMeta _ i' _) = pure $ i == i'
+      quickConvHead (NMeta _ i _) (NRef _ n) = pure $ getNameID n defs.gamma == Just i
+      quickConvHead (NRef _ n) (NMeta _ i _) = pure $ getNameID n defs.gamma == Just i
       quickConvHead _ _ = pure False
 
       quickConvArg : NF vars -> NF vars -> Core Bool
@@ -431,6 +433,13 @@ mutual
     convGen ask q defs env tmx@(NBind fc x b@(Lam {}) _) tmy = convGen ask q defs env tmx (etaExpanded fc x b env tmy)
     convGen ask q defs env tmx tmy@(NBind fc y b@(Lam {}) _) = convGen ask q defs env (etaExpanded fc y b env tmx) tmy
 
+    -- A written goal, where it stands and by its name, is one function: the
+    -- variables it was written under are the name's first arguments.
+    convGen ask q defs env (NApp _ (NMeta _ i under) args) (NApp _ (NRef _ n) args')
+        = if getNameID n defs.gamma == Just i
+             then allConv ask q defs env id (under ++ map snd args) (map snd args')
+             else pure False
+    convGen ask q defs env x@(NApp _ (NRef {}) _) y@(NApp _ (NMeta {}) _) = convGen ask q defs env y x
     convGen ask q defs env (NApp _ val args) (NApp _ val' args')
         = case (if !(chkConvHead ask q defs env val val') then checkSpine snd args args' else Nothing) of
                Just [] => pure True

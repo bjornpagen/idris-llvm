@@ -297,7 +297,7 @@ settleArg rig elabinfo env fc idx metaval argv (tm, gty)
                   else pure tm
          when (onLHS $ elabMode elabinfo) $
              -- reset hole and redo it with the unexpanded definition
-             do updateDef (Resolved idx) (const (Just (Hole 0 (holeInit False))))
+             do updateDef (Resolved idx) (const (Just (Hole 0 Inference)))
                 ignore $ solveIfUndefined env metaval argv
          -- Mark for reduction when we finish elaborating
          updateDef (Resolved idx)

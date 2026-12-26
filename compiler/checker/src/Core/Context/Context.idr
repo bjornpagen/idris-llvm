@@ -66,14 +66,7 @@ defaultFlags : TypeFlags
 defaultFlags = MkTypeFlags False False
 
 public export
-record HoleFlags where
-  constructor MkHoleFlags
-  implbind : Bool -- stands for an implicitly bound name
-  precisetype : Bool -- don't generalise multiplicities when instantiating
-
-export
-holeInit : Bool -> HoleFlags
-holeInit b = MkHoleFlags b False
+data HoleOrigin = Inference | ImplicitBinder | WrittenGoal
 
 ||| A stored case tree's term: its root in the definition's arena, and the
 ||| term it decodes to, kept from the first time an evaluation reaches it,
@@ -182,7 +175,7 @@ data Def : Type where
            Def
     Hole : (numlocs : Nat) -> -- Number of locals in scope at binding point
                               -- (mostly to help display)
-           HoleFlags ->
+           HoleOrigin ->
            Def
     BySearch : RigCount -> (defining : Name) -> Def
     -- Constraints are integer references into the current map of
@@ -239,7 +232,9 @@ Show Def where
   show (ForeignDef a cs) = "<foreign def with arity " ++ show a ++
                            " " ++ show cs ++">"
   show (Builtin {arity} _) = "<builtin with arith " ++ show arity ++ ">"
-  show (Hole _ p) = "Hole" ++ if implbind p then " [impl]" else ""
+  show (Hole _ ImplicitBinder) = "Hole [impl]"
+  show (Hole _ WrittenGoal) = "Goal"
+  show (Hole _ Inference) = "Hole"
   show (BySearch c def) = "Search in " ++ show def
   show (Guess tm _ cs) = "Guess " ++ show tm ++ " when " ++ show cs
   show (UniverseLevel i) = "Universe level #" ++ show i

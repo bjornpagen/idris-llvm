@@ -295,7 +295,7 @@ mkArgs fc rigc env (NBind nfc x (Pi fc' c p ty) sc)
          argTy <- quoteCleared defs env ty
          let argRig = rigMult rigc c
          (idx, arg) <- newMeta fc' argRig env nm argTy
-                               (Hole (length env) (holeInit False)) False
+                               (Hole (length env) Inference) False
          setInvertible fc (Resolved idx)
          (rest, restTy) <- mkArgs fc rigc env
                               !(applyScope defs sc (toClosure defaultOpts env arg))
@@ -790,16 +790,11 @@ concreteDets {vars} fc defaults env top pos dets (arg :: args)
     concrete defs (NDCon nfc n t a args) atTop
         = do traverse_ (\ parg => do argnf <- evalClosure defs parg
                                      concrete defs argnf False) (openFields (map snd args))
-    concrete defs (NApp _ (NMeta n i _) _) True
-        = do Just (Hole _ b) <- lookupDefExact n (gamma defs)
-                  | _ => throw (DeterminingArg fc n i Env.empty top)
-             unless (implbind b) $
-                  throw (DeterminingArg fc n i Env.empty top)
-    concrete defs (NApp _ (NMeta n i _) _) False
-        = do Just (Hole _ b) <- lookupDefExact n (gamma defs)
-                  | def => throw (CantSolveGoal fc (gamma defs) Env.empty top Nothing)
-             unless (implbind b) $
-                  throw (CantSolveGoal fc (gamma defs) Env.empty top Nothing)
+    concrete defs (NApp _ (NMeta n i _) _) atTop
+        = do Just (Hole _ ImplicitBinder) <- lookupDefExact (Resolved i) defs.gamma
+                  | _ => if atTop then throw (DeterminingArg fc n i Env.empty top)
+                                  else throw (CantSolveGoal fc defs.gamma Env.empty top Nothing)
+             pure ()
     concrete defs tm atTop = pure ()
 
 checkConcreteDets : {vars : _} ->

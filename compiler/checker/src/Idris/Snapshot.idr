@@ -164,11 +164,9 @@ reportGoals : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
 reportGoals report = do
   defs <- get Ctxt
   for_ (IntMap.toList !getHoles) $ \(i, (fc, name)) =>
-    when (isUserName name) $ do
-      Just gd <- lookupCtxtExact (Resolved i) defs.gamma | Nothing => pure ()
-      case gd.definition of
-        Hole n flags => unless flags.implbind $ report fc name n gd.type
-        _ => pure ()
+    do Just gd <- lookupCtxtExact (Resolved i) defs.gamma | Nothing => pure ()
+       let Hole n WrittenGoal = gd.definition | _ => pure ()
+       report fc name n gd.type
 
 data Discovery = Declared (Maybe FileName) | Visiting | Settled
 data Work = Discover FC ModuleIdent | Finish PlannedMod
