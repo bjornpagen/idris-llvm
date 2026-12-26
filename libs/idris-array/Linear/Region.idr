@@ -86,12 +86,11 @@ forInt lo hi step tok = go lo hi tok
 ||| Run `step i tok` for every `i` from `hi - 1` down to `0` (descending).
 export %inline
 forIntDown : (hi : Int) -> (Int -> (1 _ : Tok r) -> Tok r) -> (1 _ : Tok r) -> Tok r
-forIntDown hi step tok = go (hi - 1) tok
+forIntDown hi step tok = go hi tok
   where
     go : Int -> (1 _ : Tok r) -> Tok r
-    go i t =
-      if i < 0 then t
-      else go (assert_smaller i (i - 1)) (step i t)
+    go end t = if end <= 0 then t
+               else let i = end - 1 in go (assert_smaller end i) (step i t)
 
 ||| Left-fold `step acc i tok` over `[lo, hi)` with zero `Nat` fuel overhead.
 export %inline
