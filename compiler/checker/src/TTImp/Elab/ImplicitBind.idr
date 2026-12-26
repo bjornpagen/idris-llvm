@@ -390,18 +390,16 @@ settlePolyConstraints cons
 -- What unification found of a pattern's parts, each part by its place
 -- among them; a part the clause wrote is no place of it.
 unifiedParts : List Unified -> Unified
-unifiedParts = InParts . placed 0
-  where
-    placed : Nat -> List Unified -> List (Nat, Unified)
-    placed i [] = []
-    placed i (InParts [] :: us) = placed (S i) us
-    placed i (u :: us) = (i, u) :: placed (S i) us
+unifiedParts us
+    = InParts [ (i, u) | (i, u) <- zip [0 .. length us] us
+                       , case u of { InParts [] => False; InParts (_ :: _) => True; Entirely => True } ]
 
 -- Where a pattern's holes for the arguments it leaves to unification
 -- (`marks`) stand, read before their solutions are put in place, along the
 -- parts the case tree splits a pattern into, from the function a left-hand
 -- side defines (`top`). Any other solved hole is read through its solution,
 -- past its binders: what waited for an argument further left stands as one.
+-- A delay's type no clause can write.
 unifiedIn : {auto c : Ref Ctxt Defs} ->
             (marks : List Name) -> (top : Bool) -> Term vars -> Core Unified
 unifiedIn marks top (Meta _ n i _)
@@ -420,7 +418,7 @@ unifiedIn marks top (Meta _ n i _)
     solution tm = unifiedIn marks top tm
 unifiedIn marks _ (As _ _ _ p) = unifiedIn marks False p
 unifiedIn marks _ (Erased _ (Dotted p)) = unifiedIn marks False p
-unifiedIn marks _ (TDelay _ _ ty v) = unifiedParts <$> traverse (unifiedIn marks False) [ty, v]
+unifiedIn marks _ (TDelay _ _ _ v) = pure (unifiedParts [Entirely, !(unifiedIn marks False v)])
 unifiedIn marks _ (Bind _ _ (Pi _ _ _ s) t)
     = pure (unifiedParts [!(unifiedIn marks False s), !(unifiedIn marks False t)])
 unifiedIn marks top tm
