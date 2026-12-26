@@ -12,6 +12,7 @@ import System.File
 import UOp.Arena
 import UOp.Emit.PTX
 import UOp.Op
+import UOp.Pass.Pipeline
 import UOp.Schedule.Contraction
 import UOp.Schedule.Legality
 import UOp.Schedule.Spec
@@ -24,7 +25,7 @@ import Workloads
 
 emitCase : (tier : PtxTier) -> WorkloadCase -> Either String String
 emitCase tier wc = do
-  vk <- verifySource (gpuProfileTarget (ptxProfile tier)) wc.kernel
+  vk <- mapFst show (verifySource (gpuProfileTarget (ptxProfile tier)) wc.kernel)
   spec <- mapFst show (planGpuKernel (ptxProfile tier) (request wc.expectation) vk)
   ready <- mapFst show (bindLaunch spec wc.buffers)
   let DispatchRun {} = boundGrid ready | _ => Left "nonempty workload was skipped"
@@ -32,14 +33,14 @@ emitCase tier wc = do
     DenseMma _ _ => do
       let x :: BufferArg key mode t (S bytes) :: rest = wc.buffers
             | _ => Left "matrix workload needs a nonempty RHS"
-      Left (PlanStorageError "buffer too small at slot 1") <-
+      Left (PlanStorageError (ShortBuffer (AtSlot 1))) <-
         pure (bindLaunch spec (x :: BufferArg key mode t bytes :: rest))
         | _ => Left "matrix RHS accepted with its last byte missing"
       Right ()
     _ => Right ()
   Left (PlanLegalityError (ErrUnknownPostCompile _)) <- pure (clearBoundLaunch ready unknownPostCompile)
     | _ => Left "missing compile facts did not block execution"
-  r <- emitPTX tier [boundSpec ready]
+  r <- mapFst show (emitPTX tier [boundSpec ready])
   let [binding] = r.bindingPlans | _ => Left "expected one binding"
   unless (binding.tier == tier && binding.entryName == spec.name && binding.blockDim == launchBlockDims spec.launch
           && binding.gridRule == launchGridRules spec.launch && binding.staticSharedBytes == spec.staticBill.staticSharedBytes
@@ -56,16 +57,16 @@ negative tier = do
       hw = gpuProfileTarget p
       product = denseProduct "refuse" (FixedRows 64) 64 32 PrecF16F32
       wrong = if tier == PtxSm86 then ProfPtxSm120a else ProfPtxSm86
-  vk <- verifySource hw (product RhsNormal relaxed 0)
+  vk <- mapFst show (verifySource hw (product RhsNormal relaxed 0))
   Left (PlanProfileError _) <- pure (planGpuKernel wrong ReqElement vk)
     | _ => Left "replayed a different device profile"
   for_ {b = ()} [RhsNormal, RhsTransposed] $ \layout =>
     for_ {b = ()} [fpContractStrict, {allowFma := False} relaxed, {allowReassoc := False} relaxed] $ \fp => do
-      strict <- verifySource hw (product layout fp 0)
+      strict <- mapFst show (verifySource hw (product layout fp 0))
       Left (PlanLegalityError ErrFpContractRequired) <- pure (planGpuKernel p ReqMatrixAuto strict)
         | _ => Left "product without both rights authorized contraction"
       Right ()
-  seeded <- verifySource hw (product RhsNormal relaxed 0x3ff0000000000000)
+  seeded <- mapFst show (verifySource hw (product RhsNormal relaxed 0x3ff0000000000000))
   Left (PlanLegalityError (ErrSeedForbiddenMma _)) <- pure (planGpuKernel p ReqMatrixAuto seeded)
     | _ => Left "seeded product authorized contraction"
   spec <- mapFst show (planGpuKernel p ReqMatrixAuto vk)
@@ -84,11 +85,11 @@ negative tier = do
   Left _ <- pure (parsePtxParamTy (TLArray 1 (TPacked4 P4E2M1))) | _ => Left "packed input interpreted as a scalar"
   Left _ <- pure (parsePtxScalarTy TF8E4M3) | _ => Left "raw FP8 interpreted as float"
   let Nothing = decideReduceTyping AcMax TF8E4M3 | _ => Left "FP8 maximum requires explicit decoding"
-  Left detail <- pure (verifySource hw badCast) | _ => Left "float cast accepted without finite evidence"
-  unless (isInfixOf "unproved finite input" detail) (Left detail)
+  Left (GraphPlan (ErrVerifyStage _ (ErrInFunction _ (ErrTypeMismatch _ (TCRUnprovedFinite _ _))))) <-
+    pure (verifySource hw badCast) | _ => Left "missing finite-input refusal for float cast"
   for_ badWarps $ \g => do
-    verified <- verifySource hw g
-    Left (PlanUnsupported "graph is not a valid warp reduction") <- pure (planGpuKernel p ReqWarpReduce verified)
+    verified <- mapFst show (verifySource hw g)
+    Left (PlanUnsupported WarpForm) <- pure (planGpuKernel p ReqWarpReduce verified)
       | _ => Left "unlicensed BF16 warp min/max"
     Right ()
   Right ()

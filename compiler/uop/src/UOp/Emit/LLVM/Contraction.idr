@@ -28,10 +28,10 @@ bound (BoundNat n) = show n
 
 -- Quoted LLVM identifiers preserve source names such as Signal.sum'.
 -- Object symbols must not contain a NUL or a target control prefix.
-dispatchName : String -> Either String String
+dispatchName : String -> Either KernelError String
 dispatchName name =
   let chars = unpack name in
-  if any (\c => ord c < 32) chars then Left "CPU kernel name contains a control character"
+  if any (\c => ord c < 32) chars then Left CpuSymbol
   else Right ("@\"" ++ concatMap escape chars ++ "_dispatch\"")
   where
     escape : Char -> String
@@ -298,9 +298,9 @@ arrayBody hw part action =
 ||| The caller supplies in-range views and fresh outputs. Disjoint calls
 ||| satisfy 0 <= begin <= end <= rows and share only immutable reads.
 export
-emitCpuContraction : VerifiedKernel -> List LaunchArg -> Either String String
+emitCpuContraction : VerifiedKernel -> List LaunchArg -> Either KernelError String
 emitCpuContraction verified args = do
-  Right hw <- pure (admitCpuProfile (hwTargetId (kernelTarget verified))) | Left err => Left (show err)
+  Right hw <- pure (admitCpuProfile (hwTargetId (kernelTarget verified))) | Left err => Left (CpuProfile err)
   let fg = verified.graph
   kernel <- planCpuKernel hw verified args
   name <- dispatchName fg.fnName

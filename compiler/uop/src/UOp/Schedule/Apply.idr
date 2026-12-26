@@ -491,7 +491,7 @@ arrayKernel nm rows ps f = fst (arrayBody nm rows ps (\args,m => map (\rs => (rs
 -- Only this builder owns the association between a graph, its operand
 -- identities and the two range sites. External graphs arrive unclassified.
 export
-data KernelSource = Incoming FnGraph | Generated FnGraph (Either String (ContractionDesc, Bits32, UOpId, UOpId))
+data KernelSource = Incoming FnGraph | Generated FnGraph (Either ContractionReject (ContractionDesc, Bits32, UOpId, UOpId))
 
 export generalKernel : FnGraph -> KernelSource
 generalKernel = Incoming
@@ -500,7 +500,7 @@ export sourceGraph : KernelSource -> FnGraph
 sourceGraph (Incoming g) = g
 sourceGraph (Generated g _) = g
 
-export productClaim : KernelSource -> Maybe (Either String (ContractionDesc, Bits32, UOpId, UOpId))
+export productClaim : KernelSource -> Maybe (Either ContractionReject (ContractionDesc, Bits32, UOpId, UOpId))
 productClaim (Incoming _) = Nothing
 productClaim (Generated _ d) = Just d
 
@@ -537,6 +537,7 @@ denseProduct name rows cols inner prec layout law seed =
         let d = MkContractionDesc height n k.ref ldK ldN rhs Nothing 0 1 2 t out acc ps.rounding FormDenseSingle law
         let fact : (ContractionDesc, Bits32, UOpId, UOpId) = (d, f64BitsToF32Bits seed, r, c)
         pure ((r,rs), fact)
-  in Generated graph $ if max m (max cols inner) > 0x7FFFFFFFFFFFFFFF then Left "product extent exceeds i64"
-     else if acc /= TF32 && seed /= 0 then Left "reduction requires +0 or a constant F32 seed"
+      longest = max m (max cols inner)
+  in Generated graph $ if longest > 0x7FFFFFFFFFFFFFFF then Left (RejectExtent longest)
+     else if acc /= TF32 && seed /= 0 then Left (RejectSeedBits seed)
      else Right claim

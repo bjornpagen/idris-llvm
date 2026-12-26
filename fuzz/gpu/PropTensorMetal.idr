@@ -239,11 +239,11 @@ prepare : String -> String -> KernelSource -> List LaunchArg -> PlanRequest Prof
           Nat -> Nat -> Nat -> Bits64 -> Double -> Double -> String ->
           Bool -> Bits64 -> Double -> Either String EmittedPlan
 prepare kind dt fg args req m n k seed a b ops half ulps eps = do
-  vk <- verifySource (gpuProfileTarget ProfMetalM2Max) fg
+  vk <- mapFst show (verifySource (gpuProfileTarget ProfMetalM2Max) fg)
   spec <- mapFst show (planGpuKernel ProfMetalM2Max req vk)
   bound <- mapFst show (bindLaunch spec args)
   let DispatchRun gx gy 1 tx ty 1 = boundGrid bound | _ => Left "expected nonempty 2D dispatch"
-  msl <- emitMetal [boundSpec bound]
+  msl <- mapFst show (emitMetal [boundSpec bound])
   pure (MkEmittedPlan kind dt vk.graph.fnName m n k seed a b ops tx ty gx gy 40 half ulps eps msl)
 
 compileTensorCase : TensorCase -> Either String EmittedPlan

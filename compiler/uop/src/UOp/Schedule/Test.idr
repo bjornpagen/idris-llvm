@@ -11,6 +11,7 @@ import Data.Nat
 import Data.Vect
 import UOp.Arena
 import UOp.Bits
+import UOp.Check
 import UOp.Eval
 import UOp.ExtSym
 import UOp.Id.Numbered
@@ -64,23 +65,13 @@ unswizzle (a :: row) (b :: col) =
     involution True False = Refl
     involution True True = Refl
 
-assertEq : (Eq a, Show a) => String -> a -> a -> Either String String
-assertEq lbl expected actual =
-  if expected == actual
-    then Right ("PASS: " ++ lbl)
-    else Left ("FAIL: " ++ lbl ++ "\n  expected: " ++ show expected ++ "\n  actual:   " ++ show actual)
+assertErr : Show e => String -> (e -> Bool) -> Either e a -> Tested String
+assertErr lbl matches (Left e) = if matches e then Right ("PASS: " ++ lbl) else Left (Refused lbl e)
+assertErr lbl _ (Right _) = Left (Broken (lbl ++ " unexpectedly accepted"))
 
-assertTrue : String -> Bool -> Either String String
-assertTrue lbl True  = Right ("PASS: " ++ lbl)
-assertTrue lbl False = Left ("FAIL: " ++ lbl)
-
-assertOk : Show e => String -> Either e a -> Either String a
-assertOk _   (Right x)  = Right x
-assertOk lbl (Left err) = Left ("FAIL: " ++ lbl ++ " -> " ++ show err)
-
-assertErr : (Eq e, Show e) => String -> e -> Either e a -> Either String String
-assertErr lbl expected (Left actual) = assertEq lbl expected actual
-assertErr lbl _        (Right _)     = Left ("FAIL: " ++ lbl ++ " unexpectedly accepted")
+denied : FpContract -> FpContract -> DeviceFault -> Bool
+denied law grant (ArithmeticDenied required have) = required == law && have == grant
+denied _ _ _ = False
 
 address : RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
 address r i stride j = do
@@ -141,11 +132,11 @@ intProduct : Bool -> Nat -> Nat -> Nat -> FnGraph
 intProduct = product (TInt W64 Signed) (TInt W64 Signed) fpContractStrict (extent 0 0)
   (\x, y => aluValue AluMul (TInt W64 Signed) 3 [x,y])
 
-productDesc : FnGraph -> Either String ContractionDesc
+productDesc : FnGraph -> Tested ContractionDesc
 productDesc graph = do
   _ <- assertOk "verify product" (verifyFn PhPostArrays emptyTypeEnv [] [] graph)
   (desc, bits) <- assertOk "recognize product" (parseSeededContraction graph)
-  _ <- assertEq "positive zero accumulator" 0 bits
+  expect "positive zero accumulator" 0 bits
   Right desc
 
 widenedProduct : Nat -> FpContract -> FnGraph
@@ -163,7 +154,7 @@ relaxed = MkFpContract True True False False False
 scalar : ContractionSchedule
 scalar = MkContractionSchedule 16 16 8 1 1 16 16 False False 0 1 False False 0 1 1 TileScalarExact 0
 
-checkWinner : FnGraph -> ContractionDesc -> Either String (List String)
+checkWinner : FnGraph -> ContractionDesc -> Tested (List String)
 checkWinner g d = do
   let p = ProfPtxSm86
       key = buildMeasuredKey ProfPtxSm86 SkuPtxSm86 g d 0 1 2 3 (defaultGpuSchedule p d)
@@ -174,29 +165,32 @@ checkWinner g d = do
   let best = (winnerSchedule v).sched
       alt = {schedule := withExactSharedBytes p d ({pipelineStages := 2} best)} key
   traverse id
-    [ assertTrue "widened half inputs select staged PTX MMA"
+    [ assertEq "widened half inputs select staged PTX MMA" True
         (d.accTy == TF32 && d.outTy == TF32 && best.tileKind == TileAmpereMma
           && best.stageLhsSmem && best.stageRhsSmem && best.pipelineStages > 1)
-    , assertErr "wrong measurement source" ErrWinnerSourceDigest (check ({key.sourceDigest := 4} winner))
-    , assertErr "wrong compiler" ErrWinnerCompilerDigest (check ({key.compilerDigest := 4} winner))
-    , assertErr "wrong tool" ErrWinnerToolDigest (check ({key.toolDriverDigest := 4} winner))
-    , assertErr "unknown workload extent" ErrWinnerShape (check ({key.shapes := (DimUnknown, DimExact 128, DimExact 64)} winner))
-    , assertErr "stale pitch" ErrWinnerStride (check ({key.strides := (DimUnknown, RhsStrided False DimUnknown, DimUnknown)} winner))
-    , assertErr "wrong target" (ErrWinnerProfile ProfPtxSm120a p) (check ({key.profile := ProfPtxSm120a} winner))
-    , assertErr "unmeasured" ErrWinnerInvalidMetric (check ({samples := 0} winner))
-    , assertErr "changed input conversion" ErrWinnerNumeric (check ({key.numericContract.inputEnc := (d.inputTy,InputViaF16)} winner))
-    , assertErr "changed scale policy" ErrWinnerNumeric (check ({key.numericContract.permissions.allowScaleFactor $= not} winner))
-    , assertErr "wrong arithmetic" ErrWinnerNumeric (check ({key.numericContract.seed := SeedNegZero} winner))
-    , assertErr "stale legal tile" ErrWinnerSchedule (check ({key := alt} winner))
-    , assertErr "same key, different seed" ErrWinnerNumeric (verifyMeasuredWinner p d 0x80000000 key winner)
-    , assertEq "requalified alternate plan" (Right ()) (same alt)
-    , assertErr "symbolic shape cannot authorize reuse" ErrWinnerShape (same ({shapes := (DimParam 0, DimExact 128, DimExact 64)} key))
-    , assertErr "missing pitch on both sides" ErrWinnerStride (same ({strides := (DimExact 64,RhsStrided False DimUnknown,DimExact 128)} key))
-    , assertErr "winner rechecked" (ErrWinnerIllegal (ErrBadTileFactor 0)) (same ({schedule.tileK := 0} key)) ]
+    , assertErr "unbound measurement source" (\case ErrZeroSourceDigest => True; _ => False) (same ({sourceDigest := 0} key))
+    , assertErr "unbound compiler" (\case ErrZeroCompilerDigest => True; _ => False) (same ({compilerDigest := 0} key))
+    , assertErr "unbound tool" (\case ErrZeroToolDigest => True; _ => False) (same ({toolDriverDigest := 0} key))
+    , assertErr "wrong measurement source" (\case ErrWinnerSourceDigest => True; _ => False) (check ({key.sourceDigest := 4} winner))
+    , assertErr "wrong compiler" (\case ErrWinnerCompilerDigest => True; _ => False) (check ({key.compilerDigest := 4} winner))
+    , assertErr "wrong tool" (\case ErrWinnerToolDigest => True; _ => False) (check ({key.toolDriverDigest := 4} winner))
+    , assertErr "unknown workload extent" (\case ErrWinnerShape => True; _ => False) (check ({key.shapes := (DimUnknown, DimExact 128, DimExact 64)} winner))
+    , assertErr "stale pitch" (\case ErrWinnerStride => True; _ => False) (check ({key.strides := (DimUnknown, RhsStrided False DimUnknown, DimUnknown)} winner))
+    , assertErr "wrong target" (\case ErrWinnerProfile ProfPtxSm120a ProfPtxSm86 => True; _ => False) (check ({key.profile := ProfPtxSm120a} winner))
+    , assertErr "unmeasured" (\case ErrWinnerInvalidMetric => True; _ => False) (check ({samples := 0} winner))
+    , assertErr "changed input conversion" (\case ErrWinnerNumeric => True; _ => False) (check ({key.numericContract.inputEnc := (d.inputTy,InputViaF16)} winner))
+    , assertErr "changed scale policy" (\case ErrWinnerNumeric => True; _ => False) (check ({key.numericContract.permissions.allowScaleFactor $= not} winner))
+    , assertErr "wrong arithmetic" (\case ErrWinnerNumeric => True; _ => False) (check ({key.numericContract.seed := SeedNegZero} winner))
+    , assertErr "stale legal tile" (\case ErrWinnerSchedule => True; _ => False) (check ({key := alt} winner))
+    , assertErr "same key, different seed" (\case ErrWinnerNumeric => True; _ => False) (verifyMeasuredWinner p d 0x80000000 key winner)
+    , assertEq "requalified alternate plan" () !(assertOk "alternate plan" (same alt))
+    , assertErr "symbolic shape cannot authorize reuse" (\case ErrWinnerShape => True; _ => False) (same ({shapes := (DimParam 0, DimExact 128, DimExact 64)} key))
+    , assertErr "missing pitch on both sides" (\case ErrWinnerStride => True; _ => False) (same ({strides := (DimExact 64,RhsStrided False DimUnknown,DimExact 128)} key))
+    , assertErr "winner rechecked" (\case ErrWinnerIllegal (ErrBadTileFactor 0) => True; _ => False) (same ({schedule.tileK := 0} key)) ]
 
 -- Two padded half-input tiles occupy 128*(64+1) + 64*(128+1) elements.
 -- Double buffering exceeds the static PTX limit. Halving K admits it.
-runLegalityTests : Either String (List String)
+runLegalityTests : Tested (List String)
 runLegalityTests = do
   let g = widenedProduct 128 relaxed
   d <- productDesc g
@@ -217,50 +211,50 @@ runLegalityTests = do
   results <- traverse id
     [ assertEq "both padded stages count" 33408 staged.sched.sharedBytes
     , assertEq "TMEM control slab included" 6176 sm100.sharedBytes
-    , assertErr "forged shared bill" (ErrSharedMismatch 0 33408) (admit ({sharedBytes := 0} ampere))
-    , assertErr "static PTX storage limit" (ErrSharedOverflow 66304 49152)
+    , assertErr "forged shared bill" (\case ErrSharedMismatch x y => x == 0 && y == 33408; _ => False) (admit ({sharedBytes := 0} ampere))
+    , assertErr "static PTX storage limit" (\case ErrSharedOverflow x y => x == 66304 && y == 49152; _ => False)
         (admit (withExactSharedBytes ptx d ({ tileK := 64 } ampere)))
-    , assertErr "shared memory limit" (ErrSharedOverflow 33152 32768)
+    , assertErr "shared memory limit" (\case ErrSharedOverflow x y => x == 33152 && y == 32768; _ => False)
         (admitStaticBill metal ({ staticSharedBytes := 33152 } staged.bill))
-    , assertErr "threadgroup limit" (ErrThreadsOverflow 2048 1024) (admit ({ tileM := 128, threadsY := 128 } scalar))
-    , assertErr "partial warp" (ErrWarpMisaligned 16 32) (admitStaticBill metal ({ blockX := 16 } staged.bill))
-    , assertErr "register limit" (ErrRegsOverflow 256 255)
+    , assertErr "threadgroup limit" (\case ErrThreadsOverflow x y => x == 2048 && y == 1024; _ => False) (admit ({ tileM := 128, threadsY := 128 } scalar))
+    , assertErr "partial warp" (\case ErrWarpMisaligned x y => x == 16 && y == 32; _ => False) (admitStaticBill metal ({ blockX := 16 } staged.bill))
+    , assertErr "register limit" (\case ErrRegsOverflow x y => x == 256 && y == 255; _ => False)
         (clearForLaunch ptx staged.admitted ({compiledRegsPerThread := Known 256} facts))
-    , assertErr "unknown compile facts" (ErrUnknownPostCompile "subgroup width")
+    , assertErr "unknown compile facts" (\case ErrUnknownPostCompile SubgroupWidth => True; _ => False)
         (clearForLaunch ptx staged.admitted unknownPostCompile)
-    , assertErr "wrong subgroup width" (ErrSubgroupMismatch 16 32)
+    , assertErr "wrong subgroup width" (\case ErrSubgroupMismatch x y => x == 16 && y == 32; _ => False)
         (clearForLaunch ptx staged.admitted ({observedSubgroupWidth := Known 16} facts))
-    , assertErr "Zen3 register limit" (ErrRegsOverflow 18 16) (checkCpuSchedule (CpuX86 Zen3) d 8 8)
-    , assertErr "CPU cannot admit GPU" (RefusedNonCpuTarget (TgtPtx PtxSm86)) (admitCpuProfile (TgtPtx PtxSm86))
-    , assertErr "GPU cannot admit CPU" (RefusedNonGpuTarget (TgtX86 Zen3)) (admitGpuProfile (TgtX86 Zen3))
-    , assertErr "wrong GPU engine" (ErrContractionGeometry TileMetal4Coop 128 1) (checkContractionSchedule metal d 0 coop)
-    , assertErr "untested coop geometry" (ErrContractionGeometry TileMetal4Coop 128 1)
+    , assertErr "Zen3 register limit" (\case ErrRegsOverflow x y => x == 18 && y == 16; _ => False) (checkCpuSchedule (CpuX86 Zen3) d 8 8)
+    , assertErr "CPU cannot admit GPU" (\case RefusedNonCpuTarget (TgtPtx PtxSm86) => True; _ => False) (admitCpuProfile (TgtPtx PtxSm86))
+    , assertErr "GPU cannot admit CPU" (\case RefusedNonGpuTarget (TgtX86 Zen3) => True; _ => False) (admitGpuProfile (TgtX86 Zen3))
+    , assertErr "wrong GPU engine" (\case ErrContractionGeometry TileMetal4Coop x y => x == 128 && y == 1; _ => False) (checkContractionSchedule metal d 0 coop)
+    , assertErr "untested coop geometry" (\case ErrContractionGeometry TileMetal4Coop x y => x == 128 && y == 1; _ => False)
         (checkContractionSchedule ProfMetalM5Ultra d 0 ({ tileN := 96 } coop))
-    , assertErr "wrong TMEM columns" (ErrContractionGeometry TileBlackwellTcgen05 128 1)
+    , assertErr "wrong TMEM columns" (\case ErrContractionGeometry TileBlackwellTcgen05 x y => x == 128 && y == 1; _ => False)
         (checkContractionSchedule ProfPtxSm100a d 0 ({ tmemCols := 32 } sm100))
-    , assertErr "Ampere MMA unavailable on Metal" (ErrContractionGeometry TileAmpereMma 128 1)
+    , assertErr "Ampere MMA unavailable on Metal" (\case ErrContractionGeometry TileAmpereMma x y => x == 128 && y == 1; _ => False)
         (checkContractionSchedule metal d 0 (withExactSharedBytes metal d ({ pipelineStages := 1 } ampere)))
-    , assertErr "asynchronous staging unsupported" ErrCpAsyncUnsupported
+    , assertErr "asynchronous staging unsupported" (\case ErrCpAsyncUnsupported => True; _ => False)
         (checkContractionSchedule metal d 0 ampere)
-    , assertErr "pipeline needs shared storage" ErrDoubleBufferNeedsShared
+    , assertErr "pipeline needs shared storage" (\case ErrDoubleBufferNeedsShared => True; _ => False)
         (admit ({ pipelineStages := 2 } scalar))
-    , assertErr "invalid stage count" (ErrBadPipelineStages 0) (admit ({ pipelineStages := 0 } ampere))
-    , assertErr "zero tile" (ErrBadTileFactor 0) (admit ({ tileN := 0 } scalar))
-    , assertErr "wrong warp geometry" (ErrContractionGeometry TileAmpereMma 128 1) (admit ({ sgM := 1 } ampere))
-    , assertErr "MMA also needs reassociation" ErrFpContractRequired (checkContractionSchedule ptx fma 0 ampere)
-    , assertErr "MMA also needs contraction" ErrFpContractRequired (checkContractionSchedule ptx reassoc 0 ampere)
-    , assertErr "strict product forbids MMA" ErrFpContractRequired (checkContractionSchedule ptx ({ fpContract := fpContractStrict } d) 0 ampere)
-    , assertErr "negative zero seed" (ErrSeedForbiddenMma 0x80000000) (checkContractionSchedule ptx d 0x80000000 ampere)
-    , assertErr "NaN seed" (ErrSeedForbiddenMma 0x7fc00000) (checkContractionSchedule ptx d 0x7fc00000 ampere)
-    , assertErr "no split-K protocol" (ErrSplitKForbidden 2) (admit ({splitK := 2} ampere)) ]
+    , assertErr "invalid stage count" (\case ErrBadPipelineStages 0 => True; _ => False) (admit ({ pipelineStages := 0 } ampere))
+    , assertErr "zero tile" (\case ErrBadTileFactor 0 => True; _ => False) (admit ({ tileN := 0 } scalar))
+    , assertErr "wrong warp geometry" (\case ErrContractionGeometry TileAmpereMma x y => x == 128 && y == 1; _ => False) (admit ({ sgM := 1 } ampere))
+    , assertErr "MMA also needs reassociation" (\case ErrFpContractRequired => True; _ => False) (checkContractionSchedule ptx fma 0 ampere)
+    , assertErr "MMA also needs contraction" (\case ErrFpContractRequired => True; _ => False) (checkContractionSchedule ptx reassoc 0 ampere)
+    , assertErr "strict product forbids MMA" (\case ErrFpContractRequired => True; _ => False) (checkContractionSchedule ptx ({ fpContract := fpContractStrict } d) 0 ampere)
+    , assertErr "negative zero seed" (\case ErrSeedForbiddenMma bits => bits == 0x80000000; _ => False) (checkContractionSchedule ptx d 0x80000000 ampere)
+    , assertErr "NaN seed" (\case ErrSeedForbiddenMma bits => bits == 0x7fc00000; _ => False) (checkContractionSchedule ptx d 0x7fc00000 ampere)
+    , assertErr "no split-K protocol" (\case ErrSplitKForbidden 2 => True; _ => False) (admit ({splitK := 2} ampere)) ]
   Right (wins ++ results)
 
-checkBinding : Either String (List String)
+checkBinding : Tested (List String)
 checkBinding = do
   let g = widenedProduct 128 relaxed
       p = ProfPtxSm100a
-  kernel <- verifyKernel (gpuProfileTarget p) g
-  ProductForm d seed _ <- pure (kernelForm kernel) | _ => Left "lost contraction at planning"
+  kernel <- assertOk "kernel admission" $ verifyKernel (gpuProfileTarget p) g
+  ProductForm d seed _ <- pure (kernelForm kernel) | _ => Left (Broken "lost contraction at planning")
   let tile = defaultGpuSchedule p d
       key = buildMeasuredKey ProfPtxSm100a SkuPtxSm100a kernel.graph d seed 1 2 3 tile
       winner = MkMeasuredWinner key 211 9
@@ -276,50 +270,57 @@ checkBinding = do
   let slot = MkKernelParam "indices" (TLArray 1 (TInt W32 Signed)) ParamReadOnly Borrow
       index = IndexArg W32 0 (Array.Core.tabulate [<1] (const 2147483647))
       large = IndexArg W32 0 (Array.Core.tabulate [<1] (const 2147483648))
-  ok <- bindArguments [slot] [index]
-  Just keys <- ok.indexBounds 0 0 1 | _ => Left "lost valid index"
-  bad <- bindArguments [slot] [large]
+  ok <- assertOk "bind arguments" $ bindArguments [slot] [index]
+  Just keys <- assertOk "index window" $ ok.indexBounds 0 0 1 | _ => Left (Broken "lost valid index")
+  bad <- assertOk "bind arguments" $ bindArguments [slot] [large]
+  let dst = MkKernelParam "out" output ParamReadWrite Unique
+      slice = \off, bytes => SliceArg 1 off bytes 12 4 ParamReadWrite output
+  pair <- assertOk "bind output slices" (bindArguments [dst,dst] [slice 0 4, slice 4 8])
+  assertOk "common output span" (pair.requireBytes ResultBuffers 4)
   let k0 = MkDenseBounds (BoundNat 1) (BoundNat 2) (BoundNat 0) (BoundNat 0)
                          (RhsStrided False (BoundNat 2)) (BoundNat 2)
       absent = {requireBytes := (\port, _ => case port of
-                     AtSlot _ => Left "missing backing"
+                     AtSlot i => Left (MissingBuffer i)
                      _ => Right ())} planning
-  _ <- checkProduct planning d k0 SameWidth
-  amp <- verifyKernel (gpuProfileTarget ProfPtxSm86) (widenedProduct 127 relaxed)
-  black <- verifyKernel (gpuProfileTarget ProfPtxSm120a) (widenedProduct 127 relaxed)
-  let packed = PlanStorageError "warp MMA requires tight ldB and N divisible by 8"
+  _ <- assertOk "zero-K admission" $ checkProduct planning d k0 SameWidth
+  amp <- assertOk "kernel admission" $ verifyKernel (gpuProfileTarget ProfPtxSm86) (widenedProduct 127 relaxed)
+  black <- assertOk "kernel admission" $ verifyKernel (gpuProfileTarget ProfPtxSm120a) (widenedProduct 127 relaxed)
+  let packed : PlanFailure -> Bool = \case PlanUnsupported WarpPackedN => True; _ => False
   traverse id
     [ assertEq "bound grid" (Just (2,1,1)) (boundBill launch).grid
-    , assertErr "zero-K still binds inputs" "missing backing" (checkProduct absent d k0 SameWidth)
-    , assertErr "zero-K still checks pitch" "rhs pitch smaller than row width"
+    , assertErr "zero-K still binds inputs" (\case MissingBuffer 0 => True; _ => False) (checkProduct absent d k0 SameWidth)
+    , assertErr "zero-K still checks pitch" (\case PitchTooSmall (AtSlot 1) => True; _ => False)
         (checkProduct planning d ({rhs := RhsStrided False (BoundNat 1)} k0) SameWidth)
+    , assertErr "zero-K still checks output span" (\case SpanOverflow ResultBuffers => True; _ => False)
+        (checkProduct planning d ({rows := BoundNat 2, outPitch := BoundNat 0x2000000000000000} k0) SameWidth)
+    , assertErr "shortest output slice" (\case ShortBuffer ResultBuffers => True; _ => False) (pair.requireBytes ResultBuffers 5)
     , assertErr "SM86 packed N" packed (planGpuKernel ProfPtxSm86 ReqMatrixAuto amp)
     , assertErr "SM120a packed N" packed (planGpuKernel ProfPtxSm120a ReqMatrixAuto black)
     , assertEq "signed index maximum" 2147483647 keys.high
-    , assertErr "sign extension must not wrap" "index exceeds signed storage width" (bad.indexBounds 0 0 1)
-    , assertErr "snapshot substitution" "ambiguous duplicate index snapshots" (bindArguments [slot,slot] [index,large])
+    , assertErr "sign extension must not wrap" (\case IndexWidth W32 => True; _ => False) (bad.indexBounds 0 0 1)
+    , assertErr "snapshot substitution" (\case DuplicateSnapshot 1 => True; _ => False) (bindArguments [slot,slot] [index,large])
     , assertEq "bound TMEM columns" 64 (boundBill launch).tmemCols
-    , assertErr "wrong profile" (PlanProfileError (RefusedProfileMismatch ProfPtxSm86 (TgtPtx PtxSm100a)))
+    , assertErr "wrong profile" (\case PlanProfileError (RefusedProfileMismatch ProfPtxSm86 (TgtPtx PtxSm100a)) => True; _ => False)
         (planGpuKernel ProfPtxSm86 ReqElement kernel)
-    , assertErr "no stale winner rescue" (PlanWinnerError ErrWinnerCompilerDigest)
+    , assertErr "no stale winner rescue" (\case PlanWinnerError ErrWinnerCompilerDigest => True; _ => False)
         (planGpuKernel ProfPtxSm100a (ReqMatrixWinner SkuPtxSm100a 1 4 3 tile winner) kernel)
-    , assertErr "altered pin does not replan" (PlanWinnerError ErrWinnerSchedule)
+    , assertErr "altered pin does not replan" (\case PlanWinnerError ErrWinnerSchedule => True; _ => False)
         (planGpuKernel ProfPtxSm100a (ReqMatrixWinner SkuPtxSm100a 1 2 3 scalar winner) kernel)
-    , assertErr "overlapping output" (PlanStorageError "overlapping or conflicting backing slice for p2")
+    , assertErr "overlapping output" (\case PlanStorageError (Overlap 2) => True; _ => False)
         (bindLaunch spec [lhs,rhs,SliceArg 0 32752 65536 98304 16 ParamReadWrite output])
-    , assertErr "short input" (PlanStorageError "buffer too small at slot 0")
+    , assertErr "short input" (\case PlanStorageError (ShortBuffer (AtSlot 0)) => True; _ => False)
         (bindLaunch spec [SliceArg 0 0 16383 98304 16 ParamReadOnly input,rhs,out])
-    , assertErr "misaligned input" (PlanStorageError "misaligned backing slice for p0")
+    , assertErr "misaligned input" (\case PlanStorageError (Misaligned 0) => True; _ => False)
         (bindLaunch spec [SliceArg 0 1 16384 98304 16 ParamReadOnly input,rhs,out])
-    , assertErr "unknown launch fact" (PlanLegalityError (ErrUnknownPostCompile "subgroup width"))
+    , assertErr "unknown launch fact" (\case PlanLegalityError (ErrUnknownPostCompile SubgroupWidth) => True; _ => False)
         (clearBoundLaunch launch unknownPostCompile)
-    , assertErr "strict request rejects relaxed matrix" "GPU arithmetic requires relaxed_mma, granted strict_order"
+    , assertErr "strict request rejects relaxed matrix" (denied relaxed fpContractStrict)
         (requireArithmetic fpContractStrict spec)
-    , assertEq "matrix law stays narrow" (Right relaxed) (requireArithmetic ({allowApproxMath := True} relaxed) spec)
-    , assertErr "intermediate multiply overflow" "GPU coordinate arithmetic overflows signed i64"
+    , assertEq "matrix law stays narrow" relaxed !(assertOk "arithmetic permission" $ requireArithmetic ({allowApproxMath := True} relaxed) spec)
+    , assertErr "intermediate multiply overflow" (\case CoordOverflow => True; _ => False)
         (i64RangeMul (4,4) (4611686018427387904,4611686018427387904)) ]
 
-runPropertySearch : Either String String
+runPropertySearch : Tested String
 runPropertySearch = do
   let dims : List (Nat, Nat, Nat) = [(1,8,8), (5,5,5), (17,37,53), (128,128,64)]
       flags : List Bool = [False,True]
@@ -329,7 +330,7 @@ runPropertySearch = do
     for_ (the (List FnGraph) [floatProduct TF16 contract m n k, floatProduct TF32 contract m n k]) $ \graph => do
      d <- productDesc graph
      let key = buildMeasuredKey ProfPtxSm86 SkuPtxSm86 graph d 0 1 2 3 scalar
-     _ <- assertTrue "independent arithmetic permissions"
+     _ <- assertEq "independent arithmetic permissions" True
            (d.fpContract == contract && key.shapes == (DimExact m,DimExact n,DimExact k))
      for_ allGpuProfiles $ \p => do
        v <- assertOk "exact scalar" (checkContractionSchedule p d 0 scalar)
@@ -342,25 +343,25 @@ i64Val x = mkVBits W64 Signed x
 mkI64Array : List Integer -> Heap -> (Addr (Arrays (TInt W64 Signed)), Heap)
 mkI64Array xs h = allocArray (map (word W64 Signed) xs) h
 
-readI64Array : Addr (Arrays (TInt W64 Signed)) -> Heap -> Either String (List Integer)
+readI64Array : Addr (Arrays (TInt W64 Signed)) -> Heap -> Tested (List Integer)
 readI64Array a h =
   case stateAt a h of
     Right (Live _ (Slots slots)) => mapSlots slots
-    _ => Left ("missing array @" ++ show a)
+    _ => Left (Broken ("missing array @" ++ show a))
   where
-    mapSlots : List (ArraySlot (TInt W64 Signed)) -> Either String (List Integer)
+    mapSlots : List (ArraySlot (TInt W64 Signed)) -> Tested (List Integer)
     mapSlots [] = Right []
     mapSlots (SlotVal v :: ss) = map (number v ::) (mapSlots ss)
-    mapSlots _ = Left "unexpected array slot"
+    mapSlots _ = Left (Broken "unexpected array slot")
 
-evalKernelOut : String -> FnGraph -> List Val -> Addr (Arrays (TInt W64 Signed)) -> Heap -> Either String (List Integer)
+evalKernelOut : String -> FnGraph -> List Val -> Addr (Arrays (TInt W64 Signed)) -> Heap -> Tested (List Integer)
 evalKernelOut lbl fg args outAddr h0 = do
   _ <- assertOk ("verify " ++ lbl) (verifyFn PhPostArrays emptyTypeEnv [] [] fg)
   case runFn 50000 [fg] fg args h0 of
     OutReturned _ h1 => readI64Array outAddr h1
-    OutFault f _     => Left ("FAIL eval fault in " ++ lbl ++ ": " ++ show f)
-    OutCrashed c _ _ => Left ("FAIL eval crash in " ++ lbl ++ ": " ++ show c)
-    OutExited code _ => Left ("FAIL eval exit in " ++ lbl ++ ": " ++ show code)
+    OutFault f _     => Left (Refused ("eval fault in " ++ lbl) f)
+    OutCrashed c _ _ => Left (Refused ("eval crash in " ++ lbl) c)
+    OutExited code _ => Left (Refused ("eval exit in " ++ lbl) code)
 
 rowGaps : FnGraph
 rowGaps = buildFnGraph "row_gaps" TUnit $ do
@@ -387,7 +388,7 @@ rowGaps = buildFnGraph "row_gaps" TUnit $ do
   pure [MkRegionNode 0 Nothing RgnFnBody [x,y] [] [loop] done,
         MkRegionNode 1 (Just 0) RgnRangeBody [row] [] [hi.ref,totalGap.ref,store] endRow, mx, gaps]
 
-checkApplication : Either String (List String)
+checkApplication : Tested (List String)
 checkApplication = do
   let (a, h0) = mkI64Array [1,2,3,4,5, 2,1,0,3,2, 4,0,1,2,3, 1,3,2,1,0, 5,2,1,0,4] emptyHeap
       (b, h1) = mkI64Array [2,0,1,3,1, 1,2,3,0,2, 0,1,2,4,1, 3,1,0,2,2, 1,4,2,1,0] h0
@@ -422,10 +423,10 @@ checkApplication = do
         , MkRegionNode 1 (Just 0) RgnArrayBody [MkBlockArg 5 ty Borrow] [] [] 10 ]
       (lowered, stats) = runArraysOnFn pull
   OutReturned original _ <- pure (runFn 1000 [pull] pull [] emptyHeap)
-    | _ => Left "source pull array did not return"
+    | _ => Left (Broken "source pull array did not return")
   _ <- assertOk "verify array lowering" (verifyFn PhPostArrays emptyTypeEnv [] [] lowered)
   OutReturned v _ <- pure (runFn 1000 [lowered] lowered [] emptyHeap)
-    | _ => Left "pull array did not return"
+    | _ => Left (Broken "pull array did not return")
   traverse id
     [ assertEq "odd product" [21,31,23,28,16,16,13,9,14,10,17,15,12,23,9,8,9,14,13,11,16,21,21,23,10] values
     , assertEq "matrix-vector" [9,18,-9,27,0,18,-18,36] mv
@@ -435,7 +436,7 @@ checkApplication = do
     , assertEq "one array build lowered" 1 stats.arrayBuildsLowered
     , assertEq "array element 5 * 3 + 7" (i64Val 22) v ]
 
-checkArithmetic : Either String (List String)
+checkArithmetic : Tested (List String)
 checkArithmetic = do
   let sumLaw = MkFpContract False True False False False
       both = {allowApproxMath := True} sumLaw
@@ -456,19 +457,19 @@ checkArithmetic = do
         st <- emitStore 0 y.argId i.ref v.ref
         end <- emitUnitRet 0
         pure [MkRegionNode 0 Nothing RgnFnBody [x,y] [] [hi.ref,v.ref,st] end,m,s]
-  k <- verifyKernel (gpuProfileTarget ProfMetalM2Max) graph
+  k <- assertOk "kernel admission" $ verifyKernel (gpuProfileTarget ProfMetalM2Max) graph
   spec <- assertOk "group plan" (planGpuKernel ProfMetalM2Max ReqGroupReduce k)
-  MapSingleGroup _ chain <- pure spec.launch | _ => Left "lost group folds"
-  [mx, sm] <- pure chain.folds | _ => Left "lost reductions"
-  BySeed <- pure mx.padding | _ => Left "max must pad with its seed"
-  ByIdentity NegativeZero <- pure sm.padding | _ => Left "sum must pad with negative zero"
-  traverse id [assertTrue "no extra permissions for sum" (foldArithmetic sm.red.permission == sumLaw),
-               assertErr "reject omitted first fold rights" "GPU arithmetic requires reassoc+approx, granted reassoc_only"
+  MapSingleGroup _ chain <- pure spec.launch | _ => Left (Broken "lost group folds")
+  [mx, sm] <- pure chain.folds | _ => Left (Broken "lost reductions")
+  BySeed <- pure mx.padding | _ => Left (Broken "max must pad with its seed")
+  ByIdentity NegativeZero <- pure sm.padding | _ => Left (Broken "sum must pad with negative zero")
+  traverse id [assertEq "no extra permissions for sum" True (foldArithmetic sm.red.permission == sumLaw),
+               assertErr "reject omitted first fold rights" (denied both sumLaw)
                  (requireArithmetic sumLaw spec),
-               assertEq "both arithmetic requirements" (Right both) (requireArithmetic both spec)]
+               assertEq "both arithmetic requirements" both !(assertOk "arithmetic permission" $ requireArithmetic both spec)]
 
 public export
-runScheduleTestSuite : Either String (List String)
+runScheduleTestSuite : Tested (List String)
 runScheduleTestSuite = do
   legality <- runLegalityTests
   binding <- checkBinding

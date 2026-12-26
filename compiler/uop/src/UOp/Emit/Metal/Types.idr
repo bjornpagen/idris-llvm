@@ -20,6 +20,48 @@ import UOp.Types
 
 %default total
 
+public export
+data MetalFault
+  = MetalDevice DeviceFault
+  | MetalPrecision UOpId Ty String
+  | MetalArgPrecision UOpId Ty
+  | MetalBufferArg UOpId Ty
+  | MetalIntegerOperand UOpId Ty
+  | MetalFence UOpId Sync
+  | MetalKernelResult UOpId Nat
+  | MetalReduceResult UOpId Nat
+  | MetalBf16Fma UOpId
+  | MetalScratchLayout UOpId Nat
+  | MetalMmaOutput Ty
+  | MetalExactStore Ty
+  | MetalMmaInputs Ty Ty Ty
+  | MetalBlockedTensor Nat
+  | MetalMissingTile String
+  | MetalPtxTile String
+
+public export
+Show MetalFault where
+  show (MetalDevice e) = show e
+  show (MetalPrecision u ty fn) = "Metal cannot preserve the precision of v" ++ show u ++ " (" ++ show ty ++ ") in " ++ fn
+  show (MetalArgPrecision u ty) = "Metal cannot preserve the precision of argument v" ++ show u ++ " (" ++ show ty ++ ")"
+  show (MetalBufferArg u ty) = "Metal cannot transfer buffer " ++ show ty ++ " through block argument v" ++ show u
+  show (MetalIntegerOperand u ty) = "expected an integer operand at v" ++ show u ++ ", got " ++ show ty
+  show (MetalFence u scope) = "Metal cannot represent " ++ show scope ++ " at v" ++ show u
+  show (MetalKernelResult u n) = "Metal kernel expects one result at v" ++ show u ++ ", got " ++ show n
+  show (MetalReduceResult u n) = "Metal reduction expects one result at v" ++ show u ++ ", got " ++ show n
+  show (MetalBf16Fma u) = "unsupported Metal BF16 FMA: no single-rounding overload at v" ++ show u
+  show (MetalScratchLayout u n) = "PTX scratch layout in Metal at v" ++ show u ++ " with " ++ show n ++ " lanes"
+  show (MetalMmaOutput ty) = "unsupported Metal MMA output element type: " ++ show ty
+  show (MetalExactStore ty) = "Metal MMA AccExactF16 requires OutF16 output (got " ++ show ty ++ "); never silently widens to FP32"
+  show (MetalMmaInputs ty a b) = "Metal MMA expects " ++ show ty ++ " inputs, got " ++ show a ++ " and " ++ show b
+  show (MetalBlockedTensor n) = "blocked storage of width " ++ show n ++ " cannot form a Metal tensor"
+  show (MetalMissingTile name) = "Metal kernel " ++ name ++ " has no selected MMA tile"
+  show (MetalPtxTile name) = "Metal kernel " ++ name ++ " has a PTX tile"
+
+export
+metalArity : UOpNode -> MetalFault
+metalArity n = MetalDevice (BadArity n.nodeId n.op (length n.src))
+
 export
 mslType : Ty -> String
 mslType TBool = "bool"
@@ -120,11 +162,10 @@ formatConstLit _ = "0u"
 -- boundary only through an explicit narrowing. For smaller destinations
 -- require the first cast through F32 to be exact, avoiding double rounding.
 export
-metalPrecision : IndexedGraph -> FnGraph -> Either String ()
+metalPrecision : IndexedGraph -> FnGraph -> Either MetalFault ()
 metalPrecision ig fg =
   case find invalid fg.nodes of
-    Just n => Left ("Metal cannot preserve the precision of v" ++ show n.nodeId
-                    ++ " (" ++ show n.ty ++ ") in " ++ fg.fnName)
+    Just n => Left (MetalPrecision n.nodeId n.ty fg.fnName)
     Nothing => traverse_ (traverse_ checkArg . (.args)) fg.regions
   where
     representable : Ty -> Bool
@@ -136,9 +177,9 @@ metalPrecision ig fg =
     representable (TLArray _ el) = representable el
     representable _ = True
 
-    checkArg : BlockArg -> Either String ()
+    checkArg : BlockArg -> Either MetalFault ()
     checkArg arg = if representable arg.argTy then Right ()
-                   else Left ("Metal cannot preserve the precision of argument v" ++ show arg.argId)
+                   else Left (MetalArgPrecision arg.argId arg.argTy)
 
     invalid : UOpNode -> Bool
     invalid n = case n.instr of
@@ -191,10 +232,10 @@ bindVar u nm st =
   , emitted := SS.insert u st.emitted } st
 
 public export
-paramAt : GpuKernelSpec p -> Nat -> Either String KernelParam
+paramAt : GpuKernelSpec p -> Nat -> Either MetalFault KernelParam
 paramAt spec idx = case listNth idx spec.params of
   Just param => Right param
-  Nothing    => Left ("missing parameter " ++ show idx ++ " in Metal kernel " ++ spec.name)
+  Nothing    => Left (MetalDevice (MissingParam spec.name idx))
 
 public export
 nameOf : MetalState -> UOpId -> String
@@ -245,12 +286,12 @@ emitSignature spec st0 =
 -- Per-lane arrays are initialized at the lexical allocation site.
 -- Published tiles have a checked writer for every visible cell.
 export
-allocateScratch : SharedBuffer -> Nat -> MetalState -> Either String MetalState
+allocateScratch : SharedBuffer -> Nat -> MetalState -> Either MetalFault MetalState
 allocateScratch b indent st = do
   let sn = "s" ++ show b.node
       arr = mslType b.ty ++ " " ++ sn ++ "[" ++ show b.count ++ "]"
   decl <- case b.space of
     LanePrivate => Right ("thread " ++ arr ++ " = {};")
     BlockTile => Right ("threadgroup " ++ arr ++ ";")
-    LaneSlices _ => Left "PTX scratch layout in Metal"
+    LaneSlices threads => Left (MetalScratchLayout b.node threads)
   pure (bindVar b.node sn (emitLine indent decl st))

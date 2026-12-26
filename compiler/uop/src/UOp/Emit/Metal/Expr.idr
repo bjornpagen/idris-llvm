@@ -50,18 +50,18 @@ reinterpret _ dst _ x = "as_type<" ++ mslType dst ++ ">(" ++ x ++ ")"
 -- Extensions select the interpretation of the source bits independently
 -- of their storage type. Reinterpret at the original width before Metal
 -- can promote a narrow operand.
-wordView : Signedness -> Ty -> Either String (String -> String)
-wordView sign (TInt w stored) =
+wordView : Signedness -> UOpId -> Ty -> Either MetalFault (String -> String)
+wordView sign _ (TInt w stored) =
   if sign == stored then Right id
   else Right (reinterpret (TInt w stored) (TInt w sign) BitcastIntSign)
-wordView _ t = Left ("expected an integer operand, got " ++ show t)
+wordView _ u t = Left (MetalIntegerOperand u t)
 
-emitAluExpr : MetalState -> UOpNode -> AluOp -> Either String String
+emitAluExpr : MetalState -> UOpNode -> AluOp -> Either MetalFault String
 emitAluExpr st nd op =
   let ty = nd.ty
-      one : String -> String -> Either String String
+      one : String -> String -> Either MetalFault String
       one = \f, a => Right (f ++ "(" ++ a ++ ")")
-      two : String -> String -> String -> Either String String
+      two : String -> String -> String -> Either MetalFault String
       two = \s, a, b => Right ("(" ++ a ++ " " ++ s ++ " " ++ b ++ ")")
       call = \f, a, b => one f (a ++ ", " ++ b)
       -- Arithmetic sign operations can flush subnormal inputs with either sign.
@@ -85,7 +85,7 @@ emitAluExpr st nd op =
     (AluSplat, [a])  => one (mslType ty) a
     (AluRecip, [a])  => divide unit a
     (_, [a]) => if elem op [AluSin, AluCos, AluTan, AluASin, AluACos, AluATan, AluLog, AluClz, AluCtz, AluExp2, AluLog2]
-                   then one (aluOpName op) a else Left ("unsupported unary Metal operation " ++ aluOpName op)
+                   then one (aluOpName op) a else Left (MetalDevice (UnsupportedAlu nd.nodeId op ty 1))
     (AluSub, [a,b])  => Right (mslArithmetic ty "-" a b)
     (AluFSub, [a,b]) => if ty == TF32 then call "::idris_add" a (neg b) else two "-" a b
     (AluUDiv, [a,b]) => two "/" a b
@@ -108,9 +108,9 @@ emitAluExpr st nd op =
     (_, [a,b]) => case binaryArithmetic op ty of
       Just (Combine step) => Right (mslCombine step a b)
       Just (ShiftBits w sign left) => Right (shiftExpr w sign left a b)
-      Nothing => Left ("unsupported binary Metal operation " ++ aluOpName op)
+      Nothing => Left (MetalDevice (UnsupportedAlu nd.nodeId op ty 2))
     (AluFma, [a,b,c]) => if ty == TBF16
-      then Left ("unsupported Metal BF16 FMA: no single-rounding overload at v" ++ show nd.nodeId)
+      then Left (MetalBf16Fma nd.nodeId)
       else one "fma" (a ++ ", " ++ b ++ ", " ++ c)
     (AluLop3 imm, [a,b,c]) =>
       let bit = \i, m, x => if (i .&. m) /= 0 then x else "(~" ++ x ++ ")"
@@ -118,13 +118,13 @@ emitAluExpr st nd op =
           terms = mapMaybe (\(i,m) => if (imm .&. m) == 0 then Nothing else Just (term i))
                            (zip (the (List Integer) [0..7]) [1,2,4,8,16,32,64,128])
       in Right (if isNil terms then "0u" else "(" ++ joinBy " | " terms ++ ")")
-    _ => Left ("unsupported Metal operation or arity: " ++ aluOpName op)
+    _ => Left (MetalDevice (UnsupportedAlu nd.nodeId op ty (length nd.src)))
 
 -- MIN / -1 wraps to MIN with remainder zero. Correct a negative
 -- remainder by subtraction for a negative divisor, never by negating MIN.
-euclid : Nat -> UOpNode -> Bool -> MetalState -> Either String MetalState
+euclid : Nat -> UOpNode -> Bool -> MetalState -> Either MetalFault MetalState
 euclid indent n modulo st = do
-  let [x,y] = n.src | _ => Left "signed division requires two operands"
+  let [x,y] = n.src | _ => Left (metalArity n)
   let a = nameOf st x
       b = nameOf st y
       v = "v" ++ show n.nodeId
@@ -149,7 +149,7 @@ indexExpr st (Address base origins terms) =
   in nameOf st base ++ "[" ++ linear ++ "]"
 
 public export
-emitExpressionM : IndexedGraph -> Nat -> UOpNode -> MetalState -> Either String MetalState
+emitExpressionM : IndexedGraph -> Nat -> UOpNode -> MetalState -> Either MetalFault MetalState
 emitExpressionM ig indent nd st =
   if isEmitted st nd.nodeId then Right st
   else
@@ -168,40 +168,41 @@ emitExpressionM ig indent nd st =
          InstCast cop =>
            case nd.src of
              [s0] => do
-               srcTy <- valueTyM ig s0
+               srcTy <- mapFst MetalDevice (valueTyM ig s0)
                let x = nameOf st s0
                    convert = \v => bindDecl ("static_cast<" ++ nm ++ ">(" ++ v ++ ")")
                case cop of
                  CastBitcast => case decideBitcast srcTy nd.ty of
                    Just ok => Right (bindDecl (reinterpret srcTy nd.ty ok x))
-                   Nothing => Left "invalid Metal bitcast"
-                 CastZExt => (\view => convert (view x)) <$> wordView Unsigned srcTy
-                 CastSExt => (\view => convert (view x)) <$> wordView Signed srcTy
+                   Nothing => Left (MetalDevice (BadBitcast nd.nodeId srcTy nd.ty))
+                 CastZExt => (\view => convert (view x)) <$> wordView Unsigned s0 srcTy
+                 CastSExt => (\view => convert (view x)) <$> wordView Signed s0 srcTy
                  _ => Right (convert x)
-             _ => Left "cast missing operand"
+             _ => Left (metalArity nd)
          InstWhere =>
            case nd.src of
              [c, t, f] => Right (bindDecl ("select(" ++ nameOf st f ++ ", " ++ nameOf st t ++ ", " ++ nameOf st c ++ ")"))
-             _         => Left "where expects 3 operands"
+             _         => Left (metalArity nd)
          InstArrayView _ => do
-           view <- gpuView ig nd.nodeId
+           view <- mapFst MetalDevice (gpuView ig nd.nodeId)
            pure (bindVar nd.nodeId (nameOf st view.base) st)
          InstArrayIndex => do
-           let arr :: ix = nd.src | [] => Left "array_index missing buffer"
-           either (Left . show) (Right . bindDecl . indexExpr st) (indexAddress (SM.lookup arr ig.views) arr ix)
-         _ => Left ("unsupported Metal expression: " ++ opName nd.op)
+           let arr :: ix = nd.src | [] => Left (metalArity nd)
+           addr <- mapFst (MetalDevice . DeviceAddress) (indexAddress (SM.lookup arr ig.views) arr ix)
+           pure (bindDecl (indexExpr st addr))
+         _ => Left (MetalDevice (UnsupportedOp nd.nodeId nd.op))
 
 export
-demandM : FnGraph -> IndexedGraph -> Nat -> List UOpId -> MetalState -> Either String MetalState
-demandM fg ig indent = demandGpu fg ig isEmitted (emitExpressionM ig indent)
+demandM : FnGraph -> IndexedGraph -> Nat -> List UOpId -> MetalState -> Either MetalFault MetalState
+demandM fg ig indent = demandGpu MetalDevice fg ig isEmitted (emitExpressionM ig indent)
 
 public export
 emitStmtsSpanM : IndexedGraph -> List UOpId -> Nat ->
-                 (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
-                 MetalState -> Either String MetalState
+                 (UOpNode -> Nat -> MetalState -> Either MetalFault MetalState) ->
+                 MetalState -> Either MetalFault MetalState
 emitStmtsSpanM ig stmts indent emitStmtFn st0 = foldlM step st0 stmts
   where
-    step : MetalState -> UOpId -> Either String MetalState
+    step : MetalState -> UOpId -> Either MetalFault MetalState
     step st sid = do
-      Just n <- pure (findNodeM ig sid) | Nothing => Left ("missing Metal statement v" ++ show sid)
+      Just n <- pure (findNodeM ig sid) | Nothing => Left (MetalDevice (MissingStatement sid))
       emitStmtFn n indent st

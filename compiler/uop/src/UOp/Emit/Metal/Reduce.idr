@@ -49,8 +49,8 @@ paddingValue f st = case f.padding of
   BySeed => nameOf st f.red.seed
 
 stripedLoop : CooperativeFold -> Nat -> String -> String ->
-              (Reduction -> Nat -> String -> MetalState -> Either String MetalState) ->
-              MetalState -> Either String MetalState
+              (Reduction -> Nat -> String -> MetalState -> Either MetalFault MetalState) ->
+              MetalState -> Either MetalFault MetalState
 stripedLoop f ind lane stride step st = do
   let iv = "v" ++ show f.ivId
       acc = "acc" ++ show f.redId
@@ -64,7 +64,7 @@ seeded f st value =
   let seed = nameOf st f.red.seed
   in nameOf st f.red.extent ++ " > 0l ? " ++ mslCombine f.red.step seed value ++ " : " ++ seed
 
-openRow : GpuKernelSpec p -> String -> (UOpId, UOpId) -> MetalState -> Either String MetalState
+openRow : GpuKernelSpec p -> String -> (UOpId, UOpId) -> MetalState -> Either MetalFault MetalState
 openRow spec index (rp, rows) st = do
   root <- demandM spec.body (indexKernel spec) 1 [rows] st
   let row = "v" ++ show rp
@@ -73,9 +73,9 @@ openRow spec index (rp, rows) st = do
 
 export
 emitMetalGroup : GpuKernelSpec p -> IndexedGraph -> RowFoldPlan -> Maybe (UOpId, UOpId) ->
-                 (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
-                 (Reduction -> Nat -> String -> MetalState -> Either String MetalState) ->
-                 MetalState -> Either String MetalState
+                 (UOpNode -> Nat -> MetalState -> Either MetalFault MetalState) ->
+                 (Reduction -> Nat -> String -> MetalState -> Either MetalFault MetalState) ->
+                 MetalState -> Either MetalFault MetalState
 emitMetalGroup spec ig plan domain stmt step st = do
   let parts = show (rowPartialCount spec.blockX)
       init = emitLine 1 ("threadgroup uint partials[" ++ parts ++ "];") st
@@ -91,7 +91,7 @@ emitMetalGroup spec ig plan domain stmt step st = do
         (emitLine 2 hdr (bindVar col ("v" ++ show col) ready))
   Right (emitLines 0 ["    }", "  }", "}"] done)
   where
-    loops : List CooperativeFold -> MetalState -> Either String MetalState
+    loops : List CooperativeFold -> MetalState -> Either MetalFault MetalState
     loops [] s = Right s
     loops (f :: rest) s = do
       ready <- demandM spec.body ig 2 [f.red.extent, f.red.seed] s
@@ -116,9 +116,9 @@ emitMetalGroup spec ig plan domain stmt step st = do
 export
 emitMetalWarp : GpuKernelSpec p -> IndexedGraph -> WarpReduceMatch ->
                 Either (Maybe UOpId) (UOpId, UOpId) ->
-                (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
-                (Reduction -> Nat -> String -> MetalState -> Either String MetalState) ->
-                MetalState -> Either String MetalState
+                (UOpNode -> Nat -> MetalState -> Either MetalFault MetalState) ->
+                (Reduction -> Nat -> String -> MetalState -> Either MetalFault MetalState) ->
+                MetalState -> Either MetalFault MetalState
 emitMetalWarp spec ig plan dest stmt step st = do
   let wm = plan.reduction
       rv = "v" ++ show wm.redId

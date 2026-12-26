@@ -247,13 +247,13 @@ record Render where
 metal : {p : GpuProfileId} -> {auto 0 apple : gpuBackend p = BackendMetal} ->
         GpuKernelSpec p -> Either String Render
 metal s = do
-  code <- emitMetal [s]
+  code <- mapFst show (emitMetal [s])
   let align = \t => (if s.usesTensorMma && isArrayTy t then 2 else 1) * deviceStride (arrayElemTy t)
   pure (Rendered code (map (align . (.ty)) s.params) 0)
 
 nvidia : (tier : PtxTier) -> GpuKernelSpec (ptxProfile tier) -> Either String Render
 nvidia tier s = do
-  ptx <- emitPTX tier [s]
+  ptx <- mapFst show (emitPTX tier [s])
   [plan] <- pure ptx.bindingPlans | _ => Left "expected one PTX entry"
   pure (Rendered ptx.ptxSource (map (.alignBytes) plan.params) plan.maxRegsPerThread)
 
@@ -319,13 +319,13 @@ compile p abi vs ks (i,k) = do
   parents <- traverse (resolve ks) k.deps
   let deps = sort (map fst parents)
   unless (all (< i) deps && length deps == length (nub deps)) (Left "invalid dispatch dependencies")
-  verified <- verifySource (gpuProfileTarget p) k.kernel
+  verified <- mapFst show (verifySource (gpuProfileTarget p) k.kernel)
   let request : PlanRequest p = case (abi,k.arith) of
         (Indexed (OpProject {}) _, RelaxedMma _) => ReqMatrixAuto
         (Dense, RelaxedMma _) => ReqMatrixAuto
         _ => ReqElement
-  Right spec <- pure (planGpuKernel p request verified) | Left err => Left (show err)
-  law <- fpCode <$> requireArithmetic (arithmetic k.arith) spec
+  spec <- mapFst show (planGpuKernel p request verified)
+  law <- fpCode <$> mapFst show (requireArithmetic (arithmetic k.arith) spec)
   args <- case abi of Dense => denseArgs vs verified k.bindings; Indexed _ xs => Right xs
   Right ready <- pure (bindLaunch spec args) | Left e => Left (show e)
   case (abi, boundGrid ready) of
@@ -555,7 +555,7 @@ compileArray dir target mode call = do
     Nothing => do
       let host = resolveHost SpecHost
       let Right ir = verifySource (targetHardware host) kernel >>= flip emitArrayModule bindings
-            | Left err => pure (compiled (Left err))
+            | Left err => pure (compiled (Left (show err)))
       Right _ <- sequence <$> traverse (writeInput scratch dir) sources | Left err => pure (Left err)
       Right () <- writeText (dir ++ "/kernel.ll") ir | Left err => pure (Left err)
       writeText (dir ++ "/plan.json")

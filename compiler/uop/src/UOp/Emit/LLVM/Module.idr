@@ -37,7 +37,7 @@ import UOp.Types
 ||| Array clients lend raw storage and a fresh output. Managed Idris
 ||| functions keep their own calling convention and ownership lowering.
 export
-emitArrayModule : VerifiedKernel -> List LaunchArg -> Either String String
+emitArrayModule : VerifiedKernel -> List LaunchArg -> Either KernelError String
 emitArrayModule kernel args = do
   body <- emitCpuContraction kernel args
   pure ("target triple = \"" ++ targetTriple (hwTargetId (kernelTarget kernel)) ++ "\"\n\n" ++ body)

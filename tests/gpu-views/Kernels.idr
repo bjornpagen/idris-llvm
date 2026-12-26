@@ -28,8 +28,8 @@ quotients = arrayKernel "ratios" (FixedRows 4) [(TLArray 1 TF32, Borrow), (TLArr
 
 plan : FnGraph -> Either String (GpuKernelSpec ProfMetalM2Max)
 plan graph = do
-  kernel <- verifyKernel (gpuProfileTarget ProfMetalM2Max) graph
-  either (Left . show) Right (planGpuKernel ProfMetalM2Max ReqElement kernel)
+  kernel <- mapFst show (verifyKernel (gpuProfileTarget ProfMetalM2Max) graph)
+  mapFst show (planGpuKernel ProfMetalM2Max ReqElement kernel)
 
 main : IO ()
 main = do
@@ -39,4 +39,4 @@ main = do
       cases = [conv "simple" 1 1 1 1, conv "pair" 2 1 2 1, conv "ordered" 3 8 2 2,
                conv "narrow" 1 1 4 1, up "reverse" 1 1 0, up "skip" 1 1 1, up "wide" 2 33 0,
                biasActGraph "relu" 1 2 ActRelu, biasActGraph "clamp" 1 2 ActReluClamp01, quotients]
-  either die putStr (traverse plan cases >>= emitMetal)
+  either die putStr (traverse plan cases >>= mapFst show . emitMetal)

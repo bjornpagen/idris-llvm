@@ -21,7 +21,7 @@ data PtxReduction
   | SingleCta (Maybe UOpId)
 
 emitCtaReduce : String -> String -> Nat -> AcOp -> PtxScalarTy -> String -> String ->
-                PtxState -> Either String PtxState
+                PtxState -> Either PtxFault PtxState
 emitCtaReduce lane warp nw ac ty acc pad st0 = do
   let (sm, s1) = r64 st0
       (skipWrite, s2) = freshLbl "skip_write" s1
@@ -42,9 +42,9 @@ export
 emitWarpButterflyReducePlan : {profile : GpuProfileId} ->
                               PtxKernelHeader profile ->
                               WarpReduceMatch -> PtxReduction ->
-                              (List UOpId -> PtxState -> Either String PtxState) ->
-                              (RegionId -> String -> AcOp -> PtxScalarTy -> PtxState -> Either String PtxState) ->
-                              PtxState -> Either String (PtxLaunchPlan profile, PtxState)
+                              (List UOpId -> PtxState -> Either PtxFault PtxState) ->
+                              (RegionId -> String -> AcOp -> PtxScalarTy -> PtxState -> Either PtxFault PtxState) ->
+                              PtxState -> Either PtxFault (PtxLaunchPlan profile, PtxState)
 emitWarpButterflyReducePlan hdr planMatch mode span step st0 = do
   let ig   = indexKernel hdr.kernel
       warp = (gpuLimits profile).group.subgroupWidth
@@ -89,7 +89,7 @@ emitWarpButterflyReducePlan hdr planMatch mode span step st0 = do
   limit <- lookupRegP s8 p.red.extent
   seed <- lookupRegP s8 p.red.seed
   pad <- case p.padding of
-    ByIdentity x => maybe (Left "unsupported PTX reduction padding") Right (ptxIdentityLit x sc)
+    ByIdentity x => ptxIdentityLit x sc
     BySeed       => Right seed
   let (iv, s9) = r64 s8
       (acc, s10) = allocS (ptxScalarRegClass sc) s9

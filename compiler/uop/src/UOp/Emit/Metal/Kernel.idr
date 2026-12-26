@@ -40,26 +40,26 @@ record MetalControl where
   exitTo : MetalExit
   loops : List RegionId
 
-declareM : RegionNode -> Nat -> MetalState -> Either String MetalState
+declareM : RegionNode -> Nat -> MetalState -> Either MetalFault MetalState
 declareM r indent st = do
   s <- foldlM alloc st r.args
   -- The join's parameters live across both scopes. The statements
   -- following its declaration are private to the first scope.
   pure (if r.kind == RgnJoin then emitLine indent "{" ({pendingJoins := (r.rgnId,s.emitted) :: s.pendingJoins} s) else s)
   where
-    alloc : MetalState -> BlockArg -> Either String MetalState
+    alloc : MetalState -> BlockArg -> Either MetalFault MetalState
     alloc s (MkBlockArg u TUnit _) = Right (bindVar u "0u" s)
     alloc s a = do
       -- A scalar local cannot carry a buffer's address space or strides.
-      when (isArrayTy a.argTy) (Left "Metal cannot transfer buffers through block arguments")
+      when (isArrayTy a.argTy) (Left (MetalBufferArg a.argId a.argTy))
       let v = "v" ++ show a.argId
       pure (bindVar a.argId v (emitLine indent (mslType a.argTy ++ " " ++ v ++ ";") s))
 
-copyJumpArgsM : Nat -> List (BlockArg, UOpId) -> MetalState -> Either String MetalState
+copyJumpArgsM : Nat -> List (BlockArg, UOpId) -> MetalState -> Either MetalFault MetalState
 copyJumpArgsM _ [] s = Right s
 copyJumpArgsM indent ((MkBlockArg _ TUnit _, _) :: rest) s = copyJumpArgsM indent rest s
 copyJumpArgsM indent ((a, v) :: rest) s = do
-  unless (isEmitted s a.argId && isEmitted s v) (Left "unbound Metal jump operand")
+  unless (isEmitted s a.argId && isEmitted s v) (Left (MetalDevice (UnboundJump a.argId v)))
   let tmp = "next_v" ++ show a.argId
       save = "const " ++ mslType a.argTy ++ " " ++ tmp ++ " = " ++ nameOf s v ++ ";"
   next <- copyJumpArgsM indent rest (emitLine indent save s)
@@ -80,27 +80,26 @@ dotLoads ig red = do
 mutual
   -- A range or reduction introduces its own jump scope.
   emitBodyM : GpuKernelSpec p -> IndexedGraph -> Nat -> RegionId -> Nat -> MetalExit ->
-              MetalState -> Either String MetalState
+              MetalState -> Either MetalFault MetalState
   emitBodyM spec ig depth rid indent out st = do
     s <- emitRegionM spec ig depth rid indent (Control out []) ({pendingJoins := []} st)
     pure ({pendingJoins := st.pendingJoins} s)
 
-  emitStmtM : GpuKernelSpec p -> IndexedGraph -> Nat -> UOpNode -> Nat -> MetalState -> Either String MetalState
-  emitStmtM _ _ Z _ _ _ = Left "region nesting exceeded graph region count"
+  emitStmtM : GpuKernelSpec p -> IndexedGraph -> Nat -> UOpNode -> Nat -> MetalState -> Either MetalFault MetalState
+  emitStmtM _ _ Z nd _ _ = Left (MetalDevice (RegionDepth nd.home))
   emitStmtM spec ig (S depth) nd indent st0 = do
     ready <- demandM spec.body ig indent nd.src st0
     let st = if nd.ty == TUnit then bindVar nd.nodeId "0u" ready else ready
         bind = \rhs => let v = "v" ++ show nd.nodeId
                        in bindVar nd.nodeId v (emitLine indent ("const " ++ mslType nd.ty ++ " " ++ v ++ " = " ++ rhs ++ ";") st)
     if gpuExpression nd then emitExpressionM ig indent nd st else case nd.instr of
-      InstAlloc _ => do b <- scratchAt spec nd.nodeId; allocateScratch b indent st
+      InstAlloc _ => do b <- mapFst MetalDevice (scratchAt spec nd.nodeId); allocateScratch b indent st
       InstSync FenceThread => Right st
-      InstSync FenceDevice => Left "Metal cannot represent a device ordering fence"
-      InstSync FenceSystem => Left "Metal cannot represent a system ordering fence"
       InstSync ArriveWarp => Right (emitLine indent "simdgroup_barrier(mem_flags::mem_threadgroup);" st)
       InstSync ArriveCta => Right (emitLine indent "threadgroup_barrier(mem_flags::mem_threadgroup);" st)
+      InstSync scope => Left (MetalFence nd.nodeId scope)
       InstShuffle sm => do
-        let [valId, laneId] = nd.src | _ => Left "shuffle expects (val, laneOrMask)"
+        let [valId, laneId] = nd.src | _ => Left (metalArity nd)
         let k = "uint(" ++ nameOf st laneId ++ ")"
             -- PTX returns the calling lane for a shift beyond the group.
             src = case sm of
@@ -110,20 +109,20 @@ mutual
               _ => k
         pure (bind ("simd_shuffle(" ++ nameOf st valId ++ ", ushort(" ++ src ++ "))"))
       InstLoad => do
-        let [buf, ix] = nd.src | _ => Left "load expects (buf, idx)"
+        let [buf, ix] = nd.src | _ => Left (metalArity nd)
         pure (bind (nameOf st buf ++ "[" ++ nameOf st ix ++ "]"))
       InstStore => do
-        let [buf, ix, val] = nd.src | _ => Left "store expects (buf, idx, val)"
+        let [buf, ix, val] = nd.src | _ => Left (metalArity nd)
         pure (emitLine indent (nameOf st buf ++ "[" ++ nameOf st ix ++ "] = " ++ nameOf st val ++ ";") st)
       InstRange {} => do
-        (binding, ext, body, p0) <- plannedRange spec nd
+        (binding, ext, body, p0) <- mapFst MetalDevice (plannedRange spec nd)
         let iv = "v" ++ show p0
             header = rangeHeader spec binding iv (nameOf st ext)
             st1 = emitLines indent header (bindVar p0 iv st)
         st2 <- emitBodyM spec ig depth body (S indent) (RangeExit body) st1
         Right (emitLine indent "}" st2)
       InstReduce {} => do
-        (red, p0) <- plannedReduction spec nd
+        (red, p0) <- mapFst MetalDevice (plannedReduction spec nd)
         let av = "v" ++ show nd.nodeId
             iv = "v" ++ show p0
             decl = mslType red.accTy ++ " " ++ av ++ " = "
@@ -142,12 +141,13 @@ mutual
             body <- emitBodyM spec ig depth red.bodyId (S indent) (ReduceExit red av) (emitLines indent hdr start)
             pure (emitLine indent "}" body)
         pure (bindVar nd.nodeId av ({emitted := st.emitted} result))
-      _         => Left ("unsupported statement op in Metal kernel: " ++ opName nd.op)
+      _         => Left (MetalDevice (UnsupportedOp nd.nodeId nd.op))
 
   flushPendingJoinsM : GpuKernelSpec p -> IndexedGraph -> Nat -> Nat -> Nat -> MetalControl ->
-                       MetalState -> Either String MetalState
+                       MetalState -> Either MetalFault MetalState
   flushPendingJoinsM _ _ Z mark _ _ st =
-    if length st.pendingJoins <= mark then Right st else Left "unemitted Metal join"
+    let depth = length st.pendingJoins
+    in if depth <= mark then Right st else Left (MetalDevice (PendingJoinDepth depth))
   flushPendingJoinsM spec ig (S d') joinMark indent control st0 =
     if length st0.pendingJoins <= joinMark then Right st0
     else case st0.pendingJoins of
@@ -159,22 +159,22 @@ mutual
         flushPendingJoinsM spec ig d' joinMark indent control st3
 
   emitRegionM : GpuKernelSpec p -> IndexedGraph -> Nat -> RegionId -> Nat -> MetalControl ->
-                MetalState -> Either String MetalState
-  emitRegionM _ _ Z _ _ _ _ = Left "region nesting exceeded graph region count"
+                MetalState -> Either MetalFault MetalState
+  emitRegionM _ _ Z rid _ _ _ = Left (MetalDevice (RegionDepth rid))
   emitRegionM spec ig (S depth) rgnId indent control st0 = do
-    Just rn <- pure (findRgnM ig rgnId) | Nothing => Left "missing region"
-    sites <- gpuSpine ig rn
+    Just rn <- pure (findRgnM ig rgnId) | Nothing => Left (MetalDevice (MissingRegion rgnId))
+    sites <- mapFst MetalDevice (gpuSpine ig rn)
     st1 <- foldlM (\s, site => case site of
       BindLabel child => declareM child indent s
       EmitBinding n => emitStmtM spec ig depth n indent s) st0 sites
-    Just term <- pure (findNodeM ig rn.term) | Nothing => Left "missing terminator"
+    Just term <- pure (findNodeM ig rn.term) | Nothing => Left (MetalDevice (MissingTerminator rgnId rn.term))
     ready <- demandM spec.body ig indent term.src st1
     st2 <- emitTermM spec ig depth rn term indent control ready
     end <- flushPendingJoinsM spec ig depth (length st0.pendingJoins) indent control st2
     pure ({emitted := st0.emitted} end)
 
   emitTermM : GpuKernelSpec p -> IndexedGraph -> Nat -> RegionNode -> UOpNode -> Nat -> MetalControl ->
-              MetalState -> Either String MetalState
+              MetalState -> Either MetalFault MetalState
   emitTermM spec ig depth rn term indent control st =
     case term.instr of
       InstReturn =>
@@ -184,14 +184,14 @@ mutual
             (True, [rv]) =>
               let cond = if usesGrid2 spec then "(gid2.x == 0u && gid2.y == 0u)" else "(gid == 0u)"
               in Right (emitLines indent ["if " ++ cond ++ " { out_result[0] = " ++ nameOf st rv ++ "; }", "return;"] st)
-            _ => Left "missing Metal kernel result"
+            _ => Left (MetalKernelResult term.nodeId (length term.src))
           RangeExit rid => Right (finish rid st)
           ReduceExit red acc => do
-            let [v] = term.src | _ => Left "missing Metal reduction result"
+            let [v] = term.src | _ => Left (MetalReduceResult term.nodeId (length term.src))
             let combine = acc ++ " = " ++ mslCombine red.step acc (nameOf st v) ++ ";"
             pure (finish red.bodyId (emitLine indent combine st))
       InstSwitch arms defR => do
-        let [sc] = term.src | _ => Left "switch missing scrutinee or arms"
+        let [sc] = term.src | _ => Left (metalArity term)
         let opened = emitLine indent ("switch (" ++ nameOf st sc ++ ") {") st
         cases <- foldlM (\s, (tgt, keys) => do
           let labels = emitLines indent (map (\key => "case " ++ show key ++ ":") keys) s
@@ -200,7 +200,7 @@ mutual
         def <- emitRegionM spec ig depth defR (S indent) control (emitLine indent "default: {" cases)
         pure (emitLines indent ["} break;", "}"] def)
       InstJump dest => do
-        edge <- gpuJump ig rn control.loops st.pendingJoins dest term.src
+        edge <- mapFst MetalDevice (gpuJump ig rn control.loops st.pendingJoins dest term.src)
         copied <- copyJumpArgsM indent edge.moves st
         -- Metal has no goto. A transfer to an ancestor exits every
         -- intervening loop and skips joins until the destination matches.
@@ -210,7 +210,7 @@ mutual
             s <- emitRegionM spec ig depth dest (S indent) ({loops := dest :: control.loops} control) opened
             pure (emitLine indent ("} while (dest_r == " ++ show dest ++ "ul);") s)
           _ => Right (route dest copied)
-      _ => Left ("unsupported terminator in Metal kernel: " ++ opName term.op)
+      _ => Left (MetalDevice (UnsupportedOp term.nodeId term.op))
     where
       route : RegionId -> MetalState -> MetalState
       route rid = emitLine indent ("dest_r = " ++ show rid ++ "ul;")
@@ -218,7 +218,7 @@ mutual
       finish : RegionId -> MetalState -> MetalState
       finish rid s = if null control.loops && null s.pendingJoins then s else route rid s
 
-emitMetalKernel : GpuKernelSpec p -> Either String (GpuKernelSpec p, Bool, String)
+emitMetalKernel : GpuKernelSpec p -> Either MetalFault (GpuKernelSpec p, Bool, String)
 emitMetalKernel spec = do
   let ig = indexKernel spec
   metalPrecision ig spec.body
@@ -375,9 +375,9 @@ divisionMath = """
 -- A single M5 module can contain both cooperative and SIMD-group products.
 export
 emitMetal : {p : GpuProfileId} -> {auto 0 apple : gpuBackend p = BackendMetal} ->
-            List (GpuKernelSpec p) -> Either String String
+            List (GpuKernelSpec p) -> Either MetalFault String
 emitMetal {p} kernels = do
-  units <- emitKernelBatch emitMetalKernel kernels
+  units <- emitKernelBatch MetalDevice emitMetalKernel kernels
   let u = foldl appendKernel (MkModule False False False False False []) units
   Right $ "// " ++ show p ++ "\n#include <metal_stdlib>\n#include <metal_simdgroup>\n"
     ++ (if u.matrix then "#include <metal_simdgroup_matrix>\n" else "")

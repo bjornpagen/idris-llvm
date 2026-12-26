@@ -1256,11 +1256,11 @@ emitOneWorkload w =
              WorkloadMeta -> Either String EmittedWorkload
     emitOn p {apple} meta = do
       let file = w.name ++ ".metal"
-      kernel <- verifySource (gpuProfileTarget p) meta.wmKernel
+      kernel <- mapFst show (verifySource (gpuProfileTarget p) meta.wmKernel)
       Right spec <- pure (planGpuKernel p (request {p} {apple} meta) kernel)
         | Left err => Left (w.name ++ ": " ++ show err)
       vl <- verifyLaunchContract w.name meta spec
-      source <- emitMetal {p} {apple} [spec]
+      source <- mapFst show (emitMetal {p} {apple} [spec])
       unless (containsSubstr ("kernel void " ++ w.name ++ "(") source) $
         Left ("missing entry point " ++ w.name)
       case meta.wmProfile of

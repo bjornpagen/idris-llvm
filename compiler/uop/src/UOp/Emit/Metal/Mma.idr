@@ -16,126 +16,53 @@ import UOp.Bits
 import UOp.Emit.GpuCommon
 import UOp.Emit.Metal.Types
 import UOp.Op
+import UOp.Schedule.Apply
 import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Types
 
 %default total
 
--- 1. Closed Format, Layout, and Boundary-Validated Plan Representations
+-- Keep the admitted accumulation policy through the store. Exact FP16
+-- stays in half registers, including at a partial tile boundary.
+accMatTy : MmaAccumPolicy -> String
+accMatTy AccExactF16 = "simdgroup_half8x8"
+accMatTy _ = "simdgroup_float8x8"
 
-||| Closed hardware accumulator matrix format for Apple Metal `simdgroup_matrix`
-||| and Metal 4 cooperative tensors. Selected strictly once at the boundary from
-||| `resolveMmaAccumPolicy`:
-||| - `AccF32`: `simdgroup_float8x8` (`AccExactF32`, or `AccWidenedF16ToF32`
-|||   only when `fpContract.allowAccWiden` is explicitly granted).
-||| - `AccF16`: `simdgroup_half8x8` (`AccExactF16`, true hardware FP16
-|||   accumulation with zero FP32 widening; restricted to `FmtF16` inputs,
-|||   `OutF16` output, and `KindDenseSingle`).
-public export
-data MmaAccFmt = AccF32 | AccF16
+accZeroInit : MmaAccumPolicy -> String
+accZeroInit AccExactF16 = "make_filled_simdgroup_matrix<half, 8, 8>(half(0.0h))"
+accZeroInit _ = "make_filled_simdgroup_matrix<float, 8, 8>(0.0f)"
 
-public export
-Eq MmaAccFmt where
-  AccF32 == AccF32 = True
-  AccF16 == AccF16 = True
-  _      == _      = False
+data SimdStore
+  = StoreDirectNative
+  | StoreNarrowFromF32 FloatDType
+  | StoreGeGlu Nat FloatDType
 
-public export
-Show MmaAccFmt where
-  show AccF32 = "AccF32"
-  show AccF16 = "AccF16"
+outScalarTy : FloatDType -> String
+outScalarTy = mslType . floatTy
 
-public export
-accMatTy : MmaAccFmt -> String
-accMatTy AccF32 = "simdgroup_float8x8"
-accMatTy AccF16 = "simdgroup_half8x8"
+castOutExpr : FloatDType -> String -> String
+castOutExpr DtF32 e = e
+castOutExpr ty e = outScalarTy ty ++ "(" ++ e ++ ")"
 
-public export
-accElemTy : MmaAccFmt -> String
-accElemTy AccF32 = "float"
-accElemTy AccF16 = "half"
+-- The chunk's own law governs both the arithmetic and its helper names.
+formBMulAdd : FpContract -> String -> String -> String -> String
+formBMulAdd law a b c =
+  if law.allowFma then "fma(" ++ a ++ ", " ++ b ++ ", " ++ c ++ ")"
+  else "((" ++ a ++ ") * (" ++ b ++ ") + (" ++ c ++ "))"
 
-public export
-accZeroInit : MmaAccFmt -> String
-accZeroInit AccF32 = "make_filled_simdgroup_matrix<float, 8, 8>(0.0f)"
-accZeroInit AccF16 = "make_filled_simdgroup_matrix<half, 8, 8>(half(0.0h))"
-
-||| Closed output element format for Metal MMA epilogue stores (eliminates
-||| string comparisons downstream and makes invalid vector store types unrepresentable).
-data MmaOutFmt = OutF32 | OutF16 | OutBF16
-
-Eq MmaOutFmt where
-  OutF32  == OutF32  = True
-  OutF16  == OutF16  = True
-  OutBF16 == OutBF16 = True
-  _       == _       = False
-
-Show MmaOutFmt where
-  show OutF32  = "f32"
-  show OutF16  = "f16"
-  show OutBF16 = "bf16"
-
-||| Closed dense-single epilogue store mode pairing accumulator and output
-||| formats so invalid combinations (`AccF16 -> OutF32`, `AccF16 -> OutBF16`)
-||| are unrepresentable downstream.
-data DenseStoreMode
-  = StoreDirectNative MmaOutFmt
-  | StoreNarrowFromF32 MmaOutFmt Bool
-
-denseStoreOutFmt : DenseStoreMode -> MmaOutFmt
-denseStoreOutFmt (StoreDirectNative f)    = f
-denseStoreOutFmt (StoreNarrowFromF32 f _) = f
-
-outScalarTy : MmaOutFmt -> String
-outScalarTy OutF32  = "float"
-outScalarTy OutF16  = "half"
-outScalarTy OutBF16 = "bfloat"
-
-outVec2Ty : MmaOutFmt -> String
-outVec2Ty OutF32  = "float2"
-outVec2Ty OutF16  = "half2"
-outVec2Ty OutBF16 = "bfloat2"
-
-castOutExpr : MmaOutFmt -> String -> String
-castOutExpr OutF32  e = e
-castOutExpr OutF16  e = "half(" ++ e ++ ")"
-castOutExpr OutBF16 e = "bfloat(" ++ e ++ ")"
-
-||| Closed FMA contraction mode for Stage-1 online vocabulary chunk reductions.
-||| The chunk contract controls the update expression.
-||| - `FormBFmaAllowed`: emits hardware `fma(a, b, c)` in `idris_formb_*_fma`.
-||| - `FormBFmaForbidden`: emits separate IEEE-754 `((a) * (b) + (c))` with
-|||   zero `fma(` in `idris_formb_*_plain`, guarded separately so FMA and
-|||   non-FMA Stage-1 kernels in one Metal module never collide.
-data FormBFmaMode = FormBFmaAllowed | FormBFmaForbidden
-
-formBFmaModeOf : Bool -> FormBFmaMode
-formBFmaModeOf True  = FormBFmaAllowed
-formBFmaModeOf False = FormBFmaForbidden
-
-formBMulAdd : FormBFmaMode -> String -> String -> String -> String
-formBMulAdd FormBFmaAllowed   a b c = "fma(" ++ a ++ ", " ++ b ++ ", " ++ c ++ ")"
-formBMulAdd FormBFmaForbidden a b c = "((" ++ a ++ ") * (" ++ b ++ ") + (" ++ c ++ "))"
-
-formBTag : FormBFmaMode -> String
-formBTag FormBFmaAllowed   = "fma"
-formBTag FormBFmaForbidden = "plain"
-
-formBGuardMacro : FormBFmaMode -> String
-formBGuardMacro FormBFmaAllowed   = "IDRIS_FORMB_ONLINE_FMA_DEFINED"
-formBGuardMacro FormBFmaForbidden = "IDRIS_FORMB_ONLINE_PLAIN_DEFINED"
+formBTag : FpContract -> String
+formBTag law = if law.allowFma then "fma" else "plain"
 
 ||| Boundary-validated parameters for fused Stage-1 online vocabulary projection.
 record OnlineVocabStage1Plan where
   constructor MkOnlineVocabStage1Plan
   numChunks  : Nat
   chunkCols  : Nat
-  fmaMode    : FormBFmaMode
+  chunkLaw   : FpContract
   pInvTemp   : KernelParam
   pSoftcap   : KernelParam
   pMask      : Maybe KernelParam
-  pPartMax   : KernelParam
   pPartSum   : KernelParam
   pPartW     : KernelParam
   pPartArgmx : KernelParam
@@ -143,14 +70,8 @@ record OnlineVocabStage1Plan where
 ||| Closed execution-kind plan parsed once at the boundary so downstream emitters
 ||| carry only the validated fields legal for each contraction kind.
 data MmaKindPlan
-  = KindDenseSingle DenseStoreMode
-  | KindGateUpGeGlu Nat MmaOutFmt Bool
+  = KindStore SimdStore
   | KindOnlineVocabStage1 OnlineVocabStage1Plan
-
-outFmtOf : MmaKindPlan -> MmaOutFmt
-outFmtOf (KindDenseSingle sm)      = denseStoreOutFmt sm
-outFmtOf (KindGateUpGeGlu _ f _)   = f
-outFmtOf (KindOnlineVocabStage1 _) = OutF32
 
 ||| One RHS slice paired with its accumulator array name and N-axis element offset.
 ||| Single GEMM and Stage-1 online vocab carry `[("acc", 0)]`; fused GateUp+GeGLU carries
@@ -161,9 +82,8 @@ record RhsSlice where
   sliceOff : Nat
 
 rhsSlicesOf : MmaKindPlan -> List RhsSlice
-rhsSlicesOf (KindDenseSingle _)          = [MkRhsSlice "acc" 0]
-rhsSlicesOf (KindGateUpGeGlu upOff _ _)  = [MkRhsSlice "accG" 0, MkRhsSlice "accU" upOff]
-rhsSlicesOf (KindOnlineVocabStage1 _)    = [MkRhsSlice "acc" 0]
+rhsSlicesOf (KindStore (StoreGeGlu upOff _)) = [MkRhsSlice "accG" 0, MkRhsSlice "accU" upOff]
+rhsSlicesOf _ = [MkRhsSlice "acc" 0]
 
 ||| Metal rendering of the admitted tile, with its argument bindings and
 ||| the pair-load alignment implied by each pitch.
@@ -173,29 +93,21 @@ record MetalMmaPlanInfo (p : GpuProfileId) where
   pA          : KernelParam
   pB          : KernelParam
   pC          : KernelParam
-  accFmt      : MmaAccFmt
   alignedA    : Bool
   alignedB    : Bool
   kindPlan    : MmaKindPlan
 
-require : Bool -> String -> Either String ()
-require True  _   = Right ()
-require False msg = Left msg
+parseOutFmt : Ty -> Either MetalFault FloatDType
+parseOutFmt TF32  = Right DtF32
+parseOutFmt TF16  = Right DtF16
+parseOutFmt TBF16 = Right DtBF16
+parseOutFmt ty    = Left (MetalMmaOutput ty)
 
-parseOutFmt : Ty -> Either String MmaOutFmt
-parseOutFmt TF32  = Right OutF32
-parseOutFmt TF16  = Right OutF16
-parseOutFmt TBF16 = Right OutBF16
-parseOutFmt ty    = Left ("unsupported Metal MMA output element type: " ++ show ty)
-
-parseDenseStoreMode : MmaAccFmt -> MmaOutFmt -> Bool -> Either String DenseStoreMode
-parseDenseStoreMode AccF32 OutF32  _       = Right (StoreDirectNative OutF32)
-parseDenseStoreMode AccF32 OutF16  evenOut = Right (StoreNarrowFromF32 OutF16 evenOut)
-parseDenseStoreMode AccF32 OutBF16 evenOut = Right (StoreNarrowFromF32 OutBF16 evenOut)
-parseDenseStoreMode AccF16 OutF16  _       = Right (StoreDirectNative OutF16)
-parseDenseStoreMode AccF16 outFmt  _       =
-  Left ("Metal MMA AccExactF16 requires OutF16 output (got " ++ show outFmt
-        ++ "); never silently widens to FP32")
+parseDenseStoreMode : MmaAccumPolicy -> FloatDType -> Either MetalFault SimdStore
+parseDenseStoreMode AccExactF16 DtF16 = Right StoreDirectNative
+parseDenseStoreMode AccExactF16 ty = Left (MetalExactStore (floatTy ty))
+parseDenseStoreMode _ DtF32 = Right StoreDirectNative
+parseDenseStoreMode _ ty = Right (StoreNarrowFromF32 ty)
 
 -- Blocked addressing advances K by the tile width. A transposed
 -- view reads by pitch and never uses adjacent column pair loads.
@@ -213,27 +125,24 @@ alignedRhs m = case m.rhsStorage of
 
 -- The verifier tied each operand slot to the matching read or store.
 -- Resolve the binding names in that same kernel, including all partials.
-parseMetalMmaPlan : GpuKernelSpec p -> CheckedContraction p -> Either String (MetalMmaPlanInfo p)
+parseMetalMmaPlan : GpuKernelSpec p -> CheckedContraction p -> Either MetalFault (MetalMmaPlanInfo p)
 parseMetalMmaPlan spec m = do
   let param = paramAt spec
-      acc = case m.accumulation of AccExactF16 => AccF16; _ => AccF32
-      paired = natMod m.outStride 2 == 0
   a <- param m.desc.lhsSlot
   b <- param m.desc.rhsSlot
   c <- param m.desc.outBufSlot
-  require (arrayElemTy a.ty == m.desc.inputTy && arrayElemTy b.ty == m.desc.inputTy)
-    "Metal MMA input bindings disagree with the selected fragment"
+  unless (arrayElemTy a.ty == m.desc.inputTy && arrayElemTy b.ty == m.desc.inputTy)
+    (Left (MetalMmaInputs m.desc.inputTy (arrayElemTy a.ty) (arrayElemTy b.ty)))
   output <- parseOutFmt m.desc.outTy
   kind <- case m.kind of
-    CkDenseSingle => KindDenseSingle <$> parseDenseStoreMode acc output paired
-    CkGateUpGeGlu off => Right (KindGateUpGeGlu off output paired)
+    CkDenseSingle => KindStore <$> parseDenseStoreMode m.accumulation output
+    CkGateUpGeGlu off => Right (KindStore (StoreGeGlu off output))
     CkOnlineVocabStage1 count width invT cap mask sum weight arg fp => do
-      let fma = formBFmaModeOf fp.allowFma
-      plan <- [| MkOnlineVocabStage1Plan (pure count) (pure width) (pure fma)
-                   (param invT) (param cap) (traverse param mask) (pure c)
+      plan <- [| MkOnlineVocabStage1Plan (pure count) (pure width) (pure fp)
+                   (param invT) (param cap) (traverse param mask)
                    (param sum) (param weight) (param arg) |]
       Right (KindOnlineVocabStage1 plan)
-  Right (MkMetalMmaPlanInfo m a b c acc
+  Right (MkMetalMmaPlanInfo m a b c
                             (natMod m.lhsStride 2 == 0) (alignedRhs m) kind)
 
 -- 2. Format Helpers, Coordinates, and Inline Activation / Online Form-B Helpers
@@ -298,14 +207,12 @@ argmaxIdentity = mslIdentity DomainMax (TInt W32 Signed)
 ||| An empty part has zero mass and the signed minimum reduction's identity.
 ||| A valid negative infinity participates in argmax and gives NaN weight.
 ||| Finalize infinite winners only after all parts have merged, since a finite
-||| winner can still replace a negative infinity. Parameterized by `FormBFmaMode`
-||| so `FormBFmaForbidden` emits plain `((a) * (b) + (c))` with zero `fma(`
-||| and separate include guards prevent collisions when FMA and non-FMA Stage-1
-||| kernels appear in the same Metal module.
-emitFormBOnlineHelpers : FormBFmaMode -> MetalState -> MetalState
+||| winner can still replace a negative infinity. Separate guards let both
+||| forms of the update coexist in one module.
+emitFormBOnlineHelpers : FpContract -> MetalState -> MetalState
 emitFormBOnlineHelpers fma =
   let tag     = formBTag fma
-      guard   = formBGuardMacro fma
+      guard   = if fma.allowFma then "IDRIS_FORMB_ONLINE_FMA_DEFINED" else "IDRIS_FORMB_ONLINE_PLAIN_DEFINED"
       pushFn  = "idris_formb_push_" ++ tag
       mergeFn = "idris_formb_merge_" ++ tag
   in emitLines 0
@@ -393,11 +300,11 @@ tensorView dst ty ptr dims pitch =
   "auto t" ++ dst ++ " = tensor<device " ++ ty ++ ", dextents<int32_t, 2>, tensor_inline>("
     ++ ptr ++ ", dextents<int32_t, 2>(" ++ dims ++ "), array<int32_t, 2>{1, int32_t(" ++ pitch ++ ")});"
 
-emitMetal4CoopTensorMma : MetalMmaPlanInfo ProfMetalM5Ultra -> MetalState -> Either String MetalState
+emitMetal4CoopTensorMma : MetalMmaPlanInfo ProfMetalM5Ultra -> MetalState -> Either MetalFault MetalState
 emitMetal4CoopTensorMma plan st2 = do
   let m  = plan.contr
       tc = m.sched
-  let RhsStrided tr _ = m.rhsStorage | _ => Left "blocked storage cannot form a Metal tensor"
+  let RhsStrided tr _ = m.rhsStorage | RhsBlockedN width => Left (MetalBlockedTensor width)
   let inTy  = fmtFragTy m.inputFormat
       ptr   = \nm => "const_cast<device " ++ inTy ++ "*>(" ++ nm ++ ")"
       bDims = if tr then "int32_t(dim_k), int32_t(dim_n)" else "int32_t(dim_n), int32_t(dim_k)"
@@ -617,91 +524,59 @@ emitKTailStep ind plan st0 =
       st2   = foldl (\s, sl => emitKTailRhsSlice (ind + 2) plan sl s) st1 (rhsSlicesOf plan.kindPlan)
   in emitLines ind ["  }", "}"] st2
 
-emitDirectStore : Nat -> Bool -> DenseStoreMode -> String -> MetalState -> MetalState
-emitDirectStore ind fullGrid storeMode cName st0 =
-  let emitScalar : (String -> String) -> Nat -> MetalState -> MetalState
-      emitScalar fmtVal i = emitLines i
-        [ "#pragma clang loop unroll(full)"
-        , "for (uint mi = 0u; mi < TM; ++mi) {"
-        , "  const uint gr = row_base + sg_r + mi * 8u + l_row;"
+-- Both lanes must fit before a paired store. At the edge each column
+-- guards its own activation and cast as well as the write.
+emitSimdStore : MetalMmaPlanInfo p -> SimdStore -> Bool -> MetalState -> MetalState
+emitSimdStore plan mode fullGrid st =
+  let c = plan.pC.name
+      element : String -> String -> String
+      element = \acc, i => acc ++ "[mi][ni].thread_elements()[" ++ i ++ "]"
+      activation : String -> String
+      activation = \i => "const float v" ++ i ++ " = idris_geglu_f32(" ++ element "accG" i ++ ", " ++ element "accU" i ++ ");"
+      value : String -> String
+      value = \i => case mode of
+        StoreDirectNative => element "acc" i
+        StoreNarrowFromF32 ty => castOutExpr ty (element "acc" i)
+        StoreGeGlu _ ty => castOutExpr ty ("v" ++ i)
+      column : String -> String -> List String
+      column = \i, ix =>
+        let test = "      if (" ++ ix ++ " < dim_n) "
+            put = c ++ "[ulong(gr) * ld_c + " ++ ix ++ "] = " ++ value i ++ ";"
+        in case mode of
+          StoreGeGlu {} => [test ++ "{", "        " ++ activation i, "        " ++ put, "      }"]
+          _ => [test ++ put]
+      rows = ["#pragma clang loop unroll(full)", "for (uint mi = 0u; mi < TM; ++mi) {"]
+      scalar : MetalState -> MetalState
+      scalar = emitLines 1 (rows ++
+        [ "  const uint gr = row_base + sg_r + mi * 8u + l_row;"
         , "  if (gr < dim_m) {"
         , "    #pragma clang loop unroll(full)"
         , "    for (uint ni = 0u; ni < TN; ++ni) {"
-        , "      const uint gc0 = col_base + sg_c + ni * 8u + l_col;"
-        , "      if (gc0 < dim_n) " ++ cName ++ "[ulong(gr) * ld_c + gc0] = " ++ fmtVal "acc[mi][ni].thread_elements()[0]" ++ ";"
-        , "      if (gc0 + 1u < dim_n) " ++ cName ++ "[ulong(gr) * ld_c + gc0 + 1u] = " ++ fmtVal "acc[mi][ni].thread_elements()[1]" ++ ";"
-        , "    }"
-        , "  }"
-        , "}" ]
-  in case storeMode of
-       StoreDirectNative _ =>
-         let emitFast : Nat -> MetalState -> MetalState
-             emitFast i = emitLines i
-               [ "#pragma clang loop unroll(full)"
-               , "for (uint mi = 0u; mi < TM; ++mi) {"
-               , "  #pragma clang loop unroll(full)"
-               , "  for (uint ni = 0u; ni < TN; ++ni) simdgroup_store(acc[mi][ni], " ++ cName ++ " + ulong(row_base + sg_r + mi * 8u) * ld_c + col_base + sg_c + ni * 8u, ulong(ld_c));"
-               , "}" ]
-         in if fullGrid then emitFast ind st0
-            else emitScalar id ind (emitLine ind "}" (emitLine (S ind) "return;" (emitFast (S ind) (emitLine ind "if (interiorSG) {" st0))))
-       StoreNarrowFromF32 outFmt evenOut =>
-         let outTy = outScalarTy outFmt
-             ov2   = outVec2Ty outFmt
-             emitFast : Nat -> MetalState -> MetalState
-             emitFast i = emitLines i
-               [ "device " ++ outTy ++ "* gC = " ++ cName ++ " + ulong(row_base + sg_r + l_row) * ld_c + col_base + sg_c + l_col;"
-               , "#pragma clang loop unroll(full)"
-               , "for (uint mi = 0u; mi < TM; ++mi) {"
-               , "  #pragma clang loop unroll(full)"
-               , "  for (uint ni = 0u; ni < TN; ++ni) *(device " ++ ov2 ++ "*)(gC + ulong(mi * 8u) * ld_c + ni * 8u) = " ++ ov2 ++ "(" ++ castOutExpr outFmt "acc[mi][ni].thread_elements()[0]" ++ ", " ++ castOutExpr outFmt "acc[mi][ni].thread_elements()[1]" ++ ");"
-               , "}" ]
-         in if fullGrid && evenOut then emitFast ind st0
-            else if evenOut then
-              emitScalar (castOutExpr outFmt) ind (emitLine ind "}" (emitLine (S ind) "return;" (emitFast (S ind) (emitLine ind "if (interiorSG) {" st0))))
-            else emitScalar (castOutExpr outFmt) ind st0
+        , "      const uint gc0 = col_base + sg_c + ni * 8u + l_col;" ]
+        ++ column "0" "gc0" ++ column "1" "gc0 + 1u" ++ ["    }", "  }", "}"])
+      cols = "  for (uint ni = 0u; ni < TN; ++ni) "
+      tile : List String -> List String
+      tile = \body => rows ++ ["  #pragma clang loop unroll(full)"] ++ body ++ ["}"]
+      pair : FloatDType -> List String
+      pair = \ty =>
+        let out = outScalarTy ty
+            vec = out ++ "2"
+            put = "*(device " ++ vec ++ "*)(gC + ulong(mi * 8u) * ld_c + ni * 8u) = " ++ vec ++ "(" ++ value "0" ++ ", " ++ value "1" ++ ");"
+            body = case mode of
+              StoreGeGlu {} => [cols ++ "{", "    " ++ activation "0", "    " ++ activation "1", "    " ++ put, "  }"]
+              _ => [cols ++ put]
+        in ("device " ++ out ++ "* gC = " ++ c ++ " + ulong(row_base + sg_r + l_row) * ld_c + col_base + sg_c + l_col;") :: tile body
+      aligned = natMod plan.contr.outStride 2 == 0
+      fast = case mode of
+        StoreDirectNative => Just (tile [cols ++ "simdgroup_store(acc[mi][ni], " ++ c ++ " + ulong(row_base + sg_r + mi * 8u) * ld_c + col_base + sg_c + ni * 8u, ulong(ld_c));"])
+        StoreNarrowFromF32 ty => if aligned then Just (pair ty) else Nothing
+        StoreGeGlu _ ty => if aligned then Just (pair ty) else Nothing
+  in case fast of
+    Nothing => scalar st
+    Just body => if fullGrid then emitLines 1 body st else
+      scalar (emitLine 1 "}" (emitLines 2 (body ++ ["return;"]) (emitLine 1 "if (interiorSG) {" st)))
 
-emitGeGluStore : Nat -> Bool -> Bool -> MmaOutFmt -> String -> MetalState -> MetalState
-emitGeGluStore ind fullGrid evenOut outFmt cName st0 =
-  let outTy = outScalarTy outFmt
-      ov2   = outVec2Ty outFmt
-      emitFast : Nat -> MetalState -> MetalState
-      emitFast i = emitLines i
-        [ "device " ++ outTy ++ "* gC = " ++ cName ++ " + ulong(row_base + sg_r + l_row) * ld_c + col_base + sg_c + l_col;"
-        , "#pragma clang loop unroll(full)"
-        , "for (uint mi = 0u; mi < TM; ++mi) {"
-        , "  #pragma clang loop unroll(full)"
-        , "  for (uint ni = 0u; ni < TN; ++ni) {"
-        , "    const float v0 = idris_geglu_f32(accG[mi][ni].thread_elements()[0], accU[mi][ni].thread_elements()[0]);"
-        , "    const float v1 = idris_geglu_f32(accG[mi][ni].thread_elements()[1], accU[mi][ni].thread_elements()[1]);"
-        , "    *(device " ++ ov2 ++ "*)(gC + ulong(mi * 8u) * ld_c + ni * 8u) = " ++ ov2 ++ "(" ++ castOutExpr outFmt "v0" ++ ", " ++ castOutExpr outFmt "v1" ++ ");"
-        , "  }"
-        , "}" ]
-      emitScalar : Nat -> MetalState -> MetalState
-      emitScalar i = emitLines i
-        [ "#pragma clang loop unroll(full)"
-        , "for (uint mi = 0u; mi < TM; ++mi) {"
-        , "  const uint gr = row_base + sg_r + mi * 8u + l_row;"
-        , "  if (gr < dim_m) {"
-        , "    #pragma clang loop unroll(full)"
-        , "    for (uint ni = 0u; ni < TN; ++ni) {"
-        , "      const uint gc0 = col_base + sg_c + ni * 8u + l_col;"
-        , "      if (gc0 < dim_n) {"
-        , "        const float v0 = idris_geglu_f32(accG[mi][ni].thread_elements()[0], accU[mi][ni].thread_elements()[0]);"
-        , "        " ++ cName ++ "[ulong(gr) * ld_c + gc0] = " ++ castOutExpr outFmt "v0" ++ ";"
-        , "      }"
-        , "      if (gc0 + 1u < dim_n) {"
-        , "        const float v1 = idris_geglu_f32(accG[mi][ni].thread_elements()[1], accU[mi][ni].thread_elements()[1]);"
-        , "        " ++ cName ++ "[ulong(gr) * ld_c + gc0 + 1u] = " ++ castOutExpr outFmt "v1" ++ ";"
-        , "      }"
-        , "    }"
-        , "  }"
-        , "}" ]
-  in if fullGrid && evenOut then emitFast ind st0
-     else if evenOut then
-       emitScalar ind (emitLine ind "}" (emitLine (S ind) "return;" (emitFast (S ind) (emitLine ind "if (interiorSG) {" st0))))
-     else emitScalar ind st0
-
-emitAccInit : Nat -> MmaAccFmt -> List RhsSlice -> MetalState -> MetalState
+emitAccInit : Nat -> MmaAccumPolicy -> List RhsSlice -> MetalState -> MetalState
 emitAccInit ind accFmt slices st0 =
   let matTy = accMatTy accFmt
       zInit = accZeroInit accFmt
@@ -717,17 +592,13 @@ emitAccInit ind accFmt slices st0 =
         [ "  }"
         , "}" ]) st0
 
-data SimdgroupEpilogue
-  = DenseEpi DenseStoreMode
-  | GeGluEpi MmaOutFmt Bool
-
 -- Interior and boundary pointer bases require a complete eight-lane K tile.
 -- A shorter reduction can only use the predicated scalar tail.
 emitKTraversal : Nat -> MetalMmaPlanInfo p -> Bool -> MetalState -> MetalState
 emitKTraversal ind plan fullGrid st0 =
   let m = plan.contr
       hasKRem = natMod m.inner m.sched.tileK >= 8
-      init = emitLine ind "ulong kb = 0ul;" (emitAccInit ind plan.accFmt (rhsSlicesOf plan.kindPlan) st0)
+      init = emitLine ind "ulong kb = 0ul;" (emitAccInit ind plan.contr.accumulation (rhsSlicesOf plan.kindPlan) st0)
       -- Stores need the same coverage decision even for a tail-only product.
       st = if fullGrid then init else
              emitLine ind "const bool interiorSG = row_base + sg_r + TM * 8u <= dim_m && col_base + sg_c + TN * 8u <= dim_n;" init
@@ -739,7 +610,7 @@ emitKTraversal ind plan fullGrid st0 =
                 in emitLine ind "}" (emitBoundaryKLoop (S ind) plan (emitLine ind "} else {" sB))
   in if natMod m.inner 8 == 0 then tiles else emitKTailStep ind plan tiles
 
-emitSimdgroupMma : MetalMmaPlanInfo p -> SimdgroupEpilogue -> MetalState -> MetalState
+emitSimdgroupMma : MetalMmaPlanInfo p -> SimdStore -> MetalState -> MetalState
 emitSimdgroupMma plan epi st1 =
   let m        = plan.contr
       tc       = m.sched
@@ -755,16 +626,13 @@ emitSimdgroupMma plan epi st1 =
                , "const uint l_row = ((simd_lane >> 1u) & 3u) + ((simd_lane >> 4u) << 2u), l_col = ((simd_lane & 1u) << 1u) + (((simd_lane >> 3u) & 1u) << 2u);"
                ] (emitTileCoords st2)
       stT = emitKTraversal 1 plan fullGrid st3a
-      stE = case epi of
-              DenseEpi storeMode      => emitDirectStore 1 fullGrid storeMode plan.pC.name stT
-              GeGluEpi outFmt evenOut => emitGeGluStore  1 fullGrid evenOut outFmt plan.pC.name stT
-  in emitLine 0 "}" stE
+  in emitLine 0 "}" (emitSimdStore plan epi fullGrid stT)
 
 -- 5. Fused Stage-1 Tiled Online Vocabulary Projection Emitter
 --    Adjacent chunks can share a physical tile. Only columns in the source
 --    chunk contribute to its four partial outputs.
 
-emitVocabPushElem : Nat -> FormBFmaMode -> Maybe KernelParam -> String -> String -> MetalState -> MetalState
+emitVocabPushElem : Nat -> FpContract -> Maybe KernelParam -> String -> String -> MetalState -> MetalState
 emitVocabPushElem ind fma pMask gcVar elemIdx st0 =
   let pushFn = "idris_formb_push_" ++ formBTag fma
       body =
@@ -775,7 +643,7 @@ emitVocabPushElem ind fma pMask gcVar elemIdx st0 =
              maybe "" (\pm => " && " ++ pm.name ++ "[" ++ gcVar ++ "] != 0") pMask
   in emitLine ind "}" (emitLines (S ind) body (emitLine ind ("if (" ++ cond ++ ") {") st0))
 
-emitVocabAccPush : Nat -> FormBFmaMode -> Bool -> Maybe KernelParam -> MetalState -> MetalState
+emitVocabAccPush : Nat -> FpContract -> Bool -> Maybe KernelParam -> MetalState -> MetalState
 emitVocabAccPush ind fma fullGrid pMask st0 =
   let innerNi : Nat -> MetalState -> MetalState
       innerNi i s0 =
@@ -804,7 +672,7 @@ emitOnlineVocabStage1Mma : MetalMmaPlanInfo p -> OnlineVocabStage1Plan -> MetalS
 emitOnlineVocabStage1Mma plan vp st1 =
   let m        = plan.contr
       tc       = m.sched
-      mergeFn  = "idris_formb_merge_" ++ formBTag vp.fmaMode
+      mergeFn  = "idris_formb_merge_" ++ formBTag vp.chunkLaw
       shuffle = \mask => ["  {"] ++ map (\v =>
         "    const " ++ (if v == "i" then "int " else "float ") ++ v ++ "1 = simd_shuffle_xor("
          ++ v ++ "0, ushort(" ++ mask ++ "u));") ["m","d","w","i"] ++
@@ -836,7 +704,7 @@ emitOnlineVocabStage1Mma plan vp st1 =
               , "for (ulong col = (chunk_lo / BN) * BN; chunk_lo < chunk_hi && col < chunk_hi; col += BN) {"
               , "  const uint col_base = uint(col);" ] st1
       stT = emitKTraversal 2 plan fullGrid st2
-      stP = emitLine 1 "}" (emitVocabAccPush 2 vp.fmaMode fullGrid vp.pMask stT)
+      stP = emitLine 1 "}" (emitVocabAccPush 2 vp.chunkLaw fullGrid vp.pMask stT)
       stR = emitLines 1
               ([ "#pragma clang loop unroll(full)"
               , "for (uint mi = 0u; mi < TM; ++mi) {"
@@ -865,7 +733,7 @@ emitOnlineVocabStage1Mma plan vp st1 =
               , "        fm, fd, fw, fi);"
               , "      if (fd > 0.0f && isinf(fm)) { fd = NAN; fw = NAN; }"
               , "      const ulong out_ix = ulong(gr) * ulong(NUM_CHUNKS) + ulong(chunk);"
-              , "      " ++ vp.pPartMax.name ++ "[out_ix] = fm;"
+              , "      " ++ plan.pC.name ++ "[out_ix] = fm;"
               , "      " ++ vp.pPartSum.name ++ "[out_ix] = fd;"
               , "      " ++ vp.pPartW.name ++ "[out_ix] = fw;"
               , "      " ++ vp.pPartArgmx.name ++ "[out_ix] = fi;"
@@ -877,18 +745,18 @@ emitOnlineVocabStage1Mma plan vp st1 =
 mmaContractComment : MetalMmaPlanInfo p -> String
 mmaContractComment plan =
   "// idris-mma-contract: in=" ++ show plan.contr.inputFormat
-  ++ " acc=" ++ accMatTy plan.accFmt
-  ++ " out=" ++ show (outFmtOf plan.kindPlan)
+  ++ " acc=" ++ accMatTy plan.contr.accumulation
+  ++ " out=" ++ show plan.contr.desc.outTy
   ++ " policy=" ++ show plan.contr.accumulation
   ++ " contract=" ++ fpContractName plan.contr.desc.fpContract
-  ++ case plan.contr.kind of
-       CkOnlineVocabStage1 _ _ _ _ _ _ _ _ c => " chunk=" ++ fpContractName c
+  ++ case plan.kindPlan of
+       KindOnlineVocabStage1 v => " chunk=" ++ fpContractName v.chunkLaw
        _ => ""
 
 export
-emitTensorMmaKernel : GpuKernelSpec p -> MetalState -> Either String MetalState
+emitTensorMmaKernel : GpuKernelSpec p -> MetalState -> Either MetalFault MetalState
 emitTensorMmaKernel spec st0 = do
-  let MapTiledMma m = spec.launch | _ => Left "Metal kernel has no selected MMA tile"
+  let MapTiledMma m = spec.launch | _ => Left (MetalMissingTile spec.name)
   plan <- parseMetalMmaPlan spec m
   let emitHdr : MetalState -> MetalState
       emitHdr s = emitSignature spec (emitLine 0 (mmaContractComment plan) s)
@@ -896,10 +764,9 @@ emitTensorMmaKernel spec st0 = do
     Metal4CoopMatrix => emitMetal4CoopTensorMma plan (emitHdr st0)
     AppleMatrix =>
       case plan.kindPlan of
-        KindDenseSingle storeMode =>
-          Right (emitSimdgroupMma plan (DenseEpi storeMode) (emitHdr st0))
-        KindGateUpGeGlu _ outFmt evenOut =>
-          Right (emitSimdgroupMma plan (GeGluEpi outFmt evenOut) (emitHdr (emitGeGluHelper st0)))
+        KindStore store =>
+          let start = case store of StoreGeGlu {} => emitGeGluHelper st0; _ => st0
+          in Right (emitSimdgroupMma plan store (emitHdr start))
         KindOnlineVocabStage1 vocabPlan =>
-          Right (emitOnlineVocabStage1Mma plan vocabPlan (emitHdr (emitFormBOnlineHelpers vocabPlan.fmaMode st0)))
-    _ => Left "Metal kernel has a PTX tile"
+          Right (emitOnlineVocabStage1Mma plan vocabPlan (emitHdr (emitFormBOnlineHelpers vocabPlan.chunkLaw st0)))
+    _ => Left (MetalPtxTile spec.name)

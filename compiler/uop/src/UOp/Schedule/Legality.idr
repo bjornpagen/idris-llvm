@@ -31,6 +31,9 @@ natEqZeroSound Z     _ = Refl
 natEqZeroSound (S _) h = absurd h
 
 public export
+data RequiredFact = SubgroupWidth | StaticShared | PsoThreads | PtxRegisters | DynamicOptIn
+
+public export
 data LegalErr
   = ErrBadTileFactor Nat
   | ErrThreadsOverflow Nat Nat
@@ -60,42 +63,8 @@ data LegalErr
   | ErrContractionGeometry ContractionTileKind Nat Nat
   | ErrUnsupportedFence
   | ErrGridSpinForbidden
-  | ErrUnknownPostCompile String
+  | ErrUnknownPostCompile RequiredFact
   | ErrSubgroupMismatch Nat Nat
-
-public export
-Eq LegalErr where
-  ErrBadTileFactor a              == ErrBadTileFactor b              = a == b
-  ErrThreadsOverflow a1 b1        == ErrThreadsOverflow a2 b2        = a1 == a2 && b1 == b2
-  ErrBlockDimOverflow a1 b1       == ErrBlockDimOverflow a2 b2       = a1 == a2 && b1 == b2
-  ErrGridLimitOverflow a1 b1      == ErrGridLimitOverflow a2 b2      = a1 == a2 && b1 == b2
-  ErrWarpMisaligned a1 b1         == ErrWarpMisaligned a2 b2         = a1 == a2 && b1 == b2
-  ErrSharedUnsupported            == ErrSharedUnsupported            = True
-  ErrSharedOverflow a1 b1         == ErrSharedOverflow a2 b2         = a1 == a2 && b1 == b2
-  ErrSharedMismatch a1 b1         == ErrSharedMismatch a2 b2         = a1 == a2 && b1 == b2
-  ErrDynamicSharedNotOptedIn a b  == ErrDynamicSharedNotOptedIn c d  = a == c && b == d
-  ErrLocalMemOverflow a1 b1       == ErrLocalMemOverflow a2 b2       = a1 == a2 && b1 == b2
-  ErrRegsOverflow a1 b1           == ErrRegsOverflow a2 b2           = a1 == a2 && b1 == b2
-  ErrBufferSlotsOverflow a1 b1    == ErrBufferSlotsOverflow a2 b2    = a1 == a2 && b1 == b2
-  ErrBarriersOverflow a1 b1       == ErrBarriersOverflow a2 b2       = a1 == a2 && b1 == b2
-  ErrTmemUnsupported              == ErrTmemUnsupported              = True
-  ErrTmemInvalidCols a1 b1        == ErrTmemInvalidCols a2 b2        = a1 == a2 && b1 == b2
-  ErrClusterUnsupported a1 b1     == ErrClusterUnsupported a2 b2     = a1 == a2 && b1 == b2
-  ErrCpAsyncUnsupported           == ErrCpAsyncUnsupported           = True
-  ErrBadPipelineStages a          == ErrBadPipelineStages b          = a == b
-  ErrDoubleBufferNeedsShared      == ErrDoubleBufferNeedsShared      = True
-  ErrTensorCoreUnsupported        == ErrTensorCoreUnsupported        = True
-  ErrFpContractRequired           == ErrFpContractRequired           = True
-  ErrAccumUnsupported a           == ErrAccumUnsupported b           = a == b
-  ErrSeedForbiddenMma a           == ErrSeedForbiddenMma b           = a == b
-  ErrSplitKForbidden a            == ErrSplitKForbidden b            = a == b
-  ErrSubnormalForbiddenMma        == ErrSubnormalForbiddenMma        = True
-  ErrContractionGeometry k x y    == ErrContractionGeometry k' x' y' = k == k' && x == x' && y == y'
-  ErrUnsupportedFence             == ErrUnsupportedFence             = True
-  ErrGridSpinForbidden            == ErrGridSpinForbidden            = True
-  ErrUnknownPostCompile a         == ErrUnknownPostCompile b         = a == b
-  ErrSubgroupMismatch a1 b1       == ErrSubgroupMismatch a2 b2       = a1 == a2 && b1 == b2
-  _ == _ = False
 
 public export
 Show LegalErr where
@@ -127,7 +96,12 @@ Show LegalErr where
   show (ErrContractionGeometry k x y)    = "invalid " ++ show k ++ " launch geometry for " ++ show x ++ "x" ++ show y
   show ErrUnsupportedFence              = "device or system fence unsupported on this profile"
   show ErrGridSpinForbidden              = "cross-block grid spin wait forbidden (unscheduled blocks cannot progress)"
-  show (ErrUnknownPostCompile what)      = "launch clearance requires post-compile fact: " ++ what
+  show (ErrUnknownPostCompile what)      = "launch clearance requires post-compile fact: " ++ case what of
+    SubgroupWidth => "subgroup width"
+    StaticShared => "compiled static shared bytes"
+    PsoThreads => "Metal PSO maxTotalThreadsPerThreadgroup"
+    PtxRegisters => "ptxas registers/thread"
+    DynamicOptIn => "CUDA dynamic shared opt-in attribute"
   show (ErrSubgroupMismatch got expW)    = "compiled subgroup width " ++ show got ++ " /= expected " ++ show expW
 
 ||| Exact 2D warp participation rule: a 2D block `(bx, by)` has uniform 32-lane
@@ -327,20 +301,20 @@ clearForLaunch p (MkStaticAdmitted _ b) f = do
   let lim = gpuLimits p
       th  = b.blockX * b.blockY * b.blockZ
   Known obsSub <- pure f.observedSubgroupWidth
-    | UnknownPostCompile => Left (ErrUnknownPostCompile "subgroup width")
+    | UnknownPostCompile => Left (ErrUnknownPostCompile SubgroupWidth)
   when (obsSub /= lim.group.subgroupWidth) (Left (ErrSubgroupMismatch obsSub lim.group.subgroupWidth))
   Known compStatic <- pure f.compiledStaticSharedBytes
-    | UnknownPostCompile => Left (ErrUnknownPostCompile "compiled static shared bytes")
+    | UnknownPostCompile => Left (ErrUnknownPostCompile StaticShared)
   case lim.shared of
     MetalTgLim maxTg _ => do
       Known psoMaxTh <- pure f.pipelineMaxThreadsPerGroup
-        | UnknownPostCompile => Left (ErrUnknownPostCompile "Metal PSO maxTotalThreadsPerThreadgroup")
+        | UnknownPostCompile => Left (ErrUnknownPostCompile PsoThreads)
       when (th > psoMaxTh) (Left (ErrThreadsOverflow th psoMaxTh))
       let tot = compStatic + b.dynamicSharedBytes
       when (tot > maxTg) (Left (ErrSharedOverflow tot maxTg))
     PtxSharedLim _ maxOptIn maxStatic _ _ => do
       Known regs <- pure f.compiledRegsPerThread
-        | UnknownPostCompile => Left (ErrUnknownPostCompile "ptxas registers/thread")
+        | UnknownPostCompile => Left (ErrUnknownPostCompile PtxRegisters)
       case lim.sm of
         Nothing => Right ()
         Just sm => do
@@ -352,7 +326,7 @@ clearForLaunch p (MkStaticAdmitted _ b) f = do
       when (tot > maxOptIn) (Left (ErrSharedOverflow tot maxOptIn))
       when (tot > maxStatic) $ do
         Known optIn <- pure f.driverDynamicSharedOptInBytes
-          | UnknownPostCompile => Left (ErrUnknownPostCompile "CUDA dynamic shared opt-in attribute")
+          | UnknownPostCompile => Left (ErrUnknownPostCompile DynamicOptIn)
         when (tot > optIn) (Left (ErrDynamicSharedNotOptedIn tot optIn))
   Right (MkLaunchCleared p b f)
 

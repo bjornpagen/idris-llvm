@@ -110,10 +110,10 @@ i64Max : Integer
 i64Max = 9223372036854775807
 
 public export
-checkedI64Range : (Integer, Integer) -> Either String (Integer, Integer)
+checkedI64Range : (Integer, Integer) -> Either StorageFault (Integer, Integer)
 checkedI64Range (lo, hi) =
   if lo >= i64Min && hi <= i64Max then Right (lo, hi)
-  else Left "GPU coordinate arithmetic overflows signed i64"
+  else Left CoordOverflow
 
 public export
 euclidDivPos : Integer -> Integer -> Integer
@@ -125,21 +125,21 @@ euclidDivPos a d =
        in if r == 0 then negate q else negate (q + 1)
 
 public export
-i64RangeAdd : (Integer, Integer) -> (Integer, Integer) -> Either String (Integer, Integer)
+i64RangeAdd : (Integer, Integer) -> (Integer, Integer) -> Either StorageFault (Integer, Integer)
 i64RangeAdd (a0, a1) (b0, b1) = checkedI64Range (a0 + b0, a1 + b1)
 
 public export
-i64RangeSub : (Integer, Integer) -> (Integer, Integer) -> Either String (Integer, Integer)
+i64RangeSub : (Integer, Integer) -> (Integer, Integer) -> Either StorageFault (Integer, Integer)
 i64RangeSub (a0, a1) (b0, b1) = checkedI64Range (a0 - b1, a1 - b0)
 
 public export
-i64RangeMul : (Integer, Integer) -> (Integer, Integer) -> Either String (Integer, Integer)
+i64RangeMul : (Integer, Integer) -> (Integer, Integer) -> Either StorageFault (Integer, Integer)
 i64RangeMul (a0, a1) (b0, b1) =
   let p0 = a0 * b0; p1 = a0 * b1; p2 = a1 * b0; p3 = a1 * b1
   in checkedI64Range (min (min p0 p1) (min p2 p3), max (max p0 p1) (max p2 p3))
 
 public export
-i64RangeSum : List (Integer, Integer) -> Either String (Integer, Integer)
+i64RangeSum : List (Integer, Integer) -> Either StorageFault (Integer, Integer)
 i64RangeSum = foldlM i64RangeAdd (0, 0)
 
 -- Backing slices with power-of-2 alignment and byte-interval disjointness.
@@ -183,11 +183,11 @@ bufferLayout (IndexArg w key xs) =
   in Just (MkSliceDesc key 0 (stride * len) (stride * len) stride ParamReadOnly (TLArray 1 t))
 bufferLayout _ = Nothing
 
-observe : Width -> Vector size Nat -> Nat -> Nat -> Either String IndexBounds
+observe : Width -> Vector size Nat -> Nat -> Nat -> Either StorageFault IndexBounds
 observe w xs start endExclusive = do
   let [<len] = shape xs
-  Left present <- pure (choose (start < endExclusive)) | _ => Left "empty index window"
-  Left fits <- pure (choose (endExclusive < S len)) | _ => Left "outside index backing"
+  Left present <- pure (choose (start < endExclusive)) | _ => Left EmptyWindow
+  Left fits <- pure (choose (endExclusive < S len)) | _ => Left OutsideWindow
   let 0 lo = ltOpReflectsLT start endExclusive present
       0 hi = fromLteSucc (ltOpReflectsLT endExclusive (S len) fits)
       first = index1 xs (natToFinLT start {prf = transitive lo hi})
@@ -196,7 +196,7 @@ observe w xs start endExclusive = do
       bounds = loop xs (S start) (minus endExclusive (S start))
                     (replace {p = \m => LTE m len} (sym stop) hi) (Observed first first True)
   let maximum = cast {to = Integer} bounds.high
-  if interpBits w Signed maximum == maximum then Right bounds else Left "index exceeds signed storage width"
+  if interpBits w Signed maximum == maximum then Right bounds else Left (IndexWidth w)
   where
     loop : Vector dim Nat -> (i, left : Nat) -> (0 fits : LTE (i + left) dim) -> IndexBounds -> IndexBounds
     loop _ _ Z _ b = b
@@ -219,76 +219,69 @@ Backings = SM.SortedMap Nat BackingEntry
 intervalsOverlap : (Nat, Nat) -> (Nat, Nat) -> Bool
 intervalsOverlap (a0, a1) (b0, b1) = a0 < b1 && b0 < a1
 
-||| Validate actual launch arguments (types, alignment, slice bounds, interval
-||| aliasing, and index snapshots) in O(P log P) using indexed slot lookup.
+||| Index each checked argument once. A common output span must fit the
+||| shortest writable slice, even when several results share one backing.
 export
-bindArguments : List KernelParam -> List LaunchArg -> Either String DomainEnv
+bindArguments : List KernelParam -> List LaunchArg -> Either StorageFault DomainEnv
 bindArguments ps args = do
-  _ <- validate SM.empty ps args
-  let argMap = buildMap 0 args SM.empty
-  pure (Domains (scalar argMap) (require argMap) (indices argMap))
+  (m, output) <- validate 0 SM.empty SM.empty Nothing ps args
+  pure (Domains (scalar m) (require m output) (indices m))
   where
-    buildMap : Nat -> List LaunchArg -> SM.SortedMap Nat LaunchArg -> SM.SortedMap Nat LaunchArg
-    buildMap _ [] m = m
-    buildMap i (a :: rest) m = buildMap (S i) rest (SM.insert i a m)
-
     compatibleTy : LaunchArg -> Ty -> Ty -> Bool
     compatibleTy (IndexArg w _ _) pTy _ =
       pTy == TLArray 1 (TInt w Signed) || pTy == TArray 1 (TInt w Signed)
     compatibleTy _ pTy bTy = pTy == bTy
 
-    validate : Backings -> List KernelParam -> List LaunchArg -> Either String Backings
-    validate seen [] [] = Right seen
-    validate seen (p :: rest) (a :: more) = do
-      let mismatch = "incorrect launch argument " ++ p.name
-      case a of
-        IntArg w s i => do
-          unless (p.ty == TInt w s && interpBits w s i == i) (Left mismatch)
-          validate seen rest more
-        ScalarArg t => case t of
-          TInt _ _ => Left mismatch
-          _ => if t == p.ty && isGpuScalarTy t then validate seen rest more else Left mismatch
+    validate : Nat -> Backings -> SM.SortedMap Nat LaunchArg -> Maybe Nat -> List KernelParam -> List LaunchArg ->
+               Either StorageFault (SM.SortedMap Nat LaunchArg, Maybe Nat)
+    validate _ _ m budget [] [] = Right (m, budget)
+    validate i seen m budget (p :: rest) (a :: more) = do
+      let mismatch = Left (WrongArgument i)
+      (next, limit) <- case a of
+        IntArg w s x => if p.ty == TInt w s && interpBits w s x == x then Right (seen,budget) else mismatch
+        ScalarArg (TInt _ _) => mismatch
+        ScalarArg t => if t == p.ty && isGpuScalarTy t then Right (seen,budget) else mismatch
         _ => do
-          Just sd <- pure (bufferLayout a) | Nothing => Left mismatch
-          let elemAlign = max 1 (deviceStride (arrayElemTy p.ty))
-          unless (isArrayTy p.ty && compatibleTy a p.ty sd.ty && p.access == sd.access) (Left mismatch)
-          unless (isPow2Nat sd.alignBytes && sd.alignBytes >= elemAlign && natMod sd.baseOff sd.alignBytes == 0)
-                 (Left ("misaligned backing slice for " ++ p.name))
-          unless (sd.baseOff + sd.byteLen <= sd.allocBytes && sd.allocBytes <= 0x7FFFFFFFFFFFFFFF)
-                 (Left ("backing slice out of bounds for " ++ p.name))
-          let lo = sd.baseOff
-              hi = sd.baseOff + sd.byteLen
-              entry0 = fromMaybe (MkBackingEntry sd.allocBytes [] False) (SM.lookup sd.allocKey seen)
-          when (entry0.allocBytes /= sd.allocBytes) (Left ("conflicting backing size for " ++ p.name))
-          let conflict = any (\(m, t, s0, s1) =>
+          let Just sd = bufferLayout a | Nothing => mismatch
+              elemAlign = max 1 (deviceStride (arrayElemTy p.ty))
+              lo = sd.baseOff
+              hi = lo + sd.byteLen
+              entry = fromMaybe (MkBackingEntry sd.allocBytes [] False) (SM.lookup sd.allocKey seen)
+          unless (isArrayTy p.ty && compatibleTy a p.ty sd.ty && p.access == sd.access) (Left (WrongArgument i))
+          unless (isPow2Nat sd.alignBytes && sd.alignBytes >= elemAlign && natMod lo sd.alignBytes == 0)
+                 (Left (Misaligned i))
+          unless (hi <= sd.allocBytes && sd.allocBytes <= 0x7FFFFFFFFFFFFFFF) (Left (SliceOutside i))
+          when (entry.allocBytes /= sd.allocBytes) (Left (SizeConflict i))
+          let conflict = any (\(mode, t, s0, s1) =>
                 intervalsOverlap (lo, hi) (s0, s1)
-                && (p.passing /= Borrow || m /= Borrow || arrayElemTy t /= arrayElemTy p.ty)) entry0.slices
-          when conflict (Left ("overlapping or conflicting backing slice for " ++ p.name))
+                && (p.passing /= Borrow || mode /= Borrow || arrayElemTy t /= arrayElemTy p.ty)) entry.slices
+          when conflict (Left (Overlap i))
           let snapshot = case a of IndexArg {} => True; _ => False
-          when (snapshot && entry0.indexed) (Left "ambiguous duplicate index snapshots")
-          let entry1 = MkBackingEntry entry0.allocBytes ((p.passing, p.ty, lo, hi) :: entry0.slices) (snapshot || entry0.indexed)
-          validate (SM.insert sd.allocKey entry1 seen) rest more
-    validate _ _ _ = Left "incorrect binding count"
+          when (snapshot && entry.indexed) (Left (DuplicateSnapshot i))
+          let updated = MkBackingEntry entry.allocBytes ((p.passing, p.ty, lo, hi) :: entry.slices) (snapshot || entry.indexed)
+              cap = if isOutputParam p then Just (maybe sd.byteLen (min sd.byteLen) budget) else budget
+          Right (SM.insert sd.allocKey updated seen, cap)
+      validate (S i) next (SM.insert i a m) limit rest more
+    validate _ _ _ _ _ _ = Left CountMismatch
 
-    scalar : SM.SortedMap Nat LaunchArg -> Nat -> Either String (Maybe Integer)
+    scalar : SM.SortedMap Nat LaunchArg -> Nat -> Either StorageFault (Maybe Integer)
     scalar m slot = case SM.lookup slot m of
       Just (IntArg _ _ i) => Right (Just i)
-      _ => Left ("missing integer argument " ++ show slot)
+      _ => Left (MissingInteger slot)
 
-    require : SM.SortedMap Nat LaunchArg -> StoragePort -> Nat -> Either String ()
-    require _ (ScratchBytes bytes) need = unless (need <= bytes) (Left "GPU scratch buffer too small")
-    require m (AtSlot slot) need = case SM.lookup slot m >>= bufferLayout of
-      Just sd => unless (need <= sd.byteLen) (Left ("buffer too small at slot " ++ show slot))
-      Nothing => Left ("missing buffer " ++ show slot)
-    require _ ResultBuffers need =
-      traverse_ (\case BufferArg _ ParamReadWrite _ b   => unless (need <= b) (Left "output buffer too small")
-                       SliceArg _ _ b _ _ ParamReadWrite _ => unless (need <= b) (Left "output buffer too small")
-                       _ => Right ()) args
+    require : SM.SortedMap Nat LaunchArg -> Maybe Nat -> StoragePort -> Nat -> Either StorageFault ()
+    require m output port need = case port of
+      ScratchBytes bytes => fits bytes
+      AtSlot slot => maybe (Left (MissingBuffer slot)) (fits . (.byteLen)) (SM.lookup slot m >>= bufferLayout)
+      ResultBuffers => traverse_ fits output
+      where
+        fits : Nat -> Either StorageFault ()
+        fits bytes = unless (need <= bytes) (Left (ShortBuffer port))
 
-    indices : SM.SortedMap Nat LaunchArg -> Nat -> Nat -> Nat -> Either String (Maybe IndexBounds)
+    indices : SM.SortedMap Nat LaunchArg -> Nat -> Nat -> Nat -> Either StorageFault (Maybe IndexBounds)
     indices m slot start endExclusive = case SM.lookup slot m of
       Just (IndexArg w _ xs) => Just <$> observe w xs start endExclusive
-      _ => Left ("missing index snapshot at slot " ++ show slot)
+      _ => Left (MissingIndex slot)
 
 ||| Row separation forbids broadcast destinations (`pitch == 0` refused).
 public export
@@ -304,10 +297,10 @@ record RowPartition where
   0 disjoint : separateRows cols pitch = True
 
 export
-rowPartition : AffineBound -> AffineBound -> AffineBound -> Either String RowPartition
+rowPartition : AffineBound -> AffineBound -> AffineBound -> Either StorageFault RowPartition
 rowPartition m n pitch = case decideBool (separateRows n pitch) of
   IsTrue prf => Right (PartitionRows m n pitch prf)
-  IsFalse _  => Left "output pitch must be positive and provably span a complete row"
+  IsFalse _  => Left RowOverlap
 
 public export
 data ShortFloat = Binary16 | BFloat16
@@ -341,66 +334,55 @@ record CpuKernel (0 cpu : CpuProfileId) where
   partition : RowPartition
   work      : RowWork cpu
 
-conversions : ContractionDesc -> Either String (CpuInput, CpuResult)
+conversions : ContractionDesc -> Either KernelError (CpuInput, CpuResult)
 conversions vc = do
-  let TF32 = vc.accTy | _ => Left "CPU register tiles require F32 accumulation"
+  let TF32 = vc.accTy | _ => Left (CpuAccumulator vc.accTy)
   src <- case (vc.inputTy, vc.inputRounding) of
     (TF32, InputExact)   => Right ReadF32
     (TF16, InputExact)   => Right (Widen Binary16)
     (TBF16, InputExact)  => Right (Widen BFloat16)
     (TBF16, InputViaF16) => Right RoundBF16ViaF16
-    _ => Left "CPU register tiles require F32 operands or explicit F16/BF16 widening"
+    _ => Left (CpuOperand vc.inputTy vc.inputRounding)
   dst <- case vc.outTy of
     TF32  => Right WriteF32
     TF16  => Right (Narrow Binary16)
     TBF16 => Right (Narrow BFloat16)
-    _     => Left "CPU register tiles require F32 result or F16/BF16 narrowing"
+    _     => Left (CpuOutput vc.outTy)
   Right (src, dst)
-
-export
-bindRows : VerifiedKernel -> List LaunchArg -> Either String (List KernelParam, DomainEnv)
-bindRows kernel args = do
-  let fg = kernel.graph
-  Just (slots, _) <- pure (kernelBindings fg (indexArgs fg.regions) (const False))
-    | Nothing => Left "row output requires a unique buffer"
-  env <- bindArguments slots args
-  case kernelForm kernel of
-    ArrayForm op => checkStorage env op
-    ProductForm vc _ (Right shape) => case shape.rhs of
-      RhsStrided {} => checkProduct env vc shape SameWidth
-      RhsBlockedN _ => Left (show (RejectUnsupportedEpilogue "blocked RHS requires tiled addressing"))
-    ProductForm _ _ (Left err) => Left (show err)
-    OtherForm err => Left (show err)
-  pure (slots, env)
 
 ||| Check supplied storage and plan a strict CPU row kernel tied to an admitted CPU profile.
 export
 planCpuKernel : (cpu : CpuProfileId) -> (kernel : VerifiedKernel) -> List LaunchArg ->
-                Either String (CpuKernel cpu)
+                Either KernelError (CpuKernel cpu)
 planCpuKernel cpu kernel args = do
-  when (hwTargetId (kernelTarget kernel) /= cpuConcreteTarget cpu)
-       (Left "CPU kernel target does not match requested CPU profile")
-  (slots, _) <- bindRows kernel args
-  traverse_ cpuSlot slots
+  when (hwTargetId (kernelTarget kernel) /= cpuConcreteTarget cpu) (Left CpuTargetMismatch)
+  let fg = kernel.graph
+      Just (slots, _) = kernelBindings fg (indexArgs fg.regions) (const False) | Nothing => Left CpuRows
+  env <- mapFst KernelStorage (bindArguments slots args)
   case kernelForm kernel of
     ArrayForm op => do
+      mapFst KernelStorage (checkStorage env op)
+      cpuSlots 0 slots
       let width = rowWidth op.action
-      part <- rowPartition op.rows width width
+      part <- mapFst KernelStorage (rowPartition op.rows width width)
       Right (ScopedRows slots part (OrderedArray op.action))
     ProductForm vc seed (Right shape) => do
-      let RhsStrided tr pitch = shape.rhs | _ => Left "CPU tiles require a strided RHS"
+      let RhsStrided tr pitch = shape.rhs | _ => Left CpuRhs
+      mapFst KernelStorage (checkProduct env vc shape SameWidth)
+      cpuSlots 0 slots
       (src, dst) <- conversions vc
-      part <- rowPartition shape.rows shape.cols shape.outPitch
+      part <- mapFst KernelStorage (rowPartition shape.rows shape.cols shape.outPitch)
       let (tm, tn) = defaultCpuTile cpu vc
-      Right dec <- pure (checkCpuSchedule cpu vc tm tn) | Left err => Left (show err)
+      dec <- mapFst CpuLegality (checkCpuSchedule cpu vc tm tn)
       Right (ScopedRows slots part (OrderedDot (MkCpuDot vc dec src dst seed shape.inner shape.lhsPitch pitch tr)))
-    ProductForm _ _ (Left err) => Left (show err)
-    OtherForm err => Left (show err)
+    ProductForm _ _ (Left err) => Left (NonProduct err)
+    OtherForm err => Left (NonProduct err)
   where
-    cpuSlot : KernelParam -> Either String ()
-    cpuSlot p = case (p.ty, p.passing) of
-      (TLArray 1 _, Borrow)       => Right ()
-      (TArray 1 _, Borrow)        => Right ()
-      (TLArray 1 _, Unique)       => Right ()
-      (TInt W64 Signed, Borrow)   => Right ()
-      _ => Left ("CPU kernel expects a flat view or signed i64 bound at " ++ p.name)
+    cpuSlots : Nat -> List KernelParam -> Either KernelError ()
+    cpuSlots _ [] = Right ()
+    cpuSlots i (p :: ps) = case (p.ty, p.passing) of
+      (TLArray 1 _, Borrow)     => cpuSlots (S i) ps
+      (TArray 1 _, Borrow)      => cpuSlots (S i) ps
+      (TLArray 1 _, Unique)     => cpuSlots (S i) ps
+      (TInt W64 Signed, Borrow) => cpuSlots (S i) ps
+      _ => Left (CpuSlot i)

@@ -163,13 +163,13 @@ checkPtxStructural c mutate = do
       inp = \slot,size => BufferArg slot ParamReadOnly (TLArray 1 ty) (2 * size)
       args : List LaunchArg
       args = [inp 1 (c.m*c.k), inp 2 (c.k*c.n), BufferArg 3 ParamReadWrite (TLArray 1 TF32) (4*c.m*c.n)]
-  vk <- verifySource (gpuProfileTarget p) fg
+  vk <- mapFst show (verifySource (gpuProfileTarget p) fg)
   let other = if c.tier == PtxSm86 then ProfPtxSm100a else ProfPtxSm86
   Left (PlanProfileError _) <- pure (planGpuKernel other ReqElement vk)
     | _ => Left "verified kernel accepted by a different profile"
   spec <- mapFst show (planGpuKernel (ptxProfile c.tier) (if c.matrix then ReqMatrixAuto else ReqElement) vk)
   bound <- mapFst show (bindLaunch spec args)
-  emitted <- emitPTX c.tier [boundSpec bound]
+  emitted <- mapFst show (emitPTX c.tier [boundSpec bound])
   let [binding] = emitted.bindingPlans | _ => Left "missing or extra binding"
   let src = mutate emitted.ptxSource
       dc = c.tier == PtxSm100a

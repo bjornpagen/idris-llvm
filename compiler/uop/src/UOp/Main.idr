@@ -662,7 +662,7 @@ main = do
   putStrLn "--- Lowered keep_odd_trmc ---"
   putStr (printFn (lowerToArena fnKeepOddTRMC))
   [] <- runBoundsCheck | breaches => die (unlines ("FAIL: what sources may not say" :: map show breaches))
-  putStrLn "PASS: core String and Nat ceilings, and no new text errors in any source"
+  putStrLn "PASS: core String and Nat ceilings, and no text errors in any source"
   run 1
     [Delay checkPrimitives,
      Delay checkHostCalls,
@@ -681,11 +681,11 @@ main = do
      Delay runPassSuite,
      Delay runDivConstSuite,
      Delay runTailTrmcSuite,
-     Delay (mapFst Broken runScheduleTestSuite),
+     Delay runScheduleTestSuite,
      Delay (sequence runContractSuite),
-     Delay (mapFst Broken runDequantSimSuite),
-     Delay (mapFst Broken runRouterSimSuite),
-     Delay (mapFst Broken runPtxContractSuite),
+     Delay runDequantSimSuite,
+     Delay runRouterSimSuite,
+     Delay runPtxContractSuite,
      Delay runDropSpecSuite,
      Delay runSoAUnboxSuite,
      Delay runScalarSuite]

@@ -61,32 +61,13 @@ data WinnerError
   | ErrWinnerAddrSpace String String
   | ErrWinnerNumeric
   | ErrWinnerLimit Nat Nat
-  | ErrWinnerZeroDigest String
+  | ErrZeroSourceDigest | ErrZeroCompilerDigest | ErrZeroToolDigest
   | ErrWinnerSourceDigest
   | ErrWinnerCompilerDigest
   | ErrWinnerToolDigest
   | ErrWinnerSchedule
   | ErrWinnerInvalidMetric
   | ErrWinnerIllegal LegalErr
-
-public export
-Eq WinnerError where
-  ErrWinnerWorkload a b  == ErrWinnerWorkload c d  = a == c && b == d
-  ErrWinnerProfile a b   == ErrWinnerProfile c d   = a == c && b == d
-  ErrWinnerSku a b       == ErrWinnerSku c d       = a == c && b == d
-  ErrWinnerShape         == ErrWinnerShape         = True
-  ErrWinnerStride        == ErrWinnerStride        = True
-  ErrWinnerAddrSpace a b == ErrWinnerAddrSpace c d = a == c && b == d
-  ErrWinnerNumeric       == ErrWinnerNumeric       = True
-  ErrWinnerLimit a b     == ErrWinnerLimit c d     = a == c && b == d
-  ErrWinnerZeroDigest a  == ErrWinnerZeroDigest b  = a == b
-  ErrWinnerSourceDigest  == ErrWinnerSourceDigest  = True
-  ErrWinnerCompilerDigest == ErrWinnerCompilerDigest = True
-  ErrWinnerToolDigest    == ErrWinnerToolDigest    = True
-  ErrWinnerSchedule      == ErrWinnerSchedule      = True
-  ErrWinnerInvalidMetric == ErrWinnerInvalidMetric = True
-  ErrWinnerIllegal a     == ErrWinnerIllegal b     = a == b
-  _                      == _                      = False
 
 public export
 Show WinnerError where
@@ -98,7 +79,9 @@ Show WinnerError where
   show (ErrWinnerAddrSpace g e) = "stale winner address space: got " ++ g ++ ", expected " ++ e
   show ErrWinnerNumeric         = "stale winner numeric contract mismatch"
   show (ErrWinnerLimit g e)     = "stale winner shared-limit mismatch: got " ++ show g ++ ", expected " ++ show e
-  show (ErrWinnerZeroDigest w)  = "unpinned zero digest in winner key: " ++ w
+  show ErrZeroSourceDigest      = "unpinned source digest in winner key"
+  show ErrZeroCompilerDigest    = "unpinned compiler digest in winner key"
+  show ErrZeroToolDigest        = "unpinned tool/driver digest in winner key"
   show ErrWinnerSourceDigest    = "stale winner source digest mismatch"
   show ErrWinnerCompilerDigest  = "stale winner compiler digest mismatch"
   show ErrWinnerToolDigest      = "stale winner tool/driver digest mismatch"
@@ -123,9 +106,9 @@ verifyMeasuredWinner : (p : GpuProfileId) -> (desc : ContractionDesc) -> (seed :
                        Either WinnerError (VerifiedWinner p desc expected)
 verifyMeasuredWinner p desc seed exp w = do
   let k = w.key
-  when (k.sourceDigest == 0 || exp.sourceDigest == 0) (Left (ErrWinnerZeroDigest "source"))
-  when (k.compilerDigest == 0 || exp.compilerDigest == 0) (Left (ErrWinnerZeroDigest "compiler"))
-  when (k.toolDriverDigest == 0 || exp.toolDriverDigest == 0) (Left (ErrWinnerZeroDigest "tool/driver"))
+  when (k.sourceDigest == 0 || exp.sourceDigest == 0) (Left ErrZeroSourceDigest)
+  when (k.compilerDigest == 0 || exp.compilerDigest == 0) (Left ErrZeroCompilerDigest)
+  when (k.toolDriverDigest == 0 || exp.toolDriverDigest == 0) (Left ErrZeroToolDigest)
   when (w.medianNs == 0 || w.samples == 0) (Left ErrWinnerInvalidMetric)
   when (k.workloadId /= exp.workloadId) (Left (ErrWinnerWorkload k.workloadId exp.workloadId))
   when (k.profile /= exp.profile || k.profile /= p) (Left (ErrWinnerProfile k.profile exp.profile))

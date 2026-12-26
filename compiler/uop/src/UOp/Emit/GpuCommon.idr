@@ -125,35 +125,90 @@ dimSuffix DimY = ".y"
 dimSuffix DimZ = ".z"
 
 public export
+data PlanRefusal
+  = GroupForm | WarpForm | ElementForm | NotContraction | DynamicRow | StaticOperand UOpId
+  | MatrixStrides | NonPositiveB | BlockWidth | PitchB Nat Nat | GateOffset | GateAlignment
+  | ChunkBounds | PaddedCoordinates | OutputFormat Ty | VocabTile | CoopPrecision | CoopPitches
+  | DenseF32 | StridedB | AlignK16 | WarpPackedK | WarpPackedN | WarpTransposed
+  | NoBounds | NoColumns | CyclicView | NoRoot | OutputBinding | MixedOutputs
+  | BlockedElement | VocabElement | NeedsStraightLine | ReductionDomain | BadAllocation UOpId
+  | NegativeTrip UOpId | UnknownAccess UOpId | OutsidePublished UOpId | PartialLanes UOpId
+  | EmptySweep UOpId | BadGather Nat | NonPositiveDivisor UOpId | NonPositiveModulus UOpId
+  | BadShuffle UOpId | OutsideView UOpId | NegativeBacking UOpId
+
+public export
+Show PlanRefusal where
+  show GroupForm = "graph is not a valid Metal threadgroup row-fold"
+  show WarpForm = "graph is not a valid warp reduction"
+  show ElementForm = "cannot form legal element launch mapping"
+  show NotContraction = "kernel is not a verified contraction"
+  show DynamicRow = "matrix engine does not accept dynamic row offset"
+  show (StaticOperand u) = "matrix engine requires a static value at v" ++ show u
+  show MatrixStrides = "matrix dimensions and strides must be positive with ldA >= K"
+  show NonPositiveB = "non-positive ldB"
+  show BlockWidth = "blocked RHS width must equal tileN"
+  show (PitchB got need) = "RHS stride " ++ show got ++ " smaller than " ++ show need
+  show GateOffset = "GateUp offset < N"
+  show GateAlignment = "GateUp blocked offset misaligned"
+  show ChunkBounds = "invalid online vocab chunk bounds or output stride"
+  show PaddedCoordinates = "Metal MMA padded coordinates exceed uint32"
+  show (OutputFormat ty) = "unsupported Metal MMA output type " ++ show ty
+  show VocabTile = "online vocab stage-1 requires 64x64 2x2 FP32 Metal tile"
+  show CoopPrecision = "Metal 4 coop tensor requires dense single FP32 accumulation"
+  show CoopPitches = "Metal 4 coop dimensions or pitches exceed int32"
+  show DenseF32 = "NVIDIA MMA requires dense FP32 accumulation and output"
+  show StridedB = "matrix engine requires strided RHS"
+  show AlignK16 = "SM100a tcgen05 requires K divisible by 16"
+  show WarpPackedK = "warp MMA requires tight ldA/ldC and K divisible by 8"
+  show WarpPackedN = "warp MMA requires tight ldB and N divisible by 8"
+  show WarpTransposed = "warp MMA requires transposed ldB == K"
+  show NoBounds = "cannot resolve contraction bounds"
+  show NoColumns = "cannot resolve contraction column layout"
+  show CyclicView = "malformed array view cycle"
+  show NoRoot = "missing root region"
+  show OutputBinding = "invalid output buffer bindings"
+  show MixedOutputs = "cannot mix implicit return output with writable buffer parameters"
+  show BlockedElement = "blocked RHS requires matrix realization, not ReqElement"
+  show VocabElement = "online vocab stage-1 requires matrix realization, not ReqElement"
+  show NeedsStraightLine = "cooperative launch requires straight-line regions"
+  show ReductionDomain = "cannot determine reduction output domain"
+  show (BadAllocation u) = "invalid scratch allocation v" ++ show u
+  show (NegativeTrip u) = "negative loop extent at v" ++ show u
+  show (UnknownAccess u) = "unresolved GPU access or collective v" ++ show u
+  show (OutsidePublished u) = "shared read outside the published prefix or backing count at v" ++ show u
+  show (PartialLanes u) = "partial or negative GPU collective v" ++ show u
+  show (EmptySweep u) = "non-positive GPU sweep extent at v" ++ show u
+  show (BadGather i) = "invalid GPU gather positions for slot " ++ show i
+  show (NonPositiveDivisor u) = "non-positive divisor in GPU coordinate v" ++ show u
+  show (NonPositiveModulus u) = "non-positive modulus in GPU coordinate v" ++ show u
+  show (BadShuffle u) = "shuffle source outside the SIMD group at v" ++ show u
+  show (OutsideView u) = "index outside GPU view extent at v" ++ show u
+  show (NegativeBacking u) = "negative GPU backing index at v" ++ show u
+
+public export
 data PlanFailure
   = PlanProfileError ProfileRefusal
   | PlanLegalityError LegalErr
   | PlanWinnerError WinnerError
-  | PlanStorageError String
-  | PlanUnsupported String
+  | PlanStorageError StorageFault
+  | PlanUnsupported PlanRefusal
   | PlanMissingParam Nat
   | PlanNegativeExtent Nat Integer
   | PlanGridOverflow GridDim Nat Nat
 
-public export
-Eq PlanFailure where
-  PlanProfileError a       == PlanProfileError b       = a == b
-  PlanLegalityError a      == PlanLegalityError b      = a == b
-  PlanWinnerError a        == PlanWinnerError b        = a == b
-  PlanStorageError a       == PlanStorageError b       = a == b
-  PlanUnsupported a        == PlanUnsupported b        = a == b
-  PlanMissingParam a       == PlanMissingParam b       = a == b
-  PlanNegativeExtent s1 v1 == PlanNegativeExtent s2 v2 = s1 == s2 && v1 == v2
-  PlanGridOverflow d1 n l  == PlanGridOverflow d2 m r  = d1 == d2 && n == m && l == r
-  _ == _ = False
+refuse : PlanRefusal -> Either PlanFailure a
+refuse = Left . PlanUnsupported
+
+checkBacking : Either StorageFault a -> Either PlanFailure a
+checkBacking = mapFst PlanStorageError
 
 public export
 Show PlanFailure where
   show (PlanProfileError e)       = show e
   show (PlanLegalityError e)      = show e
   show (PlanWinnerError e)        = show e
-  show (PlanStorageError s)       = s
-  show (PlanUnsupported s)        = s
+  show (PlanStorageError s)       = show s
+  show (PlanUnsupported s)        = show s
   show (PlanMissingParam sl)      = "missing launch parameter slot " ++ show sl
   show (PlanNegativeExtent sl v)  = "negative extent " ++ show v ++ " at slot " ++ show sl
   show (PlanGridOverflow ax n l)  = "grid" ++ dimSuffix ax ++ " overflow: " ++ show n ++ " > " ++ show l
@@ -545,55 +600,53 @@ data Access
   | Published IndexValue Nat Nat Coordinate
   | Collective (List (IndexValue, Nat)) (Maybe Coordinate)
 
-data Footprint = OnTrips (List IndexValue) UOpId (Maybe Access)
+data Footprint = OnTrips (List IndexValue) UOpId Access
 
-checkFootprint : DomainEnv -> Footprint -> Either String ()
+checkFootprint : DomainEnv -> Footprint -> Either PlanFailure ()
 checkFootprint env (OnTrips trips u access) = do
   extents <- traverse value trips
-  when (any (< 0) extents) (Left ("negative loop extent at v" ++ show u))
+  when (any (< 0) extents) (refuse (NegativeTrip u))
   unless (any (== 0) extents) $ case access of
-    Nothing => Left ("unresolved GPU access or collective v" ++ show u)
-    Just (Published width maxLanes bufCount ix) => do
+    Published width maxLanes bufCount ix => do
       n <- value width
       (lo, hi) <- range ix
       unless (0 <= lo && hi < n && n <= cast maxLanes && n <= cast bufCount)
-        (Left "shared read outside the published prefix or backing count")
-    Just (Collective axes lane) => do
+        (refuse (OutsidePublished u))
+    Collective axes lane => do
       traverse_ complete axes
       traverse_ source lane
-    Just (VectorAt port t ix) => do
+    VectorAt port t ix => do
       (lo, hi) <- range ix
       budget port t lo hi
-    Just (ViewAt slot t starts axes) => do
+    ViewAt slot t starts axes => do
       sVals <- traverse value starts
-      (sLo, sHi) <- i64RangeSum (map (\x => (x, x)) sVals)
+      startsRange <- checkBacking (i64RangeSum (map (\x => (x, x)) sVals))
       ds <- traverse project axes
-      (dLo, dHi) <- i64RangeSum ds
-      (totLo, totHi) <- i64RangeAdd (sLo, sHi) (dLo, dHi)
+      (totLo, totHi) <- checkBacking (i64RangeSum ds >>= i64RangeAdd startsRange)
       budget (AtSlot slot) t totLo totHi
   where
-    value : IndexValue -> Either String Integer
+    value : IndexValue -> Either PlanFailure Integer
     value (FixedIndex n) = Right n
     value (ScalarAt i) = do
-      Just n <- env.scalar i | Nothing => Left "unbound GPU coordinate"
+      Just n <- checkBacking (env.scalar i) | Nothing => Left (PlanMissingParam i)
       Right n
 
-    complete : (IndexValue, Nat) -> Either String ()
+    complete : (IndexValue, Nat) -> Either PlanFailure ()
     complete (bound, size) = do
       n <- value bound
-      unless (n >= 0 && size > 0 && natMod (cast n) size == 0) (Left "partial or negative GPU collective")
+      unless (n >= 0 && size > 0 && natMod (cast n) size == 0) (refuse (PartialLanes u))
 
-    range : Coordinate -> Either String (Integer, Integer)
-    range (Point x) = value x >>= (\i => checkedI64Range (i, i))
+    range : Coordinate -> Either PlanFailure (Integer, Integer)
+    range (Point x) = value x >>= (\i => checkBacking (checkedI64Range (i, i)))
     range (Sweep n) = do
       m <- value n
-      unless (m > 0) (Left "non-positive GPU sweep extent")
-      checkedI64Range (0, m - 1)
+      unless (m > 0) (refuse (EmptySweep u))
+      checkBacking (checkedI64Range (0, m - 1))
     range (Gather slot positions) = do
       (lo, hi) <- range positions
-      unless (lo >= 0 && lo <= hi) (Left "invalid GPU gather positions")
-      Just keys <- env.indexBounds slot (cast lo) (S (cast hi)) | Nothing => Left "unbound GPU indices"
-      checkedI64Range (cast keys.low, cast keys.high)
+      unless (lo >= 0 && lo <= hi) (refuse (BadGather slot))
+      Just keys <- checkBacking (env.indexBounds slot (cast lo) (S (cast hi))) | Nothing => Left (PlanStorageError (MissingIndex slot))
+      checkBacking (checkedI64Range (cast keys.low, cast keys.high))
     range (CoordSelect t f) = do
       (t0, t1) <- range t
       (f0, f1) <- range f
@@ -602,43 +655,37 @@ checkFootprint env (OnTrips trips u access) = do
       rA@(a0, a1) <- range x
       rB@(b0, b1) <- range y
       case op of
-        CAdd => i64RangeAdd rA rB
-        CSub => i64RangeSub rA rB
-        CMul => i64RangeMul rA rB
+        CAdd => checkBacking (i64RangeAdd rA rB)
+        CSub => checkBacking (i64RangeSub rA rB)
+        CMul => checkBacking (i64RangeMul rA rB)
         CMin => Right (min a0 b0, min a1 b1)
         CMax => Right (max a0 b0, max a1 b1)
         CEuclidDiv => do
-          unless (b0 > 0) (Left "non-positive divisor in GPU coordinate")
+          unless (b0 > 0) (refuse (NonPositiveDivisor u))
           let q0 = euclidDivPos a0 b0; q1 = euclidDivPos a0 b1
               q2 = euclidDivPos a1 b0; q3 = euclidDivPos a1 b1
-          checkedI64Range (min (min q0 q1) (min q2 q3), max (max q0 q1) (max q2 q3))
+          checkBacking (checkedI64Range (min (min q0 q1) (min q2 q3), max (max q0 q1) (max q2 q3)))
         CEuclidMod => do
-          unless (b0 > 0) (Left "non-positive modulus in GPU coordinate")
+          unless (b0 > 0) (refuse (NonPositiveModulus u))
           Right (0, max 0 (if a0 >= 0 then min a1 (b1 - 1) else b1 - 1))
 
-    source : Coordinate -> Either String ()
+    source : Coordinate -> Either PlanFailure ()
     source ix = do
       (lo, hi) <- range ix
-      unless (lo >= 0 && hi < 32) (Left "shuffle source outside the SIMD group")
+      unless (lo >= 0 && hi < 32) (refuse (BadShuffle u))
 
-    project : (Coordinate, IndexValue, IndexValue) -> Either String (Integer, Integer)
+    project : (Coordinate, IndexValue, IndexValue) -> Either PlanFailure (Integer, Integer)
     project (index, extent, stride) = do
       (lo, hi) <- range index
       n <- value extent
-      unless (lo >= 0 && hi < n) (Left "index outside GPU view extent")
+      unless (lo >= 0 && hi < n) (refuse (OutsideView u))
       s <- value stride
-      i64RangeMul (lo, hi) (s, s)
+      checkBacking (i64RangeMul (lo, hi) (s, s))
 
-    budget : StoragePort -> Ty -> Integer -> Integer -> Either String ()
+    budget : StoragePort -> Ty -> Integer -> Integer -> Either PlanFailure ()
     budget port t lo hi = when (hi >= lo) $ do
-      unless (lo >= 0) (Left "negative GPU backing index")
-      checkSpan env port "GPU backing" t (S (cast hi))
-
--- Static footprint sanity check (catches unresolved accesses, invalid constants,
--- and static OOB/overflow at planGpuKernel time instead of deferring to bindLaunch).
-checkFootprintStatic : Footprint -> Either String ()
-checkFootprintStatic (OnTrips _ u Nothing) = Left ("unresolved GPU access or collective v" ++ show u)
-checkFootprintStatic (OnTrips _ _ (Just _)) = Right ()
+      unless (lo >= 0) (refuse (NegativeBacking u))
+      checkBacking (checkSpan env port t (S (cast hi)))
 
 data LaunchStorage
   = ArrayDomains ArrayKernel
@@ -670,8 +717,6 @@ export requiredArithmetic : GpuKernelSpec p -> FpContract
 requiredArithmetic (MkGpuKernelSpec _ _ _ _ law _ _ _ _) = law
 export (.buffers)        : GpuKernelSpec p -> List SharedBuffer
 (.buffers) (MkGpuKernelSpec _ _ _ _ _ _ bs _ _) = SM.values bs
-export scratchAt         : GpuKernelSpec p -> UOpId -> Either String SharedBuffer
-scratchAt (MkGpuKernelSpec _ _ _ _ _ _ bs _ _) u = maybe (Left "missing scratch allocation") Right (SM.lookup u bs)
 export (.staticBill)     : GpuKernelSpec p -> StaticBill
 (.staticBill) (MkGpuKernelSpec _ _ _ _ _ _ _ b _) = b
 export (.staticAdmitted) : (spec : GpuKernelSpec p) -> StaticAdmitted p spec.staticBill
@@ -695,12 +740,62 @@ requirements state@(law, warp) node = case node.instr of
   InstShuffle _ => (law, True)
   _ => state
 
+public export
+data DeviceFault
+  = DeviceAddress IndexAddressError | DeviceSpine SpineOrderError
+  | DuplicateKernel String | MissingParam String Nat | ArithmeticDenied FpContract FpContract
+  | MissingValue UOpId | MissingStatement UOpId | UnavailableOperand UOpId
+  | MissingRegion RegionId | MissingTerminator RegionId UOpId | BadLabel RegionId
+  | MissingScratch UOpId | MissingView UOpId | RegionDepth RegionId | PendingJoinDepth Nat
+  | BadArity UOpId Op Nat | UnsupportedAlu UOpId AluOp Ty Nat | UnsupportedOp UOpId Op
+  | BadBitcast UOpId Ty Ty | UnboundJump UOpId UOpId | BadTransfer RegionId RegionId
+  | InvisibleJoin RegionId | UndeclaredLoop RegionId | JumpType UOpId | JumpArity RegionId
+  | MissingInduction RegionId | BadReduction UOpId | BadExtent UOpId
+  | OuterWarp UOpId | BadAxis AxisKind | UnplannedRange UOpId
+
+public export
+Show DeviceFault where
+  show (DeviceAddress e) = show e
+  show (DeviceSpine e) = show e
+  show (DuplicateKernel name) = "duplicate GPU kernel name " ++ name
+  show (MissingParam name i) = name ++ ": missing parameter " ++ show i
+  show (ArithmeticDenied law grant) = "GPU arithmetic requires " ++ show law ++ ", granted " ++ show grant
+  show (MissingValue u) = "missing GPU value v" ++ show u
+  show (MissingStatement u) = "missing GPU statement v" ++ show u
+  show (UnavailableOperand u) = "GPU operand v" ++ show u ++ " unavailable at demand"
+  show (MissingRegion r) = "missing GPU region r" ++ show r
+  show (MissingTerminator r u) = "missing terminator v" ++ show u ++ " in r" ++ show r
+  show (BadLabel r) = "invalid GPU label declaration r" ++ show r
+  show (MissingScratch u) = "missing scratch allocation v" ++ show u
+  show (MissingView u) = "missing GPU view v" ++ show u
+  show (RegionDepth r) = "region nesting exceeded graph region count at r" ++ show r
+  show (PendingJoinDepth n) = "pending join depth exceeded at " ++ show n
+  show (BadArity u op n) = "invalid " ++ opName op ++ " arity " ++ show n ++ " at v" ++ show u
+  show (UnsupportedAlu u op t n) = "unsupported " ++ aluOpName op ++ " " ++ show t ++ " arity " ++ show n ++ " at v" ++ show u
+  show (UnsupportedOp u op) = "unsupported " ++ opName op ++ " at v" ++ show u
+  show (BadBitcast u a b) = "invalid bitcast from " ++ show a ++ " to " ++ show b ++ " at v" ++ show u
+  show (UnboundJump a v) = "unbound GPU jump operand v" ++ show v ++ " for v" ++ show a
+  show (BadTransfer r s) = "jump outside active loop or owner from r" ++ show r ++ " to r" ++ show s
+  show (InvisibleJoin r) = "jump to invisible join r" ++ show r
+  show (UndeclaredLoop r) = "undeclared loop entry r" ++ show r
+  show (JumpType v) = "jump argument type mismatch at v" ++ show v
+  show (JumpArity r) = "jump argument count mismatch at r" ++ show r
+  show (MissingInduction r) = "missing induction variable in r" ++ show r
+  show (BadReduction u) = "malformed reduction v" ++ show u
+  show (BadExtent u) = "range requires one extent at v" ++ show u
+  show (OuterWarp u) = "warp axis must be innermost at v" ++ show u
+  show (BadAxis axis) = "unsupported range axis " ++ axisKindName axis
+  show (UnplannedRange u) = "unplanned parallel range v" ++ show u
+
+export scratchAt : GpuKernelSpec p -> UOpId -> Either DeviceFault SharedBuffer
+scratchAt (MkGpuKernelSpec _ _ _ _ _ _ bs _ _) u = maybe (Left (MissingScratch u)) Right (SM.lookup u bs)
+
 export
-requireArithmetic : FpContract -> GpuKernelSpec p -> Either String FpContract
+requireArithmetic : FpContract -> GpuKernelSpec p -> Either DeviceFault FpContract
 requireArithmetic grant spec =
   let law = requiredArithmetic spec
   in if combineRights grant law == grant then Right law
-     else Left ("GPU arithmetic requires " ++ show law ++ ", granted " ++ show grant)
+     else Left (ArithmeticDenied law grant)
 
 public export
 sanitizeKernelName : String -> String
@@ -714,14 +809,15 @@ export (.name) : GpuKernelSpec p -> String
 (.name) spec = sanitizeKernelName spec.body.fnName
 
 export
-emitKernelBatch : (GpuKernelSpec p -> Either String a) -> List (GpuKernelSpec p) -> Either String (List a)
-emitKernelBatch emit = go SS.empty []
+emitKernelBatch : (DeviceFault -> e) -> (GpuKernelSpec p -> Either e a) -> List (GpuKernelSpec p) -> Either e (List a)
+emitKernelBatch fault emit = go SS.empty []
   where
-    go : SS.SortedSet String -> List a -> List (GpuKernelSpec p) -> Either String (List a)
+    go : SS.SortedSet String -> List a -> List (GpuKernelSpec p) -> Either e (List a)
     go _ acc [] = Right (reverse acc)
     go seen acc (k :: ks) =
-      if SS.contains k.name seen then Left ("duplicate GPU kernel name " ++ k.name)
-      else do res <- emit k; go (SS.insert k.name seen) (res :: acc) ks
+      let name = k.name in
+      if SS.contains name seen then Left (fault (DuplicateKernel name))
+      else do res <- emit k; go (SS.insert name seen) (res :: acc) ks
 
 export (.usesTensorMma) : GpuKernelSpec p -> Bool
 (.usesTensorMma) spec = case spec.launch of MapTiledMma _ => True; _ => False
@@ -743,22 +839,22 @@ findValueTyM ig u = case findNodeM ig u of
   Just n  => Just n.ty
   Nothing => map (\(_, _, a) => a.argTy) (SM.lookup u ig.argMap)
 
-export valueTyM : IndexedGraph -> UOpId -> Either String Ty
-valueTyM ig u = maybe (Left ("missing GPU value v" ++ show u)) Right (findValueTyM ig u)
+export valueTyM : IndexedGraph -> UOpId -> Either DeviceFault Ty
+valueTyM ig u = maybe (Left (MissingValue u)) Right (findValueTyM ig u)
 
 public export data GpuSite = BindLabel RegionNode | EmitBinding UOpNode
 
-export gpuBinding : IndexedGraph -> UOpId -> Either String GpuSite
-gpuBinding ig sid = maybe (Left ("missing GPU statement v" ++ show sid)) (Right . EmitBinding) (findNodeM ig sid)
+export gpuBinding : IndexedGraph -> UOpId -> Either DeviceFault GpuSite
+gpuBinding ig sid = maybe (Left (MissingStatement sid)) (Right . EmitBinding) (findNodeM ig sid)
 
-export gpuSpine : IndexedGraph -> RegionNode -> Either String (List GpuSite)
-gpuSpine ig r = either (Left . show) (traverse resolve) (orderedSpine r)
+export gpuSpine : IndexedGraph -> RegionNode -> Either DeviceFault (List GpuSite)
+gpuSpine ig r = either (Left . DeviceSpine) (traverse resolve) (orderedSpine r)
   where
-    resolve : SpineItem -> Either String GpuSite
+    resolve : SpineItem -> Either DeviceFault GpuSite
     resolve (Execute sid) = gpuBinding ig sid
     resolve (Declare rid) = do
-      Just child <- pure (findRgnM ig rid) | Nothing => Left "missing GPU label"
-      unless (child.parent == Just r.rgnId && isLabelKind child.kind) (Left "invalid GPU label declaration")
+      Just child <- pure (findRgnM ig rid) | Nothing => Left (MissingRegion rid)
+      unless (child.parent == Just r.rgnId && isLabelKind child.kind) (Left (BadLabel rid))
       pure (BindLabel child)
 
 export gpuArms : List (Integer, RegionId) -> RegionId -> List (RegionId, List Integer)
@@ -777,35 +873,35 @@ public export PendingJoin : Type
 PendingJoin = (RegionId, SS.SortedSet UOpId)
 
 export gpuJump : IndexedGraph -> RegionNode -> List RegionId -> List PendingJoin ->
-                 RegionId -> List UOpId -> Either String GpuJump
+                 RegionId -> List UOpId -> Either DeviceFault GpuJump
 gpuJump ig source loops joins dest actuals = do
-  Just target <- pure (findRgnM ig dest) | Nothing => Left "jump to missing region"
-  Just kind <- pure (transferClass source.rgnId loops target) | Nothing => Left "jump outside active loop or owner"
+  Just target <- pure (findRgnM ig dest) | Nothing => Left (MissingRegion dest)
+  Just kind <- pure (transferClass source.rgnId loops target) | Nothing => Left (BadTransfer source.rgnId dest)
   case kind of
-    EnterJoin  => unless (any ((== dest) . fst) joins) (Left "jump to invisible join")
-    EnterLoop  => unless (any ((== dest) . snd) source.decls) (Left "undeclared loop entry")
+    EnterJoin  => unless (any ((== dest) . fst) joins) (Left (InvisibleJoin dest))
+    EnterLoop  => unless (any ((== dest) . snd) source.decls) (Left (UndeclaredLoop dest))
     RepeatLoop => Right ()
   MkGpuJump kind <$> pair target.args actuals
   where
-    pair : List BlockArg -> List UOpId -> Either String (List (BlockArg, UOpId))
+    pair : List BlockArg -> List UOpId -> Either DeviceFault (List (BlockArg, UOpId))
     pair [] [] = Right []
     pair (a :: ps) (v :: vs) = do
-      unless (findValueTyM ig v == Just a.argTy) (Left ("jump argument type mismatch at v" ++ show v))
+      unless (findValueTyM ig v == Just a.argTy) (Left (JumpType v))
       ((a, v) ::) <$> pair ps vs
-    pair _ _ = Left "jump argument count mismatch"
+    pair _ _ = Left (JumpArity dest)
 
 public export data ElementDim = ElementX | ElementY
 public export data ThreadIndex = BindGlobal ElementDim | BindLocal ElementDim | BindWarp
 public export data RangeBinding = PerThread ThreadIndex | BindSeqLoop Bool
 
-induction : GpuKernelSpec p -> RegionId -> Either String UOpId
+induction : GpuKernelSpec p -> RegionId -> Either DeviceFault UOpId
 induction spec body =
-  maybe (Left ("missing induction variable in r" ++ show body)) Right
+  maybe (Left (MissingInduction body)) Right
         (findRgnM (indexKernel spec) body >>= singleInduction)
 
-export plannedReduction : GpuKernelSpec p -> UOpNode -> Either String (Reduction, UOpId)
+export plannedReduction : GpuKernelSpec p -> UOpNode -> Either DeviceFault (Reduction, UOpId)
 plannedReduction spec n = do
-  Just red <- pure (viewReduction n) | _ => Left "malformed reduction"
+  Just red <- pure (viewReduction n) | _ => Left (BadReduction n.nodeId)
   pure (red, !(induction spec red.bodyId))
 
 elementAxis : LaunchMapping p -> UOpId -> Maybe (ElementDim, ElementAxis)
@@ -813,9 +909,9 @@ elementAxis (MapElement1D x) u = guard (u == x.site) $> (ElementX, x)
 elementAxis (MapElement2D y x) u = if u == y.site then Just (ElementY, y) else guard (u == x.site) $> (ElementX, x)
 elementAxis _ _ = Nothing
 
-export plannedRange : GpuKernelSpec p -> UOpNode -> Either String (RangeBinding, UOpId, RegionId, UOpId)
+export plannedRange : GpuKernelSpec p -> UOpNode -> Either DeviceFault (RangeBinding, UOpId, RegionId, UOpId)
 plannedRange spec n = do
-  (InstRange axis body, [ext]) <- pure (n.instr, n.src) | _ => Left "range requires one extent"
+  (InstRange axis body, [ext]) <- pure (n.instr, n.src) | _ => Left (BadExtent n.nodeId)
   iv <- induction spec body
   binding <- case axis of
     AxisLoop   => Right (BindSeqLoop False)
@@ -823,13 +919,13 @@ plannedRange spec n = do
     AxisGlobal => PerThread . BindGlobal <$> dim spec.launch
     AxisLocal  => PerThread . BindLocal <$> dim spec.launch
     AxisWarp   => do
-      ElementX <- dim spec.launch | _ => Left "warp axis must be innermost"
+      ElementX <- dim spec.launch | _ => Left (OuterWarp n.nodeId)
       Right (PerThread BindWarp)
-    _          => Left ("unsupported range axis " ++ axisKindName axis)
+    _          => Left (BadAxis axis)
   pure (binding, ext, body, iv)
   where
-    dim : LaunchMapping p -> Either String ElementDim
-    dim mapping = maybe (Left ("unplanned parallel range v" ++ show n.nodeId)) (Right . fst) (elementAxis mapping n.nodeId)
+    dim : LaunchMapping p -> Either DeviceFault ElementDim
+    dim mapping = maybe (Left (UnplannedRange n.nodeId)) (Right . fst) (elementAxis mapping n.nodeId)
 
 public export rootParamIdM : IndexedGraph -> RegionId -> Nat -> Maybe UOpId
 rootParamIdM ig rootR slot = findRgnM ig rootR >>= (\r => map (.argId) (listNth slot r.args))
@@ -847,8 +943,8 @@ indexViews ig nodes = foldlM (visit nodes) SM.empty nodes
         pure (SM.insert n.nodeId (attachParent view (SM.lookup view.base parents)) parents)
       _ => pure seen
 
-export gpuView : IndexedGraph -> UOpId -> Either String StridedView
-gpuView ig id = maybe (Left "missing GPU view") Right (SM.lookup id ig.views)
+export gpuView : IndexedGraph -> UOpId -> Either DeviceFault StridedView
+gpuView ig id = maybe (Left (MissingView id)) Right (SM.lookup id ig.views)
 
 export gpuExpression : UOpNode -> Bool
 gpuExpression n = case n.instr of
@@ -912,7 +1008,7 @@ footprints p fg ig root scratch written launch partitioned = do
   let coordMap = buildCoords spans fg.nodes
   when (gpuBackend p == BackendMetal && any unsupportedFence fg.nodes)
        (Left (PlanLegalityError ErrUnsupportedFence))
-  Right (mapMaybe (plan bounded spans coordMap) fg.nodes)
+  reverse <$> foldlM (plan bounded spans coordMap) [] fg.nodes
   where
     count : (Bool, Spans) -> UOpNode -> (Bool, Spans)
     count acc@(ok, spans) n = case (n.instr, n.src) of
@@ -1064,8 +1160,8 @@ footprints p fg ig root scratch written launch partitioned = do
                 ElementY => max 1 (natDiv 32 bx)
           pure ((bound, size) :: parents)
 
-    plan : Bool -> Spans -> SM.SortedMap UOpId Coordinate -> UOpNode -> Maybe Footprint
-    plan bounded counts cm n = case (n.instr, n.src) of
+    plan : Bool -> Spans -> SM.SortedMap UOpId Coordinate -> List Footprint -> UOpNode -> Either PlanFailure (List Footprint)
+    plan bounded counts cm acc n = case (n.instr, n.src) of
       (InstSync ArriveWarp, []) => need $ do
         guard bounded
         pure (Collective !(participation counts True fg.regions n.home) Nothing)
@@ -1078,12 +1174,13 @@ footprints p fg ig root scratch written launch partitioned = do
         pure (Collective !(participation counts True fg.regions n.home) (Just src))
       (InstArrayIndex, buf :: ix) => need (immutable cm buf ix)
       (InstLoad, [buf, ix])       => need (linear counts cm n buf ix)
-      (InstStore, [buf, ix, _])   => if partitioned && isJust (rootSlotM ig root Unique buf) then Nothing
+      (InstStore, [buf, ix, _])   => if partitioned && isJust (rootSlotM ig root Unique buf) then Right acc
                                      else need (linear counts cm n buf ix)
-      _ => Nothing
+      _ => Right acc
       where
-        need : Maybe Access -> Maybe Footprint
-        need = Just . OnTrips (trips counts fg.regions n.home) n.nodeId
+        need : Maybe Access -> Either PlanFailure (List Footprint)
+        need Nothing = refuse (UnknownAccess n.nodeId)
+        need (Just access) = Right (OnTrips (trips counts fg.regions n.home) n.nodeId access :: acc)
 
 matchExtentM : IndexedGraph -> RegionNode -> UOpId -> Maybe ()
 matchExtentM ig root u = do
@@ -1163,7 +1260,7 @@ matchRowWrite ig root wid row nodes = case nodes of
 
 matchMetalGroup : (p : GpuProfileId) -> {auto 0 isMetal : gpuBackend p = BackendMetal} ->
                   FnGraph -> IndexedGraph -> Nat -> Either PlanFailure (LaunchMapping p)
-matchMetalGroup p {isMetal} fg ig bx = maybe (Left (PlanUnsupported "graph is not a valid Metal threadgroup row-fold")) Right $ do
+matchMetalGroup p {isMetal} fg ig bx = maybe (refuse GroupForm) Right $ do
   guard (bx > 0 && natMod bx 32 == 0 && rowPartialCount bx <= 32)
   root <- findRgnM ig fg.root
   guard (fg.retTy == TUnit && root.kind == RgnFnBody && isNothing root.parent && unitReturn ig.nodeMap root)
@@ -1198,7 +1295,7 @@ matchMetalGroup p {isMetal} fg ig bx = maybe (Left (PlanUnsupported "graph is no
       pure (MkRowFoldPlan folds write)
 
 matchWarpLaunch : (p : GpuProfileId) -> FnGraph -> IndexedGraph -> Nat -> Either PlanFailure (LaunchMapping p)
-matchWarpLaunch p fg ig bx = maybe (Left (PlanUnsupported "graph is not a valid warp reduction")) Right $ do
+matchWarpLaunch p fg ig bx = maybe (refuse WarpForm) Right $ do
   let bk = gpuBackend p
       warpW = (gpuLimits p).group.subgroupWidth
   root <- findRgnM ig fg.root
@@ -1237,105 +1334,93 @@ decision (Just x) = Just (Element x Refl)
 scheduleMma : (p : GpuProfileId) -> IndexedGraph -> (vc : ContractionDesc) ->
               ValidContractionSchedule p vc -> Either PlanFailure (LaunchMapping p)
 scheduleMma p ig d vs = do
-  when (isJust d.rowOffSlot) (Left (PlanUnsupported "matrix engine does not accept dynamic row offset"))
+  when (isJust d.rowOffSlot) (refuse DynamicRow)
   let Just (Element fmt selected) = decision (mmaFragment p d)
         | Nothing => Left (PlanLegalityError ErrTensorCoreUnsupported)
   let trB = case d.rhsStorage of RhsStrided True _ => True; _ => False
   let Just engine = matrixEngine p vs.sched fmt trB
         | Nothing => Left (PlanLegalityError (ErrContractionGeometry vs.sched.tileKind vs.sched.threadsX vs.sched.threadsY))
-  let needConst = \lbl, u => maybe (Left (PlanStorageError ("matrix engine requires static positive " ++ lbl))) Right (constI64InMap ig.nodeMap u)
-  m   <- needConst "M" d.mExtent
-  n   <- needConst "N" d.nExtent
-  k   <- needConst "K" d.kExtent
-  ldA <- needConst "ldA" d.lhsStride
-  ldC <- needConst "ldC" d.outStride
-  when (m <= 0 || n <= 0 || k <= 0 || ldA < k || ldC <= 0)
-       (Left (PlanStorageError "matrix dimensions and strides must be positive with ldA >= K"))
+  let needConst = \u => maybe (refuse (StaticOperand u)) Right (constI64InMap ig.nodeMap u)
+  m <- needConst d.mExtent
+  n <- needConst d.nExtent
+  k <- needConst d.kExtent
+  ldA <- needConst d.lhsStride
+  ldC <- needConst d.outStride
+  when (m <= 0 || n <= 0 || k <= 0 || ldA < k || ldC <= 0) (refuse MatrixStrides)
   rhsStor <- case d.rhsStorage of
     RhsStrided tr strideNd => do
-      ldB <- needConst "ldB" strideNd
-      when (ldB <= 0) (Left (PlanStorageError "non-positive ldB"))
+      ldB <- needConst strideNd
+      when (ldB <= 0) (refuse NonPositiveB)
       Right (RhsStrided tr (cast ldB))
     RhsBlockedN bn => do
-      when (bn == 0 || bn /= vs.sched.tileN) (Left (PlanStorageError "blocked RHS width must equal tileN"))
+      when (bn == 0 || bn /= vs.sched.tileN) (refuse BlockWidth)
       Right (RhsBlockedN bn)
   kind <- case d.form of
-    FormDenseSingle => do
-      case rhsStor of
-        RhsStrided tr ldB => when (ldB < (if tr then cast k else cast n)) (Left (PlanStorageError "RHS stride too small"))
-        RhsBlockedN _     => Right ()
-      Right CkDenseSingle
+    FormDenseSingle => Right CkDenseSingle
     FormGateUpGeGlu upNode => do
-      upOff <- needConst "upOff" upNode
-      when (upOff < n) (Left (PlanStorageError "GateUp offset < N"))
-      case rhsStor of
-        RhsStrided tr ldB =>
-          if tr then when (ldB < cast k) (Left (PlanStorageError "GateUp transposed ldB < K"))
-          else when (ldB < cast (upOff + n)) (Left (PlanStorageError "GateUp ldB < upOff + N"))
-        RhsBlockedN bn => when (natMod (cast upOff) bn /= 0) (Left (PlanStorageError "GateUp blocked offset misaligned"))
+      upOff <- needConst upNode
+      when (upOff < n) (refuse GateOffset)
       Right (CkGateUpGeGlu (cast upOff))
     FormOnlineVocabStage1 ncNd ccNd invT scSl _ mask pSumSl pWSl pArgSl chunkFpc => do
-      nc <- needConst "numChunks" ncNd
-      cc <- needConst "chunkCols" ccNd
-      when (nc <= 0 || cc <= 0 || nc > cast maxGpuUint32 || ldC /= nc)
-           (Left (PlanStorageError "invalid online vocab chunk bounds or output stride"))
-      case rhsStor of
-        RhsStrided tr ldB => when (ldB < (if tr then cast k else cast n)) (Left (PlanStorageError "vocab RHS stride too small"))
-        RhsBlockedN _     => Right ()
+      nc <- needConst ncNd
+      cc <- needConst ccNd
+      when (nc <= 0 || cc <= 0 || nc > cast maxGpuUint32 || ldC /= nc) (refuse ChunkBounds)
       Right (CkOnlineVocabStage1 (cast nc) (cast cc) invT scSl (map fst mask) pSumSl pWSl pArgSl chunkFpc)
+  let offset = case kind of CkGateUpGeGlu off => off; _ => 0
+  case rhsStor of
+    RhsStrided tr ldB => do
+      let pitch = if tr then cast k else offset + cast n
+      when (ldB < pitch) (refuse (PitchB ldB pitch))
+    RhsBlockedN bn => when (natMod offset bn /= 0) (refuse GateAlignment)
   let outCols = case kind of CkOnlineVocabStage1 nc _ _ _ _ _ _ _ _ => nc; _ => cast n
-  Right _ <- pure (rowPartition (BoundNat (cast m)) (BoundNat outCols) (BoundNat (cast ldC)))
-    | Left msg => Left (PlanStorageError msg)
+  _ <- checkBacking (rowPartition (BoundNat (cast m)) (BoundNat outCols) (BoundNat (cast ldC)))
   let sc = vs.sched
   case engine of
     AppleMatrix => do
       when (alignUpNat (cast m) sc.tileM > maxGpuUint32 || alignUpNat (cast n) sc.tileN > maxGpuUint32)
-           (Left (PlanStorageError "Metal MMA padded coordinates exceed uint32"))
+           (refuse PaddedCoordinates)
       when (vs.accPolicy == AccExactF16 && not (kind == CkDenseSingle && fmt == FmtF16 && d.outTy == TF16))
            (Left (PlanLegalityError (ErrAccumUnsupported TF16)))
-      when (not (d.outTy == TF32 || d.outTy == TF16 || d.outTy == TBF16))
-           (Left (PlanUnsupported "unsupported Metal MMA output type"))
+      unless (d.outTy == TF32 || d.outTy == TF16 || d.outTy == TBF16) (refuse (OutputFormat d.outTy))
       case kind of
         CkOnlineVocabStage1 {} =>
           when (not (vs.accPolicy == AccExactF32 && d.accTy == TF32 && d.outTy == TF32
                      && n <= 2147483647 && sc.tileM == 64 && sc.tileN == 64
                      && sc.sgM == 2 && sc.sgN == 2 && sc.threadsX == 128 && sc.threadsY == 1))
-               (Left (PlanUnsupported "online vocab stage-1 requires 64x64 2x2 FP32 Metal tile"))
+               (refuse VocabTile)
         _ => Right ()
     Metal4CoopMatrix => do
-      when (kind /= CkDenseSingle || vs.accPolicy /= AccExactF32)
-           (Left (PlanUnsupported "Metal 4 coop tensor requires dense single FP32 accumulation"))
-      RhsStrided _ ldB <- pure rhsStor | _ => Left (PlanUnsupported "Metal 4 coop requires strided RHS")
-      when (any (> 2147483647) [m,n,k,ldA,cast ldB,ldC])
-           (Left (PlanStorageError "Metal 4 coop dimensions or pitches exceed int32"))
+      when (kind /= CkDenseSingle || vs.accPolicy /= AccExactF32) (refuse CoopPrecision)
+      RhsStrided _ ldB <- pure rhsStor | _ => refuse StridedB
+      when (any (> 2147483647) [m,n,k,ldA,cast ldB,ldC]) (refuse CoopPitches)
     AmpereMatrix _ => warp kind k n ldA ldC rhsStor
     TcGen05Matrix _ => do
-      RhsStrided _ _ <- pure rhsStor | _ => Left (PlanUnsupported "SM100a requires strided RHS")
-      when (kind /= CkDenseSingle || d.accTy /= TF32 || d.outTy /= TF32)
-           (Left (PlanUnsupported "SM100a tcgen05 MMA requires dense FP32 accumulation and output"))
-      when (mod k 16 /= 0) (Left (PlanStorageError "SM100a tcgen05 requires K divisible by 16"))
+      RhsStrided _ _ <- pure rhsStor | _ => refuse StridedB
+      dense kind
+      when (mod k 16 /= 0) (refuse AlignK16)
     BlackwellWarpMatrix _ => warp kind k n ldA ldC rhsStor
   Right (MapTiledMma (MkCheckedContraction d vs (cast m) (cast n) (cast k)
                         (cast ldA) (cast ldC) kind rhsStor fmt selected engine))
   where
+    dense : CheckedContractionKind -> Either PlanFailure ()
+    dense kind = when (kind /= CkDenseSingle || d.accTy /= TF32 || d.outTy /= TF32) (refuse DenseF32)
+
     warp : CheckedContractionKind -> Integer -> Integer -> Integer -> Integer ->
            RhsStorage Nat -> Either PlanFailure ()
     warp kind k n ldA ldC rhs = do
-      when (kind /= CkDenseSingle || d.accTy /= TF32 || d.outTy /= TF32)
-           (Left (PlanUnsupported "warp MMA requires dense FP32 accumulation and output"))
-      when (ldA /= k || ldC /= n || mod k 8 /= 0)
-           (Left (PlanStorageError "warp MMA requires tight ldA/ldC and K divisible by 8"))
+      dense kind
+      when (ldA /= k || ldC /= n || mod k 8 /= 0) (refuse WarpPackedK)
       case rhs of
-        RhsStrided False ldB => when (ldB /= cast n || mod n 8 /= 0) (Left (PlanStorageError "warp MMA requires tight ldB and N divisible by 8"))
-        RhsStrided True ldB => when (ldB /= cast k) (Left (PlanStorageError "warp MMA requires transposed ldB == K"))
-        RhsBlockedN _ => Left (PlanUnsupported "warp MMA requires strided RHS")
+        RhsStrided False ldB => when (ldB /= cast n || mod n 8 /= 0) (refuse WarpPackedN)
+        RhsStrided True ldB => when (ldB /= cast k) (refuse WarpTransposed)
+        RhsBlockedN _ => refuse StridedB
 
 onePerRow : AffineBound -> OutputWrites -> (Nat, Ty, StorageDomain)
 onePerRow count write = (write.slot, write.element, rectangle count (BoundNat 1) (BoundNat 1))
 
 outputDomain : FnGraph -> IndexedGraph -> AffineBound -> AffineBound -> OutputIndex -> Maybe StorageDomain
 outputDomain fg ig rows cols (PitchedIndex r p c) = do
-  Right pitch <- pure (affineBound fg p) | Left _ => Nothing
+  pitch <- affineBound fg p
   pure (Pitched rows cols pitch !(shift r) !(shift c))
   where
     shift : Maybe UOpId -> Maybe AffineBound
@@ -1359,8 +1444,8 @@ checkRows fg ig writes a b = do
   guard (b.home == outer && a.home == fg.root)
   i <- findRgnM ig outer >>= singleInduction
   j <- findRgnM ig inner >>= singleInduction
-  Right rows <- pure (affineBound fg m) | Left _ => Nothing
-  Right cols <- pure (affineBound fg n) | Left _ => Nothing
+  rows <- affineBound fg m
+  cols <- affineBound fg n
   if (isLaunchAxis a && rows == BoundNat 0 && skippableAxis fg ig a) ||
      (isLaunchAxis b && cols == BoundNat 0 && skippableAxis fg ig b)
     then pure []
@@ -1378,7 +1463,7 @@ checkRows fg ig writes a b = do
 
 elementLaunch : {p : GpuProfileId} -> FnGraph -> IndexedGraph -> List OutputWrites -> Nat ->
                 Either PlanFailure (LaunchMapping p, List (Nat, Ty, StorageDomain))
-elementLaunch fg ig writes bx = maybe (Left (PlanUnsupported "cannot form legal element launch mapping")) Right $ do
+elementLaunch fg ig writes bx = maybe (refuse ElementForm) Right $ do
   ranked <- traverse rank (filter (\n => n.op == OpRange) fg.nodes)
   let ranges = map snd (sortBy (comparing fst) ranked)
   case filter isLaunchAxis ranges of
@@ -1436,15 +1521,15 @@ productStorage fg ig vc direct = case direct of
         borrowed = \i => do
           (t, Borrow) <- nthList i fg.params | _ => Nothing
           pure (i, arrayElemTy t)
-    let Just bounds = productBounds bound vc | Nothing => Left (PlanStorageError "cannot resolve contraction bounds")
+    let Just bounds = productBounds bound vc | Nothing => refuse NoBounds
     let Just columns = case vc.form of
           FormDenseSingle        => Just SameWidth
           FormGateUpGeGlu offset => SecondSlice <$> bound offset
           FormOnlineVocabStage1 count width _ _ rhs mask _ _ _ _ => do
             maskBind <- traverse (\(i, r) => do (_, t) <- borrowed i; pure (i, t, r)) mask
             [| Partials (bound count) (bound width) (pure rhs) (pure maskBind) |]
-          | Nothing => Left (PlanStorageError "cannot resolve contraction column layout")
-    Right () <- pure (checkProduct planning vc bounds columns) | Left msg => Left (PlanStorageError msg)
+          | Nothing => refuse NoColumns
+    checkBacking (checkProduct planning vc bounds columns)
     Right (ProductDomains vc bounds columns)
 
 launchSharedBytes : GpuProfileId -> LaunchMapping p -> Nat
@@ -1471,7 +1556,7 @@ cooperativeDomains fg writes lm = case lm of
   _ => pure []
   where
     columns : AffineBound -> UOpId -> Maybe (List (Nat, Ty, StorageDomain))
-    columns m w = either (const Nothing) (\n => Just (map (\wr => (wr.slot, wr.element, rectangle m n n)) writes)) (affineBound fg w)
+    columns m w = map (\n => map (\wr => (wr.slot, wr.element, rectangle m n n)) writes) (affineBound fg w)
 
 ||| Single checked GPU planning entry point. Consumes an explicit `GpuProfileId`
 ||| and `PlanRequest p`, performs single-pass graph indexing, cooperation/sync
@@ -1490,21 +1575,24 @@ planGpuKernel p req kernel = do
                (foldl (\m, r => SM.insert r.rgnId r m) SM.empty fg.regions)
                (foldl (\s, r => foldl (flip SS.insert) s r.stmts) SS.empty fg.regions)
                SM.empty (fg.retTy /= TUnit)
-  let Just views = indexViews base fg.nodes | Nothing => Left (PlanStorageError "malformed array view cycle")
+  let Just views = indexViews base fg.nodes | Nothing => refuse CyclicView
   let ig = { views := views } base
-  let Just root = findRgnM ig fg.root | Nothing => Left (PlanStorageError "missing root region")
+  let Just root = findRgnM ig fg.root | Nothing => refuse NoRoot
   let Just (ps, written) = kernelBindings fg ig.argMap (\u => case map (.instr) (findNodeM ig u) of Just (InstAlloc _) => True; _ => False)
-        | Nothing => Left (PlanStorageError "invalid output buffer bindings")
-  when (ig.hasImplicitOut && any isOutputParam ps) (Left (PlanStorageError "cannot mix implicit return output with writable buffer parameters"))
+        | Nothing => refuse OutputBinding
+  when (ig.hasImplicitOut && any isOutputParam ps) (refuse MixedOutputs)
   let width = min lim.group.maxThreadsPerGroup (8 * lim.group.subgroupWidth)
       dests = SM.values written
+  case req of
+    ReqElement => Right ()
+    _ => unless (all (null . (.decls)) fg.regions) (refuse NeedsStraightLine)
   (lm, domains) <- case req of
     ReqElement => do
       -- Mandatory specialized forms cannot silently downgrade to ReqElement.
       case kernelForm kernel of
         ProductForm vc _ _ => case (vc.rhsStorage, vc.form) of
-          (RhsBlockedN _, _)           => Left (PlanUnsupported "blocked RHS requires matrix realization, not ReqElement")
-          (_, FormOnlineVocabStage1 {}) => Left (PlanUnsupported "online vocab stage-1 requires matrix realization, not ReqElement")
+          (RhsBlockedN _, _) => refuse BlockedElement
+          (_, FormOnlineVocabStage1 {}) => refuse VocabElement
           _                            => Right ()
         _ => Right ()
       case productGrid kernel of
@@ -1512,21 +1600,13 @@ planGpuKernel p req kernel = do
         Just (row,col,b) =>
           let axis = \site,extent => MkElementAxis site (ruleForExtent SkipAxis extent elementWidth) elementWidth
           in Right (MapElement2D (axis row b.rows) (axis col b.cols), [])
-    ReqWarpReduce => do
-      when (not (all (null . (.decls)) fg.regions)) (Left (PlanUnsupported "warp reduction requires straight-line regions"))
-      pick <- matchWarpLaunch p fg ig width
-      let Just doms = cooperativeDomains fg dests pick | Nothing => Left (PlanStorageError "cannot determine warp reduction output domain")
-      Right (pick, doms)
-    ReqGroupReduce {isMetal} => do
-      when (not (all (null . (.decls)) fg.regions)) (Left (PlanUnsupported "group reduction requires straight-line regions"))
-      pick <- matchMetalGroup p {isMetal} fg ig width
-      let Just doms = cooperativeDomains fg dests pick | Nothing => Left (PlanStorageError "cannot determine group reduction output domain")
-      Right (pick, doms)
-    ReqMatrixFixed sched => planMatrix ig (\vc, seed => either (Left . PlanLegalityError) Right (checkContractionSchedule p vc seed sched))
+    ReqWarpReduce => reduceAt dests !(matchWarpLaunch p fg ig width)
+    ReqGroupReduce {isMetal} => reduceAt dests !(matchMetalGroup p {isMetal} fg ig width)
+    ReqMatrixFixed sched => planMatrix ig (\vc, seed => mapFst PlanLegalityError (checkContractionSchedule p vc seed sched))
     ReqMatrixWinner sku src comp tool tile w => planMatrix ig $ \vc, seed =>
       let key = buildMeasuredKey p sku fg vc seed src comp tool tile
       in either (Left . PlanWinnerError) (Right . winnerSchedule) (verifyMeasuredWinner p vc seed key w)
-    ReqMatrixAuto => planMatrix ig (\vc, seed => either (Left . PlanLegalityError) Right (checkContractionSchedule p vc seed (defaultGpuSchedule p vc)))
+    ReqMatrixAuto => planMatrix ig (\vc, seed => mapFst PlanLegalityError (checkContractionSchedule p vc seed (defaultGpuSchedule p vc)))
   let (bx, by, bz) = launchBlockDims lm
       threads = bx * by * bz
       (rights, hasWarpOp) = foldl requirements (fpContractStrict, False) fg.nodes
@@ -1536,10 +1616,8 @@ planGpuKernel p req kernel = do
     ArrayForm op             => Right (ArrayDomains op)
     ProductForm vc _ direct  => productStorage fg ig vc direct
     OtherForm _              => do
-      traverse_ (\(i, ty, sh) => either (Left . PlanStorageError) Right (checkDomain planning (AtSlot i) "output" ty sh)) domains
+      checkBacking (traverse_ (\(i, ty, sh) => checkDomain planning (AtSlot i) ty sh) domains)
       fps <- footprints p fg ig root bs written lm (not (isNil domains))
-      -- Enforce static footprint & scratch publication soundness AT PLAN TIME.
-      traverse_ (\fp => either (Left . PlanStorageError) Right (checkFootprintStatic fp)) fps
       Right (DirectDomains domains fps)
   let baseSh   = launchSharedBytes p lm
       scratchSh = sum (map (\b => alignUpNat (physicalSlots b * deviceStride b.ty) 16) scratch)
@@ -1556,18 +1634,20 @@ planGpuKernel p req kernel = do
     isMmaTile (MapTiledMma _) = True
     isMmaTile _               = False
 
+    reduceAt : List OutputWrites -> LaunchMapping p -> Either PlanFailure (LaunchMapping p, List (Nat, Ty, StorageDomain))
+    reduceAt dests lm = maybe (refuse ReductionDomain) (Right . MkPair lm) (cooperativeDomains kernel.graph dests lm)
+
     planMatrix : IndexedGraph ->
                   ((vc : ContractionDesc) -> Bits32 -> Either PlanFailure (ValidContractionSchedule p vc)) ->
                   Either PlanFailure (LaunchMapping p, List (Nat, Ty, StorageDomain))
     planMatrix ig checkV = do
-      when (not (all (null . (.decls)) kernel.graph.regions)) (Left (PlanUnsupported "matrix plan requires straight-line regions"))
-      ProductForm vc seed _ <- pure (kernelForm kernel) | _ => Left (PlanUnsupported "kernel is not a verified contraction")
+      ProductForm vc seed _ <- pure (kernelForm kernel) | _ => refuse NotContraction
       vs <- checkV vc seed
       lm <- scheduleMma p ig vc vs
       Right (lm, [])
 
     allocScratch : IndexedGraph -> Nat -> UOpNode -> Either PlanFailure SharedBuffer
-    allocScratch ig threads n = maybe (Left (PlanStorageError "invalid scratch allocation")) Right $ do
+    allocScratch ig threads n = maybe (refuse (BadAllocation n.nodeId)) Right $ do
       [u] <- pure n.src | _ => Nothing
       count <- constI64InMap ig.nodeMap u
       guard (count > 0)
@@ -1628,24 +1708,19 @@ bindLaunch : {p : GpuProfileId} -> (spec : GpuKernelSpec p) -> (args : List Laun
              Either PlanFailure (BoundLaunch p spec)
 bindLaunch {p} (MkGpuKernelSpec fg ig ps lm nc storage scratch baseBill proofBill) args = do
   let outP = MkKernelParam "out_result" (TLArray 1 fg.retTy) ParamReadWrite Unique
-  Right env <- pure (bindArguments (if ig.hasImplicitOut then ps ++ [outP] else ps) args)
-    | Left msg => Left (PlanStorageError msg)
+  env <- checkBacking (bindArguments (if ig.hasImplicitOut then ps ++ [outP] else ps) args)
   grid <- projectGrid lm (\sl => case nthList sl args of Just (IntArg _ _ v) => Just v; _ => Nothing)
-  Right () <- pure (checkStorageEnv env storage) | Left msg => Left (PlanStorageError msg)
+  when ig.hasImplicitOut (checkBacking (env.requireBytes (AtSlot (length ps)) (deviceStride fg.retTy)))
+  case storage of
+    ArrayDomains op => checkBacking (checkStorage env op)
+    ProductDomains vc b shape => checkBacking (checkProduct env vc b shape)
+    DirectDomains writes fps => do
+      checkBacking (traverse_ (\(i, t, s) => checkDomain env (AtSlot i) t s) writes)
+      traverse_ (checkFootprint env) fps
   let dynGrid = case grid of DispatchEmpty => Nothing; DispatchRun x y z _ _ _ => Just (x, y, z)
       bill = { grid := dynGrid } baseBill
   Right adm <- pure (admitStaticBill p bill) | Left err => Left (PlanLegalityError err)
   Right (MkBoundLaunch (MkGpuKernelSpec fg ig ps lm nc storage scratch baseBill proofBill) args grid bill adm)
-  where
-    checkStorageEnv : DomainEnv -> LaunchStorage -> Either String ()
-    checkStorageEnv env st = do
-      when ig.hasImplicitOut (env.requireBytes (AtSlot (length ps)) (deviceStride fg.retTy))
-      case st of
-        ArrayDomains op            => checkStorage env op
-        ProductDomains vc b shape  => checkProduct env vc b shape
-        DirectDomains writes fps   => do
-          traverse_ (\(i, t, s) => checkDomain env (AtSlot i) "output" t s) writes
-          traverse_ (checkFootprint env) fps
 
 ||| Sealed launch cleared for device submission ONLY after post-compile facts
 ||| (`ptxas` regs / `MTLComputePipelineState` limits / dynamic opt-in) are `Known`.
@@ -1713,11 +1788,9 @@ formatMslFloatBits b tyName ty =
        in case ty of TF16 => "half(" ++ lit ++ ")"; TBF16 => "bfloat(" ++ lit ++ ")"; _ => lit
 
 export
-demandGpu : FnGraph -> IndexedGraph -> (st -> UOpId -> Bool) ->
-            (UOpNode -> st -> Either String st) -> List UOpId -> st -> Either String st
-demandGpu fg ig ready = foldRecipes fg.nodes recipe ready missing
+demandGpu : (DeviceFault -> e) -> FnGraph -> IndexedGraph -> (st -> UOpId -> Bool) ->
+            (UOpNode -> st -> Either e st) -> List UOpId -> st -> Either e st
+demandGpu fault fg ig ready = foldRecipes fg.nodes recipe ready (fault . UnavailableOperand)
   where
     recipe : UOpId -> Maybe UOpNode
     recipe u = if SS.contains u ig.anchored then Nothing else findNodeM ig u
-    missing : UOpId -> String
-    missing u = "GPU operand v" ++ show u ++ " unavailable at demand"

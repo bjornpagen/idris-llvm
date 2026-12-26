@@ -17,16 +17,9 @@ import UOp.Types
 
 %default total
 
-public export
-emitCountedLoopP : String -> String -> String -> String ->
-                   (PtxState -> Either String PtxState) ->
-                   PtxState -> Either String PtxState
-emitCountedLoopP pfx iv limit step emitBody st0 = do
-  let (hdr, s1) = freshLbl (pfx ++ "_hdr") st0
-      (end, s2) = freshLbl (pfx ++ "_end") s1
-      s3        = brUnless "lt.s64" iv limit end (label hdr s2)
-  s4 <- emitBody s3
-  Right (label end (insn ("bra " ++ hdr ++ ";") (op3 "add.s64" iv iv step s4)))
+operand : PtxKernelHeader p -> Nat -> Either PtxFault UOpId
+operand hdr slot = maybe (Left (PtxDevice (MissingParam hdr.kernel.name slot))) Right
+                         (rootParamIdM (indexKernel hdr.kernel) hdr.kernel.body.root slot)
 
 amperePtxElem : AmpereInputTy -> String
 amperePtxElem AmpereF16  = "f16"
@@ -86,19 +79,18 @@ addRowChunk : String -> Nat -> PtxState -> PtxState
 addRowChunk _ Z = id
 addRowChunk r n = op3 "add.u32" r r (show n)
 
-emitWarpPlan : PtxKernelHeader profile -> CheckedContraction profile -> AmperePacking -> PtxState -> Either String PtxState
+emitWarpPlan : PtxKernelHeader profile -> CheckedContraction profile -> AmperePacking -> PtxState -> Either PtxFault PtxState
 emitWarpPlan hdr tile p st0 = do
-  let RhsStrided tr ldB = tile.rhsStorage | _ => Left "PTX MMA requires strided inputs"
+  let RhsStrided tr ldB = tile.rhsStorage | _ => Left (PtxStrides tile.rhsStorage)
   unless (tile.lhsStride == tile.inner && ldB == (if tr then tile.inner else tile.cols) &&
           tile.outStride == tile.cols && natMod tile.inner 8 == 0 && (tr || natMod tile.cols 8 == 0))
-    (Left "warp MMA requires tight strides and complete eight-halfword packets")
+    (Left (PtxWarpShape tile.inner tile.cols (tile.lhsStride,tile.rhsStorage,tile.outStride)))
   let mElem = amperePtxElem p.inTy
       sc = tile.sched
       stages = sc.pipelineStages
-      slot = rootParamIdM (indexKernel hdr.kernel) hdr.kernel.body.root
-      Just aid = slot tile.desc.lhsSlot | Nothing => Left "missing PTX MMA left input"
-      Just bid = slot tile.desc.rhsSlot | Nothing => Left "missing PTX MMA right input"
-      Just cid = slot tile.desc.outBufSlot | Nothing => Left "missing PTX MMA output"
+  aid <- operand hdr tile.desc.lhsSlot
+  bid <- operand hdr tile.desc.rhsSlot
+  cid <- operand hdr tile.desc.outBufSlot
   st1 <- loadValidatedParamsP hdr st0
   rdA <- lookupRegP st1 aid
   rdB <- lookupRegP st1 bid
@@ -275,7 +267,7 @@ emitWarpPlan hdr tile p st0 = do
         in stAcc rR1 rC1 c3 $ stAcc rR1 rC0 c2 $ stAcc rR0 rC1 c1 $ stAcc rR0 rC0 c0 sa
   Right (insn "ret;" (foldl storeTile s65 accs))
 
-emitWarpMma : PtxKernelHeader p -> CheckedContraction p -> AmperePacking -> Either String (PtxLaunchPlan p, PtxState)
+emitWarpMma : PtxKernelHeader p -> CheckedContraction p -> AmperePacking -> Either PtxFault (PtxLaunchPlan p, PtxState)
 emitWarpMma hdr m plan = do
   state <- emitWarpPlan hdr m plan initPtxState
   let stages = m.sched.pipelineStages
@@ -380,17 +372,14 @@ release (Consumed st) = writeOps st
   ]
 
 emitTcGen05 : PtxKernelHeader ProfPtxSm100a -> CheckedContraction ProfPtxSm100a -> TcGen05Packing ->
-              Either String (PtxLaunchPlan ProfPtxSm100a, PtxState)
+              Either PtxFault (PtxLaunchPlan ProfPtxSm100a, PtxState)
 emitTcGen05 hdr m plan = do
-  let RhsStrided tr ldB = m.rhsStorage | _ => Left "tcgen05 requires strided inputs"
+  let RhsStrided tr ldB = m.rhsStorage | _ => Left (PtxStrides m.rhsStorage)
   unless (natMod m.inner 16 == 0 && m.outStride >= m.cols && plan.tmemCols == 64 &&
           plan.stageBA == 4096 && plan.stageBB == 2048 && plan.kSteps == 1)
-     (Left "tcgen05 requires complete K16 panels and a 128x64 CTA with 64 columns")
+     (Left (PtxTcShape m.inner m.cols m.outStride plan))
   st <- loadValidatedParamsP hdr initPtxState
-  let param = \slot => do
-        let Just id = rootParamIdM (indexKernel hdr.kernel) hdr.kernel.body.root slot
-              | Nothing => Left "missing tcgen05 operand"
-        lookupRegP st id
+  let param = \slot => operand hdr slot >>= lookupRegP st
   a <- param m.desc.lhsSlot
   b <- param m.desc.rhsSlot
   c <- param m.desc.outBufSlot
@@ -399,11 +388,11 @@ emitTcGen05 hdr m plan = do
   Right (MkPtxLaunchPlan hdr slabs 2 (RemTcGen05Tile 64 16), release (readOutput m c full))
 
 export
-emitTensorMma : PtxKernelHeader p -> CheckedContraction p -> Either String (PtxLaunchPlan p, PtxState)
+emitTensorMma : PtxKernelHeader p -> CheckedContraction p -> Either PtxFault (PtxLaunchPlan p, PtxState)
 emitTensorMma hdr m = do
-  let CkDenseSingle = m.kind | _ => Left "PTX MMA requires a dense product without an epilogue"
+  let CkDenseSingle = m.kind | _ => Left (PtxEpilogue m.kind)
   case m.engine of
     AmpereMatrix plan        => emitWarpMma hdr m plan
     BlackwellWarpMatrix plan => emitWarpMma hdr m plan
     TcGen05Matrix plan       => emitTcGen05 hdr m plan
-    _ => Left "non-PTX matrix engine"
+    _ => Left PtxEngine

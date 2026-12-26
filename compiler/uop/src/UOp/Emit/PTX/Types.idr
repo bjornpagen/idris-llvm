@@ -71,13 +71,6 @@ Eq PtxFloatTy where
   _     == _     = False
 
 public export
-ptxFloatRank : PtxFloatTy -> Nat
-ptxFloatRank PF16  = 1
-ptxFloatRank PBF16 = 1
-ptxFloatRank PF32  = 2
-ptxFloatRank PF64  = 3
-
-public export
 Show PtxFloatTy where
   show PF16  = "f16"
   show PBF16 = "bf16"
@@ -126,17 +119,86 @@ Eq PtxParamTy where
   _              == _              = False
 
 public export
-parsePtxScalarTy : Ty -> Either String PtxScalarTy
+data PtxFault
+  = PtxDevice DeviceFault
+  | PtxScalar Ty | PtxRegister UOpId | PtxIndex UOpId Ty
+  | PtxCombine AcOp PtxScalarTy | PtxPadding FoldIdentity PtxScalarTy
+  | PtxConst UOpId Ty | PtxConstWidth UOpId Width Width | PtxFloatConst UOpId Ty
+  | PtxBadAlu UOpId AluOp | PtxBadCast UOpId CastOp Ty Ty | PtxCast CastOp
+  | PtxFloatLiteral UOpId | PtxNonfinite UOpId
+  | PtxTypeMismatch UOpId Op | PtxLane UOpId Ty | PtxSwitch UOpId
+  | PtxReturnType String | PtxMissingResult String | PtxReductionResult UOpId
+  | PtxRegionJump UOpId | PtxLoopLabel RegionId | PtxScratchSpace UOpId
+  | PtxParamCount Nat Nat | PtxGroupReduce | PtxSmLimits
+  | PtxCta Nat | PtxShared Nat Nat Nat | PtxTmemTile Nat Nat | PtxTmem Nat
+  | PtxGrid GridDim Nat | PtxDivisor GridDim Nat | PtxGridType Nat
+  | PtxStrides (RhsStorage Nat)
+  | PtxWarpShape Nat Nat (Nat, RhsStorage Nat, Nat)
+  | PtxTcShape Nat Nat Nat TcGen05Packing
+  | PtxEpilogue CheckedContractionKind | PtxEngine
+
+public export
+Show PtxFault where
+  show (PtxDevice why) = show why
+  show (PtxScalar t) = "unsupported PTX scalar type: " ++ show t
+  show (PtxRegister u) = "PTX missing register binding for v" ++ show u
+  show (PtxIndex u ty) = "PTX array index v" ++ show u ++ " must be an integer, got " ++ show ty
+  show (PtxCombine ac sc) = "unsupported PTX reduction op " ++ acOpName ac ++ " for " ++ show sc
+  show (PtxPadding _ sc) = "unsupported PTX reduction padding for " ++ show sc
+  show (PtxConst u ty) = "unsupported OpConst in PTX kernel at v" ++ show u ++ " (" ++ show ty ++ ")"
+  show (PtxConstWidth u a b) = "OpConst width mismatch at v" ++ show u ++ ": " ++ show a ++ " vs " ++ show b
+  show (PtxFloatConst u ty) = "OpConst CF64 has non-float type " ++ show ty ++ " at v" ++ show u
+  show (PtxBadAlu u op) = "malformed/ill-typed ALU op '" ++ aluOpName op ++ "' at v" ++ show u
+  show (PtxBadCast u op src dst) = "ill-typed cast '" ++ castOpName op ++ "' from " ++ show src ++ " to " ++ show dst ++ " at v" ++ show u
+  show (PtxCast op) = "unsupported cast '" ++ castOpName op ++ "' in PTX"
+  show (PtxFloatLiteral u) = "PTX integer conversion requires a finite binary64 literal at v" ++ show u
+  show (PtxNonfinite u) = "nonfinite integer conversion in PTX at v" ++ show u
+  show (PtxTypeMismatch u op) = opName op ++ " type mismatch at v" ++ show u
+  show (PtxLane u ty) = "shuffle lane/mask operand must be an integer, got " ++ show ty ++ " at v" ++ show u
+  show (PtxSwitch u) = "switch scrutinee cannot be floating-point in PTX at v" ++ show u
+  show (PtxReturnType k) = "return value type mismatch in PTX kernel '" ++ k ++ "'"
+  show (PtxMissingResult k) = "PTX kernel '" ++ k ++ "' return missing value for implicit output"
+  show (PtxReductionResult u) = "reduce body return type mismatch in PTX at v" ++ show u
+  show (PtxRegionJump u) = "passing shared buffer or array view v" ++ show u ++ " through jump is unsupported in PTX"
+  show (PtxLoopLabel r) = "missing PTX loop label r" ++ show r
+  show (PtxScratchSpace u) = "Metal scratch layout in PTX at v" ++ show u
+  show (PtxParamCount a b) = "root parameter count mismatch in PTX, unmatched " ++ show (a,b)
+  show PtxGroupReduce = "PTX has no online threadgroup reduction implementation"
+  show PtxSmLimits = "PTX requires SM limits"
+  show (PtxCta n) = "PTX requires single-CTA scheduling and nonempty scratch objects, blocks=" ++ show n
+  show (PtxShared n s d) = "PTX declarations disagree with the admitted shared layout (bytes,static,dynamic)=" ++ show (n,s,d)
+  show (PtxTmemTile bt n) = "tcgen05 requires a 128-thread team and enough TMEM for its tile (threads,columns)=" ++ show (bt,n)
+  show (PtxTmem n) = "unexpected TMEM reservation of " ++ show n ++ " columns"
+  show (PtxGrid ax n) = "PTX grid outside bounds " ++ dimSuffix ax ++ "=" ++ show n
+  show (PtxDivisor ax d) = "PTX dynamic grid divisor mismatch " ++ dimSuffix ax ++ "=" ++ show d
+  show (PtxGridType sl) = "non-integer PTX grid parameter " ++ show sl
+  show (PtxStrides rhs) = "PTX MMA requires strided inputs, got " ++ show rhs
+  show (PtxWarpShape k n strides) = "warp MMA requires tight strides and complete eight-halfword packets, got " ++ show (k,n,strides)
+  show (PtxTcShape k n ld plan) = "tcgen05 requires complete K16 panels and a 128x64 CTA with 64 columns, (K,N,ld)=" ++
+    show (k,n,ld) ++ " TMEM=" ++ show plan.tmemCols ++ " (A,B,steps)=" ++ show (plan.stageBA,plan.stageBB,plan.kSteps)
+  show (PtxEpilogue kind) = "PTX MMA requires a dense product without an epilogue, got " ++ show kind
+  show PtxEngine = "non-PTX matrix engine"
+
+export
+ptxArity : UOpNode -> Either PtxFault a
+ptxArity n = Left (PtxDevice (BadArity n.nodeId n.op (length n.src)))
+
+export
+ptxValueTy : IndexedGraph -> UOpId -> Either PtxFault Ty
+ptxValueTy ig = mapFst PtxDevice . valueTyM ig
+
+public export
+parsePtxScalarTy : Ty -> Either PtxFault PtxScalarTy
 parsePtxScalarTy TBool      = Right PSBool
 parsePtxScalarTy (TInt w s) = Right (PSInt w s)
 parsePtxScalarTy TF16       = Right (PSFloat PF16)
 parsePtxScalarTy TBF16      = Right (PSFloat PBF16)
 parsePtxScalarTy TF32       = Right (PSFloat PF32)
 parsePtxScalarTy TF64       = Right (PSFloat PF64)
-parsePtxScalarTy t          = Left ("unsupported PTX scalar type: " ++ show t)
+parsePtxScalarTy t          = Left (PtxScalar t)
 
 public export
-parsePtxParamTy : Ty -> Either String PtxParamTy
+parsePtxParamTy : Ty -> Either PtxFault PtxParamTy
 parsePtxParamTy (TArray _ el)  = map PParamPtr (parsePtxScalarTy el)
 parsePtxParamTy (TLArray _ el) = map PParamPtr (parsePtxScalarTy el)
 parsePtxParamTy t              = map PParamScalar (parsePtxScalarTy t)
@@ -242,24 +304,24 @@ ptxIntEqOpc W64 Signed raw =
 ptxIntEqOpc w s _ = "setp.eq" ++ ptxIntSuffix w s
 
 export
-ptxIdentityLit : FoldIdentity -> PtxScalarTy -> Maybe String
-ptxIdentityLit pad (PSFloat ft) = do
+ptxIdentityLit : FoldIdentity -> PtxScalarTy -> Either PtxFault String
+ptxIdentityLit pad sc@(PSFloat ft) = do
   bits <- case pad of
-    MulOne       => Just (the Bits64 0x3FF0000000000000)
-    NegativeZero => Just f64NegZeroBits
-    _            => Nothing
+    MulOne       => Right (the Bits64 0x3FF0000000000000)
+    NegativeZero => Right f64NegZeroBits
+    _            => Left (PtxPadding pad sc)
   pure (if ft == PF64 then hexF64Bits bits else hexF32FromF64Bits bits)
-ptxIdentityLit pad (PSInt w s) =
+ptxIdentityLit pad sc@(PSInt w s) =
   let ones = if w == W64 then "0xffffffffffffffff" else "0xffffffff"
   in case pad of
-    AddZero      => Just "0"
-    NoBits       => Just "0"
-    MulOne       => Just "1"
-    AllBits      => Just ones
-    DomainMax    => Just (if s == Signed then show (widthSignBit w - 1) else ones)
-    DomainMin    => Just (if s == Signed then ptxIntLit w Signed (negate (widthSignBit w)) else "0")
-    NegativeZero => Nothing
-ptxIdentityLit _ PSBool = Nothing
+    AddZero      => Right "0"
+    NoBits       => Right "0"
+    MulOne       => Right "1"
+    AllBits      => Right ones
+    DomainMax    => Right (if s == Signed then show (widthSignBit w - 1) else ones)
+    DomainMin    => Right (if s == Signed then ptxIntLit w Signed (negate (widthSignBit w)) else "0")
+    NegativeZero => Left (PtxPadding pad sc)
+ptxIdentityLit pad PSBool = Left (PtxPadding pad PSBool)
 
 -- 2. Pure Virtual Register Bank (Zero `.local` Declarations)
 
@@ -285,7 +347,7 @@ allocReg RC_B16  b = ("%h"  ++ show b.nB16,  { nB16  := S b.nB16  } b)
 public export
 regBankDecls : PtxRegBank -> String
 regBankDecls b =
-  fastConcat $ mapMaybe fmt
+  fastConcat $ map fmt
     [ (b.nPred, "  .reg .pred %p<")
     , (b.nS32,  "  .reg .b32  %r<")
     , (b.nS64,  "  .reg .b64  %rd<")
@@ -295,9 +357,9 @@ regBankDecls b =
     , (b.nB16,  "  .reg .b16  %h<")
     ]
   where
-    fmt : (Nat, String) -> Maybe String
-    fmt (Z, _)   = Nothing
-    fmt (n, pfx) = Just (pfx ++ show n ++ ">;\n")
+    fmt : (Nat, String) -> String
+    fmt (Z, _)   = ""
+    fmt (n, pfx) = pfx ++ show n ++ ">;\n"
 
 -- 3. Unified Tier-Indexed Launch Plan, Shared Declarations, & Binding Plan
 
@@ -534,7 +596,7 @@ allocN Z     _ st = ([], st)
 allocN (S k) c st = let (r, s1) = allocS c st; (rs, s2) = allocN k c s1 in (r :: rs, s2)
 
 public export
-vecBrace : Vect (S n) String -> String
+vecBrace : Vect (S rest) String -> String
 vecBrace xs = "{" ++ joinBy ", " (toList xs) ++ "}"
 
 public export rP   : PtxState -> (String, PtxState); rP   = allocS RC_Pred
@@ -573,11 +635,11 @@ markUnitEmittedP : UOpId -> PtxState -> PtxState
 markUnitEmittedP u st = { emitted := SS.insert u st.emitted } st
 
 public export
-lookupRegP : PtxState -> UOpId -> Either String String
+lookupRegP : PtxState -> UOpId -> Either PtxFault String
 lookupRegP st u =
   case SM.lookup u st.varMap of
     Just r  => Right r
-    Nothing => Left ("PTX missing register binding for v" ++ show u)
+    Nothing => Left (PtxRegister u)
 
 public export
 isEmittedP : PtxState -> UOpId -> Bool
@@ -700,16 +762,16 @@ emitStoreScalarP sc addr val shared st0 =
        _ => op2 ("st" ++ sp ++ ptxScalarMemTy sc) mem val st0
 
 public export
-toIdx64P : IndexedGraph -> UOpId -> PtxState -> Either String (String, PtxState)
+toIdx64P : IndexedGraph -> UOpId -> PtxState -> Either PtxFault (String, PtxState)
 toIdx64P ig uid st0 = do
-  ty <- valueTyM ig uid
+  ty <- ptxValueTy ig uid
   sc <- parsePtxScalarTy ty
   r  <- lookupRegP st0 uid
   case sc of
     PSInt W64 _        => Right (r, st0)
     PSInt _   Signed   => Right (cvt64 r st0)
     PSInt _   Unsigned => Right (cvtU64 r st0)
-    _ => Left ("PTX array index v" ++ show uid ++ " must be an integer, got " ++ show ty)
+    _ => Left (PtxIndex uid ty)
 
 scaleAndAddAddrP : String -> String -> PtxScalarTy -> PtxState -> (String, PtxState)
 scaleAndAddAddrP baseReg idx64 sc st0 =
@@ -724,20 +786,19 @@ scaleAndAddAddrP baseReg idx64 sc st0 =
 ||| transposed `InstArrayView` achieves exact inner-loop PTX parity.
 public export
 emitIndexedAddrP : IndexedGraph -> UOpId -> List UOpId -> PtxScalarTy -> PtxState ->
-                   Either String (String, Bool, PtxState)
+                   Either PtxFault (String, Bool, PtxState)
 emitIndexedAddrP ig bufId ixIds elSc st0 = do
-  Address base starts terms <- either (Left . show) Right (indexAddress (SM.lookup bufId ig.views) bufId ixIds)
+  Address base starts terms <- mapFst (PtxDevice . DeviceAddress) (indexAddress (SM.lookup bufId ig.views) bufId ixIds)
   let nzStarts = filter (\u => constI64InMap ig.nodeMap u /= Just 0) starts
       nzTerms  = filter (\(_, str) => constI64InMap ig.nodeMap str /= Just 0) terms
-  (mIdx, s1) <- evalLinear nzStarts nzTerms st0
-  baseReg <- lookupRegP s1 base
-  case mIdx of
-    Nothing  => pure (baseReg, SS.contains base s1.sharedBufs, s1)
-    Just idx =>
-      let (addr, s2) = scaleAndAddAddrP baseReg idx elSc s1
-      in pure (addr, SS.contains base s1.sharedBufs, s2)
+  let shared = SS.contains base st0.sharedBufs
+  case nzStarts of
+    u :: us => offset base shared !(toIdx64P ig u st0) us nzTerms
+    [] => case nzTerms of
+      t :: ts => offset base shared !(emitTerm t st0) [] ts
+      [] => pure (!(lookupRegP st0 base), shared, st0)
   where
-    emitTerm : (UOpId, UOpId) -> PtxState -> Either String (String, PtxState)
+    emitTerm : (UOpId, UOpId) -> PtxState -> Either PtxFault (String, PtxState)
     emitTerm (ix, str) st = do
       (ix64, s1) <- toIdx64P ig ix st
       case constI64InMap ig.nodeMap str of
@@ -747,36 +808,32 @@ emitIndexedAddrP ig bufId ixIds elSc st0 = do
           let (pr, s3) = r64 s2
           Right (pr, op3 "mul.lo.s64" pr ix64 str64 s3)
 
-    addOrigin : String -> PtxState -> UOpId -> Either String PtxState
+    addOrigin : String -> PtxState -> UOpId -> Either PtxFault PtxState
     addOrigin acc st u = do
       (v, s1) <- toIdx64P ig u st
       Right (op3 "add.s64" acc acc v s1)
 
-    addTerm : String -> PtxState -> (UOpId, UOpId) -> Either String PtxState
+    addTerm : String -> PtxState -> (UOpId, UOpId) -> Either PtxFault PtxState
     addTerm acc st pair = do
       (t, s1) <- emitTerm pair st
       Right (op3 "add.s64" acc acc t s1)
 
-    evalLinear : List UOpId -> List (UOpId, UOpId) -> PtxState -> Either String (Maybe String, PtxState)
-    evalLinear [] [] st = Right (Nothing, st)
-    evalLinear [u] [] st = map (\(r, s) => (Just r, s)) (toIdx64P ig u st)
-    evalLinear [] [t] st = map (\(r, s) => (Just r, s)) (emitTerm t st)
-    evalLinear (u :: us) ts st = do
-      (firstR, s1) <- toIdx64P ig u st
-      let (acc, s2) = r64 s1
-      s3 <- foldlM (addOrigin acc) (mov ".b64" acc firstR s2) us
-      s4 <- foldlM (addTerm acc) s3 ts
-      Right (Just acc, s4)
-    evalLinear [] (t :: ts) st = do
-      (firstR, s1) <- emitTerm t st
-      let (acc, s2) = r64 s1
-      s3 <- foldlM (addTerm acc) (mov ".b64" acc firstR s2) ts
-      Right (Just acc, s3)
+    offset : UOpId -> Bool -> (String, PtxState) -> List UOpId -> List (UOpId, UOpId) ->
+             Either PtxFault (String, Bool, PtxState)
+    offset base shared (firstR, s1) us ts = do
+      (idx, st) <- if null us && null ts then pure (firstR, s1) else do
+        let (acc, s2) = r64 s1
+        s3 <- foldlM (addOrigin acc) (mov ".b64" acc firstR s2) us
+        pure (acc, !(foldlM (addTerm acc) s3 ts))
+      baseReg <- lookupRegP st base
+      let (addr, out) = scaleAndAddAddrP baseReg idx elSc st
+      pure (addr, shared, out)
 
 public export
-loadValidatedParamsP : PtxKernelHeader p -> PtxState -> Either String PtxState
+loadValidatedParamsP : PtxKernelHeader p -> PtxState -> Either PtxFault PtxState
 loadValidatedParamsP hdr st0 = do
-  rr <- maybe (Left "missing root region in PTX") Right (findRgnM (indexKernel hdr.kernel) hdr.kernel.body.root)
+  let root = hdr.kernel.body.root
+  rr <- maybe (Left (PtxDevice (MissingRegion root))) Right (findRgnM (indexKernel hdr.kernel) root)
   st1 <- loadList rr.args hdr.params st0
   case hdr.implicitOut of
     Just _ =>
@@ -784,7 +841,7 @@ loadValidatedParamsP hdr st0 = do
       in Right ({ outBufReg := ob } (op2 "ld.param.u64" ob "[out_result]" st2))
     Nothing => Right st1
   where
-    loadList : List BlockArg -> List PtxKernelParam -> PtxState -> Either String PtxState
+    loadList : List BlockArg -> List PtxKernelParam -> PtxState -> Either PtxFault PtxState
     loadList [] [] st = Right st
     loadList (a :: rest) (p :: ps) st =
       let (reg, next) = case p.ty of
@@ -793,7 +850,7 @@ loadValidatedParamsP hdr st0 = do
               in (r, op2 "ld.param.u64" r ("[" ++ p.name ++ "]") s)
             PParamScalar sc => emitLoadScalarP sc p.name ".param" st
       in loadList rest ps (bindP a.argId reg next)
-    loadList _ _ _ = Left "root parameter count mismatch in PTX"
+    loadList xs ys _ = Left (PtxParamCount (length xs) (length ys))
 
 export
 bindSharedBuffers : List PtxSharedAlloc -> PtxState -> PtxState
@@ -807,26 +864,13 @@ bindSharedBuffers allocs st0 = foldl step st0 allocs
     step st _ = st
 
 public export
-ptxCombineSupported : AcOp -> PtxScalarTy -> Bool
-ptxCombineSupported AcAnd PSBool      = True
-ptxCombineSupported AcOr  PSBool      = True
-ptxCombineSupported AcXor PSBool      = True
-ptxCombineSupported _     PSBool      = False
-ptxCombineSupported AcAdd (PSFloat _) = True
-ptxCombineSupported AcMul (PSFloat _) = True
-ptxCombineSupported AcMin (PSFloat _) = True
-ptxCombineSupported AcMax (PSFloat _) = True
-ptxCombineSupported _     (PSFloat _) = False
-ptxCombineSupported _     (PSInt _ _) = True
-
-public export
-emitCombineScalarP : AcOp -> PtxScalarTy -> String -> String -> String -> PtxState -> Either String PtxState
+emitCombineScalarP : AcOp -> PtxScalarTy -> String -> String -> String -> PtxState -> Either PtxFault PtxState
 emitCombineScalarP ac PSBool dst a b st =
   case ac of
     AcAnd => Right (op3 "and.pred" dst a b st)
     AcOr  => Right (op3 "or.pred"  dst a b st)
     AcXor => Right (op3 "xor.pred" dst a b st)
-    _     => Left ("unsupported bool reduction op in PTX: " ++ acOpName ac)
+    _     => Left (PtxCombine ac PSBool)
 emitCombineScalarP ac (PSFloat ft) dst a b st =
   let sfx = if ft == PF64 then ".f64" else ".f32"
   in case ac of
@@ -834,7 +878,7 @@ emitCombineScalarP ac (PSFloat ft) dst a b st =
        AcMul => Right (canonFloatP ft dst (op3 ("mul.rn" ++ sfx) dst a b st))
        AcMin => Right (op3 ("min" ++ sfx) dst a b st)
        AcMax => Right (op3 ("max" ++ sfx) dst a b st)
-       _     => Left ("bitwise reduction op '" ++ acOpName ac ++ "' unsupported on float in PTX")
+       _     => Left (PtxCombine ac (PSFloat ft))
 emitCombineScalarP ac (PSInt w s) dst a b st =
   let isfx = ptxIntSuffix w s
       bsfx = ptxBitSuffix w
@@ -848,11 +892,8 @@ emitCombineScalarP ac (PSInt w s) dst a b st =
        AcXor => Right (op3 ("xor" ++ bsfx) dst a b st)
 
 public export
-emitWarpButterflyP : AcOp -> PtxScalarTy -> String -> PtxState -> Either String PtxState
-emitWarpButterflyP ac sc acc st0 =
-  if not (ptxCombineSupported ac sc) then
-    Left ("unsupported PTX warp-butterfly combine '" ++ acOpName ac ++ "' for type " ++ show sc)
-  else go [16, 8, 4, 2, 1] st0
+emitWarpButterflyP : AcOp -> PtxScalarTy -> String -> PtxState -> Either PtxFault PtxState
+emitWarpButterflyP ac sc acc st0 = foldlM step st0 (the (List Nat) [16, 8, 4, 2, 1])
   where
     shfl : String -> String -> String -> PtxState -> PtxState
     shfl d s os = insn ("shfl.sync.bfly.b32 " ++ d ++ ", " ++ s ++ ", " ++ os ++ ", 0x1f, 0xffffffff;")
@@ -869,8 +910,8 @@ emitWarpButterflyP ac sc acc st0 =
           s7 = shfl h1 h0 os (shfl l1 l0 os s6)
       in op2 "mov.b64" peer ("{" ++ l1 ++ ", " ++ h1 ++ "}") s7
 
-    step : Nat -> PtxState -> Either String PtxState
-    step off st =
+    step : PtxState -> Nat -> Either PtxFault PtxState
+    step st off =
       let os = show off
           (peer, st1) = allocS (ptxScalarRegClass sc) st
           sPeer = case sc of
@@ -880,21 +921,12 @@ emitWarpButterflyP ac sc acc st0 =
                       in op3 "setp.ne.u32" peer bp "0" (shfl bp bs os s4)
                     PSInt W64 _   => shfl64 peer os st1
                     PSFloat PF64  => shfl64 peer os st1
-                    PSInt W32 _   => shfl32 peer os st1
-                    PSInt W16 _   => shfl32 peer os st1
-                    PSInt W8  _   => shfl32 peer os st1
-                    PSFloat PF32  => shfl32 peer os st1
-                    PSFloat PF16  => shfl32 peer os st1
-                    PSFloat PBF16 => shfl32 peer os st1
+                    _             => shfl32 peer os st1
       in emitCombineScalarP ac sc acc acc peer sPeer
-
-    go : List Nat -> PtxState -> Either String PtxState
-    go []          st = Right st
-    go (o :: rest) st = step o st >>= go rest
 
 -- Charge each shared declaration once. The plan owns allocation sizes;
 -- emission cannot silently choose a different budget or opt into a larger CTA.
-validatePtxLaunchPlan : {p : GpuProfileId} -> PtxLaunchPlan p -> Either String Nat
+validatePtxLaunchPlan : {p : GpuProfileId} -> PtxLaunchPlan p -> Either PtxFault Nat
 validatePtxLaunchPlan {p} plan = do
   let spec = plan.header.kernel
       bill = spec.staticBill
@@ -903,35 +935,35 @@ validatePtxLaunchPlan {p} plan = do
       bt = bill.blockX * bill.blockY * bill.blockZ
       (gx,gy,gz) = launchGridRules spec.launch
       slab = declaredBytes plan.sharedAllocs
-  let Just sm = lim.sm | Nothing => Left "PTX requires SM limits"
+  let Just sm = lim.sm | Nothing => Left PtxSmLimits
   unless (bill.clusterBlocks == 1 && all (\a => a.bytes > 0) plan.sharedAllocs)
-     (Left "PTX requires single-CTA scheduling and nonempty scratch objects")
+     (Left (PtxCta bill.clusterBlocks))
   unless ((slab == bill.staticSharedBytes && bill.dynamicSharedBytes == 0)
        || (slab == bill.dynamicSharedBytes && bill.staticSharedBytes == 0 && slab > 0))
-     (Left "PTX declarations disagree with the admitted shared layout")
+     (Left (PtxShared slab bill.staticSharedBytes bill.dynamicSharedBytes))
   checkGrid DimX gx bill.blockX
   checkGrid DimY gy bill.blockY
   checkGrid DimZ gz bill.blockZ
   case plan.remainderMode of
     RemTcGen05Tile n k =>
       unless (bt == 128 && bill.blockX == bt && bill.tmemCols >= n && natMod k 16 == 0)
-         (Left "tcgen05 requires a 128-thread team and enough TMEM for its tile")
-    _ => unless (bill.tmemCols == 0) (Left "unexpected TMEM reservation")
+         (Left (PtxTmemTile bt bill.tmemCols))
+    _ => unless (bill.tmemCols == 0) (Left (PtxTmem bill.tmemCols))
   let subWarps = natCeilDiv (natCeilDiv bt width) sm.subPartitions
       chunk = sm.subPartitions * subWarps * width * sm.regGranularity
   pure (min sm.maxRegsPerThread (natDiv sm.regsPerSm chunk * sm.regGranularity))
   where
-    checkGrid : GridDim -> GridAxisRule -> Nat -> Either String ()
+    checkGrid : GridDim -> GridAxisRule -> Nat -> Either PtxFault ()
     checkGrid ax (AxisConst n) width =
-      unless (n >= 1 && n <= maxGroups p ax width) (Left ("PTX grid outside bounds " ++ dimSuffix ax))
+      unless (n >= 1 && n <= maxGroups p ax width) (Left (PtxGrid ax n))
     checkGrid ax (AxisParamDiv sl d _) width = do
       let matches = case plan.remainderMode of
             RemExtentBounds     => d == width
             RemWarpLockstepMask => ax == DimX && d * (gpuLimits p).group.subgroupWidth == width
             _                   => False
-      unless (d >= 1 && matches) (Left "PTX dynamic grid divisor mismatch")
-      let Just par = listNth sl plan.header.params | Nothing => Left "missing PTX grid parameter"
-      let PParamScalar (PSInt _ _) = par.ty | _ => Left "non-integer PTX grid parameter"
+      unless (d >= 1 && matches) (Left (PtxDivisor ax d))
+      let Just par = listNth sl plan.header.params | Nothing => Left (PtxDevice (MissingParam plan.header.kernel.name sl))
+      let PParamScalar (PSInt _ _) = par.ty | _ => Left (PtxGridType sl)
       Right ()
 
 buildPtxBindingPlan : (tier : PtxTier) -> PtxLaunchPlan (ptxProfile tier) -> Nat -> PtxBindingPlan
@@ -991,7 +1023,7 @@ renderKernel plan st =
 
 export
 wrapPtxLaunchPlan : (tier : PtxTier) -> PtxLaunchPlan (ptxProfile tier) -> PtxState ->
-                    Either String (String, PtxBindingPlan)
+                    Either PtxFault (String, PtxBindingPlan)
 wrapPtxLaunchPlan tier plan st = do
   cap <- validatePtxLaunchPlan plan
   pure (renderKernel plan st, buildPtxBindingPlan tier plan cap)

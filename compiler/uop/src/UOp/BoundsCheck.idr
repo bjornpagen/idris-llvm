@@ -15,14 +15,13 @@ import System.File.Error
 %default total
 
 export
-data Breach = Unreadable String FileError | Above String String Nat Nat | Holds String Nat String | Settled String
+data Breach = Unreadable String FileError | Above String String Nat Nat | Holds String Nat String
 
 export
 Show Breach where
   show (Unreadable path err) = "cannot read " ++ path ++ ": " ++ show err
   show (Above path word actual cap) = path ++ ": " ++ show actual ++ " " ++ word ++ " tokens, ceiling " ++ show cap
   show (Holds path line phrase) = path ++ ":" ++ show line ++ ": holds " ++ phrase
-  show (Settled path) = path ++ " holds none of the phrases: take it off the pending list"
 
 stripCodeChars : Bool -> Bool -> List Char -> List Char
 stripCodeChars _ _ [] = []
@@ -65,15 +64,6 @@ core =
 banned : List String
 banned = ["Either String", "Maybe String", "SortedMap String", "UOpId = Nat", "RegionId = Nat", "Addr = Nat"]
 
--- These still pass the errors of the device kernels on as text.
-pending : List String
-pending = map (\name => "compiler/uop/src/UOp/" ++ name ++ ".idr")
-  [ "Emit/GpuCommon", "Emit/LLVM/Contraction", "Emit/LLVM/Module", "Emit/Metal/Expr",
-    "Emit/Metal/Kernel", "Emit/Metal/Mma", "Emit/Metal/Reduce", "Emit/Metal/Types",
-    "Emit/PTX/Alu", "Emit/PTX/BlackwellTest", "Emit/PTX/Kernel", "Emit/PTX/Mma",
-    "Emit/PTX/Reduce", "Emit/PTX/Types", "Schedule/Apply", "Schedule/Contraction",
-    "Schedule/Physical", "Schedule/Test" ]
-
 ||| The lines of a source without their texts and comments.
 readCode : String -> IO (Either Breach (List String))
 readCode path = do
@@ -87,18 +77,12 @@ checkCore (name, strings, nats) = do
   let toks = concatMap tokensOf code
   pure [Above path word n cap | (word, cap) <- [("String", strings), ("Nat", nats)], let n = count (== word) toks, n > cap]
 
-phrasesIn : String -> List String -> List Breach
-phrasesIn path code = [Holds path n phrase | (n, line) <- zip [1 .. length code] code, phrase <- banned, isInfixOf phrase line]
-
 covering
 checkTree : String -> IO (List Breach)
 checkTree path =
   if isSuffixOf ".idr" path then do
     Right code <- readCode path | Left err => pure [err]
-    pure $ case (phrasesIn path code, elem path pending) of
-      (found, False) => found
-      ([], True)     => [Settled path]
-      (_ :: _, True) => []
+    pure [Holds path n phrase | (n, line) <- zip [1 .. length code] code, phrase <- banned, isInfixOf phrase line]
   else do
     Right names <- listDir path | Left err => pure [Unreadable path err]
     concat <$> traverse (\name => checkTree (path ++ "/" ++ name)) names

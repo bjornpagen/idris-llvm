@@ -300,13 +300,13 @@ situationsOf c cpuAns =
 lower : (p : GpuProfileId) -> DecideTheorem -> Either String (GpuKernelSpec p)
 lower p th = do
   fg <- mapFst show (lowerDecideGraph th)
-  vk <- verifyKernel (gpuProfileTarget p) fg
+  vk <- mapFst show (verifyKernel (gpuProfileTarget p) fg)
   mapFst show (planGpuKernel p ReqWarpReduce vk)
 
 audit : DecideTheorem -> PtxTier -> Either String ()
 audit th tier = do
   sp <- lower (ptxProfile tier) th
-  out <- emitPTX tier [sp]
+  out <- mapFst show (emitPTX tier [sp])
   let text = out.ptxSource
   unless (balancedBraces text && not (isInfixOf ".local" text) && isInfixOf "min.u32" text)
     (Left "invalid PTX first-counterexample reduction")
@@ -323,7 +323,7 @@ checkDecideWith srv mutateMsl c = do
   Left _ <- pure (bindLaunch spec [dst 3]) | _ => Left "admitted a truncated result word"
   bound <- mapFst show (bindLaunch spec [dst 4])
   let DispatchRun 1 1 1 tg 1 1 = boundGrid bound | _ => Left "unexpected first-failure grid"
-  src <- emitMetal [boundSpec bound]
+  src <- mapFst show (emitMetal [boundSpec bound])
   let dom = domainSize th.domain
       msl = mutateMsl src
       answer = checkRangeCpu th.pred 0 (cast dom)

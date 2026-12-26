@@ -129,14 +129,6 @@ data ProfileRefusal
   | RefusedProfileMismatch GpuProfileId ConcreteTarget
 
 public export
-Eq ProfileRefusal where
-  RefusedRetiredTarget a     == RefusedRetiredTarget b     = a == b
-  RefusedNonGpuTarget a      == RefusedNonGpuTarget b      = a == b
-  RefusedNonCpuTarget a      == RefusedNonCpuTarget b      = a == b
-  RefusedProfileMismatch p a == RefusedProfileMismatch q b = p == q && a == b
-  _                          == _                          = False
-
-public export
 Show ProfileRefusal where
   show (RefusedRetiredTarget t)     = "retired target refused: " ++ targetName t
   show (RefusedNonGpuTarget t)      = "non-GPU target refused by GPU planner: " ++ targetName t
@@ -695,31 +687,58 @@ Show ContractionSchedule where
 
 public export
 data ContractionReject
-  = RejectNoOutputStore
-  | RejectNoContractionNest
-  | RejectNoReductionMul
-  | RejectMissingOperand String
-  | RejectUnaccountedLoad Nat
-  | RejectUnsupportedEpilogue String
-
-public export
-Eq ContractionReject where
-  RejectNoOutputStore         == RejectNoOutputStore         = True
-  RejectNoContractionNest     == RejectNoContractionNest     = True
-  RejectNoReductionMul        == RejectNoReductionMul        = True
-  RejectMissingOperand a      == RejectMissingOperand b      = a == b
-  RejectUnaccountedLoad a     == RejectUnaccountedLoad b     = a == b
-  RejectUnsupportedEpilogue a == RejectUnsupportedEpilogue b = a == b
-  _                           == _                           = False
+  = RejectNoOutputStore | RejectNoContractionNest | RejectNoReductionMul
+  | RejectExtent Nat | RejectSeedBits Bits64 | RejectBound UOpId | RejectSeed UOpId
+  | RejectForm ContractionForm | RejectRowOffset Nat | RejectRowShift | RejectStride
+  | RejectLoad UOpId | RejectOperands UOpId | RejectIndex UOpId | RejectAlias Nat
+  | RejectUnaccountedLoad Nat | RejectExtra Op UOpId | RejectSpine RegionId
+  | RejectRegions | RejectOutside UOpId | RejectNarrow UOpId
+  | RejectPairInputs | RejectPairExtent | RejectPairLayout | RejectSlice | RejectGeGlu UOpId
+  | RejectSoftcap UOpId | RejectTanh UOpId | RejectTemperature UOpId | RejectDot UOpId
+  | RejectBorrow Nat | RejectMask UOpId | RejectStatistic UOpId | RejectChunkLaw UOpId
+  | RejectChunkOutputs | RejectChunkIndex UOpId | RejectChunkOrder | RejectChunks | RejectLogits
 
 public export
 Show ContractionReject where
-  show RejectNoOutputStore           = "no output OpStore found in inner range"
-  show RejectNoContractionNest       = "no nested OpRange(M) -> OpRange(N) -> OpReduce(AcAdd) nest"
-  show RejectNoReductionMul          = "reduction body contains no multiply/FMA"
-  show (RejectMissingOperand which)  = "could not resolve " ++ which ++ " operand from backward slice"
-  show (RejectUnaccountedLoad slot)  = "reachable load from param slot p" ++ show slot ++ " is unaccounted for in contraction descriptor"
-  show (RejectUnsupportedEpilogue s) = "unsupported epilogue: " ++ s
+  show RejectNoOutputStore = "no output OpStore found in inner range"
+  show RejectNoContractionNest = "no nested OpRange(M) -> OpRange(N) -> OpReduce(AcAdd) nest"
+  show RejectNoReductionMul = "reduction body contains no multiply"
+  show (RejectExtent n) = "product extent exceeds i64: " ++ show n
+  show (RejectSeedBits b) = "expected +0 outside F32 accumulation, seed bits " ++ show b
+  show (RejectBound u) = "expected nonnegative i64 literal or parameter at " ++ show u
+  show (RejectSeed u) = "invalid reduction seed at " ++ show u
+  show (RejectForm f) = "expected one dense product, got " ++ show f
+  show (RejectRowOffset i) = "row offset in argument " ++ show i
+  show RejectRowShift = "lhs and output must use the same row offset parameter"
+  show RejectStride = "stride smaller than contraction extent"
+  show (RejectLoad u) = "expected an operand load at " ++ show u
+  show (RejectOperands u) = "expected distinct homogeneous loads in product " ++ show u
+  show (RejectIndex u) = "expected affine or blocked product index at " ++ show u
+  show (RejectAlias i) = "aliased product buffer at slot " ++ show i
+  show (RejectUnaccountedLoad i) = "unaccounted load from slot " ++ show i
+  show (RejectExtra op u) = "unaccounted " ++ opName op ++ " at " ++ show u
+  show (RejectSpine r) = "incorrect statement spine in region " ++ show r
+  show RejectRegions = "unexpected contraction regions"
+  show (RejectOutside u) = "node outside contraction regions: " ++ show u
+  show (RejectNarrow u) = "expected direct output or F32 to F16/BF16 narrowing at " ++ show u
+  show RejectPairInputs = "paired reductions require homogeneous inputs and F32 accumulation"
+  show RejectPairExtent = "paired reductions require identical K"
+  show RejectPairLayout = "paired reductions require shared lhs and rhs layouts"
+  show RejectSlice = "paired reductions require one rhs shift of at least N"
+  show (RejectGeGlu u) = "expected unfused overflow-safe F32 GeGLU at " ++ show u
+  show (RejectSoftcap u) = "expected a positive F32 softcap guard and product at " ++ show u
+  show (RejectTanh u) = "expected overflow-safe tanh of scaled logit / softcap at " ++ show u
+  show (RejectTemperature u) = "expected dot product scaled by borrowed F32 inverse temperature at " ++ show u
+  show (RejectDot u) = "expected unshifted F32 dot product at " ++ show u
+  show (RejectBorrow i) = "expected a borrowed input at slot " ++ show i
+  show (RejectMask u) = "invalid column mask or masked value at " ++ show u
+  show (RejectStatistic u) = "invalid partial statistic at " ++ show u
+  show (RejectChunkLaw u) = "chunk reduction requires reassociation and approximate math at " ++ show u
+  show RejectChunkOutputs = "expected four distinct unique partial outputs disjoint from inputs"
+  show (RejectChunkIndex u) = "expected row * chunks + chunk at " ++ show u
+  show RejectChunkOrder = "maximum must precede dependent reductions and reductions must precede stores"
+  show RejectChunks = "chunk extents must agree and cover columns in signed i64"
+  show RejectLogits = "chunk reductions must share the same logit specification"
 
 ||| Pure bit-exact IEEE-754 binary64 -> binary32 round-to-nearest-even conversion.
 public export

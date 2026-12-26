@@ -11,16 +11,18 @@ import Data.Nat
 import Data.String
 import Data.Vect
 import System
-import Data.Either
 import UOp.Arena
+import UOp.Check
 import UOp.Decide
 import UOp.Emit.GpuCommon
 import UOp.Emit.PTX.BlackwellDequant
 import UOp.Emit.PTX.Kernel
 import UOp.Emit.PTX.Types
+import UOp.Op
 import UOp.Schedule.Spec
 import UOp.Schedule.Contraction
 import UOp.TargetProofs
+import UOp.Types
 
 %default total
 
@@ -105,18 +107,11 @@ balancedBraces s = go (unpack s) 0
     go [] d = d == 0; go ('{' :: cs) d = go cs (d + 1)
     go ('}' :: cs) d = d > 0 && go cs (d - 1); go (_ :: cs) d = go cs d
 
-assertTrue : String -> Bool -> Either String String
-assertTrue lbl True = Right ("PASS: " ++ lbl); assertTrue lbl False = Left ("FAIL: " ++ lbl)
+assertHas : String -> String -> String -> Tested String
+assertHas lbl needle hay = assertEq (lbl ++ " has `" ++ needle ++ "`") True (isInfixOf needle hay)
 
-assertHas : String -> String -> String -> Either String String
-assertHas lbl needle hay = assertTrue (lbl ++ " has `" ++ needle ++ "`") (isInfixOf needle hay)
-
-assertLacks : String -> String -> String -> Either String String
-assertLacks lbl needle hay = assertTrue (lbl ++ " lacks `" ++ needle ++ "`") (not (isInfixOf needle hay))
-
-runChecks : List (Either String String) -> Either String (List String)
-runChecks [] = Right []; runChecks (Left e :: _) = Left e
-runChecks (Right m :: rs) = map (m ::) (runChecks rs)
+assertLacks : String -> String -> String -> Tested String
+assertLacks lbl needle hay = assertEq (lbl ++ " lacks `" ++ needle ++ "`") False (isInfixOf needle hay)
 
 shr32 : Bits32 -> Nat -> Bits32
 shr32 x n = shiftR x (fromMaybe FZ (natToFin n 32))
@@ -209,28 +204,28 @@ simE4M3Word w =
   in [step 0x1404, step 0x3424]
 
 export
-runDequantSimSuite : Either String (List String)
+runDequantSimSuite : Tested (List String)
 runDequantSimSuite =
   let all16 : List Bits8 = map cast (natRange 16)
       all256 : List Bits8 = map cast (natRange 256)
       finiteE4 : List Bits8 = filter (\b => b /= 0x7F && b /= 0xFF) all256
       words : List Bits32 = [0x76543210, 0xFEDCBA98, 0x89018901, 0x08192A3B, 0x4C5D6E7F, 0xFFFFFFFF, 0x00000000]
-  in runChecks
-       [ assertTrue "ALL 16 E2M1 codes bit-exact via ((b&8)<<12)|((b&7)<<9) * 2^14 (incl. -0.0, +-0.5)"
+  in traverse id
+       [ assertEq "ALL 16 E2M1 codes bit-exact via ((b&8)<<12)|((b&7)<<9) * 2^14 (incl. -0.0, +-0.5)" True
            (allList (\b => simE2M1ShiftOne b == e2m1SpecFp16 b) all16)
-       , assertTrue "ALL 16 E2M1 FP16 encodings obey low-byte-zero identity"
+       , assertEq "ALL 16 E2M1 FP16 encodings obey low-byte-zero identity" True
            (allList (\b => (e2m1SpecFp16 b .&. 0xFF) == 0) all16)
-       , assertTrue "MXFP4 shift+scale 8-nibble packed simulation bit-exact across 7 stress words"
+       , assertEq "MXFP4 shift+scale 8-nibble packed simulation bit-exact across 7 stress words" True
            (allList (\w => simMxf4ShiftWord w == specMxf4Word w) words)
-       , assertTrue "MXFP4 prmt.b32 LUT (0x3E3C3800/0x46444240) simulation bit-exact across 7 stress words"
+       , assertEq "MXFP4 prmt.b32 LUT (0x3E3C3800/0x46444240) simulation bit-exact across 7 stress words" True
            (allList (\w => simMxf4PrmtLutWord w == specMxf4Word w) words)
-       , assertTrue "Marlin INT4 lop3 0xEA mantissa fabrication exact across all 16 codes (0..15)"
+       , assertEq "Marlin INT4 lop3 0xEA mantissa fabrication exact across all 16 codes (0..15)" True
            (allList (\b => let w : Bits32 = cast b in
              (simLop3EA w marlinMaskLo marlinC6400 .&. 0xFFFF) == (0x6400 + w)
              && (simLop3EA (shiftL w 4) marlinMaskHi marlinC6400 .&. 0xFFFF) == (0x6400 + w * 16)) all16)
-       , assertTrue "FP8 E5M2 2x prmt.b32 bit-exact across ALL 256 encodings"
+       , assertEq "FP8 E5M2 2x prmt.b32 bit-exact across ALL 256 encodings" True
            (allList (\b => let w : Bits32 = cast b in (simPrmtB32 w 0 0x1404 .&. 0xFFFF) == shiftL w 8) all256)
-       , assertTrue "FP8 E4M3FN 8-int + 2x 0x5C00 mul bit-exact across ALL 254 finite encodings"
+       , assertEq "FP8 E4M3FN 8-int + 2x 0x5C00 mul bit-exact across ALL 254 finite encodings" True
            (allList (\b => let [h0, _] = simE4M3Word (cast b) in (h0 .&. 0xFFFF) == cast (e4m3SpecFp16 b)) finiteE4)
        ]
 
@@ -283,7 +278,7 @@ lcg32 : Bits32 -> Bits32
 lcg32 x = x * 1664525 + 1013904223
 
 export
-runRouterSimSuite : Either String (List String)
+runRouterSimSuite : Tested (List String)
 runRouterSimSuite =
   let zeroOneOk = allList (\mask =>
                     isSortedDesc (toList (simNet8 localSort8Net
@@ -299,27 +294,27 @@ runRouterSimSuite =
                     in if (cast {to=Bits32} seed .&. 3) == 0 then 0x3F800000 .|. (h .&. 0x000F0000)
                        else (h .&. 0x80000000) .|. shiftL (120 + (shiftR h 24 .&. 15)) 23 .|. (h .&. 0x007FFF00)))
                     (natRange 16)
-  in runChecks
-       [ assertTrue "localSort8Net Zero-One Principle exhaustive check (all 256 binary 8-vectors)" zeroOneOk
-       , assertTrue "Top-8/256 router all-256-tied deterministic tie-break == [0..7]" (tiedIds == [0,1,2,3,4,5,6,7])
-       , assertTrue "Top-8/256 router 20-way boundary tie & mixed-sign floats match oracle" mixedOk
-       , assertTrue "Top-8/256 router all-negative & monotonic distributions match oracle" monoOk
-       , assertTrue "Top-8/256 router 16 randomized/clustered-tie sweeps match oracle across all 32 lanes" randOk
+  in traverse id
+       [ assertEq "localSort8Net Zero-One Principle exhaustive check (all 256 binary 8-vectors)" True zeroOneOk
+       , assertEq "Top-8/256 router all-256-tied deterministic tie-break == [0..7]" [0,1,2,3,4,5,6,7] tiedIds
+       , assertEq "Top-8/256 router 20-way boundary tie & mixed-sign floats match oracle" True mixedOk
+       , assertEq "Top-8/256 router all-negative & monotonic distributions match oracle" True monoOk
+       , assertEq "Top-8/256 router 16 randomized/clustered-tie sweeps match oracle across all 32 lanes" True randOk
        ]
 
 -- Exercise the ordinary checker, planner, and emitter. No hand-assembled entry.
-checkProfile : PtxTier -> Either String String
+checkProfile : PtxTier -> Tested String
 checkProfile tier = do
   let p = ptxProfile tier
       tgt = TgtPtx tier
       label = targetCpuFlag tgt
-  fg <- mapFst show (lowerDecideGraph warrenDiv7Theorem)
-  vk <- verifyKernel (gpuProfileTarget p) fg
-  spec <- mapFst show (planGpuKernel (ptxProfile tier) ReqWarpReduce vk)
-  result <- emitPTX tier [spec]
-  let [binding] = result.bindingPlans | _ => Left "expected one PTX entry"
+  fg <- assertOk "lower division" (lowerDecideGraph warrenDiv7Theorem)
+  vk <- assertOk ("verify " ++ label) (verifyKernel (gpuProfileTarget p) fg)
+  spec <- assertOk ("plan " ++ label) (planGpuKernel (ptxProfile tier) ReqWarpReduce vk)
+  result <- assertOk ("emit " ++ label) (emitPTX tier [spec])
+  let [binding] = result.bindingPlans | _ => Left (Broken "expected one PTX entry")
       src = result.ptxSource
-  _ <- assertTrue label (binding.tier == tier && binding.entryName == spec.name &&
+  expect label True (binding.tier == tier && binding.entryName == spec.name &&
         binding.blockDim == launchBlockDims spec.launch &&
         binding.gridRule == launchGridRules spec.launch &&
         binding.staticSharedBytes == spec.sharedMemBytes && binding.tmemCols == 0 &&
@@ -330,11 +325,20 @@ checkProfile tier = do
   _ <- assertHas label "mul.hi.u32" src
   _ <- traverse (\s => assertLacks label s src)
        (the (List String) [".local", ".ftz", "tcgen05", "multimem.", "nanosleep", "st.release.sys", "ld.acquire.sys", "st.global.wt"])
-  Left _ <- pure (emitPTX tier [spec, spec]) | _ => Left "duplicate entry accepted"
-  assertTrue (label ++ " admitted once with matching launch and no ungranted operation") True
+  let Left (PtxDevice (DuplicateKernel name)) = emitPTX tier [spec, spec] | _ => Left (Broken "expected duplicate entry")
+  assertEq (label ++ " admitted once with matching launch and no ungranted operation") spec.name name
+
+checkFaults : Tested String
+checkFaults = do
+  let Left (PtxScalar TF8E4M3) = parsePtxScalarTy TF8E4M3 | _ => Left (Broken "expected unsupported FP8 scalar")
+  let Left (PtxPadding AddZero (PSFloat PF32)) = ptxIdentityLit AddZero (PSFloat PF32)
+        | _ => Left (Broken "expected unsafe float identity refusal")
+  let Left (PtxCombine AcAdd PSBool) = emitWarpButterflyP AcAdd PSBool "%p0" initPtxState
+        | _ => Left (Broken "expected invalid predicate reduction refusal")
+  assertEq "typed scalar, padding and butterfly failures" "0f80000000" !(assertOk "negative zero" (ptxIdentityLit NegativeZero (PSFloat PF32)))
 
 public export
-runPtxContractSuite : Either String (List String)
+runPtxContractSuite : Tested (List String)
 runPtxContractSuite =
   let src = initPtxState
       (_, stMarlin) = emitMarlinInt4Core (MkMarlinConsts "%c0" "%c1" "%c2" "%c3") "%q" src
@@ -344,24 +348,23 @@ runPtxContractSuite =
       (_, stE4)     = emitFp8E4M3Core "%c5c" "%w" src
       (_, stRouter) = emitBitonicTop8Router ["%k0","%k1","%k2","%k3","%k4","%k5","%k6","%k7"] src
       rBody = fastConcat (reverse stRouter.bodyRev)
-  in runChecks
-       [ checkProfile PtxSm86, checkProfile PtxSm100a, checkProfile PtxSm120a
+  in traverse id
+       [ checkProfile PtxSm86, checkProfile PtxSm100a, checkProfile PtxSm120a, checkFaults
        , assertLacks "dequantizer preserves subnormals" ".ftz" (fastConcat stShift.bodyRev)
        , assertHas "E2M1 LUT low" "0x3E3C3800" (hex32 e2m1Lut0)
        , assertHas "E2M1 LUT high" "0x46444240" (hex32 e2m1Lut1)
-       , assertTrue  "Exact insn budgets: Marlin=9, Shift=19, LUT=19, E5M2=2, E4M3=10"
-           (length stMarlin.bodyRev == 9 && length stShift.bodyRev == 19
-            && length stLut.bodyRev == 19 && length stE5.bodyRev == 2 && length stE4.bodyRev == 10)
-       , assertTrue  "Top-8/256 router exact counts: 40 shfl.sync.bfly.b32, 79 min.u32, 119 max.u32, 0 SMEM"
-           (countInfix "shfl.sync.bfly.b32" rBody == 40 && countInfix "min.u32" rBody == 79
-            && countInfix "max.u32" rBody == 119 && not (isInfixOf ".shared" rBody))
+       , assertEq "Exact insn budgets: Marlin=9, Shift=19, LUT=19, E5M2=2, E4M3=10" [9,19,19,2,10]
+           (map (length . (.bodyRev)) (the (List PtxState) [stMarlin,stShift,stLut,stE5,stE4]))
+       , assertEq "Top-8/256 router exact counts: 40 shfl.sync.bfly.b32, 79 min.u32, 119 max.u32, 0 SMEM" (40,79,119,False)
+           (countInfix "shfl.sync.bfly.b32" rBody, countInfix "min.u32" rBody,
+            countInfix "max.u32" rBody, isInfixOf ".shared" rBody)
        ]
 
 main : IO ()
 main = do
   putStrLn "=== idris-llvm NVIDIA 3-Tier (sm_86 / sm_120a / sm_100a) PTX Verification ==="
   case (do ds <- runDequantSimSuite; rs <- runRouterSimSuite; ps <- runPtxContractSuite; Right (ds, rs, ps)) of
-    Left err => do putStrLn err; putStrLn "FAILED"; exitWith (ExitFailure 1)
+    Left err => do printLn err; putStrLn "FAILED"; exitWith (ExitFailure 1)
     Right (ds, rs, ps) => do
       putStrLn "--- Bit-Exact Dequantization Simulations (MXFP4 E2M1, Marlin INT4, FP8) ---"
       traverse_ putStrLn ds
