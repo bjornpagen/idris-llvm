@@ -18,46 +18,46 @@ import Linear.Notation
 ||| Half inputs already hold their exact storage bits. Widen them before
 ||| multiplication, without passing through a second storage conversion.
 public export
-data Storage : Type -> Type where
-  Singles : Storage Double
-  HalfBits : Storage Bits16
-  BrainBits : Storage Bits16
+data HalfFormat = HalfBits | BrainBits
 
-precision : Storage a -> PrecisionSpec
-precision Singles = f32Precision
-precision HalfBits = f16DecodeF32Precision
-precision BrainBits = bf16DecodeF32Precision
+precision16 : HalfFormat -> PrecisionSpec
+precision16 HalfBits = f16DecodeF32Precision
+precision16 BrainBits = bf16DecodeF32Precision
 
 ||| The ABI separates read-only backing storage from a fresh result.
 ||| A tied product owns one input, so both reads necessarily agree.
 public export
 data ArrayCall : Type where
-  Multiply : Storage a -> ArithPolicy -> Double -> MatrixView m k a -> MatrixView k n a -> ArrayCall
+  Multiply : ArithPolicy -> Double -> MatrixView m k Double -> MatrixView k n Double -> ArrayCall
+  Multiply16 : HalfFormat -> ArithPolicy -> Double -> MatrixView m k Bits16 -> MatrixView k n Bits16 -> ArrayCall
   Gram : MatrixView m k Double -> ArrayCall
   RowSum : ArithPolicy -> Double -> RowResult Double -> MatrixView m k Double -> ArrayCall
   WeightedRows : Double -> Vector n Double -> List (List (Fin n, Double)) -> ArrayCall
   ScaleBy : Double -> MatrixView m n Double -> ArrayCall
 
+||| A backing can hide its length, but the physical slot type is always known.
 public export
-data Encoding : Type -> Type where
-  Elements : Storage a -> Encoding a
-  Index64 : Encoding Nat
+data Payload : Nat -> Type where
+  Singles : Vector n Double -> Payload n
+  Packed16 : HalfFormat -> Vector n Bits16 -> Payload n
+  Index64 : Vector n Nat -> Payload n
 
 export
-elementType : Encoding a -> DType
-elementType (Elements fmt) = (precision fmt).storageDType
-elementType Index64 = I64
+layout : Payload n -> (DType, Extents [<n])
+layout (Singles xs) = (F32, shape xs)
+layout (Packed16 fmt xs) = ((precision16 fmt).storageDType, shape xs)
+layout (Index64 xs) = (I64, shape xs)
 
 public export
 data Input : Type where
-  Backing : Nat -> Encoding a -> Vector n a -> Input
+  Backing : Nat -> Payload n -> Input
 
 export
 identity : Input -> Nat
-identity (Backing i _ _) = i
+identity (Backing i _) = i
 
-input : Storage a -> MatrixView m n a -> Input
-input fmt v = Backing v.backingId (Elements fmt) v.backing
+input : MatrixView m n Double -> Input
+input v = Backing v.backingId (Singles v.backing)
 
 -- Each row starts at the current size of both entry streams. Prepend
 -- and reverse once so no row copies the prefix built by earlier rows.
@@ -75,33 +75,35 @@ columns groups = rows groups 0 0 [] [] []
       let (end, ids', ws') = row xs size ids ws
       in rows rest (S m) end (size :: starts) ids' ws'
 
-column : String -> BindingRole -> Nat -> Encoding a -> Vector n a -> (TensorBindingDesc, Input)
-column name role bid enc xs =
-  let [<rows] = shape xs
-      dt = elementType enc
+column : String -> BindingRole -> Nat -> Payload n -> (TensorBindingDesc, Input)
+column name role bid src =
+  let (dt, [<rows]) = layout src
       b = MkTensorBindingDesc name role bid rows 1 0 1 1 RowMajor dt CallerInput KeepStrided rows
-  in (b, Backing bid enc xs)
+  in (b, Backing bid src)
 
 export
 describe : DeviceTarget -> ArrayCall -> (ExecutionPlanDesc, List Input)
-describe target (Multiply fmt arith seed x w) =
-  (planProjection "projection" target arith (precision fmt) seed x w, [input fmt x, input fmt w])
+describe target (Multiply arith seed x w) =
+  (planProjection "projection" target arith f32Precision seed x w, [input x, input w])
+describe target (Multiply16 fmt arith seed x w) =
+  (planProjection "projection" target arith (precision16 fmt) seed x w,
+   [Backing x.backingId (Packed16 fmt x.backing), Backing w.backingId (Packed16 fmt w.backing)])
 describe target (Gram x) =
-  (planProjectionTransposed "gram" target StrictOrder f32Precision 0.0 x x, [input Singles x])
+  (planProjectionTransposed "gram" target StrictOrder f32Precision 0.0 x x, [input x])
 describe target (RowSum policy seed outputs x) =
-  (planRowReduce "row_sum" target policy f32Precision ReduceSum seed outputs x, [input Singles x])
+  (planRowReduce "row_sum" target policy f32Precision ReduceSum seed outputs x, [input x])
 describe target (WeightedRows seed xs groups) =
   let [<n] = shape xs
       (m, entries, starts, ids, ws) = columns groups
-      inputs = [column "offsets" RoleOffsets 1 Index64 (Array.fromList starts),
-                column "indices" RoleIndices 2 Index64 (Array.fromList ids),
-                column "weights" RoleRhsWeight 3 (Elements Singles) (Array.fromList ws),
-                column "samples" RoleReduceInput 4 (Elements Singles) xs]
-      bs = map fst inputs ++ [describeOutputBinding "out" 0 m 1 F32]
+      (bindings, inputs) = unzip [column "offsets" RoleOffsets 1 (Index64 (Array.fromList starts)),
+                                  column "indices" RoleIndices 2 (Index64 (Array.fromList ids)),
+                                  column "weights" RoleRhsWeight 3 (Singles (Array.fromList ws)),
+                                  column "samples" RoleReduceInput 4 (Singles xs)]
+      bs = bindings ++ [describeOutputBinding "out" 0 m 1 F32]
       op = OpWeightedRows m entries n seed
-  in (MkExecutionPlanDesc "weighted_rows" op target StrictOrder f32Precision bs, map snd inputs)
+  in (MkExecutionPlanDesc "weighted_rows" op target StrictOrder f32Precision bs, inputs)
 describe target (ScaleBy factor x) =
-  (planScale "scale" target factor x, [input Singles x])
+  (planScale "scale" target factor x, [input x])
 
 ||| Scatter in source order. A bucket is accumulated backwards and
 ||| reversed once, so repeated destinations preserve rounding order.

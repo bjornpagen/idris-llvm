@@ -76,15 +76,15 @@ checkView sources storage b = do
         then Right (b.rows * b.cols)
         else refuse InvalidBounds b.slotName "Use a fresh, contiguous result per output."
     _ => do
-      let Just (Backing _ fmt xs) = find (\x => identity x == b.backingId) sources
+      let Just (Backing _ src) = find (\x => identity x == b.backingId) sources
             | Nothing => refuse InvalidBounds b.slotName "Supply the referenced input backing."
-          [<n] = shape xs
-      if elementType fmt == b.dtype
+          (dt, [<n]) = layout src
+      if dt == b.dtype
         then Right n
         else refuse UnsupportedArithContract b.slotName "Match input encoding to the view."
   if any (> 9223372036854775807) (the (List Nat) [b.rows, b.cols, b.offset, b.rowStride, b.colStride, b.backingBytes])
     then refuse InvalidBounds b.slotName "Use dimensions and byte addresses representable by i64."
-    else if capacity /= b.backingElems || capacity * dtypeBytes b.dtype /= b.backingBytes
+    else if capacity /= b.backingElems
          || b.offset > capacity || storageSpan b.rows b.cols b.rowStride b.colStride b.offset > capacity
       then refuse InvalidBounds b.slotName "Supply backing storage covering every element of the view."
       else Right ()
@@ -479,15 +479,12 @@ arguments p sources args = do
   buffers <- bind fresh p.bindings
   pure (buffers ++ map (IntArg W64 Signed . cast) args)
   where
-    indexInput : Nat -> List Input -> Either Refusal LaunchArg
-    indexInput key [] = refuse InvalidBounds (show key) "Bind the checked index vector."
-    indexInput key (Backing k Index64 xs :: rest) =
-      if key == k then Right (IndexArg W64 k xs) else indexInput key rest
-    indexInput key (_ :: rest) = indexInput key rest
-
     binding : Nat -> TensorBindingDesc -> Either Refusal LaunchArg
     binding fresh b = do
-      let False = b.dtype == I64 | True => indexInput b.backingId sources
+      let False = b.dtype == I64
+            | True => case find (\x => identity x == b.backingId) sources of
+                Just (Backing k (Index64 xs)) => Right (IndexArg W64 k xs)
+                _ => refuse InvalidBounds (show b.backingId) "Bind the checked index vector."
       t <- case b.dtype of
         F32 => Right TF32
         F16 => Right TF16
@@ -507,32 +504,31 @@ payload scratch value = do
   setDouble scratch 0 value
   getBits64 scratch 0
 
-putValue : Buffer -> Buffer -> Encoding a -> Int -> a -> IO ()
-putValue _ buf Index64 i x = setBits64 buf (i * 8) (cast x)
-putValue scratch buf (Elements Singles) i x = do
-  bits <- payload scratch x
-  setBits32 buf (i * 4) (UOp.Schedule.Spec.f64BitsToF32Bits bits)
-putValue _ buf (Elements HalfBits) i x = setBits16 buf (i * 2) x
-putValue _ buf (Elements BrainBits) i x = setBits16 buf (i * 2) x
-
 -- Read each backing directly. Building a boxed list of samples doubles
 -- the lifetime of the source and erases the bound we already know.
-packValues : {0 n : Nat} -> Vector n a -> (Int -> a -> IO ()) -> (i, left : Nat) -> (0 fits : i + left = n) -> IO ()
-packValues _ _ _ Z _ = pure ()
-packValues {n} xs put i (S left) fits = do
+packValues : {0 n : Nat} -> Vector n a -> (Int -> a -> IO ()) -> (step, off : Int) ->
+             (i, left : Nat) -> (0 fits : i + left = n) -> IO ()
+packValues _ _ _ _ _ Z _ = pure ()
+packValues {n} xs put step off i (S left) fits = do
   let 0 next = trans (plusSuccRightSucc i left) fits
       0 inside : LT i n
       inside = replace {p = LTE (S i)} next (lteAddRight (S i))
-  put (cast i) (index1 xs (natToFinLT i {prf = inside}))
-  packValues xs put (S i) left next
+  put off (index1 xs (natToFinLT i {prf = inside}))
+  packValues xs put step (off + step) (S i) left next
 
 writeInput : Buffer -> String -> Input -> IO (Either Refusal ())
-writeInput scratch dir (Backing bid fmt xs) = do
-  let [<n] = shape xs
-      bytes : Int = cast (n * dtypeBytes (elementType fmt))
+writeInput scratch dir (Backing bid src) = do
+  let (dt, [<n]) = layout src
+      width = dtypeBytes dt
+      bytes : Int = cast (n * width)
   Just buf <- newBuffer (max 1 bytes)
     | Nothing => pure (refuse InvalidBounds "input allocation" "Reduce the backing size.")
-  packValues xs (putValue scratch buf fmt) 0 n Refl
+  case src of
+    Packed16 _ xs => packValues xs (setBits16 buf) (cast width) 0 0 n Refl
+    Index64 xs => packValues xs (\i,x => setBits64 buf i (cast x)) (cast width) 0 0 n Refl
+    Singles xs => packValues xs (\i,x => do
+      bits <- payload scratch x
+      setBits32 buf i (UOp.Schedule.Spec.f64BitsToF32Bits bits)) (cast width) 0 0 n Refl
   Right () <- writeBufferToFile (dir ++ "/" ++ show bid ++ ".bin") buf bytes
     | Left (err, _) => pure (refuse CompileError (show err) "Supply a writable output directory.")
   pure (Right ())

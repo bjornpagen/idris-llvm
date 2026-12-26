@@ -42,17 +42,17 @@ weights : (k, n : Nat) -> MatrixView k n Double
 weights k n = tabulateView 2 [<k,n] F32 ResidentReadOnly (\i,j => sample (finToNat j * k + finToNat i + 3))
 
 halfProduct : ArithPolicy -> (m, k, n : Nat) -> ArrayCall
-halfProduct policy m k n = Multiply HalfBits policy 0.0
+halfProduct policy m k n = Multiply16 HalfBits policy 0.0
   (fillView 1 [<m,k] F16 CallerInput 0x3C00) (fillView 2 [<k,n] F16 ResidentReadOnly 0x3800)
 
 operation : String -> (m, k, n : Nat) -> Either Refusal ArrayCall
-operation "product" m k n = Right (Multiply Singles StrictOrder 0.0 (signal m k) (weights k n))
-operation "relaxed-product" m k n = Right (Multiply Singles relaxedMma 0.0 (signal m k) (weights k n))
+operation "product" m k n = Right (Multiply StrictOrder 0.0 (signal m k) (weights k n))
+operation "relaxed-product" m k n = Right (Multiply relaxedMma 0.0 (signal m k) (weights k n))
 operation "half" m k n = Right (halfProduct StrictOrder m k n)
 operation "relaxed-half" m k n = Right (halfProduct relaxedMma m k n)
-operation "bf16" m k n = Right (Multiply BrainBits StrictOrder 0.0
+operation "bf16" m k n = Right (Multiply16 BrainBits StrictOrder 0.0
   (fillView 1 [<m,k] BF16 CallerInput 0x3F80) (fillView 2 [<k,n] BF16 ResidentReadOnly 0x3F00))
-operation "transpose" m k n = Right (Multiply Singles StrictOrder 0.0 (signal m k) (transposeView (weights n k)))
+operation "transpose" m k n = Right (Multiply StrictOrder 0.0 (signal m k) (transposeView (weights n k)))
 operation "gram" m k _ = Right (Gram (signal m k))
 operation "sum" m k _ = Right (RowSum StrictOrder 1.5 RawRows (signal m k))
 operation "parallel-sum" m k _ = Right (RowSum ReassocOnly 1.5 RawRows (signal m k))
