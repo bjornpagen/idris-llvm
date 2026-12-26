@@ -122,6 +122,9 @@ emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
   let (dst, st1) = allocS (ptxScalarRegClass resSc) st0
       finish : PtxState -> Either String PtxState
       finish s = Right (bindP nd.nodeId dst s)
+      -- Narrow values live in f32 registers. Round each primitive, including the root in rsqrt.
+      rounded : PtxFloatTy -> String -> String -> PtxState -> PtxState
+      rounded ft opcode x = canonFloatP ft dst . op2 (opcode ++ ".rn" ++ ptxScalarArithTy (PSFloat ft)) dst x
   in case (aop, resSc, srcTys, srcRegs) of
     -- Unary integer ops
     (AluNeg, PSInt w s, [_], [a0]) =>
@@ -182,20 +185,15 @@ emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
     -- Unary float ops
     (AluFNeg, PSFloat ft, [_], [a0]) =>
       finish (op2 ("neg" ++ (if ft == PF64 then ".f64" else ".f32")) dst a0 st1)
-    (AluSqrt, PSFloat ft, [_], [a0]) =>
-      finish (canonFloatP ft dst (op2 ("sqrt.rn" ++ (if ft == PF64 then ".f64" else ".f32")) dst a0 st1))
-    (AluRecip, PSFloat ft, [_], [a0]) =>
-      finish (canonFloatP ft dst (op2 ("rcp.rn" ++ (if ft == PF64 then ".f64" else ".f32")) dst a0 st1))
+    (AluSqrt, PSFloat ft, [_], [a0])  => finish (rounded ft "sqrt" a0 st1)
+    (AluRecip, PSFloat ft, [_], [a0]) => finish (rounded ft "rcp" a0 st1)
+    (AluRsqrt, PSFloat ft, [_], [a0]) => finish (rounded ft "rcp" dst (rounded ft "sqrt" a0 st1))
     (AluFloor, PSFloat ft, [_], [a0]) =>
       let fs = if ft == PF64 then ".f64" else ".f32"
       in finish (op2 ("cvt.rmi" ++ fs ++ fs) dst a0 st1)
     (AluCeil, PSFloat ft, [_], [a0]) =>
       let fs = if ft == PF64 then ".f64" else ".f32"
       in finish (op2 ("cvt.rpi" ++ fs ++ fs) dst a0 st1)
-    (AluRsqrt, PSFloat ft, [_], [a0]) =>
-      let fs = if ft == PF64 then ".f64" else ".f32"
-          (sq, s2) = allocS (ptxScalarRegClass (PSFloat ft)) st1
-      in finish (canonFloatP ft dst (op2 ("rcp.rn" ++ fs) dst sq (op2 ("sqrt.rn" ++ fs) sq a0 s2)))
     (AluASin, _, _, _) => Left "unsupported inverse trig ALU op in PTX: asin"
     (AluACos, _, _, _) => Left "unsupported inverse trig ALU op in PTX: acos"
     (AluATan, _, _, _) => Left "unsupported inverse trig ALU op in PTX: atan"
