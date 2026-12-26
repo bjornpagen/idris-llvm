@@ -27,7 +27,7 @@ import UOp.Types
 -- Distinct keys can share a body. Even a single live arm can own a pure
 -- argument without scheduling any statements. A jump out of the arm
 -- can move up one level only if its target and arguments are still in scope.
-commonJump : STTable s UOpNode -> STTable s RegionNode -> RegionNode ->
+commonJump : STMap UOpId s UOpNode -> STMap RegionId s RegionNode -> RegionNode ->
              List RegionId -> Maybe (RegionId, List UOpId) ->
              ST s (Maybe (RegionId, List UOpId))
 commonJump _ _ _ [] found = pure found
@@ -52,7 +52,7 @@ commonJump nm rm owner (ar :: rest) found = do
         | Nothing => pure (not (isIsolatedKind owner.kind) || isJust (parameterAt owner u))
       pure (if isIsolatedKind owner.kind then nd.home == owner.rgnId else nd.home /= ar)
 
-tryCollapseUniformJumpSwitchST : STTable s UOpNode -> STTable s BlockArg -> STTable s RegionNode ->
+tryCollapseUniformJumpSwitchST : STMap UOpId s UOpNode -> STMap UOpId s BlockArg -> STMap RegionId s RegionNode ->
                                  List RegionId -> FnGraph -> ST s (Maybe FnGraph)
 tryCollapseUniformJumpSwitchST nm ps rm rq fg = do
   resRef <- newSTRef (the (Maybe FnGraph) Nothing)
@@ -72,7 +72,7 @@ tryCollapseUniformJumpSwitchST nm ps rm rq fg = do
 -- Both sibling motion and argument elimination read this schedule. The
 -- owner alone cannot distinguish a binding before a declaration from
 -- one paid only by the caller's later continuation.
-anchorsAt : STTable s (RegionId, Nat) -> RegionId -> Nat -> List UOpId -> ST s ()
+anchorsAt : STMap UOpId s (RegionId, Nat) -> RegionId -> Nat -> List UOpId -> ST s ()
 anchorsAt _ _ _ [] = pure ()
 anchorsAt table r pos (u :: us) = do
   insertST table u (r, pos)
@@ -101,7 +101,7 @@ canContinue Searching = True
 canContinue (Moving m _) = siblings m
 canContinue (Rewritten _) = False
 
-planMoveST : Nat -> STTable s UOpNode -> STTable s RegionNode -> STBitSet s ->
+planMoveST : Nat -> STMap UOpId s UOpNode -> STMap RegionId s RegionNode -> STSet RegionId s ->
              (List UOpId -> ST s Bool) ->
              RegionNode -> RegionId -> RegionId -> RegionId -> JoinStep -> ST s JoinStep
 planMoveST rLim nm rm used ready owner jr jmpR root step = do
@@ -123,10 +123,10 @@ planMoveST rLim nm rm used ready owner jr jmpR root step = do
       Moving first ms => ifST (siblings move) (do reserve; pure (Moving first (move :: ms))) (pure step)
       Rewritten _ => pure step))
 
-applyMovesST : Nat -> STTable s RegionNode -> List JoinMove -> FnGraph -> ST s FnGraph
+applyMovesST : Bound Regions -> STMap RegionId s RegionNode -> List JoinMove -> FnGraph -> ST s FnGraph
 applyMovesST rCap rm moves fg = do
   let nCap = definitionCapacity fg
-      nLim = S nCap
+      nLim = S nCap.size
       hasSub = any (\m => not (null m.body.args)) moves
   subst <- newSTTable nCap
   killed <- newSTBitSet nCap
@@ -167,7 +167,7 @@ record JMatch where
   cid  : Nat
   flds : Slots UOpId
 
-tryThreadKnownConJoinST : Nat -> Nat -> STTable s UOpNode -> STTable s RegionNode -> STBitSet s ->
+tryThreadKnownConJoinST : Nat -> Bound Regions -> STMap UOpId s UOpNode -> STMap RegionId s RegionNode -> STSet RegionId s ->
                           RegionId -> RegionId -> List RegionId ->
                           FnGraph -> ST s (Maybe FnGraph)
 tryThreadKnownConJoinST rLim rCap nm rm reachBits ownerR jr jrs fg =

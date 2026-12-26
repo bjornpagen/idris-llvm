@@ -7,6 +7,7 @@ import Data.Bits
 import Data.List
 import Data.Maybe
 import UOp.Arena
+import UOp.Id.Numbered
 import UOp.Pass.ExpandReuse
 import UOp.Pass.Demand
 import UOp.Bits
@@ -238,18 +239,19 @@ data ViewUse = ReturnView | PackViews | TailView
 
 sharedViews : Nat -> ViewUse -> UIRModule
 sharedViews n use =
-  let out = n + 5
+  let out = idAt (n + 5)
+      next = idAt (n + 6)
       (ret, finish, last) = case use of
-        ReturnView => (listTy, [(mkTermNode (S out) 0 [out] InstReturn).node], out)
-        PackViews => (TSum 3, [bindNode (S out) (TSum 3) 0 [out,out,out] (InstCon 3 0 FreshCell),
-                               (mkTermNode (S (S out)) 0 [S out] InstReturn).node], S out)
-        TailView => (i64Ty, [(mkTermNode (S out) 0 [out] (InstTailCall "read")).node], out)
+        ReturnView => (listTy, [(mkTermNode next 0 [out] InstReturn).node], n + 5)
+        PackViews => (TSum 3, [bindNode next (TSum 3) 0 [out,out,out] (InstCon 3 0 FreshCell),
+                               (mkTermNode (idAt (n + 7)) 0 [next] InstReturn).node], n + 6)
+        TailView => (i64Ty, [(mkTermNode next 0 [out] (InstTailCall "read")).node], n + 5)
       inputs = [MkBlockArg 0 TBool Owned, MkBlockArg 1 TBool Owned,
                 MkBlockArg 2 listTy Borrow, MkBlockArg 3 listTy Borrow]
       choose = MkFnGraph "choose" ret 0
         ([bindNode 4 listTy 0 [] (InstCall "fresh")] ++ map branch [1..n] ++
-         [bindNode out listTy 0 [1,4,n+4] InstWhere] ++ finish)
-        [MkRegionNode 0 Nothing RgnFnBody inputs [] [4..last] (S last)]
+         [bindNode out listTy 0 [1,4,idAt (n+4)] InstWhere] ++ finish)
+        [MkRegionNode 0 Nothing RgnFnBody inputs [] (map idAt [4..last]) (idAt (S last))]
       fresh = MkFnGraph "fresh" listTy 0
         [bindNode 0 i64Ty 0 [] (InstConst (CBits W64 Signed 41)),
          bindNode 1 listTy 0 [] (InstConst (CAtom 1 0)),
@@ -262,7 +264,7 @@ sharedViews n use =
   in MkUIRModule "choose" ((3,[[listTy,listTy,listTy]]) :: listSums) [] [choose,fresh,read]
   where
     branch : Nat -> UOpNode
-    branch i = bindNode (i+4) listTy 0 [0,if i == 1 then 2 else i+3,3] InstWhere
+    branch i = bindNode (idAt (i+4)) listTy 0 [0,if i == 1 then 2 else idAt (i+3),3] InstWhere
 
 checkViews : Nat -> ViewUse -> Tested ()
 checkViews n use = do

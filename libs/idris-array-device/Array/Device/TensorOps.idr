@@ -9,6 +9,7 @@
 ||| provably in-bounds indexing and zero model- or domain-specific hardcoding.
 module Array.Device.TensorOps
 
+import Array.Device.Graph
 import Data.Bits
 import Data.List
 import Data.Nat
@@ -18,7 +19,6 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
-import UOp.Schedule.Apply
 import UOp.Schedule.Spec
 import UOp.Typed
 import UOp.Types
@@ -184,43 +184,24 @@ buildGrid2DKernel : {0 arity : Nat} -> String -> Vect arity (Ty, OwnershipMode) 
                      BuildM (List UOpId, List UOpId, List RegionNode)) ->
                     FnGraph
 buildGrid2DKernel nm params rows cols bodyFn =
-  buildFnGraph nm TUnit $ do
-        ps <- traverse (uncurry blockParam) params
-        r1 <- freshRgn
-        r2 <- freshRgn
-        cRows <- emitI64 (cast rows) 0
-        cCols <- emitI64 (cast cols) 0
-        ldCols <- pitch cols cCols
-        pR <- blockParam i64T Borrow
-        pC <- blockParam i64T Borrow
-        (r1PreStmts, innerStmts, extraRgns) <- bodyFn (map argId ps) r1 r2 pR.argId pC.argId ldCols
-        r2t <- emitUnitRet r2
-        rnC <- emitRange AxisGlobal r1 cCols r2
-        r1t <- emitUnitRet r1
-        rnR <- emitRange AxisGlobal 0 cRows r1
-        r0t <- emitUnitRet 0
-        pure (MkRegionNode 0 Nothing RgnFnBody (toList ps) [] [rnR] r0t
-              :: MkRegionNode r1 (Just 0) RgnRangeBody [pR] [] (r1PreStmts ++ [rnC]) r1t
-              :: MkRegionNode r2 (Just r1) RgnRangeBody [pC] [] innerStmts r2t
-              :: extraRgns)
+  arrayKernel nm (FixedRows rows) params $ \ps, cRows => do
+    cCols <- rootNat cols
+    ldCols <- pitch cols cCols
+    (r1 ** pR) <- gridAxis
+    (r2 ** pC) <- gridAxis
+    (pre, inner, extra) <- bodyFn ps r1 r2 pR.counter pC.counter ldCols
+    (rnC, children) <- globalRange r1 r2 cCols pC inner extra
+    globalRange rootId r1 cRows pR (pre ++ [rnC]) children
 
 buildGrid1DKernel : {0 arity : Nat} -> String -> Vect arity (Ty, OwnershipMode) -> Nat ->
                     (Vect arity UOpId -> RegionId -> UOpId ->
                      BuildM (List UOpId, List RegionNode)) ->
                     FnGraph
 buildGrid1DKernel nm params count bodyFn =
-  buildFnGraph nm TUnit $ do
-        ps <- traverse (uncurry blockParam) params
-        r1 <- freshRgn
-        cCount <- emitI64 (cast count) 0
-        pI <- blockParam i64T Borrow
-        (r1Stmts, extraRgns) <- bodyFn (map argId ps) r1 pI.argId
-        r1t <- emitUnitRet r1
-        rnI <- emitRange AxisGlobal 0 cCount r1
-        r0t <- emitUnitRet 0
-        pure (MkRegionNode 0 Nothing RgnFnBody (toList ps) [] [rnI] r0t
-              :: MkRegionNode r1 (Just 0) RgnRangeBody [pI] [] r1Stmts r1t
-              :: extraRgns)
+  arrayKernel nm (FixedRows count) params $ \ps, cCount => do
+    (r1 ** pI) <- gridAxis
+    (stmts, extra) <- bodyFn ps r1 pI.counter
+    globalRange rootId r1 cCount pI stmts extra
 
 ------------------------------------------------------------------------------
 -- Public General 2D/ND Tensor Kernel Builders
@@ -262,24 +243,15 @@ im2col2dSliceGraph name h w cin kh kw padH padW strideH strideW oyStart hSlice =
               \[pX, pOut], r1, tid => do
                 rV <- freshRgn
                 pV <- blockParam i64T Borrow
-                cFour <- emitI64 4 0
-                cH <- emitI64 (cast h) 0
-                cW <- emitI64 (cast w) 0
-                cCin <- emitI64 (cast cin) 0
-                cHMax <- emitI64 (cast (minus h 1)) 0
-                cWMax <- emitI64 (cast (minus w 1)) 0
-                cZero <- emitI64 0 0
-                cPadH <- emitI64 (cast padH) 0
-                cPadW <- emitI64 (cast padW) 0
-                cStrH <- emitI64 (cast strideH) 0
-                cStrW <- emitI64 (cast strideW) 0
+                [cFour, cH, cW, cCin, cHMax, cWMax, cZero] <- rootDims [4, h, w, cin, minus h 1, minus w 1, 0]
+                [cPadH, cPadW, cStrH, cStrW] <- rootDims [padH, padW, strideH, strideW]
                 (t1, cg) <- divModConst r1 tid cGroups
                 (r, kIdx) <- divModConst r1 t1 kTotal
                 (sy, ox) <- divModConst r1 r wOut
                 oy <- if oyStart == 0
                         then pure sy
                         else do
-                          cOyStart <- emitI64 (cast oyStart) 0
+                          cOyStart <- rootNat oyStart
                           emitAlu AluAdd i64T r1 [sy, cOyStart]
                 (ky, kx) <- divModConst r1 kIdx kw
                 oyS <- emitAlu AluMul i64T r1 [oy, cStrH]
@@ -321,21 +293,13 @@ im2col2dSliceGraph name h w cin kh kw padH padW strideH strideW oyStart hSlice =
                  st <- emitStore r2 pOut outIdx z0
                  pure ([], [st], [])
                else do
-                 cH <- emitI64 (cast h) 0
-                 cW <- emitI64 (cast w) 0
-                 cCin <- emitI64 (cast cin) 0
-                 cHMax <- emitI64 (cast (minus h 1)) 0
-                 cWMax <- emitI64 (cast (minus w 1)) 0
-                 cZero <- emitI64 0 0
-                 cPadH <- emitI64 (cast padH) 0
-                 cPadW <- emitI64 (cast padW) 0
-                 cStrH <- emitI64 (cast strideH) 0
-                 cStrW <- emitI64 (cast strideW) 0
+                 [cH, cW, cCin, cHMax, cWMax, cZero] <- rootDims [h, w, cin, minus h 1, minus w 1, 0]
+                 [cPadH, cPadW, cStrH, cStrW] <- rootDims [padH, padW, strideH, strideW]
                  (sy, ox) <- divModConst r1 r wOut
                  oy <- if oyStart == 0
                          then pure sy
                          else do
-                           cOyStart <- emitI64 (cast oyStart) 0
+                           cOyStart <- rootNat oyStart
                            emitAlu AluAdd i64T r1 [sy, cOyStart]
                  (kIdx, c) <- divModConst r2 col cin
                  (ky, kx) <- divModConst r2 kIdx kw
@@ -396,14 +360,14 @@ biasActSliceGraph name rows cols outRowStart act =
            \[pX, pBias, pOut], r1, tid => do
              rV <- freshRgn
              pV <- blockParam i64T Borrow
-             cFour <- emitI64 4 0
+             cFour <- rootNat 4
              (_, cg) <- divModConst r1 tid nGroups
              cBase <- emitAlu AluMul i64T r1 [cg, cFour]
              inIdx <- rowIndex rV tid cFour pV.argId
              outIdx <- if outRowStart == 0
                          then pure inIdx
                          else do
-                           cVecShift <- emitI64 (cast (outRowStart * nGroups)) 0
+                           cVecShift <- rootNat (outRowStart * nGroups)
                            outTile <- emitAlu AluAdd i64T rV [tid, cVecShift]
                            rowIndex rV outTile cFour pV.argId
              bIdx <- emitAlu AluAdd i64T rV [cBase, pV.argId]
@@ -422,7 +386,7 @@ biasActSliceGraph name rows cols outRowStart act =
           outIdx <- if outRowStart == 0
                       then pure inIdx
                       else do
-                        cRowOff <- emitI64 (cast outRowStart) 0
+                        cRowOff <- rootNat outRowStart
                         outR <- emitAlu AluAdd i64T r2 [r, cRowOff]
                         rowIndex r2 outR ldCols c
           xv <- emitLoad TF32 r2 pX inIdx
@@ -447,7 +411,7 @@ biasActGraph name rows cols act = biasActSliceGraph name rows cols 0 act
 poolWindow : PoolKind -> Nat -> RegionId -> (body : RegionId) -> IndexParam body ->
              UOpId -> UOpId -> UOpId -> UOpId -> BuildM (List UOpId, RegionNode)
 poolWindow kind count parent body k input ix out dst = do
-  n <- extent count 0
+  n <- extent count rootId
   x <- loadValue TF32 body input ix
   (acc, rgn) <- case kind of
     PoolMax => do
@@ -489,11 +453,7 @@ pool2dGraph name kind h w c kh kw strideH strideW =
                 rRed <- freshRgn
                 pV <- blockParam i64T Borrow
                 kArg <- reductionIndex rRed
-                cFour <- emitI64 4 0
-                cW <- emitI64 (cast w) 0
-                cC <- emitI64 (cast c) 0
-                cStrH <- emitI64 (cast strideH) 0
-                cStrW <- emitI64 (cast strideW) 0
+                [cFour, cW, cC, cStrH, cStrW] <- rootDims [4, w, c, strideH, strideW]
                 (pos, cg) <- divModConst r1 tid nGroups
                 (oy, ox) <- divModConst r1 pos wOut
                 oyBase <- emitAlu AluMul i64T r1 [oy, cStrH]
@@ -522,10 +482,7 @@ pool2dGraph name kind h w c kh kw strideH strideW =
                  pure ([], [st], [])
                else do
                  rRed <- freshRgn
-                 cW <- emitI64 (cast w) 0
-                 cC <- emitI64 (cast c) 0
-                 cStrH <- emitI64 (cast strideH) 0
-                 cStrW <- emitI64 (cast strideW) 0
+                 [cW, cC, cStrH, cStrW] <- rootDims [w, c, strideH, strideW]
                  (oy, ox) <- divModConst r1 pos wOut
                  oyBase <- emitAlu AluMul i64T r1 [oy, cStrH]
                  oxBase <- emitAlu AluMul i64T r1 [ox, cStrW]
@@ -569,11 +526,7 @@ pixelShuffleBiasConcatGraph name h w sh sw cout cskip =
                   \[pX, pBias, pOut], r1, tid => do
                     rV <- freshRgn
                     pV <- blockParam i64T Borrow
-                    cFour <- emitI64 4 0
-                    cW <- emitI64 (cast w) 0
-                    cShSw <- emitI64 (cast (sh * sw)) 0
-                    cSw <- emitI64 (cast sw) 0
-                    cCout <- emitI64 (cast cout) 0
+                    [cFour, cW, cShSw, cSw, cCout] <- rootDims [4, w, sh * sw, sw, cout]
                     (pos, cg) <- divModConst r1 tid nGroups
                     (oy, ox) <- divModConst r1 pos wOut
                     (iy, dy) <- divModConst r1 oy sh
@@ -603,10 +556,7 @@ pixelShuffleBiasConcatGraph name h w sh sw cout cskip =
                      st <- emitStore r2 pOut outIdx z0
                      pure ([], [st], [])
                    else do
-                     cW <- emitI64 (cast w) 0
-                     cShSw <- emitI64 (cast (sh * sw)) 0
-                     cSw <- emitI64 (cast sw) 0
-                     cCout <- emitI64 (cast cout) 0
+                     [cW, cShSw, cSw, cCout] <- rootDims [w, sh * sw, sw, cout]
                      (oy, ox) <- divModConst r1 pos wOut
                      (iy, dy) <- divModConst r1 oy sh
                      (ix, dx) <- divModConst r1 ox sw
@@ -628,14 +578,8 @@ pixelShuffleBiasConcatGraph name h w sh sw cout cskip =
                   \[pX, pBias, pSkip, pOut], r1, tid => do
                     rV <- freshRgn
                     pV <- blockParam i64T Borrow
-                    cFour <- emitI64 4 0
-                    cW <- emitI64 (cast w) 0
-                    cShSw <- emitI64 (cast (sh * sw)) 0
-                    cSw <- emitI64 (cast sw) 0
-                    cCout <- emitI64 (cast cout) 0
-                    cCoutBaseMax <- emitI64 (cast (minus cout 4)) 0
-                    cCskip <- emitI64 (cast cskip) 0
-                    cZero <- emitI64 0 0
+                    [cFour, cW, cShSw, cSw, cCout] <- rootDims [4, w, sh * sw, sw, cout]
+                    [cCoutBaseMax, cCskip, cZero] <- rootDims [minus cout 4, cskip, 0]
                     (pos, cg) <- divModConst r1 tid nGroups
                     (oy, ox) <- divModConst r1 pos wOut
                     (iy, dy) <- divModConst r1 oy sh
@@ -675,19 +619,14 @@ pixelShuffleBiasConcatGraph name h w sh sw cout cskip =
                      pure ([], [st], [])
                    else if cout == 0
                      then do
-                       cCskip <- emitI64 (cast cskip) 0
+                       cCskip <- rootNat cskip
                        skipIdx <- rowIndex r2 pos cCskip ch
                        sv <- emitLoad TF32 r2 pSkip skipIdx
                        st <- emitStore r2 pOut outIdx sv
                        pure ([], [sv, st], [])
                      else do
-                       cW <- emitI64 (cast w) 0
-                       cShSw <- emitI64 (cast (sh * sw)) 0
-                       cSw <- emitI64 (cast sw) 0
-                       cCout <- emitI64 (cast cout) 0
-                       cCoutMax <- emitI64 (cast (minus cout 1)) 0
-                       cCskip <- emitI64 (cast cskip) 0
-                       cZero <- emitI64 0 0
+                       [cW, cShSw, cSw, cCout] <- rootDims [w, sh * sw, sw, cout]
+                       [cCoutMax, cCskip, cZero] <- rootDims [minus cout 1, cskip, 0]
                        (oy, ox) <- divModConst r1 pos wOut
                        (iy, dy) <- divModConst r1 oy sh
                        (ix, dx) <- divModConst r1 ox sw
@@ -732,10 +671,7 @@ crop2dBiasActGraph name h w c cropTop cropBottom cropLeft cropRight act =
              st <- emitStore r2 pOut outIdx z0
              pure ([], [st], [])
            else do
-             cW <- emitI64 (cast w) 0
-             cC <- emitI64 (cast c) 0
-             cTop <- emitI64 (cast cropTop) 0
-             cLeft <- emitI64 (cast cropLeft) 0
+             [cW, cC, cTop, cLeft] <- rootDims [w, c, cropTop, cropLeft]
              (oy, ox) <- divModConst r1 pos wOut
              iy <- emitAlu AluAdd i64T r1 [oy, cTop]
              ix <- emitAlu AluAdd i64T r1 [ox, cLeft]
@@ -765,7 +701,7 @@ loadMaskedInVec r pX pixBase ciBase inBounds z0 us = do
     go : UOpId -> List Nat -> BuildM (List UOpId, List UOpId)
     go _ [] = pure ([], [])
     go base (u :: rem) = do
-      cU <- emitI64 (cast u) 0
+      cU <- rootNat u
       xIdx <- emitAlu AluAdd i64T r [base, cU]
       raw <- emitLoad TF32 r pX xIdx
       val <- emitWhere TF32 r inBounds raw z0
@@ -779,8 +715,7 @@ accumRowTC : RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> Nat ->
              List Nat -> BuildM (List UOpId)
 accumRowTC _ _ _ _ _ _ [] = pure []
 accumRowTC r pW sAcc xVal wBaseCg rowOff (t :: ts) = do
-  cT <- emitI64 (cast t) 0
-  cOff <- emitI64 (cast (rowOff + t)) 0
+  [cT, cOff] <- rootDims [t, rowOff + t]
   wIdx <- emitAlu AluAdd i64T r [wBaseCg, cOff]
   wv <- emitLoad TF32 r pW wIdx
   a0 <- emitLoad TF32 r sAcc cT
@@ -806,9 +741,7 @@ accumRowTW2 : RegionId -> UOpId -> UOpId -> Nat -> UOpId -> UOpId -> UOpId -> Na
               List Nat -> BuildM (List UOpId)
 accumRowTW2 _ _ _ _ _ _ _ _ [] = pure []
 accumRowTW2 r pW sAcc cout xL xR wBaseCg rowOff (co :: cos) = do
-  c0 <- emitI64 (cast co) 0
-  c1 <- emitI64 (cast (cout + co)) 0
-  cOff <- emitI64 (cast (rowOff + co)) 0
+  [c0, c1, cOff] <- rootDims [co, cout + co, rowOff + co]
   wIdx <- emitAlu AluAdd i64T r [wBaseCg, cOff]
   wv <- emitLoad TF32 r pW wIdx
   a0 <- emitLoad TF32 r sAcc c0
@@ -837,17 +770,17 @@ clearChannels : RegionId -> UOpId -> List Nat -> BuildM (List UOpId)
 clearChannels r acc lanes = do
   z <- emitFloatBits TF32 f64PosZeroBits r
   for lanes $ \t => do
-    ix <- emitI64 (cast t) 0
+    ix <- rootNat t
     emitStore r acc ix z
 
 finishChannels : RegionId -> UOpId -> UOpId -> UOpId -> List Nat -> List Nat ->
                  BuildM (List UOpId)
 finishChannels r acc bias base pixels channels = map concat $ for channels $ \t => do
-  lane <- emitI64 (cast t) 0
+  lane <- rootNat t
   ix <- emitAlu AluAdd i64T r [base, lane]
   b <- emitLoad TF32 r bias ix
   stores <- for pixels $ \pixel => do
-    dst <- emitI64 (cast (pixel + t)) 0
+    dst <- rootNat (pixel + t)
     dot <- emitLoad TF32 r acc dst
     out <- emitAlu AluFAdd TF32 r [dot, b]
     st <- emitStore r acc dst out
@@ -891,24 +824,11 @@ directConv2dTW2 name h w cin cout kh kw padH padW strideH hOut wOut cropTop crop
          pT <- blockParam i64T Borrow
          pKy <- blockParam i64T Borrow
          pCg <- blockParam i64T Borrow
-         cOutSpan <- emitI64 (cast outSpan) 0
-         cH <- emitI64 (cast h) 0
-         cW <- emitI64 (cast w) 0
-         cCin <- emitI64 (cast cin) 0
-         cKh <- emitI64 (cast (kh * kw)) 0
-         cWKyStride <- emitI64 (cast (cin * cout)) 0
-         cWCgStride <- emitI64 (cast (uStep * cout)) 0
-         cHMax <- emitI64 (cast (minus h 1)) 0
-         cWMax <- emitI64 (cast (minus w 1)) 0
-         cZero <- emitI64 0 0
-         cTwo <- emitI64 2 0
-         cUStep <- emitI64 (cast uStep) 0
-         cCGroups <- emitI64 (cast cGroups) 0
-         cPadH <- emitI64 (cast padH) 0
-         cPadW <- emitI64 (cast padW) 0
-         cStrH <- emitI64 (cast strideH) 0
-         cCropTop <- emitI64 (cast cropTop) 0
-         cCropLeft <- emitI64 (cast cropLeft) 0
+         [cOutSpan, cH, cW, cCin, cKh] <- rootDims [outSpan, h, w, cin, kh * kw]
+         [cWKyStride, cWCgStride] <- rootDims [cin * cout, uStep * cout]
+         [cHMax, cWMax, cZero, cTwo] <- rootDims [minus h 1, minus w 1, 0, 2]
+         [cUStep, cCGroups] <- rootDims [uStep, cGroups]
+         [cPadH, cPadW, cStrH, cCropTop, cCropLeft] <- rootDims [padH, padW, strideH, cropTop, cropLeft]
          -- Allocate register-promoted local accumulators `sAcc[2 * cout]`.
          sAcc <- emitAllocLocal TF32 r1 cOutSpan
          -- Construct the trailing output store range BEFORE the compute loops in `fg.nodes`
@@ -939,7 +859,7 @@ directConv2dTW2 name h w cin cout kh kw padH padW strideH hOut wOut cropTop crop
          safeY <- emitAlu AluMax i64T rKy [cZero, iyCap]
          rowBase <- emitAlu AluMul i64T rKy [safeY, cW]
          wBaseKy <- emitAlu AluMul i64T rKy [pKy.argId, cWKyStride]
-         one <- emitI64 1 0
+         one <- rootNat 1
          left <- emitAlu AluAdd i64T rKy [ox0, kx]
          right <- emitAlu AluAdd i64T rKy [left, one]
          (okL, baseL) <- horizontalTap rKy left yOk rowBase cW cWMax cCin cZero cPadW
@@ -985,26 +905,12 @@ directConv2dTC name h w cin cout kh kw padH padW strideH strideW hOut wOut cropT
       noPad1x1 = kh == 1 && kw == 1 && padH == 0 && padW == 0
   in buildGrid1DKernel name [(bufF32, Borrow), (bufF32, Borrow), (bufF32, Borrow), (bufF32, Unique)] nTiles $
        \[pX, pW, pBias, pOut], r1, tid => do
-         cTc <- emitI64 (cast tc) 0
-         cH <- emitI64 (cast h) 0
-         cW <- emitI64 (cast w) 0
-         cCin <- emitI64 (cast cin) 0
-         cKh <- emitI64 (cast kh) 0
-         cKw <- emitI64 (cast kw) 0
-         cWKyStride <- emitI64 (cast (kw * cin * cout)) 0
-         cWKxStride <- emitI64 (cast (cin * cout)) 0
-         cWCgStride <- emitI64 (cast (uStep * cout)) 0
-         cHMax <- emitI64 (cast (minus h 1)) 0
-         cWMax <- emitI64 (cast (minus w 1)) 0
-         cZero <- emitI64 0 0
-         cUStep <- emitI64 (cast uStep) 0
-         cCGroups <- emitI64 (cast cGroups) 0
-         cPadH <- emitI64 (cast padH) 0
-         cPadW <- emitI64 (cast padW) 0
-         cStrH <- emitI64 (cast strideH) 0
-         cStrW <- emitI64 (cast strideW) 0
-         cCropTop <- emitI64 (cast cropTop) 0
-         cCropLeft <- emitI64 (cast cropLeft) 0
+         [cTc, cH, cW, cCin, cKh, cKw] <- rootDims [tc, h, w, cin, kh, kw]
+         [cWKyStride, cWKxStride, cWCgStride] <- rootDims [kw * cin * cout, cin * cout, uStep * cout]
+         [cHMax, cWMax, cZero] <- rootDims [minus h 1, minus w 1, 0]
+         [cUStep, cCGroups] <- rootDims [uStep, cGroups]
+         [cPadH, cPadW, cStrH, cStrW] <- rootDims [padH, padW, strideH, strideW]
+         [cCropTop, cCropLeft] <- rootDims [cropTop, cropLeft]
          -- Allocate register-promoted local accumulators `sAcc[tc]`.
          sAcc <- emitAllocLocal TF32 r1 cTc
          -- When `tc > 1`, allocate `rnStore` FIRST among depth-1 ranges so `MapElement1D`
@@ -1203,7 +1109,7 @@ loadInVec r pX inBase ciBase us = do
     go : UOpId -> List Nat -> BuildM (List UOpId, List UOpId)
     go _ [] = pure ([], [])
     go base (u :: rem) = do
-      cU <- emitI64 (cast u) 0
+      cU <- rootNat u
       xIdx <- emitAlu AluAdd i64T r [base, cU]
       xv <- emitLoad TF32 r pX xIdx
       (restLds, restVals) <- go base rem
@@ -1213,8 +1119,7 @@ loadInVec r pX inBase ciBase us = do
 copySkipToAcc : RegionId -> UOpId -> UOpId -> UOpId -> Nat -> List Nat -> BuildM (List UOpId)
 copySkipToAcc _ _ _ _ _ [] = pure []
 copySkipToAcc r pSkip sAcc skipBase cout (c :: cs) = do
-  cC <- emitI64 (cast c) 0
-  cDst <- emitI64 (cast (cout + c)) 0
+  [cC, cDst] <- rootDims [c, cout + c]
   sIdx <- emitAlu AluAdd i64T r [skipBase, cC]
   sv <- emitLoad TF32 r pSkip sIdx
   st <- emitStore r sAcc cDst sv
@@ -1274,15 +1179,8 @@ directConvTranspose2dBiasConcatGraph name h w sh sw cin cout cskip =
                  rCg <- freshRgn
                  pT <- blockParam i64T Borrow
                  pCg <- blockParam i64T Borrow
-                 cW <- emitI64 (cast w) 0
-                 cSw <- emitI64 (cast sw) 0
-                 cCin <- emitI64 (cast cin) 0
-                 cCout <- emitI64 (cast cout) 0
-                 cColsS <- emitI64 (cast colsS) 0
-                 cWCgStride <- emitI64 (cast (uStep * colsS)) 0
-                 cZero <- emitI64 0 0
-                 cUStep <- emitI64 (cast uStep) 0
-                 cCGroups <- emitI64 (cast cGroups) 0
+                 [cW, cSw, cCin, cCout, cColsS] <- rootDims [w, sw, cin, cout, colsS]
+                 [cWCgStride, cZero, cUStep, cCGroups] <- rootDims [uStep * colsS, 0, uStep, cGroups]
                  sAcc <- emitAllocLocal TF32 r1 cCout
                  accFinal <- emitLoad TF32 rStore sAcc pT.argId
                  outIdx <- rowIndex rStore tid cCout pT.argId
@@ -1320,11 +1218,9 @@ directConvTranspose2dBiasConcatGraph name h w sh sw cin cout cskip =
                      pure ([], [st], [])
                    else do
                      rRed <- freshRgn
-                     cW <- emitI64 (cast w) 0
-                     cSw <- emitI64 (cast sw) 0
-                     cCin <- extent cin 0
-                     cCout <- emitI64 (cast cout) 0
-                     cColsS <- emitI64 (cast colsS) 0
+                     [cW, cSw] <- rootDims [w, sw]
+                     cCin <- extent cin rootId
+                     [cCout, cColsS] <- rootDims [cout, colsS]
                      (oy, ox) <- divModConst r1 pos wOut
                      (iy, dy) <- divModConst r1 oy sh
                      (ix, dx) <- divModConst r1 ox sw
@@ -1345,17 +1241,9 @@ directConvTranspose2dBiasConcatGraph name h w sh sw cin cout cskip =
                  rCg <- freshRgn
                  pT <- blockParam i64T Borrow
                  pCg <- blockParam i64T Borrow
-                 cW <- emitI64 (cast w) 0
-                 cSw <- emitI64 (cast sw) 0
-                 cCin <- emitI64 (cast cin) 0
-                 cCout <- emitI64 (cast cout) 0
-                 cCskip <- emitI64 (cast cskip) 0
-                 cCTotal <- emitI64 (cast cTotal) 0
-                 cColsS <- emitI64 (cast colsS) 0
-                 cWCgStride <- emitI64 (cast (uStep * colsS)) 0
-                 cZero <- emitI64 0 0
-                 cUStep <- emitI64 (cast uStep) 0
-                 cCGroups <- emitI64 (cast cGroups) 0
+                 [cW, cSw, cCin, cCout] <- rootDims [w, sw, cin, cout]
+                 [cCskip, cCTotal, cColsS] <- rootDims [cskip, cTotal, colsS]
+                 [cWCgStride, cZero, cUStep, cCGroups] <- rootDims [uStep * colsS, 0, uStep, cGroups]
                  sAcc <- emitAllocLocal TF32 r1 cCTotal
                  accFinal <- emitLoad TF32 rStore sAcc pT.argId
                  outIdx <- rowIndex rStore tid cCTotal pT.argId
@@ -1395,21 +1283,16 @@ directConvTranspose2dBiasConcatGraph name h w sh sw cin cout cskip =
                      pure ([], [st], [])
                    else if cout == 0
                      then do
-                       cCskip <- emitI64 (cast cskip) 0
+                       cCskip <- rootNat cskip
                        skipIdx <- rowIndex r2 pos cCskip ch
                        sv <- emitLoad TF32 r2 pSkip skipIdx
                        st <- emitStore r2 pOut outIdx sv
                        pure ([], [sv, st], [])
                      else do
                        rRed <- freshRgn
-                       cW <- emitI64 (cast w) 0
-                       cSw <- emitI64 (cast sw) 0
-                       cCin <- extent cin 0
-                       cCout <- emitI64 (cast cout) 0
-                       cCoutMax <- emitI64 (cast (minus cout 1)) 0
-                       cCskip <- emitI64 (cast cskip) 0
-                       cColsS <- emitI64 (cast colsS) 0
-                       cZero <- emitI64 0 0
+                       [cW, cSw] <- rootDims [w, sw]
+                       cCin <- extent cin rootId
+                       [cCout, cCoutMax, cCskip, cColsS, cZero] <- rootDims [cout, minus cout 1, cskip, colsS, 0]
                        (oy, ox) <- divModConst r1 pos wOut
                        (iy, dy) <- divModConst r1 oy sh
                        (ix, dx) <- divModConst r1 ox sw

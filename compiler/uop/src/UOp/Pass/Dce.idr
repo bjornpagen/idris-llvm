@@ -120,7 +120,7 @@ export
 reserveWorker : String -> CallPermissions -> CallPermissions
 reserveWorker name (Snapshot table) = Snapshot (insert name False table)
 
-pushIfInTbl : STNatMap s a -> STWorklist s VisitOnce -> Nat -> ST s ()
+pushIfInTbl : Key k => STMap k s a -> STWorklist k s VisitOnce -> k -> ST s ()
 pushIfInTbl tbl wl k = do ok <- containsNatMap tbl k; whenST ok (do _ <- pushWorklist wl k; pure ())
 
 ||| Remove unreachable/pure-dead nodes & regions and compact surviving IDs densely.
@@ -129,8 +129,8 @@ public export
 dceAndCompactFn : CallPermissions -> FnGraph -> (FnGraph, Nat)
 dceAndCompactFn permit fg =
   let definitions = definitionsOf fg
-      nodeIds = idExtent defId definitions 0
-      regionIds = idExtent (.rgnId) fg.regions (S fg.root)
+      nodeIds = idExtent defId definitions emptyBound
+      regionIds = idExtent (.rgnId) fg.regions (widen emptyBound fg.root)
       nCap = nodeIds.extent
       rCap = regionIds.extent
   in runST (\s => do
@@ -139,7 +139,7 @@ dceAndCompactFn permit fg =
        forEachST fg.regions (\rn => insertNatMap rgnTbl rn.rgnId rn)
        nodeWL <- newVisitWorklist nCap; rgnWL <- newVisitWorklist rCap
        pushIfInTbl rgnTbl rgnWL fg.root
-       whileFuelST (S (nCap + rCap)) (do
+       whileFuelST (S (nCap.size + rCap.size)) (do
          mr <- popVisitOnce rgnWL
          case mr of
            Just r => do
@@ -169,7 +169,7 @@ dceAndCompactFn permit fg =
          | Left _ => pure (fg, 0)
        pure (out, minus (length definitions) nodes.count))
   where
-    trim : STBitSet s -> STBitSet s -> RegionNode -> ST s RegionNode
+    trim : STSet UOpId s -> STSet RegionId s -> RegionNode -> ST s RegionNode
     trim liveN liveR rn = do
       kept <- expandStmtsST (\u => do yes <- testBitST liveN u; ifST yes (pure [u]) (pure [])) rn
       ds <- foldListST (\acc, d => do yes <- testBitST liveR (snd d); ifST yes (pure (d :: acc)) (pure acc)) [] kept.decls
@@ -181,11 +181,12 @@ isMemOrHoleOp : Op -> Bool
 isMemOrHoleOp OpDup = True; isMemOrHoleOp OpDrop = True; isMemOrHoleOp OpReset = True
 isMemOrHoleOp OpReuse = True; isMemOrHoleOp OpHole = True; isMemOrHoleOp _ = False
 
-lcaRgnST : Nat -> STNatMap s RegionNode -> STIdTable s Nat -> RegionId -> RegionId -> ST s RegionId
+lcaRgnST : Nat -> STMap RegionId s RegionNode -> STIdTable RegionId s Nat -> RegionId -> RegionId -> ST s RegionId
 lcaRgnST Z _ _ a _ = pure a
 lcaRgnST (S k) rTbl depth a b =
   ifST (a == b) (pure a) (do
-    da <- readIdTableOr depth a 0; db <- readIdTableOr depth b 0
+    Just da <- readIdTable depth a | Nothing => pure a
+    Just db <- readIdTable depth b | Nothing => pure a
     ifST (da > db)
       (do mr <- lookupNatMap rTbl a; case mr >>= (.parent) of Just pa => lcaRgnST k rTbl depth pa b; Nothing => pure a)
       (ifST (db > da)
@@ -194,13 +195,13 @@ lcaRgnST (S k) rTbl depth a b =
             case (ma >>= (.parent), mb >>= (.parent)) of
               (Just pa, Just pb) => lcaRgnST k rTbl depth pa pb; _ => pure a)))
 
-pathDownST : Nat -> STNatMap s RegionNode -> RegionId -> RegionId -> List RegionId -> ST s (Maybe (List RegionId))
+pathDownST : Nat -> STMap RegionId s RegionNode -> RegionId -> RegionId -> List RegionId -> ST s (Maybe (List RegionId))
 pathDownST Z _ _ _ _ = pure Nothing
 pathDownST (S k) rTbl rootR cur acc =
   ifST (cur == rootR) (pure (Just acc)) (do
     mr <- lookupNatMap rTbl cur; case mr >>= (.parent) of Just p => pathDownST k rTbl rootR p (cur :: acc); Nothing => pure Nothing)
 
-pickDestST : STNatMap s RegionNode -> RegionId -> List RegionId -> ST s RegionId
+pickDestST : STMap RegionId s RegionNode -> RegionId -> List RegionId -> ST s RegionId
 pickDestST _ dst [] = pure dst
 pickDestST rTbl dst (p :: ps) = do
   mr <- lookupNatMap rTbl p
@@ -208,8 +209,8 @@ pickDestST rTbl dst (p :: ps) = do
     Just rn => ifST (rn.kind == RgnSwitchArm || rn.kind == RgnJoin) (pickDestST rTbl p ps) (pure dst)
     Nothing => pure dst
 
-computeLcaST : Nat -> RegionId -> STBitSet s -> STIdTable s Nat ->
-               STNatMap s UOpNode -> STNatMap s RegionNode -> List UOpId -> ST s (Maybe RegionId)
+computeLcaST : Nat -> RegionId -> STSet RegionId s -> STIdTable RegionId s Nat ->
+               STMap UOpId s UOpNode -> STMap RegionId s RegionNode -> List UOpId -> ST s (Maybe RegionId)
 computeLcaST _ _ _ _ _ _ [] = pure Nothing
 computeLcaST rFuel r seen depth nTbl rTbl (u0 :: rest) = do
   Just n0 <- lookupNatMap nTbl u0 | Nothing => pure Nothing
@@ -224,8 +225,8 @@ computeLcaST rFuel r seen depth nTbl rTbl (u0 :: rest) = do
         inS <- testBitST seen nu.home
         ifST inS (do nxt <- lcaRgnST rFuel rTbl depth acc nu.home; go us nxt) (pure r))
 
-trySinkConST : Nat -> RegionId -> STBitSet s -> STIdTable s Nat -> STNatMap s (List UOpId) ->
-               STNatMap s UOpNode -> STNatMap s RegionNode -> UOpId -> ST s Bool
+trySinkConST : Nat -> RegionId -> STSet RegionId s -> STIdTable RegionId s Nat -> STMap UOpId s (List UOpId) ->
+               STMap UOpId s UOpNode -> STMap RegionId s RegionNode -> UOpId -> ST s Bool
 trySinkConST rFuel r seen depth users nTbl rTbl cid = do
   Just cnd <- lookupNatMap nTbl cid | Nothing => pure False
   case cnd.instr of
@@ -258,7 +259,7 @@ sinkConToUses fg =
          forEachST fg.regions (\rn => do insertNatMap rTbl rn.rgnId rn; whenJustST rn.parent (\p => consNatMap children p rn.rgnId))
          hasRoot <- containsNatMap rTbl fg.root
          ifST (not hasRoot) (pure fg) (do
-           seen <- newSTBitSet rCap; depth <- newSTIdTable rCap (the Nat 0); stk <- newSTVec rCap; order <- newSTVec rCap
+           seen <- newSTBitSet rCap; depth <- newSTIdTable rCap (the Nat 0); stk <- newSTVec rCap.size; order <- newSTVec rCap.size
            _ <- pushSTVec stk (fg.root, the Nat 0)
            whileFuelST rFuel (do
              mp <- popSTVec stk

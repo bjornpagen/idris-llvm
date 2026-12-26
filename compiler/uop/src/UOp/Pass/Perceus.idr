@@ -85,25 +85,26 @@ pay True False = Spend
 pay True True = Copy id
 pay False _ = Copy (\Refl impossible)
 
-intersectsST : STBitSet s -> STBitSet s -> ST s Bool
+intersectsST : STSet UOpId s -> STSet UOpId s -> ST s Bool
 intersectsST a b = do
   hit <- newSTRef False
   forEachBitST a (\x => do h <- readSTRef hit; unlessST h (do m <- testBitST b x; whenST m (writeSTRef hit True)))
   readSTRef hit
 
 -- 1. Exact Perceus DUP/DROP insertion in flat Linear.ST
---    Uses one reusable `lastNeed : STArray s nodeCap Nat` per scope instead of
+--    Uses one reusable `lastNeed : STIdTable UOpId s Nat` per scope instead of
 --    allocating one BitSet per statement (O(S + |uses|) time & O(1) queries).
 
 record FnMutEnv (0 s : Type) where
   constructor MkFnMutEnv
   fnName            : String
   retTy             : Ty
-  defs              : STNatMap s Definition
-  rgnTbl            : STTable s RegionNode
-  nextIdRef         : STRef s Nat
+  defs              : STMap UOpId s Definition
+  rgnTbl            : STMap RegionId s RegionNode
+  nextIdRef         : STRef s (Bound Definitions)
   newNodesVec       : STVec s UOpNode
-  rgnCount, rgnCap  : Nat
+  rgnCount          : Nat
+  rgnCap            : Bound Regions
   paramCtors        : List (UOpId, Nat)
   counters          : MemCounters s
   optNotes          : OptNoteLog s
@@ -112,10 +113,7 @@ putResultST : FnMutEnv s -> UOpNode -> ST s ()
 putResultST env n = insertST env.defs n.nodeId (Result n)
 
 freshResultIdST : FnMutEnv s -> ST s UOpId
-freshResultIdST env = do
-  nid <- readSTRef env.nextIdRef
-  writeSTRef env.nextIdRef (S nid)
-  pure nid
+freshResultIdST env = allotST env.nextIdRef
 
 appendNodeST : FnMutEnv s -> CheckedNode role -> ST s ()
 appendNodeST env checked = do
@@ -154,10 +152,10 @@ runPerceusForScopeST calls idx env scopeRoot = do
   rootOwn <- newSTBitSet nCap
   insertST ownedAtEntry scopeRoot rootOwn
   _ <- pushSTVec qVec scopeRoot
-  lastNeed <- newSTArray nCap (the Nat 0); lnDirty <- newSTVec 32; termLive <- newSTBitSet nCap
+  lastNeed <- newSTIdTable nCap (the Nat 0); lnDirty <- newSTVec 32; termLive <- newSTBitSet nCap
   markStk <- newSTVec 32; stmtNeed <- newSTBitSet nCap; needDirty <- newSTVec 16
   outStmts <- newSTVec 32; borAtTail <- newSTBitSet nCap; liveAny <- newSTBitSet nCap; keepAcross <- newSTBitSet nCap
-  let enqueueChild : RegionId -> Maybe (STBitSet s) -> Bool -> ST s ()
+  let enqueueChild : RegionId -> Maybe (STSet UOpId s) -> Bool -> ST s ()
       enqueueChild childR mOwnedOut maskLive = do
         inSc <- testBitST sc.scopeSet childR
         whenST inSc $ do
@@ -173,17 +171,17 @@ runPerceusForScopeST calls idx env scopeRoot = do
             pure ()
   let setLastNeed : UOpId -> Nat -> ST s ()
       setLastNeed u tag = do
-        prev <- map (fromMaybe 0) (readSTArrayNat lastNeed u)
+        prev <- map (fromMaybe 0) (readIdTable lastNeed u)
         whenST (tag > prev) $ do
           whenST (prev == 0) (do _ <- pushSTVec lnDirty u; pure ())
-          writeSTArrayNat lastNeed u tag
+          writeIdTable lastNeed u tag
   let markLastNeed = markLastNeedST idx sc markStk lastNeed lnDirty
-  let dropDeadKeepMask : RegionId -> STBitSet s -> Maybe (STBitSet s) -> ST s ()
+  let dropDeadKeepMask : RegionId -> STSet UOpId s -> Maybe (STSet UOpId s) -> ST s ()
       dropDeadKeepMask r owned mKeep =
         forEachBitST owned (\v => do
           k <- case mKeep of Just km => testBitST km v; Nothing => pure False
           unlessST k (clearBitST owned v >> emitDropST env r v outStmts))
-  let consumeWithPred : RegionId -> OperandRoles -> STBitSet s -> (UOpId -> ST s Bool) -> ST s ()
+  let consumeWithPred : RegionId -> OperandRoles -> STSet UOpId s -> (UOpId -> ST s Bool) -> ST s ()
       consumeWithPred r roles owned keepPred =
         -- All copies execute before the call or jump. Only the local
         -- credit ledger changes while processing repeated actuals.
@@ -200,7 +198,7 @@ runPerceusForScopeST calls idx env scopeRoot = do
             VOBorrowedView => emitDupST env r u outStmts
             VOUnmanaged    => pure ())
   let markNeedDirty = markStmtNeedST idx sc markStk stmtNeed needDirty
-  let emitBranchTerm : RegionId -> RegionNode -> STBitSet s -> List RegionId -> ST s ()
+  let emitBranchTerm : RegionId -> RegionNode -> STSet UOpId s -> List RegionId -> ST s ()
       emitBranchTerm r rn owned children = do
         clearAllST liveAny
         forEachST children (\cr => do
@@ -244,7 +242,7 @@ runPerceusForScopeST calls idx env scopeRoot = do
           forEachST rn.params (\p => do
             k <- scopeOwnKindST idx sc p
             whenST (k == VOOwned) $ do
-              ln <- map (fromMaybe 0) (readSTArrayNat lastNeed p)
+              ln <- map (fromMaybe 0) (readIdTable lastNeed p)
               ifST (ln == 0) (emitDropST env r p outStmts) (setBitST owned p))
           idxRef <- newSTRef (the Nat 0)
           forEachST rn.stmts (\sid => do
@@ -260,7 +258,7 @@ runPerceusForScopeST calls idx env scopeRoot = do
               forEachST roles.borrowed markNeedDirty
               consumeWithPred r roles owned (\u => do
                 pinned <- testBitST stmtNeed u
-                ifST pinned (pure True) (map (\m => fromMaybe 0 m > afterTag) (readSTArrayNat lastNeed u)))
+                ifST pinned (pure True) (map (\m => fromMaybe 0 m > afterTag) (readIdTable lastNeed u)))
               forEachST roles.consumed (\c => do
                 s <- testBitST stmtNeed c
                 unlessST s (setBitST stmtNeed c >> (do _ <- pushSTVec needDirty c; pure ())))
@@ -273,7 +271,7 @@ runPerceusForScopeST calls idx env scopeRoot = do
                         pure (map (\bl => (bl, maybe [] (.params) mBr)) mBl))
                     (pure Nothing)
               forEachBitST owned (\v => do
-                ln <- map (fromMaybe 0) (readSTArrayNat lastNeed v)
+                ln <- map (fromMaybe 0) (readIdTable lastNeed v)
                 unlessST (ln > afterTag) $ do
                   inN <- testBitST stmtNeed v
                   unlessST inN $ do
@@ -285,13 +283,13 @@ runPerceusForScopeST calls idx env scopeRoot = do
               _ <- pushSTVec outStmts sid
               kSid <- scopeOwnKindST idx sc sid
               whenST (kSid == VOOwned) $ do
-                liveAft <- map (\m => fromMaybe 0 m > afterTag) (readSTArrayNat lastNeed sid)
+                liveAft <- map (\m => fromMaybe 0 m > afterTag) (readIdTable lastNeed sid)
                 isProm <- testBitST sc.promotedFieldOwned sid
                 ifST isProm
                   (whenST liveAft (emitDupST env r sid outStmts >> setBitST owned sid))
                   (ifST (not liveAft) (emitDropST env r sid outStmts) (setBitST owned sid))
               forEachBitST owned (\v => do
-                ln <- map (fromMaybe 0) (readSTArrayNat lastNeed v)
+                ln <- map (fromMaybe 0) (readIdTable lastNeed v)
                 unlessST (ln > afterTag) (clearBitST owned v >> emitDropST env r v outStmts))))
           mTerm <- resultAtST env.defs rn.term
           whenJustST mTerm (\termCopy => do
@@ -328,7 +326,7 @@ runPerceusForScopeST calls idx env scopeRoot = do
                 stmts' <- toListSTVec outStmts; insertST env.rgnTbl r (insertBindings rn stmts')
               _ => do stmts' <- toListSTVec outStmts; insertST env.rgnTbl r (insertBindings rn stmts'))
           nLn <- lenSTVec lnDirty
-          forRangeST 0 nLn (\di => do mu <- readSTVec lnDirty di; whenJustST mu (\u => writeSTArrayNat lastNeed u 0))
+          forRangeST 0 nLn (\di => do mu <- readSTVec lnDirty di; whenJustST mu (\u => writeIdTable lastNeed u 0))
           clearSTVec lnDirty))
       pure True
 
@@ -336,7 +334,7 @@ runPerceusForScopeST calls idx env scopeRoot = do
 
 -- Only a physical write can be skipped. Reconstructing a zero-byte
 -- value across a continuation requires neither a slot nor a saved origin.
-reuseUnchangedMaskST : STNatMap s Definition -> UOpId -> SumLayoutInfo ->
+reuseUnchangedMaskST : STMap UOpId s Definition -> UOpId -> SumLayoutInfo ->
                        Nat -> List UOpId -> ST s Bits64
 reuseUnchangedMaskST defs dead si cid args = do
   let Just cl = findCtor cid si | Nothing => pure 0
@@ -376,8 +374,8 @@ reuseScope (Just p) u (Result n) with (p == u) proof same
   _ | False = KeepConstructor
   _ | True with (n.instr) proof fresh
     _ | InstCon sid cid FreshCell with (n.nodeId == u) proof issued
-      _ | True = Unobserved (AtBirth n sid cid fresh (equalNatSound n.nodeId u issued)
-                                     (cong Just (equalNatSound p u same)))
+      _ | True = Unobserved (AtBirth n sid cid fresh (ordinalInjective (equalNatSound n.nodeId.ordinal u.ordinal issued))
+                                     (cong Just (ordinalInjective (equalNatSound p.ordinal u.ordinal same))))
       _ | False = KeepConstructor
     _ | _ = KeepConstructor
 reuseScope _ _ _ = KeepConstructor
@@ -627,7 +625,7 @@ findBestConInArmST env layouts cell stmts = do
 -- a split carrying the token either spends it below or drops it at
 -- entry to each inactive sibling. No token exists for an empty plan.
 pairCrossRegionST : FnMutEnv s -> LayoutTable ->
-                    STBitSet s -> STVec s RegionId ->
+                    STSet RegionId s -> STVec s RegionId ->
                     STVec s (RegionId, List RegionId) -> RegionId -> ST s ()
 pairCrossRegionST env layouts active work parents rgnId = do
   Just rn <- lookupST env.rgnTbl rgnId | Nothing => pure ()
@@ -679,7 +677,7 @@ runReusePairingOnEnvST env layouts rgnIds = do
   workVec <- newSTVec 16; orderVec <- newSTVec 16
   forEachST rgnIds (pairCrossRegionST env layouts active workVec orderVec)
 
-materializeFnST : FnGraph -> STNatMap s Definition -> STTable s RegionNode -> STVec s UOpNode -> ST s FnGraph
+materializeFnST : FnGraph -> STMap UOpId s Definition -> STMap RegionId s RegionNode -> STVec s UOpNode -> ST s FnGraph
 materializeFnST fg nTbl rTbl newVec = do
   nNew <- lenSTVec newVec
   outNodes <- newSTVec (length fg.nodes + nNew)
@@ -758,7 +756,7 @@ omitSlot b ps with (omissible b) proof permit
   _ | True = Omit permit ps
   _ | False = Save ps
 
-projections : STWorklist s VisitOnce -> Nat -> (xs : List BlockArg) -> ST s (Projection (length xs) xs)
+projections : STWorklist Nat s VisitOnce -> Nat -> (xs : List BlockArg) -> ST s (Projection (length xs) xs)
 projections _ _ [] = pure Rest
 projections dead i (x :: xs) = do
   more <- projections dead (S i) xs
@@ -786,10 +784,10 @@ select masks name xs = case smLookup name masks of
 
 -- Only operands of linked direct transfers may disappear. Other uses keep
 -- their full count, including captures, ordered effects and explicit drops.
-usesOf : StrMap (Formals d) -> STIdTable s Nat -> STNatMap s (List Nat) -> FnGraph -> ST s ()
+usesOf : StrMap (Formals d) -> STIdTable Nat s Nat -> STNatMap s (List Nat) -> FnGraph -> ST s ()
 usesOf names uses callers f = do
   Just root <- pure (smLookup f.fnName names) | Nothing => pure ()
-  ids <- newSTNatMap root.arity
+  ids <- newSTNatMap (definitionCapacity f)
   -- Protected positions keep an irreducible use. A forwarding caller
   -- cannot lose its actual while the receiving formal still exists.
   _ <- foldListST (\k, a => do
@@ -831,7 +829,7 @@ prepareCalls demands =
       SME => pure m
       _ => pure ({ fns $= map (projectCalls masks) } m))
   where
-    collect : STWorklist s VisitOnce -> StrMap (Formals demands) -> MaskTable -> ST s MaskTable
+    collect : STWorklist Nat s VisitOnce -> StrMap (Formals demands) -> MaskTable -> ST s MaskTable
     collect dead SME acc = pure acc
     collect dead (SMT _ l _ name slot r) acc = do
       masks <- collect dead l acc
@@ -918,7 +916,7 @@ record Pressure (0 s : Type) where
   -- Keep the consumer that required the transfer even when the failure
   -- is several forwarding calls upstream of the actual projection.
   scope : STNatMap s (Domain,Nat)
-  jobs : STWorklist s Requeue
+  jobs : STWorklist Nat s Requeue
 
 strengthen : Domain -> Maybe Domain -> Maybe Domain
 strengthen d Nothing = Just d
@@ -1083,7 +1081,7 @@ record Supply (0 s : Type) where
   upstream : STNatMap s (List Ingress)
   downstream : STNatMap s (List Nat)
   lost : STNatMap s Obstacle
-  promised, recycled, retains : STWorklist s VisitOnce
+  promised, recycled, retains : STWorklist Nat s VisitOnce
   loans : STBitSet s
   uses : STRef s (List (String,UOpId,Offers))
   selected : STNatMap s (List (Nat,FieldKey,List FieldKey))
@@ -1123,7 +1121,7 @@ resultDomain f = case f.retTy of
     _ => EveryCtor
   _ => EveryCtor
   where
-    exit : List (Maybe Nat) -> UOpNode -> List (Maybe Nat)
+    exit : List (Maybe UOpId) -> UOpNode -> List (Maybe UOpId)
     exit xs n = case n.instr of
       InstReturn => head' n.src :: xs
       InstTailCall _ => Nothing :: xs
@@ -1151,10 +1149,10 @@ data Visits : Exposure -> (RegionId -> RegionId) -> Type where
 0 Separated : Exposure -> Exposure -> Type
 Separated x y = {trace : RegionId -> RegionId} -> Visits x trace -> Visits y trace -> Void
 
-0 diverged : (a,b : Nat) -> (a /= b) = True -> p = q ->
+0 diverged : (a,b : RegionId) -> (a /= b) = True -> p = q ->
              Separated (Choice p a xs) (Choice q b ys)
 diverged a b different Refl (Follow left _) (Follow right _) =
-  UOp.Switch.apart a b different (trans (sym left) right)
+  UOp.Switch.apart a.ordinal b.ordinal different (cong (.ordinal) (trans (sym left) right))
 
 0 deeper : Separated x y -> Separated (Choice p a x) (Choice q b y)
 deeper disjoint (Follow _ x) (Follow _ y) = disjoint x y
@@ -1167,7 +1165,7 @@ overlap : (x, y : Exposure) -> Conflict x y
 overlap (Choice p a xs) (Choice q b ys) with (p == q) proof same
   _ | False = Possible
   _ | True with (a /= b) proof different
-    _ | True = Apart (diverged a b different (equalNatSound p q same))
+    _ | True = Apart (diverged a b different (ordinalInjective (equalNatSound p.ordinal q.ordinal same)))
     _ | False = case overlap xs ys of
       Apart separate => Apart (deeper separate)
       Possible => Possible
@@ -1198,7 +1196,7 @@ dispatchedTag x arms d key = everyArrival x arms d key.exact
 
 -- Only an exact switch entry or a sole remaining constructor in the
 -- complete sum can fix a destination's discriminator.
-indexArms : STNatMap s (UOpId,Nat) -> UOpId -> Nat -> List (Integer,RegionId) -> RegionId -> ST s ()
+indexArms : STMap RegionId s (UOpId,Nat) -> UOpId -> Nat -> List (Integer,RegionId) -> RegionId -> ST s ()
 indexArms table parent size arms defaultR = do
   loop (switchEntries arms defaultR) (\p => p)
   whenJustST (defaultCtor size arms defaultR) (\c => insertNatMap table defaultR (parent,c))
@@ -1221,7 +1219,7 @@ indexArms table parent size arms defaultR = do
 
 -- Match the very same tag operand in this activation. An intervening
 -- decision about another value can never constrain this one.
-resetDemand : STNatMap s RegionNode -> STNatMap s (UOpId,Nat) -> List RegionNode ->
+resetDemand : STMap RegionId s RegionNode -> STMap RegionId s (UOpId,Nat) -> List RegionNode ->
               RegionId -> UOpId -> ST s (Maybe Nat)
 resetDemand blocks decisions fuel atReset u = walk fuel atReset
   where
@@ -1233,7 +1231,7 @@ resetDemand blocks decisions fuel atReset u = walk fuel atReset
       Just (v,c) <- lookupNatMap decisions r | Nothing => walk rest p
       ifST (v == u) (pure (Just c)) (walk rest p)
 
-under : STNatMap s RegionNode -> List RegionNode -> RegionId -> RegionId -> ST s Exposure
+under : STMap RegionId s RegionNode -> List RegionNode -> RegionId -> RegionId -> ST s Exposure
 under blocks fuel home r = ifST (home == r) (pure Anywhere) (trace fuel r Anywhere)
   where
     trace : List RegionNode -> RegionId -> Exposure -> ST s Exposure
@@ -1263,7 +1261,8 @@ common (Choice p a xs) (Choice q b ys) with (p == q) proof sameSource
   _ | True with (a == b) proof same
     _ | True = let CoversBoth z left right = common xs ys in
                CoversBoth (Choice p a z) (liftPath Refl Refl left)
-                 (liftPath (equalNatSound p q sameSource) (equalNatSound a b same) right)
+                 (liftPath (ordinalInjective (equalNatSound p.ordinal q.ordinal sameSource))
+                           (ordinalInjective (equalNatSound a.ordinal b.ordinal same)) right)
     _ | False = CoversBoth Anywhere (\_ => OpenPath) (\_ => OpenPath)
 common _ _ = CoversBoth Anywhere (\_ => OpenPath) (\_ => OpenPath)
 
@@ -1294,7 +1293,7 @@ coRejected key table (Choice p a xs) (Choice q b ys) (Branch found seen)
            (Follow left old) (Follow right new) with (q == p) proof equal
   _ | False = rewrite found in rewrite equal in Refl
   _ | True =
-    let same = trans (sym right) (trans (cong trace (equalNatSound q p equal)) left)
+    let same = trans (sym right) (trans (cong trace (ordinalInjective (equalNatSound q.ordinal p.ordinal equal))) left)
     in rewrite found in rewrite equal in rewrite same in
       coRejected (Just a) table xs ys seen old new
 
@@ -1368,7 +1367,7 @@ history r path = findOn path id
     findOn : (xs : List RegionId) -> (0 embed : Elem r xs -> Elem r path) -> History r path
     findOn [] _ = Unavailable
     findOn (a :: xs) embed with (r == a) proof eq
-      _ | True = Earlier (embed (replace {p = \v => Elem v (a :: xs)} (sym (equalNatSound r a eq)) Here))
+      _ | True = Earlier (embed (replace {p = \v => Elem v (a :: xs)} (sym (ordinalInjective (equalNatSound r.ordinal a.ordinal eq))) Here))
       _ | False = findOn xs (embed . There)
 
 0 noSibling : (r : RegionId) -> (path : List RegionId) -> Not (Elem r path) ->
@@ -1393,7 +1392,7 @@ indexSupply calls names links f = do
   nested <- newSTNatMap {a = List (FieldKey,Nat,Exposure)} cap
   children <- newSTNatMap height
   histories <- newSTNatMap height
-  paths <- newSTRef (the (SortedMap FieldKey Copies) Data.SortedMap.empty)
+  paths <- newSTRef (the (SortedMap (UOpId,Nat,Nat) Copies) Data.SortedMap.empty)
   retained <- newSTNatMap {a = List (RegionId,Nat)} cap
   offers <- newSTNatMap {a = Offers} cap
   copies <- newSTNatMap {a = Exposure} cap
@@ -1704,7 +1703,7 @@ indexSupply calls names links f = do
           forEachST (aliases n) (offer True n.home k)
 
   groups <- readSTRef links.uses
-  writeSTRef links.uses !(foldNatMap (\acc, v, g => case g of
+  writeSTRef links.uses !(foldIdMap (\acc, v, g => case g of
       Group [] _ _ _ Nothing => acc
       Group [] _ [] _ _ => acc
       Group [_] _ [] [] Nothing => acc
@@ -1775,7 +1774,7 @@ closeLoans links = do
           True <- isVisited links.retains x | False => seek rest (\p => embed (There p))
           pure (Just (Retains x (embed Here)))
 
-spread : STWorklist s VisitOnce -> STNatMap s (List Nat) -> ST s ()
+spread : STWorklist Nat s VisitOnce -> STNatMap s (List Nat) -> ST s ()
 spread jobs edges = drainVisitOnce jobs (\u => lookupNatMapOr edges u [] >>= pushAllWorklist jobs)
 
 -- Slots follow indexSlots. No node is kept alive by a diagnostic.

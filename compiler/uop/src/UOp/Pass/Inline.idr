@@ -36,7 +36,7 @@ import UOp.Types
 -- A retained constructor keeps its fields shared. Substituting a field
 -- into a remaining unique call would hide the parent from ownership analysis.
 preserveFieldOwners : STInlineEnv s -> BodyIndex s -> UOpNode -> UOpId ->
-                      Maybe PeelPlan -> ST s (Maybe PeelPlan)
+                      Maybe (PeelPlan UOpId) -> ST s (Maybe (PeelPlan UOpId))
 preserveFieldOwners env caller site arg plan@(Just (MkPeelPlan fields@(_ :: _) nodes _)) = do
   let exposed : Ty -> UOpId -> Bool
       exposed (TSum _) u = any ((== u) . fst) fields
@@ -52,7 +52,7 @@ preserveFieldOwners env caller site arg plan@(Just (MkPeelPlan fields@(_ :: _) n
     pure (if unique then plan else Nothing)) (pure plan)
 preserveFieldOwners _ _ _ _ plan = pure plan
 
-data Expansion = Body Bool | Arm Nat RegionId PeelPlan
+data Expansion = Body Bool | Arm Nat RegionId (PeelPlan UOpId)
 
 bound : BodyIndex s -> RegionNode -> UOpId -> ST s Bool
 bound scope root u = do
@@ -482,17 +482,17 @@ sweepCaller env i history sites = do
 
 record Supply (0 s : Type) where
   constructor Origins
-  nodes : STTable s UOpNode
-  values : STTable s Value
+  nodes : STMap UOpId s UOpNode
+  values : STMap UOpId s Value
   payloads : STVec s (Slots Value)
-  arrivals : STTable s (List UOpId)
+  arrivals : STMap UOpId s (List UOpId)
 
 -- The inlet of a join is the simultaneous assignment on every jump,
 -- including repeated uses of the same actual. Loop entry is different.
 -- An unrecognised or cyclic arrival contributes Unknown, never a seed.
-arrivalsAt : FnGraph -> ST s (STTable s (List UOpId))
+arrivalsAt : FnGraph -> ST s (STMap UOpId s (List UOpId))
 arrivalsAt g = do
-  incoming <- newSTTable 0
+  incoming <- newSTTable emptyBound
   whenST (any (\r => r.kind == RgnJoin && not (null r.args)) g.regions) (do
     joins <- newSTTable (regionCapacity g)
     forEachST g.regions (\r => whenST (r.kind == RgnJoin) (insertST joins r.rgnId r.args))
@@ -537,7 +537,7 @@ resolve ix (S depth) u = do
 -- single outside edge establishes its initial values. The induction step
 -- keeps precisely the formals preserved by every self edge, including
 -- ordinary non-tail recursion. A changed slot is unknown from the outset.
-inherit : FnGraph -> List Value -> STTable s Value -> ST s ()
+inherit : FnGraph -> List Value -> STMap UOpId s Value -> ST s ()
 inherit g args vs = do
   Just root <- pure (fastRootRegion g) | Nothing => pure ()
   forEachST (zip root.params args) (\(u, v) => insertST vs u v)
@@ -565,7 +565,7 @@ supplies env components = do
       whenJustST incoming (\args => inherit g args vs)
       atoms <- newSTRef (the (List KnownArm) [])
       tags <- newSTRef (the (SM.SortedMap UOpId Nat) SM.empty)
-      let value = resolve (Origins ns vs payloads arrivals) (S capacity)
+      let value = resolve (Origins ns vs payloads arrivals) (S capacity.size)
           observe : UOpId -> ST s ()
           observe u = value u >>= \v => case v of
             Cells _ c _ => modifySTRef tags (SM.insert u c)

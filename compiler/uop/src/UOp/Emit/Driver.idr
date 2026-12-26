@@ -714,7 +714,7 @@ claimFrames imports (Components _ _ names _) measured rows =
 -- trailing unsigned 32-bit countdown parameter checked for zero at entry, and
 -- that every external caller supplies a constant upper bound on that parameter.
 verifyBoundedCycleST : STVec s FnGraph -> Nat -> StrMap (Nat, Ty) -> STBitSet s ->
-                       STIdTable s (List Nat) -> List Nat -> STBitSet s -> ST s (Maybe Nat)
+                       STIdTable Nat s (List Nat) -> List Nat -> STBitSet s -> ST s (Maybe Nat)
 verifyBoundedCycleST fnVec fnCount slots tailCC callersOf part inside = do
   okRef <- newSTRef True
   budgetRef <- newSTRef (the Nat 0)
@@ -895,7 +895,7 @@ callsST g slots tailCC i f = do
     forEachST f.regions (\r => insertNatMap regions r.rgnId r)
     Just <$> computeFnRetRgnsST regions f.regions cap) (pure Nothing)
   caller <- testBitST tailCC i
-  defs <- newSTRef (the (Maybe (STNatMap s Definition)) Nothing)
+  defs <- newSTRef (the (Maybe (STMap UOpId s Definition)) Nothing)
   forEachST f.nodes (\nd => do
     let call = \name, isTail => case smLookup name slots of
           Nothing => writeSTRef g.failed (Just (lost (ErrTypeMismatch nd.nodeId (TCRUnknownCallee name))))

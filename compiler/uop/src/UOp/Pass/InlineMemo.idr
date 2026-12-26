@@ -18,9 +18,9 @@ import UOp.Types
 record Sites (0 s : Type) where
   constructor Indexed
   graph : FnGraph
-  nodes : STTable s UOpNode
-  blocks : STTable s RegionNode
-  uses : STTable s (List UOpId)
+  nodes : STMap UOpId s UOpNode
+  blocks : STMap RegionId s RegionNode
+  uses : STMap UOpId s (List UOpId)
   dag : Lazy Bool
 
 record Demand where

@@ -337,6 +337,7 @@ record Power where
   bit : UOpId
   count : BlockArg
   remaining : UOpId
+  finish : RegionId
 
 beginPower : Code s -> OrderedFold -> ST s Power
 beginPower c f = do
@@ -346,12 +347,12 @@ beginPower c f = do
   left <- freshArgST a (word u) Owned
   zero <- literal u 0
   more <- compareWords u AluNe left.argId zero
-  finish <- readSTRef a.nextRgn
+  finish <- allotST a.nextRgn
   putNodeST a (mkTermNode f.branch.nodeId u.home [more] (InstSwitch [(1,b.home)] finish)).node
   one <- literal b 1
   bit <- compareWords b AluNe !(binary b AluAnd left.argId one) zero
   rest <- binary b AluShrU left.argId one
-  pure (Squared bit left rest)
+  pure (Squared bit left rest finish)
 
 record Solution where
   constructor Solved
@@ -448,9 +449,8 @@ realize c f safe rows = do
       putRegionST a ({args := map (\(v,_,_) => v) state} f.header)
       arrive h (map (\(_,v,_) => v) state)
       putNodeST a (mkTermNode f.step.term r (map (\(_,_,v) => v) state) (InstJump h)).node
-      finish <- readSTRef a.nextRgn
-      jump <- appendFreshTermST a finish finals (InstJump e)
-      putRegionST a (MkRegionNode finish (Just h) RgnSwitchArm [] [] [] jump)
+      jump <- appendFreshTermST a p.finish finals (InstJump e)
+      putRegionST a (MkRegionNode p.finish (Just h) RgnSwitchArm [] [] [] jump)
   putRegionST a ({parent := Just c.home, kind := RgnJoin, args := f.header.args} f.observer)
   map Just (freezeFnArenaST a)
 
@@ -472,15 +472,15 @@ serial f =
   let g = f.source
       h = f.header.rgnId
       e = f.observer.rgnId
-      arm = regionCapacity g
-      jump = definitionCapacity g
+      (arm, _) = allot (regionCapacity g)
+      (jump, free) = allot (definitionCapacity g)
       state = f.state.index :: f.state.carried
       seeds = map (defId . seed) state
       current = map binder state
       capture = f.state.captures
       resolve = \u => fromMaybe u (SM.lookup u capture)
       updates = map (\l => resolve (defId l.update)) state
-      finals = bind (S jump) current
+      finals = bind free current
       exit = SM.fromList (zip (map argId current) (map argId finals))
       observe = \u => fromMaybe (resolve u) (SM.lookup u exit)
       node : UOpNode -> UOpNode
@@ -500,9 +500,9 @@ serial f =
   in { nodes := map node g.nodes ++ [stop]
      , regions := map region g.regions ++ [edge] } g
   where
-    bind : Nat -> List BlockArg -> List BlockArg
+    bind : Bound Definitions -> List BlockArg -> List BlockArg
     bind _ [] = []
-    bind p (a :: rest) = {argId := p} a :: bind (S p) rest
+    bind end (a :: rest) = let (u, next) = allot end in {argId := u} a :: bind next rest
 
 -- A half-open traversal with no carried state and a single raw store has
 -- the narrower Range ABI, provided every caller actually supplies zero.
@@ -519,7 +519,7 @@ storeRange f = do
       bodyId = step.rgnId
       done = f.observer
       exitId = done.rgnId
-      decl = definitionCapacity fg
+      (decl, _) = allot (definitionCapacity fg)
       iv = f.state.index.binder.argId
       next = defId f.state.index.update
       subst = \u => fromMaybe u (SM.lookup u f.state.captures)

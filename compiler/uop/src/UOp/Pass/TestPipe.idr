@@ -6,6 +6,7 @@ module UOp.Pass.TestPipe
 import Data.Bits
 import Data.List
 import UOp.Arena
+import UOp.Id.Numbered
 import UOp.Pass.ExpandReuse
 import UOp.Pass.Demand
 import UOp.Pass.Transition

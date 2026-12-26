@@ -27,33 +27,33 @@ import UOp.Arena
 
 %default total
 
--- Frozen O(1) dense Nat-keyed lookup table built via Linear.ST
+-- Frozen O(1) dense lookup table built via Linear.ST
 
-||| Frozen O(1) dense `Nat`-keyed lookup table built via `Linear.ST`.
+||| The key type says what the slots number.
 ||| Capacity lives once in the frozen 1D vector's `Extents`, so array length
 ||| and bounds check can never disagree.
 public export
-data DenseIndex : Type -> Type where
-  MkDenseIndex : {0 cap : Nat} -> (slots : Vector cap (Maybe a)) -> DenseIndex a
+data DenseIndex : Type -> Type -> Type where
+  MkDenseIndex : {0 cap : Nat} -> (slots : Vector cap (Maybe a)) -> DenseIndex k a
 
 public export
-denseLookup : Nat -> DenseIndex a -> Maybe a
+denseLookup : Key k => k -> DenseIndex k a -> Maybe a
 denseLookup k (MkDenseIndex slots) =
   case shape slots of
     [<cap] =>
-      case checkIndex cap k of
+      case checkIndex cap (slot k) of
         Just fi => slots !! [<fi]
         Nothing => Nothing
 
 public export
-denseFromKeyed : (a -> Nat) -> List a -> DenseIndex a
+denseFromKeyed : Key k => (a -> k) -> List a -> DenseIndex k a
 denseFromKeyed _ [] = MkDenseIndex (fill [<0] Nothing)
 denseFromKeyed keyOf xs =
-  let cap = foldl (\m, x => max m (S (keyOf x))) 0 xs
+  let cap = foldl (\m, x => max m (S (slot (keyOf x)))) 0 xs
       arr : Vector cap (Maybe a)
       arr = runST (\s => do
         a <- newSTArray {s} cap (the (Maybe a) Nothing)
-        _ <- forEachST xs (\x => writeSTArrayNat a (keyOf x) (Just x))
+        _ <- forEachST xs (\x => writeSTArrayNat a (slot (keyOf x)) (Just x))
         freezeSTArray a)
   in MkDenseIndex arr
 
@@ -836,7 +836,7 @@ record SumLayoutInfo where
   maxCellBytes  : Nat
   needsRC       : Bool
   ctors         : List CtorLayout
-  ctorIdx       : DenseIndex CtorLayout
+  ctorIdx       : DenseIndex Nat CtorLayout
   uniformCellBytes : Maybe Nat
   0 maxAligned8 : Aligned8 maxCellBytes
 

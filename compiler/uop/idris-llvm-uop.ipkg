@@ -24,6 +24,8 @@ modules
   , UOp.Switch
   , UOp.HashName
   , UOp.DisplayName
+  , UOp.Id
+  , UOp.Id.Numbered
   , UOp.Arena
   , UOp.Digits
   , UOp.Wire

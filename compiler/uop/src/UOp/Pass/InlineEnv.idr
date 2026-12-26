@@ -93,7 +93,7 @@ record STInlineEnv (0 s : Type) where
   fnByName      : StrMap Nat
   fixed         : STBitSet s
   retained      : STBitSet s
-  callCountTbl  : STTable s Nat
+  callCountTbl  : STNatMap s Nat
   infoTbl       : STTable s FnInlineInfo
   statsRef      : STRef s InlineStats
   optNotes       : OptNoteLog s
@@ -123,7 +123,7 @@ subCallCountsST env nds = targetsST env.fnByName nds (decCallCountST env)
 
 ||| The callees of every body, one entry per call.
 export
-callEdgesST : Nat -> STTable s FnGraph -> StrMap Nat -> ST s (STIdTable s (List Nat))
+callEdgesST : Nat -> STTable s FnGraph -> StrMap Nat -> ST s (STIdTable Nat s (List Nat))
 callEdgesST n fns names = do
   edges <- newSTIdTable n (the (List Nat) [])
   forRangeST 0 n (\i => whenJustST !(lookupST fns i) (\f =>
@@ -134,7 +134,7 @@ callEdgesST n fns names = do
 -- transitive caller may carry that obligation, even from an uncalled body.
 -- Verification roots do not fix an external ABI.
 export
-carriersST : (FnGraph -> Bool) -> STTable s FnGraph -> STIdTable s (List Nat) -> ST s (STBitSet s)
+carriersST : (FnGraph -> Bool) -> STTable s FnGraph -> STIdTable Nat s (List Nat) -> ST s (STBitSet s)
 carriersST asks fns edges = do
   callers <- newSTIdTable (idTableCap edges) (the (List Nat) [])
   reached <- newVisitWorklist (idTableCap edges)
@@ -147,7 +147,7 @@ carriersST asks fns edges = do
 -- Propagate obligations over every edge, including those through workers.
 -- Only original functions can independently require a generated body.
 -- Once reached, a worker keeps its proof obligations through compaction.
-rootWorklist : STInlineEnv s -> Nat -> ST s (STWorklist s VisitOnce)
+rootWorklist : STInlineEnv s -> Nat -> ST s (STWorklist Nat s VisitOnce)
 rootWorklist env roots = do
   live <- newVisitWorklist env.fnCount
   forRangeST 0 roots (\i => do
@@ -163,7 +163,7 @@ buildInitialEnvWithOptsST noteCfg prof allowRet mod sumTbl initial originals roo
   let nFns = length mod.fns
   (fnsTbl, fnByName) <- indexFnsST nFns mod.fns
   infoTbl  <- newSTTable nFns
-  ccTbl    <- newSTTable nFns
+  ccTbl    <- newSTNatMap nFns
   fixed    <- newSTBitSet nFns
   -- A specialized worker can disconnect its entire original call chain.
   -- Count edges and build the SCC graph from the same traversal, so those
@@ -239,7 +239,7 @@ cleanupAfterInlineST env fg = do
   (g6, _)    <- collapseBoolSwitchesST g5
   pure (conservativeDce g6, mCnt, j1 + j2)
 
-reachableST : Nat -> STTable s FnGraph -> StrMap Nat -> STWorklist s VisitOnce -> ST s (List FnGraph)
+reachableST : Nat -> STTable s FnGraph -> StrMap Nat -> STWorklist Nat s VisitOnce -> ST s (List FnGraph)
 reachableST fnCnt table names live = do
   drainVisitOnce live (\i => do
     Just fg <- lookupST table i | Nothing => pure ()

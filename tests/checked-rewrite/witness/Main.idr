@@ -197,7 +197,7 @@ runPureWitnesses = do
               && boundaryOfInstr (InstReset ReleaseFields) == Just BReset
               && boundaryOfInstr (InstReuse 0 0 RetagCell) == Just BReset
               && boundaryOfInstr (InstGuard GuardNonZero CrashDivisionByZero loc1) == Just BGuard
-              && boundaryOfInstr (InstMemoDelay True 1) == Just BSuspension
+              && boundaryOfInstr (InstMemoDelay True rootId) == Just BSuspension
               && boundaryOfInstr (InstMemoForce loc1) == Just BSuspension
               && isNothing (boundaryOfInstr (InstConst (CBits W64 Signed 0)))
   pF <- mkN "p_f"; pS <- mkN "p_S"; pZ <- mkN "p_Z"; pA <- mkN "p_a"; pB <- mkN "p_b"
@@ -330,7 +330,7 @@ runW5Rev revFn boolTy resRev = do
   let bRgn1 = enterArm bMid; grdEmitted = builderStepsRev bGrd1 /= builderStepsRev bMid
   liveB <- traverse (\bx => applyRewriteKernel ExprPos rsRev dummyHooks act0 siteOk bx emptyRewriteStats) [bIO1, bWait1, bExit1, bGrd1, bRgn1]
   stepB <- traverse (\ins => tryCheckedRewrite ExprPos rsRev dummyHooks (applyStepBoundary ins act0) siteOk bMid)
-             [InstDup, InstDrop DropFull, InstReset ReleaseFields, InstReuse 0 0 RetagCell, InstMemoDelay True 1, InstMemoForce (MkLoc "t" 2 5)]
+             [InstDup, InstDrop DropFull, InstReset ReleaseFields, InstReuse 0 0 RetagCell, InstMemoDelay True rootId, InstMemoForce (MkLoc "t" 2 5)]
   Right rAlt <- tryCheckedRewrite ExprPos rsRev dummyHooks act0 (MkRewriteSite fc0 revFn [eaBool] [uInner] (TSum 0)) bMid | Left _ => pure (Left "try_alt")
   Right rRep <- tryCheckedRewrite ExprPos rsRev dummyHooks act0 (MkRewriteSite fc0 revFn [eaInt] [uInner] TBig) bMid | Left _ => pure (Left "try_rep")
   Right rFake <- tryCheckedRewrite ExprPos rsRev dummyHooks act0 (MkRewriteSite fc0 fakeRev [eaInt] [uInner] (TSum 0)) bMid | Left _ => pure (Left "try_fake")

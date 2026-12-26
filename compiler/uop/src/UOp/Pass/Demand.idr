@@ -30,8 +30,8 @@ import UOp.Types
 public export
 record CallScope (0 s : Type) where
   constructor Indexed
-  nodes : STTable s UOpNode
-  uses : STIdTable s Nat
+  nodes : STMap UOpId s UOpNode
+  uses : STIdTable UOpId s Nat
 
 export indexScope : FnGraph -> ST s (CallScope s)
 indexScope f = pure (Indexed !(loadNodeTblST f.nodes) !(countNodeUsesTableST (definitionCapacity f) f.nodes))
@@ -45,13 +45,13 @@ export singleProducer : CallScope s -> UOpNode -> UOpId -> ST s (Maybe (UOpNode,
 singleProducer scope site u = do
   Just first <- lookupST scope.nodes u | Nothing => pure Nothing
   InstCall name <- pure first.instr | _ => pure Nothing
-  1 <- readIdTableOr scope.uses u 0 | _ => pure Nothing
+  Just 1 <- readIdTable scope.uses u | _ => pure Nothing
   pure (if first.home == site.home then Just (first, name) else Nothing)
 public export
 record CallEdits (0 s : Type) where
   constructor Revisions
-  changes : STTable s UOpNode
-  removed : STBitSet s
+  changes : STMap UOpId s UOpNode
+  removed : STSet UOpId s
   changed : STRef s Bool
 export callEdits : FnGraph -> ST s (CallEdits s)
 callEdits f = let cap = definitionCapacity f in pure (Revisions !(newSTTable cap) !(newSTBitSet cap) !(newSTRef False))
@@ -231,7 +231,7 @@ unboxFnST zSums tbl fg = do
     emptyRm <- isEmptyST removed; emptyUn <- isEmptyST unsched
     nds <- mapListST (\nd => case !(lookupST constRepl nd.nodeId) of
       Just cv => pure (mkPureNode nd.nodeId (constTy cv) nd.home [] (InstConst cv)).node
-      Nothing => map (withNodeTyAndSrc (rewriteTy tbl nd.ty) nd) (ifST emptyRm (pure (sameSrc nd.src)) (remapSrcM (resolveSubstST cap subst) nd.src))) fg.nodes
+      Nothing => map (withNodeTyAndSrc (rewriteTy tbl nd.ty) nd) (ifST emptyRm (pure (sameSrc nd.src)) (remapSrcM (resolveSubstST cap.size subst) nd.src))) fg.nodes
     let out = { nodes := nds } typed
     ifST (emptyRm && emptyUn) (pure (Right out)) $ compactFnGraphCheckedST out removed !(newSTBitSet (regionCapacity fg)) (testBitST unsched)
 
@@ -319,20 +319,20 @@ record FnSummary (0 fs : List FnGraph) (0 n : Nat) where
 slotOf : {0 fs : List FnGraph} -> (n : Nat) -> Nat -> Maybe (FnSlot fs n)
 slotOf n i = case choose (i < n) of Left lt => Just (MkFnSlot i (ltOpReflectsLT i n lt)); Right _ => Nothing
 indexInventoryST : (n : Nat) -> (fs : List FnGraph) -> (0 _ : length fs = n) -> ST s (STArray s n FnGraph, StrMap (FnSlot fs n), List (FnSlot fs n))
-indexInventoryST n fs lenEq = newSTArray n (MkFnGraph "" TUnit 0 [] []) >>= (\arr => go arr 0 fs lenEq smEmpty []) where
+indexInventoryST n fs lenEq = newSTArray n (MkFnGraph "" TUnit rootId [] []) >>= (\arr => go arr 0 fs lenEq smEmpty []) where
   go : STArray s n FnGraph -> (i : Nat) -> (xs : List FnGraph) -> (0 ok : i + length xs = n) -> StrMap (FnSlot fs n) -> List (FnSlot fs n) -> ST s (STArray s n FnGraph, StrMap (FnSlot fs n), List (FnSlot fs n))
   go a _ [] _ m sl = pure (a, m, reverse sl)
   go a i (f :: xs) eq m sl = let 0 nxt = trans (plusSuccRightSucc i (length xs)) eq in let s = MkFnSlot i (replace {p = LTE (S i)} nxt (lteAddRight (S i))) in
     writeSTArray a s.slot {ok = s.inBounds} f >> go a (S i) xs nxt (smInsert f.fnName s m) (s :: sl)
 
-reuseDominatedFnST : STArray s n FnStatus -> FnSummary fs n -> FnGraph -> ST s (Either VerifyError (FnGraph, Maybe (STBitSet s)))
+reuseDominatedFnST : STArray s n FnStatus -> FnSummary fs n -> FnGraph -> ST s (Either VerifyError (FnGraph, Maybe (STSet UOpId s)))
 reuseDominatedFnST status sm fg = do
   safeCalls@(_ :: _ :: _) <- ifST (case sm.directCalls of _ :: _ :: _ => True; _ => False) (filterListST (\(_, d) => map (\case FnUnsafe => False; _ => True) (readSTArray status d.slot {ok = d.inBounds})) sm.directCalls) (pure []) | _ => pure (Right (fg, Nothing))
   let cap = definitionCapacity fg; rLim = S (length fg.regions)
   nTbl <- loadNodeTblST fg.nodes; rTbl <- loadRgnTblST fg.regions; subst <- newSTTable cap; removed <- newSTBitSet cap; reuseCallee <- newSTTable cap
   forEachST safeCalls (\(u, d) => insertST reuseCallee u d)
   let argKey : UOpId -> ST s (Either UOpId ConstVal)
-      argKey u = resolveSubstST cap subst u >>= (\ru => pure $ maybe (Left ru) (\nd => case nd.instr of InstConst cv => Right cv; _ => Left ru) !(lookupST nTbl ru))
+      argKey u = resolveSubstST cap.size subst u >>= (\ru => pure $ maybe (Left ru) (\nd => case nd.instr of InstConst cv => Right cv; _ => Left ru) !(lookupST nTbl ru))
       noBarrierSub : Nat -> RegionId -> ST s Bool
       noBarrierSub Z _ = pure False
       noBarrierSub (S k) rid = maybe (pure False) (\rn =>
@@ -363,10 +363,10 @@ reuseDominatedFnST status sm fg = do
         forEachST decls (\c => whenJustST !(lookupST rTbl c) (\crn => walk k c (if crn.kind == RgnJoin && passJoin c then avEnd else []))))
   walk rLim fg.root []
   ifST !(isEmptyST removed) (pure (Right (fg, Nothing))) $ do
-    nds <- mapListST (\nd => map (withNodeSrc nd) (remapSrcM (resolveSubstST cap subst) nd.src)) fg.nodes
+    nds <- mapListST (\nd => map (withNodeSrc nd) (remapSrcM (resolveSubstST cap.size subst) nd.src)) fg.nodes
     map (map (\fg1 => (fg1, Just removed))) (compactFnGraphCheckedST ({ nodes := nds } fg) removed !(newSTBitSet (regionCapacity fg)) (\_ => pure False))
 
-shareSelfRecST : (Ty -> Bool) -> STArray s n FnStatus -> (String -> WorkerName) -> FnSlot fs n -> FnSummary fs n -> FnGraph -> Maybe (STBitSet s) -> ST s (Either VerifyError (FnGraph, Maybe FnGraph))
+shareSelfRecST : (Ty -> Bool) -> STArray s n FnStatus -> (String -> WorkerName) -> FnSlot fs n -> FnSummary fs n -> FnGraph -> Maybe (STSet UOpId s) -> ST s (Either VerifyError (FnGraph, Maybe FnGraph))
 shareSelfRecST safe status checkName self sm fg mRemoved = do
   let skip = pureST {s} (the (Either VerifyError (FnGraph, Maybe FnGraph)) (Right (fg, Nothing)))
   Just root <- pure (if sm.hasSelf && not sm.hasBar && not (isSuffixOf "__d" fg.fnName) && not (hasUniqueSumParam fg) && acyclicTransfers fg
@@ -397,21 +397,21 @@ shareSelfRecST safe status checkName self sm fg mRemoved = do
       pick _ _ = Nothing
   Just (c, mJoin) <- pure (pick fg.nodes callReus) | Nothing => skip
   NameFresh wName <- pure (checkName (fg.fnName ++ "__d")) | NameTaken => skip
-  let cap = definitionCapacity fg; retarget = \v, nd => if isSelf nd then retargetCall nd wName (nd.src ++ [v]) else nd
-      wNodes = map (\nd => let n1 = retarget cap nd in withNodeSrc n1 (remapSrc (\u => if u == c.nodeId then cap else u) n1.src)) fg.nodes
-      wRgns = map (\r => if r.rgnId == fg.root then { args $= (++ [MkBlockArg cap c.ty Owned]) } r else r) fg.regions
-  wRm <- newSTBitSet (S cap); setBitST wRm c.nodeId
+  let (extra, wCap) = allot (definitionCapacity fg); retarget = \v, nd => if isSelf nd then retargetCall nd wName (nd.src ++ [v]) else nd
+      wNodes = map (\nd => let n1 = retarget extra nd in withNodeSrc n1 (remapSrc (\u => if u == c.nodeId then extra else u) n1.src)) fg.nodes
+      wRgns = map (\r => if r.rgnId == fg.root then { args $= (++ [MkBlockArg extra c.ty Owned]) } r else r) fg.regions
+  wRm <- newSTBitSet wCap; setBitST wRm c.nodeId
   Right worker <- compactFnGraphCheckedST (MkFnGraph wName fg.retTy fg.root wNodes wRgns) wRm !(newSTBitSet (regionCapacity fg)) (\_ => pure False) | Left err => pure (Left err)
   case mJoin of
     Nothing => pure (Right ({ nodes $= map (\nd => if isSelf nd && domSelf c nd then retarget c.nodeId nd else nd) } fg, Just worker))
     Just (jr, jArgs) => do
       let jNodes = filter (\n => n.home == jr.rgnId) fg.nodes
-          (idMap, _) = foldl (\(m, nxt), nd => (SM.insert nd.nodeId nxt m, S nxt)) (SM.fromList (zip (map argId jr.args) jArgs), cap) jNodes
+          (idMap, end) = foldl (\(m, nxt), nd => let (u, rest) = allot nxt in (SM.insert nd.nodeId u m, rest)) (SM.fromList (zip (map argId jr.args) jArgs), definitionCapacity fg) jNodes
           sub = \u => fromMaybe u (SM.lookup u idMap)
           cloned = map (\nd => let nd' = relabelNode (sub nd.nodeId) c.home nd (remapSrc sub nd.src) in if isSelf nd then retargetCall nd' wName (nd'.src ++ [c.nodeId]) else nd') jNodes
           fgRgns = map (\r => if r.rgnId == c.home then { stmts $= (++ map sub jr.stmts), term := sub jr.term } r else r) fg.regions
       Just home <- pure (SM.lookup c.home rMap) | Nothing => pure (Left (ErrMissingRegion c.home))
-      rmE <- newSTBitSet (S (cap + length jNodes)); setBitST rmE home.term
+      rmE <- newSTBitSet end; setBitST rmE home.term
       map (map (\fg1 => (fg1, Just worker))) (compactFnGraphCheckedST ({ nodes := fg.nodes ++ cloned, regions := fgRgns } fg) rmE !(newSTBitSet (regionCapacity fg)) (\_ => pure False))
 
 runDemand : UIRModule -> Either VerifyError Demands

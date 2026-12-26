@@ -12,6 +12,7 @@ import UOp.Bits
 import UOp.Check
 import UOp.Eval
 import UOp.ExtSym
+import UOp.Id.Numbered
 import UOp.Op
 import UOp.TargetProofs
 import UOp.Typed
@@ -59,16 +60,16 @@ fnRoot args ss t = MkRegionNode 0 Nothing RgnFnBody args [] ss t
 swArm : RegionId -> RegionId -> List UOpId -> UOpId -> RegionNode
 swArm r p ss t = MkRegionNode r (Just p) RgnSwitchArm [] [] ss t
 
-wrapParen : UOpId -> RegionId -> String -> String -> UOpId -> List UOpNode
+wrapParen : Nat -> RegionId -> String -> String -> UOpId -> List UOpNode
 wrapParen base r l rS mid =
-  [ cStr base r l, cStr (base + 1) r rS
-  , catStr (base + 2) r [base, mid, base + 1], retN (base + 3) r (base + 2) ]
+  [ cStr (idAt base) r l, cStr (idAt (base + 1)) r rS
+  , catStr (idAt (base + 2)) r [idAt base, mid, idAt (base + 1)], retN (idAt (base + 3)) r (idAt (base + 2)) ]
 
-swRecHead : UOpId -> UOpId -> UOpNode -> UOpId -> List UOpNode
+swRecHead : Nat -> UOpId -> UOpNode -> Nat -> List UOpNode
 swRecHead eq0 nArg baseTerm sub0 =
-  [ cI64 eq0 0 0, bindNode (eq0 + 1) TBool 0 [nArg, eq0] (InstAlu AluEq)
-  , (mkTermNode (eq0 + 2) 0 [eq0 + 1] (InstSwitch [(1, 1)] 2)).node, baseTerm
-  , cI64 sub0 2 1, bindNode (sub0 + 1) i64Ty 2 [nArg, sub0] (InstAlu AluSub) ]
+  [ cI64 (idAt eq0) 0 0, bindNode (idAt (eq0 + 1)) TBool 0 [nArg, idAt eq0] (InstAlu AluEq)
+  , (mkTermNode (idAt (eq0 + 2)) 0 [idAt (eq0 + 1)] (InstSwitch [(1, 1)] 2)).node, baseTerm
+  , cI64 (idAt sub0) 2 1, bindNode (idAt (sub0 + 1)) i64Ty 2 [nArg, idAt sub0] (InstAlu AluSub) ]
 
 mkGuardLeafMod : UIRModule
 mkGuardLeafMod =
@@ -348,6 +349,9 @@ mkIfConvMinMod =
         , retN 4 1 0, retN 5 2 1 ]
         [ fnRoot twoInts [] 3, swArm 1 0 [] 4, swArm 2 0 [] 5 ]
   in MkUIRModule fg.fnName [] [] [fg]
+
+-- From here on a literal is a count.
+%hide UOp.Id.Numbered.fromInteger
 
 -- Follow the wrapper's call. The worker's generated name is immaterial.
 writer : UIRModule -> (StrWriterStats -> Nat) -> Nat -> List Val -> String -> Tested String

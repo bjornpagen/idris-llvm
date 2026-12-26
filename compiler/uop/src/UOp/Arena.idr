@@ -25,18 +25,11 @@ import UOp.Module
 import UOp.Op
 import UOp.Typed
 import UOp.Types
+import public UOp.Id
 import public UOp.Switch
 
 %hide Linear.Notation.(.)
 %default total
-
-public export
-UOpId : Type
-UOpId = Nat
-
-public export
-RegionId : Type
-RegionId = Nat
 
 -- A reset either releases the old payload or transfers ownership of
 -- its tracked fields to the projections named after the cell operand.
@@ -830,8 +823,8 @@ isGpuKernelFn fg = any global fg.nodes
       _ => False
 
 public export
-regionCapacity : FnGraph -> Nat
-regionCapacity fg = foldl (\m, r => max m (S r.rgnId)) (S fg.root) fg.regions
+regionCapacity : FnGraph -> Bound Regions
+regionCapacity fg = spanning (.rgnId) (widen emptyBound fg.root) fg.regions
 
 public export
 foldDefinitions : (a -> UOpId -> Ty -> a) -> a -> FnGraph -> a
@@ -840,8 +833,8 @@ foldDefinitions step z g =
         (foldl (\n, u => step n u.nodeId u.ty) z g.nodes) g.regions
 
 public export
-definitionCapacity : FnGraph -> Nat
-definitionCapacity = foldDefinitions (\n, u, _ => max n (S u)) 0
+definitionCapacity : FnGraph -> Bound Definitions
+definitionCapacity = foldDefinitions (\end, u, _ => widen end u) emptyBound
 
 ||| A pure polymorphic linear identity (`the`, `replace`, `assert_total`,
 ||| `assert_smaller`, `rewrite__impl`) has no body statements or nested
@@ -1221,18 +1214,18 @@ popScope (_ :: rest) = rest
 
 export
 data BuildState : Type where
-  MkBuildState : (nextNode : UOpId) -> (nextRgn : RegionId) ->
+  MkBuildState : (nodeEnd : Bound Definitions) -> (rgnEnd : Bound Regions) ->
                  (nodesRev : List UOpNode) -> (rgnsRev : List RegionNode) ->
                  (scopes : ScopedTable) -> BuildState
 
 namespace BuildState
   public export
   (.nextNode) : BuildState -> UOpId
-  (.nextNode) (MkBuildState nn _ _ _ _) = nn
+  (.nextNode) (MkBuildState nn _ _ _ _) = fst (allot nn)
 
   public export
   (.nextRgn) : BuildState -> RegionId
-  (.nextRgn) (MkBuildState _ nr _ _ _) = nr
+  (.nextRgn) (MkBuildState _ nr _ _ _) = fst (allot nr)
 
   public export
   (.nodesRev) : BuildState -> List UOpNode
@@ -1246,13 +1239,18 @@ namespace BuildState
   (.scopes) : BuildState -> ScopedTable
   (.scopes) (MkBuildState _ _ _ _ sc) = sc
 
+||| The region of a function body is the first to be numbered.
+public export
+rootId : RegionId
+rootId = fst (allot emptyBound)
+
 public export
 initBuild : BuildState
-initBuild = MkBuildState 0 0 [] [] emptyScopes
+initBuild = MkBuildState emptyBound emptyBound [] [] emptyScopes
 
 public export
 bumpNextNode : BuildState -> BuildState
-bumpNextNode (MkBuildState nn nr ns rs sc) = MkBuildState (S nn) nr ns rs sc
+bumpNextNode (MkBuildState nn nr ns rs sc) = MkBuildState (snd (allot nn)) nr ns rs sc
 
 public export
 setScopes : ScopedTable -> BuildState -> BuildState
@@ -1260,7 +1258,7 @@ setScopes sc (MkBuildState nn nr ns rs _) = MkBuildState nn nr ns rs sc
 
 public export
 enterRegionWithScopes : ScopedTable -> BuildState -> BuildState
-enterRegionWithScopes sc' (MkBuildState nn nr ns rs _) = MkBuildState nn (S nr) ns rs sc'
+enterRegionWithScopes sc' (MkBuildState nn nr ns rs _) = MkBuildState nn (snd (allot nr)) ns rs sc'
 
 public export
 finishRegionWithScopes : ScopedTable -> RegionNode -> BuildState -> BuildState
@@ -1289,13 +1287,13 @@ public export
 allocNode : Ty -> RegionId -> (ss : List UOpId) -> (ins : Instruction) ->
             {auto 0 arity : Fits ins ss} -> BuildState -> (UOpId, BuildState)
 allocNode t r ss ins {arity} (MkBuildState nn nr ns rs sc) =
-  (nn, MkBuildState (S nn) nr (allocatedNode nn t r ss ins {arity} :: ns) rs sc)
+  let (u, end) = allot nn in (u, MkBuildState end nr (allocatedNode u t r ss ins {arity} :: ns) rs sc)
 
 emitConsed : RegionId -> PureKey -> BuildState -> (UOpId, Bool, BuildState)
-emitConsed r key st@(MkBuildState u nr ns rs sc) = case lookupScope key sc of
+emitConsed r key st@(MkBuildState nn nr ns rs sc) = case lookupScope key sc of
   Just hit => (hit, False, st)
   Nothing =>
-    (u, False, MkBuildState (S u) nr (recipeNode u r key :: ns) rs (insertScope key u sc))
+    let (u, end) = allot nn in (u, False, MkBuildState end nr (recipeNode u r key :: ns) rs (insertScope key u sc))
 
 -- Erased observation lemmas for sealed `BuildState` steps (zero access to `MkBuildState`).
 public export
@@ -1308,7 +1306,7 @@ isolatedRegionScopesEmpty (MkBuildState _ _ _ _ _) = Refl
 
 export
 0 bumpNextNodeEq : (st : BuildState) ->
-                   ((bumpNextNode st).nextNode = S st.nextNode,
+                   ((bumpNextNode st).nextNode.ordinal = S st.nextNode.ordinal,
                     (bumpNextNode st).nextRgn = st.nextRgn,
                     (bumpNextNode st).nodesRev = st.nodesRev,
                     (bumpNextNode st).rgnsRev = st.rgnsRev,
@@ -1319,7 +1317,7 @@ export
 0 allocNodeEq : (t : Ty) -> (r : RegionId) -> (ss : List UOpId) -> (ins : Instruction) ->
                 {auto 0 arity : Fits ins ss} -> (st : BuildState) ->
                 (fst (allocNode t r ss ins {arity} st) = st.nextNode,
-                 (snd (allocNode t r ss ins {arity} st)).nextNode = S st.nextNode,
+                 (snd (allocNode t r ss ins {arity} st)).nextNode.ordinal = S st.nextNode.ordinal,
                  (snd (allocNode t r ss ins {arity} st)).nextRgn = st.nextRgn,
                  (snd (allocNode t r ss ins {arity} st)).nodesRev = allocatedNode st.nextNode t r ss ins {arity} :: st.nodesRev,
                  (snd (allocNode t r ss ins {arity} st)).rgnsRev = st.rgnsRev,
@@ -1329,14 +1327,14 @@ allocNodeEq _ _ _ _ (MkBuildState _ _ _ _ _) = (Refl, Refl, Refl, Refl, Refl, Re
 export
 0 enterRegionWithEq : (sc' : ScopedTable) -> (st : BuildState) ->
                       ((enterRegionWithScopes sc' st).nextNode = st.nextNode,
-                       (enterRegionWithScopes sc' st).nextRgn = S st.nextRgn,
+                       (enterRegionWithScopes sc' st).nextRgn.ordinal = S st.nextRgn.ordinal,
                        (enterRegionWithScopes sc' st).nodesRev = st.nodesRev,
                        (enterRegionWithScopes sc' st).rgnsRev = st.rgnsRev,
                        (enterRegionWithScopes sc' st).scopes = sc')
 enterRegionWithEq _ (MkBuildState _ _ _ _ _) = (Refl, Refl, Refl, Refl, Refl)
 
 export
-0 initBuildNextRgn : UOp.Arena.initBuild.nextRgn = 0
+0 initBuildNextRgn : UOp.Arena.initBuild.nextRgn = UOp.Arena.rootId
 initBuildNextRgn = Refl
 
 export
@@ -1345,7 +1343,7 @@ initBuildRgns = Refl
 
 export
 0 enterRegionNextRgn : (sc' : ScopedTable) -> (st : BuildState) ->
-                       (enterRegionWithScopes sc' st).nextRgn = S st.nextRgn
+                       (enterRegionWithScopes sc' st).nextRgn.ordinal = S st.nextRgn.ordinal
 enterRegionNextRgn _ (MkBuildState _ _ _ _ _) = Refl
 
 export
@@ -1371,7 +1369,7 @@ export
 0 onRecipeState : (r : RegionId) -> (k : PureKey) -> (st : BuildState) ->
                   (p : BuildState -> Type) -> p st ->
                   ((st1 : BuildState) ->
-                    st1.nextNode = S st.nextNode ->
+                    st1.nextNode.ordinal = S st.nextNode.ordinal ->
                     st1.nextRgn = st.nextRgn ->
                     st1.nodesRev = recipeNode st.nextNode r k :: st.nodesRev ->
                     st1.rgnsRev = st.rgnsRev ->
@@ -1380,7 +1378,7 @@ export
                   p (recipeState r k st)
 onRecipeState r k (MkBuildState nn nr ns rs sc) p hit miss with (lookupScope k sc)
   _ | Just _ = hit
-  _ | Nothing = miss (MkBuildState (S nn) nr (recipeNode nn r k :: ns) rs (insertScope k nn sc)) Refl Refl Refl Refl Refl
+  _ | Nothing = miss (MkBuildState (snd (allot nn)) nr (recipeNode (fst (allot nn)) r k :: ns) rs (insertScope k (fst (allot nn)) sc)) Refl Refl Refl Refl Refl
 
 public export
 scheduledResult : (UOpId, BuildState) -> (UOpId, Bool, BuildState)
@@ -1714,13 +1712,12 @@ mutual
 public export
 lowerToArena : TypedFn tenv sigs cenv ph -> FnGraph
 lowerToArena fn =
-  let rid : RegionId = 0
-      st0 = enterRegionState initBuild
+  let st0 = enterRegionState initBuild
       (pIds, pEnv, st1) = allocParamsEnv fn.params st0
-      (bStmts, bTerm, st2) = lowerRegionBody rid ENil ENil pEnv [] fn.body st1
-      rNode = regionFromSpine rid Nothing RgnFnBody pIds bStmts bTerm
+      (bStmts, bTerm, st2) = lowerRegionBody rootId ENil ENil pEnv [] fn.body st1
+      rNode = regionFromSpine rootId Nothing RgnFnBody pIds bStmts bTerm
       st3 = finishRegionState rNode st2
-  in MkFnGraph fn.fnName fn.retTy rid (reverse st3.nodesRev) (reverse st3.rgnsRev)
+  in MkFnGraph fn.fnName fn.retTy rootId (reverse st3.nodesRev) (reverse st3.rgnsRev)
 
 -- Lookup helpers
 
@@ -2070,19 +2067,19 @@ defId (Result n) = n.nodeId
 
 -- Both indices use the number of definitions as the extent. A sparse
 -- identifier can add a binding but can never increase that extent.
-record ById a where
+record ById k a where
   constructor Indexed
   count : Nat
   slots : Vector count (Maybe a)
-  high  : SM.SortedMap UOpId a
+  high  : SM.SortedMap k a
 
-atId : UOpId -> ById a -> Maybe a
-atId k (Indexed n slots high) = case checkIndex n k of
+atId : Key k => k -> ById k a -> Maybe a
+atId k (Indexed n slots high) = case checkIndex n (slot k) of
   Just i => index1 slots i
   Nothing => SM.lookup k high
 
 NodeMap : Type
-NodeMap = ById Definition
+NodeMap = ById UOpId Definition
 
 nodeAt : UOpId -> NodeMap -> Maybe UOpNode
 nodeAt k nodes = case atId k nodes of
@@ -2330,7 +2327,7 @@ buildNodeMap fg size _ =
     fill n [] [] [] high arr = case LArray.freeze arr of
       MkBang slots => MkBang (Right (Indexed n slots high))
     fill n ns rs (v :: pending) high arr =
-      let k = defId v in case checkIndex n k of
+      let k = defId v in case checkIndex n k.ordinal of
         Just i => case LArray.exchange arr [<i] (Just v) of
           Just _ # next => reject k next
           Nothing # next => fill n ns rs pending high next
@@ -2403,7 +2400,7 @@ acyclicTransfers fg = isJust $ do
 -- establishes uniqueness, distinguishes scheduled scalars from recipes,
 -- and supplies the lexical limits of statement-owned bodies.
 Positions : Type
-Positions = ById Nat
+Positions = ById UOpId Nat
 
 positions : Nat -> List RegionNode -> Either VerifyError Positions
 positions n rs = unrestricted (LArray.withArray [<n] Nothing (fill n rs [] 0 SM.empty))
@@ -2414,7 +2411,7 @@ positions n rs = unrestricted (LArray.withArray [<n] Nothing (fill n rs [] 0 SM.
     fill n [] [] _ high arr = case LArray.freeze arr of
       MkBang slots => MkBang (Right (Indexed n slots high))
     fill n (r :: rs) [] _ high arr = fill n rs r.stmts 0 high arr
-    fill n rs (u :: us) i high arr = case checkIndex n u of
+    fill n rs (u :: us) i high arr = case checkIndex n u.ordinal of
       Just k => case LArray.exchange arr [<k] (Just i) of
         Just _ # next => reject u next
         Nothing # next => fill n rs us (S i) high next
@@ -2475,11 +2472,14 @@ lookupCallee name (MkCallees tbl) = SM.lookup (hashName name) tbl
 insertCallee : FnSig -> Callees -> Callees
 insertCallee sig (MkCallees tbl) = MkCallees (SM.insert (hashName sig.fnName) sig tbl)
 
+SumFields : Type
+SumFields = ById Nat (Ranked (Ranked Ty))
+
 export
 record VerifyIndex where
   constructor MkVerifyIndex
   callees : Callees
-  sumFields : ById (Ranked (Ranked Ty))
+  sumFields : SumFields
   families : ClosureTable
   externals : RustRegistry
 
@@ -2505,14 +2505,14 @@ declaredTy ix t = case inspectTy (Undeclared (< rankCount ix.families)) declared
 
 -- Only the sum identifiers may be sparse. As for definitions, size
 -- the dense prefix by population and preserve all higher identifiers.
-buildSums : List (Nat, List (List Ty)) -> Either VerifyError (ById (Ranked (Ranked Ty)))
+buildSums : List (Nat, List (List Ty)) -> Either VerifyError SumFields
 buildSums sums =
   let n = length sums
   in unrestricted (LArray.withArray [<n] Nothing (fill n sums SM.empty))
   where
     fill : (n : Nat) -> List (Nat, List (List Ty)) -> SM.SortedMap Nat (Ranked (Ranked Ty)) ->
            (1 arr : LArray [<n] (Maybe (Ranked (Ranked Ty)))) ->
-           !* (Either VerifyError (ById (Ranked (Ranked Ty))))
+           !* (Either VerifyError SumFields)
     fill n [] high arr = case LArray.freeze arr of
       MkBang slots => MkBang (Right (Indexed n slots high))
     fill n ((sid, cs) :: rest) high arr =
@@ -2525,7 +2525,7 @@ buildSums sums =
           Just _ => reject arr
       where
         reject : (1 xs : LArray [<n] (Maybe (Ranked (Ranked Ty)))) ->
-                 !* (Either VerifyError (ById (Ranked (Ranked Ty))))
+                 !* (Either VerifyError SumFields)
         reject xs = case LArray.freeze xs of
           MkBang _ => MkBang (Left (ErrDuplicateSum sid))
 
@@ -2537,7 +2537,7 @@ buildSigs signature acc (d :: rest) =
     Nothing => buildSigs signature (insertCallee sig acc) rest
 
 finishIndex : RustRegistry -> List (Nat, List (List Ty)) -> ClosEnv ->
-              ById (Ranked (Ranked Ty)) -> Either VerifyError Callees ->
+              SumFields -> Either VerifyError Callees ->
               Either VerifyError VerifyIndex
 finishIndex imports sums closures fields signatures = do
   sigs <- signatures
@@ -2763,7 +2763,7 @@ excludesZero (LiteralBits w n) ok eq Refl =
   in absurd (replace {p = \v => not (v == the Integer 0) = True} (sym eq) bad)
 excludesZero PassedNonZero _ ok eq = ok eq
 excludesZero (SelectedArm cases def arm) ok eq Refl =
-  UOp.Switch.apart (dispatch 0 cases def) arm ok eq
+  UOp.Switch.apart (dispatch 0 cases def).ordinal arm.ordinal ok (cong (.ordinal) eq)
 
 -- A guard establishes its own result. A literal establishes precisely
 -- those unary checks justified by its represented value.
@@ -3629,6 +3629,7 @@ data OwnershipError
   | ErrDropTokenNotNonNull UOpId UOpId | ErrUnshareOnKnownUnique UOpId UOpId | ErrUnshareNotShared UOpId UOpId
   | ErrReuseKnownNonNullBadTok UOpId UOpId
   | ErrUnverifiedCredit UOpId CreditFailure
+  | ErrUnverifiedEntry RegionId CreditFailure
 
 public export
 Eq OwnershipError where
@@ -3647,6 +3648,7 @@ Eq OwnershipError where
   ErrUnshareNotShared x y == ErrUnshareNotShared a b = x == a && y == b
   ErrReuseKnownNonNullBadTok x y == ErrReuseKnownNonNullBadTok a b = x == a && y == b
   ErrUnverifiedCredit x y == ErrUnverifiedCredit a b = x == a && y == b
+  ErrUnverifiedEntry x y == ErrUnverifiedEntry a b = x == a && y == b
   _ == _ = False
 
 public export
@@ -3667,6 +3669,7 @@ Show OwnershipError where
   show (ErrUnshareNotShared u c) = "drop.unshare v" ++ show u ++ " lacks sharing evidence for v" ++ show c
   show (ErrReuseKnownNonNullBadTok u t) = "reuse[nonnull] v" ++ show u ++ " non-proven v" ++ show t
   show (ErrUnverifiedCredit u why) = "unverified credit at v" ++ show u ++ " " ++ show why
+  show (ErrUnverifiedEntry r why) = "unverified credit at r" ++ show r ++ " " ++ show why
 
 ||| Linkage certifies the exact signatures and graph list. Entry selection
 ||| is specific to an executable or library and is checked by admitSource.

@@ -17,10 +17,6 @@ raise one.
 
 ## Open
 
-1. **Nominal ids.** `UOpId` and `RegionId` in `UOp/Arena.idr` are transparent
-   aliases of `Nat`, so an instruction, a region and a plain number can be
-   confused. Make each its own type. These are the last two aliases the bounds
-   check allows.
 2. **Function references.** `InstCall`, `InstTailCall`, `FnGraph.fnName` and
    `UIRModule.entryName` hold `String`. Replace them with an index into the
    module's function table.

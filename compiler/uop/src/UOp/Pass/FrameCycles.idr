@@ -11,6 +11,7 @@ import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
+import Data.Vect
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
@@ -139,7 +140,7 @@ buildEntryWrapperST m = do
   initArg <- case m.loopInit of
     Nothing => pure (the (List UOpId) [])
     Just iCv => do
-      ic <- appendFreshPureST arena (constTy iCv) 0 [] (InstConst iCv)
+      ic <- appendFreshPureST arena (constTy iCv) rootId [] (InstConst iCv)
       pure [ic]
   (call, loads) <- callWorkerST arena m initArg
   pure (!(freezeFnArenaST arena), call, loads)
@@ -153,10 +154,10 @@ buildFastTrampolineST : SccMember -> ST s FnGraph
 buildFastTrampolineST m = do
   arena <- newEmptyFnArenaST m.origName (resultType m.result)
   params <- frameArgsST arena m.origParams
-  cId <- appendFreshPureST arena (TInt W32 Unsigned) 0 []
+  cId <- appendFreshPureST arena (TInt W32 Unsigned) rootId []
            (InstConst (CBits W32 Unsigned (maskBits W32 (cast nativeFastBudget))))
-  tcId <- appendFreshTermST arena 0 (map argId params ++ [cId]) (InstTailCall (fastNameOf m.origName))
-  putRegionST arena (MkRegionNode 0 Nothing RgnFnBody params [] [] tcId)
+  tcId <- appendFreshTermST arena rootId (map argId params ++ [cId]) (InstTailCall (fastNameOf m.origName))
+  putRegionST arena (MkRegionNode rootId Nothing RgnFnBody params [] [] tcId)
   freezeFnArenaST arena
 
 -- LLVM TailCallElim only introduces an accumulator when an associative
@@ -188,10 +189,8 @@ canAccumulateInLlvm lays ty = case ty of
 buildFastWorker : LayoutTable -> FnGraph -> SccMember -> StrMap String -> Maybe FnGraph
 buildFastWorker layouts source m fastMap = do
   oldRoot <- fastRootRegion source
-  let capN = definitionCapacity source
-      capR = regionCapacity source
-      bId = capN
-      swId = S capN
+  let ([bId, swId, slowCallId, slowRetId, oneId, decId], capN) = allotAll 6 (definitionCapacity source)
+      ([rEntry, rSlow], _) = allotAll 2 (regionCapacity source)
       -- LLVM's TailCallElim accumulator rewrite can insert arithmetic before
       -- `ret` even after `musttail`, breaking the verifier when an SCC member
       -- returning an LLVM scalar/vector has a non-tail call into the SCC
@@ -200,12 +199,6 @@ buildFastWorker layouts source m fastMap = do
       -- tail transfers) for pointer/struct returns and TRMC workers.
       isTrmcWorker = any (\nd => nd.op == OpHole) source.nodes
       avoidMustTail = not isTrmcWorker && canAccumulateInLlvm layouts source.retTy
-      slowCallId = capN + 2
-      slowRetId = capN + 3
-      oneId = capN + 4
-      decId = capN + 5
-      rEntry = capR
-      rSlow = S capR
       rBody = source.root
       origArgs = oldRoot.args
       budgetArg = MkBlockArg bId (TInt W32 Unsigned) Owned
@@ -215,7 +208,7 @@ buildFastWorker layouts source m fastMap = do
         if avoidMustTail then
           let cNd = (mkStmtNode slowCallId source.retTy rSlow (map argId origArgs) (InstCall m.slowName) {result = Refl}).node
               rNd = (mkTermNode slowRetId rSlow [slowCallId] InstReturn).node
-          in (MkRegionNode rSlow (Just rEntry) RgnSwitchArm [] [] [slowCallId] slowRetId, [cNd, rNd])
+          in (MkRegionNode rSlow (Just rEntry) RgnSwitchArm [] [] [slowCallId] slowRetId, the (List UOpNode) [cNd, rNd])
         else
           let tNd = (mkTermNode slowCallId rSlow (map argId origArgs) (InstTailCall m.slowName)).node
           in (MkRegionNode rSlow (Just rEntry) RgnSwitchArm [] [] [] slowCallId, [tNd])
@@ -225,7 +218,7 @@ buildFastWorker layouts source m fastMap = do
         Just (MkCallTarget TailCall nm)   => avoidMustTail && isJust (smLookup nm fastMap)
         Just (MkCallTarget DirectCall nm) => isJust (smLookup nm fastMap)
         Nothing => False) source.nodes
-      goNodes : Nat -> List UOpNode -> List UOpNode -> SM.SortedMap UOpId UOpId ->
+      goNodes : Bound Definitions -> List UOpNode -> List UOpNode -> SM.SortedMap UOpId UOpId ->
                 (List UOpNode, SM.SortedMap UOpId UOpId)
       goNodes _ [] acc terms = (reverse acc, terms)
       goNodes nxt (nd :: rest) acc terms = case nd.instr of
@@ -234,17 +227,18 @@ buildFastWorker layouts source m fastMap = do
           Nothing => goNodes nxt rest (nd :: acc) terms
         InstTailCall nm =>
           if avoidMustTail then
-            let (callee, args) = case smLookup nm fastMap of
+            let (call, next) = allot nxt
+                (callee, args) = case smLookup nm fastMap of
                   Just fn => (fn, nd.src ++ [decId])
                   Nothing => (nm, nd.src)
-                cNd = (mkStmtNode nxt source.retTy nd.home args (InstCall callee) {result = Refl}).node
-                rNd = (mkTermNode nd.nodeId nd.home [nxt] InstReturn).node
-            in goNodes (S nxt) rest (rNd :: cNd :: acc) (SM.insert nd.nodeId nxt terms)
+                cNd = (mkStmtNode call source.retTy nd.home args (InstCall callee) {result = Refl}).node
+                rNd = (mkTermNode nd.nodeId nd.home [call] InstReturn).node
+            in goNodes next rest (rNd :: cNd :: acc) (SM.insert nd.nodeId call terms)
           else case smLookup nm fastMap of
             Just fn => goNodes nxt rest (retargetCall nd fn (nd.src ++ [bId]) :: acc) terms
             Nothing => goNodes nxt rest (nd :: acc) terms
         _ => goNodes nxt rest (nd :: acc) terms
-      (bodyNodes, termCalls) := goNodes (capN + 6) source.nodes [] SM.empty
+      (bodyNodes, termCalls) := goNodes capN source.nodes [] SM.empty
       rewriteRgn : RegionNode -> RegionNode
       rewriteRgn rn =
         let rn1 = case SM.lookup rn.term termCalls of
@@ -261,42 +255,41 @@ buildFastWorker layouts source m fastMap = do
 
 -- 2. Pure single-region continuation inlining directly into return dispatcher switch arm
 
-tryInlinePureContST : RegionId -> List UOpId -> FnGraph -> STFnArena s -> ST s (Maybe UOpId)
+tryInlinePureContST : RegionId -> List UOpId -> FnGraph -> STFnArena s ->
+                       ST s (Either VerifyError (Maybe UOpId))
 tryInlinePureContST rArm contArgs cfg dfgArena = do
-  let [root] = cfg.regions | _ => pure Nothing
-  let True = null root.stmts && null root.decls && length root.args == length contArgs | False => pure Nothing
-  let Just exit = lookupNode root.term cfg.nodes | Nothing => pure Nothing
+  let kept = pureST {s} (the (Either VerifyError (Maybe UOpId)) (Right Nothing))
+  let [root] = cfg.regions | _ => kept
+  let True = null root.stmts && null root.decls && length root.args == length contArgs | False => kept
   let body = cfg.nodes
+  let Just exit = lookupNode root.term body | Nothing => pure (Left (ErrMissingNode root.term))
   let True = exit.op == OpTailCall && all (\n => n.nodeId == root.term || opRole n.op == RolePure) body
-    | False => pure Nothing
+    | False => kept
 
   -- Assign the whole body before resolving uses. Until every source is
-  -- mapped, the dispatcher must remain untouched for the ordinary call.
-  base <- readSTRef dfgArena.nextNode
-  let numbered = zip body [base .. base + length body]
-  names <- fromListNatMap (definitionCapacity cfg) (zip root.params contArgs ++ map (\(n, i) => (n.nodeId, i)) numbered)
-  Just target <- lookupNatMap names root.term | Nothing => pure Nothing
-  scopes <- fromListNatMap (S root.rgnId) [(root.rgnId, rArm)]
-  Right code <- mapCheckedST (relocateNodeST names scopes) body | Left _ => pure Nothing
+  -- mapped, no node enters the dispatcher.
+  names <- fromListNatMap (definitionCapacity cfg) (zip root.params contArgs)
+  forEachST body (numberValueST dfgArena.nextNode names . (.nodeId))
+  scopes <- fromListNatMap (regionCapacity cfg) [(root.rgnId, rArm)]
+  Right code <- mapCheckedST (relocateNodeST names scopes) body | Left err => pure (Left err)
   forEachST code (putNodeST dfgArena)
-  pure (Just target)
+  map (map Just) (orMissing ErrMissingNode (lookupNatMap names) root.term)
 
 -- 3. Return dispatcher `__idr_ret_s<sccId>_r<rtIdx>(vVal : Owned retTy) -> Unit`
 
 buildRetDispatcherST : Nat -> ReturnGroup s -> STVec s Fragment -> STNatMap s () ->
-                       STNatMap s ReturnPoint -> STVec s Activation -> ST s Fragment
+                       STNatMap s ReturnPoint -> STVec s Activation -> ST s (Either FrameError Fragment)
 buildRetDispatcherST sccId group fnsVec removedConts arms evidence = do
   let result = group.reply
       retTy = resultType result
   conts <- map reverse (readSTRef group.resumes)
-  let size = length conts
   dfgArena <- newEmptyFnArenaST (retDispName sccId group.ordinal) TUnit
   arg <- freshArgST dfgArena retTy Owned
   let vVal = arg.argId
   top <- beginDispatchST dfgArena
 
   -- Arm 0: external caller sentinel frame
-  rSent <- readSTRef dfgArena.nextRgn
+  rSent <- allotST dfgArena.nextRgn
   stores <- storeResultST dfgArena rSent top result vVal
   entries <- map reverse (readSTRef group.callers)
   forEachST entries (\(Element m _) => do
@@ -310,19 +303,17 @@ buildRetDispatcherST sccId group fnsVec removedConts arms evidence = do
     pure ())
   uConst  <- emitConstUnitST dfgArena rSent
   sentRet <- appendFreshTermST dfgArena rSent [uConst] InstReturn
-  putRegionST dfgArena (MkRegionNode rSent (Just 0) RgnSwitchArm [] [] stores sentRet)
+  putRegionST dfgArena (MkRegionNode rSent (Just rootId) RgnSwitchArm [] [] stores sentRet)
 
   -- Continuation arms
-  contArmsVec <- newSTVec (max 4 size)
   restored <- newSTRef []
-  forEachST conts (\(Element cr _) => do
-    rArm   <- readSTRef dfgArena.nextRgn
+  Right contArms <- mapCheckedST (\(Element cr _) => do
+    rArm <- allotST dfgArena.nextRgn
     (loaded, pop, pins) <- restoreCapturesST dfgArena rArm top cr
     let contArgs = loaded ++ [vVal]
-    mCfg <- readSTVec fnsVec cr.contFnIdx
-    target <- case mCfg of
-      Just cfg => ifST (canInline cr) (tryInlinePureContST rArm contArgs cfg.graph dfgArena) (pure Nothing)
-      Nothing => pure Nothing
+    Just cfg <- readSTVec fnsVec cr.contFnIdx | Nothing => pure (Left (MissingMember cr.contFnIdx))
+    Right target <- ifST (canInline cr) (tryInlinePureContST rArm contArgs cfg.graph dfgArena) (pure (Right Nothing))
+      | Left err => pure (Left (BrokenFrame cr.contName err))
     (exit, action) <- case target of
       Just t => do
         insertNatMap removedConts cr.contFnIdx ()
@@ -330,19 +321,17 @@ buildRetDispatcherST sccId group fnsVec removedConts arms evidence = do
       Nothing => do
         t <- emitFrameTailCallST dfgArena rArm contArgs cr.contName
         pure (t, Continue cr.contName)
-    putRegionST dfgArena (MkRegionNode rArm (Just 0) RgnSwitchArm [] [] (loaded ++ [pop]) exit)
+    putRegionST dfgArena (MkRegionNode rArm (Just rootId) RgnSwitchArm [] [] (loaded ++ [pop]) exit)
     modifySTRef restored (resumeAt exit pins)
     insertNatMap arms cr.tag (Arm dfgArena.fnName rArm action loaded)
-    _ <- pushSTVec contArmsVec (cast cr.tag, rArm)
-    pure ())
-  contArms <- toListSTVec contArmsVec
+    pure (Right (cast cr.tag, rArm))) conts | Left err => pure (Left err)
 
-  rDef  <- readSTRef dfgArena.nextRgn
+  rDef <- allotST dfgArena.nextRgn
   failure <- appendFreshTermST dfgArena rDef []
                (InstCrash CrashNoClauseMatched (MkLoc dfgArena.fnName 0 0))
-  putRegionST dfgArena (MkRegionNode rDef (Just 0) RgnSwitchArm [] [] [] failure)
+  putRegionST dfgArena (MkRegionNode rDef (Just rootId) RgnSwitchArm [] [] [] failure)
   finishDispatchST dfgArena top arg ((0, rSent) :: contArms) rDef
-  pure (Built !(freezeFnArenaST dfgArena) !(readSTRef restored) [])
+  pure (Right (Built !(freezeFnArenaST dfgArena) !(readSTRef restored) []))
 
 -- 4. A closed accumulator loop can become the worker's entry.
 
@@ -370,10 +359,8 @@ peelAccumLoopInPlaceST frFg =
     case mHdr of
       Nothing => pure (frFg, Nothing)
       Just (loopR, loopRn, initCv) => do
-        nCap0 <- readSTRef arena.nextNode
-        rCap0 <- readSTRef arena.nextRgn
-        let nCap = max 1 nCap0
-        let rCap = max 1 rCap0
+        nCap <- readSTRef arena.nextNode
+        rCap <- readSTRef arena.nextRgn
         inLoopRgnBS <- computeDescRgnsST arena.rgnMap frFg.regions rCap loopR
         inLoopNdBS  <- newSTBitSet nCap
         forEachST frFg.regions (\r => do
@@ -427,7 +414,7 @@ rewriteFrReturnsST sccId selfMem memMap frFg0 = do
   let retDisp = retDispName sccId selfMem.index
   arena   <- loadFnArenaST frFg0
   rCap    <- readSTRef arena.nextRgn
-  fnRetBS <- computeFnRetRgnsST arena.rgnMap frFg0.regions (max 1 rCap)
+  fnRetBS <- computeFnRetRgnsST arena.rgnMap frFg0.regions rCap
   forEachST frFg0.regions (\rn0 => do
     let rid = rn0.rgnId
     isFr <- testBitST fnRetBS rid
@@ -469,49 +456,48 @@ inCycle members n = case directCall n of
   Just ct => isJust (smLookup ct.callee members)
   Nothing => False
 
-splitOrderST : StrMap SccMember -> FnGraph -> ST s (List UOpId)
+-- Children come before their parents. A region that is still waiting at the
+-- end waits for itself.
+splitOrderST : StrMap SccMember -> FnGraph -> ST s (Either VerifyError (List UOpId))
 splitOrderST members fg = do
   arena <- loadFnArenaST fg
   cap <- readSTRef arena.nextRgn
   fnRet <- computeFnRetRgnsST arena.rgnMap fg.regions cap
   loops <- computeInLoopRgnsST arena.rgnMap fg.regions cap
+  let regionAt = orMissing ErrMissingRegion (lookupRegionST arena)
   pending <- newSTIdTable cap (the Nat 0)
   users <- newSTNatMap cap
+  calls <- newSTNatMap cap
   ready <- newVisitWorklist cap
-  forEachST fg.regions (\r => do
-    let depend : RegionId -> ST s ()
-        depend dest = do
-          modifyIdTable pending r.rgnId S
-          consNatMap users dest r.rgnId
-    forEachST r.decls (depend . snd)
-    forEachST (r.term :: r.stmts) (\u => do
-      Just n <- lookupNodeST arena u | Nothing => pure ()
-      case n.instr of
-        -- The loop's declaration supplies the ownership edge. A backedge
-        -- to an active loop does not introduce another region to split.
-        InstJump to => do
-          Just child <- lookupRegionST arena to | Nothing => pure ()
-          unlessST (child.kind == RgnLoop) (depend to)
-        _ => forEachST (nodeRefRegions n) depend)
-    Z <- readIdTableOr pending r.rgnId 0 | S _ => pure ()
-    _ <- pushWorklist ready r.rgnId
-    pure ())
-  sites <- newSTRef []
+  Right _ <- mapCheckedST (\r => do
+    Right nodes <- mapCheckedST (orMissing ErrMissingNode (lookupNodeST arena)) (r.term :: r.stmts)
+      | Left err => pure (Left err)
+    Right entered <- mapCheckedST regionAt (concatMap (\n => case n.instr of InstJump to => [to]; _ => []) nodes)
+      | Left err => pure (Left err)
+    Right owned <- mapCheckedST regionAt (map snd r.decls ++ concatMap childRegionsOfNode nodes)
+      | Left err => pure (Left err)
+    -- The loop's declaration supplies the ownership edge. A backedge
+    -- to an active loop does not introduce another region to split.
+    let needs = filter ((/= RgnLoop) . (.kind)) entered ++ owned
+    forEachST needs (\child => consNatMap users child.rgnId r.rgnId)
+    writeIdTable pending r.rgnId (length needs)
+    stage <- testBitST fnRet r.rgnId
+    loop <- testBitST loops r.rgnId
+    insertNatMap calls r.rgnId
+      (if stage && not loop then map (.nodeId) (filter (inCycle members) (reverse (drop 1 nodes))) else [])
+    whenST (null needs) (ignore (pushWorklist ready r.rgnId))
+    pure (Right ())) fg.regions | Left err => pure (Left err)
+  order <- newSTRef []
   drainVisitOnce ready (\rid => do
-    Just r <- lookupRegionST arena rid | Nothing => pure ()
-    stage <- testBitST fnRet rid
-    loop <- testBitST loops rid
-    whenST (stage && not loop) $ forEachST (reverse r.stmts) (\u => do
-      Just n <- lookupNodeST arena u | Nothing => pure ()
-      whenST (inCycle members n) (modifySTRef sites (u ::)))
+    modifySTRef order (rid ::)
     parents <- lookupNatMapOr users rid []
     forEachST parents (\p => do
-      S n <- readIdTableOr pending p 0 | Z => pure ()
-      writeIdTable pending p n
-      whenST (n == 0) $ do
-        _ <- pushWorklist ready p
-        pure ()))
-  pure (reverse !(readSTRef sites))
+      modifyIdTable pending p pred
+      Just Z <- readIdTable pending p | _ => pure ()
+      ignore (pushWorklist ready p)))
+  Right _ <- mapCheckedST (\r => map (\seen => if seen then Right () else Left (ErrCyclicRegionTree r.rgnId))
+                                     (isVisited ready r.rgnId)) fg.regions | Left err => pure (Left err)
+  map (map concat) (mapCheckedST (orMissing ErrMissingRegion (lookupNatMap calls)) (reverse !(readSTRef order)))
 
 -- A tail in a value body still returns to this activation. Function
 -- tails already target internal workers, so neither form of direct call
@@ -624,7 +610,7 @@ lowerCyclicSccST sccId layouts cycle fnsVec removedConts evidence = do
   counter <- newSTRef 0
   Right _ <- mapCheckedST (\(mem, fr, (source ** credit)) => do
     worker <- rewriteFrReturnsST sccId mem memMap fr
-    order <- splitOrderST memMap worker
+    Right order <- splitOrderST memMap worker | Left err => pure (Left (BrokenFrame worker.fnName err))
     next <- readSTRef counter
     idx <- lenSTVec fnsVec
     let reads = prepareSplit layouts source
@@ -637,10 +623,9 @@ lowerCyclicSccST sccId layouts cycle fnsVec removedConts evidence = do
   count <- readSTRef counter
   arms <- newSTNatMap (S count)
   rows <- toListSTVec results
-  forEachST rows (\group => do
-    disp <- buildRetDispatcherST sccId group fnsVec removedConts arms evidence
-    _ <- pushSTVec fnsVec disp
-    pure ())
+  Right _ <- mapCheckedST (\group => do
+    Right disp <- buildRetDispatcherST sccId group fnsVec removedConts arms evidence | Left err => pure (Left err)
+    map Right (ignore (pushSTVec fnsVec disp))) rows | Left err => pure (Left err)
   -- Emit bounded-depth native-stack fast workers after the sentinel wrappers.
   Right _ <- mapCheckedST (\(mem, _, (source ** _)) => do
     Just fastNames <- lookupNatMap fastPlan mem.fnIdx | Nothing => pure (Right ())

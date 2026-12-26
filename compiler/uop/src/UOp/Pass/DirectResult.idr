@@ -212,31 +212,36 @@ lower tr = let g = tr.worker.body in mapFst (BrokenTransfer . ErrInFunction g.fn
       stable = filter (\(v, _) => isJust (lookupAssoc v tr.captures))
                  (mapMaybe (invariant steps) (zip [0 .. length root.args] (zip tr.site.src root.args)))
       carry = filter (\(u, _) => isNothing (lookupAssoc u stable)) tr.captures
-      base = definitionCapacity g
       args = map fst carry
-      params = map (\(i, (_, t)) => MkBlockArg (base + i) t Owned) (zip [0 .. length args] carry)
+      params = freshArgs (definitionCapacity g) (map (\(_, t) => (t, Owned)) carry)
       extras = map argId params
-      offset = base + length params
-      constants = map (\n => relabelNode (offset + n.nodeId) g.root n (remapSrc (offset +) n.src)) tr.literals
-      cells = map (.nodeId) (filter (\n => n.op == OpCon) constants)
       moved = map (.nodeId) tr.literals ++ concatMap (\k => map (.nodeId) k.code) tr.branches
-      ren = stable ++ zip args extras ++ map (\u => (u, offset + u)) moved
+      (names, _) = foldl (\(m, end), u => let (v, next) = allot end in (SM.insert u v m, next))
+                         (SM.fromList (stable ++ zip args extras), spanning argId (definitionCapacity g) params) moved
+      rename = \u => known u (SM.lookup u names)
       removed = concatMap (\k => [k.result.cell, k.result.term]) tr.branches
       keep = filter (\n => not (elem n.nodeId removed)) g.nodes
       recur = \n => case n.instr of
         InstTailCall name => (mkTermNode n.nodeId n.home (n.src ++ extras) (InstTailCall name)).node
         _ => n
       fixRegion = \r => case find (\k => k.result.term == r.term) tr.branches of
-        Just k => let start = retainBindings r (filter (/= k.result.cell) r.stmts) in
-                  { stmts $= (++ map (offset +) k.stmts), term := offset + k.term } start
-        Nothing => r
+        Just k => do
+          rest <- traverse rename k.stmts
+          end <- rename k.term
+          Right ({ stmts $= (++ rest), term := end } (retainBindings r (filter (/= k.result.cell) r.stmts)))
+        Nothing => Right r
+      jump = (mkTermNode tr.site.nodeId tr.start.root (tr.site.src ++ args) (InstTailCall g.fnName)).node
+  constants <- traverse (move rename g.root) tr.literals
+  blocks <- traverse (\k => do
+    ret <- known k.result.term (lookupNode k.result.term g.nodes)
+    traverse (move (\u => known u (SM.lookup u names <|> lookupAssoc u k.binders)) ret.home) k.code) tr.branches
+  let cells = map (.nodeId) (filter (\n => n.op == OpCon) constants)
       bind : RegionNode -> RegionNode
       bind = \r => if r.rgnId == g.root
                       then { args $= (++ params) } (insertBindings r (cells ++ r.stmts)) else r
-      jump = (mkTermNode tr.site.nodeId tr.start.root (tr.site.src ++ args) (InstTailCall g.fnName)).node
-  blocks <- traverse (move g ren offset) tr.branches
+  regions <- traverse (map bind . fixRegion) g.regions
   let worker = { retTy := tr.start.retTy, nodes := map recur keep ++ constants ++ concat blocks,
-                 regions := map (bind . fixRegion) g.regions } g
+                 regions := regions } g
   pure (({ nodes $= (++ [jump]) } tr.start), normalizeDenseIds worker)
   where
     invariant : List (Slots UOpId) -> (Nat, (UOpId, BlockArg)) -> Maybe (UOpId, UOpId)
@@ -245,15 +250,11 @@ lower tr = let g = tr.worker.body in mapFst (BrokenTransfer . ErrInFunction g.fn
       guard (all (\xs => slotAt i xs == Just param.argId) steps)
       pure (v, param.argId)
 
-    move : FnGraph -> List (UOpId, UOpId) -> Nat -> ExitBody -> Either VerifyError (List UOpNode)
-    move g ren off k = do
-      ret <- known k.result.term (lookupNode k.result.term g.nodes)
-      let names = SM.fromList (k.binders ++ ren)
-      traverse (\n => map (relabelNode (off + n.nodeId) ret.home n)
-        (remapSrcM (\u => known u (SM.lookup u names)) n.src)) k.code
-      where
-        known : UOpId -> Maybe a -> Either VerifyError a
-        known u = maybe (Left (ErrMissingNode u)) Right
+    known : UOpId -> Maybe a -> Either VerifyError a
+    known u = maybe (Left (ErrMissingNode u)) Right
+
+    move : (UOpId -> Either VerifyError UOpId) -> RegionId -> UOpNode -> Either VerifyError UOpNode
+    move rename home n = [| (\u, xs => relabelNode u home n xs) (rename n.nodeId) (remapSrcM rename n.src) |]
 
 -- A transfer commits to a tail edge without a cell. An observation
 -- commits to the scalar interface chosen by its original consumer.

@@ -33,8 +33,8 @@ Check = Either OwnershipError
 record View where
   constructor Indexed
   graph : FnGraph
-  nodes : DenseIndex Definition
-  blocks : DenseIndex RegionNode
+  nodes : DenseIndex UOpId Definition
+  blocks : DenseIndex RegionId RegionNode
   cases : SM.SortedMap Integer RegionId
   depth : Nat
   needsOrigins : Bool

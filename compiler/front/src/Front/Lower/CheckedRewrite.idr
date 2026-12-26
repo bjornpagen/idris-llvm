@@ -23,6 +23,7 @@ import Core.TT
 import Core.TT.Binder
 import Core.TT.Primitive
 import Core.TT.Term
+import Data.SortedMap
 import Data.List
 import Data.List1
 import Data.Maybe
@@ -274,11 +275,11 @@ export
 record ActiveValues where
   constructor MkActiveValues
   actScope  : Maybe (String, RegionId, List UOpId)
-  producers : IntMap ActiveProducer
+  producers : SortedMap UOpId ActiveProducer
 
 export
 emptyActive : ActiveValues
-emptyActive = MkActiveValues Nothing IntMap.empty
+emptyActive = MkActiveValues Nothing SortedMap.empty
 
 export
 crossBoundary : BoundaryKind -> ActiveValues -> ActiveValues
@@ -309,7 +310,7 @@ syncActive afterStmt b act = case act.actScope of
 recordProducer : Bool -> FnBuilder -> UOpId -> ActiveProducer -> ActiveValues -> ActiveValues
 recordProducer afterStmt b u prod act =
   let (_, base) = syncActive afterStmt b act
-  in stampScope b ({ producers $= IntMap.insert (cast u) prod } base)
+  in stampScope b ({ producers $= SortedMap.insert u prod } base)
 
 export
 recordConstVal : FnBuilder -> UOpId -> Constant -> Ty -> ActiveValues -> ActiveValues
@@ -1155,11 +1156,11 @@ mutual
       Just (prevU, prevTy) => if prevU == uid && prevTy == ty then Just env else Nothing
       Nothing              => Just ({ rtSub $= ((v, (uid, ty)) ::) } env)
   matchActivePat sums _ act (PConst c) uid env = do
-    APConst c2 ty <- IntMap.lookup (cast uid) act.producers | _ => Nothing
+    APConst c2 ty <- SortedMap.lookup uid act.producers | _ => Nothing
     guard (c == c2 && isFirstOrderUOpTy sums ty)
     Just env
   matchActivePat sums b act (PApp k nm es rs) uid env = do
-    APApp k2 nm2 erArgs rUids ty <- IntMap.lookup (cast uid) act.producers | _ => Nothing
+    APApp k2 nm2 erArgs rUids ty <- SortedMap.lookup uid act.producers | _ => Nothing
     guard (k == k2 && nm == nm2 && isFirstOrderUOpTy sums ty)
     matchErasedList es erArgs env >>= matchActiveList sums b act rs rUids
 

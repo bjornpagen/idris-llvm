@@ -10,6 +10,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.Check
 import UOp.Eval
+import UOp.Id.Numbered
 import UOp.Op
 import UOp.Pass.AegraphTest
 import UOp.Pass.DivConst
@@ -93,7 +94,7 @@ idioms =
       u32 = TInt W32 Unsigned
       signs = [[mkVBits W64 Signed x] | x <- [0, 1, -1, -11, -10, -9, 9, 10, 11, -8, -16, -7, widthSignBit W64, widthSignBit W64 - 1]]
       narrow = \s => [[mkVBits W32 s x] | x <- [0, 1, 6, 7, 8, 14, 251, 252, -1, -7, -14, -8, -6, widthSignBit W32, widthSignBit W32 - 1]]
-      pairs = [[mkVBits W64 Unsigned x, mkVBits W64 Unsigned y] | (x,y) <- [(0,0), (3,10), (10,3), (-1,1), (1,-1)]]
+      pairs = [[mkVBits W64 Unsigned x, mkVBits W64 Unsigned y] | (x,y) <- the (List (Integer, Integer)) [(0,0), (3,10), (10,3), (-1,1), (1,-1)]]
       select3 = [map (mkVBits W64 Unsigned) [0x123456789abcdef0, 0xfedcba9876543210, 0x0f0f0f0f0f0f0f0f]]
   in [ MkIdiom (body "udiv" [u32] u32 [] [mkConstNode 1 0 (CBits W32 Unsigned 7), alu 2 u32 AluUDiv [0,1]] 2)
          (Just (InstAlu AluUDiv)) (narrow Unsigned)

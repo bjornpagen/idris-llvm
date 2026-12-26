@@ -8,6 +8,7 @@ import Data.List
 import Data.Maybe
 import Data.Nat
 import UOp.Arena
+import UOp.Id.Numbered
 import UOp.Pass.ExpandReuse
 import UOp.Bits
 import UOp.Check

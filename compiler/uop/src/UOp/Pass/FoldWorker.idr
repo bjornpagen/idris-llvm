@@ -34,7 +34,7 @@ observed rules g args calls = runST (\s => do
       slots = indexArgs g.regions
   defs <- loadNodeTblST {s} g.nodes
   work <- newVisitWorklist cap
-  live <- newSTBitSet cap
+  live <- newSTBitSet cap.size
   let push = \u => do _ <- pushWorklist work u; pure ()
   forEachST g.nodes (\n => case n.instr of
     InstSwitch _ _ => forEachST n.src push
@@ -158,13 +158,13 @@ affineLoop w sign g = runST (\s => do
             put (bitMul w k (if a == 0 then b else a))
         _ => pure ()
     _ => pure ())
-  root <- readSTRef arena.nextRgn
+  root <- allotST arena.nextRgn
   let literal = \r, x => appendFreshPureST arena (TInt w sign) r [] (InstConst (CBits w sign x))
   one <- literal root 1
   zero <- literal root 0
   scaleArg <- freshArgST arena g.retTy Owned
   offsetArg <- freshArgST arena g.retTy Owned
-  _ <- enterLoopST arena ({stmts := []} body) [] [(scaleArg, one), (offsetArg, zero)]
+  enterLoopST arena root ({stmts := []} body) [] [(scaleArg, one), (offsetArg, zero)]
   let a = scaleArg.argId
       b = offsetArg.argId
   -- The pending continuation is y => a*y+b. Compose on descent, even
@@ -293,7 +293,7 @@ projected folds observer g = do
 
 record Output where
   constructor Projected
-  fresh : Nat
+  fresh : Bound Definitions
   rev : List UOpNode
   sites : SM.SortedMap UOpId (List UOpId)
   aliases : SM.SortedMap UOpId UOpId
@@ -319,8 +319,7 @@ instantiate site arm out = do
     copy (names, work, ss) n = do
       src <- remapSrcM (\v => SM.lookup v names) n.src
       let final = n.nodeId == arm.returned
-          u = if final then site.nodeId else work.fresh
-          fresh = if final then work.fresh else S work.fresh
+          (u, fresh) = if final then (site.nodeId, work.fresh) else allot work.fresh
           next = relabelNode u site.home n src
           more = if opRole n.op == RoleStmt then u :: ss else ss
       pure (SM.insert n.nodeId u names, {fresh := fresh, rev $= (next ::)} work, more)

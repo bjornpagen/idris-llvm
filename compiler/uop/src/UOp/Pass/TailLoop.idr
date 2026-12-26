@@ -33,25 +33,26 @@ record STFnArena (0 s : Type) where
   fnName    : String
   retTy     : Ty
   rootRef   : STRef s RegionId
-  nodeMap   : STNatMap s UOpNode
-  argMap    : STNatMap s BlockArg
+  nodeMap   : STMap UOpId s UOpNode
+  argMap    : STMap UOpId s BlockArg
   nodeOrder : STVec s UOpId
-  rgnMap    : STNatMap s RegionNode
+  rgnMap    : STMap RegionId s RegionNode
   rgnOrder  : STVec s RegionId
-  nextNode  : STRef s UOpId
-  nextRgn   : STRef s RegionId
+  nextNode  : STRef s (Bound Definitions)
+  nextRgn   : STRef s (Bound Regions)
 
 public export
 newEmptyFnArenaST : String -> Ty -> ST s (STFnArena s)
 newEmptyFnArenaST name rTy = do
-  aMap  <- newSTNatMap 4
-  rtRef <- newSTRef (the RegionId 0)
-  nMap  <- newSTNatMap 4
+  let (root, nextRgn) = allot emptyBound
+  aMap  <- newSTNatMap (the (Bound Definitions) emptyBound)
+  rtRef <- newSTRef root
+  nMap  <- newSTNatMap (the (Bound Definitions) emptyBound)
   nOrd  <- newSTVec 4
-  rMap  <- newSTNatMap 4
+  rMap  <- newSTNatMap nextRgn
   rOrd  <- newSTVec 4
-  nxtN  <- newSTRef (the UOpId 0)
-  nxtR  <- newSTRef (the RegionId 1)
+  nxtN  <- newSTRef emptyBound
+  nxtR  <- newSTRef nextRgn
   pure (MkSTFnArena name rTy rtRef nMap aMap nOrd rMap rOrd nxtN nxtR)
 
 public export
@@ -132,7 +133,7 @@ putNodeST arena nd = do
   insertNatMap arena.nodeMap nd.nodeId nd
   unlessST has $ do
     _ <- pushSTVec arena.nodeOrder nd.nodeId
-    modifySTRef arena.nextNode (max (S nd.nodeId))
+    modifySTRef arena.nextNode (`widen` nd.nodeId)
 
 unbindArgsST : STFnArena s -> RegionNode -> ST s ()
 unbindArgsST arena rn = forEachST rn.args (deleteNatMap arena.argMap . argId)
@@ -145,11 +146,11 @@ putRegionST arena rn = do
     Just old => unbindArgsST arena old
     Nothing => do
       _ <- pushSTVec arena.rgnOrder rn.rgnId
-      modifySTRef arena.nextRgn (max (S rn.rgnId))
+      modifySTRef arena.nextRgn (`widen` rn.rgnId)
   insertNatMap arena.rgnMap rn.rgnId rn
   forEachST rn.args (\a => do
     insertNatMap arena.argMap a.argId a
-    modifySTRef arena.nextNode (max (S a.argId)))
+    modifySTRef arena.nextNode (`widen` a.argId))
 
 public export
 deleteNodeST : STFnArena s -> UOpId -> ST s ()
@@ -185,7 +186,7 @@ freezeFnArenaST arena = do
   pure (MkFnGraph arena.fnName arena.retTy rt nds rgns)
 
 public export
-compactFnArenaST : STFnArena s -> STBitSet s -> ST s FnGraph
+compactFnArenaST : STFnArena s -> STSet UOpId s -> ST s FnGraph
 compactFnArenaST arena removedBS = do
   -- Filter in the old namespace. Only a complete relocation may install
   -- dense IDs, or a use of a removed value could name an unrelated survivor.
@@ -205,19 +206,18 @@ data RgnStep = RgnStopFalse | RgnStopTrue | RgnFollowParent
 ||| Evaluate a parent-chain property across every region in strict O(R) using
 ||| a 4-state `STIdTable` (0=unseen, 1=false, 2=true, 3=visiting) and `STVec`.
 public export
-computeRgnPredSetST : STNatMap s RegionNode -> List RegionNode -> Nat ->
-                      (RegionNode -> RgnStep) -> ST s (STBitSet s)
+computeRgnPredSetST : STMap RegionId s RegionNode -> List RegionNode -> Bound Regions ->
+                      (RegionNode -> RgnStep) -> ST s (STSet RegionId s)
 computeRgnPredSetST rgnMap rgns rCap stepFn = do
-  let cap = max 1 rCap
   let rCnt = length rgns
-  state <- newSTIdTable cap (the Nat 0)
-  outBS <- newSTBitSet cap
+  state <- newSTIdTable rCap (the Nat 0)
+  outBS <- newSTBitSet rCap
   trail <- newSTVec (max 4 (min rCnt 32))
   curR  <- newSTRef (the (Maybe RegionId) Nothing)
   resR  <- newSTRef (the Nat 1)
   forEachST rgns (\rn0 => do
-    st0 <- readIdTableOr state rn0.rgnId 0
-    whenST (st0 == 0) $ do
+    st0 <- readIdTable state rn0.rgnId
+    whenST (st0 == Just 0) $ do
       clearSTVec trail
       writeSTRef curR (Just rn0.rgnId)
       writeSTRef resR 1
@@ -226,7 +226,7 @@ computeRgnPredSetST rgnMap rgns rCap stepFn = do
         case mc of
           Nothing => pure False
           Just cur => do
-            st <- readIdTableOr state cur 0
+            Just st <- readIdTable state cur | Nothing => do writeSTRef resR 1; pure False
             ifST (st == 1 || st == 2)
               (do writeSTRef resR st; pure False)
               (ifST (st == 3)
@@ -252,7 +252,7 @@ computeRgnPredSetST rgnMap rgns rCap stepFn = do
   pure outBS
 
 public export
-computeFnRetRgnsST : STNatMap s RegionNode -> List RegionNode -> Nat -> ST s (STBitSet s)
+computeFnRetRgnsST : STMap RegionId s RegionNode -> List RegionNode -> Bound Regions -> ST s (STSet RegionId s)
 computeFnRetRgnsST rgnMap rgns rCap =
   computeRgnPredSetST rgnMap rgns rCap (\rn =>
     if isValueSubRgnKind rn.kind then RgnStopFalse
@@ -278,14 +278,14 @@ forEachCallST fg visit = do
     _ => pure ())
 
 public export
-computeInLoopRgnsST : STNatMap s RegionNode -> List RegionNode -> Nat -> ST s (STBitSet s)
+computeInLoopRgnsST : STMap RegionId s RegionNode -> List RegionNode -> Bound Regions -> ST s (STSet RegionId s)
 computeInLoopRgnsST rgnMap rgns rCap =
   computeRgnPredSetST rgnMap rgns rCap (\rn =>
     if rn.kind == RgnLoop then RgnStopTrue
     else case rn.parent of Nothing => RgnStopFalse; Just _ => RgnFollowParent)
 
 public export
-computeDescRgnsST : STNatMap s RegionNode -> List RegionNode -> Nat -> RegionId -> ST s (STBitSet s)
+computeDescRgnsST : STMap RegionId s RegionNode -> List RegionNode -> Bound Regions -> RegionId -> ST s (STSet RegionId s)
 computeDescRgnsST rgnMap rgns rCap anc =
   computeRgnPredSetST rgnMap rgns rCap (\rn =>
     if rn.rgnId == anc then RgnStopTrue
@@ -294,9 +294,9 @@ computeDescRgnsST rgnMap rgns rCap anc =
 -- Exact O(N + E) use-count table
 
 public export
-countNodeUsesTableST : Nat -> List UOpNode -> ST s (STIdTable s Nat)
+countNodeUsesTableST : Bound Definitions -> List UOpNode -> ST s (STIdTable UOpId s Nat)
 countNodeUsesTableST nCap nodes = do
-  tbl <- newSTIdTable (max 1 nCap) (the Nat 0)
+  tbl <- newSTIdTable nCap (the Nat 0)
   forEachST nodes (\nd => forEachST nd.src (\u => modifyIdTable tbl u S))
   pure tbl
 
@@ -324,24 +324,21 @@ data LoopSeed = Destination Ty | IdentityValue ConstVal OwnershipMode
 -- The original arguments become loop arguments without changing IDs.
 -- Only the entry jump transfers the initial values.
 public export
-enterLoopST : STFnArena s -> RegionNode -> List UOpId -> List (BlockArg, UOpId) -> ST s RegionId
-enterLoopST arena body initial state = do
-  root <- readSTRef arena.nextRgn
+enterLoopST : STFnArena s -> RegionId -> RegionNode -> List UOpId -> List (BlockArg, UOpId) -> ST s ()
+enterLoopST arena root body initial state = do
   args <- mapListST (\a => do
     u <- allotST arena.nextNode
     pure ({argId := u} a)) body.args
   let actuals = map snd state ++ map argId args
   jump <- appendFreshTermST arena root actuals (InstJump body.rgnId)
-  rid <- readSTRef arena.nextRgn
-  putRegionST arena (MkRegionNode rid Nothing RgnFnBody args [(length initial, body.rgnId)] initial jump)
-  putRegionST arena ({parent := Just rid, kind := RgnLoop, args := map fst state ++ body.args} body)
-  writeSTRef arena.rootRef rid
-  pure rid
+  putRegionST arena (MkRegionNode root Nothing RgnFnBody args [(length initial, body.rgnId)] initial jump)
+  putRegionST arena ({parent := Just root, kind := RgnLoop, args := map fst state ++ body.args} body)
+  writeSTRef arena.rootRef root
 
 public export
 wrapFnBodyInStateLoopST : STFnArena s -> RegionNode -> LoopSeed -> ST s StateLoopInfo
 wrapFnBodyInStateLoopST arena body seed = do
-  newRootR <- readSTRef arena.nextRgn
+  newRootR <- allotST arena.nextRgn
   (initStateId, stateTy, stateMode, initial) <- case seed of
     Destination result => do
       let hole = THolePtr result
@@ -351,8 +348,8 @@ wrapFnBodyInStateLoopST arena body seed = do
       u <- appendFreshPureST arena (constTy k) newRootR [] (InstConst k)
       pure (u, constTy k, mode, [])
   state <- freshArgST arena stateTy stateMode
-  root <- enterLoopST arena body initial [(state, initStateId)]
-  pure (MkStateLoopInfo root body.rgnId initStateId state.argId (length body.args))
+  enterLoopST arena newRootR body initial [(state, initStateId)]
+  pure (MkStateLoopInfo newRootR body.rgnId initStateId state.argId (length body.args))
 
 public export
 rewriteTermToJumpST : STFnArena s -> UOpId -> UOpId -> List UOpId -> RegionId -> ST s ()
@@ -362,7 +359,7 @@ rewriteTermToJumpST arena termId stateVal args loopR = do
     putNodeST arena (mkTermNode termId tn.home (stateVal :: args) (InstJump loopR)).node)
 
 public export
-rewriteStateLoopExitsST : STFnArena s -> STBitSet s -> StateLoopInfo ->
+rewriteStateLoopExitsST : STFnArena s -> STSet RegionId s -> StateLoopInfo ->
                           (RegionId -> ST s Bool) ->
                           (RegionId -> UOpId -> Bool -> ST s UOpId) -> ST s ()
 rewriteStateLoopExitsST arena fnRetBS lp skipRgn finishVal = do
@@ -412,8 +409,8 @@ record STCallGraph (0 s : Type) where
   nFns   : Nat
   fnIndices : StrMap Nat
   tailTransfers : Nat
-  adjTbl : STIdTable s (List Nat)
-  ntTbl  : STIdTable s (List Nat)
+  adjTbl : STIdTable Nat s (List Nat)
+  ntTbl  : STIdTable Nat s (List Nat)
   sccs   : List (List Nat)
 
 buildNameIndexMap : Nat -> List FnGraph -> StrMap Nat -> StrMap Nat
@@ -562,7 +559,8 @@ lowerSelfTailLoopInFn fg0 =
               _ => pure ()))
       stCnt <- lenSTVec selfTailVec
       ifST (stCnt == 0) (pure Nothing) $ do
-        _ <- enterLoopST arena body [] []
+        root <- allotST arena.nextRgn
+        enterLoopST arena root body [] []
         forRangeST 0 stCnt (\i => do
           mRid <- readSTVec selfTailVec i
           whenJustST mRid (\rid => do

@@ -223,7 +223,7 @@ record OpenRegion where
   result    : Ty
   args      : List BlockArg
   stepsRev  : List UOpId
-  bindings  : IntMap LocalDef
+  bindings  : SortedMap UOpId LocalDef
   recipes   : SortedMap PureKey UOpId
 
 data Body = Arm | LambdaBody ClosHandle (List UOpId) | MemoBody Ty (List UOpId) | ArrayBody UOpId
@@ -240,13 +240,17 @@ export
 record FnBuilder where
   constructor MkFnBuilder
   fnName          : String
-  nextNode        : UOpId
-  nextRgn         : RegionId
+  nextNode        : Bound Definitions
+  nextRgn         : Bound Regions
   nodesRev        : List UOpNode
   finishedRgnsRev : List RegionNode
   current         : OpenRegion
   parents         : Parents
   origins         : List (UOpId, Origin)
+
+-- What the next node to be emitted will be called.
+nextId : FnBuilder -> UOpId
+nextId b = fst (allot b.nextNode)
 
 export
 remember : Origin -> UOpId -> FnBuilder -> FnBuilder
@@ -254,7 +258,7 @@ remember site uid = { origins $= ((uid, site) ::) }
 
 export
 rememberResult : Origin -> FnBuilder -> FnBuilder
-rememberResult site b = remember site b.nextNode b
+rememberResult site b = remember site (nextId b) b
 
 export
 sitesFor : FnBuilder -> Sites
@@ -262,31 +266,30 @@ sitesFor b = foldl (\acc, (u, site) => (b.fnName, u, site) :: acc) [] b.origins
 
 -- Arguments occupy SSA IDs, never scheduled instructions. Only the current
 -- region can gain bindings. Closing it restores the exact parent snapshot.
-openRegion : RegionId -> Ty -> List (Ty, OwnershipMode) -> UOpId ->
-             IntMap LocalDef -> SortedMap PureKey UOpId -> (OpenRegion, UOpId)
+openRegion : RegionId -> Ty -> List (Ty, OwnershipMode) -> Bound Definitions ->
+             SortedMap UOpId LocalDef -> SortedMap PureKey UOpId -> (OpenRegion, Bound Definitions)
 openRegion rid result params start outer recipes =
   let (args, next, env) = bindArgs params start outer
   in (MkOpenRegion rid result args [] env recipes, next)
   where
-    bindArgs : List (Ty, OwnershipMode) -> UOpId -> IntMap LocalDef ->
-               (List BlockArg, UOpId, IntMap LocalDef)
-    bindArgs [] uid env = ([], uid, env)
-    bindArgs ((ty, mode) :: rest) uid env =
-      let arg = MkBlockArg uid ty mode
-          (args, next, env') = bindArgs rest (S uid) (IntMap.insert (cast uid) (Input arg) env)
+    bindArgs : List (Ty, OwnershipMode) -> Bound Definitions -> SortedMap UOpId LocalDef ->
+               (List BlockArg, Bound Definitions, SortedMap UOpId LocalDef)
+    bindArgs [] end env = ([], end, env)
+    bindArgs ((ty, mode) :: rest) end env =
+      let (uid, end') = allot end
+          arg = MkBlockArg uid ty mode
+          (args, next, env') = bindArgs rest end' (SortedMap.insert uid (Input arg) env)
       in (arg :: args, next, env')
 
 export
 initFnBuilder : String -> List (Ty, OwnershipMode) -> Ty -> (List UOpId, FnBuilder)
 initFnBuilder name params retTy =
-  let (root, next) = openRegion 0 retTy params 0 IntMap.empty SortedMap.empty
-  in (map argId root.args, MkFnBuilder name next 1 [] [] root AtRoot [])
+  let (rid, rgns) = allot emptyBound
+      (root, next) = openRegion rid retTy params emptyBound SortedMap.empty SortedMap.empty
+  in (map argId root.args, MkFnBuilder name next rgns [] [] root AtRoot [])
 
 binding : FnBuilder -> UOpId -> Maybe LocalDef
-binding b uid = do
-  val <- IntMap.lookup (cast uid) b.current.bindings
-  -- The dense map uses machine Int keys. The SSA identity is the full Nat.
-  if bindingId val == uid then Just val else Nothing
+binding b uid = SortedMap.lookup uid b.current.bindings
 
 export
 tyOfNode : FnBuilder -> UOpId -> Maybe Ty
@@ -335,9 +338,10 @@ atSite loc = either (Left . badOperand loc . show) Right
 enter : Body -> Ty -> List (Ty, OwnershipMode) -> FnBuilder -> (List UOpId, FnBuilder)
 enter body ret params b =
   let (env, recipes) = if not (isIsolatedKind (bodyKind body)) then (b.current.bindings, b.current.recipes)
-                         else (IntMap.empty, SortedMap.empty)
-      (sub, next) = openRegion b.nextRgn ret params b.nextNode env recipes
-  in (map argId sub.args, { nextRgn $= S, nextNode := next, current := sub
+                         else (SortedMap.empty, SortedMap.empty)
+      (rid, rgns) = allot b.nextRgn
+      (sub, next) = openRegion rid ret params b.nextNode env recipes
+  in (map argId sub.args, { nextRgn := rgns, nextNode := next, current := sub
                           , parents := InSub body b.current b.parents } b)
 
 export
@@ -380,11 +384,11 @@ checkedCall b info ids ret kind = do
   ts <- operandTypes b ids
   let sig = MkFnSig info.mangledName info.paramTys info.retTy
   either (Left . ErrBinding . show) Right
-    (checkSignature b.nextNode sig ts ret kind)
+    (checkSignature (nextId b) sig ts ret kind)
 
 terminal : RegionExit -> FnBuilder -> Either RegionError UOpNode
 terminal exit b =
-  let uid = b.nextNode; home = b.current.rgnId in case exit of
+  let uid = nextId b; home = b.current.rgnId in case exit of
     YieldValue u => do
       checkOperands b [u] [b.current.result] "return"
       pure (mkTermNode uid home [u] InstReturn).node
@@ -402,7 +406,7 @@ terminal exit b =
     crash cause loc ids = do
       ts <- operandTypes b ids
       unless (crashTypesOk cause ts) $ Left (ErrBinding ("invalid operand for " ++ crashCauseName cause))
-      pure (mkTermNode b.nextNode b.current.rgnId ids (InstCrash cause loc)).node
+      pure (mkTermNode (nextId b) b.current.rgnId ids (InstCrash cause loc)).node
 
 seal : OpenRegion -> Maybe RegionId -> RegionKind -> UOpId -> RegionNode
 seal r parent kind term = MkRegionNode r.rgnId parent kind r.args [] (reverse r.stepsRev) term
@@ -412,9 +416,9 @@ close (exit, b) = do
   InSub body parent rest <- pure b.parents | AtRoot => Left ErrCloseAtRoot
   nd <- terminal exit b
   let sub = b.current
-      sealed = seal sub (Just parent.rgnId) (bodyKind body) b.nextNode
+      sealed = seal sub (Just parent.rgnId) (bodyKind body) nd.nodeId
   Right (body, sub.rgnId, { finishedRgnsRev $= (sealed ::), nodesRev $= (nd ::)
-                          , nextNode $= S, parents := rest, current := parent } b)
+                          , nextNode $= snd . allot, parents := rest, current := parent } b)
 
 export
 finishSubRegion : RegionEnd -> Either RegionError (RegionId, FnBuilder)
@@ -430,21 +434,21 @@ finishRoot (exit, b) = do
     AtRoot => do
       nd <- terminal exit b
       let root = b.current
-          sealed = seal root Nothing RgnFnBody b.nextNode
+          sealed = seal root Nothing RgnFnBody nd.nodeId
       Right (MkFnGraph b.fnName root.result root.rgnId
                   (reverse (nd :: b.nodesRev)) (reverse (sealed :: b.finishedRgnsRev)))
 
 define : UOpNode -> OpenRegion -> FnBuilder -> (UOpId, FnBuilder)
 define nd scope b =
-  let here = { bindings $= IntMap.insert (cast nd.nodeId) (Defined nd) } scope
-  in (nd.nodeId, { nextNode $= S, nodesRev $= (nd ::), current := here } b)
+  let here = { bindings $= SortedMap.insert nd.nodeId (Defined nd) } scope
+  in (nd.nodeId, { nextNode $= snd . allot, nodesRev $= (nd ::), current := here } b)
 
 emitPure : PureKey -> FnBuilder -> (UOpId, FnBuilder)
 emitPure key b =
   case SortedMap.lookup key b.current.recipes of
     Just existing => (existing, b)
-    Nothing => define (recipeNode b.nextNode b.current.rgnId key)
-                      ({ recipes $= SortedMap.insert key b.nextNode } b.current) b
+    Nothing => define (recipeNode (nextId b) b.current.rgnId key)
+                      ({ recipes $= SortedMap.insert key (nextId b) } b.current) b
 
 0 Binding : Type -> Type
 Binding r = (ins : Instruction) -> (t : Ty) -> (xs : List UOpId) ->
@@ -453,8 +457,8 @@ Binding r = (ins : Instruction) -> (t : Ty) -> (xs : List UOpId) ->
 
 emitStmt : Binding (UOpId, FnBuilder)
 emitStmt ins ty srcs b =
-  let nd = bindNode b.nextNode ty b.current.rgnId srcs ins
-  in define nd ({ stepsRev $= (b.nextNode ::) } b.current) b
+  let nd = bindNode (nextId b) ty b.current.rgnId srcs ins
+  in define nd ({ stepsRev $= (nd.nodeId ::) } b.current) b
 
 export
 finishBody : Loc -> RegionEnd -> Either FrontErr (UOpId, FnBuilder)

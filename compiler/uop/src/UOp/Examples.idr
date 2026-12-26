@@ -9,6 +9,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.Effects
 import UOp.ExtSym
+import UOp.Id.Numbered
 import UOp.Module
 import UOp.Op
 import UOp.Typed

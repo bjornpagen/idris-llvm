@@ -484,12 +484,12 @@ instructionRoundtrip (InstExtCall (BuiltinCall s)) = Right (Back (\_ => rewrite 
 instructionRoundtrip (InstExtCall (RustCall key)) = do
   name <- wireStringRoundtrip key
   Right (Back (\rest => rewrite back name rest in Refl))
-instructionRoundtrip (InstJump r) = Right (Back (\rest => rewrite decodeNatLaw r rest in Refl))
+instructionRoundtrip (InstJump r) = Right (Back (\rest => rewrite decodeIdLaw r rest in Refl))
 instructionRoundtrip (InstSwitch arms d) = do
-  keys <- wireListRoundtrip (wirePairRoundtrip integerReads natReads) arms
+  keys <- wireListRoundtrip (wirePairRoundtrip integerReads idReads) arms
   Right (Back (\rest =>
-    rewrite ahead keys (encodeNat d) rest in
-    rewrite decodeNatLaw d rest in Refl))
+    rewrite ahead keys (encodeId d) rest in
+    rewrite decodeIdLaw d rest in Refl))
 instructionRoundtrip (InstCon s c m) = do
   formation <- wireFormationRoundtrip m
   Right (Back (\rest =>
@@ -501,28 +501,28 @@ instructionRoundtrip (InstField s c f) = Right (Back (\rest =>
   rewrite ahead (nat c) (encodeNat f) rest in
   rewrite decodeNatLaw f rest in Refl))
 instructionRoundtrip (InstLambda c r) = Right (Back (\rest =>
-  rewrite ahead (nat c) (encodeNat r) rest in
-  rewrite decodeNatLaw r rest in Refl))
-instructionRoundtrip (InstMemoDelay False r) = Right (Back (\rest => rewrite decodeNatLaw r rest in Refl))
-instructionRoundtrip (InstMemoDelay True r)  = Right (Back (\rest => rewrite decodeNatLaw r rest in Refl))
+  rewrite ahead (nat c) (encodeId r) rest in
+  rewrite decodeIdLaw r rest in Refl))
+instructionRoundtrip (InstMemoDelay False r) = Right (Back (\rest => rewrite decodeIdLaw r rest in Refl))
+instructionRoundtrip (InstMemoDelay True r)  = Right (Back (\rest => rewrite decodeIdLaw r rest in Refl))
 instructionRoundtrip (InstMemoForce l) = do
   loc <- wireLocRoundtrip l
   Right (Back (\rest => rewrite back loc rest in Refl))
 instructionRoundtrip (InstArrayBuild rk r) = Right (Back (\rest =>
-  rewrite ahead (nat rk) (encodeNat r) rest in
-  rewrite decodeNatLaw r rest in Refl))
+  rewrite ahead (nat rk) (encodeId r) rest in
+  rewrite decodeIdLaw r rest in Refl))
 instructionRoundtrip (InstArrayView rk) = Right (Back (\rest => rewrite decodeNatLaw rk rest in Refl))
 instructionRoundtrip (InstRange ax r) = Right (Back (\rest =>
-  rewrite wireAxisRoundtrip ax in rewrite decodeNatLaw r rest in Refl))
+  rewrite wireAxisRoundtrip ax in rewrite decodeIdLaw r rest in Refl))
 instructionRoundtrip (InstReduce step fp r) = do
   state <- wireTyRoundtrip step.stateTy
   Right (Back (\rest =>
     rewrite wireAcOpRoundtrip step.operation in rewrite wireFpRoundtrip fp in
-    rewrite ahead state (encodeNat r) rest in
-    rewrite decodeNatLaw r rest in
+    rewrite ahead state (encodeId r) rest in
+    rewrite decodeIdLaw r rest in
     rewrite stepRoundtrip step in Refl))
 instructionRoundtrip (InstAlloc ak)      = Right (Back (\_ => rewrite wireAllocRoundtrip ak in Refl))
-instructionRoundtrip (InstArrayUpdate r) = Right (Back (\rest => rewrite decodeNatLaw r rest in Refl))
+instructionRoundtrip (InstArrayUpdate r) = Right (Back (\rest => rewrite decodeIdLaw r rest in Refl))
 instructionRoundtrip (InstDrop dk)       = Right (Back (\_ => rewrite wireDropRoundtrip dk in Refl))
 instructionRoundtrip (InstReuse s c m) = do
   plan <- wireReusePlanRoundtrip m
@@ -550,13 +550,13 @@ resultLaw nd law rest with (intrinsicResult nd.instr) proof known
 public export
 wireNodeRoundtrip : (nd : UOpNode) -> Either WireError (Reads Wire.encodeNode Wire.decodeNode nd)
 wireNodeRoundtrip nd = do
-  srcs <- wireListRoundtrip natReads nd.src
+  srcs <- wireListRoundtrip idReads nd.src
   fields <- instructionRoundtrip nd.instr
   ty <- wireTyRoundtrip nd.ty
   Right (Back (\rest =>
-    rewrite ahead (nat nd.nodeId) (opCode nd.op :: (encodeNat nd.home ++ encodeList encodeNat nd.src ++ encodeFields nd.instr ++ encodeResult nd)) rest in
+    rewrite ahead (ident nd.nodeId) (opCode nd.op :: (encodeId nd.home ++ encodeList encodeId nd.src ++ encodeFields nd.instr ++ encodeResult nd)) rest in
     rewrite opCodeRoundtrip nd.op in
-    rewrite ahead (nat nd.home) (encodeList encodeNat nd.src ++ encodeFields nd.instr ++ encodeResult nd) rest in
+    rewrite ahead (ident nd.home) (encodeList encodeId nd.src ++ encodeFields nd.instr ++ encodeResult nd) rest in
     rewrite ahead srcs (encodeFields nd.instr ++ encodeResult nd) rest in
     rewrite ahead fields (encodeResult nd) rest in
     rewrite resultLaw nd ty rest in
@@ -582,24 +582,24 @@ wireBlockArgRoundtrip : (arg : BlockArg) -> Either WireError (Reads Wire.encodeB
 wireBlockArgRoundtrip (MkBlockArg i ty m) = do
   param <- wireParameterRoundtrip (ty, m)
   Right (Back (\rest =>
-    rewrite ahead (nat i) (encodeParameter (ty, m)) rest in
+    rewrite ahead (ident i) (encodeParameter (ty, m)) rest in
     rewrite back param rest in Refl))
 
 public export
 wireRegionRoundtrip : (rn : RegionNode) -> Either WireError (Reads Wire.encodeRegion Wire.decodeRegion rn)
 wireRegionRoundtrip (MkRegionNode rid par knd args decls ss tm) = do
-  parent <- wireMaybeRoundtrip natReads par
+  parent <- wireMaybeRoundtrip idReads par
   params <- wireListRoundtrip wireBlockArgRoundtrip args
-  declared <- wireListRoundtrip (wirePairRoundtrip natReads natReads) decls
-  stmts <- wireListRoundtrip natReads ss
+  declared <- wireListRoundtrip (wirePairRoundtrip natReads idReads) decls
+  stmts <- wireListRoundtrip idReads ss
   Right (Back (\rest =>
-    rewrite ahead (nat rid) (encodeMaybe encodeNat par ++ [rgnKindCode knd] ++ encodeList encodeBlockArg args ++ encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) rest in
-    rewrite ahead parent ([rgnKindCode knd] ++ encodeList encodeBlockArg args ++ encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) rest in
+    rewrite ahead (ident rid) (encodeMaybe encodeId par ++ [rgnKindCode knd] ++ encodeList encodeBlockArg args ++ encodeList (encodePair encodeNat encodeId) decls ++ encodeList encodeId ss ++ encodeId tm) rest in
+    rewrite ahead parent ([rgnKindCode knd] ++ encodeList encodeBlockArg args ++ encodeList (encodePair encodeNat encodeId) decls ++ encodeList encodeId ss ++ encodeId tm) rest in
     rewrite wireRgnKindRoundtrip knd in
-    rewrite ahead params (encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) rest in
-    rewrite ahead declared (encodeList encodeNat ss ++ encodeNat tm) rest in
-    rewrite ahead stmts (encodeNat tm) rest in
-    rewrite decodeNatLaw tm rest in Refl))
+    rewrite ahead params (encodeList (encodePair encodeNat encodeId) decls ++ encodeList encodeId ss ++ encodeId tm) rest in
+    rewrite ahead declared (encodeList encodeId ss ++ encodeId tm) rest in
+    rewrite ahead stmts (encodeId tm) rest in
+    rewrite decodeIdLaw tm rest in Refl))
 
 public export
 wireFnBodyRoundtrip : (fg : FnGraph) -> Either WireError (Reads Wire.encodeFnBody Wire.decodeFnBody fg)
@@ -609,9 +609,9 @@ wireFnBodyRoundtrip (MkFnGraph nm rt root nds rgs) = do
   nodes <- wireListRoundtrip wireNodeRoundtrip nds
   regions <- wireListRoundtrip wireRegionRoundtrip rgs
   Right (Back (\rest =>
-    rewrite ahead name (encodeTy rt ++ encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest in
-    rewrite ahead ty (encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest in
-    rewrite ahead (nat root) (encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest in
+    rewrite ahead name (encodeTy rt ++ encodeId root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest in
+    rewrite ahead ty (encodeId root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest in
+    rewrite ahead (ident root) (encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest in
     rewrite ahead nodes (encodeList encodeRegion rgs) rest in
     rewrite back regions rest in Refl))
 
@@ -943,11 +943,11 @@ decodeFieldsCanon OpExtCall (tag :: r1) with (decEq tag 0)
   _ | No _ with (decEq tag 1)
     _ | No _ = Failed
     _ | Yes eq = andThen (decodeTagCanon symFromCodeCanon r1) $ \(_, _), es => Gave (Refl, (), cons (sym eq) es)
-decodeFieldsCanon OpJump bs = andThen (decodeNatCanon bs) $ \(_, _), e => Gave (Refl, (), e)
+decodeFieldsCanon OpJump bs = andThen (decodeIdCanon bs) $ \(_, _), e => Gave (Refl, (), e)
 decodeFieldsCanon OpSwitch bs =
-  andThen (decodeListCanon (decodePairCanon decodeIntegerCanon decodeNatCanon) bs) $ \(arms, r1), ea =>
-  andThen (decodeNatCanon r1) $ \(_, _), ed =>
-  Gave (Refl, (), join (encodeList (encodePair encodeInteger encodeNat) arms) ea ed)
+  andThen (decodeListCanon (decodePairCanon decodeIntegerCanon decodeIdCanon) bs) $ \(arms, r1), ea =>
+  andThen (decodeIdCanon r1) $ \(_, _), ed =>
+  Gave (Refl, (), join (encodeList (encodePair encodeInteger encodeId) arms) ea ed)
 decodeFieldsCanon OpCon bs =
   andThen (decodeNatCanon bs) $ \(s, r1), es =>
   andThen (decodeNatCanon r1) $ \(c, r2), ec =>
@@ -958,25 +958,25 @@ decodeFieldsCanon OpField bs =
   andThen (decodeNatCanon r2) $ \(_, _), ef => Gave (Refl, (), join (encodeNat s) es (join (encodeNat c) ec ef))
 decodeFieldsCanon OpLambda bs =
   andThen (decodeNatCanon bs) $ \(c, r1), ec =>
-  andThen (decodeNatCanon r1) $ \(_, _), er => Gave (Refl, (), join (encodeNat c) ec er)
+  andThen (decodeIdCanon r1) $ \(_, _), er => Gave (Refl, (), join (encodeNat c) ec er)
 decodeFieldsCanon OpMemoDelay bs =
   andThen (decodeBoolCanon bs) $ \(b, r1), eb =>
-  andThen (decodeNatCanon r1) $ \(_, _), er => Gave (Refl, (), join (encodeBool b) eb er)
+  andThen (decodeIdCanon r1) $ \(_, _), er => Gave (Refl, (), join (encodeBool b) eb er)
 decodeFieldsCanon OpMemoForce bs = andThen (decodeLocCanon bs) $ \(_, _), e => Gave (Refl, (), e)
 decodeFieldsCanon OpArrayBuild bs =
   andThen (decodeNatCanon bs) $ \(rk, r1), ek =>
-  andThen (decodeNatCanon r1) $ \(_, _), er => Gave (Refl, (), join (encodeNat rk) ek er)
+  andThen (decodeIdCanon r1) $ \(_, _), er => Gave (Refl, (), join (encodeNat rk) ek er)
 decodeFieldsCanon OpArrayView bs = andThen (decodeNatCanon bs) $ \(_, _), e => Gave (Refl, (), e)
 decodeFieldsCanon OpRange bs =
   andThen (decodeTagCanon axisKindFromCodeCanon bs) $ \(_, r1), ea =>
-  andThen (decodeNatCanon r1) $ \(_, _), er => Gave (Refl, (), tagged ea er)
+  andThen (decodeIdCanon r1) $ \(_, _), er => Gave (Refl, (), tagged ea er)
 decodeFieldsCanon OpReduce bs with (decodeTag TagAcOp acOpFromCode bs) proof hAc
   _ | Left _ = Failed
   _ | Right (ac, r1) with (decodeTag TagFpContract fpFromCode r1) proof hFp
     _ | Left _ = Failed
     _ | Right (fp, more) with (decodeTy more) proof hTy
       _ | Left _ = Failed
-      _ | Right (t, tail) with (decodeNat tail) proof hR
+      _ | Right (t, tail) with (decodeId {space = Regions} tail) proof hR
         _ | Left _ = Failed
         _ | Right (r, r2) with (scalarStep ac t) proof hSt
           _ | Nothing = Failed
@@ -987,9 +987,9 @@ decodeFieldsCanon OpReduce bs with (decodeTag TagAcOp acOpFromCode bs) proof hAc
                 rewrite tyEq in
                 tagged (answered (decodeTagCanon acOpFromCodeCanon bs) hAc) $
                 tagged (answered (decodeTagCanon fpFromCodeCanon r1) hFp) $
-                join (encodeTy t) (answered (decodeTyCanon more) hTy) (answered (decodeNatCanon tail) hR))
+                join (encodeTy t) (answered (decodeTyCanon more) hTy) (answered (decodeIdCanon tail) hR))
 decodeFieldsCanon OpAlloc bs = andThen (decodeTagCanon allocKindFromCodeCanon bs) $ \(_, _), e => Gave (Refl, (), e)
-decodeFieldsCanon OpArrayUpdate bs = andThen (decodeNatCanon bs) $ \(_, _), e => Gave (Refl, (), e)
+decodeFieldsCanon OpArrayUpdate bs = andThen (decodeIdCanon bs) $ \(_, _), e => Gave (Refl, (), e)
 decodeFieldsCanon OpDrop bs = andThen (decodeTagCanon dropKindFromCodeCanon bs) $ \(_, _), e => Gave (Refl, (), e)
 decodeFieldsCanon OpReuse bs =
   andThen (decodeNatCanon bs) $ \(s, r1), es =>
@@ -1020,19 +1020,19 @@ decodeClosSigCanon bs =
 public export
 0 decodeBlockArgCanon : Canonical Wire.encodeBlockArg Wire.decodeBlockArg
 decodeBlockArgCanon bs =
-  andThen (decodeNatCanon bs) $ \(arg, r1), ea =>
-  andThen (decodeParameterCanon r1) $ \((_, _), _), ep => Gave $ join (encodeNat arg) ea ep
+  andThen (decodeIdCanon bs) $ \(arg, r1), ea =>
+  andThen (decodeParameterCanon r1) $ \((_, _), _), ep => Gave $ join (encodeId arg) ea ep
 
 public export
 0 decodeRegionCanon : Canonical Wire.encodeRegion Wire.decodeRegion
 decodeRegionCanon bs =
-  andThen (decodeNatCanon bs) $ \(rid, r1), e1 =>
-  andThen (decodeMaybeCanon decodeNatCanon r1) $ \(par, r2), e2 =>
+  andThen (decodeIdCanon bs) $ \(rid, r1), e1 =>
+  andThen (decodeMaybeCanon decodeIdCanon r1) $ \(par, r2), e2 =>
   andThen (decodeTagCanon rgnKindFromCodeCanon r2) $ \(_, r3), e3 =>
   andThen (decodeListCanon decodeBlockArgCanon r3) $ \(args, r4), e4 =>
-  andThen (decodeListCanon (decodePairCanon decodeNatCanon decodeNatCanon) r4) $ \(decls, r5), e5 =>
-  andThen (decodeListCanon decodeNatCanon r5) $ \(ss, r6), e6 =>
-  andThen (decodeNatCanon r6) $ \(_, _), e7 =>
-  Gave $ join (encodeNat rid) e1 $ join (encodeMaybe encodeNat par) e2 $ tagged e3 $
-  join (encodeList encodeBlockArg args) e4 $ join (encodeList (encodePair encodeNat encodeNat) decls) e5 $
-  join (encodeList encodeNat ss) e6 e7
+  andThen (decodeListCanon (decodePairCanon decodeNatCanon decodeIdCanon) r4) $ \(decls, r5), e5 =>
+  andThen (decodeListCanon decodeIdCanon r5) $ \(ss, r6), e6 =>
+  andThen (decodeIdCanon r6) $ \(_, _), e7 =>
+  Gave $ join (encodeId rid) e1 $ join (encodeMaybe encodeId par) e2 $ tagged e3 $
+  join (encodeList encodeBlockArg args) e4 $ join (encodeList (encodePair encodeNat encodeId) decls) e5 $
+  join (encodeList encodeId ss) e6 e7

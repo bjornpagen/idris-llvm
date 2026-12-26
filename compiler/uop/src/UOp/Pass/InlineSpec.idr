@@ -128,8 +128,11 @@ openPayload {rows} {env} {mode} st callerNm sid om fwds n uses = case checkPaylo
     (\gs => let (stG, dead) = foldl (\(a, b), (x, y) => (a + x, b + y)) (the (Nat, Nat) (0, 0)) gs in pure (Just (pay, (if null vs then 0 else 1, stG, dead))))
 argument : {rows : ConstructorRows} -> {env : TypeEnv} -> Planner s rows env -> String -> CallScope s ->
            (ConsumerSlot rows cnm (List (UOpNode, Nat)), UOpId) -> ST s (ParamArg rows env, (Nat, Nat, Nat))
-argument st callerNm scope (ObservedSlot a sid om eq fwds, u) = lookupST scope.nodes u >>= maybe (pure (PassArg a u, (0, 0, 0))) (\n =>
-  readIdTableOr scope.uses u 0 >>= openPayload st callerNm sid om fwds n >>= pure . maybe (PassArg a u, (0, 0, 0)) (\(pay, g) => (OpenArg a sid om pay eq, g)))
+argument st callerNm scope (ObservedSlot a sid om eq fwds, u) = do
+  let pass = (PassArg a u, (0, 0, 0))
+  Just n <- lookupST scope.nodes u | Nothing => pure pass
+  Just uses <- readIdTable scope.uses u | Nothing => pure pass
+  maybe pass (\(pay, g) => (OpenArg a sid om pay eq, g)) <$> openPayload st callerNm sid om fwds n uses
 argument _ _ _ (PlainSlot a, u) = pure (PassArg a u, (0, 0, 0))
 argument _ _ _ (FoldingSlot a _ _ _, u) = pure (PassArg a u, (0, 0, 0))
 register : Planner s rows env -> (Worker -> ST s (Either VerifyError FnGraph)) -> ST s (Maybe (Worker, FnGraph))

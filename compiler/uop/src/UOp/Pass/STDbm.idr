@@ -12,6 +12,8 @@ module UOp.Pass.STDbm
 import Data.List
 import Data.Maybe
 import Linear.ST
+import UOp.Arena
+import UOp.Pass.STTables
 
 %hide Prelude.(>>)
 %default total
@@ -67,8 +69,8 @@ record DbmSnapshot where
 export
 data STDbm : (0 s : Type) -> Type where
   MkSTDbm : (mat : STArray s STDbm.dbmCells Int) -> (dimRef : STRef s Nat) ->
-            (infRef : STRef s Bool) -> (slots : STTable s Nat) ->
-            (slotKeys : STArray s STDbm.maxDbmVars Nat) ->
+            (infRef : STRef s Bool) -> (slots : STMap UOpId s Nat) ->
+            (slotKeys : STVec s UOpId) ->
             (matTrail : STVec s DbmUndo) -> STDbm s
 
 cellIdx : Nat -> Nat -> Nat
@@ -87,7 +89,7 @@ newSTDbm = do
   mat <- newSTArray dbmCells dbmInf
   forRangeST 0 maxDbmVars (\i => writeSTArrayNat mat (cellIdx i i) 0)
   dimRef   <- newSTRef (the Nat 1); infRef   <- newSTRef False
-  slots    <- newSTTable 64;        slotKeys <- newSTArray maxDbmVars (the Nat 0)
+  slots    <- newSTTable emptyBound; slotKeys <- newSTVec maxDbmVars
   mTrail   <- newSTVec 64
   pure (MkSTDbm mat dimRef infRef slots slotKeys mTrail)
 
@@ -103,8 +105,8 @@ rollbackDbm (MkSTDbm mat dimRef infRef slots slotKeys mTrail) snap = do
   forRangeST snap.savedMatTrail curMt (\_ => do
     mu <- popSTVec mTrail; whenJustST mu (\u => writeSTArrayNat mat u.cell u.oldVal))
   curDim <- readSTRef dimRef
-  forRangeST snap.savedDim curDim (\idx => do
-    mk <- readSTArrayNat slotKeys idx; whenJustST mk (\k => deleteST slots k))
+  forRangeST snap.savedDim curDim (\_ => do
+    mk <- popSTVec slotKeys; whenJustST mk (\k => deleteST slots k))
   whenST (snap.savedDim < curDim) (writeSTRef dimRef snap.savedDim)
   writeSTRef infRef snap.savedInfeasible
 
@@ -116,16 +118,16 @@ dbmIsInfeasible (MkSTDbm _ _ infRef _ _ _) = readSTRef infRef
 
 -- Variable interning & incremental Floyd-Warshall constraint assertion
 
-export lookupVarDbm : STDbm s -> Nat -> ST s (Maybe Nat)
+export lookupVarDbm : STDbm s -> UOpId -> ST s (Maybe Nat)
 lookupVarDbm (MkSTDbm _ _ _ slots _ _) = lookupST slots
 
-internVarDbm : STDbm s -> Nat -> ST s (Maybe Nat)
+internVarDbm : STDbm s -> UOpId -> ST s (Maybe Nat)
 internVarDbm (MkSTDbm _ dimRef _ slots slotKeys _) u = do
   cur <- lookupST slots u
   ifST (isJust cur) (pure cur)
     (do d <- readSTRef dimRef
         ifST (d >= maxDbmVars) (pure Nothing)
-          (do insertST slots u d; writeSTArrayNat slotKeys d u; writeSTRef dimRef (S d); pure (Just d)))
+          (do insertST slots u d; _ <- pushSTVec slotKeys u; writeSTRef dimRef (S d); pure (Just d)))
 
 closeDiffEdge : STDbm s -> (d, u, v : Nat) -> Int -> ST s ()
 closeDiffEdge dbm@(MkSTDbm _ _ infRef _ _ _) d u v c =
@@ -158,32 +160,32 @@ addDiffDbm dbm@(MkSTDbm _ dimRef infRef _ _ _) u v c = do
               (writeSTRef infRef True)
               (closeDiffEdge dbm d u v c))))))
 
-export addLeConstDbm : STDbm s -> Nat -> Int -> ST s ()
+export addLeConstDbm : STDbm s -> UOpId -> Int -> ST s ()
 addLeConstDbm dbm x hi =
   whenST (inDbmRange hi) (do mx <- internVarDbm dbm x; whenJustST mx (\ix => addDiffDbm dbm ix 0 hi))
 
-export addGeConstDbm : STDbm s -> Nat -> Int -> ST s ()
+export addGeConstDbm : STDbm s -> UOpId -> Int -> ST s ()
 addGeConstDbm dbm x lo =
   whenST (inDbmRange lo) (do mx <- internVarDbm dbm x; whenJustST mx (\ix => addDiffDbm dbm 0 ix (negate lo)))
 
-export addEqConstDbm : STDbm s -> Nat -> Int -> ST s ()
+export addEqConstDbm : STDbm s -> UOpId -> Int -> ST s ()
 addEqConstDbm dbm x c = do
   addLeConstDbm dbm x c; addGeConstDbm dbm x c
 
-export addVarDiffDbm : STDbm s -> Nat -> Nat -> Int -> ST s ()
+export addVarDiffDbm : STDbm s -> UOpId -> UOpId -> Int -> ST s ()
 addVarDiffDbm dbm x y c =
   whenST (inDbmRange c) (do
     mx <- internVarDbm dbm x
     whenJustST mx (\ix => do my <- internVarDbm dbm y; whenJustST my (\iy => addDiffDbm dbm ix iy c)))
 
-export addAliasDbm : STDbm s -> Nat -> Nat -> ST s ()
+export addAliasDbm : STDbm s -> UOpId -> UOpId -> ST s ()
 addAliasDbm dbm x y = do
   addVarDiffDbm dbm x y 0; addVarDiffDbm dbm y x 0
 
-export addLeIntegerDbm : STDbm s -> Nat -> Integer -> ST s ()
+export addLeIntegerDbm : STDbm s -> UOpId -> Integer -> ST s ()
 addLeIntegerDbm dbm x hi = whenJustST (integerToDbmInt hi) (\c => addLeConstDbm dbm x c)
 
-export addEqIntegerDbm : STDbm s -> Nat -> Integer -> ST s ()
+export addEqIntegerDbm : STDbm s -> UOpId -> Integer -> ST s ()
 addEqIntegerDbm dbm x c = do
   whenJustST (integerToDbmInt c) (\ci => do addLeConstDbm dbm x ci; addGeConstDbm dbm x ci)
 
@@ -192,36 +194,36 @@ addEqIntegerDbm dbm x c = do
 ifFeasible : STDbm s -> ST s Bool -> ST s Bool
 ifFeasible dbm act = do inf <- dbmIsInfeasible dbm; ifST inf (pure False) act
 
-withSlot : STDbm s -> Nat -> a -> (Nat -> ST s a) -> ST s a
+withSlot : STDbm s -> UOpId -> a -> (Nat -> ST s a) -> ST s a
 withSlot dbm x def f = do
   Just ix <- lookupVarDbm dbm x | Nothing => pure def
   f ix
 
-withSlots2 : STDbm s -> Nat -> Nat -> a -> (Nat -> Nat -> ST s a) -> ST s a
+withSlots2 : STDbm s -> UOpId -> UOpId -> a -> (Nat -> Nat -> ST s a) -> ST s a
 withSlots2 dbm x y def f = do
   Just ix <- lookupVarDbm dbm x | Nothing => pure def
   Just iy <- lookupVarDbm dbm y | Nothing => pure def
   f ix iy
 
-export queryLowerDbm : STDbm s -> Nat -> ST s (Maybe Int)
+export queryLowerDbm : STDbm s -> UOpId -> ST s (Maybe Int)
 queryLowerDbm dbm x =
   withSlot dbm x Nothing (\ix => do v <- readCell dbm (cellIdx 0 ix); pure (if v < dbmInf then Just (negate v) else Nothing))
 
 -- Contradictory zones never license deleting a guard.
 
-export impliesInBoundsDbm : STDbm s -> (idx, len : Nat) -> ST s Bool
+export impliesInBoundsDbm : STDbm s -> (idx, len : UOpId) -> ST s Bool
 impliesInBoundsDbm dbm idx len =
   ifFeasible dbm (withSlots2 dbm idx len False (\ii, il => do
     nonNeg <- readCell dbm (cellIdx 0 ii); ltLen <- readCell dbm (cellIdx ii il)
     pure (nonNeg <= 0 && ltLen <= -1)))
 
-export impliesFitsByteDbm : STDbm s -> Nat -> ST s Bool
+export impliesFitsByteDbm : STDbm s -> UOpId -> ST s Bool
 impliesFitsByteDbm dbm x =
   ifFeasible dbm (withSlot dbm x False (\ix => do
     lo <- readCell dbm (cellIdx 0 ix); hi <- readCell dbm (cellIdx ix 0)
     pure (lo <= 0 && hi <= 255)))
 
-export impliesInRangeDbm : STDbm s -> (off, cnt, sz : Nat) -> ST s Bool
+export impliesInRangeDbm : STDbm s -> (off, cnt, sz : UOpId) -> ST s Bool
 impliesInRangeDbm dbm off cnt sz =
   ifFeasible dbm (do
     Just io <- lookupVarDbm dbm off | Nothing => pure False

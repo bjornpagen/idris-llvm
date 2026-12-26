@@ -163,10 +163,10 @@ decideTyToUOp DU32 = u32Ty; decideTyToUOp DU64 = u64Ty; decideTyToUOp DBool = TB
 0 decideTyUnmanaged : (t : DecideTy) -> isManagedTy (decideTyToUOp t) = False
 decideTyUnmanaged DU32 = Refl; decideTyUnmanaged DU64 = Refl; decideTyUnmanaged DBool = Refl
 
-LowerSt : Type; LowerSt = (UOpId, List UOpNode)
+LowerSt : Type; LowerSt = (Bound Definitions, List UOpNode)
 
 emitN : (UOpId -> UOpNode) -> LowerSt -> (UOpId, LowerSt)
-emitN f (u, ns) = (u, (S u, f u :: ns))
+emitN f (end, ns) = let (u, next) = allot end in (u, (next, f u :: ns))
 
 emitK : RegionId -> PureKey -> LowerSt -> (UOpId, LowerSt)
 emitK r k = emitN (\u => recipeNode u r k)
@@ -268,20 +268,21 @@ lowerExpr r env (ForAll bd body) s0 =
 public export
 lowerDecideGraph : DecideTheorem -> Either DecideLowerError FnGraph
 lowerDecideGraph th =
-  let (extId,  s1) = emitK 0 (PKConst (CBits W64 Signed (cast (domainSize th.domain)))) (0, [])
-      (seedId, s2) = emitU32 0 noFailSentinel s1
-      (ivId,   s3) = (fst s2, (S (fst s2), snd s2))
-      (xId,    s4) = emitK 1 (PKCast CastTrunc u32Ty ivId) s3
+  let bodyId = fst (allot (widen emptyBound rootId))
+      (extId,  s1) = emitK rootId (PKConst (CBits W64 Signed (cast (domainSize th.domain)))) (emptyBound, [])
+      (seedId, s2) = emitU32 rootId noFailSentinel s1
+      (ivId,   end) = allot (fst s2)
+      (xId,    s4) = emitK bodyId (PKCast CastTrunc u32Ty ivId) (end, snd s2)
   in do
-    (okId, s5) <- lowerExpr 1 [xId] th.pred s4
-    let (sentId, s6) = emitU32 1 noFailSentinel s5
-        (elemId, s7) = emitSel 1 u32Ty okId sentId xId s6
-        (bRetId, s8) = emitN (\u => (mkTermNode u 1 [elemId] InstReturn).node) s7
-        (redId,  s9) = emitN (\u => mkReduction u fpContractStrict AcMin u32Ty 0 extId seedId 1) s8
-        (rRetId, sA) = emitN (\u => (mkTermNode u 0 [redId] InstReturn).node) s9
-        rootR = MkRegionNode 0 Nothing RgnFnBody [] [] [redId] rRetId
-        bodyR = MkRegionNode 1 (Just 0) RgnReduceBody [MkBlockArg ivId i64Ty Borrow] [] [] bRetId
-    Right (MkFnGraph ("decide_" ++ th.name) u32Ty 0 (reverse (snd sA)) [rootR, bodyR])
+    (okId, s5) <- lowerExpr bodyId [xId] th.pred s4
+    let (sentId, s6) = emitU32 bodyId noFailSentinel s5
+        (elemId, s7) = emitSel bodyId u32Ty okId sentId xId s6
+        (bRetId, s8) = emitN (\u => (mkTermNode u bodyId [elemId] InstReturn).node) s7
+        (redId,  s9) = emitN (\u => mkReduction u fpContractStrict AcMin u32Ty rootId extId seedId bodyId) s8
+        (rRetId, sA) = emitN (\u => (mkTermNode u rootId [redId] InstReturn).node) s9
+        rootR = MkRegionNode rootId Nothing RgnFnBody [] [] [redId] rRetId
+        bodyR = MkRegionNode bodyId (Just rootId) RgnReduceBody [MkBlockArg ivId i64Ty Borrow] [] [] bRetId
+    Right (MkFnGraph ("decide_" ++ th.name) u32Ty rootId (reverse (snd sA)) [rootR, bodyR])
 
 -- 5. Five Hardware-Agnostic Theorems (Zero Backend Names!)
 

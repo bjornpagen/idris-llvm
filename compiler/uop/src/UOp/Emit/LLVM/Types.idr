@@ -413,37 +413,37 @@ newSTFnBuf hdr initDbgLoc = do
 public export
 record FnScratch (0 s : Type) where
   constructor MkFnScratch
-  nodeMap      : STNatMap s UOpNode
-  argMap       : STNatMap s BlockArg
-  rgnMap       : STNatMap s RegionNode
+  nodeMap      : STMap UOpId s UOpNode
+  argMap       : STMap UOpId s BlockArg
+  rgnMap       : STMap RegionId s RegionNode
   recipes      : STVec s UOpId
-  vals         : STNatMap s LlvmVal
+  vals         : STMap UOpId s LlvmVal
   valTrail     : STVec s (UOpId, Maybe LlvmVal)
   scopeDepth   : STRef s Nat
-  rgnEntryBB   : STNatMap s (STBlock s)
-  rgnPhis      : STNatMap s (List (STPhi s))
-  bfsChildMap  : STNatMap s (List RegionId)
-  views        : STNatMap s StridedView
+  rgnEntryBB   : STMap RegionId s (STBlock s)
+  rgnPhis      : STMap RegionId s (List (STPhi s))
+  bfsChildMap  : STMap RegionId s (List RegionId)
+  views        : STMap UOpId s StridedView
   bfsQueue     : STVec s RegionId
-  bigCmpEqOnly : STNatMap s ()
-  bigCmpEqRes  : STNatMap s LlvmVal
+  bigCmpEqOnly : STMap UOpId s ()
+  bigCmpEqRes  : STMap UOpId s LlvmVal
 
 newFnScratch : ST s (FnScratch s)
 newFnScratch = do
-  nm <- newSTNatMap 64
-  am <- newSTNatMap 16
-  rm <- newSTNatMap 32
+  nm <- newSTTable emptyBound
+  am <- newSTTable emptyBound
+  rm <- newSTTable emptyBound
   recipes <- newSTVec 32
-  vs <- newSTNatMap 64
+  vs <- newSTTable emptyBound
   vt <- newSTVec 16
   sd <- newSTRef (the Nat 0)
-  rb <- newSTNatMap 32
-  rp <- newSTNatMap 32
-  bc <- newSTNatMap 32
-  views <- newSTNatMap 0
+  rb <- newSTTable emptyBound
+  rp <- newSTTable emptyBound
+  bc <- newSTTable emptyBound
+  views <- newSTTable emptyBound
   bq <- newSTVec 32
-  bce <- newSTNatMap 8
-  bcr <- newSTNatMap 8
+  bce <- newSTTable emptyBound
+  bcr <- newSTTable emptyBound
   pure (MkFnScratch nm am rm recipes vs vt sd rb rp bc views bq bce bcr)
 
 ||| O(V + E) dead-block pruning via `STWorklist s VisitOnce` + `STBitSet` and
@@ -560,20 +560,20 @@ record FnCtx (0 s : Type) where
   emit    : EmitCtx s
   fg      : FnGraph
   fnCC    : CallConv
-  rgnCap  : Nat
+  rgnCap  : Bound Regions
   scratch : FnScratch s
 
 namespace FnCtx
-  public export (.nodeMap)     : FnCtx s -> STNatMap s UOpNode
+  public export (.nodeMap)     : FnCtx s -> STMap UOpId s UOpNode
   (.nodeMap) fc = fc.scratch.nodeMap
 
-  public export (.rgnMap)      : FnCtx s -> STNatMap s RegionNode
+  public export (.rgnMap)      : FnCtx s -> STMap RegionId s RegionNode
   (.rgnMap) fc = fc.scratch.rgnMap
 
-  public export (.rgnEntryBB)  : FnCtx s -> STNatMap s (STBlock s)
+  public export (.rgnEntryBB)  : FnCtx s -> STMap RegionId s (STBlock s)
   (.rgnEntryBB) fc = fc.scratch.rgnEntryBB
 
-  public export (.bigCmpEqRes) : FnCtx s -> STNatMap s LlvmVal
+  public export (.bigCmpEqRes) : FnCtx s -> STMap UOpId s LlvmVal
   (.bigCmpEqRes) fc = fc.scratch.bigCmpEqRes
 
 ||| Clear all 14 per-function lowering scratch tables.
@@ -671,7 +671,7 @@ classifyFnTiersST uir = do
       Just base => modifySTRef fastBasesRef (smInsert base ())
       Nothing   => pure ())
   fastBases <- readSTRef fastBasesRef
-  liveFramedScc <- newSTNatMap 16
+  liveFramedScc <- newSTNatMap (the Nat 16)
   forEachST uir.fns (\fg =>
     case stripKnownSuffix "__fr" fg.fnName of
       Just base =>
@@ -716,7 +716,7 @@ markUnsizedCtor unsized anyMarkedRef sid cid = do
       already <- containsNatMap cs cid
       ifST already (pure False) (do insertNatMap cs cid (); writeSTRef anyMarkedRef True; pure True)
     Nothing => do
-      cs <- newSTNatMap 4
+      cs <- newSTNatMap (the Nat 4)
       insertNatMap cs cid ()
       putSumEntry unsized sid (ReusedCtors cs)
       writeSTRef anyMarkedRef True
@@ -741,7 +741,7 @@ mergeTokOrigin TokUnknown _ = TokUnknown
 mergeTokOrigin _ TokUnknown = TokUnknown
 mergeTokOrigin (TokKnown a) (TokKnown b) = TokKnown (a ++ b)
 
-localTokOriginST : LayoutTable -> STTable s Definition -> UOpId -> ST s TokOrigin
+localTokOriginST : LayoutTable -> STMap UOpId s Definition -> UOpId -> ST s TokOrigin
 localTokOriginST lays defs tok = do
   mTok <- lookupST defs tok
   case mTok of
@@ -772,11 +772,10 @@ findRootArgIdx target = go 0
     go _ [] = Nothing
     go k (a :: rest) = if a.argId == target then Just k else go (S k) rest
 
-buildArmTagMapST : FnGraph -> ST s (STNatMap s Integer)
+buildArmTagMapST : FnGraph -> ST s (STMap RegionId s Integer)
 buildArmTagMapST fg = do
-  let rCap = regionCapacity fg
-  tags <- newSTNatMap (max 4 rCap)
-  ns <- newSTNatMap (max 4 (definitionCapacity fg))
+  tags <- newSTTable (regionCapacity fg)
+  ns <- newSTTable (definitionCapacity fg)
   forEachST fg.nodes (\nd => insertNatMap ns nd.nodeId nd)
   forEachST fg.regions (\rn => do
     mTerm <- lookupNatMap ns rn.term
@@ -892,7 +891,7 @@ newSharedModMeta uir lays opts = do
         grp <- findUF uf fi
         tainted <- testBitST taintedGroups grp
         armTags <- ifST (any (\nd => nd.op == OpFrameOp) fg.nodes)
-                     (buildArmTagMapST fg) (newSTNatMap 1)
+                     (buildArmTagMapST fg) (newSTTable emptyBound)
         forEachST fg.nodes (\nd => whenJustST (directCall nd) (\ct => let calleeNm = ct.callee in do
           let walkArgs : Nat -> List UOpId -> ST s ()
               walkArgs _ [] = pure ()

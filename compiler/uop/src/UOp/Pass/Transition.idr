@@ -81,7 +81,7 @@ indexWorker demands acc@(base, ws) g = case dispatchOf demands base g of
 
 -- An arm guards only calls made inside it. Calls in other regions are
 -- conservatively unconditional, including calls made before dispatch.
-transfers : Workers -> STTable s (List Nat) -> FnGraph -> ST s ()
+transfers : Workers -> STNatMap s (List (Nat, String, RegionId)) -> FnGraph -> ST s ()
 transfers ws es g =
   let calls = mapMaybe site g.nodes in
   unlessST (null calls) (do
@@ -98,7 +98,7 @@ transfers ws es g =
       -- Forwarding the same formal to the same dispatch cannot add a state.
       unlessST (g.fnName == name && actual == Just d.formal) (do
         let src = fromMaybe 0 (owner >>= (\a => SM.lookup call.home a.states))
-        consNatMap es src dest)))
+        consNatMap es src (dest, name, d.root))))
   where
     site : UOpNode -> Maybe (UOpNode, String, Dispatch)
     site n = case n.instr of
@@ -108,24 +108,20 @@ transfers ws es g =
 
 -- The worklist deduplicates at insertion. Independently check closure
 -- over the recorded rows, including entry and every unknown-argument fan.
--- A target outside the numbered arms is an error too.
+-- Each edge names a region of the function that its target belongs to.
 reachable : Nat -> Workers -> List FnGraph -> ST s (Either VerifyError (STBitSet s))
 reachable cap ws fs = do
-  es <- newSTTable cap
-  forEachST (SM.toList ws) (\(_, d) => insertST es d.base (map snd d.order))
+  es <- newSTNatMap cap
+  forEachST (SM.toList ws) (\(name, d) => insertST es d.base (map (\(r, at) => (at, name, r)) d.order))
   forEachST fs (transfers ws es)
   wl <- newVisitWorklist cap
   _ <- pushWorklist wl 0
-  drainVisitOnce wl (\i => lookupOrST es i [] >>= pushAllWorklist wl)
-  live <- toListST es >>= filterListST (isVisited wl . fst)
-  lost <- filterListST (map not . isVisited wl) (concatMap snd live)
+  drainVisitOnce wl (\i => lookupOrST es i [] >>= pushAllWorklist wl . map fst)
+  live <- toListNatMap es >>= filterListST (isVisited wl . fst)
+  lost <- filterListST (map not . isVisited wl . fst) (concatMap snd live)
   pure (case lost of
     [] => Right (visitedSet wl)
-    i :: _ => Left (maybe (ErrMissingRegion i) (\(name, r, _) => ErrInFunction name (ErrOrphanRegion r))
-                          (find (\(_, _, at) => at == i) arms)))
-  where
-    arms : List (String, RegionId, Nat)
-    arms = concatMap (\(name, d) => (name, d.root, d.base) :: map (name,) d.order) (SM.toList ws)
+    (_, name, r) :: _ => Left (ErrInFunction name (ErrOrphanRegion r)))
 
 -- No DCE of statements or operands here. Keep every region structurally
 -- reachable through the new terminator and the original statements.
@@ -221,21 +217,21 @@ record Product where
   routes : List (Integer, RegionId)
   edges : List UOpNode
   bodies : List RegionNode
-  nextNode : UOpId
-  nextRegion : RegionId
+  nextNode : Bound Definitions
+  nextRegion : Bound Regions
 
 edge : RegionId -> RegionId -> List UOpId -> Product -> Maybe (RegionId, Product)
 edge owner dest xs p = case SM.lookup xs p.choices of
   Just r => Just (r,p)
   Nothing => do
     let cost = S (length xs)
-        r = p.nextRegion
-        k = p.nextNode
+        (r, regions) = allot p.nextRegion
+        (k, nodes) = allot p.nextNode
     _ <- guard (cost <= p.available)
     let j = (mkTermNode k r xs (InstJump dest)).node
         arm = MkRegionNode r (Just owner) RgnSwitchArm [] [] [] k
     pure (r, Merged (minus p.available cost) (SM.insert xs r p.choices)
-                    p.routes (j :: p.edges) (arm :: p.bodies) (S k) (S r))
+                    p.routes (j :: p.edges) (arm :: p.bodies) nodes regions)
 
 zipColumns : FnGraph -> RegionId -> List Column -> Maybe (RegionId, Product)
 zipColumns g dest cols = do

@@ -74,7 +74,7 @@ destination layouts name ty arity top pDrops call con = do
 -- immutable projected field stays immediately before its construction.
 -- A post-call `DropFull` of a temporary passed to a borrowed parameter is
 -- also recorded so single-loop TRMC can promote that loop parameter to `Owned`.
-findArm : LayoutTable -> STFnArena s -> STIdTable s Nat -> Nat ->
+findArm : LayoutTable -> STFnArena s -> STIdTable UOpId s Nat -> Nat ->
           RegionNode -> ST s (Maybe TrmcArm)
 findArm layouts arena uses arity rn = do
   Just term <- lookupNodeST arena rn.term | Nothing => pure Nothing
@@ -85,7 +85,7 @@ findArm layouts arena uses arity rn = do
     walk _ _ _ [] = pure Nothing
     walk top outer pDrops (u :: us) = do
       Just n <- lookupNodeST arena u | Nothing => pure Nothing
-      count <- readIdTableOr uses u 0
+      Just count <- readIdTable uses u | Nothing => pure Nothing
       True <- pure (n.home == rn.rgnId) | False => pure Nothing
       case (outer, n.instr, n.src, count) of
         (Just parent, InstDup, [v], 0) => do
@@ -114,11 +114,11 @@ record TrmcAnalysis (0 s : Type) where
   constructor MkTrmcAnalysis
   body             : RegionNode
   arena            : STFnArena s
-  removed          : STBitSet s
-  fnRetBS          : STBitSet s
+  removed          : STSet UOpId s
+  fnRetBS          : STSet RegionId s
   armsVec          : STVec s TrmcArm
   armCnt           : Nat
-  armRgnBS         : STBitSet s
+  armRgnBS         : STSet RegionId s
   hasOtherSelfCall : Bool
   promotedSlots    : List Nat
 
@@ -143,12 +143,12 @@ insertUniqNat : Nat -> List Nat -> List Nat
 insertUniqNat x [] = [x]
 insertUniqNat x (y :: ys) = if x == y then y :: ys else if x < y then x :: y :: ys else y :: insertUniqNat x ys
 
-validatePostDropsST : LayoutTable -> STIdTable s Nat -> RegionNode -> List TrmcArm -> ST s (Maybe (List Nat))
+validatePostDropsST : LayoutTable -> STIdTable UOpId s Nat -> RegionNode -> List TrmcArm -> ST s (Maybe (List Nat))
 validatePostDropsST layouts uses body arms = go arms []
   where
     checkOne : TrmcArm -> List Nat -> (UOpId, UOpId) -> ST s (Maybe (List Nat))
     checkOne arm acc (_, v) = do
-      2 <- readIdTableOr uses v 0 | _ => pure Nothing
+      Just 2 <- readIdTable uses v | _ => pure Nothing
       Just slot <- pure (findUniqueSlot v arm.call.src) | Nothing => pure Nothing
       Just arg <- pure (nthList slot body.args) | Nothing => pure Nothing
       ifST (arg.argMode == Borrow && isTrackedTrmcTy layouts arg.argTy)
@@ -384,7 +384,7 @@ lowerAnalyzedSplitWorkerST usedNames fg0 an = do
 -- constructor immediately wraps a self call. This decision grants no
 -- rewrite rights. The counted suffix must still satisfy findArm.
 export
-freshResultsST : LayoutTable -> FnGraph -> Nat -> STTable s UOpNode -> STTable s RegionNode -> ST s Bool
+freshResultsST : LayoutTable -> FnGraph -> Nat -> STMap UOpId s UOpNode -> STMap RegionId s RegionNode -> ST s Bool
 freshResultsST layouts fg arity nodes regions = allListST eligible fg.nodes
   where
     eligible : UOpNode -> ST s Bool

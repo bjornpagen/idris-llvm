@@ -42,8 +42,8 @@ liftAll : List (ResolvedFamily, LambdaSite) -> List FnGraph -> ST s (Either Veri
 liftAll sites originals = do
   let indexed = indexFrom 0 originals
   sources <- liftSourcesST snd sites indexed
-  regions <- newSTTable 32
-  nodes <- newSTTable 64
+  regions <- newSTTable emptyBound
+  nodes <- newSTTable emptyBound
   stack <- newSTVec 32
   rs <- newSTVec 32
   ns <- newSTVec 64

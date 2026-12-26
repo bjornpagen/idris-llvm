@@ -23,7 +23,7 @@ import UOp.Pass.STTables
 ||| prefix backwards to close the needed set over its fields. The returned
 ||| cells run in definition order, with their literals marked in needed.
 export
-staticDependencies : (UOpId -> ST s (Maybe UOpNode)) -> STBitSet s -> List UOpId -> ST s (List UOpNode)
+staticDependencies : (UOpId -> ST s (Maybe UOpNode)) -> STSet UOpId s -> List UOpId -> ST s (List UOpNode)
 staticDependencies nodeAt needed spine = do
   cells <- newSTRef []
   forEachST (reverse spine) (\u => do
@@ -86,7 +86,7 @@ promoteFnST eligible fg =
       -- Record one edge per outstanding operand, including repeated fields.
       forRangeST 0 nElig $ \ci => do
         Just nd <- readSTVec elig ci | Nothing => pure ()
-        let owe : Nat -> Nat -> ST s Nat
+        let owe : Nat -> UOpId -> ST s Nat
             owe count u = do
               False <- isVisited ready u | True => pure count
               consNatMap waiting u ci

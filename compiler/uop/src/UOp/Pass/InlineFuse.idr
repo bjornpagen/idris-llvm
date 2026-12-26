@@ -122,12 +122,12 @@ record Worker where
   constructor AtWorker
   index : Nat
   name  : String
-bindFormals : UOpId -> List BlockArg -> List (ParamArg rows env) -> Maybe (List BlockArg, List (UOpId, Nat, Nat, List UOpId))
+bindFormals : Bound Definitions -> List BlockArg -> List (ParamArg rows env) -> Maybe (List BlockArg, List (UOpId, Nat, Nat, List UOpId))
 bindFormals _ [] [] = Just ([], [])
 bindFormals fresh (ra :: ras) (p :: rest) = let fa = argFormal p in if fa.argId /= ra.argId || argSpec fa /= argSpec ra then Nothing else case p of
   PassArg a _ => map (\(fs, os) => (a :: fs, os)) (bindFormals fresh ras rest)
   OpenArg a sid _ (MkPayload cid pfs _ _) _ => let fs = freshArgs fresh (map (fieldSpec a.argMode) pfs) in
-    map (\(mfs, mos) => (fs ++ mfs, (a.argId, sid, cid, map argId fs) :: mos)) (bindFormals (fresh + length fs) ras rest)
+    map (\(mfs, mos) => (fs ++ mfs, (a.argId, sid, cid, map argId fs) :: mos)) (bindFormals (spanning (.argId) fresh fs) ras rest)
 bindFormals _ _ _ = Nothing
 
 ||| Specialize a consumer directly from checked argument choices.
@@ -152,12 +152,12 @@ specializeST w f args retargetSelf = do
     _ => g2
 
 -- Fuel-free well-founded key climb powering InstField descent and switch-arm lookup.
-takeBy : (a -> Nat) -> Nat -> (xs : List a) -> Maybe (a, Subset (List a) (\ys => LT (length ys) (length xs)))
+takeBy : Eq k => (a -> k) -> k -> (xs : List a) -> Maybe (a, Subset (List a) (\ys => LT (length ys) (length xs)))
 takeBy _ _ [] = Nothing
 takeBy key u (x :: xs) = if key x == u then Just (x, Element xs reflexive) else map (\(hit, Element rest lt) => (hit, Element (x :: rest) (LTESucc lt))) (takeBy key u xs)
-climbWF : (a -> Nat) -> (a -> Maybe (Either b Nat)) -> List a -> Nat -> Maybe b
+climbWF : Eq k => (a -> k) -> (a -> Maybe (Either b k)) -> List a -> k -> Maybe b
 climbWF key step xs = go xs (sizeAccessible xs) where
-  go : (rem : List a) -> (0 _ : SizeAccessible rem) -> Nat -> Maybe b
+  go : (rem : List a) -> (0 _ : SizeAccessible rem) -> k -> Maybe b
   go rem (Access rec) cur = case takeBy key cur rem of
     Nothing => Nothing
     Just (hit, Element rest lt) => step hit >>= either Just (go rest (rec rest lt))
@@ -172,14 +172,14 @@ safeRegion r = elem r.kind [RgnFnBody, RgnSwitchArm, RgnJoin] && all (\a => a.ar
 data OrderLaw : (0 prod : FnGraph) -> (0 cnm : String) -> (0 ns : List UOpNode) -> Type where
   ByPureProd : (0 _ : acyclicTransfers prod = True) -> (0 _ : allList (\n => isSelfCall prod.fnName n || pureStepInstr n.instr) prod.nodes = True) -> OrderLaw prod cnm ns
   ByPureStep : (0 _ : acyclicTransfers prod = True) -> (0 _ : allList (\n => n.instr == InstTailCall cnm || pureStepInstr n.instr) ns = True) -> OrderLaw prod cnm ns
-toSub : (n : Nat) -> (UOpId, UOpId) -> Maybe (UOpId, Subset Nat (\i => LT i n))
+toSub : (n : Nat) -> (UOpId, Nat) -> Maybe (UOpId, Subset Nat (\i => LT i n))
 toSub n (u, i) = map (\lt => (u, Element i lt)) (decMaybe (isLT i n))
 indexLT : (xs : List a) -> (k : Nat) -> (0 _ : LT k (length xs)) -> a
 indexLT []        _     _           impossible
 indexLT (x :: _)  Z     _           = x
 indexLT (_ :: xs) (S k) (LTESucc p) = indexLT xs k p
 data StepArm : (0 rows : ConstructorRows) -> (0 sid : Nat) -> (0 cnm : String) -> (0 cid : Nat) -> (0 ts : List Ty) -> Type where
-  MkStep : (armR, recField : Nat) -> (0 _ : nthList recField ts = Just (TSum sid)) -> (0 _ : fieldsAt rows sid cid = Just ts) -> List (UOpId, Subset Nat (\i => LT i (length ts))) -> (ns : List UOpNode) -> List RegionId -> BoolDec (allList (\n => n.instr == InstTailCall cnm || pureStepInstr n.instr) ns) -> StepArm rows sid cnm cid ts
+  MkStep : (armR : RegionId) -> (recField : Nat) -> (0 _ : nthList recField ts = Just (TSum sid)) -> (0 _ : fieldsAt rows sid cid = Just ts) -> List (UOpId, Subset Nat (\i => LT i (length ts))) -> (ns : List UOpNode) -> List RegionId -> BoolDec (allList (\n => n.instr == InstTailCall cnm || pureStepInstr n.instr) ns) -> StepArm rows sid cnm cid ts
 data CoveredCtors : (0 rows : ConstructorRows) -> (0 sid : Nat) -> (0 cnm : String) -> (0 cid : Nat) -> (0 hasRec : Bool) -> (0 cs : List (List Ty)) -> Type where
   CovNil  : CoveredCtors rows sid cnm cid False []
   CovBase : {0 ts : List Ty} -> (0 _ : fieldsAt rows sid cid = Just ts) -> CoveredCtors rows sid cnm (S cid) h rem -> CoveredCtors rows sid cnm cid h (ts :: rem)
@@ -300,7 +300,7 @@ postSelfOk nm m rc c True sc (u :: us) = if u == c then postSelfOk nm m rc c Tru
 data RoutedExit : (0 rows : ConstructorRows) -> (0 env : TypeEnv) -> (0 sid : Nat) -> (0 prod : FnGraph) -> (0 cnm : String) -> Type where
   ToWorker : UOpNode -> {0 nd : UOpNode} -> CheckedPayload rows env Owned sid nd -> RoutedExit rows env sid prod cnm
   ToSelf   : UOpNode -> List UOpId -> RoutedExit rows env sid prod cnm
-  ToStep   : UOpNode -> UOpId -> List UOpId -> UOpId -> RegionId -> {0 nd : UOpNode} -> {0 cid : Nat} -> (0 _ : nd.instr = InstCon sid cid FreshCell) -> (pl : PeelPlan) -> (0 _ : OrderLaw prod cnm pl.armNodes) -> RoutedExit rows env sid prod cnm
+  ToStep   : UOpNode -> UOpId -> List UOpId -> UOpId -> RegionId -> {0 nd : UOpNode} -> {0 cid : Nat} -> (0 _ : nd.instr = InstCon sid cid FreshCell) -> (pl : PeelPlan UOpId) -> (0 _ : OrderLaw prod cnm pl.armNodes) -> RoutedExit rows env sid prod cnm
 public export data FusionKind = FusedSpine | RoutedExits
 
 ||| Verify every producer exit under `OrderLaw` and complete constructor coverage,
@@ -351,7 +351,7 @@ fuseExitsST {sid} prod consumer sp openPay tailBox needWorker regWorker = do
         ToStep _ _ _ _ _ _ _ _ => (S st, sf, w)) (the (Nat, Nat, Nat) (0, 0, 0)) exits
   True <- pure ((wk > 0 || st > 0) && (st == 0 || length selfs == st + sf)) | False => pure Nothing
   let bArgs = freshArgs (definitionCapacity prod) bSpecs
-      aArgs = freshArgs (definitionCapacity prod + length bArgs) aSpecs
+      aArgs = freshArgs (spanning (.argId) (definitionCapacity prod) bArgs) aSpecs
       (bIds, aIds) = (map argId bArgs, map argId aArgs)
       mkCall = \tm, dst, argv => (mkTermNode tm.nodeId tm.home argv (InstTailCall dst)).node
   Just wRows <- mapStrictST (\case

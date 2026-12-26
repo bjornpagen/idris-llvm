@@ -26,15 +26,17 @@ import UOp.Pass.STTables
 public export
 record FnIndexST (0 s : Type) where
   constructor MkFnIndexST
-  defs               : STNatMap s Definition
-  rgnTbl             : STTable s RegionNode
-  nodesByRgn         : STTable s (List UOpNode)
-  scopeChildren      : STTable s (List RegionId)
-  trackedNonIm       : STBitSet s
-  baseOwnKind        : STTable s ValOwnKind
-  baseViewContainers : STTable s (List UOpId)
-  basePromotedLoads  : STBitSet s
-  nodeCap, rgnCap, rgnCount : Nat
+  defs               : STMap UOpId s Definition
+  rgnTbl             : STMap RegionId s RegionNode
+  nodesByRgn         : STMap RegionId s (List UOpNode)
+  scopeChildren      : STMap RegionId s (List RegionId)
+  trackedNonIm       : STSet UOpId s
+  baseOwnKind        : STMap UOpId s ValOwnKind
+  baseViewContainers : STMap UOpId s (List UOpId)
+  basePromotedLoads  : STSet UOpId s
+  nodeCap            : Bound Definitions
+  rgnCap             : Bound Regions
+  rgnCount           : Nat
 
 public export
 childBodyOf : UOpNode -> Maybe RegionId
@@ -45,7 +47,7 @@ childBodyOf nd = case nd.instr of
   _ => Nothing
 
 export
-resultAtST : STNatMap s Definition -> UOpId -> ST s (Maybe UOpNode)
+resultAtST : STMap UOpId s Definition -> UOpId -> ST s (Maybe UOpNode)
 resultAtST defs u = do
   Just (Result n) <- lookupST defs u | _ => pure Nothing
   pure (Just n)
@@ -84,7 +86,7 @@ secureLoansST idx fg = whenST (any hasLoan fg.regions) $ do
     hasLoan r = isLabelKind r.kind &&
                 any (\a => a.argMode == Borrow && isManagedTy a.argTy) r.args
 
-    promote : STWorklist s VisitOnce -> RegionId -> BlockArg -> ST s BlockArg
+    promote : STWorklist UOpId s VisitOnce -> RegionId -> BlockArg -> ST s BlockArg
     promote moving r a = do
       Just VOBorrowed <- lookupST idx.baseOwnKind a.argId | _ => pure a
       True <- isVisited moving a.argId | False => pure a
@@ -190,7 +192,7 @@ classifyNodeOperandsST fnParamsMap idx consVec borVec nd = do
 
 -- 3. Scope ancestors, field promotion, and O(1) worklist backward liveness
 
-scopeAncestorsIntoST : Nat -> STTable s RegionNode -> RegionId -> STBitSet s -> ST s ()
+scopeAncestorsIntoST : Nat -> STMap RegionId s RegionNode -> RegionId -> STSet RegionId s -> ST s ()
 scopeAncestorsIntoST rgnCount rgnTbl startR out = do
   clearAllST out; curRef <- newSTRef (Just startR)
   whileFuelST (S rgnCount) $ do
@@ -215,10 +217,10 @@ public export
 record PerceusScopeST (0 s : Type) where
   constructor MkPerceusScopeST
   scopeRgns          : List RegionId
-  scopeSet           : STBitSet s
-  promotedFieldOwned : STBitSet s
-  rolesTbl           : STTable s OperandRoles
-  liveInTbl          : STTable s (STBitSet s)
+  scopeSet           : STSet RegionId s
+  promotedFieldOwned : STSet UOpId s
+  rolesTbl           : STMap UOpId s OperandRoles
+  liveInTbl          : STMap RegionId s (STSet UOpId s)
 
 ||| Promoted loads and promoted fields are unconditionally `VOOwned` with empty
 ||| view containers; all other nodes read immutable `idx.baseOwnKind` in O(1).
@@ -239,28 +241,28 @@ scopeRolesST : PerceusScopeST s -> UOpId -> ST s OperandRoles
 scopeRolesST sc u = map (fromMaybe (MkOperandRoles [] [])) (lookupST sc.rolesTbl u)
 
 public export
-scopeLiveInST : PerceusScopeST s -> RegionId -> ST s (Maybe (STBitSet s))
+scopeLiveInST : PerceusScopeST s -> RegionId -> ST s (Maybe (STSet UOpId s))
 scopeLiveInST sc r = lookupST sc.liveInTbl r
 
 -- The mark is itself the discovery set. A live bit stays set and a
 -- last-use tag can only increase during one traversal. Every push thus
 -- consumes a distinct tracked node, including through shared views.
 data Marks : Type -> Type where
-  Live : STBitSet s -> Marks s
-  Needed : STBitSet s -> STVec s Nat -> Marks s
-  Last : STArray s n Nat -> STVec s Nat -> Nat -> Marks s
+  Live : STSet UOpId s -> Marks s
+  Needed : STSet UOpId s -> STVec s UOpId -> Marks s
+  Last : STIdTable UOpId s Nat -> STVec s UOpId -> Nat -> Marks s
 
-markContainersST : FnIndexST s -> PerceusScopeST s -> STVec s Nat -> Marks s -> Nat -> ST s ()
+markContainersST : FnIndexST s -> PerceusScopeST s -> STVec s UOpId -> Marks s -> UOpId -> ST s ()
 markContainersST idx sc pending marks u = do
   clearSTVec pending
   enqueue marks u
-  whileFuelST idx.nodeCap $ do
+  whileFuelST idx.nodeCap.size $ do
     Just cur <- popSTVec pending | Nothing => pure False
     vcs <- scopeViewContainersST idx sc cur
     forEachST vcs (enqueue marks)
     pure True
   where
-    enqueue : Marks s -> Nat -> ST s ()
+    enqueue : Marks s -> UOpId -> ST s ()
     enqueue dest v = do
       k <- scopeOwnKindST idx sc v
       unlessST (k == VOUnmanaged) $ case dest of
@@ -271,35 +273,35 @@ markContainersST idx sc pending marks u = do
           pure ()
         Needed seen dirty => discoverST seen dirty pending v
         Last tags dirty tag => do
-          prev <- fromMaybe 0 <$> readSTArrayNat tags v
+          prev <- fromMaybe 0 <$> readIdTable tags v
           whenST (prev < tag) $ do
             whenST (prev == 0) (do _ <- pushSTVec dirty v; pure ())
-            writeSTArrayNat tags v tag
+            writeIdTable tags v tag
             _ <- pushSTVec pending v
             pure ()
 
 public export
-markLiveIntoST : FnIndexST s -> PerceusScopeST s -> STBitSet s -> STVec s UOpId -> UOpId -> ST s ()
+markLiveIntoST : FnIndexST s -> PerceusScopeST s -> STSet UOpId s -> STVec s UOpId -> UOpId -> ST s ()
 markLiveIntoST idx sc live stk = markContainersST idx sc stk (Live live)
 
 export
-markLastNeedST : FnIndexST s -> PerceusScopeST s -> STVec s Nat ->
-                 STArray s n Nat -> STVec s Nat -> Nat -> Nat -> ST s ()
+markLastNeedST : FnIndexST s -> PerceusScopeST s -> STVec s UOpId ->
+                 STIdTable UOpId s Nat -> STVec s UOpId -> Nat -> UOpId -> ST s ()
 markLastNeedST idx sc stk tags dirty tag = markContainersST idx sc stk (Last tags dirty tag)
 
 export
-markStmtNeedST : FnIndexST s -> PerceusScopeST s -> STVec s Nat ->
-                 STBitSet s -> STVec s Nat -> Nat -> ST s ()
+markStmtNeedST : FnIndexST s -> PerceusScopeST s -> STVec s UOpId ->
+                 STSet UOpId s -> STVec s UOpId -> UOpId -> ST s ()
 markStmtNeedST idx sc stk seen dirty = markContainersST idx sc stk (Needed seen dirty)
 
 public export
-markRolesIntoST : FnIndexST s -> PerceusScopeST s -> STBitSet s -> STVec s UOpId -> OperandRoles -> ST s ()
+markRolesIntoST : FnIndexST s -> PerceusScopeST s -> STSet UOpId s -> STVec s UOpId -> OperandRoles -> ST s ()
 markRolesIntoST idx sc live stk roles =
   forEachST roles.consumed (markLiveIntoST idx sc live stk) >>
   forEachST roles.borrowed (markLiveIntoST idx sc live stk)
 
 public export
-unionChildMinusParamsIntoST : FnIndexST s -> PerceusScopeST s -> RegionId -> STBitSet s -> ST s ()
+unionChildMinusParamsIntoST : FnIndexST s -> PerceusScopeST s -> RegionId -> STSet UOpId s -> ST s ()
 unionChildMinusParamsIntoST idx sc childR live = do
   inSc <- testBitST sc.scopeSet childR
   whenST inSc $ do
@@ -309,7 +311,7 @@ unionChildMinusParamsIntoST idx sc childR live = do
     whenJustST mCrn (\crn => forEachST crn.params (clearBitST live))
 
 public export
-stepBackwardStmtIntoST : FnIndexST s -> PerceusScopeST s -> STBitSet s -> STVec s UOpId -> UOpId -> ST s ()
+stepBackwardStmtIntoST : FnIndexST s -> PerceusScopeST s -> STSet UOpId s -> STVec s UOpId -> UOpId -> ST s ()
 stepBackwardStmtIntoST idx sc live stk sid = do
   clearBitST live sid
   mSn <- resultAtST idx.defs sid
@@ -319,7 +321,7 @@ stepBackwardStmtIntoST idx sc live stk sid = do
     markRolesIntoST idx sc live stk roles)
 
 public export
-computeTermLiveIntoST : FnIndexST s -> PerceusScopeST s -> STBitSet s -> STVec s UOpId -> RegionNode -> ST s ()
+computeTermLiveIntoST : FnIndexST s -> PerceusScopeST s -> STSet UOpId s -> STVec s UOpId -> RegionNode -> ST s ()
 computeTermLiveIntoST idx sc live stk rn = do
   clearAllST live
   mTn <- resultAtST idx.defs rn.term
@@ -334,9 +336,9 @@ computeTermLiveIntoST idx sc live stk rn = do
     unionRgn : RegionId -> ST s ()
     unionRgn r = do inSc <- testBitST sc.scopeSet r; whenST inSc (do mL <- lookupST sc.liveInTbl r; whenJustST mL (unionInPlaceST live))
 
-discoverScopeRgnsST : FnIndexST s -> RegionId -> ST s (List RegionId, STBitSet s)
+discoverScopeRgnsST : FnIndexST s -> RegionId -> ST s (List RegionId, STSet RegionId s)
 discoverScopeRgnsST idx rootR = do
-  seen <- newSTBitSet idx.rgnCap; stk <- newSTVec (min idx.rgnCap 32); out <- newSTVec (min idx.rgnCap 32)
+  seen <- newSTBitSet idx.rgnCap; stk <- newSTVec (min idx.rgnCap.size 32); out <- newSTVec (min idx.rgnCap.size 32)
   _ <- pushSTVec stk rootR
   whileFuelST (S idx.rgnCount) $ do
     mR <- popSTVec stk
@@ -359,7 +361,7 @@ reusableCon nd = case nd.instr of
   InstCon sid ctor FreshCell => Just (sid, ctor)
   _ => Nothing
 
-regionOutTargetsST : STNatMap s Definition -> RegionNode -> ST s (List RegionId)
+regionOutTargetsST : STMap UOpId s Definition -> RegionNode -> ST s (List RegionId)
 regionOutTargetsST defs rn = do
   out <- newSTVec 8
   forEachST rn.stmts (\s => do mSn <- resultAtST defs s; whenJustST (mSn >>= childBodyOf) (\bR => do _ <- pushSTVec out bR; pure ()))
@@ -374,7 +376,7 @@ dropLE : Nat -> List Nat -> List Nat
 dropLE _ [] = []
 dropLE bound (x :: xs) = if x <= bound then dropLE bound xs else x :: xs
 
-promoteFieldsInScopeST : FnIndexST s -> List RegionId -> STBitSet s -> STBitSet s -> STBitSet s -> STBitSet s -> ST s ()
+promoteFieldsInScopeST : FnIndexST s -> List RegionId -> STSet RegionId s -> STSet UOpId s -> STSet UOpId s -> STSet UOpId s -> ST s ()
 promoteFieldsInScopeST idx scopeRgns scopeSet callMoves beyond promSet = do
   rgnHasCall <- newSTBitSet idx.rgnCap; rgnConSums <- newSTTable idx.rgnCap
   rebuilt <- newSTBitSet idx.nodeCap
@@ -457,7 +459,7 @@ promoteFieldsInScopeST idx scopeRgns scopeSet callMoves beyond promSet = do
           Just cs <- lookupST rgnConSums cr | Nothing => pure ()
           modifySTRef constructors (\m => foldl (\acc, k => SM.insert k (True, []) acc) m cs)
         let stmtLen = length rn.stmts
-        let local : STTable s (RegionId, Nat) -> UOpId -> ST s (Maybe Nat)
+        let local : STMap UOpId s (RegionId, Nat) -> UOpId -> ST s (Maybe Nat)
             local table u = do
               Just (home, j) <- lookupST table u | Nothing => pure Nothing
               pure (if home == r then Just j else Nothing)
@@ -616,7 +618,7 @@ computeLiveInFixpointST idx sc = do
   -- A pop spends either the initial region visit or a new live bit
   -- propagated along a predecessor edge. One bit can wake many edges.
   edgeCount <- readSTRef edges
-  whileFuelST (length sc.scopeRgns + edgeCount * idx.nodeCap) $ do
+  whileFuelST (length sc.scopeRgns + edgeCount * idx.nodeCap.size) $ do
     mR <- popSTVec workVec
     case mR of
       Nothing => pure False

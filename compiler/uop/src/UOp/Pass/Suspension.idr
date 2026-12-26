@@ -7,6 +7,7 @@ module UOp.Pass.Suspension
 
 import Data.List
 import Data.Maybe
+import Data.Vect
 import Linear.ST
 import UOp.DisplayName
 import UOp.Arena
@@ -59,10 +60,10 @@ record Rewrite (0 s : Type) where
   constructor Editing
   source : Nat
   root : RegionId
-  regions : STTable s RegionNode
+  regions : STMap RegionId s RegionNode
   limit : Nat
-  fresh : STRef s Nat
-  before : STTable s (List UOpId)
+  fresh : STRef s (Bound Definitions)
+  before : STMap UOpId s (List UOpId)
   extra : STVec s UOpNode
 
 -- Read and guard at the original force so black holes retain the exact
@@ -130,21 +131,23 @@ entryPoint : Family s -> ResolvedFamily -> FnGraph
 entryPoint f dispatch =
   let state = TSum f.sid
       answer = f.answer
-      args = [MkBlockArg 0 (TIORef state) Borrow, MkBlockArg 1 state Owned]
-      nodes = [ (mkStmtNode 2 tagTy 0 [1] InstTag).node
-              , (mkTermNode 3 0 [2] (InstSwitch [(1,1)] 2)).node
-              , (mkStmtNode 4 answer 1 [1] (InstField f.sid 1 0)).node
-              , (mkTermNode 5 1 [4] InstReturn).node
-              , (mkPureNode 6 (TSum f.sid) 2 [] (InstConst (CAtom f.sid 0))).node
-              , (mkStmtNode 7 TUnit 2 [0,6] InstStore).node
-              , (mkStmtNode 8 answer 2 [1] (InstCall dispatch.dispatchName)).node
-              , (mkStmtNode 9 (TSum f.sid) 2 [8] (InstCon f.sid 1 FreshCell)).node
-              , (mkStmtNode 10 TUnit 2 [0,9] InstStore).node
-              , (mkTermNode 11 2 [8] InstReturn).node ]
-      blocks = [ MkRegionNode 0 Nothing RgnFnBody args [] [2] 3
-               , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [4] 5
-               , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [7,8,9,10] 11 ]
-  in MkFnGraph (forceName f.sid) answer 0 nodes blocks
+      [cell, held, tag, branch, cached, hit, running, enter, value, filled, leave, miss] = fst (allotAll 12 emptyBound)
+      [entry, cachedArm, runArm] = fst (allotAll 3 emptyBound)
+      args = [MkBlockArg cell (TIORef state) Borrow, MkBlockArg held state Owned]
+      nodes = [ (mkStmtNode tag tagTy entry [held] InstTag).node
+              , (mkTermNode branch entry [tag] (InstSwitch [(1,cachedArm)] runArm)).node
+              , (mkStmtNode cached answer cachedArm [held] (InstField f.sid 1 0)).node
+              , (mkTermNode hit cachedArm [cached] InstReturn).node
+              , (mkPureNode running (TSum f.sid) runArm [] (InstConst (CAtom f.sid 0))).node
+              , (mkStmtNode enter TUnit runArm [cell,running] InstStore).node
+              , (mkStmtNode value answer runArm [held] (InstCall dispatch.dispatchName)).node
+              , (mkStmtNode filled (TSum f.sid) runArm [value] (InstCon f.sid 1 FreshCell)).node
+              , (mkStmtNode leave TUnit runArm [cell,filled] InstStore).node
+              , (mkTermNode miss runArm [value] InstReturn).node ]
+      blocks = [ MkRegionNode entry Nothing RgnFnBody args [] [tag] branch
+               , MkRegionNode cachedArm (Just entry) RgnSwitchArm [] [] [cached] hit
+               , MkRegionNode runArm (Just entry) RgnSwitchArm [] [] [enter,value,filled,leave] miss ]
+  in MkFnGraph (forceName f.sid) answer entry nodes blocks
 
 -- Evaluation is a zero-argument closure call over the same environment
 -- representation, relocation and dispatcher as an ordinary application.
@@ -155,8 +158,8 @@ finish reg originals sums main = do
     arms <- toListSTVec f.sites
     let sig = MkClosSig [] f.answer
     pure (f, MkResolvedFamily f.sid f.sid ("__idris_resume_" ++ show f.sid) sig arms)) families
-  rmap <- newSTTable 32
-  nmap <- newSTTable 64
+  rmap <- newSTTable emptyBound
+  nmap <- newSTTable emptyBound
   todo <- newSTVec 32
   regs <- newSTVec 32
   nodes <- newSTVec 64
@@ -171,7 +174,7 @@ finish reg originals sums main = do
   groups <- mapListST (\(f, call) => do
     let shapes = map (map fst . capParams) call.sites
     body <- buildDispatcherST call
-    pure ((f.sid, [] :: [f.answer] :: shapes), [entryPoint f call, body])) entries
+    pure ((f.sid, [] :: [f.answer] :: shapes), the (List FnGraph) [entryPoint f call, body])) entries
   pure (Right (MkUIRModule main (sums ++ map fst groups) [] (fs ++ concatMap snd groups ++ impl)))
 
 export

@@ -165,7 +165,7 @@ asFieldNode n = case viewNode n of
   (ty, [xId], InstField sid cid fidx) => Just (xId, sid, cid, fidx, ty)
   _ => Nothing
 
-asFieldNodeST : STNatMap s UOpNode -> UOpId -> ST s (Maybe (UOpId, Nat, Nat, Nat, Ty))
+asFieldNodeST : STMap UOpId s UOpNode -> UOpId -> ST s (Maybe (UOpId, Nat, Nat, Nat, Ty))
 asFieldNodeST nmap uid = map (>>= asFieldNode) (lookupNatMap nmap uid)
 
 record UnpackPlan where
@@ -176,7 +176,7 @@ record UnpackPlan where
   isReset   : Bool
   tailStmts : List UOpId
 
-scanFusedUnpackST : STNatMap s UOpNode -> UOpId -> Nat -> Nat -> List UOpId ->
+scanFusedUnpackST : STMap UOpId s UOpNode -> UOpId -> Nat -> Nat -> List UOpId ->
                     List UOpId -> List FieldDupInfo -> ST s (Maybe UnpackPlan)
 scanFusedUnpackST _ _ _ _ [] _ _ = pure Nothing
 scanFusedUnpackST nmap xId sumId ctorId (sid :: rest) preRev fdupsRev = do
@@ -212,7 +212,7 @@ findUnpackCandidateST fc stmts@(s0 :: _) = do
       (OpDup, [v]) => asFieldNodeST sc.nodeMap v
       _            => pure Nothing)
     | Nothing => pure Nothing
-  Just kt <- inferKnownTagST fc.emit.mod.layouts sc.nodeMap sc.argMap sc.rgnMap fc.rgnCap start.home xId
+  Just kt <- inferKnownTagST fc.emit.mod.layouts sc.nodeMap sc.argMap sc.rgnMap fc.rgnCap.size start.home xId
     | Nothing => pure Nothing
   let True = kt.sumId == sumId && kt.ctorId == ctorId | False => pure Nothing
   map (map (\p => (xId, kt, p))) (scanFusedUnpackST sc.nodeMap xId sumId ctorId stmts [] [])
@@ -545,7 +545,7 @@ data CmpUse = CmpUnused | CmpOne UOpId | CmpMulti
 markBigCmpEqOnly : FnScratch s -> FnGraph -> List UOpId -> ST s ()
 markBigCmpEqOnly _  _  [] = pure ()
 markBigCmpEqOnly sc fg cmpIds@(c0 :: _) = do
-  useState <- newSTNatMap (S c0)
+  useState <- newSTTable (widen emptyBound c0)
   forEachST cmpIds (\cid => insertNatMap useState cid CmpUnused)
   forEachST fg.nodes (\n => forEachST n.src (\u =>
     whenJustST !(lookupNatMap useState u) (\st =>

@@ -82,7 +82,7 @@ lastElem (_ :: xs) = lastElem xs
 
 -- An empty join returning its sole owned parameter is the same exit.
 -- Cache each answer, marking a pending chain false so cycles never qualify.
-returnsValueST : STFnArena s -> STNatMap s Bool -> List RegionNode -> Instruction -> ST s Bool
+returnsValueST : STFnArena s -> STMap RegionId s Bool -> List RegionNode -> Instruction -> ST s Bool
 returnsValueST arena seen rs InstReturn = pure True
 returnsValueST arena seen (_ :: rs) (InstJump j) = do
   Nothing <- lookupNatMap seen j | Just result => pure result
@@ -101,13 +101,11 @@ markTailCallsInFnST : StrMap (FnGraph, Nat) -> FnGraph -> ST s FnGraph
 markTailCallsInFnST sigMap fg0 =
   ifST (not (any (\n => n.op == OpCall) fg0.nodes)) (pure fg0) $ do
     arena   <- loadFnArenaST fg0
-    nCap0   <- readSTRef arena.nextNode
-    rCap0   <- readSTRef arena.nextRgn
-    let nCap = max 1 nCap0
-    let rCap = max 1 rCap0
+    nCap      <- readSTRef arena.nextNode
+    rCap      <- readSTRef arena.nextRgn
     uses      <- countNodeUsesTableST nCap fg0.nodes
     fnRetBS   <- computeFnRetRgnsST arena.rgnMap fg0.regions rCap
-    seen      <- newSTNatMap 4
+    seen      <- newSTNatMap rCap
     removedBS <- newSTBitSet nCap
     hasRemRef <- newSTRef False
     forEachST fg0.regions (\rn0 => do
@@ -120,8 +118,8 @@ markTailCallsInFnST sigMap fg0 =
             case termNd.src of
               [retVal] => do
                 True <- returnsValueST arena seen fg0.regions termNd.instr | False => pure ()
-                uCnt <- readIdTableOr uses retVal 0
-                whenST (lastElem rn.stmts == Just retVal && uCnt == 1) $ do
+                Just 1 <- readIdTable uses retVal | _ => pure ()
+                whenST (lastElem rn.stmts == Just retVal) $ do
                   mCall <- lookupNodeST arena retVal
                   whenJustST mCall (\callNd =>
                     whenST (calleeCompatibleMap sigMap fg0.retTy callNd) $ do
@@ -257,7 +255,7 @@ data Basis = CountedResult | ObservedBase ConstVal
 -- A counted big combine may end in releases of both operands. Only the
 -- recursive result's release changes owner. Keep the other in its exact
 -- position if it ends the private lifetime of a pure big intermediate.
-suffixST : STFnArena s -> STIdTable s Nat -> Basis -> AccumOp -> UOpId ->
+suffixST : STFnArena s -> STIdTable UOpId s Nat -> Basis -> AccumOp -> UOpId ->
            List UOpId -> ST s (Maybe (UOpNode, Maybe UOpNode))
 suffixST arena uses basis op result spine = do
   Just (last, rest) <- previous (reverse spine) | Nothing => pure Nothing
@@ -280,7 +278,7 @@ suffixST arena uses basis op result spine = do
         Just (call, _) <- previous more | Nothing => pure Nothing
         let (peer, release) = if x == call.nodeId then (y, last) else (x, n)
         Just value <- lookupNodeST arena peer | Nothing => pure Nothing
-        2 <- readIdTableOr uses peer 0 | _ => pure Nothing
+        Just 2 <- readIdTable uses peer | _ => pure Nothing
         let True = value.home == combine.home && isJust (classifyAccumComb value TBig)
                    && release.src == [call.nodeId]
         | False => pure Nothing
@@ -296,14 +294,14 @@ suffixST arena uses basis op result spine = do
 -- expression. Every traversed combine belongs to the same region, has the
 -- same law and occurs once, so even a shared DAG visits at most |nodes|
 -- combines. Non-path operands stay where the original program bound them.
-consumerST : STFnArena s -> STIdTable s Nat -> AccumOp -> UOpNode -> UOpId ->
+consumerST : STFnArena s -> STIdTable UOpId s Nat -> AccumOp -> UOpNode -> UOpId ->
              List UOpNode -> ST s (Maybe (UOpNode, Operand UOpId))
 consumerST arena uses op top call inventory = walk inventory [top]
   where
     push : UOpId -> List UOpNode -> ST s (List UOpNode)
     push u rest = do
       Just n <- lookupNodeST arena u | Nothing => pure rest
-      1 <- readIdTableOr uses u 0 | _ => pure rest
+      Just 1 <- readIdTable uses u | _ => pure rest
       pure (if n.home == top.home && classifyAccumComb n arena.retTy == Just op then n :: rest else rest)
 
     walk : List UOpNode -> List UOpNode -> ST s (Maybe (UOpNode, Operand UOpId))
@@ -318,25 +316,25 @@ consumerST arena uses op top call inventory = walk inventory [top]
             next <- push x more
             walk fuel next
 
-armST : STFnArena s -> Basis -> STIdTable s Nat -> List UOpNode -> Nat -> RegionNode ->
+armST : STFnArena s -> Basis -> STIdTable UOpId s Nat -> List UOpNode -> Nat -> RegionNode ->
         ST s (Maybe (AccumOp, AccumArm))
 armST arena basis uses inventory arity r = do
   Just t <- lookupNodeST arena r.term | Nothing => pure Nothing
   (InstReturn, [u]) <- pure (t.instr, t.src) | _ => pure Nothing
   Just top <- lookupNodeST arena u | Nothing => pure Nothing
-  1 <- readIdTableOr uses u 0 | _ => pure Nothing
+  Just 1 <- readIdTable uses u | _ => pure Nothing
   let True = top.home == r.rgnId | False => pure Nothing
   let Just op = classifyAccumComb top arena.retTy | Nothing => pure Nothing
   Just (call, release) <- suffixST arena uses basis op u r.stmts | Nothing => pure Nothing
   let InstCall name = call.instr | _ => pure Nothing
-  count <- readIdTableOr uses call.nodeId 0
+  count <- readIdTable uses call.nodeId
   let True = name == arena.fnName && call.home == r.rgnId && call.ty == arena.retTy &&
-             length call.src == arity && count == (if isJust release then 2 else 1)
+             length call.src == arity && count == Just (if isJust release then 2 else 1)
       | False => pure Nothing
   Just (parent, edge) <- consumerST arena uses op top call.nodeId inventory | Nothing => pure Nothing
   pure (Just (op, MkAccumArm r.term call parent edge u release))
 
-selectArmsST : STFnArena s -> Basis -> STIdTable s Nat -> STBitSet s -> List UOpNode -> Nat ->
+selectArmsST : STFnArena s -> Basis -> STIdTable UOpId s Nat -> STSet RegionId s -> List UOpNode -> Nat ->
                List RegionNode -> ST s (Maybe (AccumOp, List AccumArm))
 selectArmsST arena basis uses returns inventory arity = go Nothing
   where
@@ -584,7 +582,7 @@ lowerBoolAccumInFnST totalFns fnIds fg = do
         _ => pure (isPureReadNode nd)
   let checkCall : UOpNode -> ST s (Maybe BoolArm)
       checkCall c = do
-        1 <- readIdTableOr uses c.nodeId 0 | _ => pure Nothing
+        Just 1 <- readIdTable uses c.nodeId | _ => pure Nothing
         let True = length c.src == arity && c.ty == TBool | False => pure Nothing
         subBS <- computeDescRgnsST arena.rgnMap fg.regions rCap c.home
         -- Disallow another self-call in the same subtree.
@@ -611,7 +609,7 @@ lowerBoolAccumInFnST totalFns fnIds fg = do
         [retNd] <- readSTRef retListRef | _ => pure Nothing
         True <- testBitST returns retNd.home | False => pure Nothing
         (InstReturn, [combId]) <- pure (retNd.instr, retNd.src) | _ => pure Nothing
-        1 <- readIdTableOr uses combId 0 | _ => pure Nothing
+        Just 1 <- readIdTable uses combId | _ => pure Nothing
         Just comb <- lookupNodeST arena combId | Nothing => pure Nothing
         let True = comb.home == retNd.home | False => pure Nothing
         Just (op, peer) <- matchBoolWhereST arena comb c.nodeId | Nothing => pure Nothing
@@ -632,7 +630,8 @@ lowerBoolAccumInFnST totalFns fnIds fg = do
     (pure False)
   structDec <- ifST allPure (checkStructDec body.args arms arena) (pure False)
   ifST structDec
-    (do _ <- enterLoopST arena body [] []
+    (do root <- allotST arena.nextRgn
+        enterLoopST arena root body [] []
         let loopR = body.rgnId
         removed <- newSTBitSet nCap
         forEachST arms (\arm => do

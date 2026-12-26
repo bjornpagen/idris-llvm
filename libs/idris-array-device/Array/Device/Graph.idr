@@ -149,6 +149,30 @@ emitAccumOperand ps r raw =
          if inT /= accT then convertFloat CastNumWiden ps.accDt r raw else pure raw
 
 
+export
+rootNat : Nat -> BuildM UOpId
+rootNat n = emitI64 (cast n) rootId
+
+export
+rootDims : Vect n Nat -> BuildM (Vect n UOpId)
+rootDims = traverse rootNat
+
+||| Keep the loop counter paired with the fresh region that binds it.
+export
+gridAxis : BuildM (r : RegionId ** IndexParam r)
+gridAxis = do
+  r <- freshRgn
+  i <- reductionIndex r
+  pure (r ** i)
+
+export
+globalRange : RegionId -> (r : RegionId) -> UOpId -> IndexParam r ->
+              List UOpId -> List RegionNode -> BuildM (UOpId, List RegionNode)
+globalRange parent r n i stmts nested = do
+  end <- emitUnitRet r
+  loop <- emitRange AxisGlobal parent n r
+  pure (loop, MkRegionNode r (Just parent) RgnRangeBody [i.indexArg] [] stmts end :: nested)
+
 ||| The scalar row argument follows all buffer arguments. Its slot and
 ||| the region parameter list both follow from the same ordered signature.
 public export
@@ -161,14 +185,14 @@ arrayKernel nm rows buffers body = buildFnGraph nm TUnit $ do
        ps <- traverse (uncurry blockParam) buffers
        (bound, root) <- case rows of
          FixedRows m => do
-           c <- emitI64 (cast m) 0
+           c <- rootNat m
            pure (c, toList ps)
          ArgumentRows => do
            p <- blockParam i64T Borrow
            pure (p.argId, toList ps ++ [p])
        (loop, regions) <- body (map argId ps) bound
-       ret <- emitUnitRet 0
-       pure (MkRegionNode 0 Nothing RgnFnBody root [] [loop] ret :: regions)
+       ret <- emitUnitRet rootId
+       pure (MkRegionNode rootId Nothing RgnFnBody root [] [loop] ret :: regions)
 
 ||| Output axes are independent. The inner reduction carries the user's
 ||| arithmetic permissions and the source seed rounded to the accumulator.
@@ -182,33 +206,28 @@ denseGraph nm rows cols inner prec layout contract seed =
       aT     = TLArray 1 inT
       cT     = TLArray 1 outT
   in arrayKernel nm rows [(aT, Borrow), (aT, Borrow), (cT, Unique)] $ \[pA, pB, pC], cM => do
-       cN   <- emitI64 (cast cols) 0
-       cK   <- extent inner 0
+       cN   <- rootNat cols
+       cK   <- extent inner rootId
        ldN  <- pitch cols cN
        ldK  <- pitch inner cK.ref
-       pI   <- blockParam i64T Borrow
-       pJ   <- blockParam i64T Borrow
-       z0   <- floatValue (floatTy ps.accDt) {flt = floatProof ps.accDt} seed 2
-       pKi  <- reductionIndex 3
-       aIx  <- rowIndex 3 pI.argId ldK pKi.counter
-       aV   <- emitLoad inT 3 pA aIx
-       bIx  <- emitRhsIndex layout 3 pKi.counter pJ.argId ldN ldK
-       bV   <- emitLoad inT 3 pB bIx
-       aW   <- emitAccumOperand ps 3 aV
-       bW   <- emitAccumOperand ps 3 bV
-       pr   <- aluValue AluFMul (floatTy ps.accDt) 3 [aW, bW]
+       (row ** i) <- gridAxis
+       (col ** j) <- gridAxis
+       z0   <- floatValue (floatTy ps.accDt) {flt = floatProof ps.accDt} seed col
+       (term ** k) <- gridAxis
+       aIx  <- rowIndex term i.counter ldK k.counter
+       aV   <- emitLoad inT term pA aIx
+       bIx  <- emitRhsIndex layout term k.counter j.counter ldN ldK
+       bV   <- emitLoad inT term pB bIx
+       aW   <- emitAccumOperand ps term aV
+       bW   <- emitAccumOperand ps term bV
+       pr   <- aluValue AluFMul (floatTy ps.accDt) term [aW, bW]
        (red, dot) <- emitReduce contract AcAdd {ok = ReduceFAdd {flt = floatProof ps.accDt}}
-                          2 cK z0 3 pKi [aV, bV] pr
-       outV <- if accT /= outT then convertFloat CastNumNarrow ps.outDt 2 red.ref else pure red.ref
-       cIx  <- rowIndex 2 pI.argId ldN pJ.argId
-       stC  <- emitStore 2 pC cIx outV
-       r2t  <- emitUnitRet 2
-       rnN  <- emitRange AxisGlobal 1 cN 2
-       r1t  <- emitUnitRet 1
-       rnM  <- emitRange AxisGlobal 0 cM 1
-       pure (rnM, [ MkRegionNode 1 (Just 0) RgnRangeBody [pI] [] [rnN] r1t
-                  , MkRegionNode 2 (Just 1) RgnRangeBody [pJ] [] [red.ref, stC] r2t
-                  , dot ])
+                          col cK z0 term k [aV, bV] pr
+       outV <- if accT /= outT then convertFloat CastNumNarrow ps.outDt col red.ref else pure red.ref
+       cIx  <- rowIndex col i.counter ldN j.counter
+       stC  <- emitStore col pC cIx outV
+       (loop, children) <- globalRange row col cN j [red.ref, stC] [dot]
+       globalRange rootId row cM i [loop] children
 
 ||| Both consumers read the original backing. A transpose exchanges
 ||| coefficients, and a broadcast has a zero coefficient.
@@ -224,7 +243,7 @@ scaleInto r dst bits index val = do
 -- The writer closes over the result parameters of this signature.
 -- Every store consumes the same completed reduction directly.
 data RowBody = MapBody UOpId Bits64
-             | FoldBody FpContract Bits64 (UOpId -> Operand TF32 -> BuildM (List UOpId))
+             | FoldBody FpContract Bits64 (RegionId -> UOpId -> Operand TF32 -> BuildM (List UOpId))
 
 export
 rowGraph : String -> RowExtent -> TensorBindingDesc -> RowAction -> FnGraph
@@ -234,50 +253,42 @@ rowGraph nm rows x action =
   in case action of
        Scale f => arrayKernel nm rows [src, out] $ \[buf, dst] => build buf (MapBody dst f)
        Sum contract seed RawRows => arrayKernel nm rows [src, out] $ \[buf, dst] =>
-         build buf (FoldBody contract seed (\i, red => do
-           st <- emitStore 1 dst i red.ref
-           pure [st]))
+         build buf (FoldBody contract seed (\r, i, red => pure <$> emitStore r dst i red.ref))
        Sum contract seed (ScaledRows f) => arrayKernel nm rows [src, out] $ \[buf, dst] =>
-         build buf (FoldBody contract seed (\i, red => do
-           st <- scaleInto 1 dst f i red.ref
-           pure [st]))
+         build buf (FoldBody contract seed (\r, i, red => pure <$> scaleInto r dst f i red.ref))
        Sum contract seed (BothRows f) => arrayKernel nm rows [src, out, out] $ \[buf, raw, dst] =>
-         build buf (FoldBody contract seed (\i, red => do
-           st <- emitStore 1 raw i red.ref
-           scaled <- scaleInto 1 dst f i red.ref
+         build buf (FoldBody contract seed (\r, i, red => do
+           st <- emitStore r raw i red.ref
+           scaled <- scaleInto r dst f i red.ref
            pure [st, scaled]))
   where
     build : UOpId -> RowBody -> UOpId -> BuildM (UOpId, List RegionNode)
     build src body m = do
-       n <- extent x.cols 0
-       rs <- if x.rowStride == x.cols then pure n.ref else emitI64 (cast x.rowStride) 0
-       idx <- blockParam i64T Borrow
-       let i = idx.argId
-       j <- reductionIndex 2
+       n <- extent x.cols rootId
+       rs <- if x.rowStride == x.cols then pure n.ref else rootNat x.rowStride
+       (row ** idx) <- gridAxis
+       let i = idx.counter
+       (col ** j) <- gridAxis
        ix <- if x.offset == 0 && x.colStride == 1
-         then rowIndex 2 i rs j.counter
+         then rowIndex col i rs j.counter
          else do
-           cs <- emitI64 (cast x.colStride) 0
-           off <- emitI64 (cast x.offset) 0
-           cj <- emitAlu AluMul i64T 2 [j.counter, cs]
-           base <- rowIndex 2 i rs cj
-           emitAlu AluAdd i64T 2 [base, off]
-       val <- loadValue TF32 2 src ix
+           [cs, off] <- rootDims [x.colStride, x.offset]
+           cj <- emitAlu AluMul i64T col [j.counter, cs]
+           base <- rowIndex col i rs cj
+           emitAlu AluAdd i64T col [base, off]
+       val <- loadValue TF32 col src ix
        (stmts, inner) <- case body of
          MapBody dst bits => do
-           out <- rowIndex 2 i n.ref j.counter
-           store <- scaleInto 2 dst bits out val.ref
-           ret <- emitUnitRet 2
-           loop <- emitRange AxisGlobal 1 n.ref 2
-           pure (the (List UOpId) [loop], MkRegionNode 2 (Just 1) RgnRangeBody [j.indexArg] [] [val.ref, store] ret)
+           out <- rowIndex col i n.ref j.counter
+           store <- scaleInto col dst bits out val.ref
+           (loop, children) <- globalRange row col n.ref j [val.ref, store] []
+           pure (the (List UOpId) [loop], children)
          FoldBody contract bits write => do
-           seed <- floatValue TF32 bits 1
-           (red, fold) <- emitReduce contract AcAdd 1 n seed 2 j [val.ref] val
-           stores <- write i red
-           pure (red.ref :: stores, fold)
-       exit <- emitUnitRet 1
-       outer <- emitRange AxisGlobal 0 m 1
-       pure (outer, [MkRegionNode 1 (Just 0) RgnRangeBody [idx] [] stmts exit, inner])
+           seed <- floatValue TF32 bits row
+           (red, fold) <- emitReduce contract AcAdd row n seed col j [val.ref] val
+           stores <- write row i red
+           pure (red.ref :: stores, [fold])
+       globalRange rootId row m idx stmts inner
 
 ||| Each row owns one result. Equal adjacent offsets return the seed.
 export
@@ -287,23 +298,20 @@ weightedGraph nm rows bits =
       src = (TLArray 1 TF32, Borrow)
   in arrayKernel nm rows [ix, ix, src, src, (TLArray 1 TF32, Unique)] $
        \[offsets, indices, weights, samples, dst], m => do
-         one <- emitI64 1 0
-         rowArg <- blockParam i64T Borrow
-         let i = rowArg.argId
-         next <- emitAlu AluAdd i64T 1 [i, one]
-         lo <- emitLoad i64T 1 offsets i
-         hi <- emitLoad i64T 1 offsets next
-         count <- aluValue AluSub i64T 1 [hi, lo]
-         j <- reductionIndex 2
-         p <- emitAlu AluAdd i64T 2 [lo, j.counter]
-         idx <- emitLoad i64T 2 indices p
-         w <- emitLoad TF32 2 weights p
-         x <- emitLoad TF32 2 samples idx
-         term <- aluValue AluFMul TF32 2 [x, w]
-         seed <- floatValue TF32 bits 1
-         (red, fold) <- emitReduce fpContractStrict AcAdd 1 count seed 2 j [idx, w, x] term
-         st <- emitStore 1 dst i red.ref
-         exit <- emitUnitRet 1
-         outer <- emitRange AxisGlobal 0 m 1
-         pure (outer, [MkRegionNode 1 (Just 0) RgnRangeBody [rowArg] [] [lo, hi, red.ref, st] exit,
-                       fold])
+         one <- rootNat 1
+         (row ** rowArg) <- gridAxis
+         let i = rowArg.counter
+         next <- emitAlu AluAdd i64T row [i, one]
+         lo <- emitLoad i64T row offsets i
+         hi <- emitLoad i64T row offsets next
+         count <- aluValue AluSub i64T row [hi, lo]
+         (col ** j) <- gridAxis
+         p <- emitAlu AluAdd i64T col [lo, j.counter]
+         idx <- emitLoad i64T col indices p
+         w <- emitLoad TF32 col weights p
+         x <- emitLoad TF32 col samples idx
+         term <- aluValue AluFMul TF32 col [x, w]
+         seed <- floatValue TF32 bits row
+         (red, fold) <- emitReduce fpContractStrict AcAdd row count seed col j [idx, w, x] term
+         st <- emitStore row dst i red.ref
+         globalRange rootId row m rowArg [lo, hi, red.ref, st] [fold]

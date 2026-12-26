@@ -22,7 +22,7 @@ import UOp.Types
 -- Zero-allocation tail-recursive alias resolution over dense `STNatMap`
 
 export
-resolveAliasST : Nat -> STNatMap s UOpId -> UOpId -> ST s UOpId
+resolveAliasST : Nat -> STMap UOpId s UOpId -> UOpId -> ST s UOpId
 resolveAliasST Z _ u = pure u
 resolveAliasST (S k) aliases u = do
   mv <- lookupNatMap aliases u
@@ -32,7 +32,7 @@ resolveAliasST (S k) aliases u = do
 
 -- Constant inspection over dense `STNatMap`
 
-getConstST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId -> UOpId -> ST s (Maybe ConstVal)
+getConstST : Nat -> STMap UOpId s UOpNode -> STMap UOpId s UOpId -> UOpId -> ST s (Maybe ConstVal)
 getConstST fuel nodes aliases u = do
   ru <- resolveAliasST fuel aliases u
   mnd <- lookupNatMap nodes ru
@@ -40,7 +40,7 @@ getConstST fuel nodes aliases u = do
           Just nd => case nd.instr of InstConst cv => Just cv; _ => Nothing
           Nothing => Nothing)
 
-getSignedConstST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId -> UOpId -> ST s (Maybe Integer)
+getSignedConstST : Nat -> STMap UOpId s UOpNode -> STMap UOpId s UOpId -> UOpId -> ST s (Maybe Integer)
 getSignedConstST fuel nodes aliases u = do
   mc <- getConstST fuel nodes aliases u
   pure (case mc of Just (CBits w _ raw) => Just (toSigned w raw); _ => Nothing)
@@ -63,7 +63,7 @@ usesBounds _ = False
 -- Scalar fact extraction, guard checking/recording, and boolean branch refinement
 
 export
-recordScalarFactsST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId -> UOpId -> STDbm s -> ST s ()
+recordScalarFactsST : Nat -> STMap UOpId s UOpNode -> STMap UOpId s UOpId -> UOpId -> STDbm s -> ST s ()
 recordScalarFactsST fuel nodes aliases u dbm = do
   mnd <- lookupNatMap nodes u
   case mnd of
@@ -105,7 +105,7 @@ recordScalarFactsST fuel nodes aliases u dbm = do
         _ => pure ()
 
 export
-checkGuardRedundantST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId ->
+checkGuardRedundantST : Nat -> STMap UOpId s UOpNode -> STMap UOpId s UOpId ->
                         GuardView UOpId k xs -> GuardZone s -> ST s Bool
 checkGuardRedundantST fuel nodes aliases check dbm =
   case check of
@@ -163,7 +163,7 @@ recordGuardFactsST result check (Just dbm) =
     Guarded _ FiniteFloat _ => pure ()
     Guarded _ (MatchesTag _) _ => pure ()
 
-refineBoolST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId -> UOpId -> Bool -> STDbm s -> ST s ()
+refineBoolST : Nat -> STMap UOpId s UOpNode -> STMap UOpId s UOpId -> UOpId -> Bool -> STDbm s -> ST s ()
 refineBoolST fuel nodes aliases startScrut startVal dbm = go fuel startScrut startVal
   where
     unwrapSignedBitcast : UOpId -> ST s (UOpId, Bool)
@@ -230,7 +230,7 @@ refineBoolST fuel nodes aliases startScrut startVal dbm = go fuel startScrut sta
 -- Scoped region zone transitions backed by O(1) `snapshotDbm` / `rollbackDbm`
 
 export
-withSwitchEntryST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId -> GuardZone s ->
+withSwitchEntryST : Nat -> STMap UOpId s UOpNode -> STMap UOpId s UOpId -> GuardZone s ->
                     UOpId -> Bool -> SwitchFact -> ST s a -> ST s a
 withSwitchEntryST _ _ _ Nothing _ _ _ act = act
 withSwitchEntryST fuel nodes aliases (Just dbm) scrut scrutIsBool fact act =

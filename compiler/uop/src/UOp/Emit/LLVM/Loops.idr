@@ -27,7 +27,7 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
-inSubRegionST : List RegionNode -> STNatMap s RegionNode -> RegionId -> RegionId -> ST s Bool
+inSubRegionST : List RegionNode -> STMap RegionId s RegionNode -> RegionId -> RegionId -> ST s Bool
 inSubRegionST [] _ target cur = pure (cur == target)
 inSubRegionST (_ :: rest) rmap target cur =
   ifST (cur == target) (pure True) $ do

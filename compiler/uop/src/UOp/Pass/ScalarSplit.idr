@@ -128,7 +128,7 @@ collectConInitSites mod singleMap = runST (\s => do
       let prev = fromMaybe SM.empty (smLookup fnNm m)
       in smInsert fnNm (SM.insert idx () prev) m)
 
-    scanArgs : STRef s (StrMap (SM.SortedMap Nat ())) -> STTable s UOpNode -> String -> Nat -> List UOpId -> ST s ()
+    scanArgs : STRef s (StrMap (SM.SortedMap Nat ())) -> STMap UOpId s UOpNode -> String -> Nat -> List UOpId -> ST s ()
     scanArgs _ _ _ _ [] = pure ()
     scanArgs ref nm callee idx (u :: us) = do
       mnd <- lookupST nm u
@@ -340,7 +340,7 @@ rewriteFnWithSplitsST plans callsRef fg = do
       pure (if rn2.rgnId == fg.root then { args := rootArgs' } rn2 else rn2)) fg.regions
     pure (Builtin.fst (dceAndCompactFn noCallPermissions ({ nodes := baseNodes ++ extraMapped, regions := rgns' } fg)))
   where
-    expandArgs : STRef s UOpId -> STTable s (List UOpId) -> STBitSet s ->
+    expandArgs : STRef s (Bound Definitions) -> STMap UOpId s (List UOpId) -> STSet UOpId s ->
                  List BlockArg -> List ParamSplit -> ST s (List BlockArg)
     expandArgs _ _ _ [] _ = pure []
     expandArgs nRef pMap pSet (a :: as) (KeepParam :: ps) = do
@@ -349,7 +349,7 @@ rewriteFnWithSplitsST plans callsRef fg = do
     expandArgs nRef pMap pSet (a :: as) (SplitParam _ fTys :: ps) = do
       base <- readSTRef nRef
       let newAs = freshArgs base (map (\t => (t, a.argMode)) fTys)
-      writeSTRef nRef (base + length fTys)
+      writeSTRef nRef (spanning (.argId) base newAs)
       insertST pMap a.argId (map argId newAs)
       setBitST pSet a.argId
       rest <- expandArgs nRef pMap pSet as ps

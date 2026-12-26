@@ -11,6 +11,7 @@ import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.DefuncCollect
+import UOp.Pass.STTables
 import UOp.Typed
 import UOp.Types
 
@@ -30,14 +31,14 @@ public export
 record OrigST (0 s : Type) where
   constructor MkOrigST
   graph      : FnGraph
-  nodeTbl    : STTable s UOpNode
-  rgnTbl     : STTable s RegionNode
-  childTbl   : STTable s (List RegionId)
-  nodesByRgn : STTable s (List UOpId)
+  nodeTbl    : STMap UOpId s UOpNode
+  rgnTbl     : STMap RegionId s RegionNode
+  childTbl   : STMap RegionId s (List RegionId)
+  nodesByRgn : STMap RegionId s (List UOpId)
   rgnLimit   : Nat
-  rmNodes    : STBitSet s
-  rmRgns     : STBitSet s
-  zeroCap    : STBitSet s
+  rmNodes    : STSet UOpId s
+  rmRgns     : STSet RegionId s
+  zeroCap    : STSet UOpId s
 
 mkOrigST : FnGraph -> ST s (OrigST s)
 mkOrigST fg = do
@@ -95,7 +96,7 @@ collectLiveSubtreeST st rootR stk out = do
   toListSTVec out
 
 export
-extractBodyST : OrigST s -> LambdaSite -> Ty -> STTable s RegionId -> STTable s UOpId ->
+extractBodyST : OrigST s -> LambdaSite -> Ty -> STMap RegionId s RegionId -> STMap UOpId s UOpId ->
                 STVec s RegionId -> STVec s RegionId -> STVec s UOpId -> ST s (Either VerifyError FnGraph)
 extractBodyST st site ty rMap nMap stk subRVec subNVec = do
   subRgns <- collectLiveSubtreeST st site.bodyRgn stk subRVec
@@ -107,8 +108,8 @@ extractBodyST st site ty rMap nMap stk subRVec subNVec = do
       unlessST rm (do _ <- pushSTVec subNVec u; pure ())))
   subNodes <- toListSTVec subNVec
   clearST rMap; clearST nMap
-  rIdxRef <- newSTRef (the Nat 0)
-  nIdxRef <- newSTRef (the Nat 0)
+  rIdxRef <- newSTRef emptyBound
+  nIdxRef <- newSTRef emptyBound
   forEachST subNodes (numberValueST nIdxRef nMap)
   forEachST subRgns (\oldR => do
     numberValueST rIdxRef rMap oldR
@@ -132,7 +133,7 @@ extractBodyST st site ty rMap nMap stk subRVec subNVec = do
   pure (Right (MkFnGraph site.liftedName ty root lNodes lRgns))
 
 public export
-liftOneLambdaST : STTable s (OrigST s) -> STTable s RegionId -> STTable s UOpId ->
+liftOneLambdaST : STTable s (OrigST s) -> STMap RegionId s RegionId -> STMap UOpId s UOpId ->
                   STVec s RegionId -> STVec s RegionId -> STVec s UOpId ->
                   (ResolvedFamily, LambdaSite) -> ST s (Either VerifyError FnGraph)
 liftOneLambdaST origTbl rMap nMap stk subRVec subNVec (fam, site) = do
@@ -176,23 +177,23 @@ buildDispatcherCoreST exactSingle fam = do
         pure (fIds, tcId)
       finishCrashRoot : ST s FnGraph
       finishCrashRoot = do
-        crId <- emitCrashTermST b 0 CrashNoClauseMatched (MkLoc "" 0 0)
-        addRootRegionST b 0 rootPs [] crId
-        finishFnBuildST b 0
+        crId <- emitCrashTermST b rootId CrashNoClauseMatched (MkLoc "" 0 0)
+        addRootRegionST b rootId rootPs [] crId
+        finishFnBuildST b rootId
       emitSwitch : List LambdaSite -> ST s FnGraph
       emitSwitch sites = do
-        tagId <- emitTagST b 0 closP
+        tagId <- emitTagST b rootId closP
         arms <- mapListST (\site => do
           armId <- allocRegionIdST b
           (stmts, termId) <- emitArm armId site
           pure (cast {to=Integer} site.ctorId, armId, stmts, termId)) sites
         defId <- allocRegionIdST b
         miss <- emitCrashTermST b defId CrashNoClauseMatched (MkLoc fam.dispatchName 0 0)
-        swId <- emitSwitchTermST b 0 tagId (map (\(key,r,_,_) => (key,r)) arms) defId
-        addRootRegionST b 0 rootPs [tagId] swId
-        forEachST arms (\(_, armId, stmts, termId) => addChildRegionST b armId 0 RgnSwitchArm [] stmts termId)
-        addChildRegionST b defId 0 RgnSwitchArm [] [] miss
-        finishFnBuildST b 0
+        swId <- emitSwitchTermST b rootId tagId (map (\(key,r,_,_) => (key,r)) arms) defId
+        addRootRegionST b rootId rootPs [tagId] swId
+        forEachST arms (\(_, armId, stmts, termId) => addChildRegionST b armId rootId RgnSwitchArm [] stmts termId)
+        addChildRegionST b defId rootId RgnSwitchArm [] [] miss
+        finishFnBuildST b rootId
   case fam.sites of
     [] => finishCrashRoot
     -- A narrowed closure dispatcher with one reachable site has no runtime
@@ -200,9 +201,9 @@ buildDispatcherCoreST exactSingle fam = do
     [site] =>
       if exactSingle || site.ctorId == 0
         then do
-          (stmts, termId) <- emitArm 0 site
-          addRootRegionST b 0 rootPs stmts termId
-          finishFnBuildST b 0
+          (stmts, termId) <- emitArm rootId site
+          addRootRegionST b rootId rootPs stmts termId
+          finishFnBuildST b rootId
         else emitSwitch [site]
     sites => emitSwitch sites
 

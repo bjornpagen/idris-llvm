@@ -68,7 +68,7 @@ record Spill (0 table : LayoutTable) where
 
 0 physical : {0 table : LayoutTable} -> Spill table -> FieldSlot
 physical (Save u off t _ aligned) =
-  MkFieldSlot u off (frameSize table t) (frameSizeAlign table t).align
+  MkFieldSlot u.ordinal off (frameSize table t) (frameSizeAlign table t).align
               (isHeapDmpPtrWithReprs (\sid => map (.repr) (findSum sid table)) t) t aligned
 
 -- Only the packer can build a frame. The tag starts after every slot
@@ -311,13 +311,14 @@ export
 sentinel : LayoutTable -> Ty -> Maybe ResultFrame
 sentinel table t = do
   let res = if requiresCredit table t then Held 1 else Plain
-  let row = fst (packCapMetas [MkCapMeta 0 t res (frameSizeAlign table t) Refl] 0)
+  -- The slot holds the value given to the dispatcher, its first definition.
+  let row = fst (packCapMetas [MkCapMeta (fst (allot emptyBound)) t res (frameSizeAlign table t) Refl] 0)
   ok <- encodeFrame row 0
   Just (ResultSlot t table row ok)
 
 emitEmptyST : STFnArena s -> Ty -> ST s UOpId
-emitEmptyST arena (TSum sid) = appendFreshPureST arena (TSum sid) 0 [] (InstConst (CAtom sid 0))
-emitEmptyST arena _ = emitConstUnitST arena 0
+emitEmptyST arena (TSum sid) = appendFreshPureST arena (TSum sid) rootId [] (InstConst (CAtom sid 0))
+emitEmptyST arena _ = emitConstUnitST arena rootId
 
 -- The sentinel belongs to the entry wrapper until its callee returns.
 -- A zero-sized result has neither a physical read nor a physical store.
@@ -328,18 +329,18 @@ callWorkerST arena m initial = do
   let args = initial ++ map argId params
   let sent = m.result.retLayout
   let bytes = frameBytes sent
-  base <- emitFrameOpST arena 0 (TInt W64 Signed) FramePush bytes []
-  zero <- emitConstI64ST arena 0 0
-  mark <- emitFrameOpST arena 0 TUnit FrameFieldStore sent.tagOff [base,zero]
-  call <- appendFreshStmtST arena TUnit 0 args (InstCall m.frName)
+  base <- emitFrameOpST arena rootId (TInt W64 Signed) FramePush bytes []
+  zero <- emitConstI64ST arena rootId 0
+  mark <- emitFrameOpST arena rootId TUnit FrameFieldStore sent.tagOff [base,zero]
+  call <- appendFreshStmtST arena TUnit rootId args (InstCall m.frName)
   (result, loads) <- case sent.saved of
     [] => do v <- emitEmptyST arena m.result.resultTy; pure (v, [])
     slot :: _ => do
-      v <- emitFrameOpST arena 0 slot.ty FrameFieldLoad slot.offset [base] {result = Refl}
+      v <- emitFrameOpST arena rootId slot.ty FrameFieldLoad slot.offset [base] {result = Refl}
       pure (v, [v])
-  pop <- emitFrameOpST arena 0 TUnit FramePop bytes []
-  exit <- appendFreshTermST arena 0 [result] InstReturn
-  putRegionST arena (MkRegionNode 0 Nothing RgnFnBody params [] (base :: mark :: call :: loads ++ [pop]) exit)
+  pop <- emitFrameOpST arena rootId TUnit FramePop bytes []
+  exit <- appendFreshTermST arena rootId [result] InstReturn
+  putRegionST arena (MkRegionNode rootId Nothing RgnFnBody params [] (base :: mark :: call :: loads ++ [pop]) exit)
   pure (call, loads)
 
 -- No numeric cursor crosses a call, push or pop. Each dispatch starts at
@@ -353,15 +354,15 @@ record DispatchTop where
 export
 finishDispatchST : STFnArena s -> DispatchTop -> BlockArg -> List (Integer, RegionId) -> RegionId -> ST s ()
 finishDispatchST arena top value arms other = do
-  sw <- appendFreshTermST arena 0 [top.tag] (InstSwitch arms other)
-  putRegionST arena (MkRegionNode 0 Nothing RgnFnBody [value] [] [top.cursor, top.tag] sw)
+  sw <- appendFreshTermST arena rootId [top.tag] (InstSwitch arms other)
+  putRegionST arena (MkRegionNode rootId Nothing RgnFnBody [value] [] [top.cursor, top.tag] sw)
 
 export
 beginDispatchST : STFnArena s -> ST s DispatchTop
 beginDispatchST arena = do
-  top <- emitFrameOpST arena 0 (TInt W64 Signed) FrameTop 0 []
-  ptr <- emitSubI64ST arena 0 top wordBytes
-  tag <- emitFrameOpST arena 0 (TInt W64 Signed) FrameFieldLoad 0 [ptr]
+  top <- emitFrameOpST arena rootId (TInt W64 Signed) FrameTop 0 []
+  ptr <- emitSubI64ST arena rootId top wordBytes
+  tag <- emitFrameOpST arena rootId (TInt W64 Signed) FrameFieldLoad 0 [ptr]
   pure (AtTop top tag)
 
 export
@@ -433,7 +434,7 @@ terminalGrant grant = (grant.terminal, grant.roots)
 -- A shared join can be retained in the caller and copied into the
 -- continuation. Relocate the grant with exactly the same substitution as
 -- its frame stores and tail. A partial substitution cannot create a right.
-copyGrantST : STNatMap s UOpId -> FrameGrant -> ST s (Either OwnershipError FrameGrant)
+copyGrantST : STMap UOpId s UOpId -> FrameGrant -> ST s (Either OwnershipError FrameGrant)
 copyGrantST names grant = do
   let copied = orMissing (`ErrUnverifiedCredit` CFMissingSuspensionSource) (lookupNatMap names)
   Right term <- copied grant.terminal | Left err => pure (Left err)
@@ -494,7 +495,7 @@ record SplitResult where
 -- A captured projection can be retained independently or can still live
 -- off an enclosing owner. Stop each path at its first credited value or
 -- external pin. Any credited root must itself have a continuation binder.
-roleST : STFnArena s -> Nat -> SplitReads table g -> CallCredits table g ->
+roleST : STFnArena s -> Bound Definitions -> SplitReads table g -> CallCredits table g ->
          UOpId -> UOpId -> ST s (Either OwnershipError SpillRole)
 roleST arena cap reads ledger site u = do
   let Right k = remainingCredit ledger site u | Left e => pure (Left e)
@@ -521,7 +522,7 @@ roleST arena cap reads ledger site u = do
       x :: xs <- readSTRef roots | [] => pure (Left (unbacked u))
       pure (Right (Via x xs))
 
-rebindLoansST : STNatMap s UOpId -> FrameLayout table 0 ->
+rebindLoansST : STMap UOpId s UOpId -> FrameLayout table 0 ->
                 ST s (Either VerifyError (List (UOpId, (UOpId, List UOpId))))
 rebindLoansST names row =
   mapCheckedST bind (mapMaybe loan row.saved)
@@ -599,7 +600,7 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
   forEachST rn.params   (setBitST preBS)
   -- The enclosing lexical scopes become the continuation root.
   rgnRemap <- newSTNatMap rCap
-  insertNatMap rgnRemap rgnId (the RegionId 0)
+  insertNatMap rgnRemap rgnId rootId
   outerSpines <- newSTRef [before]
   ancRef <- newSTRef rn.parent
   whileFuelST (S (length fg0.regions)) $ do
@@ -609,14 +610,15 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
       Just p  => do
         mArn <- lookupRegionST callerArena p
         case mArn of
-          Nothing  => do writeSTRef ancRef Nothing; pure False
+          Nothing  => pure False
           Just arn => do
             forEachST arn.params (setBitST preBS)
             forEachST arn.stmts  (setBitST preBS)
-            insertNatMap rgnRemap p 0
+            insertNatMap rgnRemap p rootId
             modifySTRef outerSpines (arn ::)
             writeSTRef ancRef arn.parent
             pure True
+  Nothing <- readSTRef ancRef | Just lost => broken (ErrMissingRegion lost)
 
   pureUsers <- newSTNatMap nCap
   forEachST fg0.nodes (\nd =>
@@ -739,12 +741,8 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
 
   -- Reserve the entire destination namespace before resolving forward
   -- edges. No partially relocated node or region enters the new graph.
-  baseR <- readSTRef contArena.nextRgn
-  forEachST (zip regionIds [baseR .. baseR + length regionIds])
-    (\(old, new) => insertNatMap rgnRemap old new)
-  forEachST regions (\r => forEachST r.args (\a => do
-    fresh <- allotST contArena.nextNode
-    insertNatMap nodeRemap a.argId fresh))
+  forEachST regionIds (numberValueST contArena.nextRgn rgnRemap)
+  forEachST regions (\r => forEachST r.args (numberValueST contArena.nextNode nodeRemap . argId))
 
   -- Join declarations travel in lexical order. A jump reaches its
   -- target without acquiring ownership of the declaration.
@@ -757,9 +755,7 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
     inRm <- testBitST rematBS nd.nodeId
     pure (nd.nodeId /= callId && (inTd || (inCs && nd.op == OpConst) || inRm))) fg0.nodes
   let body = prelude ++ tail
-  forEachST body (\nd => do
-    nid <- allotST contArena.nextNode
-    insertNatMap nodeRemap nd.nodeId nid)
+  forEachST body (numberValueST contArena.nextNode nodeRemap . (.nodeId))
   Right code <- mapCheckedST (relocateNodeST nodeRemap rgnRemap) body | Left err => broken err
   Right children <- mapCheckedST (relocateRegionST nodeRemap rgnRemap) regions | Left err => broken err
   Right stmts <- mapCheckedST (orMissing ErrMissingNode (lookupNatMap nodeRemap) . (.nodeId)) prelude
@@ -769,7 +765,7 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
   moved <- filterListST (containsNatMap nodeRemap . terminal) grants
   Right copied <- mapCheckedST (copyGrantST nodeRemap) moved | Left err => unpaid err
   forEachST code (putNodeST contArena)
-  let start = MkRegionNode 0 Nothing RgnFnBody params (map (\label => (length stmts, label)) imported) stmts suffix.term
+  let start = MkRegionNode rootId Nothing RgnFnBody params (map (\label => (length stmts, label)) imported) stmts suffix.term
   putRegionST contArena (appendRegion start suffix)
   forEachST children (putRegionST contArena)
   contFg <- freezeFnArenaST contArena

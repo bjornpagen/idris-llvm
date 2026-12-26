@@ -99,13 +99,14 @@ record SoAPlan where
 public export
 record STGraphIndex (0 s : Type) where
   constructor MkSTGraphIndex
-  nodeCap, rgnCap : Nat
-  nodeMap         : STNatMap s UOpNode
-  rgnMap          : STNatMap s RegionNode
-  useMap          : STNatMap s (List UOpId)
-  childMap        : STNatMap s (List RegionId)
-  rgnNodesMap     : STNatMap s (List UOpNode)
-  argMap          : STNatMap s BlockArg
+  nodeCap         : Bound Definitions
+  rgnCap          : Bound Regions
+  nodeMap         : STMap UOpId s UOpNode
+  rgnMap          : STMap RegionId s RegionNode
+  useMap          : STMap UOpId s (List UOpId)
+  childMap        : STMap RegionId s (List RegionId)
+  rgnNodesMap     : STMap RegionId s (List UOpNode)
+  argMap          : STMap UOpId s BlockArg
 
 dedupIds : List UOpId -> List UOpId
 dedupIds [] = []
@@ -148,7 +149,7 @@ canCloneWithoutConST : STGraphIndex s -> RegionId -> UOpId -> ST s Bool
 canCloneWithoutConST gi bodyR startId = do
   wl <- newVisitWorklist gi.nodeCap; okRef <- newSTRef True
   let enq : UOpId -> ST s ()
-      enq v = ifST (v < gi.nodeCap) (do _ <- pushWorklist wl v; pure ()) (writeSTRef okRef False)
+      enq v = ifST (within gi.nodeCap v) (do _ <- pushWorklist wl v; pure ()) (writeSTRef okRef False)
   enq startId
   drainVisitOnce wl (\u => do
     ok <- readSTRef okRef
@@ -275,7 +276,7 @@ classifyRootCandidateST sums gi nd = do
   let (InstReturn, [result]) = (term.instr, term.src) | _ => pure Nothing
   nodes <- lookupNatMapOr gi.rgnNodesMap bodyR []
   True <- pure (all (bodyNodeClean nd.nodeId body.term) nodes) | False => pure Nothing
-  let fits = \col => canResolveBodyPathST gi bodyR (S gi.nodeCap) result col.fieldPath fp.tree
+  let fits = \col => canResolveBodyPathST gi bodyR (S gi.nodeCap.size) result col.fieldPath fp.tree
   ok <- allST fits fp.columns
   pure (guard ok $> (AKBuild rank columns body result exts exact, fp))
 
@@ -288,7 +289,7 @@ checkElemUsesST : STGraphIndex s -> UOpId -> FlatTree -> ST s (Maybe (List LeafP
 checkElemUsesST gi elemId rootTree = do
   work <- newSTVec 16; ls <- newSTVec 8; ds <- newSTVec 8; okRef <- newSTRef True
   _ <- pushSTVec work (elemId, the Nat 0, rootTree)
-  whileFuelST (S gi.nodeCap) (do
+  whileFuelST (S gi.nodeCap.size) (do
     ok <- readSTRef okRef
     ifST (not ok) (pure False) (do
       mw <- popSTVec work
@@ -319,7 +320,7 @@ checkCandidateST gi rootNd arrKind fp = do
   work <- newSTVec 16; _ <- pushSTVec work rootNd.nodeId; qHead <- newSTRef (the Nat 0)
   views <- newSTVec 8; reads <- newSTVec 16; stores <- newSTVec 8
   drops <- newSTVec 4; dups <- newSTVec 4; okRef <- newSTRef True
-  let cap1 = S gi.nodeCap
+  let cap1 = S gi.nodeCap.size
   whileFuelST cap1 (do
     ok <- readSTRef okRef; h <- readSTRef qHead; len <- lenSTVec work
     ifST (not ok || h >= len) (pure False) (do

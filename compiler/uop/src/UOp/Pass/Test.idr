@@ -6,6 +6,8 @@ module UOp.Pass.Test
 import Data.List
 import Data.Maybe
 import Data.Nat
+import Data.Vect
+import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Check
@@ -15,6 +17,7 @@ import UOp.Module
 import UOp.Op
 import UOp.Pass.Defunc
 import UOp.Pass.Layout
+import UOp.Pass.STTables
 import UOp.Pass.Tail
 
 import UOp.Pass.TestInline
@@ -297,13 +300,44 @@ layoutChecks = do
     , assertEq "all logical fields remain addressable" (True,True) (matchesFields first cons,matchesFields second packed)
     , assertEq "24 field permutations and sparse layout lookup" (24,True) (length allPerms, all checkPermutation allPerms) ]
 
+-- A table answers for exactly the ids it holds. The ids asked for come from a
+-- numbering of their own and go one past the end. An id does not say which
+-- graph it is from: one of another graph finds the row at its place.
+tableChecks : Tested (List String)
+tableChecks = map pure $ assertEq "an id reads the row at its place, and none past the end" [] $ do
+  n <- [0 .. 5]
+  held <- subsets (ids n)
+  let rows = map (\u => (u, 7 + u.ordinal)) held
+      asked = ids (S n)
+      end = snd (allotAll n emptyBound)
+      model = map (\u => (lookup u rows, if u.ordinal < n then Just (lookup u rows) else Nothing, elem u held)) asked
+      real = runST $ \_ => do
+        sparse <- fromListNatMap end rows
+        dense <- fromPairsIdTable end Nothing (map (map Just) rows)
+        marks <- newSTBitSet end
+        forEachST held (setBitST marks)
+        mapListST (\u => do
+          a <- lookupST sparse u
+          b <- readIdTable dense u
+          c <- testBitST marks u
+          pure (a, b, c)) asked
+  if real == model then [] else [(n, held, real)]
+  where
+    ids : Nat -> List UOpId
+    ids n = toList (fst (allotAll n emptyBound))
+
+    subsets : List a -> List (List a)
+    subsets [] = [[]]
+    subsets (x :: xs) = subsets xs ++ map (x ::) (subsets xs)
+
 public export
 runPassSuite : Tested (List String)
 runPassSuite = do
   closures <- closureChecks
   layouts <- layoutChecks
+  tables <- tableChecks
   opt <- runOptAndMemorySuite
   inlineChecks <- runInlineAndStrWriterSuite
   pipeline <- runTailAndPipelineSuite
   wave3 <- runWave3Suite
-  Right (closures ++ layouts ++ opt ++ inlineChecks ++ pipeline ++ wave3)
+  Right (closures ++ layouts ++ tables ++ opt ++ inlineChecks ++ pipeline ++ wave3)

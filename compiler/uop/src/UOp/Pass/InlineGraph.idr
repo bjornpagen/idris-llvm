@@ -63,14 +63,6 @@ selectInput k xs = select k xs
     select (S i) (_ :: us) = select i us
 
 public export
-maxNodeCapI : List UOpNode -> Nat
-maxNodeCapI = spanning (.nodeId) 0
-
-public export
-maxRgnCapI : List RegionNode -> Nat
-maxRgnCapI = spanning (.rgnId) 0
-
-public export
 allListST : (a -> ST s Bool) -> List a -> ST s Bool
 allListST _ [] = pure True
 allListST p (x :: xs) = p x >>= \ok => ifST ok (allListST p xs) (pure False)
@@ -81,34 +73,34 @@ anyListST _ [] = pure False
 anyListST p (x :: xs) = p x >>= \found => ifST found (pure True) (anyListST p xs)
 
 public export
-lookupOrST : STTable s a -> Nat -> a -> ST s a
-lookupOrST tbl k def = do mv <- lookupST tbl k; pure (fromMaybe def mv)
+lookupOrST : Key k => STMap k s a -> k -> a -> ST s a
+lookupOrST = lookupNatMapOr
 
 public export
-loadNodeTblST : List UOpNode -> ST s (STTable s UOpNode)
+loadNodeTblST : List UOpNode -> ST s (STMap UOpId s UOpNode)
 loadNodeTblST nds = do
-  tbl <- newSTTable (maxNodeCapI nds)
+  tbl <- newSTTable (spanning (.nodeId) emptyBound nds)
   forEachST nds (\nd => insertST tbl nd.nodeId nd)
   pure tbl
 
 public export
-loadRgnTblST : List RegionNode -> ST s (STTable s RegionNode)
+loadRgnTblST : List RegionNode -> ST s (STMap RegionId s RegionNode)
 loadRgnTblST rgns = do
-  tbl <- newSTTable (maxRgnCapI rgns)
+  tbl <- newSTTable (spanning (.rgnId) emptyBound rgns)
   forEachST rgns (\rn => insertST tbl rn.rgnId rn)
   pure tbl
 
 public export
-buildChildRgnTblST : Bool -> List RegionNode -> ST s (STTable s (List RegionId))
+buildChildRgnTblST : Bool -> List RegionNode -> ST s (STMap RegionId s (List RegionId))
 buildChildRgnTblST stopAtNested rgns = do
-  tbl <- newSTTable (maxRgnCapI rgns)
+  tbl <- newSTTable (spanning (.rgnId) emptyBound rgns)
   forEachST (reverse rgns) (\rn =>
     unlessST (stopAtNested && isValueSubRgnKind rn.kind) (
       whenJustST rn.parent (\p => modifyST tbl p (\cur => Just (rn.rgnId :: fromMaybe [] cur)))))
   pure tbl
 
 public export
-buildNodesByRgnTblST : List UOpNode -> Nat -> ST s (STTable s (List UOpNode))
+buildNodesByRgnTblST : List UOpNode -> Bound Regions -> ST s (STMap RegionId s (List UOpNode))
 buildNodesByRgnTblST nds rCap = do
   tbl <- newSTTable rCap
   forEachST (reverse nds) (\nd => modifyST tbl nd.home (\cur => Just (nd :: fromMaybe [] cur)))
@@ -173,11 +165,11 @@ mapCheckedST f xs = map (map reverse) (revCheckedST f [] xs)
 
 ||| A lookup that must succeed. The error names the missing key.
 export
-orMissing : (Nat -> e) -> (Nat -> ST s (Maybe a)) -> Nat -> ST s (Either e a)
+orMissing : (k -> e) -> (k -> ST s (Maybe a)) -> k -> ST s (Either e a)
 orMissing missing find key = map (maybe (Left (missing key)) Right) (find key)
 
 public export
-resolveSubstST : Nat -> STTable s UOpId -> UOpId -> ST s UOpId
+resolveSubstST : Nat -> STMap UOpId s UOpId -> UOpId -> ST s UOpId
 resolveSubstST limit subst u = do
   curRef <- newSTRef u
   whileFuelST limit (do
@@ -189,7 +181,7 @@ resolveSubstST limit subst u = do
   readSTRef curRef
 
 public export
-isRgnDescendantST : Nat -> STTable s RegionNode -> RegionId -> RegionId -> ST s Bool
+isRgnDescendantST : Nat -> STMap RegionId s RegionNode -> RegionId -> RegionId -> ST s Bool
 isRgnDescendantST limit rm cur anc = do
   curRef <- newSTRef (Just cur)
   resRef <- newSTRef False
@@ -207,9 +199,9 @@ isRgnDescendantST limit rm cur anc = do
   readSTRef resRef
 
 public export
-collectSubtreeRegionsST : Nat -> Nat -> STTable s (List RegionId) -> RegionId -> ST s (List RegionId)
+collectSubtreeRegionsST : Nat -> Bound Regions -> STMap RegionId s (List RegionId) -> RegionId -> ST s (List RegionId)
 collectSubtreeRegionsST limit rCap childTbl start = do
-  vis <- newSTBitSet (max (S start) rCap)
+  vis <- newSTBitSet (widen rCap start)
   stk <- newSTVec 16
   out <- newSTVec 16
   setBitST vis start
@@ -234,10 +226,10 @@ collectSubtreeRegions stopAtNested fg start = runST (\s => do
   collectSubtreeRegionsST (S (length fg.regions)) (regionCapacity fg) cTbl start)
 
 public export
-collectReachableRegionsST : Nat -> Nat -> STTable s UOpNode -> STTable s RegionNode ->
+collectReachableRegionsST : Nat -> Bound Regions -> STMap UOpId s UOpNode -> STMap RegionId s RegionNode ->
                             RegionId -> ST s (List RegionId)
 collectReachableRegionsST limit rCap nm rm rootR = do
-  vis <- newSTBitSet (max (S rootR) rCap)
+  vis <- newSTBitSet (widen rCap rootR)
   stk <- newSTVec 16
   out <- newSTVec 16
   setBitST vis rootR
@@ -264,7 +256,7 @@ collectReachableRegionsST limit rCap nm rm rootR = do
   toListSTVec out
 
 public export
-findKnownConST : Nat -> STTable s UOpNode -> STTable s RegionNode -> RegionId -> UOpId ->
+findKnownConST : Nat -> STMap UOpId s UOpNode -> STMap RegionId s RegionNode -> RegionId -> UOpId ->
                  ST s (Maybe (Nat, Nat, List UOpId))
 findKnownConST rLim nm rm curR val = do
   mnd <- lookupST nm val
@@ -280,17 +272,17 @@ findKnownConST rLim nm rm curR val = do
 -- Cloning and compaction use the same partial substitution. A missing
 -- edge denies the entire edit, including when its old index is still live,
 -- and the error names that edge.
-Rename : Type -> Type
-Rename s = Nat -> ST s (Either VerifyError Nat)
+Rename : IdSpace -> Type -> Type
+Rename space s = Id space -> ST s (Either VerifyError (Id space))
 
-renameNode : Rename s -> Rename s -> UOpNode -> ST s (Either VerifyError UOpNode)
+renameNode : Rename Definitions s -> Rename Regions s -> UOpNode -> ST s (Either VerifyError UOpNode)
 renameNode value label n = do
   Right u <- value n.nodeId | Left err => pure (Left err)
   Right h <- label n.home | Left err => pure (Left err)
   Right inputs <- runChecked (remapSrcM (Check . value) n.src) | Left err => pure (Left err)
   runChecked (traverseNodeRegions (Check . label) (relabelNode u h n inputs))
 
-renameRegion : Rename s -> Rename s -> RegionNode -> ST s (Either VerifyError RegionNode)
+renameRegion : Rename Definitions s -> Rename Regions s -> RegionNode -> ST s (Either VerifyError RegionNode)
 renameRegion value label r = do
   Right i <- label r.rgnId | Left err => pure (Left err)
   Right p <- runChecked (traverse (Check . label) r.parent) | Left err => pure (Left err)
@@ -302,11 +294,11 @@ renameRegion value label r = do
   pure (Right (MkRegionNode i p r.kind args ds ss t))
 
 export
-relocateNodeST : STTable s UOpId -> STTable s RegionId -> UOpNode -> ST s (Either VerifyError UOpNode)
+relocateNodeST : STMap UOpId s UOpId -> STMap RegionId s RegionId -> UOpNode -> ST s (Either VerifyError UOpNode)
 relocateNodeST ns rs = renameNode (orMissing ErrMissingNode (lookupST ns)) (orMissing ErrMissingRegion (lookupST rs))
 
 export
-relocateRegionST : STTable s UOpId -> STTable s RegionId -> RegionNode -> ST s (Either VerifyError RegionNode)
+relocateRegionST : STMap UOpId s UOpId -> STMap RegionId s RegionId -> RegionNode -> ST s (Either VerifyError RegionNode)
 relocateRegionST ns rs = renameRegion (orMissing ErrMissingNode (lookupST ns)) (orMissing ErrMissingRegion (lookupST rs))
 
 ||| Instructions occupy the dense prefix. Block arguments follow, in
@@ -316,7 +308,7 @@ definitionsOf : FnGraph -> List Definition
 definitionsOf fg = foldr (\n, rest => Result n :: rest)
   (concatMap (\r => map (Argument r.rgnId) r.args) fg.regions) fg.nodes
 
-rebuildST : FnGraph -> (Nat -> ST s (Maybe Nat)) -> (Nat -> ST s (Maybe Nat)) ->
+rebuildST : FnGraph -> (UOpId -> ST s (Maybe UOpId)) -> (RegionId -> ST s (Maybe RegionId)) ->
             List Definition -> List RegionNode ->
             (RegionNode -> ST s RegionNode) -> ST s (Either VerifyError FnGraph)
 rebuildST fg findNode findRegion ns rs trim = map (mapFst (ErrInFunction fg.fnName)) $ do
@@ -327,7 +319,7 @@ rebuildST fg findNode findRegion ns rs trim = map (mapFst (ErrInFunction fg.fnNa
   map (map (MkFnGraph fg.fnName fg.retTy root nodes))
       (revCheckedST (\r => trim r >>= renameRegion value label) [] rs)
   where
-    move : Rename s -> Rename s -> List UOpNode -> List Definition -> ST s (Either VerifyError (List UOpNode))
+    move : Rename Definitions s -> Rename Regions s -> List UOpNode -> List Definition -> ST s (Either VerifyError (List UOpNode))
     move _ _ out [] = pure (Right out)
     move v l out (Argument _ _ :: rest) = move v l out rest
     move v l out (Result n :: rest) = do
@@ -335,37 +327,37 @@ rebuildST fg findNode findRegion ns rs trim = map (mapFst (ErrInFunction fg.fnNa
       move v l (m :: out) rest
 
 export
-packGraphST : FnGraph -> Survivors s Definition -> Survivors s RegionNode ->
+packGraphST : FnGraph -> Survivors s UOpId Definition -> Survivors s RegionId RegionNode ->
               (RegionNode -> ST s RegionNode) -> ST s (Either VerifyError FnGraph)
 packGraphST fg ns rs = rebuildST fg (relocate ns.ranks) (relocate rs.ranks) ns.newest rs.newest
 
 -- The wire can give any number to a definition. The inverse map stores
 -- only a declaration ordinal, with the occurrence itself erased.
-record Rank (0 rows : List a) where
+record Rank (space : IdSpace) (0 rows : List a) where
   constructor SourceOrdinal
-  ordinal : Nat
+  name : Id space
   0 row : a
   0 rest : List a
-  0 here : SuffixAt rows ordinal (row :: rest)
+  0 here : SuffixAt rows name.ordinal (row :: rest)
 
-sourceRanks : (key : a -> Nat) -> (rows : List a) -> Nat -> ST s (Maybe Nat)
+sourceRanks : (key : a -> Id space) -> (rows : List a) -> Id space -> ST s (Maybe (Id space))
 sourceRanks key rows =
-  let table = number 0 rows Start SM.empty in
-  \u => pure (map (.ordinal) (SM.lookup u table))
+  let table = number emptyBound rows Start SM.empty in
+  \u => pure (map (.name) (SM.lookup u table))
   where
-    number : (i : Nat) -> (xs : List a) -> (0 at : SuffixAt rows i xs) ->
-             SM.SortedMap Nat (Rank rows) -> SM.SortedMap Nat (Rank rows)
+    number : (end : Bound space) -> (xs : List a) -> (0 at : SuffixAt rows end.size xs) ->
+             SM.SortedMap (Id space) (Rank space rows) -> SM.SortedMap (Id space) (Rank space rows)
     number _ [] _ m = m
-    number i (x :: xs) at m =
-      number (S i) xs (Next at) (SM.insert (key x) (SourceOrdinal i x xs at) m)
+    number end (x :: xs) at m =
+      number (snd (allot end)) xs (Next at) (SM.insert (key x) (SourceOrdinal (fst (allot end)) x xs at) m)
 
 -- Admission on the original coordinates has already established uniqueness
 -- and resolution. A permutation of [0,n) needs no writes.
 export
 packedSource : FnGraph -> Bool
 packedSource g =
-  definitionCapacity g == foldl (\n, r => n + length r.args) (length g.nodes) g.regions &&
-  regionCapacity g == length g.regions
+  (definitionCapacity g).size == foldl (\n, r => n + length r.args) (length g.nodes) g.regions &&
+  (regionCapacity g).size == length g.regions
 
 -- If either namespace has holes, project every edge through the two
 -- complete declaration tables before allocating any dense pass storage.
@@ -383,18 +375,18 @@ normalizeDenseIds fg =
     then fg
     else runST (\s => do
       let ds = definitionsOf fg
-      ns <- rankLive {s} defId ds (idExtent defId ds 0) (\_ => pure True)
-      rs <- rankLive (.rgnId) fg.regions (idExtent (.rgnId) fg.regions 0) (\_ => pure True)
+      ns <- rankLive {s} defId ds (idExtent defId ds emptyBound) (\_ => pure True)
+      rs <- rankLive (.rgnId) fg.regions (idExtent (.rgnId) fg.regions emptyBound) (\_ => pure True)
       map (either (const fg) id) (packGraphST fg ns rs pure))
   where
     isDenseR : Nat -> Nat -> List RegionNode -> Bool
-    isDenseR i _ [] = fg.root < i
-    isDenseR i j (r :: rs) = r.rgnId == i && go j r.args
+    isDenseR i _ [] = fg.root.ordinal < i
+    isDenseR i j (r :: rs) = r.rgnId.ordinal == i && go j r.args
       where
         go : Nat -> List BlockArg -> Bool
         go k [] = isDenseR (S i) k rs
-        go k (a :: as) = a.argId == k && go (S k) as
+        go k (a :: as) = a.argId.ordinal == k && go (S k) as
 
     isDense : Nat -> List UOpNode -> Bool
     isDense i [] = isDenseR 0 i fg.regions
-    isDense i (n :: ns) = n.nodeId == i && isDense (S i) ns
+    isDense i (n :: ns) = n.nodeId.ordinal == i && isDense (S i) ns

@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Flat O(1) mutable compiler data structures in rank-2 `Linear.ST`:
-||| `STNatMap` (growable dense `Nat` map), `STIdTable` (fixed `[0, cap)` array),
+||| `STMap` (growable dense map), `STSet`, `STIdTable` (fixed `[0, cap)` array),
 ||| `STWorklist` (mode-indexed dedup worklist), and `STUnionFind` (path-halving DSU).
 module UOp.Pass.STTables
 
@@ -11,6 +11,7 @@ import Data.Maybe
 import Data.Nat
 import Linear.ST
 import UOp.Arena
+import UOp.Id.Numbered
 import UOp.Types
 
 %hide Prelude.(>>)
@@ -96,59 +97,137 @@ projectionReads resolveId oldValue newValue pays n moved ok =
         rewrite sym (pays u v found) in
         consume us (v :: acc) (trans (sym (plusSuccRightSucc (length us) (length acc))) count) r done
 
--- Every pass that adds a declaration takes its number from the one supply it keeps.
+-- Every pass that adds a declaration takes its id from the one supply it keeps.
 export
-allotST : STRef s Nat -> ST s Nat
+allotST : STRef s (Bound space) -> ST s (Id space)
 allotST supply = do
-  n <- readSTRef supply
-  writeSTRef supply (S n)
-  pure n
+  (u, end) <- map allot (readSTRef supply)
+  writeSTRef supply end
+  pure u
 
--- 1. STNatMap: growable dense Nat -> a slot map (zero-wrapper alias over STTable)
+export
+forIdsST : Bound space -> (Id space -> ST s ()) -> ST s ()
+forIdsST end f = forRangeST 0 end.size (\i => f (idAt i))
+
+-- 1. STMap: growable dense map over a table of `Linear.ST`. The key type says
+-- what the slots number, so an instruction never reads a region's slot.
+
+export
+data STMap : Type -> (0 s : Type) -> Type -> Type where
+  Slots : STTable s a -> STMap k s a
 
 public export STNatMap : (0 s : Type) -> Type -> Type
-STNatMap s a = STTable s a
+STNatMap = STMap Nat
 
-export newSTNatMap : Nat -> ST s (STNatMap s a);            newSTNatMap = newSTTable
-export lookupNatMap : STNatMap s a -> Nat -> ST s (Maybe a); lookupNatMap = lookupST
-export insertNatMap : STNatMap s a -> Nat -> a -> ST s ();   insertNatMap = insertST
-export deleteNatMap : STNatMap s a -> Nat -> ST s ();        deleteNatMap = deleteST
-export containsNatMap : STNatMap s a -> Nat -> ST s Bool;    containsNatMap = containsST
-export modifyNatMap : STNatMap s a -> Nat -> (Maybe a -> Maybe a) -> ST s (); modifyNatMap = modifyST
-export clearNatMap : STNatMap s a -> ST s ();                clearNatMap = clearST
-export toListNatMap : STNatMap s a -> ST s (List (Nat, a));  toListNatMap = toListST
-export foldNatMap : (acc -> Nat -> a -> acc) -> acc -> STNatMap s a -> ST s acc; foldNatMap = foldST
+export newSTNatMap : Extent end k => end -> ST s (STMap k s a)
+newSTNatMap end = map Slots (newSTTable (slots end))
 
-export lookupNatMapOr : STNatMap s a -> Nat -> a -> ST s a
+-- One name serves both tables: ids for a map here, numbers for a raw table.
+export newSTTable : Bound space -> ST s (STMap (Id space) s a); newSTTable = newSTNatMap
+
+export lookupST : Key k => STMap k s a -> k -> ST s (Maybe a)
+lookupST (Slots t) k = lookupST t (slot k)
+
+export insertST : Key k => STMap k s a -> k -> a -> ST s ()
+insertST (Slots t) k = insertST t (slot k)
+
+export deleteST : Key k => STMap k s a -> k -> ST s ()
+deleteST (Slots t) k = deleteST t (slot k)
+
+export containsST : Key k => STMap k s a -> k -> ST s Bool
+containsST (Slots t) k = containsST t (slot k)
+
+export modifyST : Key k => STMap k s a -> k -> (Maybe a -> Maybe a) -> ST s ()
+modifyST (Slots t) k = modifyST t (slot k)
+
+export clearST : STMap k s a -> ST s ()
+clearST (Slots t) = clearST t
+
+export lookupNatMap : Key k => STMap k s a -> k -> ST s (Maybe a); lookupNatMap = lookupST
+export insertNatMap : Key k => STMap k s a -> k -> a -> ST s ();   insertNatMap = insertST
+export deleteNatMap : Key k => STMap k s a -> k -> ST s ();        deleteNatMap = deleteST
+export containsNatMap : Key k => STMap k s a -> k -> ST s Bool;    containsNatMap = containsST
+export modifyNatMap : Key k => STMap k s a -> k -> (Maybe a -> Maybe a) -> ST s (); modifyNatMap = modifyST
+export clearNatMap : STMap k s a -> ST s ();                       clearNatMap = clearST
+
+export toListNatMap : STNatMap s a -> ST s (List (Nat, a))
+toListNatMap (Slots t) = toListST t
+
+export foldNatMap : (acc -> Nat -> a -> acc) -> acc -> STNatMap s a -> ST s acc
+foldNatMap f z (Slots t) = foldST f z t
+
+export foldIdMap : (acc -> Id space -> a -> acc) -> acc -> STMap (Id space) s a -> ST s acc
+foldIdMap f z (Slots t) = foldST (\acc, i => f acc (idAt i)) z t
+
+export lookupNatMapOr : Key k => STMap k s a -> k -> a -> ST s a
 lookupNatMapOr t k def = do mv <- lookupST t k; pure (fromMaybe def mv)
 
-export consNatMap : STNatMap s (List a) -> Nat -> a -> ST s ()
+export consNatMap : Key k => STMap k s (List a) -> k -> a -> ST s ()
 consNatMap t k x = modifyST t k (\cur => Just (x :: fromMaybe [] cur))
 
-export valuesNatMap : STNatMap s a -> ST s (List a)
-valuesNatMap t = do rev <- foldST (\acc, _, v => v :: acc) [] t; pure (reverse rev)
+export valuesNatMap : STMap k s a -> ST s (List a)
+valuesNatMap (Slots t) = do rev <- foldST (\acc, _, v => v :: acc) [] t; pure (reverse rev)
 
-export fromListNatMap : Nat -> List (Nat, a) -> ST s (STNatMap s a)
+export fromListNatMap : Extent end k => end -> List (k, a) -> ST s (STMap k s a)
 fromListNatMap initCap kvs = do
   m <- newSTNatMap initCap
   forEachST kvs (\(k, v) => insertNatMap m k v)
   pure m
 
+||| Give `old` the next name.
 export
-argumentTableST : Nat -> List RegionNode -> ST s (STNatMap s BlockArg)
+numberValueST : STRef s (Bound space) -> STMap (Id space) s (Id space) -> Id space -> ST s ()
+numberValueST next tbl old = allotST next >>= insertST tbl old
+
+export
+data STSet : Type -> (0 s : Type) -> Type where
+  Marks : STBitSet s -> STSet k s
+
+export newSTBitSet : Bound space -> ST s (STSet (Id space) s)
+newSTBitSet end = map Marks (newSTBitSet end.size)
+
+export testBitST : STSet (Id space) s -> Id space -> ST s Bool
+testBitST (Marks b) u = testBitST b u.ordinal
+
+export setBitST : STSet (Id space) s -> Id space -> ST s ()
+setBitST (Marks b) u = setBitST b u.ordinal
+
+export clearBitST : STSet (Id space) s -> Id space -> ST s ()
+clearBitST (Marks b) u = clearBitST b u.ordinal
+
+export clearAllST : STSet k s -> ST s ()
+clearAllST (Marks b) = clearAllST b
+
+export unionInPlaceST : STSet k s -> STSet k s -> ST s ()
+unionInPlaceST (Marks a) (Marks b) = unionInPlaceST a b
+
+export unionInPlaceChangedST : STSet k s -> STSet k s -> ST s Bool
+unionInPlaceChangedST (Marks a) (Marks b) = unionInPlaceChangedST a b
+
+export intersectInPlaceST : STSet k s -> STSet k s -> ST s ()
+intersectInPlaceST (Marks a) (Marks b) = intersectInPlaceST a b
+
+export isEmptyST : STSet k s -> ST s Bool
+isEmptyST (Marks b) = isEmptyST b
+
+export forEachBitST : STSet (Id space) s -> (Id space -> ST s ()) -> ST s ()
+forEachBitST (Marks b) f = forEachBitST b (\i => f (idAt i))
+
+export
+argumentTableST : Bound Definitions -> List RegionNode -> ST s (STMap UOpId s BlockArg)
 argumentTableST cap regions = do
   args <- newSTTable cap
   forEachST regions (\r => forEachST r.args (\a => insertST args a.argId a))
   pure args
 
 export
-lookupValueTyST : STNatMap s UOpNode -> STNatMap s BlockArg -> UOpId -> ST s (Maybe Ty)
+lookupValueTyST : STMap UOpId s UOpNode -> STMap UOpId s BlockArg -> UOpId -> ST s (Maybe Ty)
 lookupValueTyST ns args u = do
   Just n <- lookupST ns u | Nothing => map (map argTy) (lookupST args u)
   pure (Just n.ty)
 
 export
-definitionTableST : FnGraph -> ST s (STNatMap s Definition)
+definitionTableST : FnGraph -> ST s (STMap UOpId s Definition)
 definitionTableST fg = do
   defs <- newSTTable (definitionCapacity fg)
   forEachST fg.nodes (\n => insertST defs n.nodeId (Result n))
@@ -174,48 +253,44 @@ expandStmtsST expand r = go 0 0 r.stmts r.decls [] []
 -- 2. STIdTable: fixed-capacity [0, cap) dense table backed directly by STArray
 
 export
-data STIdTable : (0 s : Type) -> Type -> Type where
-  MkSTIdTable : (cap : Nat) -> (arr : STArray s cap a) -> STIdTable s a
+data STIdTable : Type -> (0 s : Type) -> Type -> Type where
+  MkSTIdTable : (cap : Nat) -> (arr : STArray s cap a) -> STIdTable k s a
 
-export newSTIdTable : (cap : Nat) -> a -> ST s (STIdTable s a)
-newSTIdTable cap initVal = do a <- newSTArray cap initVal; pure (MkSTIdTable cap a)
+export newSTIdTable : Extent end k => end -> a -> ST s (STIdTable k s a)
+newSTIdTable end initVal = do a <- newSTArray (slots end) initVal; pure (MkSTIdTable (slots end) a)
 
-export idTableCap : STIdTable s a -> Nat
+export idTableCap : STIdTable k s a -> Nat
 idTableCap (MkSTIdTable cap _) = cap
 
-export readIdTable : STIdTable s a -> Nat -> ST s (Maybe a)
-readIdTable (MkSTIdTable _ arr) = readSTArrayNat arr
+export readIdTable : Key k => STIdTable k s a -> k -> ST s (Maybe a)
+readIdTable (MkSTIdTable _ arr) i = readSTArrayNat arr (slot i)
 
-export readIdTableOr : STIdTable s a -> Nat -> a -> ST s a
-readIdTableOr (MkSTIdTable _ arr) i def = do mv <- readSTArrayNat arr i; pure (fromMaybe def mv)
+-- For numbers only: an id outside its table belongs to another graph.
+export readIdTableOr : STIdTable Nat s a -> Nat -> a -> ST s a
+readIdTableOr t i def = do mv <- readIdTable t i; pure (fromMaybe def mv)
 
-export writeIdTable : STIdTable s a -> Nat -> a -> ST s ()
-writeIdTable (MkSTIdTable _ arr) = writeSTArrayNat arr
+export writeIdTable : Key k => STIdTable k s a -> k -> a -> ST s ()
+writeIdTable (MkSTIdTable _ arr) i = writeSTArrayNat arr (slot i)
 
-export modifyIdTable : STIdTable s a -> Nat -> (a -> a) -> ST s ()
-modifyIdTable (MkSTIdTable _ arr) = modifySTArrayNat arr
+export modifyIdTable : Key k => STIdTable k s a -> k -> (a -> a) -> ST s ()
+modifyIdTable (MkSTIdTable _ arr) i = modifySTArrayNat arr (slot i)
 
-export foldIdTable : (acc -> Nat -> a -> acc) -> acc -> STIdTable s a -> ST s acc
+export foldIdTable : (acc -> Nat -> a -> acc) -> acc -> STIdTable Nat s a -> ST s acc
 foldIdTable f z (MkSTIdTable _ arr) = foldSTArray f z arr
 
-export fromPairsIdTable : (cap : Nat) -> a -> List (Nat, a) -> ST s (STIdTable s a)
-fromPairsIdTable cap def kvs = do
-  tbl <- newSTIdTable cap def
+export fromPairsIdTable : Extent end k => end -> a -> List (k, a) -> ST s (STIdTable k s a)
+fromPairsIdTable end def kvs = do
+  tbl <- newSTIdTable end def
   forEachST kvs (\(k, v) => writeIdTable tbl k v)
   pure tbl
-
-||| The end of a numbering that holds `end` numbers and every key.
-public export
-spanning : (a -> Nat) -> (end : Nat) -> List a -> Nat
-spanning key = foldl (\end, x => max end (S (key x)))
 
 -- The same extent that sizes the visited set bounds every scatter key.
 -- Its evidence is computed at quantity zero, including for sparse rows.
 public export
-record IdExtent (0 key : a -> Nat) (0 rows : List a) where
+record IdExtent (0 key : a -> Id space) (0 rows : List a) where
   constructor SizedIds
-  extent : Nat
-  0 covers : All (\x => LT (key x) extent) rows
+  extent : Bound space
+  0 covers : All (\x => LT (key x).ordinal extent.size) rows
 
 0 maxBounds : (x, y : Nat) -> (LTE x (max x y), LTE y (max x y))
 maxBounds Z Z = (LTEZero, LTEZero)
@@ -233,23 +308,23 @@ maxBounds (S x) (S y) =
       _ | GT = Refl
 
 export
-idExtent : (key : a -> Nat) -> (rows : List a) -> Nat -> IdExtent key rows
+idExtent : (key : a -> Id space) -> (rows : List a) -> Bound space -> IdExtent key rows
 idExtent key rows start = SizedIds (spanning key start rows) (snd (bounds start rows))
   where
-    0 bounds : (n : Nat) -> (xs : List a) ->
-               (LTE n (spanning key n xs), All (\x => LT (key x) (spanning key n xs)) xs)
-    bounds n [] = (reflexive, [])
-    bounds n (x :: xs) =
-      let (prev, here) = maxBounds n (S (key x))
-          (later, rest) = bounds (max n (S (key x))) xs
+    0 bounds : (end : Bound space) -> (xs : List a) ->
+               (LTE end.size (spanning key end xs).size, All (\x => LT (key x).ordinal (spanning key end xs).size) xs)
+    bounds end [] = (reflexive, [])
+    bounds end (x :: xs) =
+      let (prev, here) = maxBounds end.size (S (key x).ordinal)
+          (later, rest) = bounds (widen end (key x)) xs
       in (transitive prev later, transitive here later :: rest)
 
 -- An ordinal is stored as the length of the surviving prefix through
 -- that element. Zero is the empty slot, including holes below the limit.
 public export
-record Survivors (0 s : Type) a where
+record Survivors (0 s : Type) k a where
   constructor Kept
-  ranks : STIdTable s Nat
+  ranks : STIdTable k s Nat
   newest : List a
   count : Nat
   0 measured : count = length newest
@@ -257,33 +332,33 @@ record Survivors (0 s : Type) a where
 ||| A width witness for the inventory bounds every scatter, regardless
 ||| of the subset selected. Only live rows advance the output ordinal.
 export
-rankLive : (key : a -> Nat) -> (rows : List a) -> IdExtent key rows ->
-           (a -> ST s Bool) -> ST s (Survivors s a)
-rankLive key rows (SizedIds widthN covers) live = do
-  slots <- newSTArray widthN Z
+rankLive : (key : a -> Id space) -> (rows : List a) -> IdExtent key rows ->
+           (a -> ST s Bool) -> ST s (Survivors s (Id space) a)
+rankLive key rows (SizedIds end covers) live = do
+  slots <- newSTArray end.size Z
   scan slots rows covers [] 0 Refl
   where
-    scan : STArray s widthN Nat -> (xs : List a) -> (0 within : All (\x => LT (key x) widthN) xs) ->
-           (rev : List a) -> (n : Nat) -> (0 exact : n = length rev) -> ST s (Survivors s a)
-    scan slots [] _ rev n exact = pure (Kept (MkSTIdTable widthN slots) rev n exact)
+    scan : STArray s end.size Nat -> (xs : List a) -> (0 within : All (\x => LT (key x).ordinal end.size) xs) ->
+           (rev : List a) -> (n : Nat) -> (0 exact : n = length rev) -> ST s (Survivors s (Id space) a)
+    scan slots [] _ rev n exact = pure (Kept (MkSTIdTable end.size slots) rev n exact)
     scan slots (x :: xs) (here :: rest) rev n exact = do
       True <- live x | False => scan slots xs rest rev n exact
-      writeSTArray slots (key x) {ok = here} (S n)
+      writeSTArray slots (key x).ordinal {ok = here} (S n)
       scan slots xs rest (x :: rev) (S n) (cong S exact)
 
-decodeRank : Nat -> Maybe Nat
+decodeRank : Nat -> Maybe (Id space)
 decodeRank Z = Nothing
-decodeRank (S index) = Just index
+decodeRank (S index) = Just (idAt index)
 
 export
 0 rankStep : (x : a) -> (rev : List a) -> (n : Nat) -> n = length rev ->
-             (decodeRank (S n) = Just (length rev), reverse (x :: rev) = reverse rev ++ [x])
-rankStep x rev _ exact = (cong Just exact, sym (revAppend [x] rev))
+             (decodeRank (S n) = Just (idAt (length rev)), reverse (x :: rev) = reverse rev ++ [x])
+rankStep x rev _ exact = (cong (Just . idAt) exact, sym (revAppend [x] rev))
 
 -- An old number is never a substitute for a missing edge in the new graph.
 export
-relocate : STIdTable s Nat -> Nat -> ST s (Maybe Nat)
-relocate slots k = map decodeRank (readIdTableOr slots k 0)
+relocate : STIdTable (Id space) s Nat -> Id space -> ST s (Maybe (Id space))
+relocate slots k = map (>>= decodeRank) (readIdTable slots k)
 
 -- 3. STWorklist: mode-indexed deduplicating worklist (STVec + STBitSet)
 
@@ -293,48 +368,53 @@ public export
 data WorkMode = Requeue | VisitOnce
 
 export
-data STWorklist : (0 s : Type) -> (0 m : WorkMode) -> Type where
-  MkSTWorklist : (cap : Nat) -> (stack : STVec s Nat) -> (bits : STBitSet s) -> STWorklist s m
+data STWorklist : Type -> (0 s : Type) -> (0 m : WorkMode) -> Type where
+  MkSTWorklist : (cap : Nat) -> (stack : STVec s k) -> (bits : STBitSet s) -> STWorklist k s m
 
-newWorklistAny : (cap : Nat) -> ST s (STWorklist s m)
+newWorklistAny : (cap : Nat) -> ST s (STWorklist k s m)
 newWorklistAny cap = do
   stk <- newSTVec (min cap 64); bs <- newSTBitSet cap; pure (MkSTWorklist cap stk bs)
 
-export newSTWorklist : (cap : Nat) -> ST s (STWorklist s Requeue)
-newSTWorklist = newWorklistAny
+export newSTWorklist : Extent end k => end -> ST s (STWorklist k s Requeue)
+newSTWorklist end = newWorklistAny (slots end)
 
-export newVisitWorklist : (cap : Nat) -> ST s (STWorklist s VisitOnce)
-newVisitWorklist = newWorklistAny
+export newVisitWorklist : Extent end k => end -> ST s (STWorklist k s VisitOnce)
+newVisitWorklist end = newWorklistAny (slots end)
 
-export pushWorklist : STWorklist s m -> Nat -> ST s Bool
+export pushWorklist : Key k => STWorklist k s m -> k -> ST s Bool
 pushWorklist (MkSTWorklist cap stk bs) x =
-  ifST (x < cap)
-    (do seen <- testBitST bs x
-        ifST seen (pure False) (do setBitST bs x; _ <- pushSTVec stk x; pure True))
+  ifST (slot x < cap)
+    (do seen <- testBitST bs (slot x)
+        ifST seen (pure False) (do setBitST bs (slot x); _ <- pushSTVec stk x; pure True))
     (pure False)
 
-export pushAllWorklist : STWorklist s m -> List Nat -> ST s ()
+export pushAllWorklist : Key k => STWorklist k s m -> List k -> ST s ()
 pushAllWorklist wl xs = forEachST xs (\x => do _ <- pushWorklist wl x; pure ())
 
-export popWorklist : STWorklist s Requeue -> ST s (Maybe Nat)
+export popWorklist : Key k => STWorklist k s Requeue -> ST s (Maybe k)
 popWorklist (MkSTWorklist _ stk bs) = do
-  mx <- popSTVec stk; whenJustST mx (\x => clearBitST bs x); pure mx
+  mx <- popSTVec stk; whenJustST mx (\x => clearBitST bs (slot x)); pure mx
 
-export popVisitOnce : STWorklist s VisitOnce -> ST s (Maybe Nat)
+export popVisitOnce : STWorklist k s VisitOnce -> ST s (Maybe k)
 popVisitOnce (MkSTWorklist _ stk _) = popSTVec stk
 
-export isVisited : STWorklist s VisitOnce -> Nat -> ST s Bool
-isVisited (MkSTWorklist _ _ bs) = testBitST bs
+export isVisited : Key k => STWorklist k s VisitOnce -> k -> ST s Bool
+isVisited (MkSTWorklist _ _ bs) = testBitST bs . slot
 
-export visitedSet : STWorklist s VisitOnce -> STBitSet s
-visitedSet (MkSTWorklist _ _ bs) = bs
+namespace Numbers
+  export visitedSet : STWorklist Nat s VisitOnce -> STBitSet s
+  visitedSet (MkSTWorklist _ _ bs) = bs
 
-export drainWorklist : (maxSteps : Nat) -> STWorklist s Requeue -> (Nat -> ST s ()) -> ST s ()
+namespace Ids
+  export visitedSet : STWorklist (Id space) s VisitOnce -> STSet (Id space) s
+  visitedSet (MkSTWorklist _ _ bs) = Marks bs
+
+export drainWorklist : Key k => (maxSteps : Nat) -> STWorklist k s Requeue -> (k -> ST s ()) -> ST s ()
 drainWorklist maxSteps wl f =
   whileFuelST maxSteps (do mx <- popWorklist wl; whenJustST mx f; pure (isJust mx))
 
 ||| Drains every reachable item: `cap` is an exact upper bound for `VisitOnce`.
-export drainVisitOnce : STWorklist s VisitOnce -> (Nat -> ST s ()) -> ST s ()
+export drainVisitOnce : STWorklist k s VisitOnce -> (k -> ST s ()) -> ST s ()
 drainVisitOnce wl@(MkSTWorklist cap _ _) f =
   whileFuelST cap (do mx <- popVisitOnce wl; whenJustST mx f; pure (isJust mx))
 
@@ -383,7 +463,7 @@ unionUF uf@(MkSTUnionFind cap arr _) x y =
 
 ||| Iterative Tarjan over dense vertex IDs. Components are returned sink first.
 export
-strongComponentsST : STIdTable s (List Nat) -> ST s (List (List Nat))
+strongComponentsST : STIdTable Nat s (List Nat) -> ST s (List (List Nat))
 strongComponentsST adjTbl = do
   let nFns = idTableCap adjTbl
   totalEdges <- foldIdTable (\n, _, vs => n + length vs) 0 adjTbl

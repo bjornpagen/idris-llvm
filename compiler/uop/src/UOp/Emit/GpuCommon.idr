@@ -360,7 +360,6 @@ paddingOf nodes red =
 public export
 record CooperativeFold where
   constructor MkCooperativeFold
-  bodyR  : RegionNode
   redId  : UOpId
   ivId   : UOpId
   red    : Reduction
@@ -371,7 +370,6 @@ record CooperativeFold where
 public export
 record WarpReduceMatch where
   constructor MkWarpReduceMatch
-  workR     : RegionNode
   reduction : CooperativeFold
   preS      : List UOpId
   postS     : List UOpId
@@ -382,7 +380,6 @@ data RowWrite = LeaderStores (List UOpId) | ColumnLoop RegionNode UOpId UOpId
 public export
 record RowFoldPlan where
   constructor MkRowFoldPlan
-  workR  : RegionNode
   folds  : List CooperativeFold
   output : RowWrite
 
@@ -882,10 +879,6 @@ resolveGridExtent ig rootR (S lim) u = do
 
 -- 8. Unified Single-Authority Planning (`planGpuKernel`) & Dynamic Binding (`bindLaunch`)
 
-allDistinctNat : List Nat -> Bool
-allDistinctNat [] = True
-allDistinctNat (x :: xs) = not (elem x xs) && allDistinctNat xs
-
 rootSlotM : IndexedGraph -> RegionNode -> OwnershipMode -> UOpId -> Maybe Nat
 rootSlotM ig root mode u = do
   (home, slot, arg) <- SM.lookup u ig.argMap
@@ -960,6 +953,9 @@ footprints p fg ig root scratch written launch partitioned = do
     coordBinOp AluEuclidDiv = Just CEuclidDiv; coordBinOp AluEuclidMod = Just CEuclidMod
     coordBinOp _ = Nothing
 
+    coordAt : SM.SortedMap UOpId Coordinate -> UOpId -> Maybe Coordinate
+    coordAt cm u = SM.lookup u cm <|> (Point <$> value u)
+
     -- Memoized topological/iterative coordinate resolution: O(V log V) worst-case.
     buildCoords : Spans -> List UOpNode -> SM.SortedMap UOpId Coordinate
     buildCoords counts nodes =
@@ -967,31 +963,25 @@ footprints p fg ig root scratch written launch partitioned = do
             case (if rid == fg.root then Point <$> value u else Sweep <$> (SM.lookup rid counts >>= (value . extent))) of
               Just c  => SM.insert u c m
               Nothing => m) SM.empty (SM.toList ig.argMap)
-      in foldl (step counts) seedArgs nodes
+      in foldl step seedArgs nodes
       where
-        resolveOne : SM.SortedMap UOpId Coordinate -> UOpId -> Maybe Coordinate
-        resolveOne m u = SM.lookup u m <|> (Point <$> value u)
-
-        step : Spans -> SM.SortedMap UOpId Coordinate -> UOpNode -> SM.SortedMap UOpId Coordinate
-        step _ m n =
+        step : SM.SortedMap UOpId Coordinate -> UOpNode -> SM.SortedMap UOpId Coordinate
+        step m n =
           let c = case (n.ty, n.src, n.instr) of
                     (TInt W64 Signed, [src, pos], InstLoad) =>
-                      [| Gather (rootSlotM ig root Borrow src) (resolveOne m pos) |]
+                      [| Gather (rootSlotM ig root Borrow src) (coordAt m pos) |]
                     (TInt W64 Signed, [i], InstCast CastSExt) => do
                       index <- findNodeM ig i
                       (TInt W32 Signed, InstLoad, [src, pos]) <- pure (index.ty, index.instr, index.src)
                         | _ => Nothing
-                      [| Gather (rootSlotM ig root Borrow src) (resolveOne m pos) |]
+                      [| Gather (rootSlotM ig root Borrow src) (coordAt m pos) |]
                     (TInt W64 Signed, [a, b], InstAlu op) => do
                       cop <- coordBinOp op
-                      [| CoordBin (pure cop) (resolveOne m a) (resolveOne m b) |]
+                      [| CoordBin (pure cop) (coordAt m a) (coordAt m b) |]
                     (TInt W64 Signed, [_, t, f], InstWhere) =>
-                      [| CoordSelect (resolveOne m t) (resolveOne m f) |]
+                      [| CoordSelect (coordAt m t) (coordAt m f) |]
                     _ => Point <$> value n.nodeId
           in maybe m (\v => SM.insert n.nodeId v m) c
-
-    coordAt : SM.SortedMap UOpId Coordinate -> UOpId -> Maybe Coordinate
-    coordAt cm u = SM.lookup u cm <|> (Point <$> value u)
 
     immutable : SM.SortedMap UOpId Coordinate -> UOpId -> List UOpId -> Maybe Access
     immutable cm buf ix = do
@@ -1116,10 +1106,10 @@ rowPost ig root rid owns u = do
     (InstStore, [buf, ix, _]) => guard (n.home == rid && owns ix) *> map (const ()) (rootSlotM ig root Unique buf)
     _                         => readOnlyStep ig root rid u
 
-admitFold : IndexedGraph -> RegionNode -> UOpId -> UOpId -> Reduction -> Maybe CooperativeFold
-admitFold ig body owner iv red with (paddingOf ig.nodeMap red) proof valid
-  admitFold ig body owner iv red | Nothing  = Nothing
-  admitFold ig body owner iv red | Just pad = Just (MkCooperativeFold body owner iv red pad ig.nodeMap valid)
+admitFold : IndexedGraph -> UOpId -> UOpId -> Reduction -> Maybe CooperativeFold
+admitFold ig owner iv red with (paddingOf ig.nodeMap red) proof valid
+  admitFold ig owner iv red | Nothing  = Nothing
+  admitFold ig owner iv red | Just pad = Just (MkCooperativeFold owner iv red pad ig.nodeMap valid)
 
 matchFold : IndexedGraph -> RegionNode -> RegionId -> UOpNode -> Maybe CooperativeFold
 matchFold ig root work n = do
@@ -1131,7 +1121,7 @@ matchFold ig root work n = do
   valueTy <- returnedValue ig.nodeMap body >>= findValueTyM ig
   guard (valueTy == red.accTy)
   _ <- traverse (readOnlyStep ig root red.bodyId) body.stmts
-  admitFold ig body n.nodeId iv red
+  admitFold ig n.nodeId iv red
 
 matchWarpReduceGraph : FnGraph -> IndexedGraph -> RegionNode -> RegionNode -> Maybe UOpId -> Maybe WarpReduceMatch
 matchWarpReduceGraph fg ig root work row = do
@@ -1141,7 +1131,7 @@ matchWarpReduceGraph fg ig root work row = do
   (_ :: after) <- pure rest | _ => Nothing
   _ <- traverse (readOnlyStep ig root work.rgnId) before
   _ <- traverse (rowPost ig root work.rgnId (maybe (const True) (==) row)) after
-  pure (MkWarpReduceMatch work reduction before after)
+  pure (MkWarpReduceMatch reduction before after)
 
 matchRowWrite : IndexedGraph -> RegionNode -> RegionId -> Maybe UOpId -> List UOpNode -> Maybe RowWrite
 matchRowWrite ig root wid row nodes = case nodes of
@@ -1196,14 +1186,13 @@ matchMetalGroup p {isMetal} fg ig bx = maybe (Left (PlanUnsupported "graph is no
       folds <- traverse (matchFold ig root work.rgnId) reds
       guard (all (\f => tyElemBytes f.red.accTy == 4 && tySupportsWarpSimdCombine BackendMetal f.red.accTy) folds)
       write <- matchRowWrite ig root work.rgnId row post
-      let outer = if isJust row then [root, work] else [root]
-          last  = case write of LeaderStores _ => []; ColumnLoop r _ _ => [r]
-          regions = outer ++ map (.bodyR) folds ++ last
-          ids = map (.rgnId) regions
-          covered = foldl (\s, r => foldl (flip SS.insert) s (r.term :: r.stmts)) SS.empty regions
-      guard (length fg.regions == length ids && allDistinctNat ids)
+      let outer = if isJust row then [root.rgnId, work.rgnId] else [root.rgnId]
+          last  = case write of LeaderStores _ => []; ColumnLoop r _ _ => [r.rgnId]
+          ids = outer ++ map (\f => f.red.bodyId) folds ++ last
+      guard (length fg.regions == length ids && sort ids == SM.keys ig.rgnMap)
+      let covered = foldl (\s, r => SS.insert r.term s) ig.anchored fg.regions
       guard (all (\n => opRole n.op == RolePure || SS.contains n.nodeId covered) fg.nodes)
-      pure (MkRowFoldPlan work folds write)
+      pure (MkRowFoldPlan folds write)
 
 matchWarpLaunch : (p : GpuProfileId) -> FnGraph -> IndexedGraph -> Nat -> Either PlanFailure (LaunchMapping p)
 matchWarpLaunch p fg ig bx = maybe (Left (PlanUnsupported "graph is not a valid warp reduction")) Right $ do

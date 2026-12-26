@@ -59,9 +59,9 @@ noDeadOrCellRefST layouts st xId kt absorbed nds = do
         mf <- fieldIdxOfCellST st xId kt u
         whenJustST mf (\(fi, fty) => whenST (isTrackedLayoutTy fty layouts && isNothing (transferred fi absorbed)) (writeSTRef okRef False)))))))
   readSTRef okRef
-allocNodeIdsST : List UOpNode -> STNatMap s UOpId -> EditST s -> ST s ()
+allocNodeIdsST : List UOpNode -> STMap UOpId s UOpId -> EditST s -> ST s ()
 allocNodeIdsST ns mp st = forEachST ns (\nd => do nid <- freshNodeIdST st; insertNatMap mp nd.nodeId nid)
-cloneFlatSliceST : RegionId -> List UOpNode -> List (UOpId, UOpId) -> EditST s -> ST s (STNatMap s UOpId)
+cloneFlatSliceST : RegionId -> List UOpNode -> List (UOpId, UOpId) -> EditST s -> ST s (STMap UOpId s UOpId)
 cloneFlatSliceST dstR nodes initPairs st = do
   nCap <- nodeBoundST st; nMap <- fromListNatMap nCap initPairs; allocNodeIdsST nodes nMap st
   forEachST nodes (\nd => do
@@ -78,7 +78,7 @@ data ExpandPlan
 
 -- Every use of a cloned value must either move with the slice or be
 -- consumed by the chosen continuation. Check only edges leaving it.
-noEscapeST : EditST s -> Nat -> List UOpId -> List UOpNode -> List UOpId ->
+noEscapeST : EditST s -> Bound Definitions -> List UOpId -> List UOpNode -> List UOpId ->
              (UOpNode -> ST s Bool) -> ST s Bool
 noEscapeST st cap ids ps post allowed = do
   cloned <- makeCloneBitsST cap ids ps
@@ -86,13 +86,13 @@ noEscapeST st cap ids ps post allowed = do
   True <- disjoint cloned post | False => pure False
   checkSources cloned (ids ++ map (.nodeId) ps)
   where
-    disjoint : STBitSet s -> List UOpId -> ST s Bool
+    disjoint : STSet UOpId s -> List UOpId -> ST s Bool
     disjoint _ [] = pure True
     disjoint bs (u :: us) = do
       False <- testBitST bs u | True => pure False
       disjoint bs us
 
-    checkUsers : STBitSet s -> List UOpId -> ST s Bool
+    checkUsers : STSet UOpId s -> List UOpId -> ST s Bool
     checkUsers _ [] = pure True
     checkUsers bs (u :: us) = do
       inside <- testBitST bs u
@@ -101,14 +101,14 @@ noEscapeST st cap ids ps post allowed = do
         True <- allowed n | False => pure False
         checkUsers bs us
 
-    checkSources : STBitSet s -> List UOpId -> ST s Bool
+    checkSources : STSet UOpId s -> List UOpId -> ST s Bool
     checkSources _ [] = pure True
     checkSources bs (u :: us) = do
       uses <- usersOfST st u
       True <- checkUsers bs uses | False => pure False
       checkSources bs us
 
-findExpandInRegionST : LayoutTable -> EditST s -> Nat -> Nat -> RegionNode -> ST s (Maybe ExpandPlan)
+findExpandInRegionST : LayoutTable -> EditST s -> Bound Definitions -> Bound Regions -> RegionNode -> ST s (Maybe ExpandPlan)
 findExpandInRegionST layouts st nCap rCap rn = go [] rn.stmts
   where
     scanReuse : UOpId -> List UOpId -> List UOpId -> ST s (Maybe (List UOpId, UOpNode, List UOpId))
@@ -166,7 +166,7 @@ findExpandInRegionST layouts st nCap rCap rn = go [] rn.stmts
       mnd <- nodeAtST st sid
       maybe (go (sid :: preRev) rest) (\nd => case (nd.instr, nd.src) of
         (InstReset ReleaseFields, [xId]) => do
-          mkt <- editKnownTagST layouts st rCap rn.rgnId xId
+          mkt <- editKnownTagST layouts st rCap.size rn.rgnId xId
           maybe (go (sid :: preRev) rest) (\kt => do
             let pre = reverse preRev
             aG <- collectAbsorbedDupsST layouts st xId kt pre
@@ -280,18 +280,15 @@ expandST : LayoutTable -> Nat -> EditST s -> ST s Bool
 expandST layouts resets st =
   ifST (resets == 0) (pure False) (do
     changed <- newSTRef False
-    cursor <- newSTRef Z
+    cursor <- newSTRef emptyBound
     whileFuelST (S resets) (do
       nCap <- nodeBoundST st; rCap <- regionBoundST st
-      first <- readSTRef cursor
-      mFound <- findSplitST st first rCap (findExpandInRegionST layouts st nCap rCap)
+      mFound <- findSplitST st cursor (findExpandInRegionST layouts st nCap rCap)
       case mFound of
         Nothing => pure False
         Just (rn, PlanSameRegion rId uId xId kt pre mid post aG mP rS rC mask fields) => do
-          writeSTRef cursor rn.rgnId
           applySameRegionST layouts rn rId uId xId kt pre mid post aG mP rS rC mask fields st; writeSTRef changed True; pure True
         Just (rn, PlanCrossSubtree rId xId kt pre mid aG mP dR dN) => do
-          writeSTRef cursor rn.rgnId
           applyCrossSubtreeST layouts rn rId xId kt pre mid aG mP dR dN st; writeSTRef changed True; pure True)
     readSTRef changed)
 
@@ -580,7 +577,7 @@ resetTags origins layouts fg facts = case facts.shallowResets of
       tags <- newSTRef SM.empty
       forEachST resets $ \n => case n.src of
         x :: _ => do
-          kt <- inferKnownTagST layouts nodes args blocks height n.home x
+          kt <- inferKnownTagST layouts nodes args blocks height.size n.home x
           whenJustST (kt <|> SM.lookup x origins.tags) (\k => modifySTRef tags (SM.insert n.nodeId k))
         _ => pure ()
       readSTRef tags
@@ -665,27 +662,27 @@ checkReads path source seen (u :: us) with (source u) proof origin
 
 -- A single sparse-ID table owns each definition and its read obligation.
 -- Both projections are built from the same binder, including frame loans.
-indexWith : Nat -> (Definition -> a) -> FnGraph -> DenseIndex a
+indexWith : Bound Definitions -> (Definition -> a) -> FnGraph -> DenseIndex UOpId a
 indexWith cap make g = runST (\s => do
-  slots <- newSTArray {s} cap (the (Maybe a) Nothing)
-  forEachST g.nodes (\n => writeSTArrayNat slots n.nodeId (Just (make (Result n))))
+  slots <- newSTArray {s} cap.size (the (Maybe a) Nothing)
+  forEachST g.nodes (\n => writeSTArrayNat slots n.nodeId.ordinal (Just (make (Result n))))
   forEachST g.regions (\r => forEachST r.args (\arg =>
-    writeSTArrayNat slots arg.argId (Just (make (Argument r.rgnId arg)))))
+    writeSTArrayNat slots arg.argId.ordinal (Just (make (Argument r.rgnId arg)))))
   pure (MkDenseIndex !(freezeSTArray slots)))
 
 export
-indexDefinitions : FnGraph -> DenseIndex Definition
+indexDefinitions : FnGraph -> DenseIndex UOpId Definition
 indexDefinitions g = indexWith (definitionCapacity g) id g
 
 record Values where
   constructor IndexedValues
   depth : Nat
-  slots : DenseIndex (Definition, Backing)
+  slots : DenseIndex UOpId (Definition, Backing)
 
 valuesAt : FrameRights -> LayoutTable -> FnGraph -> Values
 valuesAt rights layouts fg =
   let cap = definitionCapacity fg in
-  IndexedValues cap (indexWith cap (\d => (d, support d)) fg)
+  IndexedValues cap.size (indexWith cap (\d => (d, support d)) fg)
   where
     support : Definition -> Backing
     -- A restored field with no credit left is still read through its cell.
@@ -724,7 +721,7 @@ readableAtSplit (SourceReads values _) u = isRight (readValues values (const Fal
 record Ledger where
   constructor Accounts
   values : Values
-  blocks : DenseIndex RegionNode
+  blocks : DenseIndex RegionId RegionNode
   creditLayouts : LayoutTable
   payload : UOpNode -> UOpId -> Bool
   known : SM.SortedMap UOpId KnownTag
@@ -799,7 +796,7 @@ sameSlot (Just (a,b,c,d)) (w,x,y,z) eq with (a == w) proof aw
     _ | False = absurd eq
     _ | True with (c == y) proof cy
       _ | False = absurd eq
-      _ | True = cong Just (cong2 MkPair (equalNatSound a w aw)
+      _ | True = cong Just (cong2 MkPair (ordinalInjective (equalNatSound a.ordinal w.ordinal aw))
            (cong2 MkPair (equalNatSound b x bx)
            (cong2 MkPair (equalNatSound c y cy) (equalNatSound d z eq))))
 
@@ -1246,7 +1243,7 @@ runDropSpecAndExpandReuse table m (Accepted batch same _) =
 -- Only cyclic components with a non-tail edge can suspend. Preserve the
 -- exact component order for frame lowering and check every body in source
 -- order, independently of which calls need a persistent balance.
-frameDemand : UIRModule -> (List (List Nat), DenseIndex ())
+frameDemand : UIRModule -> (List (List Nat), DenseIndex Nat ())
 frameDemand m = runST (\s => do
   cg <- computeCallGraphST {s} m
   groups <- newSTVec 4
@@ -1273,7 +1270,7 @@ verifySpecializations layoutTable m linked = do
   Element rows exact <- collect (linkedSignatures linked) members 0 m.fns
   Right (CheckedCalls groups rows exact)
   where
-    collect : Callees -> DenseIndex () -> Nat -> (gs : List FnGraph) ->
+    collect : Callees -> DenseIndex Nat () -> Nat -> (gs : List FnGraph) ->
               Either (String, OwnershipError) (Subset
                 (List (g : FnGraph ** CallCredits layoutTable g)) (\rows => map ExpandReuse.paidBody rows = gs))
     collect _ _ _ [] = Right (Element [] Refl)

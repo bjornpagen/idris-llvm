@@ -357,7 +357,7 @@ groupReleaseArms mod si includeFree = do
     pCtors => do
       keyMapRef <- newSTRef (the (SM.SortedMap CtorReleaseKey Nat) SM.empty)
       armReps   <- newSTVec 8
-      armIds    <- newSTNatMap 8
+      armIds    <- newSTNatMap (the Nat 8)
       forEachST pCtors (\cl => do
         fm <- ifST includeFree (cellFreeMode unsized cl) (pure FreeUnsized)
         skeys <- ctorManagedKeys mod cl
@@ -714,7 +714,7 @@ emitSumSccStep mod myGrp shape si = do
             else resume ctx (Fixed target) [cell, pushed]
       arms <- groupReleaseArms ctx.mod si True
       let multiArm = case arms of (_ :: _ :: _) => True; _ => False
-      freePopMap <- newSTNatMap 4
+      freePopMap <- newSTNatMap (the Nat 4)
       freePopList <- newSTVec 4
       let getFreePopBlock : CellFreeMode -> ST s (STBlock s)
           getFreePopBlock FreeUnsized = pure defBB
@@ -963,7 +963,7 @@ emitSumSpineRelease mod si = do
           setInsertPoint ctx loopBB
           arms <- groupReleaseArms ctx.mod si True
           let multiArm = case arms of (_ :: _ :: _) => True; _ => False
-          freeRetMap <- newSTNatMap 4
+          freeRetMap <- newSTNatMap (the Nat 4)
           freeRetList <- newSTVec 4
           let getFreeRetBlock : CellFreeMode -> ST s (STBlock s)
               getFreeRetBlock FreeUnsized = pure defBB
@@ -1039,7 +1039,7 @@ emitSumRelease mod si = do
       defBB <- mkBB ctx "def"
       arms <- groupReleaseArms ctx.mod si True
       let multiArm = case arms of (_ :: _ :: _) => True; _ => False
-      freeSzMap <- newSTNatMap 4
+      freeSzMap <- newSTNatMap (the Nat 4)
       freeSzList <- newSTVec 4
       let getFreeBlock : CellFreeMode -> ST s (STBlock s)
           getFreeBlock FreeUnsized = pure defBB

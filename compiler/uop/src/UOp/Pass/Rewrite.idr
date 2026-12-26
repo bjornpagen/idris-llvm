@@ -62,9 +62,9 @@ addRewriteStats a b = MkRewriteStats
 record RwST (0 s : Type) where
   constructor MkRwST
   hw : HwTarget
-  tenv : TypeEnv; csePure : SM.SortedMap HashedName (); nodes : STNatMap s UOpNode; args : STNatMap s BlockArg; rgns : STNatMap s RegionNode
-  rgnCap : Nat; nextId : STRef s UOpId; aliases : STNatMap s UOpId
-  keepBinding : STBitSet s; pureDone : STNatMap s ()
+  tenv : TypeEnv; csePure : SM.SortedMap HashedName (); nodes : STMap UOpId s UOpNode; args : STMap UOpId s BlockArg; rgns : STMap RegionId s RegionNode
+  rgnCap : Bound Regions; nextId : STRef s (Bound Definitions); aliases : STMap UOpId s UOpId
+  keepBinding : STSet UOpId s; pureDone : STMap UOpId s ()
   foldedRef, csedRef, guardsRef, switchesRef : STRef s Nat
 
 -- Pure allocating math/string builtins allocate a fresh immutable value and
@@ -148,20 +148,20 @@ computeCsePureFns fns = runST (\s => do
     readSTRef pureMapRef)
 
 resolveSt : RwST s -> UOpId -> ST s UOpId
-resolveSt st u = do n <- readSTRef st.nextId; resolveAliasST (S n) st.aliases u
+resolveSt st u = do n <- readSTRef st.nextId; resolveAliasST (S n.size) st.aliases u
 
 setAliasSt : RwST s -> UOpId -> UOpId -> ST s ()
 setAliasSt st from to = whenST (from /= to) (insertNatMap st.aliases from to)
 
 allocConstSt : RwST s -> RegionId -> ConstVal -> ST s UOpId
 allocConstSt st home cv = do
-  cid <- readSTRef st.nextId; writeSTRef st.nextId (S cid)
+  cid <- allotST st.nextId
   insertNatMap st.nodes cid (mkConstNode cid home cv)
   pure cid
 
 recordFactsSt : RwST s -> GuardZone s -> UOpId -> ST s ()
 recordFactsSt _ Nothing _ = pure ()
-recordFactsSt st (Just dbm) u = do pF <- map S (readSTRef st.nextId); recordScalarFactsST pF st.nodes st.aliases u dbm
+recordFactsSt st (Just dbm) u = do pF <- map (S . (.size)) (readSTRef st.nextId); recordScalarFactsST pF st.nodes st.aliases u dbm
 
 foldToAliasST : RwST s -> GuardZone s -> UOpId -> UOpId -> ST s UOpId
 foldToAliasST st dbm u targetRaw = do
@@ -262,12 +262,12 @@ simplifyST st sc original n =
 -- The same scope used by ordinary expressions owns every selected node.
 materialize : RwST s -> RegionId -> GuardZone s -> ScopeStack -> PureKey -> ST s (UOpId, ScopeStack)
 materialize st home dbm sc key = do
-  u <- readSTRef st.nextId
+  (u, end) <- map allot (readSTRef st.nextId)
   let v = recipeNode u home key
   case lookupCse (dominatingScopesFor home sc) v of
     Just hit => pure (hit,sc)
     Nothing => do
-      writeSTRef st.nextId (S u)
+      writeSTRef st.nextId end
       insertNatMap st.nodes u v
       insertNatMap st.pureDone u ()
       recordFactsSt st dbm u
@@ -399,9 +399,9 @@ checkConEtaST st nd = do
 rehomeArmIntoST : RegionId -> RegionId -> RwST s -> ST s ()
 rehomeArmIntoST armR curR st = do
   nLim <- readSTRef st.nextId
-  forRangeST 0 nLim (\uid => do
+  forIdsST nLim (\uid => do
     mnd <- lookupNatMap st.nodes uid; whenJustST mnd (\nd => whenST (nd.home == armR) (insertNatMap st.nodes uid (rehomeNode curR nd))))
-  forRangeST 0 st.rgnCap (\rid => do
+  forIdsST st.rgnCap (\rid => do
     mrn <- lookupNatMap st.rgns rid; whenJustST mrn (\rn => whenST (rn.parent == Just armR) (insertNatMap st.rgns rid (reparentRegion (Just curR) rn))))
 
 finalizeRgnST : RegionId -> List SpineItem -> UOpId -> RwST s -> ST s ()
@@ -423,7 +423,7 @@ mutual
   rewriteStmtST : Nat -> RegionId -> UOpId -> ScopeStack -> GuardZone s -> RwST s -> ST s (Maybe UOpId, ScopeStack)
   rewriteStmtST rgnFuel curR sid sc dbm st = do
     Just nd <- lookupNatMap st.nodes sid | Nothing => pure (Nothing, sc)
-    pFuel <- map S (readSTRef st.nextId)
+    pFuel <- map (S . (.size)) (readSTRef st.nextId)
     (rSrc, sc1) <- resolvePureListST pFuel sc dbm nd.src st
     let nd1 = withNodeSrc nd rSrc
     insertNatMap st.nodes sid nd1
@@ -503,7 +503,7 @@ mutual
     rewriteRegionTailST (S fuel) curR (Declare child :: rev) rest termId sc dbm st
   rewriteRegionTailST (S rgnFuel) curR keptRev1 [] termId sc1 dbm st = do
     Just tn <- lookupNatMap st.nodes termId | Nothing => pure ()
-    pFuel <- map S (readSTRef st.nextId)
+    pFuel <- map (S . (.size)) (readSTRef st.nextId)
     (rSrc, sc2) <- resolvePureListST pFuel sc1 dbm tn.src st
     let tn1 = withNodeSrc tn rSrc
     insertNatMap st.nodes termId tn1
@@ -523,7 +523,7 @@ mutual
             ty <- lookupValueTyST st.nodes st.args scrut
             let scrutIsBool = ty == Just TBool
             forEachST (switchEntries arms defR) (\(armR, fact) => do
-              pF <- map S (readSTRef st.nextId)
+              pF <- map (S . (.size)) (readSTRef st.nextId)
               withSwitchEntryST pF st.nodes st.aliases dbm scrut scrutIsBool fact (rewriteRegionST rgnFuel armR sc2 dbm st))
       _ => finalizeRgnST curR keptRev1 termId st
 

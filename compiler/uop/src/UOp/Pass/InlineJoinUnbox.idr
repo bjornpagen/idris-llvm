@@ -23,7 +23,7 @@ import UOp.Types
 
 -- Only a binding visible in the strict parent may replace a join argument
 -- across all incoming transfers. A jump never proves its own scope.
-visibleAtJoin : STTable s UOpNode -> STTable s RegionNode -> List RegionNode ->
+visibleAtJoin : STMap UOpId s UOpNode -> STMap RegionId s RegionNode -> List RegionNode ->
                 UOpId -> Maybe RegionId -> ST s Bool
 visibleAtJoin nm rm path u start = do
   n <- lookupST nm u
@@ -41,8 +41,8 @@ visibleAtJoin nm rm path u start = do
 -- Forward the same actual or split a known product. Only the edited
 -- argument changes. Every surviving argument keeps its mode.
 export
-tryUnboxJoinParamST : Nat -> STTable s UOpNode -> STTable s BlockArg -> STTable s RegionNode ->
-                      STBitSet s -> STTable s (RegionId, Nat) -> Nat -> RegionId ->
+tryUnboxJoinParamST : Nat -> STMap UOpId s UOpNode -> STMap UOpId s BlockArg -> STMap RegionId s RegionNode ->
+                      STSet RegionId s -> STMap UOpId s (RegionId, Nat) -> Nat -> RegionId ->
                       List RegionId -> FnGraph -> ST s (Maybe FnGraph)
 tryUnboxJoinParamST rLim nm ps rm reachBits anchors cut jr jrs fg = do
   Just body <- lookupST rm jr | Nothing => pure Nothing
@@ -94,9 +94,8 @@ tryUnboxJoinParamST rLim nm ps rm reachBits anchors cut jr jrs fg = do
           forEachST refs (\n => do
             setBitST erased n.nodeId
             case n.instr of
-              -- All projections were checked against the exact width of
-              -- the consecutive argument interval minted above.
-              InstField _ _ i => insertST subst n.nodeId (cap + i)
+              -- Every projection was checked against the width of `args`.
+              InstField _ _ i => whenJustST (nthList i args) (insertST subst n.nodeId . argId)
               _ => insertST edits n.nodeId (knownTag n cid))
           forEachST (zip jumps cells) (\(n, (_, _, fs)) =>
             insertST edits n.nodeId (mkTermNode n.nodeId n.home (spliceReplace k fs n.src) (InstJump jr)).node)

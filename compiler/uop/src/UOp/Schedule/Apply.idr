@@ -174,18 +174,13 @@ export
 
 record GraphAcc where
   constructor MkGraphAcc
-  nextId   : UOpId
-  nextRgn  : RegionId
+  nextId   : Bound Definitions
+  nextRgn  : Bound Regions
   nodesRev : List UOpNode
 
 export
 data BuildM : Type -> Type where
   MkBuildM : (GraphAcc -> (a, GraphAcc)) -> BuildM a
-
-runBuildM : BuildM a -> (a, List UOpNode)
-runBuildM (MkBuildM f) =
-  let (x, st) = f (MkGraphAcc 0 1 [])
-  in (x, reverse st.nodesRev)
 
 export
 Functor BuildM where
@@ -208,13 +203,13 @@ Monad BuildM where
 
 fresh : (UOpId -> UOpNode) -> BuildM UOpId
 fresh node = MkBuildM $ \st =>
-  let nid = st.nextId
-  in (nid, { nextId := S nid, nodesRev $= (node nid ::) } st)
+  let (nid, end) = allot st.nextId
+  in (nid, { nextId := end, nodesRev $= (node nid ::) } st)
 
 ||| Child regions are numbered from 1. `buildFnGraph` owns the root region 0.
 export
 freshRgn : BuildM RegionId
-freshRgn = MkBuildM $ \st => (st.nextRgn, { nextRgn $= S } st)
+freshRgn = MkBuildM $ \st => let (r, end) = allot st.nextRgn in (r, { nextRgn := end } st)
 
 emitRecipe : RegionId -> PureKey -> BuildM UOpId
 emitRecipe r key = fresh $ \u => recipeNode u r key
@@ -225,7 +220,7 @@ emitBits w sign n r = emitRecipe r (PKConst (CBits w sign (maskBits w n)))
 export
 blockParam : Ty -> OwnershipMode -> BuildM BlockArg
 blockParam ty mode = MkBuildM $ \st =>
-  (MkBlockArg st.nextId ty mode, { nextId $= S } st)
+  let (u, end) = allot st.nextId in (MkBlockArg u ty mode, { nextId := end } st)
 
 ||| Keep the argument that binds this typed operand beside its use.
 export
@@ -307,7 +302,7 @@ rowIndex r i stride j = do
 -- without substituting it for a zero trip count.
 export
 pitch : Nat -> UOpId -> BuildM UOpId
-pitch Z _ = emitI64 1 0
+pitch Z _ = emitI64 1 rootId
 pitch (S _) bound = pure bound
 
 ||| Scratch for plain elements only. A managed element is refused here.
@@ -340,9 +335,9 @@ emitUnitRet r = do
 
 export
 buildFnGraph : String -> Ty -> BuildM (List RegionNode) -> FnGraph
-buildFnGraph nm retT body =
-  let (rgns, ns) = runBuildM body
-  in MkFnGraph nm retT 0 ns rgns
+buildFnGraph nm retT (MkBuildM build) =
+  let (rgns, st) = build (MkGraphAcc emptyBound (snd (allot emptyBound)) [])
+  in MkFnGraph nm retT rootId (reverse st.nodesRev) rgns
 
 export
 aluValue : (op : AluOp) -> (t : Ty) -> RegionId -> (xs : List UOpId) ->

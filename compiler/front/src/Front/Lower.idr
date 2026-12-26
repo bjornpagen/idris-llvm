@@ -366,14 +366,14 @@ checkMutableCycles entry fc sumInfos fns = do
     collectFn acc fg = case filter hasEnv fg.nodes of
       [] => Right acc
       envs =>
-        let tys = foldDefinitions (\m, u, t => insert (cast u) t m) empty fg
-            closed = foldl recordLambda IntMap.empty envs
+        let tys = foldDefinitions (\m, u, t => SortedMap.insert u t m) SortedMap.empty fg
+            closed = foldl recordLambda Seen.empty envs
         in foldlM (collect tys closed) acc envs
       where
-        recordLambda : IntMap UOpId -> UOpNode -> IntMap UOpId
-        recordLambda m nd = case nd.instr of
-          InstLambda {} => if isNil nd.src then insert (cast nd.nodeId) nd.nodeId m else m
-          _ => m
+        recordLambda : SortedSet UOpId -> UOpNode -> SortedSet UOpId
+        recordLambda us nd = case nd.instr of
+          InstLambda {} => if isNil nd.src then Seen.insert nd.nodeId us else us
+          _ => us
 
         hasEnv : UOpNode -> Bool
         hasEnv nd = case nd.instr of
@@ -384,13 +384,13 @@ checkMutableCycles entry fc sumInfos fns = do
           InstReuse {} => True
           _ => False
 
-        collect : IntMap Ty -> IntMap UOpId -> Captures -> UOpNode -> Either FrontErr Captures
+        collect : SortedMap UOpId Ty -> SortedSet UOpId -> Captures -> UOpNode -> Either FrontErr Captures
         collect tys closed acc nd = do
-          Just fields <- pure (traverse (\u => lookup (cast u) tys) nd.src)
+          Just fields <- pure (traverse (\u => SortedMap.lookup u tys) nd.src)
             | Nothing => Left (ErrIO ("unknown capture in " ++ fg.fnName))
           case (nd.instr, nd.ty) of
             (InstCon s k FreshCell, TSum _) =>
-              let direct = all (\(u,t) => not (closureField t) || lookup (cast u) closed == Just u) (zip nd.src fields)
+              let direct = all (\(u,t) => not (closureField t) || Seen.contains u closed) (zip nd.src fields)
                   add = \m => SortedMap.insert (s,k) (direct && SortedMap.lookup (s,k) m /= Just False) m
               in Right ({ closed $= map add } acc)
             (InstExtCall {}, _) => Right ({ closed := Nothing } acc)

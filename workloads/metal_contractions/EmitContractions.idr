@@ -309,7 +309,7 @@ gateUpKind (RhsBlockedN _) Refl impossible
 
 gateUpRhsStride : (layout : RhsLayout) -> (0 _ : isUnblockedLayout layout = True) ->
                   Nat -> UOpId -> BuildM UOpId
-gateUpRhsStride RhsNormal       _    fullCols _  = emitI64 (cast fullCols) 0
+gateUpRhsStride RhsNormal       _    fullCols _  = rootNat fullCols
 gateUpRhsStride RhsTransposed   _    _        cK = pure cK
 gateUpRhsStride (RhsBlockedN _) Refl _        _  impossible
 
@@ -395,7 +395,19 @@ workloadMeta (WVocabFusedS2 rows chunks) =
 workloadMeta (WScSparseTop64 rows dimD topK) =
   MkWorkloadMeta KindScSparseTop64 EmitM2Live (BufFloat DtF16) (BufFloat DtF32) rows dimD topK ExpectElement2D AccFragScalar
 
--- 3. Closed 45-Op UOp Graph Builders
+-- 3. Scoped UOp graph builders
+
+closeRows : {row : RegionId} -> List BlockArg -> UOpId -> IndexParam row ->
+            List UOpId -> List RegionNode -> BuildM (List RegionNode)
+closeRows {row} ports rows i stmts children = do
+  (outer, bodies) <- globalRange rootId row rows i stmts children
+  pure (MkRegionNode rootId Nothing RgnFnBody ports [] [outer] !(emitUnitRet rootId) :: bodies)
+
+closeGrid : {row, col : RegionId} -> List BlockArg -> UOpId -> UOpId ->
+            IndexParam row -> IndexParam col -> List UOpId -> List RegionNode -> BuildM (List RegionNode)
+closeGrid {row} {col} ports rows cols i j stmts children = do
+  (inner, bodies) <- globalRange row col cols j stmts children
+  closeRows ports rows i [inner] bodies
 
 ||| Overflow-safe FP32 `tanh(x)` evaluated via negative-exponent `exp(-2|x|)`
 ||| so large `|x|` never overflows. Shared by GeGLU and vocabulary logit softcap.
@@ -447,29 +459,19 @@ mkGeGluFn nm rows halfCols =
   in buildFnGraph nm TUnit $ do
        pH    <- blockParam fArr Borrow
        pO    <- blockParam fArr Unique
-       cM    <- emitI64 (cast rows) 0
-       cN    <- emitI64 (cast halfCols) 0
-       cFull <- emitI64 (cast fullCols) 0
-       pI    <- blockParam i64T Borrow
-       pJ    <- blockParam i64T Borrow
-       hRow  <- emitAlu AluMul i64T 2 [pI.argId, cFull]
-       gIx   <- emitAlu AluAdd i64T 2 [hRow, pJ.argId]
-       uBase <- emitAlu AluAdd i64T 2 [hRow, cN]
-       uIx   <- emitAlu AluAdd i64T 2 [uBase, pJ.argId]
-       gV    <- emitLoad TF32 2 pH.argId gIx
-       uV    <- emitLoad TF32 2 pH.argId uIx
-       res   <- emitGeGluF32 GeluCoeffCanonical 2 gV uV
-       oRow  <- emitAlu AluMul i64T 2 [pI.argId, cN]
-       oIx   <- emitAlu AluAdd i64T 2 [oRow, pJ.argId]
-       stO   <- emitStore 2 pO.argId oIx res
-       r2t   <- emitUnitRet 2
-       rnN   <- emitRange AxisGlobal 1 cN 2
-       r1t   <- emitUnitRet 1
-       rnM   <- emitRange AxisGlobal 0 cM 1
-       r0t   <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody    [pH, pO] [] [rnM]          r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody [pI] []     [rnN]          r1t
-            , MkRegionNode 2 (Just 1) RgnRangeBody [pJ] []     [gV, uV, stO]  r2t ]
+       [cM,cN,cFull] <- rootDims [rows,halfCols,fullCols]
+       (row ** i) <- gridAxis
+       (col ** j) <- gridAxis
+       hRow  <- emitAlu AluMul i64T col [i.counter, cFull]
+       gIx   <- emitAlu AluAdd i64T col [hRow, j.counter]
+       uBase <- emitAlu AluAdd i64T col [hRow, cN]
+       uIx   <- emitAlu AluAdd i64T col [uBase, j.counter]
+       gV    <- emitLoad TF32 col pH.argId gIx
+       uV    <- emitLoad TF32 col pH.argId uIx
+       res   <- emitGeGluF32 GeluCoeffCanonical col gV uV
+       oIx   <- rowIndex col i.counter cN j.counter
+       stO   <- emitStore col pO.argId oIx res
+       closeGrid [pH,pO] cM cN i j [gV,uV,stO] []
 
 ||| Single-kernel fused GateUp + GeGLU with two `OpReduce AcAdd`s
 ||| over packed weights `B[K, 2*halfCols]` (`RhsNormal`) or `B[2*halfCols, K]`
@@ -494,49 +496,31 @@ mkGateUpGeGluFusedWithCoeff nm rows halfCols inner prec layout {unblocked} coeff
        pA        <- blockParam aT Borrow
        pB        <- blockParam aT Borrow
        pO        <- blockParam oT Unique
-       cM        <- emitI64 (cast rows) 0
-       cN        <- emitI64 (cast halfCols) 0
-       cK        <- extent inner 0
+       [cM,cN]   <- rootDims [rows,halfCols]
+       cK        <- extent inner rootId
        rhsStride <- gateUpRhsStride layout unblocked fullCols cK.ref
-       pI        <- blockParam i64T Borrow
-       pJ        <- blockParam i64T Borrow
-       z0        <- floatValue TF32 0 2
-       jUp       <- emitAlu AluAdd i64T 2 [pJ.argId, cN]
-       pK1       <- reductionIndex 3
-       iK1       <- emitAlu AluMul i64T 3 [pI.argId, cK.ref]
-       aIx1      <- emitAlu AluAdd i64T 3 [iK1, pK1.counter]
-       aV1       <- emitLoad inT 3 pA.argId aIx1
-       bIx1      <- emitRhsIndex layout 3 pK1.counter pJ.argId rhsStride cK.ref
-       bV1       <- emitLoad inT 3 pB.argId bIx1
-       aW1       <- if inT /= TF32 then emitCast CastNumWiden TF32 3 aV1 else pure aV1
-       bW1       <- if inT /= TF32 then emitCast CastNumWiden TF32 3 bV1 else pure bV1
-       pr1       <- aluValue AluFMul TF32 3 [aW1, bW1]
-       (redGate, body3) <- emitReduce redFl AcAdd 2 cK z0 3 pK1 [aV1, bV1] pr1
-       pK2       <- reductionIndex 4
-       iK2       <- emitAlu AluMul i64T 4 [pI.argId, cK.ref]
-       aIx2      <- emitAlu AluAdd i64T 4 [iK2, pK2.counter]
-       aV2       <- emitLoad inT 4 pA.argId aIx2
-       bIx2      <- emitRhsIndex layout 4 pK2.counter jUp rhsStride cK.ref
-       bV2       <- emitLoad inT 4 pB.argId bIx2
-       aW2       <- if inT /= TF32 then emitCast CastNumWiden TF32 4 aV2 else pure aV2
-       bW2       <- if inT /= TF32 then emitCast CastNumWiden TF32 4 bV2 else pure bV2
-       pr2       <- aluValue AluFMul TF32 4 [aW2, bW2]
-       (redUp, body4) <- emitReduce redFl AcAdd 2 cK z0 4 pK2 [aV2, bV2] pr2
-       resF32    <- emitGeGluF32 coeff 2 redGate.ref redUp.ref
-       resOut    <- if outT /= TF32 then convertFloat CastNumNarrow ps.outDt 2 resF32 else pure resF32
-       oRow      <- emitAlu AluMul i64T 2 [pI.argId, cN]
-       oIx       <- emitAlu AluAdd i64T 2 [oRow, pJ.argId]
-       stO       <- emitStore 2 pO.argId oIx resOut
-       r2t       <- emitUnitRet 2
-       rnN       <- emitRange AxisGlobal 1 cN 2
-       r1t       <- emitUnitRet 1
-       rnM       <- emitRange AxisGlobal 0 cM 1
-       r0t       <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pA, pB, pO] [] [rnM]                  r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody  [pI] []         [rnN]                  r1t
-            , MkRegionNode 2 (Just 1) RgnRangeBody  [pJ] []         [redGate.ref, redUp.ref, stO]  r2t
-            , body3
-            , body4 ]
+       (row ** i) <- gridAxis
+       (col ** j) <- gridAxis
+       z0        <- floatValue TF32 0 col
+       jUp       <- emitAlu AluAdd i64T col [j.counter, cN]
+       let project : UOpId -> BuildM (Operand TF32, RegionNode)
+           project = \outCol => do
+             (dot ** k) <- gridAxis
+             aIx <- rowIndex dot i.counter cK.ref k.counter
+             aV <- emitLoad inT dot pA.argId aIx
+             bIx <- emitRhsIndex layout dot k.counter outCol rhsStride cK.ref
+             bV <- emitLoad inT dot pB.argId bIx
+             aW <- if inT /= TF32 then emitCast CastNumWiden TF32 dot aV else pure aV
+             bW <- if inT /= TF32 then emitCast CastNumWiden TF32 dot bV else pure bV
+             pr <- aluValue AluFMul TF32 dot [aW,bW]
+             emitReduce redFl AcAdd col cK z0 dot k [aV,bV] pr
+       (redGate, gateBody) <- project j.counter
+       (redUp, upBody) <- project jUp
+       resF32    <- emitGeGluF32 coeff col redGate.ref redUp.ref
+       resOut    <- if outT /= TF32 then convertFloat CastNumNarrow ps.outDt col resF32 else pure resF32
+       oIx       <- rowIndex col i.counter cN j.counter
+       stO       <- emitStore col pO.argId oIx resOut
+       closeGrid [pA,pB,pO] cM cN i j [redGate.ref,redUp.ref,stO] [gateBody,upBody]
 
 mkGateUpGeGluFusedFn : String -> Nat -> Nat -> Nat ->
                        (prec : DensePrec) ->
@@ -555,7 +539,42 @@ mkGateUpBadConstFn : String -> Nat -> Nat -> Nat -> FnGraph
 mkGateUpBadConstFn nm rows halfCols inner =
   mkGateUpGeGluFusedWithCoeff nm rows halfCols inner PrecF32 RhsNormal GeluCoeffCorrupted
 
-||| Row-wise Softmax `(pX, pO, pR, pC)`.
+-- Each traversal reads its own input. The optional row store belongs
+-- between the maximum and the sum, before the column loop writes back.
+softmaxRows : FpContract -> List BlockArg -> BlockArg -> BlockArg -> BlockArg -> Operand (TInt W64 Signed) ->
+              (RegionId -> Operand TF32 -> BuildM (Operand TF32)) ->
+              (RegionId -> UOpId -> UOpId -> BuildM (List UOpId)) -> BuildM (List RegionNode)
+softmaxRows redFl ports pX pO pR pC scale afterMax = do
+  (row ** i) <- gridAxis
+  off <- emitAlu AluMul i64T row [i.counter, pC.ref]
+  negInf <- floatValue TF32 f64NegInfBits row
+  z0 <- floatValue TF32 0 row
+  (peak ** a) <- gridAxis
+  ix1 <- emitAlu AluAdd i64T peak [off, a.counter]
+  ld1 <- loadValue TF32 peak pX.argId ix1
+  val1 <- scale peak ld1
+  (rMax, maxBody) <- emitReduce redFl AcMax row pC negInf peak a [ld1.ref] val1
+  extra <- afterMax row i.counter rMax.ref
+  let shifted : RegionId -> UOpId -> BuildM (UOpId, UOpId, Operand TF32)
+      shifted = \r,j => do
+        ix <- emitAlu AluAdd i64T r [off,j]
+        ld <- loadValue TF32 r pX.argId ix
+        val <- scale r ld
+        df <- emitAlu AluFSub TF32 r [val.ref, rMax.ref]
+        ex <- aluValue AluExp TF32 r [df]
+        pure (ix,ld.ref,ex)
+  (sum ** b) <- gridAxis
+  (_,ld2,ex2) <- shifted sum b.counter
+  (rSum, sumBody) <- emitReduce redFl AcAdd row pC z0 sum b [ld2] ex2
+  (write ** c) <- gridAxis
+  (ix3,ld3,ex3) <- shifted write c.counter
+  dv <- emitAlu AluFDiv TF32 write [ex3.ref, rSum.ref]
+  st <- emitStore write pO.argId ix3 dv
+  ret <- emitUnitRet write
+  loop <- emitRange AxisLoop row pC.ref write
+  closeRows ports pR.argId i (rMax.ref :: (extra ++ [rSum.ref,loop]))
+    [maxBody,sumBody,MkRegionNode write (Just row) RgnRangeBody [c.indexArg] [] [ld3,st] ret]
+
 ||| Reassociation permits a group to share the row and its writeback.
 ||| An FMA permission alone preserves the original serial order.
 mkSoftmaxFn : String -> ReduceOrder -> FnGraph
@@ -567,37 +586,7 @@ mkSoftmaxFn nm ord =
        pO     <- blockParam fArr Unique
        pR     <- blockParam i64T Borrow
        (pCArg, pC) <- typedParam i64T Borrow
-       pRow   <- blockParam i64T Borrow
-       rOff   <- emitAlu AluMul i64T 1 [pRow.argId, pC.ref]
-       negInf <- floatValue TF32 f64NegInfBits 1
-       z0     <- floatValue TF32 0 1
-       c1     <- reductionIndex 2
-       ix1    <- emitAlu AluAdd i64T 2 [rOff, c1.counter]
-       ld1    <- loadValue TF32 2 pX.argId ix1
-       (rMax, body2) <- emitReduce redFl AcMax 1 pC negInf 2 c1 [ld1.ref] ld1
-       c2     <- reductionIndex 3
-       ix2    <- emitAlu AluAdd i64T 3 [rOff, c2.counter]
-       ld2    <- emitLoad TF32 3 pX.argId ix2
-       df2    <- emitAlu AluFSub TF32 3 [ld2, rMax.ref]
-       ex2    <- aluValue AluExp TF32 3 [df2]
-       (rSum, body3) <- emitReduce redFl AcAdd 1 pC z0 3 c2 [ld2] ex2
-       c3     <- blockParam i64T Borrow
-       ix3    <- emitAlu AluAdd i64T 4 [rOff, c3.argId]
-       ld3    <- emitLoad TF32 4 pX.argId ix3
-       df3    <- emitAlu AluFSub TF32 4 [ld3, rMax.ref]
-       ex3    <- emitAlu AluExp TF32 4 [df3]
-       dv3    <- emitAlu AluFDiv TF32 4 [ex3, rSum.ref]
-       st3    <- emitStore 4 pO.argId ix3 dv3
-       r4t    <- emitUnitRet 4
-       rnW    <- emitRange AxisLoop 1 pC.ref 4
-       r1t    <- emitUnitRet 1
-       rnR    <- emitRange AxisGlobal 0 pR.argId 1
-       r0t    <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pX, pO, pR, pCArg] [] [rnR]             r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow] []           [rMax.ref, rSum.ref, rnW] r1t
-            , body2
-            , body3
-            , MkRegionNode 4 (Just 1) RgnRangeBody  [c3] []             [ld3, st3]        r4t ]
+       softmaxRows redFl [pX,pO,pR,pCArg] pX pO pR pC (\_,x => pure x) (\_,_,_ => pure [])
 
 ||| Both folds and the final column loop use the temperature parameter.
 mkSoftmaxTempFn : String -> FnGraph
@@ -610,40 +599,8 @@ mkSoftmaxTempFn nm =
        pR       <- blockParam i64T Borrow
        (pCArg, pC) <- typedParam i64T Borrow
        pInvTemp <- blockParam TF32 Borrow
-       pRow     <- blockParam i64T Borrow
-       rOff     <- emitAlu AluMul i64T 1 [pRow.argId, pC.ref]
-       negInf   <- floatValue TF32 f64NegInfBits 1
-       z0       <- floatValue TF32 0 1
-       c1       <- reductionIndex 2
-       ix1      <- emitAlu AluAdd i64T 2 [rOff, c1.counter]
-       ld1      <- emitLoad TF32 2 pX.argId ix1
-       sc1      <- aluValue AluFMul TF32 2 [ld1, pInvTemp.argId]
-       (rMax, body2) <- emitReduce redFl AcMax 1 pC negInf 2 c1 [ld1] sc1
-       c2       <- reductionIndex 3
-       ix2      <- emitAlu AluAdd i64T 3 [rOff, c2.counter]
-       ld2      <- emitLoad TF32 3 pX.argId ix2
-       sc2      <- emitAlu AluFMul TF32 3 [ld2, pInvTemp.argId]
-       df2      <- emitAlu AluFSub TF32 3 [sc2, rMax.ref]
-       ex2      <- aluValue AluExp TF32 3 [df2]
-       (rSum, body3) <- emitReduce redFl AcAdd 1 pC z0 3 c2 [ld2] ex2
-       c3       <- blockParam i64T Borrow
-       ix3      <- emitAlu AluAdd i64T 4 [rOff, c3.argId]
-       ld3      <- emitLoad TF32 4 pX.argId ix3
-       sc3      <- emitAlu AluFMul TF32 4 [ld3, pInvTemp.argId]
-       df3      <- emitAlu AluFSub TF32 4 [sc3, rMax.ref]
-       ex3      <- emitAlu AluExp TF32 4 [df3]
-       dv3      <- emitAlu AluFDiv TF32 4 [ex3, rSum.ref]
-       st3      <- emitStore 4 pO.argId ix3 dv3
-       r4t      <- emitUnitRet 4
-       rnW      <- emitRange AxisLoop 1 pC.ref 4
-       r1t      <- emitUnitRet 1
-       rnR      <- emitRange AxisGlobal 0 pR.argId 1
-       r0t      <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pX, pO, pR, pCArg, pInvTemp] [] [rnR]             r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow] []                     [rMax.ref, rSum.ref, rnW] r1t
-            , body2
-            , body3
-            , MkRegionNode 4 (Just 1) RgnRangeBody  [c3] []                       [ld3, st3]        r4t ]
+       softmaxRows redFl [pX,pO,pR,pCArg,pInvTemp] pX pO pR pC
+         (\r,x => aluValue AluFMul TF32 r [x.ref,pInvTemp.argId]) (\_,_,_ => pure [])
 
 ||| The intervening store must execute before the second reduction.
 mkSoftmaxAuxStoreFn : String -> FnGraph
@@ -656,38 +613,8 @@ mkSoftmaxAuxStoreFn nm =
        pRowMax <- blockParam fArr Unique
        pR      <- blockParam i64T Borrow
        (pCArg, pC) <- typedParam i64T Borrow
-       pRow    <- blockParam i64T Borrow
-       rOff    <- emitAlu AluMul i64T 1 [pRow.argId, pC.ref]
-       negInf  <- floatValue TF32 f64NegInfBits 1
-       z0      <- floatValue TF32 0 1
-       c1      <- reductionIndex 2
-       ix1     <- emitAlu AluAdd i64T 2 [rOff, c1.counter]
-       ld1     <- loadValue TF32 2 pX.argId ix1
-       (rMax, body2) <- emitReduce redFl AcMax 1 pC negInf 2 c1 [ld1.ref] ld1
-       stMax   <- emitStore 1 pRowMax.argId pRow.argId rMax.ref
-       c2      <- reductionIndex 3
-       ix2     <- emitAlu AluAdd i64T 3 [rOff, c2.counter]
-       ld2     <- emitLoad TF32 3 pX.argId ix2
-       df2     <- emitAlu AluFSub TF32 3 [ld2, rMax.ref]
-       ex2     <- aluValue AluExp TF32 3 [df2]
-       (rSum, body3) <- emitReduce redFl AcAdd 1 pC z0 3 c2 [ld2] ex2
-       c3      <- blockParam i64T Borrow
-       ix3     <- emitAlu AluAdd i64T 4 [rOff, c3.argId]
-       ld3     <- emitLoad TF32 4 pX.argId ix3
-       df3     <- emitAlu AluFSub TF32 4 [ld3, rMax.ref]
-       ex3     <- emitAlu AluExp TF32 4 [df3]
-       dv3     <- emitAlu AluFDiv TF32 4 [ex3, rSum.ref]
-       st3     <- emitStore 4 pO.argId ix3 dv3
-       r4t     <- emitUnitRet 4
-       rnW     <- emitRange AxisLoop 1 pC.ref 4
-       r1t     <- emitUnitRet 1
-       rnR     <- emitRange AxisGlobal 0 pR.argId 1
-       r0t     <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pX, pO, pRowMax, pR, pCArg] [] [rnR]                    r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow] []                    [rMax.ref, stMax, rSum.ref, rnW] r1t
-            , body2
-            , body3
-            , MkRegionNode 4 (Just 1) RgnRangeBody  [c3] []                      [ld3, st3]               r4t ]
+       softmaxRows redFl [pX,pO,pRowMax,pR,pCArg] pX pO pR pC
+         (\_,x => pure x) (\r,i,x => pure <$> emitStore r pRowMax.argId i x)
 
 ||| Row-wise online vocabulary reduction `(pX, pLse, pEnt, pMax, pR, pC)` computing
 ||| log-sum-exp, Form-B non-negative shifted Shannon entropy, and row maximum.
@@ -703,43 +630,37 @@ mkVocabOnlineFn nm ord =
        pMax   <- blockParam fArr Unique
        pR     <- blockParam i64T Borrow
        (pCArg, pC) <- typedParam i64T Borrow
-       pRow   <- blockParam i64T Borrow
-       rOff   <- emitAlu AluMul i64T 1 [pRow.argId, pC.ref]
-       negInf <- floatValue TF32 f64NegInfBits 1
-       z0     <- floatValue TF32 0 1
-       c1     <- reductionIndex 2
-       ix1    <- emitAlu AluAdd i64T 2 [rOff, c1.counter]
-       ld1    <- loadValue TF32 2 pX.argId ix1
-       (rMax, body2) <- emitReduce redFl AcMax 1 pC negInf 2 c1 [ld1.ref] ld1
-       c2     <- reductionIndex 3
-       ix2    <- emitAlu AluAdd i64T 3 [rOff, c2.counter]
-       ld2    <- emitLoad TF32 3 pX.argId ix2
-       df2    <- emitAlu AluFSub TF32 3 [ld2, rMax.ref]
-       ex2    <- aluValue AluExp TF32 3 [df2]
-       (rSum, body3) <- emitReduce redFl AcAdd 1 pC z0 3 c2 [ld2] ex2
-       c3     <- reductionIndex 4
-       ix3    <- emitAlu AluAdd i64T 4 [rOff, c3.counter]
-       ld3    <- emitLoad TF32 4 pX.argId ix3
-       df3    <- emitAlu AluFSub TF32 4 [ld3, rMax.ref]
-       ex3    <- emitAlu AluExp TF32 4 [df3]
-       sh3    <- emitAlu AluFSub TF32 4 [rMax.ref, ld3]
-       tm3    <- aluValue AluFMul TF32 4 [ex3, sh3]
-       (rW, body4) <- emitReduce redFl AcAdd 1 pC z0 4 c3 [ld3] tm3
-       logSum <- emitAlu AluLog TF32 1 [rSum.ref]
-       lse    <- emitAlu AluFAdd TF32 1 [rMax.ref, logSum]
-       wDiv   <- emitAlu AluFDiv TF32 1 [rW.ref, rSum.ref]
-       ent    <- emitAlu AluFAdd TF32 1 [logSum, wDiv]
-       stLse  <- emitStore 1 pLse.argId pRow.argId lse
-       stEnt  <- emitStore 1 pEnt.argId pRow.argId ent
-       stMax  <- emitStore 1 pMax.argId pRow.argId rMax.ref
-       r1t    <- emitUnitRet 1
-       rnR    <- emitRange AxisGlobal 0 pR.argId 1
-       r0t    <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pX, pLse, pEnt, pMax, pR, pCArg] [] [rnR]                                 r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow] []                         [rMax.ref, rSum.ref, rW.ref, stLse, stEnt, stMax] r1t
-            , body2
-            , body3
-            , body4 ]
+       (row ** i) <- gridAxis
+       rOff   <- emitAlu AluMul i64T row [i.counter, pC.ref]
+       negInf <- floatValue TF32 f64NegInfBits row
+       z0     <- floatValue TF32 0 row
+       (peak ** c1) <- gridAxis
+       ix1    <- emitAlu AluAdd i64T peak [rOff, c1.counter]
+       ld1    <- loadValue TF32 peak pX.argId ix1
+       (rMax, maxBody) <- emitReduce redFl AcMax row pC negInf peak c1 [ld1.ref] ld1
+       (sum ** c2) <- gridAxis
+       ix2    <- emitAlu AluAdd i64T sum [rOff, c2.counter]
+       ld2    <- emitLoad TF32 sum pX.argId ix2
+       df2    <- emitAlu AluFSub TF32 sum [ld2, rMax.ref]
+       ex2    <- aluValue AluExp TF32 sum [df2]
+       (rSum, sumBody) <- emitReduce redFl AcAdd row pC z0 sum c2 [ld2] ex2
+       (weight ** c3) <- gridAxis
+       ix3    <- emitAlu AluAdd i64T weight [rOff, c3.counter]
+       ld3    <- emitLoad TF32 weight pX.argId ix3
+       df3    <- emitAlu AluFSub TF32 weight [ld3, rMax.ref]
+       ex3    <- emitAlu AluExp TF32 weight [df3]
+       sh3    <- emitAlu AluFSub TF32 weight [rMax.ref, ld3]
+       tm3    <- aluValue AluFMul TF32 weight [ex3, sh3]
+       (rW, weightBody) <- emitReduce redFl AcAdd row pC z0 weight c3 [ld3] tm3
+       logSum <- emitAlu AluLog TF32 row [rSum.ref]
+       lse    <- emitAlu AluFAdd TF32 row [rMax.ref, logSum]
+       wDiv   <- emitAlu AluFDiv TF32 row [rW.ref, rSum.ref]
+       ent    <- emitAlu AluFAdd TF32 row [logSum, wDiv]
+       stLse  <- emitStore row pLse.argId i.counter lse
+       stEnt  <- emitStore row pEnt.argId i.counter ent
+       stMax  <- emitStore row pMax.argId i.counter rMax.ref
+       closeRows [pX,pLse,pEnt,pMax,pR,pCArg] pR.argId i
+         [rMax.ref,rSum.ref,rW.ref,stLse,stEnt,stMax] [maxBody,sumBody,weightBody]
 
 ||| Row-wise single summation `(pX, pO, pR, pC)` computing `O[row] = sum_c X[row * C + c]`.
 ||| `OrderReassocOnly` (`4096`) lowers `f32` to cooperative 1-warp-per-row (`warp_per_row`),
@@ -755,20 +676,15 @@ mkRowSumFn nm dt ord =
        pO   <- blockParam arrT Unique
        pR   <- blockParam i64T Borrow
        (pCArg, pC) <- typedParam i64T Borrow
-       pRow <- blockParam i64T Borrow
-       rOff <- emitAlu AluMul i64T 1 [pRow.argId, pC.ref]
-       z0   <- bufferZero dt 1
-       c1   <- reductionIndex 2
-       ix1  <- emitAlu AluAdd i64T 2 [rOff, c1.counter]
-       ld1  <- loadValue (bufferTy dt) 2 pX.argId ix1
-       (rSum, body2) <- emitReduce redFl AcAdd {ok = bufferSum dt} 1 pC z0 2 c1 [ld1.ref] ld1
-       stO  <- emitStore 1 pO.argId pRow.argId rSum.ref
-       r1t  <- emitUnitRet 1
-       rnR  <- emitRange AxisGlobal 0 pR.argId 1
-       r0t  <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pX, pO, pR, pCArg] [] [rnR]       r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow] []           [rSum.ref, stO] r1t
-            , body2 ]
+       (row ** i) <- gridAxis
+       rOff <- emitAlu AluMul i64T row [i.counter, pC.ref]
+       z0   <- bufferZero dt row
+       (col ** j) <- gridAxis
+       ix   <- emitAlu AluAdd i64T col [rOff, j.counter]
+       ld   <- loadValue (bufferTy dt) col pX.argId ix
+       (rSum, body) <- emitReduce redFl AcAdd {ok = bufferSum dt} row pC z0 col j [ld.ref] ld
+       stO  <- emitStore row pO.argId i.counter rSum.ref
+       closeRows [pX,pO,pR,pCArg] pR.argId i [rSum.ref,stO] [body]
 
 ||| Weight repacking kernel `W[N, K] -> W_blk[N/64, K, 64]` over 2D `OpRange AxisGlobal`
 ||| (`rows = N`, `cols = K`). Lowers via `element_2d` using the exact same N-blocked index
@@ -780,34 +696,25 @@ mkPackBlk64Fn nm rows cols dt =
   in buildFnGraph nm TUnit $ do
        pSrc  <- blockParam arrT Borrow
        pDst  <- blockParam arrT Unique
-       cN    <- emitI64 (cast rows) 0
-       cK    <- emitI64 (cast cols) 0
-       pN    <- blockParam i64T Borrow
-       pK    <- blockParam i64T Borrow
-       srcR  <- emitAlu AluMul i64T 2 [pN.argId, cK]
-       srcIx <- emitAlu AluAdd i64T 2 [srcR, pK.argId]
-       dstIx <- emitBlockedNIndex 64 2 pK.argId pN.argId cK
-       val   <- emitLoad elT 2 pSrc.argId srcIx
-       stDst <- emitStore 2 pDst.argId dstIx val
-       r2t   <- emitUnitRet 2
-       rnK   <- emitRange AxisGlobal 1 cK 2
-       r1t   <- emitUnitRet 1
-       rnN   <- emitRange AxisGlobal 0 cN 1
-       r0t   <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody    [pSrc, pDst] [] [rnN]        r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody [pN] []         [rnK]        r1t
-            , MkRegionNode 2 (Just 1) RgnRangeBody [pK] []         [val, stDst] r2t ]
+       [cN,cK] <- rootDims [rows,cols]
+       (row ** n) <- gridAxis
+       (col ** k) <- gridAxis
+       srcIx <- rowIndex col n.counter cK k.counter
+       dstIx <- emitBlockedNIndex 64 col k.counter n.counter cK
+       val   <- emitLoad elT col pSrc.argId srcIx
+       stDst <- emitStore col pDst.argId dstIx val
+       closeGrid [pSrc,pDst] cN cK n k [val,stDst] []
 
 ||| Shared per-chunk logit body for Stage-1 Fused Online Vocabulary reductions.
-||| Returns `(pC, col, valid, z, bodyStmts, dotRegionNode)`.
-emitVocabChunkLogit : DensePrecSpec -> RhsLayout -> (rBody, rDot : RegionId) ->
+||| Each fold owns a separate logit traversal and nested dot product.
+emitVocabChunkLogit : DensePrecSpec -> RhsLayout ->
                       UOpId -> UOpId -> UOpId -> UOpId -> UOpId -> Operand (TInt W64 Signed) ->
                       UOpId -> UOpId -> UOpId -> UOpId -> UOpId ->
                       Maybe UOpId -> Operand TF32 ->
-                      BuildM (IndexParam rBody, UOpId, UOpId, UOpId, List UOpId, RegionNode)
-emitVocabChunkLogit ps layout rBody rDot pA pB pI pChunk cV cK cChunkCols pInvTemp pSoftcap cZeroI64 cI32Zero mMask zDot = do
+                      BuildM (r : RegionId ** (IndexParam r, UOpId, UOpId, UOpId, List UOpId, RegionNode))
+emitVocabChunkLogit ps layout pA pB pI pChunk cV cK cChunkCols pInvTemp pSoftcap cZeroI64 cI32Zero mMask zDot = do
   let inT = floatTy ps.inDt
-  pC        <- reductionIndex rBody
+  (rBody ** pC) <- gridAxis
   chunkBase <- emitAlu AluMul i64T rBody [pChunk, cChunkCols]
   col       <- emitAlu AluAdd i64T rBody [chunkBase, pC.counter]
   inBounds  <- emitAlu AluSLt TBool rBody [col, cV]
@@ -819,9 +726,8 @@ emitVocabChunkLogit ps layout rBody rDot pA pB pI pChunk cV cK cChunkCols pInvTe
       mNz     <- emitAlu AluNe TBool rBody [mVal, cI32Zero]
       vAll    <- emitBoolAnd rBody inBounds mNz
       pure (vAll, [mVal])
-  pKi   <- reductionIndex rDot
-  iK    <- emitAlu AluMul i64T rDot [pI, cK.ref]
-  aIx   <- emitAlu AluAdd i64T rDot [iK, pKi.counter]
+  (rDot ** pKi) <- gridAxis
+  aIx   <- rowIndex rDot pI cK.ref pKi.counter
   aV    <- emitLoad inT rDot pA aIx
   bIx   <- emitRhsIndex layout rDot pKi.counter col cV cK.ref
   bV    <- emitLoad inT rDot pB bIx
@@ -837,7 +743,7 @@ emitVocabChunkLogit ps layout rBody rDot pA pB pI pChunk cV cK cChunkCols pInvTe
   th     <- emitTanhF32 rBody scaled
   capped <- emitAlu AluFMul TF32 rBody [pSoftcap, th]
   z      <- emitWhere TF32 rBody hasCap capped z0
-  pure (pC, col, valid, z, maskStmts ++ [dot.ref], dotRgn)
+  pure (rBody ** (pC, col, valid, z, maskStmts ++ [dot.ref], dotRgn))
 
 ||| Stage-1 Fused Online Vocabulary Contraction (`rows x cols x inner` split across
 ||| `numChunks` chunks of width `ceilDiv (ceilDiv cols 64) numChunks * 64`).
@@ -864,72 +770,54 @@ mkVocabFusedStage1Fn nm rows cols inner numChunks prec layout hasMask =
        pSoftcap    <- blockParam TF32 Borrow
        maskArg     <- if hasMask then map Just (blockParam i32Arr Borrow) else pure Nothing
        let mMask = map (.argId) maskArg
-       cM          <- emitI64 (cast rows) 0
-       cV          <- emitI64 (cast cols) 0
-       cK          <- extent inner 0
-       cNumChunks  <- emitI64 (cast effChunks) 0
-       cChunkCols  <- extent chunkCols 0
-       cZeroI64    <- emitI64 0 0
-       cI32Zero    <- int32 0 0
-       cI32Max     <- int32 i32MaxVal 0
-       pI          <- blockParam i64T Borrow
-       pChunk      <- blockParam i64T Borrow
-       negInf      <- floatValue TF32 f64NegInfBits 2
-       z0          <- floatValue TF32 0 2
+       [cM,cV]     <- rootDims [rows,cols]
+       cK          <- extent inner rootId
+       cNumChunks  <- rootNat effChunks
+       cChunkCols  <- extent chunkCols rootId
+       cZeroI64    <- emitI64 0 rootId
+       cI32Zero    <- int32 0 rootId
+       cI32Max     <- int32 i32MaxVal rootId
+       (row ** i) <- gridAxis
+       (chunk ** j) <- gridAxis
+       negInf      <- floatValue TF32 f64NegInfBits chunk
+       z0          <- floatValue TF32 0 chunk
+       let logit = emitVocabChunkLogit ps layout pA.argId pB.argId i.counter j.counter cV cK
+                    cChunkCols.ref pInvTemp.argId pSoftcap.argId cZeroI64 cI32Zero.ref mMask z0
        -- Chunk reduction 1: rMax = AcMax (-inf) of (where valid z (-inf))
-       (pC3, _, valid3, z3, stmts3, dotR4) <-
-         emitVocabChunkLogit ps layout 3 4 pA.argId pB.argId pI.argId pChunk.argId cV cK cChunkCols.ref pInvTemp.argId pSoftcap.argId cZeroI64 cI32Zero.ref mMask z0
-       zMasked3 <- whereValue TF32 3 valid3 z3 negInf.ref
-       (rMax, body3) <- emitReduce chunkFl AcMax 2 cChunkCols negInf 3 pC3 stmts3 zMasked3
+       (peak ** (a,_,validA,za,readsA,dotA)) <- logit
+       masked <- whereValue TF32 peak validA za negInf.ref
+       (rMax, maxBody) <- emitReduce chunkFl AcMax chunk cChunkCols negInf peak a readsA masked
        -- Chunk reduction 2: rSum = AcAdd (+0) of (where valid (exp(z - rMax)) 0)
-       (pC5, _, valid5, z5, stmts5, dotR6) <-
-         emitVocabChunkLogit ps layout 5 6 pA.argId pB.argId pI.argId pChunk.argId cV cK cChunkCols.ref pInvTemp.argId pSoftcap.argId cZeroI64 cI32Zero.ref mMask z0
-       df5  <- emitAlu AluFSub TF32 5 [z5, rMax.ref]
-       ex5  <- emitAlu AluExp TF32 5 [df5]
-       vS5  <- whereValue TF32 5 valid5 ex5 z0.ref
-       (rSum, body5) <- emitReduce chunkFl AcAdd 2 cChunkCols z0 5 pC5 stmts5 vS5
+       (sum ** (b,_,validB,zb,readsB,dotB)) <- logit
+       dfB <- emitAlu AluFSub TF32 sum [zb, rMax.ref]
+       exB <- emitAlu AluExp TF32 sum [dfB]
+       vS  <- whereValue TF32 sum validB exB z0.ref
+       (rSum, sumBody) <- emitReduce chunkFl AcAdd chunk cChunkCols z0 sum b readsB vS
        -- Chunk reduction 3: rW = AcAdd (+0) of (where valid (exp(z - rMax) * (rMax - z)) 0)
-       (pC7, _, valid7, z7, stmts7, dotR8) <-
-         emitVocabChunkLogit ps layout 7 8 pA.argId pB.argId pI.argId pChunk.argId cV cK cChunkCols.ref pInvTemp.argId pSoftcap.argId cZeroI64 cI32Zero.ref mMask z0
-       df7 <- emitAlu AluFSub TF32 7 [z7, rMax.ref]
-       ex7 <- emitAlu AluExp TF32 7 [df7]
-       sh7 <- emitAlu AluFSub TF32 7 [rMax.ref, z7]
-       tm7 <- emitAlu AluFMul TF32 7 [ex7, sh7]
-       vW7 <- whereValue TF32 7 valid7 tm7 z0.ref
-       (rW, body7) <- emitReduce chunkFl AcAdd 2 cChunkCols z0 7 pC7 stmts7 vW7
+       (weight ** (c,_,validC,zc,readsC,dotC)) <- logit
+       dfC <- emitAlu AluFSub TF32 weight [zc, rMax.ref]
+       exC <- emitAlu AluExp TF32 weight [dfC]
+       shC <- emitAlu AluFSub TF32 weight [rMax.ref, zc]
+       tmC <- emitAlu AluFMul TF32 weight [exC, shC]
+       vW  <- whereValue TF32 weight validC tmC z0.ref
+       (rW, weightBody) <- emitReduce chunkFl AcAdd chunk cChunkCols z0 weight c readsC vW
        -- Chunk reduction 4: rArgmax = AcMin (INT32_MAX) of (where (valid && z == rMax) (i32)col INT32_MAX)
-       (pC9, col9, valid9, z9, stmts9, dotR10) <-
-         emitVocabChunkLogit ps layout 9 10 pA.argId pB.argId pI.argId pChunk.argId cV cK cChunkCols.ref pInvTemp.argId pSoftcap.argId cZeroI64 cI32Zero.ref mMask z0
-       eq9   <- emitAlu AluFEq TBool 9 [z9, rMax.ref]
-       win9  <- emitBoolAnd 9 valid9 eq9
-       col32 <- emitCast CastTrunc i32T 9 col9
-       vA9   <- whereValue i32T 9 win9 col32 cI32Max.ref
-       (rArg, body9) <- emitReduce chunkFl AcMin 2 cChunkCols cI32Max 9 pC9 stmts9 vA9
-       -- Store chunk summaries at pI.argId * cNumChunks + pChunk.argId
-       outRow   <- emitAlu AluMul i64T 2 [pI.argId, cNumChunks]
-       outIx    <- emitAlu AluAdd i64T 2 [outRow, pChunk.argId]
-       stMax    <- emitStore 2 pPartMax.argId outIx rMax.ref
-       stSum    <- emitStore 2 pPartSum.argId outIx rSum.ref
-       stW      <- emitStore 2 pPartW.argId outIx rW.ref
-       stArgmax <- emitStore 2 pPartArgmax.argId outIx rArg.ref
-       r2t      <- emitUnitRet 2
-       rnChunk  <- emitRange AxisGlobal 1 cNumChunks 2
-       r1t      <- emitUnitRet 1
-       rnM      <- emitRange AxisGlobal 0 cM 1
-       r0t      <- emitUnitRet 0
+       (winner ** (d,col,validD,zd,readsD,dotD)) <- logit
+       eq    <- emitAlu AluFEq TBool winner [zd, rMax.ref]
+       win   <- emitBoolAnd winner validD eq
+       col32 <- emitCast CastTrunc i32T winner col
+       vA    <- whereValue i32T winner win col32 cI32Max.ref
+       (rArg, argBody) <- emitReduce chunkFl AcMin chunk cChunkCols cI32Max winner d readsD vA
+       outIx    <- rowIndex chunk i.counter cNumChunks j.counter
+       stMax    <- emitStore chunk pPartMax.argId outIx rMax.ref
+       stSum    <- emitStore chunk pPartSum.argId outIx rSum.ref
+       stW      <- emitStore chunk pPartW.argId outIx rW.ref
+       stArgmax <- emitStore chunk pPartArgmax.argId outIx rArg.ref
        let rootPs = [pA, pB, pPartMax, pPartSum, pPartW, pPartArgmax, pInvTemp, pSoftcap]
                     ++ maybe [] pure maskArg
-       pure [ MkRegionNode 0  Nothing  RgnFnBody     rootPs []   [rnM]                                                 r0t
-            , MkRegionNode 1  (Just 0) RgnRangeBody  [pI] []     [rnChunk]                                             r1t
-            , MkRegionNode 2  (Just 1) RgnRangeBody  [pChunk] [] [rMax.ref, rSum.ref, rW.ref, rArg.ref, stMax, stSum, stW, stArgmax]   r2t
-            , body3
-            , dotR4
-            , body5
-            , dotR6
-            , body7
-            , dotR8
-            , body9
-            , dotR10 ]
+       closeGrid rootPs cM cNumChunks i j
+         [rMax.ref,rSum.ref,rW.ref,rArg.ref,stMax,stSum,stW,stArgmax]
+         [maxBody,dotA,sumBody,dotB,weightBody,dotC,argBody,dotD]
 
 ||| Stage-2 Deterministic Cross-Chunk Online Vocabulary Merge
 ||| `(partMax, partSum, partW, partArgmax, outLse, outEnt, outMax, outArgmax, pRows, pNumChunks)`.
@@ -950,82 +838,69 @@ mkVocabOnlineMergeStage2Fn nm =
        pOutArgmax  <- blockParam i32Arr Unique
        pRows       <- blockParam i64T Borrow
        (pNumChunksArg, pNumChunks) <- typedParam i64T Borrow
-       pRow        <- blockParam i64T Borrow
-       rOff        <- emitAlu AluMul i64T 1 [pRow.argId, pNumChunks.ref]
-       negInf      <- floatValue TF32 f64NegInfBits 1
-       z0          <- floatValue TF32 0 1
-       i32Max      <- int32 i32MaxVal 1
-       i32Neg1     <- int32 (-1) 1
+       (row ** i) <- gridAxis
+       rOff   <- emitAlu AluMul i64T row [i.counter,pNumChunks.ref]
+       negInf <- floatValue TF32 f64NegInfBits row
+       z0     <- floatValue TF32 0 row
+       i32Max <- int32 i32MaxVal row
+       i32Neg1 <- int32 (-1) row
+       let summary : BuildM (r : RegionId ** (IndexParam r,UOpId,UOpId,UOpId))
+           summary = do
+             (r ** j) <- gridAxis
+             ix <- emitAlu AluAdd i64T r [rOff,j.counter]
+             pm <- emitLoad TF32 r pPartMax.argId ix
+             ps <- emitLoad TF32 r pPartSum.argId ix
+             pure (r ** (j,ix,pm,ps))
        -- Reduction 1: global max across non-empty chunks (partSum > 0)
-       c1   <- reductionIndex 2
-       ix1  <- emitAlu AluAdd i64T 2 [rOff, c1.counter]
-       pm1  <- emitLoad TF32 2 pPartMax.argId ix1
-       ps1  <- emitLoad TF32 2 pPartSum.argId ix1
-       ok1  <- emitAlu AluFLt TBool 2 [z0.ref, ps1]
-       v1   <- whereValue TF32 2 ok1 pm1 negInf.ref
-       (rMax, body2) <- emitReduce redFl AcMax 1 pNumChunks negInf 2 c1 [pm1, ps1] v1
+       (peak ** (c1,_,pm1,ps1)) <- summary
+       ok1  <- emitAlu AluFLt TBool peak [z0.ref, ps1]
+       v1   <- whereValue TF32 peak ok1 pm1 negInf.ref
+       (rMax, maxBody) <- emitReduce redFl AcMax row pNumChunks negInf peak c1 [pm1, ps1] v1
        -- Reduction 2: rescaled sum of exp across non-empty chunks
-       c2   <- reductionIndex 3
-       ix2  <- emitAlu AluAdd i64T 3 [rOff, c2.counter]
-       pm2  <- emitLoad TF32 3 pPartMax.argId ix2
-       ps2  <- emitLoad TF32 3 pPartSum.argId ix2
-       ok2  <- emitAlu AluFLt TBool 3 [z0.ref, ps2]
-       df2  <- emitAlu AluFSub TF32 3 [pm2, rMax.ref]
-       ex2  <- emitAlu AluExp TF32 3 [df2]
-       sc2  <- emitAlu AluFMul TF32 3 [ps2, ex2]
-       v2   <- whereValue TF32 3 ok2 sc2 z0.ref
-       (rSum, body3) <- emitReduce redFl AcAdd 1 pNumChunks z0 3 c2 [pm2, ps2] v2
+       (sum ** (c2,_,pm2,ps2)) <- summary
+       ok2  <- emitAlu AluFLt TBool sum [z0.ref, ps2]
+       df2  <- emitAlu AluFSub TF32 sum [pm2, rMax.ref]
+       ex2  <- emitAlu AluExp TF32 sum [df2]
+       sc2  <- emitAlu AluFMul TF32 sum [ps2, ex2]
+       v2   <- whereValue TF32 sum ok2 sc2 z0.ref
+       (rSum, sumBody) <- emitReduce redFl AcAdd row pNumChunks z0 sum c2 [pm2, ps2] v2
        -- Reduction 3: rescaled Form-B shifted entropy numerator across non-empty chunks
-       c3   <- reductionIndex 4
-       ix3  <- emitAlu AluAdd i64T 4 [rOff, c3.counter]
-       pm3  <- emitLoad TF32 4 pPartMax.argId ix3
-       ps3  <- emitLoad TF32 4 pPartSum.argId ix3
-       pw3  <- emitLoad TF32 4 pPartW.argId ix3
-       ok3  <- emitAlu AluFLt TBool 4 [z0.ref, ps3]
-       df3  <- emitAlu AluFSub TF32 4 [pm3, rMax.ref]
-       ex3  <- emitAlu AluExp TF32 4 [df3]
-       sh3  <- emitAlu AluFSub TF32 4 [rMax.ref, pm3]
-       psSh <- emitAlu AluFMul TF32 4 [ps3, sh3]
-       wSh  <- emitAlu AluFAdd TF32 4 [pw3, psSh]
-       tm3  <- emitAlu AluFMul TF32 4 [wSh, ex3]
-       v3   <- whereValue TF32 4 ok3 tm3 z0.ref
-       (rW, body4) <- emitReduce redFl AcAdd 1 pNumChunks z0 4 c3 [pm3, ps3, pw3] v3
+       (weight ** (c3,ix3,pm3,ps3)) <- summary
+       pw3  <- emitLoad TF32 weight pPartW.argId ix3
+       ok3  <- emitAlu AluFLt TBool weight [z0.ref, ps3]
+       df3  <- emitAlu AluFSub TF32 weight [pm3, rMax.ref]
+       ex3  <- emitAlu AluExp TF32 weight [df3]
+       sh3  <- emitAlu AluFSub TF32 weight [rMax.ref, pm3]
+       psSh <- emitAlu AluFMul TF32 weight [ps3, sh3]
+       wSh  <- emitAlu AluFAdd TF32 weight [pw3, psSh]
+       tm3  <- emitAlu AluFMul TF32 weight [wSh, ex3]
+       v3   <- whereValue TF32 weight ok3 tm3 z0.ref
+       (rW, weightBody) <- emitReduce redFl AcAdd row pNumChunks z0 weight c3 [pm3, ps3, pw3] v3
        -- Reduction 4: deterministic lowest-index argmax across non-empty max-achieving chunks
-       c4   <- reductionIndex 5
-       ix4  <- emitAlu AluAdd i64T 5 [rOff, c4.counter]
-       pm4  <- emitLoad TF32 5 pPartMax.argId ix4
-       ps4  <- emitLoad TF32 5 pPartSum.argId ix4
-       pa4  <- emitLoad i32T 5 pPartArgmax.argId ix4
-       ok4  <- emitAlu AluFLt TBool 5 [z0.ref, ps4]
-       eq4  <- emitAlu AluFEq TBool 5 [pm4, rMax.ref]
-       eqV4 <- emitWhere i32T 5 eq4 pa4 i32Max.ref
-       v4   <- whereValue i32T 5 ok4 eqV4 i32Max.ref
-       (rArg, body5) <- emitReduce redFl AcMin 1 pNumChunks i32Max 5 c4 [pm4, ps4, pa4] v4
+       (winner ** (c4,ix4,pm4,ps4)) <- summary
+       pa4  <- emitLoad i32T winner pPartArgmax.argId ix4
+       ok4  <- emitAlu AluFLt TBool winner [z0.ref, ps4]
+       eq4  <- emitAlu AluFEq TBool winner [pm4, rMax.ref]
+       eqV4 <- emitWhere i32T winner eq4 pa4 i32Max.ref
+       v4   <- whereValue i32T winner ok4 eqV4 i32Max.ref
+       (rArg, argBody) <- emitReduce redFl AcMin row pNumChunks i32Max winner c4 [pm4, ps4, pa4] v4
        -- Final row outputs with explicit empty-row guard (`rSum > 0`)
-       hasAny <- emitAlu AluFLt TBool 1 [z0.ref, rSum.ref]
-       logSum <- emitAlu AluLog TF32 1 [rSum.ref]
-       lseRaw <- emitAlu AluFAdd TF32 1 [rMax.ref, logSum]
-       wDiv   <- emitAlu AluFDiv TF32 1 [rW.ref, rSum.ref]
-       entRaw <- emitAlu AluFAdd TF32 1 [logSum, wDiv]
-       lseOut <- emitWhere TF32 1 hasAny lseRaw negInf.ref
-       entOut <- emitWhere TF32 1 hasAny entRaw z0.ref
-       maxOut <- emitWhere TF32 1 hasAny rMax.ref negInf.ref
-       argOut <- emitWhere i32T 1 hasAny rArg.ref i32Neg1.ref
-       stLse  <- emitStore 1 pOutLse.argId pRow.argId lseOut
-       stEnt  <- emitStore 1 pOutEnt.argId pRow.argId entOut
-       stMax  <- emitStore 1 pOutMax.argId pRow.argId maxOut
-       stArg  <- emitStore 1 pOutArgmax.argId pRow.argId argOut
-       r1t    <- emitUnitRet 1
-       rnR    <- emitRange AxisGlobal 0 pRows.argId 1
-       r0t    <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody
-                [pPartMax, pPartSum, pPartW, pPartArgmax, pOutLse, pOutEnt, pOutMax, pOutArgmax, pRows, pNumChunksArg] []
-                [rnR] r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow] [] [rMax.ref, rSum.ref, rW.ref, rArg.ref, stLse, stEnt, stMax, stArg] r1t
-            , body2
-            , body3
-            , body4
-            , body5 ]
+       hasAny <- emitAlu AluFLt TBool row [z0.ref, rSum.ref]
+       logSum <- emitAlu AluLog TF32 row [rSum.ref]
+       lseRaw <- emitAlu AluFAdd TF32 row [rMax.ref, logSum]
+       wDiv   <- emitAlu AluFDiv TF32 row [rW.ref, rSum.ref]
+       entRaw <- emitAlu AluFAdd TF32 row [logSum, wDiv]
+       lseOut <- emitWhere TF32 row hasAny lseRaw negInf.ref
+       entOut <- emitWhere TF32 row hasAny entRaw z0.ref
+       maxOut <- emitWhere TF32 row hasAny rMax.ref negInf.ref
+       argOut <- emitWhere i32T row hasAny rArg.ref i32Neg1.ref
+       stLse  <- emitStore row pOutLse.argId i.counter lseOut
+       stEnt  <- emitStore row pOutEnt.argId i.counter entOut
+       stMax  <- emitStore row pOutMax.argId i.counter maxOut
+       stArg  <- emitStore row pOutArgmax.argId i.counter argOut
+       closeRows [pPartMax,pPartSum,pPartW,pPartArgmax,pOutLse,pOutEnt,pOutMax,pOutArgmax,pRows,pNumChunksArg]
+         pRows.argId i [rMax.ref,rSum.ref,rW.ref,rArg.ref,stLse,stEnt,stMax,stArg]
+         [maxBody,sumBody,weightBody,argBody]
 
 ||| Explicit sparse top-K embedding gather-dot (`pOut[i, d] = sum_{t < topK} pProb[i, t] * widen(pEmb[pIdx[i, t], d])`).
 ||| Distinct from dense self-conditioning; lowers directly via `element_2d` (indirect gather).
@@ -1040,36 +915,24 @@ mkScEmbedSparseTop64Fn nm rows dimD topK =
        pProb   <- blockParam fArr Borrow
        pEmb    <- blockParam hArr Borrow
        pOut    <- blockParam fArr Unique
-       cM      <- emitI64 (cast rows) 0
-       cD      <- emitI64 (cast dimD) 0
-       cTopK   <- extent topK 0
-       pI      <- blockParam i64T Borrow
-       pD      <- blockParam i64T Borrow
-       z0      <- floatValue TF32 0 2
-       pT      <- reductionIndex 3
-       rowTopK <- emitAlu AluMul i64T 3 [pI.argId, cTopK.ref]
-       ptIx    <- emitAlu AluAdd i64T 3 [rowTopK, pT.counter]
-       probV   <- emitLoad TF32 3 pProb.argId ptIx
-       idx32   <- emitLoad i32T 3 pIdx.argId ptIx
-       idx64   <- emitCast CastSExt i64T 3 idx32
-       embRow  <- emitAlu AluMul i64T 3 [idx64, cD]
-       embIx   <- emitAlu AluAdd i64T 3 [embRow, pD.argId]
-       embH    <- emitLoad TF16 3 pEmb.argId embIx
-       embF    <- emitCast CastNumWiden TF32 3 embH
-       prod    <- aluValue AluFMul TF32 3 [probV, embF]
-       (red, body3) <- emitReduce redFl AcAdd 2 cTopK z0 3 pT [probV, idx32, embH] prod
-       oRow    <- emitAlu AluMul i64T 2 [pI.argId, cD]
-       oIx     <- emitAlu AluAdd i64T 2 [oRow, pD.argId]
-       stO     <- emitStore 2 pOut.argId oIx red.ref
-       r2t     <- emitUnitRet 2
-       rnD     <- emitRange AxisGlobal 1 cD 2
-       r1t     <- emitUnitRet 1
-       rnM     <- emitRange AxisGlobal 0 cM 1
-       r0t     <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pIdx, pProb, pEmb, pOut] [] [rnM]             r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody  [pI] []                      [rnD]             r1t
-            , MkRegionNode 2 (Just 1) RgnRangeBody  [pD] []                      [red.ref, stO]        r2t
-            , body3 ]
+       [cM,cD] <- rootDims [rows,dimD]
+       cTopK <- extent topK rootId
+       (row ** i) <- gridAxis
+       (col ** j) <- gridAxis
+       z0 <- floatValue TF32 0 col
+       (dot ** t) <- gridAxis
+       ptIx  <- rowIndex dot i.counter cTopK.ref t.counter
+       probV <- emitLoad TF32 dot pProb.argId ptIx
+       idx32 <- emitLoad i32T dot pIdx.argId ptIx
+       idx64 <- emitCast CastSExt i64T dot idx32
+       embIx <- rowIndex dot idx64 cD j.counter
+       embH  <- emitLoad TF16 dot pEmb.argId embIx
+       embF  <- emitCast CastNumWiden TF32 dot embH
+       prod  <- aluValue AluFMul TF32 dot [probV, embF]
+       (red, body) <- emitReduce redFl AcAdd col cTopK z0 dot t [probV, idx32, embH] prod
+       oIx <- rowIndex col i.counter cD j.counter
+       stO <- emitStore col pOut.argId oIx red.ref
+       closeGrid [pIdx,pProb,pEmb,pOut] cM cD i j [red.ref,stO] [body]
 
 buildWorkloadGraph : WorkloadSpec -> FnGraph
 buildWorkloadGraph w = case w.body of
@@ -1112,45 +975,31 @@ mkQuantBitShiftProbeFn =
        pW      <- blockParam uArr Borrow
        pSc     <- blockParam fArr Borrow
        pC      <- blockParam fArr Unique
-       cM      <- emitI64 16 0
-       cN      <- emitI64 16 0
-       cKw     <- extent 16 0
-       cHalfKw <- emitI64 8 0
-       cOneI64 <- emitI64 1 0
-       cSh0    <- emitU32 0 0
-       cMask15 <- emitU32 15 0
-       pI      <- blockParam i64T Borrow
-       pJ      <- blockParam i64T Borrow
-       z0      <- floatValue TF32 0 2
-       pKw     <- reductionIndex 3
-       aRow    <- emitAlu AluMul i64T 3 [pI.argId, cKw.ref]
-       aIx     <- emitAlu AluAdd i64T 3 [aRow, pKw.counter]
-       aV      <- emitLoad TF32 3 pA.argId aIx
-       wRow    <- emitAlu AluMul i64T 3 [pJ.argId, cKw.ref]
-       wIx     <- emitAlu AluAdd i64T 3 [wRow, pKw.counter]
-       w32     <- emitLoad u32T 3 pW.argId wIx
-       sh      <- emitAlu AluShrU u32T 3 [w32, cSh0]
-       nib     <- emitAlu AluAnd u32T 3 [sh, cMask15]
-       fW      <- emitCast CastUIToFP TF32 3 nib
-       kwHalf  <- emitAlu AluShrS i64T 3 [pKw.counter, cOneI64]
-       scRow   <- emitAlu AluMul i64T 3 [pJ.argId, cHalfKw]
-       scIx    <- emitAlu AluAdd i64T 3 [scRow, kwHalf]
-       scV     <- emitLoad TF32 3 pSc.argId scIx
-       deq     <- emitAlu AluFMul TF32 3 [fW, scV]
-       pr      <- aluValue AluFMul TF32 3 [aV, deq]
-       (red, body3) <- emitReduce redFl AcAdd 2 cKw z0 3 pKw [aV, w32, scV] pr
-       cRow    <- emitAlu AluMul i64T 2 [pI.argId, cN]
-       cIx     <- emitAlu AluAdd i64T 2 [cRow, pJ.argId]
-       stC     <- emitStore 2 pC.argId cIx red.ref
-       r2t     <- emitUnitRet 2
-       rnN     <- emitRange AxisGlobal 1 cN 2
-       r1t     <- emitUnitRet 1
-       rnM     <- emitRange AxisGlobal 0 cM 1
-       r0t     <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pA, pW, pSc, pC] [] [rnM]          r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody  [pI] []              [rnN]          r1t
-            , MkRegionNode 2 (Just 1) RgnRangeBody  [pJ] []              [red.ref, stC]     r2t
-            , body3 ]
+       [cM,cN] <- rootDims [16,16]
+       cKw <- extent 16 rootId
+       [cHalfKw,cOneI64] <- rootDims [8,1]
+       cSh0    <- emitU32 0 rootId
+       cMask15 <- emitU32 15 rootId
+       (row ** i) <- gridAxis
+       (col ** j) <- gridAxis
+       z0 <- floatValue TF32 0 col
+       (dot ** kw) <- gridAxis
+       aIx    <- rowIndex dot i.counter cKw.ref kw.counter
+       aV     <- emitLoad TF32 dot pA.argId aIx
+       wIx    <- rowIndex dot j.counter cKw.ref kw.counter
+       w32    <- emitLoad u32T dot pW.argId wIx
+       sh     <- emitAlu AluShrU u32T dot [w32, cSh0]
+       nib    <- emitAlu AluAnd u32T dot [sh, cMask15]
+       fW     <- emitCast CastUIToFP TF32 dot nib
+       kwHalf <- emitAlu AluShrS i64T dot [kw.counter, cOneI64]
+       scIx   <- rowIndex dot j.counter cHalfKw kwHalf
+       scV    <- emitLoad TF32 dot pSc.argId scIx
+       deq    <- emitAlu AluFMul TF32 dot [fW, scV]
+       pr     <- aluValue AluFMul TF32 dot [aV, deq]
+       (red, body) <- emitReduce redFl AcAdd col cKw z0 dot kw [aV, w32, scV] pr
+       cIx <- rowIndex col i.counter cN j.counter
+       stC <- emitStore col pC.argId cIx red.ref
+       closeGrid [pA,pW,pSc,pC] cM cN i j [red.ref,stC] [body]
 
 -- 4. Complete Workload Catalog (Shapes Strictly in M x N x K Order)
 

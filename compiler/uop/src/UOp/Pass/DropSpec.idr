@@ -65,17 +65,17 @@ transferSlots layouts kt = filter (requiresCredit layouts . (.ty)) (ctorFields k
 export
 record EditST (0 s : Type) where
   constructor MkEditST
-  nextNode : STRef s UOpId; nextRgn : STRef s RegionId
-  nodeMap  : STNatMap s UOpNode; rgnMap : STNatMap s RegionNode
-  argMap   : STNatMap s BlockArg
-  users    : STNatMap s (List UOpId)
-  homes    : STNatMap s (List UOpId)
-  children : STNatMap s (List RegionId)
+  nextNode : STRef s (Bound Definitions); nextRgn : STRef s (Bound Regions)
+  nodeMap  : STMap UOpId s UOpNode; rgnMap : STMap RegionId s RegionNode
+  argMap   : STMap UOpId s BlockArg
+  users    : STMap UOpId s (List UOpId)
+  homes    : STMap RegionId s (List UOpId)
+  children : STMap RegionId s (List RegionId)
 
-export nodeBoundST : EditST s -> ST s UOpId
+export nodeBoundST : EditST s -> ST s (Bound Definitions)
 nodeBoundST st = readSTRef st.nextNode
 
-export regionBoundST : EditST s -> ST s RegionId
+export regionBoundST : EditST s -> ST s (Bound Regions)
 regionBoundST st = readSTRef st.nextRgn
 
 export nodeAtST : EditST s -> UOpId -> ST s (Maybe UOpNode)
@@ -84,13 +84,13 @@ nodeAtST st = lookupNatMap st.nodeMap
 -- IDs are never recycled. Removing a consumer retires all its edges
 -- with a single node-table deletion. Compact a reverse row when read,
 -- instead of copying a high-fanout row after every single removal.
-liveRow : STNatMap s a -> STNatMap s (List Nat) -> Nat -> ST s (List Nat)
-liveRow nodes rows k = do
-  xs <- lookupNatMapOr rows k []
+liveRow : Key k => STMap k s a -> STMap k s (List k) -> k -> ST s (List k)
+liveRow nodes rows at = do
+  xs <- lookupNatMapOr rows at []
   ys <- live xs
   pure ys
   where
-    live : List Nat -> ST s (List Nat)
+    live : List k -> ST s (List k)
     live [] = pure []
     live (x :: xs) = do
       present <- containsNatMap nodes x
@@ -103,39 +103,43 @@ usersOfST st = liveRow st.nodeMap st.users
 -- Region IDs grow monotonically. Search in ID order without allocating
 -- a snapshot of the whole region table after every split.
 export
-findSplitST : EditST s -> Nat -> Nat -> (RegionNode -> ST s (Maybe a)) ->
+findSplitST : EditST s -> (cursor : STRef s (Bound Regions)) -> (RegionNode -> ST s (Maybe a)) ->
               ST s (Maybe (RegionNode, a))
-findSplitST st first cap plan = search first (minus cap first)
+findSplitST st cursor plan = do
+  first <- readSTRef cursor; cap <- regionBoundST st
+  search first (minus cap.size first.size)
   where
-    search : Nat -> Nat -> ST s (Maybe (RegionNode, a))
+    search : Bound Regions -> Nat -> ST s (Maybe (RegionNode, a))
     search _ Z = pure Nothing
-    search i (S rest) = do
-      Just rn <- lookupNatMap st.rgnMap i | Nothing => search (S i) rest
-      Just pl <- plan rn | Nothing => search (S i) rest
+    search at (S rest) = do
+      let (i, next) = allot at
+      Just rn <- lookupNatMap st.rgnMap i | Nothing => search next rest
+      Just pl <- plan rn | Nothing => search next rest
+      writeSTRef cursor at
       pure (Just (rn, pl))
 
 -- An operand may occur more than once. The remaining consumers keep
 -- their order and multiplicity, even when other operands alias.
-data Unlinked : UOpId -> List UOpId -> List UOpId -> Type where
+data Unlinked : Id space -> List (Id space) -> List (Id space) -> Type where
   Empty : Unlinked u [] []
-  Omit : (0 same : (x == u) = True) -> Unlinked u xs ys -> Unlinked u (x :: xs) ys
-  Keep : (0 diff : (x == u) = False) -> Unlinked u xs ys -> Unlinked u (x :: xs) (x :: ys)
+  Omit : {0 u, x : Id space} -> (0 same : (x == u) = True) -> Unlinked u xs ys -> Unlinked u (x :: xs) ys
+  Keep : {0 u, x : Id space} -> (0 diff : (x == u) = False) -> Unlinked u xs ys -> Unlinked u (x :: xs) (x :: ys)
 
-unlink : UOpId -> List UOpId -> List UOpId
+unlink : Id space -> List (Id space) -> List (Id space)
 unlink u = filter (\x => not (x == u))
 
-0 unlinkExact : (u : UOpId) -> (xs : List UOpId) -> Unlinked u xs (unlink u xs)
+0 unlinkExact : (u : Id space) -> (xs : List (Id space)) -> Unlinked u xs (unlink u xs)
 unlinkExact u [] = Empty
 unlinkExact u (x :: xs) with (x == u) proof eq
   _ | True = Omit eq (unlinkExact u xs)
   _ | False = Keep eq (unlinkExact u xs)
 
 -- A present row remains present even after its last reader leaves.
-unlinkSlot : UOpId -> Maybe (List UOpId) -> Maybe (List UOpId)
+unlinkSlot : Id space -> Maybe (List (Id space)) -> Maybe (List (Id space))
 unlinkSlot u Nothing = Nothing
 unlinkSlot u (Just xs) = Just (unlink u xs)
 
-0 unlinkSlotLaw : (u : UOpId) -> (row : Maybe (List UOpId)) ->
+0 unlinkSlotLaw : (u : Id space) -> (row : Maybe (List (Id space))) ->
                   unlinkSlot u row = map (unlink u) row
 unlinkSlotLaw u Nothing = Refl
 unlinkSlotLaw u (Just xs) = Refl
@@ -227,11 +231,11 @@ materializeFnST fg st = do
   (ns, rs) <- materializeBodyST st
   pure ({ nodes := ns, regions := rs } fg)
 
-public export remapIdsST : STNatMap s UOpId -> List UOpId -> ST s (List UOpId)
+public export remapIdsST : STMap UOpId s UOpId -> List UOpId -> ST s (List UOpId)
 remapIdsST _ [] = pure []
 remapIdsST nm (u :: us) = do u' <- lookupNatMapOr nm u u; map (u' ::) (remapIdsST nm us)
 
-public export filterNotBitST : STBitSet s -> List UOpId -> ST s (List UOpId)
+public export filterNotBitST : STSet UOpId s -> List UOpId -> ST s (List UOpId)
 filterNotBitST _ [] = pure []
 filterNotBitST bs (u :: us) = do b <- testBitST bs u; rest <- filterNotBitST bs us; pure (if b then rest else u :: rest)
 
@@ -244,10 +248,10 @@ lookupNodesST st ids = do
 -- Only the selected subtree is traversed. The local sorts recover the
 -- dense arena's canonical ordinal order for region and node assignment.
 export
-subtreeST : EditST s -> Nat -> List RegionId -> ST s (STBitSet s, List RegionNode)
+subtreeST : EditST s -> Bound Regions -> List RegionId -> ST s (STSet RegionId s, List RegionNode)
 subtreeST st cap roots = do
   work <- newVisitWorklist cap
-  ids <- newSTRef (the (List Nat) [])
+  ids <- newSTRef (the (List RegionId) [])
   pushAllWorklist work roots
   drainVisitOnce work (\r => do
     Just _ <- lookupNatMap st.rgnMap r | Nothing => pure ()
@@ -266,18 +270,18 @@ subtreeST st cap roots = do
 export
 regionNodesST : EditST s -> List RegionNode -> ST s (List UOpNode)
 regionNodesST st regions = do
-  ids <- newSTRef (the (List Nat) [])
+  ids <- newSTRef (the (List UOpId) [])
   forEachST regions (\r => do
     ns <- lookupNatMapOr st.homes r.rgnId []
     modifySTRef ids (ns ++))
   ns <- readSTRef ids
   lookupNodesST st (sort ns)
 
-public export makeCloneBitsST : Nat -> List UOpId -> List UOpNode -> ST s (STBitSet s)
+public export makeCloneBitsST : Bound Definitions -> List UOpId -> List UOpNode -> ST s (STSet UOpId s)
 makeCloneBitsST nCap ids nds = do
   bs <- newSTBitSet nCap; forEachST ids (setBitST bs); forEachST nds (\n => setBitST bs n.nodeId); pure bs
 
-public export collectSubtreeRgnsST : List RegionNode -> Nat -> List RegionId -> ST s (STBitSet s)
+public export collectSubtreeRgnsST : List RegionNode -> Bound Regions -> List RegionId -> ST s (STSet RegionId s)
 collectSubtreeRgnsST rs cap0 roots = do
   let cap = spanning (.rgnId) cap0 rs
   kids <- newSTNatMap cap; forEachST rs (\r => whenJustST r.parent (\p => consNatMap kids p r.rgnId))
@@ -288,7 +292,7 @@ collectSubtreeRgnsST rs cap0 roots = do
 ||| Infer proven non-atom heap constructor tag for `xId` inside `rgnId` via
 ||| direct producers, single-ctor sums, explicit switch arms, and sole default arms.
 public export
-inferKnownTagST : LayoutTable -> STNatMap s UOpNode -> STNatMap s BlockArg -> STNatMap s RegionNode ->
+inferKnownTagST : LayoutTable -> STMap UOpId s UOpNode -> STMap UOpId s BlockArg -> STMap RegionId s RegionNode ->
                   Nat -> RegionId -> UOpId -> ST s (Maybe KnownTag)
 inferKnownTagST layouts nMap args rMap maxSteps rgnId xId = do
   Just (TSum sid) <- lookupValueTyST nMap args xId | _ => pure Nothing
@@ -391,7 +395,7 @@ emitColdUnsharePrefixST xId absorbed coldR st = do
 -- Traverse exactly the forward slice of floating users owned here.
 -- Every ID enters the worklist once, even across a diamond of uses.
 public export
-visitSlice : EditST s -> RegionId -> List UOpId -> (UOpNode -> ST s ()) -> ST s (STBitSet s)
+visitSlice : EditST s -> RegionId -> List UOpId -> (UOpNode -> ST s ()) -> ST s (STSet UOpId s)
 visitSlice st curR roots visit = do
   cap <- readSTRef st.nextNode
   wl <- newVisitWorklist cap
@@ -439,10 +443,10 @@ planTailST st rn keep post param = do
       tailDecls = mapMaybe (\(pos, r) => if pos >= cut then Just (minus pos cut, r) else Nothing) rn.decls
       kids = map snd tailDecls ++ concatMap childRegionsOfNode nodes
   cap <- regionBoundST st
-  True <- closed moved kids cap nodes | False => pure Nothing
+  True <- closed moved kids cap.size nodes | False => pure Nothing
   pure (Just (SealedTail rn.rgnId tailDecls post rn.term nodes kids))
   where
-    unchanged : STBitSet s -> List UOpId -> ST s Bool
+    unchanged : STSet UOpId s -> List UOpId -> ST s Bool
     unchanged _ [] = pure True
     unchanged moved (u :: us) = do
       False <- testBitST moved u | True => pure False
@@ -455,7 +459,7 @@ planTailST st rn keep post param = do
       let Just p = r.parent | Nothing => pure False
       if p == rn.rgnId then pure (elem atR kids) else below kids n p
 
-    checkUses : STBitSet s -> List RegionId -> Nat -> List UOpId -> ST s Bool
+    checkUses : STSet UOpId s -> List RegionId -> Nat -> List UOpId -> ST s Bool
     checkUses _ _ _ [] = pure True
     checkUses moved kids cap (u :: us) = do
       inside <- testBitST moved u
@@ -465,7 +469,7 @@ planTailST st rn keep post param = do
         True <- below kids cap user.home | False => pure False
         checkUses moved kids cap us
 
-    closed : STBitSet s -> List RegionId -> Nat -> List UOpNode -> ST s Bool
+    closed : STSet UOpId s -> List RegionId -> Nat -> List UOpNode -> ST s Bool
     closed _ _ _ [] = pure True
     closed moved kids cap (n :: ns) = do
       uses <- lookupNatMapOr st.users n.nodeId []
@@ -514,7 +518,7 @@ record DropSpecPlan where
   absorbed : List FieldTransfer
 
 findDropSpecInRegionST : LayoutTable -> EditST s -> Nat -> RegionNode -> ST s (Maybe DropSpecPlan)
-findDropSpecInRegionST layouts st rCap rn = go [] rn.stmts
+findDropSpecInRegionST layouts st steps rn = go [] rn.stmts
   where
     go : List UOpId -> List UOpId -> ST s (Maybe DropSpecPlan)
     go _ [] = pure Nothing
@@ -522,7 +526,7 @@ findDropSpecInRegionST layouts st rCap rn = go [] rn.stmts
       mnd <- lookupNatMap st.nodeMap sid
       maybe (go (sid :: preRev) rest) (\nd => case (nd.instr, nd.src) of
         (InstDrop DropFull, [xId]) => do
-          mkt <- editKnownTagST layouts st rCap rn.rgnId xId
+          mkt <- editKnownTagST layouts st steps rn.rgnId xId
           maybe (go (sid :: preRev) rest) (\kt => do
             let pre = reverse preRev
             absGrps <- collectAbsorbedDupsST layouts st xId kt pre
@@ -627,16 +631,14 @@ specializeST : LayoutTable -> EditST s -> Nat -> ST s Bool
 specializeST layouts st drops =
   ifST (drops == 0) (pure False) (do
     changed <- newSTRef False
-    cursor <- newSTRef Z
+    cursor <- newSTRef emptyBound
     whileFuelST (S drops) (do
       rCap <- readSTRef st.nextRgn
-      first <- readSTRef cursor
-      mFound <- findSplitST st first rCap (findDropSpecInRegionST layouts st rCap)
+      mFound <- findSplitST st cursor (findDropSpecInRegionST layouts st rCap.size)
       case mFound of
         Nothing => pure False
         Just (rn, pl) => do
           applyDropSpecPlanST layouts rn pl st
-          writeSTRef cursor rn.rgnId
           writeSTRef changed True
           pure True)
     readSTRef changed)
@@ -654,6 +656,6 @@ withDrops layouts fg (Counts resets drops _ _) _ expand =
   else runST (\s => do
     st <- initEditST {s} fg
     expanded <- expand resets st
-    n <- if not expanded then pure drops else foldNatMap (\i, _, nd => case nd.instr of InstDrop DropFull => S i; _ => i) 0 st.nodeMap
+    n <- if not expanded then pure drops else foldIdMap (\i, _, nd => case nd.instr of InstDrop DropFull => S i; _ => i) 0 st.nodeMap
     specialized <- specializeST layouts st n
     ifST (expanded || specialized) (map Just (materializeBodyST st)) (pure Nothing))

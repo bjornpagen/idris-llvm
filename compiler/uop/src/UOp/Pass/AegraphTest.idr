@@ -11,6 +11,7 @@ import UOp.Bits
 import UOp.Check
 import UOp.Eval
 import UOp.ExtSym
+import UOp.Id.Numbered
 import UOp.Op
 import UOp.Pass.Rewrite
 import UOp.Pass.TestPipe
@@ -43,8 +44,8 @@ select u t c x y = bindNode u t 0 [c,x,y] InstWhere
 export
 body : String -> List Ty -> Ty -> List UOpId -> List UOpNode -> UOpId -> FnGraph
 body name params r stmts nodes value =
-  let args = zipWith (\i,t => MkBlockArg i t Borrow) [0..length params] params
-      term = length args + length nodes
+  let args = zipWith (\i,t => MkBlockArg (idAt i) t Borrow) [0..length params] params
+      term = idAt (length args + length nodes)
   in MkFnGraph name r 0 (nodes ++ [(mkTermNode term 0 [value] InstReturn).node])
        [MkRegionNode 0 Nothing RgnFnBody args [] stmts term]
 

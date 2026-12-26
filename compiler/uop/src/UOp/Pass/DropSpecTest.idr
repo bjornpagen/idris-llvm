@@ -18,6 +18,7 @@ import UOp.Bits
 import UOp.Check
 import UOp.Eval
 import UOp.ExtSym
+import UOp.Id.Numbered
 import UOp.Module
 import UOp.Op
 import UOp.TargetProofs

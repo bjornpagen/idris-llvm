@@ -21,7 +21,7 @@ import UOp.Types
 
 -- 1. Local constructor/field/tag folding & OpCon eta-reduction
 
-checkEtaFieldsST : STTable s UOpNode -> Nat -> Nat -> List UOpId -> ST s (Maybe UOpId)
+checkEtaFieldsST : STMap UOpId s UOpNode -> Nat -> Nat -> List UOpId -> ST s (Maybe UOpId)
 checkEtaFieldsST nm sid cid fvs = do
   okRef   <- newSTRef True
   fiRef   <- newSTRef (the Nat 0)
@@ -59,13 +59,13 @@ findArgInRegions u (r :: rs) = case find (\a => a.argId == u) r.args of
 
 record FoldScratch (0 s : Type) where
   constructor MkFoldScratch
-  subst   : STTable s UOpId
-  tConsts : STTable s UOpNode
-  fields  : STTable s (Slots UOpId)
-  killed  : STBitSet s
-  erased  : STBitSet s
+  subst   : STMap UOpId s UOpId
+  tConsts : STMap UOpId s UOpNode
+  fields  : STMap UOpId s (Slots UOpId)
+  killed  : STSet UOpId s
+  erased  : STSet UOpId s
 
-newFoldScratchST : Nat -> ST s (FoldScratch s)
+newFoldScratchST : Bound Definitions -> ST s (FoldScratch s)
 newFoldScratchST nCap = do
   s <- newSTTable nCap
   t <- newSTTable nCap

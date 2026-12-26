@@ -26,14 +26,14 @@ import UOp.Pass.SoAUnboxPlan
 
 record RwST (0 s : Type) where
   constructor MkRwST
-  nextNode   : STRef s UOpId
-  nextRgn    : STRef s RegionId
+  nextNode   : STRef s (Bound Definitions)
+  nextRgn    : STRef s (Bound Regions)
   newNodes   : STVec s UOpNode
   newRgns    : STVec s RegionNode
-  stmtRepls  : STNatMap s (List UOpId)
-  substMap   : STNatMap s UOpId
-  deadNodes  : STBitSet s
-  deadRgns   : STBitSet s
+  stmtRepls  : STMap UOpId s (List UOpId)
+  substMap   : STMap UOpId s UOpId
+  deadNodes  : STSet UOpId s
+  deadRgns   : STSet RegionId s
   peeledCons : STVec s UOpId
 
 initRwST : STGraphIndex s -> ST s (RwST s)
@@ -65,8 +65,8 @@ allocRwTermST rw home srcs ins {ok} = do nid <- allotST rw.nextNode; pushRwCheck
 -- 2. Per-Column `OpArrayBuild` Body Slicer (Zero `OpCon` Emitted)
 
 mutual
-  cloneBodyDepST : STNatMap s UOpNode -> RegionId -> RegionId -> Nat ->
-                   UOpId -> STNatMap s UOpId -> RwST s -> ST s UOpId
+  cloneBodyDepST : STMap UOpId s UOpNode -> RegionId -> RegionId -> Nat ->
+                   UOpId -> STMap UOpId s UOpId -> RwST s -> ST s UOpId
   cloneBodyDepST _ _ _ Z u _ _ = pure u
   cloneBodyDepST nodeMap oldR newR (S fuel) u cmap rw = do
     mm <- lookupNatMap cmap u
@@ -100,8 +100,8 @@ mutual
                 Nothing => cloneNormalST nodeMap oldR newR fuel nd cmap rw
             _ => cloneNormalST nodeMap oldR newR fuel nd cmap rw)
 
-  cloneNormalST : STNatMap s UOpNode -> RegionId -> RegionId -> Nat ->
-                  UOpNode -> STNatMap s UOpId -> RwST s -> ST s UOpId
+  cloneNormalST : STMap UOpId s UOpNode -> RegionId -> RegionId -> Nat ->
+                  UOpNode -> STMap UOpId s UOpId -> RwST s -> ST s UOpId
   cloneNormalST nodeMap oldR newR fuel nd cmap rw = do
     newSrcs <- remapSrcM (\u => cloneBodyDepST nodeMap oldR newR fuel u cmap rw) nd.src
     newId <- allotST rw.nextNode
@@ -121,9 +121,9 @@ emitFieldChainST home startId startPath startTree rw = do
         _ <- pushSTVec out fId; go fId fs subTree out
     go curId _ _ _ = pure curId
 
-resolveLeafInBodyST : STNatMap s UOpNode -> RegionId -> RegionId -> Nat ->
+resolveLeafInBodyST : STMap UOpId s UOpNode -> RegionId -> RegionId -> Nat ->
                       UOpId -> List Nat -> FlatTree ->
-                      STNatMap s UOpId -> STVec s UOpId -> RwST s -> ST s UOpId
+                      STMap UOpId s UOpId -> STVec s UOpId -> RwST s -> ST s UOpId
 resolveLeafInBodyST _ _ _ Z curId _ _ _ _ _ = pure curId
 resolveLeafInBodyST nodeMap oldR newR (S fuel) curId [] _ cmap _ rw =
   cloneBodyDepST nodeMap oldR newR (S fuel) curId cmap rw
@@ -175,7 +175,7 @@ buildColumnArrayNodeST gi nodeBound homeRgn rank layout oldBody retVal exts exac
     fresh <- allotST rw.nextNode
     insertNatMap cmap u fresh
     pure fresh)) oldBody.args
-  bodyStartId <- readSTRef rw.nextNode
+  bodyStart <- readSTRef rw.nextNode
   extraFields <- newSTVec 8
   leafId <- resolveLeafInBodyST gi.nodeMap oldBody.rgnId newR nodeBound retVal col.fieldPath rootTree cmap extraFields rw
   curMax <- readSTRef rw.nextNode
@@ -183,7 +183,7 @@ buildColumnArrayNodeST gi nodeBound homeRgn rank layout oldBody retVal exts exac
   bStmts <- newSTVec (length oldBody.stmts)
   forEachST oldBody.stmts (\s => do
     mm <- lookupNatMap cmap s
-    whenJustST mm (\m => whenST (m >= bodyStartId) (do
+    whenJustST mm (\m => whenST (not (within bodyStart m)) (do
       was <- testBitST seen m; unlessST was (do setBitST seen m; _ <- pushSTVec bStmts m; pure ()))))
   baseStmts <- toListSTVec bStmts; exF <- toListSTVec extraFields
   termId <- allocRwTermST rw newR [leafId] InstReturn
@@ -205,7 +205,7 @@ emitRootColumnsST gi nodeBound plan rw = case plan.arrKind of
     setBitST rw.deadRgns body.rgnId; setBitST rw.deadNodes plan.rootId; insertNatMap rw.stmtRepls plan.rootId colIds
     pure colIds
 
-emitColumnViewsST : List SoAColumn -> List ViewInfo -> STNatMap s (List UOpId) -> RwST s -> ST s ()
+emitColumnViewsST : List SoAColumn -> List ViewInfo -> STMap UOpId s (List UOpId) -> RwST s -> ST s ()
 emitColumnViewsST cols vs arrCols rw = forEachST vs (\vi => do
   parentCols <- lookupNatMapOr arrCols vi.parentArr []
   vVec <- newSTVec (length cols)
@@ -218,7 +218,7 @@ emitColumnViewsST cols vs arrCols rw = forEachST vs (\vi => do
 distinctColIdxs : List LeafProjection -> List Nat
 distinctColIdxs ls = reverse (foldl (\acc, lp => if elem lp.colIdx acc then acc else lp.colIdx :: acc) [] ls)
 
-rewriteAllReadsST : List SoAColumn -> STNatMap s (List UOpId) -> List ElemReadInfo -> RwST s -> ST s Nat
+rewriteAllReadsST : List SoAColumn -> STMap UOpId s (List UOpId) -> List ElemReadInfo -> RwST s -> ST s Nat
 rewriteAllReadsST cols arrCols rs rw = do
   cntRef <- newSTRef (the Nat 0)
   forEachST rs (\ri => do
@@ -241,7 +241,7 @@ rewriteAllReadsST cols arrCols rs rw = do
     setBitST rw.deadNodes ri.readId; modifySTRef cntRef (+ length ri.leaves))
   readSTRef cntRef
 
-resolveLeafInStoreST : STNatMap s UOpNode -> RegionId -> Nat -> UOpId -> List Nat -> FlatTree -> RwST s -> ST s (UOpId, List UOpId)
+resolveLeafInStoreST : STMap UOpId s UOpNode -> RegionId -> Nat -> UOpId -> List Nat -> FlatTree -> RwST s -> ST s (UOpId, List UOpId)
 resolveLeafInStoreST _ _ Z curId _ _ _ = pure (curId, [])
 resolveLeafInStoreST _ _ (S _) curId [] _ _ = pure (curId, [])
 resolveLeafInStoreST nodeMap home (S fuel) curId path@(f :: rest) curTree rw = do
@@ -258,7 +258,7 @@ resolveLeafInStoreST nodeMap home (S fuel) curId path@(f :: rest) curTree rw = d
         _ => emitFieldChainST home curId path curTree rw
       _ => emitFieldChainST home curId path curTree rw
 
-rewriteAllStoresST : STNatMap s UOpNode -> Nat -> FlatProduct -> List UOpId -> List StoreInfo -> RwST s -> ST s ()
+rewriteAllStoresST : STMap UOpId s UOpNode -> Nat -> FlatProduct -> List UOpId -> List StoreInfo -> RwST s -> ST s ()
 rewriteAllStoresST nodeMap bound fp rootCols ss rw = forEachST ss (\si => do
   exF <- newSTVec 8; stIds <- newSTVec (length rootCols)
   forEachST (zip fp.columns rootCols) (\(c, cArr) => do
@@ -282,7 +282,7 @@ rewritePerColOpST rootCols xs getId emitOne rw = forEachST xs (\x => do
 
 -- 4. Dead Peeled-`OpCon` Pruner & Plan Application
 
-pruneDeadPeeledConsST : Nat -> List UOpId -> FnGraph -> ST s FnGraph
+pruneDeadPeeledConsST : Bound Definitions -> List UOpId -> FnGraph -> ST s FnGraph
 pruneDeadPeeledConsST _ [] fg = pure fg
 pruneDeadPeeledConsST nCap peeled fg0 = do
   used <- newSTBitSet nCap; dead <- newSTBitSet nCap

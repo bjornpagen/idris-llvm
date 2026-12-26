@@ -185,7 +185,7 @@ fnRow prof entry ordinals g =
 
 -- Callees come before their callers, next to the last of them. A run of this order
 -- cuts few calls, and seldom parts a function from its only caller.
-callOrder : STIdTable s FnRow -> List Nat -> ST s (List Nat)
+callOrder : STIdTable Nat s FnRow -> List Nat -> ST s (List Nat)
 callOrder rows roots = do
   let n = idTableCap rows
   seen <- newSTBitSet n
@@ -201,7 +201,7 @@ callOrder rows roots = do
 
 -- Each unit takes one run of the jobs. It ends with its share of the weight, or
 -- when every later unit needs one of the jobs left.
-assign : STIdTable s Nat -> STIdTable s (List ReleaseGroup) -> (whole, unit, before, left : Nat) ->
+assign : STIdTable Nat s Nat -> STIdTable Nat s (List ReleaseGroup) -> (whole, unit, before, left : Nat) ->
          List ShardJob -> ST s ()
 assign _ _ _ _ _ _ [] = pure ()
 assign owners helpers whole unit before left (job :: js) = do

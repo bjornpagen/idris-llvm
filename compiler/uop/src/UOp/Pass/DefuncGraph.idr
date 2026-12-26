@@ -115,7 +115,7 @@ closeSum env (sid, cs) = map (map (sid,)) (mapCheckedST (\fields =>
 ||| A lift must reach this function's root. The containing region count
 ||| bounds a simple parent path. A cycle or an absent parent is an error.
 export
-regionDepthST : Nat -> STTable s RegionNode -> RegionId -> RegionId -> ST s (Either VerifyError Nat)
+regionDepthST : Nat -> STMap RegionId s RegionNode -> RegionId -> RegionId -> ST s (Either VerifyError Nat)
 regionDepthST limit rm root = walk limit 0
   where
     walk : Nat -> Nat -> RegionId -> ST s (Either VerifyError Nat)
@@ -163,16 +163,16 @@ record FnBuildST (0 s : Type) where
   constructor MkFnBuildST
   fnName   : String
   fnRetTy  : Ty
-  nextN    : STRef s UOpId
-  nextR    : STRef s RegionId
+  nextN    : STRef s (Bound Definitions)
+  nextR    : STRef s (Bound Regions)
   nodesVec : STVec s UOpNode
   rgnsVec  : STVec s RegionNode
 
 export
 newFnBuildST : String -> Ty -> ST s (FnBuildST s)
 newFnBuildST nm rt = do
-  nn <- newSTRef (the UOpId 0)
-  nr <- newSTRef (the RegionId 1)
+  nn <- newSTRef emptyBound
+  nr <- newSTRef (snd (allot emptyBound))
   nv <- newSTVec 16
   rv <- newSTVec 8
   pure (MkFnBuildST nm rt nn nr nv rv)
@@ -242,20 +242,16 @@ finishFnBuildST b rootR = do
   rgs <- toListSTVec b.rgnsVec
   pure (MkFnGraph b.fnName b.fnRetTy rootR nds rgs)
 
-export
-numberValueST : STRef s Nat -> STTable s Nat -> UOpId -> ST s ()
-numberValueST next tbl old = allotST next >>= insertST tbl old
-
 ||| Compact surviving nodes and regions densely (`0..N'-1`, `0..R'-1`) while
 ||| verifying that no surviving node, region, instruction, or root references
 ||| a removed/stale node or region handle.
 public export
-compactFnGraphCheckedST : FnGraph -> STBitSet s -> STBitSet s ->
+compactFnGraphCheckedST : FnGraph -> STSet UOpId s -> STSet RegionId s ->
                           (UOpId -> ST s Bool) -> ST s (Either VerifyError FnGraph)
 compactFnGraphCheckedST fg rmNodeBits rmRgnBits unschedule = do
   let ds = definitionsOf fg
-  nodes <- rankLive defId ds (idExtent defId ds 0) keep
-  regions <- rankLive (.rgnId) fg.regions (idExtent (.rgnId) fg.regions 0)
+  nodes <- rankLive defId ds (idExtent defId ds emptyBound) keep
+  regions <- rankLive (.rgnId) fg.regions (idExtent (.rgnId) fg.regions emptyBound)
                       (\r => map not (testBitST rmRgnBits r.rgnId))
   packGraphST fg nodes regions (expandStmtsST retain)
   where

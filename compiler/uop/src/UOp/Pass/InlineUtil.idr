@@ -79,9 +79,9 @@ spliceRegion i middle r =
   in appendRegion before (appendRegion middle after)
 
 public export
-freshArgs : UOpId -> List (Ty, OwnershipMode) -> List BlockArg
+freshArgs : Bound Definitions -> List (Ty, OwnershipMode) -> List BlockArg
 freshArgs _ [] = []
-freshArgs n ((t, m) :: rest) = MkBlockArg n t m :: freshArgs (S n) rest
+freshArgs end ((t, m) :: rest) = let (u, next) = allot end in MkBlockArg u t m :: freshArgs next rest
 
 public export
 filterListST : (a -> ST s Bool) -> List a -> ST s (List a)
@@ -182,7 +182,7 @@ demoteTailCall : UOpNode -> RegionId -> FnGraph -> FnGraph
 demoteTailCall tn home fg =
   case tn.instr of
     InstTailCall nm =>
-      let cid = definitionCapacity fg
+      let cid = fst (allot (definitionCapacity fg))
           call = (mkStmtNode cid fg.retTy home tn.src (InstCall nm) {result = Refl}).node
           tn' = (mkTermNode tn.nodeId home [cid] InstReturn).node
           rgs' = case lookupRegion home fg.regions of

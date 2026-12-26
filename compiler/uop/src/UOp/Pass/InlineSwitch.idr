@@ -35,7 +35,7 @@ record ConvMatch where
 -- A branchless select demands both operands. An existing statement before
 -- this terminator is already evaluated, and the new select keeps its use.
 -- When no select remains, the condition must itself be safe to discard.
-readySelectST : STTable s UOpNode -> STTable s BlockArg -> STTable s RegionId -> Nat -> RegionNode -> UOpId ->
+readySelectST : STMap UOpId s UOpNode -> STMap UOpId s BlockArg -> STMap UOpId s RegionId -> Bound Definitions -> RegionNode -> UOpId ->
                 List (UOpId, UOpId, Ty) -> ST s Bool
 readySelectST nm ps anchors cap rn cond args = case foldr changed [] args of
   [] => readyValuesST nm ps cap (\_ => pure Nothing) [cond]
@@ -49,8 +49,8 @@ readySelectST nm ps anchors cap rn cond args = case foldr changed [] args of
       owner <- lookupST anchors u
       pure (if owner == Just rn.rgnId then Just True else Nothing)
 
-checkConvertibleRgnST : STTable s UOpNode -> STTable s BlockArg -> STTable s RegionNode -> STBitSet s ->
-                        STTable s Nat -> STTable s RegionId -> Nat -> RegionNode -> ST s (Maybe ConvMatch)
+checkConvertibleRgnST : STMap UOpId s UOpNode -> STMap UOpId s BlockArg -> STMap RegionId s RegionNode -> STSet RegionId s ->
+                        STMap RegionId s Nat -> STMap UOpId s RegionId -> Bound Definitions -> RegionNode -> ST s (Maybe ConvMatch)
 checkConvertibleRgnST nm ps rm hasChild sizes anchors cap rn = do
   Just sw <- lookupST nm rn.term | Nothing => pure Nothing
   (InstSwitch arms defR, [cond]) <- pure (sw.instr, sw.src) | _ => pure Nothing

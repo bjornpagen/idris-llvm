@@ -703,7 +703,7 @@ atomConstant ctx u si cl = do
       mInner <- lookupSumEntry mod.atomPool sumId
       inner <- case mInner of
                  Just t  => pure t
-                 Nothing => do t <- newSTNatMap 4; putSumEntry mod.atomPool sumId t; pure t
+                 Nothing => do t <- newSTNatMap (the Nat 4); putSumEntry mod.atomPool sumId t; pure t
       mGv <- lookupNatMap inner ctorId
       case mGv of
         Just gv => pure (mkConst lPtr (llvmGlobalRef gv))

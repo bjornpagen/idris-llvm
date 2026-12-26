@@ -76,7 +76,7 @@ combineUnique _              _              = Preserved
 
 -- Non-consuming Unique use: forwarded intact once along every exit path,
 -- never destructured/mutated/escaped, with no parent/child or jump aliasing.
-classifyUniqueParam : STTable s UOpNode -> STTable s RegionNode ->
+classifyUniqueParam : STMap UOpId s UOpNode -> STMap RegionId s RegionNode ->
                       FnGraph -> RegionNode -> Bool -> UOpId -> Nat -> ST s UniqueUse
 classifyUniqueParam nm rm fg root leafOk p sid = do
   usedRgns <- newSTBitSet (regionCapacity fg)
@@ -100,7 +100,7 @@ classifyUniqueParam nm rm fg root leafOk p sid = do
   ifST (not !(readSTRef okRef)) (pure ConsumesUnique) $
     walkRegions usedRgns NoUnique fg.regions
   where
-    chainCount : STBitSet s -> Nat -> RegionId -> ST s Nat
+    chainCount : STSet RegionId s -> Nat -> RegionId -> ST s Nat
     chainCount _ Z _ = pure 0
     chainCount bits (S k) r = pure ((if !(testBitST bits r) then 1 else 0) +
       !(maybe (pure 0) (maybe (pure 0) (chainCount bits k) . (.parent)) !(lookupST rm r)))
@@ -120,7 +120,7 @@ classifyUniqueParam nm rm fg root leafOk p sid = do
       True <- pure (c.home == r.rgnId && take 1 (reverse r.stmts) == [v]) | False => pure Preserved
       map (\sc => if sc then Carries s k else Preserved) (allListST plain (pre ++ post))
 
-    walkRegions : STBitSet s -> UniqueUse -> List RegionNode -> ST s UniqueUse
+    walkRegions : STSet RegionId s -> UniqueUse -> List RegionNode -> ST s UniqueUse
     walkRegions _ prior [] = pure (if not leafOk then Forwarded else case prior of
       NoUnique => ConsumesUnique
       _ => prior)
@@ -135,7 +135,7 @@ classifyUniqueParam nm rm fg root leafOk p sid = do
 
 -- A forwarding switch chooses how to wrap one common call. Record its
 -- argument order before considering any substitution at a call site.
-classifySwitch : STTable s UOpNode -> RegionNode -> FnGraph -> Maybe UOpNode -> ST s SwitchInput
+classifySwitch : STMap UOpId s UOpNode -> RegionNode -> FnGraph -> Maybe UOpNode -> ST s SwitchInput
 classifySwitch nm root fg (Just term) = do
   let ([sc], InstSwitch _ _) = (term.src, term.instr) | _ => pure OtherSwitch
   True <- pure (null root.decls) | False => pure OtherSwitch

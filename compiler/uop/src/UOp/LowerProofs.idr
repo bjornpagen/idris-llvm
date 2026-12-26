@@ -41,66 +41,66 @@ public export
 allReverse pxs = allRevOnto pxs []
 
 public export
-data NotInNat : Nat -> List Nat -> Type where
+data NotInNat : a -> List a -> Type where
   NINil  : NotInNat x []
   NICons : (x = y -> Void) -> NotInNat x ys -> NotInNat x (y :: ys)
 
 public export
-data NoDupNat : List Nat -> Type where
+data NoDupNat : List a -> Type where
   NDNil  : NoDupNat []
   NDCons : NotInNat x xs -> NoDupNat xs -> NoDupNat (x :: xs)
 
 public export
-data InNat : Nat -> List Nat -> Type where
+data InNat : a -> List a -> Type where
   InHere  : InNat x (x :: xs)
   InThere : InNat x xs -> InNat x (y :: xs)
 
-0 ltNotEq : LTE (S a) b -> a = b -> Void
-ltNotEq (LTESucc prf) Refl = succNotLTEpred prf
+0 ltNotEq : {a, b : Id space} -> LTE (S a.ordinal) b.ordinal -> a = b -> Void
+ltNotEq prf Refl = succNotLTEpred prf
 
-0 gtNotEq : LTE (S b) a -> a = b -> Void
+0 gtNotEq : {a, b : Id space} -> LTE (S b.ordinal) a.ordinal -> a = b -> Void
 gtNotEq prf eq = ltNotEq prf (sym eq)
 
 0 notInAppend : NotInNat x xs -> NotInNat x ys -> NotInNat x (xs ++ ys)
 notInAppend NINil ys = ys
 notInAppend (NICons neq rest) ys = NICons neq (notInAppend rest ys)
 
-0 notInFromLtMap : {f : a -> Nat} -> (x : Nat) -> All (\el => LTE (S (f el)) x) xs ->
+0 notInFromLtMap : {f : a -> Id space} -> (x : Id space) -> All (\el => LTE (S (f el).ordinal) x.ordinal) xs ->
                    NotInNat x (map f xs)
 notInFromLtMap _ [] = NINil
 notInFromLtMap x (lt :: rest) = NICons (gtNotEq lt) (notInFromLtMap x rest)
 
-0 notInFromGtMap : {f : a -> Nat} -> (x : Nat) -> All (\el => LTE (S x) (f el)) xs ->
+0 notInFromGtMap : {f : a -> Id space} -> (x : Id space) -> All (\el => LTE (S x.ordinal) (f el).ordinal) xs ->
                    NotInNat x (map f xs)
 notInFromGtMap _ [] = NINil
 notInFromGtMap x (gt :: rest) = NICons (ltNotEq gt) (notInFromGtMap x rest)
 
-0 notInFromCut : (cut : Nat) -> (x : Nat) -> LTE cut x ->
-                 {f : a -> Nat} -> {ys : List a} -> All (\el => LTE (S (f el)) cut) ys ->
+0 notInFromCut : (cut : Id space) -> (x : Id space) -> LTE cut.ordinal x.ordinal ->
+                 {f : a -> Id space} -> {ys : List a} -> All (\el => LTE (S (f el).ordinal) cut.ordinal) ys ->
                  NotInNat x (map f ys)
 notInFromCut _ _ _ {ys = []} [] = NINil
 notInFromCut cut x ge {ys = _ :: _} (lt :: rest) =
   NICons (gtNotEq (transitive lt ge)) (notInFromCut cut x ge rest)
 
-0 noDupBoundAppend : {f : a -> Nat} -> (cut : Nat) ->
+0 noDupBoundAppend : {f : a -> Id space} -> (cut : Id space) ->
                      {xs, ys : List a} ->
-                     NoDupNat (map f xs) -> All (\el => LTE cut (f el)) xs ->
-                     NoDupNat (map f ys) -> All (\el => LTE (S (f el)) cut) ys ->
+                     NoDupNat (map f xs) -> All (\el => LTE cut.ordinal (f el).ordinal) xs ->
+                     NoDupNat (map f ys) -> All (\el => LTE (S (f el).ordinal) cut.ordinal) ys ->
                      NoDupNat (map f (xs ++ ys))
 noDupBoundAppend _ {xs = []} NDNil [] ndYs _ = ndYs
 noDupBoundAppend cut {xs = x :: xs'} {ys} (NDCons ni ndXs) (ge :: ges) ndYs lts =
-  NDCons (rewrite Data.List.mapAppend f xs' ys in notInAppend ni (notInFromCut cut (f x) ge lts))
+  NDCons (replace {p = NotInNat (f x)} (sym (Data.List.mapAppend f xs' ys)) $ notInAppend ni (notInFromCut cut (f x) ge lts))
          (noDupBoundAppend cut ndXs ges ndYs lts)
 
 0 notInContradictsIn : NotInNat x xs -> InNat x xs -> Void
 notInContradictsIn (NICons neq _) InHere = neq Refl
 notInContradictsIn (NICons _ rest) (InThere ins) = notInContradictsIn rest ins
 
-0 notInToDisjoint : NotInNat x xs -> (k : Nat) -> InNat k xs -> (k = x -> Void)
+0 notInToDisjoint : NotInNat x xs -> (k : a) -> InNat k xs -> (k = x -> Void)
 notInToDisjoint ni k ins Refl = notInContradictsIn ni ins
 
-0 noDupRevOnto : {xs : List Nat} -> NoDupNat xs -> NoDupNat acc ->
-                 ((k : Nat) -> InNat k xs -> NotInNat k acc) ->
+0 noDupRevOnto : {xs : List a} -> NoDupNat xs -> NoDupNat acc ->
+                 ((k : a) -> InNat k xs -> NotInNat k acc) ->
                  NoDupNat (reverseOnto acc xs)
 noDupRevOnto {xs = []} NDNil ndAcc _ = ndAcc
 noDupRevOnto {xs = x :: xs'} (NDCons niX ndXs) ndAcc disj =
@@ -108,7 +108,7 @@ noDupRevOnto {xs = x :: xs'} (NDCons niX ndXs) ndAcc disj =
     (\k, ins => NICons (notInToDisjoint niX k ins) (disj k (InThere ins)))
 
 public export
-0 noDupReverse : {xs : List Nat} -> NoDupNat xs -> NoDupNat (reverse xs)
+0 noDupReverse : {xs : List a} -> NoDupNat xs -> NoDupNat (reverse xs)
 noDupReverse nd = noDupRevOnto nd NDNil (\_, _ => NINil)
 
 0 mapRevOnto : (f : a -> b) -> (acc : List a) -> (xs : List a) ->
@@ -165,27 +165,27 @@ public export
 definitionIds : FnGraph -> List UOpId
 definitionIds fg = map (.nodeId) fg.nodes ++ argumentIds fg.regions
 
-record Fresh (n : Nat) (xs : List Nat) where
+record Fresh (n : Nat) (xs : List UOpId) where
   constructor Supply
-  0 below : All (\x => LT x n) xs
+  0 below : All (\x => LT x.ordinal n) xs
   0 distinct : NoDupNat xs
 
 -- The same operation reserves an instruction and a block argument.
 -- The partition is arbitrary, so later spine order is immaterial.
-0 insertFresh : {n : Nat} -> {ys : List Nat} -> (xs : List Nat) ->
-                Fresh n (xs ++ ys) -> Fresh (S n) (xs ++ (n :: ys))
+0 insertFresh : {n : UOpId} -> {ys : List UOpId} -> (xs : List UOpId) ->
+                Fresh n.ordinal (xs ++ ys) -> Fresh (S n.ordinal) (xs ++ (n :: ys))
 insertFresh [] (Supply bound unique) =
   Supply (reflexive :: allWeaken (\_, p => lteSuccRight p) bound)
          (NDCons (absent bound) unique)
   where
-    absent : All (\i => LT i n) zs -> NotInNat n zs
+    absent : All (\i => LT i.ordinal n.ordinal) zs -> NotInNat n zs
     absent [] = NINil
     absent (p :: ps) = NICons (gtNotEq p) (absent ps)
 insertFresh (x :: xs) (Supply (p :: ps) (NDCons q qs)) =
   let s = insertFresh {ys} xs (Supply ps qs)
   in Supply (lteSuccRight p :: s.below) (NDCons (keep xs q) s.distinct)
   where
-    keep : (front : List Nat) -> NotInNat x (front ++ ys) -> NotInNat x (front ++ (n :: ys))
+    keep : (front : List UOpId) -> NotInNat x (front ++ ys) -> NotInNat x (front ++ (n :: ys))
     keep [] rest = NICons (ltNotEq p) rest
     keep (_ :: rest) (NICons neq others) = NICons neq (keep rest others)
 
@@ -209,15 +209,15 @@ argumentSnoc (x :: xs) r =
 
 0 supplyNode : (n : UOpId) -> (ns : List UOpNode) -> (rs : List RegionNode) ->
                (nd : UOpNode) -> nd.nodeId = n -> (stack : List UOpId) ->
-               Fresh n ((map (.nodeId) (reverse ns) ++ argumentIds (reverse rs)) ++ stack) ->
-               Fresh (S n) ((map (.nodeId) (reverse (nd :: ns)) ++ argumentIds (reverse rs)) ++ stack)
+               Fresh n.ordinal ((map (.nodeId) (reverse ns) ++ argumentIds (reverse rs)) ++ stack) ->
+               Fresh (S n.ordinal) ((map (.nodeId) (reverse (nd :: ns)) ++ argumentIds (reverse rs)) ++ stack)
 supplyNode n ns rs nd fresh stack before =
   rewrite onto ns [nd] in
   rewrite Data.List.mapAppend (.nodeId) (reverse ns) [nd] in
   rewrite fresh in put (map (.nodeId) (reverse ns)) (argumentIds (reverse rs)) before
   where
-    put : (xs, ys : List UOpId) -> Fresh n ((xs ++ ys) ++ stack) ->
-          Fresh (S n) (((xs ++ [n]) ++ ys) ++ stack)
+    put : (xs, ys : List UOpId) -> Fresh n.ordinal ((xs ++ ys) ++ stack) ->
+          Fresh (S n.ordinal) (((xs ++ [n]) ++ ys) ++ stack)
     put xs ys bound =
       rewrite sym (appendAssociative xs [n] ys) in
       rewrite sym (appendAssociative xs (n :: ys) stack) in
@@ -250,7 +250,7 @@ record BuildInv (ph : Phase) (st : BuildState) where
   constructor MkBuildInv
   0 nodesOk  : All (\nd => allowedInPhase ph nd.op = True) st.nodesRev
   0 rgnNoDup : NoDupNat (map (.rgnId) st.rgnsRev)
-  0 rgnLt    : All (\rn => LTE (S rn.rgnId) st.nextRgn) st.rgnsRev
+  0 rgnLt    : All (\rn => LTE (S rn.rgnId.ordinal) st.nextRgn.ordinal) st.rgnsRev
 
 public export
 0 initBuildInv : (ph : Phase) -> BuildInv ph UOp.Arena.initBuild
@@ -262,14 +262,14 @@ record Progress (ph : Phase) (st0 : BuildState) (st1 : BuildState)
                 (push : List UOpId -> List UOpId) where
   constructor MkStepPost
   0 inv1       : BuildInv ph st1
-  0 rgnMono    : LTE st0.nextRgn st1.nextRgn
+  0 rgnMono    : LTE st0.nextRgn.ordinal st1.nextRgn.ordinal
   0 addedRgns  : List RegionNode
   0 rgnsSplit  : st1.rgnsRev = addedRgns ++ st0.rgnsRev
-  0 addedGe    : All (\rn => LTE st0.nextRgn rn.rgnId) addedRgns
-  0 addedLt    : All (\rn => LTE (S rn.rgnId) st1.nextRgn) addedRgns
+  0 addedGe    : All (\rn => LTE st0.nextRgn.ordinal rn.rgnId.ordinal) addedRgns
+  0 addedLt    : All (\rn => LTE (S rn.rgnId.ordinal) st1.nextRgn.ordinal) addedRgns
   0 addedNoDup : NoDupNat (map (.rgnId) addedRgns)
-  0 supply     : (stack : List UOpId) -> Fresh st0.nextNode (allocated st0 stack) ->
-                 Fresh st1.nextNode (allocated st1 (push stack))
+  0 supply     : (stack : List UOpId) -> Fresh st0.nextNode.ordinal (allocated st0 stack) ->
+                 Fresh st1.nextNode.ordinal (allocated st1 (push stack))
 
 StepPost : Phase -> BuildState -> BuildState -> Type
 StepPost ph from to = Progress ph from to (\xs => xs)
@@ -282,7 +282,7 @@ Reserved ph from (ps, _, to) = Progress ph from to (\stack => pending ps stack)
 givenArgs Refl got = got
 
 0 stepRefl : (st : BuildState) -> BuildInv ph st -> StepPost ph st st
-stepRefl st inv = MkStepPost inv (reflexive {x = st.nextRgn}) [] Refl [] [] NDNil (\_ => id)
+stepRefl st inv = MkStepPost inv (reflexive {x = st.nextRgn.ordinal}) [] Refl [] [] NDNil (\_ => id)
 
 0 stepComp : {0 f, g : List UOpId -> List UOpId} -> {st0, st1, st2 : BuildState} ->
              Progress ph st0 st1 f -> Progress ph st1 st2 g -> Progress ph st0 st2 (\xs => g (f xs))
@@ -459,9 +459,9 @@ stepWrapRegionWith scIn scOut st inv st2 pIds bodyStep par knd bStmts bTerm with
   _ | (ds, stmts) =
     let (inNN, inNR, inNS, inRS, _) = enterRegionWithEq scIn st
         (outNN, outNR, outNS, outRS, _) = finishRegionWithEq scOut (MkRegionNode st.nextRgn par knd pIds ds stmts bTerm) st2
-        addedGe' : All (\rn => LTE (S st.nextRgn) rn.rgnId) bodyStep.addedRgns
+        addedGe' : All (\rn => LTE (S st.nextRgn.ordinal) rn.rgnId.ordinal) bodyStep.addedRgns
         addedGe' = rewrite sym inNR in bodyStep.addedGe
-        rgnMono' : LTE (S st.nextRgn) st2.nextRgn
+        rgnMono' : LTE (S st.nextRgn.ordinal) st2.nextRgn.ordinal
         rgnMono' = rewrite sym inNR in bodyStep.rgnMono
         rgnsSplit' : st2.rgnsRev = bodyStep.addedRgns ++ st.rgnsRev
         rgnsSplit' = rewrite sym inRS in bodyStep.rgnsSplit
@@ -478,9 +478,9 @@ stepWrapRegionWith scIn scOut st inv st2 pIds bodyStep par knd bStmts bTerm with
                    (rewrite outNS in bodyStep.inv1.nodesOk)
                    (rewrite outRS in NDCons niAll bodyStep.inv1.rgnNoDup)
                    (rewrite outRS in rewrite outNR in rgnMono' :: bodyStep.inv1.rgnLt)
-        newAddedGe : All (\rn => LTE st.nextRgn rn.rgnId) (MkRegionNode st.nextRgn par knd pIds ds stmts bTerm :: bodyStep.addedRgns)
-        newAddedGe = reflexive {x = st.nextRgn} :: allWeaken (\_, p => lteSuccLeft p) addedGe'
-        newAddedLt : All (\rn => LTE (S rn.rgnId) (finishRegionWithScopes scOut (MkRegionNode st.nextRgn par knd pIds ds stmts bTerm) st2).nextRgn) (MkRegionNode st.nextRgn par knd pIds ds stmts bTerm :: bodyStep.addedRgns)
+        newAddedGe : All (\rn => LTE st.nextRgn.ordinal rn.rgnId.ordinal) (MkRegionNode st.nextRgn par knd pIds ds stmts bTerm :: bodyStep.addedRgns)
+        newAddedGe = reflexive {x = st.nextRgn.ordinal} :: allWeaken (\_, p => lteSuccLeft p) addedGe'
+        newAddedLt : All (\rn => LTE (S rn.rgnId.ordinal) (finishRegionWithScopes scOut (MkRegionNode st.nextRgn par knd pIds ds stmts bTerm) st2).nextRgn.ordinal) (MkRegionNode st.nextRgn par knd pIds ds stmts bTerm :: bodyStep.addedRgns)
         newAddedLt = rewrite outNR in rgnMono' :: bodyStep.addedLt
         newAddedND : NoDupNat (map (.rgnId) (MkRegionNode st.nextRgn par knd pIds ds stmts bTerm :: bodyStep.addedRgns))
         newAddedND = NDCons niAdded bodyStep.addedNoDup
@@ -870,21 +870,22 @@ mutual
 
 -- Top-level universal lowering theorems
 
-0 skipPos : (y : RegionNode) -> LTE 1 y.rgnId -> (acc : List RegionNode) ->
-            lookupRegion 0 acc = Just rNode ->
-            lookupRegion 0 (y :: acc) = Just rNode
-skipPos (MkRegionNode Z _ _ _ _ _ _) yGe _ _ = absurd yGe
-skipPos (MkRegionNode (S _) _ _ _ _ _ _) _ _ prf = prf
+0 skipPos : (y : RegionNode) -> LTE 1 y.rgnId.ordinal -> (acc : List RegionNode) ->
+            lookupRegion UOp.Arena.rootId acc = Just rNode ->
+            lookupRegion UOp.Arena.rootId (y :: acc) = Just rNode
+skipPos y yGe acc prf with (y.rgnId.ordinal)
+  _ | Z = absurd yGe
+  _ | S _ = prf
 
-0 lookupRegionZeroSkipsPos : (rNode : RegionNode) -> rNode.rgnId = 0 ->
-                             (xs : List RegionNode) -> All (\rn => LTE 1 rn.rgnId) xs ->
-                             lookupRegion 0 (reverseOnto [rNode] xs) = Just rNode
+0 lookupRegionZeroSkipsPos : (rNode : RegionNode) -> rNode.rgnId = UOp.Arena.rootId ->
+                             (xs : List RegionNode) -> All (\rn => LTE 1 rn.rgnId.ordinal) xs ->
+                             lookupRegion UOp.Arena.rootId (reverseOnto [rNode] xs) = Just rNode
 lookupRegionZeroSkipsPos rNode eq0 xs ge =
   go xs ge [rNode] (rewrite eq0 in Refl)
   where
-    go : (ys : List RegionNode) -> All (\rn => LTE 1 rn.rgnId) ys ->
-         (acc : List RegionNode) -> lookupRegion 0 acc = Just rNode ->
-         lookupRegion 0 (reverseOnto acc ys) = Just rNode
+    go : (ys : List RegionNode) -> All (\rn => LTE 1 rn.rgnId.ordinal) ys ->
+         (acc : List RegionNode) -> lookupRegion UOp.Arena.rootId acc = Just rNode ->
+         lookupRegion UOp.Arena.rootId (reverseOnto acc ys) = Just rNode
     go [] [] _ prf = prf
     go (y :: ys) (yGe :: yRest) acc prf =
       go ys yRest (y :: acc) (skipPos y yGe acc prf)
@@ -897,7 +898,7 @@ record LoweredProps (ph : Phase) (fg : FnGraph) where
   0 allPhaseLegal  : All (\nd => allowedInPhase ph nd.op = True) fg.nodes
   0 uniqueValues   : NoDupNat (definitionIds fg)
   0 uniqueRgnIds   : NoDupNat (map (.rgnId) fg.regions)
-  0 rootIsZero     : fg.root = 0
+  0 rootIsZero     : fg.root = UOp.Arena.rootId
   0 rootWellFormed : (rn : RegionNode **
                        (lookupRegion fg.root fg.regions = Just rn,
                         rn.parent = Nothing,
@@ -905,12 +906,12 @@ record LoweredProps (ph : Phase) (fg : FnGraph) where
 
 record RootShape (r : RegionNode) where
   constructor MkRootShape
-  0 idZero   : r.rgnId = 0
+  0 idZero   : r.rgnId = UOp.Arena.rootId
   0 noParent : r.parent = Nothing
   0 isFnBody : r.kind = RgnFnBody
 
 0 rootShape : (ps : List BlockArg) -> (xs : List SpineItem) -> (tm : UOpId) ->
-              RootShape (regionFromSpine 0 Nothing RgnFnBody ps xs tm)
+              RootShape (regionFromSpine UOp.Arena.rootId Nothing RgnFnBody ps xs tm)
 rootShape ps xs tm with (splitSpine xs)
   _ | (_, _) = MkRootShape Refl Refl Refl
 
@@ -925,9 +926,9 @@ complete p =
                 NoDupNat (map (.rgnId) (reverse rs))
 noDupMapRev rs nd = rewrite mapReverse (.rgnId) rs in noDupReverse nd
 
-0 rootLookupFinish : (rNode : RegionNode) -> rNode.rgnId = 0 -> (st2 : BuildState) ->
-                     All (\rn => LTE 1 rn.rgnId) st2.rgnsRev ->
-                     lookupRegion 0 (reverse (finishRegionState rNode st2).rgnsRev) = Just rNode
+0 rootLookupFinish : (rNode : RegionNode) -> rNode.rgnId = UOp.Arena.rootId -> (st2 : BuildState) ->
+                     All (\rn => LTE 1 rn.rgnId.ordinal) st2.rgnsRev ->
+                     lookupRegion UOp.Arena.rootId (reverse (finishRegionState rNode st2).rgnsRev) = Just rNode
 rootLookupFinish rNode id0 st2 ge1 =
   rewrite finishRegionRgns (popScope st2.scopes) rNode st2 in
   lookupRegionZeroSkipsPos rNode id0 st2.rgnsRev ge1
@@ -937,45 +938,45 @@ rootLookupFinish rNode id0 st2 ge1 =
                      (st2 : BuildState) ->
                      Progress ph (enterRegionState UOp.Arena.initBuild) st2 (\stack => pending pIds stack) ->
                      LoweredProps ph
-                       (MkFnGraph fnName retTy 0
-                         (reverse (finishRegionState (regionFromSpine 0 Nothing RgnFnBody pIds bStmts bTerm) st2).nodesRev)
-                         (reverse (finishRegionState (regionFromSpine 0 Nothing RgnFnBody pIds bStmts bTerm) st2).rgnsRev))
+                       (MkFnGraph fnName retTy UOp.Arena.rootId
+                         (reverse (finishRegionState (regionFromSpine UOp.Arena.rootId Nothing RgnFnBody pIds bStmts bTerm) st2).nodesRev)
+                         (reverse (finishRegionState (regionFromSpine UOp.Arena.rootId Nothing RgnFnBody pIds bStmts bTerm) st2).rgnsRev))
 finishLowerSound {ph} {fnName} {retTy} pIds bStmts bTerm st2 bodyStep =
-  let 0 sWrap : StepPost ph UOp.Arena.initBuild (finishRegionState (regionFromSpine 0 Nothing RgnFnBody pIds bStmts bTerm) st2) =
+  let 0 sWrap : StepPost ph UOp.Arena.initBuild (finishRegionState (regionFromSpine UOp.Arena.rootId Nothing RgnFnBody pIds bStmts bTerm) st2) =
         replace {p = \rid => StepPost ph UOp.Arena.initBuild (finishRegionState (regionFromSpine rid Nothing RgnFnBody pIds bStmts bTerm) st2)}
                 UOp.Arena.initBuildNextRgn
                 (stepWrapRegion UOp.Arena.initBuild (initBuildInv ph) st2 pIds bodyStep Nothing RgnFnBody bStmts bTerm)
       0 inNR  = enterRegionNextRgn (pushScope UOp.Arena.initBuild.scopes) UOp.Arena.initBuild
       0 inRS  = enterRegionRgns (pushScope UOp.Arena.initBuild.scopes) UOp.Arena.initBuild
-      0 eq1 : ((enterRegionState UOp.Arena.initBuild).nextRgn = 1) =
-        trans inNR (cong S UOp.Arena.initBuildNextRgn)
+      0 eq1 : ((enterRegionState UOp.Arena.initBuild).nextRgn.ordinal = 1) =
+        trans inNR (cong (S . (.ordinal)) UOp.Arena.initBuildNextRgn)
       0 eqRgns : (st2.rgnsRev = bodyStep.addedRgns) =
         trans bodyStep.rgnsSplit (trans (cong (bodyStep.addedRgns ++) (trans inRS UOp.Arena.initBuildRgns)) (appendNilRightNeutral bodyStep.addedRgns))
-      0 geAdded : All (\rn => LTE 1 rn.rgnId) bodyStep.addedRgns =
-        replace {p = \n => All (\rn => LTE n rn.rgnId) bodyStep.addedRgns} eq1 bodyStep.addedGe
-      0 ge1 : All (\rn => LTE 1 rn.rgnId) st2.rgnsRev =
-        replace {p = \rs => All (\rn => LTE 1 rn.rgnId) rs} (sym eqRgns) geAdded
+      0 geAdded : All (\rn => LTE 1 rn.rgnId.ordinal) bodyStep.addedRgns =
+        replace {p = \n => All (\rn => LTE n rn.rgnId.ordinal) bodyStep.addedRgns} eq1 bodyStep.addedGe
+      0 ge1 : All (\rn => LTE 1 rn.rgnId.ordinal) st2.rgnsRev =
+        replace {p = \rs => All (\rn => LTE 1 rn.rgnId.ordinal) rs} (sym eqRgns) geAdded
       0 origin = rootShape pIds bStmts bTerm
   in MkLoweredProps
        (allReverse sWrap.inv1.nodesOk)
        (complete sWrap)
-       (noDupMapRev (finishRegionState (regionFromSpine 0 Nothing RgnFnBody pIds bStmts bTerm) st2).rgnsRev sWrap.inv1.rgnNoDup)
+       (noDupMapRev (finishRegionState (regionFromSpine UOp.Arena.rootId Nothing RgnFnBody pIds bStmts bTerm) st2).rgnsRev sWrap.inv1.rgnNoDup)
        Refl
-       (regionFromSpine 0 Nothing RgnFnBody pIds bStmts bTerm **
-         (rootLookupFinish (regionFromSpine 0 Nothing RgnFnBody pIds bStmts bTerm) origin.idZero st2 ge1, origin.noParent, origin.isFnBody))
+       (regionFromSpine UOp.Arena.rootId Nothing RgnFnBody pIds bStmts bTerm **
+         (rootLookupFinish (regionFromSpine UOp.Arena.rootId Nothing RgnFnBody pIds bStmts bTerm) origin.idZero st2 ge1, origin.noParent, origin.isFnBody))
 
 public export
 0 lowerToArenaSound : {ph : Phase} -> (fn : TypedFn tenv sigs cenv ph) -> LoweredProps ph (lowerToArena fn)
 lowerToArenaSound (MkTypedFn fnName params retTy body)
     with (allocParamsEnv params (enterRegionState UOp.Arena.initBuild)) proof eq1
   _ | (pIds, pEnv, st1)
-      with (lowerRegionBody 0 ENil ENil pEnv [] body st1) proof eq2
+      with (lowerRegionBody rootId ENil ENil pEnv [] body st1) proof eq2
     _ | (bStmts, bTerm, st2) =
         let 0 s1 : Progress ph (enterRegionState UOp.Arena.initBuild) st1 (\stack => pending pIds stack) = givenArgs {env = pEnv} eq1 $
                  stepAllocParamsEnv params (enterRegionState UOp.Arena.initBuild)
                    (stepEnterRgn UOp.Arena.initBuild (initBuildInv ph))
             0 s2 : StepPost ph st1 st2 = rewrite sym (tripleTrd eq2) in
-                 stepLowerRegion 0 ENil ENil pEnv [] body st1 s1.inv1
+                 stepLowerRegion rootId ENil ENil pEnv [] body st1 s1.inv1
         in finishLowerSound {fnName} {retTy} pIds bStmts bTerm st2 (stepComp s1 s2)
 
 ||| Universal theorem: every node emitted by `lowerToArena` obeys phase discipline.

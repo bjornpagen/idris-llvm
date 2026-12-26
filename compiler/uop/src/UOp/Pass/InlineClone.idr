@@ -7,8 +7,9 @@ module UOp.Pass.InlineClone
 import Data.Bits
 import Data.List
 import Data.Maybe
-import Data.Nat
 import Data.So
+import Data.SortedMap as SM
+import Data.SortedSet as SS
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
@@ -23,7 +24,7 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
-collectNodesInRgnsST : List RegionId -> STTable s (List UOpNode) -> ST s (List UOpNode)
+collectNodesInRgnsST : List RegionId -> STMap RegionId s (List UOpNode) -> ST s (List UOpNode)
 collectNodesInRgnsST rs byRgn = do
   out <- newSTVec 32
   forEachST rs (\r => do
@@ -32,15 +33,15 @@ collectNodesInRgnsST rs byRgn = do
   toListSTVec out
 
 public export
-record PeelPlan where
+record PeelPlan a where
   constructor MkPeelPlan
-  substitutions : List (UOpId, UOpId)
+  substitutions : List (UOpId, a)
   armNodes      : List UOpNode
   armRegions    : List RegionId
 
 public export
-canPeelArmST : FnGraph -> RegionId -> UOpId -> Nat -> Nat -> Maybe (List UOpId) -> Bool -> Bool ->
-               ST s (Maybe PeelPlan)
+canPeelArmST : FnGraph -> RegionId -> UOpId -> Nat -> Nat -> Maybe (List a) -> Bool -> Bool ->
+               ST s (Maybe (PeelPlan a))
 canPeelArmST callee armR p0 sid cid fields isCall forbidP0Use = do
   let rCap = regionCapacity callee
       rLim = S (length callee.regions)
@@ -120,10 +121,10 @@ record Fragment where
   nested : List RegionNode
   entry : List SpineItem
   result : UOpId
-  next : UOpId
+  next : Bound Definitions
 
-clone : FnGraph -> RegionId -> RegionId -> List UOpId -> Maybe PeelPlan ->
-        CloneSite -> UOpId -> RegionId -> ST s (Maybe Fragment)
+clone : FnGraph -> RegionId -> RegionId -> List UOpId -> Maybe (PeelPlan UOpId) ->
+        CloneSite -> Bound Definitions -> Bound Regions -> ST s (Maybe Fragment)
 clone callee curR entryR args arm site startN startR = do
   let cRCap = regionCapacity callee
       cNCap = definitionCapacity callee
@@ -252,75 +253,27 @@ seek u acc (Execute k :: xs) = case choose (u == k) of
   Right _ => seek u (Execute k :: acc) xs
 seek u acc (Declare k :: xs) = seek u (Declare k :: acc) xs
 
--- Only sites of the starting graph can retire in this sweep. They occupy
--- [0, extent) in the retirement bitmap. Added readers are stamped beyond
--- that bitmap, even when a high node ID has been retired and reissued.
-readerAt : Nat -> Nat -> UOpId
-readerAt extent key = if key < extent then key else minus key extent
-
-0 below : (i, extent : Nat) -> LT i extent -> (i < extent) = True
-below Z (S n) _ = Refl
-below (S i) (S n) (LTESucc smaller) = below i n smaller
-
-0 outside : (extent, i : Nat) -> (extent + i < extent) = False
-outside Z Z = Refl
-outside Z (S i) = Refl
-outside (S n) i = outside n i
-
-0 readOriginal : (extent, i : Nat) -> LT i extent -> readerAt extent i = i
-readOriginal extent i lt = rewrite below i extent lt in Refl
-
-0 readAdded : (extent, i : Nat) -> readerAt extent (extent + i) = i
-readAdded extent i = rewrite outside extent i in minusPlus extent
-
--- A retirement acts on occurrence stamps before projecting to node IDs.
--- In particular a new occupant at the same ID is outside the bitmap.
-0 survives : Nat -> UOpId -> Nat -> Bool
-survives extent old key = if key < extent then key /= old else True
-
-0 keepsAdded : (extent, old, i : Nat) -> survives extent old (extent + i) = True
-keepsAdded extent old i = rewrite outside extent i in Refl
-
-0 keepsOriginal : (extent, old, i : Nat) -> LT i extent ->
-                  survives extent old i = (i /= old)
-keepsOriginal extent old i lt = rewrite below i extent lt in Refl
-
-0 afterRetire : Nat -> Nat -> (Nat -> Bool) -> Nat -> Bool
-afterRetire extent old live k = if live k then survives extent old k else False
-
-0 retireRows : (extent, old : Nat) -> (live : Nat -> Bool) -> (xs : List Nat) ->
-               filter (afterRetire extent old live) xs =
-               filter (survives extent old) (filter live xs)
-retireRows _ _ _ [] = Refl
-retireRows extent old live (k :: ks) with (live k)
-  _ | False = retireRows extent old live ks
-  _ | True with (survives extent old k)
-    _ | False = retireRows extent old live ks
-    _ | True = cong (k ::) (retireRows extent old live ks)
-
 export
 record BodyIndex (0 s : Type) where
   constructor IndexedBody
-  nodes : STTable s UOpNode
-  regions : STTable s RegionNode
-  spines : STTable s Cursor
+  nodes : STMap UOpId s UOpNode
+  regions : STMap RegionId s RegionNode
+  spines : STMap RegionId s Cursor
   pending : STRef s (List UOpNode)
-  readers : STTable s (List Nat)
-  seen : STTable s ()
+  readers : STMap UOpId s (List UOpId)
+  seen : STMap UOpId s ()
   calls : STRef s (StrMap Nat)
-  retired : STBitSet s
-  nextNode : STRef s Nat
-  argumentEnd : STRef s Nat
-  nextRegion : STRef s Nat
+  retired : STSet UOpId s
+  nextNode : STRef s (Bound Definitions)
+  nextRegion : STRef s (Bound Regions)
 
 account : BodyIndex s -> UOpNode -> (Nat -> Nat) -> ST s ()
 account ix n f = whenJustST (directCall n) (\ct =>
   modifySTRef ix.calls (\m => smInsert ct.callee (f (fromMaybe 0 (smLookup ct.callee m))) m))
 
-indexSources : BodyIndex s -> Nat -> UOpNode -> ST s ()
-indexSources ix offset n = do
-  let key = offset + n.nodeId
-  forEachST n.src (\v => consNatMap ix.readers v key)
+indexSources : BodyIndex s -> UOpNode -> ST s ()
+indexSources ix n = do
+  forEachST n.src (\v => consNatMap ix.readers v n.nodeId)
   account ix n S
 
 -- Rejected bodies often need only the forward index. Install the reverse
@@ -329,32 +282,27 @@ requireReaders : BodyIndex s -> ST s ()
 requireReaders ix = do
   pending <- readSTRef ix.pending
   unlessST (null pending) (do
-    forEachST pending (indexSources ix 0)
+    forEachST pending (indexSources ix)
     writeSTRef ix.pending [])
-
-argEnd : Nat -> RegionNode -> Nat
-argEnd high r = spanning (.argId) high r.args
 
 export
 indexBody : FnGraph -> ST s (BodyIndex s)
 indexBody g = do
-  let argLimit = foldl argEnd 0 g.regions
-      n = max argLimit (maxNodeCapI g.nodes)
+  let n = definitionCapacity g
   ns <- newSTTable n
   forEachST g.nodes (\v => insertST ns v.nodeId v)
   rs <- loadRgnTblST g.regions
-  cursors <- newSTTable 0
+  cursors <- newSTTable emptyBound
   pending <- newSTRef g.nodes
-  readers <- newSTTable 0
-  seen <- newSTTable 0
+  readers <- newSTTable emptyBound
+  seen <- newSTTable emptyBound
   counts <- newSTRef smEmpty
   gone <- newSTBitSet n
   nRef <- newSTRef n
-  aRef <- newSTRef argLimit
   rRef <- newSTRef (regionCapacity g)
-  pure (IndexedBody ns rs cursors pending readers seen counts gone nRef aRef rRef)
+  pure (IndexedBody ns rs cursors pending readers seen counts gone nRef rRef)
 
--- A recycled slot no longer carries any facts of the old occurrence.
+-- No id is issued twice, so a retired one never names a later occurrence.
 export
 originalSite : BodyIndex s -> UOpId -> ST s Bool
 originalSite ix u = map not (testBitST ix.retired u)
@@ -371,7 +319,7 @@ export
 indexedConstructor : BodyIndex s -> RegionId -> UOpId -> ST s (Maybe (Nat, Nat, List UOpId))
 indexedConstructor ix r u = do
   limit <- readSTRef ix.nextRegion
-  findKnownConST (S limit) ix.nodes ix.regions r u
+  findKnownConST (S limit.size) ix.nodes ix.regions r u
 
 export
 onlyCallerSite : BodyIndex s -> String -> ST s Bool
@@ -381,23 +329,23 @@ onlyCallerSite ix name = do
 
 -- Keep every occurrence, in order. Deleting a reader costs one bit instead
 -- of traversing every other reader of every operand of the removed site.
-liveReaders : BodyIndex s -> UOpId -> ST s (List Nat)
+liveReaders : BodyIndex s -> UOpId -> ST s (List UOpId)
 liveReaders ix u = lookupOrST ix.readers u [] >>= filterListST (originalSite ix)
 
 -- Redirect changes all occurrences in a single node. Preserve first-reader
 -- order here, keeping the complete sequence for transfer to the new result.
-uniqueReaders : BodyIndex s -> List Nat -> ST s (List UOpId)
+uniqueReaders : BodyIndex s -> List UOpId -> ST s (List UOpId)
 uniqueReaders _ [] = pure []
-uniqueReaders ix [u] = pure [readerAt (bitSetCap ix.retired) u]
+uniqueReaders ix [u] = pure [u]
 uniqueReaders ix us = do
   ids <- filterListST (\u => do
     False <- containsST ix.seen u | True => pure False
     insertST ix.seen u ()
-    pure True) (map (readerAt (bitSetCap ix.retired)) us)
+    pure True) us
   forEachST ids (deleteST ix.seen)
   pure ids
 
-skipRetired : BodyIndex s -> List Nat -> ST s (List Nat)
+skipRetired : BodyIndex s -> List UOpId -> ST s (List UOpId)
 skipRetired _ [] = pure []
 skipRetired ix xs@(u :: us) = do
   False <- testBitST ix.retired u | True => skipRetired ix us
@@ -412,7 +360,7 @@ onlyReader ix arg user = do
   rest <- skipRetired ix more
   -- Trim both prefixes so a surviving first reader never hides a dead run.
   insertST ix.readers arg (first :: rest)
-  pure (null rest && readerAt (bitSetCap ix.retired) first == user)
+  pure (null rest && first == user)
 
 export
 onlyFields : BodyIndex s -> UOpNode -> (Nat, Nat) -> ST s Bool
@@ -421,7 +369,7 @@ onlyFields ix site key = do
   readers <- liveReaders ix site.nodeId
   False <- pure (null readers) | True => pure False
   allListST (\k => do
-    Just n <- indexedNode ix (readerAt (bitSetCap ix.retired) k) | Nothing => pure False
+    Just n <- indexedNode ix k | Nothing => pure False
     InstField s c _ <- pure n.instr | _ => pure False
     pure (n.home == site.home && key == (s,c))) readers
 
@@ -432,8 +380,7 @@ position ix r = do
   pure (Just (AtCut [] items))
 
 -- A normalized caller starts in ascending ID order. Removing an occupant
--- preserves that order. Appending above every live definition preserves
--- it even after the high slot was retired and then issued again.
+-- preserves that order, and every addition gets an ID above all others.
 export
 readBody : BodyIndex s -> FnGraph -> ST s FnGraph
 readBody ix g = do
@@ -448,13 +395,13 @@ export
 record Splice where
   constructor Insert
   removed : UOpNode
-  substitute : Maybe (UOpId, List Nat)
+  substitute : Maybe (UOpId, List UOpId)
   changed : List UOpNode
   added : List UOpNode
   owner : RegionNode
   cut : Cursor
   written : List RegionNode
-  next : UOpId
+  next : Bound Definitions
 
 export
 additions : Splice -> List UOpNode
@@ -464,54 +411,44 @@ redirect : UOpId -> UOpId -> UOpNode -> UOpNode
 redirect old new n = withNodeSrc n (remapSrc (\x => if x == old then new else x) n.src)
 
 -- Only the returned value of the immediate activation resumes this join.
--- Cloned regions arrive parent before child, with consecutive fresh IDs.
--- Zero addresses their entry. The other offsets start just after the join.
+-- Cloned regions arrive parent before child.
 resumeAt : RegionId -> RegionId -> Ty -> Fragment -> ST s Fragment
 resumeAt home joinR ty part = do
-  let offset = \r => minus r joinR
-      count = S (length part.nested)
-  active <- newSTBitSet count
-  setBitST active (offset home)
-  forEachST part.nested (\r => do
-    Just p <- pure r.parent | Nothing => pure ()
-    True <- testBitST active (offset p) | False => pure ()
-    unlessST (isValueSubRgnKind r.kind) (setBitST active (offset r.rgnId)))
-  calls <- newSTTable count
+  let active = foldl (\seen, r => if isValueSubRgnKind r.kind || not (maybe False (`SS.contains` seen) r.parent)
+                                    then seen else SS.insert r.rgnId seen) (SS.singleton home) part.nested
+  calls <- newSTRef (the (SM.SortedMap RegionId UOpId) SM.empty)
   next <- newSTRef part.next
   extra <- newSTVec 4
   code <- mapListST (\n => do
-    True <- testBitST active (offset n.home) | False => pure n
+    True <- pure (SS.contains n.home active) | False => pure n
     let jump = \us => (mkTermNode n.nodeId n.home us (InstJump joinR)).node
     case n.instr of
       InstReturn => pure (jump n.src)
       InstTailCall name => do
         u <- allotST next
-        insertST calls (offset n.home) u
+        modifySTRef calls (SM.insert n.home u)
         _ <- pushSTVec extra (mkStmtNode u ty n.home n.src (InstCall name)).node
         pure (jump [u])
       _ => pure n) part.code
   more <- toListSTVec extra
   ifST (null more) (pure ({code := code} part)) $ do
-    entry <- lookupST calls (offset home)
-    nested <- mapListST (\r => do
-      Just u <- lookupST calls (offset r.rgnId) | Nothing => pure r
-      pure ({stmts $= (++ [u])} r)) part.nested
+    added <- readSTRef calls
     fresh <- readSTRef next
-    let body = maybe part.entry (\u => part.entry ++ [Execute u]) entry
+    let nested = map (\r => maybe r (\u => {stmts $= (++ [u])} r) (SM.lookup r.rgnId added)) part.nested
+        body = maybe part.entry (\u => part.entry ++ [Execute u]) (SM.lookup home added)
     pure (Cloned (code ++ more) nested body part.result fresh)
 
 -- A use in another region needs substitution but cannot move its home.
 -- Within this region the displaced statements, old exit and result uses
 -- seed precisely the forward dependency closure of the continuation.
-continuation : BodyIndex s -> UOpNode -> RegionNode -> RegionNode -> UOpId -> List Nat ->
+continuation : BodyIndex s -> UOpNode -> RegionNode -> RegionNode -> UOpId -> List UOpId ->
                ST s (Maybe (List UOpNode, List RegionNode))
 continuation ix site r dest param direct = do
-  moved <- newVisitWorklist param
+  moved <- newVisitWorklist !(readSTRef ix.nextNode)
   complete <- newSTRef True
-  let decode = readerAt (bitSetCap ix.retired)
   pushAllWorklist moved (r.term :: dest.stmts)
-  pushAllWorklist moved (map decode direct)
-  children <- newVisitWorklist dest.rgnId
+  pushAllWorklist moved direct
+  children <- newVisitWorklist !(readSTRef ix.nextRegion)
   forEachST dest.decls (\(_, k) => do _ <- pushWorklist children k; pure ())
   changes <- newSTRef []
   drainVisitOnce moved (\u => do
@@ -523,7 +460,7 @@ continuation ix site r dest param direct = do
       users <- liveReaders ix u
       -- A later join can move this same suffix. Forget the dead edges now.
       ifST (null users) (deleteST ix.readers u) (insertST ix.readers u users)
-      pushAllWorklist moved (map decode users))
+      pushAllWorklist moved users)
       (whenST (elem site.nodeId n.src) (modifySTRef changes (replaced ::))))
   touched <- newSTRef []
   drainVisitOnce children (\k => do
@@ -538,7 +475,7 @@ continuation ix site r dest param direct = do
 -- The accepted edit is detached from the index until the signature,
 -- relocation and lexical checks have all succeeded.
 export
-spliceAt : BodyIndex s -> FnGraph -> UOpNode -> RegionId -> Maybe PeelPlan -> ST s (Maybe Splice)
+spliceAt : BodyIndex s -> FnGraph -> UOpNode -> RegionId -> Maybe (PeelPlan UOpId) -> ST s (Maybe Splice)
 spliceAt ix callee site entry arm = do
   Just r <- lookupST ix.regions site.home | Nothing => pure Nothing
   Just (AtCut back rest) <- position ix r | Nothing => pure Nothing
@@ -560,14 +497,16 @@ spliceAt ix callee site entry arm = do
             Just p => length p.armRegions > 1
             Nothing => length callee.regions > 1
       ifST joined (do
-        Just fragment <- copy CloneExit (S first) (S fresh) | Nothing => pure Nothing
+        let (param, free) = allot first
+            (join, freeRegions) = allot fresh
+        Just fragment <- copy CloneExit free freeRegions | Nothing => pure Nothing
         requireReaders ix
-        part <- resumeAt r.rgnId fresh site.ty fragment
-        let dest = regionFromSpine fresh (Just r.rgnId) RgnJoin [MkBlockArg first site.ty Owned] after r.term
-            cut = AtCut (reverseOnto (Declare fresh :: before) part.entry) []
+        part <- resumeAt r.rgnId join site.ty fragment
+        let dest = regionFromSpine join (Just r.rgnId) RgnJoin [MkBlockArg param site.ty Owned] after r.term
+            cut = AtCut (reverseOnto (Declare join :: before) part.entry) []
         direct <- liveReaders ix site.nodeId
-        Just (updates, parents) <- continuation ix site r dest first direct | Nothing => pure Nothing
-        pure (Just (Insert site (Just (first, direct)) updates part.code ({term := part.result} r)
+        Just (updates, parents) <- continuation ix site r dest param direct | Nothing => pure Nothing
+        pure (Just (Insert site (Just (param, direct)) updates part.code ({term := part.result} r)
                      cut (dest :: (parents ++ part.nested)) part.next))) (do
         Just part <- copy (BindCall site.ty) first fresh | Nothing => pure Nothing
         requireReaders ix
@@ -579,26 +518,18 @@ spliceAt ix callee site entry arm = do
         pure (Just (Insert site (Just (part.result, direct)) changed part.code r cut part.nested part.next)))
     _ => pure Nothing
 
--- Fresh definitions follow the last live occupant, including block
--- arguments. Only removing the high occupant without additions can
--- uncover a gap. A gap is scanned at most once before those IDs reissue.
-liveEnd : STTable s UOpNode -> Nat -> Nat -> ST s Nat
-liveEnd _ floor Z = pure floor
-liveEnd ns floor (S k) = ifST (k < floor) (pure floor) $ do
-  True <- containsST ns k | False => liveEnd ns floor k
-  pure (S k)
-
 -- The first range overwrites surviving rows. Only the second introduces
 -- new source occurrences. A deletion and a negative lookup are distinct.
-data Writes a = Batch (Maybe Nat) (List a) (List a)
+data Writes : IdSpace -> Type -> Type where
+  Batch : Maybe (Id space) -> List a -> List a -> Writes space a
 
-nodeWrites : Splice -> Writes UOpNode
+nodeWrites : Splice -> Writes Definitions UOpNode
 nodeWrites e = Batch (Just e.removed.nodeId) e.changed e.added
 
-regionWrites : Splice -> Writes RegionNode
+regionWrites : Splice -> Writes Regions RegionNode
 regionWrites e = Batch Nothing (e.owner :: e.written) []
 
-commitRows : STTable s a -> (a -> Nat) -> (a -> ST s ()) -> Writes a -> ST s ()
+commitRows : STMap (Id space) s a -> (a -> Id space) -> (a -> ST s ()) -> Writes space a -> ST s ()
 commitRows t key added (Batch removed kept fresh) = do
   whenJustST removed (deleteST t)
   forEachST kept (\x => insertST t (key x) x)
@@ -627,30 +558,30 @@ associate _ _ (Write _) = Refl
 composeRead _ _ Keep = Refl
 composeRead _ _ (Write _) = Refl
 
-0 editsAt : (a -> Nat) -> Nat -> Change a -> List a -> Change a
+0 editsAt : (a -> Id space) -> Id space -> Change a -> List a -> Change a
 editsAt _ _ c [] = c
 editsAt key q c (x :: xs) = editsAt key q (if key x == q then Write (Just x) else c) xs
 
-0 writesAt : (a -> Nat) -> Nat -> Writes a -> Change a
+0 writesAt : (a -> Id space) -> Id space -> Writes space a -> Change a
 writesAt key q (Batch old kept fresh) =
   editsAt key q (editsAt key q (if old == Just q then Write Nothing else Keep) kept) fresh
 
-0 putRows : (a -> Nat) -> Nat -> Maybe a -> List a -> Maybe a
+0 putRows : (a -> Id space) -> Id space -> Maybe a -> List a -> Maybe a
 putRows _ _ v [] = v
 putRows key q v (x :: xs) = putRows key q (if key x == q then Just x else v) xs
 
-0 putExact : (key : a -> Nat) -> (q : Nat) -> (v : Maybe a) -> (c : Change a) ->
+0 putExact : (key : a -> Id space) -> (q : Id space) -> (v : Maybe a) -> (c : Change a) ->
              (xs : List a) -> observe v (editsAt key q c xs) = putRows key q (observe v c) xs
 putExact _ _ _ _ [] = Refl
 putExact key q v c (x :: xs) with (key x == q)
   _ | True = putExact key q v (Write (Just x)) xs
   _ | False = putExact key q v c xs
 
-0 applyAt : (a -> Nat) -> Nat -> Maybe a -> Writes a -> Maybe a
+0 applyAt : (a -> Id space) -> Id space -> Maybe a -> Writes space a -> Maybe a
 applyAt key q v (Batch old kept fresh) =
   putRows key q (putRows key q (if old == Just q then Nothing else v) kept) fresh
 
-0 batchExact : (key : a -> Nat) -> (q : Nat) -> (v : Maybe a) -> (w : Writes a) ->
+0 batchExact : (key : a -> Id space) -> (q : Id space) -> (v : Maybe a) -> (w : Writes space a) ->
                observe v (writesAt key q w) = applyAt key q v w
 batchExact key q v (Batch old kept fresh) with (old == Just q)
   _ | True = trans (putExact key q v (editsAt key q (Write Nothing) kept) fresh)
@@ -662,8 +593,8 @@ batchExact key q v (Batch old kept fresh) with (old == Just q)
 combined _ [] = Keep
 combined delta (e :: es) = followedBy (delta e) (combined delta es)
 
-0 prefixExact : (key : a -> Nat) -> (q : Nat) -> (v : Maybe a) ->
-                (rows : Splice -> Writes a) -> (es : List Splice) ->
+0 prefixExact : (key : a -> Id space) -> (q : Id space) -> (v : Maybe a) ->
+                (rows : Splice -> Writes space a) -> (es : List Splice) ->
                 observe v (combined (\e => writesAt key q (rows e)) es) =
                 foldl (\x, e => applyAt key q x (rows e)) v es
 prefixExact _ _ _ _ [] = Refl
@@ -681,12 +612,8 @@ publish ix edit = do
   deleteST ix.readers old
   whenJustST edit.substitute (\(v, users) =>
     unlessST (null users) (modifyST ix.readers v (\xs => Just (users ++ fromMaybe [] xs))))
-  commitRows ix.nodes nodeId (indexSources ix (bitSetCap ix.retired)) (nodeWrites edit)
+  commitRows ix.nodes nodeId (indexSources ix) (nodeWrites edit)
   insertST ix.spines edit.owner.rgnId edit.cut
   commitRows ix.regions rgnId (\_ => pure ()) (regionWrites edit)
   modifySTRef ix.nextRegion (\b => spanning (.rgnId) b edit.written)
-  modifySTRef ix.argumentEnd (\b => foldl argEnd b edit.written)
-  top <- ifST (S old == edit.next)
-           (readSTRef ix.argumentEnd >>= \floor => liveEnd ix.nodes floor old)
-           (pure edit.next)
-  writeSTRef ix.nextNode top
+  writeSTRef ix.nextNode edit.next

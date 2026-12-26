@@ -17,6 +17,7 @@ import UOp.Effects
 import UOp.Eval
 import UOp.Examples
 import UOp.ExtSym
+import UOp.Id.Numbered
 import UOp.LowerProofs
 import UOp.Module
 import UOp.Op

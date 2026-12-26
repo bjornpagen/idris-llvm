@@ -127,18 +127,18 @@ requiresCredit : LayoutTable -> Ty -> Bool
 requiresCredit layouts ty = isStrictlyLinearTy ty || isTrackedLayoutTy ty layouts
 
 public export
-anyInBitSetST : STBitSet s -> List Nat -> ST s Bool
+anyInBitSetST : STSet (Id space) s -> List (Id space) -> ST s Bool
 anyInBitSetST bs = anyListST (testBitST bs)
 
 public export
-clearDirtyBitsST : STBitSet s -> STVec s Nat -> ST s ()
+clearDirtyBitsST : STSet (Id space) s -> STVec s (Id space) -> ST s ()
 clearDirtyBitsST bs dirty = do
   n <- lenSTVec dirty
   forRangeST 0 n (\i => do mu <- readSTVec dirty i; whenJustST mu (clearBitST bs))
   clearSTVec dirty
 
 -- Only IDs set in this scope contribute to its clearing cost.
-markDirtyST : STBitSet s -> STVec s Nat -> Nat -> ST s ()
+markDirtyST : STSet (Id space) s -> STVec s (Id space) -> Id space -> ST s ()
 markDirtyST seen dirty u = do
   setBitST seen u
   _ <- pushSTVec dirty u
@@ -147,7 +147,7 @@ markDirtyST seen dirty u = do
 -- Claim the node before pushing. A shared operand may occur arbitrarily
 -- often but a closure now contains at most one work item per node.
 export
-discoverST : STBitSet s -> STVec s Nat -> STVec s Nat -> Nat -> ST s ()
+discoverST : STSet (Id space) s -> STVec s (Id space) -> STVec s (Id space) -> Id space -> ST s ()
 discoverST seen dirty pending u = do
   False <- testBitST seen u | True => pure ()
   markDirtyST seen dirty u
@@ -159,12 +159,13 @@ discoverST seen dirty pending u = do
 record FnBorrowMeta (0 s : Type) where
   constructor MkFnBorrowMeta
   fg         : FnGraph
-  pOff, pLen, nodeCap : Nat
-  nodeTbl    : STTable s UOpNode
-  rootSlots  : STTable s Nat
-  rgnTbl     : STTable s RegionNode
+  pOff, pLen : Nat
+  nodeCap    : Bound Definitions
+  nodeTbl    : STMap UOpId s UOpNode
+  rootSlots  : STMap UOpId s Nat
+  rgnTbl     : STMap RegionId s RegionNode
   mRoot      : Maybe RegionNode
-  destructed : STBitSet s
+  destructed : STSet UOpId s
 
 record BorrowEnv (0 s : Type) where
   constructor MkBorrowEnv
@@ -202,13 +203,13 @@ addClearDep env depGs targetGs = do
 
 -- Walk `loanParents` from `startId` up to `caller.rootSlots`, rejecting any
 -- owned/non-root source or slot for which `onRoot` returns `False`.
-walkLoanRootsST : BorrowEnv s -> FnBorrowMeta s -> STBitSet s -> STVec s UOpId -> STVec s UOpId ->
+walkLoanRootsST : BorrowEnv s -> FnBorrowMeta s -> STSet UOpId s -> STVec s UOpId -> STVec s UOpId ->
                   (Nat -> ST s Bool) -> UOpId -> ST s Bool
 walkLoanRootsST env caller vis dirty stk onRoot startId = do
   clearSTVec stk; badRef <- newSTRef False
   let add = discoverST vis dirty stk
   add startId
-  whileFuelST caller.nodeCap $ do
+  whileFuelST caller.nodeCap.size $ do
     Just cur <- popSTVec stk | Nothing => pure False
     Just nd <- lookupST caller.nodeTbl cur | Nothing => do
       Just slot <- lookupST caller.rootSlots cur | Nothing => writeSTRef badRef True >> pure False
@@ -225,7 +226,7 @@ walkLoanRootsST env caller vis dirty stk onRoot startId = do
 -- Follow the same view roots used for local reads. Disqualify `calleeGs`
 -- immediately if an owned/non-root source is reachable, else links reached caller params.
 linkTailArg : BorrowEnv s -> FnBorrowMeta s -> Nat -> UOpId ->
-              STBitSet s -> STVec s UOpId -> STVec s UOpId -> STVec s Nat -> ST s ()
+              STSet UOpId s -> STVec s UOpId -> STVec s UOpId -> STVec s Nat -> ST s ()
 linkTailArg env caller calleeGs startId vis dirty stk reached = do
   clearSTVec reached
   bad <- walkLoanRootsST env caller vis dirty stk (\slot => do _ <- pushSTVec reached slot; pure True) startId
@@ -267,7 +268,7 @@ fixedUses env meta nd = case nd.instr of
     fixed (Just modes) = foldOperandModes (\_, u, m => require m u) () modes nd.src
 
 checkTailCallArgs : BorrowEnv s -> FnBorrowMeta s -> FnBorrowMeta s ->
-                    STBitSet s -> STVec s UOpId -> STVec s UOpId -> STVec s Nat ->
+                    STSet UOpId s -> STVec s UOpId -> STVec s UOpId -> STVec s Nat ->
                     Nat -> List UOpId -> ST s ()
 checkTailCallArgs _ _ _ _ _ _ _ _ [] = pure ()
 checkTailCallArgs env caller callee vis dirty stk reached idx (argId :: rest) = do
@@ -284,7 +285,7 @@ collectAlwaysAliasedST : StrMap (Nat,Nat) -> Nat -> List FnGraph -> ST s (STBitS
 collectAlwaysAliasedST slots totalSlots fs = do
   shared <- newSTBitSet totalSlots
   alone <- newSTBitSet totalSlots
-  counts <- newSTIdTable (foldl (\n,f => max n (definitionCapacity f)) 0 fs) (the Nat 0)
+  counts <- newSTIdTable (foldl (foldDefinitions (\end,u,_ => widen end u)) emptyBound fs) (the Nat 0)
   forEachST fs $ \f => forEachST f.nodes $ \n => do
     Just site <- pure (directCall n) | Nothing => pure ()
     False <- pure (site.callee == f.fnName) | True => pure ()
@@ -292,7 +293,7 @@ collectAlwaysAliasedST slots totalSlots fs = do
     True <- pure (length n.src == len) | False => pure ()
     forEachST n.src (\u => modifyIdTable counts u S)
     _ <- foldListST (\k,u => do
-      count <- readIdTableOr counts u 0
+      count <- map (fromMaybe 0) (readIdTable counts u)
       setBitST (if count > 1 then shared else alone) k
       pure (S k)) off n.src
     forEachST n.src (\u => writeIdTable counts u 0)
@@ -308,7 +309,7 @@ buildBorrowEnv noteCfg boundaries fns layouts = do
   declineWhy <- newSTTable (if optNotesEnabled noteCfg then totP else 0)
   let live = retireDetached boundaries (const True) ({ fns := fns } (demandProgram boundaries))
   alwaysAliased <- collectAlwaysAliasedST fnOffLen totP live.fns
-  reuseSums <- newSTBitSet layouts.sumCount; dirty <- newSTVec 16
+  dirty <- newSTVec 16
   conRgnsTbl <- newSTTable layouts.sumCount
   offRef <- newSTRef (the Nat 0)
   forEachST fns (\fg => do
@@ -319,8 +320,8 @@ buildBorrowEnv noteCfg boundaries fns layouts = do
     destrRgnsTbl <- newSTTable nCap
     -- Clear per-function reuse sum regions.
     nDirty <- lenSTVec dirty
-    forRangeST 0 nDirty (\di => do mu <- readSTVec dirty di; whenJustST mu (\k => deleteST conRgnsTbl k))
-    clearDirtyBitsST reuseSums dirty
+    forRangeST 0 nDirty (\di => do mu <- readSTVec dirty di; whenJustST mu (deleteST conRgnsTbl))
+    clearSTVec dirty
     forEachST fg.regions (\rn => insertST rgnTbl rn.rgnId rn)
     mRoot <- lookupST rgnTbl fg.root
     let pLen = maybe 0 (length . (.args)) mRoot
@@ -338,17 +339,18 @@ buildBorrowEnv noteCfg boundaries fns layouts = do
           True <- pure (si.maxCellBytes > 0) | False => pure ()
           Just c <- pure (findCtor cid si) | Nothing => pure ()
           whenST (not (ctorIsAtom c) && ctorTotalBytes c >= 8) $ do
-            unlessST !(testBitST reuseSums i) (markDirtyST reuseSums dirty i)
-            modifyST conRgnsTbl i (\cur => Just (nd.home :: fromMaybe [] cur))
+            prev <- lookupST conRgnsTbl i
+            whenST (isNothing prev) (ignore (pushSTVec dirty i))
+            insertST conRgnsTbl i (nd.home :: fromMaybe [] prev)
         _ => pure ())
     whenJustST (case fg.retTy of TSum sid => sumSlot sid layouts; _ => Nothing) (\i => do
-      True <- testBitST reuseSums i | False => pure ()
-      whenST !(freshResultsST layouts fg pLen nodeTbl rgnTbl) (do clearBitST reuseSums i; deleteST conRgnsTbl i))
+      Just _ <- lookupST conRgnsTbl i | Nothing => pure ()
+      whenST !(freshResultsST layouts fg pLen nodeTbl rgnTbl) (deleteST conRgnsTbl i))
     slots <- newSTTable nCap
     -- Every declaration contributes its existing loans. Only private
     -- binders can become new loans, since all their callers are visible.
     whenJustST mRoot (\r => initFnSlots noteLog fg.fnName rLim rgnTbl origBorrow candBorrow alwaysAliased
-                                      destrRgnsTbl reuseSums conRgnsTbl slots
+                                      destrRgnsTbl conRgnsTbl slots
                                       (canInferBorrow boundaries fg.fnName) 0 pOff r.args)
     _ <- pushSTVec fnMetas (MkFnBorrowMeta fg pOff pLen nCap nodeTbl slots rgnTbl mRoot destr); pure ())
   pure (MkBorrowEnv layouts fnMap fnMetas origBorrow candBorrow clearDeps clearWork noteLog declineWhy, totP)
@@ -362,18 +364,18 @@ buildBorrowEnv noteCfg boundaries fns layouts = do
            (smInsertWith (flip const) fg.fnName (tot, pc) ol)
            (tot + pc)
 
-    hasDominatedConST : Nat -> STTable s RegionNode -> List RegionId -> List RegionId -> ST s Bool
+    hasDominatedConST : Nat -> STMap RegionId s RegionNode -> List RegionId -> List RegionId -> ST s Bool
     hasDominatedConST _ _ [] _ = pure False
     hasDominatedConST _ _ _ [] = pure False
     hasDominatedConST rLim rm drs crs =
       anyListST (\cr => anyListST (\dr => isRgnDescendantST rLim rm cr dr) drs) crs
 
-    initFnSlots : OptNoteLog s -> String -> Nat -> STTable s RegionNode ->
+    initFnSlots : OptNoteLog s -> String -> Nat -> STMap RegionId s RegionNode ->
                   STBitSet s -> STBitSet s -> STBitSet s ->
-                  STTable s (List RegionId) -> STBitSet s -> STTable s (List RegionId) ->
-                  STTable s Nat -> Bool -> Nat -> Nat -> List BlockArg -> ST s ()
-    initFnSlots _ _ _ _ _ _ _ _ _ _ _ _ _ _ [] = pure ()
-    initFnSlots nlog fnNm rLim rgnTbl origB candB aliased dRgns rSums cRgns slots infer idx gs (a :: rest) = do
+                  STMap UOpId s (List RegionId) -> STTable s (List RegionId) ->
+                  STMap UOpId s Nat -> Bool -> Nat -> Nat -> List BlockArg -> ST s ()
+    initFnSlots _ _ _ _ _ _ _ _ _ _ _ _ _ [] = pure ()
+    initFnSlots nlog fnNm rLim rgnTbl origB candB aliased dRgns cRgns slots infer idx gs (a :: rest) = do
       insertST slots a.argId gs
       whenST (a.argMode == Borrow) (setBitST origB gs)
       whenST (a.argMode == Owned && not (isStrictlyLinearTy a.argTy) && isTrackedLayoutTy a.argTy layouts) $ do
@@ -384,16 +386,14 @@ buildBorrowEnv noteCfg boundaries fns layouts = do
                   let Just i = sumSlot sid layouts | Nothing => pure False
                   isAliased <- testBitST aliased gs
                   ifST isAliased (pure True) $ do
-                    hasC <- testBitST rSums i
-                    ifST (not hasC) (pure True) $ do
-                      drs <- lookupOrST dRgns a.argId []
-                      crs <- lookupOrST cRgns i []
-                      dom <- hasDominatedConST rLim rgnTbl drs crs
-                      whenST dom (emitOptNoteST nlog PassBorrow fnNm (SubjParam idx) (OptDeclined (DeclBorrowFbipReserved sid)))
-                      pure (not dom)
+                    Just crs <- lookupST cRgns i | Nothing => pure True
+                    drs <- lookupNatMapOr dRgns a.argId []
+                    dom <- hasDominatedConST rLim rgnTbl drs crs
+                    whenST dom (emitOptNoteST nlog PassBorrow fnNm (SubjParam idx) (OptDeclined (DeclBorrowFbipReserved sid)))
+                    pure (not dom)
                 _ => pure True
               whenST okFbip (setBitST candB gs))
-      initFnSlots nlog fnNm rLim rgnTbl origB candB aliased dRgns rSums cRgns slots infer (S idx) (S gs) rest
+      initFnSlots nlog fnNm rLim rgnTbl origB candB aliased dRgns cRgns slots infer (S idx) (S gs) rest
 
 -- The final edit can only turn Owned into Borrow. It preserves the
 -- argument identities, types, original loans and uniqueness promises.
@@ -440,7 +440,7 @@ applyBorrowToFn candBorrow meta = do
 ||| The name index and rewritten operands belong to this inference run.
 ||| Only the symbol crosses into a different run.
 export
-data CalleeModes = Resolved (StrMap Nat) (DenseIndex (List BlockArg)) (DenseIndex (List (UOpId, Nat)))
+data CalleeModes = Resolved (StrMap Nat) (DenseIndex Nat (List BlockArg)) (DenseIndex Nat (List (UOpId, Nat)))
 
 export
 calleeArgs : String -> CalleeModes -> Maybe (List BlockArg)
@@ -453,7 +453,7 @@ calleeParamCtors name (Resolved names _ ctors) = fromMaybe [] (smLookup name nam
 -- An acyclic tail call passing an owned local value to a read-only callee's
 -- borrowed parameter is demoted to Call + Return so Perceus frees the value
 -- once in the caller instead of blocking borrow inference across the callee.
-demoteAcyclicTailCalls : BorrowEnv s -> STIdTable s Nat -> STBitSet s -> STBitSet s -> (String -> Bool) ->
+demoteAcyclicTailCalls : BorrowEnv s -> STIdTable Nat s Nat -> STBitSet s -> STBitSet s -> (String -> Bool) ->
                          Nat -> FnBorrowMeta s -> FnGraph -> ST s FnGraph
 demoteAcyclicTailCalls env sccOf cyclic finalBorrow protected fi meta fg =
   ifST (not (any (\n => n.op == OpTailCall) fg.nodes)) (pure fg) $ do
@@ -479,7 +479,7 @@ demoteAcyclicTailCalls env sccOf cyclic finalBorrow protected fi meta fg =
             unlessST (hasUniqueSumParam cMeta.fg) $ do
               needs <- checkArgs cMeta.pOff nd.src cMeta.pLen
               whenST needs $ do
-                cid <- readSTRef nextIdRef; writeSTRef nextIdRef (S cid)
+                cid <- allotST nextIdRef
                 let callNd = (mkStmtNode cid fg.retTy nd.home nd.src (InstCall calleeNm) {result = Refl}).node
                     retNd  = (mkTermNode nd.nodeId nd.home [cid] InstReturn).node
                 insertST demoteMap nd.nodeId (cid, retNd)
@@ -545,7 +545,7 @@ runBorrowInferenceWithNotes noteCfg protected boundaries mod layouts = runST (\s
         linkArgs (fi == cfi) meta callee.pOff (maybe [] (.args) callee.mRoot) nd.src)))
     drainVisitOnce exclusive $ \gs => do
       enqueueClear env gs
-      forEachST !(lookupOrST forwarded gs []) reserve
+      whenJustST !(lookupST forwarded gs) (\xs => forEachST xs reserve)
     sccs <- strongComponentsST adj
     sccOf <- newSTIdTable nFns (the Nat 0)
     cyclic <- newSTBitSet nFns

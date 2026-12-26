@@ -39,10 +39,10 @@ public export zeroArraysStats : ArraysStats; zeroArraysStats = MkArraysStats 0 0
 
 record ArrST (0 s : Type) where
   constructor MkArrST
-  nodes   : STNatMap s UOpNode
-  rgns    : STNatMap s RegionNode
+  nodes   : STMap UOpId s UOpNode
+  rgns    : STMap RegionId s RegionNode
 
-loadArrST : Nat -> FnGraph -> ST s (ArrST s)
+loadArrST : Bound Definitions -> FnGraph -> ST s (ArrST s)
 loadArrST nCap fg = do
   nodes <- newSTNatMap nCap; rgns <- newSTNatMap (regionCapacity fg)
   forEachST fg.nodes (\nd => insertNatMap nodes nd.nodeId nd)
@@ -51,7 +51,7 @@ loadArrST nCap fg = do
 
 -- An induction parameter and a checked index both denote [0, extent)
 -- within their verified scope. A recursive argument gives no such fact.
-indexDomainST : ArrST s -> STNatMap s UOpId -> UOpNode -> ST s ()
+indexDomainST : ArrST s -> STMap UOpId s UOpId -> UOpNode -> ST s ()
 indexDomainST st bounds n = case (n.instr, n.src) of
   (InstRange _ body, [ext]) => bind body [ext]
   (InstReduce _ _ body, [ext, _]) => bind body [ext]
@@ -72,7 +72,7 @@ extentLiteral nd = case nd.instr of
   _ => Nothing
 
 export
-literalExtentST : STNatMap s UOpNode -> UOpId -> ST s (Maybe Integer)
+literalExtentST : STMap UOpId s UOpNode -> UOpId -> ST s (Maybe Integer)
 literalExtentST nodes u = map (>>= extentLiteral) (lookupNatMap nodes u)
 
 -- Test the product by division. An empty axis suppresses allocation
@@ -96,12 +96,12 @@ record Pull where
 -- Each use can run zero or many times. In a verified empty spine only
 -- floating recipes remain. A captured owner would still be retained for
 -- each element and released on array destruction, even for a pure body.
-pullST : ArrST s -> STIdTable s Nat -> STNatMap s UOpId -> UOpNode -> ST s (Maybe Pull)
+pullST : ArrST s -> STIdTable UOpId s Nat -> STMap UOpId s UOpId -> UOpNode -> ST s (Maybe Pull)
 pullST st uses bounds n = do
   let (OpArrayIndex, prodId :: args) = (n.op, n.src) | _ => pure Nothing
   Just prod <- lookupNatMap st.nodes prodId | Nothing => pure Nothing
   let InstArrayBuild rank rid = prod.instr | _ => pure Nothing
-  1 <- readIdTableOr uses prodId 0 | _ => pure Nothing
+  Just 1 <- readIdTable uses prodId | _ => pure Nothing
   Just body <- lookupNatMap st.rgns rid | Nothing => pure Nothing
   let ([], []) = (body.stmts, body.decls) | _ => pure Nothing
   Just term <- lookupNatMap st.nodes body.term | Nothing => pure Nothing
@@ -149,7 +149,7 @@ pullST st uses bounds n = do
 
 -- A producer can forward a read from an earlier producer directly.
 -- Follow and compress these aliases without assuming a node numbering.
-resolve : STNatMap s UOpId -> List Pull -> UOpId -> ST s Bool
+resolve : STMap UOpId s UOpId -> List Pull -> UOpId -> ST s Bool
 resolve subst = go []
   where
     go : List UOpId -> List Pull -> UOpId -> ST s Bool

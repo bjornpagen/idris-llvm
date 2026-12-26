@@ -122,7 +122,7 @@ isLoopKind RgnReduceBody = True
 isLoopKind RgnArrayBody  = True
 isLoopKind _             = False
 
-buildInLoopRgnBitsST : FnGraph -> ST s (STBitSet s)
+buildInLoopRgnBitsST : FnGraph -> ST s (STSet RegionId s)
 buildInLoopRgnBitsST fg = do
   let rCap = regionCapacity fg
       rLim = S (length fg.regions)
@@ -149,7 +149,7 @@ buildInLoopRgnBitsST fg = do
 
 -- Use all direct calls, including those in memo bodies. Tail-loop
 -- planning builds a narrower graph, but shares the same SCC traversal.
-computeInCycleBitsST : STIdTable s (List Nat) -> ST s (STBitSet s)
+computeInCycleBitsST : STIdTable Nat s (List Nat) -> ST s (STBitSet s)
 computeInCycleBitsST edges = do
   inCycle <- newSTBitSet (idTableCap edges)
   components <- strongComponentsST edges
@@ -202,10 +202,10 @@ wrapCaf fg0 =
                   case lookupRegion r g.regions >>= (\rn => lookupNode rn.term g.nodes) of
                     Just tn => demoteTailCall tn r g
                     Nothing => g) fg1 sub
-      newRoot = regionCapacity fg2
-      mId     = definitionCapacity fg2
-      fId     = S mId
-      rId     = S fId
+      (newRoot, _) = allot (regionCapacity fg2)
+      (mId, afterDelay) = allot (definitionCapacity fg2)
+      (fId, afterForce) = allot afterDelay
+      (rId, _) = allot afterForce
       mNd     = (mkStmtNode mId (TMemo fg2.retTy) newRoot [] (InstMemoDelay True oldRoot)).node
       fNd     = (mkStmtNode fId fg2.retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
       rNd     = (mkTermNode rId newRoot [fId] InstReturn).node

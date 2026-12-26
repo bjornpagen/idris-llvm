@@ -102,7 +102,7 @@ record Body where
   layouts : LayoutTable
   graph : FnGraph
   scope : Scope
-  nodes : DenseIndex (UOpNode, Nat)
+  nodes : DenseIndex UOpId (UOpNode, Nat)
   callees : Callees
   handoff : Maybe Handoff
 
@@ -234,10 +234,10 @@ workerPair fg = do
   guard (ty == fg.retTy)
   pure pair
 
-scopeOf : String -> FnGraph -> DenseIndex (UOpNode, Nat) -> Check Scope
+scopeOf : String -> FnGraph -> DenseIndex UOpId (UOpNode, Nat) -> Check Scope
 scopeOf entry fg nodes = do
   Just root <- pure (lookupRegion fg.root fg.regions)
-    | Nothing => Left (ErrUnverifiedCredit fg.root CFMissingDestinationEntry)
+    | Nothing => Left (ErrUnverifiedEntry fg.root CFMissingDestinationEntry)
   let invalid : Check Scope
       invalid = Left (ErrUnverifiedCredit root.term CFInvalidDestinationEntry)
   let isEntryDup : UOpId -> UOpId -> Bool
@@ -271,9 +271,9 @@ inspect : LayoutTable -> String -> Callees -> Maybe Handoff -> FnGraph -> Check 
 inspect layouts entry sigs lifted fg = do
   let (ns, regions) = runST (\s => do
         uses <- countNodeUsesTableST {s} (definitionCapacity fg) fg.nodes
-        rs <- fromListNatMap (length fg.regions) (map (\r => (r.rgnId, r)) fg.regions)
+        rs <- fromListNatMap (regionCapacity fg) (map (\r => (r.rgnId, r)) fg.regions)
         returns <- computeFnRetRgnsST rs fg.regions (regionCapacity fg)
-        nodes <- mapListST (\n => do count <- readIdTableOr uses n.nodeId 0; pure (n, count)) fg.nodes
+        nodes <- mapListST (\n => map (n,) (map (fromMaybe 0) (readIdTable uses n.nodeId))) fg.nodes
         blocks <- mapListST (\r => do active <- testBitST returns r.rgnId; pure (r, active)) fg.regions
         pure (denseFromKeyed (nodeId . fst) nodes, blocks))
   scope <- case lifted of
@@ -414,7 +414,7 @@ initialGate : (g : FnGraph) -> ErasedDec (NoDestination g) ->
           (Destinations g -> Either OwnershipError ()) -> Either OwnershipError ()
 initialGate g found check with (found)
   _ | ENo _ = Left (ErrOwnershipInFunction g.fnName
-                    (ErrUnverifiedCredit g.root CFDestinationsNeedLinkedCheck))
+                    (ErrUnverifiedEntry g.root CFDestinationsNeedLinkedCheck))
   _ | EYes evidence = case check (Closed evidence) of
     Left err => Left (ErrOwnershipInFunction g.fnName err)
     Right () => Right ()
