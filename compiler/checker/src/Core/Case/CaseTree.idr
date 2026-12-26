@@ -357,3 +357,27 @@ mutual
   mkTerms : (0 vars : Scope) -> List Pat -> List (Term vars)
   mkTerms vars [] = []
   mkTerms vars (p :: ps) = mkTerm vars p :: mkTerms vars ps
+
+mutual
+  ||| A pattern with the variables `to` names replaced by its patterns, and an
+  ||| as-pattern's name by the variable it has there.
+  export
+  substPat : (to : List (Name, Pat)) -> Pat -> Pat
+  substPat to (PAs fc n p)
+      = PAs fc (case lookup n to of { Just (PLoc _ n') => n'; _ => n }) (substPat to p)
+  substPat to (PCon fc n t a ps) = PCon fc n t a (substPats to ps)
+  substPat to (PTyCon fc n a ps) = PTyCon fc n a (substPats to ps)
+  substPat to (PArrow fc x s t) = PArrow fc x (substPat to s) (substPat to t)
+  substPat to (PDelay fc r t p) = PDelay fc r (substPat to t) (substPat to p)
+  substPat to (PLoc fc n)
+      = case lookup n to of
+             Just (PLoc _ n') => PLoc fc n'
+             Just p => p
+             Nothing => PLoc fc n
+  substPat to p@(PConst {}) = p
+  substPat to p@(PUnmatchable {}) = p
+  substPat to p@(PCount {}) = p
+
+  substPats : (to : List (Name, Pat)) -> List Pat -> List Pat
+  substPats to [] = []
+  substPats to (p :: ps) = substPat to p :: substPats to ps

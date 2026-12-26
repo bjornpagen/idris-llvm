@@ -714,32 +714,16 @@ newPats un k (newpat :: xs) (ConsMatch w) (pi :: rest)
   = { pat := newpat, unified := unifiedPart k un } pi
       :: newPats un (S k) xs w rest
 
-updateNames : List (Name, Pat) -> List (Name, Name)
+updateNames : List (Name, Pat) -> List (Name, Pat)
 updateNames = mapMaybe update
   where
-    update : (Name, Pat) -> Maybe (Name, Name)
-    update (n, PLoc fc p) = Just (p, n)
+    update : (Name, Pat) -> Maybe (Name, Pat)
+    update (n, PLoc fc p) = Just (p, PLoc fc n)
     update _ = Nothing
 
-updatePatNames : List (Name, Name) -> NamedPats todo vars -> NamedPats todo vars
+updatePatNames : List (Name, Pat) -> NamedPats todo vars -> NamedPats todo vars
 updatePatNames _ [] = []
-updatePatNames ns (pi :: ps)
-    = { pat $= update } pi :: updatePatNames ns ps
-  where
-    update : Pat -> Pat
-    update (PAs fc n p)
-        = case lookup n ns of
-               Nothing => PAs fc n (update p)
-               Just n' => PAs fc n' (update p)
-    update (PCon fc n i a ps) = PCon fc n i a (map update ps)
-    update (PTyCon fc n a ps) = PTyCon fc n a (map update ps)
-    update (PArrow fc x s t) = PArrow fc x (update s) (update t)
-    update (PDelay fc r t p) = PDelay fc r (update t) (update p)
-    update (PLoc fc n)
-        = case lookup n ns of
-               Nothing => PLoc fc n
-               Just n' => PLoc fc n'
-    update p = p
+updatePatNames ns (pi :: ps) = { pat $= substPat ns } pi :: updatePatNames ns ps
 
 groupCons : {a, vars, todo : _} ->
             {auto i : Ref PName Building} ->

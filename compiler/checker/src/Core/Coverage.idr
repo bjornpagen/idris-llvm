@@ -472,132 +472,71 @@ everyAlt fc (Just cons) alts
         = c :: dropRep (filter (not . tagIs t) rest)
     dropRep (c :: rest) = c :: dropRep rest
 
--- What the walk of a case tree has built of the function's arguments: a
--- pattern variable, which a split refines; a constructor applied to its
--- parts; a delay of its type and its value; a constant. A split builds only
--- these, so the walk holds no other term.
-data Built : Type where
-     Unsplit : Name -> Built
-     ConApplied : (con : Name) -> (tag : Int) -> (parts : List Built) -> Built
-     DelayBuilt : (ty : Built) -> (arg : Built) -> Built
-     ConstBuilt : Constant -> Built
-
--- A pattern with the pattern variable `x` replaced by what a split refined
--- it to.
-mutual
-  total
-  refineBuilt : (x : Name) -> Built -> Built -> Built
-  refineBuilt x pat (Unsplit y) = if x == y then pat else Unsplit y
-  refineBuilt x pat (ConApplied n t parts) = ConApplied n t (refineParts x pat parts)
-  refineBuilt x pat (DelayBuilt ty arg)
-      = DelayBuilt (refineBuilt x pat ty) (refineBuilt x pat arg)
-  refineBuilt x pat (ConstBuilt c) = ConstBuilt c
-
-  total
-  refineParts : (x : Name) -> Built -> List Built -> List Built
-  refineParts x pat [] = []
-  refineParts x pat (b :: bs) = refineBuilt x pat b :: refineParts x pat bs
-
--- The pattern a clause would write for what the walk built: a pattern
--- variable is a bound name, and a delay is a written `Delay`, whatever the
--- clauses that made the tree wrote, which the tree does not keep and
--- matching does not compare.
-mutual
-  total
-  builtTerm : FC -> Built -> ClosedTerm
-  builtTerm fc (Unsplit x) = Ref fc Bound x
-  builtTerm fc (ConApplied n t parts)
-      = apply fc (Ref fc (DataCon t (length parts)) n) (builtTerms fc parts)
-  builtTerm fc (DelayBuilt ty arg)
-      = TDelay fc (MkDelaying LUnknown InSource) (builtTerm fc ty) (builtTerm fc arg)
-  builtTerm fc (ConstBuilt c) = PrimVal fc c
-
-  total
-  builtTerms : FC -> List Built -> List ClosedTerm
-  builtTerms fc [] = []
-  builtTerms fc (b :: bs) = builtTerm fc b :: builtTerms fc bs
-
--- What the walk has built of each of the function's arguments.
+-- The pattern each variable of a scope stands for.
 data Patterns : Scope -> Type where
      Nil : Patterns []
-     (::) : Built -> Patterns vs -> Patterns (v :: vs)
-
--- What each variable of a case tree's scope stands for in what the walk has
--- built of the function's arguments, `outer`: an argument's own pattern, or,
--- for a variable a split binds inside them, the part of a pattern it binds.
--- A tree splits a variable again below a split of it (the tree of a default
--- repeats the split), binding its arguments under new names, and a split of
--- one of those refines what the first split found; what each variable
--- stands for is what joins the two.
-data Standing : (outer : Scope) -> (vars : Scope) -> Type where
-     Arguments : Patterns outer -> Standing outer outer
-     Inside : Built -> Standing outer vars -> Standing outer (v :: vars)
+     (::) : Pat -> Patterns vs -> Patterns (v :: vs)
 
 -- Each argument stands for itself until a split refines it.
 total
-unsplit : (vs : Scope) -> Patterns vs
-unsplit [] = []
-unsplit (v :: vs) = Unsplit v :: unsplit vs
+unsplit : FC -> (vs : Scope) -> Patterns vs
+unsplit fc [] = []
+unsplit fc (v :: vs) = PLoc fc v :: unsplit fc vs
 
 total
-patternAt : {idx : Nat} -> (0 _ : IsVar n idx vs) -> Patterns vs -> Built
-patternAt First (b :: _) = b
-patternAt (Later el) (_ :: bs) = patternAt el bs
+standsFor : {idx : Nat} -> (0 _ : IsVar n idx vs) -> Patterns vs -> Pat
+standsFor First (b :: _) = b
+standsFor (Later el) (_ :: bs) = standsFor el bs
 
 total
-standsFor : {idx : Nat} -> (0 _ : IsVar n idx vars) -> Standing outer vars -> Built
-standsFor el (Arguments bs) = patternAt el bs
-standsFor First (Inside b _) = b
-standsFor (Later el) (Inside _ s) = standsFor el s
+substAt : List (Name, Pat) -> Patterns vs -> Patterns vs
+substAt to [] = []
+substAt to (b :: bs) = substPat to b :: substAt to bs
 
-total
-patternList : Patterns vs -> List Built
-patternList [] = []
-patternList (b :: bs) = b :: patternList bs
+-- What the walk of a case tree has built: of each of the function's
+-- arguments, the pattern a clause would write for it, and what each variable
+-- of the tree's scope stands for in them: an argument's own pattern, or, for a
+-- variable a split binds inside them, the part of a pattern it binds. A tree
+-- splits a variable again below a split of it (the tree of a default repeats
+-- the split), binding its arguments under new names, and a split of one of
+-- those refines what the first split found; what each variable stands for is
+-- what joins the two.
+record Standing (vars : Scope) where
+  constructor MkStanding
+  arguments : List Pat
+  variables : Patterns vars
 
+-- Everything the walk has built with the pattern variable `x` refined.
 total
-argumentsOf : Standing outer vars -> List Built
-argumentsOf (Arguments bs) = patternList bs
-argumentsOf (Inside _ s) = argumentsOf s
-
--- Everything the walk has built with the pattern variable `x` refined: what
--- each variable stands for, the arguments' patterns among it.
-total
-refinePatterns : (x : Name) -> Built -> Patterns vs -> Patterns vs
-refinePatterns x pat [] = []
-refinePatterns x pat (b :: bs) = refineBuilt x pat b :: refinePatterns x pat bs
-
-total
-refineStanding : (x : Name) -> Built -> Standing outer vars -> Standing outer vars
-refineStanding x pat (Arguments bs) = Arguments (refinePatterns x pat bs)
-refineStanding x pat (Inside b s) = Inside (refineBuilt x pat b) (refineStanding x pat s)
+refine : (x : Name) -> Pat -> Standing vars -> Standing vars
+refine x pat = { arguments $= map (substPat [(x, pat)]), variables $= substAt [(x, pat)] }
 
 -- A split's arguments, each standing for the part given for it, in order:
 -- a repeated split gives the parts of the pattern the first split built,
 -- one per argument of the same constructor. An argument no part is given
 -- for stands for itself, as every variable does until a split refines it.
 total
-bindParts : (as : List Name) -> List Built -> Standing outer vars -> Standing outer (as ++ vars)
-bindParts [] _ s = s
-bindParts (a :: as) (p :: ps) s = Inside p (bindParts as ps s)
-bindParts (a :: as) [] s = Inside (Unsplit a) (bindParts as [] s)
+bindParts : FC -> (as : List Name) -> List Pat -> Patterns vars -> Patterns (as ++ vars)
+bindParts fc [] _ s = s
+bindParts fc (a :: as) (p :: ps) s = p :: bindParts fc as ps s
+bindParts fc (a :: as) [] s = PLoc fc a :: bindParts fc as [] s
 
 -- The pattern variable of a split's argument, numbered `i`. The patterns
 -- give each split's arguments names of their own, since the alternatives
 -- that stand for a default all name theirs alike, and print them `m`, as
 -- those are printed.
 total
-freshPart : Int -> Built
-freshPart i = Unsplit (MN (known Km) i)
+freshPart : FC -> Int -> Pat
+freshPart fc i = PLoc fc (MN (known Km) i)
 
 -- A split's arguments as fresh pattern variables numbered from `next`, and
 -- the next number.
 total
-freshParts : (as : List Name) -> (next : Int) -> (List Built, Int)
-freshParts [] next = ([], next)
-freshParts (_ :: as) next
-    = let (parts, next') = freshParts as (next + 1) in
-          (freshPart next :: parts, next')
+freshParts : FC -> (as : List Name) -> (next : Int) -> (List Pat, Int)
+freshParts fc [] next = ([], next)
+freshParts fc (_ :: as) next
+    = let (parts, next') = freshParts fc as (next + 1) in
+          (freshPart fc next :: parts, next')
 
 -- Whether a pattern's constructor is an alternative's: a tag tells data
 -- constructors apart; type constructors, which all have tag 0, by their
@@ -626,44 +565,49 @@ buildArgs : {auto c : Ref Ctxt Defs} ->
             FC -> Defs ->
             (next : Int) -> -- the number of the next pattern variable a
                             -- split names
-            Standing outer vars -> CaseTree vars -> Core (List (List ClosedTerm))
+            Standing vars -> CaseTree vars -> Core (List (List ClosedTerm))
 buildArgs fc defs next standing (Case idx el ty altsIn)
     = do let fenv = mkEnv fc _
          nfty <- nf defs fenv ty
          logNF "coverage.missing" 20 "Getting constructors for" fenv nfty
          alts <- pure (everyAlt fc !(getCons defs nfty) altsIn)
-         case standsFor el standing of
-              Unsplit x => concat <$> traverse (refining x) alts
+         case standsFor el standing.variables of
+              PLoc _ x => concat <$> traverse (refining x) alts
               built => firstOf built alts
   where
+    -- A delay is a written one, whatever the clauses that made the tree
+    -- wrote, which the tree does not keep and matching does not compare.
+    written : Delaying
+    written = MkDelaying LUnknown InSource
+
     refining : Name -> CaseAlt vars -> Core (List (List ClosedTerm))
     refining x (ConCase n t args sc)
-        = let (parts, next') = freshParts args next in
+        = let (parts, next') = freshParts fc args next in
               buildArgs fc defs next'
-                        (refineStanding x (ConApplied n t parts)
-                                        (bindParts args parts standing))
+                        ({ variables $= bindParts fc args parts }
+                                (refine x (PCon fc n t (length parts) parts) standing))
                         sc
     refining x (DelayCase t a sc)
-        = let tyPart = freshPart next
-              argPart = freshPart (next + 1) in
+        = let tyPart = freshPart fc next
+              argPart = freshPart fc (next + 1) in
               buildArgs fc defs (next + 2)
-                        (refineStanding x (DelayBuilt tyPart argPart)
-                                        (bindParts [t, a] [tyPart, argPart] standing))
+                        ({ variables $= bindParts fc [t, a] [tyPart, argPart] }
+                                (refine x (PDelay fc written tyPart argPart) standing))
                         sc
     refining x (ConstCase c sc)
-        = buildArgs fc defs next (refineStanding x (ConstBuilt c) standing) sc
+        = buildArgs fc defs next (refine x (PConst fc c) standing) sc
     refining x (DefaultCase sc) = buildArgs fc defs next standing sc
 
-    firstOf : Built -> List (CaseAlt vars) -> Core (List (List ClosedTerm))
+    firstOf : Pat -> List (CaseAlt vars) -> Core (List (List ClosedTerm))
     firstOf built [] = buildArgs fc defs next standing Unmatched
     firstOf built (DefaultCase sc :: _) = buildArgs fc defs next standing sc
-    firstOf built@(ConApplied n t parts) (ConCase n' t' args sc :: alts)
+    firstOf built@(PCon _ n t _ parts) (ConCase n' t' args sc :: alts)
         = if !(sameCon (n, t) (n', t'))
-             then buildArgs fc defs next (bindParts args parts standing) sc
+             then buildArgs fc defs next ({ variables $= bindParts fc args parts } standing) sc
              else firstOf built alts
-    firstOf (DelayBuilt tyPart argPart) (DelayCase t a sc :: _)
-        = buildArgs fc defs next (bindParts [t, a] [tyPart, argPart] standing) sc
-    firstOf built@(ConstBuilt c) (ConstCase c' sc :: alts)
+    firstOf (PDelay _ _ tyPart argPart) (DelayCase t a sc :: _)
+        = buildArgs fc defs next ({ variables $= bindParts fc [t, a] [tyPart, argPart] } standing) sc
+    firstOf built@(PConst _ c) (ConstCase c' sc :: alts)
         = if c == c'
              then buildArgs fc defs next standing sc
              else firstOf built alts
@@ -672,7 +616,7 @@ buildArgs fc defs next standing (Case idx el ty altsIn)
 buildArgs fc defs next standing (STerm _ vs)
     = pure [] -- matched, so return nothing
 buildArgs fc defs next standing Unmatched
-    = pure [builtTerms fc (argumentsOf standing)] -- unmatched, so return it
+    = pure [map (mkTerm []) standing.arguments] -- unmatched, so return it
 buildArgs fc defs next standing Impossible
     = pure [] -- not a possible match, so return nothing
 
@@ -688,7 +632,7 @@ getMissing : {vars : _} ->
              Core (List ClosedTerm)
 getMissing fc n ty ctree
    = do defs <- get Ctxt
-        pats <- buildArgs fc defs 0 (Arguments (unsplit vars)) ctree
+        pats <- buildArgs fc defs 0 (MkStanding (map (PLoc fc) vars) (unsplit fc vars)) ctree
         pats <- for pats $ trimArgs defs [<] !(nf defs Env.empty ty)
         unless (null pats) $
           logC "coverage.missing" 20 $ map unlines $
