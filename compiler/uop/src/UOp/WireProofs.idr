@@ -451,10 +451,9 @@ evident : (m : Either e a) -> Either e (x : a ** Proven (m = Right x))
 evident (Left err) = Left err
 evident (Right x)  = Right (x ** Because Refl)
 
-namedRoundtrip : (names : FnNames) -> (name : _) -> (fn : FnId) ->
+namedRoundtrip : (names : FnNames) -> (name : _) -> (fn : FnId) -> (0 text : Reads Wire.encodeString Wire.decodeString name) ->
                  Either WireError (Reads (const (encodeString name)) (decodeFnRef (Just names)) fn)
-namedRoundtrip names name fn = do
-  text <- wireStringRoundtrip name
+namedRoundtrip names name fn text = do
   (at ** Because found) <- evident (mapFst ErrNodeRead (functionNamed names name))
   Because same <- agree (ErrUnwritableFunction fn) at fn
   Right (Back (\rest => rewrite back text rest in rewrite found in rewrite same in Refl))
@@ -464,7 +463,7 @@ wireFnRefRoundtrip : (bodies : Bodies) -> (names : FnNames) -> (fn : FnId) ->
                      Either WireError (Reads (encodeFnRef bodies) (decodeFnRef (Just names)) fn)
 wireFnRefRoundtrip bodies names fn = do
   (f ** Because written) <- labelled
-  ref <- namedRoundtrip names f.fnName fn
+  ref <- namedRoundtrip names f.fnName fn !(wireStringRoundtrip f.fnName)
   Right (Back (\rest => rewrite written in back ref rest))
   where
     labelled : Either WireError (f : FnGraph ** Proven (encodeFnRef bodies fn = encodeString f.fnName))
@@ -701,7 +700,7 @@ wireFnBodyRoundtrip : (bodies : Bodies) -> (names : FnNames) -> (fg : FnGraph) -
                       Either WireError (Reads (encodeFnBody bodies) (decodeFnBody (Just names)) fg)
 wireFnBodyRoundtrip bodies names (MkFnGraph fn nm rt root nds rgs) = do
   name <- wireStringRoundtrip nm
-  ref <- namedRoundtrip names nm fn
+  ref <- namedRoundtrip names nm fn name
   ty <- wireTyRoundtrip rt
   nodes <- wireListRoundtrip (wireNodeRoundtrip bodies names) nds
   regions <- wireListRoundtrip wireRegionRoundtrip rgs

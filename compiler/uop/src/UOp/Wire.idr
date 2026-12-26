@@ -1358,13 +1358,13 @@ encodeModuleHeader m bodies =
   ++ encodeNat (length m.fns)
   ++ bodies
 
-||| The module as its file is read back: a function's id is its place.
+||| Relocate by id. Labels have to be distinct, but never select a callee.
 export
 numbered : UIRModule -> Either WireError UIRModule
 numbered m = do
-  names <- mapFst ErrNodeRead (nameTable (map (.fnName) m.fns))
-  let bodies = moduleBodies m
-      place = \fn => maybe (Left (ErrUnwritableFunction fn)) (mapFst ErrNodeRead . functionNamed names . (.fnName)) (factAt bodies fn)
+  _ <- mapFst ErrNodeRead (nameTable (map (.fnName) m.fns))
+  let positions = factsFrom Nothing m.nextFn (zipWith (\f, i => (f.fnId, Just (the FnId (idAt i)))) m.fns [0 .. length m.fns])
+      place = \fn => maybe (Left (ErrUnwritableFunction fn)) Right (factAt positions fn)
       moved = \nd => maybe (Right nd) (\ct => (\fn => retargetCall nd fn nd.src) <$> place ct.callee) (directCall nd)
   entry <- place m.entry
   fns <- traverse (\f => do { fn <- place f.fnId; nodes <- traverse moved f.nodes; Right ({ fnId := fn, nodes := nodes } f) }) m.fns
