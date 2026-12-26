@@ -134,32 +134,28 @@ shrink Z (LTESucc _) fits = absurd fits
 shrink (S k) {from = Z} {to = S t} (LTESucc _) (LTESucc _) = LTESucc (minusLTE t k)
 shrink (S k) {from = S f} {to = S t} (LTESucc moved) (LTESucc fits) = shrink k moved fits
 
--- A loop over the input ends because each round moves forward, which a
--- comparison the round makes anyway decides, its evidence erased: the
--- bytes left after it are fewer, so the recursion is on what is left.
-
-repeatFrom : Parser r n a -> SnocList a -> (1 input : Bytes r n) -> (at : Nat) -> (0 within : LTE at n) ->
-             (far : Nat) -> (0 _ : Accessible LT (minus n at)) -> Result r n (List a)
-repeatFrom p acc input at within far (Access rec) = case p input at within far of
+-- Only the first failure distinguishes some from many. Every successful
+-- step contributes once, and only forward progress licenses another step.
+repeatFrom : Parser r n a -> (needOne : Bool) -> SnocList a -> (1 input : Bytes r n) ->
+             (at : Nat) -> (0 within : LTE at n) -> (far : Nat) ->
+             (0 _ : Accessible LT (minus n at)) -> Result r n (List a)
+repeatFrom p needOne acc input at within far (Access rec) = case p input at within far of
   Ok input' to fits far' x => case choose (at < to) of
     Left moved =>
-      repeatFrom p (acc :< x) input' to fits far' (rec (minus n to) (shrink n (ltOpReflectsLT at to moved) fits))
+      repeatFrom p False (acc :< x) input' to fits far' (rec (minus n to) (shrink n (ltOpReflectsLT at to moved) fits))
     Right _ => Ok input' to fits far' (acc <>> [x])
-  Fail input' far' => Ok input' at within far' (acc <>> [])
+  Fail input' far' => if needOne then Fail input' far' else Ok input' at within far' (acc <>> [])
 
 ||| `p` as many times as it succeeds, and none at least. A success that
 ||| reads nothing is the last: it cannot be told from the next.
 export
 many : Parser r n a -> Parser r n (List a)
-many p = \input, from, within, far => repeatFrom p [<] input from within far (wellFounded (minus n from))
+many p = \input, from, within, far => repeatFrom p False [<] input from within far (wellFounded (minus n from))
 
-||| `p` at least once.
+||| `p` at least once. A zero-width success counts once and ends the repetition.
 export
 some : Parser r n a -> Parser r n (List a)
-some p = \input, from, within, far => continue moreOf (p input from within far)
-  where
-    moreOf : a -> Parser r n (List a)
-    moreOf x = \input, from, within, far => convert (x ::) (many p input from within far)
+some p = \input, from, within, far => repeatFrom p True [<] input from within far (wellFounded (minus n from))
 
 scanFrom : (Bits8 -> Bool) -> (start : Nat) -> (1 input : Bytes r n) -> (at : Nat) -> (0 past : LTE start at) ->
            (0 within : LTE at n) -> (far : Nat) -> (0 _ : Accessible LT (minus n at)) -> Result r n (Span r n)
