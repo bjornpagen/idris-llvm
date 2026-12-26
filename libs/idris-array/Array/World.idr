@@ -38,27 +38,8 @@ export
 read : HasIO io => WorldArray a -> Int -> io (Maybe a)
 read w i = readArray !(readIORef w.cells) i
 
--- The room an array of `room` slots grows to when `need` are needed, both
--- counts no less than zero where it grows.
-grown : (room, need : Int) -> Int
-grown room need = cast (roomFor (cast room) (cast need))
-
--- The backing array with room for at least `n` slots, returned directly so
--- `write` reads the reference once on the fast path.
-ensureRoom : HasIO io => WorldArray a -> (n : Int) -> io (IOArray a)
-ensureRoom w n = do
-  arr <- readIORef w.cells
-  if n > Data.IOArray.max arr
-    then do
-      bigger <- newArrayCopy (grown (Data.IOArray.max arr) n) arr
-      writeIORef w.cells bigger
-      pure bigger
-    else pure arr
-
-||| What a write did: the value is in its slot, or no slot can hold the
-||| index (a negative one, or the last `Int`, which no growth makes room
-||| for). The index is the caller's, an `Int` whose sign no type here
-||| holds, so the caller answers the second: no write vanishes unsaid.
+||| A write succeeds or reports a negative index or a capacity beyond
+||| the signed slot count. Allocation can still fail for a particular layout.
 public export
 data Written = Wrote | NoSlot
 
@@ -67,5 +48,11 @@ data Written = Wrote | NoSlot
 export
 write : HasIO io => WorldArray a -> Int -> a -> io Written
 write w i x = do
-  arr <- ensureRoom w (i + 1)
-  pure (if !(writeArray arr i x) then Wrote else NoSlot)
+  arr <- readIORef w.cells
+  False <- writeArray arr i x | True => pure Wrote
+  if i < 0 || i == 9223372036854775807 then pure NoSlot else do
+    let room = roomFor (cast (Data.IOArray.max arr)) (S (cast i))
+    if room > 9223372036854775807 then pure NoSlot else do
+      bigger <- newArrayCopy (cast room) arr
+      writeIORef w.cells bigger
+      pure (if !(writeArray bigger i x) then Wrote else NoSlot)
