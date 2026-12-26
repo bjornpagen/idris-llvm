@@ -666,6 +666,8 @@ export (.params)         : GpuKernelSpec p -> List KernelParam
 (.params) (MkGpuKernelSpec _ _ ps _ _ _ _ _ _) = ps
 export (.launch)         : GpuKernelSpec p -> LaunchMapping p
 (.launch) (MkGpuKernelSpec _ _ _ lm _ _ _ _ _) = lm
+export requiredArithmetic : GpuKernelSpec p -> FpContract
+requiredArithmetic (MkGpuKernelSpec _ _ _ _ law _ _ _ _) = law
 export (.buffers)        : GpuKernelSpec p -> List SharedBuffer
 (.buffers) (MkGpuKernelSpec _ _ _ _ _ _ bs _ _) = SM.values bs
 export scratchAt         : GpuKernelSpec p -> UOpId -> Either String SharedBuffer
@@ -695,9 +697,10 @@ requirements state@(law, warp) node = case node.instr of
 
 export
 requireArithmetic : FpContract -> GpuKernelSpec p -> Either String FpContract
-requireArithmetic grant (MkGpuKernelSpec _ _ _ _ law _ _ _ _) =
-  if combineRights grant law == grant then Right law
-  else Left ("GPU arithmetic requires " ++ show law ++ ", granted " ++ show grant)
+requireArithmetic grant spec =
+  let law = requiredArithmetic spec
+  in if combineRights grant law == grant then Right law
+     else Left ("GPU arithmetic requires " ++ show law ++ ", granted " ++ show grant)
 
 public export
 sanitizeKernelName : String -> String

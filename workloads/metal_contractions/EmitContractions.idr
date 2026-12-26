@@ -1157,16 +1157,6 @@ verifyEmittedMsl nm exp msl =
            then Left ("MSL acc_frag mismatch for " ++ nm ++ ": unexpected simdgroup MMA acc on non-MMA kernel")
          else Right DetScalar
 
-graphContractName : GpuKernelSpec p -> String
-graphContractName spec = case spec.launch of
-  MapTiledMma mm => fpContractName mm.desc.fpContract
-  _ => fpContractName (fromMaybe fpContractStrict (head' (mapMaybe projection spec.body.nodes)))
-  where
-    projection : UOpNode -> Maybe FpContract
-    projection n = case n.instr of
-      InstReduce _ f _ => Just f
-      _ => Nothing
-
 warpReduction : LaunchMapping p -> Bool
 warpReduction (MapWarpPerRow {}) = True
 warpReduction (MapGroupPerRow {}) = True
@@ -1326,7 +1316,7 @@ emitOneWorkload w =
         _ => unless (containsSubstr "// metal-m5-ultra" source) $
                Left ("missing M5 profile " ++ w.name)
       detAcc <- verifyEmittedMsl w.name meta.wmAccFrag source
-      let note = "contract=" ++ graphContractName spec ++ ",acc_frag=" ++ detectedAccFragStr detAcc
+      let note = "contract=" ++ fpContractName (requiredArithmetic spec) ++ ",acc_frag=" ++ detectedAccFragStr detAcc
           row = formatManifestRow w meta spec vl file
           f16 = spec.usesTensorMma && isBufF16 meta.wmInDt && isBufF16 meta.wmOutDt
           diag = if spec.usesTensorMma then Nothing else Just (w.name ++ " [" ++ vl.vlDescriptor ++ "; " ++ note ++ "]")
