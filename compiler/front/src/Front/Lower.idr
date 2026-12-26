@@ -506,8 +506,7 @@ lowerModule entry mainMod doTrace rewriteRules imports = do
         Program => map (map (const True)) (auditMain mainMod mainName mainDef))
           | Left err => failE err
       let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
-          st0 = initialLowerState buf (mainMod :: buildMods) doTrace imports
-      ls <- newRef LSt st0
+      ls <- newRef LSt (initialLowerState buf (mainMod :: buildMods) doTrace imports)
       Right rwRules <- (if isNil rewriteRules
                           then pure (Right emptyRuleSet)
                           else resolveAndAdmitRules rewriteRules)
@@ -527,7 +526,7 @@ lowerModule entry mainMod doTrace rewriteRules imports = do
         bindL (wrapFirst mainDef.location mainInfo) $ \first => bindL (exportWrappers mainDef.location 1 others) $ \rest => do
           stFin <- get LSt
           Just signatures <- pure (closureSignatures stFin.closTable)
-            | Nothing => failE (ErrInternal root Misfit)
+            | Nothing => failE (ErrInternal first.fnName Misfit)
           let allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values stFin.sumInfos)
               allFns  = attribute (concat (values stFin.premiseSites)) (values stFin.fnGraphs ++ first :: rest)
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
