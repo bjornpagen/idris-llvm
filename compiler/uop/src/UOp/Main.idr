@@ -44,69 +44,59 @@ import UOp.Wire
 import UOp.WireProofs
 import UOp.BoundsCheck
 
-%hide UOp.Check.assertEq
 %default total
 
-assertEq : (Eq a, Show a) => String -> a -> a -> Either String String
-assertEq label expected actual =
-  if expected == actual then Right ("PASS: " ++ label)
-  else Left ("FAIL: " ++ label ++ "\n  expected: " ++ show expected ++ "\n  actual:   " ++ show actual)
-
-assertRight : Show e => String -> Either e a -> Either String a
-assertRight label (Right x) = Right x
-assertRight label (Left err) = Left ("FAIL: " ++ label ++ " unexpected error: " ++ show err)
-
-assertLeftEq : (Eq e, Show e) => String -> e -> Either e a -> Either String String
+assertLeftEq : (Eq e, Show e) => String -> e -> Either e a -> Tested String
 assertLeftEq label expected (Left actual) = assertEq label expected actual
-assertLeftEq label _ (Right _) = Left ("FAIL: " ++ label ++ " unexpectedly succeeded")
+assertLeftEq label _ (Right _) = Left (Broken (label ++ " unexpectedly succeeded"))
 
-assertLeftAny : String -> Either e a -> Either String String
+assertLeftAny : String -> Either e a -> Tested String
 assertLeftAny label (Left _)  = Right ("PASS: " ++ label)
-assertLeftAny label (Right _) = Left ("FAIL: " ++ label ++ " unexpectedly succeeded")
+assertLeftAny label (Right _) = Left (Broken (label ++ " unexpectedly succeeded"))
 
 sums : List (Nat, List (List Ty))
 sums = map (\sm => (sm.sumId, sm.ctors)) exampleTypeEnv.sums
 
-checked : String -> Phase -> ClosEnv -> FnGraph -> Either String FnGraph
+checked : String -> Phase -> ClosEnv -> FnGraph -> Tested FnGraph
 checked label ph closures g = do
   let m = { sums := sums, closures := closures } (kernelModule g [])
-  Because _ <- assertRight (label ++ " is read back as written") (wireModuleRoundtrip m)
-  v <- assertRight (label ++ " wire decode") (decodeVerifiedModule ph noImports (encodeModule m))
+  Because _ <- assertOk (label ++ " is read back as written") (wireModuleRoundtrip m)
+  v <- assertOk (label ++ " wire decode") (decodeVerifiedModule ph noImports (encodeModule m))
   _ <- assertEq (label ++ " wire round trip") True (m == v.mod)
   Right g
 
-owned : FnGraph -> Either String (Either OwnershipError ())
+owned : FnGraph -> Tested (Either OwnershipError ())
 owned g = do
   let m = { sums := sums } (kernelModule g [])
-  p <- assertRight "pre-ownership linkage" (checkLinked PhPostMemory noImports m)
+  p <- assertOk "pre-ownership linkage" (checkLinked PhPostMemory noImports m)
   Right (() <$ verifyModulePerceus (computeLayouts m targetAppleM6) m p)
 
 -- Exercise the public ingress and final frame verifier on the same image.
-compile : ClosEnv -> FnGraph -> Either String UIRModule
+compile : ClosEnv -> FnGraph -> Tested UIRModule
 compile closures g = do
-  source <- assertRight (g.fnName ++ " admit")
+  source <- assertOk (g.fnName ++ " admit")
               (admitSource noImports (LibraryImage []) g.fnName
                            ({ sums := sums, closures := closures } (kernelModule g [])))
-  result <- assertRight g.fnName (runMiddleEnd targetAppleM6 noImports source)
+  result <- assertOk g.fnName (runMiddleEnd targetAppleM6 noImports source)
   let m = emissionModule result
-  written <- assertRight (g.fnName ++ " physical numbering") (numbered m)
-  decoded <- assertRight (g.fnName ++ " physical decode")
+  written <- assertOk (g.fnName ++ " physical numbering") (numbered m)
+  decoded <- assertOk (g.fnName ++ " physical decode")
                (decodeVerifiedModule PhPostFrames noImports (encodeModule m))
   _ <- assertEq (g.fnName ++ " physical round trip") True (decoded.mod == written)
   Right decoded.mod
 
-invoke : UIRModule -> List Val -> Heap -> Either String EvalOutcome
+invoke : UIRModule -> List Val -> Heap -> Tested EvalOutcome
 invoke m args h = case find (\g => g.fnId == m.entry) m.fns of
-  Nothing => Left ("missing entry " ++ show m.entry)
+  Nothing => Left (Broken ("missing entry " ++ show m.entry))
   Just g => Right (runFn 256 m.fns g args h)
 
-execute : String -> Phase -> FnGraph -> List Val -> Heap -> Either String (EvalOutcome, String)
+execute : String -> Phase -> FnGraph -> List Val -> Heap -> Tested (EvalOutcome, String)
 execute label ph fn args h = do
   g <- checked label ph [] fn
   case ph of
     PhPostMemory => do
       verdict <- owned g
-      assertRight label verdict
+      assertOk label verdict
     _ => Right ()
   Right (runFn 256 [g] g args h, "PASS: " ++ label ++ " verified wire")
 
@@ -117,18 +107,18 @@ buildList (x :: xs) h =
       (a, h2)  = allocCell 1 1 [mkVBits W64 Signed x, tl] h1
   in ((TSum 1 ** VCell a), h2)
 
-readList : Nat -> Val -> Heap -> Either String (List Integer)
-readList Z _ _ = Left "readList out of fuel"
+readList : Nat -> Val -> Heap -> Tested (List Integer)
+readList Z _ _ = Left (Broken "readList out of fuel")
 readList _ (_ ** VPlain 1 0 []) _ = Right []
 readList (S fuel) (_ ** VCell a) h =
   case stateAt a h of
     Right (Live _ (Cell (MkCtorTag 1 1) [Whole (_ ** VBits W64 Signed x), Open ha])) =>
       case peekHole ha h of
-        Left f => Left (show f)
+        Left f => Left (Refused "readList" f)
         Right tl => map (toSignedWord W64 x ::) (readList fuel tl h)
     Right (Live _ (Cell (MkCtorTag 1 1) [Whole (_ ** VBits W64 Signed x), Whole tl])) => map (toSignedWord W64 x ::) (readList fuel tl h)
-    _ => Left ("bad list cell " ++ show a)
-readList _ v _ = Left ("unexpected list value: " ++ show v)
+    _ => Left (Broken ("bad list cell " ++ show a))
+readList _ v _ = Left (Broken ("unexpected list value: " ++ show v))
 
 i64 : Ty
 i64 = TInt W64 Signed
@@ -247,7 +237,7 @@ genSearchFn a b flag = MkTypedFn 0 "gen_search" [(TInt W64 Signed, Borrow)] (TIn
   SLet (EWhere (TInt W64 Signed) Here (There (There Here)) (There Here)) $
   TReturn Here
 
-arithmetic : (Integer, Integer, Bool) -> Either String Nat
+arithmetic : (Integer, Integer, Bool) -> Tested Nat
 arithmetic (a, b, fl) = do
   g <- checked "gen" PhPreDefunc [] (lowerToArena (genSearchFn a b fl))
   m <- compile [] g
@@ -259,10 +249,10 @@ arithmetic (a, b, fl) = do
     case out of
       OutReturned (_ ** VBits W64 Signed v) h =>
         () <$ assertEq ("arithmetic " ++ show (a, b, fl, x)) (expected, 0) (rawBits v, h.liveAllocCount)
-      _ => Left "FAIL: arithmetic search did not return a signed word"
+      _ => Left (Broken "arithmetic search did not return a signed word")
   Right (length probes)
 
-runHardwareChecks : Either String (List String)
+runHardwareChecks : Tested (List String)
 runHardwareChecks = do
   let mxf4BlockTy : Ty = TVec 16 (TPacked4 P4E2M1)
   r72i <- assertEq "TVec 16 (TPacked4 P4E2M1) layout == 16 bytes" (the Nat 16) (tySizeAlign mxf4BlockTy).byteSize
@@ -292,7 +282,7 @@ runHardwareChecks = do
            (map concreteTargetCode (mapMaybe concreteTargetFromCode bytes))
   Right [r72i, r72j, r72k, r72l, r72m, r72n, r72o]
 
-checkPrimitives : Either String (List String)
+checkPrimitives : Tested (List String)
 checkPrimitives = do
   let 0 _ : NoDup UOp.Op.allOps = UOp.Proofs.allOpsNoDup
   r0 <- assertEq "closed opcode count" 38 (length UOp.Op.allOps)
@@ -306,25 +296,25 @@ checkPrimitives = do
   r9 <- assertEq "IEEE-754 finite(+0.0) == True, finite(+Inf) == False" (True, False) (isFiniteF64Bits f64PosZeroBits, isFiniteF64Bits f64PosInfBits)
   Right [r0, r2, r3, r4, r5, r6, r7, r8, r9]
 
-checkHostCalls : Either String (List String)
+checkHostCalls : Tested (List String)
 checkHostCalls = do
   (outHello, r11) <- execute "hello" PhPostFrames fnHello [] emptyHeap
   r12 <- case outHello of
            OutReturned (_ ** VUnit) h =>
              assertEq "hello stdout & 0 leaks" (["hello\n"], 0) (heapStdout h, h.liveAllocCount)
-           _ => Left "FAIL: hello unexpected outcome"
+           _ => Left (Broken "hello unexpected outcome")
 
   (outEx42, r13) <- execute "exit(42)" PhPostFrames (lowerToArena fnExitGuarded) [mkVBits W64 Signed 42] emptyHeap
   r14 <- case outEx42 of
            OutExited 42 h => assertEq "exit(42) 0 leaks" 0 h.liveAllocCount
-           _ => Left "FAIL: exit(42) failed"
+           _ => Left (Broken "exit(42) failed")
   (outEx300, r15) <- execute "exit(300)" PhPostFrames (lowerToArena fnExitGuarded) [mkVBits W64 Signed 300] emptyHeap
   r16 <- case outEx300 of
            OutCrashed CrashExitStatusOutOfRange _ _ => Right "PASS: exit(300) crashed ExitStatusOutOfRange"
-           _ => Left "FAIL: exit(300) did not crash"
+           _ => Left (Broken "exit(300) did not crash")
   Right [r11, r12, r13, r14, r15, r16]
 
-checkCells : Either String (List String)
+checkCells : Tested (List String)
 checkCells = do
   let (cellU, hU0) = allocCell 1 1 [mkVBits W64 Signed 10, (_ ** VPlain 1 0 [])] emptyHeap
   (outFbipU, r17) <- execute "fbip_unique" PhPostMemory (lowerToArena fnUpdateHeadFBIP) [(TSum 1 ** VCell cellU), mkVBits W64 Signed 99] hU0
@@ -332,20 +322,20 @@ checkCells = do
            OutReturned (_ ** VCell resA) hEnd => do
              _ <- assertEq "fbip unique reuses exact addr" cellU resA
              _ <- assertEq "fbip unique 0 new allocs" hU0.allocsMade hEnd.allocsMade
-             hDrop <- assertRight "drop fbip unique" (dropVal VDFull (TSum 1 ** VCell resA) hEnd)
+             hDrop <- assertOk "drop fbip unique" (dropVal VDFull (TSum 1 ** VCell resA) hEnd)
              assertEq "fbip unique 0 leaks" 0 hDrop.liveAllocCount
-           _ => Left "FAIL: fbip unique failed"
+           _ => Left (Broken "fbip unique failed")
 
   let (cellS, hS0) = allocCell 1 1 [mkVBits W64 Signed 10, (_ ** VPlain 1 0 [])] emptyHeap
-  hS1 <- assertRight "dup shared cell" (dupVal (TSum 1 ** VCell cellS) hS0)
+  hS1 <- assertOk "dup shared cell" (dupVal (TSum 1 ** VCell cellS) hS0)
   (outFbipS, r19) <- execute "fbip_shared" PhPostMemory (lowerToArena fnUpdateHeadFBIP) [(TSum 1 ** VCell cellS), mkVBits W64 Signed 99] hS1
   r20 <- case outFbipS of
            OutReturned (_ ** VCell resA) hEnd => do
              _ <- assertEq "fbip shared allocates fresh" True (resA /= cellS)
-             hD1 <- assertRight "drop new" (dropVal VDFull (TSum 1 ** VCell resA) hEnd)
-             hD2 <- assertRight "drop orig" (dropVal VDFull (TSum 1 ** VCell cellS) hD1)
+             hD1 <- assertOk "drop new" (dropVal VDFull (TSum 1 ** VCell resA) hEnd)
+             hD2 <- assertOk "drop orig" (dropVal VDFull (TSum 1 ** VCell cellS) hD1)
              assertEq "fbip shared 0 leaks" 0 hD2.liveAllocCount
-           _ => Left "FAIL: fbip shared failed"
+           _ => Left (Broken "fbip shared failed")
 
   let (inList, hT0) = buildList [1, 2, 3, 4, 5, 6, 7] emptyHeap
   (outTrmc, r21) <- execute "keep_odd_trmc" PhPostTRMC (lowerToArena fnKeepOddTRMC) [inList] hT0
@@ -353,78 +343,74 @@ checkCells = do
            OutReturned outList hEnd => do
              xs <- readList 32 outList hEnd
              _  <- assertEq "keepOdd [1..7] == [1,3,5,7]" [1, 3, 5, 7] xs
-             hD1 <- assertRight "drop outList" (dropVal VDFull outList hEnd)
-             hD2 <- assertRight "drop inList" (dropVal VDFull inList hD1)
+             hD1 <- assertOk "drop outList" (dropVal VDFull outList hEnd)
+             hD2 <- assertOk "drop inList" (dropVal VDFull inList hD1)
              assertEq "keepOdd TRMC 0 leaks" 0 hD2.liveAllocCount
-           _ => Left "FAIL: keepOdd TRMC failed"
+           _ => Left (Broken "keepOdd TRMC failed")
   Right [r17, r18, r19, r20, r21, r22]
 
-checkArrays : Either String (List String)
+checkArrays : Tested (List String)
 checkArrays = do
   let (arrId, hSw0) = allocArray (map (word W64 Signed) [10, 20, 30]) emptyHeap
   (outSwap, r23) <- execute "swap_larray" PhPostMemory (lowerToArena fnSwapLArray) [(TLArray 1 i64 ** VArray OfArray arrId), mkVBits W64 Signed 0, mkVBits W64 Signed 2] hSw0
   r24 <- case outSwap of
            OutReturned arr@(_ ** VArray _ _) hEnd => do
              _ <- assertEq "swap 0 allocs & 0 RC ops" (hSw0.allocsMade, 0) (hEnd.allocsMade, hEnd.rcOpsCount)
-             hDrop <- assertRight "drop swapped arr" (dropVal VDFull arr hEnd)
+             hDrop <- assertOk "drop swapped arr" (dropVal VDFull arr hEnd)
              assertEq "swap 0 leaks" 0 hDrop.liveAllocCount
-           _ => Left "FAIL: swap failed"
+           _ => Left (Broken "swap failed")
 
   (outArr4, r25) <- execute "array_build(4)" PhPostDefunc (lowerToArena fnBuildDoubled) [mkVBits W64 Signed 4] emptyHeap
   r26 <- case outArr4 of
            OutReturned arr@(TArray _ _ ** _) hEnd => do
-             hDrop <- assertRight "drop arr4" (dropVal VDFull arr hEnd)
+             hDrop <- assertOk "drop arr4" (dropVal VDFull arr hEnd)
              assertEq "array_build(4) 0 leaks" 0 hDrop.liveAllocCount
-           _ => Left "FAIL: array_build(4) failed"
+           _ => Left (Broken "array_build(4) failed")
 
   (outArr0, r27) <- execute "array_build(0)" PhPostDefunc (lowerToArena fnBuildDoubled) [mkVBits W64 Signed 0] emptyHeap
   r28 <- case outArr0 of
            OutReturned arr@(TArray _ _ ** _) hEnd => do
-             hDrop <- assertRight "drop arr0" (dropVal VDFull arr hEnd)
+             hDrop <- assertOk "drop arr0" (dropVal VDFull arr hEnd)
              assertEq "array_build(0) 0 leaks" 0 hDrop.liveAllocCount
-           _ => Left "FAIL: array_build(0) failed"
+           _ => Left (Broken "array_build(0) failed")
 
   (OutReturned base hV0, _) <- execute "array_build(6)" PhPostDefunc (lowerToArena fnBuildDoubled) [mkVBits W64 Signed 6] emptyHeap
-    | _ => Left "FAIL: array_build(6) failed"
+    | _ => Left (Broken "array_build(6) failed")
   (outView, r29) <- execute "strided_view(2)" PhPostDefunc (lowerToArena fnStridedViewLookup) [base, mkVBits W64 Signed 2] hV0
   r30 <- case outView of
-           OutReturned (_ ** VBits W64 Signed x) hEnd =>
-             if rawBits x == 10 then do
-               hDrop <- assertRight "drop view base" (dropVal VDFull base hEnd)
-               assertEq "strided_view(2) == 10 & 0 leaks" 0 hDrop.liveAllocCount
-             else Left ("FAIL: strided_view(2) returned " ++ show (rawBits x))
-           _ => Left "FAIL: strided_view(2) failed"
+           OutReturned (_ ** VBits W64 Signed x) hEnd => do
+             hDrop <- assertOk "drop view base" (dropVal VDFull base hEnd)
+             assertEq "strided_view(2) == 10 & 0 leaks" (10, 0) (rawBits x, hDrop.liveAllocCount)
+           _ => Left (Broken "strided_view(2) failed")
   Right [r23, r24, r25, r26, r27, r28, r29, r30]
 
-checkMemoAndStrings : Either String (List String)
+checkMemoAndStrings : Tested (List String)
 checkMemoAndStrings = do
   delayed <- checked "memo" PhPreDefunc [] (lowerToArena fnMemo)
   m <- compile [] delayed
   outMemo <- invoke m [mkVBits W64 Signed 32] emptyHeap
   r31 <- case outMemo of
     OutReturned (_ ** VBits W64 Signed x) hEnd =>
-      if rawBits x == 42 then
-        assertEq "suspension lowered, returned 42 and released" (False, 0)
-          (any (\n => elem n.op [OpMemoForce, OpMemoDelay]) (concatMap (.nodes) m.fns), hEnd.liveAllocCount)
-      else Left ("FAIL: lowered memo returned " ++ show (rawBits x))
-    _ => Left "FAIL: lowered memo did not return 42"
+      assertEq "suspension lowered, returned 42 and released" (42, False, 0)
+        (rawBits x, any (\n => elem n.op [OpMemoForce, OpMemoDelay]) (concatMap (.nodes) m.fns), hEnd.liveAllocCount)
+    _ => Left (Broken "lowered memo did not return 42")
   let (busyAddr, busy) = allocMemo {t = i64} Forcing emptyHeap
   (outBusy, _) <- execute "force_busy" PhPreDefunc forceBusy [(_ ** VMemo busyAddr)] busy
   r32 <- case outBusy of
     OutCrashed CrashSuspensionForcedItself _ _ => Right "PASS: recursive force rejected"
-    _ => Left "FAIL: recursive force did not crash"
+    _ => Left (Broken "recursive force did not crash")
 
   (outStr, r33) <- execute "build_greeting" PhPostMemory (lowerToArena fnBuildGreeting) [mkVBits W64 Signed 7] emptyHeap
   r34 <- case outStr of
            OutReturned v hEnd => assertEq "str_put, 0 leaks" ((_ ** VStr (unpack "count=7!")), 0) (v, hEnd.liveAllocCount)
-           _ => Left "FAIL: build_greeting failed"
+           _ => Left (Broken "build_greeting failed")
 
   Right [r31, r32, r33, r34]
 
-checkSharing : Either String (List String)
+checkSharing : Tested (List String)
 checkSharing = do
   let gCons = lowerToArena fnScopedConsDemo
-  _ <- assertRight "verify scoped_cons_demo" (verifyFn PhPostDefunc exampleTypeEnv [] [] gCons)
+  _ <- assertOk "verify scoped_cons_demo" (verifyFn PhPostDefunc exampleTypeEnv [] [] gCons)
   let rootAlus = filter (\n => n.op == OpAlu && n.home == gCons.root) gCons.nodes
   let armAlus  = filter (\n => n.op == OpAlu && n.home /= gCons.root) gCons.nodes
   let f64Csts  = filter (\n => n.op == OpConst && n.ty == TF64) gCons.nodes
@@ -435,7 +421,7 @@ checkSharing = do
   r42 <- assertEq "same-scope CON NEVER conses (stays 2 nodes)" 2 (length conNodes)
   Right [r39, r40, r41, r42]
 
-checkUpdates : Either String (List String)
+checkUpdates : Tested (List String)
 checkUpdates = do
   let (cElem, hUp0) = allocCell 1 1 [mkVBits W64 Signed 5, (_ ** VPlain 1 0 [])] emptyHeap
   let (arrUp, hUp1) = allocArray {e = TSum 1} [VCell cElem] hUp0
@@ -443,16 +429,15 @@ checkUpdates = do
   r44 <- case outUpd of
            OutReturned arr@(_ ** VArray _ _) hEnd => do
              _ <- assertEq "array_update 0 new allocs" hUp1.allocsMade hEnd.allocsMade
-             hDrop <- assertRight "drop updated arr" (dropVal VDFull arr hEnd)
+             hDrop <- assertOk "drop updated arr" (dropVal VDFull arr hEnd)
              assertEq "array_update 0 leaks" 0 hDrop.liveAllocCount
-           _ => Left "FAIL: array_update failed"
+           _ => Left (Broken "array_update failed")
 
   (outRed, r45) <- execute "reduce(5)" PhPostArrays (lowerToArena fnReduceSum) [mkVBits W64 Signed 5] emptyHeap
   r46 <- case outRed of
            OutReturned (_ ** VBits W64 Signed x) hEnd =>
-             if rawBits x == 10 then assertEq "reduce(5) == 10 & 0 leaks" 0 hEnd.liveAllocCount
-             else Left ("FAIL: reduce(5) returned " ++ show (rawBits x))
-           _ => Left "FAIL: reduce(5) failed"
+             assertEq "reduce(5) == 10 & 0 leaks" (10, 0) (rawBits x, hEnd.liveAllocCount)
+           _ => Left (Broken "reduce(5) failed")
 
   let (cOld, hEx0) = allocCell 1 1 [mkVBits W64 Signed 1, (_ ** VPlain 1 0 [])] emptyHeap
   let (cNew, hEx1) = allocCell 1 1 [mkVBits W64 Signed 2, (_ ** VPlain 1 0 [])] hEx0
@@ -460,16 +445,15 @@ checkUpdates = do
   (outEx, r47) <- execute "exchange_slot" PhPostMemory fnExchangeSlot [(TLArray 1 (TSum 1) ** VArray OfArray arrEx), mkVBits W64 Signed 0, (TSum 1 ** VCell cNew)] hEx2
   r48 <- case outEx of
            OutReturned arr@(_ ** VArray _ _) hEnd => do
-             hDrop <- assertRight "drop exchanged arr" (dropVal VDFull arr hEnd)
+             hDrop <- assertOk "drop exchanged arr" (dropVal VDFull arr hEnd)
              assertEq "exchange + explicit drop 0 leaks" 0 hDrop.liveAllocCount
-           _ => Left "FAIL: exchange failed"
+           _ => Left (Broken "exchange failed")
 
   (outFr, r49) <- execute "frame_roundtrip" PhPostFrames (lowerToArena fnFrameRoundtrip) [mkVBits W64 Signed 777] emptyHeap
   r50 <- case outFr of
            OutReturned (_ ** VBits W64 Signed x) hEnd =>
-             if rawBits x == 777 then assertEq "frame_op stack empty after pop" 0 (length hEnd.frames)
-             else Left ("FAIL: frame_roundtrip returned " ++ show (rawBits x))
-           _ => Left "FAIL: frame_roundtrip failed"
+             assertEq "frame_op stack empty after pop" (777, 0) (rawBits x, length hEnd.frames)
+           _ => Left (Broken "frame_roundtrip failed")
 
   lam <- checked "lambda" PhPreDefunc exampleClosEnv (lowerToArena fnLambdaCapture)
   program <- compile exampleClosEnv lam
@@ -479,16 +463,15 @@ checkUpdates = do
   r51c <- case outApart of
             OutReturned (_ ** VBits W64 Signed x) hEnd =>
               assertEq "isolated regions keep their own constants" (39, 0) (rawBits x, hEnd.liveAllocCount)
-            _ => Left "FAIL: isolated_outer_const failed"
+            _ => Left (Broken "isolated_outer_const failed")
   outLam <- invoke program [mkVBits W64 Signed 19, mkVBits W64 Signed 23] emptyHeap
   r51b <- case outLam of
             OutReturned (_ ** VBits W64 Signed x) hEnd =>
-              if rawBits x == 42 then assertEq "lowered LAMBDA + APPLY == 42 & 0 leaks" 0 hEnd.liveAllocCount
-              else Left ("FAIL: lambda_capture returned " ++ show (rawBits x))
-            _ => Left "FAIL: lambda_capture failed"
+              assertEq "lowered LAMBDA + APPLY == 42 & 0 leaks" (42, 0) (rawBits x, hEnd.liveAllocCount)
+            _ => Left (Broken "lambda_capture failed")
   Right [r43, r44, r45, r46, r47, r48, r49, r50, r51, r51b, r51c]
 
-checkRewrites : Either String (List String)
+checkRewrites : Tested (List String)
 checkRewrites = do
   let g = lowerToArena fnConstFoldTarget
       replay = \name => let f = { fnName := name } g
@@ -499,11 +482,11 @@ checkRewrites = do
              (ErrUnboundPlacement "idris_batch_0") (replay "idris_batch_0")
   home <- assertLeftEq "a retired home symbol cannot dispatch or fall back"
             (ErrUnboundPlacement "idris_at_home_1") (replay "idris_at_home_1")
-  _ <- assertRight "user names containing placement text remain ordinary" (replay "idr_idris_batch_0")
+  _ <- assertOk "user names containing placement text remain ordinary" (replay "idr_idris_batch_0")
   m <- compile [] g
   out <- invoke m [mkVBits W64 Signed 9] emptyHeap
   OutReturned (_ ** VBits W64 Signed x) _ <- pure out
-    | _ => Left "FAIL: expected folded 42"
+    | _ => Left (Broken "expected folded 42")
   _ <- assertEq "folded value == 42" 42 (rawBits x)
   r53 <- assertEq "constant selection eliminates ALU and control" False
     (any (\n => elem n.op [OpAlu, OpSwitch]) (concatMap (.nodes) m.fns))
@@ -517,11 +500,11 @@ checkRewrites = do
   Right [batch, home, r53, r53b, r54]
 
 reject : {0 ph : Phase} -> {0 tenv : TypeEnv} -> {0 cenv : ClosEnv} -> {0 sigs : List FnSig} ->
-         String -> VerifyError -> Either VerifyError (VerifiedFn ph tenv cenv sigs) -> Either String String
+         String -> VerifyError -> Either VerifyError (VerifiedFn ph tenv cenv sigs) -> Tested String
 reject label err (Left (ErrInFunction _ why)) = assertEq label err why
 reject label err other = assertLeftEq label err other
 
-checkStructure : Either String (List String)
+checkStructure : Tested (List String)
 checkStructure = do
   -- Link all declarations while isolating each structural error.
   let vEnv = UOp.Examples.exampleTypeEnv
@@ -545,7 +528,7 @@ checkStructure = do
 ||| are issued and distinct, and the entry and every callee are among them. Its
 ||| names alone make a file, which has no ids: that is read exactly when the names
 ||| are distinct and hold the entry and every callee. An id is then a place.
-checkLinkage : Either String (List String)
+checkLinkage : Tested (List String)
 checkLinkage = do
   let calls = [(fn, callee) | fn <- ids, callee <- ids]
   traverse_ judge [(entry, end, rows) | end <- [0..3], entry <- ids, n <- the (List Nat) [0..3], rows <- traverse (const calls) (replicate n ())]
@@ -571,7 +554,7 @@ checkLinkage = do
       in uirModMagic ++ encodeFnRef names entry ++ encodeList encodeSumDecl [] ++ encodeList encodeClosSig []
            ++ encodeList (\(fn, callee) => encodeFnBody names (graph fn fn callee)) rows
 
-    judge : (FnId, Nat, List (FnId, FnId)) -> Either String ()
+    judge : (FnId, Nat, List (FnId, FnId)) -> Tested ()
     judge (entry, end, rows) =
       let names = map fst rows
           whole = nub names == names && all (\fn => elem fn names) (entry :: map snd rows)
@@ -580,9 +563,9 @@ checkLinkage = do
           read = numberedBy (\fn => idAt (length (takeWhile (/= fn) names))) (boundAt (length rows))
       in unless (isRight (verifyModule PhPostTRMC noImports (numberedBy id (boundAt end))) == linked
                  && either (const Nothing) Just (decodeModule (file entry rows)) == (if whole then Just read else Nothing)) $
-           Left ("FAIL: linkage of entry " ++ show entry ++ ", end " ++ show end ++ ", calls " ++ show rows)
+           Left (Broken ("linkage of entry " ++ show entry ++ ", end " ++ show end ++ ", calls " ++ show rows))
 
-checkOwnership : Either String (List String)
+checkOwnership : Tested (List String)
 checkOwnership = do
   leaked <- owned badPerceusLeakOwned
   twice <- owned (misusedToken (bindNode 2 TUnit 0 [1] (InstDrop DropMaybeToken)))
@@ -594,7 +577,7 @@ checkOwnership = do
             assertLeftEq "reject release of borrow" (ErrOwnershipInFunction "release_borrow" (ErrConsumeBorrowed 0)) borrowed,
             assertLeftEq "reject copy of token" (ErrInFunction "token" (ErrTypeMismatch 2 (TCRDupStrictlyLinear TReuseTok))) (checkLinked PhPostMemory noImports linearMod)]
 
-checkLebCases : List (Nat, Nat) -> Either String String
+checkLebCases : List (Nat, Nat) -> Tested String
 checkLebCases [] = Right "PASS: compact LEB128 exact byte lengths & round-trips (0..2^21)"
 checkLebCases ((n, expLen) :: rest) = do
   let enc = encodeNat n
@@ -602,14 +585,14 @@ checkLebCases ((n, expLen) :: rest) = do
   _ <- assertEq ("LEB128 rt(" ++ show n ++ ")") (Right (n, [0x42])) (decodeNat (enc ++ [0x42]))
   checkLebCases rest
 
-checkIntWireCases : List Integer -> Either String String
+checkIntWireCases : List Integer -> Tested String
 checkIntWireCases [] = Right "PASS: arbitrary-precision signed Integer wire round-trips"
 checkIntWireCases (n :: rest) = do
   _ <- assertEq ("int wire rt(" ++ show n ++ ")") (Right (n, [0x99])) (decodeInteger (encodeInteger n ++ [0x99]))
   checkIntWireCases rest
 
 
-checkWire : Either String (List String)
+checkWire : Tested (List String)
 checkWire = do
   let lebCases : List (Nat, Nat)
       lebCases = [(0, 1), (1, 1), (127, 1), (128, 2), (16383, 2), (16384, 3), (2097151, 3), (2097152, 4)]
@@ -642,9 +625,9 @@ checkWire = do
              True (parentFirst && escOk)
 
   let sampleMod = { sums := sums } $ kernelModule fnHello [lowerToArena fnKeepOddTRMC, lowerToArena fnUpdateHeadFBIP]
-  modDec <- assertRight "UIRModule wire decode" (decodeVerifiedModule PhPostTRMC noImports (encodeModule sampleMod))
+  modDec <- assertOk "UIRModule wire decode" (decodeVerifiedModule PhPostTRMC noImports (encodeModule sampleMod))
   r72e <- assertEq "UIRModule verified wire round trip" True (sampleMod == modDec.mod)
-  _ <- assertRight "constants at the edges of their types are read back as written" $
+  _ <- assertOk "constants at the edges of their types are read back as written" $
          traverse_ (\c => map (const ()) (wireConstRoundtrip c))
            [ CBig 0, CBig (-1), CBig 18446744073709551616, CBig (-18446744073709551616)
            , CBits W64 Unsigned 18446744073709551615, CF64 0, CF64 0xFFFFFFFFFFFFFFFF, CFin 0xFFFFFFFFFFFFFFFF 0
@@ -656,29 +639,30 @@ checkWire = do
   r72g <- assertEq "Rangeify tile split (tile=32, idx=100) == (3, 4)" (3, 4) (sp.blockIdx, finToNat sp.laneIdx)
   Right [r72a, r72b, r72c, r72d, r72d2, r72d3, r72e, r72f, r72g]
 
-contracts : Either String (List String)
+contracts : Tested (List String)
 contracts = do
   counts <- traverse arithmetic
               [(a, b, f) | a <- [0, 1, -1, 42, 9223372036854775807],
                            b <- [0, 1, -1, 7, -9223372036854775808], f <- [False, True]]
   pure <$> assertEq "200 arithmetic inputs through the physical module" 200 (sum counts)
 
-run : Nat -> List (Lazy (Either String (List String))) -> IO ()
+run : Nat -> List (Lazy (Tested (List String))) -> IO ()
 run count [] = putStrLn ("ALL " ++ show count ++ " UOP CONTRACT CHECKS PASSED")
 run count (group :: groups) = case force group of
-  Left err => do putStrLn err; exitFailure
+  Left err => do printLn err; exitFailure
   Right reports => do
     traverse_ putStrLn reports
     run (count + length reports) groups
 
+covering
 main : IO ()
 main = do
   putStrLn "=== idris-llvm Scoped-Region UOp Kernel Verification ==="
   putStrLn ""
   putStrLn "--- Lowered keep_odd_trmc ---"
   putStr (printFn (lowerToArena fnKeepOddTRMC))
-  Right ok <- runBoundsCheck | Left err => die ("FAIL: UOp core bounds\n" ++ err)
-  putStrLn ok
+  [] <- runBoundsCheck | breaches => die (unlines ("FAIL: what sources may not say" :: map show breaches))
+  putStrLn "PASS: core String and Nat ceilings, and no new text errors in any source"
   run 1
     [Delay checkPrimitives,
      Delay checkHostCalls,
@@ -694,14 +678,14 @@ main = do
      Delay checkWire,
      Delay runHardwareChecks,
      Delay contracts,
-     Delay (mapFst show runPassSuite),
-     Delay (mapFst show runDivConstSuite),
-     Delay (mapFst show runTailTrmcSuite),
-     Delay runScheduleTestSuite,
-     Delay (mapFst show (sequence runContractSuite)),
-     Delay runDequantSimSuite,
-     Delay runRouterSimSuite,
-     Delay runPtxContractSuite,
-     Delay (mapFst show runDropSpecSuite),
-     Delay (mapFst show runSoAUnboxSuite),
-     Delay (mapFst show runScalarSuite)]
+     Delay runPassSuite,
+     Delay runDivConstSuite,
+     Delay runTailTrmcSuite,
+     Delay (mapFst Broken runScheduleTestSuite),
+     Delay (sequence runContractSuite),
+     Delay (mapFst Broken runDequantSimSuite),
+     Delay (mapFst Broken runRouterSimSuite),
+     Delay (mapFst Broken runPtxContractSuite),
+     Delay runDropSpecSuite,
+     Delay runSoAUnboxSuite,
+     Delay runScalarSuite]

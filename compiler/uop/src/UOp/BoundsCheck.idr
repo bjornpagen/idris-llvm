@@ -1,34 +1,28 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Monotonic static ceilings on core UOp String positions, raw Nat tokens,
-||| stringly error/map patterns, and transparent Nat ID aliases.
-||| Ceilings may only move downward as refactors close representation gaps.
+||| What the compiler's sources may not say. The `String` and `Nat` tokens of
+||| the core have ceilings that only move down. No source gives a failure, a key
+||| or an id as bare text or a bare number: each has a type of its own.
 module UOp.BoundsCheck
 
 import Data.Buffer
 import Data.List
 import Data.String
+import System.Directory
 import System.File.Buffer
 import System.File.Error
 
 %default total
 
-public export
-record FileBudget where
-  constructor MkFileBudget
-  path          : String
-  maxStringToks : Nat
-  maxNatToks    : Nat
-  maxStringly   : Nat
-  maxNatAliases : Nat
+export
+data Breach = Unreadable String FileError | Above String String Nat Nat | Holds String Nat String | Settled String
 
-public export
-record FileCounts where
-  constructor MkFileCounts
-  stringToks : Nat
-  natToks    : Nat
-  stringly   : Nat
-  natAliases : Nat
+export
+Show Breach where
+  show (Unreadable path err) = "cannot read " ++ path ++ ": " ++ show err
+  show (Above path word actual cap) = path ++ ": " ++ show actual ++ " " ++ word ++ " tokens, ceiling " ++ show cap
+  show (Holds path line phrase) = path ++ ":" ++ show line ++ ": holds " ++ phrase
+  show (Settled path) = path ++ " holds none of the phrases: take it off the pending list"
 
 stripCodeChars : Bool -> Bool -> List Char -> List Char
 stripCodeChars _ _ [] = []
@@ -43,135 +37,75 @@ stripCodeChars False _ (c :: cs) = c :: stripCodeChars False False cs
 cleanLine : String -> String
 cleanLine s = pack (stripCodeChars False False (unpack s))
 
-isIdentStart : Char -> Bool
-isIdentStart c = isAlpha c || c == '_'
-
-isIdentCont : Char -> Bool
-isIdentCont c = isAlphaNum c || c == '_' || c == '\''
-
 tokensOf : String -> List String
-tokensOf s = go (unpack s) []
-where
-  goIdent : List Char -> List Char -> List String -> List String
-  go : List Char -> List String -> List String
-  go [] acc = reverse acc
-  go (c :: cs) acc =
-    if isIdentStart c then goIdent [c] cs acc
-    else go cs acc
-  goIdent tok [] acc = reverse (pack (reverse tok) :: acc)
-  goIdent tok (c :: cs) acc =
-    if isIdentCont c then goIdent (c :: tok) cs acc
-    else go cs (pack (reverse tok) :: acc)
+tokensOf = words . pack . map (\c => if isAlphaNum c || c == '_' || c == '\'' then c else ' ') . unpack
 
-countSubstr : List Char -> List Char -> Nat
-countSubstr [] _ = 0
-countSubstr _ [] = 0
-countSubstr needle hay@(_ :: rest) =
-  if isPrefixOf needle hay then S (countSubstr needle rest)
-  else countSubstr needle rest
-
-countStringlyLine : String -> Nat
-countStringlyLine line =
-  let cs = unpack line in
-  countSubstr (unpack "Either String") cs
-    + countSubstr (unpack "Maybe String") cs
-    + countSubstr (unpack "SortedMap String") cs
-
-hasEqBetweenAliasAndNat : String -> Bool
-hasEqBetweenAliasAndNat line =
-  let cs = unpack line in
-  (countSubstr (unpack "UOpId = Nat") cs
-     + countSubstr (unpack "RegionId = Nat") cs
-     + countSubstr (unpack "Addr = Nat") cs) > 0
-
-countLine : String -> FileCounts -> FileCounts
-countLine raw acc =
-  let code = cleanLine raw
-      toks = tokensOf code
-      sCnt = length (filter (== "String") toks)
-      nCnt = length (filter (== "Nat") toks)
-      eCnt = countStringlyLine code
-      aCnt = if hasEqBetweenAliasAndNat code then 1 else 0
-  in MkFileCounts
-       (acc.stringToks + sCnt)
-       (acc.natToks + nCnt)
-       (acc.stringly + eCnt)
-       (acc.natAliases + aCnt)
-
-countSource : String -> FileCounts
-countSource src = foldl (flip countLine) (MkFileCounts 0 0 0 0) (lines src)
-
--- Monotonic upper bounds per UOp core file (ratchet down after every refactor wave).
-public export
-coreBudgets : List FileBudget
-coreBudgets =
-  [ MkFileBudget "compiler/uop/src/UOp/Bits.idr"          0   7  0 0
-  , MkFileBudget "compiler/uop/src/UOp/Effects.idr"       2   0  0 0
-  , MkFileBudget "compiler/uop/src/UOp/Types.idr"         3  31  0 0
-  , MkFileBudget "compiler/uop/src/UOp/ExtSym.idr"       15   2  0 0
-  , MkFileBudget "compiler/uop/src/UOp/Module.idr"        0   0  0 0
-  , MkFileBudget "compiler/uop/src/UOp/Op.idr"           18  13  0 0
-  , MkFileBudget "compiler/uop/src/UOp/Typed.idr"         3  25  0 0
-  , MkFileBudget "compiler/uop/src/UOp/Arena.idr"        14 103  0 0
-  , MkFileBudget "compiler/uop/src/UOp/Wire.idr"          2  15  0 0
-  , MkFileBudget "compiler/uop/src/UOp/Codec.idr"        10   2  0 0
-  , MkFileBudget "compiler/uop/src/UOp/Value.idr"         0   3  0 0
-  , MkFileBudget "compiler/uop/src/UOp/Eval.idr"          3  43  0 0
-  , MkFileBudget "compiler/uop/src/UOp/Props.idr"         0   0  0 0
-  , MkFileBudget "compiler/uop/src/UOp/Proofs.idr"        1  27  0 0
-  , MkFileBudget "compiler/uop/src/UOp/LowerProofs.idr"   0   2  0 0
-  , MkFileBudget "compiler/uop/src/UOp/WireProofs.idr"    1   3  0 0
-  , MkFileBudget "compiler/uop/src/UOp/TargetProofs.idr" 10  49  0 0
+-- Each core module with its ceilings for `String` and `Nat`.
+core : List (String, Nat, Nat)
+core =
+  [ ("Bits", 0, 7)
+  , ("Effects", 2, 0)
+  , ("Types", 3, 31)
+  , ("ExtSym", 15, 2)
+  , ("Module", 0, 0)
+  , ("Op", 18, 13)
+  , ("Typed", 3, 25)
+  , ("Arena", 14, 103)
+  , ("Wire", 2, 15)
+  , ("Codec", 10, 2)
+  , ("Value", 0, 3)
+  , ("Eval", 3, 43)
+  , ("Props", 0, 0)
+  , ("Proofs", 1, 27)
+  , ("LowerProofs", 0, 2)
+  , ("WireProofs", 1, 3)
+  , ("TargetProofs", 10, 49)
   ]
 
-checkMetric : String -> String -> Nat -> Nat -> List String
-checkMetric path label actual cap =
-  if actual <= cap then []
-  else [path ++ ": " ++ label ++ " regressed to " ++ show actual ++ " (ceiling " ++ show cap ++ ")"]
+banned : List String
+banned = ["Either String", "Maybe String", "SortedMap String", "UOpId = Nat", "RegionId = Nat", "Addr = Nat"]
 
-readFileTotal : String -> IO (Either FileError String)
-readFileTotal path = do
-  Right buf <- createBufferFromFile path | Left err => pure (Left err)
-  sz <- rawSize buf
-  str <- getString buf 0 sz
-  pure (Right str)
+-- These still pass the errors of the device kernels on as text.
+pending : List String
+pending = map (\name => "compiler/uop/src/UOp/" ++ name ++ ".idr")
+  [ "Emit/GpuCommon", "Emit/LLVM/Contraction", "Emit/LLVM/Module", "Emit/Metal/Expr",
+    "Emit/Metal/Kernel", "Emit/Metal/Mma", "Emit/Metal/Reduce", "Emit/Metal/Types",
+    "Emit/PTX/Alu", "Emit/PTX/BlackwellTest", "Emit/PTX/Kernel", "Emit/PTX/Mma",
+    "Emit/PTX/Reduce", "Emit/PTX/Types", "Schedule/Apply", "Schedule/Contraction",
+    "Schedule/Physical", "Schedule/Test" ]
 
-checkOne : FileBudget -> IO (Either String (FileCounts, FileCounts))
-checkOne b = do
-  Right txt <- readFileTotal b.path
-    | Left err => pure (Left ("cannot read " ++ b.path ++ ": " ++ show err))
-  let actual = countSource txt
-      caps   = MkFileCounts b.maxStringToks b.maxNatToks b.maxStringly b.maxNatAliases
-      errs   = checkMetric b.path "String tokens" actual.stringToks b.maxStringToks
-            ++ checkMetric b.path "Nat tokens" actual.natToks b.maxNatToks
-            ++ checkMetric b.path "Stringly error/map" actual.stringly b.maxStringly
-            ++ checkMetric b.path "Nat ID aliases" actual.natAliases b.maxNatAliases
-  case errs of
-    [] => pure (Right (actual, caps))
-    _  => pure (Left (unlines errs))
+||| The lines of a source without their texts and comments.
+readCode : String -> IO (Either Breach (List String))
+readCode path = do
+  Right buf <- createBufferFromFile path | Left err => pure (Left (Unreadable path err))
+  Right . map cleanLine . lines <$> getString buf 0 !(rawSize buf)
 
-addCounts : FileCounts -> FileCounts -> FileCounts
-addCounts a b =
-  MkFileCounts
-    (a.stringToks + b.stringToks)
-    (a.natToks + b.natToks)
-    (a.stringly + b.stringly)
-    (a.natAliases + b.natAliases)
+checkCore : (String, Nat, Nat) -> IO (List Breach)
+checkCore (name, strings, nats) = do
+  let path = "compiler/uop/src/UOp/" ++ name ++ ".idr"
+  Right code <- readCode path | Left err => pure [err]
+  let toks = concatMap tokensOf code
+  pure [Above path word n cap | (word, cap) <- [("String", strings), ("Nat", nats)], let n = count (== word) toks, n > cap]
 
-checkAll : List FileBudget -> FileCounts -> FileCounts -> List String -> IO (Either String String)
-checkAll [] totAct totCap [] =
-  pure (Right ("PASS: UOp core String/Nat-ID bounds | String="
-    ++ show totAct.stringToks ++ "/" ++ show totCap.stringToks
-    ++ ", Nat=" ++ show totAct.natToks ++ "/" ++ show totCap.natToks
-    ++ ", StringlyErrMap=" ++ show totAct.stringly ++ "/" ++ show totCap.stringly
-    ++ ", NatAliases=" ++ show totAct.natAliases ++ "/" ++ show totCap.natAliases))
-checkAll [] _ _ errs = pure (Left (unlines (reverse errs)))
-checkAll (b :: bs) totAct totCap errs = do
-  res <- checkOne b
-  case res of
-    Left err => checkAll bs totAct totCap (err :: errs)
-    Right (a, c) => checkAll bs (addCounts totAct a) (addCounts totCap c) errs
+phrasesIn : String -> List String -> List Breach
+phrasesIn path code = [Holds path n phrase | (n, line) <- zip [1 .. length code] code, phrase <- banned, isInfixOf phrase line]
 
-export
-runBoundsCheck : IO (Either String String)
-runBoundsCheck = checkAll coreBudgets (MkFileCounts 0 0 0 0) (MkFileCounts 0 0 0 0) []
+covering
+checkTree : String -> IO (List Breach)
+checkTree path =
+  if isSuffixOf ".idr" path then do
+    Right code <- readCode path | Left err => pure [err]
+    pure $ case (phrasesIn path code, elem path pending) of
+      (found, False) => found
+      ([], True)     => [Settled path]
+      (_ :: _, True) => []
+  else do
+    Right names <- listDir path | Left err => pure [Unreadable path err]
+    concat <$> traverse (\name => checkTree (path ++ "/" ++ name)) names
+
+export covering
+runBoundsCheck : IO (List Breach)
+runBoundsCheck = do
+  counted <- traverse checkCore core
+  searched <- traverse checkTree ["compiler/uop/src", "compiler/front/src"]
+  pure (concat counted ++ concat searched)
