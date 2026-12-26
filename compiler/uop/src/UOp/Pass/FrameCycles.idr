@@ -194,9 +194,8 @@ canAccumulateInLlvm lays ty = case ty of
     Nothing => False
   _ => True
 
-buildFastWorker : LayoutTable -> FnGraph -> SccMember -> SM.SortedMap FnId FnId -> Maybe FnGraph
-buildFastWorker layouts source m fastMap = do
-  fast <- m.fast
+buildFastWorker : LayoutTable -> FnGraph -> SccMember -> NativeEntry -> SM.SortedMap FnId SccMember -> Maybe FnGraph
+buildFastWorker layouts source m own members = do
   oldRoot <- fastRootRegion source
   let ([bId, swId, slowCallId, slowRetId, oneId, decId], capN) = allotAll 6 (definitionCapacity source)
       ([rEntry, rSlow], _) = allotAll 2 (regionCapacity source)
@@ -223,31 +222,27 @@ buildFastWorker layouts source m fastMap = do
           in (MkRegionNode rSlow (Just rEntry) RgnSwitchArm [] [] [] slowCallId, [tNd])
       oneNode = (mkPureNode oneId (TInt W32 Unsigned) rBody [] (InstConst (CBits W32 Unsigned 1))).node
       decNode = (mkPureNode decId (TInt W32 Unsigned) rBody [bId, oneId] (InstAlu AluSub)).node
-      usesDec = any (\nd => case directCall nd of
-        Just (MkCallTarget TailCall fn)   => avoidMustTail && isJust (SM.lookup fn fastMap)
-        Just (MkCallTarget DirectCall fn) => isJust (SM.lookup fn fastMap)
-        Nothing => False) source.nodes
+      -- A call that keeps this frame pays one unit. A transfer hands on the rest.
+      callee : UOpId -> FnId -> List UOpId -> (FnId, List UOpId)
+      callee budget fn args = case SM.lookup fn members >>= (.fast) of
+        Just peer => if peer.group == own.group then (peer.worker, args ++ [budget]) else (fn, args)
+        Nothing => (fn, args)
       goNodes : Bound Definitions -> List UOpNode -> List UOpNode -> SM.SortedMap UOpId UOpId ->
                 (List UOpNode, SM.SortedMap UOpId UOpId)
       goNodes _ [] acc terms = (reverse acc, terms)
       goNodes nxt (nd :: rest) acc terms = case nd.instr of
-        InstCall fn => case SM.lookup fn fastMap of
-          Just worker => goNodes nxt rest (retargetCall nd worker (nd.src ++ [decId]) :: acc) terms
-          Nothing => goNodes nxt rest (nd :: acc) terms
+        InstCall fn => goNodes nxt rest (uncurry (retargetCall nd) (callee decId fn nd.src) :: acc) terms
         InstTailCall fn =>
           if avoidMustTail then
             let (call, next) = allot nxt
-                (callee, args) = case SM.lookup fn fastMap of
-                  Just worker => (worker, nd.src ++ [decId])
-                  Nothing => (fn, nd.src)
-                cNd = (mkStmtNode call source.retTy nd.home args (InstCall callee) {result = Refl}).node
+                (target, args) = callee decId fn nd.src
+                cNd = (mkStmtNode call source.retTy nd.home args (InstCall target) {result = Refl}).node
                 rNd = (mkTermNode nd.nodeId nd.home [call] InstReturn).node
             in goNodes next rest (rNd :: cNd :: acc) (SM.insert nd.nodeId call terms)
-          else case SM.lookup fn fastMap of
-            Just worker => goNodes nxt rest (retargetCall nd worker (nd.src ++ [bId]) :: acc) terms
-            Nothing => goNodes nxt rest (nd :: acc) terms
+          else goNodes nxt rest (uncurry (retargetCall nd) (callee bId fn nd.src) :: acc) terms
         _ => goNodes nxt rest (nd :: acc) terms
       (bodyNodes, termCalls) := goNodes capN source.nodes [] SM.empty
+      usesDec = any (elem decId . (.src)) bodyNodes
       rewriteRgn : RegionNode -> RegionNode
       rewriteRgn rn =
         let rn1 = case SM.lookup rn.term termCalls of
@@ -259,7 +254,7 @@ buildFastWorker layouts source m fastMap = do
       extra = if usesDec
                 then (swNode :: slowNodes) ++ [oneNode, decNode]
                 else swNode :: slowNodes
-  Just (MkFnGraph fast (m.name ++ "__fast") source.retTy rEntry (extra ++ bodyNodes)
+  Just (MkFnGraph own.worker (m.name ++ "__fast") source.retTy rEntry (extra ++ bodyNodes)
                   (entryRgn :: slowRgn :: map rewriteRgn source.regions))
 
 -- 2. Pure single-region continuation inlining directly into return dispatcher switch arm
@@ -303,7 +298,7 @@ buildRetDispatcherST group fns arms evidence = do
   entries <- map reverse (readSTRef group.callers)
   forEachST entries (\(Element m _) => do
     (wrapper, call, loads) <- buildEntryWrapperST m
-    whenJustST m.fast (\fast => insertST fns m.self (plain !(buildFastTrampolineST m fast)))
+    whenJustST m.fast (\native => insertST fns m.self (plain !(buildFastTrampolineST m native.worker)))
     insertST fns m.overflow (plain wrapper)
     _ <- pushSTVec evidence (initialActivation group.dispatcher rSent result vVal stores m.overflow m.self call loads)
     pure ())
@@ -545,47 +540,40 @@ installST add index next (Resume row cont rest) = do
   add cont.body
   installST add index (S next) rest
 
--- These members call each other's fast workers.
-shareFast : STRef s (Bound Functions) -> STMap FnId s (SM.SortedMap FnId FnId) -> List FnId -> ST s ()
-shareFast next fastPlan fns = do
-  workers <- SM.fromList <$> mapListST (\fn => map (fn,) (allotST next)) fns
-  forEachST fns (\fn => insertST fastPlan fn workers)
+-- The members that can run on the native stack, by the cycles among them.
+-- Each gets a countdown-bounded worker. Its calls out of the group reach
+-- a trampoline with a budget of its own or a framed-only sentinel wrapper,
+-- which never re-enters a trampoline or a worker.
+nativeEntriesST : STRef s (Bound Functions) -> List FnGraph -> ST s (SM.SortedMap FnId NativeEntry)
+nativeEntriesST next cycle = do
+  let eligible = filter canRunNativeFast cycle
+      place = SM.fromList (map (\(i, g) => (g.fnId, i)) (indexFrom 0 eligible))
+  adj <- newSTIdTable (length eligible) (the (List Nat) [])
+  groups <- newSTIdTable (length eligible) (the (Maybe Nat) Nothing)
+  forEachST (indexFrom 0 eligible) (\(i, g) =>
+    writeIdTable adj i (mapMaybe (\ct => SM.lookup ct.callee place) (mapMaybe directCall g.nodes)))
+  forEachST (indexFrom 0 !(strongComponentsST adj)) (\(k, comp) => forEachST comp (\i => do
+    peers <- readIdTable adj i
+    whenST (length comp > 1 || maybe False (elem i) peers) (writeIdTable groups i (Just k))))
+  SM.fromList . catMaybes <$> mapListST (\(i, g) => do
+    Just (Just k) <- readIdTable groups i | _ => pure Nothing
+    worker <- allotST next
+    pure (Just (g.fnId, InGroup worker k))) (indexFrom 0 eligible)
 
 -- Every member arrives with its original body and the credits of its calls.
--- Components are disjoint, so all of them write to one `fastPlan`.
 lowerCyclicSccST : Nat -> (layouts : LayoutTable) -> List (g : FnGraph ** CallCredits layouts g) ->
-                   STMap FnId s (SM.SortedMap FnId FnId) -> STRef s (Bound Functions) -> STMap FnId s Fragment -> STRef s (List (FnId, FrameRole)) -> STVec s Activation ->
+                   STRef s (Bound Functions) -> STMap FnId s Fragment -> STRef s (List (FnId, FrameRole)) -> STVec s Activation ->
                    ST s (Either FrameError Nat)
-lowerCyclicSccST sccId layouts cycle fastPlan next fns roles evidence = do
+lowerCyclicSccST sccId layouts cycle next fns roles evidence = do
   results   <- newSTVec 4
   registry  <- newSTRef SM.empty
-  -- Compute per-member bounded native-stack fast workers. When every member of
-  -- the SCC qualifies, one shared fast subgraph covers all of them. When an SCC
-  -- mixes fast-eligible and framed-only members, partition the fast-eligible
-  -- subset into its own Tarjan SCCs: each cyclic subcomponent gets a closed
-  -- countdown-bounded fast graph whose outgoing calls target either downstream
-  -- trampolines (constant budget) or framed-only sentinel wrappers (which never
-  -- re-enter any trampoline or fast worker).
-  let eligible = filter canRunNativeFast (map (\(source ** _) => source) cycle)
-  if length eligible == length cycle
-    then shareFast next fastPlan (map (.fnId) eligible)
-    else do
-      let place = SM.fromList (map (\(i, g) => (g.fnId, i)) (indexFrom 0 eligible))
-      ids <- fromListSTVec (map (.fnId) eligible)
-      adj <- newSTIdTable (length eligible) (the (List Nat) [])
-      forEachST (indexFrom 0 eligible) (\(i, g) =>
-        writeIdTable adj i (mapMaybe (\ct => SM.lookup ct.callee place) (mapMaybe directCall g.nodes)))
-      forEachST !(strongComponentsST adj) (\comp => do
-        cyclic <- case comp of
-          [i] => maybe False (elem i) <$> readIdTable adj i
-          _   => pure True
-        whenST cyclic (mapListST (readSTVec ids) comp >>= shareFast next fastPlan . catMaybes))
+  native <- nativeEntriesST next (map (\(source ** _) => source) cycle)
   Right members <- mapCheckedST (\paid@(fg ** _) => do
     framed <- allotST next
     (frPeeled, mInit) <- peelAccumLoopInPlaceST ({ fnId := framed, fnName $= (++ "__fr"), retTy := TUnit } fg)
     Just group <- ensureResultST sccId next layouts results registry fg.retTy
       | Nothing => pure (Left (FrameTooWide fg.fnName))
-    fast <- map (>>= SM.lookup fg.fnId) (lookupST fastPlan fg.fnId)
+    let fast = SM.lookup fg.fnId native
     overflow <- maybe (pure fg.fnId) (const (allotST next)) fast
     let entry : Entry group.dispatcher group.reply
         entry = Element (MkSccMember fg.fnId fg.fnName framed overflow fast fg.params group.reply group.dispatcher mInit)
@@ -623,8 +611,8 @@ lowerCyclicSccST sccId layouts cycle fastPlan next fns roles evidence = do
     map Right (insertST fns group.dispatcher disp)) rows | Left err => pure (Left err)
   -- Emit bounded-depth native-stack fast workers after the sentinel wrappers.
   Right _ <- mapCheckedST (\(mem, _, (source ** _)) => do
-    Just workers <- lookupST fastPlan mem.self | Nothing => pure (Right ())
-    let Just fw = buildFastWorker layouts source mem workers
+    let Just own = mem.fast | Nothing => pure (Right ())
+    let Just fw = buildFastWorker layouts source mem own memMap
       | Nothing => pure (Left (BrokenFrame mem.name (ErrMissingRegion source.root)))
     map Right (insertST fns fw.fnId (plain fw))) members | Left err => pure (Left err)
   -- A shared join can duplicate a physical save, but all copies resolve
@@ -649,7 +637,6 @@ runFrameCyclePlanningWithStats mod0 layouts counted = runST (\s => do
   fns          <- fromListNatMap {s} end (map (\f => (f.fnId, plain f)) mod0.fns)
   sources      <- fromListNatMap end (map (\paid@(g ** _) => (g.fnId, paid)) (countedRows counted))
   next         <- newSTRef end
-  fastPlan     <- newSTTable end
   roles        <- newSTRef []
   evidence     <- newSTVec 4
   cyclesRef    <- newSTRef (the Nat 0)
@@ -658,7 +645,7 @@ runFrameCyclePlanningWithStats mod0 layouts counted = runST (\s => do
     Right cycle <- mapCheckedST (orMissing MissingMember (lookupST sources)) scc
       | Left err => pure (Left err)
     sccId <- readSTRef cyclesRef
-    Right added <- lowerCyclicSccST sccId layouts cycle fastPlan next fns roles evidence
+    Right added <- lowerCyclicSccST sccId layouts cycle next fns roles evidence
       | Left err => pure (Left err)
     writeSTRef cyclesRef (S sccId)
     map Right (modifySTRef opsRef (+ added))) (frameGroups counted) | Left err => pure (Left err)

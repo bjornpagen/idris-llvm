@@ -149,6 +149,13 @@ export
 resultType : ResultFrame -> Ty
 resultType = resultTy
 
+-- Members with the same group call each other's native workers.
+public export
+record NativeEntry where
+  constructor InGroup
+  worker : FnId
+  group  : Nat
+
 -- Frame-cycle SCC metadata & continuation records
 
 public export
@@ -158,7 +165,7 @@ record SccMember where
   name       : String
   framed     : FnId
   overflow   : FnId
-  fast       : Maybe FnId
+  fast       : Maybe NativeEntry
   origParams : List (Ty, OwnershipMode)
   result     : ResultFrame
   dispatcher : FnId
