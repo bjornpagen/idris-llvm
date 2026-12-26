@@ -51,9 +51,17 @@ step() {
 }
 
 # A goal is told once the file is read, so a type defined after the hole is
-# known, though only the hole's own namespace may look into it.
+# known, though only the hole's own namespace may look into it. What `_` stands
+# for under a binder is found while a type's open names are being bound, and a
+# goal it stands for is no such name: it is told, or it would prove Z = S Z.
 printf '%s\n' 'module Main' 'namespace Inner' '  Size : Type' '  early : Size' '  early = ?whole' \
-  '  Size = Nat' '  middle : Nat' '  middle = 1' 'main : IO ()' 'main = pure ()' > "$tmp/Main.idr"
+  '  Size = Nat' '  middle : Nat' '  middle = 1' '%default total' \
+  'data At : (0 _ : Void) -> Type' 'Any : {0 n : Void} -> Type' 'Any {n} = At n' \
+  'right : (w : At ?onRight) -> (f : Nat -> At _) -> f 3 = w -> Nat' \
+  'left : (w : At ?onLeft) -> (f : Nat -> At _) -> w = f 3 -> Nat' \
+  'omitted : (w : At ?leftOut) -> (f : Nat -> Any) -> f 3 = w -> Nat' \
+  '0 wrong : Z = S Z' 'wrong = void Main.onRight' 'main : IO ()' 'main = pure () where' \
+  '  inner : (w : At ?within) -> (f : Nat -> At _) -> f 3 = w -> Nat' > "$tmp/Main.idr"
 compile --prefix "$prefix" --check "$tmp/Main.idr" | grep '^?'
 
 for variant in direct via-same; do
