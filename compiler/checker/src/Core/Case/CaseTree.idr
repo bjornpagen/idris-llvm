@@ -78,47 +78,31 @@ plainArrow : RigCount -> PiInfo ty -> Bool
 plainArrow r Explicit = r == top
 plainArrow _ _ = False
 
--- A case tree with `con` applied to each constructor's name and `term` to each
--- term, given what is known of the scope the term is in: `at` of the tree's
--- own, taken `under` the variables an alternative binds. The tree's shape is
--- kept. The alternatives are in a list of their own, so that every recursive
--- call is on a part of its argument.
+-- The term's index already includes the names bound by its alternatives.
+-- Traverse the alternatives separately so every call is on a subtree.
 mutual
   export
-  traverseTree : Applicative f => {0 at : Scoped} ->
-                 (under : forall vs . (args : List Name) -> at vs -> at (args ++ vs)) ->
-                 (con : Name -> f Name) -> (term : forall vs . at vs -> t vs -> f (u vs)) ->
-                 at vars -> CaseTree' t vars -> f (CaseTree' u vars)
-  traverseTree under con term s (Case {name} idx p scTy alts)
-      = Case {name} idx p <$> term s scTy <*> traverseAlts under con term s alts
-  traverseTree under con term s (STerm i x) = STerm i <$> term s x
-  traverseTree under con term s Unmatched = pure Unmatched
-  traverseTree under con term s Impossible = pure Impossible
+  traverseTerms : Applicative f => (con : Name -> f Name) -> (term : forall vs . t vs -> f (u vs)) ->
+                  CaseTree' t vars -> f (CaseTree' u vars)
+  traverseTerms con term (Case {name} idx p scTy alts)
+      = Case {name} idx p <$> term scTy <*> traverseAlts con term alts
+  traverseTerms con term (STerm i x) = STerm i <$> term x
+  traverseTerms con term Unmatched = pure Unmatched
+  traverseTerms con term Impossible = pure Impossible
 
-  traverseAlts : Applicative f => {0 at : Scoped} ->
-                 (under : forall vs . (args : List Name) -> at vs -> at (args ++ vs)) ->
-                 (con : Name -> f Name) -> (term : forall vs . at vs -> t vs -> f (u vs)) ->
-                 at vars -> List (CaseAlt' t vars) -> f (List (CaseAlt' u vars))
-  traverseAlts under con term s [] = pure []
-  traverseAlts under con term s (alt :: alts)
-      = (::) <$> traverseAlt under con term s alt <*> traverseAlts under con term s alts
+  traverseAlts : Applicative f => (Name -> f Name) -> (forall vs . t vs -> f (u vs)) ->
+                 List (CaseAlt' t vars) -> f (List (CaseAlt' u vars))
+  traverseAlts con term [] = pure []
+  traverseAlts con term (alt :: alts)
+      = (::) <$> traverseAlt con term alt <*> traverseAlts con term alts
 
-  traverseAlt : Applicative f => {0 at : Scoped} ->
-                (under : forall vs . (args : List Name) -> at vs -> at (args ++ vs)) ->
-                (con : Name -> f Name) -> (term : forall vs . at vs -> t vs -> f (u vs)) ->
-                at vars -> CaseAlt' t vars -> f (CaseAlt' u vars)
-  traverseAlt under con term s (ConCase n tag args sc)
-      = (\sc', n' => ConCase n' tag args sc') <$> traverseTree under con term (under args s) sc <*> con n
-  traverseAlt under con term s (DelayCase ty arg sc)
-      = DelayCase ty arg <$> traverseTree under con term (under [ty, arg] s) sc
-  traverseAlt under con term s (ConstCase c sc) = ConstCase c <$> traverseTree under con term s sc
-  traverseAlt under con term s (DefaultCase sc) = DefaultCase <$> traverseTree under con term s sc
-
-||| `traverseTree` where nothing of a term's scope is asked.
-export
-traverseTerms : Applicative f => (con : Name -> f Name) -> (term : forall vs . t vs -> f (u vs)) ->
-                CaseTree' t vars -> f (CaseTree' u vars)
-traverseTerms con term = traverseTree {at = \_ => ()} (\_, s => s) con (\_ => term) ()
+  traverseAlt : Applicative f => (Name -> f Name) -> (forall vs . t vs -> f (u vs)) ->
+                CaseAlt' t vars -> f (CaseAlt' u vars)
+  traverseAlt con term (ConCase n tag args sc)
+      = (\sc', n' => ConCase n' tag args sc') <$> traverseTerms con term sc <*> con n
+  traverseAlt con term (DelayCase ty arg sc) = DelayCase ty arg <$> traverseTerms con term sc
+  traverseAlt con term (ConstCase c sc) = ConstCase c <$> traverseTerms con term sc
+  traverseAlt con term (DefaultCase sc) = DefaultCase <$> traverseTerms con term sc
 
 -- A case tree's leaves, each its clause's number and its term, folded in order.
 mutual

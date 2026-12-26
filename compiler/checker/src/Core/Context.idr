@@ -636,8 +636,11 @@ HasNames Pat where
 
 -- A stored case tree decoded, each term in the scope of the variables its
 -- alternatives bind.
-decodedTree : {args : Scope} -> StoredTree args -> CaseTree args
-decodedTree tree = runIdentity (traverseTree (\args => (mkSizeOf args +)) Id (\s, r => Id (Stored.decode s r)) (mkSizeOf args) tree.roots)
+decodedTree : {0 args : Scope} -> StoredTree args -> CaseTree args
+decodedTree tree = runIdentity (traverseTerms Id decodeRoot tree.roots)
+  where
+    decodeRoot : {0 vs : Scope} -> Root vs -> Identity (Term vs)
+    decodeRoot {vs} r = Id (Stored.decode (mkSizeOf vs) r)
 
 ||| A pattern-matching definition's case tree, as `readTreeOf` reads it
 ||| from the definition's body: the live tree it holds, or the tree its
