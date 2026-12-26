@@ -236,7 +236,7 @@ record Walk where
 relevantFor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
               Bool -> Name -> List (Nat, ClosedTerm) -> Core NatSet
 
--- `==` ignores the tag `ctorIndexCompat` reads. Other forms never agree.
+-- `==` ignores the tag `bindersAt` reads. Other forms never agree.
 export
 same : Term vs -> Term ws -> Bool
 same (Ref _ s x) (Ref _ t y) = x == y && case (s, t) of (DataCon i a, DataCon j b) => i == j && a == b; (TyCon a, TyCon b) => a == b; (Func, Func) => True; (Bound, Bound) => True; _ => False
@@ -259,6 +259,78 @@ constructorType cn = do
   cachedNameMap (.constructorTypes) (\f, s => { constructorTypes $= f } s) name $ do
     Just def <- lookupCtxtExact name (!(get Ctxt)).gamma | Nothing => pure Nothing
     Just <$> (unfoldPiSpine Env.empty def.type >>= toFullNames)
+
+||| What the binders of a constructor stand for in a value at these arguments of its
+||| family, or Nothing where it builds none. An index that is open or stuck excludes nothing.
+export
+bindersAt : {auto c : Ref Ctxt Defs} -> ClosedTerm -> List ClosedTerm -> Core (Maybe (IntMap ClosedTerm))
+bindersAt ctorTy tyArgs = peel 0 ctorTy
+  where
+    Found : Type
+    Found = Maybe (IntMap ClosedTerm)
+
+    unlessConflict : Bool -> IntMap ClosedTerm -> Core Found
+    unlessConflict clash acc = pure (if clash then Nothing else Just acc)
+
+    eta : {0 vs : Scope} -> Term vs -> Term vs
+    eta tm@(Bind _ _ (Lam {}) (App _ f (Local _ _ 0 _))) =
+      if not (elem 0 (freeIndicesTerm 0 f)) then eta (subst (Erased EmptyFC Placeholder) f) else tm
+    eta t = t
+
+    run : ClosedTerm -> Core ClosedTerm
+    run t = case getFn t of Ref _ Func _ => normaliseFullTerm t; _ => pure t
+
+    -- A function named in an index is compared by its body.
+    unfold : {0 vs : Scope} -> Term vs -> Core (Term vs)
+    unfold tm@(Ref _ Func fn) = do
+      Just gd <- lookupCtxtExact !(toFullNames fn) (!(get Ctxt)).gamma | Nothing => pure tm
+      case gd.definition of
+        PMDef _ [] body => walkTree body (\leaf, tree => case tree of
+          STerm _ rhs => Core.Name.Scoped.embed <$> (leafTerm leaf rhs >>= toFullNames >>= run); _ => pure tm)
+        PMDef _ [p0] body => walkTree body (\leaf, tree => case tree of
+          STerm _ rhs => Core.Name.Scoped.embed . Bind EmptyFC p0 (Lam EmptyFC top Explicit (Erased EmptyFC Placeholder)) <$> (leafTerm leaf rhs >>= toFullNames)
+          _ => pure tm)
+        _ => pure tm
+    unfold tm = pure tm
+
+    meet : {0 vs : Scope} -> Nat -> Term vs -> ClosedTerm -> IntMap ClosedTerm -> Core Found
+
+    meets : {0 vs : Scope} -> Nat -> List (Term vs) -> List ClosedTerm -> IntMap ClosedTerm -> Core Found
+    meets d (p :: ps) (v :: vs) acc = meet d p v acc >>= maybe (pure Nothing) (meets d ps vs)
+    meets _ _ _ acc = pure (Just acc)
+
+    numeral : {0 ws : Scope} -> (Term ws -> Integer -> Core Found) -> Name -> List (Term ws) -> Integer -> IntMap ClosedTerm -> Core Found
+    numeral step cn args n acc = case natConVsInt !(toFullNames cn) args n of
+      Just (Left same)      => unlessConflict (not same) acc
+      Just (Right (sub, m)) => step sub m
+      Nothing               => pure Nothing
+
+    -- A bare binder takes any index without running it: one with no normal form
+    -- names a type all the same.
+    meet d pat0 val0 acc = case (stripWrap pat0, stripWrap val0) of
+      (_, Erased _ _) => pure (Just acc)
+      (Local _ _ i _, val) => pure (Just (maybe acc (\bp => insert (cast bp) val acc) (binderPos d i)))
+      (TDelayed _ r a, TDelayed _ s b) => if r == s then meet d a b acc else unlessConflict (not (compatible r s)) acc
+      _ => do
+        pat <- unfold (eta (stripWrap pat0))
+        val <- run (eta (stripWrap val0)) >>= unfold
+        let (ph, pArgs) = unwindApp (stripWrap (eta pat))
+            (vh, vArgs) = unwindApp (stripWrap (eta val))
+            within = \same => if same && length pArgs == length vArgs then meets d pArgs vArgs acc else pure Nothing
+        case (ph, vh) of
+          (Ref _ (TyCon _) pn, Ref _ (TyCon _) vn) => within (!(toFullNames pn) == !(toFullNames vn))
+          (Ref _ (DataCon pt _) pn, Ref _ (DataCon vt _) vn) => within (pt == vt && !(toFullNames pn) == !(toFullNames vn))
+          (Ref _ (DataCon _ _) pn, PrimVal _ (BI n)) => numeral (\sub, m => meet d sub (PrimVal EmptyFC (BI m)) acc) pn pArgs n acc
+          (PrimVal _ (BI n), Ref _ (DataCon _ _) vn) => numeral (\sub, m => meet {vs = []} d (PrimVal EmptyFC (BI m)) sub acc) vn vArgs n acc
+          (Bind _ _ (Lam {}) pSc, Bind _ _ (Lam {}) vSc) => meet (S d) pSc (subst (Erased EmptyFC Placeholder) vSc) acc
+          (Ref _ (TyCon _) _, Bind _ _ (Lam {}) _) => pure Nothing
+          (Bind _ _ (Lam {}) _, Ref _ (TyCon _) _) => pure Nothing
+          (PrimVal _ x, PrimVal _ y) => unlessConflict (x /= y) acc
+          _ => unlessConflict (headConflict ph vh) acc
+
+    peel : {0 vs : Scope} -> Nat -> Term vs -> Core Found
+    peel d (Bind _ _ (Pi {}) sc) = peel (S d) sc
+    peel d tm = meets d (snd (unwindApp (stripWrap tm))) tyArgs empty
 
 -- The first visit follows source order and publishes an empty lower
 -- bound before descending. Only a reader of an improved bound needs to
@@ -353,10 +425,6 @@ mutual
         put RelBatch ({ readers $= putSpec key empty, pending $= (\q => mergeLeft q ready) } done)
     pure next
 
-  natSetUpTo : Nat -> NatSet
-  natSetUpTo Z = NatSet.empty
-  natSetUpTo (S k) = NatSet.insert k (natSetUpTo k)
-
   addFreeBinders : {0 ws : Scope} -> Nat -> Term ws -> NatSet -> NatSet
   addFreeBinders k tm acc =
     foldl (\s, db => maybe s (\bp => NatSet.insert bp s) (binderPos k db)) acc (freeIndicesTerm 0 tm)
@@ -437,7 +505,7 @@ mutual
   scanType _ _ [] steps = pure (Just steps)
   scanType seen args (cn :: cns) steps = do
     Just cTy <- constructorType cn | Nothing => scanType seen args cns steps
-    let Just bMap = binderParamMap (natSetUpTo (length args)) args cTy | Nothing => scanType seen args cns steps
+    Just bMap <- bindersAt cTy args | Nothing => scanType seen args cns steps
     Just steps' <- walkExistential seen bMap cTy steps | Nothing => pure Nothing
     scanType seen args cns steps'
 

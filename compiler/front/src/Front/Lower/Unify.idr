@@ -16,7 +16,6 @@ import Core.TT.Term
 import Data.List
 import Data.Maybe
 import Data.String
-import Libraries.Data.IntMap
 import Libraries.Data.NatSet
 
 %default total
@@ -366,49 +365,3 @@ termCompat rawP rawV = case (bare rawP, bare rawV) of
     ((PrimVal _ (PrT c), []), (Ref _ (TyCon _) n, _)) => isConstantType n == Just c
     ((Ref _ (TyCon _) n, _), (PrimVal _ (PrT c), [])) => isConstantType n == Just c
     _ => True
-
-||| Match a constructor's return-type arguments at relevant positions against concrete
-||| `tyArgs`, returning `Nothing` when the return pattern conflicts (impossible ctor).
-public export covering
-binderParamMap : NatSet -> List ClosedTerm -> ClosedTerm -> Maybe (IntMap ClosedTerm)
-binderParamMap relPos tyArgs = peel 0
-  where
-    matchPat : {0 vs : Scope} -> Nat -> Term vs -> ClosedTerm -> IntMap ClosedTerm -> Maybe (IntMap ClosedTerm)
-    matchList : {0 vs : Scope} -> Nat -> List (Term vs) -> List ClosedTerm -> IntMap ClosedTerm -> Maybe (IntMap ClosedTerm)
-
-    matchNat : {0 ws : Scope} -> (Term ws -> Integer -> Maybe (IntMap ClosedTerm)) ->
-               Name -> List (Term ws) -> Integer -> IntMap ClosedTerm -> Maybe (IntMap ClosedTerm)
-    matchNat step cn args n acc = case natConVsInt cn args n of
-      Just (Left True)      => Just acc
-      Just (Right (sub, m)) => step sub m
-      _                     => Nothing
-
-    matchPat depth rawPat rawVal acc = case (stripWrap rawPat, stripWrap rawVal) of
-      -- The same binder may occur again under a masked index.
-      (_, Erased _ _) => Just acc
-      (Local _ _ dbIdx _, val) => maybe (Just acc) (\bp => Just (insert (cast bp) val acc)) (binderPos depth dbIdx)
-      (TDelayed _ r a, TDelayed _ s b) => if r == s then matchPat depth a b acc else if compatible r s then Just acc else Nothing
-      (pat, val) => case (unwindApp pat, unwindApp val) of
-        ((Ref _ (DataCon ptag _) _, pArgs), (Ref _ (DataCon vtag _) _, vArgs)) =>
-          if ptag == vtag && length pArgs == length vArgs then matchList depth pArgs vArgs acc else Nothing
-        ((Ref _ (TyCon _) pn, pArgs), (Ref _ (TyCon _) vn, vArgs)) =>
-          if pn == vn && length pArgs == length vArgs then matchList depth pArgs vArgs acc else Nothing
-        ((Ref _ (DataCon _ _) pn, pArgs), (PrimVal _ (BI n), [])) =>
-          matchNat (\subP, m => matchPat depth subP (PrimVal EmptyFC (BI m)) acc) pn pArgs n acc
-        ((PrimVal _ (BI n), []), (Ref _ (DataCon _ _) vn, vArgs)) =>
-          matchNat (\subV, m => matchPat {vs = []} depth (PrimVal EmptyFC (BI m)) subV acc) vn vArgs n acc
-        ((PrimVal _ c1, _), (PrimVal _ c2, _)) => if c1 == c2 then Just acc else Nothing
-        ((ph, _), (vh, _)) => if headConflict ph vh then Nothing else Just acc
-
-    matchList _ [] [] acc = Just acc
-    matchList depth (p :: ps) (v :: vs) acc = matchPat depth p v acc >>= matchList depth ps vs
-    matchList _ _ _ acc = Just acc
-
-    go : {0 vs : Scope} -> Nat -> Nat -> List (Term vs) -> List ClosedTerm -> IntMap ClosedTerm -> Maybe (IntMap ClosedTerm)
-    go argIdx depth (rArg :: rest) (v :: vs) acc =
-      (if NatSet.elem argIdx relPos then matchPat depth rArg v acc else Just acc) >>= go (S argIdx) depth rest vs
-    go _ _ _ _ acc = Just acc
-
-    peel : {0 vs : Scope} -> Nat -> Term vs -> Maybe (IntMap ClosedTerm)
-    peel d (Bind _ _ (Pi {}) sc) = peel (S d) sc
-    peel d tm = go 0 d (snd (unwindApp (stripWrap tm))) tyArgs empty

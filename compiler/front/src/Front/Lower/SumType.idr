@@ -818,8 +818,7 @@ sumCtorFieldTerms fc sumTyTm ctorName = do
       pure [a]
     (_, args) => pure args
   Just cTy <- constructorType ctorName | Nothing => pure []
-  let allPos = foldl (flip NatSet.insert) NatSet.empty [0 .. length tArgs]
-      bMap = fromMaybe IntMap.empty (binderParamMap allPos tArgs cTy)
+  bMap <- fromMaybe IntMap.empty <$> bindersAt cTy tArgs
   mapMaybe (\(_, isE, dom) => if isE then Nothing else Just (force dom)) <$> instantiateCtorBinders fc bMap cTy
 
 mutual
@@ -888,7 +887,7 @@ mutual
       | Nothing => failE (refuse RefUnsupported fc ("missing constructor " ++ show fullC) "ensure all imported data constructors are available")
     Just (DCon _ ar _) <- lookupDefExact fullC defs.gamma
       | _ => failE (refuse RefType fc ("expected a data constructor for " ++ show fullC) "check this data declaration")
-    mFields <- case binderParamMap paramPos tyArgs cTy of
+    mFields <- case !(bindersAt cTy tyArgs) of
       Nothing   => ok Nothing
       Just bMap => if !(tyFnPatternsMatch fc paramPos tyArgs cTy) then map Just <$> lowerCtorFields fc fullC bMap cTy else ok Nothing
     bindL (pure mFields) $ \mf => bindL (lowerCtors fc sid paramPos tyArgs (S cid) cns) $ \rest =>

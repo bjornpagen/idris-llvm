@@ -81,83 +81,26 @@ emitUnmatchedCrash fc b = do
       (text, b1) = emitConst (CStr ("no clause matched in " ++ show fn)) b
   ok (CrashMessage (crashLoc st fc) text, b1)
 
-||| Whether a constructor's return-type indices may meet a closed scrutinee type.
-||| False is a proof that the arm is impossible. An index that is open or stuck gives True.
-public export
-ctorIndexCompat : {auto c : Ref Ctxt Defs} -> ClosedTerm -> ClosedTerm -> Core Bool
-ctorIndexCompat cTy closedScrut = peelAndGo cTy closedScrut
+||| Whether a constructor of this type may build a value of a closed type. False
+||| is a proof that it does not. A type that is not of the constructor's family says nothing.
+fitsType : {auto c : Ref Ctxt Defs} -> ClosedTerm -> ClosedTerm -> Core Bool
+fitsType cTy ty = do
+  (Ref _ (TyCon ar) tn, args) <- pure (unwindApp (stripWrap ty)) | _ => pure True
+  True <- pure (length args == ar && family cTy == Just !(toFullNames tn)) | False => pure True
+  isJust <$> bindersAt cTy args
   where
-    normClosed : ClosedTerm -> Core ClosedTerm
-    normClosed t = case fst (unwindApp t) of Ref _ Func _ => normaliseFullTerm t; _ => pure t
-
-    compatArg : {0 vs : Scope} -> Term vs -> ClosedTerm -> Core Bool
-
-    goArgs : {0 vs : Scope} -> List (Term vs) -> List ClosedTerm -> Core Bool
-    goArgs ps vs = allM (\(p, v) => compatArg p v) (zip ps vs)
-
-    etaTerm : {0 vs : Scope} -> Term vs -> Term vs
-    etaTerm tm@(Bind _ _ (Lam {}) (App _ f (Local _ _ 0 _))) =
-      if not (elem 0 (freeIndicesTerm 0 f)) then etaTerm (subst (Erased EmptyFC Placeholder) f) else tm
-    etaTerm t = t
-
-    unfoldFuncLam : {0 vs : Scope} -> Term vs -> Core (Term vs)
-    unfoldFuncLam tm@(Ref _ Func fn) = do
-      defs <- get Ctxt
-      Just gd <- lookupCtxtExact !(toFullNames fn) defs.gamma | Nothing => pure tm
-      case gd.definition of
-        PMDef _ [] body => walkTree body (\leaf, tree => case tree of
-          STerm _ rhs => Core.Name.Scoped.embed <$> (leafTerm leaf rhs >>= toFullNames >>= normClosed); _ => pure tm)
-        PMDef _ [p0] body => walkTree body (\leaf, tree => case tree of
-          STerm _ rhs => Core.Name.Scoped.embed . Bind EmptyFC p0 (Lam EmptyFC top Explicit (Erased EmptyFC Placeholder)) <$> (leafTerm leaf rhs >>= toFullNames)
-          _ => pure tm)
-        _ => pure tm
-    unfoldFuncLam tm = pure tm
-
-    compatNatLit : {0 ws : Scope} -> (Term ws -> Integer -> Core Bool) ->
-                   Name -> List (Term ws) -> Integer -> Core Bool
-    compatNatLit step cn args n = case natConVsInt !(toFullNames cn) args n of
-      Just (Left True)      => pure True
-      Just (Right (sub, m)) => step sub m
-      _                     => pure False
-
-    -- A bare variable fits every index, so its index is never run: one with
-    -- no normal form names a type all the same.
-    compatArg (Local {}) _ = pure True
-    compatArg pat0 val0 = do
-      pat1 <- unfoldFuncLam (etaTerm (stripWrap pat0))
-      val1 <- normClosed (etaTerm (stripWrap val0)) >>= unfoldFuncLam
-      let (ph, pArgs) = unwindApp (stripWrap (etaTerm pat1))
-          (vh, vArgs) = unwindApp (stripWrap (etaTerm val1))
-      case (ph, vh) of
-        (Ref _ (TyCon _) pn, Ref _ (TyCon _) vn) =>
-          if !(toFullNames pn) == !(toFullNames vn) && length pArgs == length vArgs then goArgs pArgs vArgs else pure False
-        (Ref _ (DataCon pt _) pn, Ref _ (DataCon vt _) vn) =>
-          if pt == vt && !(toFullNames pn) == !(toFullNames vn) && length pArgs == length vArgs then goArgs pArgs vArgs else pure False
-        (Ref _ (DataCon _ _) pn, PrimVal _ (BI n)) => compatNatLit (\subP, m => compatArg subP (PrimVal EmptyFC (BI m))) pn pArgs n
-        (PrimVal _ (BI n), Ref _ (DataCon _ _) vn) => compatNatLit (\subV, m => compatArg {vs = []} (PrimVal EmptyFC (BI m)) subV) vn vArgs n
-        (Bind _ _ (Lam {}) pSc, Bind _ _ (Lam {}) vSc) => compatArg pSc (subst (Erased EmptyFC Placeholder) vSc)
-        (Ref _ (TyCon _) _, Bind _ _ (Lam {}) _) => pure False
-        (Bind _ _ (Lam {}) _, Ref _ (TyCon _) _) => pure False
-        (PrimVal _ c1, PrimVal _ c2) => pure (c1 == c2)
-        _ => pure (not (headConflict ph vh))
-
-    peelAndGo : {0 vs : Scope} -> Term vs -> ClosedTerm -> Core Bool
-    peelAndGo (Bind _ _ (Pi {}) sc) scrut = peelAndGo sc scrut
-    peelAndGo tm scrut =
-      case (unwindApp (stripWrap tm), unwindApp (stripWrap scrut)) of
-        ((Ref _ (TyCon _) cn, cArgs), (Ref _ (TyCon _) sn, sArgs)) => do
-          cFull <- toFullNames cn; sFull <- toFullNames sn
-          if cFull == sFull && length cArgs == length sArgs then goArgs cArgs sArgs else pure True
-        _ => pure True
+    family : Term vs -> Maybe Name
+    family (Bind _ _ (Pi {}) sc) = family sc
+    family t = case getFn (stripWrap t) of Ref _ (TyCon _) n => Just n; _ => Nothing
 
 ||| Whether a constructor may build a value of a closed type.
 export
 mayBuild : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> ClosedTerm -> Name -> Core Bool
-mayBuild ty cn = maybe (pure True) (\cTy => ctorIndexCompat cTy ty) !(constructorType cn)
+mayBuild ty cn = maybe (pure True) (\cTy => fitsType cTy ty) !(constructorType cn)
 
 ||| True when substituting the current branch's refined parameter values into
 ||| the enclosing function's telescope renders an erased indexed data parameter
-||| uninhabited (zero constructors compatible under `ctorIndexCompat`).
+||| uninhabited (zero constructors compatible by `mayBuild`).
 public export
 hasEmptyErasedWitness : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                         LocalEnv vars -> Core Bool
@@ -262,7 +205,7 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
   Just cTy <- constructorType fullC | Nothing => ok (Just (lenv, fVals, [], Nothing, bIn))
   let rawScrut = substStaticEnv lenv scrutTyTerm
   closedScrut0 <- normaliseTypeTerm rawScrut
-  True <- ctorIndexCompat cTy closedScrut0 | False => ok Nothing
+  True <- fitsType cTy closedScrut0 | False => ok Nothing
   -- All three environments must see the same exposed index heads. A
   -- constructor can force a type family even when no bound refs remain.
   let normArgs : ClosedTerm -> Core ClosedTerm
