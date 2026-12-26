@@ -1598,7 +1598,7 @@ mutual
   Unify NF where
     unify mode loc env (NBind xfc x bx scx) (NBind yfc y by scy)
         = unifyBothBinders mode loc env xfc x bx scx yfc y by scy
-    unify mode loc env tmx@(NBind xfc x (Lam fcx cx ix tx) scx) tmy
+    unify mode loc env tmx@(NBind xfc x b@(Lam {}) _) tmy
         = do defs <- get Ctxt
              logNF "unify" 10 "EtaR" env tmx
              logNF "unify" 10 "...with" env tmy
@@ -1606,14 +1606,10 @@ mutual
                 then if not !(convert defs env tmx tmy)
                         then unifyNoEta (lower mode) loc env tmx tmy
                         else pure success
-                else do domty <- quoteType defs env tx
-                        etay <- nf defs env
-                                  $ Bind xfc x (Lam fcx cx Explicit domty)
-                                  $ App xfc (weaken !(quoteCleared defs env tmy))
-                                            (Local xfc Nothing 0 First)
+                else do let etay = etaExpanded xfc x b env tmy
                         logNF "unify" 10 "Expand" env etay
                         unify (lower mode) loc env tmx etay
-    unify mode loc env tmx tmy@(NBind yfc y (Lam fcy cy iy ty) scy)
+    unify mode loc env tmx tmy@(NBind yfc y b@(Lam {}) _)
         = do defs <- get Ctxt
              logNF "unify" 10 "EtaL" env tmx
              logNF "unify" 10 "...with" env tmy
@@ -1621,11 +1617,7 @@ mutual
                 then if not !(convert defs env tmx tmy)
                         then unifyNoEta (lower mode) loc env tmx tmy
                         else pure success
-                else do domty <- quoteType defs env ty
-                        etax <- nf defs env
-                                 $ Bind yfc y (Lam fcy cy Explicit domty)
-                                 $ App yfc (weaken !(quoteCleared defs env tmx))
-                                           (Local yfc Nothing 0 First)
+                else do let etax = etaExpanded yfc y b env tmx
                         logNF "unify" 10 "Expand" env etax
                         unify (lower mode) loc env etax tmy
     unify mode loc env tmx tmy = unifyNoEta mode loc env tmx tmy
