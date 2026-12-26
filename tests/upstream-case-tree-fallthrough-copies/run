@@ -11,11 +11,4 @@
 # memory grows with it.
 step_limit=20
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-cp "$root/upstream/105-case-tree-fallthrough-copies/Fallthrough.idr" "$work/Fallthrough.idr"
-(cd "$work" && pinned_idris --check Fallthrough.idr) > "$work/out" 2>&1
-case $? in
-  0) say "pruned: the thirty clauses check within the step limit" ;;
-  124) say "still reproduces: the thirty clauses do not check within the step limit" ;;
-  *) say "the stock Idris fails on the reproducer, which is not this bug"
-     show "$work/out" ;;
-esac
+accepts upstream/105-case-tree-fallthrough-copies Fallthrough

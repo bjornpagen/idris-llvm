@@ -48,6 +48,47 @@ pinned_idris() {
    bounded "$idris2" "$@")
 }
 
+# stock DIR NAME OPTION...: the pinned Idris with OPTION on the program NAME
+# of DIR, a folder of the repository, copied to $work; what it said is in
+# NAME.log.
+stock() {
+  cp "$root/$1/$2.idr" "$work" || exit 1
+  stock_name=$2
+  shift 2
+  (cd "$work" && pinned_idris "$@" "$stock_name.idr") > "$work/$stock_name.log" 2>&1
+}
+
+# accepts DIR NAME...: each program checks.
+accepts() {
+  from=$1
+  shift
+  for name; do
+    if stock "$from" "$name" --check; then say "$name: accepted"; else say "$name: exit $?"; show "$work/$name.log"; fi
+  done
+}
+
+# refuses DIR NAME TEXT...: the program does not check, and each TEXT is said.
+refuses() {
+  stock "$1" "$2" --check
+  why="$2: exit $?" log=$work/$2.log
+  shift 2
+  for text; do
+    grep -qF -- "$text" "$log" || { why="$why, not saying: $text"; show "$log"; }
+  done
+  say "$why"
+}
+
+# prints DIR NAME...: each program's output and exit status.
+prints() {
+  from=$1
+  shift
+  for name; do
+    stock "$from" "$name" --exec main
+    say "$name: exit $?"
+    show "$work/$name.log"
+  done
+}
+
 # compile_program SOURCE NAME: SOURCE compiled beside itself to
 # build/exec/NAME; its exit status in $compiled, what it said in
 # compile.out and compile.err.

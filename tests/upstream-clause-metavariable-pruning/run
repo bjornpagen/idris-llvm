@@ -13,20 +13,5 @@
 # Escape.idr, whose clause builds a type that needs the clause's own
 # variable, is refused as before.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-dir=$root/upstream/118-clause-metavariable-pruning
-cp "$dir/Tuple.idr" "$dir/Scrutinee.idr" "$dir/Escape.idr" "$work/"
-for name in Tuple Scrutinee; do
-  if (cd "$work" && pinned_idris --check "$name.idr") > "$work/$name.out" 2>&1; then
-    say "$name: the case's type is found from a clause holding its own metavariable"
-  elif grep -q "Can't infer type for case scrutinee" "$work/$name.out"; then
-    say "$name: still reproduces: the case's type is never found from its clauses"
-  else
-    say "$name: the stock Idris fails on the reproducer, which is not this bug"
-    show "$work/$name.out"
-  fi
-done
-if (cd "$work" && pinned_idris --check Escape.idr) > "$work/Escape.out" 2>&1; then
-  say "Escape: a clause's own variable escapes the case's type"
-else
-  say "Escape: refused: no type outside the clause holds its variable"
-fi
+accepts upstream/118-clause-metavariable-pruning Tuple Scrutinee
+refuses upstream/118-clause-metavariable-pruning Escape "Can't solve constraint between: Vect n Nat and ?b"

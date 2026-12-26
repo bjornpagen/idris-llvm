@@ -1,1 +1,5 @@
-Value: kept: a top-level value is evaluated once
+Value: exit 0
+  | evaluated: doubled
+  | 13
+  | 14
+  | 15

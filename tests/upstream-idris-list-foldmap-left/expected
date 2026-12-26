@@ -1,1 +1,5 @@
-FoldMap: kept: concat of n pieces copies each once
+Main: exit 0
+  | True
+  | 123ab
+  | 1000 pieces: 1000 copied
+  | 2000 pieces: 2000 copied

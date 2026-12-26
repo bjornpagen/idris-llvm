@@ -12,16 +12,4 @@
 # the same. Run by the stock Idris, its output must be that test's: twice
 # the pieces, twice the copies.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-program=$root/tests/prelude-concat-copies-each-piece-once
-cp "$program/Main.idr" "$work/"
-if ! (cd "$work" && pinned_idris --exec main Main.idr) > "$work/out" 2> "$work/err"; then
-  say "the stock Idris fails on the program, which is not this bug"
-  show "$work/err"
-  exit 0
-fi
-if cmp -s "$program/cases/no-input/expected-stdout" "$work/out"; then
-  say "FoldMap: kept: concat of n pieces copies each once"
-else
-  say "FoldMap: still reproduces: concat of n pieces copies the result so far at each"
-  show "$work/out"
-fi
+prints tests/prelude-concat-copies-each-piece-once Main

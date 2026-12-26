@@ -9,19 +9,4 @@
 # and checks; Change.idr's update changes its record's index, and checks
 # with the patch as without it.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-dir=$root/upstream/116-record-update-variable-type
-cp "$dir/Catchall.idr" "$dir/Change.idr" "$work/"
-if (cd "$work" && pinned_idris --check Catchall.idr) > "$work/Catchall.out" 2>&1; then
-  say "Catchall: an update of a variable reads its record off the variable's type"
-elif grep -q "Can't infer type for this record update" "$work/Catchall.out"; then
-  say "Catchall: still reproduces: the update waits for a type that is never found"
-else
-  say "Catchall: the stock Idris fails on the reproducer, which is not this bug"
-  show "$work/Catchall.out"
-fi
-if (cd "$work" && pinned_idris --check Change.idr) > "$work/Change.out" 2>&1; then
-  say "Change: an update that changes its record's index checks"
-else
-  say "Change: the stock Idris refuses a type-changing update"
-  show "$work/Change.out"
-fi
+accepts upstream/116-record-update-variable-type Catchall Change

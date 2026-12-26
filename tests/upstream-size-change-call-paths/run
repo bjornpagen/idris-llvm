@@ -10,11 +10,4 @@
 # passes. The limit is short, since the stock Idris's memory grows with it.
 step_limit=20
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-cp "$root/upstream/106-size-change-call-paths/Paths.idr" "$work/Paths.idr"
-(cd "$work" && pinned_idris --check Paths.idr) > "$work/out" 2>&1
-case $? in
-  0) say "lazy: the mutual block checks total within the step limit" ;;
-  124) say "still reproduces: the mutual block does not check within the step limit" ;;
-  *) say "the stock Idris fails on the reproducer, which is not this bug"
-     show "$work/out" ;;
-esac
+accepts upstream/106-size-change-call-paths Paths

@@ -12,14 +12,4 @@
 # limit their doubling passes many times over.
 step_limit=30
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-dir=$root/upstream/115-size-change-as-pattern-doubling
-for name in Binds Machine; do
-  cp "$dir/$name.idr" "$work/$name.idr"
-  (cd "$work" && pinned_idris --check "$name.idr") > "$work/$name.out" 2>&1
-  case $? in
-    0) say "$name: checked within the step limit" ;;
-    124) say "$name: still reproduces: not checked within the step limit" ;;
-    *) say "$name: the stock Idris fails on the reproducer, which is not this bug"
-       show "$work/$name.out" ;;
-  esac
-done
+accepts upstream/115-size-change-as-pattern-doubling Binds Machine

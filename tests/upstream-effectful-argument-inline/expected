@@ -1,2 +1,15 @@
-Bug: kept: the write runs, 7 is printed
-Eager: every ignored computation runs once, in order; the delayed one does not
+Bug: exit 0
+  | 7
+Eager: exit 0
+  | let
+  | 1
+  | argument
+  | 2
+  | field
+  | 3
+  | pattern
+  | 4
+  | recursive
+  | recursive
+  | 2
+  | 6

@@ -9,14 +9,4 @@
 # CaseBlock.idr's proofs are covering, and the patched check, splitting the
 # determining arguments first, accepts them under %default total.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-for case in Marker Contracts CaseBlock; do
-  cp "$root/upstream/110-coverage-erased-index-first/$case.idr" "$work/$case.idr"
-  if (cd "$work" && pinned_idris --check "$case.idr") > "$work/$case.out" 2>&1; then
-    say "$case: the total proof is accepted"
-  elif grep -q 'not covering' "$work/$case.out"; then
-    say "$case: still reproduces: the total proof is reported not covering"
-  else
-    say "$case: the stock Idris fails on the reproducer, which is not this bug"
-    show "$work/$case.out"
-  fi
-done
+accepts upstream/110-coverage-erased-index-first Marker Contracts CaseBlock

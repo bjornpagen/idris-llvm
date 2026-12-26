@@ -1,1 +1,3 @@
-checked: the pattern lambdas at a Lazy type run, printing n=7 and b
+Lambda: exit 0
+  | n=7
+  | b

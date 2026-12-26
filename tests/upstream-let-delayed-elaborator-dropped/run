@@ -10,27 +10,6 @@
 # a let's value for what the same value on a right-hand side is refused
 # for, which without the patch is reported for the right-hand side alone.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-dir=$root/upstream/114-let-delayed-elaborator-dropped
-cp "$dir/Let.idr" "$dir/NoneFits.idr" "$work/"
-if (cd "$work" && pinned_idris --check Let.idr) > "$work/Let.out" 2>&1; then
-  say "Let: an ambiguous name in a let's value is resolved by its type"
-elif grep -q 'delayed' "$work/Let.out"; then
-  say "Let: still reproduces: a let's delayed elaborator is dropped, its hole unsolved"
-else
-  say "Let: the stock Idris fails on the reproducer, which is not this bug"
-  show "$work/Let.out"
-fi
-if (cd "$work" && pinned_idris --check NoneFits.idr) > "$work/NoneFits.out" 2>&1; then
-  say "NoneFits: a name nothing fits is accepted"
-else
-  inlet=$(sed -n 's/^Error: While processing right hand side of inLet\. //p' "$work/NoneFits.out")
-  onright=$(sed -n 's/^Error: While processing right hand side of onRight\. //p' "$work/NoneFits.out")
-  if [ -n "$inlet" ] && [ "$inlet" = "$onright" ]; then
-    say "NoneFits: refused in a let's value for what a right-hand side is refused for"
-  elif [ -z "$inlet" ] && [ -n "$onright" ]; then
-    say "NoneFits: still reproduces: the name in a let's value is never elaborated"
-  else
-    say "NoneFits: refused otherwise"
-    show "$work/NoneFits.out"
-  fi
-fi
+accepts upstream/114-let-delayed-elaborator-dropped Let
+refuses upstream/114-let-delayed-elaborator-dropped NoneFits 'right hand side of inLet. ' 'right hand side of onRight. '
+[ "$(sed -n 's/^Error: .* right hand side of [a-zA-Z]*\. //p' "$work/NoneFits.log" | sort -u | wc -l)" -eq 1 ] || show "$work/NoneFits.log"

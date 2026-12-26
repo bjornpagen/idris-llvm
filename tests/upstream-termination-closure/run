@@ -12,11 +12,4 @@
 # check runs for about 100 s.
 step_limit=20
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-cp "$root/upstream/128-termination-closure/Reach.idr" "$work/Reach.idr"
-(cd "$work" && pinned_idris --check Reach.idr) > "$work/out" 2>&1
-case $? in
-  0) say "settled: the callers check total within the step limit" ;;
-  124) say "still reproduces: the callers do not check within the step limit" ;;
-  *) say "the stock Idris fails on the reproducer, which is not this bug"
-     show "$work/out" ;;
-esac
+accepts upstream/128-termination-closure Reach
