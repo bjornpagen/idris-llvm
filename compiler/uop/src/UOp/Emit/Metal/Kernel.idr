@@ -57,7 +57,7 @@ declareM r indent st = do
       -- A scalar local cannot carry a buffer's address space or strides.
       when (isArrayTy a.argTy) (Left "Metal cannot transfer buffers through block arguments")
       let v = "v" ++ show a.argId
-      pure (bindVar a.argId v (emitLine indent ((mslTyInfo a.argTy).name ++ " " ++ v ++ ";") s))
+      pure (bindVar a.argId v (emitLine indent (mslType a.argTy ++ " " ++ v ++ ";") s))
 
 copyJumpArgsM : Nat -> List (BlockArg, UOpId) -> MetalState -> Either String MetalState
 copyJumpArgsM _ [] s = Right s
@@ -65,7 +65,7 @@ copyJumpArgsM indent ((MkBlockArg _ TUnit _, _) :: rest) s = copyJumpArgsM inden
 copyJumpArgsM indent ((a, v) :: rest) s = do
   unless (isEmitted s a.argId && isEmitted s v) (Left "unbound Metal jump operand")
   let tmp = "next_v" ++ show a.argId
-      save = "const " ++ (mslTyInfo a.argTy).name ++ " " ++ tmp ++ " = " ++ nameOf s v ++ ";"
+      save = "const " ++ mslType a.argTy ++ " " ++ tmp ++ " = " ++ nameOf s v ++ ";"
   next <- copyJumpArgsM indent rest (emitLine indent save s)
   pure (emitLine indent (nameOf s a.argId ++ " = " ++ tmp ++ ";") next)
 
@@ -116,14 +116,14 @@ mutual
                   _ => k
                 rhs = "simd_shuffle(" ++ nameOf st valId ++ ", ushort(" ++ src ++ "))"
             in Right (bindVar nd.nodeId vn
-                 (emitLine indent ("const " ++ (mslTyInfo nd.ty).name ++ " " ++ vn ++ " = " ++ rhs ++ ";") st))
+                 (emitLine indent ("const " ++ mslType nd.ty ++ " " ++ vn ++ " = " ++ rhs ++ ";") st))
           _ => Left "shuffle expects (val, laneOrMask)"
       InstLoad =>
         case nd.src of
           [buf, ix] =>
             let vn = "v" ++ show nd.nodeId
             in Right (bindVar nd.nodeId vn
-                        (emitLine indent ("const " ++ (mslTyInfo nd.ty).name ++ " " ++ vn ++ " = "
+                        (emitLine indent ("const " ++ mslType nd.ty ++ " " ++ vn ++ " = "
                                           ++ nameOf st buf ++ "[" ++ nameOf st ix ++ "];") st))
           _ => Left "load expects (buf, idx)"
       InstStore =>
@@ -142,7 +142,7 @@ mutual
         (red, p0) <- plannedReduction spec nd
         let av = "v" ++ show nd.nodeId
             iv = "v" ++ show p0
-            init = (mslTyInfo red.accTy).name ++ " " ++ av ++ " = " ++ nameOf st red.seed ++ ";"
+            init = mslType red.accTy ++ " " ++ av ++ " = " ++ nameOf st red.seed ++ ";"
             header = rangeHeader spec (BindSeqLoop False) iv (nameOf st red.extent)
             st1 = emitLines indent (init :: header) (bindVar p0 iv st)
         st2 <- emitReduceStepM spec ig depth red (S indent) av st1
@@ -241,7 +241,7 @@ emitGeneralMetalKernel : GpuKernelSpec p -> IndexedGraph -> MetalState -> Either
 emitGeneralMetalKernel spec ig st0 =
   let fg    = spec.body
       depth = S (S (length fg.regions) * 3)
-      st1   = bindRootParams spec ig (emitSignature spec ig False st0)
+      st1   = emitSignature spec ig False st0
   in do
     let st = if any (not . null . (.decls)) fg.regions then emitLine 1 "ulong dest_r;" st1 else st1
     st2 <- emitRegionM spec ig depth fg.root 1 (Control KernelExit []) st
@@ -277,11 +277,11 @@ usesMPP spec = case spec.launch of
 -- keeps zero pairs native. Smaller nonzero operands add in units of 2^-149.
 -- Two normals with exponent sum >= 128 cannot underflow. Otherwise round
 -- the doubled significand product once, at the coarser of 24 bits and 2^-149.
-gradualF32 : String
-gradualF32 = """
+scalarMath : String
+scalarMath = """
   inline float idris_lift(float a) {
       uint x = as_type<uint>(a), m = x & 0x7fffffffu;
-      return m < 0x800000u ? copysign(float(m), a) : as_type<float>(x + (149u << 23));
+      return as_type<float>(m < 0x800000u ? (x & 0x80000000u) | as_type<uint>(float(m)) : x + (149u << 23));
   }
   inline float idris_add(float a, float b) {
       if (max(as_type<uint>(a) << 1, as_type<uint>(b) << 1) - 1u >= (26u << 24) - 1u) return a + b;
@@ -292,14 +292,45 @@ gradualF32 = """
   inline float idris_mul(float a, float b) {
       uint x = as_type<uint>(a) & 0x7fffffffu, y = as_type<uint>(b) & 0x7fffffffu;
       uint e = x >> 23, f = y >> 23;
-      if ((min(e, f) && e + f >= 128u) || !min(x, y) || max(x, y) > 0x7f800000u) return a * b;
+      if ((min(e, f) && e + f >= 128u) || max(x, y) > 0x7f800000u) return a * b;
       uint sign = (as_type<uint>(a) ^ as_type<uint>(b)) & 0x80000000u;
+      if (!min(x, y)) return max(x, y) == 0x7f800000u ? a * b : as_type<float>(sign);
       if (max(x, y) == 0x7f800000u) return as_type<float>(sign | 0x7f800000u);
       ulong p = 2ul * ((x & 0x7fffffu) | (e ? 0x800000u : 0u)) * ((y & 0x7fffffu) | (f ? 0x800000u : 0u));
       int t = 152 - int(max(e, 1u) + max(f, 1u));
       int s = min(50, max(40 - int(clz(p)), t));
       uint q = uint((p + ((1ul << (s - 1)) - 1ul) + ((p >> s) & 1ul)) >> s);
       return as_type<float>(sign | (q + (uint(max(0, s - t)) << 23)));
+  }
+  // The involution orders signed zeros and subnormals. The group step
+  // sees only numbers because each lane starts at the admitted infinite seed.
+  inline int idris_order(int x) { return x < 0 ? x ^ 0x7fffffff : x; }
+  template<class T> T idris_limit(T a, T b, bool low) {
+      int x = as_type<int>(float(a)), y = as_type<int>(float(b));
+      return (uint(x) << 1) > 0xff000000u ? b :
+             (uint(y) << 1) > 0xff000000u || (idris_order(x) < idris_order(y)) == low ? a : b;
+  }
+  inline float idris_group(float a, bool low) {
+      int i = idris_order(as_type<int>(a));
+      return as_type<float>(idris_order(low ? simd_min(i) : simd_max(i)));
+  }
+  // Scale by an even power so sqrt can return a normal at the declared
+  // width before any reciprocal. Floor and ceil only need the side of zero.
+  template<class T> T idris_sqrt(T a) {
+      float x = float(a);
+      return T((as_type<uint>(x) << 1) < 0x1000000u ? sqrt(idris_lift(x) * 0.5f) * 0x1p-74f : sqrt(x));
+  }
+  inline float idris_integral(float x) {
+      uint u = as_type<uint>(x);
+      return as_type<float>((u << 1) - 1u < 0xffffffu ? u | 0x800000u : u);
+  }
+  // Over the bfloat domain every exp within four float ulps of a bfloat
+  // midpoint is above it. Round the upper endpoint. Square in the low tail
+  // to keep the exp input and output normal, with ample midpoint clearance.
+  inline bfloat idris_exp(bfloat a) {
+      float x = float(a), y = exp(x < -87.0f ? 0.5f * x : x);
+      uint u = as_type<uint>(x < -87.0f ? idris_mul(y, y) : y);
+      return isnan(x) ? a : as_type<bfloat>(ushort((u + 0x8004u) >> 16));
   }
   """
 
@@ -315,5 +346,5 @@ emitMetal {p} kernels = do
     ++ (if mpp then "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n" else "")
     ++ "#pragma clang fp contract(off)\nusing namespace metal;\n"
     ++ (if mpp then "using namespace mpp::tensor_ops;\n" else "")
-    ++ (if any (\k => any (\n => n.ty == TF32) k.body.nodes) kernels then gradualF32 ++ "\n" else "")
+    ++ (if any (\k => any (\n => isFloatTy n.ty) k.body.nodes) kernels then scalarMath ++ "\n" else "")
     ++ fastConcat sources

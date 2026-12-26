@@ -535,8 +535,8 @@ interiorRhsPtrLines plan bBufTy =
 
 emitInteriorKLoop : Nat -> MetalMmaPlanInfo p -> Bool -> MetalState -> MetalState
 emitInteriorKLoop ind plan hasKRem st0 =
-  let aBufTy = (mslTyInfo plan.pA.ty).name
-      bBufTy = (mslTyInfo plan.pB.ty).name
+  let aBufTy = mslType plan.pA.ty
+      bBufTy = mslType plan.pB.ty
       st1 = emitLines ind
               ([ "device const " ++ aBufTy ++ "* gA = " ++ plan.pA.name ++ " + ulong(row_base + sg_r + l_row) * ld_a + l_col;" ]
                ++ interiorRhsPtrLines plan bBufTy
@@ -588,7 +588,7 @@ emitBoundaryKLoop : Nat -> MetalMmaPlanInfo p -> MetalState -> MetalState
 emitBoundaryKLoop ind plan st0 =
   let matIn                  = fmtMatIn plan.contr.inputFormat
       zIn                    = fmtZeroLit plan.contr.inputFormat
-      bBufTy                 = (mslTyInfo plan.pB.ty).name
+      bBufTy                 = mslType plan.pB.ty
       (bBaseLines, bStepLine) = boundaryRhsSetup plan.contr.rhsStorage bBufTy plan.pB.name
       st1 = emitLines ind
               ([ "bool okM[TM]; ulong offA[TM]; bool okN0[TN], okN1[TN]; uint cB0[TN], cB1[TN];"
@@ -943,7 +943,7 @@ emitTensorMmaKernel spec st0 = do
       ig = indexKernel spec
   plan <- parseMetalMmaPlan spec m
   let emitHdr : MetalState -> MetalState
-      emitHdr s = emitSignature spec ig False (emitLine 0 (mmaContractComment plan) (bindRootParams spec ig s))
+      emitHdr s = emitSignature spec ig False (emitLine 0 (mmaContractComment plan) s)
   case m.engine of
     Metal4CoopMatrix => emitMetal4CoopTensorMma plan (emitHdr st0)
     AppleMatrix =>

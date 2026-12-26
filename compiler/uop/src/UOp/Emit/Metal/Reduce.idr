@@ -20,7 +20,7 @@ import UOp.Types
 -- ceiling stride so every active thread contributes exactly once.
 emitGlobalCombine : Reduction -> Nat -> String -> String -> String -> MetalState -> MetalState
 emitGlobalCombine red cap ident rv acc st =
-  let tnm = (mslTyInfo red.accTy).name
+  let tnm = mslType red.accTy
       simd = mslSimd red.step
       incoming = "(simd_lane < ((tg_size + 31u) >> 5u)) ? _smem[simd_lane] : " ++ ident
   in if tySupportsWarpSimdCombine BackendMetal red.accTy then emitLines 1
@@ -54,7 +54,7 @@ stripedLoop : CooperativeFold -> Nat -> String -> String ->
 stripedLoop f ind lane stride step st = do
   let iv = "v" ++ show f.ivId
       acc = "acc" ++ show f.redId
-      hdr = (mslTyInfo f.red.accTy).name ++ " " ++ acc ++ " = " ++ paddingValue f st
+      hdr = mslType f.red.accTy ++ " " ++ acc ++ " = " ++ paddingValue f st
             ++ "; " ++ stripe f.ivId f.red.extent lane stride st
   body <- step f.red (S ind) acc (emitLine ind hdr (bindVar f.ivId iv st))
   Right (emitLine ind "}" body)
@@ -72,7 +72,7 @@ emitMetalGroup : GpuKernelSpec p -> IndexedGraph -> RowFoldPlan -> Maybe (UOpId,
 emitMetalGroup spec ig plan domain stmt step st = do
   let fg = spec.body
       parts = show (rowPartialCount spec.blockX)
-      st1 = bindRootParams spec ig (emitSignature spec ig False st)
+      st1 = emitSignature spec ig False st
       init = emitLine 1 ("threadgroup uint partials[" ++ parts ++ "];") st1
   start <- case domain of
     Nothing => Right (emitLine 1 "{" init)
@@ -98,7 +98,7 @@ emitMetalGroup spec ig plan domain stmt step st = do
     loops (f :: rest) s = do
       ready <- demandM spec.body ig 2 [f.red.extent, f.red.seed] s
       local <- stripedLoop f 2 "lid" "tg_size" step ready
-      let ty = (mslTyInfo f.red.accTy).name
+      let ty = mslType f.red.accTy
           rv = "v" ++ show f.redId
           acc = "acc" ++ show f.redId
           simd = mslSimd f.red.step
@@ -124,9 +124,9 @@ emitMetalWarp : GpuKernelSpec p -> IndexedGraph -> WarpReduceMatch ->
 emitMetalWarp spec ig plan dest stmt step st0 = do
   let wm = plan.reduction
   let fg = spec.body
-      tnm = (mslTyInfo wm.red.accTy).name
+      tnm = mslType wm.red.accTy
       rv = "v" ++ show wm.redId
-      st1 = bindRootParams spec ig (emitSignature spec ig True st0)
+      st1 = emitSignature spec ig True st0
   (ind, lane, stride, st2) <- case dest of
     Left _ => Right (1, "lid", "tg_size", st1)
     Right (rp, rows) => do

@@ -42,10 +42,10 @@ byteSwap t a =
         TInt W16 _ => "as_type<uchar2>(" ++ a ++ ").yx"
         TInt W32 _ => "as_type<uchar4>(" ++ a ++ ").wzyx"
         _ => "uint2(" ++ rev ".y" ++ ", " ++ rev ".x" ++ ")"
-  in "as_type<" ++ (mslTyInfo t).name ++ ">(" ++ bytes ++ ")"
+  in "as_type<" ++ mslType t ++ ">(" ++ bytes ++ ")"
 
 reinterpret : (0 src : Ty) -> (dst : Ty) -> (0 valid : CanBitcast src dst) -> String -> String
-reinterpret _ dst _ x = "as_type<" ++ (mslTyInfo dst).name ++ ">(" ++ x ++ ")"
+reinterpret _ dst _ x = "as_type<" ++ mslType dst ++ ">(" ++ x ++ ")"
 
 -- Extensions select the interpretation of the source bits independently
 -- of their storage type. Reinterpret at the original width before Metal
@@ -64,33 +64,29 @@ emitAluExpr st nd op =
       two : String -> String -> String -> Either String String
       two = \s, a, b => Right ("(" ++ a ++ " " ++ s ++ " " ++ b ++ ")")
       call = \f, a, b => one f (a ++ ", " ++ b)
+      -- Arithmetic sign operations can flush subnormal inputs with either sign.
+      neg = \x => if ty == TF32 then "as_type<float>(as_type<uint>(" ++ x ++ ") ^ 0x80000000u)"
+                  else "as_type<" ++ mslType ty ++ ">(ushort(as_type<ushort>(" ++ x ++ ") ^ 0x8000u))"
+      reciprocal = two "/" (mslType ty ++ "(1.0f)")
+      integral = \f, x => one (mslType ty) (f ++ "(::idris_integral(float(" ++ x ++ ")))")
   in case (op, map (nameOf st) nd.src) of
     (AluNeg, [a])    => Right (mslArithmetic ty "-" "0" a)
-    (AluFNeg, [a])   => one "-" a
+    (AluFNeg, [a])   => Right (neg a)
     (AluBitNot, [a]) => one "~" a
     (AluNot, [a])    => one "!" a
-    (AluSqrt, [a])   => one "sqrt" a
-    (AluSin, [a])    => one "sin" a
-    (AluCos, [a])    => one "cos" a
-    (AluTan, [a])    => one "tan" a
-    (AluASin, [a])   => one "asin" a
-    (AluACos, [a])   => one "acos" a
-    (AluATan, [a])   => one "atan" a
-    (AluExp, [a])    => one "exp" a
-    (AluLog, [a])    => one "log" a
-    (AluFloor, [a])  => one "floor" a
-    (AluCeil, [a])   => one "ceil" a
+    (AluSqrt, [a])   => one "::idris_sqrt" a
+    (AluExp, [a])    => one (if ty == TBF16 then "::idris_exp" else "exp") a
+    (AluFloor, [a])  => integral "floor" a
+    (AluCeil, [a])   => integral "ceil" a
     (AluPopcnt, [a]) => one "popcount" a
-    (AluClz, [a])    => one "clz" a
-    (AluCtz, [a])    => one "ctz" a
-    (AluExp2, [a])   => one "exp2" a
-    (AluLog2, [a])   => one "log2" a
-    (AluRsqrt, [a])  => one "rsqrt" a
+    (AluRsqrt, [a])  => reciprocal ("::idris_sqrt(" ++ a ++ ")")
     (AluBswap, [a])  => Right (byteSwap ty a)
-    (AluSplat, [a])  => one (mslTyInfo ty).name a
-    (AluRecip, [a])  => two "/" ((mslTyInfo ty).name ++ "(1.0f)") a
+    (AluSplat, [a])  => one (mslType ty) a
+    (AluRecip, [a])  => reciprocal a
+    (_, [a]) => if elem op [AluSin, AluCos, AluTan, AluASin, AluACos, AluATan, AluLog, AluClz, AluCtz, AluExp2, AluLog2]
+                   then one (aluOpName op) a else Left ("unsupported unary Metal operation " ++ aluOpName op)
     (AluSub, [a,b])  => Right (mslArithmetic ty "-" a b)
-    (AluFSub, [a,b]) => if ty == TF32 then call "::idris_add" a ("-(" ++ b ++ ")") else two "-" a b
+    (AluFSub, [a,b]) => if ty == TF32 then call "::idris_add" a (neg b) else two "-" a b
     (AluUDiv, [a,b]) => two "/" a b
     (AluFDiv, [a,b]) => two "/" a b
     (AluURem, [a,b]) => two "%" a b
@@ -133,7 +129,7 @@ euclid indent n modulo st = do
       v = "v" ++ show n.nodeId
       d = "d" ++ v
       r = "r" ++ v
-      decl = "const " ++ (mslTyInfo n.ty).name ++ " "
+      decl = "const " ++ mslType n.ty ++ " "
       divisor = "(" ++ a ++ " == " ++ mslIdentity DomainMin n.ty ++ " && " ++ b ++ " == -1) ? 1 : " ++ b
       correction = if modulo then "(" ++ d ++ " > 0 ? " ++ r ++ " + " ++ d ++ " : " ++ r ++ " - " ++ d ++ ")"
                    else "(" ++ a ++ " / " ++ d ++ ") - (" ++ d ++ " > 0 ? 1 : -1)"
@@ -156,14 +152,14 @@ emitExpressionM : IndexedGraph -> Nat -> UOpNode -> MetalState -> Either String 
 emitExpressionM ig indent nd st =
   if isEmitted st nd.nodeId then Right st
   else
-    let info = mslTyInfo nd.ty
+    let nm = mslType nd.ty
         vn   = "v" ++ show nd.nodeId
         bindDecl : String -> MetalState
-        bindDecl rhs = bindVar nd.nodeId vn (emitLine indent ("const " ++ info.name ++ " " ++ vn ++ " = " ++ rhs ++ ";") st)
+        bindDecl rhs = bindVar nd.nodeId vn (emitLine indent ("const " ++ nm ++ " " ++ vn ++ " = " ++ rhs ++ ";") st)
     in case nd.instr of
          InstConst cv =>
            if nd.ty == TUnit then Right (bindVar nd.nodeId "0u" st)
-           else let lit = formatConstLit cv nd.ty
+           else let lit = formatConstLit cv
                 in Right (if nd.ty == TF64 then bindVar nd.nodeId lit st else bindDecl lit)
          InstAlu AluEuclidDiv => euclid indent nd False st
          InstAlu AluEuclidMod => euclid indent nd True st
@@ -173,7 +169,7 @@ emitExpressionM ig indent nd st =
              [s0] => do
                srcTy <- valueTyM ig s0
                let x = nameOf st s0
-                   convert = \v => bindDecl ("static_cast<" ++ info.name ++ ">(" ++ v ++ ")")
+                   convert = \v => bindDecl ("static_cast<" ++ nm ++ ">(" ++ v ++ ")")
                case cop of
                  CastBitcast => case decideBitcast srcTy nd.ty of
                    Just ok => Right (bindDecl (reinterpret srcTy nd.ty ok x))
