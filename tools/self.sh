@@ -27,7 +27,7 @@ ln -s "$toolchain" "$run/.toolchain"
 runtime=$IDRIS_LLVM_HOSTED/runtime
 export IDRIS_LLVM_ROOT="$run" IDRIS_LLVM_RUNTIME_DIR="$run/build/dev/runtime"
 mkdir -p "$IDRIS_LLVM_RUNTIME_DIR/wasm64-unknown-unknown"
-export PATH="$chez_prefix/bin:$llvm_bin:$PATH"
+export PATH="$chez_prefix/bin:$llvm_bin:$PATH" TMPDIR="$run"
 unset IDRIS2_PREFIX IDRIS2_PACKAGE_PATH IDRIS2_PATH DESTDIR
 
 # Compare the staged bytes too. Two reads of the live checkout alone
@@ -109,8 +109,8 @@ compile() {
   name=$1
   main=$2
   shift 2
-  phase "$name" "$prev/idris-llvm" --tool-processes=1 --stats --source-dir "$PWD" --prefix "$IDRIS2_PREFIX" \
-    "$@" --save-request="$out/$name.uirm" "$PWD/$main" -o "$out/$name"
+  phase "$name" "$prev/idris-llvm" --tool-processes=8 --no-lto-cache --stats \
+    --source-dir "$PWD" --prefix "$IDRIS2_PREFIX" "$@" --save-request="$out/$name.uirm" "$PWD/$main" -o "$out/$name"
 }
 
 # Strip only the TTC version directory. Compare the exact declared paths
@@ -128,8 +128,6 @@ stage() {
   export IDRIS2_PREFIX="$out/prefix"
   mkdir -p "$IDRIS2_PREFIX"
   cp -R "$run/packages" "$out/packages"
-  # ThinLTO may reuse work within a link, never across different stages.
-  export TMPDIR=$out
   cd "$out/packages"
   while read -r pkg; do
     phase "$pkg" "$prev/idris-llvm" --prefix "$IDRIS2_PREFIX" \
@@ -139,8 +137,9 @@ stage() {
     interfaces "$pkg" "${metadata%/*}"
   done < "$run/packages.plan"
   cd "$run/src/$compiler"
-  # The manifest supplies only -p and package names.
-  compile "$compiler" "$compiler_main" $compiler_packages
+  # The manifest supplies only -p and package names. The units decide the
+  # bytes, so their count is fixed here and never follows the host.
+  compile "$compiler" "$compiler_main" --cgu=8 $compiler_packages
   interfaces idris-llvm-front "$out/$compiler.idris-build/ttc"
 }
 
@@ -156,7 +155,6 @@ compare() {
 
 client() (
   out=$run/client
-  export TMPDIR=$out
   cd "$run/src/dev"
   compile revision Self.idr -p idris-json --total
   compile dev Main.idr -p idris-json
@@ -165,8 +163,7 @@ client() (
   cmp expected run-stdout
   # The tool works in a checkout, using the runtime from its publication.
   cd "$root"
-  export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_TOOL="$out/dev"
-  export IDRIS_LLVM_TIMEOUT="$timeout_cmd" IDRIS_LLVM_SHA256="$sha256_tool" IDRIS_LLVM_NCPU="$ncpu"
+  export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_TOOL="$out/dev" IDRIS_LLVM_TIMEOUT="$timeout_cmd"
   phase dev-help "$IDRIS_LLVM_TOOL" --help
   phase dev-archive "$IDRIS_LLVM_TOOL" archive-check wrapper "$IDRIS_LLVM_RUNTIME_DIR/libidris_rt.a"
 )
