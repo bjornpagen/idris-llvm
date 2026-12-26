@@ -24,6 +24,7 @@ import Data.Nat
 import Data.So
 import Data.Singleton
 import Linear.Notation
+import System
 
 %default total
 
@@ -358,64 +359,86 @@ shape (Stored e _) = e
 
 ||| Direct 1D tabulation tail loop: advances native slot counter and `Nat`
 ||| index together without calling `following` or checking axis bounds.
-storeAfter1 : (Index [<n] -> a) -> ArrayData a -> (done : Nat) -> (slot : Int) -> (left : Nat) ->
+storeAfter1 : (Index [<n] -> PrimIO a) -> ArrayData a -> (done : Nat) -> (slot : Int) -> (left : Nat) ->
               (0 _ : done + left = n) -> PrimIO ()
 storeAfter1 _ _ _ _ Z _ w = MkIORes () w
 storeAfter1 f slots done slot (S left) fits w =
   let 0 next = trans (plusSuccRightSucc done left) fits
-      MkIORes _ w = prim__arraySet slots slot
-        (f [<natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))}]) w
+      MkIORes v w = f [<natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))}] w
+      MkIORes _ w = prim__arraySet slots slot v w
   in storeAfter1 f slots (S done) (slot + 1) left next w
 
 ||| `f` at each of the `left` indices after `i` in row-major order, put in
 ||| the slots from `slot` on.
-storeAfter : Extents s -> (Index s -> a) -> Index s -> ArrayData a -> (slot : Int) -> (left : Nat) -> PrimIO ()
+storeAfter : Extents s -> (Index s -> PrimIO a) -> Index s -> ArrayData a -> (slot : Int) -> (left : Nat) -> PrimIO ()
 storeAfter e f i slots slot Z w = MkIORes () w
 storeAfter e f i slots slot (S left) w =
   let next = following e i
-      MkIORes _ w = prim__arraySet slots slot (f next) w
+      MkIORes v w = f next w
+      MkIORes _ w = prim__arraySet slots slot v w
   in storeAfter e f next slots (slot + 1) left w
 
-tabulateInit0 : (Index [<] -> a) -> PrimIO (Array [<] a)
-tabulateInit0 f w =
-  let MkIORes slots w = prim__newArray 1 (f [<]) w
-  in MkIORes (Stored [<] slots) w
+-- Primitive lengths are signed. Check fresh or growing storage before
+-- evaluating the first element. A same-size or smaller copy already fits.
+maxSlots : Nat
+maxSlots = 9223372036854775807
 
-tabulateInit1 : (m : Nat) -> (Index [<S m] -> a) -> PrimIO (Array [<S m] a)
+slotCount : Nat -> PrimIO Int
+slotCount n w = if n > maxSlots
+                   then toPrim (die "array slot count exceeds signed 64-bit range") w
+                   else MkIORes (cast n) w
+
+freshSlots : Nat -> a -> PrimIO (ArrayData a)
+freshSlots n v w = let MkIORes len w = slotCount n w in prim__newArray len v w
+
+tabulateInit1 : (m : Nat) -> (Index [<S m] -> PrimIO a) -> PrimIO (Array [<S m] a)
 tabulateInit1 m f w =
-  let MkIORes slots w = prim__newArray (cast (S m)) (f [<FZ]) w
+  let MkIORes len w = slotCount (S m) w
+      MkIORes v w = f [<FZ] w
+      MkIORes slots w = prim__newArray len v w
       MkIORes _ w = storeAfter1 f slots 1 1 m Refl w
   in MkIORes (Stored ([<] :< S m) slots) w
 
-tabulateInit : Extents s -> (Index s -> a) -> Index s -> PrimIO (Array s a)
+tabulateInit : Extents s -> (Index s -> PrimIO a) -> Index s -> PrimIO (Array s a)
 tabulateInit e f i w =
-  let MkIORes slots w = prim__newArray (cast (volume e)) (f i) w
-      MkIORes _ w = storeAfter e f i slots 1 (pred (volume e)) w
+  let n = volume e in
+  let MkIORes len w = slotCount n w
+      MkIORes v w = f i w
+      MkIORes slots w = prim__newArray len v w
+      MkIORes _ w = storeAfter e f i slots 1 (pred n) w
   in MkIORes (Stored e slots) w
+
+-- Pure and effectful producers advance the same index and slot together.
+generate : Extents s -> (Index s -> PrimIO a) -> IO (Array s a)
+generate [<] f = fromPrim $ \w =>
+  let MkIORes v w = f [<] w
+      MkIORes slots w = prim__newArray 1 v w
+  in MkIORes (Stored [<] slots) w
+generate ([<] :< Z) _ = pure (Empty ([<] :< Z) Refl)
+generate ([<] :< S m) f = fromPrim (tabulateInit1 m f)
+generate e f = case start e of
+  Elementless empty => pure (Empty e empty)
+  From i => fromPrim (tabulateInit e f i)
 
 ||| The array whose element at each index is `f` of the index: `f` is
 ||| applied once at each index, in row-major order (the last axis fastest),
 ||| and never when the shape has no element.
 export
 tabulate : Extents s -> (Index s -> a) -> Array s a
-tabulate [<] f = unsafePerformIO (fromPrim (tabulateInit0 f))
-tabulate ([<] :< Z) _ = Empty ([<] :< Z) Refl
-tabulate ([<] :< S m) f = unsafePerformIO (fromPrim (tabulateInit1 m f))
-tabulate e f = case start e of
-  Elementless empty => Empty e empty
-  From i => unsafePerformIO (fromPrim (tabulateInit e f i))
+tabulate e f = unsafePerformIO (generate e (\i, w => MkIORes (f i) w))
 
-fillInit : Extents s -> a -> PrimIO (Array s a)
-fillInit e v w =
-  let MkIORes slots w = prim__newArray (cast (volume e)) v w
-  in MkIORes (Stored e slots) w
+||| Apply `act` once per index in row-major order, taking no actions for
+||| empty extents. Later reads of the resulting array are pure.
+export
+tabulateIO : Extents s -> (Index s -> IO a) -> IO (Array s a)
+tabulateIO e act = generate e (\i => toPrim (act i))
 
 ||| Array filled with `v` in a single allocation pass (no second write loop).
 export
 fillArray : Extents s -> a -> Array s a
 fillArray e v = case start e of
   Elementless empty => Empty e empty
-  From _ => unsafePerformIO (fromPrim (fillInit e v))
+  From _ => Stored e (unsafePerformIO (fromPrim (freshSlots (volume e) v)))
 
 ||| Read one slot directly from `slots`.
 readSlot : ArrayData a -> (slot : Int) -> a
@@ -465,29 +488,29 @@ foldrArray g z (Stored e slots) = case volume e of
   Z => z
   S rest => unsafePerformIO (fromPrim (foldSlotsBack g slots (cast rest) (S rest) z))
 
-mapRun : (a -> b) -> (source : ArrayData a) -> (target : ArrayData b) -> (slot : Int) -> (left : Nat) -> PrimIO ()
-mapRun _ _ _ _ Z w = MkIORes () w
+mapRun : (a -> b) -> ArrayData a -> ArrayData b -> (slot : Int) -> (left : Nat) -> PrimIO (ArrayData b)
+mapRun _ _ target _ Z w = MkIORes target w
 mapRun f source target slot (S left) w =
   let MkIORes x w = prim__arrayGet source slot w
       MkIORes _ w = prim__arraySet target slot (f x) w
   in mapRun f source target (slot + 1) left w
 
-mapInit : (a -> b) -> Extents s -> ArrayData a -> (rest : Nat) -> PrimIO (Array s b)
-mapInit f e slots rest w =
+-- Keep the extent and the source slots on the same call edge. Capturing
+-- the slots in a shared builder hides which input supplied a failed bound.
+mapInit : (a -> b) -> (e : Extents s) -> ArrayData a ->
+          (n : Nat) -> (0 _ : volume e = n) -> PrimIO (Array s b)
+mapInit _ e _ Z empty w = MkIORes (Empty e empty) w
+mapInit f e slots (S rest) _ w =
   let MkIORes x0 w = prim__arrayGet slots 0 w
       MkIORes target w = prim__newArray (cast (S rest)) (f x0) w
-      MkIORes _ w = mapRun f slots target 1 rest w
-  in MkIORes (Stored e target) w
-
-mapStored : (a -> b) -> (e : Extents s) -> ArrayData a -> (n : Nat) -> (0 _ : volume e = n) -> Array s b
-mapStored _ e _ Z empty = Empty e empty
-mapStored f e slots (S rest) _ = unsafePerformIO (fromPrim (mapInit f e slots rest))
+      MkIORes result w = mapRun f slots target 1 rest w
+  in MkIORes (Stored e result) w
 
 ||| Elementwise map in row-major slot order with zero `Index` allocation.
 export
 mapArray : (a -> b) -> Array s a -> Array s b
 mapArray _ (Empty e empty) = Empty e empty
-mapArray f (Stored e slots) = mapStored f e slots (volume e) Refl
+mapArray f (Stored e slots) = unsafePerformIO (fromPrim (mapInit f e slots (volume e) Refl))
 
 zipRun : (a -> b -> c) -> (xs : ArrayData a) -> (ys : ArrayData b) -> (target : ArrayData c) ->
          (slot : Int) -> (left : Nat) -> PrimIO ()
@@ -498,32 +521,29 @@ zipRun f xs ys target slot (S left) w =
       MkIORes _ w = prim__arraySet target slot (f x y) w
   in zipRun f xs ys target (slot + 1) left w
 
-zipInit : (a -> b -> c) -> Extents s -> ArrayData a -> ArrayData b -> (rest : Nat) -> PrimIO (Array s c)
-zipInit f e xs ys rest w =
+zipInit : (a -> b -> c) -> (e : Extents s) -> ArrayData a -> ArrayData b ->
+          (n : Nat) -> (0 _ : volume e = n) -> PrimIO (Array s c)
+zipInit _ e _ _ Z empty w = MkIORes (Empty e empty) w
+zipInit f e xs ys (S rest) _ w =
   let MkIORes x0 w = prim__arrayGet xs 0 w
       MkIORes y0 w = prim__arrayGet ys 0 w
       MkIORes target w = prim__newArray (cast (S rest)) (f x0 y0) w
       MkIORes _ w = zipRun f xs ys target 1 rest w
   in MkIORes (Stored e target) w
 
-zipStored : (a -> b -> c) -> (e : Extents s) -> ArrayData a -> ArrayData b ->
-            (n : Nat) -> (0 _ : volume e = n) -> Array s c
-zipStored _ e _ _ Z empty = Empty e empty
-zipStored f e xs ys (S rest) _ = unsafePerformIO (fromPrim (zipInit f e xs ys rest))
-
 ||| Elementwise zip in row-major slot order with zero `Index` allocation.
 export
 zipArray : (a -> b -> c) -> Array s a -> Array s b -> Array s c
 zipArray _ (Empty e empty) _ = Empty e empty
 zipArray _ _ (Empty e empty) = Empty e empty
-zipArray f (Stored e xs) (Stored _ ys) = zipStored f e xs ys (volume e) Refl
+zipArray f (Stored e xs) (Stored _ ys) = unsafePerformIO (fromPrim (zipInit f e xs ys (volume e) Refl))
 
-copySlice : Extents c -> ArrayData a -> (from : Int) -> (len : Nat) -> PrimIO (Array c a)
-copySlice ec src from len w =
+copySlice : ArrayData a -> (from : Int) -> (len : Nat) -> PrimIO (ArrayData a)
+copySlice src from len w =
   let MkIORes first w = prim__arrayGet src from w
       MkIORes target w = prim__newArray (cast len) first w
       MkIORes _ w = copyRun src (from + 1) 1 target 1 1 (pred len) w
-  in MkIORes (Stored ec target) w
+  in MkIORes target w
 
 0 emptyCellOf : {f, c : Shape} -> (e : Extents (f ++ c)) -> (ef : Extents f) -> (ec : Extents c) ->
                 Index f -> volume e = Z -> volume ec = Z
@@ -549,7 +569,9 @@ nest form (Stored e slots) =
     From _ =>
       let volEc = volume ec
           volEcInt : Int = cast volEc
-      in tabulate ef (\p => unsafePerformIO (fromPrim (copySlice ec slots (offset ef p * volEcInt) volEc)))
+      in unsafePerformIO $ generate ef $ \p, w =>
+           let MkIORes cell w = copySlice slots (offset ef p * volEcInt) volEc w
+           in MkIORes (Stored ec cell) w
 
 copyCellRun : Array c a -> ArrayData a -> (to : Int) -> (width : Nat) -> PrimIO ()
 copyCellRun (Empty _ _) _ _ _ w = MkIORes () w
@@ -568,7 +590,7 @@ mergeRuns cells at target to width' width (S left) w =
 
 mergeInit : Extents (f ++ c) -> ArrayData (Array c a) -> a -> (width, rows : Nat) -> PrimIO (Array (f ++ c) a)
 mergeInit e cells first width rows w =
-  let MkIORes target w = prim__newArray (cast (volume e)) first w
+  let MkIORes target w = freshSlots (volume e) first w
       MkIORes _ w = mergeRuns cells 0 target 0 (cast width) width rows w
   in MkIORes (Stored e target) w
 
@@ -667,11 +689,11 @@ slotsOf : Array s a -> Index s -> ArrayData a
 slotsOf (Empty e empty) i = noElement e empty i
 slotsOf (Stored _ slots) _ = slots
 
-takeInit : Extents (f :< k) -> ArrayData a -> (srcWidth, dstWidth, rows : Nat) -> PrimIO (Array (f :< k) a)
-takeInit e slots srcWidth dstWidth rows w =
-  let MkIORes first w = prim__arrayGet slots 0 w
+sliceRows : Extents (f :< k) -> ArrayData a -> (skip, srcWidth, rows : Nat) -> PrimIO (Array (f :< k) a)
+sliceRows e@(_ :< width) slots skip srcWidth rows w =
+  let MkIORes first w = prim__arrayGet slots (cast skip) w
       MkIORes target w = prim__newArray (cast (volume e)) first w
-      MkIORes _ w = copyRows slots 0 (cast srcWidth) target 0 (cast dstWidth) dstWidth rows w
+      MkIORes _ w = copyRows slots (cast skip) (cast srcWidth) target 0 (cast width) width rows w
   in MkIORes (Stored e target) w
 
 ||| An array of one row of `n`, or of many: the first `k` elements of one
@@ -685,7 +707,7 @@ taken k fits x (fe :< n) = case start (fe :< k) of
     let slots = slotsOf x (leading fits i) in
     case volume fe of
       1 => Stored (fe :< k) slots
-      rows => unsafePerformIO (fromPrim (takeInit (fe :< k) slots n k rows))
+      rows => unsafePerformIO (fromPrim (sliceRows (fe :< k) slots 0 n rows))
 
 ||| The first `k` positions of the last axis: at `p :< j`, `x !! (p :< j)`.
 export
@@ -697,20 +719,12 @@ take k @{fits} x = taken k fits x (shape x)
 trailing : (k : Nat) -> (0 _ : LTE k n) -> Index (f :< minus n k) -> Index (f :< n)
 trailing k fits (p :< j) = p :< past k fits j
 
-dropInit : Extents (f :< minus n k) -> ArrayData a -> (skip, srcWidth, rows : Nat) -> PrimIO (Array (f :< minus n k) a)
-dropInit e slots skip srcWidth rows w =
-  let width = minus srcWidth skip
-      MkIORes first w = prim__arrayGet slots (cast skip) w
-      MkIORes target w = prim__newArray (cast (volume e)) first w
-      MkIORes _ w = copyRows slots (cast skip) (cast srcWidth) target 0 (cast width) width rows w
-  in MkIORes (Stored e target) w
-
 dropped : (k : Nat) -> (0 fits : LTE k n) -> Array (f :< n) a -> Extents (f :< n) -> Array (f :< minus n k) a
 dropped k fits x (fe :< n) = case start (fe :< minus n k) of
   Elementless empty => Empty (fe :< minus n k) empty
   From i =>
     let slots = slotsOf x (trailing k fits i) in
-    unsafePerformIO (fromPrim (dropInit (fe :< minus n k) slots k n (volume fe)))
+    unsafePerformIO (fromPrim (sliceRows (fe :< minus n k) slots k n (volume fe)))
 
 ||| The positions of the last axis after the first `k`: at `p :< j`,
 ||| `x !! (p :< k + j)`.
@@ -733,7 +747,7 @@ copyArrRows (Stored _ slots) across target to along width rows w =
 appendInit : Extents (f :< n + m) -> a -> Array (f :< n) a -> Array (f :< m) a -> (w1, w2, rows : Nat) ->
              PrimIO (Array (f :< n + m) a)
 appendInit e first x y w1 w2 rows w =
-  let MkIORes target w = prim__newArray (cast (volume e)) first w
+  let MkIORes target w = freshSlots (volume e) first w
       along : Int = cast (w1 + w2)
       MkIORes _ w = copyArrRows x (cast w1) target 0 along w1 rows w
       MkIORes _ w = copyArrRows y (cast w2) target (cast w1) along w2 rows w
@@ -759,7 +773,7 @@ padded lo hi v x (fe :< n) with (lo + n + hi)
     case start e of
       Elementless empty => LEmpty e empty
       From _ => unsafePerformIO $ fromPrim $ \w =>
-        let MkIORes target w = prim__newArray (cast (volume e)) v w
+        let MkIORes target w = freshSlots (volume e) v w
             MkIORes _ w = copyArrRows x (cast n) target (cast lo) (cast stride) n (volume fe) w
         in MkIORes (LStored e target) w
 
@@ -779,20 +793,6 @@ update (Stored e slots) i v = unsafePerformIO (fromPrim (updateInit e slots (off
 ------------------------------------------------------------------------------
 -- Linear arrays
 ------------------------------------------------------------------------------
-
-||| Fresh linear slots for the extents' elements, every slot holding `v`.
-freshlyL : Extents s -> a -> PrimIO (LArray s a)
-freshlyL e v w =
-  let MkIORes slots w = prim__newArray (cast (volume e)) v w
-  in MkIORes (LStored e slots) w
-
-||| Fresh linear slots copied from `slots` for non-empty extents `e`.
-copySlotsL : Extents s -> ArrayData a -> PrimIO (LArray s a)
-copySlotsL e slots w =
-  let MkIORes first w = prim__arrayGet slots 0 w
-      MkIORes target w = prim__newArray (cast (volume e)) first w
-      MkIORes _ w = copyRun slots 1 1 target 1 1 (pred (volume e)) w
-  in MkIORes (LStored e target) w
 
 ||| Write `v` into `slot` in place, returning `slots` so the caller depends on
 ||| the write on every host.
@@ -884,7 +884,7 @@ namespace LArray
   withArray : Extents s -> a -> (1 _ : (1 _ : LArray s a) -> !* b) -> !* b
   withArray e v k = case start e of
     Elementless empty => k (LEmpty e empty)
-    From _ => k (unsafePerformIO (fromPrim (freshlyL e v)))
+    From _ => k (LStored e (unsafePerformIO (fromPrim (freshSlots (volume e) v))))
 
   ||| The element at an index, and the array given back unchanged.
   export
@@ -977,7 +977,7 @@ namespace LArray
   thaw (Empty e empty) k = k (LEmpty e empty)
   thaw (Stored e slots) k = case start e of
     Elementless empty => k (LEmpty e empty)
-    From _ => k (unsafePerformIO (fromPrim (copySlotsL e slots)))
+    From _ => k (LStored e (unsafePerformIO (fromPrim (copySlice slots 0 (volume e)))))
 
   ||| What `k` returns, given the linear array's elements frozen in place
   ||| behind a handle of a fresh region, and the linear array back with
@@ -1047,14 +1047,6 @@ namespace Frozen
     Left more => Holds (FStored e slots) (readSlot slots (cast at)) (ltOpReflectsLT at m more)
     Right _ => End (FStored e slots)
 
-||| Replace every slot in place with `f` of its element, in row-major order.
-mapSlotsL : (a -> a) -> ArrayData a -> (slot : Int) -> (left : Nat) -> PrimIO (ArrayData a)
-mapSlotsL _ slots _ Z w = MkIORes slots w
-mapSlotsL f slots slot (S left) w =
-  let MkIORes x w = prim__arrayGet slots slot w
-      MkIORes _ w = prim__arraySet slots slot (f x) w
-  in mapSlotsL f slots (slot + 1) left w
-
 ||| Left-fold every slot in row-major order, returning the accumulator and
 ||| linear array in one chained world action.
 foldlSlots : (b -> a -> b) -> b -> Extents s -> ArrayData a -> PrimIO (Res b (const (LArray s a)))
@@ -1099,9 +1091,7 @@ scatterSlots g te accSlots oSlots vSlots slot (S left) w =
 scatterCopy : (b -> a -> b) -> Extents t -> ArrayData b ->
               ArrayData (Index t) -> ArrayData a -> (left : Nat) -> PrimIO (Array t b)
 scatterCopy g te zSlots oSlots vSlots left w =
-  let MkIORes first w = prim__arrayGet zSlots 0 w
-      MkIORes target w = prim__newArray (cast (volume te)) first w
-      MkIORes _ w = copyRun zSlots 1 1 target 1 1 (pred (volume te)) w
+  let MkIORes target w = copySlice zSlots 0 (volume te) w
       MkIORes _ w = scatterSlots g te target oSlots vSlots 0 left w
   in MkIORes (Stored te target) w
 
@@ -1110,7 +1100,7 @@ export
 mapLArray : (a -> a) -> (1 _ : LArray s a) -> LArray s a
 mapLArray _ (LEmpty e empty) = LEmpty e empty
 mapLArray f (LStored e slots) =
-  LStored e (unsafePerformIO (fromPrim (mapSlotsL f slots 0 (volume e))))
+  LStored e (unsafePerformIO (fromPrim (mapRun f slots slots 0 (volume e))))
 
 ||| Left-fold every element of a linear array in row-major order, returning
 ||| the array unchanged.
@@ -1140,66 +1130,6 @@ scatterArray _ (Empty te empty) _ _ = Empty te empty
 scatterArray g (Stored te zSlots) (Stored _ oSlots) (Stored e vSlots) = case start te of
   Elementless empty => Empty te empty
   From _ => unsafePerformIO (fromPrim (scatterCopy g te zSlots oSlots vSlots (volume e)))
-
-------------------------------------------------------------------------------
--- From the world
-------------------------------------------------------------------------------
-
-actAfter1 : (Index [<n] -> IO a) -> ArrayData a -> (done : Nat) -> (slot : Int) -> (left : Nat) ->
-            (0 _ : done + left = n) -> PrimIO ()
-actAfter1 _ _ _ _ Z _ w = MkIORes () w
-actAfter1 act slots done slot (S left) fits w =
-  let 0 next = trans (plusSuccRightSucc done left) fits
-      MkIORes v w = toPrim (act [<natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))}]) w
-      MkIORes _ w = prim__arraySet slots slot v w
-  in actAfter1 act slots (S done) (slot + 1) left next w
-
-actFrom0 : (Index [<] -> IO a) -> PrimIO (Array [<] a)
-actFrom0 act w =
-  let MkIORes v w = toPrim (act [<]) w
-      MkIORes slots w = prim__newArray 1 v w
-  in MkIORes (Stored [<] slots) w
-
-actFrom1 : (m : Nat) -> (Index [<S m] -> IO a) -> PrimIO (Array [<S m] a)
-actFrom1 m act w =
-  let MkIORes v w = toPrim (act [<FZ]) w
-      MkIORes slots w = prim__newArray (cast (S m)) v w
-      MkIORes _ w = actAfter1 act slots 1 1 m Refl w
-  in MkIORes (Stored ([<] :< S m) slots) w
-
-||| The result of `act` at each of the `left` indices after `i` in
-||| row-major order, run in that order, put in the slots from `slot` on.
-actAfter : Extents s -> (Index s -> IO a) -> Index s -> ArrayData a -> (slot : Int) -> (left : Nat) -> PrimIO ()
-actAfter e act i slots slot Z w = MkIORes () w
-actAfter e act i slots slot (S left) w =
-  let next = following e i
-      MkIORes v w = toPrim (act next) w
-      MkIORes _ w = prim__arraySet slots slot v w
-  in actAfter e act next slots (slot + 1) left w
-
-||| The result of `act` at every index from the first, in row-major order:
-||| the first's in every slot as it is made, and each later one's in its
-||| own.
-actFrom : Extents s -> (Index s -> IO a) -> Index s -> PrimIO (Array s a)
-actFrom e act i w =
-  let MkIORes v w = toPrim (act i) w
-      MkIORes slots w = prim__newArray (cast (volume e)) v w
-      MkIORes _ w = actAfter e act i slots 1 (pred (volume e)) w
-  in MkIORes (Stored e slots) w
-
-||| The array whose element at each index is the result of `act` at the
-||| index: the actions run once each, in row-major order and in the
-||| world's order, and none runs when the shape has no element. This is
-||| how a value is taken from something the world orders (a buffer, an
-||| `IOArray`) once, so that the code that reads it after is pure.
-export
-tabulateIO : Extents s -> (Index s -> IO a) -> IO (Array s a)
-tabulateIO [<] act = fromPrim (actFrom0 act)
-tabulateIO ([<] :< Z) _ = pure (Empty ([<] :< Z) Refl)
-tabulateIO ([<] :< S m) act = fromPrim (actFrom1 m act)
-tabulateIO e act = case start e of
-  Elementless empty => pure (Empty e empty)
-  From i => fromPrim (actFrom e act i)
 
 ------------------------------------------------------------------------------
 -- Direct-Style Linear Region Kernel (Zero-Closure, Int-Indexed, Zero-Copy)
@@ -1277,9 +1207,16 @@ closeRegion MkTok = MkBang MkClosed
 
 ||| Allocate a fresh `Flat r cap a` of `cap` elements initialized to `v`.
 export
+newFlatW : (cap : Nat) -> a -> PrimIO (Flat r cap a)
+newFlatW cap v w =
+  let MkIORes slots w = freshSlots cap v w
+  in MkIORes (MkFlat slots) w
+
+||| Allocate a fresh `Flat r cap a` of `cap` elements initialized to `v`.
+export
 newFlat : (cap : Nat) -> a -> (1 _ : Tok r) -> Res (Flat r cap a) (const (Tok r))
 newFlat cap v tok =
-  pairTok (MkFlat (unsafePerformIO (fromPrim (prim__newArray (cast cap) v)))) tok
+  pairTok (unsafePerformIO (fromPrim (newFlatW cap v))) tok
 
 public export
 clampNonNegInt : Int -> Int
@@ -1360,13 +1297,6 @@ runFlatWClosed build freeze =
   let r = unsafePerformIO (fromPrim (build ()))
   in freeze () MkClosed r
 
-||| Allocate a fresh `Flat r cap a` of `cap` elements initialized to `v`.
-export
-newFlatW : (cap : Nat) -> a -> PrimIO (Flat r cap a)
-newFlatW cap v w0 =
-  let MkIORes slots w1 = prim__newArray (cast cap) v w0
-  in MkIORes (MkFlat slots) w1
-
 ||| Allocate a fresh `Flat r (cast (clampNonNegInt n)) a` using a machine `Int`
 ||| capacity (clamped to `>= 0`).
 export
@@ -1415,7 +1345,7 @@ tabIntAfter act slots i end w =
 
 tabIntInit : (m : Nat) -> (Int -> IO a) -> PrimIO (Vector (S m) a)
 tabIntInit m act w =
-  let len : Int = cast (S m)
+  let MkIORes len w = slotCount (S m) w
       MkIORes v0 w1 = toPrim (act 0) w
       MkIORes slots w2 = prim__newArray len v0 w1
       MkIORes _ w3 = tabIntAfter act slots 1 len w2
