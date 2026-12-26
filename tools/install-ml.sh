@@ -1,34 +1,33 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# Install into a fresh application SDK. The compiler and device releases stay immutable.
+# A GPUP reader distinguishes bad plan bytes (1) from a missing expectation (2).
 set -eu
-unset CDPATH IDRIS2_PREFIX IDRIS2_PACKAGE_PATH IDRIS2_PATH IDRIS2_LIBS IDRIS2_DATA DESTDIR
+unset CDPATH IDRIS2_PREFIX IDRIS2_PACKAGE_PATH IDRIS2_PATH IDRIS2_LIBS IDRIS2_DATA DESTDIR IDRIS_LLVM_TOOLCHAIN
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 [ "$#" = 3 ] || { echo 'usage: install-ml.sh HOSTED DEVICES NEW_SDK' >&2; exit 2; }
-driver=$(cd "$1" && pwd -P)
+IDRIS_LLVM_HOSTED=${1:?} runner=${IDRIS_LLVM_RUNTIME_DIR:-$root/build/dev/runtime}/idris-ml-run
+. "$root/tools/toolchain.sh"
 devices=$(cd "$2" && pwd -P)
-mkdir "$3"
-sdk=$(cd "$3" && pwd -P)
-export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_RUNTIME_DIR="$driver/runtime"
-export PATH="$root/.toolchain/llvm/bin:$root/.toolchain/idris2/bin:$root/.toolchain/chez/bin:$PATH"
-timeout=$(command -v gtimeout || command -v timeout)
-export CHEZ="$root/.toolchain/chez/bin/scheme"
-api=$(basename "$(idris2 --libdir)")
-ln -s "$driver/exec" "$sdk/exec"
-ln -s "$driver/runtime" "$sdk/runtime"
-cp -R "$(cd "$driver/prefix" && pwd -P)" "$(cd "$devices/host" && pwd -P)" "$sdk/"
-cp "$root/build/dev/runtime/idris-ml-run" "$sdk/"
+export PATH="$llvm_bin:$idris_prefix/bin:$chez_prefix/bin:$PATH" CHEZ="$chez_prefix/bin/scheme"
+api=$("${timeout_cmd:?$timeout_missing}" 10 "$idris2" --libdir)
+export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_RUNTIME_DIR="$IDRIS_LLVM_HOSTED/runtime"
+if [ ! -x "$idris_llvm" ] || [ ! -d "$checkout_prefix" ] || ! test -s "$devices/host/${api##*/}"/idris-array-device-*/*/Array/Device/GpuPlan.ttc ||
+   ! cmp "${runner%/*}/libidris_rt.a" "$IDRIS_LLVM_RUNTIME_DIR/libidris_rt.a" ||
+   "$timeout_cmd" 10 "$runner" --plan /dev/null --expect-plan "$(printf %064d 0)" 2>/dev/null || [ "$?" -ne 1 ] ||
+   "$timeout_cmd" 10 "$runner" --plan /dev/null 2>/dev/null || [ "$?" -ne 2 ]; then
+  echo "Expected matching hosted compiler, device packages and GPUP runner ($runner)" >&2
+  exit 1
+fi
+sdk=$(mkdir "$3" && cd "$3" && pwd -P)
+ln -s "$IDRIS_LLVM_HOSTED/exec" "$IDRIS_LLVM_RUNTIME_DIR" "$sdk/"
+cp -RH "$checkout_prefix" "$devices/host" "$runner" "$sdk/"
+cmp "$runner" "$sdk/idris-ml-run"
 for p in idris-ml idris-ml-cpu idris-ml-metal; do
-  src="$sdk/input/$p"
-  mkdir -p "$src"
-  cp -R "$root/libs/$p/ML" "$root/libs/$p/$p.ipkg" "$src/"
-  cd "$src"
-  if [ "$p" != idris-ml-metal ]; then
-    "$timeout" -k 10 480 "$driver/exec/idris-llvm" --prefix "$sdk/prefix" --install-pkg "$src/$p.ipkg"
-  fi
-  if [ "$p" != idris-ml-cpu ]; then
-    IDRIS2_PREFIX="$sdk/host" IDRIS2_PACKAGE_PATH="$sdk/host/$api:$root/.toolchain/idris2/$api" \
-      "$timeout" -k 10 240 idris2 -Xcheck-hashes --build-dir "$sdk/objects/$p" --install "$p.ipkg"
-  fi
+  mkdir -p "$sdk/input/$p"
+  cd "$sdk/input/$p"
+  cp -R "$root/libs/$p/ML" "$root/libs/$p/$p.ipkg" .
+  [ "$p" = idris-ml-metal ] || "$timeout_cmd" -k 10 480 "$idris_llvm" --prefix "$sdk/prefix" --install-pkg "$PWD/$p.ipkg"
+  [ "$p" = idris-ml-cpu ] || IDRIS2_PREFIX="$sdk/host" IDRIS2_PACKAGE_PATH="$sdk/host/${api##*/}:$api" \
+    "$timeout_cmd" -k 10 240 "$idris2" -Xcheck-hashes --build-dir "$sdk/objects/$p" --install "$p.ipkg"
 done
