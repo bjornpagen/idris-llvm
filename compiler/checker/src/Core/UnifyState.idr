@@ -129,10 +129,6 @@ record Guesses where
   determined : IntMap (FC, Name)
   guessesHeld : Nat
 
-export
-noGuesses : Guesses
-noGuesses = MkGuesses empty empty empty 0
-
 ||| Whether `i` is a guess, in whichever home.
 export
 isGuess : Int -> Guesses -> Bool
@@ -316,7 +312,7 @@ export
 initUState : UState
 initUState = MkUState
   { holes = empty
-  , guesses = noGuesses
+  , guesses = MkGuesses empty empty empty 0
   , currentHoles = empty
   , delayedHoles = []
   , constraints = empty
@@ -512,11 +508,13 @@ retryAll : {auto u : Ref UST UState} -> Core ()
 retryAll = update UST { guesses $= \gs => { ready := mergeLeft gs.ready gs.waiting,
                                               waiting := empty } gs }
 
-||| Abandon all pending guesses, and what only a guess reads: their wait
-||| entries and the postponed constraints.
+||| A declaration is over, checked or given up: the holes it leaves and the
+||| names and numbers it took stay, and the rest of the state starts anew.
 export
 clearGuesses : {auto u : Ref UST UState} -> Core ()
-clearGuesses = update UST { guesses := noGuesses, waits := UnionFind.empty, constraints := empty }
+clearGuesses = update UST $ \ust =>
+    { holes := ust.holes, delayedHoles := ust.delayedHoles, nextName := ust.nextName, blockOrdinals := ust.blockOrdinals,
+      nextConstraint := ust.nextConstraint, solvedCount := ust.solvedCount } initUState
 
 -- Delete an unknown from all hole tables in `UState`.
 dropHoleTables : Int -> UState -> UState
@@ -970,7 +968,6 @@ checkValidHole base (idx, (fc, _))
                   do ust <- get UST
                      let Just (MkConstraint fc l env x y) = lookup con (constraints ust)
                           | Nothing => pure ()
-                     put UST ({ guesses := noGuesses, waits := UnionFind.empty } ust)
                      xnf <- quoteCleared defs env x
                      ynf <- quoteCleared defs env y
                      throw (CantSolveEq fc (gamma defs) env xnf ynf)
