@@ -43,6 +43,9 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope} (defs : Defs) (env : Env Te
     quoteArg : {0 bound : Scope} -> Depth -> LookupScope ->
                SizeOf bound -> Closure free -> Core (Term (bound ++ free))
     quoteArg depth scope sz (MkSharedClosure var _) = quoteArg depth scope sz var
+    -- No `let`'s variable, so itself: most of what an unknown is applied to.
+    quoteArg depth _ sz (MkClosure o _ EmptyL _ (Local fc r@(Just False) _ p))
+        = headLocal sz fc r (outerVar o p) <$ below depth
     quoteArg depth scope sz a = quoteNF depth scope sz !(evalClosureWith scope defs a)
 
     quoteStack : {0 bound : Scope} -> Depth -> LookupScope ->
@@ -186,8 +189,7 @@ data Abstracted : Scoped where
             Abstracted (x :: vars) -> Abstracted vars
 
 -- The binders a value opens, read one Pi at a time: of each, only how it
--- is given is read back, and nothing past the `n`th. What stands where a
--- Pi was wanted opens none, and is read back whole, which need not end.
+-- is given is read back, and nothing past the `n`th, or past what is no Pi.
 abstractedFrom : {auto _ : Ref Ctxt Defs} ->
                  {0 bound, vars : Scope} ->
                  Nat -> Defs -> SizeOf bound -> Env Term vars -> NF vars ->
@@ -197,14 +199,13 @@ abstractedFrom (S n) defs sz env (NBind fc x (Pi pfc c p _) sc)
          sc' <- abstractedFrom n defs (suc sz) env scNF
          p' <- quotePi defs env AnyDepth ReturnsReducing sz p
          pure (AbstractsPi fc x pfc c p' sc')
-abstractedFrom _ _ _ _ (NErased {}) = pure Unabstracted
-abstractedFrom Z _ _ _ _ = pure Unabstracted
-abstractedFrom _ defs sz env v = const Unabstracted <$> quoteNF defs env AnyDepth ReturnsReducing sz v
+abstractedFrom _ _ _ _ _ = pure Unabstracted
 
 -- The binders a type opens: a Pi written there is one its value opens, so
 -- only what stands past the written ones is evaluated.
 abstractedIn : {auto _ : Ref Ctxt Defs} -> {0 vars : Scope} ->
                Nat -> Defs -> Env Term vars -> Term vars -> Core (Abstracted vars)
+abstractedIn Z _ _ _ = pure Unabstracted
 abstractedIn (S n) defs env (Bind fc x b@(Pi pfc c p _) sc)
     = do sc' <- abstractedIn n defs (b :: env) sc
          p' <- traverse (\t => quoteCleared defs env (toClosure defaultOpts env t)) p
@@ -216,8 +217,4 @@ abstractedIn n defs env tm = abstractedFrom n defs zero env !(nf defs env tm)
 export
 abstractedBy : {auto c : Ref Ctxt Defs} ->
            Defs -> Nat -> ClosedTerm -> Core (Abstracted Scope.empty)
-abstractedBy defs n tm@(Bind _ _ (Pi {}) _) = abstractedIn n defs Env.empty tm
-abstractedBy defs n tm
-    = case !(nf defs Env.empty tm) of
-           v@(NBind _ _ (Pi {}) _) => abstractedFrom n defs zero Env.empty v
-           _ => pure Unabstracted
+abstractedBy defs n tm = abstractedIn n defs Env.empty tm
