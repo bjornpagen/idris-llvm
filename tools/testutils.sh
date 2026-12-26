@@ -43,11 +43,11 @@ show() {
 
 # The Idris the toolchain built, with every patch it carries and none of the
 # caller's package settings; it reads the packages of $packages, where a
-# test sets it.
+# test sets it, and has $chez compile the Scheme it writes.
 pinned_idris() {
   (unset IDRIS2_PREFIX IDRIS2_PATH IDRIS2_PACKAGE_PATH IDRIS2_DATA IDRIS2_LIBS
    [ -z "${packages:-}" ] || export IDRIS2_PACKAGE_PATH="$packages"
-   export PATH="$chez_prefix/bin:$PATH" CHEZ="$chez_prefix/bin/scheme"
+   export PATH="$chez_prefix/bin:$PATH" CHEZ="${chez:-$chez_prefix/bin/scheme}"
    bounded "$idris2" "$@")
 }
 

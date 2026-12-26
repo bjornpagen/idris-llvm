@@ -158,12 +158,8 @@ ownWarning workDir = do
 main : IO ()
 main = do
   resolution
-  args <- getArgs
-  let (workDir, pkgRoot) =
-        case args of
-          (_ :: wd :: pr :: _) => (wd, pr)
-          _                    => (".", "")
-      srcPath = \m => workDir ++ "/" ++ m ++ ".idr"
+  [_, workDir, pkgRoot] <- getArgs | _ => die "FAIL(resident): expected a work directory and a package prefix"
+  let srcPath = \m => workDir ++ "/" ++ m ++ ".idr"
 
   -- Write base project on disk: Shared, ModA (imports Shared), ModB (imports Shared), Main (imports ModA, ModB)
   writeStr (srcPath "Shared") (unlines ["module Shared", "public export", "base : Nat", "base = 10"])
@@ -171,10 +167,9 @@ main = do
   writeStr (srcPath "ModB") (modSrc "ModB" "valB" "base + 2")
   writeStr (srcPath "Main") (mainSrc 23)
 
-  let mPrefix : Maybe String = if null pkgRoot then Nothing else Just pkgRoot
-      scopeTotal = MkTrustScope ttcVersion Total False False True Nothing
+  let scopeTotal = MkTrustScope ttcVersion Total False False True Nothing
       scopeCov   = MkTrustScope ttcVersion CoveringOnly False False True Nothing
-      openProj = \s, sc => ok (projectOpen s workDir Nothing mPrefix [] sc [("Main", Just (srcPath "Main"))])
+      openProj = \s, sc => ok (projectOpen s workDir Nothing (Just pkgRoot) [] sc [("Main", Just (srcPath "Main"))])
       chk = \s, v, mw => ok (runCore (snapshotCheck s v mw))
       await = \s, v, r => ok (runCore (awaitRevision s v r))
       deliv = \s, v, ep, r, sn => deliverCheckedDiagnostics {io = IO} s v ep r sn CovComplete SortedMap.empty SortedSet.empty
@@ -383,7 +378,8 @@ main = do
   v1Ttc <- buildPkgTtc (workDir ++ "/b1") "data V = A"
   v2Ttc <- buildPkgTtc (workDir ++ "/b2") "data V = A | B"
   installVer v1Ttc deepTtc
-  writeStr (cDir ++ "/Client.idr") (unlines ["module Client", "import Obs", "public export", "useObs : V", "useObs = obsVal"])
+  let client = \rhs => writeStr (cDir ++ "/Client.idr") (unlines ["module Client", "import Obs", "public export", "useObs : V", "useObs = " ++ rhs])
+  client "obsVal"
   svcP <- newResidentService (MkResidentLimits 2 4 8 16777216 8 8 65536)
   pP <- ok (projectOpen svcP cDir Nothing Nothing [MkPackageDir "dep" Nothing deepPkg] scopeNoPrel [("Client", Just (cDir ++ "/Client.idr"))])
   vPEnv <- ok (viewOpen svcP pP.payload 5001)
@@ -422,7 +418,6 @@ main = do
   again <- ok (projectOpen svcP cDir Nothing Nothing [MkPackageDir "dep" Nothing deepPkg] scopeNoPrel [("Client", Just (cDir ++ "/Client.idr"))])
   require (again.payload == pP.payload) "one workspace opened again took another project's place"
   -- A source file on disk is an input too: an edit under the same revision is another snapshot
-  let client = \rhs => writeStr (cDir ++ "/Client.idr") (unlines ["module Client", "import Obs", "public export", "useObs : V", "useObs = " ++ rhs])
   client "B"
   awDisk <- await svcP vP 0
   require (awDisk.coverage == CovExpandedIncompleteGraph && awDisk.snapshot /= aw1.snapshot) "source changed on disk was answered from before"

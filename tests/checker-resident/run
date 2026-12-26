@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-from=$root/tests/checker-ttc-inputs packages=$(echo "$IDRIS_LLVM_HOSTED"/host/idris2-*) step_limit=300
-{ pinned_idris --source-dir "$from" --build-dir "$work/ttc" --output-dir "$work/bin" -p typecomb -p idris-linear \
+from=$root/tests/checker-ttc-inputs packages=$(echo "$IDRIS_LLVM_HOSTED"/host/idris2-*) app=$work/bin/resident_app step_limit=90
+# Chez interprets the Scheme: compiling the whole checker for this one short run takes longer.
+{ chez=/usr/bin/true pinned_idris --source-dir "$from" --build-dir "$work/ttc" --output-dir "$work/bin" -p typecomb -p idris-linear \
     -p idris-array -p idris-hash -p idris-llvm-checker -o resident "$from/ResidentTest.idr" &&
-  bounded sh "$root/tools/chez-support.sh" "$work/bin/resident_app" && mkdir "$work/state" &&
-  bounded "$work/bin/resident" "$work/state" "$checkout_prefix"; } > "$work/log" 2>&1 || { show "$work/log"; exit 1; }
+  bounded sh "$root/tools/chez-support.sh" "$app" && mkdir "$work/state" && cd "$app" &&
+  echo '(load-program "resident.ss" interpret)' > run.ss &&
+  LD_LIBRARY_PATH=. bounded "$chez_prefix/bin/scheme" --script run.ss "$work/state" "$checkout_prefix"; } > "$work/log" 2>&1 || { show "$work/log"; exit 1; }
 grep -o '^PASS: [a-z0-9_]*' "$work/log"
