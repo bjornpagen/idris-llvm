@@ -15,7 +15,6 @@ import UOp.Op
 import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
 import UOp.Pass.STTables
-import UOp.Pass.TailLoop
 import UOp.Typed
 import UOp.Types
 
@@ -147,16 +146,14 @@ buildInLoopRgnBitsST fg = do
     whenST hit (setBitST inLoop rn0.rgnId))
   pure inLoop
 
--- Use all direct calls, including those in memo bodies. Tail-loop
--- planning builds a narrower graph, but shares the same SCC traversal.
-computeInCycleBitsST : Bound Functions -> STIdTable FnId s (List FnId) -> ST s (STSet FnId s)
+-- Every direct call counts, including those in memo bodies.
+computeInCycleBitsST : Bound Functions -> CallEdges s m -> ST s (STSet FnId s)
 computeInCycleBitsST end edges = do
   inCycle <- newSTBitSet end
-  components <- idComponentsST edges
+  components <- callComponentsST edges
   forEachST components (\component =>
     case component of
-      [u] => do
-        whenST (maybe False (elem u) !(readIdTable edges u)) (setBitST inCycle u)
+      [u] => whenST (elem u !(calleesST edges u)) (setBitST inCycle u)
       _ => forEachST component (setBitST inCycle))
   pure inCycle
 
@@ -235,8 +232,7 @@ memoizePureCafs mod =
              otherTy =>
                modifySTRef uniqOtherRef (\xs => if elem otherTy xs then xs else otherTy :: xs)))
        uniqOther <- readSTRef uniqOtherRef
-       edges     <- newSTIdTable {s} end (the (List FnId) [])
-       callSites <- newSTIdTable end (the Nat 0)
+       callSites <- newSTIdTable {s} end (the Nat 0)
        inLoop    <- newSTBitSet end
        tableRoots <- newSTBitSet end
        escaped <- newSTBitSet end
@@ -246,14 +242,12 @@ memoizePureCafs mod =
            _ => pure ())
        forEachST mod.fns (\fg => do
          loopRgns <- buildInLoopRgnBitsST fg
-         tgtsVec  <- newSTVec 8
          tableCalls <- newSTRef (the (List (FnId, UOpId)) [])
          forEachST fg.nodes (\nd =>
            whenST (isCallNode nd) (
              case directCall nd of
                Just ct => do
                    let ci = ct.callee
-                   _ <- pushSTVec tgtsVec ci
                    modifyIdTable callSites ci S
                    whenST (isNil nd.src) $ do
                      candidate <- testBitST tableRoots ci
@@ -264,28 +258,16 @@ memoizePureCafs mod =
                    whenST inL (setBitST inLoop ci)
                _ => pure ()))
          calls <- readSTRef tableCalls
-         checkTableUses escaped calls fg
-         tgts <- toListSTVec tgtsVec
-         writeIdTable edges fg.fnId tgts)
+         checkTableUses escaped calls fg)
+       edges    <- callEdgesST mod
        inCycle  <- computeInCycleBitsST end edges
-       -- Both worklists mark before pushing. Each pops at most one
-       -- entry per function, followed by the final empty pop.
-       mayMulti <- newSTBitSet end
-       wl       <- newSTVec end.size
+       mayMulti <- newVisitWorklist end
        forIdsST end (\u => do
          ic <- testBitST inCycle u
          cs <- readIdTable callSites u
          il <- testBitST inLoop u
-         whenST (ic || fromMaybe 0 cs >= 2 || il) (do setBitST mayMulti u; _ <- pushSTVec wl u; pure ()))
-       whileFuelST (S end.size) (do
-         mu <- popSTVec wl
-         case mu of
-           Nothing => pure False
-           Just u  => do
-             whenJustST !(readIdTable edges u) (\nbrs => forEachST nbrs (\v => do
-               seen <- testBitST mayMulti v
-               unlessST seen (do setBitST mayMulti v; _ <- pushSTVec wl v; pure ())))
-             pure True)
+         whenST (ic || fromMaybe 0 cs >= 2 || il) (ignore (pushWorklist mayMulti u)))
+       drainVisitOnce mayMulti (\u => calleesST edges u >>= pushAllWorklist mayMulti)
        let sumTbl = keyIndex fst mod.sums
            isUniqueRetTy : Ty -> ST s Bool
            isUniqueRetTy (TSum sid) =
@@ -301,56 +283,24 @@ memoizePureCafs mod =
                    table <- testBitST tableRoots fi
                    bad <- testBitST escaped fi
                    ic <- testBitST inCycle fi
-                   mm <- testBitST mayMulti fi
+                   mm <- isVisited mayMulti fi
                    ifST (ic || not mm || bad || not (cafBodyOk table fg)) (pure False)
                         (isPureCafRetTyST sumTbl sumBound table fg.retTy)
-       eligSet <- newSTBitSet end
-       eligRef <- newSTRef False
-       forEachST mod.fns (\fg => do
-         ok <- syntacticCafOk fg
-         whenST ok (do setBitST eligSet fg.fnId; writeSTRef eligRef True))
-       hasElig <- readSTRef eligRef
-       ifST (not hasElig) (pure (mod, 0)) (do
-         localImp <- newSTBitSet end
-         notBuilder <- newSTBitSet end
-         forEachST mod.fns (\fg => do
-           unlessST (all tableBuilderNode fg.nodes) (setBitST notBuilder fg.fnId)
-           whenST (fnHasLocalImpure fg) (setBitST localImp fg.fnId))
-         vis <- newSTBitSet end
-         stk <- newSTVec end.size
-         let reachesImpure : FnId -> ST s Bool
-             reachesImpure start = do
-               table <- testBitST tableRoots start
-               clearAllST vis; clearSTVec stk
-               setBitST vis start; _ <- pushSTVec stk start
-               impRef <- newSTRef False
-               whileFuelST (S end.size) (do
-                 hit <- readSTRef impRef
-                 ifST hit (pure False) (do
-                   mu <- popSTVec stk
-                   case mu of
-                     Nothing => pure False
-                     Just u  => do
-                       imp <- testBitST localImp u
-                       unsafeBody <- testBitST notBuilder u
-                       ifST (imp || (table && unsafeBody)) (do writeSTRef impRef True; pure False) (do
-                         whenJustST !(readIdTable edges u) (\nbrs => forEachST nbrs (\v => do
-                           seen <- testBitST vis v
-                           unlessST seen (do setBitST vis v; _ <- pushSTVec stk v; pure ())))
-                         pure True)))
-               readSTRef impRef
-         outFns <- newSTVec end.size
-         cntRef <- newSTRef (the Nat 0)
-         forEachST mod.fns (\fg => do
-           sOk <- testBitST eligSet fg.fnId
-           canCaf <- ifST (not sOk) (pure False) (do
-                       imp <- reachesImpure fg.fnId; pure (not imp))
-           ifST canCaf
-             (do _ <- pushSTVec outFns (wrapCaf fg); modifySTRef cntRef S)
-             (do _ <- pushSTVec outFns fg; pure ()))
-         fns' <- toListSTVec outFns
-         cnt  <- readSTRef cntRef
-         pure ({ fns := fns' } mod, cnt)))
+       eligible <- filterListST syntacticCafOk mod.fns
+       ifST (isNil eligible) (pure (mod, 0)) (do
+         impure <- carriersST fnHasLocalImpure mod edges
+         notBuilder <- carriersST (not . all tableBuilderNode . (.nodes)) mod edges
+         cafs <- filterListST (\fg => do
+           imp <- testBitST impure fg.fnId
+           unsafeBody <- testBitST notBuilder fg.fnId
+           table <- testBitST tableRoots fg.fnId
+           pure (not (imp || (table && unsafeBody)))) eligible
+         wrapped <- newSTBitSet end
+         forEachST cafs (setBitST wrapped . (.fnId))
+         fns' <- mapListST (\fg => do
+           w <- testBitST wrapped fg.fnId
+           pure (if w then wrapCaf fg else fg)) mod.fns
+         pure ({ fns := fns' } mod, length cafs)))
   where
     candidate : FnGraph -> Bool
     candidate fg = fg.fnId /= mod.entry && fg.retTy /= TUnit && maybe False null fg.rootArgs

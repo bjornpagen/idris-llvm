@@ -463,52 +463,43 @@ isPureReadNode nd = case nd.instr of
     in canEliminate sym.effects && not (extSymInvalidatesHeapReads sym)
   _ => False
 
+-- A body is total when nothing it runs or calls, directly or not, can fail
+-- to return. A cycle of tail calls may still pass, as each member does.
 computeTotalPureFnsST : UIRModule -> STSet FnId s -> ST s (STSet FnId s)
 computeTotalPureFnsST mod multi = do
-  totalBS <- newSTBitSet mod.nextFn
-  callDeps <- newSTIdTable mod.nextFn (the (List FnId) [])
-  forEachST mod.fns (\fg => do
-    let i = fg.fnId
-        bad = any (\nd => case nd.instr of
-          InstCall _ => False
-          InstTailCall _ => False
-          _ => not (isPureReadNode nd)) fg.nodes
-    unlessST bad $ do
-      forEachST fg.nodes (\nd => case directCall nd of
-        Nothing => pure ()
-        Just ct => whenST (ct.callee /= i) (modifyIdTable callDeps i (ct.callee ::)))
-      do
-        inM <- testBitST multi i
-        unlessST (inM || any (\r => r.kind == RgnLoop) fg.regions) $ do
-          let selfNodes = filter (\nd => maybe False (\ct => ct.callee == fg.fnId) (directCall nd)) fg.nodes
-          ifST (null selfNodes) (setBitST totalBS i) $
-            whenJustST (fastRootRegion fg) (\root => do
-              ns <- loadNodeTblST fg.nodes
-              let decAt : Nat -> UOpId -> Nat -> UOpNode -> ST s Bool
-                  decAt k pId sid sc = case drop k sc.src of
-                    u :: _ => do
-                      Just nd <- lookupST ns u | Nothing => pure False
-                      case (nd.instr, nd.src) of
-                        (InstField fSid _ _, [src0]) => pure (fSid == sid && src0 == pId)
-                        _ => pure False
-                    [] => pure False
-                  anyDec : Nat -> List BlockArg -> ST s Bool
-                  anyDec _ [] = pure False
-                  anyDec k (a :: rest) = case a.argTy of
-                    TSum sid => do
-                      ok <- allListST (decAt k a.argId sid) selfNodes
-                      ifST ok (pure True) (anyDec (S k) rest)
-                    _ => anyDec (S k) rest
-              okDec <- anyDec 0 root.args
-              whenST okDec (setBitST totalBS i)))
-  whileFuelST (S mod.nextFn.size) $ do
-    changed <- newSTRef False
-    forIdsST mod.nextFn (\i => whenST !(testBitST totalBS i) $ do
-      deps <- fromMaybe [] <$> readIdTable callDeps i
-      bad <- anyListST (\d => map not (testBitST totalBS d)) deps
-      whenST bad $ do clearBitST totalBS i; writeSTRef changed True)
-    readSTRef changed
-  pure totalBS
+  opens <- filterListST (map not . returnsST) mod.fns
+  mayStay <- callersST mod !(callEdgesST mod) opens
+  settled <- newSTBitSet mod.nextFn
+  forEachST mod.fns (\fg => unlessST !(testBitST mayStay fg.fnId) (setBitST settled fg.fnId))
+  pure settled
+  where
+    decAt : STMap UOpId s UOpNode -> Nat -> UOpId -> Nat -> UOpNode -> ST s Bool
+    decAt ns k pId sid sc = case drop k sc.src of
+      u :: _ => do
+        Just nd <- lookupST ns u | Nothing => pure False
+        case (nd.instr, nd.src) of
+          (InstField fSid _ _, [src0]) => pure (fSid == sid && src0 == pId)
+          _ => pure False
+      [] => pure False
+
+    anyDec : STMap UOpId s UOpNode -> List UOpNode -> Nat -> List BlockArg -> ST s Bool
+    anyDec _ _ _ [] = pure False
+    anyDec ns selfNodes k (a :: rest) = case a.argTy of
+      TSum sid => do
+        ok <- allListST (decAt ns k a.argId sid) selfNodes
+        ifST ok (pure True) (anyDec ns selfNodes (S k) rest)
+      _ => anyDec ns selfNodes (S k) rest
+
+    returnsST : FnGraph -> ST s Bool
+    returnsST fg = do
+      let False = any (\nd => not (isCallNode nd || isPureReadNode nd)) fg.nodes
+                    || any (\r => r.kind == RgnLoop) fg.regions | True => pure False
+      False <- testBitST multi fg.fnId | True => pure False
+      case filter (\nd => map (.callee) (directCall nd) == Just fg.fnId) fg.nodes of
+        [] => pure True
+        selfNodes => case fastRootRegion fg of
+          Nothing => pure False
+          Just root => do ns <- loadNodeTblST fg.nodes; anyDec ns selfNodes 0 root.args
 
 matchBoolWhereST : STFnArena s -> UOpNode -> UOpId -> ST s (Maybe (BoolAccumOp, UOpId))
 matchBoolWhereST arena comb callId = case (comb.instr, comb.ty, comb.src) of

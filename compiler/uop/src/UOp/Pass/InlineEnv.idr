@@ -24,7 +24,6 @@ import UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import UOp.Pass.ProfileHints
 import UOp.Pass.STTables
-import UOp.Pass.TailLoop
 import UOp.Typed
 import UOp.Types
 
@@ -120,28 +119,6 @@ public export
 subCallCountsST : STInlineEnv s -> List UOpNode -> ST s ()
 subCallCountsST env nds = targetsST nds (decCallCountST env)
 
-||| The callees of every body, one entry per call.
-export
-callEdgesST : UIRModule -> ST s (STIdTable FnId s (List FnId))
-callEdgesST m = do
-  edges <- newSTIdTable m.nextFn (the (List FnId) [])
-  forEachST m.fns (\f => targetsST f.nodes (\fn => modifyIdTable edges f.fnId (fn ::)))
-  pure edges
-
--- A reset can require exclusive access at a Unique parameter. Any
--- transitive caller may carry that obligation, even from an uncalled body.
--- Verification roots do not fix an external ABI.
-export
-carriersST : (FnGraph -> Bool) -> UIRModule -> STIdTable FnId s (List FnId) -> ST s (STSet FnId s)
-carriersST asks m edges = do
-  callers <- newSTIdTable m.nextFn (the (List FnId) [])
-  reached <- newVisitWorklist m.nextFn
-  forEachST m.fns (\f => do
-    whenST (asks f) (pushAllWorklist reached [f.fnId])
-    whenJustST !(readIdTable edges f.fnId) (\fns => forEachST fns (\fn => modifyIdTable callers fn (f.fnId ::))))
-  drainVisitOnce reached (\fn => whenJustST !(readIdTable callers fn) (pushAllWorklist reached))
-  pure (visitedSet reached)
-
 -- Propagate obligations over every edge, including those through workers.
 -- Only original functions can independently require a generated body.
 -- Once reached, a worker keeps its proof obligations through compaction.
@@ -171,7 +148,7 @@ buildInitialEnvWithOptsST noteCfg prof allowRet mod sumTbl initial originals roo
   let env = MkSTInlineEnv mod.entry mod.nextFn mod.sums sumTbl fnsTbl fixed
                           retained ccTbl infoTbl statsRef noteLog prof allowRet copiedRet
   forEachST roots (setBitST fixed)
-  components <- idComponentsST edges
+  components <- callComponentsST edges
   forEachST roots (setBitST retained)
   forEachST priorRetained (setBitST retained)
   live <- rootWorklist env originals

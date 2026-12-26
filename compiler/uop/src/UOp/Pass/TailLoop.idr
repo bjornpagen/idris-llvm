@@ -465,17 +465,23 @@ forSuspendingST cg visit = do
     True <- sccHasIntraNonTailST cg scratch scc | False => pure ()
     visit scc)
 
+||| Only cyclic components with a non-tail edge can suspend. Frame lowering
+||| depends on their exact order.
+export
+suspendingGroups : UIRModule -> List (List FnId)
+suspendingGroups m = runST (\s => do
+  cg <- computeCallGraphST {s} m
+  groups <- newSTVec 4
+  forSuspendingST cg (\scc => ignore (pushSTVec groups scc))
+  toListSTVec groups)
+
 ||| A frame dispatcher replaces edges internal to a non-tail cycle.
 ||| The representative identifies a component only on this input graph.
 public export
 nonTailGroups : UIRModule -> List (FnId, FnId)
-nonTailGroups mod = runST (\s => do
-  cg <- computeCallGraphST {s} mod
-  out <- newSTVec 4
-  forSuspendingST cg (\scc => case scc of
-    k :: _ => forEachST scc (\fn => ignore (pushSTVec out (fn, k)))
-    [] => pure ())
-  toListSTVec out)
+nonTailGroups m = concatMap (\scc => case scc of
+  k :: _ => map (, k) scc
+  [] => []) (suspendingGroups m)
 
 -- Pure self-recursive `OpTailCall` -> a loop label with `OpJump` promotion
 

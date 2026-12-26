@@ -390,3 +390,46 @@ normalizeDenseIds fg =
     isDense : Nat -> List UOpNode -> Bool
     isDense i [] = isDenseR 0 i fg.regions
     isDense i (n :: ns) = n.nodeId.ordinal == i && isDense (S i) ns
+
+||| The calls inside one module. Rewriting the module gives a value of
+||| another type, so old edges cannot answer for new bodies.
+export
+data CallEdges : (0 s : Type) -> (0 m : UIRModule) -> Type where
+  Calls : STIdTable FnId s (List FnId) -> CallEdges s m
+
+||| The callees of every body, one entry per call.
+export
+callEdgesST : (m : UIRModule) -> ST s (CallEdges s m)
+callEdgesST m = do
+  edges <- newSTIdTable m.nextFn (the (List FnId) [])
+  forEachST m.fns (\f => targetsST f.nodes (\fn => modifyIdTable edges f.fnId (fn ::)))
+  pure (Calls edges)
+
+export
+calleesST : CallEdges s m -> FnId -> ST s (List FnId)
+calleesST (Calls edges) fn = map (fromMaybe []) (readIdTable edges fn)
+
+||| Strong components, callees first.
+export
+callComponentsST : CallEdges s m -> ST s (List (List FnId))
+callComponentsST (Calls edges) = idComponentsST edges
+
+||| `fns` and everything that calls them, directly or not.
+export
+callersST : (m : UIRModule) -> CallEdges s m -> List FnGraph -> ST s (STSet FnId s)
+callersST m edges fns = do
+  callers <- newSTIdTable m.nextFn (the (List FnId) [])
+  reached <- newVisitWorklist m.nextFn
+  forEachST m.fns (\f => do
+    fs <- calleesST edges f.fnId
+    forEachST fs (\fn => modifyIdTable callers fn (f.fnId ::)))
+  pushAllWorklist reached (map (.fnId) fns)
+  drainVisitOnce reached (\fn => whenJustST !(readIdTable callers fn) (pushAllWorklist reached))
+  pure (visitedSet reached)
+
+-- A reset can require exclusive access at a Unique parameter. Any
+-- transitive caller may carry that obligation, even from an uncalled body.
+-- Verification roots do not fix an external ABI.
+export
+carriersST : (FnGraph -> Bool) -> (m : UIRModule) -> CallEdges s m -> ST s (STSet FnId s)
+carriersST asks m edges = callersST m edges (filter asks m.fns)

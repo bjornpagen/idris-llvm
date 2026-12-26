@@ -1240,16 +1240,6 @@ runDropSpecAndExpandReuse : (table : LayoutTable) -> (m : UIRModule) ->
 runDropSpecAndExpandReuse table m (Accepted batch same _) =
   commit table m.fns batch same [] [] (\_, _, rest => rest)
 
--- Only cyclic components with a non-tail edge can suspend. Preserve the
--- exact component order for frame lowering and check every body in source
--- order, independently of which calls need a persistent balance.
-frameDemand : UIRModule -> List (List FnId)
-frameDemand m = runST (\s => do
-  cg <- computeCallGraphST {s} m
-  groups <- newSTVec 4
-  forSuspendingST cg (\scc => ignore (pushSTVec groups scc))
-  toListSTVec groups)
-
 recordSites : Bool -> (table : LayoutTable) -> Callees -> (g : FnGraph) -> PendingChecks g ->
               Destinations g -> Own (CallCredits table g)
 recordSites False table sigs g facts dest with (expanded audit () noFrameRights table sigs g facts dest) proof exact
@@ -1263,7 +1253,7 @@ export
 verifySpecializations : (layouts : LayoutTable) -> (m : UIRModule) -> LinkedProof PhPostTRMC imports m ->
                         Either (String, OwnershipError) (Counted layouts m)
 verifySpecializations layoutTable m linked = do
-  let groups = frameDemand m
+  let groups = suspendingGroups m
       suspending = factsFrom False m.nextFn (map (, True) (concat groups))
   Element rows exact <- collect (linkedSignatures linked) suspending m.fns
   Right (CheckedCalls groups rows exact)
