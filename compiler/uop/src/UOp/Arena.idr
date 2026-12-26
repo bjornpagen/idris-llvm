@@ -952,17 +952,14 @@ export
 loneGraph : String -> Ty -> RegionId -> List UOpNode -> List RegionNode -> FnGraph
 loneGraph = MkFnGraph (fst (allot emptyBound))
 
-||| Functions built on their own, the entry first. It keeps its id.
+||| Functions built on their own. Each but the entry gets a new id. Its calls to others name nothing.
 export
 kernelModule : FnGraph -> List FnGraph -> UIRModule
 kernelModule entry others =
-  let (end, rows) = foldl adopt (widen emptyBound entry.fnId, []) others
-  in MkUIRModule entry.fnId end [] [] (entry :: reverse rows)
-  where
-    adopt : (Bound Functions, List FnGraph) -> FnGraph -> (Bound Functions, List FnGraph)
-    adopt (end, rows) g =
-      let (fn, end') = allot end
-      in (end', { fnId := fn, nodes $= map (\n => retargetCall n fn n.src) } g :: rows)
+  let (ids, end) = allotAll (length others) (widen emptyBound entry.fnId)
+      named = \fn, g => { fnId := fn, nodes $= map (\n =>
+        retargetCall n (if map (.callee) (directCall n) == Just g.fnId then fn else fst (allot end)) n.src) } g
+  in MkUIRModule entry.fnId end [] [] (entry :: zipWith named (toList ids) others)
 
 public export
 regionFromSpine : RegionId -> Maybe RegionId -> RegionKind -> List BlockArg -> List SpineItem -> UOpId -> RegionNode

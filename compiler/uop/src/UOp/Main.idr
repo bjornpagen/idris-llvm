@@ -511,6 +511,8 @@ checkStructure = do
   r55 <- reject "reject cyclic JOIN" (ErrBadJumpTarget 1 1) (verifyFn PhPostMemory vEnv [] [] badCyclicJoin)
   r56 <- reject "reject TAIL_CALL in stmts" (ErrTerminatorInStmts OpTailCall 0) (verifyFn PhPostMemory vEnv [] [graphSignature badTermInStmts] badTermInStmts)
   r57 <- reject "reject undeclared call" (ErrTypeMismatch 0 (TCRUnknownCallee 1)) (verifyFn PhPostMemory vEnv [] [] undeclaredCall)
+  r57b <- assertEq "an added function calls itself or is refused" [False, True] $
+            map (\g => isRight (checkLinked PhPostMemory noImports (kernelModule fnHello [g]))) [undeclaredCall, { fnId := 1 } undeclaredCall]
   r58 <- reject "reject LAMBDA post-defunc" (ErrOpenType (TClosure 0)) (verifyFn PhPostDefunc vEnv [] [] badPhaseLambda)
   r59 <- reject "reject consed/duplicate CON" (ErrDuplicateEffectfulStmt 2) (verifyFn PhPostMemory vEnv [] [] (consGraph [2, 2, 3]))
   r60 <- reject "reject non-dominating operand" (ErrOperandNotDominating 1 1 2) (verifyFn PhPostMemory vEnv [] [] badNonDominatingOperand)
@@ -521,7 +523,7 @@ checkStructure = do
   r65 <- reject "reject floating OpStore outside stmts" (ErrFloatingStmt OpStore 2) (verifyFn PhPostMemory vEnv [] [] badFloatingStore)
   r66 <- assertLeftAny "reject forged CastBitcast -> TReuseTok" (verifyFn PhPostMemory vEnv [] [] badForgedCastToken)
   r67 <- reject "reject RgnUpdateBody outer-array breach" (ErrOperandNotDominating 0 0 1) (verifyFn PhPostMemory vEnv [] [] badIsolationBreach)
-  Right [r55, r56, r57, r58, r59, r60, r61, r62, r63, r64, r65, r66, r67]
+  Right [r55, r56, r57, r57b, r58, r59, r60, r61, r62, r63, r64, r65, r66, r67]
 
 ||| All modules of up to three functions that each make one call, with ids at
 ||| and past the end of the numbering. One is accepted exactly when its functions
