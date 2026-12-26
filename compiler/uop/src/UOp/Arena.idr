@@ -2180,17 +2180,14 @@ bindBody u body sig seen = case SM.lookup body seen of
   Nothing => Right (SM.insert body sig seen)
 
 declarations : Bodies -> RegionNode -> Either VerifyError Bodies
-declarations seen r = go 0 0 r.decls seen
+declarations seen r = go (length r.stmts) 0 0 r.decls seen
   where
-    size : Nat
-    size = length r.stmts
-
-    go : Nat -> Nat -> List (Nat, RegionId) -> Bodies -> Either VerifyError Bodies
-    go _ _ [] acc = Right acc
-    go prev ordinal ((pos, dest) :: ds) acc = do
+    go : (size, prev, ordinal : Nat) -> List (Nat, RegionId) -> Bodies -> Either VerifyError Bodies
+    go _ _ _ [] acc = Right acc
+    go size prev ordinal ((pos, dest) :: ds) acc = do
       unless (prev <= pos && pos <= size) (Left (ErrBadChildRegion r.rgnId dest))
       more <- bindBody r.term dest (TransferTarget r.rgnId pos ordinal) acc
-      go pos (S ordinal) ds more
+      go size pos (S ordinal) ds more
 
 valueBody : ClosureTable -> Bodies -> UOpNode -> Either VerifyError Bodies
 valueBody families seen nd = case nd.instr of
