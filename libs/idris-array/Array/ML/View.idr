@@ -176,14 +176,14 @@ totalResidentBytes v = physicalByteSize v + packingExtraBytes v.packing
 export
 rowMajorViewFromVector : Nat -> Extents [<m, n] -> DType -> Placement ->
                          Vector (m * n) a -> MatrixView m n a
-rowMajorViewFromVector bid [<r, c] dt plc vec =
-  MkMatrixView (r*c) vec [<r,c] bid 0 c 1 RowMajor dt plc KeepStrided (rowMajorFits r c)
+rowMajorViewFromVector bid dims@([<] :< r :< c) dt plc vec =
+  MkMatrixView (r*c) vec dims bid 0 c 1 RowMajor dt plc KeepStrided (rowMajorFits r c)
 
 export
 rowMajorView : Nat -> DType -> Placement -> Matrix m n a -> MatrixView m n a
 rowMajorView bid dt plc mat = case shape mat of
-  [<r,c] => rowMajorViewFromVector bid [<r,c] dt plc
-              (reshape [<r * c] {same = countMatrixEq r c} mat)
+  dims@([<] :< r :< c) =>
+    rowMajorViewFromVector bid dims dt plc (reshape [<r * c] {same = countMatrixEq r c} mat)
 
 ||| Boundary-checked strided view over an arbitrary `Vector len a`.
 ||| Validates the maximum addressable slot once in O(1) and packages the erased
@@ -205,11 +205,11 @@ stridedView bid dims off rs cs orient dt plc pack vec = case shape vec of
         bad = MkRefusal "strided view exceeds backing" "Array.ML.View.stridedView"
                         InvalidBounds "Keep every element in bounds and empty origins at most one past the end."
     in case dims of
-         [<Z,c] => if off <= blen then Right (make [<Z,c] (\i,_ => absurd i)) else Left bad
-         [<S r,Z] => if off <= blen then Right (make [<S r,Z] (\_,j => absurd j)) else Left bad
-         [<S r,S c] => case choose (off + r * rs + c * cs < blen) of
-           Left below => Right (make [<S r,S c] (stridedFitsFromMax r c off rs cs blen
-                                  (ltOpReflectsLT (off + r * rs + c * cs) blen below)))
+         ext@([<] :< Z :< _) => if off <= blen then Right (make ext (\i,_ => absurd i)) else Left bad
+         ext@([<] :< S _ :< Z) => if off <= blen then Right (make ext (\_,j => absurd j)) else Left bad
+         ext@([<] :< S r :< S c) => case choose (off + r * rs + c * cs < blen) of
+           Left below => Right (make ext (stridedFitsFromMax r c off rs cs blen
+                                 (ltOpReflectsLT (off + r * rs + c * cs) blen below)))
            Right _ => Left bad
 
 ||| Build a contiguous row-major view by tabulating `f` in row-major order.
@@ -265,10 +265,8 @@ withPacking pack v = { packed := pack } v
 ||| Total O(1) strided element lookup using the view's erased `ViewFits` proof.
 export
 at2D : MatrixView m n a -> Fin m -> Fin n -> a
-at2D v i j =
-  index1 v.backing
-    (natToFinLT (v.offset + finToNat i * v.rowStride + finToNat j * v.colStride)
-      {prf = v.fits i j})
+at2D (MkMatrixView _ back _ _ off rs cs _ _ _ _ fits) i j =
+  index1 back (natToFinLT (off + finToNat i * rs + finToNat j * cs) {prf = fits i j})
 
 ||| Materialize any strided or transposed view into a contiguous `Array.Core.Matrix`.
 export
