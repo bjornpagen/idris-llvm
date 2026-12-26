@@ -165,10 +165,11 @@ record MetalState where
   varMap        : SM.SortedMap UOpId String
   emitted       : SS.SortedSet UOpId
   pendingJoins  : List PendingJoin
+  callsDot      : Bool
 
 public export
 initMetalState : MetalState
-initMetalState = MkMetalState [] SM.empty SS.empty []
+initMetalState = MkMetalState [] SM.empty SS.empty [] False
 
 public export
 indentStr : Nat -> String
@@ -202,10 +203,6 @@ nameOf st u = fromMaybe ("v" ++ show u) (SM.lookup u st.varMap)
 public export
 isEmitted : MetalState -> UOpId -> Bool
 isEmitted st u = SS.contains u st.emitted
-
-public export
-finishMetalLines : MetalState -> String
-finishMetalLines st = fastUnlines (reverse st.linesRev)
 
 export
 usesGrid2 : GpuKernelSpec p -> Bool

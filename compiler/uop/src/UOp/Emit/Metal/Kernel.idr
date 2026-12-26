@@ -4,11 +4,9 @@
 module UOp.Emit.Metal.Kernel
 
 import Data.List
-import Data.SortedSet as SS
-import Data.Maybe
+import Data.SortedSet
 import Data.String
 import UOp.Arena
-import UOp.Bits
 import UOp.Emit.GpuCommon
 import UOp.Emit.Metal.Expr
 import UOp.Emit.Metal.Mma
@@ -92,6 +90,8 @@ mutual
   emitStmtM spec ig (S depth) nd indent st0 = do
     ready <- demandM spec.body ig indent nd.src st0
     let st = if nd.ty == TUnit then bindVar nd.nodeId "0u" ready else ready
+        bind = \rhs => let v = "v" ++ show nd.nodeId
+                       in bindVar nd.nodeId v (emitLine indent ("const " ++ mslType nd.ty ++ " " ++ v ++ " = " ++ rhs ++ ";") st)
     if gpuExpression nd then emitExpressionM ig indent nd st else case nd.instr of
       InstAlloc _ => do b <- scratchAt spec nd.nodeId; allocateScratch b indent st
       InstSync FenceThread => Right st
@@ -99,34 +99,22 @@ mutual
       InstSync FenceSystem => Left "Metal cannot represent a system ordering fence"
       InstSync ArriveWarp => Right (emitLine indent "simdgroup_barrier(mem_flags::mem_threadgroup);" st)
       InstSync ArriveCta => Right (emitLine indent "threadgroup_barrier(mem_flags::mem_threadgroup);" st)
-      InstShuffle sm =>
-        case nd.src of
-          [valId, laneId] =>
-            let vn = "v" ++ show nd.nodeId
-                k = "uint(" ++ nameOf st laneId ++ ")"
-                -- PTX returns the calling lane for a shift beyond the group.
-                src = case sm of
-                  ShflXor  => "simd_lane ^ " ++ k
-                  ShflDown => "simd_lane + " ++ k ++ " < 32u ? simd_lane + " ++ k ++ " : simd_lane"
-                  ShflUp   => "simd_lane >= " ++ k ++ " ? simd_lane - " ++ k ++ " : simd_lane"
-                  _ => k
-                rhs = "simd_shuffle(" ++ nameOf st valId ++ ", ushort(" ++ src ++ "))"
-            in Right (bindVar nd.nodeId vn
-                 (emitLine indent ("const " ++ mslType nd.ty ++ " " ++ vn ++ " = " ++ rhs ++ ";") st))
-          _ => Left "shuffle expects (val, laneOrMask)"
-      InstLoad =>
-        case nd.src of
-          [buf, ix] =>
-            let vn = "v" ++ show nd.nodeId
-            in Right (bindVar nd.nodeId vn
-                        (emitLine indent ("const " ++ mslType nd.ty ++ " " ++ vn ++ " = "
-                                          ++ nameOf st buf ++ "[" ++ nameOf st ix ++ "];") st))
-          _ => Left "load expects (buf, idx)"
-      InstStore =>
-        case nd.src of
-          [buf, ix, val] =>
-            Right (emitLine indent (nameOf st buf ++ "[" ++ nameOf st ix ++ "] = " ++ nameOf st val ++ ";") st)
-          _ => Left "store expects (buf, idx, val)"
+      InstShuffle sm => do
+        let [valId, laneId] = nd.src | _ => Left "shuffle expects (val, laneOrMask)"
+        let k = "uint(" ++ nameOf st laneId ++ ")"
+            -- PTX returns the calling lane for a shift beyond the group.
+            src = case sm of
+              ShflXor  => "simd_lane ^ " ++ k
+              ShflDown => "simd_lane + " ++ k ++ " < 32u ? simd_lane + " ++ k ++ " : simd_lane"
+              ShflUp   => "simd_lane >= " ++ k ++ " ? simd_lane - " ++ k ++ " : simd_lane"
+              _ => k
+        pure (bind ("simd_shuffle(" ++ nameOf st valId ++ ", ushort(" ++ src ++ "))"))
+      InstLoad => do
+        let [buf, ix] = nd.src | _ => Left "load expects (buf, idx)"
+        pure (bind (nameOf st buf ++ "[" ++ nameOf st ix ++ "]"))
+      InstStore => do
+        let [buf, ix, val] = nd.src | _ => Left "store expects (buf, idx, val)"
+        pure (emitLine indent (nameOf st buf ++ "[" ++ nameOf st ix ++ "] = " ++ nameOf st val ++ ";") st)
       InstRange {} => do
         (binding, ext, body, p0) <- plannedRange spec nd
         let iv = "v" ++ show p0
@@ -148,7 +136,7 @@ mutual
             a <- emitStmtM spec ig depth x (S indent) (emitLine indent hdr start)
             b <- emitStmtM spec ig depth y (S indent) a
             let pair = "return float2(" ++ nameOf b x.nodeId ++ ", " ++ nameOf b y.nodeId ++ ");"
-            pure (emitLine indent "});" (emitLine (S indent) pair b))
+            pure (emitLine indent "});" (emitLine (S indent) pair ({callsDot := True} b)))
           Nothing => do
             let hdr = (decl ++ seed ++ ";") :: rangeHeader spec (BindSeqLoop False) iv n
             body <- emitBodyM spec ig depth red.bodyId (S indent) (ReduceExit red av) (emitLines indent hdr start)
@@ -202,18 +190,15 @@ mutual
             let [v] = term.src | _ => Left "missing Metal reduction result"
             let combine = acc ++ " = " ++ mslCombine red.step acc (nameOf st v) ++ ";"
             pure (finish red.bodyId (emitLine indent combine st))
-      InstSwitch arms defR =>
-        case term.src of
-          [sc] => do
-            let st1 = emitLine indent ("switch (" ++ nameOf st sc ++ ") {") st
-            st2 <- foldlM (\s, (tgt, keys) => do
-              let labels = emitLines indent (map (\key => "case " ++ show key ++ ":") keys) s
-              body <- emitRegionM spec ig depth tgt (S indent) control (emitLine indent "{" labels)
-              pure (emitLine indent "} break;" body)) st1 (gpuArms arms defR)
-            let st3 = emitLine indent "default: {" st2
-            st4 <- emitRegionM spec ig depth defR (S indent) control st3
-            Right (emitLines indent ["} break;", "}"] st4)
-          _ => Left "switch missing scrutinee or arms"
+      InstSwitch arms defR => do
+        let [sc] = term.src | _ => Left "switch missing scrutinee or arms"
+        let opened = emitLine indent ("switch (" ++ nameOf st sc ++ ") {") st
+        cases <- foldlM (\s, (tgt, keys) => do
+          let labels = emitLines indent (map (\key => "case " ++ show key ++ ":") keys) s
+          body <- emitRegionM spec ig depth tgt (S indent) control (emitLine indent "{" labels)
+          pure (emitLine indent "} break;" body)) opened (gpuArms arms defR)
+        def <- emitRegionM spec ig depth defR (S indent) control (emitLine indent "default: {" cases)
+        pure (emitLines indent ["} break;", "}"] def)
       InstJump dest => do
         edge <- gpuJump ig rn control.loops st.pendingJoins dest term.src
         copied <- copyJumpArgsM indent edge.moves st
@@ -233,7 +218,7 @@ mutual
       finish : RegionId -> MetalState -> MetalState
       finish rid s = if null control.loops && null s.pendingJoins then s else route rid s
 
-emitMetalKernel : GpuKernelSpec p -> Either String String
+emitMetalKernel : GpuKernelSpec p -> Either String (GpuKernelSpec p, Bool, String)
 emitMetalKernel spec = do
   let ig = indexKernel spec
   metalPrecision ig spec.body
@@ -252,14 +237,25 @@ emitMetalKernel spec = do
     _ => do
       let st = if any (not . null . (.decls)) fg.regions then emitLine 1 "ulong dest_r;" st0 else st0
       emitLine 0 "}" <$> emitRegionM spec ig depth fg.root 1 (Control KernelExit []) st
-  pure (finishMetalLines result)
+  pure (spec, result.callsDot, fastUnlines (reverse result.linesRev))
 
-usesMPP : GpuKernelSpec p -> Bool
-usesMPP spec = case spec.launch of
-  MapTiledMma m => case m.engine of
-    Metal4CoopMatrix => True
-    _ => False
-  _ => False
+record MetalModule where
+  constructor MkModule
+  matrix, mpp, scalar, dot, division : Bool
+  sourcesRev : List String
+
+-- A matrix kernel replaces the graph with its own arithmetic. Only scalar
+-- kernels require helpers for the operations in their original graph.
+appendKernel : MetalModule -> (GpuKernelSpec p, Bool, String) -> MetalModule
+appendKernel u (spec, dot, text) =
+  let next = {sourcesRev := text :: u.sourcesRev} u in
+  case spec.launch of
+    MapTiledMma m => case m.engine of
+      Metal4CoopMatrix => {matrix := True, mpp := True} next
+      _ => {matrix := True} next
+    _ => let divides = \n => n.ty /= TF16 && (n.instr == InstAlu AluFDiv || n.instr == InstAlu AluRecip)
+         in {scalar := u.scalar || any (isFloatTy . (.ty)) spec.body.nodes,
+             dot := u.dot || dot, division := u.division || any divides spec.body.nodes} next
 
 -- Metal can flush inputs and results. At biased exponent 26 even half
 -- the gap below a power of two exceeds every subnormal. Unsigned offset
@@ -291,28 +287,6 @@ scalarMath = """
       uint q = uint((p + ((1ul << (s - 1)) - 1ul) + ((p >> s) & 1ul)) >> s);
       return as_type<float>(sign | (q + (uint(max(0, s - t)) << 23)));
   }
-  // Nonzero factors >= 2^-51 give rounded products on the 2^-126
-  // lattice, as is any seed of magnitude >= 2^-103. Each rounded sum
-  // stays on it. Unsigned decrement admits either sign of exact zero.
-  template<class Get> float idris_dot(float a, long n, Get get) {
-      long i = 0;
-      for (; n - i >= 32; i += 32) {
-          float2 xy[32];
-          uint low = ~0u;
-          #pragma unroll
-          for (int j = 0; j < 32; ++j) {
-              xy[j] = get(i + j);
-              uint2 m = (as_type<uint2>(xy[j]) << 1) - 1u;
-              low = min(low, min(m.x, m.y));
-          }
-          if (low >= 0x4bffffffu && (as_type<uint>(a) << 1) - 1u >= 0x17ffffffu) {
-              #pragma unroll
-              for (int j = 0; j < 32; ++j) a += xy[j].x * xy[j].y;
-          } else for (int j = 0; j < 32; ++j) a = idris_add(a, idris_mul(xy[j].x, xy[j].y));
-      }
-      for (; i < n; ++i) { float2 p = get(i); a = idris_add(a, idris_mul(p.x, p.y)); }
-      return a;
-  }
   // The involution orders signed zeros and subnormals. The group step
   // sees only numbers because each lane starts at the admitted infinite seed.
   inline int idris_order(int x) { return x < 0 ? x ^ 0x7fffffff : x; }
@@ -342,6 +316,32 @@ scalarMath = """
       float x = float(a), y = exp(x < -87.0f ? 0.5f * x : x);
       uint u = as_type<uint>(x < -87.0f ? idris_mul(y, y) : y);
       return isnan(x) ? a : as_type<bfloat>(ushort((u + 0x8004u) >> 16));
+  }
+  """
+
+dotMath : String
+dotMath = """
+  // Nonzero factors >= 2^-51 give rounded products on the 2^-126
+  // lattice, as is any seed of magnitude >= 2^-103. Each rounded sum
+  // stays on it. Unsigned decrement admits either sign of exact zero.
+  template<class Get> float idris_dot(float a, long n, Get get) {
+      long i = 0;
+      for (; n - i >= 32; i += 32) {
+          float2 xy[32];
+          uint low = ~0u;
+          #pragma unroll
+          for (int j = 0; j < 32; ++j) {
+              xy[j] = get(i + j);
+              uint2 m = (as_type<uint2>(xy[j]) << 1) - 1u;
+              low = min(low, min(m.x, m.y));
+          }
+          if (low >= 0x4bffffffu && (as_type<uint>(a) << 1) - 1u >= 0x17ffffffu) {
+              #pragma unroll
+              for (int j = 0; j < 32; ++j) a += xy[j].x * xy[j].y;
+          } else for (int j = 0; j < 32; ++j) a = idris_add(a, idris_mul(xy[j].x, xy[j].y));
+      }
+      for (; i < n; ++i) { float2 p = get(i); a = idris_add(a, idris_mul(p.x, p.y)); }
+      return a;
   }
   """
 
@@ -377,14 +377,14 @@ export
 emitMetal : {p : GpuProfileId} -> {auto 0 apple : gpuBackend p = BackendMetal} ->
             List (GpuKernelSpec p) -> Either String String
 emitMetal {p} kernels = do
-  sources <- emitKernelBatch emitMetalKernel kernels
-  let mpp = any usesMPP kernels
-      divides = \n => n.ty /= TF16 && (n.instr == InstAlu AluFDiv || n.instr == InstAlu AluRecip)
+  units <- emitKernelBatch emitMetalKernel kernels
+  let u = foldl appendKernel (MkModule False False False False False []) units
   Right $ "// " ++ show p ++ "\n#include <metal_stdlib>\n#include <metal_simdgroup>\n"
-    ++ (if any (.usesTensorMma) kernels then "#include <metal_simdgroup_matrix>\n" else "")
-    ++ (if mpp then "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n" else "")
+    ++ (if u.matrix then "#include <metal_simdgroup_matrix>\n" else "")
+    ++ (if u.mpp then "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n" else "")
     ++ "#pragma clang fp contract(off)\nusing namespace metal;\n"
-    ++ (if mpp then "using namespace mpp::tensor_ops;\n" else "")
-    ++ (if any (\k => any (\n => isFloatTy n.ty) k.body.nodes) kernels then scalarMath ++ "\n" else "")
-    ++ (if any (\k => any divides k.body.nodes) kernels then divisionMath ++ "\n" else "")
-    ++ fastConcat sources
+    ++ (if u.mpp then "using namespace mpp::tensor_ops;\n" else "")
+    ++ (if u.scalar then scalarMath ++ "\n" else "")
+    ++ (if u.dot then dotMath ++ "\n" else "")
+    ++ (if u.division then divisionMath ++ "\n" else "")
+    ++ fastConcat (reverse u.sourcesRev)
