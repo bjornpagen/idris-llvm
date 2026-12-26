@@ -1,24 +1,18 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Closed `Finite` swarm-knob and feature vocabularies plus flat well-scoped
-||| `ArenaBuilder` primitives for generative 45-op `UOp` IR fuzzing.
+||| Closed search vocabularies and the inputs each property consumes.
 module FuzzUOp.Model
 
-import Data.Bits
 import Data.Fin
 import Data.List
-import Data.Nat
-import Data.Vect
 import Test.Search
 import UOp.Arena
 import UOp.Bits
-import UOp.Eval
-import UOp.ExtSym
 import UOp.Op
+import UOp.Schedule.Apply
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %default total
 
@@ -39,7 +33,7 @@ data SwarmKnob
   | KArrayFuse
   | KSoAUnbox
   | KZoneGuards
-  | KHw45Nodes
+  | KDevicePlan
 
 public export
 Show SwarmKnob where
@@ -54,7 +48,7 @@ Show SwarmKnob where
   show KArrayFuse   = "array-fuse"
   show KSoAUnbox    = "soa-unbox"
   show KZoneGuards  = "zone-guards"
-  show KHw45Nodes   = "hw45-nodes"
+  show KDevicePlan  = "device-plan"
 
 public export
 Finite SwarmKnob where
@@ -70,7 +64,7 @@ Finite SwarmKnob where
   toFin KArrayFuse   = FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))
   toFin KSoAUnbox    = FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))
   toFin KZoneGuards  = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))
-  toFin KHw45Nodes   = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))
+  toFin KDevicePlan  = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))
   fromFin FZ                                                = KArithCancel
   fromFin (FS FZ)                                           = KDivConst
   fromFin (FS (FS FZ))                                      = KHwBitOps
@@ -82,7 +76,7 @@ Finite SwarmKnob where
   fromFin (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))        = KArrayFuse
   fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))   = KSoAUnbox
   fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))) = KZoneGuards
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))) = KHw45Nodes
+  fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))) = KDevicePlan
   toFrom KArithCancel = Refl
   toFrom KDivConst    = Refl
   toFrom KHwBitOps    = Refl
@@ -94,7 +88,7 @@ Finite SwarmKnob where
   toFrom KArrayFuse   = Refl
   toFrom KSoAUnbox    = Refl
   toFrom KZoneGuards  = Refl
-  toFrom KHw45Nodes   = Refl
+  toFrom KDevicePlan  = Refl
   fromTo FZ                                                = Refl
   fromTo (FS FZ)                                           = Refl
   fromTo (FS (FS FZ))                                      = Refl
@@ -134,7 +128,7 @@ data PipeFeat
   | HitFrameCycle
   | HitArrayFuse
   | HitSoAUnbox
-  | HitMmaShflAsync
+  | HitDevicePlan
   | HitZeroLeaks
 
 public export
@@ -155,7 +149,7 @@ Show PipeFeat where
   show HitFrameCycle      = "frame-cycle"
   show HitArrayFuse       = "array-fuse"
   show HitSoAUnbox        = "soa-unbox"
-  show HitMmaShflAsync    = "mma-shfl-async"
+  show HitDevicePlan      = "device-plan"
   show HitZeroLeaks       = "zero-leaks"
 
 public export
@@ -177,7 +171,7 @@ Finite PipeFeat where
   toFin HitFrameCycle      = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))))
   toFin HitArrayFuse       = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))))))
   toFin HitSoAUnbox        = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))))))
-  toFin HitMmaShflAsync    = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))))))))
+  toFin HitDevicePlan      = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))))))))
   toFin HitZeroLeaks       = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))))))))
   fromFin FZ                                                                          = HitAegraphElim
   fromFin (FS FZ)                                                                     = HitDivConstNeg
@@ -195,7 +189,7 @@ Finite PipeFeat where
   fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))))))         = HitFrameCycle
   fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))))))    = HitArrayFuse
   fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))))))) = HitSoAUnbox
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))))))))) = HitMmaShflAsync
+  fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))))))))) = HitDevicePlan
   fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))))))))) = HitZeroLeaks
   toFrom HitAegraphElim     = Refl
   toFrom HitDivConstNeg     = Refl
@@ -213,7 +207,7 @@ Finite PipeFeat where
   toFrom HitFrameCycle      = Refl
   toFrom HitArrayFuse       = Refl
   toFrom HitSoAUnbox        = Refl
-  toFrom HitMmaShflAsync    = Refl
+  toFrom HitDevicePlan      = Refl
   toFrom HitZeroLeaks       = Refl
   fromTo FZ                                                                          = Refl
   fromTo (FS FZ)                                                                     = Refl
@@ -239,7 +233,7 @@ Eq PipeFeat where
   a == b = finiteEq a b
 
 ------------------------------------------------------------------------------
--- 3. Closed Finite Wire & Codec Feature Vocabulary (12 45-op codec checks)
+-- 3. Wire and codec observations
 ------------------------------------------------------------------------------
 
 public export
@@ -250,9 +244,9 @@ data WireFeat
   | WFGroup4ArraysMem
   | WFGroup5PerceusFrame
   | WFGroup6ExtCall
-  | WFMmaNode
+  | WFReduceNode
   | WFShuffleNode
-  | WFAsyncCopyNode
+  | WFSyncNode
   | WFLop3Prmt
   | WFVecPacked4F8
   | WFWireEvalParity
@@ -265,9 +259,9 @@ Show WireFeat where
   show WFGroup4ArraysMem    = "wire-g4-arrays-mem"
   show WFGroup5PerceusFrame = "wire-g5-perceus-frame"
   show WFGroup6ExtCall      = "wire-g6-extcall"
-  show WFMmaNode            = "wire-mma"
+  show WFReduceNode         = "wire-reduce"
   show WFShuffleNode        = "wire-shuffle"
-  show WFAsyncCopyNode      = "wire-async-copy"
+  show WFSyncNode           = "wire-sync"
   show WFLop3Prmt           = "wire-lop3-prmt"
   show WFVecPacked4F8       = "wire-vec-p4-f8"
   show WFWireEvalParity     = "wire-eval-parity"
@@ -281,9 +275,9 @@ Finite WireFeat where
   toFin WFGroup4ArraysMem    = FS (FS (FS FZ))
   toFin WFGroup5PerceusFrame = FS (FS (FS (FS FZ)))
   toFin WFGroup6ExtCall      = FS (FS (FS (FS (FS FZ))))
-  toFin WFMmaNode            = FS (FS (FS (FS (FS (FS FZ)))))
+  toFin WFReduceNode         = FS (FS (FS (FS (FS (FS FZ)))))
   toFin WFShuffleNode        = FS (FS (FS (FS (FS (FS (FS FZ))))))
-  toFin WFAsyncCopyNode      = FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))
+  toFin WFSyncNode           = FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))
   toFin WFLop3Prmt           = FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))
   toFin WFVecPacked4F8       = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))
   toFin WFWireEvalParity     = FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))
@@ -293,9 +287,9 @@ Finite WireFeat where
   fromFin (FS (FS (FS FZ)))                                 = WFGroup4ArraysMem
   fromFin (FS (FS (FS (FS FZ))))                            = WFGroup5PerceusFrame
   fromFin (FS (FS (FS (FS (FS FZ)))))                       = WFGroup6ExtCall
-  fromFin (FS (FS (FS (FS (FS (FS FZ))))))                  = WFMmaNode
+  fromFin (FS (FS (FS (FS (FS (FS FZ))))))                  = WFReduceNode
   fromFin (FS (FS (FS (FS (FS (FS (FS FZ)))))))             = WFShuffleNode
-  fromFin (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))        = WFAsyncCopyNode
+  fromFin (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))        = WFSyncNode
   fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))   = WFLop3Prmt
   fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ)))))))))) = WFVecPacked4F8
   fromFin (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS (FS FZ))))))))))) = WFWireEvalParity
@@ -305,9 +299,9 @@ Finite WireFeat where
   toFrom WFGroup4ArraysMem    = Refl
   toFrom WFGroup5PerceusFrame = Refl
   toFrom WFGroup6ExtCall      = Refl
-  toFrom WFMmaNode            = Refl
+  toFrom WFReduceNode         = Refl
   toFrom WFShuffleNode        = Refl
-  toFrom WFAsyncCopyNode      = Refl
+  toFrom WFSyncNode           = Refl
   toFrom WFLop3Prmt           = Refl
   toFrom WFVecPacked4F8       = Refl
   toFrom WFWireEvalParity     = Refl
@@ -395,7 +389,7 @@ Eq NativeFeat where
   a == b = finiteEq a b
 
 ------------------------------------------------------------------------------
--- 5. Shared Sum Schema & Typed Arena Builder Primitives
+-- 5. Shared scalar and sum types
 ------------------------------------------------------------------------------
 
 public export i64Ty, u64Ty, i32Ty, u32Ty, i16Ty, u16Ty, i8Ty, u8Ty : Ty
@@ -432,50 +426,8 @@ fuzzSums =
   ]
 
 public export
-extArg : BuiltinSym -> ArgPayload
-extArg bs = ArgExtSym (symId bs) (symName bs)
-
-public export
 locFuzz : Loc
-locFuzz = MkLoc "fuzz-uop" 1 1
-
-||| Flat monotonic arena builder guaranteeing unique `UOpId` and `RegionId`.
-public export
-record ArenaBuilder where
-  constructor MkArenaBuilder
-  nextN    : UOpId
-  nextR    : RegionId
-  nodesRev : List UOpNode
-  rgnsRev  : List RegionNode
-
-public export
-emptyBuilder : ArenaBuilder
-emptyBuilder = MkArenaBuilder 0 0 [] []
-
-public export
-allocRgn : ArenaBuilder -> (RegionId, ArenaBuilder)
-allocRgn b = (b.nextR, { nextR := S b.nextR } b)
-
-public export
-addNodeFl : Op -> Bits16 -> Ty -> RegionId -> List UOpId -> ArgPayload -> ArenaBuilder -> (UOpId, ArenaBuilder)
-addNodeFl op fl ty r srcs arg b =
-  let nid = b.nextN
-      nd  = MkUOpNode nid op fl ty r srcs arg
-  in (nid, { nextN := S nid, nodesRev := nd :: b.nodesRev } b)
-
-public export
-addNode : Op -> Ty -> RegionId -> List UOpId -> ArgPayload -> ArenaBuilder -> (UOpId, ArenaBuilder)
-addNode op = addNodeFl op 0
-
-public export
-addRgn : RegionId -> Maybe RegionId -> RegionKind -> List UOpId -> List UOpId -> UOpId -> ArenaBuilder -> ArenaBuilder
-addRgn rid par knd ps ss tm b =
-  { rgnsRev := MkRegionNode rid par knd ps ss tm :: b.rgnsRev } b
-
-public export
-finishFn : String -> List (Ty, OwnershipMode) -> Ty -> RegionId -> ArenaBuilder -> FnGraph
-finishFn nm ps rt rootR b =
-  MkFnGraph nm ps rt rootR (reverse b.nodesRev) (reverse b.rgnsRev)
+locFuzz = MkLoc "fuzz-uop" 3 7
 
 ------------------------------------------------------------------------------
 -- 6. Generated Test-Case Wrappers (carrying intent metadata for diagnostics)
@@ -486,6 +438,7 @@ data DivCorner
   = DCNegOne
   | DCNegPow2
   | DCNegOdd
+  | DCNegEvenNonPow2
   | DCPosPow2
   | DCPosOdd
   | DCPosEvenNonPow2
@@ -496,6 +449,7 @@ Show DivCorner where
   show DCNegOne         = "neg-one"
   show DCNegPow2        = "neg-pow2"
   show DCNegOdd         = "neg-odd"
+  show DCNegEvenNonPow2 = "neg-even-nonpow2"
   show DCPosPow2        = "pos-pow2"
   show DCPosOdd         = "pos-odd"
   show DCPosEvenNonPow2 = "pos-even-nonpow2"
@@ -506,29 +460,26 @@ record FuzzProgram where
   constructor MkFuzzProgram
   summary     : String
   mod         : UIRModule
-  hasFpTest   : Bool
   fpFn        : Maybe FnGraph
-  hasHw45     : Bool
-  hw45Fn      : Maybe FnGraph
+  devicePlan  : Maybe (GpuProfileId, KernelSource, UIRModule)
   divCorners  : List DivCorner
   usesBitOps  : Bool
   expectFrame : Bool
+  expectStatic : Bool
 
 public export
 Show FuzzProgram where
-  show (MkFuzzProgram s m _ _ _ _ _ _ _) = s ++ " (fns=" ++ show (length m.fns) ++ ")"
+  show fp = fp.summary ++ " (fns=" ++ show (length fp.mod.fns) ++ ")"
 
 public export
 record WireCase where
   constructor MkWireCase
   wSummary   : String
   wMod       : UIRModule
-  wEvalEntry : Maybe (String, List Val)
-  wFeats     : List WireFeat
 
 public export
 Show WireCase where
-  show (MkWireCase s m _ _) = s ++ " (fns=" ++ show (length m.fns) ++ ")"
+  show (MkWireCase s m) = s ++ " (fns=" ++ show (length m.fns) ++ ")"
 
 public export
 record NativeCase where

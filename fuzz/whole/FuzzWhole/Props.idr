@@ -14,10 +14,18 @@ import FuzzWhole.Emit
 import FuzzWhole.Gen
 import FuzzWhole.IR
 import FuzzWhole.Model
-import FuzzWhole.Runner
 import Test.Search
+import Test.Search.Native
 
 %default total
+
+verify3WayNative : String -> String -> String -> List String -> Either String ()
+verify3WayNative model src input pkgs =
+  unsafePerformIO (compareNative Original model (FromSource src input pkgs))
+
+checkMutant : String -> String -> String -> String -> List String -> Either String ()
+checkMutant good bad src input pkgs =
+  unsafePerformIO (compareNative (ChangeModel bad) good (FromSource src input pkgs))
 
 ------------------------------------------------------------------------------
 -- Property 1: Whole-Program Primitive Semantics (`whole-primitives`)

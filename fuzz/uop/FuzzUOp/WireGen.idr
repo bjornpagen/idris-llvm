@@ -1,242 +1,247 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Exhaustive 45-op `UOp.Wire` (`UIRM\x01`/`UIR\x01`) and `UOp.Codec` bijection
-||| generator exercising every opcode group, sub-enum, scalar/vector/quantized
-||| type (`TVec 16 (TPacked4 P4E2M1)`, `TF8E4M3`, `TF8E5M2`, `TF16`, `TBF16`,
-||| `TF32`), and paired executable `UOp.Eval` parity check.
+||| Generate well-linked modules, then observe the decoded graph and executable entry.
 module FuzzUOp.WireGen
 
 import Data.Bits
 import Data.Fin
 import Data.List
-import Data.Nat
+import Data.String
 import Data.Vect
 import Test.Search
 import UOp.Arena
 import UOp.Bits
+import UOp.Codec
 import UOp.Eval
+import UOp.Examples
 import UOp.ExtSym
+import UOp.Module
 import UOp.Op
 import UOp.Typed
 import UOp.Types
+import UOp.Value
 import UOp.Wire
 import FuzzUOp.Model
-import FuzzUOp.Gen
 
 %default total
 
 pickV : {n : Nat} -> Vect (S n) a -> Gen a
 pickV {n} xs = map (\i => index i xs) (genFin (S n))
 
-genSmallFloatTy : Gen Ty
-genSmallFloatTy = pickV [TF8E4M3, TF8E5M2, TF16, TBF16, TF32, TF64]
+valueFn : Bits8 -> Integer -> String -> Integer -> Bits64 ->
+          TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostFrames
+valueFn imm sel msg big f = MkTypedFn (fst (allot emptyBound)) "wire_value" [] u32Ty $
+  SLet (EConst (CStr msg)) $
+  SExtCall SymIoPutStr (ConsV Here NilV) $
+  SLet (EConst (CBig big)) $
+  SLet (EConst (CChar 'λ')) $
+  SLet (EConst (CF64 f)) $
+  SLet (EConst (CBits W32 Unsigned 0xDEADBEEF)) $
+  SLet (EConst (CBits W32 Unsigned 0x01020304)) $
+  SLet (EConst (CBits W32 Unsigned sel)) $
+  SLet (EAluTernary (AluLop3 imm) (There (There Here)) (There Here) Here u32Ty) $
+  SLet (EAluTernary AluPrmt Here (There (There Here)) (There Here) u32Ty) $
+  SLet (EAluBin AluMulHi Here (There Here) u32Ty) $
+  SLet (EAluUnary AluPopcnt Here u32Ty) $
+  SLet (EAluUnary AluClz Here u32Ty) $
+  SLet (EAluUnary AluCtz Here u32Ty) $
+  SLet (EAluBin AluLut4 Here (There (There (There Here))) u32Ty) $
+  SLet (EAluUnary AluBswap (There (There (There (There (There Here))))) u32Ty) $
+  SLet (EAluBin AluRotl Here (There Here) u32Ty) $
+  TReturn Here
 
-genPacked4Kind : Gen Packed4Kind
-genPacked4Kind = pickV [P4E2M1, P4S4, P4U4]
+-- The caller can precede or follow its callee in the file. The codec resolves
+-- references by name and assigns fresh dense ids in file order.
+caller : FnId -> (target : FnId) ->
+         TypedFn UOp.Examples.exampleTypeEnv [MkFnSig target [] FuzzUOp.Model.u32Ty] [] PhPostFrames
+caller fn target = MkTypedFn fn "wire_entry" [] u32Ty $
+  SCall FHere NilV $
+  SLet (EConst (CBits W32 Unsigned 0x80000000)) $
+  SLet (EAluBin AluULt (There Here) Here TBool) $
+  TSwitch Here [(1, TTailCall FHere NilV)] (TReturn (There (There Here)))
 
-genMmaShape : Gen MmaShape
-genMmaShape = pickV [Mma8x8x8, Mma16x8x16, Mma16x8x64, Mma32x32, Mma256x256]
+device : ShuffleMode -> Sync -> Packed4Kind -> Ty ->
+         TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostDefunc
+device mode sync p small = MkTypedFn (fst (allot emptyBound)) "wire_device"
+  [(TF32, Borrow), (u32Ty, Borrow), (TVec 16 (TPacked4 p), Borrow),
+   (TVec 16 small, Borrow), (TF16, Borrow), (TBF16, Borrow)] TF32 $
+  SShuffle mode TF32 Here (There Here) $
+  SSync sync $
+  SLet (EAluUnary AluSplat Here (TVec 16 TF32)) $
+  SLet (EAluBin AluExtract Here (There (There (There Here))) TF32) $
+  SLet (EAluTernary AluInsert (There Here) Here (There (There (There (There Here)))) (TVec 16 TF32)) $
+  SLet (EAluBin AluZipLo Here (There (There Here)) (TVec 16 TF32)) $
+  SLet (EAluBin AluZipHi Here (There Here) (TVec 16 TF32)) $
+  TReturn (There (There (There Here)))
 
-genMmaDType : Gen MmaDType
-genMmaDType = pickV [MmaF16F32, MmaBF16F32, MmaF32, MmaF8E4M3F32, MmaMxf4F32, MmaS8S32]
+foldFn : AxisKind -> AcOp -> TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostArrays
+foldFn axis op = MkTypedFn (fst (allot emptyBound)) "wire_fold" [(i64Ty, Borrow)] i64Ty $
+  SRange axis Here (SLet (EConst CUnit) $ TReturn Here) $
+  SLet (EConst (CBits W64 Signed 0)) $
+  SReduce (MkScalarStep op i64Ty ReduceInt) fpContractStrict (There Here) Here (TReturn Here) $
+  TReturn Here
 
-genShuffleMode : Gen ShuffleMode
-genShuffleMode = pickV [ShflXor, ShflDown, ShflUp, ShflIdx, ShflBroadcast]
+exchange : MemScope -> CacheHint -> UOpNode -> UOpNode
+exchange sc hint n = case (n.instr, n.src) of
+  (InstExchange _ _, [a, i, x]) => bindNode n.nodeId n.ty n.home [a, i, x] (InstExchange sc hint)
+  _ => n
 
-genAsyncCopyKind : Gen AsyncCopyKind
-genAsyncCopyKind = pickV [CopyGlobalToShared, CopyTma2D, CopyVmemDma, CopyIciSend, CopyPeerStore]
+sharing : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostMemory
+sharing = MkTypedFn (fst (allot emptyBound)) "wire_sharing" [(TSum 1, Borrow)] u32Ty $
+  SDup Here $
+  SIsUnique Here $
+  SDrop DropFull (There Here) $
+  SLet (ETag (There Here)) $
+  SLet (EConst (CBits W32 Unsigned 0)) $
+  SLet (EWhere u32Ty (There (There Here)) Here (There Here)) $
+  SDrop DropUniqueDeep (There (There (There (There Here)))) $
+  SDrop DropUnshare (There (There (There (There Here)))) $
+  TSwitch (There (There (There Here))) [(1, TCrash CrashPremiseFalse locFuzz NilV)] (TReturn Here)
 
-genDropKind : Gen DropKind
-genDropKind = pickV [DropFull, DropUniqueDeep, DropUnshare]
+-- Casts, drops and calls that no other example holds.
+leftovers : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostFrames
+leftovers = MkTypedFn (fst (allot emptyBound)) "wire_leftovers"
+  [(TSum 1, Owned), (TBig, Borrow), (TF64, Borrow), (TChar, Borrow)] i64Ty $
+  SReset Here $
+  SDrop DropMaybeToken Here $
+  SLet (ECast CastNumNarrow (There (There Here)) i64Ty) $
+  SLet (ECast CastBitcast (There (There (There (There Here)))) i64Ty) $
+  SLet (ECast CastBitcast (There (There (There (There (There (There Here)))))) u32Ty) $
+  SLet (ECast CastZExt Here i64Ty) $
+  SFrameOp FrameTop 0 i64Ty NilV $
+  SExtCall SymIoPutS (ConsV Here NilV) $
+  SLet (EConst (CStr "λ")) $
+  SExtCall SymStrLength (ConsV Here NilV) $
+  TCrash CrashUserMessage locFuzz (ConsV (There Here) NilV)
 
-genFrameKind : Gen FrameKind
-genFrameKind = pickV [FramePush, FrameTop, FramePop, FrameFieldLoad, FrameFieldStore]
+-- Closures and explicit ownership operations belong to disjoint phases.
+examples : Bool -> MemScope -> CacheHint -> List FnGraph
+examples True _ _ =
+  [ lowerToArena fnLambdaCapture, lowerToArena fnMemo, lowerToArena fnScopedConsDemo
+  , lowerToArena fnBuildDoubled, lowerToArena fnStridedViewLookup ]
+examples False sc hint =
+  [ lowerToArena sharing, lowerToArena leftovers, lowerToArena fnKeepOddTRMC, lowerToArena fnArrayUpdateInPlace
+  , lowerToArena fnFrameRoundtrip, lowerToArena fnBuildGreeting
+  , lowerToArena fnSwapLArray, { nodes $= map (exchange sc hint) } fnExchangeSlot, lowerToArena fnExitGuarded ]
 
-genMemScope : Gen MemScope
-genMemScope = pickV [ScopeThread, ScopeWarp, ScopeCta, ScopeDevice, ScopeSystem]
-
-genCacheHint : Gen CacheHint
-genCacheHint = pickV [CacheDefault, CacheStreaming, CachePersist]
-
-genAxisKind : Gen AxisKind
-genAxisKind = pickV [AxisLoop, AxisUnroll, AxisUpcast, AxisThread, AxisGlobal, AxisLocal, AxisWarp, AxisTensor]
-
-genAcOp : Gen AcOp
-genAcOp = pickV [AcAdd, AcMul, AcMin, AcMax, AcAnd, AcOr, AcXor]
-
-||| Group 1 + Hardware BitOps + Lop3 + Prmt + Vec/Packed4/FP8 wire function.
-genWireHw45Fn : Gen (FnGraph, List WireFeat)
-genWireHw45Fn = do
-  mmaSh  <- genMmaShape
-  mmaDt  <- genMmaDType
-  shMode <- genShuffleMode
-  cpKind <- genAsyncCopyKind
-  p4k    <- genPacked4Kind
-  fTy    <- genSmallFloatTy
-  imm    <- map cast (pickRange (mkRange 0 255))
-  selLo  <- map cast (pickRange (mkRange 0 255))
-  selHi  <- map cast (pickRange (mkRange 0 255))
-  let selV : Integer = selLo + selHi * 256
-  scope  <- genMemScope
-  let vecP4 = TVec 16 (TPacked4 p4k)
-      vecF8 = TVec 16 fTy
-      (r0, b0)   = allocRgn emptyBuilder
-      (rRes, b1) = allocRgn b0
-      (rCan, b2) = allocRgn b1
-      (pA, b3)   = addNode OpParam vecP4 r0 [] (ArgParamSlot 0 Borrow) b2
-      (pB, b4)   = addNode OpParam vecP4 r0 [] (ArgParamSlot 1 Borrow) b3
-      (pAcc, b5) = addNode OpParam TF32 r0 [] (ArgParamSlot 2 Borrow) b4
-      (pScA, b6) = addNode OpParam TF8E4M3 r0 [] (ArgParamSlot 3 Borrow) b5
-      (pScB, b7) = addNode OpParam TF8E4M3 r0 [] (ArgParamSlot 4 Borrow) b6
-      (pI32, b8) = addNode OpParam i32Ty r0 [] (ArgParamSlot 5 Borrow) b7
-      (pF, b9)   = addNode OpParam fTy r0 [] (ArgParamSlot 6 Borrow) b8
-      -- Vector splat/extract/insert/zip + Lop3 + Prmt + MulHi + Popcnt/Clz/Ctz/Bswap/Rotl
-      (vF, b10)   = addNode OpAlu vecF8 r0 [pF] (ArgAlu AluSplat) b9
-      (c0, b11)   = addNode OpConst i32Ty r0 [] (ArgConst (CBits W32 Signed 0)) b10
-      (ext, b12)  = addNode OpAlu fTy r0 [vF, c0] (ArgAlu AluExtract) b11
-      (ins, b13)  = addNode OpAlu vecF8 r0 [vF, ext, c0] (ArgAlu AluInsert) b12
-      (zLo, b14)  = addNode OpAlu vecF8 r0 [vF, ins] (ArgAlu AluZipLo) b13
-      (zHi, b15)  = addNode OpAlu vecF8 r0 [zLo, ins] (ArgAlu AluZipHi) b14
-      (cSel, b16) = addNode OpConst i32Ty r0 [] (ArgConst (CBits W32 Signed selV)) b15
-      (lp3, b17)  = addNode OpAlu i32Ty r0 [pI32, cSel, c0] (ArgAlu (AluLop3 imm)) b16
-      (prm, b18)  = addNode OpAlu i32Ty r0 [pI32, lp3, cSel] (ArgAlu AluPrmt) b17
-      (mhi, b19)  = addNode OpAlu i32Ty r0 [prm, lp3] (ArgAlu AluMulHi) b18
-      (pop, b20)  = addNode OpAlu i32Ty r0 [mhi] (ArgAlu AluPopcnt) b19
-      (clz, b21)  = addNode OpAlu i32Ty r0 [pop] (ArgAlu AluClz) b20
-      (ctz, b22)  = addNode OpAlu i32Ty r0 [clz] (ArgAlu AluCtz) b21
-      (bsw, b23)  = addNode OpAlu i32Ty r0 [ctz] (ArgAlu AluBswap) b22
-      (rot, b24)  = addNode OpAlu i32Ty r0 [bsw, cSel] (ArgAlu AluRotl) b23
-      (lut, b25)  = addNode OpAlu i32Ty r0 [rot, cSel] (ArgAlu AluLut4) b24
-      -- MMA + Shuffle + Barrier + AsyncCopy + Wait
-      mmaSrcs     = case mmaDt of
-                      MmaMxf4F32 => [pA, pB, pAcc, pScA, pScB]
-                      _          => [pA, pB, pAcc]
-      (mm, b26)   = addNode OpMma TF32 r0 mmaSrcs (ArgMma mmaSh mmaDt) b25
-      (sh, b27)   = addNode OpShuffle TF32 r0 [mm, lut] (ArgShuffle shMode) b26
-      (bar, b28)  = addNode OpBarrier TUnit r0 [] (ArgBarrier scope) b27
-      (cLen, b29) = addNode OpConst i64Ty r0 [] (ArgConst (CBits W64 Signed 128)) b28
-      (cp, b30)   = addNode OpAsyncCopy THandle r0 [zHi, pB, cLen] (ArgAsyncCopy cpKind) b29
-      (wt, b31)   = addNode OpWait TUnit r0 [cp] (ArgWait rRes rCan) b30
-      (pV, b32)   = addNode OpParam TUnit rRes [] (ArgParamSlot 0 Owned) b31
-      (rt1, b33)  = addNode OpReturn TUnit rRes [sh] ArgNone b32
-      (rt2, b34)  = addNode OpReturn TUnit rCan [pAcc] ArgNone b33
-      bDone = addRgn r0 Nothing RgnFnBody [pA, pB, pAcc, pScA, pScB, pI32, pF] [mm, sh, bar, cp] wt
-            $ addRgn rRes (Just r0) RgnWaitResume [pV] [] rt1
-            $ addRgn rCan (Just r0) RgnWaitCancel [] [] rt2 b34
-      fg = finishFn "wire_hw45"
-             [ (vecP4, Borrow), (vecP4, Borrow), (TF32, Borrow)
-             , (TF8E4M3, Borrow), (TF8E4M3, Borrow), (i32Ty, Borrow), (fTy, Borrow) ]
-             TF32 r0 bDone
-  pure (fg, [WFGroup1Scalar, WFGroup2Control, WFMmaNode, WFShuffleNode, WFAsyncCopyNode, WFLop3Prmt, WFVecPacked4F8])
-
-||| Group 3 + Group 4 + Group 5 + Group 6 wire coverage function (ADTs, Memo,
-||| Arrays, Range/Reduce, Alloc/Load/Store/Exchange/ArrayUpdate, Perceus, Hole, FrameOp, ExtCall).
-genWireAllGroupsFn : Gen (FnGraph, List WireFeat)
-genWireAllGroupsFn = do
-  ax    <- genAxisKind
-  acOp  <- genAcOp
-  sc    <- genMemScope
-  ch    <- genCacheHint
-  dk    <- genDropKind
-  fk    <- genFrameKind
-  let lArrTy = TLArray 1 i64Ty
-      (r0, b0)   = allocRgn emptyBuilder
-      (rRng, b1) = allocRgn b0
-      (rRed, b2) = allocRgn b1
-      (rUpd, b3) = allocRgn b2
-      (rMem, b4) = allocRgn b3
-      (rCr, b5)  = allocRgn b4
-      (rUn, b6)  = allocRgn b5
-      (pX, b7)   = addNode OpParam i64Ty r0 [] (ArgParamSlot 0 Borrow) b6
-      (pCell, b8) = addNode OpParam listTy r0 [] (ArgParamSlot 1 Owned) b7
-      (c4, b9)   = addNode OpConst i64Ty r0 [] (ArgConst (CBits W64 Signed 4)) b8
-      (c0, b10)  = addNode OpConst i64Ty r0 [] (ArgConst (CBits W64 Signed 0)) b9
-      -- Alloc + Store + Load + Exchange + ArrayUpdate + Range + Reduce
-      (al, b11)  = addNode OpAlloc lArrTy r0 [c4] (ArgAlloc AllocHeapObject) b10
-      (st, b12)  = addNode OpStore TUnit r0 [al, c0, pX] (ArgStore StoreRaw) b11
-      (ld, b13)  = addNode OpLoad i64Ty r0 [al, c0] (ArgLoad LoadBorrow) b12
-      (ex, b14)  = addNode OpExchange i64Ty r0 [al, c0, ld] (ArgAtomic sc ch) b13
-      -- RgnUpdateBody (isolated)
-      (pu, b15)  = addNode OpParam i64Ty rUpd [] (ArgParamSlot 0 Owned) b14
-      (rtU, b16) = addNode OpReturn TUnit rUpd [pu] ArgNone b15
-      (au, b17)  = addNode OpArrayUpdate TUnit r0 [al, c0] (ArgArrayUpdate rUpd) b16
-      -- RgnRangeBody
-      (pr, b18)  = addNode OpParam i64Ty rRng [] (ArgParamSlot 0 Borrow) b17
-      (cU1, b19) = addNode OpConst TUnit rRng [] (ArgConst CUnit) b18
-      (rtR, b20) = addNode OpReturn TUnit rRng [cU1] ArgNone b19
-      (rn, b21)  = addNode OpRange TUnit r0 [c4] (ArgRange ax rRng) b20
-      -- RgnReduceBody
-      (pd, b22)  = addNode OpParam i64Ty rRed [] (ArgParamSlot 0 Borrow) b21
-      (rtD, b23) = addNode OpReturn TUnit rRed [pd] ArgNone b22
-      (rd, b24)  = addNode OpReduce i64Ty r0 [c4, c0] (ArgReduce acOp rRed) b23
-      -- MemoDelay + MemoForce
-      (pm, b25)  = addNode OpParam i64Ty rMem [] (ArgParamSlot 0 Owned) b24
-      (rtM, b26) = addNode OpReturn TUnit rMem [pm] ArgNone b25
-      (md, b27)  = addNode OpMemoDelay (TMemo i64Ty) r0 [ex] (ArgMemoDelay False rMem) b26
-      (mf, b28)  = addNode OpMemoForce i64Ty r0 [md] (ArgMemoForce MemoConsume locFuzz) b27
-      -- Perceus + Hole + FrameOp + ExtCall
-      (dp, b29)  = addNode OpDup TUnit r0 [pCell] ArgNone b28
-      (iu, b30)  = addNode OpIsUnique TBool r0 [pCell] ArgNone b29
-      (dr, b31)  = addNode OpDrop TUnit r0 [pCell] (ArgDrop dk) b30
-      (rs, b32)  = addNode OpReset TReuseTok r0 [pCell] ArgNone b31
-      (cNil, b33) = addNode OpConst listTy r0 [] (ArgConst (CAtom 1 0)) b32
-      (ru, b34)  = addNode OpReuse listTy r0 [rs, mf, cNil] (ArgReuse 1 1 0) b33
-      (hr, b35)  = addNode OpHole (THolePtr i64Ty) r0 [] (ArgHole HoleRoot) b34
-      (hf, b36)  = addNode OpHole TUnit r0 [hr, rd] (ArgHole HoleFill) b35
-      (ht, b37)  = addNode OpHole i64Ty r0 [hr] (ArgHole HoleTake) b36
-      (fr, b38)  = addNode OpFrameOp TUnit r0 [] (ArgFrame fk 16) b37
-      (ext, b39) = addNode OpExtCall TUnit r0 [ht] (extArg SymIoPutS) b38
-      (drL, b40) = addNode OpDrop TUnit r0 [ru] (ArgDrop DropFull) b39
-      (drA, b41) = addNode OpDrop TUnit r0 [al] (ArgDrop DropFull) b40
-      -- Switch covering OpCrash & OpUnreachable arms
-      (sw, b42)  = addNode OpSwitch TUnit r0 [iu] (ArgSwitch [(1, rCr)] rUn) b41
-      (cr, b43)  = addNode OpCrash TUnit rCr [] (ArgCrash CrashUserMessage locFuzz) b42
-      (un, b44)  = addNode OpUnreachable TUnit rUn [] (ArgUnreachable True) b43
-      bDone = addRgn r0 Nothing RgnFnBody [pX, pCell]
-                [al, st, ld, ex, au, rn, rd, md, mf, dp, iu, dr, rs, ru, hr, hf, ht, fr, ext, drL, drA] sw
-            $ addRgn rUpd (Just r0) RgnUpdateBody [pu] [] rtU
-            $ addRgn rRng (Just r0) RgnRangeBody [pr] [] rtR
-            $ addRgn rRed (Just r0) RgnReduceBody [pd] [] rtD
-            $ addRgn rMem (Just r0) RgnMemo [pm] [] rtM
-            $ addRgn rCr (Just r0) RgnSwitchArm [] [] cr
-            $ addRgn rUn (Just r0) RgnSwitchArm [] [] un b44
-      fg = finishFn "wire_all_groups" [(i64Ty, Borrow), (listTy, Owned)] TUnit r0 bDone
-  pure (fg, [WFGroup2Control, WFGroup3AdtClos, WFGroup4ArraysMem, WFGroup5PerceusFrame, WFGroup6ExtCall])
-
-||| Generate a full 45-op `WireCase` containing BOTH a randomized executable
-||| `FuzzProgram` module AND specialized 45-op wire-coverage functions.
 public export
 genWireCase : Maybe (Pending WireFeat) -> Gen WireCase
-genWireCase _ = withSpan (CustomSpan "wire-case") $ do
-  fp <- genFuzzProgram Nothing
-  (hwFg, f1) <- genWireHw45Fn
-  (agFg, f2) <- genWireAllGroupsFn
-  -- Also include a 0-capture + 2-capture lambda & consts (Str, Big, Char, F64, Builder, NullToken)
-  cStr <- pickV ["", "hello", "uop-45\n", "x=42"]
-  cBig <- pickV [0, 1, -1, 100000000000000000000, -99999999999999999999]
-  let (r0, b0)  = allocRgn emptyBuilder
-      (kS, b1)  = addNode OpConst TStr r0 [] (ArgConst (CStr cStr)) b0
-      (kB, b2)  = addNode OpConst TBig r0 [] (ArgConst (CBig cBig)) b1
-      (kC, b3)  = addNode OpConst TChar r0 [] (ArgConst (CChar 'Z')) b2
-      (kF, b4)  = addNode OpConst TF64 r0 [] (ArgConst (CF64 0x3FF8000000000000)) b3
-      (kE, b5)  = addNode OpConst TBuilder r0 [] (ArgConst CEmptyBuilder) b4
-      (kN, b6)  = addNode OpConst TReuseTok r0 [] (ArgConst CNullToken) b5
-      (dN, b7)  = addNode OpDrop TUnit r0 [kN] (ArgDrop DropMaybeToken) b6
-      (sl, b8)  = addNode OpExtCall i64Ty r0 [kS] (extArg SymStrLength) b7
-      (bn, b9)  = addNode OpCast i64Ty r0 [kB] (ArgCast CastNumNarrow) b8
-      (bf, b10) = addNode OpCast i64Ty r0 [kF] (ArgCast CastBitcast) b9
-      (cu, b11) = addNode OpCast u32Ty r0 [kC] (ArgCast CastBitcast) b10
-      (c64, b12) = addNode OpCast i64Ty r0 [cu] (ArgCast CastZExt) b11
-      (fr, b13) = addNode OpExtCall TStr r0 [kE] (extArg SymStrFreeze) b12
-      (s1, b14) = addNode OpAlu i64Ty r0 [sl, bn] (ArgAlu AluAdd) b13
-      (s2, b15) = addNode OpAlu i64Ty r0 [bf, c64] (ArgAlu AluXor) b14
-      (s3, b16) = addNode OpAlu i64Ty r0 [s1, s2] (ArgAlu AluAdd) b15
-      (rt, b17) = addNode OpReturn TUnit r0 [s3] ArgNone b16
-      constFg = finishFn "wire_consts" [] i64Ty r0
-                  (addRgn r0 Nothing RgnFnBody [] [dN, sl, fr] rt b17)
-  let modAll = MkUIRModule fp.mod.entryName fuzzSums (fp.mod.fns ++ [hwFg, agFg, constFg])
-  pure (MkWireCase ("WireCase[" ++ fp.summary ++ "]") modAll (Just ("idris_main", [])) (f1 ++ f2))
+genWireCase pending = withSpan (CustomSpan "wire-case") $ do
+  early <- case pending of
+    Just p => if p.names WFGroup5PerceusFrame then pure False
+              else if p.names WFGroup3AdtClos then pure True else genBool
+    Nothing => genBool
+  forward <- genBool
+  mode <- pickV [ShflXor, ShflDown, ShflUp, ShflIdx, ShflBroadcast]
+  sync <- pickV [FenceThread, FenceDevice, FenceSystem, ArriveWarp, ArriveCta]
+  packed <- pickV [P4E2M1, P4S4, P4U4]
+  small <- pickV [TF8E4M3, TF8E5M2, TF16, TBF16, TF32, TF64]
+  axis <- pickV [AxisLoop, AxisUnroll, AxisUpcast, AxisThread, AxisGlobal, AxisLocal, AxisWarp, AxisTensor]
+  op <- pickV [AcAdd, AcMul, AcMin, AcMax, AcAnd, AcOr, AcXor]
+  sc <- pickV [ScopeThread, ScopeWarp, ScopeCta, ScopeDevice, ScopeSystem]
+  hint <- pickV [CacheDefault, CacheStreaming, CachePersist]
+  imm <- pickRange (mkRange 0 255)
+  sel <- pickRange (mkRange 0 65535)
+  msg <- pickV ["", "hello", "user\nλ", "x=42"]
+  big <- pickV [0, 1, -1, 100000000000000000000, -99999999999999999999]
+  f <- pickBits64
+  let val = lowerToArena (valueFn (cast imm) (cast sel) msg big f)
+      extra = lowerToArena (device mode sync packed small) :: lowerToArena (foldFn axis op) :: examples early sc hint
+      m = kernelModule val extra
+      (fn, end) = allot m.nextFn
+      entry = lowerToArena (caller fn m.entry)
+      rows = if forward then entry :: m.fns else m.fns ++ [entry]
+      whole = { entry := fn, nextFn := end, fns := rows, sums := fuzzSums,
+                closures := if early then exampleClosEnv else [] } m
+  pure (MkWireCase ("wire early=" ++ show early ++ " forward=" ++ show forward ++
+                    " lop3=" ++ show imm ++ " prmt=" ++ show sel) whole)
 
 public export
 wireCaseSpace : Steered WireFeat WireCase
 wireCaseSpace = steered genWireCase
+
+observations : UIRModule -> List (Situation WireFeat)
+observations m =
+  let ns = concatMap (.nodes) m.fns
+      ops = map (.op) ns
+      ts = concatMap (map (.argTy) . (.args)) (concatMap (.regions) m.fns)
+      has = \op => elem op ops
+      core = [ (WFGroup1Scalar, has OpConst && has OpAlu)
+             , (WFGroup2Control, has OpSwitch && has OpCall && has OpTailCall)
+             , (WFGroup3AdtClos, has OpCon && has OpLambda && has OpApply && has OpMemoForce)
+             , (WFGroup4ArraysMem, has OpArrayBuild || (has OpLoad && has OpExchange))
+             , (WFGroup5PerceusFrame, all has (the (List Op) [OpDup, OpIsUnique, OpDrop, OpReset, OpReuse, OpHole, OpFrameOp]))
+             , (WFGroup6ExtCall, has OpExtCall) ]
+      special = [ (WFReduceNode, has OpReduce), (WFShuffleNode, has OpShuffle), (WFSyncNode, has OpSync)
+                , (WFLop3Prmt, any lut ns && any perm ns)
+                , (WFVecPacked4F8, any packed ts && any small ts) ]
+      seen : List (WireFeat, Bool) -> List WireFeat
+      seen = map fst . filter snd
+  in map Single (WFWireEvalParity :: seen (core ++ special)) ++
+     map (\f => Pair f WFWireEvalParity) (seen special)
+  where
+    lut, perm : UOpNode -> Bool
+    lut n = case n.instr of InstAlu (AluLop3 _) => True; _ => False
+    perm n = case n.instr of InstAlu AluPrmt => True; _ => False
+    packed, small : Ty -> Bool
+    packed (TVec _ (TPacked4 _)) = True
+    packed _ = False
+    small (TVec _ TF8E4M3) = True
+    small (TVec _ TF8E5M2) = True
+    small _ = False
+
+execute : UIRModule -> Either String (Integer, List Event)
+execute m = do
+  Just fg <- pure (find (\f => f.fnId == m.entry) m.fns)
+    | Nothing => Left "missing wire entry"
+  case runFnChecked 6000 m.fns fg [] emptyHeap of
+    OutReturned (TInt W32 Unsigned ** word) h => Right (number word, heapTrace h)
+    OutFault err _ => Left (show err)
+    _ => Left "wire entry failed to return a word"
+
+checkBody : Bodies -> FnNames -> FnGraph -> Either String ()
+checkBody bodies names fg = do
+  let tail : List Bits8 = [0xaa, 0x55]
+  (decoded, rest) <- mapFst show (decodeFnBody (Just names) (encodeFnBody bodies fg ++ tail))
+  unless (decoded == fg && rest == tail) (Left ("body roundtrip failed for " ++ fg.fnName))
+  unless (isInfixOf ("@" ++ fg.fnName) (printFn decoded)) (Left ("missing printed name " ++ fg.fnName))
+
+checkBytes : UIRModule -> List Bits8 -> Either String (List (Situation WireFeat))
+checkBytes m bytes = do
+  let phase = if null m.closures then PhPostFrames else PhPreDefunc
+  _ <- mapFst show (verifyModule phase noImports m)
+  canonical <- mapFst show (numbered m)
+  decoded <- mapFst show (decodeVerifiedModule phase noImports bytes)
+  unless (decoded.mod == canonical && encodeModule decoded.mod == bytes) (Left "noncanonical module roundtrip")
+  names <- mapFst show (nameTable (map (.fnName) canonical.fns))
+  traverse_ (checkBody (moduleBodies canonical) names) canonical.fns
+  before <- execute m
+  after <- execute decoded.mod
+  mapFst show (agree exactShow (MkSides ("pre-wire", before) ("post-wire", after) []))
+  pure (observations decoded.mod)
+
+public export
+checkWireCase : WireCase -> Either String (List (Situation WireFeat))
+checkWireCase wc = do
+  let bytes = encodeModule wc.wMod
+  result <- checkBytes wc.wMod bytes
+  unless (decodeModule (bytes ++ [0]) == Left (ErrTrailingBytes ContainerModule))
+    (Left "wrong trailing byte result")
+  unless (decodeModule (take (pred (length bytes)) bytes) == Left ErrEOF)
+    (Left "wrong truncated module result")
+  -- Even a short tombstone must fail on the tag, before reading its payload.
+  unless (all (\t => decodeNode Nothing [0,t] == Left (ErrInvalidTag TagOp t))
+              (the (List Bits8) [1,5,6,14,15,28,33,36,255])) (Left "retired opcode accepted or misclassified")
+  unless (decodeFields Nothing OpSync [5] == Left (ErrInvalidTag TagSync 5) &&
+          decodeFields Nothing OpExtCall [2] == Left (ErrInvalidTag TagExtTarget 2))
+    (Left "invalid sync or external reference misclassified")
+  pure result
+
+public export
+killCorruptedWireByte : Kill WireCase
+killCorruptedWireByte = MkKill "corrupted-wire-byte" "Corrupt the entry reference in the module payload" $ \wc =>
+  let bytes = encodeModule wc.wMod
+      start = S (length uirModMagic)
+  in case drop start bytes of
+       b :: rest => map (const ()) (checkBytes wc.wMod (take start bytes ++ (xor b 1 :: rest)))
+       [] => Right ()

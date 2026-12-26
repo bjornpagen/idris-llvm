@@ -212,12 +212,15 @@ runPropertiesArgs args props = do
   summary <- runPropertiesWith opts props
   pure (Right summary)
 
-finishSummary : SearchOptions -> Summary -> IO ()
+||| Print the totals. A run that checked nothing has shown nothing, so a
+||| misspelled name fails like a broken property does.
+export
+finishSummary : SearchOptions -> Summary -> IO ExitCode
 finishSummary opts res = do
   let nsucc  = length res.success
       nfail  = length res.failure
       ntotal = nsucc + nfail
-  putStrLn (show nsucc ++ "/" ++ show ntotal ++ " tests successful")
+  putStrLn (if ntotal == 0 then "No test was selected" else show nsucc ++ "/" ++ show ntotal ++ " tests successful")
   let failText = fastUnlines res.failure
   when (nfail > 0) $ do
     putStrLn "Failing tests:"
@@ -226,7 +229,7 @@ finishSummary opts res = do
     Right _ <- writeFile path failText
       | Left err => die (show err)
     pure ()
-  if nfail == 0 then exitSuccess else exitFailure
+  pure (if nsucc > 0 && nfail == 0 then ExitSuccess else ExitFailure 1)
 
 ||| Standalone CLI entrypoint for property suites (`Test.Search` + Golden flags).
 export
@@ -235,8 +238,7 @@ runProperties props = do
   args <- getArgs
   Just opts <- parseSearchOptions args
     | Nothing => do putStrLn searchUsage; exitFailure
-  summary <- runPropertiesWith opts props
-  finishSummary opts summary
+  runPropertiesWith opts props >>= finishSummary opts >>= exitWith
 
 ||| Unified CLI entrypoint running BOTH upstream `Test.Golden.TestPool` suites
 ||| AND `Test.Search` property suites under one CLI, summary, and exit code.
@@ -258,4 +260,4 @@ runMixed pools props = do
         Just _  => pure gOpts0
       concat <$> traverse (poolRunner gOpts) ps
   propSummary <- runPropertiesWith opts props
-  finishSummary opts (goldenSummary <+> propSummary)
+  finishSummary opts (goldenSummary <+> propSummary) >>= exitWith

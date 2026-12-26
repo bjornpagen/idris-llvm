@@ -3,7 +3,7 @@
 package fuzz-uop
 version = 0.1.0
 
-brief = "Swarm-driven generative 45-op UOp IR fuzzer and 4-way differential oracle"
+brief = "Generated UOp programs: every stage of the middle end, the codec and three native builds agree"
 authors = "Bjorn Pagen"
 license = "0BSD"
 

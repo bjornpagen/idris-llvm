@@ -583,7 +583,14 @@ testGoldenCli = do
     case res3 of
       Right s => s.success == ["arith/add-comm"] && null s.failure
       Left _  => False
-  pure (r1 && r2 && r3)
+  Right none <- runPropertiesArgs ["self", "--no-color", "--only", "no-such-property"] suite
+    | Left err => check err False
+  passed <- finishSummary (defaultSearchOptions False 1) (MkSummary ["arith/add-comm"] [])
+  empty  <- finishSummary (defaultSearchOptions False 1) none
+  r4 <- check "a selection that matches nothing fails" $ case (passed, empty) of
+    (ExitSuccess, ExitFailure _) => True
+    _ => False
+  pure (r1 && r2 && r3 && r4)
 
 ------------------------------------------------------------------------------
 -- Main Entrypoint
