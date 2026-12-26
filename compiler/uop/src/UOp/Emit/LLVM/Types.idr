@@ -448,49 +448,47 @@ newFnScratch = do
   bcr <- newSTTable emptyBound
   pure (MkFnScratch nm am rm recipes vs vt sd rb rp bc views bq bce bcr)
 
-||| O(V + E) dead-block pruning via `STWorklist s VisitOnce` + `STBitSet` and
-||| linear single-pass LLVM text rendering via `fastUnlines`. Render buffers
-||| stay function-scoped so giant functions never pin peak line arrays.
-public export
+||| Fold a vector from its last element to its first, emptying it.
+export
+drainBackST : STVec s a -> (Nat -> a -> b -> ST s b) -> b -> ST s b
+drainBackST vec step acc = lenSTVec vec >>= go acc
+  where
+    go : b -> Nat -> ST s b
+    go acc Z = pure acc
+    go acc (S k) = case !(popSTVec vec) of
+      Just x  => do next <- step k x acc; go next k
+      Nothing => go acc k
+
+||| The text of the blocks that the entry reaches. Its pieces are listed from
+||| the last to the first, so each is copied once, into the finished text.
 renderFnBufST : STFnBuf s -> ST s String
 renderFnBufST fb = do
-  nBlocks <- lenSTVec fb.blocks
-  outLines <- newSTVec 32
-  let renderBlock : Maybe (STBitSet s) -> Nat -> ST s ()
-      renderBlock mReach bid = do
-        mbb <- readSTVec fb.blocks bid
-        whenJustST mbb (\bb => do
-          ignore (pushSTVec outLines (bb.label ++ ":"))
-          forEachVecST bb.phis (\pn => do
-            incBuf <- newSTVec 4
-            forEachVecST pn.incoming (\(vStr, predId, plbl) => do
-              pl <- maybe (pure (predId == 0)) (\reach => testBitST reach predId) mReach
-              whenST pl (ignore (pushSTVec incBuf ("[ " ++ vStr ++ ", " ++ plbl ++ " ]"))))
-            pairs <- toListSTVec incBuf
-            let rhs = case pairs of [] => "[ poison, %entry ]"; xs => fastJoinBy ", " xs
-            ignore (pushSTVec outLines ("  " ++ pn.reg ++ " = phi " ++ showLlvmTy pn.ty ++ " " ++ rhs)))
-          whenST (bid == 0) $
-            forEachVecST fb.entryAllocas (\al => ignore (pushSTVec outLines al))
-          forEachVecST bb.insts (\inst => ignore (pushSTVec outLines inst))
-          mt <- readSTRef bb.termRef
-          ignore (pushSTVec outLines (maybe "  unreachable" (.line) mt)))
-  ignore (pushSTVec outLines fb.header)
-  ifST (nBlocks <= 1)
-    (renderBlock Nothing 0)
-    (do wl <- newVisitWorklist nBlocks
-        ignore (pushWorklist wl 0)
-        drainVisitOnce wl (\bid => do
-          mbb <- readSTVec fb.blocks bid
-          whenJustST mbb (\bb => do
-            mt <- readSTRef bb.termRef
-            whenJustST mt (\tm => pushAllWorklist wl tm.succs)))
-        let reach = visitedSet wl
-        forRangeST 0 nBlocks (\bid => do
-          live <- testBitST reach bid
-          whenST live (renderBlock (Just reach) bid)))
-  ignore (pushSTVec outLines "}")
-  lines <- toListSTVec outLines
-  pure (fastUnlines lines)
+  wl <- newVisitWorklist !(lenSTVec fb.blocks)
+  ignore (pushWorklist wl 0)
+  drainVisitOnce wl (\bid => do
+    mbb <- readSTVec fb.blocks bid
+    whenJustST mbb (\bb => do
+      mt <- readSTRef bb.termRef
+      whenJustST mt (\tm => pushAllWorklist wl tm.succs)))
+  let reached = testBitST (visitedSet wl)
+      line : String -> List String -> List String
+      line text below = "  " :: text :: fb.dbgSuffix :: "\n" :: below
+      lines : STVec s String -> List String -> ST s (List String)
+      lines texts = drainBackST texts (\_, text, below => pure (line text below))
+  blocks <- drainBackST fb.blocks (\bid, bb, below => do
+    live <- reached bid
+    ifST (not live) (pure below) $ do
+      term <- readSTRef bb.termRef
+      insts <- lines bb.insts (maybe ("  unreachable\n" ::) (line . (.line)) term below)
+      start <- ifST (bid == 0) (lines fb.entryAllocas insts) (pure insts)
+      phis <- drainBackST bb.phis (\_, pn, rest => do
+        edges <- drainBackST pn.incoming (\_, (val, pred, lbl), more => do
+          known <- reached pred
+          pure (if known then ("[ " ++ val ++ ", " ++ lbl ++ " ]") :: more else more)) []
+        let from = if isNil edges then "[ poison, %entry ]" else fastJoinBy ", " edges
+        pure ("  " :: pn.reg :: " = phi " :: showLlvmTy pn.ty :: " " :: from :: "\n" :: rest)) start
+      pure (bb.label :: ":\n" :: phis)) ["}\n"]
+  pure (fastConcat (fb.header :: "\n" :: blocks))
 
 -- 5. Module, Function-Builder, and Per-Function Lowering Contexts (`ModCtx`, `EmitCtx`, `FnCtx`)
 
@@ -1105,24 +1103,21 @@ attachFnDebug mod dispName linkName mLoc = case mod.debugCtx of
     locId <- internMd mod ("!DILocation(line: " ++ show ln ++ ", column: " ++ show col ++ ", scope: !" ++ show spId ++ ")")
     pure (" !dbg !" ++ show spId, Just locId)
 
-public export
-withHelperFnBuf : ModCtx s -> String -> Maybe Nat -> (EmitCtx s -> ST s ()) -> ST s ()
-withHelperFnBuf mod hdr dbgLoc body = do
-  let effHdr = case mod.helperVis of
-                 VisInternal => hdr
-                 VisHidden   => promoteInternalToHidden hdr
-  fb <- newSTFnBuf effHdr dbgLoc
+withFnBuf : ModCtx s -> STVec s String -> String -> Maybe Nat -> (EmitCtx s -> ST s ()) -> ST s ()
+withFnBuf mod texts hdr dbgLoc body = do
+  fb <- newSTFnBuf hdr dbgLoc
   body (MkEmitCtx mod fb)
-  ir <- renderFnBufST fb
-  ignore (pushSTVec mod.helperFns ir)
+  ignore (pushSTVec texts !(renderFnBufST fb))
 
 public export
-withEmittedFnBuf : ModCtx s -> String -> Maybe Nat -> (STFnBuf s -> ST s ()) -> ST s ()
-withEmittedFnBuf mod hdr dbgLoc body = do
-  fb <- newSTFnBuf hdr dbgLoc
-  body fb
-  ir <- renderFnBufST fb
-  ignore (pushSTVec mod.emittedFns ir)
+withHelperFnBuf : ModCtx s -> String -> Maybe Nat -> (EmitCtx s -> ST s ()) -> ST s ()
+withHelperFnBuf mod hdr = withFnBuf mod mod.helperFns $ case mod.helperVis of
+  VisInternal => hdr
+  VisHidden   => promoteInternalToHidden hdr
+
+public export
+withEmittedFnBuf : ModCtx s -> String -> Maybe Nat -> (EmitCtx s -> ST s ()) -> ST s ()
+withEmittedFnBuf mod = withFnBuf mod mod.emittedFns
 
 public export
 freshReg : EmitCtx s -> String -> ST s String
@@ -1155,14 +1150,11 @@ hasTerminator ctx = do
   mt <- readSTRef bb.termRef
   pure (isJust mt)
 
-indented : STFnBuf s -> String -> String
-indented fb line = fastConcat ["  ", line, fb.dbgSuffix]
-
 public export
 emitLine : EmitCtx s -> String -> ST s ()
 emitLine ctx line = do
   bb <- readSTRef ctx.fb.curBlockRef
-  ignore (pushSTVec bb.insts (indented ctx.fb line))
+  ignore (pushSTVec bb.insts line)
 
 public export
 emitTermWithSuccs : EmitCtx s -> String -> List (STBlock s) -> ST s ()
@@ -1170,7 +1162,7 @@ emitTermWithSuccs ctx line scs = do
   bb <- readSTRef ctx.fb.curBlockRef
   mt <- readSTRef bb.termRef
   whenST (isNothing mt) $
-    writeSTRef bb.termRef (Just (MkBlockTerm (indented ctx.fb line) (map (.bbId) scs)))
+    writeSTRef bb.termRef (Just (MkBlockTerm line (map (.bbId) scs)))
 
 public export
 emitTerm : EmitCtx s -> String -> ST s ()
@@ -1181,7 +1173,7 @@ emitEntryAlloca : EmitCtx s -> String -> LlvmTy -> Nat -> ST s LlvmVal
 emitEntryAlloca ctx tag ty align = do
   reg <- freshReg ctx tag
   let al = if align > 1 then ", align " ++ show align else ""
-  ignore (pushSTVec ctx.fb.entryAllocas (indented ctx.fb (reg ++ " = alloca " ++ showLlvmTy ty ++ al)))
+  ignore (pushSTVec ctx.fb.entryAllocas (reg ++ " = alloca " ++ showLlvmTy ty ++ al))
   pure (mkReg lPtr reg)
 
 public export

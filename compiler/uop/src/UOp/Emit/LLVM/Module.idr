@@ -64,8 +64,7 @@ emitRuntimeEntry mod entryName entryCC entryRetTy = do
   (dbgHdr, dbgLoc) <- attachFnDebug mod "main" "main" Nothing
   let hdr = "\n" ++ define ((if mod.opts.emitNvptxIr then "" else "dso_local ")
             ++ "i32 @main(i32 %argc, ptr %argv)") dbgHdr
-  withEmittedFnBuf mod hdr dbgLoc (\fb => do
-    let ctx = MkEmitCtx mod fb
+  withEmittedFnBuf mod hdr dbgLoc (\ctx => do
     startSym <- declRt mod (if mod.opts.checkedRuntime then "idris_rt_start_checked" else "idris_rt_start")
                   lVoid [lPtr, lI32, lPtr] EffDefault True False False
     _ <- emitCall ctx CCC lVoid startSym
@@ -151,7 +150,7 @@ emitModuleFn mod hasMainEntry fg = do
       hdr  = "\n" ++ define (qual ++ showCC mod.opts.target.hw sig.cc ++ ra ++ showLlvmTy sig.retTy
              ++ " " ++ sig.globalRef ++ "(" ++ formatParamList mod.layouts fg.params ++ ")")
              (dbgHdr ++ profMd)
-  withEmittedFnBuf mod hdr dbgLoc (\fb => emitFunctionBody (MkEmitCtx mod fb) fg sig.cc)
+  withEmittedFnBuf mod hdr dbgLoc (\ctx => emitFunctionBody ctx fg sig.cc)
   whenST (mod.opts.emitNvptxIr && isGpuKernelFn fg) (ignore (pushSTVec mod.nvptxKernels fg.fnName))
 
 data EntryMode = LibraryOrKernel | ExecutableEntry FnEmitSig
@@ -187,18 +186,9 @@ emitAllST mod =
 planBaseSrc : LlvmEmitOptions -> String
 planBaseSrc opts = if opts.programName == "" then "idris_module" else opts.programName
 
-drainVecBack : STVec s a -> (Nat -> a -> b -> b) -> b -> ST s b
-drainVecBack vec step acc = lenSTVec vec >>= go acc
-  where
-    go : b -> Nat -> ST s b
-    go acc Z = pure acc
-    go acc (S k) = case !(popSTVec vec) of
-      Just x  => go (step k x acc) k
-      Nothing => go acc k
-
 drainPrefixed : STVec s String -> (Nat -> String -> List String -> List String) -> List String -> ST s (List String)
 drainPrefixed vec step tail =
-  ifST (!(lenSTVec vec) == 0) (pure tail) (map ("\n" ::) (drainVecBack vec step tail))
+  ifST (!(lenSTVec vec) == 0) (pure tail) (map ("\n" ::) (drainBackST vec (\k, x => pure . step k x) tail))
 
 kernelMd : Nat -> List String -> (List String, List (Nat, String))
 kernelMd _ [] = ([], [])
@@ -212,7 +202,7 @@ kernelMd start ks = go start ks [] []
 drainModuleWithNameST : ModCtx s -> String -> ST s (List String)
 drainModuleWithNameST mod srcName = do
   baseMdLen <- lenSTVec mod.mdList
-  ks <- drainVecBack mod.nvptxKernels (\_, k, acc => k :: acc) []
+  ks <- drainBackST mod.nvptxKernels (\_, k, acc => pure (k :: acc)) []
   let pie = S baseMdLen
       picPie = [(baseMdLen, "!{i32 8, !\"PIC Level\", i32 2}"), (pie, "!{i32 7, !\"PIE Level\", i32 2}")]
       (next0, flagNamed, flagExtra) : (Nat, List String, List (Nat, String)) =
@@ -228,11 +218,11 @@ drainModuleWithNameST mod srcName = do
       (nvNamed, nvExtra) = kernelMd next0 ks
       fmtMd = \mid, rhs => "!" ++ show mid ++ " = " ++ rhs ++ "\n"
   sec8 <- ifST (baseMdLen == 0 && isNil flagExtra && isNil nvExtra) (pure [])
-            (map ("\n" ::) (drainVecBack mod.mdList (\mid, rhs, acc => fmtMd mid rhs :: acc) (map (uncurry fmtMd) (flagExtra ++ nvExtra))))
+            (map ("\n" ::) (drainBackST mod.mdList (\mid, rhs, acc => pure (fmtMd mid rhs :: acc)) (map (uncurry fmtMd) (flagExtra ++ nvExtra))))
   let sec7 = case flagNamed ++ nvNamed of [] => sec8; ns => "\n" :: fastUnlines ns :: sec8
   sec6 <- drainPrefixed mod.attrGroupList (\gid, txt, acc => ("attributes #" ++ show gid ++ " = { " ++ txt ++ " }\n") :: acc) sec7
-  sec5 <- drainVecBack mod.emittedFns (\_, body, acc => body :: acc) sec6
-  sec4 <- drainVecBack mod.helperFns (\_, body, acc => "\n" :: body :: acc) sec5
+  sec5 <- drainBackST mod.emittedFns (\_, body, acc => pure (body :: acc)) sec6
+  sec4 <- drainBackST mod.helperFns (\_, body, acc => pure ("\n" :: body :: acc)) sec5
   sec3 <- drainPrefixed mod.externDecls (\_, line, acc => line :: "\n" :: acc) sec4
   sec2 <- drainPrefixed mod.globals (\_, line, acc => line :: "\n" :: acc) sec3
   let (triple, dl) = if mod.opts.emitNvptxIr
@@ -283,10 +273,7 @@ emitCtxShardST : ModCtx s -> Bool -> CguShard -> ST s (Either AdmitError (List S
 emitCtxShardST ctx hasSharedPop shard = do
   emitShardST ctx hasSharedPop shard
   case !(readSTRef ctx.errRef) of
-    Just err => do
-      forEachST [ctx.globals, ctx.externDecls, ctx.helperFns, ctx.emittedFns,
-                 ctx.attrGroupList, ctx.nvptxKernels, ctx.mdList] clearSTVec
-      pure (Left err)
+    Just err => pure (Left err)
     Nothing =>
       let srcName = case shard.role of
                       ShardSingle => planBaseSrc ctx.opts
