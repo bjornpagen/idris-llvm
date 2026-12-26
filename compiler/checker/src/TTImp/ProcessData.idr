@@ -38,27 +38,17 @@ processDataOpt fc ndef External
 processDataOpt fc ndef NoNewtype
     = pure ()
 
-checkRetType : {auto c : Ref Ctxt Defs} -> {vars : _} ->
-               Env Term vars -> NF vars ->
-               (NF vars -> Core ()) -> Core ()
-checkRetType env (NBind fc x (Pi _ _ _ ty) sc) chk
-    = do defs <- get Ctxt
-         checkRetType env !(applyScope defs sc (toClosure defaultOpts env (Erased fc Placeholder))) chk
-checkRetType env nf chk = chk nf
-
 checkIsType : {auto c : Ref Ctxt Defs} -> {vars : _} ->
               FC -> Name -> Env Term vars -> NF vars -> Core ()
 checkIsType loc n env nf
-    = checkRetType env nf $
-         \case
+    = case snd !(signature !(get Ctxt) env nf) of
            NType {} => pure ()
            _ => throw $ BadTypeConType loc n
 
 checkFamily : {auto c : Ref Ctxt Defs} -> {vars : _} ->
               FC -> Name -> Name -> Env Term vars -> NF vars -> Core ()
 checkFamily loc cn tn env nf
-    = checkRetType env nf $
-         \case
+    = case snd !(signature !(get Ctxt) env nf) of
            NType {} => throw $ BadDataConType loc cn tn
            NTCon _ n' _ _ =>
                  if tn == n'
@@ -121,21 +111,9 @@ getIndexPats : {auto c : Ref Ctxt Defs} ->
                ClosedTerm -> Core (List ClosedNF)
 getIndexPats tm
     = do defs <- get Ctxt
-         tmnf <- nf defs Env.empty tm
-         ret <- getRetType defs tmnf
-         getPats defs ret
-  where
-    getRetType : Defs -> ClosedNF -> Core ClosedNF
-    getRetType defs (NBind fc _ (Pi {}) sc)
-        = do sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Erased fc Placeholder))
-             getRetType defs sc'
-    getRetType defs t = pure t
-
-    getPats : Defs -> ClosedNF -> Core (List ClosedNF)
-    getPats defs (NTCon fc _ _ args)
-        = do args' <- traverse (evalClosure defs . snd) args
-             pure (toList args')
-    getPats defs _ = pure [] -- Can't happen if we defined the type successfully!
+         (_, NTCon _ _ _ args) <- signature defs Env.empty !(nf defs Env.empty tm)
+              | _ => pure [] -- Can't happen if we defined the type successfully!
+         traverse (evalClosure defs . snd) args
 
 getDetags : {auto c : Ref Ctxt Defs} ->
             FC -> List ClosedTerm -> Core (Maybe NatSet)
@@ -246,13 +224,9 @@ findNewtype _ = pure ()
 ||| may compute a value of any size (a proof into a listing of 2^40 cells).
 relevantArgs : {auto c : Ref Ctxt Defs} ->
                Defs -> ClosedNF -> Core (List ClosedNF)
-relevantArgs defs (NBind fc _ (Pi _ rig _ val) sc)
-    = do rest <- relevantArgs defs
-                   !(applyScope defs sc (toClosure defaultOpts Env.empty (Erased fc Placeholder)))
-         if isErased rig
-            then pure rest
-            else pure (!(evalClosure defs val) :: rest)
-relevantArgs defs _ = pure []
+relevantArgs defs ty
+    = do (params, _) <- signature defs Env.empty ty
+         traverse (evalClosure defs . binderType) (filter (not . isErased . multiplicity) (map binder params))
 
 -- The family a type's head form names.
 headFamily : ClosedNF -> Maybe Name

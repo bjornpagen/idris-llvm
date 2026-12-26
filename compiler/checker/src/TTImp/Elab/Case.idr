@@ -583,24 +583,10 @@ checkCaseDelayed rig elabinfo nest env fc opts scr scrty_in alts exp
     unknown (NApp _ (NMeta {}) _) = True
     unknown _ = False
 
-    applyTo : Defs -> RawImp -> ClosedNF -> Core RawImp
-    applyTo defs ty (NBind fc _ (Pi _ _ Explicit _) sc)
-        = applyTo defs (IApp fc ty (Implicit fc False))
-               !(applyScope defs sc (toClosure defaultOpts Env.empty (Erased fc Placeholder)))
-    applyTo defs ty (NBind _ x (Pi {}) sc)
-        = applyTo defs (INamedApp fc ty x (Implicit fc False))
-               !(applyScope defs sc (toClosure defaultOpts Env.empty (Erased fc Placeholder)))
-    applyTo defs ty _ = pure ty
-
-    -- Get the name and type of the family the scrutinee is in
-    getRetTy : Defs -> ClosedNF -> Core (Maybe (Name, ClosedNF))
-    getRetTy defs (NBind fc _ (Pi {}) sc)
-        = getRetTy defs !(applyScope defs sc (toClosure defaultOpts Env.empty (Erased fc Placeholder)))
-    getRetTy defs (NTCon _ n arity _)
-        = do Just ty <- lookupTyExact n (gamma defs)
-                  | Nothing => pure Nothing
-             pure (Just (n, !(nf defs Env.empty ty)))
-    getRetTy _ _ = pure Nothing
+    applyTo : RawImp -> Parameter Scope.empty -> RawImp
+    applyTo ty p = if isImplicit (piInfo p.binder)
+                      then INamedApp fc ty p.name (Implicit fc False)
+                      else IApp p.loc ty (Implicit p.loc False)
 
     -- Guess a scrutinee type by looking at the alternatives, so that we
     -- have a hint for building the case type
@@ -612,9 +598,12 @@ checkCaseDelayed rig elabinfo nest env fc opts scr scrty_in alts exp
                   do defs <- get Ctxt
                      [(_, (_, ty))] <- lookupTyName (mapNestedName nest n) (gamma defs)
                          | _ => guessScrType xs
-                     Just (tyn, tyty) <- getRetTy defs !(nf defs Env.empty ty)
+                     (_, NTCon _ tyn _ _) <- signature defs Env.empty !(nf defs Env.empty ty)
                          | _ => guessScrType xs
-                     applyTo defs (IVar fc tyn) tyty
+                     Just tyty <- lookupTyExact tyn (gamma defs)
+                         | Nothing => guessScrType xs
+                     (params, _) <- signature defs Env.empty !(nf defs Env.empty tyty)
+                     pure (foldl applyTo (IVar fc tyn) params)
                _ => guessScrType xs
     guessScrType (_ :: xs) = guessScrType xs
 

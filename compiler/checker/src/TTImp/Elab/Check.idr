@@ -314,14 +314,13 @@ inScope {c} {e} fc env elab
 -- elaborating them, which might help us disambiguate things more easily.
 export
 concrete : {auto c : Ref Ctxt Defs} -> {vars : _} -> Defs -> Env Term vars -> NF vars -> Core Bool
-concrete defs env (NBind fc _ (Pi {}) sc)
-    = do sc' <- applyScope defs sc (toClosure defaultOpts env (Erased fc Placeholder))
-         concrete defs env sc'
-concrete defs env (NDCon {}) = pure True
-concrete defs env (NTCon {}) = pure True
-concrete defs env (NPrimVal {}) = pure True
-concrete defs env (NType {}) = pure True
-concrete defs env _ = pure False
+concrete defs env ty
+    = pure $ case snd !(signature defs env ty) of
+           NDCon {} => True
+           NTCon {} => True
+           NPrimVal {} => True
+           NType {} => True
+           _ => False
 
 export
 updateEnv : {new : _} ->

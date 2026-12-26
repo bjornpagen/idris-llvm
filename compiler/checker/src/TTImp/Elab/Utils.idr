@@ -19,14 +19,6 @@ import Libraries.Data.SnocList.SizeOf
 
 %default covering
 
-findErasedFrom : {auto c : Ref Ctxt Defs} ->
-                 Defs -> Nat -> ClosedNF -> Core NatSet
-findErasedFrom defs pos (NBind fc x (Pi _ c _ _) scf)
-    = do sc <- applyScope defs scf (toClosure defaultOpts Env.empty (Erased fc Placeholder))
-         rest <- findErasedFrom defs (1 + pos) sc
-         pure $ if isErased c then insert pos rest else rest
-findErasedFrom defs pos tm = pure NatSet.empty
-
 -- Find the argument positions in the given type which are guaranteed to be
 -- erasable
 export
@@ -34,8 +26,13 @@ findErased : {auto c : Ref Ctxt Defs} ->
              ClosedTerm -> Core NatSet
 findErased tm
     = do defs <- get Ctxt
-         tmnf <- nf defs Env.empty tm
-         findErasedFrom defs 0 tmnf
+         (params, _) <- signature defs Env.empty !(nf defs Env.empty tm)
+         pure (erasedFrom 0 params)
+  where
+    erasedFrom : Nat -> List (Parameter Scope.empty) -> NatSet
+    erasedFrom _ [] = NatSet.empty
+    erasedFrom i (p :: ps)
+        = (if isErased (multiplicity p.binder) then insert i else id) (erasedFrom (S i) ps)
 
 export
 updateErasable : {auto c : Ref Ctxt Defs} ->

@@ -14,14 +14,6 @@ import TTImp.TTImp
 -- normalizing. So what follows is covering.
 %default covering
 
-getRetTy : {auto c : Ref Ctxt Defs} -> Defs -> ClosedNF -> Core Name
-getRetTy defs (NBind fc _ (Pi {}) sc)
-    = getRetTy defs !(applyScope defs sc (toClosure defaultOpts Env.empty (Erased fc Placeholder)))
-getRetTy defs (NTCon _ n _ _) = pure n
-getRetTy defs ty
-    = throw (GenericMsg (getLoc ty)
-             "Can only add hints for concrete return types")
-
 %inline
 throwIfHasFlag : {auto c : Ref Ctxt Defs} -> FC -> Name -> DefFlag -> String -> Core ()
 throwIfHasFlag fc ndef fl msg = when !(hasFlag fc ndef fl) $ throw (GenericMsg fc msg)
@@ -46,7 +38,8 @@ processFnOpt fc True ndef (Hint d)
     = do defs <- get Ctxt
          Just ty <- lookupTyExact ndef (gamma defs)
               | Nothing => throw (UndefinedName fc ndef)
-         target <- getRetTy defs !(nf defs Env.empty ty)
+         (_, NTCon _ target _ _) <- signature defs Env.empty !(nf defs Env.empty ty)
+              | (_, ret) => throw (GenericMsg (getLoc ret) "Can only add hints for concrete return types")
          addHintFor fc target ndef d False
 processFnOpt fc _ ndef (Hint d)
     = do logC "elab" 5 $ do pure $ "Adding local hint " ++ show !(toFullNames ndef)

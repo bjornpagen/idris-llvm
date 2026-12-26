@@ -153,16 +153,36 @@ normaliseScope defs env (Bind fc n b sc)
     = pure $ Bind fc n b !(normaliseScope defs (b :: env) sc)
 normaliseScope defs env tm = normalise defs env tm
 
-getValArity : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} -> Defs -> Env Term vars -> NF vars -> Core Nat
-getValArity defs env (NBind fc x (Pi {}) sc)
-    = pure (S !(getValArity defs env !(applyScope defs sc (toClosure defaultOpts env (Erased fc Placeholder)))))
-getValArity defs env val = pure 0
+||| A binder of a function type, its argument's type read under those before it.
+public export
+record Parameter (vars : Scope) where
+  constructor MkParameter
+  loc : FC
+  name : Name
+  binder : Binder (Closure vars)
+
+||| A function type's binders in order, and the type past the last, with the
+||| term `stands` gives for each binder's variable.
+export
+telescope : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} ->
+            (stands : FC -> Name -> Term vars) -> Defs -> Env Term vars -> NF vars ->
+            Core (List (Parameter vars), NF vars)
+telescope stands defs env (NBind fc x b@(Pi {}) sc)
+    = do (params, ret) <- telescope stands defs env !(applyScope defs sc (toClosure defaultOpts env (stands fc x)))
+         pure (MkParameter fc x b :: params, ret)
+telescope _ _ _ ret = pure ([], ret)
+
+||| The telescope, each variable's value unknown.
+export
+signature : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} ->
+            Defs -> Env Term vars -> NF vars -> Core (List (Parameter vars), NF vars)
+signature = telescope (\fc, _ => Erased fc Placeholder)
 
 export
 getArity : {auto c : Ref Ctxt Defs} ->
            {0 vars : Scope} ->
            Defs -> Env Term vars -> Term vars -> Core Nat
-getArity defs env tm = getValArity defs env !(nf defs env tm)
+getArity defs env tm = length . fst <$> signature defs env !(nf defs env tm)
 
 -- Log message with a value, translating back to human readable names first
 export

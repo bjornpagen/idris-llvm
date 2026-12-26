@@ -82,22 +82,16 @@ findFieldsAndTypeArgs : {auto c : Ref Ctxt Defs} ->
                         Core $ Maybe (List (Ident, Maybe Name, Maybe Name), SortedSet Name)
 findFieldsAndTypeArgs defs con
     = case !(lookupTyExact con (gamma defs)) of
-           Just t => pure (Just !(getExpNames empty [] !(nf defs Env.empty t)))
+           Just t =>
+             do (params, ret) <- telescope (\fc => Ref fc Bound) defs Env.empty !(nf defs Env.empty t)
+                fields <- traverse field params
+                pure (Just (map fst fields, foldl union !(getNames defs ret) (map snd fields)))
            _ => pure Nothing
   where
-    getExpNames : SortedSet Name ->
-                  List (Ident, Maybe Name, Maybe Name) ->
-                  ClosedNF ->
-                  Core (List (Ident, Maybe Name, Maybe Name), SortedSet Name)
-    getExpNames names expNames (NBind fc x (Pi _ _ p ty) sc)
-        = do let imp = case p of
-                            Explicit => Nothing
-                            _ => Just x
-             nfty <- evalClosure defs ty
-             let names = !(getNames defs nfty) `union` names
-             let expNames = (!(rootIdent x), imp, getRecordType Env.empty nfty) :: expNames
-             getExpNames names expNames !(applyScope defs sc (toClosure defaultOpts Env.empty (Ref fc Bound x)))
-    getExpNames names expNames nfty = pure (reverse expNames, (!(getNames defs nfty) `union` names))
+    field : Parameter Scope.empty -> Core ((Ident, Maybe Name, Maybe Name), SortedSet Name)
+    field p = do ty <- evalClosure defs (binderType p.binder)
+                 let given = toMaybe (isImplicit (piInfo p.binder)) p.name
+                 pure ((!(rootIdent p.name), given, getRecordType Env.empty ty), !(getNames defs ty))
 
 -- A fresh field variable's name is new text, so the session's table makes
 -- it an identifier.
