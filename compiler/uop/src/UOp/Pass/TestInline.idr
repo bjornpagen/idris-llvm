@@ -365,7 +365,7 @@ writer m lowered puts args expected = do
   value <- eval out wrapper args emptyHeap
   finished <- assertOk ("full pipeline @" ++ m.entryName) (runMiddleEnd targetAppleM6 noImports source)
   assertEq ("String writer @" ++ m.entryName ++ " appends pieces and freezes the builder")
-    (1, 0, True, 0, True, (_ ** VStr expected), 1)
+    (1, 0, True, 0, True, (_ ** VStr (unpack expected)), 1)
     (lowered stats, calls SymStrConcat worker, calls SymStrPutS worker >= puts,
      calls SymStrConcat wrapper, calls SymStrFreeze wrapper >= 1, value,
      lowered (pipelineStats finished).strWriterStats)
@@ -429,7 +429,7 @@ runInlineAndStrWriterSuite = do
   c8 <- assertEq "Repeated pure nullary work uses a CAF delay and force"
     (1, True, 1, signed 84) (memoized, delayed, countOp OpMemoForce caf, twice)
 
-  c9 <- writer mkTailAccStrMod tailAccLowered 1 [signed 4, (_ ** VStr "ab"), (_ ** VStr "!")] "!abababab"
+  c9 <- writer mkTailAccStrMod tailAccLowered 1 [signed 4, (_ ** VStr ['a', 'b']), (_ ** VStr ['!'])] "!abababab"
   c10 <- writer mkSelfRecStrMod selfRecLowered 2 [signed 3] "(((*)))"
   c10a <- writer mkShowParensSelfRecMod selfRecLowered 3 [(_ ** VBool False), signed 3] "Wrap (Wrap (Wrap Open))"
   c10b <- writer mkShowParensSelfRecMod selfRecLowered 3 [(_ ** VBool True), signed 3] "(Wrap (Wrap (Wrap Open)))"

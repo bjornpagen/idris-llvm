@@ -78,8 +78,8 @@ data Value : Ty -> Type where
   VChar    : Char -> Value TChar
   VFin     : (bound : Bits64) -> (val : Bits64) -> Value (TFin bound)
   VBig     : Integer -> Value TBig
-  VStr     : String -> Value TStr
-  VBuilder : String -> Value TBuilder
+  VStr     : List Char -> Value TStr
+  VBuilder : List Char -> Value TBuilder
   ||| A constructor without a cell: it has no fields, or its sum is never counted.
   VPlain   : (sumId : Nat) -> (ctorId : Nat) -> List Val -> Value (TSum sumId)
   VCell    : Addr Cells -> Value (TSum sumId)
@@ -152,8 +152,8 @@ Show (Value t) where
   show (VChar c) = show c
   show (VFin b v) = "fin<" ++ show b ++ ">#" ++ show v
   show (VBig n) = "big#" ++ show n
-  show (VStr s) = "\"" ++ s ++ "\""
-  show (VBuilder s) = "builder(\"" ++ s ++ "\")"
+  show (VStr s) = "\"" ++ pack s ++ "\""
+  show (VBuilder s) = "builder(\"" ++ pack s ++ "\")"
   show (VPlain sid cid _) = "atom#" ++ show sid ++ "." ++ show cid
   show (VCell a) = "cell" ++ show a
   show (VArray _ a) = "arr" ++ show a
@@ -569,7 +569,7 @@ constant (CBits w s n)   = word w s n
 constant (CF64 bits)     = VF64 bits
 constant (CChar c)       = VChar c
 constant (CBig n)        = VBig n
-constant (CStr s)        = VStr s
+constant (CStr s)        = VStr (unpack s)
 constant (CAtom sid cid) = VPlain sid cid []
 constant (CFin b v)      = VFin b v
 

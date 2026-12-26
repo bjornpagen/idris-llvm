@@ -269,8 +269,7 @@ checkTree label m expected output t = do
   (val,h1) <- evaluate m [arg] h
   actual <- decode 200 h1 (Whole val)
   expect label (expected t) actual
-  let stdout = concatMap (\e => case e of EvStdout s => s; _ => "") (reverse h1.traceRev)
-  expect (label ++ " stdout") (output t) stdout
+  expect (label ++ " stdout") (output t) (concat (heapStdout h1))
   h2 <- assertOk "drop output" (dropVal VDFull val h1)
   f <- entry m
   h3 <- case f.params of

@@ -413,7 +413,7 @@ checkMemoAndStrings = do
 
   (outStr, r33) <- execute "build_greeting" PhPostMemory (lowerToArena fnBuildGreeting) [mkVBits W64 Signed 7] emptyHeap
   r34 <- case outStr of
-           OutReturned (_ ** VStr "count=7!") hEnd => assertEq "str_put 0 leaks" 0 hEnd.liveAllocCount
+           OutReturned v hEnd => assertEq "str_put, 0 leaks" ((_ ** VStr (unpack "count=7!")), 0) (v, hEnd.liveAllocCount)
            _ => Left "FAIL: build_greeting failed"
 
   Right [r31, r32, r33, r34]

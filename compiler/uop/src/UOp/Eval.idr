@@ -734,7 +734,7 @@ guardHolds GTInRange [v, count, size] =
       n = number count
       end = number size
   in Right (off >= 0 && n >= 0 && off <= end && n <= end - off, v)
-guardHolds GTNonEmpty [v@(VStr s)] = Right (s /= "", v)
+guardHolds GTNonEmpty [v@(VStr s)] = Right (s /= [], v)
 guardHolds GTFinite [v] = case v of
   VF64 bits => Right (isFiniteF64Bits bits, v)
   _         => Left (FaultScalar Unmodelled)
@@ -767,7 +767,7 @@ reportCrash : UOpId -> CrashPayload Val -> Loc -> Heap -> EvalStop
 reportCrash _ (BareCrash cause) loc h =
   StopCrashed cause loc ({ traceRev := EvCrash cause loc :: h.traceRev } h)
 reportCrash _ (UserMessage (TStr ** VStr msg)) loc h =
-  StopCrashed CrashUserMessage loc ({ traceRev := EvCrashMsg loc msg :: h.traceRev } h)
+  StopCrashed CrashUserMessage loc ({ traceRev := EvCrashMsg loc (pack msg) :: h.traceRev } h)
 reportCrash _ (ExitStatus (TInt W64 Signed ** code)) loc h =
   StopCrashed CrashExitStatusOutOfRange loc ({ traceRev := EvCrashExit loc (number code) :: h.traceRev } h)
 reportCrash u _ _ h = StopFault (FaultIllTyped (Node u)) h
@@ -777,20 +777,20 @@ data Reply = Prints (Value TStr) | Gives Val | Exits Integer
 -- The caller has compared the operands with the symbol's signature.
 builtin : BuiltinSym -> List Val -> Maybe Reply
 builtin SymIoPutStr       [(TStr ** s)] = Just (Prints s)
-builtin SymIoPutChar      [(_ ** VChar c)] = Just (Prints (VStr (pack [c])))
-builtin SymIoPutS         [(TInt _ _ ** n)] = Just (Prints (VStr (show (number n))))
-builtin SymIoPutU         [(TInt _ _ ** n)] = Just (Prints (VStr (show (number n))))
-builtin SymIoPutF64       [(_ ** VF64 x)] = Just (Prints (VStr (show (f64BitsToDouble x))))
-builtin SymIoPutBig       [(_ ** VBig n)] = Just (Prints (VStr (show n)))
+builtin SymIoPutChar      [(_ ** VChar c)] = Just (Prints (VStr [c]))
+builtin SymIoPutS         [(TInt _ _ ** n)] = Just (Prints (VStr (unpack (show (number n)))))
+builtin SymIoPutU         [(TInt _ _ ** n)] = Just (Prints (VStr (unpack (show (number n)))))
+builtin SymIoPutF64       [(_ ** VF64 x)] = Just (Prints (VStr (unpack (show (f64BitsToDouble x)))))
+builtin SymIoPutBig       [(_ ** VBig n)] = Just (Prints (VStr (unpack (show n))))
 builtin SymExit           [(TInt _ _ ** n)] = Just (Exits (number n))
 builtin SymStrFreeze      [(_ ** VBuilder s)] = Just (Gives (_ ** VStr s))
-builtin SymStrConcat      vs = map (\parts => Gives (_ ** VStr (concat parts))) (traverse (\case (_ ** VStr s) => Just s; _ => Nothing) vs)
+builtin SymStrConcat      vs = map (\parts => Gives (_ ** VStr (foldr (++) [] parts))) (traverse (\case (_ ** VStr s) => Just s; _ => Nothing) vs)
 builtin SymStrPutS        [(_ ** VBuilder b), (_ ** VStr s)] = Just (Gives (_ ** VBuilder (b ++ s)))
-builtin SymStrPutC        [(_ ** VBuilder b), (_ ** VChar c)] = Just (Gives (_ ** VBuilder (b ++ pack [c])))
-builtin SymStrPutI        [(_ ** VBuilder b), (TInt _ _ ** n)] = Just (Gives (_ ** VBuilder (b ++ show (number n))))
-builtin SymStrPutU        [(_ ** VBuilder b), (TInt _ _ ** n)] = Just (Gives (_ ** VBuilder (b ++ show (number n))))
-builtin SymStrPutD        [(_ ** VBuilder b), (_ ** VF64 x)] = Just (Gives (_ ** VBuilder (b ++ show (f64BitsToDouble x))))
-builtin SymStrPutB        [(_ ** VBuilder b), (_ ** VBig n)] = Just (Gives (_ ** VBuilder (b ++ show n)))
+builtin SymStrPutC        [(_ ** VBuilder b), (_ ** VChar c)] = Just (Gives (_ ** VBuilder (b ++ [c])))
+builtin SymStrPutI        [(_ ** VBuilder b), (TInt _ _ ** n)] = Just (Gives (_ ** VBuilder (b ++ unpack (show (number n)))))
+builtin SymStrPutU        [(_ ** VBuilder b), (TInt _ _ ** n)] = Just (Gives (_ ** VBuilder (b ++ unpack (show (number n)))))
+builtin SymStrPutD        [(_ ** VBuilder b), (_ ** VF64 x)] = Just (Gives (_ ** VBuilder (b ++ unpack (show (f64BitsToDouble x)))))
+builtin SymStrPutB        [(_ ** VBuilder b), (_ ** VBig n)] = Just (Gives (_ ** VBuilder (b ++ unpack (show n))))
 builtin SymStrLength      [(_ ** VStr s)] = Just (Gives (mkVBits W64 Signed (cast (length s))))
 builtin SymStrBytesLength [(_ ** VStr s)] = Just (Gives (mkVBits W64 Signed (cast (utf8ByteLength s))))
 builtin SymStrScalarBytes [(_ ** VChar c)] = Just (Gives (mkVBits W64 Signed (cast (utf8ScalarBytes c))))
@@ -1221,7 +1221,7 @@ next prog self nd operands h = run nd.instr nd.ty operands
     run (InstLambda _ _) _ _ = illTyped
     run InstApply _ ((TClosure _ ** VClosure owner body caps) :: args) = Apart owner body (args ++ caps) h (result body)
     run InstApply _ _ = illTyped
-    run (InstAlloc AllocBuilder) TBuilder [] = value (Right (VBuilder ""))
+    run (InstAlloc AllocBuilder) TBuilder [] = value (Right (VBuilder []))
     run (InstAlloc AllocCaf) _ [(TSum _ ** VPlain sid cid [])] =
       back (Right (mapFst (\(e ** a) => (TIORef e ** VArray OfRef a)) (activateCaf (MkCtorTag sid cid) h)))
     run (InstAlloc AllocIORef) (TIORef e) [v] = step $ do
@@ -1288,7 +1288,7 @@ next prog self nd operands h = run nd.instr nd.ty operands
       Left _ => illTyped
       Right () => case builtin s vs of
         Nothing                => step (Left (FaultUnimplementedExt target))
-        Just (Prints (VStr s)) => back (Right ((TUnit ** VUnit), { traceRev $= (EvStdout s ::) } h))
+        Just (Prints (VStr s)) => back (Right ((TUnit ** VUnit), { traceRev $= (EvStdout (pack s) ::) } h))
         Just (Gives v)         => back (Right (v, h))
         Just (Exits code)      => Done (Left (StopExited (cast code) ({ traceRev $= (EvExit (cast code) ::) } h)))
     run (InstCall callee) _ vs = case find (\f => f.fnName == callee) prog of

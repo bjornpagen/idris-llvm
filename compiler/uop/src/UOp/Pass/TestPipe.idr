@@ -101,9 +101,6 @@ buildListHeap (x :: xs) h =
       (a, h2)  = allocCell 1 1 [mkVBits W64 Signed x, tl] h1
   in ((TSum 1 ** VCell a), h2)
 
-traceStdout : Heap -> String
-traceStdout h = concatMap (\ev => case ev of EvStdout s => s; _ => "") (reverse h.traceRev)
-
 -- An explicit tail call and a strict call immediately followed by return.
 mkMutualTailMod : UIRModule
 mkMutualTailMod =
@@ -389,7 +386,7 @@ pipeline m = do
   fibValue <- assertEq "recursive Fibonacci before physical frames" (mkVBits W64 Signed 55, 0) (fib,hf.liveAllocCount)
   (_, mainHeap) <- evalFn memory "idris_main" [] emptyHeap
   output <- assertEq "entry exercises range, closure, checks, list, array and recursion"
-              "idris-middle-end-result=132\n" (traceStdout mainHeap)
+              "idris-middle-end-result=132\n" (concat (heapStdout mainHeap))
   let (xs, h) = buildListHeap [1,2,3,4,5,6,7] emptyHeap
   (odds, kept) <- evalFn physical "keep_odd" [xs] h
   items <- readListVal 20 kept odds

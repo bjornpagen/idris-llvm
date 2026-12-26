@@ -274,8 +274,8 @@ utf8ScalarBytes c =
 
 ||| Exact UTF-8 encoded byte length of a string (matches `idris_rt_str_bytes_length`).
 public export
-utf8ByteLength : String -> Nat
-utf8ByteLength s = foldl (\acc, c => acc + utf8ScalarBytes c) 0 (unpack s)
+utf8ByteLength : List Char -> Nat
+utf8ByteLength = foldl (\acc, c => acc + utf8ScalarBytes c) 0
 
 ordToI32 : Ordering -> ConstVal
 ordToI32 LT = canonicalBits W32 Signed (-1)
@@ -299,7 +299,7 @@ foldBuiltinExtCallWithTy bs ty args =
     (SymBigFromIntU,    [CBits W64 Unsigned a]) => Just (CBig (maskBits W64 a))
     (SymBigToInt,       [CBig a])               => Just (canonicalBits W64 Signed a)
     (SymStrLength,      [CStr s])               => Just (canonicalBits W64 Signed (cast (length s)))
-    (SymStrBytesLength, [CStr s])               => Just (canonicalBits W64 Signed (cast (utf8ByteLength s)))
+    (SymStrBytesLength, [CStr s])               => Just (canonicalBits W64 Signed (cast (utf8ByteLength (unpack s))))
     (SymStrScalarBytes, [CChar c])              => Just (canonicalBits W64 Signed (cast (utf8ScalarBytes c)))
     (SymStrCmp,         [CStr a, CStr b])       => Just (ordToI32 (compare a b))
     _                                           => Nothing

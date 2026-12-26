@@ -306,7 +306,7 @@ checkEvalContracts = do
   let (ha, h0) = allocHole emptyHeap
   _ <- assertEq "dupVal rejects strictly linear capabilities"
          (Just FaultLinearDup, Just FaultLinearDup, Just FaultLinearDup)
-         (faultOf (dupVal (_ ** VToken Nothing) h0), faultOf (dupVal (THolePtr i64Ty ** VHole ha) h0), faultOf (dupVal (_ ** VBuilder "") h0))
+         (faultOf (dupVal (_ ** VToken Nothing) h0), faultOf (dupVal (THolePtr i64Ty ** VHole ha) h0), faultOf (dupVal (_ ** VBuilder []) h0))
   let (ca, h1) = allocCell 1 1 [mkVBits W64 Signed 7, (_ ** VPlain 1 0 [])] emptyHeap
       retUnit : FnGraph
       retUnit = MkFnGraph "noop" TUnit 0
