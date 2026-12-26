@@ -97,7 +97,6 @@ intersectsST a b = do
 
 record FnMutEnv (0 s : Type) where
   constructor MkFnMutEnv
-  fnName            : String
   retTy             : Ty
   defs              : STMap UOpId s Definition
   rgnTbl            : STMap RegionId s RegionNode
@@ -107,7 +106,7 @@ record FnMutEnv (0 s : Type) where
   rgnCap            : Bound Regions
   paramCtors        : List (UOpId, Nat)
   counters          : MemCounters s
-  optNotes          : OptNoteLog s
+  note              : OptSubject -> OptOutcome -> ST s ()
 
 putResultST : FnMutEnv s -> UOpNode -> ST s ()
 putResultST env n = insertST env.defs n.nodeId (Result n)
@@ -415,7 +414,7 @@ visitDrops env layouts stmts visit = walk 0 Nothing stmts
         Just cid <- map (<|> lookup x env.paramCtors)
                       (findKnownCtorIdST si (resultAtST env.defs) (lookupST env.rgnTbl) (S env.rgnCount) nd.home x)
           | Nothing => whenST (sumHasHeapCell si.repr)
-                         (emitOptNoteST env.optNotes PassPerceusReuse env.fnName (SubjNode x) (OptDeclined DeclReuseUnknownTag))
+                         (env.note (SubjNode x) (OptDeclined DeclReuseUnknownTag))
         Just bytes <- pure (cellBytes si cid) | Nothing => pure ()
         visit i (Retiring si cid bytes x nd spent prev (reuseScope prev x d))
 
@@ -522,7 +521,7 @@ pairSameRegionST env layouts rgnId = do
     whenST (hd && hc) $ do
       visitDrops env layouts rn.stmts $ \i,cell => do
         Just pool <- lookupST consBySize cell.bytes
-          | Nothing => emitOptNoteST env.optNotes PassPerceusReuse env.fnName (SubjNode cell.dead)
+          | Nothing => env.note (SubjNode cell.dead)
                          (OptDeclined (DeclReuseNoMatchingCon cell.bytes))
         choices <- newSTRef {a = List (Candidate cell)} []; pLen <- lenSTVec pool
         forRangeST 0 pLen $ \pi => do
@@ -531,9 +530,9 @@ pairSameRegionST env layouts rgnId = do
             Just con <- resultAtST env.defs cId | Nothing => pure ()
             consider env cell choices con
         Just con <- map choose (readSTRef choices)
-          | Nothing => emitOptNoteST env.optNotes PassPerceusReuse env.fnName (SubjNode cell.dead)
+          | Nothing => env.note (SubjNode cell.dead)
                          (OptDeclined DeclReuseCtorMismatch)
-        emitOptNoteST env.optNotes PassPerceusReuse env.fnName (SubjNode cell.dead)
+        env.note (SubjNode cell.dead)
           (OptApplied (AppPerceusReuseSame cell.bytes))
         turnDropToResetST env cell
         rewriteConToReuseST env cell con)
@@ -648,9 +647,9 @@ pairCrossRegionST env layouts active work parents rgnId = do
           pure True
         chosen <- readSTRef hits
         ifST (isNil chosen)
-          (emitOptNoteST env.optNotes PassPerceusReuse env.fnName (SubjNode cell.dead)
+          (env.note (SubjNode cell.dead)
              (OptDeclined (DeclReuseNoMatchingCon cell.bytes))) $ do
-          emitOptNoteST env.optNotes PassPerceusReuse env.fnName (SubjNode cell.dead)
+          env.note (SubjNode cell.dead)
             (OptApplied (AppPerceusReuseCross cell.bytes))
           turnDropToResetST env cell
           forEachST chosen (rewriteConToReuseST env cell)
@@ -1927,13 +1926,14 @@ checkUniquenessPromises m _ =
 
 -- 5. Top-level memory pass orchestration
 
-runPerceusOnFnST : CalleeModes -> LayoutTable ->
-                   MemCounters s -> OptNoteLog s -> FnGraph -> ST s FnGraph
-runPerceusOnFnST calls layouts counters noteLog fg =
+-- Reuse decisions can report an outcome, never inspect the log or its filter.
+runPerceusOnFnST : CalleeModes -> LayoutTable -> MemCounters s ->
+                   (OptSubject -> OptOutcome -> ST s ()) -> FnGraph -> ST s FnGraph
+runPerceusOnFnST calls layouts counters note fg =
   ifST (isNil fg.nodes || isNil fg.regions) (pure fg) $ do
     idx <- buildFnIndexST layouts fg
     nxtRef <- newSTRef idx.nodeCap; newVec <- newSTVec 32
-    let env = MkFnMutEnv fg.fnName fg.retTy idx.defs idx.rgnTbl nxtRef newVec idx.rgnCount idx.rgnCap (calleeParamCtors fg.fnName calls) counters noteLog
+    let env = MkFnMutEnv fg.retTy idx.defs idx.rgnTbl nxtRef newVec idx.rgnCount idx.rgnCap (calleeParamCtors fg.fnName calls) counters note
     let isoRoots = map (.rgnId) (filter (\rn => rn.rgnId /= fg.root && isIsolatedKind rn.kind) fg.regions)
     forEachST (fg.root :: isoRoots) (runPerceusForScopeST calls idx env)
     runReusePairingOnEnvST env layouts (map (.rgnId) fg.regions)
@@ -1984,10 +1984,10 @@ chooseRow (Just sel) calls f with (smLookup f.fnName sel.rows) proof found
     _ | False = Fresh
     _ | True = Shared g body found same
 
-runMemoryModuleWithNotes : OptNotesConfig -> CalleeModes -> UIRModule -> LayoutTable -> Nat -> Maybe CompletedRows ->
-                           (UIRModule, MemoryStats, List OptNote)
-runMemoryModuleWithNotes noteCfg calls mod layouts borrowCnt reuse =
-  if isNil mod.fns then (mod, { borrowParams := borrowCnt } zeroMemoryStats, [])
+runMemoryModule : OptNotesConfig -> CalleeModes -> UIRModule -> LayoutTable -> Nat -> Maybe CompletedRows ->
+                  ((UIRModule, MemoryStats), List OptNote)
+runMemoryModule noteCfg calls mod layouts borrowCnt reuse =
+  if isNil mod.fns then ((mod, { borrowParams := borrowCnt } zeroMemoryStats), [])
   else runST (\s => do
     counters <- newMemCounters {s} zeroMemoryStats
     noteLog <- newOptNoteLog noteCfg
@@ -1995,17 +1995,11 @@ runMemoryModuleWithNotes noteCfg calls mod layouts borrowCnt reuse =
     forEachST mod.fns (\fg => do
       fg' <- case chooseRow reuse calls fg of
         Shared _ done _ _ => pure done
-        Fresh => runPerceusOnFnST calls layouts counters noteLog fg
+        Fresh => runPerceusOnFnST calls layouts counters (emitOptNoteST noteLog PassPerceusReuse fg.fnName) fg
       _ <- pushSTVec outFns fg'; pure ())
     fns' <- toListSTVec outFns; st <- readMemStats borrowCnt counters
     notes <- readOptNotesST noteLog
-    pure ({ fns := fns' } mod, st, notes))
-
-runMemoryModule : CalleeModes -> UIRModule -> LayoutTable -> Nat -> Maybe CompletedRows ->
-                  (UIRModule, MemoryStats)
-runMemoryModule calls mod layouts borrowCnt reuse =
-  let (m, st, _) = runMemoryModuleWithNotes OptNotesOff calls mod layouts borrowCnt reuse
-  in (m, st)
+    pure (({ fns := fns' } mod, st), notes))
 
 -- Borrowing a fresh value across a returned call would require a drop
 -- on the way back. Expose tail transfers before choosing ownership.
@@ -2018,36 +2012,31 @@ preparedCallsWithNotes noteCfg protected demands layouts =
 -- the original promise. Stats always come from the selected module.
 export
 data MemoryRun : (0 layouts : LayoutTable) -> Type where
-  Rows : (calls : CalleeModes) -> (source : UIRModule) -> (0 count : Nat) ->
-         (result : (UIRModule, MemoryStats)) ->
-         (notes : List OptNote) ->
-         (0 produced : runMemoryModule calls source layouts count Nothing = result) ->
+  Rows : (0 cfg : OptNotesConfig) -> (calls : CalleeModes) -> (source : UIRModule) -> (0 count : Nat) ->
+         (result : ((UIRModule, MemoryStats), List OptNote)) -> (borrowNotes : List OptNote) ->
+         (0 produced : runMemoryModule cfg calls source layouts count Nothing = result) ->
          MemoryRun layouts
 
 export
 allocateRowsWithNotes : OptNotesConfig -> (String -> Bool) -> Demands -> (layouts : LayoutTable) -> MemoryRun layouts
 allocateRowsWithNotes noteCfg protected demands layouts =
   let (calls, source, count, bNotes) = preparedCallsWithNotes noteCfg protected demands layouts in
-  case optNotesEnabled noteCfg of
-    False => Rows calls source count (runMemoryModule calls source layouts count Nothing) [] Refl
-    True  =>
-      let (_, _, mNotes) = runMemoryModuleWithNotes noteCfg calls source layouts count Nothing
-      in Rows calls source count (runMemoryModule calls source layouts count Nothing) (bNotes ++ mNotes) Refl
+  Rows noteCfg calls source count (runMemoryModule noteCfg calls source layouts count Nothing) bNotes Refl
 
 export
 memoryOutput : MemoryRun layouts -> (UIRModule, MemoryStats)
-memoryOutput (Rows _ _ _ result _ _) = result
+memoryOutput (Rows _ _ _ _ (result, _) _ _) = result
 
 export
 memoryNotes : MemoryRun layouts -> List OptNote
-memoryNotes (Rows _ _ _ _ notes _) = notes
+memoryNotes (Rows _ _ _ _ (_, notes) borrowed _) = borrowed ++ notes
 
 export
 originalMemory : Demands -> (layouts : LayoutTable) -> MemoryRun layouts -> UIRModule
-originalMemory demands layouts (Rows current source _ (owned, _) _ _) =
+originalMemory demands layouts (Rows _ current source _ ((owned, _), _) _ _) =
   let (earlier, original, count, _) = preparedCallsWithNotes OptNotesOff (const False) demands layouts
       rows = foldl (\acc, (g, f) => smInsert g.fnName (g, f) acc) smEmpty (zip source.fns owned.fns)
-  in fst (runMemoryModule earlier original layouts count (Just (Finished current rows)))
+  in fst (fst (runMemoryModule OptNotesOff earlier original layouts count (Just (Finished current rows))))
 
 public export
 runMemoryPassWithStats : Demands -> LayoutTable -> (UIRModule, MemoryStats)
