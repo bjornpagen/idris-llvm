@@ -24,15 +24,17 @@ import Data.String
 
 %default covering
 
--- Whether a normal form mentions one of the `own` innermost variables.
-mentions : (own : Nat) -> Term vars -> Bool
+-- Whether a normal form mentions one of the `own` innermost variables, or a
+-- name of a kind that is `picked`.
+mentions : {default (const False) picked : NameType -> Bool} -> (own : Nat) -> Term vars -> Bool
 mentions own (Local _ _ idx _) = idx < own
-mentions own (Meta _ _ _ args) = any (mentions own) args
-mentions own (Bind _ _ b sc) = any (mentions own) b || mentions (S own) sc
-mentions own (App _ f a) = mentions own f || mentions own a
-mentions own (TDelayed _ _ ty) = mentions own ty
-mentions own (TDelay _ _ ty tm) = mentions own ty || mentions own tm
-mentions own (TForce _ _ tm) = mentions own tm
+mentions own (Ref _ nt _) = picked nt
+mentions own (Meta _ _ _ args) = any (mentions {picked} own) args
+mentions own (Bind _ _ b sc) = any (mentions {picked} own) b || mentions {picked} (S own) sc
+mentions own (App _ f a) = mentions {picked} own f || mentions {picked} own a
+mentions own (TDelayed _ _ ty) = mentions {picked} own ty
+mentions own (TDelay _ _ ty tm) = mentions {picked} own ty || mentions {picked} own tm
+mentions own (TForce _ _ tm) = mentions {picked} own tm
 mentions own _ = False
 
 -- Whether a normal type is the same type whatever the `own` innermost
@@ -700,8 +702,9 @@ mutual
                       argCalls defs env inner g pats fn args (found :< MkSCCall fn entries fc)
 
   -- The calls of a call's arguments, after `found`. An argument asked for no
-  -- more than the call is stands where it stands, any other anywhere: read so
-  -- first, since most make no call that this matters to.
+  -- more than the call is stands where it stands, any other anywhere. It is
+  -- asked about only if it may make a call, and before it is walked: in a chain
+  -- of calls, each walked again for its place walks all inside it again.
   argCalls : {vars : _} ->
              {auto c : Ref Ctxt Defs} ->
              {auto lr : Ref LetsRead (SortedSet (Nat, Guardedness))} ->
@@ -713,16 +716,11 @@ mutual
     where
       argCall : SnocList SCCall -> (Nat, Term vars) -> Core (SnocList SCCall)
       argCall acc (i, arg)
-          = if g == Unguarded then findSC defs env inner Unguarded pats arg acc else do
-               before <- get LetsRead
-               met <- findSC defs env inner Unguarded pats arg [<]
-               True <- (if g == Unguarded || null met
-                          then pure False
-                          else do asked <- newRef Asking (the (List (Name, Nat)) [])
-                                  asksNoMore defs cn i)
-                 | False => pure (acc ++ met)
-               put LetsRead before
-               findSC defs env inner (inside g) pats arg acc
+          = do let isFunc = \nt => case nt of { Func => True; Bound => False; DataCon _ _ => False; TyCon _ => False }
+               True <- pure (g == Unguarded || mentions {picked = isFunc} inner arg) | False => pure acc
+               asked <- newRef Asking (the (List (Name, Nat)) [])
+               stands <- if g == Unguarded then pure False else asksNoMore defs cn i
+               findSC defs env inner (if stands then inside g else Unguarded) pats arg acc
 
   findInCase : {auto c : Ref Ctxt Defs} ->
                Defs -> Guardedness ->
