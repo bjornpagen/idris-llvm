@@ -911,12 +911,11 @@ mutual
     let (pIds, hb0) = initFnBuilder fnInfo
     case pIds of
       (scrutP :: capParams) =>
-        let hEnv = remapCapsEnv caps capParams lenv in
-        bindL (buildBranch scrutP hEnv hb0) $ \end@(_, hbEnd) =>
+        bindL (buildBranch scrutP (remapCapsEnv caps capParams lenv) hb0) $ \end@(_, hbEnd) =>
         bindL (finishRootM end) $ \fg => do
           update LSt (installBody hbEnd fg)
           pure (emitCall (fcToLoc fc) fnInfo (scrutUid :: map fst captured) b0)
-      _ => failE (ErrInternal nm Misfit)
+      _ => failE (ErrInternal fnInfo.mangledName Misfit)
 
   execTwoArm : (m : CallDest) -> FC -> LocalEnv vars -> UOpId -> Ty -> Ty -> Term vars -> Term vars ->
                (UOpId -> LocalEnv vars -> Term vars -> Term vars -> LowerTarget -> FnBuilder -> Core (Either FrontErr RegionEnd)) ->
