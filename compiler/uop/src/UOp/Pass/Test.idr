@@ -98,7 +98,7 @@ entry m = findFn m.entryName m
 
 runValue : UIRModule -> List Val -> Tested Integer
 runValue m args = do
-  (VBits W64 Signed raw, _) <- evalFn m m.entryName args emptyHeap
+  ((_ ** VBits W64 Signed raw), _) <- evalFn m m.entryName args emptyHeap
     | (v, _) => Left (Refused "unexpected return value" v)
   Right (interpWord W64 Signed raw)
 
@@ -146,8 +146,8 @@ closureChecks = do
     , answer "single capture" single first [i 19,i 23] 42
     , assertEq "tail position exposes a tail call" True (any (\n => n.op == OpTailCall) tail.nodes)
     , assertEq "join requires one dispatcher" (MkDefuncStats 2 1 1 1) s2
-    , answer "zero captures" choice joined (VBool True :: args) 18
-    , answer "two captures" choice joined (VBool False :: args) 131
+    , answer "zero captures" choice joined ((_ ** VBool True) :: args) 18
+    , answer "two captures" choice joined ((_ ** VBool False) :: args) 131
     , assertEq "dispatcher tests tag and recovers two fields" (True,2)
         (any (\n => n.op == OpSwitch) dispatch.nodes, fields dispatch)
     , assertEq "atom and allocated environment" (True,True) (any atom body.nodes, any stored body.nodes)

@@ -3,9 +3,16 @@
 ||| Executable semantics for typed and decoded functions.
 |||
 ||| Models the checked runtime contract directly:
-||| - Normalized fixed-width scalars (`BitsWord`) and IEEE-754 binary64 arithmetic.
-||| - Distinct nominal heap addresses (`CellAddr`, `ArrAddr`, `HoleAddr`, `MemoAddr`,
-|||   `FrameOff`) and strictly positive live reference counts (`rc = S extra >= 1`).
+||| - Every value is indexed by its type (`UOp.Value`), so no step asks what kind of
+|||   value it has. A step compares the types of its operands and its result with its
+|||   instruction once, on entry, and faults with `FaultIllTyped` or goes on with the
+|||   equalities. The checker's verdict on a graph does not contain them: it answers
+|||   yes or no. The same comparison (`found`) meets each value that comes back with
+|||   its type only: a region's arguments and result, and what was in a constructor
+|||   field, a destination or a frame word, because a sum's type does not list the
+|||   types of its fields.
+||| - One table of heap objects, addresses that say what they hold, and strictly
+|||   positive live reference counts (`rc = S extra >= 1`).
 ||| - Closed typed `MachineFault` (zero string payloads), exhaustive drop/dup/op
 |||   dispatch, UAF / double-free / bad-free / unshare-on-unique / premature-hole-read /
 |||   double-hole-fill / blackhole-memo / frame-underflow / leak detection.
@@ -15,6 +22,8 @@ module UOp.Eval
 import Control.WellFounded
 import Data.Bits
 import Data.List
+import Data.List.Elem
+import Data.List.Quantifiers
 import Data.Maybe
 import Data.Nat
 import Data.Vect
@@ -27,85 +36,9 @@ import UOp.Op
 import UOp.Pass.RewritePure
 import UOp.Typed
 import UOp.Types
+import public UOp.Value
 
 %default total
-
--- Nominal heap and frame addresses (distinct types prevent cross-table confusion)
-
-public export
-data CellAddr = MkCellAddr Nat
-
-public export
-Eq CellAddr where
-  MkCellAddr a == MkCellAddr b = a == b
-
-public export
-Ord CellAddr where
-  compare (MkCellAddr a) (MkCellAddr b) = compare a b
-
-public export
-Show CellAddr where
-  show (MkCellAddr a) = show a
-
-public export
-data ArrAddr = MkArrAddr Nat
-
-public export
-Eq ArrAddr where
-  MkArrAddr a == MkArrAddr b = a == b
-
-public export
-Ord ArrAddr where
-  compare (MkArrAddr a) (MkArrAddr b) = compare a b
-
-public export
-Show ArrAddr where
-  show (MkArrAddr a) = show a
-
-public export
-data HoleAddr = MkHoleAddr Nat
-
-public export
-Eq HoleAddr where
-  MkHoleAddr a == MkHoleAddr b = a == b
-
-public export
-Ord HoleAddr where
-  compare (MkHoleAddr a) (MkHoleAddr b) = compare a b
-
-public export
-Show HoleAddr where
-  show (MkHoleAddr a) = show a
-
-public export
-data MemoAddr = MkMemoAddr Nat
-
-public export
-Eq MemoAddr where
-  MkMemoAddr a == MkMemoAddr b = a == b
-
-public export
-Ord MemoAddr where
-  compare (MkMemoAddr a) (MkMemoAddr b) = compare a b
-
-public export
-Show MemoAddr where
-  show (MkMemoAddr a) = show a
-
-public export
-data FrameOff = MkFrameOff Nat
-
-public export
-Eq FrameOff where
-  MkFrameOff a == MkFrameOff b = a == b
-
-public export
-Ord FrameOff where
-  compare (MkFrameOff a) (MkFrameOff b) = compare a b
-
-public export
-Show FrameOff where
-  show (MkFrameOff a) = show a
 
 ||| Nominal constructor identity pairing a sum type ID with a constructor tag.
 public export
@@ -117,133 +50,6 @@ record CtorTag where
 public export
 Eq CtorTag where
   a == b = a.sumId == b.sumId && a.ctorId == b.ctorId
-
-||| Typed heap object reference carried by memory-safety faults.
-public export
-data HeapAddr
-  = AddrCell CellAddr
-  | AddrArr ArrAddr
-  | AddrHole HoleAddr
-  | AddrMemo MemoAddr
-
-public export
-Eq HeapAddr where
-  AddrCell a == AddrCell b = a == b
-  AddrArr a  == AddrArr b  = a == b
-  AddrHole a == AddrHole b = a == b
-  AddrMemo a == AddrMemo b = a == b
-  _          == _          = False
-
-public export
-Show HeapAddr where
-  show (AddrCell a) = "cell@" ++ show a
-  show (AddrArr a)  = "arr@" ++ show a
-  show (AddrHole a) = "hole@" ++ show a
-  show (AddrMemo a) = "memo@" ++ show a
-
--- Backing identity is independent of a borrowed coordinate system.
--- Each stride belongs to one extent. A rank-zero array has no axes.
-public export
-data ArrayLayout = LinearStorage | Strided Integer (List (Integer, Integer))
-
-public export
-Eq ArrayLayout where
-  LinearStorage == LinearStorage = True
-  Strided x xs == Strided y ys = x == y && xs == ys
-  _ == _ = False
-
-||| Runtime values in the checked reference machine.
-||| Fixed-width integers carry sealed `BitsWord w`, making unnormalized payloads unrepresentable.
-public export
-data Val : Type where
-  VUnit    : Val
-  VBool    : Bool -> Val
-  VBits    : (w : Width) -> Signedness -> BitsWord w -> Val
-  VF64     : Bits64 -> Val
-  VF32     : Bits32 -> Val
-  VF16     : Bits16 -> Val
-  VBF16    : Bits16 -> Val
-  VChar    : Char -> Val
-  VFin     : (bound : Bits64) -> (val : Bits64) -> Val
-  VBig     : Integer -> Val
-  VStr     : String -> Val
-  VBuilder : String -> Val
-  VAtom    : (sumId : Nat) -> (ctorId : Nat) -> Val
-  VCell    : CellAddr -> Val
-  VArray   : ArrAddr -> ArrayLayout -> Val
-  VCaf     : ArrAddr -> Val
-  VHole    : HoleAddr -> Val
-  VMemo    : MemoAddr -> Val
-  -- A body number is local to its creator, even after a call returns.
-  VClosure : FnGraph -> RegionId -> List Val -> Val
-  VToken   : Maybe CellAddr -> Val
-
-||| Construct a normalized fixed-width integer value.
-public export
-mkVBits : (w : Width) -> Signedness -> Integer -> Val
-mkVBits w s x = VBits w s (bitsWord w x)
-
-public export
-eqVal : Val -> Val -> Bool
-eqValList : List Val -> List Val -> Bool
-
-eqVal VUnit VUnit = True
-eqVal (VBool a) (VBool b) = a == b
-eqVal (VBits w1 s1 a) (VBits w2 s2 b) =
-  case decEqWidth w1 w2 of
-    Yes Refl => s1 == s2 && a == b
-    No _     => False
-eqVal (VF64 a) (VF64 b) = eqF64Bits a b
-eqVal (VF32 a) (VF32 b) = a == b
-eqVal (VF16 a) (VF16 b) = a == b
-eqVal (VBF16 a) (VBF16 b) = a == b
-eqVal (VChar a) (VChar b) = a == b
-eqVal (VFin b1 v1) (VFin b2 v2) = b1 == b2 && v1 == v2
-eqVal (VBig a) (VBig b) = a == b
-eqVal (VStr a) (VStr b) = a == b
-eqVal (VBuilder a) (VBuilder b) = a == b
-eqVal (VAtom s1 c1) (VAtom s2 c2) = s1 == s2 && c1 == c2
-eqVal (VCell a) (VCell b) = a == b
-eqVal (VCaf a) (VCaf b) = a == b
-eqVal (VArray a x) (VArray b y) = a == b && x == y
-eqVal (VHole a) (VHole b) = a == b
-eqVal (VMemo a) (VMemo b) = a == b
-eqVal (VClosure f r1 c1) (VClosure g r2 c2) = r1 == r2 && f == g && eqValList c1 c2
-eqVal (VToken a) (VToken b) = a == b
-eqVal _ _ = False
-
-eqValList [] [] = True
-eqValList (x :: xs) (y :: ys) = eqVal x y && eqValList xs ys
-eqValList _ _ = False
-
-public export
-Eq Val where
-  (==) = eqVal
-
-public export
-Show Val where
-  show VUnit = "()"
-  show (VBool b) = show b
-  show (VBits w s word) = show s ++ show w ++ "#" ++ show (interpWord w s word)
-  show (VF64 b) = "f64@0x" ++ show b
-  show (VF32 b) = "f32@0x" ++ show b
-  show (VF16 b) = "f16@0x" ++ show b
-  show (VBF16 b) = "bf16@0x" ++ show b
-  show (VChar c) = show c
-  show (VFin b v) = "fin<" ++ show b ++ ">#" ++ show v
-  show (VBig n) = "big#" ++ show n
-  show (VStr s) = "\"" ++ s ++ "\""
-  show (VBuilder s) = "builder(\"" ++ s ++ "\")"
-  show (VAtom sid cid) = "atom#" ++ show sid ++ "." ++ show cid
-  show (VCell a) = "cell@" ++ show a
-  show (VCaf a) = "caf@" ++ show a
-  show (VArray a LinearStorage) = "arr@" ++ show a
-  show (VArray a (Strided off _)) = "view@" ++ show a ++ "+" ++ show off
-  show (VHole a) = "hole@" ++ show a
-  show (VMemo a) = "memo@" ++ show a
-  show (VClosure fg r _) = "clos@" ++ fg.fnName ++ ".r" ++ show r
-  show (VToken Nothing) = "tok(null)"
-  show (VToken (Just a)) = "tok(@" ++ show a ++ ")"
 
 ||| Observable eager-semantics trace event.
 ||| Crash payloads are typed per variant so mismatched cause/detail pairs are unrepresentable.
@@ -272,303 +78,106 @@ Show Event where
   show (EvCrashMsg l m)  = "crash(" ++ show CrashUserMessage ++ "@" ++ show l ++ ", " ++ show m ++ ")"
   show (EvCrashExit l n) = "crash(" ++ show CrashExitStatusOutOfRange ++ "@" ++ show l ++ ", " ++ show n ++ ")"
 
-||| Cell state in the checked heap (`extra = 0` means unique `rc = 1`; `extra = S k` means `rc = S (S k)`).
-public export
-data CellState : Type where
-  CellLive   : (extra : Nat) -> (sumId : Nat) -> (ctorId : Nat) -> (fields : List Val) -> CellState
-  CellStatic : (sumId : Nat) -> (ctorId : Nat) -> (fields : List Val) -> CellState
-  CellToken  : (sumId : Nat) -> (ctorId : Nat) -> (fields : List Val) -> CellState
-  CellDead   : CellState
-
 ||| An unwritten slot or one borrowed by ARRAY_UPDATE cannot be read or dropped.
 public export
-data ArraySlot
-  = SlotVal Val
-  | SlotVacated
+data ArraySlot : Ty -> Type where
+  SlotVal     : Value e -> ArraySlot e
+  SlotVacated : ArraySlot e
 
-||| Array state in the checked heap (`extra = 0` means unique `rc = 1`).
+||| A field holds a value, or is still open: then the destination has the value.
 public export
-data ArrState : Type where
-  ArrLive : (extra : Nat) -> (slots : List ArraySlot) -> ArrState
-  ArrDead : ArrState
-
-||| Linear write-once TRMC destination hole state.
-public export
-data HoleState
-  = HoleEmpty
-  | HoleFilled Val
-  | HoleTaken
-
-||| A region number belongs to the creator, even when the memo escapes.
-public export
-data MemoPayload
-  = MemoUneval FnGraph RegionId (List Val)
-  | MemoEvaluating
-  | MemoForced Val
-
-||| Memo state in the checked heap (`extra = 0` means unique `rc = 1`).
-public export
-data MemoState : Type where
-  MemoLive : (extra : Nat) -> MemoPayload -> MemoState
-  MemoDead : MemoState
-
-||| Closed runtime operand/contract mismatch classification (zero prose payloads).
-public export
-data MismatchKind
-  = MismatchResetOperand
-  | MismatchTakeFieldsUnique
-  | MismatchTakeFieldsCtor
-  | MismatchResetArity
-  | MismatchReuseNeedsToken
-  | MismatchReuseCtor
-  | MismatchReuseNotToken
-  | MismatchReuseMask
-  | MismatchReuseMissingToken
-  | MismatchConHoleMissingInit
-  | MismatchAluDivZero AluOp
-  | MismatchAluOperands AluOp
-  | MismatchBitcastWidth
-  | MismatchBitcastScalar
-  | MismatchCastNonFinite CastOp
-  | MismatchCastOperands CastOp
-  | MismatchGuardOperands GuardKind
-  | MismatchGuardMissingVal
-  | MismatchCrashOperand
-  | MismatchExtOperands BuiltinSym
-  | MismatchAcOp AcOp
-  | MismatchExpectedIndex
-  | MismatchZeroElement Ty
-  | MismatchInvalidAlloc Ty
-  | MismatchBufferScalar Ty
-  | MismatchBufferPayload
-  | MismatchBufferPayloadTy
-  | MismatchByteExchange
-  | MismatchByteStorage
-  | MismatchLinearStorage
-  | MismatchArrayIndexRank
-  | MismatchArrayIndexTarget
-  | MismatchArrayViewAxes
-  | MismatchArrayViewTarget
-  | MismatchTagTarget
-  | MismatchFieldTarget
-  | MismatchFrameOperands FrameKind
-  | MismatchFramePopSize
-  | MismatchUnavailableNode UOpId
-  | MismatchUnestablishedNode UOpId
-  | MismatchExpectedBool
-  | MismatchHoleFieldNotHole
-  | MismatchHoleFieldTarget
-  | MismatchHoleFillOperands
-  | MismatchHoleTakeOperands
-  | MismatchApplyTarget
-  | MismatchCafInitializer
-  | MismatchIORefInitializer
-  | MismatchAllocCount
-  | MismatchArrayBuildRank
-  | MismatchRangeExtent
-  | MismatchReduceOperands
-  | MismatchArrayUpdateOperands
-  | MismatchMemoForceTarget
-  | MismatchShuffleOperands
-  | MissingParticipants
-  | MismatchDupArity
-  | MismatchDropArity
-  | MismatchIsUniqueArity
-  | MismatchRegionArgCount RegionId
-  | MismatchReturnArity
-  | MismatchSwitchScrutinee
-  | MismatchTermInStmts Op
-  | MismatchNonTermOp Op
-  | MismatchRefillOccupied
+data Field = Whole Val | Open (Addr Holes)
 
 public export
-Eq MismatchKind where
-  MismatchResetOperand         == MismatchResetOperand         = True
-  MismatchTakeFieldsUnique     == MismatchTakeFieldsUnique     = True
-  MismatchTakeFieldsCtor       == MismatchTakeFieldsCtor       = True
-  MismatchResetArity           == MismatchResetArity           = True
-  MismatchReuseNeedsToken      == MismatchReuseNeedsToken      = True
-  MismatchReuseCtor            == MismatchReuseCtor            = True
-  MismatchReuseNotToken        == MismatchReuseNotToken        = True
-  MismatchReuseMask            == MismatchReuseMask            = True
-  MismatchReuseMissingToken    == MismatchReuseMissingToken    = True
-  MismatchConHoleMissingInit   == MismatchConHoleMissingInit   = True
-  MismatchAluDivZero a         == MismatchAluDivZero b         = a == b
-  MismatchAluOperands a        == MismatchAluOperands b        = a == b
-  MismatchBitcastWidth         == MismatchBitcastWidth         = True
-  MismatchBitcastScalar        == MismatchBitcastScalar        = True
-  MismatchCastNonFinite a      == MismatchCastNonFinite b      = a == b
-  MismatchCastOperands a       == MismatchCastOperands b       = a == b
-  MismatchGuardOperands a      == MismatchGuardOperands b      = a == b
-  MismatchGuardMissingVal      == MismatchGuardMissingVal      = True
-  MismatchCrashOperand         == MismatchCrashOperand         = True
-  MismatchExtOperands a        == MismatchExtOperands b        = a == b
-  MismatchAcOp a               == MismatchAcOp b               = a == b
-  MismatchExpectedIndex        == MismatchExpectedIndex        = True
-  MismatchZeroElement a        == MismatchZeroElement b        = a == b
-  MismatchInvalidAlloc a       == MismatchInvalidAlloc b       = a == b
-  MismatchBufferScalar a       == MismatchBufferScalar b       = a == b
-  MismatchBufferPayload        == MismatchBufferPayload        = True
-  MismatchBufferPayloadTy      == MismatchBufferPayloadTy      = True
-  MismatchByteExchange         == MismatchByteExchange         = True
-  MismatchByteStorage          == MismatchByteStorage          = True
-  MismatchLinearStorage        == MismatchLinearStorage        = True
-  MismatchArrayIndexRank       == MismatchArrayIndexRank       = True
-  MismatchArrayIndexTarget     == MismatchArrayIndexTarget     = True
-  MismatchArrayViewAxes        == MismatchArrayViewAxes        = True
-  MismatchArrayViewTarget      == MismatchArrayViewTarget      = True
-  MismatchTagTarget            == MismatchTagTarget            = True
-  MismatchFieldTarget          == MismatchFieldTarget          = True
-  MismatchFrameOperands a      == MismatchFrameOperands b      = a == b
-  MismatchFramePopSize         == MismatchFramePopSize         = True
-  MismatchUnavailableNode a    == MismatchUnavailableNode b    = a == b
-  MismatchUnestablishedNode a  == MismatchUnestablishedNode b  = a == b
-  MismatchExpectedBool         == MismatchExpectedBool         = True
-  MismatchHoleFieldNotHole     == MismatchHoleFieldNotHole     = True
-  MismatchHoleFieldTarget      == MismatchHoleFieldTarget      = True
-  MismatchHoleFillOperands     == MismatchHoleFillOperands     = True
-  MismatchHoleTakeOperands     == MismatchHoleTakeOperands     = True
-  MismatchApplyTarget          == MismatchApplyTarget          = True
-  MismatchCafInitializer       == MismatchCafInitializer       = True
-  MismatchIORefInitializer     == MismatchIORefInitializer     = True
-  MismatchAllocCount           == MismatchAllocCount           = True
-  MismatchArrayBuildRank       == MismatchArrayBuildRank       = True
-  MismatchRangeExtent          == MismatchRangeExtent          = True
-  MismatchReduceOperands       == MismatchReduceOperands       = True
-  MismatchArrayUpdateOperands  == MismatchArrayUpdateOperands  = True
-  MismatchMemoForceTarget      == MismatchMemoForceTarget      = True
-  MismatchShuffleOperands      == MismatchShuffleOperands      = True
-  MissingParticipants          == MissingParticipants          = True
-  MismatchDupArity             == MismatchDupArity             = True
-  MismatchDropArity            == MismatchDropArity            = True
-  MismatchIsUniqueArity        == MismatchIsUniqueArity        = True
-  MismatchRegionArgCount a     == MismatchRegionArgCount b     = a == b
-  MismatchReturnArity          == MismatchReturnArity          = True
-  MismatchSwitchScrutinee      == MismatchSwitchScrutinee      = True
-  MismatchTermInStmts a        == MismatchTermInStmts b        = a == b
-  MismatchNonTermOp a          == MismatchNonTermOp b          = a == b
-  MismatchRefillOccupied       == MismatchRefillOccupied       = True
-  _                            == _                            = False
+data Contents : Kind -> Type where
+  Cell    : CtorTag -> List Field -> Contents Cells
+  Slots   : List (ArraySlot e) -> Contents (Arrays e)
+  -- A region number belongs to the creator, even when the memo escapes.
+  Delayed : FnGraph -> RegionId -> List Val -> Contents (Memos t)
+  Forcing : Contents (Memos t)
+  Forced  : Value t -> Contents (Memos t)
+  ||| A write-once destination, empty until its one write.
+  Hole    : Maybe Val -> Contents Holes
+
+||| `Live 0` has one owner, `Live extra` has `S extra`. Nobody owns a static
+||| object. A token holds the storage of a reset cell, not its fields.
+public export
+data State : Kind -> Type where
+  Live   : (extra : Nat) -> Contents k -> State k
+  Static : Contents k -> State k
+  Token  : CtorTag -> List Field -> State Cells
+  Dead   : State k
+
+||| Where a type did not fit.
+public export
+data Site = Node UOpId | Entering RegionId | Leaving RegionId
 
 public export
-Show MismatchKind where
-  show MismatchResetOperand        = "reset expects sum value"
-  show MismatchTakeFieldsUnique    = "take_fields requires a unique cell"
-  show MismatchTakeFieldsCtor      = "take_fields constructor mismatch"
-  show MismatchResetArity          = "invalid reset operands"
-  show MismatchReuseNeedsToken     = "reuse requires a held token"
-  show MismatchReuseCtor           = "reuse constructor mismatch"
-  show MismatchReuseNotToken       = "reuse expects VToken"
-  show MismatchReuseMask           = "reuse mask outside fields"
-  show MismatchReuseMissingToken   = "reuse missing token"
-  show MismatchConHoleMissingInit  = "missing initializer before constructor hole"
-  show (MismatchAluDivZero op)     = "unguarded " ++ show op ++ " by zero"
-  show (MismatchAluOperands op)    = "invalid operands for " ++ show op
-  show MismatchBitcastWidth        = "bitcast width mismatch"
-  show MismatchBitcastScalar       = "invalid scalar bitcast"
-  show (MismatchCastNonFinite op)  = "nonfinite integer conversion (" ++ show op ++ ")"
-  show (MismatchCastOperands op)   = "invalid cast: " ++ show op
-  show (MismatchGuardOperands gk)  = "malformed guard operands for " ++ show gk
-  show MismatchGuardMissingVal     = "guard missing val"
-  show MismatchCrashOperand        = "invalid crash operand"
-  show (MismatchExtOperands s)     = "invalid operands for ext @" ++ symName s
-  show (MismatchAcOp op)           = "invalid AcOp " ++ acOpName op
-  show MismatchExpectedIndex       = "expected an i64 coordinate"
-  show (MismatchZeroElement t)     = "unsupported zero element " ++ show t
-  show (MismatchInvalidAlloc t)    = "invalid array allocation " ++ show t
-  show (MismatchBufferScalar t)    = "invalid buffer scalar " ++ show t
-  show MismatchBufferPayload       = "invalid buffer payload"
-  show MismatchBufferPayloadTy     = "buffer payload type mismatch"
-  show MismatchByteExchange        = "byte offset cannot exchange"
-  show MismatchByteStorage         = "expected byte storage"
-  show MismatchLinearStorage       = "expected linear storage"
-  show MismatchArrayIndexRank      = "array_index rank mismatch"
-  show MismatchArrayIndexTarget    = "array_index needs a shaped array or linear index"
-  show MismatchArrayViewAxes       = "unpaired array_view axes"
-  show MismatchArrayViewTarget     = "array_view expects an array"
-  show MismatchTagTarget           = "tag expects sum value"
-  show MismatchFieldTarget         = "field expects cell"
-  show (MismatchFrameOperands fk)  = "invalid operands for frame." ++ frameKindName fk
-  show MismatchFramePopSize        = "frame pop size mismatch"
-  show (MismatchUnavailableNode u) = "unavailable result v" ++ show u
-  show (MismatchUnestablishedNode u) = "unestablished result v" ++ show u
-  show MismatchExpectedBool        = "expected a boolean"
-  show MismatchHoleFieldNotHole    = "hole.field slot is not a hole"
-  show MismatchHoleFieldTarget     = "hole.field expects cell"
-  show MismatchHoleFillOperands    = "hole.fill expects (hole, val)"
-  show MismatchHoleTakeOperands    = "hole.take expects hole"
-  show MismatchApplyTarget         = "apply expects closure"
-  show MismatchCafInitializer      = "caf requires a constant atom initializer"
-  show MismatchIORefInitializer    = "IORef expects an initializer"
-  show MismatchAllocCount          = "alloc expects i64 count"
-  show MismatchArrayBuildRank      = "array_build rank mismatch"
-  show MismatchRangeExtent         = "range expects i64 extent"
-  show MismatchReduceOperands      = "reduce expects (i64, init)"
-  show MismatchArrayUpdateOperands = "array_update expects (larr, i64)"
-  show MismatchMemoForceTarget     = "memo_force expects memo"
-  show MismatchShuffleOperands     = "shuffle expects (val, laneOrMask)"
-  show MissingParticipants         = "scalar evaluation cannot rendezvous a GPU team"
-  show MismatchDupArity            = "dup expects 1 arg"
-  show MismatchDropArity           = "drop expects 1 arg"
-  show MismatchIsUniqueArity       = "is_unique expects 1 arg"
-  show (MismatchRegionArgCount r)  = "argument count in r" ++ show r
-  show MismatchReturnArity         = "return expects 0 or 1 val"
-  show MismatchSwitchScrutinee     = "switch expects int/bool/char"
-  show (MismatchTermInStmts o)     = "terminator in stmts: " ++ show o
-  show (MismatchNonTermOp o)       = "non-term op: " ++ show o
-  show MismatchRefillOccupied      = "refillSlot on non-vacated slot"
+Eq Site where
+  Node a     == Node b     = a == b
+  Entering a == Entering b = a == b
+  Leaving a  == Leaving b  = a == b
+  _          == _          = False
+
+public export
+Show Site where
+  show (Node u)     = "v" ++ show u
+  show (Entering r) = "the arguments of r" ++ show r
+  show (Leaving r)  = "the result of r" ++ show r
 
 ||| Closed machine fault type (zero string payloads; prose rendered solely in `Show`).
 public export
-data MachineFault
-  = FaultUseAfterFree HeapAddr
-  | FaultDoubleFree HeapAddr
-  | FaultBadFreeCount HeapAddr Nat
-  | FaultUnshareOnUnique HeapAddr
-  | FaultDropStaticCell CellAddr
-  | FaultPrematureHoleRead HoleAddr
-  | FaultDoubleHoleFill HoleAddr
-  | FaultVacatedSlotRead ArrAddr Nat
-  | FaultFrameUnderflow
-  | FaultFrameOutOfBounds FrameOff
-  | FaultOutOfBounds ArrAddr Integer
-  | FaultFieldOutOfBounds CellAddr Nat
-  | FaultMemoryLeak Nat
-  | FaultMissingCell CellAddr
-  | FaultMissingArr ArrAddr
-  | FaultMissingHole HoleAddr
-  | FaultMissingMemo MemoAddr
-  | FaultMissingNode UOpId
-  | FaultMissingRegion RegionId
-  | FaultMissingFn UOpId
-  | FaultUninitializedFrame FrameOff
-  | FaultUnimplementedExt External
-  | FaultDropNullToken
-  | FaultTokenDropKind DropKind
-  | FaultLinearDup
-  | FaultNegativeAlloc Integer
-  | FaultMismatch MismatchKind
-  | FaultOutOfFuel
+data MachineFault : Type where
+  FaultMissing            : Addr k -> MachineFault
+  FaultUseAfterFree       : Addr k -> MachineFault
+  FaultDoubleFree         : Addr k -> MachineFault
+  FaultBadFreeCount       : Addr k -> Nat -> MachineFault
+  FaultUnshareOnUnique    : Addr k -> MachineFault
+  FaultDropStatic         : Addr k -> MachineFault
+  FaultPrematureHoleRead  : Addr Holes -> MachineFault
+  FaultDoubleHoleFill     : Addr Holes -> MachineFault
+  FaultVacatedSlotRead    : Addr (Arrays e) -> Integer -> MachineFault
+  FaultFrameUnderflow     : MachineFault
+  FaultFrameOutOfBounds   : Integer -> MachineFault
+  FaultOutOfBounds        : Addr (Arrays e) -> Integer -> MachineFault
+  FaultFieldOutOfBounds   : Nat -> MachineFault
+  FaultMemoryLeak         : Nat -> MachineFault
+  FaultMissingNode        : UOpId -> MachineFault
+  FaultMissingRegion      : RegionId -> MachineFault
+  FaultMissingFn          : UOpId -> MachineFault
+  FaultUninitializedFrame : Integer -> MachineFault
+  FaultUnimplementedExt   : External -> MachineFault
+  FaultDropNullToken      : MachineFault
+  FaultTokenDropKind      : DropKind -> MachineFault
+  FaultLinearDup          : MachineFault
+  FaultNegativeAlloc      : Integer -> MachineFault
+  FaultIllTyped           : Site -> MachineFault
+  FaultScalar             : ScalarFault -> MachineFault
+  FaultUnestablished      : UOpId -> MachineFault
+  FaultMisplaced          : Op -> MachineFault
+  FaultNoTeam             : MachineFault
+  FaultOccupiedSlot       : Integer -> MachineFault
+  FaultMissingToken       : MachineFault
+  FaultWrongCell          : CtorTag -> MachineFault
+  FaultSettledField       : Nat -> MachineFault
+  FaultOutOfFuel          : MachineFault
 
 public export
 Eq MachineFault where
-  FaultUseAfterFree a       == FaultUseAfterFree b       = a == b
-  FaultDoubleFree a         == FaultDoubleFree b         = a == b
-  FaultBadFreeCount a n1    == FaultBadFreeCount b n2    = a == b && n1 == n2
-  FaultUnshareOnUnique a    == FaultUnshareOnUnique b    = a == b
-  FaultDropStaticCell a     == FaultDropStaticCell b     = a == b
+  FaultMissing a            == FaultMissing b            = a.number == b.number
+  FaultUseAfterFree a       == FaultUseAfterFree b       = a.number == b.number
+  FaultDoubleFree a         == FaultDoubleFree b         = a.number == b.number
+  FaultBadFreeCount a n1    == FaultBadFreeCount b n2    = a.number == b.number && n1 == n2
+  FaultUnshareOnUnique a    == FaultUnshareOnUnique b    = a.number == b.number
+  FaultDropStatic a         == FaultDropStatic b         = a.number == b.number
   FaultPrematureHoleRead a  == FaultPrematureHoleRead b  = a == b
   FaultDoubleHoleFill a     == FaultDoubleHoleFill b     = a == b
-  FaultVacatedSlotRead a i1 == FaultVacatedSlotRead b i2 = a == b && i1 == i2
+  FaultVacatedSlotRead a i1 == FaultVacatedSlotRead b i2 = a.number == b.number && i1 == i2
   FaultFrameUnderflow       == FaultFrameUnderflow       = True
   FaultFrameOutOfBounds a   == FaultFrameOutOfBounds b   = a == b
-  FaultOutOfBounds a i1     == FaultOutOfBounds b i2     = a == b && i1 == i2
-  FaultFieldOutOfBounds a i == FaultFieldOutOfBounds b j = a == b && i == j
+  FaultOutOfBounds a i1     == FaultOutOfBounds b i2     = a.number == b.number && i1 == i2
+  FaultFieldOutOfBounds i   == FaultFieldOutOfBounds j   = i == j
   FaultMemoryLeak a         == FaultMemoryLeak b         = a == b
-  FaultMissingCell a        == FaultMissingCell b        = a == b
-  FaultMissingArr a         == FaultMissingArr b         = a == b
-  FaultMissingHole a        == FaultMissingHole b        = a == b
-  FaultMissingMemo a        == FaultMissingMemo b        = a == b
   FaultMissingNode a        == FaultMissingNode b        = a == b
   FaultMissingRegion a      == FaultMissingRegion b      = a == b
   FaultMissingFn a          == FaultMissingFn b          = a == b
@@ -578,29 +187,34 @@ Eq MachineFault where
   FaultTokenDropKind a      == FaultTokenDropKind b      = a == b
   FaultLinearDup            == FaultLinearDup            = True
   FaultNegativeAlloc a      == FaultNegativeAlloc b      = a == b
-  FaultMismatch a           == FaultMismatch b           = a == b
+  FaultIllTyped a           == FaultIllTyped b           = a == b
+  FaultScalar a             == FaultScalar b             = a == b
+  FaultUnestablished a      == FaultUnestablished b      = a == b
+  FaultMisplaced a          == FaultMisplaced b          = a == b
+  FaultNoTeam               == FaultNoTeam               = True
+  FaultOccupiedSlot a       == FaultOccupiedSlot b       = a == b
+  FaultMissingToken         == FaultMissingToken         = True
+  FaultWrongCell a          == FaultWrongCell b          = a == b
+  FaultSettledField a       == FaultSettledField b       = a == b
   FaultOutOfFuel            == FaultOutOfFuel            = True
   _                         == _                         = False
 
 public export
 Show MachineFault where
+  show (FaultMissing a)            = "missing object " ++ show a
   show (FaultUseAfterFree a)       = "use-after-free " ++ show a
   show (FaultDoubleFree a)         = "double-free " ++ show a
   show (FaultBadFreeCount a n)     = "bad-free " ++ show a ++ " rc=" ++ show n
   show (FaultUnshareOnUnique a)    = "unshare-on-unique " ++ show a
-  show (FaultDropStaticCell a)     = "bad-free static cell@" ++ show a
-  show (FaultPrematureHoleRead a)  = "premature-hole-read @" ++ show a
-  show (FaultDoubleHoleFill a)     = "double-hole-fill @" ++ show a
-  show (FaultVacatedSlotRead a i)  = "vacated-slot-read arr@" ++ show a ++ "[" ++ show i ++ "]"
+  show (FaultDropStatic a)         = "bad-free static " ++ show a
+  show (FaultPrematureHoleRead a)  = "premature-hole-read " ++ show a
+  show (FaultDoubleHoleFill a)     = "double-hole-fill " ++ show a
+  show (FaultVacatedSlotRead a i)  = "vacated-slot-read arr" ++ show a ++ "[" ++ show i ++ "]"
   show FaultFrameUnderflow         = "frame-stack-underflow"
   show (FaultFrameOutOfBounds o)   = "frame-out-of-bounds +" ++ show o
-  show (FaultOutOfBounds a i)      = "out-of-bounds arr@" ++ show a ++ "[" ++ show i ++ "]"
-  show (FaultFieldOutOfBounds a i) = "field-out-of-bounds cell@" ++ show a ++ "." ++ show i
+  show (FaultOutOfBounds a i)      = "out-of-bounds arr" ++ show a ++ "[" ++ show i ++ "]"
+  show (FaultFieldOutOfBounds i)   = "field-out-of-bounds ." ++ show i
   show (FaultMemoryLeak n)         = "memory-leak: " ++ show n ++ " live resources"
-  show (FaultMissingCell a)        = "missing cell@" ++ show a
-  show (FaultMissingArr a)         = "missing arr@" ++ show a
-  show (FaultMissingHole a)        = "missing hole@" ++ show a
-  show (FaultMissingMemo a)        = "missing memo@" ++ show a
   show (FaultMissingNode u)        = "missing node v" ++ show u
   show (FaultMissingRegion r)      = "missing region r" ++ show r
   show (FaultMissingFn u)          = "missing callee at v" ++ show u
@@ -610,8 +224,23 @@ Show MachineFault where
   show (FaultTokenDropKind dk)     = "invalid drop." ++ dropKindName dk ++ " on token/value"
   show FaultLinearDup              = "dup on strictly linear value"
   show (FaultNegativeAlloc n)      = "negative allocation size " ++ show n
-  show (FaultMismatch k)           = "type error: " ++ show k
+  show (FaultIllTyped site)        = "ill-typed at " ++ show site
+  show (FaultScalar why)           = show why
+  show (FaultUnestablished u)      = "unestablished result v" ++ show u
+  show (FaultMisplaced op)         = "no place for " ++ show op
+  show FaultNoTeam                 = "scalar evaluation cannot rendezvous a GPU team"
+  show (FaultOccupiedSlot i)       = "refilled an occupied slot [" ++ show i ++ "]"
+  show FaultMissingToken           = "the step needs the storage of a unique cell"
+  show (FaultWrongCell tag)        = "the storage of #" ++ show tag.sumId ++ "." ++ show tag.ctorId ++ " does not fit"
+  show (FaultSettledField i)       = "no destination in field ." ++ show i
   show FaultOutOfFuel              = "out of fuel"
+
+||| A value read back with its type is the one asked for, or the graph is ill typed.
+public export
+found : (t : Ty) -> Site -> Val -> Either MachineFault (Value t)
+found t site (u ** v) = case decEqTy u t of
+  Yes Refl => Right v
+  No _     => Left (FaultIllTyped site)
 
 -- A frame owns the byte range from the previous top to this one.
 -- Keep a logical value only for each initialized field start.
@@ -619,60 +248,43 @@ public export
 record EvalFrame where
   constructor MkEvalFrame
   endByte : Integer
-  fields  : List (FrameOff, Val)
+  fields  : List (Integer, Val)
 
 public export
 record Heap where
   constructor MkHeap
-  nextCell       : CellAddr
-  nextArr        : ArrAddr
-  nextHole       : HoleAddr
-  nextMemo       : MemoAddr
-  cells          : List (CellAddr, CellState)
-  arrays         : List (ArrAddr, ArrState)
-  holes          : List (HoleAddr, HoleState)
-  memos          : List (MemoAddr, MemoState)
-  cafs           : List (CtorTag, ArrAddr)
-  frames         : List EvalFrame
-  traceRev       : List Event
-  allocsMade     : Nat
-  rcOpsCount     : Nat
+  next       : Nat
+  objects    : List (Nat, (k : Kind ** State k))
+  cafs       : List (CtorTag, (e : Ty ** Addr (Arrays e)))
+  frames     : List EvalFrame
+  traceRev   : List Event
+  allocsMade : Nat
+  rcOpsCount : Nat
+  ||| The sums that the layout copies by value: no step counts or frees them.
+  uncounted  : List Nat
 
 public export
 emptyHeap : Heap
-emptyHeap =
-  MkHeap (MkCellAddr 1) (MkArrAddr 1) (MkHoleAddr 1) (MkMemoAddr 1)
-         [] [] [] [] [] [] [] 0 0
+emptyHeap = MkHeap 1 [] [] [] [] 0 0 []
 
--- A token still owns its bytes. Static cells and the slots of CAFs are
--- permanent, so no program owes their release.
+-- A token still owns its bytes, and a destination its write. Nobody owes the
+-- release of a static object.
 public export
-heldCell : CellState -> Bool
-heldCell (CellLive _ _ _ _)  = True
-heldCell (CellToken _ _ _)   = True
-heldCell (CellStatic _ _ _)  = False
-heldCell CellDead            = False
+held : State k -> Bool
+held (Live _ _)  = True
+held (Token _ _) = True
+held (Static _)  = False
+held Dead        = False
 
 public export
-heldArr : List (CtorTag, ArrAddr) -> (ArrAddr, ArrState) -> Bool
-heldArr roots (a, ArrLive _ _) = not (any ((== a) . snd) roots)
-heldArr _     (_, ArrDead)     = False
+owed : List (Nat, (k : Kind ** State k)) -> Nat
+owed [] = 0
+owed ((_, (_ ** s)) :: rest) = ifThenElse (held s) 1 0 + owed rest
 
-public export
-heldMemo : MemoState -> Bool
-heldMemo (MemoLive _ _) = True
-heldMemo MemoDead       = False
-
-||| How many entries of a table still await release.
-public export
-owed : (e -> Bool) -> List e -> Nat
-owed _    []        = 0
-owed held (x :: xs) = ifThenElse (held x) 1 0 + owed held xs
-
-||| Allocations not yet released, read off the tables: no step keeps a count.
+||| Objects not yet released, read off the table: no step keeps a count.
 public export
 (.liveAllocCount) : Heap -> Nat
-h.liveAllocCount = owed (heldCell . snd) h.cells + (owed (heldArr h.cafs) h.arrays + owed (heldMemo . snd) h.memos)
+h.liveAllocCount = owed h.objects
 
 public export
 heapTrace : Heap -> List Event
@@ -681,18 +293,6 @@ heapTrace h = reverse h.traceRev
 public export
 heapStdout : Heap -> List String
 heapStdout h = mapMaybe (\case EvStdout s => Just s; _ => Nothing) (heapTrace h)
-
-bumpCell : CellAddr -> CellAddr
-bumpCell (MkCellAddr n) = MkCellAddr (S n)
-
-bumpArr : ArrAddr -> ArrAddr
-bumpArr (MkArrAddr n) = MkArrAddr (S n)
-
-bumpHole : HoleAddr -> HoleAddr
-bumpHole (MkHoleAddr n) = MkHoleAddr (S n)
-
-bumpMemo : MemoAddr -> MemoAddr
-bumpMemo (MkMemoAddr n) = MkMemoAddr (S n)
 
 -- Checked heap primitive operations
 
@@ -709,278 +309,248 @@ listGet Z (x :: _) = Just x
 listGet (S k) (_ :: xs) = listGet k xs
 
 public export
-listSet : Nat -> a -> List a -> Maybe (List a)
-listSet _ _ [] = Nothing
-listSet Z v (_ :: xs) = Just (v :: xs)
-listSet (S k) v (x :: xs) = map (x ::) (listSet k v xs)
+setAt : Nat -> a -> List a -> List a
+setAt _ _ [] = []
+setAt Z v (_ :: xs) = v :: xs
+setAt (S k) v (x :: xs) = x :: setAt k v xs
 
 public export
-allocCell : Nat -> Nat -> List Val -> Heap -> (CellAddr, Heap)
-allocCell sid cid fs h =
-  let a = h.nextCell
-      h' = { nextCell := bumpCell a
-           , cells := (a, CellLive 0 sid cid fs) :: h.cells
-           , allocsMade := S h.allocsMade
-           } h
-  in (a, h')
+rowAt : {k : Kind} -> Addr k -> List (Nat, (j : Kind ** State j)) -> Either MachineFault (State k)
+rowAt a rows = case lookup a.number rows of
+  Nothing => Left (FaultMissing a)
+  Just (kind ** s) => case sameKind kind k of
+    Nothing => Left (FaultMissing a)
+    Just Refl => Right s
 
 public export
-allocStaticCell : CtorTag -> List Val -> Heap -> (CellAddr, Heap)
-allocStaticCell tag fs h =
-  let a = h.nextCell
-  in (a, { nextCell := bumpCell a, cells := (a, CellStatic tag.sumId tag.ctorId fs) :: h.cells } h)
+stateAt : {k : Kind} -> Addr k -> Heap -> Either MachineFault (State k)
+stateAt a h = rowAt a h.objects
 
--- Atoms have no payload, including when the target keeps a static tag
--- header. Other closed constants get an address but no dynamic credit.
-construct : Formation -> CtorTag -> List Val -> Heap -> (Val, Heap)
-construct _ tag [] h = (VAtom tag.sumId tag.ctorId, h)
-construct StaticCell tag fs h =
-  let (a, h1) = allocStaticCell tag fs h in (VCell a, h1)
-construct FreshCell tag fs h =
-  let (a, h1) = allocCell tag.sumId tag.ctorId fs h in (VCell a, h1)
-construct (OpenFields _ _) tag fs h =
-  let (a, h1) = allocCell tag.sumId tag.ctorId fs h in (VCell a, h1)
+public export
+put : {k : Kind} -> Addr k -> State k -> Heap -> Heap
+put a s h = { objects := setAssoc a.number (k ** s) h.objects } h
+
+||| An object in use: what it holds, and the heap with that replaced.
+public export
+contents : {k : Kind} -> Addr k -> Heap -> Either MachineFault (Contents k, Contents k -> Heap)
+contents a h = case stateAt a h of
+  Left err => Left err
+  Right (Live extra c) => Right (c, \new => put a (Live extra new) h)
+  Right (Static c)     => Right (c, \new => put a (Static new) h)
+  Right (Token _ _)    => Left (FaultUseAfterFree a)
+  Right Dead           => Left (FaultUseAfterFree a)
+
+place : {k : Kind} -> State k -> Heap -> (Addr k, Heap)
+place s h = (At h.next, { next $= S, objects $= ((h.next, (k ** s)) ::) } h)
+
+allocate : {k : Kind} -> Contents k -> Heap -> (Addr k, Heap)
+allocate c h = place (Live 0 c) ({ allocsMade $= S } h)
+
+public export
+allocCell : Nat -> Nat -> List Val -> Heap -> (Addr Cells, Heap)
+allocCell sid cid fs = allocate (Cell (MkCtorTag sid cid) (map Whole fs))
+
+public export
+allocStaticCell : CtorTag -> List Val -> Heap -> (Addr Cells, Heap)
+allocStaticCell tag fs = place (Static (Cell tag (map Whole fs)))
+
+public export
+allocArray : {e : Ty} -> List (Value e) -> Heap -> (Addr (Arrays e), Heap)
+allocArray elems = allocate (Slots (map SlotVal elems))
+
+public export
+allocMemo : {t : Ty} -> Contents (Memos t) -> Heap -> (Addr (Memos t), Heap)
+allocMemo = allocate
+
+public export
+allocHole : Heap -> (Addr Holes, Heap)
+allocHole = place (Live 0 (Hole Nothing))
+
+-- A constructor without fields has no payload, including when the target keeps
+-- a static tag header. An uncounted sum is copied with its fields.
+plain : CtorTag -> List Field -> Heap -> Maybe (List Val)
+plain _ [] _ = Just []
+plain tag fs h = if elem tag.sumId h.uncounted then traverse (\case Whole v => Just v; Open _ => Nothing) fs else Nothing
+
+-- Other closed constants get an address but no dynamic credit.
+construct : Formation -> (tag : CtorTag) -> List Field -> Heap -> (Value (TSum tag.sumId), Heap)
+construct kind tag fs h = case plain tag fs h of
+  Just vs => (VPlain tag.sumId tag.ctorId vs, h)
+  Nothing => mapFst VCell $ case kind of
+    StaticCell     => place (Static (Cell tag fs)) h
+    FreshCell      => allocate (Cell tag fs) h
+    OpenFields _ _ => allocate (Cell tag fs) h
 
 -- A CAF is a permanent root. Only its contents participate in ownership
 -- transfer. Re-entering the same initializer never resets a cached value.
-activateCaf : CtorTag -> Heap -> (Val, Heap)
+activateCaf : CtorTag -> Heap -> ((e : Ty ** Addr (Arrays e)), Heap)
 activateCaf tag h = case lookup tag h.cafs of
-  Just a => (VCaf a, h)
+  Just root => (root, h)
   Nothing =>
-    let a = h.nextArr
-        slot = ArrLive 0 [SlotVal (VAtom tag.sumId tag.ctorId)]
-    in (VCaf a, { nextArr := bumpArr a
-                , cafs := (tag, a) :: h.cafs
-                , arrays := (a, slot) :: h.arrays
-                } h)
-
-allocSlots : List ArraySlot -> Heap -> (ArrAddr, Heap)
-allocSlots slots h =
-  let a = h.nextArr
-      h' = { nextArr := bumpArr a
-           , arrays := (a, ArrLive 0 slots) :: h.arrays
-           , allocsMade := S h.allocsMade
-           } h
-  in (a, h')
+    let (a, h1) = place (Static (Slots [SlotVal (VPlain tag.sumId tag.ctorId [])])) h
+        root = (TSum tag.sumId ** a)
+    in (root, { cafs $= ((tag, root) ::) } h1)
 
 public export
-allocArray : List Val -> Heap -> (ArrAddr, Heap)
-allocArray elems = allocSlots (map SlotVal elems)
+fillHole : Addr Holes -> Val -> Heap -> Either MachineFault Heap
+fillHole a v h = case stateAt a h of
+  Left err => Left err
+  Right (Live extra (Hole Nothing)) => Right (put a (Live extra (Hole (Just v))) h)
+  Right (Live _ (Hole (Just _)))    => Left (FaultDoubleHoleFill a)
+  Right (Static _)                  => Left (FaultDoubleHoleFill a)
+  Right Dead                        => Left (FaultDoubleHoleFill a)
 
 public export
-allocHole : Heap -> (HoleAddr, Heap)
-allocHole h =
-  let a = h.nextHole
-      h' = { nextHole := bumpHole a
-           , holes := (a, HoleEmpty) :: h.holes
-           } h
-  in (a, h')
+peekHole : Addr Holes -> Heap -> Either MachineFault Val
+peekHole a h = case contents a h of
+  Left err => Left err
+  Right (Hole Nothing, _)  => Left (FaultPrematureHoleRead a)
+  Right (Hole (Just v), _) => Right v
 
 public export
-allocMemo : MemoPayload -> Heap -> (MemoAddr, Heap)
-allocMemo payload h =
-  let a = h.nextMemo
-      h' = { nextMemo := bumpMemo a
-           , memos := (a, MemoLive 0 payload) :: h.memos
-           , allocsMade := S h.allocsMade
-           } h
-  in (a, h')
+takeHole : Addr Holes -> Heap -> Either MachineFault (Val, Heap)
+takeHole a h = case peekHole a h of
+  Left err => Left err
+  Right v  => Right (v, put a Dead h)
 
 public export
-fillHole : HoleAddr -> Val -> Heap -> Either MachineFault Heap
-fillHole a v h =
-  case lookup a h.holes of
-    Nothing => Left (FaultMissingHole a)
-    Just (HoleFilled _) => Left (FaultDoubleHoleFill a)
-    Just HoleTaken => Left (FaultDoubleHoleFill a)
-    Just HoleEmpty =>
-      Right ({ holes := setAssoc a (HoleFilled v) h.holes } h)
+slotOf : Integer -> List (ArraySlot e) -> Maybe (ArraySlot e)
+slotOf i slots = if i < 0 then Nothing else listGet (cast i) slots
 
 public export
-takeHole : HoleAddr -> Heap -> Either MachineFault (Val, Heap)
-takeHole a h =
-  case lookup a h.holes of
-    Nothing => Left (FaultMissingHole a)
-    Just HoleEmpty => Left (FaultPrematureHoleRead a)
-    Just HoleTaken => Left (FaultUseAfterFree (AddrHole a))
-    Just (HoleFilled v) =>
-      Right (v, { holes := setAssoc a HoleTaken h.holes } h)
+slotIn : Addr (Arrays e) -> Integer -> List (ArraySlot e) -> (Contents (Arrays e) -> Heap) ->
+         Either MachineFault (ArraySlot e, ArraySlot e -> Heap)
+slotIn a i slots replace = case slotOf i slots of
+  Nothing   => Left (FaultOutOfBounds a i)
+  Just slot => Right (slot, \new => replace (Slots (setAt (cast i) new slots)))
 
+||| The slot at an index, and the heap with it replaced.
 public export
-peekHole : HoleAddr -> Heap -> Either MachineFault Val
-peekHole a h =
-  case lookup a h.holes of
-    Nothing => Left (FaultMissingHole a)
-    Just HoleEmpty => Left (FaultPrematureHoleRead a)
-    Just HoleTaken => Left (FaultUseAfterFree (AddrHole a))
-    Just (HoleFilled v) => Right v
+slotAt : {e : Ty} -> Addr (Arrays e) -> Integer -> Heap -> Either MachineFault (ArraySlot e, ArraySlot e -> Heap)
+slotAt a i h = case contents a h of
+  Left err => Left err
+  Right (Slots slots, replace) => slotIn a i slots replace
+
+||| A slot that holds a value. The caller replaces it, or only looks.
+public export
+heldSlot : {e : Ty} -> Addr (Arrays e) -> Integer -> Heap -> Either MachineFault (Value e, ArraySlot e -> Heap)
+heldSlot a i h = do
+  (SlotVal v, replace) <- slotAt a i h
+    | (SlotVacated, _) => Left (FaultVacatedSlotRead a i)
+  Right (v, replace)
 
 ||| Atomic slot <-> SSA value exchange: returns old value, 0 hidden release, 0 allocs.
 public export
-exchangeSlot : Heap -> ArrAddr -> Nat -> Val -> Either MachineFault (Val, Heap)
-exchangeSlot h a idx newVal =
-  case lookup a h.arrays of
-    Nothing => Left (FaultMissingArr a)
-    Just ArrDead => Left (FaultUseAfterFree (AddrArr a))
-    Just (ArrLive extra slots) =>
-      case listGet idx slots of
-        Nothing => Left (FaultOutOfBounds a (cast idx))
-        Just SlotVacated => Left (FaultVacatedSlotRead a idx)
-        Just (SlotVal oldVal) =>
-          case listSet idx (SlotVal newVal) slots of
-            Nothing => Left (FaultOutOfBounds a (cast idx))
-            Just slots' => Right (oldVal, { arrays := setAssoc a (ArrLive extra slots') h.arrays } h)
-
-||| Vacate slot `idx` during `ARRAY_UPDATE` so the slot cannot be read again until refilled.
-public export
-vacateSlot : Heap -> ArrAddr -> Nat -> Either MachineFault (Val, Heap)
-vacateSlot h a idx =
-  case lookup a h.arrays of
-    Nothing => Left (FaultMissingArr a)
-    Just ArrDead => Left (FaultUseAfterFree (AddrArr a))
-    Just (ArrLive extra slots) =>
-      case listGet idx slots of
-        Nothing => Left (FaultOutOfBounds a (cast idx))
-        Just SlotVacated => Left (FaultVacatedSlotRead a idx)
-        Just (SlotVal oldVal) =>
-          case listSet idx SlotVacated slots of
-            Nothing => Left (FaultOutOfBounds a (cast idx))
-            Just slots' => Right (oldVal, { arrays := setAssoc a (ArrLive extra slots') h.arrays } h)
+exchangeSlot : {e : Ty} -> Heap -> Addr (Arrays e) -> Integer -> Value e -> Either MachineFault (Value e, Heap)
+exchangeSlot h a i new = map (\(old, replace) => (old, replace (SlotVal new))) (heldSlot a i h)
 
 ||| Refill a vacated slot at the end of `ARRAY_UPDATE`.
-public export
-refillSlot : Heap -> ArrAddr -> Nat -> Val -> Either MachineFault Heap
-refillSlot h a idx newVal =
-  case lookup a h.arrays of
-    Nothing => Left (FaultMissingArr a)
-    Just ArrDead => Left (FaultUseAfterFree (AddrArr a))
-    Just (ArrLive extra slots) =>
-      case listGet idx slots of
-        Nothing => Left (FaultOutOfBounds a (cast idx))
-        Just SlotVacated =>
-          case listSet idx (SlotVal newVal) slots of
-            Nothing => Left (FaultOutOfBounds a (cast idx))
-            Just slots' => Right ({ arrays := setAssoc a (ArrLive extra slots') h.arrays } h)
-        Just (SlotVal _) => Left (FaultMismatch MismatchRefillOccupied)
+refillSlot : {e : Ty} -> Heap -> Addr (Arrays e) -> Integer -> Value e -> Either MachineFault Heap
+refillSlot h a i new = do
+  (SlotVacated, replace) <- slotAt a i h
+    | (SlotVal _, _) => Left (FaultOccupiedSlot i)
+  Right (replace (SlotVal new))
 
-liveMemo : MemoAddr -> Heap -> Either MachineFault (Nat, MemoPayload)
-liveMemo a h = case lookup a h.memos of
-  Nothing => Left (FaultMissingMemo a)
-  Just MemoDead => Left (FaultUseAfterFree (AddrMemo a))
-  Just (MemoLive extra payload) => Right (extra, payload)
+||| What a value owes the heap. An inline closure owns its captures but
+||| occupies no address. Builders, destinations and tokens have one consumer.
+public export
+data Owns : Val -> Type where
+  Plain       : Owns v
+  Credit      : {k : Kind} -> Addr k -> Owns v
+  Inline      : Owns (_ ** VPlain sid cid vs)
+  Captures    : Owns (_ ** VClosure fg r vs)
+  Writer      : Owns v
+  Destination : Addr Holes -> Owns v
+  Storage     : Maybe (Addr Cells) -> Owns v
+
+public export
+owns : (v : Val) -> Owns v
+owns (_ ** VUnit)          = Plain
+owns (_ ** VBool _)        = Plain
+owns (_ ** VBits _ _ _)    = Plain
+owns (_ ** VF64 _)         = Plain
+owns (_ ** VF32 _)         = Plain
+owns (_ ** VF16 _)         = Plain
+owns (_ ** VBF16 _)        = Plain
+owns (_ ** VChar _)        = Plain
+owns (_ ** VFin _ _)       = Plain
+owns (_ ** VBig _)         = Plain
+owns (_ ** VStr _)         = Plain
+owns (_ ** VPlain _ _ _)   = Inline
+owns (_ ** VCell a)        = Credit a
+owns (_ ** VArray _ a)     = Credit a
+owns (_ ** VView a _ _)    = Credit a
+owns (_ ** VMemo a)        = Credit a
+owns (_ ** VClosure _ _ _) = Captures
+owns (_ ** VBuilder _)     = Writer
+owns (_ ** VHole a)        = Destination a
+owns (_ ** VToken a)       = Storage a
 
 ||| Exhaustive retention over all runtime values; duplicating a strictly linear
 ||| capability (`VToken`, `VHole`, `VBuilder`) faults with `FaultLinearDup`.
 public export
 dupVal : Val -> Heap -> Either MachineFault Heap
-dupVal (VCell a) h =
-  case lookup a h.cells of
-    Nothing => Left (FaultMissingCell a)
-    Just CellDead => Left (FaultUseAfterFree (AddrCell a))
-    Just (CellToken _ _ _) => Left (FaultUseAfterFree (AddrCell a))
-    Just (CellStatic _ _ _) => Right h
-    Just (CellLive extra sid cid fs) =>
-      Right ({ cells := setAssoc a (CellLive (S extra) sid cid fs) h.cells
-             , rcOpsCount := S h.rcOpsCount
-             } h)
-dupVal (VArray a _) h =
-  case lookup a h.arrays of
-    Nothing => Left (FaultMissingArr a)
-    Just ArrDead => Left (FaultUseAfterFree (AddrArr a))
-    Just (ArrLive extra slots) =>
-      Right ({ arrays := setAssoc a (ArrLive (S extra) slots) h.arrays
-             , rcOpsCount := S h.rcOpsCount
-             } h)
-dupVal (VMemo a) h = do
-  (extra, payload) <- liveMemo a h
-  Right ({ memos := setAssoc a (MemoLive (S extra) payload) h.memos
-         , rcOpsCount := S h.rcOpsCount } h)
-dupVal (VClosure _ _ caps) h = retain caps h
-  where
-    retain : List Val -> Heap -> Either MachineFault Heap
-    retain [] hp = Right hp
-    retain (v :: vs) hp = dupVal v hp >>= retain vs
-dupVal (VToken _) _   = Left FaultLinearDup
-dupVal (VHole _) _    = Left FaultLinearDup
-dupVal (VBuilder _) _ = Left FaultLinearDup
-dupVal VUnit h        = Right h
-dupVal (VBool _) h    = Right h
-dupVal (VBits _ _ _) h = Right h
-dupVal (VF64 _) h     = Right h
-dupVal (VF32 _) h     = Right h
-dupVal (VF16 _) h     = Right h
-dupVal (VBF16 _) h    = Right h
-dupVal (VChar _) h    = Right h
-dupVal (VFin _ _) h   = Right h
-dupVal (VBig _) h     = Right h
-dupVal (VStr _) h     = Right h
-dupVal (VAtom _ _) h  = Right h
-dupVal (VCaf _) h     = Right h
+dupAll : List Val -> Heap -> Either MachineFault Heap
+
+dupVal v h with (owns v)
+  dupVal _ h | Plain = Right h
+  dupVal _ h | Credit a = case stateAt a h of
+    Left err => Left err
+    Right (Live extra c) => Right (put a (Live (S extra) c) ({ rcOpsCount $= S } h))
+    Right (Static _)     => Right h
+    Right (Token _ _)    => Left (FaultUseAfterFree a)
+    Right Dead           => Left (FaultUseAfterFree a)
+  dupVal (_ ** VPlain _ _ vs) h | Inline = dupAll vs h
+  dupVal (_ ** VClosure _ _ vs) h | Captures = dupAll vs h
+  dupVal _ _ | Writer        = Left FaultLinearDup
+  dupVal _ _ | Destination _ = Left FaultLinearDup
+  dupVal _ _ | Storage _     = Left FaultLinearDup
+
+dupAll [] h = Right h
+dupAll (v :: vs) h = dupVal v h >>= dupAll vs
 
 public export
 isUniqueVal : Val -> Heap -> Either MachineFault Bool
-isUniqueVal (VCell a) h =
-  case lookup a h.cells of
-    Nothing => Left (FaultMissingCell a)
-    Just CellDead => Left (FaultUseAfterFree (AddrCell a))
-    Just (CellToken _ _ _) => Left (FaultUseAfterFree (AddrCell a))
-    Just (CellStatic _ _ _) => Right False
-    Just (CellLive Z _ _ _) => Right True
-    Just (CellLive (S _) _ _ _) => Right False
-isUniqueVal (VArray a _) h =
-  case lookup a h.arrays of
-    Nothing => Left (FaultMissingArr a)
-    Just ArrDead => Left (FaultUseAfterFree (AddrArr a))
-    Just (ArrLive Z _) => Right True
-    Just (ArrLive (S _) _) => Right False
-isUniqueVal (VMemo a) h = do
-  (extra, _) <- liveMemo a h
-  Right (extra == 0)
-isUniqueVal VUnit _            = Right False
-isUniqueVal (VBool _) _        = Right False
-isUniqueVal (VBits _ _ _) _    = Right False
-isUniqueVal (VF64 _) _         = Right False
-isUniqueVal (VF32 _) _         = Right False
-isUniqueVal (VF16 _) _         = Right False
-isUniqueVal (VBF16 _) _        = Right False
-isUniqueVal (VChar _) _        = Right False
-isUniqueVal (VFin _ _) _       = Right False
-isUniqueVal (VBig _) _         = Right False
-isUniqueVal (VStr _) _         = Right False
-isUniqueVal (VBuilder _) _     = Right False
-isUniqueVal (VAtom _ _) _      = Right False
-isUniqueVal (VCaf _) _         = Right False
-isUniqueVal (VHole _) _        = Right False
-isUniqueVal (VClosure _ _ _) _ = Right False
-isUniqueVal (VToken _) _       = Right False
+isUniqueVal v h = case owns v of
+  Plain         => Right False
+  Inline        => Right False
+  Captures      => Right False
+  Writer        => Right False
+  Destination _ => Right False
+  Storage _     => Right False
+  Credit a      => stateAt a h >>= \case
+    Live extra _ => Right (extra == 0)
+    Static _     => Right False
+    Token _ _    => Left (FaultUseAfterFree a)
+    Dead         => Left (FaultUseAfterFree a)
 
 ||| Detach the storage. Only a non-null token carries a payload for
 ||| the instruction to release or transfer to its established projections.
-||| - Unique (`extra == 0`): transitions cell to `CellToken`, yields `VToken (Just a)` (0 allocs).
+||| - Unique (`extra == 0`): transitions cell to `Token`, yields `VToken (Just a)` (0 allocs).
 ||| - Shared (`extra == S k`): decrements `extra` to `k`, leaves original intact, yields `VToken Nothing`.
 ||| - Static or atom: yields `VToken Nothing`.
 public export
-resetCell : Val -> Heap -> Either MachineFault (Val, Heap)
-resetCell (VAtom _ _) h = Right (VToken Nothing, h)
-resetCell (VCell a) h =
-  case lookup a h.cells of
-    Nothing => Left (FaultMissingCell a)
-    Just CellDead => Left (FaultUseAfterFree (AddrCell a))
-    Just (CellToken _ _ _) => Left (FaultUseAfterFree (AddrCell a))
-    Just (CellStatic _ _ _) => Right (VToken Nothing, h)
-    Just (CellLive Z sid cid fs) =>
-      Right (VToken (Just a), { cells := setAssoc a (CellToken sid cid fs) h.cells } h)
-    Just (CellLive (S k) sid cid fs) =>
-      Right (VToken Nothing,
-             { cells := setAssoc a (CellLive k sid cid fs) h.cells
-             , rcOpsCount := S h.rcOpsCount
-             } h)
-resetCell _ _ = Left (FaultMismatch MismatchResetOperand)
+resetCell : Value (TSum sid) -> Heap -> Either MachineFault (Maybe (Addr Cells), Heap)
+resetCell (VPlain _ _ _) h = Right (Nothing, h)
+resetCell (VCell a) h = case stateAt a h of
+  Left err => Left err
+  Right (Live Z (Cell tag fs)) => Right (Just a, put a (Token tag fs) h)
+  Right (Live (S k) c) => Right (Nothing, put a (Live k c) ({ rcOpsCount $= S } h))
+  Right (Static _)     => Right (Nothing, h)
+  Right (Token _ _)    => Left (FaultUseAfterFree a)
+  Right Dead           => Left (FaultUseAfterFree a)
 
-||| Exact structural bound for acyclic heap traversal (zero magic fuel).
-heapBound : Heap -> Nat
-heapBound h = S (length h.cells + length h.arrays + length h.memos + length h.holes)
+-- Only the storage is held. Its old bytes are available for skipped
+-- writes but never carry another credit for the children.
+public export
+tokenPayload : Addr Cells -> Heap -> Either MachineFault (CtorTag, List Field)
+tokenPayload a h = stateAt a h >>= \case
+  Token tag fs => Right (tag, fs)
+  Dead         => Left (FaultUseAfterFree a)
+  Live extra _ => Left (FaultBadFreeCount a (S extra))
+  Static _     => Left (FaultDropStatic a)
 
+public export
 data ValueDropKind = VDFull | VDUniqueDeep | VDUnshare
 
 valueDropToKind : ValueDropKind -> DropKind
@@ -988,594 +558,188 @@ valueDropToKind VDFull       = DropFull
 valueDropToKind VDUniqueDeep = DropUniqueDeep
 valueDropToKind VDUnshare    = DropUnshare
 
-dropTokenVal : DropKind -> Bool -> Val -> Heap -> Either MachineFault Heap
-dropTokenVal _  False (VToken Nothing)  _ = Left FaultDropNullToken
-dropTokenVal _  True  (VToken Nothing)  h = Right h
-dropTokenVal _  _     (VToken (Just a)) h =
-  case lookup a h.cells of
-    Nothing => Left (FaultMissingCell a)
-    Just CellDead => Left (FaultDoubleFree (AddrCell a))
-    Just (CellToken _ _ _) =>
-      Right ({ cells := setAssoc a CellDead h.cells
-             } h)
-    Just (CellLive extra _ _ _) => Left (FaultBadFreeCount (AddrCell a) (S extra))
-    Just (CellStatic _ _ _) => Left (FaultDropStaticCell a)
-dropTokenVal dk _ VUnit            _ = Left (FaultTokenDropKind dk)
-dropTokenVal dk _ (VBool _)        _ = Left (FaultTokenDropKind dk)
-dropTokenVal dk _ (VBits _ _ _)    _ = Left (FaultTokenDropKind dk)
-dropTokenVal dk _ (VF64 _)         _ = Left (FaultTokenDropKind dk)
-dropTokenVal dk _ (VF32 _)         _ = Left (FaultTokenDropKind dk)
-dropTokenVal dk _ (VF16 _)         _ = Left (FaultTokenDropKind dk)
-dropTokenVal dk _ (VBF16 _)        _ = Left (FaultTokenDropKind dk)
-dropTokenVal dk _ (VChar _)        _ = Left (FaultTokenDropKind dk)
-dropTokenVal dk _ (VFin _ _)       _ = Left (FaultTokenDropKind dk)
-dropTokenVal dk _ (VBig _)         _ = Left (FaultTokenDropKind dk)
-dropTokenVal dk _ (VStr _)         _ = Left (FaultTokenDropKind dk)
-dropTokenVal dk _ (VBuilder _)     _ = Left (FaultTokenDropKind dk)
-dropTokenVal dk _ (VAtom _ _)      _ = Left (FaultTokenDropKind dk)
-dropTokenVal dk _ (VCell _)        _ = Left (FaultTokenDropKind dk)
-dropTokenVal dk _ (VArray _ _)     _ = Left (FaultTokenDropKind dk)
-dropTokenVal dk _ (VCaf _)         _ = Left (FaultTokenDropKind dk)
-dropTokenVal dk _ (VHole _)        _ = Left (FaultTokenDropKind dk)
-dropTokenVal dk _ (VMemo _)        _ = Left (FaultTokenDropKind dk)
-dropTokenVal dk _ (VClosure _ _ _) _ = Left (FaultTokenDropKind dk)
-
-slotVal : ArraySlot -> Maybe Val
-slotVal (SlotVal v) = Just v
-slotVal SlotVacated = Nothing
+||| Free the storage that a token holds. Only a nullable token may hold none.
+public export
+dropToken : (nullable : Bool) -> Maybe (Addr Cells) -> Heap -> Either MachineFault Heap
+dropToken nullable Nothing h = if nullable then Right h else Left FaultDropNullToken
+dropToken _ (Just a) h = stateAt a h >>= \case
+  Token _ _    => Right (put a Dead h)
+  Dead         => Left (FaultDoubleFree a)
+  Live extra _ => Left (FaultBadFreeCount a (S extra))
+  Static _     => Left (FaultDropStatic a)
 
 -- Give up one credit: the owners left beside this one, or `Nothing` when it
 -- was the last and the storage goes. A static drop of a unique value was
 -- proved, so it counts no RC operation.
-releaseCredit : ValueDropKind -> HeapAddr -> Nat -> Heap -> Either MachineFault (Maybe Nat, Heap)
+releaseCredit : ValueDropKind -> Addr k -> Nat -> Heap -> Either MachineFault (Maybe Nat, Heap)
 releaseCredit VDUnshare    a Z     _ = Left (FaultUnshareOnUnique a)
 releaseCredit VDUniqueDeep a (S k) _ = Left (FaultBadFreeCount a (S (S k)))
 releaseCredit VDUniqueDeep _ Z     h = Right (Nothing, h)
-releaseCredit VDFull       _ Z     h = Right (Nothing, { rcOpsCount := S h.rcOpsCount } h)
-releaseCredit VDFull       _ (S k) h = Right (Just k, { rcOpsCount := S h.rcOpsCount } h)
-releaseCredit VDUnshare    _ (S k) h = Right (Just k, { rcOpsCount := S h.rcOpsCount } h)
+releaseCredit VDFull       _ Z     h = Right (Nothing, { rcOpsCount $= S } h)
+releaseCredit VDFull       _ (S k) h = Right (Just k, { rcOpsCount $= S } h)
+releaseCredit VDUnshare    _ (S k) h = Right (Just k, { rcOpsCount $= S } h)
 
-dropValBounded : Nat -> DropKind -> Val -> Heap -> Either MachineFault Heap
-dropValueBounded : Nat -> ValueDropKind -> Val -> Heap -> Either MachineFault Heap
-dropListBounded : Nat -> List Val -> Heap -> Either MachineFault Heap
-dropCapsBounded : Nat -> List Val -> Heap -> Either MachineFault Heap
-
-dropListBounded _ [] h = Right h
-dropListBounded bound (v :: vs) h =
-  case dropValBounded bound DropFull v h of
-    Left err => Left err
-    Right h1 => dropListBounded bound vs h1
-
-dropCapsBounded _ [] h = Right h
-dropCapsBounded bound (c :: cs) h =
-  case dropValueBounded bound VDFull c h of
-    Left err => Left err
-    Right h1 => dropCapsBounded bound cs h1
-
-dropValBounded Z _ _ _ = Left FaultOutOfFuel
-dropValBounded (S _) DropToken v h = dropTokenVal DropToken False v h
-dropValBounded (S _) DropMaybeToken v h = dropTokenVal DropMaybeToken True v h
-dropValBounded (S bound) DropFull v h = dropValueBounded bound VDFull v h
-dropValBounded (S bound) DropUniqueDeep v h = dropValueBounded bound VDUniqueDeep v h
-dropValBounded (S bound) DropUnshare v h = dropValueBounded bound VDUnshare v h
-
-dropValueBounded _ dk (VToken _) _ = Left (FaultTokenDropKind (valueDropToKind dk))
--- An inline closure owns its captures but occupies no address. Descend
--- structurally on captures, spending a heap step only on an actual allocation.
-dropValueBounded bound _ (VClosure _ _ caps) h = dropCapsBounded bound caps h
-dropValueBounded bound dk (VCell a) h =
-  case lookup a h.cells of
-    Nothing => Left (FaultMissingCell a)
-    Just CellDead => Left (FaultDoubleFree (AddrCell a))
-    Just (CellToken _ _ _) =>
-      case dk of
-        VDUnshare    => Left (FaultUseAfterFree (AddrCell a))
-        VDFull       => Left (FaultDoubleFree (AddrCell a))
-        VDUniqueDeep => Left (FaultDoubleFree (AddrCell a))
-    Just (CellStatic _ _ _) =>
-      case dk of
-        VDFull       => Right h
-        VDUnshare    => Right h
-        VDUniqueDeep => Left (FaultDropStaticCell a)
-    Just (CellLive extra sid cid fs) => case releaseCredit dk (AddrCell a) extra h of
-      Left err => Left err
-      Right (Nothing, h1) => dropListBounded bound fs ({ cells := setAssoc a CellDead h1.cells } h1)
-      Right (Just k, h1)  => Right ({ cells := setAssoc a (CellLive k sid cid fs) h1.cells } h1)
-dropValueBounded bound dk (VArray a _) h =
-  case lookup a h.arrays of
-    Nothing => Left (FaultMissingArr a)
-    Just ArrDead => Left (FaultDoubleFree (AddrArr a))
-    Just (ArrLive extra slots) => case releaseCredit dk (AddrArr a) extra h of
-      Left err => Left err
-      Right (Nothing, h1) => dropListBounded bound (mapMaybe slotVal slots) ({ arrays := setAssoc a ArrDead h1.arrays } h1)
-      Right (Just k, h1)  => Right ({ arrays := setAssoc a (ArrLive k slots) h1.arrays } h1)
-dropValueBounded bound dk (VMemo a) h =
-  case lookup a h.memos of
-    Nothing => Left (FaultMissingMemo a)
-    Just MemoDead => Left (FaultDoubleFree (AddrMemo a))
-    Just (MemoLive extra payload) => case releaseCredit dk (AddrMemo a) extra h of
-      Left err => Left err
-      Right (Nothing, h1) =>
-        let released = { memos := setAssoc a MemoDead h1.memos } h1
-        in case payload of
-          MemoUneval _ _ caps => dropListBounded bound caps released
-          MemoForced v        => dropValBounded bound DropFull v released
-          MemoEvaluating      => Right released
-      Right (Just k, h1) => Right ({ memos := setAssoc a (MemoLive k payload) h1.memos } h1)
-dropValueBounded bound dk (VHole ha) h =
-  let taken : Either MachineFault Heap
-      taken = case lookup ha h.holes of
-        Nothing => Left (FaultMissingHole ha)
-        Just HoleEmpty => Left (FaultPrematureHoleRead ha)
-        Just HoleTaken => Left (FaultDoubleFree (AddrHole ha))
-        Just (HoleFilled v) => dropValBounded bound DropFull v ({ holes := setAssoc ha HoleTaken h.holes } h)
-  in case dk of
-    VDUnshare    => Left (FaultUnshareOnUnique (AddrHole ha))
-    VDFull       => taken
-    VDUniqueDeep => taken
-dropValueBounded _ _ VUnit h        = Right h
-dropValueBounded _ _ (VBool _) h    = Right h
-dropValueBounded _ _ (VBits _ _ _) h = Right h
-dropValueBounded _ _ (VF64 _) h     = Right h
-dropValueBounded _ _ (VF32 _) h     = Right h
-dropValueBounded _ _ (VF16 _) h     = Right h
-dropValueBounded _ _ (VBF16 _) h    = Right h
-dropValueBounded _ _ (VChar _) h    = Right h
-dropValueBounded _ _ (VFin _ _) h   = Right h
-dropValueBounded _ _ (VBig _) h     = Right h
-dropValueBounded _ _ (VStr _) h     = Right h
-dropValueBounded _ _ (VBuilder _) h = Right h
-dropValueBounded _ _ (VAtom _ _) h  = Right h
-dropValueBounded _ _ (VCaf _) h     = Right h
-
+-- What goes when the object goes. An open field names its destination, whose type a drop never reads.
 public export
-dropVal : DropKind -> Val -> Heap -> Either MachineFault Heap
-dropVal dk v h = dropValBounded (heapBound h) dk v h
+children : {k : Kind} -> Contents k -> List Val
+children (Cell _ fs)        = map (\case Whole v => v; Open a => (THolePtr TUnit ** VHole a)) fs
+children {k = Arrays e} (Slots slots) = mapMaybe (\case SlotVal v => Just (e ** v); SlotVacated => Nothing) slots
+children (Delayed _ _ caps) = caps
+children Forcing            = []
+children {k = Memos t} (Forced v) = [(t ** v)]
+children (Hole v)           = toList v
 
-||| `OpReuse`: overwrites a `CellToken` in place (0 allocs!) or allocates fresh on `NullToken`.
+-- Only a freed object spends a heap step. Captures descend structurally.
+release : Nat -> ValueDropKind -> Val -> Heap -> Either MachineFault Heap
+releaseAll : Nat -> List Val -> Heap -> Either MachineFault Heap
+free : {k : Kind} -> Nat -> Addr k -> Contents k -> Heap -> Either MachineFault Heap
+
+releaseAll _ [] h = Right h
+releaseAll bound (v :: vs) h = release bound VDFull v h >>= releaseAll bound vs
+
+free Z _ _ _ = Left FaultOutOfFuel
+free (S bound) a c h = releaseAll bound (children c) (put a Dead h)
+
+release bound dk v h with (owns v)
+  release _ _ _ h | Plain = Right h
+  release _ _ _ h | Writer = Right h
+  release _ dk _ _ | Storage _ = Left (FaultTokenDropKind (valueDropToKind dk))
+  release bound _ (_ ** VPlain _ _ vs) h | Inline = releaseAll bound vs h
+  release bound _ (_ ** VClosure _ _ vs) h | Captures = releaseAll bound vs h
+  release _ VDUnshare _ _ | Destination a = Left (FaultUnshareOnUnique a)
+  release bound _ _ h | Destination a = stateAt a h >>= \case
+    Live _ (Hole Nothing)  => Left (FaultPrematureHoleRead a)
+    Live _ (Hole (Just v)) => free bound a (Hole (Just v)) h
+    Static _               => Left (FaultDropStatic a)
+    Dead                   => Left (FaultDoubleFree a)
+  release bound dk _ h | Credit a = stateAt a h >>= \case
+    Dead => Left (FaultDoubleFree a)
+    Token _ _ => Left (case dk of VDUnshare => FaultUseAfterFree a; VDFull => FaultDoubleFree a; VDUniqueDeep => FaultDoubleFree a)
+    Static _ => case dk of VDFull => Right h; VDUnshare => Right h; VDUniqueDeep => Left (FaultDropStatic a)
+    Live extra c => releaseCredit dk a extra h >>= \case
+      (Nothing, h1) => free bound a c h1
+      (Just k, h1)  => Right (put a (Live k c) h1)
+
+||| Every free leaves one more dead object, so the table bounds the descent.
 public export
-reuseCell : Val -> CtorTag -> List Val -> Heap -> Either MachineFault (Val, Heap)
-reuseCell (VToken Nothing) tag fs h =
-  let (a, h1) = allocCell tag.sumId tag.ctorId fs h
-  in Right (VCell a, h1)
-reuseCell (VToken (Just a)) tag fs h =
-  case lookup a h.cells of
-    Nothing => Left (FaultMissingCell a)
-    Just CellDead => Left (FaultUseAfterFree (AddrCell a))
-    Just (CellToken _ _ _) =>
-      Right (VCell a, { cells := setAssoc a (CellLive 0 tag.sumId tag.ctorId fs) h.cells } h)
-    Just (CellLive extra _ _ _) => Left (FaultBadFreeCount (AddrCell a) (S extra))
-    Just (CellStatic _ _ _) => Left (FaultDropStaticCell a)
-reuseCell _ _ _ _ = Left (FaultMismatch MismatchReuseNotToken)
+dropVal : ValueDropKind -> Val -> Heap -> Either MachineFault Heap
+dropVal dk v h = release (length h.objects) dk v h
 
--- Only the storage is held. Its old bytes are available for skipped
--- writes but never carry another credit for the children.
-tokenPayload : CellAddr -> Heap -> Either MachineFault (CtorTag, List Val)
-tokenPayload a h = case lookup a h.cells of
-  Just (CellToken s c fs)     => Right (MkCtorTag s c, fs)
-  Nothing                     => Left (FaultMissingCell a)
-  Just CellDead               => Left (FaultUseAfterFree (AddrCell a))
-  Just (CellLive extra _ _ _) => Left (FaultBadFreeCount (AddrCell a) (S extra))
-  Just (CellStatic _ _ _)     => Left (FaultDropStaticCell a)
+||| `OpReuse`: overwrites a `Token` in place (0 allocs!) or allocates fresh on a null token.
+public export
+reuseCell : Maybe (Addr Cells) -> CtorTag -> List Field -> Heap -> Either MachineFault (Addr Cells, Heap)
+reuseCell Nothing tag fs h = Right (allocate (Cell tag fs) h)
+reuseCell (Just a) tag fs h = case tokenPayload a h of
+  Left err => Left err
+  Right _  => Right (a, put a (Live 0 (Cell tag fs)) h)
 
-evalReset : ResetMode -> List Val -> Heap -> Either MachineFault (Val, Heap)
-evalReset ReleaseFields [v] h = do
-  (tok, held) <- resetCell v h
+evalReset : ResetMode -> Value (TSum sid) -> Heap -> Either MachineFault (Value TReuseTok, Heap)
+evalReset ReleaseFields v h = do
+  (tok, detached) <- resetCell v h
   case tok of
-    VToken (Just a) => do
-      (_, fs) <- tokenPayload a held
-      map (tok,) (dropListBounded (heapBound held) fs held)
-    _ => Right (tok, held)
+    Nothing => Right (VToken Nothing, detached)
+    Just a  => do
+      (tag, fs) <- tokenPayload a detached
+      map (VToken tok,) (releaseAll (length detached.objects) (children (Cell tag fs)) detached)
 -- The ownership checker proves slot coverage and provenance, including
 -- projections passed through frames. All were demanded before detaching.
-evalReset (TakeFields sid cid) (v :: _) h = do
-  (tok@(VToken (Just a)), held) <- resetCell v h
-    | _ => Left (FaultMismatch MismatchTakeFieldsUnique)
-  (tag, _) <- tokenPayload a held
-  unless (tag == MkCtorTag sid cid) (Left (FaultMismatch MismatchTakeFieldsCtor))
-  Right (tok, held)
-evalReset _ _ _ = Left (FaultMismatch MismatchResetArity)
+evalReset (TakeFields sid cid) v h = do
+  (Just a, detached) <- resetCell v h | (Nothing, _) => Left FaultMissingToken
+  (tag, _) <- tokenPayload a detached
+  unless (tag == MkCtorTag sid cid) (Left (FaultWrongCell tag))
+  Right (VToken (Just a), detached)
 
 -- A successful expansion consumes one initializer per clear bit before
 -- the last hole across the 64 mask bits and preserves the entire suffix.
-data Expanded : Nat -> Bits64 -> List Val -> List Val -> Type where
-  Spent  : Expanded Z m vs vs
-  Suffix : Expanded k 0 vs vs
+data Expanded : Nat -> Bits64 -> List Val -> List Field -> Type where
+  Spent  : Expanded Z m vs (map Whole vs)
+  Suffix : Expanded k 0 vs (map Whole vs)
   Given  : (0 clear : (m .&. 1 == 0) = True) -> Expanded k (shiftR m 1) vs fs ->
-           Expanded (S k) m (v :: vs) (v :: fs)
+           Expanded (S k) m (v :: vs) (Whole v :: fs)
   Vacant : (0 hole : (m .&. 1 == 0) = False) -> Expanded k (shiftR m 1) vs fs ->
-           Expanded (S k) m vs (VHole a :: fs)
+           Expanded (S k) m vs (Open a :: fs)
 
 record Fields (0 mask : Bits64) (0 inputs : List Val) where
   constructor Filled
-  values : List Val
+  values : List Field
   heap : Heap
   0 aligned : Expanded 64 mask inputs values
 
-expandConFields : (mask : Bits64) -> (vs : List Val) -> Heap -> Either MachineFault (Fields mask vs)
-expandConFields mask vs hp = do
+expandConFields : Site -> (mask : Bits64) -> (vs : List Val) -> Heap -> Either MachineFault (Fields mask vs)
+expandConFields site mask vs hp = do
   (fs ** (hp1, ok)) <- expand 64 mask vs hp
   Right (Filled fs hp1 ok)
   where
     expand : (k : Nat) -> (m : Bits64) -> (vs : List Val) -> Heap ->
-             Either MachineFault (fs : List Val ** (Heap, Expanded k m vs fs))
-    expand Z     _ vs hp' = Right (vs ** (hp', Spent))
-    expand (S _) 0 vs hp' = Right (vs ** (hp', Suffix))
+             Either MachineFault (fs : List Field ** (Heap, Expanded k m vs fs))
+    expand Z     _ vs hp' = Right (map Whole vs ** (hp', Spent))
+    expand (S _) 0 vs hp' = Right (map Whole vs ** (hp', Suffix))
     expand (S k) m vs hp' with (m .&. 1 == 0) proof bit
       _ | False = do
         let (a, hp1) = allocHole hp'
         (fs ** (hp2, ok)) <- expand k (shiftR m 1) vs hp1
-        Right (VHole a :: fs ** (hp2, Vacant bit ok))
+        Right (Open a :: fs ** (hp2, Vacant bit ok))
       _ | True = case vs of
-        [] => Left (FaultMismatch MismatchConHoleMissingInit)
+        [] => Left (FaultIllTyped site)
         v :: rest => do
           (fs ** (hp1, ok)) <- expand k (shiftR m 1) rest hp'
-          Right (v :: fs ** (hp1, Given bit ok))
+          Right (Whole v :: fs ** (hp1, Given bit ok))
 
--- Pure dual-host IEEE-754 binary64 <-> Double bit conversions
-
-e1, e2, e4, e8, e16, e32, e64, e128, e256, e512 : Double
-e1   = 2.0
-e2   = e1 * e1
-e4   = e2 * e2
-e8   = e4 * e4
-e16  = e8 * e8
-e32  = e16 * e16
-e64  = e32 * e32
-e128 = e64 * e64
-e256 = e128 * e128
-e512 = e256 * e256
-
-m1, m2, m4, m8, m16, m32, m64, m128, m256, m512 : Double
-m1   = 0.5
-m2   = m1 * m1
-m4   = m2 * m2
-m8   = m4 * m4
-m16  = m8 * m8
-m32  = m16 * m16
-m64  = m32 * m32
-m128 = m64 * m64
-m256 = m128 * m128
-m512 = m256 * m256
-
-minNormalDouble : Double
-minNormalDouble = m512 * (m256 * m128 * m64 * m32 * m16 * m8 * m4 * m2)
-
-pow2_26, pow2_52 : Double
-pow2_26 = e16 * e8 * e2
-pow2_52 = pow2_26 * pow2_26
-
-scaleDown : (Double, Int) -> Double -> Double -> Int -> (Double, Int)
-scaleDown (v, e) thresh inv k = if v >= thresh then (v * inv, e + k) else (v, e)
-
-scaleUp : (Double, Int) -> Double -> Double -> Int -> (Double, Int)
-scaleUp (v, e) thresh mul k = if v < thresh then (v * mul, e - k) else (v, e)
-
-int52ToBits64 : Double -> Bits64
-int52ToBits64 d =
-  let hiD = floor (d / pow2_26)
-      loD = d - hiD * pow2_26
-      hi : Bits64 = cast {to = Bits64} (the Int (cast hiD))
-      lo : Bits64 = cast {to = Bits64} (the Int (cast loD))
-  in shiftL hi 26 .|. lo
-
-scalePow2 : Double -> Int -> Double
-scalePow2 v e =
-  if e >= 0 then
-    let k : Bits64 = cast e
-        v1 = if (k .&. 1)   /= 0 then v  * e1   else v
-        v2 = if (k .&. 2)   /= 0 then v1 * e2   else v1
-        v3 = if (k .&. 4)   /= 0 then v2 * e4   else v2
-        v4 = if (k .&. 8)   /= 0 then v3 * e8   else v3
-        v5 = if (k .&. 16)  /= 0 then v4 * e16  else v4
-        v6 = if (k .&. 32)  /= 0 then v5 * e32  else v5
-        v7 = if (k .&. 64)  /= 0 then v6 * e64  else v6
-        v8 = if (k .&. 128) /= 0 then v7 * e128 else v7
-        v9 = if (k .&. 256) /= 0 then v8 * e256 else v8
-    in if (k .&. 512) /= 0 then v9 * e512 else v9
-  else
-    let k : Bits64 = cast (negate e)
-        v1 = if (k .&. 512) /= 0 then v  * m512 else v
-        v2 = if (k .&. 256) /= 0 then v1 * m256 else v1
-        v3 = if (k .&. 128) /= 0 then v2 * m128 else v2
-        v4 = if (k .&. 64)  /= 0 then v3 * m64  else v3
-        v5 = if (k .&. 32)  /= 0 then v4 * m32  else v4
-        v6 = if (k .&. 16)  /= 0 then v5 * m16  else v5
-        v7 = if (k .&. 8)   /= 0 then v6 * m8   else v6
-        v8 = if (k .&. 4)   /= 0 then v7 * m4   else v7
-        v9 = if (k .&. 2)   /= 0 then v8 * m2   else v8
-    in if (k .&. 1) /= 0 then v9 * m1 else v9
-
-||| Pure bit-exact IEEE-754 binary64 encoding from `Double`.
-public export
-doubleToF64Bits : Double -> Bits64
-doubleToF64Bits x =
-  if x /= x then f64QuietNaNBits
-  else if x == 0.0 then if (1.0 / x) < 0.0 then f64NegZeroBits else f64PosZeroBits
-  else if (x - x) /= 0.0 then if x > 0.0 then f64PosInfBits else f64NegInfBits
-  else
-    let sign : Bits64 = if x < 0.0 then doubleSignBit else 0
-        ax = abs x
-    in if ax < minNormalDouble
-         then
-           let scaled = ((ax * e512) * e512) * (e32 * e16 * e2)
-           in sign .|. int52ToBits64 scaled
-         else
-           let (norm, ex) =
-                 if ax >= 1.0
-                   then
-                     let s1 = scaleDown (ax, 0) e512 m512 512
-                         s2 = scaleDown s1 e256 m256 256
-                         s3 = scaleDown s2 e128 m128 128
-                         s4 = scaleDown s3 e64 m64 64
-                         s5 = scaleDown s4 e32 m32 32
-                         s6 = scaleDown s5 e16 m16 16
-                         s7 = scaleDown s6 e8 m8 8
-                         s8 = scaleDown s7 e4 m4 4
-                         s9 = scaleDown s8 e2 m2 2
-                     in scaleDown s9 e1 m1 1
-                   else
-                     let s1 = scaleUp (ax, 0) m512 e512 512
-                         s2 = scaleUp s1 m256 e256 256
-                         s3 = scaleUp s2 m128 e128 128
-                         s4 = scaleUp s3 m64 e64 64
-                         s5 = scaleUp s4 m32 e32 32
-                         s6 = scaleUp s5 m16 e16 16
-                         s7 = scaleUp s6 m8 e8 8
-                         s8 = scaleUp s7 m4 e4 4
-                         s9 = scaleUp s8 m2 e2 2
-                         s10 = scaleUp s9 m1 e1 1
-                     in scaleUp s10 1.0 e1 1
-               be : Bits64 = cast {to = Bits64} (ex + 1023)
-               mant = int52ToBits64 ((norm - 1.0) * pow2_52)
-           in sign .|. shiftL be 52 .|. mant
-
-||| Pure bit-exact IEEE-754 binary64 decoding to `Double`.
-public export
-f64BitsToDouble : Bits64 -> Double
-f64BitsToDouble bits =
-  let neg  = (bits .&. doubleSignBit) /= 0
-      expB = shiftR (bits .&. doubleExpMask) 52
-      frac = bits .&. 0x000FFFFFFFFFFFFF
-  in if expB == 0x7FF
-       then if frac /= 0
-              then 0.0 / 0.0
-              else if neg then (-1.0) / 0.0 else 1.0 / 0.0
-       else if expB == 0 && frac == 0
-              then if neg then (-1.0) * 0.0 else 0.0
-       else
-         let fracHi : Double = cast {to = Double} (shiftR frac 26)
-             fracLo : Double = cast {to = Double} (frac .&. 0x3FFFFFF)
-             mant52 : Double = fracHi * pow2_26 + fracLo
-             mag : Double =
-               if expB == 0
-                 then ((mant52 * m512) * m512) * (m32 * m16 * m2)
-                 else scalePow2 (1.0 + mant52 / pow2_52) (cast expB - 1023)
-         in if neg then negate mag else mag
-
-isNaNF64Bits : Bits64 -> Bool
-isNaNF64Bits b = (b .&. doubleMagMask) > doubleExpMask
-
-f64UnOp : (Double -> Double) -> Bits64 -> Bits64
-f64UnOp f a = doubleToF64Bits (f (f64BitsToDouble a))
-
-f64BinOp : (Double -> Double -> Double) -> Bits64 -> Bits64 -> Bits64
-f64BinOp f a b = doubleToF64Bits (f (f64BitsToDouble a) (f64BitsToDouble b))
-
-f64MinBits : Bits64 -> Bits64 -> Bits64
-f64MinBits a b =
-  if isNaNF64Bits a then b
-  else if isNaNF64Bits b then a
-  else let da = f64BitsToDouble a
-           db = f64BitsToDouble b
-       in if da == 0.0 && db == 0.0
-            then if a == f64NegZeroBits || b == f64NegZeroBits then f64NegZeroBits else f64PosZeroBits
-            else if da <= db then a else b
-
-f64MaxBits : Bits64 -> Bits64 -> Bits64
-f64MaxBits a b =
-  if isNaNF64Bits a then b
-  else if isNaNF64Bits b then a
-  else let da = f64BitsToDouble a
-           db = f64BitsToDouble b
-       in if da == 0.0 && db == 0.0
-            then if a == f64PosZeroBits || b == f64PosZeroBits then f64PosZeroBits else f64NegZeroBits
-            else if da >= db then a else b
-
-evalReuse : CtorTag -> ReusePlan -> Val -> List Val -> Heap -> Either MachineFault (Val, Heap)
-evalReuse tag plan tok fs h = do
+evalReuse : Site -> (tag : CtorTag) -> ReusePlan -> Maybe (Addr Cells) -> List Val -> Heap -> Either MachineFault (Value (TSum tag.sumId), Heap)
+evalReuse site tag plan tok vs h = do
   let mask = reuseMask plan
-      holes = reuseHoleMask plan
-  Filled expanded h1 _ <- expandConFields holes fs h
-  fields : List Val <- case tok of
-    VToken Nothing => do
-      when (needsToken plan) (Left (FaultMismatch MismatchReuseNeedsToken))
+  Filled expanded h1 _ <- expandConFields site (reuseHoleMask plan) vs h
+  fields <- case tok of
+    Nothing => do
+      when (needsToken plan) (Left FaultMissingToken)
       Right expanded
-    VToken (Just a) => do
+    Just a => do
       (oldTag, old) <- tokenPayload a h1
       when (mask /= 0 || keepsTag plan) $
-        unless (oldTag == tag && length old == length expanded)
-          (Left (FaultMismatch MismatchReuseCtor))
-      merge mask old expanded
-    _ => Left (FaultMismatch MismatchReuseNotToken)
-  case fields of
-    [] => map (VAtom tag.sumId tag.ctorId,) (dropVal DropMaybeToken tok h1)
-    _ => reuseCell tok tag fields h1
+        unless (oldTag == tag && length old == length expanded) (Left (FaultWrongCell oldTag))
+      Right (merge mask old expanded)
+  case plain tag fields h1 of
+    Just whole => map (VPlain tag.sumId tag.ctorId whole,) (dropToken True tok h1)
+    Nothing    => map (mapFst VCell) (reuseCell tok tag fields h1)
   where
-    merge : Bits64 -> List Val -> List Val -> Either MachineFault (List Val)
-    merge 0 _ xs = Right xs
-    merge bits (prev :: old) (v :: vs) =
-      map ((if (bits .&. 1) == 0 then v else prev) ::) (merge (shiftR bits 1) old vs)
-    merge _ _ _ = Left (FaultMismatch MismatchReuseMask)
+    -- Both spines have one length wherever the mask has a bit.
+    merge : Bits64 -> List Field -> List Field -> List Field
+    merge bits (prev :: old) (v :: new) = (if (bits .&. 1) == 0 then v else prev) :: merge (shiftR bits 1) old new
+    merge _ [] new = new
+    merge _ _ [] = []
 
--- Exact pure ALU, Cast, Guard, and External Runtime evaluation
+-- Guards, crashes and calls of the runtime
 
 public export
 switchValue : Val -> Maybe Integer
-switchValue (VBits w s word) = Just (interpWord w s word)
-switchValue (VBool b) = Just (if b then 1 else 0)
-switchValue (VChar c) = Just (cast (ord c))
-switchValue (VFin _ v) = Just (cast v)
+switchValue (TInt _ _ ** v)   = Just (number v)
+switchValue (TBool ** VBool b) = Just (if b then 1 else 0)
+switchValue (TChar ** VChar c) = Just (cast (ord c))
+switchValue (TFin _ ** VFin _ v) = Just (cast v)
 switchValue _ = Nothing
 
+scalar : Result t -> Either MachineFault (Value t)
+scalar (Exact v)    = Right v
+scalar (Modelled v) = Right v
+scalar (Stuck why)  = Left (FaultScalar why)
+
+||| Whether the condition holds, and the value that the guard passes on.
 public export
-constToVal : ConstVal -> Val
-constToVal CUnit           = VUnit
-constToVal (CBool b)       = VBool b
-constToVal (CBits w s n)   = mkVBits w s n
-constToVal (CF64 bits)     = VF64 bits
-constToVal (CChar c)       = VChar c
-constToVal (CBig n)        = VBig n
-constToVal (CStr s)        = VStr s
-constToVal (CAtom sid cid) = VAtom sid cid
-constToVal (CFin b v)      = VFin b v
-
--- A literal is one scalar operand, never a borrowed cell or a token.
-public export
-literal : Val -> Maybe ConstVal
-literal (VBits w s word) = Just (CBits w s (rawBits word))
-literal (VBool b) = Just (CBool b)
-literal (VChar c) = Just (CChar c)
-literal (VFin b v) = Just (CFin b v)
-literal (VBig n) = Just (CBig n)
-literal (VF64 b) = Just (CF64 b)
-literal _ = Nothing
-
-public export
-literalAlu : AluOp -> List Val -> Maybe ConstVal
-literalAlu op vs = traverse literal vs >>= evalAluConst op
-
-aluFault : AluOp -> List Val -> MachineFault
-aluFault op [_, VBits _ _ b] =
-  if aluRequiresNonZero op && rawBits b == 0
-    then FaultMismatch (MismatchAluDivZero op)
-    else FaultMismatch (MismatchAluOperands op)
-aluFault op _ = FaultMismatch (MismatchAluOperands op)
-
-evalLut4 : {wIdx : Width} -> (wTbl, wDst : Width) -> Signedness -> BitsWord wIdx -> BitsWord wTbl -> Either MachineFault Val
-evalLut4 wTbl wDst sDst idx tbl =
-  let sh = (rawBits idx `mod` 16) * 4
-  in Right (mkVBits wDst sDst (bitShr wTbl Unsigned (rawBits tbl) sh))
-
-evalAluExtra : AluOp -> Ty -> List Val -> Either MachineFault Val
-evalAluExtra AluSqrt  _ [VF64 a] = Right (VF64 (f64UnOp sqrt a))
-evalAluExtra AluSin   _ [VF64 a] = Right (VF64 (f64UnOp sin a))
-evalAluExtra AluCos   _ [VF64 a] = Right (VF64 (f64UnOp cos a))
-evalAluExtra AluTan   _ [VF64 a] = Right (VF64 (f64UnOp tan a))
-evalAluExtra AluASin  _ [VF64 a] = Right (VF64 (f64UnOp asin a))
-evalAluExtra AluACos  _ [VF64 a] = Right (VF64 (f64UnOp acos a))
-evalAluExtra AluATan  _ [VF64 a] = Right (VF64 (f64UnOp atan a))
-evalAluExtra AluExp   _ [VF64 a] = Right (VF64 (f64UnOp exp a))
-evalAluExtra AluLog   _ [VF64 a] = Right (VF64 (f64UnOp log a))
-evalAluExtra AluFloor _ [VF64 a] = Right (VF64 (f64UnOp floor a))
-evalAluExtra AluCeil  _ [VF64 a] = Right (VF64 (f64UnOp ceiling a))
-evalAluExtra AluRecip _ [VF64 a] = Right (VF64 (f64UnOp (1.0 /) a))
-evalAluExtra AluExp2  _ [VF64 a] = Right (VF64 (f64UnOp (pow 2.0) a))
-evalAluExtra AluLog2  _ [VF64 a] = Right (VF64 (f64UnOp (\x => log x / log 2.0) a))
-evalAluExtra AluRsqrt _ [VF64 a] = Right (VF64 (f64UnOp (\x => 1.0 / sqrt x) a))
-evalAluExtra AluFAdd  _ [VF64 a, VF64 b] = Right (VF64 (f64BinOp (+) a b))
-evalAluExtra AluFSub  _ [VF64 a, VF64 b] = Right (VF64 (f64BinOp (-) a b))
-evalAluExtra AluFMul  _ [VF64 a, VF64 b] = Right (VF64 (f64BinOp (*) a b))
-evalAluExtra AluFDiv  _ [VF64 a, VF64 b] = Right (VF64 (f64BinOp (/) a b))
-evalAluExtra AluFPow  _ [VF64 a, VF64 b] = Right (VF64 (f64BinOp pow a b))
-evalAluExtra AluFLt   _ [VF64 a, VF64 b] =
-  Right (VBool (not (isNaNF64Bits a || isNaNF64Bits b) && f64BitsToDouble a < f64BitsToDouble b))
-evalAluExtra AluFLe   _ [VF64 a, VF64 b] =
-  Right (VBool (not (isNaNF64Bits a || isNaNF64Bits b) && f64BitsToDouble a <= f64BitsToDouble b))
-evalAluExtra AluMin   _ [VF64 a, VF64 b] = Right (VF64 (f64MinBits a b))
-evalAluExtra AluMax   _ [VF64 a, VF64 b] = Right (VF64 (f64MaxBits a b))
-evalAluExtra AluFma   _ [VF64 a, VF64 b, VF64 c] =
-  Right (VF64 (cast (fusedBits binary64 (cast a) (cast b) (cast c))))
-evalAluExtra AluFma   _ [VF32 a, VF32 b, VF32 c] = Right (VF32 (cast (fusedBits binary32 (cast a) (cast b) (cast c))))
-evalAluExtra AluFma   _ [VF16 a, VF16 b, VF16 c] = Right (VF16 (cast (fusedBits binary16 (cast a) (cast b) (cast c))))
-evalAluExtra AluFma   _ [VBF16 a, VBF16 b, VBF16 c] = Right (VBF16 (cast (fusedBits bfloat16 (cast a) (cast b) (cast c))))
-evalAluExtra AluLut4 (TInt wDst sDst) [VBits wIdx _ idx, VBits wTbl _ tbl] =
-  if widthBits wIdx <= widthBits wTbl && widthBits wDst <= widthBits wTbl
-    then evalLut4 wTbl wDst sDst idx tbl
-    else Left (FaultMismatch (MismatchAluOperands AluLut4))
-evalAluExtra op _ vs = Left (aluFault op vs)
-
-||| The declared type picks the result width where the operands do not.
-public export
-evalAlu : AluOp -> Ty -> List Val -> Either MachineFault Val
-evalAlu op t vs = case literalAlu op vs of
-  Just c => Right (constToVal c)
-  Nothing => evalAluExtra op t vs
-
--- Storage moves the exact payload, including signed zeros and NaN bits.
-scalarStorage : Ty -> Maybe (Width, Integer -> Val)
-scalarStorage (TInt w s) = Just (w, mkVBits w s)
-scalarStorage TBool = Just (W8, \x => VBool (x `mod` 2 == 1))
-scalarStorage TF64 = Just (W64, VF64 . cast)
-scalarStorage TF32 = Just (W32, VF32 . cast)
-scalarStorage TF16 = Just (W16, VF16 . cast)
-scalarStorage TBF16 = Just (W16, VBF16 . cast)
-scalarStorage _ = Nothing
-
-scalarBits : Val -> Maybe (Ty, Integer)
-scalarBits (VBits w s word) = Just (TInt w s, rawBits word)
-scalarBits (VBool b) = Just (TBool, if b then 1 else 0)
-scalarBits (VF64 x) = Just (TF64, cast x)
-scalarBits (VF32 x) = Just (TF32, cast x)
-scalarBits (VF16 x) = Just (TF16, cast x)
-scalarBits (VBF16 x) = Just (TBF16, cast x)
-scalarBits _ = Nothing
-
-public export
-literalCast : CastOp -> Ty -> Val -> Maybe ConstVal
-literalCast op dst v = do
-  c <- literal v
-  if castTypesOk op (constTy c) dst then evalCastConst op dst c else Nothing
-
--- Storage-only floating formats and runtime float/int conversions.
-evalCastExtra : CastOp -> Ty -> Val -> Either MachineFault Val
-evalCastExtra CastBitcast dst v = case (scalarBits v, scalarStorage dst) of
-  (Just (src, raw), Just (_, decode)) =>
-    if castTypesOk CastBitcast src dst then Right (decode raw)
-    else Left (FaultMismatch MismatchBitcastWidth)
-  _ => Left (FaultMismatch MismatchBitcastScalar)
-evalCastExtra CastSIToFP TF64 (VBits w Signed word) =
-  Right (VF64 (doubleToF64Bits (cast (toSignedWord w word))))
-evalCastExtra CastUIToFP TF64 (VBits _ Unsigned word) =
-  Right (VF64 (doubleToF64Bits (cast (rawBits word))))
-evalCastExtra CastFPToSI (TInt _ Signed) (VF64 b) =
-  if not (isFiniteF64Bits b)
-    then Left (FaultMismatch (MismatchCastNonFinite CastFPToSI))
-    else Left (FaultMismatch (MismatchCastOperands CastFPToSI))
-evalCastExtra CastFPToUI (TInt _ Unsigned) (VF64 b) =
-  if not (isFiniteF64Bits b)
-    then Left (FaultMismatch (MismatchCastNonFinite CastFPToUI))
-    else Left (FaultMismatch (MismatchCastOperands CastFPToUI))
-evalCastExtra op _ _ = Left (FaultMismatch (MismatchCastOperands op))
-
-public export
-evalCast : CastOp -> Ty -> Val -> Either MachineFault Val
-evalCast op dst v = case literalCast op dst v of
-  Just c => Right (constToVal c)
-  Nothing => evalCastExtra op dst v
-
-||| Exhaustive guard condition check over `GuardKind` (zero unsound `_ = True`).
-public export
-checkGuardVal : GuardKind -> List Val -> Either MachineFault Bool
-checkGuardVal GuardNonZero [VBits _ _ word] = Right (rawBits word /= 0)
-checkGuardVal GuardNonZero [VBig n] = Right (n /= 0)
-checkGuardVal GuardInBounds [VBits W64 Signed i, VBits W64 Signed len] =
-  let si = toSignedWord W64 i
-      sl = toSignedWord W64 len
-  in Right (si >= 0 && si < sl)
-checkGuardVal GuardInRange [VBits W64 Signed off, VBits W64 Signed cnt, VBits W64 Signed sz] =
-  let so = toSignedWord W64 off
-      sc = toSignedWord W64 cnt
-      ss = toSignedWord W64 sz
-  in Right (so >= 0 && sc >= 0 && so <= ss && sc <= ss - so)
-checkGuardVal GuardNonEmpty [VStr s] = Right (s /= "")
-checkGuardVal GuardFinite [VF64 bits] = Right (isFiniteF64Bits bits)
-checkGuardVal GuardFitsByte [VBits W64 Signed x] =
-  let sx = toSignedWord W64 x
-  in Right (sx >= 0 && sx < 256)
-checkGuardVal GuardTag [VBits W32 Unsigned actual, VBits W32 Unsigned expected] =
-  Right (actual == expected)
-checkGuardVal gk _ = Left (FaultMismatch (MismatchGuardOperands gk))
+guardHolds : {t : Ty} -> GuardTyping gk cause ts t -> All Value ts -> Either MachineFault (Bool, Value t)
+guardHolds GTNonZero [v] = Right (number v /= 0, v)
+guardHolds GTNonZeroBig [v@(VBig n)] = Right (n /= 0, v)
+guardHolds GTInBounds [v, len] = Right (number v >= 0 && number v < number len, v)
+guardHolds GTInRange [v, count, size] =
+  let off = number v
+      n = number count
+      end = number size
+  in Right (off >= 0 && n >= 0 && off <= end && n <= end - off, v)
+guardHolds GTNonEmpty [v@(VStr s)] = Right (s /= "", v)
+guardHolds GTFinite [v] = case v of
+  VF64 bits => Right (isFiniteF64Bits bits, v)
+  _         => Left (FaultScalar Unmodelled)
+guardHolds GTFitsByte [v] = Right (number v >= 0 && number v < 256, v)
+guardHolds GTTag [v, expected] = Right (number v == number expected, v)
 
 ||| Result of running a UOp function on the checked reference oracle.
 public export
@@ -1599,412 +763,250 @@ stopToOutcome (StopCrashed c l h) = OutCrashed c l h
 stopToOutcome (StopFault f h)     = OutFault f h
 
 public export
-reportCrash : CrashPayload Val -> Loc -> Heap -> EvalStop
-reportCrash (BareCrash cause) loc h =
+reportCrash : UOpId -> CrashPayload Val -> Loc -> Heap -> EvalStop
+reportCrash _ (BareCrash cause) loc h =
   StopCrashed cause loc ({ traceRev := EvCrash cause loc :: h.traceRev } h)
-reportCrash (UserMessage (VStr msg)) loc h =
+reportCrash _ (UserMessage (TStr ** VStr msg)) loc h =
   StopCrashed CrashUserMessage loc ({ traceRev := EvCrashMsg loc msg :: h.traceRev } h)
-reportCrash (UserMessage _) _ h = StopFault (FaultMismatch MismatchCrashOperand) h
-reportCrash (ExitStatus (VBits W64 Signed word)) loc h =
-  let code = toSignedWord W64 word
-  in StopCrashed CrashExitStatusOutOfRange loc ({ traceRev := EvCrashExit loc code :: h.traceRev } h)
-reportCrash (ExitStatus _) _ h = StopFault (FaultMismatch MismatchCrashOperand) h
+reportCrash _ (ExitStatus (TInt W64 Signed ** code)) loc h =
+  StopCrashed CrashExitStatusOutOfRange loc ({ traceRev := EvCrashExit loc (number code) :: h.traceRev } h)
+reportCrash u _ _ h = StopFault (FaultIllTyped (Node u)) h
 
-||| Builtin runtime dispatch: splits by symbol first so wrong arity/operand types
-||| fault with `MismatchExtOperands`, distinct from `FaultUnimplementedExt`.
-evalExtSym : BuiltinSym -> List Val -> Heap -> Either MachineFault (Either Int (Val, Heap))
-evalExtSym SymIoPutStr vs h = case vs of
-  [VStr s] => Right (Right (VUnit, { traceRev := EvStdout s :: h.traceRev } h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymIoPutStr))
-evalExtSym SymIoPutChar vs h = case vs of
-  [VChar c] => Right (Right (VUnit, { traceRev := EvStdout (pack [c]) :: h.traceRev } h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymIoPutChar))
-evalExtSym SymIoPutS vs h = case vs of
-  [VBits W64 Signed n] => Right (Right (VUnit, { traceRev := EvStdout (show (toSignedWord W64 n)) :: h.traceRev } h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymIoPutS))
-evalExtSym SymIoPutU vs h = case vs of
-  [VBits W64 Unsigned n] => Right (Right (VUnit, { traceRev := EvStdout (show (rawBits n)) :: h.traceRev } h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymIoPutU))
-evalExtSym SymIoPutF64 vs h = case vs of
-  [VF64 bits] => Right (Right (VUnit, { traceRev := EvStdout (show (f64BitsToDouble bits)) :: h.traceRev } h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymIoPutF64))
-evalExtSym SymIoPutBig vs h = case vs of
-  [VBig n] => Right (Right (VUnit, { traceRev := EvStdout (show n) :: h.traceRev } h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymIoPutBig))
-evalExtSym SymExit vs _ = case vs of
-  [VBits W8 Unsigned n] => Right (Left (cast (rawBits n)))
-  _ => Left (FaultMismatch (MismatchExtOperands SymExit))
-evalExtSym SymStrFreeze vs h = case vs of
-  [VBuilder s] => Right (Right (VStr s, h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymStrFreeze))
-evalExtSym SymStrConcat ps h = do
-  parts <- traverse (\case VStr s => Right s; _ => Left (FaultMismatch (MismatchExtOperands SymStrConcat))) ps
-  Right (Right (VStr (concat parts), h))
-evalExtSym SymStrPutS vs h = case vs of
-  [VBuilder b, VStr s] => Right (Right (VBuilder (b ++ s), h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymStrPutS))
-evalExtSym SymStrPutC vs h = case vs of
-  [VBuilder b, VChar c] => Right (Right (VBuilder (b ++ pack [c]), h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymStrPutC))
-evalExtSym SymStrPutI vs h = case vs of
-  [VBuilder b, VBits W64 Signed n] => Right (Right (VBuilder (b ++ show (toSignedWord W64 n)), h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymStrPutI))
-evalExtSym SymStrPutU vs h = case vs of
-  [VBuilder b, VBits W64 Unsigned n] => Right (Right (VBuilder (b ++ show (rawBits n)), h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymStrPutU))
-evalExtSym SymStrPutD vs h = case vs of
-  [VBuilder b, VF64 bits] => Right (Right (VBuilder (b ++ show (f64BitsToDouble bits)), h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymStrPutD))
-evalExtSym SymStrPutB vs h = case vs of
-  [VBuilder b, VBig n] => Right (Right (VBuilder (b ++ show n), h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymStrPutB))
-evalExtSym SymStrLength vs h = case vs of
-  [VStr s] => Right (Right (mkVBits W64 Signed (cast (length s)), h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymStrLength))
-evalExtSym SymStrBytesLength vs h = case vs of
-  [VStr s] => Right (Right (mkVBits W64 Signed (cast (utf8ByteLength s)), h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymStrBytesLength))
-evalExtSym SymStrScalarBytes vs h = case vs of
-  [VChar c] => Right (Right (mkVBits W64 Signed (cast (utf8ScalarBytes c)), h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymStrScalarBytes))
-evalExtSym SymStrCmp vs h = case vs of
-  [VStr a, VStr b] =>
-    let r : Integer = if a < b then -1 else if a > b then 1 else 0
-    in Right (Right (mkVBits W32 Signed r, h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymStrCmp))
-evalExtSym SymBigAdd vs h = case vs of
-  [VBig a, VBig b] => Right (Right (VBig (a + b), h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymBigAdd))
-evalExtSym SymBigSub vs h = case vs of
-  [VBig a, VBig b] => Right (Right (VBig (a - b), h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymBigSub))
-evalExtSym SymBigMul vs h = case vs of
-  [VBig a, VBig b] => Right (Right (VBig (a * b), h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymBigMul))
-evalExtSym SymBigNeg vs h = case vs of
-  [VBig a] => Right (Right (VBig (negate a), h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymBigNeg))
-evalExtSym SymBigPred vs h = case vs of
-  [VBig a] => Right (Right (VBig (if a > 0 then a - 1 else 0), h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymBigPred))
-evalExtSym SymBigCmp vs h = case vs of
-  [VBig a, VBig b] =>
-    let r : Integer = if a < b then -1 else if a > b then 1 else 0
-    in Right (Right (mkVBits W32 Signed r, h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymBigCmp))
-evalExtSym SymNatFromBig vs h = case vs of
-  [VBig a] => Right (Right (VBig (if a < 0 then 0 else a), h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymNatFromBig))
-evalExtSym SymBigFromIntS vs h = case vs of
-  [VBits W64 Signed a] => Right (Right (VBig (toSignedWord W64 a), h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymBigFromIntS))
-evalExtSym SymBigFromIntU vs h = case vs of
-  [VBits W64 Unsigned a] => Right (Right (VBig (rawBits a), h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymBigFromIntU))
-evalExtSym SymBigToInt vs h = case vs of
-  [VBig a] => Right (Right (mkVBits W64 Signed a, h))
-  _ => Left (FaultMismatch (MismatchExtOperands SymBigToInt))
-evalExtSym s _ _ = Left (FaultUnimplementedExt (BuiltinCall s))
+data Reply = Prints (Value TStr) | Gives Val | Exits Integer
 
-evalExt : External -> List Val -> Heap -> Either MachineFault (Either Int (Val, Heap))
-evalExt (BuiltinCall s) vs h = evalExtSym s vs h
-evalExt ext@(RustCall _) _ _ = Left (FaultUnimplementedExt ext)
+-- The caller has compared the operands with the symbol's signature.
+builtin : BuiltinSym -> List Val -> Maybe Reply
+builtin SymIoPutStr       [(TStr ** s)] = Just (Prints s)
+builtin SymIoPutChar      [(_ ** VChar c)] = Just (Prints (VStr (pack [c])))
+builtin SymIoPutS         [(TInt _ _ ** n)] = Just (Prints (VStr (show (number n))))
+builtin SymIoPutU         [(TInt _ _ ** n)] = Just (Prints (VStr (show (number n))))
+builtin SymIoPutF64       [(_ ** VF64 x)] = Just (Prints (VStr (show (f64BitsToDouble x))))
+builtin SymIoPutBig       [(_ ** VBig n)] = Just (Prints (VStr (show n)))
+builtin SymExit           [(TInt _ _ ** n)] = Just (Exits (number n))
+builtin SymStrFreeze      [(_ ** VBuilder s)] = Just (Gives (_ ** VStr s))
+builtin SymStrConcat      vs = map (\parts => Gives (_ ** VStr (concat parts))) (traverse (\case (_ ** VStr s) => Just s; _ => Nothing) vs)
+builtin SymStrPutS        [(_ ** VBuilder b), (_ ** VStr s)] = Just (Gives (_ ** VBuilder (b ++ s)))
+builtin SymStrPutC        [(_ ** VBuilder b), (_ ** VChar c)] = Just (Gives (_ ** VBuilder (b ++ pack [c])))
+builtin SymStrPutI        [(_ ** VBuilder b), (TInt _ _ ** n)] = Just (Gives (_ ** VBuilder (b ++ show (number n))))
+builtin SymStrPutU        [(_ ** VBuilder b), (TInt _ _ ** n)] = Just (Gives (_ ** VBuilder (b ++ show (number n))))
+builtin SymStrPutD        [(_ ** VBuilder b), (_ ** VF64 x)] = Just (Gives (_ ** VBuilder (b ++ show (f64BitsToDouble x))))
+builtin SymStrPutB        [(_ ** VBuilder b), (_ ** VBig n)] = Just (Gives (_ ** VBuilder (b ++ show n)))
+builtin SymStrLength      [(_ ** VStr s)] = Just (Gives (mkVBits W64 Signed (cast (length s))))
+builtin SymStrBytesLength [(_ ** VStr s)] = Just (Gives (mkVBits W64 Signed (cast (utf8ByteLength s))))
+builtin SymStrScalarBytes [(_ ** VChar c)] = Just (Gives (mkVBits W64 Signed (cast (utf8ScalarBytes c))))
+builtin SymStrCmp         [(_ ** VStr a), (_ ** VStr b)] = Just (Gives (mkVBits W32 Signed (if a < b then -1 else if a > b then 1 else 0)))
+builtin SymBigAdd         [(_ ** VBig a), (_ ** VBig b)] = Just (Gives (_ ** VBig (a + b)))
+builtin SymBigSub         [(_ ** VBig a), (_ ** VBig b)] = Just (Gives (_ ** VBig (a - b)))
+builtin SymBigMul         [(_ ** VBig a), (_ ** VBig b)] = Just (Gives (_ ** VBig (a * b)))
+builtin SymBigNeg         [(_ ** VBig a)] = Just (Gives (_ ** VBig (negate a)))
+builtin SymBigPred        [(_ ** VBig a)] = Just (Gives (_ ** VBig (if a > 0 then a - 1 else 0)))
+builtin SymBigCmp         [(_ ** VBig a), (_ ** VBig b)] = Just (Gives (mkVBits W32 Signed (if a < b then -1 else if a > b then 1 else 0)))
+builtin SymNatFromBig     [(_ ** VBig a)] = Just (Gives (_ ** VBig (max 0 a)))
+builtin SymBigFromIntS    [(TInt _ _ ** n)] = Just (Gives (_ ** VBig (number n)))
+builtin SymBigFromIntU    [(TInt _ _ ** n)] = Just (Gives (_ ** VBig (number n)))
+builtin SymBigToInt       [(_ ** VBig n)] = Just (Gives (mkVBits W64 Signed n))
+builtin _ _ = Nothing
 
-public export
-evalAcOp : AcOp -> Val -> Val -> Either MachineFault Val
-evalAcOp op (VBits w1 s1 a) (VBits w2 s2 b) =
-  case (decEqWidth w1 w2, decEqSignedness s1 s2) of
-    (Yes Refl, Yes Refl) =>
-      let ra = rawBits a
-          rb = rawBits b
-      in Right $ case op of
-        AcAdd => mkVBits w1 s1 (bitAdd w1 ra rb)
-        AcMul => mkVBits w1 s1 (bitMul w1 ra rb)
-        AcMin => mkVBits w1 s1 (bitMin w1 s1 ra rb)
-        AcMax => mkVBits w1 s1 (bitMax w1 s1 ra rb)
-        AcAnd => mkVBits w1 s1 (bitAnd w1 ra rb)
-        AcOr  => mkVBits w1 s1 (bitOr  w1 ra rb)
-        AcXor => mkVBits w1 s1 (bitXor w1 ra rb)
-    _ => Left (FaultMismatch (MismatchAcOp op))
-evalAcOp AcAnd (VBool a) (VBool b) = Right (VBool (a && b))
-evalAcOp AcOr  (VBool a) (VBool b) = Right (VBool (a || b))
-evalAcOp AcXor (VBool a) (VBool b) = Right (VBool (a /= b))
-evalAcOp AcAdd (VF64 a)  (VF64 b)  = Right (VF64 (f64BinOp (+) a b))
-evalAcOp AcMul (VF64 a)  (VF64 b)  = Right (VF64 (f64BinOp (*) a b))
-evalAcOp AcMin (VF64 a)  (VF64 b)  = Right (VF64 (f64MinBits a b))
-evalAcOp AcMax (VF64 a)  (VF64 b)  = Right (VF64 (f64MaxBits a b))
-evalAcOp op _ _ = Left (FaultMismatch (MismatchAcOp op))
+||| The numbers of a coordinate or a shape.
+indices : List Val -> Maybe (List Integer)
+indices [] = Just []
+indices ((TInt W64 Signed ** i) :: vs) = map (number i ::) (indices vs)
+indices _ = Nothing
 
-liveSlots : ArrAddr -> Heap -> Either MachineFault (Nat, List ArraySlot)
-liveSlots a h = case lookup a h.arrays of
-  Just (ArrLive extra slots) => Right (extra, slots)
-  Just ArrDead => Left (FaultUseAfterFree (AddrArr a))
-  Nothing => Left (FaultMissingArr a)
+-- The payload of a scalar in storage, signed zeros and NaN bits included.
+scalarStorage : (t : Ty) -> Maybe (Width, Value t -> Integer, Integer -> Value t)
+scalarStorage (TInt w s) = Just (w, (\(VBits _ _ x) => rawBits x), word w s)
+scalarStorage TBool = Just (W8, (\(VBool b) => if b then 1 else 0), \x => VBool (x `mod` 2 == 1))
+scalarStorage TF64 = Just (W64, (\(VF64 x) => cast x), VF64 . cast)
+scalarStorage TF32 = Just (W32, (\(VF32 x) => cast x), VF32 . cast)
+scalarStorage TF16 = Just (W16, (\(VF16 x) => cast x), VF16 . cast)
+scalarStorage TBF16 = Just (W16, (\(VBF16 x) => cast x), VBF16 . cast)
+scalarStorage _ = Nothing
 
-readArraySlot : ArrAddr -> Integer -> Heap -> Either MachineFault Val
-readArraySlot a si h = do
-  (_, slots) <- liveSlots a h
-  when (si < 0) (Left (FaultOutOfBounds a si))
-  case listGet (cast si) slots of
-    Just (SlotVal v) => Right v
-    Just SlotVacated => Left (FaultVacatedSlotRead a (cast si))
-    Nothing => Left (FaultOutOfBounds a si)
-
-asIndex : Val -> Either MachineFault Integer
-asIndex (VBits W64 Signed word) = Right (toSignedWord W64 word)
-asIndex _ = Left (FaultMismatch MismatchExpectedIndex)
-
--- SlotVacated denotes the temporary transfer in an update. No allocator
--- publishes a vacated slot, even for an unsupported machine scalar.
-zeroElement : Ty -> Either MachineFault Val
-zeroElement TBuffer = Right (mkVBits W8 Unsigned 0)
-zeroElement (TLArray _ TUnit) = Right VUnit
-zeroElement (TLArray _ TChar) = Right (VChar (chr 0))
-zeroElement (TLArray _ (TFin b)) = Right (VFin b 0)
-zeroElement (TLArray _ t) = case scalarStorage t of
-  Just (_, decode) => Right (decode 0)
-  Nothing => Left (FaultMismatch (MismatchZeroElement t))
-zeroElement t = Left (FaultMismatch (MismatchInvalidAlloc t))
-
-slotAccess : ArrAddr -> Integer -> BufferAccess Val -> Heap -> Either MachineFault (Val, Heap)
-slotAccess a i access h =
-  if i < 0 then Left (FaultOutOfBounds a i)
-  else case access.action of
-    ReadCell => map (, h) (readArraySlot a i h)
-    WriteCell val => do
-      -- Retain even on self-assignment. Only exchange moves the old owner out.
-      let managed = isManagedTy access.elementTy
-      held <- if managed then dupVal val h else Right h
-      (extra, slots) <- liveSlots a held
-      Just updated <- pure (listSet (cast i) (SlotVal val) slots)
-        | Nothing => Left (FaultOutOfBounds a i)
-      let stored = { arrays := setAssoc a (ArrLive extra updated) held.arrays } held
-      case (if managed then listGet (cast i) slots else Nothing) of
-        Just (SlotVal old) => map (VUnit,) (dropVal DropFull old stored)
-        _ => Right (VUnit, stored)
-    ExchangeCell _ _ val => exchangeSlot h a (cast i) val
+zeroElement : (t : Ty) -> Either MachineFault (Value t)
+zeroElement TUnit = Right VUnit
+zeroElement TChar = Right (VChar (chr 0))
+zeroElement (TFin b) = Right (VFin b 0)
+zeroElement t = maybe (Left (FaultScalar Unmodelled)) (\(_, _, decode) => Right (decode 0)) (scalarStorage t)
 
 -- The byte span is validated as a whole before replacing any of it.
 -- Byte zero always holds the low bits, even at an unaligned address.
-byteAccess : ArrAddr -> Integer -> Ty -> BufferAction Val -> Heap -> Either MachineFault (Val, Heap)
-byteAccess a i t action h = do
-  Just (w, decode) <- pure (scalarStorage t)
-    | Nothing => Left (FaultMismatch (MismatchBufferScalar t))
-  let byteCount = widthBits w `div` 8
-  (extra, slots) <- liveSlots a h
-  when (i < 0) (Left (FaultOutOfBounds a i))
-  let (before, rest) = splitAt (cast i) slots
-  let (bytes, after) = splitAt byteCount rest
-  unless (length bytes == byteCount) (Left (FaultOutOfBounds a i))
-  case action of
-    ReadCell => do
-      raw <- readLE bytes
-      Right (decode raw, h)
-    WriteCell v => do
-      Just (ty, raw) <- pure (scalarBits v)
-        | Nothing => Left (FaultMismatch MismatchBufferPayload)
-      unless (ty == t) (Left (FaultMismatch MismatchBufferPayloadTy))
-      let updated = before ++ writeLE w raw ++ after
-      Right (VUnit, { arrays := setAssoc a (ArrLive extra updated) h.arrays } h)
-    ExchangeCell _ _ _ => Left (FaultMismatch MismatchByteExchange)
+bytesAt : Addr (Arrays (TInt W8 Unsigned)) -> Integer -> Width -> Heap ->
+          Either MachineFault (List (ArraySlot (TInt W8 Unsigned)), List (ArraySlot (TInt W8 Unsigned)) -> Heap)
+bytesAt a i w h = do
+  (Slots slots, replace) <- contents a h
+  let count = widthBits w `div` 8
+      (before, rest) = splitAt (cast i) slots
+      (bytes, after) = splitAt count rest
+  unless (i >= 0 && length bytes == count) (Left (FaultOutOfBounds a i))
+  Right (bytes, \new => replace (Slots (before ++ new ++ after)))
+
+readLE : Addr (Arrays (TInt W8 Unsigned)) -> Integer -> List (ArraySlot (TInt W8 Unsigned)) -> Either MachineFault Integer
+readLE _ _ [] = Right 0
+readLE a i (SlotVacated :: _) = Left (FaultVacatedSlotRead a i)
+readLE a i (SlotVal v :: rest) = map (\high => number v + 256 * high) (readLE a (i + 1) rest)
+
+writeLE : Nat -> Integer -> List (ArraySlot (TInt W8 Unsigned))
+writeLE Z _ = []
+writeLE (S k) x = SlotVal (word W8 Unsigned x) :: writeLE k (x `div` 256)
+
+readBytes : Addr (Arrays (TInt W8 Unsigned)) -> Integer -> (t : Ty) -> Heap -> Either MachineFault (Value t, Heap)
+readBytes a i t h = do
+  let Just (w, _, decode) = scalarStorage t | Nothing => Left (FaultScalar Unmodelled)
+  raw <- bytesAt a i w h >>= readLE a i . fst
+  Right (decode raw, h)
+
+writeBytes : {t : Ty} -> Addr (Arrays (TInt W8 Unsigned)) -> Integer -> Value t -> Heap -> Either MachineFault Heap
+writeBytes a i v h = do
+  let Just (w, encode, _) = scalarStorage t | Nothing => Left (FaultScalar Unmodelled)
+  map (\(_, replace) => replace (writeLE (widthBits w `div` 8) (encode v))) (bytesAt a i w h)
+
+||| The slot that the first operands name, and the operands after them.
+slotNamed : List Val -> Maybe ((e : Ty ** (Addr (Arrays e), Integer)), List Val)
+slotNamed ((TIORef e ** VArray OfRef a) :: rest) = Just ((e ** (a, 0)), rest)
+slotNamed ((TLArray 1 e ** VArray OfArray a) :: (TInt W64 Signed ** i) :: rest) = Just ((e ** (a, number i)), rest)
+slotNamed ((TIOArray e ** VArray OfShared a) :: (TInt W64 Signed ** i) :: rest) = Just ((e ** (a, number i)), rest)
+slotNamed _ = Nothing
+
+-- Retain even on self-assignment. Only exchange moves the old owner out.
+storeSlot : {e : Ty} -> Addr (Arrays e) -> Integer -> Value e -> Heap -> Either MachineFault Heap
+storeSlot a i v h = do
+  (old, replace) <- dupVal (e ** v) h >>= slotAt a i
+  case old of
+    SlotVal prev => dropVal VDFull (e ** prev) (replace (SlotVal v))
+    SlotVacated  => Right (replace (SlotVal v))
+
+||| Each extent with its stride in a dense array, the last axis fastest.
+dense : Vect n Integer -> Vect n (Integer, Integer)
+dense extents = snd (go extents)
   where
-    readLE : List ArraySlot -> Either MachineFault Integer
-    readLE [] = Right 0
-    readLE (SlotVal (VBits W8 Unsigned word) :: xs) = do
-      high <- readLE xs
-      Right (rawBits word + 256 * high)
-    readLE _ = Left (FaultMismatch MismatchByteStorage)
+    go : Vect k Integer -> (Integer, Vect k (Integer, Integer))
+    go [] = (1, [])
+    go (n :: ns) = let (stride, axes) = go ns in (stride * n, (n, stride) :: axes)
 
-    writeByte : Integer -> ArraySlot
-    writeByte x = SlotVal (mkVBits W8 Unsigned x)
+located : {e : Ty} -> Addr (Arrays e) -> Integer -> Vect n (Integer, Integer) -> Vect n Integer -> Either MachineFault Integer
+located a at [] [] = Right at
+located a at ((n, stride) :: axes) (i :: is) =
+  if i < 0 || i >= n then Left (FaultOutOfBounds a i) else located a (at + i * stride) axes is
 
-    writeLE : Width -> Integer -> List ArraySlot
-    writeLE W8  x = [writeByte x]
-    writeLE W16 x = [writeByte x, writeByte (x `div` 256)]
-    writeLE W32 x = [writeByte x, writeByte (x `div` 256), writeByte (x `div` 65536), writeByte (x `div` 16777216)]
-    writeLE W64 x =
-      let lo = x `mod` 4294967296
-          hi = x `div` 4294967296
-      in [writeByte lo, writeByte (lo `div` 256), writeByte (lo `div` 65536), writeByte (lo `div` 16777216),
-          writeByte hi, writeByte (hi `div` 256), writeByte (hi `div` 65536), writeByte (hi `div` 16777216)]
+evalTagVal : Value (TSum sid) -> Heap -> Either MachineFault Nat
+evalTagVal (VPlain _ cid _) _ = Right cid
+evalTagVal (VCell a) h = map (\(Cell tag _, _) => tag.ctorId) (contents a h)
 
-evalAccess : BufferAccess Val -> Heap -> Either MachineFault (Val, Heap)
-evalAccess access h = case access.address of
-  ExtentOf (VArray a LinearStorage) => do
-    (_, slots) <- liveSlots a h
-    Right (mkVBits W64 Signed (cast (length slots)), h)
-  ExtentOf _ => Left (FaultMismatch MismatchLinearStorage)
-  RefCell (VArray a LinearStorage) => slotAccess a 0 access h
-  RefCell (VCaf a) => slotAccess a 0 access h
-  RefCell _ => Left (FaultMismatch MismatchLinearStorage)
-  LinearSlot (VArray a LinearStorage) idx => indexed a idx
-  LinearSlot _ _ => Left (FaultMismatch MismatchLinearStorage)
-  IOSlot (VArray a LinearStorage) idx => indexed a idx
-  IOSlot _ _ => Left (FaultMismatch MismatchLinearStorage)
-  ByteOffset (VArray a LinearStorage) idx => do
-    i <- asIndex idx
-    byteAccess a i access.elementTy access.action h
-  ByteOffset _ _ => Left (FaultMismatch MismatchLinearStorage)
-  where
-    indexed : ArrAddr -> Val -> Either MachineFault (Val, Heap)
-    indexed a idx = do
-      i <- asIndex idx
-      slotAccess a i access h
-
-denseShape : List Integer -> ArrayLayout
-denseShape es = Strided 0 (snd (foldl step (1, []) (reverse es)))
-  where
-    step : (Integer, List (Integer, Integer)) -> Integer -> (Integer, List (Integer, Integer))
-    step (stride, axes) extent = (stride * extent, (extent, stride) :: axes)
-
-evalArrayIndexVal : Val -> List Val -> Heap -> Either MachineFault Val
-evalArrayIndexVal (VArray a LinearStorage) [i] h = do
-  idx <- asIndex i
-  readArraySlot a idx h
-evalArrayIndexVal (VArray a (Strided off axes)) indices h = do
-  lin <- locate off axes indices
-  readArraySlot a lin h
-  where
-    locate : Integer -> List (Integer, Integer) -> List Val -> Either MachineFault Integer
-    locate acc [] [] = Right acc
-    locate acc ((e, stride) :: ds) (v :: vs) = do
-      i <- asIndex v
-      if i < 0 || i >= e then Left (FaultOutOfBounds a i) else locate (acc + i * stride) ds vs
-    locate _ _ _ = Left (FaultMismatch MismatchArrayIndexRank)
-evalArrayIndexVal _ _ _ = Left (FaultMismatch MismatchArrayIndexTarget)
-
-evalArrayViewVal : Val -> Val -> List Val -> List Val -> Either MachineFault Val
-evalArrayViewVal (VArray a layout) start extVs strVs = do
-  offset <- asIndex start
-  exts <- traverse asIndex extVs
-  strides <- traverse asIndex strVs
-  unless (length exts == length strides) (Left (FaultMismatch MismatchArrayViewAxes))
-  let origin = case layout of LinearStorage => 0; Strided off _ => off
-  Right (VArray a (Strided (origin + offset) (zip exts strides)))
-evalArrayViewVal _ _ _ _ = Left (FaultMismatch MismatchArrayViewTarget)
-
-evalTagVal : Val -> Heap -> Either MachineFault Val
-evalTagVal (VAtom _ cid) _ = Right (mkVBits W32 Unsigned (cast cid))
-evalTagVal (VCell a) h =
-  case lookup a h.cells of
-    Just (CellLive _ _ cid _) => Right (mkVBits W32 Unsigned (cast cid))
-    Just (CellStatic _ cid _) => Right (mkVBits W32 Unsigned (cast cid))
-    Just CellDead => Left (FaultUseAfterFree (AddrCell a))
-    Just (CellToken _ _ _) => Left (FaultUseAfterFree (AddrCell a))
-    Nothing => Left (FaultMissingCell a)
-evalTagVal _ _ = Left (FaultMismatch MismatchTagTarget)
-
-evalFieldVal : Nat -> Val -> Heap -> Either MachineFault Val
-evalFieldVal idx (VCell a) h =
-  case lookup a h.cells of
-    Just (CellLive _ _ _ fs) =>
-      case listGet idx fs of
-        Just (VHole ha) => peekHole ha h
-        Just fv         => Right fv
-        Nothing         => Left (FaultFieldOutOfBounds a idx)
-    Just (CellStatic _ _ fs) =>
-      case listGet idx fs of
-        Just fv => Right fv
-        Nothing => Left (FaultFieldOutOfBounds a idx)
-    Just CellDead => Left (FaultUseAfterFree (AddrCell a))
-    Just (CellToken _ _ _) => Left (FaultUseAfterFree (AddrCell a))
-    Nothing => Left (FaultMissingCell a)
-evalFieldVal _ _ _ = Left (FaultMismatch MismatchFieldTarget)
+fieldOf : Nat -> Value (TSum sid) -> Heap -> Either MachineFault Field
+fieldOf idx v h = do
+  fs <- case v of
+    VPlain _ _ vs => Right (map Whole vs)
+    VCell a       => map (\(Cell _ fs, _) => fs) (contents a h)
+  maybe (Left (FaultFieldOutOfBounds idx)) Right (listGet idx fs)
 
 frameTop : List EvalFrame -> Integer
 frameTop [] = 0
 frameTop (f :: _) = f.endByte
 
 -- A tag can be read at top minus one word or written at base plus offset.
-frameField : Integer -> FrameOff -> List EvalFrame -> Either MachineFault (EvalFrame, List EvalFrame, FrameOff)
+frameField : Integer -> Nat -> List EvalFrame -> Either MachineFault (EvalFrame, List EvalFrame, Integer)
 frameField _ _ [] = Left FaultFrameUnderflow
-frameField ptr off@(MkFrameOff rawOff) (f :: rest) =
-  let addr = ptr + cast rawOff
+frameField ptr off (f :: rest) =
+  let addr = ptr + cast off
       base = frameTop rest
   in if addr >= base && addr < f.endByte
-       then Right (f, rest, MkFrameOff (cast (addr - base)))
-       else Left (FaultFrameOutOfBounds off)
+       then Right (f, rest, addr - base)
+       else Left (FaultFrameOutOfBounds (cast off))
 
-evalFrameOp : FrameKind -> Nat -> Ty -> List Val -> Heap -> Either MachineFault (Val, Heap)
-evalFrameOp fk n ty vs h = do
-  Just op <- pure (frameAccess address fk n ty vs)
-    | Nothing => Left (FaultMismatch (MismatchFrameOperands fk))
-  case op of
-    FrameEnter bytes =>
-      let base = frameTop h.frames
-          fresh = MkEvalFrame (base + cast bytes) []
-      in Right (mkVBits W64 Signed base, { frames := fresh :: h.frames } h)
-    FrameCursor => Right (mkVBits W64 Signed (frameTop h.frames), h)
-    FrameLeave bytes => case h.frames of
-      [] => Left FaultFrameUnderflow
-      f :: rest => if f.endByte == frameTop rest + cast bytes
-                     then Right (VUnit, { frames := rest } h)
-                     else Left (FaultMismatch MismatchFramePopSize)
-    FrameRead ptr off => do
-      (f, _, slot) <- frameField ptr (MkFrameOff off) h.frames
-      Just v <- pure (lookup slot f.fields) | Nothing => Left (FaultUninitializedFrame slot)
-      Right (v, h)
-    FrameWrite ptr off v => do
-      (f, rest, slot) <- frameField ptr (MkFrameOff off) h.frames
-      let updated = { fields := setAssoc slot v f.fields } f
-      Right (VUnit, { frames := updated :: rest } h)
-  where
-    address : Val -> Maybe Integer
-    address (VBits W64 Signed ptr) = Just (toSignedWord W64 ptr)
-    address _ = Nothing
+evalFrameOp : FrameAccess Integer Val kind vs -> Heap -> Either MachineFault (Val, Heap)
+evalFrameOp op h = case op of
+  FrameEnter bytes =>
+    let base = frameTop h.frames
+        fresh = MkEvalFrame (base + cast bytes) []
+    in Right (mkVBits W64 Signed base, { frames := fresh :: h.frames } h)
+  FrameCursor => Right (mkVBits W64 Signed (frameTop h.frames), h)
+  FrameLeave bytes => case h.frames of
+    [] => Left FaultFrameUnderflow
+    f :: rest => if f.endByte == frameTop rest + cast bytes
+                   then Right ((TUnit ** VUnit), { frames := rest } h)
+                   else Left (FaultFrameOutOfBounds (cast bytes))
+  FrameRead ptr off => do
+    (f, _, slot) <- frameField ptr off h.frames
+    Just v <- pure (lookup slot f.fields) | Nothing => Left (FaultUninitializedFrame slot)
+    Right (v, h)
+  FrameWrite ptr off v => do
+    (f, rest, slot) <- frameField ptr off h.frames
+    let updated = { fields := setAssoc slot v f.fields } f
+    Right ((TUnit ** VUnit), { frames := updated :: rest } h)
+
+frameWord : Val -> Maybe Integer
+frameWord (TInt W64 Signed ** ptr) = Just (number ptr)
+frameWord _ = Nothing
+
+typed : (vs : List Val) -> All Value (map DPair.fst vs)
+typed [] = []
+typed ((_ ** v) :: vs) = v :: typed vs
 
 -- Only admitted scalar recipes can be evaluated on demand. Reading
 -- storage belongs to the statement below that establishes the result.
 public export
-evalPureNode : UOpNode -> List Val -> Either MachineFault Val
-evalPureNode nd vs = case nd.instr of
+evalPure : UOpId -> (t : Ty) -> Instruction -> List Val -> Either MachineFault (Value t)
+evalPure uid t instr vs = case instr of
   InstConst c => case vs of
-    [] => Right (constToVal c)
-    _ :: _ => unavailable
-  InstAlu aop => evalAlu aop nd.ty vs
-  InstCast cop => case vs of
-    [v] => evalCast cop nd.ty v
-    _   => Left (FaultMismatch (MismatchCastOperands cop))
+    [] => found t (Node uid) (constTy c ** constant c)
+    _  => illTyped
+  InstAlu op => case decideAluTyping op (map DPair.fst vs) t of
+    Just ty => scalar (scalarAlu ty (typed vs))
+    Nothing => illTyped
+  InstCast op => case vs of
+    [(a ** v)] => case decideCastTyping op a t of
+      Just ty => scalar (scalarCast ty v)
+      Nothing => illTyped
+    _ => illTyped
   InstWhere => case vs of
-    [VBool c, vt, vf] => Right (if c then vt else vf)
-    _ => Left (FaultMismatch MismatchExpectedBool)
-  InstGuard _ _ _    => unavailable
-  InstSwitch _ _     => unavailable
-  InstCon _ _ _      => unavailable
-  InstField _ _ _    => unavailable
-  InstTag            => unavailable
-  InstLambda _ _     => unavailable
-  InstApply          => unavailable
-  InstMemoDelay _ _  => unavailable
-  InstMemoForce _    => unavailable
-  InstArrayBuild _ _ => unavailable
-  InstArrayIndex     => unavailable
-  InstArrayView _    => unavailable
-  InstRange _ _      => unavailable
-  InstReduce _ _ _   => unavailable
-  InstSync _      => unavailable
-  InstAlloc _        => unavailable
-  InstLoad           => unavailable
-  InstStore          => unavailable
-  InstExchange _ _   => unavailable
-  InstArrayUpdate _  => unavailable
-  InstShuffle _      => unavailable
-  InstDup            => unavailable
-  InstDrop _         => unavailable
-  InstIsUnique       => unavailable
-  InstReset _        => unavailable
-  InstReuse _ _ _    => unavailable
-  InstHole _         => unavailable
-  InstFrameOp _ _    => unavailable
-  InstCall _         => unavailable
-  InstTailCall _     => unavailable
-  InstExtCall _      => unavailable
-  InstReturn         => unavailable
-  InstJump _         => unavailable
-  InstCrash _ _      => unavailable
+    [(TBool ** VBool c), yes, no] => do
+      a <- found t (Node uid) yes
+      b <- found t (Node uid) no
+      Right (if c then a else b)
+    _ => illTyped
+  InstGuard _ _ _    => misplaced
+  InstSwitch _ _     => misplaced
+  InstCon _ _ _      => misplaced
+  InstField _ _ _    => misplaced
+  InstTag            => misplaced
+  InstLambda _ _     => misplaced
+  InstApply          => misplaced
+  InstMemoDelay _ _  => misplaced
+  InstMemoForce _    => misplaced
+  InstArrayBuild _ _ => misplaced
+  InstArrayIndex     => misplaced
+  InstArrayView _    => misplaced
+  InstRange _ _      => misplaced
+  InstReduce _ _ _   => misplaced
+  InstSync _         => misplaced
+  InstAlloc _        => misplaced
+  InstLoad           => misplaced
+  InstStore          => misplaced
+  InstExchange _ _   => misplaced
+  InstArrayUpdate _  => misplaced
+  InstShuffle _      => misplaced
+  InstDup            => misplaced
+  InstDrop _         => misplaced
+  InstIsUnique       => misplaced
+  InstReset _        => misplaced
+  InstReuse _ _ _    => misplaced
+  InstHole _         => misplaced
+  InstFrameOp _ _    => misplaced
+  InstCall _         => misplaced
+  InstTailCall _     => misplaced
+  InstExtCall _      => misplaced
+  InstReturn         => misplaced
+  InstJump _         => misplaced
+  InstCrash _ _      => misplaced
   where
-    unavailable : Either MachineFault Val
-    unavailable = Left (FaultMismatch (MismatchUnavailableNode nd.nodeId))
+    illTyped, misplaced : Either MachineFault (Value t)
+    illTyped = Left (FaultIllTyped (Node uid))
+    misplaced = Left (FaultMisplaced (instructionOp instr))
+
+public export
+evalPureNode : (nd : UOpNode) -> List Val -> Either MachineFault (Value nd.ty)
+evalPureNode nd = evalPure nd.nodeId nd.ty nd.instr
 
 -- Flat Arena Evaluator (`runFn` / `runFnChecked`)
 
@@ -2013,14 +1015,15 @@ ValEnv : Type
 ValEnv = List (UOpId, Definition, Val)
 
 public export
-setVal : UOpNode -> Val -> ValEnv -> ValEnv
-setVal n v env = (n.nodeId, Result n, v) :: env
+setVal : (n : UOpNode) -> Value n.ty -> ValEnv -> ValEnv
+setVal n v env = (n.nodeId, Result n, (n.ty ** v)) :: env
 
 public export
-bindParams : RegionId -> List BlockArg -> List Val -> ValEnv -> Maybe ValEnv
-bindParams _ [] [] env = Just env
-bindParams r (p :: ps) (v :: vs) env = bindParams r ps vs ((p.argId, Argument r p, v) :: env)
-bindParams _ _ _ _ = Nothing
+bindParams : RegionId -> List BlockArg -> List Val -> ValEnv -> Either MachineFault ValEnv
+bindParams _ [] [] env = Right env
+bindParams r (p :: ps) (v :: vs) env =
+  found p.argTy (Entering r) v >>= \x => bindParams r ps vs ((p.argId, Argument r p, (p.argTy ** x)) :: env)
+bindParams r _ _ _ = Left (FaultIllTyped (Entering r))
 
 -- Fastest axis first. An empty axis list visits the scalar coordinate
 -- once. A nonpositive extent anywhere visits no coordinate at all.
@@ -2047,20 +1050,20 @@ record FuelRem (0 budget : Nat) where
   0 bound : LTE rem budget
 
 public export
-demandOne : FnGraph -> Nat -> UOpId -> ValEnv -> Either MachineFault ((Ty, Val), ValEnv)
+demandOne : FnGraph -> Nat -> UOpId -> ValEnv -> Either MachineFault (Val, ValEnv)
 public export
-demandMany : FnGraph -> Nat -> List UOpId -> ValEnv -> Either MachineFault (List (Ty, Val), ValEnv)
+demandMany : FnGraph -> Nat -> List UOpId -> ValEnv -> Either MachineFault (List Val, ValEnv)
 
 demandOne _ Z _ _ = Left FaultOutOfFuel
 demandOne fg (S bound) u env = case lookup u env of
-  Just (def, v) => Right ((defTy def, v), env)
+  Just (_, v) => Right (v, env)
   Nothing => case lookupNode u fg.nodes of
     Nothing => Left (FaultMissingNode u)
     Just nd => do
-      unless (floatingRecipe nd) (Left (FaultMismatch (MismatchUnestablishedNode u)))
+      unless (floatingRecipe nd) (Left (FaultUnestablished u))
       (vs, env1) <- demandMany fg bound nd.src env
-      v <- evalPureNode nd (map snd vs)
-      Right ((nd.ty, v), setVal nd v env1)
+      v <- evalPureNode nd vs
+      Right ((nd.ty ** v), setVal nd v env1)
 
 demandMany _ _ [] env = Right ([], env)
 demandMany fg bound (u :: us) env = do
@@ -2069,195 +1072,238 @@ demandMany fg bound (u :: us) env = do
   Right (v :: vs, env2)
 
 public export
-demandOperands : FnGraph -> List UOpId -> ValEnv -> Either MachineFault (List (Ty, Val), ValEnv)
+demandOperands : FnGraph -> List UOpId -> ValEnv -> Either MachineFault (List Val, ValEnv)
 demandOperands fg = demandMany fg (S (length fg.nodes))
+
+||| What a build makes of its elements: an array of its extents, or a row.
+public export
+data Shape : Ty -> Ty -> Type where
+  Dense : Vect n Integer -> Shape (TArray n e) e
+  InRow : Row t e -> Shape t e
+
+||| What a loop has made of the rounds behind it.
+public export
+data Loop : Ty -> Type where
+  Building : {e : Ty} -> Shape t e -> List (Value e) -> Loop t
+  Ranging  : Loop TUnit
+  Reducing : {t : Ty} -> AcOp -> Value t -> Loop t
+
+public export
+afterRound : RegionId -> Loop t -> Val -> Either MachineFault (Loop t)
+afterRound r (Building shape built) v = map (\x => Building shape (x :: built)) (found _ (Leaving r) v)
+afterRound _ Ranging _ = Right Ranging
+afterRound r (Reducing op sofar) v = found _ (Leaving r) v >>= map (Reducing op) . scalar . combine op sofar
+
+public export
+loopResult : Loop t -> Heap -> (Value t, Heap)
+loopResult (Building (Dense extents) built) h = mapFst (\a => VView a 0 (dense extents)) (allocArray (reverse built) h)
+loopResult (Building (InRow row) built) h = mapFst (VArray row) (allocArray (reverse built) h)
+loopResult Ranging h = (VUnit, h)
+loopResult (Reducing _ sofar) h = (sofar, h)
 
 ||| What an instruction does once its operands are read: finish, or run a
 ||| region and go on from its result.
 public export
-data Next : Type where
-  Done  : Either EvalStop (Val, Heap) -> Next
+data Next : (0 bodies : List RegionId) -> Ty -> Type where
+  Done  : Either EvalStop (Value t, Heap) -> Next bodies t
   ||| Code that sees only its arguments: closure, delayed value, update body, callee.
-  Apart : FnGraph -> RegionId -> List Val -> Heap -> (Val -> Heap -> Either EvalStop (Val, Heap)) -> Next
+  Apart : FnGraph -> RegionId -> List Val -> Heap -> (Val -> Heap -> Either EvalStop (Value t, Heap)) -> Next bodies t
   ||| A body of this activation, once per coordinate: build, range, reduce.
-  Each  : {0 acc : Type} -> RegionId -> Maybe Coordinate -> (acc -> Val -> Either MachineFault acc) -> acc ->
-          (acc -> Heap -> (Val, Heap)) -> Heap -> Next
+  Each  : (body : RegionId) -> {auto 0 own : Elem body bodies} -> Maybe Coordinate -> Loop t -> Heap -> Next bodies t
 
 public export
 orFault : Heap -> Either MachineFault a -> Either EvalStop a
 orFault _ (Right x) = Right x
 orFault h (Left f)  = Left (StopFault f h)
 
+||| One step. The patterns below compare the operand types with the instruction,
+||| each instruction once, and its last line is the one answer when they differ.
 public export
-next : List FnGraph -> (self : FnGraph) -> UOpNode -> List (Ty, Val) -> Heap -> Next
-next prog self nd operands h = case nd.instr of
-  InstConst _ => value (evalPureNode nd vs)
-  InstAlu _   => value (evalPureNode nd vs)
-  InstCast _  => value (evalPureNode nd vs)
-  InstWhere   => value (evalPureNode nd vs)
-  InstTag => case vs of
-    [v] => value (evalTagVal v h)
-    _   => wrong MismatchTagTarget
-  InstField _ _ idx => case vs of
-    [v] => value (evalFieldVal idx v h)
-    _   => wrong MismatchFieldTarget
-  InstArrayIndex => case vs of
-    arr :: idxs => value (evalArrayIndexVal arr idxs h)
-    []          => wrong MismatchArrayIndexTarget
-  InstArrayView rk => case vs of
-    base :: off :: rest => let (exts, strs) = splitAt rk rest in value (evalArrayViewVal base off exts strs)
-    _                   => wrong MismatchArrayViewTarget
-  InstLoad            => access
-  InstStore           => access
-  InstExchange _ _    => access
-  InstSync ArriveCta  => wrong MissingParticipants
-  InstSync ArriveWarp => wrong MissingParticipants
-  InstSync _          => value (Right VUnit)
-  InstGuard gk cause loc => case vs of
-    [] => wrong MismatchGuardMissingVal
-    v :: _ => Done (orFault h (checkGuardVal gk vs) >>= \passed =>
-      if passed then Right (v, h) else Left (reportCrash (guardFailure cause v) loc h))
-  InstCon sid cid kind => step $ do
-    Filled fields h1 _ <- expandConFields (holeMask kind) vs h
-    Right (construct kind (MkCtorTag sid cid) fields h1)
-  InstHole HoleRoot => step (Right (mapFst VHole (allocHole h)))
-  InstHole (HoleField idx) => case vs of
-    [VCell a] => value $ case lookup a h.cells of
-      Nothing => Left (FaultMissingCell a)
-      Just (CellLive _ _ _ fs) => case listGet idx fs of
-        Just (VHole hole) => Right (VHole hole)
-        _ => Left (FaultMismatch MismatchHoleFieldNotHole)
-      Just (CellStatic _ _ _) => Left (FaultMismatch MismatchHoleFieldNotHole)
-      Just (CellToken _ _ _)  => Left (FaultUseAfterFree (AddrCell a))
-      Just CellDead           => Left (FaultUseAfterFree (AddrCell a))
-    _ => wrong MismatchHoleFieldTarget
-  InstHole HoleFill => case vs of
-    [VHole a, val] => effect (fillHole a val h)
-    _              => wrong MismatchHoleFillOperands
-  InstHole HoleTake => case vs of
-    [VHole a] => step (takeHole a h)
-    _         => wrong MismatchHoleTakeOperands
-  InstLambda _ body => value (Right (VClosure self body vs))
-  InstApply => case vs of
-    VClosure owner body caps :: args => Apart owner body (args ++ caps) h (\v, h1 => Right (v, h1))
-    _ => wrong MismatchApplyTarget
-  InstAlloc AllocBuilder => value (Right (VBuilder ""))
-  InstAlloc AllocCaf => case vs of
-    [VAtom sid cid] => step (Right (activateCaf (MkCtorTag sid cid) h))
-    _ => wrong MismatchCafInitializer
-  InstAlloc AllocIORef => case vs of
-    [v] => step (map (newArray [v]) (dupVal v h))
-    _   => wrong MismatchIORefInitializer
-  InstAlloc AllocHeapUncounted => zeroed
-  InstAlloc AllocHeapObject    => zeroed
-  InstAlloc AllocBuffer        => zeroed
-  InstAlloc AllocArena         => zeroed
-  InstAlloc AllocLocal         => zeroed
-  InstAlloc AllocShared        => zeroed
-  InstAlloc AllocPeer          => zeroed
-  InstArrayBuild rank body => case traverse asIndex vs of
-    Left f => step (Left f)
-    Right sizes => if length sizes /= rank then wrong MismatchArrayBuildRank else
-      let layout = case nd.ty of TArray _ _ => denseShape sizes; _ => LinearStorage in
-      Each body (firstCoordinate sizes) (\built, v => Right (v :: built)) []
-        (\built, h1 => mapFst (\a => VArray a layout) (allocArray (reverse built) h1)) h
-  InstRange _ body => case vs of
-    [VBits W64 Signed n] =>
-      Each body (firstCoordinate [toSignedWord W64 n]) (\_, _ => Right ()) () (\_, h1 => (VUnit, h1)) h
-    _ => wrong MismatchRangeExtent
-  InstReduce reducer _ body => case vs of
-    [VBits W64 Signed n, seed] =>
-      Each body (firstCoordinate [toSignedWord W64 n]) (evalAcOp reducer.operation) seed MkPair h
-    _ => wrong MismatchReduceOperands
-  InstArrayUpdate body => case vs of
-    [VArray a LinearStorage, VBits W64 Signed n] =>
-      let i = toSignedWord W64 n in
-      if i < 0 then step (Left (FaultOutOfBounds a i)) else case vacateSlot h a (cast i) of
-        Left f => step (Left f)
-        Right (old, h1) => Apart self body [old] h1
-          (\new, h2 => orFault h2 (map (VUnit,) (refillSlot h2 a (cast i) new)))
-    _ => wrong MismatchArrayUpdateOperands
-  InstMemoDelay _ body => step (Right (mapFst VMemo (allocMemo (MemoUneval self body vs) h)))
-  -- Evaluation transfers the captures to the body. The cache owns the
-  -- result and every observer receives a separate credit, including the first.
-  InstMemoForce loc => case vs of
-    [VMemo a] => case liveMemo a h of
-      Left f => step (Left f)
-      Right (_, MemoEvaluating) => Done (Left (reportCrash (BareCrash CrashSuspensionForcedItself) loc h))
-      Right (_, MemoForced v)   => step (observe v h)
-      Right (extra, MemoUneval creator body caps) =>
-        Apart creator body caps ({ memos := setAssoc a (MemoLive extra MemoEvaluating) h.memos } h) $ \v, h1 =>
-          orFault h1 $ do
-            (count, _) <- liveMemo a h1
-            observe v ({ memos := setAssoc a (MemoLive count (MemoForced v)) h1.memos } h1)
-    _ => wrong MismatchMemoForceTarget
-  InstShuffle _ => case vs of
-    [v, _] => value (Right v)
-    _      => wrong MismatchShuffleOperands
-  InstDup => case vs of
-    [v] => effect (dupVal v h)
-    _   => wrong MismatchDupArity
-  InstDrop dk => case vs of
-    [v] => effect (dropVal dk v h)
-    _   => wrong MismatchDropArity
-  InstIsUnique => case vs of
-    [v] => value (map VBool (isUniqueVal v h))
-    _   => wrong MismatchIsUniqueArity
-  InstReset mode => step (evalReset mode vs h)
-  InstReuse sid cid plan => case vs of
-    tok :: fs => step (evalReuse (MkCtorTag sid cid) plan tok fs h)
-    []        => wrong MismatchReuseMissingToken
-  InstFrameOp fk n => step (evalFrameOp fk n nd.ty vs h)
-  InstExtCall target => Done (orFault h (evalExt target vs h) >>= \case
-    Left code   => Left (StopExited code ({ traceRev $= (EvExit code ::) } h))
-    Right ended => Right ended)
-  InstCall callee => case find (\f => f.fnName == callee) prog of
-    Nothing => step (Left (FaultMissingFn nd.nodeId))
-    Just fg => Apart fg fg.root vs h (\v, h1 => Right (v, h1))
-  -- Terminators are illegal inside a statement spine
-  InstReturn     => wrong (MismatchTermInStmts OpReturn)
-  InstJump _     => wrong (MismatchTermInStmts OpJump)
-  InstSwitch _ _ => wrong (MismatchTermInStmts OpSwitch)
-  InstTailCall _ => wrong (MismatchTermInStmts OpTailCall)
-  InstCrash _ _  => wrong (MismatchTermInStmts OpCrash)
+next : List FnGraph -> (self : FnGraph) -> (nd : UOpNode) -> List Val -> Heap -> Next (instrRegions nd.instr) nd.ty
+next prog self nd operands h = run nd.instr nd.ty operands
   where
-    vs : List Val
-    vs = map snd operands
+    site : Site
+    site = Node nd.nodeId
 
-    step : Either MachineFault (Val, Heap) -> Next
+    step : Either MachineFault (Value t, Heap) -> Next rs t
     step r = Done (orFault h r)
 
-    value : Either MachineFault Val -> Next
+    value : Either MachineFault (Value t) -> Next rs t
     value r = step (map (, h) r)
 
-    effect : Either MachineFault Heap -> Next
+    effect : Either MachineFault Heap -> Next rs TUnit
     effect r = step (map (VUnit,) r)
 
-    wrong : MismatchKind -> Next
-    wrong k = step (Left (FaultMismatch k))
+    -- What comes with its own type: out of storage, or of the sum it names.
+    back : {t : Ty} -> Either MachineFault (Val, Heap) -> Next rs t
+    back r = step (r >>= \(v, h1) => map (, h1) (found t site v))
 
-    access : Next
-    access = case viewBufferAccess nd.instr nd.ty operands of
-      Just found => step (evalAccess found h)
-      Nothing    => wrong (MismatchUnavailableNode nd.nodeId)
+    illTyped : Next rs t
+    illTyped = step (Left (FaultIllTyped site))
 
-    newArray : List Val -> Heap -> (Val, Heap)
-    newArray xs h1 = mapFst (\a => VArray a LinearStorage) (allocArray xs h1)
+    misplaced : Op -> Next rs t
+    misplaced op = step (Left (FaultMisplaced op))
 
-    observe : Val -> Heap -> Either MachineFault (Val, Heap)
-    observe v h1 = map (v,) (dupVal v h1)
+    result : {t : Ty} -> RegionId -> Val -> Heap -> Either EvalStop (Value t, Heap)
+    result r v h1 = orFault h1 (map (, h1) (found t (Leaving r) v))
 
-    zeroed : Next
-    zeroed = case vs of
-      [VBits W64 Signed word] =>
-        let n = toSignedWord W64 word in step $ do
-          when (n < 0) (Left (FaultNegativeAlloc n))
-          zero <- zeroElement nd.ty
-          Right (newArray (replicate (cast n) zero) h)
-      _ => wrong MismatchAllocCount
+    observe : {t : Ty} -> Value t -> Heap -> Either MachineFault (Value t, Heap)
+    observe v h1 = map (v,) (dupVal (t ** v) h1)
 
-||| Only a jump enters a region again with that region's old values in reach.
-||| Every other region starts from the environment around it, or from nothing.
+    zeroed : {e : Ty} -> Row t e -> Integer -> Next rs t
+    zeroed row n = step $ do
+      when (n < 0) (Left (FaultNegativeAlloc n))
+      zero <- zeroElement e
+      Right (mapFst (VArray row) (allocArray (replicate (cast n) zero) h))
+
+    extent : {e : Ty} -> Addr (Arrays e) -> Either MachineFault (Value (TInt W64 Signed))
+    extent a = map (\(Slots slots, _) => word W64 Signed (cast (length slots))) (contents a h)
+
+    built : (body : RegionId) -> {auto 0 own : Elem body rs} -> {e : Ty} -> List Integer -> Shape t e -> Next rs t
+    built body sizes shape = Each body (firstCoordinate sizes) (Building shape []) h
+
+    run : (i : Instruction) -> (t : Ty) -> List Val -> Next (instrRegions i) t
+    run i@(InstConst _) t vs = value (evalPure nd.nodeId t i vs)
+    run i@(InstAlu _) t vs = value (evalPure nd.nodeId t i vs)
+    run i@(InstCast _) t vs = value (evalPure nd.nodeId t i vs)
+    run InstWhere t vs = value (evalPure nd.nodeId t InstWhere vs)
+    run InstTag (TInt W32 Unsigned) [(TSum _ ** v)] = value (map (word W32 Unsigned . cast) (evalTagVal v h))
+    run InstTag _ _ = illTyped
+    run (InstField _ _ idx) _ [(TSum _ ** v)] = back $ map (, h) $ fieldOf idx v h >>= \case
+      Whole x   => Right x
+      Open hole => peekHole hole h
+    run (InstField _ _ _) _ _ = illTyped
+    run InstArrayIndex _ ((TArray n e ** VView a off axes) :: at) = case indices at >>= toVect n of
+      Just is => back (located a off axes is >>= \i => map (\(v, _) => ((e ** v), h)) (heldSlot a i h))
+      Nothing => illTyped
+    run InstArrayIndex _ _ = illTyped
+    run (InstArrayView _) (TArray n e) ((TArray _ d ** VView a origin _) :: (TInt W64 Signed ** off) :: axes) =
+      case (decEqTy d e, splitAt n <$> indices axes) of
+        (Yes Refl, Just (extents, strides)) => case (toVect n extents, toVect n strides) of
+          (Just ns, Just ss) => value (Right (VView a (origin + number off) (zip ns ss)))
+          _ => illTyped
+        _ => illTyped
+    run (InstArrayView _) _ _ = illTyped
+    run InstLoad (TInt W64 Signed) [(_ ** VArray OfShared a)] = value (extent a)
+    run InstLoad (TInt W64 Signed) [(_ ** VArray OfBuffer a)] = value (extent a)
+    run InstLoad t [(_ ** VArray OfBuffer a), (TInt W64 Signed ** i)] = step (readBytes a (number i) t h)
+    run InstLoad _ vs = case slotNamed vs of
+      Just ((e ** (a, i)), []) => back (map (\(v, _) => ((e ** v), h)) (heldSlot a i h))
+      _ => illTyped
+    run InstStore TUnit [(_ ** VArray OfBuffer a), (TInt W64 Signed ** i), (_ ** v)] = effect (writeBytes a (number i) v h)
+    run InstStore TUnit vs = case slotNamed vs of
+      Just ((e ** (a, i)), [v]) => effect (found e site v >>= \x => storeSlot a i x h)
+      _ => illTyped
+    run InstStore _ _ = illTyped
+    run (InstExchange _ _) _ vs = case slotNamed vs of
+      Just ((e ** (a, i)), [v]) => back (found e site v >>= map (\(old, h1) => ((e ** old), h1)) . exchangeSlot h a i)
+      _ => illTyped
+    run (InstSync ArriveCta) _ _ = step (Left FaultNoTeam)
+    run (InstSync ArriveWarp) _ _ = step (Left FaultNoTeam)
+    run (InstSync _) TUnit [] = value (Right VUnit)
+    run (InstSync _) _ _ = illTyped
+    run (InstGuard gk cause loc) t vs = case decideGuardTyping gk cause (map DPair.fst vs) t of
+      Nothing => illTyped
+      Just ok => Done (orFault h (guardHolds ok (typed vs)) >>= \(passed, v) =>
+        if passed then Right (v, h) else Left (reportCrash nd.nodeId (guardFailure cause (t ** v)) loc h))
+    run (InstCon sid cid kind) _ vs = back $ do
+      Filled fields h1 _ <- expandConFields site (holeMask kind) vs h
+      let (v, h2) = construct kind (MkCtorTag sid cid) fields h1
+      Right ((TSum sid ** v), h2)
+    run (InstHole HoleRoot) (THolePtr _) [] = step (Right (mapFst VHole (allocHole h)))
+    run (InstHole (HoleField idx)) (THolePtr _) [(TSum _ ** v)] = value $ fieldOf idx v h >>= \case
+      Open hole => Right (VHole hole)
+      Whole _   => Left (FaultSettledField idx)
+    run (InstHole HoleFill) TUnit [(THolePtr e ** VHole a), v] = effect (found e site v >>= \x => fillHole a (e ** x) h)
+    run (InstHole HoleTake) _ [(THolePtr _ ** VHole a)] = back (takeHole a h)
+    run (InstHole _) _ _ = illTyped
+    run (InstLambda _ body) (TClosure _) vs = value (Right (VClosure self body vs))
+    run (InstLambda _ _) _ _ = illTyped
+    run InstApply _ ((TClosure _ ** VClosure owner body caps) :: args) = Apart owner body (args ++ caps) h (result body)
+    run InstApply _ _ = illTyped
+    run (InstAlloc AllocBuilder) TBuilder [] = value (Right (VBuilder ""))
+    run (InstAlloc AllocCaf) _ [(TSum _ ** VPlain sid cid [])] =
+      back (Right (mapFst (\(e ** a) => (TIORef e ** VArray OfRef a)) (activateCaf (MkCtorTag sid cid) h)))
+    run (InstAlloc AllocIORef) (TIORef e) [v] = step $ do
+      x <- found e site v
+      map (mapFst (VArray OfRef) . allocArray [x]) (dupVal v h)
+    run (InstAlloc AllocBuffer) TBuffer [(TInt W64 Signed ** n)] = zeroed OfBuffer (number n)
+    run (InstAlloc _) (TLArray _ _) [(TInt W64 Signed ** n)] = zeroed OfArray (number n)
+    run (InstAlloc _) _ _ = illTyped
+    run (InstArrayBuild _ body) (TArray n _) vs = case indices vs >>= toVect n of
+      Just sizes => built body (toList sizes) (Dense sizes)
+      Nothing    => illTyped
+    run (InstArrayBuild _ body) (TLArray 1 _) [(TInt W64 Signed ** n)] = built body [number n] (InRow OfArray)
+    run (InstArrayBuild _ body) (TIOArray _) [(TInt W64 Signed ** n)] = built body [number n] (InRow OfShared)
+    run (InstArrayBuild _ _) _ _ = illTyped
+    run (InstRange _ body) TUnit [(TInt W64 Signed ** n)] = Each body (firstCoordinate [number n]) Ranging h
+    run (InstRange _ _) _ _ = illTyped
+    run (InstReduce reducer _ body) t [(TInt W64 Signed ** n), seed] = case found t site seed of
+      Right v => Each body (firstCoordinate [number n]) (Reducing reducer.operation v) h
+      Left f  => step (Left f)
+    run (InstReduce _ _ _) _ _ = illTyped
+    run (InstArrayUpdate body) TUnit [(TLArray 1 e ** VArray OfArray a), (TInt W64 Signed ** i)] = case heldSlot a (number i) h of
+      Left f => step (Left f)
+      Right (old, replace) => Apart self body [(e ** old)] (replace SlotVacated)
+        (\new, h1 => orFault h1 (found e (Leaving body) new >>= map (VUnit,) . refillSlot h1 a (number i)))
+    run (InstArrayUpdate _) _ _ = illTyped
+    run (InstMemoDelay _ body) (TMemo _) vs = step (Right (mapFst VMemo (allocMemo (Delayed self body vs) h)))
+    run (InstMemoDelay _ _) _ _ = illTyped
+    -- Evaluation transfers the captures to the body. The cache owns the
+    -- result and every observer receives a separate credit, including the first.
+    run (InstMemoForce loc) t [(TMemo e ** VMemo a)] = case decEqTy e t of
+      No _ => illTyped
+      Yes Refl => case contents a h of
+        Left f => step (Left f)
+        Right (Forcing, _)  => Done (Left (reportCrash nd.nodeId (BareCrash CrashSuspensionForcedItself) loc h))
+        Right (Forced v, _) => step (observe v h)
+        Right (Delayed creator body caps, replace) => Apart creator body caps (replace Forcing)
+          (\v, h1 => orFault h1 (do
+            x <- found t (Leaving body) v
+            (_, cache) <- contents a h1
+            observe x (cache (Forced x))))
+    run (InstMemoForce _) _ _ = illTyped
+    run (InstShuffle _) _ [v, (TInt _ _ ** _)] = back (Right (v, h))
+    run (InstShuffle _) _ _ = illTyped
+    run InstDup TUnit [v] = effect (dupVal v h)
+    run InstDup _ _ = illTyped
+    run (InstDrop DropFull) TUnit [v] = effect (dropVal VDFull v h)
+    run (InstDrop DropUniqueDeep) TUnit [v] = effect (dropVal VDUniqueDeep v h)
+    run (InstDrop DropUnshare) TUnit [v] = effect (dropVal VDUnshare v h)
+    run (InstDrop DropToken) TUnit [(_ ** VToken a)] = effect (dropToken False a h)
+    run (InstDrop DropMaybeToken) TUnit [(_ ** VToken a)] = effect (dropToken True a h)
+    run (InstDrop _) _ _ = illTyped
+    run InstIsUnique TBool [v] = value (map VBool (isUniqueVal v h))
+    run InstIsUnique _ _ = illTyped
+    run (InstReset mode) TReuseTok ((TSum _ ** v) :: _) = step (evalReset mode v h)
+    run (InstReset _) _ _ = illTyped
+    run (InstReuse sid cid plan) _ ((_ ** VToken a) :: vs) =
+      back (map (\(v, h1) => ((TSum sid ** v), h1)) (evalReuse site (MkCtorTag sid cid) plan a vs h))
+    run (InstReuse _ _ _) _ _ = illTyped
+    run (InstFrameOp fk n) t vs = case frameAccess frameWord fk n t vs of
+      Just op => back (evalFrameOp op h)
+      Nothing => illTyped
+    run (InstExtCall target@(RustCall _)) _ _ = step (Left (FaultUnimplementedExt target))
+    run (InstExtCall target@(BuiltinCall s)) t vs = case checkExternal noImports target (map DPair.fst vs) t of
+      Left _ => illTyped
+      Right () => case builtin s vs of
+        Nothing                => step (Left (FaultUnimplementedExt target))
+        Just (Prints (VStr s)) => back (Right ((TUnit ** VUnit), { traceRev $= (EvStdout s ::) } h))
+        Just (Gives v)         => back (Right (v, h))
+        Just (Exits code)      => Done (Left (StopExited (cast code) ({ traceRev $= (EvExit (cast code) ::) } h)))
+    run (InstCall callee) _ vs = case find (\f => f.fnName == callee) prog of
+      Nothing => step (Left (FaultMissingFn nd.nodeId))
+      Just fg => Apart fg fg.root vs h (result fg.root)
+    -- Terminators are illegal inside a statement spine
+    run InstReturn _ _ = misplaced OpReturn
+    run (InstJump _) _ _ = misplaced OpJump
+    run (InstSwitch _ _) _ _ = misplaced OpSwitch
+    run (InstTailCall _) _ _ = misplaced OpTailCall
+    run (InstCrash _ _) _ _ = misplaced OpCrash
+
+||| Only a jump leaves regions, so only a jump drops what they computed: the
+||| values of the regions it leaves and of the target's last round. An arm or a
+||| body starts inside the running region, whose values are all current.
 public export
 pruneEnvForRegion : FnGraph -> RegionId -> ValEnv -> ValEnv
 pruneEnvForRegion fg rid =
@@ -2270,15 +1316,14 @@ mutual
   public export
   evalIndexed : (fuel : Nat) -> (0 _ : Accessible LT fuel) ->
                 List FnGraph -> FnGraph -> RegionId -> Maybe Coordinate ->
-                ValEnv -> Heap -> (a -> Val -> Either MachineFault a) -> a ->
-                Either EvalStop (a, Heap, FuelRem fuel)
-  evalIndexed fuel _ _ _ _ Nothing _ h _ acc = Right (acc, h, MkFuelRem fuel reflexive)
-  evalIndexed Z _ _ _ _ (Just _) _ h _ _ = Left (StopFault FaultOutOfFuel h)
-  evalIndexed (S k) (Access rec) prog fg body (Just point) env h step acc = do
-    let args = foldl (\vs, (i, _) => mkVBits W64 Signed i :: vs) [] point
+                ValEnv -> Heap -> Loop t -> Either EvalStop (Loop t, Heap, FuelRem fuel)
+  evalIndexed fuel _ _ _ _ Nothing _ h loop = Right (loop, h, MkFuelRem fuel reflexive)
+  evalIndexed Z _ _ _ _ (Just _) _ h _ = Left (StopFault FaultOutOfFuel h)
+  evalIndexed (S k) (Access rec) prog fg body (Just point) env h loop = do
+    let args = foldl (\vs, at => mkVBits W64 Signed (fst at) :: vs) [] point
     (v, h1, MkFuelRem r1 le1) <- evalRegion k (rec k reflexive) prog fg body args env h
-    acc1 <- orFault h1 (step acc v)
-    (res, h2, MkFuelRem r2 le2) <- evalIndexed r1 (rec r1 (LTESucc le1)) prog fg body (advance point) env h1 step acc1
+    loop1 <- orFault h1 (afterRound body loop v)
+    (res, h2, MkFuelRem r2 le2) <- evalIndexed r1 (rec r1 (LTESucc le1)) prog fg body (advance point) env h1 loop1
     Right (res, h2, MkFuelRem r2 (lteSuccRight (transitive le2 le1)))
 
   -- Structurally recursive on the statement spine: straight-line statements spend
@@ -2297,16 +1342,16 @@ mutual
     Right (env2, h2, MkFuelRem r2 (transitive le2 le1))
 
   public export
-  follow : (cur : Nat) -> (0 _ : Accessible LT cur) -> List FnGraph -> FnGraph -> ValEnv -> Next ->
-           Either EvalStop (Val, Heap, FuelRem cur)
+  follow : (cur : Nat) -> (0 _ : Accessible LT cur) -> List FnGraph -> FnGraph -> ValEnv -> Next bodies t ->
+           Either EvalStop (Value t, Heap, FuelRem cur)
   follow cur _ _ _ _ (Done r) = map (\(v, h) => (v, h, MkFuelRem cur reflexive)) r
   follow cur acc prog _ _ (Apart owner body args h finish) = do
     (v, h1, rem) <- evalRegion cur acc prog owner body args [] h
     (w, h2) <- finish v h1
     Right (w, h2, rem)
-  follow cur acc prog fg env (Each body at step seed finish h) = do
-    (result, h1, rem) <- evalIndexed cur acc prog fg body at env h step seed
-    let (v, h2) = finish result h1
+  follow cur acc prog fg env (Each body at loop h) = do
+    (ended, h1, rem) <- evalIndexed cur acc prog fg body at env h loop
+    let (v, h2) = loopResult ended h1
     Right (v, h2, rem)
 
   public export
@@ -2316,8 +1361,7 @@ mutual
   evalRegion Z _ _ _ _ _ _ h = Left (StopFault FaultOutOfFuel h)
   evalRegion (S k) acc@(Access rec) prog fg rid args env h = do
     let Just rn = lookupRegion rid fg.regions | Nothing => Left (StopFault (FaultMissingRegion rid) h)
-    let Just env0 = bindParams rid rn.args args env
-      | Nothing => Left (StopFault (FaultMismatch (MismatchRegionArgCount rid)) h)
+    let Right env0 = bindParams rid rn.args args env | Left f => Left (StopFault f h)
     (env1, h1, MkFuelRem r1 le1) <- evalStmts acc k reflexive prog fg rn.stmts env0 h
     (v, h2, MkFuelRem r2 le2) <- evalTerm r1 (rec r1 (LTESucc le1)) prog fg rn.term env1 h1
     Right (v, h2, MkFuelRem r2 (lteSuccRight (transitive le2 le1)))
@@ -2328,26 +1372,25 @@ mutual
              Either EvalStop (Val, Heap, FuelRem fuel)
   evalTerm fuel acc prog fg tid env h = do
     let Just tn = lookupNode tid fg.nodes | Nothing => Left (StopFault (FaultMissingNode tid) h)
-    (operands, env1) <- orFault h (demandOperands fg tn.src env)
-    let vs : List Val
-        vs = map snd operands
-        nonTerm : Either EvalStop (Val, Heap, FuelRem fuel)
-        nonTerm = Left (StopFault (FaultMismatch (MismatchNonTermOp tn.op)) h)
+    (vs, env1) <- orFault h (demandOperands fg tn.src env)
+    let nonTerm, illTyped : Either EvalStop (Val, Heap, FuelRem fuel)
+        nonTerm = Left (StopFault (FaultMisplaced tn.op) h)
+        illTyped = Left (StopFault (FaultIllTyped (Node tid)) h)
     case tn.instr of
       InstReturn => case vs of
         [v] => Right (v, h, MkFuelRem fuel reflexive)
-        []  => Right (VUnit, h, MkFuelRem fuel reflexive)
-        _   => Left (StopFault (FaultMismatch MismatchReturnArity) h)
+        []  => Right ((TUnit ** VUnit), h, MkFuelRem fuel reflexive)
+        _   => illTyped
       InstJump target => evalRegion fuel acc prog fg target vs (pruneEnvForRegion fg target env1) h
       InstSwitch arms other => case map switchValue vs of
         [Just k] => evalRegion fuel acc prog fg (dispatch k arms other) [] env1 h
-        _ => Left (StopFault (FaultMismatch MismatchSwitchScrutinee) h)
+        _ => illTyped
       InstTailCall callee => case find (\f => f.fnName == callee) prog of
         Nothing => Left (StopFault (FaultMissingFn tn.nodeId) h)
         Just to => evalRegion fuel acc prog to to.root vs [] h
       InstCrash cause loc => case crashPayload cause vs of
-        Nothing => Left (StopFault (FaultMismatch MismatchCrashOperand) h)
-        Just payload => Left (reportCrash payload loc h)
+        Nothing => illTyped
+        Just payload => Left (reportCrash tid payload loc h)
       InstConst _        => nonTerm
       InstAlu _          => nonTerm
       InstCast _         => nonTerm
@@ -2389,22 +1432,16 @@ runFn fuel prog fg args h =
   either stopToOutcome (\(v, h1, _) => OutReturned v h1)
     (evalRegion fuel (sizeAccessible fuel) prog fg fg.root args [] h)
 
-public export
-openHole : HoleState -> Bool
-openHole HoleEmpty      = True
-openHole (HoleFilled _) = True
-openHole HoleTaken      = False
-
 ||| A normal return releases the result, then what each CAF holds.
 public export
 settle : Val -> Heap -> Either MachineFault Heap
-settle v h = dropVal DropFull v h >>= \h1 => foldlM root ({ cafs := [] } h1) (map snd h1.cafs)
+settle v h = dropVal VDFull v h >>= \h1 => foldlM root ({ cafs := [] } h1) (map snd h1.cafs)
   where
-    root : Heap -> ArrAddr -> Either MachineFault Heap
-    root h a = dropVal DropFull (VArray a LinearStorage) h
+    root : Heap -> (e : Ty ** Addr (Arrays e)) -> Either MachineFault Heap
+    root h (e ** a) = contents a h >>= \(slots, _) => free (length h.objects) a slots h
 
 ||| Execute a function, `settle` it, and fault with `FaultMemoryLeak`
-||| if any heap allocations, unconsumed TRMC holes, or unpopped frames remain.
+||| if any object, unconsumed TRMC hole or unpopped frame remains.
 public export
 runFnChecked : Nat -> List FnGraph -> FnGraph -> List Val -> Heap -> EvalOutcome
 runFnChecked fuel prog fg args h =
@@ -2413,7 +1450,7 @@ runFnChecked fuel prog fg args h =
       case settle v h1 of
         Left f => OutFault f h1
         Right h2 =>
-          case h2.liveAllocCount + (owed (openHole . snd) h2.holes + length h2.frames) of
+          case h2.liveAllocCount + length h2.frames of
             Z => OutReturned v h2
             leaked@(S _) => OutFault (FaultMemoryLeak leaked) h2
     other => other

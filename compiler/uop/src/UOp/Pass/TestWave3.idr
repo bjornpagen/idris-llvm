@@ -209,8 +209,8 @@ checkPureCallAndAllocCse = do
       m0 = MkUIRModule "cse_pure_entry" sums [] [helper, caller]
   (m1, _) <- through PhPostDefunc PhPostDefunc (rewriteModuleWithStats targetAppleM6) m0
   fn1 <- findFn "cse_pure_entry" m1
-  let (cAddr, h0) = allocCell 1 1 [mkVBits W64 Signed 20, VAtom 1 0] emptyHeap
-  (v, _) <- evalFn m1 "cse_pure_entry" [VCell cAddr, VBig 5] h0
+  let (cAddr, h0) = allocCell 1 1 [mkVBits W64 Signed 20, (_ ** VPlain 1 0 [])] emptyHeap
+  (v, _) <- evalFn m1 "cse_pure_entry" [(TSum 1 ** VCell cAddr), (_ ** VBig 5)] h0
   assertEq "pure allocating builtin preserves heapCse and pure calls deduplicate"
     (1, 1, mkVBits W64 Signed 82)
     (countOp OpField fn1, countOp OpCall fn1, v)
@@ -270,8 +270,8 @@ checkJoinBoolSwitchCollapse = do
   let (fg1, changed) = runST (\_ => collapseBoolSwitchesST fg)
       m1 = { fns := [fg1] } m0
   _ <- assertOk "verify post-collapse join switch" (verifyModule PhPostDefunc noImports m1)
-  (vT, _) <- evalFn m1 "join_bool_sw" [VBool True] emptyHeap
-  (vF, _) <- evalFn m1 "join_bool_sw" [VBool False] emptyHeap
+  (vT, _) <- evalFn m1 "join_bool_sw" [(_ ** VBool True)] emptyHeap
+  (vF, _) <- evalFn m1 "join_bool_sw" [(_ ** VBool False)] emptyHeap
   assertEq "uniform OpJump boolean switch collapses to direct jump"
     (True, 1, mkVBits W64 Signed 10, mkVBits W64 Signed 20)
     (changed, countOp OpSwitch fg1, vT, vF)
@@ -312,10 +312,10 @@ checkPostDropTrmc = do
   ok1 <- assertOk "verify post-TRMC post-drop" (checkLinked PhPostTRMC noImports m1)
   _ <- assertOk "verify TRMC ownership & destination credits" (verifySpecializations lt m1 ok1)
   fn1 <- findFn "build_with_temp" m1
-  let (initCtx, h0) = allocCell 1 1 [mkVBits W64 Signed 99, VAtom 1 0] emptyHeap
-  (resV, h1) <- evalFn m1 "build_with_temp" [mkVBits W64 Signed 3, VCell initCtx] h0
-  h2 <- assertOk "drop TRMC result" (dropVal DropFull resV h1)
-  h3 <- assertOk "drop caller borrowed ctx" (dropVal DropFull (VCell initCtx) h2)
+  let (initCtx, h0) = allocCell 1 1 [mkVBits W64 Signed 99, (_ ** VPlain 1 0 [])] emptyHeap
+  (resV, h1) <- evalFn m1 "build_with_temp" [mkVBits W64 Signed 3, (TSum 1 ** VCell initCtx)] h0
+  h2 <- assertOk "drop TRMC result" (dropVal VDFull resV h1)
+  h3 <- assertOk "drop caller borrowed ctx" (dropVal VDFull (TSum 1 ** VCell initCtx) h2)
   assertEq "post-call borrowed-temp DropFull lowers to single-loop TRMC with 0 leaks"
     (1, True, True, 0)
     (st.trmcLoopsLowered,

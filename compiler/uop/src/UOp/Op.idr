@@ -657,7 +657,7 @@ data AluBinTyping : AluOp -> Ty -> Ty -> Ty -> Type where
   ABTFNe      : {auto 0 flt : IsArithFloat t} -> AluBinTyping AluFNe t t TBool
   ABTFLt      : {auto 0 flt : IsArithFloat t} -> AluBinTyping AluFLt t t TBool
   ABTFLe      : {auto 0 flt : IsArithFloat t} -> AluBinTyping AluFLe t t TBool
-  ABTLut4     : {auto 0 okIdx : widthBits wIdx <= widthBits wTbl = True} ->
+  ABTLut4     : {wTbl, wDst : Width} -> {auto 0 okIdx : widthBits wIdx <= widthBits wTbl = True} ->
                 {auto 0 okDst : widthBits wDst <= widthBits wTbl = True} ->
                 AluBinTyping AluLut4 (TInt wIdx sIdx) (TInt wTbl sTbl) (TInt wDst sDst)
   ABTExtract  : {auto 0 sc : IsPrimScalar el} -> AluBinTyping AluExtract (TVec n el) (TInt w s) el
@@ -1088,7 +1088,7 @@ data CastTyping : CastOp -> Ty -> Ty -> Type where
                      CastTyping CastFPToSI a (TInt w Signed)
   CTFPToUI         : {auto 0 flt : IsArithFloat a} ->
                      CastTyping CastFPToUI a (TInt w Unsigned)
-  CTBitcast        : (0 _ : CanBitcast a b) -> CastTyping CastBitcast a b
+  CTBitcast        : CanBitcast a b -> CastTyping CastBitcast a b
   CTNumWiden       : CastTyping CastNumWiden (TInt w s) TBig
   CTFinWiden       : CastTyping CastNumWiden (TFin b) TBig
   CTNumWidenFloat  : {auto 0 fltA : IsArithFloat a} -> {auto 0 fltB : IsArithFloat b} ->

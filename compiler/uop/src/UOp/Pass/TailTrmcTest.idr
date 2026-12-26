@@ -63,10 +63,10 @@ integer : Integer -> Val
 integer x = mkVBits W64 Signed x
 
 cell : Nat -> Nat -> List Val -> Heap -> (Val, Heap)
-cell s c fields h = let (a,h1) = allocCell s c fields h in (VCell a, h1)
+cell s c fields h = let (a,h1) = allocCell s c fields h in ((TSum s ** VCell a), h1)
 
 encode : Tree -> Heap -> (Val, Heap)
-encode Leaf h = (VAtom 1 0,h)
+encode Leaf h = ((_ ** VPlain 1 0 []),h)
 encode (Node l x r) h =
   let (a,h1) = encode l h
       (b,h2) = encode r h1
@@ -83,27 +83,25 @@ encode (PairWrap l r x) h =
       (c,h3) = cell 2 1 [integer x] h2
   in cell 1 5 [a,b,c] h3
 
-resolve : Heap -> Val -> Tested Val
-resolve h (VHole a) = assertOk "read initialized destination" (peekHole a h)
-resolve _ v = Right v
-
-decode : Nat -> Heap -> Val -> Tested Tree
+decode : Nat -> Heap -> Field -> Tested Tree
 decode Z _ _ = Left (Broken "cyclic tree")
-decode (S n) h v = do
-  value <- resolve h v
+decode (S n) h field = do
+  value <- case field of
+    Open a  => assertOk "read initialized destination" (peekHole a h)
+    Whole v => Right v
   case value of
-    VAtom 1 0 => Right Leaf
-    VCell a => case lookup a h.cells of
-      Just (CellLive _ 1 1 [l,VBits W64 Signed x,r]) =>
+    (_ ** VPlain 1 0 []) => Right Leaf
+    (_ ** VCell a) => case stateAt a h of
+      Right (Live _ (Cell (MkCtorTag 1 1) [l, Whole (_ ** VBits W64 Signed x), r])) =>
         Node <$> decode n h l <*> pure (interpWord W64 Signed x) <*> decode n h r
-      Just (CellLive _ 1 2 [x]) => Skip <$> decode n h x
-      Just (CellLive _ 1 3 [VBits W64 Signed x,r]) =>
+      Right (Live _ (Cell (MkCtorTag 1 2) [x])) => Skip <$> decode n h x
+      Right (Live _ (Cell (MkCtorTag 1 3) [Whole (_ ** VBits W64 Signed x), r])) =>
         Unary (interpWord W64 Signed x) <$> decode n h r
-      Just (CellLive _ 1 4 [VCell b]) => case lookup b h.cells of
-        Just (CellLive _ 2 0 [x]) => Wrapped <$> decode n h x
+      Right (Live _ (Cell (MkCtorTag 1 4) [Whole (_ ** VCell b)])) => case stateAt b h of
+        Right (Live _ (Cell (MkCtorTag 2 0) [x])) => Wrapped <$> decode n h x
         _ => Left (Broken "missing wrapped subtree")
-      Just (CellLive _ 1 5 [l,r,VCell b]) => case lookup b h.cells of
-        Just (CellLive _ 2 1 [VBits W64 Signed x]) =>
+      Right (Live _ (Cell (MkCtorTag 1 5) [l, r, Whole (_ ** VCell b)])) => case stateAt b h of
+        Right (Live _ (Cell (MkCtorTag 2 1) [Whole (_ ** VBits W64 Signed x)])) =>
           PairWrap <$> decode n h l <*> decode n h r <*> pure (interpWord W64 Signed x)
         _ => Left (Broken "missing sibling tag")
       _ => Left (Refused "invalid tree cell" a)
@@ -269,29 +267,29 @@ checkTree : String -> UIRModule -> (Tree -> Tree) -> (Tree -> String) -> Tree ->
 checkTree label m expected output t = do
   let (arg,h) = encode t emptyHeap
   (val,h1) <- evaluate m [arg] h
-  actual <- decode 200 h1 val
+  actual <- decode 200 h1 (Whole val)
   expect label (expected t) actual
   let stdout = concatMap (\e => case e of EvStdout s => s; _ => "") (reverse h1.traceRev)
   expect (label ++ " stdout") (output t) stdout
-  h2 <- assertOk "drop output" (dropVal DropFull val h1)
+  h2 <- assertOk "drop output" (dropVal VDFull val h1)
   f <- entry m
   h3 <- case f.params of
-    [(_,Borrow)] => assertOk "drop input" (dropVal DropFull arg h2)
+    [(_,Borrow)] => assertOk "drop input" (dropVal VDFull arg h2)
     [(_,Owned)] => Right h2
     _ => Left (Broken "unexpected tree calling convention")
   expect (label ++ " live cells") 0 h3.liveAllocCount
 
 checkInsert : UIRModule -> Tested ()
-checkInsert m = go [5,2,8,1,3,7,9,4,6,8,2] Leaf (VAtom 1 0) emptyHeap
+checkInsert m = go [5,2,8,1,3,7,9,4,6,8,2] Leaf (_ ** VPlain 1 0 []) emptyHeap
   where
     go : List Integer -> Tree -> Val -> Heap -> Tested ()
     go [] _ current h = do
-      done <- assertOk "drop final tree" (dropVal DropFull current h)
+      done <- assertOk "drop final tree" (dropVal VDFull current h)
       expect "insertion live cells" 0 done.liveAllocCount
     go (k :: ks) expected current h = do
       (next,h1) <- evaluate m [integer k,current] h
-      h2 <- assertOk "drop old tree" (dropVal DropFull current h1)
-      actual <- decode 200 h2 next
+      h2 <- assertOk "drop old tree" (dropVal VDFull current h1)
+      actual <- decode 200 h2 (Whole next)
       expect "insert" (insertKey k expected) actual
       go ks actual next h2
 

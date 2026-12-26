@@ -282,19 +282,19 @@ checkViews n use = do
   where
     observe : UIRModule -> (Bool,Bool,Integer) -> Tested ()
     observe m (c,d,expected) = do
-      let (x,h) = allocCell 1 1 [mkVBits W64 Signed 11,VAtom 1 0] emptyHeap
-          (y,h0) = allocCell 1 1 [mkVBits W64 Signed 22,VAtom 1 0] h
-      (v,h1) <- evalFn m "choose" [VBool c,VBool d,VCell x,VCell y] h0
+      let (x,h) = allocCell 1 1 [mkVBits W64 Signed 11,(_ ** VPlain 1 0 [])] emptyHeap
+          (y,h0) = allocCell 1 1 [mkVBits W64 Signed 22,(_ ** VPlain 1 0 [])] h
+      (v,h1) <- evalFn m "choose" [(_ ** VBool c),(_ ** VBool d),(TSum 1 ** VCell x),(TSum 1 ** VCell y)] h0
       values <- case (use,v) of
         (ReturnView,_) => readListVal 2 h1 v
-        (PackViews,VCell a) => do
-          Just (CellLive _ 3 0 vs) <- pure (lookup a h1.cells) | _ => Left (Broken "missing shared results")
-          concat <$> traverse (readListVal 2 h1) vs
-        (TailView,VBits W64 Signed i) => Right [interpWord W64 Signed i]
+        (PackViews,(_ ** VCell a)) => do
+          Right (Live _ (Cell (MkCtorTag 3 0) vs)) <- pure (stateAt a h1) | _ => Left (Broken "missing shared results")
+          concat <$> traverse (\case Whole x => readListVal 2 h1 x; Open _ => Left (Broken "open shared result")) vs
+        (TailView,(_ ** VBits W64 Signed i)) => Right [interpWord W64 Signed i]
         _ => Left (Broken "wrong shared result type")
-      h2 <- assertOk "release result" (dropVal DropFull v h1)
-      h3 <- assertOk "release left" (dropVal DropFull (VCell x) h2)
-      h4 <- assertOk "release right" (dropVal DropFull (VCell y) h3)
+      h2 <- assertOk "release result" (dropVal VDFull v h1)
+      h3 <- assertOk "release left" (dropVal VDFull (TSum 1 ** VCell x) h2)
+      h4 <- assertOk "release right" (dropVal VDFull (TSum 1 ** VCell y) h3)
       let copies : Nat = case use of PackViews => 3; _ => 1
       expect "view contents and balanced references" (replicate copies expected, 0)
              (values,h4.liveAllocCount)
@@ -306,49 +306,72 @@ checkEvalContracts = do
   let (ha, h0) = allocHole emptyHeap
   _ <- assertEq "dupVal rejects strictly linear capabilities"
          (Just FaultLinearDup, Just FaultLinearDup, Just FaultLinearDup)
-         (faultOf (dupVal (VToken Nothing) h0), faultOf (dupVal (VHole ha) h0), faultOf (dupVal (VBuilder "") h0))
-  let (ca, h1) = allocCell 1 1 [mkVBits W64 Signed 7, VAtom 1 0] emptyHeap
-  _ <- assertEq "DropToken rejects non-tokens and null token; DropFull rejects tokens"
-         (Just (FaultTokenDropKind DropToken), Just FaultDropNullToken, Just (FaultTokenDropKind DropFull))
-         (faultOf (dropVal DropToken (VCell ca) h1),
-          faultOf (dropVal DropToken (VToken Nothing) h1),
-          faultOf (dropVal DropFull (VToken Nothing) h1))
-  hFilled <- assertOk "fill hole for drop test" (fillHole ha (mkVBits W64 Signed 9) h0)
-  hDropped <- assertOk "drop filled hole once" (dropVal DropFull (VHole ha) hFilled)
-  _ <- assertEq "second drop on taken hole faults as double free"
-         (Just (FaultDoubleFree (AddrHole ha)))
-         (faultOf (dropVal DropFull (VHole ha) hDropped))
-  let (_, hLeak) = allocCell 1 1 [mkVBits W64 Signed 1, VAtom 1 0] emptyHeap
+         (faultOf (dupVal (_ ** VToken Nothing) h0), faultOf (dupVal (THolePtr i64Ty ** VHole ha) h0), faultOf (dupVal (_ ** VBuilder "") h0))
+  let (ca, h1) = allocCell 1 1 [mkVBits W64 Signed 7, (_ ** VPlain 1 0 [])] emptyHeap
       retUnit : FnGraph
       retUnit = MkFnGraph "noop" TUnit 0
                   [bindNode 0 TUnit 0 [] (InstConst CUnit), (mkTermNode 1 0 [0] InstReturn).node]
                   [MkRegionNode 0 Nothing RgnFnBody [] [] [] 1]
+      dropped : DropKind -> Val -> Maybe MachineFault
+      dropped dk v = case next [] retUnit (bindNode 9 TUnit 0 [8] (InstDrop dk)) [v] h1 of
+        Done (Left (StopFault f _)) => Just f
+        _ => Nothing
+  _ <- assertEq "DropToken rejects non-tokens and null token; DropFull rejects tokens"
+         (Just (FaultIllTyped (Node 9)), Just FaultDropNullToken, Just (FaultTokenDropKind DropFull))
+         (dropped DropToken (TSum 1 ** VCell ca), dropped DropToken (_ ** VToken Nothing), dropped DropFull (_ ** VToken Nothing))
+  hFilled <- assertOk "fill hole for drop test" (fillHole ha (mkVBits W64 Signed 9) h0)
+  hDropped <- assertOk "drop filled hole once" (dropVal VDFull (THolePtr i64Ty ** VHole ha) hFilled)
+  _ <- assertEq "second drop on taken hole faults as double free"
+         (Just (FaultDoubleFree ha))
+         (faultOf (dropVal VDFull (THolePtr i64Ty ** VHole ha) hDropped))
+  let (_, hLeak) = allocCell 1 1 [mkVBits W64 Signed 1, (_ ** VPlain 1 0 [])] emptyHeap
   OutFault (FaultMemoryLeak 1) _ <- pure (runFnChecked 16 [retUnit] retUnit [] hLeak)
     | _ => Left (Broken "runFnChecked must detect leaked live allocations")
   OutFault (FaultMemoryLeak 1) _ <- pure (runFnChecked 16 [retUnit] retUnit [] h0)
     | _ => Left (Broken "runFnChecked must detect unconsumed TRMC holes")
-  f2 <- assertOk "SIToFP 2" (evalCast CastSIToFP TF64 (mkVBits W64 Signed 2))
-  f3 <- assertOk "SIToFP 3" (evalCast CastSIToFP TF64 (mkVBits W64 Signed 3))
-  fused <- assertOk "FMA" (evalAlu AluFma TF64 [VF64 0x3FF0000000000001, VF64 0x3FEFFFFFFFFFFFFE, VF64 0xBFF0000000000000])
-  lut <- assertOk "Lut4 nibble 2" (evalAlu AluLut4 (TInt W64 Unsigned) [mkVBits W8 Unsigned 2, mkVBits W64 Unsigned 0x0000000000000B00])
-  acBool <- assertOk "AcOp bool xor" (evalAcOp AcXor (VBool True) (VBool False))
-  acF64  <- assertOk "AcOp f64 add"  (evalAcOp AcAdd f2 f3)
-  acF64I <- assertOk "FPToSI 5"      (evalCast CastFPToSI i64Ty acF64)
+  let fillCaf : FnGraph
+      fillCaf = MkFnGraph "fill_caf" TUnit 0
+                  [ bindNode 1 i64Ty 0 [] (InstConst (CBits W64 Signed 7)), bindNode 2 listTy 0 [] (InstConst (CAtom 1 0))
+                  , bindNode 3 (TIORef listTy) 0 [2] (InstAlloc AllocCaf), bindNode 4 listTy 0 [1, 2] (InstCon 1 1 FreshCell)
+                  , bindNode 5 TUnit 0 [3, 4] InstStore, bindNode 6 TUnit 0 [4] (InstDrop DropFull)
+                  , bindNode 7 TUnit 0 [] (InstConst CUnit), (mkTermNode 8 0 [7] InstReturn).node ]
+                  [MkRegionNode 0 Nothing RgnFnBody [] [] [3, 4, 5, 6] 8]
+  (OutReturned (_ ** VUnit) held, OutReturned (_ ** VUnit) done) <- pure (runFn 16 [fillCaf] fillCaf [] emptyHeap, runFnChecked 16 [fillCaf] fillCaf [] emptyHeap)
+    | _ => Left (Broken "filling a constant must return")
+  _ <- assertEq "a checked return releases what a constant holds" (1, 0) (held.liveAllocCount, done.liveAllocCount)
+  let tally : FnGraph
+      tally = MkFnGraph "tally" i64Ty 0
+        [ bindNode 1 i64Ty 0 [] (InstConst (CBits W64 Signed 0)), (mkTermNode 2 0 [0, 1] (InstJump 1)).node
+        , (mkTermNode 5 1 [3] (InstSwitch [(0, 2)] 3)).node, (mkTermNode 6 2 [4] InstReturn).node
+        , bindNode 7 i64Ty 3 [3, 3] (InstAlu AluMul), bindNode 8 i64Ty 3 [3, 1] (InstReduce (MkScalarStep AcAdd i64Ty ReduceInt) fpContractStrict 4)
+        , bindNode 10 i64Ty 4 [9, 3] (InstAlu AluMul), (mkTermNode 11 4 [10] InstReturn).node
+        , bindNode 12 i64Ty 3 [7, 8] (InstAlu AluAdd), bindNode 13 i64Ty 3 [4, 12] (InstAlu AluAdd)
+        , bindNode 14 i64Ty 1 [] (InstConst (CBits W64 Signed 1)), bindNode 15 i64Ty 3 [3, 14] (InstAlu AluSub)
+        , (mkTermNode 16 3 [15, 13] (InstJump 1)).node ]
+        [ MkRegionNode 0 Nothing  RgnFnBody     [MkBlockArg 0 i64Ty Borrow] [(0, 1)] [] 2
+        , MkRegionNode 1 (Just 0) RgnLoop       [MkBlockArg 3 i64Ty Borrow, MkBlockArg 4 i64Ty Borrow] [] [] 5
+        , MkRegionNode 2 (Just 1) RgnSwitchArm  [] [] [] 6
+        , MkRegionNode 3 (Just 1) RgnSwitchArm  [] [] [8] 16
+        , MkRegionNode 4 (Just 3) RgnReduceBody [MkBlockArg 9 i64Ty Borrow] [] [] 11 ]
+  _ <- assertOk "verify a loop whose arm and reduction compute from its parameter" (verifyModule PhPostArrays noImports (MkUIRModule "tally" [] [] [tally]))
+  (OutReturned summed _) <- pure (runFn 64 [tally] tally [mkVBits W64 Signed 3] emptyHeap)
+    | _ => Left (Broken "the loop must return")
+  _ <- assertEq "no round of a loop sees a value computed in an earlier one" (mkVBits W64 Signed 25) summed
+  let scalar : (t : Ty) -> Instruction -> List Val -> Either MachineFault Val
+      scalar t ins vs = map (\v => (t ** v)) (evalPure 9 t ins vs)
+      f64 : Bits64 -> Val
+      f64 x = (TF64 ** VF64 x)
+  let (Exact acBool, Modelled acF64) = (combine AcXor (VBool True) (VBool False), combine AcAdd (VF64 0x4000000000000000) (VF64 0x4008000000000000))
+    | _ => Left (Broken "a reduction must combine booleans and doubles")
   _ <- assertEq "FMA rounds once, Lut4/AcOp roundtrip, width/non-finite rejection, and VBits normalization"
-         (VF64 0xB970000000000000,
-          mkVBits W64 Unsigned 0xB,
-          VBool True,
-          mkVBits W64 Signed 5,
-          Just (FaultMismatch (MismatchAcOp AcAdd)),
-          Just (FaultMismatch (MismatchCastNonFinite CastFPToSI)),
-          mkVBits W8 Unsigned 1)
-         (fused,
-          lut,
-          acBool,
-          acF64I,
-          faultOf (evalAcOp AcAdd (mkVBits W32 Signed 1) (mkVBits W64 Signed 2)),
-          faultOf (evalCast CastFPToSI i64Ty (VF64 0x7FF8000000000000)),
-          mkVBits W8 Unsigned 257)
+         [Right (f64 0xB970000000000000), Right (mkVBits W64 Unsigned 0xB), Right (f64 0x4000000000000000), Right (mkVBits W64 Signed 5),
+           Left (FaultIllTyped (Node 9)), Left (FaultScalar NotFinite), Right (TBool ** VBool True), Right (mkVBits W8 Unsigned 1)]
+         [scalar TF64 (InstAlu AluFma) (map f64 [0x3FF0000000000001, 0x3FEFFFFFFFFFFFFE, 0xBFF0000000000000]),
+           scalar (TInt W64 Unsigned) (InstAlu AluLut4) [mkVBits W8 Unsigned 2, mkVBits W64 Unsigned 0x0000000000000B00],
+           scalar TF64 (InstCast CastSIToFP) [mkVBits W64 Signed 2],
+           scalar i64Ty (InstCast CastFPToSI) [(TF64 ** acF64)],
+           scalar i64Ty (InstAlu AluAdd) [mkVBits W32 Signed 1, mkVBits W64 Signed 2],
+           scalar i64Ty (InstCast CastFPToSI) [f64 0x7FF8000000000000], Right (TBool ** acBool), Right (mkVBits W8 Unsigned 257)]
   Right "PASS: checked Eval contracts (linear dup, token/hole drops, leak detection, FMA/Lut4/AcOp/casts, VBits)"
 
 public export
@@ -368,8 +391,8 @@ runOptAndMemorySuite = do
           ([countOp OpExtCall algFg,
             countOp OpField algFg, countOp OpTag algFg, countOp OpCon algFg],
            algSt.folded >= 10, algSt.dced >= 15)
-  (aPostT, _) <- evalFn algRw  "algebra_test" [mkVBits W64 Signed 10, VBool True]  emptyHeap
-  (aPostF, _) <- evalFn algRw  "algebra_test" [mkVBits W64 Signed 10, VBool False] emptyHeap
+  (aPostT, _) <- evalFn algRw  "algebra_test" [mkVBits W64 Signed 10, (_ ** VBool True)]  emptyHeap
+  (aPostF, _) <- evalFn algRw  "algebra_test" [mkVBits W64 Signed 10, (_ ** VBool False)] emptyHeap
   o4 <- assertEq "algebra branches yield 52 and 19"
           (mkVBits W64 Signed 52, mkVBits W64 Signed 19) (aPostT, aPostF)
 
@@ -398,11 +421,11 @@ runOptAndMemorySuite = do
           [1, 0, 0, 0]
           [seSt.switchesFolded, countOp OpSwitch swFg, countOp OpCrash swFg, countOp OpCon etaFg]
   (swV, _) <- evalFn seRw "const_switch" [] emptyHeap
-  let (etaAddr, hEta) = allocCell 1 1 [mkVBits W64 Signed 99, VAtom 1 0] emptyHeap
-  (etaPost, _) <- evalFn seRw  "con_eta" [VCell etaAddr] hEta
+  let (etaAddr, hEta) = allocCell 1 1 [mkVBits W64 Signed 99, (_ ** VPlain 1 0 [])] emptyHeap
+  (etaPost, _) <- evalFn seRw  "con_eta" [(TSum 1 ** VCell etaAddr)] hEta
   etaList <- readListVal 10 hEta etaPost
   o9 <- assertEq "const_switch returns 42 and con_eta preserves exact list value"
-          (mkVBits W64 Signed 42, VCell etaAddr, [99])
+          (mkVBits W64 Signed 42, (TSum 1 ** VCell etaAddr), [99])
           (swV, etaPost, etaList)
 
   let memMod = mkMemorySuiteMod
@@ -429,30 +452,30 @@ runOptAndMemorySuite = do
   o12 <- assertEq "pure_enum_id (maxCellBytes=0) emits 0 OpDup and 0 OpDrop"
            (0, 0) (countOp OpDup enumFn, countOp OpDrop enumFn)
 
-  let (uAddr, hU0) = allocCell 1 1 [mkVBits W64 Signed 41, VAtom 1 0] emptyHeap
+  let (uAddr, hU0) = allocCell 1 1 [mkVBits W64 Signed 41, (_ ** VPlain 1 0 [])] emptyHeap
   let madeBefore = hU0.allocsMade
-  (incPostU, hPostU) <- evalFn memOut "inc_hd" [VCell uAddr] hU0
+  (incPostU, hPostU) <- evalFn memOut "inc_hd" [(TSum 1 ** VCell uAddr)] hU0
   postListU <- readListVal 10 hPostU incPostU
-  hPostUDropped <- assertOk "drop inc_hd unique result" (dropVal DropFull incPostU hPostU)
+  hPostUDropped <- assertOk "drop inc_hd unique result" (dropVal VDFull incPostU hPostU)
   o13 <- assertEq "inc_hd returns [42] with same addr reused, 0 new allocs, 0 leaks"
-           ([42], VCell uAddr, madeBefore, 0)
+           ([42], (TSum 1 ** VCell uAddr), madeBefore, 0)
            (postListU, incPostU, hPostU.allocsMade, hPostUDropped.liveAllocCount)
 
-  let (sAddr, hS0) = allocCell 1 1 [mkVBits W64 Signed 41, VAtom 1 0] emptyHeap
-  hS1 <- assertOk "dup shared input" (dupVal (VCell sAddr) hS0)
-  (incPostS, hPostS) <- evalFn memOut "inc_hd" [VCell sAddr] hS1
+  let (sAddr, hS0) = allocCell 1 1 [mkVBits W64 Signed 41, (_ ** VPlain 1 0 [])] emptyHeap
+  hS1 <- assertOk "dup shared input" (dupVal (TSum 1 ** VCell sAddr) hS0)
+  (incPostS, hPostS) <- evalFn memOut "inc_hd" [(TSum 1 ** VCell sAddr)] hS1
   postListS <- readListVal 10 hPostS incPostS
-  origListS <- readListVal 10 hPostS (VCell sAddr)
-  hPostS1 <- assertOk "drop inc_hd shared result" (dropVal DropFull incPostS hPostS)
-  hPostS2 <- assertOk "drop original shared input" (dropVal DropFull (VCell sAddr) hPostS1)
+  origListS <- readListVal 10 hPostS (TSum 1 ** VCell sAddr)
+  hPostS1 <- assertOk "drop inc_hd shared result" (dropVal VDFull incPostS hPostS)
+  hPostS2 <- assertOk "drop original shared input" (dropVal VDFull (TSum 1 ** VCell sAddr) hPostS1)
   o14 <- assertEq "shared inc_hd returns a fresh cell [42], original [41] intact, 0 leaks"
            ([42], [41], True, 0)
-           (postListS, origListS, incPostS /= VCell sAddr, hPostS2.liveAllocCount)
+           (postListS, origListS, incPostS /= (TSum 1 ** VCell sAddr), hPostS2.liveAllocCount)
 
   (mtPost, hMt)  <- evalFn memOut "make_and_tail" [mkVBits W64 Signed 77] emptyHeap
-  let (chAddr, hCh0) = allocCell 1 1 [mkVBits W64 Signed 55, VAtom 1 0] emptyHeap
-  (chPost, hCh1) <- evalFn memOut "call_head" [VCell chAddr] hCh0
-  hCh2 <- assertOk "drop borrowed input after call_head" (dropVal DropFull (VCell chAddr) hCh1)
+  let (chAddr, hCh0) = allocCell 1 1 [mkVBits W64 Signed 55, (_ ** VPlain 1 0 [])] emptyHeap
+  (chPost, hCh1) <- evalFn memOut "call_head" [(TSum 1 ** VCell chAddr)] hCh0
+  hCh2 <- assertOk "drop borrowed input after call_head" (dropVal VDFull (TSum 1 ** VCell chAddr) hCh1)
   o15 <- assertEq "make_and_tail and call_head results & 0 heap leaks"
            (mkVBits W64 Signed 77, 0, mkVBits W64 Signed 55, 0)
            (mtPost, hMt.liveAllocCount, chPost, hCh2.liveAllocCount)
@@ -468,18 +491,18 @@ runOptAndMemorySuite = do
            [1, 1, 1, 0]
            [countOp OpReset crFn, countOp OpReuse crFn, maybeTokDrops, countOp OpCon crFn]
 
-  let (c1Addr, hC1) = allocCell 1 1 [mkVBits W64 Signed 10, VAtom 1 0] emptyHeap
+  let (c1Addr, hC1) = allocCell 1 1 [mkVBits W64 Signed 10, (_ ** VPlain 1 0 [])] emptyHeap
   let madeC1 = hC1.allocsMade
-  (crTruePost, hCrTPost) <- evalFn crOut "maybe_inc" [VCell c1Addr, VBool True]  hC1
+  (crTruePost, hCrTPost) <- evalFn crOut "maybe_inc" [(TSum 1 ** VCell c1Addr), (_ ** VBool True)]  hC1
   lCrTPost <- readListVal 10 hCrTPost crTruePost
-  hCrTDrop <- assertOk "drop maybe_inc True result" (dropVal DropFull crTruePost hCrTPost)
-  let (c2Addr, hC2) = allocCell 1 1 [mkVBits W64 Signed 10, VAtom 1 0] emptyHeap
-  (crFalsePost, hCrFPost) <- evalFn crOut "maybe_inc" [VCell c2Addr, VBool False] hC2
+  hCrTDrop <- assertOk "drop maybe_inc True result" (dropVal VDFull crTruePost hCrTPost)
+  let (c2Addr, hC2) = allocCell 1 1 [mkVBits W64 Signed 10, (_ ** VPlain 1 0 [])] emptyHeap
+  (crFalsePost, hCrFPost) <- evalFn crOut "maybe_inc" [(TSum 1 ** VCell c2Addr), (_ ** VBool False)] hC2
   o17 <- assertEq "maybe_inc cross-region true arm returns [11], same addr reused, 0 allocs, 0 leaks"
-           ([11], VCell c1Addr, madeC1, 0)
+           ([11], (TSum 1 ** VCell c1Addr), madeC1, 0)
            (lCrTPost, crTruePost, hCrTPost.allocsMade, hCrTDrop.liveAllocCount)
   o18 <- assertEq "maybe_inc cross-region false arm returns Nil, DropMaybeToken frees token (0 leaks)"
-           (VAtom 1 0, 0)
+           ((_ ** VPlain 1 0 []), 0)
            (crFalsePost, hCrFPost.liveAllocCount)
 
   traverse_ (\n => traverse_ (checkViews n) [ReturnView,PackViews,TailView]) ([1..16] ++ [32])

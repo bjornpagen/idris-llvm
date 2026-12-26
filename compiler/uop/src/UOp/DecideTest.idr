@@ -135,7 +135,7 @@ checkLoweredEvalParity lbl th = do
   let domN = domainSize th.domain
       cpuAns = checkRangeCpu th.pred 0 (cast domN)
   case runFn 4096 [fg] fg [] emptyHeap of
-    OutReturned (VBits W32 Unsigned w) _ => do
+    OutReturned (_ ** VBits W32 Unsigned w) _ => do
       evalAns <- decodeOutcome domN (cast (rawBits w))
       assertOk ("UOp.Eval parity: " ++ lbl) (evalAns == cpuAns)
     _ => Left ("UOp.Eval parity: " ++ lbl ++ " unexpected outcome")

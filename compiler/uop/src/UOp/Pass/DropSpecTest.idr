@@ -92,41 +92,41 @@ treeTy = TSum 1; boxTy = TSum 2; exprTy = TSum 1
 mkStaticCell : Nat -> Nat -> List Val -> Heap -> (Val, Heap)
 mkStaticCell sid cid fs h =
   let (a, h1) = allocStaticCell (MkCtorTag sid cid) fs h
-  in (VCell a, h1)
+  in ((TSum sid ** VCell a), h1)
 
 mkBoxH : Integer -> Heap -> (Val, Heap)
-mkBoxH n h = let (a, h1) = allocCell 2 0 [mkVBits W64 Signed n] h in (VCell a, h1)
+mkBoxH n h = let (a, h1) = allocCell 2 0 [mkVBits W64 Signed n] h in ((boxTy ** VCell a), h1)
 
 readBoxH : Heap -> Val -> Tested Integer
-readBoxH h (VCell a) = case lookup a h.cells of
-  Just (CellLive _ 2 0 [VBits W64 Signed n]) => Right (toSignedWord W64 n)
-  Just (CellStatic 2 0 [VBits W64 Signed n]) => Right (toSignedWord W64 n)
+readBoxH h (_ ** VCell a) = case stateAt a h of
+  Right (Live _ (Cell (MkCtorTag 2 0) [Whole (_ ** VBits W64 Signed n)])) => Right (toSignedWord W64 n)
+  Right (Static (Cell (MkCtorTag 2 0) [Whole (_ ** VBits W64 Signed n)])) => Right (toSignedWord W64 n)
   _ => Left (Refused "bad box" a)
 readBoxH _ v = Left (Refused "not box" v)
 
 mkNodeH : Bool -> Val -> Integer -> Integer -> Val -> Heap -> (Val, Heap)
 mkNodeH col l k v r h0 =
   let (kb, h1) = mkBoxH k h0; (vb, h2) = mkBoxH v h1
-      (a, h3) = allocCell 1 1 [VBool col, l, kb, vb, r] h2
-  in (VCell a, h3)
+      (a, h3) = allocCell 1 1 [(_ ** VBool col), l, kb, vb, r] h2
+  in ((TSum 1 ** VCell a), h3)
 
 readTreeH : Nat -> Heap -> Val -> Tested (List (Integer, Integer))
 readTreeH Z _ _ = Left (Broken "tree depth")
-readTreeH (S _) _ (VAtom 1 0) = Right []
-readTreeH (S d) h (VCell a) = case lookup a h.cells of
-  Just (CellLive _ 1 1 [VBool _, l, kb, vb, r]) => do ls <- readTreeH d h l; k <- readBoxH h kb; v <- readBoxH h vb; rs <- readTreeH d h r; Right (ls ++ [(k, v)] ++ rs)
-  Just (CellStatic 1 1 [VBool _, l, kb, vb, r]) => do ls <- readTreeH d h l; k <- readBoxH h kb; v <- readBoxH h vb; rs <- readTreeH d h r; Right (ls ++ [(k, v)] ++ rs)
+readTreeH (S _) _ (_ ** VPlain 1 0 []) = Right []
+readTreeH (S d) h (_ ** VCell a) = case stateAt a h of
+  Right (Live _ (Cell (MkCtorTag 1 1) [Whole (_ ** VBool _), Whole l, Whole kb, Whole vb, Whole r])) => do ls <- readTreeH d h l; k <- readBoxH h kb; v <- readBoxH h vb; rs <- readTreeH d h r; Right (ls ++ [(k, v)] ++ rs)
+  Right (Static (Cell (MkCtorTag 1 1) [Whole (_ ** VBool _), Whole l, Whole kb, Whole vb, Whole r])) => do ls <- readTreeH d h l; k <- readBoxH h kb; v <- readBoxH h vb; rs <- readTreeH d h r; Right (ls ++ [(k, v)] ++ rs)
   _ => Left (Refused "bad tree" a)
 readTreeH _ _ v = Left (Refused "not tree" v)
 
 evalAstVal : Nat -> Heap -> Val -> Tested Integer
 evalAstVal Z _ _ = Left (Broken "ast depth")
-evalAstVal (S d) h (VCell a) = case lookup a h.cells of
-  Just (CellLive _ 1 0 [VBits W64 Signed n]) => Right (toSignedWord W64 n)
-  Just (CellLive _ 1 1 [l, r]) => do lv <- evalAstVal d h l; rv <- evalAstVal d h r; Right (lv + rv)
-  Just (CellLive _ 1 2 [nm, rhs, bd]) => do nv <- readBoxH h nm; rv <- evalAstVal d h rhs; bv <- evalAstVal d h bd; Right (nv * 100 + rv + bv)
-  Just (CellLive _ 1 3 [tg, sub]) => do tv <- readBoxH h tg; sv <- evalAstVal d h sub; Right (tv + sv)
-  Just (CellLive _ 1 4 [sub]) => map (* 2) (evalAstVal d h sub)
+evalAstVal (S d) h (_ ** VCell a) = case stateAt a h of
+  Right (Live _ (Cell (MkCtorTag 1 0) [Whole (_ ** VBits W64 Signed n)])) => Right (toSignedWord W64 n)
+  Right (Live _ (Cell (MkCtorTag 1 1) [Whole l, Whole r])) => do lv <- evalAstVal d h l; rv <- evalAstVal d h r; Right (lv + rv)
+  Right (Live _ (Cell (MkCtorTag 1 2) [Whole nm, Whole rhs, Whole bd])) => do nv <- readBoxH h nm; rv <- evalAstVal d h rhs; bv <- evalAstVal d h bd; Right (nv * 100 + rv + bv)
+  Right (Live _ (Cell (MkCtorTag 1 3) [Whole tg, Whole sub])) => do tv <- readBoxH h tg; sv <- evalAstVal d h sub; Right (tv + sv)
+  Right (Live _ (Cell (MkCtorTag 1 4) [Whole sub])) => map (* 2) (evalAstVal d h sub)
   _ => Left (Refused "bad ast" a)
 evalAstVal _ _ v = Left (Refused "not ast" v)
 
@@ -230,16 +230,16 @@ mkSafetyNegMod =
 
 mkSampleTree : Heap -> (Val, Heap)
 mkSampleTree h0 =
-  let (l, h1) = mkNodeH False (VAtom 1 0) 10 100 (VAtom 1 0) h0
-      (r, h2) = mkNodeH False (VAtom 1 0) 30 300 (VAtom 1 0) h1
+  let (l, h1) = mkNodeH False (_ ** VPlain 1 0 []) 10 100 (_ ** VPlain 1 0 []) h0
+      (r, h2) = mkNodeH False (_ ** VPlain 1 0 []) 30 300 (_ ** VPlain 1 0 []) h1
   in mkNodeH True l 20 200 r h2
 
 mkStaticTree : Heap -> (Val, Heap)
 mkStaticTree h0 =
   let (k10, h1) = mkStaticCell 2 0 [mkVBits W64 Signed 10] h0; (v100, h2) = mkStaticCell 2 0 [mkVBits W64 Signed 100] h1
       (k20, h3) = mkStaticCell 2 0 [mkVBits W64 Signed 20] h2; (v200, h4) = mkStaticCell 2 0 [mkVBits W64 Signed 200] h3
-      (l, h5)   = mkStaticCell 1 1 [VBool False, VAtom 1 0, k10, v100, VAtom 1 0] h4
-  in mkStaticCell 1 1 [VBool True, l, k20, v200, VAtom 1 0] h5
+      (l, h5)   = mkStaticCell 1 1 [(_ ** VBool False), (_ ** VPlain 1 0 []), k10, v100, (_ ** VPlain 1 0 [])] h4
+  in mkStaticCell 1 1 [(_ ** VBool True), l, k20, v200, (_ ** VPlain 1 0 [])] h5
 
 public export
 runDropSpecSuite : Tested (List String)
@@ -261,7 +261,7 @@ runDropSpecSuite = do
   (rbPreV1, rbPreH1) <- evalFn rbPre "rbtree_insert" [tU1, k40, v400] hU1c
   (rbOptV1, rbOptH1) <- evalFn rbOpt "rbtree_insert" [tU1, k40, v400] hU1c
   trPre1 <- readTreeH 20 rbPreH1 rbPreV1; trOpt1 <- readTreeH 20 rbOptH1 rbOptV1
-  hU1Clean <- assertOk "drop rbtree unique insert" (dropVal DropFull rbOptV1 rbOptH1)
+  hU1Clean <- assertOk "drop rbtree unique insert" (dropVal VDFull rbOptV1 rbOptH1)
   r2 <- assertEq "RBTree UNIQUE insert(40,400): exact parity, 1 leaf alloc, 0 RC ops, 0 leaks"
           (trPre1, S ab1, 0, 0) (trOpt1, rbOptH1.allocsMade, rbOptH1.rcOpsCount, hU1Clean.liveAllocCount)
 
@@ -269,7 +269,7 @@ runDropSpecSuite = do
   (rbPreV2, rbPreH2) <- evalFn rbPre "rbtree_insert" [tU2, k30, v999] hU2c
   (rbOptV2, rbOptH2) <- evalFn rbOpt "rbtree_insert" [tU2, k30, v999] hU2c
   trPre2 <- readTreeH 20 rbPreH2 rbPreV2; trOpt2 <- readTreeH 20 rbOptH2 rbOptV2
-  hU2Clean <- assertOk "drop rbtree unique update" (dropVal DropFull rbOptV2 rbOptH2)
+  hU2Clean <- assertOk "drop rbtree unique update" (dropVal VDFull rbOptV2 rbOptH2)
   r3 <- assertEq "RBTree UNIQUE update(30->999): exact parity, 0 allocs, same root addr, 0 leaks"
           (trPre2, ab2, tU2, 0) (trOpt2, rbOptH2.allocsMade, rbOptV2, hU2Clean.liveAllocCount)
 
@@ -278,8 +278,8 @@ runDropSpecSuite = do
   let (sk40, hS1c) = mkBoxH 40 hS1b; (sv400, hS1d) = mkBoxH 400 hS1c
   (rbOptS1, hOptS1) <- evalFn rbOpt "rbtree_insert" [tS1, sk40, sv400] hS1d
   trNewS1 <- readTreeH 20 hOptS1 rbOptS1; trOrigS1 <- readTreeH 20 hOptS1 tS1
-  hS1c1 <- assertOk "drop shared new" (dropVal DropFull rbOptS1 hOptS1)
-  hS1c2 <- assertOk "drop shared orig" (dropVal DropFull tS1 hS1c1)
+  hS1c1 <- assertOk "drop shared new" (dropVal VDFull rbOptS1 hOptS1)
+  hS1c2 <- assertOk "drop shared orig" (dropVal VDFull tS1 hS1c1)
   r4 <- assertEq "RBTree SHARED insert(40,400): fresh tree exact, original intact, 0 leaks"
           ([(10,100),(20,200),(30,300),(40,400)], [(10,100),(20,200),(30,300)], True, 0)
           (trNewS1, trOrigS1, rbOptS1 /= tS1, hS1c2.liveAllocCount)
@@ -287,7 +287,7 @@ runDropSpecSuite = do
   let (tSt, hSt0) = mkStaticTree emptyHeap; (stk30, hSt1) = mkBoxH 30 hSt0; (stv300, hSt2) = mkBoxH 300 hSt1
   (rbStV, hSt3) <- evalFn rbOpt "rbtree_insert" [tSt, stk30, stv300] hSt2
   trStNew <- readTreeH 20 hSt3 rbStV; trStOrig <- readTreeH 20 hSt3 tSt
-  hStCl <- assertOk "drop static new" (dropVal DropFull rbStV hSt3)
+  hStCl <- assertOk "drop static new" (dropVal VDFull rbStV hSt3)
   r5 <- assertEq "RBTree STATIC root insert(30,300): takes shared slow-path, orig intact, 0 leaks"
           ([(10,100),(20,200),(30,300)], [(10,100),(20,200)], True, 0)
           (trStNew, trStOrig, rbStV /= tSt, hStCl.liveAllocCount)
@@ -309,13 +309,13 @@ runDropSpecSuite = do
   (luPreV, hLuPre) <- evalFn lmPre "list_map_inc" [lu, mkVBits W64 Signed 5] hLu0
   (luOptV, hLuOpt) <- evalFn lmOpt "list_map_inc" [lu, mkVBits W64 Signed 5] hLu0
   lPre <- readListVal 20 hLuPre luPreV; lOpt <- readListVal 20 hLuOpt luOptV
-  hLuCl <- assertOk "drop list unique" (dropVal DropFull luOptV hLuOpt)
+  hLuCl <- assertOk "drop list unique" (dropVal VDFull luOptV hLuOpt)
   let (ls, hLs0) = buildListHeap [10, 20, 30, 40] emptyHeap
   hLs1 <- assertOk "dup shared list" (dupVal ls hLs0)
   (lsOptV, hLsOpt) <- evalFn lmOpt "list_map_inc" [ls, mkVBits W64 Signed 5] hLs1
   lNewS <- readListVal 20 hLsOpt lsOptV; lOrigS <- readListVal 20 hLsOpt ls
-  hLsC1 <- assertOk "drop list shared new" (dropVal DropFull lsOptV hLsOpt)
-  hLsC2 <- assertOk "drop list shared orig" (dropVal DropFull ls hLsC1)
+  hLsC1 <- assertOk "drop list shared new" (dropVal VDFull lsOptV hLsOpt)
+  hLsC2 <- assertOk "drop list shared orig" (dropVal VDFull ls hLsC1)
   r7 <- assertEq "List.map UNIQUE (0 allocs, 0 RC, same addr, 0 leaks) & SHARED (orig intact, 0 leaks)"
           ((lPre, [allocsLu, 0, 0, 0]), (lu, the (List Integer) [15,25,35,45], the (List Integer) [10,20,30,40]))
           ((lOpt, [hLuOpt.allocsMade, hLuOpt.rcOpsCount, hLuCl.liveAllocCount, hLsC2.liveAllocCount]), (luOptV, lNewS, lOrigS))
@@ -334,22 +334,22 @@ runDropSpecSuite = do
   let mkAst : Heap -> (Val, Heap)
       mkAst h0 =
         let (b7, h1) = mkBoxH 7 h0; (b3, h2) = mkBoxH 3 h1
-            (l10, h3) = allocCell 1 0 [mkVBits W64 Signed 10] h2; (ann, h4) = allocCell 1 3 [b3, VCell l10] h3
-            (l2, h5) = allocCell 1 0 [mkVBits W64 Signed 2] h4; (dp, h6) = allocCell 1 4 [VCell l2] h5
-            (l5, h7) = allocCell 1 0 [mkVBits W64 Signed 5] h6; (ad, h8) = allocCell 1 1 [VCell dp, VCell l5] h7
-            (lt, h9) = allocCell 1 2 [b7, VCell ann, VCell ad] h8
-        in (VCell lt, h9)
+            (l10, h3) = allocCell 1 0 [mkVBits W64 Signed 10] h2; (ann, h4) = allocCell 1 3 [b3, (TSum 1 ** VCell l10)] h3
+            (l2, h5) = allocCell 1 0 [mkVBits W64 Signed 2] h4; (dp, h6) = allocCell 1 4 [(TSum 1 ** VCell l2)] h5
+            (l5, h7) = allocCell 1 0 [mkVBits W64 Signed 5] h6; (ad, h8) = allocCell 1 1 [(TSum 1 ** VCell dp), (TSum 1 ** VCell l5)] h7
+            (lt, h9) = allocCell 1 2 [b7, (TSum 1 ** VCell ann), (TSum 1 ** VCell ad)] h8
+        in ((TSum 1 ** VCell lt), h9)
   let (aU, hAU0) = mkAst emptyHeap
   (aPreV, hAPre) <- evalFn astPre "ast_map_expr" [aU, mkVBits W64 Signed 1] hAU0
   (aOptV, hAOpt) <- evalFn astOpt "ast_map_expr" [aU, mkVBits W64 Signed 1] hAU0
   vAPre <- evalAstVal 20 hAPre aPreV; vAOpt <- evalAstVal 20 hAOpt aOptV
-  hACl <- assertOk "drop ast unique" (dropVal DropFull aOptV hAOpt)
+  hACl <- assertOk "drop ast unique" (dropVal VDFull aOptV hAOpt)
   let (aS, hAS0) = mkAst emptyHeap
   hAS1 <- assertOk "dup shared ast" (dupVal aS hAS0)
   (aSOptV, hASOpt) <- evalFn astOpt "ast_map_expr" [aS, mkVBits W64 Signed 1] hAS1
   vASNew <- evalAstVal 20 hASOpt aSOptV; vASOrig <- evalAstVal 20 hASOpt aS
-  hASC1 <- assertOk "drop ast shared new" (dropVal DropFull aSOptV hASOpt)
-  hASC2 <- assertOk "drop ast shared orig" (dropVal DropFull aS hASC1)
+  hASC1 <- assertOk "drop ast shared new" (dropVal VDFull aSOptV hASOpt)
+  hASC2 <- assertOk "drop ast shared orig" (dropVal VDFull aS hASC1)
   r9 <- assertEq ("Ast.mapExpr Eval parity UNIQUE(rc=" ++ show hAOpt.rcOpsCount ++ ") & SHARED(orig=722, 0 leaks)")
           (vAPre, 0, vAPre, 722, 0) (vAOpt, hACl.liveAllocCount, vASNew, vASOrig, hASC2.liveAllocCount)
 
@@ -359,7 +359,7 @@ runDropSpecSuite = do
   let (bList, hB0) = buildListHeap [1, 2] emptyHeap
   hB1 <- assertOk "dup barrier list" (dupVal bList hB0)
   (bRes, hB2) <- evalFn negOpt "barrier_test" [bList] hB1
-  hB3 <- assertOk "drop barrier orig" (dropVal DropFull bList hB2)
+  hB3 <- assertOk "drop barrier orig" (dropVal VDFull bList hB2)
   let idemOk = stable rbLay rbOpt && stable lmLay lmOpt && stable astLay astOpt
   r10 <- assertEq "Safety barrier + self-recursive drop guard (0 spec) + universal pass idempotence"
            (True, mkVBits W64 Signed 7, 0, True) (stable negLay negPre, bRes, hB3.liveAllocCount, idemOk)

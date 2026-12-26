@@ -27,6 +27,7 @@ modules
   , UOp.Id
   , UOp.Id.Numbered
   , UOp.Arena
+  , UOp.Value
   , UOp.Digits
   , UOp.Wire
   , UOp.Contract

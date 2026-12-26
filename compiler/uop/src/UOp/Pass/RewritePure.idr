@@ -19,6 +19,7 @@ import UOp.Pass.STTables
 import UOp.Pass.DivConst
 import UOp.Typed
 import UOp.Types
+import UOp.Value
 
 %hide Prelude.(>>)
 %default total
@@ -368,18 +369,18 @@ trySimplifyPureWith getTy getNd resolve sc nd =
       case getNd (resolve s0) of
         Nothing    => SimpNone
         Just inner => case inner.instr of
-          InstConst c0 => foldAlu aop [c0]
+          InstConst c0 => maybe SimpNone SimpConst $ foldAlu aop nd.ty [c0]
           _            => tryUnaryAlu aop inner
     (InstAlu aop, [x, y]) =>
       let cx = getC x; cy = getC y
       in case (cx, cy) of
-        (Just vx, Just vy) => case foldAlu aop [vx, vy] of
+        (Just vx, Just vy) => case maybe SimpNone SimpConst $ foldAlu aop nd.ty [vx, vy] of
           SimpNone => tryBinAlu aop x y cx cy
           hit      => hit
         _ => tryBinAlu aop x y cx cy
     (InstAlu aop, [a, b, c]) =>
       case (getC a, getC b, getC c) of
-        (Just va, Just vb, Just vc) => foldAlu aop [va, vb, vc]
+        (Just va, Just vb, Just vc) => maybe SimpNone SimpConst $ foldAlu aop nd.ty [va, vb, vc]
         _                           => SimpNone
     (InstCast cop, [s0]) =>
       if getTy s0 == Just nd.ty && (cop == CastBitcast || cop == CastSExt || cop == CastZExt || cop == CastTrunc)
@@ -388,7 +389,7 @@ trySimplifyPureWith getTy getNd resolve sc nd =
           Nothing    => SimpNone
           Just inner => case tryRoundTrip cop inner of
             SimpNone => case inner.instr of
-              InstConst cv => maybe SimpNone SimpConst (evalCastConst cop nd.ty cv)
+              InstConst cv => maybe SimpNone SimpConst (foldCast cop nd.ty cv)
               _            => SimpNone
             hit => hit
     (InstWhere, [c, t, f]) =>
@@ -421,11 +422,6 @@ trySimplifyPureWith getTy getNd resolve sc nd =
     getC u = case getNd (resolve u) of
       Just cn => case cn.instr of InstConst cv => Just cv; _ => Nothing
       Nothing => Nothing
-
-    foldAlu : AluOp -> List ConstVal -> SimplifyOutcome
-    foldAlu aop cvals = case evalAluConst aop cvals of
-      Just cv => if constTy cv == nd.ty then SimpConst cv else SimpNone
-      Nothing => SimpNone
 
     tagConst : Nat -> SimplifyOutcome
     tagConst cid = SimpConst (canonicalBits W32 Unsigned (cast cid))

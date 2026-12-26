@@ -394,6 +394,7 @@ mapArms : (RegionId -> RegionId) -> List (Integer, RegionId) -> List (Integer, R
 mapArms _ [] = []
 mapArms f ((k, r) :: rs) = (k, f r) :: mapArms f rs
 
+public export
 armRegions : List (Integer, RegionId) -> List RegionId -> List RegionId
 armRegions [] tail = tail
 armRegions ((_, r) :: rs) tail = r :: armRegions rs tail
@@ -422,17 +423,20 @@ public export
 viewNode : UOpNode -> (Ty, List UOpId, Instruction)
 viewNode n = (n.ty, n.src, n.instr)
 
+public export
+instrRegions : Instruction -> List RegionId
+instrRegions (InstSwitch arms d)  = armRegions arms [d]
+instrRegions (InstLambda _ r)     = [r]
+instrRegions (InstMemoDelay _ r)  = [r]
+instrRegions (InstArrayBuild _ r) = [r]
+instrRegions (InstArrayUpdate r)  = [r]
+instrRegions (InstRange _ r)      = [r]
+instrRegions (InstReduce _ _ r)   = [r]
+instrRegions _                    = []
+
 export
 childRegionsOfNode : UOpNode -> List RegionId
-childRegionsOfNode n = case n.instr of
-  InstSwitch arms d  => armRegions arms [d]
-  InstLambda _ r     => [r]
-  InstMemoDelay _ r  => [r]
-  InstArrayBuild _ r => [r]
-  InstArrayUpdate r  => [r]
-  InstRange _ r      => [r]
-  InstReduce _ _ r   => [r]
-  _                  => []
+childRegionsOfNode n = instrRegions n.instr
 
 export
 nodeRefRegions : UOpNode -> List RegionId

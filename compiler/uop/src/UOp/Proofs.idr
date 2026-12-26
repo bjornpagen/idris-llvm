@@ -814,33 +814,32 @@ public export
                 ScalarFamily (recipeNode u r key).op
 recipeFacts u r key = (opLaws _).recipe (cong (== RolePure) (recipeRole u r key))
 
+0 foundSelf : (t : Ty) -> (site : Site) -> (v : Value t) -> found t site (t ** v) = Right v
+foundSelf t site v with (decEqTy t t)
+  _ | Yes Refl = Refl
+  _ | No other = absurd (other Refl)
+
 ||| All three operands have been demanded before selection.
 public export
 0 whereSound : (u : UOpId) -> (r : RegionId) -> (ty : Ty) -> {auto 0 scalar : isManagedTy ty = False} ->
                (c, x, y : UOpId) ->
-               (b : Bool) -> (t, f : Val) ->
-               evalPureNode (recipeNode u r (PKWhere ty c x y {scalar})) [VBool b, t, f] =
+               (b : Bool) -> (t, f : Value ty) ->
+               evalPureNode (recipeNode u r (PKWhere ty c x y {scalar})) [(TBool ** VBool b), (ty ** t), (ty ** f)] =
                Right (if b then t else f)
-whereSound _ _ _ _ _ _ True _ _ = Refl
-whereSound _ _ _ _ _ _ False _ _ = Refl
+whereSound u _ ty _ _ _ True t f = rewrite foundSelf ty (Node u) t in rewrite foundSelf ty (Node u) f in Refl
+whereSound u _ ty _ _ _ False t f = rewrite foundSelf ty (Node u) t in rewrite foundSelf ty (Node u) f in Refl
 
 ||| Discarding a successful scalar result preserves the continuation for
 ||| every heap. The premise does not permit erasing input demands or guards.
 public export
 0 discardSuccessfulRecipe : (u : UOpId) -> (r : RegionId) -> (key : PureKey) ->
-                            (vs : List Val) -> (v : Val) ->
+                            (vs : List Val) -> (v : Value (recipeNode u r key).ty) ->
                             evalPureNode (recipeNode u r key) vs = Right v ->
                             (h : Heap) -> (next : Heap -> Either MachineFault Val) ->
                             (evalPureNode (recipeNode u r key) vs >>= (\_ => next h)) = next h
 discardSuccessfulRecipe u r key vs v ok h next = rewrite ok in Refl
 
 -- 4. Perceus Heap-Conservation & Linear Capability Proofs Over `UOp.Eval`
-
-0 eqCellAddrSelf : (a : CellAddr) -> (a == a) = True
-eqCellAddrSelf (MkCellAddr n) = equalNatSelf n
-
-0 eqHoleAddrSelf : (a : HoleAddr) -> (a == a) = True
-eqHoleAddrSelf (MkHoleAddr n) = equalNatSelf n
 
 0 lookupSetAssocSame : Eq k => (0 reflEq : (x : k) -> (x == x) = True) ->
                        (a : k) -> (v : valT) -> (xs : List (k, valT)) ->
@@ -851,74 +850,113 @@ lookupSetAssocSame reflEq a v ((k, u) :: rest) with (a == k) proof eqak
   lookupSetAssocSame reflEq a v ((k, u) :: rest) | False =
     rewrite eqak in lookupSetAssocSame reflEq a v rest
 
-||| A step that replaces the state at an address changes no count of held
-||| storage unless it changes whether that address is held.
-0 sameHeld : Eq k => (held : (k, s) -> Bool) -> (a : k) -> (old, new : s) ->
-             (same : (x : k) -> held (x, new) = held (x, old)) -> (xs : List (k, s)) ->
-             lookup a xs = Just old ->
-             owed held (setAssoc a new xs) = owed held xs
-sameHeld _ _ _ _ _ [] found = absurd found
-sameHeld held a old new same ((k, v) :: xs) found with (a == k)
-  _ | True  = case found of Refl => rewrite same k in Refl
-  _ | False = cong (ifThenElse (held (k, v)) 1 0 +) (sameHeld held a old new same xs found)
+0 foundAt : {k : Kind} -> {s : State k} -> (a : Addr k) -> (h : Heap) -> stateAt a h = Right s ->
+            lookup a.number h.objects = Just (k ** s)
+foundAt a h ok with (lookup a.number h.objects)
+  _ | Nothing = absurd ok
+  _ | Just (kind ** t) with (sameKind kind k)
+    _ | Nothing = absurd ok
+    _ | Just Refl = case ok of Refl => Refl
+
+0 sameKindSelf : (k : Kind) -> sameKind k k = Just Refl
+sameKindSelf Cells  = Refl
+sameKindSelf Holes  = Refl
+sameKindSelf (Arrays t) with (decEqTy t t)
+  _ | Yes Refl = Refl
+  _ | No other = absurd (other Refl)
+sameKindSelf (Memos t) with (decEqTy t t)
+  _ | Yes Refl = Refl
+  _ | No other = absurd (other Refl)
+
+||| The state just put at an address is the state found there.
+public export
+0 stateAfterPut : {k : Kind} -> (a : Addr k) -> (s : State k) -> (h : Heap) -> stateAt a (put a s h) = Right s
+stateAfterPut a s (MkHeap n os cs fs tr made rcOps un) =
+  rewrite lookupSetAssocSame equalNatSelf a.number (k ** s) os in rewrite sameKindSelf k in Refl
+
+||| A step that replaces the state at an address changes the count of held
+||| objects only if it changes whether that object is held.
+0 sameHeld : {k : Kind} -> (n : Nat) -> (old, new : State k) -> held new = held old ->
+             (xs : List (Nat, (j : Kind ** State j))) -> lookup n xs = Just (k ** old) ->
+             owed (setAssoc n (k ** new) xs) = owed xs
+sameHeld _ _ _ _ [] found = absurd found
+sameHeld n old new same ((m, (j ** t)) :: xs) found with (n == m)
+  _ | True  = case found of Refl => rewrite same in Refl
+  _ | False = cong (ifThenElse (held t) 1 0 +) (sameHeld n old new same xs found)
+
+||| No allocation, no release and no RC operation between two heaps.
+public export
+0 SameCounters : (h', h : Heap) -> Type
+SameCounters h' h =
+  (h'.liveAllocCount = h.liveAllocCount, h'.allocsMade = h.allocsMade, h'.rcOpsCount = h.rcOpsCount)
+
+0 putKeeps : {k : Kind} -> (a : Addr k) -> (old, new : State k) -> (h : Heap) ->
+             stateAt a h = Right old -> held new = held old -> SameCounters (put a new h) h
+putKeeps a old new h@(MkHeap n os cs fs tr made rcOps un) at same =
+  (sameHeld a.number old new same os (foundAt a h at), Refl, Refl)
+
+0 slotInPuts : {slot : ArraySlot e} -> {write : ArraySlot e -> Heap} ->
+               (a : Addr (Arrays e)) -> (i : Integer) -> (slots : List (ArraySlot e)) -> (replace : Contents (Arrays e) -> Heap) ->
+               slotIn a i slots replace = Right (slot, write) -> (new : ArraySlot e) ->
+               (slots' : List (ArraySlot e) ** write new = replace (Slots slots'))
+slotInPuts a i slots replace ok new with (slotOf i slots)
+  _ | Nothing = absurd ok
+  _ | Just _  = case ok of Refl => (_ ** Refl)
+
+0 slotAtKeeps : {slot : ArraySlot e} -> {write : ArraySlot e -> Heap} -> (h : Heap) -> (a : Addr (Arrays e)) -> (i : Integer) -> slotAt a i h = Right (slot, write) ->
+                (new : ArraySlot e) -> SameCounters (write new) h
+slotAtKeeps h a i ok new with (stateAt a h) proof at
+  _ | Left _ = absurd ok
+  _ | Right Dead = absurd ok
+  _ | Right (Static (Slots slots)) =
+    let (slots' ** same) = slotInPuts a i slots (\c => put a (Static c) h) ok new
+    in rewrite same in putKeeps a _ (Static (Slots slots')) h at Refl
+  _ | Right (Live extra (Slots slots)) =
+    let (slots' ** same) = slotInPuts a i slots (\c => put a (Live extra c) h) ok new
+    in rewrite same in putKeeps a _ (Live extra (Slots slots')) h at Refl
 
 ||| `exchangeSlot` performs 0 allocations, 0 hidden releases, and 0 RC ops.
 public export
 0 exchangePreservesHeapCounters :
-  (h : Heap) -> (a : ArrAddr) -> (idx : Nat) -> (newVal, oldVal : Val) -> (h' : Heap) ->
-  exchangeSlot h a idx newVal = Right (oldVal, h') ->
-  (h'.liveAllocCount = h.liveAllocCount,
-   h'.allocsMade     = h.allocsMade,
-   h'.rcOpsCount     = h.rcOpsCount)
-exchangePreservesHeapCounters (MkHeap nc na nh nm cs as hs ms roots fr tr made rcOps) a idx nv ov h' eq with (lookup a as) proof lk
-  exchangePreservesHeapCounters (MkHeap nc na nh nm cs as hs ms roots fr tr made rcOps) a idx nv ov h' eq | Nothing = absurd eq
-  exchangePreservesHeapCounters (MkHeap nc na nh nm cs as hs ms roots fr tr made rcOps) a idx nv ov h' eq | Just ArrDead = absurd eq
-  exchangePreservesHeapCounters (MkHeap nc na nh nm cs as hs ms roots fr tr made rcOps) a idx nv ov h' eq | Just (ArrLive extra slots) with (listGet idx slots)
-    exchangePreservesHeapCounters (MkHeap nc na nh nm cs as hs ms roots fr tr made rcOps) a idx nv ov h' eq | Just (ArrLive extra slots) | Nothing = absurd eq
-    exchangePreservesHeapCounters (MkHeap nc na nh nm cs as hs ms roots fr tr made rcOps) a idx nv ov h' eq | Just (ArrLive extra slots) | Just SlotVacated = absurd eq
-    exchangePreservesHeapCounters (MkHeap nc na nh nm cs as hs ms roots fr tr made rcOps) a idx nv ov h' eq | Just (ArrLive extra slots) | Just (SlotVal _) with (listSet idx (SlotVal nv) slots)
-      exchangePreservesHeapCounters (MkHeap nc na nh nm cs as hs ms roots fr tr made rcOps) a idx nv ov h' eq | Just (ArrLive extra slots) | Just (SlotVal _) | Nothing = absurd eq
-      exchangePreservesHeapCounters (MkHeap nc na nh nm cs as hs ms roots fr tr made rcOps) a idx nv ov h' eq | Just (ArrLive extra slots) | Just (SlotVal _) | Just slots' =
-        case eq of Refl => (rewrite sameHeld (heldArr roots) a (ArrLive extra slots) (ArrLive extra slots') (\_ => Refl) as lk in Refl, Refl, Refl)
+  (h : Heap) -> (a : Addr (Arrays e)) -> (idx : Integer) -> (newVal, oldVal : Value e) -> (h' : Heap) ->
+  exchangeSlot h a idx newVal = Right (oldVal, h') -> SameCounters h' h
+exchangePreservesHeapCounters h a idx nv ov h' eq with (slotAt a idx h) proof at
+  _ | Left _ = absurd eq
+  _ | Right (SlotVacated, _) = absurd eq
+  _ | Right (SlotVal _, _) = case eq of Refl => slotAtKeeps h a idx at (SlotVal nv)
 
-||| Perceus `resetCell` on a unique cell (`extra == 0`, i.e. `rc == 1`) mints
-||| `VToken (Just a)` with 0 allocations, 0 frees, and 0 RC ops.
+||| Perceus `resetCell` on a unique cell (`extra == 0`, i.e. `rc == 1`) detaches
+||| its storage with 0 allocations, 0 frees, and 0 RC ops.
 public export
 0 resetUniqueMintsTokenZeroAlloc :
-  (h : Heap) -> (a : CellAddr) -> (sid, cid : Nat) -> (fs : List Val) ->
-  lookup a h.cells = Just (CellLive 0 sid cid fs) ->
-  (h' : Heap ** (resetCell (VCell a) h = Right (VToken (Just a), h'),
-                 h'.liveAllocCount = h.liveAllocCount,
-                 h'.allocsMade     = h.allocsMade,
-                 h'.rcOpsCount     = h.rcOpsCount))
-resetUniqueMintsTokenZeroAlloc (MkHeap nc na nh nm cs as hs ms roots fr tr made rcOps) a sid cid fs prf =
-  (_ ** (rewrite prf in Refl, rewrite sameHeld (heldCell . snd) a (CellLive 0 sid cid fs) (CellToken sid cid fs) (\_ => Refl) cs prf in Refl, Refl, Refl))
+  (h : Heap) -> (a : Addr Cells) -> (tag : CtorTag) -> (fs : List Field) ->
+  stateAt a h = Right (Live 0 (Cell tag fs)) ->
+  (h' : Heap ** (resetCell {sid} (VCell a) h = Right (Just a, h'), SameCounters h' h))
+resetUniqueMintsTokenZeroAlloc h a tag fs prf =
+  (_ ** (rewrite prf in Refl, putKeeps a _ (Token tag fs) h prf Refl))
 
 ||| Perceus `resetCell` on a shared cell (`extra == S k`, i.e. `rc >= 2`) decrements
-||| `extra` by 1, preserves `liveAllocCount`, does 0 allocations, and yields `VToken Nothing`.
+||| `extra` by 1, preserves `liveAllocCount`, does 0 allocations, and yields no storage.
 public export
 0 resetSharedDecrementsAndMintsNull :
-  (h : Heap) -> (a : CellAddr) -> (k, sid, cid : Nat) -> (fs : List Val) ->
-  lookup a h.cells = Just (CellLive (S k) sid cid fs) ->
-  (h' : Heap ** (resetCell (VCell a) h = Right (VToken Nothing, h'),
+  (h : Heap) -> (a : Addr Cells) -> (k : Nat) -> (c : Contents Cells) ->
+  stateAt a h = Right (Live (S k) c) ->
+  (h' : Heap ** (resetCell {sid} (VCell a) h = Right (Nothing, h'),
                  h'.liveAllocCount = h.liveAllocCount,
                  h'.allocsMade     = h.allocsMade,
                  h'.rcOpsCount     = S h.rcOpsCount))
-resetSharedDecrementsAndMintsNull (MkHeap nc na nh nm cs as hs ms roots fr tr made rcOps) a k sid cid fs prf =
-  (_ ** (rewrite prf in Refl, rewrite sameHeld (heldCell . snd) a (CellLive (S k) sid cid fs) (CellLive k sid cid fs) (\_ => Refl) cs prf in Refl, Refl, Refl))
+resetSharedDecrementsAndMintsNull (MkHeap n os cs fs tr made rcOps un) a k c prf =
+  (_ ** (rewrite prf in Refl, putKeeps a _ (Live k c) (MkHeap n os cs fs tr made (S rcOps) un) prf Refl))
 
-||| `reuseCell` on a valid `CellToken` overwrites the cell in place with
+||| `reuseCell` on a valid `Token` overwrites the cell in place with
 ||| strictly 0 new allocations, invariant `liveAllocCount`, and 0 RC ops.
 public export
 0 reuseTokenZeroAlloc :
-  (h : Heap) -> (a : CellAddr) -> (s0, c0, sid, cid : Nat) -> (f0, fs : List Val) ->
-  lookup a h.cells = Just (CellToken s0 c0 f0) ->
-  (h' : Heap ** (reuseCell (VToken (Just a)) (MkCtorTag sid cid) fs h = Right (VCell a, h'),
-                 h'.liveAllocCount = h.liveAllocCount,
-                 h'.allocsMade     = h.allocsMade,
-                 h'.rcOpsCount     = h.rcOpsCount))
-reuseTokenZeroAlloc (MkHeap nc na nh nm cs as hs ms roots fr tr made rcOps) a s0 c0 sid cid f0 fs prf =
-  (_ ** (rewrite prf in Refl, rewrite sameHeld (heldCell . snd) a (CellToken s0 c0 f0) (CellLive 0 sid cid fs) (\_ => Refl) cs prf in Refl, Refl, Refl))
+  (h : Heap) -> (a : Addr Cells) -> (old, tag : CtorTag) -> (f0, fs : List Field) ->
+  stateAt a h = Right (Token old f0) ->
+  (h' : Heap ** (reuseCell (Just a) tag fs h = Right (a, h'), SameCounters h' h))
+reuseTokenZeroAlloc h a old tag f0 fs prf =
+  (_ ** (rewrite prf in Refl, putKeeps a _ (Live 0 (Cell tag fs)) h prf Refl))
 
 ||| End-to-end Perceus FBIP zero-allocation in-place update theorem:
 ||| `resetCell` followed by `reuseCell` on any unique (`extra == 0`) heap cell
@@ -926,48 +964,40 @@ reuseTokenZeroAlloc (MkHeap nc na nh nm cs as hs ms roots fr tr made rcOps) a s0
 ||| `liveAllocCount`, 0 RC ops, and the new constructor live at `a`.
 public export
 0 resetThenReuseZeroAlloc :
-  (h : Heap) -> (a : CellAddr) -> (s0, c0, s1, c1 : Nat) -> (f0, f1 : List Val) ->
-  lookup a h.cells = Just (CellLive 0 s0 c0 f0) ->
+  (h : Heap) -> (a : Addr Cells) -> (old, tag : CtorTag) -> (f0, f1 : List Field) ->
+  stateAt a h = Right (Live 0 (Cell old f0)) ->
   (h1 : Heap ** (h2 : Heap **
-    (resetCell (VCell a) h = Right (VToken (Just a), h1),
-     reuseCell (VToken (Just a)) (MkCtorTag s1 c1) f1 h1 = Right (VCell a, h2),
-     lookup a h2.cells = Just (CellLive 0 s1 c1 f1),
-     h2.liveAllocCount = h.liveAllocCount,
-     h2.allocsMade     = h.allocsMade,
-     h2.rcOpsCount     = h.rcOpsCount)))
-resetThenReuseZeroAlloc (MkHeap nc na nh nm cs as hs ms roots fr tr made rcOps) a s0 c0 s1 c1 f0 f1 prf =
-  let lk1 : (lookup a (setAssoc a (CellToken s0 c0 f0) cs) = Just (CellToken s0 c0 f0))
-      lk1 = lookupSetAssocSame eqCellAddrSelf a (CellToken s0 c0 f0) cs
-      lk2 : (lookup a (setAssoc a (CellLive 0 s1 c1 f1) (setAssoc a (CellToken s0 c0 f0) cs)) = Just (CellLive 0 s1 c1 f1))
-      lk2 = lookupSetAssocSame eqCellAddrSelf a (CellLive 0 s1 c1 f1) (setAssoc a (CellToken s0 c0 f0) cs)
-  in (_ ** (_ ** (rewrite prf in Refl, rewrite lk1 in Refl, lk2,
-      rewrite sameHeld (heldCell . snd) a (CellToken s0 c0 f0) (CellLive 0 s1 c1 f1) (\_ => Refl) (setAssoc a (CellToken s0 c0 f0) cs) lk1 in
-      rewrite sameHeld (heldCell . snd) a (CellLive 0 s0 c0 f0) (CellToken s0 c0 f0) (\_ => Refl) cs prf in Refl, Refl, Refl)))
+    (resetCell {sid} (VCell a) h = Right (Just a, h1),
+     reuseCell (Just a) tag f1 h1 = Right (a, h2),
+     stateAt a h2 = Right (Live 0 (Cell tag f1)),
+     SameCounters h2 h)))
+resetThenReuseZeroAlloc h a old tag f0 f1 prf =
+  let mid = stateAfterPut a (Token old f0) h
+      (live2, made2, ops2) = putKeeps a _ (Live 0 (Cell tag f1)) (put a (Token old f0) h) mid Refl
+      (live0, made0, ops0) = putKeeps a _ (Token old f0) h prf Refl
+  in (put a (Token old f0) h ** (put a (Live 0 (Cell tag f1)) (put a (Token old f0) h) **
+       (rewrite prf in Refl, rewrite mid in Refl, stateAfterPut a (Live 0 (Cell tag f1)) (put a (Token old f0) h),
+        trans live2 live0, trans made2 made0, trans ops2 ops0)))
 
 ||| Filling an empty TRMC hole once and immediately taking it yields the exact
 ||| written value, and double-filling or premature taking fails deterministically.
 public export
 0 holeFillThenTakeExact :
-  (h : Heap) -> (a : HoleAddr) -> (v : Val) ->
-  lookup a h.holes = Just HoleEmpty ->
-  (h1 : Heap ** (fillHole a v h = Right h1,
-                 (h2 : Heap ** takeHole a h1 = Right (v, h2))))
-holeFillThenTakeExact (MkHeap nc na nh nm cs as hs ms roots fr tr made rcOps) a v prf =
-  let lk : (lookup a (setAssoc a (HoleFilled v) hs) = Just (HoleFilled v))
-      lk = lookupSetAssocSame eqHoleAddrSelf a (HoleFilled v) hs
-  in (_ ** (rewrite prf in Refl, (_ ** rewrite lk in Refl)))
+  (h : Heap) -> (a : Addr Holes) -> (v : Val) ->
+  stateAt a h = Right (Live extra (Hole Nothing)) ->
+  (h1 : Heap ** (fillHole a v h = Right h1, (h2 : Heap ** takeHole a h1 = Right (v, h2))))
+holeFillThenTakeExact {extra} h a v prf =
+  (_ ** (rewrite prf in Refl, (_ ** rewrite stateAfterPut a (Live extra (Hole (Just v))) h in Refl)))
 
 public export
 0 holePrematureTakeFaults :
-  (h : Heap) -> (a : HoleAddr) ->
-  lookup a h.holes = Just HoleEmpty ->
+  (h : Heap) -> (a : Addr Holes) -> stateAt a h = Right (Live extra (Hole Nothing)) ->
   takeHole a h = Left (FaultPrematureHoleRead a)
 holePrematureTakeFaults h a prf = rewrite prf in Refl
 
 public export
 0 holeDoubleFillFaults :
-  (h : Heap) -> (a : HoleAddr) -> (v0, v : Val) ->
-  lookup a h.holes = Just (HoleFilled v0) ->
+  (h : Heap) -> (a : Addr Holes) -> (v0, v : Val) -> stateAt a h = Right (Live extra (Hole (Just v0))) ->
   fillHole a v h = Left (FaultDoubleHoleFill a)
 holeDoubleFillFaults h a v0 v prf = rewrite prf in Refl
 
@@ -975,22 +1005,18 @@ holeDoubleFillFaults h a v0 v prf = rewrite prf in Refl
 zeroParts Z     _ none = (Refl, none)
 zeroParts (S _) _ none = absurd none
 
-0 noneHeld : (held : e -> Bool) -> (xs : List e) -> owed held xs = 0 -> Elem x xs -> held x = False
-noneHeld held (x :: xs) none at with (held x) proof eq
+0 noneHeld : (xs : List (Nat, (k : Kind ** State k))) -> owed xs = 0 -> Elem (n, (k ** s)) xs -> held s = False
+noneHeld ((_, (_ ** t)) :: xs) none at with (held t) proof eq
   _ | True = absurd none
-  noneHeld held (x :: xs) none Here      | False = eq
-  noneHeld held (x :: xs) none (There t) | False = noneHeld held xs none t
+  noneHeld ((_, (_ ** t)) :: xs) none Here       | False = eq
+  noneHeld ((_, (_ ** t)) :: xs) none (There at) | False = noneHeld xs none at
 
-||| Every entry of every table is dead, static, a CAF's slot or a taken hole,
-||| and no frame is open.
+||| Every object is dead or static, and no frame is open.
 public export
 record NoLeak (h : Heap) where
   constructor MkNoLeak
-  0 cells  : (e : (CellAddr, CellState)) -> Elem e h.cells -> heldCell (snd e) = False
-  0 arrays : (e : (ArrAddr, ArrState)) -> Elem e h.arrays -> heldArr h.cafs e = False
-  0 memos  : (e : (MemoAddr, MemoState)) -> Elem e h.memos -> heldMemo (snd e) = False
-  0 holes  : (e : (HoleAddr, HoleState)) -> Elem e h.holes -> openHole (snd e) = False
-  0 frames : length h.frames = 0
+  0 objects : {0 n : Nat} -> {0 k : Kind} -> {0 s : State k} -> Elem (n, (k ** s)) h.objects -> held s = False
+  0 frames  : length h.frames = 0
 
 ||| A checked run that returns has released all it allocated, for every
 ||| program, argument list and starting heap. Exits and crashes end the
@@ -1005,16 +1031,10 @@ returnedWithoutLeak fuel prog fg args h h' v ran with (runFn fuel prog fg args h
   _ | OutFault _ _     = case ran of Refl impossible
   _ | OutReturned w h1 with (settle w h1)
     _ | Left _   = case ran of Refl impossible
-    _ | Right h2 with (h2.liveAllocCount + (owed (openHole . snd) h2.holes + length h2.frames)) proof none
+    _ | Right h2 with (h2.liveAllocCount + length h2.frames) proof none
       _ | S _ = case ran of Refl impossible
       _ | Z = case ran of
-        Refl =>
-          let (live, rest)     = zeroParts _ _ none
-              (cells, stored)  = zeroParts _ _ live
-              (arrays, memos)  = zeroParts _ _ stored
-              (holes, frames)  = zeroParts _ _ rest
-          in MkNoLeak (\_ => noneHeld _ _ cells) (\_ => noneHeld _ _ arrays)
-                      (\_ => noneHeld _ _ memos) (\_ => noneHeld _ _ holes) frames
+        Refl => let (live, frames) = zeroParts _ _ none in MkNoLeak (noneHeld _ live) frames
 
 -- 5. General Niche Layout Round-Trip Proofs
 

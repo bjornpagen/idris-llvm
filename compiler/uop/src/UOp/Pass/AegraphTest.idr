@@ -142,7 +142,7 @@ choices = do
   rev <- checked targetAppleM6 (body "flip" [TBool,i64,i64] i64 []
     [alu 3 TBool AluNot [0], select 4 i64 3 1 2] 4)
   expect "inverted choice" True (count rev (InstAlu AluNot) == 0)
-  for_ [True, False] $ \c => returns rev [VBool c,int 7,int 8] (int (if c then 8 else 7))
+  for_ [True, False] $ \c => returns rev [(_ ** VBool c),int 7,int 8] (int (if c then 8 else 7))
   let bitChoice = \bit,k => checked targetAppleM6 (body "bit" [u8] u64 []
         [mkConstNode 1 0 (CBits W8 Unsigned k), mkConstNode 2 0 (CBits W8 Unsigned 0),
          bit, alu 4 TBool AluNe [3,2],
@@ -184,7 +184,10 @@ strict = do
     [bindNode 2 i64 0 [1] (InstGuard GuardNonZero CrashDivisionByZero (MkLoc "rate" 4 7)),
      alu 3 i64 AluEuclidDiv [0,2], lit 4 0, alu 5 i64 AluMul [3,4]] 5)
   returns g [int 10,int 2] (int 0)
-  case runFn 128 [g] g [int 10,int 0] emptyHeap of
+  let wide = body "big guard" [TBig] TBig [1] [bindNode 1 TBig 0 [0] (InstGuard GuardNonZero CrashDivisionByZero (MkLoc "rate" 4 7))] 1
+      nonzero = (TBig ** VBig 18446744073709551616)
+  returns wide [nonzero] nonzero
+  for_ [(g, [int 10,int 0]), (wide, [(TBig ** VBig 0)])] $ \(fg,args) => case runFn 128 [fg] fg args emptyHeap of
     OutCrashed CrashDivisionByZero (MkLoc "rate" 4 7) _ => Right ()
     _ => Left (Broken "absorbing zero discarded the divisor guard or moved its failure")
 

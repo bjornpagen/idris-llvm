@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Every replacement the constant-divisor and branchless rules make is run
-||| beside the operation it replaces, under the scalar meaning of `UOp.Typed`.
+||| beside the operation it replaces, under the scalar meaning of `UOp.Value`.
 module UOp.Pass.DivConstTest
 
 import Data.List
@@ -18,6 +18,7 @@ import UOp.Pass.Rewrite
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
+import UOp.Value
 
 %default total
 
@@ -40,14 +41,14 @@ randomInputs = go 16 0x9e3779b97f4a7c15
 meaning : ConstVal -> PeepExpr -> Maybe ConstVal
 meaning x (PVar _) = Just x
 meaning _ (PConst c) = Just c
-meaning x (PCast op t e) = meaning x e >>= evalCastConst op t
-meaning x (PUnary op _ e) = do
+meaning x (PCast op t e) = meaning x e >>= foldCast op t
+meaning x (PUnary op t e) = do
   a <- meaning x e
-  evalAluConst op [a]
-meaning x (PBin op _ e f) = do
+  foldAlu op t [a]
+meaning x (PBin op t e f) = do
   a <- meaning x e
   b <- meaning x f
-  evalAluConst op [a,b]
+  foldAlu op t [a,b]
 
 replacementOf : UOpNode -> List UOpNode -> Maybe PeepExpr
 replacementOf n known = tryPeepNodeWith node id node n n
@@ -62,8 +63,8 @@ divides w s d op {two} xs =
   let divisor = mkConstNode 1 0 (CBits w s d)
       n = bindNode 2 (TInt w s) 0 [0,1] (InstAlu op) {arity = two}
       known = [divisor, n, mkConstNode 3 0 (CBits w s 0)]
-      direct = \x => evalAluConst op [CBits w s x, CBits w s d]
-      observed = \cmp, x => direct x >>= \r => evalAluConst cmp [r, CBits w s 0]
+      direct = \x => foldAlu op (TInt w s) [CBits w s x, CBits w s d]
+      observed = \cmp, x => direct x >>= \r => foldAlu cmp TBool [r, CBits w s 0]
       same = \e, wanted => all (\x => isJust (wanted x) && meaning (CBits w s x) e == wanted x) xs
       isZero = replacementOf (bindNode 4 TBool 0 [2,3] (InstAlu AluEq)) known
       nonZero = replacementOf (bindNode 4 TBool 0 [2,3] (InstAlu AluNe)) known

@@ -32,11 +32,13 @@ public export
 findFn : String -> UIRModule -> Tested FnGraph
 findFn nm m = maybe (Left (Broken ("missing function " ++ nm))) Right (find (\fg => fg.fnName == nm) m.fns)
 
+||| The heap learns from the layout which sums are copied and not counted.
 public export
 evalFn : UIRModule -> String -> List Val -> Heap -> Tested (Val, Heap)
 evalFn m fnNm args h = do
   fg <- findFn fnNm m
-  case runFn 20000 m.fns fg args h of
+  let copied = [s.sumId | s <- (computeLayouts m targetAppleM6).sums, not s.needsRC]
+  case runFn 20000 m.fns fg args ({ uncounted := copied } h) of
     OutReturned v h1 => Right (v, h1)
     OutFault f _     => Left (Refused ("eval fault in " ++ fnNm) f)
     OutExited c _    => Left (Refused ("eval exit in " ++ fnNm) c)
@@ -78,14 +80,14 @@ extCall bs = InstExtCall (BuiltinCall bs)
 public export
 readListVal : Nat -> Heap -> Val -> Tested (List Integer)
 readListVal Z _ _ = Left (Broken "readListVal depth exceeded")
-readListVal (S k) _ (VAtom 1 0) = Right []
-readListVal (S k) h (VCell a) =
-  case lookup a h.cells of
-    Just (CellLive _ 1 1 [VBits W64 Signed hd, VHole ha]) => do
+readListVal (S k) _ (_ ** VPlain 1 0 []) = Right []
+readListVal (S k) h (_ ** VCell a) =
+  case stateAt a h of
+    Right (Live _ (Cell (MkCtorTag 1 1) [Whole (_ ** VBits W64 Signed hd), Open ha])) => do
       tl <- assertOk "peekHole" (peekHole ha h)
       rest <- readListVal k h tl
       Right (interpWord W64 Signed hd :: rest)
-    Just (CellLive _ 1 1 [VBits W64 Signed hd, tl]) => do
+    Right (Live _ (Cell (MkCtorTag 1 1) [Whole (_ ** VBits W64 Signed hd), Whole tl])) => do
       rest <- readListVal k h tl
       Right (interpWord W64 Signed hd :: rest)
     _ => Left (Refused "unexpected cell at addr" a)
@@ -93,11 +95,11 @@ readListVal _ _ v = Left (Refused "unexpected list val" v)
 
 public export
 buildListHeap : List Integer -> Heap -> (Val, Heap)
-buildListHeap [] h = (VAtom 1 0, h)
+buildListHeap [] h = ((_ ** VPlain 1 0 []), h)
 buildListHeap (x :: xs) h =
   let (tl, h1) = buildListHeap xs h
       (a, h2)  = allocCell 1 1 [mkVBits W64 Signed x, tl] h1
-  in (VCell a, h2)
+  in ((TSum 1 ** VCell a), h2)
 
 traceStdout : Heap -> String
 traceStdout h = concatMap (\ev => case ev of EvStdout s => s; _ => "") (reverse h.traceRev)
@@ -391,14 +393,14 @@ pipeline m = do
   let (xs, h) = buildListHeap [1,2,3,4,5,6,7] emptyHeap
   (odds, kept) <- evalFn physical "keep_odd" [xs] h
   items <- readListVal 20 kept odds
-  clean <- assertOk "drop filtered output" (dropVal DropFull odds kept)
-  done <- assertOk "drop borrowed input" (dropVal DropFull xs clean)
+  clean <- assertOk "drop filtered output" (dropVal VDFull odds kept)
+  done <- assertOk "drop borrowed input" (dropVal VDFull xs clean)
   trmc <- assertEq "destination loop fills every selected element" ([1,3,5,7],0) (items,done.liveAllocCount)
-  (rng, hr) <- evalFn physical "build_range" [mkVBits W64 Signed 5, VAtom 1 0] emptyHeap
+  (rng, hr) <- evalFn physical "build_range" [mkVBits W64 Signed 5, (_ ** VPlain 1 0 [])] emptyHeap
   (ys, hy) <- evalFn physical "keep_odd" [rng] hr
   (totalVal, ht) <- evalFn physical "sum_list" [ys] hy
-  h1 <- assertOk "drop range" (dropVal DropFull rng ht)
-  h2 <- assertOk "drop selected list" (dropVal DropFull ys h1)
+  h1 <- assertOk "drop range" (dropVal VDFull rng ht)
+  h2 <- assertOk "drop selected list" (dropVal VDFull ys h1)
   summary <- assertEq "range, filter and sum release all allocations" (mkVBits W64 Signed 9,0)
              (totalVal, h2.liveAllocCount)
   Right [names,wire,lowered,frames,loops,static,accum,arrayResult,fibValue,output,trmc,summary]

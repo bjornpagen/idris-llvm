@@ -365,7 +365,7 @@ writer m lowered puts args expected = do
   value <- eval out wrapper args emptyHeap
   finished <- assertOk ("full pipeline @" ++ m.entryName) (runMiddleEnd targetAppleM6 noImports source)
   assertEq ("String writer @" ++ m.entryName ++ " appends pieces and freezes the builder")
-    (1, 0, True, 0, True, VStr expected, 1)
+    (1, 0, True, 0, True, (_ ** VStr expected), 1)
     (lowered stats, calls SymStrConcat worker, calls SymStrPutS worker >= puts,
      calls SymStrConcat wrapper, calls SymStrFreeze wrapper >= 1, value,
      lowered (pipelineStats finished).strWriterStats)
@@ -385,26 +385,26 @@ runInlineAndStrWriterSuite = do
 
   (m2, f2, _) <- inlined mkConEtaMod
   let (address, heap) = allocCell 0 0 [signed 11, signed 31] emptyHeap
-  pair <- eval m2 f2 [VCell address] heap
+  pair <- eval m2 f2 [(TSum 0 ** VCell address)] heap
   c2 <- assertEq "Constructor eta reduction returns the input pair without rebuilding it"
-    (0, 0, VCell address) (countOp OpCon f2, countOp OpField f2, pair)
+    (0, 0, (TSum 0 ** VCell address)) (countOp OpCon f2, countOp OpField f2, pair)
 
   (m3, f3, st3) <- inlined mkProductJoinMod
-  forward <- eval m3 f3 [VBool True, signed 53, signed 11] emptyHeap
-  backward <- eval m3 f3 [VBool False, signed 53, signed 11] emptyHeap
+  forward <- eval m3 f3 [(_ ** VBool True), signed 53, signed 11] emptyHeap
+  backward <- eval m3 f3 [(_ ** VBool False), signed 53, signed 11] emptyHeap
   c3 <- assertEq "Unboxed product join preserves field order on both incoming edges"
     (True, 0, 0, signed 42, signed (-42))
     (st3.joinsSimplified > 0, countOp OpCon f3, countOp OpField f3, forward, backward)
 
   (m4, f4, _) <- inlined mkTagWhereMod
-  present <- eval m4 f4 [VBool True, signed 9] emptyHeap
-  absent <- eval m4 f4 [VBool False, signed 9] emptyHeap
+  present <- eval m4 f4 [(_ ** VBool True), signed 9] emptyHeap
+  absent <- eval m4 f4 [(_ ** VBool False), signed 9] emptyHeap
   c4 <- assertEq "Tag of conditional constructor collapses the boolean switch"
-    (0, VBool True, VBool False) (countOp OpSwitch f4, present, absent)
+    (0, (_ ** VBool True), (_ ** VBool False)) (countOp OpSwitch f4, present, absent)
 
   (m5, f5, st5) <- inlined mkThreadJoinMod
-  some <- eval m5 f5 [VBool True, signed 5] emptyHeap
-  none <- eval m5 f5 [VBool False, signed 5] emptyHeap
+  some <- eval m5 f5 [(_ ** VBool True), signed 5] emptyHeap
+  none <- eval m5 f5 [(_ ** VBool False), signed 5] emptyHeap
   c5 <- assertEq "Known constructors thread both join edges without a box"
     (True, False, 0, 0, signed 15, signed 0)
     (st5.joinsSimplified > 0, any (\r => r.kind == RgnJoin) f5.regions,
@@ -429,23 +429,23 @@ runInlineAndStrWriterSuite = do
   c8 <- assertEq "Repeated pure nullary work uses a CAF delay and force"
     (1, True, 1, signed 84) (memoized, delayed, countOp OpMemoForce caf, twice)
 
-  c9 <- writer mkTailAccStrMod tailAccLowered 1 [signed 4, VStr "ab", VStr "!"] "!abababab"
+  c9 <- writer mkTailAccStrMod tailAccLowered 1 [signed 4, (_ ** VStr "ab"), (_ ** VStr "!")] "!abababab"
   c10 <- writer mkSelfRecStrMod selfRecLowered 2 [signed 3] "(((*)))"
-  c10a <- writer mkShowParensSelfRecMod selfRecLowered 3 [VBool False, signed 3] "Wrap (Wrap (Wrap Open))"
-  c10b <- writer mkShowParensSelfRecMod selfRecLowered 3 [VBool True, signed 3] "(Wrap (Wrap (Wrap Open)))"
+  c10a <- writer mkShowParensSelfRecMod selfRecLowered 3 [(_ ** VBool False), signed 3] "Wrap (Wrap (Wrap Open))"
+  c10b <- writer mkShowParensSelfRecMod selfRecLowered 3 [(_ ** VBool True), signed 3] "(Wrap (Wrap (Wrap Open)))"
   let (outSkip, stSkip) = lowerStringWritersWithStats mkSwitchSkipSelfMod
   fSkip <- checkedEntry outSkip
-  let OutCrashed CrashNoClauseMatched _ _ = runFn 512 outSkip.fns fSkip [VBool True, signed 2] emptyHeap
+  let OutCrashed CrashNoClauseMatched _ _ = runFn 512 outSkip.fns fSkip [(_ ** VBool True), signed 2] emptyHeap
     | _ => Left (Broken "discarding arm after self-call must preserve eager crash")
   let (_, stGuard) = lowerStringWritersWithStats mkSwitchGuardAfterSelfMod
   let (_, stDup) = lowerStringWritersWithStats mkSwitchDupSelfMod
   c10c <- assertEq "Switch self-rec refuses discarding arm, trailing effect, and duplicate self use"
     (0, 0, 0) (stSkip.selfRecLowered, stGuard.selfRecLowered, stDup.selfRecLowered)
-  c10d <- writer mkNestedShowParensSelfRecMod selfRecLowered 5 [VBool False, VBool True, signed 3] "[Tag ([Tag ([Tag Open])])]"
-  c10e <- writer mkNestedShowParensSelfRecMod selfRecLowered 5 [VBool False, VBool False, signed 3] "Tag (Tag (Tag Open))"
+  c10d <- writer mkNestedShowParensSelfRecMod selfRecLowered 5 [(_ ** VBool False), (_ ** VBool True), signed 3] "[Tag ([Tag ([Tag Open])])]"
+  c10e <- writer mkNestedShowParensSelfRecMod selfRecLowered 5 [(_ ** VBool False), (_ ** VBool False), signed 3] "Tag (Tag (Tag Open))"
   let (outNSkip, stNSkip) = lowerStringWritersWithStats mkNestedSwitchSkipSelfMod
   fNSkip <- checkedEntry outNSkip
-  let OutCrashed CrashNoClauseMatched _ _ = runFn 512 outNSkip.fns fNSkip [VBool True, VBool False, signed 2] emptyHeap
+  let OutCrashed CrashNoClauseMatched _ _ = runFn 512 outNSkip.fns fNSkip [(_ ** VBool True), (_ ** VBool False), signed 2] emptyHeap
     | _ => Left (Broken "nested discarding leaf after self-call must preserve eager crash")
   c10f <- assertEq "Nested switch self-rec refuses deep discarding leaf" 0 stNSkip.selfRecLowered
 

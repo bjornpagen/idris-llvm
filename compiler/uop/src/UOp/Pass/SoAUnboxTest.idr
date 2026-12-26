@@ -793,7 +793,7 @@ checkSizes m name term = traverse_ check
     check n = do
       (v, h) <- evalEmpty m name [mkVBits W64 Signed n]
       expect (name ++ " size " ++ show n)
-             (mkVBits W64 Signed (sum (map term (take (cast n) [0..n]))), 0) (v, length h.cells)
+             (mkVBits W64 Signed (sum (map term (take (cast n) [0..n]))), 0) (v, length (filter (\(_, (k ** _)) => isJust (sameKind Cells k)) h.objects))
 
 -- A body-local index consumes an anchored read. Column splitting would
 -- clone that read, so the ordinary schedule has to lower the intact body.
@@ -805,26 +805,6 @@ scheduleReads m = do
   _ <- findFn m.entryName (Pipeline.arrayModule program)
   Right ("PASS: scheduled " ++ m.entryName)
 
-liveHeapCount : LayoutTable -> Heap -> Nat
-liveHeapCount lays h =
-  let liveCells = length (filter isHeapCell h.cells)
-      liveArrs  = length (filter isLiveArr h.arrays)
-      liveMemos = length (filter isLiveMemo h.memos)
-  in liveCells + liveArrs + liveMemos
-  where
-    isHeapCell : (a, CellState) -> Bool
-    isHeapCell (_, CellLive _ sid _ _) = maybe True (.needsRC) (findSum sid lays)
-    isHeapCell (_, CellToken sid _ _)  = maybe True (.needsRC) (findSum sid lays)
-    isHeapCell _ = False
-
-    isLiveArr : (a, ArrState) -> Bool
-    isLiveArr (_, ArrLive _ _) = True
-    isLiveArr _ = False
-
-    isLiveMemo : (a, MemoState) -> Bool
-    isLiveMemo (_, MemoLive _ _) = True
-    isLiveMemo _ = False
-
 checkLinear : UIRModule -> List Val -> Integer -> Tested (UIRModule, UIRModule, String)
 checkLinear m args expected = do
   _ <- assertOk "initialized linear storage" (verifyMod PhPostDefunc m)
@@ -835,7 +815,7 @@ checkLinear m args expected = do
   checkOwnership lays owned
   (v, h) <- evalEmpty owned m.entryName args
   msg <- assertEq (m.entryName ++ " observes the old fields and releases all storage")
-           (mkVBits W64 Signed expected,0) (v,liveHeapCount lays h)
+           (mkVBits W64 Signed expected,0) (v,h.liveAllocCount)
   Right (out,owned,msg)
 
 public export
@@ -905,7 +885,7 @@ runSoAUnboxSuite = do
 
   -- A whole nested product comes from an anchored read of the inner array.
   rCh <- scheduleReads mkChainedPassThroughMod
-  traverse_ checkChain [0,1,5,10]
+  traverse_ (\n => checkLinear mkChainedPassThroughMod [mkVBits W64 Signed n] (2 * n * n + 9 * n)) [0,1,5,10]
 
   (whPost, whSt) <- through PhPostDefunc PhPostDefunc runSoAUnboxWithStats mkWhereConMod
   whPostFn <- findFn "where_con" whPost
@@ -947,11 +927,6 @@ runSoAUnboxSuite = do
 
   Right (clsMsgs ++ [rDotPre, rDotPost, rSax, rNb, rN32, rEv, rLin] ++ negMsgs ++ [rMix, rCh, rWh, rLbo, rG2, rIdem])
   where
-    checkChain : Integer -> Tested ()
-    checkChain n = do
-      (v, _) <- evalEmpty mkChainedPassThroughMod "chained_nested" [mkVBits W64 Signed n]
-      expect "whole nested product" (mkVBits W64 Signed (2 * n * n + 9 * n)) v
-
     refused : String -> Op -> UIRModule -> Tested String
     refused name op m = case verifyMod PhPostDefunc m of
       Left (ErrInFunction fn (ErrTypeMismatch u _)) => do

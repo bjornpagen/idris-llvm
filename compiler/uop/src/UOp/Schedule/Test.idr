@@ -339,21 +339,21 @@ runPropertySearch = do
 i64Val : Integer -> Val
 i64Val x = mkVBits W64 Signed x
 
-mkI64Array : List Integer -> Heap -> (ArrAddr, Heap)
-mkI64Array xs h = allocArray (map i64Val xs) h
+mkI64Array : List Integer -> Heap -> (Addr (Arrays (TInt W64 Signed)), Heap)
+mkI64Array xs h = allocArray (map (word W64 Signed) xs) h
 
-readI64Array : ArrAddr -> Heap -> Either String (List Integer)
+readI64Array : Addr (Arrays (TInt W64 Signed)) -> Heap -> Either String (List Integer)
 readI64Array a h =
-  case lookup a h.arrays of
-    Just (ArrLive _ slots) => mapSlots slots
+  case stateAt a h of
+    Right (Live _ (Slots slots)) => mapSlots slots
     _ => Left ("missing array @" ++ show a)
   where
-    mapSlots : List ArraySlot -> Either String (List Integer)
+    mapSlots : List (ArraySlot (TInt W64 Signed)) -> Either String (List Integer)
     mapSlots [] = Right []
-    mapSlots (SlotVal (VBits W64 Signed x) :: ss) = map (interpWord W64 Signed x ::) (mapSlots ss)
+    mapSlots (SlotVal v :: ss) = map (number v ::) (mapSlots ss)
     mapSlots _ = Left "unexpected array slot"
 
-evalKernelOut : String -> FnGraph -> List Val -> ArrAddr -> Heap -> Either String (List Integer)
+evalKernelOut : String -> FnGraph -> List Val -> Addr (Arrays (TInt W64 Signed)) -> Heap -> Either String (List Integer)
 evalKernelOut lbl fg args outAddr h0 = do
   _ <- assertOk ("verify " ++ lbl) (verifyFn PhPostArrays emptyTypeEnv [] [] fg)
   case runFn 50000 [fg] fg args h0 of
@@ -392,7 +392,7 @@ checkApplication = do
   let (a, h0) = mkI64Array [1,2,3,4,5, 2,1,0,3,2, 4,0,1,2,3, 1,3,2,1,0, 5,2,1,0,4] emptyHeap
       (b, h1) = mkI64Array [2,0,1,3,1, 1,2,3,0,2, 0,1,2,4,1, 3,1,0,2,2, 1,4,2,1,0] h0
       (c, h2) = mkI64Array (replicate 25 0) h1
-      arrays = map (\a => VArray a LinearStorage)
+      arrays = map (\a => the Val (TLArray 1 (TInt W64 Signed) ** VArray OfArray a))
   values <- evalKernelOut "odd product" (intProduct False 5 5 5) (arrays [a,b,c]) c h2
   let (u, h5) = mkI64Array [1,-2,3,4,-1,2,5,-3] emptyHeap
       (w, h6) = mkI64Array (concat (Data.List.replicate 8 [1,2,-1,3,0,2,-2,4])) h5
