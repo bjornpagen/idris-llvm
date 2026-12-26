@@ -6,7 +6,6 @@ module UOp.Emit.Main
 
 import Data.Buffer
 import Data.List
-import Data.List.Quantifiers
 import Data.Maybe
 import Data.String
 import System
@@ -215,17 +214,16 @@ loadProfileHints : Maybe FileName -> Build ProfileHints
 loadProfileHints = maybe (pure emptyProfileHints)
   (\path => parseProfileHints <$> onFile (ReadProfile path.text) (readFile path.text))
 
-emitImage : {0 f : CguShard -> Type} -> TimeTracer -> ImageKind -> (m : UIRModule) -> (tbl : LayoutTable) ->
-            LlvmEmitOptions -> (plan : ShardPlan m tbl) ->
-            ((sh : CguShard) -> List String -> Build (f sh)) -> Build (All f (codeUnits plan))
+emitImage : TimeTracer -> ImageKind -> (m : UIRModule) -> (tbl : LayoutTable) -> LlvmEmitOptions -> ShardPlan m tbl ->
+            (CguShard -> List String -> Build ()) -> Build ()
 emitImage tr ProgramImage m tbl opts plan sink =
   traceIO tr "llvm.emit_write_shards" "llvm" [("fns", show (length m.fns)), ("cgus", show (length (codeUnits plan)))] $
-    map unitPayloads (consumeLlvmShards m tbl opts plan sink)
-emitImage tr (LibraryImage contract) m tbl opts plan sink with (codeUnits plan)
-  _ | [sh] = do
+    consumeLlvmShards m tbl opts plan sink
+emitImage tr (LibraryImage contract) m tbl opts plan sink = case codeUnits plan of
+  [sh] => do
     ir <- liftEither =<< tracePure tr "llvm.emit_wasm_ir" "llvm" [] (\() => emitWasm m tbl opts contract)
-    (:: []) <$> sink sh ir
-  _ | _ = throwE WrongUnits
+    sink sh ir
+  _ => throwE WrongUnits
 
 emitProgram : TimeTracer -> CompileCli -> ProfileHints -> (inputs : BuildInputs) -> (src : SourceGraph inputs.leaves) ->
               PipelineResult inputs.leaves inputs.profile.hw src -> Build ()
@@ -260,7 +258,7 @@ emitProgram tracer cli prof (MkBuildInputs tp imports bindings budget) src plann
       when (cli.emit /= EmitExe && cli.cguCount /= 1) $ throwE WrongUnits
       when (isWasm && cli.checkedRuntime) $ throwE CheckedWasm
       if wantStdout && cli.emit == EmitLlvm && not cli.optimize
-        then ignore $ emitImage {f=const ()} tracer product (emissionModule planned) (emissionLayouts planned)
+        then emitImage tracer product (emissionModule planned) (emissionLayouts planned)
                         emitOpts plan (\_, ir => onFile WriteStdout (putIr stdout ir))
         else do
           reactor <- reactorFrames tc packages
@@ -269,7 +267,7 @@ emitProgram tracer cli prof (MkBuildInputs tp imports bindings budget) src plann
           let drvOpts = MkDriverOptions tp cli.emit cli.optimize cli.checkedRuntime
                                 cli.enableLto cacheDir cli.debugInfo tracer progName actualOut tc budget packages reactor
           result <- tryError $ runStagedPipeline (emissionModule planned) plan drvOpts
-                      (\_, sink => emitImage tracer product (emissionModule planned) (emissionLayouts planned) emitOpts plan sink)
+                      (emitImage tracer product (emissionModule planned) (emissionLayouts planned) emitOpts plan)
           text <- if wantStdout then readFile actualOut <* removeFile actualOut else pure (Right "")
           res <- liftEither result
           when cli.showStats $

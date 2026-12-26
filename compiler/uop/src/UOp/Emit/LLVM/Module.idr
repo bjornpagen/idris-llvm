@@ -5,7 +5,6 @@
 ||| NVPTX kernels, runtime entry trampoline, and consuming ordered emission.
 module UOp.Emit.LLVM.Module
 
-import Data.List.Quantifiers
 import Data.List1
 import Data.Maybe
 import Data.String
@@ -247,27 +246,6 @@ public export
 renderModuleST : ModCtx s -> ST s (List String)
 renderModuleST mod = drainModuleWithNameST mod (planBaseSrc mod.opts)
 
-||| Sealed receipt tied to exact shard `sh` of `plan`; private constructor
-||| prevents forging, swapping, duplicating, or cross-plan reuse (erased indices).
-export
-data ShardReceipt : (0 plan : ShardPlan modUir tbl) -> (0 sh : CguShard) -> (0 f : CguShard -> Type) -> Type where
-  MkShardReceipt : (payload : f sh) -> ShardReceipt plan sh f
-
-export
-receiptValue : ShardReceipt plan sh f -> f sh
-receiptValue (MkShardReceipt x) = x
-
-||| Sealed ordered drain matching `shards` of `plan` one-for-one in exact order.
-export
-data OrderedUnits : (0 plan : ShardPlan modUir tbl) -> (0 shards : List CguShard) -> (0 f : CguShard -> Type) -> Type where
-  EndUnits : OrderedUnits plan [] f
-  NextUnit : ShardReceipt plan sh f -> OrderedUnits plan more f -> OrderedUnits plan (sh :: more) f
-
-export
-unitPayloads : OrderedUnits plan shards f -> All f shards
-unitPayloads EndUnits = []
-unitPayloads (NextUnit r xs) = receiptValue r :: unitPayloads xs
-
 data PlanIndex : Type where
   MkPlanIndex : FnFacts (Maybe FnEmitSig) -> List (Nat, Either () (List Nat)) -> List (Nat, Nat) -> Bool -> PlanIndex
 
@@ -315,23 +293,18 @@ emitCtxShardST ctx hasSharedPop shard = do
                       _ => planBaseSrc ctx.opts ++ ".cgu" ++ show shard.shardIdx
       in map Right (drainModuleWithNameST ctx srcName)
 
-||| Index `plan` once, emit and drain one shard at a time into `sink`, and seal
-||| each receipt to its exact shard and plan. Stops on the first error, a broken
-||| graph as well as a failure of the sink.
+||| Index `plan` once, then emit, drain and deliver one shard at a time. Stops on
+||| the first error, a broken graph as well as a failure of the sink.
 export
-consumeLlvmShards :
-  {0 f : CguShard -> Type} ->
-  (modUir : UIRModule) -> (tbl : LayoutTable) -> LlvmEmitOptions -> (plan : ShardPlan modUir tbl) ->
-  ((sh : CguShard) -> List String -> Build (f sh)) -> Build (OrderedUnits plan (codeUnits plan) f)
-consumeLlvmShards modUir tbl opts plan sink with (codeUnits plan)
-  _ | [] = pure EndUnits
-  _ | shards@(_ :: _) = liftEither (mapFst BrokenGraph (distinctLabels modUir.fns)) *>
-                        go (buildPlanIndex modUir tbl opts shards) shards
+consumeLlvmShards : (modUir : UIRModule) -> (tbl : LayoutTable) -> LlvmEmitOptions -> ShardPlan modUir tbl ->
+                    (CguShard -> List String -> Build ()) -> Build ()
+consumeLlvmShards modUir tbl opts plan sink =
+  liftEither (mapFst BrokenGraph (distinctLabels modUir.fns)) *>
+  go (buildPlanIndex modUir tbl opts (codeUnits plan)) (codeUnits plan)
     where
-      go : PlanIndex -> (rem : List CguShard) -> Build (OrderedUnits plan rem f)
-      go _ [] = pure EndUnits
+      go : PlanIndex -> List CguShard -> Build ()
+      go _ [] = pure ()
       go idx@(MkPlanIndex _ _ _ pop) (sh :: rest) = do
         ir <- liftEither $ mapFst BrokenGraph $
                 runST (\s => ctxFromPlanIndex {s} modUir tbl opts idx (length sh.fnEntries) >>= \ctx => emitCtxShardST ctx pop sh)
-        item <- sink sh ir
-        NextUnit (MkShardReceipt item) <$> go idx rest
+        sink sh ir >>= \() => go idx rest

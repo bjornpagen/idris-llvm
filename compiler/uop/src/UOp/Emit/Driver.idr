@@ -7,7 +7,6 @@ module UOp.Emit.Driver
 
 import Data.Bits
 import Data.List
-import Data.List.Quantifiers
 import Data.List1
 import Data.Maybe
 import Data.Nat
@@ -39,8 +38,6 @@ import UOp.Types
 
 %hide StrIter.unpack
 %hide StrIter.foldl
-%hide Data.List.Quantifiers.Right
-%hide Data.List.Quantifiers.Left
 %default total
 
 -- 1. Hardware Target Profiles (single source of truth from UOp.TargetProofs)
@@ -1274,13 +1271,13 @@ linkInputs opts =
   in map (.archive) opts.imports ++ runtimeImport opts
      ++ [opts.toolchain.runtimeDir ++ lib] ++ maybe [] (\archive => [archive.text]) opts.toolchain.gmpArchive
 
-linkExeArgsWithLtoObj : ProcessBudget -> DriverOptions -> Maybe FileName -> List String -> String -> List String
-linkExeArgsWithLtoObj budget opts ltoObjDir progInputs builtInput =
+linkExeArgsWithLtoObj : ProcessBudget -> DriverOptions -> String -> Maybe FileName -> List String -> String -> List String
+linkExeArgsWithLtoObj budget opts dir ltoObjDir progInputs builtInput =
   let tc     = opts.toolchain
       tp     = opts.target
       ltoLvl = if opts.optimize then "3" else "0"
       objArg = case ltoObjDir of
-                 Just d  => if tp.isDarwin then ["-Wl,-object_path_lto," ++ d.text] else []
+                 Just d  => ["-Wl,-object_path_lto," ++ d.text]
                  Nothing => []
       ltoArg = if opts.enableLto
                  then [ "-flto=thin"
@@ -1298,6 +1295,7 @@ linkExeArgsWithLtoObj budget opts ltoObjDir progInputs builtInput =
      , "-Wl,--threads=" ++ show (budgetProcesses budget)
      ]
      ++ ltoArg
+     ++ (if opts.debugInfo && tp.isDarwin then ["-Wl,-oso_prefix," ++ dir ++ "/"] else [])
      ++ tp.mitigationFlags
      ++ [cpuFlagsForTarget tp]
      ++ progInputs
@@ -1409,36 +1407,30 @@ runStep label = runInput label ""
 optional : Build a -> IO ()
 optional = ignore . runEitherT
 
-record CguWork where
-  constructor MkCguWork
-  shardIdx  : Nat
-  rawLl     : String
-  activeOut : String
-  warnLog   : String
-  roLog     : String
+-- Every file of a unit is named here, from the unit alone.
+unitPath : String -> CguShard -> String -> String
+unitPath dir sh suffix = dir ++ "/module.cgu" ++ show sh.shardIdx ++ suffix
 
--- Only successful writes can supply the ordered inputs for this invocation.
-export
-data Written : (0 plan : ShardPlan modUir lays) -> (0 folder : String) -> (0 sh : CguShard) -> Type where
-  Saved : (w : CguWork) -> (0 same : w.shardIdx = sh.shardIdx) -> Written plan folder sh
-
-workList : All (\sh => Written plan folder sh) units -> List CguWork
-workList [] = []
-workList (Saved w _ :: ws) = w :: workList ws
+unitIr : DriverOptions -> String -> CguShard -> String
+unitIr opts dir sh =
+  if opts.emit == EmitLlvm && not opts.optimize then opts.outputPath
+  else if hwBackend opts.target.hw == BackendWasm64 && opts.emit /= EmitLlvm then dir ++ "/module.ll"
+  else if opts.emit == EmitExe then unitPath dir sh ".ll" else dir ++ "/module.raw.ll"
 
 fingerprint : DriverOptions -> Bool
 fingerprint opts = opts.enableLto && isJust opts.ltoCacheDir
 
-buildCguJob : DriverOptions -> CguWork -> ParallelJob
-buildCguJob opts w =
+buildCguJob : DriverOptions -> String -> CguShard -> ParallelJob
+buildCguJob opts dir sh =
   let tc = opts.toolchain
       tp = opts.target
-      job = MkParallelJob ("cgu " ++ show w.shardIdx) (w.rawLl ++ ".log")
-                (if fingerprint opts then Just w.activeOut else Nothing)
-      sizes = if tp.isDarwin then [] else [Invoke (readStackSizesArgs tc w.activeOut) (SaveStdout w.roLog)]
+      ir = unitIr opts dir sh
+      obj = unitPath dir sh ".o"
+      job = MkParallelJob ("cgu " ++ show sh.shardIdx) (ir ++ ".log") (if fingerprint opts then Just obj else Nothing)
+      sizes = if tp.isDarwin then [] else [Invoke (readStackSizesArgs tc obj) (SaveStdout (unitPath dir sh ".ro.log"))]
   in if opts.enableLto
-        then job (Invoke (optThinBcArgs tc tp w.rawLl w.activeOut) Together) []
-        else job (Invoke (emitObjArgs tc tp opts.optimize w.rawLl w.activeOut) (SaveStderr w.warnLog)) sizes
+        then job (Invoke (optThinBcArgs tc tp ir obj) Together) []
+        else job (Invoke (emitObjArgs tc tp opts.optimize ir obj) (SaveStderr (unitPath dir sh ".warn.log"))) sizes
 
 export
 putIr : File -> List String -> IO (Either FileError ())
@@ -1449,17 +1441,6 @@ putIr file (chunk :: rest) = do
 
 writeIr : String -> List String -> IO (Either FileError ())
 writeIr path ir = withFile path WriteTruncate pure (\file => putIr file ir)
-
-stageUnit : DriverOptions -> (dir : String) -> (sh : CguShard) -> List String ->
-            Build (Written plan dir sh)
-stageUnit opts dir sh ir = do
-  let base = dir ++ "/module"
-      stem = base ++ ".cgu" ++ show sh.shardIdx
-      path = if opts.emit == EmitLlvm && not opts.optimize then opts.outputPath
-             else if hwBackend opts.target.hw == BackendWasm64 && opts.emit /= EmitLlvm then base ++ ".ll"
-             else if opts.emit == EmitExe then stem ++ ".ll" else base ++ ".raw.ll"
-  onFile (WriteScratch path) (writeIr path ir)
-  pure (Saved (MkCguWork sh.shardIdx path (stem ++ ".o") (stem ++ ".warn.log") (stem ++ ".ro.log")) Refl)
 
 runParallelJobs : ProcessBudget -> DriverOptions -> List ParallelJob -> Build (List String)
 runParallelJobs budget opts = MkEitherT . map (mapFst ToolFailed) . runJobs budget environment
@@ -1528,7 +1509,7 @@ backendFiles : HasIO io => String -> io (Either FileError (List String))
 backendFiles dir = map (map (filter (isPrefixOf "llvmcache-"))) (listDir dir)
 
 covering
-prepareLinkCache : DriverOptions -> String -> List CguWork -> List String -> Build (Maybe LinkCache)
+prepareLinkCache : DriverOptions -> String -> List CguShard -> List String -> Build (Maybe LinkCache)
 prepareLinkCache opts dir works keys = case (opts.ltoCacheDir, keys) of
   (Nothing, []) => pure Nothing
   (Just root, seed :: key :: hashes) => do
@@ -1653,7 +1634,7 @@ compileWasm plan src opts out tmp = do
                   "--fatal-warnings", "--gc-sections", "--strip-debug"] ++ exports ++ [obj, tc.runtimeDir ++ "/wasm64-unknown-unknown/libidris_rt.a", "-o", out])
 
 covering
-compileShards : StackPlan -> List CguWork -> DriverOptions -> String -> Build DriverResult
+compileShards : StackPlan -> List CguShard -> DriverOptions -> String -> Build DriverResult
 compileShards plan works opts dir = do
   let baseTmp  = dir ++ "/module"
       tc       = opts.toolchain
@@ -1668,8 +1649,8 @@ compileShards plan works opts dir = do
                    else opts.outputPath
       progName = if opts.programName == "" then baseName outPath else opts.programName
   case (hwBackend tp.hw, opts.emit, works) of
-    (BackendWasm64, EmitLlvm, [sh]) => runSingleArtifactPipeline plan sh.rawLl opts outPath baseTmp
-    (BackendWasm64, _, [sh]) => compileWasm plan sh.rawLl opts outPath baseTmp
+    (BackendWasm64, EmitLlvm, [sh]) => runSingleArtifactPipeline plan (unitIr opts dir sh) opts outPath baseTmp
+    (BackendWasm64, _, [sh]) => compileWasm plan (unitIr opts dir sh) opts outPath baseTmp
     (BackendWasm64, _, _) => throwE WrongUnits
     (_, EmitExe, _ :: _) => do
       Just budget <- pure opts.budget | Nothing => throwE NoBudget
@@ -1677,11 +1658,11 @@ compileShards plan works opts dir = do
           builtObj    = baseTmp ++ ".built.o"
           builtErr    = baseTmp ++ ".built.err.log"
       let opts'   = { outputPath := outPath, programName := progName } opts
-          cguOuts = map (.activeOut) works
+          cguOuts = map (\sh => unitPath dir sh ".o") works
           dsym : Build ()
           dsym = when (opts.debugInfo && tp.isDarwin) $
             ignore $ traceIO opts.tracer "driver.dsymutil" "driver" []
-                       (runStep "dsymutil" ["/usr/bin/dsymutil", outPath, "-o", outPath ++ ".dSYM"])
+                       (runStep "dsymutil" ["/usr/bin/dsymutil", "--oso-prepend-path", dir, outPath, "-o", outPath ++ ".dSYM"])
           made : String -> Build (Maybe FileName)
           made sub = do ignore (createDir (dir ++ sub)); pure (fileName (dir ++ sub))
           built : StackReport -> Build ()
@@ -1695,7 +1676,7 @@ compileShards plan works opts dir = do
               initial = nativeStack opts plan smEmpty
           built initial
           ltoObjDir <- if opts.debugInfo && tp.isDarwin then made "/lto_objs" else pure Nothing
-          let jobs = map (buildCguJob opts') works ++
+          let jobs = map (buildCguJob opts' dir) works ++
                      [MkParallelJob "built.o" builtErr Nothing (Invoke object Together) []]
           keys <- traceIO opts.tracer "driver.opt_cgus" "driver"
                     [("cgus", show (length works))] (runParallelJobs budget opts' jobs)
@@ -1707,7 +1688,7 @@ compileShards plan works opts dir = do
           -- persistent cache is active so a stack-bound `built.o` relink reuses
           -- 100% of compiled CGU objects instead of re-running ThinLTO O3.
           relinkPaths <- if isJust cache then pure (fileName dir) else made "/lto_relink"
-          let link = linkExeArgsWithLtoObj budget ({ ltoCacheDir := relinkPaths } opts') ltoObjDir cguOuts builtObj
+          let link = linkExeArgsWithLtoObj budget ({ ltoCacheDir := relinkPaths } opts') dir ltoObjDir cguOuts builtObj
           unless (bounds before == bounds initial) (update before)
           log <- traceIO opts.tracer "driver.thinlto_link" "driver"
                    [("cgus", show (length works)), ("debug", if opts.debugInfo then "1" else "0")]
@@ -1726,7 +1707,7 @@ compileShards plan works opts dir = do
             liftIO (traceIO opts.tracer "driver.publish_cache" "driver" [] (publishFrames tc dir c sizes))
           MkDriverResult outPath report <$ dsym
         else do
-          let jobs = map (buildCguJob opts') works
+          let jobs = map (buildCguJob opts' dir) works
           [] <- traceIO opts.tracer "driver.compile_cgus" "driver"
                   [("cgus", show (length works))] (runParallelJobs budget opts' jobs)
             | _ => throwE BadFingerprints
@@ -1734,9 +1715,9 @@ compileShards plan works opts dir = do
           built report
           ignore (runStep "clang(built.o)" (emitObjArgs tc tp False builtLl builtObj))
           ignore $ traceIO opts.tracer "driver.lld_link" "driver" []
-                     (runStep "clang(lld)" (linkExeArgsWithLtoObj budget opts' Nothing cguOuts builtObj))
+                     (runStep "clang(lld)" (linkExeArgsWithLtoObj budget opts' dir Nothing cguOuts builtObj))
           MkDriverResult outPath report <$ dsym
-    (_, _, [sh]) => runSingleArtifactPipeline plan sh.rawLl opts outPath baseTmp
+    (_, _, [sh]) => runSingleArtifactPipeline plan (unitIr opts dir sh) opts outPath baseTmp
     _ => throwE WrongUnits
 
 -- The ISA flag lets LLVM use MTE. Process enforcement comes from the
@@ -1751,7 +1732,7 @@ taggedEntitlements =
   "</dict></plist>"
 
 covering
-taggedExecutable : StackPlan -> List CguWork -> DriverOptions -> String -> Build DriverResult
+taggedExecutable : StackPlan -> List CguShard -> DriverOptions -> String -> Build DriverResult
 taggedExecutable plan shards opts dir = do
   let dest = if opts.outputPath == "" then "a.out" else opts.outputPath
       name = if opts.programName == "" then baseName dest else opts.programName
@@ -1775,19 +1756,16 @@ taggedExecutable plan shards opts dir = do
 export
 covering
 runStagedPipeline : {lays : LayoutTable} -> (mod : UIRModule) -> (jobs : ShardPlan mod lays) ->
-                    DriverOptions -> ((0 dir : String) ->
-                      ((sh : CguShard) -> List String -> Build (Written jobs dir sh)) ->
-                      Build (All (\sh => Written jobs dir sh) (codeUnits jobs))) ->
-                    Build DriverResult
+                    DriverOptions -> ((CguShard -> List String -> Build ()) -> Build ()) -> Build DriverResult
 runStagedPipeline {lays} mod jobs opts stage = do
   plan <- liftEither =<< tracePure opts.tracer "driver.plan_stack" "driver" []
                            (\() => planStack {lays} opts.target opts.checkedRuntime mod jobs)
   dir <- trim <$> runStep "compiler working directory" ["mktemp", "-d"]
   result <- tryError $ do
-    saved <- workList <$> stage dir (stageUnit opts dir)
+    stage $ \sh, ir => let path = unitIr opts dir sh in onFile (WriteScratch path) (writeIr path ir)
     if opts.emit == EmitExe && isTaggedMacTarget opts.target.targetId
-       then taggedExecutable plan saved opts dir
-       else compileShards plan saved opts dir
+       then taggedExecutable plan (codeUnits jobs) opts dir
+       else compileShards plan (codeUnits jobs) opts dir
   traverse_ removeAll [dir ++ "/lto_objs", dir ++ "/lto_relink", dir]
   liftEither result
   where

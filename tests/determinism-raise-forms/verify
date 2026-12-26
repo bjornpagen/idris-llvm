@@ -21,7 +21,7 @@ for n in 1 3 5 13 13; do
     cmp ../prog prog
     exercise ./prog > out
     cmp ../result out
-    "$cc" "$@" --tool-processes="$width" --cgu=4 "$src" -o units
+    "$cc" "$@" --tool-processes="$width" --cgu=4 -g "$src" -o units
     exercise ./units | cmp ../result -
     for form in llvm obj units; do
       [ "$form" = units ] || "$cc" "$@" --emit="$form" "$src" -o "$form"
