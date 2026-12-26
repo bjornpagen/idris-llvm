@@ -412,23 +412,21 @@ data RhsLayout : Type where
   RhsNormal, RhsTransposed : RhsLayout
   RhsBlockedN : (bn : Nat) -> {auto 0 validBn : isPow2Block bn = True} -> RhsLayout
 
-||| Storage is [N/bn,K,bn]. Only the active lanes of the last block are read.
+||| Storage is [ceil(N/bn), K, bn]. Only the active lanes of the last block are read.
 export
 emitBlockedNIndex : (bn : Nat) -> {auto 0 validBn : isPow2Block bn = True} ->
                     RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
 emitBlockedNIndex bn r k j inner = do
-  width <- emitI64 (cast bn) r
-  mask <- emitI64 (cast bn - 1) r
-  shift <- emitU64 (if bn == 32 then 5 else if bn == 64 then 6 else 7) r
+  let b : Integer = cast bn
+  width <- emitI64 b r
+  mask <- emitI64 (b - 1) r
+  shift <- emitU64 (if b == 32 then 5 else if b == 64 then 6 else 7) r
   unsigned <- emitCast CastBitcast u64T r j
   upper <- emitAlu AluShrU u64T r [unsigned, shift]
   hi <- emitCast CastBitcast i64T r upper
-  span <- emitAlu AluMul i64T r [inner, width]
-  base <- emitAlu AluMul i64T r [hi, span]
-  off <- emitAlu AluMul i64T r [k, width]
+  row <- rowIndex r hi inner k
   lane <- emitAlu AluAnd i64T r [j, mask]
-  at <- emitAlu AluAdd i64T r [base, off]
-  emitAlu AluAdd i64T r [at, lane]
+  rowIndex r row width lane
 
 -- Return the storage map and its address together. A transposed read
 -- interchanges the two indices and uses the reduction pitch.
