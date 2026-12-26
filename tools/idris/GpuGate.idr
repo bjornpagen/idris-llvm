@@ -3,8 +3,10 @@
 module GpuGate
 
 import Data.Buffer
+import Data.Either
 import Data.List
 import Data.List1
+import Data.Maybe
 import Data.String
 import System
 import System.Directory
@@ -14,7 +16,9 @@ import System.File.Buffer
 
 %default total
 
-data Artifact = PTX String String | Metal String String
+-- Preserve the exact PTX that passed the profile and launch checks.
+Artifact : Type
+Artifact = Either (String, String, String) (String, String)
 
 failure : String -> IO Bool
 failure msg = do ignore (fPutStrLn stderr msg); pure False
@@ -100,13 +104,13 @@ load path = do
       "// metal-m2-max" :: _ =>
         if isInfixOf "metal_tensor" text || isInfixOf "mpp::" text
           then pure (Left "M2 cannot authorize cooperative tensors")
-          else pure (Right (Metal path "metal-m2-max"))
-      "// metal-m5-ultra" :: _ => pure (Right (Metal path "metal-m5-ultra"))
+          else pure (Right (Right (path, "metal-m2-max")))
+      "// metal-m5-ultra" :: _ => pure (Right (Right (path, "metal-m5-ultra")))
       _ => pure (Left "missing explicit Metal profile")
     else if isSuffixOf ".ptx" path
       then case target text of
         Left err => pure (Left (path ++ ": " ++ err))
-        Right arch => pure (Right (PTX path arch))
+        Right arch => pure (Right (Left (path, arch, text)))
       else pure (Left ("expected .metal or .ptx: " ++ path))
 
 covering
@@ -125,19 +129,26 @@ image path magic = do
     pure (prefixBytes == magic)
 
 covering
-ptx : String -> String -> List (String, String) -> IO Bool
-ptx _ _ [] = pure True
-ptx timeout dir files = do
+ptx : String -> String -> Bool -> List (String, String, String) -> IO Bool
+ptx _ _ _ [] = pure True
+ptx timeout dir keep files = do
   (banner, 0) <- System.Escaped.run [timeout, "15", "ptxas", "--version"]
     | _ => failure "BLOCKED: ptxas unavailable, no assembled image"
   if not (isInfixOf "ptxas" banner) then failure "invalid assembler identity" else
-    all id <$> for (zip [1..length files] files) (\(i, (path, arch)) => do
-      let out = dir ++ "/" ++ show i ++ ".cubin"
-      True <- invoke timeout ["ptxas", "-arch=" ++ arch, "-v", "--fmad=false",
-        "--warn-on-spills", "--Werror", "-o", out, path] | False => failure (path ++ ": assembly failed")
+    all id <$> for (zip [1..length files] files) (\(i, (path, arch, text)) => do
+      let src = dir ++ "/" ++ show i ++ ".ptx"
+          out = src ++ ".cubin"
+      Right () <- writeFile src text | Left err => failure (show err)
+      (log, status) <- System.run (escapeCmd [timeout, "-k", "2", "90", "ptxas", "-arch=" ++ arch,
+        "-v", "--fmad=false", "--warn-on-spills", "--warning-as-error", "-o", out, src] ++ " 2>&1")
+      putStr log
+      let recordLog : IO (Either FileError ())
+          recordLog = if keep then writeFile (src ++ ".log") log else removeFile src
+      Right () <- recordLog | Left err => failure (show err)
+      True <- pure (status == 0) | False => failure (path ++ ": assembly failed")
       True <- image out [127,69,76,70] | False => failure (path ++ ": missing ELF cubin")
-      ignore (removeFile out)
-      putStrLn (path ++ " assembled for " ++ arch)
+      unless keep $ ignore (removeFile out)
+      putStrLn (path ++ " assembled for " ++ arch ++ if keep then " in " ++ out else "")
       pure True)
 resources : String -> Bool
 resources row = case words row of
@@ -181,21 +192,23 @@ covering
 run : List String -> IO Bool
 run ["--self-test"] = if selfTest then putStrLn "GPU profile and launch mutations passed" *> pure True
                        else failure "GPU parser accepted a mutation or rejected a valid source"
-run [] = failure "supply emitted .ptx or .metal files"
-run paths = do
+run args = do
+  let (save, paths) = case args of
+        "--ptx-out" :: d :: fs => (Just d, fs)
+        _ => (Nothing, args)
+  False <- pure (null paths) | True => failure "supply emitted .ptx or .metal files"
   Just root <- getEnv "IDRIS_LLVM_ROOT" | Nothing => failure "missing IDRIS_LLVM_ROOT"
   Just timeout <- getEnv "IDRIS_LLVM_TIMEOUT" | Nothing => failure "missing IDRIS_LLVM_TIMEOUT"
   Right files <- sequence <$> traverse (\p => load (if isPrefixOf "-" p then "./" ++ p else p)) paths | Left err => failure err
-  (tmp, 0) <- System.run "mktemp -d" | _ => failure "cannot create GPU working directory"
-  let dir = trim tmp
-  let (nv, apple) = foldr groupFiles ([], []) files
-  p <- ptx timeout dir nv
+  let (nv, apple) = partitionEithers files
+  False <- pure (isJust save && not (null apple)) | True => failure "expected PTX-only inputs for --ptx-out"
+  (dir, 0) <- case save of
+    Nothing => do tmp <- fromMaybe "/tmp" <$> getEnv "TMPDIR"
+                  map (mapFst trim) (System.Escaped.run ["mktemp", "-d", tmp ++ "/gpu.XXXXXXXX"])
+    Just d => do Right () <- createDir d | Left _ => pure (d, 1)
+                 pure (if isPrefixOf "-" d then "./" ++ d else d, 0)
+    | _ => failure "expected a fresh GPU working directory"
+  p <- ptx timeout dir (isJust save) nv
   m <- metal timeout root dir apple
-  ignore (removeFile (dir ++ "/probe"))
-  removeDir dir
+  unless (isJust save) $ do ignore (removeFile (dir ++ "/probe")); removeDir dir
   pure (p && m)
-  where
-    groupFiles : Artifact -> (List (String, String), List (String, String)) ->
-                             (List (String, String), List (String, String))
-    groupFiles (PTX f a) (ps, ms) = ((f, a) :: ps, ms)
-    groupFiles (Metal f v) (ps, ms) = (ps, (f, v) :: ms)
