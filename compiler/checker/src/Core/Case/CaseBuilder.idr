@@ -884,9 +884,9 @@ sameType : {ns : _} ->
            {auto c : Ref Ctxt Defs} ->
            FC -> List01 True (NamedPats (p :: ps) ns) -> Core Bool
 sameType fc (pi :: xs)
-    = do let Known _ t = argType (getPat First pi)
-              | _ => pure False
-         sameTypeAs !(nf !(get Ctxt) (mkEnv fc ns) t) xs
+    = case argType (getPat First pi) of
+           Known _ t => not <$> anyM (differs !(nf !(get Ctxt) (mkEnv fc ns) t)) (forget xs)
+           _ => pure False
   where
     headEq : NF ns -> NF ns -> Bool
     headEq (NBind _ _ (Pi {}) _) (NBind _ _ (Pi {}) _) = True
@@ -897,14 +897,11 @@ sameType fc (pi :: xs)
     headEq x (NErased _ (Dotted y)) = headEq x y
     headEq _ _ = False
 
-    sameTypeAs : forall ne. NF ns -> List01 ne (NamedPats (p :: ps) ns) -> Core Bool
-    sameTypeAs ty [] = pure True
-    sameTypeAs ty (pi :: xs)
-        = do let Known _ t = argType (getPat First pi)
-                  | _ => pure False
-             True <- headEq ty <$> nf !(get Ctxt) (mkEnv fc ns) t
-                  | False => pure False
-             sameTypeAs ty xs
+    differs : NF ns -> NamedPats (p :: ps) ns -> Core Bool
+    differs ty pi
+        = case argType (getPat First pi) of
+               Known _ t => not . headEq ty <$> nf !(get Ctxt) (mkEnv fc ns) t
+               _ => pure True
 
 -- Check whether all the initial patterns are the same, or are all a variable.
 -- If so, we'll match it to refine later types and move on
