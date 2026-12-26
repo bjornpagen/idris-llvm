@@ -362,25 +362,6 @@ pub(super) unsafe fn new_block(size: usize) -> *mut u8 {
 }
 
 #[inline]
-pub(crate) unsafe fn grow_cell(cell: *mut u8, size: usize) -> *mut u8 {
-    #[cfg(not(idris_rt_checked))]
-    unsafe {
-        reallocate(cell, size)
-    }
-    #[cfg(idris_rt_checked)]
-    unsafe {
-        let held = cell_class(cell);
-        if held == class_size(size) {
-            return cell;
-        }
-        let moved = new_block(size);
-        ptr::copy_nonoverlapping(cell, moved, held.min(size));
-        free_cell(cell);
-        moved
-    }
-}
-
-#[inline]
 pub(crate) unsafe fn free_cell(cell: *mut u8) {
     #[cfg(idris_rt_checked)]
     unsafe {

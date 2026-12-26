@@ -305,22 +305,6 @@ pub(crate) fn text(bytes: usize, scalars: usize) -> *mut Str {
     context(|c| c.text(bytes, scalars)).unwrap_or_else(|| wasm64::unreachable())
 }
 
-pub(crate) unsafe fn grow(old: *mut Str, need: usize) -> *mut Str {
-    let cap = if old.is_null() {
-        0
-    } else {
-        unsafe { (*old).bytes }
-    };
-    let new = text(need.max(cap * 2), 0);
-    if !old.is_null() {
-        unsafe {
-            ptr::copy_nonoverlapping(Str::data(old), Str::data(new).cast_mut(), cap);
-            release(old.cast())
-        }
-    }
-    new
-}
-
 pub(crate) unsafe fn allocate(count: usize) -> *mut u8 {
     context(|c| c.cell(count)).unwrap_or_else(|| wasm64::unreachable()) as *mut u8
 }

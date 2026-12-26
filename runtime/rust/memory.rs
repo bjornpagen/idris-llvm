@@ -19,7 +19,7 @@ pub(crate) use {
     crate::end::oom,
     counting::drop_leaf,
     heap::{Local, initialise, reserve_first, current, detach, drain, idris_rt_reactor_attach},
-    native::{allocate, class_size, free_cell, grow_cell, reallocate, release},
+    native::{allocate, class_size, free_cell, reallocate, release},
 };
 #[cfg(not(target_arch = "wasm64"))]
 use {crate::platform::PAGE, native::new_block};

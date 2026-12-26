@@ -7,7 +7,8 @@ use core::mem;
 use core::{ptr, slice};
 
 #[cfg(not(target_arch = "wasm64"))]
-use crate::{end, memory};
+use crate::end;
+use crate::memory;
 #[cfg(not(target_arch = "wasm64"))]
 unsafe extern "C" {
     fn idris_simd_count(p: *const u8, n: usize) -> usize;
@@ -174,28 +175,28 @@ unsafe extern "C" fn idris_rt_str_put_str(s: *mut Str, at: usize, part: *const S
     }
 }
 
+// Twice the room each time, so a text is copied in proportion to its length.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_str_grow(old: *mut Str, bytes: usize) -> *mut Str {
-    #[cfg(target_arch = "wasm64")]
     unsafe {
-        crate::wasm::grow(old, bytes)
-    }
-    #[cfg(not(target_arch = "wasm64"))]
-    unsafe {
-        let size = bytes
-            .checked_add(mem::size_of::<Str>())
-            .unwrap_or_else(|| end::oom());
-        let s = if old.is_null() {
-            memory::new_cell(size)
-        } else {
-            memory::grow_cell(old.cast(), size)
+        let room = if old.is_null() { 0 } else { (*old).bytes };
+        let new = alloc(bytes.max(2 * room), 0);
+        #[cfg(not(target_arch = "wasm64"))]
+        {
+            (*new).bytes = room_for((*new).bytes);
         }
-        .cast::<Str>();
-        let class = memory::class_size(size);
-        (*s).info = if class <= 128 { class as u32 } else { 0 };
-        (*s).bytes = class - mem::size_of::<Str>();
-        s
+        if room != 0 {
+            ptr::copy_nonoverlapping(Str::data(old), Str::data(new).cast_mut(), room);
+            memory::free_cell(old.cast());
+        }
+        new
     }
+}
+
+// All the bytes of the cell that the allocator gives for a text of `bytes`.
+#[cfg(not(target_arch = "wasm64"))]
+fn room_for(bytes: usize) -> usize {
+    memory::class_size(bytes + mem::size_of::<Str>()) - mem::size_of::<Str>()
 }
 
 #[unsafe(no_mangle)]
@@ -205,6 +206,12 @@ unsafe extern "C" fn idris_rt_str_freeze(s: *mut Str, bytes: usize, scalars: usi
     }
     unsafe {
         assert!(bytes <= (*s).bytes && scalars <= bytes);
+        #[cfg(not(target_arch = "wasm64"))]
+        if room_for(bytes) != (*s).bytes {
+            let text = copy(Str::data(s), bytes, scalars);
+            memory::free_cell(s.cast());
+            return text;
+        }
         (*s).bytes = bytes;
         (*s).scalars = scalars;
     }
