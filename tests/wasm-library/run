@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+exec "$IDRIS_LLVM_TOOL" wasm-check "$IDRIS_LLVM_COMPILER" "$IDRIS_LLVM_PREFIX"

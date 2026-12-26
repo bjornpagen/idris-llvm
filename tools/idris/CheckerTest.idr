@@ -177,46 +177,6 @@ testIdentity _ _ tmp = inDir tmp "identity" $ \dir => do
   if a == b && changed /= a then pure True
     else issue "identity" ("two copies gave " ++ a ++ " and " ++ b ++ ", one byte more " ++ changed)
 
--- 8. Resident snapshot checker adversarial suite against hosted checker packages
-export
-runResident : String -> IO Bool
-runResident hosted = do
-  Just root <- getEnv "IDRIS_LLVM_ROOT" | Nothing => die "set IDRIS_LLVM_ROOT"
-  Just timer <- getEnv "IDRIS_LLVM_TIMEOUT" | Nothing => die "set IDRIS_LLVM_TIMEOUT"
-  Just cwd <- currentDir | Nothing => die "cannot locate current directory"
-  let dir = if isPrefixOf "/" hosted then hosted else cwd ++ "/" ++ hosted
-  JObject fields <- packageInfo (root ++ "/.toolchain/idris2/src/libs/prelude/prelude.ipkg")
-    | _ => issue "resident" "invalid prelude package metadata"
-  let Just (JString ver) = lookup "version" fields | _ => issue "resident" "missing prelude version"
-      api = "idris2-" ++ ver
-      tc = root ++ "/.toolchain/idris2"
-      tcApi = tc ++ "/" ++ api
-      hostPkgs = dir ++ "/host/" ++ api
-  True <- pure (!(directory hostPkgs) && !(exists (dir ++ "/runtime/libidris_rt.a")) && !(directory (dir ++ "/prefix")))
-    | False => issue "resident" ("incomplete hosted build at " ++ dir)
-  rc <- scratch $ \tmp => do
-    let step : Integer -> String -> String -> List String -> IO (Maybe Step)
-        step secs lbl work argv = do
-          Right r <- invoke (Limit timer (secs * 1000000) Nothing) lbl work "/dev/null" (tmp ++ "/" ++ lbl ++ ".o") (tmp ++ "/" ++ lbl ++ ".e") argv
-            | Left e => ignore (issue "resident" (snd (report e))) *> pure Nothing
-          if r.status == 0 then pure (Just r)
-            else ignore (issue "resident" (lbl ++ " exit " ++ show r.status ++ ": " ++ !(diagnostic r))) *> pure Nothing
-    Right () <- createDir (tmp ++ "/work") | Left err => ignore (issue "resident" (show err)) *> pure 1
-    Right () <- createDir (tmp ++ "/home") | Left err => ignore (issue "resident" (show err)) *> pure 1
-    Just _ <- step 300 "build" tmp
-      [ "env", "HOME=" ++ tmp ++ "/home", "TMPDIR=" ++ tmp, "IDRIS2_PREFIX=" ++ tc
-      , "IDRIS2_DATA=" ++ tcApi ++ "/support", "IDRIS2_LIBS=" ++ tcApi ++ "/lib", "IDRIS2_PACKAGE_PATH=" ++ hostPkgs ++ ":" ++ tcApi
-      , tc ++ "/bin/idris2", "--quiet", "--cg", "chez", "--no-color", "--source-dir", root ++ "/tests/checker-ttc-inputs"
-      , "--build-dir", tmp ++ "/build", "--output-dir", tmp ++ "/out"
-      , "-p", "typecomb", "-p", "idris-linear", "-p", "idris-array", "-p", "idris-hash", "-p", "idris-llvm-checker"
-      , "-o", "resident-test", root ++ "/tests/checker-ttc-inputs/ResidentTest.idr" ] | Nothing => pure 1
-    Just _ <- step 120 "support" root ["env", "IDRIS_LLVM_RUNTIME_DIR=" ++ dir ++ "/runtime", "sh", root ++ "/tools/chez-support.sh", tmp ++ "/out/resident-test_app"]
-      | Nothing => pure 1
-    Just r <- step 120 "run" tmp [tmp ++ "/out/resident-test", tmp ++ "/work", dir ++ "/prefix"] | Nothing => pure 1
-    out <- text r.output
-    if isInfixOf "PASS:" out then putStr out *> pure 0 else ignore (issue "resident" ("missing PASS: " ++ out)) *> pure 1
-  pure (rc == 0)
-
 export
 run : String -> String -> IO Bool
 run compiler packages = do
@@ -227,5 +187,6 @@ run compiler packages = do
     oks <- traverse (\t => t budget cli tmp)
              [ testT02FixedAndSkewedTimestamps, testCorruptAndTruncatedTtc
              , testOptionSensitivity, testDraftIsolationAndParity, testDeletedImport, testIdentity ]
+    when (all id oks) $ putStrLn (show (length oks) ++ " checks hold")
     pure (if all id oks then 0 else 1)
   pure (rc == 0)

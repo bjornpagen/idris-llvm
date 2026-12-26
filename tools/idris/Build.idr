@@ -14,7 +14,6 @@ import Manifest
 import SelfPlan
 import Language.JSON
 import Native
-import Wasm
 import ArchiveTest
 import Packages
 
@@ -35,7 +34,7 @@ packageName (Executable Compiler) = "idris-llvm-front"
 packageName (Executable Proofs) = "idris-llvm-uop"
 
 data Product = Configure | Runtime | MetalRunner | Seed (List String) (List Program)
-             | InstallClients | ArchiveContracts | VerifyPrefix | SelfHost | WasmClient
+             | InstallClients | ArchiveContracts | VerifyPrefix | SelfHost
 
 record Environment where
   constructor Env
@@ -220,9 +219,6 @@ execute cfg VerifyPrefix = do
 execute cfg SelfHost = do
   code <- System.runProcessingOutput putStr "sh tools/self.sh"
   unless (code == 0) $ die "self-hosting failed"
-execute cfg WasmClient = do
-  True <- Wasm.run [compiler cfg,nativeStore cfg] | False => die "Wasm64 contracts failed"
-  pure ()
 
 plan : String -> Maybe (List Product)
 plan target =
@@ -237,8 +233,7 @@ plan target =
     "check-archive" => Just [ArchiveContracts]
     "verify-prefix" => Just [VerifyPrefix]
     "build" => Just build
-    "test" => Just [Configure,Runtime,Seed clientRoots [Compiler,Proofs],InstallClients,ArchiveContracts,WasmClient]
-    "wasm-test" => Just (build ++ [WasmClient])
+    "test" => Just [Configure,Runtime,Seed clientRoots [Compiler,Proofs],InstallClients]
     "self" => Just [Configure, Runtime, Seed clientRoots [Compiler], SelfHost]
     _ => Nothing
 

@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+"$IDRIS_LLVM_TOOL" archive-test "$IDRIS_LLVM_RUNTIME_DIR/libidris_rt.a" | sed "s|^$IDRIS_LLVM_RUNTIME_DIR: ||"
