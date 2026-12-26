@@ -7,8 +7,10 @@ module UOp.Pass.InlineUtil
 
 import Data.List
 import Data.Maybe
+import Data.SortedSet
 import Linear.ST
 import UOp.Arena
+import UOp.Contract
 import UOp.ExtSym
 import UOp.Op
 import public UOp.Pass.STTables
@@ -17,6 +19,35 @@ import UOp.Types
 
 %hide Prelude.(>>)
 %default total
+
+||| Called from outside the module.
+export
+exposedRoot : FnId -> FnGraph -> Bool
+exposedRoot entry f = f.fnId == entry || f.fnName == "idris_main" || isLibraryRoot f.fnName || isGpuKernelFn f
+
+export
+indexFnsST : UIRModule -> ST s (STMap FnId s FnGraph)
+indexFnsST m = fromListNatMap m.nextFn (map (\f => (f.fnId, f)) m.fns)
+
+||| Count every call occurrence, including tail calls inside nested regions.
+export
+targetsST : List UOpNode -> (FnId -> ST s ()) -> ST s ()
+targetsST ns visit = forEachST ns (\n => whenJustST (directCall n) (visit . (.callee)))
+
+||| The emitted names a module already uses. Calls go by id.
+export
+moduleLabels : UIRModule -> SortedSet String
+moduleLabels m = fromList (map (.fnName) m.fns)
+
+||| `stem`, or the first numbered variant that is free.
+export
+freshLabel : SortedSet String -> String -> String
+freshLabel used stem = if contains stem used then pick (length (SortedSet.toList used)) 1 else stem
+  where
+    pick : Nat -> Nat -> String
+    pick fuel k = let label = stem ++ "_" ++ show k in case fuel of
+      Z => label
+      S rest => if contains label used then pick rest (S k) else label
 
 -- Pure list & small graph helpers
 
@@ -146,13 +177,6 @@ isCallNode : UOpNode -> Bool
 isCallNode = isJust . directCall
 
 public export
-retargetCall : UOpNode -> String -> List UOpId -> UOpNode
-retargetCall nd name args = case nd.instr of
-  InstCall _ => (mkStmtNode nd.nodeId nd.ty nd.home args (InstCall name)).node
-  InstTailCall _ => (mkTermNode nd.nodeId nd.home args (InstTailCall name)).node
-  _ => nd
-
-public export
 matchConOrAtom : UOpNode -> Maybe (Nat, Nat)
 matchConOrAtom nd = case nd.instr of
   InstCon _ _ (OpenFields _ _) => Nothing
@@ -181,9 +205,9 @@ public export
 demoteTailCall : UOpNode -> RegionId -> FnGraph -> FnGraph
 demoteTailCall tn home fg =
   case tn.instr of
-    InstTailCall nm =>
+    InstTailCall fn =>
       let cid = fst (allot (definitionCapacity fg))
-          call = (mkStmtNode cid fg.retTy home tn.src (InstCall nm) {result = Refl}).node
+          call = (mkStmtNode cid fg.retTy home tn.src (InstCall fn) {result = Refl}).node
           tn' = (mkTermNode tn.nodeId home [cid] InstReturn).node
           rgs' = case lookupRegion home fg.regions of
                    Nothing => fg.regions

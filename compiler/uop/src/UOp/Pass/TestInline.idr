@@ -73,28 +73,28 @@ swRecHead eq0 nArg baseTerm sub0 =
 
 mkGuardLeafMod : UIRModule
 mkGuardLeafMod =
-  let safeDiv = MkFnGraph "safe_div" i64Ty 0
+  let safeDiv = MkFnGraph 0 "safe_div" i64Ty 0
         [ bindNode 2 i64Ty 0 [1] (InstGuard GuardNonZero CrashDivisionByZero (MkLoc "" 0 0))
         , bindNode 3 i64Ty 0 [0, 2] (InstAlu AluEuclidDiv), retN 4 0 3 ]
         [ fnRoot twoInts [2] 4 ]
-      caller = MkFnGraph "main_div" i64Ty 0
-        [ bindNode 2 i64Ty 0 [0, 1] (InstCall "safe_div"), retN 3 0 2 ]
+      caller = MkFnGraph 1 "main_div" i64Ty 0
+        [ bindNode 2 i64Ty 0 [0, 1] (InstCall 0), retN 3 0 2 ]
         [ fnRoot twoInts [2] 3 ]
-  in MkUIRModule caller.fnName [] [] [safeDiv, caller]
+  in moduleOf caller.fnId [] [] [safeDiv, caller]
 
 mkConEtaMod : UIRModule
 mkConEtaMod =
-  let fg = MkFnGraph "id_pair" pairTy 0
+  let fg = MkFnGraph 0 "id_pair" pairTy 0
         [ bindNode 1 i64Ty 0 [0] (InstField 0 0 0), bindNode 2 i64Ty 0 [0] (InstField 0 0 1)
         , bindNode 3 pairTy 0 [1, 2] (InstCon 0 0 FreshCell), retN 4 0 3 ]
         [ fnRoot [MkBlockArg 0 pairTy Owned] [1, 2, 3] 4 ]
-  in MkUIRModule fg.fnName testSums [] [fg]
+  in moduleOf fg.fnId testSums [] [fg]
 
 -- Subtraction distinguishes the two orders of the unboxed join arguments.
 mkProductJoinMod : UIRModule
 mkProductJoinMod =
   let args = flagAndInt ++ [MkBlockArg 2 i64Ty Borrow]
-      fg = MkFnGraph "pick_pair" i64Ty 0
+      fg = MkFnGraph 0 "pick_pair" i64Ty 0
         [ (mkTermNode 3 0 [0] (InstSwitch [(1, 2)] 3)).node
         , bindNode 5 i64Ty 1 [4] (InstField 0 0 0), bindNode 6 i64Ty 1 [4] (InstField 0 0 1)
         , bindNode 7 i64Ty 1 [5, 6] (InstAlu AluSub), retN 8 1 7
@@ -103,22 +103,22 @@ mkProductJoinMod =
         [ MkRegionNode 0 Nothing RgnFnBody args [(0, 1)] [] 3
         , MkRegionNode 1 (Just 0) RgnJoin [MkBlockArg 4 pairTy Owned] [] [5, 6] 8
         , swArm 2 0 [9] 10, swArm 3 0 [11] 12 ]
-  in MkUIRModule fg.fnName testSums [] [fg]
+  in moduleOf fg.fnId testSums [] [fg]
 
 mkTagWhereMod : UIRModule
 mkTagWhereMod =
-  let fg = MkFnGraph "is_just_cond" TBool 0
+  let fg = MkFnGraph 0 "is_just_cond" TBool 0
         [ bindNode 2 maybeTy 0 [1] (InstCon 1 1 FreshCell), bindNode 3 maybeTy 0 [] (InstConst (CAtom 1 0))
         , bindNode 4 maybeTy 0 [0, 2, 3] InstWhere, bindNode 5 u32Ty 0 [4] InstTag
         , (mkTermNode 6 0 [5] (InstSwitch [(1, 1)] 2)).node
         , bindNode 7 TBool 1 [] (InstConst (CBool True)), retN 8 1 7
         , bindNode 9 TBool 2 [] (InstConst (CBool False)), retN 10 2 9 ]
         [ fnRoot flagAndInt [2, 4, 5] 6, swArm 1 0 [] 8, swArm 2 0 [] 10 ]
-  in MkUIRModule fg.fnName testSums [] [fg]
+  in moduleOf fg.fnId testSums [] [fg]
 
 mkThreadJoinMod : UIRModule
 mkThreadJoinMod =
-  let fg = MkFnGraph "thread_maybe" i64Ty 0
+  let fg = MkFnGraph 0 "thread_maybe" i64Ty 0
         [ (mkTermNode 2 0 [0] (InstSwitch [(1, 4)] 5)).node
         , bindNode 4 u32Ty 1 [3] InstTag, (mkTermNode 5 1 [4] (InstSwitch [(1, 2)] 3)).node
         , bindNode 6 i64Ty 2 [3] (InstField 1 1 0), cI64 7 2 10
@@ -128,39 +128,39 @@ mkThreadJoinMod =
         [ MkRegionNode 0 Nothing RgnFnBody flagAndInt [(0, 1)] [] 2
         , MkRegionNode 1 (Just 0) RgnJoin [MkBlockArg 3 maybeTy Owned] [] [4] 5
         , swArm 2 1 [6] 9, swArm 3 1 [] 11, swArm 4 0 [12] 13, swArm 5 0 [] 15 ]
-  in MkUIRModule fg.fnName testSums [] [fg]
+  in moduleOf fg.fnId testSums [] [fg]
 
 -- The captured addend stays fixed across the recursive call.
 mkSpecClosMod : UIRModule
 mkSpecClosMod =
   let args = [MkBlockArg 0 closTy Borrow, MkBlockArg 1 i64Ty Borrow]
-      applyClos = MkFnGraph "apply_clos" i64Ty 0
+      applyClos = MkFnGraph 0 "apply_clos" i64Ty 0
         [ bindNode 2 u32Ty 0 [0] InstTag, (mkTermNode 3 0 [2] (InstSwitch [(0, 1)] 2)).node
         , bindNode 4 i64Ty 1 [0] (InstField 2 0 0), bindNode 5 i64Ty 1 [1, 4] (InstAlu AluAdd), retN 6 1 5
         , (mkTermNode 7 2 [] (InstCrash CrashPremiseFalse (MkLoc "" 0 0))).node ]
         [ fnRoot args [2] 3, swArm 1 0 [4] 6, swArm 2 0 [] 7 ]
-      sumWith = MkFnGraph "sum_with" i64Ty 0
+      sumWith = MkFnGraph 1 "sum_with" i64Ty 0
         (swRecHead 3 1 (retN 6 1 2) 8 ++
-         [ bindNode 7 i64Ty 2 [0, 1] (InstCall "apply_clos")
+         [ bindNode 7 i64Ty 2 [0, 1] (InstCall 0)
          , bindNode 10 i64Ty 2 [2, 7] (InstAlu AluAdd)
-         , (mkTermNode 11 2 [0, 9, 10] (InstTailCall "sum_with")).node ])
+         , (mkTermNode 11 2 [0, 9, 10] (InstTailCall 1)).node ])
         [ fnRoot (args ++ [MkBlockArg 2 i64Ty Borrow]) [] 5, swArm 1 0 [] 6, swArm 2 0 [7] 11 ]
-      entry = MkFnGraph "spec_entry" i64Ty 0
+      entry = MkFnGraph 2 "spec_entry" i64Ty 0
         [ bindNode 2 closTy 0 [0] (InstCon 2 0 FreshCell), cI64 3 0 0
-        , bindNode 4 i64Ty 0 [2, 1, 3] (InstCall "sum_with"), retN 5 0 4 ]
+        , bindNode 4 i64Ty 0 [2, 1, 3] (InstCall 1), retN 5 0 4 ]
         [ fnRoot twoInts [2, 4] 5 ]
-  in MkUIRModule entry.fnName testSums [] [applyClos, sumWith, entry]
+  in moduleOf entry.fnId testSums [] [applyClos, sumWith, entry]
 
 mkNonEscapingMemoMod : UIRModule
 mkNonEscapingMemoMod =
-  let fg = MkFnGraph "force_local" i64Ty 0
+  let fg = MkFnGraph 0 "force_local" i64Ty 0
         [ bindNode 1 (TMemo i64Ty) 0 [0] (InstMemoDelay False 1)
         , bindNode 2 i64Ty 0 [1] (InstMemoForce (MkLoc "" 0 0)), retN 3 0 2
         , cI64 5 1 3, bindNode 6 i64Ty 1 [4, 5] (InstAlu AluMul)
         , cI64 7 1 1, bindNode 8 i64Ty 1 [6, 7] (InstAlu AluAdd), retN 9 1 8 ]
         [ fnRoot [MkBlockArg 0 i64Ty Borrow] [1, 2] 3
         , MkRegionNode 1 (Just 0) RgnMemo [MkBlockArg 4 i64Ty Owned] [] [] 9 ]
-  in MkUIRModule fg.fnName [] [] [fg]
+  in moduleOf fg.fnId [] [] [fg]
 
 signed : Integer -> Val
 signed = mkVBits W64 Signed
@@ -176,98 +176,98 @@ inlined m = do
   _ <- assertOk ("input @" ++ m.entryName) (verifyModule PhPreDefunc noImports m)
   closed <- assertOk "verify closed input" (verifyModule PhPostDefunc noImports m)
   Element (plan, _) ok <- assertOk "verify constructor plan" (planWorkers OptNotesOff noImports closed)
-  let (out, stats, _, _, _) = inlineModuleWithOpts OptNotesOff emptyProfileHints True plan ok smEmpty
+  let (out, stats, _, _, _) = inlineModuleWithOpts OptNotesOff emptyProfileHints True plan ok []
   entry <- checkedEntry out
   Right (out, entry, stats)
 
 mkPureCafMod : UIRModule
 mkPureCafMod =
-  let work = MkFnGraph "work_fn" i64Ty 0
+  let work = MkFnGraph 0 "work_fn" i64Ty 0
         [ cI64 1 0 2, bindNode 2 i64Ty 0 [0, 1] (InstAlu AluMul), retN 3 0 2 ]
         [ fnRoot [MkBlockArg 0 i64Ty Borrow] [] 3 ]
-      caf = MkFnGraph "big_const" i64Ty 0
-        [ cI64 0 0 21, bindNode 1 i64Ty 0 [0] (InstCall "work_fn"), retN 2 0 1 ]
+      caf = MkFnGraph 1 "big_const" i64Ty 0
+        [ cI64 0 0 21, bindNode 1 i64Ty 0 [0] (InstCall 0), retN 2 0 1 ]
         [ fnRoot [] [1] 2 ]
-      entry = MkFnGraph "caf_entry" i64Ty 0
-        [ bindNode 0 i64Ty 0 [] (InstCall "big_const"), bindNode 1 i64Ty 0 [] (InstCall "big_const")
+      entry = MkFnGraph 2 "caf_entry" i64Ty 0
+        [ bindNode 0 i64Ty 0 [] (InstCall 1), bindNode 1 i64Ty 0 [] (InstCall 1)
         , bindNode 2 i64Ty 0 [0, 1] (InstAlu AluAdd), retN 3 0 2 ]
         [ fnRoot [] [0, 1] 3 ]
-  in MkUIRModule entry.fnName [] [] [work, caf, entry]
+  in moduleOf entry.fnId [] [] [work, caf, entry]
 
 mkTailAccStrMod : UIRModule
 mkTailAccStrMod =
   let args = [MkBlockArg 0 i64Ty Borrow, MkBlockArg 1 TStr Borrow, MkBlockArg 2 TStr Owned]
-      rep = MkFnGraph "rep_tail" TStr 0
+      rep = MkFnGraph 0 "rep_tail" TStr 0
         (swRecHead 3 0 (retN 6 1 2) 8 ++
-         [ catStr 7 2 [2, 1], (mkTermNode 10 2 [9, 1, 7] (InstTailCall "rep_tail")).node ])
+         [ catStr 7 2 [2, 1], (mkTermNode 10 2 [9, 1, 7] (InstTailCall 0)).node ])
         [ fnRoot args [] 5, swArm 1 0 [] 6, swArm 2 0 [7] 10 ]
-  in MkUIRModule rep.fnName [] [] [rep]
+  in moduleOf rep.fnId [] [] [rep]
 
 mkSelfRecStrMod : UIRModule
 mkSelfRecStrMod =
-  let wrap = MkFnGraph "wrap_rec" TStr 0
+  let wrap = MkFnGraph 0 "wrap_rec" TStr 0
         (swRecHead 1 0 (retN 5 1 4) 6 ++
-         [ cStr 4 1 "*", bindNode 8 TStr 2 [7] (InstCall "wrap_rec") ] ++ wrapParen 9 2 "(" ")" 8)
+         [ cStr 4 1 "*", bindNode 8 TStr 2 [7] (InstCall 0) ] ++ wrapParen 9 2 "(" ")" 8)
         [ fnRoot [MkBlockArg 0 i64Ty Borrow] [] 3, swArm 1 0 [] 5, swArm 2 0 [8, 11] 12 ]
-  in MkUIRModule wrap.fnName [] [] [wrap]
+  in moduleOf wrap.fnId [] [] [wrap]
 
 mkShowParensSelfRecMod : UIRModule
 mkShowParensSelfRecMod =
-  let fg = MkFnGraph "show_nest" TStr 0
+  let fg = MkFnGraph 0 "show_nest" TStr 0
         (swRecHead 2 1 (retN 6 1 5) 7 ++
          [ cStr 5 1 "Open", bindNode 9 TBool 2 [] (InstConst (CBool True))
-         , bindNode 10 TStr 2 [9, 8] (InstCall "show_nest")
+         , bindNode 10 TStr 2 [9, 8] (InstCall 0)
          , cStr 11 2 "Wrap ", catStr 12 2 [11, 10]
          , (mkTermNode 13 2 [0] (InstSwitch [(1, 4)] 3)).node, retN 14 3 12 ] ++
          wrapParen 15 4 "(" ")" 12)
         [ fnRoot flagAndInt [] 4, swArm 1 0 [] 6, swArm 2 0 [10, 12] 13, swArm 3 2 [] 14, swArm 4 2 [17] 18 ]
-  in MkUIRModule fg.fnName [] [] [fg]
+  in moduleOf fg.fnId [] [] [fg]
 
 -- An arm that discards the recursive call must refuse lowering so eager
 -- crashes or divergence inside the call are never skipped.
 mkSwitchSkipSelfMod : UIRModule
 mkSwitchSkipSelfMod =
-  let fg = MkFnGraph "skip_rec" TStr 0
+  let fg = MkFnGraph 0 "skip_rec" TStr 0
         (swRecHead 2 1 (mkTermNode 5 1 [] (InstCrash CrashNoClauseMatched (MkLoc "" 0 0))).node 6 ++
-         [ bindNode 8 TStr 2 [0, 7] (InstCall "skip_rec")
+         [ bindNode 8 TStr 2 [0, 7] (InstCall 0)
          , (mkTermNode 9 2 [0] (InstSwitch [(1, 4)] 3)).node ] ++
          wrapParen 10 3 "(" ")" 8 ++ [ cStr 14 4 "dropped", retN 15 4 14 ])
         [ fnRoot flagAndInt [] 4, swArm 1 0 [] 5, swArm 2 0 [8] 9, swArm 3 2 [12] 13, swArm 4 2 [] 15 ]
-  in MkUIRModule fg.fnName [] [] [fg]
+  in moduleOf fg.fnId [] [] [fg]
 
 -- A non-concat statement after the self-call before the switch must refuse
 -- lowering instead of hoisting or dropping effects.
 mkSwitchGuardAfterSelfMod : UIRModule
 mkSwitchGuardAfterSelfMod =
-  let fg = MkFnGraph "guard_after_rec" TStr 0
+  let fg = MkFnGraph 0 "guard_after_rec" TStr 0
         (swRecHead 2 1 (retN 6 1 5) 7 ++
-         [ cStr 5 1 "*", bindNode 9 TStr 2 [0, 8] (InstCall "guard_after_rec")
+         [ cStr 5 1 "*", bindNode 9 TStr 2 [0, 8] (InstCall 0)
          , bindNode 10 i64Ty 2 [8] (InstGuard GuardNonZero CrashDivisionByZero (MkLoc "" 0 0))
          , (mkTermNode 11 2 [0] (InstSwitch [(1, 4)] 3)).node, retN 12 3 9 ] ++
          wrapParen 13 4 "(" ")" 9)
         [ fnRoot flagAndInt [] 4, swArm 1 0 [] 6, swArm 2 0 [9, 10] 11, swArm 3 2 [] 12, swArm 4 2 [15] 16 ]
-  in MkUIRModule fg.fnName [] [] [fg]
+  in moduleOf fg.fnId [] [] [fg]
 
 -- Reusing the self-call twice in a switch arm must refuse lowering.
 mkSwitchDupSelfMod : UIRModule
 mkSwitchDupSelfMod =
-  let fg = MkFnGraph "dup_rec" TStr 0
+  let fg = MkFnGraph 0 "dup_rec" TStr 0
         (swRecHead 2 1 (retN 6 1 5) 7 ++
-         [ cStr 5 1 "*", bindNode 9 TStr 2 [0, 8] (InstCall "dup_rec")
+         [ cStr 5 1 "*", bindNode 9 TStr 2 [0, 8] (InstCall 0)
          , cStr 10 2 "a", catStr 11 2 [10, 9]
          , (mkTermNode 12 2 [0] (InstSwitch [(1, 4)] 3)).node
          , retN 13 3 11, catStr 14 4 [11, 11], retN 15 4 14 ])
         [ fnRoot flagAndInt [] 4, swArm 1 0 [] 6, swArm 2 0 [9, 11] 12, swArm 3 2 [] 13, swArm 4 2 [14] 15 ]
-  in MkUIRModule fg.fnName [] [] [fg]
+  in moduleOf fg.fnId [] [] [fg]
 
 -- Depth-2 nested switch after a single self-call with mixed tail/framed leaves.
 mkNestedShowParensSelfRecMod : UIRModule
 mkNestedShowParensSelfRecMod =
   let args = [MkBlockArg 0 TBool Borrow, MkBlockArg 1 TBool Borrow, MkBlockArg 2 i64Ty Borrow]
-      fg = MkFnGraph "show_nested" TStr 0
+      fg = MkFnGraph 0 "show_nested" TStr 0
         (swRecHead 3 2 (retN 7 1 6) 8 ++
          [ cStr 6 1 "Open", bindNode 10 TBool 2 [] (InstConst (CBool True))
-         , bindNode 11 TStr 2 [10, 1, 9] (InstCall "show_nested")
+         , bindNode 11 TStr 2 [10, 1, 9] (InstCall 0)
          , cStr 12 2 "Tag ", catStr 13 2 [12, 11]
          , (mkTermNode 14 2 [1] (InstSwitch [(1, 4)] 3)).node
          , (mkTermNode 15 3 [0] (InstSwitch [(1, 6)] 5)).node, retN 16 5 13 ] ++
@@ -277,23 +277,23 @@ mkNestedShowParensSelfRecMod =
          wrapParen 26 8 "(" ")" 23)
         [ fnRoot args [] 5, swArm 1 0 [] 7, swArm 2 0 [11, 13] 14, swArm 3 2 [] 15
         , swArm 4 2 [23] 24, swArm 5 3 [] 16, swArm 6 3 [19] 20, swArm 7 4 [] 25, swArm 8 4 [28] 29 ]
-  in MkUIRModule fg.fnName [] [] [fg]
+  in moduleOf fg.fnId [] [] [fg]
 
 -- A depth-2 leaf discarding the self-call must refuse lowering and preserve
 -- eager crashes inside the recursive call.
 mkNestedSwitchSkipSelfMod : UIRModule
 mkNestedSwitchSkipSelfMod =
   let args = [MkBlockArg 0 TBool Borrow, MkBlockArg 1 TBool Borrow, MkBlockArg 2 i64Ty Borrow]
-      fg = MkFnGraph "skip_nested" TStr 0
+      fg = MkFnGraph 0 "skip_nested" TStr 0
         (swRecHead 3 2 (mkTermNode 6 1 [] (InstCrash CrashNoClauseMatched (MkLoc "" 0 0))).node 7 ++
-         [ bindNode 9 TStr 2 [0, 1, 8] (InstCall "skip_nested")
+         [ bindNode 9 TStr 2 [0, 1, 8] (InstCall 0)
          , (mkTermNode 10 2 [1] (InstSwitch [(1, 4)] 3)).node
          , (mkTermNode 11 3 [0] (InstSwitch [(1, 6)] 5)).node ] ++
          wrapParen 12 5 "(" ")" 9 ++ [ cStr 16 6 "dropped", retN 17 6 16 ] ++
          wrapParen 18 4 "[" "]" 9)
         [ fnRoot args [] 5, swArm 1 0 [] 6, swArm 2 0 [9] 10, swArm 3 2 [] 11
         , swArm 4 2 [20] 21, swArm 5 3 [14] 15, swArm 6 3 [] 17 ]
-  in MkUIRModule fg.fnName [] [] [fg]
+  in moduleOf fg.fnId [] [] [fg]
 
 -- Bug #1: arm-peeling a retained Unique callee must trigger verifyPreRetained
 -- and enforce exclusivity after switch collapse (both with and without InstField).
@@ -303,24 +303,24 @@ mkRetainedPeelMod readField shared =
         then [ bindNode 3 i64Ty 1 [0] (InstField 0 0 0), cI64 4 1 1, bindNode 5 i64Ty 1 [3, 4] (InstAlu AluAdd)
              , bindNode 6 (TSum 0) 1 [5, 4] (InstCon 0 0 FreshCell), retN 7 1 6 ]
         else [ cI64 4 1 1, bindNode 6 (TSum 0) 1 [4, 4] (InstCon 0 0 FreshCell), retN 7 1 6 ]
-      bump = MkFnGraph "bump_box" (TSum 0) 0
+      bump = MkFnGraph 0 "bump_box" (TSum 0) 0
         ([ bindNode 1 u32Ty 0 [0] InstTag, (mkTermNode 2 0 [1] (InstSwitch [(0, 1)] 2)).node ] ++ arm1 ++
          [ cI64 8 2 0, bindNode 9 (TSum 0) 2 [8] (InstCon 0 1 FreshCell), retN 10 2 9 ])
         [ fnRoot [MkBlockArg 0 (TSum 0) Unique] [1] 2
         , swArm 1 0 (if readField then [3, 6] else [6]) 7, swArm 2 0 [9] 10 ]
-      caller = MkFnGraph "peel_entry" (TSum 1) 0
-        ([ bindNode 1 (TSum 0) 0 [0, 0] (InstCon 0 0 FreshCell), bindNode 2 (TSum 0) 0 [1] (InstCall "bump_box") ] ++
+      caller = MkFnGraph 1 "peel_entry" (TSum 1) 0
+        ([ bindNode 1 (TSum 0) 0 [0, 0] (InstCon 0 0 FreshCell), bindNode 2 (TSum 0) 0 [1] (InstCall 0) ] ++
          (if shared
             then [ bindNode 3 (TSum 1) 0 [2, 1] (InstCon 1 0 FreshCell), retN 4 0 3 ]
             else [ bindNode 3 (TSum 1) 0 [2, 2] (InstCon 1 1 FreshCell), retN 4 0 3 ]))
         [ fnRoot [MkBlockArg 0 i64Ty Borrow] [1, 2, 3] 4 ]
-  in MkUIRModule caller.fnName [(0, [[i64Ty, i64Ty], [i64Ty]]), (1, [[TSum 0, TSum 0], [TSum 0, TSum 0]])] [] [bump, caller]
+  in moduleOf caller.fnId [(0, [[i64Ty, i64Ty], [i64Ty]]), (1, [[TSum 0, TSum 0], [TSum 0, TSum 0]])] [] [bump, caller]
 
 -- Bug #2: InstReset on a promoted InstField must enforce child exclusivity
 -- while keeping in-place reuse when both outer shell and inner child are unique.
 mkNestedFieldResetMod : Bool -> UIRModule
 mkNestedFieldResetMod shared =
-  let bump = MkFnGraph "bump_nested" (TSum 0) 0
+  let bump = MkFnGraph 0 "bump_nested" (TSum 0) 0
         [ bindNode 1 i64Ty 0 [0] (InstField 0 0 0), bindNode 2 (TSum 1) 0 [0] (InstField 0 0 3)
         , bindNode 3 u32Ty 0 [2] InstTag, (mkTermNode 4 0 [3] (InstSwitch [(1, 1)] 2)).node
         , bindNode 5 i64Ty 1 [2] (InstField 1 1 0), bindNode 14 (TSum 1) 1 [2] (InstField 1 1 1)
@@ -330,25 +330,25 @@ mkNestedFieldResetMod shared =
         , bindNode 11 (TSum 1) 2 [] (InstConst (CAtom 1 0))
         , bindNode 12 (TSum 0) 2 [1, 1, 1, 11] (InstCon 0 0 FreshCell), retN 13 2 12 ]
         [ fnRoot [MkBlockArg 0 (TSum 0) Unique] [1, 2, 3] 4, swArm 1 0 [5, 14, 8, 9] 10, swArm 2 0 [12] 13 ]
-      entry = MkFnGraph "nested_entry" (TSum 0) 0
+      entry = MkFnGraph 1 "nested_entry" (TSum 0) 0
         ([ bindNode 9 (TSum 1) 0 [] (InstConst (CAtom 1 0))
          , bindNode 1 (TSum 1) 0 [0, 9] (InstCon 1 1 FreshCell)
          , bindNode 2 (TSum 0) 0 [0, 0, 0, 1] (InstCon 0 0 FreshCell)
-         , bindNode 3 (TSum 0) 0 [2] (InstCall "bump_nested") ] ++
+         , bindNode 3 (TSum 0) 0 [2] (InstCall 0) ] ++
          (if shared
             then [ bindNode 4 i64Ty 0 [3] (InstField 0 0 0)
                  , bindNode 5 (TSum 0) 0 [4, 0, 0, 1] (InstCon 0 0 FreshCell), retN 6 0 5 ]
             else [ retN 4 0 3 ]))
         [ fnRoot [MkBlockArg 0 i64Ty Borrow] (if shared then [1, 2, 3, 4, 5] else [1, 2, 3]) (if shared then 6 else 4) ]
-  in MkUIRModule entry.fnName [(0, [[i64Ty, i64Ty, i64Ty, TSum 1]]), (1, [[], [i64Ty, TSum 1]])] [] [bump, entry]
+  in moduleOf entry.fnId [(0, [[i64Ty, i64Ty, i64Ty, TSum 1]]), (1, [[], [i64Ty, TSum 1]])] [] [bump, entry]
 
 mkIfConvMinMod : UIRModule
 mkIfConvMinMod =
-  let fg = MkFnGraph "min_i64" i64Ty 0
+  let fg = MkFnGraph 0 "min_i64" i64Ty 0
         [ bindNode 2 TBool 0 [0, 1] (InstAlu AluSLt), (mkTermNode 3 0 [2] (InstSwitch [(1, 1)] 2)).node
         , retN 4 1 0, retN 5 2 1 ]
         [ fnRoot twoInts [] 3, swArm 1 0 [] 4, swArm 2 0 [] 5 ]
-  in MkUIRModule fg.fnName [] [] [fg]
+  in moduleOf fg.fnId [] [] [fg]
 
 -- From here on a literal is a count.
 %hide UOp.Id.Numbered.fromInteger
@@ -361,7 +361,7 @@ writer m lowered puts args expected = do
   wrapper <- checkedEntry out
   let [callee] = map (.callee) (mapMaybe directCall wrapper.nodes)
     | _ => Left (Broken ("expected a single writer call in @" ++ m.entryName))
-  worker <- findFn callee out
+  Just worker <- pure (find (\fg => fg.fnId == callee) out.fns) | Nothing => Left (Broken "missing writer")
   value <- eval out wrapper args emptyHeap
   finished <- assertOk ("full pipeline @" ++ m.entryName) (runMiddleEnd targetAppleM6 noImports source)
   assertEq ("String writer @" ++ m.entryName ++ " appends pieces and freezes the builder")
@@ -464,8 +464,8 @@ runInlineAndStrWriterSuite = do
       refused = \r => case r of Left (ErrRefusal _) => True; _ => False
   closed12 <- assertOk "verify retained input" (verifyModule PhPostDefunc noImports (mkRetainedPeelMod True True))
   Element (p12, _) ok12 <- assertOk "verify retained plan" (planWorkers OptNotesOff noImports closed12)
-  let (_, st12, _, _, copied12) = inlineModuleWithOpts OptNotesOff emptyProfileHints True p12 ok12 smEmpty
-      (pre12, preSt12, _, _, preCopied12) = inlineModuleWithOpts OptNotesOff emptyProfileHints False p12 ok12 smEmpty
+  let (_, st12, _, _, copied12) = inlineModuleWithOpts OptNotesOff emptyProfileHints True p12 ok12 []
+      (pre12, preSt12, _, _, preCopied12) = inlineModuleWithOpts OptNotesOff emptyProfileHints False p12 ok12 []
   preEntry12 <- checkedEntry pre12
   badPeelField <- runPipe "peel_entry" (mkRetainedPeelMod True True)
   badPeelNoField <- runPipe "peel_entry" (mkRetainedPeelMod False True)

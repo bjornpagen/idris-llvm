@@ -128,7 +128,7 @@ mkScalarSplitMod =
   let -- sum_acc(acc : Pair(i64, i64)) -> i64:
       --   let (n, s) = acc
       --   if n <= 0 then s else sum_acc(Pair(n - 1, s + n))
-      sumAcc = MkFnGraph "sum_acc" i64Ty 0
+      sumAcc = MkFnGraph 0 "sum_acc" i64Ty 0
         [ bn 1 i64Ty 0 [0] (InstField 0 0 0)
         , bn 2 i64Ty 0 [0] (InstField 0 0 1)
         , bn 3 i64Ty 0 []  (InstConst (CBits W64 Signed 0))
@@ -139,17 +139,17 @@ mkScalarSplitMod =
         , bn 8 i64Ty 2 [1, 7] (InstAlu AluSub)
         , bn 9 i64Ty 2 [2, 1] (InstAlu AluAdd)
         , bn 10 pairTy 2 [8, 9] (InstCon 0 0 FreshCell)
-        , (mkTermNode 11 2 [10] (InstTailCall "sum_acc")).node ]
+        , (mkTermNode 11 2 [10] (InstTailCall 0)).node ]
         [ MkRegionNode 0 Nothing  RgnFnBody [MkBlockArg 0 pairTy Owned] [] [1, 2] 5
         , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 6
         , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [10] 11 ]
-      entry = MkFnGraph "split_entry" i64Ty 0
+      entry = MkFnGraph 1 "split_entry" i64Ty 0
         [ bn 1 i64Ty 0 [] (InstConst (CBits W64 Signed 0))
         , bn 2 pairTy 0 [0, 1] (InstCon 0 0 FreshCell)
-        , bn 3 i64Ty 0 [2] (InstCall "sum_acc")
+        , bn 3 i64Ty 0 [2] (InstCall 0)
         , (mkTermNode 4 0 [3] InstReturn).node ]
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 i64Ty Borrow] [] [2, 3] 4 ]
-  in MkUIRModule "split_entry" [(0, [[i64Ty, i64Ty]])] [] [sumAcc, entry]
+  in moduleOf 1 [(0, [[i64Ty, i64Ty]])] [] [sumAcc, entry]
 
 checkScalarSplit : Tested (List String)
 checkScalarSplit = do
@@ -172,7 +172,7 @@ checkScalarSplit = do
 -- 4. Layout alignment-sorted packing for SLInlineProd and SLInlineOption.
 checkPackedLayouts : Tested String
 checkPackedLayouts = do
-  let spec = MkUIRModule "pack_layout"
+  let spec = moduleOf 0
         [ (1, [[u8Ty, i64Ty, u8Ty]])       -- desc align => [i64, u8, u8] = 16B (was 24B!)
         , (2, [[], [i64Ty, u8Ty]])         -- asc align after i8 tag => [i8_tag, u8, i64] = 16B (was 24B!)
         ] [] []
@@ -189,24 +189,24 @@ checkPureCallAndAllocCse : Tested String
 checkPureCallAndAllocCse = do
   let sums : List (Nat, List (List Ty))
       sums = [(1, [[], [i64Ty, listTy]])]
-      helper = MkFnGraph "pure_head_plus1" i64Ty 0
+      helper = MkFnGraph 0 "pure_head_plus1" i64Ty 0
         [ bn 1 i64Ty 0 [0] (InstField 1 1 0)
         , bn 2 i64Ty 0 []  (InstConst (CBits W64 Signed 1))
         , bn 3 i64Ty 0 [1, 2] (InstAlu AluAdd)
         , (mkTermNode 4 0 [3] InstReturn).node ]
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 listTy Borrow] [] [1] 4 ]
-      caller = MkFnGraph "cse_pure_entry" i64Ty 0
+      caller = MkFnGraph 1 "cse_pure_entry" i64Ty 0
         [ bn 2 i64Ty 0 [0] (InstField 1 1 0)
         , bn 3 TBig  0 [1, 1] (InstExtCall (BuiltinCall SymBigAdd)) -- pure allocating builtin!
         , bn 4 i64Ty 0 [0] (InstField 1 1 0) -- must CSE with node 2!
-        , bn 5 i64Ty 0 [0] (InstCall "pure_head_plus1")
-        , bn 6 i64Ty 0 [0] (InstCall "pure_head_plus1") -- must CSE with node 5!
+        , bn 5 i64Ty 0 [0] (InstCall 0)
+        , bn 6 i64Ty 0 [0] (InstCall 0) -- must CSE with node 5!
         , bn 7 i64Ty 0 [2, 4] (InstAlu AluAdd)
         , bn 8 i64Ty 0 [5, 6] (InstAlu AluAdd)
         , bn 9 i64Ty 0 [7, 8] (InstAlu AluAdd)
         , (mkTermNode 10 0 [9] InstReturn).node ]
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 listTy Borrow, MkBlockArg 1 TBig Borrow] [] [2, 3, 4, 5, 6] 10 ]
-      m0 = MkUIRModule "cse_pure_entry" sums [] [helper, caller]
+      m0 = moduleOf 1 sums [] [helper, caller]
   (m1, _) <- through PhPostDefunc PhPostDefunc (rewriteModuleWithStats targetAppleM6) m0
   fn1 <- findFn "cse_pure_entry" m1
   let (cAddr, h0) = allocCell 1 1 [mkVBits W64 Signed 20, (_ ** VPlain 1 0 [])] emptyHeap
@@ -224,7 +224,7 @@ checkAliasedBorrow = do
       -- Both a and b are destructured in the same region as Con, so without the
       -- always-aliased check both would stay Owned for FBIP. When every external
       -- caller passes (x, x), neither can be unique on entry -> both infer Borrow!
-      helper = MkFnGraph "aliased_helper" listTy 0
+      helper = MkFnGraph 0 "aliased_helper" listTy 0
         [ bn 2 i64Ty 0 [0] (InstField 1 1 0)
         , bn 3 i64Ty 0 [1] (InstField 1 1 0)
         , bn 4 i64Ty 0 [2, 3] (InstAlu AluAdd)
@@ -232,11 +232,11 @@ checkAliasedBorrow = do
         , bn 6 listTy 0 [4, 5] (InstCon 1 1 FreshCell)
         , (mkTermNode 7 0 [6] InstReturn).node ]
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 listTy Owned, MkBlockArg 1 listTy Owned] [] [2, 3, 6] 7 ]
-      entry = MkFnGraph "aliased_entry" listTy 0
-        [ bn 1 listTy 0 [0, 0] (InstCall "aliased_helper")
+      entry = MkFnGraph 1 "aliased_entry" listTy 0
+        [ bn 1 listTy 0 [0, 0] (InstCall 0)
         , (mkTermNode 2 0 [1] InstReturn).node ]
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 listTy Borrow] [] [1] 2 ]
-      m0 = MkUIRModule "aliased_entry" sums [] [helper, entry]
+      m0 = moduleOf 1 sums [] [helper, entry]
       lt = computeLayouts m0 targetAppleM6
   _ <- assertOk "verify pre-borrow aliased" (verifyModule PhPostArrays noImports m0)
   let out = runMemoryPass (observeCalls m0) lt
@@ -248,7 +248,7 @@ checkAliasedBorrow = do
 -- 7. InlineSwitch: uniform OpJump boolean switch collapses directly to OpJump.
 checkJoinBoolSwitchCollapse : Tested String
 checkJoinBoolSwitchCollapse = do
-  let fg = MkFnGraph "join_bool_sw" i64Ty 0
+  let fg = MkFnGraph 0 "join_bool_sw" i64Ty 0
         [ (mkTermNode 1 0 [0] (InstSwitch [(1, 2)] 3)).node
         , (mkTermNode 4 1 [2] (InstSwitch [(1, 4)] 5)).node
         , bn 5 TBool 2 [] (InstConst (CBool True))
@@ -265,7 +265,7 @@ checkJoinBoolSwitchCollapse = do
         , MkRegionNode 3 (Just 0) RgnSwitchArm [] [] [] 8
         , MkRegionNode 4 (Just 1) RgnSwitchArm [] [] [] 10
         , MkRegionNode 5 (Just 1) RgnSwitchArm [] [] [] 12 ]
-      m0 = MkUIRModule "join_bool_sw" [] [] [fg]
+      m0 = moduleOf 0 [] [] [fg]
   _ <- assertOk "verify pre-collapse join switch" (verifyModule PhPostDefunc noImports m0)
   let (fg1, changed) = runST (\_ => collapseBoolSwitchesST fg)
       m1 = { fns := [fg1] } m0
@@ -288,7 +288,7 @@ checkPostDropTrmc = do
       --            drop(tmp)          -- post-call DropFull!
       --            res = Cons(n, rest)
       --        in res
-      fg = MkFnGraph "build_with_temp" listTy 0
+      fg = MkFnGraph 0 "build_with_temp" listTy 0
         [ bn 2 i64Ty  0 [] (InstConst (CBits W64 Signed 0))
         , bn 3 TBool  0 [0, 2] (InstAlu AluSLe)
         , (mkTermNode 4 0 [3] (InstSwitch [(1, 1)] 2)).node
@@ -298,14 +298,14 @@ checkPostDropTrmc = do
         , bn 8 listTy 2 [0, 7] (InstCon 1 1 FreshCell)
         , bn 9 i64Ty  2 [] (InstConst (CBits W64 Signed 1))
         , bn 10 i64Ty 2 [0, 9] (InstAlu AluSub)
-        , bn 11 listTy 2 [10, 8] (InstCall "build_with_temp")
+        , bn 11 listTy 2 [10, 8] (InstCall 0)
         , bn 12 TUnit  2 [8] (InstDrop DropFull)
         , bn 13 listTy 2 [0, 11] (InstCon 1 1 FreshCell)
         , (mkTermNode 14 2 [13] InstReturn).node ]
         [ MkRegionNode 0 Nothing  RgnFnBody [MkBlockArg 0 i64Ty Borrow, MkBlockArg 1 listTy Borrow] [] [] 4
         , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 6
         , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [8, 11, 12, 13] 14 ]
-      m0 = MkUIRModule "build_with_temp" sums [] [fg]
+      m0 = moduleOf 0 sums [] [fg]
       lt = computeLayouts m0 targetAppleM6
   _ <- assertOk "verify pre-TRMC post-drop" (verifyModule PhPostMemory noImports m0)
   let (m1, st) = runTailPassWithStats m0 lt

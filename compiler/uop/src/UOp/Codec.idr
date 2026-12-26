@@ -100,8 +100,8 @@ showOperands ins =
     InstCast cop => "." ++ castOpName cop
     InstGuard g c l => " " ++ guardKindName g ++ "!" ++ crashCauseName c ++ "@" ++ formatLoc l
     InstCrash c l => " " ++ crashCauseName c ++ "@" ++ formatLoc l
-    InstCall fn => " @" ++ escapeUirIdent fn
-    InstTailCall fn => " @" ++ escapeUirIdent fn
+    InstCall fn => " f" ++ show fn
+    InstTailCall fn => " f" ++ show fn
     InstExtCall (BuiltinCall s) => " @builtin:" ++ escapeUirIdent (symName s)
     InstExtCall (RustCall nm) => " @rust:" ++ escapeUirIdent nm
     InstJump r => " r" ++ show r
@@ -197,7 +197,7 @@ orderRegionsParentFirst rootId rgns =
 public export
 printFn : FnGraph -> String
 printFn fg =
-  let hdr  = "fn @" ++ escapeUirIdent fg.fnName ++ " -> " ++ show fg.retTy
+  let hdr  = "fn f" ++ show fg.fnId ++ " @" ++ escapeUirIdent fg.fnName ++ " -> " ++ show fg.retTy
              ++ " [root=r" ++ show fg.root ++ "] {"
       byHome = bucketBy (.home) fg.nodes
       orderedRgns = orderRegionsParentFirst fg.root fg.regions
@@ -239,7 +239,7 @@ printModuleAscii m =
         "clos #" ++ show cid ++ " = ("
         ++ joinBy ", " (map showParam sig.argParams)
         ++ ") -> " ++ show sig.resTy ++ "\n"
-  in fastConcat ("; entry @" :: escapeUirIdent m.entryName :: "\n"
+  in fastConcat ("; entry f" :: show m.entry :: "\n"
                  :: (map showSum m.sums
                      ++ map showClos (zip [0 .. length m.closures] m.closures)
                      ++ map printFn m.fns))

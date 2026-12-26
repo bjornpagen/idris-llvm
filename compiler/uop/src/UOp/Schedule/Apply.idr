@@ -340,7 +340,7 @@ emitUnitRet r = do
 buildResult : String -> Ty -> BuildM (List RegionNode, a) -> (FnGraph, a)
 buildResult nm retT (MkBuildM build) =
   let ((rgns, value), st) = build (MkGraphAcc emptyBound (snd (allot emptyBound)) [])
-  in (MkFnGraph nm retT rootId (reverse st.nodesRev) rgns, value)
+  in (loneGraph nm retT rootId (reverse st.nodesRev) rgns, value)
 
 export
 buildFnGraph : String -> Ty -> BuildM (List RegionNode) -> FnGraph

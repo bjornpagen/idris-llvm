@@ -5,6 +5,7 @@ module UOp.Pass.TailTrmcTest
 
 import Data.List
 import Data.Maybe
+import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Check
@@ -173,7 +174,7 @@ inc : RegionId -> UOpId -> UOpId -> UOpId -> Integer -> List UOpNode
 inc r x c y n = [recipeNode c r (PKConst (CBits W64 Signed n)), recipeNode y r (PKAlu AluAdd i64 [x,c])]
 
 call : UOpId -> RegionId -> UOpId -> UOpNode
-call u r v = bindNode u tree r [v] (InstCall "walk")
+call u r v = bindNode u tree r [v] (InstCall 0)
 
 -- A single shared input graph varies only the statements at the recursive cut.
 data Walk = MapNodes | PrintNodes | WrapNodes | Mixed | Recycle Bits64 | RecycleOuter
@@ -226,30 +227,30 @@ walk which =
         _ => ([], [])
       (keys,arms,regions) = the (List (Integer,RegionId), List UOpNode, List RegionNode) $ case which of
         Mixed => ([(1,2),(2,3),(3,4)],
-          [field 17 tree 3 0 2 0, (mkTermNode 18 3 [17] (InstTailCall "walk")).node,
+          [field 17 tree 3 0 2 0, (mkTermNode 18 3 [17] (InstTailCall 0)).node,
            field 19 i64 4 0 3 0, field 20 tree 4 0 3 1] ++ inc 4 19 21 22 10 ++
           [call 23 4 20, bindNode 24 (TSum 1) 4 [22,23] (InstCon 1 3 FreshCell), ret 25 4 24],
           [arm 3 0 [17] 18, arm 4 0 [19,20,23,24] 25])
         _ => ([(1,2)], [], [])
-      graph = MkFnGraph "walk" tree 0
+      graph = MkFnGraph 0 "walk" tree 0
         ([tag 1 0, switch 2 0 1 keys 1, recipeNode 3 1 (PKConst (CAtom 1 0)), ret 4 1 3,
           field 5 tree 2 0 1 0, field 6 i64 2 0 1 1, field 7 tree 2 0 1 2]
           ++ extra ++ ns ++ [ret 26 2 out] ++ arms)
         ([MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 tree mode] [] [1] 2,
           arm 1 0 leaf 4, arm 2 0 ([5,6,7] ++ spine) 26] ++ regions)
-  in MkUIRModule "walk" trees [] [graph]
+  in moduleOf 0 trees [] [graph]
 
 -- Retain the unchanged subtree before the recursive call.
 insertTree : UIRModule
-insertTree = MkUIRModule "insert" trees [] [MkFnGraph "insert" tree 0
+insertTree = moduleOf 0 trees [] [MkFnGraph 0 "insert" tree 0
   [tag 2 1, switch 3 0 2 [(1,2)] 1,
    recipeNode 4 1 (PKConst (CAtom 1 0)), node 5 1 4 0 4, ret 6 1 5,
    field 7 tree 2 1 1 0, field 8 i64 2 1 1 1, field 9 tree 2 1 1 2,
    recipeNode 10 2 (PKAlu AluSLt TBool [0,8]), switch 11 2 10 [(1,3)] 4,
-   bindNode 12 tree 3 [0,7] (InstCall "insert"), bindNode 13 TUnit 3 [9] InstDup,
+   bindNode 12 tree 3 [0,7] (InstCall 0), bindNode 13 TUnit 3 [9] InstDup,
    node 14 3 12 8 9, ret 15 3 14,
    recipeNode 16 4 (PKAlu AluSLt TBool [8,0]), switch 17 4 16 [(1,5)] 6,
-   bindNode 18 tree 5 [0,9] (InstCall "insert"), bindNode 19 TUnit 5 [7] InstDup,
+   bindNode 18 tree 5 [0,9] (InstCall 0), bindNode 19 TUnit 5 [7] InstDup,
    node 20 5 7 8 18, ret 21 5 20,
    bindNode 22 TUnit 6 [7] InstDup, bindNode 23 TUnit 6 [9] InstDup,
    node 24 6 7 8 9, ret 25 6 24]
@@ -310,21 +311,13 @@ framed cycles m = do
   (output ** (stats,loans)) <- assertOk "frame planning" (runFrameCyclePlanningWithStats m layouts paid)
   after <- assertOk "post frames" (checkLinked PhPostFrames noImports output)
   _ <- assertOk "frame ownership" (verifyFrameCredits layouts paid output after loans)
-  let cg = computeCallGraphSccs output
-  let isFastNm : String -> Bool
-      isFastNm s = isSuffixOf (unpack "__fast") (unpack s)
-      hasUnbounded : List Nat -> Bool
-      hasUnbounded scc =
-        sccHasIntraNonTail cg scc &&
-        any (\i => maybe True (not . isFastNm) (lookupIdx i (map (.fnName) output.fns))) scc
-        where
-          lookupIdx : Nat -> List a -> Maybe a
-          lookupIdx _ [] = Nothing
-          lookupIdx Z (x :: _) = Just x
-          lookupIdx (S k) (_ :: xs) = lookupIdx k xs
+  let suspending = runST (\s => do
+        cg <- computeCallGraphST {s} output; found <- newSTRef (the (List FnId) [])
+        forSuspendingST cg (\scc => modifySTRef found (scc ++)); readSTRef found)
+      bounded = \g => isSuffixOf (unpack "__fast") (unpack g.fnName)
   expect "frame cycles" cycles stats.frameCyclesFound
   expect "frame operations" True (stats.frameOpsMarked >= 2 * cycles)
-  expect "unbounded residual non-tail cycles" False (any hasUnbounded cg.sccs)
+  expect "unbounded residual non-tail cycles" [] (map (.fnName) (filter (\g => elem g.fnId suspending && not (bounded g)) output.fns))
   Right output
 
 lower : UIRModule -> Tested UIRModule
@@ -362,11 +355,11 @@ runTailTrmcSuite = do
 
   split <- lower source
   e <- entry split
-  [w] <- pure (filter (\g => g.fnName /= split.entryName) split.fns)
+  [w] <- pure (filter (\g => g.fnId /= split.entry) split.fns)
     | _ => Left (Broken "expected exactly one split worker")
   for_ [e,w] $ \f => expect "left call retained and right branch transferred" [0,0,1,1,1]
     [holes HoleRoot f, holes HoleTake f, count (\n => n.op == OpCall) f,
-     holes (HoleField 2) f, count (\n => n.instr == InstTailCall w.fnName) f]
+     holes (HoleField 2) f, count (\n => n.instr == InstTailCall w.fnId) f]
   expect "two worker exits fill" 2 (holes HoleFill w)
   traverse_ (checkTree "split" split mapTree (const "")) examples
   frames <- framed 1 split

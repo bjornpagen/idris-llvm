@@ -30,6 +30,7 @@ import public UOp.Pass.STTables
 public export
 record STFnArena (0 s : Type) where
   constructor MkSTFnArena
+  fnId      : FnId
   fnName    : String
   retTy     : Ty
   rootRef   : STRef s RegionId
@@ -42,8 +43,8 @@ record STFnArena (0 s : Type) where
   nextRgn   : STRef s (Bound Regions)
 
 public export
-newEmptyFnArenaST : String -> Ty -> ST s (STFnArena s)
-newEmptyFnArenaST name rTy = do
+newEmptyFnArenaST : FnId -> String -> Ty -> ST s (STFnArena s)
+newEmptyFnArenaST fn name rTy = do
   let (root, nextRgn) = allot emptyBound
   aMap  <- newSTNatMap (the (Bound Definitions) emptyBound)
   rtRef <- newSTRef root
@@ -53,7 +54,7 @@ newEmptyFnArenaST name rTy = do
   rOrd  <- newSTVec 4
   nxtN  <- newSTRef emptyBound
   nxtR  <- newSTRef nextRgn
-  pure (MkSTFnArena name rTy rtRef nMap aMap nOrd rMap rOrd nxtN nxtR)
+  pure (MkSTFnArena fn name rTy rtRef nMap aMap nOrd rMap rOrd nxtN nxtR)
 
 public export
 loadFnArenaST : FnGraph -> ST s (STFnArena s)
@@ -76,7 +77,7 @@ loadFnArenaST fg = do
     insertNatMap rMap rn.rgnId rn
     _ <- pushSTVec rOrd rn.rgnId
     pure ())
-  pure (MkSTFnArena fg.fnName fg.retTy rtRef nMap aMap nOrd rMap rOrd nxtN nxtR)
+  pure (MkSTFnArena fg.fnId fg.fnName fg.retTy rtRef nMap aMap nOrd rMap rOrd nxtN nxtR)
 
 public export
 appendCheckedNodeST : STFnArena s -> CheckedNode role -> ST s UOpId
@@ -183,7 +184,7 @@ freezeFnArenaST arena = do
       whenJustST mRn (\rn => do _ <- pushSTVec rOut rn; pure ())))
   nds  <- toListSTVec nOut
   rgns <- toListSTVec rOut
-  pure (MkFnGraph arena.fnName arena.retTy rt nds rgns)
+  pure (MkFnGraph arena.fnId arena.fnName arena.retTy rt nds rgns)
 
 public export
 compactFnArenaST : STFnArena s -> STSet UOpId s -> ST s FnGraph
@@ -262,7 +263,7 @@ computeFnRetRgnsST rgnMap rgns rCap =
 -- A tail call in a value body returns to that body, so it still contributes
 -- a non-tail edge to its enclosing function's call graph.
 export
-forEachCallST : FnGraph -> (String -> Bool -> ST s ()) -> ST s ()
+forEachCallST : FnGraph -> (FnId -> Bool -> ST s ()) -> ST s ()
 forEachCallST fg visit = do
   returning <- ifST (any (isValueSubRgnKind . (.kind)) fg.regions)
     (do let cap = regionCapacity fg
@@ -271,10 +272,10 @@ forEachCallST fg visit = do
         map Just (computeFnRetRgnsST regions fg.regions cap))
     (pure Nothing)
   forEachST fg.nodes (\n => case n.instr of
-    InstCall name => visit name False
-    InstTailCall name => case returning of
-      Nothing => visit name True
-      Just exits => testBitST exits n.home >>= visit name
+    InstCall fn => visit fn False
+    InstTailCall fn => case returning of
+      Nothing => visit fn True
+      Just exits => testBitST exits n.home >>= visit fn
     _ => pure ())
 
 public export
@@ -379,10 +380,10 @@ rewriteStateLoopExitsST arena fnRetBS lp skipRgn finishVal = do
               (InstReturn, [v]) => do
                 resId <- finishVal rid v False
                 putNodeST arena (mkTermNode tc.nodeId tc.home [resId] InstReturn).node
-              (InstTailCall nm, tcSrc) =>
-                ifST (nm == arena.fnName && length tcSrc == lp.entryArity)
+              (InstTailCall fn, tcSrc) =>
+                ifST (fn == arena.fnId && length tcSrc == lp.entryArity)
                   (rewriteTermToJumpST arena rn.term lp.loopStateId tcSrc lp.loopR)
-                  (do callId <- appendFreshStmtST arena arena.retTy rid tcSrc (InstCall nm) {result = Refl}
+                  (do callId <- appendFreshStmtST arena arena.retTy rid tcSrc (InstCall fn) {result = Refl}
                       mRn1 <- lookupRegionST arena rid
                       whenJustST mRn1 (\rn1 => putRegionST arena ({ stmts := rn1.stmts ++ [callId] } rn1))
                       resId <- finishVal rid callId True
@@ -392,60 +393,35 @@ rewriteStateLoopExitsST arena fnRetBS lp skipRgn finishVal = do
 -- Interprocedural call-graph Iterative Tarjan SCC in Linear.ST
 
 public export
-record CallGraphInfo where
-  constructor MkCallGraphInfo
-  adj        : List (Nat, List Nat)
-  nonTailAdj : List (Nat, List Nat)
-  sccs       : List (List Nat)
-
-public export
-lookupNatAdj : Nat -> List (Nat, List Nat) -> List Nat
-lookupNatAdj _ [] = []
-lookupNatAdj k ((k', vs) :: rest) = if k == k' then vs else lookupNatAdj k rest
-
-public export
 record STCallGraph (0 s : Type) where
   constructor MkSTCallGraph
-  nFns   : Nat
-  fnIndices : StrMap Nat
+  end : Bound Functions
   tailTransfers : Nat
-  adjTbl : STIdTable Nat s (List Nat)
-  ntTbl  : STIdTable Nat s (List Nat)
-  sccs   : List (List Nat)
-
-buildNameIndexMap : Nat -> List FnGraph -> StrMap Nat -> StrMap Nat
-buildNameIndexMap _ [] acc = acc
-buildNameIndexMap i (fg :: rest) acc =
-  let acc1 = case smLookup fg.fnName acc of Just _ => acc; Nothing => smInsert fg.fnName i acc
-  in buildNameIndexMap (S i) rest acc1
+  ntTbl  : STIdTable FnId s (List FnId)
+  sccs   : List (List FnId)
 
 -- Callers are scanned once, in order. A callee needs only its latest
 -- caller and whether that caller has made a non-tail call yet.
-data LastEdge = NoEdge | TailFrom Nat | NonTailFrom Nat
+data LastEdge = NoEdge | TailFrom FnId | NonTailFrom FnId
 
 ||| O(F + E + N log F) interprocedural call graph and iterative Tarjan SCC
 ||| decomposition with O(F + E) graph storage.
 public export
 computeCallGraphST : UIRModule -> ST s (STCallGraph s)
 computeCallGraphST mod = do
-  let nFns    = length mod.fns
-  let nameMap = buildNameIndexMap 0 mod.fns smEmpty
-  seen     <- newSTIdTable nFns NoEdge
-  adjTbl   <- newSTIdTable nFns (the (List Nat) [])
-  ntTbl    <- newSTIdTable nFns (the (List Nat) [])
-  fnIdxRef <- newSTRef (the Nat 0)
+  seen     <- newSTIdTable mod.nextFn NoEdge
+  adjTbl   <- newSTIdTable mod.nextFn (the (List FnId) [])
+  ntTbl    <- newSTIdTable mod.nextFn (the (List FnId) [])
   marked   <- newSTRef (the Nat 0)
   forEachST mod.fns (\fg => do
-    u <- readSTRef fnIdxRef
-    writeSTRef fnIdxRef (S u)
-    let internal = not (fg.fnName == "idris_main" || isGpuKernelFn fg)
+    let u = fg.fnId
+        internal = not (fg.fnName == "idris_main" || isGpuKernelFn fg)
     -- Count actual transfers before projecting the internal graph and
     -- merging repeated edges. A value body returns to its enclosing call.
-    forEachCallST fg (\nm, tail => do
+    forEachCallST fg (\v, tail => do
       whenST tail (modifySTRef marked S)
       whenST internal $
-        whenJustST (smLookup nm nameMap) (\v => do
-          prev <- readIdTableOr seen v NoEdge
+        whenJustST !(readIdTable seen v) (\prev => do
           let hasEdge = case prev of
                           TailFrom c => c == u
                           NonTailFrom c => c == u
@@ -459,64 +435,46 @@ computeCallGraphST mod = do
               modifyIdTable ntTbl u (v ::)
               writeIdTable seen v (NonTailFrom u))
             (unlessST hasEdge (writeIdTable seen v (TailFrom u))))))
-  sccs <- strongComponentsST adjTbl
-  pure (MkSTCallGraph nFns nameMap !(readSTRef marked) adjTbl ntTbl sccs)
+  sccs <- idComponentsST adjTbl
+  pure (MkSTCallGraph mod.nextFn !(readSTRef marked) ntTbl sccs)
 
 ||| O(F + E) over all SCCs. Singletons only need to check for a self edge.
 public export
-sccHasIntraNonTailST : STCallGraph s -> STBitSet s -> List Nat -> ST s Bool
+sccHasIntraNonTailST : STCallGraph s -> STSet FnId s -> List FnId -> ST s Bool
 sccHasIntraNonTailST cg _ [] = pure False
-sccHasIntraNonTailST cg _ [u] = elem u <$> readIdTableOr cg.ntTbl u []
+sccHasIntraNonTailST cg _ [u] = maybe False (elem u) <$> readIdTable cg.ntTbl u
 sccHasIntraNonTailST cg scratchBS scc = do
   forEachST scc (setBitST scratchBS)
   hitRef <- newSTRef False
   forEachST scc (\u => do
     hit <- readSTRef hitRef
     unlessST hit $ do
-      nts <- readIdTableOr cg.ntTbl u []
-      forEachST nts (\v => do
+      whenJustST !(readIdTable cg.ntTbl u) (\nts => forEachST nts (\v => do
         h2 <- readSTRef hitRef
         unlessST h2 $ do
           inScc <- testBitST scratchBS v
-          whenST inScc (writeSTRef hitRef True)))
+          whenST inScc (writeSTRef hitRef True))))
   forEachST scc (clearBitST scratchBS)
   readSTRef hitRef
 
 export
-forSuspendingST : STCallGraph s -> (List Nat -> ST s ()) -> ST s ()
+forSuspendingST : STCallGraph s -> (List FnId -> ST s ()) -> ST s ()
 forSuspendingST cg visit = do
-  scratch <- newSTBitSet (max 1 cg.nFns)
+  scratch <- newSTBitSet cg.end
   forEachST cg.sccs (\scc => do
     True <- sccHasIntraNonTailST cg scratch scc | False => pure ()
     visit scc)
 
-public export
-computeCallGraphSccs : UIRModule -> CallGraphInfo
-computeCallGraphSccs mod = runST (\s => do
-  cg <- computeCallGraphST {s} mod
-  aRev  <- foldIdTable (\acc, i, vs => (i, vs) :: acc) (the (List (Nat, List Nat)) []) cg.adjTbl
-  ntRev <- foldIdTable (\acc, i, vs => (i, vs) :: acc) (the (List (Nat, List Nat)) []) cg.ntTbl
-  pure (MkCallGraphInfo (reverse aRev) (reverse ntRev) cg.sccs))
-
-public export
-sccHasIntraNonTail : CallGraphInfo -> List Nat -> Bool
-sccHasIntraNonTail info scc =
-  any (\u => any (\v => elem v scc) (lookupNatAdj u info.nonTailAdj)) scc
-
 ||| A frame dispatcher replaces edges internal to a non-tail cycle.
 ||| The representative identifies a component only on this input graph.
 public export
-nonTailGroups : UIRModule -> List (String, Nat)
+nonTailGroups : UIRModule -> List (FnId, FnId)
 nonTailGroups mod = runST (\s => do
   cg <- computeCallGraphST {s} mod
-  names <- fromListSTVec (map (.fnName) mod.fns)
   out <- newSTVec 4
-  forSuspendingST cg (\scc => do
-    k :: _ <- pure scc | [] => pure ()
-    forEachST scc (\i => do
-      Just name <- readSTVec names i | Nothing => pure ()
-      _ <- pushSTVec out (name, k)
-      pure ()))
+  forSuspendingST cg (\scc => case scc of
+    k :: _ => forEachST scc (\fn => ignore (pushSTVec out (fn, k)))
+    [] => pure ())
   toListSTVec out)
 
 -- Pure self-recursive `OpTailCall` -> a loop label with `OpJump` promotion
@@ -539,8 +497,8 @@ lowerSelfTailLoopInFn fg0 =
       bad <- readSTRef hasNonTailRef
       unlessST bad $
         case nd.instr of
-          InstCall nm =>
-            whenST (nm == fg0.fnName) $ do
+          InstCall fn =>
+            whenST (fn == fg0.fnId) $ do
               fr <- testBitST fnRetBS nd.home
               whenST fr (writeSTRef hasNonTailRef True)
           _ => pure ())
@@ -553,8 +511,8 @@ lowerSelfTailLoopInFn fg0 =
           mTn <- lookupNodeST arena rn.term
           whenJustST mTn (\tn =>
             case tn.instr of
-              InstTailCall nm =>
-                whenST (nm == fg0.fnName && length tn.src == paramLen)
+              InstTailCall fn =>
+                whenST (fn == fg0.fnId && length tn.src == paramLen)
                   (do _ <- pushSTVec selfTailVec rn.rgnId; pure ())
               _ => pure ()))
       stCnt <- lenSTVec selfTailVec

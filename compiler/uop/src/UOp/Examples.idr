@@ -35,7 +35,7 @@ loc0 = MkLoc "Example.idr" 1 1
 
 public export
 fnHello : FnGraph
-fnHello = MkFnGraph "hello" TUnit 0
+fnHello = MkFnGraph 0 "hello" TUnit 0
   [bindNode 0 TStr 0 [] (InstConst (CStr "hello\n")),
    allocatedNode 1 TUnit 0 [0] (InstExtCall (BuiltinCall SymIoPutStr)),
    (mkTermNode 2 0 [1] InstReturn).node]
@@ -43,7 +43,7 @@ fnHello = MkFnGraph "hello" TUnit 0
 
 public export
 fnExitGuarded : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostFrames
-fnExitGuarded = MkTypedFn "exit_guarded" [(TInt W64 Signed, Borrow)] TUnit $
+fnExitGuarded = MkTypedFn 0 "exit_guarded" [(TInt W64 Signed, Borrow)] TUnit $
   SGuard GuardFitsByte CrashExitStatusOutOfRange loc0 (TInt W64 Signed) [] Here NilV $
     SLet (ECast CastTrunc Here (TInt W8 Unsigned)) $
     SExtCall SymExit (ConsV Here NilV) $
@@ -53,7 +53,7 @@ fnExitGuarded = MkTypedFn "exit_guarded" [(TInt W64 Signed, Borrow)] TUnit $
 
 public export
 fnUpdateHeadFBIP : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostMemory
-fnUpdateHeadFBIP = MkTypedFn "update_head_fbip"
+fnUpdateHeadFBIP = MkTypedFn 0 "update_head_fbip"
   [(TSum 1, Owned), (TInt W64 Signed, Borrow)] (TSum 1) $
   -- ctx = [cell(0), newVal(1)]
   SReset Here $
@@ -69,7 +69,7 @@ fnUpdateHeadFBIP = MkTypedFn "update_head_fbip"
 
 public export
 fnKeepOddTRMC : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostTRMC
-fnKeepOddTRMC = MkTypedFn "keep_odd_trmc" [(TSum 1, Borrow)] (TSum 1) $
+fnKeepOddTRMC = MkTypedFn 0 "keep_odd_trmc" [(TSum 1, Borrow)] (TSum 1) $
   -- ctx: [xs(0)]
   SLet (EConst (CBits W64 Signed 1)) $
   -- ctx: [one(0), xs(1)]
@@ -121,7 +121,7 @@ fnKeepOddTRMC = MkTypedFn "keep_odd_trmc" [(TSum 1, Borrow)] (TSum 1) $
 
 public export
 fnSwapLArray : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostMemory
-fnSwapLArray = MkTypedFn "swap_larray"
+fnSwapLArray = MkTypedFn 0 "swap_larray"
   [(TLArray 1 (TInt W64 Signed), Owned), (TInt W64 Signed, Borrow), (TInt W64 Signed, Borrow)]
   (TLArray 1 (TInt W64 Signed)) $
   -- ctx = [arr(0), i(1), j(2)]
@@ -137,7 +137,7 @@ fnSwapLArray = MkTypedFn "swap_larray"
 
 public export
 fnBuildDoubled : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostDefunc
-fnBuildDoubled = MkTypedFn "build_doubled" [(TInt W64 Signed, Borrow)] (TArray 1 (TInt W64 Signed)) $
+fnBuildDoubled = MkTypedFn 0 "build_doubled" [(TInt W64 Signed, Borrow)] (TArray 1 (TInt W64 Signed)) $
   SArrayBuild {elemTy = TInt W64 Signed} (TArray 1 (TInt W64 Signed)) [Here]
     ( SLet (EAluBin AluAdd Here Here (TInt W64 Signed)) $
       TReturn Here ) $
@@ -145,7 +145,7 @@ fnBuildDoubled = MkTypedFn "build_doubled" [(TInt W64 Signed, Borrow)] (TArray 1
 
 public export
 fnStridedViewLookup : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostDefunc
-fnStridedViewLookup = MkTypedFn "strided_view_lookup"
+fnStridedViewLookup = MkTypedFn 0 "strided_view_lookup"
   [(TArray 1 (TInt W64 Signed), Borrow), (TInt W64 Signed, Borrow)] (TInt W64 Signed) $
   -- View starting at offset 1, extent 3, stride 2: picks indices 1, 3, 5!
   SLet (EConst (CBits W64 Signed 1)) $
@@ -161,7 +161,7 @@ fnStridedViewLookup = MkTypedFn "strided_view_lookup"
 
 public export
 fnMemo : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPreDefunc
-fnMemo = MkTypedFn "delayed_add" [(TInt W64 Signed, Borrow)] (TInt W64 Signed) $
+fnMemo = MkTypedFn 0 "delayed_add" [(TInt W64 Signed, Borrow)] (TInt W64 Signed) $
   SMemoDelay (TInt W64 Signed) False [TInt W64 Signed] (ConsV Here NilV)
     ( SLet (EConst (CBits W64 Signed 10)) $
       SLet (EAluBin AluAdd Here (There Here) (TInt W64 Signed)) $
@@ -173,7 +173,7 @@ fnMemo = MkTypedFn "delayed_add" [(TInt W64 Signed, Borrow)] (TInt W64 Signed) $
 
 public export
 fnBuildGreeting : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostMemory
-fnBuildGreeting = MkTypedFn "build_greeting" [(TInt W64 Signed, Borrow)] TStr $
+fnBuildGreeting = MkTypedFn 0 "build_greeting" [(TInt W64 Signed, Borrow)] TStr $
   SAlloc AllocBuilder NilV TBuilder $
   SLet (EConst (CStr "count=")) $
   SLet (EConst (CStr "!")) $
@@ -190,7 +190,7 @@ fnBuildGreeting = MkTypedFn "build_greeting" [(TInt W64 Signed, Borrow)] TStr $
 
 public export
 fnScopedConsDemo : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostDefunc
-fnScopedConsDemo = MkTypedFn "scoped_cons_demo"
+fnScopedConsDemo = MkTypedFn 0 "scoped_cons_demo"
   [(TInt W64 Signed, Borrow), (TBool, Borrow)] (TInt W64 Signed) $
   -- Same-scope `x + 1` twice -> MUST cons to 1 ALU node
   SLet (EConst (CBits W64 Signed 1)) $
@@ -218,7 +218,7 @@ fnScopedConsDemo = MkTypedFn "scoped_cons_demo"
 
 public export
 fnArrayUpdateInPlace : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostMemory
-fnArrayUpdateInPlace = MkTypedFn "array_update_inplace"
+fnArrayUpdateInPlace = MkTypedFn 0 "array_update_inplace"
   [(TLArray 1 (TSum 1), Owned), (TInt W64 Signed, Borrow)] (TLArray 1 (TSum 1)) $
   SArrayUpdate (TSum 1) Here (There Here)
     -- Isolated region ctx = [oldElem(0)]
@@ -241,14 +241,14 @@ fnArrayUpdateInPlace = MkTypedFn "array_update_inplace"
 
 public export
 fnReduceSum : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostArrays
-fnReduceSum = MkTypedFn "reduce_sum" [(TInt W64 Signed, Borrow)] (TInt W64 Signed) $
+fnReduceSum = MkTypedFn 0 "reduce_sum" [(TInt W64 Signed, Borrow)] (TInt W64 Signed) $
   SLet (EConst (CBits W64 Signed 0)) $
   SReduce (MkScalarStep AcAdd (TInt W64 Signed) ReduceInt) fpContractStrict (There Here) Here (TReturn Here) $
   TReturn Here
 
 public export
 fnExchangeSlot : FnGraph
-fnExchangeSlot = MkFnGraph "exchange_slot" (TLArray 1 (TSum 1)) 0
+fnExchangeSlot = MkFnGraph 0 "exchange_slot" (TLArray 1 (TSum 1)) 0
   [bindNode 3 (TSum 1) 0 [0, 1, 2] (InstExchange ScopeDevice CacheDefault),
    bindNode 4 TUnit 0 [3] (InstDrop DropFull),
    (mkTermNode 5 0 [0] InstReturn).node]
@@ -261,7 +261,7 @@ fnExchangeSlot = MkFnGraph "exchange_slot" (TLArray 1 (TSum 1)) 0
 
 public export
 fnFrameRoundtrip : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostFrames
-fnFrameRoundtrip = MkTypedFn "frame_roundtrip" [(TInt W64 Signed, Borrow)] (TInt W64 Signed) $
+fnFrameRoundtrip = MkTypedFn 0 "frame_roundtrip" [(TInt W64 Signed, Borrow)] (TInt W64 Signed) $
   SFrameOp FramePush 16 (TInt W64 Signed) NilV $
   SFrameOp FrameFieldStore 8 TUnit (ConsV Here (ConsV (There Here) NilV)) $
   SFrameOp FrameFieldLoad 8 (TInt W64 Signed) (ConsV (There Here) NilV) $
@@ -272,7 +272,7 @@ fnFrameRoundtrip = MkTypedFn "frame_roundtrip" [(TInt W64 Signed, Borrow)] (TInt
 
 public export
 fnLambdaCapture : TypedFn UOp.Examples.exampleTypeEnv [] UOp.Examples.exampleClosEnv PhPreDefunc
-fnLambdaCapture = MkTypedFn "lambda_capture"
+fnLambdaCapture = MkTypedFn 0 "lambda_capture"
   [(TInt W64 Signed, Borrow), (TInt W64 Signed, Borrow)] (TInt W64 Signed) $
   -- Capture x (Here), take arg y, return y + x
   SLambda 0 [TInt W64 Signed] [(TInt W64 Signed, Borrow)] (TInt W64 Signed) (ConsV Here NilV)
@@ -286,7 +286,7 @@ fnLambdaCapture = MkTypedFn "lambda_capture"
 
 public export
 fnConstFoldTarget : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostFrames
-fnConstFoldTarget = MkTypedFn "const_fold_target" [(TInt W64 Signed, Borrow)] (TInt W64 Signed) $
+fnConstFoldTarget = MkTypedFn 0 "const_fold_target" [(TInt W64 Signed, Borrow)] (TInt W64 Signed) $
   SLet (EConst (CBits W64 Signed 20)) $
   SLet (EConst (CBits W64 Signed 22)) $
   SLet (EAluBin AluAdd (There Here) Here (TInt W64 Signed)) $
@@ -301,7 +301,7 @@ fnConstFoldTarget = MkTypedFn "const_fold_target" [(TInt W64 Signed, Borrow)] (T
 
 public export
 fnBarrierNoStaleField : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostFrames
-fnBarrierNoStaleField = MkTypedFn "barrier_no_stale_field" [(TSum 1, Borrow)] (TInt W64 Signed) $
+fnBarrierNoStaleField = MkTypedFn 0 "barrier_no_stale_field" [(TSum 1, Borrow)] (TInt W64 Signed) $
   SLet (ETag Here) $
   TSwitch Here [(0, SLet (EConst (CBits W64 Signed 0)) (TReturn Here))]
     ( SLet (EFieldVal 1 1 0 (TInt W64 Signed) (There Here)) $
@@ -315,7 +315,7 @@ fnBarrierNoStaleField = MkTypedFn "barrier_no_stale_field" [(TSum 1, Borrow)] (T
 
 public export
 fnIsolatedOuterConst : TypedFn UOp.Examples.exampleTypeEnv [] UOp.Examples.exampleClosEnv PhPreDefunc
-fnIsolatedOuterConst = MkTypedFn "isolated_outer_const" [(TInt W64 Signed, Borrow)] (TInt W64 Signed) $
+fnIsolatedOuterConst = MkTypedFn 0 "isolated_outer_const" [(TInt W64 Signed, Borrow)] (TInt W64 Signed) $
   -- Outer scope binds `const 10` BEFORE entering isolated `SLambda` & `SMemoDelay` that also use `const 10`!
   SLet (EConst (CBits W64 Signed 10)) $
   SLambda 0 [] [(TInt W64 Signed, Borrow)] (TInt W64 Signed) NilV

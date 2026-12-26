@@ -563,22 +563,22 @@ storeRange f = do
 -- Only a private function reached exclusively at index zero can discard
 -- its incoming index. One unknown call site withdraws that permission.
 Origins : Type
-Origins = SM.SortedMap String (Nat, FnGraph)
+Origins = SM.SortedMap FnId (Nat, FnGraph)
 
 recordStart : FnGraph -> Origins -> UOpNode -> Origins
 recordStart caller plans call = case call.instr of
-  InstCall name => enter name
-  InstTailCall name => enter name
+  InstCall fn => enter fn
+  InstTailCall fn => enter fn
   _ => plans
   where
-    enter : String -> Origins
-    enter name = case SM.lookup name plans of
+    enter : FnId -> Origins
+    enter fn = case SM.lookup fn plans of
       Nothing => plans
       Just (i, _) =>
         let start = snd (selectInput i call.src) >>= (\u => lookupNode u caller.nodes)
         in case map (.instr) start of
              Just (InstConst (CBits W64 Signed 0)) => plans
-             _ => SM.delete name plans
+             _ => SM.delete fn plans
 
 -- The ordered realization works for arbitrary starts on every target.
 -- Only inspect other functions if we can actually use a zero-based range.
@@ -590,11 +590,11 @@ ranges m folds = case mapMaybe store folds of
         eligible = SM.fromList (filter (canStripParams d . fst) sites)
     in foldl (\acc, g => if null acc then acc else foldl (recordStart g) acc g.nodes) eligible m.fns
   where
-    store : OrderedFold -> Maybe (String, Nat, FnGraph)
+    store : OrderedFold -> Maybe (FnId, Nat, FnGraph)
     store f = do
       (i, _) <- parameterAt f.root (defId f.state.index.seed)
       g <- storeRange f
-      pure (g.fnName, i, g)
+      pure (g.fnId, i, g)
 
 export
 lowerCountedLoops : HwTarget -> UIRModule -> UIRModule
@@ -604,12 +604,12 @@ lowerCountedLoops target m = case mapMaybe orderedFold m.fns of
     let b = hwBackend target
         plans = if b == BackendCpu || b == BackendWasm64 then ranges m folds else SM.empty
         chosen = SM.fromList (map (choosePlan plans) folds)
-    in { fns := map (\g => fromMaybe g (SM.lookup g.fnName chosen)) m.fns } m
+    in { fns := map (\g => fromMaybe g (SM.lookup g.fnId chosen)) m.fns } m
   where
-    choosePlan : Origins -> OrderedFold -> (String, FnGraph)
+    choosePlan : Origins -> OrderedFold -> (FnId, FnGraph)
     choosePlan plans f =
-      let name = f.source.fnName
-      in (name, case SM.lookup name plans of
+      let fn = f.source.fnId
+      in (fn, case SM.lookup fn plans of
              Just (_, g) => g
              Nothing => case closed f of
                Just g => g

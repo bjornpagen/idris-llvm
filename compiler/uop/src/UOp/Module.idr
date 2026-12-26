@@ -6,6 +6,7 @@ module UOp.Module
 import Data.List
 import Data.List.Quantifiers
 import UOp.ExtSym
+import public UOp.Id
 import UOp.Op
 import UOp.Types
 
@@ -15,15 +16,15 @@ import UOp.Types
 public export
 record FnSig where
   constructor MkFnSig
-  fnName : String
+  fnId   : FnId
   params : List (Ty, OwnershipMode)
   retTy  : Ty
 
 public export
 Eq FnSig where
-  a == b = a.fnName == b.fnName && a.params == b.params && a.retTy == b.retTy
+  a == b = a.fnId == b.fnId && a.params == b.params && a.retTy == b.retTy
 
-||| A call's name and signature must belong to the same declaration.
+||| A call's id and signature must belong to the same declaration.
 public export
 data FnVar : List FnSig -> FnSig -> Type where
   FHere  : FnVar (s :: ss) s

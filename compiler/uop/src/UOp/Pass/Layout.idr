@@ -16,7 +16,7 @@ import Data.SortedMap as SM
 import Linear.ST
 import UOp.Bits
 import UOp.ExtSym
-import UOp.HashName
+import public UOp.HashName
 import UOp.Op
 import UOp.Pass.InlineGraph
 import UOp.Pass.OptNotes
@@ -98,80 +98,6 @@ keyIndex name xs = indexKeys xs name (\_, _, x => x)
 export
 ranks : (a -> Nat) -> List a -> KeyIndex Nat
 ranks name xs = indexKeys xs name (\i, _, _ => i)
-
--- Monomorphic total Red-Black string map (`StrMap`)
--- Zero interface dictionary overhead, O(log N) lookup/insert.
-
-public export
-data RBColor = RBRed | RBBlack
-
-public export
-data StrMap : Type -> Type where
-  SME : StrMap v
-  SMT : RBColor -> StrMap v -> Bits64 -> String -> v -> StrMap v -> StrMap v
-
-public export
-smEmpty : StrMap v
-smEmpty = SME
-
-smLookupHash : Bits64 -> String -> StrMap v -> Maybe v
-smLookupHash _ _ SME = Nothing
-smLookupHash hk k (SMT _ l nh nk nv r) =
-  if hk < nh then smLookupHash hk k l
-  else if hk > nh then smLookupHash hk k r
-  else case compare k nk of
-    LT => smLookupHash hk k l
-    GT => smLookupHash hk k r
-    EQ => Just nv
-
-public export
-smLookup : String -> StrMap v -> Maybe v
-smLookup k t = smLookupHash (hashName64 k) k t
-
-smBalance : RBColor -> StrMap v -> Bits64 -> String -> v -> StrMap v -> StrMap v
-smBalance RBBlack (SMT RBRed (SMT RBRed a hx x vx b) hy y vy c) hz z vz d =
-  SMT RBRed (SMT RBBlack a hx x vx b) hy y vy (SMT RBBlack c hz z vz d)
-smBalance RBBlack (SMT RBRed a hx x vx (SMT RBRed b hy y vy c)) hz z vz d =
-  SMT RBRed (SMT RBBlack a hx x vx b) hy y vy (SMT RBBlack c hz z vz d)
-smBalance RBBlack a hx x vx (SMT RBRed (SMT RBRed b hy y vy c) hz z vz d) =
-  SMT RBRed (SMT RBBlack a hx x vx b) hy y vy (SMT RBBlack c hz z vz d)
-smBalance RBBlack a hx x vx (SMT RBRed b hy y vy (SMT RBRed c hz z vz d)) =
-  SMT RBRed (SMT RBBlack a hx x vx b) hy y vy (SMT RBBlack c hz z vz d)
-smBalance col l hk k v r = SMT col l hk k v r
-
-smIns : Bits64 -> String -> v -> StrMap v -> StrMap v
-smIns hk k v SME = SMT RBRed SME hk k v SME
-smIns hk k v (SMT col l nh nk nv r) =
-  if hk < nh then smBalance col (smIns hk k v l) nh nk nv r
-  else if hk > nh then smBalance col l nh nk nv (smIns hk k v r)
-  else case compare k nk of
-    LT => smBalance col (smIns hk k v l) nh nk nv r
-    GT => smBalance col l nh nk nv (smIns hk k v r)
-    EQ => SMT col l hk k v r
-
-public export
-smInsert : String -> v -> StrMap v -> StrMap v
-smInsert k v t =
-  case smIns (hashName64 k) k v t of
-    SMT _ l nh nk nv r => SMT RBBlack l nh nk nv r
-    SME                => SME
-
-smInsWith : (v -> v -> v) -> Bits64 -> String -> v -> StrMap v -> StrMap v
-smInsWith _ hk k v SME = SMT RBRed SME hk k v SME
-smInsWith f hk k v (SMT col l nh nk nv r) =
-  if hk < nh then smBalance col (smInsWith f hk k v l) nh nk nv r
-  else if hk > nh then smBalance col l nh nk nv (smInsWith f hk k v r)
-  else case compare k nk of
-    LT => smBalance col (smInsWith f hk k v l) nh nk nv r
-    GT => smBalance col l nh nk nv (smInsWith f hk k v r)
-    EQ => SMT col l nh nk (f v nv) r
-
-public export
-smInsertWith : (v -> v -> v) -> String -> v -> StrMap v -> StrMap v
-smInsertWith f k v t =
-  case smInsWith f (hashName64 k) k v t of
-    SMT _ l nh nk nv r => SMT RBBlack l nh nk nv r
-    SME                => SME
 
 -- Physical cell header, word, builder, and niche constants
 

@@ -43,8 +43,7 @@ preserveFieldOwners env caller site arg plan@(Just (MkPeelPlan fields@(_ :: _) n
       exposed _ _ = False
   forwards <- anyListST (\nd => case directCall nd of
     Just ct => do
-      Just i <- pure (smLookup ct.callee env.fnByName) | Nothing => pure True
-      Just target <- lookupST env.fnsTbl i | Nothing => pure True
+      Just target <- lookupST env.fnsTbl ct.callee | Nothing => pure True
       pure (passesToUniqueParam exposed target.params nd.src)
     _ => pure False) nodes
   ifST forwards (do
@@ -62,14 +61,14 @@ bound scope root u = do
 -- Only the discriminant may be pending. In a verified graph every other
 -- non-recipe at this tail site is an already executed binding. Replacing
 -- the call by the switch demands the same closure at the same point.
-closesCycle : STInlineEnv s -> BodyIndex s -> Nat -> FnGraph -> FnGraph -> UOpNode ->
+closesCycle : STInlineEnv s -> BodyIndex s -> FnId -> FnGraph -> FnGraph -> UOpNode ->
               SwitchInput -> Maybe UOpId -> ST s Bool
-closesCycle env scope ci caller cal n (ForwardTo _ name) (Just key) = do
-  True <- pure (n.op == OpTailCall && name == caller.fnName) | False => pure False
+closesCycle env scope ci caller cal n (ForwardTo _ fn) (Just key) = do
+  True <- pure (n.op == OpTailCall && fn == caller.fnId) | False => pure False
   False <- testBitST env.retained ci | True => pure False
   True <- pure (count (== key) n.src == 1) | False => pure False
   Just root <- indexedRegion scope caller.root | Nothing => pure False
-  True <- onlyCallerSite scope cal.fnName | False => pure False
+  True <- onlyCallerSite scope cal.fnId | False => pure False
   allListST (\u => if u == key then pure True else bound scope root u) n.src
 closesCycle _ _ _ _ _ _ _ _ = pure False
 
@@ -81,7 +80,7 @@ forwardsArgs scope caller cal site = do
   [r] <- pure cal.regions | _ => pure False
   False <- pure (case r.stmts of _ :: _ :: _ => True; _ => False) | True => pure False
   Just term <- pure (lookupNode r.term cal.nodes) | Nothing => pure False
-  True <- pure (term.instr == InstTailCall caller.fnName && null r.decls &&
+  True <- pure (term.instr == InstTailCall caller.fnId && null r.decls &&
                 caller.retTy == cal.retTy && all (\a => a.argMode /= Unique) r.args)
     | False => pure False
   Just root <- indexedRegion scope caller.root | Nothing => pure False
@@ -144,7 +143,7 @@ unpackFresh scope caller cal site = do
 
 -- Expose an immediate consumer only when it observes the components of
 -- one fresh result. Its original proof root stays in the environment.
-unpackResult : STInlineEnv s -> Nat -> BodyIndex s -> FnGraph -> FnGraph -> UOpNode -> ST s Bool
+unpackResult : STInlineEnv s -> FnId -> BodyIndex s -> FnGraph -> FnGraph -> UOpNode -> ST s Bool
 unpackResult env owner scope caller cal site = do
   Just r <- pure (fastRootRegion cal) | Nothing => pure False
   True <- pure (all (\b => elem b.kind [RgnFnBody, RgnSwitchArm, RgnJoin]) cal.regions)
@@ -157,7 +156,7 @@ unpackResult env owner scope caller cal site = do
   Just key <- pure (carriedProduct info) | Nothing => pure False
   Just body <- indexedRegion scope site.home | Nothing => pure False
   True <- pure (take 1 (reverse body.stmts) == [u]) | False => pure False
-  True <- onlyCallerSite scope cal.fnName | False => pure False
+  True <- onlyCallerSite scope cal.fnId | False => pure False
   True <- onlyReader scope u site.nodeId | False => pure False
   Just root <- indexedRegion scope caller.root | Nothing => pure False
   let established = \v => if isJust (parameterAt body v) then pure True else bound scope root v
@@ -336,7 +335,7 @@ peel env scope key cal info site known = do
 -- A recursive edge can reappear after cleanup. Distinguish each known
 -- constructor arm from a complete body, independently of renumbered SSA ids.
 Action : Type
-Action = (Nat, Maybe Nat)
+Action = (FnId, Maybe Nat)
 
 -- A leaf removes a direct call without adding one. It can reappear when
 -- inlining another case block exposes an independent call to the same leaf.
@@ -352,7 +351,7 @@ record Sweep (0 s : Type) where
   history : STRef s (SM.SortedMap Action ())
   changed : STRef s Progress
 
-visit : STInlineEnv s -> Nat -> Sweep s -> Maybe KnownArm -> UOpId -> ST s ()
+visit : STInlineEnv s -> FnId -> Sweep s -> Maybe KnownArm -> UOpId -> ST s ()
 visit env owner sweep arm u = do
   Just n <- indexedNode sweep.scope u | Nothing => pure ()
   let caller = sweep.source
@@ -363,9 +362,9 @@ visit env owner sweep arm u = do
     | Nothing =>
         whenST (optNotesMatches env.optNotes.cfg caller.fnName) $
           whenJustST (directCall n) (\ct =>
-            whenJustST (smLookup ct.callee env.fnByName) (\tci =>
-              ifST (tci == owner) (note ct.callee (OptDeclined DeclInlineSelfRec))
-                (whenST !(testBitST env.fixed tci) (note ct.callee (OptDeclined DeclInlineFixed)))))
+            whenJustST !(lookupST env.fnsTbl ct.callee) (\target =>
+              ifST (ct.callee == owner) (note target.fnName (OptDeclined DeclInlineSelfRec))
+                (whenST !(testBitST env.fixed ct.callee) (note target.fnName (OptDeclined DeclInlineFixed)))))
   True <- originalSite sweep.scope u | False => pure ()
   count <- lookupOrST env.callCountTbl ci 0
   retained <- testBitST env.retained ci
@@ -446,7 +445,7 @@ visit env owner sweep arm u = do
 
 -- Process every site in the snapshot, even when an earlier splice moves
 -- it to a join. Only a new action can expose another set of sites.
-sweepCaller : STInlineEnv s -> Nat -> STRef s (SM.SortedMap Action ()) -> Sites -> ST s Progress
+sweepCaller : STInlineEnv s -> FnId -> STRef s (SM.SortedMap Action ()) -> Sites -> ST s Progress
 sweepCaller env i history sites = do
   Just f <- lookupST env.fnsTbl i | Nothing => pure Stable
   True <- pure (case sites of LocalCalls => anyList isCallNode f.nodes; _ => True) | False => pure Stable
@@ -541,19 +540,19 @@ inherit : FnGraph -> List Value -> STMap UOpId s Value -> ST s ()
 inherit g args vs = do
   Just root <- pure (fastRootRegion g) | Nothing => pure ()
   forEachST (zip root.params args) (\(u, v) => insertST vs u v)
-  forEachST g.nodes (\n => whenJustST (directCall n) (\ct => whenST (ct.callee == g.fnName) $
+  forEachST g.nodes (\n => whenJustST (directCall n) (\ct => whenST (ct.callee == g.fnId) $
     forEachST (zip root.params n.src) (\(u, x) => unlessST (u == x) (deleteST vs u))))
 
 -- Walk callers first over a frozen graph. A missing input (including a
 -- backedge in a mutual component) conveys no information. Compute all
 -- evidence before the first splice can change a call or renumber a node.
-supplies : STInlineEnv s -> List (List Nat) -> ST s (List (Nat, Sites))
+supplies : STInlineEnv s -> List (List FnId) -> ST s (List (FnId, Sites))
 supplies env components = do
-  fs <- toListST env.fnsTbl
-  let d = observeCalls (MkUIRModule env.entryName env.sums [] (map snd fs))
-  inputs <- newSTTable env.fnCount
+  bodies <- valuesNatMap env.fnsTbl
+  let d = observeCalls (MkUIRModule env.entry env.end env.sums [] bodies)
+  inputs <- newSTTable env.end
   payloads <- newSTVec 0
-  work <- newSTRef (the (List (Nat, Sites)) [])
+  work <- newSTRef (the (List (FnId, Sites)) [])
   forEachST (reverse components) (\group => forEachST group (\i => do
     Just g <- lookupST env.fnsTbl i | Nothing => pure ()
     incoming <- lookupST inputs i
@@ -574,10 +573,9 @@ supplies env components = do
         Just n <- lookupST ns id | Nothing => pure ()
         whenST (n.op == OpTag) (forEachST n.src observe)
         Just ct <- pure (directCall n) | _ => pure ()
-        let name = ct.callee
-        True <- pure (name /= g.fnName) | False => pure ()
-        Just j <- pure (smLookup name env.fnByName) | Nothing => pure ()
-        whenST (externalCalls d name == 1 && privateBoundary d name) (do
+        let j = ct.callee
+        True <- pure (j /= g.fnId) | False => pure ()
+        whenST (externalCalls d j == 1 && privateBoundary d j) (do
           pinned <- testBitST env.retained j
           unlessST pinned (do
             args <- mapListST value n.src
@@ -608,15 +606,15 @@ supplies env components = do
     known Unknown = False
     known _ = True
 
-runInlinePeelST : STInlineEnv s -> List (List Nat) -> ST s ()
+runInlinePeelST : STInlineEnv s -> List (List FnId) -> ST s ()
 runInlinePeelST env components = do
   -- During one caller's expansion every other body is fixed or retired.
   -- Each has at most one root switch and one complete-body action. Each
   -- expanding sweep consumes at least one distinct action. Between them
   -- each leaf-only sweep strictly decreases the current number of calls.
   let width = foldl (\n, (_, ctors) => max n (length ctors)) 0 env.sums
-      actions = env.fnCount * S width
-      drain : STRef s (SM.SortedMap Action ()) -> Nat -> ST s Bool
+      actions = env.end.size * S width
+      drain : STRef s (SM.SortedMap Action ()) -> FnId -> ST s Bool
       drain h i = do
         did <- newSTRef False
         whileFuelST (S actions) (do
@@ -640,7 +638,7 @@ runInlinePeelST env components = do
     _ <- sweepCaller env i h atoms
     ignore (drain h i))
   where
-    expand : STRef s (SM.SortedMap Action ()) -> Nat -> List UOpNode -> ST s Bool
+    expand : STRef s (SM.SortedMap Action ()) -> FnId -> List UOpNode -> ST s Bool
     expand _ _ [] = pure False
     expand history i (_ :: rest) = do
       case !(sweepCaller env i history LocalCalls) of
@@ -653,8 +651,8 @@ export
 inlineModuleWithOpts : {0 reg : RustRegistry} -> OptNotesConfig -> ProfileHints -> Bool ->
                        (p : ConstructorPlan) ->
                        (0 ok : LinkedProof PhPostDefunc reg (plannedConstructors p)) ->
-                       StrMap () ->
-                       (UIRModule, InlineStats, StrMap (), List OptNote, Bool)
+                       (pinned : List FnId) ->
+                       (UIRModule, InlineStats, List FnId, List OptNote, Bool)
 inlineModuleWithOpts noteCfg prof allowRet plan _ pinned = runST (\s => do
   let mod0 = plannedConstructors plan
       sumTbl = plannedRows plan
@@ -667,14 +665,12 @@ inlineModuleWithOpts noteCfg prof allowRet plan _ pinned = runST (\s => do
     modifySTRef j0Ref (+ j)
     pure (if c2 || j > 0 || c3 || c4 then conservativeDce g4 else g4)) mod0.fns
   (env, components) <- buildInitialEnvWithOptsST noteCfg prof allowRet ({ fns := initFns } mod0) sumTbl
-               ({ joinsSimplified := !(readSTRef j0Ref) } (constructorStats plan)) (originalCount plan)
+               ({ joinsSimplified := !(readSTRef j0Ref) } (constructorStats plan)) (originalFunctions plan)
                (fixedFunctions plan)
-               (mapMaybe (\(i, f) => map (const i) (smLookup f.fnName pinned)) (zip [0 .. length initFns] initFns))
-  nextPinnedRef <- newSTRef pinned
-  forRangeST 0 env.fnCount (\i => whenST !(testBitST env.retained i) $
-    whenJustST !(lookupST env.fnsTbl i) (\fg => modifySTRef nextPinnedRef (smInsert fg.fnName ())))
+               pinned
+  promised <- filterListST (testBitST env.retained) (map (.fnId) mod0.fns)
   runInlinePeelST env components
-  mod2 <- compactLiveFunctionsST env
+  mod2 <- compactLiveFunctionsST env (map (.fnId) mod0.fns)
   mFinalRef <- newSTRef (the Nat 0)
   fnsFinal <- mapListST (\fg => do
     (fg1, m1) <- inlineNonEscapingMemosST fg
@@ -682,4 +678,4 @@ inlineModuleWithOpts noteCfg prof allowRet plan _ pinned = runST (\s => do
     pure (if m1 > 0 then conservativeDce fg1 else fg1)) mod2.fns
   mFinal <- readSTRef mFinalRef
   pure ({ fns := fnsFinal } mod2, { memosInlined $= (+ mFinal) } !(readSTRef env.statsRef),
-        !(readSTRef nextPinnedRef), !(readOptNotesST env.optNotes), !(readSTRef env.copiedRetained)))
+        promised, !(readOptNotesST env.optNotes), !(readSTRef env.copiedRetained)))

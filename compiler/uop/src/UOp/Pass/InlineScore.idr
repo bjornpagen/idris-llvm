@@ -17,7 +17,7 @@ import UOp.Types
 %default total
 
 public export
-data SwitchInput = OtherSwitch | TagOf Nat UOpId | ForwardTo Nat String
+data SwitchInput = OtherSwitch | TagOf Nat UOpId | ForwardTo Nat FnId
 
 public export
 data OpClass = HardBlocked | SoftBlocked | SingleDelay | NonLeafClean | LeafClean
@@ -155,18 +155,18 @@ classifySwitch nm root fg (Just term) = do
       pure (if all (== call) more then ForwardTo k (fst call) else OtherSwitch)
     _ => pure OtherSwitch
   where
-    arm : RegionNode -> ST s (Maybe (String, List UOpId))
+    arm : RegionNode -> ST s (Maybe (FnId, List UOpId))
     arm r = do
       True <- pure (r.parent == Just root.rgnId && null r.args && null r.decls) | False => pure Nothing
       Just t <- lookupST nm r.term | Nothing => pure Nothing
       case (r.stmts, t.instr) of
-        ([], InstTailCall name) => pure (Just (name, t.src))
+        ([], InstTailCall fn) => pure (Just (fn, t.src))
         (u :: us, InstReturn) => do
           Just candidate <- lookupST nm u | Nothing => pure Nothing
-          let (_, xs, InstCall name) = viewNode candidate | _ => pure Nothing
+          let (_, xs, InstCall fn) = viewNode candidate | _ => pure Nothing
           True <- allListST (\v => map (maybe False (\n => n.op == OpCon)) (lookupST nm v)) us
             | False => pure Nothing
-          pure (Just (name, xs))
+          pure (Just (fn, xs))
         _ => pure Nothing
 classifySwitch _ _ _ Nothing = pure OtherSwitch
 
@@ -212,7 +212,7 @@ classifyFnST fg = case fastRootRegion fg of
       _ => pure Nothing) rt
     let (ret1, nonSelfTail) = case rt of
           Just tn => (tn.op == OpReturn && length tn.src == 1, case tn.instr of
-            InstTailCall c => c /= fg.fnName
+            InstTailCall c => c /= fg.fnId
             _ => False)
           Nothing => (False, False)
         opCls = case sop of

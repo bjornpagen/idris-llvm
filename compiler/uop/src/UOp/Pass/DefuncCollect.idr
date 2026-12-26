@@ -9,11 +9,11 @@ import Data.Maybe
 import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
-import UOp.Contract
 import UOp.ExtSym
 import UOp.Op
 import public UOp.Pass.DefuncTypes
 import public UOp.Pass.DefuncGraph
+import UOp.Pass.InlineUtil
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Typed
@@ -90,7 +90,7 @@ record Application where
   family : Nat
   path : List Projection
 
-selector : Slots ClosSig -> FnGraph -> Maybe (String, Application)
+selector : Slots ClosSig -> FnGraph -> Maybe (FnId, Application)
 selector signatures g = do
   [root] <- pure g.regions | _ => Nothing
   receiver :: params <- pure root.args | [] => Nothing
@@ -106,7 +106,7 @@ selector signatures g = do
   TClosure family <- pure ty | _ => Nothing
   sig <- slotAt family signatures
   _ <- guard (sig.argParams == map argSpec params && sig.resTy == g.retTy)
-  pure (g.fnName, ForceAt family path)
+  pure (g.fnId, ForceAt family path)
   where
     follow : UOpId -> Ty -> UOpId -> List UOpId -> List Projection -> Maybe (Ty, List Projection)
     follow origin ty u [] path = do
@@ -182,14 +182,14 @@ returned row args path = do
 
 -- Resolve projections before a dispatcher conflates all values of one
 -- signature. No path may cross an unknown call, a read or a join.
-formed : SM.SortedMap String Returned -> SM.SortedMap UOpId Environment -> STMap UOpId s Definition ->
+formed : SM.SortedMap FnId Returned -> SM.SortedMap UOpId Environment -> STMap UOpId s Definition ->
          Nat -> UOpId -> List Projection -> ST s (Maybe Environment)
 formed makers ready defs 0 _ _ = pure Nothing
 formed makers ready defs (S fuel) u path = do
   Just (Result n) <- lookupST defs u | _ => pure Nothing
   case (n.instr, n.src, path) of
     (InstLambda {}, _, []) => pure (SM.lookup u ready)
-    (InstCall name, xs, _) => pure (SM.lookup name makers >>= \row => returned row xs path)
+    (InstCall fn, xs, _) => pure (SM.lookup fn makers >>= \row => returned row xs path)
     (InstField s c i, [v], _) => formed makers ready defs fuel v (Select s c i :: path)
     (InstCon s c FreshCell, xs, Select sid cid slot :: rest) => do
       let True = s == sid && c == cid | False => pure Nothing
@@ -200,28 +200,28 @@ formed makers ready defs (S fuel) u path = do
 liftedNameFor : Nat -> UOpId -> String
 liftedNameFor i u = "__idris_lam_" ++ show i ++ "_" ++ show u
 
-collectFn : STNatMap s FamilyRow -> STTable s (SM.SortedMap UOpId Environment) ->
-            STRef s (SM.SortedMap String Returned) ->
+collectFn : STRef s (Bound Functions) -> STNatMap s FamilyRow -> STMap FnId s (SM.SortedMap UOpId Environment) ->
+            STRef s (SM.SortedMap FnId Returned) ->
             (Nat, FnGraph) -> ST s (Either VerifyError FnGraph)
-collectFn families environments makers (i, fg) =
+collectFn supply families environments makers (i, fg) =
   if not (any (isJust . target) fg.nodes)
     then pure (Right fg)
     else map (mapFst (ErrInFunction fg.fnName)) $ do
       regions <- loadRgnTblST fg.regions
       live <- liveCaptures fg regions
       entries <- newSTRef SM.empty
-      lifted <- newSTRef (the (List (String, RegionId)) [])
+      lifted <- newSTRef (the (List (FnId, RegionId)) [])
       Right nodes <- mapCheckedST (collect regions (length fg.regions) live entries lifted) fg.nodes
         | Left err => pure (Left err)
       ready <- readSTRef entries
-      unlessST (null ready) (insertST environments i ready)
-      whenJustST (summary fg ready) (\row => modifySTRef makers (SM.insert fg.fnName row))
+      unlessST (null ready) (insertST environments fg.fnId ready)
+      whenJustST (summary fg ready) (\row => modifySTRef makers (SM.insert fg.fnId row))
       -- Also summarize lifted lambda bodies so multi-argument curried calls
       -- `apply (apply (f, x), y)` resolve directly without intermediate closures.
-      forEachST !(readSTRef lifted) (\(lName, bodyR) =>
+      forEachST !(readSTRef lifted) (\(fn, bodyR) =>
         whenJustST !(lookupST regions bodyR) (\rn =>
           whenJustST (summaryOfRegion rn nodes ready) (\row =>
-            modifySTRef makers (SM.insert lName row))))
+            modifySTRef makers (SM.insert fn row))))
       case live of
         Nothing => pure (Right (withGraphNodes nodes fg))
         Just _ => do
@@ -230,7 +230,7 @@ collectFn families environments makers (i, fg) =
   where
     collect : STMap RegionId s RegionNode -> Nat -> Maybe (STWorklist UOpId s VisitOnce) ->
               STRef s (SM.SortedMap UOpId Environment) ->
-              STRef s (List (String, RegionId)) ->
+              STRef s (List (FnId, RegionId)) ->
               UOpNode -> ST s (Either VerifyError UOpNode)
     collect regions limit live entries lifted nd =
       case nd.instr of
@@ -239,10 +239,10 @@ collectFn families environments makers (i, fg) =
           Right (out, ps) <- project regions live nd r (length row.family.sig.argParams)
             | Left err => pure (Left err)
           Right depth <- regionDepthST limit regions fg.root r | Left err => pure (Left err)
-          let name = liftedNameFor i nd.nodeId
-              site = MkLambdaSite i cid depth row.nextTag nd.nodeId r name (map argSpec ps)
+          fn <- allotST supply
+          let site = MkLambdaSite fg.fnId cid depth row.nextTag nd.nodeId r fn (liftedNameFor i nd.nodeId) (map argSpec ps)
           whenJustST (environment site out.src) (\env => modifySTRef entries (SM.insert nd.nodeId env))
-          modifySTRef lifted ((name, r) ::)
+          modifySTRef lifted ((fn, r) ::)
           insertST families cid ({ nextTag $= S, family->sites $= (site ::) } row)
           pure (Right out)
         InstMemoDelay _ r => map (map fst) (project regions live nd r 0)
@@ -250,12 +250,12 @@ collectFn families environments makers (i, fg) =
 
 -- Visit regions parent-before-child and statements in execution order so a
 -- resolved `apply -> call` updates `defs` before downstream curried `apply`s.
-resolveFn : SM.SortedMap String Application -> SM.SortedMap String Returned ->
-            STNatMap s FamilyRow -> STTable s (SM.SortedMap UOpId Environment) ->
-            (Nat, FnGraph) -> ST s (Either VerifyError FnGraph)
-resolveFn consumers makers families environments (i, fg) =
+resolveFn : SM.SortedMap FnId Application -> SM.SortedMap FnId Returned ->
+            STNatMap s FamilyRow -> STMap FnId s (SM.SortedMap UOpId Environment) ->
+            FnGraph -> ST s (Either VerifyError FnGraph)
+resolveFn consumers makers families environments fg =
   if not (any relevant fg.nodes) then pure (Right fg) else map (mapFst (ErrInFunction fg.fnName)) $ do
-    ready <- lookupST environments i
+    ready <- lookupST environments fg.fnId
     defs <- definitionTableST fg
     let rCap = regionCapacity fg
     rgnTbl <- loadRgnTblST fg.regions
@@ -303,11 +303,10 @@ resolveFn consumers makers families environments (i, fg) =
     enter ready defs depth nd u args app = do
       Just (Ready site captures _) <- formed makers ready defs depth u app.path | Nothing => pure Nothing
       let True = site.closId == app.family | False => pure Nothing
-      let name = site.liftedName
-          inputs = args ++ captures
+      let inputs = args ++ captures
       pure (Just (case nd.instr of
-        InstApply => (mkStmtNode nd.nodeId nd.ty nd.home inputs (InstCall name) {result = Refl}).node
-        _ => retargetCall nd name inputs))
+        InstApply => (mkStmtNode nd.nodeId nd.ty nd.home inputs (InstCall site.lifted) {result = Refl}).node
+        _ => retargetCall nd site.lifted inputs))
 
     call : SM.SortedMap UOpId Environment -> STMap UOpId s Definition -> Nat -> UOpNode ->
            ST s (Either VerifyError UOpNode)
@@ -357,11 +356,11 @@ mutual
   compoundClosuresList []        = []
   compoundClosuresList (t :: ts) = compoundClosures True t ++ compoundClosuresList ts
 
-isExposedFn : String -> FnGraph -> Bool
-isExposedFn entry fg =
-  fg.fnName == entry || fg.fnName == "idris_main" || isLibraryRoot fg.fnName || isGpuKernelFn fg
+-- An absent row holds nothing.
+rowsAt : Key k => STIdTable k s (List a) -> k -> ST s (List a)
+rowsAt table k = fromMaybe [] <$> readIdTable table k
 
-data RetOwner = RetFn | RetLam Nat | RetMemo UOpId | RetOther
+data RetOwner = RetFn | RetLam FnId | RetMemo UOpId | RetOther
 
 record FlowAlloc (0 s : Type) where
   constructor MkFlowAlloc
@@ -438,8 +437,8 @@ record LamFlowInfo where
 
 record ApplyRec where
   constructor MkApplyRec
-  fnIdx     : Nat
-  ownerVert : Nat
+  source    : FnId
+  owner     : FnId
   nodeId    : UOpId
   closId    : Nat
   fnGlb     : Nat
@@ -448,7 +447,7 @@ record ApplyRec where
 
 record CandCall where
   constructor MkCandCall
-  calleeIdx : Nat
+  callee    : FnId
   dstSlot   : UOpId
   srcIds    : List UOpId
 
@@ -477,9 +476,9 @@ enclosingST fg rgnTbl marks own = do
       Just rn <- lookupST rgnTbl r | Nothing => pure (Left (ErrMissingRegion r))
       maybe (pure (Right own)) (walk fuel) rn.parent
 
-buildRgnRetTblST : FnGraph -> STMap RegionId s RegionNode -> STMap UOpId s Nat ->
+buildRgnRetTblST : FnGraph -> STMap RegionId s RegionNode -> STMap UOpId s FnId ->
                    ST s (Either VerifyError (STMap RegionId s RetOwner))
-buildRgnRetTblST fg rgnTbl lamNodeToIdx = do
+buildRgnRetTblST fg rgnTbl lambdas = do
   direct <- newSTTable (regionCapacity fg)
   forEachST fg.regions (\rn => case rn.kind of
     RgnArrayBody  => insertST direct rn.rgnId RetOther
@@ -488,21 +487,19 @@ buildRgnRetTblST fg rgnTbl lamNodeToIdx = do
     RgnRangeBody  => insertST direct rn.rgnId RetOther
     _ => pure ())
   forEachST fg.nodes (\nd => case nd.instr of
-    InstLambda _ lr => whenJustST !(lookupST lamNodeToIdx nd.nodeId) (\lidx =>
-      insertST direct lr (RetLam lidx))
+    InstLambda _ lr => whenJustST !(lookupST lambdas nd.nodeId) (insertST direct lr . RetLam)
     InstMemoDelay _ mr => insertST direct mr (RetMemo nd.nodeId)
     _ => pure ())
   enclosingST fg rgnTbl direct RetFn
 
-buildRgnOwnerVertST : Nat -> Nat -> FnGraph -> STMap RegionId s RegionNode -> STMap UOpId s Nat ->
-                      ST s (Either VerifyError (STMap RegionId s Nat))
-buildRgnOwnerVertST nFns fi fg rgnTbl lamNodeToIdx = do
+buildRgnOwnerST : FnGraph -> STMap RegionId s RegionNode -> STMap UOpId s FnId ->
+                  ST s (Either VerifyError (STMap RegionId s FnId))
+buildRgnOwnerST fg rgnTbl lambdas = do
   lamRgns <- newSTTable (regionCapacity fg)
   forEachST fg.nodes (\nd => case nd.instr of
-    InstLambda _ lr => whenJustST !(lookupST lamNodeToIdx nd.nodeId) (\lidx =>
-      insertST lamRgns lr (nFns + lidx))
+    InstLambda _ lr => whenJustST !(lookupST lambdas nd.nodeId) (insertST lamRgns lr)
     _ => pure ())
-  enclosingST fg rgnTbl lamRgns fi
+  enclosingST fg rgnTbl lamRgns fg.fnId
 
 lookupOrAllocFlowST : FlowAlloc s -> STMap UOpId s Nat -> UOpId -> ST s Nat
 lookupOrAllocFlowST fl tbl u = do
@@ -523,7 +520,7 @@ collectSitesByCtorST siteArr = go []
 
 record FlowCtx (0 s : Type) where
   constructor MkFlowCtx
-  nFns           : Nat
+  end            : Bound Functions
   nClos          : Nat
   nSites         : Nat
   alloc          : FlowAlloc s
@@ -531,27 +528,25 @@ record FlowCtx (0 s : Type) where
   hoCidBits      : STBitSet s
   hoCidDeps      : STIdTable Nat s (List Nat)
   allSitesVec    : STVec s LambdaSite
-  fnIdxByName    : StrMap Nat
-  lamByName      : StrMap Nat
-  fnParamsTbl    : STIdTable Nat s (List (Nat, Nat, UOpId, Nat))
-  fnRetTbl       : STIdTable Nat s (Maybe (Nat, Nat))
-  lamInfoTbl     : STIdTable Nat s (Maybe LamFlowInfo)
-  lamArgSeedsTbl : STIdTable Nat s (List (UOpId, Nat))
-  lamNodeIdxTbl  : STIdTable Nat s (List (UOpId, Nat))
-  candFns        : List Nat
-  isCandBits     : STBitSet s
-  retParamsTbl   : STIdTable Nat s (List Nat)
+  fnParamsTbl    : STMap FnId s (List (Nat, Nat, UOpId, Nat))
+  fnRetTbl       : STMap FnId s (Nat, Nat)
+  lamInfoTbl     : STMap FnId s LamFlowInfo           -- by lifted function
+  lamArgSeedsTbl : STIdTable FnId s (List (UOpId, Nat))
+  lambdasTbl     : STIdTable FnId s (List (UOpId, FnId))
+  candFns        : List FnId
+  isCandBits     : STSet FnId s
+  retParamsTbl   : STIdTable FnId s (List Nat)
   appVec         : STVec s ApplyRec
-  lamStartsTbl   : STIdTable Nat s (Maybe (Nat, Maybe Nat))
+  lamStartsTbl   : STMap FnId s (Nat, Maybe Nat)
   failed         : STRef s (Maybe VerifyError)
 
 -- The first error is the answer of the whole pass.
 failIn : FlowCtx s -> FnGraph -> VerifyError -> ST s ()
 failIn ctx fg err = modifySTRef ctx.failed (<|> Just (ErrInFunction fg.fnName err))
 
-initFlowCtxST : UIRModule -> List (Nat, FnGraph) -> List ResolvedFamily -> ST s (FlowCtx s)
-initFlowCtxST m indexed families = do
-  let nFns = length indexed
+initFlowCtxST : UIRModule -> List ResolvedFamily -> ST s (FlowCtx s)
+initFlowCtxST m families = do
+  let end = m.nextFn
       nClos = length families
   adjVec <- newSTVec 256
   sfRef <- newSTRef (the (SM.SortedMap (Nat, Nat, Nat) Nat) SM.empty)
@@ -573,29 +568,26 @@ initFlowCtxST m indexed families = do
       writeIdTable hoCidDeps fam.closId deps)
 
   allSitesVec <- newSTVec 64
-  sitesInFn <- newSTIdTable nFns (the (List (Nat, LambdaSite)) [])
-  lamByNameRef <- newSTRef (the (StrMap Nat) smEmpty)
+  sitesInFn <- newSTIdTable end (the (List LambdaSite) [])
   forEachST families (\fam =>
     forEachST fam.sites (\site => do
-      lidx <- pushSTVec allSitesVec site
-      modifyIdTable sitesInFn site.fnIdx ((lidx, site) ::)
-      modifySTRef lamByNameRef (smInsert site.liftedName lidx)))
+      _ <- pushSTVec allSitesVec site
+      modifyIdTable sitesInFn site.source (site ::)))
   nSites <- lenSTVec allSitesVec
-  lamByName <- readSTRef lamByNameRef
 
-  fnIdxRef <- newSTRef (the (StrMap Nat) smEmpty)
-  fnParamsTbl <- newSTIdTable nFns (the (List (Nat, Nat, UOpId, Nat)) [])
-  fnRetTbl <- newSTIdTable nFns (the (Maybe (Nat, Nat)) Nothing)
-  lamInfoTbl <- newSTIdTable nSites (the (Maybe LamFlowInfo) Nothing)
-  lamArgSeedsTbl <- newSTIdTable nFns (the (List (UOpId, Nat)) [])
-  lamNodeIdxTbl <- newSTIdTable nFns (the (List (UOpId, Nat)) [])
-  candFnsRef <- newSTRef (the (List Nat) [])
-  isCandBits <- newSTBitSet (max 1 nFns)
+  fnParamsTbl <- newSTTable end
+  fnRetTbl <- newSTTable end
+  lamInfoTbl <- newSTTable end
+  lamArgSeedsTbl <- newSTIdTable end (the (List (UOpId, Nat)) [])
+  lambdasTbl <- newSTIdTable end (the (List (UOpId, FnId)) [])
+  candFnsRef <- newSTRef (the (List FnId) [])
+  isCandBits <- newSTBitSet end
 
-  forEachST indexed (\(fi, fg) => do
-    modifySTRef fnIdxRef (smInsert fg.fnName fi)
+  forEachST m.fns (\fg => do
+    let fi = fg.fnId
+    insertST fnParamsTbl fi []
     markCompoundST opaqueCids fg.retTy
-    let mustPin = isExposedFn m.entryName fg
+    let mustPin = exposedRoot m.entry fg
     whenJustST (fastRootRegion fg) (\root => do
       psRef <- newSTRef (the (List (Nat, Nat, UOpId, Nat)) [])
       forEachST (indexFrom 0 root.args) (\(pos, a) => do
@@ -605,20 +597,18 @@ initFlowCtxST m indexed families = do
           modifySTRef psRef ((pos, pc, a.argId, fid) ::)
           whenST mustPin (setBitST opaqueCids pc)))
       ps <- map reverse (readSTRef psRef)
-      writeIdTable fnParamsTbl fi ps
+      insertST fnParamsTbl fi ps
       whenJustST (trackedClos fg.retTy) (\rc => do
         rFid <- allocFlowST fl
-        writeIdTable fnRetTbl fi (Just (rc, rFid))
+        insertST fnRetTbl fi (rc, rFid)
         whenST (any (\(_, pc, _, _) => pc == rc) ps) $ do
           setBitST isCandBits fi
           modifySTRef candFnsRef (fi ::)))
-    mySites <- readIdTableOr sitesInFn fi []
+    mySites <- rowsAt sitesInFn fi
     unlessST (null mySites) $ do
       rgnTbl <- loadRgnTblST fg.regions
       seedsRef <- newSTRef (the (List (UOpId, Nat)) [])
-      nodeMapRef <- newSTRef (the (List (UOpId, Nat)) [])
-      forEachST mySites (\(lidx, site) => do
-        modifySTRef nodeMapRef ((site.lamNodeId, lidx) ::)
+      forEachST mySites (\site => do
         Just fam <- readIdTableOr famArr site.closId Nothing | Nothing => pure ()
         let arity = length fam.sig.argParams
         hoFRef <- newSTRef (the (List (Nat, Nat, Nat)) [])
@@ -635,31 +625,29 @@ initFlowCtxST m indexed families = do
         rGlb <- case trackedClos fam.sig.resTy of
           Nothing => pure Nothing
           Just rc => do fid <- allocFlowST fl; pure (Just (rc, fid))
-        writeIdTable lamInfoTbl lidx (Just (MkLamFlowInfo site (reverse !(readSTRef hoFRef))
-          (reverse !(readSTRef allARef)) !(readSTRef lSeedsRef) rGlb)))
+        insertST lamInfoTbl site.lifted (MkLamFlowInfo site (reverse !(readSTRef hoFRef))
+          (reverse !(readSTRef allARef)) !(readSTRef lSeedsRef) rGlb))
       writeIdTable lamArgSeedsTbl fi !(readSTRef seedsRef)
-      writeIdTable lamNodeIdxTbl fi !(readSTRef nodeMapRef))
+      writeIdTable lambdasTbl fi (reverse (map (\site => (site.lamNodeId, site.lifted)) mySites)))
 
-  fnIdxByName <- readSTRef fnIdxRef
   candFns <- map reverse (readSTRef candFnsRef)
-  retParamsTbl <- newSTIdTable nFns (the (List Nat) [])
+  retParamsTbl <- newSTIdTable end (the (List Nat) [])
   appVec <- newSTVec 64
-  lamStartsTbl <- newSTIdTable nSites (the (Maybe (Nat, Maybe Nat)) Nothing)
-  pure (MkFlowCtx nFns nClos nSites fl famArr hoCidBits hoCidDeps allSitesVec fnIdxByName
-          lamByName fnParamsTbl fnRetTbl lamInfoTbl lamArgSeedsTbl lamNodeIdxTbl candFns
+  lamStartsTbl <- newSTTable end
+  pure (MkFlowCtx end nClos nSites fl famArr hoCidBits hoCidDeps allSitesVec
+          fnParamsTbl fnRetTbl lamInfoTbl lamArgSeedsTbl lambdasTbl candFns
           isCandBits retParamsTbl appVec lamStartsTbl !(newSTRef Nothing))
 
-computeRetParamsST : FlowCtx s -> List (Nat, FnGraph) -> ST s ()
-computeRetParamsST ctx indexed = unlessST (null ctx.candFns) $ do
-  fnArr <- newSTIdTable ctx.nFns (the (Maybe FnGraph) Nothing)
-  forEachST indexed (\(fi, fg) => writeIdTable fnArr fi (Just fg))
-  candSumTbl <- newSTIdTable ctx.nFns (the (Maybe CandSummary) Nothing)
-  callersOfCand <- newSTIdTable ctx.nFns (the (List Nat) [])
+computeRetParamsST : FlowCtx s -> UIRModule -> ST s ()
+computeRetParamsST ctx m = unlessST (null ctx.candFns) $ do
+  bodies <- indexFnsST m
+  candSumTbl <- newSTTable ctx.end
+  callersOfCand <- newSTIdTable ctx.end (the (List FnId) [])
   totalParamSlotsRef <- newSTRef (the Nat 0)
   forEachST ctx.candFns (\fi => do
-    Just fg <- readIdTableOr fnArr fi Nothing | Nothing => pure ()
-    Just (rc, _) <- readIdTableOr ctx.fnRetTbl fi Nothing | Nothing => pure ()
-    ps <- readIdTableOr ctx.fnParamsTbl fi []
+    Just fg <- lookupST bodies fi | Nothing => pure ()
+    Just (rc, _) <- lookupST ctx.fnRetTbl fi | Nothing => pure ()
+    Just ps <- lookupST ctx.fnParamsTbl fi | Nothing => pure ()
     let matchingPs = mapMaybe (\(pos, pc, aid, _) => if pc == rc then Just (pos, aid) else Nothing) ps
     modifySTRef totalParamSlotsRef (+ length matchingPs)
     let cap = definitionCapacity fg
@@ -671,7 +659,7 @@ computeRetParamsST ctx indexed = unlessST (null ctx.candFns) $ do
       whenJustST (trackedClos nd.ty) (\c => insertST closTbl nd.nodeId c))
     rgnTbl <- loadRgnTblST fg.regions
     lamNodes <- newSTTable cap
-    forEachST !(readIdTableOr ctx.lamNodeIdxTbl fi []) (\(u, lidx) => insertST lamNodes u lidx)
+    forEachST !(rowsAt ctx.lambdasTbl fi) (uncurry (insertST lamNodes))
     Right rgnRetTbl <- buildRgnRetTblST fg rgnTbl lamNodes | Left err => failIn ctx fg err
     revRef <- newSTRef (the (List (UOpId, UOpId)) [])
     callsRef <- newSTRef (the (List CandCall) [])
@@ -700,11 +688,11 @@ computeRetParamsST ctx indexed = unlessST (null ctx.candFns) $ do
             RetMemo mId => whenST !(isRc mId) (modifySTRef revRef ((mId, v) ::))
             _ => pure ()
         _ => pure ()
-      InstCall nm => whenJustST (smLookup nm ctx.fnIdxByName) (\cfi =>
+      InstCall cfi =>
         whenST !(testBitST ctx.isCandBits cfi) $ whenST !(isRc nd.nodeId) $ do
           modifySTRef callsRef (MkCandCall cfi nd.nodeId nd.src ::)
-          modifyIdTable callersOfCand cfi (fi ::))
-      InstTailCall nm => whenJustST (smLookup nm ctx.fnIdxByName) (\cfi =>
+          modifyIdTable callersOfCand cfi (fi ::)
+      InstTailCall cfi =>
         whenST !(testBitST ctx.isCandBits cfi) $ do
           Just ow <- lookupST rgnRetTbl nd.home | _ => failIn ctx fg (ErrMissingRegion nd.home)
           case ow of
@@ -714,23 +702,23 @@ computeRetParamsST ctx indexed = unlessST (null ctx.candFns) $ do
             RetMemo mId => whenST !(isRc mId) $ do
               modifySTRef callsRef (MkCandCall cfi mId nd.src ::)
               modifyIdTable callersOfCand cfi (fi ::)
-            _ => pure ())
+            _ => pure ()
       _ => pure ())
-    writeIdTable candSumTbl fi (Just (MkCandSummary result slots matchingPs !(readSTRef revRef) !(readSTRef callsRef))))
+    insertST candSumTbl fi (MkCandSummary result slots matchingPs !(readSTRef revRef) !(readSTRef callsRef)))
   totSlots <- readSTRef totalParamSlotsRef
   dirtyCandRef <- newSTRef ctx.candFns
-  candDirtyBits <- newSTBitSet (max 1 ctx.nFns)
+  candDirtyBits <- newSTBitSet ctx.end
   whileFuelST (S totSlots) $ do
     curDirty <- readSTRef dirtyCandRef
     ifST (null curDirty) (pure False) $ do
       clearAllST candDirtyBits
-      nextDirtyRef <- newSTRef (the (List Nat) [])
+      nextDirtyRef <- newSTRef (the (List FnId) [])
       forEachST curDirty (\fi => do
-        Just cs <- readIdTableOr candSumTbl fi Nothing | Nothing => pure ()
+        Just cs <- lookupST candSumTbl fi | Nothing => pure ()
         revAdj <- newSTIdTable cs.slots (the (List UOpId) [])
         forEachST cs.revBase (\(d, s) => modifyIdTable revAdj d (s ::))
         forEachST cs.retCalls (\cc => do
-          rp <- readIdTableOr ctx.retParamsTbl cc.calleeIdx []
+          rp <- rowsAt ctx.retParamsTbl cc.callee
           walkPosListST 0 rp cc.srcIds (\su => modifyIdTable revAdj cc.dstSlot (su ::)))
         wl <- newVisitWorklist cs.slots
         _ <- pushWorklist wl cs.result
@@ -739,19 +727,20 @@ computeRetParamsST ctx indexed = unlessST (null ctx.candFns) $ do
         forEachST cs.paramPairs (\(pos, aid) =>
           whenST !(isVisited wl aid) (modifySTRef newRPRef (pos ::)))
         newRP <- map reverse (readSTRef newRPRef)
-        oldRP <- readIdTableOr ctx.retParamsTbl fi []
+        oldRP <- rowsAt ctx.retParamsTbl fi
         whenST (length newRP /= length oldRP) $ do
           writeIdTable ctx.retParamsTbl fi newRP
-          forEachST !(readIdTableOr callersOfCand fi []) (\cf => do
+          forEachST !(rowsAt callersOfCand fi) (\cf => do
             unlessST !(testBitST candDirtyBits cf) $ do
               setBitST candDirtyBits cf
               modifySTRef nextDirtyRef (cf ::)))
       writeSTRef dirtyCandRef (reverse !(readSTRef nextDirtyRef))
       pure True
 
-buildFlowFnST : FlowCtx s -> (Nat, FnGraph) -> ST s ()
-buildFlowFnST ctx (fi, fg) = do
-  let fl = ctx.alloc
+buildFlowFnST : FlowCtx s -> FnGraph -> ST s ()
+buildFlowFnST ctx fg = do
+  let fi = fg.fnId
+      fl = ctx.alloc
       cap = definitionCapacity fg
   closTbl <- newSTTable cap
   anyClosRef <- newSTRef False
@@ -766,19 +755,19 @@ buildFlowFnST ctx (fi, fg) = do
       insertST closTbl nd.nodeId c
       writeSTRef anyClosRef True))
   hasAny <- readSTRef anyClosRef
-  mFnRet <- readIdTableOr ctx.fnRetTbl fi Nothing
+  mFnRet <- lookupST ctx.fnRetTbl fi
   whenST (hasAny || isJust mFnRet) $ do
     let hasLoc = isJust mFnRet
     glbTbl <- newSTTable cap
     locTbl <- newSTTable (if hasLoc then cap else emptyBound)
-    forEachST !(readIdTableOr ctx.fnParamsTbl fi []) (\(_, _, aid, fid) => insertST glbTbl aid fid)
-    forEachST !(readIdTableOr ctx.lamArgSeedsTbl fi []) (\(aid, fid) => insertST glbTbl aid fid)
+    whenJustST !(lookupST ctx.fnParamsTbl fi) (\ps => forEachST ps (\(_, _, aid, fid) => insertST glbTbl aid fid))
+    forEachST !(rowsAt ctx.lamArgSeedsTbl fi) (uncurry (insertST glbTbl))
     rgnTbl <- loadRgnTblST fg.regions
     lamNodes <- newSTTable cap
-    lamPairs <- readIdTableOr ctx.lamNodeIdxTbl fi []
-    forEachST lamPairs (\(u, lidx) => insertST lamNodes u lidx)
+    lamPairs <- rowsAt ctx.lambdasTbl fi
+    forEachST lamPairs (uncurry (insertST lamNodes))
     Right rgnRetTbl <- buildRgnRetTblST fg rgnTbl lamNodes | Left err => failIn ctx fg err
-    Right rgnOwnerTbl <- ifST (null lamPairs) (map Right (newSTTable emptyBound)) (buildRgnOwnerVertST ctx.nFns fi fg rgnTbl lamNodes)
+    Right rgnOwnerTbl <- ifST (null lamPairs) (map Right (newSTTable emptyBound)) (buildRgnOwnerST fg rgnTbl lamNodes)
       | Left err => failIn ctx fg err
     let getGlb : UOpId -> ST s Nat
         getGlb = lookupOrAllocFlowST fl glbTbl
@@ -793,7 +782,7 @@ buildFlowFnST ctx (fi, fg) = do
         writeRetFromFlow : RetOwner -> Nat -> ST s ()
         writeRetFromFlow ow srcFlow = case ow of
           RetFn => whenJustST mFnRet (\(_, rLoc) => addFlowEdgeST fl.adj srcFlow rLoc)
-          RetLam lidx => whenJustST !(readIdTableOr ctx.lamInfoTbl lidx Nothing) (\li =>
+          RetLam fn => whenJustST !(lookupST ctx.lamInfoTbl fn) (\li =>
             whenJustST li.retGlb (\(_, rGlb) => addFlowEdgeST fl.adj srcFlow rGlb))
           RetMemo mId => do
             addFlowEdgeST fl.adj srcFlow !(getGlb mId)
@@ -802,7 +791,7 @@ buildFlowFnST ctx (fi, fg) = do
         forwardTailParam : RetOwner -> UOpId -> ST s ()
         forwardTailParam ow su = case ow of
           RetFn => whenJustST mFnRet (\(_, rLoc) => addFlowEdgeST fl.adj !(getLoc su) rLoc)
-          RetLam lidx => whenJustST !(readIdTableOr ctx.lamInfoTbl lidx Nothing) (\li =>
+          RetLam fn => whenJustST !(lookupST ctx.lamInfoTbl fn) (\li =>
             whenJustST li.retGlb (\(_, rGlb) => addFlowEdgeST fl.adj !(getGlb su) rGlb))
           RetMemo mId => addGL su mId
           RetOther => pure ()
@@ -810,8 +799,8 @@ buildFlowFnST ctx (fi, fg) = do
       InstLambda cid lr => do
         gStart <- getGlb nd.nodeId
         mLStart <- ifST hasLoc (map Just (getLoc nd.nodeId)) (pure Nothing)
-        whenJustST !(lookupST lamNodes nd.nodeId) (\lidx =>
-          writeIdTable ctx.lamStartsTbl lidx (Just (gStart, mLStart)))
+        whenJustST !(lookupST lamNodes nd.nodeId) (\fn =>
+          insertST ctx.lamStartsTbl fn (gStart, mLStart))
         Just fam <- readIdTableOr ctx.famArr cid Nothing | Nothing => pure ()
         let arity = length fam.sig.argParams
         whenJustST !(lookupST rgnTbl lr) (\br =>
@@ -830,8 +819,8 @@ buildFlowFnST ctx (fi, fg) = do
               rg <- getGlb nd.nodeId
               mrl <- ifST hasLoc (map Just (getLoc nd.nodeId)) (pure Nothing)
               pure (Just (rg, mrl))
-          Just ov <- ifST (null lamPairs) (pure (Just fi)) (lookupST rgnOwnerTbl nd.home) | _ => failIn ctx fg (ErrMissingRegion nd.home)
-          _ <- pushSTVec ctx.appVec (MkApplyRec fi ov nd.nodeId cid fnG (reverse !(readSTRef hoARef)) mHoR)
+          Just owner <- ifST (null lamPairs) (pure (Just fi)) (lookupST rgnOwnerTbl nd.home) | _ => failIn ctx fg (ErrMissingRegion nd.home)
+          _ <- pushSTVec ctx.appVec (MkApplyRec fi owner nd.nodeId cid fnG (reverse !(readSTRef hoARef)) mHoR)
           pure ())
         [] => pure ()
       InstMemoDelay _ mr => whenJustST !(lookupST rgnTbl mr) (\br =>
@@ -857,40 +846,38 @@ buildFlowFnST ctx (fi, fg) = do
           sfId <- getSumFieldFlowST fl (sid, ci, fidx)
           addFlowEdgeST fl.adj sfId !(getGlb nd.nodeId)
           whenST hasLoc (addFlowEdgeST fl.adj sfId !(getLoc nd.nodeId)))
-      InstCall nm => case smLookup nm ctx.fnIdxByName of
-        Just cfi => do
-          cps <- readIdTableOr ctx.fnParamsTbl cfi []
+      InstCall fn => case !(lookupST ctx.fnParamsTbl fn) of
+        Just cps => do
           walkAtPosST 0 (map (\(pos, _, _, pGlb) => (pos, pGlb)) cps) nd.src (\pGlb, su =>
             addFlowEdgeST fl.adj !(getGlb su) pGlb)
-          whenJustST !(readIdTableOr ctx.fnRetTbl cfi Nothing) (\(_, cRetLoc) => do
+          whenJustST !(lookupST ctx.fnRetTbl fn) (\(_, cRetLoc) => do
             addFlowEdgeST fl.adj cRetLoc !(getGlb nd.nodeId)
             whenST hasLoc (addFlowEdgeST fl.adj cRetLoc !(getLoc nd.nodeId))
-            rp <- readIdTableOr ctx.retParamsTbl cfi []
+            rp <- rowsAt ctx.retParamsTbl fn
             walkPosListST 0 rp nd.src (\su => addGL su nd.nodeId))
-        Nothing => case smLookup nm ctx.lamByName of
-          Just lidx => whenJustST !(readIdTableOr ctx.lamInfoTbl lidx Nothing) (\li => do
+        Nothing => case !(lookupST ctx.lamInfoTbl fn) of
+          Just li => do
             walkAtPosST 0 li.allArgsGlb nd.src (\pGlb, su => addFlowEdgeST fl.adj !(getGlb su) pGlb)
             whenJustST li.retGlb (\(_, lRetGlb) => do
               addFlowEdgeST fl.adj lRetGlb !(getGlb nd.nodeId)
-              whenST hasLoc (addFlowEdgeST fl.adj lRetGlb !(getLoc nd.nodeId))))
+              whenST hasLoc (addFlowEdgeST fl.adj lRetGlb !(getLoc nd.nodeId)))
           Nothing => do
             whenJustST !(lookupST closTbl nd.nodeId) (setBitST fl.opaqueCids)
             forEachST nd.src (\su => whenJustST !(lookupST closTbl su) (setBitST fl.opaqueCids))
-      InstTailCall nm => do
+      InstTailCall fn => do
         Just ow <- lookupST rgnRetTbl nd.home | _ => failIn ctx fg (ErrMissingRegion nd.home)
-        case smLookup nm ctx.fnIdxByName of
-          Just cfi => do
-            cps <- readIdTableOr ctx.fnParamsTbl cfi []
+        case !(lookupST ctx.fnParamsTbl fn) of
+          Just cps => do
             walkAtPosST 0 (map (\(pos, _, _, pGlb) => (pos, pGlb)) cps) nd.src (\pGlb, su =>
               addFlowEdgeST fl.adj !(getGlb su) pGlb)
-            whenJustST !(readIdTableOr ctx.fnRetTbl cfi Nothing) (\(_, cRetLoc) => do
+            whenJustST !(lookupST ctx.fnRetTbl fn) (\(_, cRetLoc) => do
               writeRetFromFlow ow cRetLoc
-              rp <- readIdTableOr ctx.retParamsTbl cfi []
+              rp <- rowsAt ctx.retParamsTbl fn
               walkPosListST 0 rp nd.src (forwardTailParam ow))
-          Nothing => case smLookup nm ctx.lamByName of
-            Just lidx => whenJustST !(readIdTableOr ctx.lamInfoTbl lidx Nothing) (\li => do
+          Nothing => case !(lookupST ctx.lamInfoTbl fn) of
+            Just li => do
               walkAtPosST 0 li.allArgsGlb nd.src (\pGlb, su => addFlowEdgeST fl.adj !(getGlb su) pGlb)
-              whenJustST li.retGlb (\(_, lRetGlb) => writeRetFromFlow ow lRetGlb))
+              whenJustST li.retGlb (\(_, lRetGlb) => writeRetFromFlow ow lRetGlb)
             Nothing =>
               forEachST nd.src (\su => whenJustST !(lookupST closTbl su) (setBitST fl.opaqueCids))
       InstReturn => case nd.src of
@@ -898,7 +885,7 @@ buildFlowFnST ctx (fi, fg) = do
           Just ow <- lookupST rgnRetTbl nd.home | _ => failIn ctx fg (ErrMissingRegion nd.home)
           case ow of
             RetFn => whenJustST mFnRet (\(_, rLoc) => addFlowEdgeST fl.adj !(getLoc v) rLoc)
-            RetLam lidx => whenJustST !(readIdTableOr ctx.lamInfoTbl lidx Nothing) (\li =>
+            RetLam fn => whenJustST !(lookupST ctx.lamInfoTbl fn) (\li =>
               whenJustST li.retGlb (\(_, rGlb) => addFlowEdgeST fl.adj !(getGlb v) rGlb))
             RetMemo mId => addGL v mId
             RetOther => pure ())
@@ -929,12 +916,12 @@ runClosureDfsST ctx = do
       modifyIdTable appAtNode app.fnGlb (aidx ::)
       modifyIdTable appliesByCid app.closId (aidx ::))
 
-  sitesByCidRev <- newSTIdTable ctx.nClos (the (List (Nat, Nat, Nat, Maybe Nat)) [])
+  sitesByCidRev <- newSTIdTable ctx.nClos (the (List (FnId, Nat, Nat, Maybe Nat)) [])
   forRangeST 0 ctx.nSites (\lidx => do
     Just site <- readSTVec ctx.allSitesVec lidx | Nothing => pure ()
-    whenJustST !(readIdTableOr ctx.lamStartsTbl lidx Nothing) (\(gS, mLS) =>
-      modifyIdTable sitesByCidRev site.closId ((lidx, site.ctorId, gS, mLS) ::)))
-  sitesByCid <- newSTIdTable ctx.nClos (the (List (Nat, Nat, Nat, Maybe Nat)) [])
+    whenJustST !(lookupST ctx.lamStartsTbl site.lifted) (\(gS, mLS) =>
+      modifyIdTable sitesByCidRev site.closId ((site.lifted, site.ctorId, gS, mLS) ::)))
+  sitesByCid <- newSTIdTable ctx.nClos (the (List (FnId, Nat, Nat, Maybe Nat)) [])
   initDirtyRef <- newSTRef (the (List Nat) [])
   hoPairsRef <- newSTRef (the Nat 0)
   forRangeST 0 ctx.nClos (\cid => do
@@ -951,7 +938,7 @@ runClosureDfsST ctx = do
   stampRef <- newSTRef (the Nat 0)
   stk <- newSTVec 64
   appReach <- newSTIdTable nApplies (the (List Nat) [])
-  wired <- newSTIdTable nApplies (the (SM.SortedMap Nat ()) SM.empty)
+  wired <- newSTIdTable nApplies (the (SM.SortedMap FnId ()) SM.empty)
   dirtyRef <- newSTRef (reverse !(readSTRef initDirtyRef))
   nextDirtyBits <- newSTBitSet (max 1 ctx.nClos)
   maxRounds <- map S (readSTRef hoPairsRef)
@@ -965,7 +952,7 @@ runClosureDfsST ctx = do
         forEachST !(readIdTableOr appliesByCid cid []) (\aidx => writeIdTable appReach aidx []))
       forEachST curDirty (\cid => do
         isHO <- testBitST ctx.hoCidBits cid
-        forEachST !(readIdTableOr sitesByCid cid []) (\(lidx, ctorId, gS, mLS) => do
+        forEachST !(readIdTableOr sitesByCid cid []) (\(fn, ctorId, gS, mLS) => do
           st <- map S (readSTRef stampRef)
           writeSTRef stampRef st
           clearSTVec stk
@@ -980,10 +967,10 @@ runClosureDfsST ctx = do
               modifyIdTable appReach aidx (ctorId ::)
               whenST isHO $ do
                 wm <- readIdTableOr wired aidx SM.empty
-                unlessST (isJust (SM.lookup lidx wm)) $ do
-                  writeIdTable wired aidx (SM.insert lidx () wm)
+                unlessST (isJust (SM.lookup fn wm)) $ do
+                  writeIdTable wired aidx (SM.insert fn () wm)
                   Just app <- readSTVec ctx.appVec aidx | Nothing => pure ()
-                  Just li <- readIdTableOr ctx.lamInfoTbl lidx Nothing | Nothing => pure ()
+                  Just li <- lookupST ctx.lamInfoTbl fn | Nothing => pure ()
                   unlessST (null li.hoFormals) $
                     wireHOArgsST fl.adj fl.opaqueCids nextDirtyBits nextDirtyRef app.hoArgs li.hoFormals
                   whenJustST li.retGlb (\(c2, rGlb) =>
@@ -1002,29 +989,30 @@ runClosureDfsST ctx = do
       pure True
   pure appReach
 
-emitNarrowedDispatchesST : FlowCtx s -> List (Nat, FnGraph) -> List ResolvedFamily ->
-                           STIdTable Nat s (List Nat) -> ST s (List FnGraph, List ResolvedFamily)
-emitNarrowedDispatchesST ctx indexed families appReach = do
+emitNarrowedDispatchesST : FlowCtx s -> UIRModule -> List ResolvedFamily ->
+                           STIdTable Nat s (List Nat) -> ST s (UIRModule, List ResolvedFamily)
+emitNarrowedDispatchesST ctx m families appReach = do
+  supply <- newSTRef m.nextFn
   nApplies <- lenSTVec ctx.appVec
   siteArrByCid <- newSTIdTable ctx.nClos (the (Maybe (STIdTable Nat s (Maybe LambdaSite))) Nothing)
   usedFull <- newSTBitSet (max 1 ctx.nClos)
   narrowedByCid <- newSTIdTable ctx.nClos (the (SM.SortedMap (List Nat) ResolvedFamily) SM.empty)
   nextSubIdx <- newSTIdTable ctx.nClos (the Nat 0)
   narrowedVec <- newSTVec 64
-  applyEdits <- newSTIdTable ctx.nFns (the (List (UOpId, String)) [])
+  applyEdits <- newSTIdTable ctx.end (the (List (UOpId, FnId)) [])
 
   forRangeST 0 nApplies (\aidx => do
     Just app <- readSTVec ctx.appVec aidx | Nothing => pure ()
     Just fam <- readIdTableOr ctx.famArr app.closId Nothing | Nothing => pure ()
     op <- testBitST ctx.alloc.opaqueCids app.closId
-    dispName <- ifST op
-      (do setBitST usedFull app.closId; pure fam.dispatchName)
+    target <- ifST op
+      (do setBitST usedFull app.closId; pure fam.dispatcher)
       (do ctors <- map reverse (readIdTableOr appReach aidx [])
           ifST (length ctors == length fam.sites)
-            (do setBitST usedFull app.closId; pure fam.dispatchName)
+            (do setBitST usedFull app.closId; pure fam.dispatcher)
             (do cache <- readIdTableOr narrowedByCid app.closId SM.empty
                 case SM.lookup ctors cache of
-                  Just nf => pure nf.dispatchName
+                  Just nf => pure nf.dispatcher
                   Nothing => do
                     sub <- readIdTableOr nextSubIdx app.closId 0
                     writeIdTable nextSubIdx app.closId (S sub)
@@ -1036,56 +1024,49 @@ emitNarrowedDispatchesST ctx indexed families appReach = do
                         writeIdTable siteArrByCid app.closId (Just arr)
                         pure arr
                     nsites <- collectSitesByCtorST siteArr ctors
-                    let nm = narrowDispatchNameFor app.closId sub
-                        nf = MkResolvedFamily app.closId fam.sumId nm fam.sig nsites
+                    fn <- allotST supply
+                    let nf = MkResolvedFamily app.closId fam.sumId fn (narrowDispatchNameFor app.closId sub) fam.sig nsites
                     writeIdTable narrowedByCid app.closId (SM.insert ctors nf cache)
                     _ <- pushSTVec narrowedVec nf
-                    pure nm))
-    modifyIdTable applyEdits app.fnIdx ((app.nodeId, dispName) ::))
+                    pure fn))
+    modifyIdTable applyEdits app.source ((app.nodeId, target) ::))
 
-  rewritten <- mapListST (\(fi, fg) => do
-    edits <- readIdTableOr applyEdits fi []
+  rewritten <- mapListST (\fg => do
+    edits <- rowsAt applyEdits fg.fnId
     ifST (null edits) (pure fg) $ do
       tbl <- newSTTable (definitionCapacity fg)
-      forEachST edits (\(u, nm) => insertST tbl u nm)
+      forEachST edits (uncurry (insertST tbl))
       nodes <- mapListST (\nd => do
-        Just nm <- lookupST tbl nd.nodeId | Nothing => pure nd
-        pure (rewriteApplyToCall nm nd)) fg.nodes
-      pure (withGraphNodes nodes fg)) indexed
+        Just fn <- lookupST tbl nd.nodeId | Nothing => pure nd
+        pure (rewriteApplyToCall fn nd)) fg.nodes
+      pure (withGraphNodes nodes fg)) m.fns
 
   fullNeededRef <- newSTRef (the (List ResolvedFamily) [])
   forEachST families (\fam =>
     whenST !(testBitST usedFull fam.closId) (modifySTRef fullNeededRef (fam ::)))
   fullNeeded <- map reverse (readSTRef fullNeededRef)
   narrowed <- toListSTVec narrowedVec
-  pure (rewritten, fullNeeded ++ narrowed)
+  pure ({ fns := rewritten, nextFn := !(readSTRef supply) } m, fullNeeded ++ narrowed)
 
 -- Coalesce multi-arm (>= 2) narrowed dispatchers within each call-graph SCC per
 -- closure family. Merging `S_A` across callers in the same SCC `K` preserves exact
 -- call-graph reachability (so SCCs are unchanged) while eliminating overlapping
 -- switch clones inside cyclic components.
-coalesceBySccST : FlowCtx s -> List (Nat, FnGraph) -> STIdTable Nat s (List Nat) -> ST s ()
-coalesceBySccST ctx indexed appReach = do
-  let nVerts = ctx.nFns + ctx.nSites
-  cgAdj <- newSTIdTable nVerts (the (List Nat) [])
-  let resolveTarget : String -> Maybe Nat
-      resolveTarget nm = case smLookup nm ctx.fnIdxByName of
-        Just cfi => Just cfi
-        Nothing  => map (ctx.nFns +) (smLookup nm ctx.lamByName)
-  forEachST indexed (\(fi, fg) => do
-    lamPairs <- readIdTableOr ctx.lamNodeIdxTbl fi []
+coalesceBySccST : FlowCtx s -> List FnGraph -> STIdTable Nat s (List Nat) -> ST s ()
+coalesceBySccST ctx fns appReach = do
+  cgAdj <- newSTIdTable ctx.end (the (List FnId) [])
+  forEachST fns (\fg => do
+    lamPairs <- rowsAt ctx.lambdasTbl fg.fnId
     ifST (null lamPairs)
-      (forEachST fg.nodes (\nd => case directCall nd of
-        Just ct => whenJustST (resolveTarget ct.callee) (\dst => modifyIdTable cgAdj fi (dst ::))
-        Nothing => pure ()))
+      (targetsST fg.nodes (\callee => modifyIdTable cgAdj fg.fnId (callee ::)))
       (do rgnTbl <- loadRgnTblST fg.regions
           lamNodes <- newSTTable (definitionCapacity fg)
-          forEachST lamPairs (\(u, lidx) => insertST lamNodes u lidx)
-          Right ownerTbl <- buildRgnOwnerVertST ctx.nFns fi fg rgnTbl lamNodes | Left err => failIn ctx fg err
+          forEachST lamPairs (uncurry (insertST lamNodes))
+          Right ownerTbl <- buildRgnOwnerST fg rgnTbl lamNodes | Left err => failIn ctx fg err
           forEachST fg.nodes (\nd => case directCall nd of
-            Just ct => whenJustST (resolveTarget ct.callee) (\dst => do
-              Just srcV <- lookupST ownerTbl nd.home | _ => failIn ctx fg (ErrMissingRegion nd.home)
-              modifyIdTable cgAdj srcV (dst ::))
+            Just ct => do
+              Just owner <- lookupST ownerTbl nd.home | _ => failIn ctx fg (ErrMissingRegion nd.home)
+              modifyIdTable cgAdj owner (ct.callee ::)
             Nothing => pure ())))
   -- The sites of a family lie together in `allSitesVec`, in constructor order.
   firstSite <- newSTIdTable ctx.nClos (the Nat 0)
@@ -1095,21 +1076,22 @@ coalesceBySccST ctx indexed appReach = do
   nApplies <- lenSTVec ctx.appVec
   forRangeST 0 nApplies (\aidx => do
     Just app <- readSTVec ctx.appVec aidx | Nothing => pure ()
-    base <- map (ctx.nFns +) (readIdTableOr firstSite app.closId 0)
+    base <- readIdTableOr firstSite app.closId 0
     ctors <- ifST !(testBitST ctx.alloc.opaqueCids app.closId)
       (map (maybe [] (map ctorId . sites)) (readIdTableOr ctx.famArr app.closId Nothing))
       (readIdTableOr appReach aidx [])
-    forEachST ctors (\ctor => modifyIdTable cgAdj app.ownerVert ((base + ctor) ::)))
-  sccs <- strongComponentsST cgAdj
-  sccOf <- newSTIdTable nVerts (the Nat 0)
+    forEachST ctors (\ctor => whenJustST !(readSTVec ctx.allSitesVec (base + ctor)) (\site =>
+      modifyIdTable cgAdj app.owner (site.lifted ::))))
+  sccs <- idComponentsST cgAdj
+  sccOf <- newSTTable ctx.end
   forEachST (indexFrom 0 sccs) (\(sid, comp) =>
-    forEachST comp (\v => writeIdTable sccOf v sid))
+    forEachST comp (\fn => insertST sccOf fn sid))
   mergedByCid <- newSTIdTable ctx.nClos (the (SM.SortedMap Nat (SM.SortedMap Nat ())) SM.empty)
   forRangeST 0 nApplies (\aidx => do
     Just app <- readSTVec ctx.appVec aidx | Nothing => pure ()
     unlessST !(testBitST ctx.alloc.opaqueCids app.closId) $ do
       rs@(_ :: _ :: _) <- readIdTableOr appReach aidx [] | _ => pure ()
-      sid <- readIdTableOr sccOf app.ownerVert 0
+      Just sid <- lookupST sccOf app.owner | Nothing => pure ()
       byScc <- readIdTableOr mergedByCid app.closId SM.empty
       let cur = fromMaybe SM.empty (SM.lookup sid byScc)
           nxt = foldl (\acc, k => SM.insert k () acc) cur rs
@@ -1118,44 +1100,47 @@ coalesceBySccST ctx indexed appReach = do
     Just app <- readSTVec ctx.appVec aidx | Nothing => pure ()
     unlessST !(testBitST ctx.alloc.opaqueCids app.closId) $ do
       (_ :: _ :: _) <- readIdTableOr appReach aidx [] | _ => pure ()
-      sid <- readIdTableOr sccOf app.ownerVert 0
+      Just sid <- lookupST sccOf app.owner | Nothing => pure ()
       byScc <- readIdTableOr mergedByCid app.closId SM.empty
       whenJustST (SM.lookup sid byScc) (\merged =>
         writeIdTable appReach aidx (reverse (SM.keys merged))))
 
-partitionDispatches : UIRModule -> List FnGraph -> List ResolvedFamily ->
-                      ST s (Either VerifyError (List FnGraph, List ResolvedFamily))
-partitionDispatches m originals families = do
-  let indexed = indexFrom 0 originals
-  ctx <- initFlowCtxST m indexed families
-  computeRetParamsST ctx indexed
-  forEachST indexed (buildFlowFnST ctx)
+partitionDispatches : UIRModule -> List ResolvedFamily -> ST s (Either VerifyError (UIRModule, List ResolvedFamily))
+partitionDispatches m families = do
+  ctx <- initFlowCtxST m families
+  computeRetParamsST ctx m
+  forEachST m.fns (buildFlowFnST ctx)
   appReach <- runClosureDfsST ctx
-  coalesceBySccST ctx indexed appReach
+  coalesceBySccST ctx m.fns appReach
   Nothing <- readSTRef ctx.failed | Just err => pure (Left err)
-  map Right (emitNarrowedDispatchesST ctx indexed families appReach)
+  map Right (emitNarrowedDispatchesST ctx m families appReach)
 
+-- The module that comes back has issued the ids of every lifted body and dispatcher.
 export
-collectPlan : UIRModule -> ST s (Either VerifyError (List FnGraph, List ResolvedFamily, List ResolvedFamily, Nat))
+collectPlan : UIRModule -> ST s (Either VerifyError (UIRModule, List ResolvedFamily, List ResolvedFamily, Nat))
 collectPlan m = do
   let start = foldl (\n, (sid, _) => max n (S sid)) 0 m.sums
+  supply <- newSTRef m.nextFn
   families <- newSTNatMap (length m.closures)
   forEachST (indexFrom 0 m.closures) (\(cid, sig) => do
-    let fam = MkResolvedFamily cid (start + cid) (dispatchNameFor cid) sig []
+    fn <- allotST supply
+    let fam = MkResolvedFamily cid (start + cid) fn (dispatchNameFor cid) sig []
     insertST families cid (Row fam 0 0))
   let sigs = slotsOf m.closures
       consumers = SM.fromList (mapMaybe (selector sigs) m.fns)
-  environments <- newSTTable (length m.fns)
+  environments <- newSTTable m.nextFn
   makers <- newSTRef SM.empty
-  Right prepared <- mapCheckedST (collectFn families environments makers) (indexFrom 0 m.fns)
+  Right prepared <- mapCheckedST (collectFn supply families environments makers) (indexFrom 0 m.fns)
     | Left e => pure (Left e)
   shapes <- readSTRef makers
-  Right originals <- mapCheckedST (resolveFn consumers shapes families environments) (indexFrom 0 prepared)
+  Right originals <- mapCheckedST (resolveFn consumers shapes families environments) prepared
     | Left e => pure (Left e)
   rows <- valuesNatMap families
+  end <- readSTRef supply
   let fams = map (\row => {sites $= reverse} row.family) rows
       totalCalls = foldl (\n, row => n + row.calls) 0 rows
+      issued = { fns := originals, nextFn := end } m
   ifST (totalCalls == 0)
-    (pure (Right (originals, fams, [], 0)))
+    (pure (Right (issued, fams, [], 0)))
     (map (map (\(dispatched, workers) => (dispatched, fams, workers, totalCalls)))
-         (partitionDispatches m originals fams))
+         (partitionDispatches issued fams))

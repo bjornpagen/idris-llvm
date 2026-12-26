@@ -316,7 +316,7 @@ rebuildST fg findNode findRegion ns rs trim = map (mapFst (ErrInFunction fg.fnNa
       label = orMissing ErrMissingRegion findRegion
   Right root <- label fg.root | Left err => pure (Left err)
   Right nodes <- move value label [] ns | Left err => pure (Left err)
-  map (map (MkFnGraph fg.fnName fg.retTy root nodes))
+  map (map (MkFnGraph fg.fnId fg.fnName fg.retTy root nodes))
       (revCheckedST (\r => trim r >>= renameRegion value label) [] rs)
   where
     move : Rename Definitions s -> Rename Regions s -> List UOpNode -> List Definition -> ST s (Either VerifyError (List UOpNode))

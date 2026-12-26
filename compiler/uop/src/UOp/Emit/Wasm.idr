@@ -119,10 +119,12 @@ roots e = e.arguments ++ case e.reply of
 
 signature : ModCtx s -> WireOp -> Either CompileError Exported
 signature ctx op = do
-  let name = if op.id == 0 then ctx.uir.entryName else libraryRoot op.id
-  Just sig <- pure (smLookup name ctx.fnSigByName)
-    | Nothing => refuse name RefMissingLibraryRoot
-  let params = sig.graph.params
+  let root = if op.id == 0 then Just ctx.uir.entry
+             else (.fnId) <$> find ((== libraryRoot op.id) . (.fnName)) ctx.uir.fns
+  Just sig <- pure (root >>= factAt ctx.fnSigs)
+    | Nothing => refuse (libraryRoot op.id) RefMissingLibraryRoot
+  let name = sig.graph.fnName
+      params = sig.graph.params
   True <- pure (length op.args == length params) | False => refuse name RefContractArityMismatch
   args <- traverse (uncurry (checkField ctx.layouts name)) (zip op.args (map fst params))
   result <- replyOf ctx.layouts sig.graph op.result op.failure
@@ -378,6 +380,7 @@ export
 emitWasm : UIRModule -> LayoutTable -> LlvmEmitOptions -> List Bits8 -> Either CompileError (List String)
 emitWasm m layouts opts contract = do
   (ops, defs) <- mapFst WasmContract (decodeRelease contract)
+  () <- mapFst BrokenGraph (distinctLabels m.fns)
   () <- traverse_ (\f => traverse_ (checkNode f.fnName) f.nodes) m.fns
   runST (\s => do
       ctx <- newModCtx {s} m layouts opts

@@ -112,33 +112,18 @@ collectBlockedSums mod demands = runST (\s => do
       _                      => pure ()))
   readSTRef blk)
 
--- Record which `(calleeName, paramIdx)` pairs receive at least one fresh `OpCon`.
-collectConInitSites : UIRModule -> SM.SortedMap Nat (List Ty) -> StrMap (SM.SortedMap Nat ())
-collectConInitSites mod singleMap = runST (\s => do
-  hits <- newSTRef {s} (the (StrMap (SM.SortedMap Nat ())) smEmpty)
+-- Record which parameters of each callee receive at least one fresh `OpCon`.
+collectConInitSites : UIRModule -> SM.SortedMap Nat (List Ty) -> ST s (STIdTable FnId s (SM.SortedMap Nat ()))
+collectConInitSites mod singleMap = do
+  hits <- newSTIdTable mod.nextFn SM.empty
   forEachST mod.fns (\fg => do
-    nm <- loadNodeTblST fg.nodes
-    forEachST fg.nodes (\nd => case directCall nd of
-      Nothing => pure ()
-      Just ct => scanArgs hits nm ct.callee 0 nd.src))
-  readSTRef hits)
-  where
-    markHit : STRef s (StrMap (SM.SortedMap Nat ())) -> String -> Nat -> ST s ()
-    markHit ref fnNm idx = modifySTRef ref (\m =>
-      let prev = fromMaybe SM.empty (smLookup fnNm m)
-      in smInsert fnNm (SM.insert idx () prev) m)
-
-    scanArgs : STRef s (StrMap (SM.SortedMap Nat ())) -> STMap UOpId s UOpNode -> String -> Nat -> List UOpId -> ST s ()
-    scanArgs _ _ _ _ [] = pure ()
-    scanArgs ref nm callee idx (u :: us) = do
-      mnd <- lookupST nm u
-      case mnd of
-        Just nd => case nd.instr of
-          InstCon sid 0 FreshCell =>
-            whenST (not (isStaticCell nd) && isJust (SM.lookup sid singleMap)) (markHit ref callee idx)
-          _ => pure ()
-        Nothing => pure ()
-      scanArgs ref nm callee (S idx) us
+    nodes <- loadNodeTblST fg.nodes
+    forEachST fg.nodes (\nd => whenJustST (directCall nd) (\ct =>
+      forEachST (indexFrom 0 nd.src) (\(idx, u) => whenJustST !(lookupST nodes u) (\arg => case arg.instr of
+        InstCon sid 0 FreshCell => whenST (not (isStaticCell arg) && isJust (SM.lookup sid singleMap))
+          (modifyIdTable hits ct.callee (SM.insert idx ()))
+        _ => pure ())))))
+  pure hits
 
 -- Verify that every use of parameter `arg` inside `fg` is strictly a field
 -- projection, tag read, or self-call forwarding at the exact same slot.
@@ -158,14 +143,14 @@ paramOnlyProjected fg slotIdx arg sid nFields = all checkNode fg.nodes
         (InstField fsid 0 fi, [x]) => x == arg.argId && fsid == sid && fi < nFields
         (InstTag, [x])             => x == arg.argId
         _ => case directCall nd of
-               Just ct => ct.callee == fg.fnName && selfUsesOnlyAtSlot 0 nd.src
+               Just ct => ct.callee == fg.fnId && selfUsesOnlyAtSlot 0 nd.src
                Nothing => False
 
 planFnSplitsST : OptNoteLog s -> Demands -> SM.SortedMap Nat (List Ty) ->
-                 SM.SortedMap Nat () -> StrMap (SM.SortedMap Nat ()) ->
+                 SM.SortedMap Nat () -> STIdTable FnId s (SM.SortedMap Nat ()) ->
                  FnGraph -> ST s (Maybe FnSplitPlan)
 planFnSplitsST noteLog demands singleMap blocked conInits fg =
-  if not (privateBoundary demands fg.fnName) || isGpuKernelFn fg || hasUniqueSumParam fg
+  if not (privateBoundary demands fg.fnId) || isGpuKernelFn fg || hasUniqueSumParam fg
     then pure Nothing
     else case fastRootRegion fg of
       Nothing => pure Nothing
@@ -173,7 +158,7 @@ planFnSplitsST noteLog demands singleMap blocked conInits fg =
         if not (any (\a => case a.argTy of TSum sid => isJust (SM.lookup sid singleMap); _ => False) root.args)
           then pure Nothing
           else do
-            let fnInits = fromMaybe SM.empty (smLookup fg.fnName conInits)
+            fnInits <- fromMaybe SM.empty <$> readIdTable conInits fg.fnId
             (plan, _, anySplit) <- go fnInits 0 (length root.args) False root.args
             pure (if anySplit then Just (MkFnSplitPlan (length root.args) plan) else Nothing)
   where
@@ -218,12 +203,10 @@ planFnSplitsST noteLog demands singleMap blocked conInits fg =
 
 -- Rewrite a function's own root parameters and projections according to its plan,
 -- plus all outgoing direct calls whose targets are in `plans`.
-rewriteFnWithSplitsST : StrMap FnSplitPlan -> STRef s Nat -> FnGraph -> ST s FnGraph
+rewriteFnWithSplitsST : STMap FnId s FnSplitPlan -> STRef s Nat -> FnGraph -> ST s FnGraph
 rewriteFnWithSplitsST plans callsRef fg = do
-  let myPlan = smLookup fg.fnName plans
-      callsAny = any (\nd => case directCall nd of
-                               Just ct => isJust (smLookup ct.callee plans)
-                               Nothing => False) fg.nodes
+  myPlan <- lookupST plans fg.fnId
+  callsAny <- anyListST (\nd => maybe (pure False) (containsST plans . (.callee)) (directCall nd)) fg.nodes
   if isNothing myPlan && not callsAny
     then pure fg
     else do
@@ -306,7 +289,7 @@ rewriteFnWithSplitsST plans callsRef fg = do
         expandCallArgs _ _ us = pure (us, [])
     forEachST fg.nodes (\nd => case directCall nd of
       Nothing => pure ()
-      Just ct => case smLookup ct.callee plans of
+      Just ct => case !(lookupST plans ct.callee) of
         Nothing => pure ()
         Just pl => whenST (length nd.src == pl.origArity) $ do
           (newSrc, pre) <- expandCallArgs nd.home pl.splits nd.src
@@ -363,17 +346,16 @@ runScalarSplitRound noteCfg mod =
      else
        let demands = observeCalls mod
            blocked = collectBlockedSums mod demands
-           conInits = collectConInitSites mod singleMap
        in runST (\s => do
             noteLog <- newOptNoteLog {s} noteCfg
-            plansRef <- newSTRef (the (StrMap FnSplitPlan) smEmpty)
+            conInits <- collectConInitSites mod singleMap
+            plans <- newSTTable mod.nextFn
             paramsRef <- newSTRef (the Nat 0)
             forEachST mod.fns (\fg => do
               mPl <- planFnSplitsST noteLog demands singleMap blocked conInits fg
               whenJustST mPl (\pl => do
-                modifySTRef plansRef (smInsert fg.fnName pl)
+                insertST plans fg.fnId pl
                 modifySTRef paramsRef (+ length (filter isSplitParam pl.splits))))
-            plans <- readSTRef plansRef
             pCnt <- readSTRef paramsRef
             notes <- readOptNotesST noteLog
             if pCnt == 0

@@ -6,8 +6,8 @@ module UOp.Pass.Demand
 
 import Data.Maybe
 import Data.Nat
-import Data.So
 import Data.SortedMap as SM
+import Data.SortedSet
 import Data.String
 import Linear.ST
 import UOp.Arena
@@ -41,12 +41,12 @@ visitCalls scope f act = forEachST f.regions (\r => scan (r.term :: reverse r.st
     scan : List UOpId -> ST s ()
     scan [] = pure ()
     scan (u :: rest) = whenJustST !(lookupST scope.nodes u) (\n => whenST (isCallNode n) (act n rest)) >> scan rest
-export singleProducer : CallScope s -> UOpNode -> UOpId -> ST s (Maybe (UOpNode, String))
+export singleProducer : CallScope s -> UOpNode -> UOpId -> ST s (Maybe (UOpNode, FnId))
 singleProducer scope site u = do
   Just first <- lookupST scope.nodes u | Nothing => pure Nothing
-  InstCall name <- pure first.instr | _ => pure Nothing
+  InstCall fn <- pure first.instr | _ => pure Nothing
   Just 1 <- readIdTable scope.uses u | _ => pure Nothing
-  pure (if first.home == site.home then Just (first, name) else Nothing)
+  pure (if first.home == site.home then Just (first, fn) else Nothing)
 public export
 record CallEdits (0 s : Type) where
   constructor Revisions
@@ -68,56 +68,41 @@ editedCalls edits f = do
 record Uses where
   constructor Seen
   outside : Nat
-  defined, fixed, observesReturn : Bool
+  fixed, observesReturn : Bool
 
-export data Demands = Observed UIRModule (StrMap Uses)
+-- A function without a row counts as called from outside the module.
+export data Demands = Observed UIRModule (FnFacts Uses)
 export demandProgram : Demands -> UIRModule
 demandProgram (Observed m _) = m
-export externalCalls : Demands -> String -> Nat
-externalCalls (Observed _ uses) name = maybe 0 (.outside) (smLookup name uses)
-export privateBoundary : Demands -> String -> Bool
-privateBoundary (Observed _ uses) name = case smLookup name uses of Just (Seen _ True False _) => True; _ => False
-export canInferBorrow : Demands -> String -> Bool
+usesOf : Demands -> FnId -> Uses
+usesOf (Observed _ uses) = factAt uses
+export externalCalls : Demands -> FnId -> Nat
+externalCalls d fn = (usesOf d fn).outside
+export privateBoundary : Demands -> FnId -> Bool
+privateBoundary d fn = not (usesOf d fn).fixed
+export canInferBorrow : Demands -> FnId -> Bool
 canInferBorrow = privateBoundary
-export canStripParams : Demands -> String -> Bool
-canStripParams (Observed _ uses) name = case smLookup name uses of Just (Seen (S _) True False _) => True; _ => False
+export canStripParams : Demands -> FnId -> Bool
+canStripParams d fn = privateBoundary d fn && externalCalls d fn /= 0
 export uniqueSumArg : BlockArg -> Bool
 uniqueSumArg (MkBlockArg _ (TSum _) Unique) = True
 uniqueSumArg _ = False
 export hasUniqueSumParam : FnGraph -> Bool
 hasUniqueSumParam g = not (isUniqueIdentityFn g) && any (any uniqueSumArg . (.args)) g.regions
-export soleConsumer : Demands -> String -> Bool
-soleConsumer (Observed _ uses) name = case smLookup name uses of Just (Seen 1 True False False) => True; _ => False
-export symbolAvailable : Demands -> String -> Bool
-symbolAvailable (Observed m uses) name = name /= "" && name /= m.entryName && name /= "idris_main" && not (isLibraryRoot name) && isNothing (smLookup name uses)
-public export exposedRoot : String -> FnGraph -> Bool
-exposedRoot entry f = f.fnName == entry || f.fnName == "idris_main" || isLibraryRoot f.fnName || isGpuKernelFn f
+export soleConsumer : Demands -> FnId -> Bool
+soleConsumer d fn = let uses = usesOf d fn in uses.outside == 1 && not (uses.fixed || uses.observesReturn)
 
 export observeCalls : UIRModule -> Demands
-observeCalls m =
-  let (found, _, _, uses) = foldl visit (False, the Bits64 0, the Bits64 0, smEmpty) m.fns
-  in Observed m (if found then uses else foldl (\acc, f => pin True f.fnName acc) uses m.fns)
-  where
-    combineUses : Uses -> Uses -> Uses
-    combineUses a b = Seen (a.outside + b.outside) (a.defined || b.defined) (a.fixed || b.fixed) (a.observesReturn || b.observesReturn)
-    pin : Bool -> String -> StrMap Uses -> StrMap Uses
-    pin def name = smInsertWith combineUses name (Seen 0 def True True)
-    recordUse : String -> (Bool, Bits64, Bits64, StrMap Uses) -> UOpNode -> (Bool, Bits64, Bits64, StrMap Uses)
-    recordUse owner (g, lo, hi, acc) n = case n.instr of
-      InstCall name => (g, lo, hi, smInsertWith combineUses name (if owner == name then Seen 0 False False True else Seen 1 False False False) acc)
-      InstTailCall name => (g, lo, hi, if owner == name then acc else smInsertWith combineUses name (Seen 1 False False True) acc)
-      InstExtCall (BuiltinCall bs) => let c = symCode bs in
-        if c < 64 then let b = prim__shl_Bits64 1 (cast c) in if prim__and_Bits64 lo b /= 0 then (g, lo, hi, acc) else (g, prim__or_Bits64 lo b, hi, pin False (symName bs) acc)
-        else if c < 128 then let b = prim__shl_Bits64 1 (cast (c - 64)) in if prim__and_Bits64 hi b /= 0 then (g, lo, hi, acc) else (g, lo, prim__or_Bits64 hi b, pin False (symName bs) acc)
-        else (g, lo, hi, pin False (symName bs) acc)
-      InstExtCall target => (g, lo, hi, pin False (externalName target) acc)
-      InstRange AxisGlobal _ => (True, lo, hi, acc)
-      _ => (g, lo, hi, acc)
-    visit : (Bool, Bits64, Bits64, StrMap Uses) -> FnGraph -> (Bool, Bits64, Bits64, StrMap Uses)
-    visit (found, lo, hi, acc) f =
-      let (gpu, lo1, hi1, acc1) = foldl (recordUse f.fnName) (False, lo, hi, acc) f.nodes
-          exp = f.fnName == m.entryName || f.fnName == "idris_main" || isLibraryRoot f.fnName || gpu
-      in (found || (m.entryName /= "" && f.fnName == m.entryName), lo1, hi1, smInsertWith combineUses f.fnName (Seen 0 True exp exp) acc1)
+observeCalls m = runST (\s => do
+  uses <- newSTIdTable {s} m.nextFn (Seen 0 False False)
+  forEachST m.fns (\f => do
+    whenST (exposedRoot m.entry f) (modifyIdTable uses f.fnId { fixed := True, observesReturn := True })
+    forEachST f.nodes (\n => case n.instr of
+      InstCall fn => modifyIdTable uses fn (if fn == f.fnId then { observesReturn := True } else { outside $= S })
+      InstTailCall fn => unlessST (fn == f.fnId) (modifyIdTable uses fn { outside $= S, observesReturn := True })
+      _ => pure ()))
+  rows <- mapListST (\f => map (f.fnId,) (readIdTable uses f.fnId)) m.fns
+  pure (Observed m (factsFrom (Seen 0 True True) m.nextFn (mapMaybe (\(fn, row) => map (fn,) row) rows))))
 
 -- Acyclic single-constructor newtype unboxing.
 record WrapperInfo where
@@ -178,7 +163,7 @@ wrapperSafe ins = elem (instructionOp ins)
 
 checkWrapperUsesST : STRef s Wrappers -> STRef s (List Nat) -> Demands -> FnGraph -> ST s ()
 checkWrapperUsesST tbl pinnedRef d fg = do
-  unlessST (canInferBorrow d fg.fnName) $
+  unlessST (canInferBorrow d fg.fnId) $
     modifySTRef pinnedRef (collectSumIds fg.retTy (collectSumIdsList (map fst fg.params) []) ++)
   unlessST (isUniqueIdentityFn fg) $ forEachST fg.regions (\r => forEachST r.args (\a =>
     whenST (a.argMode == Unique) $ case a.argTy of TSum sid => modifySTRef tbl (SM.delete sid); _ => pure ()))
@@ -273,7 +258,7 @@ strictlyDecreases fg = maybe False checkRoot (fastRootRegion fg)
     checkRoot root =
       let nMap = SM.fromList (map (\n => (n.nodeId, n)) fg.nodes); rMap = SM.fromList (map (\r => (r.rgnId, r)) fg.regions)
           nLim = S (length fg.nodes); rLim = S (length fg.regions)
-          selfCalls = filter (\n => maybe False ((== fg.fnName) . (.callee)) (directCall n)) fg.nodes
+          selfCalls = filter (\n => maybe False ((== fg.fnId) . (.callee)) (directCall n)) fg.nodes
           isZBig = \u => maybe False (\n => n.instr == InstConst (CBig 0)) (SM.lookup u nMap)
           isZInt = \u => maybe False (\n => case n.instr of InstConst (CBits _ _ 0) => True; _ => False) (SM.lookup u nMap)
           cmpZ = \tgt, u => maybe False (\n => n.instr == InstExtCall (BuiltinCall SymBigCmp) && case n.src of
@@ -291,67 +276,46 @@ strictlyDecreases fg = maybe False checkRoot (fastRootRegion fg)
             _ => False
       in not (null selfCalls) && any (uncurry okArg) (zip [0 .. length root.args] root.args)
 
-export indexFnsST : Nat -> List FnGraph -> ST s (STTable s FnGraph, StrMap Nat)
-indexFnsST n fs = do
-  tbl <- newSTTable n
-  (_, names) <- foldListST (\(i, acc), f => insertST tbl i f >> pure (S i, smInsert f.fnName i acc)) (0, smEmpty) fs
-  pure (tbl, names)
-
--- Count every call occurrence, including tail calls inside nested regions.
-export targetsST : StrMap Nat -> List UOpNode -> (Nat -> ST s ()) -> ST s ()
-targetsST names ns visit = forEachST ns (\n => whenJustST (directCall n >>= (\ct => smLookup ct.callee names)) visit)
-
--- Inventory- and bounds-indexed peer slot; erased proof compiles to a bare Nat.
-record FnSlot (0 fs : List FnGraph) (0 n : Nat) where
-  constructor MkFnSlot
-  slot : Nat
-  0 inBounds : LT slot n
-data CallEdge : (0 fs : List FnGraph) -> (0 n : Nat) -> Type where
-  MissingCall, SelfCall : CallEdge fs n
-  PeerCall : FnSlot fs n -> CallEdge fs n
 data FnStatus = FnUnsafe | FnTrivial | FnReusable
-data WorkerName = NameTaken | NameFresh String
-record FnSummary (0 fs : List FnGraph) (0 n : Nat) where
+record FnSummary where
   constructor MkFnSummary
-  peers : List (FnSlot fs n)
-  directCalls : List (UOpId, FnSlot fs n)
+  peers : List FnId
+  directCalls : List (UOpId, FnId)
   hasSelf, hasNonPure, hasBar, nonTriv : Bool
-slotOf : {0 fs : List FnGraph} -> (n : Nat) -> Nat -> Maybe (FnSlot fs n)
-slotOf n i = case choose (i < n) of Left lt => Just (MkFnSlot i (ltOpReflectsLT i n lt)); Right _ => Nothing
-indexInventoryST : (n : Nat) -> (fs : List FnGraph) -> (0 _ : length fs = n) -> ST s (STArray s n FnGraph, StrMap (FnSlot fs n), List (FnSlot fs n))
-indexInventoryST n fs lenEq = newSTArray n (MkFnGraph "" TUnit rootId [] []) >>= (\arr => go arr 0 fs lenEq smEmpty []) where
-  go : STArray s n FnGraph -> (i : Nat) -> (xs : List FnGraph) -> (0 ok : i + length xs = n) -> StrMap (FnSlot fs n) -> List (FnSlot fs n) -> ST s (STArray s n FnGraph, StrMap (FnSlot fs n), List (FnSlot fs n))
-  go a _ [] _ m sl = pure (a, m, reverse sl)
-  go a i (f :: xs) eq m sl = let 0 nxt = trans (plusSuccRightSucc i (length xs)) eq in let s = MkFnSlot i (replace {p = LTE (S i)} nxt (lteAddRight (S i))) in
-    writeSTArray a s.slot {ok = s.inBounds} f >> go a (S i) xs nxt (smInsert f.fnName s m) (s :: sl)
+Statuses : Type -> Type
+Statuses s = STIdTable FnId s FnStatus
+statusOf : Statuses s -> FnId -> ST s FnStatus
+statusOf status fn = fromMaybe FnUnsafe <$> readIdTable status fn
+isSafe : Statuses s -> FnId -> ST s Bool
+isSafe status fn = map (\case FnUnsafe => False; FnTrivial => True; FnReusable => True) (statusOf status fn)
 
-reuseDominatedFnST : STArray s n FnStatus -> FnSummary fs n -> FnGraph -> ST s (Either VerifyError (FnGraph, Maybe (STSet UOpId s)))
+reuseDominatedFnST : Statuses s -> FnSummary -> FnGraph -> ST s (Either VerifyError (FnGraph, Maybe (STSet UOpId s)))
 reuseDominatedFnST status sm fg = do
-  safeCalls@(_ :: _ :: _) <- ifST (case sm.directCalls of _ :: _ :: _ => True; _ => False) (filterListST (\(_, d) => map (\case FnUnsafe => False; _ => True) (readSTArray status d.slot {ok = d.inBounds})) sm.directCalls) (pure []) | _ => pure (Right (fg, Nothing))
+  safeCalls@(_ :: _ :: _) <- ifST (case sm.directCalls of _ :: _ :: _ => True; _ => False) (filterListST (isSafe status . snd) sm.directCalls) (pure []) | _ => pure (Right (fg, Nothing))
   let cap = definitionCapacity fg; rLim = S (length fg.regions)
-  nTbl <- loadNodeTblST fg.nodes; rTbl <- loadRgnTblST fg.regions; subst <- newSTTable cap; removed <- newSTBitSet cap; reuseCallee <- newSTTable cap
-  forEachST safeCalls (\(u, d) => insertST reuseCallee u d)
+  nTbl <- loadNodeTblST fg.nodes; rTbl <- loadRgnTblST fg.regions; subst <- newSTTable cap; removed <- newSTBitSet cap; reusable <- newSTBitSet cap
+  forEachST safeCalls (setBitST reusable . fst)
   let argKey : UOpId -> ST s (Either UOpId ConstVal)
       argKey u = resolveSubstST cap.size subst u >>= (\ru => pure $ maybe (Left ru) (\nd => case nd.instr of InstConst cv => Right cv; _ => Left ru) !(lookupST nTbl ru))
       noBarrierSub : Nat -> RegionId -> ST s Bool
       noBarrierSub Z _ = pure False
       noBarrierSub (S k) rid = maybe (pure False) (\rn =>
-        ifST !(allListST (\u => maybe (pure False) (\nd => case nd.instr of InstCall _ => containsST reuseCallee u; ins => pure (not (isDemandBarrier ins))) !(lookupST nTbl u)) rn.stmts)
+        ifST !(allListST (\u => maybe (pure False) (\nd => case nd.instr of InstCall _ => testBitST reusable u; ins => pure (not (isDemandBarrier ins))) !(lookupST nTbl u)) rn.stmts)
           (ifST !(allListST (noBarrierSub k) (map snd rn.decls))
             (maybe (pure False) (\tn => case tn.instr of InstSwitch arms defR => allListST (noBarrierSub k) (defR :: map snd arms); ins => pure (not (isDemandBarrier ins))) !(lookupST nTbl rn.term))
             (pure False)) (pure False)) !(lookupST rTbl rid)
-      walk : Nat -> RegionId -> List ((Nat, List (Either UOpId ConstVal), Ty), UOpId) -> ST s ()
+      walk : Nat -> RegionId -> List ((FnId, List (Either UOpId ConstVal), Ty), UOpId) -> ST s ()
       walk Z _ _ = pure ()
       walk (S k) rid avail0 = whenJustST !(lookupST rTbl rid) (\rn => do
         Right items <- pure (orderedSpine rn) | Left _ => pure ()
         (avEnd, declsRev) <- foldListST (\(av, ds), it => case it of
           Declare c => pure (av, c :: ds)
           Execute u => maybe (pure (av, ds)) (\nd => case nd.instr of
-            InstCall _ => maybe (pure ([], ds)) (\callee : FnSlot fs n => do
-              ks <- mapListST argKey nd.src; let key = (callee.slot, ks, nd.ty)
+            InstCall fn => ifST (not !(testBitST reusable u)) (pure ([], ds)) $ do
+              ks <- mapListST argKey nd.src; let key = (fn, ks, nd.ty)
               case lookup key av of
                 Just prev => insertST subst u prev >> setBitST removed u >> pure (av, ds)
-                Nothing => pure ((key, u) :: av, ds)) !(lookupST reuseCallee u)
+                Nothing => pure ((key, u) :: av, ds)
             ins => forEachST (childRegionsOfNode nd) (\c => walk k c []) >> pure (if isDemandBarrier ins then [] else av, ds)) !(lookupST nTbl u))
           (if isIsolatedKind rn.kind then [] else avail0, []) items
         let decls = reverse declsRev
@@ -366,15 +330,16 @@ reuseDominatedFnST status sm fg = do
     nds <- mapListST (\nd => map (withNodeSrc nd) (remapSrcM (resolveSubstST cap.size subst) nd.src)) fg.nodes
     map (map (\fg1 => (fg1, Just removed))) (compactFnGraphCheckedST ({ nodes := nds } fg) removed !(newSTBitSet (regionCapacity fg)) (\_ => pure False))
 
-shareSelfRecST : (Ty -> Bool) -> STArray s n FnStatus -> (String -> WorkerName) -> FnSlot fs n -> FnSummary fs n -> FnGraph -> Maybe (STSet UOpId s) -> ST s (Either VerifyError (FnGraph, Maybe FnGraph))
-shareSelfRecST safe status checkName self sm fg mRemoved = do
-  let skip = pureST {s} (the (Either VerifyError (FnGraph, Maybe FnGraph)) (Right (fg, Nothing)))
+shareSelfRecST : (Ty -> Bool) -> Statuses s -> STRef s (SortedSet String) -> STRef s (Bound Functions) -> STVec s FnGraph -> FnSummary -> FnGraph ->
+                 Maybe (STSet UOpId s) -> ST s (Either VerifyError FnGraph)
+shareSelfRecST safe status labels next workers sm fg mRemoved = do
+  let skip = pureST {s} (the (Either VerifyError FnGraph) (Right fg)); label = fg.fnName ++ "__d"
   Just root <- pure (if sm.hasSelf && not sm.hasBar && not (isSuffixOf "__d" fg.fnName) && not (hasUniqueSumParam fg) && acyclicTransfers fg
     then fastRootRegion fg >>= (\r => if any (\a => a.argMode == Unique || isStrictlyLinearTy a.argTy) r.args then Nothing else Just r) else Nothing) | Nothing => skip
-  (True, True) <- foldListST (\(ok, r), d => map (\case FnUnsafe => (False, r); FnTrivial => (ok, r); FnReusable => (ok, True)) (readSTArray status d.slot {ok = d.inBounds})) (True, False) sm.peers | _ => skip
+  (True, True) <- foldListST (\(ok, r), d => map (\case FnUnsafe => (False, r); FnTrivial => (ok, r); FnReusable => (ok, True)) (statusOf status d)) (True, False) sm.peers | _ => skip
   callReus <- foldListST (\acc, (u, d) => ifST !(maybe (pure False) (\rm => testBitST rm u) mRemoved) (pure acc)
-    (map (\s => (case s of FnReusable => d.slot /= self.slot; _ => False) :: acc) (readSTArray status d.slot {ok = d.inBounds}))) [] sm.directCalls
-  let isSelf = \n => maybe False ((== fg.fnName) . (.callee)) (directCall n); selfCalls = filter isSelf fg.nodes
+    (map (\s => (case s of FnReusable => d /= fg.fnId; FnTrivial => False; FnUnsafe => False) :: acc) (statusOf status d))) [] sm.directCalls
+  let isSelf = \n => maybe False ((== fg.fnId) . (.callee)) (directCall n); selfCalls = filter isSelf fg.nodes
       nMap = SM.fromList (map (\n => (n.nodeId, n)) fg.nodes); rMap = SM.fromList (map (\r => (r.rgnId, r)) fg.regions)
       rLim = S (length fg.regions); nLim = S (length fg.nodes)
       invIds = mapMaybe (\(k, a) => if all (\sc => nthList k sc.src == Just a.argId) selfCalls then Just a.argId else Nothing) (zip [0 .. length root.args] root.args)
@@ -396,64 +361,63 @@ shareSelfRecST safe status checkName self sm fg mRemoved = do
         _ => pick ns (ok :: cs)
       pick _ _ = Nothing
   Just (c, mJoin) <- pure (pick fg.nodes callReus) | Nothing => skip
-  NameFresh wName <- pure (checkName (fg.fnName ++ "__d")) | NameTaken => skip
-  let (extra, wCap) = allot (definitionCapacity fg); retarget = \v, nd => if isSelf nd then retargetCall nd wName (nd.src ++ [v]) else nd
+  used <- readSTRef labels
+  let False = isLibraryRoot label || contains label used | True => skip
+  writeSTRef labels (insert label used); writer <- allotST next
+  let (extra, wCap) = allot (definitionCapacity fg); retarget = \v, nd => if isSelf nd then retargetCall nd writer (nd.src ++ [v]) else nd
       wNodes = map (\nd => let n1 = retarget extra nd in withNodeSrc n1 (remapSrc (\u => if u == c.nodeId then extra else u) n1.src)) fg.nodes
       wRgns = map (\r => if r.rgnId == fg.root then { args $= (++ [MkBlockArg extra c.ty Owned]) } r else r) fg.regions
   wRm <- newSTBitSet wCap; setBitST wRm c.nodeId
-  Right worker <- compactFnGraphCheckedST (MkFnGraph wName fg.retTy fg.root wNodes wRgns) wRm !(newSTBitSet (regionCapacity fg)) (\_ => pure False) | Left err => pure (Left err)
+  Right worker <- compactFnGraphCheckedST (MkFnGraph writer label fg.retTy fg.root wNodes wRgns) wRm !(newSTBitSet (regionCapacity fg)) (\_ => pure False) | Left err => pure (Left err)
+  _ <- pushSTVec workers worker
   case mJoin of
-    Nothing => pure (Right ({ nodes $= map (\nd => if isSelf nd && domSelf c nd then retarget c.nodeId nd else nd) } fg, Just worker))
+    Nothing => pure (Right ({ nodes $= map (\nd => if isSelf nd && domSelf c nd then retarget c.nodeId nd else nd) } fg))
     Just (jr, jArgs) => do
       let jNodes = filter (\n => n.home == jr.rgnId) fg.nodes
           (idMap, end) = foldl (\(m, nxt), nd => let (u, rest) = allot nxt in (SM.insert nd.nodeId u m, rest)) (SM.fromList (zip (map argId jr.args) jArgs), definitionCapacity fg) jNodes
           sub = \u => fromMaybe u (SM.lookup u idMap)
-          cloned = map (\nd => let nd' = relabelNode (sub nd.nodeId) c.home nd (remapSrc sub nd.src) in if isSelf nd then retargetCall nd' wName (nd'.src ++ [c.nodeId]) else nd') jNodes
+          cloned = map (\nd => let nd' = relabelNode (sub nd.nodeId) c.home nd (remapSrc sub nd.src) in if isSelf nd then retargetCall nd' writer (nd'.src ++ [c.nodeId]) else nd') jNodes
           fgRgns = map (\r => if r.rgnId == c.home then { stmts $= (++ map sub jr.stmts), term := sub jr.term } r else r) fg.regions
       Just home <- pure (SM.lookup c.home rMap) | Nothing => pure (Left (ErrMissingRegion c.home))
       rmE <- newSTBitSet end; setBitST rmE home.term
-      map (map (\fg1 => (fg1, Just worker))) (compactFnGraphCheckedST ({ nodes := fg.nodes ++ cloned, regions := fgRgns } fg) rmE !(newSTBitSet (regionCapacity fg)) (\_ => pure False))
+      compactFnGraphCheckedST ({ nodes := fg.nodes ++ cloned, regions := fgRgns } fg) rmE !(newSTBitSet (regionCapacity fg)) (\_ => pure False)
 
 runDemand : UIRModule -> Either VerifyError Demands
-runDemand m0 with (length m0.fns) proof lenEq
-  _ | n = do
-    m1 <- if n == 0 then Right m0 else runST (\s => do
-      let noSm = MkFnSummary {fs = m0.fns, n} [] [] False False False False
-      (arr, fnIdx, slots) <- indexInventoryST {s} n m0.fns lenEq
-      adj <- newSTIdTable n (the (List Nat) []); seenPeer <- newSTArray n (the Nat 0); sums <- newSTArray n noSm
-      forEachST slots (\self => do
-        fg <- readSTArray arr self.slot {ok = self.inBounds}
-        (gpu, sm) <- foldListST (\(g, sm), nd => case directCall nd of
-          Just ct => let add = \d : FnSlot m0.fns n => case ct.kind of DirectCall => ((nd.nodeId, d) ::); TailCall => id in
-            case (if ct.callee == fg.fnName then SelfCall else maybe MissingCall PeerCall (smLookup ct.callee fnIdx)) of
-              MissingCall => pure (g, { nonTriv := True, hasNonPure := True, hasBar := True } sm)
-              SelfCall => pure (g, { nonTriv := True, hasSelf := True, directCalls $= add self } sm)
-              PeerCall d => let s1 = { nonTriv := True, directCalls $= add d } sm in
-                ifST (!(readSTArray seenPeer d.slot {ok = d.inBounds}) == S self.slot) (pure (g, s1)) (writeSTArray seenPeer d.slot {ok = d.inBounds} (S self.slot) >> pure (g, { peers $= (d ::) } s1))
-          Nothing => pure (g || (case nd.instr of InstRange AxisGlobal _ => True; _ => False),
-            { nonTriv $= (|| instructionOp nd.instr == OpSwitch), hasNonPure $= (|| not (isPureImmInstr nd.instr)), hasBar $= (|| isDemandBarrier nd.instr) } sm)) (False, noSm) fg.nodes
-        writeIdTable adj self.slot (map (.slot) sm.peers); writeSTArray sums self.slot {ok = self.inBounds} ({ directCalls := if gpu then [] else sm.directCalls } sm))
+runDemand m0 = do
+    m1 <- runST (\s => do
+      let noSm = MkFnSummary [] [] False False False False
+      adj <- newSTIdTable {s} m0.nextFn (the (List FnId) []); lastCaller <- newSTIdTable m0.nextFn (the (Maybe FnId) Nothing); sums <- newSTIdTable m0.nextFn noSm
+      forEachST m0.fns (\fg => do
+        let self = fg.fnId
+        sm <- foldListST (\sm, nd => case directCall nd of
+          Just ct =>
+            let s0 = { nonTriv := True, directCalls $= case ct.kind of DirectCall => ((nd.nodeId, ct.callee) ::); TailCall => id } sm
+            in if ct.callee == self then pure ({ hasSelf := True } s0) else do
+              known <- readIdTable lastCaller ct.callee
+              ifST (known == Just (Just self)) (pure s0)
+                (writeIdTable lastCaller ct.callee (Just self) >> pure ({ peers $= (ct.callee ::) } s0))
+          Nothing => pure
+            ({ nonTriv $= (|| instructionOp nd.instr == OpSwitch), hasNonPure $= (|| not (isPureImmInstr nd.instr)), hasBar $= (|| isDemandBarrier nd.instr) } sm)) noSm fg.nodes
+        writeIdTable adj self sm.peers; writeIdTable sums self (if isGpuKernelFn fg then { directCalls := [] } sm else sm))
       good <- filterListST !(closedSumsST reuseDeps (moduleTypeEnv m0) []) (map fst m0.sums)
       let keys = ranks id good; safe = reusableValTy (\sid => isJust (lookupKey sid keys))
-      comps <- strongComponentsST adj; status <- newSTArray n FnUnsafe; anySafe <- newSTRef False; anyReus <- newSTRef False
+      comps <- idComponentsST adj; status <- newSTIdTable m0.nextFn FnUnsafe; anySafe <- newSTRef False; anyReus <- newSTRef False
+      bodies <- indexFnsST m0
       forEachST comps (\comp => case comp of
-        [i] => whenJustST (slotOf {fs = m0.fns} n i) (\self => do
-          fg <- readSTArray arr self.slot {ok = self.inBounds}; sm <- readSTArray sums self.slot {ok = self.inBounds}
+        [self] => whenJustST !(lookupST bodies self) (\fg => whenJustST !(readIdTable sums self) (\sm =>
           whenST (not sm.hasNonPure && safe fg.retTy && all (all (\a => a.argMode /= Unique && safe a.argTy) . (.args)) fg.regions && acyclicTransfers fg) $
-            whenST (!(allListST (\d => map (\case FnUnsafe => False; _ => True) (readSTArray status d.slot {ok = d.inBounds})) sm.peers) && (not sm.hasSelf || strictlyDecreases fg))
-              (writeSTArray status self.slot {ok = self.inBounds} (if sm.nonTriv then FnReusable else FnTrivial) >> writeSTRef anySafe True >> whenST sm.nonTriv (writeSTRef anyReus True)))
+            whenST (!(allListST (isSafe status) sm.peers) && (not sm.hasSelf || strictlyDecreases fg))
+              (writeIdTable status self (if sm.nonTriv then FnReusable else FnTrivial) >> writeSTRef anySafe True >> whenST sm.nonTriv (writeSTRef anyReus True))))
         _ => pure ())
       ifST (not !(readSTRef anySafe)) (pure (Right m0)) $ do
         hasReus <- readSTRef anyReus
-        let checkName = \ws, nm => if nm /= "" && nm /= m0.entryName && nm /= "idris_main" && not (isLibraryRoot nm) && isNothing (smLookup nm fnIdx) && isNothing (smLookup nm ws) then NameFresh nm else NameTaken
-        res <- foldListST (\st, self => case st of
-          Left err => pure (Left err)
-          Right (acc, extra, ws) => do
-            fg <- readSTArray arr self.slot {ok = self.inBounds}; sm <- readSTArray sums self.slot {ok = self.inBounds}
-            Right (fg1, mRm) <- reuseDominatedFnST status sm fg | Left err => pure (Left err)
-            Right (fg2, mw) <- ifST (sm.hasSelf && hasReus) (shareSelfRecST safe status (checkName ws) self sm fg1 mRm) (pure (Right (fg1, Nothing))) | Left err => pure (Left err)
-            pure (Right (fg2 :: acc, maybe extra (:: extra) mw, maybe ws (\w => smInsert w.fnName () ws) mw))) (Right (the (List FnGraph) [], the (List FnGraph) [], the (StrMap ()) smEmpty)) slots
-        pure (map (\(acc, extra, _) => { fns := reverse acc ++ reverse extra } m0) res))
+        labels <- newSTRef (moduleLabels m0); next <- newSTRef m0.nextFn; workers <- newSTVec 4
+        res <- mapCheckedST (\fg => do
+          sm <- fromMaybe noSm <$> readIdTable sums fg.fnId
+          Right (fg1, mRm) <- reuseDominatedFnST status sm fg | Left err => pure (Left err)
+          ifST (sm.hasSelf && hasReus) (shareSelfRecST safe status labels next workers sm fg1 mRm) (pure (Right fg1))) m0.fns
+        extra <- toListSTVec workers; end <- readSTRef next
+        pure (map (\fns => { fns := fns ++ extra, nextFn := end } m0) res))
     let d@(Observed _ uses) = observeCalls m1
         zSums = SM.fromList (mapMaybe (\(sid, cs) => case cs of [[]] => Just (sid, ()); _ => Nothing) m1.sums)
     case mapMaybe (newtypeCandidate zSums) m1.sums of

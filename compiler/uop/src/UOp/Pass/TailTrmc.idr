@@ -18,6 +18,7 @@ module UOp.Pass.TailTrmc
 
 import Data.List
 import Data.Maybe
+import Data.SortedSet
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
@@ -48,10 +49,10 @@ data TrmcPlan
   = TrmcSingleLoop  FnGraph
   | TrmcSplitWorker FnGraph FnGraph
 
-destination : LayoutTable -> String -> Ty -> Nat -> UOpId -> List (UOpId, UOpId) -> UOpNode -> UOpNode -> Maybe TrmcArm
-destination layouts name ty arity top pDrops call con = do
+destination : LayoutTable -> FnId -> Ty -> Nat -> UOpId -> List (UOpId, UOpId) -> UOpNode -> UOpNode -> Maybe TrmcArm
+destination layouts self ty arity top pDrops call con = do
   InstCall callee <- Just call.instr | _ => Nothing
-  _ <- guard (callee == name && call.ty == ty && length call.src == arity)
+  _ <- guard (callee == self && call.ty == ty && length call.src == arity)
   case (con.instr, con.src) of
     (InstCon sid cid FreshCell, fields) => do
       _ <- guard (con.ty == TSum sid)
@@ -104,7 +105,7 @@ findArm layouts arena uses arity rn = do
           Nothing => if u == top && n.ty == arena.retTy
                        then walk top (Just n) pDrops us else pure Nothing
           Just parent => case n.instr of
-            InstCall _ => pure (destination layouts arena.fnName arena.retTy arity top pDrops n parent)
+            InstCall _ => pure (destination layouts arena.fnId arena.retTy arity top pDrops n parent)
             _ => case enclosingField layouts parent n of
               Just _ => walk top (Just n) pDrops us
               Nothing => pure Nothing
@@ -198,8 +199,8 @@ analyzeTrmcInFnST layouts fg0 =
             seen <- readSTRef otherRef
             unlessST seen $
               case nd.instr of
-                InstCall nm =>
-                  whenST (nm == fg0.fnName) $ do
+                InstCall fn =>
+                  whenST (fn == fg0.fnId) $ do
                     isFr <- testBitST fnRetBS nd.home
                     isAr <- testBitST armCallBS nd.nodeId
                     whenST (isFr && not isAr) (writeSTRef otherRef True)
@@ -211,15 +212,15 @@ analyzeTrmcInFnST layouts fg0 =
             (pure (Just (MkTrmcAnalysis body arena armCallBS fnRetBS armsVec armCnt armRgnBS hasOther []))) $ do
               -- Post-call borrowed-temp drops are supported for single-loop TRMC
               -- with no non-arm self-calls or self-tail-calls.
-              let hasSelfTail = any (\nd => nd.instr == InstTailCall fg0.fnName) fg0.nodes
+              let hasSelfTail = any (\nd => nd.instr == InstTailCall fg0.fnId) fg0.nodes
               ifST (hasOther || hasSelfTail) (pure Nothing) $ do
                 Just pSlots <- validatePostDropsST layouts uses body armsList | Nothing => pure Nothing
                 pure (Just (MkTrmcAnalysis body arena armCallBS fnRetBS armsVec armCnt armRgnBS False pSlots))
     _ => pure Nothing
 
-data Route = Enter String | Worker String UOpId UOpId | Loop RegionId UOpId
+data Route = Enter FnId | Worker FnId UOpId UOpId | Loop RegionId UOpId
 
-rewriteTermToTailCallST : STFnArena s -> UOpId -> List UOpId -> String -> ST s ()
+rewriteTermToTailCallST : STFnArena s -> UOpId -> List UOpId -> FnId -> ST s ()
 rewriteTermToTailCallST arena termId args callee = do
   Just tn <- lookupNodeST arena termId | Nothing => pure ()
   putNodeST arena (mkTermNode termId tn.home args (InstTailCall callee)).node
@@ -240,12 +241,12 @@ openArms arena an route =
           u <- appendFreshStmtST arena TUnit rid [slot, a.topId] (InstHole HoleFill)
           putRegionST arena ({stmts $= (++ [u])} region)
     case route of
-      Enter name => do
+      Enter fn => do
         putRegionST arena region
-        rewriteTermToTailCallST arena r.term (a.topId :: next) name
-      Worker name root slot => do
+        rewriteTermToTailCallST arena r.term (a.topId :: next) fn
+      Worker fn root slot => do
         fill slot
-        rewriteTermToTailCallST arena r.term (root :: next) name
+        rewriteTermToTailCallST arena r.term (root :: next) fn
       Loop target slot => do
         fill slot
         rewriteTermToJumpST arena r.term dest a.call.src target)
@@ -313,27 +314,9 @@ lowerAnalyzedSingleLoopST fg0 an = do
 
 -- 4. Strategy B: Zero-alloca peeled entry + `(root, curHole)` `__trmc` tail worker
 
-freshWorkerName : StrMap Nat -> String -> String
-freshWorkerName used base =
-  let stem = "__trmc_" ++ base in case smLookup stem used of
-    Nothing => stem
-    Just _ => pick stem (size used)
-  where
-    size : StrMap Nat -> Nat
-    size SME = 0
-    size (SMT _ l _ _ _ r) = S (size l + size r)
-
-    -- One key is the bare stem. At least one of these distinct
-    -- suffixes is free even if every other key is a collision.
-    pick : String -> Nat -> String
-    pick stem Z = stem ++ "_0"
-    pick stem (S n) =
-      let name = stem ++ "_" ++ show (S n)
-      in case smLookup name used of Nothing => name; Just _ => pick stem n
-
-rewriteWorkerExitST : STFnArena s -> String -> String -> Nat -> Ty ->
+rewriteWorkerExitST : STFnArena s -> (self, writer : FnId) -> Nat -> Ty ->
                       UOpId -> UOpId -> RegionId -> ST s ()
-rewriteWorkerExitST wArena origName workerName paramLen retTy rootParamId holeParamId rid = do
+rewriteWorkerExitST wArena self writer paramLen retTy rootParamId holeParamId rid = do
   Just rn <- lookupRegionST wArena rid | Nothing => pure ()
   Just tc <- lookupNodeST wArena rn.term | Nothing => pure ()
   case (tc.instr, tc.src) of
@@ -341,33 +324,35 @@ rewriteWorkerExitST wArena origName workerName paramLen retTy rootParamId holePa
       fillId <- appendFreshStmtST wArena TUnit rid [holeParamId, v] (InstHole HoleFill)
       putRegionST wArena ({ stmts := rn.stmts ++ [fillId] } rn)
       putNodeST wArena (mkTermNode tc.nodeId tc.home [rootParamId] InstReturn).node
-    (InstTailCall nm, tcSrc) =>
-      ifST (nm == origName && length tcSrc == paramLen)
-        (rewriteTermToTailCallST wArena rn.term (rootParamId :: holeParamId :: tcSrc) workerName)
-        (do callId <- appendFreshStmtST wArena retTy rid tcSrc (InstCall nm) {result = Refl}
+    (InstTailCall fn, tcSrc) =>
+      ifST (fn == self && length tcSrc == paramLen)
+        (rewriteTermToTailCallST wArena rn.term (rootParamId :: holeParamId :: tcSrc) writer)
+        (do callId <- appendFreshStmtST wArena retTy rid tcSrc (InstCall fn) {result = Refl}
             fillId <- appendFreshStmtST wArena TUnit rid [holeParamId, callId] (InstHole HoleFill)
             putRegionST wArena ({ stmts := rn.stmts ++ [callId, fillId] } rn)
             putNodeST wArena (mkTermNode rn.term rid [rootParamId] InstReturn).node)
     _ => pure ()
 
-lowerAnalyzedSplitWorkerST : StrMap Nat -> FnGraph -> TrmcAnalysis s -> ST s (FnGraph, FnGraph)
-lowerAnalyzedSplitWorkerST usedNames fg0 an = do
-  let origName   = fg0.fnName
-  let workerName = freshWorkerName usedNames origName
+lowerAnalyzedSplitWorkerST : STRef s (SortedSet String) -> STRef s (Bound Functions) -> FnGraph -> TrmcAnalysis s -> ST s (FnGraph, FnGraph)
+lowerAnalyzedSplitWorkerST labels next fg0 an = do
+  used <- readSTRef labels
+  let label = freshLabel used ("__trmc_" ++ fg0.fnName)
+  writeSTRef labels (insert label used)
+  writer <- allotST next
   let holeTy     = THolePtr fg0.retTy
   let paramLen   = length an.body.args
 
-  openArms an.arena an (Enter workerName)
+  openArms an.arena an (Enter writer)
   fgEntry <- compactFnArenaST an.arena an.removed
 
-  wArena <- loadFnArenaST ({ fnName := workerName } fg0)
+  wArena <- loadFnArenaST ({ fnId := writer, fnName := label } fg0)
   rootArg <- freshArgST wArena fg0.retTy Owned
   holeArg <- freshArgST wArena holeTy Owned
   putRegionST wArena ({args $= (rootArg ::) . (holeArg ::)} an.body)
   let rootParamId = rootArg.argId
       holeParamId = holeArg.argId
 
-  openArms wArena an (Worker workerName rootParamId holeParamId)
+  openArms wArena an (Worker writer rootParamId holeParamId)
 
   rLen <- lenSTVec wArena.rgnOrder
   forRangeST 0 rLen (\i => do
@@ -375,7 +360,7 @@ lowerAnalyzedSplitWorkerST usedNames fg0 an = do
     isArm <- testBitST an.armRgnBS rid
     isFr  <- testBitST an.fnRetBS rid
     whenST (isFr && not isArm) $
-      rewriteWorkerExitST wArena origName workerName paramLen fg0.retTy rootParamId holeParamId rid)
+      rewriteWorkerExitST wArena fg0.fnId writer paramLen fg0.retTy rootParamId holeParamId rid)
   fgWorker <- compactFnArenaST wArena an.removed
   pure (fgEntry, fgWorker)
 
@@ -395,13 +380,13 @@ freshResultsST layouts fg arity nodes regions = allListST eligible fg.nodes
       True <- pure (v == n.nodeId) | False => pure False
       top :: prev :: _ <- pure (reverse r.stmts) | _ => pure False
       Just call <- lookupST nodes prev | Nothing => pure False
-      pure (top == v && isJust (destination layouts fg.fnName fg.retTy arity v [] call n))
+      pure (top == v && isJust (destination layouts fg.fnId fg.retTy arity v [] call n))
 
 -- Diagnose why TRMC declined on a self-recursive function returning a sum.
 -- Only invoked when `--opt-notes` is enabled and matches `fg0.fnName`.
 diagnoseTrmcDeclineST : OptNoteLog s -> LayoutTable -> FnGraph -> ST s ()
 diagnoseTrmcDeclineST noteLog layouts fg0 =
-  whenST (optNotesMatches noteLog.cfg fg0.fnName && any (\n => n.instr == InstCall fg0.fnName) fg0.nodes) $
+  whenST (optNotesMatches noteLog.cfg fg0.fnName && any (\n => n.instr == InstCall fg0.fnId) fg0.nodes) $
     case fg0.retTy of
       TSum _ =>
         ifST (hasLoopBlockingOps fg0 || isGpuKernelFn fg0)
@@ -425,8 +410,8 @@ diagnoseTrmcDeclineST noteLog layouts fg0 =
                            ifST (u0 == top)
                              (do Just prev <- lookupNodeST arena u1 | Nothing => pure ()
                                  case prev.instr of
-                                   InstCall nm =>
-                                     if nm == fg0.fnName
+                                   InstCall fn =>
+                                     if fn == fg0.fnId
                                        then writeSTRef foundReason (Just DeclTrmcNonHoleField)
                                        else writeSTRef foundReason (Just (DeclTrmcInterveningStmt prev.op))
                                    _ => writeSTRef foundReason (Just (DeclTrmcInterveningStmt prev.op)))
@@ -441,8 +426,8 @@ diagnoseTrmcDeclineST noteLog layouts fg0 =
 -- 5. Public entry points
 
 public export
-lowerTrmcPlanInFnWithNotesST : OptNoteLog s -> StrMap Nat -> LayoutTable -> FnGraph -> ST s (Maybe TrmcPlan)
-lowerTrmcPlanInFnWithNotesST noteLog usedNames layouts fg0 = do
+lowerTrmcPlanInFnWithNotesST : OptNoteLog s -> STRef s (SortedSet String) -> STRef s (Bound Functions) -> LayoutTable -> FnGraph -> ST s (Maybe TrmcPlan)
+lowerTrmcPlanInFnWithNotesST noteLog labels next layouts fg0 = do
   mAn <- analyzeTrmcInFnST layouts fg0
   case mAn of
     Nothing => do
@@ -450,7 +435,7 @@ lowerTrmcPlanInFnWithNotesST noteLog usedNames layouts fg0 = do
       pure Nothing
     Just an =>
       ifST an.hasOtherSelfCall
-        (do (fgE, fgW) <- lowerAnalyzedSplitWorkerST usedNames fg0 an
+        (do (fgE, fgW) <- lowerAnalyzedSplitWorkerST labels next fg0 an
             emitOptNoteST noteLog PassTrmc fg0.fnName SubjFn (OptApplied AppTrmcWorker)
             pure (Just (TrmcSplitWorker fgE fgW)))
         (do fg1 <- lowerAnalyzedSingleLoopST fg0 an

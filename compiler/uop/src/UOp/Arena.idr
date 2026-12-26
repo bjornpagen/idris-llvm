@@ -20,11 +20,11 @@ import Linear.Notation
 import UOp.Bits
 import UOp.Effects
 import UOp.ExtSym
-import UOp.HashName
 import UOp.Module
 import UOp.Op
 import UOp.Typed
 import UOp.Types
+import UOp.HashName
 import public UOp.Id
 import public UOp.Switch
 
@@ -71,8 +71,8 @@ data Instruction : Type where
   InstReuse : Nat -> Nat -> ReusePlan -> Instruction
   InstHole : HoleKind -> Instruction
   InstFrameOp : FrameKind -> Nat -> Instruction
-  InstCall : String -> Instruction
-  InstTailCall : String -> Instruction
+  InstCall : FnId -> Instruction
+  InstTailCall : FnId -> Instruction
   InstExtCall : External -> Instruction
   InstReturn : Instruction
   InstJump : RegionId -> Instruction
@@ -297,20 +297,26 @@ export
 0 fixedArity : (n : UOpNode) -> Fits n.instr n.src
 fixedArity (BindNode _ _ _ _ _ _ ar) = ar
 
+public export
 arityOf : (a : Maybe Nat) -> (ss : List UOpId) -> Dec (fromMaybe (length ss) a = length ss)
 arityOf Nothing _ = Yes Refl
 arityOf (Just k) ss = decNat k (length ss)
 
 public export
-data NodeReadError = ErrIncorrectOperandCount Op
+data NodeReadError = ErrIncorrectOperandCount Op | ErrUnknownFunction String | ErrRepeatedFunction FnId
 
 public export
 Eq NodeReadError where
   ErrIncorrectOperandCount a == ErrIncorrectOperandCount b = a == b
+  ErrUnknownFunction a       == ErrUnknownFunction b       = a == b
+  ErrRepeatedFunction a      == ErrRepeatedFunction b      = a == b
+  _                          == _                          = False
 
 public export
 Show NodeReadError where
   show (ErrIncorrectOperandCount o) = "incorrect operand count for " ++ opName o
+  show (ErrUnknownFunction name) = "no function is named @" ++ name
+  show (ErrRepeatedFunction fn) = "function f" ++ show fn ++ " has the name of an earlier one"
 
 public export
 readNode : UOpId -> Ty -> RegionId -> List UOpId -> Instruction -> Either NodeReadError UOpNode
@@ -557,7 +563,7 @@ public export
 record CallTarget where
   constructor MkCallTarget
   kind   : CallKind
-  callee : String
+  callee : FnId
 
 public export
 Eq CallTarget where
@@ -567,8 +573,8 @@ Eq CallTarget where
 public export
 directCall : UOpNode -> Maybe CallTarget
 directCall n = case n.instr of
-  InstCall name     => Just (MkCallTarget DirectCall name)
-  InstTailCall name => Just (MkCallTarget TailCall name)
+  InstCall fn     => Just (MkCallTarget DirectCall fn)
+  InstTailCall fn => Just (MkCallTarget TailCall fn)
   _                 => Nothing
 
 ||| Arguments are definitions, never executable instructions. The binder supplies
@@ -784,9 +790,12 @@ transferClass source loops target = case target.kind of
              else if target.parent == Just source then Just EnterLoop else Nothing
   _ => Nothing
 
+||| A row of the function table. The name labels it for the linker and for
+||| people. Only the id refers to it.
 public export
 record FnGraph where
   constructor MkFnGraph
+  fnId    : FnId
   fnName  : String
   retTy   : Ty
   root    : RegionId
@@ -873,7 +882,8 @@ loanParents n = case (n.op, n.src) of
 
 public export
 Eq FnGraph where
-  a == b = a.fnName  == b.fnName
+  a == b = a.fnId    == b.fnId
+        && a.fnName  == b.fnName
         && a.retTy   == b.retTy
         && a.root    == b.root
         && a.nodes   == b.nodes
@@ -884,14 +894,16 @@ Eq FnGraph where
 public export
 record UIRModule where
   constructor MkUIRModule
-  entryName : String
-  sums      : List (Nat, List (List Ty))
-  closures  : ClosEnv
-  fns       : List FnGraph
+  entry    : FnId
+  ||| Above every id given out so far, those of deleted functions included.
+  nextFn   : Bound Functions
+  sums     : List (Nat, List (List Ty))
+  closures : ClosEnv
+  fns      : List FnGraph
 
 public export
 Eq UIRModule where
-  a == b = a.entryName == b.entryName && a.sums == b.sums &&
+  a == b = a.entry == b.entry && a.nextFn.size == b.nextFn.size && a.sums == b.sums &&
            a.closures == b.closures && a.fns == b.fns
 
 ||| The role of a constructed instruction follows from its constructor.
@@ -927,6 +939,30 @@ mkTermNode : UOpId -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
              {auto 0 arity : Fits ins xs} -> CheckedNode RoleTerm
 mkTermNode nid home srcs ins {ok} {arity} =
   MkCheckedNode (allocatedNode nid TUnit home srcs ins {arity}) ok
+
+public export
+retargetCall : UOpNode -> FnId -> List UOpId -> UOpNode
+retargetCall nd fn args = case directCall nd of
+  Just (MkCallTarget DirectCall _) => (mkStmtNode nd.nodeId nd.ty nd.home args (InstCall fn)).node
+  Just (MkCallTarget TailCall _) => (mkTermNode nd.nodeId nd.home args (InstTailCall fn)).node
+  Nothing => nd
+
+||| A function in no module yet. It can call only itself.
+export
+loneGraph : String -> Ty -> RegionId -> List UOpNode -> List RegionNode -> FnGraph
+loneGraph = MkFnGraph (fst (allot emptyBound))
+
+||| Functions built on their own, the entry first. It keeps its id.
+export
+kernelModule : FnGraph -> List FnGraph -> UIRModule
+kernelModule entry others =
+  let (end, rows) = foldl adopt (widen emptyBound entry.fnId, []) others
+  in MkUIRModule entry.fnId end [] [] (entry :: reverse rows)
+  where
+    adopt : (Bound Functions, List FnGraph) -> FnGraph -> (Bound Functions, List FnGraph)
+    adopt (end, rows) g =
+      let (fn, end') = allot end
+      in (end', { fnId := fn, nodes $= map (\n => retargetCall n fn n.src) } g :: rows)
 
 public export
 regionFromSpine : RegionId -> Maybe RegionId -> RegionKind -> List BlockArg -> List SpineItem -> UOpId -> RegionNode
@@ -1490,7 +1526,7 @@ mutual
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SCall {sig} _ args k) st =
     let us = lookupAllVars vEnv args
-        (u, st1) = allocNode sig.retTy r us (InstCall sig.fnName) st
+        (u, st1) = allocNode sig.retTy r us (InstCall sig.fnId) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SExtCall sym args k) st =
@@ -1679,7 +1715,7 @@ mutual
 
   lowerRegionBody r _ _ vEnv stmtsRev (TTailCall {sig} _ args) st =
     let us = lookupAllVars vEnv args
-        (u, st1) = allocNode TUnit r us (InstTailCall sig.fnName) st
+        (u, st1) = allocNode TUnit r us (InstTailCall sig.fnId) st
     in (reverse stmtsRev, u, st1)
 
   lowerRegionBody r _ _ vEnv stmtsRev (TCrash cause loc args) st =
@@ -1721,7 +1757,7 @@ lowerToArena fn =
       (bStmts, bTerm, st2) = lowerRegionBody rootId ENil ENil pEnv [] fn.body st1
       rNode = regionFromSpine rootId Nothing RgnFnBody pIds bStmts bTerm
       st3 = finishRegionState rNode st2
-  in MkFnGraph fn.fnName fn.retTy rootId (reverse st3.nodesRev) (reverse st3.rgnsRev)
+  in MkFnGraph fn.fnId fn.fnName fn.retTy rootId (reverse st3.nodesRev) (reverse st3.rgnsRev)
 
 -- Lookup helpers
 
@@ -1773,7 +1809,7 @@ data TypeCheckReason
   | TCRInvalidArrayUpdate
   | TCRSwitchKeyOutOfRange Integer Ty
   | TCRCallSigMismatch CallTarget
-  | TCRUnknownCallee String
+  | TCRUnknownCallee FnId
   | TCRUnscheduledBodyOwner
   | TCRUnprovedVariant Ty Integer UOpId
   | TCRUnprovedNonZero UOpId UOpId
@@ -1893,8 +1929,8 @@ Show TypeCheckReason where
   show TCRInvalidArrayBuild = "invalid array_build result or extents"
   show TCRInvalidArrayUpdate = "invalid array_update operands or element"
   show (TCRSwitchKeyOutOfRange k t) = "switch key " ++ show k ++ " outside " ++ show t
-  show (TCRCallSigMismatch ct) = show ct.kind ++ " @" ++ ct.callee ++ " signature mismatch"
-  show (TCRUnknownCallee fn) = "unknown callee @" ++ fn
+  show (TCRCallSigMismatch ct) = show ct.kind ++ " f" ++ show ct.callee ++ " signature mismatch"
+  show (TCRUnknownCallee fn) = "unknown callee f" ++ show fn
   show TCRUnscheduledBodyOwner = "indexed body has no scheduled owner"
   show (TCRUnprovedVariant t c v) = "constructor " ++ show t ++ "." ++ show c ++ " not established for projection of v" ++ show v
   show (TCRUnprovedNonZero d u) = "divisor v" ++ show d ++ " not established nonzero at demand v" ++ show u
@@ -1949,13 +1985,15 @@ Show TypeCheckReason where
 public export
 data VerifyError
   = ErrInFunction String VerifyError
-  | ErrDuplicateFunction String
+  | ErrDuplicateFunction FnId
+  | ErrUnissuedFunction FnId
+  | ErrMissingEntryFn FnId
   | ErrDuplicateSum Nat
   | ErrOpenType Ty
   | ErrResidualClosures
   | ErrMissingRegion RegionId
   | ErrMissingNode UOpId
-  | ErrMissingFunction Nat
+  | ErrMissingFunction FnId
   | ErrDuplicateNodeId UOpId
   | ErrDuplicateRegionId RegionId
   | ErrBadRootRegion RegionId
@@ -1980,6 +2018,8 @@ public export
 Eq VerifyError where
   ErrInFunction f a == ErrInFunction g b = f == g && a == b
   ErrDuplicateFunction f == ErrDuplicateFunction g = f == g
+  ErrUnissuedFunction f == ErrUnissuedFunction g = f == g
+  ErrMissingEntryFn f == ErrMissingEntryFn g = f == g
   ErrResidualClosures == ErrResidualClosures = True
   ErrOpenType a == ErrOpenType b = a == b
   ErrDuplicateSum a == ErrDuplicateSum b = a == b
@@ -2010,7 +2050,9 @@ Eq VerifyError where
 public export
 Show VerifyError where
   show (ErrInFunction fn err) = "@" ++ fn ++ ": " ++ show err
-  show (ErrDuplicateFunction fn) = "duplicate function name @" ++ fn ++ " in UIRModule"
+  show (ErrDuplicateFunction fn) = "duplicate function f" ++ show fn ++ " in UIRModule"
+  show (ErrUnissuedFunction fn) = "function f" ++ show fn ++ " is not below the next id"
+  show (ErrMissingEntryFn fn) = "missing entry function f" ++ show fn
   show ErrResidualClosures = "closure declarations after defunctionalization"
   show (ErrOpenType t) = "undeclared sum or closure in " ++ show t
   show (ErrDuplicateSum sid) = "duplicate sumId #" ++ show sid ++ " in UIRModule"
@@ -2461,19 +2503,57 @@ isIsolatedKind _             = False
 
 -- Reordering or filtering declarations cannot change the target of a call.
 -- Sealed: only verified module indexing may mint a `Callees` table.
+||| One fact for each function of a module. In a verified module `absent` is
+||| never read for a callee: `checkCall` found a row for it, below `nextFn`.
+export
+record FnFacts a where
+  constructor MkFnFacts
+  absent : a
+  end    : Bound Functions
+  slots  : Vector end.size a
+
+export
+factsFrom : (absent : a) -> (end : Bound Functions) -> List (FnId, a) -> FnFacts a
+factsFrom absent end rows =
+  unrestricted (LArray.withArray [<end.size] absent (fill end rows))
+  where
+    fill : (end : Bound Functions) -> List (FnId, a) -> (1 arr : LArray [<end.size] a) -> !* (FnFacts a)
+    fill end [] arr = case LArray.freeze arr of
+      MkBang slots => MkBang (MkFnFacts absent end slots)
+    fill end ((fn, x) :: rest) arr = case checkIndex end.size fn.ordinal of
+      Just i => case LArray.exchange arr [<i] x of
+        _ # next => fill end rest next
+      Nothing => fill end rest arr
+
+export
+factAt : FnFacts a -> FnId -> a
+factAt (MkFnFacts absent end slots) fn = maybe absent (index1 slots) (checkIndex end.size fn.ordinal)
+
+||| Where a table holds the function of each name.
+export
+data FnNames = MkFnNames (StrMap FnId)
+
+export
+nameTable : List String -> Either NodeReadError FnNames
+nameTable = go emptyBound smEmpty
+  where
+    go : Bound Functions -> StrMap FnId -> List String -> Either NodeReadError FnNames
+    go _   rows []              = Right (MkFnNames rows)
+    go end rows (name :: names) =
+      let (fn, next) = allot end
+      in maybe (go next (smInsert name fn rows) names) (const (Left (ErrRepeatedFunction fn))) (smLookup name rows)
+
+export
+functionNamed : FnNames -> String -> Either NodeReadError FnId
+functionNamed (MkFnNames rows) name = maybe (Left (ErrUnknownFunction name)) Right (smLookup name rows)
+
 export
 data Callees : Type where
-  MkCallees : SM.SortedMap HashedName FnSig -> Callees
-
-emptyCallees : Callees
-emptyCallees = MkCallees SM.empty
+  MkCallees : FnFacts (Maybe FnSig) -> Callees
 
 export
-lookupCallee : String -> Callees -> Maybe FnSig
-lookupCallee name (MkCallees tbl) = SM.lookup (hashName name) tbl
-
-insertCallee : FnSig -> Callees -> Callees
-insertCallee sig (MkCallees tbl) = MkCallees (SM.insert (hashName sig.fnName) sig tbl)
+lookupCallee : FnId -> Callees -> Maybe FnSig
+lookupCallee fn (MkCallees rows) = factAt rows fn
 
 SumFields : Type
 SumFields = ById Nat (Ranked (Ranked Ty))
@@ -2488,11 +2568,11 @@ record VerifyIndex where
 
 public export
 graphSignature : FnGraph -> FnSig
-graphSignature fg = MkFnSig fg.fnName fg.params fg.retTy
+graphSignature fg = MkFnSig fg.fnId fg.params fg.retTy
 
 export
-signatureAt : VerifyIndex -> String -> Maybe FnSig
-signatureAt ix name = lookupCallee name ix.callees
+signatureAt : VerifyIndex -> FnId -> Maybe FnSig
+signatureAt ix fn = lookupCallee fn ix.callees
 
 -- Close every declaration against the complete tables. An edge needs
 -- only one lookup even in mutually recursive storage and call families.
@@ -2532,12 +2612,25 @@ buildSums sums =
         reject xs = case LArray.freeze xs of
           MkBang _ => MkBang (Left (ErrDuplicateSum sid))
 
-buildSigs : (a -> FnSig) -> Callees -> List a -> Either VerifyError Callees
-buildSigs signature acc [] = Right acc
-buildSigs signature acc (d :: rest) =
-  let sig = signature d in case lookupCallee sig.fnName acc of
-    Just _ => Left (ErrDuplicateFunction sig.fnName)
-    Nothing => buildSigs signature (insertCallee sig acc) rest
+-- Each signature takes a slot of its own below the next id.
+buildSigs : Bound Functions -> List FnSig -> Either VerifyError Callees
+buildSigs end sigs =
+  unrestricted (LArray.withArray [<end.size] Nothing (fill end sigs))
+  where
+    fill : (end : Bound Functions) -> List FnSig -> (1 arr : LArray [<end.size] (Maybe FnSig)) ->
+           !* (Either VerifyError Callees)
+    fill end [] arr = case LArray.freeze arr of
+      MkBang slots => MkBang (Right (MkCallees (MkFnFacts Nothing end slots)))
+    fill end (sig :: rest) arr = case checkIndex end.size sig.fnId.ordinal of
+      Nothing => reject (ErrUnissuedFunction sig.fnId) arr
+      Just i => case LArray.exchange arr [<i] (Just sig) of
+        Nothing # next => fill end rest next
+        Just _ # next => reject (ErrDuplicateFunction sig.fnId) next
+      where
+        reject : VerifyError -> (1 xs : LArray [<end.size] (Maybe FnSig)) ->
+                 !* (Either VerifyError Callees)
+        reject err xs = case LArray.freeze xs of
+          MkBang _ => MkBang (Left err)
 
 finishIndex : RustRegistry -> List (Nat, List (List Ty)) -> ClosEnv ->
               SumFields -> Either VerifyError Callees ->
@@ -2551,16 +2644,20 @@ finishIndex imports sums closures fields signatures = do
     checkAll (declaredTy ix . fst) sig.argParams) closures
   Right ix
 
-buildIndex : RustRegistry -> List (Nat, List (List Ty)) -> ClosEnv -> (a -> FnSig) -> List a ->
+buildIndex : RustRegistry -> List (Nat, List (List Ty)) -> ClosEnv -> Bound Functions -> List FnSig ->
              Either VerifyError VerifyIndex
-buildIndex imports sums closures signature decls = case buildSums sums of
+buildIndex imports sums closures next sigs = case buildSums sums of
   Left err => Left err
-  Right fields => finishIndex imports sums closures fields (buildSigs signature emptyCallees decls)
+  Right fields => finishIndex imports sums closures fields (buildSigs next sigs)
+
+hasEntry : FnId -> VerifyIndex -> Either VerifyError VerifyIndex
+hasEntry entry ix = maybe (Left (ErrMissingEntryFn entry)) (const (Right ix)) (signatureAt ix entry)
 
 ||| No two signatures or sum definitions can shadow one another.
 export
 moduleVerifyIndex : RustRegistry -> UIRModule -> Either VerifyError VerifyIndex
-moduleVerifyIndex imports m = buildIndex imports m.sums m.closures graphSignature m.fns
+moduleVerifyIndex imports m =
+  buildIndex imports m.sums m.closures m.nextFn (map graphSignature m.fns) >>= hasEntry m.entry
 
 -- A revision preserves every signature in place. Replacing a body
 -- necessarily puts that exact new body in the residual input, in order.
@@ -2581,7 +2678,7 @@ record BodyRevision (0 keep : FnGraph -> Type) (0 before : List FnGraph) where
 
 public export
 revisedModule : (m : UIRModule) -> BodyRevision keep m.fns -> UIRModule
-revisedModule m r = MkUIRModule m.entryName m.sums m.closures r.bodies
+revisedModule m r = { fns := r.bodies } m
 
 0 signaturesPreserved : BodyEdits keep xs ys todo ->
                         map UOp.Arena.graphSignature ys = map UOp.Arena.graphSignature xs
@@ -2589,27 +2686,11 @@ signaturesPreserved Unedited = Refl
 signaturesPreserved (RetainedBody {f} _ rest) = cong (graphSignature f ::) (signaturesPreserved rest)
 signaturesPreserved (ReplacedBody same rest) = cong2 (::) same (signaturesPreserved rest)
 
--- This projection exists only in proofs. The executable index walks
--- the source directly and never allocates a list of signatures.
-0 projectedSigs : (acc : Callees) -> (fs : List FnGraph) ->
-                  buildSigs UOp.Arena.graphSignature acc fs =
-                    buildSigs Prelude.id acc (map UOp.Arena.graphSignature fs)
-projectedSigs acc [] = Refl
-projectedSigs acc (f :: fs) with (lookupCallee (graphSignature f).fnName acc)
-  _ | Just _ = Refl
-  _ | Nothing = projectedSigs (insertCallee (graphSignature f) acc) fs
-
 0 sameIndex : (imports : RustRegistry) -> (m : UIRModule) ->
               (r : BodyRevision keep m.fns) ->
               moduleVerifyIndex imports (revisedModule m r) = moduleVerifyIndex imports m
-sameIndex imports (MkUIRModule name sums cs fs) (Revised rows todo exact)
-    with (buildSums sums)
-  _ | Left _ = Refl
-  _ | Right table =
-    cong (finishIndex imports sums cs table)
-      (trans (projectedSigs emptyCallees rows)
-        (trans (cong (buildSigs id emptyCallees) (signaturesPreserved exact))
-               (sym (projectedSigs emptyCallees fs))))
+sameIndex imports (MkUIRModule entry next sums cs fs) (Revised _ _ exact) =
+  cong (\sigs => buildIndex imports sums cs next sigs >>= hasEntry entry) (signaturesPreserved exact)
 
 ctorFieldsAt : VerifyIndex -> Nat -> Nat -> Maybe (Ranked Ty)
 ctorFieldsAt ix sid cid = atId sid ix.sumFields >>= atRank cid
@@ -2618,7 +2699,7 @@ export
 checkSignature : UOpId -> FnSig -> List Ty -> Ty -> CallKind -> Either VerifyError ()
 checkSignature uid sig tys ret kind =
   if tys == map Builtin.fst sig.params && ret == sig.retTy then Right ()
-  else Left (ErrTypeMismatch uid (TCRCallSigMismatch (MkCallTarget kind sig.fnName)))
+  else Left (ErrTypeMismatch uid (TCRCallSigMismatch (MkCallTarget kind sig.fnId)))
 
 checkCall : Callees -> UOpId -> CallTarget -> List Ty -> Ty -> Either VerifyError ()
 checkCall targets uid ct tys ret = case lookupCallee ct.callee targets of
@@ -3224,9 +3305,9 @@ checkInstruction ph env returns nd tys = do
     InstFrameOp fk n =>
       unless (frameSignature fk n nd.ty tys)
         (Left (ErrTypeMismatch nd.nodeId (TCRInvalidFrameOp fk tys nd.ty)))
-    InstCall nm => checkCall env.index.callees nd.nodeId (MkCallTarget DirectCall nm) tys nd.ty
-    InstTailCall nm =>
-      checkCall env.index.callees nd.nodeId (MkCallTarget TailCall nm) tys returns
+    InstCall fn => checkCall env.index.callees nd.nodeId (MkCallTarget DirectCall fn) tys nd.ty
+    InstTailCall fn =>
+      checkCall env.index.callees nd.nodeId (MkCallTarget TailCall fn) tys returns
     InstExtCall target => case checkExternal env.index.externals target tys nd.ty of
       Left err => Left (ErrTypeMismatch nd.nodeId (TCRExternal err))
       Right () => case target of
@@ -3419,7 +3500,7 @@ residual before after preserve (ReplacedBody {f} {g} same rest) ok with (before 
 0 revisionExact : (ph : Phase) -> (ix : VerifyIndex) -> (m : UIRModule) ->
                   (r : BodyRevision keep m.fns) -> checkProgram ph ix m = Right () ->
                   checkFunctions ph ix r.pending = checkProgram ph ix (revisedModule m r)
-revisionExact ph ix (MkUIRModule name sums cs fs) r ok with (allowedInPhase ph OpLambda || isNil cs)
+revisionExact ph ix (MkUIRModule entry next sums cs fs) r ok with (allowedInPhase ph OpLambda || isNil cs)
   _ | False = void (notAccepted ok)
   _ | True = trans (sym (originalOrder ph ix r.pending))
                (trans (residual (checkDefinition ph ix) (checkDefinition ph ix)
@@ -3489,7 +3570,7 @@ checkLinked ph imports m with (moduleVerifyIndex imports m) proof eq
 export
 data VerifiedFn : (0 ph : Phase) -> (0 tenv : TypeEnv) -> (0 cenv : ClosEnv) -> (0 sigs : List FnSig) -> Type where
   MkVerifiedFn : (0 ix : VerifyIndex) -> (fg : FnGraph) ->
-                 (0 indexed : buildIndex noImports (map (\sm => (sm.sumId, sm.ctors)) tenv.sums) cenv id sigs = Right ix) ->
+                 (0 indexed : buildIndex noImports (map (\sm => (sm.sumId, sm.ctors)) tenv.sums) cenv (spanning (.fnId) emptyBound sigs) sigs = Right ix) ->
                  (0 checked : checkFunctions ph ix [fg] = Right ()) -> VerifiedFn ph tenv cenv sigs
 
 export
@@ -3504,21 +3585,21 @@ verifyFn ph tenv closures sigs fg = do
   go
   where
     single : (ix : VerifyIndex) ->
-             (0 indexed : buildIndex noImports (map (\sm => (sm.sumId, sm.ctors)) tenv.sums) closures id sigs = Right ix) ->
+             (0 indexed : buildIndex noImports (map (\sm => (sm.sumId, sm.ctors)) tenv.sums) closures (spanning (.fnId) emptyBound sigs) sigs = Right ix) ->
              Either VerifyError (VerifiedFn ph tenv closures sigs)
     single ix indexed with (checkDefinition ph ix fg) proof ok
       _ | Left err = Left err
       _ | Right () = Right (MkVerifiedFn ix fg indexed (trans (sym (oneDefinition ph ix fg)) ok))
 
     go : Either VerifyError (VerifiedFn ph tenv closures sigs)
-    go with (buildIndex noImports (map (\sm => (sm.sumId, sm.ctors)) tenv.sums) closures id sigs) proof indexed
+    go with (buildIndex noImports (map (\sm => (sm.sumId, sm.ctors)) tenv.sums) closures (spanning (.fnId) emptyBound sigs) sigs) proof indexed
       _ | Left err = Left err
       _ | Right ix = do
         checkAll (\sig => do
           declaredTy ix sig.retTy
           checkAll (declaredTy ix . fst) sig.params) sigs
-        case signatureAt ix fg.fnName of
-          Just sig => unless (sig == graphSignature fg) (Left (ErrDuplicateFunction fg.fnName))
+        case signatureAt ix fg.fnId of
+          Just sig => unless (sig == graphSignature fg) (Left (ErrDuplicateFunction fg.fnId))
           Nothing => Right ()
         single ix indexed
 
@@ -3526,7 +3607,7 @@ verifyFn ph tenv closures sigs fg = do
 
 public export
 data CreditFailure
-  = CFUnknownCallee String
+  = CFUnknownCallee FnId
   | CFUnpackSlotMismatch
   | CFUnpackFieldCount
   | CFReleaseCarriesFields
@@ -3589,7 +3670,7 @@ Eq CreditFailure where
 
 public export
 Show CreditFailure where
-  show (CFUnknownCallee nm) = "unknown callee " ++ nm
+  show (CFUnknownCallee fn) = "unknown callee f" ++ show fn
   show CFUnpackSlotMismatch = "unpack projection does not match the cell slot"
   show CFUnpackFieldCount = "unpack must transfer every tracked field once"
   show CFReleaseCarriesFields = "release carries fields"
@@ -3694,36 +3775,40 @@ data ImageKind = ProgramImage | LibraryImage (List Bits8)
 public export
 data AdmitError
   = ErrAdmitVerify VerifyError
-  | ErrMissingEntryName
-  | ErrMissingEntryFn String
+  | ErrDuplicateLabel String
   | ErrProgramEntryNeedsNoArgs String
 
 public export
 Eq AdmitError where
   ErrAdmitVerify a             == ErrAdmitVerify b             = a == b
-  ErrMissingEntryName          == ErrMissingEntryName          = True
-  ErrMissingEntryFn a          == ErrMissingEntryFn b          = a == b
+  ErrDuplicateLabel a          == ErrDuplicateLabel b          = a == b
   ErrProgramEntryNeedsNoArgs a == ErrProgramEntryNeedsNoArgs b = a == b
   _                            == _                            = False
 
 public export
 Show AdmitError where
   show (ErrAdmitVerify e)             = show e
-  show ErrMissingEntryName            = "missing entry name"
-  show (ErrMissingEntryFn name)       = "missing entry function @" ++ name
+  show (ErrDuplicateLabel name)       = "duplicate function name @" ++ name ++ " in UIRModule"
   show (ErrProgramEntryNeedsNoArgs n) = "program entry @" ++ n ++ " requires arguments"
 
 ||| Only programs enter through a nullary call. Libraries keep the parameter
 ||| and result types of the first export, checked against the ABI at emission.
 export
-imageEntry : ImageKind -> String -> (a -> List (Ty, OwnershipMode)) -> Maybe a -> Either AdmitError a
-imageEntry _ "" _ _ = Left ErrMissingEntryName
-imageEntry _ name _ Nothing = Left (ErrMissingEntryFn name)
-imageEntry ProgramImage name params (Just fn) =
-  case params fn of
-    [] => Right fn
-    _ => Left (ErrProgramEntryNeedsNoArgs name)
+imageEntry : ImageKind -> FnId -> (a -> FnGraph) -> Maybe a -> Either AdmitError a
+imageEntry _ entry _ Nothing = Left (ErrAdmitVerify (ErrMissingEntryFn entry))
+imageEntry ProgramImage _ graph (Just fn) =
+  if null (graph fn).params then Right fn else Left (ErrProgramEntryNeedsNoArgs (graph fn).fnName)
 imageEntry (LibraryImage _) _ _ (Just fn) = Right fn
+
+||| Two functions with one label would become one symbol for the linker.
+export
+distinctLabels : List FnGraph -> Either AdmitError ()
+distinctLabels = go SS.empty
+  where
+    go : SS.SortedSet String -> List FnGraph -> Either AdmitError ()
+    go _ [] = Right ()
+    go seen (f :: fs) =
+      if SS.contains f.fnName seen then Left (ErrDuplicateLabel f.fnName) else go (SS.insert f.fnName seen) fs
 
 ||| Both lowering and replay use the actual import registry and the same
 ||| function index for resolving the entry, calls and closure families.
@@ -3753,7 +3838,8 @@ admitSource : (imports : RustRegistry) -> ImageKind -> String -> UIRModule ->
 admitSource imports product source m with (moduleVerifyIndex imports m) proof indexed
   _ | Left e = Left (ErrAdmitVerify e)
   _ | Right ix = do
-    entry <- imageEntry product m.entryName (.params) (find (\f => f.fnName == m.entryName) m.fns)
+    distinctLabels m.fns
+    entry <- imageEntry product m.entry id (find (\f => f.fnId == m.entry) m.fns)
     Right linked <- pure (checkIndexed PhPreDefunc imports m ix indexed)
       | Left e => Left (ErrAdmitVerify e)
     Right (Admitted product source entry (MkVerifiedModule m linked))

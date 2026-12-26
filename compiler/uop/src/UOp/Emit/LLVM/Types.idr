@@ -23,6 +23,7 @@ import UOp.ExtSym
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
+import UOp.Pass.FrameCycles
 import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
 import UOp.Pass.ProfileHints
@@ -47,6 +48,7 @@ record LlvmEmitOptions where
   programName    : String
   rustImports    : RustRegistry
   profileHints   : ProfileHints
+  frameRoles     : FnFacts FrameRole
 
 -- 2. Closed LLVM IR Type & Value Representations
 
@@ -517,9 +519,7 @@ record ModCtx (0 s : Type) where
   layouts             : LayoutTable
   opts                : LlvmEmitOptions
   unsizedCells        : SumTable s (UnsizedCells s)
-  fnSigsByIdx         : STVec s FnEmitSig
-  fnSigByName         : StrMap FnEmitSig
-  fnOptTiers          : STVec s (FnOptTier, Bool)
+  fnSigs              : FnFacts (Maybe FnEmitSig)
   externSeenRef       : STRef s (StrMap ())
   externDecls         : STVec s String
   globals             : STVec s String
@@ -604,21 +604,12 @@ public export
 lookupValueTy : FnCtx s -> UOpId -> ST s (Maybe Ty)
 lookupValueTy fc = lookupValueTyST fc.scratch.nodeMap fc.scratch.argMap
 
-buildFnSigsST : UIRModule -> LayoutTable -> LlvmEmitOptions -> ST s (STVec s FnEmitSig, StrMap FnEmitSig)
+buildFnSigsST : UIRModule -> LayoutTable -> LlvmEmitOptions -> ST s (FnFacts (Maybe FnEmitSig))
 buildFnSigsST uir lays opts = do
-  let nFns = length uir.fns
-  sigsVec <- newSTVec nFns
-  tailBits <- tailConventionsST opts.emitNvptxIr uir
-  sigMapRef <- newSTRef (the (StrMap FnEmitSig) smEmpty)
-  forEachST uir.fns (\fg => do
-    i <- lenSTVec sigsVec
-    isTail <- testBitST tailBits i
-    let cc = if isTail then CCTail else CCC
-        sig = MkFnEmitSig fg (llvmGlobalRef fg.fnName) cc (llvmTy lays fg.retTy)
-    _ <- pushSTVec sigsVec sig
-    modifySTRef sigMapRef (smInsert fg.fnName sig))
-  sm <- readSTRef sigMapRef
-  pure (sigsVec, sm)
+  tails <- tailConventionsST opts.emitNvptxIr uir
+  factsFrom Nothing uir.nextFn <$> mapListST (\fg => do
+    isTail <- testBitST tails fg.fnId
+    pure (fg.fnId, Just (MkFnEmitSig fg (llvmGlobalRef fg.fnName) (if isTail then CCTail else CCC) (llvmTy lays fg.retTy)))) uir.fns
 
 ||| Shared read-only module-wide signature and layout cache reused across CGU shards.
 export
@@ -626,74 +617,8 @@ record SharedModMeta (0 s : Type) (0 uir : UIRModule) (0 lays : LayoutTable) whe
   constructor MkSharedModMeta
   steps        : SumTable s Nat
   unsizedCells : SumTable s (UnsizedCells s)
-  fnSigsByIdx  : STVec s FnEmitSig
-  fnSigByName  : StrMap FnEmitSig
-  fnOptTiers   : STVec s (FnOptTier, Bool)
+  fnSigs       : FnFacts (Maybe FnEmitSig)
   scratch      : FnScratch s
-
-stripKnownSuffix : String -> String -> Maybe String
-stripKnownSuffix suf s =
-  let sl = length suf
-      nl = length s
-  in if nl >= sl && isSuffixOf suf s
-       then Just (substr 0 (minus nl sl) s)
-       else Nothing
-
-parseFrameSccId : String -> Maybe Nat
-parseFrameSccId nm =
-  let n : Nat = length nm
-      start : Maybe Nat =
-        if isPrefixOf "__idr_ret_s" nm then Just 11
-        else if isPrefixOf "__idr_cont_s" nm then Just 12
-        else Nothing
-  in case start of
-       Nothing => Nothing
-       Just i0 => go (minus n i0) i0 0 False
-  where
-    go : Nat -> Nat -> Nat -> Bool -> Maybe Nat
-    go Z _ _ _ = Nothing
-    go (S fuel) i acc seen =
-      let c = StrIter.strCharAt nm (cast i)
-      in if c >= '0' && c <= '9'
-           then go fuel (S i) (acc * 10 + cast (ord c - ord '0')) True
-         else if c == '_' && seen then Just acc
-         else Nothing
-
--- Classify cold frame-overflow wrappers (`__slow`), framed workers shadowed by
--- a bounded native-stack `__fast` path, and SCC return/continuation dispatchers
--- once per module so LLVM focuses `-O3` inlining/vectorization on hot code.
-classifyFnTiersST : UIRModule -> ST s (STVec s (FnOptTier, Bool))
-classifyFnTiersST uir = do
-  let nFns = length uir.fns
-  fastBasesRef <- newSTRef (the (StrMap ()) smEmpty)
-  forEachST uir.fns (\fg =>
-    case stripKnownSuffix "__fast" fg.fnName of
-      Just base => modifySTRef fastBasesRef (smInsert base ())
-      Nothing   => pure ())
-  fastBases <- readSTRef fastBasesRef
-  liveFramedScc <- newSTNatMap (the Nat 16)
-  forEachST uir.fns (\fg =>
-    case stripKnownSuffix "__fr" fg.fnName of
-      Just base =>
-        whenST (isNothing (smLookup base fastBases)) $
-          forEachST fg.nodes (\nd => case directCall nd of
-            Just ct => whenJustST (parseFrameSccId ct.callee) (\sid => insertNatMap liveFramedScc sid ())
-            Nothing => pure ())
-      Nothing => pure ())
-  tiers <- newSTVec nFns
-  forEachST uir.fns (\fg => do
-    tier <-
-      if isSuffixOf "__slow" fg.fnName then pure (OptColdSize, True)
-      else case stripKnownSuffix "__fr" fg.fnName of
-        Just base => pure (if isJust (smLookup base fastBases) then (OptColdSize, False) else (OptHot, False))
-        Nothing => case parseFrameSccId fg.fnName of
-          Just sid => do
-            hasFramedOnly <- containsNatMap liveFramedScc sid
-            pure (if hasFramedOnly then (OptSize, False) else (OptColdSize, False))
-          Nothing => pure (OptHot, False)
-    _ <- pushSTVec tiers tier
-    pure ())
-  pure tiers
 
 public export
 sumCtor : LayoutTable -> (sid, cid : Nat) -> Maybe (SumLayoutInfo, CtorLayout)
@@ -796,8 +721,7 @@ buildArmTagMapST fg = do
 public export
 newSharedModMeta : (uir : UIRModule) -> (lays : LayoutTable) -> LlvmEmitOptions -> ST s (SharedModMeta s uir lays)
 newSharedModMeta uir lays opts = do
-  (fnSigsByIdx, fnSigByName) <- buildFnSigsST uir lays opts
-  fnOptTiers <- classifyFnTiersST uir
+  fnSigs <- buildFnSigsST uir lays opts
   scratch <- newFnScratch
   -- A reuse token carries no size and can cross function and shard boundaries.
   -- Only mark a constructor unsized when a reuse can actually supply a cell
@@ -807,34 +731,22 @@ newSharedModMeta uir lays opts = do
   anyMarkedRef <- newSTRef False
   let markCtor = markUnsizedCtor unsized anyMarkedRef
   let hasCrossFnTok = any (\fg => any (\p => fst p == TReuseTok) fg.params) uir.fns
-  paramMapRef <- newSTRef (the (SM.SortedMap (String, Nat) TokOrigin) SM.empty)
+  paramMapRef <- newSTRef (the (SM.SortedMap (FnId, Nat) TokOrigin) SM.empty)
   whenST hasCrossFnTok $ do
-    let nFns = length uir.fns
-    fnIdxMapRef <- newSTRef (the (StrMap Nat) smEmpty)
-    idx0 <- newSTRef (the Nat 0)
-    forEachST uir.fns (\fg => do
-      fi <- readSTRef idx0; writeSTRef idx0 (S fi)
-      modifySTRef fnIdxMapRef (smInsert fg.fnName fi))
-    fnIdxMap <- readSTRef fnIdxMapRef
     -- Undirected connected components over tail calls group each framed
     -- worker with its return dispatcher and continuations without crossing
     -- sentinel `InstCall` boundaries.
-    uf <- newSTUnionFind (max 1 nFns)
-    idxRef <- newSTRef (the Nat 0)
-    forEachST uir.fns (\fg => do
-      fi <- readSTRef idxRef; writeSTRef idxRef (S fi)
-      forEachST fg.nodes (\nd => case nd.instr of
-        InstTailCall nm => whenJustST (smLookup nm fnIdxMap) (\cfi => ignore (unionUF uf fi cfi))
-        _ => pure ()))
-    taintedGroups <- newSTBitSet (max 1 nFns)
+    uf <- newSTUnionFind uir.nextFn.size
+    forEachST uir.fns (\fg => forEachST fg.nodes (\nd => case nd.instr of
+      InstTailCall fn => ignore (unionUF uf fg.fnId.ordinal fn.ordinal)
+      _ => pure ()))
+    taintedGroups <- newSTBitSet uir.nextFn.size
     frameMapRef <- newSTRef (the (SM.SortedMap (Nat, Integer, Nat) TokOrigin) SM.empty)
     -- Pass A: collect frame-stored TReuseTok origins keyed by (group, contTag, offset).
-    idxA <- newSTRef (the Nat 0)
-    forEachST uir.fns (\fg => do
-      fi <- readSTRef idxA; writeSTRef idxA (S fi)
+    forEachST uir.fns (\fg =>
       whenST (any (\nd => nd.op == OpFrameOp) fg.nodes) $ do
         defs <- definitionTableST fg
-        grp <- findUF uf fi
+        grp <- findUF uf fg.fnId.ordinal
         forEachST fg.regions (\rn =>
           unlessST (isNil rn.stmts) $ do
             pushRef <- newSTRef (the (Maybe (UOpId, Nat)) Nothing)
@@ -882,17 +794,15 @@ newSharedModMeta uir lays opts = do
                 _ => setBitST taintedGroups grp))
     -- Pass B: collect TReuseTok origins passed into function parameters.
     fMap <- readSTRef frameMapRef
-    idxB <- newSTRef (the Nat 0)
     forEachST uir.fns (\fg => do
-      fi <- readSTRef idxB; writeSTRef idxB (S fi)
       let usesTok = any (\nd => nd.ty == TReuseTok) fg.nodes || any (\p => fst p == TReuseTok) fg.params
       whenST usesTok $ do
         defs <- definitionTableST fg
-        grp <- findUF uf fi
+        grp <- findUF uf fg.fnId.ordinal
         tainted <- testBitST taintedGroups grp
         armTags <- ifST (any (\nd => nd.op == OpFrameOp) fg.nodes)
                      (buildArmTagMapST fg) (newSTTable emptyBound)
-        forEachST fg.nodes (\nd => whenJustST (directCall nd) (\ct => let calleeNm = ct.callee in do
+        forEachST fg.nodes (\nd => whenJustST (directCall nd) (\ct => do
           let walkArgs : Nat -> List UOpId -> ST s ()
               walkArgs _ [] = pure ()
               walkArgs k (u :: us) = do
@@ -909,7 +819,7 @@ newSharedModMeta uir lays opts = do
                             Nothing => TokUnknown)
                       _ => pure TokUnknown
                     _ => pure TokUnknown
-                  modifySTRef paramMapRef (mergeTokMap (calleeNm, k) orig)
+                  modifySTRef paramMapRef (mergeTokMap (ct.callee, k) orig)
                 walkArgs (S k) us
           walkArgs 0 nd.src)))
   paramMap <- readSTRef paramMapRef
@@ -927,9 +837,9 @@ newSharedModMeta uir lays opts = do
               orig <- case mTok of
                 Just (Result _) => localTokOriginST lays defs tok
                 Just (Argument rId _) =>
-                  ifST (rId == fg.root && fg.fnName /= uir.entryName)
+                  ifST (rId == fg.root && fg.fnId /= uir.entry)
                     (pure (case findRootArgIdx tok rootArgs of
-                       Just k => fromMaybe TokUnknown (SM.lookup (fg.fnName, k) paramMap)
+                       Just k => fromMaybe TokUnknown (SM.lookup (fg.fnId, k) paramMap)
                        Nothing => TokUnknown))
                     (pure TokUnknown)
                 Nothing => pure TokUnknown
@@ -959,7 +869,7 @@ newSharedModMeta uir lays opts = do
           whenST added (writeSTRef changed True))
       readSTRef changed)
   steps <- newSumTable lays
-  pure (MkSharedModMeta steps unsized fnSigsByIdx fnSigByName fnOptTiers scratch)
+  pure (MkSharedModMeta steps unsized fnSigs scratch)
 
 -- Resolve the entire plan before the first shard can import a release.
 -- A recursive group owns one entry per sum, with initial depth zero.
@@ -1019,7 +929,7 @@ newModCtxFromShared uir lays opts shared fnHint = do
   attrGroupList <- newSTVec 16
   uniqueCounterRef <- newSTRef (the Nat 0)
   errRef <- newSTRef (the (Maybe AdmitError) Nothing)
-  pure (MkModCtx uir lays opts shared.unsizedCells shared.fnSigsByIdx shared.fnSigByName shared.fnOptTiers
+  pure (MkModCtx uir lays opts shared.unsizedCells shared.fnSigs
           externSeenRef externDecls globals helperFns emittedFns nvptxKernels
           strPoolRef textPoolRef atomPool
           sumReleaseKnown sumReleaseChildDone shared.steps

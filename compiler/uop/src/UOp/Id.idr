@@ -24,9 +24,10 @@ data Bound : IdSpace -> Type where
   MkBound : Nat -> Bound space
 
 public export
-UOpId, RegionId : Type
+UOpId, RegionId, FnId : Type
 UOpId = Id Definitions
 RegionId = Id Regions
+FnId = Id Functions
 
 public export
 (.ordinal) : Id space -> Nat

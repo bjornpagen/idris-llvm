@@ -278,10 +278,10 @@ emitChoice fc nd scrut arms defR = do
         | Nothing => recordError fc.emit.mod (ErrBadJumpTarget nd.home r)
       resolve w d rest ((makeMaskedIntConst w k, bb) :: acc)
 
-resolveCallee : ModCtx s -> UOpId -> String -> ST s (Maybe FnEmitSig)
-resolveCallee mod u nm = case smLookup nm mod.fnSigByName of
+resolveCallee : ModCtx s -> UOpId -> FnId -> ST s (Maybe FnEmitSig)
+resolveCallee mod u fn = case factAt mod.fnSigs fn of
   Just sig => pure (Just sig)
-  Nothing  => do recordError mod (ErrTypeMismatch u (TCRUnknownCallee nm)); pure Nothing
+  Nothing  => do recordError mod (ErrTypeMismatch u (TCRUnknownCallee fn)); pure Nothing
 
 -- The ownership verifier already established the probe and payload.
 -- A token carried through a frame may no longer name a local reset.
@@ -331,11 +331,11 @@ mutual
         [] => emitExitVal ctx retMode unitVal
         [rv] => emitExitVal ctx retMode rv
         _ => invalid fc nd
-      InstCall name => do
-        Just sig <- resolveCallee ctx.mod uid name | Nothing => pure ()
+      InstCall fn => do
+        Just sig <- resolveCallee ctx.mod uid fn | Nothing => pure ()
         emitCallRef ctx sig.cc sig.retTy sig.globalRef srcs >>= bindVal fc uid
-      InstTailCall name => do
-        Just sig <- resolveCallee ctx.mod uid name | Nothing => pure ()
+      InstTailCall fn => do
+        Just sig <- resolveCallee ctx.mod uid fn | Nothing => pure ()
         let transfer = tailTransfer retMode fc.fnCC sig.cc fc.fg.retTy sig.graph.retTy
         res <- emitCallCore ctx transfer sig.cc sig.retTy sig.globalRef srcs
         emitExitVal ctx retMode res

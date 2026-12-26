@@ -556,9 +556,9 @@ mutual
           in stepComp w p
 
   stepLowerRegion r jEnv lEnv vEnv stmtsRev (SCall {sig} _ args k) st inv
-      with (allocNode sig.retTy r (lookupAllVars vEnv args) (InstCall sig.fnName) st) proof eq
+      with (allocNode sig.retTy r (lookupAllVars vEnv args) (InstCall sig.fnId) st) proof eq
     _ | (u, st1) =
-      let 0 p = stepAllocWith sig.retTy r (lookupAllVars vEnv args) (InstCall sig.fnName) st u st1 eq
+      let 0 p = stepAllocWith sig.retTy r (lookupAllVars vEnv args) (InstCall sig.fnId) st u st1 eq
                   (allPhasesAllowed ph OpCall Refl Refl) inv
       in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1 p.inv1)
 
@@ -823,8 +823,8 @@ mutual
           in stepComp w p
 
   stepLowerRegion r jEnv lEnv vEnv stmtsRev (TTailCall {sig} _ args) st inv
-      with (allocNode TUnit r (lookupAllVars vEnv args) (InstTailCall sig.fnName) st) proof eq
-    _ | (u, st1) = stepAllocWith TUnit r (lookupAllVars vEnv args) (InstTailCall sig.fnName) st u st1 eq (allPhasesAllowed ph OpTailCall Refl Refl) inv
+      with (allocNode TUnit r (lookupAllVars vEnv args) (InstTailCall sig.fnId) st) proof eq
+    _ | (u, st1) = stepAllocWith TUnit r (lookupAllVars vEnv args) (InstTailCall sig.fnId) st u st1 eq (allPhasesAllowed ph OpTailCall Refl Refl) inv
 
   stepLowerRegion r jEnv lEnv vEnv stmtsRev (TCrash cause loc args) st inv
       with (allocNode TUnit r (lookupAllVars vEnv args) (InstCrash cause loc) st) proof eq
@@ -933,15 +933,15 @@ rootLookupFinish rNode id0 st2 ge1 =
   rewrite finishRegionRgns (popScope st2.scopes) rNode st2 in
   lookupRegionZeroSkipsPos rNode id0 st2.rgnsRev ge1
 
-0 finishLowerSound : {ph : Phase} -> {0 fnName : _} -> {0 retTy : Ty} ->
+0 finishLowerSound : {ph : Phase} -> {0 fnId, fnName : _} -> {0 retTy : Ty} ->
                      (pIds : List BlockArg) -> (bStmts : List SpineItem) -> (bTerm : UOpId) ->
                      (st2 : BuildState) ->
                      Progress ph (enterRegionState UOp.Arena.initBuild) st2 (\stack => pending pIds stack) ->
                      LoweredProps ph
-                       (MkFnGraph fnName retTy UOp.Arena.rootId
+                       (MkFnGraph fnId fnName retTy UOp.Arena.rootId
                          (reverse (finishRegionState (regionFromSpine UOp.Arena.rootId Nothing RgnFnBody pIds bStmts bTerm) st2).nodesRev)
                          (reverse (finishRegionState (regionFromSpine UOp.Arena.rootId Nothing RgnFnBody pIds bStmts bTerm) st2).rgnsRev))
-finishLowerSound {ph} {fnName} {retTy} pIds bStmts bTerm st2 bodyStep =
+finishLowerSound {ph} {fnId} {fnName} {retTy} pIds bStmts bTerm st2 bodyStep =
   let 0 sWrap : StepPost ph UOp.Arena.initBuild (finishRegionState (regionFromSpine UOp.Arena.rootId Nothing RgnFnBody pIds bStmts bTerm) st2) =
         replace {p = \rid => StepPost ph UOp.Arena.initBuild (finishRegionState (regionFromSpine rid Nothing RgnFnBody pIds bStmts bTerm) st2)}
                 UOp.Arena.initBuildNextRgn
@@ -967,7 +967,7 @@ finishLowerSound {ph} {fnName} {retTy} pIds bStmts bTerm st2 bodyStep =
 
 public export
 0 lowerToArenaSound : {ph : Phase} -> (fn : TypedFn tenv sigs cenv ph) -> LoweredProps ph (lowerToArena fn)
-lowerToArenaSound (MkTypedFn fnName params retTy body)
+lowerToArenaSound (MkTypedFn fnId fnName params retTy body)
     with (allocParamsEnv params (enterRegionState UOp.Arena.initBuild)) proof eq1
   _ | (pIds, pEnv, st1)
       with (lowerRegionBody rootId ENil ENil pEnv [] body st1) proof eq2
@@ -977,7 +977,7 @@ lowerToArenaSound (MkTypedFn fnName params retTy body)
                    (stepEnterRgn UOp.Arena.initBuild (initBuildInv ph))
             0 s2 : StepPost ph st1 st2 = rewrite sym (tripleTrd eq2) in
                  stepLowerRegion rootId ENil ENil pEnv [] body st1 s1.inv1
-        in finishLowerSound {fnName} {retTy} pIds bStmts bTerm st2 (stepComp s1 s2)
+        in finishLowerSound {fnId} {fnName} {retTy} pIds bStmts bTerm st2 (stepComp s1 s2)
 
 ||| Universal theorem: every node emitted by `lowerToArena` obeys phase discipline.
 public export

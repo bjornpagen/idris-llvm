@@ -555,7 +555,7 @@ portModes fg (ProductForm d _ _) =
 portModes _ _ = True
 
 kernel : FnGraph -> UIRModule
-kernel fg = MkUIRModule fg.fnName [] [] [fg]
+kernel fg = kernelModule fg []
 
 -- A generated product already has closed regions. Keep its exact range
 -- sites on the checked graph. Only external graphs undergo array planning.

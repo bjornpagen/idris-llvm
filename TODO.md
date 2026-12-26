@@ -17,9 +17,6 @@ raise one.
 
 ## Open
 
-2. **Function references.** `InstCall`, `InstTailCall`, `FnGraph.fnName` and
-   `UIRModule.entryName` hold `String`. Replace them with an index into the
-   module's function table.
 3. **Typed errors outside the core.** `Either String` and `Maybe String` remain
    in `UOp/Pass`, `UOp/Emit` and `compiler/front`.
 4. **Meaning, not only shape.** Still unproved: that the graph `Front.Builder`

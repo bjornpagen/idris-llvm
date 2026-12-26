@@ -283,7 +283,7 @@ lowerDecideGraph th =
         (rRetId, sA) = emitN (\u => (mkTermNode u rootId [redId] InstReturn).node) s9
         rootR = MkRegionNode rootId Nothing RgnFnBody [] [] [redId] rRetId
         bodyR = MkRegionNode bodyId (Just rootId) RgnReduceBody [MkBlockArg ivId i64Ty Borrow] [] [] bRetId
-    Right (MkFnGraph ("decide_" ++ th.name) u32Ty rootId (reverse (snd sA)) [rootR, bodyR])
+    Right (loneGraph ("decide_" ++ th.name) u32Ty rootId (reverse (snd sA)) [rootR, bodyR])
 
 -- 5. Five Hardware-Agnostic Theorems (Zero Backend Names!)
 

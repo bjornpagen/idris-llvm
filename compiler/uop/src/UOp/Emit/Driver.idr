@@ -28,6 +28,7 @@ import UOp.Pass.Pipeline
 import UOp.Op
 import UOp.Pass.STTables
 import UOp.Pass.InlineGraph
+import UOp.Pass.InlineUtil
 import UOp.Pass.Layout
 import UOp.Pass.TailLoop
 import UOp.Rust
@@ -671,22 +672,22 @@ record StackActivation where
   constructor Calls
   symbol : String
   incoming : Nat
-  edges : List (Nat, Transfer)
+  edges : List (FnId, Transfer)
 
 -- A release SCC already has a single depth. Keep each member's retained
 -- calls paired with its own frame. The member with the largest frame need
 -- not be the one with the deepest callee.
 Vertices : Type -> Type
-Vertices s = STVec s (List StackActivation)
+Vertices s = STMap FnId s (List StackActivation)
 
 record Component where
   constructor TogetherAt
-  indices : List Nat
+  indices : List FnId
   frames : List StackActivation
   depthBound : Nat
 
 export
-data StackPlan = Components TargetProfile Nat (StrMap ()) (List Component)
+data StackPlan = Components TargetProfile (Bound Functions) (StrMap ()) (List Component)
 
 -- Only our emitter asks LLVM for frame sizes, so every row is a function
 -- of the plan, an export adapter or a function of an imported package.
@@ -713,14 +714,13 @@ claimFrames imports (Components _ _ names _) measured rows =
 -- Verify that every intra-component RetainFrame edge strictly decrements a
 -- trailing unsigned 32-bit countdown parameter checked for zero at entry, and
 -- that every external caller supplies a constant upper bound on that parameter.
-verifyBoundedCycleST : STVec s FnGraph -> Nat -> StrMap (Nat, Ty) -> STBitSet s ->
-                       STIdTable Nat s (List Nat) -> List Nat -> STBitSet s -> ST s (Maybe Nat)
-verifyBoundedCycleST fnVec fnCount slots tailCC callersOf part inside = do
+verifyBoundedCycleST : STMap FnId s FnGraph -> STSet FnId s -> STIdTable FnId s (List FnId) ->
+                       List FnId -> STSet FnId s -> ST s (Maybe Nat)
+verifyBoundedCycleST fns tailCC callersOf part inside = do
   okRef <- newSTRef True
   budgetRef <- newSTRef (the Nat 0)
   forEachST part (\i => whenST !(readSTRef okRef) $ do
-    ifST (i >= fnCount) (writeSTRef okRef False) $ do
-      Just fg <- readSTVec fnVec i | Nothing => writeSTRef okRef False
+      Just fg <- lookupST fns i | Nothing => writeSTRef okRef False
       ifST (any (isValueSubRgnKind . (.kind)) fg.regions) (writeSTRef okRef False) $ do
         Just root <- pure (fastRootRegion fg) | Nothing => writeSTRef okRef False
         Just (MkBlockArg bId (TInt W32 Unsigned) _) <- pure (last' root.args)
@@ -745,16 +745,16 @@ verifyBoundedCycleST fnVec fnCount slots tailCC callersOf part inside = do
                     _ => pure False
           forEachST fg.nodes (\nd => whenST !(readSTRef okRef) $ case directCall nd of
             Nothing => pure ()
-            Just ct => whenJustST (smLookup ct.callee slots) (\(v, ty) => whenST !(testBitST inside v) $ do
+            Just ct => whenJustST !(lookupST fns ct.callee) (\callee => whenST !(testBitST inside ct.callee) $ do
               inSlow <- testBitST slowRgns nd.home
               ifST inSlow (writeSTRef okRef False) $ do
                 Just arg <- pure (last' nd.src) | Nothing => writeSTRef okRef False
                 isRetain <- case nd.instr of
                   InstCall _ => pure True
                   InstTailCall _ => do
-                    calleeTail <- testBitST tailCC v
+                    calleeTail <- testBitST tailCC ct.callee
                     pure (case tailTransfer (returnSite True) (if callerTail then CCTail else CCC)
-                                 (if calleeTail then CCTail else CCC) fg.retTy ty of
+                                 (if calleeTail then CCTail else CCC) fg.retTy callee.retTy of
                             RetainFrame => True
                             ReplaceFrame => False)
                   _ => pure True
@@ -763,24 +763,21 @@ verifyBoundedCycleST fnVec fnCount slots tailCC callersOf part inside = do
                 unlessST valid (writeSTRef okRef False))))
   -- Verify every external caller supplies a constant u32 budget.
   forEachST part (\v => whenST !(readSTRef okRef) $ do
-    callers <- readIdTableOr callersOf v []
+    Just callers <- readIdTable callersOf v | Nothing => writeSTRef okRef False
     forEachST callers (\u => whenST !(readSTRef okRef) $ do
       inPart <- testBitST inside u
       unlessST inPart $ do
-        ifST (u >= fnCount) (writeSTRef okRef False) $ do
-          Just callerFg <- readSTVec fnVec u | Nothing => writeSTRef okRef False
+          Just callerFg <- lookupST fns u | Nothing => writeSTRef okRef False
           cns <- loadNodeTblST callerFg.nodes
           forEachST callerFg.nodes (\nd => whenST !(readSTRef okRef) $ case directCall nd of
             Nothing => pure ()
-            Just ct => case smLookup ct.callee slots of
-              Just (target, _) => whenST (target == v) $ do
+            Just ct => whenST (ct.callee == v) $ do
                 Just arg <- pure (last' nd.src) | Nothing => writeSTRef okRef False
                 Just cNd <- lookupST cns arg | Nothing => writeSTRef okRef False
                 case cNd.instr of
                   InstConst (CBits W32 Unsigned raw) =>
                     modifySTRef budgetRef (maxOf (cast (maskBits W32 raw)))
-                  _ => writeSTRef okRef False
-              Nothing => pure ())))
+                  _ => writeSTRef okRef False)))
   ok <- readSTRef okRef
   k <- readSTRef budgetRef
   pure (if ok then Just (max 1 k) else Nothing)
@@ -790,36 +787,35 @@ lost = BrokenGraph . ErrAdmitVerify
 
 -- Only entry-reachable components can contribute to the bound. All
 -- successors precede their callers in Tarjan order.
-sealStackST : TargetProfile -> (hosts : List String) -> Nat -> STVec s FnGraph -> Nat -> StrMap (Nat, Ty) ->
-              STBitSet s -> Vertices s -> ST s (Either CompileError StackPlan)
-sealStackST tp hosts roots fnVec fnCount slots tailCC rows = do
-  n <- lenSTVec rows
-  adj <- newSTIdTable n (the (List Nat) [])
-  callersOf <- newSTIdTable n (the (List Nat) [])
+sealStackST : TargetProfile -> (hosts : List String) -> (roots, end : Bound Functions) -> STMap FnId s FnGraph ->
+              STSet FnId s -> Vertices s -> ST s (Either CompileError StackPlan)
+sealStackST tp hosts roots end fns tailCC rows = do
+  adj <- newSTIdTable end (the (List FnId) [])
+  callersOf <- newSTIdTable end (the (List FnId) [])
   -- An unreachable function can still be emitted, so it keeps its name.
   names <- newSTRef (foldr (\name => smInsert name ()) smEmpty hosts)
-  forRangeST 0 n (\i => do
-    Just members <- readSTVec rows i | Nothing => pure ()
+  forIdsST end (\i => do
+    Just members <- lookupST rows i | Nothing => pure ()
     modifySTRef names (\seen => foldr (\row => smInsert row.symbol ()) seen members)
     let es = foldr (\row, rest => foldr ((::) . fst) rest row.edges) [] members
     writeIdTable adj i es
     forEachST es (\v => modifyIdTable callersOf v (i ::)))
-  parts <- strongComponentsST adj
-  inside <- newSTBitSet n
-  reached <- newSTBitSet n
+  parts <- idComponentsST adj
+  inside <- newSTBitSet end
+  reached <- newSTBitSet end
   err <- newSTRef (the (Maybe CompileError) Nothing)
   groups <- newSTRef (the (List Component) [])
   forEachST (reverse parts) (\part => do
-    active <- anyListST (\i => if i < roots then pure True else testBitST reached i) part
+    active <- anyListST (\i => if within roots i then containsST rows i else testBitST reached i) part
     whenST active $ do
       forEachST part (setBitST inside)
       cycle <- newSTRef (the (Maybe CompileError) Nothing)
       members <- foldListST (\acc, i => do
-        Just frames <- readSTVec rows i
+        Just frames <- lookupST rows i
           | Nothing => do writeSTRef err (Just (lost (ErrMissingFunction i)))
                           pure acc
         forEachST frames (\row => forEachST row.edges (\(v,t) => do
-          whenST (v >= roots) (setBitST reached v)
+          unlessST (within roots v) (setBitST reached v)
           case t of
             ReplaceFrame => pure ()
             RetainFrame => do
@@ -829,7 +825,7 @@ sealStackST tp hosts roots fnVec fnCount slots tailCC rows = do
       bound <- case !(readSTRef cycle) of
         Nothing => pure (the Nat 0)
         found => do
-          mb <- verifyBoundedCycleST fnVec fnCount slots tailCC callersOf part inside
+          mb <- verifyBoundedCycleST fns tailCC callersOf part inside
           case mb of
             Just k => pure k
             Nothing => do
@@ -838,28 +834,35 @@ sealStackST tp hosts roots fnVec fnCount slots tailCC rows = do
       forEachST part (clearBitST inside)
       modifySTRef groups (TogetherAt part members bound ::))
   Nothing <- readSTRef err | Just e => pure (Left e)
-  Right <$> (Components tp n <$> readSTRef names <*> readSTRef groups)
+  Right <$> (Components tp end <$> readSTRef names <*> readSTRef groups)
 
 record Disposal where
   constructor Release
-  full, children : Nat
+  full, children : FnId
   kind : ReleaseKind
 
 record StackGraph (0 s : Type) where
   constructor Graph
   rows : Vertices s
-  finalizer : Maybe Nat
+  next : STRef s (Bound Functions)
+  finalizer : Maybe FnId
   sums : SumTable s Disposal
   failed : STRef s (Maybe CompileError)
 
-connect : StackGraph s -> Nat -> Nat -> Transfer -> ST s ()
-connect g i j how = do
-  Just (caller :: rest) <- readSTVec g.rows i
-    | _ => writeSTRef g.failed (Just (lost (ErrMissingFunction i)))
-  _ <- replaceSTVec g.rows i ({ edges := (j,how) :: caller.edges } caller :: rest)
-  pure ()
+-- The functions of the runtime are numbered after those of the program.
+addRow : Vertices s -> STRef s (Bound Functions) -> List StackActivation -> ST s FnId
+addRow rows next row = do
+  fn <- allotST next
+  insertST rows fn row
+  pure fn
 
-dropValue : StackGraph s -> Nat -> Ty -> ST s ()
+connect : StackGraph s -> FnId -> FnId -> Transfer -> ST s ()
+connect g i j how = do
+  Just (caller :: rest) <- lookupST g.rows i
+    | _ => writeSTRef g.failed (Just (lost (ErrMissingFunction i)))
+  insertST g.rows i ({ edges := (j,how) :: caller.edges } caller :: rest)
+
+dropValue : StackGraph s -> FnId -> Ty -> ST s ()
 dropValue g i ty = forEachST (releaseTargets (sumTableLayouts g.sums) ty) (\sid => do
   Just dest <- lookupSumEntry g.sums sid | Nothing => pure ()
   connect g i dest.full RetainFrame)
@@ -871,14 +874,14 @@ releaseGraph : Nat -> StackGraph s -> List ReleaseGroup -> ST s ()
 releaseGraph tailBase g groups = do
   let lays = sumTableLayouts g.sums
   forEachST groups (\group => do
-    full <- pushSTVec g.rows (if needsSharedPop group then [Calls sccPopName tailBase []] else [])
+    full <- addRow g.rows g.next (if needsSharedPop group then [Calls sccPopName tailBase []] else [])
     forEachST group.members (\si => do
-      children <- pushSTVec g.rows [Calls (sumReleaseChildName si.sumId) 0 []]
+      children <- addRow g.rows g.next [Calls (sumReleaseChildName si.sumId) 0 []]
       putSumEntry g.sums si.sumId (Release full children group.releaseKind)))
   forEachST groups (\group => forEachST group.members (\si => do
     Just node <- lookupSumEntry g.sums si.sumId | Nothing => writeSTRef g.failed (Just (lost (ErrOpenType (TSum si.sumId))))
-    Just peers <- readSTVec g.rows node.full | Nothing => writeSTRef g.failed (Just (lost (ErrOpenType (TSum si.sumId))))
-    _ <- replaceSTVec g.rows node.full (Calls (sumReleaseName si.sumId) (if isSteppedKind node.kind then tailBase else 0) [] :: peers)
+    Just peers <- lookupST g.rows node.full | Nothing => writeSTRef g.failed (Just (lost (ErrOpenType (TSum si.sumId))))
+    insertST g.rows node.full (Calls (sumReleaseName si.sumId) (if isSteppedKind node.kind then tailBase else 0) [] :: peers)
     eachReleaseTarget lays si (\sid => do
       Just dest <- lookupSumEntry g.sums sid | Nothing => pure ()
       connect g node.children dest.full RetainFrame
@@ -887,28 +890,28 @@ releaseGraph tailBase g groups = do
 
 -- Only subtrees of a value-producing region return into a continuation.
 -- The same parent walk classifies these sites during tail lowering.
-callsST : StackGraph s -> StrMap (Nat, Ty) -> STBitSet s -> Nat -> FnGraph -> ST s ()
-callsST g slots tailCC i f = do
+callsST : StackGraph s -> STMap FnId s FnGraph -> STSet FnId s -> FnGraph -> ST s ()
+callsST g fns tailCC f = do
   scopes <- ifST (any (isValueSubRgnKind . (.kind)) f.regions) (do
     let cap = regionCapacity f
     regions <- newSTNatMap cap
     forEachST f.regions (\r => insertNatMap regions r.rgnId r)
     Just <$> computeFnRetRgnsST regions f.regions cap) (pure Nothing)
-  caller <- testBitST tailCC i
+  caller <- testBitST tailCC f.fnId
   defs <- newSTRef (the (Maybe (STMap UOpId s Definition)) Nothing)
   forEachST f.nodes (\nd => do
-    let call = \name, isTail => case smLookup name slots of
-          Nothing => writeSTRef g.failed (Just (lost (ErrTypeMismatch nd.nodeId (TCRUnknownCallee name))))
-          Just (j, ty) => do
+    let call = \fn, isTail => case !(lookupST fns fn) of
+          Nothing => writeSTRef g.failed (Just (lost (ErrTypeMismatch nd.nodeId (TCRUnknownCallee fn))))
+          Just target => do
             transfer <- ifST isTail (do
-              callee <- testBitST tailCC j
+              callee <- testBitST tailCC fn
               outer <- case scopes of
                 Nothing => pure True
                 Just bits => testBitST bits nd.home
               pure (tailTransfer (returnSite outer)
                      (if caller then CCTail else CCC) (if callee then CCTail else CCC)
-                     f.retTy ty)) (pure RetainFrame)
-            connect g i j transfer
+                     f.retTy target.retTy)) (pure RetainFrame)
+            connect g f.fnId fn transfer
     let release = \x => do
           seen <- readSTRef defs
           table <- case seen of
@@ -923,11 +926,11 @@ callsST g slots tailCC i f = do
             -- same entry bound (fusedDropBound).
             (InstReset ReleaseFields, TSum id) => do
               Just route <- lookupSumEntry g.sums id | Nothing => pure ()
-              connect g i route.children RetainFrame
-            (_, ty) => dropValue g i ty
+              connect g f.fnId route.children RetainFrame
+            (_, ty) => dropValue g f.fnId ty
     case nd.instr of
-      InstCall name => call name False
-      InstTailCall name => call name True
+      InstCall fn => call fn False
+      InstTailCall fn => call fn True
       InstAlloc AllocCaf => whenJustST g.finalizer (\j => dropValue g j nd.ty)
       InstDrop DropFull => forEachST nd.src release
       InstDrop DropUniqueDeep => forEachST nd.src release
@@ -939,41 +942,34 @@ export
 planStack : {lays : LayoutTable} -> TargetProfile -> Bool -> (m : UIRModule) -> ShardPlan m lays ->
             Either CompileError StackPlan
 planStack {lays} tp checked m plan = runST (\s => do
-  let slots = linkedSlots m.fns
-      isWasm = hwBackend tp.hw == BackendWasm64
+  let isWasm = hwBackend tp.hw == BackendWasm64
       isPtx  = hwBackend tp.hw == BackendPTX
-      n = length m.fns
-  tailCC <- if isPtx then newSTBitSet {s} n else markTailST slots m
-  rows <- newSTVec (n + 2)
+  fns <- indexFnsST {s} m
+  tailCC <- tailConventionsST isPtx m
+  next <- newSTRef m.nextFn
+  rows <- newSTTable m.nextFn
   forEachST m.fns (\f => do
-    i <- lenSTVec rows
-    tail <- testBitST tailCC i
+    tail <- testBitST tailCC f.fnId
     let incoming = incomingArea (Just lays) tp (if tail then CCTail else CCC) f.retTy f.params
-    _ <- pushSTVec rows [Calls f.fnName incoming []]
-    pure ())
+    insertST rows f.fnId [Calls f.fnName incoming []])
   let groups = concatMap (.releases) (codeUnits plan)
-  let entry = if isWasm || isPtx || m.entryName == ""
-                 then Nothing else smLookup m.entryName slots
+  entry <- ifST (isWasm || isPtx) (pure Nothing) (lookupST fns m.entry)
   root <- case entry of
     Nothing => pure Nothing
-    Just (i,ty) => do
-      body <- pushSTVec rows [Calls bodyName 0 [(i, RetainFrame)]]
-      pure (Just (body,ty))
+    Just f => do
+      body <- addRow rows next [Calls bodyName 0 [(f.fnId, RetainFrame)]]
+      pure (Just (body, f.retTy))
   finalizer <- ifST checked
-    (Just <$> pushSTVec rows [Calls "__idris_release_cells" 0 []]) (pure Nothing)
-  roots <- lenSTVec rows
-  g <- Graph rows finalizer <$> newSumTable lays <*> newSTRef Nothing
+    (Just <$> addRow rows next [Calls "__idris_release_cells" 0 []]) (pure Nothing)
+  roots <- readSTRef next
+  g <- Graph rows next finalizer <$> newSumTable lays <*> newSTRef Nothing
   releaseGraph (returnSlot tp) g groups
   whenJustST root (\(body,ty) => dropValue g body ty)
-  position <- newSTRef (the Nat 0)
-  forEachST m.fns (\f => do
-    i <- readSTRef position
-    writeSTRef position (S i)
-    callsST g slots tailCC i f)
-  fnVec <- fromListSTVec m.fns
+  forEachST m.fns (callsST g fns tailCC)
   Nothing <- readSTRef g.failed | Just e => pure (Left e)
+  end <- readSTRef next
   -- `main` runs on the process stack, before the bounded one exists.
-  sealStackST tp (if isWasm then ["run"] else maybe [] (const ["main"]) root) roots fnVec n slots tailCC rows)
+  sealStackST tp (if isWasm then ["run"] else maybe [] (const ["main"]) root) roots end fns tailCC rows)
 
 -- One edge contributes its own retained bytes in addition to the depth
 -- reached below it. A replacement contributes no bytes across the call.
@@ -1055,7 +1051,7 @@ computeMaxStackBytes (Components tp n _ parts) frames = runST (\s => do
             let size = row.incoming + fromMaybe 0 (smLookup row.symbol frames)
             modifySTRef best (maxOf size)
             forEachST row.edges (\(v, transfer) => do
-              downstream <- readIdTableOr depths v 0
+              Just downstream <- readIdTable depths v | Nothing => pure ()
               modifySTRef best (maxOf (edgeDemand transfer size (returnSlot tp) downstream))))
           depth <- readSTRef best
           forEachST group.indices (\i => writeIdTable depths i depth)
@@ -1070,7 +1066,7 @@ computeMaxStackBytes (Components tp n _ parts) frames = runST (\s => do
             forEachST row.edges (\(v, transfer) => do
               intra <- testBitST inGroup v
               unlessST intra $ do
-                downstream <- readIdTableOr depths v 0
+                Just downstream <- readIdTable depths v | Nothing => pure ()
                 modifySTRef maxOutRef (maxOf (edgeDemand transfer size (returnSlot tp) downstream))))
           maxSelf <- readSTRef maxSelfRef
           maxOut <- readSTRef maxOutRef

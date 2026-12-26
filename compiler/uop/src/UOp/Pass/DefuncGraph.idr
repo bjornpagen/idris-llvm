@@ -21,11 +21,6 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
-public export
-indexFrom : Nat -> List a -> List (Nat, a)
-indexFrom _ []        = []
-indexFrom i (x :: xs) = (i, x) :: indexFrom (S i) xs
-
 -- Both conversions run this traversal. A successful return carries
 -- the postcondition of the actual table lookup, not of a model map.
 public export
@@ -138,9 +133,9 @@ retargetLambdaToClosureCtor sumId ctorId isZeroCap nd =
 
 ||| Rewrite an `OpApply` node into a direct call to its closure family's dispatcher.
 public export
-rewriteApplyToCall : String -> UOpNode -> UOpNode
-rewriteApplyToCall dispName nd =
-  (mkStmtNode nd.nodeId nd.ty nd.home nd.src (InstCall dispName)).node
+rewriteApplyToCall : FnId -> UOpNode -> UOpNode
+rewriteApplyToCall dispatcher nd =
+  (mkStmtNode nd.nodeId nd.ty nd.home nd.src (InstCall dispatcher)).node
 
 ||| Update a capture-bearing `OpLambda` or `OpMemoDelay` after dead-capture pruning.
 public export
@@ -161,6 +156,7 @@ data TermId : Type where
 export
 record FnBuildST (0 s : Type) where
   constructor MkFnBuildST
+  fnId     : FnId
   fnName   : String
   fnRetTy  : Ty
   nextN    : STRef s (Bound Definitions)
@@ -169,13 +165,13 @@ record FnBuildST (0 s : Type) where
   rgnsVec  : STVec s RegionNode
 
 export
-newFnBuildST : String -> Ty -> ST s (FnBuildST s)
-newFnBuildST nm rt = do
+newFnBuildST : FnId -> String -> Ty -> ST s (FnBuildST s)
+newFnBuildST fn nm rt = do
   nn <- newSTRef emptyBound
   nr <- newSTRef (snd (allot emptyBound))
   nv <- newSTVec 16
   rv <- newSTVec 8
-  pure (MkFnBuildST nm rt nn nr nv rv)
+  pure (MkFnBuildST fn nm rt nn nr nv rv)
 
 export
 allocRegionIdST : FnBuildST s -> ST s RegionId
@@ -205,10 +201,10 @@ emitTagST b h cell = do
   pushCheckedNodeST b (mkStmtNode nid (TInt W32 Unsigned) h [cell] InstTag)
 
 export
-emitTailCallTermST : FnBuildST s -> RegionId -> String -> List UOpId -> ST s TermId
-emitTailCallTermST b h fnNm args = do
+emitTailCallTermST : FnBuildST s -> RegionId -> FnId -> List UOpId -> ST s TermId
+emitTailCallTermST b h fn args = do
   nid <- allotST b.nextN
-  map MkTermId (pushCheckedNodeST b (mkTermNode nid h args (InstTailCall fnNm)))
+  map MkTermId (pushCheckedNodeST b (mkTermNode nid h args (InstTailCall fn)))
 
 export
 emitSwitchTermST : FnBuildST s -> RegionId -> UOpId -> List (Integer, RegionId) -> RegionId -> ST s TermId
@@ -240,7 +236,7 @@ finishFnBuildST : FnBuildST s -> RegionId -> ST s FnGraph
 finishFnBuildST b rootR = do
   nds <- toListSTVec b.nodesVec
   rgs <- toListSTVec b.rgnsVec
-  pure (MkFnGraph b.fnName b.fnRetTy rootR nds rgs)
+  pure (MkFnGraph b.fnId b.fnName b.fnRetTy rootR nds rgs)
 
 ||| Compact surviving nodes and regions densely (`0..N'-1`, `0..R'-1`) while
 ||| verifying that no surviving node, region, instruction, or root references

@@ -2,7 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Mutable rank-2 `Linear.ST` interprocedural inlining environment
 ||| (`STInlineEnv`), call counts and post-inline cleanup. All workers
-||| already exist when inlining begins, so the name index is immutable.
+||| already exist when inlining begins, so the id supply is fixed.
 module UOp.Pass.InlineEnv
 
 import Data.List
@@ -85,16 +85,15 @@ Show InlineStats where
 public export
 record STInlineEnv (0 s : Type) where
   constructor MkSTInlineEnv
-  entryName     : String
+  entry         : FnId
+  end           : Bound Functions
   sums          : List (Nat, List (List Ty))
   sumTbl        : ConstructorRows
-  fnsTbl        : STTable s FnGraph
-  fnCount       : Nat
-  fnByName      : StrMap Nat
-  fixed         : STBitSet s
-  retained      : STBitSet s
-  callCountTbl  : STNatMap s Nat
-  infoTbl       : STTable s FnInlineInfo
+  fnsTbl        : STMap FnId s FnGraph
+  fixed         : STSet FnId s
+  retained      : STSet FnId s
+  callCountTbl  : STMap FnId s Nat
+  infoTbl       : STMap FnId s FnInlineInfo
   statsRef      : STRef s InlineStats
   optNotes       : OptNoteLog s
   profile        : ProfileHints
@@ -106,90 +105,82 @@ conservativeDce : FnGraph -> FnGraph
 conservativeDce fg =
   Builtin.fst (dceAndCompactFn noCallPermissions fg)
 
-incCallCountST : STInlineEnv s -> Nat -> ST s ()
+incCallCountST : STInlineEnv s -> FnId -> ST s ()
 incCallCountST env ci = modifyST env.callCountTbl ci (\cur => Just (S (fromMaybe 0 cur)))
 
 public export
 addCallCountsST : STInlineEnv s -> List UOpNode -> ST s ()
-addCallCountsST env nds = targetsST env.fnByName nds (incCallCountST env)
+addCallCountsST env nds = targetsST nds (incCallCountST env)
 
 public export
-decCallCountST : STInlineEnv s -> Nat -> ST s ()
+decCallCountST : STInlineEnv s -> FnId -> ST s ()
 decCallCountST env ci = modifyST env.callCountTbl ci (\cur => Just (minus (fromMaybe 0 cur) 1))
 
 public export
 subCallCountsST : STInlineEnv s -> List UOpNode -> ST s ()
-subCallCountsST env nds = targetsST env.fnByName nds (decCallCountST env)
+subCallCountsST env nds = targetsST nds (decCallCountST env)
 
 ||| The callees of every body, one entry per call.
 export
-callEdgesST : Nat -> STTable s FnGraph -> StrMap Nat -> ST s (STIdTable Nat s (List Nat))
-callEdgesST n fns names = do
-  edges <- newSTIdTable n (the (List Nat) [])
-  forRangeST 0 n (\i => whenJustST !(lookupST fns i) (\f =>
-    targetsST names f.nodes (\j => modifyIdTable edges i (j ::))))
+callEdgesST : UIRModule -> ST s (STIdTable FnId s (List FnId))
+callEdgesST m = do
+  edges <- newSTIdTable m.nextFn (the (List FnId) [])
+  forEachST m.fns (\f => targetsST f.nodes (\fn => modifyIdTable edges f.fnId (fn ::)))
   pure edges
 
 -- A reset can require exclusive access at a Unique parameter. Any
 -- transitive caller may carry that obligation, even from an uncalled body.
 -- Verification roots do not fix an external ABI.
 export
-carriersST : (FnGraph -> Bool) -> STTable s FnGraph -> STIdTable Nat s (List Nat) -> ST s (STBitSet s)
-carriersST asks fns edges = do
-  callers <- newSTIdTable (idTableCap edges) (the (List Nat) [])
-  reached <- newVisitWorklist (idTableCap edges)
-  forRangeST 0 (idTableCap edges) (\i => do
-    whenJustST !(lookupST fns i) (\f => whenST (asks f) (pushAllWorklist reached [i]))
-    forEachST !(readIdTableOr edges i []) (\j => modifyIdTable callers j (i ::)))
-  drainVisitOnce reached (\i => readIdTableOr callers i [] >>= pushAllWorklist reached)
+carriersST : (FnGraph -> Bool) -> UIRModule -> STIdTable FnId s (List FnId) -> ST s (STSet FnId s)
+carriersST asks m edges = do
+  callers <- newSTIdTable m.nextFn (the (List FnId) [])
+  reached <- newVisitWorklist m.nextFn
+  forEachST m.fns (\f => do
+    whenST (asks f) (pushAllWorklist reached [f.fnId])
+    whenJustST !(readIdTable edges f.fnId) (\fns => forEachST fns (\fn => modifyIdTable callers fn (f.fnId ::))))
+  drainVisitOnce reached (\fn => whenJustST !(readIdTable callers fn) (pushAllWorklist reached))
   pure (visitedSet reached)
 
 -- Propagate obligations over every edge, including those through workers.
 -- Only original functions can independently require a generated body.
 -- Once reached, a worker keeps its proof obligations through compaction.
-rootWorklist : STInlineEnv s -> Nat -> ST s (STWorklist Nat s VisitOnce)
+rootWorklist : STInlineEnv s -> Bound Functions -> ST s (STWorklist FnId s VisitOnce)
 rootWorklist env roots = do
-  live <- newVisitWorklist env.fnCount
-  forRangeST 0 roots (\i => do
-    root <- testBitST env.retained i
-    whenST root (do _ <- pushWorklist live i; pure ()))
+  live <- newVisitWorklist env.end
+  forIdsST roots (\fn => whenST !(testBitST env.retained fn) (ignore (pushWorklist live fn)))
   pure live
 
 public export
 buildInitialEnvWithOptsST : OptNotesConfig -> ProfileHints -> Bool -> UIRModule -> ConstructorRows ->
-                            InlineStats -> Nat -> List Nat -> List Nat ->
-                            ST s (STInlineEnv s, List (List Nat))
+                            InlineStats -> Bound Functions -> List FnId -> List FnId ->
+                            ST s (STInlineEnv s, List (List FnId))
 buildInitialEnvWithOptsST noteCfg prof allowRet mod sumTbl initial originals roots priorRetained = do
-  let nFns = length mod.fns
-  (fnsTbl, fnByName) <- indexFnsST nFns mod.fns
-  infoTbl  <- newSTTable nFns
-  ccTbl    <- newSTNatMap nFns
-  fixed    <- newSTBitSet nFns
+  fnsTbl   <- indexFnsST mod
+  infoTbl  <- newSTTable mod.nextFn
+  ccTbl    <- newSTTable mod.nextFn
+  fixed    <- newSTBitSet mod.nextFn
   -- A specialized worker can disconnect its entire original call chain.
   -- Count edges and build the SCC graph from the same traversal, so those
   -- retired callers never keep a live helper artificially multi-use.
-  edges    <- callEdgesST nFns fnsTbl fnByName
-  retained <- carriersST hasUniqueSumParam fnsTbl edges
+  edges    <- callEdgesST mod
+  retained <- carriersST hasUniqueSumParam mod edges
   statsRef <- newSTRef initial
   noteLog  <- newOptNoteLog noteCfg
   copiedRet <- newSTRef False
-  let env = MkSTInlineEnv mod.entryName mod.sums sumTbl fnsTbl nFns fnByName fixed
+  let env = MkSTInlineEnv mod.entry mod.nextFn mod.sums sumTbl fnsTbl fixed
                           retained ccTbl infoTbl statsRef noteLog prof allowRet copiedRet
   forEachST roots (setBitST fixed)
-  components <- strongComponentsST edges
+  components <- idComponentsST edges
   forEachST roots (setBitST retained)
   forEachST priorRetained (setBitST retained)
   live <- rootWorklist env originals
-  drainVisitOnce live (\i => do
-    Just fg <- lookupST fnsTbl i | Nothing => pure ()
-    inf <- classifyFnST fg
-    insertST infoTbl i inf
-    callees <- readIdTableOr edges i []
-    pushAllWorklist live callees
-    forEachST callees (incCallCountST env))
-  forRangeST 0 nFns (\i => do
-    reached <- isVisited live i
-    unlessST reached (do clearBitST retained i; deleteST fnsTbl i))
+  drainVisitOnce live (\fn => do
+    Just fg <- lookupST fnsTbl fn | Nothing => pure ()
+    insertST infoTbl fn !(classifyFnST fg)
+    targetsST fg.nodes (\callee => ignore (pushWorklist live callee) >> incCallCountST env callee))
+  forEachST mod.fns (\f =>
+    unlessST !(isVisited live f.fnId) (do clearBitST retained f.fnId; deleteST fnsTbl f.fnId))
   pure (env, components)
 
 export
@@ -199,12 +190,12 @@ callInputs (ForwardTo k _) xs = selectInput k xs
 callInputs (TagOf k _) xs = selectInput k xs
 
 export
-findCalleeTargetST : STInlineEnv s -> Nat -> UOpNode -> Ty ->
-                     ST s (Maybe (Nat, FnGraph, FnInlineInfo, Maybe UOpId))
-findCalleeTargetST env callerIdx nd expRet = do
+findCalleeTargetST : STInlineEnv s -> FnId -> UOpNode -> Ty ->
+                     ST s (Maybe (FnId, FnGraph, FnInlineInfo, Maybe UOpId))
+findCalleeTargetST env caller nd expRet = do
   Just ct <- pure (directCall nd) | Nothing => pure Nothing
-  Just ci <- pure (smLookup ct.callee env.fnByName) | Nothing => pure Nothing
-  False <- pure (ci == callerIdx) | True => pure Nothing
+  let ci = ct.callee
+  False <- pure (ci == caller) | True => pure Nothing
   False <- testBitST env.fixed ci | True => pure Nothing
   Just f <- lookupST env.fnsTbl ci | Nothing => pure Nothing
   Just info <- lookupST env.infoTbl ci | Nothing => pure Nothing
@@ -214,7 +205,7 @@ findCalleeTargetST env callerIdx nd expRet = do
            then Just (ci, f, info, key) else Nothing)
 
 public export
-retireOrDecST : STInlineEnv s -> Nat -> Bool -> List UOpNode -> ST s ()
+retireOrDecST : STInlineEnv s -> FnId -> Bool -> List UOpNode -> ST s ()
 retireOrDecST env ci dropFn addedNodes = do
   -- Moving a sole-use body preserves its outgoing count. A retained
   -- obligation keeps the original body as well as the cloned occurrences.
@@ -239,36 +230,26 @@ cleanupAfterInlineST env fg = do
   (g6, _)    <- collapseBoolSwitchesST g5
   pure (conservativeDce g6, mCnt, j1 + j2)
 
-reachableST : Nat -> STTable s FnGraph -> StrMap Nat -> STWorklist Nat s VisitOnce -> ST s (List FnGraph)
-reachableST fnCnt table names live = do
-  drainVisitOnce live (\i => do
-    Just fg <- lookupST table i | Nothing => pure ()
-    targetsST names fg.nodes (\j => do _ <- pushWorklist live j; pure ()))
-  liveVec <- newSTVec fnCnt
-  forRangeST 0 fnCnt (\i => do
-    True <- isVisited live i | False => pure ()
-    mfg <- lookupST table i
-    whenJustST mfg (\fg => do _ <- pushSTVec liveVec fg; pure ()))
-  toListSTVec liveVec
+-- Later passes put a function's place in emitted names, so the live ones
+-- keep the module's order whatever ids they have.
+reachableST : List FnId -> STMap FnId s FnGraph -> STWorklist FnId s VisitOnce -> ST s (List FnGraph)
+reachableST order table live = do
+  drainVisitOnce live (\fn => whenJustST !(lookupST table fn) (\fg =>
+    targetsST fg.nodes (ignore . pushWorklist live)))
+  catMaybes <$> mapListST (\fn => ifST !(isVisited live fn) (lookupST table fn) (pure Nothing)) order
 
 public export
-compactLiveFunctionsST : STInlineEnv s -> ST s UIRModule
-compactLiveFunctionsST env = do
-  live <- rootWorklist env env.fnCount
-  fns <- reachableST env.fnCount env.fnsTbl env.fnByName live
-  pure (MkUIRModule env.entryName env.sums [] fns)
+compactLiveFunctionsST : STInlineEnv s -> List FnId -> ST s UIRModule
+compactLiveFunctionsST env order = do
+  fns <- reachableST order env.fnsTbl !(rootWorklist env env.end)
+  pure (MkUIRModule env.entry env.end env.sums [] fns)
 
 -- A result rewrite may retire only its private participants. Every
 -- other original body stays a root, including detached proof obligations.
 export
-retireDetached : Demands -> (String -> Bool) -> UIRModule -> UIRModule
+retireDetached : Demands -> (FnId -> Bool) -> UIRModule -> UIRModule
 retireDetached owners candidate m = runST (\s => do
-  let count = length m.fns
-  (table, names) <- indexFnsST {s} count m.fns
-  live <- newVisitWorklist count
-  forRangeST 0 count (\i => do
-    Just f <- lookupST table i | Nothing => pure ()
-    unlessST (candidate f.fnName && privateBoundary owners f.fnName)
-             (do _ <- pushWorklist live i; pure ()))
-  fs <- reachableST count table names live
+  live <- newVisitWorklist {s} m.nextFn
+  forEachST m.fns (\f => unlessST (candidate f.fnId && privateBoundary owners f.fnId) (ignore (pushWorklist live f.fnId)))
+  fs <- reachableST (map (.fnId) m.fns) !(indexFnsST m) live
   pure ({fns := fs} m))

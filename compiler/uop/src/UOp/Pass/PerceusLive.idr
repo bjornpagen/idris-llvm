@@ -160,8 +160,8 @@ classifyNodeOperandsST fnParamsMap idx consVec borVec nd = do
     InstExchange _ _    => case exchangeTransfer nd.src of
       Just (address, replacement) => addAll True address >> addRole False replacement
       Nothing => addAll True nd.src
-    InstCall nm      => addCall nm
-    InstTailCall nm  => addCall nm
+    InstCall fn      => addCall fn
+    InstTailCall fn  => addCall fn
     InstExtCall target => addByModes (Just (externalModes target (length nd.src)))
     InstJump targetR => do
       mTrn <- lookupST idx.rgnTbl targetR
@@ -187,8 +187,8 @@ classifyNodeOperandsST fnParamsMap idx consVec borVec nd = do
     addByModes Nothing = addAll False nd.src
     addByModes (Just modes) = foldOperandModes (\_, u, m => addRole (m == Borrow) u) () modes nd.src
 
-    addCall : String -> ST s ()
-    addCall nm = addByModes (map ByArguments (calleeArgs nm fnParamsMap))
+    addCall : FnId -> ST s ()
+    addCall fn = addByModes (map ByArguments (calleeArgs fn fnParamsMap))
 
 -- 3. Scope ancestors, field promotion, and O(1) worklist backward liveness
 

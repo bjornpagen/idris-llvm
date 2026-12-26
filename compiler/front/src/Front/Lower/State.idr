@@ -384,7 +384,7 @@ public export
 data ActionFlow = SameAction | RunAction | RunThen
 
 export total
-inspectAction : StringMap ActionFlow -> ClosTable -> FnGraph -> Maybe ActionFlow
+inspectAction : SortedMap FnId ActionFlow -> ClosTable -> FnGraph -> Maybe ActionFlow
 inspectAction previous table g = do
   [r] <- pure g.regions | _ => Nothing
   [] <- pure r.decls | _ => Nothing
@@ -394,14 +394,14 @@ inspectAction previous table g = do
       True <- pure (ends r [] exit a.argId) | _ => Nothing
       case exit.instr of
         InstReturn => Just SameAction
-        InstTailCall name => StringMap.lookup name previous
+        InstTailCall name => lookup name previous
         _ => Nothing
     ([a], [copy, exit]) => do
       InstCall name <- pure copy.instr | _ => Nothing
-      SameAction <- StringMap.lookup name previous | _ => Nothing
+      SameAction <- lookup name previous | _ => Nothing
       True <- pure (copy.src == [a.argId] && ends r [copy.nodeId] exit copy.nodeId) | _ => Nothing
       InstTailCall next <- pure exit.instr | _ => Nothing
-      StringMap.lookup next previous
+      lookup next previous
     ([a], [world, app, exit]) => do
       True <- pure (runs world a.argId a.argTy app g.retTy &&
                     ends r [app.nodeId] exit app.nodeId && exit.instr == InstReturn) | _ => Nothing
@@ -443,12 +443,12 @@ record LowerState where
   openSums    : NameMap (List LayoutVisit)
   sumInfos    : IntMap SumInfo
   closTable   : ClosTable
-  nextFn      : Nat
+  nextFn      : Bound Functions
   fnMap       : StringMap SpecStatus
   instances   : Specializations
   operandMap  : SortedMap Operand Operand
-  fnGraphs    : IntMap FnGraph
-  actionFlows : StringMap ActionFlow
+  fnGraphs    : SortedMap FnId FnGraph
+  actionFlows : SortedMap FnId ActionFlow
   specStack   : SpecStack
   userMods    : List ModuleIdent
   activeFn    : FnScope
@@ -462,7 +462,7 @@ record LowerState where
   polyTys          : IntMap ClosedTerm
   polyMems         : IntMap (List PolyMember)
   polySites        : SortedMap ApplyKey PolyApplySite
-  premiseSites     : IntMap Sites
+  premiseSites     : SortedMap FnId Sites
   rustImports      : RustRegistry
   receiptTyMap     : NameMap (Maybe ReceiptSpec)
   receiptConMap    : NameMap (Maybe ReceiptSpec)
@@ -477,7 +477,7 @@ record LowerState where
 export
 initialLowerState : Buffer -> List ModuleIdent -> Bool -> RustRegistry -> LowerState
 initialLowerState buf mods tracing imports =
-  MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty
+  MkLowerState buf 0 empty NameMap.empty empty emptyClosTable emptyBound empty NameMap.empty empty
     empty empty NameMap.empty mods (MkFnScope True False Nothing Nothing Nothing [] (Settled False) 0)
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty NameMap.empty tracing empty empty empty empty
     imports NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty
@@ -503,6 +503,21 @@ export
 noted : {auto ls : Ref LSt LowerState} -> Maybe a -> (a -> Family -> Family) -> Name -> Core a -> Core a
 noted (Just known) _ _ _ = pure known
 noted Nothing keep fullN compute = do res <- compute; note fullN (keep res); pure res
+
+||| A new function. Its name says which one it is only to a reader.
+export
+newFn : {auto ls : Ref LSt LowerState} -> String -> List (Ty, OwnershipMode) -> Ty -> Core FnInfo
+newFn stem params retTy = do
+  st <- get LSt
+  let (self, end) = allot st.nextFn
+  put LSt ({ nextFn := end } st)
+  pure (MkFnInfo self (stem ++ "__f" ++ show self) params retTy)
+
+-- An expanded dispatcher can reuse an old node number for a different
+-- application. Publish the finished graph and replace its origins together.
+export
+installBody : FnBuilder -> FnGraph -> LowerState -> LowerState
+installBody builder graph = { fnGraphs $= insert graph.fnId graph, premiseSites $= insert graph.fnId (sitesFor builder) }
 
 public export
 LowerM : Type -> Type

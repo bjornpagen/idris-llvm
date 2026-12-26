@@ -8,6 +8,7 @@ module UOp.Pass.StrWriter
 
 import Data.List
 import Data.Maybe
+import Data.SortedSet
 import Linear.ST
 import UOp.Arena
 import UOp.Effects
@@ -38,7 +39,7 @@ public export 0 strFreezeRetTyOk : (builtinExtSym SymStrFreeze).ret = TStr; strF
 
 record SwST (0 s : Type) where
   constructor MkSwST
-  fnName : String; root : RegionNode
+  self : FnId; root : RegionNode
   nextId : STRef s (Bound Definitions); rgnCap : Bound Regions; nodes : STMap UOpId s UOpNode; rgns : STMap RegionId s RegionNode
 
 loadSwST : FnGraph -> RegionNode -> ST s (SwST s)
@@ -48,7 +49,7 @@ loadSwST fg root = do
   nodes <- newSTNatMap nCap; rgns <- newSTNatMap rCap; nextRef <- newSTRef nCap
   forEachST fg.nodes (\nd => insertNatMap nodes nd.nodeId nd)
   forEachST fg.regions (\rn => insertNatMap rgns rn.rgnId rn)
-  pure (MkSwST fg.fnName root nextRef rCap nodes rgns)
+  pure (MkSwST fg.fnId root nextRef rCap nodes rgns)
 
 addSwStmtST : SwST s -> (ty : Ty) -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
               {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
@@ -89,12 +90,7 @@ spliceStmt : UOpId -> List UOpId -> List UOpId -> List UOpId
 spliceStmt _ _ [] = []
 spliceStmt target repl (s :: ss) = if s == target then repl ++ ss else s :: spliceStmt target repl ss
 
-isNamedCall : Op -> String -> UOpNode -> Bool; isNamedCall op nm nd = nd.op == op && case directCall nd of Just ct => ct.callee == nm; _ => False
-
-uniqueFnNameSet : CallPermissions -> Nat -> String -> String
-uniqueFnNameSet used bound base = if not (nameOccupied used base) then base else go (S bound) 1 where
-  go : Nat -> Nat -> String; go Z k = base ++ "_" ++ show k
-  go (S fuel) k = let c = base ++ "_" ++ show k in if not (nameOccupied used c) then c else go fuel (S k)
+calls : Op -> FnId -> UOpNode -> Bool; calls op fn nd = nd.op == op && maybe False ((== fn) . (.callee)) (directCall nd)
 
 isSimpleSwitchTree : FnGraph -> Bool
 isSimpleSwitchTree fg =
@@ -104,8 +100,9 @@ isSimpleSwitchTree fg =
   && all (\nd => elem nd.op [ OpConst, OpAlu, OpCast, OpWhere, OpSwitch, OpReturn, OpCall, OpTailCall, OpGuard
                             , OpCrash, OpCon, OpField, OpTag, OpExtCall, OpMemoForce, OpArrayIndex, OpArrayView ]) fg.nodes
 
-buildWrapper : String -> List BlockArg -> String -> Maybe Nat -> FnGraph
-buildWrapper origName params swName accIdx =
+-- The wrapper keeps the function's id and label, so its callers stay as they are.
+buildWrapper : FnGraph -> List BlockArg -> FnId -> Maybe Nat -> FnGraph
+buildWrapper fg params writer accIdx =
   let pIds = map argId params
       (b0Id, afterB0) = allot (spanning (.argId) emptyBound params)
       b0 = (mkStmtNode b0Id TBuilder rootId [] (InstAlloc AllocBuilder)).node
@@ -116,10 +113,10 @@ buildWrapper origName params swName accIdx =
           in (setNth ai b1Id pIds, [b0, b1], afterB1)
         Nothing => (b0Id :: pIds, [b0], afterB0)
       (bOutId, afterOut) = allot afterStart; (sId, afterS) = allot afterOut; (retId, _) = allot afterS
-      stmts = start ++ [ (mkStmtNode bOutId TBuilder rootId args (InstCall swName)).node
+      stmts = start ++ [ (mkStmtNode bOutId TBuilder rootId args (InstCall writer)).node
                        , (mkStmtNode sId TStr rootId [bOutId] (InstExtCall (BuiltinCall SymStrFreeze))).node ]
       ret = (mkTermNode retId rootId [sId] InstReturn).node
-  in MkFnGraph origName TStr rootId (stmts ++ [ret]) [MkRegionNode rootId Nothing RgnFnBody params [] (map (.nodeId) stmts) retId]
+  in MkFnGraph fg.fnId fg.fnName TStr rootId (stmts ++ [ret]) [MkRegionNode rootId Nothing RgnFnBody params [] (map (.nodeId) stmts) retId]
 
 -- Pass 1: Tail-recursive String accumulator lowering (`STBitSet` + `STVec`)
 
@@ -153,7 +150,7 @@ checkTailAccST g inSt accIdx accId = do
       InstReturn => whenST (tn.src /= [curB]) (writeSTRef okRef False)
       InstTailCall _ => do
         ob <- otherUses 0 tn.src chain
-        whenST (not (isNamedCall OpTailCall g.fnName tn && length tn.src == length g.root.args && nthList accIdx tn.src == Just curB && not ob)) (writeSTRef okRef False)
+        whenST (not (calls OpTailCall g.self tn && length tn.src == length g.root.args && nthList accIdx tn.src == Just curB && not ob)) (writeSTRef okRef False)
       InstSwitch arms def => case tn.src of
         [scrut] => do bad <- testBitST chain scrut
                       ifST bad (writeSTRef okRef False) (forEachST (switchTargets arms def) (\ar => do _ <- pushSTVec stk (ar, curB); pure ()))
@@ -173,9 +170,9 @@ checkTailAccST g inSt accIdx accId = do
     otherUses : Nat -> List UOpId -> STSet UOpId s -> ST s Bool
     otherUses _ [] _ = pure False; otherUses idx (s :: ss) ch = ifST (idx == accIdx) (otherUses (S idx) ss ch) (do h <- testBitST ch s; ifST h (pure True) (otherUses (S idx) ss ch))
 
-tryLowerTailAcc : CallPermissions -> Nat -> FnGraph -> Maybe (FnGraph, FnGraph, String)
-tryLowerTailAcc usedNames swIdx fg =
-  if any (isNamedCall OpCall fg.fnName) fg.nodes || not (any (isNamedCall OpTailCall fg.fnName) fg.nodes) then Nothing
+tryLowerTailAcc : FnId -> String -> FnGraph -> Maybe (FnGraph, FnGraph)
+tryLowerTailAcc writer label fg =
+  if any (calls OpCall fg.fnId) fg.nodes || not (any (calls OpTailCall fg.fnId) fg.nodes) then Nothing
   else runST (\s => do
     Just rootR <- pure (fastRootRegion fg) | Nothing => pure Nothing
     g <- loadSwST {s} fg rootR
@@ -202,11 +199,10 @@ tryLowerTailAcc usedNames swIdx fg =
               [] => map (sid ::) (rewriteTailAccStmts g cats aliasMap rid rest))
         (map (sid ::) (rewriteTailAccStmts g cats aliasMap rid rest))
 
-    tryParams : SwST s -> STSet UOpId s -> Nat -> List BlockArg -> ST s (Maybe (FnGraph, FnGraph, String))
+    tryParams : SwST s -> STSet UOpId s -> Nat -> List BlockArg -> ST s (Maybe (FnGraph, FnGraph))
     tryParams g inSt accIdx (a :: ps) =
       ifST (a.argTy /= TStr) (tryParams g inSt (S accIdx) ps) (do
         Just cats <- checkTailAccST g inSt accIdx a.argId | Nothing => tryParams g inSt (S accIdx) ps
-        let swName = uniqueFnNameSet usedNames swIdx (fg.fnName ++ "__sw")
         nCap <- readSTRef g.nextId
         aliasMap <- newSTNatMap nCap
         let acc = { argTy := TBuilder, argMode := Owned } a
@@ -217,14 +213,14 @@ tryLowerTailAcc usedNames swIdx fg =
         allN <- valuesNatMap g.nodes
         forEachST allN (\nd => do
           mapped@(Remapped src' _) <- remapSrcM (resolveAliasST nCap.size aliasMap) nd.src
-          let changed = if isNamedCall OpTailCall fg.fnName nd
-                           then retargetCall nd swName src'
+          let changed = if calls OpTailCall fg.fnId nd
+                           then retargetCall nd writer src'
                            else withNodeSrc nd mapped
           insertNatMap g.nodes nd.nodeId changed)
         cleanNodes <- valuesNatMap g.nodes
         cleanRgns  <- valuesNatMap g.rgns
-        let sw = MkFnGraph swName TBuilder fg.root cleanNodes cleanRgns
-        pure (Just (buildWrapper fg.fnName g.root.args swName (Just accIdx), sw, swName)))
+        let sw = MkFnGraph writer label TBuilder fg.root cleanNodes cleanRgns
+        pure (Just (buildWrapper fg g.root.args writer (Just accIdx), sw)))
     tryParams _ _ _ _ = pure Nothing
 
 -- Pass 2: Self-recursive `SymStrConcat` lowering (`STIdTable` + `STWorklist VisitOnce`)
@@ -301,12 +297,11 @@ readyBeforeST g args domStmts stmtIdx sp parts = do
     inDom <- testBitST domStmts u
     ifST inDom (pure (Just True)) (map (map (< sp)) (lookupNatMap stmtIdx u))) parts
 
-tryLowerSelfRec : CallPermissions -> Nat -> FnGraph -> Maybe (FnGraph, FnGraph, String)
-tryLowerSelfRec usedNames swIdx fg0 = do
+tryLowerSelfRec : CallPermissions -> FnId -> String -> FnGraph -> Maybe (FnGraph, FnGraph)
+tryLowerSelfRec permit writer label fg0 = do
   rootR <- fastRootRegion fg0
-  let origName = fg0.fnName; arity = length rootR.args
-      swName = uniqueFnNameSet usedNames swIdx (origName ++ "__sw")
-  if not (any (\nd => isNamedCall OpCall origName nd && length nd.src == arity) fg0.nodes) then Nothing
+  let arity = length rootR.args
+  if not (any (\nd => calls OpCall fg0.fnId nd && length nd.src == arity) fg0.nodes) then Nothing
      else case runST (\s => do
             g <- loadSwST {s} fg0 rootR
             nCap <- readSTRef g.nextId; uses <- newSTIdTable nCap (the Nat 0); allN <- valuesNatMap g.nodes
@@ -315,24 +310,24 @@ tryLowerSelfRec usedNames swIdx fg0 = do
             rootArgs <- argumentTableST nCap [rootR]
             insertNatMap g.rgns fg0.root ({ args $= (MkBlockArg bParam TBuilder Owned ::) } rootR)
             visited <- newSTBitSet g.rgnCap; domStmts <- newSTBitSet nCap; anyRecRef <- newSTRef False
-            ok <- transformTree (S g.rgnCap.size) origName arity swName bParam nCap rootArgs uses visited domStmts anyRecRef g fg0.root
+            ok <- transformTree (S g.rgnCap.size) fg0.fnId arity writer bParam nCap rootArgs uses visited domStmts anyRecRef g fg0.root
             allVisited <- ifST ok (allListST (\rn => testBitST visited rn.rgnId) fg0.regions) (pure False)
             anyRec <- readSTRef anyRecRef
             let True = ok && allVisited && anyRec | False => pure Nothing
             ns <- valuesNatMap g.nodes; rs <- valuesNatMap g.rgns
-            pure (Just (MkFnGraph swName TBuilder fg0.root ns rs))) of
+            pure (Just (MkFnGraph writer label TBuilder fg0.root ns rs))) of
           Nothing => Nothing
-          Just swRaw => let (swOpt, _) = dceAndCompactFn usedNames swRaw
-                        in Just (buildWrapper origName rootR.args swName Nothing, swOpt, swName)
+          Just swRaw => let (swOpt, _) = dceAndCompactFn permit swRaw
+                        in Just (buildWrapper fg0 rootR.args writer Nothing, swOpt)
   where
     -- At most one recursive statement can be spliced. Keep its definition
     -- with its position while checking the rest of the unmodified spine.
-    selfPosST : String -> Nat -> STMap UOpId s UOpNode -> Nat -> Maybe (Nat, UOpNode) ->
+    selfPosST : FnId -> Nat -> STMap UOpId s UOpNode -> Nat -> Maybe (Nat, UOpNode) ->
                 List UOpId -> ST s (Maybe (Maybe (Nat, UOpNode)))
     selfPosST _ _ _ _ found [] = pure (Just found)
     selfPosST oN ar nodes idx found (u :: us) = do
       Just nd <- lookupNatMap nodes u | Nothing => pure Nothing
-      let True = isNamedCall OpCall oN nd | False => selfPosST oN ar nodes (S idx) found us
+      let True = calls OpCall oN nd | False => selfPosST oN ar nodes (S idx) found us
       let True = isNothing found && length nd.src == ar | False => pure Nothing
       selfPosST oN ar nodes (S idx) (Just (idx, nd)) us
 
@@ -352,7 +347,7 @@ tryLowerSelfRec usedNames swIdx fg0 = do
     -- Validate a post-self switch subtree before any graph mutation. Every
     -- intermediate branch may hold only dependent `SymStrConcat` nodes and a
     -- pre-self-ready scrutinee; every leaf must return through `selfId` once.
-    planPostArmST : Nat -> String -> Nat -> RegionId -> Nat -> UOpId -> Nat ->
+    planPostArmST : Nat -> FnId -> Nat -> RegionId -> Nat -> UOpId -> Nat ->
                     STMap UOpId s BlockArg -> STIdTable UOpId s Nat -> STSet RegionId s -> STSet UOpId s ->
                     STSet UOpId s -> STSet UOpId s -> STSet RegionId s -> STMap UOpId s Nat -> SwST s ->
                     RegionId -> ST s (Maybe PostSwitchPlan)
@@ -396,7 +391,7 @@ tryLowerSelfRec usedNames swIdx fg0 = do
           pure (Just (PostBranch armRgn armRgn.stmts subPlans))
         _ => pure Nothing
 
-    commitPostArmST : Nat -> String -> UOpId -> STSet RegionId s -> STRef s Bool -> SwST s -> UOpNode -> PostSwitchPlan -> ST s ()
+    commitPostArmST : Nat -> FnId -> UOpId -> STSet RegionId s -> STRef s Bool -> SwST s -> UOpNode -> PostSwitchPlan -> ST s ()
     commitPostArmST Z _ _ _ _ _ _ _ = pure ()
     commitPostArmST (S _) swN bP visited anyRecRef g selfNd (PostLeaf plan) = do
       let arId = plan.arm.rgnId; termId = plan.arm.term; armSt = plan.arm.stmts
@@ -435,7 +430,7 @@ tryLowerSelfRec usedNames swIdx fg0 = do
     -- across an arbitrary-depth `InstSwitch` decision tree whose leaves all
     -- return through `selfId`. Every leaf runs the recursive call first (after
     -- ready prefix writes), preserving eager evaluation and effect order.
-    transformSwitchSelfST : String -> Nat -> String -> UOpId -> Bound Definitions -> STMap UOpId s BlockArg ->
+    transformSwitchSelfST : FnId -> Nat -> FnId -> UOpId -> Bound Definitions -> STMap UOpId s BlockArg ->
                             STIdTable UOpId s Nat -> STSet RegionId s -> STSet UOpId s -> STRef s Bool -> SwST s ->
                             RegionNode -> Nat -> UOpNode -> UOpNode -> List (Integer, RegionId) -> RegionId -> ST s Bool
     transformSwitchSelfST oN ar swN bP nCap rootArgs uses visited domStmts anyRecRef g rn sp selfNd tn arms def = do
@@ -470,7 +465,7 @@ tryLowerSelfRec usedNames swIdx fg0 = do
       forEachST plans (commitPostArmST (S g.rgnCap.size) swN bP visited anyRecRef g selfNd)
       pure True
 
-    transformTree : Nat -> String -> Nat -> String -> UOpId -> Bound Definitions -> STMap UOpId s BlockArg ->
+    transformTree : Nat -> FnId -> Nat -> FnId -> UOpId -> Bound Definitions -> STMap UOpId s BlockArg ->
                     STIdTable UOpId s Nat -> STSet RegionId s -> STSet UOpId s -> STRef s Bool -> SwST s -> RegionId -> ST s Bool
     transformTree Z _ _ _ _ _ _ _ _ _ _ _ _ = pure False
     transformTree (S fuel) oN ar swN bP nCap rootArgs uses visited domStmts anyRecRef g rid = do
@@ -550,19 +545,25 @@ tryLowerSelfRec usedNames swIdx fg0 = do
 public export
 lowerStringWritersWithStats : UIRModule -> (UIRModule, StrWriterStats)
 lowerStringWritersWithStats mod =
-  let (_, _, rewRev, addRev, st) = foldl step (callPermissions mod.fns, length mod.fns, [], [], MkStrWriterStats 0 0) mod.fns
-  in ({ fns := reverse rewRev ++ reverse addRev } mod, st)
+  let (_, end, rewRev, addRev, st) = foldl (step (callPermissions mod)) (moduleLabels mod, mod.nextFn, [], [], MkStrWriterStats 0 0) mod.fns
+  in ({ nextFn := end, fns := reverse rewRev ++ reverse addRev } mod, st)
   where
     State : Type
-    State = (CallPermissions, Nat, List FnGraph, List FnGraph, StrWriterStats)
+    State = (SortedSet String, Bound Functions, List FnGraph, List FnGraph, StrWriterStats)
 
-    step : State -> FnGraph -> State
-    step (used, idx, rew, add, st) fg =
-      if not (isSimpleSwitchTree fg) then keep else case tryLowerTailAcc used idx fg of
-        Just (w, sw, swN) => (reserveWorker swN used, S idx, w :: rew, sw :: add, { tailAccLowered $= S } st)
-        Nothing => case tryLowerSelfRec used idx fg of
-          Just (w, sw, swN) => (reserveWorker swN used, S idx, w :: rew, sw :: add, { selfRecLowered $= S } st)
+    step : CallPermissions -> State -> FnGraph -> State
+    step permit (used, end, rew, add, st) fg =
+      if not (isSimpleSwitchTree fg) then keep else case tryLowerTailAcc writer label fg of
+        Just (w, sw) => (insert label used, next, w :: rew, sw :: add, { tailAccLowered $= S } st)
+        Nothing => case tryLowerSelfRec permit writer label fg of
+          Just (w, sw) => (insert label used, next, w :: rew, sw :: add, { selfRecLowered $= S } st)
           Nothing => keep
       where
+        writer : FnId
+        writer = fst (allot end)
+        next : Bound Functions
+        next = snd (allot end)
+        label : String
+        label = freshLabel used (fg.fnName ++ "__sw")
         keep : State
-        keep = (used, idx, fg :: rew, add, st)
+        keep = (used, end, fg :: rew, add, st)

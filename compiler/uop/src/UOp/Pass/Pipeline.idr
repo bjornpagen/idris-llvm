@@ -160,7 +160,7 @@ planWorkers cfg imports closed = do
   ok <- mapLeft (ErrVerifyStage "constructor-plan(PostDefunc)") (checkLinked PhPostDefunc imports (plannedConstructors p))
   Right (Element (p, notes) ok)
 
-refineInline : PipelineOptions -> (imports : RustRegistry) -> Bool -> Nat -> StrMap () -> (p : ConstructorPlan) ->
+refineInline : PipelineOptions -> (imports : RustRegistry) -> Bool -> Nat -> List FnId -> (p : ConstructorPlan) ->
                (0 ok : LinkedProof PhPostDefunc imports (plannedConstructors p)) -> InlineStats -> List OptNote -> Bool ->
                Either PipelineError (m : UIRModule ** (LinkedProof PhPostDefunc imports m, InlineStats, List OptNote, Bool))
 refineInline opts imports allowRet rounds pinned p ok acc prior copied = do
@@ -181,7 +181,7 @@ realizePass : PipelineOptions -> (imports : RustRegistry) -> Bool -> HwTarget ->
               (0 ok : LinkedProof PhPostDefunc imports (plannedConstructors p)) -> List OptNote ->
               Either PipelineError (VerifiedModule PhPostArrays imports, InlineStats, ArraysStats, List OptNote, Bool)
 realizePass opts imports allowRet target p ok sNotes0 = do
-  (inlined ** (linked, stats, notes, copied)) <- refineInline opts imports allowRet 4 smEmpty p ok emptyInlineStats sNotes0 False
+  (inlined ** (linked, stats, notes, copied)) <- refineInline opts imports allowRet 4 [] p ok emptyInlineStats sNotes0 False
   edits <- mapLeft ErrDemand (optimizeTransitions inlined)
   accepted <- mapLeft (ErrVerifyStage "transitions(PostDefunc)")
     (checkRevision PhPostDefunc imports inlined linked edits)
@@ -309,7 +309,7 @@ lowerMemory noteCfg target origin imports arrays = do
   Right (plan, promotedCnt, layNotes ++ plan.notes)
 
 lowerFrames : HwTarget -> (imports : RustRegistry) -> MemoryPlan imports ->
-              Either PipelineError (VerifiedModule PhPostFrames imports, TailStats, FrameStats, List OptNote)
+              Either PipelineError (VerifiedModule PhPostFrames imports, FnFacts FrameRole, TailStats, FrameStats, List OptNote)
 lowerFrames target imports plan = do
   let (loops, ts, tNotes) = runTailPassWithNotes plan.noteCfg plan.program.mod plan.layouts
   let counted = lowerCountedLoops target loops
@@ -319,7 +319,7 @@ lowerFrames target imports plan = do
   linked <- mapLeft (ErrVerifyStage "tail+frames(PostFrames)") (checkLinked PhPostFrames imports frames)
   _ <- mapLeft (ErrPerceusStage "frames(PostFrames)") (verifyFrameCredits plan.layouts credits frames linked loans)
   _ <- mapLeft ErrDirectResult (checkDirectReturns plan.returns frames loans)
-  Right (MkVerifiedModule frames linked, ts, fs, tNotes)
+  Right (MkVerifiedModule frames linked, frameRoles loans, ts, fs, tNotes)
 
 ||| Ownership, frame planning and emission agree on the exact same table.
 ||| Only this module can construct the pair after discharging its obligations.
@@ -328,6 +328,7 @@ record PipelineResult (0 imports : RustRegistry) (0 hw : HwTarget) (0 source : S
   constructor MkPipelineResult
   layouts : LayoutTable
   postTail : VerifiedModule PhPostFrames imports
+  roles    : FnFacts FrameRole
   stats    : PipelineStats
   notes    : List OptNote
 
@@ -396,9 +397,9 @@ prepareMiddleEnd = prepareMiddleEndWith defaultPipelineOptions
 export
 finishMiddleEnd : PreparedProgram imports chip admitted -> Either PipelineError (PipelineResult imports chip admitted)
 finishMiddleEnd (Prepared target imports plan ds is1 rs sw as0 promoted preNotes) = do
-  (frames, ts, fs, tNotes) <- lowerFrames target imports plan
+  (frames, roles, ts, fs, tNotes) <- lowerFrames target imports plan
   let stats = MkPipelineStats ds is1 rs sw as0 promoted plan.counts ts fs
-  Right (MkPipelineResult plan.layouts frames stats (preNotes ++ tNotes))
+  Right (MkPipelineResult plan.layouts frames roles stats (preNotes ++ tNotes))
 
 export
 runMiddleEndWith : PipelineOptions -> (target : HwTarget) -> (imports : RustRegistry) -> (source : SourceGraph imports) ->
@@ -413,6 +414,10 @@ runMiddleEnd = runMiddleEndWith defaultPipelineOptions
 export
 emissionModule : PipelineResult imports chip admitted -> UIRModule
 emissionModule res = res.postTail.mod
+
+export
+emissionRoles : PipelineResult imports chip admitted -> FnFacts FrameRole
+emissionRoles res = res.roles
 
 export
 emissionLayouts : PipelineResult imports chip admitted -> LayoutTable

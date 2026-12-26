@@ -101,8 +101,8 @@ materialize (Put n write) =
 
 request : GpuProfileId -> FnGraph -> Block
 request p f =
-  let m = MkUIRModule f.fnName [] [] [f]
-      payload = encodeRequestHeader (gpuProfileTarget p) f.fnName m ++ encodeFnBody f
+  let m = kernelModule f []
+      payload = encodeRequestHeader (gpuProfileTarget p) f.fnName m ++ encodeFnBody (moduleBodies m) f
       n = length payload in
   extent n <+> Put n (\b,i => fill b i payload)
   where

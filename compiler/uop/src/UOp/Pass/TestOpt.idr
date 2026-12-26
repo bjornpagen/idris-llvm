@@ -74,8 +74,8 @@ mkAlgebraMod =
         , (mkTermNode 33 0 [32] InstReturn).node
         ]
       r0 = MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 i64Ty Borrow, MkBlockArg 1 TBool Borrow] [] [10, 11, 12, 15, 18, 19, 20, 25, 26] 33
-      fg = MkFnGraph "algebra_test" i64Ty 0 nodes [r0]
-  in MkUIRModule "algebra_test" listSums [] [fg]
+      fg = MkFnGraph 0 "algebra_test" i64Ty 0 nodes [r0]
+  in moduleOf 0 listSums [] [fg]
 
 -- A store separates the third projection from two earlier reads.
 mkCseBarrierMod : UIRModule
@@ -92,8 +92,8 @@ mkCseBarrierMod =
         , (mkTermNode 9 0 [8] InstReturn).node
         ]
       r0 = MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 listTy Borrow, MkBlockArg 1 refTy Borrow] [] [2, 3, 6, 7] 9
-      fg = MkFnGraph "cse_barrier_test" i64Ty 0 nodes [r0]
-  in MkUIRModule "cse_barrier_test" listSums [] [fg]
+      fg = MkFnGraph 0 "cse_barrier_test" i64Ty 0 nodes [r0]
+  in moduleOf 0 listSums [] [fg]
 
 -- A successful single-byte access cannot prove a two-byte access safe.
 mkZoneMod : UIRModule
@@ -139,9 +139,9 @@ mkZoneMod =
       r4 = MkRegionNode 4 (Just 2) RgnSwitchArm [] [] [] 11
       r5 = MkRegionNode 5 (Just 3) RgnSwitchArm [] [] [16, 18, 20, 22, 24, 26] 28
       r6 = MkRegionNode 6 (Just 3) RgnSwitchArm [] [] [] 15
-      fg = MkFnGraph "zone_guards_test" i64Ty
+      fg = MkFnGraph 0 "zone_guards_test" i64Ty
                      0 nodes [r0, r1, r2, r3, r4, r5, r6]
-  in MkUIRModule "zone_guards_test" listSums [] [fg]
+  in moduleOf 0 listSums [] [fg]
 
 -- Fold a constant switch and rebuild the projected constructor.
 mkSwitchAndEtaMod : UIRModule
@@ -154,7 +154,7 @@ mkSwitchAndEtaMod =
         , (mkTermNode 4 2 [3] InstReturn).node
         , (mkTermNode 5 3 [] (InstCrash CrashDivisionByZero loc0)).node
         ]
-      swFg = MkFnGraph "const_switch" i64Ty 0 swNodes
+      swFg = MkFnGraph 0 "const_switch" i64Ty 0 swNodes
                [ MkRegionNode 0 Nothing  RgnFnBody    [] [] [] 1
                , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 2
                , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [] 4
@@ -165,14 +165,14 @@ mkSwitchAndEtaMod =
         , bindNode 3 listTy 0 [1, 2] (InstCon 1 1 FreshCell) -- eta => 0!
         , (mkTermNode 4 0 [3] InstReturn).node
         ]
-      etaFg = MkFnGraph "con_eta" listTy 0 etaNodes
+      etaFg = MkFnGraph 1 "con_eta" listTy 0 etaNodes
                 [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 listTy Borrow] [] [1, 2, 3] 4 ]
-  in MkUIRModule "const_switch" listSums [] [swFg, etaFg]
+  in moduleOf 0 listSums [] [swFg, etaFg]
 
 -- The helpers share their input while reconstruction and the tail transfer own it.
 mkMemorySuiteMod : UIRModule
 mkMemorySuiteMod =
-  let headFg = MkFnGraph "head_or_zero" i64Ty 0
+  let headFg = MkFnGraph 0 "head_or_zero" i64Ty 0
         [ bindNode 1 u32Ty  0 [0] InstTag
         , (mkTermNode 2 0 [1] (InstSwitch [(0, 1)] 2)).node
         , bindNode 3 i64Ty  1 [] (InstConst (CBits W64 Signed 0))
@@ -183,33 +183,33 @@ mkMemorySuiteMod =
         [ MkRegionNode 0 Nothing  RgnFnBody    [MkBlockArg 0 listTy Owned] [] [1] 2
         , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] []  4
         , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [5] 6 ]
-      callHeadFg = MkFnGraph "call_head" i64Ty 0
-        [ bindNode 1 i64Ty  0 [0] (InstCall "head_or_zero")
+      callHeadFg = MkFnGraph 1 "call_head" i64Ty 0
+        [ bindNode 1 i64Ty  0 [0] (InstCall 0)
         , (mkTermNode 2 0 [1] InstReturn).node
         ]
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 listTy Owned] [] [1] 2 ]
-      tailTargetFg = MkFnGraph "tail_target" i64Ty 0
+      tailTargetFg = MkFnGraph 2 "tail_target" i64Ty 0
         [ bindNode 1 i64Ty  0 [0] (InstField 1 1 0)
         , (mkTermNode 2 0 [1] InstReturn).node
         ]
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 listTy Owned] [] [1] 2 ]
-      makeAndTailFg = MkFnGraph "make_and_tail" i64Ty 0
+      makeAndTailFg = MkFnGraph 4 "make_and_tail" i64Ty 0
         [ bindNode 1 listTy 0 [] (InstConst (CAtom 1 0))
         , bindNode 2 listTy 0 [0, 1] (InstCon 1 1 FreshCell)
-        , (mkTermNode 3 0 [2] (InstTailCall "tail_target")).node
+        , (mkTermNode 3 0 [2] (InstTailCall 2)).node
         ]
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 i64Ty Borrow] [] [2] 3 ]
-      enumFg = MkFnGraph "pure_enum_id" (TSum 2) 0
+      enumFg = MkFnGraph 5 "pure_enum_id" (TSum 2) 0
         [ (mkTermNode 1 0 [0] InstReturn).node
         ]
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 (TSum 2) Owned] [] [] 1 ]
-  in MkUIRModule "inc_hd" listSums [] [headFg, callHeadFg, incHdFg, tailTargetFg, makeAndTailFg, enumFg]
+  in moduleOf 3 listSums [] [headFg, callHeadFg, incHdFg, tailTargetFg, makeAndTailFg, enumFg]
 
 -- Only the Cons arm establishes the tag before retirement. The nested
 -- flag chooses between spending the reset token and releasing it.
 mkCrossRegionReuseMod : UIRModule
 mkCrossRegionReuseMod =
-  let fg = MkFnGraph "maybe_inc" listTy 0
+  let fg = MkFnGraph 0 "maybe_inc" listTy 0
         [ bindNode 11 u32Ty 0 [0] InstTag
         , (mkTermNode 12 0 [11] (InstSwitch [(1, 3)] 4)).node
         , bindNode 13 listTy 4 [] (InstConst (CAtom 1 0))
@@ -231,7 +231,7 @@ mkCrossRegionReuseMod =
         , MkRegionNode 4 (Just 0) RgnSwitchArm [] [] [] 14
         , MkRegionNode 1 (Just 3) RgnSwitchArm [] [] [7]    8
         , MkRegionNode 2 (Just 3) RgnSwitchArm [] [] []     10 ]
-  in MkUIRModule "maybe_inc" listSums [] [fg]
+  in moduleOf 0 listSums [] [fg]
 
 -- All the nested views share the same right input. A node budget
 -- is sound only when repeated edges cannot crowd out the fresh call.
@@ -245,23 +245,23 @@ sharedViews n use =
         ReturnView => (listTy, [(mkTermNode next 0 [out] InstReturn).node], n + 5)
         PackViews => (TSum 3, [bindNode next (TSum 3) 0 [out,out,out] (InstCon 3 0 FreshCell),
                                (mkTermNode (idAt (n + 7)) 0 [next] InstReturn).node], n + 6)
-        TailView => (i64Ty, [(mkTermNode next 0 [out] (InstTailCall "read")).node], n + 5)
+        TailView => (i64Ty, [(mkTermNode next 0 [out] (InstTailCall 2)).node], n + 5)
       inputs = [MkBlockArg 0 TBool Owned, MkBlockArg 1 TBool Owned,
                 MkBlockArg 2 listTy Borrow, MkBlockArg 3 listTy Borrow]
-      choose = MkFnGraph "choose" ret 0
-        ([bindNode 4 listTy 0 [] (InstCall "fresh")] ++ map branch [1..n] ++
+      choose = MkFnGraph 0 "choose" ret 0
+        ([bindNode 4 listTy 0 [] (InstCall 1)] ++ map branch [1..n] ++
          [bindNode out listTy 0 [1,4,idAt (n+4)] InstWhere] ++ finish)
         [MkRegionNode 0 Nothing RgnFnBody inputs [] (map idAt [4..last]) (idAt (S last))]
-      fresh = MkFnGraph "fresh" listTy 0
+      fresh = MkFnGraph 1 "fresh" listTy 0
         [bindNode 0 i64Ty 0 [] (InstConst (CBits W64 Signed 41)),
          bindNode 1 listTy 0 [] (InstConst (CAtom 1 0)),
          bindNode 2 listTy 0 [0,1] (InstCon 1 1 FreshCell),
          (mkTermNode 3 0 [2] InstReturn).node] [MkRegionNode 0 Nothing RgnFnBody [] [] [2] 3]
-      read = MkFnGraph "read" i64Ty 0
+      read = MkFnGraph 2 "read" i64Ty 0
         [bindNode 1 i64Ty 0 [0] (InstField 1 1 0),
          (mkTermNode 2 0 [1] InstReturn).node]
         [MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 listTy Owned] [] [1] 2]
-  in MkUIRModule "choose" ((3,[[listTy,listTy,listTy]]) :: listSums) [] [choose,fresh,read]
+  in moduleOf 0 ((3,[[listTy,listTy,listTy]]) :: listSums) [] [choose,fresh,read]
   where
     branch : Nat -> UOpNode
     branch i = bindNode (idAt (i+4)) listTy 0 [0,if i == 1 then 2 else idAt (i+3),3] InstWhere
@@ -309,7 +309,7 @@ checkEvalContracts = do
          (faultOf (dupVal (_ ** VToken Nothing) h0), faultOf (dupVal (THolePtr i64Ty ** VHole ha) h0), faultOf (dupVal (_ ** VBuilder []) h0))
   let (ca, h1) = allocCell 1 1 [mkVBits W64 Signed 7, (_ ** VPlain 1 0 [])] emptyHeap
       retUnit : FnGraph
-      retUnit = MkFnGraph "noop" TUnit 0
+      retUnit = MkFnGraph 0 "noop" TUnit 0
                   [bindNode 0 TUnit 0 [] (InstConst CUnit), (mkTermNode 1 0 [0] InstReturn).node]
                   [MkRegionNode 0 Nothing RgnFnBody [] [] [] 1]
       dropped : DropKind -> Val -> Maybe MachineFault
@@ -336,7 +336,7 @@ checkEvalContracts = do
   _ <- assertEq "a terminator ends a region and nothing else does"
          (Just (FaultMisplaced OpReturn), Just (FaultMisplaced OpConst)) (placed [1] 1, placed [] 0)
   let fillCaf : FnGraph
-      fillCaf = MkFnGraph "fill_caf" TUnit 0
+      fillCaf = loneGraph "fill_caf" TUnit 0
                   [ bindNode 1 i64Ty 0 [] (InstConst (CBits W64 Signed 7)), bindNode 2 listTy 0 [] (InstConst (CAtom 1 0))
                   , bindNode 3 (TIORef listTy) 0 [2] (InstAlloc AllocCaf), bindNode 4 listTy 0 [1, 2] (InstCon 1 1 FreshCell)
                   , bindNode 5 TUnit 0 [3, 4] InstStore, bindNode 6 TUnit 0 [4] (InstDrop DropFull)
@@ -346,7 +346,7 @@ checkEvalContracts = do
     | _ => Left (Broken "filling a constant must return")
   _ <- assertEq "a checked return releases what a constant holds" (1, 0) (held.liveAllocCount, done.liveAllocCount)
   let tally : FnGraph
-      tally = MkFnGraph "tally" i64Ty 0
+      tally = loneGraph "tally" i64Ty 0
         [ bindNode 1 i64Ty 0 [] (InstConst (CBits W64 Signed 0)), (mkTermNode 2 0 [0, 1] (InstJump 1)).node
         , (mkTermNode 5 1 [3] (InstSwitch [(0, 2)] 3)).node, (mkTermNode 6 2 [4] InstReturn).node
         , bindNode 7 i64Ty 3 [3, 3] (InstAlu AluMul), bindNode 8 i64Ty 3 [3, 1] (InstReduce (MkScalarStep AcAdd i64Ty ReduceInt) fpContractStrict 4)
@@ -359,7 +359,7 @@ checkEvalContracts = do
         , MkRegionNode 2 (Just 1) RgnSwitchArm  [] [] [] 6
         , MkRegionNode 3 (Just 1) RgnSwitchArm  [] [] [8] 16
         , MkRegionNode 4 (Just 3) RgnReduceBody [MkBlockArg 9 i64Ty Borrow] [] [] 11 ]
-  _ <- assertOk "verify a loop whose arm and reduction compute from its parameter" (verifyModule PhPostArrays noImports (MkUIRModule "tally" [] [] [tally]))
+  _ <- assertOk "verify a loop whose arm and reduction compute from its parameter" (verifyModule PhPostArrays noImports (kernelModule tally []))
   (OutReturned summed _) <- pure (runFn 64 [tally] tally [mkVBits W64 Signed 3] emptyHeap)
     | _ => Left (Broken "the loop must return")
   _ <- assertEq "no round of a loop sees a value computed in an earlier one" (mkVBits W64 Signed 25) summed

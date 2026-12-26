@@ -274,7 +274,7 @@ data ActiveProducer
 export
 record ActiveValues where
   constructor MkActiveValues
-  actScope  : Maybe (String, RegionId, List UOpId)
+  actScope  : Maybe (FnId, RegionId, List UOpId)
   producers : SortedMap UOpId ActiveProducer
 
 export
@@ -290,7 +290,7 @@ applyStepBoundary : Instruction -> ActiveValues -> ActiveValues
 applyStepBoundary ins act = maybe act (\bk => crossBoundary bk act) (boundaryOfInstr ins)
 
 stampScope : FnBuilder -> ActiveValues -> ActiveValues
-stampScope b = { actScope := Just (builderFnName b, builderRegionId b, builderStepsRev b) }
+stampScope b = { actScope := Just (builderFn b, builderRegionId b, builderStepsRev b) }
 
 ||| Synchronize dominating scope and step frontier against `FnBuilder`.
 ||| Returns `(cleared, syncedActive)` where `cleared = True` iff an untracked
@@ -301,9 +301,9 @@ syncActive afterStmt b act = case act.actScope of
   Nothing => (False, act)
   Just (fn, rgn, steps) =>
     let cur = if afterStmt then drop 1 (builderStepsRev b) else builderStepsRev b
-    in if fn == builderFnName b && rgn == builderRegionId b && cur == steps
+    in if fn == builderFn b && rgn == builderRegionId b && cur == steps
          then (False, act)
-         else let bk = if fn == builderFnName b && rgn == builderRegionId b
+         else let bk = if fn == builderFn b && rgn == builderRegionId b
                          then BEffect allEffects else BRegion
               in (True, crossBoundary bk act)
 

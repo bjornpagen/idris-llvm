@@ -262,14 +262,14 @@ record BodyIndex (0 s : Type) where
   pending : STRef s (List UOpNode)
   readers : STMap UOpId s (List UOpId)
   seen : STMap UOpId s ()
-  calls : STRef s (StrMap Nat)
+  calls : STRef s (SM.SortedMap FnId Nat)
   retired : STSet UOpId s
   nextNode : STRef s (Bound Definitions)
   nextRegion : STRef s (Bound Regions)
 
 account : BodyIndex s -> UOpNode -> (Nat -> Nat) -> ST s ()
 account ix n f = whenJustST (directCall n) (\ct =>
-  modifySTRef ix.calls (\m => smInsert ct.callee (f (fromMaybe 0 (smLookup ct.callee m))) m))
+  modifySTRef ix.calls (\m => SM.insert ct.callee (f (fromMaybe 0 (SM.lookup ct.callee m))) m))
 
 indexSources : BodyIndex s -> UOpNode -> ST s ()
 indexSources ix n = do
@@ -296,7 +296,7 @@ indexBody g = do
   pending <- newSTRef g.nodes
   readers <- newSTTable emptyBound
   seen <- newSTTable emptyBound
-  counts <- newSTRef smEmpty
+  counts <- newSTRef SM.empty
   gone <- newSTBitSet n
   nRef <- newSTRef n
   rRef <- newSTRef (regionCapacity g)
@@ -322,10 +322,10 @@ indexedConstructor ix r u = do
   findKnownConST (S limit.size) ix.nodes ix.regions r u
 
 export
-onlyCallerSite : BodyIndex s -> String -> ST s Bool
-onlyCallerSite ix name = do
+onlyCallerSite : BodyIndex s -> FnId -> ST s Bool
+onlyCallerSite ix fn = do
   requireReaders ix
-  map (\m => smLookup name m == Just 1) (readSTRef ix.calls)
+  map (\m => SM.lookup fn m == Just 1) (readSTRef ix.calls)
 
 -- Keep every occurrence, in order. Deleting a reader costs one bit instead
 -- of traversing every other reader of every operand of the removed site.

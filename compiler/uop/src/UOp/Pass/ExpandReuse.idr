@@ -321,8 +321,8 @@ newBody f ns rs = attach f.rootArgs Refl
     attach Nothing _ = Left (ErrMissingRegion f.root)
     attach (Just args) old = do
       Element fresh now <- rootBinders f.root args rs
-      Right (Element (MkFnGraph f.fnName f.retTy f.root ns fresh)
-        (cong (\bindings => MkFnSig f.fnName (maybe [] (map argSpec) bindings) f.retTy)
+      Right (Element (MkFnGraph f.fnId f.fnName f.retTy f.root ns fresh)
+        (cong (\bindings => MkFnSig f.fnId (maybe [] (map argSpec) bindings) f.retTy)
               (trans now (sym old))))
 
 -- Shallow resets are the sole reason the post-expansion ledger would
@@ -780,10 +780,10 @@ transfer l b modes n = do
     spend (s, xs) u Borrow = Right (s, u :: xs)
     spend (s, xs) u _ = do s' <- debit l s u; Right (s', xs)
 
-callModes : Ledger -> UOpId -> String -> Own OperandModes
-callModes l u nm = case lookupCallee nm l.signatures of
+callModes : Ledger -> UOpId -> FnId -> Own OperandModes
+callModes l u fn = case lookupCallee fn l.signatures of
   Just sig => Right (BySignature sig.params)
-  Nothing => Left (ErrUnverifiedCredit u (CFUnknownCallee nm))
+  Nothing => Left (ErrUnverifiedCredit u (CFUnknownCallee fn))
 
 -- The comparison is on machine IDs. Its successful result identifies
 -- the entire logical key, even when the layout reordered the fields.
@@ -962,7 +962,7 @@ charge l before n = do
           FramePop => Right stable
           FrameTop => Right stable
           FrameFieldStore => Right stable
-        InstCall name => do modes <- callModes l u name; produce <$> transfer l stable modes n
+        InstCall callee => do modes <- callModes l u callee; produce <$> transfer l stable modes n
         InstTailCall _ => Left (ErrUnverifiedCredit u (CFInvalidStmt OpTailCall))
         InstExtCall target => produce <$> transfer l stable (externalModes target (length n.src)) n
         InstReturn => Left (ErrUnverifiedCredit u (CFInvalidStmt OpReturn))
@@ -1033,8 +1033,8 @@ walk observe l depth headers rid entry seen = do
               rest <- foldlM (debit l) end t.src
               _ <- discharge t rest
               Right next
-            (InstTailCall name, _) => do
-              modes <- callModes l t.nodeId name
+            (InstTailCall callee, _) => do
+              modes <- callModes l t.nodeId callee
               rest <- transfer l end modes t
               _ <- discharge t rest
               Right next
@@ -1107,7 +1107,7 @@ verifyTransfers l = traverse_ incoming
       InstJump bid => case denseLookup bid l.blocks of
         Nothing => Left (ErrBranchOwnershipMismatch bid n.src [])
         Just target => transfer n (ByArguments target.args)
-      InstTailCall name => case lookupCallee name l.signatures of
+      InstTailCall callee => case lookupCallee callee l.signatures of
         Nothing => Left (ErrUseAfterConsume n.nodeId)
         Just sig => transfer n (BySignature sig.params)
       _ => Right ()
@@ -1173,7 +1173,7 @@ paidBody (g ** _) = g
 -- exactly the admitted source order, including acyclic members.
 export
 data Counted : (0 table : LayoutTable) -> (0 m : UIRModule) -> Type where
-  CheckedCalls : (groups : List (List Nat)) -> (rows : List (g : FnGraph ** CallCredits table g)) ->
+  CheckedCalls : (groups : List (List FnId)) -> (rows : List (g : FnGraph ** CallCredits table g)) ->
                  (0 exact : map ExpandReuse.paidBody rows = m.fns) -> Counted table m
 
 export
@@ -1181,7 +1181,7 @@ countedRows : Counted table m -> List (g : FnGraph ** CallCredits table g)
 countedRows (CheckedCalls _ rows _) = rows
 
 export
-frameGroups : Counted table m -> List (List Nat)
+frameGroups : Counted table m -> List (List FnId)
 frameGroups (CheckedCalls groups _ _) = groups
 
 -- Before reset expansion there are no shallow grants or open destinations.
@@ -1243,15 +1243,12 @@ runDropSpecAndExpandReuse table m (Accepted batch same _) =
 -- Only cyclic components with a non-tail edge can suspend. Preserve the
 -- exact component order for frame lowering and check every body in source
 -- order, independently of which calls need a persistent balance.
-frameDemand : UIRModule -> (List (List Nat), DenseIndex Nat ())
+frameDemand : UIRModule -> List (List FnId)
 frameDemand m = runST (\s => do
   cg <- computeCallGraphST {s} m
   groups <- newSTVec 4
-  members <- newSTArray cg.nFns (the (Maybe ()) Nothing)
-  forSuspendingST cg (\scc => do
-    _ <- pushSTVec groups scc
-    forEachST scc (\i => writeSTArrayNat members i (Just ())))
-  pure (!(toListSTVec groups), MkDenseIndex !(freezeSTArray members)))
+  forSuspendingST cg (\scc => ignore (pushSTVec groups scc))
+  toListSTVec groups)
 
 recordSites : Bool -> (table : LayoutTable) -> Callees -> (g : FnGraph) -> PendingChecks g ->
               Destinations g -> Own (CallCredits table g)
@@ -1266,19 +1263,20 @@ export
 verifySpecializations : (layouts : LayoutTable) -> (m : UIRModule) -> LinkedProof PhPostTRMC imports m ->
                         Either (String, OwnershipError) (Counted layouts m)
 verifySpecializations layoutTable m linked = do
-  let (groups, members) = frameDemand m
-  Element rows exact <- collect (linkedSignatures linked) members 0 m.fns
+  let groups = frameDemand m
+      suspending = factsFrom False m.nextFn (map (, True) (concat groups))
+  Element rows exact <- collect (linkedSignatures linked) suspending m.fns
   Right (CheckedCalls groups rows exact)
   where
-    collect : Callees -> DenseIndex Nat () -> Nat -> (gs : List FnGraph) ->
+    collect : Callees -> FnFacts Bool -> (gs : List FnGraph) ->
               Either (String, OwnershipError) (Subset
                 (List (g : FnGraph ** CallCredits layoutTable g)) (\rows => map ExpandReuse.paidBody rows = gs))
-    collect _ _ _ [] = Right (Element [] Refl)
-    collect sigs members i (g :: gs) = do
-      let keep = isJust (denseLookup i members)
+    collect _ _ [] = Right (Element [] Refl)
+    collect sigs suspending (g :: gs) = do
+      let keep = factAt suspending g.fnId
       let facts = pendingChecks g
-      balance <- linkedRow layoutTable m.entryName sigs g facts (recordSites keep layoutTable sigs g facts)
-      Element rest same <- collect sigs members (S i) gs
+      balance <- linkedRow layoutTable m.entry sigs g facts (recordSites keep layoutTable sigs g facts)
+      Element rest same <- collect sigs suspending gs
       Right (Element ((g ** balance) :: rest) (cong (g ::) same))
 
 export
@@ -1286,7 +1284,7 @@ verifyRestored : FrameRights -> LayoutTable -> Callees -> (fg : FnGraph) ->
                  PendingChecks fg -> Destinations fg -> Either OwnershipError ()
 verifyRestored = expanded audit ()
 
-specialized : LayoutTable -> String -> Callees -> FnGraph -> Either (String, OwnershipError) ()
+specialized : LayoutTable -> FnId -> Callees -> FnGraph -> Either (String, OwnershipError) ()
 specialized layouts entry sigs f =
   let facts = pendingChecks f in
   linkedRow layouts entry sigs f facts (verifyRestored noFrameRights layouts sigs f facts)
@@ -1294,7 +1292,7 @@ specialized layouts entry sigs f =
 -- Without a shallow reset, the two walks have identical rights, layout,
 -- tag map and signature environment. A successful standalone check has
 -- also proved the absence of any open destination.
-0 kept : (table : LayoutTable) -> (entry : String) -> (sigs : Callees) ->
+0 kept : (table : LayoutTable) -> (entry : FnId) -> (sigs : Callees) ->
          (f : FnGraph) -> NoShallow f -> verifyIndexed table sigs f = Right () ->
          specialized table entry sigs f = Right ()
 kept table entry sigs f none ok =
@@ -1315,15 +1313,15 @@ checkSpecializations : (table : LayoutTable) -> (m : UIRModule) ->
                        (linked : LinkedProof PhPostMemory imports (revisedModule m r)) ->
                        Subset (Either (String, OwnershipError) ())
                          (\answer => answer = firstResult
-                           (specialized table m.entryName (linkedSignatures linked)) r.bodies)
+                           (specialized table m.entry (linkedSignatures linked)) r.bodies)
 checkSpecializations table m prior (Accepted _ _ paid) r admission =
-  Element (firstResult (specialized table m.entryName (linkedSignatures admission)) r.pending) exact
+  Element (firstResult (specialized table m.entry (linkedSignatures admission)) r.pending) exact
   where
-    0 exact : firstResult (specialized table m.entryName (linkedSignatures admission)) r.pending =
-              firstResult (specialized table m.entryName (linkedSignatures admission)) r.bodies
+    0 exact : firstResult (specialized table m.entry (linkedSignatures admission)) r.pending =
+              firstResult (specialized table m.entry (linkedSignatures admission)) r.bodies
     exact =
       rewrite revisedSignatures m r prior admission in
       residual (verifyIndexed table (linkedSignatures prior))
-               (specialized table m.entryName (linkedSignatures prior))
-               (kept table m.entryName (linkedSignatures prior))
+               (specialized table m.entry (linkedSignatures prior))
+               (kept table m.entry (linkedSignatures prior))
                r.edits paid

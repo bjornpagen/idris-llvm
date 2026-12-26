@@ -192,7 +192,7 @@ mkDotProductF64Mod =
       -- fn dot_pairs(n: i64, xs: TArray 1 f64, ys: TArray 1 f64) -> f64
       --   pairs = ArrayBuild[n](\i => MkPair (xs[i]) (ys[i]))
       --   reduce(+ , n, 0.0, \j => let p = pairs[j] in p.0 * p.1)
-      fg = MkFnGraph "dot_pairs" TF64 0
+      fg = MkFnGraph 0 "dot_pairs" TF64 0
         [ bindNode 3 arrTy  0 [0]      (InstArrayBuild 1 1)
         , bindNode 4 TF64   0 []       (InstConst (CF64 f64Zero))
         , mkReduction 5 fpContractStrict AcAdd TF64 0 0 4 2
@@ -213,7 +213,7 @@ mkDotProductF64Mod =
         , MkRegionNode 1 (Just 0) RgnArrayBody  [MkBlockArg 7 i64Ty Borrow] [] [8, 9, 10]  11
         , MkRegionNode 2 (Just 0) RgnReduceBody [MkBlockArg 12 i64Ty Borrow] [] [13, 14, 15] 17
         ]
-  in MkUIRModule "dot_pairs" [(1, [[TF64, TF64]])] [] [fg]
+  in moduleOf 0 [(1, [[TF64, TF64]])] [] [fg]
 
 mkSaxpyF64Mod : UIRModule
 mkSaxpyF64Mod =
@@ -224,7 +224,7 @@ mkSaxpyF64Mod =
       --   inArr  = ArrayBuild[n](\i => MkPair xs[i] ys[i])
       --   outArr = ArrayBuild[n](\i => let p = inArr[i] in MkPair p.0 (fma a p.0 p.1))
       --   reduce(+, n, 0.0, \j => let q = outArr[j] in q.0 + q.1)
-      fg = MkFnGraph "saxpy_pairs" TF64 0
+      fg = MkFnGraph 0 "saxpy_pairs" TF64 0
         [ bindNode 4 arrTy  0 [0]          (InstArrayBuild 1 1)
         , bindNode 5 arrTy  0 [0]          (InstArrayBuild 1 2)
         , bindNode 6 TF64   0 []           (InstConst (CF64 f64Zero))
@@ -254,7 +254,7 @@ mkSaxpyF64Mod =
         , MkRegionNode 2 (Just 0) RgnArrayBody  [MkBlockArg 14 i64Ty Borrow] [] [15, 16, 17, 19]     20
         , MkRegionNode 3 (Just 0) RgnReduceBody [MkBlockArg 21 i64Ty Borrow] [] [22, 23, 24]         26
         ]
-  in MkUIRModule "saxpy_pairs" [(1, [[TF64, TF64]])] [] [fg]
+  in moduleOf 0 [(1, [[TF64, TF64]])] [] [fg]
 
 mkNBodyVec3Mod : UIRModule
 mkNBodyVec3Mod =
@@ -268,7 +268,7 @@ mkNBodyVec3Mod =
       --       let q = pos[j]
       --           dx = p.x - q.x; dy = p.y - q.y; dz = p.z - q.z
       --       in dx*dx + dy*dy + dz*dz))
-      fg = MkFnGraph "nbody_energy" TF64 0
+      fg = MkFnGraph 0 "nbody_energy" TF64 0
         [ bindNode 1 arrTy  0 [0]      (InstArrayBuild 1 1)
         , bindNode 2 TF64   0 []       (InstConst (CF64 f64Zero))
         , mkReduction 3 fpContractStrict AcAdd TF64 0 0 2 2
@@ -308,7 +308,7 @@ mkNBodyVec3Mod =
         , MkRegionNode 2 (Just 0) RgnReduceBody [MkBlockArg 13 i64Ty Borrow] [] [14, 15, 16, 17, 18] 19
         , MkRegionNode 3 (Just 2) RgnReduceBody [MkBlockArg 20 i64Ty Borrow] [] [21, 22, 23, 24]     33
         ]
-  in MkUIRModule "nbody_energy" [(1, [[TF64, TF64, TF64]])] [] [fg]
+  in moduleOf 0 [(1, [[TF64, TF64, TF64]])] [] [fg]
 
 mkNestedF32Mod : UIRModule
 mkNestedF32Mod =
@@ -319,7 +319,7 @@ mkNestedF32Mod =
       -- fn nested_f32(n: i64, c0: TArray 1 f32, c1: TArray 1 f32, c2: TArray 1 f32) -> f32
       --   arr = ArrayBuild[n](\i => MkOuter (MkInner c0[i] c1[i]) c2[i])
       --   reduce(+, n, c0[0], \j => let o = arr[j]; inV = o.0 in (inV.0 + inV.1) + o.1)
-      fg = MkFnGraph "nested_f32" TF32 0
+      fg = MkFnGraph 0 "nested_f32" TF32 0
         [ bindNode 4 arrTy   0 [0]      (InstArrayBuild 1 1)
         , bindNode 5 i64Ty   0 []       (InstConst (CBits W64 Signed 0))
         , bindNode 6 TF32    0 [1, 5]   InstArrayIndex
@@ -346,7 +346,7 @@ mkNestedF32Mod =
         , MkRegionNode 1 (Just 0) RgnArrayBody  [MkBlockArg 9 i64Ty Borrow] [] [10, 11, 12, 13, 14]  15
         , MkRegionNode 2 (Just 0) RgnReduceBody [MkBlockArg 16 i64Ty Borrow] [] [17, 18, 19, 20, 21]  24
         ]
-  in MkUIRModule "nested_f32" [(1, [[TF32, TF32]]), (2, [[TSum 1, TF32]])] [] [fg]
+  in moduleOf 0 [(1, [[TF32, TF32]]), (2, [[TSum 1, TF32]])] [] [fg]
 
 mkEvalNestedViewI64Mod : UIRModule
 mkEvalNestedViewI64Mod =
@@ -357,7 +357,7 @@ mkEvalNestedViewI64Mod =
       --   arr  = ArrayBuild[n](\i => MkOuter (MkInner (i + 1) (i * 3)) (i * 5 + 2))
       --   view = ArrayView(rank=1, base=arr, off=0, ext=n, stride=1)
       --   reduce(AcAdd, n, 0, \j => let o = view[j]; inV = o.0 in inV.0 * inV.1 + o.1)
-      fg = MkFnGraph "eval_nested_view" i64Ty 0
+      fg = MkFnGraph 0 "eval_nested_view" i64Ty 0
         [ bindNode 1 arrTy   0 [0]          (InstArrayBuild 1 1)
         , bindNode 2 i64Ty   0 []           (InstConst (CBits W64 Signed 0))
         , bindNode 3 i64Ty   0 []           (InstConst (CBits W64 Signed 1))
@@ -390,7 +390,7 @@ mkEvalNestedViewI64Mod =
         , MkRegionNode 1 (Just 0) RgnArrayBody  [MkBlockArg 7 i64Ty Borrow] [] [16, 17]             18
         , MkRegionNode 2 (Just 0) RgnReduceBody [MkBlockArg 19 i64Ty Borrow] [] [20, 21, 22, 23, 24] 27
         ]
-  in MkUIRModule "eval_nested_view" [(1, [[i64Ty, i64Ty]]), (2, [[TSum 1, i64Ty]])] [] [fg]
+  in moduleOf 0 [(1, [[i64Ty, i64Ty]]), (2, [[TSum 1, i64Ty]])] [] [fg]
 
 mkLinearBuildDropMod : UIRModule
 mkLinearBuildDropMod =
@@ -404,7 +404,7 @@ mkLinearBuildDropMod =
       --   acc = OpReduce(AcAdd, n, 0, \j => let q = OpLoad buf j in q.0 + q.1)
       --   OpDrop(DropFull, buf)
       --   return acc
-      fg = MkFnGraph "linear_soa_drop" i64Ty 0
+      fg = MkFnGraph 0 "linear_soa_drop" i64Ty 0
         [ bindNode 1 larrTy 0 [0]          (InstArrayBuild 1 1)
         , bindNode 3 TUnit  0 [0]          (InstRange AxisLoop 2)
         , bindNode 4 i64Ty  0 []           (InstConst (CBits W64 Signed 0))
@@ -454,14 +454,14 @@ mkLinearBuildDropMod =
         , MkRegionNode 2 (Just 0) RgnRangeBody  [MkBlockArg 20 i64Ty Borrow] [] [21, 22, 23, 28, 29] 31
         , MkRegionNode 3 (Just 0) RgnReduceBody [MkBlockArg 32 i64Ty Borrow] [] [33, 34, 35]        37
         ]
-  in MkUIRModule "linear_soa_drop" [(1, [[i64Ty, i64Ty]])] [] [fg]
+  in moduleOf 0 [(1, [[i64Ty, i64Ty]])] [] [fg]
 
 -- G1: Escapes directly to opaque `OpExtCall`
 mkEscapeExtCallMod : UIRModule
 mkEscapeExtCallMod =
   let pairTy = TSum 1
       arrTy  = TArray 1 pairTy
-      fg = MkFnGraph "escape_ext" i64Ty 0
+      fg = MkFnGraph 0 "escape_ext" i64Ty 0
         [ bindNode 1 arrTy  0 [0]    (InstArrayBuild 1 1)
         , bindNode 2 i64Ty  0 [1]    (InstExtCall (RustCall "opaque_arr_sink"))
         , (mkTermNode 3 0 [2] InstReturn).node
@@ -471,21 +471,21 @@ mkEscapeExtCallMod =
         [ MkRegionNode 0 Nothing  RgnFnBody    [MkBlockArg 0 i64Ty Borrow] [] [1, 2] 3
         , MkRegionNode 1 (Just 0) RgnArrayBody [MkBlockArg 4 i64Ty Borrow] [] [5]    6
         ]
-  in MkUIRModule "escape_ext" [(1, [[i64Ty, i64Ty]])] [] [fg]
+  in moduleOf 0 [(1, [[i64Ty, i64Ty]])] [] [fg]
 
 -- G2: Escapes to an unknown `OpCall`
 mkEscapeCallMod : UIRModule
 mkEscapeCallMod =
   let pairTy = TSum 1
       arrTy  = TArray 1 pairTy
-      sinkFn = MkFnGraph "sink_arr" i64Ty 0
+      sinkFn = MkFnGraph 0 "sink_arr" i64Ty 0
         [ bindNode 1 i64Ty 0 []  (InstConst (CBits W64 Signed 7))
         , (mkTermNode 2 0 [1] InstReturn).node
         ]
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 arrTy Borrow] [] [] 2 ]
-      caller = MkFnGraph "escape_call" i64Ty 0
+      caller = MkFnGraph 1 "escape_call" i64Ty 0
         [ bindNode 1 arrTy  0 [0]    (InstArrayBuild 1 1)
-        , bindNode 2 i64Ty  0 [1]    (InstCall "sink_arr")
+        , bindNode 2 i64Ty  0 [1]    (InstCall 0)
         , (mkTermNode 3 0 [2] InstReturn).node
         , bindNode 5 (TSum 1) 1 [4, 4] (InstCon 1 0 FreshCell)
         , (mkTermNode 6 1 [5] InstReturn).node
@@ -493,14 +493,14 @@ mkEscapeCallMod =
         [ MkRegionNode 0 Nothing  RgnFnBody    [MkBlockArg 0 i64Ty Borrow] [] [1, 2] 3
         , MkRegionNode 1 (Just 0) RgnArrayBody [MkBlockArg 4 i64Ty Borrow] [] [5]    6
         ]
-  in MkUIRModule "escape_call" [(1, [[i64Ty, i64Ty]])] [] [sinkFn, caller]
+  in moduleOf 1 [(1, [[i64Ty, i64Ty]])] [] [sinkFn, caller]
 
 -- G3: Escapes via `OpReturn`
 mkEscapeReturnMod : UIRModule
 mkEscapeReturnMod =
   let pairTy = TSum 1
       arrTy  = TArray 1 pairTy
-      fg = MkFnGraph "escape_ret" arrTy 0
+      fg = MkFnGraph 0 "escape_ret" arrTy 0
         [ bindNode 1 arrTy  0 [0]    (InstArrayBuild 1 1)
         , (mkTermNode 2 0 [1] InstReturn).node
         , bindNode 4 (TSum 1) 1 [3, 3] (InstCon 1 0 FreshCell)
@@ -509,23 +509,23 @@ mkEscapeReturnMod =
         [ MkRegionNode 0 Nothing  RgnFnBody    [MkBlockArg 0 i64Ty Borrow] [] [1] 2
         , MkRegionNode 1 (Just 0) RgnArrayBody [MkBlockArg 3 i64Ty Borrow] [] [4] 5
         ]
-  in MkUIRModule "escape_ret" [(1, [[i64Ty, i64Ty]])] [] [fg]
+  in moduleOf 0 [(1, [[i64Ty, i64Ty]])] [] [fg]
 
 -- The view belongs to its producer and cannot escape by call.
 mkEscapeViewMod : UIRModule
 mkEscapeViewMod =
   let pairTy = TSum 1
       arrTy  = TArray 1 pairTy
-      sink = MkFnGraph "sink" i64Ty 0
+      sink = MkFnGraph 0 "sink" i64Ty 0
         [ bindNode 1 i64Ty 0 [] (InstConst (CBits W64 Signed 7))
         , (mkTermNode 2 0 [1] InstReturn).node ]
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 arrTy Borrow] [] [] 2 ]
-      fg = MkFnGraph "escape_view" i64Ty 0
+      fg = MkFnGraph 1 "escape_view" i64Ty 0
         [ bindNode 1 arrTy  0 [0]          (InstArrayBuild 1 1)
         , bindNode 2 i64Ty  0 []           (InstConst (CBits W64 Signed 0))
         , bindNode 3 i64Ty  0 []           (InstConst (CBits W64 Signed 1))
         , bindNode 4 arrTy  0 [1, 2, 0, 3] (InstArrayView 1)
-        , bindNode 5 i64Ty  0 [4]          (InstCall "sink")
+        , bindNode 5 i64Ty  0 [4]          (InstCall 0)
         , (mkTermNode 6 0 [5] InstReturn).node
         , bindNode 8 (TSum 1) 1 [7, 7]       (InstCon 1 0 FreshCell)
         , (mkTermNode 9 1 [8] InstReturn).node
@@ -533,14 +533,14 @@ mkEscapeViewMod =
         [ MkRegionNode 0 Nothing  RgnFnBody    [MkBlockArg 0 i64Ty Borrow] [] [1, 4, 5] 6
         , MkRegionNode 1 (Just 0) RgnArrayBody [MkBlockArg 7 i64Ty Borrow] [] [8]    9
         ]
-  in MkUIRModule "escape_view" [(1, [[i64Ty, i64Ty]])] [] [fg, sink]
+  in moduleOf 1 [(1, [[i64Ty, i64Ty]])] [] [fg, sink]
 
 -- G5: Whole element `arr[0]` escapes via `OpReturn` (no `OpField` projection)
 mkEscapeElemMod : UIRModule
 mkEscapeElemMod =
   let pairTy = TSum 1
       arrTy  = TArray 1 pairTy
-      fg = MkFnGraph "escape_elem" pairTy 0
+      fg = MkFnGraph 0 "escape_elem" pairTy 0
         [ bindNode 1 arrTy  0 [0]    (InstArrayBuild 1 1)
         , bindNode 2 i64Ty  0 []     (InstConst (CBits W64 Signed 0))
         , bindNode 3 pairTy 0 [1, 2] InstArrayIndex
@@ -551,14 +551,14 @@ mkEscapeElemMod =
         [ MkRegionNode 0 Nothing  RgnFnBody    [MkBlockArg 0 i64Ty Borrow] [] [1, 3] 4
         , MkRegionNode 1 (Just 0) RgnArrayBody [MkBlockArg 5 i64Ty Borrow] [] [6]    7
         ]
-  in MkUIRModule "escape_elem" [(1, [[i64Ty, i64Ty]])] [] [fg]
+  in moduleOf 0 [(1, [[i64Ty, i64Ty]])] [] [fg]
 
 -- G6: Impure `OpArrayBuild` body (IO `OpExtCall` inside builder -> must preserve eager order!)
 mkImpureBodyMod : UIRModule
 mkImpureBodyMod =
   let pairTy = TSum 1
       arrTy  = TArray 1 pairTy
-      fg = MkFnGraph "impure_build" i64Ty 0
+      fg = MkFnGraph 0 "impure_build" i64Ty 0
         [ bindNode 1 arrTy  0 [0]    (InstArrayBuild 1 1)
         , bindNode 2 i64Ty  0 []     (InstConst (CBits W64 Signed 0))
         , bindNode 3 pairTy 0 [1, 2] InstArrayIndex
@@ -572,7 +572,7 @@ mkImpureBodyMod =
         [ MkRegionNode 0 Nothing  RgnFnBody    [MkBlockArg 0 i64Ty Borrow] [] [1, 3, 4] 5
         , MkRegionNode 1 (Just 0) RgnArrayBody [MkBlockArg 6 i64Ty Borrow] [] [7, 8]    9
         ]
-  in MkUIRModule "impure_build" [(1, [[i64Ty, i64Ty]])] [] [fg]
+  in moduleOf 0 [(1, [[i64Ty, i64Ty]])] [] [fg]
 
 mkMixedLocalAndEscapeMod : UIRModule
 mkMixedLocalAndEscapeMod =
@@ -584,10 +584,10 @@ mkMixedLocalAndEscapeMod =
       --   _        = OpCall "sink" [escArr]
       --   sum      = reduce(+, n, 0, \j => let p = localArr[j] in p.0 + p.1)
       --   return sum
-      fg = MkFnGraph "mixed" i64Ty 0
+      fg = MkFnGraph 0 "mixed" i64Ty 0
         [ bindNode 1 arrTy  0 [0]      (InstArrayBuild 1 1)
         , bindNode 2 arrTy  0 [0]      (InstArrayBuild 1 2)
-        , bindNode 3 TUnit  0 [2]      (InstCall "sink")
+        , bindNode 3 TUnit  0 [2]      (InstCall 1)
         , bindNode 4 i64Ty  0 []       (InstConst (CBits W64 Signed 0))
         , mkReduction 5 fpContractStrict AcAdd i64Ty 0 0 4 3
         , (mkTermNode 6 0 [5] InstReturn).node
@@ -613,11 +613,11 @@ mkMixedLocalAndEscapeMod =
         , MkRegionNode 2 (Just 0) RgnArrayBody  [MkBlockArg 14 i64Ty Borrow] [] [15]         16
         , MkRegionNode 3 (Just 0) RgnReduceBody [MkBlockArg 17 i64Ty Borrow] [] [18, 19, 20] 22
         ]
-      sink = MkFnGraph "sink" TUnit 0
+      sink = MkFnGraph 1 "sink" TUnit 0
         [ bindNode 1 TUnit 0 [] (InstConst CUnit)
         , (mkTermNode 2 0 [1] InstReturn).node ]
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 arrTy Borrow] [] [] 2 ]
-  in MkUIRModule "mixed" [(1, [[i64Ty, i64Ty]])] [] [fg, sink]
+  in moduleOf 0 [(1, [[i64Ty, i64Ty]])] [] [fg, sink]
 
 mkChainedPassThroughMod : UIRModule
 mkChainedPassThroughMod =
@@ -629,7 +629,7 @@ mkChainedPassThroughMod =
       --   arr1 = ArrayBuild[n](\i => MkInner (i + 1) (i * 2))
       --   arr2 = ArrayBuild[n](\i => MkOuter (arr1[i]) (i + 10))
       --   reduce(+, n, 0, \j => let o = arr2[j]; inV = o.0 in inV.0 + inV.1 + o.1)
-      fg = MkFnGraph "chained_nested" i64Ty 0
+      fg = MkFnGraph 0 "chained_nested" i64Ty 0
         [ bindNode 1 arr1Ty  0 [0]      (InstArrayBuild 1 1)
         , bindNode 2 arr2Ty  0 [0]      (InstArrayBuild 1 2)
         , bindNode 3 i64Ty   0 []       (InstConst (CBits W64 Signed 0))
@@ -663,7 +663,7 @@ mkChainedPassThroughMod =
         , MkRegionNode 2 (Just 0) RgnArrayBody  [MkBlockArg 13 i64Ty Borrow] [] [14, 17]             18
         , MkRegionNode 3 (Just 0) RgnReduceBody [MkBlockArg 19 i64Ty Borrow] [] [20, 21, 22, 23, 24] 27
         ]
-  in MkUIRModule "chained_nested" [(1, [[i64Ty, i64Ty]]), (2, [[TSum 1, i64Ty]])] [] [fg]
+  in moduleOf 0 [(1, [[i64Ty, i64Ty]]), (2, [[TSum 1, i64Ty]])] [] [fg]
 
 mkWhereConMod : UIRModule
 mkWhereConMod =
@@ -672,7 +672,7 @@ mkWhereConMod =
       -- fn where_con(n: i64) -> i64
       --   arr = ArrayBuild[n](\i => Where (i < 3) (MkPair (i + 1) (i * 2)) (MkPair (i * 10) (i + 5)))
       --   reduce(+, n, 0, \j => let p = arr[j] in p.0 + p.1)
-      fg = MkFnGraph "where_con" i64Ty 0
+      fg = MkFnGraph 0 "where_con" i64Ty 0
         [ bindNode 1 arrTy  0 [0]         (InstArrayBuild 1 1)
         , bindNode 2 i64Ty  0 []          (InstConst (CBits W64 Signed 0))
         , mkReduction 3 fpContractStrict AcAdd i64Ty 0 0 2 2
@@ -703,7 +703,7 @@ mkWhereConMod =
         , MkRegionNode 1 (Just 0) RgnArrayBody  [MkBlockArg 5 i64Ty Borrow] [] [16, 17, 18] 19
         , MkRegionNode 2 (Just 0) RgnReduceBody [MkBlockArg 20 i64Ty Borrow] [] [21, 22, 23] 25
         ]
-  in MkUIRModule "where_con" [(1, [[i64Ty, i64Ty]])] [] [fg]
+  in moduleOf 0 [(1, [[i64Ty, i64Ty]])] [] [fg]
 
 readSite, writeSite : Loc
 readSite = MkLoc "update" 2 4
@@ -715,7 +715,7 @@ mkLoadBeforeOverwriteMod =
       larrTy = TLArray 1 pairTy
       -- The first pair is projected only after the overwrite. Return
       -- its sum if both fields of the second read observe the write.
-      fg = MkFnGraph "load_before_overwrite" i64Ty 0
+      fg = MkFnGraph 0 "load_before_overwrite" i64Ty 0
         [ bindNode 0 i64Ty  0 []          (InstConst (CBits W64 Signed 1))
         , bindNode 1 i64Ty  0 []          (InstConst (CBits W64 Signed 0))
         , bindNode 2 larrTy 0 [0]         (InstArrayBuild 1 1)
@@ -745,7 +745,7 @@ mkLoadBeforeOverwriteMod =
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 18 i64Ty Borrow, MkBlockArg 19 i64Ty Borrow]
             [] [2, 20, 7, 21, 10, 11, 12, 13, 22, 23, 24] 16
         , MkRegionNode 1 (Just 0) RgnArrayBody [MkBlockArg 17 i64Ty Borrow] [] [5] 6 ]
-  in MkUIRModule "load_before_overwrite" [(1, [[i64Ty, i64Ty]])] [] [fg]
+  in moduleOf 0 [(1, [[i64Ty, i64Ty]])] [] [fg]
 
 mkRank2GridMod : UIRModule
 mkRank2GridMod =
@@ -754,7 +754,7 @@ mkRank2GridMod =
       -- fn grid2d_vec3(m: i64, n: i64) -> f64
       --   grid = ArrayBuild[m, n](\i, j => let fi = sitofp i; fj = sitofp j in MkVec3 fi fj (fi + fj))
       --   reduce(+, m, 0.0, \i => reduce(+, n, 0.0, \j => let p = grid[i, j] in p.x + p.y + p.z))
-      fg = MkFnGraph "grid2d_vec3" TF64 0
+      fg = MkFnGraph 0 "grid2d_vec3" TF64 0
         [ bindNode 2 arr2Ty 0 [0, 1]      (InstArrayBuild 2 1)
         , bindNode 3 TF64   0 []          (InstConst (CF64 f64Zero))
         , mkReduction 4 fpContractStrict AcAdd TF64 0 0 3 2
@@ -782,7 +782,7 @@ mkRank2GridMod =
         , MkRegionNode 2 (Just 0) RgnReduceBody [MkBlockArg 13 i64Ty Borrow] [] [14]            15
         , MkRegionNode 3 (Just 2) RgnReduceBody [MkBlockArg 16 i64Ty Borrow] [] [17, 18, 19, 20] 23
         ]
-  in MkUIRModule "grid2d_vec3" [(1, [[TF64, TF64, TF64]])] [] [fg]
+  in moduleOf 0 [(1, [[TF64, TF64, TF64]])] [] [fg]
 
 -- Complete Verification Runner
 

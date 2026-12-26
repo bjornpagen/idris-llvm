@@ -61,8 +61,8 @@ producer g = do
   where
     returnsHere : UOpNode -> Bool
     returnsHere n = case n.instr of
-      InstTailCall name => name == g.fnName
-      InstCall name => name /= g.fnName
+      InstTailCall fn => fn == g.fnId
+      InstCall fn => fn /= g.fnId
       _ => True
     exit : SM.SortedMap UOpId UOpNode -> Nat -> UOpNode -> Maybe Exit
     exit nm sid ret = do
@@ -230,7 +230,7 @@ lower tr = let g = tr.worker.body in mapFst (BrokenTransfer . ErrInFunction g.fn
           end <- rename k.term
           Right ({ stmts $= (++ rest), term := end } (retainBindings r (filter (/= k.result.cell) r.stmts)))
         Nothing => Right r
-      jump = (mkTermNode tr.site.nodeId tr.start.root (tr.site.src ++ args) (InstTailCall g.fnName)).node
+      jump = (mkTermNode tr.site.nodeId tr.start.root (tr.site.src ++ args) (InstTailCall g.fnId)).node
   constants <- traverse (move rename g.root) tr.literals
   blocks <- traverse (\k => do
     ret <- known k.result.term (lookupNode k.result.term g.nodes)
@@ -262,16 +262,16 @@ lower tr = let g = tr.worker.body in mapFst (BrokenTransfer . ErrInFunction g.fn
 data ReturnLaw = TransferFields Nat | ObserveAs Ty FoldForm
 
 export
-data DirectReturns = CheckedReturns (SM.SortedMap String ReturnLaw)
+data DirectReturns = CheckedReturns (SM.SortedMap FnId (String, ReturnLaw))
 
 export
 noDirectReturns : DirectReturns
 noDirectReturns = CheckedReturns SM.empty
 
 export
-isDirectTransfer : DirectReturns -> String -> Bool
-isDirectTransfer (CheckedReturns promised) name = case SM.lookup name promised of
-  Just (TransferFields _) => True
+isDirectTransfer : DirectReturns -> FnId -> Bool
+isDirectTransfer (CheckedReturns promised) fn = case SM.lookup fn promised of
+  Just (_, TransferFields _) => True
   _ => False
 
 allocates : Nat -> UOpNode -> Bool
@@ -290,45 +290,44 @@ checkDirectReturns (CheckedReturns promised) m loans =
     reached <- runST (\s => do
       incoming <- newSTRef {s} (Right SM.empty)
       forEachST m.fns (\f => forEachCallST f (\callee, tail =>
-        modifySTRef incoming (\state => state >>= visit entries f.fnName callee tail)))
+        modifySTRef incoming (\state => state >>= visit entries f callee tail)))
       readSTRef incoming)
     traverse_ (check seen reached) (SM.toList promised)
   where
     -- A framed recursive family has two real entry points. Recover
     -- the internal one from the verified sentinel and its actual call.
     -- The wrapper's own hop never witnesses an incoming observation.
-    entry : SM.SortedMap String FnGraph -> SM.SortedMap String String -> Activation ->
-            SM.SortedMap String String
+    entry : SM.SortedMap FnId FnGraph -> SM.SortedMap FnId FnId -> Activation -> SM.SortedMap FnId FnId
     entry seen entries a = case a.continuation of
       Sentinel => fromMaybe entries $ do
-        ObserveAs _ ScalarWorker <- SM.lookup a.original promised | _ => Nothing
+        (_, ObserveAs _ ScalarWorker) <- SM.lookup a.original promised | _ => Nothing
         wrapper <- SM.lookup a.caller seen
         site <- lookupNode a.site wrapper.nodes
         InstCall target <- pure site.instr | _ => Nothing
         pure (SM.insert target a.original entries)
       _ => entries
 
-    visit : SM.SortedMap String String -> String -> String -> Bool -> SM.SortedMap String () ->
-            Either DirectError (SM.SortedMap String ())
-    visit entries owner callee tail acc = case SM.lookup callee promised of
+    visit : SM.SortedMap FnId FnId -> FnGraph -> FnId -> Bool -> SM.SortedMap FnId () ->
+            Either DirectError (SM.SortedMap FnId ())
+    visit entries f callee tail acc = let owner = f.fnId in case SM.lookup callee promised of
       Nothing => Right $ case SM.lookup callee entries of
         Just outer => if tail && owner /= outer && owner /= callee then SM.insert outer () acc else acc
         Nothing => acc
-      Just law =>
+      Just (name, law) =>
         let next = if owner == callee then acc else SM.insert callee () acc
         in case law of
           ObserveAs _ _ => Right next
           TransferFields _ =>
-            if tail then Right next else Left (LostTail owner callee)
+            if tail then Right next else Left (LostTail f.fnName name)
 
-    collect : SM.SortedMap String () -> SM.SortedMap String FnGraph -> FnGraph -> SM.SortedMap String FnGraph
+    collect : SM.SortedMap FnId () -> SM.SortedMap FnId FnGraph -> FnGraph -> SM.SortedMap FnId FnGraph
     collect wrappers fs g =
-      if isJust (SM.lookup g.fnName promised) || isJust (SM.lookup g.fnName wrappers)
-        then SM.insert g.fnName g fs else fs
-    check : SM.SortedMap String FnGraph -> SM.SortedMap String () -> (String, ReturnLaw) -> Either DirectError ()
-    check seen reached (name, law) = do
-      Just g <- pure (SM.lookup name seen) | Nothing => Left (LostWorker name)
-      Just () <- pure (SM.lookup name reached) | Nothing => Left (LostIncoming name)
+      if isJust (SM.lookup g.fnId promised) || isJust (SM.lookup g.fnId wrappers)
+        then SM.insert g.fnId g fs else fs
+    check : SM.SortedMap FnId FnGraph -> SM.SortedMap FnId () -> (FnId, String, ReturnLaw) -> Either DirectError ()
+    check seen reached (fn, name, law) = do
+      Just g <- pure (SM.lookup fn seen) | Nothing => Left (LostWorker name)
+      Just () <- pure (SM.lookup fn reached) | Nothing => Left (LostIncoming name)
       case law of
         ObserveAs ty form => do
           when (g.retTy /= ty) (Left (LostResult name ty g.retTy))
@@ -340,8 +339,8 @@ checkDirectReturns (CheckedReturns promised) m loans =
 
 record Changes where
   constructor Changed
-  bodies : SM.SortedMap String FnGraph
-  obligations : SM.SortedMap String ReturnLaw
+  bodies : SM.SortedMap FnId FnGraph
+  obligations : SM.SortedMap FnId (String, ReturnLaw)
 
 routeDirect : Demands -> Either DirectError (Maybe (Demands, DirectReturns))
 routeDirect demands = do
@@ -352,38 +351,38 @@ routeDirect demands = do
     -- calls that resume a return dispatcher. Neither endpoint may be split.
     let groups = nonTailGroups m
         framed = SM.fromList groups
-        eligible = \g => isNothing (SM.lookup g.fnName framed) && not (isGpuKernelFn g)
-        direct = foldl (\ws, (nm, _) => SM.delete nm ws) workers groups
+        eligible = \g => isNothing (SM.lookup g.fnId framed) && not (isGpuKernelFn g)
+        direct = foldl (\ws, (fn, _) => SM.delete fn ws) workers groups
     changes <- foldlM (process direct) (Changed SM.empty SM.empty) (filter eligible m.fns)
-    let body = \g => fromMaybe g (SM.lookup g.fnName changes.bodies)
+    let body = \g => fromMaybe g (SM.lookup g.fnId changes.bodies)
     if null changes.obligations then pure Nothing
       else pure (Just (observeCalls ({ fns $= map body } m), CheckedReturns changes.obligations))
   where
     safe : Ty -> Bool
     safe = not . isStrictlyLinearTy
 
-    candidate : FnGraph -> Maybe (String, Producer)
+    candidate : FnGraph -> Maybe (FnId, Producer)
     candidate f = do
-      guard (soleConsumer demands f.fnName)
+      guard (soleConsumer demands f.fnId)
       p <- producer f
       let payloads = length (filter (not . null . (.fields)) p.exits)
       guard (payloads /= 0 && length (filter (allocates p.sid) f.nodes) == payloads)
-      pure (f.fnName, p)
+      pure (f.fnId, p)
 
-    siteAt : SM.SortedMap String Producer -> Changes -> FnGraph -> UOpNode -> Maybe Transfer
+    siteAt : SM.SortedMap FnId Producer -> Changes -> FnGraph -> UOpNode -> Maybe Transfer
     siteAt workers done g n = do
-      InstCall name <- pure n.instr | _ => Nothing
-      guard (isNothing (SM.lookup name done.bodies))
-      p <- SM.lookup name workers
+      InstCall fn <- pure n.instr | _ => Nothing
+      guard (isNothing (SM.lookup fn done.bodies))
+      p <- SM.lookup fn workers
       guard (n.ty == p.body.retTy && n.ty /= g.retTy && safe n.ty)
       t <- plan g n p
       guard (all (safe . snd) t.captures && all (safe . (.ty)) t.literals &&
              all (\k => not (any (allocates p.sid) k.code)) t.branches)
       pure t
 
-    process : SM.SortedMap String Producer -> Changes -> FnGraph -> Either DirectError Changes
+    process : SM.SortedMap FnId Producer -> Changes -> FnGraph -> Either DirectError Changes
     process workers done g =
-      if isJust (SM.lookup g.fnName done.bodies) then Right done else
+      if isJust (SM.lookup g.fnId done.bodies) then Right done else
         case fastRootRegion g of
           Nothing => Right done
           Just root => do
@@ -393,16 +392,16 @@ routeDirect demands = do
             if null calls then Right done else do
               let visit = \acc, u => case lookupNode u calls of
                     Nothing => Right acc
-                    Just n => case siteAt workers acc (fromMaybe g (SM.lookup g.fnName acc.bodies)) n of
+                    Just n => case siteAt workers acc (fromMaybe g (SM.lookup g.fnId acc.bodies)) n of
                       Nothing => Right acc
                       Just t => do
                         (start, worker) <- lower t
-                        let fs = SM.insert g.fnName start (SM.insert worker.fnName worker acc.bodies)
-                        Right (Changed fs (SM.insert worker.fnName (TransferFields t.worker.sid) acc.obligations))
+                        let fs = SM.insert g.fnId start (SM.insert worker.fnId worker acc.bodies)
+                        Right (Changed fs (SM.insert worker.fnId (worker.fnName, TransferFields t.worker.sid) acc.obligations))
               out <- foldlM visit done (reverse root.stmts)
-              pure (case SM.lookup g.fnName out.bodies of
+              pure (case SM.lookup g.fnId out.bodies of
                 Nothing => out
-                Just f => { bodies $= SM.insert g.fnName (normalizeDenseIds f) } out)
+                Just f => { bodies $= SM.insert g.fnId (normalizeDenseIds f) } out)
 
 ||| Recount only when a synthesized worker has changed the graph. Even a
 ||| fold-only change requires both the original and new ownership checks.
@@ -413,5 +412,5 @@ routeResults demands = do
   let next = observeCalls m
   routed <- routeDirect next
   let (out, CheckedReturns transfers) = fromMaybe (next, noDirectReturns) routed
-      laws = foldl (\acc, (name, ty, form) => SM.insert name (ObserveAs ty form) acc) transfers observed
+      laws = foldl (\acc, (f, ty, form) => SM.insert f.fnId (f.fnName, ObserveAs ty form) acc) transfers observed
   pure (Just (out, CheckedReturns laws))

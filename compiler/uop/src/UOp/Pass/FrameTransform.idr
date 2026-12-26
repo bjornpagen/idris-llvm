@@ -8,6 +8,7 @@ module UOp.Pass.FrameTransform
 import Data.Bits
 import Data.List
 import Data.Maybe
+import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
@@ -47,7 +48,7 @@ public export
 data SpillRole = Plain | Held Nat | Pinned | Via UOpId (List UOpId)
 
 public export
-data Continuation = Sentinel | Inlined | Continue String
+data Continuation = Sentinel | Inlined | Continue FnId
 
 public export
 slotMode : SpillRole -> OwnershipMode
@@ -105,15 +106,15 @@ encodeFrame f k with (representable f k) proof ok
 public export
 record Activation where
   constructor Activated
-  caller : String
+  caller : FnId
   site : UOpId
-  original : String
+  original : FnId
   callId : UOpId
   tag : Nat
   0 packing : LayoutTable
   packet : FrameLayout packing 0
   0 fits : Encoded packet tag
-  dispatch : String
+  dispatch : FnId
   arm : RegionId
   continuation : Continuation
   stores : List UOpId
@@ -153,14 +154,14 @@ resultType = resultTy
 public export
 record SccMember where
   constructor MkSccMember
-  fnIdx      : Nat
-  origName   : String
-  frName     : String
-  slowName   : String
-  nativeFast : Bool
+  self       : FnId
+  name       : String
+  framed     : FnId
+  overflow   : FnId
+  fast       : Maybe FnId
   origParams : List (Ty, OwnershipMode)
   result     : ResultFrame
-  index      : Nat
+  dispatcher : FnId
   loopInit   : Maybe ConstVal
 
 savedDestination : Maybe (UOpId,UOpId) -> FrameLayout table 0 -> Maybe (List (UOpId,UOpId))
@@ -179,19 +180,19 @@ savedDestination (Just (root, current)) row =
 -- to a nonzero arm in the precise layout. Only the slot IDs survive.
 export
 data SavedAt : (0 row : FrameLayout table 0) -> (0 tag : Nat) ->
-               (0 original : String) -> (0 pairs : List (UOpId,UOpId)) -> Type where
+               (0 original : FnId) -> (0 pairs : List (UOpId,UOpId)) -> Type where
   Across : {0 table : LayoutTable} -> {0 row : FrameLayout table 0} ->
            {0 g : FnGraph} -> (0 cs : CallCredits table g) -> (0 fits : Encoded row (S k)) ->
            (0 exact : savedDestination (workerPair g) row = Just pairs) ->
-           SavedAt row (S k) g.fnName pairs
+           SavedAt row (S k) g.fnId pairs
 
-0 savedExtent : {0 row : FrameLayout table 0} -> {0 number : Nat} -> {0 callerName : String} ->
-                SavedAt row number callerName pairs -> Encoded row number
+0 savedExtent : {0 row : FrameLayout table 0} -> {0 number : Nat} -> {0 caller : FnId} ->
+                SavedAt row number caller pairs -> Encoded row number
 savedExtent (Across _ fits _) = fits
 
 checkSaved : {g : FnGraph} -> (cs : CallCredits table g) -> (row : FrameLayout table 0) ->
              (0 fits : Encoded row (S k)) ->
-             Maybe (ps : List (UOpId,UOpId) ** SavedAt row (S k) g.fnName ps)
+             Maybe (ps : List (UOpId,UOpId) ** SavedAt row (S k) g.fnId ps)
 checkSaved {g} cs row fits with (savedDestination (workerPair g) row) proof exact
   _ | Nothing = Nothing
   _ | Just ps = Just (ps ** Across cs fits exact)
@@ -204,8 +205,8 @@ record ContRec where
   0 originLayouts : LayoutTable
   frame      : FrameLayout originLayouts 0
   contName   : String
-  contFnIdx  : Nat
-  original   : String
+  resume     : FnId
+  original   : FnId
   callId     : UOpId
   destinations : List (UOpId,UOpId)
   0 rights : SavedAt frame tag original destinations
@@ -241,7 +242,7 @@ emitSubI64ST arena r lhs imm = do
   appendFreshPureST arena (TInt W64 Signed) r [lhs, cId] (InstAlu AluSub)
 
 public export
-emitFrameTailCallST : STFnArena s -> RegionId -> List UOpId -> String -> ST s UOpId
+emitFrameTailCallST : STFnArena s -> RegionId -> List UOpId -> FnId -> ST s UOpId
 emitFrameTailCallST arena r args callee =
   appendFreshTermST arena r args (InstTailCall callee)
 
@@ -332,7 +333,7 @@ callWorkerST arena m initial = do
   base <- emitFrameOpST arena rootId (TInt W64 Signed) FramePush bytes []
   zero <- emitConstI64ST arena rootId 0
   mark <- emitFrameOpST arena rootId TUnit FrameFieldStore sent.tagOff [base,zero]
-  call <- appendFreshStmtST arena TUnit rootId args (InstCall m.frName)
+  call <- appendFreshStmtST arena TUnit rootId args (InstCall m.framed)
   (result, loads) <- case sent.saved of
     [] => do v <- emitEmptyST arena m.result.resultTy; pure (v, [])
     slot :: _ => do
@@ -375,8 +376,8 @@ storeResultST arena arm top sent value = case sent.retLayout.saved of
     pure [store]
 
 export
-initialActivation : String -> RegionId -> ResultFrame -> UOpId -> List UOpId ->
-                    String -> String -> UOpId -> List UOpId -> Activation
+initialActivation : FnId -> RegionId -> ResultFrame -> UOpId -> List UOpId ->
+                    FnId -> FnId -> UOpId -> List UOpId -> Activation
 initialActivation disp arm sent value stores caller original site loads =
   Activated caller site original site 0 sent.resultTable sent.retLayout sent.resultFits
             disp arm Sentinel stores loads (map (const value) stores) []
@@ -446,13 +447,13 @@ copyGrantST names grant = do
 public export
 record ReturnPoint where
   constructor Arm
-  dispatcher : String
+  dispatcher : FnId
   region : RegionId
   action : Continuation
   reads : List UOpId
 
 export
-activationST : STNatMap s ReturnPoint -> String -> FrameGrant -> ST s (Either OwnershipError Activation)
+activationST : STNatMap s ReturnPoint -> FnId -> FrameGrant -> ST s (Either OwnershipError Activation)
 activationST returns caller (HeldAt site actuals (Just (cr, stores))) = do
   Just point <- lookupNatMap returns cr.tag | Nothing => pure (Left (ErrUnverifiedCredit site CFInvalidFrameRoute))
   pure (Right (Activated caller site cr.original cr.callId cr.tag cr.originLayouts cr.frame (savedExtent cr.rights)
@@ -476,7 +477,7 @@ data FrameError
   = BrokenFrame String VerifyError
   | UnpaidFrame String OwnershipError
   | FrameTooWide String
-  | MissingMember Nat
+  | MissingMember FnId
 
 export
 Show FrameError where
@@ -541,10 +542,10 @@ rebindLoansST names row =
       map (map (\xs' => (v', (x', xs')))) (mapCheckedST known xs)
 
 export
-splitOneCyclicCallSiteST : Nat -> Nat -> Nat -> StrMap SccMember -> (layouts : LayoutTable) -> Fragment ->
+splitOneCyclicCallSiteST : Nat -> Nat -> STRef s (Bound Functions) -> SM.SortedMap FnId SccMember -> (layouts : LayoutTable) -> Fragment ->
                            (g : FnGraph) -> CallCredits layouts g -> SplitReads layouts g ->
                            UOpId -> ST s (Either FrameError SplitResult)
-splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grants via)
+splitOneCyclicCallSiteST sccId next supply memMap layouts (Built fg0 grants via)
                          g ledger reads site = do
   let original = g.fnName
   let nextTag = S next
@@ -557,8 +558,8 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
       unpaid = pure . Left . UnpaidFrame original
       stale = broken (ErrMissingNode site)
   Just callNd <- lookupNodeST callerArena site | Nothing => stale
-  let InstCall name = callNd.instr | _ => stale
-  let Just calleeMem = smLookup name memMap | Nothing => stale
+  let InstCall fn = callNd.instr | _ => stale
+  let Just calleeMem = SM.lookup fn memMap | Nothing => stale
   Just rn <- lookupRegionST callerArena callNd.home | Nothing => stale
   let Just foundSi = findStmtIdx site rn.stmts | Nothing => stale
   let rgnId       = rn.rgnId
@@ -725,7 +726,8 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
   let contName   = "__idr_cont_s" ++ show sccId ++ "_k" ++ show nextTag
 
   -- 4. Build continuation `FnGraph` (`contArena`) in O(N + R + E)
-  contArena <- newEmptyFnArenaST contName TUnit
+  resume <- allotST supply
+  contArena <- newEmptyFnArenaST resume contName TUnit
   nodeRemap <- newSTNatMap nCap
   let captured = map (\slot => (slot.ty, slotMode slot.role)) frame.saved
   params <- frameArgsST contArena (captured ++ [(callRetTy, Owned)])
@@ -769,7 +771,7 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
   putRegionST contArena (appendRegion start suffix)
   forEachST children (putRegionST contArena)
   contFg <- freezeFnArenaST contArena
-  let contRec = MkContRec (S next) callRetTy layouts frame contName newContFnIdx g.fnName callId pairs rights
+  let contRec = MkContRec (S next) callRetTy layouts frame contName resume g.fnId callId pairs rights
 
   -- 5. Rewrite caller (`callerArena`): push frame, store captures + tag, tail-call `__fr`, prune dead joins & tail
   -- The caller loses the suffix and every join declared in this
@@ -799,7 +801,7 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
     Just iCv => do
       ic <- appendFreshPureST callerArena (constTy iCv) rgnId [] (InstConst iCv)
       pure (ic :: callArgs)
-  tcId <- emitFrameTailCallST callerArena rgnId tailArgs calleeMem.frName
+  tcId <- emitFrameTailCallST callerArena rgnId tailArgs calleeMem.framed
   putRegionST callerArena ({ decls := [], stmts := keptFinal, term := tcId } rn)
   forEachST fg0.nodes (\nd => do
     gone <- testBitST (visitedSet removed) nd.home

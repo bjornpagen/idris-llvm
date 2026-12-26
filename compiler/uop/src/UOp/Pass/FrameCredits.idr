@@ -110,7 +110,7 @@ record Route where
   exitId : UOpId
   params : List UOpId
 
-route : SM.SortedMap String View -> Activation -> Maybe Route
+route : SM.SortedMap FnId View -> Activation -> Maybe Route
 route gs a = do
   caller <- SM.lookup a.caller gs
   disp <- SM.lookup a.dispatch gs
@@ -162,10 +162,9 @@ route gs a = do
 
     bind : Continuation -> UOpNode -> BlockArg -> Maybe (List UOpId)
     bind (Continue target) out ret = do
-      InstTailCall name <- pure out.instr | _ => Nothing
-      fn <- SM.lookup target gs
-      args <- root fn
-      guard (target == name && out.src == a.loads ++ [ret.argId] &&
+      InstTailCall fn <- pure out.instr | _ => Nothing
+      args <- SM.lookup target gs >>= root
+      guard (target == fn && out.src == a.loads ++ [ret.argId] &&
              map argSpec args.args == map (\f => (f.ty, slotMode f.role)) a.fields ++ [argSpec ret])
       pure (take (length a.fields) args.params)
     bind Inlined _ _ = Just []
@@ -181,10 +180,10 @@ empty : Coverage
 empty = Covered SS.empty noFrameRights localOnly
 
 Claims : Type
-Claims = SM.SortedMap String Coverage
+Claims = SM.SortedMap FnId Coverage
 
-update : String -> (Coverage -> Coverage) -> Claims -> Claims
-update name add all = SM.insert name (add (fromMaybe empty (SM.lookup name all))) all
+update : FnId -> (Coverage -> Coverage) -> Claims -> Claims
+update fn add all = SM.insert fn (add (fromMaybe empty (SM.lookup fn all))) all
 
 seen : List UOpId -> Coverage -> Coverage
 seen us c = {checked $= \set => foldl (flip SS.insert) set us} c
@@ -209,16 +208,16 @@ record Suspension (0 table : LayoutTable) where
   originView : Maybe View
 
 Sources : LayoutTable -> Type
-Sources table = SM.SortedMap String (Suspension table)
+Sources table = SM.SortedMap FnId (Suspension table)
 
 -- Keep a source index only when a resumed operation needs its tag or
 -- projection facts. Credit accounting alone retains no body reference.
-collectSource : SS.SortedSet String -> SS.SortedSet String -> Sources table ->
+collectSource : SS.SortedSet FnId -> SS.SortedSet FnId -> Sources table ->
                 (g : FnGraph ** CallCredits table g) -> Sources table
 collectSource suspended need sources (g ** cs) =
-  if SS.contains g.fnName suspended
-    then let view = if SS.contains g.fnName need then Just (index g) else Nothing
-         in SM.insert g.fnName (AtCall g cs view) sources
+  if SS.contains g.fnId suspended
+    then let view = if SS.contains g.fnId need then Just (index g) else Nothing
+         in SM.insert g.fnId (AtCall g cs view) sources
     else sources
 
 -- Synthetic sentinel rows have no suspended call.
@@ -249,16 +248,16 @@ amounts origin a =
 -- A worker returns through the dispatcher for its own result type.
 -- Its continuation may have an unrelated name and parameter order.
 Targets : Type
-Targets = SM.SortedMap String (String, String)
+Targets = SM.SortedMap FnId (FnId, FnId)
 
-target : SM.SortedMap String View -> Activation -> Maybe (String, String, String)
+target : SM.SortedMap FnId View -> Activation -> Maybe (FnId, FnId, FnId)
 target graphs a = do
   Sentinel <- pure a.continuation | _ => Nothing
   g <- SM.lookup a.caller graphs
   _ <- workerPair g.graph
   n <- node g a.site
-  InstCall name <- pure n.instr | _ => Nothing
-  pure (a.original, name, a.dispatch)
+  InstCall fn <- pure n.instr | _ => Nothing
+  pure (a.original, fn, a.dispatch)
 
 destinations : Targets -> Activation -> Route -> Claims -> Check Claims
 destinations targets a r all = case (a.continuation, a.destinations) of
@@ -267,7 +266,7 @@ destinations targets a r all = case (a.continuation, a.destinations) of
     Just ends => Right $ update (fst ends) (\c => {passed.exits := Just ends} c)
                        $ update a.caller (\c => {passed.wrapper := Just a.site, passed.exits := Just ends} c) all
   (_, []) => Right all
-  (Continue name, [(owner, cursor)]) => do
+  (Continue fn, [(owner, cursor)]) => do
     Just ends <- pure (SM.lookup a.original targets) | Nothing => bad
     let move : List UOpId -> Maybe (UOpId, UOpId)
         move ids = let renamed = zip (map (.source) a.fields) ids
@@ -277,18 +276,18 @@ destinations targets a r all = case (a.continuation, a.destinations) of
     Just incoming <- pure (move r.params) | Nothing => bad
     Right $ update a.caller (\c => {passed.saved $= SM.insert a.site pair} c)
           $ update a.dispatch (\c => {passed.restored $= (h ::)} c)
-          $ update name (\c => {passed.resume := Just incoming, passed.exits := Just ends} c) all
+          $ update fn (\c => {passed.resume := Just incoming, passed.exits := Just ends} c) all
   _ => bad
   where
     bad : Check Claims
-    bad = Left (ErrOwnershipInFunction a.caller (ErrUnverifiedCredit a.site CFBrokenFrameDestination))
+    bad = Left (ErrUnverifiedCredit a.site CFBrokenFrameDestination)
 
 -- A shallow reset after resumption may rely on a tag selected before
 -- suspension. Recover only facts established at the original call and
 -- rename both ends of a FIELD together. No credit is created here.
-needsOrigin : SM.SortedMap String View -> Activation -> Bool
+needsOrigin : SM.SortedMap FnId View -> Activation -> Bool
 needsOrigin graphs a = case a.continuation of
-  Continue name => maybe False (.needsOrigins) (SM.lookup name graphs)
+  Continue fn => maybe False (.needsOrigins) (SM.lookup fn graphs)
   Sentinel => False
   Inlined => False
 
@@ -327,14 +326,15 @@ inherit layouts original a r c = case original of
       known <- mkKnownTag layouts sid cid
       pure (u, known)
 
-recordSite : (layouts : LayoutTable) -> Sources layouts -> Targets -> SM.SortedMap String View ->
+recordSite : (layouts : LayoutTable) -> Sources layouts -> Targets -> SM.SortedMap FnId View ->
              Claims -> Activation -> Check Claims
 recordSite layouts sources targets graphs all a = do
+  let named = maybe id (\g => ErrOwnershipInFunction g.graph.fnName) (SM.lookup a.caller graphs)
   Just r <- pure (route graphs a)
-    | Nothing => Left (ErrOwnershipInFunction a.caller (ErrUnverifiedCredit a.site CFInvalidFrameRoute))
+    | Nothing => Left (named (ErrUnverifiedCredit a.site CFInvalidFrameRoute))
   let origin = SM.lookup a.original sources
   counts <- amounts origin a
-  start <- destinations targets a r (update a.dispatch (seen r.leave) (update a.caller (seen r.enter) all))
+  start <- mapFst named (destinations targets a r (update a.dispatch (seen r.leave) (update a.caller (seen r.enter) all)))
   case a.continuation of
     Sentinel =>
       Right (update a.caller (receive a.loads counts)
@@ -350,7 +350,7 @@ recordSite layouts sources targets graphs all a = do
                 (update a.dispatch (send r.exitId a.loads extra) restored))
         _ => Right restored
 
-participating : Activation -> List String
+participating : Activation -> List FnId
 participating a = a.caller :: a.dispatch :: case a.continuation of
   Continue fn => [fn]
   _ => []
@@ -363,8 +363,8 @@ verifyFrameCredits layouts counted m linked loans = do
   let rows = activations loans
       suspended = SS.fromList (map (.original) (filter suspends rows))
       used = SS.fromList (concatMap participating rows)
-      graphs = SM.fromList (mapMaybe (\g => if SS.contains g.fnName used
-                                then Just (g.fnName, index g) else Nothing) m.fns)
+      graphs = SM.fromList (mapMaybe (\g => if SS.contains g.fnId used
+                                then Just (g.fnId, index g) else Nothing) m.fns)
       need = SS.fromList (map (.original) (filter (needsOrigin graphs) rows))
       targets = SM.fromList (mapMaybe (target graphs) rows)
       sources = foldl (collectSource suspended need) SM.empty (countedRows counted)
@@ -373,11 +373,11 @@ verifyFrameCredits layouts counted m linked loans = do
   where
     audit : Claims -> Callees -> Fragment -> Check ()
     audit claims sigs (Built g grants via) = do
-      let c = fromMaybe empty (SM.lookup g.fnName claims)
+      let c = fromMaybe empty (SM.lookup g.fnId claims)
       Nothing <- pure (find (\n => n.op == OpFrameOp && not (SS.contains n.nodeId c.checked)) g.nodes)
         | Just n => Left (ErrUnverifiedCredit n.nodeId CFUnmatchedFrameOp)
       let facts = pendingChecks g
-      ok <- relocated layouts sigs c.passed g facts
+      ok <- relocated layouts m.entry sigs c.passed g facts
       let pins = foldl (\m, grant => let (u, roots) = terminalGrant grant in SM.insert u roots m) SM.empty grants
           rights = { grants := pins, via := via } c.rights
       verifyRestored rights layouts sigs g facts ok

@@ -184,7 +184,7 @@ record CtorInfo where
 public export
 record FnInfo where
   constructor MkFnInfo
-  fnIdx       : Nat
+  fnId        : FnId
   mangledName : String
   paramTys    : List (Ty, OwnershipMode)
   retTy       : Ty
@@ -239,7 +239,7 @@ data Parents = AtRoot | InSub Body OpenRegion Parents
 export
 record FnBuilder where
   constructor MkFnBuilder
-  fnName          : String
+  self            : FnInfo
   nextNode        : Bound Definitions
   nextRgn         : Bound Regions
   nodesRev        : List UOpNode
@@ -262,7 +262,7 @@ rememberResult site b = remember site (nextId b) b
 
 export
 sitesFor : FnBuilder -> Sites
-sitesFor b = foldl (\acc, (u, site) => (b.fnName, u, site) :: acc) [] b.origins
+sitesFor b = foldl (\acc, (u, site) => (b.self.fnId, u, site) :: acc) [] b.origins
 
 -- Arguments occupy SSA IDs, never scheduled instructions. Only the current
 -- region can gain bindings. Closing it restores the exact parent snapshot.
@@ -282,11 +282,11 @@ openRegion rid result params start outer recipes =
       in (arg :: args, next, env')
 
 export
-initFnBuilder : String -> List (Ty, OwnershipMode) -> Ty -> (List UOpId, FnBuilder)
-initFnBuilder name params retTy =
+initFnBuilder : FnInfo -> (List UOpId, FnBuilder)
+initFnBuilder info =
   let (rid, rgns) = allot emptyBound
-      (root, next) = openRegion rid retTy params emptyBound SortedMap.empty SortedMap.empty
-  in (map argId root.args, MkFnBuilder name next rgns [] [] root AtRoot [])
+      (root, next) = openRegion rid info.retTy info.paramTys emptyBound SortedMap.empty SortedMap.empty
+  in (map argId root.args, MkFnBuilder info next rgns [] [] root AtRoot [])
 
 binding : FnBuilder -> UOpId -> Maybe LocalDef
 binding b uid = SortedMap.lookup uid b.current.bindings
@@ -296,8 +296,13 @@ tyOfNode : FnBuilder -> UOpId -> Maybe Ty
 tyOfNode b uid = bindingTy <$> binding b uid
 
 export
+builderFn : FnBuilder -> FnId
+builderFn b = b.self.fnId
+
+-- For the text of a fault; `builderFn` says which function it is.
+export
 builderFnName : FnBuilder -> String
-builderFnName b = b.fnName
+builderFnName b = b.self.mangledName
 
 export
 builderRegionId : FnBuilder -> RegionId
@@ -382,7 +387,7 @@ RegionEnd = (RegionExit, FnBuilder)
 checkedCall : FnBuilder -> FnInfo -> List UOpId -> Ty -> CallKind -> Either RegionError ()
 checkedCall b info ids ret kind = do
   ts <- operandTypes b ids
-  let sig = MkFnSig info.mangledName info.paramTys info.retTy
+  let sig = MkFnSig info.fnId info.paramTys info.retTy
   either (Left . ErrBinding . show) Right
     (checkSignature (nextId b) sig ts ret kind)
 
@@ -398,7 +403,7 @@ terminal exit b =
       pure (mkTermNode uid home [u] (InstSwitch arms def)).node
     TailTo info args => do
       checkedCall b info args b.current.result TailCall
-      pure (mkTermNode uid home args (InstTailCall info.mangledName)).node
+      pure (mkTermNode uid home args (InstTailCall info.fnId)).node
     CrashAt cause loc => crash cause loc []
     CrashMessage loc u => crash CrashUserMessage loc [u]
   where
@@ -435,7 +440,7 @@ finishRoot (exit, b) = do
       nd <- terminal exit b
       let root = b.current
           sealed = seal root Nothing RgnFnBody nd.nodeId
-      Right (MkFnGraph b.fnName root.result root.rgnId
+      Right (MkFnGraph b.self.fnId b.self.mangledName root.result root.rgnId
                   (reverse (nd :: b.nodesRev)) (reverse (sealed :: b.finishedRgnsRev)))
 
 define : UOpNode -> OpenRegion -> FnBuilder -> (UOpId, FnBuilder)
@@ -491,7 +496,7 @@ emitBuilder = emitStmt (InstAlloc AllocBuilder) TBuilder []
 resolveOperand : Loc -> FnBuilder -> UOpId -> Either FrontErr LocalDef
 resolveOperand loc b uid = case binding b uid of
   Just val => Right val
-  Nothing => Left (badOperand loc ("value v" ++ show uid ++ " is not available in " ++ b.fnName))
+  Nothing => Left (badOperand loc ("value v" ++ show uid ++ " is not available in " ++ b.self.mangledName))
 
 export
 operandTy : Loc -> FnBuilder -> UOpId -> Either FrontErr Ty
@@ -678,7 +683,7 @@ emitCall : Loc -> FnInfo -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, F
 emitCall loc info args b = do
   let ty = info.retTy
   atSite loc (checkedCall b info args ty DirectCall)
-  pure (emitStmt (InstCall info.mangledName) ty args b)
+  pure (emitStmt (InstCall info.fnId) ty args b)
 
 emitExternal : Loc -> RustRegistry -> External -> Ty -> List UOpId -> FnBuilder ->
                Either FrontErr (UOpId, FnBuilder)

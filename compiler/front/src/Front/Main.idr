@@ -80,10 +80,13 @@ writeModule hw path source _ = do
   liftIO (fillBuf buf 0 header)
   writeFns buf size size source.input.mod.fns
   where
+    bodies : Bodies
+    bodies = moduleBodies source.input.mod
+
     writeFns : Buffer -> Int -> Int -> List FnGraph -> Build ()
     writeFns buf _ used [] = onFile (WriteRequest path) (mapFst fst <$> writeBufferToFile path buf used)
     writeFns buf cap used (fg :: rest) = do
-      let body = encodeFnBody fg
+      let body = encodeFnBody bodies fg
           end = used + cast (length body)
           size = if end > cap then max end (cap + cap) else cap
       when (end < used) (throwE (NoSpace end))

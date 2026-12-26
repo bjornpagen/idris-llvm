@@ -23,6 +23,7 @@ import UOp.Emit.LLVM.Release
 import UOp.Emit.LLVM.Shard
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass.FrameCycles
 import UOp.Pass.Layout
 import UOp.Pass.ProfileHints
 import UOp.Schedule.Contraction
@@ -92,10 +93,10 @@ localFnAttrs True fg =
 
 -- Keep each definition together with the exact ABI selected for its body.
 -- A missing signature cannot be replaced with the C calling convention.
-emitCrossCguFnDecl : ModCtx s -> Nat -> ST s ()
-emitCrossCguFnDecl mod idx = do
-  Just sig <- readSTVec mod.fnSigsByIdx idx
-    | Nothing => recordError mod (ErrMissingFunction idx)
+emitCrossCguFnDecl : ModCtx s -> FnId -> ST s ()
+emitCrossCguFnDecl mod fn = do
+  let Just sig = factAt mod.fnSigs fn
+    | Nothing => recordError mod (ErrMissingFunction fn)
   let fg      = sig.graph
       localOn = not mod.opts.emitNvptxIr
       fnAttrs = fmtAttrs ((True, "nounwind") :: localFnAttrs localOn fg)
@@ -122,14 +123,19 @@ moduleFileFromDispName disp = case takeUpperMod (forget (split (== '.') disp)) o
       []        => []
     takeUpperMod _ = []
 
-emitModuleFn : ModCtx s -> Bool -> Nat -> ST s ()
-emitModuleFn mod hasMainEntry idx = do
-  Just sig <- readSTVec mod.fnSigsByIdx idx
-    | Nothing => recordError mod (ErrMissingFunction idx)
-  let fg = sig.graph
-  Just (fnTier, fnNoInline) <- readSTVec mod.fnOptTiers idx
-    | Nothing => recordError mod (ErrMissingFunction idx)
-  let isHotFn   = case fnTier of
+-- Hot code calls the overflow entry, so that one also stays out of line.
+roleTier : FrameRole -> (FnOptTier, Bool)
+roleTier Direct   = (OptHot, False)
+roleTier Overflow = (OptColdSize, True)
+roleTier Shadowed = (OptColdSize, False)
+roleTier Shared   = (OptSize, False)
+
+emitModuleFn : ModCtx s -> Bool -> FnGraph -> ST s ()
+emitModuleFn mod hasMainEntry fg = do
+  let Just sig = factAt mod.fnSigs fg.fnId
+    | Nothing => recordError mod (ErrMissingFunction fg.fnId)
+  let (fnTier, fnNoInline) = roleTier (factAt mod.opts.frameRoles fg.fnId)
+      isHotFn   = case fnTier of
                     OptHot => fnHotness mod.opts.profileHints fg.fnName == HotHint
                     _      => False
   define <- defineFn mod fnTier fnNoInline (localFnAttrs (not mod.opts.emitNvptxIr) fg ++ [(isHotFn, "hot")])
@@ -155,8 +161,7 @@ resolveEntry : ModCtx s -> Either AdmitError EntryMode
 resolveEntry mod =
   if mod.opts.emitNvptxIr || mod.shardRole == ShardMultiLeaf || hwBackend mod.opts.target.hw == BackendWasm64
     then Right LibraryOrKernel
-    else ExecutableEntry <$> imageEntry ProgramImage mod.uir.entryName (\ef => ef.graph.params)
-                               (smLookup mod.uir.entryName mod.fnSigByName)
+    else ExecutableEntry <$> imageEntry ProgramImage mod.uir.entry (.graph) (factAt mod.fnSigs mod.uir.entry)
 
 emitShardST : ModCtx s -> Bool -> CguShard -> ST s ()
 emitShardST base hasSharedPop shard = do
@@ -165,7 +170,7 @@ emitShardST base hasSharedPop shard = do
   let hasMain = case entryMode of ExecutableEntry _ => True; LibraryOrKernel => False
   emitSumReleases mod hasSharedPop shard.releases
   forEachST shard.externCallees (emitCrossCguFnDecl mod)
-  forEachST shard.fnEntries (\(idx, _) => unlessST !(hasError mod) (emitModuleFn mod hasMain idx))
+  forEachST shard.fnEntries (\fg => unlessST !(hasError mod) (emitModuleFn mod hasMain fg))
   unlessST !(hasError mod) $ case entryMode of
     LibraryOrKernel => pure ()
     ExecutableEntry ef => emitRuntimeEntry mod ef.graph.fnName ef.cc ef.graph.retTy
@@ -264,8 +269,7 @@ unitPayloads EndUnits = []
 unitPayloads (NextUnit r xs) = receiptValue r :: unitPayloads xs
 
 data PlanIndex : Type where
-  MkPlanIndex : List FnEmitSig -> StrMap FnEmitSig -> List (FnOptTier, Bool) ->
-                List (Nat, Either () (List Nat)) -> List (Nat, Nat) -> Bool -> PlanIndex
+  MkPlanIndex : FnFacts (Maybe FnEmitSig) -> List (Nat, Either () (List Nat)) -> List (Nat, Nat) -> Bool -> PlanIndex
 
 buildPlanIndex : (modUir : UIRModule) -> (tbl : LayoutTable) -> LlvmEmitOptions -> List CguShard -> PlanIndex
 buildPlanIndex modUir tbl opts shards = runST (\s => do
@@ -279,12 +283,11 @@ buildPlanIndex modUir tbl opts shards = runST (\s => do
              Just (ReusedCtors cm) => map (\cs => (si.sumId, Right (map fst cs)) :: us) (toListNatMap cm)
     st' <- map (maybe st (\c => (si.sumId, c) :: st)) (lookupSumEntry ctx.sumSccGroup si.sumId)
     pure (us', st')) ([], []) tbl.sums
-  pure (MkPlanIndex !(toListSTVec ctx.fnSigsByIdx) ctx.fnSigByName !(toListSTVec ctx.fnOptTiers)
-          unsized steps (any (any needsSharedPop . releases) shards)))
+  pure (MkPlanIndex ctx.fnSigs unsized steps (any (any needsSharedPop . releases) shards)))
 
 ctxFromPlanIndex : UIRModule -> LayoutTable -> LlvmEmitOptions -> PlanIndex -> Nat -> ST s (ModCtx s)
-ctxFromPlanIndex modUir tbl opts (MkPlanIndex sigs sigMap tiers us st _) fnHint = do
-  let eUir = MkUIRModule "" [] [] []
+ctxFromPlanIndex modUir tbl opts (MkPlanIndex sigs us st _) fnHint = do
+  let eUir = { nextFn := emptyBound, sums := [], closures := [], fns := [] } modUir
       eTbl = mkLayoutTable opts.target.hw []
   base <- newSharedModMeta eUir eTbl opts >>= \sh => newModCtxFromShared eUir eTbl opts sh fnHint
   unsized <- newSumTable tbl
@@ -293,8 +296,8 @@ ctxFromPlanIndex modUir tbl opts (MkPlanIndex sigs sigMap tiers us st _) fnHint 
     Right cs => fromListNatMap (length cs) (map (, ()) cs) >>= putSumEntry unsized sid . ReusedCtors)
   steps <- newSumTable tbl
   forEachST st (\(sid, c) => putSumEntry steps sid c)
-  pure ({ uir := modUir, layouts := tbl, unsizedCells := unsized, fnSigsByIdx := !(fromListSTVec sigs)
-        , fnSigByName := sigMap, fnOptTiers := !(fromListSTVec tiers), atomPool := !(newSumTable tbl)
+  pure ({ uir := modUir, layouts := tbl, unsizedCells := unsized, fnSigs := sigs
+        , atomPool := !(newSumTable tbl)
         , sumReleaseKnown := !(newSTBitSet (sumCount tbl))
         , sumReleaseChildDone := !(newSTBitSet (sumCount tbl)), sumSccGroup := steps } base)
 
@@ -322,11 +325,12 @@ consumeLlvmShards :
   ((sh : CguShard) -> List String -> Build (f sh)) -> Build (OrderedUnits plan (codeUnits plan) f)
 consumeLlvmShards modUir tbl opts plan sink with (codeUnits plan)
   _ | [] = pure EndUnits
-  _ | shards@(_ :: _) = go (buildPlanIndex modUir tbl opts shards) shards
+  _ | shards@(_ :: _) = liftEither (mapFst BrokenGraph (distinctLabels modUir.fns)) *>
+                        go (buildPlanIndex modUir tbl opts shards) shards
     where
       go : PlanIndex -> (rem : List CguShard) -> Build (OrderedUnits plan rem f)
       go _ [] = pure EndUnits
-      go idx@(MkPlanIndex _ _ _ _ _ pop) (sh :: rest) = do
+      go idx@(MkPlanIndex _ _ _ pop) (sh :: rest) = do
         ir <- liftEither $ mapFst BrokenGraph $
                 runST (\s => ctxFromPlanIndex {s} modUir tbl opts idx (length sh.fnEntries) >>= \ctx => emitCtxShardST ctx pop sh)
         item <- sink sh ir

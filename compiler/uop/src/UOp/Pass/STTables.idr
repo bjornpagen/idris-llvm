@@ -174,6 +174,11 @@ fromListNatMap initCap kvs = do
   forEachST kvs (\(k, v) => insertNatMap m k v)
   pure m
 
+public export
+indexFrom : Nat -> List a -> List (Nat, a)
+indexFrom _ []        = []
+indexFrom i (x :: xs) = (i, x) :: indexFrom (S i) xs
+
 ||| Give `old` the next name.
 export
 numberValueST : STRef s (Bound space) -> STMap (Id space) s (Id space) -> Id space -> ST s ()
@@ -534,3 +539,12 @@ strongComponentsST adjTbl = do
                     whenST (dv < lu) (writeIdTable low u dv)
                   pure True))
   toListSTVec sccsVec
+
+||| The strong components of a graph whose vertices are ids, sink first.
+export
+idComponentsST : STIdTable (Id space) s (List (Id space)) -> ST s (List (List (Id space)))
+idComponentsST edges = do
+  numbers <- newSTIdTable (idTableCap edges) (the (List Nat) [])
+  forRangeST 0 (idTableCap edges) (\i =>
+    whenJustST !(readIdTable edges (idAt i)) (writeIdTable numbers i . map (.ordinal)))
+  map (map (map idAt)) (strongComponentsST numbers)

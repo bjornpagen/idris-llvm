@@ -30,6 +30,7 @@ import UOp.Typed
 
 record Dispatch where
   constructor OnTag
+  owner : String
   base : Nat
   root : RegionId
   term : UOpId
@@ -53,11 +54,11 @@ dispatchOf demands base g = do
   [v] <- pure tag.src | _ => Nothing
   (i, p) <- parameterAt r v
   TSum s <- pure p.argTy | _ => Nothing
-  _ <- guard (privateBoundary demands g.fnName)
+  _ <- guard (privateBoundary demands g.fnId)
   let start = S base
       (_, states, reversed, labels) =
         foldl add (S start, SM.insert def start SM.empty, [(def,start)], SM.empty) cs
-  pure (OnTag base r.rgnId r.term t i v s cs states (reverse reversed) labels)
+  pure (OnTag g.fnName base r.rgnId r.term t i v s cs states (reverse reversed) labels)
   where
     Inventory : Type
     Inventory = (Nat, SM.SortedMap RegionId Nat, List (RegionId, Nat), SM.SortedMap Integer Nat)
@@ -70,14 +71,14 @@ dispatchOf demands base g = do
         Nothing => (S next, SM.insert r next states, (r, next) :: acc, install next)
 
 Workers : Type
-Workers = SM.SortedMap String Dispatch
+Workers = SM.SortedMap FnId Dispatch
 
 -- State zero seeds unconditional calls. The root denotes an unknown
 -- argument. Shared destinations occupy one state, independent of raw IDs.
 indexWorker : Demands -> (Nat, Workers) -> FnGraph -> (Nat, Workers)
 indexWorker demands acc@(base, ws) g = case dispatchOf demands base g of
   Nothing => acc
-  Just d => (base + S (length d.order), SM.insert g.fnName d ws)
+  Just d => (base + S (length d.order), SM.insert g.fnId d ws)
 
 -- An arm guards only calls made inside it. Calls in other regions are
 -- conservatively unconditional, including calls made before dispatch.
@@ -86,8 +87,8 @@ transfers ws es g =
   let calls = mapMaybe site g.nodes in
   unlessST (null calls) (do
     ns <- loadNodeTblST g.nodes
-    let owner = SM.lookup g.fnName ws
-    forEachST calls (\(call, name, d) => do
+    let owner = SM.lookup g.fnId ws
+    forEachST calls (\(call, fn, d) => do
       let (_, actual) = selectInput d.slot call.src
       arg <- case actual of
         Nothing => pure Nothing
@@ -96,14 +97,14 @@ transfers ws es g =
             Just (sid, cid) => if sid == d.sid then fromMaybe (S d.base) (SM.lookup (cast cid) d.labels) else d.base
             Nothing => d.base
       -- Forwarding the same formal to the same dispatch cannot add a state.
-      unlessST (g.fnName == name && actual == Just d.formal) (do
+      unlessST (g.fnId == fn && actual == Just d.formal) (do
         let src = fromMaybe 0 (owner >>= (\a => SM.lookup call.home a.states))
-        consNatMap es src (dest, name, d.root))))
+        consNatMap es src (dest, d.owner, d.root))))
   where
-    site : UOpNode -> Maybe (UOpNode, String, Dispatch)
+    site : UOpNode -> Maybe (UOpNode, FnId, Dispatch)
     site n = case n.instr of
-      InstCall name => map (\d => (n, name, d)) (SM.lookup name ws)
-      InstTailCall name => map (\d => (n, name, d)) (SM.lookup name ws)
+      InstCall fn => map (\d => (n, fn, d)) (SM.lookup fn ws)
+      InstTailCall fn => map (\d => (n, fn, d)) (SM.lookup fn ws)
       _ => Nothing
 
 -- The worklist deduplicates at insertion. Independently check closure
@@ -112,7 +113,7 @@ transfers ws es g =
 reachable : Nat -> Workers -> List FnGraph -> ST s (Either VerifyError (STBitSet s))
 reachable cap ws fs = do
   es <- newSTNatMap cap
-  forEachST (SM.toList ws) (\(name, d) => insertST es d.base (map (\(r, at) => (at, name, r)) d.order))
+  forEachST (SM.values ws) (\d => insertST es d.base (map (\(r, at) => (at, d.owner, r)) d.order))
   forEachST fs (transfers ws es)
   wl <- newVisitWorklist cap
   _ <- pushWorklist wl 0
@@ -326,8 +327,8 @@ rebind f g = install f.rootArgs g.rootArgs Refl Refl
         EYes same =>
           let 0 sides : Maybe (List BlockArg) -> List (Ty, OwnershipMode)
               sides = \args => maybe [] (map argSpec) args
-          in Right (Element (MkFnGraph f.fnName f.retTy g.root g.nodes g.regions)
-              (cong (\ps => MkFnSig f.fnName ps f.retTy)
+          in Right (Element (MkFnGraph f.fnId f.fnName f.retTy g.root g.nodes g.regions)
+              (cong (\ps => MkFnSig f.fnId ps f.retTy)
                     (trans (cong sides after) (trans same (sym (cong sides before))))))
     install _ _ _ _ = Left (ErrInFunction f.fnName (ErrMissingRegion g.root))
 
@@ -348,7 +349,7 @@ optimizeTransitions m = do
 
     edit : STBitSet s -> Workers -> FnGraph -> ST s (Either VerifyError (Maybe FnGraph))
     edit seen ws g = do
-      Just d <- pure (SM.lookup g.fnName ws) | Nothing => pure (Right Nothing)
+      Just d <- pure (SM.lookup g.fnId ws) | Nothing => pure (Right Nothing)
       full <- testBitST seen d.base
       live <- ifST full (pure d.order) (filterListST (testBitST seen . snd) d.order)
       pure $ if full || length live == length d.order

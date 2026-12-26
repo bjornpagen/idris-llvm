@@ -3,6 +3,7 @@
 ||| Closed UOp contracts at the source, binary and physical boundaries.
 module UOp.Main
 
+import Data.Either
 import Data.Fin
 import Data.List
 import Data.Maybe
@@ -68,14 +69,15 @@ sums = map (\sm => (sm.sumId, sm.ctors)) exampleTypeEnv.sums
 
 checked : String -> Phase -> ClosEnv -> FnGraph -> Either String FnGraph
 checked label ph closures g = do
-  Because _ <- assertRight (label ++ " is read back as written") (wireFnRoundtrip g)
-  v <- assertRight (label ++ " wire decode") (decodeVerifiedFn ph exampleTypeEnv closures [] (encodeFn g))
-  _ <- assertEq (label ++ " wire round trip") True (g == v.graph)
-  Right v.graph
+  let m = { sums := sums, closures := closures } (kernelModule g [])
+  Because _ <- assertRight (label ++ " is read back as written") (wireModuleRoundtrip m)
+  v <- assertRight (label ++ " wire decode") (decodeVerifiedModule ph noImports (encodeModule m))
+  _ <- assertEq (label ++ " wire round trip") True (m == v.mod)
+  Right g
 
 owned : FnGraph -> Either String (Either OwnershipError ())
 owned g = do
-  let m = MkUIRModule g.fnName sums [] [g]
+  let m = { sums := sums } (kernelModule g [])
   p <- assertRight "pre-ownership linkage" (checkLinked PhPostMemory noImports m)
   Right (() <$ verifyModulePerceus (computeLayouts m targetAppleM6) m p)
 
@@ -84,17 +86,18 @@ compile : ClosEnv -> FnGraph -> Either String UIRModule
 compile closures g = do
   source <- assertRight (g.fnName ++ " admit")
               (admitSource noImports (LibraryImage []) g.fnName
-                           (MkUIRModule g.fnName sums closures [g]))
+                           ({ sums := sums, closures := closures } (kernelModule g [])))
   result <- assertRight g.fnName (runMiddleEnd targetAppleM6 noImports source)
   let m = emissionModule result
+  written <- assertRight (g.fnName ++ " physical numbering") (numbered m)
   decoded <- assertRight (g.fnName ++ " physical decode")
                (decodeVerifiedModule PhPostFrames noImports (encodeModule m))
-  _ <- assertEq (g.fnName ++ " physical round trip") True (decoded.mod == m)
+  _ <- assertEq (g.fnName ++ " physical round trip") True (decoded.mod == written)
   Right decoded.mod
 
 invoke : UIRModule -> List Val -> Heap -> Either String EvalOutcome
-invoke m args h = case find (\g => g.fnName == m.entryName) m.fns of
-  Nothing => Left ("missing entry " ++ m.entryName)
+invoke m args h = case find (\g => g.fnId == m.entry) m.fns of
+  Nothing => Left ("missing entry " ++ show m.entry)
   Just g => Right (runFn 256 m.fns g args h)
 
 execute : String -> Phase -> FnGraph -> List Val -> Heap -> Either String (EvalOutcome, String)
@@ -137,37 +140,37 @@ result : UOpId -> RegionId -> UOpId -> UOpNode
 result id region x = (mkTermNode id region [x] InstReturn).node
 
 badCyclicJoin : FnGraph
-badCyclicJoin = MkFnGraph "cyclic_join" TUnit 0
+badCyclicJoin = MkFnGraph 0 "cyclic_join" TUnit 0
   [word 2 0 0, (mkTermNode 3 0 [2] (InstJump 1)).node, (mkTermNode 4 1 [0] (InstJump 1)).node]
   [MkRegionNode 0 Nothing RgnFnBody [] [(0, 1)] [] 3,
    MkRegionNode 1 (Just 0) RgnJoin [MkBlockArg 0 i64 Owned] [] [] 4]
 
 badTermInStmts : FnGraph
-badTermInStmts = MkFnGraph "tail" TUnit 0
-  [(mkTermNode 0 0 [] (InstTailCall "tail")).node, (mkTermNode 1 0 [] InstReturn).node]
+badTermInStmts = MkFnGraph 0 "tail" TUnit 0
+  [(mkTermNode 0 0 [] (InstTailCall 0)).node, (mkTermNode 1 0 [] InstReturn).node]
   [MkRegionNode 0 Nothing RgnFnBody [] [] [0] 1]
 
 undeclaredCall : FnGraph
-undeclaredCall = MkFnGraph "undeclared" TUnit 0
-  [(mkTermNode 0 0 [] (InstTailCall "absent")).node]
+undeclaredCall = MkFnGraph 0 "undeclared" TUnit 0
+  [(mkTermNode 0 0 [] (InstTailCall 1)).node]
   [MkRegionNode 0 Nothing RgnFnBody [] [] [] 0]
 
 badPhaseLambda : FnGraph
-badPhaseLambda = MkFnGraph "residual_lambda" (TClosure 0) 0
+badPhaseLambda = MkFnGraph 0 "residual_lambda" (TClosure 0) 0
   [bindNode 0 TUnit 1 [] (InstConst CUnit), result 1 1 0,
    bindNode 2 (TClosure 0) 0 [] (InstLambda 0 1), result 3 0 2]
   [MkRegionNode 0 Nothing RgnFnBody [] [] [2] 3,
    MkRegionNode 1 (Just 0) RgnLambda [] [] [] 1]
 
 consGraph : List UOpId -> FnGraph
-consGraph stmts = MkFnGraph "constructor_order" (TSum 1) 0
+consGraph stmts = MkFnGraph 0 "constructor_order" (TSum 1) 0
   [word 0 0 1, bindNode 1 (TSum 1) 0 [] (InstConst (CAtom 1 0)),
    bindNode 2 (TSum 1) 0 [0, 1] (InstCon 1 1 FreshCell),
    bindNode 3 TUnit 0 [2] (InstDrop DropFull), result 4 0 1]
   [MkRegionNode 0 Nothing RgnFnBody [] [] stmts 4]
 
 badNonDominatingOperand : FnGraph
-badNonDominatingOperand = MkFnGraph "nondominating" i64 0
+badNonDominatingOperand = MkFnGraph 0 "nondominating" i64 0
   [bindNode 0 TBool 0 [] (InstConst (CBool True)), word 1 1 7, result 2 1 1,
    result 3 2 1, (mkTermNode 4 0 [0] (InstSwitch [(1, 1)] 2)).node]
   [MkRegionNode 0 Nothing RgnFnBody [] [] [] 4,
@@ -175,33 +178,33 @@ badNonDominatingOperand = MkFnGraph "nondominating" i64 0
    MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [] 3]
 
 badDuplicateNodeId : FnGraph
-badDuplicateNodeId = MkFnGraph "duplicate" i64 0 [word 0 0 1, word 0 0 2, result 1 0 0]
+badDuplicateNodeId = MkFnGraph 0 "duplicate" i64 0 [word 0 0 1, word 0 0 2, result 1 0 0]
   [MkRegionNode 0 Nothing RgnFnBody [] [] [] 1]
 
 badCyclicRegionTree : FnGraph
-badCyclicRegionTree = MkFnGraph "cyclic_tree" i64 0
+badCyclicRegionTree = MkFnGraph 0 "cyclic_tree" i64 0
   [word 0 0 0, result 1 0 0, result 2 1 0, result 3 2 0]
   [MkRegionNode 0 Nothing RgnFnBody [] [] [] 1,
    MkRegionNode 1 (Just 2) RgnSwitchArm [] [] [] 2,
    MkRegionNode 2 (Just 1) RgnSwitchArm [] [] [] 3]
 
 badCyclicPureDag : FnGraph
-badCyclicPureDag = MkFnGraph "cyclic_recipe" i64 0
+badCyclicPureDag = MkFnGraph 0 "cyclic_recipe" i64 0
   [bindNode 0 (TInt W64 Signed) 0 [0, 0] (InstAlu AluAdd), result 1 0 0]
   [MkRegionNode 0 Nothing RgnFnBody [] [] [] 1]
 
 badFloatingStore : FnGraph
-badFloatingStore = MkFnGraph "floating_store" (TLArray 1 i64) 0
+badFloatingStore = MkFnGraph 0 "floating_store" (TLArray 1 i64) 0
   [word 1 0 0, bindNode 2 TUnit 0 [0, 1, 1] InstStore, result 3 0 0]
   [MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 (TLArray 1 i64) Owned] [] [] 3]
 
 badForgedCastToken : FnGraph
-badForgedCastToken = MkFnGraph "invalid_token" TReuseTok 0
+badForgedCastToken = MkFnGraph 0 "invalid_token" TReuseTok 0
   [bindNode 1 TReuseTok 0 [0] (InstCast CastBitcast), result 2 0 1]
   [MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 (TSum 1) Owned] [] [] 2]
 
 badIsolationBreach : FnGraph
-badIsolationBreach = MkFnGraph "isolation" (TLArray 1 i64) 0
+badIsolationBreach = MkFnGraph 0 "isolation" (TLArray 1 i64) 0
   [word 1 0 0, bindNode 3 (TInt W64 Signed) 1 [0, 1] InstLoad, result 4 1 3,
    bindNode 5 TUnit 0 [0, 1] (InstArrayUpdate 1), result 6 0 0]
   [MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 (TLArray 1 i64) Owned] [] [5] 6,
@@ -209,16 +212,16 @@ badIsolationBreach = MkFnGraph "isolation" (TLArray 1 i64) 0
 
 -- Structural linkage must succeed before checking the linear ledger.
 badPerceusLeakOwned : FnGraph
-badPerceusLeakOwned = MkFnGraph "leak" i64 0 [word 1 0 0, result 2 0 1]
+badPerceusLeakOwned = MkFnGraph 0 "leak" i64 0 [word 1 0 0, result 2 0 1]
   [MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 (TSum 1) Owned] [] [] 2]
 
 badPerceusConsumeBorrowed : FnGraph
-badPerceusConsumeBorrowed = MkFnGraph "release_borrow" TUnit 0
+badPerceusConsumeBorrowed = MkFnGraph 0 "release_borrow" TUnit 0
   [bindNode 1 TUnit 0 [0] (InstDrop DropFull), (mkTermNode 2 0 [] InstReturn).node]
   [MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 (TSum 1) Borrow] [] [1] 2]
 
 misusedToken : UOpNode -> FnGraph
-misusedToken step = MkFnGraph "token" TUnit 0
+misusedToken step = MkFnGraph 0 "token" TUnit 0
   [bindNode 1 TReuseTok 0 [0] (InstReset ReleaseFields),
    step, bindNode 3 TUnit 0 [1] (InstDrop DropMaybeToken),
    (mkTermNode 4 0 [] InstReturn).node]
@@ -227,7 +230,7 @@ misusedToken step = MkFnGraph "token" TUnit 0
 -- The observer receives an already-running suspension. Re-entry must
 -- crash before reading a value, without an illegal capture of itself.
 forceBusy : FnGraph
-forceBusy = MkFnGraph "force_busy" (TInt W64 Signed) 0
+forceBusy = MkFnGraph 0 "force_busy" (TInt W64 Signed) 0
   [bindNode 1 (TInt W64 Signed) 0 [0] (InstMemoForce (MkLoc "busy" 1 2)),
    (mkTermNode 2 0 [1] InstReturn).node]
   [MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 (TMemo (TInt W64 Signed)) Borrow] [] [1] 2]
@@ -235,7 +238,7 @@ forceBusy = MkFnGraph "force_busy" (TInt W64 Signed) 0
 -- Small-scope exhaustive search over generated arithmetic/control/rewrite programs
 
 genSearchFn : Integer -> Integer -> Bool -> TypedFn UOp.Examples.exampleTypeEnv [] [] PhPreDefunc
-genSearchFn a b flag = MkTypedFn "gen_search" [(TInt W64 Signed, Borrow)] (TInt W64 Signed) $
+genSearchFn a b flag = MkTypedFn 0 "gen_search" [(TInt W64 Signed, Borrow)] (TInt W64 Signed) $
   SLet (EConst (CBits W64 Signed (maskBits W64 a))) $
   SLet (EConst (CBits W64 Signed (maskBits W64 b))) $
   SLet (EAluBin AluAdd (There (There Here)) (There Here) (TInt W64 Signed)) $
@@ -267,7 +270,7 @@ runHardwareChecks = do
             (map number (evalPure 0 (TInt W32 Unsigned) (InstAlu (AluLop3 0xEA)) (map (mkVBits W32 Unsigned) [0xF0F0, 0xCCCC, 0x00FF])))
   r72k <- assertEq "shuffle and sync stay scheduled" True
             (all (\op => opRole op == RoleStmt && not (opCanHashCons op)) [OpShuffle,OpSync])
-  let hwFn = MkFnGraph "hardware_wire" TF32 0
+  let hwFn = MkFnGraph 0 "hardware_wire" TF32 0
         [ bindNode 4 (TInt W32 Unsigned) 0 [3, 3, 3] (InstAlu (AluLop3 0xEA))
         , bindNode 5 TF32 0 [2, 4] (InstShuffle ShflXor)
         , bindNode 6 TUnit 0 [] (InstSync ArriveCta)
@@ -279,11 +282,11 @@ runHardwareChecks = do
   hwDec <- checked "hardware" PhPostDefunc [] hwFn
   r72l <- assertEq "shuffle/sync/lop3/vector wire round trip" True (hwFn == hwDec)
   let bytes = map (cast {to = Bits8}) (the (List Nat) [0..255])
-      sig = encodeNode (bindNode 6 TUnit 0 [] (InstSync ArriveCta))
+      sig = encodeNode (bodiesOf emptyBound []) (bindNode 6 TUnit 0 [] (InstSync ArriveCta))
   r72m <- assertEq "synchronization ABI is closed" [0,1,2,3,4]
            (map syncCode (mapMaybe syncFromCode bytes))
   r72n <- assertEq "retired barrier and malformed rendezvous refuse" True
-           (all (\raw => case decodeNode raw of Left _ => True; _ => False)
+           (all (\raw => case decodeNode Nothing raw of Left _ => True; _ => False)
              [take 1 sig ++ [28] ++ drop 2 sig, take 4 sig, take 4 sig ++ [5] ++ drop 5 sig])
   r72o <- assertEq "target bytes and tombstones" (map (cast {to = Bits8}) (the (List Nat) ([0..14] ++ [16,19,21,22,23])))
            (map concreteTargetCode (mapMaybe concreteTargetFromCode bytes))
@@ -489,9 +492,9 @@ checkRewrites : Either String (List String)
 checkRewrites = do
   let g = lowerToArena fnConstFoldTarget
       replay = \name => let f = { fnName := name } g
-                            graph = MkUIRModule name sums [] [f]
+                            graph = { sums := sums } (kernelModule f [])
                         in decodeRequest targetAppleM6
-                             (encodeRequestHeader targetAppleM6 "test" graph ++ encodeFnBody f)
+                             (encodeRequestHeader targetAppleM6 "test" graph ++ encodeFnBody (moduleBodies graph) f)
   batch <- assertLeftEq "a retired batch symbol cannot dispatch or fall back"
              (ErrUnboundPlacement "idris_batch_0") (replay "idris_batch_0")
   home <- assertLeftEq "a retired home symbol cannot dispatch or fall back"
@@ -524,7 +527,7 @@ checkStructure = do
   let vEnv = UOp.Examples.exampleTypeEnv
   r55 <- reject "reject cyclic JOIN" (ErrBadJumpTarget 1 1) (verifyFn PhPostMemory vEnv [] [] badCyclicJoin)
   r56 <- reject "reject TAIL_CALL in stmts" (ErrTerminatorInStmts OpTailCall 0) (verifyFn PhPostMemory vEnv [] [graphSignature badTermInStmts] badTermInStmts)
-  r57 <- assertLeftAny "reject undeclared call" (verifyFn PhPostMemory vEnv [] [] undeclaredCall)
+  r57 <- reject "reject undeclared call" (ErrTypeMismatch 0 (TCRUnknownCallee 1)) (verifyFn PhPostMemory vEnv [] [] undeclaredCall)
   r58 <- reject "reject LAMBDA post-defunc" (ErrOpenType (TClosure 0)) (verifyFn PhPostDefunc vEnv [] [] badPhaseLambda)
   r59 <- reject "reject consed/duplicate CON" (ErrDuplicateEffectfulStmt 2) (verifyFn PhPostMemory vEnv [] [] (consGraph [2, 2, 3]))
   r60 <- reject "reject non-dominating operand" (ErrOperandNotDominating 1 1 2) (verifyFn PhPostMemory vEnv [] [] badNonDominatingOperand)
@@ -537,13 +540,55 @@ checkStructure = do
   r67 <- reject "reject RgnUpdateBody outer-array breach" (ErrOperandNotDominating 0 0 1) (verifyFn PhPostMemory vEnv [] [] badIsolationBreach)
   Right [r55, r56, r57, r58, r59, r60, r61, r62, r63, r64, r65, r66, r67]
 
+||| All modules of up to three functions that each make one call, with ids at
+||| and past the end of the numbering. One is accepted exactly when its functions
+||| are issued and distinct, and the entry and every callee are among them. Its
+||| names alone make a file, which has no ids: that is read exactly when the names
+||| are distinct and hold the entry and every callee. An id is then a place.
+checkLinkage : Either String (List String)
+checkLinkage = do
+  let calls = [(fn, callee) | fn <- ids, callee <- ids]
+  traverse_ judge [(entry, end, rows) | end <- [0..3], entry <- ids, n <- the (List Nat) [0..3], rows <- traverse (const calls) (replicate n ())]
+  let good = file 2 [(1, 2), (2, 0), (0, 0)]
+      others = filter (/= wireVersion) (map cast (the (List Nat) [0..255]))
+  cut <- assertEq "no beginning of a file is read" [] (filter (\n => isRight (decodeModule (take n good))) [0 .. minus (length good) 1])
+  more <- assertLeftEq "no byte may follow a file" (ErrTrailingBytes ContainerModule) (decodeModule (good ++ [0]))
+  other <- assertEq "no other version is read" True
+    (all (\v => decodeModule (take 4 good ++ v :: drop 5 good) == Left (ErrBadMagic ContainerModule)) others)
+  Right ["PASS: a module links exactly when every id names one of its functions",
+         "PASS: a file is read exactly when every name in it is one function", cut, more, other]
+  where
+    ids : List FnId
+    ids = [0, 1, 2]
+
+    graph : FnId -> FnId -> FnId -> FnGraph
+    graph name fn callee = MkFnGraph fn ("f" ++ show name) TUnit 0
+      [(mkTermNode 0 0 [] (InstTailCall callee)).node] [MkRegionNode 0 Nothing RgnFnBody [] [] [] 0]
+
+    file : FnId -> List (FnId, FnId) -> List Bits8
+    file entry rows =
+      let names = bodiesOf (boundAt 3) (map (\fn => graph fn fn fn) ids)
+      in uirModMagic ++ encodeFnRef names entry ++ encodeList encodeSumDecl [] ++ encodeList encodeClosSig []
+           ++ encodeList (\(fn, callee) => encodeFnBody names (graph fn fn callee)) rows
+
+    judge : (FnId, Nat, List (FnId, FnId)) -> Either String ()
+    judge (entry, end, rows) =
+      let names = map fst rows
+          whole = nub names == names && all (\fn => elem fn names) (entry :: map snd rows)
+          linked = whole && all (within (boundAt end)) names
+          numberedBy = \place, bound => MkUIRModule (place entry) bound [] [] (map (\(fn, callee) => graph fn (place fn) (place callee)) rows)
+          read = numberedBy (\fn => idAt (length (takeWhile (/= fn) names))) (boundAt (length rows))
+      in unless (isRight (verifyModule PhPostTRMC noImports (numberedBy id (boundAt end))) == linked
+                 && either (const Nothing) Just (decodeModule (file entry rows)) == (if whole then Just read else Nothing)) $
+           Left ("FAIL: linkage of entry " ++ show entry ++ ", end " ++ show end ++ ", calls " ++ show rows)
+
 checkOwnership : Either String (List String)
 checkOwnership = do
   leaked <- owned badPerceusLeakOwned
   twice <- owned (misusedToken (bindNode 2 TUnit 0 [1] (InstDrop DropMaybeToken)))
   borrowed <- owned badPerceusConsumeBorrowed
   let linearGraph = misusedToken (bindNode 2 TUnit 0 [1] InstDup)
-      linearMod = MkUIRModule linearGraph.fnName sums [] [linearGraph]
+      linearMod = { sums := sums } (kernelModule linearGraph [])
   sequence [assertLeftEq "reject leaked owner" (ErrOwnershipInFunction "leak" (ErrLeakAtTerminator [0] 0)) leaked,
             assertLeftEq "reject double-use token" (ErrOwnershipInFunction "token" (ErrUseAfterConsume 1)) twice,
             assertLeftEq "reject release of borrow" (ErrOwnershipInFunction "release_borrow" (ErrConsumeBorrowed 0)) borrowed,
@@ -581,7 +626,7 @@ checkWire = do
   r72d2 <- assertEq "ASCII codec escapes quotes, backslashes, newlines, and control chars"
              "\\\"\\\\\\n\\a\\0\\x01"
              (escapeUirString "\"\\\n\a\0\x01")
-  let childBeforeParentFn = MkFnGraph "codec_order" TStr 1
+  let childBeforeParentFn = MkFnGraph 0 "codec_order" TStr 1
           [ bindNode 1 TStr 0 [] (InstConst (CStr "a\nb"))
           , (mkTermNode 2 0 [1] InstReturn).node
           , (mkTermNode 3 1 [0] (InstSwitch [(1, 0)] 0)).node
@@ -596,7 +641,7 @@ checkWire = do
   r72d3 <- assertEq "ASCII codec prints parent region before child and escapes strings"
              True (parentFirst && escOk)
 
-  let sampleMod = MkUIRModule "hello" sums [] [fnHello, lowerToArena fnKeepOddTRMC, lowerToArena fnUpdateHeadFBIP]
+  let sampleMod = { sums := sums } $ kernelModule fnHello [lowerToArena fnKeepOddTRMC, lowerToArena fnUpdateHeadFBIP]
   modDec <- assertRight "UIRModule wire decode" (decodeVerifiedModule PhPostTRMC noImports (encodeModule sampleMod))
   r72e <- assertEq "UIRModule verified wire round trip" True (sampleMod == modDec.mod)
   _ <- assertRight "constants at the edges of their types are read back as written" $
@@ -644,6 +689,7 @@ main = do
      Delay checkUpdates,
      Delay checkRewrites,
      Delay checkStructure,
+     Delay checkLinkage,
      Delay checkOwnership,
      Delay checkWire,
      Delay runHardwareChecks,

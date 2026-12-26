@@ -13,6 +13,7 @@ import UOp.Bits
 import UOp.Check
 import UOp.Eval
 import UOp.ExtSym
+import UOp.Id.Numbered
 import UOp.Module
 import UOp.Op
 import UOp.Pass.Defunc
@@ -42,11 +43,11 @@ family = MkClosSig unary word
 
 -- Signatures, block arguments and captures are assertOk at construction.
 program : (families : ClosEnv) -> TypedFn UOp.Types.emptyTypeEnv [] families PhPreDefunc -> UIRModule
-program families f = MkUIRModule f.fnName [] families [lowerToArena f]
+program families f = moduleOf f.fnId [] families [lowerToArena f]
 
 single : UIRModule
 single = program [family] $
-  MkTypedFn "lambda_capture" [(word,Borrow),(word,Borrow)] word $
+  MkTypedFn 0 "lambda_capture" [(word,Borrow),(word,Borrow)] word $
   SLambda 0 [word] unary word (ConsV Here NilV)
     (SLet (EAluBin AluAdd Here (There Here) word) (TReturn Here)) $
   SApply Here unary word (ConsV (There (There Here)) NilV) (TReturn Here)
@@ -55,7 +56,7 @@ single = program [family] $
 -- The join admits either value. The call there must dispatch by tag.
 choice : UIRModule
 choice = program [family] $
-  MkTypedFn "choose_and_apply" [(TBool,Borrow),(word,Borrow),(word,Borrow),(word,Borrow)] word $
+  MkTypedFn 1 "choose_and_apply" [(TBool,Borrow),(word,Borrow),(word,Borrow),(word,Borrow)] word $
   SJoin [(TClosure 0,Owned)]
     (SApply Here unary word (ConsV (There (There (There (There Here)))) NilV) $
      SLet (EConst (CBits W64 Signed 10)) $
@@ -72,7 +73,7 @@ choice = program [family] $
 
 curried : UIRModule
 curried = program [MkClosSig unary (TClosure 1),family] $
-  MkTypedFn "curried_add" [(word,Borrow),(word,Borrow)] word $
+  MkTypedFn 2 "curried_add" [(word,Borrow),(word,Borrow)] word $
   SLambda 0 [] unary (TClosure 1) NilV
     (SLambda 1 [word] unary word (ConsV Here NilV)
        (SLet (EAluBin AluAdd Here (There Here) word) (TReturn Here))
@@ -82,14 +83,14 @@ curried = program [MkClosSig unary (TClosure 1),family] $
 
 deadCapture : UIRModule
 deadCapture = program [family] $
-  MkTypedFn "dead_capture" [(word,Borrow),(word,Borrow),(word,Borrow)] word $
+  MkTypedFn 3 "dead_capture" [(word,Borrow),(word,Borrow),(word,Borrow)] word $
   SLambda 0 [word,word] unary word (ConsV Here (ConsV (There Here) NilV))
     (SLet (EAluBin AluAdd Here (There Here) word) (TReturn Here)) $
   SApply Here unary word (ConsV (There (There (There Here))) NilV) (TReturn Here)
 
 uninhabitedClosure : UIRModule
 uninhabitedClosure =
-  let m = program [family] $ MkTypedFn "ignore_clos" [(TClosure 0,Borrow)] TUnit $
+  let m = program [family] $ MkTypedFn 4 "ignore_clos" [(TClosure 0,Borrow)] TUnit $
             SLet (EConst CUnit) (TReturn Here)
   in { sums := [(0,[[TClosure 0]])] } m
 
@@ -162,7 +163,7 @@ closureChecks = do
         (s5.sumsCreated,s5.dispatchFnsCreated,any (null . snd) unused.sums)
     , assertEq "wrong declared result rejected" True
         (case verifyModule PhPreDefunc noImports malformed of Left _ => True; Right _ => False)
-    , assertEq "binary wire round trip" True (copy == joined) ]
+    , assertEq "binary wire round trip" True (numbered joined == Right copy) ]
 
 validSlots : CtorLayout -> Bool
 validSlots c =
@@ -195,7 +196,7 @@ matchesFields c = go 0
 
 checkPermutation : List Ty -> Bool
 checkPermutation fields =
-  let layouts = computeLayouts (MkUIRModule "permutation" [(99,[fields])] [] []) targetAppleM6
+  let layouts = computeLayouts (moduleOf 0 [(99,[fields])] [] []) targetAppleM6
   in case findSum 99 layouts >>= findCtor 0 of
        Nothing => False
        Just c => ctorTotalBytes c == 40 && ctorPtrFieldCount c == 2 &&
@@ -206,7 +207,7 @@ layoutChecks : Tested (List String)
 layoutChecks = do
   let cons = [word,TStr,TInt W8 Unsigned,TSum 4]
       packed = [TInt W8 Unsigned,TStr,TInt W16 Signed,word,TSum 4,TF32]
-      spec = MkUIRModule "layout"
+      spec = moduleOf 0
         [(0,[]), (1,[[]]), (2,[[],[]]), (3,[[],[],[]]), (4,[[],[word,TSum 4]]),
          (5,[[word],[],[],[],[],[]]), (6,[cons]), (7,[packed]), (8,[[word],[TStr]]),
          (9,[[],[word]]), (10,[[],[TStr]]), (11,[[word, TInt W32 Unsigned]]),

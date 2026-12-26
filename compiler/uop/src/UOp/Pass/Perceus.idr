@@ -696,20 +696,20 @@ record Formals (0 ds : Demands) where
   first, arity : Nat
   args : List BlockArg
   0 ownerGraph : FnGraph
-  0 removable : canStripParams ds ownerGraph.fnName = True
+  0 removable : canStripParams ds ownerGraph.fnId = True
   0 root : ownerGraph.rootArgs = Just args
   0 width : arity = length args
 
-indexFormals : (ds : Demands) -> (StrMap (Formals ds), Nat)
-indexFormals ds = foldl add (smEmpty, 0) (demandProgram ds).fns
+indexFormals : (ds : Demands) -> (List (FnId, Formals ds), Nat)
+indexFormals ds = foldl add ([], 0) (demandProgram ds).fns
   where
-    add : (StrMap (Formals ds), Nat) -> FnGraph -> (StrMap (Formals ds), Nat)
-    add acc@(names, next) f with (canStripParams ds f.fnName) proof ok
+    add : (List (FnId, Formals ds), Nat) -> FnGraph -> (List (FnId, Formals ds), Nat)
+    add acc@(rows, next) f with (canStripParams ds f.fnId) proof ok
       _ | False = acc
       _ | True with (f.rootArgs) proof found
         _ | Just (x :: xs) =
           let row = Slots next (length (x :: xs)) (x :: xs) f ok found Refl
-          in (smInsert f.fnName row names, next + row.arity)
+          in ((f.fnId, row) :: rows, next + row.arity)
         _ | _ = acc
 
 -- An unused capture beside an exclusive argument can otherwise keep
@@ -769,10 +769,10 @@ record CallMask where
   edits : Projection arity formals
 
 MaskTable : Type
-MaskTable = StrMap CallMask
+MaskTable = FnFacts (Maybe CallMask)
 
-select : MaskTable -> String -> (xs : List a) -> Maybe (List a)
-select masks name xs = case smLookup name masks of
+select : MaskTable -> FnId -> (xs : List a) -> Maybe (List a)
+select masks fn xs = case factAt masks fn of
   Just (MaskFor n _ ps) => applyAt n ps
   Nothing => Nothing
   where
@@ -783,9 +783,9 @@ select masks name xs = case smLookup name masks of
 
 -- Only operands of linked direct transfers may disappear. Other uses keep
 -- their full count, including captures, ordered effects and explicit drops.
-usesOf : StrMap (Formals d) -> STIdTable Nat s Nat -> STNatMap s (List Nat) -> FnGraph -> ST s ()
-usesOf names uses callers f = do
-  Just root <- pure (smLookup f.fnName names) | Nothing => pure ()
+usesOf : FnFacts (Maybe (Formals d)) -> STIdTable Nat s Nat -> STNatMap s (List Nat) -> FnGraph -> ST s ()
+usesOf formals uses callers f = do
+  Just root <- pure (factAt formals f.fnId) | Nothing => pure ()
   ids <- newSTNatMap (definitionCapacity f)
   -- Protected positions keep an irreducible use. A forwarding caller
   -- cannot lose its actual while the receiving formal still exists.
@@ -796,7 +796,7 @@ usesOf names uses callers f = do
   forEachST f.nodes $ \n => do
     let dst = do
           ct <- directCall n
-          target <- smLookup ct.callee names
+          target <- factAt formals ct.callee
           if length n.src == target.arity then Just target.first else Nothing
     _ <- foldListST (\pos, u => do
       Just k <- lookupNatMap ids u | Nothing => pure (map S pos)
@@ -808,11 +808,11 @@ usesOf names uses callers f = do
 prepareCalls : Demands -> UIRModule
 prepareCalls demands =
   let m = demandProgram demands
-      (names, count) = indexFormals demands
+      (rows, count) = indexFormals demands
   in runST (\s => do
     uses <- newSTIdTable {s} count Z
     callers <- newSTNatMap count
-    forEachST m.fns (usesOf names uses callers)
+    forEachST m.fns (usesOf (factsFrom Nothing m.nextFn (map (map Just) rows)) uses callers)
     dead <- newVisitWorklist count
     forRangeST 0 count (\k => do
       Just 0 <- readIdTable uses k | _ => pure ()
@@ -823,26 +823,23 @@ prepareCalls demands =
         Just (S n) <- readIdTable uses k | _ => pure ()
         writeIdTable uses k n
         whenST (n == 0) (do _ <- pushWorklist dead k; pure ())
-    masks <- collect dead names smEmpty
-    case masks of
-      SME => pure m
-      _ => pure ({ fns $= map (projectCalls masks) } m))
+    masks <- foldListST (collect dead) [] rows
+    pure (if null masks then m else { fns $= map (projectCalls (factsFrom Nothing m.nextFn masks)) } m))
   where
-    collect : STWorklist Nat s VisitOnce -> StrMap (Formals demands) -> MaskTable -> ST s MaskTable
-    collect dead SME acc = pure acc
-    collect dead (SMT _ l _ name slot r) acc = do
-      masks <- collect dead l acc
+    collect : STWorklist Nat s VisitOnce -> List (FnId, Maybe CallMask) -> (FnId, Formals demands) ->
+              ST s (List (FnId, Maybe CallMask))
+    collect dead masks (fn, slot) = do
       ps <- projections dead slot.first slot.args
-      collect dead r $ case ps of
+      pure $ case ps of
         Rest => masks
-        _ => smInsert name (MaskFor slot.arity slot.args (replace {p=(\k => Projection k slot.args)} (sym slot.width) ps)) masks
+        _ => (fn, Just (MaskFor slot.arity slot.args (replace {p=(\k => Projection k slot.args)} (sym slot.width) ps))) :: masks
 
     projectCalls : MaskTable -> FnGraph -> FnGraph
     projectCalls masks f = { nodes $= map strip, regions $= map binders } f
       where
         binders : RegionNode -> RegionNode
         binders r = if r.rgnId /= f.root then r else
-          maybe r (\xs => { args := xs } r) (select masks f.fnName r.args)
+          maybe r (\xs => { args := xs } r) (select masks f.fnId r.args)
         strip : UOpNode -> UOpNode
         strip n = fromMaybe n $ do
           ct <- directCall n
@@ -1035,7 +1032,7 @@ fieldsOf n = case (n.instr,n.src) of
 data Objection = Unproven | SharedRoot | SharedChild | BorrowedInput
                | UnknownInput | Selection (List UOpId) | Retained Nat
 
-data Obstacle = AtValue String UOpId Objection | AtBoundary
+data Obstacle = AtValue FnId UOpId Objection | AtBoundary
 
 -- Keep the identity of the deciding switch as well as its destination.
 -- An unknown path conflicts with every possible choice.
@@ -1082,7 +1079,7 @@ record Supply (0 s : Type) where
   lost : STNatMap s Obstacle
   promised, recycled, retains : STWorklist Nat s VisitOnce
   loans : STBitSet s
-  uses : STRef s (List (String,UOpId,Offers))
+  uses : STRef s (List (FnId,UOpId,Offers))
   selected : STNatMap s (List (Nat,FieldKey,List FieldKey))
   variants : KeyIndex (Nat, Nat)
   fields : STNatMap s (List (FieldKey,Nat))
@@ -1126,16 +1123,19 @@ resultDomain f = case f.retTy of
       InstTailCall _ => Nothing :: xs
       _ => xs
 
-indexSlots : Demands -> (StrMap Endpoint, Nat)
-indexSlots demands = foldl enter (smEmpty, 0) (demandProgram demands).fns
+indexSlots : Demands -> (FnFacts (Maybe Endpoint), Nat)
+indexSlots demands =
+  let m = demandProgram demands
+      (rows, limit) = foldl enter ([], 0) m.fns
+  in (factsFrom Nothing m.nextFn rows, limit)
   where
-    enter : (StrMap Endpoint, Nat) -> FnGraph -> (StrMap Endpoint, Nat)
-    enter (names, next) f =
+    enter : (List (FnId, Maybe Endpoint), Nat) -> FnGraph -> (List (FnId, Maybe Endpoint), Nat)
+    enter (rows, next) f =
       let (args, end) = foldl (\(start, pos), r =>
               (if f.root == r.rgnId then pos else start, pos + length r.args))
               (S next, S next) f.regions
           limit = foldl extra end f.nodes
-      in (smInsert f.fnName (Site next args (privateBoundary demands f.fnName) (resultDomain f)) names, limit)
+      in ((f.fnId, Just (Site next args (privateBoundary demands f.fnId) (resultDomain f))) :: rows, limit)
 
 -- A single activation assigns at most one successor to each switch.
 -- Jumps into a join do not assign a switch. Two successive switches
@@ -1375,9 +1375,9 @@ noSibling r path absent with (history r path)
   _ | Earlier present = absurd (absent present)
   _ | Unavailable = Refl
 
-indexSupply : Demands -> StrMap Endpoint -> Supply s -> FnGraph -> ST s ()
+indexSupply : Demands -> FnFacts (Maybe Endpoint) -> Supply s -> FnGraph -> ST s ()
 indexSupply calls names links f = do
-  Just fn <- pure (smLookup f.fnName names) | Nothing => pure ()
+  Just fn <- pure (factAt names f.fnId) | Nothing => pure ()
   let cap = definitionCapacity f
       height = regionCapacity f
   blocks <- fromListNatMap height (map (\r => (r.rgnId,r)) f.regions)
@@ -1401,7 +1401,7 @@ indexSupply calls names links f = do
       supplier u = do
         Just n <- resultAtST defs u | Nothing => pure EveryCtor
         case n.instr of
-          InstCall name => pure (maybe EveryCtor (.produces) (smLookup name names))
+          InstCall callee => pure (maybe EveryCtor (.produces) (factAt names callee))
           _ => pure (directTag n)
       recordFields : Nat -> Nat -> Nat -> List UOpId -> ST s ()
       recordFields _ _ _ [] = pure ()
@@ -1414,7 +1414,7 @@ indexSupply calls names links f = do
           prior => writeSTRef links.projections (Data.SortedMap.insert key (maybe fact (cover fact) prior) old)
         recordFields t c (S i) us
       refuse : Nat -> UOpId -> Objection -> ST s ()
-      refuse dst v why = insertNatMap links.lost dst (AtValue f.fnName v why)
+      refuse dst v why = insertNatMap links.lost dst (AtValue f.fnId v why)
       link : Nat -> Nat -> ST s ()
       link dst k = consNatMap links.upstream dst (SameValue k) >> consNatMap links.downstream k dst
       -- Escapes through fields follow every ancestor, even when the
@@ -1495,7 +1495,7 @@ indexSupply calls names links f = do
             EveryCtor <- pure observed | _ => pure False
             True <- pure (fn.internal && any (\a => a.argId == parent) (fromMaybe [] f.rootArgs)) | False => pure False
             Just (_,k) <- lookupNatMap origin parent | Nothing => pure False
-            modifySTRef links.needsTag ((k,c,dst,AtValue f.fnName v Unproven) ::)
+            modifySTRef links.needsTag ((k,c,dst,AtValue f.fnId v Unproven) ::)
             pure True) | False => pure False
         table <- readSTRef paths
         Just (RetainedPaths _) <- pure (Data.SortedMap.lookup (parent,c,i) table) | _ => pure False
@@ -1549,11 +1549,11 @@ indexSupply calls names links f = do
             use <- siteOf r root
             case overlap threat use of
               Apart _ => pure ()
-              Possible => modifySTRef links.childLost ((dst,leaf,pc,AtValue f.fnName u SharedChild) ::)
+              Possible => modifySTRef links.childLost ((dst,leaf,pc,AtValue f.fnId u SharedChild) ::)
         Just (home, source) <- lookupNatMap origin root | Nothing => do
           Just v <- resultAtST defs u | Nothing => refuse dst root Unproven
           let AtCtor c = directTag v | EveryCtor => refuse dst root Unproven
-          consNatMap links.failures dst (c,AtValue f.fnName root Unproven)
+          consNatMap links.failures dst (c,AtValue f.fnId root Unproven)
         -- Require a distinct credit and retirement of every backing
         -- before accepting a projected field as a new exclusive source.
         True <- detach dst r Nothing root edges | False => refuse dst u Unproven
@@ -1573,7 +1573,7 @@ indexSupply calls names links f = do
         incoming (S dst) us
       transfer : RegionId -> Endpoint -> List UOpId -> ST s ()
       transfer r dest args = do
-        whenST (dest.internal && (not fn.internal || externalCalls calls f.fnName /= 0)) (incoming dest.inputs args)
+        whenST (dest.internal && (not fn.internal || externalCalls calls f.fnId /= 0)) (incoming dest.inputs args)
         actuals r dest.inputs args
   forEachST f.regions $ \r => do
     whenJustST r.parent (\p => consNatMap children p r.rgnId)
@@ -1599,7 +1599,7 @@ indexSupply calls names links f = do
   forEachST f.nodes $ \n => do
     let add = \k => insertNatMap origin n.nodeId (n.home,k)
     case (n.ty,n.instr,n.src) of
-      (TSum _, InstCall name, _) => whenJustST (smLookup name names) (add . (.result))
+      (TSum _, InstCall callee, _) => whenJustST (factAt names callee) (add . (.result))
       (_, InstField _ _ _, [_]) => pure ()
       _ => do
         k <- readSTRef next
@@ -1689,8 +1689,8 @@ indexSupply calls names links f = do
         InstJump r => do
           Just slot <- lookupNatMap sites r | Nothing => pure ()
           actuals n.home slot n.src
-        InstCall name => whenJustST (smLookup name names) (\dst => transfer n.home dst n.src)
-        InstTailCall name => whenJustST (smLookup name names) (\dst => do
+        InstCall callee => whenJustST (factAt names callee) (\dst => transfer n.home dst n.src)
+        InstTailCall callee => whenJustST (factAt names callee) (\dst => do
           transfer n.home dst n.src
           exits <- testBitST returns n.home
           whenST exits (link fn.result dst.result))
@@ -1706,7 +1706,7 @@ indexSupply calls names links f = do
       Group [] _ _ _ Nothing => acc
       Group [] _ [] _ _ => acc
       Group [_] _ [] [] Nothing => acc
-      _ => (f.fnName,v,g) :: acc) groups offers)
+      _ => (f.fnId,v,g) :: acc) groups offers)
 
 -- Preserve the actual loan occurrence for the rejection diagnostic.
 record Retainer (0 slots : List Nat) where
@@ -1777,14 +1777,14 @@ spread : STWorklist Nat s VisitOnce -> STNatMap s (List Nat) -> ST s ()
 spread jobs edges = drainVisitOnce jobs (\u => lookupNatMapOr edges u [] >>= pushAllWorklist jobs)
 
 -- Slots follow indexSlots. No node is kept alive by a diagnostic.
-slotLabel : StrMap Endpoint -> List FnGraph -> Nat -> String
+slotLabel : FnFacts (Maybe Endpoint) -> List FnGraph -> Nat -> String
 slotLabel names fs k = case foldl owner Nothing fs of
   Nothing => "slot " ++ show k
   Just (f,first) => ownershipSubject f.fnName ++ " " ++
     (if k == first then "result" else args (S first) f.regions f.nodes)
   where
     owner : Maybe (FnGraph,Nat) -> FnGraph -> Maybe (FnGraph,Nat)
-    owner current f = case smLookup f.fnName names of
+    owner current f = case factAt names f.fnId of
       Just e => if e.result <= k then Just (f,e.result) else current
       Nothing => current
     body : Nat -> List UOpNode -> String
@@ -1801,7 +1801,7 @@ slotLabel names fs k = case foldl owner Nothing fs of
       if k < end then "r" ++ show r.rgnId ++ " argument " ++ show (S (minus k start))
       else args end rs ns
 
-refusal : StrMap Endpoint -> List FnGraph -> Nat -> Nat -> Obstacle -> UniquenessRefusal
+refusal : FnFacts (Maybe Endpoint) -> List FnGraph -> Nat -> Nat -> Obstacle -> UniquenessRefusal
 refusal names fs k consumer why =
   MkUniquenessRefusal ("cannot establish exclusive ownership for " ++ label k ++
     " from " ++ cause why ++ if consumer == k then "" else " required by " ++ label consumer)
@@ -1819,13 +1819,14 @@ refusal names fs k consumer why =
     reason (Retained loan) = "a loan through " ++ label loan ++ " may retain an alias"
     cause : Obstacle -> String
     cause AtBoundary = "an external input with unverified fields"
-    cause (AtValue name v why) =
-      let loc = do
-            f <- find (\g => g.fnName == name) fs
+    cause (AtValue fn v why) =
+      let row = find (\g => g.fnId == fn) fs
+          loc = do
+            f <- row
             case find (\n => n.nodeId == v) f.nodes of
               Just n => Just n.home
               Nothing => map (.rgnId) (find (\r => any (\a => a.argId == v) r.args) f.regions)
-      in displayFnName name ++ maybe "" (\r => " r" ++ show r) loc ++ " v" ++ show v ++ " (" ++ reason why ++ ")"
+      in maybe ("f" ++ show fn) (displayFnName . (.fnName)) row ++ maybe "" (\r => " r" ++ show r) loc ++ " v" ++ show v ++ " (" ++ reason why ++ ")"
 
 ||| The count verifier proves the actual credit is live. Require also
 ||| that its provenance is exclusive and every route to a promised
@@ -1933,7 +1934,7 @@ runPerceusOnFnST calls layouts counters note fg =
   ifST (isNil fg.nodes || isNil fg.regions) (pure fg) $ do
     idx <- buildFnIndexST layouts fg
     nxtRef <- newSTRef idx.nodeCap; newVec <- newSTVec 32
-    let env = MkFnMutEnv fg.retTy idx.defs idx.rgnTbl nxtRef newVec idx.rgnCount idx.rgnCap (calleeParamCtors fg.fnName calls) counters note
+    let env = MkFnMutEnv fg.retTy idx.defs idx.rgnTbl nxtRef newVec idx.rgnCount idx.rgnCap (calleeParamCtors fg.fnId calls) counters note
     let isoRoots = map (.rgnId) (filter (\rn => rn.rgnId /= fg.root && isIsolatedKind rn.kind) fg.regions)
     forEachST (fg.root :: isoRoots) (runPerceusForScopeST calls idx env)
     runReusePairingOnEnvST env layouts (map (.rgnId) fg.regions)
@@ -1945,7 +1946,7 @@ runPerceusOnFnST calls layouts counters note fg =
 -- compares represented words, so also check the original integer bits.
 sameInputs : CalleeModes -> CalleeModes -> FnGraph -> FnGraph -> FnGraph -> Bool
 sameInputs earlier current f g result =
-  result.fnName == f.fnName && calleeParamCtors f.fnName earlier == calleeParamCtors f.fnName current
+  result.fnId == f.fnId && calleeParamCtors f.fnId earlier == calleeParamCtors f.fnId current
     && { nodes := [] } f == { nodes := [] } g && agree f.nodes g.nodes
   where
     same : UOpNode -> UOpNode -> Bool
@@ -1965,20 +1966,20 @@ sameInputs earlier current f g result =
 record CompletedRows where
   constructor Finished
   facts : CalleeModes
-  rows : StrMap (FnGraph, FnGraph)
+  rows : FnFacts (Maybe (FnGraph, FnGraph))
 
--- The sole reusable body is the result at this name in the selected run.
+-- The sole reusable body is the result at this id in the selected run.
 -- Only the proofs of lookup and input agreement erase.
 data RowPlan : (0 source : Maybe CompletedRows) -> (0 calls : CalleeModes) -> (0 f : FnGraph) -> Type where
   Fresh : RowPlan source calls f
   Shared : (0 g : FnGraph) -> (body : FnGraph) ->
-           (0 found : smLookup f.fnName sel.rows = Just (g, body)) ->
+           (0 found : factAt sel.rows f.fnId = Just (g, body)) ->
            (0 exact : sameInputs calls sel.facts f g body = True) ->
            RowPlan (Just sel) calls f
 
 chooseRow : (source : Maybe CompletedRows) -> (calls : CalleeModes) -> (f : FnGraph) -> RowPlan source calls f
 chooseRow Nothing _ _ = Fresh
-chooseRow (Just sel) calls f with (smLookup f.fnName sel.rows) proof found
+chooseRow (Just sel) calls f with (factAt sel.rows f.fnId) proof found
   _ | Nothing = Fresh
   _ | Just (g, body) with (sameInputs calls sel.facts f g body) proof same
     _ | False = Fresh
@@ -2003,7 +2004,7 @@ runMemoryModule noteCfg calls mod layouts borrowCnt reuse =
 
 -- Borrowing a fresh value across a returned call would require a drop
 -- on the way back. Expose tail transfers before choosing ownership.
-preparedCallsWithNotes : OptNotesConfig -> (String -> Bool) -> Demands -> LayoutTable ->
+preparedCallsWithNotes : OptNotesConfig -> (FnId -> Bool) -> Demands -> LayoutTable ->
                          (CalleeModes, UIRModule, Nat, List OptNote)
 preparedCallsWithNotes noteCfg protected demands layouts =
   runBorrowInferenceWithNotes noteCfg protected demands (exposeTailCalls (prepareCalls demands)) layouts
@@ -2018,7 +2019,7 @@ data MemoryRun : (0 layouts : LayoutTable) -> Type where
          MemoryRun layouts
 
 export
-allocateRowsWithNotes : OptNotesConfig -> (String -> Bool) -> Demands -> (layouts : LayoutTable) -> MemoryRun layouts
+allocateRowsWithNotes : OptNotesConfig -> (FnId -> Bool) -> Demands -> (layouts : LayoutTable) -> MemoryRun layouts
 allocateRowsWithNotes noteCfg protected demands layouts =
   let (calls, source, count, bNotes) = preparedCallsWithNotes noteCfg protected demands layouts in
   Rows noteCfg calls source count (runMemoryModule noteCfg calls source layouts count Nothing) bNotes Refl
@@ -2035,7 +2036,7 @@ export
 originalMemory : Demands -> (layouts : LayoutTable) -> MemoryRun layouts -> UIRModule
 originalMemory demands layouts (Rows _ current source _ ((owned, _), _) _ _) =
   let (earlier, original, count, _) = preparedCallsWithNotes OptNotesOff (const False) demands layouts
-      rows = foldl (\acc, (g, f) => smInsert g.fnName (g, f) acc) smEmpty (zip source.fns owned.fns)
+      rows = factsFrom Nothing source.nextFn (zipWith (\g, f => (g.fnId, Just (g, f))) source.fns owned.fns)
   in fst (fst (runMemoryModule OptNotesOff earlier original layouts count (Just (Finished current rows))))
 
 public export

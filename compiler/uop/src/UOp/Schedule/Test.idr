@@ -407,7 +407,7 @@ checkApplication = do
       (y, h4) = mkI64Array [0,0] h3
   sums <- evalKernelOut "row reductions" rowGaps (arrays [x,y]) y h4
   let ty = TInt W64 Signed
-      pull = MkFnGraph "pull" ty 0
+      pull = loneGraph "pull" ty 0
         [ recipeNode 0 0 (PKConst (CBits W64 Signed 8))
         , (mkStmtNode 1 (TArray 1 ty) 0 [0] (InstArrayBuild 1 1)).node
         , recipeNode 2 0 (PKConst (CBits W64 Signed 5))

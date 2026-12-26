@@ -31,7 +31,7 @@ UMap : Type -> Type
 UMap = SM.SortedMap UOpId
 dceFn : FnGraph -> FnGraph
 dceFn fg = Builtin.fst (dceAndCompactFn noCallPermissions fg)
-isSelfCall : String -> UOpNode -> Bool
+isSelfCall : FnId -> UOpNode -> Bool
 isSelfCall nm n = maybe False ((== nm) . (.callee)) (directCall n)
 decMaybe : Dec a -> Maybe a
 decMaybe (Yes x) = Just x
@@ -120,8 +120,8 @@ carryOk p = let a = argFormal p in a.argMode == Owned && not (isStrictlyLinearTy
 public export
 record Worker where
   constructor AtWorker
-  index : Nat
-  name  : String
+  self : FnId
+  name : String
 bindFormals : Bound Definitions -> List BlockArg -> List (ParamArg rows env) -> Maybe (List BlockArg, List (UOpId, Nat, Nat, List UOpId))
 bindFormals _ [] [] = Just ([], [])
 bindFormals fresh (ra :: ras) (p :: rest) = let fa = argFormal p in if fa.argId /= ra.argId || argSpec fa /= argSpec ra then Nothing else case p of
@@ -143,9 +143,9 @@ specializeST w f args retargetSelf = do
       nodes1 = mapMaybe (\n => case SM.lookup n.nodeId tags of
         Just c => Just (knownTag n c)
         Nothing => if isJust (SM.lookup n.nodeId sub) then Nothing else let n1 = withNodeSrc n (remapSrc (\u => fromMaybe u (SM.lookup u sub)) n.src) in
-          Just $ if retargetSelf && isSelfCall f.fnName n1 then retargetCall n1 w.name (concatMap (\u => maybe [u] (\(_, _, _, fs) => fs) (SM.lookup u om)) n1.src) else n1) f.nodes
+          Just $ if retargetSelf && isSelfCall f.fnId n1 then retargetCall n1 w.self (concatMap (\u => maybe [u] (\(_, _, _, fs) => fs) (SM.lookup u om)) n1.src) else n1) f.nodes
       rgns1 = map (\r => let r1 = retainBindings r (filter (\u => isNothing (SM.lookup u sub) && isNothing (SM.lookup u tags)) r.stmts) in if r1.rgnId == f.root then { args := formals } r1 else r1) f.regions
-  (g2, _) <- foldConstSwitchesST (MkFnGraph w.name f.retTy f.root nodes1 rgns1)
+  (g2, _) <- foldConstSwitchesST (MkFnGraph w.self w.name f.retTy f.root nodes1 rgns1)
   pure . Right . dceFn $ case (filter (\(u, _, _, _) => any (\n => elem u n.src) g2.nodes) opened, fastRootRegion g2) of
     (need@(_ :: _), Just r0) => let built = map (\(u, s, c, fs) => if null fs then ((mkPureNode u (TSum s) g2.root [] (InstConst (CAtom s c))).node, Nothing) else ((mkStmtNode u (TSum s) g2.root fs (InstCon s c FreshCell)).node, Just u)) need in
       { nodes := map Builtin.fst built ++ g2.nodes, regions := replaceRegion (insertBindings r0 (mapMaybe Builtin.snd built ++ r0.stmts)) g2.regions } g2
@@ -169,8 +169,8 @@ safeRegion : RegionNode -> Bool
 safeRegion r = elem r.kind [RgnFnBody, RgnSwitchArm, RgnJoin] && all (\a => a.argMode /= Unique && not (isStrictlyLinearTy a.argTy)) r.args
 
 -- Ordering law, bounded field projection, and complete constructor coverage witnesses.
-data OrderLaw : (0 prod : FnGraph) -> (0 cnm : String) -> (0 ns : List UOpNode) -> Type where
-  ByPureProd : (0 _ : acyclicTransfers prod = True) -> (0 _ : allList (\n => isSelfCall prod.fnName n || pureStepInstr n.instr) prod.nodes = True) -> OrderLaw prod cnm ns
+data OrderLaw : (0 prod : FnGraph) -> (0 cnm : FnId) -> (0 ns : List UOpNode) -> Type where
+  ByPureProd : (0 _ : acyclicTransfers prod = True) -> (0 _ : allList (\n => isSelfCall prod.fnId n || pureStepInstr n.instr) prod.nodes = True) -> OrderLaw prod cnm ns
   ByPureStep : (0 _ : acyclicTransfers prod = True) -> (0 _ : allList (\n => n.instr == InstTailCall cnm || pureStepInstr n.instr) ns = True) -> OrderLaw prod cnm ns
 toSub : (n : Nat) -> (UOpId, Nat) -> Maybe (UOpId, Subset Nat (\i => LT i n))
 toSub n (u, i) = map (\lt => (u, Element i lt)) (decMaybe (isLT i n))
@@ -178,13 +178,13 @@ indexLT : (xs : List a) -> (k : Nat) -> (0 _ : LT k (length xs)) -> a
 indexLT []        _     _           impossible
 indexLT (x :: _)  Z     _           = x
 indexLT (_ :: xs) (S k) (LTESucc p) = indexLT xs k p
-data StepArm : (0 rows : ConstructorRows) -> (0 sid : Nat) -> (0 cnm : String) -> (0 cid : Nat) -> (0 ts : List Ty) -> Type where
+data StepArm : (0 rows : ConstructorRows) -> (0 sid : Nat) -> (0 cnm : FnId) -> (0 cid : Nat) -> (0 ts : List Ty) -> Type where
   MkStep : (armR : RegionId) -> (recField : Nat) -> (0 _ : nthList recField ts = Just (TSum sid)) -> (0 _ : fieldsAt rows sid cid = Just ts) -> List (UOpId, Subset Nat (\i => LT i (length ts))) -> (ns : List UOpNode) -> List RegionId -> BoolDec (allList (\n => n.instr == InstTailCall cnm || pureStepInstr n.instr) ns) -> StepArm rows sid cnm cid ts
-data CoveredCtors : (0 rows : ConstructorRows) -> (0 sid : Nat) -> (0 cnm : String) -> (0 cid : Nat) -> (0 hasRec : Bool) -> (0 cs : List (List Ty)) -> Type where
+data CoveredCtors : (0 rows : ConstructorRows) -> (0 sid : Nat) -> (0 cnm : FnId) -> (0 cid : Nat) -> (0 hasRec : Bool) -> (0 cs : List (List Ty)) -> Type where
   CovNil  : CoveredCtors rows sid cnm cid False []
   CovBase : {0 ts : List Ty} -> (0 _ : fieldsAt rows sid cid = Just ts) -> CoveredCtors rows sid cnm (S cid) h rem -> CoveredCtors rows sid cnm cid h (ts :: rem)
   CovRec  : {0 ts : List Ty} -> StepArm rows sid cnm cid ts -> CoveredCtors rows sid cnm (S cid) h rem -> CoveredCtors rows sid cnm cid True (ts :: rem)
-data FoundStep : (0 rows : ConstructorRows) -> (0 sid : Nat) -> (0 cnm : String) -> (0 cid : Nat) -> Type where
+data FoundStep : (0 rows : ConstructorRows) -> (0 sid : Nat) -> (0 cnm : FnId) -> (0 cid : Nat) -> Type where
   AtStep : {0 ts : List Ty} -> StepArm rows sid cnm cid ts -> FoundStep rows sid cnm cid
 lookupRec : (cur, cid : Nat) -> CoveredCtors rows sid cnm cur h cs -> Maybe (FoundStep rows sid cnm cid)
 lookupRec _ _ CovNil = Nothing
@@ -193,12 +193,12 @@ lookupRec cur cid (CovRec arm rest) = case decNat cur cid of
   Yes Refl => Just (AtStep arm)
   No _ => lookupRec (S cur) cid rest
 export
-data FoldWitness : (0 rows : ConstructorRows) -> (0 sid : Nat) -> (0 cnm : String) -> Type where
+data FoldWitness : (0 rows : ConstructorRows) -> (0 sid : Nat) -> (0 cnm : FnId) -> Type where
   MkFoldWitness : (slotIdx : Nat) -> {0 cs : List (List Ty)} -> CoveredCtors rows sid cnm 0 True cs -> FoldWitness rows sid cnm
 
 ||| Recognize a closed monomorphic tail-fold over one owned sum parameter, proving
 ||| complete constructor coverage and schema agreement once.
-export foldSlotST : (rows : ConstructorRows) -> (f : FnGraph) -> RegionNode -> List UOpNode -> ST s (Maybe (sid : Nat ** FoldWitness rows sid f.fnName))
+export foldSlotST : (rows : ConstructorRows) -> (f : FnGraph) -> RegionNode -> List UOpNode -> ST s (Maybe (sid : Nat ** FoldWitness rows sid f.fnId))
 foldSlotST rows f root allSelfs = do
   [tagId] <- pure root.stmts | _ => pure Nothing
   True <- pure (null root.decls && all (\a => a.argMode == Owned) root.args && all safeRegion f.regions) | False => pure Nothing
@@ -211,7 +211,7 @@ foldSlotST rows f root allSelfs = do
   Just grouped <- pure (traverse (\c => map (\ar => (ar, c)) (topArmOf f.root f.regions c.home)) allSelfs) | Nothing => pure Nothing
   let rMap = SM.fromList (map (\r => (r.rgnId, r)) f.regions)
       selfsByArm = foldl (\m, (ar, c) => SM.insert ar (c :: fromMaybe [] (SM.lookup ar m)) m) (the (SM.SortedMap RegionId (List UOpNode)) SM.empty) grouped
-      build : (cid : Nat) -> (cs : List (List Ty)) -> ST s (Maybe (h : Bool ** CoveredCtors rows sid f.fnName cid h cs))
+      build : (cid : Nat) -> (cs : List (List Ty)) -> ST s (Maybe (h : Bool ** CoveredCtors rows sid f.fnId cid h cs))
       build _ [] = pure (Just (False ** CovNil))
       build cid (ts :: rest) = do
         let armR = dispatch (cast cid) arms defR
@@ -223,17 +223,17 @@ foldSlotST rows f root allSelfs = do
             Just plan <- canPeelArmST f armR x sid cid (Just (take (length ts) [0 .. length ts])) False True | Nothing => pure Nothing
             Just subs <- pure (traverse (toSub (length ts)) plan.substitutions) | Nothing => pure Nothing
             let fMap = SM.fromList (map (\(u, Element fi _) => (u, fi)) subs)
-            Just (rf :: moreRf) <- pure (traverse (\c => if c.instr == InstTailCall f.fnName then nthList slotIdx c.src >>= (\u => SM.lookup u fMap) else Nothing) armSelfs) | _ => pure Nothing
+            Just (rf :: moreRf) <- pure (traverse (\c => if c.instr == InstTailCall f.fnId then nthList slotIdx c.src >>= (\u => SM.lookup u fMap) else Nothing) armSelfs) | _ => pure Nothing
             Just recOk <- pure (eqJust decEqTy (nthList rf ts) (TSum sid)) | Nothing => pure Nothing
-            let okN = \n => if n.instr == InstTailCall f.fnName then length n.src == length root.args && all (\(k, u) => k == slotIdx || SM.lookup u fMap /= Just rf) (zip [0 .. length n.src] n.src) else n.op /= OpReturn && n.op /= OpTailCall && not (any (\u => SM.lookup u fMap == Just rf) n.src)
+            let okN = \n => if n.instr == InstTailCall f.fnId then length n.src == length root.args && all (\(k, u) => k == slotIdx || SM.lookup u fMap /= Just rf) (zip [0 .. length n.src] n.src) else n.op /= OpReturn && n.op /= OpTailCall && not (any (\u => SM.lookup u fMap == Just rf) n.src)
             ifST (all (== rf) moreRf && all okN plan.armNodes)
-              (map (map (\(_ ** more) => (True ** CovRec (MkStep armR rf recOk rowOk subs plan.armNodes plan.armRegions (decideBool (allList (\n => n.instr == InstTailCall f.fnName || pureStepInstr n.instr) plan.armNodes))) more))) (build (S cid) rest)) (pure Nothing)
+              (map (map (\(_ ** more) => (True ** CovRec (MkStep armR rf recOk rowOk subs plan.armNodes plan.armRegions (decideBool (allList (\n => n.instr == InstTailCall f.fnId || pureStepInstr n.instr) plan.armNodes))) more))) (build (S cid) rest)) (pure Nothing)
   Just (True ** cov) <- build 0 (slotsList ctors) | _ => pure Nothing
   pure (Just (sid ** MkFoldWitness slotIdx cov))
 
 ||| Typed consumer slot classification and formal partition shared with `InlineSpec`.
 public export
-data ConsumerSlot : (0 rows : ConstructorRows) -> (0 cnm : String) -> (fwd : Type) -> Type where
+data ConsumerSlot : (0 rows : ConstructorRows) -> (0 cnm : FnId) -> (fwd : Type) -> Type where
   PlainSlot    : BlockArg -> ConsumerSlot rows cnm fwd
   ObservedSlot : (a : BlockArg) -> (sid : Nat) -> OpenMode a.argMode -> (0 _ : a.argTy = TSum sid) -> fwd -> ConsumerSlot rows cnm fwd
   FoldingSlot  : (a : BlockArg) -> (sid : Nat) -> (0 _ : a.argTy = TSum sid) -> FoldWitness rows sid cnm -> ConsumerSlot rows cnm fwd
@@ -244,7 +244,7 @@ foldCarry : ParamArg rows env -> Maybe (BlockArg, UOpId)
 foldCarry (PassArg a@(MkBlockArg _ t Owned) u) = if isStrictlyLinearTy t then Nothing else Just (a, u)
 foldCarry _ = Nothing
 export
-data FuseSplit : (0 rows : ConstructorRows) -> (0 env : TypeEnv) -> (0 cnm : String) -> (sid : Nat) -> Type where
+data FuseSplit : (0 rows : ConstructorRows) -> (0 env : TypeEnv) -> (0 cnm : FnId) -> (sid : Nat) -> Type where
   DispatchSplit : List (ParamArg rows env) -> UOpId -> (slotTy : Ty) -> (0 _ : slotTy = TSum sid) -> List (ParamArg rows env) -> FuseSplit rows env cnm sid
   FoldSplit     : List (BlockArg, UOpId) -> UOpId -> (slotTy : Ty) -> (0 _ : slotTy = TSum sid) -> List (BlockArg, UOpId) -> FoldWitness rows sid cnm -> FuseSplit rows env cnm sid
 export splitFuse : UOpId -> List (ConsumerSlot rows cnm fwd) -> List (ParamArg rows env) -> Maybe (sid : Nat ** (Maybe fwd, FuseSplit rows env cnm sid))
@@ -287,17 +287,17 @@ exitMatchesWorker {sid} bs as sId sTy eq pay bIds aIds bEq aEq = rewrite workerS
     rewrite bEq in rewrite aEq in rewrite lengthMapEq Builtin.snd fs in rewrite lengthMapEq (fieldSpec Owned) fs in Refl
 
 -- Single-pass producer scan carrying erased purity witness, plus post-self check.
-data ProdScan : String -> List UOpNode -> Type where
+data ProdScan : FnId -> List UOpNode -> Type where
   MkScan : BoolDec (allList (\n => isSelfCall nm n || pureStepInstr n.instr) ns) -> List UOpNode -> List UOpNode -> List UOpNode -> UMap UOpNode -> UMap Nat -> ProdScan nm ns
-scanProd : (nm : String) -> (ns : List UOpNode) -> ProdScan nm ns
+scanProd : (nm : FnId) -> (ns : List UOpNode) -> ProdScan nm ns
 scanProd _ [] = MkScan (IsTrue Refl) [] [] [] SM.empty SM.empty
 scanProd nm (n :: ns) = let MkScan p es ss fs nM uM = scanProd nm ns in
   MkScan (andDec (decideBool (isSelfCall nm n || pureStepInstr n.instr)) p) (if n.op == OpReturn || n.op == OpTailCall then n :: es else es) (if isSelfCall nm n then n :: ss else ss) (if n.op == OpField then n :: fs else fs) (SM.insert n.nodeId n nM) (foldl (\m, u => SM.insert u (S (fromMaybe 0 (SM.lookup u m))) m) uM n.src)
-postSelfOk : String -> UMap UOpNode -> UOpId -> UOpId -> Bool -> Bool -> List UOpId -> Bool
+postSelfOk : FnId -> UMap UOpNode -> UOpId -> UOpId -> Bool -> Bool -> List UOpId -> Bool
 postSelfOk _ _ _ _ _ sc [] = sc
 postSelfOk nm m rc c False _ (u :: us) = if u == rc then postSelfOk nm m rc c True False us else map (.instr) (SM.lookup u m) /= Just (InstCall nm) && postSelfOk nm m rc c False False us
 postSelfOk nm m rc c True sc (u :: us) = if u == c then postSelfOk nm m rc c True True us else maybe False (\nd => nd.instr /= InstCall nm && pureStepInstr nd.instr) (SM.lookup u m) && postSelfOk nm m rc c True sc us
-data RoutedExit : (0 rows : ConstructorRows) -> (0 env : TypeEnv) -> (0 sid : Nat) -> (0 prod : FnGraph) -> (0 cnm : String) -> Type where
+data RoutedExit : (0 rows : ConstructorRows) -> (0 env : TypeEnv) -> (0 sid : Nat) -> (0 prod : FnGraph) -> (0 cnm : FnId) -> Type where
   ToWorker : UOpNode -> {0 nd : UOpNode} -> CheckedPayload rows env Owned sid nd -> RoutedExit rows env sid prod cnm
   ToSelf   : UOpNode -> List UOpId -> RoutedExit rows env sid prod cnm
   ToStep   : UOpNode -> UOpId -> List UOpId -> UOpId -> RegionId -> {0 nd : UOpNode} -> {0 cid : Nat} -> (0 _ : nd.instr = InstCon sid cid FreshCell) -> (pl : PeelPlan UOpId) -> (0 _ : OrderLaw prod cnm pl.armNodes) -> RoutedExit rows env sid prod cnm
@@ -305,13 +305,13 @@ public export data FusionKind = FusedSpine | RoutedExits
 
 ||| Verify every producer exit under `OrderLaw` and complete constructor coverage,
 ||| then materialize workers and lower recursive steps via `spliceAt`.
-export fuseExitsST : {0 rows : ConstructorRows} -> {0 env : TypeEnv} -> {sid : Nat} -> (prod, consumer : FnGraph) -> FuseSplit rows env consumer.fnName sid -> ((n : UOpNode) -> Nat -> ST s (Maybe (CheckedPayload rows env Owned sid n))) -> (UOpNode -> Maybe UOpNode) -> (List (ParamArg rows env) -> Bool -> ST s (Maybe Worker)) -> ((Worker -> ST s (Either VerifyError FnGraph)) -> ST s (Maybe (Worker, FnGraph))) -> ST s (Maybe (Worker, FnGraph, FusionKind))
+export fuseExitsST : {0 rows : ConstructorRows} -> {0 env : TypeEnv} -> {sid : Nat} -> (prod, consumer : FnGraph) -> FuseSplit rows env consumer.fnId sid -> ((n : UOpNode) -> Nat -> ST s (Maybe (CheckedPayload rows env Owned sid n))) -> (UOpNode -> Maybe UOpNode) -> (List (ParamArg rows env) -> Bool -> ST s (Maybe Worker)) -> ((Worker -> ST s (Either VerifyError FnGraph)) -> ST s (Maybe (Worker, FnGraph))) -> ST s (Maybe (Worker, FnGraph, FusionKind))
 fuseExitsST {sid} prod consumer sp openPay tailBox needWorker regWorker = do
   Just pRoot <- pure (fastRootRegion prod) | Nothing => pure Nothing
   let (rt, bSpecs, aSpecs, slotIdx) = case sp of
         DispatchSplit bs _ _ _ as => (True, workerSpecs bs, workerSpecs as, length bs)
         FoldSplit bs _ _ _ as _ => (False, map (argSpec . Builtin.fst) bs, map (argSpec . Builtin.fst) as, length bs)
-      MkScan pPure ends selfs fields nMap uMap = scanProd prod.fnName prod.nodes
+      MkScan pPure ends selfs fields nMap uMap = scanProd prod.fnId prod.nodes
   True <- pure (prod.retTy == TSum sid && length ends >= 2 && all safeRegion prod.regions) | False => pure Nothing
   let rMap = SM.fromList (map (\r => (r.rgnId, r)) prod.regions)
       desc : (Nat, BlockArg) -> Bool
@@ -319,9 +319,9 @@ fuseExitsST {sid} prod consumer sp openPay tailBox needWorker regWorker = do
       desc _ = False
       prodDesc = not rt && not (null selfs) && any desc (zip [0 .. length pRoot.args] pRoot.args)
       acycDec = decideBool (acyclicTransfers prod)
-      classify : UOpNode -> ST s (Maybe (RoutedExit rows env sid prod consumer.fnName))
+      classify : UOpNode -> ST s (Maybe (RoutedExit rows env sid prod consumer.fnId))
       classify ret = case (ret.instr, ret.src) of
-        (InstTailCall nm, args) => if nm == prod.fnName then pure (case acycDec of
+        (InstTailCall nm, args) => if nm == prod.fnId then pure (case acycDec of
             IsTrue _ => if prodDesc && length args == length pRoot.args then Just (ToSelf ret args) else Nothing
             IsFalse _ => Nothing)
           else maybe (pure Nothing) (\box => map (map (ToWorker ret)) (openPay box 1)) (tailBox ret)
@@ -330,7 +330,7 @@ fuseExitsST {sid} prod consumer sp openPay tailBox needWorker regWorker = do
           Just pay <- openPay n (fromMaybe 0 (SM.lookup v uMap)) | Nothing => pure Nothing
           pure $ case (sp, pay) of
             (FoldSplit _ _ _ _ _ (MkFoldWitness _ cov), MkPayload cid (f0 :: frest) cOk conOk) =>
-              case mapMaybe (\(i, u) => SM.lookup u nMap >>= (\nd => if nd.instr == InstCall prod.fnName then Just (i, nd) else Nothing)) (zip [0 .. length (f0 :: frest)] (map Builtin.snd (f0 :: frest))) of
+              case mapMaybe (\(i, u) => SM.lookup u nMap >>= (\nd => if nd.instr == InstCall prod.fnId then Just (i, nd) else Nothing)) (zip [0 .. length (f0 :: frest)] (map Builtin.snd (f0 :: frest))) of
                 [] => Just (ToWorker ret pay)
                 [(recIdx, rc)] => do
                   AtStep (MkStep armR arf _ rowOk subs ns rgns stDec) <- lookupRec 0 cid cov
@@ -339,7 +339,7 @@ fuseExitsST {sid} prod consumer sp openPay tailBox needWorker regWorker = do
                     (True, IsTrue ac, IsTrue pOk, _) => Just (ByPureProd ac pOk)
                     (True, IsTrue ac, _, IsTrue sOk) => Just (ByPureStep ac sOk)
                     _ => Nothing
-                  if arf == recIdx && fromMaybe 0 (SM.lookup rc.nodeId uMap) == 1 && n.home == ret.home && rc.home == n.home && length rc.src == length pRoot.args && postSelfOk prod.fnName nMap rc.nodeId n.nodeId False False homeR.stmts
+                  if arf == recIdx && fromMaybe 0 (SM.lookup rc.nodeId uMap) == 1 && n.home == ret.home && rc.home == n.home && length rc.src == length pRoot.args && postSelfOk prod.fnId nMap rc.nodeId n.nodeId False False homeR.stmts
                     then Just (ToStep ret rc.nodeId rc.src n.nodeId armR conOk (MkPeelPlan (map (\(u, Element fi inB) => (u, indexLT (map Builtin.snd (f0 :: frest)) fi (replace {p = LT fi} (sym (freshLenEq (f0 :: frest) cOk rowOk)) inB))) subs) ns rgns) law) else Nothing
                 _ => Nothing
             _ => Just (ToWorker ret pay)
@@ -355,22 +355,22 @@ fuseExitsST {sid} prod consumer sp openPay tailBox needWorker regWorker = do
       (bIds, aIds) = (map argId bArgs, map argId aArgs)
       mkCall = \tm, dst, argv => (mkTermNode tm.nodeId tm.home argv (InstTailCall dst)).node
   Just wRows <- mapStrictST (\case
-    ToWorker tm pay => map (map (\tgt => Just (tm.nodeId, mkCall tm tgt.name (bIds ++ Builtin.snd (payloadParts pay) ++ aIds)))) (needWorker (plugSplit sp pay) rt)
+    ToWorker tm pay => map (map (\tgt => Just (tm.nodeId, mkCall tm tgt.self (bIds ++ Builtin.snd (payloadParts pay) ++ aIds)))) (needWorker (plugSplit sp pay) rt)
     _ => pure (Just Nothing)) exits | Nothing => pure Nothing
   map (map (\(w, body) => (w, body, if st > 0 then FusedSpine else RoutedExits))) . regWorker $ \w => do
     let (edits, drops) = foldl (\(ed, dp), ex => case ex of
           ToWorker _ _ => (ed, dp)
-          ToSelf tm ra => (SM.insert tm.nodeId (mkCall tm w.name (ra ++ bIds ++ aIds)) ed, dp)
-          ToStep tm rc _ c _ _ _ _ => (SM.insert tm.nodeId (mkCall tm consumer.fnName (bIds ++ [c] ++ aIds)) ed, SM.insert rc () (SM.insert c () dp))) (SM.fromList (mapMaybe id wRows), the (UMap ()) SM.empty) exits
-        g0 = MkFnGraph w.name consumer.retTy prod.root (map (\n => fromMaybe n (SM.lookup n.nodeId edits)) prod.nodes) (replaceRegion ({ args $= (++ (bArgs ++ aArgs)) } pRoot) prod.regions)
+          ToSelf tm ra => (SM.insert tm.nodeId (mkCall tm w.self (ra ++ bIds ++ aIds)) ed, dp)
+          ToStep tm rc _ c _ _ _ _ => (SM.insert tm.nodeId (mkCall tm consumer.fnId (bIds ++ [c] ++ aIds)) ed, SM.insert rc () (SM.insert c () dp))) (SM.fromList (mapMaybe id wRows), the (UMap ()) SM.empty) exits
+        g0 = MkFnGraph w.self w.name consumer.retTy prod.root (map (\n => fromMaybe n (SM.lookup n.nodeId edits)) prod.nodes) (replaceRegion ({ args $= (++ (bArgs ++ aArgs)) } pRoot) prod.regions)
     ifST (st == 0) (pure (Right (dceFn g0))) $ do
       ix <- indexBody g0
       Right rts <- mapCheckedST (\case
         ToStep tm _ ra _ armR _ pl _ => do
           Just site <- indexedNode ix tm.nodeId | Nothing => pure (Left (ErrMissingNode tm.nodeId))
           Just edit <- spliceAt ix consumer site armR (Just pl) | Nothing => pure (Left (ErrBadJumpTarget site.home armR))
-          publish ix edit >> pure (Right (mapMaybe (\n => if n.instr == InstTailCall consumer.fnName then Just (n.nodeId, ra) else Nothing) (additions edit)))
+          publish ix edit >> pure (Right (mapMaybe (\n => if n.instr == InstTailCall consumer.fnId then Just (n.nodeId, ra) else Nothing) (additions edit)))
         _ => pure (Right [])) exits | Left err => pure (Left err)
       g1 <- readBody ix g0
       let retarget = SM.fromList (concat rts)
-      pure (Right (dceFn ({ nodes := mapMaybe (\nd => if isJust (SM.lookup nd.nodeId drops) then Nothing else Just (maybe nd (\ra => mkCall nd w.name (ra ++ removeAt slotIdx nd.src)) (SM.lookup nd.nodeId retarget))) g1.nodes, regions := map (\r => retainBindings r (filter (\u => isNothing (SM.lookup u drops)) r.stmts)) g1.regions } g1)))
+      pure (Right (dceFn ({ nodes := mapMaybe (\nd => if isJust (SM.lookup nd.nodeId drops) then Nothing else Just (maybe nd (\ra => mkCall nd w.self (ra ++ removeAt slotIdx nd.src)) (SM.lookup nd.nodeId retarget))) g1.nodes, regions := map (\r => retainBindings r (filter (\u => isNothing (SM.lookup u drops)) r.stmts)) g1.regions } g1)))

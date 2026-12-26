@@ -8,7 +8,6 @@ import Algebra
 import Libraries.Data.IntMap
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
-import Libraries.Data.StringMap
 import Core.Case.CaseTree
 import Core.Context
 import Core.Core
@@ -21,6 +20,7 @@ import Core.TT.Primitive
 import Core.TT.Term
 import Core.TT.Term.Subst
 import Data.List
+import Data.SortedMap
 import Front.Builder
 import Front.Diag
 import Front.Lower.Audit
@@ -733,7 +733,7 @@ mutual
             let (Ref _ Func n, supplied) = unwindApp action | _ => ordinary
             True <- pure (info.retTy == innerTy) | _ => ordinary
             st <- get LSt
-            Just RunAction <- pure (StringMap.lookup info.mangledName st.actionFlows) | _ => ordinary
+            Just RunAction <- pure (SortedMap.lookup info.fnId st.actionFlows) | _ => ordinary
             name <- toFullNames n
             Just (FnHook hook) <- pure (classifyKnownFn name) | _ => ordinary
             True <- pure (isDirectPrimIOHook hook) | _ => ordinary
@@ -742,7 +742,7 @@ mutual
           ([RtExpr env action, RtExpr scope (TDelay _ _ ty next)], [(_, Owned), (_, Owned)]) => do
             True <- pure (info.retTy == innerTy) | _ => ordinary
             st <- get LSt
-            Just RunThen <- pure (StringMap.lookup info.mangledName st.actionFlows) | _ => ordinary
+            Just RunThen <- pure (SortedMap.lookup info.fnId st.actionFlows) | _ => ordinary
             True <- isUnitStateAction (substStaticEnv scope ty) | _ => ordinary
             bindL (lowerExecMode DestExpr cb loc env action TUnit b0) $ \(_,b1) =>
               lowerExecMode m cb loc scope next innerTy b1
@@ -906,25 +906,15 @@ mutual
                          (UOpId -> LocalEnv vars -> FnBuilder -> Core (Either FrontErr RegionEnd)) ->
                          FnBuilder -> LowerM (UOpId, FnBuilder)
   emitExecBranchHelper fc lenv freeSet scrutUid scrutTy innerTy buildBranch b0 = do
-    st <- get LSt
-    let fnIdx = st.nextFn
-        nm = "__io_br__f" ++ show fnIdx
-        (caps, captured) = prepCaptures freeSet lenv
-        params = (scrutTy, Owned) :: map (\(_, ty) => (ty, Owned)) captured
-        fnInfo = MkFnInfo fnIdx nm params innerTy
-    put LSt ({ nextFn := S fnIdx } st)
-    let (pIds, hb0) = initFnBuilder nm params innerTy
+    let (caps, captured) = prepCaptures freeSet lenv
+    fnInfo <- newFn "__io_br" ((scrutTy, Owned) :: map (\(_, ty) => (ty, Owned)) captured) innerTy
+    let (pIds, hb0) = initFnBuilder fnInfo
     case pIds of
       (scrutP :: capParams) =>
         let hEnv = remapCapsEnv caps capParams lenv in
         bindL (buildBranch scrutP hEnv hb0) $ \end@(_, hbEnd) =>
         bindL (finishRootM end) $ \fg => do
-          let key : Int = cast fnIdx
-              recordSites : IntMap Sites -> IntMap Sites
-              recordSites = case sitesFor hbEnd of
-                []    => IntMap.delete key
-                sites => IntMap.insert key sites
-          update LSt ({ fnGraphs $= IntMap.insert key fg, premiseSites $= recordSites })
+          update LSt (installBody hbEnd fg)
           pure (emitCall (fcToLoc fc) fnInfo (scrutUid :: map fst captured) b0)
       _ => failE (ErrInternal nm Misfit)
 

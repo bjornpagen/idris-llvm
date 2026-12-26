@@ -27,11 +27,11 @@ Eq Origin where
 
 public export
 Sites : Type
-Sites = List (String, UOpId, Origin)
+Sites = List (FnId, UOpId, Origin)
 
 -- Nothing represents the result of a function, not any particular return.
 Vertex : Type
-Vertex = (String, Maybe UOpId)
+Vertex = (FnId, Maybe UOpId)
 
 -- Stored content does not justify an array's extent. An element recovers
 -- its own evidence only when it is loaded.
@@ -46,9 +46,9 @@ link a b = insertWith (++) a [Copy b]
 -- Index only call boundaries up front. When different invocations share a
 -- body, an origin from just one of them cannot identify its failing check.
 Callers : Type
-Callers = SortedMap String (List Vertex)
+Callers = SortedMap FnId (List Vertex)
 
-calls : Callers -> (String, FnGraph) -> Callers
+calls : Callers -> (FnId, FnGraph) -> Callers
 calls initial (fn, fg) = foldl visit initial fg.nodes
   where
     visit : Callers -> UOpNode -> Callers
@@ -60,10 +60,10 @@ calls initial (fn, fg) = foldl visit initial fg.nodes
 -- A backedge via a chain of single-caller functions, including generated
 -- case blocks, is part of the original invocation.
 covering
-shared : Callers -> String -> List Vertex -> Bool
+shared : Callers -> FnId -> List Vertex -> Bool
 shared callers target = scan False
   where
-    back : SortedSet String -> String -> Bool
+    back : SortedSet FnId -> FnId -> Bool
     back seen fn =
       if fn == target then True else if Seen.contains fn seen then False else
         case lookup fn callers of
@@ -78,7 +78,7 @@ shared callers target = scan False
 -- Follow operands and terminal decisions. A nested switch can witness a
 -- failed premise even when the excluding test was on an outer scrutinee.
 covering
-routes : Callers -> SortedMap String RegionNode -> String -> FnGraph -> Edges -> Edges
+routes : Callers -> SortedMap FnId RegionNode -> FnId -> FnGraph -> Edges -> Edges
 routes callers roots fn fg start =
   let regions = fromList (map (\r => (r.rgnId, r)) fg.regions)
       extents = foldDefinitions (\s, u, t => if hasStoredExtent t then Seen.insert u s else s) Seen.empty fg
@@ -92,12 +92,12 @@ routes callers roots fn fg start =
     send : List UOpId -> Route -> Edges -> Edges
     send ids route table = foldl (\acc, u => insertWith (++) (here u) [route] acc) table ids
 
-    forward : List UOpId -> String -> List UOpId -> Edges -> Edges
+    forward : List UOpId -> FnId -> List UOpId -> Edges -> Edges
     forward (x :: xs) target (p :: ps) acc =
       forward xs target ps (link (here x) (target, Just p) acc)
     forward _ _ _ acc = acc
 
-    entry : String -> Maybe RegionNode
+    entry : FnId -> Maybe RegionNode
     entry target = case lookup target callers of
       Just paths@(_ :: _ :: _) => if shared callers target paths then Nothing else lookup target roots
       _ => lookup target roots
@@ -159,8 +159,8 @@ step _ (LoadFrom _) = Nothing
 
 -- Local use edges exist only for functions whose operands can be reached.
 covering
-follow : Callers -> SortedMap String RegionNode -> SortedMap String FnGraph ->
-         Edges -> Marks -> List (Vertex, Maybe Origin) -> (Marks, SortedMap String FnGraph)
+follow : Callers -> SortedMap FnId RegionNode -> SortedMap FnId FnGraph ->
+         Edges -> Marks -> List (Vertex, Maybe Origin) -> (Marks, SortedMap FnId FnGraph)
 follow _ _ pending _ visited [] = (visited, pending)
 follow callers roots pending edges visited ((u@(fn, _), incoming) :: todo) =
   case lookup fn pending of
@@ -176,7 +176,7 @@ follow callers roots pending edges visited ((u@(fn, _), incoming) :: todo) =
 
 -- A hash-consed numeral may also be used outside the conversion that
 -- supplied the proof. In that case no origin describes the value itself.
-source : SortedMap String FnGraph -> (String, UOpId, Origin) -> Maybe (Vertex, Maybe Origin)
+source : SortedMap FnId FnGraph -> (FnId, UOpId, Origin) -> Maybe (Vertex, Maybe Origin)
 source table (i, u, loc) =
   let site = Just ((i, Just u), Just loc)
    in case loc of
@@ -192,7 +192,7 @@ source table (i, u, loc) =
              _ => site
            _ => site
 
-annotate : Marks -> String -> FnGraph -> FnGraph
+annotate : Marks -> FnId -> FnGraph -> FnGraph
 annotate marks fn = { nodes $= map adjust }
   where
     mark : UOpId -> Maybe Origin
@@ -219,7 +219,7 @@ export covering
 attribute : Sites -> List FnGraph -> List FnGraph
 attribute [] fns = fns
 attribute sites fns =
-  let indexed = map (\f => (f.fnName, f)) fns
+  let indexed = map (\f => (f.fnId, f)) fns
       roots = fromList (mapMaybe (\(i, f) => (\r => (i, r)) <$> find ((== f.root) . rgnId) f.regions) indexed)
       table = fromList indexed
       sources = mapMaybe (source table) sites

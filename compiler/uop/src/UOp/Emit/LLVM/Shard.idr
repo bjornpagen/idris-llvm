@@ -131,7 +131,7 @@ eachReleaseTarget lays si visit = whenST (si.maxCellBytes > 0) $
   forEachST si.ctors (\cl => forEachST (ctorFields cl) (\slot =>
     whenST (managedSlot lays slot) (forEachST (releaseTargets lays slot.ty) visit)))
 
-data ShardJob = EmitFn Nat Nat | EmitReleases ReleaseGroup
+data ShardJob = EmitFn FnId Nat | EmitReleases ReleaseGroup
 
 jobWeight : ShardJob -> Nat
 jobWeight (EmitFn _ w) = w
@@ -142,9 +142,9 @@ record CguShard where
   constructor MkCguShard
   shardIdx      : Nat
   role          : ShardRole
-  fnEntries     : List (Nat, FnGraph)
+  fnEntries     : List FnGraph
   releases      : List ReleaseGroup
-  externCallees : List Nat
+  externCallees : List FnId
 
 export
 data ShardPlan : (0 m : UIRModule) -> (0 lays : LayoutTable) -> Type where
@@ -154,61 +154,51 @@ export
 codeUnits : ShardPlan m lays -> List CguShard
 codeUnits (Partition units) = units
 
-zipFnIdx : Nat -> List FnGraph -> List (Nat, FnGraph)
-zipFnIdx _ []        = []
-zipFnIdx i (f :: fs) = (i, f) :: zipFnIdx (S i) fs
-
 -- What the partition reads of one function: its price, whether it stays with the
--- entry, and the ordinals it calls.
+-- entry, and the functions it calls.
 record FnRow where
   constructor MkFnRow
   weight : Nat
   pinned : Bool
-  callees : List Nat
+  callees : List FnId
 
 -- Static cells belong to the entry unit, and so does every function which fills
 -- one. Under a loaded profile, hot functions also co-locate there so LLVM
 -- optimizes hot caller/callee pairs intra-CGU and lays hot code contiguously.
-fnRow : ProfileHints -> String -> StrMap Nat -> FnGraph -> FnRow
-fnRow prof entry ordinals g =
-  foldl step (MkFnRow (S (4 * length g.regions)) (g.fnName == entry || fnHotness prof g.fnName == HotHint) []) g.nodes
+fnRow : ProfileHints -> FnId -> FnGraph -> FnRow
+fnRow prof entry g =
+  foldl step (MkFnRow (S (4 * length g.regions)) (g.fnId == entry || fnHotness prof g.fnName == HotHint) []) g.nodes
   where
-    call : String -> FnRow -> FnRow
-    call nm r = maybe r (\i => { callees $= (i ::) } r) (smLookup nm ordinals)
-
     step : FnRow -> UOpNode -> FnRow
-    step r nd = let next = { weight $= S } r in case nd.instr of
-      InstCall nm => call nm next
-      InstTailCall nm => call nm next
+    step r nd = let next = { weight $= S, callees $= maybe id ((::) . (.callee)) (directCall nd) } r in case nd.instr of
       InstAlloc AllocCaf => { pinned := True } next
       _ => next
 
 -- Callees come before their callers, next to the last of them. A run of this order
 -- cuts few calls, and seldom parts a function from its only caller.
-callOrder : STIdTable Nat s FnRow -> List Nat -> ST s (List Nat)
-callOrder rows roots = do
-  let n = idTableCap rows
-  seen <- newSTBitSet n
-  order <- newSTVec n
-  let visit : Nat -> Nat -> ST s ()
+callOrder : Bound Functions -> FnFacts FnRow -> List FnId -> ST s (List FnId)
+callOrder end rows roots = do
+  seen <- newSTBitSet end
+  order <- newSTVec end.size
+  let visit : Nat -> FnId -> ST s ()
       visit Z _ = pure ()
       visit (S depth) i = unlessST !(testBitST seen i) $ do
         setBitST seen i
-        whenJustST !(readIdTable rows i) (\r => forEachST r.callees (visit depth))
+        forEachST (factAt rows i).callees (visit depth)
         ignore (pushSTVec order i)
-  forEachST roots (visit (S n))
+  forEachST roots (visit (S end.size))
   toListSTVec order
 
 -- Each unit takes one run of the jobs. It ends with its share of the weight, or
 -- when every later unit needs one of the jobs left.
-assign : STIdTable Nat s Nat -> STIdTable Nat s (List ReleaseGroup) -> (whole, unit, before, left : Nat) ->
+assign : STVec s (FnId, Nat) -> STIdTable Nat s (List ReleaseGroup) -> (whole, unit, before, left : Nat) ->
          List ShardJob -> ST s ()
 assign _ _ _ _ _ _ [] = pure ()
 assign owners helpers whole unit before left (job :: js) = do
   let units = idTableCap helpers
       here = if units * before >= whole * S unit || units >= S unit + left then S unit else unit
   case job of
-    EmitFn i _ => writeIdTable owners i here
+    EmitFn fn _ => ignore (pushSTVec owners (fn, here))
     EmitReleases g => modifyIdTable helpers here (g ::)
   assign owners helpers whole here (before + jobWeight job) (pred left) js
 
@@ -216,7 +206,7 @@ assign owners helpers whole unit before left (job :: js) = do
 
 export
 singleUnit : UIRModule -> List ReleaseGroup -> CguShard
-singleUnit uir helpers = MkCguShard 0 ShardSingle (zipFnIdx 0 uir.fns) helpers []
+singleUnit uir helpers = MkCguShard 0 ShardSingle uir.fns helpers []
 
 ||| Empty leaf shards are eliminated by construction so every shard in the plan
 ||| is non-empty (except for an empty 0-function module, which yields 1 `ShardSingle`).
@@ -228,31 +218,26 @@ partitionModuleWithProfile prof uir lays helpers reqK =
        then Partition [singleUnit uir helpers]
        else
          runST (\s => do
-           let entries = zipFnIdx 0 uir.fns
-               nFns = length entries
-               ordinals = foldl (\m, (i, g) => smInsert g.fnName i m) smEmpty entries
-           rows <- fromPairsIdTable {s} nFns (MkFnRow 0 False []) (map (map (fnRow prof uir.entryName ordinals)) entries)
-           order <- callOrder rows (toList (smLookup uir.entryName ordinals) ++ map fst entries)
-           priced <- mapListST (\i => (i,) <$> readIdTableOr rows i (MkFnRow 0 True [])) order
-           let (kept, free) = partition (\(_, r) => r.pinned) priced
+           let rows = factsFrom (MkFnRow 0 True []) uir.nextFn (map (\g => (g.fnId, fnRow prof uir.entry g)) uir.fns)
+           order <- callOrder uir.nextFn rows (uir.entry :: map (.fnId) uir.fns)
+           let (kept, free) = partition (\(_, r) => r.pinned) (map (\fn => (fn, factAt rows fn)) order)
                jobs = map EmitReleases helpers ++ map (\(i, r) => EmitFn i r.weight) free
                first = foldl (\w, (_, r) => w + r.weight) 0 kept
-           owners <- newSTIdTable {s} nFns (the Nat 0)
+           owners <- newSTVec {s} uir.nextFn.size
            unitHelpers <- newSTIdTable {s} reqK (the (List ReleaseGroup) [])
            assign owners unitHelpers (foldl (\w, job => w + jobWeight job) first jobs) 0 first (length jobs) jobs
-           unitFns <- newSTIdTable {s} reqK (the (List (Nat, FnGraph)) [])
-           forEachST (reverse entries) (\(i, g) => do
-             b <- readIdTableOr owners i 0
-             modifyIdTable unitFns b ((i, g) ::))
-           seen <- newSTBitSet {s} nFns
+           owner <- factsFrom 0 uir.nextFn <$> toListSTVec owners
+           unitFns <- newSTIdTable {s} reqK (the (List FnGraph) [])
+           forEachST (reverse uir.fns) (\g => modifyIdTable unitFns (factAt owner g.fnId) (g ::))
+           seen <- newSTBitSet {s} uir.nextFn
            units <- newSTVec {s} reqK
            forRangeST 0 reqK (\b => do
              es <- readIdTableOr unitFns b []
              defs <- readIdTableOr unitHelpers b []
              whenST (b == 0 || not (isNil es && isNil defs)) $ do
                clearAllST seen
-               forEachST es (\(i, _) => whenJustST !(readIdTable rows i) (\r => forEachST r.callees (\c =>
-                 whenST (!(readIdTableOr owners c 0) /= b) (setBitST seen c))))
+               forEachST es (\g => forEachST (factAt rows g.fnId).callees (\c =>
+                 whenST (factAt owner c /= b) (setBitST seen c)))
                calls <- newSTVec 16
                forEachBitST seen (\c => ignore (pushSTVec calls c))
                sid <- lenSTVec units

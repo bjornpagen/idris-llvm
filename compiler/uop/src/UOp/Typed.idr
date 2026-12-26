@@ -650,6 +650,7 @@ data Region : (0 tenv : TypeEnv) ->
 public export
 record TypedFn (0 tenv : TypeEnv) (0 sigs : List FnSig) (0 cenv : ClosEnv) (ph : Phase) where
   constructor MkTypedFn
+  fnId   : FnId
   fnName : String
   params : List (Ty, OwnershipMode)
   retTy  : Ty

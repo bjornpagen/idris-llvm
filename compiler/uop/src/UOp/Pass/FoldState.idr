@@ -23,7 +23,7 @@ record Child where
   constructor Inspect
   value : UOpId
   position : Nat
-  observer : String
+  observer : FnId
   domain : Nat
 
 public export
@@ -89,8 +89,8 @@ observeArm g fetch sid cid types arg arm = do
     InstReturn => do
       paid <- need state [v]
       pure (v, paid)
-    InstTailCall name => do
-      paid <- recur state name end.nodeId v
+    InstTailCall fn => do
+      paid <- recur state fn end.nodeId v
       pure (end.nodeId, paid)
     _ => Nothing
   pure (Observe final.fields final.calls (reverse final.rev) out)
@@ -103,10 +103,10 @@ observeArm g fetch sid cid types arg arm = do
       guard (ty == n.ty)
       pure (i, ty)
 
-    recur : Cursor -> String -> UOpId -> UOpId -> Maybe Cursor
-    recur state name u v = do
+    recur : Cursor -> FnId -> UOpId -> UOpId -> Maybe Cursor
+    recur state fn u v = do
       (i, TSum t) <- fetch v >>= project | _ => Nothing
-      pure (bindValue u ({calls $= (Inspect u i name t ::)} state))
+      pure (bindValue u ({calls $= (Inspect u i fn t ::)} state))
 
     recordValue : UOpNode -> Cursor -> Either () Cursor
     recordValue n st =
@@ -127,9 +127,9 @@ observeArm g fetch sid cid types arg arm = do
         (InstField {}, _) => do
           (i, t) <- project n
           pure (if plain t then bindValue u ({fields $= ((u,i) ::)} st) else st)
-        (InstCall name, [v]) => do
+        (InstCall fn, [v]) => do
           guard (n.ty == g.retTy)
-          recur st name u v
+          recur st fn u v
         (InstExtCall _, _) => do
           guard (isJust (classifyAccumComb n g.retTy))
           before <- need st n.src

@@ -2,7 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Universal structural round-trip and converse-canonicality proofs for the
 ||| canonical binary `.uir` wire format (`UOp.Wire`), culminating in
-||| `wireFnRoundtrip`, `wireModuleRoundtrip`, and `decodeFieldsCanon`.
+||| `wireModuleRoundtrip` and `decodeFieldsCanon`.
 module UOp.WireProofs
 
 import Control.WellFounded
@@ -14,6 +14,8 @@ import Decidable.Equality
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
+import UOp.HashName
+import UOp.Id.Numbered
 import UOp.Op
 import UOp.Proofs
 import UOp.Typed
@@ -444,9 +446,35 @@ stepRoundtrip (MkScalarStep _ _ (ReduceFMax {flt = AFBF16})) = Refl
 stepRoundtrip (MkScalarStep _ _ (ReduceFMax {flt = AFF32})) = Refl
 stepRoundtrip (MkScalarStep _ _ (ReduceFMax {flt = AFF64})) = Refl
 
+-- What a computation answered, with the proof that it did.
+evident : (m : Either e a) -> Either e (x : a ** Proven (m = Right x))
+evident (Left err) = Left err
+evident (Right x)  = Right (x ** Because Refl)
+
+namedRoundtrip : (names : FnNames) -> (name : _) -> (fn : FnId) ->
+                 Either WireError (Reads (const (encodeString name)) (decodeFnRef (Just names)) fn)
+namedRoundtrip names name fn = do
+  text <- wireStringRoundtrip name
+  (at ** Because found) <- evident (mapFst ErrNodeRead (functionNamed names name))
+  Because same <- agree (ErrUnwritableFunction fn) at fn
+  Right (Back (\rest => rewrite back text rest in rewrite found in rewrite same in Refl))
+
 public export
-instructionRoundtrip : (ins : Instruction) ->
-                       Either WireError (Reads Wire.encodeFields (decodeFields (instructionOp ins)) ins)
+wireFnRefRoundtrip : (bodies : Bodies) -> (names : FnNames) -> (fn : FnId) ->
+                     Either WireError (Reads (encodeFnRef bodies) (decodeFnRef (Just names)) fn)
+wireFnRefRoundtrip bodies names fn = do
+  (f ** Because written) <- labelled
+  ref <- namedRoundtrip names f.fnName fn
+  Right (Back (\rest => rewrite written in back ref rest))
+  where
+    labelled : Either WireError (f : FnGraph ** Proven (encodeFnRef bodies fn = encodeString f.fnName))
+    labelled with (factAt bodies fn)
+      _ | Nothing = Left (ErrUnwritableFunction fn)
+      _ | Just f  = Right (f ** Because Refl)
+
+public export
+instructionRoundtrip : {bodies : Bodies} -> {names : FnNames} -> (ins : Instruction) ->
+                       Either WireError (Reads (encodeFields {bodies}) (decodeFields (Just names) (instructionOp ins)) ins)
 instructionRoundtrip InstWhere      = Right (Back (\_ => Refl))
 instructionRoundtrip InstTag        = Right (Back (\_ => Refl))
 instructionRoundtrip InstApply      = Right (Back (\_ => Refl))
@@ -474,12 +502,12 @@ instructionRoundtrip (InstGuard g c l) = do
 instructionRoundtrip (InstCrash c l) = do
   loc <- wireLocRoundtrip l
   Right (Back (\rest => rewrite wireCrashRoundtrip c in rewrite back loc rest in Refl))
-instructionRoundtrip (InstCall nm) = do
-  name <- wireStringRoundtrip nm
-  Right (Back (\rest => rewrite back name rest in Refl))
-instructionRoundtrip (InstTailCall nm) = do
-  name <- wireStringRoundtrip nm
-  Right (Back (\rest => rewrite back name rest in Refl))
+instructionRoundtrip (InstCall fn) = do
+  callee <- wireFnRefRoundtrip bodies names fn
+  Right (Back (\rest => rewrite back callee rest in Refl))
+instructionRoundtrip (InstTailCall fn) = do
+  callee <- wireFnRefRoundtrip bodies names fn
+  Right (Back (\rest => rewrite back callee rest in Refl))
 instructionRoundtrip (InstExtCall (BuiltinCall s)) = Right (Back (\_ => rewrite symCodeRoundtrip s in Refl))
 instructionRoundtrip (InstExtCall (RustCall key)) = do
   name <- wireStringRoundtrip key
@@ -542,22 +570,23 @@ instructionRoundtrip (InstExchange sc ch) = Right (Back (\_ =>
 instructionRoundtrip (InstShuffle sm) = Right (Back (\_ => rewrite wireShuffleRoundtrip sm in Refl))
 
 0 resultLaw : (nd : UOpNode) -> Reads Wire.encodeTy Wire.decodeTy nd.ty ->
-              (rest : List Bits8) -> decodeResult nd.instr (encodeResult nd ++ rest) = Right (nd.ty, rest)
+              (rest : List Bits8) -> decodeResult (intrinsicResult nd.instr) (encodeResult nd ++ rest) = Right (nd.ty, rest)
 resultLaw nd law rest with (intrinsicResult nd.instr) proof known
   _ | Nothing = back law rest
   _ | Just t  = cong (\x => Right (x, rest)) (trans (sym (cong (pick nd.ty) known)) (fixedTy nd))
 
 public export
-wireNodeRoundtrip : (nd : UOpNode) -> Either WireError (Reads Wire.encodeNode Wire.decodeNode nd)
-wireNodeRoundtrip nd = do
+wireNodeRoundtrip : (bodies : Bodies) -> (names : FnNames) -> (nd : UOpNode) ->
+                    Either WireError (Reads (encodeNode bodies) (decodeNode (Just names)) nd)
+wireNodeRoundtrip bodies names nd = do
   srcs <- wireListRoundtrip idReads nd.src
-  fields <- instructionRoundtrip nd.instr
+  fields <- instructionRoundtrip {bodies} {names} nd.instr
   ty <- wireTyRoundtrip nd.ty
   Right (Back (\rest =>
-    rewrite ahead (ident nd.nodeId) (opCode nd.op :: (encodeId nd.home ++ encodeList encodeId nd.src ++ encodeFields nd.instr ++ encodeResult nd)) rest in
+    rewrite ahead (ident nd.nodeId) (opCode nd.op :: (encodeId nd.home ++ encodeList encodeId nd.src ++ encodeFields {bodies} nd.instr ++ encodeResult nd)) rest in
     rewrite opCodeRoundtrip nd.op in
-    rewrite ahead (ident nd.home) (encodeList encodeId nd.src ++ encodeFields nd.instr ++ encodeResult nd) rest in
-    rewrite ahead srcs (encodeFields nd.instr ++ encodeResult nd) rest in
+    rewrite ahead (ident nd.home) (encodeList encodeId nd.src ++ encodeFields {bodies} nd.instr ++ encodeResult nd) rest in
+    rewrite ahead srcs (encodeFields {bodies} nd.instr ++ encodeResult nd) rest in
     rewrite ahead fields (encodeResult nd) rest in
     rewrite resultLaw nd ty rest in
     rewrite allocatedReadback nd in Refl))
@@ -601,41 +630,124 @@ wireRegionRoundtrip (MkRegionNode rid par knd args decls ss tm) = do
     rewrite ahead stmts (encodeId tm) rest in
     rewrite decodeIdLaw tm rest in Refl))
 
+-- The reading for names alone finds the names that the second reading does
+
+||| Where `m` answers, so does `n`: `key` finds the same in both, and as much is left.
+data Follows : (a -> k) -> Either e (a, r) -> Either e (a, r) -> Type where
+  Stops : Follows key (Left err) n
+  Goes  : {0 a, k : Type} -> {0 key : a -> k} -> {0 x, y : a} -> (0 same : key x = key y) ->
+          Follows key (Right (x, rest)) (Right (y, rest))
+
+0 itself : (m : Either e (a, r)) -> Follows key m m
+itself (Left _)       = Stops
+itself (Right (_, _)) = Goes Refl
+
+0 together : (m : Either e b) -> ((x : b) -> Follows key (f x) (g x)) -> Follows key (bindE m f) (bindE m g)
+together (Left _)  _ = Stops
+together (Right x) k = k x
+
+0 onward : {0 key : a -> k} -> Follows key m n ->
+           ((x, y : a) -> (rest : r) -> key x = key y -> Follows to (f (x, rest)) (g (y, rest))) ->
+           Follows to (bindE m f) (bindE n g)
+onward Stops       _ = Stops
+onward (Goes same) k = k _ _ _ same
+
+0 nested : {0 key : a -> k} -> Follows key m n ->
+           ((x, y : a) -> (rest : r) -> key x = key y -> Follows to (bindE (f (x, rest)) h) (bindE (g (y, rest)) h)) ->
+           Follows to (bindE (bindE m f) h) (bindE (bindE n g) h)
+nested Stops       _ = Stops
+nested (Goes same) k = k _ _ _ same
+
+0 elemsFollow : {0 d, s : List Bits8 -> Either WireError (a, List Bits8)} -> ((bs : List Bits8) -> Follows key (d bs) (s bs)) ->
+                (n : _) -> (bs : List Bits8) -> Follows (map key) (decodeListElems d n bs) (decodeListElems s n bs)
+elemsFollow _ Z     _  = Goes Refl
+elemsFollow k (S n) bs =
+  onward (k bs) $ \_, _, rest, same =>
+  onward (elemsFollow k n rest) $ \_, _, _, more => Goes (cong2 (::) same more)
+
+0 refFollows : (names : FnNames) -> (bs : List Bits8) -> Follows (const ()) (decodeFnRef (Just names) bs) (decodeFnRef Nothing bs)
+refFollows names bs = together (decodeString bs) $ \(name, rest) => found (mapFst ErrNodeRead (functionNamed names name))
+  where
+    0 found : (m : Either WireError FnId) -> Follows (const ()) (bindE m (\fn => Right (fn, rest))) (Right (idAt 0, rest))
+    found (Left _)  = Stops
+    found (Right _) = Goes Refl
+
+-- No arity and no result type depends on which function is called.
+0 nodeFollows : (names : FnNames) -> (bs : List Bits8) -> Follows (const ()) (decodeNode (Just names) bs) (decodeNode Nothing bs)
+nodeFollows names bs =
+  together (decodeId bs) $ \(nid, r1) => together (decodeTag TagOp opFromCode r1) $ \(op, r2) =>
+  together (decodeId r2) $ \(hm, r3) => together (decodeList decodeId r3) $ \(srcs, r4) => fields nid hm srcs op r4
+  where
+    0 fields : (nid : UOpId) -> (hm : RegionId) -> (srcs : List UOpId) -> (op : Op) -> (bs : List Bits8) ->
+               Follows (const ()) (bindE (decodeFields (Just names) op bs) (finishNode nid hm srcs)) (bindE (decodeFields Nothing op bs) (finishNode nid hm srcs))
+    fields nid hm srcs op bs with (fieldsOf op bs)
+      _ | Plain got         = itself (bindE got (finishNode nid hm srcs))
+      _ | Refers DirectCall = nested (refFollows names bs) $ \_, _, rest, _ => together (decodeTy rest) $ \(_, _) => Goes Refl
+      _ | Refers TailCall   = nested (refFollows names bs) $ \_, _, _, _ => Goes Refl
+
+0 bodyFollows : (names : FnNames) -> (bs : List Bits8) -> Follows (.fnName) (decodeFnBody (Just names) bs) (decodeFnBody Nothing bs)
+bodyFollows names bs =
+  together (decodeString bs) $ \(nm, r1) => onward (refFollows names bs) $ \fn, guess, _, _ =>
+  together (decodeTy r1) $ \(rt, r2) => together (decodeId r2) $ \(root, r3) =>
+  onward (together (decodeNat r3) $ \(n, rest) => elemsFollow (nodeFollows names) n rest) $ \xs, ys, r4, _ =>
+  together (decodeList decodeRegion r4) $ \(rgs, _) =>
+  Goes {x = MkFnGraph fn nm rt root xs rgs} {y = MkFnGraph guess nm rt root ys rgs} Refl
+
+0 gone : {0 key : a -> k} -> Follows key m n -> m = Right (x, rest) -> (y ** (n = Right (y, rest), key x = key y))
+gone (Goes same) Refl = (_ ** (Refl, same))
+
 public export
-wireFnBodyRoundtrip : (fg : FnGraph) -> Either WireError (Reads Wire.encodeFnBody Wire.decodeFnBody fg)
-wireFnBodyRoundtrip (MkFnGraph nm rt root nds rgs) = do
+wireFnBodyRoundtrip : (bodies : Bodies) -> (names : FnNames) -> (fg : FnGraph) ->
+                      Either WireError (Reads (encodeFnBody bodies) (decodeFnBody (Just names)) fg)
+wireFnBodyRoundtrip bodies names (MkFnGraph fn nm rt root nds rgs) = do
   name <- wireStringRoundtrip nm
+  ref <- namedRoundtrip names nm fn
   ty <- wireTyRoundtrip rt
-  nodes <- wireListRoundtrip wireNodeRoundtrip nds
+  nodes <- wireListRoundtrip (wireNodeRoundtrip bodies names) nds
   regions <- wireListRoundtrip wireRegionRoundtrip rgs
   Right (Back (\rest =>
-    rewrite ahead name (encodeTy rt ++ encodeId root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest in
-    rewrite ahead ty (encodeId root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest in
-    rewrite ahead (ident root) (encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest in
+    rewrite ahead name (encodeTy rt ++ encodeId root ++ encodeList (encodeNode bodies) nds ++ encodeList encodeRegion rgs) rest in
+    rewrite ahead ref (encodeTy rt ++ encodeId root ++ encodeList (encodeNode bodies) nds ++ encodeList encodeRegion rgs) rest in
+    rewrite ahead ty (encodeId root ++ encodeList (encodeNode bodies) nds ++ encodeList encodeRegion rgs) rest in
+    rewrite ahead (ident root) (encodeList (encodeNode bodies) nds ++ encodeList encodeRegion rgs) rest in
     rewrite ahead nodes (encodeList encodeRegion rgs) rest in
     rewrite back regions rest in Refl))
 
+0 moduleReads : (entry : FnId) -> (named, rows : List Bits8) -> (fns : List FnGraph) ->
+                Reads (const named) (decodeFnRef (Just names)) entry ->
+                Reads (encodeList Wire.encodeSumDecl) (decodeList Wire.decodeSumDecl) sums ->
+                Reads (encodeList Wire.encodeClosSig) (decodeList Wire.decodeClosSig) closures ->
+                mapFst ErrNodeRead (nameTable (map (.fnName) fns)) = Right names ->
+                decodeListElems (decodeFnBody (Just names)) (length fns) rows = Right (fns, []) ->
+                decodeModule (Wire.uirModMagic ++ named ++ encodeList Wire.encodeSumDecl sums ++ encodeList Wire.encodeClosSig closures
+                              ++ encodeNat (length fns) ++ rows) = Right (MkUIRModule entry (boundAt (length fns)) sums closures fns)
+moduleReads {names} {sums} {closures} entry named rows fns first products families known read
+  with (gone (elemsFollow (bodyFollows names) (length fns) rows) read,
+        gone (refFollows names (named ++ encodeList encodeSumDecl sums ++ encodeList encodeClosSig closures ++ encodeNat (length fns) ++ rows)) (back first _))
+  _ | ((seen ** (skim, same)), (guess ** (open_, _))) =
+    rewrite open_ in
+    rewrite back products (encodeList encodeClosSig closures ++ encodeNat (length fns) ++ rows) in
+    rewrite back families (encodeNat (length fns) ++ rows) in
+    rewrite decodeNatLaw (length fns) rows in
+    rewrite skim in rewrite sym same in rewrite known in
+    rewrite back first (encodeList encodeSumDecl sums ++ encodeList encodeClosSig closures ++ encodeNat (length fns) ++ rows) in
+    rewrite read in Refl
+
+||| Only a module whose ids are the places of its functions is read back.
 ||| The node type supplies each reduction's accumulator when decoding.
 public export
-wireFnRoundtrip : (fg : FnGraph) -> Either WireError (Proven (decodeFn (encodeFn fg) = Right fg))
-wireFnRoundtrip fg = do
-  body <- wireFnBodyRoundtrip fg
-  Right (Because (rewrite sym (appendNilRightNeutral (encodeFnBody fg)) in rewrite back body [] in Refl))
-
-public export
 wireModuleRoundtrip : (m : UIRModule) -> Either WireError (Proven (decodeModule (encodeModule m) = Right m))
-wireModuleRoundtrip (MkUIRModule entry sums closures fns) = do
-  name <- wireStringRoundtrip entry
+wireModuleRoundtrip (MkUIRModule entry next sums closures fns) = do
   products <- wireListRoundtrip (wirePairRoundtrip natReads (wireListRoundtrip (wireListRoundtrip wireTyRoundtrip))) sums
   families <- wireListRoundtrip wireClosSigRoundtrip closures
-  Because bodies <- wireListElemsRoundtrip wireFnBodyRoundtrip fns
-  Right (Because (
-    rewrite back name (encodeList encodeSumDecl sums ++ encodeList encodeClosSig closures ++ encodeNat (length fns) ++ encodeListElems encodeFnBody fns) in
-    rewrite back products (encodeList encodeClosSig closures ++ encodeNat (length fns) ++ encodeListElems encodeFnBody fns) in
-    rewrite back families (encodeNat (length fns) ++ encodeListElems encodeFnBody fns) in
-    rewrite decodeNatLaw (length fns) (encodeListElems encodeFnBody fns) in
-    rewrite sym (appendNilRightNeutral (encodeListElems encodeFnBody fns)) in
-    rewrite bodies [] in Refl))
+  (names ** Because known) <- evident (mapFst ErrNodeRead (nameTable (map (.fnName) fns)))
+  Because rows <- wireListElemsRoundtrip (wireFnBodyRoundtrip (bodiesOf next fns) names) fns
+  first <- wireFnRefRoundtrip (bodiesOf next fns) names entry
+  Because size <- agree (ErrUnwritableFunction (idAt (length fns))) (length fns) next.size
+  Right (Because (trans
+    (moduleReads entry _ _ fns (Back (back first)) products families known
+      (replace {p = \bs => decodeListElems (decodeFnBody (Just names)) (length fns) bs = Right (fns, [])} (appendNilRightNeutral _) (rows [])))
+    (cong (\end => Right (MkUIRModule entry end sums closures fns)) (trans (cong boundAt size) (boundAtSize next)))))
 
 -- Converse canonicality: whatever a decoder answers is written back as the bytes it took
 
@@ -899,13 +1011,19 @@ scalarStepFields ac t step prf with (decideReduceTyping ac t)
   _ | Just ok = case prf of Refl => (Refl, Refl)
 
 public export
-WroteFields : Op -> List Bits8 -> (Instruction, List Bits8) -> Type
-WroteFields op bs (ins, rest) = (instructionOp ins = op, CanonInstr ins, encodeFields ins ++ rest = bs)
+WroteFields : Bodies -> Op -> List Bits8 -> (Instruction, List Bits8) -> Type
+WroteFields bodies op bs (ins, rest) = (instructionOp ins = op, CanonInstr ins, encodeFields {bodies} ins ++ rest = bs)
+
+||| Whatever a name is read as is written under that name.
+public export
+0 Inverse : Bodies -> Names -> Type
+Inverse bodies names = (bs : List Bits8) -> Yields (Wrote (encodeFnRef bodies) bs) (decodeFnRef names bs)
 
 ||| Full instruction-field converse canonicality across all 38 opcodes, connecting
 ||| every sub-enum `*FromCodeCanon` theorem, `symFromCodeCanon`, and `decodeAluOpCanon`.
 public export
-0 decodeFieldsCanon : (op : Op) -> (bs : List Bits8) -> Yields (WroteFields op bs) (decodeFields op bs)
+0 decodeFieldsCanon : {written : Inverse bodies names} -> (op : Op) -> (bs : List Bits8) ->
+                      Yields (WroteFields bodies op bs) (decodeFields names op bs)
 decodeFieldsCanon OpWhere      _ = Gave (Refl, (), Refl)
 decodeFieldsCanon OpTag        _ = Gave (Refl, (), Refl)
 decodeFieldsCanon OpApply      _ = Gave (Refl, (), Refl)
@@ -935,8 +1053,8 @@ decodeFieldsCanon OpGuard bs =
 decodeFieldsCanon OpCrash bs =
   andThen (decodeTagCanon crashCauseFromCodeCanon bs) $ \(_, r1), ec =>
   andThen (decodeLocCanon r1) $ \(_, _), el => Gave (Refl, (), tagged ec el)
-decodeFieldsCanon OpCall bs = andThen (decodeStringCanon bs) $ \(_, _), e => Gave (Refl, (), e)
-decodeFieldsCanon OpTailCall bs = andThen (decodeStringCanon bs) $ \(_, _), e => Gave (Refl, (), e)
+decodeFieldsCanon OpCall bs = andThen (written bs) $ \(_, _), e => Gave (Refl, (), e)
+decodeFieldsCanon OpTailCall bs = andThen (written bs) $ \(_, _), e => Gave (Refl, (), e)
 decodeFieldsCanon OpExtCall [] = Failed
 decodeFieldsCanon OpExtCall (tag :: r1) with (decEq tag 0)
   _ | Yes eq = andThen (decodeStringCanon r1) $ \(_, _), ek => Gave (Refl, (), cons (sym eq) ek)

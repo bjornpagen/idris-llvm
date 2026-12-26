@@ -78,12 +78,13 @@ narrowDispatchNameFor cid sub = "__idris_apply_clos_" ++ show cid ++ "_" ++ show
 public export
 record LambdaSite where
   constructor MkLambdaSite
-  fnIdx       : Nat
+  source      : FnId
   closId      : Nat
   depth       : Nat
   ctorId      : Nat
   lamNodeId   : UOpId
   bodyRgn     : RegionId
+  lifted      : FnId
   liftedName  : String
   capParams   : List (Ty, OwnershipMode)
 
@@ -94,6 +95,7 @@ record ResolvedFamily where
   constructor MkResolvedFamily
   closId        : Nat
   sumId         : Nat
+  dispatcher    : FnId
   dispatchName  : String
   sig           : ClosSig
   sites         : List LambdaSite

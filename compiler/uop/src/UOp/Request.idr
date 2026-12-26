@@ -118,21 +118,21 @@ replayed frame name body = rewrite frame in rewrite name in rewrite body in Refl
 
 -- A writer emits the header, then one function at a time.
 0 streamed : (hw : HwTarget) -> (source : String) -> (m : UIRModule) ->
-             encodeRequestHeader hw source m ++ encodeListElems Wire.encodeFnBody m.fns =
+             encodeRequestHeader hw source m ++ encodeListElems (encodeFnBody (moduleBodies m)) m.fns =
              Request.requestMagic ++ targetKey hw ++ encodeString source ++ encodeModule m
 streamed hw source m =
   cong (\key => requestMagic ++ concreteTargetCode (hwTargetId hw) :: key) $
   pushed (maybe [] (\p => [gpuProfileCode p]) (executionProfile (hwTargetId hw))) {bs = encodeString source ++ encodeModuleHeader m []} $
   pushed (encodeString source) {bs = encodeModuleHeader m []} $
   cong (uirModMagic ++) $
-  pushed (encodeString m.entryName) $ pushed (encodeList encodeSumDecl m.sums) $
+  pushed (encodeFnRef (moduleBodies m) m.entry) $ pushed (encodeList encodeSumDecl m.sums) $
   pushed (encodeList encodeClosSig m.closures) $ pushed (encodeNat (length m.fns)) Refl
 
 ||| A request written for this module is replayed as this module.
 public export
 Replays : HwTarget -> String -> UIRModule -> Type
 Replays hw source m =
-  decodeRequest hw (encodeRequestHeader hw source m ++ encodeListElems Wire.encodeFnBody m.fns) = admit source m
+  decodeRequest hw (encodeRequestHeader hw source m ++ encodeListElems (encodeFnBody (moduleBodies m)) m.fns) = admit source m
 
 export
 requestReads : (hw : HwTarget) -> (source : String) -> (m : UIRModule) -> Either WireError (Proven (Replays hw source m))

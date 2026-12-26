@@ -253,7 +253,7 @@ emitProgram tracer cli prof (MkBuildInputs tp imports bindings budget) src plann
                         && (cli.outputPath == "" || cli.outputPath == "-")
           progName    = if wantStdout then "a.out" else baseName cli.outputPath
           emitOpts    = MkLlvmEmitOptions tp cli.checkedRuntime cli.optimize
-                          isPtx cli.debugInfo progName imports prof
+                          isPtx cli.debugInfo progName imports prof (emissionRoles planned)
       plan <- tracePure tracer "llvm.partition_shards" "llvm"
                 [("fns", show (length mod.fns))]
                 (\() => partitionModuleWithProfile prof (emissionModule planned) (emissionLayouts planned)

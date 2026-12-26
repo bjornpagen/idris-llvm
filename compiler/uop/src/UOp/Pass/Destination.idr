@@ -73,7 +73,7 @@ record Handoff where
   saved : SM.SortedMap UOpId (UOpId, UOpId)
   wrapper : Maybe UOpId
   restored : List UOpId
-  exits : Maybe (String, String)
+  exits : Maybe (FnId, FnId)
 
 public export
 localOnly : Handoff
@@ -150,10 +150,10 @@ step b active state u = do
         (Just row, Worker root cursor) <- pure (b.handoff, b.scope) | _ => invalid
         Just region <- pure (lookupRegion n.home b.graph.regions) | Nothing => invalid
         if SM.lookup region.term row.saved == Just (root, cursor) then Right Clear else invalid
-    (Clear, InstCall name, r :: h :: rest) =>
+    (Clear, InstCall callee, r :: h :: rest) =>
       if safe then Right Clear else do
         (Just row, Worker root cursor) <- pure (b.handoff, b.scope) | _ => invalid
-        if row.wrapper == Just u && map fst row.exits == Just name &&
+        if row.wrapper == Just u && map fst row.exits == Just callee &&
            root == r && cursor == h && ordinary b.scope rest then Right Clear else invalid
     _ => case state of
       Clear => if safe then Right Clear else invalid
@@ -168,9 +168,9 @@ workerHead (r, Owned) h = h == (THolePtr r, Owned)
 workerHead _ _ = False
 
 -- Frame dispatch can change a worker's result, but never its destination pair.
-workerTarget : Body -> String -> Maybe Ty
-workerTarget b name = do
-  sig <- lookupCallee name b.callees
+workerTarget : Body -> FnId -> Maybe Ty
+workerTarget b callee = do
+  sig <- lookupCallee callee b.callees
   r :: h :: _ <- pure sig.params | _ => Nothing
   guard (workerHead r h && (isJust b.handoff || fst r == sig.retTy))
   pure (fst r)
@@ -185,16 +185,16 @@ finish b active state t =
     (True, Worker root _, InstReturn, Filled, [v]) => root == v
     (True, Local label _ h, InstJump dest, _, next :: rest) =>
       dest == label && forwards h next && clean rest
-    (True, Worker root h, InstTailCall name, _, xs) =>
+    (True, Worker root h, InstTailCall callee, _, xs) =>
       case (b.handoff, state, xs) of
         (Just row, Clear, _) => case SM.lookup t.nodeId row.saved of
           Just p => p == (root, h) && clean xs
-          Nothing => direct root h name xs
-        (Just row, Filled, [r]) => r == root && map snd row.exits == Just name
-        _ => direct root h name xs
+          Nothing => direct root h callee xs
+        (Just row, Filled, [r]) => r == root && map snd row.exits == Just callee
+        _ => direct root h callee xs
     (True, Worker _ _, InstReturn, Clear, _) => isJust (b.handoff >>= wrapper)
-    (True, Entry, InstTailCall name, Open cell field _, r :: next :: rest) =>
-      workerTarget b name == Just cell.ty && r == cell.nodeId && next == field
+    (True, Entry, InstTailCall callee, Open cell field _, r :: next :: rest) =>
+      workerTarget b callee == Just cell.ty && r == cell.nodeId && next == field
     (_, _, InstSwitch _ _, Clear, _) => clean t.src
     (_, _, InstCrash _ _, Clear, _) => clean t.src
     (False, _, _, Clear, _) => clean t.src
@@ -207,11 +207,11 @@ finish b active state t =
       Advanced dest _ => dest == next
       _ => False
 
-    direct : UOpId -> UOpId -> String -> List UOpId -> Bool
-    direct root h name (r :: next :: rest) =
-      let same = name == maybe b.graph.fnName fst (b.handoff >>= exits)
+    direct : UOpId -> UOpId -> FnId -> List UOpId -> Bool
+    direct root h callee (r :: next :: rest) =
+      let same = callee == maybe b.graph.fnId fst (b.handoff >>= exits)
           handoff = case (b.handoff >>= exits, state) of
-            (Nothing, Clear) => workerTarget b name == Just b.graph.retTy
+            (Nothing, Clear) => workerTarget b callee == Just b.graph.retTy
             _ => False
       in (same || handoff) && r == root && forwards h next && ordinary b.scope rest
     direct _ _ _ _ = False
@@ -234,7 +234,7 @@ workerPair fg = do
   guard (ty == fg.retTy)
   pure pair
 
-scopeOf : String -> FnGraph -> DenseIndex UOpId (UOpNode, Nat) -> Check Scope
+scopeOf : FnId -> FnGraph -> DenseIndex UOpId (UOpNode, Nat) -> Check Scope
 scopeOf entry fg nodes = do
   Just root <- pure (lookupRegion fg.root fg.regions)
     | Nothing => Left (ErrUnverifiedEntry fg.root CFMissingDestinationEntry)
@@ -267,7 +267,7 @@ scopeOf entry fg nodes = do
 Payloads : Type
 Payloads = SS.SortedSet (UOpId, UOpId)
 
-inspect : LayoutTable -> String -> Callees -> Maybe Handoff -> FnGraph -> Check Payloads
+inspect : LayoutTable -> FnId -> Callees -> Maybe Handoff -> FnGraph -> Check Payloads
 inspect layouts entry sigs lifted fg = do
   let (ns, regions) = runST (\s => do
         uses <- countNodeUsesTableST {s} (definitionCapacity fg) fg.nodes
@@ -402,11 +402,11 @@ anchored (Closed _) _ _ = False
 anchored (Checked held _) t u = SS.contains (t.nodeId, u) held
 
 export
-relocated : LayoutTable -> Callees -> Handoff -> (g : FnGraph) -> PendingChecks g ->
+relocated : LayoutTable -> FnId -> Callees -> Handoff -> (g : FnGraph) -> PendingChecks g ->
             Either OwnershipError (Destinations g)
-relocated table sigs row g facts with (destinationFree g facts)
+relocated table entry sigs row g facts with (destinationFree g facts)
   _ | EYes evidence = Right (Closed evidence)
-  _ | ENo _ with (inspect table "" sigs (Just row) g) proof ok
+  _ | ENo _ with (inspect table entry sigs (Just row) g) proof ok
     _ | Left err = Left err
     _ | Right held = Right (Checked held ok)
 
@@ -460,7 +460,7 @@ failedRow Refl impossible
 -- Structural and operand typing come from the linked graph. Verify the
 -- residual linear protocol before any frame transformation hides edges.
 export
-linkedRow : LayoutTable -> String -> Callees -> (g : FnGraph) -> PendingChecks g ->
+linkedRow : LayoutTable -> FnId -> Callees -> (g : FnGraph) -> PendingChecks g ->
             (Destinations g -> Either OwnershipError a) -> Either (String, OwnershipError) a
 linkedRow layouts entry sigs g facts check with (destinationFree g facts)
   _ | EYes evidence = named g.fnName (check (Closed evidence))
@@ -471,7 +471,7 @@ linkedRow layouts entry sigs g facts check with (destinationFree g facts)
 -- An early success already excludes open destinations. Reuse it only
 -- for the identical charge operation, on this exact function.
 export
-0 initialPaid : (layouts : LayoutTable) -> (entry : String) -> (sigs : Callees) ->
+0 initialPaid : (layouts : LayoutTable) -> (entry : FnId) -> (sigs : Callees) ->
                 (g : FnGraph) -> (check : Destinations g -> Either OwnershipError ()) ->
                 initialRow g check = Right () -> linkedRow layouts entry sigs g (pendingChecks g) check = Right ()
 initialPaid layouts entry sigs g check paid with (destinationFree g (pendingChecks g))

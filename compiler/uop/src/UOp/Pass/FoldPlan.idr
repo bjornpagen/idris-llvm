@@ -29,12 +29,12 @@ record Request where
   args : List UOpId
   create : UOpNode
   observe : UOpNode
-  foldName : String
+  observer : FnId
 
 record Sources where
   constructor SourceGraph
-  defs : SM.SortedMap String FnGraph
-  folds : SM.SortedMap String FoldSpec
+  defs : SM.SortedMap FnId FnGraph
+  folds : SM.SortedMap FnId FoldSpec
   scope : Demands
   pairs : Nat
 
@@ -68,34 +68,36 @@ requests sources g = if isGpuKernelFn g then [] else case mapMaybe reader g.node
       pure (site n name spec make producer)) observers
     pure (mapMaybe id sites))
   where
-    reader : UOpNode -> Maybe (UOpNode, UOpId, String, FoldSpec)
+    reader : UOpNode -> Maybe (UOpNode, UOpId, FnId, FoldSpec)
     reader read = do
       ct <- directCall read
-      let foldName = ct.callee
+      let observer = ct.callee
       [u] <- pure read.src | _ => Nothing
-      spec <- SM.lookup foldName sources.folds
-      pure (read, u, foldName, spec)
+      spec <- SM.lookup observer sources.folds
+      pure (read, u, observer, spec)
 
-    site : UOpNode -> String -> FoldSpec -> UOpNode -> String -> Maybe Request
-    site read foldName spec make producer = do
+    site : UOpNode -> FnId -> FoldSpec -> UOpNode -> FnId -> Maybe Request
+    site read observer spec make producer = do
       guard (make.ty == TSum spec.sid)
       f <- SM.lookup producer sources.defs
       let (body, args) = fromMaybe (f, make.src) (relay sources f make.src)
       guard (body.retTy == make.ty && privateBoundary sources.scope producer &&
-             privateBoundary sources.scope body.fnName &&
+             privateBoundary sources.scope body.fnId &&
              all (\(ty, mode) => mode == Owned && not (isStrictlyLinearTy ty)) body.params)
-      pure (Fuse body args make read foldName)
+      pure (Fuse body args make read observer)
 
 PairKey : Type
-PairKey = (String,String)
+PairKey = (FnId, FnId)
 
 record Plan where
   constructor Workers
   next : Nat
-  workers : SM.SortedMap PairKey String
+  end : Bound Functions
+  labels : SS.SortedSet String
+  workers : SM.SortedMap PairKey (FnId, String)
   failed : SS.SortedSet PairKey
   generated : List FnGraph
-  projected : SM.SortedMap String (Maybe (Ty, FoldForm))
+  projected : SM.SortedMap FnId (Maybe (Ty, FoldForm))
 
 -- Reserve the actual result before following children. Back edges
 -- reach that same reservation, including between distinct sum types.
@@ -105,8 +107,9 @@ reserve sources pending@(plan, todo) key = do
   guard (not (SS.contains key plan.failed))
   if isJust (SM.lookup key plan.workers) then Just pending else do
     let name = "__idris_fold_" ++ show plan.next
-    guard (symbolAvailable sources.scope name)
-    pure (({next $= S, workers $= SM.insert key name} plan), key :: todo)
+        (fn, end) = allot plan.end
+    guard (not (SS.contains name plan.labels))
+    pure (({next $= S, end := end, workers $= SM.insert key (fn, name)} plan), key :: todo)
 
 -- Each visit charges one distinct element of the original product
 -- space. Only demanded pairs acquire storage or generate code.
@@ -114,25 +117,25 @@ family : Sources -> Nat -> (Plan, List PairKey) -> Maybe Plan
 family _ _ (plan, []) = Just plan
 family _ Z (_, _ :: _) = Nothing
 family sources (S fuel) (plan, key@(producer, consumer) :: rest) = do
-  name <- SM.lookup key plan.workers
+  (fn, name) <- SM.lookup key plan.workers
   g <- SM.lookup producer sources.defs
   guard (privateBoundary sources.scope producer && not (isGpuKernelFn g) &&
          all (\(ty, mode) => mode == Owned && not (isStrictlyLinearTy ty)) g.params)
   slice <- projected sources.folds consumer g
   (next, todo) <- foldlM (reserve sources) (plan, rest) (dependencies slice)
-  (body, law) <- summarizeProducer g sources.folds consumer name slice next.workers
+  (body, law) <- summarizeProducer g sources.folds consumer fn name slice next.workers
   let old = SM.insert producer Nothing (SM.insert consumer Nothing next.projected)
-      laws = SM.insert name (Just law) old
+      laws = SM.insert fn (Just law) old
   family sources fuel (({generated $= (body ::), projected := laws} next), todo)
 
-select : Sources -> Request -> Plan -> Either Plan (Plan, String)
+select : Sources -> Request -> Plan -> Either Plan (Plan, FnId)
 select sources req plan =
-  let key = (req.producer.fnName, req.foldName) in
+  let key = (req.producer.fnId, req.observer) in
   case SM.lookup key plan.workers of
-    Just w => Right (plan, w)
+    Just (fn, _) => Right (plan, fn)
     Nothing => maybe (Left ({failed $= SS.insert key} plan)) Right $ do
       next <- reserve sources (plan, []) key >>= family sources sources.pairs
-      map (next,) (SM.lookup key next.workers)
+      map ((next,) . fst) (SM.lookup key next.workers)
 
 apply : Sources -> CallEdits s -> Plan -> Request -> ST s Plan
 apply sources edits plan req = do
@@ -155,28 +158,28 @@ rewriteCaller sources (plan, done) (g, sites) =
     pure (p, maybe g normalizeDenseIds changed :: done))
 
 export
-synthesizeFolds : Demands -> Maybe (UIRModule, List (String, Ty, FoldForm))
+synthesizeFolds : Demands -> Maybe (UIRModule, List (FnGraph, Ty, FoldForm))
 synthesizeFolds demands = do
   let m = demandProgram demands
       sums = foldl (\ix, (sid, cs) => SM.insert sid (MkSumMeta sid cs False) ix) SM.empty m.sums
       folds = SM.fromList (mapMaybe (observer sums) m.fns)
   guard (not (null folds))
   let count = length m.fns
-      sources = SourceGraph (SM.fromList (map (\f => (f.fnName, f)) m.fns)) folds demands
+      sources = SourceGraph (SM.fromList (map (\f => (f.fnId, f)) m.fns)) folds demands
                             (count * length (SM.toList folds))
       sites = map (\g => (g, requests sources g)) m.fns
   guard (any (not . null . snd) sites)
-  let (plan, bodies) = foldl (rewriteCaller sources) (Workers count SM.empty SS.empty [] SM.empty, []) sites
+  let (plan, bodies) = foldl (rewriteCaller sources) (Workers count m.nextFn (moduleLabels m) SM.empty SS.empty [] SM.empty, []) sites
   guard (not (null plan.generated))
-  let all = { fns := reverseOnto (reverse plan.generated) bodies } m
-      live = retireDetached demands (\nm => isJust (SM.lookup nm plan.projected)) all
+  let all = { fns := reverseOnto (reverse plan.generated) bodies, nextFn := plan.end } m
+      live = retireDetached demands (\fn => isJust (SM.lookup fn plan.projected)) all
       obligation = \f => do
-        Just (ty, form) <- SM.lookup f.fnName plan.projected | Nothing => Nothing
-        pure (f.fnName, ty, form)
+        Just (ty, form) <- SM.lookup f.fnId plan.projected | Nothing => Nothing
+        pure (f, ty, form)
   pure (live, mapMaybe obligation live.fns)
   where
-    observer : SM.SortedMap Nat SumMeta -> FnGraph -> Maybe (String, FoldSpec)
+    observer : SM.SortedMap Nat SumMeta -> FnGraph -> Maybe (FnId, FoldSpec)
     observer sums g = do
       spec <- recognizeFold sums g
-      guard (privateBoundary demands g.fnName)
-      pure (g.fnName, spec)
+      guard (privateBoundary demands g.fnId)
+      pure (g.fnId, spec)

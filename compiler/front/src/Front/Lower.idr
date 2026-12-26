@@ -40,7 +40,6 @@ import Front.Representation.Sequence
 import Idris.Syntax
 import Libraries.Data.IntMap
 import Libraries.Data.List.SizeOf
-import Libraries.Data.StringMap
 import Libraries.Data.NameMap
 import System.File
 import UOp.Arena
@@ -50,6 +49,7 @@ import UOp.Module
 import UOp.Op
 import UOp.Typed
 import UOp.Types
+import UOp.Wire
 
 %default covering
 
@@ -116,17 +116,6 @@ describeGrowth nm steps env args slot prev next = do
       (Just a, Just b) => ", growing it by " ++ show (minus b a) ++ " each round"
       _ => ""
     rankChange _ _ = ""
-
--- An expanded dispatcher can reuse an old node number for a different
--- application. Publish the finished graph and replace its origins together.
-installBody : FnInfo -> FnBuilder -> FnGraph -> LowerState -> LowerState
-installBody info builder graph st =
-  let key : Int = cast info.fnIdx
-      recordSites : IntMap Sites -> IntMap Sites
-      recordSites = case sitesFor builder of
-        [] => IntMap.delete key
-        sites => IntMap.insert key sites
-   in { fnGraphs $= IntMap.insert key graph, premiseSites $= recordSites } st
 
 mutual
   rwHooks : Ref RW RewriteSession -> RewriteHooks
@@ -218,16 +207,13 @@ mutual
                   (info, saved, key) <- do
                     st1 <- get LSt
                     let (key, seen) = sharedKey key st1.operandMap
-                    let fnIdx   = st1.nextFn
-                        mangled = "idr_" ++ mangleIdent (show fullN) ++ (if isIOFn then "__io__f" else "__f") ++ show fnIdx
-                        fnInfo  = MkFnInfo fnIdx mangled rtParams retTy
-                    when (st1.traceLower && mod (cast {to = Int} fnIdx) 1000 == 0) $
-                      coreLift (ignore $ fPutStrLn stderr ("[trace] fn#" ++ show fnIdx ++ " sums=" ++ show st1.nextSum ++ " " ++ show fullN))
-                    put LSt ({ nextFn := S fnIdx, operandMap := seen, instances $= putSpec key (SpecPending fnInfo)
-                             , specStack := active, activeFn := current
-                             } st1)
-                    pure (fnInfo, st1.activeFn, key)
-                  let (paramUids, b0) = initFnBuilder info.mangledName rtParams retTy
+                    info <- newFn ("idr_" ++ mangleIdent (show fullN) ++ (if isIOFn then "__io" else "")) rtParams retTy
+                    when (st1.traceLower && mod (cast {to = Int} info.fnId.ordinal) 1000 == 0) $
+                      coreLift (ignore $ fPutStrLn stderr ("[trace] fn#" ++ show info.fnId ++ " sums=" ++ show st1.nextSum ++ " " ++ show fullN))
+                    update LSt { operandMap := seen, instances $= putSpec key (SpecPending info)
+                               , specStack := active, activeFn := current }
+                    pure (info, st1.activeFn, key)
+                  let (paramUids, b0) = initFnBuilder info
                       bodyFc = if gdef.location == EmptyFC then fc else gdef.location
                       bodyTgt = if isIOFn then TargetIOReturn retTy else TargetReturn retTy
                   res <- bindL (bindPmArgs bodyFc pmArgs pClasses paramUids) $ \env =>
@@ -247,12 +233,12 @@ mutual
                         Right fg  => do
                           st3 <- get LSt
                           let keep = st3.actionFlows
-                              add = \step => StringMap.insert info.mangledName step keep
+                              add = \step => SortedMap.insert info.fnId step keep
                           flows <- case inspectAction keep st3.closTable fg of
                                      Nothing => pure keep
                                      Just RunThen => pure (if !(sequenceInputs gdef.type ps) then add RunThen else keep)
                                      Just step => pure (add step)
-                          update LSt (installBody info builder fg .
+                          update LSt (installBody builder fg .
                             { instances $= putSpec key (SpecResolved info), actionFlows := flows })
                           ok info
           ForeignDef _ _ => rejectSpec key (refuse RefForeign fc ("foreign declaration " ++ show fullN ++ " is forbidden")
@@ -267,7 +253,7 @@ mutual
   lowerPolySite : Ref RW RewriteSession -> ApplyKey -> PolyApplySite -> List PolyMember -> LowerM ()
   lowerPolySite rw key site mems = do
     let info = site.function
-    let (polyUid :: rtUids, b0) = initFnBuilder info.mangledName info.paramTys info.retTy
+    let (polyUid :: rtUids, b0) = initFnBuilder info
       | _ => failE (ErrInternal info.mangledName Misfit)
     Right (tagUid, b1) <- pure (emitTag (fcToLoc site.paFc) polyUid b0) | Left err => failE err
     st0 <- get LSt
@@ -275,8 +261,7 @@ mutual
     bindL (buildArms polyUid rtUids mems b1) $ \(arms, b2) =>
       bindL (finishSubRegionM (CrashAt CrashPremiseFalse (fcToLoc site.paFc), enterArm b2)) $ \(defArm, b3) =>
       bindL (finishRootM (BranchOn tagUid arms defArm, b3)) $ \fg => do
-        st1 <- get LSt
-        put LSt (installBody info b3 fg st1)
+        update LSt (installBody b3 fg)
         ok ()
     where
       buildArms : UOpId -> List UOpId -> List PolyMember -> FnBuilder ->
@@ -304,7 +289,7 @@ mutual
     st <- get LSt
     let pending = filter (\(k, s) =>
           let cnt = length (fromMaybe [] (lookup (cast s.paPolySid) st.polyMems))
-          in s.paDoneCnt /= cnt || isNothing (lookup (cast s.function.fnIdx) st.fnGraphs)) (SortedMap.toList st.polySites)
+          in s.paDoneCnt /= cnt || isNothing (lookup s.function.fnId st.fnGraphs)) (SortedMap.toList st.polySites)
     case pending of
       [] => ok ()
       ((k, s) :: _) =>
@@ -315,7 +300,8 @@ mutual
 -- Its result is dropped, even if it is another action.
 buildEntryWrapper : FC -> FnInfo -> LowerM FnGraph
 buildEntryWrapper fc mainInfo = do
-  let (_, b0) = initFnBuilder "idris_main" [] TUnit
+  self <- newFn "" [] TUnit
+  let (_, b0) = initFnBuilder ({ mangledName := "idris_main" } self)
   Right (mUid, b1) <- pure (emitCall (fcToLoc fc) mainInfo [] b0) | Left err => failE err
   case mainInfo.retTy of
     TUnit => finishRootM (YieldValue mUid, b1)
@@ -481,26 +467,22 @@ finishExport fc (h :: rest) value args b =
 
 exportWrapper : FC -> Nat -> FnInfo -> LowerM FnGraph
 exportWrapper fc i info =
-  bindL (resultGroups fc info.retTy) $ \(groups, ret) =>
-    let params = map (\(t, _) => (t, Owned)) (info.paramTys ++ concatMap (.argParams) groups)
-        (args, b0) = initFnBuilder (libraryRoot i) params ret
+  bindL (resultGroups fc info.retTy) $ \(groups, ret) => do
+    self <- newFn "" (map (\(t, _) => (t, Owned)) (info.paramTys ++ concatMap (.argParams) groups)) ret
+    let (args, b0) = initFnBuilder ({ mangledName := libraryRoot i } self)
         (direct, trailing) = splitAt (length info.paramTys) args
-    in bindL (pure (emitCall (fcToLoc fc) info direct b0)) $ \(value, b1) =>
-       finishExport fc groups value trailing b1
+    bindL (pure (emitCall (fcToLoc fc) info direct b0)) $ \(value, b1) =>
+      finishExport fc groups value trailing b1
 
-otherExports : Ref RW RewriteSession -> FC -> Nat -> List Name -> List FnGraph -> LowerM (List FnGraph)
-otherExports _ _ _ [] acc = ok (reverse acc)
-otherExports rw fc i (name :: names) acc =
-  bindL (ensureFnMode rw False fc name Nothing LNil []) $ \callee =>
-  bindL (exportWrapper fc i callee) $ \wrapper =>
-  otherExports rw fc (S i) names (wrapper :: acc)
+exportWrappers : FC -> Nat -> List FnInfo -> LowerM (List FnGraph)
+exportWrappers _ _ [] = ok []
+exportWrappers fc i (info :: infos) =
+  bindL (exportWrapper fc i info) $ \first => map (map (first ::)) (exportWrappers fc (S i) infos)
 
-entryFunction : Ref RW RewriteSession -> Entry -> FC -> FnInfo -> LowerM (String, List FnGraph)
-entryFunction _ Program fc info =
-  bindL (buildEntryWrapper fc info) $ \wrapper => ok (wrapper.fnName, [wrapper])
-entryFunction rw (Library _ rest) fc info =
-  bindL (exportWrapper fc 0 info) $ \first =>
-  bindL (otherExports rw fc 1 rest [first]) $ \wrappers => ok (first.fnName, wrappers)
+otherExports : Ref RW RewriteSession -> FC -> List Name -> LowerM (List FnInfo)
+otherExports _ _ [] = ok []
+otherExports rw fc (name :: names) =
+  bindL (ensureFnMode rw False fc name Nothing LNil []) $ \callee => map (map (callee ::)) (otherExports rw fc names)
 
 export
 lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
@@ -534,19 +516,21 @@ lowerModule entry mainMod doTrace rewriteRules imports = do
                                "fix or remove the invalid --rewrite-rule declaration")
       rw <- newRef RW (initRewriteSession rwRules)
       bindL (ensureFnMode rw execIO mainDef.location mainName Nothing LNil []) $ \mainInfo =>
-        bindL (entryFunction rw entry mainDef.location mainInfo) $ \(root, wrappers) =>
+        bindL (otherExports rw mainDef.location (case entry of Program => []; Library _ rest => rest)) $ \others =>
         bindL (lowerPendingPolySites rw) $ \() => do
         when doTrace $ do
           stD <- get LSt
-          coreLift (ignore $ fPutStrLn stderr ("[trace] lowered " ++ show stD.nextFn ++ " fns, " ++ show stD.nextSum ++ " sums"))
+          coreLift (ignore $ fPutStrLn stderr ("[trace] lowered " ++ show stD.nextFn.size ++ " fns, " ++ show stD.nextSum ++ " sums"))
         Right () <- auditAfterLower mainMod mainDef | Left err => failE err
-        do
+        -- The wrappers come last, so the names of the functions do not depend on them.
+        let wrapFirst = case entry of Program => buildEntryWrapper; Library {} => \fc => exportWrapper fc 0
+        bindL (wrapFirst mainDef.location mainInfo) $ \first => bindL (exportWrappers mainDef.location 1 others) $ \rest => do
           stFin <- get LSt
           Just signatures <- pure (closureSignatures stFin.closTable)
             | Nothing => failE (ErrInternal root Misfit)
           let allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values stFin.sumInfos)
-              allFns  = attribute (concat (values stFin.premiseSites)) (values stFin.fnGraphs ++ wrappers)
+              allFns  = attribute (concat (values stFin.premiseSites)) (values stFin.fnGraphs ++ first :: rest)
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
           case checkMutableCycles entry mainDef.location stFin.sumInfos allFns of
             Left err => failE err
-            Right () => ok (MkUIRModule root allSums signatures allFns)
+            Right () => either (failE . ErrInternal first.fnName . Misbuilt . show) ok (numbered (MkUIRModule first.fnId stFin.nextFn allSums signatures allFns))

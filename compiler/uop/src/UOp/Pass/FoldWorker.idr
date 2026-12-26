@@ -79,10 +79,10 @@ sharedCalls rules g args calls =
 -- Control and termination must depend only on ordinary value arguments.
 -- At this boundary, anything inspecting an intermediate cell, invoking
 -- an unknown function, or carrying an ownership effect is outside the grammar.
-closed : String -> UOpNode -> Bool
-closed name n = case n.instr of
+closed : FnId -> UOpNode -> Bool
+closed fn n = case n.instr of
   InstCon _ _ form => holeMask form == 0
-  InstCall self => self == name
+  InstCall self => self == fn
   InstAlu op => elem op [AluAdd, AluSub, AluMul, AluAnd, AluOr, AluXor,
                                           AluEq, AluNe, AluSLt, AluSLe, AluULt, AluULe]
   _ => elem n.op [OpConst, OpReturn, OpSwitch]
@@ -185,7 +185,7 @@ affineLoop w sign g = runST (\s => do
             pure (Just ())
           [u] => do
             Just call <- lookupNodeST arena u | Nothing => pure Nothing
-            let True = call.instr == InstCall g.fnName | False => pure Nothing
+            let True = call.instr == InstCall g.fnId | False => pure Nothing
             Just k <- lookupST coeff v | Nothing => pure Nothing
             -- The original expression evaluated at x=0 is the offset c.
             putNodeST arena (mkPureNode u (TInt w sign) home [] (InstConst (CBits w sign 0))).node
@@ -208,26 +208,26 @@ data FoldForm = ScalarWorker | ClosedLoop
 -- needs a product result and cannot overwrite this assignment.
 record Frontier where
   constructor Visit
-  work : List (UOpId, String)
-  seen : SM.SortedMap UOpId String
+  work : List (UOpId, FnId)
+  seen : SM.SortedMap UOpId FnId
   cells : SM.SortedMap UOpId Equation
-  links : List (UOpId, (String,String))
+  links : List (UOpId, (FnId,FnId))
 
-requireAt : Frontier -> UOpId -> String -> Maybe Frontier
-requireAt st u name = case SM.lookup u st.seen of
-  Just prior => if prior == name then Just st else Nothing
-  Nothing => Just ({work $= ((u,name) ::), seen $= SM.insert u name} st)
-
-export
-data Reading : (0 rules : SM.SortedMap String FoldSpec) -> (0 observer : String) -> (0 producer : FnGraph) -> Type where
-  ReadWith : FoldSpec -> SM.SortedMap UOpId Equation -> List (UOpId, (String,String)) -> Reading rules observerKey producer
+requireAt : Frontier -> UOpId -> FnId -> Maybe Frontier
+requireAt st u fn = case SM.lookup u st.seen of
+  Just prior => if prior == fn then Just st else Nothing
+  Nothing => Just ({work $= ((u,fn) ::), seen $= SM.insert u fn} st)
 
 export
-dependencies : Reading rules observerKey producer -> List (String,String)
+data Reading : (0 rules : SM.SortedMap FnId FoldSpec) -> (0 observer : FnId) -> (0 producer : FnGraph) -> Type where
+  ReadWith : FoldSpec -> SM.SortedMap UOpId Equation -> List (UOpId, (FnId,FnId)) -> Reading rules observerKey producer
+
+export
+dependencies : Reading rules observerKey producer -> List (FnId,FnId)
 dependencies (ReadWith _ _ links) = map snd links
 
 export
-projected : (folds : SM.SortedMap String FoldSpec) -> (observer : String) -> (g : FnGraph) -> Maybe (Reading folds observer g)
+projected : (folds : SM.SortedMap FnId FoldSpec) -> (observer : FnId) -> (g : FnGraph) -> Maybe (Reading folds observer g)
 projected folds observer g = do
   spec <- SM.lookup observer folds
   _ <- guard (g.retTy == TSum spec.sid && all localRegion g.regions)
@@ -254,7 +254,7 @@ projected folds observer g = do
       v <- slotAt child.position xs
       requireAt st v child.observer
 
-    visit : Ty -> Frontier -> String -> UOpNode -> Maybe Frontier
+    visit : Ty -> Frontier -> FnId -> UOpNode -> Maybe Frontier
     visit result st name n = do
       f <- SM.lookup name folds
       let link = \callee => Just ({links $= ((n.nodeId, (callee, name)) ::)} st)
@@ -345,21 +345,21 @@ finish g out = do
     redirect n = map (withNodeSrc n) (remapSrcM (follow g.nodes) n.src)
 
 export
-summarizeProducer : (g : FnGraph) -> (0 rules : SM.SortedMap String FoldSpec) -> (0 observer : String) ->
-                    String -> Reading rules observer g -> SM.SortedMap (String,String) String -> Maybe (FnGraph, Ty, FoldForm)
-summarizeProducer g _ _ name (ReadWith spec bodies links) workers = do
+summarizeProducer : (g : FnGraph) -> (0 rules : SM.SortedMap FnId FoldSpec) -> (0 observer : FnId) ->
+                    FnId -> String -> Reading rules observer g -> SM.SortedMap (FnId,FnId) (FnId, String) -> Maybe (FnGraph, Ty, FoldForm)
+summarizeProducer g _ _ fn name (ReadWith spec bodies links) workers = do
   root <- fastRootRegion g
-  routes <- traverse (\(u, key) => map (u,) (SM.lookup key workers)) links
+  routes <- traverse (\(u, key) => map ((u,) . fst) (SM.lookup key workers)) links
   let targets = SM.fromList routes
       calls = filter (\n => n.op == OpCall) g.nodes
       whole = spec.result /= TBig && all (scalar . argSpec) root.args &&
-              all (closed g.fnName) g.nodes &&
-              all (\n => SM.lookup n.nodeId targets == Just name) calls
+              all (closed g.fnId) g.nodes &&
+              all (\n => SM.lookup n.nodeId targets == Just fn) calls
       edits = if whole && length calls > 1 then sharedCalls bodies g root.args calls else []
       retired = SM.fromList (map (\(u, _) => (u, [])) edits)
       start = Projected (definitionCapacity g) [] retired (SM.fromList edits)
   out <- foldlM (lower targets) start g.nodes
-  worker <- finish ({fnName := name, retTy := spec.result} g) out
+  worker <- finish ({fnId := fn, fnName := name, retTy := spec.result} g) out
   case spec.basis >>= (\(op, seed) => closeFold op seed worker) of
     Just loop => pure (loop, spec.result, if isClosedLoop loop then ClosedLoop else ScalarWorker)
     Nothing => do
@@ -375,7 +375,7 @@ summarizeProducer g _ _ name (ReadWith spec bodies links) workers = do
     scalar (TBool, Owned) = True
     scalar _ = False
 
-    lower : SM.SortedMap UOpId String -> Output -> UOpNode -> Maybe Output
+    lower : SM.SortedMap UOpId FnId -> Output -> UOpNode -> Maybe Output
     lower targets out n =
       let emit = \node => Just ({rev $= (node ::)} out) in
       case SM.lookup n.nodeId bodies of

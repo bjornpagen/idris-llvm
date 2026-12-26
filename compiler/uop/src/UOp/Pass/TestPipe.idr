@@ -44,6 +44,15 @@ evalFn m fnNm args h = do
     OutExited c _    => Left (Refused ("eval exit in " ++ fnNm) c)
     OutCrashed c _ _ => Left (Refused ("eval crash in " ++ fnNm) c)
 
+||| Its numbering ends after the last function it is given.
+export
+moduleOf : FnId -> List (Nat, List (List Ty)) -> ClosEnv -> List FnGraph -> UIRModule
+moduleOf entry sums closures fns = MkUIRModule entry (spanning (.fnId) emptyBound fns) sums closures fns
+
+export
+(.entryName) : UIRModule -> String
+(.entryName) m = maybe "no entry" (.fnName) (find (\fg => fg.fnId == m.entry) m.fns)
+
 ||| Run a pass between two admissions of the program it is given.
 export
 through : Phase -> Phase -> (UIRModule -> (UIRModule, stats)) -> UIRModule -> Tested (UIRModule, stats)
@@ -104,7 +113,7 @@ buildListHeap (x :: xs) h =
 -- An explicit tail call and a strict call immediately followed by return.
 mkMutualTailMod : UIRModule
 mkMutualTailMod =
-  let isEven = MkFnGraph "is_even" i64Ty 0
+  let isEven = MkFnGraph 0 "is_even" i64Ty 0
         [ bindNode 1 i64Ty 0 [] (InstConst (CBits W64 Signed 0))
         , bindNode 2 TBool 0 [0, 1] (InstAlu AluSLe)
         , (mkTermNode 3 0 [2] (InstSwitch [(1, 1)] 2)).node
@@ -112,12 +121,12 @@ mkMutualTailMod =
         , (mkTermNode 5 1 [4] InstReturn).node
         , bindNode 6 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
         , bindNode 7 i64Ty 2 [0, 6] (InstAlu AluSub)
-        , (mkTermNode 8 2 [7] (InstTailCall "is_odd")).node
+        , (mkTermNode 8 2 [7] (InstTailCall 1)).node
         ]
         [ MkRegionNode 0 Nothing  RgnFnBody    [MkBlockArg 0 i64Ty Borrow] [] [] 3
         , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 5
         , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [] 8 ]
-      isOdd = MkFnGraph "is_odd" i64Ty 0
+      isOdd = MkFnGraph 1 "is_odd" i64Ty 0
         [ bindNode 1 i64Ty 0 [] (InstConst (CBits W64 Signed 0))
         , bindNode 2 TBool 0 [0, 1] (InstAlu AluSLe)
         , (mkTermNode 3 0 [2] (InstSwitch [(1, 1)] 2)).node
@@ -125,18 +134,18 @@ mkMutualTailMod =
         , (mkTermNode 5 1 [4] InstReturn).node
         , bindNode 6 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
         , bindNode 7 i64Ty 2 [0, 6] (InstAlu AluSub)
-        , bindNode 8 i64Ty 2 [7] (InstCall "is_even") -- trailing Call+Return -> TailCall!
+        , bindNode 8 i64Ty 2 [7] (InstCall 0) -- trailing Call+Return -> TailCall!
         , (mkTermNode 9 2 [8] InstReturn).node
         ]
         [ MkRegionNode 0 Nothing  RgnFnBody    [MkBlockArg 0 i64Ty Borrow] [] []  3
         , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] []  5
         , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [8] 9 ]
-  in MkUIRModule "is_even" [] [] [isEven, isOdd]
+  in moduleOf 0 [] [] [isEven, isOdd]
 
 -- Wire identities are independent names. This closure uses sparse IDs
 -- for both regions, the formal, the lambda's arguments and a result.
 applyAdderFg : FnGraph
-applyAdderFg = MkFnGraph "apply_adder" i64Ty 8191
+applyAdderFg = MkFnGraph 0 "apply_adder" i64Ty 8191
   [ bindNode 1 i64Ty 8191 [] (InstConst (CBits W64 Signed 10))
   , bindNode 2 (TClosure 0) 8191 [1] (InstLambda 0 97)
   , bindNode 65537 i64Ty 8191 [2, 4099] InstApply
@@ -148,7 +157,7 @@ applyAdderFg = MkFnGraph "apply_adder" i64Ty 8191
   , MkRegionNode 97 (Just 8191) RgnLambda [MkBlockArg 59 i64Ty Borrow, MkBlockArg 1031 i64Ty Owned] [] [] 8 ]
 
 checkedStepFg : FnGraph
-checkedStepFg = MkFnGraph "checked_step" i64Ty 0
+checkedStepFg = MkFnGraph 1 "checked_step" i64Ty 0
   [ bindNode 1 i64Ty 0 [] (InstConst (CBits W64 Signed 0))
   , bindNode 2 i64Ty 0 [] (InstConst (CBits W64 Signed 1))
   , bindNode 3 i64Ty 0 [0, 1] (InstAlu AluAdd)  -- x + 0 => x
@@ -173,7 +182,7 @@ checkedStepFg = MkFnGraph "checked_step" i64Ty 0
 
 -- build_range(n : i64, acc : Owned List) -> List (Self-TailCall -> RgnLoop)
 buildRangeFg : FnGraph
-buildRangeFg = MkFnGraph "build_range" listTy 0
+buildRangeFg = MkFnGraph 2 "build_range" listTy 0
   [ bindNode 2 i64Ty  0 [] (InstConst (CBits W64 Signed 0))
   , bindNode 3 TBool  0 [0, 2] (InstAlu AluSLe) -- n <= 0
   , (mkTermNode 4 0 [3] (InstSwitch [(1, 1)] 2)).node
@@ -183,7 +192,7 @@ buildRangeFg = MkFnGraph "build_range" listTy 0
   , bindNode 6 listTy 2 [0, 1] (InstCon 1 1 FreshCell)
   , bindNode 7 i64Ty  2 [] (InstConst (CBits W64 Signed 1))
   , bindNode 8 i64Ty  2 [0, 7] (InstAlu AluSub)
-  , (mkTermNode 9 2 [8, 6] (InstTailCall "build_range")).node
+  , (mkTermNode 9 2 [8, 6] (InstTailCall 2)).node
   ]
   [ MkRegionNode 0 Nothing  RgnFnBody    [MkBlockArg 0 i64Ty Borrow, MkBlockArg 1 listTy Owned] [] []  4
   , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] []  5
@@ -191,7 +200,7 @@ buildRangeFg = MkFnGraph "build_range" listTy 0
 
 public export
 incHdFg : FnGraph
-incHdFg = MkFnGraph "inc_hd" listTy 0
+incHdFg = MkFnGraph 3 "inc_hd" listTy 0
   [ bindNode 1 u32Ty  0 [0] InstTag
   , (mkTermNode 2 0 [1] (InstSwitch [(0, 1)] 2)).node
   , bindNode 3 listTy 1 [] (InstConst (CAtom 1 0))
@@ -208,7 +217,7 @@ incHdFg = MkFnGraph "inc_hd" listTy 0
   , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [5, 6, 9] 10 ]
 
 keepOddFg : FnGraph
-keepOddFg = MkFnGraph "keep_odd" listTy 0
+keepOddFg = MkFnGraph 4 "keep_odd" listTy 0
   [ bindNode 1 u32Ty  0 [0] InstTag
   , (mkTermNode 2 0 [1] (InstSwitch [(0, 1)] 2)).node
   -- Arm 1: Nil -> return Nil
@@ -221,11 +230,11 @@ keepOddFg = MkFnGraph "keep_odd" listTy 0
   , bindNode 8 i64Ty  2 [5, 7] (InstAlu AluAnd)
   , (mkTermNode 9 2 [8] (InstSwitch [(1, 3)] 4)).node
   -- Arm 3 (odd): rest = keep_odd(tl); res = Cons(h, rest); return res
-  , bindNode 10 listTy 3 [6] (InstCall "keep_odd")
+  , bindNode 10 listTy 3 [6] (InstCall 4)
   , bindNode 11 listTy 3 [5, 10] (InstCon 1 1 FreshCell)
   , (mkTermNode 12 3 [11] InstReturn).node
   -- Arm 4 (even): tailcall keep_odd(tl)
-  , (mkTermNode 13 4 [6] (InstTailCall "keep_odd")).node
+  , (mkTermNode 13 4 [6] (InstTailCall 4)).node
   ]
   [ MkRegionNode 0 Nothing  RgnFnBody    [MkBlockArg 0 listTy Borrow] [] [1]      2
   , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] []       4
@@ -234,7 +243,7 @@ keepOddFg = MkFnGraph "keep_odd" listTy 0
   , MkRegionNode 4 (Just 2) RgnSwitchArm [] [] []       13 ]
 
 sumListFg : FnGraph
-sumListFg = MkFnGraph "sum_list" i64Ty 0
+sumListFg = MkFnGraph 5 "sum_list" i64Ty 0
   [ bindNode 1 u32Ty  0 [0] InstTag
   , (mkTermNode 2 0 [1] (InstSwitch [(0, 1)] 2)).node
   -- Arm 1: Nil -> return 0
@@ -243,7 +252,7 @@ sumListFg = MkFnGraph "sum_list" i64Ty 0
   -- Arm 2: Cons(h, tl) -> h + sum_list(tl)
   , bindNode 5 i64Ty  2 [0] (InstField 1 1 0)
   , bindNode 6 listTy 2 [0] (InstField 1 1 1)
-  , bindNode 7 i64Ty  2 [6] (InstCall "sum_list")
+  , bindNode 7 i64Ty  2 [6] (InstCall 5)
   , bindNode 8 i64Ty  2 [5, 7] (InstAlu AluAdd)
   , (mkTermNode 9 2 [8] InstReturn).node
   ]
@@ -252,7 +261,7 @@ sumListFg = MkFnGraph "sum_list" i64Ty 0
   , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [5, 6, 7] 9 ]
 
 staticCellFg : FnGraph
-staticCellFg = MkFnGraph "mk_static_cell" listTy 0
+staticCellFg = MkFnGraph 6 "mk_static_cell" listTy 0
   [ bindNode 0 i64Ty  0 [] (InstConst (CBits W64 Signed 7))
   , bindNode 1 listTy 0 [] (InstConst (CAtom 1 0))
   , bindNode 2 listTy 0 [0, 1] (InstCon 1 1 FreshCell)
@@ -261,7 +270,7 @@ staticCellFg = MkFnGraph "mk_static_cell" listTy 0
   [ MkRegionNode 0 Nothing RgnFnBody [] [] [2] 3 ]
 
 fibFg : FnGraph
-fibFg = MkFnGraph "fib" i64Ty 0
+fibFg = MkFnGraph 7 "fib" i64Ty 0
   [ bindNode 1 i64Ty 0 [] (InstConst (CBits W64 Signed 1))
   , bindNode 2 TBool 0 [0, 1] (InstAlu AluSLe) -- n <= 1
   , (mkTermNode 3 0 [2] (InstSwitch [(1, 1)] 2)).node
@@ -269,10 +278,10 @@ fibFg = MkFnGraph "fib" i64Ty 0
   , (mkTermNode 4 1 [0] InstReturn).node
   -- Arm 2: n > 1 -> fib(n - 1) + fib(n - 2)
   , bindNode 5 i64Ty 2 [0, 1] (InstAlu AluSub) -- n - 1
-  , bindNode 6 i64Ty 2 [5] (InstCall "fib")
+  , bindNode 6 i64Ty 2 [5] (InstCall 7)
   , bindNode 7 i64Ty 2 [] (InstConst (CBits W64 Signed 2))
   , bindNode 8 i64Ty 2 [0, 7] (InstAlu AluSub) -- n - 2
-  , bindNode 9 i64Ty 2 [8] (InstCall "fib")
+  , bindNode 9 i64Ty 2 [8] (InstCall 7)
   , bindNode 10 i64Ty 2 [6, 9] (InstAlu AluAdd)
   , (mkTermNode 11 2 [10] InstReturn).node
   ]
@@ -281,7 +290,7 @@ fibFg = MkFnGraph "fib" i64Ty 0
   , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [6, 9] 11 ]
 
 arrayPipeFg : FnGraph
-arrayPipeFg = MkFnGraph "array_pipeline" i64Ty 0
+arrayPipeFg = MkFnGraph 8 "array_pipeline" i64Ty 0
   [ bindNode 0 i64Ty 0 []     (InstConst (CBits W64 Signed 4))
   , bindNode 1 (TArray 1 i64Ty) 0 [0]    (InstArrayBuild 1 1) -- a[i] = i * 2 + 1
   , bindNode 2 (TArray 1 i64Ty) 0 [0]    (InstArrayBuild 1 2) -- b[j] = a[j] + 10
@@ -308,20 +317,20 @@ arrayPipeFg = MkFnGraph "array_pipeline" i64Ty 0
   , MkRegionNode 2 (Just 0) RgnArrayBody [MkBlockArg 15 i64Ty Borrow] [] [16]         19 ]
 
 mainFg : FnGraph
-mainFg = MkFnGraph "idris_main" TUnit 0
+mainFg = MkFnGraph 9 "idris_main" TUnit 0
   [ bindNode 0 i64Ty  0 [] (InstConst (CBits W64 Signed 10))
-  , bindNode 1 listTy 0 [] (InstCall "mk_static_cell")      -- [7] (.rodata tail!)
-  , bindNode 2 listTy 0 [0, 1] (InstCall "build_range")     -- [1..10, 7]
-  , bindNode 3 listTy 0 [2]    (InstCall "inc_hd")          -- [2,2,3..10, 7]
-  , bindNode 4 listTy 0 [3]    (InstCall "keep_odd")        -- [3,5,7,9,7]
-  , bindNode 5 i64Ty  0 [4]    (InstCall "sum_list")        -- 31
-  , bindNode 6 i64Ty  0 [5]    (InstCall "apply_adder")     -- 41
+  , bindNode 1 listTy 0 [] (InstCall staticCellFg.fnId)      -- [7] (.rodata tail!)
+  , bindNode 2 listTy 0 [0, 1] (InstCall buildRangeFg.fnId)     -- [1..10, 7]
+  , bindNode 3 listTy 0 [2]    (InstCall incHdFg.fnId)          -- [2,2,3..10, 7]
+  , bindNode 4 listTy 0 [3]    (InstCall keepOddFg.fnId)        -- [3,5,7,9,7]
+  , bindNode 5 i64Ty  0 [4]    (InstCall sumListFg.fnId)        -- 31
+  , bindNode 6 i64Ty  0 [5]    (InstCall applyAdderFg.fnId)     -- 41
   , bindNode 7 i64Ty  0 []     (InstConst (CBits W64 Signed 8))
-  , bindNode 8 i64Ty  0 [7]    (InstCall "checked_step")    -- 8
+  , bindNode 8 i64Ty  0 [7]    (InstCall checkedStepFg.fnId)    -- 8
   , bindNode 9 i64Ty  0 [6, 8] (InstAlu AluAdd)               -- 49
-  , bindNode 10 i64Ty  0 [0]    (InstCall "fib")             -- fib(10) = 55
+  , bindNode 10 i64Ty  0 [0]    (InstCall fibFg.fnId)             -- fib(10) = 55
   , bindNode 11 i64Ty  0 [9, 10] (InstAlu AluAdd)              -- 104
-  , bindNode 12 i64Ty  0 []     (InstCall "array_pipeline")  -- 28
+  , bindNode 12 i64Ty  0 []     (InstCall arrayPipeFg.fnId)  -- 28
   , bindNode 13 i64Ty  0 [11, 12] (InstAlu AluAdd)             -- 132!
   , bindNode 14 TStr   0 []     (InstConst (CStr "idris-middle-end-result="))
   , bindNode 15 TUnit  0 [14]   (extCall SymIoPutStr)
@@ -336,7 +345,7 @@ mainFg = MkFnGraph "idris_main" TUnit 0
 public export
 mkFullPipelineDemoMod : UIRModule
 mkFullPipelineDemoMod =
-  MkUIRModule "idris_main" listSums [MkClosSig [(i64Ty, Borrow)] i64Ty]
+  moduleOf mainFg.fnId listSums [MkClosSig [(i64Ty, Borrow)] i64Ty]
        [applyAdderFg, checkedStepFg, buildRangeFg, incHdFg, keepOddFg, sumListFg,
         staticCellFg, fibFg, arrayPipeFg, mainFg]
 
@@ -360,7 +369,7 @@ mutualCalls m = do
 pipeline : UIRModule -> Tested (List String)
 pipeline m = do
   raw <- assertOk "decode module" (decodeModule (encodeModule m))
-  names <- assertEq "wire preserves source coordinates through ingress" True (m == raw)
+  names <- assertEq "wire preserves source coordinates through ingress" True (numbered m == Right raw)
   input <- assertOk "admit source" (admitSource noImports ProgramImage "TestPipe" raw)
   plan <- assertOk "prepare the full module" (prepareMiddleEnd targetAppleM6 noImports input)
   let memory = (memoryProgram plan).mod
@@ -370,7 +379,7 @@ pipeline m = do
       nodes = concatMap (.nodes) physical.fns
       ops = map (.op) nodes
   decoded <- assertOk "decode verified module" (decodeVerifiedModule PhPostFrames noImports (encodeModule physical))
-  wire <- assertEq "post-frame graph survives verified binary round trip" True (physical == decoded.mod)
+  wire <- assertEq "post-frame graph survives verified binary round trip" True (numbered physical == Right decoded.mod)
   lowered <- assertEq "lambda and apply retire before emission"
                (1, False) (stats.defuncStats.lambdasLowered,
                  any (\op => elem op ops) [OpLambda, OpApply])
@@ -406,7 +415,7 @@ pipeline m = do
 -- the evidence that makes division in the default arm well formed.
 divisionWitness : Tested String
 divisionWitness = do
-  let fee = MkFnGraph "fee" u32Ty 0
+  let fee = MkFnGraph 0 "fee" u32Ty 0
         [ bindNode 1 u32Ty 0 [0] InstTag
         , (mkTermNode 2 0 [1] (InstSwitch [(0, 1)] 2)).node
         , (mkTermNode 3 1 [1] InstReturn).node
@@ -416,11 +425,11 @@ divisionWitness = do
         [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 (TSum 1) Owned] [] [1] 2
         , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 3
         , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [] 6 ]
-      order = MkFnGraph "order" u32Ty 0
+      order = MkFnGraph 1 "order" u32Ty 0
         [ bindNode 0 (TSum 1) 0 [] (InstConst (CAtom 1 1))
-        , (mkTermNode 1 0 [0] (InstTailCall "fee")).node ]
+        , (mkTermNode 1 0 [0] (InstTailCall 0)).node ]
         [ MkRegionNode 0 Nothing RgnFnBody [] [] [] 1 ]
-      m = MkUIRModule "order" [(1,[[],[]])] [] [fee,order]
+      m = moduleOf 1 [(1,[[],[]])] [] [fee,order]
   entered <- assertOk "admit guarded fee" (checkLinked PhPostDefunc noImports m)
   change <- assertOk "plan transitions" (optimizeTransitions m)
   _ <- assertOk "preserve divisor evidence" (checkRevision PhPostDefunc noImports m entered change)

@@ -13,6 +13,7 @@ import Core.TT.Primitive
 import Core.TT.Term
 import Data.List
 import Data.Maybe
+import Data.SortedMap
 import Data.Vect
 import Front.Builder
 import Front.Diag
@@ -43,17 +44,14 @@ ensureSynthFn key stem params retTy build = do
     Just (SpecPending info)  => ok info
     Just (SpecRejected err)  => failE err
     Nothing => do
-      let fnIdx = st.nextFn
-          mangled = "idr___" ++ stem ++ "__f" ++ show fnIdx
-          paramList = toList params
-          info = MkFnInfo fnIdx mangled paramList retTy
-          (pIds, b0) = initFnBuilder mangled paramList retTy
+      info <- newFn ("idr___" ++ stem) (toList params) retTy
+      let (pIds, b0) = initFnBuilder info
       case zipVectList params pIds of
-        Nothing => failE (ErrInternal mangled Misfit)
+        Nothing => failE (ErrInternal info.mangledName Misfit)
         Just pVect => case build st.sumInfos info pVect b0 of
           Left err => failE err
           Right fg => do
-            put LSt ({ nextFn := S fnIdx, fnMap $= StringMap.insert key (SpecResolved info), fnGraphs $= IntMap.insert (cast fnIdx) fg } st)
+            update LSt { fnMap $= StringMap.insert key (SpecResolved info), fnGraphs $= SortedMap.insert info.fnId fg }
             ok info
 
 switchArm : FnBuilder -> (FnBuilder -> Either FrontErr RegionEnd) -> Either FrontErr (RegionId, FnBuilder)

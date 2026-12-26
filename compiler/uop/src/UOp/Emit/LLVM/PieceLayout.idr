@@ -6,7 +6,9 @@ import Linear.ST
 import Data.Maybe
 import UOp.Arena
 import UOp.Op
+import UOp.Pass.InlineUtil
 import UOp.Pass.Layout
+import UOp.Pass.STTables
 import UOp.Pass.TailLoop
 import UOp.Types
 
@@ -58,32 +60,15 @@ projectExit RMFnReturn CCTail CCTail x y with (x == y)
   _ | False = Refl
 projectExit (RMInlineExit _) src dst x y = Refl
 
-export
-linkedSlots : List FnGraph -> StrMap (Nat, Ty)
-linkedSlots = go 0 smEmpty
-  where
-    go : Nat -> StrMap (Nat, Ty) -> List FnGraph -> StrMap (Nat, Ty)
-    go _ acc [] = acc
-    go i acc (f :: fs) = go (S i) (smInsert f.fnName (i, f.retTy) acc) fs
-
 -- Only the call site can discharge a frame, even for a tail-call symbol.
 export
-markTailST : StrMap (Nat, Ty) -> UIRModule -> ST s (STBitSet s)
-markTailST index m = do
-  bits <- newSTBitSet (length m.fns)
-  position <- newSTRef (the Nat 0)
-  forEachST m.fns (\f => do
-    i <- readSTRef position
-    writeSTRef position (S i)
-    forEachST f.nodes (\n => case n.instr of
-      InstTailCall name =>
-        whenJustST (smLookup name index) (\(j, ty) => whenST (ty == f.retTy) $ do
-          setBitST bits i
-          setBitST bits j)
-      _ => pure ()))
+tailConventionsST : Bool -> UIRModule -> ST s (STSet FnId s)
+tailConventionsST isPtx m = do
+  bits <- newSTBitSet m.nextFn
+  fns <- indexFnsST m
+  unlessST isPtx $ forEachST m.fns (\f => forEachST f.nodes (\n => case n.instr of
+    InstTailCall fn => whenJustST !(lookupST fns fn) (\callee => whenST (callee.retTy == f.retTy) $ do
+      setBitST bits f.fnId
+      setBitST bits fn)
+    _ => pure ()))
   pure bits
-
-export
-tailConventionsST : Bool -> UIRModule -> ST s (STBitSet s)
-tailConventionsST True m = newSTBitSet (length m.fns)
-tailConventionsST False m = markTailST (linkedSlots m.fns) m

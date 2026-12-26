@@ -92,7 +92,7 @@ tableBuilderNode nd = case nd.instr of
 -- Only tag inspection and projection followed by indexing or length are
 -- observations. A tail call, a forwarded alias or any other use disqualifies
 -- the producer globally, including when it has another read-only caller.
-checkTableUses : STBitSet s -> List (Nat, UOpId) -> FnGraph -> ST s ()
+checkTableUses : STSet FnId s -> List (FnId, UOpId) -> FnGraph -> ST s ()
 checkTableUses _ [] _ = pure ()
 checkTableUses escaped calls fg = do
   let cap = definitionCapacity fg
@@ -149,15 +149,14 @@ buildInLoopRgnBitsST fg = do
 
 -- Use all direct calls, including those in memo bodies. Tail-loop
 -- planning builds a narrower graph, but shares the same SCC traversal.
-computeInCycleBitsST : STIdTable Nat s (List Nat) -> ST s (STBitSet s)
-computeInCycleBitsST edges = do
-  inCycle <- newSTBitSet (idTableCap edges)
-  components <- strongComponentsST edges
+computeInCycleBitsST : Bound Functions -> STIdTable FnId s (List FnId) -> ST s (STSet FnId s)
+computeInCycleBitsST end edges = do
+  inCycle <- newSTBitSet end
+  components <- idComponentsST edges
   forEachST components (\component =>
     case component of
       [u] => do
-        targets <- readIdTableOr edges u []
-        whenST (elem u targets) (setBitST inCycle u)
+        whenST (maybe False (elem u) !(readIdTable edges u)) (setBitST inCycle u)
       _ => forEachST component (setBitST inCycle))
   pure inCycle
 
@@ -222,8 +221,7 @@ memoizePureCafs : UIRModule -> (UIRModule, Nat)
 memoizePureCafs mod =
   if not (any candidate mod.fns) then (mod, 0)
      else runST (\s => do
-       let nFns      = length mod.fns
-           fnNameMap = buildNameIdx 0 mod.fns smEmpty
+       let end       = mod.nextFn
            sumCap    = foldl (\m, (sid, _) => max m (S sid)) 0 mod.sums
            sumBound  = S (length mod.sums * 8 + 32)
        uniqSums  <- newSTBitSet sumCap
@@ -237,62 +235,56 @@ memoizePureCafs mod =
              otherTy =>
                modifySTRef uniqOtherRef (\xs => if elem otherTy xs then xs else otherTy :: xs)))
        uniqOther <- readSTRef uniqOtherRef
-       edges     <- newSTIdTable {s} nFns (the (List Nat) [])
-       callSites <- newSTArray nFns (the Nat 0)
-       inLoop    <- newSTBitSet nFns
-       tableRoots <- newSTBitSet nFns
-       escaped <- newSTBitSet nFns
-       uIdxRef   <- newSTRef (the Nat 0)
-       forEachST mod.fns (\fg => do
-         u <- readSTRef uIdxRef; writeSTRef uIdxRef (S u)
-         case fg.retTy of
+       edges     <- newSTIdTable {s} end (the (List FnId) [])
+       callSites <- newSTIdTable end (the Nat 0)
+       inLoop    <- newSTBitSet end
+       tableRoots <- newSTBitSet end
+       escaped <- newSTBitSet end
+       forEachST mod.fns (\fg => case fg.retTy of
            TSum _ => whenST (maybe False isNil fg.rootArgs && any buildsTable fg.nodes)
-                       (setBitST tableRoots u)
+                       (setBitST tableRoots fg.fnId)
            _ => pure ())
-       writeSTRef uIdxRef 0
        forEachST mod.fns (\fg => do
-         u <- readSTRef uIdxRef; writeSTRef uIdxRef (S u)
          loopRgns <- buildInLoopRgnBitsST fg
          tgtsVec  <- newSTVec 8
-         tableCalls <- newSTRef (the (List (Nat, UOpId)) [])
+         tableCalls <- newSTRef (the (List (FnId, UOpId)) [])
          forEachST fg.nodes (\nd =>
            whenST (isCallNode nd) (
              case directCall nd of
-               Just ct =>
-                 whenJustST (smLookup ct.callee fnNameMap) (\ci => do
+               Just ct => do
+                   let ci = ct.callee
                    _ <- pushSTVec tgtsVec ci
-                   modifySTArrayNat callSites ci S
+                   modifyIdTable callSites ci S
                    whenST (isNil nd.src) $ do
                      candidate <- testBitST tableRoots ci
                      whenST candidate $
                        ifST (nd.op == OpTailCall) (setBitST escaped ci)
                          (modifySTRef tableCalls ((ci, nd.nodeId) ::))
                    inL <- testBitST loopRgns nd.home
-                   whenST inL (setBitST inLoop ci))
+                   whenST inL (setBitST inLoop ci)
                _ => pure ()))
          calls <- readSTRef tableCalls
          checkTableUses escaped calls fg
          tgts <- toListSTVec tgtsVec
-         writeIdTable edges u tgts)
-       inCycle  <- computeInCycleBitsST edges
+         writeIdTable edges fg.fnId tgts)
+       inCycle  <- computeInCycleBitsST end edges
        -- Both worklists mark before pushing. Each pops at most one
        -- entry per function, followed by the final empty pop.
-       mayMulti <- newSTBitSet nFns
-       wl       <- newSTVec nFns
-       forRangeST 0 nFns (\u => do
+       mayMulti <- newSTBitSet end
+       wl       <- newSTVec end.size
+       forIdsST end (\u => do
          ic <- testBitST inCycle u
-         cs <- readSTArrayNat callSites u
+         cs <- readIdTable callSites u
          il <- testBitST inLoop u
          whenST (ic || fromMaybe 0 cs >= 2 || il) (do setBitST mayMulti u; _ <- pushSTVec wl u; pure ()))
-       whileFuelST (S nFns) (do
+       whileFuelST (S end.size) (do
          mu <- popSTVec wl
          case mu of
            Nothing => pure False
            Just u  => do
-             nbrs <- readIdTableOr edges u []
-             forEachST nbrs (\v => do
+             whenJustST !(readIdTable edges u) (\nbrs => forEachST nbrs (\v => do
                seen <- testBitST mayMulti v
-               unlessST seen (do setBitST mayMulti v; _ <- pushSTVec wl v; pure ()))
+               unlessST seen (do setBitST mayMulti v; _ <- pushSTVec wl v; pure ())))
              pure True)
        let sumTbl = keyIndex fst mod.sums
            isUniqueRetTy : Ty -> ST s Bool
@@ -300,9 +292,9 @@ memoizePureCafs mod =
              ifST (sid < sumCap) (testBitST uniqSums sid) (pure (elem (TSum sid) uniqOther))
            isUniqueRetTy t = pure (elem t uniqOther)
 
-           syntacticCafOk : Nat -> FnGraph -> ST s Bool
-           syntacticCafOk fi fg =
-             ifST (not (freshNullary fg) || fg.fnName == mod.entryName || fg.retTy == TUnit)
+           syntacticCafOk : FnGraph -> ST s Bool
+           syntacticCafOk fg = let fi = fg.fnId in
+             ifST (not (freshNullary fg) || fg.fnId == mod.entry || fg.retTy == TUnit)
                (pure False) $ do
                  isUniq <- isUniqueRetTy fg.retTy
                  ifST isUniq (pure False) $ do
@@ -312,31 +304,27 @@ memoizePureCafs mod =
                    mm <- testBitST mayMulti fi
                    ifST (ic || not mm || bad || not (cafBodyOk table fg)) (pure False)
                         (isPureCafRetTyST sumTbl sumBound table fg.retTy)
-       eligSet <- newSTBitSet nFns
+       eligSet <- newSTBitSet end
        eligRef <- newSTRef False
-       eiRef   <- newSTRef (the Nat 0)
        forEachST mod.fns (\fg => do
-         fi <- readSTRef eiRef; writeSTRef eiRef (S fi)
-         ok <- syntacticCafOk fi fg
-         whenST ok (do setBitST eligSet fi; writeSTRef eligRef True))
+         ok <- syntacticCafOk fg
+         whenST ok (do setBitST eligSet fg.fnId; writeSTRef eligRef True))
        hasElig <- readSTRef eligRef
        ifST (not hasElig) (pure (mod, 0)) (do
-         localImp <- newSTBitSet nFns
-         notBuilder <- newSTBitSet nFns
-         liRef    <- newSTRef (the Nat 0)
+         localImp <- newSTBitSet end
+         notBuilder <- newSTBitSet end
          forEachST mod.fns (\fg => do
-           i <- readSTRef liRef; writeSTRef liRef (S i)
-           unlessST (all tableBuilderNode fg.nodes) (setBitST notBuilder i)
-           whenST (fnHasLocalImpure fg) (setBitST localImp i))
-         vis <- newSTBitSet nFns
-         stk <- newSTVec nFns
-         let reachesImpure : Nat -> ST s Bool
+           unlessST (all tableBuilderNode fg.nodes) (setBitST notBuilder fg.fnId)
+           whenST (fnHasLocalImpure fg) (setBitST localImp fg.fnId))
+         vis <- newSTBitSet end
+         stk <- newSTVec end.size
+         let reachesImpure : FnId -> ST s Bool
              reachesImpure start = do
                table <- testBitST tableRoots start
                clearAllST vis; clearSTVec stk
                setBitST vis start; _ <- pushSTVec stk start
                impRef <- newSTRef False
-               whileFuelST (S nFns) (do
+               whileFuelST (S end.size) (do
                  hit <- readSTRef impRef
                  ifST hit (pure False) (do
                    mu <- popSTVec stk
@@ -346,20 +334,17 @@ memoizePureCafs mod =
                        imp <- testBitST localImp u
                        unsafeBody <- testBitST notBuilder u
                        ifST (imp || (table && unsafeBody)) (do writeSTRef impRef True; pure False) (do
-                         nbrs <- readIdTableOr edges u []
-                         forEachST nbrs (\v => do
+                         whenJustST !(readIdTable edges u) (\nbrs => forEachST nbrs (\v => do
                            seen <- testBitST vis v
-                           unlessST seen (do setBitST vis v; _ <- pushSTVec stk v; pure ()))
+                           unlessST seen (do setBitST vis v; _ <- pushSTVec stk v; pure ())))
                          pure True)))
                readSTRef impRef
-         outFns <- newSTVec nFns
+         outFns <- newSTVec end.size
          cntRef <- newSTRef (the Nat 0)
-         fiRef  <- newSTRef (the Nat 0)
          forEachST mod.fns (\fg => do
-           fi <- readSTRef fiRef; writeSTRef fiRef (S fi)
-           sOk <- testBitST eligSet fi
+           sOk <- testBitST eligSet fg.fnId
            canCaf <- ifST (not sOk) (pure False) (do
-                       imp <- reachesImpure fi; pure (not imp))
+                       imp <- reachesImpure fg.fnId; pure (not imp))
            ifST canCaf
              (do _ <- pushSTVec outFns (wrapCaf fg); modifySTRef cntRef S)
              (do _ <- pushSTVec outFns fg; pure ()))
@@ -368,8 +353,4 @@ memoizePureCafs mod =
          pure ({ fns := fns' } mod, cnt)))
   where
     candidate : FnGraph -> Bool
-    candidate fg = fg.fnName /= mod.entryName && fg.retTy /= TUnit && maybe False null fg.rootArgs
-
-    buildNameIdx : Nat -> List FnGraph -> StrMap Nat -> StrMap Nat
-    buildNameIdx _ [] acc = acc
-    buildNameIdx i (f :: fs) acc = buildNameIdx (S i) fs (smInsert f.fnName i acc)
+    candidate fg = fg.fnId /= mod.entry && fg.retTy /= TUnit && maybe False null fg.rootArgs

@@ -149,15 +149,11 @@ mutual
       Just (SpecPending info)  => ok info
       Just (SpecRejected err)  => failE err
       Nothing => do
-        let fnIdx   = st.nextFn
-            -- No finite walk tests a type whose bound changes as it recurses.
-            changing = isJust (StringMap.lookup building st.fnMap)
-            mangled = "idr___transport_sum__f" ++ show fnIdx
-            params  = [(TSum srcInfo.sumId, Owned)]
-            retTy   = TSum dstInfo.sumId
-            info    = MkFnInfo fnIdx mangled params retTy
-            (pIds, b0) = initFnBuilder mangled params retTy
-        put LSt ({ nextFn := S fnIdx, fnMap $= StringMap.insert building (SpecPending info) . StringMap.insert key (SpecPending info) } st)
+        -- No finite walk tests a type whose bound changes as it recurses.
+        let changing = isJust (StringMap.lookup building st.fnMap)
+        info <- newFn "idr___transport_sum" [(TSum srcInfo.sumId, Owned)] (TSum dstInfo.sumId)
+        update LSt { fnMap $= StringMap.insert building (SpecPending info) . StringMap.insert key (SpecPending info) }
+        let (pIds, b0) = initFnBuilder info
         case pIds of
           [srcP] =>
             let bodyAct : Core (Either FrontErr RegionEnd)
@@ -172,9 +168,9 @@ mutual
             in bindL bodyAct $ \end =>
                bindL (finishRootM end) $ \fg => do
                  update LSt { fnMap $= StringMap.insert key (SpecResolved info) . (if changing then id else StringMap.delete building)
-                            , fnGraphs $= IntMap.insert (cast fnIdx) fg }
+                            , fnGraphs $= SortedMap.insert info.fnId fg }
                  ok info
-          _ => failE (ErrInternal mangled Misfit)
+          _ => failE (ErrInternal info.mangledName Misfit)
 
   ||| Structural representation transport for `rewrite__impl` and `replace` when
   ||| source and destination types differ in physical layout (e.g. `Fin 6 -> Fin 1`,
@@ -363,11 +359,9 @@ applyClosureArgs cb fc lenv curUid curTy@(TSum sid) (a :: rest) b0 = do
         site <- case SortedMap.lookup key st1.polySites of
           Just s  => pure s
           Nothing => do
-            let fnIdx = st1.nextFn
-                nm    = "__idris_poly_apply_" ++ show sid ++ "__f" ++ show fnIdx
-                params = (TSum sid, Owned) :: either (const []) singleton arg
-                s     = MkPolyApplySite (MkFnInfo fnIdx nm params retTy) sid fc (map fst arg) 0
-            put LSt ({ nextFn := S fnIdx, polySites $= SortedMap.insert key s } st1)
+            info <- newFn ("__idris_poly_apply_" ++ show sid) ((TSum sid, Owned) :: either (const []) singleton arg) retTy
+            let s = MkPolyApplySite info sid fc (map fst arg) 0
+            update LSt { polySites $= SortedMap.insert key s }
             pure s
         let apply : List UOpId -> FnBuilder -> Core (Either FrontErr (UOpId, Ty, FnBuilder))
             apply xs b = bindL (pure (emitCall (fcToLoc fc) site.function (curUid :: xs) b)) $ \(u, next) =>

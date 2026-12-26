@@ -1303,7 +1303,7 @@ next prog self nd operands h = run nd.instr nd.ty operands
         Just (Prints (VStr s)) => back (Right ((TUnit ** VUnit), { traceRev $= (EvStdout (pack s) ::) } h))
         Just (Gives v)         => back (Right (v, h))
         Just (Exits code)      => Done (Left (StopExited (cast code) ({ traceRev $= (EvExit (cast code) ::) } h)))
-    run (InstCall callee) _ vs = case find (\f => f.fnName == callee) prog of
+    run (InstCall callee) _ vs = case find (\f => f.fnId == callee) prog of
       Nothing => step (Left (FaultMissingFn nd.nodeId))
       Just fg => Apart fg fg.root vs h (result fg.root)
     run InstReturn _ vs = leaves $ case vs of
@@ -1315,7 +1315,7 @@ next prog self nd operands h = run nd.instr nd.ty operands
       [Just k] => Pick (dispatch k arms other)
       _        => unfit
     run (InstTailCall callee) _ _ = leaves $
-      maybe (Stop (StopFault (FaultMissingFn nd.nodeId) h)) Become (find (\f => f.fnName == callee) prog)
+      maybe (Stop (StopFault (FaultMissingFn nd.nodeId) h)) Become (find (\f => f.fnId == callee) prog)
     run (InstCrash cause loc) _ vs = leaves $
       maybe unfit (\payload => Stop (reportCrash nd.nodeId payload loc h)) (crashPayload cause vs)
 

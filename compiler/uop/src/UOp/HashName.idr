@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Tail-biased 64-bit hashed string keys and zero-allocation prefix checks for
-||| compiler symbol tables (`Callees`, `StrMap`, `Demands`).
+||| compiler symbol tables (`StrMap`).
 |||
 ||| Mangled Idris symbols share long module prefixes (`idr_Core_Normalise_...`)
 ||| and diverge at their trailing ordinal (`__f12345`). Mixing the length, tail
@@ -38,27 +38,6 @@ hashName64 s =
            h8 = stepHash s n (n - 8) h7
            h9 = stepHash s n (div n 2) h8
        in stepHash s n 0 h9
-
-public export
-record HashedName where
-  constructor MkHashedName
-  hash : Bits64
-  text : String
-
-public export
-hashName : String -> HashedName
-hashName s = MkHashedName (hashName64 s) s
-
-public export
-Eq HashedName where
-  a == b = a.hash == b.hash && a.text == b.text
-
-public export
-Ord HashedName where
-  compare a b =
-    case compare a.hash b.hash of
-      EQ => compare a.text b.text
-      o  => o
 
 ||| Zero-allocation exact scalar prefix check without `unpack`.
 public export
@@ -119,3 +98,60 @@ parseNatSuffix s off =
       in if c >= '0' && c <= '9'
            then go k (i + 1) (acc * 10 + cast (ord c - ord '0'))
            else Nothing
+
+-- Monomorphic total Red-Black string map (`StrMap`)
+-- Zero interface dictionary overhead, O(log N) lookup/insert.
+
+public export
+data RBColor = RBRed | RBBlack
+
+public export
+data StrMap : Type -> Type where
+  SME : StrMap v
+  SMT : RBColor -> StrMap v -> Bits64 -> String -> v -> StrMap v -> StrMap v
+
+public export
+smEmpty : StrMap v
+smEmpty = SME
+
+smLookupHash : Bits64 -> String -> StrMap v -> Maybe v
+smLookupHash _ _ SME = Nothing
+smLookupHash hk k (SMT _ l nh nk nv r) =
+  if hk < nh then smLookupHash hk k l
+  else if hk > nh then smLookupHash hk k r
+  else case compare k nk of
+    LT => smLookupHash hk k l
+    GT => smLookupHash hk k r
+    EQ => Just nv
+
+public export
+smLookup : String -> StrMap v -> Maybe v
+smLookup k t = smLookupHash (hashName64 k) k t
+
+smBalance : RBColor -> StrMap v -> Bits64 -> String -> v -> StrMap v -> StrMap v
+smBalance RBBlack (SMT RBRed (SMT RBRed a hx x vx b) hy y vy c) hz z vz d =
+  SMT RBRed (SMT RBBlack a hx x vx b) hy y vy (SMT RBBlack c hz z vz d)
+smBalance RBBlack (SMT RBRed a hx x vx (SMT RBRed b hy y vy c)) hz z vz d =
+  SMT RBRed (SMT RBBlack a hx x vx b) hy y vy (SMT RBBlack c hz z vz d)
+smBalance RBBlack a hx x vx (SMT RBRed (SMT RBRed b hy y vy c) hz z vz d) =
+  SMT RBRed (SMT RBBlack a hx x vx b) hy y vy (SMT RBBlack c hz z vz d)
+smBalance RBBlack a hx x vx (SMT RBRed b hy y vy (SMT RBRed c hz z vz d)) =
+  SMT RBRed (SMT RBBlack a hx x vx b) hy y vy (SMT RBBlack c hz z vz d)
+smBalance col l hk k v r = SMT col l hk k v r
+
+smIns : Bits64 -> String -> v -> StrMap v -> StrMap v
+smIns hk k v SME = SMT RBRed SME hk k v SME
+smIns hk k v (SMT col l nh nk nv r) =
+  if hk < nh then smBalance col (smIns hk k v l) nh nk nv r
+  else if hk > nh then smBalance col l nh nk nv (smIns hk k v r)
+  else case compare k nk of
+    LT => smBalance col (smIns hk k v l) nh nk nv r
+    GT => smBalance col l nh nk nv (smIns hk k v r)
+    EQ => SMT col l hk k v r
+
+public export
+smInsert : String -> v -> StrMap v -> StrMap v
+smInsert k v t =
+  case smIns (hashName64 k) k v t of
+    SMT _ l nh nk nv r => SMT RBBlack l nh nk nv r
+    SME                => SME

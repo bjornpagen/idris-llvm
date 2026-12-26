@@ -10,6 +10,7 @@ module UOp.Pass.Tail
 import Data.Bits
 import Data.List
 import Data.Maybe
+import Data.SortedSet
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
@@ -56,25 +57,6 @@ Show TailStats where
 
 -- 1. Trailing `Call + Return` -> `OpTailCall` promotion
 
-buildFnSigMap : List FnGraph -> StrMap (FnGraph, Nat) -> StrMap (FnGraph, Nat)
-buildFnSigMap [] acc = acc
-buildFnSigMap (fg :: rest) acc =
-  let acc1 = case smLookup fg.fnName acc of
-               Just _  => acc
-               Nothing => smInsert fg.fnName (fg, fg.paramCount) acc
-  in buildFnSigMap rest acc1
-
-calleeCompatibleMap : StrMap (FnGraph, Nat) -> Ty -> UOpNode -> Bool
-calleeCompatibleMap sigMap callerRet callNd =
-  case callNd.instr of
-    InstCall nm => compatible nm
-    _ => False
-  where
-    compatible : String -> Bool
-    compatible nm = case smLookup nm sigMap of
-      Just (callee, arity) => callee.retTy == callerRet && length callNd.src == arity
-      Nothing => False
-
 lastElem : List a -> Maybe a
 lastElem [] = Nothing
 lastElem [x] = Just x
@@ -97,8 +79,8 @@ returnsValueST arena seen (_ :: rs) (InstJump j) = do
   pure result
 returnsValueST _ _ _ _ = pure False
 
-markTailCallsInFnST : StrMap (FnGraph, Nat) -> FnGraph -> ST s FnGraph
-markTailCallsInFnST sigMap fg0 =
+markTailCallsInFnST : STMap FnId s FnGraph -> FnGraph -> ST s FnGraph
+markTailCallsInFnST bodies fg0 =
   ifST (not (any (\n => n.op == OpCall) fg0.nodes)) (pure fg0) $ do
     arena   <- loadFnArenaST fg0
     nCap      <- readSTRef arena.nextNode
@@ -121,10 +103,11 @@ markTailCallsInFnST sigMap fg0 =
                 Just 1 <- readIdTable uses retVal | _ => pure ()
                 whenST (lastElem rn.stmts == Just retVal) $ do
                   mCall <- lookupNodeST arena retVal
-                  whenJustST mCall (\callNd =>
-                    whenST (calleeCompatibleMap sigMap fg0.retTy callNd) $ do
-                      InstCall nm <- pure callNd.instr | _ => pure ()
-                      putNodeST arena (mkTermNode termNd.nodeId termNd.home callNd.src (InstTailCall nm)).node
+                  whenJustST mCall (\callNd => do
+                    InstCall fn <- pure callNd.instr | _ => pure ()
+                    Just callee <- lookupST bodies fn | Nothing => pure ()
+                    whenST (callee.retTy == fg0.retTy && callee.paramCount == length callNd.src) $ do
+                      putNodeST arena (mkTermNode termNd.nodeId termNd.home callNd.src (InstTailCall fn)).node
                       setBitST removedBS retVal
                       writeSTRef hasRemRef True)
               _ => pure ())))
@@ -134,10 +117,10 @@ markTailCallsInFnST sigMap fg0 =
 export
 exposeTailCalls : UIRModule -> UIRModule
 exposeTailCalls mod = runST (\s => do
-  let sigMap = buildFnSigMap mod.fns smEmpty
+  bodies <- indexFnsST {s} mod
   outVec <- newSTVec (max 4 (length mod.fns))
   forEachST mod.fns (\fg => do
-    fg1 <- markTailCallsInFnST {s} sigMap fg
+    fg1 <- markTailCallsInFnST bodies fg
     _ <- pushSTVec outVec fg1
     pure ())
   fns' <- toListSTVec outVec
@@ -326,9 +309,9 @@ armST arena basis uses inventory arity r = do
   let True = top.home == r.rgnId | False => pure Nothing
   let Just op = classifyAccumComb top arena.retTy | Nothing => pure Nothing
   Just (call, release) <- suffixST arena uses basis op u r.stmts | Nothing => pure Nothing
-  let InstCall name = call.instr | _ => pure Nothing
+  let InstCall fn = call.instr | _ => pure Nothing
   count <- readIdTable uses call.nodeId
-  let True = name == arena.fnName && call.home == r.rgnId && call.ty == arena.retTy &&
+  let True = fn == arena.fnId && call.home == r.rgnId && call.ty == arena.retTy &&
              length call.src == arity && count == Just (if isJust release then 2 else 1)
       | False => pure Nothing
   Just (parent, edge) <- consumerST arena uses op top call.nodeId inventory | Nothing => pure Nothing
@@ -347,7 +330,7 @@ selectArmsST arena basis uses returns inventory arity = go Nothing
         Just t <- lookupNodeST arena r.term | Nothing => pure False
         case t.instr of
           InstSwitch _ _ => pure True
-          InstTailCall name => pure (name == arena.fnName && length t.src == arity)
+          InstTailCall fn => pure (fn == arena.fnId && length t.src == arity)
           InstReturn => do
             [v] <- pure t.src | _ => pure False
             Just n <- lookupNodeST arena v | Nothing => pure False
@@ -422,7 +405,7 @@ closeFold : AccumOp -> ConstVal -> FnGraph -> Maybe FnGraph
 closeFold wanted seed g = do
   _ <- guard (constTy seed == g.retTy && all (\r => elem r.kind [RgnFnBody, RgnSwitchArm]) g.regions)
   (op, result) <- runST (\s => lowerAccumInFnST {s} (ObservedBase seed) g)
-  _ <- guard (wanted == op && all (\n => maybe True (\ct => ct.callee /= g.fnName) (directCall n)) result.nodes)
+  _ <- guard (wanted == op && all (\n => maybe True (\ct => ct.callee /= g.fnId) (directCall n)) result.nodes)
   pure result
 
 -- 2b. Boolean associative/commutative foldr loops (`BoolOr` / `BoolAnd`)
@@ -480,29 +463,24 @@ isPureReadNode nd = case nd.instr of
     in canEliminate sym.effects && not (extSymInvalidatesHeapReads sym)
   _ => False
 
-computeTotalPureFnsST : UIRModule -> STBitSet s -> StrMap Nat -> Nat -> ST s (STBitSet s)
-computeTotalPureFnsST mod multi fnIds nFns = do
-  totalBS <- newSTBitSet (max 1 nFns)
-  callDeps <- newSTIdTable (max 1 nFns) (the (List Nat) [])
-  idxRef <- newSTRef (the Nat 0)
+computeTotalPureFnsST : UIRModule -> STSet FnId s -> ST s (STSet FnId s)
+computeTotalPureFnsST mod multi = do
+  totalBS <- newSTBitSet mod.nextFn
+  callDeps <- newSTIdTable mod.nextFn (the (List FnId) [])
   forEachST mod.fns (\fg => do
-    i <- readSTRef idxRef
-    writeSTRef idxRef (S i)
-    let bad = any (\nd => case nd.instr of
+    let i = fg.fnId
+        bad = any (\nd => case nd.instr of
           InstCall _ => False
           InstTailCall _ => False
           _ => not (isPureReadNode nd)) fg.nodes
     unlessST bad $ do
-      okRef <- newSTRef True
-      forEachST fg.nodes (\nd => whenST !(readSTRef okRef) $ case directCall nd of
+      forEachST fg.nodes (\nd => case directCall nd of
         Nothing => pure ()
-        Just ct => case smLookup ct.callee fnIds of
-          Just ci => whenST (ci /= i) (modifyIdTable callDeps i (ci ::))
-          Nothing => writeSTRef okRef False)
-      whenST !(readSTRef okRef) $ do
+        Just ct => whenST (ct.callee /= i) (modifyIdTable callDeps i (ct.callee ::)))
+      do
         inM <- testBitST multi i
         unlessST (inM || any (\r => r.kind == RgnLoop) fg.regions) $ do
-          let selfNodes = filter (\nd => maybe False (\ct => ct.callee == fg.fnName) (directCall nd)) fg.nodes
+          let selfNodes = filter (\nd => maybe False (\ct => ct.callee == fg.fnId) (directCall nd)) fg.nodes
           ifST (null selfNodes) (setBitST totalBS i) $
             whenJustST (fastRootRegion fg) (\root => do
               ns <- loadNodeTblST fg.nodes
@@ -523,10 +501,10 @@ computeTotalPureFnsST mod multi fnIds nFns = do
                     _ => anyDec (S k) rest
               okDec <- anyDec 0 root.args
               whenST okDec (setBitST totalBS i)))
-  whileFuelST (S nFns) $ do
+  whileFuelST (S mod.nextFn.size) $ do
     changed <- newSTRef False
-    forRangeST 0 nFns (\i => whenST !(testBitST totalBS i) $ do
-      deps <- readIdTableOr callDeps i []
+    forIdsST mod.nextFn (\i => whenST !(testBitST totalBS i) $ do
+      deps <- fromMaybe [] <$> readIdTable callDeps i
       bad <- anyListST (\d => map not (testBitST totalBS d)) deps
       whenST bad $ do clearBitST totalBS i; writeSTRef changed True)
     readSTRef changed
@@ -560,12 +538,12 @@ stmtsAfter : UOpId -> List UOpId -> List UOpId
 stmtsAfter _ [] = []
 stmtsAfter target (u :: us) = if u == target then us else stmtsAfter target us
 
-lowerBoolAccumInFnST : STBitSet s -> StrMap Nat -> FnGraph -> ST s (Maybe FnGraph)
-lowerBoolAccumInFnST totalFns fnIds fg = do
+lowerBoolAccumInFnST : STSet FnId s -> FnGraph -> ST s (Maybe FnGraph)
+lowerBoolAccumInFnST totalFns fg = do
   let True = fg.retTy == TBool && not (any (\r => r.kind == RgnLoop || isValueSubRgnKind r.kind) fg.regions)
              && not (any (\n => elem n.op [OpHole, OpFrameOp, OpTailCall]) fg.nodes)
       | False => pure Nothing
-  let selfCalls = filter (\n => n.instr == InstCall fg.fnName) fg.nodes
+  let selfCalls = filter (\n => n.instr == InstCall fg.fnId) fg.nodes
   let True = not (null selfCalls) | False => pure Nothing
   arena <- loadFnArenaST fg
   Just body <- lookupRegionST arena fg.root | Nothing => pure Nothing
@@ -576,9 +554,7 @@ lowerBoolAccumInFnST totalFns fnIds fg = do
   returns <- computeFnRetRgnsST arena.rgnMap fg.regions rCap
   let canMove : UOpNode -> ST s Bool
       canMove nd = case nd.instr of
-        InstCall nm => case smLookup nm fnIds of
-          Just ci => testBitST totalFns ci
-          Nothing => pure False
+        InstCall fn => testBitST totalFns fn
         _ => pure (isPureReadNode nd)
   let checkCall : UOpNode -> ST s (Maybe BoolArm)
       checkCall c = do
@@ -622,10 +598,7 @@ lowerBoolAccumInFnST totalFns fnIds fg = do
   let borrowOnly = all (\a => a.argMode == Borrow || not (isManagedTy a.argTy)) body.args
   allPure <- ifST borrowOnly
     (allListST (\nd => case nd.instr of
-       InstCall nm => if nm == fg.fnName then pure True
-                      else case smLookup nm fnIds of
-                        Just ci => testBitST totalFns ci
-                        Nothing => pure False
+       InstCall fn => if fn == fg.fnId then pure True else testBitST totalFns fn
        _ => pure (isPureReadNode nd)) fg.nodes)
     (pure False)
   structDec <- ifST allPure (checkStructDec body.args arms arena) (pure False)
@@ -694,33 +667,27 @@ lowerBoolAccumInFnST totalFns fnIds fg = do
 public export
 runTailPassWithNotes : OptNotesConfig -> UIRModule -> LayoutTable -> (UIRModule, TailStats, List OptNote)
 runTailPassWithNotes noteCfg mod1 layouts = runST (\s => do
-    cg@(MkSTCallGraph count names marked _ _ _) <- computeCallGraphST {s} mod1
-    multi <- newSTBitSet (max 1 count)
+    cg <- computeCallGraphST {s} mod1
+    multi <- newSTBitSet mod1.nextFn
     forSuspendingST cg (\scc => case scc of
       _ :: _ :: _ => forEachST scc (setBitST multi)
       _ => pure ())
-    totalFns <- computeTotalPureFnsST mod1 multi names count
-    usedRef <- newSTRef names
-    indexRef <- newSTRef (the Nat 0)
-    outVec  <- newSTVec (max 4 count)
+    totalFns <- computeTotalPureFnsST mod1 multi
+    labels <- newSTRef (moduleLabels mod1)
+    next <- newSTRef mod1.nextFn
+    outVec  <- newSTVec (max 4 mod1.nextFn.size)
     selfRef <- newSTRef (the Nat 0)
     trmcRef <- newSTRef (the Nat 0)
     accRef  <- newSTRef (the Nat 0)
     noteLog <- newOptNoteLog noteCfg
     forEachST mod1.fns (\fg => do
-      -- Both membership and name reservations refer to the source row.
-      -- A split appends another result without shifting later source IDs.
-      i <- readSTRef indexRef
-      writeSTRef indexRef (S i)
-      inMulti <- testBitST multi i
-      used <- readSTRef usedRef
-      plan <- ifST inMulti (pure Nothing) (lowerTrmcPlanInFnWithNotesST noteLog used layouts fg)
+      inMulti <- testBitST multi fg.fnId
+      plan <- ifST inMulti (pure Nothing) (lowerTrmcPlanInFnWithNotesST noteLog labels next layouts fg)
       case plan of
         Just (TrmcSingleLoop fgT) => do
           _ <- pushSTVec outVec fgT
           modifySTRef trmcRef S
         Just (TrmcSplitWorker fgE fgW) => do
-          writeSTRef usedRef (smInsert fgW.fnName i used)
           _ <- pushSTVec outVec fgE
           _ <- pushSTVec outVec fgW
           modifySTRef trmcRef S
@@ -729,7 +696,7 @@ runTailPassWithNotes noteCfg mod1 layouts = runST (\s => do
           case mAcc of
             Just (_, fgA) => do _ <- pushSTVec outVec fgA; modifySTRef accRef S
             Nothing => do
-              mBool <- ifST inMulti (pure Nothing) (lowerBoolAccumInFnST totalFns names fg)
+              mBool <- ifST inMulti (pure Nothing) (lowerBoolAccumInFnST totalFns fg)
               case mBool of
                 Just fgB => do _ <- pushSTVec outVec fgB; modifySTRef accRef S
                 Nothing =>
@@ -741,7 +708,7 @@ runTailPassWithNotes noteCfg mod1 layouts = runST (\s => do
     trmcCnt <- readSTRef trmcRef
     accCnt  <- readSTRef accRef
     notes   <- readOptNotesST noteLog
-    pure ({ fns := fns' } mod1, MkTailStats marked selfCnt trmcCnt accCnt, notes))
+    pure ({ fns := fns', nextFn := !(readSTRef next) } mod1, MkTailStats cg.tailTransfers selfCnt trmcCnt accCnt, notes))
 
 public export
 runTailPassWithStats : UIRModule -> LayoutTable -> (UIRModule, TailStats)

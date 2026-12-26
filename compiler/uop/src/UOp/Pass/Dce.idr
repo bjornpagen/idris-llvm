@@ -8,7 +8,6 @@ module UOp.Pass.Dce
 import Data.List
 import Data.Maybe
 import Data.List.Quantifiers
-import Data.SortedMap
 import Linear.ST
 import UOp.Arena
 import UOp.Effects
@@ -26,22 +25,22 @@ import UOp.Types
 ||| A pass can consult a snapshot or decline to delete calls. There is no
 ||| callback for manufacturing an optimistic answer when information is absent.
 export
-data CallPermissions = Snapshot (SortedMap String Bool)
+data CallPermissions = Snapshot (FnFacts Bool)
 
 export
 noCallPermissions : CallPermissions
-noCallPermissions = Snapshot empty
+noCallPermissions = Snapshot (factsFrom False emptyBound [])
 
 export
-canDiscard : CallPermissions -> String -> Bool
-canDiscard (Snapshot table) name = fromMaybe False (lookup name table)
+canDiscard : CallPermissions -> FnId -> Bool
+canDiscard (Snapshot table) = factAt table
 
 -- A callee summary controls only a direct call. Local effects and the
 -- statement's own operation determine every other keep decision.
 public export
 isMustKeepStmt : CallPermissions -> Instruction -> Bool
 isMustKeepStmt permit ins = case ins of
-  InstCall nm => not (canDiscard permit nm)
+  InstCall fn => not (canDiscard permit fn)
   InstExtCall (RustCall _) => True
   InstExtCall (BuiltinCall b) =>
     let sym = builtinExtSym b in not (canEliminate sym.effects) || extSymInvalidatesHeapReads sym
@@ -106,19 +105,9 @@ coversBody fg jumped (n :: ns) yes =
     unpack False False False Refl impossible
 
 export
-callPermissions : List FnGraph -> CallPermissions
-callPermissions fns =
-  Snapshot (foldl (\acc, f => insert f.fnName (scanBody f False f.nodes) acc) empty fns)
-
--- The call table is also the occupied name set. Generated workers have
--- no discard permission from the source module.
-export
-nameOccupied : CallPermissions -> String -> Bool
-nameOccupied (Snapshot table) name = isJust (lookup name table)
-
-export
-reserveWorker : String -> CallPermissions -> CallPermissions
-reserveWorker name (Snapshot table) = Snapshot (insert name False table)
+callPermissions : UIRModule -> CallPermissions
+callPermissions m =
+  Snapshot (factsFrom False m.nextFn (map (\f => (f.fnId, scanBody f False f.nodes)) m.fns))
 
 pushIfInTbl : Key k => STMap k s a -> STWorklist k s VisitOnce -> k -> ST s ()
 pushIfInTbl tbl wl k = do ok <- containsNatMap tbl k; whenST ok (do _ <- pushWorklist wl k; pure ())

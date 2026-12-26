@@ -46,13 +46,13 @@ body : String -> List Ty -> Ty -> List UOpId -> List UOpNode -> UOpId -> FnGraph
 body name params r stmts nodes value =
   let args = zipWith (\i,t => MkBlockArg (idAt i) t Borrow) [0..length params] params
       term = idAt (length args + length nodes)
-  in MkFnGraph name r 0 (nodes ++ [(mkTermNode term 0 [value] InstReturn).node])
+  in MkFnGraph 0 name r 0 (nodes ++ [(mkTermNode term 0 [value] InstReturn).node])
        [MkRegionNode 0 Nothing RgnFnBody args [] stmts term]
 
 export
 checked : HwTarget -> FnGraph -> Tested FnGraph
 checked hw fg = do
-  let m = MkUIRModule fg.fnName [] [] [fg]
+  let m = moduleOf fg.fnId [] [] [fg]
   (out, stats) <- through PhPostDefunc PhPostDefunc (rewriteModuleWithStats hw) m
   let [result] = out.fns | _ => Left (Broken (fg.fnName ++ " lost function"))
   expect (fg.fnName ++ " unstable rewrite") True ((out,stats) == rewriteModuleWithStats hw m)
@@ -64,7 +64,7 @@ count g ins = length (filter (\n => n.instr == ins) g.nodes)
 
 export
 result : FnGraph -> List Val -> Tested Val
-result g args = map fst (evalFn (MkUIRModule g.fnName [] [] [g]) g.fnName args emptyHeap)
+result g args = map fst (evalFn (moduleOf g.fnId [] [] [g]) g.fnName args emptyHeap)
 
 export
 returns : FnGraph -> List Val -> Val -> Tested ()

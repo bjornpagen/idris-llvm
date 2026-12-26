@@ -137,7 +137,7 @@ evalAstVal _ _ v = Left (Refused "not ast" v)
 mkRBTreeMod : UIRModule
 mkRBTreeMod =
   let sums : List (Nat, List (List Ty)) = [(1, [[], [TBool, treeTy, boxTy, boxTy, treeTy]]), (2, [[i64Ty]])]
-      fg = MkFnGraph "rbtree_insert" treeTy 0
+      fg = MkFnGraph 0 "rbtree_insert" treeTy 0
         [ rootTag 3, split 4 0 3 [(0, 1)] 2
         , literal 5 1 (CBool True), literal 6 1 (CAtom 1 0)
         , con 7 1 1 [5, 6, 1, 2, 6], ret 8 1 7
@@ -146,83 +146,83 @@ mkRBTreeMod =
         , field 13 treeTy 2 0 1 1 4, field 14 i64Ty 2 11 2 0 0
         , field 15 i64Ty 2 1 2 0 0, bindNode 16 TBool 2 [15, 14] (InstAlu AluSLt)
         , split 17 2 16 [(1, 3)] 4
-        , bindNode 18 treeTy 3 [10, 1, 2] (InstCall "rbtree_insert")
+        , bindNode 18 treeTy 3 [10, 1, 2] (InstCall 0)
         , con 19 3 1 [9, 18, 11, 12, 13], ret 20 3 19
         , bindNode 21 TBool 4 [14, 15] (InstAlu AluSLt), split 22 4 21 [(1, 5)] 6
-        , bindNode 23 treeTy 5 [13, 1, 2] (InstCall "rbtree_insert")
+        , bindNode 23 treeTy 5 [13, 1, 2] (InstCall 0)
         , con 24 5 1 [9, 10, 11, 12, 23], ret 25 5 24
         , con 26 6 1 [9, 10, 11, 2, 13], ret 27 6 26 ]
         [ root [MkBlockArg 0 treeTy Owned, MkBlockArg 1 boxTy Owned, MkBlockArg 2 boxTy Owned] [3] 4
         , arm 1 0 [7] 8, arm 2 0 [9, 10, 11, 12, 13, 14, 15] 17, arm 3 2 [18, 19] 20
         , arm 4 2 [] 22, arm 5 4 [23, 24] 25, arm 6 4 [26] 27 ]
-  in MkUIRModule "rbtree_insert" sums [] [fg]
+  in moduleOf 0 sums [] [fg]
 
 mkListMapMod : UIRModule
 mkListMapMod =
   let sums : List (Nat, List (List Ty)) = [(1, [[], [i64Ty, listTy]])]
-      mapFg = MkFnGraph "list_map_inc" listTy 0
+      mapFg = MkFnGraph 0 "list_map_inc" listTy 0
         [ rootTag 2, split 3 0 2 [(0, 1)] 2
         , literal 4 1 (CAtom 1 0), ret 5 1 4
         , field 6 i64Ty 2 0 1 1 0, field 7 listTy 2 0 1 1 1
-        , bindNode 8 i64Ty 2 [6, 1] (InstAlu AluAdd), bindNode 9 listTy 2 [7, 1] (InstCall "list_map_inc")
+        , bindNode 8 i64Ty 2 [6, 1] (InstAlu AluAdd), bindNode 9 listTy 2 [7, 1] (InstCall 0)
         , con 10 2 1 [8, 9], ret 11 2 10 ]
         [ root [MkBlockArg 0 listTy Owned, MkBlockArg 1 i64Ty Borrow] [2] 3
         , arm 1 0 [] 5, arm 2 0 [6, 7, 9, 10] 11 ]
-      incHdFg = MkFnGraph "inc_hd" listTy 0
+      incHdFg = MkFnGraph 1 "inc_hd" listTy 0
         [ rootTag 1, split 2 0 1 [(0, 1)] 2
         , literal 3 1 (CAtom 1 0), ret 4 1 3
         , field 5 i64Ty 2 0 1 1 0, field 6 listTy 2 0 1 1 1
         , literal 7 2 (CBits W64 Signed 1)
         , bindNode 8 i64Ty 2 [5, 7] (InstAlu AluAdd), con 9 2 1 [8, 6], ret 10 2 9 ]
         [ root [MkBlockArg 0 listTy Owned] [1] 2, arm 1 0 [] 4, arm 2 0 [5, 6, 9] 10 ]
-  in MkUIRModule "list_map_inc" sums [] [mapFg, incHdFg]
+  in moduleOf 0 sums [] [mapFg, incHdFg]
 
 mkAstMapMod : UIRModule
 mkAstMapMod =
   -- Expr(sum 1): 0=Lit[i64], 1=Add[Expr,Expr], 2=Let[Box,Expr,Expr], 3=Ann[Box,Expr], 4=Dup[Expr]
   let sums : List (Nat, List (List Ty)) = [(1, [[i64Ty], [exprTy, exprTy], [boxTy, exprTy, exprTy], [boxTy, exprTy], [exprTy]]), (2, [[i64Ty]])]
-      fg = MkFnGraph "ast_map_expr" exprTy 0
+      fg = MkFnGraph 0 "ast_map_expr" exprTy 0
         [ rootTag 2, split 3 0 2 [(0, 1), (1, 2), (2, 3), (3, 4)] 5
         , field 4 i64Ty 1 0 1 0 0, bindNode 5 i64Ty 1 [4, 1] (InstAlu AluAdd)
         , con 6 1 0 [5], ret 7 1 6
         , field 8 exprTy 2 0 1 1 0, field 9 exprTy 2 0 1 1 1
-        , bindNode 10 exprTy 2 [8, 1] (InstCall "ast_map_expr")
-        , bindNode 11 exprTy 2 [9, 1] (InstCall "ast_map_expr")
+        , bindNode 10 exprTy 2 [8, 1] (InstCall 0)
+        , bindNode 11 exprTy 2 [9, 1] (InstCall 0)
         , con 12 2 1 [10, 11], ret 13 2 12
         , field 14 boxTy 3 0 1 2 0, field 15 exprTy 3 0 1 2 1, field 16 exprTy 3 0 1 2 2
-        , bindNode 17 exprTy 3 [15, 1] (InstCall "ast_map_expr")
-        , bindNode 18 exprTy 3 [16, 1] (InstCall "ast_map_expr")
+        , bindNode 17 exprTy 3 [15, 1] (InstCall 0)
+        , bindNode 18 exprTy 3 [16, 1] (InstCall 0)
         , con 19 3 2 [14, 17, 18], ret 20 3 19
         , field 21 boxTy 4 0 1 3 0, field 22 exprTy 4 0 1 3 1
         , field 23 i64Ty 4 21 2 0 0, bindNode 24 i64Ty 4 [1, 23] (InstAlu AluAdd)
-        , (mkTermNode 25 4 [22, 24] (InstTailCall "ast_map_expr")).node
-        , field 26 exprTy 5 0 1 4 0, bindNode 27 exprTy 5 [26, 1] (InstCall "ast_map_expr")
-        , bindNode 28 exprTy 5 [26, 1] (InstCall "ast_map_expr"), con 29 5 1 [27, 28], ret 30 5 29 ]
+        , (mkTermNode 25 4 [22, 24] (InstTailCall 0)).node
+        , field 26 exprTy 5 0 1 4 0, bindNode 27 exprTy 5 [26, 1] (InstCall 0)
+        , bindNode 28 exprTy 5 [26, 1] (InstCall 0), con 29 5 1 [27, 28], ret 30 5 29 ]
         [ root [MkBlockArg 0 exprTy Owned, MkBlockArg 1 i64Ty Borrow] [2] 3, arm 1 0 [4, 6] 7
         , arm 2 0 [8, 9, 10, 11, 12] 13, arm 3 0 [14, 15, 16, 17, 18, 19] 20
         , arm 4 0 [21, 22, 23] 25, arm 5 0 [26, 27, 28, 29] 30 ]
-  in MkUIRModule "ast_map_expr" sums [] [fg]
+  in moduleOf 0 sums [] [fg]
 
 mkSafetyNegMod : UIRModule
 mkSafetyNegMod =
   let sums : List (Nat, List (List Ty)) = [(1, [[], [i64Ty, listTy]])]
       incoming = [MkBlockArg 0 listTy Owned]
-      dropAll = MkFnGraph "drop_list_arm" i64Ty 0
+      dropAll = MkFnGraph 0 "drop_list_arm" i64Ty 0
         [ rootTag 1, split 2 0 1 [(0, 1)] 2, bindNode 3 TUnit 1 [0] (InstDrop DropFull)
         , literal 4 1 (CBits W64 Signed 0), ret 5 1 4
         , field 6 i64Ty 2 0 1 1 0, bindNode 7 TUnit 2 [0] (InstDrop DropFull), ret 8 2 6 ]
         [ root incoming [1] 2, arm 1 0 [3] 5, arm 2 0 [6, 7] 8 ]
-      consumeL = MkFnGraph "consume_list" i64Ty 0
+      consumeL = MkFnGraph 1 "consume_list" i64Ty 0
         [ bindNode 1 TUnit 0 [0] (InstDrop DropFull)
         , literal 2 0 (CBits W64 Signed 7), ret 3 0 2 ]
         [ root incoming [1] 3 ]
-      barFn = MkFnGraph "barrier_test" i64Ty 0
+      barFn = MkFnGraph 2 "barrier_test" i64Ty 0
         [ rootTag 1, split 2 0 1 [(0, 1)] 2, bindNode 3 TUnit 1 [0] (InstDrop DropFull)
         , literal 4 1 (CBits W64 Signed 0), ret 5 1 4
         , field 6 listTy 2 0 1 1 1, bindNode 7 TUnit 2 [6] InstDup
-        , bindNode 8 i64Ty 2 [6] (InstCall "consume_list"), bindNode 9 TUnit 2 [0] (InstDrop DropFull), ret 10 2 8 ]
+        , bindNode 8 i64Ty 2 [6] (InstCall 1), bindNode 9 TUnit 2 [0] (InstDrop DropFull), ret 10 2 8 ]
         [ root incoming [1] 2, arm 1 0 [3] 5, arm 2 0 [6, 7, 8, 9] 10 ]
-  in MkUIRModule "barrier_test" sums [] [dropAll, consumeL, barFn]
+  in moduleOf 2 sums [] [dropAll, consumeL, barFn]
 
 ------------------------------------------------------------------------------
 -- 3. End-to-End Verification Suite
