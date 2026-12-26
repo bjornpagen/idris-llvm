@@ -870,7 +870,13 @@ record GpuJump where
   moves    : List (BlockArg, UOpId)
 
 public export PendingJoin : Type
-PendingJoin = (RegionId, SS.SortedSet UOpId)
+PendingJoin = (RegionNode, SS.SortedSet UOpId)
+
+-- gpuSpine checked the declaring parent. A region's joins form the top
+-- segment of the stack, above the still-visible joins of its ancestors.
+export localJoin : RegionId -> List PendingJoin -> Maybe (RegionId, SS.SortedSet UOpId, List PendingJoin)
+localJoin owner ((r, scope) :: rest) = guard (r.parent == Just owner) $> (r.rgnId, scope, rest)
+localJoin _ [] = Nothing
 
 export gpuJump : IndexedGraph -> RegionNode -> List RegionId -> List PendingJoin ->
                  RegionId -> List UOpId -> Either DeviceFault GpuJump
@@ -878,8 +884,8 @@ gpuJump ig source loops joins dest actuals = do
   Just target <- pure (findRgnM ig dest) | Nothing => Left (MissingRegion dest)
   Just kind <- pure (transferClass source.rgnId loops target) | Nothing => Left (BadTransfer source.rgnId dest)
   case kind of
-    EnterJoin  => unless (any ((== dest) . fst) joins) (Left (InvisibleJoin dest))
-    EnterLoop  => unless (any ((== dest) . snd) source.decls) (Left (UndeclaredLoop dest))
+    EnterJoin  => unless (anyList (\(r, _) => r.rgnId == dest) joins) (Left (InvisibleJoin dest))
+    EnterLoop  => unless (anyList ((== dest) . snd) source.decls) (Left (UndeclaredLoop dest))
     RepeatLoop => Right ()
   MkGpuJump kind <$> pair target.args actuals
   where

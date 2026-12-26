@@ -154,7 +154,7 @@ paramClass (PParamScalar sc) = ptxScalarRegClass sc
 declareP : RegionNode -> PtxState -> Either PtxFault PtxState
 declareP label st = do
   s <- foldlM alloc st label.args
-  pure (if label.kind == RgnJoin then {pendingJoins := (label.rgnId,s.emitted) :: s.pendingJoins} s else s)
+  pure (if label.kind == RgnJoin then {pendingJoins := (label,s.emitted) :: s.pendingJoins} s else s)
   where
     alloc : PtxState -> BlockArg -> Either PtxFault PtxState
     alloc s arg = case arg.argTy of
@@ -338,19 +338,14 @@ mutual
     emitSwitchArmBodiesP spec ig depth retTgt activeLoops endL rest (insn ("bra " ++ endL ++ ";") st1)
 
   flushPendingJoinsP : GpuKernelSpec p -> IndexedGraph ->
-                       Nat -> Nat -> PtxReturnTarget p -> List (RegionId, String) ->
+                       Nat -> RegionId -> PtxReturnTarget p -> List (RegionId, String) ->
                        PtxState -> Either PtxFault PtxState
-  flushPendingJoinsP _ _ Z joinMark _ _ st0 =
-    if length st0.pendingJoins <= joinMark then Right st0
-    else Left (PtxDevice (PendingJoinDepth (length st0.pendingJoins)))
-  flushPendingJoinsP spec ig (S d') joinMark retTgt activeLoops st0 =
-    if length st0.pendingJoins <= joinMark then Right st0
-    else case st0.pendingJoins of
-      [] => Right st0
-      ((jid, scope) :: rest) => do
-        st1 <- emitRegionP spec ig d' jid retTgt activeLoops
-                 (label ("L_join_r" ++ show jid) ({ pendingJoins := rest, emitted := scope } st0))
-        flushPendingJoinsP spec ig d' joinMark retTgt activeLoops st1
+  flushPendingJoinsP spec ig depth owner retTgt activeLoops st = do
+    Just (jid, scope, rest) <- pure (localJoin owner st.pendingJoins) | Nothing => Right st
+    let S d = depth | Z => Left (PtxDevice (PendingJoinDepth (length st.pendingJoins)))
+    body <- emitRegionP spec ig d jid retTgt activeLoops
+              (label ("L_join_r" ++ show jid) ({ pendingJoins := rest, emitted := scope } st))
+    flushPendingJoinsP spec ig d owner retTgt activeLoops body
 
   emitRegionP : GpuKernelSpec p -> IndexedGraph ->
                 Nat -> RegionId -> PtxReturnTarget p -> List (RegionId, String) ->
@@ -358,13 +353,12 @@ mutual
   emitRegionP _ _ Z rid _ _ _ = Left (PtxDevice (RegionDepth rid))
   emitRegionP spec ig (S depth) rgnId retTgt activeLoops st0 = do
     let Just rn = findRgnM ig rgnId | Nothing => Left (PtxDevice (MissingRegion rgnId))
-    let joinMark = length st0.pendingJoins
     spine <- mapFst PtxDevice (gpuSpine ig rn)
     st1 <- emitStmtsListP spec ig depth spine st0
     let Just term = findNodeM ig rn.term | Nothing => Left (PtxDevice (MissingTerminator rgnId rn.term))
     ready <- demandP spec.body ig term.src st1
     st2 <- emitTermP spec ig depth rn term retTgt activeLoops ready
-    end <- flushPendingJoinsP spec ig depth joinMark retTgt activeLoops st2
+    end <- flushPendingJoinsP spec ig depth rgnId retTgt activeLoops st2
     pure ({emitted := st0.emitted} end)
 
   emitTermP : GpuKernelSpec p -> IndexedGraph ->

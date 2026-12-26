@@ -45,7 +45,7 @@ declareM r indent st = do
   s <- foldlM alloc st r.args
   -- The join's parameters live across both scopes. The statements
   -- following its declaration are private to the first scope.
-  pure (if r.kind == RgnJoin then emitLine indent "{" ({pendingJoins := (r.rgnId,s.emitted) :: s.pendingJoins} s) else s)
+  pure (if r.kind == RgnJoin then emitLine indent "{" ({pendingJoins := (r,s.emitted) :: s.pendingJoins} s) else s)
   where
     alloc : MetalState -> BlockArg -> Either MetalFault MetalState
     alloc s (MkBlockArg u TUnit _) = Right (bindVar u "0u" s)
@@ -143,20 +143,14 @@ mutual
         pure (bindVar nd.nodeId av ({emitted := st.emitted} result))
       _         => Left (MetalDevice (UnsupportedOp nd.nodeId nd.op))
 
-  flushPendingJoinsM : GpuKernelSpec p -> IndexedGraph -> Nat -> Nat -> Nat -> MetalControl ->
+  flushPendingJoinsM : GpuKernelSpec p -> IndexedGraph -> Nat -> RegionId -> Nat -> MetalControl ->
                        MetalState -> Either MetalFault MetalState
-  flushPendingJoinsM _ _ Z mark _ _ st =
-    let depth = length st.pendingJoins
-    in if depth <= mark then Right st else Left (MetalDevice (PendingJoinDepth depth))
-  flushPendingJoinsM spec ig (S d') joinMark indent control st0 =
-    if length st0.pendingJoins <= joinMark then Right st0
-    else case st0.pendingJoins of
-      [] => Right st0
-      ((jid, scope) :: rest) => do
-        let st1 = emitLine indent ("} if (dest_r == " ++ show jid ++ "ul) {") ({ pendingJoins := rest, emitted := scope } st0)
-        st2 <- emitRegionM spec ig d' jid (S indent) control st1
-        let st3 = emitLine indent "}" st2
-        flushPendingJoinsM spec ig d' joinMark indent control st3
+  flushPendingJoinsM spec ig depth owner indent control st = do
+    Just (jid, scope, rest) <- pure (localJoin owner st.pendingJoins) | Nothing => Right st
+    let S d = depth | Z => Left (MetalDevice (PendingJoinDepth (length st.pendingJoins)))
+        start = emitLine indent ("} if (dest_r == " ++ show jid ++ "ul) {") ({ pendingJoins := rest, emitted := scope } st)
+    body <- emitRegionM spec ig d jid (S indent) control start
+    flushPendingJoinsM spec ig d owner indent control (emitLine indent "}" body)
 
   emitRegionM : GpuKernelSpec p -> IndexedGraph -> Nat -> RegionId -> Nat -> MetalControl ->
                 MetalState -> Either MetalFault MetalState
@@ -170,7 +164,7 @@ mutual
     Just term <- pure (findNodeM ig rn.term) | Nothing => Left (MetalDevice (MissingTerminator rgnId rn.term))
     ready <- demandM spec.body ig indent term.src st1
     st2 <- emitTermM spec ig depth rn term indent control ready
-    end <- flushPendingJoinsM spec ig depth (length st0.pendingJoins) indent control st2
+    end <- flushPendingJoinsM spec ig depth rgnId indent control st2
     pure ({emitted := st0.emitted} end)
 
   emitTermM : GpuKernelSpec p -> IndexedGraph -> Nat -> RegionNode -> UOpNode -> Nat -> MetalControl ->

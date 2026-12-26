@@ -214,8 +214,7 @@ initMetalState = MkMetalState [] SM.empty SS.empty [] False
 
 public export
 indentStr : Nat -> String
-indentStr Z     = ""
-indentStr (S k) = "  " ++ indentStr k
+indentStr k = fastConcat (replicate k "  ")
 
 public export
 emitLine : Nat -> String -> MetalState -> MetalState
