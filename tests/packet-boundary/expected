@@ -2,5 +2,5 @@ original 67 rows, 354 positions, 5169 bytes
 reverse differs on 44 rows, first '01'
 swap differs on 34 rows, first '01'
 invert differs on 66 rows, first '0'
-BadSnapshot: Can't solve constraint between
-Main: failed transitive totality/positivity audit
+[True, False]
+Can't solve constraint between

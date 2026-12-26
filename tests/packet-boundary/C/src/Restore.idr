@@ -7,7 +7,7 @@ countBad : List a -> Nat
 countBad [] = Z
 countBad (_ :: xs) = S (countBad xs)
 
--- The body looks like a carrier identity, but its declared index is untrusted.
+-- A carrier identity with an untrusted index: it runs as an ordinary function.
 total
 restore : (xs : List a) -> Packet a (countBad xs)
 restore [] = Empty

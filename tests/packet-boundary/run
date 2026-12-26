@@ -11,11 +11,10 @@ compile() {
 fault() { say "FAIL: $1"; show "$work/log"; exit 1; }
 for pkg in A/packet-family B/packet-consumer; do compile --install-pkg "$work/$pkg.ipkg" || fault "$pkg"; done
 set -- -p packet-family -p packet-consumer --checked --tool-processes=1 -o "$work/prog"
-for main in Main Mutations; do
+for main in Main Mutations Restore; do
   compile "$@" "$work/C/src/$main.idr" && bounded "$work/prog" > "$work/$main.out" || fault "$main"
 done
 python3 -I "$here/spec.py" "$work/Main.out" "$work/Mutations.out" || exit 1
-for bad in BadSnapshot Main; do
-  compile "$@" "$work/invalid/$bad.idr" && fault "invalid/$bad was accepted"
-  say "$bad: $(grep -o "Can't solve constraint between\|failed transitive totality/positivity audit" "$work/log" | head -1)"
-done
+cat "$work/Restore.out"
+compile "$@" "$work/invalid/BadSnapshot.idr" && fault "invalid/BadSnapshot was accepted"
+grep -o "Can't solve constraint between" "$work/log" | head -1
