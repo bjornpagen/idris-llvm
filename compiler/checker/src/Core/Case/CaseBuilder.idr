@@ -1594,9 +1594,7 @@ findExtraDefaults fc defs (Case idx el ty alts)
     extra (DefaultCase ctree)
         = do Just cons@(_ :: _) <- getCons defs !(nf defs (mkEnv fc vars) ty)
                   | _ => pure []
-             pure (if all (\con => any (tagIs con.tag) (filter (not . isDefault) alts)) cons
-                      then clausesIn ctree
-                      else [])
+             pure (if null (leftToDefault alts cons) then clausesIn ctree else [])
 findExtraDefaults fc defs ctree = pure []
 
 -- Returns the case tree, whether it is the one coverage is checked by too,

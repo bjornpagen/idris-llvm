@@ -6,8 +6,6 @@ import Core.Case.CaseTree
 import Core.Context
 import Core.Value
 
-import Libraries.Data.List.SizeOf
-
 %default total
 
 public export
@@ -37,34 +35,14 @@ getCons defs (NDelayed {}) = pure (Just [])
 getCons defs (NPrimVal _ (PrT WorldType)) = pure (Just [])
 getCons defs _ = pure Nothing
 
--- The alternatives are walked by functions of their own, so that every
--- recursive call is on a part of its argument.
-mutual
-  emptyRHS : FC -> CaseTree vars -> CaseTree vars
-  emptyRHS fc (Case idx el sc alts) = Case idx el sc (emptyRHSalts fc alts)
-  emptyRHS fc (STerm i s) = STerm i (Erased fc Placeholder)
-  emptyRHS fc sc = sc
-
-  emptyRHSalts : FC -> List (CaseAlt vars) -> List (CaseAlt vars)
-  emptyRHSalts fc [] = []
-  emptyRHSalts fc (alt :: alts) = emptyRHSalt fc alt :: emptyRHSalts fc alts
-
-  emptyRHSalt : FC -> CaseAlt vars -> CaseAlt vars
-  emptyRHSalt fc (ConCase n t args sc) = ConCase n t args (emptyRHS fc sc)
-  emptyRHSalt fc (DelayCase c arg sc) = DelayCase c arg (emptyRHS fc sc)
-  emptyRHSalt fc (ConstCase c sc) = ConstCase c (emptyRHS fc sc)
-  emptyRHSalt fc (DefaultCase sc) = DefaultCase (emptyRHS fc sc)
-
--- Covering: it weakens a case tree (`Weaken CaseTree`).
-export covering
-mkAlt : FC -> CaseTree vars -> DataCon -> CaseAlt vars
-mkAlt fc sc (MkDataCon cn t ar)
-    = let args = map (MN (known Km)) (take ar [0..]) in
-          ConCase cn t args (weakenNs (mkSizeOf args) (emptyRHS fc sc))
-
+||| Of a type's constructors, those a case with these alternatives leaves to
+||| its default, in the type's order.
 export
-tagIs : Int -> CaseAlt vars -> Bool
-tagIs t (ConCase _ t' _ _) = t == t'
-tagIs t (ConstCase {}) = False
-tagIs t (DelayCase {}) = False
-tagIs t (DefaultCase _) = True
+leftToDefault : List (CaseAlt vars) -> List DataCon -> List DataCon
+leftToDefault alts = filter (\con => not (any (takes con.tag) alts))
+  where
+    takes : Int -> CaseAlt vars -> Bool
+    takes t (ConCase _ t' _ _) = t == t'
+    takes t (DelayCase {}) = False
+    takes t (ConstCase {}) = False
+    takes t (DefaultCase _) = False

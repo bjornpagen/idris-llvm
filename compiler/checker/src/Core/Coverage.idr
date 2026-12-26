@@ -441,37 +441,6 @@ isEmpty defs env nfty
            | Holding _ => pure False
          pure True
 
-altMatch : CaseAlt vars -> CaseAlt vars -> Bool
-altMatch _ (DefaultCase _) = True
-altMatch (DelayCase _ _ t) (DelayCase _ _ t') = True
-altMatch (ConCase n t _ _) (ConCase n' t' _ _) = t == t'
-altMatch (ConstCase c _) (ConstCase c' _) = c == c'
-altMatch _ _ = False
-
--- The alternatives of a case, with one for each value of its type: where the
--- type's constructors are known (`getCons`), a default becomes theirs, and a
--- constructor without an alternative is missing; where they are not, the
--- default stays, and is missing if there is none.
-everyAlt : {vars : _} ->
-           FC -> Maybe (List DataCon) -> List (CaseAlt vars) -> List (CaseAlt vars)
-everyAlt fc Nothing alts
-    = if any isDefault alts then alts else alts ++ [DefaultCase Unmatched]
-everyAlt fc (Just cons) alts
-    = let given = dropRep (concatMap rep alts) in
-          given ++ filter (\c => not (any (altMatch c) given)) (map (mkAlt fc Unmatched) cons)
-  where
-    rep : CaseAlt vars -> List (CaseAlt vars)
-    rep (DefaultCase sc) = map (mkAlt fc sc) cons
-    rep c = [c]
-
-    dropRep : List (CaseAlt vars) -> List (CaseAlt vars)
-    dropRep [] = []
-    dropRep (c@(ConCase n t args sc) :: rest)
-          -- assumption is that there's no defaultcase in 'rest' because
-          -- we've just removed it
-        = c :: dropRep (filter (not . tagIs t) rest)
-    dropRep (c :: rest) = c :: dropRep rest
-
 -- The pattern each variable of a scope stands for.
 data Patterns : Scope -> Type where
      Nil : Patterns []
@@ -529,13 +498,13 @@ total
 freshPart : FC -> Int -> Pat
 freshPart fc i = PLoc fc (MN (known Km) i)
 
--- A split's arguments as fresh pattern variables numbered from `next`, and
+-- That many arguments as fresh pattern variables numbered from `next`, and
 -- the next number.
 total
-freshParts : FC -> (as : List Name) -> (next : Int) -> (List Pat, Int)
-freshParts fc [] next = ([], next)
-freshParts fc (_ :: as) next
-    = let (parts, next') = freshParts fc as (next + 1) in
+freshParts : FC -> Nat -> (next : Int) -> (List Pat, Int)
+freshParts fc Z next = ([], next)
+freshParts fc (S k) next
+    = let (parts, next') = freshParts fc k (next + 1) in
           (freshPart fc next :: parts, next')
 
 -- Whether a pattern's constructor is an alternative's: a tag tells data
@@ -557,7 +526,10 @@ sameCon (n, t) (n', t')
 -- The returned patterns are those arising from the *missing* cases.
 -- What a variable stands for says which alternatives a split of it can take:
 -- a pattern variable every one, each refining it throughout what the walk
--- has built; what a split further up built only the first that matches it, as
+-- has built, and the default once for each constructor left to it, where the
+-- type says its constructors, or as it is, the variable refined no further; a
+-- case without a default is as one with nothing under it. What a split
+-- further up built takes only the first alternative that matches it, as
 -- in evaluation, its arguments bound to the parts the first split built; if
 -- none does, evaluation ends there too, and the case is missing.
 buildArgs : {auto c : Ref Ctxt Defs} ->
@@ -570,9 +542,10 @@ buildArgs fc defs next standing (Case idx el ty altsIn)
     = do let fenv = mkEnv fc _
          nfty <- nf defs fenv ty
          logNF "coverage.missing" 20 "Getting constructors for" fenv nfty
-         alts <- pure (everyAlt fc !(getCons defs nfty) altsIn)
+         let alts = if any isDefault altsIn then altsIn else altsIn ++ [DefaultCase Unmatched]
          case standsFor el standing.variables of
-              PLoc _ x => concat <$> traverse (refining x) alts
+              PLoc _ x => do left <- map (leftToDefault alts) <$> getCons defs nfty
+                             concat <$> traverse (refining x left) alts
               built => firstOf built alts
   where
     -- A delay is a written one, whatever the clauses that made the tree
@@ -580,23 +553,29 @@ buildArgs fc defs next standing (Case idx el ty altsIn)
     written : Delaying
     written = MkDelaying LUnknown InSource
 
-    refining : Name -> CaseAlt vars -> Core (List (List ClosedTerm))
-    refining x (ConCase n t args sc)
-        = let (parts, next') = freshParts fc args next in
+    refining : Name -> Maybe (List DataCon) -> CaseAlt vars -> Core (List (List ClosedTerm))
+    refining x left (ConCase n t args sc)
+        = let (parts, next') = freshParts fc (length args) next in
               buildArgs fc defs next'
                         ({ variables $= bindParts fc args parts }
                                 (refine x (PCon fc n t (length parts) parts) standing))
                         sc
-    refining x (DelayCase t a sc)
+    refining x left (DelayCase t a sc)
         = let tyPart = freshPart fc next
               argPart = freshPart fc (next + 1) in
               buildArgs fc defs (next + 2)
                         ({ variables $= bindParts fc [t, a] [tyPart, argPart] }
                                 (refine x (PDelay fc written tyPart argPart) standing))
                         sc
-    refining x (ConstCase c sc)
+    refining x left (ConstCase c sc)
         = buildArgs fc defs next (refine x (PConst fc c) standing) sc
-    refining x (DefaultCase sc) = buildArgs fc defs next standing sc
+    refining x Nothing (DefaultCase sc) = buildArgs fc defs next standing sc
+    refining x (Just left) (DefaultCase sc) = concat <$> traverse each left
+      where
+        each : DataCon -> Core (List (List ClosedTerm))
+        each (MkDataCon n t arity)
+            = let (parts, next') = freshParts fc arity next in
+                  buildArgs fc defs next' (refine x (PCon fc n t arity parts) standing) sc
 
     firstOf : Pat -> List (CaseAlt vars) -> Core (List (List ClosedTerm))
     firstOf built [] = buildArgs fc defs next standing Unmatched
