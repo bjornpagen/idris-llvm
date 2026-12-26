@@ -637,6 +637,11 @@ sumLayoutKind SLSingle                   = Single
 sumLayoutKind (SLPtrNiche _ _)           = Niched
 sumLayoutKind SLTagged                   = Tagged
 
+-- Reverse insertion preserves the first physical match. Storage is
+-- bounded by field count even for sparse logical indices.
+logicalFields : List FieldSlot -> KeyIndex FieldSlot
+logicalFields fs = keyIndex (.logicalIdx) (reverse fs)
+
 ||| Constructor physical representation: atoms carry zero data; payload
 ||| constructors carry erased proofs of 8-byte alignment, header-safe
 ||| non-overlapping field intervals, and DMP pointer-first ordering.
@@ -650,6 +655,8 @@ data CtorRepr : Type where
                  (align : Align) ->
                  (ptrFieldCount : Nat) ->
                  (fields : List FieldSlot) ->
+                 {byField : KeyIndex FieldSlot} ->
+                 {0 indexed : byField = logicalFields fields} ->
                  {0 aligned8 : Aligned8 totalBytes} ->
                  {0 noOverlap : SlotsValid 8 totalBytes fields} ->
                  {0 ptrFirst : SlotsPtrFirst fields} ->
@@ -738,11 +745,9 @@ ctorFieldsPtrFirst (MkCtorLayout _ (CRInline fs))                  = SPFScalars 
 
 public export
 findLogicalField : Nat -> CtorLayout -> Maybe FieldSlot
-findLogicalField li cl = go (ctorFields cl)
-  where
-    go : List FieldSlot -> Maybe FieldSlot
-    go [] = Nothing
-    go (s :: ss) = if s.logicalIdx == li then Just s else go ss
+findLogicalField li cl = case cl.repr of
+  CRPayload _ _ _ _ {byField} => lookupKey li byField
+  _ => listNth li (ctorFields cl)
 
 -- Unknown tags can reuse a cell or choose sized release only if every
 -- possible allocated constructor has the same physical size.
@@ -1217,6 +1222,7 @@ buildCtorPayload rm cid fs =
     finish pr nPtrs noOv pf =
       MkCtorLayout cid
         (CRPayload (alignUp pr.endOff A8) pr.maxAlign nPtrs pr.slots
+          {byField = logicalFields pr.slots} {indexed = Refl}
           {aligned8  = alignUpAligned pr.endOff A8}
           {noOverlap = slotsValidWeakenEnd noOv (alignUpGe pr.endOff A8)}
           {ptrFirst  = pf})

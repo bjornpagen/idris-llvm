@@ -21,6 +21,7 @@ import UOp.Op
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
+import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Emit.LLVM.Release
@@ -725,7 +726,8 @@ public export
 emitStaticCellConstant : ModCtx s -> CtorLayout -> List LlvmVal -> ST s LlvmVal
 emitStaticCellConstant mod cl fieldVals = do
   uid <- freshUnique mod
-  let (tys, vals, cur) = packSlots (ctorFields cl) [< "{ i32, i32 }"] [< staticHeaderConst cl.ctorId] 8
+  let row = slotsOf fieldVals
+      (tys, vals, cur) = foldl (pack row) ([< "{ i32, i32 }"], [< staticHeaderConst cl.ctorId], 8) (ctorFields cl)
       (tysF, valsF)    = padTo (ctorTotalBytes cl) cur tys vals
       gv               = "__idris_static_cell." ++ show uid
   addGlobal mod (llvmGlobalRef gv ++ " = private unnamed_addr constant <{ " ++ fastJoinBy ", " (tysF <>> [])
@@ -737,13 +739,12 @@ emitStaticCellConstant mod cl fieldVals = do
       if t <= c then (ts, vs)
       else let pt = "[" ++ show (minus t c) ++ " x i8]" in (ts :< pt, vs :< (pt ++ " zeroinitializer"))
 
-    packSlots : List FieldSlot -> SnocList String -> SnocList String -> Nat -> (SnocList String, SnocList String, Nat)
-    packSlots []        ts vs c = (ts, vs, c)
-    packSlots (s :: ss) ts vs c =
-      if s.byteSize == 0 then packSlots ss ts vs c
-      else case listNth s.logicalIdx fieldVals of
-        Nothing => packSlots ss ts vs c
+    pack : UOp.Pass.InlineGraph.Slots LlvmVal -> (SnocList String, SnocList String, Nat) ->
+           FieldSlot -> (SnocList String, SnocList String, Nat)
+    pack row acc@(ts, vs, c) s =
+      if s.byteSize == 0 then acc else case slotAt s.logicalIdx row of
+        Nothing => acc
         Just fv =>
           let (ts1, vs1) = padTo s.byteOffset c ts vs
-              ts'        = showLlvmTy fv.ty
-          in packSlots ss (ts1 :< ts') (vs1 :< (ts' ++ " " ++ fv.repr)) (s.byteOffset + s.byteSize)
+              ty = showLlvmTy fv.ty
+          in (ts1 :< ty, vs1 :< (ty ++ " " ++ fv.repr), s.byteOffset + s.byteSize)

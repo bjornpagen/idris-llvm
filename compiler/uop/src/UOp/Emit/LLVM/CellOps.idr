@@ -25,20 +25,20 @@ import UOp.Emit.LLVM.Drop
 %default total
 
 storeCtorFieldsWithHoles : EmitCtx s -> UOpNode -> LlvmVal -> CtorLayout -> List LlvmVal -> Bits64 -> Bits64 -> ST s ()
-storeCtorFieldsWithHoles ctx nd cell cl vals keepMask holesMask = go 0 (length (ctorFields cl)) 0
+storeCtorFieldsWithHoles ctx nd cell cl vals keepMask holesMask = go 0 (ctorFields cl) vals
   where
     hasBit : Bits64 -> Nat -> Bool
     hasBit m i = i < 64 && prim__and_Bits64 (prim__shr_Bits64 m (cast i)) 1 /= 0
 
-    go : Nat -> Nat -> Nat -> ST s ()
-    go _ Z _ = pure ()
-    go i (S rem) srcPos =
-      if hasBit holesMask i then go (S i) rem srcPos
-      else if hasBit keepMask i then go (S i) rem (S srcPos)
-      else case (findLogicalField i cl, listNth srcPos vals) of
-        (Just slot, Just fv) => do
-          whenST (slot.byteSize /= 0) (storeInv ctx fv cell slot.byteOffset (max (alignBytes slot.align) 1))
-          go (S i) rem (S srcPos)
+    go : Nat -> List FieldSlot -> List LlvmVal -> ST s ()
+    go _ [] _ = pure ()
+    go i (_ :: slots) vs =
+      if hasBit holesMask i then go (S i) slots vs
+      else if hasBit keepMask i then go (S i) slots (drop 1 vs)
+      else case (findLogicalField i cl, vs) of
+        (Just slot, fv :: rest) => do
+          whenST (slot.byteSize /= 0) (storeInv ctx fv cell slot.byteOffset (alignBytes slot.align))
+          go (S i) slots rest
         _ => recordError ctx.mod (malformed nd)
 
 storeBufferHeader : EmitCtx s -> LlvmVal -> ST s ()
@@ -51,13 +51,6 @@ initCtorHeader ctx cell cl = do
   storeAt ctx (ci32 1) cell 0 4
   storeCtorTag ctx cell cl
 
-pickInlineSrcs : List (Nat, Ty) -> List LlvmVal -> Maybe (List LlvmVal)
-pickInlineSrcs [] _ = Just []
-pickInlineSrcs ((idx, _) :: rest) srcs = do
-  v <- listNth idx srcs
-  vs <- pickInlineSrcs rest srcs
-  pure (v :: vs)
-
 buildInlineStruct : EmitCtx s -> LlvmTy -> List LlvmVal -> ST s LlvmVal
 buildInlineStruct ctx stTy vals =
   if all isConstVal vals
@@ -69,13 +62,6 @@ buildInlineStruct ctx stTy vals =
     go acc i (v :: vs) = do
       acc' <- emitInsertValue ctx acc v i
       go acc' (S i) vs
-
-pickBitSrcs : List (Nat, Ty, Nat, Nat) -> List LlvmVal -> Maybe (List (Nat, LlvmVal))
-pickBitSrcs [] _ = Just []
-pickBitSrcs ((li, _, off, _) :: rest) srcs = do
-  v  <- listNth li srcs
-  vs <- pickBitSrcs rest srcs
-  Just ((off, v) :: vs)
 
 buildBitPacked : EmitCtx s -> Nat -> List (Nat, LlvmVal) -> ST s LlvmVal
 buildBitPacked ctx bw items =
@@ -114,10 +100,11 @@ emitCon ctx nd sid cid formation srcs = do
       if cid == atomCid then pure (mkConstInt (widthBits nw) hi) else field pIdx (widen (widthBits nw) 0)
     SLScalarEither _ idx0 hi0 _ idx1 pw _ =>
       if cid == 0 then field idx0 (widen (widthBits pw) 0) else field idx1 (widen (widthBits pw) hi0)
-    SLBitPacked slots pw _ => given (pickBitSrcs slots srcs) (buildBitPacked ctx (widthBits pw))
-    SLInlineProd slots _ => given (pickInlineSrcs slots srcs) struct
+    SLBitPacked slots pw _ =>
+      given (traverse (\(i, _, off, _) => map (off,) (listNth i srcs)) slots) (buildBitPacked ctx (widthBits pw))
+    SLInlineProd slots _ => given (fields slots) struct
     SLInlineOption atomCid _ slots _ =>
-      if cid /= atomCid then given (pickInlineSrcs slots srcs) (\vs => struct (mkConstInt 8 1 :: vs))
+      if cid /= atomCid then given (fields slots) (\vs => struct (mkConstInt 8 1 :: vs))
       else if static then pure (mkConst structTy "zeroinitializer")
       else emitInsertValue ctx (poisonVal structTy) (mkConstInt 8 0) 0
     SLInlineEither _ idx0 _ idx1 _ =>
@@ -146,6 +133,9 @@ emitCon ctx nd sid cid formation srcs = do
 
     given : Maybe a -> (a -> ST s LlvmVal) -> ST s LlvmVal
     given picked k = maybe bad k picked
+
+    fields : List (Nat, Ty) -> Maybe (List LlvmVal)
+    fields = traverse (\(i, _) => listNth i srcs)
 
     field : Nat -> (LlvmVal -> ST s LlvmVal) -> ST s LlvmVal
     field i = given (listNth i srcs)

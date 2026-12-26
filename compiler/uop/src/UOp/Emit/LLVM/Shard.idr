@@ -99,7 +99,7 @@ sameReleaseCycle _ _ = False
 -- boundaries, even inside products, inline sums, and nested containers.
 export
 eachReleaseTarget : LayoutTable -> SumLayoutInfo -> (Nat -> ST s ()) -> ST s ()
-eachReleaseTarget lays si visit = whenST (si.maxCellBytes > 0) $
+eachReleaseTarget lays si visit = whenST si.releasesFields $
   forEachST si.ctors (\cl => forEachST (ctorFields cl) (\slot =>
     whenST (managedSlot lays slot) (forEachST (releaseTargets lays slot.ty) visit)))
 
