@@ -45,9 +45,7 @@ mkOrigST fg = do
       rCap = regionCapacity fg
   nt <- loadNodeTblST fg.nodes
   rt <- loadRgnTblST fg.regions
-  ct <- newSTTable rCap
-  forEachST (reverse fg.regions) (\rn =>
-    whenJustST rn.parent (\p => modifyST ct p (\cur => Just (rn.rgnId :: fromMaybe [] cur))))
+  ct <- buildChildRgnTblST False fg.regions
   br <- newSTTable rCap
   forEachST (reverse fg.nodes) (\nd =>
     modifyST br nd.home (\cur => Just (nd.nodeId :: fromMaybe [] cur)))

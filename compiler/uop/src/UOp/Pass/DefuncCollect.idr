@@ -259,9 +259,7 @@ resolveFn consumers makers families environments fg =
     defs <- definitionTableST fg
     let rCap = regionCapacity fg
     rgnTbl <- loadRgnTblST fg.regions
-    kids <- newSTTable rCap
-    forEachST (reverse fg.regions) (\rn =>
-      whenJustST rn.parent (\p => modifyST kids p (\cur => Just (rn.rgnId :: fromMaybe [] cur))))
+    kids <- buildChildRgnTblST False fg.regions
     wl <- newVisitWorklist rCap
     _ <- pushWorklist wl fg.root
     updated <- newSTTable (definitionCapacity fg)
@@ -463,18 +461,10 @@ record CandSummary where
 enclosingST : FnGraph -> STMap RegionId s RegionNode -> STMap RegionId s a -> a ->
               ST s (Either VerifyError (STMap RegionId s a))
 enclosingST fg rgnTbl marks own = do
-  resolved <- newSTTable (regionCapacity fg)
-  Right _ <- mapCheckedST (\rn => do
-    Right found <- walk (length fg.regions) rn.rgnId | Left err => pure (Left err)
-    map Right (insertST resolved rn.rgnId found)) fg.regions | Left err => pure (Left err)
-  pure (Right resolved)
-  where
-    walk : Nat -> RegionId -> ST s (Either VerifyError a)
-    walk Z r = pure (Left (ErrCyclicRegionTree r))
-    walk (S fuel) r = do
-      Nothing <- lookupST marks r | Just found => pure (Right found)
-      Just rn <- lookupST rgnTbl r | Nothing => pure (Left (ErrMissingRegion r))
-      maybe (pure (Right own)) (walk fuel) rn.parent
+  resolved <- inheritST (\outer, r => lookupNatMapOr marks r.rgnId (fromMaybe own outer))
+                rgnTbl fg.regions (regionCapacity fg)
+  loose <- filterListST (\r => map not (containsST resolved r.rgnId)) fg.regions
+  pure (maybe (Right resolved) (Left . ErrOrphanRegion . (.rgnId)) (head' loose))
 
 buildRgnRetTblST : FnGraph -> STMap RegionId s RegionNode -> STMap UOpId s FnId ->
                    ST s (Either VerifyError (STMap RegionId s RetOwner))
