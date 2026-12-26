@@ -3,7 +3,6 @@
 module Concurrent.Process
 
 import Data.String
-import Data.Maybe
 
 %default total
 
@@ -19,7 +18,7 @@ requestedProcesses (RequestBudget n) = S n
 ||| Why a tool budget was not granted. The host reports a negative error code.
 public export
 data BudgetError
-  = EmptyCount | MalformedCount String | ZeroCount | CountTooLarge Nat
+  = EmptyCount | MalformedCount String | ZeroCount | CountTooLarge String
   | NoCapacity Int | OverCapacity Nat Nat
 
 export
@@ -27,17 +26,17 @@ Show BudgetError where
   show EmptyCount = "empty tool process count"
   show (MalformedCount raw) = "malformed tool process count: " ++ raw
   show ZeroCount = "explicit positive tool process count required (got 0)"
-  show (CountTooLarge n) = "tool process count exceeds u32 (" ++ show n ++ ")"
+  show (CountTooLarge digits) = "tool process count exceeds u32 (" ++ digits ++ ")"
   show (NoCapacity code) = "host CPU capacity unavailable (" ++ show code ++ ")"
   show (OverCapacity want available) = "requested " ++ show want ++ " exceeds available capacity " ++ show available
 
 export
 parseProcessRequest : String -> Either BudgetError ProcessRequest
-parseProcessRequest "" = Left EmptyCount
-parseProcessRequest raw = case (all isDigit (unpack raw), parsePositive {a = Nat} raw) of
-  (True, Just Z) => Left ZeroCount
-  (True, Just (S n)) => if S n > 4294967295 then Left (CountTooLarge (S n)) else Right (RequestBudget n)
-  _ => Left (MalformedCount raw)
+parseProcessRequest raw = do
+  let digits = dropWhile (== '0') (unpack raw)
+  unless (all isDigit digits) (Left (MalformedCount raw))
+  S n <- pure (the Nat (cast (pack (take 11 digits)))) | Z => Left (if raw == "" then EmptyCount else ZeroCount)
+  if n >= 4294967295 then Left (CountTooLarge (pack digits)) else Right (RequestBudget n)
 
 ||| Admitted tool-process budget; private constructor prevents placeholders.
 export
@@ -150,7 +149,7 @@ runJobs budget hashes jobs = do
             SaveStdout path => (path, "")
       in field out ++ field err ++ batch field args
     encodeJob : ParallelJob -> String
-    encodeJob j = field j.jobLabel ++ field j.errLog ++ field (fromMaybe "" j.hashPath) ++
+    encodeJob j = field j.jobLabel ++ field j.errLog ++ field (maybe "" id j.hashPath) ++
                   batch step (j.first :: j.rest)
     req : String
     req = "B" ++ show (budgetProcesses budget) ++ ":" ++ field ""
