@@ -575,27 +575,27 @@ mutual
       = pure (Erased fc (Dotted !(onNamesTerm f t)))
   onNamesTerm f tm = pure tm
 
--- A case tree's names: each case's scrutinee type and each leaf's term,
--- and each alternative's constructor; its alternatives are in a list of
--- their own.
+-- A case tree's names: those of the terms it holds, and each alternative's
+-- constructor.
+onNamesTree : OnNames -> CaseTree vars -> Core (CaseTree vars)
+onNamesTree f = traverseTerms @{Applicative.CORE} f.onName (onNamesTerm f)
+
 mutual
-  onNamesTree : OnNames -> CaseTree vars -> Core (CaseTree vars)
-  onNamesTree f (Case i v ty alts)
-      = pure $ Case i v !(onNamesTerm f ty) !(onNamesAlts f alts)
-  onNamesTree f (STerm i tm) = STerm i <$> onNamesTerm f tm
-  onNamesTree f t = pure t
+  onNamesPat : OnNames -> Pat -> Core Pat
+  onNamesPat f (PAs fc n p) = PAs fc <$> f.onName n <*> onNamesPat f p
+  onNamesPat f (PCon fc n i ar ps) = PCon fc <$> f.onName n <*> pure i <*> pure ar <*> onNamesPats f ps
+  onNamesPat f (PTyCon fc n ar ps) = PTyCon fc <$> f.onName n <*> pure ar <*> onNamesPats f ps
+  onNamesPat f p@(PConst {}) = pure p
+  onNamesPat f (PArrow fc x p q) = PArrow fc <$> f.onName x <*> onNamesPat f p <*> onNamesPat f q
+  onNamesPat f (PDelay fc laz p q) = PDelay fc laz <$> onNamesPat f p <*> onNamesPat f q
+  onNamesPat f (PLoc fc n) = PLoc fc <$> f.onName n
+  onNamesPat f (PUnmatchable fc t) = PUnmatchable fc <$> onNamesTerm f t
+  onNamesPat f (PCount fc m i)
+      = (\mk, z, s => PCount fc (MkNaturalMaker mk z s) i) <$> f.onName m.maker <*> f.onName m.zero <*> f.onName m.succ
 
-  onNamesAlts : OnNames -> List (CaseAlt vars) -> Core (List (CaseAlt vars))
-  onNamesAlts f [] = pure []
-  onNamesAlts f (alt :: alts) = pure (!(onNamesAlt f alt) :: !(onNamesAlts f alts))
-
-  onNamesAlt : OnNames -> CaseAlt vars -> Core (CaseAlt vars)
-  onNamesAlt f (ConCase n t args sc)
-      = do sc' <- onNamesTree f sc
-           pure $ ConCase !(f.onName n) t args sc'
-  onNamesAlt f (DelayCase ty arg sc) = DelayCase ty arg <$> onNamesTree f sc
-  onNamesAlt f (ConstCase c sc) = ConstCase c <$> onNamesTree f sc
-  onNamesAlt f (DefaultCase sc) = DefaultCase <$> onNamesTree f sc
+  onNamesPats : OnNames -> List Pat -> Core (List Pat)
+  onNamesPats f [] = pure []
+  onNamesPats f (p :: ps) = pure (!(onNamesPat f p) :: !(onNamesPats f ps))
 
 fullNames : Context -> OnNames
 fullNames gam = MkOnNames (full gam) fullMeta
@@ -620,60 +620,9 @@ HasNames (CaseTree vars) where
   resolved gam = onNamesTree (resolvedNames gam)
 
 export
-HasNames (CaseAlt vars) where
-  full gam = onNamesAlt (fullNames gam)
-  resolved gam = onNamesAlt (resolvedNames gam)
-
-export
 HasNames Pat where
-  full gam (PAs fc n p)
-     = [| PAs (pure fc) (full gam n) (full gam p) |]
-  full gam (PCon fc n i ar ps)
-     = [| PCon (pure fc) (full gam n) (pure i) (pure ar) (pats ps) |]
-    where
-      pats : List Pat -> Core (List Pat)
-      pats [] = pure []
-      pats (p :: ps) = pure (!(full gam p) :: !(pats ps))
-  full gam (PTyCon fc n ar ps)
-     = [| PTyCon (pure fc) (full gam n) (pure ar) (pats ps) |]
-    where
-      pats : List Pat -> Core (List Pat)
-      pats [] = pure []
-      pats (p :: ps) = pure (!(full gam p) :: !(pats ps))
-  full gam p@(PConst {}) = pure p
-  full gam (PArrow fc x p q)
-     = [| PArrow (pure fc) (full gam x) (full gam p) (full gam q) |]
-  full gam (PDelay fc laz p q)
-     = [| PDelay (pure fc) (pure laz) (full gam p) (full gam q) |]
-  full gam (PLoc fc n) = PLoc fc <$> full gam n
-  full gam (PUnmatchable fc t) = PUnmatchable fc <$> full gam t
-  full gam (PCount fc m i)
-     = (\mk, z, s => PCount fc (MkNaturalMaker mk z s) i) <$> full gam m.maker <*> full gam m.zero <*> full gam m.succ
-
-  resolved gam (PAs fc n p)
-     = [| PAs (pure fc) (resolved gam n) (resolved gam p) |]
-  resolved gam (PCon fc n i ar ps)
-     = [| PCon (pure fc) (resolved gam n) (pure i) (pure ar) (pats ps) |]
-    where
-      pats : List Pat -> Core (List Pat)
-      pats [] = pure []
-      pats (p :: ps) = pure (!(resolved gam p) :: !(pats ps))
-  resolved gam (PTyCon fc n ar ps)
-     = [| PTyCon (pure fc) (resolved gam n) (pure ar) (pats ps) |]
-    where
-      pats : List Pat -> Core (List Pat)
-      pats [] = pure []
-      pats (p :: ps) = pure (!(resolved gam p) :: !(pats ps))
-  resolved gam p@(PConst {}) = pure p
-  resolved gam (PArrow fc x p q)
-     = [| PArrow (pure fc) (resolved gam x) (resolved gam p) (resolved gam q) |]
-  resolved gam (PDelay fc laz p q)
-     = [| PDelay (pure fc) (pure laz) (resolved gam p) (resolved gam q) |]
-  resolved gam (PLoc fc n) = PLoc fc <$> resolved gam n
-  resolved gam (PUnmatchable fc t) = PUnmatchable fc <$> resolved gam t
-  resolved gam (PCount fc m i)
-     = (\mk, z, s => PCount fc (MkNaturalMaker mk z s) i) <$> resolved gam m.maker <*> resolved gam m.zero <*> resolved gam m.succ
-
+  full gam = onNamesPat (fullNames gam)
+  resolved gam = onNamesPat (resolvedNames gam)
 
 ------------------------------------------------------------------------------
 -- A definition's terms, by their lifetime
@@ -688,7 +637,7 @@ HasNames Pat where
 -- A stored case tree decoded, each term in the scope of the variables its
 -- alternatives bind.
 decodedTree : {args : Scope} -> StoredTree args -> CaseTree args
-decodedTree tree = runIdentity (traverseTree (\s, r => Id (Stored.decode s r)) (mkSizeOf args) tree.roots)
+decodedTree tree = runIdentity (traverseTree (\args => (mkSizeOf args +)) Id (\s, r => Id (Stored.decode s r)) (mkSizeOf args) tree.roots)
 
 ||| A pattern-matching definition's case tree, as `readTreeOf` reads it
 ||| from the definition's body: the live tree it holds, or the tree its
@@ -790,34 +739,13 @@ walkTree (StoredBody ct _) k
     slotOf : Root vs -> Core (StoredLeaf vs)
     slotOf r = MkStoredLeaf r <$> coreLift (newIORef Nothing)
 
-    mutual
-      slotsOf : CaseTree' Root vs -> Core (CaseTree' StoredLeaf vs)
-      slotsOf (Case {name} idx p scTy alts)
-          = do ty <- slotOf scTy
-               Case {name} idx p ty <$> slotsOfAlts alts
-      slotsOf (STerm i r) = STerm i <$> slotOf r
-      slotsOf Unmatched = pure Unmatched
-      slotsOf Impossible = pure Impossible
-
-      slotsOfAlts : List (CaseAlt' Root vs) -> Core (List (CaseAlt' StoredLeaf vs))
-      slotsOfAlts [] = pure []
-      slotsOfAlts (alt :: alts)
-          = do alt' <- slotsOfAlt alt
-               (alt' ::) <$> slotsOfAlts alts
-
-      slotsOfAlt : CaseAlt' Root vs -> Core (CaseAlt' StoredLeaf vs)
-      slotsOfAlt (ConCase n tag args sc) = ConCase n tag args <$> slotsOf sc
-      slotsOfAlt (DelayCase ty arg sc) = DelayCase ty arg <$> slotsOf sc
-      slotsOfAlt (ConstCase c sc) = ConstCase c <$> slotsOf sc
-      slotsOfAlt (DefaultCase sc) = DefaultCase <$> slotsOf sc
-
     -- The tree of the leaves' slots, made the first time the definition
     -- unfolds and kept.
     slotted : StoredTree args -> Core (CaseTree' StoredLeaf args)
     slotted tree
         = do Nothing <- coreLift (readIORef tree.slots)
                | Just leaves => pure leaves
-             leaves <- slotsOf tree.roots
+             leaves <- traverseTerms @{Applicative.CORE} pure slotOf tree.roots
              coreLift (writeIORef tree.slots (Just leaves))
              pure leaves
 

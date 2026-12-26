@@ -1592,18 +1592,6 @@ simpleCase fc phase fn ty clauses
          ps <- traverseList01 (toPatClause fc fn) clauses
          patCompile fc fn phase ty ps
 
-mutual
-  findReachedAlts : CaseAlt ns' -> List Int
-  findReachedAlts (ConCase _ _ _ t) = findReached t
-  findReachedAlts (DelayCase _ _ t) = findReached t
-  findReachedAlts (ConstCase _ t) = findReached t
-  findReachedAlts (DefaultCase t) = findReached t
-
-  findReached : CaseTree ns -> List Int
-  findReached (Case _ _ _ alts) = concatMap findReachedAlts alts
-  findReached (STerm i _) = [i]
-  findReached _ = []
-
 ||| The clauses at the leaves of the defaults no value reaches, once for each
 ||| leaf: a default past an alternative for every constructor of the type. Where
 ||| the type does not say its constructors, the default is needed. A clause with
@@ -1623,7 +1611,7 @@ findExtraDefaults fc defs (Case idx el ty alts)
         = do Just cons@(_ :: _) <- getCons defs !(nf defs (mkEnv fc vars) ty)
                   | _ => pure []
              pure (if all (\con => any (tagIs con.tag) (filter (not . isDefault) alts)) cons
-                      then findReached ctree
+                      then clausesIn ctree
                       else [])
 findExtraDefaults fc defs ctree = pure []
 
@@ -1654,7 +1642,7 @@ getPMDef fc phase fn ty clauses@(_ :: _)
          (_ ** (t, covers)) <- simpleCase fc phase fn ty cs
          logC "compile.casetree.getpmdef" 20 $
            do pure $ "Compiled to: " ++ show !(toFullNames t)
-         let reached = findReached t
+         let reached = clausesIn t
          log "compile.casetree.clauses" 25 $
            "Reached clauses: " ++ (show reached)
          extraDefaults <- findExtraDefaults fc defs t

@@ -78,34 +78,70 @@ plainArrow : RigCount -> PiInfo ty -> Bool
 plainArrow r Explicit = r == top
 plainArrow _ _ = False
 
--- A case tree with `g` applied to each term it holds, given the size of
--- the scope the term is in, each alternative's subtree in the scope its
--- pattern extends; the alternatives in a list of their own, so that every
--- recursive call is on a part of its argument. The tree's shape is kept:
--- this is how a tree's terms change lifetime.
+-- A case tree with `con` applied to each constructor's name and `term` to each
+-- term, given what is known of the scope the term is in: `at` of the tree's
+-- own, taken `under` the variables an alternative binds. The tree's shape is
+-- kept. The alternatives are in a list of their own, so that every recursive
+-- call is on a part of its argument.
 mutual
   export
-  traverseTree : Applicative f => (forall vs . SizeOf vs -> t vs -> f (u vs)) ->
-                 SizeOf vars -> CaseTree' t vars -> f (CaseTree' u vars)
-  traverseTree g s (Case {name} idx p scTy alts)
-      = Case {name} idx p <$> g s scTy <*> traverseAlts g s alts
-  traverseTree g s (STerm i x) = STerm i <$> g s x
-  traverseTree g s Unmatched = pure Unmatched
-  traverseTree g s Impossible = pure Impossible
+  traverseTree : Applicative f => {0 at : Scoped} ->
+                 (under : forall vs . (args : List Name) -> at vs -> at (args ++ vs)) ->
+                 (con : Name -> f Name) -> (term : forall vs . at vs -> t vs -> f (u vs)) ->
+                 at vars -> CaseTree' t vars -> f (CaseTree' u vars)
+  traverseTree under con term s (Case {name} idx p scTy alts)
+      = Case {name} idx p <$> term s scTy <*> traverseAlts under con term s alts
+  traverseTree under con term s (STerm i x) = STerm i <$> term s x
+  traverseTree under con term s Unmatched = pure Unmatched
+  traverseTree under con term s Impossible = pure Impossible
 
-  traverseAlts : Applicative f => (forall vs . SizeOf vs -> t vs -> f (u vs)) ->
-                 SizeOf vars -> List (CaseAlt' t vars) -> f (List (CaseAlt' u vars))
-  traverseAlts g s [] = pure []
-  traverseAlts g s (alt :: alts) = (::) <$> traverseAlt g s alt <*> traverseAlts g s alts
+  traverseAlts : Applicative f => {0 at : Scoped} ->
+                 (under : forall vs . (args : List Name) -> at vs -> at (args ++ vs)) ->
+                 (con : Name -> f Name) -> (term : forall vs . at vs -> t vs -> f (u vs)) ->
+                 at vars -> List (CaseAlt' t vars) -> f (List (CaseAlt' u vars))
+  traverseAlts under con term s [] = pure []
+  traverseAlts under con term s (alt :: alts)
+      = (::) <$> traverseAlt under con term s alt <*> traverseAlts under con term s alts
 
-  traverseAlt : Applicative f => (forall vs . SizeOf vs -> t vs -> f (u vs)) ->
-                SizeOf vars -> CaseAlt' t vars -> f (CaseAlt' u vars)
-  traverseAlt g s (ConCase n tag args sc)
-      = ConCase n tag args <$> traverseTree g (mkSizeOf args + s) sc
-  traverseAlt g s (DelayCase ty arg sc)
-      = DelayCase ty arg <$> traverseTree g (suc (suc s)) sc
-  traverseAlt g s (ConstCase c sc) = ConstCase c <$> traverseTree g s sc
-  traverseAlt g s (DefaultCase sc) = DefaultCase <$> traverseTree g s sc
+  traverseAlt : Applicative f => {0 at : Scoped} ->
+                (under : forall vs . (args : List Name) -> at vs -> at (args ++ vs)) ->
+                (con : Name -> f Name) -> (term : forall vs . at vs -> t vs -> f (u vs)) ->
+                at vars -> CaseAlt' t vars -> f (CaseAlt' u vars)
+  traverseAlt under con term s (ConCase n tag args sc)
+      = (\sc', n' => ConCase n' tag args sc') <$> traverseTree under con term (under args s) sc <*> con n
+  traverseAlt under con term s (DelayCase ty arg sc)
+      = DelayCase ty arg <$> traverseTree under con term (under [ty, arg] s) sc
+  traverseAlt under con term s (ConstCase c sc) = ConstCase c <$> traverseTree under con term s sc
+  traverseAlt under con term s (DefaultCase sc) = DefaultCase <$> traverseTree under con term s sc
+
+||| `traverseTree` where nothing of a term's scope is asked.
+export
+traverseTerms : Applicative f => (con : Name -> f Name) -> (term : forall vs . t vs -> f (u vs)) ->
+                CaseTree' t vars -> f (CaseTree' u vars)
+traverseTerms con term = traverseTree {at = \_ => ()} (\_, s => s) con (\_ => term) ()
+
+-- A case tree's leaves, each its clause's number and its term, folded in order.
+mutual
+  foldLeaves : (forall vs . acc -> Int -> t vs -> acc) -> acc -> CaseTree' t vars -> acc
+  foldLeaves f acc (Case _ _ _ alts) = foldAlts f acc alts
+  foldLeaves f acc (STerm i tm) = f acc i tm
+  foldLeaves f acc Unmatched = acc
+  foldLeaves f acc Impossible = acc
+
+  foldAlts : (forall vs . acc -> Int -> t vs -> acc) -> acc -> List (CaseAlt' t vars) -> acc
+  foldAlts f acc [] = acc
+  foldAlts f acc (alt :: alts) = foldAlts f (foldAlt f acc alt) alts
+
+  foldAlt : (forall vs . acc -> Int -> t vs -> acc) -> acc -> CaseAlt' t vars -> acc
+  foldAlt f acc (ConCase _ _ _ sc) = foldLeaves f acc sc
+  foldAlt f acc (DelayCase _ _ sc) = foldLeaves f acc sc
+  foldAlt f acc (ConstCase _ sc) = foldLeaves f acc sc
+  foldAlt f acc (DefaultCase sc) = foldLeaves f acc sc
+
+||| The clauses a tree can select, once for each leaf.
+export
+clausesIn : CaseTree' t vars -> List Int
+clausesIn = foldLeaves (\is, i, _ => i :: is) []
 
 export
 isDefault : CaseAlt' t vars -> Bool
@@ -284,34 +320,14 @@ mutual
 export covering
 Weaken CaseTree where
   weakenNs ns t = insertCaseNames zero ns t
-getNames : (forall vs . NameMap Bool -> Term vs -> NameMap Bool) ->
-           NameMap Bool -> CaseTree vars -> NameMap Bool
-getNames add ns sc = getSet ns sc
-  where
-    mutual
-      getAltSet : NameMap Bool -> CaseAlt vs -> NameMap Bool
-      getAltSet ns (ConCase n t args sc) = getSet ns sc
-      getAltSet ns (DelayCase t a sc) = getSet ns sc
-      getAltSet ns (ConstCase i sc) = getSet ns sc
-      getAltSet ns (DefaultCase sc) = getSet ns sc
-
-      getAltSets : NameMap Bool -> List (CaseAlt vs) -> NameMap Bool
-      getAltSets ns [] = ns
-      getAltSets ns (a :: as) = getAltSets (getAltSet ns a) as
-
-      getSet : NameMap Bool -> CaseTree vs -> NameMap Bool
-      getSet ns (Case _ x ty xs) = getAltSets ns xs
-      getSet ns (STerm i tm) = add ns tm
-      getSet ns Unmatched = ns
-      getSet ns Impossible = ns
 
 export
 addRefs : (aTotal : Name) -> NameMap Bool -> CaseTree vars -> NameMap Bool
-addRefs at ns = getNames (addRefs False at) ns
+addRefs at = foldLeaves (\ns, _, tm => addRefs False at ns tm)
 
 export
 getMetas : CaseTree vars -> NameMap Bool
-getMetas = getNames addMetas empty
+getMetas = foldLeaves (\ns, _, tm => addMetas ns tm) empty
 
 -- The patterns a pattern holds are walked by a function of their own, so
 -- that every recursive call is on a part of its argument. An arrow's codomain

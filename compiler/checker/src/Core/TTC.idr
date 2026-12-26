@@ -1342,7 +1342,7 @@ frozenDefinition : {auto b : BinCursor} -> {auto sp : Spelling} ->
                    Context -> Name -> Def -> Core (Freeze (Core ()))
 frozenDefinition gam n (PMDef pi args body)
     = do ct <- treeOf body
-         pure $ do ct' <- traverseTree (\_, t => freeze t) (mkSizeOf args) ct
+         pure $ do ct' <- traverseTerms pure freeze ct
                    cs <- frozenClauses n body
                    pure $ do tag 1; toBuf pi; toBuf args
                              writeTreePos gam ct'
