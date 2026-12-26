@@ -30,13 +30,13 @@ import Front.Lower.CheckedRewrite
 import Front.Lower.Env
 import Front.Lower.Expr
 import Front.Lower.FnSig
+import Front.Lower.Refine
 import Front.Lower.RelParam
 import Front.Lower.State
 import Front.Lower.SumType
 import Front.Lower.Tail
 import Front.Lower.Types
 import Front.Prims.Types
-import Front.Representation.Sequence
 import Idris.Syntax
 import Libraries.Data.IntMap
 import Libraries.Data.List.SizeOf
@@ -129,14 +129,9 @@ mutual
         st <- get LSt
         case lookup (cast sid) st.sumInfos of
           Nothing => ok Nothing
-          Just sinfo => case find (\ci => ci.ctorName == cn && not ci.isImpossible) sinfo.ctors of
-            Just ci => ok (Just ci)
-            Nothing => case !(lookupSequenceCtor cn) of
-              Right (Just (rep, role)) =>
-                let (cName, _, _) = sequenceCtorSpec rep role in
-                ok (find (\ci => ci.ctorName == cName && not ci.isImpossible) sinfo.ctors)
-              Right Nothing => ok Nothing
-              Left err => failE (refuseSequenceRep fc err)
+          Just sinfo => bindL (resolveSumCtor fc sinfo cn) $ \case
+            Just (ci, _, _) => ok (if ci.isImpossible then Nothing else Just ci)
+            Nothing => ok Nothing
       _ => ok Nothing)
 
   cbs : Ref RW RewriteSession -> LowerCallbacks
