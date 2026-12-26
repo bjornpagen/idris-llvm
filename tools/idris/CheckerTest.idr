@@ -69,15 +69,11 @@ expectReq budget cli label dir extraFlags pred desc = do
   Right (rc, msg) <- compileReq budget cli dir extraFlags | Left err => issue label err
   if pred rc msg then pure True else issue label (desc ++ ": rc=" ++ show rc ++ "\n" ++ msg)
 
--- 1 & 2. Five-step fixed-timestamp T02 sequence + backward/future timestamps + equal-length edits
+-- 1. Backward and future timestamps, and equal-length edits. checker-ttc-inputs holds them fixed.
 testT02FixedAndSkewedTimestamps : Budget -> List String -> String -> IO Bool
 testT02FixedAndSkewedTimestamps budget cli tmp = inDir tmp "t02" $ \dir =>
   go dir
     [ ("1", "1", "200101010000", True)
-    , ("2", "1", "200101010000", False)   -- fixed timestamp false proof trap!
-    , ("2", "2", "200101010000", True)
-    , ("1", "2", "200101010000", False)   -- second fixed timestamp false proof trap!
-    , ("1", "1", "200101010000", True)
     , ("3", "1", "199901010000", False)   -- backward mtime!
     , ("3", "3", "203001010000", True)    -- future mtime!
     , ("4", "3", "200101010000", False)   -- equal-length edit going backwards from future!
