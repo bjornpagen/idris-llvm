@@ -402,10 +402,9 @@ parameters {vars : Scope}
                           nm <- genMVName x
                           metaty <- quoteType defs env aty
                           (idx, metaval) <- argVar (getFC arg) argRig env nm metaty
-                          let fntm = App fc tm metaval
                           logTerm "elab" 10 "...as" metaval
                           fnty <- applyScope defs sc (toClosure defaultOpts env metaval)
-                          (tm, gty) <- checkAppWith fntm fnty expargs autoargs namedargs (case rest of { Known _ => Known True; _ => rest })
+                          whole <- checkAppWith (App fc tm metaval) fnty expargs autoargs namedargs (case rest of { Known _ => Known True; _ => rest })
                           defs <- get Ctxt
                           aty' <- nf defs env metaty
                           logNF "elab" 10 ("Now trying " ++ show nm ++ " " ++ show arg) env aty'
@@ -413,33 +412,34 @@ parameters {vars : Scope}
                           -- On the LHS, checking an argument can't resolve its own type,
                           -- it must be resolved from elsewhere. Otherwise we might match
                           -- on things which are too specific for their polymorphic type.
-                          when (onLHS (elabMode elabinfo)) $
-                             case aty' of
-                                  NApp _ (NMeta _ i _) _ =>
-                                       do Just gdef <- lookupCtxtExact (Resolved i) (gamma defs)
-                                               | Nothing => pure ()
-                                          when (isErased (multiplicity gdef)) $ addNoSolve i
-                                  _ => pure ()
+                          let unresolved = case (onLHS (elabMode elabinfo), aty') of
+                                                (True, NApp _ (NMeta _ i _) _) => Just i
+                                                _ => Nothing
+                          whenJust unresolved $ \i =>
+                             do Just gdef <- lookupCtxtExact (Resolved i) (gamma defs)
+                                     | Nothing => pure ()
+                                when (isErased (multiplicity gdef)) $ addNoSolve i
                           -- a `let` the value has put in is still in the type
                           let expected = case metaty of
                                               Bind _ _ (Let {}) _ => GlueClosure defs env (toClosure defaultOpts env metaty)
                                               _ => glueBack defs env aty'
-                          res <- check argRig ({ topLevel := False } elabinfo) nest env arg (Just expected)
-                          when (onLHS (elabMode elabinfo)) $
-                             case aty' of
-                                  NApp _ (NMeta _ i _) _ => removeNoSolve i
-                                  _ => pure ()
-
+                          -- No later walk of the rest mends a name misused inside
+                          -- the argument, so that is no failure of this trial.
+                          res <- catch (Right <$> check argRig ({ topLevel := False } elabinfo) nest env arg (Just expected))
+                                       (\err => case err of { InvalidArgs {} => pure (Left err); _ => throw err })
+                          whenJust unresolved removeNoSolve
+                          let Right res = res | Left err => pure (Left err)
                           (argv, argt) <- checkValidPattern (elabMode elabinfo) rig env fc res
 
-                          settleArg rig elabinfo env fc idx metaval argv (tm, gty))
+                          Right <$> settleArg rig elabinfo env fc idx metaval argv whole)
                     -- if the type isn't resolved, we might encounter an
                     -- implicit that we can't use yet because we don't know
                     -- about it. In that case, use checkLtoR
                       (\err => case (err, rest) of
-                                    (InvalidArgs _ _ [] _, Known waits) => checkLtoR (Unfit waits)
-                                    (InvalidArgs {}, _) => checkLtoR rest
+                                    (InvalidArgs _ _ [] _, Known waits) => Right <$> checkLtoR (Unfit waits)
+                                    (InvalidArgs {}, _) => Right <$> checkLtoR rest
                                     _ => throw err)
+                      >>= either throw pure
                else checkLtoR rest
       where
         checkLtoR : Rest -> Core (Term vars, Glued vars)
@@ -485,16 +485,12 @@ parameters {vars : Scope}
     -- Explicit Pi, no unnamed explicit argument left: try named, bind-all, or finish
     checkAppWith' tm ty@(NBind tfc x (Pi _ rigb Explicit aty) sc)
                   [] autoargs namedargs rest
-       = case findNamed x namedargs of
-              -- We found a compatible named argument
-              Just ((_, arg), namedargs') =>
+       = case (findNamed x namedargs, findBindAllExpPattern namedargs) of
+              (Just ((_, arg), namedargs'), _) =>
                 checkRestApp (rigMult rig rigb) tm x aty sc arg [] autoargs namedargs' rest
-              Nothing =>
-                case findBindAllExpPattern namedargs of
-                     Just arg => -- Bind-all-explicit pattern is present - implicitly bind
-                       checkRestApp (rigMult rig rigb) tm x aty sc arg [] autoargs namedargs rest
-                     Nothing =>
-                       finishApp tm ty autoargs namedargs rest
+              (Nothing, Just arg) =>
+                checkRestApp (rigMult rig rigb) tm x aty sc arg [] autoargs namedargs rest
+              (Nothing, Nothing) => finishApp tm ty autoargs namedargs rest
     -- Function type is delayed:
     --   RHS: force the term
     --   LHS: strip off delay but only for explicit functions and disallow any further patterns
@@ -533,9 +529,7 @@ parameters {vars : Scope}
              ulvl <- uniVar fc
              argTy <- metaVar fc erased env argn (TType fc ulvl)
              let argTyG = gnf env argTy
-             retTy <- metaVar -- {vars = argn :: vars}
-                              fc erased env -- (Pi RigW Explicit argTy :: env)
-                              retn (TType fc ulvl)
+             retTy <- metaVar fc erased env retn (TType fc ulvl)
              (argv, argt) <- check rig elabinfo
                                    nest env arg (Just argTyG)
              let fntm = App fc tm argv
