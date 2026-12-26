@@ -11,12 +11,11 @@
 # names Data.DPair's Subset itself, and must be refused: the definitions
 # read make none of their names visible.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-mkdir "$work/fixture"
-copy_fixture . "$work/fixture"
-compile_program "$work/fixture/Main.idr" Main
+cp "$here"/*.idr "$work"
+compile_program "$work/Main.idr" Main
 say "main: compile exit $compiled"
 [ "$compiled" -eq 0 ] || show "$work/compile.out" "$work/compile.err"
-run_program main "$work/fixture/build/exec/Main" /dev/null
+run_program main "$work/build/exec/Main" /dev/null
 say "main: status $ran, printed $(cat "$work/main.out")"
-compile_program "$work/fixture/Hidden.idr" Hidden
+compile_program "$work/Hidden.idr" Hidden
 say "hidden: compile exit $compiled"

@@ -1,18 +1,17 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# The package's own tests, on a copy, so that a build leaves nothing here.
+# The package's own tests, on a copy whose checkout publishes the compiler under test.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 from=$root/packages/idris2ts pkg=$work/packages/idris2ts
-command -v node > /dev/null || cannot_run "this machine has no node"
 [ -d "$from/node_modules" ] || cannot_run "packages/idris2ts is not installed (pnpm install)"
-mkdir -p "$pkg"
+mkdir -p "$pkg" "$work/build/hosted"
+ln -s "${idris_llvm%/exec/*}" "$work/build/hosted/current"
 cp -R "$from/src" "$from/test" "$from/package.json" "$from/tsconfig.json" "$from/README.md" "$pkg"
 ln -s "$from/node_modules" "$pkg/node_modules"
-ln -s "$root/tests" "$work/tests"
+ln -s "$root/tests" "$root/.toolchain" "$work"
 cd "$pkg" || exit 1
-step_limit=240
-node() { bounded node "$@" > "$work/log" 2>&1 || { show "$work/log"; exit 1; }; }
+node() { IDRIS_LLVM_ROOT=$work step_limit=240 bounded node "$@" > "$work/log" 2>&1 || { show "$work/log"; exit 1; }; }
 node node_modules/typescript/bin/tsc -p tsconfig.json
 for name in ${1:-wire.test mapper wasm}; do
   node --test "test/$name.mjs"

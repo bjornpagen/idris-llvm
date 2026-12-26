@@ -10,6 +10,8 @@ export IDRIS_LLVM_ROOT=$root
 
 . "$root/tools/toolchain.sh"
 [ -n "$timeout_cmd" ] || { echo "$timeout_missing" >&2; exit 1; }
+# The runner names the compiler under test, which need not be the published one.
+idris_llvm=${IDRIS_LLVM_COMPILER:-$idris_llvm} checkout_prefix=${IDRIS_LLVM_PREFIX:-$checkout_prefix}
 # clang finds the system's headers and libraries only under this name.
 triple=$(stamp_field "$llvm_prefix" triple)
 
@@ -126,14 +128,6 @@ request() {
   (cd "$(dirname "$1")" && bounded "$idris_llvm" --prefix "$checkout_prefix" \
     --emit=request -o request.uir "$(basename "$1")") > "$work/request.log" 2>&1
   requested=$?
-}
-
-copy_fixture() {
-  mkdir -p "$2"
-  (cd "$here/$1" && find . -name build -prune -o -type f -name '*.idr' -print) | while read -r fixture_file; do
-    mkdir -p "$2/$(dirname "$fixture_file")"
-    cp "$here/$1/$fixture_file" "$2/$fixture_file"
-  done
 }
 
 # build_program SOURCE OUT [INPUT...]: a C or C++ program linked with the

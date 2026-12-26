@@ -12,9 +12,8 @@
 # ViaCount.viaCount, and is not. The pinned, unpatched Idris finds neither
 # callee, drops both calls, and accepts the module.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-mkdir "$work/fixture"
-copy_fixture . "$work/fixture"
-compile_program "$work/fixture/Main.idr" Main
+cp "$here"/*.idr "$work"
+compile_program "$work/Main.idr" Main
 say "compile: exit $compiled"
 cat "$work/compile.out" "$work/compile.err" > "$work/compile.all"
 if grep -qF 'caller is not total' "$work/compile.all"; then
@@ -35,4 +34,4 @@ else
   say "refusal: a rule of ours"
   show "$work/compile.all"
 fi
-if [ -e "$work/fixture/build/exec/Main" ]; then say "artifacts: an executable"; else say "artifacts: none"; fi
+if [ -e "$work/build/exec/Main" ]; then say "artifacts: an executable"; else say "artifacts: none"; fi
