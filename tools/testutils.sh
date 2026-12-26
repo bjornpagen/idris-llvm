@@ -26,11 +26,15 @@ say() { printf '%s\n' "$*"; }
 # This machine cannot run the script, and says why.
 cannot_run() { say "$*"; exit 77; }
 
-# The program's own standard error, and none of what a shell says of a
+# $step_limit seconds of processor time, or 30, and five times that on the
+# clock. The program's own standard error, and none of what a shell says of a
 # child a signal ended, which differs from one shell to the next.
 bounded() {
-  ( sh -c '( exec "$@" 2>&3 ); exit $?' _ \
-      "$timeout_cmd" "${step_limit:-${IDRIS_LLVM_TEST_TIMEOUT:-30}}" "$@" 2> /dev/null ) 3>&2
+  ended=0
+  ( sh -c 'ulimit -S -t "$1"; shift; ( exec "$@" 2>&3 ); exit $?' _ "${step_limit:-30}" \
+      "$timeout_cmd" "$((${step_limit:-30} * 5))" "$@" 2> /dev/null ) 3>&2 || ended=$?
+  case $ended in 124 | 152) echo "$1: stopped at ${step_limit:-30} s of processor time or five times that on the clock" >&2 ;; esac
+  return "$ended"
 }
 
 show() {

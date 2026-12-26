@@ -40,10 +40,13 @@ fixture hollow cases/input
 fixture killed
 echo 'kill -SEGV $$' > "$dir/verify"
 : > "$dir/expected-stdout"
-mkdir "$work/hung"
-echo a > "$work/hung/variants"
-echo 1 1 > "$work/hung/limits"
-echo 'exec sleep 9' > "$work/hung/prepare"
+for name in hung-asleep hung-busy; do
+  mkdir "$work/$name"
+  echo a > "$work/$name/variants"
+  echo 1 > "$work/$name/limits"
+done
+echo 'exec sleep 9' > "$work/hung-asleep/prepare"
+echo 'while :; do :; done' > "$work/hung-busy/prepare"
 fixture manual
 : > "$dir/run"
 fixture marked

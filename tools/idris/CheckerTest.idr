@@ -177,7 +177,7 @@ export
 run : String -> String -> IO Bool
 run compiler packages = do
   Just timer <- getEnv "IDRIS_LLVM_TIMEOUT" | Nothing => die "set IDRIS_LLVM_TIMEOUT"
-  let budget = Limit timer 60000000 Nothing
+  let budget = Limit timer 60
       cli = [compiler, "--prefix", packages]
   rc <- scratch $ \tmp => do
     oks <- traverse (\t => t budget cli tmp)

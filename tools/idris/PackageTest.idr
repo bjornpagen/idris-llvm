@@ -86,7 +86,7 @@ run compiler packages = do
     ok <- for projects $ \(label, trials) => do
       let dir = tmp ++ "/" ++ label
       project dir
-      all id <$> traverse (check (Limit timer 60000000 Nothing) [compiler,"--tool-processes=1","--prefix",packages] dir) trials
+      all id <$> traverse (check (Limit timer 60) [compiler,"--tool-processes=1","--prefix",packages] dir) trials
     when (all id ok) $ putStrLn (show (length ok) ++ " projects behave as stated")
     pure (if all id ok then 0 else 1)
   pure (result == 0)

@@ -4,7 +4,8 @@
 [PASSED] holds-output
 [FAILED] holds-output/near -- case input: stdout mismatch (got "20\n", want "21\n")
 [FAILED] hollow -- invalid case entries: ["input"]
-[TIMED_OUT] hung -- a: preparation timed out
+[TIMED_OUT] hung-asleep -- a: preparation timed out
+[TIMED_OUT] hung-busy -- a: preparation timed out
 [FAILED] killed -- case default: expected exit 0, got 139 (stderr="")
 [FAILED] lost -- lost/Main.idr: File Not Found
 [FAILED] manual/run -- diff: manual/expected: No such file or directory
@@ -26,4 +27,4 @@
 [FAILED] wrong-output -- case input: stdout mismatch (got "25\n", want "20\n")
 [FAILED] wrong-site -- case input: stderr mismatch (got "prog: fatal: Main.idr:15:12: division by zero\n", want "prog: fatal: Main.idr:16:3: division by zero\n")
 [FAILED] wrong-stream -- case input: stdout mismatch (got "", want "prog: fatal: Main.idr:15:12: division by zero\n")
-suite summary: passed=5 failed=19 unsupported=1 timed_out=1 unrun=1 compiled=1
+suite summary: passed=5 failed=19 unsupported=1 timed_out=2 unrun=1 compiled=1

@@ -77,8 +77,7 @@ public export
 record Budget where
   constructor Limit
   timer : String
-  step : Integer
-  deadline : Maybe Integer
+  seconds : Nat
 
 public export
 record Step where
@@ -92,26 +91,26 @@ covering
 diagnostic : Step -> IO String
 diagnostic s = pure (!(text s.errors) ++ !(text s.output))
 
--- A program may itself return 124. Only the timer's status indicates
--- expiry. The inner shell reports the program's own status separately.
+-- The limit is processor time, which other work on the machine cannot use
+-- up. The clock allows five times as much, for a program that only waits.
+-- The inner shell reports the program's own status, where 152 is the signal
+-- of the processor limit. A 124 there is the program's; the timer's is outside.
 export
 covering
 invoke : Budget -> String -> String -> String -> String -> String ->
          List String -> IO (Either Outcome Step)
 invoke budget label dir input output errors args = do
-  started <- now
-  let us = maybe budget.step (\end => min budget.step (end - started)) budget.deadline
-  if us <= 0 then pure (Left (TimedOut (label ++ " timed out"))) else do
-    let span = show (us `div` 1000000) ++ "." ++ padLeft 6 '0' (show (us `mod` 1000000))
-        script = "\"$@\" <" ++ escapeArg input ++ " >" ++ escapeArg output ++
-                 " 2>" ++ escapeArg errors ++ "\nprintf '%s' \"$?\""
-        cmd = [budget.timer, "-k", "2", span, "sh", "-c", script, "contract"] ++ args
-    (result, status) <- System.run ("cd " ++ escapeArg dir ++ " && " ++ escapeCmd cmd)
-    case (status, parseInteger {a=Int} result) of
-      (0, Just rc) => pure (Right (Capture rc output errors))
-      (124, _) => pure (Left (TimedOut (label ++ " timed out")))
-      (137, _) => pure (Left (TimedOut (label ++ " timed out")))
-      _ => pure (Left (Failed (label ++ " launch failed (exit " ++ show status ++ ")")))
+  let script = "ulimit -S -t " ++ show budget.seconds ++ "\n\"$@\" <" ++ escapeArg input ++ " >" ++ escapeArg output ++
+               " 2>" ++ escapeArg errors ++ "\nprintf '%s' \"$?\""
+      cmd = [budget.timer, "-k", "2", show (5 * budget.seconds), "sh", "-c", script, "contract"] ++ args
+      expired = Left (TimedOut (label ++ " timed out"))
+  (result, status) <- System.run ("cd " ++ escapeArg dir ++ " && " ++ escapeCmd cmd)
+  pure $ case (status, parseInteger {a=Int} result) of
+    (0, Just 152) => expired
+    (0, Just rc) => Right (Capture rc output errors)
+    (124, _) => expired
+    (137, _) => expired
+    _ => Left (Failed (label ++ " launch failed (exit " ++ show status ++ ")"))
 
 export
 covering

@@ -135,13 +135,12 @@ build : String -> String -> String -> String -> IO Bool
 build dir name cid seconds = do
   root <- environment "IDRIS_LLVM_ROOT"
   timer <- environment "IDRIS_LLVM_TIMEOUT"
-  Just secs <- pure (parsePositive {a=Integer} seconds) | _ => die "invalid build timeout"
+  Just secs <- pure (parsePositive seconds) | _ => die "invalid build timeout"
   mkdir dir
   ignore (output ["rm","-f",dir ++ "/prog"])
   argv <- arguments root name dir !(compiler root cid)
-  let limit = Limit timer (1000000 * secs) Nothing
   start <- now
-  result <- invoke limit "compile" dir "/dev/null" (dir ++ "/compile.out") (dir ++ "/compile.err") argv
+  result <- invoke (Limit timer secs) "compile" dir "/dev/null" (dir ++ "/compile.out") (dir ++ "/compile.err") argv
   save (dir ++ "/build-ms") (show !(elapsed start))
   let Right step = result
     | Left reason => do ignore (fPutStrLn stderr (snd (report reason))); pure False

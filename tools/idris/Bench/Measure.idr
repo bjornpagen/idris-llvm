@@ -56,7 +56,7 @@ input g name = do
     mkdir dir
     save (dir ++ "/size") (arg ++ "\n")
     let cmd = [folder g generator "c" ++ "/prog"]
-    let budget = Limit g.timer (1000000 * cast g.opts.timeout) Nothing
+    let budget = Limit g.timer g.opts.timeout
     let label = "input generator " ++ generator
     Right step <- invoke budget label "." (dir ++ "/size") (dir ++ "/temp") (dir ++ "/err") cmd
       | Left e => pure (Left e)
@@ -123,7 +123,7 @@ measure g name cid src ref = do
   mkdir dir
   let o = g.opts
   let limit = if cid == "chez" && o.chez > 0 then o.chez else o.timeout
-  let budget = Limit g.timer (1000000 * cast limit) Nothing
+  let budget = Limit g.timer limit
   let file = dir ++ "/stdout"
   let mem = dir ++ "/peak"
   let err = dir ++ "/err"

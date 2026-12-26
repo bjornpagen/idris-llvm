@@ -19,8 +19,7 @@ record Options where
   constructor Opt
   suite : String
   worker, glob : Maybe String
-  timeout : Maybe Integer
-  jobs : Maybe Nat
+  timeout, jobs : Maybe Nat
   flags : List String
   verbose : Bool
 
@@ -38,10 +37,8 @@ option Direct o "--suite" value = Right ({ suite := value } o)
 option _ o "--filter" "" = Left "expected a nonempty filter"
 option _ o "--filter" value = Right ({ glob := Just value } o)
 option _ o "--timeout" value = do
-  Just n <- pure (parseDouble value) | _ => Left "invalid timeout"
-  let us = n * 1000000
-  unless (us >= 1 && us - us == 0) (Left "timeout must be finite and at least one microsecond")
-  Right ({ timeout := Just (cast us) } o)
+  Just (S n) <- pure (parsePositive {a=Nat} value) | _ => Left "expected positive seconds"
+  Right ({ timeout := Just (S n) } o)
 option _ o "--jobs" value = do
   Just (S n) <- pure (parsePositive {a=Nat} value) | _ => Left "expected positive job count"
   Right ({ jobs := Just (S n) } o)
@@ -113,7 +110,7 @@ worker start o build timer dir name = do
   scratch $ \tmp => do
     outcome <- case split (== '/') name of
       test ::: ["run"] => script tools (dir ++ "/" ++ test) tmp
-      _ => fixture tools (dir ++ "/" ++ name) tmp start
+      _ => fixture tools (dir ++ "/" ++ name) tmp
     elapsed <- now
     let (tag, msg) = report outcome
         detail = if null msg then "" else " -- " ++ joinBy " " (lines msg)

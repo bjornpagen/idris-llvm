@@ -274,6 +274,6 @@ run [compiler, packages] = do
   (== 0) <$> scratch (\tmp => do
     let path = \s => if isPrefixOf "/" s then s else cwd ++ "/" ++ s
     ok <- check (Toolchain (path compiler) (path packages) (cwd ++ "/tests/wasm-library")
-                 tmp (Limit timer 30000000 Nothing))
+                 tmp (Limit timer 30))
     pure (if ok then 0 else 1))
 run _ = issue "expected compiler and package prefix"

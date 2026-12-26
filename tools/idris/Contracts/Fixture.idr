@@ -21,7 +21,7 @@ record Tools where
   packageRoot : String
   flags : List String
   timer : String
-  timeout : Maybe Integer
+  timeout : Maybe Nat
 
 -- A fixture's package build runs in its own copy so TTCs never enter the
 -- source tree and two invocations cannot overwrite the other's library.
@@ -131,7 +131,7 @@ variants tools budget dir tmp i (value :: rest) = do
 export
 script : Tools -> String -> String -> IO Outcome
 script tools dir tmp = do
-  let budget = Limit tools.timer (fromMaybe 900000000 tools.timeout) Nothing
+  let budget = Limit tools.timer (fromMaybe 180 tools.timeout)
   Right res <- command budget "script" tmp ["sh", dir ++ "/run"] | Left e => pure e
   let answer = tmp ++ "/answer"
   Right () <- writeFile answer !(text res.output) | Left err => pure (Failed (show err))
@@ -143,25 +143,14 @@ script tools dir tmp = do
       said <- lines <$> diagnostic res
       pure (Failed ("exit " ++ show code ++ ": " ++ unwords (drop (length said `minus` 12) said)))
 
-limits : Tools -> Integer -> List String -> Maybe Budget
-limits tools start [step, totalTime] = do
-  seconds <- parsePositive step
-  totalSeconds <- parsePositive totalTime
-  guard (seconds > 0 && totalSeconds > 0)
-  pure (Limit tools.timer (fromMaybe (seconds * 1000000) tools.timeout)
-        (Just (start + totalSeconds * 1000000)))
-limits _ _ _ = Nothing
-
 export
-fixture : Tools -> String -> String -> Integer -> IO Outcome
-fixture runner dir tmp start = do
+fixture : Tools -> String -> String -> IO Outcome
+fixture runner dir tmp = do
   let tools = if !(exists (dir ++ "/no-prelude")) then { flags $= ("--no-prelude" ::) } runner else runner
-  let path = dir ++ "/limits"
-  bounds <- if !(exists path)
-               then (limits tools start . words) <$> text path
-               else pure (Just (Limit tools.timer (fromMaybe 30000000 tools.timeout) Nothing))
-  let Just budget = bounds
-    | Nothing => pure (Failed "limits requires positive step and total seconds")
+  own <- optional (dir ++ "/limits")
+  let Just (S n) = if null own then Just 30 else parsePositive {a=Nat} (trim own)
+    | _ => pure (Failed "limits requires positive seconds")
+  let budget = Limit tools.timer (fromMaybe (S n) tools.timeout)
   let manifest = dir ++ "/variants"
   True <- exists manifest
     | False => do True <- exists (dir ++ "/Main.idr.in")
