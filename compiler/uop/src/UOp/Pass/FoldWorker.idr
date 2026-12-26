@@ -25,44 +25,43 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
+-- Bind the observer's formal values once at the actual constructor.
+-- Only payloads are roots of the producer's scalar demand.
+data Occurrence = BoundAt Equation (List UOpId) (SM.SortedMap UOpId UOpId)
+
 -- Shared calls must agree on both control and observed payloads.
 -- The recursive argument edges close those demands over every depth.
 -- Each SSA definition is visited at most once, including on back edges.
-observed : SM.SortedMap UOpId Equation -> FnGraph -> List BlockArg ->
+observed : SM.SortedMap UOpId Occurrence -> FnGraph -> List BlockArg ->
            List (Slots UOpId) -> List Nat
 observed rules g args calls = runST (\s => do
   let cap = definitionCapacity g
       slots = indexArgs g.regions
   defs <- loadNodeTblST {s} g.nodes
   work <- newVisitWorklist cap
-  live <- newSTBitSet cap.size
   let push = \u => do _ <- pushWorklist work u; pure ()
   forEachST g.nodes (\n => case n.instr of
     InstSwitch _ _ => forEachST n.src push
-    InstCon {} => whenJustST (SM.lookup n.nodeId rules) (\arm => do
-      let actuals = slotsOf n.src
-      forEachST arm.payloads (\(_, i) => whenJustST (slotAt i actuals) push))
+    InstCon {} => whenJustST (SM.lookup n.nodeId rules) (\(BoundAt _ fields _) => forEachST fields push)
     _ => pure ())
   drainVisitOnce work (\u => do
     case SM.lookup u slots of
-      Just (_, i, _) => do
-        setBitST live i
-        forEachST calls (\actuals => whenJustST (slotAt i actuals) push)
+      Just (_, i, _) => forEachST calls (\actuals => whenJustST (slotAt i actuals) push)
       Nothing => do
         Just n <- lookupST defs u | Nothing => pure ()
         forEachST n.src push)
-  positions live 0 args [])
+  positions work 0 args [])
   where
-    positions : STBitSet s -> Nat -> List BlockArg -> List Nat -> ST s (List Nat)
+    positions : STWorklist UOpId s VisitOnce -> Nat -> List BlockArg -> List Nat -> ST s (List Nat)
     positions _ _ [] acc = pure (reverse acc)
-    positions live i (_ :: rest) acc = do
-      used <- testBitST live i
-      positions live (S i) rest (if used then i :: acc else acc)
+    positions work i (arg :: rest) acc = do
+      used <- isVisited work arg.argId
+      positions work (S i) rest (if used then i :: acc else acc)
 
 -- A second evaluation at the same observed arguments can only repeat
 -- the first. Sharing stays in a single statement spine: the first call
 -- must return before the second can execute, even for a partial producer.
-sharedCalls : SM.SortedMap UOpId Equation -> FnGraph -> List BlockArg -> List UOpNode -> List (UOpId, UOpId)
+sharedCalls : SM.SortedMap UOpId Occurrence -> FnGraph -> List BlockArg -> List UOpNode -> List (UOpId, UOpId)
 sharedCalls rules g args calls =
   let rows = map (\n => (n.nodeId, slotsOf n.src)) calls
       byId = SM.fromList rows
@@ -211,7 +210,7 @@ record Frontier where
   constructor Visit
   work : List (UOpId, FnId)
   seen : SM.SortedMap UOpId FnId
-  cells : SM.SortedMap UOpId Equation
+  cells : SM.SortedMap UOpId Occurrence
   links : List (UOpId, (FnId,FnId))
 
 requireAt : Frontier -> UOpId -> FnId -> Maybe Frontier
@@ -221,7 +220,7 @@ requireAt st u fn = case SM.lookup u st.seen of
 
 export
 data Reading : (0 rules : SM.SortedMap FnId FoldSpec) -> (0 observer : FnId) -> (0 producer : FnGraph) -> Type where
-  ReadWith : FoldSpec -> SM.SortedMap UOpId Equation -> List (UOpId, (FnId,FnId)) -> Reading rules observerKey producer
+  ReadWith : FoldSpec -> SM.SortedMap UOpId Occurrence -> List (UOpId, (FnId,FnId)) -> Reading rules observerKey producer
 
 export
 dependencies : Reading rules observerKey producer -> List (FnId,FnId)
@@ -248,12 +247,14 @@ projected folds observer g = do
       (InstTailCall _, _) => requireAt st n.nodeId observer
       _ => Just st
 
-    enter : Ty -> Slots UOpId -> Frontier -> Child -> Maybe Frontier
-    enter result xs st child = do
+    enter : Ty -> Slots UOpId -> (Frontier, SM.SortedMap UOpId UOpId) ->
+            Child -> Maybe (Frontier, SM.SortedMap UOpId UOpId)
+    enter result xs (st, names) child = do
       f <- SM.lookup child.observer folds
       _ <- guard (f.sid == child.domain && f.result == result)
       v <- slotAt child.position xs
-      requireAt st v child.observer
+      next <- requireAt st v child.observer
+      pure (next, SM.insert child.value v names)
 
     visit : Ty -> Frontier -> FnId -> UOpNode -> Maybe Frontier
     visit result st name n = do
@@ -263,7 +264,10 @@ projected folds observer g = do
             _ <- guard (s == f.sid)
             arm <- equation f c
             _ <- guard (n.op /= OpConst || all floatingRecipe arm.code)
-            foldlM (enter result (slotsOf n.src)) ({cells $= SM.insert n.nodeId arm} st) arm.children
+            let actual = slotsOf n.src
+            fields <- traverse (\(u, i) => map (u,) (slotAt i actual)) arm.payloads
+            (next, names) <- foldlM (enter result actual) (st, SM.fromList fields) arm.children
+            pure ({cells $= SM.insert n.nodeId (BoundAt arm (map snd fields) names)} next)
       case n.instr of
         InstCall to => link to
         InstTailCall to => link to
@@ -288,9 +292,7 @@ projected folds observer g = do
         (InstReturn, [v]) => changed v
         _ => case SM.lookup n.nodeId st.cells of
           Nothing => not (any changed n.src)
-          Just arm =>
-            let actual = slotsOf n.src in
-            all (\(_, i) => maybe False (not . changed) (slotAt i actual)) arm.payloads
+          Just (BoundAt _ fields _) => not (any changed fields)
 
 record Output where
   constructor Projected
@@ -302,14 +304,8 @@ record Output where
 -- Instantiate the observer DAG once at this occurrence. A direct field
 -- return contributes only a substitution. All scheduled operations take
 -- the constructor's place in its region, including exact big arithmetic.
-instantiate : UOpNode -> Equation -> Output -> Maybe Output
-instantiate site arm out = do
-  let actual = slotsOf site.src
-      bind = \env, (v, slot) => do
-        u <- slotAt slot actual
-        pure (SM.insert v u env)
-  fields <- foldlM bind SM.empty arm.payloads
-  inputs <- foldlM (\env, child => bind env (child.value, child.position)) fields arm.children
+instantiate : UOpNode -> Occurrence -> Output -> Maybe Output
+instantiate site (BoundAt arm _ inputs) out = do
   (names, built, stmts) <- foldlM copy (inputs, out, []) arm.code
   value <- SM.lookup arm.returned names
   let refs = if value == site.nodeId then built.aliases else SM.insert site.nodeId value built.aliases
@@ -325,25 +321,28 @@ instantiate site arm out = do
           more = if opRole n.op == RoleStmt then u :: ss else ss
       pure (SM.insert n.nodeId u names, {fresh := fresh, rev $= (next ::)} work, more)
 
--- Substitutions can chain through an arbitrary number of identity arms.
--- Reaching the end of the definition inventory without a representative
--- fails the whole edit instead of interpreting a cycle as an identity.
+-- Close each identity path once, independent of definition order.
+-- A pending row belongs to this path, so revisiting it is a cycle.
 finish : FnGraph -> Output -> Maybe FnGraph
 finish g out = do
-  ns <- traverse redirect (reverse out.rev)
-  let splice = \u => fromMaybe [u] (SM.lookup u out.sites)
+  let keys = SM.keys out.aliases
+  roots <- foldlM (follow keys []) SM.empty keys
+  let resolve = \u => fromMaybe (Just u) (SM.lookup u roots)
+      splice = \u => fromMaybe [u] (SM.lookup u out.sites)
       update = \r => {stmts $= concatMap splice} r
+  ns <- traverse (\n => map (withNodeSrc n) (remapSrcM resolve n.src)) (reverse out.rev)
   pure ({nodes := ns, regions $= map update} g)
   where
-    follow : List UOpNode -> UOpId -> Maybe UOpId
-    follow fuel u = case SM.lookup u out.aliases of
-      Nothing => Just u
-      Just v => case fuel of
-        [] => Nothing
-        _ :: rest => follow rest v
-
-    redirect : UOpNode -> Maybe UOpNode
-    redirect n = map (withNodeSrc n) (remapSrcM (follow g.nodes) n.src)
+    follow : List UOpId -> List UOpId -> SM.SortedMap UOpId (Maybe UOpId) ->
+             UOpId -> Maybe (SM.SortedMap UOpId (Maybe UOpId))
+    follow room path rows u =
+      let close = \v => foldl (\m, x => SM.insert x (Just v) m) rows path in
+      case (SM.lookup u rows, SM.lookup u out.aliases) of
+        (Just root, _) => map close root
+        (_, Nothing) => Just (close u)
+        (_, Just v) => case room of
+          [] => Nothing
+          _ :: rest => follow rest (u :: path) (SM.insert u Nothing rows) v
 
 export
 summarizeProducer : (g : FnGraph) -> (0 rules : SM.SortedMap FnId FoldSpec) -> (0 observer : FnId) ->
@@ -357,9 +356,8 @@ summarizeProducer g _ _ fn name work workers = fromRequest work (\(ReadWith spec
       whole = spec.result /= TBig && all (scalar . argSpec) root.args &&
               all (closed g.fnId) g.nodes &&
               all (\n => SM.lookup n.nodeId targets == Just fn) calls
-      edits = if whole && length calls > 1 then sharedCalls bodies g root.args calls else []
-      retired = SM.fromList (map (\(u, _) => (u, [])) edits)
-      start = Projected (definitionCapacity g) [] retired (SM.fromList edits)
+      aliases = if whole && length calls > 1 then SM.fromList (sharedCalls bodies g root.args calls) else SM.empty
+      start = Projected (definitionCapacity g) [] (map (const []) aliases) aliases
   out <- foldlM (lower spec bodies targets) start g.nodes
   worker <- finish ({fnId := fn, fnName := name, retTy := spec.result} g) out
   case spec.basis >>= (\(op, seed) => closeFold (ProjectFold (op, seed, worker))) of
@@ -377,7 +375,7 @@ summarizeProducer g _ _ fn name work workers = fromRequest work (\(ReadWith spec
     scalar (TBool, Owned) = True
     scalar _ = False
 
-    lower : FoldSpec -> SM.SortedMap UOpId Equation -> SM.SortedMap UOpId FnId -> Output -> UOpNode -> Maybe Output
+    lower : FoldSpec -> SM.SortedMap UOpId Occurrence -> SM.SortedMap UOpId FnId -> Output -> UOpNode -> Maybe Output
     lower spec bodies targets out n =
       let emit = \node => Just ({rev $= (node ::)} out) in
       case SM.lookup n.nodeId bodies of

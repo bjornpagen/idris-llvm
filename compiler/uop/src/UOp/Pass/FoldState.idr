@@ -78,25 +78,22 @@ movable n = plain n.ty && case n.instr of
   InstWhere => floatingRecipe n
   _ => False
 
-observeArm : FnGraph -> (UOpId -> Maybe UOpNode) -> Nat -> Nat -> Slots Ty ->
+observeArm : FnGraph -> (UOpId -> Maybe UOpNode) -> Nat -> Maybe (Nat, Slots Ty) ->
              UOpId -> RegionNode -> Maybe Equation
-observeArm g fetch sid cid types arg arm = do
+observeArm g fetch sid owner arg arm = do
   guard (arm.kind == RgnSwitchArm && null arm.args && null arm.decls && arm.parent == Just g.root)
   state <- foldlM statement (Reading SM.empty [] [] []) arm.stmts
   end <- fetch arm.term
   [v] <- pure end.src | _ => Nothing
   (out, final) <- case end.instr of
-    InstReturn => do
-      paid <- need state [v]
-      pure (v, paid)
-    InstTailCall fn => do
-      paid <- recur state fn end.nodeId v
-      pure (end.nodeId, paid)
+    InstReturn => map (MkPair v) (need state [v])
+    InstTailCall fn => map (MkPair end.nodeId) (recur state fn end.nodeId v)
     _ => Nothing
   pure (Observe final.fields final.calls (reverse final.rev) out)
   where
     project : UOpNode -> Maybe (Nat, Ty)
     project n = do
+      (cid, types) <- owner
       InstField s c i <- pure n.instr | _ => Nothing
       guard (s == sid && c == cid && n.src == [arg] && n.home == arm.rgnId)
       ty <- slotAt i types
@@ -115,10 +112,8 @@ observeArm g fetch sid cid types arg arm = do
         else Left ()
 
     need : Cursor -> List UOpId -> Maybe Cursor
-    need st xs = case foldRecipes g.nodes fetch (\s, u => isJust (SM.lookup u s.ready))
-                                  (const ()) recordValue xs st of
-      Left _ => Nothing
-      Right next => Just next
+    need st xs = either (const Nothing) Just $
+      foldRecipes g.nodes fetch (\s, u => isJust (SM.lookup u s.ready)) (const ()) recordValue xs st
 
     statement : Cursor -> UOpId -> Maybe Cursor
     statement st u = do
@@ -154,14 +149,19 @@ recognizeFold sums g = do
   let nodes = SM.fromList (map (\n => (n.nodeId, n)) g.nodes)
       regions = SM.fromList (map (\r => (r.rgnId, r)) g.regions)
       -- The first occurrence is the dispatch edge for each label.
-      entries : SM.SortedMap Integer RegionId
-      entries = foldl (\m, (k, r) => SM.insert k r m) SM.empty (reverse arms)
-      fetch = \u => SM.lookup u nodes
-      one : Nat -> List Ty -> Maybe Equation
-      one = \cid, fields => do
-        arm <- SM.lookup (fromMaybe fallback (SM.lookup (cast cid) entries)) regions
-        observeArm g fetch sid cid (slotsOf fields) x arm
-  rules <- enumerate one 0 meta.ctors
+      entries = SM.fromList (reverse arms)
+      fetch = SM.lookup' nodes
+      route : Nat -> List Ty -> (RegionId, Maybe (Nat, List Ty))
+      route = \cid, fields => (fromMaybe fallback (SM.lookup (cast cid) entries), Just (cid, fields))
+      routes = zipWith route [0 .. length meta.ctors] meta.ctors
+      -- Only a single incoming constructor can justify a field projection.
+      owners = SM.fromListWith (\_, _ => Nothing) routes
+      one : (RegionId, Maybe (Nat, List Ty)) -> Maybe (RegionId, Equation)
+      one = \(r, owner) => do
+        arm <- SM.lookup r regions
+        map (MkPair r) (observeArm g fetch sid (map (mapSnd slotsOf) owner) x arm)
+  table <- SM.fromList <$> traverse one (SM.toList owners)
+  rules <- traverse (\(r, _) => SM.lookup r table) routes
   let hint = do op <- head' (mapMaybe (\n => classifyAccumComb n g.retTy) g.nodes)
                 seed <- head' (mapMaybe (\a => fetch a.returned >>= literal) rules)
                 pure (op, seed)
@@ -169,7 +169,3 @@ recognizeFold sums g = do
   where
     literal : UOpNode -> Maybe ConstVal
     literal n = case n.instr of InstConst k => Just k; _ => Nothing
-
-    enumerate : (Nat -> a -> Maybe b) -> Nat -> List a -> Maybe (List b)
-    enumerate _ _ [] = Just []
-    enumerate f i (x :: xs) = [| f i x :: enumerate f (S i) xs |]
