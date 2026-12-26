@@ -251,19 +251,11 @@ mutual
            {auto u : Ref UST UState } ->
            RigCount -> Env Term vars -> Term vars ->
            Core (Term vars, Glued vars, Usage vars)
-  lcheck {vars} rig env (Local {name} fc x idx prf)
+  lcheck {vars} rig env tm@(Local fc _ _ prf)
       = do let MkBinderTail same shift b _ = getBinderTail prf env
-           rigSafe (multiplicity b) rig
-           pure (Local fc x idx prf, GlueTail same shift env (binderType b), used rig)
-    where
-      rigSafe : RigCount -> RigCount -> Core ()
-      rigSafe l r = when (l < r)
-                         (throw (LinearMisuse fc (nameAt prf) l r))
-
-      -- count the usage if we're in a linear context. If not, the usage doesn't
-      -- matter
-      used : RigCount -> Usage vars
-      used r = if isLinear r then [MkVar prf] else []
+           let available = multiplicity b
+           when (available < rig) (throw (LinearMisuse fc (nameAt prf) available rig))
+           pure (tm, GlueTail same shift env (binderType b), if isLinear rig then [MkVar prf] else [])
 
   lcheck rig env (Ref fc nt fn)
       = do Nothing <- unlisted nt fn | Just tm => lcheck rig env (embed tm)
@@ -301,9 +293,15 @@ mutual
               Just fn => lcheck rig env (expandMeta fc fn args)
               Nothing =>
                    if (case definition gdef of { Hole {} => True; _ => isErased rig })
-                      then do args' <- traverse (map fst . lcheck erased env) args
+                      then do args' <- traverse erasedArg args
                               pure (Meta fc n idx args', GlueClosed env args' gdef.type, [])
                       else lcheckMeta rig env fc n idx args [] !(nfClosed defs env gdef.type)
+    where
+      -- A scoped local admits quantity zero and has no usage or hole to update.
+      -- Its discarded type would cost a walk to its binder for every argument.
+      erasedArg : Term vars -> Core (Term vars)
+      erasedArg t@(Local {}) = pure t
+      erasedArg t = fst <$> lcheck erased env t
 
   lcheck rig_in env (Bind fc nm b sc)
       = do (b', bt, usedb) <- lcheckBinder rig env b
