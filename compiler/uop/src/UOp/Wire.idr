@@ -1363,7 +1363,8 @@ export
 numbered : UIRModule -> Either WireError UIRModule
 numbered m = do
   names <- mapFst ErrNodeRead (nameTable (map (.fnName) m.fns))
-  let place = \fn => maybe (Left (ErrUnwritableFunction fn)) (mapFst ErrNodeRead . functionNamed names . (.fnName)) (factAt (moduleBodies m) fn)
+  let bodies = moduleBodies m
+      place = \fn => maybe (Left (ErrUnwritableFunction fn)) (mapFst ErrNodeRead . functionNamed names . (.fnName)) (factAt bodies fn)
       moved = \nd => maybe (Right nd) (\ct => (\fn => retargetCall nd fn nd.src) <$> place ct.callee) (directCall nd)
   entry <- place m.entry
   fns <- traverse (\f => do { fn <- place f.fnId; nodes <- traverse moved f.nodes; Right ({ fnId := fn, nodes := nodes } f) }) m.fns

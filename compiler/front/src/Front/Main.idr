@@ -78,14 +78,11 @@ writeModule hw path source _ = do
   let size = cast {to = Int} (length header)
   Just buf <- newBuffer size | Nothing => throwE (NoSpace size)
   liftIO (fillBuf buf 0 header)
-  writeFns buf size size source.input.mod.fns
+  writeFns (moduleBodies source.input.mod) buf size size source.input.mod.fns
   where
-    bodies : Bodies
-    bodies = moduleBodies source.input.mod
-
-    writeFns : Buffer -> Int -> Int -> List FnGraph -> Build ()
-    writeFns buf _ used [] = onFile (WriteRequest path) (mapFst fst <$> writeBufferToFile path buf used)
-    writeFns buf cap used (fg :: rest) = do
+    writeFns : Bodies -> Buffer -> Int -> Int -> List FnGraph -> Build ()
+    writeFns _ buf _ used [] = onFile (WriteRequest path) (mapFst fst <$> writeBufferToFile path buf used)
+    writeFns bodies buf cap used (fg :: rest) = do
       let body = encodeFnBody bodies fg
           end = used + cast (length body)
           size = if end > cap then max end (cap + cap) else cap
@@ -93,7 +90,7 @@ writeModule hw path source _ = do
       Just dst <- the (Build (Maybe Buffer)) (if size == cap then pure (Just buf) else resizeBuffer buf size)
         | Nothing => throwE (NoSpace size)
       liftIO (fillBuf dst used body)
-      writeFns dst size end rest
+      writeFns bodies dst size end rest
 
 addPkgIfPresent : {auto c : Ref Ctxt Defs} -> String -> Core ()
 addPkgIfPresent pkgName = whenJust (head' !(findPkgDirs pkgName anyBounds)) addPackageDir
