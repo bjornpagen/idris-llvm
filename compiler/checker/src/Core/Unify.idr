@@ -636,21 +636,6 @@ occursCheck fc env mode mname mref tm
                (Ref _ nt _, args) => when (isJust (isCon nt)) $ traverse_ (failOnStrongRigid True err) args
                _ => pure ()
 
--- How the variables in a metavariable definition map to the variables in
--- the solution term (the Var newvars)
-data IVars : Scope -> Scoped where
-     INil : IVars Scope.empty newvars
-     ICons : Var newvars -> IVars vs newvars ->
-             IVars (v :: vs) newvars
-
-Weaken (IVars vs) where
-  weakenNs s INil = INil
-  weakenNs s (ICons t ts) = ICons (weakenNs s t) (weakenNs s ts)
-
-getIVars : IVars vs ns -> List (Var ns)
-getIVars INil = []
-getIVars (ICons v vs) = v :: getIVars vs
-
 ||| A solution under a `let`, which is left out where the solution does not
 ||| use it: its value would run with the solution.
 export
@@ -707,7 +692,7 @@ tryInstantiate {newvars} loc mode env dots mref num (LocalMeta mdef _) locs otm 
          log "unify.instantiate" 5 ("From vars: " ++ show newvars)
 
          -- Try to instantiate the hole
-         Just rhs <- mkDef locs INil tm abstracted
+         Just rhs <- mkDef locs NoVars abstracted
            | _ => do
                log "unify.instantiate" 5 "Postponed"
                pure False
@@ -777,81 +762,18 @@ tryInstantiate {newvars} loc mode env dots mref num (LocalMeta mdef _) locs otm 
     isSimple (App _ f a) = noMeta f 6 && noMeta a 3
     isSimple tm = noMeta tm 0
 
-    updateIVar : forall vs, newvars . IVars vs newvars -> Var newvars ->
-                 Maybe (Var vs)
-    updateIVar (ICons old rest) new
-        = if new == old
-             then Just first
-             else later <$> updateIVar rest new
-    updateIVar _ _ = Nothing
-
-    updateIVars : {vs, newvars : _} ->
-                  IVars vs newvars -> Term newvars -> Maybe (Term vs)
-    updateIVars ivs (Local fc r idx p)
-        = do MkVar p' <- updateIVar ivs (MkVar p)
-             Just (Local fc r _ p')
-    updateIVars ivs (Ref fc nt n) = pure $ Ref fc nt n
-    updateIVars ivs (Meta fc n i args)
-        = pure $ Meta fc n i !(traverse (updateIVars ivs) args)
-    updateIVars {vs} ivs (Bind fc x b sc)
-        = do b' <- updateIVarsB ivs b
-             sc' <- updateIVars (ICons first (weaken ivs)) sc
-             Just (Bind fc x b' sc')
-      where
-        updateIVarsPi : {vs, newvars : _} ->
-                        IVars vs newvars -> PiInfo (Term newvars) -> Maybe (PiInfo (Term vs))
-        updateIVarsPi ivs Explicit = Just Explicit
-        updateIVarsPi ivs Implicit = Just Implicit
-        updateIVarsPi ivs AutoImplicit = Just AutoImplicit
-        updateIVarsPi ivs (DefImplicit t)
-            = do t' <- updateIVars ivs t
-                 Just (DefImplicit t')
-
-        updateIVarsB : {vs, newvars : _} ->
-                       IVars vs newvars -> Binder (Term newvars) -> Maybe (Binder (Term vs))
-        updateIVarsB ivs (Lam fc c p t)
-            = do p' <- updateIVarsPi ivs p
-                 Just (Lam fc c p' !(updateIVars ivs t))
-        updateIVarsB ivs (Let fc c v t) = Just (Let fc c !(updateIVars ivs v) !(updateIVars ivs t))
-        -- Make 'pi' binders have multiplicity W when we infer a Rig1 metavariable,
-        -- since this is the most general thing to do if it's unknown.
-        updateIVarsB ivs (Pi fc rig p t)
-            = do p' <- updateIVarsPi ivs p
-                 Just (Pi fc rig p' !(updateIVars ivs t))
-        updateIVarsB ivs (PVar fc c p t)
-            = do p' <- updateIVarsPi ivs p
-                 Just (PVar fc c p' !(updateIVars ivs t))
-        updateIVarsB ivs (PLet fc c v t) = Just (PLet fc c !(updateIVars ivs v) !(updateIVars ivs t))
-        updateIVarsB ivs (PVTy fc c t) = Just (PVTy fc c !(updateIVars ivs t))
-    updateIVars ivs (App fc f a)
-        = Just (App fc !(updateIVars ivs f) !(updateIVars ivs a))
-    updateIVars ivs (As fc u a p)
-        = Just (As fc u !(updateIVars ivs a) !(updateIVars ivs p))
-    updateIVars ivs (TDelayed fc r arg)
-        = Just (TDelayed fc r !(updateIVars ivs arg))
-    updateIVars ivs (TDelay fc r ty arg)
-        = Just (TDelay fc r !(updateIVars ivs ty) !(updateIVars ivs arg))
-    updateIVars ivs (TForce fc r arg)
-        = Just (TForce fc r !(updateIVars ivs arg))
-    updateIVars ivs (PrimVal fc c) = Just (PrimVal fc c)
-    updateIVars ivs (Erased fc Impossible) = Just (Erased fc Impossible)
-    updateIVars ivs (Erased fc Placeholder) = Just (Erased fc Placeholder)
-    updateIVars ivs (Erased fc (Dotted t)) = (if dots then Erased fc . Dotted else id) <$> updateIVars ivs t
-    updateIVars ivs (TType fc u) = Just (TType fc u)
-
-    mkDef : {vs, newvars : _} ->
-            List (Var newvars) ->
-            IVars vs newvars -> Term newvars -> Abstracted vs ->
+    mkDef : {vs : _} -> List (Var newvars) ->
+            PatternVars vs newvars -> Abstracted vs ->
             Core (Maybe (Term vs))
-    mkDef (v :: vs) vars soln (AbstractsPi bfc x fc c info sc)
-       = do sc' <- mkDef vs (ICons v vars) soln sc
+    mkDef (v :: vs) vars (AbstractsPi bfc x fc c info sc)
+       = do sc' <- mkDef vs (BindArgument v vars) sc
             pure $ (Bind bfc x (Lam fc c info (Erased bfc Placeholder)) <$> sc')
-    mkDef [] vars soln _
-       = do let Just soln' = updateIVars vars soln
+    mkDef [] vars _
+       = do let Just soln' = abstractLocals vars dots tm
                 | Nothing => ufail loc ("Can't make solution for " ++ show mdef.fullname
-                                           ++ " " ++ show (getIVars vars, soln))
+                                           ++ " " ++ show (reverse locs, tm))
             pure (Just soln')
-    mkDef _ _ _ _ = pure Nothing
+    mkDef _ _ _ = pure Nothing
 
 -- update a solution that the machine found with the thing the programmer
 -- actually wrote! We assume that we've already checked that they unify.
