@@ -158,13 +158,11 @@ bindUnsolved {vars} fc elabmode impmode
                    fc env tm bindtm
 
 -- Bind implicit arguments, returning the new term and its updated type
-bindImplVars : FC -> BindMode ->
-               Defs ->
-               Env Term vars ->
-               List (Name, ImplBinding vars) ->
-               Term vars -> Term vars -> (Term vars, Term vars)
-bindImplVars fc NONE gam env imps_in scope scty = (scope, scty)
-bindImplVars {vars} fc mode gam env imps_in scope scty
+export
+bindImplicits : FC -> BindMode -> List (Name, ImplBinding vars) ->
+                Term vars -> Term vars -> (Term vars, Term vars)
+bindImplicits fc NONE imps_in scope scty = (scope, scty)
+bindImplicits {vars} fc mode imps_in scope scty
     = let imps = map (\ (x, bind) => (tidyName x, x, bind)) imps_in in
           getBinds imps None scope scty
   where
@@ -197,16 +195,6 @@ bindImplVars {vars} fc mode gam env imps_in scope scty
               (Bind fc _ (PLet fc c bpat' bty') tm',
                Bind fc _ (PLet fc c bpat' bty') ty')
 
-export
-bindImplicits : {vars : _} ->
-                FC -> BindMode ->
-                Defs -> Env Term vars ->
-                List (Name, ImplBinding vars) ->
-                Term vars -> Term vars -> Core (Term vars, Term vars)
-bindImplicits fc NONE defs env hs tm ty = pure (tm, ty)
-bindImplicits {vars} fc mode defs env hs tm ty
-   = pure $ bindImplVars fc mode defs env hs tm ty
-
 implicitBind : {auto c : Ref Ctxt Defs} ->
                {auto u : Ref UST UState} ->
                Name -> Core ()
@@ -233,13 +221,10 @@ getToBind : {vars : _} ->
 getToBind fc elabmode NONE env excepts
     = pure [] -- We should probably never get here, but for completeness...
 getToBind {vars} fc elabmode impmode env excepts
-    = do solveConstraints (case elabmode of
-                                InLHS _ => inLHS
-                                _ => inTerm) Normal
+    = do let mode = case elabmode of { InLHS _ => inLHS; _ => inTerm }
+         solveConstraints mode Normal
          bindUnsolved fc elabmode impmode
-         solveConstraints (case elabmode of
-                                InLHS _ => inLHS
-                                _ => inTerm) Normal
+         solveConstraints mode Normal
          defs <- get Ctxt
          est <- get EST
          let tob = reverse $ filter (\x => not (fst x `elem` excepts)) $
@@ -254,47 +239,42 @@ getToBind {vars} fc elabmode impmode env excepts
          pure res'
   where
     normBindingTy : Defs -> ImplBinding vars -> Core (ImplBinding vars)
-    normBindingTy defs (NameBinding loc c p tm ty)
+    normBindingTy defs bound
         = do case impmode of
-                  COVERAGE => do tynf <- nf defs env ty
-                                 when !(isEmpty defs env tynf) $
-                                    throw ImpossibleCase
+                  COVERAGE => when !(isEmpty defs env !(nf defs env (bindingType bound))) $
+                                 throw ImpossibleCase
                   _ => pure ()
-             pure $ NameBinding loc c p tm !(normaliseType defs env ty)
-    normBindingTy defs (AsBinding c p tm ty pat)
-        = do case impmode of
-                  COVERAGE => do tynf <- nf defs env ty
-                                 when !(isEmpty defs env tynf) $
-                                    throw ImpossibleCase
-                  _ => pure ()
-             pure $ AsBinding c p tm !(normaliseType defs env ty)
-                                     !(normaliseHoles defs env pat)
+             ty <- normaliseType defs env (bindingType bound)
+             case bound of
+                  NameBinding loc c p tm _ => pure $ NameBinding loc c p tm ty
+                  AsBinding c p tm _ pat => AsBinding c p tm ty <$> normaliseHoles defs env pat
+
+    -- The hole to bind for a name: its own if the source wrote the name, else
+    -- the one it reduces to. None if that is something concrete, and a goal the
+    -- source wrote is: it stays its author's to give, for no caller to choose.
+    unsolvedAs : Defs -> (Name, ImplBinding vars) -> Core (Maybe Name)
+    unsolvedAs defs (n@(PV {}), bty)
+        = do logTermNF "elab.implicits" 10 ("Implicit pattern var " ++ show n) env (bindingType bty)
+             pure (Just n)
+    unsolvedAs defs (n, bty)
+        = do tmnf <- normaliseHoles defs env (bindingTerm bty)
+             logTerm "elab.implicits" 10 ("Normalising implicit " ++ show n) tmnf
+             let Meta _ n' i _ = getFn tmnf | _ => pure Nothing
+             Just (Hole _ origin) <- lookupDefExact (Resolved i) (gamma defs) | _ => pure Nothing
+             current <- isCurrentHole i
+             pure $ case origin of
+                         WrittenGoal => Nothing
+                         Inference => toMaybe current n'
+                         ImplicitBinder => toMaybe current n'
 
     normImps : Defs -> List Name -> List (Name, ImplBinding vars) ->
                Core (List (Name, ImplBinding vars))
     normImps defs ns [] = pure []
-    normImps defs ns ((PV n i, bty) :: ts)
-        = do logTermNF "elab.implicits" 10 ("Implicit pattern var " ++ show (PV n i)) env
-                       (bindingType bty)
-             if PV n i `elem` ns
-                then normImps defs ns ts
-                else do rest <- normImps defs (PV n i :: ns) ts
-                        pure ((PV n i, !(normBindingTy defs bty)) :: rest)
-    normImps defs ns ((n, bty) :: ts)
-        = do tmnf <- normaliseHoles defs env (bindingTerm bty)
-             logTerm "elab.implicits" 10 ("Normalising implicit " ++ show n) tmnf
-             case getFnArgs tmnf of
-                -- n reduces to another hole, n', so treat it as that as long
-                -- as it isn't already done
-                (Meta _ n' i margs, args) =>
-                    do hole <- isCurrentHole i
-                       if hole && not (n' `elem` ns)
-                          then do rest <- normImps defs (n' :: ns) ts
-                                  btynf <- normBindingTy defs bty
-                                  pure ((n', btynf) :: rest)
-                          else normImps defs ns ts
-                _ => -- Unified to something concrete, so drop it
-                     normImps defs ns ts
+    normImps defs ns (imp :: ts)
+        = do Just n <- unsolvedAs defs imp | Nothing => normImps defs ns ts
+             let False = n `elem` ns | True => normImps defs ns ts
+             rest <- normImps defs (n :: ns) ts
+             pure ((n, !(normBindingTy defs (snd imp))) :: rest)
 
     -- Sort the list of implicits so that each binding is inserted *after*
     -- all the things it depends on (assumes no cycles): a binding goes
@@ -368,16 +348,6 @@ checkBindVar rig elabinfo nest env fc nm topexp
 
                    checkExp rig elabinfo env fc tm (gnf env ty) topexp
   where
-    updateRig : Name -> RigCount -> List (Name, ImplBinding vars) ->
-                List (Name, ImplBinding vars)
-    updateRig n c [] = []
-    updateRig n c ((bn, r) :: bs)
-        = if n == bn
-             then case r of
-                  NameBinding loc _ p tm ty => (bn, NameBinding loc c p tm ty) :: bs
-                  AsBinding _ p tm ty pat => (bn, AsBinding c p tm ty pat) :: bs
-             else (bn, r) :: updateRig n c bs
-
     -- Two variables are incompatble if at least one of them appears in a linear position
     -- and their sum is bigger than 1
     isIncompatible : RigCount -> RigCount -> Bool
@@ -521,10 +491,7 @@ checkBindHere rig elabinfo nest env fc bindmode tm exp
               COVERAGE => pure ()
               NONE => pure ()
 
-         solveConstraintsAfter constart
-                          (case elabMode elabinfo of
-                                InLHS c => inLHS
-                                _ => inTerm) Defaults
+         solveConstraintsAfter constart solvemode Defaults
          -- What the pattern leaves to unification, where it stands, read
          -- while each hole for it is still a hole (`normaliseHoles`, below,
          -- puts the solutions in their places).
@@ -541,9 +508,8 @@ checkBindHere rig elabinfo nest env fc bindmode tm exp
          update EST $ updateEnv oldenv oldsub oldbif . { boundNames := [] }
          ty <- getTerm tmt
          defs <- get Ctxt
-         (bv, bt) <- bindImplicits fc bindmode
-                                   defs env argImps
-                                   !(normaliseHoles defs env tmv)
-                                   !(normaliseHoles defs env ty)
+         let (bv, bt) = bindImplicits fc bindmode argImps
+                                      !(normaliseHoles defs env tmv)
+                                      !(normaliseHoles defs env ty)
          traverse_ implicitBind (map fst argImps)
          checkExp rig elabinfo env fc bv (gnf env bt) exp

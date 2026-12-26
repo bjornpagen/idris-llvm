@@ -36,5 +36,37 @@ failing "z is not accessible in this context"
   after : (0 z : Nat) -> Nat
   after z = Main.here z
 
+-- What `_` stands for under a binder is found once the type's open names are
+-- being bound. A name is bound then, and each caller chooses it. A goal is not.
+data At : Nat -> Type where
+  MkAt : At n
+
+Any : {n : Nat} -> Type
+Any {n} = At n
+
+name : (w : At n) -> (f : Nat -> At _) -> f 3 = w -> Nat
+name _ _ _ = 0
+
+named : Nat
+named = name (MkAt {n = 7}) (\_ => MkAt) Refl + name (MkAt {n = 8}) (\_ => MkAt) Refl
+
+failing "?right"
+  right : (w : At ?right_) -> (f : Nat -> At _) -> f 3 = w -> Nat
+  chosen : right (MkAt {n = 7}) (\_ => MkAt) Refl = 0
+
+failing "?left"
+  left : (w : At ?left_) -> (f : Nat -> At _) -> w = f 3 -> Nat
+  chosen : left (MkAt {n = 7}) (\_ => MkAt) Refl = 0
+
+failing "?omitted"
+  omitted : (w : At ?omitted_) -> (f : Nat -> Any) -> f 3 = w -> Nat
+  chosen : omitted (MkAt {n = 7}) (\_ => MkAt) Refl = 0
+
+failing "?local"
+  chosen : Nat
+  chosen = inner (MkAt {n = 7}) (\_ => MkAt) Refl where
+    inner : (w : At ?local_) -> (f : Nat -> At _) -> f 3 = w -> Nat
+    inner _ _ _ = 0
+
 main : IO ()
 main = pure ()

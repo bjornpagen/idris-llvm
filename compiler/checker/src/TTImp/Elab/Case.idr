@@ -305,8 +305,7 @@ caseBlock {vars} rigc elabinfo fc nest env opts scr scrtm scrty caseRig alts exp
          caseretty_in <- getTerm expected
 
          u <- uniVar fc
-         (caseretty, _) <- bindImplicits fc (implicitMode elabinfo) defs env
-                                         fullImps caseretty_in (TType fc u)
+         let (caseretty, _) = bindImplicits fc (implicitMode elabinfo) fullImps caseretty_in (TType fc u)
          let casefnty
                = abstractFullEnvType fc (allow splitOn (mkExplicit env))
                             (maybe (Bind fc scrn (Pi fc caseRig Explicit scrty)
