@@ -247,6 +247,17 @@ bindUp _ fc x (_ ** (thb, b)) covered
           (u ** (thu, l, r)) = keepBoth thb ths in
           (u ** (thu, Bind fc x (map (\t => thin t l) b) (thin sc (keep r))))
 
+-- A new argument can enlarge the scope of every argument to its right.
+-- Keep that inclusion once on the tail and rename each term just once.
+data ArgsIn : Scope -> Type where
+  NoArgs : ArgsIn []
+  More : Term x -> Thin x u -> Thin xs u -> ArgsIn xs -> ArgsIn u
+
+argsIn : ArgsIn u -> Thin u vs -> List (Term vs)
+argsIn NoArgs _ = []
+argsIn (More t l Refl ts) th = thin t (chain l th) :: argsIn ts th
+argsIn (More t l r ts) th = thin t (chain l th) :: argsIn ts (chain r th)
+
 mutual
   coverPi : {vars : Scope} -> CoveredAs -> PiInfo (Term vars) -> Term vars ->
             (kept : Scope ** (Thin kept vars, PiInfo (Term kept), Term kept))
@@ -271,13 +282,13 @@ mutual
       = let (k ** (th, ty')) = cover AType ty in (k ** (th, PVTy fc c ty'))
 
   coverAll : {vars : Scope} -> CoveredAs -> List (Term vars) ->
-             (kept : Scope ** (Thin kept vars, List (Term kept)))
-  coverAll _ [] = ([] ** (none, []))
+             Covered ArgsIn vars
+  coverAll _ [] = ([] ** (none, NoArgs))
   coverAll how (t :: ts)
       = let (_ ** (tht, t')) = cover how t
             (_ ** (thts, ts')) = coverAll how ts
             (u ** (thu, l, r)) = keepBoth tht thts in
-            (u ** (thu, thin t' l :: map (\x => thin x r) ts'))
+            (u ** (thu, More t' l r ts'))
 
   ||| A term over the part of its scope it mentions.
   export
@@ -286,7 +297,7 @@ mutual
       = let (x ** th) = onlyAt vars idx p in ([x] ** (th, Local fc r Z First))
   cover _ (Ref fc nt n) = ([] ** (none, Ref fc nt n))
   cover how (Meta fc n i args)
-      = let (k ** (th, args')) = coverAll how args in (k ** (th, Meta fc n i args'))
+      = let (k ** (th, spine)) = coverAll how args in (k ** (th, Meta fc n i (argsIn spine Refl)))
   cover how (Bind fc x b sc)
       = bindUp how fc x (coverBinder how b) (cover how sc)
   cover how (App fc f a)

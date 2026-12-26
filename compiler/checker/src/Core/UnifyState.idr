@@ -654,38 +654,32 @@ addDot fc env dotarg x reason y
          ynf <- nf defs env y
          update UST { dotConstraints $= ((dotarg, reason, MkConstraint fc False env xnf ynf) ::) }
 
--- A local of the scope at its place past the locals before it, whose count
--- the walk carries (`SizeOf`), so naming it measures nothing: a scope's k
--- locals are named in k steps, where measuring the locals before each was
--- k^2 for every unknown made over the scope.
-mkLocal : {0 wkns : SnocList Name} -> SizeOf wkns -> FC -> Binder (Term vars) ->
-          Term (wkns <>> x :: (vars ++ done))
-mkLocal s fc b = Local fc (Just (isLet b)) (size s) (mkIsVarChiply (hasLength s))
-
-mkConstantAppArgs : {vars : _} ->
-                    Bool -> FC -> Env Term vars ->
-                    {0 wkns : SnocList Name} -> SizeOf wkns ->
-                    List (Term (wkns <>> (vars ++ done)))
-mkConstantAppArgs lets fc [] s = []
-mkConstantAppArgs {done} {vars = x :: xs} lets fc (b :: env) s
-    = let rec = mkConstantAppArgs {done} lets fc env (s :< x) in
-          if lets || not (isLet b)
-             then mkLocal s fc b :: rec
-             else rec
+-- The environment visits the innermost binder first. Consing its local
+-- directly gives application order. Even an omitted let occupies a slot.
+scopeArgs : {0 vars : Scope} -> Bool -> FC -> Env Term vars -> List (Term vars)
+scopeArgs lets fc env = go [<] env []
+  where
+    go : {0 seen : SnocList Name} -> {0 rest : Scope} ->
+         SizeOf seen -> Env Term rest ->
+         List (Term (seen <>> rest)) -> List (Term (seen <>> rest))
+    go s [] acc = acc
+    go {rest = x :: xs} s (b :: bs) acc =
+      let bound = isLet b in
+      go (s :< x) bs $
+        if lets || not bound
+           then Local fc (Just bound) (size s)
+                      (mkIsVarChiply {nm = x} {outer = xs} (hasLength s)) :: acc
+           else acc
 
 export
 applyTo : {vars : _} ->
           FC -> Term vars -> Env Term vars -> Term vars
-applyTo fc tm env
-  = let args = reverse (mkConstantAppArgs {done = Scope.empty} False fc env [<]) in
-        apply fc tm (rewrite sym (appendNilRightNeutral vars) in args)
+applyTo fc tm env = apply fc tm (scopeArgs False fc env)
 
 export
 applyToFull : {vars : _} ->
               FC -> Term vars -> Env Term vars -> Term vars
-applyToFull fc tm env
-  = let args = reverse (mkConstantAppArgs {done = Scope.empty} True fc env [<]) in
-        apply fc tm (rewrite sym (appendNilRightNeutral vars) in args)
+applyToFull fc tm env = apply fc tm (scopeArgs True fc env)
 
 -- Create a new metavariable with the given name and return type,
 -- and return a term which is the metavariable applied to the environment
@@ -709,11 +703,7 @@ newMetaLets {vars} fc rig env n ty def nocyc lets
          logTerm "unify.meta" 10 ("New meta type " ++ show n) hty
          idx <- addDef n hole
          addHoleName fc n idx
-         pure (idx, Meta fc n idx envArgs)
-  where
-    envArgs : List (Term vars)
-    envArgs = let args = reverse (mkConstantAppArgs {done = Scope.empty} lets fc env [<]) in
-                  rewrite sym (appendNilRightNeutral vars) in args
+         pure (idx, Meta fc n idx (scopeArgs lets fc env))
 
 export
 newMeta : {vars : _} ->
@@ -755,11 +745,7 @@ newConstant {vars} fc rig env tm ty constrs
          logTerm "unify.constant" 10 ("New constant type " ++ show cn) defty
          idx <- addDef cn guess
          addGuessName fc cn idx
-         pure (Meta fc cn idx envArgs)
-  where
-    envArgs : List (Term vars)
-    envArgs = let args = reverse (mkConstantAppArgs {done = Scope.empty} True fc env [<]) in
-                  rewrite sym (appendNilRightNeutral vars) in args
+         pure (Meta fc cn idx (scopeArgs True fc env))
 
 -- Create a new search with the given name and return type,
 -- and return a term which is the name applied to the environment
@@ -777,11 +763,7 @@ newSearch {vars} fc rig def env n ty
          logTermNF "unify.search" 10 "New search type" Env.empty hty
          idx <- addDef n hole
          addGuessName fc n idx
-         pure (idx, Meta fc n idx envArgs)
-  where
-    envArgs : List (Term vars)
-    envArgs = let args = reverse (mkConstantAppArgs {done = Scope.empty} False fc env [<]) in
-                  rewrite sym (appendNilRightNeutral vars) in args
+         pure (idx, Meta fc n idx (scopeArgs False fc env))
 
 -- Add a hole which stands for a delayed elaborator
 export
@@ -797,11 +779,7 @@ newDelayed {vars} fc rig env n ty
          idx <- addDef n hole
          log "unify.delay" 10 $ "Added delayed elaborator " ++ show (n, idx)
          addHoleName fc n idx
-         pure (idx, Meta fc n idx envArgs)
-  where
-    envArgs : List (Term vars)
-    envArgs = let args = reverse (mkConstantAppArgs {done = Scope.empty} False fc env [<]) in
-                  rewrite sym (appendNilRightNeutral vars) in args
+         pure (idx, Meta fc n idx (scopeArgs False fc env))
 
 ||| The additional mutable references beside `UST` (`UState`) and `Ctxt`
 ||| (`Defs`) that a speculative trial may mutate.
