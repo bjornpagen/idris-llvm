@@ -15,7 +15,6 @@ import UOp.Pass.Pipeline
 import UOp.Request
 import UOp.Rust
 import UOp.Types
-import UOp.Wire
 
 %default total
 
@@ -108,7 +107,7 @@ public export
 data CompileError
   = MiddleEnd PipelineError | BrokenGraph AdmitError
   | BadRequest RequestError | NotAdmitted AdmitError
-  | FileFailed FileUse FileError | NotWritable String WireError | NoPlace Place | NoSpace Int | OutputIsDirectory String
+  | FileFailed FileUse FileError | NotWritable String RequestError | NoPlace Place | NoSpace Int | OutputIsDirectory String
   | ToolFailed ToolFailure | BadBudget BudgetError | NoBudget | BadFingerprints
   | NoLinkBudget | NoLinkFlags
   | UnreadReport String | UnreadFrames String String | CutFrames String | UnownedFrame String

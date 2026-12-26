@@ -63,41 +63,35 @@ encodeRequestHeader : HwTarget -> String -> UIRModule -> List Bits8
 encodeRequestHeader hw source m =
   requestMagic ++ targetKey hw ++ encodeString source ++ encodeModuleHeader m []
 
-mapWire : Either WireError a -> Either RequestError a
-mapWire (Left e)  = Left (ErrRequestWire e)
-mapWire (Right x) = Right x
-
 -- The magic, the target and its GPU profile are checked before the payload.
 openRequest : HwTarget -> List Bits8 -> Either RequestError (List Bits8)
 openRequest hw bytes = do
-  payload <- mapWire (readWirePrefix (ErrBadMagic ContainerRequest) requestMagic bytes)
-  (got, rest) <- mapWire (decodeByte payload)
+  payload <- mapFst ErrRequestWire (readWirePrefix (ErrBadMagic ContainerRequest) requestMagic bytes)
+  (got, rest) <- mapFst ErrRequestWire (decodeByte payload)
   case decEq got (concreteTargetCode (hwTargetId hw)) of
     No _  => Left (ErrTargetMismatch (hwTargetId hw) (concreteTargetFromCode got) got)
     Yes _ => case executionProfile (hwTargetId hw) of
       Nothing => Right rest
       Just p  => do
-        (code, tail) <- mapWire (decodeByte rest)
+        (code, tail) <- mapFst ErrRequestWire (decodeByte rest)
         case decEq code (gpuProfileCode p) of
           Yes _ => Right tail
           No _  => Left (ErrProfileMismatch p code)
 
 -- These reserved wire namespaces once selected replacement bodies.
 -- Replaying one as ordinary code would silently lose the request.
-export
-admit : String -> UIRModule -> Either RequestError (String, UIRModule)
-admit source m =
-  case find (\f => fastHasPrefix "idris_batch_" f.fnName || fastHasPrefix "idris_at_home_" f.fnName) m.fns of
-    Nothing => Right (source, m)
-    Just f  => Left (ErrUnboundPlacement f.fnName)
+obsolete : UIRModule -> Maybe FnGraph
+obsolete m = find (\f => fastHasPrefix "idris_batch_" f.fnName || fastHasPrefix "idris_at_home_" f.fnName) m.fns
 
 export
 decodeRequest : HwTarget -> List Bits8 -> Either RequestError (String, UIRModule)
 decodeRequest hw bytes = do
   payload <- openRequest hw bytes
-  (source, body) <- mapWire (decodeString payload)
-  m <- mapWire (decodeModule body)
-  admit source m
+  (source, body) <- mapFst ErrRequestWire (decodeString payload)
+  m <- mapFst ErrRequestWire (decodeModule body)
+  case obsolete m of
+    Nothing => Right (source, m)
+    Just f  => Left (ErrUnboundPlacement f.fnName)
 
 0 opened : (hw : HwTarget) -> (payload : List Bits8) ->
            openRequest hw (Request.requestMagic ++ targetKey hw ++ payload) = Right payload
@@ -113,8 +107,8 @@ opened hw payload with (decEq (concreteTargetCode (hwTargetId hw)) (concreteTarg
 pushed as {bs} {tail} same = trans (sym (appendAssociative as bs tail)) (cong (as ++) same)
 
 0 replayed : openRequest hw bytes = Right payload -> decodeString payload = Right (source, body) ->
-             decodeModule body = Right m -> decodeRequest hw bytes = admit source m
-replayed frame name body = rewrite frame in rewrite name in rewrite body in Refl
+             decodeModule body = Right m -> obsolete m = Nothing -> decodeRequest hw bytes = Right (source, m)
+replayed frame name body ok = rewrite frame in rewrite name in rewrite body in rewrite ok in Refl
 
 -- A writer emits the header, then one function at a time.
 0 streamed : (hw : HwTarget) -> (source : String) -> (m : UIRModule) ->
@@ -132,12 +126,14 @@ streamed hw source m =
 public export
 Replays : HwTarget -> String -> UIRModule -> Type
 Replays hw source m =
-  decodeRequest hw (encodeRequestHeader hw source m ++ encodeListElems (encodeFnBody (moduleBodies m)) m.fns) = admit source m
+  decodeRequest hw (encodeRequestHeader hw source m ++ encodeListElems (encodeFnBody (moduleBodies m)) m.fns) = Right (source, m)
 
 export
-requestReads : (hw : HwTarget) -> (source : String) -> (m : UIRModule) -> Either WireError (Proven (Replays hw source m))
-requestReads hw source m = do
-  name <- wireStringRoundtrip source
-  Because body <- wireModuleRoundtrip m
-  Right (Because (trans (cong (decodeRequest hw) (streamed hw source m))
-    (replayed (opened hw (encodeString source ++ encodeModule m)) (back name (encodeModule m)) body)))
+requestReads : (hw : HwTarget) -> (source : String) -> (m : UIRModule) -> Either RequestError (Proven (Replays hw source m))
+requestReads hw source m with (obsolete m) proof ok
+  _ | Just f = Left (ErrUnboundPlacement f.fnName)
+  _ | Nothing = do
+    name <- mapFst ErrRequestWire (wireStringRoundtrip source)
+    Because body <- mapFst ErrRequestWire (wireModuleRoundtrip m)
+    Right (Because (trans (cong (decodeRequest hw) (streamed hw source m))
+      (replayed (opened hw (encodeString source ++ encodeModule m)) (back name (encodeModule m)) body ok)))
