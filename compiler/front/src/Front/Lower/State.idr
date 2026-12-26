@@ -197,17 +197,25 @@ data ScanStep : Type where
   Visits : (Name, TypeArguments) -> List ClosedTerm -> List Name -> ScanStep
   Unsettled : ScanStep
 
+-- Inserting the erased length can never exchange the two live fields.
 public export
-record ConsShape where
+data ConsOrder : Nat -> Type where
+  ListOrder : ConsOrder 3
+  BeforeType : ConsOrder 4
+  BeforeHead : ConsOrder 4
+  BeforeTail : ConsOrder 4
+
+public export
+record ConsShape (arity : Nat) where
   constructor MkConsShape
   ctorName : Name
-  ctorArity, aPos, headPos, tailPos : Nat
+  order : ConsOrder arity
 
 public export
 record CarrierInfo where
   constructor MkCarrierInfo
-  carrierTy, carrierNil : Name
-  carrierCons : ConsShape
+  carrierNil : Name
+  carrierCons : ConsShape 3
 
 -- All that lowering keeps about one type constructor. A scan, a walk and a layout
 -- write here, so read the record again after a step that may start one.
@@ -223,7 +231,7 @@ record Family where
   scans     : SortedMap TypeArguments (List ClosedTerm, List ScanStep)
   sums      : SortedMap (Either (List Ty, List Ty) TypeArguments) Nat
   written   : Maybe Nat
-  seqLayout : Maybe (Maybe (Name, ConsShape, CarrierInfo))
+  seqLayout : Maybe (Maybe (Name, ConsShape 4, CarrierInfo))
 
 public export total
 constToSwitchKey : Constant -> Maybe Integer
