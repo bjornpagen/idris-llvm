@@ -135,10 +135,9 @@ awk -F'\t' -v ours="$ours" '
   {
     f = $0
     for (j = 1; j <= ne; j++) if (f ~ excluded[j]) next
-    n = 0; r = 1
-    while (n < 3 && (r = (getline text < f)) > 0) line[++n] = text
+    n = 0
+    while (n < 3 && (getline text < f) > 0) line[++n] = text
     close(f)
-    if (r < 0) next
     for (j = n + 1; j <= 3; j++) line[j] = ""
     at = substr(line[1], 1, 2) == "#!" ? 2 : 1
     open = ""; shut = ""
@@ -182,7 +181,7 @@ awk -F'\t' -v ours="$ours" '
       }
     }
     print "ok\t" f
-  }' "$work/exclusions" "$work/kinds" "$work/parts" "$work/tree" > "$work/found"
+  }' "$work/exclusions" "$work/kinds" "$work/parts" "$work/tree" > "$work/found" || exit 1
 
 bad=0
 # report KIND MESSAGE: each file found of that kind, with the message.
