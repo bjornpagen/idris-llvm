@@ -35,12 +35,6 @@ require run = do
   True <- run | False => exitFailure
   pure ()
 
--- The cases of tests/ on the compiler that was just built.
-suite : List String -> IO Int
-suite args = do
-  Just dir <- getEnv "IDRIS_LLVM_HOSTED" | Nothing => die "missing private compiler"
-  runContracts (["--suite","tests","--compiler",dir ++ "/exec/idris-llvm","--prefix",dir ++ "/prefix"] ++ args)
-
 dispatch : List String -> IO ()
 dispatch [] = usage >> exitFailure
 dispatch ["--help"] = usage
@@ -60,7 +54,7 @@ dispatch ("contractions" :: args) = do
 dispatch ("gpu-check" :: args) = require (GpuGate.run args)
 dispatch ["wasm-test"] = do
   runBuild "build"
-  require ((== 0) <$> suite ["--checked", "-v", "--filter", "wasm-library"])
+  require ((== 0) <$> runContracts ["--checked", "-v", "--filter", "wasm-library"])
 dispatch ("test" :: args) = do
   let Right full = unfiltered args | Left msg => die msg
   runBuild "test"
@@ -70,8 +64,8 @@ dispatch ("test" :: args) = do
          ("harness-cases/run", (== 0) <$> System.runProcessingOutput putStr "sh tests/harness-cases/run")] $
       \(name, run) => (name,) <$> run
   putStrLn "\nChecked runtime"
-  checked <- suite ("--checked" :: args)
-  release <- if full && not (elem "--checked" args) then putStrLn "Release runtime" *> suite args else pure 0
+  checked <- runContracts ("--checked" :: args)
+  release <- if full && not (elem "--checked" args) then putStrLn "Release runtime" *> runContracts args else pure 0
   for_ outside $ \(name, ok) => putStrLn ((if ok then "[PASSED] " else "[FAILED] ") ++ name)
   unless (all snd outside && checked == 0 && release == 0) exitFailure
 dispatch [goal] = runBuild goal

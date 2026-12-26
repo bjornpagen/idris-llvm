@@ -62,9 +62,7 @@ fixture unread cases
 fixture none cases
 case_of holds-output/near 5 expected-stdout 21
 
-host=${IDRIS_LLVM_HOSTED:-$root/build/hosted/current}
 rc=0
-"${IDRIS_LLVM_TOOL:-$root/dev}" contracts --suite "$work" --compiler "${1:-$host/exec/idris-llvm}" \
-  --prefix "${2:-$host/prefix}" --checked --filter='*' -v > "$work/timed" || rc=$?
+"${IDRIS_LLVM_TOOL:-$root/dev}" contracts --suite "$work" --checked --filter='*' -v > "$work/timed" || rc=$?
 sed -E "s/ \([0-9.]+s\)//g; s|$work/||" "$work/timed" | tee "$work/seen"
 diff "$here/expected" "$work/seen" && [ "$rc" = 1 ]

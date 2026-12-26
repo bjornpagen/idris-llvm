@@ -18,7 +18,7 @@ public export
 record Tools where
   constructor Programs
   compiler : String
-  packageRoot : Maybe String
+  packageRoot : String
   flags : List String
   timer : String
   timeout : Maybe Integer
@@ -53,10 +53,9 @@ libraries budget tools dir tmp = do
     install lib version [] = pure (Right [])
     install lib version (file :: fs) = do
       let pfx = tmp ++ "/lib_pfx"
-          extra = maybe [] (\p => ["--package-path", p ++ version]) tools.packageRoot
           label = "library install " ++ file
       Right res <- invoke budget label lib "/dev/null" (tmp ++ "/out") (tmp ++ "/err")
-                     ([tools.compiler, "--install-pkg", file, "--prefix", pfx] ++ extra)
+                     ([tools.compiler, "--install-pkg", file, "--prefix", pfx, "--package-path", tools.packageRoot ++ version])
         | Left e => pure (Left e)
       0 <- pure res.status
         | _ => pure (Left (Failed (label ++ " failed: " ++ substr 0 180 !(text res.errors))))
@@ -133,8 +132,7 @@ export
 script : Tools -> String -> String -> IO Outcome
 script tools dir tmp = do
   let budget = Limit tools.timer (fromMaybe 900000000 tools.timeout) Nothing
-      given = ("IDRIS_LLVM_COMPILER=" ++ tools.compiler) :: maybe [] (\p => ["IDRIS_LLVM_PREFIX=" ++ p]) tools.packageRoot
-  Right res <- command budget "script" tmp ("env" :: given ++ ["sh", dir ++ "/run"]) | Left e => pure e
+  Right res <- command budget "script" tmp ["sh", dir ++ "/run"] | Left e => pure e
   let answer = tmp ++ "/answer"
   Right () <- writeFile answer !(text res.output) | Left err => pure (Failed (show err))
   case res.status of

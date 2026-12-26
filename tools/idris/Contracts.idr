@@ -17,26 +17,24 @@ import System.Escape
 
 record Options where
   constructor Opt
-  worker, suite, compiler, packageRoot : Maybe String
-  glob : Maybe String
+  suite : String
+  worker, glob : Maybe String
   timeout : Maybe Integer
   jobs : Maybe Nat
   flags : List String
   verbose : Bool
 
 defaults : Options
-defaults = Opt Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] False
+defaults = Opt "tests" Nothing Nothing Nothing Nothing [] False
 
 usage : String
-usage = "contracts --suite DIR --compiler BIN [--prefix DIR] [--checked] [--filter GLOB] [--timeout SECONDS] [-j N] [-v]"
+usage = "IDRIS_LLVM_HOSTED=BUILD contracts [--suite DIR] [--checked] [--filter GLOB] [--timeout SECONDS] [-j N] [-v]"
 
 data Entry = Direct | Test
 
 option : Entry -> Options -> String -> String -> Either String Options
 option Direct o "--worker" name = Right ({ worker := Just name } o)
-option Direct o "--suite" value = Right ({ suite := Just value } o)
-option Direct o "--compiler" value = Right ({ compiler := Just value } o)
-option Direct o "--prefix" value = Right ({ packageRoot := Just value } o)
+option Direct o "--suite" value = Right ({ suite := value } o)
 option _ o "--filter" "" = Left "expected a nonempty filter"
 option _ o "--filter" value = Right ({ glob := Just value } o)
 option _ o "--timeout" value = do
@@ -109,10 +107,9 @@ error msg = do
   pure 2
 
 worker : Integer -> Options -> String -> String -> String -> String -> IO Int
-worker start o timer compiler dir name = do
-  pfx <- traverse absolute o.packageRoot
-  let flags = maybe [] (\p => ["--prefix", p]) pfx ++ o.flags
-      tools = Programs !(absolute compiler) pfx flags timer o.timeout
+worker start o build timer dir name = do
+  let packages = build ++ "/prefix"
+      tools = Programs (build ++ "/exec/idris-llvm") packages (["--prefix", packages] ++ o.flags) timer o.timeout
   scratch $ \tmp => do
     outcome <- case split (== '/') name of
       test ::: ["run"] => script tools (dir ++ "/" ++ test) tmp
@@ -123,6 +120,10 @@ worker start o timer compiler dir name = do
     putStr (name ++ "\t[" ++ tag ++ "] " ++ name ++ " (" ++ duration (elapsed - start) ++ ")" ++ detail ++ "\n")
     pure 0
 
+-- What a script is told of the build under test, by the name it reads.
+parts : List (String, String)
+parts = [("COMPILER", "/exec/idris-llvm"), ("PREFIX", "/prefix"), ("RUNTIME_DIR", "/runtime")]
+
 -- The device scripts belong to the device checks, and harness-cases judges
 -- this driver, so ./dev test starts it before the driver judges anything.
 elsewhere : List String
@@ -130,8 +131,8 @@ elsewhere = ["gpu-views", "harness-cases", "metal-array-plan"]
 
 -- The processes run this same Idris driver. No fixture name becomes an
 -- option or shell expression, and the timer covers every compiler and case.
-suite : Integer -> Options -> String -> List String -> IO Int
-suite start o path args = do
+suite : Integer -> Options -> String -> String -> List String -> IO Int
+suite start o build path args = do
   True <- directory path | False => error ("suite directory not found: " ++ path)
   let pattern = fromMaybe "*" o.glob
   (found, 0) <- System.run (escapeCmd ["find", path, "-mindepth", "1", "-maxdepth", "1",
@@ -162,7 +163,9 @@ suite start o path args = do
   -- Own the worker workspace here too, so a worker that exits before
   -- reporting its result cannot strand its build directory.
   status <- scratch $ \tmp => do
-    let workers = ["env", "TMPDIR=" ++ tmp, "xargs", "-0", "-n", "1", "-P", show jobs, tool, "contracts"] ++
+    let workers = ["env", "TMPDIR=" ++ tmp] ++
+                  map (\(name, part) => "IDRIS_LLVM_" ++ name ++ "=" ++ build ++ part) parts ++
+                  ["xargs", "-0", "-n", "1", "-P", show jobs, tool, "contracts"] ++
                   args ++ ["--worker"]
     System.runProcessingOutput (receive o.verbose progress)
         ("printf '%s\\0' " ++ escapeCmd entries ++ " | " ++ escapeCmd workers)
@@ -179,9 +182,10 @@ runContracts : List String -> IO Int
 runContracts ["--help"] = putStrLn usage $> 0
 runContracts args = do
   let Right o = options Direct defaults args | Left msg => error msg
-  let (Just dir, Just compiler) = (o.suite, o.compiler) | _ => error "--suite and --compiler are both required"
-  Just timer <- getEnv "IDRIS_LLVM_TIMEOUT"
-    | Nothing => error "set IDRIS_LLVM_TIMEOUT to the timeout executable"
+  [Just build, Just timer] <- traverse getEnv ["IDRIS_LLVM_HOSTED", "IDRIS_LLVM_TIMEOUT"]
+    | _ => error "set IDRIS_LLVM_HOSTED to the build and IDRIS_LLVM_TIMEOUT to the timeout executable"
   start <- now
-  path <- absolute dir
-  maybe (suite start o path args) (worker start o timer compiler path) o.worker
+  path <- absolute o.suite
+  [] <- filter (not . snd) <$> for parts (\(_, part) => (part,) <$> exists (build ++ part))
+    | absent => error ("the build " ++ build ++ " lacks " ++ joinBy ", " (map fst absent))
+  maybe (suite start o build path args) (worker start o build timer path) o.worker
