@@ -372,27 +372,31 @@ packSourceST fg =
             (reverse ds) (reverse fg.regions) pure
 
 public export
+isDense : FnGraph -> Bool
+isDense fg = go 0 fg.nodes
+  where
+    isDenseR : Nat -> Nat -> List RegionNode -> Bool
+    isDenseR i _ [] = fg.root.ordinal < i
+    isDenseR i j (r :: rs) = r.rgnId.ordinal == i && args j r.args
+      where
+        args : Nat -> List BlockArg -> Bool
+        args k [] = isDenseR (S i) k rs
+        args k (a :: as) = a.argId.ordinal == k && args (S k) as
+
+    go : Nat -> List UOpNode -> Bool
+    go i [] = isDenseR 0 i fg.regions
+    go i (n :: ns) = n.nodeId.ordinal == i && go (S i) ns
+
+public export
 normalizeDenseIds : FnGraph -> FnGraph
 normalizeDenseIds fg =
-  if isDense 0 fg.nodes
+  if isDense fg
     then fg
     else runST (\s => do
       let ds = definitionsOf fg
       ns <- rankLive {s} defId ds (idExtent defId ds emptyBound) (\_ => pure True)
       rs <- rankLive (.rgnId) fg.regions (idExtent (.rgnId) fg.regions emptyBound) (\_ => pure True)
       map (either (const fg) id) (packGraphST fg ns rs pure))
-  where
-    isDenseR : Nat -> Nat -> List RegionNode -> Bool
-    isDenseR i _ [] = fg.root.ordinal < i
-    isDenseR i j (r :: rs) = r.rgnId.ordinal == i && go j r.args
-      where
-        go : Nat -> List BlockArg -> Bool
-        go k [] = isDenseR (S i) k rs
-        go k (a :: as) = a.argId.ordinal == k && go (S k) as
-
-    isDense : Nat -> List UOpNode -> Bool
-    isDense i [] = isDenseR 0 i fg.regions
-    isDense i (n :: ns) = n.nodeId.ordinal == i && isDense (S i) ns
 
 ||| The calls inside one module. Rewriting the module gives a value of
 ||| another type, so old edges cannot answer for new bodies.

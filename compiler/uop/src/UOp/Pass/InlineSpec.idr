@@ -26,17 +26,14 @@ import UOp.Types
 %default total
 
 -- The original prefix carries source obligations. Appended workers may have no caller.
-export data ConstructorPlan = Planned UIRModule ConstructorRows InlineStats (Bound Functions) (List FnId)
-export plannedConstructors : ConstructorPlan -> UIRModule
-plannedConstructors (Planned m _ _ _ _) = m
-export plannedRows : ConstructorPlan -> ConstructorRows
-plannedRows (Planned _ rows _ _ _) = rows
-export constructorStats : ConstructorPlan -> InlineStats
-constructorStats (Planned _ _ stats _ _) = stats
-export originalFunctions : ConstructorPlan -> Bound Functions
-originalFunctions (Planned _ _ _ n _) = n
-export fixedFunctions : ConstructorPlan -> List FnId
-fixedFunctions (Planned _ _ _ _ fixed) = fixed
+public export
+record ConstructorPlan (0 imports : RustRegistry) where
+  constructor Planned
+  program : Program PhPostDefunc imports
+  rows : ConstructorRows
+  stats : InlineStats
+  originals : Bound Functions
+  fixed : List FnId
 export passesToUniqueParam : (Ty -> UOpId -> Bool) -> List (Ty, OwnershipMode) -> List UOpId -> Bool
 passesToUniqueParam pick ((t, m) :: ps) (u :: us) = (m == Unique && pick t u) || passesToUniqueParam pick ps us
 passesToUniqueParam _ _ _ = False
@@ -205,17 +202,16 @@ visit st callerNm scope edits site cal@(Reads calBody _ _ _ calSlots) previous =
     [] => direct
     p :: rest => fuseProducer st scope cal site args p >>= maybe direct (\(fresh, next) =>
       setBitST edits.removed p >> replaceCall edits fresh >> whenJustST next (\c => visit st callerNm scope edits fresh c rest))
-planBody : {rows : ConstructorRows} -> {env : TypeEnv} -> Planner s rows env -> FnGraph -> ST s FnGraph
-planBody st f = ifST (not (anyList isCallNode f.nodes) || isGpuKernelFn f) (pure f) $ do
+planBody : {rows : ConstructorRows} -> {env : TypeEnv} -> Planner s rows env -> {ds : Declarations} -> Function PhPostDefunc ds -> ST s (Function PhPostDefunc ds)
+planBody st held = let f = held.graph in ifST (not (anyList isCallNode f.nodes) || isGpuKernelFn f) (pure held) $ do
   (scope, edits) <- (,) <$> indexScope f <*> callEdits f
   visitCalls scope f (\site, rest => testBitST edits.removed site.nodeId >>= (\rem => unlessST rem (consumerAt st site >>= maybe (pure ()) (\cal => visit st f.fnName scope edits site cal rest))))
-  map (maybe f conservativeDce) (editedCalls edits f)
+  map (maybe held (fresh . conservativeDce)) (editedCalls edits f)
 
-export planConstructorDemandsWithNotes : {0 reg : RustRegistry} -> OptNotesConfig -> (0 base : VerifiedModule PhPostDefunc reg) ->
-                                         WorkerInputs base -> Either VerifyError (ConstructorPlan, List OptNote)
-planConstructorDemandsWithNotes noteCfg _ inputs = runST (\s => do
-  let demands = workerDemands inputs
-      m = demandProgram demands
+export
+planConstructorDemandsWithNotes : OptNotesConfig -> Program PhPostDefunc imports -> Demands -> Either VerifyError (ConstructorPlan imports, List OptNote)
+planConstructorDemandsWithNotes noteCfg p demands = runST (\s => do
+  let m = programModule p
       rows = constructorRows m.sums
       startId = foldl (\acc, f => if fastHasPrefix "__idris_demand_" f.fnName then maybe acc (max acc . S) (parseNatSuffix f.fnName 15) else acc) (length m.fns) m.fns
   promised <- carriersST {s} hasUniqueRgn m !(callEdgesST m)
@@ -226,7 +222,7 @@ planConstructorDemandsWithNotes noteCfg _ inputs = runST (\s => do
   err <- newSTRef (the (Maybe VerifyError) Nothing)
   st <- the (ST s (Planner s rows (moduleTypeEnv m))) (pure (Search demands (factsFrom Nothing m.nextFn rows') promised !(newSTTable m.nextFn) !(newSTTable m.nextFn)
     !(newSTRef (SM.empty, [], (startId, m.nextFn), emptyInlineStats)) !(newSTRef SM.empty) !(newOptNoteLog noteCfg) err))
-  bodies <- mapListST (planBody st) m.fns
+  bodies <- mapListST (planBody st) p.bodies
   readSTRef err >>= maybe (readSTRef st.emit >>= (\(_, ws, (_, end), sts) =>
-    readOptNotesST st.optNotes >>= (\notes => pure (Right (Planned ({ fns := bodies ++ reverse ws, nextFn := end } m) rows sts m.nextFn
+    readOptNotesST st.optNotes >>= (\notes => pure (Right (Planned (withBodies p end (bodies ++ map fresh (reverse ws))) rows sts m.nextFn
       (mapMaybe (\f => if privateBoundary demands f.fnId then Nothing else Just f.fnId) m.fns), notes))))) (pure . Left))

@@ -499,8 +499,7 @@ checkRewrites = do
        InstGuard GuardNonZero CrashDivisionByZero (MkLoc "divide" 1 1), InstAlu AluAdd])
   Right [batch, home, r53, r53b, r54]
 
-reject : {0 ph : Phase} -> {0 tenv : TypeEnv} -> {0 cenv : ClosEnv} -> {0 sigs : List FnSig} ->
-         String -> VerifyError -> Either VerifyError (VerifiedFn ph tenv cenv sigs) -> Tested String
+reject : String -> VerifyError -> Either VerifyError () -> Tested String
 reject label err (Left (ErrInFunction _ why)) = assertEq label err why
 reject label err other = assertLeftEq label err other
 

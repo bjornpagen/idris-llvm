@@ -5,12 +5,14 @@
 ||| already exist when inlining begins, so the id supply is fixed.
 module UOp.Pass.InlineEnv
 
+import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.SortedMap
 import Linear.ST
 import UOp.Arena
 import UOp.Effects
+import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Dce
 import UOp.Pass.Demand
@@ -88,7 +90,8 @@ record STInlineEnv (0 s : Type) where
   end           : Bound Functions
   sums          : List (Nat, List (List Ty))
   sumTbl        : ConstructorRows
-  fnsTbl        : STMap FnId s FnGraph
+  declared      : Declarations
+  fnsTbl        : STMap FnId s (Function PhPostDefunc declared)
   fixed         : STSet FnId s
   retained      : STSet FnId s
   callCountTbl  : STMap FnId s Nat
@@ -98,6 +101,10 @@ record STInlineEnv (0 s : Type) where
   profile        : ProfileHints
   allowRetained  : Bool
   copiedRetained : STRef s Bool
+
+public export
+graphAt : STInlineEnv s -> FnId -> ST s (Maybe FnGraph)
+graphAt env fn = map (map (.graph)) (lookupST env.fnsTbl fn)
 
 public export
 conservativeDce : FnGraph -> FnGraph
@@ -129,11 +136,12 @@ rootWorklist env roots = do
   pure live
 
 public export
-buildInitialEnvWithOptsST : OptNotesConfig -> ProfileHints -> Bool -> UIRModule -> ConstructorRows ->
+buildInitialEnvWithOptsST : OptNotesConfig -> ProfileHints -> Bool -> (p : Program PhPostDefunc imports) -> ConstructorRows ->
                             InlineStats -> Bound Functions -> List FnId -> List FnId ->
-                            ST s (STInlineEnv s, List (List FnId))
-buildInitialEnvWithOptsST noteCfg prof allowRet mod sumTbl initial originals roots priorRetained = do
-  fnsTbl   <- indexFnsST mod
+                            ST s (Subset (STInlineEnv s, List (List FnId)) (\made => (fst made).declared = p.declared))
+buildInitialEnvWithOptsST noteCfg prof allowRet p sumTbl initial originals roots priorRetained = do
+  let mod = programModule p
+  fnsTbl   <- fromListNatMap mod.nextFn (map (\f => (f.graph.fnId, f)) p.bodies)
   infoTbl  <- newSTTable mod.nextFn
   ccTbl    <- newSTTable mod.nextFn
   fixed    <- newSTBitSet mod.nextFn
@@ -145,20 +153,21 @@ buildInitialEnvWithOptsST noteCfg prof allowRet mod sumTbl initial originals roo
   statsRef <- newSTRef initial
   noteLog  <- newOptNoteLog noteCfg
   copiedRet <- newSTRef False
-  let env = MkSTInlineEnv mod.entry mod.nextFn mod.sums sumTbl fnsTbl fixed
-                          retained ccTbl infoTbl statsRef noteLog prof allowRet copiedRet
+  Element env same <- pure (the (Subset (STInlineEnv s) (\e => e.declared = p.declared)) (Element
+    (MkSTInlineEnv mod.entry mod.nextFn mod.sums sumTbl p.declared fnsTbl fixed
+                   retained ccTbl infoTbl statsRef noteLog prof allowRet copiedRet) Refl))
   forEachST roots (setBitST fixed)
   components <- callComponentsST edges
   forEachST roots (setBitST retained)
   forEachST priorRetained (setBitST retained)
   live <- rootWorklist env originals
   drainVisitOnce live (\fn => do
-    Just fg <- lookupST fnsTbl fn | Nothing => pure ()
+    Just fg <- graphAt env fn | Nothing => pure ()
     insertST infoTbl fn !(classifyFnST fg)
     targetsST fg.nodes (\callee => ignore (pushWorklist live callee) >> incCallCountST env callee))
   forEachST mod.fns (\f =>
     unlessST !(isVisited live f.fnId) (do clearBitST retained f.fnId; deleteST fnsTbl f.fnId))
-  pure (env, components)
+  pure (Element (env, components) same)
 
 export
 callInputs : SwitchInput -> List UOpId -> (Nat, Maybe UOpId)
@@ -174,7 +183,7 @@ findCalleeTargetST env caller nd expRet = do
   let ci = ct.callee
   False <- pure (ci == caller) | True => pure Nothing
   False <- testBitST env.fixed ci | True => pure Nothing
-  Just f <- lookupST env.fnsTbl ci | Nothing => pure Nothing
+  Just f <- graphAt env ci | Nothing => pure Nothing
   Just info <- lookupST env.infoTbl ci | Nothing => pure Nothing
   Just root <- pure (fastRootRegion f) | Nothing => pure Nothing
   let (width, key) = callInputs info.switchInput nd.src
@@ -209,17 +218,15 @@ cleanupAfterInlineST env fg = do
 
 -- Later passes put a function's place in emitted names, so the live ones
 -- keep the module's order whatever ids they have.
-reachableST : List FnId -> STMap FnId s FnGraph -> STWorklist FnId s VisitOnce -> ST s (List FnGraph)
-reachableST order table live = do
-  drainVisitOnce live (\fn => whenJustST !(lookupST table fn) (\fg =>
-    targetsST fg.nodes (ignore . pushWorklist live)))
+reachableST : (a -> FnGraph) -> List FnId -> STMap FnId s a -> STWorklist FnId s VisitOnce -> ST s (List a)
+reachableST graph order table live = do
+  drainVisitOnce live (\fn => whenJustST !(lookupST table fn) (\f =>
+    targetsST (graph f).nodes (ignore . pushWorklist live)))
   catMaybes <$> mapListST (\fn => ifST !(isVisited live fn) (lookupST table fn) (pure Nothing)) order
 
 public export
-compactLiveFunctionsST : STInlineEnv s -> List FnId -> ST s UIRModule
-compactLiveFunctionsST env order = do
-  fns <- reachableST order env.fnsTbl !(rootWorklist env env.end)
-  pure (MkUIRModule env.entry env.end env.sums [] fns)
+compactLiveFunctionsST : (env : STInlineEnv s) -> List FnId -> ST s (List (Function PhPostDefunc env.declared))
+compactLiveFunctionsST env order = reachableST (.graph) order env.fnsTbl !(rootWorklist env env.end)
 
 -- A result rewrite may retire only its private participants. Every
 -- other original body stays a root, including detached proof obligations.
@@ -228,5 +235,5 @@ retireDetached : Demands -> (FnId -> Bool) -> UIRModule -> UIRModule
 retireDetached owners candidate m = runST (\s => do
   live <- newVisitWorklist {s} m.nextFn
   forEachST m.fns (\f => unlessST (candidate f.fnId && privateBoundary owners f.fnId) (ignore (pushWorklist live f.fnId)))
-  fs <- reachableST (map (.fnId) m.fns) !(indexFnsST m) live
+  fs <- reachableST id (map (.fnId) m.fns) !(indexFnsST m) live
   pure ({fns := fs} m))

@@ -151,34 +151,34 @@ arrayModule p = p.body.mod
 
 ||| Every worker round starts on admitted code and closes its own new calls.
 export
-planWorkers : OptNotesConfig -> (imports : RustRegistry) -> VerifiedModule PhPostDefunc imports ->
-              Either PipelineError (Subset (ConstructorPlan, List OptNote)
-                (\pair => LinkedProof PhPostDefunc imports (plannedConstructors (fst pair))))
-planWorkers cfg imports closed = do
-  demands <- mapLeft ErrDemand (discoverDemands closed)
-  (p, notes) <- mapLeft ErrDemand (planConstructorDemandsWithNotes cfg closed (the (WorkerInputs closed) demands))
-  ok <- mapLeft (ErrVerifyStage "constructor-plan(PostDefunc)") (checkLinked PhPostDefunc imports (plannedConstructors p))
+planWorkers : OptNotesConfig -> (imports : RustRegistry) -> (p : Program PhPostDefunc imports) ->
+              (0 ok : LinkedProof PhPostDefunc imports (programModule p)) ->
+              Either PipelineError (Subset (ConstructorPlan imports, List OptNote)
+                (\pair => LinkedProof PhPostDefunc imports (programModule (fst pair).program)))
+planWorkers cfg imports closed _ = do
+  (observed, demands) <- mapLeft ErrDemand (discoverDemands imports closed)
+  (p, notes) <- mapLeft ErrDemand (planConstructorDemandsWithNotes cfg observed demands)
+  ok <- mapLeft (ErrVerifyStage "constructor-plan(PostDefunc)") (linkProgram p.program)
   Right (Element (p, notes) ok)
 
-refineInline : PipelineOptions -> (imports : RustRegistry) -> Bool -> Nat -> List FnId -> (p : ConstructorPlan) ->
-               (0 ok : LinkedProof PhPostDefunc imports (plannedConstructors p)) -> InlineStats -> List OptNote -> Bool ->
+refineInline : PipelineOptions -> (imports : RustRegistry) -> Bool -> Nat -> List FnId -> (p : ConstructorPlan imports) ->
+               (0 ok : LinkedProof PhPostDefunc imports (programModule p.program)) -> InlineStats -> List OptNote -> Bool ->
                Either PipelineError (m : UIRModule ** (LinkedProof PhPostDefunc imports m, InlineStats, List OptNote, Bool))
 refineInline opts imports allowRet rounds pinned p ok acc prior copied = do
   let (m, stats, next, notes, didCopy) = inlineModuleWithOpts opts.optNotes opts.profile allowRet p ok pinned
       totalStats = combineInlineStats acc stats
       copiedAny = copied || didCopy
-  linked <- mapLeft (ErrVerifyStage "inline(PostDefunc)") (checkLinked PhPostDefunc imports m)
+  linked <- mapLeft (ErrVerifyStage "inline(PostDefunc)") (linkProgram m)
   case rounds of
-    Z => Right (m ** (linked, totalStats, prior ++ notes, copiedAny))
+    Z => Right (programModule m ** (linked, totalStats, prior ++ notes, copiedAny))
     S k => do
-      Element (q, more) valid <- planWorkers opts.optNotes imports (MkVerifiedModule m linked)
-      let ps = constructorStats q
-      if ps.specsCreated == 0 && ps.dispatchesFused == 0
-        then Right (m ** (linked, totalStats, prior ++ notes ++ more, copiedAny))
+      Element (q, more) valid <- planWorkers opts.optNotes imports m linked
+      if q.stats.specsCreated == 0 && q.stats.dispatchesFused == 0
+        then Right (programModule m ** (linked, totalStats, prior ++ notes ++ more, copiedAny))
         else refineInline opts imports allowRet k next q valid totalStats (prior ++ notes ++ more) copiedAny
 
-realizePass : PipelineOptions -> (imports : RustRegistry) -> Bool -> HwTarget -> (p : ConstructorPlan) ->
-              (0 ok : LinkedProof PhPostDefunc imports (plannedConstructors p)) -> List OptNote ->
+realizePass : PipelineOptions -> (imports : RustRegistry) -> Bool -> HwTarget -> (p : ConstructorPlan imports) ->
+              (0 ok : LinkedProof PhPostDefunc imports (programModule p.program)) -> List OptNote ->
               Either PipelineError (VerifiedModule PhPostArrays imports, InlineStats, ArraysStats, List OptNote, Bool)
 realizePass opts imports allowRet target p ok sNotes0 = do
   (inlined ** (linked, stats, notes, copied)) <- refineInline opts imports allowRet 4 [] p ok emptyInlineStats sNotes0 False
@@ -196,10 +196,11 @@ scheduleInput : PipelineOptions -> (target : HwTarget) -> (imports : RustRegistr
                 (0 same : input.mod = inputGraph origin) -> Either PipelineError (ArrayProgram imports target origin)
 scheduleInput opts target imports origin input same = do
   (graph, ds) <- mapLeft ErrDefunc (defunctionalizeModuleChecked input)
-  closed <- checkStage "defunc(PostDefunc)" PhPostDefunc imports graph
-  Element (p, sNotes) ok <- planWorkers opts.optNotes imports closed
+  closed <- mapLeft (ErrVerifyStage "defunc(PostDefunc)") (openProgram PhPostDefunc imports graph)
+  linked <- mapLeft (ErrVerifyStage "defunc(PostDefunc)") (linkProgram closed)
+  Element (p, sNotes) ok <- planWorkers opts.optNotes imports closed linked
   (scheduled, stats, counts, notes, copied) <- realizePass opts imports True target p ok sNotes
-  pre <- if copied && any hasUniqueSumParam (plannedConstructors p).fns
+  pre <- if copied && any (hasUniqueSumParam . (.graph)) p.program.bodies
     then map (\(m, _, _, _, _) => Just m) (realizePass ({ optNotes := OptNotesOff } opts) imports False target p ok [])
     else Right Nothing
   Right (Scheduled scheduled pre ds stats counts notes)

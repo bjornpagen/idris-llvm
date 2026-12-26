@@ -331,9 +331,9 @@ reuseDominatedFnST status sm fg = do
     map (map (\fg1 => (fg1, Just removed))) (compactFnGraphCheckedST ({ nodes := nds } fg) removed !(newSTBitSet (regionCapacity fg)) (\_ => pure False))
 
 shareSelfRecST : (Ty -> Bool) -> Statuses s -> STRef s (SortedSet String) -> STRef s (Bound Functions) -> STVec s FnGraph -> FnSummary -> FnGraph ->
-                 Maybe (STSet UOpId s) -> ST s (Either VerifyError FnGraph)
+                 Maybe (STSet UOpId s) -> ST s (Either VerifyError (Maybe FnGraph))
 shareSelfRecST safe status labels next workers sm fg mRemoved = do
-  let skip = pureST {s} (the (Either VerifyError FnGraph) (Right fg)); label = fg.fnName ++ "__d"
+  let skip = pureST {s} (the (Either VerifyError (Maybe FnGraph)) (Right Nothing)); label = fg.fnName ++ "__d"
   Just root <- pure (if sm.hasSelf && not sm.hasBar && not (isSuffixOf "__d" fg.fnName) && not (hasUniqueSumParam fg) && acyclicTransfers fg
     then fastRootRegion fg >>= (\r => if any (\a => a.argMode == Unique || isStrictlyLinearTy a.argTy) r.args then Nothing else Just r) else Nothing) | Nothing => skip
   (True, True) <- foldListST (\(ok, r), d => map (\case FnUnsafe => (False, r); FnTrivial => (ok, r); FnReusable => (ok, True)) (statusOf status d)) (True, False) sm.peers | _ => skip
@@ -371,7 +371,7 @@ shareSelfRecST safe status labels next workers sm fg mRemoved = do
   Right worker <- compactFnGraphCheckedST (MkFnGraph writer label fg.retTy fg.root wNodes wRgns) wRm !(newSTBitSet (regionCapacity fg)) (\_ => pure False) | Left err => pure (Left err)
   _ <- pushSTVec workers worker
   case mJoin of
-    Nothing => pure (Right ({ nodes $= map (\nd => if isSelf nd && domSelf c nd then retarget c.nodeId nd else nd) } fg))
+    Nothing => pure (Right (Just ({ nodes $= map (\nd => if isSelf nd && domSelf c nd then retarget c.nodeId nd else nd) } fg)))
     Just (jr, jArgs) => do
       let jNodes = filter (\n => n.home == jr.rgnId) fg.nodes
           (idMap, end) = foldl (\(m, nxt), nd => let (u, rest) = allot nxt in (SM.insert nd.nodeId u m, rest)) (SM.fromList (zip (map argId jr.args) jArgs), definitionCapacity fg) jNodes
@@ -380,11 +380,13 @@ shareSelfRecST safe status labels next workers sm fg mRemoved = do
           fgRgns = map (\r => if r.rgnId == c.home then { stmts $= (++ map sub jr.stmts), term := sub jr.term } r else r) fg.regions
       Just home <- pure (SM.lookup c.home rMap) | Nothing => pure (Left (ErrMissingRegion c.home))
       rmE <- newSTBitSet end; setBitST rmE home.term
-      compactFnGraphCheckedST ({ nodes := fg.nodes ++ cloned, regions := fgRgns } fg) rmE !(newSTBitSet (regionCapacity fg)) (\_ => pure False)
+      map (map Just) (compactFnGraphCheckedST ({ nodes := fg.nodes ++ cloned, regions := fgRgns } fg) rmE !(newSTBitSet (regionCapacity fg)) (\_ => pure False))
 
-runDemand : UIRModule -> Either VerifyError Demands
-runDemand m0 = do
-    m1 <- runST (\s => do
+export
+discoverDemands : (imports : RustRegistry) -> Program PhPostDefunc imports -> Either VerifyError (Program PhPostDefunc imports, Demands)
+discoverDemands imports p0 = do
+    let m0 = programModule p0
+    p1 <- runST (\s => do
       let noSm = MkFnSummary [] [] False False False False
       adj <- newSTIdTable {s} m0.nextFn (the (List FnId) []); lastCaller <- newSTIdTable m0.nextFn (the (Maybe FnId) Nothing); sums <- newSTIdTable m0.nextFn noSm
       forEachST m0.fns (\fg => do
@@ -409,33 +411,26 @@ runDemand m0 = do
             whenST (!(allListST (isSafe status) sm.peers) && (not sm.hasSelf || strictlyDecreases fg))
               (writeIdTable status self (if sm.nonTriv then FnReusable else FnTrivial) >> writeSTRef anySafe True >> whenST sm.nonTriv (writeSTRef anyReus True))))
         _ => pure ())
-      ifST (not !(readSTRef anySafe)) (pure (Right m0)) $ do
+      ifST (not !(readSTRef anySafe)) (pure (Right p0)) $ do
         hasReus <- readSTRef anyReus
         labels <- newSTRef (moduleLabels m0); next <- newSTRef m0.nextFn; workers <- newSTVec 4
-        res <- mapCheckedST (\fg => do
+        res <- mapCheckedST (\f => do
+          let fg = f.graph
           sm <- fromMaybe noSm <$> readIdTable sums fg.fnId
           Right (fg1, mRm) <- reuseDominatedFnST status sm fg | Left err => pure (Left err)
-          ifST (sm.hasSelf && hasReus) (shareSelfRecST safe status labels next workers sm fg1 mRm) (pure (Right fg1))) m0.fns
+          let f1 = maybe f (const (fresh fg1)) mRm
+          ifST (sm.hasSelf && hasReus) (map (map (maybe f1 fresh)) (shareSelfRecST safe status labels next workers sm fg1 mRm)) (pure (Right f1))) p0.bodies
         extra <- toListSTVec workers; end <- readSTRef next
-        pure (map (\fns => { fns := fns ++ extra, nextFn := end } m0) res))
-    let d@(Observed _ uses) = observeCalls m1
+        pure (map (\fns => withBodies p0 end (fns ++ map fresh extra)) res))
+    let m1 = programModule p1; d@(Observed _ uses) = observeCalls m1
         zSums = SM.fromList (mapMaybe (\(sid, cs) => case cs of [[]] => Just (sid, ()); _ => Nothing) m1.sums)
     case mapMaybe (newtypeCandidate zSums) m1.sums of
-      [] => Right d
+      [] => Right (p1, d)
       candidates => runST (\s => do
         tbl <- newSTRef {s} (SM.fromList candidates); pinnedRef <- newSTRef (the (List Nat) [])
         forEachST m1.fns (checkWrapperUsesST tbl pinnedRef d)
         pinReachableSumsST m1.sums !(readSTRef pinnedRef) tbl; active <- resolveWrappersST !(readSTRef tbl)
-        ifST (null active) (pure (Right d)) $ do
+        ifST (null active) (pure (Right (p1, d))) $ do
           let sums' = mapMaybe (\(sid, cs) => if isJust (SM.lookup sid active) then Nothing else Just (sid, map (rewriteTyList active) cs)) m1.sums
-          map (map (\fns' => Observed ({ sums := sums', fns := fns' } m1) uses)) (mapCheckedST (unboxFnST zSums active) m1.fns))
-
-export
-data WorkerInputs : {0 reg : RustRegistry} -> (0 base : VerifiedModule PhPostDefunc reg) -> Type where
-  DerivedInputs : (demands : Demands) -> (0 derived : runDemand base.mod = Right demands) -> WorkerInputs base
-export workerDemands : WorkerInputs base -> Demands
-workerDemands (DerivedInputs d _) = d
-export discoverDemands : (base : VerifiedModule PhPostDefunc reg) -> Either VerifyError (WorkerInputs base)
-discoverDemands base with (runDemand base.mod) proof ok
-  _ | Left err = Left err
-  _ | Right d = Right (DerivedInputs d ok)
+          fns' <- mapCheckedST (unboxFnST zSums active) m1.fns
+          pure (fns' >>= \fs => map (\p => (p, Observed (programModule p) uses)) (openProgram PhPostDefunc imports ({ sums := sums', fns := fs } m1))))

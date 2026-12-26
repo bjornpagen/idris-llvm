@@ -2552,10 +2552,11 @@ lookupCallee fn (MkCallees rows) = factAt rows fn
 SumFields : Type
 SumFields = ById Nat (Ranked (Ranked Ty))
 
+||| What a module declares around its functions. A body is checked against
+||| this alone, so no change to another function can undo the answer.
 export
-record VerifyIndex where
-  constructor MkVerifyIndex
-  callees : Callees
+record Declarations where
+  constructor MkDeclarations
   sumFields : SumFields
   families : ClosureTable
   externals : RustRegistry
@@ -2564,13 +2565,9 @@ public export
 graphSignature : FnGraph -> FnSig
 graphSignature fg = MkFnSig fg.fnId fg.params fg.retTy
 
-export
-signatureAt : VerifyIndex -> FnId -> Maybe FnSig
-signatureAt ix fn = lookupCallee fn ix.callees
-
 -- Close every declaration against the complete tables. An edge needs
 -- only one lookup even in mutually recursive storage and call families.
-declaredTy : VerifyIndex -> Ty -> Either VerifyError ()
+declaredTy : Declarations -> Ty -> Either VerifyError ()
 declaredTy ix t = case inspectTy (Undeclared (< rankCount ix.families)) declared t () of
   Just () => Right ()
   Nothing => Left (ErrOpenType t)
@@ -2626,32 +2623,22 @@ buildSigs end sigs =
         reject err xs = case LArray.freeze xs of
           MkBang _ => MkBang (Left err)
 
-finishIndex : RustRegistry -> List (Nat, List (List Ty)) -> ClosEnv ->
-              SumFields -> Either VerifyError Callees ->
-              Either VerifyError VerifyIndex
-finishIndex imports sums closures fields signatures = do
-  sigs <- signatures
-  let ix = MkVerifyIndex sigs fields (ranked closures) imports
-  checkAll (checkAll (checkAll (declaredTy ix)) . snd) sums
+declare : Phase -> RustRegistry -> List (Nat, List (List Ty)) -> ClosEnv -> Either VerifyError Declarations
+declare ph imports sums closures = do
+  unless (allowedInPhase ph OpLambda || isNil closures) (Left ErrResidualClosures)
+  fields <- buildSums sums
+  let ds = MkDeclarations fields (ranked closures) imports
+  checkAll (checkAll (checkAll (declaredTy ds)) . snd) sums
   checkAll (\sig => do
-    declaredTy ix sig.resTy
-    checkAll (declaredTy ix . fst) sig.argParams) closures
-  Right ix
+    declaredTy ds sig.resTy
+    checkAll (declaredTy ds . fst) sig.argParams) closures
+  Right ds
 
-buildIndex : RustRegistry -> List (Nat, List (List Ty)) -> ClosEnv -> Bound Functions -> List FnSig ->
-             Either VerifyError VerifyIndex
-buildIndex imports sums closures next sigs = case buildSums sums of
-  Left err => Left err
-  Right fields => finishIndex imports sums closures fields (buildSigs next sigs)
-
-hasEntry : FnId -> VerifyIndex -> Either VerifyError VerifyIndex
-hasEntry entry ix = maybe (Left (ErrMissingEntryFn entry)) (const (Right ix)) (signatureAt ix entry)
-
-||| No two signatures or sum definitions can shadow one another.
-export
-moduleVerifyIndex : RustRegistry -> UIRModule -> Either VerifyError VerifyIndex
-moduleVerifyIndex imports m =
-  buildIndex imports m.sums m.closures m.nextFn (map graphSignature m.fns) >>= hasEntry m.entry
+-- No two signatures can shadow one another, and the entry has one.
+calleesFor : FnId -> Bound Functions -> List FnSig -> Either VerifyError Callees
+calleesFor entry next sigs = do
+  callees <- buildSigs next sigs
+  maybe (Left (ErrMissingEntryFn entry)) (const (Right callees)) (lookupCallee entry callees)
 
 -- A revision preserves every signature in place. Replacing a body
 -- necessarily puts that exact new body in the residual input, in order.
@@ -2680,13 +2667,11 @@ signaturesPreserved Unedited = Refl
 signaturesPreserved (RetainedBody {f} _ rest) = cong (graphSignature f ::) (signaturesPreserved rest)
 signaturesPreserved (ReplacedBody same rest) = cong2 (::) same (signaturesPreserved rest)
 
-0 sameIndex : (imports : RustRegistry) -> (m : UIRModule) ->
-              (r : BodyRevision keep m.fns) ->
-              moduleVerifyIndex imports (revisedModule m r) = moduleVerifyIndex imports m
-sameIndex imports (MkUIRModule entry next sums cs fs) (Revised _ _ exact) =
-  cong (\sigs => buildIndex imports sums cs next sigs >>= hasEntry entry) (signaturesPreserved exact)
+0 sameCallees : (entry : FnId) -> (next : Bound Functions) -> BodyEdits keep xs ys todo ->
+                calleesFor entry next (map UOp.Arena.graphSignature ys) = calleesFor entry next (map UOp.Arena.graphSignature xs)
+sameCallees entry next edits = cong (calleesFor entry next) (signaturesPreserved edits)
 
-ctorFieldsAt : VerifyIndex -> Nat -> Nat -> Maybe (Ranked Ty)
+ctorFieldsAt : Declarations -> Nat -> Nat -> Maybe (Ranked Ty)
 ctorFieldsAt ix sid cid = atId sid ix.sumFields >>= atRank cid
 
 export
@@ -2695,8 +2680,17 @@ checkSignature uid sig tys ret kind =
   if tys == map Builtin.fst sig.params && ret == sig.retTy then Right ()
   else Left (ErrTypeMismatch uid (TCRCallSigMismatch (MkCallTarget kind sig.fnId)))
 
-checkCall : Callees -> UOpId -> CallTarget -> List Ty -> Ty -> Either VerifyError ()
-checkCall targets uid ct tys ret = case lookupCallee ct.callee targets of
+||| A call asks the table of functions for a signature that takes these
+||| arguments and gives this result.
+record CallDemand where
+  constructor Demanded
+  site : UOpId
+  target : CallTarget
+  args : List Ty
+  result : Ty
+
+checkCall : Callees -> CallDemand -> Either VerifyError ()
+checkCall callees (Demanded uid ct tys ret) = case lookupCallee ct.callee callees of
   Just sig => checkSignature uid sig tys ret ct.kind
   Nothing => Left (ErrTypeMismatch uid (TCRUnknownCallee ct.callee))
 
@@ -2887,7 +2881,7 @@ record SwitchContext where
   tagInfo   : Maybe (UOpId, Ranked (Ranked Ty), Maybe Integer)
   defArm    : RegionId
 
-buildSwitchContext : VerifyIndex -> NodeMap -> UOpId -> Maybe SwitchContext
+buildSwitchContext : Declarations -> NodeMap -> UOpId -> Maybe SwitchContext
 buildSwitchContext ix nodes termId = do
   tn <- nodeAt termId nodes
   ([v], InstSwitch arms def) <- pure (tn.src, tn.instr) | _ => Nothing
@@ -2950,7 +2944,7 @@ checkRecipeGraph nodes slots inventory edges free = case edges of
 -- Each entry has independent dynamic demands. A scheduled scalar is an
 -- established value, never a recipe to re-execute at its consumer.
 -- Returns the direct child regions paired with their exact entry guard facts.
-checkDemands : Phase -> VerifyIndex -> NodeMap -> Positions -> Bodies -> RegionScope ->
+checkDemands : Phase -> Declarations -> NodeMap -> Positions -> Bodies -> RegionScope ->
                List UOpNode -> RegionNode -> GuardFacts -> List RegionNode ->
                Either VerifyError (List (RegionNode, GuardFacts))
 checkDemands ph ix nodes slots bodies scope inventory rn factsIn kids = do
@@ -3050,7 +3044,7 @@ checkDemands ph ix nodes slots bodies scope inventory rn factsIn kids = do
 
 record InstructionEnv where
   constructor MkInstructionEnv
-  index : VerifyIndex
+  index : Declarations
   resultFor : UOpId -> Maybe UOpNode
   regionFor : RegionId -> Maybe RegionNode
 
@@ -3299,9 +3293,8 @@ checkInstruction ph env returns nd tys = do
     InstFrameOp fk n =>
       unless (frameSignature fk n nd.ty tys)
         (Left (ErrTypeMismatch nd.nodeId (TCRInvalidFrameOp fk tys nd.ty)))
-    InstCall fn => checkCall env.index.callees nd.nodeId (MkCallTarget DirectCall fn) tys nd.ty
-    InstTailCall fn =>
-      checkCall env.index.callees nd.nodeId (MkCallTarget TailCall fn) tys returns
+    InstCall _ => Right ()
+    InstTailCall _ => Right ()
     InstExtCall target => case checkExternal env.index.externals target tys nd.ty of
       Left err => Left (ErrTypeMismatch nd.nodeId (TCRExternal err))
       Right () => case target of
@@ -3318,19 +3311,21 @@ checkInstruction ph env returns nd tys = do
       (Left (ErrTypeMismatch nd.nodeId (TCRInvalidCrash cause tys)))
 
 ||| Complete independent structural + type verifier for flat arena graphs.
-checkMeasured : Phase -> VerifyIndex -> (fg : FnGraph) -> (summary : Measure) ->
-                (0 exact : measure 0 0 0 fg.nodes = summary) -> Either VerifyError ()
+||| Its answer is what the calls of the body still ask of other functions.
+checkMeasured : Phase -> Declarations -> (fg : FnGraph) -> (summary : Measure) ->
+                (0 exact : measure 0 0 0 fg.nodes = summary) -> Either VerifyError (List CallDemand)
 checkMeasured ph ix fg summary@(Measured _ edges _) exact = do
   declaredTy ix fg.retTy
   (Scheduled nodeMap rgnMap slots scopes yields) <- indexSchedule ix.families fg summary exact
   checkRecipeGraph nodeMap slots fg.nodes edges (snd (savings 0 0 0 fg.nodes exact))
   -- Check every node (phase, scheduling, types, dominance, isolation, children)
   let env = MkInstructionEnv ix (\u => nodeAt u nodeMap) (\r => SM.lookup r rgnMap)
-  checkAll (checkNode nodeMap env scopes slots) fg.nodes
+  calls <- foldlM (\acc, n => maybe acc (:: acc) <$> checkNode nodeMap env scopes slots n) [] fg.nodes
   -- Walk the verified region tree top-down, propagating lexical GuardFacts
   let childrenMap = foldl addParentEdge SM.empty fg.regions
   Just rootRn <- pure (SM.lookup fg.root rgnMap) | Nothing => Left (ErrMissingRegion fg.root)
   walkTree (S (length fg.regions)) nodeMap rgnMap scopes yields slots childrenMap rootRn emptyGuardFacts
+  Right (reverse calls)
   where
     addParentEdge : SM.SortedMap RegionId (List RegionNode) -> RegionNode ->
                     SM.SortedMap RegionId (List RegionNode)
@@ -3339,7 +3334,7 @@ checkMeasured ph ix fg summary@(Measured _ edges _) exact = do
       Just p  => SM.insert p (rn :: fromMaybe [] (SM.lookup p acc)) acc
 
     checkNode : NodeMap -> InstructionEnv ->
-                Scopes -> Positions -> UOpNode -> Either VerifyError ()
+                Scopes -> Positions -> UOpNode -> Either VerifyError (Maybe CallDemand)
     checkNode nodeMap env scopes slots nd = do
       declaredTy ix nd.ty
       if opRole nd.op /= RoleTerm && not (floatingRecipe nd) && isNothing (atId nd.nodeId slots)
@@ -3348,6 +3343,7 @@ checkMeasured ph ix fg summary@(Measured _ edges _) exact = do
       Just scope <- pure (SM.lookup nd.home scopes) | Nothing => Left (ErrMissingRegion nd.home)
       tys <- operands scope (nd.op == OpArrayIndex || nd.op == OpArrayView) nd.src
       checkInstruction ph env scope.returns nd tys
+      Right (map (\ct => Demanded nd.nodeId ct tys (case ct.kind of DirectCall => nd.ty; TailCall => scope.returns)) (directCall nd))
       where
         -- A view describes how to address its backing. Only a subsequent
         -- index or view consumes that description without storing a pointer.
@@ -3434,39 +3430,46 @@ checkMeasured ph ix fg summary@(Measured _ edges _) exact = do
       childWork <- checkRegion nodeMap rgnMap scopes bodies slots rn factsIn kids
       checkAll (\(c, f) => walkTree k nodeMap rgnMap scopes bodies slots childrenMap c f) childWork
 
-checkFnAt : Phase -> VerifyIndex -> FnGraph -> Either VerifyError ()
-checkFnAt ph ix fg = checkMeasured ph ix fg (measure 0 0 0 fg.nodes) Refl
+checkBody : Phase -> Declarations -> FnGraph -> Either VerifyError (List CallDemand)
+checkBody ph ds fg = checkMeasured ph ds fg (measure 0 0 0 fg.nodes) Refl
 
--- Each definition is checked in the same declaration environment.
-checkDefinition : Phase -> VerifyIndex -> FnGraph -> Either VerifyError ()
-checkDefinition ph ix fg = case checkFnAt ph ix fg of
+-- Only here does a body meet the functions the module has now.
+linkCalls : Callees -> FnGraph -> Either VerifyError (List CallDemand) -> Either VerifyError ()
+linkCalls callees fg calls = case calls >>= checkAll (checkCall callees) of
   Left err => Left (ErrInFunction fg.fnName err)
   Right () => Right ()
 
--- Keep the original verifier equation as an erased specification.
-0 checkFunctions : Phase -> VerifyIndex -> List FnGraph -> Either VerifyError ()
-checkFunctions _ _ [] = Right ()
-checkFunctions ph ix (fg :: rest) = case checkFnAt ph ix fg of
-  Left err => Left (ErrInFunction fg.fnName err)
-  Right () => checkFunctions ph ix rest
+checkDefinition : Phase -> Declarations -> Callees -> FnGraph -> Either VerifyError ()
+checkDefinition ph ds callees fg = linkCalls callees fg (checkBody ph ds fg)
 
-0 originalOrder : (ph : Phase) -> (ix : VerifyIndex) -> (fs : List FnGraph) ->
-                  firstResult (checkDefinition ph ix) fs = checkFunctions ph ix fs
-originalOrder ph ix [] = Refl
-originalOrder ph ix (fg :: rest) with (checkFnAt ph ix fg)
-  _ | Left _ = Refl
-  _ | Right () = originalOrder ph ix rest
+||| A graph with the answer of its own check, worked out at most once. A
+||| pass hands back the same function or makes one from a new graph, and a
+||| new graph has no answer yet.
+export
+record Function (0 ph : Phase) (0 ds : Declarations) where
+  constructor Holding
+  body : FnGraph
+  calls : Lazy (Either VerifyError (List CallDemand))
+  0 own : Force calls = checkBody ph ds body
 
-0 oneDefinition : (p : Phase) -> (ix : VerifyIndex) -> (fg : FnGraph) ->
-                  checkDefinition p ix fg = checkFunctions p ix [fg]
-oneDefinition p ix fg with (checkFnAt p ix fg)
-  _ | Left _ = Refl
-  _ | Right () = Refl
+export
+(.graph) : Function ph ds -> FnGraph
+(.graph) f = f.body
 
-0 checkProgram : Phase -> VerifyIndex -> UIRModule -> Either VerifyError ()
-checkProgram ph ix m = do
-  unless (allowedInPhase ph OpLambda || isNil m.closures) (Left ErrResidualClosures)
-  checkFunctions ph ix m.fns
+export
+fresh : {ph : Phase} -> {ds : Declarations} -> FnGraph -> Function ph ds
+fresh fg = Holding fg (delay (checkBody ph ds fg)) Refl
+
+0 graphsOf : (ph : Phase) -> (ds : Declarations) -> (fs : List FnGraph) -> map (.graph) (map (fresh {ph} {ds}) fs) = fs
+graphsOf _ _ [] = Refl
+graphsOf ph ds (fg :: rest) = cong (fg ::) (graphsOf ph ds rest)
+
+0 sameResults : {f : a -> Either e ()} -> {g : b -> Either e ()} -> (h : a -> b) ->
+                ((x : a) -> f x = g (h x)) -> (xs : List a) -> firstResult f xs = firstResult g (map h xs)
+sameResults h same [] = Refl
+sameResults {f} h same (x :: xs) with (f x) proof fx
+  _ | Left _ = rewrite sym (same x) in rewrite fx in Refl
+  _ | Right () = rewrite sym (same x) in rewrite fx in sameResults h same xs
 
 -- The old acceptance discharges only syntactically retained occurrences
 -- in the same environment. Even an equal-looking replacement is checked.
@@ -3491,111 +3494,101 @@ residual before after preserve (ReplacedBody {f} {g} same rest) ok with (before 
     _ | Left _ = Refl
     _ | Right () = residual before after preserve rest ok
 
-0 revisionExact : (ph : Phase) -> (ix : VerifyIndex) -> (m : UIRModule) ->
-                  (r : BodyRevision keep m.fns) -> checkProgram ph ix m = Right () ->
-                  checkFunctions ph ix r.pending = checkProgram ph ix (revisedModule m r)
-revisionExact ph ix (MkUIRModule entry next sums cs fs) r ok with (allowedInPhase ph OpLambda || isNil cs)
-  _ | False = void (notAccepted ok)
-  _ | True = trans (sym (originalOrder ph ix r.pending))
-               (trans (residual (checkDefinition ph ix) (checkDefinition ph ix)
-                 (\_, _, valid => valid) r.edits (trans (originalOrder ph ix fs) ok))
-                 (originalOrder ph ix r.bodies))
-
 export
 data LinkedProof : (0 ph : Phase) -> (0 imports : RustRegistry) -> (0 m : UIRModule) -> Type where
-  MkLinkedProof : (ix : VerifyIndex) ->
-                  (0 indexed : moduleVerifyIndex imports m = Right ix) ->
-                  (0 checks : checkProgram ph ix m = Right ()) ->
+  MkLinkedProof : (ds : Declarations) -> (callees : Callees) ->
+                  (0 declared : declare ph imports m.sums m.closures = Right ds) ->
+                  (0 named : calleesFor m.entry m.nextFn (map UOp.Arena.graphSignature m.fns) = Right callees) ->
+                  (0 checks : firstResult (checkDefinition ph ds callees) m.fns = Right ()) ->
                   LinkedProof ph imports m
 
 ||| The table used by ownership is the one used for linked admission.
 export
 linkedSignatures : LinkedProof ph imports m -> Callees
-linkedSignatures (MkLinkedProof ix _ _) = ix.callees
+linkedSignatures (MkLinkedProof _ callees _ _ _) = callees
 
 export
 0 revisedSignatures : (m : UIRModule) -> (r : BodyRevision keep m.fns) ->
                       (old : LinkedProof ph imports m) ->
                       (new : LinkedProof ph imports (revisedModule m r)) ->
                       linkedSignatures new = linkedSignatures old
-revisedSignatures {imports} m r (MkLinkedProof a old _) (MkLinkedProof b new _) =
-  same (trans (sym new) (trans (sameIndex imports m r) old))
+revisedSignatures (MkUIRModule entry next _ _ _) (Revised _ _ edits) (MkLinkedProof _ a _ old _) (MkLinkedProof _ b _ new _) =
+  same (trans (sym new) (trans (sameCallees entry next edits) old))
   where
-    same : {0 u, v : VerifyIndex} ->
-           the (Either VerifyError VerifyIndex) (Right u) = Right v -> u.callees = v.callees
+    same : {0 u, v : Callees} -> the (Either VerifyError Callees) (Right u) = Right v -> u = v
     same Refl = Refl
 
--- A complete scan and a revision use the same ordered checker. Its
--- agreement applies to precisely the rows still owed in this index.
-linkRows : (ph : Phase) -> (0 imports : RustRegistry) -> (m : UIRModule) -> (ix : VerifyIndex) ->
-           (0 indexed : moduleVerifyIndex imports m = Right ix) ->
-           (work : List FnGraph) -> (0 exact : checkFunctions ph ix work = checkProgram ph ix m) ->
-           Either VerifyError (LinkedProof ph imports m)
-linkRows ph imports m ix indexed work exact with (firstResult (checkDefinition ph ix) work) proof answer
-  _ | Left err = Left err
-  _ | Right () = Right (MkLinkedProof ix indexed
-      (trans (sym (trans (originalOrder ph ix work) exact)) answer))
-
-||| Transport one revision without rebuilding the unchanged declaration
-||| index. A phase, order, signature or import change cannot take this path.
+||| Transport one revision without rebuilding the unchanged declarations
+||| and signatures. The rows still owed have the answer of a complete scan.
 export
 checkRevision : (ph : Phase) -> (0 imports : RustRegistry) -> (m : UIRModule) ->
                 LinkedProof ph imports m -> (r : BodyRevision keep m.fns) ->
                 Either VerifyError (LinkedProof ph imports (revisedModule m r))
-checkRevision ph imports m (MkLinkedProof ix indexed checks) r =
-  linkRows ph imports (revisedModule m r) ix (trans (sameIndex imports m r) indexed)
-           r.pending (revisionExact ph ix m r checks)
+checkRevision ph imports (MkUIRModule entry next _ _ _) (MkLinkedProof ds callees declared named checks) (Revised _ pending edits)
+  with (firstResult (checkDefinition ph ds callees) pending) proof answer
+  _ | Left err = Left err
+  _ | Right () = Right (MkLinkedProof ds callees declared (trans (sameCallees entry next edits) named)
+        (trans (sym (residual (checkDefinition ph ds callees) (checkDefinition ph ds callees) (\_, _, ok => ok) edits checks)) answer))
+
+||| A module whose functions keep their checks from one round to the next.
+public export
+record Program (0 ph : Phase) (0 imports : RustRegistry) where
+  constructor MkProgram
+  entry : FnId
+  nextFn : Bound Functions
+  sums : List (Nat, List (List Ty))
+  closures : ClosEnv
+  declared : Declarations
+  0 holds : declare ph imports sums closures = Right declared
+  bodies : List (Function ph declared)
 
 export
-checkIndexed : (ph : Phase) -> (imports : RustRegistry) -> (m : UIRModule) -> (ix : VerifyIndex) ->
-               (0 indexed : moduleVerifyIndex imports m = Right ix) ->
-               Either VerifyError (LinkedProof ph imports m)
-checkIndexed ph imports m ix indexed with (allowedInPhase ph OpLambda || isNil m.closures) proof ok
-  _ | False = Left ErrResidualClosures
-  _ | True = linkRows ph imports m ix indexed m.fns (rewrite ok in Refl)
+programModule : Program ph imports -> UIRModule
+programModule p = MkUIRModule p.entry p.nextFn p.sums p.closures (map (.graph) p.bodies)
+
+||| The same declarations around other functions. Those kept keep their checks.
+public export
+withBodies : (p : Program ph imports) -> Bound Functions -> List (Function ph p.declared) -> Program ph imports
+withBodies p next fs = MkProgram p.entry next p.sums p.closures p.declared p.holds fs
+
+export
+openProgram : (ph : Phase) -> (imports : RustRegistry) -> UIRModule -> Either VerifyError (Program ph imports)
+openProgram ph imports m with (declare ph imports m.sums m.closures) proof holds
+  _ | Left err = Left err
+  _ | Right ds = Right (MkProgram m.entry m.nextFn m.sums m.closures ds holds (map fresh m.fns))
+
+linkBodies : (m : UIRModule) -> (ds : Declarations) -> (0 declared : declare ph imports m.sums m.closures = Right ds) ->
+             (fs : List (Function ph ds)) -> (0 same : map (.graph) fs = m.fns) -> Either VerifyError (LinkedProof ph imports m)
+linkBodies m ds declared fs same with (calleesFor m.entry m.nextFn (map graphSignature m.fns)) proof named
+  _ | Left err = Left err
+  _ | Right callees with (firstResult (\f => linkCalls callees f.body f.calls) fs) proof answer
+    _ | Left err = Left err
+    _ | Right () = Right (MkLinkedProof ds callees declared named
+          (rewrite sym same in trans (sym (sameResults (.graph) (\(Holding fg _ own) => cong (linkCalls callees fg) own) fs)) answer))
+
+||| Every call is compared with the functions of this module. A body is
+||| checked only if no earlier module has asked it.
+export
+linkProgram : (p : Program ph imports) -> Either VerifyError (LinkedProof ph imports (programModule p))
+linkProgram p = linkBodies (programModule p) p.declared p.holds p.bodies Refl
 
 export
 checkLinked : (ph : Phase) -> (imports : RustRegistry) -> (m : UIRModule) ->
               Either VerifyError (LinkedProof ph imports m)
-checkLinked ph imports m with (moduleVerifyIndex imports m) proof eq
+checkLinked ph imports m with (declare ph imports m.sums m.closures) proof declared
   _ | Left err = Left err
-  _ | Right ix = checkIndexed ph imports m ix eq
+  _ | Right ds = linkBodies m ds declared (map fresh m.fns) (graphsOf ph ds m.fns)
 
-export
-data VerifiedFn : (0 ph : Phase) -> (0 tenv : TypeEnv) -> (0 cenv : ClosEnv) -> (0 sigs : List FnSig) -> Type where
-  MkVerifiedFn : (0 ix : VerifyIndex) -> (fg : FnGraph) ->
-                 (0 indexed : buildIndex noImports (map (\sm => (sm.sumId, sm.ctors)) tenv.sums) cenv (spanning (.fnId) emptyBound sigs) sigs = Right ix) ->
-                 (0 checked : checkFunctions ph ix [fg] = Right ()) -> VerifiedFn ph tenv cenv sigs
-
-export
-(.graph) : VerifiedFn ph tenv cenv sigs -> FnGraph
-(.graph) (MkVerifiedFn _ fg _ _) = fg
-
+||| One function against declarations and signatures given by hand.
 export
 verifyFn : (ph : Phase) -> (tenv : TypeEnv) -> (closures : ClosEnv) -> (sigs : List FnSig) ->
-           FnGraph -> Either VerifyError (VerifiedFn ph tenv closures sigs)
+           FnGraph -> Either VerifyError ()
 verifyFn ph tenv closures sigs fg = do
-  unless (allowedInPhase ph OpLambda || isNil closures) (Left ErrResidualClosures)
-  go
-  where
-    single : (ix : VerifyIndex) ->
-             (0 indexed : buildIndex noImports (map (\sm => (sm.sumId, sm.ctors)) tenv.sums) closures (spanning (.fnId) emptyBound sigs) sigs = Right ix) ->
-             Either VerifyError (VerifiedFn ph tenv closures sigs)
-    single ix indexed with (checkDefinition ph ix fg) proof ok
-      _ | Left err = Left err
-      _ | Right () = Right (MkVerifiedFn ix fg indexed (trans (sym (oneDefinition ph ix fg)) ok))
-
-    go : Either VerifyError (VerifiedFn ph tenv closures sigs)
-    go with (buildIndex noImports (map (\sm => (sm.sumId, sm.ctors)) tenv.sums) closures (spanning (.fnId) emptyBound sigs) sigs) proof indexed
-      _ | Left err = Left err
-      _ | Right ix = do
-        checkAll (\sig => do
-          declaredTy ix sig.retTy
-          checkAll (declaredTy ix . fst) sig.params) sigs
-        case signatureAt ix fg.fnId of
-          Just sig => unless (sig == graphSignature fg) (Left (ErrDuplicateFunction fg.fnId))
-          Nothing => Right ()
-        single ix indexed
+  ds <- declare ph noImports (map (\sm => (sm.sumId, sm.ctors)) tenv.sums) closures
+  callees <- buildSigs (spanning (.fnId) emptyBound sigs) sigs
+  checkAll (\sig => checkAll (declaredTy ds) (sig.retTy :: map Builtin.fst sig.params)) sigs
+  unless (maybe True (== graphSignature fg) (lookupCallee fg.fnId callees)) (Left (ErrDuplicateFunction fg.fnId))
+  checkDefinition ph ds callees fg
 
 -- Post-Memory Perceus Linear Ownership & Capability Checker
 
@@ -3829,11 +3822,8 @@ export
 export
 admitSource : (imports : RustRegistry) -> ImageKind -> String -> UIRModule ->
               Either AdmitError (SourceGraph imports)
-admitSource imports product source m with (moduleVerifyIndex imports m) proof indexed
-  _ | Left e = Left (ErrAdmitVerify e)
-  _ | Right ix = do
-    distinctLabels m.fns
-    entry <- imageEntry product m.entry id (find (\f => f.fnId == m.entry) m.fns)
-    Right linked <- pure (checkIndexed PhPreDefunc imports m ix indexed)
-      | Left e => Left (ErrAdmitVerify e)
-    Right (Admitted product source entry (MkVerifiedModule m linked))
+admitSource imports product source m = do
+  linked <- mapFst ErrAdmitVerify (checkLinked PhPreDefunc imports m)
+  distinctLabels m.fns
+  entry <- imageEntry product m.entry id (find (\f => f.fnId == m.entry) m.fns)
+  Right (Admitted product source entry (MkVerifiedModule m linked))

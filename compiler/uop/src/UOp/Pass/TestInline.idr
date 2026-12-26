@@ -171,12 +171,19 @@ checkedEntry m = assertOk ("verify @" ++ m.entryName) (verifyModule PhPostDefunc
 eval : UIRModule -> FnGraph -> List Val -> Heap -> Tested Val
 eval m f args heap = map fst (evalFn m f.fnName args heap)
 
+planned : UIRModule -> Tested (Subset (ConstructorPlan UOp.ExtSym.noImports) (\p => LinkedProof PhPostDefunc UOp.ExtSym.noImports (programModule p.program)))
+planned m = do
+  closed <- assertOk "open closed input" (openProgram PhPostDefunc noImports m)
+  linked <- assertOk "verify closed input" (linkProgram closed)
+  Element (plan, _) ok <- assertOk "verify constructor plan" (planWorkers OptNotesOff noImports closed linked)
+  Right (Element plan ok)
+
 inlined : UIRModule -> Tested (UIRModule, FnGraph, InlineStats)
 inlined m = do
   _ <- assertOk ("input @" ++ m.entryName) (verifyModule PhPreDefunc noImports m)
-  closed <- assertOk "verify closed input" (verifyModule PhPostDefunc noImports m)
-  Element (plan, _) ok <- assertOk "verify constructor plan" (planWorkers OptNotesOff noImports closed)
-  let (out, stats, _, _, _) = inlineModuleWithOpts OptNotesOff emptyProfileHints True plan ok []
+  Element plan ok <- planned m
+  let (made, stats, _, _, _) = inlineModuleWithOpts OptNotesOff emptyProfileHints True plan ok []
+      out = programModule made
   entry <- checkedEntry out
   Right (out, entry, stats)
 
@@ -462,11 +469,10 @@ runInlineAndStrWriterSuite = do
   let runPipe = \nm, m => map (\s => map pipelineStats (runMiddleEnd targetAppleM6 noImports s))
                               (assertOk "admit" (admitSource noImports (LibraryImage []) nm m))
       refused = \r => case r of Left (ErrRefusal _) => True; _ => False
-  closed12 <- assertOk "verify retained input" (verifyModule PhPostDefunc noImports (mkRetainedPeelMod True True))
-  Element (p12, _) ok12 <- assertOk "verify retained plan" (planWorkers OptNotesOff noImports closed12)
+  Element p12 ok12 <- planned (mkRetainedPeelMod True True)
   let (_, st12, _, _, copied12) = inlineModuleWithOpts OptNotesOff emptyProfileHints True p12 ok12 []
       (pre12, preSt12, _, _, preCopied12) = inlineModuleWithOpts OptNotesOff emptyProfileHints False p12 ok12 []
-  preEntry12 <- checkedEntry pre12
+  preEntry12 <- checkedEntry (programModule pre12)
   badPeelField <- runPipe "peel_entry" (mkRetainedPeelMod True True)
   badPeelNoField <- runPipe "peel_entry" (mkRetainedPeelMod False True)
   okPeel <- runPipe "peel_entry" (mkRetainedPeelMod True False)

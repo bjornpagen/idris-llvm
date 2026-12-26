@@ -4,6 +4,7 @@
 ||| workers. Function names and signatures are fixed throughout this stage.
 module UOp.Pass.Inline
 
+import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
@@ -43,7 +44,7 @@ preserveFieldOwners env caller site arg plan@(Just (MkPeelPlan fields@(_ :: _) n
       exposed _ _ = False
   forwards <- anyListST (\nd => case directCall nd of
     Just ct => do
-      Just target <- lookupST env.fnsTbl ct.callee | Nothing => pure True
+      Just target <- graphAt env ct.callee | Nothing => pure True
       pure (passesToUniqueParam exposed target.params nd.src)
     _ => pure False) nodes
   ifST forwards (do
@@ -362,7 +363,7 @@ visit env owner sweep arm u = do
     | Nothing =>
         whenST (optNotesMatches env.optNotes.cfg caller.fnName) $
           whenJustST (directCall n) (\ct =>
-            whenJustST !(lookupST env.fnsTbl ct.callee) (\target =>
+            whenJustST !(graphAt env ct.callee) (\target =>
               ifST (ct.callee == owner) (note target.fnName (OptDeclined DeclInlineSelfRec))
                 (whenST !(testBitST env.fixed ct.callee) (note target.fnName (OptDeclined DeclInlineFixed)))))
   True <- originalSite sweep.scope u | False => pure ()
@@ -447,7 +448,7 @@ visit env owner sweep arm u = do
 -- it to a join. Only a new action can expose another set of sites.
 sweepCaller : STInlineEnv s -> FnId -> STRef s (SM.SortedMap Action ()) -> Sites -> ST s Progress
 sweepCaller env i history sites = do
-  Just f <- lookupST env.fnsTbl i | Nothing => pure Stable
+  Just f <- graphAt env i | Nothing => pure Stable
   True <- pure (case sites of LocalCalls => anyList isCallNode f.nodes; _ => True) | False => pure Stable
   scope <- indexBody f
   curNodes <- newSTRef (length f.nodes)
@@ -473,7 +474,7 @@ sweepCaller env i history sites = do
     subCallCountsST env body.nodes
     (clean, m, j) <- cleanupAfterInlineST env body
     addCallCountsST env clean.nodes
-    insertST env.fnsTbl i clean
+    insertST env.fnsTbl i (fresh clean)
     info <- classifyFnST clean
     insertST env.infoTbl i info
     modifySTRef env.statsRef (\a => { memosInlined $= (+ m), joinsSimplified $= (+ j) } a)
@@ -548,13 +549,13 @@ inherit g args vs = do
 -- evidence before the first splice can change a call or renumber a node.
 supplies : STInlineEnv s -> List (List FnId) -> ST s (List (FnId, Sites))
 supplies env components = do
-  bodies <- valuesNatMap env.fnsTbl
+  bodies <- map (map (.graph)) (valuesNatMap env.fnsTbl)
   let d = observeCalls (MkUIRModule env.entry env.end env.sums [] bodies)
   inputs <- newSTTable env.end
   payloads <- newSTVec 0
   work <- newSTRef (the (List (FnId, Sites)) [])
   forEachST (reverse components) (\group => forEachST group (\i => do
-    Just g <- lookupST env.fnsTbl i | Nothing => pure ()
+    Just g <- graphAt env i | Nothing => pure ()
     incoming <- lookupST inputs i
     whenST (isJust incoming || anyList (isJust . matchConOrAtom) g.nodes) (do
       ns <- loadNodeTblST g.nodes
@@ -618,7 +619,7 @@ runInlinePeelST env components = do
       drain h i = do
         did <- newSTRef False
         whileFuelST (S actions) (do
-          Just g <- lookupST env.fnsTbl i | Nothing => pure False
+          Just g <- graphAt env i | Nothing => pure False
           ch <- expand h i g.nodes
           whenST ch (writeSTRef did True)
           pure ch)
@@ -649,33 +650,32 @@ runInlinePeelST env components = do
 ||| A verified linked constructor plan is required even for a module with no eligible sites.
 export
 inlineModuleWithOpts : {0 reg : RustRegistry} -> OptNotesConfig -> ProfileHints -> Bool ->
-                       (p : ConstructorPlan) ->
-                       (0 ok : LinkedProof PhPostDefunc reg (plannedConstructors p)) ->
+                       (p : ConstructorPlan reg) ->
+                       (0 ok : LinkedProof PhPostDefunc reg (programModule p.program)) ->
                        (pinned : List FnId) ->
-                       (UIRModule, InlineStats, List FnId, List OptNote, Bool)
+                       (Program PhPostDefunc reg, InlineStats, List FnId, List OptNote, Bool)
 inlineModuleWithOpts noteCfg prof allowRet plan _ pinned = runST (\s => do
-  let mod0 = plannedConstructors plan
-      sumTbl = plannedRows plan
+  let p0 = plan.program
+      order = map (.graph.fnId) p0.bodies
   j0Ref <- newSTRef {s} (the Nat 0)
-  initFns <- mapListST (\fg => do
-    (g2, c2)  <- foldLocalConFieldsST sumTbl (normalizeDenseIds fg)
+  prepared <- mapListST (\f => do
+    let start = if isDense f.graph then f else fresh (normalizeDenseIds f.graph)
+    (g2, c2)  <- foldLocalConFieldsST plan.rows start.graph
     (g3, j)   <- simplifyJoinsST g2
     (g3b, c3) <- ifConvertPureSwitchesST g3
     (g4, c4)  <- collapseBoolSwitchesST g3b
     modifySTRef j0Ref (+ j)
-    pure (if c2 || j > 0 || c3 || c4 then conservativeDce g4 else g4)) mod0.fns
-  (env, components) <- buildInitialEnvWithOptsST noteCfg prof allowRet ({ fns := initFns } mod0) sumTbl
-               ({ joinsSimplified := !(readSTRef j0Ref) } (constructorStats plan)) (originalFunctions plan)
-               (fixedFunctions plan)
-               pinned
-  promised <- filterListST (testBitST env.retained) (map (.fnId) mod0.fns)
+    pure (if c2 || j > 0 || c3 || c4 then fresh (conservativeDce g4) else start)) p0.bodies
+  Element (env, components) same <- buildInitialEnvWithOptsST noteCfg prof allowRet (withBodies p0 p0.nextFn prepared) plan.rows
+               ({ joinsSimplified := !(readSTRef j0Ref) } plan.stats) plan.originals plan.fixed pinned
+  promised <- filterListST (testBitST env.retained) order
   runInlinePeelST env components
-  mod2 <- compactLiveFunctionsST env (map (.fnId) mod0.fns)
+  live <- compactLiveFunctionsST env order
   mFinalRef <- newSTRef (the Nat 0)
-  fnsFinal <- mapListST (\fg => do
-    (fg1, m1) <- inlineNonEscapingMemosST fg
+  final <- mapListST (\f => do
+    (fg1, m1) <- inlineNonEscapingMemosST f.graph
     modifySTRef mFinalRef (+ m1)
-    pure (if m1 > 0 then conservativeDce fg1 else fg1)) mod2.fns
+    pure (if m1 > 0 then fresh (conservativeDce fg1) else f)) live
   mFinal <- readSTRef mFinalRef
-  pure ({ fns := fnsFinal } mod2, { memosInlined $= (+ mFinal) } !(readSTRef env.statsRef),
+  pure (withBodies p0 p0.nextFn (rewrite sym same in final), { memosInlined $= (+ mFinal) } !(readSTRef env.statsRef),
         promised, !(readOptNotesST env.optNotes), !(readSTRef env.copiedRetained)))
