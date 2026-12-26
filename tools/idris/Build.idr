@@ -2,14 +2,10 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module Build
 
-import Data.List
-import Data.List1
 import Data.Maybe
 import Data.String
 import System
 import System.Directory
-import System.File
-import System.Escape
 import Manifest
 import SelfPlan
 import Language.JSON
@@ -18,12 +14,6 @@ import ArchiveTest
 import Packages
 
 %default covering
-
--- The installed package description omits module membership and checking
--- options. Keep these inputs and the compiler identity with its interfaces.
-record Recipe where
-  constructor CheckedBy
-  format, inputs, sha : String
 
 data Program = Compiler | Proofs
 data Package = Library String | Executable Program
@@ -38,7 +28,7 @@ data Product = Configure | Runtime | MetalRunner | Seed (List String) (List Prog
 
 record Environment where
   constructor Env
-  root, api, scratch, timeout, output, previous, runtimeDir : String
+  root, api, scratch, timeout, output, runtimeDir : String
 
 stock : Environment -> String
 stock cfg = cfg.root ++ "/.toolchain/idris2"
@@ -83,9 +73,8 @@ environment = do
     | _ => die "the installed Idris compiler failed verification"
   version <- field "version" ".toolchain/idris2/src/libs/prelude/prelude.ipkg"
   output <- setting "IDRIS_LLVM_HOSTED" ""
-  previous <- setting "IDRIS_LLVM_PREVIOUS" ""
   runtime <- setting "IDRIS_LLVM_RUNTIME_DIR" (root ++ "/build/dev/runtime")
-  pure $ Env root ("idris2-" ++ version) work clock output previous runtime
+  pure $ Env root ("idris2-" ++ version) work clock output runtime
 
 exec : Environment -> List String -> IO ()
 exec cfg argv = do
@@ -103,22 +92,6 @@ verify path name = do
   unless (actual == name) $
     die ("invalid package " ++ path)
 
-recipe : Environment -> List String -> IO Recipe
-recipe cfg names = do
-  Just sha <- getEnv "IDRIS_LLVM_SHA256" | _ => die "missing SHA-256"
-  let files = ".toolchain/idris2/provenance.json" :: map manifest names
-  (inputs,0) <- System.Escaped.run ([cfg.timeout,"60",sha] ++ files)
-    | _ => die "cannot identify seed manifests"
-  (ttc,0) <- System.Escaped.run ([cfg.timeout,"60"] ++ seed cfg ++ ["--ttc-version"])
-    | _ => die "cannot identify seed interface format"
-  pure (CheckedBy (trim ttc) inputs sha)
-
-validLine : String -> Bool
-validLine line =
-  case words line of
-    [key,_] => length key == 64 && all isHexDigit (unpack key)
-    _ => False
-
 -- Only declared modules can be local. An emitter import therefore names
 -- the installed pipeline, even though their source directories coincide.
 projectFile : Environment -> Sources -> IO String
@@ -129,27 +102,10 @@ projectFile cfg pkg = do
   exec cfg ["cp",manifest pkg.name,project]
   pure (project ++ "/" ++ pkg.name ++ ".ipkg")
 
-restore : Environment -> Recipe -> Sources -> String -> String -> IO ()
-restore cfg plan pkg suffix objects = do
-  let dest = cfg.previous ++ suffix
-      prior = dest ++ "/.seed"
-  unless (null cfg.previous) $ when !(exists prior) $ do
-    Right marker <- readFile prior | Left err => die (show err)
-    unless (not (null marker) && all validLine (lines marker)) $
-      die ("invalid seed installation: " ++ dest)
-    when (marker == plan.inputs) $ do
-      let files = concatMap (\f => [f ++ ".ttc", f ++ ".ttm"]) pkg.files
-      copyDeclared cfg.scratch (dest ++ "/" ++ plan.format)
-                         (objects ++ "/ttc/" ++ plan.format) files
-
-complete : Environment -> Recipe -> String -> IO ()
-complete cfg plan dest = do
-  let path = dest ++ "/.seed"
-  Right () <- writeFile path plan.inputs | Left err => die (show err)
-  exec cfg [plan.sha,"--check","--status",path]
-
-buildSeed : Environment -> Recipe -> Package -> IO ()
-buildSeed cfg plan action = do
+-- Stock Idris would keep the interfaces of a proof whose lemma stopped being
+-- total, so every module is checked in an empty directory.
+buildSeed : Environment -> Package -> IO ()
+buildSeed cfg action = do
   let name = packageName action
       stage = cfg.scratch ++ "/install"
       suffix = case action of
@@ -160,24 +116,19 @@ buildSeed cfg plan action = do
         Library _ => stage ++ "/objects"
         Executable _ => cfg.output ++ suffix
   info <- packageInfo (manifest name)
-  pkg <- readSources name info
-  source <- projectFile cfg pkg
-  let command = seed cfg ++ ["-Xcheck-hashes","--build-dir",objects,"--output-dir",objects]
+  source <- projectFile cfg !(readSources name info)
+  let command = seed cfg ++ ["--build-dir",objects,"--output-dir",objects]
   case action of
     Library _ => do
       dir <- packageDir cfg name info
       let dest = hostStore cfg ++ dir
-      restore cfg plan pkg ("/host" ++ dir) objects
       exec cfg (command ++ ["--install",source])
       verify dest name
-      complete cfg plan dest
     Executable program => do
-      restore cfg plan pkg (suffix ++ "/ttc") objects
       exec cfg (command ++ ["--build",source])
       case program of
         Compiler => exec cfg ["sh","tools/chez-support.sh",objects ++ "/idris-llvm_app"]
         Proofs => exec cfg [objects ++ "/uop-check"]
-      complete cfg plan (objects ++ "/ttc")
   exec cfg ["rm","-rf",stage]
 
 -- Native interfaces have a distinct wire format. Always build their
@@ -198,13 +149,8 @@ execute cfg (Seed roots programs) = do
   let binaries = map (packageName . Executable) programs
   packages <- packageOrder (roots ++ binaries)
   let names = filter (\n => not (elem n ("prelude" :: "base" :: binaries))) (map (.name) packages)
-  inputs <- recipe cfg names
-  traverse_ (buildSeed cfg inputs . Library) names
-  for_ programs $ \program => do
-    let pkg = Executable program
-    (root,0) <- System.Escaped.run [cfg.timeout,"60",inputs.sha,manifest (packageName pkg)]
-      | _ => die "cannot identify seed executable"
-    buildSeed cfg ({ inputs $= (++ root) } inputs) pkg
+  traverse_ (buildSeed cfg . Library) names
+  traverse_ (buildSeed cfg . Executable) programs
 execute cfg InstallClients = traverse_ (install cfg . (.name)) !(packageOrder clientRoots)
 execute cfg ArchiveContracts = do
   True <- ArchiveTest.run [cfg.runtimeDir ++ "/libidris_rt.a"]

@@ -29,5 +29,5 @@ for p in idris-ml idris-ml-cpu idris-ml-metal; do
   cp -R "$root/libs/$p/ML" "$root/libs/$p/$p.ipkg" .
   [ "$p" = idris-ml-metal ] || "$timeout_cmd" -k 10 480 "$idris_llvm" --prefix "$sdk/prefix" --install-pkg "$PWD/$p.ipkg"
   [ "$p" = idris-ml-cpu ] || IDRIS2_PREFIX="$sdk/host" IDRIS2_PACKAGE_PATH="$sdk/host/${api##*/}:$api" \
-    "$timeout_cmd" -k 10 240 "$idris2" -Xcheck-hashes --build-dir "$sdk/objects/$p" --install "$p.ipkg"
+    "$timeout_cmd" -k 10 240 "$idris2" --build-dir "$sdk/objects/$p" --install "$p.ipkg"
 done

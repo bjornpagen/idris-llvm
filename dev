@@ -31,9 +31,7 @@ tmp=${TMPDIR:-/tmp}
 if [ -n "$product" ]; then
   mkdir -p "$store"
   tmp=$store
-  IDRIS_LLVM_PREVIOUS=$(published)
-elif [ "${1-}" = self ]; then
-  IDRIS_LLVM_PREVIOUS=${IDRIS_LLVM_HOSTED:-}
+  previous=$(published)
 fi
 work=$(mktemp -d "$tmp/idris-dev.XXXXXXXX")
 work=$(cd "$work" && pwd -P)
@@ -43,7 +41,7 @@ trap 'exit 1' HUP INT TERM
 export IDRIS_LLVM_SHA256="$sha256_tool"
 if [ -n "$product" ] || [ "${1-}" = self ]; then
   mkdir -p "$work/hosted"
-  export IDRIS_LLVM_PREVIOUS IDRIS_LLVM_HOSTED="$work/hosted"
+  export IDRIS_LLVM_HOSTED="$work/hosted"
   export IDRIS_LLVM_RUNTIME_DIR="$work/hosted/runtime"
 elif [ "${1-}" = runtime ] || [ "${1-}" = metal-run ]; then
   export IDRIS_LLVM_RUNTIME_DIR="$dev_prefix/runtime"
@@ -75,7 +73,7 @@ fi
 # and pointer change, so an older writer cannot overwrite a newer result.
 exec 9< "$store"
 lock_directory 9 || { echo 'another build is publishing' >&2; exit 75; }
-[ "$(published)" = "$IDRIS_LLVM_PREVIOUS" ] ||
+[ "$(published)" = "$previous" ] ||
   { echo "a newer $product build was published" >&2; exit 75; }
 run=$(mktemp -d "$store/run.XXXXXXXX")
 "${mv_tool:?need coreutils mv}" -Tf "$work/hosted" "$run"
