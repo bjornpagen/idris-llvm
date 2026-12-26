@@ -160,62 +160,44 @@ record FieldDupInfo where
   fieldId    : UOpId
   fieldTy    : Ty
 
-asFieldNode : UOpNode -> Maybe (UOpId, Nat, Nat, Nat, Ty)
-asFieldNode n = case viewNode n of
-  (ty, [xId], InstField sid cid fidx) => Just (xId, sid, cid, fidx, ty)
-  _ => Nothing
+-- Only a retain can transfer. Keep the intervening reads with it until
+-- a barrier names the cell, instead of probing every projection's suffix.
+pendingUnpack : List UOpNode -> UOpNode -> Maybe UOpNode
+pendingUnpack rev n = case (n.instr, n.src) of
+  (InstDup, [_]) => Just n
+  _ => if not (isNil rev) && (n.op == OpField || floatingRecipe n) then Just n else Nothing
 
-asFieldNodeST : STMap UOpId s UOpNode -> UOpId -> ST s (Maybe (UOpId, Nat, Nat, Nat, Ty))
-asFieldNodeST nmap uid = map (>>= asFieldNode) (lookupNatMap nmap uid)
+plainIds : List UOpId -> List UOpNode -> List UOpId
+plainIds = foldl (\ids, n => n.nodeId :: ids)
 
-record UnpackPlan where
-  constructor MkUnpackPlan
-  preStmts  : List UOpId
-  fdups     : List FieldDupInfo
-  endUid    : UOpId
-  isReset   : Bool
-  tailStmts : List UOpId
-
-scanFusedUnpackST : STMap UOpId s UOpNode -> UOpId -> Nat -> Nat -> List UOpId ->
-                    List UOpId -> List FieldDupInfo -> ST s (Maybe UnpackPlan)
-scanFusedUnpackST _ _ _ _ [] _ _ = pure Nothing
-scanFusedUnpackST nmap xId sumId ctorId (sid :: rest) preRev fdupsRev = do
-  Just nd <- lookupNatMap nmap sid | Nothing => pure Nothing
-  let isEndReset = nd.instr == InstReset ReleaseFields && nd.src == [xId]
-      isEndDrop  = nd.instr == InstDrop DropFull && nd.src == [xId]
-  ifST (isEndReset || isEndDrop)
-    (pure (if isNil fdupsRev then Nothing
-           else Just (MkUnpackPlan (reverse preRev) (reverse fdupsRev) sid isEndReset rest))) $
-    case (nd.op, nd.src) of
-      (OpDup, [v]) =>
-        ifST (v == xId) (pure Nothing) $ do
-          mf <- asFieldNodeST nmap v
-          case mf of
-            Just (vx, vs, vc, vf, vty) =>
-              if vx == xId && vs == sumId && vc == ctorId && isManagedTy vty
-                then scanFusedUnpackST nmap xId sumId ctorId rest preRev (MkFieldDupInfo sid vf v vty :: fdupsRev)
-                else scanFusedUnpackST nmap xId sumId ctorId rest (sid :: preRev) fdupsRev
-            Nothing => scanFusedUnpackST nmap xId sumId ctorId rest (sid :: preRev) fdupsRev
-      _ =>
-        if nd.op == OpField || floatingRecipe nd
-          then scanFusedUnpackST nmap xId sumId ctorId rest (sid :: preRev) fdupsRev
-          else pure Nothing
-
-findUnpackCandidateST : FnCtx s -> List UOpId -> ST s (Maybe (UOpId, KnownTag, UnpackPlan))
-findUnpackCandidateST _ [] = pure Nothing
-findUnpackCandidateST fc stmts@(s0 :: _) = do
+findUnpackST : FnCtx s -> List UOpNode -> Maybe UOpNode ->
+               ST s (Maybe (UOpId, KnownTag, List UOpId, List FieldDupInfo, Bool))
+findUnpackST _ [] _ = pure Nothing
+findUnpackST _ _ Nothing = pure Nothing
+findUnpackST fc pending (Just stop) = do
+  let [x] = stop.src | _ => pure Nothing
+  let reset = stop.instr == InstReset ReleaseFields
+  True <- pure (reset || stop.instr == InstDrop DropFull) | False => pure Nothing
   let sc = fc.scratch
-  Just start <- lookupNatMap sc.nodeMap s0 | Nothing => pure Nothing
-  Just (xId, sumId, ctorId, _, _) <- (case asFieldNode start of
-    Just info => pure (Just info)
-    Nothing => case (start.op, start.src) of
-      (OpDup, [v]) => asFieldNodeST sc.nodeMap v
-      _            => pure Nothing)
+  Just kt <- inferKnownTagST fc.emit.mod.layouts sc.nodeMap sc.argMap sc.rgnMap fc.rgnCap.size stop.home x
     | Nothing => pure Nothing
-  Just kt <- inferKnownTagST fc.emit.mod.layouts sc.nodeMap sc.argMap sc.rgnMap fc.rgnCap.size start.home xId
-    | Nothing => pure Nothing
-  let True = kt.sumId == sumId && kt.ctorId == ctorId | False => pure Nothing
-  map (map (\p => (xId, kt, p))) (scanFusedUnpackST sc.nodeMap xId sumId ctorId stmts [] [])
+  (pre, ds) <- split x kt pending [] []
+  pure (if isNil ds then Nothing else Just (x, kt, pre, ds, reset))
+  where
+    -- A retain of the cell fences all earlier credits. Consing from
+    -- right to left restores the original order within both lists.
+    split : UOpId -> KnownTag -> List UOpNode -> List UOpId -> List FieldDupInfo ->
+            ST s (List UOpId, List FieldDupInfo)
+    split _ _ [] pre ds = pure (pre, ds)
+    split x kt rev@(n :: ns) pre ds = do
+      let keep = n.nodeId :: pre
+      let (InstDup, [v]) = (n.instr, n.src) | _ => split x kt ns keep ds
+      False <- pure (v == x) | True => pure (plainIds pre rev, ds)
+      Just field <- lookupNatMap fc.scratch.nodeMap v | Nothing => split x kt ns keep ds
+      let (ty, [p], InstField sid cid i) = viewNode field | _ => split x kt ns keep ds
+      if p == x && sid == kt.sumId && cid == kt.ctorId && isManagedTy ty
+        then split x kt ns pre (MkFieldDupInfo n.nodeId i v ty :: ds)
+        else split x kt ns keep ds
 
 repeatDup : EmitCtx s -> Nat -> LlvmVal -> Ty -> ST s ()
 repeatDup _   Z     _ _ = pure ()
@@ -412,14 +394,16 @@ mutual
               (emitExtCall ctx nd sym srcs >>= bindVal fc uid)
           _ => emitExtCall ctx nd sym srcs >>= bindVal fc uid
 
-  emitStmtsList : List RegionNode -> FnCtx s -> List UOpId -> List UOpId ->
+  emitStmtsList : List RegionNode -> FnCtx s -> List UOpNode -> List UOpId ->
                   RegionExit s -> ST s ()
-  emitStmtsList _ _ [] _ _ = pure ()
-  emitStmtsList _ _ _ [] _ = pure ()
-  emitStmtsList remRgns fc (_ :: step') stmts@(sid :: rest) retMode = do
+  emitStmtsList remRgns fc rev [] retMode = emitPlainStmts remRgns fc (plainIds [] rev) retMode
+  emitStmtsList remRgns fc rev (endUid :: rest) retMode = do
     let ctx = fc.emit
-    case !(findUnpackCandidateST fc stmts) of
-      Just (xId, kt, MkUnpackPlan preStmts fdups endUid isReset tailStmts) => do
+    current <- lookupNatMap fc.scratch.nodeMap endUid
+    let Nothing = current >>= pendingUnpack rev
+      | Just n => emitStmtsList remRgns fc (n :: rev) rest retMode
+    case !(findUnpackST fc rev current) of
+      Just (xId, kt, preStmts, fdups, isReset) => do
         let cl = kt.ctor
         emitPlainStmts remRgns fc preStmts retMode
         xVal  <- materializeVal fc xId
@@ -448,10 +432,8 @@ mutual
           (emitIfElseValue ctx isUniq "unpk" (onUniq >> pure xVal) (onShared >> pure nullPtr) >>= bindVal fc endUid)
           (emitIfElse ctx isUniq "unpk" onUniq onShared >> bindVal fc endUid unitVal)
         forEachST fdups (\fd => bindVal fc fd.dupId unitVal)
-        emitStmtsList remRgns fc step' tailStmts retMode
-      Nothing => do
-        emitNodeWith remRgns fc sid retMode
-        emitStmtsList remRgns fc step' rest retMode
+      Nothing => emitPlainStmts remRgns fc (plainIds [endUid] rev) retMode
+    emitStmtsList remRgns fc [] rest retMode
 
   emitPlainStmts : List RegionNode -> FnCtx s -> List UOpId ->
                    RegionExit s -> ST s ()
@@ -471,7 +453,7 @@ mutual
       Right items => runs [] items
     where
       flush : List UOpId -> ST s ()
-      flush us = emitStmtsList remRgns fc us us retMode
+      flush us = emitStmtsList remRgns fc [] us retMode
 
       runs : List UOpId -> List SpineItem -> ST s ()
       runs acc [] = flush (reverse acc)
