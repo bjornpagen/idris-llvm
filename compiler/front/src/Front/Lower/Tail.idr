@@ -555,8 +555,7 @@ mutual
         if isTrivialLazy tm then ok (LBDelayed (TForce fc LLazy tm), b0)
         else case tgt of
           TargetIOReturn innerTy => eagerIO innerTy
-          TargetSubIOReturn innerTy => eagerIO innerTy
-          _ => bindL (cb.cbLowerExpr fc lenv tm (TMemo (targetTy tgt)) b0) $ \(mUid, b1) => ok (LBEager mUid Nothing, b1)
+          TargetReturn _ => bindL (cb.cbLowerExpr fc lenv tm (TMemo (targetTy tgt)) b0) $ \(mUid, b1) => ok (LBEager mUid Nothing, b1)
     where
       eagerIO : Ty -> Core (Either FrontErr (LazyBranch vars, FnBuilder))
       eagerIO innerTy =
@@ -615,8 +614,6 @@ mutual
   lowerExecMode m cb fc lenv (As _ _ _ p) innerTy b0 = lowerExecMode m cb fc lenv p innerTy b0
   lowerExecMode DestTail _ fc _ (Erased _ Impossible) _ b0 = do
     st <- get LSt; ok (CrashAt CrashPremiseFalse (crashLoc st fc), b0)
-  lowerExecMode DestSubTail _ fc _ (Erased _ Impossible) _ b0 = do
-    st <- get LSt; ok (CrashAt CrashPremiseFalse (crashLoc st fc), b0)
   lowerExecMode m cb fc lenv tm innerTy b0 = case unwindApp tm of
     (Bind _ _ (Lam _ rig _ domTy) sc, a :: as) =>
       let restTm = foldl (\acc, x => App fc acc x) sc (map weaken as) in
@@ -655,9 +652,8 @@ mutual
           Just gdef <- lookupCtxtExact fullN defs.gamma | Nothing => fallback
           case gdef.definition of
             Builtin Crash => case m of
-              DestTail    => lowerCrashTail cb callFc lenv args b0
-              DestSubTail => lowerCrashTail cb callFc lenv args b0
-              DestExpr    => fallback
+              DestTail => lowerCrashTail cb callFc lenv args b0
+              DestExpr => fallback
             ExternDef ar => do
               -- Supply the action's World only for a bare PrimIO value.
               let actuals = if ar == S (length args) then args ++ [PrimVal callFc WorldVal] else args
@@ -708,9 +704,8 @@ mutual
 
       execIf : FC -> Term vars -> Term vars -> Term vars -> Core (Either FrontErr (CallOut m))
       execIf ifc c t f = case m of
-        DestTail    => lowerIfThenElse cb ifc c t f lenv (TargetIOReturn innerTy) b0
-        DestSubTail => lowerIfThenElse cb ifc c t f lenv (TargetSubIOReturn innerTy) b0
-        DestExpr    => case (unwrapDelayedArg t, unwrapDelayedArg f) of
+        DestTail => lowerIfThenElse cb ifc c t f lenv (TargetIOReturn innerTy) b0
+        DestExpr => case (unwrapDelayedArg t, unwrapDelayedArg f) of
           (Just ti, Just fi) =>
             bindL (lowerExpr cb ifc lenv c TBool b0) $ \(cUid, b1) =>
               execTwoArm DestExpr ifc lenv cUid TBool innerTy ti fi
@@ -797,7 +792,7 @@ mutual
 
   ||| Single unified value-position lowering for unit-state binds (`io_bind`,
   ||| `Prelude.IO.(>>=)`, `Linear.ST.stBind`) and `%inline` pure-action combinators
-  ||| into one outer unit-token closure whose body runs in `DestSubTail`.
+  ||| into one outer unit-token closure whose body runs in `DestTail`.
   ||| Preserves eager `io_pure`/`pureST` evaluation, syntactic-value `act` deferral,
   ||| and strict CBV for all non-value operands before closure creation.
   public export
@@ -816,7 +811,7 @@ mutual
                 Just xTm =>
                   bindL (cb.cbLowerExpr fc lenv xTm aTy b0) $ \(xUid, b1) =>
                     emitFusedBind fc h lenv k (VRuntime xUid aTy) b1 $ \innerEnv, b2 =>
-                      lowerExecMode DestSubTail cb fc innerEnv (App fc (Local fc Nothing 1 (Later First)) (Local fc Nothing 0 First)) h.retTy b2
+                      lowerExecMode DestTail cb fc innerEnv (App fc (Local fc Nothing 1 (Later First)) (Local fc Nothing 0 First)) h.retTy b2
                 Nothing =>
                   bindL (ensureClosHandle (RuntimeBinder TUnit Owned) aTy) $ \actH => do
                     bindL (if !(isSyntacticValue act)
@@ -826,7 +821,7 @@ mutual
                       emitFusedBind fc h lenv k actLV b1 $ \innerEnv, b2 =>
                         bindL (lowerExecMode DestExpr cb fc innerEnv (Local fc Nothing 0 First) aTy b2) $ \(xUid, b3) =>
                           let kEnv = LCons {x = MN (known Kx) 2} (VRuntime xUid aTy) innerEnv in
-                          lowerExecMode DestSubTail cb fc kEnv (App fc (Local fc Nothing 2 (Later (Later First))) (Local fc Nothing 0 First)) h.retTy b3
+                          lowerExecMode DestTail cb fc kEnv (App fc (Local fc Nothing 2 (Later (Later First))) (Local fc Nothing 0 First)) h.retTy b3
           Nothing => case gdef.definition of
             PMDef _ pmArgs body =>
               if isJust (rewriteKind fullN) then ok Nothing
@@ -835,7 +830,7 @@ mutual
                      (\finalEnv, rhsTm, b1 => do
                         source <- prepareStatic finalEnv rhsTm
                         enterUnitAction fc h (freeIndicesSet 0 source) finalEnv b1 $ \innerEnv, b2 =>
-                          withInlineCallSite fc gdef (lowerExecMode DestSubTail cb fc innerEnv source h.retTy b2))
+                          withInlineCallSite fc gdef (lowerExecMode DestTail cb fc innerEnv source h.retTy b2))
             _ => ok Nothing
 
   lowerShortCircuitBool : LowerCallbacks -> FC -> Bool -> Term vars -> Term vars -> LocalEnv vars ->
@@ -921,7 +916,6 @@ mutual
                (UOpId -> LocalEnv vars -> Term vars -> Term vars -> LowerTarget -> FnBuilder -> Core (Either FrontErr RegionEnd)) ->
                FnBuilder -> LowerM (CallOut m)
   execTwoArm DestTail _ lenv u _ innerTy a b build b1 = build u lenv a b (TargetIOReturn innerTy) b1
-  execTwoArm DestSubTail _ lenv u _ innerTy a b build b1 = build u lenv a b (TargetSubIOReturn innerTy) b1
   execTwoArm DestExpr fc lenv u scrutTy innerTy a b build b1 = do
     sa <- prepareStatic lenv a
     sb <- prepareStatic lenv b
@@ -941,8 +935,6 @@ mutual
               FnBuilder -> LowerM RegionEnd
   lowerTail cb fc lenv tm (TargetIOReturn innerTy) b0 =
     lowerExecMode DestTail cb fc lenv tm innerTy b0
-  lowerTail cb fc lenv tm (TargetSubIOReturn innerTy) b0 =
-    lowerExecMode DestSubTail cb fc lenv tm innerTy b0
   lowerTail cb fc lenv (Bind _ x (Let _ rig val ty) sc) tgt b0 =
     lowerLet cb fc lenv x rig val ty sc (targetTy tgt) b0 YieldValue (\env, b1 => lowerTail cb fc env sc tgt b1)
   lowerTail cb fc lenv (Bind _ x (PLet _ rig val ty) sc) tgt b0 =
@@ -966,9 +958,8 @@ mutual
           known  = classifyKnownFn fullN
           lowerCall : Core (Either FrontErr RegionEnd)
           lowerCall = case tgt of
-            TargetReturn retTy    => lowerResolvedFuncApp DestTail cb fc rfc fullN known args lenv retTy b0
-            TargetSubReturn retTy => lowerResolvedFuncApp DestSubTail cb fc rfc fullN known args lenv retTy b0
-            _                     => fallbackExpr
+            TargetReturn retTy => lowerResolvedFuncApp DestTail cb fc rfc fullN known args lenv retTy b0
+            TargetIOReturn _   => fallbackExpr
           twoCtor : Bool -> List (Term vars) -> Term vars -> Term vars -> Term vars -> Core (Either FrontErr RegionEnd)
           twoCtor isEither pre l r scrut = matchTwoCtorControl isEither cb callFc fullN pre l r scrut lenv b0 lowerCall $
             \_, mL, c1, t1, aIn, bIn, u, b1 => emitTwoCtorSwitch cb callFc mL c1 t1 aIn bIn u lenv tgt b1

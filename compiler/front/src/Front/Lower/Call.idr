@@ -582,21 +582,19 @@ suppliedResult cb fc lenv evaluate tyTm value extra expTy b0 =
   bindL (applyClosureArgs cb fc lenv u source extra paid) $ \(v, ty, done) =>
     coerceUnionVal fc v ty expTy done
 
-||| Unboxed call destination unifying expression, tail, and sub-region lowering.
+||| Whether a call gives a value to go on with or ends its region.
 public export
-data CallDest = DestExpr | DestTail | DestSubTail
+data CallDest = DestExpr | DestTail
 
 public export total
 CallOut : CallDest -> Type
-CallOut DestExpr    = (UOpId, FnBuilder)
-CallOut DestTail    = RegionEnd
-CallOut DestSubTail = RegionEnd
+CallOut DestExpr = (UOpId, FnBuilder)
+CallOut DestTail = RegionEnd
 
 public export total
 liftCallOut : (m : CallDest) -> (UOpId, FnBuilder) -> CallOut m
-liftCallOut DestExpr    r      = r
-liftCallOut DestTail    (u, b) = (YieldValue u, b)
-liftCallOut DestSubTail (u, b) = (YieldValue u, b)
+liftCallOut DestExpr r      = r
+liftCallOut DestTail (u, b) = (YieldValue u, b)
 
 isVoidTy : Ty -> LowerM Bool
 isVoidTy (TSum sid) = bindL (lookupSumInfo sid) $ \mSi => ok (maybe False (isNil . (.ctors)) mSi)
@@ -611,55 +609,39 @@ voidTail expTy crashFc evalUnit regular =
 
 voidOrElse : (m : CallDest) -> Ty -> FC -> Core (Either FrontErr (UOpId, FnBuilder)) ->
              Core (Either FrontErr (CallOut m)) -> LowerM (CallOut m)
-voidOrElse DestExpr    _     _       _        regular = regular
-voidOrElse DestTail    expTy crashFc evalUnit regular = voidTail expTy crashFc evalUnit regular
-voidOrElse DestSubTail expTy crashFc evalUnit regular = voidTail expTy crashFc evalUnit regular
+voidOrElse DestExpr _     _       _        regular = regular
+voidOrElse DestTail expTy crashFc evalUnit regular = voidTail expTy crashFc evalUnit regular
 
 export
 lowerAtDest : (m : CallDest) -> LowerCallbacks -> FC -> LocalEnv ws -> Term ws -> Ty ->
               FnBuilder -> LowerM (CallOut m)
-lowerAtDest DestExpr    cb fc env tm ty b = cb.cbLowerExpr fc env tm ty b
-lowerAtDest DestTail    cb fc env tm ty b = cb.cbLowerTail fc env tm (TargetReturn ty) b
-lowerAtDest DestSubTail cb fc env tm ty b = cb.cbLowerTail fc env tm (TargetSubReturn ty) b
+lowerAtDest DestExpr cb fc env tm ty b = cb.cbLowerExpr fc env tm ty b
+lowerAtDest DestTail cb fc env tm ty b = cb.cbLowerTail fc env tm (TargetReturn ty) b
 
 lowerExecAtDest : (m : CallDest) -> LowerCallbacks -> FC -> LocalEnv vars ->
                   Term vars -> Term vars -> List (Term vars) -> Ty -> FnBuilder -> LowerM (CallOut m)
 lowerExecAtDest m cb fc lenv tyTm actTm extra expTy b =
   let runSup = suppliedResult cb fc lenv (cb.cbLowerExecIO fc lenv) tyTm actTm extra expTy b
-      runTail : LowerTarget -> Core (Either FrontErr RegionEnd)
-      runTail ioTgt = case extra of
+      runTail : Core (Either FrontErr RegionEnd)
+      runTail = case extra of
         [] => bindL (lowerTypeTerm fc (substStaticEnv lenv tyTm)) $ \aTy =>
-                if aTy == expTy then cb.cbLowerTail fc lenv actTm ioTgt b
+                if aTy == expTy then cb.cbLowerTail fc lenv actTm (TargetIOReturn expTy) b
                 else map (liftCallOut DestTail) <$> runSup
         _  => map (liftCallOut DestTail) <$> runSup
   in case m of
-       DestExpr    => runSup
-       DestTail    => runTail (TargetIOReturn expTy)
-       DestSubTail => runTail (TargetSubIOReturn expTy)
+       DestExpr => runSup
+       DestTail => runTail
 
 data TailCompat : (m : CallDest) -> (0 fnRet, expTy : Ty) -> Type where
   DirectTail  : (0 same : fnRet = expTy) -> TailCompat DestTail fnRet expTy
   CoerceValue : TailCompat m fnRet expTy
 
 total
-tailCompat : (m : CallDest) -> (fnRet, expTy : Ty) -> TailCompat m fnRet expTy
-tailCompat DestTail fnRet expTy = case decEqTy fnRet expTy of
-  Yes eq => DirectTail eq
-  No _   => CoerceValue
-tailCompat _ _ _ = CoerceValue
-
-total
-0 mismatchedTailCoerces : (ret, exp : Ty) -> (0 neq : Not (ret = exp)) ->
-                          tailCompat DestTail ret exp = CoerceValue
-mismatchedTailCoerces ret exp neq with (decEqTy ret exp)
-  _ | Yes eq = absurd (neq eq)
-  _ | No _   = Refl
-
-total
-0 nonTailCoerces : (ret, exp : Ty) ->
-                   (tailCompat DestExpr ret exp = CoerceValue,
-                    tailCompat DestSubTail ret exp = CoerceValue)
-nonTailCoerces _ _ = (Refl, Refl)
+tailCompat : (m : CallDest) -> FnBuilder -> (fnRet, expTy : Ty) -> TailCompat m fnRet expTy
+tailCompat DestExpr _ _ _ = CoerceValue
+tailCompat DestTail b fnRet expTy = case decEqTy fnRet expTy of
+  Yes same => if returnsFromFn b then DirectTail same else CoerceValue
+  No _     => CoerceValue
 
 data CallArity : (0 ar : Nat) -> (0 xs : List a) -> Type where
   UnderApp : (0 short : LT (length xs) ar) -> CallArity ar xs
@@ -681,7 +663,7 @@ classifyArity (S k) (x :: xs) = case classifyArity k xs of
 
 export
 finishCallDest : (m : CallDest) -> FC -> FnInfo -> List UOpId -> Ty -> FnBuilder -> LowerM (CallOut m)
-finishCallDest m callFc fnInfo aUids expRet b1 = case tailCompat m fnInfo.retTy expRet of
+finishCallDest m callFc fnInfo aUids expRet b1 = case tailCompat m b1 fnInfo.retTy expRet of
   DirectTail _ => ok (TailTo fnInfo aUids, b1)
   CoerceValue  =>
     bindL (pure (emitCall (fcToLoc callFc) fnInfo aUids b1)) $ \(rUid, b2) =>
@@ -732,9 +714,8 @@ lowerPrimAppMode m cb fc fullN {arity} pfn args lenv expTy b0 = case pfn of
                  _ => lowerPartialApp cb fc Func fullN arity args lenv tgtTy b0
            in voidOrElse m expTy fc (run TUnit) (map (liftCallOut m) <$> run expTy)
   Crash => case m of
-    DestExpr    => failE (refuse RefUnsupported fc "prim__crash in non-tail position" "place prim__crash in tail position")
-    DestTail    => lowerCrashTail cb fc lenv args b0
-    DestSubTail => lowerCrashTail cb fc lenv args b0
+    DestExpr => failE (refuse RefUnsupported fc "prim__crash in non-tail position" "place prim__crash in tail position")
+    DestTail => lowerCrashTail cb fc lenv args b0
   _ => map (liftCallOut m) <$>
     if length args < arity
       then lowerPartialApp cb fc Func fullN arity args lenv expTy b0
@@ -1018,7 +999,7 @@ lowerMonoCall m cb fc fullN gdef flavor callArgs extraArgs params rtTerms lenv e
           ignore (cb.cbRecordPureCall resUid fullN callArgs sArgs lenv aUids fnInfo.retTy b2)
         applyAndCoerce m cb fc lenv resUid fnInfo.retTy extraArgs expTy b2
   in case (isNil extraArgs, flavor) of
-    (True, OrdinaryCall) => case tailCompat m fnInfo.retTy expTy of
+    (True, OrdinaryCall) => case tailCompat m raw fnInfo.retTy expTy of
       DirectTail Refl =>
         bindL (cb.cbTryRewriteTail fc fullN callArgs sArgs lenv aUids fnInfo.retTy raw) $ \case
           Just end => ok end
@@ -1063,8 +1044,8 @@ lowerRewriteApp m cb fc fullN gdef ar rwK callArgs extraArgs lenv expTy b0 = do
                      applyAndCoerce m cb fc lenv trUid dstTy extraArgs expTy b2
     _ => callRwMono
 
-||| Single resolved function-application lowerer shared by expression (`DestExpr`),
-||| tail (`DestTail`), and sub-region (`DestSubTail`) lowering.
+||| Single resolved function-application lowerer shared by expression (`DestExpr`)
+||| and tail (`DestTail`) lowering.
 export
 lowerResolvedFuncApp : (m : CallDest) -> LowerCallbacks -> FC -> FC -> Name -> Maybe KnownFn ->
                        List (Term vars) -> LocalEnv vars -> Ty -> FnBuilder -> LowerM (CallOut m)

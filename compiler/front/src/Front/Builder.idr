@@ -788,12 +788,23 @@ emitMemoForce loc thunk b = do
   let (u, next) = emitStmt (InstMemoForce loc) ty [thunk] b
   pure (u, ty, next)
 
+||| Whether leaving this region returns from the function. The body of a closure, a
+||| thunk or an array yields to its own reader instead.
+export
+returnsFromFn : FnBuilder -> Bool
+returnsFromFn b = go b.parents
+  where
+    go : Parents -> Bool
+    go AtRoot = True
+    go (InSub Arm _ outer) = go outer
+    go (InSub (LambdaBody _ _) _ _) = False
+    go (InSub (MemoBody _ _) _ _) = False
+    go (InSub (ArrayBody _) _ _) = False
+
 public export
-data LowerTarget = TargetReturn Ty | TargetSubReturn Ty | TargetIOReturn Ty | TargetSubIOReturn Ty
+data LowerTarget = TargetReturn Ty | TargetIOReturn Ty
 
 public export
 targetTy : LowerTarget -> Ty
 targetTy (TargetReturn t) = t
-targetTy (TargetSubReturn t) = t
 targetTy (TargetIOReturn t) = t
-targetTy (TargetSubIOReturn t) = t
