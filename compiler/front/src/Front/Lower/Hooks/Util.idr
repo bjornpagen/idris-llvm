@@ -37,18 +37,6 @@ import UOp.Types
 
 %default covering
 
-public export total
-regionErrToFront : RegionError -> FrontErr
-regionErrToFront err = ErrIO ("internal builder error: " ++ show err)
-
-public export total
-finishSubE : RegionEnd -> Either FrontErr (RegionId, FnBuilder)
-finishSubE end = either (Left . regionErrToFront) Right (finishSubRegion end)
-
-public export total
-finishRootE : RegionEnd -> Either FrontErr FnGraph
-finishRootE end = either (Left . regionErrToFront) Right (finishRoot end)
-
 ||| Pair a length-indexed vector of descriptors with a runtime list once at a boundary.
 public export total
 zipVectList : {0 n : Nat} -> Vect n a -> List b -> Maybe (Vect n b)

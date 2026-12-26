@@ -45,11 +45,11 @@ data RepReject
   | RejUntrustedFamily Name
   | RejBadCtorTag Name Int Int
   | RejRetainedIndex Name
-  | RejBadCtorTelescope Name String
+  | RejBadCtorTelescope Name
   | RejOwnershipMismatch Name
   | RejNonErasedMotive Name
-  | RejBadElimBody Name String
-  | RejStrictnessMismatch Name String
+  | RejBadElimBody Name
+  | RejStrictnessMismatch Name
   | RejNonDescendingRec Name
   | RejAmbiguousRealization Name Name
   | RejMissingCarrier Name
@@ -61,11 +61,12 @@ Show RepReject where
   show (RejUntrustedFamily n) = "declaration " ++ show n ++ " failed transitive totality/positivity audit"
   show (RejBadCtorTag n got exp) = "constructor " ++ show n ++ " has tag " ++ show got ++ ", required " ++ show exp
   show (RejRetainedIndex n) = "constructor " ++ show n ++ " retains runtime Nat index"
-  show (RejBadCtorTelescope n why) = "constructor " ++ show n ++ " telescope invalid: " ++ why
+  show (RejBadCtorTelescope n) = "constructor " ++ show n ++ " requires runtime head then tail"
   show (RejOwnershipMismatch n) = "constructor " ++ show n ++ " requires linear ownership incompatible with Owned carrier"
   show (RejNonErasedMotive n) = "eliminator " ++ show n ++ " does not erase its motive"
-  show (RejBadElimBody n why) = "eliminator " ++ show n ++ " violates beta law: " ++ why
-  show (RejStrictnessMismatch n why) = "eliminator " ++ show n ++ " violates strictness law: " ++ why
+  show (RejBadElimBody n) = "eliminator " ++ show n ++ " is not the fold of its family, which matches the sequence directly, returns the base"
+                              ++ " method, and applies the step to head, tail and a self-call with the same motive and methods"
+  show (RejStrictnessMismatch n) = "eliminator " ++ show n ++ " delays its self-call where its step does not, or the reverse"
   show (RejNonDescendingRec n) = "eliminator " ++ show n ++ " fails strict structural descent"
   show (RejAmbiguousRealization a b) = "ambiguous sequence realizations: " ++ show a ++ " and " ++ show b
   show (RejMissingCarrier n) = "verified List carrier unavailable for " ++ show n
@@ -223,7 +224,7 @@ stepCase f n erased = go 0 Nothing Nothing Nothing Nothing Nothing
       Just $ case err of
         Just e => Left e
         Nothing => if h > t || NatSet.elem h erased || NatSet.elem t erased
-                     then Left (RejBadCtorTelescope n "requires runtime head then tail")
+                     then Left (RejBadCtorTelescope n)
                      else Right (MkConsShape n 4 i h t)
     go _ _ _ _ _ _ _ = Nothing
 
@@ -279,7 +280,7 @@ methods ns f = do
     scan : Defs -> List Name -> List (Name, GlobalDef, ClosedTerm) -> Core (List (Name, GlobalDef, ClosedTerm))
     scan _ [] acc = pure (reverse acc)
     scan defs (n :: rest) acc = do
-      Just gd <- lookupCtxtExact n defs.gamma | Nothing => throw (GenericMsg EmptyFC ("missing declaration " ++ show n))
+      Just gd <- lookupCtxtExact n defs.gamma | Nothing => throw (UndefinedName EmptyFC n)
       (PMDef {}, OwnDefinition) <- pure (gd.definition, gd.belongsTo) | _ => scan defs rest acc
       ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
       scan defs rest (if motive 0 [] ty then (n,gd,ty) :: acc else acc)
@@ -345,18 +346,18 @@ classifyElimTelescope fam nilCon consCon fnName = go 0 Nothing Nothing Nothing N
 
 -- Shared strict two-branch constructor CaseTree verifier (no lets, defaults, or swapped tags).
 matchTwoCtorCase : {auto c : Ref Ctxt Defs} -> {0 pmArgs : Scope} ->
-                   Body pmArgs -> Nat -> Name -> ConsShape -> (String -> e) ->
+                   Body pmArgs -> Nat -> Name -> ConsShape -> e ->
                    ({0 vs : Scope} -> Nat -> Term vs -> Either e ()) ->
                    ({0 vs : Scope} -> Nat -> Nat -> Nat -> Term vs -> Either e ()) -> Core (Either e ())
-matchTwoCtorCase body scrutPos nilCon shape mkErr checkNil checkCons =
+matchTwoCtorCase body scrutPos nilCon shape wrong checkNil checkCons =
   walkTree body $ \leaf, tree => case tree of
     Case idx _ _ [a1, a2] =>
-      if idx /= scrutPos then pure (Left (mkErr "does not scrutinize sequence parameter directly"))
+      if idx /= scrutPos then pure (Left wrong)
       else do
         Right r1 <- checkAlt leaf a1 | Left err => pure (Left err)
         Right r2 <- checkAlt leaf a2 | Left err => pure (Left err)
-        pure (if r1 /= r2 then Right () else Left (mkErr "duplicate constructor branch"))
-    _ => pure (Left (mkErr "body must be a direct 2-branch constructor case without lets or defaults"))
+        pure (if r1 /= r2 then Right () else Left wrong)
+    _ => pure (Left wrong)
   where
     checkAlt : {0 t : Scoped} -> {0 vs : Scope} -> Leaves t -> CaseAlt' t vs -> Core (Either e Int)
     checkAlt leaf (ConCase cn tag cargs (STerm _ rhs)) = do
@@ -367,40 +368,39 @@ matchTwoCtorCase body scrutPos nilCon shape mkErr checkNil checkCons =
         if fullC == nilCon && tag == 0 then checkNil nCargs rtm
         else if fullC == shape.ctorName && tag == 1 && nCargs == shape.ctorArity
           then checkCons nCargs shape.headPos shape.tailPos rtm
-        else Left (mkErr ("unexpected constructor or swapped tag in arm: " ++ show fullC))
-    checkAlt _ _ = pure (Left (mkErr "non-constructor or nested case arm forbidden"))
+        else Left wrong
+    checkAlt _ _ = pure (Left wrong)
 
 -- No default, let, hidden recursion or change to the motive/methods.
 verifyElimBody : {auto c : Ref Ctxt Defs} -> Name -> ConsShape -> ElimSig -> GlobalDef -> Core (Either RepReject ())
 verifyElimBody z s sig gd = do
-  PMDef _ args body <- pure gd.definition | _ => pure (Left (bad "expected a pattern definition"))
-  True <- pure (length args == sig.totalArgs) | False => pure (Left (bad "wrong arity"))
+  PMDef _ args body <- pure gd.definition | _ => pure (Left bad)
+  True <- pure (length args == sig.totalArgs) | False => pure (Left bad)
   matchTwoCtorCase body sig.scrutPos z s bad
-    (\n,t => if isLocalIdx (n + sig.zPos) t then Right () else Left (bad "expected base method")) step
+    (\n,t => if isLocalIdx (n + sig.zPos) t then Right () else Left bad) step
   where
-    bad : String -> RepReject
+    bad : RepReject
     bad = RejBadElimBody sig.elimName
 
     recur : Nat -> Nat -> Term vs -> Either RepReject ()
     recur n t tm = do
-      (Ref _ Func fn, args) <- pure (unwindApp (stripWrap tm)) | _ => Left (bad "expected direct self-call")
-      True <- pure (fn == sig.elimName && length args == sig.totalArgs) | False => Left (bad "wrong callee or arity")
+      (Ref _ Func fn, args) <- pure (unwindApp (stripWrap tm)) | _ => Left bad
+      True <- pure (fn == sig.elimName && length args == sig.totalArgs) | False => Left bad
       True <- pure (maybe False (isLocalIdx t) (getAt sig.scrutPos args)) | False => Left (RejNonDescendingRec fn)
       if all (\i => maybe False (isEtaLocalIdx (n + i)) (getAt i args)) [sig.pPos,sig.zPos,sig.sPos]
-        then Right () else Left (bad "recursive call alters motive or methods")
+        then Right () else Left bad
 
     step : {0 vs : Scope} -> Nat -> Nat -> Nat -> Term vs -> Either RepReject ()
     step n h t tm = do
-      (f,_ :: x :: xs :: rest) <- pure (unwindApp (stripWrap tm)) | _ => Left (bad "expected direct step application")
-      True <- pure (isLocalIdx (n + sig.sPos) f && isLocalIdx h x && isLocalIdx t xs)
-        | False => Left (bad "step must receive head then tail")
+      (f,_ :: x :: xs :: rest) <- pure (unwindApp (stripWrap tm)) | _ => Left bad
+      True <- pure (isLocalIdx (n + sig.sPos) f && isLocalIdx h x && isLocalIdx t xs) | False => Left bad
       case (sig.stepKind, map stripWrap rest) of
         (OneLayerCase, []) => Right ()
         (InductiveDelayed, [TDelay _ _ _ ih]) => recur n t ih
-        (InductiveStrict, [TDelay {}]) => Left (RejStrictnessMismatch sig.elimName "unexpected delay")
+        (InductiveStrict, [TDelay {}]) => Left (RejStrictnessMismatch sig.elimName)
         (InductiveStrict, [ih]) => recur n t ih
-        (InductiveDelayed, [_]) => Left (RejStrictnessMismatch sig.elimName "expected delay")
-        _ => Left (bad "step application arity mismatch")
+        (InductiveDelayed, [_]) => Left (RejStrictnessMismatch sig.elimName)
+        _ => Left bad
 
 export
 discoverSequenceRep : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
@@ -431,7 +431,7 @@ discoverSequenceRep raw = do
   Right shape <- pure step | Left err => pure (Left err)
   Just (Right e) <- pure (classifyElimTelescope f z shape n sig)
     | Just (Left err) => pure (Left err)
-    | Nothing => pure (Left (RejBadElimBody n "invalid motive, methods or argument order"))
+    | Nothing => pure (Left (RejBadElimBody n))
   Right () <- verifyElimBody z shape e elim | Left err => pure (Left err)
   Right l <- verifyListCarrier f | Left err => pure (Left err)
   -- Without a proof the family keeps its own layout: the program is still legal.
@@ -562,7 +562,7 @@ tryCarrierIdentityCall fn gd actuals = do
         FromCarrier => run carrier.carrierNil carrier.carrierCons nilS consS
       where
         run : Name -> ConsShape -> Name -> ConsShape -> Core (Either () ())
-        run srcNil srcCons dstNil dstCons = matchTwoCtorCase body scIdx srcNil srcCons (const ())
+        run srcNil srcCons dstNil dstCons = matchTwoCtorCase body scIdx srcNil srcCons ()
           (\_, rhs => case unwindApp (stripWrap rhs) of
             (Ref _ (DataCon 0 _) cn, _) => if cn == dstNil then Right () else Left ()
             _ => Left ())

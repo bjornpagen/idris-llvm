@@ -174,7 +174,7 @@ mutual
                  update LSt { fnMap $= StringMap.insert key (SpecResolved info) . (if changing then id else StringMap.delete building)
                             , fnGraphs $= IntMap.insert (cast fnIdx) fg }
                  ok info
-          _ => failE (ErrIO ("internal sum transport parameter mismatch in " ++ mangled))
+          _ => failE (ErrInternal mangled Misfit)
 
   ||| Structural representation transport for `rewrite__impl` and `replace` when
   ||| source and destination types differ in physical layout (e.g. `Fin 6 -> Fin 1`,
@@ -225,7 +225,7 @@ mutual
                 Right (forced, _, b2) <- pure (emitMemoForce (crashLoc st fc) capU b1) | Left err => failE err
                 bindL (coerceTransport fc untrusted forced sInTm srcInner dInTm dstInner b2) $ \(res', b3) =>
                   pure (finishBody loc (YieldValue res', b3))
-              _ => failE (ErrIO "internal memo transport capture mismatch")
+              (_, b1) => failE (ErrInternal (builderFnName b1) Misfit)
           _ => failOrCrash ("cannot transport " ++ show srcTy ++ " to " ++ show dstTy) "ensure rewritten types have compatible representations"
     where
       failOrCrash : String -> String -> Core (Either FrontErr (UOpId, FnBuilder))

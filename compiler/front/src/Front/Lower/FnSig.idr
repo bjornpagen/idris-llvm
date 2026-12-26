@@ -58,7 +58,7 @@ lowerRtArgList _ _ [] [] b = ok ([], b)
 lowerRtArgList cb fc (arg :: args) (ty :: tys) b =
   bindL (case arg of RtVal u => ok (u, b); RtExpr env tm => cb.cbLowerExpr fc env tm ty b) $ \(u, next) =>
     map (map (mapFst (u ::))) (lowerRtArgList cb fc args tys next)
-lowerRtArgList _ _ _ _ _ = failE (ErrIO "internal argument count mismatch")
+lowerRtArgList _ _ _ _ b = failE (ErrInternal (builderFnName b) Misfit)
 
 -- Each source parameter consumes zero, one, or a whole environment of
 -- runtime arguments. Only an explicitly erased parameter can become VErased.

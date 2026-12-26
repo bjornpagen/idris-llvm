@@ -135,7 +135,7 @@ mutual
       Just params <- expandErasedStaticArgs fn erasedSArgs
         | Nothing => ok Nothing
       map Just <$> ensureFnMode rw False fc fn (Just params) LNil [])
-    (\_, cn, wantTy => case wantTy of
+    (\fc, cn, wantTy => case wantTy of
       TSum sid => do
         st <- get LSt
         case lookup (cast sid) st.sumInfos of
@@ -146,7 +146,8 @@ mutual
               Right (Just (rep, role)) =>
                 let (cName, _, _) = sequenceCtorSpec rep role in
                 ok (find (\ci => ci.ctorName == cName && not ci.isImpossible) sinfo.ctors)
-              _ => ok Nothing
+              Right Nothing => ok Nothing
+              Left err => failE (refuseSequenceRep fc err)
       _ => ok Nothing)
 
   cbs : Ref RW RewriteSession -> LowerCallbacks
@@ -241,8 +242,8 @@ mutual
                           " parameters=" ++ show pmArgs ++ " runtime=" ++ show rtParams ++ " at " ++ show fc))
                       rejectSpec key err
                     Right term@(_, builder) => do
-                      case finishRoot term of
-                        Left berr => rejectSpec key (ErrIO ("internal builder error in " ++ info.mangledName ++ ": " ++ show berr))
+                      case finishRootE term of
+                        Left err => rejectSpec key err
                         Right fg  => do
                           st3 <- get LSt
                           let keep = st3.actionFlows
@@ -267,7 +268,7 @@ mutual
   lowerPolySite rw key site mems = do
     let info = site.function
     let (polyUid :: rtUids, b0) = initFnBuilder info.mangledName info.paramTys info.retTy
-      | _ => failE (ErrIO ("missing closure argument for " ++ info.mangledName))
+      | _ => failE (ErrInternal info.mangledName Misfit)
     Right (tagUid, b1) <- pure (emitTag (fcToLoc site.paFc) polyUid b0) | Left err => failE err
     st0 <- get LSt
     put LSt ({ polySites $= insert key ({ paDoneCnt := length mems } site) } st0)
@@ -387,7 +388,7 @@ checkMutableCycles entry fc sumInfos fns = do
         collect : SortedMap UOpId Ty -> SortedSet UOpId -> Captures -> UOpNode -> Either FrontErr Captures
         collect tys closed acc nd = do
           Just fields <- pure (traverse (\u => SortedMap.lookup u tys) nd.src)
-            | Nothing => Left (ErrIO ("unknown capture in " ++ fg.fnName))
+            | Nothing => Left (ErrInternal fg.fnName Misfit)
           case (nd.instr, nd.ty) of
             (InstCon s k FreshCell, TSum _) =>
               let direct = all (\(u,t) => not (closureField t) || Seen.contains u closed) (zip nd.src fields)
@@ -396,10 +397,10 @@ checkMutableCycles entry fc sumInfos fns = do
             (InstExtCall {}, _) => Right ({ closed := Nothing } acc)
             (InstReuse {}, _) => Right ({ closed := Nothing } acc)
             (InstLambda cid _, TClosure sig) =>
-              if cid /= sig then Left (ErrIO ("wrong closure signature in " ++ fg.fnName))
+              if cid /= sig then Left (ErrInternal fg.fnName Misfit)
               else Right (hold nd.ty fields acc)
             (InstMemoDelay _ _, TMemo _) => Right (hold nd.ty fields acc)
-            _ => Left (ErrIO ("invalid environment type in " ++ fg.fnName))
+            _ => Left (ErrInternal fg.fnName Misfit)
 
     parts : Ty -> List Ty
     parts (TIORef e) = [e]
@@ -472,7 +473,7 @@ resultGroups _ ty = ok ([], ty)
 
 finishExport : FC -> List ClosHandle -> UOpId -> List UOpId -> FnBuilder -> LowerM FnGraph
 finishExport _ [] value [] b = finishRootM (YieldValue value, b)
-finishExport _ [] _ _ _ = failE (ErrIO "unused library parameters")
+finishExport _ [] _ _ b = failE (ErrInternal (builderFnName b) Misfit)
 finishExport fc (h :: rest) value args b =
   let (xs, more) = splitAt (length h.argParams) args in
   bindL (emitApplyHandleM fc h value xs b) $ \(next, b1) =>
@@ -507,7 +508,7 @@ lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
 lowerModule entry mainMod doTrace rewriteRules imports = do
   defs <- get Ctxt
   Just buf <- coreLift (newBuffer 8)
-    | Nothing => failE (ErrIO "failed to allocate 8-byte float conversion buffer")
+    | Nothing => failE (ErrInternal (show mainMod) (NoSpace 8))
   foundMain <- case entry of
     Library name _ => findMain defs [name]
     Program => do
@@ -542,7 +543,7 @@ lowerModule entry mainMod doTrace rewriteRules imports = do
         do
           stFin <- get LSt
           Just signatures <- pure (closureSignatures stFin.closTable)
-            | Nothing => failE (ErrIO "closure registry lost its declaration order")
+            | Nothing => failE (ErrInternal root Misfit)
           let allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values stFin.sumInfos)
               allFns  = attribute (concat (values stFin.premiseSites)) (values stFin.fnGraphs ++ wrappers)
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")

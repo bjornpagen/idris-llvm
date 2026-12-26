@@ -652,7 +652,7 @@ main = do
      Delay (mapFst show runDivConstSuite),
      Delay (mapFst show runTailTrmcSuite),
      Delay runScheduleTestSuite,
-     Delay (sequence runContractSuite),
+     Delay (mapFst show (sequence runContractSuite)),
      Delay runDequantSimSuite,
      Delay runRouterSimSuite,
      Delay runPtxContractSuite,

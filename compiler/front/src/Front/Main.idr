@@ -221,15 +221,15 @@ checkInterface cfg inputs input = do
     Right bytes <- coreLift (readSource []) | Left err => throw (FileErr input err)
     (contract, dependencies) <- loadContract origin input bytes
     let (_, gd) = head (roots contract)
+    audited <- auditSource origin gd >>= either (pure . Left) (const (auditAfterLower origin gd))
     -- Audit errors carry a location in the text but no editor span.
-    Right () <- auditSource origin gd | Left err => throw (GenericMsg EmptyFC (formatFrontErr err))
-    Right () <- auditAfterLower origin gd | Left err => throw (GenericMsg EmptyFC (formatFrontErr err))
-    send (renderContract (Editor dependencies) contract)
-    pure (Right ()))
+    send (case audited of
+            Left err => diagnostic origin EmptyFC (formatFrontErr err)
+            Right () => renderContract (Editor dependencies) contract)
+    pure audited)
     (\err => do
-      msg <- Idris.Error.errorText err
-      send (diagnostic origin (fromMaybe EmptyFC (getErrorLoc err)) msg)
-      pure (Left (ErrIO msg)))
+      send (diagnostic origin (fromMaybe EmptyFC (getErrorLoc err)) !(Idris.Error.errorText err))
+      Left <$> errorToRefusal cfg err)
 
 checkProduct : SourceProduct -> SourceProduct -> String -> Either FrontErr ()
 checkProduct PublicLibrary MainProgram path =
@@ -249,6 +249,18 @@ endSpan TracerOff _ _ _ _ = pure ()
 endSpan tr name cat detail t0 = do
   t1 <- coreLift nowMicros
   coreLift (recordSpanUs tr name cat t0 t1 detail)
+
+lowerSource : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> TimeTracer -> SourceOptions -> Bool ->
+              (inputs : BuildInputs) -> Entry -> ImageKind -> ModuleIdent -> String -> Core (Either FrontErr (SourceGraph inputs.leaves))
+lowerSource tracer cfg optimize inputs entry image mainMod path = do
+  tLow <- beginSpan tracer
+  Right mod <- lowerModule entry mainMod cfg.traceLower (if optimize then cfg.rewriteRules else []) inputs.leaves
+    | Left err => pure (Left err)
+  endSpan tracer "front.lower" "front" [] tLow
+  tAdm <- beginSpan tracer
+  let admitted = admitSource inputs.leaves image path mod
+  endSpan tracer "front.admit" "front" [("fns", show (length mod.fns))] tAdm
+  pure (mapFst (ErrInternal (show mainMod) . Unadmitted) admitted)
 
 compileFile : TimeTracer -> SourceOptions -> Bool -> (inputs : BuildInputs) -> SourceProduct -> String -> String ->
               Core (Either FrontErr (SourceGraph inputs.leaves))
@@ -273,16 +285,7 @@ compileFile tracer cfg optimize inputs product inputPath buildDir = do
         Idris.ModTree.buildMain mainMod inputPath []
         pure (Program, ProgramImage)
     endSpan tracer "front.elaborate" "front" [("file", inputPath)] tElab
-    tLow <- beginSpan tracer
-    Right mod <- lowerModule entry mainMod cfg.traceLower (if optimize then cfg.rewriteRules else []) inputs.leaves
-      | Left ferr => pure (Left ferr)
-    endSpan tracer "front.lower" "front" [] tLow
-    tAdm <- beginSpan tracer
-    let admitted = admitSource inputs.leaves image inputPath mod
-    endSpan tracer "front.admit" "front" [("fns", show (length mod.fns))] tAdm
-    Right source <- pure admitted
-      | Left err => pure (Left (ErrIO (show err)))
-    pure (Right source))
+    lowerSource tracer cfg optimize inputs entry image mainMod inputPath)
     (\err => Left <$> errorToRefusal cfg err)
 
 -- Only the lowered program and resolved installation paths survive the
@@ -303,17 +306,8 @@ compilePackage tracer cfg optimize cmd file inputs = do
       InstallPackage => prepareInstall pkg
     case program of
       Nothing => pure (Right (Nothing, publish))
-      Just app => do
-        tLow <- beginSpan tracer
-        Right mod <- lowerModule Program app.entry cfg.traceLower (if optimize then cfg.rewriteRules else []) inputs.leaves
-          | Left ferr => pure (Left ferr)
-        endSpan tracer "front.lower" "front" [] tLow
-        tAdm <- beginSpan tracer
-        let admitted = admitSource inputs.leaves ProgramImage app.sourceFile mod
-        endSpan tracer "front.admit" "front" [("fns", show (length mod.fns))] tAdm
-        Right source <- pure admitted
-          | Left err => pure (Left (ErrIO (show err)))
-        pure (Right (Just (app.destination, source), publish)))
+      Just app => map (\source => (Just (app.destination, source), publish)) <$>
+                    lowerSource tracer cfg optimize inputs Program ProgramImage app.entry app.sourceFile)
     (\err => Left <$> errorToRefusal cfg err)
 
 resolveOutputPath : String -> IO String
@@ -334,7 +328,7 @@ resolvePkgPaths probe cfg = do
   pure ({ prefixDir := pref, pkgPaths := paths } cfg)
 
 frontErrExit : FrontErr -> ExitCode
-frontErrExit (ErrDiag _) = ExitFailure 3; frontErrExit (ErrIO _) = ExitFailure 1
+frontErrExit (ErrDiag _) = ExitFailure 3; frontErrExit (ErrInternal _ _) = ExitFailure 1
 
 packageError : Error -> String
 packageError err = "fatal: package build failed: " ++ case err of

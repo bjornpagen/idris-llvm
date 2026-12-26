@@ -49,7 +49,7 @@ ensureSynthFn key stem params retTy build = do
           info = MkFnInfo fnIdx mangled paramList retTy
           (pIds, b0) = initFnBuilder mangled paramList retTy
       case zipVectList params pIds of
-        Nothing => failE (ErrIO ("internal synthetic function parameter mismatch in " ++ mangled))
+        Nothing => failE (ErrInternal mangled Misfit)
         Just pVect => case build st.sumInfos info pVect b0 of
           Left err => failE err
           Right fg => do

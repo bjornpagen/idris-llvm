@@ -5,14 +5,25 @@ module Front.Diag
 
 import Core.FC
 import Core.Name.Namespace
+import UOp.Arena
 import UOp.Typed
 import public UOp.Refusal
 
 %default total
 
-||| Top-level frontend failure classification determining process exit status.
+||| `Misfit` parts were made for each other and do not match in number or order.
 public export
-data FrontErr = ErrDiag UnsupportedDiag | ErrIO String
+data Fault = Misbuilt String | Unadmitted AdmitError | Misfit | NoSpace Int
+
+Show Fault where
+  show (Misbuilt why) = why
+  show (Unadmitted err) = show err
+  show Misfit = "generated parts do not fit together"
+  show (NoSpace size) = "cannot allocate " ++ show size ++ " bytes"
+
+||| A refusal is about the program. A fault is the compiler's own, in the function it was building.
+public export
+data FrontErr = ErrDiag UnsupportedDiag | ErrInternal String Fault
 
 originFileName : OriginDesc -> String
 originFileName (PhysicalIdrSrc mi) = ModuleIdent.toPath mi ++ ".idr"
@@ -28,7 +39,7 @@ fcToLoc = maybe (MkLoc "<unknown>" 0 0)
 public export
 formatFrontErr : FrontErr -> String
 formatFrontErr (ErrDiag d) = formatDiag d
-formatFrontErr (ErrIO m)   = "fatal: " ++ m
+formatFrontErr (ErrInternal name fault) = "fatal: internal error in " ++ name ++ ": " ++ show fault
 
 public export
 refuseAt : RefusalKind -> Loc -> (what : String) -> (guidance : String) -> FrontErr

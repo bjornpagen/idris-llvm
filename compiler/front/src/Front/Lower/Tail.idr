@@ -926,7 +926,7 @@ mutual
                 sites => IntMap.insert key sites
           update LSt ({ fnGraphs $= IntMap.insert key fg, premiseSites $= recordSites })
           pure (emitCall (fcToLoc fc) fnInfo (scrutUid :: map fst captured) b0)
-      _ => failE (ErrIO "internal error: missing scrutinee parameter in __io_br helper")
+      _ => failE (ErrInternal nm Misfit)
 
   execTwoArm : (m : CallDest) -> FC -> LocalEnv vars -> UOpId -> Ty -> Ty -> Term vars -> Term vars ->
                (UOpId -> LocalEnv vars -> Term vars -> Term vars -> LowerTarget -> FnBuilder -> Core (Either FrontErr RegionEnd)) ->

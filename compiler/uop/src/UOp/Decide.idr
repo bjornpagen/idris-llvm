@@ -112,11 +112,12 @@ record DecideCertificate where
   firstCounterexample            : Maybe Bits32
   execMicros                     : Bits64
 
-public export decodeOutcome : (domainN : Bits32) -> (rawWord : Bits32) -> Either String (Maybe Bits32)
+-- The one corrupt outcome is a counterexample outside the domain. It is returned as the device gave it.
+public export decodeOutcome : (domainN : Bits32) -> (rawWord : Bits32) -> Either Bits32 (Maybe Bits32)
 decodeOutcome domainN raw =
   if raw == noFailSentinel then Right Nothing
   else if raw < domainN then Right (Just raw)
-  else Left ("corrupt counterexample " ++ show raw ++ " >= domain " ++ show domainN)
+  else Left raw
 
 public export kernelFingerprint : String -> String
 kernelFingerprint src = "fnv1a64:" ++ pack (hex 16 (foldl (\a, c => xor a (cast (ord c)) * 0x100000001b3) 0xcbf29ce484222325 (unpack src)) [])
@@ -128,7 +129,7 @@ kernelFingerprint src = "fnv1a64:" ++ pack (hex 16 (foldl (\a, c => xor a (cast 
     hex : Nat -> Bits64 -> List Char -> List Char
     hex Z _ acc = acc; hex (S k) w acc = hex k (shiftR w 4) (hd w :: acc)
 
-public export mkDecideCertificate : DecideTheorem -> ConcreteTarget -> String -> Bits32 -> Bits64 -> Either String DecideCertificate
+public export mkDecideCertificate : DecideTheorem -> ConcreteTarget -> String -> Bits32 -> Bits64 -> Either Bits32 DecideCertificate
 mkDecideCertificate th tgt src raw us =
   map (\ce => MkDecideCertificate th.name (kernelFingerprint src) tgt (domainSize th.domain) ce us)
       (decodeOutcome (domainSize th.domain) raw)

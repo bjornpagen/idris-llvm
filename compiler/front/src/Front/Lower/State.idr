@@ -545,17 +545,21 @@ public export
 bindL : Core (Either FrontErr a) -> (a -> Core (Either FrontErr b)) -> Core (Either FrontErr b)
 bindL m k = m >>= either (pure . Left) k
 
+export total
+finishSubE : RegionEnd -> Either FrontErr (RegionId, FnBuilder)
+finishSubE end@(_, b) = mapFst (ErrInternal (builderFnName b) . Misbuilt . show) (finishSubRegion end)
+
+export total
+finishRootE : RegionEnd -> Either FrontErr FnGraph
+finishRootE end@(_, b) = mapFst (ErrInternal (builderFnName b) . Misbuilt . show) (finishRoot end)
+
 public export
 finishSubRegionM : RegionEnd -> LowerM (RegionId, FnBuilder)
-finishSubRegionM end = case finishSubRegion end of
-  Right r  => ok r
-  Left err => failE (ErrIO ("internal builder error: " ++ show err))
+finishSubRegionM end = pure (finishSubE end)
 
 public export
 finishRootM : RegionEnd -> LowerM FnGraph
-finishRootM end = case finishRoot end of
-  Right fg => ok fg
-  Left err => failE (ErrIO ("internal builder error: " ++ show err))
+finishRootM end = pure (finishRootE end)
 
 public export
 emitApplyHandleM : FC -> ClosHandle -> UOpId -> List UOpId -> FnBuilder -> LowerM (UOpId, FnBuilder)
