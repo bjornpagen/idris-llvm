@@ -87,7 +87,7 @@ fitsType : {auto c : Ref Ctxt Defs} -> ClosedTerm -> ClosedTerm -> Core Bool
 fitsType cTy ty = do
   (Ref _ (TyCon ar) tn, args) <- pure (unwindApp (stripWrap ty)) | _ => pure True
   True <- pure (length args == ar && family cTy == Just !(toFullNames tn)) | False => pure True
-  isJust <$> bindersAt cTy args
+  isJust <$> bindersAt openIndex cTy args
   where
     family : Term vs -> Maybe Name
     family (Bind _ _ (Pi {}) sc) = family sc

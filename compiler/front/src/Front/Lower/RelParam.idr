@@ -260,11 +260,26 @@ constructorType cn = do
     Just def <- lookupCtxtExact name (!(get Ctxt)).gamma | Nothing => pure Nothing
     Just <$> (unfoldPiSpine Env.empty def.type >>= toFullNames)
 
+||| An index run to its head, or the body of a function it only names.
+export
+openIndex : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
+openIndex index = do
+  let Ref _ Func _ = getFn index | _ => pure index
+  tm <- normaliseFullTerm index
+  let Ref _ Func fn = tm | _ => pure tm
+  Just gd <- lookupCtxtExact !(toFullNames fn) (!(get Ctxt)).gamma | Nothing => pure tm
+  case gd.definition of
+    PMDef _ [p] body => walkTree body (\leaf, tree => case tree of
+      STerm _ rhs => Bind EmptyFC p (Lam EmptyFC top Explicit (Erased EmptyFC Placeholder)) <$> (leafTerm leaf rhs >>= toFullNames)
+      _ => pure tm)
+    _ => pure tm
+
 ||| What the binders of a constructor stand for in a value at these arguments of its
 ||| family, or Nothing where it builds none. An index that is open or stuck excludes nothing.
+||| `run` opens an index that meets no binder; it is `pure` where an idle one may never end.
 export
-bindersAt : {auto c : Ref Ctxt Defs} -> ClosedTerm -> List ClosedTerm -> Core (Maybe (IntMap ClosedTerm))
-bindersAt ctorTy tyArgs = peel 0 ctorTy
+bindersAt : {auto c : Ref Ctxt Defs} -> (run : ClosedTerm -> Core ClosedTerm) -> ClosedTerm -> List ClosedTerm -> Core (Maybe (IntMap ClosedTerm))
+bindersAt run ctorTy tyArgs = peel 0 ctorTy
   where
     Found : Type
     Found = Maybe (IntMap ClosedTerm)
@@ -276,22 +291,6 @@ bindersAt ctorTy tyArgs = peel 0 ctorTy
     eta tm@(Bind _ _ (Lam {}) (App _ f (Local _ _ 0 _))) =
       if not (elem 0 (freeIndicesTerm 0 f)) then eta (subst (Erased EmptyFC Placeholder) f) else tm
     eta t = t
-
-    run : ClosedTerm -> Core ClosedTerm
-    run t = case getFn t of Ref _ Func _ => normaliseFullTerm t; _ => pure t
-
-    -- A function named in an index is compared by its body.
-    unfold : {0 vs : Scope} -> Term vs -> Core (Term vs)
-    unfold tm@(Ref _ Func fn) = do
-      Just gd <- lookupCtxtExact !(toFullNames fn) (!(get Ctxt)).gamma | Nothing => pure tm
-      case gd.definition of
-        PMDef _ [] body => walkTree body (\leaf, tree => case tree of
-          STerm _ rhs => Core.Name.Scoped.embed <$> (leafTerm leaf rhs >>= toFullNames >>= run); _ => pure tm)
-        PMDef _ [p0] body => walkTree body (\leaf, tree => case tree of
-          STerm _ rhs => Core.Name.Scoped.embed . Bind EmptyFC p0 (Lam EmptyFC top Explicit (Erased EmptyFC Placeholder)) <$> (leafTerm leaf rhs >>= toFullNames)
-          _ => pure tm)
-        _ => pure tm
-    unfold tm = pure tm
 
     meet : {0 vs : Scope} -> Nat -> Term vs -> ClosedTerm -> IntMap ClosedTerm -> Core Found
 
@@ -312,8 +311,8 @@ bindersAt ctorTy tyArgs = peel 0 ctorTy
       (Local _ _ i _, val) => pure (Just (maybe acc (\bp => insert (cast bp) val acc) (binderPos d i)))
       (TDelayed _ r a, TDelayed _ s b) => if r == s then meet d a b acc else unlessConflict (not (compatible r s)) acc
       _ => do
-        pat <- unfold (eta (stripWrap pat0))
-        val <- run (eta (stripWrap val0)) >>= unfold
+        pat <- case eta (stripWrap pat0) of Ref fc Func fn => Core.Name.Scoped.embed <$> run (Ref fc Func fn); tm => pure tm
+        val <- run (eta (stripWrap val0))
         let (ph, pArgs) = unwindApp (stripWrap (eta pat))
             (vh, vArgs) = unwindApp (stripWrap (eta val))
             within = \same => if same && length pArgs == length vArgs then meets d pArgs vArgs acc else pure Nothing
@@ -505,7 +504,7 @@ mutual
   scanType _ _ [] steps = pure (Just steps)
   scanType seen args (cn :: cns) steps = do
     Just cTy <- constructorType cn | Nothing => scanType seen args cns steps
-    Just bMap <- bindersAt cTy args | Nothing => scanType seen args cns steps
+    Just bMap <- bindersAt pure cTy args | Nothing => scanType seen args cns steps
     Just steps' <- walkExistential seen bMap cTy steps | Nothing => pure Nothing
     scanType seen args cns steps'
 
