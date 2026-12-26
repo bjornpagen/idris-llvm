@@ -77,16 +77,6 @@ public export
 sccPopName : String
 sccPopName = "__idris_release_scc_pop"
 
--- Unboxed sums with no managed components own no heap cell and need no drop.
--- A zero-width slot can sit at the end of the allocation and has no byte to load.
 public export
 managedSlot : LayoutTable -> FieldSlot -> Bool
-managedSlot lays slot = slot.byteSize /= 0 && case slot.ty of
-  TSum sid => case findSum sid lays of
-    Just si => si.needsRC
-    Nothing => slot.isDmpPtr
-  _ => isManagedTy slot.ty
-
-public export sumNeedsReleaseHelper : LayoutTable -> SumLayoutInfo -> Bool
-sumNeedsReleaseHelper lays si =
-  sumHasHeapCell si.repr && any (any (managedSlot lays) . ctorFields) si.ctors
+managedSlot lays = managedSlotWith (\sid => (.needsRC) <$> findSum sid lays)

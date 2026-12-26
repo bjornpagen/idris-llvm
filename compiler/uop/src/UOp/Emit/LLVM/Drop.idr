@@ -107,7 +107,7 @@ releaseGroups tbl opts =
       slot :: rest => do
         let Just first = sumAtSlot slot tbl | Nothing => pure ()
         let members = first :: mapMaybe (flip sumAtSlot tbl) rest
-        whenST (any (sumNeedsReleaseHelper tbl) members) $ do
+        whenST (any (.releasesFields) members) $ do
           edges <- readIdTableOr adj slot []
           let kind = if not (isNil rest) then RelStepped first.sumId
                      else if elem slot edges then
@@ -312,7 +312,7 @@ slotDropTargetKey : ModCtx s -> Ty -> ST s DropTargetKey
 slotDropTargetKey mod ty = case ty of
   TSum sid => case findSum sid mod.layouts of
     Just si =>
-      if sumHasHeapCell si.repr && not (sumNeedsReleaseHelper mod.layouts si)
+      if sumHasHeapCell si.repr && not si.releasesFields
         then do
           let pf = ptrFactsFor mod.layouts ty
               nicheLim = case si.repr of
@@ -494,7 +494,7 @@ mutual
         _ => dropIfNonZero ctx mode val $ case mode of
           DropVal DropUnshare => emitOnSumHeap ctx val (Just si) "unsh" (emitUnshareFast ctx val)
           _ => emitOnSumHeap ctx val (Just si) "niche" $ emitOnLast ctx val "drop.sum" $
-              ifST (sumNeedsReleaseHelper ctx.mod.layouts si)
+              ifST si.releasesFields
                 (sink sid val)
                 (case si.uniformCellBytes of
                    Just sz => do

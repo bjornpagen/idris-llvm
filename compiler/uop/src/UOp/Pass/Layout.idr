@@ -761,18 +761,20 @@ record SumLayoutInfo where
   repr          : SumRepr
   maxCellBytes  : Nat
   needsRC       : Bool
+  ||| Whether a cell of this type has a field to release.
+  releasesFields : Bool
   ctors         : List CtorLayout
   ctorIdx       : DenseIndex Nat CtorLayout
   uniformCellBytes : Maybe Nat
   0 maxAligned8 : Aligned8 maxCellBytes
 
-public export
-mkSumLayoutInfo : (sumId : Nat) -> (repr : SumRepr) -> (maxCellBytes : Nat) ->
-                  (needsRC : Bool) ->
-                  (ctors : List CtorLayout) -> (0 maxAligned8 : Aligned8 maxCellBytes) ->
-                  SumLayoutInfo
-mkSumLayoutInfo sid sr maxB rc cls maxP =
-  MkSumLayoutInfo sid sr maxB rc cls (denseFromKeyed (.ctorId) cls) (uniformBytes cls) maxP
+-- Unboxed sums with no managed components own no heap cell and need no drop.
+-- A zero-width slot can sit at the end of the allocation and has no byte to load.
+export
+managedSlotWith : (Nat -> Maybe Bool) -> FieldSlot -> Bool
+managedSlotWith needs slot = slot.byteSize /= 0 && case slot.ty of
+  TSum sid => fromMaybe slot.isDmpPtr (needs sid)
+  _ => isManagedTy slot.ty
 
 public export
 sumKind : SumLayoutInfo -> SumLayoutKind
@@ -1657,7 +1659,10 @@ computeLayoutsWithNotes noteCfg mod tgt =
                               rc  = fromMaybe (sumHasHeapCell sr) (SM.lookup sid rcMap)
                               cls = buildCtorsWith isZero reprLookup sr 0 cs
                           in case foldMaxBytes (initMaxAligned sr) cls of
-                               MkMaxAligned maxB maxP => mkSumLayoutInfo sid sr maxB rc cls maxP)
+                               MkMaxAligned maxB maxP =>
+                                 MkSumLayoutInfo sid sr maxB rc
+                                   (sumHasHeapCell sr && any (any (managedSlotWith (flip SM.lookup rcMap)) . ctorFields) cls)
+                                   cls (denseFromKeyed (.ctorId) cls) (uniformBytes cls) maxP)
                        mod.sums
   in (mkLayoutTable tgt sumList, notes)
 

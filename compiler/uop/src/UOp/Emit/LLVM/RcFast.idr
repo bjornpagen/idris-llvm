@@ -207,7 +207,7 @@ emitResetWith ensureRelChildren ctx cell ty = do
       uniq <- emitIsUniqueFast ctx cell
       emitIfElseValue ctx uniq "reset"
         (do whenJustST msi (\si =>
-              whenST (sumNeedsReleaseHelper ctx.mod.layouts si) $ do
+              whenST si.releasesFields $ do
                 fn <- ensureRelChildren ctx.mod si
                 _ <- emitCall ctx CCC lVoid fn [cell]
                 pure ())
