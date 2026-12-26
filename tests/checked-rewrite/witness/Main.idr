@@ -21,9 +21,11 @@ import Core.TT.Binder
 import Core.TT.Primitive
 import Core.TT.Term
 import Data.Buffer
+import Data.Either
 import Data.List
 import Data.Maybe
 import Data.SortedMap
+import Data.Stream
 import Front.Builder
 import Front.Diag
 import Front.Lower.Audit
@@ -36,7 +38,6 @@ import Idris.Syntax
 import Libraries.Data.IntMap
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
-import Libraries.Data.StringMap
 import Libraries.Data.WithDefault
 import System
 import UOp.Arena
@@ -109,13 +110,9 @@ checkCases ((label, ok) :: rest) acc = do
   putStrLn ((if ok then "PASS: " else "FAIL: ") ++ label)
   checkCases rest (pure (if ok then (S p, f) else (p, S f)))
 hasReject : (RejectKind -> Bool) -> Either RewriteReject a -> Bool
-hasReject p (Left r)  = p r.rejectKind
-hasReject _ (Right _) = False
+hasReject p = either (p . rejectKind) (const False)
 isRejectKind : RejectKind -> Either RewriteReject a -> Bool
 isRejectKind k = hasReject (== k)
-isRightE : Either e a -> Bool
-isRightE (Right _) = True
-isRightE (Left _)  = False
 nestSPat : Name -> Nat -> FOPat -> FOPat
 nestSPat _ Z p = p
 nestSPat sNm (S k) p = pCon sNm [] [nestSPat sNm k p]
@@ -154,8 +151,10 @@ failW5 : String -> Core (List (String, Bool))
 failW5 reason = coreLift (putStrLn ("SETUP_FAIL(W5): " ++ reason)) >> pure (map (\l => (l, False)) w5Labels)
 packW5 : List Bool -> List (String, Bool)
 packW5 bs = if length bs == expectedW5Count then zip w5Labels bs else map (\l => (l, False)) w5Labels
+fn : Nat -> String -> List (Ty, OwnershipMode) -> Ty -> FnInfo
+fn n = MkFnInfo (fst (allot (index n (iterate (snd . allot) emptyBound))))
 dummyHooks : RewriteHooks
-dummyHooks = MkRewriteHooks (\_, _, _ => ok (Just (MkFnInfo 99 "unused" [] TUnit))) (\_, _, _ => ok Nothing)
+dummyHooks = MkRewriteHooks (\_, _, _ => ok (Just (fn 7 "unused" [] TUnit))) (\_, _, _ => ok Nothing)
 eaInt : ErasedArg
 eaInt = MkErasedArg tInt (SAStatic tInt)
 
@@ -179,9 +178,9 @@ runPureWitnesses = do
       primGood = all id [primIsPureTotal (Add IntType), primIsPureTotal (Sub IntType),
                    primIsPureTotal (Mul IntType), primIsPureTotal (EQ IntType),
                    primIsPureTotal StrAppend, primIsPureTotal (Cast IntType IntegerType)]
-      sums = IntMap.insert 0 (MkSumInfo 0 ruleH [MkCtorInfo 0 ruleH 0 0 [] [] False, MkCtorInfo 0 ruleH 1 2 [False, False] [TBig, TSum 0] False] False)
-           $ IntMap.insert 1 (MkSumInfo 1 ruleH [MkCtorInfo 1 ruleH 0 1 [False] [TClosure 0] False] False)
-           $ IntMap.insert 2 (MkSumInfo 2 ruleH [MkCtorInfo 2 ruleH 0 1 [False] [TSum 1] False] False) IntMap.empty
+      sums = IntMap.insert 0 (MkSumInfo 0 ruleH [MkCtorInfo 0 ruleH 0 0 [] [] False, MkCtorInfo 0 ruleH 1 2 [False, False] [TBig, TSum 0] False] (Nominal []))
+           $ IntMap.insert 1 (MkSumInfo 1 ruleH [MkCtorInfo 1 ruleH 0 1 [False] [TClosure 0] False] (Nominal []))
+           $ IntMap.insert 2 (MkSumInfo 2 ruleH [MkCtorInfo 2 ruleH 0 1 [False] [TSum 1] False] (Nominal [])) IntMap.empty
       foOk = all (isFirstOrderUOpTy sums) [TInt W64 Signed, TBig, TSum 0]
       foBad = not (any (isFirstOrderUOpTy sums) [TClosure 0, TMemo TBig, TIORef TBig, TIOArray TBig,
                 TBuffer, TBuilder, THolePtr TBig, TReuseTok, TSum 1, TSum 2, TSum 999])
@@ -214,11 +213,11 @@ runPureWitnesses = do
       isUnj = hasReject (\case RjUnjoinableOverlap _ => True; _ => False)
   pure
     [ ("W1a dense K12 DAG (66 edges) reaches the rule head in 13 pops, one a vertex", either (const False) (isJust . NameMap.lookup ruleH) (reachComplete step 13 [rNm]))
-    , ("W1b insufficient reachability budget fails closed (never partial)", not (isRightE (reachComplete step 12 [rNm])))
+    , ("W1b insufficient reachability budget fails closed (never partial)", isLeft (reachComplete step 12 [rNm]))
     , ("W1c unifyFO f(S^63 x) vs f(S^63 y): budget 64 is Unknown, 65 is Unified", unifyFO 64 [(deepFx, deepFy)] == FOUnifyUnknown && isUnif (unifyFO 65 [(deepFx, deepFy)]))
     , ("W1d unifyFO f(S^63 Z) vs f(S^63 (S y)): budget 64 is Unknown, 65 is Disjoint", unifyFO 64 [(deepFZ, deepFSy)] == FOUnifyUnknown && unifyFO 65 [(deepFZ, deepFSy)] == FOUnifyDisjoint)
     , ("W1e checkPatternOverlaps rejects unify & norm Unknown fail-closed", isUnk (checkPatternOverlaps (\_, _ => 64) normBudgetFor [prOv1, prOv2]) && isUnk (checkPatternOverlaps (\_, _ => 64) normBudgetFor [prDj1, prDj2]) && isUnk (checkPatternOverlaps unifyBudgetFor (\_, _ => 0) [prOv1, prOv2]))
-    , ("W1f size-derived unifyBudgetFor catches deep overlap & proves deep disjointness", isUnj (checkPatternOverlaps unifyBudgetFor normBudgetFor [prOv1, prOv2]) && isRightE (checkPatternOverlaps unifyBudgetFor normBudgetFor [prDj1, prDj2]))
+    , ("W1f size-derived unifyBudgetFor catches deep overlap & proves deep disjointness", isUnj (checkPatternOverlaps unifyBudgetFor normBudgetFor [prOv1, prOv2]) && isRight (checkPatternOverlaps unifyBudgetFor normBudgetFor [prDj1, prDj2]))
     , ("W3a exhaustive PrimFn impure/crashing rejection", primBad)
     , ("W3b exhaustive PrimFn pure-total acceptance", primGood)
     , ("W4a post-spec first-order UOp scalar & recursive ADT accepted", foOk)
@@ -293,14 +292,14 @@ runImportWitnesses = do
   addDefAt fcLocal locWrapR (piB top tWrap (eqTm tWrap (ap1 locIdW loc0) loc0)) (dummyPM [x0]) [locIdW] False totOK
   badWrapExt <- isImp <$> admitRuleSet [locWrapR]
   pure
-    [ ("W2-pos8 freshly elaborated local module rule admitted with external imports present", isRightE resLocOk)
+    [ ("W2-pos8 freshly elaborated local module rule admitted with external imports present", isRight resLocOk)
     , ("W2-neg17 imported B4/A5 .ttc rule rejected (no imported rewrite authority)", isImp resImpStale)
     , ("W2-neg18 cross-module/orphan local rule over imported head rejected", isImp resImpCross)
     , ("W2-neg19 local rule transitively referencing imported proof/callee rejected", isImp resImpTrans)
     , ("W2-neg20 local rule reaching nested imported sub-namespace with EmptyFC rejected", isImp resImpNest)
     , ("W2-neg21 external Prelude datatype confers no authority", badPrelude)
     , ("W2-neg22 external Builtin function confers no authority", badBuiltin)
-    , ("W2-neg23 missing proof dependency rejected", not (isRightE rejectsMissing))
+    , ("W2-neg23 missing proof dependency rejected", not (isRight rejectsMissing))
     , ("W2-neg24 type-only external datatype binder rejected", badTyOnly)
     , ("W2-neg25 local wrapper datatype over external type rejected", badWrapExt) ]
 
@@ -309,9 +308,9 @@ runW5Rev : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> {auto ls
 runW5Rev revFn boolTy resRev = do
   Right rsRev <- pure resRev | Left _ => pure (Left "admit_rev")
   fakeRev <- mkNSName (miAsNamespace (unsafeFoldModuleIdent [!(intern "LocalMod")])) "rev"
-  let revInfo = MkFnInfo 1 "idr_rev" [(TSum 0, Owned)] (TSum 0)
+  let revInfo = fn 1 "idr_rev" [(TSum 0, Owned)] (TSum 0)
       eaBool = MkErasedArg (Ref fc0 (TyCon 0) boolTy) (SAStatic (Ref fc0 (TyCon 0) boolTy))
-  ([xsUid], bInit) <- pure (initFnBuilder (MkFnInfo 0 "test_rev" [(TSum 0, Owned)] (TSum 0))) | _ => pure (Left "init_rev")
+  ([xsUid], bInit) <- pure (initFnBuilder (fn 0 "test_rev" [(TSum 0, Owned)] (TSum 0))) | _ => pure (Left "init_rev")
   Right (uInner, bMid) <- pure (emitCall (MkLoc "test" 1 1) revInfo [xsUid] bInit) | Left _ => pure (Left "emit_rev")
   let act0 = recordPureCall bMid uInner revFn [eaInt] [xsUid] (TSum 0) emptyActive
       siteOk = MkRewriteSite fc0 revFn [eaInt] [uInner] (TSum 0)
@@ -340,7 +339,7 @@ runW5Rev revFn boolTy resRev = do
   Right tail <- runSessionRewrite TailPos rw dummyHooks fc0 revFn ts sas LNil [uInner] (TSum 0) bMid | Left _ => pure (Left "sess_tail")
   pure $ Right
     [ case rE of Just ((u, _), _) => u == xsUid; _ => False
-    , case rT of Just ((YieldValue u, bEnd), _) => u == xsUid && isRightE (finishRoot (YieldValue u, bEnd)); _ => False
+    , case rT of Just ((YieldValue u, bEnd), _) => u == xsUid && isRight (finishRoot (YieldValue u, bEnd)); _ => False
     , all (\case Right Nothing => True; _ => False) bChecks, isNothing rAlt, isNothing rRep
     , case (expr, tail) of (Just (x, _), Just (YieldValue y, _)) => x == xsUid && y == xsUid; _ => False
     , isNothing extra
@@ -357,13 +356,13 @@ runW5OrdPeel idFn keepFn keep2Fn peelFn mirFn resRen resKeep resKeep2 resPeel = 
   Right rsKeep <- pure resKeep | Left _ => pure (Left "admit_keep")
   Right rsKeep2 <- pure resKeep2 | Left _ => pure (Left "admit_keep2")
   Right rsPeel <- pure resPeel | Left _ => pure (Left "admit_peel")
-  let crashInfo = MkFnInfo 2 "idr_crash_first" [] (TSum 0); exitInfo = MkFnInfo 3 "idr_exit_second" [] (TSum 0)
-      mirInfo = MkFnInfo 5 "idr_mirror" [(TSum 0, Owned)] (TSum 0); borMirInfo = MkFnInfo 6 "idr_borrow_mirror" [(TSum 0, Borrow)] (TSum 0)
+  let crashInfo = fn 2 "idr_crash_first" [] (TSum 0); exitInfo = fn 3 "idr_exit_second" [] (TSum 0)
+      mirInfo = fn 5 "idr_mirror" [(TSum 0, Owned)] (TSum 0); borMirInfo = fn 6 "idr_borrow_mirror" [(TSum 0, Borrow)] (TSum 0)
       mHooks = MkRewriteHooks (\_, fn, _ => ok (if fn == mirFn then Just mirInfo else Nothing)) (\_, _, _ => ok Nothing)
       borHooks = MkRewriteHooks (\_, fn, _ => ok (if fn == mirFn then Just borMirInfo else Nothing)) (\_, _, _ => ok Nothing)
-  ([clUid], bClos) <- pure (initFnBuilder (MkFnInfo 0 "test_clos" [(TSum 1, Owned)] (TSum 1))) | _ => pure (Left "init_clos")
+  ([clUid], bClos) <- pure (initFnBuilder (fn 0 "test_clos" [(TSum 1, Owned)] (TSum 1))) | _ => pure (Left "init_clos")
   okHO <- either (const False) isNothing <$> tryCheckedRewrite ExprPos rsRen dummyHooks emptyActive (MkRewriteSite fc0 idFn [eaInt] [clUid] (TSum 1)) bClos
-  let (_, bOrd0) = initFnBuilder (MkFnInfo 0 "test_order" [] (TSum 0))
+  let (_, bOrd0) = initFnBuilder (fn 0 "test_order" [] (TSum 0))
   Right (uCrash, bOrd1) <- pure (emitCall (MkLoc "test" 2 1) crashInfo [] bOrd0) | Left _ => pure (Left "emit_crash")
   Right (uExit, bOrd2)  <- pure (emitCall (MkLoc "test" 3 1) exitInfo [] bOrd1)  | Left _ => pure (Left "emit_exit_ord")
   Right rOrd1 <- tryCheckedRewrite TailPos rsKeep dummyHooks emptyActive (MkRewriteSite fc0 keepFn [eaInt, eaInt] [uCrash, uExit] (TSum 0)) bOrd2 | Left _ => pure (Left "try_keep1")
@@ -373,12 +372,12 @@ runW5OrdPeel idFn keepFn keep2Fn peelFn mirFn resRen resKeep resKeep2 resPeel = 
         Right fg => case fg.regions of [rgn] => u == wantU && rgn.stmts == [uCrash, uExit]; _ => False
         Left _ => False
       chkOrder _ _ = False
-  ([xsUid], bInit) <- pure (initFnBuilder (MkFnInfo 0 "test_peel" [(TSum 0, Owned)] (TSum 0))) | _ => pure (Left "init_peel")
+  ([xsUid], bInit) <- pure (initFnBuilder (fn 0 "test_peel" [(TSum 0, Owned)] (TSum 0))) | _ => pure (Left "init_peel")
   Right (stPE, rPeelE) <- applyRewriteKernel ExprPos rsPeel mHooks emptyActive (MkRewriteSite fc0 peelFn [] [xsUid] (TSum 0)) bInit emptyRewriteStats | Left _ => pure (Left "kernel_peelE")
   Right (stPT, rPeelT) <- applyRewriteKernel TailPos rsPeel mHooks emptyActive (MkRewriteSite fc0 peelFn [] [xsUid] (TSum 0)) bInit stPE | Left _ => pure (Left "kernel_peelT")
   Right rPeelBor <- tryCheckedRewrite TailPos rsPeel borHooks emptyActive (MkRewriteSite fc0 peelFn [] [xsUid] (TSum 0)) bInit | Left _ => pure (Left "try_peelBor")
   let rhsSubstOk = (case rPeelE of Just ((uM, bM), _) => either (const False) (\fg => any (\nd => nd.instr == InstCall mirInfo.fnId && nd.src == [xsUid]) fg.nodes) (finishRoot (YieldValue uM, bM)); Nothing => False)
-        && (case rPeelT of Just ((TailTo fi us, bM), _) => fi.fnId == mirInfo.fnId && fi.mangledName == mirInfo.mangledName && us == [xsUid] && isRightE (finishRoot (TailTo fi us, bM)); _ => False)
+        && (case rPeelT of Just ((TailTo fi us, bM), _) => fi.fnId == mirInfo.fnId && fi.mangledName == mirInfo.mangledName && us == [xsUid] && isRight (finishRoot (TailTo fi us, bM)); _ => False)
         && stPT.rwAttempts == 2 && stPT.rwMatches == 2 && stPT.rwExprRewrites == 1 && stPT.rwTailRewrites == 1
   pure $ Right [okHO, chkOrder uCrash rOrd1, chkOrder uExit rOrd2, isNothing rPeelBor, rhsSubstOk]
 
@@ -390,10 +389,10 @@ runW5TriZ zCon fFn resJ12 resTriA resTriB = do
   Right rsJoin <- pure resJ12 | Left _ => pure (Left "admit_join")
   Right rsTriA <- pure resTriA | Left _ => pure (Left "admit_triA")
   Right rsTriB <- pure resTriB | Left _ => pure (Left "admit_triB")
-  let zCtor = MkCtorInfo 0 zCon 0 0 [] [] False; fInfo = MkFnInfo 4 "idr_f" [(TSum 0, Owned)] (TSum 0)
+  let zCtor = MkCtorInfo 0 zCon 0 0 [] [] False; fInfo = fn 4 "idr_f" [(TSum 0, Owned)] (TSum 0)
       zHooks = MkRewriteHooks (\_, fn, _ => ok (if fn == fFn then Just fInfo else Nothing)) (\_, cn, _ => ok (if cn == zCon then Just zCtor else Nothing))
       zTm : ClosedTerm; zTm = Ref fc0 (DataCon 0 0) zCon
-      bTri0 = snd (initFnBuilder (MkFnInfo 0 "test_tri" [] (TSum 0)))
+      bTri0 = snd (initFnBuilder (fn 0 "test_tri" [] (TSum 0)))
   Right (uZ0, bTri1) <- pure (emitCon (MkLoc "t" 4 1) zCtor [] bTri0) | Left _ => pure (Left "emit_triZ")
   let actTri1 = recordPureCon bTri1 uZ0 zCon [] [] (TSum 0) emptyActive
   Right (uFZ, bTri2) <- pure (emitCall (MkLoc "t" 4 2) fInfo [uZ0] bTri1) | Left _ => pure (Left "emit_triF")
@@ -405,10 +404,10 @@ runW5TriZ zCon fFn resJ12 resTriA resTriB = do
   Right (_,    rTriBT) <- applyRewriteKernel TailPos rsTriB zHooks actTri2 siteTri bTri2 emptyRewriteStats | Left _ => pure (Left "kernel_triBT")
   let triSame = case (rTriAE, rTriBE, rTriAT, rTriBT) of
         (Just ((u1, _), _), Just ((u2, _), _), Just ((YieldValue u3, b3), _), Just ((YieldValue u4, b4), _)) =>
-          u1 == uZ0 && u2 == uZ0 && u3 == uZ0 && u4 == uZ0 && stTA.rwStepsNormalized == 2 && isRightE (finishRoot (YieldValue u3, b3)) && isRightE (finishRoot (YieldValue u4, b4))
+          u1 == uZ0 && u2 == uZ0 && u3 == uZ0 && u4 == uZ0 && stTA.rwStepsNormalized == 2 && isRight (finishRoot (YieldValue u3, b3)) && isRight (finishRoot (YieldValue u4, b4))
         _ => False
   rwZ <- newRef RW (initRewriteSession rsJoin)
-  ([nUid], bZ0) <- pure (initFnBuilder (MkFnInfo 0 "test_zcon" [(TSum 0, Owned)] (TSum 0))) | _ => pure (Left "init_zcon")
+  ([nUid], bZ0) <- pure (initFnBuilder (fn 0 "test_zcon" [(TSum 0, Owned)] (TSum 0))) | _ => pure (Left "init_zcon")
   Right (uCall, bZ1) <- pure (emitCall (MkLoc "test" 4 1) fInfo [nUid] bZ0) | Left _ => pure (Left "emit_zcall")
   Right () <- recordSessionCall rwZ uCall fFn [Erased fc0 Placeholder] [] LNil [nUid] (TSum 0) bZ1 | Left _ => pure (Left "sess_zcall")
   Right (uZ, bZ2) <- pure (emitCon (MkLoc "test" 5 1) zCtor [] bZ1) | Left _ => pure (Left "emit_zcon")
@@ -558,8 +557,8 @@ runCompilerNativeWitnesses = do
   resDeepDj <- admitRuleSet [rDeepDj1, rDeepDj2]
   impCases <- runImportWitnesses
   let zCtor = MkCtorInfo 0 zCon 0 0 [] [] False
-      listSumInfo = MkSumInfo 0 listTy [zCtor] False
-      closSumInfo = MkSumInfo 1 pairTy [MkCtorInfo 1 pairCon 0 1 [False] [TClosure 0] False] False
+      listSumInfo = MkSumInfo 0 listTy [zCtor] (Nominal [])
+      closSumInfo = MkSumInfo 1 pairTy [MkCtorInfo 1 pairCon 0 1 [False] [TClosure 0] False] (Nominal [])
   update LSt ({ sumInfos := IntMap.insert 0 listSumInfo (IntMap.insert 1 closSumInfo IntMap.empty) })
   rtResults <- case !(runW5Rev revFn boolTy resRev) of
     Left r => failW5 r
@@ -573,13 +572,13 @@ runCompilerNativeWitnesses = do
       permSame _ _ _ = False
       isUnj = hasReject (\case RjUnjoinableOverlap _ => True; _ => False)
   pure
-    ( [ ("W2-pos1 direct Builtin.Equal rev(rev(xs))=xs admitted", isRightE resRev)
-     , ("W2-pos2 renamed authenticated wrapper carrier admitted", isRightE resRen)
-     , ("W2-pos3 Rig1 linear conservation admitted", isRightE resLin)
-     , ("W2-pos4 affine drop rule keepFirst admitted", isRightE resKeep)
+    ( [ ("W2-pos1 direct Builtin.Equal rev(rev(xs))=xs admitted", isRight resRev)
+     , ("W2-pos2 renamed authenticated wrapper carrier admitted", isRight resRen)
+     , ("W2-pos3 Rig1 linear conservation admitted", isRight resLin)
+     , ("W2-pos4 affine drop rule keepFirst admitted", isRight resKeep)
      , ("W2-pos5 joinable overlap + rule permutation invariance", permSame resJ12 resJ21 2)
      , ("W2-pos6 live Defs 65-eq deep joinable overlap + permutation invariance", permSame resDeepJ1 resDeepJ2 3)
-     , ("W2-pos7 live Defs 65-eq deep disjointness f(S^63 Z) vs f(S^63 (S y)) admitted", isRightE resDeepDj)
+     , ("W2-pos7 live Defs 65-eq deep disjointness f(S^63 Z) vs f(S^63 (S y)) admitted", isRight resDeepDj)
      , ("W2-neg1 P0.1 conditional equality premise rejected", isRejectKind (RjConditionalPremise 1) resCond)
      , ("W2-neg2 unused erased value premise rejected at its binder", isRejectKind (RjConditionalPremise 0) resAbs)
      , ("W2-neg2a absent erased type parameter rejected", isRejectKind (RjAbsentPremise 0) resTy)
