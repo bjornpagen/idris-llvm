@@ -247,22 +247,17 @@ emitProgram tracer cli prof (MkBuildInputs tp imports bindings budget) src plann
       let isWasm = hwBackend tp.hw == BackendWasm64
           isPtx  = hwBackend tp.hw == BackendPTX
       when (cli.emit == EmitExe && hwBackend tp.hw == BackendCpu && isNothing budget) (throwE NoBudget)
-      count <- liftEither (resolveCguCount budget cli.cguPolicy (length mod.fns))
       tc <- maybe (liftIO discoverToolchain) (pure . (.tools)) bindings
       let wantStdout  = (cli.emit == EmitLlvm || cli.emit == EmitAsm)
                         && (cli.outputPath == "" || cli.outputPath == "-")
           progName    = if wantStdout then "a.out" else baseName cli.outputPath
           emitOpts    = MkLlvmEmitOptions tp cli.checkedRuntime cli.optimize
                           isPtx cli.debugInfo progName imports prof (emissionRoles planned)
-      plan <- tracePure tracer "llvm.partition_shards" "llvm"
+      plan <- liftEither =<< tracePure tracer "llvm.partition_shards" "llvm"
                 [("fns", show (length mod.fns))]
                 (\() => partitionModuleWithProfile prof (emissionModule planned) (emissionLayouts planned)
-                          (releaseGroups layouts emitOpts) count)
-      let cguCount = length (codeUnits plan)
-      case cli.cguPolicy of
-        ExactUnits n => when (cguCount /= n) (throwE EmptyUnits)
-        WithinBudget => pure ()
-      when (cguCount == 0 || (cli.emit /= EmitExe && cguCount /= 1)) $ throwE WrongUnits
+                          (releaseGroups layouts emitOpts) cli.cguCount)
+      when (cli.emit /= EmitExe && cli.cguCount /= 1) $ throwE WrongUnits
       when (isWasm && cli.checkedRuntime) $ throwE CheckedWasm
       if wantStdout && cli.emit == EmitLlvm && not cli.optimize
         then ignore $ emitImage {f=const ()} tracer product (emissionModule planned) (emissionLayouts planned)
@@ -279,7 +274,7 @@ emitProgram tracer cli prof (MkBuildInputs tp imports bindings budget) src plann
           res <- liftEither result
           when cli.showStats $
             ignore (fPutStr stderr (describeTargetProfile tp
-                     ++ "llvm: cpus=" ++ maybe "none" (show . budgetProcesses) budget ++ " cgu=" ++ show cguCount
+                     ++ "llvm: cpus=" ++ maybe "none" (show . budgetProcesses) budget ++ " cgu=" ++ show cli.cguCount
                      ++ (if isWasm then "" else " " ++ show res.stackReport) ++ "\n"))
           putStr =<< onFile ReadCopy (pure text)
 

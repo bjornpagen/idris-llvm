@@ -8,27 +8,23 @@ exercise() {
   for key in 0 1 2 3 x; do printf '%s\n' "$key" | "$1"; done
 }
 exercise ./prog > result
-# Partition count changes machine code. Compare identical partitions at
-# different budgets, and separately exercise the actual multi-unit link.
+# The units come from the program, so no budget changes a byte of either program.
 for n in 1 3 5 13 13; do
   ( cd "$(mktemp -d ./round.XXXXXX)"
     width=$n
-    if ! "$cc" "$@" --tool-processes="$n" --cgu=1 "$src" -o prog 2>err; then
+    if ! "$cc" "$@" --tool-processes="$n" "$src" -o prog 2>err; then
       max=$(sed -n "s/^idris-llvm: error: requested $n exceeds available capacity \\([0-9]*\\)$/\\1/p" err)
       [ "$max" -gt 0 ] && [ "$max" -lt "$n" ] || { cat err >&2; exit 1; }
       width=$max
-      "$cc" "$@" --tool-processes="$width" --cgu=1 "$src" -o prog
+      "$cc" "$@" --tool-processes="$width" "$src" -o prog
     fi
     cmp ../prog prog
     exercise ./prog > out
     cmp ../result out
-    if [ "$n" = 5 ]; then
-      "$cc" "$@" --tool-processes="$width" "$src" -o parallel
-      exercise ./parallel > multiple
-      cmp ../result multiple
-    fi
-    for form in llvm obj; do
-      "$cc" "$@" --emit="$form" "$src" -o "$form"
+    "$cc" "$@" --tool-processes="$width" --cgu=4 "$src" -o units
+    exercise ./units | cmp ../result -
+    for form in llvm obj units; do
+      [ "$form" = units ] || "$cc" "$@" --emit="$form" "$src" -o "$form"
       [ -s "$form" ]
       if [ "$n" = 1 ]; then cp "$form" ..; else cmp "$form" "../$form"; fi
     done )

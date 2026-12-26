@@ -20,6 +20,7 @@ import System.File
 import UOp.Arena
 import UOp.Bits
 import public UOp.Emit.Error
+import public Concurrent.Process
 import UOp.Emit.LLVM.Shard
 import UOp.Emit.LLVM.PieceLayout
 import UOp.Emit.LLVM.Release
@@ -205,7 +206,7 @@ record CompileCli where
   outputPath     : String
   targetSpec     : TargetSpec
   emit           : EmitKind
-  cguPolicy      : CguPolicy
+  cguCount       : Nat
   toolProcesses  : Maybe ProcessRequest
   checkedRuntime : Bool
   showStats      : Bool
@@ -262,7 +263,7 @@ record RawCli where
 emptyRawCli : RawCli
 emptyRawCli = MkRawCli Nothing Nothing ByTarget Nothing Nothing
   (MkSourceOptions Nothing Nothing [] [] [] False False False False)
-  (MkCompileCli "" "" SpecHost EmitExe WithinBudget Nothing False False False
+  (MkCompileCli "" "" SpecHost EmitExe 1 Nothing False False False
                 OptNotesNone Nothing True True LtoCacheDefault False Nothing [])
 
 public export
@@ -285,7 +286,7 @@ usageText =
   ++ "  --emit=<exe|obj|llvm|asm|uir|metal|ptx>\n"
   ++ "  --emit-llvm, --emit-ir        Alias for --emit=llvm (single-module dump)\n"
   ++ "  --tool-processes=N            Positive tool budget for native links and link flags\n"
-  ++ "  --cgu=N                       Exact nonempty codegen units within the budget\n"
+  ++ "  --cgu=N                       Exact number of nonempty codegen units (default: 1)\n"
   ++ "  -o <path>                     Output file path\n"
   ++ "  --checked                     Link libidris_rt_checked.a (leak/UAF checks)\n"
   ++ "  --no-opt                      Disable LLVM O3 optimization\n"
@@ -413,7 +414,7 @@ parseCli args = go args emptyRawCli
           Just t => Right ({ config->targetSpec := t } r)
           Nothing => Left (UnknownTarget v)
         "--emit" => setOutput v r
-        "--cgu" => maybe (Left (BadUnits v)) (\c => Right ({ config->cguPolicy := c } r)) (parseCguPolicy v)
+        "--cgu" => bimap (const (BadUnits v)) (\c => { config->cguCount := requestedProcesses c } r) (parseProcessRequest v)
         "--lto-cache" => path >>= \d => Right ({ config->ltoCache := LtoCacheDir d } r)
         "--save-request" => maybe (Left SavePath) (\d => Right ({ saveRequest := Just d } r)) (fileName v)
         "--time-trace" => path >>= \d => Right ({ config->timeTrace := Just d } r)

@@ -7,12 +7,10 @@
 ||| as a unit so internal tail calls never cross codegen units.
 module UOp.Emit.LLVM.Shard
 
-import Data.Either
 import Data.List
 import Data.Maybe
 import Data.Nat
 import Data.String
-import public Concurrent.Process
 import Linear.ST
 import UOp.Arena
 import UOp.Emit.Error
@@ -25,16 +23,6 @@ import UOp.Types
 
 %hide Prelude.(>>)
 %default total
-
--- 1. Closed CGU Policy and Shard Role ADTs (illegal states unrepresentable)
-
-||| A requested partition count never grants authority to run a tool.
-public export
-data CguPolicy = WithinBudget | ExactUnits Nat
-
-export
-parseCguPolicy : String -> Maybe CguPolicy
-parseCguPolicy = map (ExactUnits . requestedProcesses) . eitherToMaybe . parseProcessRequest
 
 ||| Disjoint shard emission role: prevents contradictory `(isMulti=False, isRoot=False)` states.
 public export
@@ -49,22 +37,6 @@ Eq ShardRole where
   ShardMultiRoot == ShardMultiRoot = True
   ShardMultiLeaf == ShardMultiLeaf = True
   _              == _              = False
-
-public export
-Show ShardRole where
-  show ShardSingle    = "single"
-  show ShardMultiRoot = "root"
-  show ShardMultiLeaf = "leaf"
-
-||| Single-artifact jobs have no executor. A fixed partition is exact.
-export
-resolveCguCount : Maybe ProcessBudget -> CguPolicy -> Nat -> Either CompileError Nat
-resolveCguCount budget policy functions =
-  let limit = min (maybe 1 budgetProcesses budget) (max 1 functions)
-  in case policy of
-       WithinBudget => Right limit
-       ExactUnits n => if n > 0 && n <= limit then Right n
-                       else Left (UnitLimit limit)
 
 -- 3. Shard Plan
 
@@ -210,15 +182,17 @@ singleUnit uir helpers = MkCguShard 0 ShardSingle uir.fns helpers []
 
 ||| Empty leaf shards are eliminated by construction so every shard in the plan
 ||| is non-empty (except for an empty 0-function module, which yields 1 `ShardSingle`).
+||| The count is exact, so a program with fewer units is refused.
 public export
 partitionModuleWithProfile : ProfileHints -> (uir : UIRModule) -> (0 lays : LayoutTable) -> List ReleaseGroup ->
-                             Nat -> ShardPlan uir lays
-partitionModuleWithProfile prof uir lays helpers reqK =
-  if reqK <= 1
-       then Partition [singleUnit uir helpers]
+                             Nat -> Either CompileError (ShardPlan uir lays)
+partitionModuleWithProfile prof uir lays helpers count =
+  if count <= 1
+       then Right (Partition [singleUnit uir helpers])
        else
          runST (\s => do
-           let rows = factsFrom (MkFnRow 0 True []) uir.nextFn (map (\g => (g.fnId, fnRow prof uir.entry g)) uir.fns)
+           let reqK = min count (length uir.fns + length helpers)
+               rows = factsFrom (MkFnRow 0 True []) uir.nextFn (map (\g => (g.fnId, fnRow prof uir.entry g)) uir.fns)
            order <- callOrder uir.nextFn rows (uir.entry :: map (.fnId) uir.fns)
            let (kept, free) = partition (\(_, r) => r.pinned) (map (\fn => (fn, factAt rows fn)) order)
                jobs = map EmitReleases helpers ++ map (\(i, r) => EmitFn i r.weight) free
@@ -242,7 +216,5 @@ partitionModuleWithProfile prof uir lays helpers reqK =
                forEachBitST seen (\c => ignore (pushSTVec calls c))
                sid <- lenSTVec units
                ignore (pushSTVec units (MkCguShard sid (if b == 0 then ShardMultiRoot else ShardMultiLeaf) es (reverse defs) !(toListSTVec calls))))
-           result <- toListSTVec units
-           case result of
-             [sh] => pure (Partition [{ role := ShardSingle, releases := helpers } sh])
-             _ => pure (Partition result))
+           found <- lenSTVec units
+           if found == count then Right . Partition <$> toListSTVec units else pure (Left (EmptyUnits count found)))

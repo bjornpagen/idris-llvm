@@ -113,7 +113,7 @@ data CompileError
   | NoLinkBudget | NoLinkFlags
   | UnreadReport String | UnreadFrames String String | CutFrames String | UnownedFrame String
   | BadReactorStack | StackCycle String | StackMoved
-  | UnitLimit Nat | EmptyUnits | WrongUnits | MetalElsewhere | PtxElsewhere
+  | EmptyUnits Nat Nat | WrongUnits | MetalElsewhere | PtxElsewhere
   | CheckedWasm | WasmContract ContractError | WasmRefused String WasmRefusal
   | UnknownHost String String
   | BadRustReceipt | BadRustPackage RustDecodeError | RustChanged String | RustConflict ExtSymError
@@ -142,8 +142,7 @@ Show CompileError where
   show BadReactorStack        = "invalid reactor stack report"
   show (StackCycle fn)        = "unbounded native stack cycle through " ++ fn
   show StackMoved             = "stack plan changed while linking"
-  show (UnitLimit n)          = "--cgu exceeds available partitions: " ++ show n
-  show EmptyUnits             = "cannot produce requested nonempty CGUs"
+  show (EmptyUnits n most)    = "--cgu=" ++ show n ++ " exceeds the nonempty units of this program: " ++ show most
   show WrongUnits             = "invalid code generation unit count"
   show MetalElsewhere         = "Metal emission is handled by UOp.Emit.Metal (use --emit=llvm/obj/asm/exe here)"
   show PtxElsewhere           = "PTX emission is handled by UOp.Emit.PTX (use --emit=llvm/obj/asm/exe here)"
