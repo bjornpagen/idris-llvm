@@ -35,7 +35,7 @@ spec = {
     **dict.fromkeys(busy, "ordered domain is busy"),
     **dict.fromkeys(("late-equal", "late-far"), "ordered home outside admitted range"),
 }
-good = {"one", "two", "raw", "overlap"}
+good = {"one", "two", "overlap"}
 seen = set()
 rows = (here / "cases.txt").read_text().splitlines()
 for row in rows + [f"{name} busy 1 1 0 {name[5]} {name[7]}" for name in busy]:

@@ -18,6 +18,8 @@
 #include "idris_rt.h"
 
 extern "C" int idris_rt_reactor_attach();
+extern "C" IdrisRtShardAdmission idris_rt_tool_budget(uint32_t);
+extern "C" IdrisRtShardRuntime *idris_rt_shard_host_open(uint32_t);
 extern "C" uint64_t idris_rt_domain_stack();
 extern "C" uint64_t begin_timer(IdrisRtShardRuntime *, uint64_t, uint64_t, uint64_t);
 extern "C" bool timer_committed(uint64_t);
@@ -1310,6 +1312,23 @@ void *concurrentRuntimeThread(void *raw) noexcept {
   return nullptr;
 }
 
+// A refused request says why and admits no one.
+bool testAdmission() noexcept {
+  auto refused = [](const IdrisRtShardRequest *request, void *(*entry)(void *), uint32_t why) {
+    IdrisRtShardAdmission batch{}, native{};
+    return !idris_rt_shard_admit(request, nullptr, &batch) && batch.refusal == (entry ? why : 4) &&
+           !idris_rt_shard_domain(request, nullptr, &native, entry) && native.refusal == why &&
+           batch.admitted == 0 && native.admitted == 0;
+  };
+  auto entry = [](void *) -> void * { std::abort(); };
+  const IdrisRtShardRequest none{}, reserved{1, 0, 1, 0};
+  const auto capacity = idris_rt_tool_budget(0);
+  return refused(nullptr, entry, 4) && refused(&none, entry, 4) && refused(&reserved, entry, 12) &&
+         refused(&none, nullptr, 11) && capacity.available > 0 && capacity.admitted == 0 &&
+         idris_rt_tool_budget(1).admitted == 1 && !idris_rt_shard_host_open(0) &&
+         !idris_rt_shard_host_open(UINT32_MAX);
+}
+
 bool testRowGrant() noexcept {
   struct Probe {
     IdrisRtRowPlan plan{};
@@ -1430,8 +1449,8 @@ bool timerProgress() {
 }
 
 int runAllSuites() noexcept {
-  if (!idris_rt_shard_physical_count() || !testRowGrant()) {
-    std::fprintf(stderr, "FAIL: shard-explicit-row-grant\n");
+  if (!idris_rt_shard_physical_count() || !testAdmission() || !testRowGrant()) {
+    std::fprintf(stderr, "FAIL: shard-admission-or-row-grant\n");
     return 1;
   }
 
