@@ -590,14 +590,6 @@ mutual
             bindL (buildDefaultArm cb fc leaf lenv def tgt b) $ \(defR, b') =>
               ok (BranchOn scrut arms defR, b')
 
-      -- A `Fin` made where its bound was open stays a natural where the bound is
-      -- known, so the type of the match never selects the member.
-      dispatchUnionFin : SumInfo -> Core (Either FrontErr RegionEnd)
-      dispatchUnionFin sinfo =
-        bindL (ensureUnionFinFn fc sinfo) $ \info =>
-        bindL (pure (emitCall (fcToLoc fc) info [scrutUid] b0)) $ \(u, b1) =>
-          lowerRuntimeCase cb fc leaf lenv Nothing u TBig Nothing scrutTyTerm alts tgt b1
-
       unionConTy : KnownDataCon -> Maybe Ty
       unionConTy DCMkUnit = Just TUnit
       unionConTy DCTrue   = Just TBool
@@ -632,7 +624,8 @@ mutual
                       let dc = classifyDataCon fullC
                       case dc >>= unionConTy of
                         Just uTy => dispatchUnionMember sinfo uTy
-                        Nothing  => if dc == Just DCFZ || dc == Just DCFS then dispatchUnionFin sinfo else
+                        Nothing  => if dc == Just DCFZ || dc == Just DCFS then bindL (coerceUnionVal fc scrutUid scrutTy TBig b0) $ \(u, b1) =>
+                          lowerRuntimeCase cb fc leaf lenv Nothing u TBig Nothing scrutTyTerm alts tgt b1 else
                           bindL (lowerTypeTerm fc (substStaticEnv lenv scrutTyTerm)) $ \case
                             ty@(TSum _) => dispatchUnionMember sinfo ty
                             ty => failE (refuse RefUnsupported fc ("cannot match " ++ show fullC ++ " on " ++ show ty)

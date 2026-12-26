@@ -89,32 +89,49 @@ demands fc tm ty = do
     _ => pure []
   own _ (t, ty) = maybe [] (\n => if ty == TBig || n == 0 then [n] else []) <$> extractFinBound t
 
+-- Why a value may be read in another layout: a cast by an equality that is proved or
+-- presumed, or one type laid out twice, with other parts of its index known.
+data Basis = Proved | Presumed | SameType
+
+Show Basis where
+  show Proved   = "proved"
+  show Presumed = "presumed"
+  show SameType = "same"
+
+Eq Basis where
+  a == b = show a == show b
+
 -- Whether a cast has to test the value, and whether its two types are known to differ:
 -- that refutes the proof, trusted or not, as an honest one of a closed equality is Refl.
 -- A cast is the identity, so a value that meets what its new type asks goes on.
 casting : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-          FC -> Bool -> ClosedTerm -> Ty -> ClosedTerm -> Ty -> Core (Bool, Bool)
-casting fc untrusted srcTm srcTy dstTm dstTy = do
+          FC -> Basis -> ClosedTerm -> Ty -> ClosedTerm -> Ty -> Core (Bool, Bool)
+casting fc basis srcTm srcTy dstTm dstTy = do
   src <- evaluated srcTm; dst <- evaluated dstTm
   asked <- [| (\as, bs => concat (as ++ bs)) (demands fc src srcTy) (demands fc dst dstTy) |]
   let clash = not (termCompat src dst)
       -- An open bound says nothing, and only a refuted proof puts a natural below zero.
-      doubted = untrusted && termKey src /= termKey dst && any isJust asked
+      doubted = basis == Presumed && termKey src /= termKey dst && any isJust asked
   pure (srcTy /= dstTy || clash && not (null asked) || doubted, clash)
 
+layoutMismatch : FC -> Ty -> Ty -> Core (Either FrontErr a)
+layoutMismatch fc actTy expTy = failE (refuse RefType fc
+  ("type mismatch: value has type " ++ show actTy ++ ", expected " ++ show expTy)
+  "ensure expressions have consistent concrete types across calls and branches")
+
 mutual
-  coerceFields : FC -> Bool -> UOpId -> CtorInfo -> Nat -> List (ClosedTerm, Ty, ClosedTerm, Ty) ->
+  coerceFields : FC -> Basis -> UOpId -> CtorInfo -> Nat -> List (ClosedTerm, Ty, ClosedTerm, Ty) ->
                  FnBuilder -> LowerM (List UOpId, FnBuilder)
   coerceFields _ _ _ _ _ [] b = ok ([], b)
-  coerceFields fc untrusted srcP sCtor i ((sTm, sTy, dTm, dTy) :: rest) b0 =
+  coerceFields fc basis srcP sCtor i ((sTm, sTy, dTm, dTy) :: rest) b0 =
     bindL (pure (emitField (fcToLoc fc) sCtor i srcP b0)) $ \(fU, b1) =>
-    bindL (coerceTransport fc untrusted fU sTm sTy dTm dTy b1) $ \(fU', b2) =>
-    bindL (coerceFields fc untrusted srcP sCtor (S i) rest b2) $ \(fs, b3) =>
+    bindL (coerceTransport fc basis fU sTm sTy dTm dTy b1) $ \(fU', b2) =>
+    bindL (coerceFields fc basis srcP sCtor (S i) rest b2) $ \(fs, b3) =>
       ok (fU' :: fs, b3)
 
-  buildCtorTransport : FC -> Bool -> UOpId -> ClosedTerm -> CtorInfo -> ClosedTerm -> SumInfo ->
+  buildCtorTransport : FC -> Basis -> UOpId -> ClosedTerm -> CtorInfo -> ClosedTerm -> SumInfo ->
                        FnBuilder -> LowerM RegionEnd
-  buildCtorTransport fc untrusted srcP srcTyTm sCtor dstTyTm dstInfo b0 =
+  buildCtorTransport fc basis srcP srcTyTm sCtor dstTyTm dstInfo b0 =
     let loc = fcToLoc fc
         nFields = length sCtor.fieldTys in
     case (sCtor.isImpossible, find (\dc => dc.ctorName == sCtor.ctorName && not dc.isImpossible && length dc.fieldTys == nFields) dstInfo.ctors) of
@@ -122,26 +139,26 @@ mutual
         let typed : ClosedTerm -> CtorInfo -> Core (List (ClosedTerm, Ty))
             typed tm ct = (\tms => zip (tms ++ replicate nFields (Erased fc Placeholder)) ct.fieldTys) <$> sumCtorFieldTerms fc tm ct.ctorName
         src <- typed srcTyTm sCtor; dst <- typed dstTyTm dCtor
-        bindL (coerceFields fc untrusted srcP sCtor 0 (zipWith (\a, b => (fst a, snd a, fst b, snd b)) src dst) b0) $ \(fUids, b1) =>
+        bindL (coerceFields fc basis srcP sCtor 0 (zipWith (\a, b => (fst a, snd a, fst b, snd b)) src dst) b0) $ \(fUids, b1) =>
           pure (mapFst YieldValue <$> emitCon loc dCtor fUids b1)
       _ => ok (CrashAt CrashPremiseFalse loc, b0)
 
-  buildSumArms : FC -> Bool -> UOpId -> ClosedTerm -> List CtorInfo -> ClosedTerm -> SumInfo ->
+  buildSumArms : FC -> Basis -> UOpId -> ClosedTerm -> List CtorInfo -> ClosedTerm -> SumInfo ->
                  FnBuilder -> LowerM (List (Integer, RegionId), FnBuilder)
   buildSumArms _ _ _ _ [] _ _ b = ok ([], b)
-  buildSumArms fc untrusted srcP srcTyTm (sc :: rest) dstTyTm dstInfo b0 =
+  buildSumArms fc basis srcP srcTyTm (sc :: rest) dstTyTm dstInfo b0 =
     let ba = enterArm b0 in
-    bindL (buildCtorTransport fc untrusted srcP srcTyTm sc dstTyTm dstInfo ba) $ \end =>
+    bindL (buildCtorTransport fc basis srcP srcTyTm sc dstTyTm dstInfo ba) $ \end =>
     bindL (finishSubRegionM end) $ \(armR, b1) =>
-    bindL (buildSumArms fc untrusted srcP srcTyTm rest dstTyTm dstInfo b1) $ \(more, b2) =>
+    bindL (buildSumArms fc basis srcP srcTyTm rest dstTyTm dstInfo b1) $ \(more, b2) =>
       ok ((cast sc.ctorId, armR) :: more, b2)
 
-  ensureSumTransportFn : FC -> Bool -> ClosedTerm -> SumInfo -> ClosedTerm -> SumInfo -> LowerM FnInfo
-  ensureSumTransportFn fc untrusted srcTyTm srcInfo dstTyTm dstInfo = do
+  ensureSumTransportFn : FC -> Basis -> ClosedTerm -> SumInfo -> ClosedTerm -> SumInfo -> LowerM FnInfo
+  ensureSumTransportFn fc basis srcTyTm srcInfo dstTyTm dstInfo = do
     known <- demands fc !(evaluated dstTyTm) (TSum dstInfo.sumId)
     let loc = fcToLoc fc
         building = "__idr_transport_sum[" ++ show srcInfo.sumId ++ "," ++ show dstInfo.sumId
-              ++ "," ++ show untrusted ++ "@" ++ show loc ++ "]"
+              ++ "," ++ show basis ++ "@" ++ show loc ++ "]"
         key = building ++ show known
     st <- get LSt
     case StringMap.lookup key st.fnMap of
@@ -158,10 +175,10 @@ mutual
           [srcP] =>
             let bodyAct : Core (Either FrontErr RegionEnd)
                 bodyAct = if changing then ok (CrashAt CrashPremiseFalse loc, b0) else case srcInfo.ctors of
-                  [sCtor] => buildCtorTransport fc untrusted srcP srcTyTm sCtor dstTyTm dstInfo b0
+                  [sCtor] => buildCtorTransport fc basis srcP srcTyTm sCtor dstTyTm dstInfo b0
                   _ =>
                     bindL (pure (emitTag loc srcP b0)) $ \(tagU, b1) =>
-                    bindL (buildSumArms fc untrusted srcP srcTyTm srcInfo.ctors dstTyTm dstInfo b1) $ \(arms, b2) =>
+                    bindL (buildSumArms fc basis srcP srcTyTm srcInfo.ctors dstTyTm dstInfo b1) $ \(arms, b2) =>
                     let bd = enterArm b2 in
                     bindL (finishSubRegionM (CrashAt CrashPremiseFalse loc, bd)) $ \(defR, b3) =>
                       ok (BranchOn tagU arms defR, b3)
@@ -172,16 +189,26 @@ mutual
                  ok info
           _ => failE (ErrInternal info.mangledName Misfit)
 
-  ||| Structural representation transport for `rewrite__impl` and `replace` when
-  ||| source and destination types differ in physical layout (e.g. `Fin 6 -> Fin 1`,
-  ||| `(Nat -> Fin 6) -> (Nat -> Fin 1)`, `Box 6 -> Box 1`, `Maybe (Fin 6) -> Maybe (Fin 1)`).
-  coerceTransport : FC -> Bool -> UOpId -> ClosedTerm -> Ty -> ClosedTerm -> Ty ->
+  ||| The one walk that brings a value to the layout of another type (`Fin 6 -> Fin 1`,
+  ||| `(Nat -> Fin 6) -> (Nat -> Fin 1)`, `Maybe (Fin 6) -> Maybe (Fin 1)`). Every number
+  ||| on the way meets the bound of its new layout or ends the run. Two sums are one type
+  ||| only if they were laid out for it: types known to differ are refused.
+  coerceTransport : FC -> Basis -> UOpId -> ClosedTerm -> Ty -> ClosedTerm -> Ty ->
                     FnBuilder -> LowerM (UOpId, FnBuilder)
-  coerceTransport fc untrusted uid srcTyTm srcTy dstTyTm dstTy b0 = do
+  coerceTransport fc basis uid srcGiven srcTy dstGiven dstTy b0 = do
     let loc = fcToLoc fc
+    srcTyTm <- stated srcGiven srcTy; dstTyTm <- stated dstGiven dstTy
     mDstBnd <- extractFinBound dstTyTm
-    (test, _) <- casting fc untrusted srcTyTm srcTy dstTyTm dstTy
-    if not test then ok (uid, b0)
+    (test, clash) <- casting fc basis srcTyTm srcTy dstTyTm dstTy
+    let failOrCrash : Core (Either FrontErr (UOpId, FnBuilder))
+        -- No look at the elements of an array or a cell would settle it: they can be
+        -- written later through the old type.
+        failOrCrash = if srcTy == dstTy && not clash then ok (uid, b0)
+          else if basis == Presumed || basis == Proved && clash
+            then bindL (ensureFinCrashFn fc dstTy) $ \info => pure (emitCall loc info [] b0)
+            else layoutMismatch fc srcTy dstTy
+    if basis == SameType && clash then layoutMismatch fc srcTy dstTy
+      else if not test then ok (uid, b0)
       else bindL (emitFinCoerce fc mDstBnd uid srcTy dstTy b0) $ \case
         Just res => ok res
         Nothing => case (srcTy, dstTy) of
@@ -192,24 +219,23 @@ mutual
               (dstDomTm, dstCodTm) <- peelClosTerms fc dstTyTm
               bindL (pure (enterLambda loc dstH [(uid, TClosure srcCid)] b0)) $ \(pIds, b1) =>
                 case (dstH.closBinder, srcH.closBinder, pIds) of
-                  (RuntimeBinder dArgTy _, RuntimeBinder sArgTy _, [argU, capU]) =>
-                    bindL (coerceTransport fc untrusted argU dstDomTm dArgTy srcDomTm sArgTy b1) $ \(argU', b2) =>
+                  (RuntimeBinder dArgTy dMode, RuntimeBinder sArgTy sMode, [argU, capU]) =>
+                    if basis == SameType && dMode /= sMode then failOrCrash else bindL (coerceTransport fc basis argU dstDomTm dArgTy srcDomTm sArgTy b1) $ \(argU', b2) =>
                     bindL (emitApplyHandleM fc srcH capU [argU'] b2) $ \(rawRes, b3) =>
-                    bindL (coerceTransport fc untrusted rawRes srcCodTm srcH.retTy dstCodTm dstH.retTy b3) $ \(res', b4) =>
+                    bindL (coerceTransport fc basis rawRes srcCodTm srcH.retTy dstCodTm dstH.retTy b3) $ \(res', b4) =>
                       pure (finishBody loc (YieldValue res', b4))
                   (ErasedBinder, ErasedBinder, [capU]) =>
                     bindL (emitApplyHandleM fc srcH capU [] b1) $ \(rawRes, b2) =>
-                    bindL (coerceTransport fc untrusted rawRes srcCodTm srcH.retTy dstCodTm dstH.retTy b2) $ \(res', b3) =>
+                    bindL (coerceTransport fc basis rawRes srcCodTm srcH.retTy dstCodTm dstH.retTy b2) $ \(res', b3) =>
                       pure (finishBody loc (YieldValue res', b3))
-                  _ => failOrCrash "closure transport binder mismatch" "ensure transported functions have compatible arity"
+                  _ => failOrCrash
           (TSum srcSid, TSum dstSid) =>
             bindL (lookupSumInfo srcSid) $ \mSrc =>
             bindL (lookupSumInfo dstSid) $ \mDst =>
             case (mSrc, mDst) of
-              (Just srcInfo, Just dstInfo) =>
-                if not srcInfo.isUnion && not dstInfo.isUnion
-                  then bindL (ensureSumTransportFn fc untrusted srcTyTm srcInfo dstTyTm dstInfo) $ \info => pure (emitCall loc info [uid] b0)
-                  else failOrCrash ("cannot transport union " ++ show srcTy ++ " to " ++ show dstTy) "refine the type before rewriting"
+              (Just srcInfo, Just dstInfo) => case (srcInfo.origin, dstInfo.origin) of
+                (Nominal _, Nominal _) => bindL (ensureSumTransportFn fc basis srcTyTm srcInfo dstTyTm dstInfo) $ \info => pure (emitCall loc info [uid] b0)
+                _ => failOrCrash
               _ => failE (refuse RefType fc ("missing sum layout during transport from " ++ show srcTy ++ " to " ++ show dstTy) "report this issue")
           (TMemo srcInner, TMemo dstInner) => do
             let innerOf : ClosedTerm -> Core ClosedTerm
@@ -219,19 +245,18 @@ mutual
               ([capU], b1) => do
                 st <- get LSt
                 Right (forced, _, b2) <- pure (emitMemoForce (crashLoc st fc) capU b1) | Left err => failE err
-                bindL (coerceTransport fc untrusted forced sInTm srcInner dInTm dstInner b2) $ \(res', b3) =>
+                bindL (coerceTransport fc basis forced sInTm srcInner dInTm dstInner b2) $ \(res', b3) =>
                   pure (finishBody loc (YieldValue res', b3))
               (_, b1) => failE (ErrInternal (builderFnName b1) Misfit)
-          _ => failOrCrash ("cannot transport " ++ show srcTy ++ " to " ++ show dstTy) "ensure rewritten types have compatible representations"
+          _ => failOrCrash
     where
-      failOrCrash : String -> String -> Core (Either FrontErr (UOpId, FnBuilder))
-      failOrCrash msg hint = do
-        -- No look at the elements of an array or a cell would settle it: they can be
-        -- written later through the old type.
-        (_, clash) <- casting fc untrusted srcTyTm srcTy dstTyTm dstTy
-        if srcTy == dstTy && not clash then ok (uid, b0)
-          else if untrusted || clash then bindL (ensureFinCrashFn fc dstTy) $ \info => pure (emitCall (fcToLoc fc) info [] b0)
-          else failE (refuse RefType fc msg hint)
+      -- What a sum was laid out for says more than a place that meets only its layout.
+      stated : ClosedTerm -> Ty -> Core ClosedTerm
+      stated tm (TSum sid) = if basis /= SameType then pure tm else
+        (\st => case lookup (cast sid) st.sumInfos of
+          Just (MkSumInfo _ n _ (Nominal args)) => foldl (App fc) (Ref fc (TyCon (length args)) n) args
+          _ => tm) <$> get LSt
+      stated tm _ = pure tm
 
 -- Specialization can omit leading erased binders. Skipping a stored binder
 -- would pair the next argument with the wrong field type.
@@ -247,8 +272,8 @@ ctorFields ci args = go (minus (length ci.erasedPos) (length args)) ci.erasedPos
 
 ||| Inject into or project out of a closed type-function union sum when a
 ||| statically refined branch meets a generalized type-function boundary.
-||| Rebuild indexed sums only after checking both producers and all live fields.
-||| Use the same field instantiation for admission and transport.
+||| Only its tag says which member of a union holds a number, so where there are more
+||| than one it is read as a natural and tested against the bound asked for.
 public export
 coerceUnionVal : FC -> UOpId -> Ty -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
 coerceUnionVal fc uid actTy expTy b0 =
@@ -256,21 +281,30 @@ coerceUnionVal fc uid actTy expTy b0 =
   else if expTy == TUnit then ok (emitConst CUnit b0)
   else bindL (findUnionMember expTy actTy) $ \case
     Just (_, ci) => pure (emitCon (fcToLoc fc) ci (if actTy == TUnit then [] else [uid]) b0)
-    Nothing => bindL (findUnionMember actTy expTy) $ \case
-      Just (as, ci) => pure (projectIndexed (fcToLoc fc) as ci 0 uid b0)
+    Nothing => bindL (unionOf actTy) $ \case
+      Just info => do
+        st <- get LSt
+        let project = \ci, ty => bindL (pure (projectIndexed (fcToLoc fc) info ci 0 uid b0)) $ \(u, b1) =>
+              coerceUnionVal fc u ty expTy b1
+            member = unionMember expTy info
+            held = numbers st.sumInfos info
+            asNumber = expTy == TBig || isJust (finBoundOfTy expTy) && (isNothing member || elem [expTy] (map (.fieldTys) held))
+        case (asNumber, held, member) of
+          (True, [ci@(MkCtorInfo _ _ _ _ _ [ty] _)], _) => project ci ty
+          (True, _, _) => bindL (ensureUnionFinFn fc info) $ \fn =>
+            bindL (pure (emitCall (fcToLoc fc) fn [uid] b0)) $ \(n, b1) => coerceUnionVal fc n TBig expTy b1
+          (False, _, Just ci) => project ci expTy
+          (False, _, Nothing) => layoutMismatch fc actTy expTy
       Nothing => bindL (emitFinCoerce fc Nothing uid actTy expTy b0) $ \case
         Just res => ok res
-        Nothing => bindL (finRefinementTerms fc actTy expTy) $ \case
-          Just (srcTm, dstTm) => coerceTransport fc False uid srcTm actTy dstTm expTy b0
-          Nothing => failE (refuse RefType fc
-            ("type mismatch: value has type " ++ show actTy ++ ", expected " ++ show expTy)
-            "ensure expressions have consistent concrete types across calls and branches")
+        Nothing => coerceTransport fc SameType uid (Erased fc Placeholder) actTy (Erased fc Placeholder) expTy b0
   where
+    unionOf : Ty -> Core (Either FrontErr (Maybe SumInfo))
+    unionOf (TSum sid) = bindL (lookupSumInfo sid) $ \info => ok (info >>= \si => toMaybe si.isUnion si)
+    unionOf _ = ok Nothing
+
     findUnionMember : Ty -> Ty -> Core (Either FrontErr (Maybe (SumInfo, CtorInfo)))
-    findUnionMember (TSum sid) memTy = bindL (lookupSumInfo sid) $ \case
-      Just si => ok (if si.isUnion then map (si,) (unionMember memTy si) else Nothing)
-      Nothing => ok Nothing
-    findUnionMember _ _ = ok Nothing
+    findUnionMember ty memTy = bindL (unionOf ty) $ \info => ok (info >>= \si => map (si,) (unionMember memTy si))
 
 -- An open-bound Fin producer (such as `toFin : Nat -> {0 n : Nat} -> Fin n`
 -- using a partial proof) lowers to `TBig`. Preserve that `TBig` binding at a
@@ -348,9 +382,8 @@ applyClosureArgs : LowerCallbacks -> FC -> LocalEnv vars -> UOpId -> Ty ->
 applyClosureArgs _ _ _ curUid curTy [] b = ok (curUid, curTy, b)
 applyClosureArgs cb fc lenv curUid curTy@(TSum sid) (a :: rest) b0 = do
   st <- get LSt
-  case IntMap.lookup (cast sid) st.polyTys of
-    Nothing     => invalidApplication fc curTy
-    Just polyTy =>
+  case (.origin) <$> IntMap.lookup (cast sid) st.sumInfos of
+    Just (Functions polyTy) =>
       bindL (polyArgument fc polyTy a lenv) $ \(arg, remRetTy) =>
       bindL (lowerTypeTerm fc remRetTy) $ \retTy => do
         st1 <- get LSt
@@ -369,6 +402,7 @@ applyClosureArgs cb fc lenv curUid curTy@(TSum sid) (a :: rest) b0 = do
         case arg of
           Left _ => apply [] b0
           Right (dom, _) => bindL (cb.cbLowerExpr fc lenv a dom b0) $ \(u, next) => apply [u] next
+    _ => invalidApplication fc curTy
 applyClosureArgs cb fc lenv uid ty@(TClosure cid) (a :: rest) b =
   bindL (requireClosHandle fc cid) $ \h =>
     let apply : List UOpId -> FnBuilder -> Core (Either FrontErr (UOpId, Ty, FnBuilder))
@@ -1011,7 +1045,8 @@ lowerRewriteApp m cb fc fullN gdef ar rwK callArgs extraArgs lenv expTy b0 = do
   untrusted <- case callArgs of
     _ :: _ :: _ :: _ :: rule :: _ => not <$> isProofTermTrusted (substStaticEnv lenv rule)
     _ => pure True
-  let callRwMono =
+  let basis = if untrusted then Presumed else Proved
+      callRwMono =
         bindL (partitionCallArgs {target=if isNil extraArgs then Just gdef else Nothing} fc ar gdef callArgs lenv) $ \(params, rtTerms) =>
           lowerMonoCall m cb fc fullN gdef (RewriteCall untrusted) callArgs extraArgs params rtTerms lenv expTy b0
   case callArgs of
@@ -1020,11 +1055,11 @@ lowerRewriteApp m cb fc fullN gdef ar rwK callArgs extraArgs lenv expTy b0 = do
           (srcTyTm, dstTyTm) = case rwK of RwImpl => (App fc pCl yCl, App fc pCl xCl); RwReplace => (App fc pCl xCl, App fc pCl yCl)
       bindL (lowerTypeTerm fc srcTyTm) $ \srcTy =>
         bindL (lowerTypeTerm fc dstTyTm) $ \dstTy => do
-          (test, _) <- casting fc untrusted srcTyTm srcTy dstTyTm dstTy
+          (test, _) <- casting fc basis srcTyTm srcTy dstTyTm dstTy
           if not test
             then callRwMono
             else bindL (cb.cbLowerExpr fc lenv valTm srcTy b0) $ \(valUid, b1) =>
-                   bindL (coerceTransport fc untrusted valUid srcTyTm srcTy dstTyTm dstTy b1) $ \(trUid, b2) =>
+                   bindL (coerceTransport fc basis valUid srcTyTm srcTy dstTyTm dstTy b1) $ \(trUid, b2) =>
                      applyAndCoerce m cb fc lenv trUid dstTy extraArgs expTy b2
     _ => callRwMono
 

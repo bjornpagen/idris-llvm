@@ -822,152 +822,6 @@ sumCtorFieldTerms fc sumTyTm ctorName = do
       bMap = fromMaybe IntMap.empty (binderParamMap allPos tArgs cTy)
   mapMaybe (\(_, isE, dom) => if isE then Nothing else Just (force dom)) <$> instantiateCtorBinders fc bMap cTy
 
-mkVarAt : (vs : Scope) -> Nat -> Maybe (Var vs)
-mkVarAt [] _            = Nothing
-mkVarAt (_ :: _) Z      = Just Var.first
-mkVarAt (_ :: rs) (S k) = Var.later <$> mkVarAt rs k
-
-reconstructKeyTerm : {auto c : Ref Ctxt Defs} -> List KeyNode -> Core (Maybe ClosedTerm)
-reconstructKeyTerm nodes = map fst . (\case Just (t, []) => Just (t, ()); _ => Nothing) <$> parse [] nodes
-  where
-    parse : (vs : Scope) -> List KeyNode -> Core (Maybe (Term vs, List KeyNode))
-    parse _ (Form "_" :: rs)    = pure (Just (Erased EmptyFC Placeholder, rs))
-    parse _ (Form "type" :: rs) = pure (Just (TType EmptyFC (UN (Basic (known KType))), rs))
-    parse _ (Literal lit :: rs) = pure (Just (PrimVal EmptyFC lit, rs))
-    parse vs (Bound i :: rs)    = pure (map (\v => (Local EmptyFC Nothing v.varIdx v.varPrf, rs)) (mkVarAt vs i))
-    parse _ (GlobalRef n :: rs) = do
-      defs <- get Ctxt; fullN <- toFullNames n
-      Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => pure Nothing
-      let nt = case gd.definition of TCon ar _ _ _ _ _ _ => TyCon ar; DCon tag ar _ => DataCon tag ar; _ => Func
-      pure (Just (Ref EmptyFC nt fullN, rs))
-    parse vs (Form "app" :: rs) = do
-      Just (f, rs1) <- parse vs rs | Nothing => pure Nothing
-      Just (x, rs2) <- parse vs rs1 | Nothing => pure Nothing
-      pure (Just (App EmptyFC f x, rs2))
-    parse vs (Form "delayed" :: Form rStr :: rs) = do
-      Just lr <- pure (case rStr of "Lazy" => Just LLazy; "Inf" => Just LInf; "Unkown" => Just LUnknown; _ => Nothing) | Nothing => pure Nothing
-      Just (t, rs1) <- parse vs rs | Nothing => pure Nothing
-      pure (Just (TDelayed EmptyFC lr t, rs1))
-    parse vs (Form tag :: Form rStr :: rs) = do
-      True <- pure (tag == "pi" || tag == "lam") | False => pure Nothing
-      Just rig <- pure (case rStr of "0" => Just erased; "1" => Just linear; "w" => Just top; _ => Nothing) | Nothing => pure Nothing
-      Just (dom, rs1) <- parse vs rs | Nothing => pure Nothing
-      let x = MN (known Kx) 0
-          b = if tag == "pi" then Pi EmptyFC rig Explicit dom else Lam EmptyFC rig Explicit dom
-      Just (sc, rs2) <- parse (x :: vs) rs1 | Nothing => pure Nothing
-      pure (Just (Bind EmptyFC x b sc, rs2))
-    parse _ _ = pure Nothing
-
-sumSourceTerm : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                Nat -> Core (Maybe (Name, List ClosedTerm, ClosedTerm))
-sumSourceTerm sid = do
-  Just tyN <- pure ((.tyName) <$> lookup (cast sid) (!(get LSt)).sumInfos) | _ => pure Nothing
-  Just (Right argKeys, _) <- pure (find (\(_, s) => s == sid) (SortedMap.toList (!(family tyN)).sums)) | _ => pure Nothing
-  Just (TCon ar _ _ _ _ _ _) <- lookupDefExact tyN (!(get Ctxt)).gamma | _ => pure Nothing
-  Just argTms <- sequence <$> traverse reconstructKeyTerm argKeys | Nothing => pure Nothing
-  pure (Just (tyN, argTms, foldl (App EmptyFC) (Ref EmptyFC (TyCon ar) tyN) argTms))
-
-||| Verify that two distinct physical sum layouts belong to the same nominal
-||| algebraic data type and differ solely by `Fin` bound refinement (concrete
-||| bound vs open `TBig` bound) inside compatible constructors, returning their
-||| reconstructed source type terms for structural transport.
-public export
-finRefinementTerms : FC -> Ty -> Ty -> LowerM (Maybe (ClosedTerm, ClosedTerm))
-finRefinementTerms fc (TSum srcSid) (TSum dstSid) =
-  if srcSid == dstSid then ok Nothing else ok !(checkSum [] srcSid dstSid)
-  where
-    checkTerms : List (Nat, Nat) -> ClosedTerm -> Ty -> ClosedTerm -> Ty -> Core Bool
-    checkSum   : List (Nat, Nat) -> Nat -> Nat -> Core (Maybe (ClosedTerm, ClosedTerm))
-
-    finArg : ClosedTerm -> Core (Maybe ClosedTerm)
-    finArg tm = case unwindApp tm of
-      (Ref _ (TyCon _) tn, [nTm]) => pure (if classifyTyConName !(toFullNames tn) == Just STFin then Just nTm else Nothing)
-      _ => pure Nothing
-
-    sameNonFinHead : ClosedTerm -> ClosedTerm -> Core Bool
-    sameNonFinHead (PrimVal _ (PrT p1)) (PrimVal _ (PrT p2)) = pure (p1 == p2)
-    sameNonFinHead (TType _ _)          (TType _ _)          = pure True
-    sameNonFinHead (Erased _ _)         (Erased _ _)         = pure True
-    sameNonFinHead s d = case (unwindApp s, unwindApp d) of
-      ((Ref _ (TyCon _) sn, _), (Ref _ (TyCon _) dn, _)) => (==) <$> toFullNames sn <*> toFullNames dn
-      ((Ref _ Func sn, _),      (Ref _ Func dn, _))      => (==) <$> toFullNames sn <*> toFullNames dn
-      _                                                  => pure False
-
-    checkWrapped : List (Nat, Nat) -> SpecialTyCon -> ClosedTerm -> Ty -> ClosedTerm -> Ty -> Core Bool
-    checkWrapped seen stc sTm sIn dTm dIn = case (unwindApp sTm, unwindApp dTm) of
-      ((Ref _ (TyCon _) sTn, [sA]), (Ref _ (TyCon _) dTn, [dA])) =>
-        if classifyTyConName !(toFullNames sTn) == Just stc && classifyTyConName !(toFullNames dTn) == Just stc
-          then checkTerms seen sA sIn dA dIn else pure False
-      _ => pure False
-
-    checkTerms seen rawS sTy rawD dTy = do
-      sTm <- normaliseHead rawS; dTm <- normaliseHead rawD
-      case (!(finArg sTm), !(finArg dTm)) of
-        (Just sN, Just dN) => case (!(closedNatBound sN), !(closedNatBound dN)) of
-          (Just a,  Just b)  => pure (a == b && sTy == dTy)
-          (Just _,  Nothing) => pure (dTy == TBig)
-          (Nothing, Just _)  => pure (sTy == TBig)
-          (Nothing, Nothing) => pure (sTy == TBig && dTy == TBig)
-        (Nothing, Nothing) => case (sTy, dTy) of
-          (TSum sSid, TSum dSid) =>
-            if !(sameNonFinHead sTm dTm) then if sSid == dSid then pure True else isJust <$> checkSum seen sSid dSid else pure False
-          (TMemo sIn, TMemo dIn) => case (sTm, dTm) of
-            (TDelayed _ _ sI, TDelayed _ _ dI) => checkTerms seen sI sIn dI dIn
-            _ => pure False
-          (TIOArray sIn, TIOArray dIn) => if sIn == dIn then checkWrapped seen STArrayData sTm sIn dTm dIn else pure False
-          (TIORef sIn, TIORef dIn)     => if sIn == dIn then checkWrapped seen STMut sTm sIn dTm dIn else pure False
-          (TClosure sCid, TClosure dCid) => do
-            st <- get LSt
-            Just sH <- pure (lookupClosHandle sCid st.closTable) | Nothing => pure False
-            Just dH <- pure (lookupClosHandle dCid st.closTable) | Nothing => pure False
-            let sub0 : {0 x : Name} -> Term [x] -> ClosedTerm
-                sub0 = subst (Erased fc Placeholder)
-            case (sTm, dTm, sH.closBinder, dH.closBinder) of
-              (Bind _ _ (Pi _ sr _ _) sC, Bind _ _ (Pi _ dr _ _) dC, ErasedBinder, ErasedBinder) =>
-                if isErased sr && isErased dr then checkTerms seen (sub0 sC) sH.retTy (sub0 dC) dH.retTy else pure False
-              (Bind _ _ (Pi _ sr _ sD) sC, Bind _ _ (Pi _ dr _ dD) dC, RuntimeBinder sA sM, RuntimeBinder dA dM) =>
-                if not (isErased sr) && not (isErased dr) && sM == dM && !(checkTerms seen dD dA sD sA)
-                  then checkTerms seen (sub0 sC) sH.retTy (sub0 dC) dH.retTy else pure False
-              (_, _, RuntimeBinder TUnit Owned, RuntimeBinder TUnit Owned) => checkWrapped seen STIO sTm sH.retTy dTm dH.retTy
-              _ => pure False
-          _ => if sTy /= dTy || not !(sameNonFinHead sTm dTm) then pure False
-               else case (!(extractUnitReceiptVal sTm), !(extractUnitReceiptVal dTm)) of
-                 (Just sV, Just dV) => checkTerms seen sV sTy dV dTy
-                 (Nothing, Nothing) => pure True
-                 _                  => pure False
-        _ => pure False
-
-    allFields : List (Nat, Nat) -> List (ClosedTerm, Ty) -> List (ClosedTerm, Ty) -> Core Bool
-    allFields _ [] [] = pure True
-    allFields seen ((sT, sTy) :: ss) ((dT, dTy) :: ds) =
-      if !(checkTerms seen sT sTy dT dTy) then allFields seen ss ds else pure False
-    allFields _ _ _ = pure False
-
-    checkCtors : List (Nat, Nat) -> ClosedTerm -> ClosedTerm -> List CtorInfo -> List CtorInfo -> Bool -> Core Bool
-    checkCtors _ _ _ [] [] hasOverlap = pure hasOverlap
-    checkCtors seen srcTm dstTm (sc :: scs) (dc :: dcs) hasOverlap = do
-      True <- pure (sc.ctorId == dc.ctorId && sc.ctorName == dc.ctorName) | False => pure False
-      if sc.isImpossible || dc.isImpossible then checkCtors seen srcTm dstTm scs dcs hasOverlap else do
-        True <- pure (sc.erasedPos == dc.erasedPos && length sc.fieldTys == length dc.fieldTys) | False => pure False
-        sTms <- sumCtorFieldTerms fc srcTm sc.ctorName
-        dTms <- sumCtorFieldTerms fc dstTm dc.ctorName
-        True <- pure (length sTms == length sc.fieldTys && length dTms == length dc.fieldTys) | False => pure False
-        if !(allFields seen (zip sTms sc.fieldTys) (zip dTms dc.fieldTys)) then checkCtors seen srcTm dstTm scs dcs True else pure False
-    checkCtors _ _ _ _ _ _ = pure False
-
-    checkSum seen sSid dSid =
-      if elem (sSid, dSid) seen then pure (Just (Erased fc Placeholder, Erased fc Placeholder)) else do
-        st <- get LSt
-        Just sInfo <- pure (lookup (cast sSid) st.sumInfos) | Nothing => pure Nothing
-        Just dInfo <- pure (lookup (cast dSid) st.sumInfos) | Nothing => pure Nothing
-        True <- pure (not sInfo.isUnion && not dInfo.isUnion && sInfo.tyName == dInfo.tyName) | False => pure Nothing
-        Just (sN, sArgs, sTm) <- sumSourceTerm sSid | Nothing => pure Nothing
-        Just (dN, dArgs, dTm) <- sumSourceTerm dSid | Nothing => pure Nothing
-        True <- pure (sN == dN && length sArgs == length dArgs && all (\(a, b) => termCompat a b) (zip sArgs dArgs)) | False => pure Nothing
-        okC <- checkCtors ((sSid, dSid) :: seen) sTm dTm sInfo.ctors dInfo.ctors False
-        pure (if okC then Just (sTm, dTm) else Nothing)
-finRefinementTerms _ _ _ = ok Nothing
-
 mutual
   lowerTypeFnUnion : FC -> Name -> List ClosedTerm -> ClosedTerm -> LowerM Representation
   lowerTypeFnUnion fc fn args origTy = do
@@ -982,21 +836,27 @@ mutual
         Common rep _ => ok rep
         Separate => do
           let uniq = dedupTys (map physical (x :: xs))
+          fins <- dedupTys . catMaybes <$> traverse finLayout (zip leavesFull (x :: xs))
           fam <- family fullN
-          case lookup (Left uniq) fam.sums of
+          case lookup (Left (uniq, fins)) fam.sums of
             Just sid => ok (Whole (TSum sid))
             Nothing => do
               let sid = (!(get LSt)).nextSum
                   mkC = \cid, t => if t == TUnit then MkCtorInfo sid fullN cid 0 [] [] False
                                    else MkCtorInfo sid fullN cid 1 [False] [t] False
                   cInfos = zipWith mkC [0 .. length uniq] uniq
-              note fullN { sums $= insert (Left uniq) sid }
-              update LSt { nextSum := S sid, sumInfos $= insert (cast sid) (MkSumInfo sid fullN cInfos True) }
+              note fullN { sums $= insert (Left (uniq, fins)) sid }
+              update LSt { nextSum := S sid, sumInfos $= insert (cast sid) (MkSumInfo sid fullN cInfos (Union fins)) }
               ok (Whole (TSum sid))
     where
       failUnk : Core (Either FrontErr Representation)
       failUnk = failE (refuse RefUnsupported fc ("unsupported type expression: " ++ show origTy)
                   "use monomorphic primitive, function, lazy, or algebraic data types")
+
+      finLayout : (ClosedTerm, Representation) -> Core (Maybe Ty)
+      finLayout (t, rep) = case unwindApp !(normaliseHead t) of
+        (Ref _ (TyCon _) tn, [_]) => (\n => toMaybe (classifyTyConName n == Just STFin) (physical rep)) <$> toFullNames tn
+        _ => pure Nothing
 
       lowerAll : List ClosedTerm -> Core (Either FrontErr (List Representation))
       lowerAll []        = ok []
@@ -1064,7 +924,7 @@ mutual
         Right () <- checkNonRegularData fc fullN (typeArgPositions 0 tdef.type) dcons | Left err => failE err
         note fullN { sums $= insert (Right args) sid }
         update LSt { nextSum := S sid, openSums $= NameMap.insert fullN (visit :: parents)
-                   , sumInfos $= insert (cast sid) (MkSumInfo sid fullN [] False) }
+                   , sumInfos $= insert (cast sid) (MkSumInfo sid fullN [] (Nominal keyArgs)) }
         fields <- lowerCtors fc sid relPos keyArgs 0 dcons
         later <- get LSt
         let done = { openSums := st.openSums } later
@@ -1073,7 +933,7 @@ mutual
           then put LSt done >> failE (refuse RefHook fc
                  ("in-place hook type " ++ show fullN ++ " has more than one constructor with fields")
                  "an in-place type may have at most one constructor holding fields")
-          else put LSt ({ sumInfos $= insert (cast sid) (MkSumInfo sid fullN cInfos False) } done) >> ok sid
+          else put LSt ({ sumInfos $= insert (cast sid) (MkSumInfo sid fullN cInfos (Nominal keyArgs)) } done) >> ok sid
 
   -- Decide the entire telescope before allocating a signature. A single
   -- specialized binder makes the whole function a closed family. Otherwise
@@ -1106,8 +966,7 @@ mutual
         let nm = UN (Basic pn)
         put LSt ({ nextSum := S sid
                  , polySums $= insert key sid
-                 , sumInfos $= insert (cast sid) (MkSumInfo sid nm [] False)
-                 , polyTys $= insert (cast sid) masked
+                 , sumInfos $= insert (cast sid) (MkSumInfo sid nm [] (Functions masked))
                  , polyMems $= insert (cast sid) []
                  } st)
         ok sid

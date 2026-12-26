@@ -442,19 +442,17 @@ emitFinCoerce {cause} fc mDstBound uid actTy expTy b0 =
 unionFin : Loc -> IntMap SumInfo -> SumInfo -> UOpId -> FnBuilder -> Either FrontErr RegionEnd
 unionFin loc sums sinfo cell b0 = do
   (tagU, b1) <- emitTag loc cell b0
-  (arms, b2) <- foldlM addArm ([], b1) sinfo.ctors
+  (arms, b2) <- foldlM addArm ([], b1) (numbers sums sinfo)
   (badA, b3) <- switchArm b2 (\b => Right (CrashAt CrashPremiseFalse loc, b))
   Right (BranchOn tagU arms badA, b3)
   where
     addArm : (List (Integer, RegionId), FnBuilder) -> CtorInfo -> Either FrontErr (List (Integer, RegionId), FnBuilder)
     addArm (arms, b0) ci = map (\(r, b1) => ((cast ci.ctorId, r) :: arms, b1)) $ switchArm b0 $ \b => case ci.fieldTys of
       [] => yield (Right (emitConst (CBig 0) b))
-      ty :: _ => emitField loc ci 0 cell b >>= \(u, b1) => case (ty, finBoundOfTy ty) of
-        (TBig, _) => Right (YieldValue u, b1)
-        (_, Just _) => emitFinUnwrap loc u ty b1 >>= \(raw, _, b2) => yield (emitCast loc CastNumWiden TBig raw b2)
-        (TSum sid, _) => maybe (Right (CrashAt CrashPremiseFalse loc, b1)) (\inner => unionFin loc sums inner u b1)
-                           (IntMap.lookup (cast sid) sums >>= \inner => if inner.isUnion then Just inner else Nothing)
-        _ => Right (CrashAt CrashPremiseFalse loc, b1)
+      ty :: _ => emitField loc ci 0 cell b >>= \(u, b1) => case ty of
+        TBig => Right (YieldValue u, b1)
+        TSum sid => maybe (Right (CrashAt CrashPremiseFalse loc, b1)) (\inner => unionFin loc sums inner u b1) (IntMap.lookup (cast sid) sums)
+        _ => emitFinUnwrap loc u ty b1 >>= \(raw, _, b2) => yield (emitCast loc CastNumWiden TBig raw b2)
 
 export
 ensureUnionFinFn : FC -> SumInfo -> LowerM FnInfo

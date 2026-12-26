@@ -43,13 +43,35 @@ import UOp.Types
 
 %default covering
 
+||| What a sum was laid out for: a data type at its arguments, the layouts a type
+||| function can return and which of them a `Fin` has, or the functions met at one
+||| polymorphic type.
+public export
+data SumOrigin = Nominal (List ClosedTerm) | Union (List Ty) | Functions ClosedTerm
+
 public export
 record SumInfo where
   constructor MkSumInfo
   sumId   : Nat
   tyName  : Name
   ctors   : List CtorInfo
-  isUnion : Bool
+  origin  : SumOrigin
+
+public export
+(.isUnion) : SumInfo -> Bool
+info.isUnion = case info.origin of Union _ => True; Nominal _ => False; Functions _ => False
+
+||| The members of a union that hold a natural or a `Fin`, whose number at any bound
+||| may be in either. A machine integer of the same layout is none.
+export
+numbers : IntMap SumInfo -> SumInfo -> List CtorInfo
+numbers sums info = case info.origin of
+  Union fins => filter (\ci => case ci.fieldTys of
+    [] => elem TUnit fins
+    TSum sid :: _ => maybe False (not . isNil . numbers sums) (lookup (cast sid) sums)
+    ty :: _ => ty == TBig || elem ty fins) info.ctors
+  Nominal _ => []
+  Functions _ => []
 
 ||| Condition under which a parametric receipt or action wrapper lowers to a
 ||| zero-wrapper unit-state representation (`TokAlwaysUnit` for `IORes`/`IO`/`Core`;
@@ -199,7 +221,7 @@ record Family where
   hides     : SortedMap TypeArguments (Maybe Bool)
   relevant  : SortedMap ((Bool, Bool), List (Nat, List KeyNode)) NatSet
   scans     : SortedMap TypeArguments (List ClosedTerm, List ScanStep)
-  sums      : SortedMap (Either (List Ty) TypeArguments) Nat
+  sums      : SortedMap (Either (List Ty, List Ty) TypeArguments) Nat
   written   : Maybe Nat
   seqLayout : Maybe (Maybe (Name, ConsShape, CarrierInfo))
 
@@ -459,7 +481,6 @@ record LowerState where
   bodyReadMap : SortedMap (Name, Nat) Bool
   trustedMap  : NameMap Bool
   traceLower  : Bool
-  polyTys          : IntMap ClosedTerm
   polyMems         : IntMap (List PolyMember)
   polySites        : SortedMap ApplyKey PolyApplySite
   premiseSites     : SortedMap FnId Sites
@@ -479,7 +500,7 @@ initialLowerState : Buffer -> List ModuleIdent -> Bool -> RustRegistry -> LowerS
 initialLowerState buf mods tracing imports =
   MkLowerState buf 0 empty NameMap.empty empty emptyClosTable emptyBound empty NameMap.empty empty
     empty empty NameMap.empty mods (MkFnScope True False Nothing Nothing Nothing [] (Settled False) 0)
-    NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty NameMap.empty tracing empty empty empty empty
+    NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty NameMap.empty tracing empty empty empty
     imports NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty
 

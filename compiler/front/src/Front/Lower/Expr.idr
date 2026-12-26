@@ -139,19 +139,18 @@ mutual
                 Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
   lowerLambda cb fc lenv fullTm rig sc expTy b0 = do
     st <- get LSt
-    let isPoly = case expTy of TSum sid => isJust (lookup (cast sid) st.polyTys); _ => False
-    case (isPoly, expTy) of
-      (True, TSum sid) => packPolyFn fc sid lenv fullTm b0
-      (_, TClosure cid) => bindL (requireClosHandle fc cid) buildLam
-      (_, TSum sid) =>
+    case expTy of
+      TClosure cid => bindL (requireClosHandle fc cid) buildLam
+      TSum sid =>
         bindL (lookupSumInfo sid) $ \case
-          Just (MkSumInfo _ _ ctors True) => case mapMaybe (functionMember st) ctors of
+          Just (MkSumInfo _ _ _ (Functions _)) => packPolyFn fc sid lenv fullTm b0
+          Just (MkSumInfo _ _ ctors (Union _)) => case mapMaybe (functionMember st) ctors of
             [(uci, fnTy)] =>
               bindL (lowerLambda cb fc lenv fullTm rig sc fnTy b0) $ \(lamU, b1) =>
                 pure (emitCon (fcToLoc fc) uci [lamU] b1)
             _ => badExpTy
           _ => badExpTy
-      (_, TUnit) => ok (emitConst CUnit b0)
+      TUnit => ok (emitConst CUnit b0)
       _ => badExpTy
     where
       badExpTy : Core (Either FrontErr (UOpId, FnBuilder))
@@ -164,8 +163,10 @@ mutual
       functionMember : LowerState -> CtorInfo -> Maybe (CtorInfo, Ty)
       functionMember st ci = case ci.fieldTys of
         [ty@(TClosure _)] => Just (ci, ty)
-        [ty@(TSum sid)] => toMaybe (isJust (lookup (cast sid) st.polyTys) ||
-                                    maybe False (.isUnion) (lookup (cast sid) st.sumInfos)) (ci, ty)
+        [ty@(TSum sid)] => case (.origin) <$> lookup (cast sid) st.sumInfos of
+          Just (Union _)     => Just (ci, ty)
+          Just (Functions _) => Just (ci, ty)
+          _                  => Nothing
         _ => Nothing
 
       buildLam : ClosHandle -> Core (Either FrontErr (UOpId, FnBuilder))
