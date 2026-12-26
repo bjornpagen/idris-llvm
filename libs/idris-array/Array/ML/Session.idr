@@ -10,6 +10,8 @@ import Array.ML.Ops
 import Array.ML.View
 import Data.Fin
 import Data.List
+import Data.Nat
+import Linear.Notation
 
 %default total
 
@@ -57,18 +59,27 @@ identity (Backing i _ _) = i
 input : Storage a -> MatrixView m n a -> Input
 input fmt v = Backing v.backingId (Elements fmt) v.backing
 
--- Adjacent differences are row lengths. The last offset is the size
--- of both entry arrays, and Fin bounds every read of the sample vector.
-offsets : Nat -> List (List a) -> List Nat
-offsets start [] = [start]
-offsets start (xs :: rest) = start :: offsets (start + length xs) rest
+-- Each row starts at the current size of both entry streams. Prepend
+-- and reverse once so no row copies the prefix built by earlier rows.
+columns : List (List (Fin n, Double)) -> (Nat, Nat, List Nat, List Nat, List Double)
+columns groups = rows groups 0 0 [] [] []
+  where
+    row : List (Fin n, Double) -> Nat -> List Nat -> List Double -> (Nat, List Nat, List Double)
+    row [] size ids ws = (size, ids, ws)
+    row ((i, w) :: xs) size ids ws = row xs (S size) (finToNat i :: ids) (w :: ws)
+
+    rows : List (List (Fin n, Double)) -> Nat -> Nat -> List Nat -> List Nat -> List Double ->
+           (Nat, Nat, List Nat, List Nat, List Double)
+    rows [] m size starts ids ws = (m, size, reverse (size :: starts), reverse ids, reverse ws)
+    rows (xs :: rest) m size starts ids ws =
+      let (end, ids', ws') = row xs size ids ws
+      in rows rest (S m) end (size :: starts) ids' ws'
 
 column : String -> BindingRole -> Nat -> Encoding a -> Vector n a -> (TensorBindingDesc, Input)
 column name role bid enc xs =
   let [<rows] = shape xs
       dt = elementType enc
-      b = MkTensorBindingDesc name role bid rows 1 0 1 1 RowMajor dt CallerInput KeepStrided
-            rows (rows * dtypeBytes dt) 0
+      b = MkTensorBindingDesc name role bid rows 1 0 1 1 RowMajor dt CallerInput KeepStrided rows
   in (b, Backing bid enc xs)
 
 export
@@ -81,16 +92,14 @@ describe target (RowSum policy seed outputs x) =
   (planRowReduce "row_sum" target policy f32Precision ReduceSum seed outputs x, [input Singles x])
 describe target (WeightedRows seed xs groups) =
   let [<n] = shape xs
-      m = length groups
-      entries = concat groups
-      inputs = [column "offsets" RoleOffsets 1 Index64 (Array.fromList (offsets 0 groups)),
-                column "indices" RoleIndices 2 Index64 (Array.fromList (map (finToNat . fst) entries)),
-                column "weights" RoleRhsWeight 3 (Elements Singles) (Array.fromList (map snd entries)),
+      (m, entries, starts, ids, ws) = columns groups
+      inputs = [column "offsets" RoleOffsets 1 Index64 (Array.fromList starts),
+                column "indices" RoleIndices 2 Index64 (Array.fromList ids),
+                column "weights" RoleRhsWeight 3 (Elements Singles) (Array.fromList ws),
                 column "samples" RoleReduceInput 4 (Elements Singles) xs]
       bs = map fst inputs ++ [describeOutputBinding "out" 0 m 1 F32]
-      op = OpWeightedRows m (length entries) n seed
-  in (MkExecutionPlanDesc "weighted_rows" op target StrictOrder f32Precision bs (computeAliasGroups bs),
-      map snd inputs)
+      op = OpWeightedRows m entries n seed
+  in (MkExecutionPlanDesc "weighted_rows" op target StrictOrder f32Precision bs, map snd inputs)
 describe target (ScaleBy factor x) =
   (planScale "scale" target factor x, [input Singles x])
 
@@ -101,10 +110,16 @@ export
 weightedScatter : (m : Nat) -> Double -> Vector n Double ->
                   Vector entries (Fin m, Fin n, Double) -> ArrayCall
 weightedScatter m seed xs updates =
-  let owners : Vector entries (Index [<m])
-      owners = mapArray (\(dst, _, _) => [<dst]) updates
-      values : Vector entries (Fin n, Double)
-      values = mapArray snd updates
+  let [<len] = shape updates
       buckets : Vector m (List (Fin n, Double))
-      buckets = accumulate (\acc, v => v :: acc) (fill [<m] []) owners values
-  in WeightedRows seed xs (map reverse (toList buckets))
+      buckets = unrestricted (LArray.withArray [<m] [] (\a => LArray.freeze (gather 0 len Refl a)))
+  in WeightedRows seed xs (foldrArray (\row, rest => reverse row :: rest) [] buckets)
+  where
+    gather : (i, left : Nat) -> (0 fits : i + left = entries) ->
+             (1 _ : LArray [<m] (List (Fin n, Double))) -> LArray [<m] (List (Fin n, Double))
+    gather _ Z _ a = a
+    gather i (S left) fits a =
+      let 0 next = trans (plusSuccRightSucc i left) fits
+          pos = natToFinLT i {prf = replace {p = LTE (S i)} next (lteAddRight (S i))}
+          (dst, v) = index1 updates pos
+      in gather (S i) left next (LArray.modify1 a dst (v ::))

@@ -14,7 +14,9 @@ import Array.ML.Contract
 import Array.ML.View
 import Data.Fin
 import Data.List
+import Data.Maybe
 import Data.Nat
+import Data.SortedMap as M
 import Data.String
 
 %default total
@@ -115,28 +117,29 @@ validateRowReduceContract whereLoc dt =
 -- Ordered pure contraction kernels
 ------------------------------------------------------------------------------
 
--- Half-open `[done, k)` tail fold in strict left-to-right index order.
--- Because `left = 0` returns `acc` unchanged, `k = 0` fills every nonempty
--- `(i, j)` output position with `seed` without any special-case branch.
-dotOrdered : MatrixView m k Double
-          -> MatrixView k n Double
-          -> Fin m
-          -> Fin n
-          -> (done : Nat)
-          -> (left : Nat)
-          -> (0 fits : done + left = k)
-          -> Double
-          -> Double
-dotOrdered _ _ _ _ _ Z _ acc = acc
-dotOrdered x w i j done (S left) fits acc =
-  let 0 next = trans (plusSuccRightSucc done left) fits
-      0 ltK : LT done k
-      ltK = replace {p = LTE (S done)} next (lteAddRight (S done))
-      t : Fin k
-      t = natToFinLT done {prf = ltK}
-      prod = at2D x i t * at2D w t j
-      acc' = acc + prod
-  in dotOrdered x w i j (S done) left next acc'
+-- A row's ViewFits at its current origin. Taking a step removes one
+-- logical element even when a broadcast leaves the physical slot fixed.
+0 RunFits : (capacity, left, base, stride : Nat) -> Type
+RunFits n left base stride = (j : Fin left) -> LT (base + finToNat j * stride) n
+
+0 advance : RunFits n (S k) base stride -> RunFits n k (base + stride) stride
+advance {base} {stride} fits j =
+  rewrite sym (plusAssociative base stride (finToNat j * stride)) in fits (FS j)
+
+rowBase : MatrixView m k Double -> Fin m -> Nat
+rowBase x i = x.offset + finToNat i * x.rowStride
+
+%inline
+sample : Vector n Double -> (base : Nat) -> (0 fits : RunFits n (S k) base stride) -> Double
+sample xs base fits =
+  index1 xs (natToFinLT base {prf = rewrite sym (plusZeroRightNeutral base) in fits FZ})
+
+dot : Vector m Double -> Vector n Double -> (dx, dy, left, i, j : Nat) ->
+      (0 x : RunFits m left i dx) -> (0 y : RunFits n left j dy) -> Double -> Double
+dot _ _ _ _ Z _ _ _ _ acc = acc
+dot xs ys dx dy (S k) i j x y acc =
+  dot xs ys dx dy k (i + dx) (j + dy) (advance x) (advance y)
+      (acc + sample xs i x * sample ys j y)
 
 ||| Direct seeded matrix projection `[m, k] x [k, n] -> [m, n]` in strict
 ||| left-to-right index order over `k`.
@@ -152,9 +155,12 @@ projectWithSeed : ArithPolicy
 projectWithSeed _ prec seed x w = do
   validateProjectionContract "Array.ML.Ops.projectWithSeed" prec x.dtype w.dtype
   let [<r, k]  = x.extents
-      [<_, c]  = w.extents
+      rhs      = transposeView w
+      [<c, _]  = rhs.extents
       outMat   : Matrix r c Double
-      outMat   = tabulate [<r, c] (\[<i, j] => dotOrdered x w i j 0 k Refl seed)
+      outMat   = tabulate [<r, c] $ \[<i, j] =>
+                   dot x.backing rhs.backing x.colStride rhs.colStride k (rowBase x i) (rowBase rhs j)
+                       (x.fits i) (rhs.fits j) seed
   pure (rowMajorView 0 prec.outputDType CallerOutput outMat)
 
 ||| Direct zero-seeded matrix projection `[m, k] x [k, n] -> [m, n]`.
@@ -196,40 +202,6 @@ projectTiedPair policy prec x p w = do
 -- Ordered pure row reduction kernels
 ------------------------------------------------------------------------------
 
-reduceSumRow : MatrixView m k Double
-            -> Fin m
-            -> (done : Nat)
-            -> (left : Nat)
-            -> (0 fits : done + left = k)
-            -> Double
-            -> Double
-reduceSumRow _ _ _ Z _ acc = acc
-reduceSumRow x i done (S left) fits acc =
-  let 0 next = trans (plusSuccRightSucc done left) fits
-      0 ltK : LT done k
-      ltK = replace {p = LTE (S done)} next (lteAddRight (S done))
-      t : Fin k
-      t = natToFinLT done {prf = ltK}
-  in reduceSumRow x i (S done) left next (acc + at2D x i t)
-
-reduceMaxRow : MatrixView m k Double
-            -> Fin m
-            -> (done : Nat)
-            -> (left : Nat)
-            -> (0 fits : done + left = k)
-            -> Double
-            -> Double
-reduceMaxRow _ _ _ Z _ acc = acc
-reduceMaxRow x i done (S left) fits acc =
-  let 0 next = trans (plusSuccRightSucc done left) fits
-      0 ltK : LT done k
-      ltK = replace {p = LTE (S done)} next (lteAddRight (S done))
-      t : Fin k
-      t = natToFinLT done {prf = ltK}
-      v = at2D x i t
-      acc' = if v > acc then v else acc
-  in reduceMaxRow x i (S done) left next acc'
-
 -- Numerically stable online log-sum-exp step maintaining `(runningMax, scaledSum)`
 -- so `exp` only ever receives non-positive arguments.
 onlineLseStep : (Double, Double) -> Double -> (Double, Double)
@@ -242,34 +214,24 @@ onlineLseStep (mAcc, lAcc) v =
         then (v, lAcc * exp (mAcc - v) + 1.0)
         else (mAcc, lAcc + exp (v - mAcc))
 
-reduceLseRow : MatrixView m k Double
-            -> Fin m
-            -> (done : Nat)
-            -> (left : Nat)
-            -> (0 fits : done + left = k)
-            -> (Double, Double)
-            -> (Double, Double)
-reduceLseRow _ _ _ Z _ st = st
-reduceLseRow x i done (S left) fits st =
-  let 0 next = trans (plusSuccRightSucc done left) fits
-      0 ltK : LT done k
-      ltK = replace {p = LTE (S done)} next (lteAddRight (S done))
-      t : Fin k
-      t = natToFinLT done {prf = ltK}
-  in reduceLseRow x i (S done) left next (onlineLseStep st (at2D x i t))
+-- Choose the recurrence once per row. Each loop carries only its own state.
+reduceRow : RowReduceKind -> Double -> Vector n Double -> (stride, k, base : Nat) ->
+            (0 fits : RunFits n k base stride) -> Double
+reduceRow {n} kind seed xs stride k base fits = case kind of
+  ReduceSum => add k base fits seed
+  ReduceMax => peak k base fits seed
+  ReduceOnlineLse => lse k base fits (if seed == negInf then (negInf, 0.0) else (seed, 1.0))
+  where
+    add, peak : (left, i : Nat) -> (0 ok : RunFits n left i stride) -> Double -> Double
+    add Z _ _ acc = acc
+    add (S left) i ok acc = add left (i + stride) (advance ok) (acc + sample xs i ok)
+    peak Z _ _ acc = acc
+    peak (S left) i ok acc =
+      let v = sample xs i ok in peak left (i + stride) (advance ok) (if v > acc then v else acc)
 
-evalRowReduce : RowReduceKind -> Double -> MatrixView m k Double -> Fin m -> Double
-evalRowReduce ReduceSum seed x i =
-  let [<_, k] = x.extents
-  in reduceSumRow x i 0 k Refl seed
-evalRowReduce ReduceMax seed x i =
-  let [<_, k] = x.extents
-  in reduceMaxRow x i 0 k Refl seed
-evalRowReduce ReduceOnlineLse seed x i =
-  let [<_, k] = x.extents
-      initState = if seed == negInf then (negInf, 0.0) else (seed, 1.0)
-  in case reduceLseRow x i 0 k Refl initState of
-       (mAcc, lAcc) => if lAcc == 0.0 then seed else mAcc + log lAcc
+    lse : (left, i : Nat) -> (0 ok : RunFits n left i stride) -> (Double, Double) -> Double
+    lse Z _ _ (m, l) = if l == 0.0 then seed else m + log l
+    lse (S left) i ok acc = lse left (i + stride) (advance ok) (onlineLseStep acc (sample xs i ok))
 
 ||| Generic row reduction `[m, k] -> [m, 1]` in strict left-to-right index
 ||| order over `k`. When `k = 0`, every row `i : Fin m` receives `seed`.
@@ -281,9 +243,11 @@ rowReduce : ArithPolicy
          -> Either Refusal (MatrixView m 1 Double)
 rowReduce _ kind seed x = do
   validateRowReduceContract "Array.ML.Ops.rowReduce" x.dtype
-  let [<r, _] = x.extents
+  let [<r, k] = x.extents
       outMat : Matrix r 1 Double
-      outMat = tabulate [<r, 1] (\[<i, _] => evalRowReduce kind seed x i)
+      outMat = case k of
+        Z => fill [<r, 1] seed
+        S cols => tabulate [<r, 1] (\[<i, _] => reduceRow kind seed x.backing x.colStride (S cols) (rowBase x i) (x.fits i))
   pure (rowMajorView 0 x.dtype CallerOutput outMat)
 
 ------------------------------------------------------------------------------
@@ -362,8 +326,15 @@ record TensorBindingDesc where
   placement      : Placement
   packing        : PackingPolicy
   backingElems   : Nat
-  backingBytes   : Nat
-  extraPackBytes : Nat
+
+||| The entire backing is resident even when the view spans only part of it.
+public export
+(.backingBytes) : TensorBindingDesc -> Nat
+(.backingBytes) b = b.backingElems * dtypeBytes b.dtype
+
+public export
+(.extraPackBytes) : TensorBindingDesc -> Nat
+(.extraPackBytes) b = packingExtraBytes b.packing
 
 ||| Group of bindings sharing the same physical `backingId` allocation.
 public export
@@ -383,82 +354,52 @@ record ExecutionPlanDesc where
   arithPolicy : ArithPolicy
   precision   : PrecisionSpec
   bindings    : List TensorBindingDesc
-  aliasGroups : List AliasGroupDesc
 
 ||| Build a binding descriptor directly from a typed `MatrixView`.
 public export
 describeBinding : String -> BindingRole -> MatrixView m n a -> TensorBindingDesc
 describeBinding nm role v =
-  MkTensorBindingDesc
-    { slotName       = nm
-    , role           = role
-    , backingId      = v.backingId
-    , rows           = rowsOf v
-    , cols           = colsOf v
-    , offset         = v.offset
-    , rowStride      = v.rowStride
-    , colStride      = v.colStride
-    , orientation    = v.orientation
-    , dtype          = v.dtype
-    , placement      = v.placement
-    , packing        = v.packing
-    , backingElems   = backingLength v
-    , backingBytes   = physicalByteSize v
-    , extraPackBytes = packingExtraBytes v.packing
-    }
+  let [<r, c] = v.extents
+  in MkTensorBindingDesc nm role v.backingId r c v.offset v.rowStride v.colStride
+       v.orientation v.dtype v.placement v.packing (backingLength v)
 
 ||| Build a binding descriptor for a planned contiguous row-major output.
 public export
 describeOutputBinding : String -> (backingId : Nat) -> (rows, cols : Nat) -> DType -> TensorBindingDesc
 describeOutputBinding nm bid r c dt =
-  let elems = r * c in
-  MkTensorBindingDesc
-    { slotName       = nm
-    , role           = RoleOutput
-    , backingId      = bid
-    , rows           = r
-    , cols           = c
-    , offset         = 0
-    , rowStride      = c
-    , colStride      = 1
-    , orientation    = RowMajor
-    , dtype          = dt
-    , placement      = CallerOutput
-    , packing        = KeepStrided
-    , backingElems   = elems
-    , backingBytes   = elems * dtypeBytes dt
-    , extraPackBytes = 0
-    }
+  MkTensorBindingDesc nm RoleOutput bid r c 0 c 1 RowMajor dt CallerOutput KeepStrided (r * c)
 
-insertAlias : Nat -> String -> List AliasGroupDesc -> List AliasGroupDesc
-insertAlias bid nm [] = [MkAliasGroupDesc bid [nm]]
-insertAlias bid nm (g :: gs) =
-  if g.backingId == bid
-    then MkAliasGroupDesc g.backingId (g.bindingNames ++ [nm]) :: gs
-    else g :: insertAlias bid nm gs
+-- The encounter ordinal orders groups independently of physical ids.
+-- Zero denotes an ephemeral binding and has no entry in this index.
+Aliases : Type
+Aliases = (Nat, M.SortedMap Nat (Nat, List String))
 
-collectAliases : List (Nat, String) -> List AliasGroupDesc -> List AliasGroupDesc
-collectAliases [] acc = acc
-collectAliases ((bid, nm) :: rest) acc =
-  if bid == 0
-    then collectAliases rest acc
-    else collectAliases rest (insertAlias bid nm acc)
+insertAlias : String -> Aliases -> TensorBindingDesc -> Aliases
+insertAlias path state@(n, seen) b =
+  if b.backingId == 0 then state else
+  let (first, names) = fromMaybe (n, []) (M.lookup b.backingId seen)
+  in (S n, M.insert b.backingId (first, (path ++ b.slotName) :: names) seen)
+
+orderedAliases : Aliases -> List AliasGroupDesc
+orderedAliases (_, seen) = map (\(bid, _, names) => MkAliasGroupDesc bid (reverse names))
+                              (sortBy (comparing (fst . snd)) (M.toList seen))
 
 ||| Compute physical allocation alias groups for all non-ephemeral (`backingId > 0`)
 ||| bindings.
 public export
 computeAliasGroups : List TensorBindingDesc -> List AliasGroupDesc
-computeAliasGroups bs =
-  collectAliases (map (\b => (b.backingId, b.slotName)) bs) []
+computeAliasGroups = orderedAliases . foldl (insertAlias "") (0, M.empty)
+
+public export
+(.aliasGroups) : ExecutionPlanDesc -> List AliasGroupDesc
+(.aliasGroups) = computeAliasGroups . (.bindings)
 
 ||| Compute cross-plan alias groups across a bundle of plans (e.g., showing that
 ||| two projections share one physical resident weight in two orientations).
 public export
 computeBundleAliasGroups : List ExecutionPlanDesc -> List AliasGroupDesc
-computeBundleAliasGroups plans =
-  let tagged : List (Nat, String)
-      tagged = concatMap (\p => map (\b => (b.backingId, p.planName ++ "." ++ b.slotName)) p.bindings) plans
-  in collectAliases tagged []
+computeBundleAliasGroups = orderedAliases . foldl
+  (\acc, p => foldl (insertAlias (p.planName ++ ".")) acc p.bindings) (0, M.empty)
 
 ||| Build a declarative execution plan for a matrix projection `[m, k] x [k, n]`.
 public export
@@ -476,16 +417,7 @@ planProjection name target policy prec seed x w =
       bLhs    = describeBinding "lhs" RoleLhsInput x
       bRhs    = describeBinding "rhs" RoleRhsWeight w
       bOut    = describeOutputBinding "out" 0 r c prec.outputDType
-      bs      = [bLhs, bRhs, bOut]
-  in MkExecutionPlanDesc
-       { planName    = name
-       , opKind      = OpProject r k c seed
-       , target      = target
-       , arithPolicy = policy
-       , precision   = prec
-       , bindings    = bs
-       , aliasGroups = computeAliasGroups bs
-       }
+  in MkExecutionPlanDesc name (OpProject r k c seed) target policy prec [bLhs, bRhs, bOut]
 
 ||| Build a declarative execution plan for `X x W^T` over checkpoint `W : [n, k]`.
 public export
@@ -535,15 +467,7 @@ planRowReduce name target policy prec kind seed outputs x =
                   RawRows => [result "out"]
                   ScaledRows _ => [result "scaled"]
                   BothRows _ => [result "out", result "scaled"]
-  in MkExecutionPlanDesc
-       { planName    = name
-       , opKind      = OpRowReduce kind r k seed outputs
-       , target      = target
-       , arithPolicy = policy
-       , precision   = prec
-       , bindings    = bs
-       , aliasGroups = computeAliasGroups bs
-       }
+  in MkExecutionPlanDesc name (OpRowReduce kind r k seed outputs) target policy prec bs
 
 ||| Scale an immutable strided input into a fresh contiguous matrix.
 public export
@@ -552,7 +476,7 @@ planScale name target factor x =
   let [<r, c] = x.extents
       bs = [describeBinding "input" RoleMapInput x, describeOutputBinding "out" 0 r c x.dtype]
   in MkExecutionPlanDesc name (OpScale r c factor) target StrictOrder
-       (uniformPrecision x.dtype) bs (computeAliasGroups bs)
+       (uniformPrecision x.dtype) bs
 
 ------------------------------------------------------------------------------
 -- CPU projection metadata
