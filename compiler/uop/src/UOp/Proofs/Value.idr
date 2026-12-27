@@ -471,7 +471,7 @@ public export
 0 strictlyLinearNotPromotable : (sid : Nat) -> (t : Ty) -> isStrictlyLinearTy t = True ->
                                 promotionDependencies (MkSumMeta sid [[t]] False) = Nothing
 strictlyLinearNotPromotable sid t h =
-  leftNothing (strictlyLinearInspectNone PromisedCell (Right Refl) t h _ Prelude.Nil)
+  leftNothing (leftNothing (strictlyLinearInspectNone PromisedCell (Right Refl) t h _ Prelude.Nil))
 
 public export
 0 zeroSlotCoherent :
