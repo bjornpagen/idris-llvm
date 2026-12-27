@@ -23,6 +23,7 @@ import Core.TT.Term.Subst
 import Core.TT.Var
 import Data.DPair
 import Data.List
+import Data.List.HasLength
 import Data.SortedMap
 import Front.Builder
 import Front.Diag
