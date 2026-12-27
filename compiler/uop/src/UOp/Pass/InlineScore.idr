@@ -9,7 +9,6 @@ import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
-import UOp.Pass.Demand
 import UOp.Pass.InlineGraph
 import UOp.Types
 
@@ -67,7 +66,7 @@ regionStep root (Scopes found n op scope unique) r =
         _ => if child && not (null r.args) then HasScopedArgs else scope
   in Scopes (if child then found else found <|> Just r) (S n)
             (if r.kind == RgnLoop then SoftBlocked else op)
-            shape (unique || (child && any uniqueSumArg r.args))
+            shape (unique || (child && any (isJust . uniqueSumId) r.args))
 
 data ScanSt = MkScan OpClass ScopeShape Bool (Bound Definitions)
 
@@ -97,7 +96,7 @@ classifyFnST fg = case foldl (regionStep fg.root) (Scopes Nothing 0 LeafClean Pl
     pure (MkFnInlineInfo HardBlocked HasScopedArgs ConsumesUnique False 0 OtherSwitch)
   Scopes (Just root) nRgns seed scope nested => do
     let MkScan sop shape hasExit end = foldl stepScan (MkScan seed scope False emptyBound) fg.nodes
-        rootUniques = if nested then [] else filter uniqueSumArg root.args
+        rootUniques = if nested then [] else filter (isJust . uniqueSumId) root.args
     nm <- newSTTable end
     indexed <- ifST (null rootUniques)
       (forEachST fg.nodes (\n => insertST nm n.nodeId n) >> pure Nothing)

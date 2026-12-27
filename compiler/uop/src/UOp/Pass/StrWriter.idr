@@ -199,7 +199,7 @@ tryLowerTailAcc writer label rootR fg = runST (\s => do
         mNodes <- mapStrictST (\nd => do
           Right mapped@(Remapped src' _) <- resolveRemapCapST nCap aliasMap vis (const (pure True)) nd.src | Left _ => pure Nothing
           pure (Just (if calls OpTailCall fg.fnId nd then retargetCall nd writer src' else withNodeSrc nd mapped))) !(valuesNatMap g.nodes)
-        Just cleanNodes <- pure mNodes | Nothing => tryParams g outside (S accIdx) ps
+        Just cleanNodes <- pure mNodes | Nothing => pure Nothing
         cleanRgns <- valuesNatMap g.rgns
         pure (Just (buildWrapper fg g.root.args writer (Just accIdx), MkFnGraph writer label TBuilder fg.root cleanNodes cleanRgns))
     tryParams _ _ _ _ = pure Nothing

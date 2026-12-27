@@ -11,7 +11,6 @@ import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
-import UOp.Pass
 import UOp.Pass.STTables
 import UOp.Pass.Borrow
 import UOp.Pass.Layout

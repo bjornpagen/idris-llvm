@@ -693,6 +693,7 @@ data SplitOutcome : (0 input : UIRModule) -> Type where
 expandSplits : (m : UIRModule) -> OptNoteLog s -> ST s (SplitOutcome m)
 expandSplits m notes = do
   let singleMap = singleCtorTable m.sums
+      arityOf = factsFrom Nothing m.nextFn (map (\fg => (fg.fnId, map (length . (.args)) (fastRootRegion fg))) m.fns)
   if null singleMap then pure (SplitUnchanged []) else do
     hits <- newSTIdTable m.nextFn (Just (the (SM.SortedMap Nat ()) SM.empty))
     blk <- newSTRef (the (SM.SortedMap Nat ()) SM.empty)
@@ -711,11 +712,14 @@ expandSplits m notes = do
         InstIsUnique => blockSrcs nd.src
         InstHole _ => blockTy nd.ty >> blockSrcs nd.src
         InstCon sid _ (OpenFields _ _) => modifySTRef blk (SM.insert sid ())
-        _ => whenJustST (directCall nd) (\ct => forEachST (indexFrom 0 nd.src) (\(idx, u) => do
-          Just (Result arg) <- lookupST defs u | _ => pure ()
-          InstCon sid 0 FreshCell <- pure arg.instr | _ => pure ()
-          whenST (not (isStaticCell arg) && isJust (SM.lookup sid singleMap))
-            (modifyIdTable hits ct.callee (map (SM.insert idx ())))))))
+        _ => whenJustST (directCall nd) (\ct =>
+          if factAt arityOf ct.callee /= Just (length nd.src)
+            then writeIdTable hits ct.callee Nothing
+            else forEachST (indexFrom 0 nd.src) (\(idx, u) => do
+              Just (Result arg) <- lookupST defs u | _ => pure ()
+              InstCon sid 0 FreshCell <- pure arg.instr | _ => pure ()
+              whenST (not (isStaticCell arg) && isJust (SM.lookup sid singleMap))
+                (modifyIdTable hits ct.callee (map (SM.insert idx ())))))))
     blocked <- readSTRef blk
     (pCount, planRows) <- foldListST (\acc@(tot, rows), fg => do
       Just (Just sites) <- readIdTable hits fg.fnId | _ => pure acc
@@ -749,7 +753,7 @@ expandSplits m notes = do
       else case (nd.instr, nd.src) of
         (InstField fsid 0 fi, [x]) => x == arg.argId && fsid == sid && fi < nF
         (InstTag, [x]) => x == arg.argId
-        _ => maybe False (\ct => ct.callee == fg.fnId && all (\(i, u) => u /= arg.argId || i == slotIdx) (indexFrom 0 nd.src)) (directCall nd)) fg.nodes
+        _ => maybe False (\ct => ct.callee == fg.fnId && maybe False ((== length nd.src) . length . (.args)) (fastRootRegion fg) && all (\(i, u) => u /= arg.argId || i == slotIdx) (indexFrom 0 nd.src)) (directCall nd)) fg.nodes
     expandArgs : STRef s (Bound Definitions) -> STMap UOpId s (List UOpId) -> List BlockArg -> List ParamSplit -> ST s (List BlockArg)
     expandArgs nRef pMap (a :: as) (SplitParam _ fTys :: ps) = do
       let newAs = freshArgs !(readSTRef nRef) (map (\t => (t, a.argMode)) fTys)
@@ -864,7 +868,10 @@ simplifyAfterArrays hw origin cfg job = takeInput job $ \(Given input) => runST 
           Right (fg1, raw) => do
             let (g, dced) = dceAndCompact facts fg1
             modifySTRef stats (\a => addRewriteStats a ({ dced := dced } raw))
-            pure (if raw == zeroRewriteStats && dced == 0 then keep else offer g)
+            if raw == zeroRewriteStats && dced == 0 then pure keep
+              else case sameSignatureDec g f of
+                Yes _ => pure (offer g)
+                No _  => writeSTRef errRef (Just (ErrInvalidSplitPlan f.fnId)) >> pure keep
   cold <- sweep {stable = \_ => Void} {task = \_ => ()}
                 origin Nothing PhPostArrays src input.linked (\_ => pure (Run ())) (\f, _ => visit (copied hw src) old f) (\_ => pure ())
   case !(readSTRef errRef) of

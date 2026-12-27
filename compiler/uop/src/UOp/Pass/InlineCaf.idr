@@ -83,7 +83,7 @@ wrapCaf fg0 =
           then runST (\s => do
             nm <- loadNodeTblST {s} fg0.nodes
             rm <- loadRgnTblST fg0.regions
-            kids <- buildChildRgnTblST False fg0.regions
+            kids <- buildChildRgnTblST True fg0.regions
             sub <- collectSubtreeRegionsST (regionCapacity fg0) kids fg0.root
             nextN <- newSTRef (definitionCapacity fg0)
             added <- newSTVec 8
@@ -110,7 +110,10 @@ wrapCaf fg0 =
       rNd = (mkTermNode rId newRoot [fId] InstReturn).node
       rootRgn = MkRegionNode newRoot Nothing RgnFnBody [] [] [mId, fId] rId
       rgs' = map (\rn => if rn.rgnId == fg0.root then { parent := Just newRoot, kind := RgnMemo } rn else rn) rgns2 ++ [rootRgn]
-  in offer ({ root := newRoot, nodes := nodes2 ++ extra ++ [mNd, fNd, rNd], regions := rgs' } fg0)
+      out = { root := newRoot, nodes := nodes2 ++ extra ++ [mNd, fNd, rNd], regions := rgs' } fg0
+  in case sameSignatureDec out fg0 of
+       Yes _ => offer out
+       No _  => keep
 
 export
 data Memoized : (0 hw : HwTarget) -> (0 cfg : OptNotesConfig) -> (0 input : UIRModule) -> Type where

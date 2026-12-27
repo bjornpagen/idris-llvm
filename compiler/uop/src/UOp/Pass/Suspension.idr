@@ -93,6 +93,7 @@ replace reg edit n = do
   case (n.instr, n.ty, n.src) of
     (InstMemoDelay caf r, TMemo a, caps) => do
       Just body <- lookupST edit.regions r | Nothing => pure (Left (ErrMissingRegion r))
+      True <- pure (length body.args == length caps) | False => pure (Left (ErrTypeMismatch u (TCRRegionArgMismatch r)))
       -- Forbid smuggling Unique or strictly-linear captures into shared mutable TIORef (Bug #11).
       False <- pure (any (\arg => classifyCapture (arg.argTy, arg.argMode) == LinearCap) body.args)
         | True => pure (Left (ErrOpenType (TMemo a)))
@@ -112,7 +113,7 @@ replace reg edit n = do
         insertST edit.before u [v])
       let cell : (k : AllocKind) -> {auto 0 one : allocArity k = 1} -> UOpNode
           cell k {one} = (mkStmtNode u (TIORef (TSum sid)) h [v] (InstAlloc k) {arity = one}).node
-      pure (Right (if caf && reg.staticCells then cell AllocCaf else cell AllocIORef))
+      pure (Right (if caf && isNil caps && reg.staticCells then cell AllocCaf else cell AllocIORef))
     (InstMemoForce loc, a, [ref]) => do
       Right ty <- closeType (closing reg) a | Left err => pure (Left err)
       family <- intern reg ty

@@ -183,25 +183,27 @@ unboxFnST zSums tbl fg = do
     let cap = definitionCapacity fg
         typed = { retTy := rewriteTy tbl fg.retTy, regions := map (\r => { args $= map (\a => { argTy $= rewriteTy tbl } a) } r) fg.regions } fg
     defs <- definitionTableST fg; subst <- newSTTable cap; removed <- newSTBitSet cap; unsched <- newSTBitSet cap; constRepl <- newSTTable cap
+    badRef <- newSTRef (the (Maybe VerifyError) Nothing)
     let alias = \u, x => insertST subst u x >> setBitST removed u
     forEachST fg.nodes (\nd => case (nd.instr, nd.src) of
       (InstCon sid 0 FreshCell, srcs) => whenJustST (SM.lookup sid tbl >>= (\i => listNth i.keepIdx srcs)) (alias nd.nodeId)
       (InstField sid 0 fidx, [x]) => whenJustST (SM.lookup sid tbl) (\info => if fidx == info.keepIdx then alias nd.nodeId x
-        else whenJustST (zeroConstOf zSums nd.ty) (\cv => setBitST unsched nd.nodeId >> insertST constRepl nd.nodeId cv))
+        else case zeroConstOf zSums nd.ty of
+          Just cv => setBitST unsched nd.nodeId >> insertST constRepl nd.nodeId cv
+          Nothing => writeSTRef badRef (Just (ErrOpenType (TSum sid))))
       (InstTag, [p]) => whenJustST !(lookupST defs p) (\d => case defTy d of
         TSum sid => whenST (selected sid) (setBitST unsched nd.nodeId >> insertST constRepl nd.nodeId (CBits W32 Unsigned 0)); _ => pure ())
       _ => pure ())
+    Nothing <- readSTRef badRef | Just err => pure (Left (ErrInFunction fg.fnName err))
     emptyRm <- isEmptyST removed
     emptyUn <- isEmptyST unsched
-    vis <- newSTBitSet cap
+    mVis <- ifST emptyRm (pure Nothing) (map Just (newSTBitSet cap))
     let alive = map not . testBitST removed
-        resolveSrc = map (mapFst ErrMissingNode) . resolveRemapCapST cap subst vis alive
     eNds <- mapCheckedST (\nd => case !(lookupST constRepl nd.nodeId) of
       Just cv => pure (Right (mkPureNode nd.nodeId (constTy cv) nd.home [] (InstConst cv)).node)
-      Nothing =>
-        if emptyRm
-          then pure (Right (withNodeTyAndSrc (rewriteTy tbl nd.ty) nd (sameSrc nd.src)))
-          else map (map (withNodeTyAndSrc (rewriteTy tbl nd.ty) nd)) (resolveSrc nd.src)) fg.nodes
+      Nothing => case mVis of
+        Nothing => pure (Right (withNodeTyAndSrc (rewriteTy tbl nd.ty) nd (sameSrc nd.src)))
+        Just vis => map (map (withNodeTyAndSrc (rewriteTy tbl nd.ty) nd)) (map (mapFst ErrMissingNode) (resolveRemapCapST cap subst vis alive nd.src))) fg.nodes
     case eNds of
       Left err => pure (Left (ErrInFunction fg.fnName err))
       Right nds =>

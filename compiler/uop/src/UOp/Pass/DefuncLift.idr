@@ -10,7 +10,6 @@ import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
-import UOp.Pass
 import UOp.Pass.DefuncCollect
 import UOp.Pass.STTables
 import UOp.Typed

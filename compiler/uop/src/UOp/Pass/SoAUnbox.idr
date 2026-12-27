@@ -182,16 +182,17 @@ emitColumnsST gi plan rows rw = case plan.arrKind of
               pure True) plan.views
         if okViews then pure (Just cids) else pure Nothing
 
-rewriteAllReadsST : List SoAColumn -> STMap UOpId s (Slots UOpId) -> List ElemReadInfo -> RwST s -> ST s Nat
+rewriteAllReadsST : List SoAColumn -> STMap UOpId s (Slots UOpId) -> List ElemReadInfo -> RwST s -> ST s (Maybe Nat)
 rewriteAllReadsST cols rows rs rw = do
   let meta = slotsOf cols
   readMap <- newSTNatMap (length cols)
-  foldListST (\count, ri => do
+  okRef <- newSTRef True
+  cnt <- foldListST (\count, ri => do
     row <- lookupNatMap rows ri.arrOrViewId
     rev <- foldListST (\acc, lp => do
       False <- containsNatMap readMap lp.colIdx | True => pure acc
-      let Just cArr = row >>= slotAt lp.colIdx | Nothing => pure acc
-      let Just cMeta = slotAt lp.colIdx meta | Nothing => pure acc
+      Just cArr <- pure (row >>= slotAt lp.colIdx) | Nothing => writeSTRef okRef False >> pure acc
+      Just cMeta <- pure (slotAt lp.colIdx meta) | Nothing => writeSTRef okRef False >> pure acc
       rid <- ifST ri.isLoad (rwStmt rw cMeta.scalarTy ri.home (cArr :: ri.idxSrcs) InstLoad {result = Refl})
                             (rwStmt rw cMeta.scalarTy ri.home (cArr :: ri.idxSrcs) InstArrayIndex {result = Refl})
       insertNatMap readMap lp.colIdx rid; pure (rid :: acc)) [] ri.leaves
@@ -202,6 +203,7 @@ rewriteAllReadsST cols rows rs rw = do
     forEachST ri.leaves (\lp => deleteNatMap readMap lp.colIdx)
     forEachST ri.deadFields (\df => insertNatMap rw.stmtRepls df [] >> setBitST rw.deadNodes df)
     setBitST rw.deadNodes ri.readId; pure (count + length ri.leaves)) 0 rs
+  ifST !(readSTRef okRef) (pure (Just cnt)) (pure Nothing)
 
 rewriteAllStoresST : List UOpId -> List StoreInfo -> RwST s -> ST s Bool
 rewriteAllStoresST rootCols ss rw = allListST (\si => do
@@ -250,7 +252,7 @@ applySoAPlanST : FnGraph -> STGraphIndex s -> SoAPlan -> ST s (Maybe (FnGraph, S
 applySoAPlanST fg gi plan = do
   rw <- initRwST gi; arrCols <- newSTNatMap gi.nodeCap
   Just rootCols <- emitColumnsST gi plan arrCols rw | Nothing => pure Nothing
-  readsRw <- rewriteAllReadsST plan.product.columns arrCols plan.reads rw
+  Just readsRw <- rewriteAllReadsST plan.product.columns arrCols plan.reads rw | Nothing => pure Nothing
   True <- rewriteAllStoresST rootCols plan.stores rw | False => pure Nothing
   rewritePerColOpST rootCols plan.drops (.dropId) (\dr, c => rwStmt rw TUnit dr.home [c] (InstDrop dr.dropKind)) rw
   rewritePerColOpST rootCols plan.dups (.dupId) (\dp, c => rwStmt rw TUnit dp.home [c] InstDup) rw
@@ -291,24 +293,35 @@ unbox : Maybe LayoutTable -> List (Nat, List (List Ty)) -> STRef s SoAStats -> S
         (f : FnGraph) -> Candidate -> ST s (Edit Nothing PhPostDefunc plain f)
 unbox place sums stats deltas f = go f.nodes False f
   where
+    finishEdit : Bool -> FnGraph -> ST s (Edit Nothing PhPostDefunc plain f)
+    finishEdit False _ = pure keep
+    finishEdit True fg = case sameSignatureDec fg f of
+      Yes _ => pure (offer fg)
+      No _  => modifySTRef stats (\st => { candidatesDeclined $= S } st) >> pure keep
+
     go : List UOpNode -> Bool -> FnGraph -> Candidate -> ST s (Edit Nothing PhPostDefunc plain f)
     go [] dirty fg _ = do
       modifySTRef stats (\st => { candidatesDeclined $= S } st)
-      pure (if dirty then offer fg else keep)
+      finishEdit dirty fg
     go (_ :: left) dirty fg c = do
       gi <- buildGraphIndexST fg
       (Just plan, _) <- findFirstSoAPlanST place sums gi c
         | (Nothing, n) => do
             modifySTRef stats (\st => { candidatesDeclined $= (+ n) } st)
-            pure (if dirty then offer fg else keep)
+            finishEdit dirty fg
       Just (g, delta, dVec) <- applySoAPlanST fg gi plan
         | Nothing => do
             modifySTRef stats (\st => { candidatesDeclined $= S } st)
-            pure (if dirty then offer fg else keep)
-      modifySTRef stats (addSoAStats delta)
-      modifySTRef deltas (addDeltas dVec)
-      let Just next = firstCandidate sums g.nodes | Nothing => pure (offer g)
-      go left True g next
+            finishEdit dirty fg
+      case sameSignatureDec g fg of
+        No _ => do
+          modifySTRef stats (\st => { candidatesDeclined $= S } st)
+          finishEdit dirty fg
+        Yes _ => do
+          modifySTRef stats (addSoAStats delta)
+          modifySTRef deltas (addDeltas dVec)
+          let Just next = firstCandidate sums g.nodes | Nothing => finishEdit True g
+          go left True g next
 
 export
 runSoAUnbox : (0 src : SourceGraph hw imports) -> {0 m : VerifiedModule PhPostDefunc imports} ->
