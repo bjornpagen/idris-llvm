@@ -35,6 +35,7 @@ import UOp.Pass.Rewrite
 import UOp.Pass.RewritePure
 import UOp.Pass.STTables
 import UOp.Pass.Sweep
+import UOp.Props
 import UOp.Typed
 import UOp.Types
 
@@ -814,7 +815,7 @@ sweepCaller env i = do
           if param.argMode == Borrow || any (\nd => elem param.argId nd.src) usedNodes then pure True
           else case !(indexedNode scope actual) of
             Nothing => pure (independentValue param.argTy && param.argMode /= Unique)
-            Just nd => pure (independentValue nd.ty && param.argMode /= Unique && isNodeDroppable nd)) (zip root.args n.src)
+            Just nd => pure (independentValue nd.ty && param.argMode /= Unique && nodeDroppable nd)) (zip root.args n.src)
         ifST (isNothing (SM.lookup label prior) && safeDrops) (do
           mEdit <- case choice of
             Body _ => spliceAt scope cal n cal.root Nothing

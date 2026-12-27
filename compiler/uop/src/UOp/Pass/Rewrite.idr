@@ -395,7 +395,7 @@ readProjection st sc n = case (n.instr, n.src) of
       Just m <- lookupNatMap st.nodes v | Nothing => do
         Just a <- lookupNatMap st.args v | Nothing => pure False
         pure (independentValue a.argTy && a.argMode /= Unique)
-      pure (independentValue m.ty && isNodeDroppable m)
+      pure (independentValue m.ty && nodeDroppable m)
     select : {0 pos : Maybe Nat} -> {0 ys : List UOpId} -> UOpId -> FieldAccess pos ys -> ST s SimplifyOutcome
     select _ (FirstInput x) = pure (SimpAlias x)
     select u (LaterInput j xs) = do

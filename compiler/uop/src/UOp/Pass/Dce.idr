@@ -50,16 +50,10 @@ isMustKeepStmt permit (InstCall fn) = not (canDiscard permit fn)
 isMustKeepStmt _      ins           = instrMustKeep ins
 
 public export
-isNodeDroppable : UOpNode -> Bool
-isNodeDroppable nd = case (nd.instr, nd.ty) of
-  (InstCast CastBitcast, TFin _) => False
-  _                              => instrDroppable nd.instr
-
-public export
 isMustKeepNode : CallPermissions q -> UOpNode -> Bool
 isMustKeepNode permit nd = case nd.instr of
   InstCall fn => not (canDiscard permit fn)
-  _           => not (isNodeDroppable nd)
+  _           => nodeMustKeep nd
 
 public export
 0 loadAlwaysKept : (permit : CallPermissions q) -> isMustKeepStmt permit InstLoad = True
@@ -95,14 +89,14 @@ public export
 0 finNarrowNotDroppable : (nd : UOpNode) -> (b : Bits64) ->
                           (0 iEq : nd.instr = InstCast CastBitcast) ->
                           (0 tEq : nd.ty = TFin b) ->
-                          isNodeDroppable nd = False
+                          nodeDroppable nd = False
 finNarrowNotDroppable _ _ iEq tEq = rewrite iEq in rewrite tEq in Refl
 
 failing "Mismatch between"
   0 negFinNarrowDroppable : (nd : UOpNode) -> (b : Bits64) ->
                             (0 iEq : nd.instr = InstCast CastBitcast) ->
                             (0 tEq : nd.ty = TFin b) ->
-                            isNodeDroppable nd = True
+                            nodeDroppable nd = True
   negFinNarrowDroppable _ _ iEq tEq = rewrite iEq in rewrite tEq in Refl
 
 scanBody : Lazy Bool -> Bool -> List UOpNode -> Bool
@@ -152,7 +146,7 @@ rewritePermissions m = runST (\s => do
           InstSwitch _ _ => pure True
           InstJump _ => pure True
           InstAlu op => pure (not (aluRequiresNonZero op))
-          InstCast _ => pure (isNodeDroppable nd)
+          InstCast _ => pure (nodeDroppable nd)
           InstExtCall (BuiltinCall bs) => pure (isPureExtNode nd || isPureAllocatingBuiltin bs)
           InstCall c => testBitST pures c
           InstTailCall c => testBitST pures c
