@@ -79,6 +79,13 @@ Show UnifyMode where
 public export
 data AddLazy = NoLazy | AddForce LazyReason | AddDelay LazyReason | Redelay LazyReason LazyReason
 
+export
+Show AddLazy where
+  show NoLazy = "NoLazy"
+  show (AddForce _) = "AddForce"
+  show (AddDelay _) = "AddDelay"
+  show (Redelay _ _) = "Redelay"
+
 public export
 record UnifyResult where
   constructor MkUnifyResult

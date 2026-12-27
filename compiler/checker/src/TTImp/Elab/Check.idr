@@ -62,6 +62,13 @@ onLHS m = case isLHS m of
   Just _ => True
   Nothing => False
 
+export
+Show ElabMode where
+  show InType = "InType"
+  show (InLHS c) = "InLHS " ++ show c
+  show InExpr = "InExpr"
+  show InTransform = "InTransform"
+
 public export
 data ElabOpt
   = HolesOkay
