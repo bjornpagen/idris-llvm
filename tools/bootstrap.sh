@@ -73,8 +73,8 @@
 #   IDRIS_LLVM_TOOLCHAIN   the directory instead of .toolchain
 #
 # The builds run as many compile jobs as the one CPU budget allows
-# (tools/host.sh: IDRIS_LLVM_NCPU, which the caller sets, else every
-# core), and one link at a time, as LLVM's build advises for its links. ccache, on PATH or MacPorts',
+# (tools/host.sh), and one link at a time, as LLVM's build advises for
+# its links. ccache, on PATH or MacPorts',
 # is the compiler launcher of every C and C++ compile, with
 # its cache in .toolchain/ccache, capped at 1T: room for many revisions and
 # patch sets of LLVM and clang.

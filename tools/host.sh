@@ -11,23 +11,22 @@
 # /opt/local/bin, which may not be on a non-interactive shell's PATH, so
 # the GNU spellings are looked for there too.
 
-# The one CPU budget every build, test and compile in this repository
-# runs under: IDRIS_LLVM_NCPU when it names a positive count, else every
-# CPU of the machine. The default is maximal on purpose; a caller that
-# wants headroom sets the variable once so nested scripts agree.
-# $ncpu is that budget;
-# $ncpu_total is the machine's count.
-case $(uname -s) in
-  Darwin) ncpu_total=$(sysctl -n hw.ncpu 2> /dev/null) || ncpu_total= ;;
-  *) ncpu_total=$(getconf _NPROCESSORS_ONLN 2> /dev/null) || ncpu_total= ;;
-esac
-case $ncpu_total in '' | *[!0-9]* | 0) ncpu_total=1 ;; esac
-ncpu=$ncpu_total
-case ${IDRIS_LLVM_NCPU:-} in
-  '' | *[!0-9]* | 0) ;;
-  *) ncpu=$IDRIS_LLVM_NCPU ;;
-esac
-if [ "$ncpu" -gt "$ncpu_total" ]; then ncpu=$ncpu_total; fi
+# The build requests active performance cores on Apple hosts. Including
+# efficiency cores would make the default self-link exceed tool admission.
+# The compiler still admits the request independently at execution time.
+host_limits=${IDRIS_LLVM_NCPU:-}
+case $host_limits in '' | *[!0-9]*) host_limits= ;; *) [ "$host_limits" -gt 0 ] 2>/dev/null || host_limits= ;; esac
+if [ "$(uname -s)" = Darwin ]; then
+  ncpu=$(sysctl -n hw.ncpu 2>/dev/null) || ncpu=1
+  [ -n "$host_limits" ] || host_limits=$(sysctl -n hw.physicalcpu hw.activecpu hw.perflevel0.physicalcpu 2>/dev/null) || :
+else
+  ncpu=$(getconf _NPROCESSORS_ONLN 2>/dev/null) || ncpu=1
+fi
+case $ncpu in '' | *[!0-9]* | 0) ncpu=1 ;; esac
+ncpu_total=$ncpu
+for host_count in $host_limits; do
+  if [ "$host_count" -gt 0 ] && [ "$host_count" -lt "$ncpu" ]; then ncpu=$host_count; fi
+done
 
 # host_path NAME...: the first of NAME that is on PATH or in MacPorts'
 # bin, printing its path, or nothing.
