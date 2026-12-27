@@ -2232,15 +2232,313 @@ lookupCallee fn (MkCallees rows) = factAt rows fn
 SumFields : Type
 SumFields = ById Nat (Ranked (Ranked Ty))
 
+||| Balanced binary search tree indexed by `Nat` sum IDs, with pure algebraic
+||| structure so erased proofs can induct directly over lookup and updates.
+public export
+data SumTree : Type -> Type where
+  STLeaf : SumTree a
+  STNode : (key : Nat) -> (val : a) -> (left : SumTree a) -> (right : SumTree a) -> SumTree a
+
+public export
+stLookup : Nat -> SumTree a -> Maybe a
+stLookup _ STLeaf = Nothing
+stLookup q (STNode k v l r) = case compare q k of
+  LT => stLookup q l
+  EQ => Just v
+  GT => stLookup q r
+
+public export
+stSize : SumTree a -> Nat
+stSize STLeaf = Z
+stSize (STNode _ _ l r) = S (stSize l + stSize r)
+
+public export
+stMap : (a -> b) -> SumTree a -> SumTree b
+stMap _ STLeaf = STLeaf
+stMap f (STNode k v l r) = STNode k (f v) (stMap f l) (stMap f r)
+
+public export
+stModify : Nat -> (a -> a) -> SumTree a -> SumTree a
+stModify _ _ STLeaf = STLeaf
+stModify q f (STNode k v l r) = case compare q k of
+  LT => STNode k v (stModify q f l) r
+  EQ => STNode k (f v) l r
+  GT => STNode k v l (stModify q f r)
+
+public export
+stMarkFalse : Nat -> SumTree Bool -> (Bool, SumTree Bool)
+stMarkFalse _ STLeaf = (False, STLeaf)
+stMarkFalse q (STNode k v l r) = case compare q k of
+  LT => case stMarkFalse q l of
+    (ch, l') => (ch, STNode k v l' r)
+  EQ => if v then (True, STNode k False l r) else (False, STNode k False l r)
+  GT => case stMarkFalse q r of
+    (ch, r') => (ch, STNode k v l r')
+
+public export
+0 stToList : SumTree a -> List (Nat, a)
+stToList STLeaf = []
+stToList (STNode k v l r) = stToList l ++ ((k, v) :: stToList r)
+
+public export
+splitMid : List a -> List a -> (List a, List a)
+splitMid (_ :: _ :: fast) (x :: slow) =
+  let (l, r) = splitMid fast slow in (x :: l, r)
+splitMid _ slow = ([], slow)
+
+public export
+mergeByKey : List (Nat, a) -> List (Nat, a) -> List (Nat, a)
+mergeByKey [] ys = ys
+mergeByKey xs [] = xs
+mergeByKey (x :: xs) (y :: ys) = case compare (fst x) (fst y) of
+  GT => y :: mergeByKey (x :: xs) ys
+  _  => x :: mergeByKey xs (y :: ys)
+
+public export
+sortByKeyGo : Nat -> List (Nat, a) -> List (Nat, a)
+sortByKeyGo _ [] = []
+sortByKeyGo _ [x] = [x]
+sortByKeyGo Z xs = xs
+sortByKeyGo (S k) xs =
+  let (l, r) = splitMid xs xs
+  in mergeByKey (sortByKeyGo k l) (sortByKeyGo k r)
+
+public export
+sortByKey : List (Nat, a) -> List (Nat, a)
+sortByKey xs = sortByKeyGo (length xs) xs
+
+public export
+checkStrictAsc : List (Nat, a) -> Either VerifyError ()
+checkStrictAsc [] = Right ()
+checkStrictAsc [_] = Right ()
+checkStrictAsc ((k1, _) :: rest@((k2, _) :: _)) = case compare k1 k2 of
+  LT => checkStrictAsc rest
+  _  => Left (ErrDuplicateSum k1)
+
+public export
+fromSortedGo : Nat -> List (Nat, a) -> SumTree a
+fromSortedGo _ [] = STLeaf
+fromSortedGo Z xs = foldr (\(k, v), acc => STNode k v STLeaf acc) STLeaf xs
+fromSortedGo (S k) xs = case splitMid xs xs of
+  (l, (mKey, mVal) :: r) => STNode mKey mVal (fromSortedGo k l) (fromSortedGo k r)
+  (l, []) => fromSortedGo k l
+
+public export
+fromSorted : List (Nat, a) -> SumTree a
+fromSorted xs = fromSortedGo (length xs) xs
+
+public export
+record ImmWork where
+  constructor MkImmWork
+  good  : SumTree Bool
+  queue : List Nat
+  rev   : SumTree (List Nat)
+
+public export
+addRevEdges : Nat -> List Nat -> SumTree (List Nat) -> SumTree (List Nat)
+addRevEdges _ [] rev = rev
+addRevEdges sid (d :: ds) rev = addRevEdges sid ds (stModify d (sid ::) rev)
+
+public export
+enqueueBad : SumTree Bool -> List Nat -> List Nat -> (SumTree Bool, List Nat)
+enqueueBad good q [] = (good, q)
+enqueueBad good q (p :: ps) = case stMarkFalse p good of
+  (True, good')  => enqueueBad good' (p :: q) ps
+  (False, good') => enqueueBad good' q ps
+
+public export
+stepImmutable : SumTree (List (List Ty)) -> ImmWork -> (Nat, List (List Ty)) -> ImmWork
+stepImmutable base (MkImmWork good q rev) (sid, cs) =
+  case inspectCtors ImmutableResult (\d, ds => Just (d :: ds)) cs (the (List Nat) []) of
+    Nothing =>
+      let bq = enqueueBad good q [sid]
+      in MkImmWork (fst bq) (snd bq) rev
+    Just deps =>
+      if all (\d => isJust (stLookup d base)) deps
+        then MkImmWork good q (addRevEdges sid deps rev)
+        else let bq = enqueueBad good q [sid]
+             in MkImmWork (fst bq) (snd bq) rev
+
+public export
+initImmutable : SumTree (List (List Ty)) -> List (Nat, List (List Ty)) -> ImmWork -> ImmWork
+initImmutable _ [] st = st
+initImmutable base (row :: rows) st = initImmutable base rows (stepImmutable base st row)
+
+public export
+0 countTrue : SumTree Bool -> Nat
+countTrue STLeaf = Z
+countTrue (STNode _ True  l r) = S (countTrue l + countTrue r)
+countTrue (STNode _ False l r) = countTrue l + countTrue r
+
+public export
+0 lteReflNat : (n : Nat) -> LTE n n
+lteReflNat Z = LTEZero
+lteReflNat (S k) = LTESucc (lteReflNat k)
+
+public export
+0 countTrueAllTrue : (t : SumTree a) -> countTrue (stMap (\_ => True) t) = stSize t
+countTrueAllTrue STLeaf = Refl
+countTrueAllTrue (STNode _ _ l r) =
+  cong S (cong2 (+) (countTrueAllTrue l) (countTrueAllTrue r))
+
+public export
+0 stMarkFalseCount : (q : Nat) -> (t : SumTree Bool) ->
+                     (if fst (stMarkFalse q t) then S (countTrue (snd (stMarkFalse q t))) else countTrue (snd (stMarkFalse q t))) = countTrue t
+stMarkFalseCount _ STLeaf = Refl
+stMarkFalseCount q (STNode k v l r) with (compare q k)
+  _ | LT with (stMarkFalse q l) proof hl
+    _ | (True, l') =
+      let ih = replace {p = \x => (if fst x then S (countTrue (snd x)) else countTrue (snd x)) = countTrue l} hl (stMarkFalseCount q l)
+      in case v of
+           True  => cong S (cong (+ countTrue r) ih)
+           False => cong (+ countTrue r) ih
+    _ | (False, l') =
+      let ih = replace {p = \x => (if fst x then S (countTrue (snd x)) else countTrue (snd x)) = countTrue l} hl (stMarkFalseCount q l)
+      in case v of
+           True  => cong S (cong (+ countTrue r) ih)
+           False => cong (+ countTrue r) ih
+  _ | EQ = case v of
+             True  => Refl
+             False => Refl
+  _ | GT with (stMarkFalse q r) proof hr
+    _ | (True, r') =
+      let ih = replace {p = \x => (if fst x then S (countTrue (snd x)) else countTrue (snd x)) = countTrue r} hr (stMarkFalseCount q r)
+      in case v of
+           True  => cong S (trans (plusSuccRightSucc (countTrue l) (countTrue r')) (cong (countTrue l +) ih))
+           False => trans (plusSuccRightSucc (countTrue l) (countTrue r')) (cong (countTrue l +) ih)
+    _ | (False, r') =
+      let ih = replace {p = \x => (if fst x then S (countTrue (snd x)) else countTrue (snd x)) = countTrue r} hr (stMarkFalseCount q r)
+      in case v of
+           True  => cong S (cong (countTrue l +) ih)
+           False => cong (countTrue l +) ih
+
+public export
+0 enqueueBadMeasure : (good : SumTree Bool) -> (q, ps : List Nat) ->
+                      countTrue (fst (enqueueBad good q ps)) + length (snd (enqueueBad good q ps)) = countTrue good + length q
+enqueueBadMeasure _ _ [] = Refl
+enqueueBadMeasure good q (p :: ps) with (stMarkFalse p good) proof hp
+  _ | (True, good') =
+    let ih = enqueueBadMeasure good' (p :: q) ps
+        mc = replace {p = \x => (if fst x then S (countTrue (snd x)) else countTrue (snd x)) = countTrue good} hp (stMarkFalseCount p good)
+    in trans ih (trans (sym (plusSuccRightSucc (countTrue good') (length q))) (cong (+ length q) mc))
+  _ | (False, good') =
+    let ih = enqueueBadMeasure good' q ps
+        mc = replace {p = \x => (if fst x then S (countTrue (snd x)) else countTrue (snd x)) = countTrue good} hp (stMarkFalseCount p good)
+    in trans ih (cong (+ length q) mc)
+
+public export
+0 stepImmutableMeasure : (base : SumTree (List (List Ty))) -> (st : ImmWork) -> (row : (Nat, List (List Ty))) ->
+                         let st' = stepImmutable base st row
+                         in countTrue st'.good + length st'.queue = countTrue st.good + length st.queue
+stepImmutableMeasure base (MkImmWork good q rev) (sid, cs)
+  with (inspectCtors ImmutableResult (\d, ds => Just (d :: ds)) cs (the (List Nat) []))
+  _ | Nothing = enqueueBadMeasure good q [sid]
+  _ | Just deps with (all (\d => isJust (stLookup d base)) deps)
+    _ | True  = Refl
+    _ | False = enqueueBadMeasure good q [sid]
+
+public export
+0 initImmutableMeasure : (base : SumTree (List (List Ty))) -> (rows : List (Nat, List (List Ty))) -> (st : ImmWork) ->
+                         let st' = initImmutable base rows st
+                         in countTrue st'.good + length st'.queue = countTrue st.good + length st.queue
+initImmutableMeasure _ [] _ = Refl
+initImmutableMeasure base (row :: rows) st =
+  trans (initImmutableMeasure base rows (stepImmutable base st row))
+        (stepImmutableMeasure base st row)
+
+||| Drain the bad-sum reverse-edge queue under the exact invariant
+||| `countTrue good + length q <= budget`. Each distinct sum flips from `True`
+||| to `False` at most once, so `Z` with an inhabited queue is impossible.
+public export
+propagateBad : (budget : Nat) -> (good : SumTree Bool) -> (q : List Nat) -> (rev : SumTree (List Nat)) ->
+               (0 ok : LTE (countTrue good + length q) budget) -> SumTree Bool
+propagateBad _ good [] _ _ = good
+propagateBad Z good (_ :: q) _ ok =
+  case replace {p = \n => LTE n Z} (sym (plusSuccRightSucc (countTrue good) (length q))) ok of {}
+propagateBad (S k) good (u :: q) rev ok =
+  let bq = enqueueBad good q (fromMaybe [] (stLookup u rev))
+  in propagateBad k (fst bq) (snd bq) rev
+       (fromLteSucc (replace {p = \n => LTE n (S k)}
+         (trans (sym (plusSuccRightSucc (countTrue good) (length q)))
+                (cong S (sym (enqueueBadMeasure good q (fromMaybe [] (stLookup u rev)))))) ok))
+
+||| Compute the exact greatest fixed point of A4's `inspectCtors ImmutableResult`
+||| via reverse-edge BFS over unique sorted sum IDs (dense or sparse).
+public export
+computeImmutableSumTree : List (Nat, List (List Ty)) -> Either VerifyError (SumTree Bool)
+computeImmutableSumTree sums =
+  let sorted = sortByKey sums
+  in case checkStrictAsc sorted of
+       Left err => Left err
+       Right () =>
+         let base = fromSorted sorted
+             initGood = stMap (\_ => True) base
+             initRev  = stMap (\_ => the (List Nat) []) base
+             st0 = initImmutable base sorted (MkImmWork initGood [] initRev)
+             0 eq0 : countTrue st0.good + length st0.queue = stSize base
+             eq0 = trans (initImmutableMeasure base sorted (MkImmWork initGood [] initRev))
+                   (trans (plusZeroRightNeutral (countTrue initGood)) (countTrueAllTrue base))
+         in Right (propagateBad (stSize base) st0.good st0.queue st0.rev
+                    (replace {p = \n => LTE n (stSize base)} (sym eq0) (lteReflNat (stSize base))))
+
+public export
+sumsTypeEnv : List (Nat, List (List Ty)) -> TypeEnv
+sumsTypeEnv sums = MkTypeEnv (map (\(sid, cs) => MkSumMeta sid cs False) sums)
+
+public export
+sumTreeOk : SumTree Bool -> Nat -> Bool
+sumTreeOk tbl sid = fromMaybe False (stLookup sid tbl)
+
+public export
+sumTreeVisit : SumTree Bool -> Nat -> () -> Maybe ()
+sumTreeVisit tbl sid _ = if sumTreeOk tbl sid then Just () else Nothing
+
+public export
+immutableResultTyIn : SumTree Bool -> Ty -> Bool
+immutableResultTyIn tbl t = isJust (inspectTy ImmutableResult (sumTreeVisit tbl) t ())
+
+||| Sealed per-sum `ImmutableResult` table admitted strictly by
+||| `computeImmutableSumTree`. Constructor stays private so no caller can mint
+||| an unproved table; A4 proves erased closure/maximality over `immutableTree`.
+export
+data ImmutableSumTable : (0 sums : List (Nat, List (List Ty))) -> Type where
+  MkImmutableSumTable : (table : SumTree Bool) ->
+                        (0 admitted : computeImmutableSumTree sums = Right table) ->
+                        ImmutableSumTable sums
+
+export
+admitImmutableSums : (sums : List (Nat, List (List Ty))) -> Either VerifyError (ImmutableSumTable sums)
+admitImmutableSums sums with (computeImmutableSumTree sums) proof eq
+  _ | Left err = Left err
+  _ | Right tbl = Right (MkImmutableSumTable tbl eq)
+
+export
+immutableTree : ImmutableSumTable sums -> SumTree Bool
+immutableTree (MkImmutableSumTable tbl _) = tbl
+
+export
+0 immutableTableAdmitted : (t : ImmutableSumTable sums) ->
+                           computeImmutableSumTree sums = Right (immutableTree t)
+immutableTableAdmitted (MkImmutableSumTable _ eq) = eq
+
 ||| What a module declares around its functions. A body is checked against
 ||| this alone, so no change to another function can undo the answer.
 export
 record Declarations where
   constructor MkDeclarations
   sumFields : SumFields
-  sumImmutable : ById Nat Bool
+  0 rawSums : List (Nat, List (List Ty))
+  sumImmutable : ImmutableSumTable rawSums
   families : ClosureTable
   externals : RustRegistry
+
+export
+0 declaredSums : Declarations -> List (Nat, List (List Ty))
+declaredSums = (.rawSums)
+
+export
+sumImmutableTable : (ds : Declarations) -> ImmutableSumTable (declaredSums ds)
+sumImmutableTable = (.sumImmutable)
 
 public export
 graphSignature : FnGraph -> FnSig
@@ -2282,68 +2580,41 @@ declaredTy ix t =
 buildSums : List (Nat, List (List Ty)) -> Either VerifyError SumFields
 buildSums sums = buildById (length sums) ErrDuplicateSum (map (\(sid, cs) => (sid, ranked (map ranked cs))) sums)
 
--- Compute the exact greatest fixed point of A4's `inspectCtors ImmutableResult`
--- once per declaration table via reverse-edge BFS. Every distinct sum enters
--- the bad worklist at most once, so `fuel = length sums` always drains.
-computeImmutableSums : SumFields -> List (Nat, List (List Ty)) -> Either VerifyError (ById Nat Bool)
-computeImmutableSums fields sums =
-  let (bad0, q0, rev) = foldl step (SS.empty, [], SM.empty) sums
-      badAll = propagate (length sums) bad0 q0 rev
-  in buildById (length sums) ErrDuplicateSum (map (\(sid, _) => (sid, not (SS.contains sid badAll))) sums)
-  where
-    step : (SS.SortedSet Nat, List Nat, SM.SortedMap Nat (List Nat)) -> (Nat, List (List Ty)) ->
-           (SS.SortedSet Nat, List Nat, SM.SortedMap Nat (List Nat))
-    step (bad, q, rev) (sid, cs) = case inspectCtors ImmutableResult (\d, ds => Just (d :: ds)) cs (the (List Nat) []) of
-      Nothing => (SS.insert sid bad, sid :: q, rev)
-      Just deps =>
-        if all (\d => isJust (atId d fields)) deps
-          then (bad, q, foldl (\m, d => SM.insert d (sid :: fromMaybe [] (SM.lookup d m)) m) rev deps)
-          else (SS.insert sid bad, sid :: q, rev)
-
-    enqueue : (SS.SortedSet Nat, List Nat) -> List Nat -> (SS.SortedSet Nat, List Nat)
-    enqueue st [] = st
-    enqueue (bad, q) (p :: ps) =
-      if SS.contains p bad then enqueue (bad, q) ps
-      else enqueue (SS.insert p bad, p :: q) ps
-
-    propagate : Nat -> SS.SortedSet Nat -> List Nat -> SM.SortedMap Nat (List Nat) -> SS.SortedSet Nat
-    propagate _ bad [] _ = bad
-    propagate Z bad _ _ = bad
-    propagate (S k) bad (u :: q) rev =
-      let (bad', q') = enqueue (bad, q) (fromMaybe [] (SM.lookup u rev))
-      in propagate k bad' q' rev
-
--- Each signature takes a slot of its own below the next id.
-buildSigs : Bound Functions -> List FnSig -> Either VerifyError Callees
-buildSigs end sigs =
-  unrestricted (LArray.withArray [<end.size] Nothing (fill end sigs))
-  where
-    fill : (lim : Bound Functions) -> List FnSig -> (1 arr : LArray [<lim.size] (Maybe FnSig)) ->
-           !* (Either VerifyError Callees)
-    fill lim [] arr = case LArray.freeze arr of
-      MkBang slots => MkBang (Right (MkCallees (MkFnFacts Nothing lim slots)))
-    fill lim (sig :: rest) arr = case checkIndex lim.size sig.fnId.ordinal of
-      Nothing => reject (ErrUnissuedFunction sig.fnId) arr
-      Just i => case LArray.exchange arr [<i] (Just sig) of
-        Nothing # next => fill lim rest next
-        Just _ # next => reject (ErrDuplicateFunction sig.fnId) next
-      where
-        reject : VerifyError -> (1 xs : LArray [<lim.size] (Maybe FnSig)) ->
-                 !* (Either VerifyError Callees)
-        reject err xs = case LArray.freeze xs of
-          MkBang _ => MkBang (Left err)
-
-declare : Phase -> RustRegistry -> List (Nat, List (List Ty)) -> ClosEnv -> Either VerifyError Declarations
-declare ph imports sums closures = do
-  unless (allowedInPhase ph OpLambda || isNil closures) (Left ErrResidualClosures)
-  fields <- buildSums sums
-  imm <- computeImmutableSums fields sums
-  let ds = MkDeclarations fields imm (ranked closures) imports
+checkDeclaredDecls : Declarations -> List (Nat, List (List Ty)) -> ClosEnv -> Either VerifyError ()
+checkDeclaredDecls ds sums closures = do
   traverse_ (traverse_ (traverse_ (declaredTy ds)) . snd) sums
   traverse_ (\sig => do
     declaredTy ds sig.resTy
     traverse_ (declaredTy ds . fst) sig.argParams) closures
-  Right ds
+
+declare : Phase -> RustRegistry -> List (Nat, List (List Ty)) -> ClosEnv -> Either VerifyError Declarations
+declare ph imports sums closures =
+  if not (allowedInPhase ph OpLambda || isNil closures)
+    then Left ErrResidualClosures
+    else case buildSums sums of
+      Left err => Left err
+      Right fields => case admitImmutableSums sums of
+        Left err => Left err
+        Right imm =>
+          let ds = MkDeclarations fields sums imm (ranked closures) imports
+          in case checkDeclaredDecls ds sums closures of
+            Left err => Left err
+            Right () => Right ds
+
+export
+0 declaredSumsEq : (0 ph : Phase) -> (0 imports : RustRegistry) -> (0 sums : List (Nat, List (List Ty))) ->
+                   (0 closures : ClosEnv) -> (0 ds : Declarations) ->
+                   declare ph imports sums closures = Right ds -> declaredSums ds = sums
+declaredSumsEq ph imports sums closures ds eq
+  with (allowedInPhase ph OpLambda || isNil closures)
+  _ | False = case eq of {}
+  _ | True with (buildSums sums)
+    _ | Left _ = case eq of {}
+    _ | Right fields with (admitImmutableSums sums)
+      _ | Left _ = case eq of {}
+      _ | Right imm with (checkDeclaredDecls (MkDeclarations fields sums imm (ranked closures) imports) sums closures)
+        _ | Left _ = case eq of {}
+        _ | Right () = case eq of Refl => Refl
 
 export
 checkRoots : (FnId -> Bool) -> List1 FnId -> Either VerifyError ()
@@ -2865,17 +3136,17 @@ cafIdentity fetch nd = do
   guard (seed.ty == TSum sid && nd.ty == TIORef seed.ty)
   Just (sid, cid)
 
-||| Decide whether `t` is an immutable CAF result using the per-sum
-||| `ImmutableResult` closure precomputed once in `Declarations`.
-||| Reuses A4's `UOp.Types.inspectTy ImmutableResult` directly (O(1) per `TSum`).
+||| Decide whether `t` is an immutable CAF result using the sealed per-sum
+||| `ImmutableResult` table precomputed once in `Declarations`.
+||| Reuses A4's `UOp.Types.inspectTy ImmutableResult` directly (O(log V) per `TSum`).
 export
 immutableResultTy : Declarations -> Ty -> Bool
-immutableResultTy ix t = isJust (inspectTy ImmutableResult lookupSum t ())
-  where
-    lookupSum : Nat -> () -> Maybe ()
-    lookupSum sid () = case atId sid ix.sumImmutable of
-      Just True => Just ()
-      _         => Nothing
+immutableResultTy ix t = immutableResultTyIn (immutableTree ix.sumImmutable) t
+
+export
+0 immutableResultTyDef : (ds : Declarations) -> (t : Ty) ->
+                         immutableResultTy ds t = immutableResultTyIn (immutableTree (sumImmutableTable ds)) t
+immutableResultTyDef _ _ = Refl
 
 ||| Phase legality of an instruction node, including sub-opcode phase gates:
 ||| constructor TRMC holes (`OpHole`), `AllocCaf`, and shared CAF delays
@@ -3249,6 +3520,10 @@ linkedSignatures (MkLinkedProof _ callees _ _ _) = callees
 export
 linkedDeclarations : LinkedProof ph imports m -> Declarations
 linkedDeclarations (MkLinkedProof ds _ _ _ _) = ds
+
+export
+0 linkedDeclaredSums : (lp : LinkedProof ph imports m) -> declaredSums (linkedDeclarations lp) = m.sums
+linkedDeclaredSums (MkLinkedProof ds _ declared _ _) = declaredSumsEq _ _ _ _ ds declared
 
 export
 0 revisedSignatures : (m : UIRModule) -> (r : BodyRevision keep m.fns) ->
