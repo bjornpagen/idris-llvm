@@ -907,11 +907,11 @@ mutual
   emitTwoCtorSwitchCertified : {0 world : CheckedWorld} -> LowerCallbacks world -> FC ->
                                Maybe (CtorInfo, Ty) -> CtorInfo -> Ty ->
                                Term vars -> Term vars -> (fnInfo : FnInfo) ->
-                               (scrutP : UOpId) -> (capParams : List UOpId) ->
+                               (scrutP : UOpId) -> (capParams : List UOpId) -> (b0 : FnBuilder) ->
                                (0 initEq : initFnBuilder fnInfo = (scrutP :: capParams, b0)) ->
-                               LocalEnv vars -> (innerTy : Ty) -> (b0 : FnBuilder) ->
+                               LocalEnv vars -> (innerTy : Ty) ->
                                LowerM {world} (CertifiedBranchEnd world fnInfo)
-  emitTwoCtorSwitchCertified cb fc mLeft c1 ty1 arm0Tm arm1Tm fnInfo scrutP capParams initEq lenv innerTy b0 =
+  emitTwoCtorSwitchCertified cb fc mLeft c1 ty1 arm0Tm arm1Tm fnInfo scrutP capParams b0 initEq lenv innerTy =
     let loc = fcToLoc fc
         runArm0 : (bIn : FnBuilder) -> Core (Either FrontErr (aEnd : RegionEnd ** TwoCtorBranchArm world loc scrutP innerTy bIn aEnd))
         runArm0 bIn = case mLeft of
@@ -1000,7 +1000,7 @@ mutual
     matchTwoCtorControl isEither cb fc fullN preArgs aLazy bLazy scrutTm lenv b0 fallbackAct $ \sid, mLeft, c1, t1, aIn, bIn, u, b1 =>
       execTwoArm fc lenv u (TSum sid) innerTy aIn bIn
         (\fnInfo, p, capParams, hb, initEq, env, sA, sB =>
-          emitTwoCtorSwitchCertified cb fc mLeft c1 t1 sA sB fnInfo p capParams initEq env innerTy hb) b1
+          emitTwoCtorSwitchCertified cb fc mLeft c1 t1 sA sB fnInfo p capParams hb initEq env innerTy) b1
 
   public export
   lowerTail : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> LowerTarget ->
