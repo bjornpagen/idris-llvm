@@ -2351,7 +2351,8 @@ CallRespectsPlans plans before after =
 
 public export
 data GeneratedWorkerOrigin : (0 before : UIRModule) -> (0 g : FnGraph) -> Type where
-  FoldWorkerOrigin : (0 prodFn, obsFn : FnGraph) -> (0 sid : Nat) ->
+  FoldWorkerOrigin : {0 g : FnGraph} ->
+                     (0 prodFn, obsFn : FnGraph) -> (0 sid : Nat) ->
                      (0 prodIn : Elem prodFn before.fns) ->
                      (0 obsIn : Elem obsFn before.fns) ->
                      (0 freshId : All (\f => Not (f.fnId = g.fnId)) before.fns) ->
@@ -2360,7 +2361,8 @@ data GeneratedWorkerOrigin : (0 before : UIRModule) -> (0 g : FnGraph) -> Type w
                      (0 notSum : (g.retTy == TSum sid) = False) ->
                      (0 noAlloc : NoFreshSumAlloc sid g) ->
                      GeneratedWorkerOrigin before g
-  DerivedWorkerOrigin : (0 ownerFn : FnGraph) ->
+  DerivedWorkerOrigin : {0 g : FnGraph} ->
+                      (0 ownerFn : FnGraph) ->
                       (0 ownerIn : Elem ownerFn before.fns) ->
                       (0 freshId : All (\f => Not (f.fnId = g.fnId)) before.fns) ->
                       (0 reason : IntroReason) ->

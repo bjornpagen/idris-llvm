@@ -1346,36 +1346,42 @@ wcValTrueNeqFalse eq = case eq of {}
 0 wcCellHeap : Heap
 wcCellHeap = snd (construct FreshCell (MkCtorTag 0 0) [Whole (TBool ** VBool True)] UOp.Eval.emptyHeap)
 
+0 bindRight : {0 e, a, b : Type} -> (x : a) -> (f : a -> Either e b) -> (Right {a = e} x >>= f) = f x
+bindRight _ _ = Refl
+
+0 noFinFuel : {0 o : EvalOutcome} -> {0 h : Heap} -> o = OutFault FaultOutOfFuel h -> Finished o -> Void
+noFinFuel Refl f = case f of {}
+
 0 evalWorkerTrue : (oracle : HostOracle) -> (0 acc : Accessible LT 1) ->
-                   (le : LTE 0 1 **
-                     evalRegionWith oracle 1 acc SweepClients.wcBeforeMod.fns SweepClients.wcWorkerB
-                       SweepClients.wcWorkerB.root [] (MkScope [] []) UOp.Eval.emptyHeap
-                       = Right ((TSum 0 ** VCell (At 0)), SweepClients.wcCellHeap, MkFuelRem 0 le))
-evalWorkerTrue _ (Access _) = (_ ** Refl)
+                   evalRegionWith oracle 1 acc SweepClients.wcBeforeMod.fns SweepClients.wcWorkerB
+                     SweepClients.wcWorkerB.root [] (MkScope [] []) UOp.Eval.emptyHeap
+                     = Right ((TSum 0 ** VCell (At 1)), SweepClients.wcCellHeap, MkFuelRem 0 LTEZero)
+evalWorkerTrue _ (Access _) = Refl
 
 0 evalBeforeTrueStep : (oracle : HostOracle) -> (0 acc : Accessible LT 2) ->
-                       (le : LTE 0 2 **
-                         evalRegionWith oracle 2 acc SweepClients.wcBeforeMod.fns SweepClients.wcCallerB
-                           SweepClients.wcCallerB.root [] (MkScope [] []) UOp.Eval.emptyHeap
-                           = Right ((TBool ** VBool True), SweepClients.wcCellHeap, MkFuelRem 0 le))
-evalBeforeTrueStep oracle (Access rec)
-  with (evalWorkerTrue oracle (rec 1 (LTESucc reflexive)))
-  _ | (le1 ** eqW) =
-        rewrite eqW in
-        withBlock (decEqTy (TSum 0) (TSum 0)) (decEqTy TBool TBool)
-  where
-    0 withBlock : (d1 : Dec (TSum 0 = TSum 0)) -> (d2 : Dec (TBool = TBool)) ->
-                  (le : LTE 0 2 ** _)
-    withBlock (No bad) _ = void (bad Refl)
-    withBlock _ (No bad) = void (bad Refl)
-    withBlock (Yes Refl) (Yes Refl) = (_ ** Refl)
+                       evalRegionWith oracle 2 acc SweepClients.wcBeforeMod.fns SweepClients.wcCallerB
+                         SweepClients.wcCallerB.root [] (MkScope [] []) UOp.Eval.emptyHeap
+                         = Right ((TBool ** VBool True), SweepClients.wcCellHeap, MkFuelRem 0 LTEZero)
+evalBeforeTrueStep oracle (Access rec) =
+  rewrite evalWorkerTrue oracle (rec 1 (LTESucc reflexive)) in
+  Refl
 
 0 evalBeforeTrue : (oracle : HostOracle) ->
                    runFnWith oracle 2 SweepClients.wcBeforeMod.fns SweepClients.wcCallerB [] UOp.Eval.emptyHeap
                      = OutReturned (TBool ** VBool True) SweepClients.wcCellHeap
 evalBeforeTrue oracle =
-  let 0 (_ ** eq) = evalBeforeTrueStep oracle (sizeAccessible 2)
-  in rewrite eq in Refl
+  rewrite evalBeforeTrueStep oracle (sizeAccessible (the Nat 2)) in Refl
+
+0 evalAfterFuel0 : (oracle : HostOracle) ->
+                   runFnWith oracle Z SweepClients.wcAfterMod.fns SweepClients.wcCallerA [] UOp.Eval.emptyHeap
+                     = OutFault FaultOutOfFuel UOp.Eval.emptyHeap
+evalAfterFuel0 _ = Refl
+
+0 evalAfterFuel1 : (oracle : HostOracle) ->
+                   runFnWith oracle (S Z) SweepClients.wcAfterMod.fns SweepClients.wcCallerA [] UOp.Eval.emptyHeap
+                     = OutFault FaultOutOfFuel UOp.Eval.emptyHeap
+evalAfterFuel1 oracle with (sizeAccessible (the Nat 1))
+  _ | Access _ = Refl
 
 0 evalAfterFalse : (oracle : HostOracle) -> (j : Nat) ->
                    runFnWith oracle (S (S j)) SweepClients.wcAfterMod.fns SweepClients.wcCallerA [] UOp.Eval.emptyHeap
@@ -1398,15 +1404,23 @@ wcWrongConstNoRunsEquiv oracle (_, fwd, _, _, _) =
                           FinRet FinRet -> Void
     checkRet (_ ** (_, ObsScalar _ eq, _, _)) = wcValTrueNeqFalse eq
 
+    0 matchRet : {0 o1, o2 : EvalOutcome} ->
+                 (0 e1 : o1 = OutReturned (TBool ** VBool True) SweepClients.wcCellHeap) ->
+                 (0 e2 : o2 = OutReturned (TBool ** VBool False) UOp.Eval.emptyHeap) ->
+                 (0 f1 : Finished o1) -> (0 f2 : Finished o2) ->
+                 MatchObs o1 o2 f1 f2 -> Void
+    matchRet Refl Refl FinRet FinRet m = checkRet m
+
     0 go : (0 eqB : runFnWith oracle 2 SweepClients.wcBeforeMod.fns SweepClients.wcCallerB [] UOp.Eval.emptyHeap
                       = OutReturned (TBool ** VBool True) SweepClients.wcCellHeap) ->
            (k2 : Nat ** fin2 : Finished (runFnWith oracle k2 SweepClients.wcAfterMod.fns SweepClients.wcCallerA [] UOp.Eval.emptyHeap) **
             MatchObs (runFnWith oracle 2 SweepClients.wcBeforeMod.fns SweepClients.wcCallerB [] UOp.Eval.emptyHeap)
                      (runFnWith oracle k2 SweepClients.wcAfterMod.fns SweepClients.wcCallerA [] UOp.Eval.emptyHeap)
                      (rewrite eqB in FinRet) fin2) -> Void
-    go _ (Z ** fin2 ** _) = case fin2 of {}
-    go _ (S Z ** fin2 ** _) = case fin2 of {}
-    go _ (S (S _) ** _ ** m) = checkRet m
+    go _ (Z ** fin2 ** _) = noFinFuel (evalAfterFuel0 oracle) fin2
+    go _ (S Z ** fin2 ** _) = noFinFuel (evalAfterFuel1 oracle) fin2
+    go eqB (S (S j) ** fin2 ** m) =
+      matchRet eqB (evalAfterFalse oracle j) (rewrite eqB in FinRet) fin2 m
 
 0 wcWrongConstBlocked :
   {0 imports : RustRegistry} -> {0 plain : List Nat} -> {0 plans : CalleePlans} ->
@@ -1453,11 +1467,23 @@ ctNonTailSelfRejected (bad :: _) = case bad of
 ctRebuiltSumRejected (_ :: bad :: _) = absurd bad
 
 -- Negative #4b (HQ 17:17): FoldWorkerOrigin rejects a worker that rebuilds the retired sum
+-- and DerivedWorkerOrigin rejects reusing an existing module function id.
+public export
+ctWorkerRebuiltFold : FnGraph
+ctWorkerRebuiltFold =
+  MkFnGraph ctFoldProdId "ct_fold_rebuilt" clientI64 ctRgnW
+    [ctLit10Nd, ctConB, (mkTermNode ctRetW ctRgnW [ctLit10] InstReturn).node]
+    [MkRegionNode ctRgnW Nothing RgnFnBody [] [] [ctLit10, ctCon] ctRetW]
+
 0 ctFoldOriginRebuiltSumRejected :
-  GeneratedWorkerOrigin SweepClients.ctFoldBeforeMod SweepClients.ctWorkerRebuilt -> Void
-ctFoldOriginRebuiltSumRejected (FoldWorkerOrigin _ _ _ _ _ _ _ _ _ noAlloc) = ctRebuiltSumRejected noAlloc
+  GeneratedWorkerOrigin SweepClients.ctFoldBeforeMod SweepClients.ctWorkerRebuiltFold -> Void
+ctFoldOriginRebuiltSumRejected (FoldWorkerOrigin _ _ _ Here _ _ prodRet _ _ _) = case prodRet of {}
+ctFoldOriginRebuiltSumRejected (FoldWorkerOrigin _ _ _ (There Here) _ _ prodRet _ _ _) = case prodRet of {}
+ctFoldOriginRebuiltSumRejected (FoldWorkerOrigin _ _ _ (There (There Here)) _ _ Refl _ _ noAlloc) =
+  let (_ :: bad :: _) = noAlloc in absurd bad
+ctFoldOriginRebuiltSumRejected (FoldWorkerOrigin _ _ _ (There (There (There el))) _ _ _ _ _ _) = absurd el
 ctFoldOriginRebuiltSumRejected (DerivedWorkerOrigin _ _ freshId _) =
-  let _ :: _ :: bad :: [] = freshId in absurd bad
+  let _ :: _ :: bad :: [] = freshId in bad Refl
 
 -- Negative #5: retiring a module root rejected
 0 ctRetireRootRejected :
