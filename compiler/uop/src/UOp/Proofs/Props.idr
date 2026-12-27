@@ -25,7 +25,7 @@ record PropsLaws (ins : Instruction) where
 
 0 noCastFinNarrow : {0 ins : Instruction} -> castInstrOp ins = Nothing ->
                     (t : Ty) -> instrIsFinNarrow ins t = True -> instInvalidatesHeapReads ins = False
-noCastFinNarrow eq _ h = absurd (replace {p = \m => maybe False _ m = True} eq h)
+noCastFinNarrow eq t h = absurd (trans (sym (cong (maybe False (\op => castNeedsFinGuard op t)) eq)) h)
 
 0 okProps : {0 ins : Instruction} ->
             {auto 0 inv : instrInvalidatesHeapReads ins = instInvalidatesHeapReads ins} ->
@@ -82,7 +82,7 @@ orTrueR True  = Refl
 orTrueR False = Refl
 
 0 extPropsLaws : (bs : BuiltinSym) -> PropsLaws (InstExtCall (BuiltinCall bs))
-extPropsLaws bs = CheckedProps Refl Refl (keepExt (builtinExtSym bs)) (invExt (builtinExtSym bs)) absurd (noCastFinNarrow Refl)
+extPropsLaws bs = CheckedProps Refl Refl (keepExt (builtinExtSym bs)) (invExt (builtinExtSym bs)) absurd (\_, h => absurd h)
   where
     0 keepExt : (s : ExtSym) -> canEliminate s.effects = False ->
                 (not (canEliminate s.effects) || extSymInvalidatesHeapReads s) = True
@@ -221,9 +221,8 @@ public export
 0 nodeCastAgreesWithGuard :
   (nd : UOpNode) -> (op : CastOp) -> (0 iEq : nd.instr = InstCast op) ->
   nodeProps nd = aluProps (castNeedsGuard op nd.ty)
-nodeCastAgreesWithGuard nd op iEq =
-  trans (cong (\ins => if instrIsFinNarrow ins nd.ty then aluProps True else instrProps ins) iEq)
-        (castGuardRowEq op nd.ty)
+nodeCastAgreesWithGuard (MkUOpNode nid ty home src ins) op iEq =
+  case iEq of Refl => castGuardRowEq op ty
 
 public export
 0 nodeMustKeepCoversInstr : (nd : UOpNode) -> instrMustKeep nd.instr = True -> nodeMustKeep nd = True

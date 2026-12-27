@@ -288,31 +288,40 @@ memoSlotRejectsLinearAndInvalidFin = (Refl, Refl, Refl, Refl, Refl)
 splitAndTrue {a = True} p = (Refl, p)
 splitAndTrue {a = False} p = absurd p
 
+0 primScalarFactsOf : {0 t : Ty} -> IsPrimScalar t ->
+                      (isStrictlyLinearTy t = False, isManagedTy t = False,
+                       (env : TypeEnv) -> isSendTy env t = True)
+primScalarFactsOf PSBool           = (Refl, Refl, \_ => Refl)
+primScalarFactsOf PSInt            = (Refl, Refl, \_ => Refl)
+primScalarFactsOf (PSFloat AFF16)  = (Refl, Refl, \_ => Refl)
+primScalarFactsOf (PSFloat AFBF16) = (Refl, Refl, \_ => Refl)
+primScalarFactsOf (PSFloat AFF32)  = (Refl, Refl, \_ => Refl)
+primScalarFactsOf (PSFloat AFF64)  = (Refl, Refl, \_ => Refl)
+
 0 primScalarFacts : (t : Ty) -> isPrimScalarTy t = True ->
                     (isStrictlyLinearTy t = False, isManagedTy t = False,
                      (env : TypeEnv) -> isSendTy env t = True)
 primScalarFacts t h with (decidePrimScalar t)
-  _ | Just PSBool           = (Refl, Refl, \_ => Refl)
-  _ | Just PSInt            = (Refl, Refl, \_ => Refl)
-  _ | Just (PSFloat AFF16)  = (Refl, Refl, \_ => Refl)
-  _ | Just (PSFloat AFBF16) = (Refl, Refl, \_ => Refl)
-  _ | Just (PSFloat AFF32)  = (Refl, Refl, \_ => Refl)
-  _ | Just (PSFloat AFF64)  = (Refl, Refl, \_ => Refl)
-  _ | Nothing               = absurd h
+  _ | Just ps = primScalarFactsOf ps
+  _ | Nothing = absurd h
 
 0 primScalarNotLinear : (t : Ty) -> isPrimScalarTy t = True -> isStrictlyLinearTy t = False
 primScalarNotLinear t h = fst (primScalarFacts t h)
 
+0 primScalarLocalOnlyOf : {0 t : Ty} -> IsPrimScalar t ->
+                          (v : Nat -> a -> Maybe a) -> (acc : a) -> inspectTy LocalOnly v t acc = Just acc
+primScalarLocalOnlyOf PSBool           _ _ = Refl
+primScalarLocalOnlyOf PSInt            _ _ = Refl
+primScalarLocalOnlyOf (PSFloat AFF16)  _ _ = Refl
+primScalarLocalOnlyOf (PSFloat AFBF16) _ _ = Refl
+primScalarLocalOnlyOf (PSFloat AFF32)  _ _ = Refl
+primScalarLocalOnlyOf (PSFloat AFF64)  _ _ = Refl
+
 0 primScalarLocalOnly : (t : Ty) -> isPrimScalarTy t = True ->
                         (v : Nat -> a -> Maybe a) -> (acc : a) -> inspectTy LocalOnly v t acc = Just acc
-primScalarLocalOnly t h _ _ with (decidePrimScalar t)
-  _ | Just PSBool           = Refl
-  _ | Just PSInt            = Refl
-  _ | Just (PSFloat AFF16)  = Refl
-  _ | Just (PSFloat AFBF16) = Refl
-  _ | Just (PSFloat AFF32)  = Refl
-  _ | Just (PSFloat AFF64)  = Refl
-  _ | Nothing               = absurd h
+primScalarLocalOnly t h v acc with (decidePrimScalar t)
+  _ | Just ps = primScalarLocalOnlyOf ps v acc
+  _ | Nothing = absurd h
 
 0 orTrueR : (b : Bool) -> (b || True) = True
 orTrueR True  = Refl
@@ -339,8 +348,8 @@ LinearTyLaws t =
 
 0 handleInspectNone :
   {0 t : Ty} ->
-  ((v : Nat -> a -> Maybe a) -> (acc : a) -> inspectTy LocalOnly v t acc = Nothing) ->
-  ((v : Nat -> a -> Maybe a) -> (acc : a) -> inspectTy PromisedCell v t acc = Nothing) ->
+  ({0 a : Type} -> (v : Nat -> a -> Maybe a) -> (acc : a) -> inspectTy LocalOnly v t acc = Nothing) ->
+  ({0 a : Type} -> (v : Nat -> a -> Maybe a) -> (acc : a) -> inspectTy PromisedCell v t acc = Nothing) ->
   (k : Reachability) -> Either (k = LocalOnly) (k = PromisedCell) ->
   {0 a : Type} -> (v : Nat -> a -> Maybe a) -> (acc : a) -> inspectTy k v t acc = Nothing
 handleInspectNone fL _ LocalOnly    _            v acc = fL v acc
