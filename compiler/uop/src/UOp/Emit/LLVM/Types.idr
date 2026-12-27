@@ -591,7 +591,7 @@ newSTFnBuf = do
   bb0 <- newSTBlock 0 "entry"
   cb <- newSTRef bb0
   bs <- newSTVec 8
-  _ <- pushSTVec bs bb0
+  ignore (pushSTVec bs bb0)
   as <- newSTVec 4
   pure (MkSTFnBuf nr cb bs as)
 
@@ -996,7 +996,7 @@ ctxFromPlanIndex kind opts image work ix@(Indexed _ _ _ us st _) shard assigned 
   cafGlobals <- newSTRef (smEmpty, [])
   mdPoolRef <- newSTRef (smInsert "!{}" (the Nat 0) smEmpty)
   mdList <- newSTVec 16
-  _ <- pushSTVec mdList "!{}"
+  ignore (pushSTVec mdList "!{}")
   mDbg <- ifST (opts.debugInfo && hwBackend opts.target.hw == BackendCpu)
             (do let defPath = if opts.programName == "" then "idris_module.idr" else opts.programName
                     (defDir, defFile) = splitDebugPath defPath
@@ -1109,7 +1109,7 @@ freshSelfRefLoopMd : ModCtx s -> List Nat -> ST s Nat
 freshSelfRefLoopMd mod extras = do
   lid <- lenSTVec (buffers mod).mdList
   let refs = fastJoinBy ", " (map (\m => "!" ++ show m) (lid :: extras))
-  _ <- pushSTVec (buffers mod).mdList ("distinct !{" ++ refs ++ "}")
+  ignore (pushSTVec (buffers mod).mdList ("distinct !{" ++ refs ++ "}"))
   pure lid
 
 declareExternWith : Bool -> ModCtx s -> ExternDecl -> ST s ()
@@ -1219,7 +1219,7 @@ mkBB ctx tag = do
   bid <- lenSTVec ctx.fb.blocks
   let lbl = if tag == "" then "bb." ++ show bid else tag ++ "." ++ show bid
   bb <- newSTBlock bid lbl
-  _ <- pushSTVec ctx.fb.blocks bb
+  ignore (pushSTVec ctx.fb.blocks bb)
   pure bb
 
 public export
@@ -1268,7 +1268,7 @@ createPhiIn : EmitCtx s -> STBlock s -> LlvmTy -> String -> ST s (STPhi s, LlvmV
 createPhiIn ctx bb ty tag = do
   reg <- freshReg ctx tag
   phi <- MkSTPhi reg ty <$> newSTVec 4
-  _ <- pushSTVec bb.phis phi
+  ignore (pushSTVec bb.phis phi)
   pure (phi, mkReg ty reg)
 
 public export

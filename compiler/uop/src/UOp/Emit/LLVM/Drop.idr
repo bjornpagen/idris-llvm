@@ -766,7 +766,7 @@ cafClearPlan mod roots = do
     forEachST order.helperSccs (\comp => case comp of
       [] => pure ()
       fi :: rest => do
-        isCyclic <- pure (not (isNil rest) || elem fi (index1 order.helperAdj fi))
+        let isCyclic = not (isNil rest) || elem fi (index1 order.helperAdj fi)
         whenST isCyclic $ do
           forEachST comp (\m => setBitST inComp (finToNat m))
           hasMut <- anyListST (\m => anyListST (\cl => anyListST (\sl =>

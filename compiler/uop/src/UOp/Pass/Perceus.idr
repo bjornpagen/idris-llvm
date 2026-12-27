@@ -102,8 +102,7 @@ freshResultIdST env = allotST env.nextIdRef
 appendNodeST : FnMutEnv s -> CheckedNode role -> ST s ()
 appendNodeST env checked = do
   putResultST env checked.node
-  _ <- pushSTVec env.newNodesVec checked.node
-  pure ()
+  ignore (pushSTVec env.newNodesVec checked.node)
 
 appendDropST : FnMutEnv s -> RegionId -> UOpId -> DropKind -> ST s UOpId
 appendDropST env home val kind = do
@@ -118,14 +117,15 @@ emitDupST env home val outStmts = do
   whenJustST ty (\t => unlessST (isStrictlyLinearTy t) $ do
     nid <- freshResultIdST env
     appendNodeST env (mkStmtNode nid TUnit home [val] InstDup)
-    modifySTRef env.counters.dupsRef S; _ <- pushSTVec outStmts nid; pure ())
+    modifySTRef env.counters.dupsRef S
+    ignore (pushSTVec outStmts nid))
 
 emitDropST : FnMutEnv s -> RegionId -> UOpId -> STVec s UOpId -> ST s ()
 emitDropST env home val outStmts = do
   ty <- map (map defTy) (lookupST env.defs val)
   whenJustST ty (\t => do
     nid <- appendDropST env home val (dropKindForTy t)
-    _ <- pushSTVec outStmts nid; pure ())
+    ignore (pushSTVec outStmts nid))
 
 runPerceusForScopeST : CalleeModes -> FnIndexST s -> FnMutEnv s -> RegionId -> ST s ()
 runPerceusForScopeST calls idx env scopeRoot = do
@@ -135,7 +135,7 @@ runPerceusForScopeST calls idx env scopeRoot = do
   qVec <- newSTVec (max 4 (length sc.scopeRgns)); qHead <- newSTRef (the Nat 0)
   rootOwn <- newSTBitSet nCap
   insertST ownedAtEntry scopeRoot rootOwn
-  _ <- pushSTVec qVec scopeRoot
+  ignore (pushSTVec qVec scopeRoot)
   lastNeed <- newSTIdTable nCap (the Nat 0); lnDirty <- newSTVec 32; termLive <- newSTBitSet nCap
   markStk <- newSTVec 32; stmtNeed <- newSTBitSet nCap; needDirty <- newSTVec 16
   outStmts <- newSTVec 32; borAtTail <- newSTBitSet nCap; borDirty <- newSTVec 8
@@ -152,13 +152,12 @@ runPerceusForScopeST calls idx env scopeRoot = do
               mCl <- scopeLiveInST sc childR
               case mCl of Just cl => intersectInPlaceST entry cl; Nothing => clearAllST entry
             insertST ownedAtEntry childR entry
-            _ <- pushSTVec qVec childR
-            pure ()
+            ignore (pushSTVec qVec childR)
   let setLastNeed : UOpId -> Nat -> ST s ()
       setLastNeed u tag = do
         prev <- map (fromMaybe 0) (readIdTable lastNeed u)
         whenST (tag > prev) $ do
-          whenST (prev == 0) (do _ <- pushSTVec lnDirty u; pure ())
+          whenST (prev == 0) (ignore (pushSTVec lnDirty u))
           writeIdTable lastNeed u tag
   let markLastNeed = markLastNeedST idx sc markStk lastNeed lnDirty
   let dropDeadKeepMask : RegionId -> STSet UOpId s -> Maybe (STSet UOpId s) -> ST s ()
@@ -183,6 +182,18 @@ runPerceusForScopeST calls idx env scopeRoot = do
             VOBorrowedView => emitDupST env r u outStmts
             VOUnmanaged    => pure ())
   let markNeedDirty = markStmtNeedST idx sc markStk stmtNeed needDirty
+  let flushRegion : RegionId -> RegionNode -> ST s ()
+      flushRegion r rn = do
+        stmts' <- toListSTVec outStmts
+        insertST env.rgnTbl r (insertBindings rn stmts')
+  let childLiveInfo : RegionId -> ST s (Maybe (STSet UOpId s, List UOpId))
+      childLiveInfo bR = do
+        inSc <- testBitST sc.scopeSet bR
+        ifST inSc
+          (do mBl <- scopeLiveInST sc bR
+              mBr <- lookupST env.rgnTbl bR
+              pure (map (\bl => (bl, maybe [] (.params) mBr)) mBl))
+          (pure Nothing)
   let emitBranchTerm : RegionId -> RegionNode -> STSet UOpId s -> List RegionId -> ST s ()
       emitBranchTerm r rn owned children = do
         clearAllST branchLive
@@ -191,8 +202,7 @@ runPerceusForScopeST calls idx env scopeRoot = do
           whenST inSc (do mL <- scopeLiveInST sc cr; whenJustST mL (unionInPlaceST branchLive)))
         dropDeadKeepMask r owned (Just branchLive)
         forEachST children (\cr => enqueueChild cr (Just owned) False)
-        stmts' <- toListSTVec outStmts
-        insertST env.rgnTbl r (insertBindings rn stmts')
+        flushRegion r rn
   whileFuelST (S (length sc.scopeRgns)) $ do
     hd <- readSTRef qHead; qLen <- lenSTVec qVec
     ifST (hd >= qLen) (pure False) $ do
@@ -210,14 +220,10 @@ runPerceusForScopeST calls idx env scopeRoot = do
             j1 <- readSTRef jRef; writeSTRef jRef (minus j1 1)
             mSn <- resultAtST env.defs sid
             whenJustST mSn (\sn => do
-              whenJustST (childBodyOf sn) (\bR => do
-                inSc <- testBitST sc.scopeSet bR
-                whenST inSc $ do
-                  mBl <- scopeLiveInST sc bR; mBr <- lookupST env.rgnTbl bR
-                  let bPs = maybe [] (.params) mBr
-                  whenJustST mBl (\bl => case bPs of
-                    [] => forEachBitST bl (\u => setLastNeed u j1)
-                    _  => let bSet = SS.fromList bPs in forEachBitST bl (\u => unlessST (SS.contains u bSet) (setLastNeed u j1))))
+              whenJustST (childBodyOf sn) (\bR =>
+                whenJustST !(childLiveInfo bR) (\(bl, bPs) => case bPs of
+                  [] => forEachBitST bl (\u => setLastNeed u j1)
+                  _  => let bSet = SS.fromList bPs in forEachBitST bl (\u => unlessST (SS.contains u bSet) (setLastNeed u j1))))
               roles <- scopeRolesST sc sid
               forEachST roles.consumed (markLastNeed j1)
               forEachST roles.borrowed (markLastNeed j1)))
@@ -248,15 +254,8 @@ runPerceusForScopeST calls idx env scopeRoot = do
                 ifST pinned (pure True) (map (\m => fromMaybe 0 m > afterTag) (readIdTable lastNeed u)))
               forEachST roles.consumed (\c => do
                 s <- testBitST stmtNeed c
-                unlessST s (setBitST stmtNeed c >> (do _ <- pushSTVec needDirty c; pure ())))
-              mChildLiveInfo <- case mChildBody of
-                Nothing => pure Nothing
-                Just bR => do
-                  inSc <- testBitST sc.scopeSet bR
-                  ifST inSc
-                    (do mBl <- scopeLiveInST sc bR; mBr <- lookupST env.rgnTbl bR
-                        pure (map (\bl => (bl, maybe [] (.params) mBr)) mBl))
-                    (pure Nothing)
+                unlessST s (setBitST stmtNeed c >> ignore (pushSTVec needDirty c)))
+              mChildLiveInfo <- maybe (pure Nothing) childLiveInfo mChildBody
               forEachBitST owned (\v => do
                 ln <- map (fromMaybe 0) (readIdTable lastNeed v)
                 unlessST (ln > afterTag) $ do
@@ -267,7 +266,7 @@ runPerceusForScopeST calls idx env scopeRoot = do
                               Just (bl, bPs) => do b <- testBitST bl v; pure (b && not (elem v bPs))
                     unlessST inCh (clearBitST owned v >> emitDropST env r v outStmts))
               clearDirtyBitsST stmtNeed needDirty
-              _ <- pushSTVec outStmts sid
+              ignore (pushSTVec outStmts sid)
               kSid <- scopeOwnKindST idx sc sid
               whenST (kSid == VOOwned) $ do
                 liveAft <- map (\m => fromMaybe 0 m > afterTag) (readIdTable lastNeed sid)
@@ -285,7 +284,7 @@ runPerceusForScopeST calls idx env scopeRoot = do
               InstReturn => do
                 consumeWithPred r termRoles owned (\_ => pure False)
                 dropDeadKeepMask r owned Nothing
-                stmts' <- toListSTVec outStmts; insertST env.rgnTbl r (insertBindings rn stmts')
+                flushRegion r rn
               InstTailCall nm => do
                 forEachST termRoles.borrowed (markStmtNeedST idx sc markStk borAtTail borDirty)
                 demote <- intersectsST owned borAtTail
@@ -294,14 +293,13 @@ runPerceusForScopeST calls idx env scopeRoot = do
                   (do dropDeadKeepMask r owned (Just borAtTail)
                       putResultST env
                         (mkStmtNode termCopy.nodeId env.retTy termCopy.home termCopy.src (InstCall nm) {result = Refl}).node
-                      _ <- pushSTVec outStmts rn.term
+                      ignore (pushSTVec outStmts rn.term)
                       retId <- freshResultIdST env
                       appendNodeST env (mkTermNode retId r [rn.term] InstReturn)
                       dropDeadKeepMask r owned Nothing
-                      stmts' <- toListSTVec outStmts
-                      insertST env.rgnTbl r (insertBindings ({ term := retId } rn) stmts'))
+                      flushRegion r ({ term := retId } rn))
                   (do dropDeadKeepMask r owned Nothing
-                      stmts' <- toListSTVec outStmts; insertST env.rgnTbl r (insertBindings rn stmts'))
+                      flushRegion r rn)
                 clearDirtyBitsST borAtTail borDirty
               InstSwitch arms defR => emitBranchTerm r rn owned (switchTargets arms defR)
               InstJump targetR => do
@@ -310,11 +308,11 @@ runPerceusForScopeST calls idx env scopeRoot = do
                 consumeWithPred r termRoles owned (testBitST branchLive)
                 dropDeadKeepMask r owned (Just branchLive)
                 enqueueChild targetR (Just owned) True
-                stmts' <- toListSTVec outStmts; insertST env.rgnTbl r (insertBindings rn stmts')
+                flushRegion r rn
               InstCrash _ _ => do
                 dropDeadKeepMask r owned Nothing
-                stmts' <- toListSTVec outStmts; insertST env.rgnTbl r (insertBindings rn stmts')
-              _ => do stmts' <- toListSTVec outStmts; insertST env.rgnTbl r (insertBindings rn stmts'))
+                flushRegion r rn
+              _ => flushRegion r rn)
           nLn <- lenSTVec lnDirty
           forRangeST 0 nLn (\di => do mu <- readSTVec lnDirty di; whenJustST mu (\u => writeIdTable lastNeed u 0))
           clearSTVec lnDirty))
@@ -503,7 +501,7 @@ pairSameRegionST env layouts rgnId = do
           writeSTRef hasConRef True
           mPool <- lookupST consBySize sz
           pool <- case mPool of Just p => pure p; Nothing => do p <- newSTVec 4; insertST consBySize sz p; pure p
-          _ <- pushSTVec pool (i, s); pure ())))
+          ignore (pushSTVec pool (i, s)))))
     hd <- readSTRef hasDropRef; hc <- readSTRef hasConRef
     whenST (hd && hc) $ do
       visitDrops env layouts rn.stmts $ \i,cell => do
@@ -674,7 +672,7 @@ pairCrossRegionST env layouts active activeDirty seen seenDirty joinSeen joinDir
     descend : RegionId -> List RegionId -> ST s ()
     descend _ [] = pure ()
     descend r arms = do
-      _ <- pushSTVec parents (r,arms)
+      ignore (pushSTVec parents (r,arms))
       forEachST (reverse arms) (discoverST seen seenDirty work)
 
 runReusePairingOnEnvST : FnMutEnv s -> LayoutTable -> List RegionId -> ST s ()
@@ -694,12 +692,12 @@ materializeFnST : FnGraph -> STMap UOpId s Definition -> STMap RegionId s Region
 materializeFnST fg nTbl rTbl newVec = do
   nNew <- lenSTVec newVec
   outNodes <- newSTVec (length fg.nodes + nNew)
-  forEachST fg.nodes (\nd => do m <- resultAtST nTbl nd.nodeId; _ <- pushSTVec outNodes (fromMaybe nd m); pure ())
+  forEachST fg.nodes (\nd => do m <- resultAtST nTbl nd.nodeId; ignore (pushSTVec outNodes (fromMaybe nd m)))
   forRangeST 0 nNew (\i => do
     mN <- readSTVec newVec i
-    whenJustST mN (\nd => do m <- resultAtST nTbl nd.nodeId; _ <- pushSTVec outNodes (fromMaybe nd m); pure ()))
+    whenJustST mN (\nd => do m <- resultAtST nTbl nd.nodeId; ignore (pushSTVec outNodes (fromMaybe nd m))))
   outRgns <- newSTVec (length fg.regions)
-  forEachST fg.regions (\rn => do m <- lookupST rTbl rn.rgnId; _ <- pushSTVec outRgns (fromMaybe rn m); pure ())
+  forEachST fg.regions (\rn => do m <- lookupST rTbl rn.rgnId; ignore (pushSTVec outRgns (fromMaybe rn m)))
   ns' <- toListSTVec outNodes; rs' <- toListSTVec outRgns
   pure ({ nodes := ns', regions := rs' } fg)
 

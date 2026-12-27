@@ -600,17 +600,20 @@ strongComponentsST adjTbl@(MkSTIdTable nFns arr) = do
   callStk   <- newSTVec (max 4 (min nFns 64))
   sccsVec   <- newSTVec (max 4 (min nFns 64))
   timerRef  <- newSTRef (the Nat 1)
+  let discover : Nat -> ST s ()
+      discover v = do
+        tv <- readSTRef timerRef
+        writeSTRef timerRef (S tv)
+        writeIdTable disc v tv
+        writeIdTable low  v tv
+        setBitST onStk v
+        ignore (pushSTVec tarjanStk v)
+        nvs <- readIdTableOr adjTbl v []
+        ignore (pushSTVec callStk (v, nvs))
   forRangeST 0 nFns (\start => do
     d0 <- readIdTableOr disc start 0
     whenST (d0 == 0) $ do
-      t0 <- readSTRef timerRef
-      writeSTRef timerRef (S t0)
-      writeIdTable disc start t0
-      writeIdTable low  start t0
-      setBitST onStk start
-      _ <- pushSTVec tarjanStk start
-      ns0 <- readIdTableOr adjTbl start []
-      _ <- pushSTVec callStk (start, ns0)
+      discover start
       whileFuelST dfsFuel $ do
         mTop <- popSTVec callStk
         case mTop of
@@ -629,29 +632,20 @@ strongComponentsST adjTbl@(MkSTIdTable nFns arr) = do
                     modifySTRef compRef (w ::)
                     pure (w /= u)
               comp <- readSTRef compRef
-              _ <- pushSTVec sccsVec comp
-              pure ()
+              ignore (pushSTVec sccsVec comp)
             mPar <- popSTVec callStk
             case mPar of
               Nothing => pure True
               Just (p, pRem) => do
                 lp <- readIdTableOr low p 0
                 whenST (lu < lp) (writeIdTable low p lu)
-                _ <- pushSTVec callStk (p, pRem)
+                ignore (pushSTVec callStk (p, pRem))
                 pure True
           Just (u, v :: rest) => do
-            _ <- pushSTVec callStk (u, rest)
+            ignore (pushSTVec callStk (u, rest))
             dv <- readIdTableOr disc v 0
             ifST (dv == 0)
-              (do tv <- readSTRef timerRef
-                  writeSTRef timerRef (S tv)
-                  writeIdTable disc v tv
-                  writeIdTable low  v tv
-                  setBitST onStk v
-                  _ <- pushSTVec tarjanStk v
-                  nvs <- readIdTableOr adjTbl v []
-                  _ <- pushSTVec callStk (v, nvs)
-                  pure True)
+              (discover v >> pure True)
               (do inS <- testBitST onStk v
                   whenST inS $ do
                     lu <- readIdTableOr low u 0

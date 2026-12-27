@@ -128,7 +128,7 @@ ensureResultST sccId next layouts vec index ty = do
       let Just result = sentinel layouts ty | Nothing => pure Nothing
       n <- lenSTVec vec
       let row = Returns !(allotST next) ("__idr_ret_s" ++ show sccId ++ "_r" ++ show n) result !(newSTRef []) !(newSTRef [])
-      _ <- pushSTVec vec row
+      ignore (pushSTVec vec row)
       writeSTRef index (SM.insert key (row :: rows) known)
       pure (Just row)
 
@@ -265,7 +265,7 @@ buildRetDispatcherST tbl group fns arms evidence = do
     Right (wrapper, call, loads) <- buildEntryWrapperST tbl m | Left err => pure (Left err)
     whenJustST m.fast (\native => install fns (plain !(buildFastTrampolineST m native.worker)))
     install fns (plain wrapper)
-    _ <- pushSTVec evidence (initialActivation group.dispatcher rSent result vVal stores m.overflow m.self call loads)
+    ignore (pushSTVec evidence (initialActivation group.dispatcher rSent result vVal stores m.overflow m.self call loads))
     pure (Right ())) entries | Left err => pure (Left err)
   uConst  <- emitConstUnitST dfgArena rSent
   sentRet <- appendFreshTermST dfgArena rSent [uConst] InstReturn

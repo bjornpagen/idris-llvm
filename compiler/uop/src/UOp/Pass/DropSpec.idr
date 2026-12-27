@@ -279,10 +279,10 @@ emitHotUnpackPrefixST layouts xId kt absorbed existing hotR st = do
       Just u => pure u
       Nothing => do
         u <- freshStmtNodeST st sl.ty hotR [xId] (InstField kt.sumId kt.ctorId sl.logicalIdx) {result = Refl}
-        _ <- pushSTVec loads u
+        ignore (pushSTVec loads u)
         pure u
     drop <- freshStmtNodeST st TUnit hotR [v] (InstDrop DropFull)
-    _ <- pushSTVec drops drop
+    ignore (pushSTVec drops drop)
     pure v) slots
   tok <- freshStmtNodeST st TReuseTok hotR (xId :: grants) (InstReset (TakeFields kt.sumId kt.ctorId))
   ls <- toListSTVec loads
