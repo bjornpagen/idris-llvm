@@ -192,7 +192,7 @@ record FnRow where
 
 fnRow : List1 FnId -> FnGraph -> FnRow
 fnRow roots g =
-  let callees = foldl (\cs, nd => maybe cs (\c => c.callee :: cs) (directCall nd)) [] g.nodes
+  let callees = foldl (\cs, nd => maybe cs (\c => c.callee :: cs) (directCall nd)) (the (List FnId) []) g.nodes
   in MkFnRow (S (length g.regions) + length g.nodes) (isPinnedFn roots g) callees
 
 markAll : Bound Functions -> STSet FnId s -> (rem : Nat) -> (stk : List (FnId, Bool)) ->
