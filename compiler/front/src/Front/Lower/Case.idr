@@ -370,7 +370,7 @@ mutual
       (\_, _, _, runZero, runSucc =>
         emitFinZeroSuccSwitch loc fv
           (\bZ => runZero bZ)
-          (\bS, nz => runSucc bS (delay (emitFinPredNonZero loc fv.fvRaw fv.fvWidth fv.fvBound fv.fvProof bS nz predTy))))
+          (\nz => runSucc (finNonZeroBuilder nz) (delay (emitFinPred loc nz predTy))))
 
   lowerNonScrutConstCases : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
                             UOpId -> Ty -> List (Constant, CaseTree' t vars) ->
