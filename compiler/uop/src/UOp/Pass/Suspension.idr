@@ -188,9 +188,9 @@ closeSuspensions {hw} src m linked = runST (\s => do
   Right rev <- prepare reg 0 [] m.fns | Left err => pure (Left err)
   families <- readSTRef groups
   -- Every conversion of a memo registers a family, including types in sums.
-  False <- pure (isNil families) | True => pure (Right (case m.closures of
-    [] => Revised m (unchanged linked)
-    _ => Revised ({ closures := [] } m)))
+  False <- pure (isNil families) | True => pure (case m.closures of
+    [] => Right (Revised m (unchanged linked))
+    _  => Left ErrResidualClosures)
   -- Evaluation is a zero-argument closure call. Its lift and dispatcher
   -- consume the same family, including the reserved Running/Cached tags.
   entries <- mapReverseST (\f => do

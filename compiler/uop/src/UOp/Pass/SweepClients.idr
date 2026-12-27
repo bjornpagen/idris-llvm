@@ -16,6 +16,7 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Pass
 import UOp.Pass.Layout
+import UOp.Proofs.Eval
 import UOp.Proofs.Pass.Sweep
 import UOp.Typed
 import UOp.Types
@@ -203,8 +204,12 @@ formalMembership rIn aIn = InFormal r rIn a aIn Refl
 
 0 split7ToErasedAndFormal :
   {0 plain : List Nat} ->
-  (0 law1 : FnObsEquiv plain SweepClients.sf1 SweepClients.sf2) ->
-  (0 law2 : FnObsEquiv plain SweepClients.sf2 SweepClients.sf3) ->
+  (0 law1 : {0 imports : RustRegistry} -> (0 m : LinkedMod PhPostArrays imports plain) ->
+            (0 lAfter : LinkedProof PhPostArrays imports (replaceInMod SweepClients.sf2 m.mod)) ->
+            FnModLaw m (MkLinkedMod {plain} (replaceInMod SweepClients.sf2 m.mod) lAfter) SweepClients.sf1 SweepClients.sf2) ->
+  (0 law2 : {0 imports : RustRegistry} -> (0 m : LinkedMod PhPostArrays imports plain) ->
+            (0 lAfter : LinkedProof PhPostArrays imports (replaceInMod SweepClients.sf3 m.mod)) ->
+            FnModLaw m (MkLinkedMod {plain} (replaceInMod SweepClients.sf3 m.mod) lAfter) SweepClients.sf2 SweepClients.sf3) ->
   let r1 = localRule {place = Nothing} {p = PhPostArrays} {plain} {before = SweepClients.sf1} {after = SweepClients.sf2}
              PreLogical (the (graphSignature SweepClients.sf2 = graphSignature SweepClients.sf1) Refl) Refl
              (\w, _ => if w == SweepClients.u7Id
@@ -224,8 +229,12 @@ split7ToErasedAndFormal _ _ = Refl
 
 0 split7ReversedOrder :
   {0 plain : List Nat} ->
-  (0 law1 : FnObsEquiv plain SweepClients.sf1 SweepClients.sf2) ->
-  (0 law2 : FnObsEquiv plain SweepClients.sf2 SweepClients.sf3) ->
+  (0 law1 : {0 imports : RustRegistry} -> (0 m : LinkedMod PhPostArrays imports plain) ->
+            (0 lAfter : LinkedProof PhPostArrays imports (replaceInMod SweepClients.sf2 m.mod)) ->
+            FnModLaw m (MkLinkedMod {plain} (replaceInMod SweepClients.sf2 m.mod) lAfter) SweepClients.sf1 SweepClients.sf2) ->
+  (0 law2 : {0 imports : RustRegistry} -> (0 m : LinkedMod PhPostArrays imports plain) ->
+            (0 lAfter : LinkedProof PhPostArrays imports (replaceInMod SweepClients.sf3 m.mod)) ->
+            FnModLaw m (MkLinkedMod {plain} (replaceInMod SweepClients.sf3 m.mod) lAfter) SweepClients.sf2 SweepClients.sf3) ->
   let r1 = localRule {place = Nothing} {p = PhPostArrays} {plain} {before = SweepClients.sf1} {after = SweepClients.sf2}
              PreLogical (the (graphSignature SweepClients.sf2 = graphSignature SweepClients.sf1) Refl) Refl
              (\w, _ => if w == SweepClients.u7Id
@@ -245,8 +254,12 @@ split7ReversedOrder _ _ = Refl
 
 0 split7BothErasedDistinct :
   {0 plain : List Nat} ->
-  (0 law1 : FnObsEquiv plain SweepClients.sf1 SweepClients.sf2) ->
-  (0 law2 : FnObsEquiv plain SweepClients.sf2 SweepClients.sf3) ->
+  (0 law1 : {0 imports : RustRegistry} -> (0 m : LinkedMod PhPostArrays imports plain) ->
+            (0 lAfter : LinkedProof PhPostArrays imports (replaceInMod SweepClients.sf2 m.mod)) ->
+            FnModLaw m (MkLinkedMod {plain} (replaceInMod SweepClients.sf2 m.mod) lAfter) SweepClients.sf1 SweepClients.sf2) ->
+  (0 law2 : {0 imports : RustRegistry} -> (0 m : LinkedMod PhPostArrays imports plain) ->
+            (0 lAfter : LinkedProof PhPostArrays imports (replaceInMod SweepClients.sf3 m.mod)) ->
+            FnModLaw m (MkLinkedMod {plain} (replaceInMod SweepClients.sf3 m.mod) lAfter) SweepClients.sf2 SweepClients.sf3) ->
   let r1 = localRule {place = Nothing} {p = PhPostArrays} {plain} {before = SweepClients.sf1} {after = SweepClients.sf2}
              PreLogical (the (graphSignature SweepClients.sf2 = graphSignature SweepClients.sf1) Refl) Refl
              (\w, _ => if w == SweepClients.u7Id
@@ -266,8 +279,12 @@ split7BothErasedDistinct _ _ = Refl
 
 0 introSplitLater :
   {0 plain : List Nat} ->
-  (0 law1 : FnObsEquiv plain SweepClients.sf1 SweepClients.sf2) ->
-  (0 law2 : FnObsEquiv plain SweepClients.sf2 SweepClients.sf3) ->
+  (0 law1 : {0 imports : RustRegistry} -> (0 m : LinkedMod PhPostArrays imports plain) ->
+            (0 lAfter : LinkedProof PhPostArrays imports (replaceInMod SweepClients.sf2 m.mod)) ->
+            FnModLaw m (MkLinkedMod {plain} (replaceInMod SweepClients.sf2 m.mod) lAfter) SweepClients.sf1 SweepClients.sf2) ->
+  (0 law2 : {0 imports : RustRegistry} -> (0 m : LinkedMod PhPostArrays imports plain) ->
+            (0 lAfter : LinkedProof PhPostArrays imports (replaceInMod SweepClients.sf3 m.mod)) ->
+            FnModLaw m (MkLinkedMod {plain} (replaceInMod SweepClients.sf3 m.mod) lAfter) SweepClients.sf2 SweepClients.sf3) ->
   let r1 = localRule {place = Nothing} {p = PhPostArrays} {plain} {before = SweepClients.sf1} {after = SweepClients.sf2}
              PreLogical (the (graphSignature SweepClients.sf2 = graphSignature SweepClients.sf1) Refl) Refl
              (\_, _ => singleton (Erased EraseDeadPure))
@@ -432,7 +449,9 @@ failing "Mismatch between"
     (0 sig : graphSignature a = graphSignature b) ->
     (0 sameName : a.fnName = b.fnName) ->
     (0 fate : (u : UOpId) -> DefIn b u -> FateOut a) ->
-    (0 law : FnObsEquiv plain b a) ->
+    (0 law : {0 imports : RustRegistry} -> (0 m : LinkedMod p imports plain) ->
+             (0 lAfter : LinkedProof p imports (replaceInMod a m.mod)) ->
+             FnModLaw m (MkLinkedMod {plain} (replaceInMod a m.mod) lAfter) b a) ->
     Edit (Just lay) p plain b
   forgedPhysicalWithLogicalPre a sig sameName fate law =
     applyLocal a PreLogical sig sameName fate [] law

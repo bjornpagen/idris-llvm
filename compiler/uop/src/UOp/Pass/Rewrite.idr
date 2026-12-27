@@ -601,16 +601,11 @@ walkBodyST rules rows fg = do
   cC <- readSTRef cRef
   gC <- readSTRef gRef
   sC <- readSTRef sRef
-  let resolveSrcList : (xs : List UOpId) -> ST s (Either RewriteError (Remap xs))
-      resolveSrcList [] = pure (Right (sameSrc []))
-      resolveSrcList (x :: xs) = do
-        Right r <- resolveSt st x | Left err => pure (Left err)
-        Right (Remapped rs same) <- resolveSrcList xs | Left err => pure (Left err)
-        pure (Right (Remapped (r :: rs) (cong S same)))
-      remapped : UOpNode -> ST s (Either RewriteError UOpNode)
+  let remapped : UOpNode -> ST s (Either RewriteError UOpNode)
       remapped nd = do
         h <- if sC == 0 then pure nd.home else movedHome moves nd.home
-        Right ss <- resolveSrcList nd.src | Left err => pure (Left err)
+        cap <- readSTRef st.nextId
+        Right ss <- resolveRemapCapST cap st.aliases st.aliasVis (const (pure True)) nd.src | Left bad => pure (Left (ErrPureDepCycle bad))
         pure (Right (relabelNode nd.nodeId h nd ss))
       mapNodesChecked : (UOpNode -> ST s (Either RewriteError UOpNode)) ->
                         List UOpNode -> List UOpNode -> ST s (Either RewriteError (List UOpNode))
@@ -629,7 +624,7 @@ walkBodyST rules rows fg = do
         | Left err => pure (Left err)
       rs <- mapListST (\r => map (fromMaybe r) (lookupNatMap rgns r.rgnId)) fg.regions
       pure (Right (withGraphBody ns rs fg, stats))
-    Optimizing _ _ _ => do
+    Optimizing _ _ _ => ifST (fC == 0 && cC == 0 && gC == 0 && sC == 0) (pure (Right (fg, stats))) $ do
       Right ns <- mapNodesChecked remapped !(valuesNatMap nodes) []
         | Left err => pure (Left err)
       live <- valuesNatMap rgns
@@ -869,7 +864,7 @@ simplifyAfterArrays hw origin cfg job = takeInput job $ \(Given input) => runST 
           Right (fg1, raw) => do
             let (g, dced) = dceAndCompact facts fg1
             modifySTRef stats (\a => addRewriteStats a ({ dced := dced } raw))
-            pure (offer g)
+            pure (if raw == zeroRewriteStats && dced == 0 then keep else offer g)
   cold <- sweep {stable = \_ => Void} {task = \_ => ()}
                 origin Nothing PhPostArrays src input.linked (\_ => pure (Run ())) (\f, _ => visit (copied hw src) old f) (\_ => pure ())
   case !(readSTRef errRef) of

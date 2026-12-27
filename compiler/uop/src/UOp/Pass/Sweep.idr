@@ -20,6 +20,7 @@ import UOp.Op
 import UOp.Pass.InlineGraph
 import UOp.Pass.InlineUtil
 import UOp.Pass.Layout
+import UOp.Proofs.Eval
 import UOp.Proofs.Pass.Sweep
 import UOp.TargetProofs
 import UOp.Typed
@@ -802,7 +803,7 @@ data LocalPre : (0 place : Maybe LayoutTable) -> Type where
   PrePhysical : (plan : LayoutPlan lay) -> (0 exact : buildLayoutPlan lay = Right plan) ->
                 LocalPre (Just lay)
 
--- Closed semantic rule algebra tied to fixed operational bisimulation (`FnObsEquiv`)
+-- Closed semantic rule algebra tied to fixed operational bisimulation (`FnModLaw`)
 -- or proved-once `PullDenseLaw`.
 export
 data Rule : (0 place : Maybe LayoutTable) -> (0 at : Phase) -> (0 plain : List Nat) ->
@@ -833,7 +834,10 @@ data Rule : (0 place : Maybe LayoutTable) -> (0 at : Phase) -> (0 plain : List N
   RSemStep : (0 pre : LocalPre place) ->
              (0 sig : graphSignature after = graphSignature before) ->
              (0 sites : Group before after) ->
-             (0 law : FnObsEquiv plain before after) ->
+             (0 law : {0 imports : RustRegistry} ->
+                      (0 m : LinkedMod p imports plain) ->
+                      (0 lAfter : LinkedProof p imports (replaceInMod after m.mod)) ->
+                      FnModLaw m (MkLinkedMod {plain} (replaceInMod after m.mod) lAfter) before after) ->
              Rule place p plain before after sites
 
 export
@@ -854,7 +858,10 @@ export
               (0 sameName : after.fnName = before.fnName) ->
               (0 fate : (u : UOpId) -> DefIn before u -> FateOut after) ->
               (0 intros : List (DefSite after, IntroReason)) ->
-              (0 law : FnObsEquiv plain before after) ->
+              (0 law : {0 imports : RustRegistry} ->
+                       (0 m : LinkedMod p imports plain) ->
+                       (0 lAfter : LinkedProof p imports (replaceInMod after m.mod)) ->
+                       FnModLaw m (MkLinkedMod {plain} (replaceInMod after m.mod) lAfter) before after) ->
               Rule place p plain before after (GStep (cong (.fnId) sig) sameName fate intros)
 localRule pre sig sameName fate intros law =
   RSemStep pre sig (GStep (cong (.fnId) sig) sameName fate intros) law
@@ -866,7 +873,10 @@ applyLocal : {0 before : FnGraph} -> (after : FnGraph) ->
              (0 sameName : after.fnName = before.fnName) ->
              (0 fate : (u : UOpId) -> DefIn before u -> FateOut after) ->
              (0 intros : List (DefSite after, IntroReason)) ->
-             (0 law : FnObsEquiv plain before after) ->
+             (0 law : {0 imports : RustRegistry} ->
+                      (0 m : LinkedMod p imports plain) ->
+                      (0 lAfter : LinkedProof p imports (replaceInMod after m.mod)) ->
+                      FnModLaw m (MkLinkedMod {plain} (replaceInMod after m.mod) lAfter) before after) ->
              Edit place p plain before
 applyLocal after pre sig sameName fate intros law =
   Used after (localRule pre sig sameName fate intros law)
@@ -1463,15 +1473,17 @@ data PlanValsRel : (0 old, new : List BlockArg) -> SigPlan old new -> List Val -
             PlanValsRel (a :: as) (fs ++ cs) (PlanCons (SplitArg a sid isSum fs ms nu) rest) ((TSum sid ** VPlain sid 0 ws) :: xs) (ws ++ ys)
 
 export
-data SimSweep : (0 imports : RustRegistry) -> (0 place : Maybe LayoutTable) -> (0 p : Phase) -> (0 plain : List Nat) ->
-                (0 plans : CalleePlans) -> (0 before, after : UIRModule) -> (0 inFns, outFns : List FnGraph) -> Type where
-  SimNil : SimSweep imports place p plain plans before after [] []
+data SimSweep : (0 imports : RustRegistry) -> (0 place : Maybe LayoutTable) -> (0 p, q : Phase) -> (0 plain : List Nat) ->
+                (0 plans : CalleePlans) -> (0 before, after : UIRModule) ->
+                (0 lBefore : LinkedProof p imports before) -> (0 lAfter : LinkedProof q imports after) ->
+                (0 inFns, outFns : List FnGraph) -> Type where
+  SimNil : SimSweep imports place p q plain plans before after lBefore lAfter [] []
   SimKeep : (0 f : FnGraph) -> (0 none : plans f.fnId = Nothing) -> (0 callsOk : CallsAligned plans f f (directCalls f) (directCalls f)) ->
-            SimSweep imports place p plain plans before after fs gs -> SimSweep imports place p plain plans before after (f :: fs) (f :: gs)
+            SimSweep imports place p q plain plans before after lBefore lAfter fs gs -> SimSweep imports place p q plain plans before after lBefore lAfter (f :: fs) (f :: gs)
   SimCaller : {0 f, g : FnGraph} -> (0 none : plans f.fnId = Nothing) -> (0 sameSig : graphSignature g = graphSignature f) ->
               (0 sites : Group f g) -> (0 callsOk : CallsAligned plans f g (directCalls f) (directCalls g)) ->
-              (0 bodyOk : FnModEquiv plain before.fns after.fns f g) ->
-              SimSweep imports place p plain plans before after fs gs -> SimSweep imports place p plain plans before after (f :: fs) (g :: gs)
+              (0 bodyOk : FnModLaw (MkLinkedMod {plain} before lBefore) (MkLinkedMod {plain} after lAfter) f g) ->
+              SimSweep imports place p q plain plans before after lBefore lAfter fs gs -> SimSweep imports place p q plain plans before after lBefore lAfter (f :: fs) (g :: gs)
   SimPlanned : {0 f, g : FnGraph} -> (0 nonRoot : Not (Elem f.fnId (forget before.roots))) ->
                (0 old, new : List BlockArg) -> (0 plan : SigPlan old new) -> (0 entry : plans f.fnId = Just (old ** new ** plan)) ->
                (0 oldArgs : f.rootArgs = Just old) -> (0 newArgs : g.rootArgs = Just new) -> (0 sameRet : g.retTy = f.retTy) ->
@@ -1481,11 +1493,11 @@ data SimSweep : (0 imports : RustRegistry) -> (0 place : Maybe LayoutTable) -> (
                            (h : Heap) -> (0 entry : LegalEntry before plain f xs h) ->
                            RunsEquiv (\k => runFnWith oracle k before.fns f xs h)
                                      (\k => runFnWith oracle k after.fns g ys h)) ->
-               SimSweep imports place p plain plans before after fs gs -> SimSweep imports place p plain plans before after (f :: fs) (g :: gs)
+               SimSweep imports place p q plain plans before after lBefore lAfter fs gs -> SimSweep imports place p q plain plans before after lBefore lAfter (f :: fs) (g :: gs)
   SimRetire : (0 f : FnGraph) -> (0 nonRoot : Not (Elem f.fnId (forget before.roots))) -> (0 dead : UnreferencedIn f.fnId after.fns) ->
-              SimSweep imports place p plain plans before after fs gs -> SimSweep imports place p plain plans before after (f :: fs) gs
+              SimSweep imports place p q plain plans before after lBefore lAfter fs gs -> SimSweep imports place p q plain plans before after lBefore lAfter (f :: fs) gs
   SimAdd : (0 g : FnGraph) -> (0 nonRoot : Not (Elem g.fnId (forget after.roots))) -> (0 origin : IntroReason) ->
-           SimSweep imports place p plain plans before after fs gs -> SimSweep imports place p plain plans before after fs (g :: gs)
+           SimSweep imports place p q plain plans before after lBefore lAfter fs gs -> SimSweep imports place p q plain plans before after lBefore lAfter fs (g :: gs)
 
 data Sweep : (0 place : Maybe LayoutTable) -> (0 at : Phase) -> (0 plain : List Nat) ->
              (0 stable, task : FnGraph -> Type) -> (0 input, rest, rev : List FnGraph) -> Type where
@@ -1538,8 +1550,9 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
                (0 linkedBefore : LinkedProof p imports before) -> (0 linkedAfter : LinkedProof q imports after) ->
                (0 plans : CalleePlans) -> (0 noRoot : (fn : FnId) -> isJust (plans fn) = True -> Not (Elem fn (forget before.roots))) ->
                (0 sameRoots : after.roots = before.roots) ->
-               (0 sim : SimSweep imports pl p (plainAt pl hw before) plans before after before.fns after.fns) ->
-               (0 law : ModuleObsEquiv (plainAt pl hw before) before after) -> Revision src pl pl p q before after
+               (0 sim : SimSweep imports pl p q (plainAt pl hw before) plans before after linkedBefore linkedAfter before.fns after.fns) ->
+               (0 law : LinkedModuleObs (MkLinkedMod {plain = plainAt pl hw before} before linkedBefore)
+                                        (MkLinkedMod {plain = plainAt pl hw before} after linkedAfter)) -> Revision src pl pl p q before after
   NoClosures : (0 src : SourceGraph hw imports) -> (0 idle : defuncIdle src.input.mod = True) ->
                Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod src.input.mod
   NoPulls : {0 m : UIRModule} -> (0 linked : LinkedProof PhPostDefunc imports m) ->
@@ -1588,8 +1601,9 @@ export
                      (0 plans : CalleePlans) ->
                      (0 noRoot : (fn : FnId) -> isJust (plans fn) = True -> Not (Elem fn (forget before.roots))) ->
                      (0 sameRoots : after.roots = before.roots) ->
-                     (0 sim : SimSweep imports pl p (plainAt pl hw before) plans before after before.fns after.fns) ->
-                     (0 law : ModuleObsEquiv (plainAt pl hw before) before after) ->
+                     (0 sim : SimSweep imports pl p q (plainAt pl hw before) plans before after linkedBefore linkedAfter before.fns after.fns) ->
+                     (0 law : LinkedModuleObs (MkLinkedMod {plain = plainAt pl hw before} before linkedBefore)
+                                              (MkLinkedMod {plain = plainAt pl hw before} after linkedAfter)) ->
                      Revision src pl pl p q before after
 commitModuleStep = ModuleStep
 

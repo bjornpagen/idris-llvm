@@ -3,13 +3,18 @@
 ||| Erased upstream multi-rank dense pull-fusion soundness proofs for `UOp.Pass.Sweep` (R6).
 module UOp.Proofs.Pass.Sweep
 
+import Control.WellFounded
 import Data.List
 import Data.Nat
 import Data.Vect
+import UOp.Arena
 import UOp.Eval
+import UOp.Op
+import UOp.Typed
 import UOp.Types
 
 %hide Data.Vect.length
+%hide UOp.Arena.before
 %default total
 
 public export
@@ -183,6 +188,35 @@ pullDenseSound extents coords inB body a h1 stored idx _ _ slotAgree =
       slotsEq : Equal (slotOf idx (map SlotVal (buildRowMajor extents body))) (Just (SlotVal (body coords)))
       slotsEq = trans slotAgree getEq
   in rewrite stored in rewrite slotsEq in Refl
+
+-- The caller has already demanded both arguments. Both deleted steps must
+-- finish at the same heap, including its trace and credits. Relating the
+-- returns alone would miss a fault in either step.
+public export
+0 HeadSteps : (sid, cid : Nat) -> (box, field, ret, direct : UOpNode) -> Type
+HeadSteps sid cid box field ret direct =
+  (prog : List FnGraph) -> (before, after : FnGraph) -> (x, y : Bool) -> (h : Heap) ->
+  elem sid h.uncounted = True ->
+  let first = the Val (TBool ** VBool x)
+      args = [first, the Val (TBool ** VBool y)]
+      pair = the Val (TSum sid ** VPlain sid cid args)
+      scope = MkScope [] []
+      step : UOpNode -> List Val -> Either EvalStop (Val, Heap)
+      step n vs = map (\(v, hp, _) => (the Val (n.ty ** v), hp))
+                      (followWith noHostOracle 0 (sizeAccessible 0) prog before scope (next prog before n vs h))
+      give : FnGraph -> UOpNode -> Either EvalStop (Val, Heap, FuelRem 0)
+      give f n = goOnWith noHostOracle 0 (sizeAccessible 0) prog f n.op scope [first] h (next prog f n [first] h)
+  in (step box args = Right (pair, h), step field [pair] = Right (first, h),
+      give before ret = give after direct, dropVal VDFull pair h = Right h)
+
+export
+0 headSteps : (sid, cid : Nat) -> (r : RegionId) -> (x, y, b, f, t : UOpId) ->
+  HeadSteps sid cid (allocatedNode b (TSum sid) r [x,y] (InstCon sid cid FreshCell))
+                    (allocatedNode f TBool r [b] (InstField sid cid 0))
+                    (mkTermNode t r [f] InstReturn).node (mkTermNode t r [x] InstReturn).node
+headSteps sid cid r x y b f t prog before after a d h uncounted with (decEqTy (TSum sid) (TSum sid)) proof ok
+  _ | No no = void (no Refl)
+  _ | Yes Refl = rewrite uncounted in rewrite ok in (Refl, Refl, Refl, Refl)
 
 failing "Mismatch between"
   0 negTranspose2x2 : listGetAt (flatOffset [2, 2] [0, 1]) (buildFrom 0 2 (\r => buildFrom 0 2 (\c => [r * 10 + c]))) = Just 10

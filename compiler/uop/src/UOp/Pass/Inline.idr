@@ -322,9 +322,9 @@ requestSpec st body args = do
                           SM.insert fn newOrigin origs, SM.insert fn carriedCons conMap, S nov)
       pure (Just w)
 
-planBody : {rows : ConstructorRows} -> {env : TypeEnv} -> Planner s rows env -> CallEdges s m ->
+planBody : {rows : ConstructorRows} -> {env : TypeEnv} -> Planner s rows env -> CallEdges s m -> STRef s Bool ->
            {ds : Declarations} -> Function PhPostDefunc ds -> ST s (Function PhPostDefunc ds)
-planBody st edges held = do
+planBody st edges editedRef held = do
   let f = held.graph
   False <- pure (null !(calleesST edges f.fnId) || isGpuKernelFn f) | True => pure held
   scope <- indexScope f
@@ -342,6 +342,7 @@ planBody st edges held = do
         args <- mapListST (argument st f.fnName scope callerCons site) (zip (zip calSlots calOrigin.slotPaths) site.src)
         whenST (any (isJust . argShape) args) $ whenJustST !(requestSpec st calBody args) (\w =>
           emitOptNoteST st.optNotes PassClosureSpec f.fnName (SubjCallee calBody.fnName) (OptApplied AppClosureSpecialized) >>
+          writeSTRef editedRef True >>
           replaceCall edits (retargetCall site w.self (actuals args)))))
   case !(editedCalls edits f) of
     Nothing => pure held
@@ -374,13 +375,18 @@ planWorkersWith src cfg imports priorOrigins priorCons priorSpecs p demands vali
     err <- newSTRef (the (Maybe InlineFailure) Nothing)
     st <- pure (Search {rows} {env = moduleTypeEnv m} label (factsFrom Nothing m.nextFn targets) promised !(newSTTable m.nextFn)
       !(newSTRef (priorSpecs, [], m.nextFn, emptyInlineStats, zeroDeltas, priorOrigins, priorCons, 0)) !(newOptNoteLog cfg) err)
-    bodies <- mapListST (planBody st edges) p.bodies
+    editedRef <- newSTRef False
+    bodies <- mapListST (planBody st edges editedRef) p.bodies
     Nothing <- readSTRef err | Just e => pure (Left e)
     (specs, ws, end, stats, deltas, origins, conMap, nov) <- readSTRef st.emit
-    let made = withBodies p end (bodies ++ map fresh (reverse ws))
-    Right ok <- pure (linkProgram made) | Left e => pure (Left (PlanFailure e))
-    pure (Right (Revised (Planned made ok rows stats deltas m.nextFn fixed origins conMap specs nov, !(readOptNotesST st.optNotes))
-                         (compose discovered))))
+    anyEdited <- readSTRef editedRef
+    if nov == 0 && not anyEdited
+      then pure (Right (Revised (Planned p ok rows stats deltas m.nextFn fixed origins conMap specs 0, !(readOptNotesST st.optNotes)) discovered))
+      else do
+        let made = withBodies p end (bodies ++ map fresh (reverse ws))
+        Right ok' <- pure (linkProgram made) | Left e => pure (Left (PlanFailure e))
+        pure (Right (Revised (Planned made ok' rows stats deltas m.nextFn fixed origins conMap specs nov, !(readOptNotesST st.optNotes))
+                             (compose discovered))))
 
 planWorkers : (0 src : SourceGraph hw registry) -> OptNotesConfig -> (imports : RustRegistry) ->
               {auto 0 same : registry = imports} ->
@@ -864,10 +870,13 @@ inlineRound src noteCfg plan (pinned, priorSpent) = runST (\s => do
   let p0 = plan.program
       order = map (.graph.fnId) p0.bodies
   j0Ref <- newSTRef {s} (the Nat 0)
+  anyEditRef <- newSTRef {s} False
   conOriginsRef <- newSTRef {s} plan.conOrigins
   prepErr <- newSTRef (the (Maybe RewriteError) Nothing)
   prepared <- mapListST (\f => do
-    let start = maybe f fresh (denseReplacement f.graph)
+    let dr = denseReplacement f.graph
+        start = maybe f fresh dr
+    whenST (isJust dr) (writeSTRef anyEditRef True)
     case !(foldLocalST (LocalFields plan.rows) start.graph) of
       Left err => writeSTRef prepErr (Just err) >> pure start
       Right f2 => case !(simplifyJoinsST f2.graph) of
@@ -875,6 +884,7 @@ inlineRound src noteCfg plan (pinned, priorSpent) = runST (\s => do
         Right (g3, j) => do
           modifySTRef j0Ref (+ j)
           ifST (f2.changed || j > 0) (do
+            writeSTRef anyEditRef True
             allCons <- readSTRef conOriginsRef
             let MkCompactedMap c carried = compactInlineMap (fromMaybe SM.empty (SM.lookup f.graph.fnId allCons)) g3
             writeSTRef conOriginsRef (SM.insert f.graph.fnId carried allCons)
@@ -925,7 +935,7 @@ inlineRound src noteCfg plan (pinned, priorSpent) = runST (\s => do
                 Right ch => map (map (ch ||)) (sweepCaller env i)) (Right False) comp
               case res of
                 Left e => writeSTRef rwErrRef (Just e) >> pure True
-                Right did => ifST did (drainComp k) (pure True)
+                Right did => ifST did (writeSTRef anyEditRef True >> drainComp k) (pure True)
         settled <- drainComp (S (length comp * actions))
         unlessST settled (modifySTRef residualRef (+ length comp)))
       case !(readSTRef rwErrRef) of
@@ -943,13 +953,17 @@ inlineRound src noteCfg plan (pinned, priorSpent) = runST (\s => do
               writeSTRef conOriginsRef (SM.insert f.graph.fnId carried allCons)
               pure (fresh c)) (pure f)) live
           mFinal <- readSTRef mFinalRef
-          pure (Right (Revised (withBodies p0 p0.nextFn final,
-                         { memosInlined $= (+ mFinal) } !(readSTRef env.statsRef),
-                         addDeltas !(readSTRef env.deltasRef) ({ allocsRemoved := mFinal } zeroDeltas),
-                         (promised, !(readSTRef env.spentInlines), !(readSTRef conOriginsRef)),
-                         !(readOptNotesST env.optNotes),
-                         residual,
-                         !(readSTRef env.novelSpent)))))
+          mFinal <- readSTRef mFinalRef
+          anyEdit <- readSTRef anyEditRef
+          statsOut <- map (\a => { memosInlined $= (+ mFinal) } a) (readSTRef env.statsRef)
+          deltasOut <- map (\d => addDeltas d ({ allocsRemoved := mFinal } zeroDeltas)) (readSTRef env.deltasRef)
+          spentOut <- readSTRef env.spentInlines
+          consOut <- readSTRef conOriginsRef
+          notesOut <- readOptNotesST env.optNotes
+          novOut <- readSTRef env.novelSpent
+          if not anyEdit && mFinal == 0 && length live == length order
+            then pure (Right (Revised (p0, statsOut, deltasOut, (promised, spentOut, consOut), notesOut, residual, novOut) (unchanged plan.linked)))
+            else pure (Right (Revised (withBodies p0 p0.nextFn final, statsOut, deltasOut, (promised, spentOut, consOut), notesOut, residual, novOut))))
 
 record Batch (0 imports : RustRegistry) where
   constructor Settled

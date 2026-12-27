@@ -145,12 +145,6 @@ freshLabel used stem =
 
 -- List & region helpers
 public export
-nthList : Nat -> List a -> Maybe a
-nthList _ [] = Nothing
-nthList Z (x :: _) = Just x
-nthList (S k) (_ :: xs) = nthList k xs
-
-public export
 setNth : Nat -> a -> List a -> List a
 setNth _ _ [] = []
 setNth Z v (_ :: xs) = v :: xs
