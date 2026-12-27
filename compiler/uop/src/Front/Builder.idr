@@ -2902,94 +2902,227 @@ constSwitchKey (B64 n) = Just (cast n)
 constSwitchKey (Ch c)  = Just (cast (ord c))
 constSwitchKey _       = Nothing
 
+||| True iff a case alternative is a catch-all `DefaultCase`.
 public export
-data SwitchAltArm : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv vs) ->
-                    (0 tgt : LowerTarget) -> (0 alts : List (CaseAlt vs)) ->
-                    CaseAlt vs -> FnBuilder -> FnBuilder -> (Integer, RegionId) -> Type where
-  SwArmCon  : {0 cargs : Scope} -> {0 sc : CaseTree (Scope.addInner vs cargs)} ->
+isDefaultAlt : {0 vs : Scope} -> CaseAlt vs -> Bool
+isDefaultAlt (DefaultCase _) = True
+isDefaultAlt _               = False
+
+||| Explicit proof that a case alternative is genuinely unreachable.
+||| Intentionally has NO constructor for a live `ConstCase` or live `DefaultCase`.
+public export
+data AltDeadReason : {0 vs : Scope} -> CaseAlt vs -> Type where
+  DeadCtorImpossible    : {0 cn : Name} -> {0 ctag : Int} -> {0 cargs : Scope} ->
+                          {0 sc : CaseTree (Scope.addInner vs cargs)} -> {0 ci : CtorInfo} ->
+                          (0 sameCon : ci.ctorName = cn) ->
+                          (0 imp : ci.isImpossible = True) ->
+                          AltDeadReason (ConCase cn ctag cargs sc)
+  DeadSubtreeImpossible : {0 cn : Name} -> {0 ctag : Int} -> {0 cargs : Scope} ->
+                          AltDeadReason (ConCase cn ctag cargs Impossible)
+  DeadShellMismatch     : {0 cn : Name} -> {0 ctag : Int} -> {0 cargs : Scope} ->
+                          {0 sc : CaseTree (Scope.addInner vs cargs)} ->
+                          {0 ci : CtorInfo} -> {0 knownId : Nat} ->
+                          (0 sameCon : ci.ctorName = cn) ->
+                          (0 diff : (ci.ctorId == knownId) = False) ->
+                          AltDeadReason (ConCase cn ctag cargs sc)
+  DeadDefaultImpossible : AltDeadReason (DefaultCase Impossible)
+
+||| Indexed walk consuming EVERY alternative of `alts` in exact order.
+||| Cannot omit a live arm, reorder alternatives, or forge a different default.
+public export
+data SwitchWalk : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv vs) ->
+                  (0 tgt : LowerTarget) -> (0 alts : List (CaseAlt vs)) ->
+                  (0 seenDef : Maybe (CaseTree vs)) ->
+                  (0 b0 : FnBuilder) -> (0 b1 : FnBuilder) ->
+                  (0 arms : List (Integer, RegionId)) ->
+                  (0 outDef : Maybe (CaseTree vs)) -> Type where
+  SwWalkNil : {0 seenDef : Maybe (CaseTree vs)} -> {0 b : FnBuilder} ->
+              SwitchWalk w env tgt [] seenDef b b [] seenDef
+  SwWalkCon : {0 cn : Name} -> {0 ctag : Int} -> {0 cargs : Scope} ->
+              {0 sc : CaseTree (Scope.addInner vs cargs)} -> {0 rest : List (CaseAlt vs)} ->
+              {0 vals : List (UOpId, Ty)} -> {0 refEnv : LocalEnv vs} ->
               {0 innerEnv : LocalEnv (Scope.addInner vs cargs)} ->
               {0 ci : CtorInfo} -> {0 loc : Loc} -> {0 scrutU : UOpId} ->
-              {0 ba1, b, b2 : FnBuilder} -> {0 armKey : Integer} -> {0 rgnId : RegionId} ->
-              {0 armEnd : RegionEnd} ->
-              (0 el : Elem (ConCase cn tag cargs sc) alts) ->
+              {0 seenDef, outDef : Maybe (CaseTree vs)} ->
+              {0 ba1, b0, b1, b2 : FnBuilder} -> {0 armKey : Integer} -> {0 rgnId : RegionId} ->
+              {0 armEnd : RegionEnd} -> {0 restArms : List (Integer, RegionId)} ->
               (0 sameCon : ci.ctorName = cn) ->
+              (0 live : ci.isImpossible = False) ->
               (0 keyEq : cast ci.ctorId = armKey) ->
-              (0 proj : Either (ba1 = enterArm b) (fPairs : List (UOpId, Ty) ** emitFields loc ci scrutU (enterArm b) = Right (fPairs, ba1))) ->
+              (0 proj : Either (ba1 = enterArm b0) (fPairs : List (UOpId, Ty) ** emitFields loc ci scrutU (enterArm b0) = Right (fPairs, ba1))) ->
               (0 bound : prependLocalsExact cargs vals refEnv = Just innerEnv) ->
               LoweredTree w innerEnv tgt sc ba1 armEnd ->
-              (0 closed : finishSubRegion armEnd = Right (rgnId, b2)) ->
-              SwitchAltArm w env tgt alts (ConCase cn tag cargs sc) b b2 (armKey, rgnId)
-  SwArmDead : {0 ci : CtorInfo} -> {0 loc : Loc} -> {0 b, b2 : FnBuilder} ->
-              {0 armKey : Integer} -> {0 rgnId : RegionId} ->
-              (0 el : Elem (ConCase cn tag cargs sc) alts) ->
-              (0 sameCon : ci.ctorName = cn) ->
-              (0 keyEq : cast ci.ctorId = armKey) ->
-              (0 closed : finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b) = Right (rgnId, b2)) ->
-              SwitchAltArm w env tgt alts (ConCase cn tag cargs sc) b b2 (armKey, rgnId)
-  SwArmConst : {0 c : Constant} -> {0 sc : CaseTree vs} ->
-               {0 b, b2 : FnBuilder} -> {0 armKey : Integer} -> {0 rgnId : RegionId} -> {0 armEnd : RegionEnd} ->
-               (0 el : Elem (ConstCase c sc) alts) ->
-               (0 keyEq : constSwitchKey c = Just armKey) ->
-               LoweredTree w env tgt sc (enterArm b) armEnd ->
-               (0 closed : finishSubRegion armEnd = Right (rgnId, b2)) ->
-               SwitchAltArm w env tgt alts (ConstCase c sc) b b2 (armKey, rgnId)
+              (0 closed : finishSubRegion armEnd = Right (rgnId, b1)) ->
+              SwitchWalk w env tgt rest seenDef b1 b2 restArms outDef ->
+              SwitchWalk w env tgt (ConCase cn ctag cargs sc :: rest) seenDef b0 b2 ((armKey, rgnId) :: restArms) outDef
+  SwWalkConDead : {0 cn : Name} -> {0 ctag : Int} -> {0 cargs : Scope} ->
+                  {0 sc : CaseTree (Scope.addInner vs cargs)} -> {0 rest : List (CaseAlt vs)} ->
+                  {0 ci : CtorInfo} -> {0 loc : Loc} ->
+                  {0 seenDef, outDef : Maybe (CaseTree vs)} ->
+                  {0 b0, b1, b2 : FnBuilder} -> {0 armKey : Integer} -> {0 rgnId : RegionId} ->
+                  {0 restArms : List (Integer, RegionId)} ->
+                  (0 dead : AltDeadReason (ConCase cn ctag cargs sc)) ->
+                  (0 sameCon : ci.ctorName = cn) ->
+                  (0 keyEq : cast ci.ctorId = armKey) ->
+                  (0 closed : finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b0) = Right (rgnId, b1)) ->
+                  SwitchWalk w env tgt rest seenDef b1 b2 restArms outDef ->
+                  SwitchWalk w env tgt (ConCase cn ctag cargs sc :: rest) seenDef b0 b2 ((armKey, rgnId) :: restArms) outDef
+  SwWalkConst : {0 c : Constant} -> {0 sc : CaseTree vs} -> {0 rest : List (CaseAlt vs)} ->
+                {0 seenDef, outDef : Maybe (CaseTree vs)} ->
+                {0 b0, b1, b2 : FnBuilder} -> {0 armKey : Integer} -> {0 rgnId : RegionId} ->
+                {0 armEnd : RegionEnd} -> {0 restArms : List (Integer, RegionId)} ->
+                (0 keyEq : constSwitchKey c = Just armKey) ->
+                LoweredTree w env tgt sc (enterArm b0) armEnd ->
+                (0 closed : finishSubRegion armEnd = Right (rgnId, b1)) ->
+                SwitchWalk w env tgt rest seenDef b1 b2 restArms outDef ->
+                SwitchWalk w env tgt (ConstCase c sc :: rest) seenDef b0 b2 ((armKey, rgnId) :: restArms) outDef
+  SwWalkDefaultFirst : {0 sc : CaseTree vs} -> {0 rest : List (CaseAlt vs)} ->
+                       {0 outDef : Maybe (CaseTree vs)} ->
+                       {0 b0, b1 : FnBuilder} -> {0 arms : List (Integer, RegionId)} ->
+                       SwitchWalk w env tgt rest (Just sc) b0 b1 arms outDef ->
+                       SwitchWalk w env tgt (DefaultCase sc :: rest) Nothing b0 b1 arms outDef
+  SwWalkDefaultShadowed : {0 prev, sc : CaseTree vs} -> {0 rest : List (CaseAlt vs)} ->
+                          {0 outDef : Maybe (CaseTree vs)} ->
+                          {0 b0, b1 : FnBuilder} -> {0 arms : List (Integer, RegionId)} ->
+                          SwitchWalk w env tgt rest (Just prev) b0 b1 arms outDef ->
+                          SwitchWalk w env tgt (DefaultCase sc :: rest) (Just prev) b0 b1 arms outDef
 
+||| Residual default arm bound to the exact `outDef` produced by `SwitchWalk`.
 public export
-data SwitchDefaultSpec : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv vs) ->
-                         (0 tgt : LowerTarget) -> (0 alts : List (CaseAlt vs)) ->
-                         (0 b0 : FnBuilder) -> (0 defR : RegionId) -> (0 b1 : FnBuilder) -> Type where
-  SwDefAlt        : {0 sc : CaseTree vs} -> {0 defEnd : RegionEnd} ->
-                    (0 el : Elem (DefaultCase sc) alts) ->
-                    LoweredTree w env tgt sc (enterArm b0) defEnd ->
-                    (0 closed : finishSubRegion defEnd = Right (defR, b1)) ->
-                    SwitchDefaultSpec w env tgt alts b0 defR b1
-  SwDefUnmatched  : {0 loc : Loc} ->
-                    (0 closed : finishSubRegion (CrashAt CrashNoClauseMatched loc, enterArm b0) = Right (defR, b1)) ->
-                    SwitchDefaultSpec w env tgt alts b0 defR b1
-  SwDefImposs     : {0 loc : Loc} ->
-                    (0 closed : finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b0) = Right (defR, b1)) ->
-                    SwitchDefaultSpec w env tgt alts b0 defR b1
-  SwDefExhaustive : {0 alt : CaseAlt vs} ->
-                    (0 covers : SwitchAltArm w env tgt alts alt b0 b1 (defKey, defR)) ->
-                    SwitchDefaultSpec w env tgt alts b0 defR b1
-  SwDefSucc       : {0 cargs : Scope} -> {0 sc : CaseTree (Scope.addInner vs cargs)} ->
-                    {0 innerEnv : LocalEnv (Scope.addInner vs cargs)} -> {0 defEnd : RegionEnd} ->
-                    (0 el : Elem (ConCase cn tag cargs sc) alts) ->
-                    (0 bound : prependLocalsExact cargs vals refEnv = Just innerEnv) ->
-                    LoweredTree w innerEnv tgt sc ba1 defEnd ->
-                    (0 closed : finishSubRegion defEnd = Right (defR, b1)) ->
-                    SwitchDefaultSpec w env tgt alts b0 defR b1
-  SwDefConstChain : {0 restEnd : RegionEnd} ->
-                    LoweredTree w env tgt (Case {name=nm} idx p scTy restAlts) (enterArm b0) restEnd ->
-                    (0 closed : finishSubRegion restEnd = Right (defR, b1)) ->
-                    SwitchDefaultSpec w env tgt alts b0 defR b1
+data SwitchResidual : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv vs) ->
+                      (0 tgt : LowerTarget) -> (0 outDef : Maybe (CaseTree vs)) ->
+                      (0 b0 : FnBuilder) -> (0 defR : RegionId) -> (0 b1 : FnBuilder) -> Type where
+  SwResDefault   : {0 sc : CaseTree vs} -> {0 defEnd : RegionEnd} ->
+                   {0 b0, b1 : FnBuilder} -> {0 defR : RegionId} ->
+                   LoweredTree w env tgt sc (enterArm b0) defEnd ->
+                   (0 closed : finishSubRegion defEnd = Right (defR, b1)) ->
+                   SwitchResidual w env tgt (Just sc) b0 defR b1
+  SwResUnmatched : {0 loc : Loc} -> {0 b0, b1 : FnBuilder} -> {0 defR : RegionId} ->
+                   (0 closed : finishSubRegion (CrashAt CrashNoClauseMatched loc, enterArm b0) = Right (defR, b1)) ->
+                   SwitchResidual w env tgt Nothing b0 defR b1
 
+||| Indexed walk for zero/succ switches (`Nat`/`Fin`), extracting the exact
+||| zero alternative, succ alternative, and default from every element of `alts`.
 public export
-data CaseAltChoice : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv vs) ->
-                     (0 tgt : LowerTarget) -> (0 alts : List (CaseAlt vs)) ->
-                     (0 b0 : FnBuilder) -> (0 end : RegionEnd) -> Type where
-  AltPickDefault : {0 sc : CaseTree vs} -> (0 el : Elem (DefaultCase sc) alts) ->
+data ZeroSuccWalk : (0 w : CheckedWorld) -> {0 vs : Scope} ->
+                    (0 isZCon : Maybe KnownDataCon -> Bool) -> (0 isSCon : Maybe KnownDataCon -> Bool) ->
+                    (0 alts : List (CaseAlt vs)) ->
+                    (0 seenZ, seenS : Maybe (CaseAlt vs)) -> (0 seenDef : Maybe (CaseTree vs)) ->
+                    (0 outZ, outS : Maybe (CaseAlt vs)) -> (0 outDef : Maybe (CaseTree vs)) -> Type where
+  ZSWalkNil : {0 seenZ, seenS : Maybe (CaseAlt vs)} -> {0 seenDef : Maybe (CaseTree vs)} ->
+              ZeroSuccWalk w isZCon isSCon [] seenZ seenS seenDef seenZ seenS seenDef
+  ZSWalkZero : {0 cn : Name} -> {0 ctag : Int} -> {0 cargs : Scope} ->
+               {0 sc : CaseTree (Scope.addInner vs cargs)} -> {0 rest : List (CaseAlt vs)} ->
+               {0 seenS, outZ, outS : Maybe (CaseAlt vs)} -> {0 seenDef, outDef : Maybe (CaseTree vs)} ->
+               (0 matchZ : Either (isZCon (classifyDataCon cn) = True) (ctag = 0)) ->
+               ZeroSuccWalk w isZCon isSCon rest (Just (ConCase cn ctag cargs sc)) seenS seenDef outZ outS outDef ->
+               ZeroSuccWalk w isZCon isSCon (ConCase cn ctag cargs sc :: rest) Nothing seenS seenDef outZ outS outDef
+  ZSWalkSucc : {0 cn : Name} -> {0 ctag : Int} -> {0 cargs : Scope} ->
+               {0 sc : CaseTree (Scope.addInner vs cargs)} -> {0 rest : List (CaseAlt vs)} ->
+               {0 seenZ, outZ, outS : Maybe (CaseAlt vs)} -> {0 seenDef, outDef : Maybe (CaseTree vs)} ->
+               (0 matchS : Either (isSCon (classifyDataCon cn) = True) (ctag = 1)) ->
+               ZeroSuccWalk w isZCon isSCon rest seenZ (Just (ConCase cn ctag cargs sc)) seenDef outZ outS outDef ->
+               ZeroSuccWalk w isZCon isSCon (ConCase cn ctag cargs sc :: rest) seenZ Nothing seenDef outZ outS outDef
+  ZSWalkDefault : {0 sc : CaseTree vs} -> {0 rest : List (CaseAlt vs)} ->
+                  {0 seenZ, seenS, outZ, outS : Maybe (CaseAlt vs)} -> {0 outDef : Maybe (CaseTree vs)} ->
+                  ZeroSuccWalk w isZCon isSCon rest seenZ seenS (Just sc) outZ outS outDef ->
+                  ZeroSuccWalk w isZCon isSCon (DefaultCase sc :: rest) seenZ seenS Nothing outZ outS outDef
+  ZSWalkShadowed : {0 alt : CaseAlt vs} -> {0 rest : List (CaseAlt vs)} ->
+                   {0 seenZ, seenS, outZ, outS : Maybe (CaseAlt vs)} -> {0 seenDef, outDef : Maybe (CaseTree vs)} ->
+                   ZeroSuccWalk w isZCon isSCon rest seenZ seenS seenDef outZ outS outDef ->
+                   ZeroSuccWalk w isZCon isSCon (alt :: rest) seenZ seenS seenDef outZ outS outDef
+
+||| Derived zero or succ arm tied directly to the `ZeroSuccWalk` result.
+public export
+data ZeroSuccArm : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv vs) ->
+                   (0 tgt : LowerTarget) -> (0 mAlt : Maybe (CaseAlt vs)) -> (0 mDef : Maybe (CaseTree vs)) ->
+                   (0 b0 : FnBuilder) -> (0 armR : RegionId) -> (0 b1 : FnBuilder) -> Type where
+  ZSArmCon : {0 cn : Name} -> {0 ctag : Int} -> {0 cargs : Scope} ->
+             {0 sc : CaseTree (Scope.addInner vs cargs)} ->
+             {0 vals : List (UOpId, Ty)} -> {0 refEnv : LocalEnv vs} ->
+             {0 innerEnv : LocalEnv (Scope.addInner vs cargs)} ->
+             {0 mDef : Maybe (CaseTree vs)} -> {0 ba0, b0, b1 : FnBuilder} ->
+             {0 armEnd : RegionEnd} -> {0 armR : RegionId} ->
+             (0 bound : prependLocalsExact cargs vals refEnv = Just innerEnv) ->
+             LoweredTree w innerEnv tgt sc ba0 armEnd ->
+             (0 closed : finishSubRegion armEnd = Right (armR, b1)) ->
+             ZeroSuccArm w env tgt (Just (ConCase cn ctag cargs sc)) mDef b0 armR b1
+  ZSArmDef : {0 def : CaseTree vs} -> {0 armEnd : RegionEnd} ->
+             {0 b0, b1 : FnBuilder} -> {0 armR : RegionId} ->
+             LoweredTree w env tgt def (enterArm b0) armEnd ->
+             (0 closed : finishSubRegion armEnd = Right (armR, b1)) ->
+             ZeroSuccArm w env tgt Nothing (Just def) b0 armR b1
+  ZSArmUnmatched : {0 loc : Loc} -> {0 b0, b1 : FnBuilder} -> {0 armR : RegionId} ->
+                   (0 closed : finishSubRegion (CrashAt CrashNoClauseMatched loc, enterArm b0) = Right (armR, b1)) ->
+                   ZeroSuccArm w env tgt Nothing Nothing b0 armR b1
+  ZSArmDead : {0 mAlt : Maybe (CaseAlt vs)} -> {0 mDef : Maybe (CaseTree vs)} ->
+              {0 loc : Loc} -> {0 b0, b1 : FnBuilder} -> {0 armR : RegionId} ->
+              {0 deadReason : Type} ->
+              (0 dead : Either (mAlt = Just (ConCase cn ctag cargs Impossible)) deadReason) ->
+              (0 closed : finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b0) = Right (armR, b1)) ->
+              ZeroSuccArm w env tgt mAlt mDef b0 armR b1
+
+||| Indexed chain lowering for non-switchable constants (`TStr`/`TBig`).
+public export
+data ConstChainWalk : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv vs) ->
+                      (0 tgt : LowerTarget) -> (0 scrutU : UOpId) -> (0 scrutTy : Ty) ->
+                      (0 alts : List (CaseAlt vs)) -> (0 b0 : FnBuilder) -> (0 end : RegionEnd) -> Type where
+  ConstChainNil  : {0 loc : Loc} -> {0 b0 : FnBuilder} ->
+                   ConstChainWalk w env tgt scrutU scrutTy [] b0 (CrashAt CrashNoClauseMatched loc, b0)
+  ConstChainDef  : {0 sc : CaseTree vs} -> {0 rest : List (CaseAlt vs)} ->
+                   {0 b0 : FnBuilder} -> {0 end : RegionEnd} ->
                    LoweredTree w env tgt sc b0 end ->
-                   CaseAltChoice w env tgt alts b0 end
-  AltPickConst   : {0 c : Constant} -> {0 sc : CaseTree vs} -> (0 el : Elem (ConstCase c sc) alts) ->
-                   LoweredTree w env tgt sc b0 end ->
-                   CaseAltChoice w env tgt alts b0 end
-  AltPickDelay   : {0 tyNm, a : Name} -> {0 sc : CaseTree (Scope.addInner vs [tyNm, a])} ->
-                   {0 loc : Loc} -> {0 scrutU, fU : UOpId} -> {0 elTy : Ty} ->
-                   (0 el : Elem (DelayCase tyNm a sc) alts) ->
-                   (0 forced : Either (b1 = b0) (emitMemoForce loc scrutU b0 = Right (fU, elTy, b1))) ->
-                   LoweredTree w (LCons {x = tyNm} tv (LCons {x = a} av env)) tgt sc b1 end ->
-                   CaseAltChoice w env tgt alts b0 end
-  AltPickCon     : {0 cn : Name} -> {0 ctag : Int} -> {0 cargs : Scope} -> {0 sc : CaseTree (Scope.addInner vs cargs)} ->
-                   {0 vals : List (UOpId, Ty)} -> {0 refEnv : LocalEnv vs} ->
-                   {0 innerEnv : LocalEnv (Scope.addInner vs cargs)} -> {0 b1 : FnBuilder} ->
-                   (0 el : Elem (ConCase cn ctag cargs sc) alts) ->
-                   (0 bound : prependLocalsExact cargs vals refEnv = Just innerEnv) ->
-                   LoweredTree w innerEnv tgt sc b1 end ->
-                   CaseAltChoice w env tgt alts b0 end
-  AltEmptyDead   : {0 loc : Loc} -> CaseAltChoice w env tgt alts b0 (CrashAt CrashPremiseFalse loc, b0)
-  AltEmptyMiss   : {0 loc : Loc} -> (0 emptyAlts : alts = Prelude.Nil) ->
-                   CaseAltChoice w env tgt alts b0 (CrashAt CrashNoClauseMatched loc, b0)
+                   ConstChainWalk w env tgt scrutU scrutTy (DefaultCase sc :: rest) b0 end
+  ConstChainStep : {0 c : Constant} -> {0 sc : CaseTree vs} -> {0 rest : List (CaseAlt vs)} ->
+                   {0 b0, b1, b2, b3 : FnBuilder} -> {0 eqU : UOpId} ->
+                   {0 hitEnd, missEnd : RegionEnd} -> {0 hitR, missR : RegionId} ->
+                   LoweredTree w env tgt sc (enterArm b1) hitEnd ->
+                   (0 hitClosed : finishSubRegion hitEnd = Right (hitR, b2)) ->
+                   ConstChainWalk w env tgt scrutU scrutTy rest (enterArm b2) missEnd ->
+                   (0 missClosed : finishSubRegion missEnd = Right (missR, b3)) ->
+                   ConstChainWalk w env tgt scrutU scrutTy (ConstCase c sc :: rest) b0 (BranchOn eqU [(1, hitR)] missR, b3)
+
+||| Proof-carrying single-branch selection walk. Eliminates unconditional
+||| dead/empty issuers: `SelEmptyUnmatched` requires `alts = []` and
+||| `SelAllDead` requires `All AltDeadReason alts`.
+public export
+data CaseSelect : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv vs) ->
+                  (0 tgt : LowerTarget) -> (0 idx : Nat) -> (0 p : IsVar nm idx vs) ->
+                  (0 scTy : Term vs) -> (0 alts : List (CaseAlt vs)) ->
+                  (0 b0 : FnBuilder) -> (0 end : RegionEnd) -> Type where
+  SelEmptyUnmatched : {0 loc : Loc} -> {0 b0 : FnBuilder} ->
+                      CaseSelect w env tgt idx p scTy [] b0 (CrashAt CrashNoClauseMatched loc, b0)
+  SelAllDead        : {0 loc : Loc} -> {0 b0 : FnBuilder} ->
+                      (0 allDead : All AltDeadReason alts) ->
+                      CaseSelect w env tgt idx p scTy alts b0 (CrashAt CrashPremiseFalse loc, b0)
+  SelHitDefault     : {0 sc : CaseTree vs} -> {0 rest : List (CaseAlt vs)} ->
+                      {0 b0 : FnBuilder} -> {0 end : RegionEnd} ->
+                      LoweredTree w env tgt sc b0 end ->
+                      CaseSelect w env tgt idx p scTy (DefaultCase sc :: rest) b0 end
+  SelHitConst       : {0 c : Constant} -> {0 sc : CaseTree vs} -> {0 rest : List (CaseAlt vs)} ->
+                      {0 b0 : FnBuilder} -> {0 end : RegionEnd} ->
+                      LoweredTree w env tgt sc b0 end ->
+                      CaseSelect w env tgt idx p scTy (ConstCase c sc :: rest) b0 end
+  SelHitDelay       : {0 tyNm, a : Name} -> {0 sc : CaseTree (Scope.addInner vs [tyNm, a])} ->
+                      {0 rest : List (CaseAlt vs)} ->
+                      {0 loc : Loc} -> {0 scrutU, fU : UOpId} -> {0 elTy : Ty} ->
+                      {0 tv, av : LocalVal} -> {0 b0, b1 : FnBuilder} -> {0 end : RegionEnd} ->
+                      (0 forced : Either (b1 = b0) (emitMemoForce loc scrutU b0 = Right (fU, elTy, b1))) ->
+                      LoweredTree w (LCons {x = tyNm} tv (LCons {x = a} av env)) tgt sc b1 end ->
+                      CaseSelect w env tgt idx p scTy (DelayCase tyNm a sc :: rest) b0 end
+  SelHitCon         : {0 cn : Name} -> {0 ctag : Int} -> {0 cargs : Scope} ->
+                      {0 sc : CaseTree (Scope.addInner vs cargs)} -> {0 rest : List (CaseAlt vs)} ->
+                      {0 vals : List (UOpId, Ty)} -> {0 refEnv : LocalEnv vs} ->
+                      {0 innerEnv : LocalEnv (Scope.addInner vs cargs)} ->
+                      {0 b0, b1 : FnBuilder} -> {0 end : RegionEnd} ->
+                      (0 bound : prependLocalsExact cargs vals refEnv = Just innerEnv) ->
+                      LoweredTree w innerEnv tgt sc b1 end ->
+                      CaseSelect w env tgt idx p scTy (ConCase cn ctag cargs sc :: rest) b0 end
+  SelSkipNonDefault : {0 alt : CaseAlt vs} -> {0 rest : List (CaseAlt vs)} ->
+                      {0 b0 : FnBuilder} -> {0 end : RegionEnd} ->
+                      (0 notDef : isDefaultAlt alt = False) ->
+                      CaseSelect w env tgt idx p scTy rest b0 end ->
+                      CaseSelect w env tgt idx p scTy (alt :: rest) b0 end
 
 export
 compileTreeLeaf : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
@@ -3011,24 +3144,62 @@ compileTreeUnmatchedMsg : (msg : String) -> (loc : Loc) -> (b0 : FnBuilder) ->
 compileTreeUnmatchedMsg _ _ _ = MkLoweredTree
 
 export
-compileTreeSingleAlt : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
-                       {0 alts : List (CaseAlt vs)} -> {0 b0 : FnBuilder} -> {0 end : RegionEnd} ->
-                       {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vs} -> {0 scTy : Term vs} ->
-                       CaseAltChoice w env tgt alts b0 end ->
-                       LoweredTree w env tgt (Case {name=nm} idx p scTy alts) b0 end
-compileTreeSingleAlt _ = MkLoweredTree
+compileTreeSelect : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
+                    {0 alts : List (CaseAlt vs)} -> {0 b0 : FnBuilder} -> {0 end : RegionEnd} ->
+                    {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vs} -> {0 scTy : Term vs} ->
+                    CaseSelect w env tgt idx p scTy alts b0 end ->
+                    LoweredTree w env tgt (Case {name=nm} idx p scTy alts) b0 end
+compileTreeSelect _ = MkLoweredTree
 
 export
 compileTreeSwitch : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
-                    {0 alts : List (CaseAlt vs)} -> {0 chosenAlts : List (CaseAlt vs)} ->
+                    {0 alts : List (CaseAlt vs)} -> {0 outDef : Maybe (CaseTree vs)} ->
                     {0 b0, b1, bDef0, bFin : FnBuilder} -> {0 scrut : UOpId} ->
                     {0 arms : List (Integer, RegionId)} -> {0 defR : RegionId} ->
                     {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vs} -> {0 scTy : Term vs} ->
                     ScrutineeOf w env idx p b0 scrut b1 ->
-                    ArmSpine (SwitchAltArm w env tgt alts) chosenAlts b1 bDef0 arms ->
-                    SwitchDefaultSpec w env tgt alts bDef0 defR bFin ->
+                    SwitchWalk w env tgt alts Nothing b1 bDef0 arms outDef ->
+                    SwitchResidual w env tgt outDef bDef0 defR bFin ->
                     LoweredTree w env tgt (Case {name=nm} idx p scTy alts) b0 (BranchOn scrut arms defR, bFin)
 compileTreeSwitch _ _ _ = MkLoweredTree
+
+export
+compileTreeSwitchExhaustive : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
+                              {0 alts : List (CaseAlt vs)} ->
+                              {0 b0, b1, bFin : FnBuilder} -> {0 scrut : UOpId} ->
+                              {0 initArms : List (Integer, RegionId)} -> {0 lastKey : Integer} ->
+                              {0 defR : RegionId} -> {0 ctorCount : Nat} ->
+                              {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vs} -> {0 scTy : Term vs} ->
+                              ScrutineeOf w env idx p b0 scrut b1 ->
+                              SwitchWalk w env tgt alts Nothing b1 bFin (initArms ++ [(lastKey, defR)]) Nothing ->
+                              (0 full : length (initArms ++ [(lastKey, defR)]) = ctorCount) ->
+                              LoweredTree w env tgt (Case {name=nm} idx p scTy alts) b0 (BranchOn scrut initArms defR, bFin)
+compileTreeSwitchExhaustive _ _ _ = MkLoweredTree
+
+export
+compileTreeZeroSucc : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
+                      {0 isZCon, isSCon : Maybe KnownDataCon -> Bool} ->
+                      {0 alts : List (CaseAlt vs)} -> {0 outZ, outS : Maybe (CaseAlt vs)} ->
+                      {0 outDef : Maybe (CaseTree vs)} ->
+                      {0 b0, b1, b2, bFin : FnBuilder} -> {0 isZ : UOpId} ->
+                      {0 zRgn, sRgn : RegionId} ->
+                      {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vs} -> {0 scTy : Term vs} ->
+                      ScrutineeOf w env idx p b0 isZ b1 ->
+                      ZeroSuccWalk w isZCon isSCon alts Nothing Nothing Nothing outZ outS outDef ->
+                      ZeroSuccArm w env tgt outZ outDef b1 zRgn b2 ->
+                      ZeroSuccArm w env tgt outS outDef b2 sRgn bFin ->
+                      LoweredTree w env tgt (Case {name=nm} idx p scTy alts) b0 (BranchOn isZ [(1, zRgn)] sRgn, bFin)
+compileTreeZeroSucc _ _ _ _ = MkLoweredTree
+
+export
+compileTreeConstChain : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
+                        {0 alts : List (CaseAlt vs)} -> {0 b0, b1 : FnBuilder} ->
+                        {0 scrutU : UOpId} -> {0 scrutTy : Ty} -> {0 end : RegionEnd} ->
+                        {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vs} -> {0 scTy : Term vs} ->
+                        ScrutineeOf w env idx p b0 scrutU b1 ->
+                        ConstChainWalk w env tgt scrutU scrutTy alts b1 end ->
+                        LoweredTree w env tgt (Case {name=nm} idx p scTy alts) b0 end
+compileTreeConstChain _ _ = MkLoweredTree
 
 -- Single unified worker derivation tying declaration, `SpecializedRef`,
 -- `TreeOf`, `ProjectedTree`, `ActionMode`, `bindFormals`,
