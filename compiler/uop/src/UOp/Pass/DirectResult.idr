@@ -213,42 +213,6 @@ Show DirectError where
   show (LostLoop name) = name ++ " lost its closed scalar loop after frame lowering"
   show (RebuiltSum name sid) = name ++ " rebuilt sum#" ++ show sid ++ " after direct return lowering"
 
-relocateAllST : STIdTable UOpId s Nat -> String -> List (UOpId, String) ->
-                ST s (Either DirectError (List UOpId))
-relocateAllST _ _ [] = pure (Right [])
-relocateAllST ranks callerName ((u, wName) :: rest) = do
-  Just v <- relocate ranks u | Nothing => pure (Left (LostTail callerName wName))
-  map (map (v ::)) (relocateAllST ranks callerName rest)
-
--- Single caller-local dense pack producer (HQ 17:20 UTC).
--- Never materializes a full-function renaming table; relocates only this caller's sites.
-public export
-packCallerRun : (preNorm : FnGraph) -> (sites : List (UOpId, String)) ->
-                Either DirectError (FnGraph, List UOpId)
-packCallerRun preNorm sites = runST (\s => do
-  let ds = definitionsOf preNorm
-  ns <- rankLive {s} defId ds (idExtent defId ds emptyBound) (\_ => pure True)
-  rs <- rankLive (.rgnId) preNorm.regions (idExtent (.rgnId) preNorm.regions emptyBound) (\_ => pure True)
-  Right packed <- packGraphST preNorm ns rs pure
-    | Left err => pure (Left (BrokenTransfer err))
-  map (map (packed,)) (relocateAllST ns.ranks preNorm.fnName sites))
-
-||| Shared minimal input/output-bound packing relocation witness (HQ 17:20 UTC).
-||| Private constructors bind `(preNorm, packed, beforeSite, afterSite)` to the
-||| actual dense pack producer (`isDense` / `packCallerRun`).
-export
-data PackedCallerSite : (0 preNorm, packed : FnGraph) -> (0 beforeSite, afterSite : UOpId) -> Type where
-  PackedIdentity : {0 preNorm : FnGraph} -> {0 site : UOpId} ->
-                   (0 dense : isDense preNorm = True) ->
-                   PackedCallerSite preNorm preNorm site site
-  PackedDense    : {0 preNorm, packed : FnGraph} ->
-                   {0 sites : List (UOpId, String)} -> {0 afterSites : List UOpId} ->
-                   {0 beforeSite, afterSite : UOpId} -> {0 wName : String} ->
-                   (0 notDense : isDense preNorm = False) ->
-                   (0 exactPack : packCallerRun preNorm sites = Right (packed, afterSites)) ->
-                   (0 atSite : Elem ((beforeSite, wName), afterSite) (zip sites afterSites)) ->
-                   PackedCallerSite preNorm packed beforeSite afterSite
-
 record PendingTransfer where
   constructor MkPendingTransfer
   callerId         : FnId
@@ -292,7 +256,7 @@ record DirectTransferStep where
   0 callerPrePack  : FnGraph
   0 callerPacked   : FnGraph
   0 callerPackedId : callerPacked.fnId = callerId
-  0 packedSite     : PackedCallerSite callerPrePack callerPacked beforeSite afterSite
+  0 packedSite     : DensePackedSite callerPrePack callerPacked beforeSite afterSite
 
 -- The only outputs of a successful plan are a tail transfer and the
 -- worker's branch bodies. The intermediate result has no value slot.
@@ -505,7 +469,7 @@ record Changes (0 beforeFns : List FnGraph) where
 
 finishStep : (p : PendingTransfer) -> (afterId : UOpId) ->
              (0 pre, pk : FnGraph) -> (0 pkId : pk.fnId = p.callerId) ->
-             (0 wit : PackedCallerSite pre pk p.beforeSite afterId) ->
+             (0 wit : DensePackedSite pre pk p.beforeSite afterId) ->
              DirectTransferStep
 finishStep p afterId pre pk pkId wit =
   MkDirectTransferStep
@@ -514,14 +478,14 @@ finishStep p afterId pre pk pkId wit =
     p.callerOrig p.callerOrigId pre pk pkId wit
 
 bindPackedLocal : {0 preNorm, packed, orig : FnGraph} ->
-                  {0 sites : List (UOpId, String)} -> {0 afterSites : List UOpId} ->
+                  {0 sites, afterSites : List UOpId} ->
                   (0 notDense : isDense preNorm = False) ->
-                  (0 exactPack : packCallerRun preNorm sites = Right (packed, afterSites)) ->
+                  (0 exactPack : packWithSites preNorm sites = Right (packed, afterSites)) ->
                   (0 pkId : packed.fnId = preNorm.fnId) ->
                   (sts : List PendingTransfer) -> (as : List UOpId) ->
                   (0 origOk : All (\p => (p.callerOrig = orig, p.callerId = preNorm.fnId)) sts) ->
-                  (0 liftZip : {0 x : ((UOpId, String), UOpId)} ->
-                               Elem x (zip (map (\p => (p.beforeSite, p.workerName)) sts) as) ->
+                  (0 liftZip : {0 x : (UOpId, UOpId)} ->
+                               Elem x (zip (map (.beforeSite) sts) as) ->
                                Elem x (zip sites afterSites)) ->
                   Either DirectError
                     (synced : List DirectTransferStep **
@@ -529,14 +493,13 @@ bindPackedLocal : {0 preNorm, packed, orig : FnGraph} ->
 bindPackedLocal _ _ _ [] [] _ _ = Right ([] ** [])
 bindPackedLocal notDense exactPack pkId (p :: ps) (a :: as) ((pOrig, pId) :: psId) liftZip = do
   (rest ** restOk) <- bindPackedLocal notDense exactPack pkId ps as psId (\el => liftZip (There el))
-  let st = finishStep p a preNorm packed (trans pkId (sym pId)) (PackedDense notDense exactPack (liftZip Here))
+  let st = finishStep p a preNorm packed (trans pkId (sym pId)) (DensePackRun notDense exactPack (liftZip Here))
   Right (st :: rest ** (pOrig, Refl) :: restOk)
 bindPackedLocal _ _ _ _ _ _ _ = Left (LostTail "direct-results" "packed site count mismatch")
 
--- Pack the caller once and bind each local step directly to the actual
--- `(preNorm, packed)` dense pack producer without materializing a rename map.
--- Preserves `All (\st => (st.callerOrig = orig, st.callerPacked = packed)) synced`
--- through `OutSlot.PackedCaller` without graph comparison (HQ 17:20 / 17:28 / 17:30 UTC).
+-- Pack the caller once via shared `InlineGraph.packWithSites` and bind each
+-- local step directly to `(preNorm, packed)` via `DensePackedSite` (zero
+-- duplicate pack producer, zero rename map, zero import cycle).
 packCallerWithLocalSteps : (preNorm : FnGraph) -> (localPending : List PendingTransfer) ->
                            (0 origOk : All (\p => (p.callerOrig = orig, p.callerId = preNorm.fnId)) localPending) ->
                            Either DirectError
@@ -552,7 +515,7 @@ packCallerWithLocalSteps preNorm localPending origOk with (isDense preNorm) proo
         build [] _ = ([] ** [])
         build (p :: ps) ((eqO, eqId) :: restOk) =
           let (rs ** rsOk) = build ps restOk
-              st = finishStep p p.beforeSite preNorm preNorm (sym eqId) (PackedIdentity denseEq)
+              st = finishStep p p.beforeSite preNorm preNorm (sym eqId) (DensePackId denseEq)
           in (st :: rs ** (eqO, Refl) :: rsOk)
     in Right (preNorm ** build revP (revOntoAll [] origOk))
   _ | False = packWith (reverse localPending) denseEq (revOntoAll [] origOk)
@@ -562,8 +525,9 @@ packCallerWithLocalSteps preNorm localPending origOk with (isDense preNorm) proo
                Either DirectError
                  (packed : FnGraph ** synced : List DirectTransferStep **
                   All (\st => (st.callerOrig = orig, st.callerPacked = packed)) synced)
-    packWith localRev notDense okRev with (packCallerRun preNorm (map (\p => (p.beforeSite, p.workerName)) localRev)) proof packEq
-      _ | Left err = Left err
+    packWith localRev notDense okRev with (packWithSites preNorm (map (.beforeSite) localRev)) proof packEq
+      _ | Left (Left err) = Left (BrokenTransfer err)
+      _ | Left (Right u)  = Left (LostIncoming (preNorm.fnName ++ " missing site " ++ show u))
       _ | Right (packed, afterSites) = case decEq packed.fnId preNorm.fnId of
         No _ => Left (LostTail preNorm.fnName "packed caller changed fnId")
         Yes pkId => do
@@ -859,7 +823,7 @@ record TransferStepCert (0 before, after : UIRModule)
   0 tailNodeIn     : Elem tailNode callerAfter.nodes
   0 tailSiteEq     : tailNode.nodeId = st.afterSite
   0 tailCallEq     : directCall tailNode = Just (MkCallTarget TailCall st.workerId)
-  0 packedSite     : PackedCallerSite st.callerPrePack st.callerPacked st.beforeSite st.afterSite
+  0 packedSite     : DensePackedSite st.callerPrePack st.callerPacked st.beforeSite st.afterSite
   0 callerSpecsEq  : RootParamSpecs callerAfter = RootParamSpecs callerBefore
   0 rootRetFixed   : callerAfter.retTy = callerBefore.retTy
   0 workerOldSum   : workerBefore.retTy = TSum st.sid
