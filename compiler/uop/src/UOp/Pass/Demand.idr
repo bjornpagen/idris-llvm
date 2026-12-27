@@ -246,7 +246,7 @@ discoverDemands src imports _ p0 linked =
             pure (toSlots (concatMap (\fs => collectSumIdsList fs []) cs)))
         pure ()
       raw <- readSTRef tbl
-      (arr, adj, comps) <- orderedSumsST (SM.toList raw) (\info => collectSumIds info.targetTy [])
+      (_, arr, adj, _, comps) <- orderedSumsST (SM.toList raw) (\info => collectSumIds info.targetTy [])
       active <- foldListST (\act, comp => do
         [i] <- pure comp | _ => pure act
         False <- elem i <$> readIdTableOr adj i [] | True => pure act
