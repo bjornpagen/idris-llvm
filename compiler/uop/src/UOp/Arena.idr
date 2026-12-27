@@ -2367,17 +2367,26 @@ splitTreeRightOk _ x y rest ok spEq =
   fromLteSucc (transitive (lteSuccLeft (replace {p = \ys => LT (length ys) (length (x :: y :: rest))} (cong snd spEq)
     (snd (splitMidStrict (x :: y :: rest) (x :: y :: rest) reflexive (LTESucc (LTESucc LTEZero)))))) ok)
 
-||| Merge sort bounded by an erased length proof (no zero-budget fallback arm).
-public export
-sortByKeyGo : (budget : Nat) -> (xs : List (Nat, a)) -> (0 ok : LTE (length xs) budget) -> List (Nat, a)
-sortByKeyGo _ [] _ = []
-sortByKeyGo _ [x] _ = [x]
-sortByKeyGo Z (_ :: _ :: _) ok = void (uninhabited ok)
-sortByKeyGo (S k) (x :: y :: rest) ok =
-  let halves = splitMid (x :: y :: rest) (x :: y :: rest)
-  in mergeByKey
-       (sortByKeyGo k (fst halves) (sortLeftOk k x y rest ok))
-       (sortByKeyGo k (snd halves) (sortRightOk k x y rest ok))
+mutual
+  ||| Merge sort bounded by an erased length proof (no zero-budget fallback arm).
+  public export
+  total
+  sortByKeyGo : (budget : Nat) -> (xs : List (Nat, a)) -> (0 ok : LTE (length xs) budget) -> List (Nat, a)
+  sortByKeyGo _ [] _ = []
+  sortByKeyGo _ [x] _ = [x]
+  sortByKeyGo Z (_ :: _ :: _) ok = void (uninhabited ok)
+  sortByKeyGo (S k) (x :: y :: rest) ok =
+    sortHalves k (splitMid (x :: y :: rest) (x :: y :: rest))
+      (sortLeftOk k x y rest ok) (sortRightOk k x y rest ok)
+
+  public export
+  total
+  sortHalves : (k : Nat) -> (halves : (List (Nat, a), List (Nat, a))) ->
+               (0 lOk : LTE (length (fst halves)) k) ->
+               (0 rOk : LTE (length (snd halves)) k) ->
+               List (Nat, a)
+  sortHalves k halves lOk rOk =
+    mergeByKey (sortByKeyGo k (fst halves) lOk) (sortByKeyGo k (snd halves) rOk)
 
 public export
 sortByKey : List (Nat, a) -> List (Nat, a)
@@ -2761,21 +2770,28 @@ public export
 0 emptyQueueBudget : (a, b : Nat) -> LTE (a + S b) Z -> Void
 emptyQueueBudget a b ok = uninhabited (replace {p = \n => LTE n Z} (sym (plusSuccRightSucc a b)) ok)
 
-||| Drain the bad-sum reverse-edge queue under the exact invariant
-||| `countTrue good + length q <= budget`. Each distinct sum flips from `True`
-||| to `False` at most once, so `Z` with an inhabited queue is impossible.
-public export
-propagateBad : (budget : Nat) -> (good : SumTree Bool) -> (q : List Nat) -> (rev : SumTree (List Nat)) ->
-               (0 ok : LTE (countTrue good + length q) budget) -> SumTree Bool
-propagateBad _ good [] _ _ = good
-propagateBad Z good (_ :: q) _ ok = void (emptyQueueBudget (countTrue good) (length q) ok)
-propagateBad (S k) good (u :: q) rev ok =
-  let revU = fromMaybe [] (stLookup u rev)
-      next = enqueueBad good q revU
-  in propagateBad k (fst next) (snd next) rev
-       (fromLteSucc (replace {p = \n => LTE n (S k)}
-         (trans (sym (plusSuccRightSucc (countTrue good) (length q)))
-                (cong S (sym (enqueueBadMeasure good q revU)))) ok))
+mutual
+  ||| Drain the bad-sum reverse-edge queue under the exact invariant
+  ||| `countTrue good + length q <= budget`. Each distinct sum flips from `True`
+  ||| to `False` at most once, so `Z` with an inhabited queue is impossible.
+  public export
+  total
+  propagateBad : (budget : Nat) -> (good : SumTree Bool) -> (q : List Nat) -> (rev : SumTree (List Nat)) ->
+                 (0 ok : LTE (countTrue good + length q) budget) -> SumTree Bool
+  propagateBad _ good [] _ _ = good
+  propagateBad Z good (_ :: q) _ ok = void (emptyQueueBudget (countTrue good) (length q) ok)
+  propagateBad (S k) good (u :: q) rev ok =
+    let revU = fromMaybe [] (stLookup u rev)
+    in propagateNext k (enqueueBad good q revU) rev
+         (fromLteSucc (replace {p = \n => LTE n (S k)}
+           (trans (sym (plusSuccRightSucc (countTrue good) (length q)))
+                  (cong S (sym (enqueueBadMeasure good q revU)))) ok))
+
+  public export
+  total
+  propagateNext : (k : Nat) -> (next : (SumTree Bool, List Nat)) -> (rev : SumTree (List Nat)) ->
+                  (0 ok : LTE (countTrue (fst next) + length (snd next)) k) -> SumTree Bool
+  propagateNext k next rev ok = propagateBad k (fst next) (snd next) rev ok
 
 public export
 0 stToListFromSortedGo : (budget : Nat) -> (xs : List (Nat, a)) -> (0 ok : LTE (length xs) budget) ->
