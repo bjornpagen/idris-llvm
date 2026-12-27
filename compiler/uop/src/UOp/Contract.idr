@@ -247,25 +247,32 @@ productiveDefs defs =
                      then Set.insert d.name acc else acc) seen defs
       in if length (Prelude.toList next) == length (Prelude.toList seen) then seen else fix k next
 
+||| Single semantic mapping from primitive IDRC `WireTag`s to `UOp.Types.Ty`.
+||| Shared with `@A7` (`UOp.Emit.Wasm`), which retains only physical ABI mapping.
+public export
+wirePrimTy : WireTag -> Maybe Ty
+wirePrimTy WUnit   = Just TUnit
+wirePrimTy WBool   = Just TBool
+wirePrimTy WInt    = Just (TInt W64 Signed)
+wirePrimTy WInt8   = Just (TInt W8 Signed)
+wirePrimTy WInt16  = Just (TInt W16 Signed)
+wirePrimTy WInt32  = Just (TInt W32 Signed)
+wirePrimTy WInt64  = Just (TInt W64 Signed)
+wirePrimTy WBits8  = Just (TInt W8 Unsigned)
+wirePrimTy WBits16 = Just (TInt W16 Unsigned)
+wirePrimTy WBits32 = Just (TInt W32 Unsigned)
+wirePrimTy WBits64 = Just (TInt W64 Unsigned)
+wirePrimTy WDouble = Just TF64
+wirePrimTy WString = Just TStr
+wirePrimTy WBytes  = Just TBuffer
+wirePrimTy _       = Nothing
+
 shapeFitsTy : WireShape -> Ty -> Bool
-shapeFitsTy (Primitive WUnit)   TUnit               = True
-shapeFitsTy (Primitive WBool)   TBool               = True
-shapeFitsTy (Primitive WInt)    (TInt W64 Signed)   = True
-shapeFitsTy (Primitive WInt8)   (TInt W8 Signed)    = True
-shapeFitsTy (Primitive WInt16)  (TInt W16 Signed)   = True
-shapeFitsTy (Primitive WInt32)  (TInt W32 Signed)   = True
-shapeFitsTy (Primitive WInt64)  (TInt W64 Signed)   = True
-shapeFitsTy (Primitive WBits8)  (TInt W8 Unsigned)  = True
-shapeFitsTy (Primitive WBits16) (TInt W16 Unsigned) = True
-shapeFitsTy (Primitive WBits32) (TInt W32 Unsigned) = True
-shapeFitsTy (Primitive WBits64) (TInt W64 Unsigned) = True
-shapeFitsTy (Primitive WDouble) TF64                = True
-shapeFitsTy (Primitive WString) TStr                = True
-shapeFitsTy (Primitive WBytes)  TBuffer             = True
-shapeFitsTy (Sequence _)        (TSum _)            = True
-shapeFitsTy (Optional _)        (TSum _)            = True
-shapeFitsTy (Named _)           (TSum _)            = True
-shapeFitsTy _                   _                   = False
+shapeFitsTy (Primitive tag) ty       = wirePrimTy tag == Just ty
+shapeFitsTy (Sequence _)    (TSum _) = True
+shapeFitsTy (Optional _)    (TSum _) = True
+shapeFitsTy (Named _)       (TSum _) = True
+shapeFitsTy _               _        = False
 
 export
 verifyExportOrder : List WireOp -> List FnGraph -> Either ContractError ()
@@ -322,12 +329,14 @@ eqWireShape (Sequence a)  (Sequence b)  = eqWireShape a b
 eqWireShape (Optional a)  (Optional b)  = eqWireShape a b
 eqWireShape _             _             = False
 
+public export
 shapeVariants : SM.SortedMap String WireDef -> WireShape -> Maybe (List (List WireShape))
 shapeVariants defMap (Named n)    = map (.constructors) (SM.lookup n defMap)
 shapeVariants _      (Optional s) = Just [[], [s]]
 shapeVariants _      (Sequence s) = Just [[], [s, Sequence s]]
 shapeVariants _      (Primitive _) = Nothing
 
+export
 indexWireDefs : List WireDef -> Either ContractError (SM.SortedMap String WireDef)
 indexWireDefs = go SM.empty
   where
