@@ -881,6 +881,7 @@ asIntOfWidth w t = case asIntTy t of
 
 public export
 bitcastFromInt : (w : Width) -> (s : Signedness) -> (b : Ty) -> Maybe (CanBitcast (TInt w s) b)
+bitcastFromInt _  _ (TFin _)    = Nothing
 bitcastFromInt w1 _ (TInt w2 _) = case decEqWidth w1 w2 of
   Yes Refl => Just BitcastIntSign
   No  _    => Nothing
