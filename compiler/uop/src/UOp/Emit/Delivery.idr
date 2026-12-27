@@ -32,7 +32,7 @@ readArtifact : String -> Maybe Int -> Build Buffer
 readArtifact path wanted = do
   result <- onFile (OpenRequest path) $ withFile path Read pure $ \h => do
     Right n <- fileSize h | Left err => pure (Left err)
-    if maybe False (/= n) wanted then pure (Right Nothing) else do
+    if n < 0 || maybe False (/= n) wanted then pure (Right Nothing) else do
       Just buf <- newBuffer n | Nothing => pure (Left FileReadError)
       Right got <- readBufferData h buf 0 n | Left err => pure (Left err)
       if got /= n then pure (Right Nothing) else do
@@ -103,6 +103,7 @@ capture : RequestUse -> (hw : HwTarget) -> String -> (source : SourceGraph hw im
 capture use hw path source _ = do
   let header = encodeRequestHeader hw source
   let size = cast {to = Int} (length header)
+  when (size < 0) (throwE (NoSpace size))
   Just buf <- newBuffer size | Nothing => throwE (NoSpace size)
   liftIO (fillBuf buf 0 header)
   writeFns buf size size source.input.mod.fns

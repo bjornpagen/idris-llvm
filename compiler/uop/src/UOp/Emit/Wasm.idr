@@ -11,6 +11,7 @@ import Data.List
 import Data.List.Elem
 import Data.Nat
 import Data.SortedMap as SM
+import Data.SortedSet as SS
 import Data.String
 import Linear.ST
 import UOp.Arena
@@ -118,8 +119,8 @@ signature ctx (op,root) = do
 
 -- Freestanding wasm64 builtins (default-deny for any new BuiltinSym).
 -- TODO(@HQ): promote to `esWasmFreestanding : Bool` on `ExtSym` in `UOp.ExtSym`.
-wasmBuiltins : List BuiltinSym
-wasmBuiltins =
+wasmBuiltinCodes : SortedSet Bits8
+wasmBuiltinCodes = SS.fromList $ map symCode
   [ SymStrLength, SymStrBytesLength, SymStrHead, SymStrTail
   , SymStrIndex, SymStrReverse, SymStrSubstr, SymStrCmp
   , SymStrScalarAt, SymStrDropBytes, SymStrScalarBytes, SymStrConcat
@@ -164,7 +165,7 @@ checkNode fn n = checkInstr *> checkNodeTy fn n.ty
     checkInstr = case n.instr of
       InstExtCall (RustCall nm)   => refuse fn (RefNativeRustImport nm)
       InstExtCall (BuiltinCall s) =>
-        if elem s wasmBuiltins then Right () else refuse fn (RefUnavailableBuiltin s)
+        if SS.contains (symCode s) wasmBuiltinCodes then Right () else refuse fn (RefUnavailableBuiltin s)
       InstAlloc AllocCaf => refuse fn RefCafLifetime
       InstMemoDelay _ _  => refuse fn RefResidualMemoDelay
       InstMemoForce _    => refuse fn RefResidualMemoForce
@@ -311,8 +312,7 @@ splitPair sp (Access rec) s sIn prevSid prevShape idx idxIn sid shape neq =
         Right lt => ge2OfLtLt s idx sp lt idxIn
   in case splitMid sp ge2 of
        MkMidSplit mid mGe1 mLt =>
-         let rSpan = minus sp mid
-             0 rLt : LT (minus sp mid) sp
+         let 0 rLt : LT (minus sp mid) sp
              rLt = minusPosLt sp mid (transitive (LTESucc LTEZero) mLt) mGe1
          in case (cmpLt s mid, cmpLt idx mid) of
               (IsLt sL, IsLt idxL) =>
@@ -341,7 +341,7 @@ splitPair sp (Access rec) s sIn prevSid prevShape idx idxIn sid shape neq =
                     rNeq = case neq of
                       Left lt  => Left (subLtSub idx s mid idxR lt)
                       Right lt => Right (subLtSub s idx mid sR lt)
-                in case splitPair rSpan (rec rSpan rLt) (minus s mid) sInR prevSid prevShape (minus idx mid) idxInR sid shape rNeq of
+                in case splitPair (minus sp mid) (rec (minus sp mid) rLt) (minus s mid) sInR prevSid prevShape (minus idx mid) idxInR sid shape rNeq of
                      Claimed rNext stepR => Claimed (Split mid mGe1 mLt AllUnseen rNext) (splitStepRight mid sp _ mLt stepR)
                      Matched             => Matched
                      Refused why         => Refused why
@@ -370,10 +370,9 @@ claimSlot sp (Split {lu} {ru} leftSpan lGe1 lLt l r) idx idxIn sid shape =
       Matched             => Matched
       Refused why         => Refused why
     NotLt idxR =>
-      let rSpan = minus sp leftSpan
-          0 idxInR : LT (minus idx leftSpan) (minus sp leftSpan)
+      let 0 idxInR : LT (minus idx leftSpan) (minus sp leftSpan)
           idxInR = ltRightOfSplit idx leftSpan sp idxR idxIn
-      in case claimSlot rSpan r (minus idx leftSpan) idxInR sid shape of
+      in case claimSlot (minus sp leftSpan) r (minus idx leftSpan) idxInR sid shape of
            Claimed rNext stepR => Claimed (Split leftSpan lGe1 lLt l rNext) (trans (plusSuccRightSucc lu _) (cong (lu +) stepR))
            Matched             => Matched
            Refused why         => Refused why
