@@ -1725,10 +1725,8 @@ export
 authorizeLaunch : {0 spec : GpuKernelSpec p} -> (ready : BoundLaunch p spec) ->
                   Either DeviceFault (Subset (GpuArtifact p) (\a => artifactLaunch a ~=~ ready))
 authorizeLaunch (MkBoundLaunch s args grid bill proj adm) =
-  let law = requiredArithmetic s
-      grant = plannedGrant s in
-  case decideBool (combineRights grant law == grant) of
-    IsFalse _ => Left (ArithmeticDenied law grant)
+  case decideBool (combineRights (plannedGrant s) (requiredArithmetic s) == plannedGrant s) of
+    IsFalse _ => Left (ArithmeticDenied (requiredArithmetic s) (plannedGrant s))
     IsTrue ok => Right (Element (Authorized (MkBoundLaunch s args grid bill proj adm) ok) Refl)
 
 export
