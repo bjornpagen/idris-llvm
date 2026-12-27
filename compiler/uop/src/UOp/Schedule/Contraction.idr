@@ -800,7 +800,6 @@ runAuthorize requestPath admitted = do
 export
 deriveAndAuthorizeKernel :
   (world : CheckedWorld) ->
-  (auth : KernelProducers) ->
   {0 gd : GlobalDef} ->
   (owner : Declaration world gd) ->
   (mkIntent : (ord : KernelOrder) -> (spec : KernelConstruction) ->
@@ -810,8 +809,8 @@ deriveAndAuthorizeKernel :
   IO (Either String
     (ord : KernelOrder ** spec : KernelConstruction **
      (ConstructedKernel spec, AuthorizedKernel ord spec)))
-deriveAndAuthorizeKernel world auth owner mkIntent requestPath =
-  coreRun (deriveAndAdmitKernel world auth owner mkIntent requestPath)
+deriveAndAuthorizeKernel world owner mkIntent requestPath =
+  coreRun (deriveAndAdmitKernel world owner mkIntent requestPath)
     (\err => pure (Left (show err)))
     (\case
       Left err => pure (Left (show err))
@@ -826,7 +825,6 @@ deriveAndAuthorizeKernel world auth owner mkIntent requestPath =
 export
 deriveAndAuthorizeExactKernel :
   (world : CheckedWorld) ->
-  (auth : KernelProducers) ->
   {0 gd : GlobalDef} ->
   (owner : Declaration world gd) ->
   (ord : KernelOrder) ->
@@ -835,8 +833,8 @@ deriveAndAuthorizeExactKernel :
   (0 intentEq : intent.artifact = EmitKernel (constructKernel spec) ord) ->
   (requestPath : String) ->
   IO (Either String (AuthorizedKernel ord spec))
-deriveAndAuthorizeExactKernel world auth owner ord spec intent intentEq requestPath =
-  coreRun (deriveAndAdmitExactKernel world auth owner ord spec intent intentEq requestPath)
+deriveAndAuthorizeExactKernel world owner ord spec intent intentEq requestPath =
+  coreRun (deriveAndAdmitExactKernel world owner ord spec intent intentEq requestPath)
     (\err => pure (Left (show err)))
     (\case
       Left err => pure (Left (show err))
