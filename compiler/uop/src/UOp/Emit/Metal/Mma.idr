@@ -673,14 +673,17 @@ emitMetalMma a m chosen = do
   plan <- parseMetalMmaPlan (artifactSpec a) m chosen
   let emitHdr : MetalState -> MetalState
       emitHdr s = {linesRev := start.linesRev ++ (mmaContractComment plan :: s.linesRev)} start
-  case m.engine of
-    Metal4CoopMatrix tr _ => Right (emitMetal4CoopTensorMma tr plan (emitHdr initMetalState))
-    AppleMatrix _ _ =>
+  Right (dispatchEngine apple plan emitHdr m.engine)
+  where
+    dispatchEngine : {0 q : GpuProfileId} -> (0 _ : gpuBackend q = BackendMetal) ->
+                     MetalMmaPlanInfo q -> (MetalState -> MetalState) -> MatrixEngine q -> MetalState
+    dispatchEngine _ plan emitHdr (Metal4CoopMatrix tr _) = emitMetal4CoopTensorMma tr plan (emitHdr initMetalState)
+    dispatchEngine _ plan emitHdr (AppleMatrix _ _) =
       case plan.kindPlan of
         KindStore store =>
           let helpers = case store of StoreGeGlu {} => emitGeGluHelper initMetalState; _ => initMetalState
-          in Right (emitSimdgroupMma plan store (emitHdr helpers))
+          in emitSimdgroupMma plan store (emitHdr helpers)
         KindOnlineVocabStage1 vocabPlan =>
-          Right (emitOnlineVocabStage1Mma plan vocabPlan (emitHdr (emitFormBOnlineHelpers vocabPlan.chunkLaw initMetalState)))
-    AmpereMatrix {} => case apple of Refl impossible
-    TcGen05Matrix {} => case apple of Refl impossible
+          emitOnlineVocabStage1Mma plan vocabPlan (emitHdr (emitFormBOnlineHelpers vocabPlan.chunkLaw initMetalState))
+    dispatchEngine Refl _ _ (AmpereMatrix {}) impossible
+    dispatchEngine Refl _ _ (TcGen05Matrix {}) impossible

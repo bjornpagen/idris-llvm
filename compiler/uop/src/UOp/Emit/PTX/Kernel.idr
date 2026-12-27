@@ -18,6 +18,7 @@ import UOp.Emit.PTX.Reduce
 import UOp.Emit.PTX.Types
 import UOp.Op
 import UOp.Schedule.Contraction
+import UOp.Schedule.Legality
 import UOp.Schedule.Search
 import UOp.Schedule.Spec
 import UOp.TargetProofs
@@ -281,7 +282,7 @@ mutual
     let Just term = findNodeM ig rn.term | Nothing => Left (PtxDevice (MissingTerminator rgnId rn.term))
     ready <- demandP kernel term.src st1
     DoneRegions st2 rem2 le2 <- emitTermP kernel rem1 (accWeaken le1 acc1) rn term retTgt activeLoops ready
-    DoneRegions end rem3 le3 <- flushPendingJoinsP kernel rem2 (accWeaken (subTrans le2 le1) acc1) rgnId retTgt activeLoops st2
+    DoneRegions end rem3 le3 <- flushPendingJoinsP kernel rem2 (step (length rem2) (subLT (subTrans le2 le1) lt0)) rgnId retTgt activeLoops st2
     pure (DoneStrict ({varMap := st0.varMap} end) rem3 (subLT (subTrans le3 (subTrans le2 le1)) lt0))
 
   emitTermP : GpuArtifact p -> (rem : List RegionNode) -> (0 acc : AccLT (length rem)) ->
@@ -388,8 +389,8 @@ emitPtxBody {tier} artifact params = dispatch (artifactSpec artifact).launch Ref
       emitWarpButterflyReducePlan artifact params wm (RowPerWarp {n} {w} rp rows picked) spanFn redStep
     dispatch (MapGlobalReduce w out wm) picked =
       emitWarpButterflyReducePlan artifact params wm (SingleCta {w} out picked) spanFn redStep
-    dispatch (MapGroupPerRow {isMetal} _ _ _ _ _) _ = case isMetal of Refl impossible
-    dispatch (MapSingleGroup {isMetal} _ _) _ = case isMetal of Refl impossible
+    dispatch (MapGroupPerRow {isMetal = Refl} _ _ _ _ _) _ impossible
+    dispatch (MapSingleGroup {isMetal = Refl} _ _) _ impossible
     dispatch MapScalar _ = direct RemNone
     dispatch (MapElement1D _) _ = direct RemExtentBounds
     dispatch (MapElement2D _ _) _ = direct RemExtentBounds
