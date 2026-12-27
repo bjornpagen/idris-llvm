@@ -113,9 +113,20 @@ flags cid = do
       pure $ JObject [("idris2_version",!(version (stock ++ "/bin/idris2"))),
                       ("chez_version",!(version scheme)),("flags",cast chezFlags)]
 
+-- Variants share the same physical C and Rust inputs. Their Idris program,
+-- packages, measurements and result directory belong to the requested task.
+baseline : String -> String
+baseline "fannkuch-linear" = "fannkuch-redux"
+baseline "spectral-norm-linear" = "spectral-norm"
+baseline "json-bytes" = "json-hand"
+baseline "json-comb" = "json-hand"
+baseline "json-linear" = "json-hand"
+baseline name = name
+
 arguments : String -> String -> String -> Compiler -> IO (List String)
 arguments root name dir c = do
   let src = root ++ "/bench/" ++ name
+      ref = root ++ "/bench/" ++ baseline name
       pi = if name == "pidigits" then gmp (root ++ "/.toolchain/sysroot/usr") c else []
   pkgs <- words <$> optional (src ++ "/packages")
   let packages = concatMap (\p => ["-p",p]) pkgs
@@ -123,8 +134,8 @@ arguments root name dir c = do
   pure $ case c of
     Native path => release path ++ [path ++ "/stage3/idris-llvm","--prefix",path ++ "/prefix"] ++
                    emitFlags ++ packages ++ ["-o","prog"] ++ input
-    Clang clang opts link => clang :: opts ++ [src ++ "/main.c","-o","prog"] ++ link ++ pi
-    Rust rustc opts => rustc :: opts ++ [src ++ "/main.rs","-o","prog"] ++ pi
+    Clang clang opts link => clang :: opts ++ [ref ++ "/main.c","-o","prog"] ++ link ++ pi
+    Rust rustc opts => rustc :: opts ++ [ref ++ "/main.rs","-o","prog"] ++ pi
     Chez stock scheme paths =>
       ["env","IDRIS2_PREFIX=" ++ stock,"IDRIS2_PACKAGE_PATH=" ++ paths,
        "CHEZ=" ++ scheme, stock ++ "/bin/idris2"] ++ chezFlags ++ packages ++
