@@ -421,7 +421,7 @@ elemConcatMap (There e) ey = elemAppendR (elemConcatMap e ey)
 0 elemFp : (fp : FpContract) -> Elem fp Wire.allFpContracts
 elemFp (MkFpContract a b c d e) =
   elemConcatMap (elemBool a) $ elemConcatMap (elemBool b) $ elemConcatMap (elemBool c) $
-  elemConcatMap (elemBool d) $ elemMap (\z => MkFpContract a b c d z) (elemBool e)
+  elemConcatMap (elemBool d) $ elemMap (MkFpContract a b c d) (elemBool e)
 
 public export
 0 wireFpRoundtrip : (fp : FpContract) -> fpFromCode (fpCode fp) = Just fp

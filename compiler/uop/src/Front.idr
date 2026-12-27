@@ -577,13 +577,161 @@ requireTyCon mod leaf decls path = do
     TCon {} => Right (declarationName d)
     _ => Left (ErrInternal path (Unadmitted (ErrKernelOrigin (show mod ++ "." ++ leaf ++ " is not a TyCon"))))
 
-requireCon : ModuleIdent -> String -> List (gd : GlobalDef ** Declaration world gd) ->
-             String -> Either FrontErr AuthCon
-requireCon mod leaf decls path = do
+||| Expected parameter shape checked against a resolved `DataCon`'s Pi-type
+||| telescope before decoding any term. Catches same-name, same-tag, same-arity
+||| producer installs whose field types or named record fields were reordered.
+public export
+data ExpectedArgTy
+  = ArgStr
+  | ArgB64
+  | ArgTyCon Name
+  | ArgTyApp1 Name
+  | ArgAnyErased
+
+public export
+record ExpectedParam where
+  constructor MkExpectedParam
+  wantName     : Maybe String
+  wantExplicit : Bool
+  wantTy       : ExpectedArgTy
+
+epExp : ExpectedArgTy -> ExpectedParam
+epExp = MkExpectedParam Nothing True
+
+epNamed : String -> ExpectedArgTy -> ExpectedParam
+epNamed nm = MkExpectedParam (Just nm) True
+
+epImp : ExpectedArgTy -> ExpectedParam
+epImp = MkExpectedParam Nothing False
+
+matchPiInfo : Bool -> PiInfo (Term vs) -> Bool
+matchPiInfo True  Explicit = True
+matchPiInfo False Explicit = False
+matchPiInfo False _        = True
+matchPiInfo True  _        = False
+
+matchBinderName : Maybe String -> Name -> Bool
+matchBinderName Nothing     _                  = True
+matchBinderName (Just want) (UN (Basic ident)) = ident.text == want
+matchBinderName (Just _)    _                  = False
+
+matchArgTy : ExpectedArgTy -> Term vs -> Bool
+matchArgTy ArgAnyErased _ = True
+matchArgTy ArgStr tm = case stripWrap tm of
+  PrimVal _ (PrT StringType) => True
+  _ => False
+matchArgTy ArgB64 tm = case stripWrap tm of
+  PrimVal _ (PrT Bits64Type) => True
+  _ => False
+matchArgTy (ArgTyCon want) tm = case stripWrap tm of
+  Ref _ (TyCon _) nm => nm == want
+  _ => False
+matchArgTy (ArgTyApp1 want) tm = case unwindApp (stripWrap tm) of
+  (Ref _ (TyCon _) nm, [_]) => nm == want
+  _ => False
+
+||| Verify a constructor's exact Pi-telescope: parameter count, explicitness,
+||| optional binder name (used for same-typed record fields such as
+||| `MkFpContract` and `MkContractionSchedule`), field types, and return
+||| `TyCon` head.
+public export
+checkConSig : List ExpectedParam -> Name -> Term vs -> Bool
+checkConSig [] wantRet tm = case unwindApp (stripWrap tm) of
+  (Ref _ (TyCon _) nm, _) => nm == wantRet
+  _ => False
+checkConSig (p :: ps) wantRet (Bind _ x (Pi _ _ info argTy) scope) =
+  matchPiInfo p.wantExplicit info
+    && matchBinderName p.wantName x
+    && matchArgTy p.wantTy argTy
+    && checkConSig ps wantRet scope
+checkConSig _ _ _ = False
+
+requireConSig : ModuleIdent -> String -> List ExpectedParam -> Name ->
+                List (gd : GlobalDef ** Declaration world gd) ->
+                String -> Either FrontErr AuthCon
+requireConSig mod leaf params retTy decls path = do
   (_ ** d) <- findLeaf mod leaf decls path
   case (declarationDef d).definition of
-    DCon tag ar _ => Right (MkAuthCon (declarationName d) tag ar)
+    DCon tag ar _ =>
+      if checkConSig params retTy (declarationDef d).type
+        then Right (MkAuthCon (declarationName d) tag ar)
+        else Left (ErrInternal path (Unadmitted (ErrKernelOrigin (show mod ++ "." ++ leaf ++ " constructor signature/field order mismatch"))))
     _ => Left (ErrInternal path (Unadmitted (ErrKernelOrigin (show mod ++ "." ++ leaf ++ " is not a DataCon"))))
+
+record TyConAuth where
+  constructor MkTyConAuth
+  tyBool   : Name
+  tyNat    : Name
+  tyFp     : Name
+  tyRowExt : Name
+  tyPrec   : Name
+  tyLayout : Name
+  tyRowRes : Name
+  tyKC     : Name
+
+record SpecTyAuth where
+  constructor MkSpecTyAuth
+  tyMac    : Name
+  tyIos    : Name
+  tyArm    : Name
+  tyX86    : Name
+  tyApple  : Name
+  tyBW     : Name
+  tyMetal  : Name
+  tyPtx    : Name
+  tyGpu    : Name
+  tyCpu    : Name
+  tyCpuReq : Name
+  tyTile   : Name
+  tySched  : Name
+  tyPlan   : Name
+  tyKO     : Name
+
+buildTyConAuth : ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
+                 ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
+                 ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
+                 ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
+                 String -> Either FrontErr TyConAuth
+buildTyConAuth mPb dPb mPt dPt mOp dOp mAp dAp path = do
+  tyBool   <- requireTyCon mPb "Bool" dPb path
+  tyNat    <- requireTyCon mPt "Nat" dPt path
+  tyFp     <- requireTyCon mOp "FpContract" dOp path
+  tyRowExt <- requireTyCon mAp "RowExtent" dAp path
+  tyPrec   <- requireTyCon mAp "DensePrec" dAp path
+  tyLayout <- requireTyCon mAp "RhsLayout" dAp path
+  tyRowRes <- requireTyCon mAp "RowResultSpec" dAp path
+  tyKC     <- requireTyCon mAp "KernelConstruction" dAp path
+  Right (MkTyConAuth tyBool tyNat tyFp tyRowExt tyPrec tyLayout tyRowRes tyKC)
+
+buildSpecTyAuthA : ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
+                   ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
+                   ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
+                   String -> Either FrontErr (Name, Name, Name, Name, Name, Name, Name, Name, Name)
+buildSpecTyAuthA mTp dTp mGp dGp mSp dSp path = do
+  tyMac   <- requireTyCon mTp "MacTier" dTp path
+  tyIos   <- requireTyCon mTp "IosTier" dTp path
+  tyArm   <- requireTyCon mTp "Arm64LinuxTier" dTp path
+  tyX86   <- requireTyCon mTp "X86Tier" dTp path
+  tyApple <- requireTyCon mGp "AppleFamily" dGp path
+  tyBW    <- requireTyCon mGp "BlackwellArch" dGp path
+  tyMetal <- requireTyCon mGp "MetalTier" dGp path
+  tyPtx   <- requireTyCon mGp "PtxTier" dGp path
+  tyGpu   <- requireTyCon mGp "GpuProfileId" dGp path
+  Right (tyMac, tyIos, tyArm, tyX86, tyApple, tyBW, tyMetal, tyPtx, tyGpu)
+
+buildSpecTyAuth : ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
+                  ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
+                  ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
+                  String -> Either FrontErr SpecTyAuth
+buildSpecTyAuth mTp dTp mGp dGp mSp dSp path = do
+  (tyMac, tyIos, tyArm, tyX86, tyApple, tyBW, tyMetal, tyPtx, tyGpu) <- buildSpecTyAuthA mTp dTp mGp dGp mSp dSp path
+  tyCpu    <- requireTyCon mSp "CpuProfileId" dSp path
+  tyCpuReq <- requireTyCon mSp "CpuRequest" dSp path
+  tyTile   <- requireTyCon mSp "ContractionTileKind" dSp path
+  tySched  <- requireTyCon mSp "ContractionSchedule" dSp path
+  tyPlan   <- requireTyCon mSp "PlanRequest" dSp path
+  tyKO     <- requireTyCon mSp "KernelOrder" dSp path
+  Right (MkSpecTyAuth tyMac tyIos tyArm tyX86 tyApple tyBW tyMetal tyPtx tyGpu tyCpu tyCpuReq tyTile tySched tyPlan tyKO)
 
 resolveStrictFp : AuthCon -> AuthCon -> AuthCon -> ModuleIdent ->
                   List (gd : GlobalDef ** Declaration world gd) -> String ->
@@ -604,154 +752,185 @@ resolveStrictFp cFalse cTrue cMkFp mod decls path =
           _ => pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "UOp.Op.fpContractStrict must be a closed value"))))
       _ => pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "UOp.Op.fpContractStrict must be a nullary PMDef"))))
 
-buildBaseAuth : ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
-                ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
+buildBaseAuth : TyConAuth -> Name ->
                 ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
                 ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
                 ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
                 ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
                 String -> Core (Either FrontErr BaseAuth)
-buildBaseAuth mBi dBi mPb dPb mPt dPt mOp dOp mAp dAp mSp dSp path =
+buildBaseAuth tcs tyKO mBi dBi mPb dPb mPt dPt mOp dOp path =
   case (do
     tyPair  <- requireTyCon mBi "Pair" dBi path
-    tyKC    <- requireTyCon mAp "KernelConstruction" dAp path
-    tyKO    <- requireTyCon mSp "KernelOrder" dSp path
-    cMkPair <- requireCon mBi "MkPair" dBi path
-    cFalse  <- requireCon mPb "False" dPb path
-    cTrue   <- requireCon mPb "True" dPb path
-    cZ      <- requireCon mPt "Z" dPt path
-    cS      <- requireCon mPt "S" dPt path
-    cMkFp   <- requireCon mOp "MkFpContract" dOp path
-    Right (MkBaseAuth tyPair tyKC tyKO cMkPair cFalse cTrue cZ cS cMkFp Nothing)) of
+    cMkPair <- requireConSig mBi "MkPair" [epImp ArgAnyErased, epImp ArgAnyErased, epExp ArgAnyErased, epExp ArgAnyErased] tyPair dBi path
+    cFalse  <- requireConSig mPb "False" [] tcs.tyBool dPb path
+    cTrue   <- requireConSig mPb "True" [] tcs.tyBool dPb path
+    cZ      <- requireConSig mPt "Z" [] tcs.tyNat dPt path
+    cS      <- requireConSig mPt "S" [epExp (ArgTyCon tcs.tyNat)] tcs.tyNat dPt path
+    cMkFp   <- requireConSig mOp "MkFpContract"
+      [ epNamed "allowFma"         (ArgTyCon tcs.tyBool)
+      , epNamed "allowReassoc"     (ArgTyCon tcs.tyBool)
+      , epNamed "allowScaleFactor" (ArgTyCon tcs.tyBool)
+      , epNamed "allowApproxMath"  (ArgTyCon tcs.tyBool)
+      , epNamed "allowAccWiden"    (ArgTyCon tcs.tyBool)
+      ] tcs.tyFp dOp path
+    Right (MkBaseAuth tyPair tcs.tyKC tyKO cMkPair cFalse cTrue cZ cS cMkFp Nothing)) of
     Left err => pure (Left err)
     Right b => do
       Right strictFp <- resolveStrictFp b.cFalse b.cTrue b.cMkFp mOp dOp path
         | Left err => pure (Left err)
       pure (Right ({ strictFpName := strictFp } b))
 
-buildApplyPrecAuth : ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
+buildApplyPrecAuth : TyConAuth -> ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
                      String -> Either FrontErr ApplyPrecAuth
-buildApplyPrecAuth mAp dAp path = do
-  cFixedRows    <- requireCon mAp "FixedRows" dAp path
-  cArgRows      <- requireCon mAp "ArgumentRows" dAp path
-  cPrecF32      <- requireCon mAp "PrecF32" dAp path
-  cPrecF16F32   <- requireCon mAp "PrecF16F32" dAp path
-  cPrecF16      <- requireCon mAp "PrecF16" dAp path
-  cPrecBF16F32  <- requireCon mAp "PrecBF16F32" dAp path
-  cPrecBF16Via  <- requireCon mAp "PrecBF16ViaF16F32" dAp path
-  cPrecF16Cast  <- requireCon mAp "PrecF16F32CastF16" dAp path
-  cPrecBF16Cast <- requireCon mAp "PrecBF16F32CastBF16" dAp path
+buildApplyPrecAuth tcs mAp dAp path = do
+  cFixedRows    <- requireConSig mAp "FixedRows" [epExp (ArgTyCon tcs.tyNat)] tcs.tyRowExt dAp path
+  cArgRows      <- requireConSig mAp "ArgumentRows" [] tcs.tyRowExt dAp path
+  cPrecF32      <- requireConSig mAp "PrecF32" [] tcs.tyPrec dAp path
+  cPrecF16F32   <- requireConSig mAp "PrecF16F32" [] tcs.tyPrec dAp path
+  cPrecF16      <- requireConSig mAp "PrecF16" [] tcs.tyPrec dAp path
+  cPrecBF16F32  <- requireConSig mAp "PrecBF16F32" [] tcs.tyPrec dAp path
+  cPrecBF16Via  <- requireConSig mAp "PrecBF16ViaF16F32" [] tcs.tyPrec dAp path
+  cPrecF16Cast  <- requireConSig mAp "PrecF16F32CastF16" [] tcs.tyPrec dAp path
+  cPrecBF16Cast <- requireConSig mAp "PrecBF16F32CastBF16" [] tcs.tyPrec dAp path
   Right (MkApplyPrecAuth cFixedRows cArgRows cPrecF32 cPrecF16F32 cPrecF16 cPrecBF16F32 cPrecBF16Via cPrecF16Cast cPrecBF16Cast)
 
-buildApplyCtorAuth : ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
+buildApplyCtorAuth : TyConAuth -> ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
                      String -> Either FrontErr ApplyCtorAuth
-buildApplyCtorAuth mAp dAp path = do
-  cRhsNormal     <- requireCon mAp "RhsNormal" dAp path
-  cRhsTransposed <- requireCon mAp "RhsTransposed" dAp path
-  cRhsBlockedN   <- requireCon mAp "RhsBlockedN" dAp path
-  cRawOut        <- requireCon mAp "RawRowOut" dAp path
-  cScaledOut     <- requireCon mAp "ScaledRowOut" dAp path
-  cBothOut       <- requireCon mAp "BothRowOut" dAp path
-  cDenseProd     <- requireCon mAp "ConstructDenseProduct" dAp path
-  cRowScale      <- requireCon mAp "ConstructRowScale" dAp path
-  cRowSum        <- requireCon mAp "ConstructRowSum" dAp path
-  cWeightedRows  <- requireCon mAp "ConstructWeightedRows" dAp path
+buildApplyCtorAuth tcs mAp dAp path = do
+  let tc = ArgTyCon
+  cRhsNormal     <- requireConSig mAp "RhsNormal" [] tcs.tyLayout dAp path
+  cRhsTransposed <- requireConSig mAp "RhsTransposed" [] tcs.tyLayout dAp path
+  cRhsBlockedN   <- requireConSig mAp "RhsBlockedN" [epExp (tc tcs.tyNat), epImp ArgAnyErased] tcs.tyLayout dAp path
+  cRawOut        <- requireConSig mAp "RawRowOut" [] tcs.tyRowRes dAp path
+  cScaledOut     <- requireConSig mAp "ScaledRowOut" [epExp ArgB64] tcs.tyRowRes dAp path
+  cBothOut       <- requireConSig mAp "BothRowOut" [epExp ArgB64] tcs.tyRowRes dAp path
+  cDenseProd     <- requireConSig mAp "ConstructDenseProduct"
+    [epExp ArgStr, epExp (tc tcs.tyRowExt), epExp (tc tcs.tyNat), epExp (tc tcs.tyNat),
+     epExp (tc tcs.tyPrec), epExp (tc tcs.tyLayout), epExp (tc tcs.tyFp), epExp ArgB64] tcs.tyKC dAp path
+  cRowScale      <- requireConSig mAp "ConstructRowScale"
+    [epExp ArgStr, epExp (tc tcs.tyRowExt), epExp (tc tcs.tyNat), epExp (tc tcs.tyNat),
+     epExp (tc tcs.tyNat), epExp (tc tcs.tyNat), epExp ArgB64] tcs.tyKC dAp path
+  cRowSum        <- requireConSig mAp "ConstructRowSum"
+    [epExp ArgStr, epExp (tc tcs.tyRowExt), epExp (tc tcs.tyNat), epExp (tc tcs.tyNat),
+     epExp (tc tcs.tyNat), epExp (tc tcs.tyNat), epExp (tc tcs.tyFp), epExp ArgB64, epExp (tc tcs.tyRowRes)] tcs.tyKC dAp path
+  cWeightedRows  <- requireConSig mAp "ConstructWeightedRows"
+    [epExp ArgStr, epExp (tc tcs.tyRowExt), epExp ArgB64] tcs.tyKC dAp path
   Right (MkApplyCtorAuth cRhsNormal cRhsTransposed cRhsBlockedN cRawOut cScaledOut cBothOut cDenseProd cRowScale cRowSum cWeightedRows)
 
-buildTargetsMacAuth : ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
+buildTargetsMacAuth : SpecTyAuth -> ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
                       String -> Either FrontErr TargetsMacAuth
-buildTargetsMacAuth mTp dTp path = do
-  cMacHost <- requireCon mTp "MacHost" dTp path
-  cMacM1   <- requireCon mTp "MacM1" dTp path
-  cMacM2   <- requireCon mTp "MacM2" dTp path
-  cMacM3   <- requireCon mTp "MacM3" dTp path
-  cMacM4   <- requireCon mTp "MacM4" dTp path
-  cMacM5   <- requireCon mTp "MacM5" dTp path
-  cMacM6   <- requireCon mTp "MacM6" dTp path
+buildTargetsMacAuth st mTp dTp path = do
+  cMacHost <- requireConSig mTp "MacHost" [] st.tyMac dTp path
+  cMacM1   <- requireConSig mTp "MacM1" [] st.tyMac dTp path
+  cMacM2   <- requireConSig mTp "MacM2" [] st.tyMac dTp path
+  cMacM3   <- requireConSig mTp "MacM3" [] st.tyMac dTp path
+  cMacM4   <- requireConSig mTp "MacM4" [] st.tyMac dTp path
+  cMacM5   <- requireConSig mTp "MacM5" [] st.tyMac dTp path
+  cMacM6   <- requireConSig mTp "MacM6" [] st.tyMac dTp path
   Right (MkTargetsMacAuth cMacHost cMacM1 cMacM2 cMacM3 cMacM4 cMacM5 cMacM6)
 
-buildTargetsOtherAuth : ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
+buildTargetsOtherAuth : SpecTyAuth -> ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
                         String -> Either FrontErr TargetsOtherAuth
-buildTargetsOtherAuth mTp dTp path = do
-  cIosIPad        <- requireCon mTp "IosIPad" dTp path
-  cIosIPhone18Pro <- requireCon mTp "IosIPhone18Pro" dTp path
-  cArm4K          <- requireCon mTp "Arm64Linux4K" dTp path
-  cArm16K         <- requireCon mTp "Arm64Linux16K" dTp path
-  cZen3           <- requireCon mTp "Zen3" dTp path
-  cZen4           <- requireCon mTp "Zen4" dTp path
-  cZen5           <- requireCon mTp "Zen5" dTp path
+buildTargetsOtherAuth st mTp dTp path = do
+  cIosIPad        <- requireConSig mTp "IosIPad" [] st.tyIos dTp path
+  cIosIPhone18Pro <- requireConSig mTp "IosIPhone18Pro" [] st.tyIos dTp path
+  cArm4K          <- requireConSig mTp "Arm64Linux4K" [] st.tyArm dTp path
+  cArm16K         <- requireConSig mTp "Arm64Linux16K" [] st.tyArm dTp path
+  cZen3           <- requireConSig mTp "Zen3" [] st.tyX86 dTp path
+  cZen4           <- requireConSig mTp "Zen4" [] st.tyX86 dTp path
+  cZen5           <- requireConSig mTp "Zen5" [] st.tyX86 dTp path
   Right (MkTargetsOtherAuth cIosIPad cIosIPhone18Pro cArm4K cArm16K cZen3 cZen4 cZen5)
 
-buildGpuAuth : ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
+buildGpuAuth : SpecTyAuth -> ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
                String -> Either FrontErr GpuAuth
-buildGpuAuth mGp dGp path = do
-  cApple10   <- requireCon mGp "Apple10" dGp path
-  cApple11   <- requireCon mGp "Apple11" dGp path
-  cSm100a    <- requireCon mGp "Sm100a" dGp path
-  cSm103a    <- requireCon mGp "Sm103a" dGp path
-  cMetalM2   <- requireCon mGp "MetalM2" dGp path
-  cMetalFam  <- requireCon mGp "MetalFamily" dGp path
-  cPtxSm86   <- requireCon mGp "PtxSm86" dGp path
-  cPtxBW     <- requireCon mGp "PtxBlackwell" dGp path
-  cProfMetal <- requireCon mGp "ProfMetal" dGp path
-  cProfPtx   <- requireCon mGp "ProfPtx" dGp path
+buildGpuAuth st mGp dGp path = do
+  let tc = ArgTyCon
+  cApple10   <- requireConSig mGp "Apple10" [] st.tyApple dGp path
+  cApple11   <- requireConSig mGp "Apple11" [] st.tyApple dGp path
+  cSm100a    <- requireConSig mGp "Sm100a" [] st.tyBW dGp path
+  cSm103a    <- requireConSig mGp "Sm103a" [] st.tyBW dGp path
+  cMetalM2   <- requireConSig mGp "MetalM2" [] st.tyMetal dGp path
+  cMetalFam  <- requireConSig mGp "MetalFamily" [epExp (tc st.tyApple)] st.tyMetal dGp path
+  cPtxSm86   <- requireConSig mGp "PtxSm86" [] st.tyPtx dGp path
+  cPtxBW     <- requireConSig mGp "PtxBlackwell" [epExp (tc st.tyBW)] st.tyPtx dGp path
+  cProfMetal <- requireConSig mGp "ProfMetal" [epExp (tc st.tyMetal)] st.tyGpu dGp path
+  cProfPtx   <- requireConSig mGp "ProfPtx" [epExp (tc st.tyPtx)] st.tyGpu dGp path
   Right (MkGpuAuth cApple10 cApple11 cSm100a cSm103a cMetalM2 cMetalFam cPtxSm86 cPtxBW cProfMetal cProfPtx)
 
-buildSpecBaseAuth : ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
+buildSpecBaseAuth : TyConAuth -> SpecTyAuth -> ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
                     String -> Either FrontErr SpecBaseAuth
-buildSpecBaseAuth mSp dSp path = do
-  cCpuMac    <- requireCon mSp "CpuMac" dSp path
-  cCpuIos    <- requireCon mSp "CpuIos" dSp path
-  cCpuArm64  <- requireCon mSp "CpuArm64" dSp path
-  cCpuX86    <- requireCon mSp "CpuX86" dSp path
-  cCPUArray  <- requireCon mSp "CPUArray" dSp path
-  cCPUMatrix <- requireCon mSp "CPUMatrix" dSp path
-  cRows      <- requireCon mSp "Rows" dSp path
-  cGrid      <- requireCon mSp "Grid" dSp path
+buildSpecBaseAuth tcs st mSp dSp path = do
+  let tc = ArgTyCon
+  cCpuMac    <- requireConSig mSp "CpuMac" [epExp (tc st.tyMac)] st.tyCpu dSp path
+  cCpuIos    <- requireConSig mSp "CpuIos" [epExp (tc st.tyIos)] st.tyCpu dSp path
+  cCpuArm64  <- requireConSig mSp "CpuArm64" [epExp (tc st.tyArm)] st.tyCpu dSp path
+  cCpuX86    <- requireConSig mSp "CpuX86" [epExp (tc st.tyX86)] st.tyCpu dSp path
+  cCPUArray  <- requireConSig mSp "CPUArray" [] st.tyCpuReq dSp path
+  cCPUMatrix <- requireConSig mSp "CPUMatrix" [epExp (tc tcs.tyNat), epExp (tc tcs.tyNat)] st.tyCpuReq dSp path
+  cRows      <- requireConSig mSp "Rows" [epExp (tc st.tyCpu), epExp (tc st.tyCpuReq)] st.tyKO dSp path
+  cGrid      <- requireConSig mSp "Grid" [epExp (tc st.tyGpu), epExp (ArgTyApp1 st.tyPlan), epExp (tc tcs.tyFp)] st.tyKO dSp path
   Right (MkSpecBaseAuth cCpuMac cCpuIos cCpuArm64 cCpuX86 cCPUArray cCPUMatrix cRows cGrid)
 
-buildSpecSchedAuth : ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
+buildSpecSchedAuth : TyConAuth -> SpecTyAuth -> ModuleIdent -> List (gd : GlobalDef ** Declaration world gd) ->
                      String -> Either FrontErr SpecSchedAuth
-buildSpecSchedAuth mSp dSp path = do
-  cTileScalar <- requireCon mSp "TileScalarExact" dSp path
-  cTileSimd   <- requireCon mSp "TileSimdgroupMma" dSp path
-  cTileM4     <- requireCon mSp "TileMetal4Coop" dSp path
-  cTileAmpere <- requireCon mSp "TileAmpereMma" dSp path
-  cTileBW     <- requireCon mSp "TileBlackwellTcgen05" dSp path
-  cTileCpu    <- requireCon mSp "TileCpuRegBlock" dSp path
-  cMkSched    <- requireCon mSp "MkContractionSchedule" dSp path
-  cReqElem    <- requireCon mSp "ReqElement" dSp path
-  cReqWarp    <- requireCon mSp "ReqWarpReduce" dSp path
-  cReqGroup   <- requireCon mSp "ReqGroupReduce" dSp path
-  cReqFixed   <- requireCon mSp "ReqMatrixFixed" dSp path
+buildSpecSchedAuth tcs st mSp dSp path = do
+  let tc = ArgTyCon
+  cTileScalar <- requireConSig mSp "TileScalarExact" [] st.tyTile dSp path
+  cTileSimd   <- requireConSig mSp "TileSimdgroupMma" [] st.tyTile dSp path
+  cTileM4     <- requireConSig mSp "TileMetal4Coop" [] st.tyTile dSp path
+  cTileAmpere <- requireConSig mSp "TileAmpereMma" [] st.tyTile dSp path
+  cTileBW     <- requireConSig mSp "TileBlackwellTcgen05" [] st.tyTile dSp path
+  cTileCpu    <- requireConSig mSp "TileCpuRegBlock" [] st.tyTile dSp path
+  cMkSched    <- requireConSig mSp "MkContractionSchedule"
+    [ epNamed "tileM"              (tc tcs.tyNat)
+    , epNamed "tileN"              (tc tcs.tyNat)
+    , epNamed "tileK"              (tc tcs.tyNat)
+    , epNamed "sgM"                (tc tcs.tyNat)
+    , epNamed "sgN"                (tc tcs.tyNat)
+    , epNamed "threadsX"           (tc tcs.tyNat)
+    , epNamed "threadsY"           (tc tcs.tyNat)
+    , epNamed "stageLhsSmem"       (tc tcs.tyBool)
+    , epNamed "stageRhsSmem"       (tc tcs.tyBool)
+    , epNamed "smemPadElems"       (tc tcs.tyNat)
+    , epNamed "pipelineStages"     (tc tcs.tyNat)
+    , epNamed "useXorSwizzle"      (tc tcs.tyBool)
+    , epNamed "dynamicSharedOptIn" (tc tcs.tyBool)
+    , epNamed "tmemCols"           (tc tcs.tyNat)
+    , epNamed "clusterBlocks"      (tc tcs.tyNat)
+    , epNamed "splitK"             (tc tcs.tyNat)
+    , epNamed "tileKind"           (tc st.tyTile)
+    , epNamed "sharedBytes"        (tc tcs.tyNat)
+    ] st.tySched dSp path
+  cReqElem    <- requireConSig mSp "ReqElement" [epImp (tc st.tyGpu)] st.tyPlan dSp path
+  cReqWarp    <- requireConSig mSp "ReqWarpReduce" [epImp (tc st.tyGpu)] st.tyPlan dSp path
+  cReqGroup   <- requireConSig mSp "ReqGroupReduce" [epImp (tc st.tyGpu), epImp ArgAnyErased] st.tyPlan dSp path
+  cReqFixed   <- requireConSig mSp "ReqMatrixFixed" [epImp (tc st.tyGpu), epExp (tc st.tySched)] st.tyPlan dSp path
   Right (MkSpecSchedAuth cTileScalar cTileSimd cTileM4 cTileAmpere cTileBW cTileCpu cMkSched cReqElem cReqWarp cReqGroup cReqFixed)
 
-||| Resolve and authenticate every constructor, type constructor, and
-||| `fpContractStrict` definition from installed packages in `world`,
-||| optionally pinning specific module digests.
+||| Closed installed-package producer resolver checked once per `CheckedWorld`.
+||| Rejects non-`InPackage` modules, unauthorized packages, root impersonation,
+||| wrong `TyCon` heads, and same-name/same-tag/same-arity constructors whose
+||| field types or named record fields were reordered.
 export
-resolvePinnedKernelEnv : (world : CheckedWorld) ->
-                         (expected : List (List String, Digest)) ->
-                         (path : String) ->
-                         Core (Either FrontErr (KernelEnv world))
-resolvePinnedKernelEnv world expected path = do
+resolveKernelEnv : (world : CheckedWorld) -> (path : String) ->
+                   Core (Either FrontErr (KernelEnv world))
+resolveKernelEnv world path = do
   let compilerPkgs = ["idris-llvm-uop", "idris-llvm-pipeline"]
-      pin = \segs => lookup segs expected
-  Right (mBi, _)   <- pure (findInstalledMod world ["Builtin"] ["prelude"] (pin ["Builtin"]) path)
+  Right (mBi, _)    <- pure (findInstalledMod world ["Builtin"] ["prelude"] Nothing path)
     | Left e => pure (Left e)
-  Right (mPb, _)   <- pure (findInstalledMod world ["Prelude", "Basics"] ["prelude"] (pin ["Prelude", "Basics"]) path)
+  Right (mPb, _)    <- pure (findInstalledMod world ["Prelude", "Basics"] ["prelude"] Nothing path)
     | Left e => pure (Left e)
-  Right (mPt, _)   <- pure (findInstalledMod world ["Prelude", "Types"] ["prelude"] (pin ["Prelude", "Types"]) path)
+  Right (mPt, _)    <- pure (findInstalledMod world ["Prelude", "Types"] ["prelude"] Nothing path)
     | Left e => pure (Left e)
-  Right (mOp, dOpK) <- pure (findInstalledMod world ["UOp", "Op"] compilerPkgs (pin ["UOp", "Op"]) path)
+  Right (mOp, dOpK) <- pure (findInstalledMod world ["UOp", "Op"] compilerPkgs Nothing path)
     | Left e => pure (Left e)
-  Right (mAp, dApK) <- pure (findInstalledMod world ["UOp", "Schedule", "Apply"] compilerPkgs (pin ["UOp", "Schedule", "Apply"]) path)
+  Right (mAp, dApK) <- pure (findInstalledMod world ["UOp", "Schedule", "Apply"] compilerPkgs Nothing path)
     | Left e => pure (Left e)
-  Right (mTp, dTpK) <- pure (findInstalledMod world ["UOp", "TargetProofs"] compilerPkgs (pin ["UOp", "TargetProofs"]) path)
+  Right (mTp, dTpK) <- pure (findInstalledMod world ["UOp", "TargetProofs"] compilerPkgs Nothing path)
     | Left e => pure (Left e)
-  Right (mGp, dGpK) <- pure (findInstalledMod world ["Array", "Gpu"] ["idris-array"] (pin ["Array", "Gpu"]) path)
+  Right (mGp, dGpK) <- pure (findInstalledMod world ["Array", "Gpu"] ["idris-array"] Nothing path)
     | Left e => pure (Left e)
-  Right (mSp, dSpK) <- pure (findInstalledMod world ["UOp", "Schedule", "Spec"] compilerPkgs (pin ["UOp", "Schedule", "Spec"]) path)
+  Right (mSp, dSpK) <- pure (findInstalledMod world ["UOp", "Schedule", "Spec"] compilerPkgs Nothing path)
     | Left e => pure (Left e)
   dBi <- moduleDeclarations world mBi
   dPb <- moduleDeclarations world mPb
@@ -761,15 +940,17 @@ resolvePinnedKernelEnv world expected path = do
   dTp <- moduleDeclarations world mTp
   dGp <- moduleDeclarations world mGp
   dSp <- moduleDeclarations world mSp
-  Right base    <- buildBaseAuth mBi dBi mPb dPb mPt dPt mOp dOp mAp dAp mSp dSp path
+  Right tcs     <- pure (buildTyConAuth mPb dPb mPt dPt mOp dOp mAp dAp path) | Left e => pure (Left e)
+  Right st      <- pure (buildSpecTyAuth mTp dTp mGp dGp mSp dSp path) | Left e => pure (Left e)
+  Right base    <- buildBaseAuth tcs st.tyKO mBi dBi mPb dPb mPt dPt mOp dOp path
     | Left e => pure (Left e)
-  Right appPrec <- pure (buildApplyPrecAuth mAp dAp path) | Left e => pure (Left e)
-  Right appCtor <- pure (buildApplyCtorAuth mAp dAp path) | Left e => pure (Left e)
-  Right tgtMac  <- pure (buildTargetsMacAuth mTp dTp path) | Left e => pure (Left e)
-  Right tgtOth  <- pure (buildTargetsOtherAuth mTp dTp path) | Left e => pure (Left e)
-  Right gpu     <- pure (buildGpuAuth mGp dGp path) | Left e => pure (Left e)
-  Right spcBase <- pure (buildSpecBaseAuth mSp dSp path) | Left e => pure (Left e)
-  Right spcSch  <- pure (buildSpecSchedAuth mSp dSp path) | Left e => pure (Left e)
+  Right appPrec <- pure (buildApplyPrecAuth tcs mAp dAp path) | Left e => pure (Left e)
+  Right appCtor <- pure (buildApplyCtorAuth tcs mAp dAp path) | Left e => pure (Left e)
+  Right tgtMac  <- pure (buildTargetsMacAuth st mTp dTp path) | Left e => pure (Left e)
+  Right tgtOth  <- pure (buildTargetsOtherAuth st mTp dTp path) | Left e => pure (Left e)
+  Right gpu     <- pure (buildGpuAuth st mGp dGp path) | Left e => pure (Left e)
+  Right spcBase <- pure (buildSpecBaseAuth tcs st mSp dSp path) | Left e => pure (Left e)
+  Right spcSch  <- pure (buildSpecSchedAuth tcs st mSp dSp path) | Left e => pure (Left e)
   let digests = [ ("UOp.Op", dOpK)
                 , ("UOp.Schedule.Apply", dApK)
                 , ("UOp.TargetProofs", dTpK)
@@ -777,12 +958,6 @@ resolvePinnedKernelEnv world expected path = do
                 , ("UOp.Schedule.Spec", dSpK)
                 ]
   pure (Right (MkKernelEnv (MkAuthTable digests base appPrec appCtor tgtMac tgtOth gpu spcBase spcSch)))
-
-||| Default installed-package producer resolver checked once per `CheckedWorld`.
-export
-resolveKernelEnv : (world : CheckedWorld) -> (path : String) ->
-                   Core (Either FrontErr (KernelEnv world))
-resolveKernelEnv world path = resolvePinnedKernelEnv world [] path
 
 -- Exact flat structural equality helpers for KernelConstruction / KernelOrder.
 -- Avoids large nested-tuple DecEq searches during elaboration.
@@ -934,18 +1109,27 @@ decEqCpuRequest (CPUMatrix m1 n1) (CPUMatrix m2 n2) = case dec2 (decEq m1 m2) (d
 decEqCpuRequest CPUArray        (CPUMatrix _ _) = No (\case Refl impossible)
 decEqCpuRequest (CPUMatrix _ _) CPUArray        = No (\case Refl impossible)
 
-tileKindInj : (x, y : ContractionTileKind) -> tileKindCode x = tileKindCode y -> x = y
+tkCode : ContractionTileKind -> Bits8
+tkCode TileScalarExact      = 0
+tkCode TileSimdgroupMma     = 1
+tkCode TileMetal4Coop       = 2
+tkCode TileAmpereMma        = 3
+tkCode TileBlackwellTcgen05 = 4
+tkCode TileCpuRegBlock      = 6
+
+tileKindInj : (x, y : ContractionTileKind) -> tkCode x = tkCode y -> x = y
 tileKindInj TileScalarExact      TileScalarExact      Refl = Refl
 tileKindInj TileSimdgroupMma     TileSimdgroupMma     Refl = Refl
 tileKindInj TileMetal4Coop       TileMetal4Coop       Refl = Refl
 tileKindInj TileAmpereMma        TileAmpereMma        Refl = Refl
 tileKindInj TileBlackwellTcgen05 TileBlackwellTcgen05 Refl = Refl
 tileKindInj TileCpuRegBlock      TileCpuRegBlock      Refl = Refl
+tileKindInj _ _ _ impossible
 
 decEqTileKind : (a, b : ContractionTileKind) -> Dec (a = b)
-decEqTileKind a b = case decEq (tileKindCode a) (tileKindCode b) of
+decEqTileKind a b = case decEq (tkCode a) (tkCode b) of
   Yes eq => Yes (tileKindInj a b eq)
-  No h   => No (\eq => h (cong tileKindCode eq))
+  No h   => No (\eq => h (cong tkCode eq))
 
 decEqContractionSchedule : (a, b : ContractionSchedule) -> Dec (a = b)
 decEqContractionSchedule
@@ -1242,7 +1426,6 @@ namespace Lower
 
   ||| Construction- and origin-indexed kernel admission covering all 4 closed
   ||| `KernelConstruction` constructors. Requires a sealed `KernelOrigin`.
-  export
   admitKernel : (world : CheckedWorld) ->
                 {0 gd : GlobalDef} ->
                 (0 owner : Declaration world gd) ->
@@ -1271,7 +1454,6 @@ namespace Lower
   ||| `KernelEnv` and `TreeOf source rawTree`. Fixes the site strictly to
   ||| `kernelSiteOf owner` (no caller-supplied ordinal) and captures
   ||| extraction equality in a single pass.
-  export
   deriveKernelOriginFromTree :
     (world : CheckedWorld) ->
     (env : KernelEnv world) ->
@@ -1311,7 +1493,6 @@ namespace Lower
 
   ||| Derive a sealed `KernelOrigin` reusing a `KernelEnv` resolved once per
   ||| `CheckedWorld`.
-  export
   deriveKernelOriginWithEnv :
     (world : CheckedWorld) ->
     (env : KernelEnv world) ->
@@ -1339,7 +1520,6 @@ namespace Lower
 
   ||| Sole Core issuer deriving a sealed `KernelOrigin` from installed-package
   ||| producers in `world` and the actual `PMDef _ [] source` body.
-  export
   deriveKernelOrigin :
     (world : CheckedWorld) ->
     {0 gd : GlobalDef} ->
