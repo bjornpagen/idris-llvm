@@ -989,7 +989,7 @@ mutual
                        then failEv "cyclic type alias argument"
                        else bindL (stepAppliedAliasW arg) $ \case
                          AliasReduced _ _ arg' innerStep =>
-                           let (reduced ** lifted) = stepAliasArg fdecl args hd idx arg' atIdx innerStep
+                           let (reduced ** lifted) = stepAliasArg fDom fdecl args hd idx arg' atIdx innerStep
                            in bindL (certifyField bMap seen (key :: seenAliases) reg tbl fc pos reduced fTy) $ \innerEv =>
                                 ok (FieldFuncAlias lifted innerEv)
                          _ => failEv "stuck type alias argument"

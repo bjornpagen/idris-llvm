@@ -870,12 +870,20 @@ exactRefersToEq (Just xs) (Just ys) = do
       pure ((fn, b) :: tl)
 exactRefersToEq _ _ = pure False
 
+natSetEq : NatSet -> NatSet -> Bool
+natSetEq a b = NatSet.toList a == NatSet.toList b
+
+maybeNatSetEq : Maybe NatSet -> Maybe NatSet -> Bool
+maybeNatSetEq Nothing Nothing = True
+maybeNatSetEq (Just a) (Just b) = natSetEq a b
+maybeNatSetEq _ _ = False
+
 sameDefForTotality : {auto c : Ref Ctxt Defs} -> Def -> Def -> Core Bool
 sameDefForTotality (PMDef _ args1 body1) (PMDef _ args2 body2) =
   if length args1 /= length args2 then pure False
   else walkTree body1 (\l1, t1 => walkTree body2 (\l2, t2 => exactTreeEq l1 l2 t1 t2))
 sameDefForTotality (TCon a1 p1 d1 fl1 m1 dc1 md1) (TCon a2 p2 d2 fl2 m2 dc2 md2) =
-  if a1 /= a2 || p1 /= p2 || d1 /= d2 || fl1.external /= fl2.external || md1 /= md2
+  if a1 /= a2 || not (natSetEq p1 p2) || not (natSetEq d1 d2) || fl1.external /= fl2.external || not (maybeNatSetEq md1 md2)
     then pure False
     else do
       fm1 <- normNames m1
@@ -907,7 +915,7 @@ sameCheckedDeclForTotality snapDecl snapGd liveGd = do
                 _ => True
   if not (exactNameEq sn ln && modOk && liveGd.location == snapGd.location &&
           not liveGd.isEscapeHatch && not snapGd.isEscapeHatch &&
-          liveGd.eraseArgs == snapGd.eraseArgs && liveGd.multiplicity == snapGd.multiplicity &&
+          natSetEq liveGd.eraseArgs snapGd.eraseArgs && liveGd.multiplicity == snapGd.multiplicity &&
           exactCoveringEq liveGd.totality.isCovering snapGd.totality.isCovering)
     then pure False
     else do
@@ -1415,14 +1423,14 @@ replaceAtList (S k) x (y :: xs) = y :: replaceAtList k x xs
 ||| Lift a single-step reduction of one argument at index `idx` into a reduction
 ||| of the enclosing applied type alias without losing its checked head or spine.
 export
-stepAliasArg : {0 w : CheckedWorld} -> {0 fDom : ClosedTerm} -> {0 fgd : GlobalDef} ->
+stepAliasArg : {0 w : CheckedWorld} -> (fDom : ClosedTerm) -> {0 fgd : GlobalDef} ->
                (fdecl : Declaration w fgd) -> (args : List ClosedTerm) ->
                (hd : HeadDecl w fDom args fdecl) ->
                (idx : Nat) -> {0 arg : ClosedTerm} -> (arg' : ClosedTerm) ->
                (0 atIdx : getAt idx args = Just arg) ->
                AliasStep w arg arg' ->
                (reduced : ClosedTerm ** AliasStep w fDom reduced)
-stepAliasArg fdecl args hd idx arg' atIdx inner =
+stepAliasArg fDom fdecl args hd idx arg' atIdx inner =
   let fc = case stripWrap fDom of
              App f _ _ => f
              _ => EmptyFC
@@ -1502,7 +1510,8 @@ mutual
                   Leaves t -> LocalEnv vars -> List ClosedTerm -> CaseTree' t vars ->
                   Core AliasWalkOut
   walkAliasTree leaf env extra (STerm _ rhs) = do
-    rhsTm <- leafTerm leaf rhs >>= toFullNames
+    rawRhs <- leafTerm leaf rhs
+    rhsTm <- toFullNames (replace {p = Term} (appendNilRightNeutral vars) rawRhs)
     let inst = closeUnderEnv (\_, v => staticValTerm v) env rhsTm
         out = apply EmptyFC inst extra
     pure (AWLeaves [out])
@@ -1562,11 +1571,11 @@ mutual
       _ => pure (AWInvalid "non-static alias scrutinee")
 
 checkGetAt : (idx : Nat) -> (xs : List a) -> Maybe (v : a ** getAt idx xs = Just v)
-checkGetAt Z (x :: _) = Just (x ** Refl)
-checkGetAt (S k) (_ :: xs) = case checkGetAt k xs of
-  Just (v ** eq) => Just (v ** eq)
-  Nothing => Nothing
-checkGetAt _ [] = Nothing
+checkGetAt idx xs = go (getAt idx xs) Refl
+  where
+    go : (r : Maybe a) -> (0 eq : getAt idx xs = r) -> Maybe (v : a ** getAt idx xs = Just v)
+    go (Just v) eq = Just (v ** eq)
+    go Nothing  _  = Nothing
 
 ||| Total single-step evaluator for an applied type alias strictly in `CheckedWorld w`.
 ||| Preserves the full application spine, enforces structural progress, and returns
