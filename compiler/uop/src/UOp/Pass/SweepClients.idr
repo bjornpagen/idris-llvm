@@ -16,6 +16,7 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Pass
 import UOp.Pass.Layout
+import UOp.Pass.OptNotes
 import UOp.Proofs.Eval
 import UOp.Proofs.Pass.Sweep
 import UOp.Typed
@@ -134,8 +135,101 @@ failing "Mismatch between"
   movedEdit edit = edit
 
 failing "Pipeline.Begin is private"
-  forgedBegin : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (m : VerifiedModule PhPostArrays imports) -> Start SimplifyAt (hw, ()) m
-  forgedBegin m = Pipeline.Begin SimplifyAt (hw, ()) m
+  forgedBegin : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : SourceGraph hw imports) ->
+                (cfg : OptNotesConfig) -> (m : VerifiedModule PhPostArrays imports) ->
+                (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m.mod) ->
+                (0 linked : LinkedProof PhPostArrays imports m.mod) ->
+                Start src SimplifyAt (hw, cfg) m m.mod
+  forgedBegin src cfg m prev linked = Pipeline.Begin m prev linked
+
+-- HQ 16:02 UTC Stage-entry `Start` positive & negative controls
+sameWorldStartOk : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : SourceGraph hw imports) ->
+                   (cfg : OptNotesConfig) -> (m : VerifiedModule PhPostArrays imports) ->
+                   (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m.mod) ->
+                   (0 linked : LinkedProof PhPostArrays imports m.mod) ->
+                   Taken m
+sameWorldStartOk src cfg m prev linked =
+  takeInput (enterStage (AtSimplify hw cfg) m prev linked) id
+
+memoryPlanStartOk : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : SourceGraph hw imports) ->
+                    (cfg : OptNotesConfig) -> (protect : FnId -> Bool) ->
+                    (lay : LayoutTable) -> (plan : LayoutPlan lay) ->
+                    (0 exact : buildLayoutPlan lay = Right plan) ->
+                    (x : a) -> {0 before : UIRModule} ->
+                    (0 prev : Revision src Nothing (Just lay) PhPreDefunc PhPostArrays src.input.mod before) ->
+                    (0 linked : LinkedProof PhPostArrays imports before) ->
+                    Start src MemoryAt (cfg, protect, lay) x before
+memoryPlanStartOk src cfg protect lay plan exact x prev linked =
+  enterStage (AtMemory cfg protect lay plan exact) x prev linked
+
+failing "Mismatch between"
+  startWrongSourceRejected : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
+                             (0 srcA, srcB : SourceGraph hw imports) ->
+                             (cfg : OptNotesConfig) -> (m : VerifiedModule PhPostArrays imports) ->
+                             Start srcA SimplifyAt (hw, cfg) m m.mod ->
+                             Start srcB SimplifyAt (hw, cfg) m m.mod
+  startWrongSourceRejected _ _ _ _ job = job
+
+failing "Mismatch between"
+  startWrongBeforeRejected : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
+                             (0 src : SourceGraph hw imports) ->
+                             (cfg : OptNotesConfig) -> (m1, m2 : VerifiedModule PhPostArrays imports) ->
+                             (0 prev1 : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m1.mod) ->
+                             (0 linked1 : LinkedProof PhPostArrays imports m1.mod) ->
+                             Start src SimplifyAt (hw, cfg) m2 m2.mod
+  startWrongBeforeRejected _ cfg _ m2 prev1 linked1 =
+    enterStage (AtSimplify hw cfg) m2 prev1 linked1
+
+failing "Mismatch between"
+  startWrongChipRejected : {0 hw1, hw2 : HwTarget} -> {0 imports : RustRegistry} ->
+                           (0 src : SourceGraph hw1 imports) ->
+                           (cfg : OptNotesConfig) -> (m : VerifiedModule PhPostArrays imports) ->
+                           (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m.mod) ->
+                           (0 linked : LinkedProof PhPostArrays imports m.mod) ->
+                           Start src SimplifyAt (hw2, cfg) m m.mod
+  startWrongChipRejected _ cfg m prev linked =
+    enterStage (AtSimplify hw2 cfg) m prev linked
+
+failing "Mismatch between"
+  startStaleLayoutRejected : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
+                             (0 src : SourceGraph hw imports) ->
+                             (cfg : OptNotesConfig) -> (protect : FnId -> Bool) ->
+                             (layA, layB : LayoutTable) -> (planB : LayoutPlan layB) ->
+                             (0 exactB : buildLayoutPlan layB = Right planB) ->
+                             (x : a) -> {0 before : UIRModule} ->
+                             (0 prevA : Revision src Nothing (Just layA) PhPreDefunc PhPostArrays src.input.mod before) ->
+                             (0 linked : LinkedProof PhPostArrays imports before) ->
+                             Start src MemoryAt (cfg, protect, layB) x before
+  startStaleLayoutRejected _ cfg protect _ layB planB exactB x prevA linked =
+    enterStage (AtMemory cfg protect layB planB exactB) x prevA linked
+
+failing "Mismatch between"
+  startWrongPhaseRejected : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
+                            (0 src : SourceGraph hw imports) ->
+                            (cfg : OptNotesConfig) -> (m : VerifiedModule PhPostArrays imports) ->
+                            (0 prevDefunc : Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod m.mod) ->
+                            (0 linked : LinkedProof PhPostArrays imports m.mod) ->
+                            Start src SimplifyAt (hw, cfg) m m.mod
+  startWrongPhaseRejected _ cfg m prevDefunc linked =
+    enterStage (AtSimplify hw cfg) m prevDefunc linked
+
+failing "Mismatch between"
+  startWrongRegistryRejected : {0 hw : HwTarget} -> {0 reg1, reg2 : RustRegistry} ->
+                               (0 src : SourceGraph hw reg1) ->
+                               (m : UIRModule) ->
+                               (0 prev : Revision src Nothing Nothing PhPreDefunc PhPostArrays src.input.mod m) ->
+                               (0 linked : LinkedProof PhPostArrays reg1 m) ->
+                               Start src PromoteAt reg2 m m
+  startWrongRegistryRejected _ m prev linked =
+    enterStage (AtPromote reg2) m prev linked
+
+failing
+  startDoubleConsumeRejected : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
+                               (0 src : SourceGraph hw imports) ->
+                               (cfg : OptNotesConfig) -> (m : VerifiedModule PhPostArrays imports) ->
+                               (1 job : Start src SimplifyAt (hw, cfg) m m.mod) ->
+                               (Taken m, Taken m)
+  startDoubleConsumeRejected _ _ _ job = (takeInput job id, takeInput job id)
 failing "Closed is private"; forgedClosed : let _ = Closed in ()
 failing "Head is private"; forgedHead : let _ = Head in ()
 failing "PullStep is private"; forgedPullStep : let _ = PullStep in ()

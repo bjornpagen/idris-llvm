@@ -852,7 +852,7 @@ export
 export
 simplifyAfterArrays : (hw : HwTarget) -> (0 origin : SourceGraph hw imports) -> (cfg : OptNotesConfig) ->
                       {0 source : VerifiedModule PhPostArrays imports} ->
-                      (1 job : Pipeline.Start SimplifyAt (hw, cfg) source) ->
+                      (1 job : Pipeline.Start origin SimplifyAt (hw, cfg) source source.mod) ->
                       Either RewriteError
                         (Change {a=Simplified hw cfg source.mod} origin Nothing Nothing PhPostArrays PhPostArrays source.mod (.simplified))
 simplifyAfterArrays hw origin cfg job = takeInput job $ \(Given input) => runST $ \s => do

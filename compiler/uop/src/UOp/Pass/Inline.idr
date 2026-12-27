@@ -1013,7 +1013,7 @@ export (.inlinedNotes) : Inlined imports input -> List OptNote
 export
 runInlining : (0 src : SourceGraph hw reg) -> (cfg : OptNotesConfig) -> (imports : RustRegistry) ->
               {auto 0 same : reg = imports} -> {0 p : Program PhPostDefunc imports} ->
-              (1 job : Pipeline.Start StartInline cfg p) ->
+              (1 job : Pipeline.Start src StartInline cfg p (programModule p)) ->
               (0 ok : LinkedProof PhPostDefunc imports (programModule p)) ->
               Either InlineFailure (Change {a=Inlined imports p} src Nothing Nothing PhPostDefunc PhPostDefunc
                 (programModule p) (\result => fst result.inlinedModule))

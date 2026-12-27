@@ -155,7 +155,7 @@ rebind f g = case sameSignatureDec g f of
 
 export
 optimizeTransitions : (0 src : SourceGraph hw imports) -> {0 v : VerifiedModule PhPostDefunc imports} ->
-  (1 job : Pipeline.Start TransitionsAt () v) -> Either VerifyError (Change {a=BodyRevision (\_ => ()) v.mod.fns}
+  (1 job : Pipeline.Start src TransitionsAt () v v.mod) -> Either VerifyError (Change {a=BodyRevision (\_ => ()) v.mod.fns}
     src Nothing Nothing PhPostDefunc PhPostDefunc v.mod (revisedModule v.mod))
 optimizeTransitions src job = takeInput job (\(Given (MkVerifiedModule m@(MkUIRModule _ _ _ _ fs) linked)) => do
   let (cap, rows) = foldl (indexWorker m.roots) (1, []) m.fns

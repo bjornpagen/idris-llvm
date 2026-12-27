@@ -325,7 +325,7 @@ unbox place sums stats deltas f = go f.nodes False f
 
 export
 runSoAUnbox : (0 src : SourceGraph hw imports) -> {0 m : VerifiedModule PhPostDefunc imports} ->
-              (1 job : Pipeline.Start ColumnsAt () m) ->
+              (1 job : Pipeline.Start src ColumnsAt () m m.mod) ->
               Change {a=Unboxed m} src Nothing Nothing PhPostDefunc PhPostDefunc m.mod SoAUnbox.unboxedModule
 runSoAUnbox {hw} src job = takeInput job (\(Given checked) => runST (\s => do
   stats <- newSTRef {s} zeroSoAStats
