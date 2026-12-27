@@ -410,7 +410,7 @@ evalClosure : {auto c : Ref Ctxt Defs} ->
               {0 free : Scope} -> Defs -> Closure free -> Core (NF free)
 evalClosure = evalClosureWith ReturnsEvery
 
-||| A closure evaluated with only `alwaysReduce` definitions visible (zero `clearDefs` copy).
+||| A closure evaluated with only `alwaysReduce` definitions visible, without copying the context.
 export
 evalClosureCleared : {auto c : Ref Ctxt Defs} ->
                      {0 free : Scope} -> Defs -> Closure free -> Core (NF free)

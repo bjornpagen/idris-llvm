@@ -564,36 +564,19 @@ prefixes = fromList
     . fixities
 
 HasNames IFaceInfo where
-  full gam iface
-      = do -- coreLift $ printLn (iconstructor iface)
-           -- coreLift $ printLn (methods iface)
-           pure iface
-
-  resolved gam iface = pure iface
+  onNames _ _ = pure
 
 HasNames a => HasNames (ANameMap a) where
-  full gam nmap
-      = insertAll empty (toList nmap)
+  onNames to gam nmap = insertAll empty (toList nmap)
     where
       insertAll : ANameMap a -> List (Name, a) -> Core (ANameMap a)
       insertAll ms [] = pure ms
       insertAll ms ((k, v) :: ns)
-          = insertAll (addName !(full gam k) !(full gam v) ms) ns
-
-  resolved gam nmap
-      = insertAll empty (toList nmap)
-    where
-      insertAll : ANameMap a -> List (Name, a) -> Core (ANameMap a)
-      insertAll ms [] = pure ms
-      insertAll ms ((k, v) :: ns)
-          = insertAll (addName !(resolved gam k) !(resolved gam v) ms) ns
+          = insertAll (addName !(onNames to gam k) !(onNames to gam v) ms) ns
 
 export
 HasNames SyntaxInfo where
-  full gam syn
-      = pure $ { ifaces := !(full gam (ifaces syn)) } syn
-  resolved gam syn
-      = pure $ { ifaces := !(resolved gam (ifaces syn)) } syn
+  onNames to gam syn = pure $ { ifaces := !(onNames to gam (ifaces syn)) } syn
 
 export
 initSyntax : SyntaxInfo

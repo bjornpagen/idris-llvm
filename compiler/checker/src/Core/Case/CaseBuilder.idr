@@ -72,13 +72,9 @@ data ArgType : Scoped where
          -- arg's type is not yet known due to a previously stuck argument
 
 HasNames (ArgType vars) where
-  full gam (Known c ty) = Known c <$> full gam ty
-  full gam (Stuck ty) = Stuck <$> full gam ty
-  full gam Unknown = pure Unknown
-
-  resolved gam (Known c ty) = Known c <$> resolved gam ty
-  resolved gam (Stuck ty) = Stuck <$> resolved gam ty
-  resolved gam Unknown = pure Unknown
+  onNames to gam (Known c ty) = Known c <$> onNames to gam ty
+  onNames to gam (Stuck ty) = Stuck <$> onNames to gam ty
+  onNames _ _ Unknown = pure Unknown
 
 record PatInfo (pvar : Name) (vars : Scope) where
   constructor MkInfo
@@ -94,15 +90,8 @@ record PatInfo (pvar : Name) (vars : Scope) where
   unified : Unified
 
 HasNames (PatInfo n vars) where
-  full gam (MkInfo pat loc argType unified)
-     = do pat <- full gam pat
-          argType <- full gam argType
-          pure $ MkInfo pat loc argType unified
-
-  resolved gam (MkInfo pat loc argType unified)
-     = do pat <- resolved gam pat
-          argType <- resolved gam argType
-          pure $ MkInfo pat loc argType unified
+  onNames to gam (MkInfo pat loc argType unified)
+     = (\p, t => MkInfo p loc t unified) <$> onNames to gam pat <*> onNames to gam argType
 
 {-
 NamedPats is a list of patterns on the LHS of a clause. Each entry in
@@ -225,11 +214,8 @@ dropPat {idx = Z} First (x :: xs) = xs
 dropPat {idx = S k} (Later p) (x :: xs) = x :: dropPat p xs
 
 HasNames (NamedPats todo vars) where
-  full gam [] = pure []
-  full gam (x::xs) = [| (::) (full gam x) (full gam xs) |]
-
-  resolved gam [] = pure []
-  resolved gam (x::xs) = [| (::) (resolved gam x) (resolved gam xs) |]
+  onNames _ _ [] = pure []
+  onNames to gam (x :: xs) = [| (::) (onNames to gam x) (onNames to gam xs) |]
 
 Weaken ArgType where
   weakenNs s (Known c ty) = Known c (weakenNs s ty)
@@ -279,11 +265,8 @@ getNPs : PatClause todo vars -> NamedPats todo vars
 getNPs (MkPatClause _ lhs pid rhs) = lhs
 
 HasNames (PatClause todo vars) where
-  full gam (MkPatClause ns nps i rhs)
-     = [| MkPatClause (traverse (full gam) ns) (full gam nps) (pure i) (full gam rhs) |]
-
-  resolved gam (MkPatClause ns nps i rhs)
-     = [| MkPatClause (traverse (resolved gam) ns) (resolved gam nps) (pure i) (resolved gam rhs) |]
+  onNames to gam (MkPatClause ns nps i rhs)
+     = [| MkPatClause (traverse (onNames to gam) ns) (onNames to gam nps) (pure i) (onNames to gam rhs) |]
 
 -- Whether a pattern is one a tree can split on: a constructor only where it
 -- has all its arguments.
