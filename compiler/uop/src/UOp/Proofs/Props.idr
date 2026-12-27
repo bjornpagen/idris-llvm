@@ -221,8 +221,7 @@ public export
 0 nodeCastAgreesWithGuard :
   (nd : UOpNode) -> (op : CastOp) -> (0 iEq : nd.instr = InstCast op) ->
   nodeProps nd = aluProps (castNeedsGuard op nd.ty)
-nodeCastAgreesWithGuard (MkUOpNode nid ty home src ins) op iEq =
-  case iEq of Refl => castGuardRowEq op ty
+nodeCastAgreesWithGuard nd op iEq = rewrite iEq in castGuardRowEq op nd.ty
 
 public export
 0 nodeMustKeepCoversInstr : (nd : UOpNode) -> instrMustKeep nd.instr = True -> nodeMustKeep nd = True

@@ -1670,40 +1670,42 @@ data SlotTransfer = MoveSlot | RetainSlot
 -- owns its elements independently of how its address is passed around.
 -- Exhaustive over all 27 `Ty` constructors so new linear capabilities can
 -- never fail open into a slot.
-public export
-slotElementOk : SlotTransfer -> Ty -> Bool
-slotElementOk _          TUnit         = True
-slotElementOk _          TBool         = True
-slotElementOk _          (TInt _ _)    = True
-slotElementOk _          TF64          = True
-slotElementOk _          TChar         = True
-slotElementOk _          TBig          = True
-slotElementOk _          TStr          = True
-slotElementOk MoveSlot   TBuilder      = True
-slotElementOk RetainSlot TBuilder      = False
-slotElementOk _          (TSum _)      = True
-slotElementOk mode       (TProd ts)    = fields ts
-  where
-    fields : List Ty -> Bool
-    fields []          = True
-    fields (t :: rest) = slotElementOk mode t && fields rest
-slotElementOk _          (TArray _ t)  = slotElementOk MoveSlot t
-slotElementOk _          (TLArray _ t) = slotElementOk MoveSlot t
-slotElementOk _          TBuffer       = True
-slotElementOk _          (TIORef t)    = slotElementOk RetainSlot t
-slotElementOk _          (TIOArray t)  = slotElementOk MoveSlot t
-slotElementOk _          (TClosure _)  = True
-slotElementOk _          (TMemo t)     = slotElementOk RetainSlot t
-slotElementOk _          (THolePtr _)  = False
-slotElementOk _          TReuseTok     = False
-slotElementOk _          TF32          = True
-slotElementOk _          TF16          = True
-slotElementOk _          TBF16         = True
-slotElementOk _          TF8E4M3       = True
-slotElementOk _          TF8E5M2       = True
-slotElementOk _          (TPacked4 _)  = True
-slotElementOk _          (TVec lanes t) = lanes > 0 && isPrimScalarTy t
-slotElementOk _          (TFin b)       = isValidFinBound b
+mutual
+  public export
+  slotElementOk : SlotTransfer -> Ty -> Bool
+  slotElementOk _          TUnit         = True
+  slotElementOk _          TBool         = True
+  slotElementOk _          (TInt _ _)    = True
+  slotElementOk _          TF64          = True
+  slotElementOk _          TChar         = True
+  slotElementOk _          TBig          = True
+  slotElementOk _          TStr          = True
+  slotElementOk MoveSlot   TBuilder      = True
+  slotElementOk RetainSlot TBuilder      = False
+  slotElementOk _          (TSum _)      = True
+  slotElementOk mode       (TProd ts)    = slotElementOkList mode ts
+  slotElementOk _          (TArray _ t)  = slotElementOk MoveSlot t
+  slotElementOk _          (TLArray _ t) = slotElementOk MoveSlot t
+  slotElementOk _          TBuffer       = True
+  slotElementOk _          (TIORef t)    = slotElementOk RetainSlot t
+  slotElementOk _          (TIOArray t)  = slotElementOk MoveSlot t
+  slotElementOk _          (TClosure _)  = True
+  slotElementOk _          (TMemo t)     = slotElementOk RetainSlot t
+  slotElementOk _          (THolePtr _)  = False
+  slotElementOk _          TReuseTok     = False
+  slotElementOk _          TF32          = True
+  slotElementOk _          TF16          = True
+  slotElementOk _          TBF16         = True
+  slotElementOk _          TF8E4M3       = True
+  slotElementOk _          TF8E5M2       = True
+  slotElementOk _          (TPacked4 _)  = True
+  slotElementOk _          (TVec lanes t) = lanes > 0 && isPrimScalarTy t
+  slotElementOk _          (TFin b)       = isValidFinBound b
+
+  public export
+  slotElementOkList : SlotTransfer -> List Ty -> Bool
+  slotElementOkList _    []          = True
+  slotElementOkList mode (t :: rest) = slotElementOk mode t && slotElementOkList mode rest
 
 -- A count alone can create only zero-initialized plain data. Handles,
 -- managed owners and transient capabilities require a real producer.

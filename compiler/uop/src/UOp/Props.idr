@@ -188,11 +188,15 @@ public export
 nodeIsFinNarrow : UOpNode -> Bool
 nodeIsFinNarrow nd = instrIsFinNarrow nd.instr nd.ty
 
+public export
+nodePropsAt : Instruction -> Ty -> InstrProps
+nodePropsAt ins t = if instrIsFinNarrow ins t then aluProps True else instrProps ins
+
 ||| Single-source node-level intrinsic properties, refining `instrProps`
 ||| with result-type-dependent domain guards (`CTUIntFin` into `TFin`).
 public export
 nodeProps : UOpNode -> InstrProps
-nodeProps nd = if nodeIsFinNarrow nd then aluProps True else instrProps nd.instr
+nodeProps nd = nodePropsAt nd.instr nd.ty
 
 public export nodeMustKeep : UOpNode -> Bool
 nodeMustKeep nd = (nodeProps nd).mustKeep

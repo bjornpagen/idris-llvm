@@ -423,27 +423,29 @@ data CanBitcast : Ty -> Ty -> Type where
 
 ||| Whether values of a type require Perceus RC ownership tracking (heap-counted
 ||| or linear resource values that cannot be silently dropped or duplicated).
-public export
-isManagedTy : Ty -> Bool
-isManagedTy TUnit        = False
-isManagedTy TBool        = False
-isManagedTy (TInt _ _)   = False
-isManagedTy TF64         = False
-isManagedTy TF32         = False
-isManagedTy TF16         = False
-isManagedTy TBF16        = False
-isManagedTy TF8E4M3      = False
-isManagedTy TF8E5M2      = False
-isManagedTy (TPacked4 _) = False
-isManagedTy (TVec _ a)   = isManagedTy a
-isManagedTy TChar        = False
-isManagedTy (TFin _)     = False
-isManagedTy (TProd ts)   = managedList ts
-  where
-    managedList : List Ty -> Bool
-    managedList []          = False
-    managedList (t :: rest) = isManagedTy t || managedList rest
-isManagedTy _            = True
+mutual
+  public export
+  isManagedTy : Ty -> Bool
+  isManagedTy TUnit        = False
+  isManagedTy TBool        = False
+  isManagedTy (TInt _ _)   = False
+  isManagedTy TF64         = False
+  isManagedTy TF32         = False
+  isManagedTy TF16         = False
+  isManagedTy TBF16        = False
+  isManagedTy TF8E4M3      = False
+  isManagedTy TF8E5M2      = False
+  isManagedTy (TPacked4 _) = False
+  isManagedTy (TVec _ a)   = isManagedTy a
+  isManagedTy TChar        = False
+  isManagedTy (TFin _)     = False
+  isManagedTy (TProd ts)   = isManagedTyList ts
+  isManagedTy _            = True
+
+  public export
+  isManagedTyList : List Ty -> Bool
+  isManagedTyList []          = False
+  isManagedTyList (t :: rest) = isManagedTy t || isManagedTyList rest
 
 ||| An unboxed word can still carry a single-use ownership obligation.
 public export
@@ -454,20 +456,22 @@ isUnboxedScalar TReuseTok    = True
 isUnboxedScalar (TProd _)    = False
 isUnboxedScalar t            = not (isManagedTy t)
 
-public export
-isStrictlyLinearTy : Ty -> Bool
-isStrictlyLinearTy TReuseTok    = True
-isStrictlyLinearTy (THolePtr _) = True
-isStrictlyLinearTy TBuilder     = True
-isStrictlyLinearTy (TVec _ a)   = isStrictlyLinearTy a
--- Copying an inline product copies each field. Copying a counted address
--- only retains the owner of its contents.
-isStrictlyLinearTy (TProd ts) = linear ts
-  where
-    linear : List Ty -> Bool
-    linear [] = False
-    linear (t :: rest) = isStrictlyLinearTy t || linear rest
-isStrictlyLinearTy _            = False
+mutual
+  public export
+  isStrictlyLinearTy : Ty -> Bool
+  isStrictlyLinearTy TReuseTok    = True
+  isStrictlyLinearTy (THolePtr _) = True
+  isStrictlyLinearTy TBuilder     = True
+  isStrictlyLinearTy (TVec _ a)   = isStrictlyLinearTy a
+  -- Copying an inline product copies each field. Copying a counted address
+  -- only retains the owner of its contents.
+  isStrictlyLinearTy (TProd ts)   = isStrictlyLinearTyList ts
+  isStrictlyLinearTy _            = False
+
+  public export
+  isStrictlyLinearTyList : List Ty -> Bool
+  isStrictlyLinearTyList []          = False
+  isStrictlyLinearTyList (t :: rest) = isStrictlyLinearTy t || isStrictlyLinearTyList rest
 
 -- Niche decoding
 

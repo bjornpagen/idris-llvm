@@ -354,10 +354,14 @@ LinearTyLaws t =
   {0 a : Type} -> (v : Nat -> a -> Maybe a) -> (acc : a) -> inspectTy k v t acc = Nothing
 handleInspectNone fL _ LocalOnly    _            v acc = fL v acc
 handleInspectNone _ fP PromisedCell _            v acc = fP v acc
-handleInspectNone _ _  (Undeclared _) (Left eq)  _ _   = absurd eq
-handleInspectNone _ _  (Undeclared _) (Right eq) _ _   = absurd eq
-handleInspectNone _ _  (FirstOrder _) (Left eq)  _ _   = absurd eq
-handleInspectNone _ _  (FirstOrder _) (Right eq) _ _   = absurd eq
+handleInspectNone _ _  (Undeclared _) (Left Refl)  _ _ impossible
+handleInspectNone _ _  (Undeclared _) (Right Refl) _ _ impossible
+handleInspectNone _ _  (FirstOrder _) (Left Refl)  _ _ impossible
+handleInspectNone _ _  (FirstOrder _) (Right Refl) _ _ impossible
+
+0 bindNothing : (m : Maybe a) -> ((x : a) -> f x = Nothing) -> (m >>= f) = Nothing
+bindNothing Nothing  _ = Refl
+bindNothing (Just x) g = g x
 
 mutual
   0 strictlyLinearLaws : (t : Ty) -> isStrictlyLinearTy t = True -> LinearTyLaws t
@@ -369,7 +373,8 @@ mutual
     (Refl, Refl, handleInspectNone (\_, _ => Refl) (\_, _ => Refl))
   strictlyLinearLaws (TVec lanes a) h =
     let (mg, _, insp) = strictlyLinearLaws a h
-    in (mg, vecRetainRejectsLinear lanes a h, \k, kp, v, acc => insp k kp v acc)
+    in (mg, vecRetainRejectsLinear lanes a h,
+        handleInspectNone (insp LocalOnly (Left Refl)) (insp PromisedCell (Right Refl)))
   strictlyLinearLaws (TProd ts) h = strictlyLinearLawsProd ts h
   strictlyLinearLaws TUnit h = absurd h
   strictlyLinearLaws TBool h = absurd h
@@ -406,9 +411,7 @@ mutual
       let (mg, slot, insp) = strictlyLinearLawsProd xs h
       in (rewrite mg in orTrueR (isManagedTy x),
           rewrite slot in andFalseR (slotElementOk RetainSlot x),
-          \k, kp, v, acc => case inspectTy k v x acc of
-            Nothing   => Refl
-            Just acc' => insp k kp v acc')
+          \k, kp, v, acc => bindNothing (inspectTy k v x acc) (insp k kp v))
 
 public export
 0 strictlyLinearIsManaged : (t : Ty) -> isStrictlyLinearTy t = True -> isManagedTy t = True
