@@ -27,7 +27,6 @@ import UOp.Types
 
 -- 1. String Concatenation & Mutable Builder Writes
 
-public export
 emitStrConcat : EmitCtx s -> List LlvmVal -> ST s LlvmVal
 emitStrConcat ctx []  = internStrConstant ctx.mod ""
 emitStrConcat ctx [s] = pure s
@@ -105,7 +104,6 @@ appendBuilderPart ctx cell bytes scalars room pTy rawArg = do
       pure (Just (ab, ab, RtStrPutBig, arg))
     preparePart _ _ = pure Nothing
 
-public export
 emitStrPut : EmitCtx s -> Ty -> LlvmVal -> LlvmVal -> ST s LlvmVal
 emitStrPut ctx partTy bVal partVal = do
   cell0    <- emitExtractValue ctx bVal 0 lPtr

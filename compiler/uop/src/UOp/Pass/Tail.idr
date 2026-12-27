@@ -94,12 +94,10 @@ Eq AccumOp where
   AccBigMul == AccBigMul = True
   _ == _ = False
 
-export
 isBigAccum : AccumOp -> Bool
 isBigAccum (WordAccum _ _ _ _ _) = False
 isBigAccum _ = True
 
-export
 accumInstr : AccumOp -> Instruction
 accumInstr (WordAccum _ _ alu _ _) = InstAlu alu
 accumInstr AccBigAdd = InstExtCall (BuiltinCall SymBigAdd)

@@ -188,7 +188,7 @@ emitDupAt bound acc ctx val (TProd els) = dupProdAt bound acc ctx val 0 els
     dupProdAt : (b : Nat) -> (0 a : SizeAccessible b) -> EmitCtx s -> LlvmVal -> Nat -> List Ty -> ST s ()
     dupProdAt _ _ _ _ _ [] = pure ()
     dupProdAt b a ctx agg i (t :: ts) = do
-      whenST (isManagedTy t) $ withLlvmTy ctx t $ \lt => do
+      whenST (isTrackedLayoutTy t ctx.mod.layouts) $ withLlvmTy ctx t $ \lt => do
         fv <- emitExtractValue ctx agg i lt
         emitDupAt b a ctx fv t
       dupProdAt b a ctx agg (S i) ts
@@ -199,13 +199,13 @@ emitDupAt bound (Access rec) ctx val (TSum sid) = case rankOfSum ctx.mod.sumOrde
     let stepChild = \ty, v => case decLTE (S rk) bound of
           EYes lt => emitDupAt rk (rec rk lt) ctx v ty
           ENo _   => recordError ctx.mod (ErrOpenType (TSum sid))
-    in emitInlineSum ctx "dup" si val (pure . isManagedTy) stepChild stepChild
+    in emitInlineSum ctx "dup" si val (\t => pure (isTrackedLayoutTy t ctx.mod.layouts)) stepChild stepChild
          (emitOnSumHeap ctx val si "dup" (emitRetain ctx val))
 emitDupAt _ _ ctx val TBuilder = do
   cell <- emitExtractValue ctx val 0 lPtr
   nn <- emitICmp ctx "ne" cell nullPtr
   emitIfTrue ctx nn "dupb" (emitRetain ctx cell)
-emitDupAt _ _ ctx val ty = whenST (isManagedTy ty) $ withLlvmTy ctx ty $ \lt =>
+emitDupAt _ _ ctx val ty = whenST (isTrackedLayoutTy ty ctx.mod.layouts) $ withLlvmTy ctx ty $ \lt =>
   whenST (lt == lPtr) $ do
     nn <- emitICmp ctx "ne" val nullPtr
     emitIfTrue ctx nn "incm" (emitRetain ctx val)

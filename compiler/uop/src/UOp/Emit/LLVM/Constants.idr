@@ -511,7 +511,6 @@ declRtFull mod name rt ra ps eff noRet cold extra = do
       fn     = MkExternDecl name (MkAbiSlot rt (extFor rt) ra) (map (\(t, a) => MkAbiSlot t (extFor t) a) ps) flags True CCC
   Registered fn <$ declareExtern mod fn
 
-export
 declRt : (mod : ModCtx s) -> String -> LlvmTy -> List LlvmTy -> MemEffect -> Bool -> Bool -> Bool -> ST s (RuntimeFn mod)
 declRt mod nm rt ats me nr c fa =
   declRtFull mod nm rt (if fa then "noalias nonnull align 8" else "") (map (\t => (t, "")) ats) me nr c ""

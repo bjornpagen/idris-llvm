@@ -253,7 +253,6 @@ scopeOwnKindST idx sc u = do
   prom <- testBitST sc.promotedFieldOwned u
   ifST prom (pure VOOwned) (map (fromMaybe VOUnmanaged) (lookupST idx.baseOwnKind u))
 
-public export
 scopeViewContainersST : FnIndexST s -> PerceusScopeST s -> UOpId -> ST s (List UOpId)
 scopeViewContainersST idx sc u = do
   prom <- testBitST sc.promotedFieldOwned u
@@ -303,7 +302,6 @@ markContainersST idx sc pending marks u = do
             _ <- pushSTVec pending v
             pure ()
 
-public export
 markLiveIntoST : FnIndexST s -> PerceusScopeST s -> STSet UOpId s -> STVec s UOpId -> UOpId -> ST s ()
 markLiveIntoST idx sc live stk = markContainersST idx sc stk (Live live)
 
@@ -317,7 +315,6 @@ markStmtNeedST : FnIndexST s -> PerceusScopeST s -> STVec s UOpId ->
                  STSet UOpId s -> STVec s UOpId -> UOpId -> ST s ()
 markStmtNeedST idx sc stk seen dirty = markContainersST idx sc stk (Needed seen dirty)
 
-public export
 markRolesIntoST : FnIndexST s -> PerceusScopeST s -> STSet UOpId s -> STVec s UOpId -> OperandRoles -> ST s ()
 markRolesIntoST idx sc live stk roles =
   forEachST roles.consumed (markLiveIntoST idx sc live stk) >>
@@ -333,7 +330,6 @@ unionChildMinusParamsIntoST idx sc childR live = do
     mCrn <- lookupST idx.rgnTbl childR
     whenJustST mCrn (\crn => forEachST crn.params (clearBitST live))
 
-public export
 stepBackwardStmtIntoST : FnIndexST s -> PerceusScopeST s -> STSet UOpId s -> STVec s UOpId -> UOpId -> ST s ()
 stepBackwardStmtIntoST idx sc live stk sid = do
   clearBitST live sid

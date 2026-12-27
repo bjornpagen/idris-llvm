@@ -41,7 +41,7 @@ emitRuntimeEntry : ModCtx s -> FnEmitSig -> ST s String
 emitRuntimeEntry mod entry = do
   bodySym <- emitHelperFn mod bodyName lVoid "" [] CCC OptHot False (\ctx, _ => do
     cr <- emitWorker ctx RetainFrame entry []
-    whenST (isManagedTy entry.graph.retTy) (emitDropOfTy ctx cr entry.graph.retTy DropFull)
+    whenST (isTrackedLayoutTy entry.graph.retTy mod.layouts) (emitDropOfTy ctx cr entry.graph.retTy DropFull)
     emitRetVoid ctx)
   (rtTy, rtExtra) <- ifST mod.opts.checkedRuntime
     (do relSym <- emitHelperFn mod "__idris_release_cells" lVoid "" [] CCC OptColdSize False (\ctx, _ => do

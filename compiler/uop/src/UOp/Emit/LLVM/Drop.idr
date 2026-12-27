@@ -305,7 +305,7 @@ dropTyAt bound acc sink ctx val mode (TProd els) = dropProdAt bound acc sink ctx
     dropProdAt : (b : Nat) -> (0 a : SizeAccessible b) -> Sink s -> EmitCtx s -> LlvmVal -> Nat -> DropMode -> List Ty -> ST s ()
     dropProdAt _ _ _ _ _ _ _ [] = pure ()
     dropProdAt b a sink ctx agg i mode (t :: ts) = do
-      whenST (isManagedTy t) (withLlvmTy ctx t (\lt => emitExtractValue ctx agg i lt >>= \fv => dropTyAt b a sink ctx fv mode t))
+      whenST (isTrackedLayoutTy t ctx.mod.layouts) (withLlvmTy ctx t (\lt => emitExtractValue ctx agg i lt >>= \fv => dropTyAt b a sink ctx fv mode t))
       dropProdAt b a sink ctx agg (S i) mode ts
 dropTyAt bound (Access rec) sink ctx val mode (TSum sid) = case rankOfSum ctx.mod.sumOrder sid of
   Nothing => recordError ctx.mod (ErrOpenType (TSum sid))
@@ -314,7 +314,7 @@ dropTyAt bound (Access rec) sink ctx val mode (TSum sid) = case rankOfSum ctx.mo
           EYes lt => dropTyAt rk (rec rk lt) sink ctx v m ty
           ENo _   => recordError ctx.mod (ErrOpenType (TSum sid))
         optMode = case mode of DropSlot => DropVal DropFull; m => m
-    in emitInlineSum ctx "drop" si val (pure . isManagedTy) (stepChild optMode) (stepChild mode)
+    in emitInlineSum ctx "drop" si val (\t => pure (isTrackedLayoutTy t ctx.mod.layouts)) (stepChild optMode) (stepChild mode)
          (dropHeapSum sink ctx val mode si)
 dropTyAt bound acc sink ctx val mode (TIORef el) =
   dropManagedCell ctx mode val $ do
@@ -335,11 +335,11 @@ dropTyAt _ _ _ _   _   DropSlot TReuseTok = pure ()
 dropTyAt _ _ _ ctx val mode TReuseTok = dropManagedCell ctx mode val (freeCell ctx val FreeToken)
 dropTyAt bound acc sink ctx val mode ty = case arrElemTy ty of
   Just el => dropManagedCell ctx mode val (dropObjArrayLoop ctx val ty el (\x => dropTyAt bound acc sink ctx x DropSlot el))
-  Nothing => whenST (isManagedTy ty) (dropManagedCell ctx mode val (freeCell ctx val FreeToken))
+  Nothing => whenST (isTrackedLayoutTy ty ctx.mod.layouts) (dropManagedCell ctx mode val (freeCell ctx val FreeToken))
 
 dropValue : Sink s -> EmitCtx s -> LlvmVal -> Ty -> DropKind -> ST s ()
-dropValue _ ctx val ty DropToken      = whenST (isManagedTy ty || ty == TReuseTok) (freeCell ctx val FreeToken)
-dropValue _ ctx val ty DropMaybeToken = whenST (isManagedTy ty || ty == TReuseTok) (freeCell ctx val FreeMaybeToken)
+dropValue _ ctx val ty DropToken      = whenST (isTrackedLayoutTy ty ctx.mod.layouts || ty == TReuseTok) (freeCell ctx val FreeToken)
+dropValue _ ctx val ty DropMaybeToken = whenST (isTrackedLayoutTy ty ctx.mod.layouts || ty == TReuseTok) (freeCell ctx val FreeMaybeToken)
 dropValue sink ctx val ty dk =
   let b = 3 + sumCount ctx.mod.layouts
   in dropTyAt b (sizeAccessible b) sink ctx val (DropVal dk) ty
@@ -853,14 +853,14 @@ visitCafAt bound (Access rec) td ctx own val (TSum sid) =
             ENo _   => recordError ctx.mod (ErrOpenType ty)
             EYes lt =>
               let step = visitCafAt rk (rec rk lt) td ctx own
-                  want = \t => case own of CafOwned => pure (isManagedTy t); CafBorrowed => reachesClear ctx.mod td.idxTable t
+                  want = \t => case own of CafOwned => pure (isTrackedLayoutTy t ctx.mod.layouts); CafBorrowed => reachesClear ctx.mod td.idxTable t
               in emitInlineSum ctx "caf" si val want step step (dropCafUnused ctx own val ty)
 visitCafAt bound acc td ctx own val (TProd els) = go 0 els
   where
     go : Nat -> List Ty -> ST s ()
     go _ [] = pure ()
     go i (t :: ts) = do
-      goF <- case own of CafOwned => pure (isManagedTy t); CafBorrowed => reachesClear ctx.mod td.idxTable t
+      goF <- case own of CafOwned => pure (isTrackedLayoutTy t ctx.mod.layouts); CafBorrowed => reachesClear ctx.mod td.idxTable t
       whenST goF (withLlvmTy ctx t (\lt => emitExtractValue ctx val i lt >>= \fv => visitCafAt bound acc td ctx own fv t))
       go (S i) ts
 visitCafAt bound acc td ctx own val (TIORef el) =
@@ -874,7 +874,7 @@ visitCafAt bound acc td ctx own val ty = case arrElemTy ty of
           (_, CafOwned)           => ("caf.arr", ArrDupDetach, CafOwned)
           _                       => ("caf.arr", ArrWalk, CafBorrowed)
     in withCafContainer td ctx own lbl val ty el (emitCafArrayLoop ctx act val ty el (\e => visitCafAt bound acc td ctx childOwn e el))
-  Nothing => whenST (isManagedTy ty) (dropCafUnused ctx own val ty)
+  Nothing => whenST (isTrackedLayoutTy ty ctx.mod.layouts) (dropCafUnused ctx own val ty)
 
 walkCafSumCell : CafTeardown s -> EmitCtx s -> SumLayoutInfo -> LlvmVal -> STBlock s -> ST s ()
 walkCafSumCell td ctx si cell loopBB = do

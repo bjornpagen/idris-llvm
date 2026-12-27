@@ -25,14 +25,14 @@ import UOp.Emit.LLVM.Constants
 -- 1. Binary64 constants
 
 hexBits : Bits64 -> String
-hexBits x = pack (go 16 [])
+hexBits x = pack (go 0 16 [])
   where
-    go : Nat -> List Char -> List Char
-    go Z acc = acc
-    go (S k) acc =
-      let sh : Bits64 = cast (k * 4)
+    go : Nat -> Nat -> List Char -> List Char
+    go _ Z acc = acc
+    go i (S k) acc =
+      let sh : Bits64 = cast (i * 4)
           nib : Bits8 = cast (prim__and_Bits64 (prim__shr_Bits64 x sh) 15)
-      in go k (acc ++ [hexNibble nib])
+      in go (S i) k (hexNibble nib :: acc)
 
 -- 2. Min/Max, Total Shifts, and Euclidean Division
 

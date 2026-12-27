@@ -41,9 +41,10 @@ isSafeFlatStmt xId nd = nd.op /= OpReset && not (elem xId nd.src) && null (child
 
 collectMidPuresST : EditST s -> RegionId -> List UOpId -> ST s (List UOpNode)
 collectMidPuresST st curR seedIds = do
+  let seeds = SS.fromList seedIds
   nodes <- newSTRef (the (List UOpNode) [])
   _ <- visitSlice st curR seedIds (\nd =>
-    whenST (not (elem nd.nodeId seedIds)) (modifySTRef nodes (nd ::)))
+    whenST (not (SS.contains nd.nodeId seeds)) (modifySTRef nodes (nd ::)))
   ps <- readSTRef nodes
   pure (sortBy (\a, b => compare a.nodeId b.nodeId) ps)
 
