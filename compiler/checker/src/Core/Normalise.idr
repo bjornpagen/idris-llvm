@@ -239,13 +239,16 @@ logEnv s n msg env
 
 replace' : {auto c : Ref Ctxt Defs} ->
            {0 vars : Scope} ->
-           Int -> Defs -> Env Term vars ->
+           LookupScope -> Int -> Defs -> Env Term vars ->
            (lhs : NF vars) -> (parg : Term vars) -> (exp : NF vars) ->
            Core (Term vars)
-replace' tmpi defs env lhs parg tm
-    = if !(convert defs env lhs tm)
-         then pure parg
-         else repSub tm
+replace' scope tmpi defs env lhs parg tm
+    = do same <- case scope of
+                      ReturnsEvery => convert defs env lhs tm
+                      ReturnsReducing => convertCleared defs env lhs tm
+         if same
+            then pure parg
+            else repSub tm
   where
     -- A held count holds a value converting with `lhs` only where `lhs`
     -- can convert with a constructor's value. An application, a type
@@ -258,24 +261,24 @@ replace' tmpi defs env lhs parg tm
       (HeldField _, NTCon {}) => readBack
       (HeldField _, NPrimVal {}) => readBack
       (HeldField _, NType {}) => readBack
-      _ => replace' tmpi defs env lhs parg !(evalClosure defs c)
+      _ => replace' scope tmpi defs env lhs parg !(evalClosureWith scope defs c)
       where
         readBack : Core (Term vars)
-        readBack = quoteCleared defs env !(evalClosure defs c)
+        readBack = quoteCleared defs env !(evalClosureWith scope defs c)
 
     repSub : NF vars -> Core (Term vars)
     repSub (NBind fc x b scfn)
-        = do b' <- traverse (\c => repSub !(evalClosure defs c)) b
+        = do b' <- traverse (\c => repSub !(evalClosureWith scope defs c)) b
              let x' = MN (known Ktmp) tmpi
-             sc' <- replace' (tmpi + 1) defs env lhs parg
-                             !(applyScope defs scfn (toClosure defaultOpts env (Ref fc Bound x')))
+             sc' <- replace' scope (tmpi + 1) defs env lhs parg
+                             !(applyScopeWith scope defs scfn (toClosure defaultOpts env (Ref fc Bound x')))
              pure (Bind fc x b' (refsToLocals (Add x x' None) sc'))
     repSub (NApp fc hd [])
         = quoteCleared defs env (NApp fc hd [])
     repSub (NApp fc hd args)
         = do args' <- traverse (traversePair repArg) args
              pure $ applyStackWithFC
-                        !(replace' tmpi defs env lhs parg (NApp fc hd []))
+                        !(replace' scope tmpi defs env lhs parg (NApp fc hd []))
                         args'
     repSub (NDCon fc n t a args)
         = applyStackWithFC (Ref fc (DataCon t a) n) <$> traverse (traversePair repArg) args
@@ -289,8 +292,8 @@ replace' tmpi defs env lhs parg tm
         = do tm' <- repSub tm
              pure (TDelayed fc r tm')
     repSub (NDelay fc r ty tm)
-        = do ty' <- replace' tmpi defs env lhs parg !(evalClosure defs ty)
-             tm' <- replace' tmpi defs env lhs parg !(evalClosure defs tm)
+        = do ty' <- replace' scope tmpi defs env lhs parg !(evalClosureWith scope defs ty)
+             tm' <- replace' scope tmpi defs env lhs parg !(evalClosureWith scope defs tm)
              pure (TDelay fc r ty' tm')
     repSub (NForce fc r tm args)
         = do args' <- traverse (traversePair repArg) args
@@ -302,12 +305,20 @@ replace' tmpi defs env lhs parg tm
     repSub tm = quoteCleared defs env tm
 
 export
+replaceWith : {auto c : Ref Ctxt Defs} ->
+              {0 vars : Scope} ->
+              LookupScope -> Defs -> Env Term vars ->
+              (orig : NF vars) -> (new : Term vars) -> (tm : NF vars) ->
+              Core (Term vars)
+replaceWith scope = replace' scope 0
+
+export
 replace : {auto c : Ref Ctxt Defs} ->
           {0 vars : Scope} ->
           Defs -> Env Term vars ->
           (orig : NF vars) -> (new : Term vars) -> (tm : NF vars) ->
           Core (Term vars)
-replace = replace' 0
+replace = replaceWith ReturnsEvery
 
 -- If the term is an application of a primitive conversion (fromInteger etc)
 -- and it's applied to a constant, fully normalise the term. The conversion

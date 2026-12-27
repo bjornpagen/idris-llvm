@@ -482,8 +482,7 @@ Ord UConstraint where
              t => t
 
 ||| Which definitions a context's lookups return: every one, or only those
-||| that always reduce, as a context cleared for comparing terms shows them
-||| (`clearDefs`).
+||| that always reduce, as a cleared comparison shows them.
 public export
 data LookupScope = ReturnsEvery | ReturnsReducing
 

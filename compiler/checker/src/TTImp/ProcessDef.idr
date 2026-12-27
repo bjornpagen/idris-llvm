@@ -268,8 +268,7 @@ checkAlone n mult tm
                   then do log "declare.def.impossible" 5 "Some empty pat"
                           pure Refuted
                   else do log "declare.def.impossible" 5 "No empty pat"
-                          let empty = clearDefs ctxt
-                          Stands <$> closeEnv empty !(nf empty Env.empty lhstm))
+                          Stands <$> closeEnv ctxt !(nfCleared ctxt Env.empty lhstm))
          case outcomeOf tried of
               Right answer => pure answer
               Left err =>
@@ -283,8 +282,8 @@ checkAlone n mult tm
   where
     closeEnv : Defs -> ClosedNF -> Core ClosedTerm
     closeEnv defs (NBind bfc x (PVar {}) sc)
-        = closeEnv defs !(applyScope defs sc (toClosure defaultOpts Env.empty (Ref bfc Bound x)))
-    closeEnv defs nf = quote defs Env.empty nf
+        = closeEnv defs !(applyScopeWith ReturnsReducing defs sc (toClosure defaultOpts Env.empty (Ref bfc Bound x)))
+    closeEnv defs nf = quoteCleared defs Env.empty nf
 
 lhsOf : FC -> Int -> List Pat -> ClosedTerm
 lhsOf fc n ps = apply fc (Ref fc Func (Resolved n)) (map (mkTerm []) ps)
@@ -508,12 +507,10 @@ checkClause {vars} mult vis totreq n opts nest env
          let notreqns = fst bnr
          let notreqty = snd bnr
 
-         let rdefs = if Syntactic `elem` flags
-                        then clearDefs defs
-                        else defs
-         wtyScope <- replace rdefs scenv !(nf rdefs scenv (weakenNs (mkSizeOf wargs) wval))
+         let scope = if Syntactic `elem` flags then ReturnsReducing else ReturnsEvery
+         wtyScope <- replaceWith scope defs scenv !(nfWith scope defs scenv (weakenNs (mkSizeOf wargs) wval))
                             var
-                            !(nf rdefs scenv
+                            !(nfWith scope defs scenv
                                  (weakenNs (mkSizeOf wargs) notreqty))
          let bNotReq = binder wtyScope
 

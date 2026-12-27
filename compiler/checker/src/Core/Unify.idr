@@ -335,9 +335,6 @@ mutual
   askedMeta gam acc (AName n) = maybe acc (\i => IntMap.insert i () acc) (getNameID n gam)
   askedMeta gam acc (ALiteral n _) = maybe acc (\i => IntMap.insert i () acc) (getNameID n gam)
 
-  closureMetas : Context -> IntMap () -> Closure vs -> IntMap ()
-  closureMetas gam acc c = snd (closureMetasSeen gam (IntMap.empty, acc) c)
-
   closureMetasSeen : Context -> (IntMap (), IntMap ()) -> Closure vs -> (IntMap (), IntMap ())
   closureMetasSeen gam (seen, acc) (MkClosure _ _ locs _ tm) =
     let (seen', acc') = localEnvMetasSeen gam (seen, acc) locs

@@ -74,12 +74,6 @@ eqPartialReason (BadPath p1 n1) (BadPath p2 n2) = p1 == p2 && n1 == n2
 eqPartialReason (RecPath p1) (RecPath p2) = p1 == p2
 eqPartialReason _ _ = False
 
-eqTerminating : Terminating -> Terminating -> Bool
-eqTerminating Unchecked Unchecked = True
-eqTerminating IsTerminating IsTerminating = True
-eqTerminating (NotTerminating p1) (NotTerminating p2) = eqPartialReason p1 p2
-eqTerminating _ _ = False
-
 eqClosedTerms : List ClosedTerm -> List ClosedTerm -> Bool
 eqClosedTerms [] [] = True
 eqClosedTerms (t1 :: ts1) (t2 :: ts2) = eqTerm t1 t2 && eqClosedTerms ts1 ts2
@@ -446,453 +440,428 @@ didYouMean n = pure $ case !(misspellings n) of
        <++> concatWith (surround (comma <+> space)) (map (code . pretty0) xs)
        <+> comma <++> "or" <++> code (pretty0 x) <+> "?"
 
-perrorRaw : {auto c : Ref Ctxt Defs} ->
-            {auto s : Ref Syn SyntaxInfo} ->
+atLoc : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
+        {auto excerpts : Excerpts} -> FC -> Doc IdrisAnn -> Core (Doc IdrisAnn)
+atLoc fc desc = pure $ errorDesc desc <+> line <+> !(ploc fc)
+
+mutual
+  inStage : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
             {auto excerpts : Excerpts} ->
-            Error -> Core (Doc IdrisAnn)
-perrorRaw (Fatal err) = perrorRaw err
-perrorRaw (CantConvert fc gam env l r)
-    = withCtxt gam $
-        pure $ errorDesc (hsep [ reflow "Mismatch between" <+> colon
-                 , code !(pshow env l)
-                 , "and"
-                 , code !(pshow env r) <+> dot
-                 ]) <+> line <+> !(ploc fc)
-perrorRaw (CantSolveEq fc gam env l r)
-    = withCtxt gam $
-        pure $ errorDesc (hsep [ reflow "Can't solve constraint between" <+> colon
-                     , code !(pshow env l)
-                     , "and"
-                     , code !(pshow env r) <+> dot
-                     ]) <+> line <+> !(ploc fc)
-perrorRaw (PatternVariableUnifies fc fct env n tm)
-    = do let (min, max) = order fc fct
-         pure $ errorDesc (hsep [ reflow "Pattern variable"
-                  , code (prettyVar n)
-                  , reflow "unifies with" <+> colon
-                  , code !(pshow env tm) <+> dot
-                  ]) <+> line <+> !(ploc2 min max) <+> line
-                     <+> reflow "Suggestion: Use the same name for both pattern variables, since they unify."
-  where
-    prettyVar : Name -> Doc IdrisAnn
-    prettyVar (PV n _) = prettyVar n
-    prettyVar n = pretty0 n
-    order : FC -> FC -> (FC, FC)
-    order fc1 fc2 =
-      let Just (_, sr1, sc1) = isNonEmptyFC fc1
-           | Nothing => (EmptyFC, fc2)
-          Just (_, sr2, sc2) = isNonEmptyFC fc2
-           | Nothing => (fc1, EmptyFC)
-      in if sr1 < sr2 then (fc1, fc2) else if sr1 == sr2 && sc1 < sc2 then (fc1, fc2) else (fc2, fc1)
-perrorRaw (CyclicMeta fc env n tm)
-    = pure $ errorDesc (reflow "Cycle detected in solution of metavariable"
-        <++> meta (pretty0 !(prettyName n)) <++> equals
-        <++> code !(pshow env tm)) <+> line <+> !(ploc fc)
-perrorRaw (WhenUnifying fc gam env x y err)
-    = withCtxt gam $
-        pure $ errorDesc (reflow "When unifying:" <+> line
-                  <+> "    " <+> code !(pshow env x) <+> line <+> "and:" <+> line
-                  <+> "    " <+> code !(pshow env y)) <+> line <+> !(perrorRaw err)
-                  <+> !(fallbackLoc fc err)
-perrorRaw (ValidCase fc env (Left tm))
-    = pure $ errorDesc (code !(pshow env tm) <++> reflow "is not a valid impossible case.")
-        <+> line <+> !(ploc fc)
-perrorRaw (ValidCase fc env (Right err))
-    = pure $ errorDesc (reflow "Impossible pattern gives an error" <+> colon)
-        <+> line <+> !(perrorRaw err) <+> !(fallbackLoc fc err)
-perrorRaw (UndefinedName fc x)
-    = pure $ errorDesc (reflow "Undefined name" <++> code (pretty0 x) <+> dot) <++> line <+> !(ploc fc)
-        <+> !(didYouMean x)
-perrorRaw (InvisibleName fc n (Just ns))
-    = pure $ errorDesc ("Name" <++> code (pretty0 n) <++> reflow "is inaccessible since"
-        <++> code (pretty0 ns) <++> reflow "is not explicitly imported.")
-        <+> line <+> !(ploc fc)
-        <+> line <+> reflow "Suggestion: add an explicit" <++> keyword "export" <++> "or" <++> keyword ("public" <++> "export")
-        <++> reflow "modifier. By default, all names are" <++> keyword "private" <++> reflow "in namespace blocks."
-perrorRaw (InvisibleName fc x Nothing)
-    = pure $ errorDesc ("Name" <++> code (pretty0 x) <++> reflow "is private.") <+> line <+> !(ploc fc)
-        <+> line <+> reflow "Suggestion: add an explicit" <++> keyword "export" <++> "or" <++> keyword ("public" <++> "export")
-        <++> reflow "modifier. By default, all names are" <++> keyword "private" <++> reflow "in namespace blocks."
-perrorRaw (BadTypeConType fc n)
-    = pure $ errorDesc (reflow "Return type of" <++> code (pretty0 n) <++> reflow "must be" <++> code "Type"
-        <+> dot) <+> line <+> !(ploc fc)
-perrorRaw (BadDataConType fc n fam)
-    = pure $ errorDesc (reflow "Return type of" <++> code (pretty0 n) <++> reflow "must be in"
-        <++> code (pretty0 fam)) <++> line <+> !(ploc fc)
-perrorRaw (NotCovering fc n IsCovering)
-    = pure $ errorDesc (reflow "Internal error" <++> parens (reflow "Coverage of" <++> code (pretty0 n)))
-perrorRaw (NotCovering fc n (MissingCases cs))
-    = pure $ errorDesc (code (pretty0 !(prettyName n)) <++> reflow "is not covering.")
-        <+> line <+> !(ploc fc) <+> line
-        <+> reflow "Missing cases" <+> colon <+> line
-        <+> indent 4 (vsep !(traverse (pshow Env.empty) cs)) <+> line
-perrorRaw (NotCovering fc n (NonCoveringCall ns))
-    = pure $ errorDesc (pretty0 !(prettyName n) <++> reflow "is not covering.")
-        <+> line <+> !(ploc fc) <+> line
-        <+> reflow "Calls non covering function" <+>
-        case ns of
-             [fn] => space <+> pretty0 fn
-             _ => pretty0 's' <+> colon <++> concatWith (surround (comma <+> space)) (pretty0 <$> ns)
-perrorRaw (NotTotal fc n r)
-    = pure $ errorDesc (code (pretty0 !(prettyName n)) <++> reflow "is not total," <++> pretty0 r)
-        <+> line <+> !(ploc fc)
-perrorRaw ImpossibleCase
-    = pure $ errorDesc (reflow "<ImpossibleCase: this should never be displayed>")
-perrorRaw (LinearUsed fc count n)
-    = pure $ errorDesc (reflow "There are" <++> byShow count <++> reflow "uses of linear name"
-        <++> code (pretty0 (sugarName n)) <+> dot)
-        <++> line <+> !(ploc fc)
-        <+> line <+> reflow "Suggestion: linearly bounded variables must be used exactly once."
-perrorRaw (LinearMisuse fc n exp ctx)
-    = if isErased exp
-         then pure $ errorDesc (code (pretty0 n) <++> reflow "is not accessible in this context.")
-                <+> line <+> !(ploc fc)
-         else pure $ errorDesc (reflow "Trying to use" <++> prettyRig exp <++> "name"
-                <++> code (pretty0 (sugarName n)) <++> "in" <++> prettyRel ctx <++> "context.")
-                <+> line <+> !(ploc fc)
-  where
-    prettyRig : RigCount -> Doc ann
-    prettyRig = elimSemi "irrelevant"
-                         "linear"
-                         (const "unrestricted")
+            String -> FC -> Name -> Error -> Core (Doc IdrisAnn)
+  inStage stage fc n err
+      = pure $ hsep [ errorDesc (reflow stage <++> code (pretty0 !(prettyName n))) <+> dot
+                    , !(perrorRaw err)
+                    ] <+> !(fallbackLoc fc err)
 
-    prettyRel : RigCount -> Doc ann
-    prettyRel = elimSemi "irrelevant"
-                         "relevant"
-                         (const "non-linear")
-perrorRaw (BorrowPartial fc env tm arg)
-    = pure $ errorDesc (code !(pshow env tm) <++> reflow "borrows argument" <++> code !(pshow env arg)
-        <++> reflow "so must be fully applied.")
-        <+> line <+> !(ploc fc)
-perrorRaw (BorrowPartialType fc env tm)
-    = pure $ errorDesc (code !(pshow env tm) <++>
-        reflow "borrows, so must return a concrete type.") <+> line <+> !(ploc fc)
-perrorRaw (AmbiguousName fc ns)
-    = pure $ errorDesc (reflow "Ambiguous name" <++> code (cast $ prettyList ns))
-        <+> line <+> !(ploc fc)
-perrorRaw (AmbiguousElab fc env ts_in)
-    = do pp <- getPPrint
-         setPPrint ({ fullNamespace := True } pp)
-         catch (do ts_show <- traverse (\(gam, t) => withCtxt gam (pshow env t)) ts_in
-                   let res = vsep [ errorDesc (reflow "Ambiguous elaboration. Possible results" <+> colon)
-                                  , indent 4 (vsep ts_show)
-                                  ] <+> line <+> !(ploc fc)
-                   setPPrint pp
-                   pure res)
-               (\err => do setPPrint pp
-                           throw err)
-perrorRaw (AmbiguousSearch fc env tgt ts)
-    = pure $ vsep [ errorDesc (reflow "Multiple solutions found in search of" <+> colon)
-                  , indent 4 !(pshowNoNorm env tgt)
-                  , !(ploc fc)
-                  , reflow "Possible correct results" <+> colon
-                  , indent 4 (vsep !(traverse (pshowNoNorm env) ts))
-                  ]
-perrorRaw (AllFailed ts)
-    = case allUndefined ts of
-           Just e => perrorRaw e
-           _ => pure $ errorDesc (reflow "Sorry, I can't find any elaboration which works. All errors" <+> colon) <+> line
-                  <+> vsep !(traverse pAlterror ts)
-  where
-    pAlterror : (Maybe Name, Error) -> Core (Doc IdrisAnn)
-    pAlterror (Just n, err)
-       = pure $ "If" <++> code (pretty0 !(aliasName !(getFullName n))) <+> colon <++> !(perrorRaw err)
-    pAlterror (Nothing, err)
-       = pure $ reflow "Possible error" <+> colon <+> line <+> indent 4 !(perrorRaw err)
-perrorRaw (RecordTypeNeeded fc _)
-    = pure $ errorDesc (reflow "Can't infer type for this record update.") <+> line <+> !(ploc fc)
-perrorRaw (DuplicatedRecordUpdatePath fc ps)
-    = pure $ vcat $
-      errorDesc (reflow "Duplicated record update paths:")
-      :: map (indent 2 . reAnnotate Syntax . prettyFieldPath) ps
-      ++ [line <+> !(ploc fc)]
-perrorRaw (NotRecordField fc fld Nothing)
-    = pure $ errorDesc (code (pretty0 fld) <++> reflow "is not part of a record type.") <+> line <+> !(ploc fc)
-perrorRaw (NotRecordField fc fld (Just ty))
-    = pure $ errorDesc (reflow "Record type" <++> code (pretty0 !(getFullName ty)) <++> reflow "has no field"
-        <++> code (pretty0 fld) <+> dot) <+> line <+> !(ploc fc)
-perrorRaw (NotRecordType fc ty)
-    = pure $ errorDesc (code (pretty0 !(getFullName ty)) <++> reflow "is not a record type.") <+> line <+> !(ploc fc)
-perrorRaw (IncompatibleFieldUpdate fc flds)
-    = pure $ reflow "Field update" <++> reAnnotate Syntax (prettyFieldPath flds)
-             <++> reflow "not compatible with other updates at" <+> colon <+> line <+> !(ploc fc)
-perrorRaw (InvalidArgs fc env [n] tm)
-    = pure $ errorDesc (code (pretty0 n) <++> reflow "is not a valid argument in" <++> !(pshow env tm)
-        <+> dot) <+> line <+> !(ploc fc)
-perrorRaw (InvalidArgs fc env ns tm)
-    = pure $ errorDesc (concatWith (surround (comma <+> space)) (code . pretty0 <$> ns)
-        <++> reflow "are not valid arguments in" <++> !(pshow env tm) <+> dot)
-        <+> line <+> !(ploc fc)
-perrorRaw (TryWithImplicits fc env imps)
-    = pure $ errorDesc (reflow "Need to bind implicits"
-        <++> concatWith (surround (comma <+> space)) !(traverse (tshow env) imps) <+> dot)
-        <+> line <+> !(ploc fc)
-  where
-    tshow : {vars : _} ->
-            Env Term vars -> (Name, Term vars) -> Core (Doc IdrisAnn)
-    tshow env (n, ty) = pure $ pretty0 n <++> colon <++> code !(pshow env ty)
-perrorRaw (BadUnboundImplicit fc env n ty)
-    = pure $ errorDesc (reflow "Can't bind name" <++> code (pretty0 (nameRoot n))
-        <++> reflow "with type" <++> code !(pshow env ty)
-        <+> colon) <+> line <+> !(ploc fc) <+> line <+> reflow "Suggestion: try an explicit bind."
-perrorRaw (CantSolveGoal fc gam env g reason)
-    = do res <- withCtxt gam $ do
-           let (_ ** (env', g')) = dropEnv env g
-           pure $ errorDesc (reflow "Can't find an implementation for" <++> code !(pshow env' g')
-                    <+> dot) <+> line <+> !(ploc fc)
-         case reason of
-              Nothing => pure res
-              Just r => do rdesc <- perrorRaw r
-                           pure (res <+> line <+>
-                                 (reflow "Possible cause:" <++> rdesc))
-
-perrorRaw (GrowingSearch fc gam earlier later hints)
-    = withCtxt gam $ do
-        let (_ ** (eenv, egoal)) = dropEnv Env.empty earlier
-        let (_ ** (lenv, lgoal)) = dropEnv Env.empty later
-        let chain = case hints of
-                         [] => emptyDoc
-                         _ => line <+> reflow "through" <++> concatWith (surround " --> ") (pretty0 <$> hints)
-        pure $ errorDesc (reflow "Can't find an implementation: the search grows from"
-                    <++> code !(pshow eenv egoal) <++> reflow "to" <++> code !(pshow lenv lgoal)
-                    <+> dot) <+> line <+> !(ploc fc) <+> chain
-                    <+> line <+> reflow "Suggestion: break the recursive hint cycle or supply an explicit implementation."
-
-perrorRaw (DeterminingArg fc n i env g)
-    = pure $ errorDesc (reflow "Can't find an implementation for" <++> code !(pshow env g) <+> line
-        <+> reflow "since I can't infer a value for argument" <++> code (pretty0 n) <+> dot)
-        <+> line <+> !(ploc fc)
-perrorRaw (UnsolvedHoles hs)
-    = pure $ errorDesc (reflow "Unsolved holes" <+> colon) <+> line <+> !(prettyHoles hs)
-  where
-    prettyHoles : List (FC, Name) -> Core (Doc IdrisAnn)
-    prettyHoles [] = pure emptyDoc
-    prettyHoles ((fc, n) :: hs)
-        = pure $ meta (pretty0 n) <++> reflow "introduced at:" <++> !(ploc fc) <+> !(prettyHoles hs)
-perrorRaw (CantInferArgType fc env n h ty)
-    = pure $ errorDesc (reflow "Can't infer type for argument" <++> code (pretty0 n)) <+> line
-        <+> "Got" <++> code !(pshow env ty) <++> reflow "with hole" <++> meta (pretty0 h) <+> dot
-        <+> line <+> !(ploc fc)
-perrorRaw (SolvedNamedHole fc env h tm)
-    = pure $ errorDesc (reflow "Named hole" <++> meta (pretty0 h)
-        <++> reflow "has been solved by unification.") <+> line
-        <+> "Result" <+> colon <++> code !(pshow env tm)
-        <+> line <+> !(ploc fc)
-perrorRaw (VisibilityError fc vx x vy y)
-    = pure $ errorDesc (keyword (pretty0 vx) <++> code (pretty0 (sugarName x))
-        <++> reflow "cannot refer to" <++> keyword (pretty0 vy) <++> code (pretty0 (sugarName y)))
-        <+> line <+> !(ploc fc)
-perrorRaw (NonLinearPattern fc n)
-    = pure $ errorDesc (reflow "Non linear pattern" <++> code (pretty0 (sugarName n)) <+> dot)
-        <+> line <+> !(ploc fc)
-perrorRaw (BadPattern fc n)
-    = pure $ errorDesc (reflow "Pattern not allowed here" <+> colon <++> code (pretty0 n) <+> dot)
-        <+> line <+> !(ploc fc)
-perrorRaw (NoDeclaration fc n)
-    = pure $ errorDesc (reflow "No type declaration for" <++> code (pretty0 n) <+> dot)
-        <+> line <+> !(ploc fc) <+> !(didYouMean n)
-perrorRaw (AlreadyDefined fc n)
-    = pure $ errorDesc (code (pretty0 n) <++> reflow "is already defined.")
-        <+> line <+> !(ploc fc)
-perrorRaw (NotFunctionType fc env tm)
-    = pure $ errorDesc (code !(pshow env tm) <++> reflow "is not a function type.")
-        <+> line <+> !(ploc fc)
-perrorRaw (RewriteNoChange fc env rule ty)
-    = pure $ errorDesc (reflow "Rewriting by" <++> code !(pshow env rule)
-        <++> reflow "did not change type" <++> code !(pshow env ty) <+> dot)
-        <+> line <+> !(ploc fc)
-perrorRaw (NotRewriteRule fc env rule)
-    = pure $ errorDesc (code !(pshow env rule) <++> reflow "is not a rewrite rule type.")
-        <+> line <+> !(ploc fc)
-perrorRaw (CaseCompile fc n DifferingArgNumbers)
-    = pure $ errorDesc (reflow "Patterns for" <++> code (pretty0 !(prettyName n))
-       <++> reflow "have differing numbers of arguments.")
-        <+> line <+> !(ploc fc)
-perrorRaw (CaseCompile fc n DifferingTypes)
-    = pure $ errorDesc (reflow "Patterns for" <++> code (pretty0 !(prettyName n))
-       <++> reflow "require matching on different types.")
-        <+> line <+> !(ploc fc)
-perrorRaw (CaseCompile fc n UnknownType)
-    = pure $ errorDesc (reflow "Can't infer type to match in"
-       <++> code (pretty0 !(prettyName n)) <+> dot)
-        <+> line <+> !(ploc fc)
-perrorRaw (BadDotPattern fc env reason x y)
-    = pure $ errorDesc (reflow "Can't match on" <++> code !(pshow env x)
-        <++> parens (pretty reason) <+> dot) <+> line <+> !(ploc fc)
-perrorRaw (MatchTooSpecific fc env tm)
-    = pure $ errorDesc (reflow "Can't match on" <++> code !(pshow env tm)
-        <++> reflow "as it must have a polymorphic type.") <+> line <+> !(ploc fc)
-perrorRaw (BadImplicit fc str)
-    = pure $ errorDesc (reflow "Can't infer type for unbound implicit name" <++> code (pretty0 str) <+> dot)
-        <+> line <+> !(ploc fc) <+> line <+> reflow "Suggestion: try making it a bound implicit."
-perrorRaw (GenericMsg fc str) = pure $ pretty0 str <+> line <+> !(ploc fc)
-perrorRaw (GenericMsgSol fc header solutionHeader solutions)
-    = pure $ pretty0 header <+> line <+> !(ploc fc)
-       <+> line
-       <+> fromString "\{solutionHeader}:" <+> line
-       <+> indent 1 (vsep (map (\s => "-" <++> pretty0 s) solutions))
-perrorRaw (OperatorBindingMismatch fc expected actual opName rhs candidates)
-    = pure $ "Operator" <++> pretty0 !(getFullName (fromEither opName)) <++> "is"
-       <++> printBindingInfo expected-- .bindingInfo
-       <++> "operator, but is used as" <++> printBindingModifier actual.getBinder
-       <++> "operator."
-       <+> line <+> !(ploc fc)
-       <+> "Explanation: regular, typebind and autobind operators all use a slightly different"
-       <++> "syntax, typebind looks like this: '(name : type)" <++> infixOpName
-       <++> "expr', autobind looks like this: '(name <- expr)" <++> infixOpName
-       <++> "expr'."
-       <+> line <+> line
-       <+> "Possible solutions:" <+> line
-       <+> indent 1 (vsep (map ("-" <++>)
-           (expressionDiagnostic ++ [fixityDiagnostic, moduleDiagnostic] ++ spellingCandidates)))
+  perrorRaw : {auto c : Ref Ctxt Defs} ->
+              {auto s : Ref Syn SyntaxInfo} ->
+              {auto excerpts : Excerpts} ->
+              Error -> Core (Doc IdrisAnn)
+  perrorRaw (Fatal err) = perrorRaw err
+  perrorRaw (CantConvert fc gam env l r)
+      = withCtxt gam $
+          pure $ errorDesc (hsep [ reflow "Mismatch between" <+> colon
+                   , code !(pshow env l)
+                   , "and"
+                   , code !(pshow env r) <+> dot
+                   ]) <+> line <+> !(ploc fc)
+  perrorRaw (CantSolveEq fc gam env l r)
+      = withCtxt gam $
+          pure $ errorDesc (hsep [ reflow "Can't solve constraint between" <+> colon
+                       , code !(pshow env l)
+                       , "and"
+                       , code !(pshow env r) <+> dot
+                       ]) <+> line <+> !(ploc fc)
+  perrorRaw (PatternVariableUnifies fc fct env n tm)
+      = do let (min, max) = order fc fct
+           pure $ errorDesc (hsep [ reflow "Pattern variable"
+                    , code (prettyVar n)
+                    , reflow "unifies with" <+> colon
+                    , code !(pshow env tm) <+> dot
+                    ]) <+> line <+> !(ploc2 min max) <+> line
+                       <+> reflow "Suggestion: Use the same name for both pattern variables, since they unify."
     where
-      spellingCandidates : List (Doc IdrisAnn)
-      spellingCandidates = case candidates of
-                              [] => []
-                              [x] => ["Did you mean" <++> enclose "'" "'" (pretty0 x) <++> "?"]
-                              xs => ["Did you mean either of:" <++> hcat (punctuate ", "
-                                       (map (enclose "'" "'" . pretty0) xs)) <++> "?"]
+      prettyVar : Name -> Doc IdrisAnn
+      prettyVar (PV n _) = prettyVar n
+      prettyVar n = pretty0 n
+      order : FC -> FC -> (FC, FC)
+      order fc1 fc2 =
+        let Just (_, sr1, sc1) = isNonEmptyFC fc1
+             | Nothing => (EmptyFC, fc2)
+            Just (_, sr2, sc2) = isNonEmptyFC fc2
+             | Nothing => (fc1, EmptyFC)
+        in if sr1 < sr2 then (fc1, fc2) else if sr1 == sr2 && sc1 < sc2 then (fc1, fc2) else (fc2, fc1)
+  perrorRaw (CyclicMeta fc env n tm)
+      = pure $ errorDesc (reflow "Cycle detected in solution of metavariable"
+          <++> meta (pretty0 !(prettyName n)) <++> equals
+          <++> code !(pshow env tm)) <+> line <+> !(ploc fc)
+  perrorRaw (WhenUnifying fc gam env x y err)
+      = withCtxt gam $
+          pure $ errorDesc (reflow "When unifying:" <+> line
+                    <+> "    " <+> code !(pshow env x) <+> line <+> "and:" <+> line
+                    <+> "    " <+> code !(pshow env y)) <+> line <+> !(perrorRaw err)
+                    <+> !(fallbackLoc fc err)
+  perrorRaw (ValidCase fc env (Left tm))
+      = atLoc fc (code !(pshow env tm) <++> reflow "is not a valid impossible case.")
+  perrorRaw (ValidCase fc env (Right err))
+      = pure $ errorDesc (reflow "Impossible pattern gives an error" <+> colon)
+          <+> line <+> !(perrorRaw err) <+> !(fallbackLoc fc err)
+  perrorRaw (UndefinedName fc x)
+      = pure $ errorDesc (reflow "Undefined name" <++> code (pretty0 x) <+> dot) <++> line <+> !(ploc fc)
+          <+> !(didYouMean x)
+  perrorRaw (InvisibleName fc n (Just ns))
+      = pure $ errorDesc ("Name" <++> code (pretty0 n) <++> reflow "is inaccessible since"
+          <++> code (pretty0 ns) <++> reflow "is not explicitly imported.")
+          <+> line <+> !(ploc fc)
+          <+> line <+> reflow "Suggestion: add an explicit" <++> keyword "export" <++> "or" <++> keyword ("public" <++> "export")
+          <++> reflow "modifier. By default, all names are" <++> keyword "private" <++> reflow "in namespace blocks."
+  perrorRaw (InvisibleName fc x Nothing)
+      = pure $ errorDesc ("Name" <++> code (pretty0 x) <++> reflow "is private.") <+> line <+> !(ploc fc)
+          <+> line <+> reflow "Suggestion: add an explicit" <++> keyword "export" <++> "or" <++> keyword ("public" <++> "export")
+          <++> reflow "modifier. By default, all names are" <++> keyword "private" <++> reflow "in namespace blocks."
+  perrorRaw (BadTypeConType fc n)
+      = atLoc fc (reflow "Return type of" <++> code (pretty0 n) <++> reflow "must be" <++> code "Type" <+> dot)
+  perrorRaw (BadDataConType fc n fam)
+      = atLoc fc (reflow "Return type of" <++> code (pretty0 n) <++> reflow "must be in" <++> code (pretty0 fam))
+  perrorRaw (NotCovering fc n IsCovering)
+      = pure $ errorDesc (reflow "Internal error" <++> parens (reflow "Coverage of" <++> code (pretty0 n)))
+  perrorRaw (NotCovering fc n (MissingCases cs))
+      = pure $ errorDesc (code (pretty0 !(prettyName n)) <++> reflow "is not covering.")
+          <+> line <+> !(ploc fc) <+> line
+          <+> reflow "Missing cases" <+> colon <+> line
+          <+> indent 4 (vsep !(traverse (pshow Env.empty) cs)) <+> line
+  perrorRaw (NotCovering fc n (NonCoveringCall ns))
+      = pure $ errorDesc (pretty0 !(prettyName n) <++> reflow "is not covering.")
+          <+> line <+> !(ploc fc) <+> line
+          <+> reflow "Calls non covering function" <+>
+          case ns of
+               [fn] => space <+> pretty0 fn
+               _ => pretty0 's' <+> colon <++> concatWith (surround (comma <+> space)) (pretty0 <$> ns)
+  perrorRaw (NotTotal fc n r)
+      = pure $ errorDesc (code (pretty0 !(prettyName n)) <++> reflow "is not total," <++> pretty0 r)
+          <+> line <+> !(ploc fc)
+  perrorRaw ImpossibleCase
+      = pure $ errorDesc (reflow "<ImpossibleCase: this should never be displayed>")
+  perrorRaw (LinearUsed fc count n)
+      = pure $ errorDesc (reflow "There are" <++> byShow count <++> reflow "uses of linear name"
+          <++> code (pretty0 (sugarName n)) <+> dot)
+          <++> line <+> !(ploc fc)
+          <+> line <+> reflow "Suggestion: linearly bounded variables must be used exactly once."
+  perrorRaw (LinearMisuse fc n exp ctx)
+      = if isErased exp
+           then pure $ errorDesc (code (pretty0 n) <++> reflow "is not accessible in this context.")
+                  <+> line <+> !(ploc fc)
+           else pure $ errorDesc (reflow "Trying to use" <++> prettyRig exp <++> "name"
+                  <++> code (pretty0 (sugarName n)) <++> "in" <++> prettyRel ctx <++> "context.")
+                  <+> line <+> !(ploc fc)
+    where
+      prettyRig : RigCount -> Doc ann
+      prettyRig = elimSemi "irrelevant"
+                           "linear"
+                           (const "unrestricted")
+
+      prettyRel : RigCount -> Doc ann
+      prettyRel = elimSemi "irrelevant"
+                           "relevant"
+                           (const "non-linear")
+  perrorRaw (BorrowPartial fc env tm arg)
+      = atLoc fc (code !(pshow env tm) <++> reflow "borrows argument" <++> code !(pshow env arg) <++> reflow "so must be fully applied.")
+  perrorRaw (BorrowPartialType fc env tm)
+      = atLoc fc (code !(pshow env tm) <++> reflow "borrows, so must return a concrete type.")
+  perrorRaw (AmbiguousName fc ns)
+      = atLoc fc (reflow "Ambiguous name" <++> code (cast $ prettyList ns))
+  perrorRaw (AmbiguousElab fc env ts_in)
+      = do pp <- getPPrint
+           setPPrint ({ fullNamespace := True } pp)
+           catch (do ts_show <- traverse (\(gam, t) => withCtxt gam (pshow env t)) ts_in
+                     let res = vsep [ errorDesc (reflow "Ambiguous elaboration. Possible results" <+> colon)
+                                    , indent 4 (vsep ts_show)
+                                    ] <+> line <+> !(ploc fc)
+                     setPPrint pp
+                     pure res)
+                 (\err => do setPPrint pp
+                             throw err)
+  perrorRaw (AmbiguousSearch fc env tgt ts)
+      = pure $ vsep [ errorDesc (reflow "Multiple solutions found in search of" <+> colon)
+                    , indent 4 !(pshowNoNorm env tgt)
+                    , !(ploc fc)
+                    , reflow "Possible correct results" <+> colon
+                    , indent 4 (vsep !(traverse (pshowNoNorm env) ts))
+                    ]
+  perrorRaw (AllFailed ts)
+      = case allUndefined ts of
+             Just e => perrorRaw e
+             _ => pure $ errorDesc (reflow "Sorry, I can't find any elaboration which works. All errors" <+> colon) <+> line
+                    <+> vsep !(traverse pAlterror ts)
+    where
+      pAlterror : (Maybe Name, Error) -> Core (Doc IdrisAnn)
+      pAlterror (Just n, err)
+         = pure $ "If" <++> code (pretty0 !(aliasName !(getFullName n))) <+> colon <++> !(perrorRaw err)
+      pAlterror (Nothing, err)
+         = pure $ reflow "Possible error" <+> colon <+> line <+> indent 4 !(perrorRaw err)
+  perrorRaw (RecordTypeNeeded fc _)
+      = atLoc fc (reflow "Can't infer type for this record update.")
+  perrorRaw (DuplicatedRecordUpdatePath fc ps)
+      = pure $ vcat $
+        errorDesc (reflow "Duplicated record update paths:")
+        :: map (indent 2 . reAnnotate Syntax . prettyFieldPath) ps
+        ++ [line <+> !(ploc fc)]
+  perrorRaw (NotRecordField fc fld Nothing)
+      = atLoc fc (code (pretty0 fld) <++> reflow "is not part of a record type.")
+  perrorRaw (NotRecordField fc fld (Just ty))
+      = atLoc fc (reflow "Record type" <++> code (pretty0 !(getFullName ty)) <++> reflow "has no field" <++> code (pretty0 fld) <+> dot)
+  perrorRaw (NotRecordType fc ty)
+      = atLoc fc (code (pretty0 !(getFullName ty)) <++> reflow "is not a record type.")
+  perrorRaw (IncompatibleFieldUpdate fc flds)
+      = pure $ reflow "Field update" <++> reAnnotate Syntax (prettyFieldPath flds)
+               <++> reflow "not compatible with other updates at" <+> colon <+> line <+> !(ploc fc)
+  perrorRaw (InvalidArgs fc env [n] tm)
+      = pure $ errorDesc (code (pretty0 n) <++> reflow "is not a valid argument in" <++> !(pshow env tm)
+          <+> dot) <+> line <+> !(ploc fc)
+  perrorRaw (InvalidArgs fc env ns tm)
+      = pure $ errorDesc (concatWith (surround (comma <+> space)) (code . pretty0 <$> ns)
+          <++> reflow "are not valid arguments in" <++> !(pshow env tm) <+> dot)
+          <+> line <+> !(ploc fc)
+  perrorRaw (TryWithImplicits fc env imps)
+      = pure $ errorDesc (reflow "Need to bind implicits"
+          <++> concatWith (surround (comma <+> space)) !(traverse (tshow env) imps) <+> dot)
+          <+> line <+> !(ploc fc)
+    where
+      tshow : {vars : _} ->
+              Env Term vars -> (Name, Term vars) -> Core (Doc IdrisAnn)
+      tshow env (n, ty) = pure $ pretty0 n <++> colon <++> code !(pshow env ty)
+  perrorRaw (BadUnboundImplicit fc env n ty)
+      = pure $ errorDesc (reflow "Can't bind name" <++> code (pretty0 (nameRoot n))
+          <++> reflow "with type" <++> code !(pshow env ty)
+          <+> colon) <+> line <+> !(ploc fc) <+> line <+> reflow "Suggestion: try an explicit bind."
+  perrorRaw (CantSolveGoal fc gam env g reason)
+      = do res <- withCtxt gam $ do
+             let (_ ** (env', g')) = dropEnv env g
+             pure $ errorDesc (reflow "Can't find an implementation for" <++> code !(pshow env' g')
+                      <+> dot) <+> line <+> !(ploc fc)
+           case reason of
+                Nothing => pure res
+                Just r => do rdesc <- perrorRaw r
+                             pure (res <+> line <+>
+                                   (reflow "Possible cause:" <++> rdesc))
+
+  perrorRaw (GrowingSearch fc gam earlier later hints)
+      = withCtxt gam $ do
+          let (_ ** (eenv, egoal)) = dropEnv Env.empty earlier
+          let (_ ** (lenv, lgoal)) = dropEnv Env.empty later
+          let chain = case hints of
+                           [] => emptyDoc
+                           _ => line <+> reflow "through" <++> concatWith (surround " --> ") (pretty0 <$> hints)
+          pure $ errorDesc (reflow "Can't find an implementation: the search grows from"
+                      <++> code !(pshow eenv egoal) <++> reflow "to" <++> code !(pshow lenv lgoal)
+                      <+> dot) <+> line <+> !(ploc fc) <+> chain
+                      <+> line <+> reflow "Suggestion: break the recursive hint cycle or supply an explicit implementation."
+
+  perrorRaw (DeterminingArg fc n i env g)
+      = pure $ errorDesc (reflow "Can't find an implementation for" <++> code !(pshow env g) <+> line
+          <+> reflow "since I can't infer a value for argument" <++> code (pretty0 n) <+> dot)
+          <+> line <+> !(ploc fc)
+  perrorRaw (UnsolvedHoles hs)
+      = pure $ errorDesc (reflow "Unsolved holes" <+> colon) <+> line <+> !(prettyHoles hs)
+    where
+      prettyHoles : List (FC, Name) -> Core (Doc IdrisAnn)
+      prettyHoles [] = pure emptyDoc
+      prettyHoles ((fc, n) :: hs)
+          = pure $ meta (pretty0 n) <++> reflow "introduced at:" <++> !(ploc fc) <+> !(prettyHoles hs)
+  perrorRaw (CantInferArgType fc env n h ty)
+      = pure $ errorDesc (reflow "Can't infer type for argument" <++> code (pretty0 n)) <+> line
+          <+> "Got" <++> code !(pshow env ty) <++> reflow "with hole" <++> meta (pretty0 h) <+> dot
+          <+> line <+> !(ploc fc)
+  perrorRaw (SolvedNamedHole fc env h tm)
+      = pure $ errorDesc (reflow "Named hole" <++> meta (pretty0 h)
+          <++> reflow "has been solved by unification.") <+> line
+          <+> "Result" <+> colon <++> code !(pshow env tm)
+          <+> line <+> !(ploc fc)
+  perrorRaw (VisibilityError fc vx x vy y)
+      = atLoc fc (keyword (pretty0 vx) <++> code (pretty0 (sugarName x)) <++> reflow "cannot refer to" <++> keyword (pretty0 vy) <++> code (pretty0 (sugarName y)))
+  perrorRaw (NonLinearPattern fc n)
+      = atLoc fc (reflow "Non linear pattern" <++> code (pretty0 (sugarName n)) <+> dot)
+  perrorRaw (BadPattern fc n)
+      = atLoc fc (reflow "Pattern not allowed here" <+> colon <++> code (pretty0 n) <+> dot)
+  perrorRaw (NoDeclaration fc n)
+      = pure $ !(atLoc fc (reflow "No type declaration for" <++> code (pretty0 n) <+> dot)) <+> !(didYouMean n)
+  perrorRaw (AlreadyDefined fc n)
+      = atLoc fc (code (pretty0 n) <++> reflow "is already defined.")
+  perrorRaw (NotFunctionType fc env tm)
+      = atLoc fc (code !(pshow env tm) <++> reflow "is not a function type.")
+  perrorRaw (RewriteNoChange fc env rule ty)
+      = atLoc fc (reflow "Rewriting by" <++> code !(pshow env rule) <++> reflow "did not change type" <++> code !(pshow env ty) <+> dot)
+  perrorRaw (NotRewriteRule fc env rule)
+      = atLoc fc (code !(pshow env rule) <++> reflow "is not a rewrite rule type.")
+  perrorRaw (CaseCompile fc n DifferingArgNumbers)
+      = atLoc fc (reflow "Patterns for" <++> code (pretty0 !(prettyName n)) <++> reflow "have differing numbers of arguments.")
+  perrorRaw (CaseCompile fc n DifferingTypes)
+      = atLoc fc (reflow "Patterns for" <++> code (pretty0 !(prettyName n)) <++> reflow "require matching on different types.")
+  perrorRaw (CaseCompile fc n UnknownType)
+      = atLoc fc (reflow "Can't infer type to match in" <++> code (pretty0 !(prettyName n)) <+> dot)
+  perrorRaw (BadDotPattern fc env reason x y)
+      = atLoc fc (reflow "Can't match on" <++> code !(pshow env x) <++> parens (pretty reason) <+> dot)
+  perrorRaw (MatchTooSpecific fc env tm)
+      = atLoc fc (reflow "Can't match on" <++> code !(pshow env tm) <++> reflow "as it must have a polymorphic type.")
+  perrorRaw (BadImplicit fc str)
+      = pure $ errorDesc (reflow "Can't infer type for unbound implicit name" <++> code (pretty0 str) <+> dot)
+          <+> line <+> !(ploc fc) <+> line <+> reflow "Suggestion: try making it a bound implicit."
+  perrorRaw (GenericMsg fc str) = pure $ pretty0 str <+> line <+> !(ploc fc)
+  perrorRaw (GenericMsgSol fc header solutionHeader solutions)
+      = pure $ pretty0 header <+> line <+> !(ploc fc)
+         <+> line
+         <+> fromString "\{solutionHeader}:" <+> line
+         <+> indent 1 (vsep (map (\s => "-" <++> pretty0 s) solutions))
+  perrorRaw (OperatorBindingMismatch fc expected actual opName rhs candidates)
+      = pure $ "Operator" <++> pretty0 !(getFullName (fromEither opName)) <++> "is"
+         <++> printBindingInfo expected-- .bindingInfo
+         <++> "operator, but is used as" <++> printBindingModifier actual.getBinder
+         <++> "operator."
+         <+> line <+> !(ploc fc)
+         <+> "Explanation: regular, typebind and autobind operators all use a slightly different"
+         <++> "syntax, typebind looks like this: '(name : type)" <++> infixOpName
+         <++> "expr', autobind looks like this: '(name <- expr)" <++> infixOpName
+         <++> "expr'."
+         <+> line <+> line
+         <+> "Possible solutions:" <+> line
+         <+> indent 1 (vsep (map ("-" <++>)
+             (expressionDiagnostic ++ [fixityDiagnostic, moduleDiagnostic] ++ spellingCandidates)))
+      where
+        spellingCandidates : List (Doc IdrisAnn)
+        spellingCandidates = case candidates of
+                                [] => []
+                                [x] => ["Did you mean" <++> enclose "'" "'" (pretty0 x) <++> "?"]
+                                xs => ["Did you mean either of:" <++> hcat (punctuate ", "
+                                         (map (enclose "'" "'" . pretty0) xs)) <++> "?"]
 
 
-      moduleDiagnostic : Doc IdrisAnn
-      moduleDiagnostic = case expected of
-                              UndeclaredFixity => "Import a module that exports a suitable fixity."
-                              (DeclaredFixity e) => "Hide or remove the fixity at" <++> byShow e.fc
-                                  <++> "and import a module that exports a compatible fixity."
+        moduleDiagnostic : Doc IdrisAnn
+        moduleDiagnostic = case expected of
+                                UndeclaredFixity => "Import a module that exports a suitable fixity."
+                                (DeclaredFixity e) => "Hide or remove the fixity at" <++> byShow e.fc
+                                    <++> "and import a module that exports a compatible fixity."
 
-      infixOpName : Doc IdrisAnn
-      infixOpName = case opName of
-                         Left backtickedOp => enclose "`" "`" (byShow backtickedOp)
-                         Right symbolOp => byShow symbolOp
+        infixOpName : Doc IdrisAnn
+        infixOpName = case opName of
+                           Left backtickedOp => enclose "`" "`" (byShow backtickedOp)
+                           Right symbolOp => byShow symbolOp
 
-      displayFixityInfo : FixityInfo -> BindingModifier -> Doc IdrisAnn
-      displayFixityInfo (MkFixityInfo fc1 vis _ fix precedence) NotBinding
-        = byShow vis <++> byShow fix <++> byShow precedence <++> pretty0 (fromEither opName)
-      displayFixityInfo (MkFixityInfo _ vis _ fix precedence) usedBinder
-        = byShow vis <++> byShow usedBinder <++> byShow fix <++> byShow precedence <++> pretty0 (fromEither opName)
+        displayFixityInfo : FixityInfo -> BindingModifier -> Doc IdrisAnn
+        displayFixityInfo (MkFixityInfo fc1 vis _ fix precedence) NotBinding
+          = byShow vis <++> byShow fix <++> byShow precedence <++> pretty0 (fromEither opName)
+        displayFixityInfo (MkFixityInfo _ vis _ fix precedence) usedBinder
+          = byShow vis <++> byShow usedBinder <++> byShow fix <++> byShow precedence <++> pretty0 (fromEither opName)
 
-      printE : Doc () -> Doc IdrisAnn
-      printE x = reAnnotate (const Code) x
+        printE : Doc () -> Doc IdrisAnn
+        printE x = reAnnotate (const Code) x
 
-      expressionDiagnostic : List (Doc IdrisAnn)
-      expressionDiagnostic = case expected of
-          UndeclaredFixity => []
-          DeclaredFixity e => let sentence = "Write the expression using" <++> byShow e.bindingInfo <++> "syntax:"
-            in pure $ sentence <++> enclose "'" "'" (case e.bindingInfo of
-                    NotBinding =>
-                       printE actual.getLhs <++> infixOpName <++> printE rhs
-                    Autobind =>
-                       parens (maybe "_" printE actual.getBoundPat <++> "<-"
-                               <++> printE actual.getLhs)
-                       <++> infixOpName <++> printE rhs
-                    Typebind =>
-                       parens (maybe "_" printE actual.getBoundPat <++> ":"
-                               <++> printE actual.getLhs)
-                       <++> infixOpName <++> printE rhs
-                    ) <+> dot
-
-
-      fixityDiagnostic : Doc IdrisAnn
-      fixityDiagnostic = case expected of
-           UndeclaredFixity => "Define a new fixity:" <++> "infixr 0" <++> infixOpName
-           (DeclaredFixity fix) =>
-            "Change the fixity defined at" <++> pretty0 fix.fc <++> "to"
-            <++> enclose "'" "'" (displayFixityInfo fix actual.getBinder)
-            <+> dot
-
-      printBindingModifier : BindingModifier -> Doc IdrisAnn
-      printBindingModifier NotBinding = "a regular"
-      printBindingModifier Typebind = "a type-binding (typebind)"
-      printBindingModifier Autobind = "an automatically-binding (autobind)"
-
-      printBindingInfo : FixityDeclarationInfo -> Doc IdrisAnn
-      printBindingInfo UndeclaredFixity = "a regular"
-      printBindingInfo (DeclaredFixity x) = printBindingModifier x.bindingInfo
+        expressionDiagnostic : List (Doc IdrisAnn)
+        expressionDiagnostic = case expected of
+            UndeclaredFixity => []
+            DeclaredFixity e => let sentence = "Write the expression using" <++> byShow e.bindingInfo <++> "syntax:"
+              in pure $ sentence <++> enclose "'" "'" (case e.bindingInfo of
+                      NotBinding =>
+                         printE actual.getLhs <++> infixOpName <++> printE rhs
+                      Autobind =>
+                         parens (maybe "_" printE actual.getBoundPat <++> "<-"
+                                 <++> printE actual.getLhs)
+                         <++> infixOpName <++> printE rhs
+                      Typebind =>
+                         parens (maybe "_" printE actual.getBoundPat <++> ":"
+                                 <++> printE actual.getLhs)
+                         <++> infixOpName <++> printE rhs
+                      ) <+> dot
 
 
-perrorRaw (TTCError msg)
-    = pure $ errorDesc (reflow "Error in TTC file" <+> colon <++> byShow msg)
-perrorRaw (FileErr fname err)
-    = pure $ errorDesc (reflow "File error in" <++> pretty0 fname <++> colon)
-       <++> byShow err
-perrorRaw (CantFindPackage fname)
-    = pure $ errorDesc (reflow "Can't find package " <++> pretty0 fname)
-perrorRaw (LazyImplicitFunction fc)
-    = pure $ errorDesc (reflow "Implicit lazy functions are not yet supported.") <+> line <+> !(ploc fc)
-perrorRaw (LazyPatternVar fc)
-    = pure $ errorDesc (reflow "Defining lazy functions via pattern matching is not yet supported.") <+> line <+> !(ploc fc)
-perrorRaw (LexFail fc msg)
-    = pure $ errorDesc (pretty0 msg) <+> line <+> !(ploc fc)
-perrorRaw (ParseFail ((fc, msg) ::: Nil))
-    = pure $ errorDesc (pretty0 msg) <+> line <+> !(ploc fc)
-perrorRaw (ParseFail errs)
-    = do -- The last alternative's error is shown, and how many others failed.
-         let (fc, msg) = List1.last errs
-         let others = pred (length (nub (forget errs)))
-         pure $ errorDesc (reflow "Couldn't parse any alternatives" <+> colon) <+> line
-           <+> warning (pretty0 "1: \{msg}") <+> line <+> !(ploc fc)
-           <+> (if others == 0 then emptyDoc else meta (pretty0 "... (\{show others} others)"))
-perrorRaw (ModuleNotFound fc ns)
-    = pure $ errorDesc ("Module" <++> annotate FileCtxt (pretty0 ns) <++> reflow "not found")
+        fixityDiagnostic : Doc IdrisAnn
+        fixityDiagnostic = case expected of
+             UndeclaredFixity => "Define a new fixity:" <++> "infixr 0" <++> infixOpName
+             (DeclaredFixity fix) =>
+              "Change the fixity defined at" <++> pretty0 fix.fc <++> "to"
+              <++> enclose "'" "'" (displayFixityInfo fix actual.getBinder)
+              <+> dot
+
+        printBindingModifier : BindingModifier -> Doc IdrisAnn
+        printBindingModifier NotBinding = "a regular"
+        printBindingModifier Typebind = "a type-binding (typebind)"
+        printBindingModifier Autobind = "an automatically-binding (autobind)"
+
+        printBindingInfo : FixityDeclarationInfo -> Doc IdrisAnn
+        printBindingInfo UndeclaredFixity = "a regular"
+        printBindingInfo (DeclaredFixity x) = printBindingModifier x.bindingInfo
+
+
+  perrorRaw (TTCError msg)
+      = pure $ errorDesc (reflow "Error in TTC file" <+> colon <++> byShow msg)
+  perrorRaw (FileErr fname err)
+      = pure $ errorDesc (reflow "File error in" <++> pretty0 fname <++> colon)
+         <++> byShow err
+  perrorRaw (CantFindPackage fname)
+      = pure $ errorDesc (reflow "Can't find package " <++> pretty0 fname)
+  perrorRaw (LazyImplicitFunction fc)
+      = pure $ errorDesc (reflow "Implicit lazy functions are not yet supported.") <+> line <+> !(ploc fc)
+  perrorRaw (LazyPatternVar fc)
+      = pure $ errorDesc (reflow "Defining lazy functions via pattern matching is not yet supported.") <+> line <+> !(ploc fc)
+  perrorRaw (LexFail fc msg)
+      = pure $ errorDesc (pretty0 msg) <+> line <+> !(ploc fc)
+  perrorRaw (ParseFail ((fc, msg) ::: Nil))
+      = pure $ errorDesc (pretty0 msg) <+> line <+> !(ploc fc)
+  perrorRaw (ParseFail errs)
+      = do -- The last alternative's error is shown, and how many others failed.
+           let (fc, msg) = List1.last errs
+           let others = pred (length (nub (forget errs)))
+           pure $ errorDesc (reflow "Couldn't parse any alternatives" <+> colon) <+> line
+             <+> warning (pretty0 "1: \{msg}") <+> line <+> !(ploc fc)
+             <+> (if others == 0 then emptyDoc else meta (pretty0 "... (\{show others} others)"))
+  perrorRaw (ModuleNotFound fc ns)
+      = pure $ errorDesc ("Module" <++> annotate FileCtxt (pretty0 ns) <++> reflow "not found")
+          <+> line <+> !(ploc fc)
+  perrorRaw (InternalError str) = pure $ errorDesc (reflow "INTERNAL ERROR" <+> colon) <++> pretty0 str
+  perrorRaw (Unsupported fc r)
+      = pure $ errorDesc (pretty0 ("unsupported: " ++ refusal r) <+> dot) <+> line <+> !(ploc fc)
+          <+> line <+> reflow ("Suggestion: " ++ guidance r)
+    where
+      -- Why the pragma is refused: what it would have the checker do.
+      reason : Refused p -> String
+      reason RunsScript = "runs an explicit elaborator script, which this compiler does not support"
+      reason Exports = "names a function for a foreign language to call, and this compiler has no foreign interface"
+      reason ExportsByOldName = "names a function for a foreign language to call, and this compiler has no foreign interface"
+      reason Starts = "names an expression for a REPL session to run, and this compiler runs no REPL"
+
+      refusal : CheckerRefusal -> String
+      refusal (RefusedPragma p why) = "the pragma %" ++ Pragma.spelling p ++ " " ++ reason why
+      refusal (RefusedElab op) = "unsupported elaborator operation " ++ show op
+      refusal (Script p _)
+          = "the package field `\{propertySpelling p}` runs a shell script, which this compiler does not run"
+
+      guidance : CheckerRefusal -> String
+      guidance (RefusedPragma _ RunsScript) = "write the generated definitions directly instead of running elaborator reflection."
+      guidance (RefusedElab _) = "use a pure expression macro with supported elaborator operations."
+      guidance (RefusedPragma _ Exports) = "remove the foreign export pragma; foreign code cannot call into Idris in this compiler."
+      guidance (RefusedPragma _ ExportsByOldName) = "remove the foreign export pragma; foreign code cannot call into Idris in this compiler."
+      guidance (RefusedPragma _ Starts) = "define `main : IO ()` instead of a `%start` REPL entry point."
+      guidance (Script _ _) = "remove the package build hook and run build steps outside the `.ipkg` file."
+  perrorRaw (UserError str) = pure . errorDesc $ pretty0 str
+  perrorRaw (BadMultiline fc str)
+    = pure $ errorDesc (reflow "While processing multi-line string" <+> dot <++> pretty0 str <+> dot)
         <+> line <+> !(ploc fc)
-perrorRaw (InternalError str) = pure $ errorDesc (reflow "INTERNAL ERROR" <+> colon) <++> pretty0 str
-perrorRaw (Unsupported fc r)
-    = pure $ errorDesc (pretty0 ("unsupported: " ++ refusal r) <+> dot) <+> line <+> !(ploc fc)
-        <+> line <+> reflow ("Suggestion: " ++ guidance r)
-  where
-    -- Why the pragma is refused: what it would have the checker do.
-    reason : Refused p -> String
-    reason RunsScript = "runs an explicit elaborator script, which this compiler does not support"
-    reason Exports = "names a function for a foreign language to call, and this compiler has no foreign interface"
-    reason ExportsByOldName = "names a function for a foreign language to call, and this compiler has no foreign interface"
-    reason Starts = "names an expression for a REPL session to run, and this compiler runs no REPL"
 
-    refusal : CheckerRefusal -> String
-    refusal (RefusedPragma p why) = "the pragma %" ++ Pragma.spelling p ++ " " ++ reason why
-    refusal (RefusedElab op) = "unsupported elaborator operation " ++ show op
-    refusal (Script p _)
-        = "the package field `\{propertySpelling p}` runs a shell script, which this compiler does not run"
-
-    guidance : CheckerRefusal -> String
-    guidance (RefusedPragma _ RunsScript) = "write the generated definitions directly instead of running elaborator reflection."
-    guidance (RefusedElab _) = "use a pure expression macro with supported elaborator operations."
-    guidance (RefusedPragma _ Exports) = "remove the foreign export pragma; foreign code cannot call into Idris in this compiler."
-    guidance (RefusedPragma _ ExportsByOldName) = "remove the foreign export pragma; foreign code cannot call into Idris in this compiler."
-    guidance (RefusedPragma _ Starts) = "define `main : IO ()` instead of a `%start` REPL entry point."
-    guidance (Script _ _) = "remove the package build hook and run build steps outside the `.ipkg` file."
-perrorRaw (UserError str) = pure . errorDesc $ pretty0 str
-perrorRaw (BadMultiline fc str)
-  = pure $ errorDesc (reflow "While processing multi-line string" <+> dot <++> pretty0 str <+> dot)
+  perrorRaw (FailingDidNotFail fc)
+    = pure $ errorDesc (reflow "Failing block did not fail" <+> dot)
       <+> line <+> !(ploc fc)
+  perrorRaw (FailingWrongError fc msg err)
+    = pure $ vcat [ errorDesc (reflow "Failing block failed with the wrong error" <+> dot)
+                  , !(ploc fc)
+                  , "Expected" <++> dquote <+> pretty0 msg <+> dquote <++> "but got:"
+                  , vsep !(traverse perrorRaw (forget err))
+                  ]
 
-perrorRaw (FailingDidNotFail fc)
-  = pure $ errorDesc (reflow "Failing block did not fail" <+> dot)
-    <+> line <+> !(ploc fc)
-perrorRaw (FailingWrongError fc msg err)
-  = pure $ vcat [ errorDesc (reflow "Failing block failed with the wrong error" <+> dot)
-                , !(ploc fc)
-                , "Expected" <++> dquote <+> pretty0 msg <+> dquote <++> "but got:"
-                , vsep !(traverse perrorRaw (forget err))
-                ]
+  perrorRaw (InType fc n err) = inStage "While processing type of" fc n err
+  perrorRaw (InCon n err) = inStage "While processing constructor" n.fc n.val err
+  perrorRaw (InLHS fc n err) = inStage "While processing left hand side of" fc n err
+  perrorRaw (InRHS fc n err) = inStage "While processing right hand side of" fc n err
 
-perrorRaw (InType fc n err)
-    = pure $ hsep [ errorDesc (reflow "While processing type of" <++> code (pretty0 !(prettyName n))) <+> dot
-                  , !(perrorRaw err)
-                  ] <+> !(fallbackLoc fc err)
-perrorRaw (InCon n err)
-    = pure $ hsep [ errorDesc (reflow "While processing constructor" <++> code (pretty0 !(prettyName n.val))) <+> dot
-                  , !(perrorRaw err)
-                  ] <+> !(fallbackLoc n.fc err)
-perrorRaw (InLHS fc n err)
-    = pure $ hsep [ errorDesc (reflow "While processing left hand side of" <++> code (pretty0 !(prettyName n))) <+> dot
-                  , !(perrorRaw err)
-                  ] <+> !(fallbackLoc fc err)
-perrorRaw (InRHS fc n err)
-    = pure $ hsep [ errorDesc (reflow "While processing right hand side of" <++> code (pretty0 !(prettyName n))) <+> dot
-                  , !(perrorRaw err)
-                  ] <+> !(fallbackLoc fc err)
-
-perrorRaw (WarningAsError warn) = pwarningRaw warn
+  perrorRaw (WarningAsError warn) = pwarningRaw warn
 
 export
 perror : {auto c : Ref Ctxt Defs} ->

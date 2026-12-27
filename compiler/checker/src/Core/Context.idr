@@ -1152,10 +1152,6 @@ export
 data Ctxt : Type where
 
 
-export
-clearDefs : Defs -> Defs
-clearDefs defs = { gamma->lookupReturns := ReturnsReducing } defs
-
 ||| A context holding nothing, over the session's table of identifiers and
 ||| what the session found of the modules' files, and of the work it did.
 export
@@ -1460,18 +1456,20 @@ blockOwner parent
                                     OwnDefinition => Resolved parent
                      Nothing => Resolved parent
 
+lookupBindingOf : Context -> Name -> Core (Maybe (Either GlobalDef LoadedDef, Bool))
+lookupBindingOf ctxt n
+    = case getNameID n ctxt of
+           Just i => do Just entry <- entryById i ctxt | Nothing => pure Nothing
+                        b <- readBinding ctxt (KeepsDecodedAt i) entry
+                        pure (Just (b, True))
+           Nothing => do Just entry <- lookupUnimported n ctxt | Nothing => pure Nothing
+                         b <- readBinding ctxt KeepsPrivate entry
+                         pure (Just (b, False))
+
 -- Read a binding preserving its LoadedDef owner if it was loaded from a TTC.
 bindingOf : Context -> FC -> Name -> Core (Either GlobalDef LoadedDef, Bool)
 bindingOf ctxt fc n
-    = case getNameID n ctxt of
-           Just i => do Just entry <- entryById i ctxt
-                          | Nothing => throw (UndefinedName fc n)
-                        b <- readBinding ctxt (KeepsDecodedAt i) entry
-                        pure (b, True)
-           Nothing => do Just entry <- lookupUnimported n ctxt
-                           | Nothing => throw (UndefinedName fc n)
-                         b <- readBinding ctxt KeepsPrivate entry
-                         pure (b, False)
+    = maybe (throw (UndefinedName fc n)) pure !(lookupBindingOf ctxt n)
 
 writeUpdatedBinding : {auto c : Ref Ctxt Defs} -> Name -> Either GlobalDef LoadedDef -> Bool -> Core ()
 writeUpdatedBinding n binding True = ignore $ writeEntry n (Decoded binding)
@@ -1484,14 +1482,7 @@ updateDef : {auto c : Ref Ctxt Defs} ->
             Name -> (Def -> Maybe Def) -> Core ()
 updateDef n fdef
     = do defs <- get Ctxt
-         mres <- case getNameID n (gamma defs) of
-                      Just i => do Just entry <- entryById i (gamma defs) | Nothing => pure Nothing
-                                   b <- readBinding (gamma defs) (KeepsDecodedAt i) entry
-                                   pure (Just (b, True))
-                      Nothing => do Just entry <- lookupUnimported n (gamma defs) | Nothing => pure Nothing
-                                    b <- readBinding (gamma defs) KeepsPrivate entry
-                                    pure (Just (b, False))
-         Just (binding, inMain) <- pure mres | Nothing => pure ()
+         Just (binding, inMain) <- lookupBindingOf (gamma defs) n | Nothing => pure ()
          case fdef (definition (either id snd binding)) of
               Nothing => pure ()
               Just def' => do
