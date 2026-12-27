@@ -12,6 +12,7 @@ import Data.List.Quantifiers
 import Data.Maybe
 import Data.Nat
 import Data.Vect
+import Decidable.Equality
 import UOp.Arena
 import UOp.Bits
 import UOp.Eval
@@ -1140,13 +1141,13 @@ ctMissingRootSpecsRejected eq = case eq of {}
   (0 lB : LinkedProof PhPostArrays imports SweepClients.ctBeforeMod) ->
   (0 lA : LinkedProof PhPostArrays imports SweepClients.ctAfterMod) ->
   (0 packEq : DensePackedSite SweepClients.ctCallerPrePack SweepClients.ctCallerA SweepClients.ctSiteB SweepClients.ctSiteA) ->
-  (0 bodyObs : FnModLaw (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctBeforeMod lB)
-                        (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctAfterMod lA)
-                        SweepClients.ctCallerB SweepClients.ctCallerA) ->
+  (0 callerSteps : DirectCallerStepProof (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctBeforeMod lB)
+                                         (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctAfterMod lA)
+                                         SweepClients.ctCallerB SweepClients.ctCallerA) ->
   ModulePlan imports PhPostArrays PhPostArrays (plainAt Nothing hw SweepClients.ctBeforeMod) Sweep.noPlans
              SweepClients.ctBeforeMod SweepClients.ctAfterMod lB lA
              [SweepClients.ctCallerB, SweepClients.ctWorkerB] [SweepClients.ctCallerA, SweepClients.ctWorkerA]
-ctPosPlan lB lA packEq bodyObs =
+ctPosPlan lB lA packEq callerSteps =
   MPCons
     (MECoupledTransfer
       (MkCoupledTransferEdit
@@ -1164,7 +1165,7 @@ ctPosPlan lB lA packEq bodyObs =
          packEq
          (SweepClients.ctTailA ** (Here, Refl, Refl))
          [[(), ()], [Refl]]
-         bodyObs))
+         callerSteps))
     MPNil
 
 0 ctPosTransfer :
@@ -1172,54 +1173,54 @@ ctPosPlan lB lA packEq bodyObs =
   (0 lB : LinkedProof PhPostArrays imports SweepClients.ctBeforeMod) ->
   (0 lA : LinkedProof PhPostArrays imports SweepClients.ctAfterMod) ->
   (0 packEq : DensePackedSite SweepClients.ctCallerPrePack SweepClients.ctCallerA SweepClients.ctSiteB SweepClients.ctSiteA) ->
-  (0 bodyObs : FnModLaw (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctBeforeMod lB)
-                        (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctAfterMod lA)
-                        SweepClients.ctCallerB SweepClients.ctCallerA) ->
+  (0 callerSteps : DirectCallerStepProof (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctBeforeMod lB)
+                                         (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctAfterMod lA)
+                                         SweepClients.ctCallerB SweepClients.ctCallerA) ->
   Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.ctBeforeMod SweepClients.ctAfterMod
-ctPosTransfer lB lA packEq bodyObs =
+ctPosTransfer lB lA packEq callerSteps =
   commitModuleStep Refl lB lA Sweep.noPlans Sweep.noRootNoPlans Refl
     [Evidence SweepClients.ctCallerB (There Here, Refl)]
     ctDistinctBefore ctDistinctAfter
     (PermSwap SweepClients.ctCallerB SweepClients.ctWorkerB [])
     (PermSwap SweepClients.ctCallerA SweepClients.ctWorkerA [])
-    (ctPosPlan lB lA packEq bodyObs)
+    (ctPosPlan lB lA packEq callerSteps)
 
 0 ctPosObs :
   {0 imports : RustRegistry} -> {0 hw : HwTarget} ->
   (0 lB : LinkedProof PhPostArrays imports SweepClients.ctBeforeMod) ->
   (0 lA : LinkedProof PhPostArrays imports SweepClients.ctAfterMod) ->
   (0 packEq : DensePackedSite SweepClients.ctCallerPrePack SweepClients.ctCallerA SweepClients.ctSiteB SweepClients.ctSiteA) ->
-  (0 bodyObs : FnModLaw (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctBeforeMod lB)
-                        (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctAfterMod lA)
-                        SweepClients.ctCallerB SweepClients.ctCallerA) ->
+  (0 callerSteps : DirectCallerStepProof (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctBeforeMod lB)
+                                         (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctAfterMod lA)
+                                         SweepClients.ctCallerB SweepClients.ctCallerA) ->
   LinkedModuleObs (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctBeforeMod lB)
                   (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctAfterMod lA)
-ctPosObs lB lA packEq bodyObs =
+ctPosObs lB lA packEq callerSteps =
   moduleStepObs [Evidence SweepClients.ctCallerB (There Here, Refl)]
     ctDistinctBefore ctDistinctAfter
     (PermSwap SweepClients.ctCallerB SweepClients.ctWorkerB [])
     (PermSwap SweepClients.ctCallerA SweepClients.ctWorkerA [])
-    (ctPosPlan lB lA packEq bodyObs)
+    (ctPosPlan lB lA packEq callerSteps)
 
 0 ctPosRootAbi :
   {0 imports : RustRegistry} -> {0 hw : HwTarget} ->
   (0 lB : LinkedProof PhPostArrays imports SweepClients.ctBeforeMod) ->
   (0 lA : LinkedProof PhPostArrays imports SweepClients.ctAfterMod) ->
   (0 packEq : DensePackedSite SweepClients.ctCallerPrePack SweepClients.ctCallerA SweepClients.ctSiteB SweepClients.ctSiteA) ->
-  (0 bodyObs : FnModLaw (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctBeforeMod lB)
-                        (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctAfterMod lA)
-                        SweepClients.ctCallerB SweepClients.ctCallerA) ->
+  (0 callerSteps : DirectCallerStepProof (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctBeforeMod lB)
+                                         (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctAfterMod lA)
+                                         SweepClients.ctCallerB SweepClients.ctCallerA) ->
   (f1 : FnGraph ** f2 : FnGraph **
     ( find (\g => g.fnId == SweepClients.ctCallerId) SweepClients.ctBeforeMod.fns = Just f1
     , find (\g => g.fnId == SweepClients.ctCallerId) SweepClients.ctAfterMod.fns = Just f2
     , RootParamSpecs f2 = RootParamSpecs f1
     , f2.retTy = f1.retTy ))
-ctPosRootAbi lB lA packEq bodyObs =
+ctPosRootAbi lB lA packEq callerSteps =
   moduleStepRootAbi [Evidence SweepClients.ctCallerB (There Here, Refl)]
     ctDistinctBefore ctDistinctAfter
     (PermSwap SweepClients.ctCallerB SweepClients.ctWorkerB [])
     (PermSwap SweepClients.ctCallerA SweepClients.ctWorkerA [])
-    (ctPosPlan lB lA packEq bodyObs) SweepClients.ctCallerId Here
+    (ctPosPlan lB lA packEq callerSteps) SweepClients.ctCallerId Here
 
 -- Positive folds-only ModulePlan (MECaller + MERetire + MERetire + MEGenerate with FoldWorkerOrigin)
 public export
@@ -1346,8 +1347,9 @@ wcValTrueNeqFalse eq = case eq of {}
 0 wcCellHeap : Heap
 wcCellHeap = snd (construct FreshCell (MkCtorTag 0 0) [Whole (TBool ** VBool True)] UOp.Eval.emptyHeap)
 
-0 bindRight : {0 e, a, b : Type} -> (x : a) -> (f : a -> Either e b) -> (Right {a = e} x >>= f) = f x
-bindRight _ _ = Refl
+0 decEqSum0 : decEqTy (TSum 0) (TSum 0) = Yes Refl
+decEqSum0 with (irrelevantEq (equalNatSound 0 0 Refl))
+  _ | Refl = Refl
 
 0 noFinFuel : {0 o : EvalOutcome} -> {0 h : Heap} -> o = OutFault FaultOutOfFuel h -> Finished o -> Void
 noFinFuel Refl f = case f of {}
@@ -1356,15 +1358,15 @@ noFinFuel Refl f = case f of {}
                    evalRegionWith oracle 1 acc SweepClients.wcBeforeMod.fns SweepClients.wcWorkerB
                      SweepClients.wcWorkerB.root [] (MkScope [] []) UOp.Eval.emptyHeap
                      = Right ((TSum 0 ** VCell (At 1)), SweepClients.wcCellHeap, MkFuelRem 0 LTEZero)
-evalWorkerTrue _ (Access _) = Refl
+evalWorkerTrue _ (Access _) with (irrelevantEq (equalNatSound 0 0 Refl))
+  _ | Refl = Refl
 
 0 evalBeforeTrueStep : (oracle : HostOracle) -> (0 acc : Accessible LT 2) ->
                        evalRegionWith oracle 2 acc SweepClients.wcBeforeMod.fns SweepClients.wcCallerB
                          SweepClients.wcCallerB.root [] (MkScope [] []) UOp.Eval.emptyHeap
                          = Right ((TBool ** VBool True), SweepClients.wcCellHeap, MkFuelRem 0 LTEZero)
-evalBeforeTrueStep oracle (Access rec) =
-  rewrite evalWorkerTrue oracle (rec 1 (LTESucc reflexive)) in
-  Refl
+evalBeforeTrueStep oracle (Access rec) with (irrelevantEq (equalNatSound 0 0 Refl))
+  _ | Refl = rewrite evalWorkerTrue oracle (rec 1 (LTESucc reflexive)) in rewrite decEqSum0 in Refl
 
 0 evalBeforeTrue : (oracle : HostOracle) ->
                    runFnWith oracle 2 SweepClients.wcBeforeMod.fns SweepClients.wcCallerB [] UOp.Eval.emptyHeap
@@ -1433,7 +1435,8 @@ wcWrongConstNoRunsEquiv oracle (_, fwd, _, _, _) =
   (0 eqA : edit.callerAfter = SweepClients.wcCallerA) ->
   Void
 wcWrongConstBlocked oracle okO entry edit eqB eqA =
-  let 0 obs1 = replace {p = \f => FnModLaw (MkLinkedMod {plain} wcBeforeMod lB) (MkLinkedMod {plain} wcAfterMod lA) f edit.callerAfter} eqB edit.callerObs
+  let 0 obs0 = stepProofToFnModLaw edit.callerSteps
+      0 obs1 = replace {p = \f => FnModLaw (MkLinkedMod {plain} wcBeforeMod lB) (MkLinkedMod {plain} wcAfterMod lA) f edit.callerAfter} eqB obs0
       0 obs2 = replace {p = \g => FnModLaw (MkLinkedMod {plain} wcBeforeMod lB) (MkLinkedMod {plain} wcAfterMod lA) wcCallerB g} eqA obs1
   in wcWrongConstNoRunsEquiv oracle (obs2 oracle okO [] UOp.Eval.emptyHeap entry)
 

@@ -2470,7 +2470,7 @@ record CoupledTransferEdit (0 imports : RustRegistry) (0 p, q : Phase) (0 plain 
   0 tailSite       : (nd : UOpNode ** (Elem nd callerAfter.nodes, nd.nodeId = afterSiteId,
                                        directCall nd = Just (MkCallTarget TailCall workerBefore.fnId)))
   0 onlyTailAfter  : All (\fg => All (OnlyTailCallToNode workerBefore.fnId fg) fg.nodes) after.fns
-  0 callerObs      : FnModLaw (MkLinkedMod {plain} before lBefore) (MkLinkedMod {plain} after lAfter) callerBefore callerAfter
+  0 callerSteps    : DirectCallerStepProof (MkLinkedMod {plain} before lBefore) (MkLinkedMod {plain} after lAfter) callerBefore callerAfter
 
 public export
 data ModuleEntry : (0 imports : RustRegistry) -> (0 p, q : Phase) -> (0 plain : List Nat) ->
@@ -2588,7 +2588,7 @@ moduleEntryRootIn (MEPlanned nonRoot _ _ _ _ _ _ _ _ _ _ _) _ Here rid idEq isRo
   absurd (nonRoot (rewrite idEq in isRoot))
 moduleEntryRootIn (MEPlanned _ _ _ _ _ _ _ _ _ _ _ _) _ (There el) _ _ _ = absurd el
 moduleEntryRootIn (MECoupledTransfer edit) _ Here rid idEq _ =
-  (edit.callerAfter ** (Here, trans edit.sameCallerId idEq, edit.callerSpecsEq, edit.callerRetEq, edit.callerObs))
+  (edit.callerAfter ** (Here, trans edit.sameCallerId idEq, edit.callerSpecsEq, edit.callerRetEq, stepProofToFnModLaw edit.callerSteps))
 moduleEntryRootIn (MECoupledTransfer edit) _ (There Here) rid idEq isRoot =
   absurd (edit.workerNonRoot (rewrite idEq in isRoot))
 moduleEntryRootIn (MECoupledTransfer _) _ (There (There el)) _ _ _ = absurd el
