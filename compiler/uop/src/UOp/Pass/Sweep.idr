@@ -376,8 +376,10 @@ allNmNode _ _ _ _ pl pk pr = allAppend pl (pk :: pr)
 0 allSplitCons : {0 p : a -> Type} -> {0 xs : List a} -> {0 y : a} -> {0 ys : List a} ->
                  All p (xs ++ (y :: ys)) -> (All p xs, p y, All p ys)
 allSplitCons {xs = []} (py :: pys) = ([], py, pys)
+allSplitCons {xs = []} [] impossible
 allSplitCons {xs = (_ :: _)} (px :: rest) =
   let (pxs, py, pys) = allSplitCons rest in (px :: pxs, py, pys)
+allSplitCons {xs = (_ :: _)} [] impossible
 
 0 allBalLR : {0 p : (Nat, a) -> Type} -> (lk : Nat) -> (lv : a) -> (ll, lr : NatMap a) ->
              (k : Nat) -> (v : a) -> (r : NatMap a) ->
@@ -1343,6 +1345,9 @@ checkSumDeps : (allowed : NatMap ()) -> (sid : Nat) -> (cs : List (List Ty)) ->
                Maybe (Subset () (\_ => (deps : List Nat ** (promotionDependencies (MkSumMeta sid cs False) = Just deps, All (\dep => isAllowedSum allowed dep = True) deps))))
 checkSumDeps allowed sid cs = checkSumDepsGo allowed sid cs (promotionDependencies (MkSumMeta sid cs False)) Refl
 
+0 tsumInj : {0 a, b : Nat} -> TSum a = TSum b -> a = b
+tsumInj Refl = Refl
+
 checkNoUniqueArg : (allowed : NatMap ()) -> (fg : FnGraph) ->
                    Maybe (Subset () (\_ => NoUniqueArg allowed fg))
 checkNoUniqueArg allowed fg = case decideBool (isUniqueIdentityFn fg) of
@@ -1353,7 +1358,7 @@ checkNoUniqueArg allowed fg = case decideBool (isUniqueIdentityFn fg) of
         No notU => Just (Element () (\eq => absurd (notU eq)))
         Yes _ => case a.argTy of
           TSum sid => case decideBool (isAllowedSum allowed sid) of
-            IsFalse dis => Just (Element () (\_, s, tyEq => replace {p = \x => isAllowedSum allowed x = False} (injective tyEq) dis))
+            IsFalse dis => Just (Element () (\_, s, tyEq => replace {p = \x => isAllowedSum allowed x = False} (tsumInj tyEq) dis))
             IsTrue _ => Nothing
           _ => Just (Element () (\_, _, tyEq => case tyEq of {}))) r.args) fg.regions
     pure (Element () (\_ => rOk))
@@ -2164,13 +2169,17 @@ eqTailCallEdit (MkTailCallEdit r1 t1 c1 k1 a1) (MkTailCallEdit r2 t2 c2 k2 a2) =
             No bad => No (\case Refl => bad Refl)
             Yes Refl => Yes Refl
 
+checkTailLookupGo : (tbl : NatMap TailCallEdit) -> (k : Nat) -> (e : TailCallEdit) ->
+                    (res : Maybe TailCallEdit) -> (0 eq : nmLookup k tbl = res) ->
+                    Maybe (Subset () (\_ => nmLookup k tbl = Just e))
+checkTailLookupGo _ _ _ Nothing _ = Nothing
+checkTailLookupGo _ _ e (Just e') eq = case eqTailCallEdit e' e of
+  Yes eEq => Just (Element () (trans eq (cong Just eEq)))
+  No _    => Nothing
+
 checkTailLookup : (tbl : NatMap TailCallEdit) -> (k : Nat) -> (e : TailCallEdit) ->
                   Maybe (Subset () (\_ => nmLookup k tbl = Just e))
-checkTailLookup tbl k e with (nmLookup k tbl) proof eq
-  _ | Nothing = Nothing
-  _ | Just e' = case eqTailCallEdit e' e of
-    Yes eEq => Just (Element () (trans eq (cong Just eEq)))
-    No _    => Nothing
+checkTailLookup tbl k e = checkTailLookupGo tbl k e (nmLookup k tbl) Refl
 
 0 liftTailNode : {0 e : TailCallEdit} -> {0 tn : UOpNode} -> {0 rest : List UOpNode} ->
                  Exists (\m => (Elem m rest, m.nodeId = e.termId, m.home = e.rgnId,
@@ -2179,18 +2188,34 @@ checkTailLookup tbl k e with (nmLookup k tbl) proof eq
                                 m.instr = InstTailCall e.callee, m.src = e.args))
 liftTailNode (Evidence m (el, p)) = Evidence m (There el, p)
 
+checkTailInstr : (e : TailCallEdit) -> (tn : UOpNode) -> (0 idEq : tn.nodeId = e.termId) ->
+                 (0 hEq : tn.home = e.rgnId) -> (0 sEq : tn.src = e.args) ->
+                 (ins : Instruction) -> (0 iEq : tn.instr = ins) ->
+                 Maybe (Subset () (\_ => Exists (\m => (Elem m [tn], m.nodeId = e.termId, m.home = e.rgnId,
+                                                        m.instr = InstTailCall e.callee, m.src = e.args))))
+checkTailInstr e tn idEq hEq sEq (InstTailCall fn) iEq = case decEq fn e.callee of
+  Yes fnEq => Just (Element () (Evidence tn (Here, idEq, hEq, trans iEq (cong InstTailCall fnEq), sEq)))
+  No _     => Nothing
+checkTailInstr _ _ _ _ _ _ _ = Nothing
+
+0 liftHereTail : {0 e : TailCallEdit} -> {0 tn : UOpNode} -> {0 rest : List UOpNode} ->
+                 Exists (\m => (Elem m [tn], m.nodeId = e.termId, m.home = e.rgnId,
+                                m.instr = InstTailCall e.callee, m.src = e.args)) ->
+                 Exists (\m => (Elem m (tn :: rest), m.nodeId = e.termId, m.home = e.rgnId,
+                                m.instr = InstTailCall e.callee, m.src = e.args))
+liftHereTail (Evidence m (Here, p)) = Evidence m (Here, p)
+
 checkTailNode : (e : TailCallEdit) -> (ns : List UOpNode) ->
                 Maybe (Subset () (\_ => Exists (\tn => (Elem tn ns, tn.nodeId = e.termId, tn.home = e.rgnId,
                                                         tn.instr = InstTailCall e.callee, tn.src = e.args))))
 checkTailNode _ [] = Nothing
 checkTailNode e (tn :: rest) =
-  case (decEq tn.nodeId e.termId, decEq tn.home e.rgnId, decEq tn.src e.args) of
-    (Yes idEq, Yes hEq, Yes sEq) => case tn.instr of
-      InstTailCall fn => case decEq fn e.callee of
-        Yes fnEq => Just (Element () (Evidence tn (Here, idEq, hEq, cong InstTailCall fnEq, sEq)))
-        No _     => map (\(Element () ex) => Element () (liftTailNode ex)) (checkTailNode e rest)
-      _ => map (\(Element () ex) => Element () (liftTailNode ex)) (checkTailNode e rest)
-    _ => map (\(Element () ex) => Element () (liftTailNode ex)) (checkTailNode e rest)
+  let fallback = map (\(Element () ex) => Element () (liftTailNode ex)) (checkTailNode e rest)
+  in case (decEq tn.nodeId e.termId, decEq tn.home e.rgnId, decEq tn.src e.args) of
+    (Yes idEq, Yes hEq, Yes sEq) => case checkTailInstr e tn idEq hEq sEq tn.instr Refl of
+      Just (Element () ex) => Just (Element () (liftHereTail ex))
+      Nothing => fallback
+    _ => fallback
 
 checkValidTailEdits : (byTerm, byRgn : NatMap TailCallEdit) -> (edits : List TailCallEdit) -> (before : FnGraph) ->
                       Maybe (Subset () (\_ => ValidTailCallEdits byTerm byRgn edits before))
@@ -2210,6 +2235,23 @@ wrapNoTails fg noTails with (fg.rootArgs) proof rEq
                       (CafWrapStep sigEq rEq noTails
                         (cafWrapSteps fg.retTy fg.root (cafWrapNewRoot fg) (cafWrapMId fg) (cafWrapFId fg) (cafWrapRId fg)))
   _ | _ = keep
+
+wrapTailResult : {0 plain : List Nat} -> (fg : FnGraph) ->
+                 (byTerm, byRgn : NatMap TailCallEdit) -> (edits : List TailCallEdit) ->
+                 (0 ne : NonEmpty edits) ->
+                 (fg1 : FnGraph) -> (0 eq1 : fg1 = tailToCallGraph byTerm byRgn edits fg) ->
+                 Edit Nothing PhPostArrays plain fg
+wrapTailResult fg byTerm byRgn edits ne fg1 Refl =
+  case checkValidTailEdits byTerm byRgn edits fg of
+    Nothing => keep
+    Just (Element () valid) => case sameSignatureDec (tailToCallGraph byTerm byRgn edits fg) fg of
+      No _ => keep
+      Yes sig1 => case decideBool (anyList ((== OpTailCall) . (.op)) (tailToCallGraph byTerm byRgn edits fg).nodes) of
+        IsTrue _ => keep
+        IsFalse noTails1 =>
+          let 0 r1 = TailToCallStep {plain} {before = fg} {byTerm} {byRgn} {edits}
+                       sig1 ne valid (allTailLaws fg.retTy edits)
+          in chainEdit fg1 {eqG = Refl} r1 (wrapNoTails (tailToCallGraph byTerm byRgn edits fg) noTails1)
 
 export
 wrapPureCaf : {0 plain : List Nat} -> (fg : FnGraph) -> Edit Nothing PhPostArrays plain fg
@@ -2235,17 +2277,7 @@ wrapPureCaf {plain} fg = case decideBool (anyList ((== OpTailCall) . (.op)) fg.n
       (e :: es) =>
         let byTerm = foldl (\m, ed => nmInsert ed.termId.ordinal ed m) NLeaf (e :: es)
             byRgn = foldl (\m, ed => nmInsert ed.rgnId.ordinal ed m) NLeaf (e :: es)
-            fg1 = tailToCallGraph byTerm byRgn (e :: es) fg
-        in case checkValidTailEdits byTerm byRgn (e :: es) fg of
-          Nothing => keep
-          Just (Element () valid) => case sameSignatureDec fg1 fg of
-            No _ => keep
-            Yes sig1 => case decideBool (anyList ((== OpTailCall) . (.op)) fg1.nodes) of
-              IsTrue _ => keep
-              IsFalse noTails1 =>
-                let 0 r1 = TailToCallStep {plain} {before = fg} {byTerm} {byRgn} {edits = e :: es}
-                             sig1 IsNonEmpty valid (allTailLaws fg.retTy (e :: es))
-                in chainEdit fg1 {eqG = Refl} r1 (wrapNoTails fg1 noTails1)
+        in wrapTailResult fg byTerm byRgn (e :: es) IsNonEmpty (tailToCallGraph byTerm byRgn (e :: es) fg) Refl
 
 -- Concrete positive & negative CAF-wrap controls
 cafDemoIds : (FnId, RegionId, UOpId)
