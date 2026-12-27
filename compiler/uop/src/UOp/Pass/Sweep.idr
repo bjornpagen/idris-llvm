@@ -373,6 +373,12 @@ checkAll0 f (x :: xs) = do
               All p (nmToList (nmNode k v l r))
 allNmNode _ _ _ _ pl pk pr = allAppend pl (pk :: pr)
 
+0 allSplitCons : {0 p : a -> Type} -> {0 xs : List a} -> {0 y : a} -> {0 ys : List a} ->
+                 All p (xs ++ (y :: ys)) -> (All p xs, p y, All p ys)
+allSplitCons {xs = []} (py :: pys) = ([], py, pys)
+allSplitCons {xs = (_ :: _)} (px :: rest) =
+  let (pxs, py, pys) = allSplitCons rest in (px :: pxs, py, pys)
+
 0 allBalLR : {0 p : (Nat, a) -> Type} -> (lk : Nat) -> (lv : a) -> (ll, lr : NatMap a) ->
              (k : Nat) -> (v : a) -> (r : NatMap a) ->
              All p (nmToList ll) -> p (lk, lv) -> All p (nmToList lr) ->
@@ -381,7 +387,7 @@ allNmNode _ _ _ _ pl pk pr = allAppend pl (pk :: pr)
 allBalLR lk lv ll NLeaf k v r pll plk _ pk pr =
   allNmNode k v (NBin (S (max (nmHeight ll) 0)) lk lv ll NLeaf) r (allAppend pll [plk]) pk pr
 allBalLR lk lv ll (NBin _ lrk lrv lrl lrr) k v r pll plk plr pk pr =
-  let (plrl, plrk :: plrr) = allSplitAppend {xs = nmToList lrl} plr
+  let (plrl, plrk, plrr) = allSplitCons {xs = nmToList lrl} plr
   in allNmNode lrk lrv (nmNode lk lv ll lrl) (nmNode k v lrr r)
        (allNmNode lk lv ll lrl pll plk plrl) plrk
        (allNmNode k v lrr r plrr pk pr)
@@ -392,10 +398,10 @@ allBalLR lk lv ll (NBin _ lrk lrv lrl lrr) k v r pll plk plr pk pr =
 allBalLeft k v NLeaf r pl pk pr = allNmNode k v NLeaf r pl pk pr
 allBalLeft k v (NBin _ lk lv ll lr) r pl pk pr with (nmHeight ll >= nmHeight lr)
   _ | True =
-        let (pll, plk :: plr) = allSplitAppend {xs = nmToList ll} pl
+        let (pll, plk, plr) = allSplitCons {xs = nmToList ll} pl
         in allNmNode lk lv ll (nmNode k v lr r) pll plk (allNmNode k v lr r plr pk pr)
   _ | False =
-        let (pll, plk :: plr) = allSplitAppend {xs = nmToList ll} pl
+        let (pll, plk, plr) = allSplitCons {xs = nmToList ll} pl
         in allBalLR lk lv ll lr k v r pll plk plr pk pr
 
 0 allBalRL : {0 p : (Nat, a) -> Type} -> (k : Nat) -> (v : a) -> (l : NatMap a) ->
@@ -406,7 +412,7 @@ allBalLeft k v (NBin _ lk lv ll lr) r pl pk pr with (nmHeight ll >= nmHeight lr)
 allBalRL k v l rk rv NLeaf rr pl pk _ prk prr =
   allNmNode k v l (NBin (S (max 0 (nmHeight rr))) rk rv NLeaf rr) pl pk (prk :: prr)
 allBalRL k v l rk rv (NBin _ rlk rlv rll rlr) rr pl pk prl prk prr =
-  let (prll, prlk :: prlr) = allSplitAppend {xs = nmToList rll} prl
+  let (prll, prlk, prlr) = allSplitCons {xs = nmToList rll} prl
   in allNmNode rlk rlv (nmNode k v l rll) (nmNode rk rv rlr rr)
        (allNmNode k v l rll pl pk prll) prlk
        (allNmNode rk rv rlr rr prlr prk prr)
@@ -417,10 +423,10 @@ allBalRL k v l rk rv (NBin _ rlk rlv rll rlr) rr pl pk prl prk prr =
 allBalRight k v l NLeaf pl pk pr = allNmNode k v l NLeaf pl pk pr
 allBalRight k v l (NBin _ rk rv rl rr) pl pk pr with (nmHeight rr >= nmHeight rl)
   _ | True =
-        let (prl, prk :: prr) = allSplitAppend {xs = nmToList rl} pr
+        let (prl, prk, prr) = allSplitCons {xs = nmToList rl} pr
         in allNmNode rk rv (nmNode k v l rl) rr (allNmNode k v l rl pl pk prl) prk prr
   _ | False =
-        let (prl, prk :: prr) = allSplitAppend {xs = nmToList rl} pr
+        let (prl, prk, prr) = allSplitCons {xs = nmToList rl} pr
         in allBalRL k v l rk rv rl rr pl pk prl prk prr
 
 0 allNmBalance : {0 p : (Nat, a) -> Type} -> (k : Nat) -> (v : a) -> (l, r : NatMap a) ->
@@ -436,11 +442,11 @@ allNmBalance k v l r pl pk pr with (nmHeight l > S (nmHeight r))
                 p (k, v) -> All p (nmToList m) -> All p (nmToList (nmInsert k v m))
 allNmInsert _ _ NLeaf pk _ = [pk]
 allNmInsert k v (NBin _ k' v' l r) pk pm with (compare k k')
-  _ | LT = let (pl, pk' :: pr) = allSplitAppend {xs = nmToList l} pm
+  _ | LT = let (pl, pk', pr) = allSplitCons {xs = nmToList l} pm
            in allNmBalance k' v' (nmInsert k v l) r (allNmInsert k v l pk pl) pk' pr
-  _ | EQ = let (pl, _ :: pr) = allSplitAppend {xs = nmToList l} pm
+  _ | EQ = let (pl, _, pr) = allSplitCons {xs = nmToList l} pm
            in allNmNode k v l r pl pk pr
-  _ | GT = let (pl, pk' :: pr) = allSplitAppend {xs = nmToList l} pm
+  _ | GT = let (pl, pk', pr) = allSplitCons {xs = nmToList l} pm
            in allNmBalance k' v' l (nmInsert k v r) pl pk' (allNmInsert k v r pk pr)
 
 -- ---------------------------------------------------------------------------
@@ -1257,28 +1263,28 @@ private
                 idGetAt d b u (idPutAt d b u t) = True
 idGetAtSelf Z _ u ITEmpty = idInListSelf u []
 idGetAtSelf Z _ u (ITLeaf xs) = idInListSelf u xs
-idGetAtSelf (S d) b u ITEmpty with (bit0 b)
-  _ | True  = idGetAtSelf d (shiftR b 1) u ITEmpty
-  _ | False = idGetAtSelf d (shiftR b 1) u ITEmpty
-idGetAtSelf (S d) b u (ITNode l r) with (bit0 b)
-  _ | True  = idGetAtSelf d (shiftR b 1) u r
-  _ | False = idGetAtSelf d (shiftR b 1) u l
+idGetAtSelf (S d) b u ITEmpty with (bit0 b) proof eq
+  _ | True  = rewrite eq in idGetAtSelf d (shiftR b 1) u ITEmpty
+  _ | False = rewrite eq in idGetAtSelf d (shiftR b 1) u ITEmpty
+idGetAtSelf (S d) b u (ITNode l r) with (bit0 b) proof eq
+  _ | True  = rewrite eq in idGetAtSelf d (shiftR b 1) u r
+  _ | False = rewrite eq in idGetAtSelf d (shiftR b 1) u l
 
 private
 0 idGetAtOther : (d : Nat) -> (bj, bk : Bits32) -> (j, k : UOpId) -> (t : IdTrie d) ->
                  Not (j = k) -> idGetAt d bj j (idPutAt d bk k t) = idGetAt d bj j t
 idGetAtOther Z _ _ j k ITEmpty neq = idInListOther j k [] neq
 idGetAtOther Z _ _ j k (ITLeaf xs) neq = idInListOther j k xs neq
-idGetAtOther (S d) bj bk j k ITEmpty neq with (bit0 bk) | (bit0 bj)
-  _ | True  | True  = idGetAtOther d (shiftR bj 1) (shiftR bk 1) j k ITEmpty neq
-  _ | True  | False = Refl
-  _ | False | True  = Refl
-  _ | False | False = idGetAtOther d (shiftR bj 1) (shiftR bk 1) j k ITEmpty neq
-idGetAtOther (S d) bj bk j k (ITNode l r) neq with (bit0 bk) | (bit0 bj)
-  _ | True  | True  = idGetAtOther d (shiftR bj 1) (shiftR bk 1) j k r neq
-  _ | True  | False = Refl
-  _ | False | True  = Refl
-  _ | False | False = idGetAtOther d (shiftR bj 1) (shiftR bk 1) j k l neq
+idGetAtOther (S d) bj bk j k ITEmpty neq with (bit0 bk) proof eqk | (bit0 bj) proof eqj
+  _ | True  | True  = rewrite eqj in idGetAtOther d (shiftR bj 1) (shiftR bk 1) j k ITEmpty neq
+  _ | True  | False = rewrite eqj in Refl
+  _ | False | True  = rewrite eqj in Refl
+  _ | False | False = rewrite eqj in idGetAtOther d (shiftR bj 1) (shiftR bk 1) j k ITEmpty neq
+idGetAtOther (S d) bj bk j k (ITNode l r) neq with (bit0 bk) proof eqk | (bit0 bj) proof eqj
+  _ | True  | True  = rewrite eqj in idGetAtOther d (shiftR bj 1) (shiftR bk 1) j k r neq
+  _ | True  | False = rewrite eqj in Refl
+  _ | False | True  = rewrite eqj in Refl
+  _ | False | False = rewrite eqj in idGetAtOther d (shiftR bj 1) (shiftR bk 1) j k l neq
 
 private
 record IdKeySet (0 xs : List UOpId) where
@@ -1322,15 +1328,20 @@ indexSumMap _ [] [] = NLeaf
 indexSumMap allSums (x@(sid, _) :: xs) (el :: rest) =
   nmInsert sid (Element x el) (indexSumMap allSums xs rest)
 
+checkSumDepsGo : (allowed : NatMap ()) -> (sid : Nat) -> (cs : List (List Ty)) ->
+                 (res : Maybe (List Nat)) ->
+                 (0 pEq : promotionDependencies (MkSumMeta sid cs False) = res) ->
+                 Maybe (Subset () (\_ => (deps : List Nat ** (promotionDependencies (MkSumMeta sid cs False) = Just deps, All (\dep => isAllowedSum allowed dep = True) deps))))
+checkSumDepsGo _ _ _ Nothing _ = Nothing
+checkSumDepsGo allowed sid cs (Just deps) pEq = do
+  Element () depsOk <- checkAll0 (\dep => case decideBool (isAllowedSum allowed dep) of
+    IsTrue ok => Just (Element () ok)
+    IsFalse _ => Nothing) deps
+  pure (Element () (deps ** (pEq, depsOk)))
+
 checkSumDeps : (allowed : NatMap ()) -> (sid : Nat) -> (cs : List (List Ty)) ->
                Maybe (Subset () (\_ => (deps : List Nat ** (promotionDependencies (MkSumMeta sid cs False) = Just deps, All (\dep => isAllowedSum allowed dep = True) deps))))
-checkSumDeps allowed sid cs with (promotionDependencies (MkSumMeta sid cs False)) proof pEq
-  _ | Nothing = Nothing
-  _ | Just deps = do
-        Element () depsOk <- checkAll0 (\dep => case decideBool (isAllowedSum allowed dep) of
-          IsTrue ok => Just (Element () ok)
-          IsFalse _ => Nothing) deps
-        pure (Element () (deps ** (pEq, depsOk)))
+checkSumDeps allowed sid cs = checkSumDepsGo allowed sid cs (promotionDependencies (MkSumMeta sid cs False)) Refl
 
 checkNoUniqueArg : (allowed : NatMap ()) -> (fg : FnGraph) ->
                    Maybe (Subset () (\_ => NoUniqueArg allowed fg))
@@ -1342,10 +1353,16 @@ checkNoUniqueArg allowed fg = case decideBool (isUniqueIdentityFn fg) of
         No notU => Just (Element () (\eq => absurd (notU eq)))
         Yes _ => case a.argTy of
           TSum sid => case decideBool (isAllowedSum allowed sid) of
-            IsFalse dis => Just (Element () (\_, s, tyEq => case tyEq of Refl => dis))
+            IsFalse dis => Just (Element () (\_, s, tyEq => replace {p = \x => isAllowedSum allowed x = False} (injective tyEq) dis))
             IsTrue _ => Nothing
           _ => Just (Element () (\_, _, tyEq => case tyEq of {}))) r.args) fg.regions
     pure (Element () (\_ => rOk))
+
+0 mkSumEntryClosed : {0 allowed : NatMap ()} -> {0 mod : UIRModule} -> {0 sid : Nat} ->
+                     (0 cs : List (List Ty)) -> (0 el : Elem (sid, cs) mod.sums) ->
+                     (0 prf : (deps : List Nat ** (promotionDependencies (MkSumMeta sid cs False) = Just deps, All (\dep => isAllowedSum allowed dep = True) deps))) ->
+                     SumEntryPromoClosed allowed mod sid
+mkSumEntryClosed cs el (deps ** (pdEq, dsOk)) = (cs ** deps ** (el, pdEq, dsOk))
 
 export
 checkClosedPromoSums : (mod : UIRModule) -> (allowed : NatMap ()) ->
@@ -1357,8 +1374,8 @@ checkClosedPromoSums mod allowed = do
     Just (Element (s, cs) el) => case decNat s sid of
       No _ => Nothing
       Yes Refl => do
-        Element () (deps ** (pdEq, dsOk)) <- checkSumDeps allowed sid cs
-        pure (Element () (cs ** deps ** (el, pdEq, dsOk)))) (nmToList allowed)
+        Element () prf <- checkSumDeps allowed sid cs
+        pure (Element () (mkSumEntryClosed cs el prf))) (nmToList allowed)
   Element () noU <- checkAll0 (checkNoUniqueArg allowed) mod.fns
   pure (Element () (MkClosedPromoSums sumsOk noU))
 
@@ -1386,9 +1403,9 @@ rewriteOnePromoNode allowed promoted fg nd el prMap with (nmLookup nd.nodeId.ord
     checkFresh lkSelf (InstCon sid cid FreshCell) insEq = case decideBool (isAllowedSum allowed sid) of
       IsFalse _ => Left ("promoted sum not eligible: " ++ show sid)
       IsTrue sumOk =>
-        let nd' = (mkStmtNode nd.nodeId (TSum sid) nd.home nd.src (InstCon sid cid StaticCell)).node
-            prMap' = nmInsert nd.nodeId.ordinal (Element nd (el, (sid ** cid ** (insEq, sumOk)))) prMap
-        in Right (nd' ** (prMap', Element () (PromoFreshToStatic sid cid insEq sumOk lkSelf Refl)))
+        let prMap' = nmInsert nd.nodeId.ordinal (Element nd (el, (sid ** cid ** (insEq, sumOk)))) prMap
+        in Right ((mkStmtNode nd.nodeId (TSum sid) nd.home nd.src (InstCon sid cid StaticCell)).node **
+                  (prMap', Element () (PromoFreshToStatic sid cid insEq sumOk lkSelf Refl)))
     checkFresh _ _ _ = Left ("promoted node is not FreshCell InstCon: " ++ show nd.nodeId)
 
 rewriteAndIndexPromo :
@@ -1463,8 +1480,8 @@ promoteFnFromOrder _ fg [] = Right (Element fg (fnPromoRefl fg))
 promoteFnFromOrder allowed fg order = do
   (ns ** (immMap, prMap, Element () rel)) <- rewriteAndIndexPromo allowed (promotedMapOf order) fg fg.nodes (allElemSelf fg.nodes) NLeaf NLeaf
   Element () orderOk <- verifyPromoOrder allowed fg immMap prMap [] emptyIdKeySet order
-  let after = MkFnGraph fg.fnId fg.fnName fg.retTy fg.root ns fg.regions
-  Right (Element after (MkFnPromoProof order Refl Refl Refl Refl Refl rel orderOk))
+  Right (Element (MkFnGraph fg.fnId fg.fnName fg.retTy fg.root ns fg.regions)
+                 (MkFnPromoProof order Refl Refl Refl Refl Refl rel orderOk))
 
 0 revAll2 : {0 r : a -> b -> Type} -> {0 xs, ys : List a} -> {0 zs, ws : List b} ->
             All2 r xs zs -> All2 r ys ws -> All2 r (reverseOnto ys xs) (reverseOnto ws zs)
