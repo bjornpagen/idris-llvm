@@ -8,6 +8,7 @@ import Data.DPair
 import Data.List
 import Data.List1
 import Data.Maybe
+import Data.SortedMap as SM
 import Data.String
 import Concurrent.Process
 import Core.Context
@@ -924,62 +925,109 @@ parsePkgDirName dirName = case unsnoc (Data.String.split (== '-') dirName) of
       Nothing => (dirName, Nothing)
   _ => (dirName, Nothing)
 
-scanPkgInRoot : String -> String -> IO (List PackageDir, List String)
-scanPkgInRoot pkgName root = do
-  Right entries <- listDir root | Left _ => pure ([], [])
-  go entries [] []
+||| Retain every compatible package directory tied at the highest version so
+||| `Core.Directory.installedFile` compares actual module TTC bytes across
+||| all equal-version roots instead of shadowing.
+export
+selectWinningPackageDirs : List PackageDir -> List PackageDir
+selectWinningPackageDirs pkgs =
+  case sortBy (\x, y => compare y.version x.version) pkgs of
+    [] => []
+    (best :: rest) => best :: filter (\p => p.version == best.version) rest
+
+insertPkgEntry :
+  String -> Either String PackageDir ->
+  SM.SortedMap String (List PackageDir, List String) ->
+  SM.SortedMap String (List PackageDir, List String)
+insertPkgEntry name item acc =
+  let (ok, bad) = fromMaybe ([], []) (SM.lookup name acc)
+      next = case item of
+        Right pkg => (pkg :: ok, bad)
+        Left msg  => (ok, msg :: bad)
+  in SM.insert name next acc
+
+indexOneRoot :
+  List String -> String -> String ->
+  SM.SortedMap String (List PackageDir, List String) ->
+  IO (Either String (SM.SortedMap String (List PackageDir, List String)))
+indexOneRoot pkgNames ttcVer root acc = do
+  True <- System.File.Meta.exists root
+    | False => pure (Left ("project checker package root does not exist: " ++ root))
+  Right entries <- listDir root
+    | Left err => pure (Left ("cannot read project checker package root " ++ root ++ ": " ++ show err))
+  go entries acc
   where
-    go : List String -> List PackageDir -> List String -> IO (List PackageDir, List String)
-    go [] ok bad = pure (ok, bad)
-    go (entry :: rest) ok bad = do
-      let (name, ver) = parsePkgDirName entry
-      if name /= pkgName
-        then go rest ok bad
+    go :
+      List String ->
+      SM.SortedMap String (List PackageDir, List String) ->
+      IO (Either String (SM.SortedMap String (List PackageDir, List String)))
+    go [] m = pure (Right m)
+    go (entry :: rest) m =
+      if entry == "." || entry == ".."
+        then go rest m
         else do
-          let dir = root </> entry
-              ttcDir = dir </> show ttcVersion
-          if !(System.File.Meta.exists ttcDir)
-            then go rest (MkPackageDir name ver dir :: ok) bad
-            else go rest ok ((dir ++ " (missing TTC version " ++ show ttcVersion ++ ")") :: bad)
+          let (name, ver) = parsePkgDirName entry
+          if not (elem name pkgNames)
+            then go rest m
+            else do
+              let dir = root </> entry
+              Right subEntries <- listDir dir
+                | Left err => pure (Left ("cannot read project checker package directory " ++ dir ++ ": " ++ show err))
+              if elem ttcVer subEntries
+                then go rest (insertPkgEntry name (Right (MkPackageDir name ver dir)) m)
+                else go rest (insertPkgEntry name (Left (dir ++ " (missing TTC version " ++ ttcVer ++ ")")) m)
+
+||| Index every unique explicit package root ONCE for the requested package
+||| names and TTC version string. Propagates missing, unreadable, or
+||| non-directory roots and unreadable matching package directories instead
+||| of silently turning `listDir` failures into absence.
+export
+indexPackageRootsAt :
+  (pkgNames : List String) ->
+  (ttcVer : String) ->
+  (roots : List String) ->
+  IO (Either String (SM.SortedMap String (List PackageDir, List String)))
+indexPackageRootsAt pkgNames ttcVer roots = go (nub roots) SM.empty
+  where
+    go :
+      List String ->
+      SM.SortedMap String (List PackageDir, List String) ->
+      IO (Either String (SM.SortedMap String (List PackageDir, List String)))
+    go [] acc = pure (Right acc)
+    go (r :: rs) acc = do
+      Right acc' <- indexOneRoot pkgNames ttcVer r acc
+        | Left err => pure (Left err)
+      go rs acc'
 
 configureCheckerDirs : {auto c : Ref Ctxt Defs} -> ProjectCheckerConfig -> Core (Either String ())
 configureCheckerDirs cfg = do
   update Ctxt { options->dirs := MkDirs Nothing "build" "depends" Nothing (checkerPrefix cfg) [] [] [] }
   globalRoot <- pkgGlobalDirectory
-  let roots = globalRoot :: checkerExtraPaths cfg
-  Right () <- checkRoots roots | Left err => pure (Left err)
+  let roots = nub (globalRoot :: checkerExtraPaths cfg)
+  Right pkgIdx <- coreLift (indexPackageRootsAt checkerPackages (show ttcVersion) roots)
+    | Left err => pure (Left err)
   traverse_ addPackageSearchPath roots
-  loadPackages roots checkerPackages
+  loadPackages roots pkgIdx checkerPackages
   where
-    checkRoots : List String -> Core (Either String ())
-    checkRoots [] = pure (Right ())
-    checkRoots (r :: rs) = do
-      True <- coreLift (System.File.Meta.exists r)
-        | False => pure (Left ("project checker package root does not exist: " ++ r))
-      checkRoots rs
-
-    scanRoots : String -> List String -> IO (List PackageDir, List String)
-    scanRoots _ [] = pure ([], [])
-    scanRoots pkg (r :: rs) = do
-      (ok1, bad1) <- scanPkgInRoot pkg r
-      (ok2, bad2) <- scanRoots pkg rs
-      pure (ok1 ++ ok2, bad1 ++ bad2)
-
-    loadPackages : List String -> List String -> Core (Either String ())
-    loadPackages _ [] = pure (Right ())
-    loadPackages roots (pkg :: rest) = do
-      (ok, bad) <- coreLift (scanRoots pkg roots)
-      case sortBy (\x, y => compare y.version x.version) ok of
-        (best :: _) => do
-          addPackageDir best
-          loadPackages roots rest
+    loadPackages :
+      List String ->
+      SM.SortedMap String (List PackageDir, List String) ->
+      List String ->
+      Core (Either String ())
+    loadPackages _ _ [] = pure (Right ())
+    loadPackages roots idx (pkg :: rest) =
+      let (ok, bad) = fromMaybe ([], []) (SM.lookup pkg idx) in
+      case selectWinningPackageDirs ok of
+        winners@(_ :: _) => do
+          traverse_ addPackageDir winners
+          loadPackages roots idx rest
         [] => case bad of
           (incompat :: _) =>
             pure (Left ("incompatible TTC version for package " ++ pkg ++ " at " ++ incompat))
           [] =>
             if pkg == "prelude"
               then pure (Left ("project checker prefix missing required package prelude under " ++ joinBy ":" roots))
-              else loadPackages roots rest
+              else loadPackages roots idx rest
 
 covering
 loadCheckedDeclInSession :
