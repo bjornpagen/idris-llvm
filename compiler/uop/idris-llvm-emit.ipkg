@@ -39,4 +39,5 @@ modules
   , UOp.Emit.LLVM.Loops
   , UOp.Emit.LLVM.Control
   , UOp.Emit.LLVM.Module
+  , UOp.Proofs.Emit.Wasm
   , UOp.Emit.Wasm
