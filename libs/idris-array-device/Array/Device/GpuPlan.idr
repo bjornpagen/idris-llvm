@@ -94,8 +94,8 @@ codeBytes src =
 -- A GPUP program is a single entry. Only PTX carries a register budget.
 export
 data Shader : (0 p : GpuProfileId) -> (0 image : GpuArtifact p) -> Type where
-  MSL : {0 t : MetalTier} -> MetalSource (ProfMetal t) [a] -> Shader (ProfMetal t) a
-  PTX : {0 t : PtxTier} -> PtxEmitResult t [a] -> Shader (ProfPtx t) a
+  MSL : {0 t : MetalTier} -> {0 a : GpuArtifact (ProfMetal t)} -> MetalSource (ProfMetal t) [a] -> Shader (ProfMetal t) a
+  PTX : {0 t : PtxTier} -> {0 a : GpuArtifact (ProfPtx t)} -> PtxEmitResult t [a] -> Shader (ProfPtx t) a
 
 export
 launchCode : (p : GpuProfileId) -> (a : GpuArtifact p) -> Either String (Shader p a)
