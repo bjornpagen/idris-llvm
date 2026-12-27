@@ -61,7 +61,7 @@ emitShiftDynP w Signed isLeft dst a b st =
       (negative, s1) = rP st
       (neg, s2) = reg s1
       (mag, s3) = reg s2
-      s4 = insn ("selp" ++ bits ++ " " ++ mag ++ ", " ++ neg ++ ", " ++ b ++ ", " ++ negative ++ ";")
+      s4 = selp bits mag neg b negative
          $ op2 ("neg" ++ signed) neg b
          $ op3 ("setp.lt" ++ signed) negative b "0" s3
       (n, s5) = shiftAmount w mag s4
@@ -73,7 +73,7 @@ emitShiftDynP w Signed isLeft dst a b st =
          $ op3 ("shl" ++ bits) l a n
          $ op3 "min.u32" clipped n (show (minus (widthBits w) 1)) s8
       (rev, fwd) = if isLeft then (r, l) else (l, r)
-  in insn ("selp" ++ bits ++ " " ++ dst ++ ", " ++ rev ++ ", " ++ fwd ++ ", " ++ negative ++ ";") s9
+  in selp bits dst rev fwd negative s9
 
 emitEuclidP : Width -> Bool -> String -> String -> String -> PtxState -> PtxState
 emitEuclidP w isMod dst a0 a1 st0 =
@@ -92,7 +92,7 @@ emitEuclidP w isMod dst a0 a1 st0 =
       s8 = op3 ("setp.gt" ++ sSfx) pPosB safeB "0"
          $ op3 ("setp.lt" ++ sSfx) pNegR r "0"
          $ op3 ("rem" ++ sSfx) r a0 safeB
-         $ insn ("selp" ++ sSfx ++ " " ++ safeB ++ ", 1, " ++ a1 ++ ", " ++ pOvf ++ ";")
+         $ selp sSfx safeB "1" a1 pOvf
          $ op3 "and.pred" pOvf pMin pNeg1
          $ op3 ("setp.eq" ++ sSfx) pNeg1 a1 "-1"
          $ op3 minEq pMin a0 minLit s7
@@ -100,8 +100,8 @@ emitEuclidP w isMod dst a0 a1 st0 =
        let (rAdd, s9) = allocS rc s8
            (rSub, s10) = allocS rc s9
            (adj,  s11) = allocS rc s10
-           s12 = insn ("selp" ++ sSfx ++ " " ++ dst ++ ", " ++ adj ++ ", " ++ r ++ ", " ++ pNegR ++ ";")
-               $ insn ("selp" ++ sSfx ++ " " ++ adj ++ ", " ++ rAdd ++ ", " ++ rSub ++ ", " ++ pPosB ++ ";")
+           s12 = selp sSfx dst adj r pNegR
+               $ selp sSfx adj rAdd rSub pPosB
                $ op3 ("sub" ++ sSfx) rSub r safeB
                $ op3 ("add" ++ sSfx) rAdd r safeB s11
        in canonIntP w Signed dst s12
@@ -109,9 +109,9 @@ emitEuclidP w isMod dst a0 a1 st0 =
        let (q,    s9) = allocS rc s8
            (step, s10) = allocS rc s9
            (adj,  s11) = allocS rc s10
-           s12 = insn ("selp" ++ sSfx ++ " " ++ dst ++ ", " ++ adj ++ ", " ++ q ++ ", " ++ pNegR ++ ";")
+           s12 = selp sSfx dst adj q pNegR
                $ op3 ("add" ++ sSfx) adj q step
-               $ insn ("selp" ++ sSfx ++ " " ++ step ++ ", -1, 1, " ++ pPosB ++ ";")
+               $ selp sSfx step "-1" "1" pPosB
                $ op3 ("div" ++ sSfx) q a0 safeB s11
        in canonIntP w Signed dst s12
 
@@ -223,16 +223,9 @@ emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
     (AluEq, PSBool, [TBool, _], [x, y]) =>
       let (t, s2) = rP st1 in finish (op2 "not.pred" dst t (op3 "xor.pred" t x y s2))
     (AluNe, PSBool, [TBool, _], [x, y]) => finish (op3 "xor.pred" dst x y st1)
-    (AluEq,  PSBool, [s, _], [x, y]) => cmp "eq" s x y
-    (AluNe,  PSBool, [s, _], [x, y]) => cmp "ne" s x y
-    (AluSLt, PSBool, [s, _], [x, y]) => cmp "lt" s x y
-    (AluSLe, PSBool, [s, _], [x, y]) => cmp "le" s x y
-    (AluULt, PSBool, [s, _], [x, y]) => cmp "lo" s x y
-    (AluULe, PSBool, [s, _], [x, y]) => cmp "ls" s x y
-    (AluFEq, PSBool, [s, _], [x, y]) => cmp "eq" s x y
-    (AluFNe, PSBool, [s, _], [x, y]) => cmp "neu" s x y
-    (AluFLt, PSBool, [s, _], [x, y]) => cmp "lt" s x y
-    (AluFLe, PSBool, [s, _], [x, y]) => cmp "le" s x y
+    (_, PSBool, [s, _], [x, y]) => case cmpOpc aop of
+      Just op => cmp op s x y
+      Nothing => unsupported
     -- Ternary ops
     -- Narrow values live exactly in f32 registers. Restore their declared
     -- width before fusion so a rounded f32 result cannot create a false tie.
@@ -269,6 +262,12 @@ emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
       Nothing => unsupported
     _ => unsupported
   where
+    cmpOpc : AluOp -> Maybe String
+    cmpOpc op = lookup op
+      [(AluEq, "eq"), (AluNe, "ne"), (AluSLt, "lt"), (AluSLe, "le"),
+       (AluULt, "lo"), (AluULe, "ls"), (AluFEq, "eq"), (AluFNe, "neu"),
+       (AluFLt, "lt"), (AluFLe, "le")]
+
     unsupported : Either PtxFault PtxState
     unsupported = Left (PtxDevice (UnsupportedAlu nd.nodeId aop nd.ty (length nd.src)))
 
@@ -307,7 +306,7 @@ wideToBF16 src dst value st =
    $ op2 "mov.b32" dst bits
    $ op3 "or.b32" bits bits sticky
    $ op2 "mov.b32" bits dst
-   $ insn ("selp.u32 " ++ sticky ++ ", 1, 0, " ++ inexact ++ ";")
+   $ selp ".u32" sticky "1" "0" inexact
    $ op3 ("setp.ne" ++ ty) inexact wide value
    $ op2 (back ++ ty ++ ".f32") wide dst
    $ op2 ("cvt.rz.f32" ++ ty) dst value s4
@@ -348,20 +347,20 @@ emitCastScalarP CastNumNarrow (PSFloat sf) (PSFloat df) dst s st1 =
       in Right (op2 ("cvt.f32" ++ ty) dst h (op2 ("cvt.rn" ++ ty ++ "." ++ show sf) h s s2))
 emitCastScalarP CastBitcast (PSInt _ _) (PSInt w sgn) dst s st1 =
   Right (canonIntP w sgn dst (mov (ptxBitSuffix w) dst s st1))
-emitCastScalarP CastBitcast (PSInt W64 _) (PSFloat PF64) dst s st1 = Right (mov ".b64" dst s st1)
-emitCastScalarP CastBitcast (PSFloat PF64) (PSInt W64 _) dst s st1 = Right (mov ".b64" dst s st1)
-emitCastScalarP CastBitcast (PSInt W32 _) (PSFloat PF32) dst s st1 = Right (mov ".b32" dst s st1)
-emitCastScalarP CastBitcast (PSFloat PF32) (PSInt W32 _) dst s st1 = Right (mov ".b32" dst s st1)
-emitCastScalarP CastBitcast (PSInt W16 _) (PSFloat ft) dst s st1 =
-  if ft == PF16 || ft == PBF16
-    then let (h, s2) = rB16 st1 in Right (op2 ("cvt.f32." ++ show ft) dst h (op2 "cvt.u16.u32" h s s2))
-    else Left (PtxCast CastBitcast)
-emitCastScalarP CastBitcast (PSFloat ft) (PSInt W16 s2) dst s st1 =
-  if ft == PF16 || ft == PBF16
-    then let (h, st2) = rB16 st1
-             ext = if s2 == Signed then "cvt.s32.s16" else "cvt.u32.u16"
-         in Right (op2 ext dst h (op2 ("cvt.rn." ++ show ft ++ ".f32") h s st2))
-    else Left (PtxCast CastBitcast)
+emitCastScalarP CastBitcast (PSInt w _) (PSFloat ft) dst s st1 = case (w, ft) of
+  (W64, PF64) => Right (mov ".b64" dst s st1)
+  (W32, PF32) => Right (mov ".b32" dst s st1)
+  (W16, PF16) => let (h, s2) = rB16 st1 in Right (op2 "cvt.f32.f16" dst h (op2 "cvt.u16.u32" h s s2))
+  (W16, PBF16) => let (h, s2) = rB16 st1 in Right (op2 "cvt.f32.bf16" dst h (op2 "cvt.u16.u32" h s s2))
+  _ => Left (PtxCast CastBitcast)
+emitCastScalarP CastBitcast (PSFloat ft) (PSInt w s2) dst s st1 = case (ft, w) of
+  (PF64, W64) => Right (mov ".b64" dst s st1)
+  (PF32, W32) => Right (mov ".b32" dst s st1)
+  (PF16, W16) => let (h, st2) = rB16 st1; ext = if s2 == Signed then "cvt.s32.s16" else "cvt.u32.u16"
+                 in Right (op2 ext dst h (op2 "cvt.rn.f16.f32" h s st2))
+  (PBF16, W16) => let (h, st2) = rB16 st1; ext = if s2 == Signed then "cvt.s32.s16" else "cvt.u32.u16"
+                  in Right (op2 ext dst h (op2 "cvt.rn.bf16.f32" h s st2))
+  _ => Left (PtxCast CastBitcast)
 emitCastScalarP cop _ _ _ _ _ = Left (PtxCast cop)
 
 bindInteger : UOpId -> Width -> Signedness -> Integer -> PtxState -> PtxState
@@ -444,7 +443,7 @@ emitExpressionP a nd st0 =
                                 s6 = op2 "not.pred" nc cR s5
                                 s7 = op3 "and.pred" t2 nc fR s6
                             in op3 "or.pred" dst t1 t2 s7
-                          _ => insn ("selp" ++ ptxScalarMoveTy sc ++ " " ++ dst ++ ", " ++ tR ++ ", " ++ fR ++ ", " ++ cR ++ ";") st1
+                          _ => selp (ptxScalarMoveTy sc) dst tR fR cR st1
               Right (bindP nd.nodeId dst st2)
         _ => ptxArity nd
     InstArrayView _ => do

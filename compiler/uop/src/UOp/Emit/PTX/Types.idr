@@ -32,25 +32,21 @@ data PtxRegClass = RC_Pred | RC_S32 | RC_S64 | RC_F32 | RC_F64 | RC_B32 | RC_B16
 
 public export
 Eq PtxRegClass where
-  RC_Pred == RC_Pred = True
-  RC_S32  == RC_S32  = True
-  RC_S64  == RC_S64  = True
-  RC_F32  == RC_F32  = True
-  RC_F64  == RC_F64  = True
-  RC_B32  == RC_B32  = True
-  RC_B16  == RC_B16  = True
-  _       == _       = False
+  a == b = tag a == tag b
+    where
+      tag : PtxRegClass -> Nat
+      tag RC_Pred = 0; tag RC_S32 = 1; tag RC_S64 = 2; tag RC_F32 = 3
+      tag RC_F64 = 4; tag RC_B32 = 5; tag RC_B16 = 6
 
 public export
 data PtxFloatTy = PF16 | PBF16 | PF32 | PF64
 
 public export
 Eq PtxFloatTy where
-  PF16  == PF16  = True
-  PBF16 == PBF16 = True
-  PF32  == PF32  = True
-  PF64  == PF64  = True
-  _     == _     = False
+  a == b = tag a == tag b
+    where
+      tag : PtxFloatTy -> Nat
+      tag PF16 = 0; tag PBF16 = 1; tag PF32 = 2; tag PF64 = 3
 
 public export
 Show PtxFloatTy where
@@ -363,11 +359,11 @@ data PtxParamRole = RoleInputBuffer | RoleOutputBuffer | RoleImplicitOut | RoleS
 
 public export
 Eq PtxParamRole where
-  RoleInputBuffer  == RoleInputBuffer  = True
-  RoleOutputBuffer == RoleOutputBuffer = True
-  RoleImplicitOut  == RoleImplicitOut  = True
-  RoleScalarArg    == RoleScalarArg    = True
-  _                == _                = False
+  a == b = tag a == tag b
+    where
+      tag : PtxParamRole -> Nat
+      tag RoleInputBuffer = 0; tag RoleOutputBuffer = 1
+      tag RoleImplicitOut = 2; tag RoleScalarArg = 3
 
 public export
 Show PtxParamRole where
@@ -608,6 +604,10 @@ op3 : String -> String -> String -> String -> PtxState -> PtxState
 op3 opc a b c = insn (opc ++ " " ++ a ++ ", " ++ b ++ ", " ++ c ++ ";")
 
 public export
+selp : String -> String -> String -> String -> String -> PtxState -> PtxState
+selp ty dst tVal fVal pred = insn ("selp" ++ ty ++ " " ++ dst ++ ", " ++ tVal ++ ", " ++ fVal ++ ", " ++ pred ++ ";")
+
+public export
 mov : String -> String -> String -> PtxState -> PtxState
 mov ty dst src = op2 ("mov" ++ ty) dst src
 
@@ -699,7 +699,7 @@ emitStoreScalarP sc addr val shared st0 =
                       in op2 ("st" ++ sp ++ ".b16") mem t (op2 ("cvt.rn." ++ nm ++ ".f32") t val st1)
   in case sc of
        PSBool => let (t, st1) = r32 st0
-                 in op2 ("st" ++ sp ++ ".u8") mem t (insn ("selp.u32 " ++ t ++ ", 1, 0, " ++ val ++ ";") st1)
+                 in op2 ("st" ++ sp ++ ".u8") mem t (selp ".u32" t "1" "0" val st1)
        PSFloat PF16  => stHalf "f16"
        PSFloat PBF16 => stHalf "bf16"
        _ => op2 ("st" ++ sp ++ ptxScalarMemTy sc) mem val st0
@@ -751,23 +751,16 @@ emitIndexedAddrP ig bufId ixIds elSc st0 = do
           let (pr, s3) = r64 s2
           Right (pr, op3 "mul.lo.s64" pr ix64 str64 s3)
 
-    addOrigin : String -> PtxState -> UOpId -> Either PtxFault PtxState
-    addOrigin acc st u = do
-      (v, s1) <- toIdx64P ig u st
-      Right (op3 "add.s64" acc acc v s1)
-
-    addTerm : String -> PtxState -> (UOpId, UOpId) -> Either PtxFault PtxState
-    addTerm acc st pair = do
-      (t, s1) <- emitTerm pair st
-      Right (op3 "add.s64" acc acc t s1)
+    addTo : String -> PtxState -> (String, PtxState) -> PtxState
+    addTo acc _ (v, s1) = op3 "add.s64" acc acc v s1
 
     offset : UOpId -> Bool -> (String, PtxState) -> List UOpId -> List (UOpId, UOpId) ->
              Either PtxFault (String, Bool, PtxState)
     offset base shared (firstR, s1) us ts = do
       (idx, st) <- if null us && null ts then pure (firstR, s1) else do
         let (acc, s2) = r64 s1
-        s3 <- foldlM (addOrigin acc) (mov ".b64" acc firstR s2) us
-        pure (acc, !(foldlM (addTerm acc) s3 ts))
+        s3 <- foldlM (\s, u => addTo acc s <$> toIdx64P ig u s) (mov ".b64" acc firstR s2) us
+        pure (acc, !(foldlM (\s, pair => addTo acc s <$> emitTerm pair s) s3 ts))
       baseReg <- lookupRegP st base
       let (addr, out) = scaleAndAddAddrP baseReg idx elSc st
       pure (addr, shared, out)
@@ -856,7 +849,7 @@ emitShflSyncP mode clamp lane32 sc dst src mask st0 =
        PSBool =>
          let (b0, s1) = rB32 st0; (b1, s2) = rB32 s1
          in op3 "setp.ne.u32" dst b1 "0"
-            $ shfl1 b1 b0 $ insn ("selp.u32 " ++ b0 ++ ", 1, 0, " ++ src ++ ";") s2
+            $ shfl1 b1 b0 $ selp ".u32" b0 "1" "0" src s2
        PSInt W64 _ => shfl64 shfl1 st0
        PSFloat PF64 => shfl64 shfl1 st0
        PSFloat _ => shflB32 shfl1 st0

@@ -338,14 +338,18 @@ emitRhsSlice : Nat -> String -> List String -> MetalState -> MetalState
 emitRhsSlice ind accName loadLines st0 =
   emitLine ind "}" (emitMacLoop (S ind) accName (emitLines (S ind) loadLines (emitLine ind "{" st0)))
 
+emitMmaNLoop : Nat -> MetalMmaPlanInfo p -> List String -> (RhsSlice -> List String) -> MetalState -> MetalState
+emitMmaNLoop ind plan preamble loadRhs st0 =
+  let st1 = emitLines ind ("#pragma clang loop unroll(full)" :: "for (uint ni = 0u; ni < TN; ++ni) {" :: preamble) st0
+      st2 = foldl (\s, sl => emitRhsSlice (S ind) sl.accName (loadRhs sl) s) st1 (rhsSlicesOf plan.kindPlan)
+  in emitLine ind "}" st2
+
 emitStreamWmmaStep : Nat -> MetalMmaPlanInfo p -> MetalState -> MetalState
 emitStreamWmmaStep ind plan st0 =
   let matIn = fmtMatIn plan.contr.inputFormat
       st1   = emitLines ind [matIn ++ " mA[TM];", "#pragma clang loop unroll(full)", "for (uint mi = 0u; mi < TM; ++mi) {"] st0
       st2   = emitLines (S ind) (loadPairAssign plan.contr.inputFormat plan.alignedA "mA[mi]" "gA + ulong(mi * 8u) * ld_a + k") st1
-      st3   = emitLines ind ["}", "#pragma clang loop unroll(full)", "for (uint ni = 0u; ni < TN; ++ni) {", "  " ++ matIn ++ " mB;"] st2
-      st4   = foldl (\s, sl => emitRhsSlice (S ind) sl.accName (streamRhsLoadLines plan sl) s) st3 (rhsSlicesOf plan.kindPlan)
-  in emitLine ind "}" st4
+  in emitMmaNLoop ind plan ["  " ++ matIn ++ " mB;"] (streamRhsLoadLines plan) (emitLine ind "}" st2)
 
 interiorRhsPtrLines : MetalMmaPlanInfo p -> String -> List String
 interiorRhsPtrLines plan bBufTy =
@@ -402,9 +406,7 @@ boundaryRhsSetup : RhsStorage Nat -> String -> String -> (List String, String)
 boundaryRhsSetup (RhsStrided False _) bBufTy bName =
   ( ["device const " ++ bBufTy ++ "* gBbase = " ++ bName ++ " + ulong(l_row) * ld_b;"]
   , "  device const " ++ bBufTy ++ "* gBk = gBbase + k * ld_b;" )
-boundaryRhsSetup (RhsStrided True _) _ _ =
-  ([], "  const ulong kr = k + ulong(l_row);")
-boundaryRhsSetup (RhsBlockedN _) _ _ =
+boundaryRhsSetup _ _ _ =
   ([], "  const ulong kr = k + ulong(l_row);")
 
 emitBoundaryKLoop : Nat -> MetalMmaPlanInfo p -> MetalState -> MetalState
@@ -427,12 +429,8 @@ emitBoundaryKLoop ind plan st0 =
       st2 = emitLines (ind + 2) (loadPairAssign plan.contr.inputFormat plan.alignedA "mA[mi]" (plan.pA.name ++ " + offA[mi] + k")) st1
       st3 = emitLines ind
               [ "  } else { mA[mi].thread_elements()[0] = " ++ zIn ++ "; mA[mi].thread_elements()[1] = " ++ zIn ++ "; } }"
-              , bStepLine
-              , "  #pragma clang loop unroll(full)"
-              , "  for (uint ni = 0u; ni < TN; ++ni) {"
-              , "    " ++ matIn ++ " mB;" ] st2
-      st4 = foldl (\s, sl => emitRhsSlice (ind + 2) sl.accName (boundaryRhsLoadLines plan sl) s) st3 (rhsSlicesOf plan.kindPlan)
-  in emitLines ind ["  }", "}"] st4
+              , bStepLine ] st2
+  in emitLine ind "}" (emitMmaNLoop (S ind) plan ["  " ++ matIn ++ " mB;"] (boundaryRhsLoadLines plan) st3)
 
 kTailRhsLoadLines : MetalMmaPlanInfo p -> RhsSlice -> List String
 kTailRhsLoadLines plan sl =
@@ -454,12 +452,10 @@ emitKTailStep ind plan st0 =
                 , "  for (uint mi = 0u; mi < TM; ++mi) {"
                 , "    const uint gr = row_base + sg_r + mi * 8u + l_row; " ++ inTy ++ " a0 = " ++ zIn ++ ", a1 = " ++ zIn ++ ";"
                 , "    if (gr < dim_m) { if (k0 < dim_k) a0 = " ++ loadScalarExpr plan.contr.inputFormat (plan.pA.name ++ "[ulong(gr) * ld_a + k0]") ++ "; if (k0 + 1u < dim_k) a1 = " ++ loadScalarExpr plan.contr.inputFormat (plan.pA.name ++ "[ulong(gr) * ld_a + k0 + 1u]") ++ "; }"
-                , "    mA[mi].thread_elements()[0] = a0; mA[mi].thread_elements()[1] = a1; }"
-                , "  #pragma clang loop unroll(full)"
-                , "  for (uint ni = 0u; ni < TN; ++ni) {"
-                , "    const uint gc0 = col_base + sg_c + ni * 8u + l_col; " ++ matIn ++ " mB;" ] st0
-      st2   = foldl (\s, sl => emitRhsSlice (ind + 2) sl.accName (kTailRhsLoadLines plan sl) s) st1 (rhsSlicesOf plan.kindPlan)
-  in emitLines ind ["  }", "}"] st2
+                , "    mA[mi].thread_elements()[0] = a0; mA[mi].thread_elements()[1] = a1; }" ] st0
+  in emitLine ind "}" (emitMmaNLoop (S ind) plan
+       ["  const uint gc0 = col_base + sg_c + ni * 8u + l_col; " ++ matIn ++ " mB;"]
+       (kTailRhsLoadLines plan) st1)
 
 -- Both lanes must fit before a paired store. At the edge each column
 -- guards its own activation and cast as well as the write.
