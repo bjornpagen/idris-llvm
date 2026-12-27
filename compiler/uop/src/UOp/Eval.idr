@@ -1191,11 +1191,15 @@ readTag _ (TInt W32 Unsigned) [(_ ** VPlain _ cid _)] _ = Right (word W32 Unsign
 readTag _ (TInt W32 Unsigned) [(_ ** VCell a)] h = map (\(Cell tag _, _) => word W32 Unsigned (cast tag.ctorId)) (contents a h)
 readTag site _ _ _ = Left (FaultIllTyped site)
 
+||| Value stored in a constructor field, peeking through an open TRMC hole.
+public export
+fieldVal : Heap -> Field -> Either MachineFault Val
+fieldVal _ (Whole x)   = Right x
+fieldVal h (Open hole) = peekHole hole h
+
 public export
 readField : Site -> Nat -> (t : Ty) -> List Val -> Heap -> Either MachineFault (Value t)
-readField site idx t [(TSum _ ** v)] h = fieldOf idx v h >>= (\case
-  Whole x   => Right x
-  Open hole => peekHole hole h) >>= found t site
+readField site idx t [(TSum _ ** v)] h = fieldOf idx v h >>= fieldVal h >>= found t site
 readField site _ _ _ _ = Left (FaultIllTyped site)
 
 load : Site -> (t : Ty) -> List Val -> Heap -> Either MachineFault (Value t)
@@ -1227,6 +1231,21 @@ public export
 orFault : Heap -> Either MachineFault a -> Either EvalStop a
 orFault _ (Right x) = Right x
 orFault h (Left f)  = Left (StopFault f h)
+
+||| Grant an observer its own reference-count credit for a value.
+public export
+observeVal : {t : Ty} -> Value t -> Heap -> Either MachineFault (Value t, Heap)
+observeVal v h = map (v,) (dupVal (t ** v) h)
+
+||| Continuation after a forced memo body returns: validate the result type,
+||| cache `Forced x` at `a`, and grant the observer its own credit.
+public export
+finishMemoForce : (t : Ty) -> (body : RegionId) -> Addr (Memos t) ->
+                  Val -> Heap -> Either EvalStop (Value t, Heap)
+finishMemoForce t body a v h1 = orFault h1 (do
+  x <- found t (Leaving body) v
+  (_, cache) <- contents a h1
+  observeVal x (cache (Forced x)))
 
 ||| Boundary semantics for opaque external/device operations.
 public export
@@ -1273,9 +1292,6 @@ nextWith oracle prog self nd operands h = run nd.instr nd.ty operands
 
     result : {t : Ty} -> RegionId -> Val -> Heap -> Either EvalStop (Value t, Heap)
     result r v h1 = orFault h1 (map (, h1) (found t (Leaving r) v))
-
-    observe : {t : Ty} -> Value t -> Heap -> Either MachineFault (Value t, Heap)
-    observe v h1 = map (v,) (dupVal (t ** v) h1)
 
     zeroed : {e : Ty} -> Row t e -> Integer -> Next rs t
     zeroed row n = step $ do
@@ -1375,12 +1391,9 @@ nextWith oracle prog self nd operands h = run nd.instr nd.ty operands
       Yes Refl => case contents a h of
         Left f => step (Left f)
         Right (Forcing, _)  => Done (Left (reportCrash nd.nodeId (BareCrash CrashSuspensionForcedItself) loc h))
-        Right (Forced v, _) => step (observe v h)
-        Right (Delayed creator body caps, replace) => Apart creator body caps (replace Forcing)
-          (\v, h1 => orFault h1 (do
-            x <- found t (Leaving body) v
-            (_, cache) <- contents a h1
-            observe x (cache (Forced x))))
+        Right (Forced v, _) => step (observeVal v h)
+        Right (Delayed creator body caps, replace) =>
+          Apart creator body caps (replace Forcing) (finishMemoForce t body a)
     run (InstMemoForce _) _ _ = illTyped
     run (InstShuffle sk) t vs@[(a ** _), (TInt _ _ ** _)] = case decEqTy a t of
       No _     => illTyped
