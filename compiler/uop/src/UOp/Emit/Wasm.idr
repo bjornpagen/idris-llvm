@@ -66,7 +66,7 @@ checkField ctx fn shape (TSum sid) = do
   case lt of
     LPtr    => Right (Composite sid shape VarPtr)
     LInt 64 => Right (Composite sid shape VarI64)
-    LInt w  => Right (Composite sid shape (VarTrunc w))
+    LInt w  => if w > 0 && w < 64 then Right (Composite sid shape (VarTrunc w)) else refuse fn (RefUnsupportedWireTy (TSum sid))
     _       => refuse fn (RefUnsupportedWireTy (TSum sid))
 checkField _ fn _ ty = refuse fn (RefExpectedSum ty)
 
@@ -77,7 +77,7 @@ replyOf ctx entry ok (Just err) = do
   Just si <- pure (findSum sid ctx.layouts) | Nothing => refuse entry.fnName RefExpectedTaggedEither
   SLTagged <- pure si.repr | _ => refuse entry.fnName RefExpectedTaggedEither
   [l, r] <- pure si.ctors | _ => refuse entry.fnName RefExpectedTaggedEither
-  True <- pure (l.ctorId == 0 && r.ctorId == 1) | False => refuse entry.fnName RefExpectedTaggedEither
+  True <- pure (l.ctorId == 0 && r.ctorId == 1 && not (ctorIsAtom l) && not (ctorIsAtom r)) | False => refuse entry.fnName RefExpectedTaggedEither
   [failure] <- pure (ctorFields l) | _ => refuse entry.fnName RefExpectedTaggedEither
   [success] <- pure (ctorFields r) | _ => refuse entry.fnName RefExpectedTaggedEither
   left <- checkField ctx entry.fnName err failure.ty
@@ -268,7 +268,7 @@ callWasm : EmitCtx s -> RtSym -> List LlvmVal -> ST s LlvmVal
 callWasm ctx sym args = declRtSym ctx.mod sym >>= \fn => emitRuntime ctx fn args
 
 readArgument : EmitCtx s -> Field -> ST s LlvmVal
-readArgument _ Empty = pure (mkConstInt 8 0)
+readArgument _ Empty = pure unitVal
 readArgument ctx Bit = callWasm ctx RtWasmWord [ci32 1] >>= \r => emitCastInst ctx "trunc" r lI1
 readArgument ctx (Word w) = let b = widthBits w in callWasm ctx RtWasmWord [ci32 b] >>= \r => if b == 64 then pure r else emitCastInst ctx "trunc" r (LInt b)
 readArgument ctx Real64 = callWasm ctx RtWasmWord [ci32 64] >>= \r => emitCastInst ctx "bitcast" r lF64
@@ -308,10 +308,8 @@ fieldLlvmTy (Composite _ _ (VarTrunc w)) = LInt w
 
 emitArmReply : EmitCtx s -> LlvmVal -> Arm -> ST s LlvmVal
 emitArmReply ctx cell a = case a.slot.byteSize of
-  Z => writeAnswer ctx (mkConstInt 8 0) a.payload
-  S _ => do
-    v <- loadInv ctx (fieldLlvmTy a.payload) cell a.slot.byteOffset 1
-    writeAnswer ctx v a.payload
+  Z   => writeAnswer ctx unitVal a.payload
+  S _ => loadInv ctx (fieldLlvmTy a.payload) cell a.slot.byteOffset 1 >>= \v => writeAnswer ctx v a.payload
 
 invokeDecl : Nat -> ExternDecl
 invokeDecl idx = MkExternDecl (invokeName idx) (plainAbi lI32) [] "" True CCC
@@ -319,8 +317,7 @@ invokeDecl idx = MkExternDecl (invokeName idx) (plainAbi lI32) [] "" True CCC
 emitInvokeHelper : ModCtx s -> Exported -> ExternDecl -> ST s ()
 emitInvokeHelper mod op decl = ignore $ emitHelperFn mod decl.name decl.ret.ty decl.ret.declAttrs decl.params decl.cc OptHot False (\ctx, _ => do
   args <- mapListST (readArgument ctx) op.arguments
-  ready <- declRtSym ctx.mod RtWasmReady
-  state <- emitRuntime ctx ready []
+  state <- callWasm ctx RtWasmReady []
   valid <- emitICmp ctx "eq" state (ci32 0)
   invBB <- mkBB ctx "invoke"
   badBB <- mkBB ctx "invalid"
@@ -332,7 +329,7 @@ emitInvokeHelper mod op decl = ignore $ emitHelperFn mod decl.name decl.ret.ty d
   case op.reply of
     Direct ty => writeAnswer ctx res ty >>= emitRet ctx
     Fallible l r => do
-      tag <- loadInv ctx lI32 res 4 4
+      tag <- loadInv ctx lI32 res ctorTagOffset 4
       refused <- emitICmp ctx "eq" tag (ci32 0)
       lBB <- mkBB ctx "left.arm"
       rBB <- mkBB ctx "right.arm"
@@ -343,8 +340,7 @@ emitInvokeHelper mod op decl = ignore $ emitHelperFn mod decl.name decl.ret.ty d
       code <- emitSelect ctx posted (ci32 1) ls
       emitRet ctx code
       setInsertPoint ctx rBB
-      rs <- emitArmReply ctx res r
-      emitRet ctx rs)
+      emitArmReply ctx res r >>= emitRet ctx)
 
 emitBoundary : ModCtx s -> List Exported -> List String -> ST s ()
 emitBoundary mod ops ds = do
@@ -360,8 +356,7 @@ emitBoundary mod ops ds = do
   let hdr = define (formatFnHeader mod.opts.target.hw LinkExported CCC (plainAbi lI32) "@run"
                                    [(plainAbi lI32, "%handle")]) ""
   ctx <- beginBlocks mod
-  opSym <- declRtSym mod RtWasmOperation
-  opCode <- emitRuntime ctx opSym [mkReg lI32 "%handle"]
+  opCode <- callWasm ctx RtWasmOperation [mkReg lI32 "%handle"]
   staleBB <- mkBB ctx "stale"
   branches <- mapListST (\(op, decl) => map (\bb => (op, decl, bb)) (mkBB ctx ("call" ++ show op.index))) entries
   emitSwitch ctx opCode staleBB (map (\(op, _, bb) => (ci32 op.index, bb)) branches)
@@ -369,8 +364,7 @@ emitBoundary mod ops ds = do
   emitRet ctx (ci32 2)
   forEachST branches (\(_, decl, bb) => do
     setInsertPoint ctx bb
-    r <- emitRuntime ctx (Registered decl) []
-    emitRet ctx r)
+    emitRuntime ctx (Registered decl) [] >>= emitRet ctx)
   addGlobal mod (fastConcat (hdr :: !(finishBlocks ctx Nothing)))
 
 export

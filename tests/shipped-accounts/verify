@@ -17,6 +17,9 @@ cp "$src/Consumer.idr" Main.idr
 ./tree
 # Replay the exact checked translation against source and package prefix.
 "$cc" "$@" --emit=obj --replay-request=tree.uir Main.idr -o tree.o
+# Trailing-byte replay must refuse without writing an object file.
+cp tree.uir tree.bad.uir && printf '\000' >> tree.bad.uir
+if "$cc" "$@" --emit=obj --replay-request=tree.bad.uir Main.idr -o tree.bad.o >/dev/null 2>&1 || [ -e tree.bad.o ]; then exit 1; fi
 references tree.o > refs
 # Checked increments are calls. Release increments now expand in the
 # emitter. Witness the large body in both via the actual allocation sites.
