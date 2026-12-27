@@ -428,25 +428,23 @@ scalarAlu (ATBin ty) [a, b] = alu2 ty a b
 scalarAlu (ATDiv ty) [a, b] = aluDiv ty a b
 scalarAlu (ATTernary ty) [a, b, c] = alu3 ty a b c
 
+bitcastSign : {b : Ty} -> CanBitcast a b -> Value a -> Result b
+bitcastSign {b = TInt _ s} BitcastIntSign (VBits w _ x) = Exact (VBits w s x)
+bitcastSign {b = TInt _ s} BitcastF64I64  (VF64 x)      = Exact (word W64 s (cast x))
+bitcastSign {b = TInt _ s} BitcastF32I32  (VF32 x)      = Exact (word W32 s (cast x))
+bitcastSign {b = TInt _ s} BitcastF16I16  (VF16 x)      = Exact (word W16 s (cast x))
+bitcastSign {b = TInt _ s} BitcastBF16I16 (VBF16 x)     = Exact (word W16 s (cast x))
+bitcastSign _ _ = Stuck Unmodelled
+
 public export
 bitcast : {b : Ty} -> CanBitcast a b -> Value a -> Result b
-bitcast {b = TInt _ s}   BitcastIntSign   (VBits w _ x)  = Exact (VBits w s x)
-bitcast {b = TInt _ s}   BitcastF64I64    (VF64 x)       = Exact (word W64 s (cast x))
-bitcast {b = TInt _ s}   BitcastF32I32    (VF32 x)       = Exact (word W32 s (cast x))
-bitcast {b = TInt _ s}   BitcastF16I16    (VF16 x)       = Exact (word W16 s (cast x))
-bitcast {b = TInt _ s}   BitcastBF16I16   (VBF16 x)      = Exact (word W16 s (cast x))
-bitcast {b = TInt _ _}   BitcastCharU32   (VChar c)      = Exact (word W32 Unsigned (cast (ord c)))
-bitcast {b = TInt _ _}   BitcastFinUInt   (VFin bound x) = Exact (word (finBoundWidth bound) Unsigned (cast x))
-bitcast {b = TInt _ _}   BitcastF8E4M3I8  _              = Stuck Unmodelled
-bitcast {b = TInt _ _}   BitcastF8E5M2I8  _              = Stuck Unmodelled
-bitcast {b = TInt _ _}   BitcastPacked4I8 _              = Stuck Unmodelled
-bitcast {b = TF64}       BitcastI64F64    (VBits _ _ x)  = Exact (VF64 (cast (rawBits x)))
-bitcast {b = TF32}       BitcastI32F32    (VBits _ _ x)  = Exact (VF32 (cast (rawBits x)))
-bitcast {b = TF16}       BitcastI16F16    (VBits _ _ x)  = Exact (VF16 (cast (rawBits x)))
-bitcast {b = TBF16}      BitcastI16BF16   (VBits _ _ x)  = Exact (VBF16 (cast (rawBits x)))
-bitcast {b = TF8E4M3}    BitcastI8F8E4M3  _              = Stuck Unmodelled
-bitcast {b = TF8E5M2}    BitcastI8F8E5M2  _              = Stuck Unmodelled
-bitcast {b = TPacked4 _} BitcastI8Packed4 _              = Stuck Unmodelled
+bitcast BitcastFinUInt (VFin bound x) = Exact (word (finBoundWidth bound) Unsigned (cast x))
+bitcast BitcastCharU32 (VChar c)      = Exact (word W32 Unsigned (cast (ord c)))
+bitcast BitcastI64F64  (VBits _ _ x)  = Exact (VF64 (cast (rawBits x)))
+bitcast BitcastI32F32  (VBits _ _ x)  = Exact (VF32 (cast (rawBits x)))
+bitcast BitcastI16F16  (VBits _ _ x)  = Exact (VF16 (cast (rawBits x)))
+bitcast BitcastI16BF16 (VBits _ _ x)  = Exact (VBF16 (cast (rawBits x)))
+bitcast op             v              = bitcastSign op v
 
 public export
 finite : {w : Width} -> {s : Signedness} -> Bits64 -> Result (TInt w s)
