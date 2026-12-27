@@ -103,12 +103,12 @@ record CguShard where
   releases      : List ReleaseGroup
   externCallees : List FnId
 
-claimModFns : SortedSet FnId -> SortedSet FnId -> SortedSet FnId -> List FnId ->
-              Maybe (SortedSet FnId, SortedSet FnId)
-claimModFns _ seen locals [] = Just (seen, locals)
-claimModFns modIds seen locals (x :: xs) =
-  if SS.contains x modIds && not (SS.contains x seen)
-    then claimModFns modIds (SS.insert x seen) (SS.insert x locals) xs
+claimUnique : Ord a => (a -> Bool) -> SortedSet a -> SortedSet a -> List a ->
+              Maybe (SortedSet a, SortedSet a)
+claimUnique _ seen locals [] = Just (seen, locals)
+claimUnique ok seen locals (x :: xs) =
+  if ok x && not (SS.contains x seen)
+    then claimUnique ok (SS.insert x seen) (SS.insert x locals) xs
     else Nothing
 
 shardDirectCallees : List FnGraph -> List FnId
@@ -125,11 +125,7 @@ claimReleaseSums : SortedSet Nat -> List ReleaseGroup -> Maybe (SortedSet Nat)
 claimReleaseSums seen [] = Just seen
 claimReleaseSums seen (g :: gs) =
   if not (releaseGroupShapeOk g) then Nothing
-  else claimIds seen (map (.sumId) g.members) >>= flip claimReleaseSums gs
-  where
-    claimIds : SortedSet Nat -> List Nat -> Maybe (SortedSet Nat)
-    claimIds s [] = Just s
-    claimIds s (x :: xs) = if SS.contains x s then Nothing else claimIds (SS.insert x s) xs
+  else claimUnique (const True) seen SS.empty (map (.sumId) g.members) >>= \(seen', _) => claimReleaseSums seen' gs
 
 ||| Structural integrity check for an ordered CGU shard partition:
 ||| non-empty, indices strictly `0..n-1`, valid non-empty leaf roles, every entry
@@ -150,14 +146,15 @@ shardPlanValid m units = go (SS.fromList (map (.fnId) m.fns)) 0 (length units) S
     go : SortedSet FnId -> Nat -> Nat -> SortedSet FnId -> SortedSet Nat -> List CguShard -> Bool
     go _ _ _ seen _ [] = all (\fg => SS.contains fg.fnId seen) m.fns
     go modIds idx totalCount seen relSeen (sh :: rest) =
-      case (claimModFns modIds seen SS.empty (map (.fnId) sh.fnEntries), claimReleaseSums relSeen sh.releases) of
+      case (claimUnique (\x => SS.contains x modIds) seen SS.empty (map (.fnId) sh.fnEntries), claimReleaseSums relSeen sh.releases) of
         (Just (seen', locals), Just relSeen') =>
-          let needed = filter (\c => not (SS.contains c locals)) (shardDirectCallees sh.fnEntries)
+          let needed  = filter (\c => not (SS.contains c locals)) (shardDirectCallees sh.fnEntries)
+              needSet = SS.fromList needed
           in sh.shardIdx == idx && roleOk idx totalCount sh.role
                && not (sh.role == ShardMultiLeaf && isNil sh.fnEntries && isNil sh.releases)
                && all (\c => SS.contains c modIds) needed
                && maybe False (\(_, declared) => all (\c => SS.contains c declared) needed)
-                    (claimModFns (SS.fromList needed) locals SS.empty sh.externCallees)
+                    (claimUnique (\c => SS.contains c needSet) locals SS.empty sh.externCallees)
                && go modIds (S idx) totalCount seen' relSeen' rest
         _ => False
 

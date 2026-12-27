@@ -256,12 +256,10 @@ writeBytes path contents = do
   pure True
 
 prepareOut : Driver -> ReplayMode -> Maybe (List Bits8) -> IO (Maybe String)
-prepareOut d Cold _         = let out = d.tmp ++ "/library.wasm" in ignore (removeFile out) $> Just out
-prepareOut d Warm (Just bs) = do
-  let out = d.tmp ++ "/library.wasm"
-  ok <- writeBytes out bs
-  pure (if ok then Just out else Nothing)
-prepareOut d Warm Nothing   = pure (Just (d.tmp ++ "/library.wasm"))
+prepareOut d mode seed = let out = d.tmp ++ "/library.wasm" in case (mode, seed) of
+  (Cold, _)       => ignore (removeFile out) $> Just out
+  (Warm, Just bs) => map (\ok => if ok then Just out else Nothing) (writeBytes out bs)
+  (Warm, Nothing) => pure (Just out)
 
 flipByte : Nat -> List Bits8 -> List Bits8
 flipByte k bs = case splitAt k bs of
@@ -319,7 +317,7 @@ checkSecondChunk d = do
   bigImg <- bytes (d.tmp ++ "/big.uir")
   True <- pure (length bigImg > 65536) | False => issue "BigChunk request did not exceed 65536 bytes"
   bigWasm <- bytes (d.tmp ++ "/library.wasm")
-  True <- checkPositiveReplay d Cold bigArgs "big.uir" | False => pure False
+  True <- allM (\m => checkPositiveReplay d m bigArgs "big.uir") [Cold, Warm] | False => pure False
   let mutated = [ flipByte 65536 bigImg
                 , flipByte (minus (length bigImg) 1) bigImg
                 , take (minus (length bigImg) 1) bigImg
@@ -355,12 +353,12 @@ envelope d admitArgs = do
   checkSecondChunk d
 
 check : Driver -> IO Bool
-check d = do
-  True <- library d "Bytes" ["-p", "idris-array"] Invoke packed | False => pure False
-  True <- library d "Nested" [] Invoke nested | False => pure False
-  True <- library d "Integers" [] Invoke integers | False => pure False
-  True <- library d "Admit" [] Lifecycle admissions | False => pure False
-  envelope d (libArgs d (d.fixture ++ "/Admit.idr"))
+check d = allM id
+  [ library d "Bytes" ["-p", "idris-array"] Invoke packed
+  , library d "Nested" [] Invoke nested
+  , library d "Integers" [] Invoke integers
+  , library d "Admit" [] Lifecycle admissions
+  , envelope d (libArgs d (d.fixture ++ "/Admit.idr")) ]
 
 export
 run : List String -> IO Bool
