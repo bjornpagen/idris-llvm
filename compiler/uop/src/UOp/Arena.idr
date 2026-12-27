@@ -2469,6 +2469,19 @@ propagateBad (S k) good (u :: q) rev ok =
          (trans (sym (plusSuccRightSucc (countTrue good) (length q)))
                 (cong S (sym (enqueueBadMeasure good q revU)))) ok))
 
+finishImmutable : (budget : Nat) -> (st : ImmWork) ->
+                  (0 ok : LTE (countTrue st.good + length st.queue) budget) -> SumTree Bool
+finishImmutable budget st ok = propagateBad budget st.good st.queue st.rev ok
+
+0 initImmutableBudget : (base : SumTree (List (List Ty))) -> (sorted : List (Nat, List (List Ty))) ->
+                        let st0 = initImmutable base sorted (MkImmWork (stMap (\_ => True) base) [] (stMap (\_ => []) base))
+                        in LTE (countTrue st0.good + length st0.queue) (stSize base)
+initImmutableBudget base sorted =
+  replace {p = \n => LTE n (stSize base)}
+    (sym (trans (initImmutableMeasure base sorted (MkImmWork (stMap (\_ => True) base) [] (stMap (\_ => []) base)))
+                (trans (plusZeroRightNeutral (countTrue (stMap (\_ => True) base))) (countTrueAllTrue base))))
+    (lteReflNat (stSize base))
+
 ||| Compute the exact greatest fixed point of A4's `inspectCtors ImmutableResult`
 ||| via reverse-edge BFS over unique sorted sum IDs (dense or sparse).
 public export
@@ -2479,12 +2492,9 @@ computeImmutableSumTree ss =
        Left err => Left err
        Right () =>
          let base = fromSorted sorted
-             st0 = initImmutable base sorted (MkImmWork (stMap (\_ => True) base) [] (stMap (\_ => []) base))
-         in Right (propagateBad (stSize base) st0.good st0.queue st0.rev
-                    (replace {p = \n => LTE n (stSize base)}
-                      (sym (trans (initImmutableMeasure base sorted (MkImmWork (stMap (\_ => True) base) [] (stMap (\_ => []) base)))
-                                  (trans (plusZeroRightNeutral (countTrue (stMap (\_ => True) base))) (countTrueAllTrue base))))
-                      (lteReflNat (stSize base))))
+         in Right (finishImmutable (stSize base)
+                    (initImmutable base sorted (MkImmWork (stMap (\_ => True) base) [] (stMap (\_ => []) base)))
+                    (initImmutableBudget base sorted))
 
 public export
 sumsTypeEnv : List (Nat, List (List Ty)) -> TypeEnv
