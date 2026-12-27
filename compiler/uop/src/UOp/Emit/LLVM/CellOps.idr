@@ -350,7 +350,7 @@ emitBufferAccess fc nd srcs = do
       ExtentOf _ => loadWithRange ctx lI64 ptr 0 al True 64 0 9223372036854775808
       _ => loadDecorated ctx t ptr 0 al False False
     WriteCell val => do
-      ifST (isTrackedTy ctx.mod.layouts t)
+      ifST (isTrackedLayoutTy t ctx.mod.layouts)
         (withLlvmTyVal ctx t $ \lt => do
            emitDup ctx val t
            old <- loadAt ctx lt ptr 0 al

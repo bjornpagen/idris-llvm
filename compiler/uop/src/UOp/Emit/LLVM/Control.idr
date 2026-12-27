@@ -179,7 +179,7 @@ findUnpackST fc pending (Just stop) = do
       False <- pure (v == x) | True => pure (plainIds pre rev, ds)
       Just field <- lookupNatMap fc.scratch.nodeMap v | Nothing => split x kt ns keep ds
       let (ty, [p], InstField sid cid i) = viewNode field | _ => split x kt ns keep ds
-      if p == x && sid == kt.sumId && cid == kt.ctorId && isTrackedTy fc.emit.mod.layouts ty
+      if p == x && sid == kt.sumId && cid == kt.ctorId && isTrackedLayoutTy ty fc.emit.mod.layouts
         then split x kt ns pre (MkFieldDupInfo n.nodeId i v ty :: ds)
         else split x kt ns keep ds
 

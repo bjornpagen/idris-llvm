@@ -48,11 +48,6 @@ putSumEntryChecked = writeSumEntry False
 export insertOwner : SumTable s a -> Nat -> a -> ST s (Maybe VerifyError)
 insertOwner = writeSumEntry True
 
--- Shared recursive RC-tracking delegating directly to `UOp.Pass.Layout`.
-public export
-isTrackedTy : LayoutTable -> Ty -> Bool
-isTrackedTy lays = managedTyWith (\sid => (.needsRC) <$> findSum sid lays)
-
 public export
 managedSlot : LayoutTable -> FieldSlot -> Bool
 managedSlot lays = managedSlotWith (\sid => (.needsRC) <$> findSum sid lays)
@@ -187,7 +182,6 @@ resultLeafCountChecked : {tbl : LayoutTable} -> SumOrder tbl -> Ty -> Either Ver
 resultLeafCountChecked (MkSumOrder _ (cnts, _)) = leafCountCheckedWith cnts
 
 ||| Dense descent rank: `HeapBoxed => 0`, `HeapNullable => 1`, `ByValueInline => S (S inlineRank)`.
-export
 slotRank : {tbl : LayoutTable} -> SumOrder tbl -> Fin tbl.sumCount -> Nat
 slotRank order fi = let e = layoutPlanEntry order.plan fi in case e.edgeKind of
   HeapBoxed     => 0

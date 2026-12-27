@@ -175,12 +175,12 @@ slotDropTargetKey mod ty = case ty of
   TIOArray el  => arrayKey el
   TArray _ el  => arrayKey el
   TLArray _ el => arrayKey el
-  TIORef el    => pure (if isTrackedTy mod.layouts el then KeyExact ty else KeyLeafRef (refBytes (slotLayout mod.layouts el)))
+  TIORef el    => pure (if isTrackedLayoutTy el mod.layouts then KeyExact ty else KeyLeafRef (refBytes (slotLayout mod.layouts el)))
   _            => pure (KeyExact ty)
   where
     arrayKey : Ty -> ST s DropTargetKey
     arrayKey el =
-      if isTrackedTy mod.layouts el then pure (KeyExact ty)
+      if isTrackedLayoutTy el mod.layouts then pure (KeyExact ty)
       else case ptrFactsChecked mod ty of
         Left err => recordError mod err >> pure (KeyExact ty)
         Right pf => pure (KeyLeafMaybeCell pf.align)
@@ -282,7 +282,7 @@ walkArraySlots ctx tag val arrTy elTy visit = withLlvmTy ctx elTy $ \elLt => do
 
 dropObjArrayLoop : EmitCtx s -> LlvmVal -> Ty -> Ty -> (LlvmVal -> ST s ()) -> ST s ()
 dropObjArrayLoop ctx val arrTy elTy onElem = do
-  whenST (isTrackedTy ctx.mod.layouts elTy) $
+  whenST (isTrackedLayoutTy elTy ctx.mod.layouts) $
     walkArraySlots ctx "drop.oarr" val arrTy elTy (\_, _, el => onElem el)
   freeCell ctx val FreeToken
 
@@ -319,7 +319,7 @@ dropTyAt bound (Access rec) sink ctx val mode (TSum sid) = case rankOfSum ctx.mo
 dropTyAt bound acc sink ctx val mode (TIORef el) =
   dropManagedCell ctx mode val $ do
     let lays = ctx.mod.layouts; slot = slotLayout lays el
-    whenST (isTrackedTy lays el) (withLlvmTy ctx el (\lt => loadAt ctx lt val cellHeaderBytes (slotAlign slot) >>= \v => dropTyAt bound acc sink ctx v DropSlot el))
+    whenST (isTrackedLayoutTy el lays) (withLlvmTy ctx el (\lt => loadAt ctx lt val cellHeaderBytes (slotAlign slot) >>= \v => dropTyAt bound acc sink ctx v DropSlot el))
     freeCell ctx val (FreeBytes (refBytes slot))
 dropTyAt _ _ _ ctx val mode TBuilder = dropIfNonZero ctx mode val $ do
   cell <- emitExtractValue ctx val 0 lPtr
