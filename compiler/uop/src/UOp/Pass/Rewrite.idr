@@ -597,18 +597,13 @@ walkBodyST rules rows fg = do
   cC <- readSTRef cRef
   gC <- readSTRef gRef
   sC <- readSTRef sRef
+  finalCap <- readSTRef st.nextId
+  remapVis <- ifST (finalCap.size == scratch.size) (pure st.aliasVis) (newSTBitSet finalCap)
   let remapped : UOpNode -> ST s (Either RewriteError UOpNode)
       remapped nd = do
         h <- if sC == 0 then pure nd.home else movedHome moves nd.home
-        cap <- readSTRef st.nextId
-        Right ss <- resolveRemapCapST cap st.aliases st.aliasVis (const (pure True)) nd.src | Left bad => pure (Left (ErrPureDepCycle bad))
+        Right ss <- resolveRemapCapST finalCap st.aliases remapVis (const (pure True)) nd.src | Left bad => pure (Left (ErrPureDepCycle bad))
         pure (Right (relabelNode nd.nodeId h nd ss))
-      mapNodesChecked : (UOpNode -> ST s (Either RewriteError UOpNode)) ->
-                        List UOpNode -> List UOpNode -> ST s (Either RewriteError (List UOpNode))
-      mapNodesChecked _ [] acc = pure (Right (reverse acc))
-      mapNodesChecked f (n :: rest) acc = do
-        Right n' <- f n | Left err => pure (Left err)
-        mapNodesChecked f rest (n' :: acc)
       stats = MkRewriteStats fC cC gC sC 0
   case rules of
     SwitchesOnly => ifST (sC == 0) (pure (Right (fg, stats))) $ do
@@ -616,12 +611,12 @@ walkBodyST rules rows fg = do
       rs <- mapListST (movedParent moves) (catMaybes !(mapListST (lookupST rgns . (.rgnId)) fg.regions))
       pure (Right (withGraphBody ns rs fg, stats))
     Projections => ifST (fC == 0) (pure (Right (fg, stats))) $ do
-      Right ns <- mapNodesChecked (\n => if !(containsNatMap aliases n.nodeId) then pure (Right (mkUnitTombstoneNode n.nodeId n.home)) else remapped (fromMaybe n !(lookupNatMap nodes n.nodeId))) fg.nodes []
+      Right ns <- mapCheckedST (\n => if !(containsNatMap aliases n.nodeId) then pure (Right (mkUnitTombstoneNode n.nodeId n.home)) else remapped (fromMaybe n !(lookupNatMap nodes n.nodeId))) fg.nodes
         | Left err => pure (Left err)
       rs <- mapListST (\r => map (fromMaybe r) (lookupNatMap rgns r.rgnId)) fg.regions
       pure (Right (withGraphBody ns rs fg, stats))
     Optimizing _ _ _ => ifST (fC == 0 && cC == 0 && gC == 0 && sC == 0) (pure (Right (fg, stats))) $ do
-      Right ns <- mapNodesChecked remapped !(valuesNatMap nodes) []
+      Right ns <- mapCheckedST remapped !(valuesNatMap nodes)
         | Left err => pure (Left err)
       live <- valuesNatMap rgns
       rs <- if sC == 0 then pure live else mapListST (movedParent moves) live

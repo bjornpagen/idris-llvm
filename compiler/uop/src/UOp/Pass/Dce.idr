@@ -82,14 +82,14 @@ public export
                         (0 iEq : nd.instr = InstCast CastBitcast) ->
                         (0 tEq : nd.ty = TFin b) ->
                         isMustKeepNode permit nd = True
-finNarrowAlwaysKept _ _ _ iEq tEq = rewrite iEq in rewrite tEq in Refl
+finNarrowAlwaysKept _ _ _ iEq tEq = rewrite iEq in rewrite iEq in rewrite tEq in Refl
 
 failing "Mismatch between"
   0 negFinNarrowDropped : (permit : CallPermissions q) -> (nd : UOpNode) -> (b : Bits64) ->
                           (0 iEq : nd.instr = InstCast CastBitcast) ->
                           (0 tEq : nd.ty = TFin b) ->
                           isMustKeepNode permit nd = False
-  negFinNarrowDropped _ _ _ iEq tEq = rewrite iEq in rewrite tEq in Refl
+  negFinNarrowDropped _ _ _ iEq tEq = rewrite iEq in rewrite iEq in rewrite tEq in Refl
 
 public export
 0 finNarrowNotDroppable : (nd : UOpNode) -> (b : Bits64) ->
