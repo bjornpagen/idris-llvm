@@ -78,8 +78,10 @@ totPartial = MkTotality (NotTerminating (RecPath [])) IsCovering
 totNonCov  = MkTotality IsTerminating (MissingCases [])
 x0, x1, x2, x3 : Name
 x0 = MN (known Kx) 0; x1 = MN (known Kx) 1; x2 = MN (known Kx) 2; x3 = MN (known Kx) 3
+bodyPM : (sc : Scope) -> Term sc -> Def
+bodyPM sc rhs = PMDef defaultPI sc (LiveBody (STerm 0 rhs) [])
 dummyPM : Scope -> Def
-dummyPM sc = PMDef defaultPI sc (LiveBody (STerm 0 (Erased fc0 Placeholder)) [])
+dummyPM sc = bodyPM sc (Erased fc0 Placeholder)
 addPM : {auto c : Ref Ctxt Defs} -> Name -> ClosedTerm -> Scope -> List Name -> Core ()
 addPM nm ty sc refs = addRealDef nm ty (dummyPM sc) refs False totOK
 
@@ -103,29 +105,25 @@ loc1 : Term (a :: b :: vs); loc1 = Local fc0 Nothing 1 (Later First)
 loc2 : Term (a :: b :: c :: vs); loc2 = Local fc0 Nothing 2 (Later (Later First))
 loc3 : Term (a :: b :: c :: d :: vs); loc3 = Local fc0 Nothing 3 (Later (Later (Later First)))
 
-checkCases : List (String, Bool) -> IO (Nat, Nat) -> IO (Nat, Nat)
-checkCases [] acc = acc
-checkCases ((label, ok) :: rest) acc = do
-  (p, f) <- acc
-  putStrLn ((if ok then "PASS: " else "FAIL: ") ++ label)
-  checkCases rest (pure (if ok then (S p, f) else (p, S f)))
+checkCases : List (String, Bool) -> IO (Nat, Nat)
+checkCases cases = do
+  for_ cases $ \(label, ok) => putStrLn ((if ok then "PASS: " else "FAIL: ") ++ label)
+  pure (count snd cases, count (not . snd) cases)
 hasReject : (RejectKind -> Bool) -> Either RewriteReject a -> Bool
 hasReject p = either (p . rejectKind) (const False)
 isRejectKind : RejectKind -> Either RewriteReject a -> Bool
 isRejectKind k = hasReject (== k)
 nestSPat : Name -> Nat -> FOPat -> FOPat
-nestSPat _ Z p = p
-nestSPat sNm (S k) p = pCon sNm [] [nestSPat sNm k p]
+nestSPat n k p = index k (iterate (\x => pCon n [] [x]) p)
 nestSTerm : Name -> Nat -> Term vs -> Term vs
-nestSTerm _ Z t = t
-nestSTerm sNm (S k) t = App fc0 (Ref fc0 (DataCon 1 1) sNm) (nestSTerm sNm k t)
+nestSTerm n k t = index k (iterate (App fc0 (Ref fc0 (DataCon 1 1) n)) t)
 
 ------------------------------------------------------------------------
 -- 1. Pure Graph, Unification, Purity, First-Order & Boundary Witnesses
 ------------------------------------------------------------------------
 
 expectedPureCount, expectedAdmCount, expectedW5Count, expectedTotalCount : Nat
-expectedPureCount = 11; expectedAdmCount = 40; expectedW5Count = 16; expectedTotalCount = 67
+expectedPureCount = 11; expectedAdmCount = 41; expectedW5Count = 16; expectedTotalCount = 68
 
 w5Labels : List String
 w5Labels =
@@ -158,15 +156,15 @@ dummyHooks = MkRewriteHooks (\_, _, _ => ok (Just (fn 7 "unused" [] TUnit))) (\_
 eaInt : ErasedArg
 eaInt = MkErasedArg tInt (SAStatic tInt)
 
+denseEdges : Name -> List Name -> List (Name, List Name)
+denseEdges _ [] = []
+denseEdges h (x :: xs) = (x, if isNil xs then [h] else xs) :: denseEdges h xs
+
 runPureWitnesses : {auto c : Ref Ctxt Defs} -> Core (List (String, Bool))
 runPureWitnesses = do
   ruleH <- mkN "k12_ruleHead"
   vs <- traverse (\i => mkN ("k12_v" ++ show i)) [0..11]
-  let mkEdges : List Name -> List (Name, List Name)
-      mkEdges [] = []
-      mkEdges [lastV] = [(lastV, [ruleH])]
-      mkEdges (x :: rest) = (x, rest) :: mkEdges rest
-      adjMap = foldl (\m, (u, ns) => NameMap.insert u ns m) NameMap.empty (mkEdges vs)
+  let adjMap = NameMap.fromList (denseEdges ruleH vs)
       step : Name -> List Name
       step n = fromMaybe [] (NameMap.lookup n adjMap)
       rNm = fromMaybe ruleH (head' vs)
@@ -255,7 +253,7 @@ runImportWitnesses = do
   addDefAt fcLocal locTrans (eqPass fcLocal locWrap) (dummyPM [x0, x1]) [locWrap, lawsRule] False totOK
   addDefAt fcLocal locWrapS i2i (dummyPM [x0, x1]) [actSubFn] False totOK
   addDefAt fcLocal locNestR (eqPass fcLocal locWrapS) (dummyPM [x0, x1]) [locWrapS] False totOK
-  addDefAt fcLocal locPure (piB top tInt tInt) (dummyPM [x0]) [] False totOK
+  addDefAt fcLocal locPure (piB top tInt tInt) (bodyPM [x0] loc0) [] False totOK
   addDefAt fcLocal locOkR (piB top tInt (eqTm tInt (ap1 locPure (ap1 locPure loc0)) (ap1 locPure loc0))) (dummyPM [x0]) [locPure] False totOK
   update Ctxt ({ allImported $= ([MkLoaded modLaws False (miAsNamespace modLaws) Nothing, MkLoaded modAct False (miAsNamespace modAct) Nothing] ++) })
   update LSt ({ userMods := [modLocal] })
@@ -444,15 +442,18 @@ runCompilerNativeWitnesses = do
   dupFn <- mkN "dupWrap"; dropFn <- mkN "dropWrap"; hoFn <- mkN "hoWrap"
   fFn <- mkN "fnF"; gFn <- mkN "fnG"; hFn <- mkN "fnH"; aFn <- mkN "fnA"; bFn <- mkN "fnB"
   peelFn <- mkN "peelN"; mirFn <- mkN "mirrorN"
-  addPM revFn (piB erased tType (piB top (tList loc0) (tList loc1))) [x0, x1] [listTy]
-  addPM idFn (piB erased tType (piB top loc0 loc1)) [x0, x1] []
+  addRealDef revFn (piB erased tType (piB top (tList loc0) (tList loc1))) (bodyPM [x0,x1] loc1) [listTy] False totOK
+  addRealDef idFn (piB erased tType (piB top loc0 loc1)) (bodyPM [x0,x1] loc1) [] False totOK
   addPM flipFn (piB top tBool tBool) [x0] [boolTy]
-  addPM keepFn (piB erased tType (piB erased tType (piB top loc1 (piB top loc1 loc3)))) [x0, x1, x2, x3] []
-  addPM keep2Fn (piB erased tType (piB erased tType (piB top loc1 (piB top loc1 loc2)))) [x0, x1, x2, x3] []
+  addRealDef keepFn (piB erased tType (piB erased tType (piB top loc1 (piB top loc1 loc3)))) (bodyPM [x0,x1,x2,x3] loc2) [] False totOK
+  addRealDef keep2Fn (piB erased tType (piB erased tType (piB top loc1 (piB top loc1 loc2)))) (bodyPM [x0,x1,x2,x3] loc3) [] False totOK
   addPM dupFn (piB top tNat (tPair tNat tNat)) [x0] [natTy, pairTy]
   addPM dropFn (piB top tNat tNat) [x0] [natTy]
   addPM hoFn (piB top (piB top tNat tNat) (piB top tNat tNat)) [x0] [natTy]
-  traverse_ (\fn => addPM fn (piB top tNat tNat) [x0] [natTy]) [fFn, gFn, hFn, aFn, bFn, peelFn, mirFn]
+  -- The overlap heads compute the same constant, but have distinct normal forms as patterns.
+  let unary = \fn,rhs,refs => addRealDef fn (piB top tNat tNat) (bodyPM [x0] rhs) (natTy :: refs) False totOK
+  traverse_ (\fn => unary fn zTm [zCon]) [fFn, gFn, hFn, aFn, bFn]
+  traverse_ (\fn => unary fn loc0 []) [peelFn, mirFn]
   divPrim <- mkN "primDiv"; badDivFn <- mkN "usesDiv"; forFn <- mkN "usesForeign"
   addRealDef divPrim (piB top tInt (piB top tInt tInt)) (Builtin (Div IntType)) [] False totOK
   addPM badDivFn (piB top tNat tNat) [x0] [natTy, divPrim]
@@ -478,10 +479,9 @@ runCompilerNativeWitnesses = do
   addPM rPeelMir (piB top tNat (eqTm tNat (ap1 peelFn loc0) (ap1 mirFn loc0))) [x0] [peelFn, mirFn, natTy]
   let idemTy : ClosedTerm; idemTy = piB top tNat (eqTm tNat (ap1 fFn (ap1 fFn loc0)) (ap1 fFn loc0))
       ffzTy : ClosedTerm; ffzTy = eqTm tNat (ap1 fFn (ap1 fFn zTm)) zTm
-  addPM rJoin1 idemTy [x0] [fFn, natTy]
+  for_ [rJoin1,rTriIdemA,rTriIdemZ] $ \r => addPM r idemTy [x0] [fFn, natTy]
   addPM rJoin2 (eqTm tNat (ap1 fFn zTm) zTm) [] [fFn, zCon, natTy]
-  addPM rTriIdemA idemTy [x0] [fFn, natTy]; addPM rTriIdemZ idemTy [x0] [fFn, natTy]
-  addPM rTriFFzZ ffzTy [] [fFn, zCon, natTy]; addPM rTriFFzA ffzTy [] [fFn, zCon, natTy]
+  for_ [rTriFFzZ,rTriFFzA] $ \r => addPM r ffzTy [] [fFn, zCon, natTy]
   rCond <- mkN "r_conditional"; rAbsentEr <- mkN "r_absent_erased"; rBadCar <- mkN "r_forged_carrier"
   rHet <- mkN "r_hetero"; rTySpec <- mkN "r_type_specialized"; rLinDup <- mkN "r_lin_dup"
   rLinDrop <- mkN "r_lin_drop"; rAffDup <- mkN "r_affine_dup"; rUntrusted <- mkN "r_escape_proof"
@@ -519,12 +519,8 @@ runCompilerNativeWitnesses = do
   addPM rOv2 (piB top tNat (eqTm tNat (ap1 gFn (ap1 hFn loc0)) (ap1 bFn loc0))) [x0] [gFn, hFn, bFn, natTy]
   -- Live Defs K12 re-entry cycle & 65-equation deep overlap/disjoint/joinable sets
   reHead <- mkN "re_lhs_head"; kNodes <- traverse (\i => mkN ("re_k" ++ show i)) [0..11]
-  addPM reHead (piB top tNat tNat) [x0] [natTy]
-  let addChain : List Name -> Core ()
-      addChain [] = pure ()
-      addChain [lastN] = addPM lastN (piB top tNat tNat) [x0] [natTy, reHead]
-      addChain (x :: rest) = addPM x (piB top tNat tNat) [x0] (natTy :: rest) >> addChain rest
-  addChain kNodes
+  unary reHead loc0 []
+  for_ (denseEdges reHead kNodes) $ \(x, refs) => unary x loc0 refs
   rDefsK12 <- mkN "r_defs_k12_reentry"
   let v0N = fromMaybe reHead (head' kNodes)
   addPM rDefsK12 (piB top tNat (eqTm tNat (ap1 reHead loc0) (ap1 v0N loc0))) [x0] [reHead, v0N, natTy]
@@ -541,6 +537,9 @@ runCompilerNativeWitnesses = do
   addPM rDeepJ3 (eqTm tNat (ap1 fFn zTm) zTm) [] [fFn, zCon, natTy]
   addPM rDeepDj1 (eqTm tNat (ap1 fFn (nestSTerm sCon 63 zTm)) (ap1 aFn zTm)) [] [fFn, aFn, sCon, zCon, natTy]
   addPM rDeepDj2 (piB top tNat (eqTm tNat (ap1 fFn (nestSTerm sCon 64 loc0)) (ap1 bFn loc0))) [x0] [fFn, bFn, sCon, natTy]
+  falseId <- mkN "r_zero_is_identity"
+  addPM falseId fIdTy [x0] [fFn, natTy]
+  resFalse <- admitRuleSet [falseId]
   resRev <- admitRuleSet [rRevRev]; resRen <- admitRuleSet [rRenamedCar]; resLin <- admitRuleSet [rLinRev]
   resKeep <- admitRuleSet [rKeepFirst]; resKeep2 <- admitRuleSet [rKeepSecond]; resPeel <- admitRuleSet [rPeelMir]
   resJ12 <- admitRuleSet [rJoin1, rJoin2]; resJ21 <- admitRuleSet [rJoin2, rJoin1]
@@ -559,14 +558,12 @@ runCompilerNativeWitnesses = do
   let zCtor = MkCtorInfo 0 zCon 0 0 [] [] False
       listSumInfo = MkSumInfo 0 listTy [zCtor] (Nominal [])
       closSumInfo = MkSumInfo 1 pairTy [MkCtorInfo 1 pairCon 0 1 [False] [TClosure 0] False] (Nominal [])
-  update LSt ({ sumInfos := IntMap.insert 0 listSumInfo (IntMap.insert 1 closSumInfo IntMap.empty) })
-  rtResults <- case !(runW5Rev revFn boolTy resRev) of
-    Left r => failW5 r
-    Right b1 => case !(runW5OrdPeel idFn keepFn keep2Fn peelFn mirFn resRen resKeep resKeep2 resPeel) of
-      Left r => failW5 r
-      Right b2 => case !(runW5TriZ zCon fFn resJ12 resTriA resTriB) of
-        Left r => failW5 r
-        Right b3 => pure (packW5 (b1 ++ b2 ++ b3))
+      layouts = IntMap.fromList [(0,listSumInfo),(1,closSumInfo)]
+  update LSt { sumInfos := layouts, nextSum := length (IntMap.keys layouts) }
+  trials <- sequence [runW5Rev revFn boolTy resRev,
+                      runW5OrdPeel idFn keepFn keep2Fn peelFn mirFn resRen resKeep resKeep2 resPeel,
+                      runW5TriZ zCon fFn resJ12 resTriA resTriB]
+  rtResults <- either failW5 (pure . packW5 . concat) (sequence trials)
   let permSame : Either RewriteReject CheckedRuleSet -> Either RewriteReject CheckedRuleSet -> Nat -> Bool
       permSame (Right s1) (Right s2) n = admittedRuleNames s1 == admittedRuleNames s2 && length (admittedRuleNames s1) == n
       permSame _ _ _ = False
@@ -593,6 +590,7 @@ runCompilerNativeWitnesses = do
      , ("W2-neg8a escape-hatch proof rejected by Audit", isRejectKind RjUntrustedProof resEsc)
      , ("W2-neg8b partial/non-terminating proof rejected by Audit", isRejectKind RjUntrustedProof resPart)
      , ("W2-neg8c non-covering proof rejected by Audit", isRejectKind RjUntrustedProof resNCov)
+     , ("W2-neg8d a total declaration cannot turn constant zero into identity", isRejectKind RjUntrustedProof resFalse)
      , ("W2-neg9a crashing primitive Div head rejected", isRejectKind (RjImpureHead divPrim) resDiv)
      , ("W2-neg9b foreign head rejected by Audit", isRejectKind RjUntrustedProof resFor)
      , ("W2-neg10 higher-order binder rejected", isRejectKind (RjHigherOrderVar 0) resHO)
@@ -608,11 +606,11 @@ runCompilerNativeWitnesses = do
 main : IO ()
 main = do
   (pureCases, admCases, w5Cases) <- coreRun runAll (\_ => putStrLn "CORE_ERR" >> exitFailure) pure
-  (pPure, fPure) <- checkCases pureCases (pure (0, 0))
-  (pAdm, fAdm) <- checkCases admCases (pure (0, 0))
-  (pW5, fW5) <- checkCases w5Cases (pure (0, 0))
+  (pPure, fPure) <- checkCases pureCases
+  (pAdm, fAdm) <- checkCases admCases
+  (pW5, fW5) <- checkCases w5Cases
   let passed = pPure + pAdm + pW5; failed = fPure + fAdm + fW5
-      okAll = failed == 0 && fW5 == 0 && pPure + fPure == expectedPureCount && pPure == expectedPureCount && pAdm + fAdm == expectedAdmCount && pAdm == expectedAdmCount && pW5 + fW5 == expectedW5Count && pW5 == expectedW5Count && passed + failed == expectedTotalCount && passed == expectedTotalCount
+      okAll = failed == 0 && (pPure,pAdm,pW5,passed) == (expectedPureCount,expectedAdmCount,expectedW5Count,expectedTotalCount)
   putStrLn ("SUMMARY: passed=" ++ show passed ++ " failed=" ++ show failed ++ " pure=" ++ show pPure ++ "/" ++ show expectedPureCount ++ " adm=" ++ show pAdm ++ "/" ++ show expectedAdmCount ++ " w5=" ++ show pW5 ++ "/" ++ show expectedW5Count ++ " total=" ++ show (passed + failed) ++ "/" ++ show expectedTotalCount)
   if okAll then exitSuccess else exitFailure
   where
