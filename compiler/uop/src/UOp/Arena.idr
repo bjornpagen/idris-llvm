@@ -2238,6 +2238,7 @@ export
 record Declarations where
   constructor MkDeclarations
   sumFields : SumFields
+  sumImmutable : ById Nat Bool
   families : ClosureTable
   externals : RustRegistry
 
@@ -2281,6 +2282,37 @@ declaredTy ix t =
 buildSums : List (Nat, List (List Ty)) -> Either VerifyError SumFields
 buildSums sums = buildById (length sums) ErrDuplicateSum (map (\(sid, cs) => (sid, ranked (map ranked cs))) sums)
 
+-- Compute the exact greatest fixed point of A4's `inspectCtors ImmutableResult`
+-- once per declaration table via reverse-edge BFS. Every distinct sum enters
+-- the bad worklist at most once, so `fuel = length sums` always drains.
+computeImmutableSums : SumFields -> List (Nat, List (List Ty)) -> Either VerifyError (ById Nat Bool)
+computeImmutableSums fields sums =
+  let (bad0, q0, rev) = foldl step (SS.empty, [], SM.empty) sums
+      badAll = propagate (length sums) bad0 q0 rev
+  in buildById (length sums) ErrDuplicateSum (map (\(sid, _) => (sid, not (SS.contains sid badAll))) sums)
+  where
+    step : (SS.SortedSet Nat, List Nat, SM.SortedMap Nat (List Nat)) -> (Nat, List (List Ty)) ->
+           (SS.SortedSet Nat, List Nat, SM.SortedMap Nat (List Nat))
+    step (bad, q, rev) (sid, cs) = case inspectCtors ImmutableResult (\d, ds => Just (d :: ds)) cs [] of
+      Nothing => (SS.insert sid bad, sid :: q, rev)
+      Just deps =>
+        if all (\d => isJust (atId d fields)) deps
+          then (bad, q, foldl (\m, d => SM.insert d (sid :: fromMaybe [] (SM.lookup d m)) m) rev deps)
+          else (SS.insert sid bad, sid :: q, rev)
+
+    enqueue : (SS.SortedSet Nat, List Nat) -> List Nat -> (SS.SortedSet Nat, List Nat)
+    enqueue st [] = st
+    enqueue (bad, q) (p :: ps) =
+      if SS.contains p bad then enqueue (bad, q) ps
+      else enqueue (SS.insert p bad, p :: q) ps
+
+    propagate : Nat -> SS.SortedSet Nat -> List Nat -> SM.SortedMap Nat (List Nat) -> SS.SortedSet Nat
+    propagate _ bad [] _ = bad
+    propagate Z bad _ _ = bad
+    propagate (S k) bad (u :: q) rev =
+      let (bad', q') = enqueue (bad, q) (fromMaybe [] (SM.lookup u rev))
+      in propagate k bad' q' rev
+
 -- Each signature takes a slot of its own below the next id.
 buildSigs : Bound Functions -> List FnSig -> Either VerifyError Callees
 buildSigs end sigs =
@@ -2305,7 +2337,8 @@ declare : Phase -> RustRegistry -> List (Nat, List (List Ty)) -> ClosEnv -> Eith
 declare ph imports sums closures = do
   unless (allowedInPhase ph OpLambda || isNil closures) (Left ErrResidualClosures)
   fields <- buildSums sums
-  let ds = MkDeclarations fields (ranked closures) imports
+  imm <- computeImmutableSums fields sums
+  let ds = MkDeclarations fields imm (ranked closures) imports
   traverse_ (traverse_ (traverse_ (declaredTy ds)) . snd) sums
   traverse_ (\sig => do
     declaredTy ds sig.resTy
@@ -2832,22 +2865,17 @@ cafIdentity fetch nd = do
   guard (seed.ty == TSum sid && nd.ty == TIORef seed.ty)
   Just (sid, cid)
 
--- Transitive immutable-result closure over `Declarations`, reusing A4's
--- `UOp.Types.inspectTy ImmutableResult`. Consumes one tick per newly visited
--- `TSum` (`ix.sumFields.count`) so `TProd`/`TVec`/`TMemo` traverse structurally
--- and unrelated sums never change the answer.
-immutableCafTy : Declarations -> Ty -> Bool
-immutableCafTy ix t = isJust (inspectTy ImmutableResult (visit ix.sumFields.count) t SS.empty)
+||| Decide whether `t` is an immutable CAF result using the per-sum
+||| `ImmutableResult` closure precomputed once in `Declarations`.
+||| Reuses A4's `UOp.Types.inspectTy ImmutableResult` directly (O(1) per `TSum`).
+export
+immutableResultTy : Declarations -> Ty -> Bool
+immutableResultTy ix t = isJust (inspectTy ImmutableResult lookupSum t ())
   where
-    visitCtors : Nat -> List (Ranked Ty) -> SS.SortedSet Nat -> Maybe (SS.SortedSet Nat)
-    visit : Nat -> Nat -> SS.SortedSet Nat -> Maybe (SS.SortedSet Nat)
-    visit Z sid seen = if SS.contains sid seen then Just seen else Nothing
-    visit (S k) sid seen =
-      if SS.contains sid seen then Just seen
-      else atId sid ix.sumFields >>= \ctors => visitCtors k ctors.rankedSpine (SS.insert sid seen)
-    visitCtors _ [] seen = Just seen
-    visitCtors k (fields :: rest) seen =
-      inspectFields ImmutableResult (visit k) fields.rankedSpine seen >>= visitCtors k rest
+    lookupSum : Nat -> () -> Maybe ()
+    lookupSum sid () = case atId sid ix.sumImmutable of
+      Just True => Just ()
+      _         => Nothing
 
 ||| Phase legality of an instruction node, including sub-opcode phase gates:
 ||| constructor TRMC holes (`OpHole`), `AllocCaf`, and shared CAF delays
@@ -2923,7 +2951,7 @@ checkInstruction ph env returns nd tys = do
       checkChild env nd.home RgnMemo memoR
       unless (memoCapturesOk caf tys) (err TCRSharedMemoHasCaptures)
       when caf $ case nd.ty of
-        TMemo resTy => unless (immutableCafTy env.index resTy) bad
+        TMemo resTy => unless (immutableResultTy env.index resTy) bad
         _ => bad
     InstMemoForce _ => case tys of [TMemo a] => unless (nd.ty == a) bad; _ => bad
     InstArrayBuild rk bR => do
@@ -3215,6 +3243,12 @@ data LinkedProof : (0 ph : Phase) -> (0 imports : RustRegistry) -> (0 m : UIRMod
 export
 linkedSignatures : LinkedProof ph imports m -> Callees
 linkedSignatures (MkLinkedProof _ callees _ _ _) = callees
+
+||| The declaration index built once at linked admission (carries precomputed
+||| per-sum `ImmutableResult` facts for downstream consumers such as `InlineCaf`).
+export
+linkedDeclarations : LinkedProof ph imports m -> Declarations
+linkedDeclarations (MkLinkedProof ds _ _ _ _) = ds
 
 export
 0 revisedSignatures : (m : UIRModule) -> (r : BodyRevision keep m.fns) ->
