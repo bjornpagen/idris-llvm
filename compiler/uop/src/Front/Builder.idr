@@ -28,6 +28,7 @@ import Data.DPair
 import Data.List
 import Data.List1
 import Data.List.Elem
+import Data.List.HasLength
 import Data.List.Quantifiers
 import Data.Maybe
 import Data.String
@@ -1195,22 +1196,41 @@ emitField loc ci i cell b = do
     | [] => Left (badOperand loc ("missing field " ++ show i ++ " of " ++ show ci.ctorName))
   Right (emitStmt (InstField ci.ctorSum ci.ctorId i) t [cell] b)
 
+0 defineParents : (nd : UOpNode) -> (sc : OpenRegion) -> (st : FnBuilder) ->
+                  Equal (Builtin.snd (define nd sc st)).parents st.parents
+defineParents _ _ (MkFnBuilder _ _ _ _ _ _ _ _ _) = Refl
+
+defineStep : (nd : UOpNode) -> (sc : OpenRegion) -> (st : FnBuilder) ->
+             Subset (UOpId, FnBuilder) (\em => Equal (Builtin.snd em).parents st.parents)
+defineStep nd sc st = Element (define nd sc st) (defineParents nd sc st)
+
+fstSub : {0 a : Type} -> {0 p : a -> Type} -> Subset a p -> a
+fstSub (Element x _) = x
+
 goFieldsP : (ci : CtorInfo) -> (cell : UOpId) -> (i : Nat) -> (ts : List Ty) -> (st : FnBuilder) ->
-            (res : (List (UOpId, Ty), FnBuilder) ** (Builtin.snd res).parents = st.parents)
-goFieldsP _ _ _ [] st = (([], st) ** Refl)
-goFieldsP ci cell i (t :: ts) st =
-  let (u, st1) = emitStmt (InstField ci.ctorSum ci.ctorId i) t [cell] st
-      ((us, st2) ** p2) = goFieldsP ci cell (S i) ts st1
-      p1 : st1.parents = st.parents
-      p1 = case st of MkFnBuilder _ _ _ _ _ _ _ _ _ => Refl
-  in (((u, t) :: us, st2) ** trans p2 p1)
+            Subset (List (UOpId, Ty), FnBuilder) (\res => Equal (Builtin.snd res).parents st.parents)
+goFieldsP _ _ _ [] st = Element ([], st) Refl
+goFieldsP ci cell i (t :: ts) st with (defineStep (bindNode (nextId st) t st.current.rgnId [cell] (InstField ci.ctorSum ci.ctorId i)) ({ stepsRev $= ((bindNode (nextId st) t st.current.rgnId [cell] (InstField ci.ctorSum ci.ctorId i)).nodeId ::) } st.current) st)
+  _ | Element (u, st1) p1 with (goFieldsP ci cell (S i) ts st1)
+    _ | Element (us, st2) p2 = Element ((u, t) :: us, st2) (trans p2 p1)
+
+emitFieldsFromChk : (ci : CtorInfo) -> (cell : UOpId) -> (b : FnBuilder) ->
+                    Either FrontErr () -> Either FrontErr (List (UOpId, Ty), FnBuilder)
+emitFieldsFromChk _  _    _ (Left err) = Left err
+emitFieldsFromChk ci cell b (Right ()) = Right (fstSub (goFieldsP ci cell 0 ci.fieldTys b))
 
 -- Bulk projection consumes the layout once, including for large closure environments.
 export
 emitFields : Loc -> CtorInfo -> UOpId -> FnBuilder -> Either FrontErr (List (UOpId, Ty), FnBuilder)
-emitFields loc ci cell b = do
-  checkCell loc ci cell b
-  Right (Builtin.fst (goFieldsP ci cell 0 ci.fieldTys b))
+emitFields loc ci cell b = emitFieldsFromChk ci cell b (checkCell loc ci cell b)
+
+0 emitFieldsEq : (loc : Loc) -> (ci : CtorInfo) -> (cell : UOpId) -> (b : FnBuilder) ->
+                 (0 res : (List (UOpId, Ty), FnBuilder)) ->
+                 (0 sp : Equal (Builtin.snd res).parents b.parents) ->
+                 (0 chk : checkCell loc ci cell b = Right ()) ->
+                 (0 go : goFieldsP ci cell 0 ci.fieldTys b = Element res sp) ->
+                 emitFields loc ci cell b = Right res
+emitFieldsEq loc ci cell b res sp chk go = rewrite chk in rewrite go in Refl
 
 export
 emitTag : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
@@ -2268,13 +2288,18 @@ record PeeledOut where
   pBody    : Term pScope
   pArgs    : List (Term pScope)
 
+weakenTerm : {0 x : Name} -> {0 vs : Scope} -> Term vs -> Term (x :: vs)
+weakenTerm = weaken
+
 public export
-data PeeledCaps : LocalEnv vs -> Term vs -> List (UOpId, Ty) -> List (Term vs) ->
+data PeeledCaps : {0 vs : Scope} -> LocalEnv vs -> Term vs -> List (UOpId, Ty) -> List (Term vs) ->
                   PeeledOut -> Type where
-  PeelNil  : PeeledCaps env body [] args (MkPeeled _ env body args)
-  PeelCons : {0 x : Name} -> {0 sc : Term (x :: vs)} -> {0 rest : List (UOpId, Ty)} ->
-             PeeledCaps (LCons {x} (VRuntime u t) env) sc rest (map (Core.TT.Term.weaken {x}) args) out ->
-             PeeledCaps env (Bind fc x (Lam lfc r info dom) sc) ((u, t) :: rest) args out
+  PeelNil  : PeeledCaps {vs} env body [] args (MkPeeled vs env body args)
+  PeelCons : {0 vs : Scope} -> {0 x : Name} -> {0 env : LocalEnv vs} -> {0 sc : Term (x :: vs)} ->
+             {0 fc, lfc : FC} -> {0 r : RigCount} -> {0 info : PiInfo (Term vs)} -> {0 dom : Term vs} ->
+             {0 rest : List (UOpId, Ty)} -> {0 args : List (Term vs)} -> {0 u : UOpId} -> {0 t : Ty} -> {0 out : PeeledOut} ->
+             PeeledCaps {vs = x :: vs} (LCons {x} (VRuntime u t) env) sc rest (map (weakenTerm {x} {vs}) args) out ->
+             PeeledCaps {vs} env (Bind fc x (Lam lfc r info dom) sc) ((u, t) :: rest) args out
 
 ||| Peel captured lambdas with an erased `PeeledCaps` certificate. Refuses
 ||| non-empty `caps` against a non-`Lam` body so captures can never be dropped.
@@ -2284,7 +2309,7 @@ peelCapLamsProof : {0 vars : Scope} -> (lenv : LocalEnv vars) -> (tm : Term vars
                    Maybe (out : PeeledOut ** PeeledCaps lenv tm caps args out)
 peelCapLamsProof lenv tm [] args = Just (MkPeeled vars lenv tm args ** PeelNil)
 peelCapLamsProof lenv (Bind _ x (Lam {}) sc) ((u, t) :: rest) args = do
-  (out ** prf) <- peelCapLamsProof (LCons {x} (VRuntime u t) lenv) sc rest (map (Core.TT.Term.weaken {x}) args)
+  (out ** prf) <- peelCapLamsProof (LCons {x} (VRuntime u t) lenv) sc rest (map (weakenTerm {x} {vs=vars}) args)
   Just (out ** PeelCons prf)
 peelCapLamsProof _ _ (_ :: _) _ = Nothing
 
@@ -2408,13 +2433,10 @@ emitFieldsInArm : (loc : Loc) -> (ci : CtorInfo) -> (cell : UOpId) -> (b : FnBui
                      (Builtin.snd res).parents = (enterArm b).parents))
 emitFieldsInArm loc ci cell b with (checkCell loc ci cell (enterArm b)) proof chkEq
   _ | Left err = Left err
-  _ | Right () =
-    let (res ** sameParents) = goFieldsP ci cell 0 ci.fieldTys (enterArm b)
-    in case checkSameFn (Builtin.snd res) b of
+  _ | Right () with (goFieldsP ci cell 0 ci.fieldTys (enterArm b)) proof goEq
+    _ | Element res sameParents = case checkSameFn (Builtin.snd res) b of
       Just sameFn =>
-        let eq : emitFields loc ci cell (enterArm b) = Right res
-            eq = rewrite chkEq in Refl
-        in Right (res ** (eq, sameFn, sameParents))
+        Right (res ** (emitFieldsEq loc ci cell (enterArm b) res sameParents chkEq goEq, sameFn, sameParents))
       Nothing => Left (badOperand loc "emitFields changed owning function")
 
 -- Coercion issuers (sole route to `CoercedVal`).
@@ -2958,9 +2980,10 @@ data CaseAltChoice : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv
                    (0 forced : Either (b1 = b0) (emitMemoForce loc scrutU b0 = Right (fU, elTy, b1))) ->
                    LoweredTree w (LCons {x = tyNm} tv (LCons {x = a} av env)) tgt sc b1 end ->
                    CaseAltChoice w env tgt alts b0 end
-  AltPickCon     : {0 cargs : Scope} -> {0 sc : CaseTree (Scope.addInner vs cargs)} ->
-                   {0 innerEnv : LocalEnv (Scope.addInner vs cargs)} ->
-                   (0 el : Elem (ConCase cn tag cargs sc) alts) ->
+  AltPickCon     : {0 cn : Name} -> {0 ctag : Int} -> {0 cargs : Scope} -> {0 sc : CaseTree (Scope.addInner vs cargs)} ->
+                   {0 vals : List (UOpId, Ty)} -> {0 refEnv : LocalEnv vs} ->
+                   {0 innerEnv : LocalEnv (Scope.addInner vs cargs)} -> {0 b1 : FnBuilder} ->
+                   (0 el : Elem (ConCase cn ctag cargs sc) alts) ->
                    (0 bound : prependLocalsExact cargs vals refEnv = Just innerEnv) ->
                    LoweredTree w innerEnv tgt sc b1 end ->
                    CaseAltChoice w env tgt alts b0 end
@@ -2969,7 +2992,9 @@ data CaseAltChoice : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv
                    CaseAltChoice w env tgt alts b0 (CrashAt CrashNoClauseMatched loc, b0)
 
 export
-compileTreeLeaf : LoweredTerm w env tgt rhs b0 DestTail end -> LoweredTree w env tgt (STerm cid rhs) b0 end
+compileTreeLeaf : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
+                  {0 rhs : Term vs} -> {0 b0 : FnBuilder} -> {0 end : RegionEnd} -> {0 cid : Nat} ->
+                  LoweredTerm w env tgt rhs b0 DestTail end -> LoweredTree w env tgt (STerm cid rhs) b0 end
 compileTreeLeaf _ = MkLoweredTree
 
 export
@@ -2986,13 +3011,21 @@ compileTreeUnmatchedMsg : (msg : String) -> (loc : Loc) -> (b0 : FnBuilder) ->
 compileTreeUnmatchedMsg _ _ _ = MkLoweredTree
 
 export
-compileTreeSingleAlt : CaseAltChoice w env tgt alts b0 end ->
+compileTreeSingleAlt : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
+                       {0 alts : List (CaseAlt vs)} -> {0 b0 : FnBuilder} -> {0 end : RegionEnd} ->
+                       {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vs} -> {0 scTy : Term vs} ->
+                       CaseAltChoice w env tgt alts b0 end ->
                        LoweredTree w env tgt (Case {name=nm} idx p scTy alts) b0 end
 compileTreeSingleAlt _ = MkLoweredTree
 
 export
-compileTreeSwitch : ScrutineeOf w env idx p b0 scrut b1 ->
-                    ArmSpine (SwitchAltArm w env tgt alts) chosen b1 bDef0 arms ->
+compileTreeSwitch : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
+                    {0 alts : List (CaseAlt vs)} -> {0 chosenAlts : List (CaseAlt vs)} ->
+                    {0 b0, b1, bDef0, bFin : FnBuilder} -> {0 scrut : UOpId} ->
+                    {0 arms : List (Integer, RegionId)} -> {0 defR : RegionId} ->
+                    {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vs} -> {0 scTy : Term vs} ->
+                    ScrutineeOf w env idx p b0 scrut b1 ->
+                    ArmSpine (SwitchAltArm w env tgt alts) chosenAlts b1 bDef0 arms ->
                     SwitchDefaultSpec w env tgt alts bDef0 defR bFin ->
                     LoweredTree w env tgt (Case {name=nm} idx p scTy alts) b0 (BranchOn scrut arms defR, bFin)
 compileTreeSwitch _ _ _ = MkLoweredTree
@@ -3060,7 +3093,7 @@ data PolyArm : (0 w : CheckedWorld) -> Nat -> Either ClosedTerm (Ty, OwnershipMo
                    (0 inPoly : m.pmCtor.ctorSum = polySid) ->
                    (0 live : m.pmCtor.isImpossible = False) ->
                    (0 keyEq : cast m.pmCtor.ctorId = armKey) ->
-                   (0 fields : emitFields (fcToLoc m.pmFc) m.pmCtor pUid (enterArm b) = Right (capVals, b1)) ->
+                   (0 fields : emitFields (fcToLoc (pmFc m)) m.pmCtor pUid (enterArm b) = Right (capVals, b1)) ->
                    (0 peeled : PeeledCaps LNil m.pmCapTm capVals [] (MkPeeled ws capEnv bodyTm wArgs)) ->
                    (0 sameFn : builderFnId b1 = builderFnId b) ->
                    (0 sameRgn : b1.parents = (enterArm b).parents) ->
