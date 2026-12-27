@@ -1419,12 +1419,24 @@ public export
 0 rowsTypeEnv : List (Nat, List (List Ty)) -> TypeEnv
 rowsTypeEnv = sumsTypeEnv
 
+0 mapJustInv : {0 f : a -> b} -> (m : Maybe a) -> {0 y : b} ->
+               map f m = Just y -> (x : a ** (m = Just x, f x = y))
+mapJustInv Nothing  h = absurd h
+mapJustInv (Just x) h = (x ** (Refl, justEqInj h))
+
+0 lookupSumMapMeta : (q : Nat) -> (f : (Nat, List (List Ty)) -> SumMeta) ->
+                     ((k : Nat) -> (cs : List (List Ty)) -> f (k, cs) = MkSumMeta k cs False) ->
+                     (ss : List (Nat, List (List Ty))) ->
+                     lookupSum q (map f ss) = map (\cs => MkSumMeta q cs False) (lookupRow q ss)
+lookupSumMapMeta _ _ _ [] = Refl
+lookupSumMapMeta q f hf ((k, cs) :: rest) =
+  rewrite hf k cs in case decEq k q of
+    Yes Refl => rewrite natEqSelf k in Refl
+    No neq   => rewrite natNeqBoolFalse k q neq in lookupSumMapMeta q f hf rest
+
 0 lookupSumRowEq : (q : Nat) -> (ss : List (Nat, List (List Ty))) ->
                    lookupSum q (sumsTypeEnv ss).sums = map (\cs => MkSumMeta q cs False) (lookupRow q ss)
-lookupSumRowEq _ [] = Refl
-lookupSumRowEq q ((k, cs) :: rest) = case decEq k q of
-  Yes Refl => rewrite natEqSelf k in Refl
-  No neq   => rewrite natNeqBoolFalse k q neq in lookupSumRowEq q rest
+lookupSumRowEq q ss = lookupSumMapMeta q (\(sid, cs) => MkSumMeta sid cs False) (\_, _ => Refl) ss
 
 public export
 record SourceSumTable (0 ss : List (Nat, List (List Ty))) where
@@ -2065,12 +2077,13 @@ public export
 concreteBridgeControls =
   (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl,
    Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl,
-   concretePropagateExact sparse Refl (TSum 1000),
-   src.envParity 1000,
-   src.rowUnique 50000 [[], [TInt W64 Signed, TSum 1000]] [[], [TInt W64 Signed, TSum 1000]] Here Here,
+   concretePropagateExact
+     [(50000, [[], [TInt W64 Signed, TSum 1000]]), (7, [[TIORef TBool]]), (1000, [[TBool, TSum 50000]])]
+     Refl (TSum 1000),
+   (indexSourceSums
+      [(50000, [[], [TInt W64 Signed, TSum 1000]]), (7, [[TIORef TBool]]), (1000, [[TBool, TSum 50000]])]
+      Refl).envParity 1000,
+   (indexSourceSums
+      [(50000, [[], [TInt W64 Signed, TSum 1000]]), (7, [[TIORef TBool]]), (1000, [[TBool, TSum 50000]])]
+      Refl).rowUnique 50000 [[], [TInt W64 Signed, TSum 1000]] [[], [TInt W64 Signed, TSum 1000]] Here Here,
    Refl)
-  where
-    0 sparse : List (Nat, List (List Ty))
-    sparse = [(50000, [[], [TInt W64 Signed, TSum 1000]]), (7, [[TIORef TBool]]), (1000, [[TBool, TSum 50000]])]
-    0 src : SourceSumTable sparse
-    src = indexSourceSums sparse Refl
