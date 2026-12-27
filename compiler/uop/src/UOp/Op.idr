@@ -575,30 +575,17 @@ decideBinInt _ ctor [TInt w1 s1, TInt w2 s2] (TInt w3 s3) =
 decideBinInt _ _ _ _ = Nothing
 
 public export
-decideBinSignedInt : (op : AluOp) -> (sgn : Signedness) ->
-                     ({w : Width} -> AluBinTyping op (TInt w sgn) (TInt w sgn) (TInt w sgn)) ->
-                     (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
-decideBinSignedInt _ sgn ctor [TInt w1 s1, TInt w2 s2] (TInt w3 s3) =
+decideBinSigned : (op : AluOp) -> (sgn : Signedness) ->
+                  ({w : Width} -> AluTyping op [TInt w sgn, TInt w sgn] (TInt w sgn)) ->
+                  (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
+decideBinSigned _ sgn ctor [TInt w1 s1, TInt w2 s2] (TInt w3 s3) =
   case (decEqWidth w1 w2, decEqWidth w1 w3) of
     (Yes Refl, Yes Refl) =>
       case (decEqSignedness s1 sgn, decEqSignedness s2 sgn, decEqSignedness s3 sgn) of
-        (Yes Refl, Yes Refl, Yes Refl) => Just (ATBin ctor)
+        (Yes Refl, Yes Refl, Yes Refl) => Just ctor
         _ => Nothing
     _ => Nothing
-decideBinSignedInt _ _ _ _ _ = Nothing
-
-public export
-decideDivInt : (op : AluOp) -> (sgn : Signedness) ->
-               ({w : Width} -> AluDivTyping op (TInt w sgn)) ->
-               (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
-decideDivInt _ sgn ctor [TInt w1 s1, TInt w2 s2] (TInt w3 s3) =
-  case (decEqWidth w1 w2, decEqWidth w1 w3) of
-    (Yes Refl, Yes Refl) =>
-      case (decEqSignedness s1 sgn, decEqSignedness s2 sgn, decEqSignedness s3 sgn) of
-        (Yes Refl, Yes Refl, Yes Refl) => Just (ATDiv ctor)
-        _ => Nothing
-    _ => Nothing
-decideDivInt _ _ _ _ _ = Nothing
+decideBinSigned _ _ _ _ _ = Nothing
 
 public export
 decideBinFloat : (op : AluOp) -> ({t : Ty} -> {auto 0 flt : IsArithFloat t} -> AluBinTyping op t t t) ->
@@ -695,14 +682,14 @@ decideAluTyping AluMin        args r = decideBinFloat AluMin ABTMinFloat args r
 decideAluTyping AluMax        [TInt w1 s1, TInt w2 s2] (TInt w3 s3) =
   decideBinInt AluMax ABTMax [TInt w1 s1, TInt w2 s2] (TInt w3 s3)
 decideAluTyping AluMax        args r = decideBinFloat AluMax ABTMaxFloat args r
-decideAluTyping AluShlS       args r = decideBinSignedInt AluShlS      Signed   ABTShlS      args r
-decideAluTyping AluShlU       args r = decideBinSignedInt AluShlU      Unsigned ABTShlU      args r
-decideAluTyping AluShrS       args r = decideBinSignedInt AluShrS      Signed   ABTShrS      args r
-decideAluTyping AluShrU       args r = decideBinSignedInt AluShrU      Unsigned ABTShrU      args r
-decideAluTyping AluUDiv       args r = decideDivInt       AluUDiv      Unsigned ADTUDiv      args r
-decideAluTyping AluURem       args r = decideDivInt       AluURem      Unsigned ADTURem      args r
-decideAluTyping AluEuclidDiv  args r = decideDivInt       AluEuclidDiv Signed   ADTEuclidDiv args r
-decideAluTyping AluEuclidMod  args r = decideDivInt       AluEuclidMod Signed   ADTEuclidMod args r
+decideAluTyping AluShlS       args r = decideBinSigned    AluShlS      Signed   (ATBin ABTShlS)      args r
+decideAluTyping AluShlU       args r = decideBinSigned    AluShlU      Unsigned (ATBin ABTShlU)      args r
+decideAluTyping AluShrS       args r = decideBinSigned    AluShrS      Signed   (ATBin ABTShrS)      args r
+decideAluTyping AluShrU       args r = decideBinSigned    AluShrU      Unsigned (ATBin ABTShrU)      args r
+decideAluTyping AluUDiv       args r = decideBinSigned    AluUDiv      Unsigned (ATDiv ADTUDiv)      args r
+decideAluTyping AluURem       args r = decideBinSigned    AluURem      Unsigned (ATDiv ADTURem)      args r
+decideAluTyping AluEuclidDiv  args r = decideBinSigned    AluEuclidDiv Signed   (ATDiv ADTEuclidDiv) args r
+decideAluTyping AluEuclidMod  args r = decideBinSigned    AluEuclidMod Signed   (ATDiv ADTEuclidMod) args r
 decideAluTyping AluFAdd       args r = decideBinFloat     AluFAdd      ABTFAdd  args r
 decideAluTyping AluFSub       args r = decideBinFloat     AluFSub      ABTFSub  args r
 decideAluTyping AluFMul       args r = decideBinFloat     AluFMul      ABTFMul  args r
@@ -888,43 +875,33 @@ asIntOfWidth w t = case asIntTy t of
 
 public export
 bitcastFromInt : (w : Width) -> (s : Signedness) -> (b : Ty) -> Maybe (CanBitcast (TInt w s) b)
-bitcastFromInt w1 _ b = case b of
-  TInt w2 _ => case decEqWidth w1 w2 of
-    Yes Refl => Just BitcastIntSign
-    No  _    => Nothing
-  TF64 => case w1 of
-    W64 => Just BitcastI64F64
-    _   => Nothing
-  TF32 => case w1 of
-    W32 => Just BitcastI32F32
-    _   => Nothing
-  TF16 => case w1 of
-    W16 => Just BitcastI16F16
-    _   => Nothing
-  TBF16 => case w1 of
-    W16 => Just BitcastI16BF16
-    _   => Nothing
-  TF8E4M3 => case w1 of
-    W8 => Just BitcastI8F8E4M3
-    _  => Nothing
-  TF8E5M2 => case w1 of
-    W8 => Just BitcastI8F8E5M2
-    _  => Nothing
-  TPacked4 _ => case w1 of
-    W8 => Just BitcastI8Packed4
-    _  => Nothing
-  _ => Nothing
+bitcastFromInt w1 _ (TInt w2 _) = case decEqWidth w1 w2 of
+  Yes Refl => Just BitcastIntSign
+  No  _    => Nothing
+bitcastFromInt W64 _ TF64         = Just BitcastI64F64
+bitcastFromInt W32 _ TF32         = Just BitcastI32F32
+bitcastFromInt W16 _ TF16         = Just BitcastI16F16
+bitcastFromInt W16 _ TBF16        = Just BitcastI16BF16
+bitcastFromInt W8  _ TF8E4M3      = Just BitcastI8F8E4M3
+bitcastFromInt W8  _ TF8E5M2      = Just BitcastI8F8E5M2
+bitcastFromInt W8  _ (TPacked4 _) = Just BitcastI8Packed4
+bitcastFromInt _   _ _            = Nothing
+
+bitcastToInt : (w : Width) -> ({s : Signedness} -> CanBitcast a (TInt w s)) -> (b : Ty) -> Maybe (CanBitcast a b)
+bitcastToInt w ctor b = case asIntOfWidth w b of
+  Just (_ ** Refl) => Just ctor
+  Nothing          => Nothing
 
 public export
 decideBitcast : (a, b : Ty) -> Maybe (CanBitcast a b)
 decideBitcast (TInt w1 s1) b = bitcastFromInt w1 s1 b
-decideBitcast TF64         b = case asIntOfWidth W64 b of Just (_ ** Refl) => Just BitcastF64I64;   Nothing => Nothing
-decideBitcast TF32         b = case asIntOfWidth W32 b of Just (_ ** Refl) => Just BitcastF32I32;   Nothing => Nothing
-decideBitcast TF16         b = case asIntOfWidth W16 b of Just (_ ** Refl) => Just BitcastF16I16;   Nothing => Nothing
-decideBitcast TBF16        b = case asIntOfWidth W16 b of Just (_ ** Refl) => Just BitcastBF16I16;  Nothing => Nothing
-decideBitcast TF8E4M3      b = case asIntOfWidth W8  b of Just (_ ** Refl) => Just BitcastF8E4M3I8; Nothing => Nothing
-decideBitcast TF8E5M2      b = case asIntOfWidth W8  b of Just (_ ** Refl) => Just BitcastF8E5M2I8; Nothing => Nothing
-decideBitcast (TPacked4 _) b = case asIntOfWidth W8  b of Just (_ ** Refl) => Just BitcastPacked4I8; Nothing => Nothing
+decideBitcast TF64         b = bitcastToInt W64 BitcastF64I64 b
+decideBitcast TF32         b = bitcastToInt W32 BitcastF32I32 b
+decideBitcast TF16         b = bitcastToInt W16 BitcastF16I16 b
+decideBitcast TBF16        b = bitcastToInt W16 BitcastBF16I16 b
+decideBitcast TF8E4M3      b = bitcastToInt W8  BitcastF8E4M3I8 b
+decideBitcast TF8E5M2      b = bitcastToInt W8  BitcastF8E5M2I8 b
+decideBitcast (TPacked4 _) b = bitcastToInt W8  BitcastPacked4I8 b
 decideBitcast TChar        b = case asIntOfWidth W32 b of
   Just (Unsigned ** Refl) => Just BitcastCharU32
   _                       => Nothing
@@ -936,41 +913,19 @@ decideBitcast _            _ = Nothing
 
 public export
 decideIntDst : (cop : CastOp) -> (a : Ty) -> (w2 : Width) -> (s2 : Signedness) -> Maybe (CastTyping cop a (TInt w2 s2))
-decideIntDst CastZExt a w2 _ = case asIntTy a of
-  Just (w1 ** _ ** Refl) => case decBoolTrue (widthBits w1 < widthBits w2) of
-    Just ok => Just (CTZExt {ok})
-    Nothing => Nothing
-  Nothing => Nothing
-decideIntDst CastSExt a w2 _ = case asIntTy a of
-  Just (w1 ** _ ** Refl) => case decBoolTrue (widthBits w1 < widthBits w2) of
-    Just ok => Just (CTSExt {ok})
-    Nothing => Nothing
-  Nothing => Nothing
-decideIntDst CastTrunc a w2 _ = case asIntTy a of
-  Just (w1 ** _ ** Refl) => case decBoolTrue (widthBits w2 < widthBits w1) of
-    Just ok => Just (CTTrunc {ok})
-    Nothing => Nothing
-  Nothing => Nothing
-decideIntDst CastFPToSI t _ Signed = case decideArithFloat t of
-  Just flt => Just (CTFPToSI {flt})
-  Nothing  => Nothing
-decideIntDst CastFPToUI t _ Unsigned = case decideArithFloat t of
-  Just flt => Just (CTFPToUI {flt})
-  Nothing  => Nothing
+decideIntDst CastZExt (TInt w1 _) w2 _ = map (\ok => CTZExt {ok}) (decBoolTrue (widthBits w1 < widthBits w2))
+decideIntDst CastSExt (TInt w1 _) w2 _ = map (\ok => CTSExt {ok}) (decBoolTrue (widthBits w1 < widthBits w2))
+decideIntDst CastTrunc (TInt w1 _) w2 _ = map (\ok => CTTrunc {ok}) (decBoolTrue (widthBits w2 < widthBits w1))
+decideIntDst CastFPToSI t _ Signed = map (\flt => CTFPToSI {flt}) (decideArithFloat t)
+decideIntDst CastFPToUI t _ Unsigned = map (\flt => CTFPToUI {flt}) (decideArithFloat t)
 decideIntDst CastBitcast a w2 s2 = map CTBitcast (decideBitcast a (TInt w2 s2))
-decideIntDst CastNumNarrow a _ _ = case decEqTy a TBig of
-  Yes Refl => Just CTNumNarrow
-  No  _    => Nothing
+decideIntDst CastNumNarrow TBig _ _ = Just CTNumNarrow
 decideIntDst _ _ _ _ = Nothing
 
 public export
 decideArithFloatDst : {b : Ty} -> (0 fltB : IsArithFloat b) -> (cop : CastOp) -> (a : Ty) -> Maybe (CastTyping cop a b)
-decideArithFloatDst fltB CastSIToFP a = case asIntTy a of
-  Just (_ ** Signed ** Refl) => Just (CTSIToFP {flt = fltB})
-  _                          => Nothing
-decideArithFloatDst fltB CastUIToFP a = case asIntTy a of
-  Just (_ ** Unsigned ** Refl) => Just (CTUIToFP {flt = fltB})
-  _                            => Nothing
+decideArithFloatDst fltB CastSIToFP (TInt _ Signed) = Just (CTSIToFP {flt = fltB})
+decideArithFloatDst fltB CastUIToFP (TInt _ Unsigned) = Just (CTUIToFP {flt = fltB})
 decideArithFloatDst _ CastBitcast a = map CTBitcast (decideBitcast a b)
 decideArithFloatDst fltB CastNumWiden a = case decideArithFloat a of
   Just fltA => case decBoolTrue (floatRank a < floatRank b) of
@@ -1744,7 +1699,7 @@ data SlotTransfer = MoveSlot | RetainSlot
 
 -- A slot cannot outlive a transient hole or reuse token. A counted array
 -- owns its elements independently of how its address is passed around.
--- Exhaustive over all 26 `Ty` constructors so new linear capabilities can
+-- Exhaustive over all 27 `Ty` constructors so new linear capabilities can
 -- never fail open into a slot.
 public export
 slotElementOk : SlotTransfer -> Ty -> Bool

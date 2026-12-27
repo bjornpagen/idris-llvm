@@ -389,7 +389,7 @@ DivGuard _ (TInt _ _) v fctx = Elem (FNonZero v) fctx
 DivGuard _ _          _ _    = Void
 
 public export
-0 CastDomain : (cop : CastOp) -> {a : Ty} -> Var ctx a -> (0 tyOk : CastTyping cop a resTy) -> FactCtx ctx -> Type
+0 CastDomain : (cop : CastOp) -> {a : Ty} -> Var ctx a -> (0 tyOk : CastTyping cop a b) -> FactCtx ctx -> Type
 CastDomain CastFPToSI  v (CTFPToSI {flt}) fctx = Elem (FFinite {flt} v) fctx
 CastDomain CastFPToUI  v (CTFPToUI {flt}) fctx = Elem (FFinite {flt} v) fctx
 CastDomain CastBitcast v (CTUIntFin {b})  fctx = Elem (FFinBelow b v) fctx

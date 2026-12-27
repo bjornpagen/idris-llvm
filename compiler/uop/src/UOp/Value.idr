@@ -82,7 +82,7 @@ data Value : Ty -> Type where
   VBuilder : List Char -> Value TBuilder
   ||| A constructor without a cell: it has no fields, or its sum is never counted.
   VPlain   : (sumId : Nat) -> (ctorId : Nat) -> List Val -> Value (TSum sumId)
-  VCell    : Addr Cells -> Value (TSum sumId)
+  VCell    : Addr Cells -> Value (TSum sid)
   VArray   : {e : Ty} -> Row t e -> Addr (Arrays e) -> Value t
   ||| Borrowed coordinates over a backing row, each extent with its stride.
   VView    : {e : Ty} -> Addr (Arrays e) -> Integer -> Vect n (Integer, Integer) -> Value (TArray n e)

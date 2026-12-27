@@ -18,7 +18,6 @@ import Data.List
 import Data.List.Elem
 import Data.Maybe
 import Data.Nat
-import Data.SortedMap
 import Decidable.Equality
 import UOp.Arena
 import UOp.Bits
@@ -360,18 +359,11 @@ decideUnaryFloatSound _ _ {t} flt =
 decideBinIntSound _ _ w s =
   rewrite decEqRefl decEqWidth w in rewrite decEqRefl decEqSignedness s in Refl
 
-0 decideBinSignedIntSound : (op : AluOp) -> (sgn : Signedness) ->
-                            (ctor : {w : Width} -> AluBinTyping op (TInt w sgn) (TInt w sgn) (TInt w sgn)) ->
-                            (w : Width) ->
-                            isJust (decideBinSignedInt op sgn ctor [TInt w sgn, TInt w sgn] (TInt w sgn)) = True
-decideBinSignedIntSound _ sgn _ w =
-  rewrite decEqRefl decEqWidth w in rewrite decEqRefl decEqSignedness sgn in Refl
-
-0 decideDivIntSound : (op : AluOp) -> (sgn : Signedness) ->
-                      (ctor : {w : Width} -> AluDivTyping op (TInt w sgn)) ->
-                      (w : Width) ->
-                      isJust (decideDivInt op sgn ctor [TInt w sgn, TInt w sgn] (TInt w sgn)) = True
-decideDivIntSound _ sgn _ w =
+0 decideBinSignedSound : (op : AluOp) -> (sgn : Signedness) ->
+                         (ctor : {w : Width} -> AluTyping op [TInt w sgn, TInt w sgn] (TInt w sgn)) ->
+                         (w : Width) ->
+                         isJust (decideBinSigned op sgn ctor [TInt w sgn, TInt w sgn] (TInt w sgn)) = True
+decideBinSignedSound _ sgn _ w =
   rewrite decEqRefl decEqWidth w in rewrite decEqRefl decEqSignedness sgn in Refl
 
 0 decideBinFloatSound : (op : AluOp) -> (ctor : {t : Ty} -> {auto 0 flt : IsArithFloat t} -> AluBinTyping op t t t) ->
@@ -462,10 +454,10 @@ aluFacts (ATBin (ABTMul {w} {s}))        = MkAluFacts (decideBinIntSound       A
 aluFacts (ATBin (ABTAnd {w} {s}))        = MkAluFacts (decideBinIntSound       AluAnd    ABTAnd    w s) (Left PSInt)
 aluFacts (ATBin (ABTOr {w} {s}))         = MkAluFacts (decideBinIntSound       AluOr     ABTOr     w s) (Left PSInt)
 aluFacts (ATBin (ABTXor {w} {s}))        = MkAluFacts (decideBinIntSound       AluXor    ABTXor    w s) (Left PSInt)
-aluFacts (ATBin (ABTShlS {w}))           = MkAluFacts (decideBinSignedIntSound AluShlS   Signed   ABTShlS w) (Left PSInt)
-aluFacts (ATBin (ABTShlU {w}))           = MkAluFacts (decideBinSignedIntSound AluShlU   Unsigned ABTShlU w) (Left PSInt)
-aluFacts (ATBin (ABTShrS {w}))           = MkAluFacts (decideBinSignedIntSound AluShrS   Signed   ABTShrS w) (Left PSInt)
-aluFacts (ATBin (ABTShrU {w}))           = MkAluFacts (decideBinSignedIntSound AluShrU   Unsigned ABTShrU w) (Left PSInt)
+aluFacts (ATBin (ABTShlS {w}))           = MkAluFacts (decideBinSignedSound AluShlS   Signed   (ATBin ABTShlS) w) (Left PSInt)
+aluFacts (ATBin (ABTShlU {w}))           = MkAluFacts (decideBinSignedSound AluShlU   Unsigned (ATBin ABTShlU) w) (Left PSInt)
+aluFacts (ATBin (ABTShrS {w}))           = MkAluFacts (decideBinSignedSound AluShrS   Signed   (ATBin ABTShrS) w) (Left PSInt)
+aluFacts (ATBin (ABTShrU {w}))           = MkAluFacts (decideBinSignedSound AluShrU   Unsigned (ATBin ABTShrU) w) (Left PSInt)
 aluFacts (ATBin (ABTMin {w} {s}))        = MkAluFacts (decideBinIntSound       AluMin    ABTMin    w s) (Left PSInt)
 aluFacts (ATBin (ABTMinFloat {flt = AFF16}))  = MkAluFacts Refl (Left (PSFloat AFF16))
 aluFacts (ATBin (ABTMinFloat {flt = AFBF16})) = MkAluFacts Refl (Left (PSFloat AFBF16))
@@ -506,10 +498,10 @@ aluFacts (ATBin (ABTExtract {el} {sc})) =
   MkAluFacts (rewrite decidePrimScalarJust sc in rewrite decEqRefl decEqTy el in Refl) (Left sc)
 aluFacts (ATBin (ABTZipLo {n} {el} {sc})) = MkAluFacts (decideVecZipSound AluZipLo ABTZipLo n sc) (Right (n ** el ** (sc, Refl)))
 aluFacts (ATBin (ABTZipHi {n} {el} {sc})) = MkAluFacts (decideVecZipSound AluZipHi ABTZipHi n sc) (Right (n ** el ** (sc, Refl)))
-aluFacts (ATDiv (ADTUDiv {w}))      = MkAluFacts (decideDivIntSound AluUDiv      Unsigned ADTUDiv      w) (Left PSInt)
-aluFacts (ATDiv (ADTURem {w}))      = MkAluFacts (decideDivIntSound AluURem      Unsigned ADTURem      w) (Left PSInt)
-aluFacts (ATDiv (ADTEuclidDiv {w})) = MkAluFacts (decideDivIntSound AluEuclidDiv Signed   ADTEuclidDiv w) (Left PSInt)
-aluFacts (ATDiv (ADTEuclidMod {w})) = MkAluFacts (decideDivIntSound AluEuclidMod Signed   ADTEuclidMod w) (Left PSInt)
+aluFacts (ATDiv (ADTUDiv {w}))      = MkAluFacts (decideBinSignedSound AluUDiv      Unsigned (ATDiv ADTUDiv)      w) (Left PSInt)
+aluFacts (ATDiv (ADTURem {w}))      = MkAluFacts (decideBinSignedSound AluURem      Unsigned (ATDiv ADTURem)      w) (Left PSInt)
+aluFacts (ATDiv (ADTEuclidDiv {w})) = MkAluFacts (decideBinSignedSound AluEuclidDiv Signed   (ATDiv ADTEuclidDiv) w) (Left PSInt)
+aluFacts (ATDiv (ADTEuclidMod {w})) = MkAluFacts (decideBinSignedSound AluEuclidMod Signed   (ATDiv ADTEuclidMod) w) (Left PSInt)
 aluFacts (ATTernary (ATTFma {t} {flt})) =
   MkAluFacts (rewrite decideArithFloatJust flt in rewrite decEqRefl decEqTy t in Refl) (Left (PSFloat flt))
 aluFacts (ATTernary (ATTLop3 {w} {s})) =
@@ -548,7 +540,7 @@ primScalarNotReuseTok (PSFloat f) = case f of {}
 0 primScalarNotHolePtr : IsPrimScalar (THolePtr b) -> Void
 primScalarNotHolePtr (PSFloat f) = case f of {}
 
-0 primScalarNotVec : IsPrimScalar (TVec n el) -> Void
+0 primScalarNotVec : IsPrimScalar (TVec len el) -> Void
 primScalarNotVec (PSFloat f) = case f of {}
 
 ||| No ALU operation (including `AluLut4`, `AluExtract`, `AluSplat`, and float ops)
@@ -764,13 +756,13 @@ discardSuccessfulRecipe u r key vs v ok h next = rewrite ok in Refl
 
 -- 4. Perceus Heap-Conservation & Linear Capability Proofs Over `UOp.Eval`
 
-0 lookupSetAssocSame : Eq k => (0 reflEq : (x : k) -> (x == x) = True) ->
-                       (a : k) -> (v : valT) -> (xs : List (k, valT)) ->
+0 lookupSetAssocSame : Eq keyT => (0 reflEq : (x : keyT) -> (x == x) = True) ->
+                       (a : keyT) -> (v : valT) -> (xs : List (keyT, valT)) ->
                        lookup a (setAssoc a v xs) = Just v
 lookupSetAssocSame reflEq a v [] = rewrite reflEq a in Refl
-lookupSetAssocSame reflEq a v ((k, u) :: rest) with (a == k) proof eqak
-  lookupSetAssocSame reflEq a v ((k, u) :: rest) | True = rewrite eqak in Refl
-  lookupSetAssocSame reflEq a v ((k, u) :: rest) | False =
+lookupSetAssocSame reflEq a v ((key, u) :: rest) with (a == key) proof eqak
+  lookupSetAssocSame reflEq a v ((key, u) :: rest) | True = rewrite eqak in Refl
+  lookupSetAssocSame reflEq a v ((key, u) :: rest) | False =
     rewrite eqak in lookupSetAssocSame reflEq a v rest
 
 0 foundAt : {k : Kind} -> {s : State k} -> (a : Addr k) -> (h : Heap) -> stateAt a h = Right s ->
@@ -928,7 +920,7 @@ holeDoubleFillFaults h a v0 v prf = rewrite prf in Refl
 zeroParts Z     _ none = (Refl, none)
 zeroParts (S _) _ none = absurd none
 
-0 noneHeld : (xs : List (Nat, (k : Kind ** State k))) -> owed xs = 0 -> Elem (n, (k ** s)) xs -> held s = False
+0 noneHeld : (xs : List (Nat, (kd : Kind ** State kd))) -> owed xs = 0 -> Elem (addr, (kd ** s)) xs -> held s = False
 noneHeld ((_, (_ ** t)) :: xs) none at with (held t) proof eq
   _ | True = absurd none
   noneHeld ((_, (_ ** t)) :: xs) none Here       | False = eq
