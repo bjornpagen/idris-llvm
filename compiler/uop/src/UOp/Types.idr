@@ -421,9 +421,9 @@ data CanBitcast : Ty -> Ty -> Type where
   BitcastFinUInt    : {auto 0 valid : ValidFinBound b} ->
                       CanBitcast (TFin b) (TInt (finBoundWidth b) Unsigned)
 
-||| Whether values of a type require Perceus RC ownership tracking (heap-counted
-||| or linear resource values that cannot be silently dropped or duplicated).
 mutual
+  ||| Whether values of a type require Perceus RC ownership tracking (heap-counted
+  ||| or linear resource values that cannot be silently dropped or duplicated).
   public export
   isManagedTy : Ty -> Bool
   isManagedTy TUnit        = False
