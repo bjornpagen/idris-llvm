@@ -6,9 +6,12 @@
 module LowerUirm
 
 import Array.Core
+import Array.Gpu
+import Array.Device
 import Array.Device.Graph
+import Array.Device.GpuPlan
 import Data.Bits
-import Data.Either
+import Data.DPair
 import Data.Fin
 import Data.List
 import Data.SortedMap as SM
@@ -16,10 +19,9 @@ import Data.String
 import Data.Vect
 import EvalF32
 import System
-import System.File
 import UOp.Arena
 import UOp.Bits
-import UOp.Emit.Metal
+import UOp.Emit.GpuCommon
 import UOp.Emit.PTX
 import UOp.ExtSym
 import UOp.Op
@@ -221,17 +223,20 @@ runF32EvalChecks fusedFn dequantFn projFn = do
 
 -- Validate representative backing, exact I/O dimensions, dispatch geometry,
 -- a stale index and a truncated weight buffer for the gather.
-checked : (p : GpuProfileId) -> (FnGraph,List LaunchArg) -> Either String (GpuKernelSpec p)
-checked p (g,args) = do
-  vk <- mapFst show (verifyKernel (gpuProfileTarget p) g)
-  spec <- mapFst show (planGpuKernel p ReqElement vk)
+checked : KernelSources -> (p : GpuProfileId) -> (FnGraph,List LaunchArg) -> Either String (GpuArtifact p)
+checked origins p (g,args) = do
+  let input = generalKernel g
+      order = Grid p ReqElement fpContractStrict
+  Element src rights <- origins order input
+  Element vk issued <- mapFst show (verifySource order input src (fst rights) (snd rights))
+  Element spec _ <- mapFst show (planGpuKernel p ReqElement vk fpContractStrict (snd issued))
   bound <- mapFst show (bindLaunch spec args)
   let DispatchRun {} = boundGrid bound | _ => Left "empty grid for nonempty projection"
   unless (launchBlockDims spec.launch == (16,16,1)) (Left "unexpected block geometry")
-  Right (boundSpec bound)
+  (\(Element image _) => image) <$> mapFst show (authorizeLaunch bound)
 
-plans : (p : GpuProfileId) -> List FnGraph -> Either String (List (GpuKernelSpec p))
-plans p [f,d,t] = do
+plans : KernelSources -> (p : GpuProfileId) -> (f,d,t : FnGraph) -> Either String ()
+plans origins p f d t = do
   let ro = \key,ty,len => BufferArg key ParamReadOnly (TLArray 1 ty) (len * 4)
       rw = \key,len => BufferArg key ParamReadWrite (TLArray 1 TF32) (len * 4)
       idx = \row => IndexArg W32 3 (Array.Core.tabulate [<2] (\[<i] => if i == 0 then 1 else row))
@@ -242,26 +247,23 @@ plans p [f,d,t] = do
       weights = \words,row => [ro 1 wordT words,ro 2 TF32 4,idx row]
       rhs : List LaunchArg
       rhs = [ro 4 wordT 6,ro 5 TF32 3,rw 6 6] ++ tail
-  x <- checked p (f,weights 8 3 ++ rhs)
-  y <- checked p (d,weights 8 3 ++ [rw 7 32,arg 2,arg 16,arg 2,arg 1])
-  z <- checked p (t,ro 7 TF32 32 :: rhs)
-  Left (PlanStorageError _) <- pure (bindLaunch x (weights 8 4 ++ rhs)) | _ => Left "accepted stale index"
-  Left (PlanStorageError _) <- pure (bindLaunch x (weights 7 3 ++ rhs)) | _ => Left "accepted short backing"
-  Right [x,y,z]
-plans _ _ = Left "incomplete projection program"
+  x <- checked origins p (f,weights 8 3 ++ rhs)
+  y <- checked origins p (d,weights 8 3 ++ [rw 7 32,arg 2,arg 16,arg 2,arg 1])
+  z <- checked origins p (t,ro 7 TF32 32 :: rhs)
+  Left (PlanStorageError _) <- pure (bindLaunch (artifactSpec x) (weights 8 4 ++ rhs)) | _ => Left "accepted stale index"
+  Left (PlanStorageError _) <- pure (bindLaunch (artifactSpec x) (weights 7 3 ++ rhs)) | _ => Left "accepted short backing"
+  -- Target and entry diagnostics stay in memory. Only a GPUP can be submitted.
+  case p of
+    ProfMetal tier => emitKernelBatch show (\a => launchCode (ProfMetal tier) a $> ()) [x,y,z] $> ()
+    ProfPtx tier => do
+      program <- mapFst show (emitPTX tier [x,y,z])
+      let rows = map trim (lines program.ptxSource)
+      unless (elem (".target " ++ ptxArch tier) rows &&
+              length (filter (isPrefixOf ".visible .entry ") rows) == 3) $
+        Left ("unexpected PTX target or entry inventory " ++ ptxArch tier)
 
-sourceFor : List FnGraph -> GpuProfileId -> Either String (String,String)
-sourceFor graphs (ProfMetal tier) = do
-  specs <- plans (ProfMetal tier) graphs
-  result <- mapFst show (emitMetal specs)
-  Right (show (ProfMetal tier) ++ ".metal",result)
-sourceFor graphs (ProfPtx tier) = do
-  specs <- plans (ProfPtx tier) graphs
-  result <- mapFst show (emitPTX tier specs)
-  Right (ptxArch tier ++ ".ptx",result.ptxSource)
-
-compile : Either String (List (String,String))
-compile = do
+compile : KernelSources -> Either String ()
+compile origins = do
   let f = projection "gemma_gather_proj_fused" [| Packed (readPort wordT) (readPort TF32) (readPort i32T) |]
       t = projection "gemma_project_from_temp" (Materialized <$> readPort TF32)
       raw = kernelModule f [dequant,t]
@@ -270,14 +272,10 @@ compile = do
   unless (restored == raw) (Left "wire roundtrip changed the projection")
   let [fused,deq,temp] = restored.fns | _ => Left "missing graph"
   runF32EvalChecks fused deq temp
-  sources <- traverse (sourceFor restored.fns) allGpuProfiles
-  Right (("ptx-targets",unlines (map ptxArch allPtxTiers)) :: sources)
+  for_ allGpuProfiles $ \p => mapFst (\e => show p ++ " " ++ e) (plans origins p fused deq temp)
 
-main : IO ()
-main = do
-  [_,directory] <- getArgs | _ => die "expected output directory"
-  Right files <- pure compile | Left err => die err
-  for_ files $ \(name,src) => do
-    Right () <- writeFile (directory ++ "/" ++ name) src | Left err => die (show err)
-    putStrLn (name ++ " bytes=" ++ show (length src))
+export
+main : KernelSources -> IO ()
+main origins = do
+  Right () <- pure (compile origins) | Left err => die err
   putStrLn "PASS strict fused + materialized, signed zero, 4 index scans, stale and truncated backing refusals"

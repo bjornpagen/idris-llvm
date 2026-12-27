@@ -78,6 +78,8 @@ export
 run : List String -> List String -> IO Bool
 run seed args = do
   unless (timing args) $ die "usage: ./dev contractions [--warmups N] [--runs N]"
+  Just pins <- getEnv "IDRIS_LLVM_CONTRACTION_PINS" | Nothing => die "supply independent manifest rows with GPUP digests"
+  Just runtime <- getEnv "IDRIS_LLVM_RUNTIME_DIR" | Nothing => die "supply the matching device runtime"
   Just root <- getEnv "IDRIS_LLVM_ROOT" | Nothing => die "use ./dev"
   Just work <- getEnv "IDRIS_LLVM_WORK" | Nothing => die "use ./dev"
   Just clock <- getEnv "IDRIS_LLVM_TIMEOUT" | Nothing => die "missing timeout"
@@ -88,17 +90,14 @@ run seed args = do
       bin = llvm ++ "/bin/"
       lib = llvm ++ "/lib/"
       target = ["-isysroot", trim sdk, "-mmacosx-version-min=15.0"]
-      obj = work ++ "/runner.o"
-      archive = work ++ "/libcontractions.a"
       runner = work ++ "/runner"
   exec (seed ++ ["--build-dir",work ++ "/ttc","--output-dir",work ++ "/bin",
                  "--build",here ++ "/metal-contractions.ipkg"])
   exec ([clock,"120",bin ++ "clang++"] ++ target ++
-        ["-O2","-std=c++20","-fobjc-arc","-Wall","-Wextra","-Werror","-UNDEBUG",
-         "-ffp-contract=off","-c",here ++ "/runner.mm","-o",obj])
-  exec [clock,"15",bin ++ "llvm-ar","rcsD",archive,obj]
-  exec ([clock,"30",bin ++ "clang"] ++ target ++
-        ["-fuse-ld=lld","-Wl,-u,_main",archive,lib ++ "libc++.a",lib ++ "libc++abi.a",
+        ["-O2","-std=c++26","-fobjc-arc","-Wall","-Wextra","-Werror","-UNDEBUG",
+         "-ffp-contract=off",here ++ "/runner.mm","-fuse-ld=lld","-nostdlib++",
+         runtime ++ "/libidris_ml_metal.a",runtime ++ "/libidris_rt.a",
+         root ++ "/.toolchain/sysroot/usr/lib/libgmp.a",lib ++ "libc++.a",lib ++ "libc++abi.a",
          "-framework","Metal","-framework","Foundation","-lobjc","-o",runner])
   (path, 0) <- System.Escaped.run [clock,"15","mktemp","-d",root ++ "/build/contractions.XXXXXXXX"]
     | _ => die "cannot create output directory"
@@ -107,7 +106,7 @@ run seed args = do
       results = out ++ "/results.tsv"
   putStrLn ("Artifacts in " ++ out)
   exec [clock,"120",work ++ "/bin/EmitContractions",out]
-  exec ([clock,"900",runner,manifest,"current","--strict","--tsv-out",results,
+  exec ([clock,"900",runner,manifest,"current",pins,"--strict","--tsv-out",results,
          "--sustained-14",out ++ "/sustained.tsv"] ++ args)
   verifyReports out args
   pure True

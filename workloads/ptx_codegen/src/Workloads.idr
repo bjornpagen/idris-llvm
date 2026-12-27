@@ -11,6 +11,7 @@ import UOp.Emit.GpuCommon
 import UOp.ExtSym
 import UOp.Op
 import UOp.Schedule.Contraction
+import UOp.Schedule.Legality
 import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Typed
@@ -33,15 +34,27 @@ record WorkloadCase where
   buffers : List LaunchArg
   expectation : Expectation
 
+-- Fix the physical request before translation. Padding and control storage
+-- come from the product descriptor and the selected engine.
 export
-request : Expectation -> PlanRequest p
-request (DenseMma _ _) = ReqMatrixAuto
-request WarpReduction = ReqWarpReduce
-request _ = ReqElement
+matrix : (tier : PtxTier) -> KernelSource -> Either String (PlanRequest (ProfPtx tier))
+matrix tier k = do
+  Just (Right (d,_,_,_)) <- pure (productClaim k) | _ => Left "missing matrix descriptor"
+  let tile = case tier of
+        PtxSm86 => MkContractionSchedule 64 64 32 2 2 128 1 True True 0 2 True False 0 1 1 TileAmpereMma 0
+        PtxBlackwell _ => MkContractionSchedule 128 64 16 2 2 128 1 True True 0 1 False False 64 1 1 TileBlackwellTcgen05 0
+  pure (ReqMatrixFixed (withExactSharedBytes (ProfPtx tier) d tile))
 
 export
 relaxed : FpContract
 relaxed = MkFpContract True True False False False
+
+export
+request : (tier : PtxTier) -> WorkloadCase -> Either String (PlanRequest (ProfPtx tier), FpContract)
+request tier wc = case wc.expectation of
+  DenseMma _ _ => (,relaxed) <$> matrix tier wc.kernel
+  WarpReduction => Right (ReqWarpReduce,relaxed)
+  _ => Right (ReqElement,fpContractStrict)
 
 input : Nat -> Ty -> Nat -> LaunchArg
 input slot t n = BufferArg slot ParamReadOnly (TLArray 1 t) (n * deviceStride t)

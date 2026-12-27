@@ -3,6 +3,11 @@
 # Copyright (c) 2026 Bjorn Pagen
 # Test native application, strict binary32 graphs, Metal and CPU ABI separately.
 set -eu
+# Independent V_M_N_nWords_entry and digest pairs follow case order, fused
+# then project then dequant. Empty outputs and zero-width dequant use no pin.
+[ "$#" -eq 2 ] || { echo "usage: $0 PLAN_DIR EXPECTED.tsv" >&2; exit 2; }
+plans=$(cd "$1" && pwd -P)
+case $2 in /*) pins=$2 ;; *) pins=$PWD/$2 ;; esac
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 . "$root/tools/toolchain.sh"
 : "${timeout_cmd:?${timeout_missing}}"
@@ -57,26 +62,25 @@ OUT
 head -n 3 actual >program
 diff -u expected program
 tail -n +4 actual >workers
-"$timeout_cmd" 180 "$compiler" --emit=obj "$work/gemma.uir" -o "$work/gemma.o"
-echo "PASS native program and frozen object replay"
+front --emit=obj --save-request="$work/object.uir" "$wl/GemmaGather.idr" -o "$work/gemma.o"
+front --emit=obj --replay-request="$work/object.uir" "$wl/GemmaGather.idr" -o "$work/gemma.o"
+echo "PASS native program and source-checked object replay"
 
 stock --build "$wl/gemma-lower.ipkg"
-"$timeout_cmd" 120 "$work/exec/gemma-lower" "$work"
-ptx=$(cat ptx-targets)
-for sm in ${ptx:?empty PTX target inventory}; do
-  grep -Fxq ".target $sm" "$sm.ptx" && [ "$(grep -c '.entry ' "$sm.ptx")" -eq 3 ] || exit 1
-done
+"$timeout_cmd" 120 "$work/exec/gemma-lower"
 echo "Only Apple M2 Max can run here. Other Metal profiles and PTX are source only."
 
-cxx=$toolchain/runtimes
+cxx=$toolchain/llvm
 sdk=$("$timeout_cmd" 10 xcrun --show-sdk-path)
-"$timeout_cmd" 120 "$llvm_bin/clang++" -std=c++23 -O3 -ffp-contract=off -mcpu=apple-m2 \
-  -isysroot "$sdk" -mmacosx-version-min=26.0 -ObjC++ -fobjc-arc -fuse-ld=lld -Wl,-dead_strip \
+"$timeout_cmd" 120 "$llvm_bin/clang++" -std=c++26 -O3 -ffp-contract=off -mcpu=apple-m2 \
+  -isysroot "$sdk" -mmacosx-version-min=26.0 -fobjc-arc -fuse-ld=lld -Wl,-dead_strip \
+  -fno-exceptions -fno-rtti -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE \
   -UNDEBUG -Wall -Wextra -Werror -nostdinc++ -nostdlib++ -isystem "$cxx/include/c++/v1" \
-  -I"$root/runtime/Shard" "$wl/gemma_runner.mm" "$IDRIS_LLVM_RUNTIME_DIR/libidris_rt.a" \
+  -I"$root/runtime/Shard" "$wl/gemma_runner.mm" \
+  "$IDRIS_LLVM_RUNTIME_DIR/libidris_ml_metal.a" "$IDRIS_LLVM_RUNTIME_DIR/libidris_rt.a" \
   "$sysroot/usr/lib/libgmp.a" "$cxx/lib/libc++.a" "$cxx/lib/libc++abi.a" \
-  -framework Metal -framework Foundation -o "$work/runner"
-"$timeout_cmd" 420 "$work/runner" "$work/metal-m2-max.metal"
+  -framework Metal -framework Foundation -lobjc -o "$work/runner"
+"$timeout_cmd" 420 "$work/runner" "$plans" "$pins"
 
 # Require both a physical-domain grant with an actual dot on the last home
 # and call-free native slices. Neither the C++ controls nor tool processes

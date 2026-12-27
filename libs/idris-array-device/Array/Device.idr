@@ -386,24 +386,17 @@ assemble origins abi vs ids acc (Begin (Run name deps k) rest) = do
         RepeatFirst => pure ({calls $= ((emit acc.next <+> first) ::)} b)
         Local body => fst <$> add b emit body
 
-Image : Type
-Image = (Buffer, Digest)
-
-publish : String -> Image -> IO (Either String ())
-publish dir (buf,key) = do
-  Right () <- writeBufferToFile (dir ++ "/plan.gpup") buf !(rawSize buf)
-    | Left _ => pure (Left "cannot write plan.gpup")
-  putStrLn ("GPUP " ++ toHex key)
-  pure (Right ())
-
 uses : M.SortedMap String Bits8 -> Series -> M.SortedMap String Bits8
 uses used (Begin first rest) = foldl later (foldl mark used first.action.bindings) rest where
   later : M.SortedMap String Bits8 -> Dispatch Later -> M.SortedMap String Bits8
   later m (Run _ _ RepeatFirst) = m
   later m (Run _ _ (Local k)) = foldl mark m k.bindings
 
+Publication : Type
+Publication = IO (Either String ())
+
 Writer : Type
-Writer = String -> WeightSet -> IO (Either String (String,Image))
+Writer = String -> WeightSet -> IO (Either String Publication)
 
 -- Project code and requests from one ordered set of admitted units. The
 -- resulting writer can only rebind the weight image of these allocations.
@@ -451,21 +444,22 @@ prepare p origins abi allocs views kernels = do
       Just rest <- slice buf 176 (!(rawSize buf) - 176) | Nothing => pure (Left "short payload")
       key <- hashRawSlices [first,rest]
       True <- writeDigest buf 144 key | False => pure (Left "short plan")
-      pure (Right (w.outDir,(buf,key))))
+      let publish : Publication = do
+            Right () <- writeBufferToFile (w.outDir ++ "/plan.gpup") buf !(rawSize buf)
+              | Left _ => pure (Left "cannot write plan.gpup")
+            putStrLn ("GPUP " ++ toHex key)
+            pure (Right ())
+      pure $ Right $ do
+        case !(createDir w.outDir) of
+          Left FileExists => publish
+          Left err => pure (Left ("cannot create " ++ w.outDir ++ ": " ++ show err))
+          Right () => publish)
 
-writePlans : List (String, Image) -> IO (Either String ())
+writePlans : List Publication -> Publication
 writePlans [] = pure (Right ())
-writePlans ((dir,image) :: rest) = do
-  created <- createDir dir
-  case created of
-    Left FileExists => write
-    Left err => pure (Left ("cannot create " ++ dir ++ ": " ++ show err))
-    Right () => write
-  where
-    write : IO (Either String ())
-    write = do
-      Right () <- publish dir image | Left err => pure (Left err)
-      writePlans rest
+writePlans (publish :: rest) = do
+  Right () <- publish | Left err => pure (Left err)
+  writePlans rest
 
 distinctTargets : String -> List String -> Either String ()
 distinctTargets _ [] = Right ()
@@ -504,16 +498,16 @@ arrayView b = MkDagView b.slotName (rootId b) b.dtype b.rows b.cols b.rowStride 
                          (b.offset * dtypeBytes b.dtype) (b.orientation == Transposed)
 
 indexed : (profile : GpuProfileId) -> GpuSources profile -> ExecutionPlanDesc -> List Nat -> KernelSource -> List Input ->
-          IO (Either String (Image, List Input))
-indexed profile origins p args graph sources = do
+          String -> IO (Either String (Publication, List Input))
+indexed profile origins p args graph sources dir = do
   let allocs = nubBy (\a,b => a.id == b.id) (map arrayAllocation p.bindings)
       slots = map (\b => BindBuf b.slotName (if b.placement == CallerOutput then AccWrite else AccRead)) p.bindings
       op = MkDagKernel graph p.arithPolicy (slots ++ map (BindI64 . cast) args)
       abi = Indexed p.opKind sources
   let Right (count,link) = prepare profile origins abi allocs (map arrayView p.bindings) [Begin (Run p.planName [] op) []] | Left err => pure (Left err)
   Right write <- link | Left err => pure (Left err)
-  Right (_,image) <- write "" (MkWeightSet "" p.planName "") | Left err => pure (Left err)
-  pure (Right (image, if count == 0 then [] else sources))
+  Right publish <- write "" (MkWeightSet dir p.planName "") | Left err => pure (Left err)
+  pure (Right (publish, if count == 0 then [] else sources))
 
 arguments : ExecutionPlanDesc -> List Input -> List Nat -> Either Refusal (List LaunchArg)
 arguments p sources args = do
@@ -642,9 +636,9 @@ compileArray origins dir target order mode call = do
   case order of
     OnGpu profile request => do
       let selected : GpuSources profile = \k => (\src => (request ** src)) <$> origins (Grid profile request (arithmetic k.arith)) k.kernel
-      Right (image,required) <- indexed profile selected p args kernel sources | Left err => pure (compiled (Left err))
+      Right (publish,required) <- indexed profile selected p args kernel sources dir | Left err => pure (compiled (Left err))
       Right _ <- sequence <$> traverse (writeInput scratch dir) required | Left err => pure (Left err)
-      compiled <$> publish dir image
+      compiled <$> publish
     OnCpu profile choice => do
       let order = Rows profile choice
       let Right (Element bindings actual) = completed (arguments p sources args) | Left err => pure (Left err)

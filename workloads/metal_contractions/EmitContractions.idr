@@ -1,14 +1,17 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Verify closed array workloads, admit each explicit launch, then emit Metal.
+||| Check each selected contraction and request its exact GPUP image.
 module EmitContractions
 
+import Array.Device
 import Array.Device.Graph
 import Data.Bits
+import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.String
 import Data.Vect
+import Front
 import System
 import System.Directory
 import System.File
@@ -20,6 +23,7 @@ import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Pass.Rangeify
+import UOp.Request
 import UOp.Schedule.Contraction
 import UOp.Schedule.CostModel
 import UOp.Schedule.Legality
@@ -28,6 +32,7 @@ import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
+import UOp.Wire
 
 %default total
 
@@ -1047,18 +1052,6 @@ allWorkloads =
 
 -- 5. Boundary Verification, Kernel Extraction, Emission & Manifest Formatting
 
-startsWithChars : List Char -> List Char -> Bool
-startsWithChars []        _         = True
-startsWithChars (_ :: _)  []        = False
-startsWithChars (x :: xs) (y :: ys) = x == y && startsWithChars xs ys
-
-containsChars : List Char -> List Char -> Bool
-containsChars needle []         = isNil needle
-containsChars needle hs@(_ :: t) = startsWithChars needle hs || containsChars needle t
-
-containsSubstr : String -> String -> Bool
-containsSubstr needle haystack = containsChars (unpack needle) (unpack haystack)
-
 data DetectedAccFrag = DetHalf8x8 | DetFloat8x8 | DetCoop | DetScalar
 
 detectedAccFragStr : DetectedAccFrag -> String
@@ -1069,9 +1062,9 @@ detectedAccFragStr DetScalar   = "scalar"
 
 verifyEmittedMsl : String -> ExpectedAccFrag -> String -> Either String DetectedAccFrag
 verifyEmittedMsl nm exp msl =
-  let hasHalf  = containsSubstr "simdgroup_half8x8 acc" msl
-      hasFloat = containsSubstr "simdgroup_float8x8 acc" msl
-      hasHdr   = containsSubstr "// idris-mma-contract:" msl
+  let hasHalf  = isInfixOf "simdgroup_half8x8 acc" msl
+      hasFloat = isInfixOf "simdgroup_float8x8 acc" msl
+      hasHdr   = isInfixOf "// idris-mma-contract:" msl
   in case exp of
        AccFragHalf8x8 =>
          if not hasHalf
@@ -1090,7 +1083,7 @@ verifyEmittedMsl nm exp msl =
            then Left ("MSL header missing for " ++ nm ++ ": expected '// idris-mma-contract:'")
          else Right DetFloat8x8
        AccFragCoopTensor =>
-         if hasHalf || hasFloat || not hasHdr || not (containsSubstr "matmul2d<" msl)
+         if hasHalf || hasFloat || not hasHdr || not (isInfixOf "matmul2d<" msl)
            then Left ("MSL acc_frag mismatch for " ++ nm ++ ": missing cooperative matrix multiply")
          else Right DetCoop
        AccFragScalar =>
@@ -1105,13 +1098,31 @@ warpReduction (MapGlobalReduce {}) = True
 warpReduction (MapSingleGroup {}) = True
 warpReduction _ = False
 
-record EmittedWorkload where
-  constructor MkEmittedWorkload
-  name        : String
-  metalFile   : String
-  mslSource   : String
+||| A request to the shared GPUP writer. The file name, source capture and
+||| singleton program cannot be chosen independently of the approved launch.
+public export
+record RequiredPlan where
+  constructor Require
+  tier : MetalTier
+  source : SourceGraph (gpuProfileTarget (ProfMetal tier)) UOp.ExtSym.noImports
+  0 canonical : CanonicalCapture (gpuProfileTarget (ProfMetal tier)) source
+  0 verified : VerifiedKernel
+  0 fromSource : kernelSource verified ~=~ source
+  0 spec : GpuKernelSpec (ProfMetal tier)
+  0 selected : plannedKernel spec = verified
+  0 ready : BoundLaunch (ProfMetal tier) spec
+  image : GpuArtifact (ProfMetal tier)
+  0 bound : artifactLaunch image ~=~ ready
+  code : MetalSource (ProfMetal tier) [image]
+
+export
+planFile : RequiredPlan -> String
+planFile plan = (artifactSpec plan.image).name ++ ".gpup"
+
+record Prepared where
+  constructor CheckedRow
+  plan        : RequiredPlan
   manifestRow : String
-  execution   : MetalTier
   note        : String
   isF16MmaOut : Bool
   diagNote    : Maybe String
@@ -1131,9 +1142,10 @@ boolBit : Bool -> String
 boolBit True  = "1"
 boolBit False = "0"
 
-verifyLaunchContract : {p : GpuProfileId} -> String -> WorkloadMeta -> GpuKernelSpec p -> Either String VerifiedLaunch
-verifyLaunchContract nm meta spec =
-  let exp          = meta.wmExpected
+verifyLaunchContract : {p : GpuProfileId} -> String -> WorkloadMeta -> GpuArtifact p -> Either String VerifiedLaunch
+verifyLaunchContract nm meta image =
+  let spec         = artifactSpec image
+      exp          = meta.wmExpected
       expMma       = expectedUsesMma exp
       expWarp      = expectedUsesWarp exp
       expMode      = expectedLaunchMode exp
@@ -1152,38 +1164,35 @@ verifyLaunchContract nm meta spec =
      else if gotMode /= expMode
        then Left ("launchMode mismatch for " ++ nm ++ ": expected "
                   ++ expMode ++ ", got " ++ gotMode ++ " (" ++ desc ++ ")")
-     else case projectGrid spec.launch argument of
-       Left err => Left (nm ++ ": " ++ show err)
-       Right DispatchEmpty => if meta.wmM == 0 then Right (MkVerifiedLaunch gotMode gxRule gyRule gzRule desc 0 1 1 1)
-                               else Left (nm ++ ": unexpected empty grid")
-       Right (DispatchRun x y z _ _ b) => Right (MkVerifiedLaunch gotMode gxRule gyRule gzRule desc x y z b)
-  where
-    -- Parametric workloads pass rows and columns immediately after the
-    -- buffers. Both affect addresses even for a one-dimensional grid.
-    argument : Nat -> Maybe Integer
-    argument slot =
-      let m = length (takeWhile (isArrayTy . (.ty)) spec.params)
-      in if slot == m then Just (cast meta.wmM)
-         else if slot == S m then Just (cast meta.wmN) else Nothing
+     else do
+       -- Compare dimensions before ceiling division can hide a different row count.
+       let ready = artifactLaunch image
+           dims = [n | IntArg _ _ n <- boundArgs ready]
+       unless (null dims || dims == [cast meta.wmM, cast meta.wmN])
+         (Left (nm ++ ": argument dimensions differ from workload"))
+       case boundGrid ready of
+         DispatchEmpty => if meta.wmM == 0 then Right (MkVerifiedLaunch gotMode gxRule gyRule gzRule desc 0 0 0 1)
+                           else Left (nm ++ ": unexpected empty grid")
+         DispatchRun x y z _ _ b => Right (MkVerifiedLaunch gotMode gxRule gyRule gzRule desc x y z b)
 
 
 record ManifestCtx where
   constructor MkManifestCtx
-  mcWorkload  : WorkloadSpec
+  mcPlan      : RequiredPlan
   mcMeta      : WorkloadMeta
-  mcProfile   : GpuProfileId
-  mcSpec      : GpuKernelSpec mcProfile
   mcLaunch    : VerifiedLaunch
   mcTileM     : Nat
   mcTileN     : Nat
   mcTileK     : Nat
-  mcMetalFile : String
+
+(.mcSpec) : (c : ManifestCtx) -> GpuKernelSpec (ProfMetal c.mcPlan.tier)
+(.mcSpec) c = artifactSpec c.mcPlan.image
 
 ||| Single-source 24-column manifest schema: `(columnName, cellExtractor)`.
 ||| Header and data rows derive from this `Vect 24`, so column count or order drift is unrepresentable.
 manifestColumns : Vect 24 (String, ManifestCtx -> String)
 manifestColumns =
-  [ ("name",        \c => c.mcWorkload.name)
+  [ ("name",        \c => c.mcSpec.name)
   , ("kind",        \c => manifestKindStr c.mcMeta.wmKind)
   , ("in_ty",       \c => bufferDTypeName c.mcMeta.wmInDt)
   , ("out_ty",      \c => bufferDTypeName c.mcMeta.wmOutDt)
@@ -1206,55 +1215,70 @@ manifestColumns =
   , ("tileM",       \c => show c.mcTileM)
   , ("tileN",       \c => show c.mcTileN)
   , ("tileK",       \c => show c.mcTileK)
-  , ("metalFile",   \c => c.mcMetalFile)
+  , ("gpupFile",    \c => planFile c.mcPlan)
   ]
 
 manifestHeader : String
 manifestHeader = joinBy "\t" (toList (map (\(hdr, _) => hdr) manifestColumns))
 
-formatManifestRow : {p : GpuProfileId} -> WorkloadSpec -> WorkloadMeta -> GpuKernelSpec p -> VerifiedLaunch -> String -> String
-formatManifestRow {p} w meta spec vl metalFile =
-  let (tm, tn, tk) = case spec.launch of
+formatManifestRow : RequiredPlan -> WorkloadMeta -> VerifiedLaunch -> String
+formatManifestRow plan meta vl =
+  let (tm, tn, tk) = case (artifactSpec plan.image).launch of
                        MapTiledMma mm => (mm.sched.tileM, mm.sched.tileN, mm.sched.tileK)
                        _ => (0, 0, 0)
-      ctx = MkManifestCtx w meta p spec vl tm tn tk metalFile
+      ctx = MkManifestCtx plan meta vl tm tn tk
   in joinBy "\t" (toList (map (\(_, cell) => cell ctx) manifestColumns))
 
 isBufF16 : BufferDType -> Bool
 isBufF16 (BufFloat DtF16) = True
 isBufF16 _                = False
 
--- A workload chooses its operation and profile explicitly. A failed choice is fatal.
-request : WorkloadMeta -> PlanRequest (ProfMetal tier)
-request meta = case meta.wmExpected of
-  ExpectGroupPerRow => ReqGroupReduce
-  ExpectWarpPerRow => ReqWarpReduce
-  ExpectTiledMma => case meta.wmProfile of
-    EmitSimd _ => ReqMatrixFixed (MkContractionSchedule 64 64 32 2 2 128 1 False False 0 1 False False 0 1 1 TileSimdgroupMma 0)
-    _ => ReqMatrixAuto
-  _ => ReqElement
+public export
+record Inputs where
+  constructor Supply
+  origins : KernelSources
+  matrix : String -> Either String ContractionSchedule
+  arguments : String -> Either String (List LaunchArg)
 
-emitOneWorkload : WorkloadSpec -> Either String EmittedWorkload
-emitOneWorkload w = do
+request : Inputs -> String -> (meta : WorkloadMeta) ->
+          Either String (PlanRequest (ProfMetal (metalTier meta.wmProfile)))
+request inputs name meta = case meta.wmExpected of
+  ExpectGroupPerRow => Right ReqGroupReduce
+  ExpectWarpPerRow => Right ReqWarpReduce
+  ExpectTiledMma => case meta.wmProfile of
+    EmitSimd _ => Right (ReqMatrixFixed (MkContractionSchedule 64 64 32 2 2 128 1 False False 0 1 False False 0 1 1 TileSimdgroupMma 0))
+    _ => ReqMatrixFixed <$> inputs.matrix name
+  _ => Right ReqElement
+
+prepareWorkload : Inputs -> WorkloadSpec -> Either String Prepared
+prepareWorkload inputs w = do
   let meta = workload w.name w.body
       tier = metalTier meta.wmProfile
       p = ProfMetal tier
-      file = w.name ++ ".metal"
-  kernel <- mapFst show (verifySource (gpuProfileTarget p) meta.wmKernel)
-  Right spec <- pure (planGpuKernel (ProfMetal tier) (request meta) kernel)
-    | Left err => Left (w.name ++ ": " ++ show err)
-  Right law <- pure (requireArithmetic meta.wmGrant spec)
-    | Left err => Left (w.name ++ ": " ++ show err)
-  vl <- verifyLaunchContract w.name meta spec
-  source <- mapFst show (emitMetal [spec])
+  req <- request inputs w.name meta
+  let order = Grid p req meta.wmGrant
+  Element src rights <- inputs.origins order meta.wmKernel
+  Element kernel issued <- mapFst show (verifySource order meta.wmKernel src (fst rights) (snd rights))
+  Because canonical <- mapFst show (captureProof (gpuProfileTarget p) src)
+  Element spec selected <- mapFst show (planGpuKernel p req kernel meta.wmGrant (snd issued))
+  args <- inputs.arguments w.name
+  ready <- mapFst show (bindLaunch spec args)
+  Element image exact <- mapFst show (authorizeLaunch ready)
+  unless ((artifactSpec image).name == w.name) (Left ("wrong plan entry for " ++ w.name))
+  vl <- verifyLaunchContract w.name meta image
+  case w.body of
+    WVocabFusedS1 _ _ _ chunks _ _ _ _ _ => unless (vl.gx == chunks) (Left ("wrong merge width for " ++ w.name))
+    _ => Right ()
+  code <- mapFst show (emitMetal {p = ProfMetal tier} [image])
+  let plan = Require tier src canonical kernel (snd (snd (fst issued))) spec (fst selected) ready image exact code
+      source = code.metalSource
   unless (isPrefixOf ("// " ++ show p ++ "\n") source) (Left ("wrong profile for " ++ w.name))
-  unless (containsSubstr ("kernel void " ++ w.name ++ "(") source) (Left ("missing entry point " ++ w.name))
+  unless (isInfixOf ("kernel void " ++ w.name ++ "(") source) (Left ("missing entry point " ++ w.name))
   detAcc <- verifyEmittedMsl w.name meta.wmAccFrag source
-  let note = "contract=" ++ fpContractName law ++ ",acc_frag=" ++ detectedAccFragStr detAcc
-      row = formatManifestRow w meta spec vl file
+  let note = "contract=" ++ fpContractName (artifactArithmetic image) ++ ",acc_frag=" ++ detectedAccFragStr detAcc
       f16 = spec.usesTensorMma && isBufF16 meta.wmInDt && isBufF16 meta.wmOutDt
       diag = if spec.usesTensorMma then Nothing else Just (w.name ++ " [" ++ vl.vlDescriptor ++ "; " ++ note ++ "]")
-  Right (MkEmittedWorkload w.name file source row tier note f16 diag)
+  Right (CheckedRow plan (formatManifestRow plan meta vl) note f16 diag)
 
 verifyWave0QuantHonesty : Either String String
 verifyWave0QuantHonesty = do
@@ -1267,97 +1291,40 @@ verifyWave0QuantHonesty = do
       _ => Right "raw u32 shift/mask is not FP4"
     Left _ => Right "raw u32 shift/mask is not a direct contraction"
 
--- 6. CLI Entrypoint (`EmitContractions <out_dir>`)
+-- Each merge uses its producer's exact physical shape. The standalone
+-- merge remains a separate control with its own independently pinned plan.
+mergeFor : WorkloadSpec -> Maybe WorkloadSpec
+mergeFor (MkWorkloadSpec name (WVocabFusedS1 rows _ _ chunks _ _ _ _ law)) =
+  Just (MkWorkloadSpec (name ++ "_merge") (WVocabFusedS2 rows chunks law))
+mergeFor _ = Nothing
 
-ensureDir : String -> IO (Either String ())
-ensureDir dir = do
-  res <- createDir dir
-  case res of
-    Right ()        => pure (Right ())
-    Left FileExists => pure (Right ())
-    Left err        => pure (Left ("failed to create output directory " ++ dir ++ ": " ++ show err))
+manifest : String -> String -> List Prepared -> IO ()
+manifest dir name rows = do
+  Right () <- writeFile (dir ++ "/" ++ name) (fastUnlines (manifestHeader :: map (.manifestRow) rows))
+    | Left err => die ("failed writing " ++ name ++ ": " ++ show err)
+  pure ()
 
-writeShaders : String -> List EmittedWorkload -> IO (Either String ())
-writeShaders _   []        = pure (Right ())
-writeShaders dir (e :: es) = do
-  res <- writeFile (dir ++ "/" ++ e.metalFile) e.mslSource
-  case res of
-    Left err => pure (Left ("failed writing " ++ e.metalFile ++ ": " ++ show err))
-    Right () => writeShaders dir es
-
-writeManifests : String -> List EmittedWorkload -> IO (Either FileError ())
-writeManifests dir emitted = do
-  let (measured, unrun) = partition ((== MetalM2) . (.execution)) emitted
-  Right () <- save "emit-only.tsv" unrun | Left err => pure (Left err)
-  putStrLn ("Hardware manifest " ++ show (length measured) ++
-            ", unrun family shaders " ++ show (length unrun))
-  save "manifest.tsv" measured
-  where
-    save : String -> List EmittedWorkload -> IO (Either FileError ())
-    save file rows = writeFile (dir ++ "/" ++ file) (fastUnlines (manifestHeader :: map (.manifestRow) rows))
-
-printDiags : List EmittedWorkload -> IO ()
-printDiags []        = pure ()
-printDiags (e :: es) = do
-  case e.diagNote of
-    Just msg => putStrLn ("  [non-MMA] " ++ msg)
-    Nothing  => pure ()
-  printDiags es
-
-printMmaContracts : List EmittedWorkload -> IO ()
-printMmaContracts []        = pure ()
-printMmaContracts (e :: es) = do
-  if e.isF16MmaOut
-    then putStrLn ("  [wave0-mma-acc] " ++ e.name ++ ": " ++ e.note)
-    else pure ()
-  printMmaContracts es
-
-parseOutDir : List String -> Either String String
-parseOutDir (_ :: "--out-dir" :: d :: _) = Right d
-parseOutDir (_ :: d :: _)                = Right d
-parseOutDir _                            = Left "usage: EmitContractions <out_dir>"
-
+||| Return the complete, ordered obligations for the shared GPUP writer.
+||| A manifest does not grant execution. The runner needs each sealed file
+||| and an independent pin for its complete row and digest.
 export
 covering
-main : IO ()
-main = do
-  args <- getArgs
-  case parseOutDir args of
-    Left usage => do
-      putStrLn usage
-      exitWith (ExitFailure 1)
-    Right outDir =>
-      case verifyWave0QuantHonesty of
-        Left err => do
-          putStrLn ("EmitContractions FAILED: " ++ err)
-          exitWith (ExitFailure 1)
-        Right quantMsg =>
-          case traverse emitOneWorkload allWorkloads of
-            Left err => do
-              putStrLn ("EmitContractions FAILED: " ++ err)
-              exitWith (ExitFailure 1)
-            Right emitted => do
-              dirRes <- ensureDir outDir
-              case dirRes of
-                Left err => do
-                  putStrLn ("EmitContractions FAILED: " ++ err)
-                  exitWith (ExitFailure 1)
-                Right () => do
-                  shRes <- writeShaders outDir emitted
-                  case shRes of
-                    Left err => do
-                      putStrLn ("EmitContractions FAILED: " ++ err)
-                      exitWith (ExitFailure 1)
-                    Right () => do
-                      mRes <- writeManifests outDir emitted
-                      case mRes of
-                        Left err => do
-                          putStrLn ("EmitContractions FAILED writing manifest.tsv: " ++ show err)
-                          exitWith (ExitFailure 1)
-                        Right () => do
-                          let mmaCnt = length (filter (\e => isNothing e.diagNote) emitted)
-                          putStrLn quantMsg
-                          putStrLn ("EmitContractions: verified and emitted " ++ show (length emitted)
-                                    ++ " Metal shaders (" ++ show mmaCnt ++ " MMA) to " ++ outDir)
-                          printMmaContracts emitted
-                          printDiags emitted
+main : Inputs -> String -> IO (List RequiredPlan)
+main inputs dir = do
+  Right quant <- pure verifyWave0QuantHonesty | Left err => die err
+  let jobs = allWorkloads ++ mapMaybe mergeFor allWorkloads
+  Right rows <- pure (traverse (prepareWorkload inputs) jobs) | Left err => die err
+  case !(createDir dir) of
+    Right () => pure ()
+    Left FileExists => pure ()
+    Left err => die ("cannot create " ++ dir ++ ": " ++ show err)
+  let (live, unrun) = partition (\r => r.plan.tier == MetalM2) rows
+  manifest dir "emit-only.tsv" unrun
+  manifest dir "manifest.tsv" live
+  putStrLn quant
+  putStrLn ("GPUP plans required: " ++ show (length live) ++ " live, " ++ show (length unrun)
+            ++ " unrun family, " ++ show (length (filter (isNothing . (.diagNote)) rows)) ++ " MMA")
+  for_ rows $ \r => do
+    when r.isF16MmaOut (putStrLn ("  [wave0-mma-acc] " ++ (artifactSpec r.plan.image).name ++ ": " ++ r.note))
+    for_ r.diagNote (\msg => putStrLn ("  [non-MMA] " ++ msg))
+  pure (map (.plan) (live ++ unrun))

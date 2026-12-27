@@ -4,7 +4,7 @@
 // explicitly requested sharded CPU references. The Idris application is a
 // standalone native executable. Its arrays never cross a foreign ABI.
 
-#include "../../packages/device-hosts/Ml/MetalAdmission.h"
+#include "../../packages/device-hosts/Ml/MetalSession.h"
 #include "Shard.h"
 
 #include <algorithm>
@@ -21,12 +21,12 @@
 #include <limits>
 #include <malloc/malloc.h>
 #include <numeric>
-#include <sstream>
 #include <string>
 #include <vector>
 
 namespace {
 
+namespace ml = idris::ml;
 using Clock = std::chrono::steady_clock;
 
 double elapsedUs(Clock::time_point t0, Clock::time_point t1) {
@@ -64,7 +64,7 @@ struct UnifiedArray {
     count = n;
     const size_t slots = std::max<size_t>(n, 1);
     if (!dev) { cpu.resize(slots); return; }
-    mtlBuf = [dev newBufferWithLength:slots * sizeof(T) options:MTLResourceStorageModeShared];
+    mtlBuf = [dev newBufferWithLength:std::max<size_t>(16, slots * sizeof(T)) options:MTLResourceStorageModeShared];
     if (!mtlBuf) { std::cerr << "Metal shared allocation failed\n"; std::exit(111); }
   }
   T *data() { return mtlBuf ? static_cast<T *>(mtlBuf.contents) : cpu.data(); }
@@ -192,13 +192,17 @@ void shardRange(IdrisRtShard *, uint64_t begin, uint64_t end, void *vctx) {
   }
 }
 
+struct MetalInputs {
+  id<MTLDevice> dev;
+  id<MTLCommandQueue> queue;
+  std::filesystem::path plans;
+  std::ifstream &pins;
+};
+
 struct MetalKernels {
-  id<MTLDevice> dev = nil;
-  id<MTLCommandQueue> queue = nil;
-  id<MTLComputePipelineState> psoFused = nil;
-  id<MTLComputePipelineState> psoDequant = nil;
-  id<MTLComputePipelineState> psoProjTemp = nil;
-  double compileAndPsoUs = 0.0;
+  id<MTLCommandQueue> queue;
+  ml::MetalSession fused, project;
+  std::optional<ml::MetalSession> dequant;
 };
 
 [[noreturn]] void metalFailure(const std::string &message) {
@@ -206,56 +210,55 @@ struct MetalKernels {
   std::exit(2);
 }
 
-MetalKernels compileEmittedMetal(const std::string &metalPath) {
-  MetalKernels mk;
-  mk.dev = MTLCreateSystemDefaultDevice();
-  const char *target = mk.dev ? idrisMetalFacts(mk.dev).target : nullptr;
-  if (!target || std::strcmp(target, "metal-m2-max"))
-    metalFailure("M2 Max qualification requires that exact GPU");
-
-  std::ifstream ifs(metalPath);
-  if (!ifs) metalFailure("missing emitted Metal file: " + metalPath);
-  std::ostringstream ss;
-  ss << ifs.rdbuf();
-  const auto src = ss.view();
-  if (!src.starts_with(std::string("// ") + target + "\n"))
-    metalFailure("Metal product does not match the admitted GPU: " + metalPath);
-  mk.queue = [mk.dev newCommandQueue];
-  if (!mk.queue) metalFailure("failed to create MTLCommandQueue");
-
-  const auto t0 = Clock::now();
-  @autoreleasepool {
-    MTLCompileOptions *opts = idrisMetalOptions();
-    if (!opts) metalFailure("precise Metal 4.0 compilation unavailable");
-    NSError *err = nil;
-    NSString *nsSrc = [[NSString alloc] initWithBytes:src.data()
-                                               length:src.size()
-                                             encoding:NSUTF8StringEncoding];
-    if (!nsSrc) metalFailure("invalid UTF-8 in Metal product: " + metalPath);
-    id<MTLLibrary> lib = [mk.dev newLibraryWithSource:nsSrc options:opts error:&err];
-    if (!lib || err)
-      metalFailure(std::string(lib ? "Metal.framework emitted compiler warning: "
-                                   : "Metal.framework compile failed: ") +
-                   (err ? [[err localizedDescription] UTF8String] : "unknown"));
-
-    auto makePso = [&](const char *fnName) -> id<MTLComputePipelineState> {
-      id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:fnName]];
-      if (!fn) metalFailure(std::string("Metal function '") + fnName + "' not found in " + metalPath);
-      NSError *pErr = nil;
-      id<MTLComputePipelineState> pso = [mk.dev newComputePipelineStateWithFunction:fn error:&pErr];
-      if (!pso || pErr)
-        metalFailure(std::string("PSO build failed for '") + fnName + "': " +
-                     (pErr ? [[pErr localizedDescription] UTF8String] : "unknown"));
-      return pso;
-    };
-
-    mk.psoFused = makePso("gemma_gather_proj_fused");
-    mk.psoDequant = makePso("gemma_dequant_gather");
-    mk.psoProjTemp = makePso("gemma_project_from_temp");
-  }
-  const auto t1 = Clock::now();
-  mk.compileAndPsoUs = elapsedUs(t0, t1);
-  return mk;
+MetalKernels prepareMetal(const MetalInputs &mk, const UnifiedArray<uint32_t> &idx,
+                          int64_t V, int64_t M, int64_t N, int64_t nWords) {
+  const auto shape = std::to_string(V) + "_" + std::to_string(M) + "_" +
+                     std::to_string(N) + "_" + std::to_string(nWords);
+  double ms = 0;
+  auto prepare = [&](const std::string &entry, const UnifiedArray<uint32_t> *indices) {
+    const auto key = shape + "_" + entry;
+    std::string name, expected;
+    if (!(mk.pins >> name >> expected) || name != key) metalFailure("missing pin for " + key);
+    auto plan = ml::readPlan(mk.plans / (key + ".gpup"), expected);
+    if (!plan) metalFailure(ml::formatError(plan.error()));
+    if (plan->profile() != ml::Profile::M2Max || plan->kernels().size() != 1)
+      metalFailure("expected one M2 Max kernel for " + key);
+    const auto &kernel = plan->kernels().front();
+    if (plan->program(kernel).entry != entry || plan->program(kernel).numeric != 0)
+      metalFailure("expected strict binary32 for " + entry);
+    if (indices) {
+      const auto *arg = kernel.bindings.size() > 2 ?
+          std::get_if<ml::BufferArg>(&kernel.bindings[2].payload) : nullptr;
+      if (!arg) metalFailure("missing index argument");
+      const auto &view = plan->views()[arg->view_idx];
+      if (view.dtype != ml::DType::I32 || !plan->hasIndexLaw(view.alloc_idx) ||
+          !plan->validPayload(view.alloc_idx, {reinterpret_cast<const uint8_t *>(indices->data()),
+                                               indices->count * sizeof(uint32_t)}))
+        metalFailure("invalid or unproved I32 gather indices for " + key);
+    }
+    auto session = ml::MetalSession::create(std::move(*plan));
+    if (!session) metalFailure(ml::formatError(session.error()));
+    if (session->deviceInfo().registry_id != mk.dev.registryID) metalFailure("device mismatch");
+    auto ready = session->prepare();
+    if (!ready) metalFailure(ml::formatError(ready.error()));
+    auto info = session->pipelineInfo(0);
+    if (!info || info->max_total_threads_per_threadgroup < 256) metalFailure("invalid pipeline: " + entry);
+    if (!info->compiler_warnings.empty()) metalFailure(entry + ": " + info->compiler_warnings);
+    ms += ready->compile_ms;
+    return std::move(*session);
+  };
+  MetalKernels ops{mk.queue, prepare("gemma_gather_proj_fused", &idx),
+                   prepare("gemma_project_from_temp", nullptr), std::nullopt};
+  if (nWords) ops.dequant.emplace(prepare("gemma_dequant_gather", &idx));
+  const auto fused = ops.fused.pipelineInfo(0);
+  std::cout << "shape=" << shape << " compile_and_pso_ms=" << std::fixed << std::setprecision(2) << ms
+            << " fused_simd_width=" << fused->thread_execution_width
+            << " fused_max_tg_threads=" << fused->max_total_threads_per_threadgroup
+            << " fused_static_tg_mem_bytes=" << fused->static_threadgroup_memory_length
+            << " proj_max_tg_threads=" << ops.project.pipelineInfo(0)->max_total_threads_per_threadgroup;
+  if (ops.dequant) std::cout << " dequant_max_tg_threads=" << ops.dequant->pipelineInfo(0)->max_total_threads_per_threadgroup;
+  std::cout << "\n";
+  return ops;
 }
 
 struct MetalDispatchTime {
@@ -291,24 +294,23 @@ MetalDispatchTime dispatchProjection(
     const auto w0 = Clock::now();
     id<MTLCommandBuffer> cb = [mk.queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    auto encode = [&](id<MTLComputePipelineState> pipeline,
+    if (!enc) metalFailure("cannot create command encoder");
+    auto encode = [&](const ml::MetalSession &session,
                       std::initializer_list<id<MTLBuffer>> args, int64_t width) {
-      if (pipeline.maxTotalThreadsPerThreadgroup < 256) std::exit(2);
-      [enc setComputePipelineState:pipeline];
-      NSUInteger i = 0;
-      for (auto buf : args) [enc setBuffer:buf offset:0 atIndex:i++];
-      for (int64_t v : {M,width,nWords,blocks}) [enc setBytes:&v length:sizeof(v) atIndex:i++];
-      [enc dispatchThreadgroups:MTLSizeMake((width+15)/16,(M+15)/16,1)
-          threadsPerThreadgroup:MTLSizeMake(16,16,1)];
+      const auto i = static_cast<uint32_t>(args.size());
+      const ml::ResolvedScalarArg scalars[] = {{i,M},{i+1,width},{i+2,nWords},{i+3,blocks}};
+      auto launch = session.encodeChecked(enc, 0, std::span(args.begin(), args.size()), std::span(scalars),
+          MTLSizeMake((width+15)/16,(M+15)/16,1), MTLSizeMake(16,16,1));
+      if (!launch) metalFailure(ml::formatError(launch.error()));
     };
     if (tmpBuf) {
       if (nWords) {
-        encode(mk.psoDequant,{wPacked,wScale,idxBuf,tmpBuf},nWords*8);
+        encode(*mk.dequant,{wPacked,wScale,idxBuf,tmpBuf},nWords*8);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
       }
-      encode(mk.psoProjTemp,{tmpBuf,pPacked,pScale,yOut},N);
+      encode(mk.project,{tmpBuf,pPacked,pScale,yOut},N);
     } else {
-      encode(mk.psoFused,{wPacked,wScale,idxBuf,pPacked,pScale,yOut},N);
+      encode(mk.fused,{wPacked,wScale,idxBuf,pPacked,pScale,yOut},N);
     }
     [enc endEncoding];
     [cb commit];
@@ -318,6 +320,7 @@ MetalDispatchTime dispatchProjection(
       std::exit(2);
     }
     MetalDispatchTime out;
+    if (!(cb.GPUStartTime > 0 && cb.GPUEndTime > cb.GPUStartTime)) metalFailure("invalid GPU timestamps");
     out.gpuUs = (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
     out.wallUs = elapsedUs(w0, Clock::now());
     return out;
@@ -378,10 +381,11 @@ void assertAllEqualExact(
 
 struct VerifiedProjection {
   UnifiedArray<float> result, scratch;
+  std::optional<MetalKernels> kernels;
 };
 
 VerifiedProjection verifyCaseAcrossAllBackends(
-    const char *caseName, const MetalKernels &mk,
+    const char *caseName, const MetalInputs &mk,
     IdrisRtShardRuntime *rts[4], const uint32_t shardCounts[4],
     const UnifiedArray<uint32_t> &wPacked, const UnifiedArray<float> &wScale,
     const UnifiedArray<uint32_t> &idx, const UnifiedArray<uint32_t> &pPacked,
@@ -397,7 +401,7 @@ VerifiedProjection verifyCaseAcrossAllBackends(
       wPacked.data(), wScale.data(), idx.data(), pPacked.data(), pScale.data(), M, N, nWords);
 
   VerifiedProjection buffers;
-  auto &[yOut, tmpBuf] = buffers;
+  auto &[yOut, tmpBuf, kernels] = buffers;
   yOut.allocate(mk.dev, M * N);
   tmpBuf.allocate(mk.dev, M * nWords * 8);
   // A missing store must never inherit the correct bits from the previous run.
@@ -418,9 +422,10 @@ VerifiedProjection verifyCaseAcrossAllBackends(
       idris_rt_shard_dispatch_range(rts[s], M, shardRange<true>, &input);
     });
   }
+  if (M && N) kernels.emplace(prepareMetal(mk, idx, V, M, N, nWords));
   for (bool materialize : {false, true})
     check(materialize ? "metal_unfused" : "metal_fused", [&] {
-      dispatchProjection(mk, wPacked.mtlBuf, wScale.mtlBuf, idx.mtlBuf,
+      if (kernels) dispatchProjection(*kernels, wPacked.mtlBuf, wScale.mtlBuf, idx.mtlBuf,
                          materialize ? tmpBuf.mtlBuf : nil, pPacked.mtlBuf,
                          pScale.mtlBuf, yOut.mtlBuf, M, N, nWords);
     });
@@ -431,7 +436,7 @@ VerifiedProjection verifyCaseAcrossAllBackends(
 // 5. Stage Runners
 // ---------------------------------------------------------------------------
 
-void runStage1TwoRowProof(const MetalKernels &mk, IdrisRtShardRuntime *rts[4], const uint32_t shardCounts[4]) {
+void runStage1TwoRowProof(const MetalInputs &mk, IdrisRtShardRuntime *rts[4], const uint32_t shardCounts[4]) {
   std::cout << "\n=== STAGE 1: TWO-ROW NUMERICAL CHECK (M=2, N=3, H=16, V=4) ===\n";
   const int64_t V = 4, M = 2, N = 3, nWords = 2, nBlks = 1;
   UnifiedArray<uint32_t> wPacked, idx, pPacked;
@@ -464,7 +469,7 @@ void runStage1TwoRowProof(const MetalKernels &mk, IdrisRtShardRuntime *rts[4], c
             << " == Live Metal M2 Max (fused & unfused), 0 ULP, exact -0.0f signbits!\n";
 }
 
-void runStage2EdgeCaseMatrix(const MetalKernels &mk, IdrisRtShardRuntime *rts[4], const uint32_t shardCounts[4]) {
+void runStage2EdgeCaseMatrix(const MetalInputs &mk, IdrisRtShardRuntime *rts[4], const uint32_t shardCounts[4]) {
   std::cout << "\n=== STAGE 2: EXHAUSTIVE EDGE-CASE & ADVERSARIAL ORACLE MATRIX ===\n";
 
   // 2A. All 16x16 E2M1 code pairs (every single 4-bit code 0..15 against every other 0..15!)
@@ -696,7 +701,7 @@ void runStage3PersistentShardLifecycle() {
 }
 
 void runStage4DiffusionGemmaBenchmarks(
-    const MetalKernels &mk, IdrisRtShardRuntime *rts[4], const uint32_t shardCounts[4]) {
+    const MetalInputs &mk, IdrisRtShardRuntime *rts[4], const uint32_t shardCounts[4]) {
   std::cout << "\n=== STAGE 4: DIFFUSIONGEMMA SHAPE, SYNTHETIC DATA (STARTUP vs STEADY STATE) ===\n";
   // Real model dims: hidden_size=2816 (352 u32 words, 176 B_blk=16 scale blocks),
   // moe_intermediate_size=704, canvas_length=256 (plus M in {1, 16, 64, 256}),
@@ -739,7 +744,7 @@ void runStage4DiffusionGemmaBenchmarks(
             << " (" << std::setprecision(2) << (static_cast<double>(N * nWords * 4 + N * nBlks * 4) / (1024.0 * 1024.0)) << " MiB)\n";
 
   for (int64_t M : {int64_t(1), int64_t(16), int64_t(64), int64_t(256)}) {
-    auto [yOut, tmpBuf] = verifyCaseAcrossAllBackends("diffusiongemma", mk, rts, shardCounts,
+    auto [yOut, tmpBuf, kernels] = verifyCaseAcrossAllBackends("diffusiongemma", mk, rts, shardCounts,
         wPacked, wScale, idx, pPacked, pScale, V, M, N, nWords);
     std::cout << "PASS M=" << M << " N=" << N << " H=" << H << " outputs=" << M*N
               << " exact FP32 and FP64 budget, CPU 1/2/4/8 and Metal fused/unfused\n";
@@ -830,14 +835,14 @@ void runStage4DiffusionGemmaBenchmarks(
 
     // Live Apple M2 Max Metal GPU (Fused AND Unfused)
     for (int w = 0; w < warmup; ++w) {
-      (void)dispatchProjection(mk, wPacked.mtlBuf, wScale.mtlBuf, idx.mtlBuf, nil,
+      (void)dispatchProjection(*kernels, wPacked.mtlBuf, wScale.mtlBuf, idx.mtlBuf, nil,
                                pPacked.mtlBuf, pScale.mtlBuf, yOut.mtlBuf, M, N, nWords);
     }
     std::vector<double> mgFusedGpu, mgFusedWall;
     mgFusedGpu.reserve(iters);
     mgFusedWall.reserve(iters);
     for (int it = 0; it < iters; ++it) {
-      auto t = dispatchProjection(mk, wPacked.mtlBuf, wScale.mtlBuf, idx.mtlBuf, nil,
+      auto t = dispatchProjection(*kernels, wPacked.mtlBuf, wScale.mtlBuf, idx.mtlBuf, nil,
                                   pPacked.mtlBuf, pScale.mtlBuf, yOut.mtlBuf, M, N, nWords);
       mgFusedGpu.push_back(t.gpuUs);
       mgFusedWall.push_back(t.wallUs);
@@ -850,14 +855,14 @@ void runStage4DiffusionGemmaBenchmarks(
     const double mfGflops = (flops / 1e9) / (mfGpuP50 / 1e6);
 
     for (int w = 0; w < warmup; ++w) {
-      (void)dispatchProjection(mk, wPacked.mtlBuf, wScale.mtlBuf, idx.mtlBuf, tmpBuf.mtlBuf,
+      (void)dispatchProjection(*kernels, wPacked.mtlBuf, wScale.mtlBuf, idx.mtlBuf, tmpBuf.mtlBuf,
                                  pPacked.mtlBuf, pScale.mtlBuf, yOut.mtlBuf, M, N, nWords);
     }
     std::vector<double> mgUnfGpu, mgUnfWall;
     mgUnfGpu.reserve(iters);
     mgUnfWall.reserve(iters);
     for (int it = 0; it < iters; ++it) {
-      auto t = dispatchProjection(mk, wPacked.mtlBuf, wScale.mtlBuf, idx.mtlBuf, tmpBuf.mtlBuf,
+      auto t = dispatchProjection(*kernels, wPacked.mtlBuf, wScale.mtlBuf, idx.mtlBuf, tmpBuf.mtlBuf,
                                     pPacked.mtlBuf, pScale.mtlBuf, yOut.mtlBuf, M, N, nWords);
       mgUnfGpu.push_back(t.gpuUs);
       mgUnfWall.push_back(t.wallUs);
@@ -888,8 +893,7 @@ void runStage4DiffusionGemmaBenchmarks(
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc != 2) return 2;
-  const std::string metalPath = argv[1];
+  if (argc != 3) return 2;
 
   // Run pure-CPU 10,000-dispatch persistent shard lifecycle check BEFORE Metal.framework
   // initializes background GCD/XPC threads so `malloc_zone_statistics` measures our CPU
@@ -897,14 +901,14 @@ int main(int argc, char **argv) {
   runStage3PersistentShardLifecycle();
 
   std::cout << "\n=== STARTUP: LIVE METAL 4.0 COMPILE + PERSISTENT SHARD POOL OPEN ===\n";
-  MetalKernels mk = compileEmittedMetal(metalPath);
-  std::cout << "metal_device=\"" << [[mk.dev name] UTF8String] << "\""
-            << " compile_and_pso_ms=" << std::fixed << std::setprecision(2) << (mk.compileAndPsoUs / 1000.0)
-            << " fused_simd_width=" << mk.psoFused.threadExecutionWidth
-            << " fused_max_tg_threads=" << mk.psoFused.maxTotalThreadsPerThreadgroup
-            << " fused_static_tg_mem_bytes=" << mk.psoFused.staticThreadgroupMemoryLength
-            << " dequant_max_tg_threads=" << mk.psoDequant.maxTotalThreadsPerThreadgroup
-            << " proj_max_tg_threads=" << mk.psoProjTemp.maxTotalThreadsPerThreadgroup << "\n";
+  id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+  const char *target = dev ? idrisMetalFacts(dev).target : nullptr;
+  if (!target || std::strcmp(target, "metal-m2-max"))
+    metalFailure("M2 Max qualification requires that exact GPU");
+  std::ifstream pins(argv[2]);
+  MetalInputs mk{dev, [dev newCommandQueue], argv[1], pins};
+  if (!mk.queue || !pins) metalFailure("missing command queue or independent expectations");
+  std::cout << "metal_device=\"" << [[mk.dev name] UTF8String] << "\"\n";
 
   const uint32_t shardCounts[4] = {1u, 2u, 4u, 8u};
   IdrisRtShardRuntime *rts[4] = {nullptr, nullptr, nullptr, nullptr};
@@ -927,6 +931,8 @@ int main(int argc, char **argv) {
   runStage1TwoRowProof(mk, rts, shardCounts);
   runStage2EdgeCaseMatrix(mk, rts, shardCounts);
   runStage4DiffusionGemmaBenchmarks(mk, rts, shardCounts);
+  std::string extra;
+  if (pins >> extra || pins.bad()) metalFailure("unmatched or unreadable plan expectations");
 
   std::cout << "\n=== SHUTDOWN PERSISTENT SHARD POOLS ===\n";
   for (int s = 0; s < 4; ++s) {

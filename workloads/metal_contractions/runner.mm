@@ -12,7 +12,7 @@
 // paced runs explicitly), and tracks exact macOS physical footprint
 // (`TASK_VM_INFO.phys_footprint` + `RUSAGE_INFO_V4.ri_lifetime_max_phys_footprint`).
 
-#include "../../packages/device-hosts/Ml/MetalAdmission.h"
+#include "../../packages/device-hosts/Ml/MetalSession.h"
 
 #include <libproc.h>
 #include <mach/mach.h>
@@ -45,6 +45,7 @@
 
 namespace {
 
+namespace ml = idris::ml;
 using Clock = std::chrono::steady_clock;
 // The separate family catalog has no physical execution rows here.
 constexpr std::string_view liveProfile = "metal-m2-max";
@@ -138,14 +139,15 @@ struct LaunchRules {
 struct DTypeInfo {
   const char *name;
   uint64_t elemBytes;
+  ml::DType wire;
 };
 
 constexpr DTypeInfo dtypeInfo(DType dt) {
   switch (dt) {
-    case DType::F32:  return {"f32", 4u};
-    case DType::F16:  return {"f16", 2u};
-    case DType::BF16: return {"bf16", 2u};
-    case DType::I64:  return {"i64", 8u};
+    case DType::F32:  return {"f32", 4u, ml::DType::F32};
+    case DType::F16:  return {"f16", 2u, ml::DType::F16};
+    case DType::BF16: return {"bf16", 2u, ml::DType::BF16};
+    case DType::I64:  return {"i64", 8u, ml::DType::I64};
   }
 }
 
@@ -353,7 +355,8 @@ struct ManifestRow {
   uint64_t tileM = 0;
   uint64_t tileN = 0;
   uint64_t tileK = 0;
-  std::string metalFile;
+  std::filesystem::path plan;
+  std::string expectedDigest;
 };
 
 // Pacing policy parsed once at the CLI boundary. Continuous (paceMs == 0) is
@@ -459,23 +462,18 @@ KernelResult makeBaseResult(const ManifestRow &row, const std::string &label,
 // Closed runtime scalar parameter bindings shared between launch-grid
 // evaluation (integer slots only) and Metal encoder argument binding so slot
 // assignments and scalar types cannot drift.
-struct ScalarBinding {
-  uint64_t slot = 0;
-  std::variant<int64_t, float> value = int64_t{0};
-};
-
 struct ScalarBindings {
   static constexpr size_t kMaxParams = 4u;
-  ScalarBinding entries[kMaxParams]{};
+  ml::ResolvedScalarArg entries[kMaxParams]{};
   size_t count = 0;
 
-  void push(uint64_t slot, int64_t val) {
+  void push(uint32_t slot, int64_t val) {
     if (count < kMaxParams) {
       entries[count++] = {slot, val};
     }
   }
 
-  void pushFloat(uint64_t slot, float val) {
+  void pushFloat(uint32_t slot, float val) {
     if (count < kMaxParams) {
       entries[count++] = {slot, val};
     }
@@ -1050,8 +1048,9 @@ std::vector<std::string_view> splitTabs(std::string_view line) {
   return fields;
 }
 
-std::vector<ManifestRow> parseManifest(const std::filesystem::path &manifestPath) {
-  std::ifstream ifs(manifestPath);
+std::vector<ManifestRow> parseManifest(const std::filesystem::path &manifestPath,
+                                       const char *expectations) {
+  std::ifstream ifs(manifestPath), pins(expectations);
   if (!ifs) {
     std::cerr << "runner: fatal: cannot open manifest: " << manifestPath << "\n";
     std::exit(2);
@@ -1068,7 +1067,7 @@ std::vector<ManifestRow> parseManifest(const std::filesystem::path &manifestPath
     auto fs = splitTabs(line);
     if (!headerSeen) {
       headerSeen = true;
-      if (fs.size() == 24u && fs[0] == "name" && fs[1] == "kind") continue;
+      if (fs.size() == 24u && fs[0] == "name" && fs[1] == "kind" && fs[23] == "gpupFile") continue;
       std::cerr << "runner: fatal: invalid manifest header\n";
       std::exit(2);
     }
@@ -1110,26 +1109,26 @@ std::vector<ManifestRow> parseManifest(const std::filesystem::path &manifestPath
         parseU64(fs[17], r.sharedBytes) && parseU64(fs[18], mmaFlag) && parseU64(fs[19], warpFlag) &&
         parseU64(fs[20], r.tileM) && parseU64(fs[21], r.tileN) && parseU64(fs[22], r.tileK);
     const uint64_t kMaxI64 = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    // Pin the oracle, packing and measurement policy together with the code.
+    std::string pin;
     if (!ok || r.M > kMaxI64 || r.N > kMaxI64 || r.K > kMaxI64 || mmaFlag > 1 || warpFlag > 1 ||
-        r.name.empty() || !names.insert(r.name).second || fs[23] != r.name + ".metal") {
-      std::cerr << "runner: fatal: invalid or duplicate manifest row " << lineNo << "\n";
+        r.name.empty() || !names.insert(r.name).second || fs[23] != r.name + ".gpup" ||
+        r.name.find_first_of("/\\") != std::string::npos || line.contains('\0') ||
+        !std::getline(pins, pin) || !pin.starts_with(line + "\t")) {
+      std::cerr << "runner: fatal: invalid, duplicate or unpinned manifest row " << lineNo << "\n";
       std::exit(2);
     }
+    r.expectedDigest = pin.substr(line.size() + 1);
     r.usesMma = (mmaFlag != 0);
     r.usesWarp = (warpFlag != 0);
-    r.metalFile = std::string(fs[23]);
+    r.plan = manifestPath.parent_path() / fs[23];
     rows.push_back(std::move(r));
   }
-  if (ifs.bad() || rows.empty()) {
-    std::cerr << "runner: fatal: empty or unreadable manifest\n";
+  if (ifs.bad() || rows.empty() || std::getline(pins, line) || pins.bad()) {
+    std::cerr << "runner: fatal: empty or unreadable manifest or unmatched expectations\n";
     std::exit(2);
   }
   return rows;
-}
-
-std::filesystem::path resolveMetalPath(const std::filesystem::path &manifestDir,
-                                       const std::string &metalFile) {
-  return manifestDir / metalFile;
 }
 
 // ---------------------------------------------------------------------------
@@ -2931,7 +2930,7 @@ void computeThroughput(KernelResult &res) {
 }
 
 // ---------------------------------------------------------------------------
-// 8. Emit-Only Inspector & Metal 3.2 Live Executor
+// 8. Inspected, digest-bound Metal execution
 // ---------------------------------------------------------------------------
 
 std::string extractShaderMetaNote(const std::string &src) {
@@ -2972,123 +2971,128 @@ std::string appendMetaNote(const std::string &baseNote, const std::string &metaN
 }
 
 struct CompiledShader {
-  id<MTLComputePipelineState> pso = nil;
+  std::optional<ml::MetalSession> session;
   double compileMs = 0.0;
   RunStatus failStatus = RunStatus::CompileFail;
   std::string errMsg;
   std::string metaNote;
 };
 
-CompiledShader compileMetalShader(id<MTLDevice> dev,
-                                  const std::filesystem::path &metalPath,
-                                  const std::string &fnName,
-                                  uint64_t expectedMaxSlot,
-                                  const std::string &label) {
-  CompiledShader cs;
-  std::ifstream ifs(metalPath);
-  if (!ifs) {
-    cs.errMsg = "missing_metal_file:" + metalPath.string();
-    return cs;
+// The oracle and population routines use physical coordinates. Equal byte
+// counts cannot distinguish a transposed weight or a different lane type.
+bool matchesWorkload(const ManifestRow &r, const ml::ValidatedPlan &plan) {
+  using T = ml::DType;
+  using K = KernelKind;
+  const auto &kernel = plan.kernels().front();
+  const auto &program = plan.program(kernel);
+  const auto args = buildRuntimeScalars(r);
+  const auto launch = evalLaunchGrid(r.launchRules, r.blockX, r.blockY, r.blockZ, args);
+  if (const auto *g = std::get_if<ValidGrid>(&launch)) {
+    if (!r.M || g->gX != r.gridX || g->gY != r.gridY || g->gZ != r.gridZ) return false;
+  } else if (!std::holds_alternative<EmptyNoOp>(launch) || r.M || r.gridX || r.gridY || r.gridZ) return false;
+  if (!r.N || !plan.laws().empty() || kernel.base != ml::AddressBase::DenseView ||
+      kernel.grid_x.value != r.gridX || kernel.grid_y.value != r.gridY || kernel.grid_z.value != r.gridZ ||
+      kernel.tg_x != r.blockX || kernel.tg_y != r.blockY || kernel.tg_z != r.blockZ ||
+      program.static_scratch + program.dynamic_scratch != r.sharedBytes ||
+      bool(program.features & 1u) != r.usesMma || r.usesMma != (r.launchMode == LaunchMode::TiledMma) ||
+      r.usesWarp != (r.launchMode == LaunchMode::WarpPerRow || r.launchMode == LaunchMode::GroupPerRow) ||
+      kernel.bindings.size() != kindInfo(r.kind).expectedMaxSlot + 1 ||
+      plan.allocations().size() + args.count != kernel.bindings.size()) return false;
+  for (const auto &s : std::span(args.entries, args.count)) {
+    if (s.slot >= kernel.bindings.size()) return false;
+    const auto *c = std::get_if<ml::ScalarConstArg>(&kernel.bindings[s.slot].payload);
+    if (!c || !std::visit([&]<class A>(const A &v) {
+          const auto *p = std::get_if<A>(&c->value);
+          return p && !std::memcmp(p, &v, sizeof(A));
+        }, s.value)) return false;
   }
-  std::ostringstream ss;
-  ss << ifs.rdbuf();
-  const std::string src = ss.str();
-  if (!src.starts_with("// " + std::string(liveProfile) + "\n")) {
-    std::cerr << "runner: wrong Metal profile in " << metalPath << "\n";
-    std::exit(2);
-  }
-  cs.metaNote = extractShaderMetaNote(src);
-
-  const auto c0 = Clock::now();
-  MTLCompileOptions *opts = idrisMetalOptions();
-  if (!opts) {
-    std::cerr << "runner: Metal 4 compiler options unavailable\n";
-    std::exit(2);
-  }
-
-  NSError *compErr = nil;
-  NSString *nsSrc = [[NSString alloc] initWithBytes:src.data()
-                                             length:src.size()
-                                           encoding:NSUTF8StringEncoding];
-  id<MTLLibrary> lib = [dev newLibraryWithSource:nsSrc options:opts error:&compErr];
-  if (!lib || compErr) {
-    cs.compileMs = std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
-    cs.errMsg = compErr ? [[compErr localizedDescription] UTF8String] : "unknown_compile_error";
-    std::cerr << "[" << label << "] COMPILE_FAIL " << fnName << ": "
-              << sanitizeOneLine(cs.errMsg, 240) << "\n";
-    return cs;
-  }
-
-  id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:fnName.c_str()]];
-  if (!fn || fn.functionType != MTLFunctionTypeKernel) {
-    cs.compileMs = std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
-    cs.errMsg = "kernel_function_not_found:" + fnName;
-    return cs;
-  }
-
-  NSError *psoErr = nil;
-  MTLAutoreleasedComputePipelineReflection refl = nil;
-  id<MTLComputePipelineState> pso =
-      [dev newComputePipelineStateWithFunction:fn
-                                       options:MTLPipelineOptionBindingInfo
-                                    reflection:&refl
-                                         error:&psoErr];
-  cs.compileMs = std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
-  if (!pso || psoErr) {
-    cs.errMsg = psoErr ? [[psoErr localizedDescription] UTF8String] : "unknown_pso_error";
-    std::cerr << "[" << label << "] COMPILE_FAIL(PSO) " << fnName << ": "
-              << sanitizeOneLine(cs.errMsg, 240) << "\n";
-    return cs;
-  }
-
-  // Guard against shaders expecting buffer slots beyond the manifest contract.
-  if (refl) {
-    for (id<MTLBinding> b in refl.bindings) {
-      if (b.type == MTLBindingTypeBuffer && b.used && b.index > expectedMaxSlot) {
-        cs.failStatus = RunStatus::RuntimeFail;
-        cs.errMsg = "unexpected_buffer_slot(" +
-                    std::to_string(static_cast<uint64_t>(b.index)) +
-                    ">max_" + std::to_string(expectedMaxSlot) + ")";
-        return cs;
-      }
+  unsigned roots = 0;
+  auto port = [&](unsigned slot, T type, __uint128_t rows, uint64_t cols, bool write = false) {
+    const auto *arg = std::get_if<ml::BufferArg>(&kernel.bindings[slot].payload);
+    if (!arg || arg->access != (write ? ml::BindingAccess::WriteOnly : ml::BindingAccess::ReadOnly)) return false;
+    const auto &v = plan.views()[arg->view_idx];
+    const auto &a = plan.allocations()[v.alloc_idx];
+    const unsigned bit = 1u << v.alloc_idx;
+    if (roots & bit || v.dtype != type || v.rows != rows || v.cols != cols || v.byte_offset ||
+        rows * cols * ml::dtypeInfo(type).elem_bytes != a.byte_size) return false;
+    roots |= bit;
+    const auto *caller = std::get_if<ml::CallerSupplied>(&a.backing);
+    return write ? a.role == ml::BufferRole::CallerOutput && std::holds_alternative<ml::ZeroInit>(a.backing)
+                 : a.role == ml::BufferRole::CallerInput && caller && !caller->typed_file;
+  };
+  const auto m = r.M, n = r.N, k = r.K;
+  const auto x = dtypeInfo(r.inTy).wire, y = dtypeInfo(r.outTy).wire;
+  const bool f32 = x == T::F32 && y == T::F32;
+  const auto packed = [] (uint64_t rows, uint64_t cols) { return __uint128_t(roundUp64(rows) / 64) * cols; };
+  const auto stats = [&](unsigned start, uint64_t width, bool write) {
+    for (unsigned j = 0; j < 4; ++j)
+      if (!port(start+j, j == 3 ? T::I32 : T::F32, m, width, write)) return false;
+    return true;
+  };
+  if ((x == T::I64 || y == T::I64) && r.kind != K::RowSumI64) return false;
+  switch (r.kind) {
+    case K::DenseF16Acc: case K::F16AccOverflow: case K::F16AccOverflowWidened:
+      if (x != T::F16 || y != T::F16) return false;
+      [[fallthrough]];
+    case K::Dense: case K::DenseExact: case K::DenseBT: case K::DenseBf16ViaF16:
+    case K::DenseBlk64: case K::GateUpGeGluFused: case K::GateUpGeGluFusedBT: case K::GateUpBadConst: {
+      const bool flipped = r.kind == K::DenseBT || r.kind == K::GateUpGeGluFusedBT;
+      const bool gate = r.kind == K::GateUpGeGluFused || r.kind == K::GateUpGeGluFusedBT || r.kind == K::GateUpBadConst;
+      const auto width = gate ? n * 2 : n;
+      return k && port(0,x,m,k) && port(2,y,m,n,true) &&
+             (r.kind == K::DenseBlk64 ? port(1,x,packed(n,k),64) :
+              flipped ? port(1,x,width,k) : port(1,x,k,width));
     }
+    case K::PackBlk64: return !k && x == y && port(0,x,m,n) && port(1,y,packed(m,n),64,true);
+    case K::GeGlu: return !k && f32 && port(0,x,m,2*n) && port(1,y,m,n,true);
+    case K::Softmax: case K::SoftmaxStrict: case K::SoftmaxTemp: case K::SoftmaxAux:
+      return !k && f32 && port(0,x,m,n) && port(1,y,m,n,true) && (r.kind != K::SoftmaxAux || port(2,y,m,1,true));
+    case K::RowSum: case K::RowSumStrict: case K::RowSumI64: case K::RowSumBF16:
+      return !k && x == y && x == (r.kind == K::RowSumI64 ? T::I64 : r.kind == K::RowSumBF16 ? T::BF16 : T::F32) &&
+             port(0,x,m,n) && port(1,y,m,1,true);
+    case K::VocabOnline:
+      return !k && f32 && port(0,x,m,n) && port(1,y,m,1,true) && port(2,y,m,1,true) && port(3,y,m,1,true);
+    case K::VocabFusedS1: case K::VocabFusedS1Masked:
+      return k && y == T::F32 && port(0,x,m,k) && stats(2,r.gridX,true) &&
+             (vocabFusedRhsLayout(n) == RhsLayout::BlockedN64 ? port(1,x,packed(n,k),64) : port(1,x,k,n)) &&
+             (r.kind != K::VocabFusedS1Masked || port(8,T::I32,1,n));
+    case K::VocabFusedS2: return !k && f32 && stats(0,n,false) && stats(4,1,true);
+    case K::ScSparseTop64:
+      return k == 64 && x == T::F16 && y == T::F32 && port(0,T::I32,m,k) && port(1,T::F32,m,k) &&
+             plan.hasIndexLaw(plan.views()[std::get<ml::BufferArg>(kernel.bindings[0].payload).view_idx].alloc_idx) &&
+             port(2,x,kScSparseVocab,n) && port(3,y,m,n,true);
   }
-
-  cs.pso = pso;
-  return cs;
 }
 
-// Single-compilation cache for the Stage-2 merge shader paired with VocabFusedS1*.
-struct Stage2PipelineCache {
-  bool attempted = false;
-  CompiledShader compiled;
-  LaunchRules launchRules = {GridAxisRule::makeParamDiv(8u, 1u),
-                             GridAxisRule::makeConst(1u),
-                             GridAxisRule::makeConst(1u)};
-  uint64_t blockX = 64u;
-  uint64_t blockY = 1u;
-  uint64_t blockZ = 1u;
-
-  const CompiledShader &getOrCompile(id<MTLDevice> dev,
-                                     const std::filesystem::path &manifestDir,
-                                     const ManifestRow *s2RowOrNull,
-                                     const std::string &label) {
-    if (attempted) return compiled;
-    attempted = true;
-    if (!s2RowOrNull) {
-      compiled.errMsg = "missing_stage2_contract";
-      return compiled;
-    }
-    const auto &s2 = *s2RowOrNull;
-    launchRules = s2.launchRules;
-    blockX = s2.blockX;
-    blockY = s2.blockY;
-    blockZ = s2.blockZ;
-    compiled = compileMetalShader(
-        dev, manifestDir / s2.metalFile, s2.name, kindInfo(s2.kind).expectedMaxSlot, label);
-    return compiled;
+CompiledShader prepareShader(id<MTLDevice> dev, const ManifestRow &row,
+                             const std::string &label) {
+  CompiledShader cs;
+  auto plan = ml::readPlan(row.plan, row.expectedDigest);
+  if (!plan || plan->profile() != ml::Profile::M2Max || plan->kernels().size() != 1 ||
+      plan->program(plan->kernels().front()).entry != row.name || !matchesWorkload(row, *plan)) {
+    std::cerr << "runner: " << row.name << ": "
+              << (plan ? "expected one matching M2 Max kernel" : ml::formatError(plan.error())) << "\n";
+    std::exit(2);
   }
-};
+  cs.metaNote = extractShaderMetaNote(plan->program(plan->kernels().front()).source);
+  auto session = ml::MetalSession::create(std::move(*plan));
+  if (!session || session->deviceInfo().registry_id != dev.registryID) {
+    cs.errMsg = session ? "device_mismatch" : ml::formatError(session.error());
+    return cs;
+  }
+  const auto start = Clock::now();
+  auto ready = session->prepare();
+  cs.compileMs = ready ? ready->compile_ms
+                       : std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+  if (!ready) cs.errMsg = ml::formatError(ready.error());
+  else if (auto info = session->pipelineInfo(0); !info || !info->compiler_warnings.empty())
+    cs.errMsg = info ? info->compiler_warnings : "missing_pipeline";
+  else cs.session.emplace(std::move(*session));
+  if (!cs.session)
+    std::cerr << "[" << label << "] COMPILE_FAIL " << row.name << ": "
+              << sanitizeOneLine(cs.errMsg, 240) << "\n";
+  return cs;
+}
 
 // Measured PackBlk64 p50_ms cache keyed by (DType, nRows, kCols) with DType fallback
 // so DenseBlk64 reports exact first-use pack time and 14/48-step amortization.
@@ -3163,10 +3167,16 @@ id<MTLBuffer> allocSharedBuf(id<MTLDevice> dev, uint64_t bytes, std::string &err
   return buf;
 }
 
-KernelBuffers allocateAndPopulate(id<MTLDevice> dev, const ManifestRow &row, uint64_t numChunks) {
+KernelBuffers allocateAndPopulate(id<MTLDevice> dev, const ManifestRow &row, const ml::MetalSession &session) {
   KernelBuffers kb;
-  const uint64_t inB  = dtypeInfo(row.inTy).elemBytes;
-  const uint64_t outB = dtypeInfo(row.outTy).elemBytes;
+  const auto &plan = session.plan();
+  for (const auto &b : plan.kernels().front().bindings) {
+    if (const auto *arg = std::get_if<ml::BufferArg>(&b.payload)) {
+      const auto &a = plan.allocations()[plan.views()[arg->view_idx].alloc_idx];
+      kb.slots[b.slot] = allocSharedBuf(dev, a.byte_size, kb.errMsg);
+      if (!kb.slots[b.slot]) return kb;
+    }
+  }
 
   switch (row.kind) {
     case KernelKind::Dense:
@@ -3174,145 +3184,61 @@ KernelBuffers allocateAndPopulate(id<MTLDevice> dev, const ManifestRow &row, uin
     case KernelKind::DenseExact:
     case KernelKind::DenseBT:
     case KernelKind::DenseBf16ViaF16: {
-      kb.slots[0] = allocSharedBuf(dev, row.M * row.K * inB, kb.errMsg);
-      if (!kb.slots[0]) return kb;
-      kb.slots[1] = allocSharedBuf(dev, row.K * row.N * inB, kb.errMsg);
-      if (!kb.slots[1]) return kb;
-      kb.slots[2] = allocSharedBuf(dev, row.M * row.N * outB, kb.errMsg);
-      if (!kb.slots[2]) return kb;
       populateMatmulInputs([kb.slots[0] contents], [kb.slots[1] contents], row.M, row.N, row.K,
                            row.inTy, row.kind == KernelKind::DenseExact, 1.0f);
       break;
     }
     case KernelKind::F16AccOverflow:
     case KernelKind::F16AccOverflowWidened: {
-      kb.slots[0] = allocSharedBuf(dev, row.M * row.K * inB, kb.errMsg);
-      if (!kb.slots[0]) return kb;
-      kb.slots[1] = allocSharedBuf(dev, row.K * row.N * inB, kb.errMsg);
-      if (!kb.slots[1]) return kb;
-      kb.slots[2] = allocSharedBuf(dev, row.M * row.N * outB, kb.errMsg);
-      if (!kb.slots[2]) return kb;
       populateF16OverflowInputs([kb.slots[0] contents], [kb.slots[1] contents], row.M, row.N, row.K);
       break;
     }
     case KernelKind::PackBlk64: {
-      kb.slots[0] = allocSharedBuf(dev, row.M * row.N * inB, kb.errMsg);
-      if (!kb.slots[0]) return kb;
-      kb.slots[1] = allocSharedBuf(dev, roundUp64(row.M) * row.N * outB, kb.errMsg);
-      if (!kb.slots[1]) return kb;
       populatePackBlk64Input([kb.slots[0] contents], row.M, row.N, row.inTy);
       break;
     }
     case KernelKind::DenseBlk64: {
-      kb.slots[0] = allocSharedBuf(dev, row.M * row.K * inB, kb.errMsg);
-      if (!kb.slots[0]) return kb;
-      kb.slots[1] = allocSharedBuf(dev, roundUp64(row.N) * row.K * inB, kb.errMsg);
-      if (!kb.slots[1]) return kb;
-      kb.slots[2] = allocSharedBuf(dev, row.M * row.N * outB, kb.errMsg);
-      if (!kb.slots[2]) return kb;
       populateBlockedN64Inputs([kb.slots[0] contents], [kb.slots[1] contents],
                                row.M, row.N, row.K, row.inTy, 1.0f);
       break;
     }
     case KernelKind::GeGlu: {
-      kb.slots[0] = allocSharedBuf(dev, row.M * 2u * row.N * inB, kb.errMsg);
-      if (!kb.slots[0]) return kb;
-      kb.slots[1] = allocSharedBuf(dev, row.M * row.N * outB, kb.errMsg);
-      if (!kb.slots[1]) return kb;
       populateGeGluInput([kb.slots[0] contents], row.M, row.N, row.inTy);
       break;
     }
     case KernelKind::GateUpGeGluFused:
     case KernelKind::GateUpGeGluFusedBT:
     case KernelKind::GateUpBadConst: {
-      kb.slots[0] = allocSharedBuf(dev, row.M * row.K * inB, kb.errMsg);
-      if (!kb.slots[0]) return kb;
-      kb.slots[1] = allocSharedBuf(dev, row.K * 2u * row.N * inB, kb.errMsg);
-      if (!kb.slots[1]) return kb;
-      kb.slots[2] = allocSharedBuf(dev, row.M * row.N * outB, kb.errMsg);
-      if (!kb.slots[2]) return kb;
       populateMatmulInputs([kb.slots[0] contents], [kb.slots[1] contents], row.M, 2u * row.N, row.K,
                            row.inTy, false, 1.5f);
       break;
     }
     case KernelKind::Softmax:
     case KernelKind::SoftmaxStrict:
-    case KernelKind::SoftmaxTemp: {
-      kb.slots[0] = allocSharedBuf(dev, row.M * row.N * inB, kb.errMsg);
-      if (!kb.slots[0]) return kb;
-      kb.slots[1] = allocSharedBuf(dev, row.M * row.N * outB, kb.errMsg);
-      if (!kb.slots[1]) return kb;
-      populateLogitInput([kb.slots[0] contents], row.M, row.N, row.inTy);
-      break;
-    }
+    case KernelKind::SoftmaxTemp:
+    case KernelKind::VocabOnline:
     case KernelKind::SoftmaxAux: {
-      kb.slots[0] = allocSharedBuf(dev, row.M * row.N * inB, kb.errMsg);
-      if (!kb.slots[0]) return kb;
-      kb.slots[1] = allocSharedBuf(dev, row.M * row.N * outB, kb.errMsg);
-      if (!kb.slots[1]) return kb;
-      kb.slots[2] = allocSharedBuf(dev, row.M * outB, kb.errMsg);
-      if (!kb.slots[2]) return kb;
       populateLogitInput([kb.slots[0] contents], row.M, row.N, row.inTy);
       break;
     }
     case KernelKind::RowSum:
     case KernelKind::RowSumStrict: {
-      kb.slots[0] = allocSharedBuf(dev, row.M * row.N * inB, kb.errMsg);
-      if (!kb.slots[0]) return kb;
-      kb.slots[1] = allocSharedBuf(dev, row.M * outB, kb.errMsg);
-      if (!kb.slots[1]) return kb;
       populateRowSumInput([kb.slots[0] contents], row.M, row.N, row.inTy,
                           row.kind == KernelKind::RowSumStrict);
       break;
     }
     case KernelKind::RowSumI64: {
-      kb.slots[0] = allocSharedBuf(dev, row.M * row.N * inB, kb.errMsg);
-      if (!kb.slots[0]) return kb;
-      kb.slots[1] = allocSharedBuf(dev, row.M * outB, kb.errMsg);
-      if (!kb.slots[1]) return kb;
       populateRowSumI64Input([kb.slots[0] contents], row.M, row.N);
       break;
     }
     case KernelKind::RowSumBF16: {
-      kb.slots[0] = allocSharedBuf(dev, row.M * row.N * inB, kb.errMsg);
-      if (!kb.slots[0]) return kb;
-      kb.slots[1] = allocSharedBuf(dev, row.M * outB, kb.errMsg);
-      if (!kb.slots[1]) return kb;
       populateRowSumBF16Input([kb.slots[0] contents], row.M, row.N);
-      break;
-    }
-    case KernelKind::VocabOnline: {
-      kb.slots[0] = allocSharedBuf(dev, row.M * row.N * inB, kb.errMsg);
-      if (!kb.slots[0]) return kb;
-      kb.slots[1] = allocSharedBuf(dev, row.M * outB, kb.errMsg);
-      if (!kb.slots[1]) return kb;
-      kb.slots[2] = allocSharedBuf(dev, row.M * outB, kb.errMsg);
-      if (!kb.slots[2]) return kb;
-      kb.slots[3] = allocSharedBuf(dev, row.M * outB, kb.errMsg);
-      if (!kb.slots[3]) return kb;
-      populateLogitInput([kb.slots[0] contents], row.M, row.N, row.inTy);
       break;
     }
     case KernelKind::VocabFusedS1:
     case KernelKind::VocabFusedS1Masked: {
-      kb.numChunks = numChunks;
-      const uint64_t bElems = (vocabFusedRhsLayout(row.N) == RhsLayout::BlockedN64)
-          ? (roundUp64(row.N) * row.K)
-          : (row.K * row.N);
-      const uint64_t partBytes = row.M * numChunks * sizeof(float);
+      kb.numChunks = row.gridX;
       const uint64_t outBytes = row.M * sizeof(float);
-      kb.slots[0] = allocSharedBuf(dev, row.M * row.K * inB, kb.errMsg);
-      if (!kb.slots[0]) return kb;
-      kb.slots[1] = allocSharedBuf(dev, bElems * inB, kb.errMsg);
-      if (!kb.slots[1]) return kb;
-      for (size_t i = 2; i <= 5; ++i) {
-        kb.slots[i] = allocSharedBuf(dev, partBytes, kb.errMsg);
-        if (!kb.slots[i]) return kb;
-      }
-      if (row.kind == KernelKind::VocabFusedS1Masked) {
-        kb.slots[8] = allocSharedBuf(dev, row.N * sizeof(int32_t), kb.errMsg);
-        if (!kb.slots[8]) return kb;
-      }
       for (size_t i = 0; i < 4; ++i) {
         kb.s2Out[i] = allocSharedBuf(dev, outBytes, kb.errMsg);
         if (!kb.s2Out[i]) return kb;
@@ -3322,16 +3248,6 @@ KernelBuffers allocateAndPopulate(id<MTLDevice> dev, const ManifestRow &row, uin
       break;
     }
     case KernelKind::VocabFusedS2: {
-      const uint64_t partBytes = row.M * row.N * sizeof(float);
-      const uint64_t outBytes = row.M * sizeof(float);
-      for (size_t i = 0; i < 4; ++i) {
-        kb.slots[i] = allocSharedBuf(dev, partBytes, kb.errMsg);
-        if (!kb.slots[i]) return kb;
-      }
-      for (size_t i = 4; i < 8; ++i) {
-        kb.slots[i] = allocSharedBuf(dev, outBytes, kb.errMsg);
-        if (!kb.slots[i]) return kb;
-      }
       populateVocabFusedS2Inputs(
           row.M, row.N,
           static_cast<float *>([kb.slots[0] contents]),
@@ -3341,16 +3257,14 @@ KernelBuffers allocateAndPopulate(id<MTLDevice> dev, const ManifestRow &row, uin
       break;
     }
     case KernelKind::ScSparseTop64: {
-      kb.slots[0] = allocSharedBuf(dev, row.M * row.K * sizeof(int32_t), kb.errMsg);
-      if (!kb.slots[0]) return kb;
-      kb.slots[1] = allocSharedBuf(dev, row.M * row.K * sizeof(float), kb.errMsg);
-      if (!kb.slots[1]) return kb;
-      kb.slots[2] = allocSharedBuf(dev, kScSparseVocab * row.N * inB, kb.errMsg);
-      if (!kb.slots[2]) return kb;
-      kb.slots[3] = allocSharedBuf(dev, row.M * row.N * outB, kb.errMsg);
-      if (!kb.slots[3]) return kb;
       populateScSparseInputs([kb.slots[0] contents], [kb.slots[1] contents],
                              [kb.slots[2] contents], row.M, row.N, row.K, row.inTy);
+      const auto *ids = static_cast<const int32_t *>(kb.slots[0].contents);
+      for (uint64_t i = 0; i < row.M * row.K; ++i)
+        if (static_cast<uint64_t>(ids[i]) >= kScSparseVocab) {
+          kb.errMsg = "sparse_index_out_of_range";
+          break;
+        }
       break;
     }
   }
@@ -3419,26 +3333,14 @@ void poisonOutputs(const ManifestRow &row, const KernelBuffers &kb) {
   }
 }
 
-void bindKernelArgs(id<MTLComputeCommandEncoder> enc,
-                    const KernelBuffers &kb, const ScalarBindings &scalars) {
-  for (size_t i = 0; i < KernelBuffers::kMaxBufSlots; ++i) {
-    if (kb.slots[i] != nil) {
-      [enc setBuffer:kb.slots[i] offset:0 atIndex:static_cast<NSUInteger>(i)];
-    }
-  }
-  for (size_t i = 0; i < scalars.count; ++i) {
-    const NSUInteger idx = static_cast<NSUInteger>(scalars.entries[i].slot);
-    std::visit(
-        Overloaded{
-            [&](int64_t val) {
-              [enc setBytes:&val length:sizeof(int64_t) atIndex:idx];
-            },
-            [&](float val) {
-              [enc setBytes:&val length:sizeof(float) atIndex:idx];
-            },
-        },
-        scalars.entries[i].value);
-  }
+// The caller owns timing and shared storage. Only the session can resolve
+// and encode the admitted dispatch against those actual slots and extents.
+std::expected<void, ml::PlanError> encode(const ml::MetalSession &session,
+    id<MTLComputeCommandEncoder> enc, const KernelBuffers &kb,
+    const ScalarBindings &scalars, const ValidGrid &grid) {
+  return session.encodeChecked(enc, 0, std::span(kb.slots),
+      std::span(scalars.entries, scalars.count), MTLSizeMake(grid.gX, grid.gY, grid.gZ),
+      MTLSizeMake(grid.bX, grid.bY, grid.bZ));
 }
 
 // Strictly separate wall and hardware GPU timestamps; an error carries no
@@ -3467,10 +3369,11 @@ std::string formatCmdBufError(id<MTLCommandBuffer> cb) {
   return os.str();
 }
 
-DispatchOutcome dispatchOnce(id<MTLCommandQueue> queue, id<MTLComputePipelineState> pso,
-                             const KernelBuffers &kb,
+DispatchOutcome dispatchOnce(id<MTLCommandQueue> queue, const ml::MetalSession &session,
+                             KernelBuffers kb,
                              const ScalarBindings &scalars, const ValidGrid &grid,
-                             RunAccounting *timedCounts = nullptr) {
+                             RunAccounting *timedCounts = nullptr,
+                             std::span<const id<MTLBuffer>> ring = {}, size_t rotation = 0) {
   @autoreleasepool {
     const auto w0 = Clock::now();
     id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -3481,10 +3384,14 @@ DispatchOutcome dispatchOnce(id<MTLCommandQueue> queue, id<MTLComputePipelineSta
     if (!enc) {
       return DispatchError{"computeCommandEncoder_nil"};
     }
-    [enc setComputePipelineState:pso];
-    bindKernelArgs(enc, kb, scalars);
-    [enc dispatchThreadgroups:MTLSizeMake(grid.gX, grid.gY, grid.gZ)
-        threadsPerThreadgroup:MTLSizeMake(grid.bX, grid.bY, grid.bZ)];
+    size_t layer = 0;
+    do {
+      if (!ring.empty()) kb.slots[1] = ring[(layer + rotation) % ring.size()];
+      if (auto launch = encode(session, enc, kb, scalars, grid); !launch) {
+        [enc endEncoding];
+        return DispatchError{ml::formatError(launch.error())};
+      }
+    } while (++layer < ring.size());
     [enc endEncoding];
     if (timedCounts) ++timedCounts->cmdBufs;
     [cb commit];
@@ -3499,7 +3406,7 @@ DispatchOutcome dispatchOnce(id<MTLCommandQueue> queue, id<MTLComputePipelineSta
     t.wallMs = std::chrono::duration<double, std::milli>(w1 - w0).count();
     const double gpuStart = cb.GPUStartTime;
     const double gpuEnd = cb.GPUEndTime;
-    if (gpuStart > 0.0 && gpuEnd >= gpuStart) {
+    if (gpuStart > 0.0 && gpuEnd > gpuStart) {
       t.gpuMs = (gpuEnd - gpuStart) * 1000.0;
     }
     return t;
@@ -3609,7 +3516,7 @@ void recordResultMemory(KernelResult &res, double beforeMiB, double &peakMiB) {
 
 KernelResult executeVocabFusedPipeline(
     id<MTLCommandQueue> queue,
-    id<MTLComputePipelineState> psoS1, id<MTLComputePipelineState> psoS2,
+    const ml::MetalSession &psoS1, const ml::MetalSession &psoS2,
     const ManifestRow &row, const KernelBuffers &kb,
     const ScalarBindings &scalarsS1, const ValidGrid &gridS1,
     const ScalarBindings &scalarsS2, const ValidGrid &gridS2,
@@ -3621,9 +3528,9 @@ KernelResult executeVocabFusedPipeline(
   res.blockX = gridS1.bX; res.blockY = gridS1.bY; res.blockZ = gridS1.bZ;
   res.compileMs = compileMs;
 
-  auto checkTg = [&](id<MTLComputePipelineState> pso, const ValidGrid &g, const char *stage) -> bool {
+  auto checkTg = [&](const ml::MetalSession &session, const ValidGrid &g, const char *stage) -> bool {
     const __uint128_t tgThreads = static_cast<__uint128_t>(g.bX) * g.bY * g.bZ;
-    const uint64_t maxTg = static_cast<uint64_t>(pso.maxTotalThreadsPerThreadgroup);
+    const uint64_t maxTg = session.pipelineInfo(0)->max_total_threads_per_threadgroup;
     if (tgThreads > maxTg) {
       res.status = RunStatus::RuntimeFail;
       res.note = std::string(stage) + "_bad_launch(tgThreads=" +
@@ -3786,7 +3693,7 @@ KernelResult executeVocabFusedPipeline(
 }
 
 KernelResult executeKernel(
-    id<MTLCommandQueue> queue, id<MTLComputePipelineState> pso,
+    id<MTLCommandQueue> queue, const ml::MetalSession &session,
     const ManifestRow &row, const KernelBuffers &kb, const ScalarBindings &scalars,
     const std::string &label, const PacingConfig &pacing, const ValidGrid &grid,
     double compileMs, const std::string &shaderMetaNote, uint64_t warmups, uint64_t runs,
@@ -3799,7 +3706,7 @@ KernelResult executeKernel(
 
   const __uint128_t tgThreads =
       static_cast<__uint128_t>(grid.bX) * grid.bY * grid.bZ;
-  const uint64_t maxTg = static_cast<uint64_t>(pso.maxTotalThreadsPerThreadgroup);
+  const uint64_t maxTg = session.pipelineInfo(0)->max_total_threads_per_threadgroup;
   if (tgThreads > maxTg) {
     res.status = RunStatus::RuntimeFail;
     res.note = "bad_launch(tgThreads=" + std::to_string(static_cast<uint64_t>(tgThreads)) +
@@ -3810,7 +3717,7 @@ KernelResult executeKernel(
 
   // Dedicated verification dispatch on freshly poisoned outputs.
   poisonOutputs(row, kb);
-  const DispatchOutcome verifyDisp = dispatchOnce(queue, pso, kb, scalars, grid);
+  const DispatchOutcome verifyDisp = dispatchOnce(queue, session, kb, scalars, grid);
   peakMiB = std::max(peakMiB, samplePhysFootprint().curMiB);
   if (const auto *err = std::get_if<DispatchError>(&verifyDisp)) {
     res.status = RunStatus::RuntimeFail;
@@ -3831,7 +3738,7 @@ KernelResult executeKernel(
 
   // Warmups; stop immediately on any device error.
   for (uint64_t w = 0; w < warmups; ++w) {
-    const DispatchOutcome d = dispatchOnce(queue, pso, kb, scalars, grid);
+    const DispatchOutcome d = dispatchOnce(queue, session, kb, scalars, grid);
     if (const auto *err = std::get_if<DispatchError>(&d)) {
       res.status = RunStatus::RuntimeFail;
       res.counts.failedRuns = 1u;
@@ -3851,7 +3758,7 @@ KernelResult executeKernel(
   gpuTimesMs.reserve(static_cast<size_t>(std::max<uint64_t>(1u, runs)));
   for (uint64_t r = 0; r < runs; ++r) {
     ++res.counts.startedRuns;
-    const DispatchOutcome d = dispatchOnce(queue, pso, kb, scalars, grid, &res.counts);
+    const DispatchOutcome d = dispatchOnce(queue, session, kb, scalars, grid, &res.counts);
     if (const auto *err = std::get_if<DispatchError>(&d)) {
       ++res.counts.failedRuns;
       res.status = RunStatus::RuntimeFail;
@@ -3887,15 +3794,11 @@ KernelResult executeKernel(
 void runManifestRow(id<MTLDevice> dev, id<MTLCommandQueue> queue,
                     const ManifestRow &row, const std::string &label,
                     const PacingConfig &pacing,
-                    const std::filesystem::path &manifestDir,
                     const ManifestRow *s2RowOrNull,
-                    Stage2PipelineCache &s2Cache,
                     PackTimingCache &packCache,
                     uint64_t warmups, uint64_t runs,
                     std::vector<KernelResult> &allResults,
                     double &globalPeakMiB) {
-  const std::filesystem::path metalPath = resolveMetalPath(manifestDir, row.metalFile);
-
   // Isolate shader compilation, PSO, and large MTLBuffers inside a dedicated
   // @autoreleasepool so multi-GB buffers (e.g. vocab_lmhead) release before the
   // next kernel allocates.
@@ -3922,9 +3825,8 @@ void runManifestRow(id<MTLDevice> dev, id<MTLCommandQueue> queue,
       return res;
     };
 
-    const CompiledShader cs = compileMetalShader(
-        dev, metalPath, row.name, kindInfo(row.kind).expectedMaxSlot, label);
-    if (!cs.pso) {
+    const CompiledShader cs = prepareShader(dev, row, label);
+    if (!cs.session) {
       allResults.push_back(makeFail(cs.failStatus, cs.compileMs, cs.errMsg));
       return;
     }
@@ -3961,21 +3863,18 @@ void runManifestRow(id<MTLDevice> dev, id<MTLCommandQueue> queue,
               allResults.push_back(std::move(res));
             },
             [&](const ValidGrid &grid) {
-              if (isVocabFusedS1Kind(row.kind)) {
-                const CompiledShader &s2Cs =
-                    s2Cache.getOrCompile(dev, manifestDir, s2RowOrNull, label);
-                if (!s2Cs.pso) {
+              if (s2RowOrNull) {
+                const auto &s2 = *s2RowOrNull;
+                const auto s2Cs = prepareShader(dev, s2, label);
+                if (!s2Cs.session) {
                   allResults.push_back(makeFail(
                       s2Cs.failStatus, cs.compileMs + s2Cs.compileMs,
                       "stage2:" + s2Cs.errMsg));
                   return;
                 }
-                const uint64_t numChunks = grid.gX;
-                ScalarBindings s2Scalars;
-                s2Scalars.push(8u, static_cast<int64_t>(row.M));
-                s2Scalars.push(9u, static_cast<int64_t>(numChunks));
+                const ScalarBindings s2Scalars = buildRuntimeScalars(s2);
                 const LaunchEval s2Launch = evalLaunchGrid(
-                    s2Cache.launchRules, s2Cache.blockX, s2Cache.blockY, s2Cache.blockZ, s2Scalars);
+                    s2.launchRules, s2.blockX, s2.blockY, s2.blockZ, s2Scalars);
                 const auto *s2Grid = std::get_if<ValidGrid>(&s2Launch);
                 if (!s2Grid) {
                   std::string msg = "stage2_invalid_launch";
@@ -3985,29 +3884,29 @@ void runManifestRow(id<MTLDevice> dev, id<MTLCommandQueue> queue,
                   allResults.push_back(makeFail(RunStatus::RuntimeFail, cs.compileMs, msg));
                   return;
                 }
-                KernelBuffers kb = allocateAndPopulate(dev, row, numChunks);
+                KernelBuffers kb = allocateAndPopulate(dev, row, *cs.session);
                 localPeakMiB = std::max(localPeakMiB, samplePhysFootprint().curMiB);
                 if (!kb.errMsg.empty()) {
                   allResults.push_back(makeFail(RunStatus::RuntimeFail, cs.compileMs, kb.errMsg));
                   return;
                 }
                 KernelResult res = executeVocabFusedPipeline(
-                    queue, cs.pso, s2Cs.pso, row, kb,
+                    queue, *cs.session, *s2Cs.session, row, kb,
                     scalars, grid, s2Scalars, *s2Grid,
-                    label, pacing, cs.compileMs, cs.metaNote, warmups, runs, before.curMiB, localPeakMiB);
+                    label, pacing, cs.compileMs + s2Cs.compileMs, cs.metaNote, warmups, runs, before.curMiB, localPeakMiB);
                 globalPeakMiB = std::max({globalPeakMiB, localPeakMiB, samplePhysFootprint().lifetimePeakMiB});
                 allResults.push_back(std::move(res));
                 return;
               }
 
-              KernelBuffers kb = allocateAndPopulate(dev, row, 0u);
+              KernelBuffers kb = allocateAndPopulate(dev, row, *cs.session);
               localPeakMiB = std::max(localPeakMiB, samplePhysFootprint().curMiB);
               if (!kb.errMsg.empty()) {
                 allResults.push_back(makeFail(RunStatus::RuntimeFail, cs.compileMs, kb.errMsg));
                 return;
               }
               KernelResult res = executeKernel(
-                  queue, cs.pso, row, kb, scalars, label, pacing, grid,
+                  queue, *cs.session, row, kb, scalars, label, pacing, grid,
                   cs.compileMs, cs.metaNote, warmups, runs, before.curMiB, localPeakMiB, packCache);
               globalPeakMiB = std::max({globalPeakMiB, localPeakMiB, samplePhysFootprint().lifetimePeakMiB});
               allResults.push_back(std::move(res));
@@ -4103,7 +4002,6 @@ Sustained14Result runOneSustained14Contract(id<MTLDevice> dev, id<MTLCommandQueu
                                             const ManifestRow *row, const ContractSpec &cs,
                                             const std::string &orderName,
                                             const PacingConfig &pacing,
-                                            const std::filesystem::path &manifestDir,
                                             const std::string &label) {
   constexpr size_t kRingSlots = 16u;
   constexpr size_t kSteps = 14u;
@@ -4129,10 +4027,8 @@ Sustained14Result runOneSustained14Contract(id<MTLDevice> dev, id<MTLCommandQueu
       sr.peakPhysMiB = localPeakMiB;
     };
 
-    const std::filesystem::path metalPath = resolveMetalPath(manifestDir, row->metalFile);
-    const CompiledShader compiled = compileMetalShader(
-        dev, metalPath, row->name, kindInfo(row->kind).expectedMaxSlot, label);
-    if (!compiled.pso) {
+    const CompiledShader compiled = prepareShader(dev, *row, label);
+    if (!compiled.session) {
       sr.status = compiled.failStatus;
       sr.note = "compile_fail:" + compiled.errMsg;
       recordMem();
@@ -4195,7 +4091,7 @@ Sustained14Result runOneSustained14Contract(id<MTLDevice> dev, id<MTLCommandQueu
       warmKb.slots[0] = bufA;
       warmKb.slots[1] = ringB[kRingSlots - 1u];
       warmKb.slots[2] = bufC;
-      const DispatchOutcome wd = dispatchOnce(queue, compiled.pso, warmKb, scalars, *grid);
+      const DispatchOutcome wd = dispatchOnce(queue, *compiled.session, warmKb, scalars, *grid);
       if (const auto *err = std::get_if<DispatchError>(&wd)) {
         sr.counts.failedRuns = 1u;
         sr.note = "warmup:" + err->errMsg;
@@ -4214,56 +4110,15 @@ Sustained14Result runOneSustained14Contract(id<MTLDevice> dev, id<MTLCommandQueu
     stepGpuMs.reserve(kSteps);
     for (size_t step = 0; step < kSteps; ++step) {
       ++sr.counts.startedRuns;
-      bool stepFailed = false;
-      @autoreleasepool {
-        const auto w0 = Clock::now();
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        if (!cb) {
-          ++sr.counts.failedRuns;
-          sr.note = "step_" + std::to_string(step) + ":commandBuffer_nil";
-          stepFailed = true;
-        } else {
-          id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-          if (!enc) {
-            ++sr.counts.failedRuns;
-            sr.note = "step_" + std::to_string(step) + ":computeCommandEncoder_nil";
-            stepFailed = true;
-          } else {
-            [enc setComputePipelineState:compiled.pso];
-            [enc setBuffer:bufA offset:0 atIndex:0];
-            [enc setBuffer:outputs[step] offset:0 atIndex:2];
-            for (size_t layer = 0; layer < kRingSlots; ++layer) {
-              const size_t slot = (layer + step) % kRingSlots;
-              [enc setBuffer:ringB[slot] offset:0 atIndex:1];
-              [enc dispatchThreadgroups:MTLSizeMake(grid->gX, grid->gY, grid->gZ)
-                  threadsPerThreadgroup:MTLSizeMake(grid->bX, grid->bY, grid->bZ)];
-            }
-            [enc endEncoding];
-            ++sr.counts.cmdBufs;
-            [cb commit];
-            ++sr.counts.cpuWaits;
-            [cb waitUntilCompleted];
-            const auto w1 = Clock::now();
-
-            if (cb.status != MTLCommandBufferStatusCompleted) {
-              ++sr.counts.failedRuns;
-              sr.note = "step_" + std::to_string(step) + ":" + formatCmdBufError(cb);
-              stepFailed = true;
-            } else {
-              ++sr.counts.completedRuns;
-              const double wallMs = std::chrono::duration<double, std::milli>(w1 - w0).count();
-              stepWallMs.push_back(wallMs);
-              const double gpuStart = cb.GPUStartTime;
-              const double gpuEnd = cb.GPUEndTime;
-              if (gpuStart > 0.0 && gpuEnd >= gpuStart) {
-                stepGpuMs.push_back((gpuEnd - gpuStart) * 1000.0);
-              }
-            }
-          }
-        }
-      }
+      KernelBuffers kb;
+      kb.slots[0] = bufA;
+      kb.slots[2] = outputs[step];
+      const auto result = dispatchOnce(queue, *compiled.session, kb, scalars, *grid,
+                                       &sr.counts, ringB, step);
       localPeakMiB = std::max(localPeakMiB, samplePhysFootprint().curMiB);
-      if (stepFailed) {
+      if (const auto *error = std::get_if<DispatchError>(&result)) {
+        ++sr.counts.failedRuns;
+        sr.note = "step_" + std::to_string(step) + ":" + error->errMsg;
         if (!stepWallMs.empty()) sr.step0WallMs = stepWallMs.front();
         if (!stepGpuMs.empty() && stepGpuMs.size() == stepWallMs.size()) {
           sr.step0GpuMs = stepGpuMs.front();
@@ -4272,6 +4127,10 @@ Sustained14Result runOneSustained14Contract(id<MTLDevice> dev, id<MTLCommandQueu
         recordMem();
         return sr;
       }
+      ++sr.counts.completedRuns;
+      const auto &timing = std::get<DispatchTiming>(result);
+      stepWallMs.push_back(timing.wallMs);
+      if (timing.gpuMs) stepGpuMs.push_back(*timing.gpuMs);
       pacing.sleepBetweenRuns();
     }
 
@@ -4310,7 +4169,6 @@ Sustained14Result runOneSustained14Contract(id<MTLDevice> dev, id<MTLCommandQueu
 
 bool runSustained14Benchmark(id<MTLDevice> dev, id<MTLCommandQueue> queue,
                              const std::vector<ManifestRow> &rows,
-                             const std::filesystem::path &manifestDir,
                              const std::string &label,
                              const PacingConfig &pacing,
                              const std::string &gpuName,
@@ -4326,7 +4184,7 @@ bool runSustained14Benchmark(id<MTLDevice> dev, id<MTLCommandQueue> queue,
     const auto &cs = kSustained14Contracts[idx];
     const ManifestRow *mr = findSustainedContractRow(rows, cs);
     Sustained14Result sr = runOneSustained14Contract(
-        dev, queue, mr, cs, "forward", pacing, manifestDir, label);
+        dev, queue, mr, cs, "forward", pacing, label);
     if (sr.status != RunStatus::Pass) allOk = false;
     out.push_back(std::move(sr));
   }
@@ -4334,7 +4192,7 @@ bool runSustained14Benchmark(id<MTLDevice> dev, id<MTLCommandQueue> queue,
     const auto &cs = kSustained14Contracts[idx];
     const ManifestRow *mr = findSustainedContractRow(rows, cs);
     Sustained14Result sr = runOneSustained14Contract(
-        dev, queue, mr, cs, "reversed", pacing, manifestDir, label);
+        dev, queue, mr, cs, "reversed", pacing, label);
     if (sr.status != RunStatus::Pass) allOk = false;
     out.push_back(std::move(sr));
   }
@@ -4583,15 +4441,16 @@ void printTable(const std::string &label, const std::string &gpuName,
 int main(int argc, char **argv) {
   if (argc >= 2 && (std::string_view(argv[1]) == "-h" || std::string_view(argv[1]) == "--help")) {
     std::cout << "Usage: " << argv[0]
-              << " <manifest.tsv> <label> [--warmups 10] [--runs 50] [--pace-ms 0]"
+              << " <manifest.tsv> <label> <expected.tsv> [--warmups 10] [--runs 50] [--pace-ms 0]"
               << " [--tsv-out <out.tsv>] [--sustained-14 <tsv_out>] [--strict]\n"
+              << "  expected.tsv supplies each exact manifest data row, a tab and its independent GPUP digest\n"
               << "  --pace-ms N  Inter-dispatch sleep outside timers (default: 0 = continuous;\n"
               << "               N > 0 labels every row pacing_mode=paced_<N>ms)\n";
     return 0;
   }
-  if (argc < 3) {
+  if (argc < 4) {
     std::cerr << "Usage: " << argv[0]
-              << " <manifest.tsv> <label> [--warmups 10] [--runs 50] [--pace-ms 0]"
+              << " <manifest.tsv> <label> <expected.tsv> [--warmups 10] [--runs 50] [--pace-ms 0]"
               << " [--tsv-out <out.tsv>] [--sustained-14 <tsv_out>] [--strict]\n";
     return 2;
   }
@@ -4605,7 +4464,7 @@ int main(int argc, char **argv) {
   std::optional<std::filesystem::path> sustained14Out;
   bool strict = false;
 
-  for (int i = 3; i < argc; ++i) {
+  for (int i = 4; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     if (arg == "--warmups" && i + 1 < argc) {
       if (!parseU64(argv[++i], warmups)) {
@@ -4650,26 +4509,29 @@ int main(int argc, char **argv) {
   }
 
   const std::string gpuName = [[dev name] UTF8String];
-  const std::vector<ManifestRow> rows = parseManifest(manifestPath);
-  const std::filesystem::path manifestDir = manifestPath.parent_path();
+  const std::vector<ManifestRow> rows = parseManifest(manifestPath, argv[3]);
 
-  const ManifestRow *s2ManifestRow = nullptr;
-  for (const auto &r : rows) {
-    if (r.kind == KernelKind::VocabFusedS2) {
-      if (s2ManifestRow || r.name != "vocab_fused_s2_merge_f32") return 2;
-      s2ManifestRow = &r;
+  // The partial allocation is M by chunks, so each producer requires
+  // its own exact merge plan even when two shaders use identical code.
+  std::vector<const ManifestRow *> merges(rows.size(), nullptr);
+  for (size_t i = 0; i < rows.size(); ++i) if (isVocabFusedS1Kind(rows[i].kind)) {
+    const auto &r = rows[i];
+    const auto it = std::ranges::find(rows, r.name + "_merge", &ManifestRow::name);
+    if (it == rows.end() || it->kind != KernelKind::VocabFusedS2 ||
+        it->M != r.M || it->N != r.gridX || it->K) {
+      std::cerr << "runner: missing or mismatched merge for " << r.name << "\n";
+      return 2;
     }
+    merges[i] = &*it;
   }
-
-  Stage2PipelineCache s2Cache;
   PackTimingCache packCache;
   std::vector<KernelResult> results;
   results.reserve(rows.size() + 4);
   double globalPeakMiB = samplePhysFootprint().curMiB;
 
-  for (const auto &row : rows) {
-    runManifestRow(dev, queue, row, label, pacing, manifestDir, s2ManifestRow,
-                   s2Cache, packCache, warmups, runs, results, globalPeakMiB);
+  for (size_t i = 0; i < rows.size(); ++i) {
+    runManifestRow(dev, queue, rows[i], label, pacing, merges[i],
+                   packCache, warmups, runs, results, globalPeakMiB);
     if (strict && results.back().status == RunStatus::RuntimeFail) {
       std::cerr << "runner: stopping after runtime failure; unrun=" << rows.size() - results.size() << "\n";
       break;
@@ -4707,6 +4569,6 @@ int main(int argc, char **argv) {
     if (!measured || results.size() != rows.size()) return 1;
   }
   if (sustained14Out && !runSustained14Benchmark(
-          dev, queue, rows, manifestDir, label, pacing, gpuName, *sustained14Out)) return 1;
+          dev, queue, rows, label, pacing, gpuName, *sustained14Out)) return 1;
   return 0;
 }

@@ -27,7 +27,8 @@ usage = putStrLn $ unlines
   , "./dev contracts --help | check-archive | verify-prefix | configure | archive-check wrapper ARCHIVE"
   , "./dev archive-test ARCHIVE | package-test, checker-test or wasm-check COMPILER PREFIX"
   , "./dev self-plan FILE | bench-build DIR NAME ID SECONDS"
-  , "./dev package-check FILE.ipkg | gpu-check FILE... | devices"
+  , "./dev package-check FILE.ipkg | devices"
+  , "./dev gpu-check --plan FILE --expect-plan HEX | gpu-check --self-test"
   , "./dev contractions [--warmups N] [--runs N] | bench --help" ]
 
 require : IO Bool -> IO ()
@@ -52,6 +53,7 @@ dispatch ("contractions" :: args) = do
   runBuild "devices"
   require (Contractions.run !hostCommand args)
 dispatch ("gpu-check" :: args) = require (GpuGate.run args)
+dispatch ["ptx-diagnostics", arch, entry] = require (GpuGate.lintPtx arch entry)
 dispatch ["wasm-test"] = do
   runBuild "build"
   require ((== 0) <$> runContracts ["--checked", "-v", "--filter", "wasm-library"])

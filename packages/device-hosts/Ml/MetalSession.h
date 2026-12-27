@@ -119,6 +119,14 @@ class MetalSession {
   // re-allocation, zero re-compilation, and zero weight re-transfer.
   std::expected<CallMetrics, PlanError> execute(const CallInputs& inputs);
 
+#ifdef __OBJC__
+  // Caller retains the shared buffers and keeps input data stable through
+  // completion. Slots name physical roots. The plan owns all view offsets.
+  std::expected<void, PlanError> encodeChecked(
+      id<MTLComputeCommandEncoder>, KernelIdx, std::span<const id<MTLBuffer>>,
+      std::span<const ResolvedScalarArg>, MTLSize requestedGrid, MTLSize requestedBlock) const;
+#endif
+
   uint64_t physicalBufferCount() const;
   uint64_t cachedPipelineCount() const;
   uint64_t totalAllocatedBytes() const;

@@ -14,6 +14,7 @@ import System
 import System.File
 import UOp.Arena
 import UOp.Emit.Delivery
+import UOp.Emit.Error
 import UOp.Emit.Metal
 import UOp.Emit.PTX
 import UOp.ExtSym
@@ -141,7 +142,7 @@ receipts : (hw : HwTarget) -> List (Capture hw) -> IO (Either String (Digest, Di
 receipts hw units = do
   Just path <- getEnv "IDRIS_LLVM_GPU_BUILD_RECEIPT"
     | Nothing => pure (Left "missing IDRIS_LLVM_GPU_BUILD_RECEIPT")
-  Right receipt <- createBufferFromFile path | Left _ => pure (Left "unreadable GPU build receipt")
+  Right receipt <- runEitherT (readArtifact path Nothing) | Left _ => pure (Left "unreadable GPU build receipt")
   False <- (== 0) <$> rawSize receipt | True => pure (Left "empty GPU build receipt")
   (Right (), req) <- withRaw (\_, h => requests hw h units)
     | (Left e, _) => pure (Left e)
