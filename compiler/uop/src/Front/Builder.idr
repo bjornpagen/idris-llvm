@@ -14,6 +14,7 @@ import Core.Context
 import Core.Core
 import Core.FC
 import Core.Name
+import Core.Name.Ident
 import Core.Name.Namespace
 import Core.Name.Scoped
 import Core.TT
@@ -25,6 +26,7 @@ import Core.TT.Term.Subst
 import Core.TTC
 import Data.Buffer
 import Data.DPair
+import Data.IORef
 import Data.List
 import Data.List1
 import Data.List.Elem
@@ -41,6 +43,7 @@ import Hash.KT128
 import Hash.KT128.Raw
 import Idris.Snapshot
 import Libraries.Data.List.SizeOf
+import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import Libraries.Utils.Binary
 import Data.SortedMap
@@ -312,13 +315,32 @@ record CarrierInfo where
   carrierNil : Name
   carrierCons : ConsShape 3
 
-public export
-record SequenceLayout where
-  constructor Realization
-  familyKey : Digest
-  eliminator, sourceNil : Name
-  sourceCons : ConsShape 4
-  carrier : CarrierInfo
+||| Sealed layout metadata for a certified indexed-sequence realization.
+||| Constructor `Realization` is private to `Front.Builder`.
+export
+data SequenceLayout : Type where
+  Realization : (familyKey : Digest) -> (eliminator : Name) -> (sourceNil : Name) ->
+                (sourceCons : ConsShape 4) -> (carrier : CarrierInfo) -> SequenceLayout
+
+export
+(.familyKey) : SequenceLayout -> Digest
+(.familyKey) (Realization k _ _ _ _) = k
+
+export
+(.eliminator) : SequenceLayout -> Name
+(.eliminator) (Realization _ e _ _ _) = e
+
+export
+(.sourceNil) : SequenceLayout -> Name
+(.sourceNil) (Realization _ _ z _ _) = z
+
+export
+(.sourceCons) : SequenceLayout -> ConsShape 4
+(.sourceCons) (Realization _ _ _ s _) = s
+
+export
+(.carrier) : SequenceLayout -> CarrierInfo
+(.carrier) (Realization _ _ _ _ c) = c
 
 public export
 data BoundaryDirection = ToCarrier | FromCarrier
@@ -494,15 +516,14 @@ seqStepCase f n erased = go 0 Nothing Nothing Nothing Nothing Nothing
     go : {0 vs : Scope} -> Nat -> Maybe Nat -> Maybe Nat -> Maybe Nat -> Maybe Nat ->
          Maybe RepReject -> Term vs -> Maybe (Either RepReject (ConsShape 4))
     go d a k h t err (Bind _ _ (Pi _ q _ dom) sc) =
-      let next = go (S d)
-          field = if isLinear q then Just (RejOwnershipMismatch n) else err in
-      if isSeqTypeTerm dom && isErased q && isNothing a then next (Just d) k h t err sc
-      else if isSeqNatTy dom && isNothing k then next a (Just d) h t (if isErased q then err else Just (RejRetainedIndex n)) sc
+      let field = if isLinear q then Just (RejOwnershipMismatch n) else err in
+      if isSeqTypeTerm dom && isErased q && isNothing a then go (S d) (Just d) k h t err sc
+      else if isSeqNatTy dom && isNothing k then go (S d) a (Just d) h t (if isErased q then err else Just (RejRetainedIndex n)) sc
       else do
         i <- a
         guard (not (isErased q))
-        if isSeqLocalPos d i dom && isNothing h then next a k (Just d) t field sc
-          else if isNothing t && maybe False (\j => isSeqFamilyApp f d i j dom) k then next a k h (Just d) field sc
+        if isSeqLocalPos d i dom && isNothing h then go (S d) a k (Just d) t field sc
+          else if isNothing t && maybe False (\j => isSeqFamilyApp f d i j dom) k then go (S d) a k h (Just d) field sc
           else Nothing
     go 4 (Just i) (Just j) (Just h) (Just t) err ret = do
       (Ref _ (TyCon _) fam, [x, s]) <- pure (unwindApp (stripWrap ret)) | _ => Nothing
@@ -564,15 +585,14 @@ seqClassifyElimTelescope fam nilCon consCon fnName ty =
       else if isErased rig && isSeqNatTy dom && isNothing mN then go (S d) mA (Just d) mP mZ mS mX sc
       else do
         a <- mA
-        let next = go (S d) mA mN
-        if isNothing mP && isSeqMotiveType True fam d a dom then next (Just (d, isErased rig)) mZ mS mX sc else do
+        if isNothing mP && isSeqMotiveType True fam d a dom then go (S d) mA mN (Just (d, isErased rig)) mZ mS mX sc else do
           guard (not (isErased rig))
-          if isNothing mX && maybe False (\n => isSeqFamilyApp fam d a n dom) mN then next mP mZ mS (Just d) sc else do
+          if isNothing mX && maybe False (\n => isSeqFamilyApp fam d a n dom) mN then go (S d) mA mN mP mZ mS (Just d) sc else do
             (p, _) <- mP
-            if isNothing mZ && isSeqMotiveApp d p isSeqZeroTerm (isNilApp d a) dom then next mP (Just d) mS mX sc else do
+            if isNothing mZ && isSeqMotiveApp d p isSeqZeroTerm (isNilApp d a) dom then go (S d) mA mN mP (Just d) mS mX sc else do
               guard (isNothing mS)
               k <- seqClassifyConsMethod fam consCon d a p dom
-              next mP mZ (Just (d, k)) mX sc
+              go (S d) mA mN mP mZ (Just (d, k)) mX sc
     go d (Just aPos) (Just nPos) (Just (pPos, pErased)) (Just zPos) (Just (sPos, kind)) (Just xPos) ret =
       if not (isSeqMotiveApp d pPos (isSeqLocalPos d nPos) (isSeqLocalPos d xPos) ret) then Nothing
       else if not pErased then Just (Left (RejNonErasedMotive fnName))
@@ -641,66 +661,205 @@ export
 certifiedLayout : CertifiedSequence w fam -> SequenceLayout
 certifiedLayout (MkCertifiedSequence l) = l
 
-||| Sole issuer of `CertifiedSequence`: verifies the 2-arg family TCon, both
-||| constructors, owner-scoped eliminator telescope & body, and the
-||| `Prelude.Basics.List` carrier inside the same `CheckedWorld w`.
+-- Structurally peel outer `As` and `Let` bindings on a declaration's type
+-- telescope (total, zero fuel).
+stripPiLets : ClosedTerm -> ClosedTerm
+stripPiLets = go []
+  where
+    go : {0 vs : Scope} -> SubstEnv vs [] -> Term vs -> ClosedTerm
+    go sub (As _ _ _ p) = go sub p
+    go sub (Bind _ _ (Let _ _ val _) sc) = go (instantiateAll sub val :: sub) sc
+    go sub tm = instantiateAll sub tm
+
+seqReturnsMotive : {0 vs : Scope} -> Nat -> Nat -> Term vs -> Bool
+seqReturnsMotive d p (Bind _ _ (Pi {}) sc) = seqReturnsMotive (S d) p sc
+seqReturnsMotive d p t = isSeqMotiveApp d p (const True) (const True) t
+
+seqClaims : {0 vs : Scope} -> Name -> Nat -> List Nat -> Term vs -> Bool
+seqClaims f d as (Bind _ _ (Pi _ _ _ t) sc) =
+  (any (\a => isSeqMotiveType False f d a t) as && seqReturnsMotive (S d) d sc) ||
+  seqClaims f (S d) (if isSeqTypeTerm t then d :: as else as) sc
+seqClaims _ _ _ _ = False
+
+-- Total proof-closure audit matching `Front.Lower.Audit.isProofTermTrusted`.
+-- `PhaseBody` checks termination, covering, strict positivity, and absence of
+-- escape hatches over all body refs; `PhaseSig` checks all referenced types.
+data SeqTrustPhase = PhaseSig | PhaseBody
+data SeqTrustGrade = SeqTrustSig | SeqTrustBody
+
+seqMentions : SeqTrustPhase -> Term vs -> Maybe (NameMap ())
+seqMentions src tm = visit tm (Just NameMap.empty)
+  where
+    visit : {0 xs : Scope} -> Term xs -> Maybe (NameMap ()) -> Maybe (NameMap ())
+    visit (Ref _ _ n) acc = map (NameMap.insert n ()) acc
+    visit (Bind _ _ b sc) acc = foldr visit (visit sc acc) b
+    visit (App _ f a) acc = visit f (visit a acc)
+    visit (As _ _ a t) acc = visit a (visit t acc)
+    visit (TDelayed _ _ t) acc = visit t acc
+    visit (TDelay _ _ ty t) acc = visit ty (visit t acc)
+    visit (TForce _ _ t) acc = visit t acc
+    visit (Meta _ n _ ts) acc = case src of
+      PhaseBody => Nothing
+      PhaseSig  => foldr visit (map (NameMap.insert n ()) acc) ts
+    visit (Erased _ what) acc = case src of
+      PhaseBody => Nothing
+      PhaseSig  => foldr visit acc what
+    visit (Local {}) acc = acc
+    visit (PrimVal {}) acc = acc
+    visit (TType {}) acc = acc
+
+seqTrustedDef : GlobalDef -> Bool
+seqTrustedDef gd = case gd.definition of
+  PMDef {} => case (gd.totality.isCovering, gd.totality.isTerminating, gd.refersToM) of
+    (IsCovering, IsTerminating, Just _) => True
+    _ => False
+  TCon {} => case gd.totality.isTerminating of
+    IsTerminating => True
+    _ => False
+  DCon {} => isTrustedTotal gd
+  Builtin BelieveMe => False
+  Builtin Crash => False
+  Builtin _ => isTrustedTotal gd
+  _ => False
+
+verifySeqProofClosure : {auto c : Ref Ctxt Defs} -> List Name -> Core Bool
+verifySeqProofClosure roots = do
+  defs <- get Ctxt
+  nEntries <- coreLift (readIORef defs.gamma.nextEntry)
+  let bound : Nat = 2 * cast {to = Nat} (max 0 nEntries) + 1
+  walkBody bound roots [] NameMap.empty
+  where
+    walkSig : Nat -> List Name -> NameMap SeqTrustGrade -> Core Bool
+    walkSig _ [] _ = pure True
+    walkSig Z (_ :: _) _ = pure False
+    walkSig (S r) (n :: ns) seen = do
+      fullN <- toFullNames n
+      case NameMap.lookup fullN seen of
+        Just SeqTrustBody => walkSig (S r) ns seen
+        Just SeqTrustSig  => walkSig (S r) ns seen
+        Nothing => do
+          defs <- get Ctxt
+          Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => pure False
+          let deps = refersTo gd
+          False <- pure (gd.isEscapeHatch || any snd deps ||
+                         elem fullN [NS builtinNS (knownUN Kassert_total), NS builtinNS (knownUN Kassert_smaller)])
+            | True => pure False
+          True <- pure (seqTrustedDef gd) | False => pure False
+          Just types <- pure (keys <$> seqMentions PhaseSig gd.type) | Nothing => pure False
+          walkSig r (map fst deps ++ types ++ ns) (NameMap.insert fullN SeqTrustSig seen)
+
+    walkBody : Nat -> List Name -> List Name -> NameMap SeqTrustGrade -> Core Bool
+    walkBody rem [] later seen = walkSig rem later seen
+    walkBody Z (_ :: _) _ _ = pure False
+    walkBody (S r) (n :: ns) later seen = do
+      fullN <- toFullNames n
+      case NameMap.lookup fullN seen of
+        Just SeqTrustBody => walkBody (S r) ns later seen
+        _ => do
+          defs <- get Ctxt
+          Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => pure False
+          let deps = refersTo gd
+          False <- pure (gd.isEscapeHatch || any snd deps ||
+                         elem fullN [NS builtinNS (knownUN Kassert_total), NS builtinNS (knownUN Kassert_smaller)])
+            | True => pure False
+          True <- pure (seqTrustedDef gd) | False => pure False
+          Just types <- pure (keys <$> seqMentions PhaseSig gd.type) | Nothing => pure False
+          walkBody r (map fst deps ++ ns) (types ++ later) (NameMap.insert fullN SeqTrustBody seen)
+
+||| Sole issuer of `CertifiedSequence`: resolves family, constructors, ALL
+||| owner-module eliminator candidates, `Prelude.Basics.List` carrier, and the
+||| full transitive totality/positivity/escape-hatch proof closure strictly
+||| from `(w, fam)`. Zero caller-supplied declarations, terms, or Booleans.
 export
 sealSequenceRep : {auto c : Ref Ctxt Defs} ->
-                  {0 w : CheckedWorld} -> {0 fam : Name} ->
-                  (tgd : GlobalDef) -> (tdecl : Declaration w tgd) ->
-                  (0 sameFam : declarationName tdecl = fam) ->
-                  (zgd : GlobalDef) -> (zdecl : Declaration w zgd) ->
-                  (sgd : GlobalDef) -> (sdecl : Declaration w sgd) ->
-                  (egd : GlobalDef) -> (edecl : Declaration w egd) ->
-                  (lgd : GlobalDef) -> (ldecl : Declaration w lgd) ->
-                  (lnilGd : GlobalDef) -> (lnilDecl : Declaration w lnilGd) ->
-                  (lconsGd : GlobalDef) -> (lconsDecl : Declaration w lconsGd) ->
+                  (w : CheckedWorld) -> (fam : Name) ->
                   Core (Either RepReject (Maybe (CertifiedSequence w fam)))
-sealSequenceRep tgd tdecl _ zgd zdecl sgd sdecl egd edecl lgd ldecl lnilGd lnilDecl lconsGd lconsDecl = do
-  f <- toFullNames (declarationName tdecl)
-  z <- toFullNames (declarationName zdecl)
-  s <- toFullNames (declarationName sdecl)
-  n <- toFullNames (declarationName edecl)
-  lfn <- toFullNames (declarationName ldecl)
-  lnilN <- toFullNames (declarationName lnilDecl)
-  lconsN <- toFullNames (declarationName lconsDecl)
-  TCon 2 _ _ fl [] (Just [rawC0, rawC1]) _ <- pure tgd.definition | _ => pure (Right Nothing)
-  if fl.external || f == seqListN then pure (Right Nothing) else do
-    c0 <- toFullNames rawC0
-    c1 <- toFullNames rawC1
-    True <- pure ((z == c0 && s == c1) || (z == c1 && s == c0)) | False => pure (Left (RejUntrustedFamily f))
-    tTy <- toFullNames tgd.type
-    Bind _ _ (Pi _ _ _ domA) (Bind _ _ (Pi _ _ _ domN) ret) <- pure tTy | _ => pure (Right Nothing)
-    True <- pure (isSeqTypeTerm domA && isSeqNatTy domN && isSeqTypeTerm ret) | False => pure (Right Nothing)
-    DCon zt 1 _ <- pure zgd.definition | _ => pure (Right Nothing)
-    DCon st 4 _ <- pure sgd.definition | _ => pure (Right Nothing)
-    zTy <- toFullNames zgd.type
-    sTy <- toFullNames sgd.type
-    eTy <- toFullNames egd.type
-    True <- pure (seqEmptyCase f zTy) | False => pure (Right Nothing)
-    Just step <- pure (seqStepCase f s sgd.eraseArgs sTy) | Nothing => pure (Right Nothing)
-    (PMDef {}, OwnDefinition) <- pure (egd.definition, egd.belongsTo) | _ => pure (Left (RejBadElimBody n))
-    True <- pure (producerModule edecl == producerModule tdecl) | False => pure (Left (RejNotOwnerScoped n))
-    True <- pure (lfn == seqListN) | False => pure (Left (RejMissingCarrier f))
-    TCon 1 _ _ _ [] (Just [rawLC0, rawLC1]) _ <- pure lgd.definition | _ => pure (Left (RejMissingCarrier f))
-    lc0 <- toFullNames rawLC0
-    lc1 <- toFullNames rawLC1
-    lnilTy <- toFullNames lnilGd.type
-    lconsTy <- toFullNames lconsGd.type
-    True <- pure (zt == 0) | False => pure (Left (RejBadCtorTag z zt 0))
-    True <- pure (st == 1) | False => pure (Left (RejBadCtorTag s st 1))
-    Right shape <- pure step | Left err => pure (Left err)
-    Right sig <- pure (seqClassifyElimTelescope f z shape n eTy) | Left err => pure (Left err)
-    Right () <- seqVerifyElimBody z shape sig egd | Left err => pure (Left err)
-    Right carrier <- pure (verifySeqListCarrier f lgd lnilGd lconsGd lc0 lc1 lnilN lconsN lnilTy lconsTy)
-      | Left err => pure (Left err)
-    pure (Right (Just (MkCertifiedSequence (Realization (producerKey tdecl) n z shape carrier))))
+sealSequenceRep w fam = do
+  f <- toFullNames fam
+  NS ns (UN (Basic _)) <- pure f | _ => pure (Right Nothing)
+  if f == seqListN || isJust (classifyTyConName f) then pure (Right Nothing) else do
+    Just (tgd ** tdecl) <- resolveDeclaration w f | Nothing => pure (Left (RejNotOwnerScoped f))
+    Yes Refl <- pure (decEq (declarationName tdecl) fam) | No _ => pure (Left (RejNotOwnerScoped f))
+    TCon 2 _ _ fl [] (Just [rawC0, rawC1]) _ <- pure tgd.definition | _ => pure (Right Nothing)
+    if fl.external then pure (Right Nothing) else do
+      tTy <- toFullNames (stripPiLets tgd.type)
+      Bind _ _ (Pi _ _ _ domA) (Bind _ _ (Pi _ _ _ domN) ret) <- pure tTy | _ => pure (Right Nothing)
+      True <- pure (isSeqTypeTerm domA && isSeqNatTy domN && isSeqTypeTerm ret) | False => pure (Right Nothing)
+      c0 <- toFullNames rawC0
+      c1 <- toFullNames rawC1
+      Just (gd0 ** d0) <- resolveDeclaration w c0 | Nothing => pure (Left (RejUntrustedFamily f))
+      Just (gd1 ** d1) <- resolveDeclaration w c1 | Nothing => pure (Left (RejUntrustedFamily f))
+      (DCon _ ar0 _, DCon _ ar1 _) <- pure (gd0.definition, gd1.definition) | _ => pure (Right Nothing)
+      let ((zgd ** zdecl), (sgd ** sdecl)) =
+            if ar0 == 1 && ar1 == 4 then ((gd0 ** d0), (gd1 ** d1))
+            else if ar1 == 1 && ar0 == 4 then ((gd1 ** d1), (gd0 ** d0))
+            else ((gd0 ** d0), (gd1 ** d1))
+      (DCon zt 1 _, DCon st 4 _) <- pure (zgd.definition, sgd.definition) | _ => pure (Right Nothing)
+      z <- toFullNames (declarationName zdecl)
+      s <- toFullNames (declarationName sdecl)
+      zTy <- toFullNames (stripPiLets zgd.type)
+      sTy <- toFullNames (stripPiLets sgd.type)
+      True <- pure (seqEmptyCase f zTy) | False => pure (Right Nothing)
+      Just step <- pure (seqStepCase f s sgd.eraseArgs sTy) | Nothing => pure (Right Nothing)
+      -- Method uniqueness check strictly over all declarations of the owning module in `w`.
+      modDecls <- moduleDeclarations w (producerModule tdecl)
+      candidates <- findMethods (producerModule tdecl) ns f modDecls
+      case sortBy (\a, b => contentOrder (fst a) (fst b)) candidates of
+        [] => pure (Right Nothing)
+        ((n1, _) :: (n2, _) :: _) => pure (Left (RejAmbiguousRealization n1 n2))
+        [(en, (egd ** (edecl, eTy)))] => do
+          True <- pure (producerModule edecl == producerModule tdecl) | False => pure (Left (RejNotOwnerScoped en))
+          True <- pure (zt == 0) | False => pure (Left (RejBadCtorTag z zt 0))
+          True <- pure (st == 1) | False => pure (Left (RejBadCtorTag s st 1))
+          Right shape <- pure step | Left err => pure (Left err)
+          Right sig <- pure (seqClassifyElimTelescope f z shape en eTy) | Left err => pure (Left err)
+          Right () <- seqVerifyElimBody z shape sig egd | Left err => pure (Left err)
+          Just (lgd ** ldecl) <- resolveDeclaration w seqListN | Nothing => pure (Left (RejMissingCarrier f))
+          True <- pure (declarationName ldecl == seqListN) | False => pure (Left (RejMissingCarrier f))
+          TCon 1 _ _ _ [] (Just [rawLC0, rawLC1]) _ <- pure lgd.definition | _ => pure (Left (RejMissingCarrier f))
+          lc0 <- toFullNames rawLC0
+          lc1 <- toFullNames rawLC1
+          Just (lgd0 ** ld0) <- resolveDeclaration w lc0 | Nothing => pure (Left (RejMissingCarrier f))
+          Just (lgd1 ** ld1) <- resolveDeclaration w lc1 | Nothing => pure (Left (RejMissingCarrier f))
+          let ((lnilGd ** lnilDecl), (lconsGd ** lconsDecl)) =
+                case (lgd0.definition, lgd1.definition) of
+                  (DCon 0 1 _, DCon 1 3 _) => ((lgd0 ** ld0), (lgd1 ** ld1))
+                  _ => ((lgd1 ** ld1), (lgd0 ** ld0))
+          lnilN <- toFullNames (declarationName lnilDecl)
+          lconsN <- toFullNames (declarationName lconsDecl)
+          lnilTy <- toFullNames (stripPiLets lnilGd.type)
+          lconsTy <- toFullNames (stripPiLets lconsGd.type)
+          Right carrier <- pure (verifySeqListCarrier f lgd lnilGd lconsGd lc0 lc1 lnilN lconsN lnilTy lconsTy)
+            | Left err => pure (Left err)
+          True <- verifySeqProofClosure [f, z, s, seqListN, carrier.carrierNil, carrier.carrierCons.ctorName, en]
+            | False => pure (Left (RejUntrustedFamily f))
+          pure (Right (Just (MkCertifiedSequence (Realization (producerKey tdecl) en z shape carrier))))
+  where
+    findMethods : ModuleIdent -> Namespace -> Name -> List (gd : GlobalDef ** Declaration w gd) ->
+                  Core (List (Name, (gd : GlobalDef ** (Declaration w gd, ClosedTerm))))
+    findMethods _ _ _ [] = pure []
+    findMethods ownerMod ns f ((gd ** edecl) :: rest) = do
+      en <- toFullNames (declarationName edecl)
+      tl <- findMethods ownerMod ns f rest
+      case en of
+        NS _ (UN (Basic _)) =>
+          if producerModule edecl == ownerMod
+            then case (gd.definition, gd.belongsTo) of
+              (PMDef {}, OwnDefinition) => do
+                eTy <- toFullNames (stripPiLets gd.type)
+                pure (if seqClaims f 0 [] eTy then (en, (gd ** (edecl, eTy))) :: tl else tl)
+              _ => pure tl
+            else pure tl
+        _ => pure tl
 
 export
-checkCrossing : {auto c : Ref Ctxt Defs} -> (gd : GlobalDef) -> Declaration w gd ->
-                (actuals : List (Term vs)) -> Name -> SequenceLayout -> BoundaryDirection ->
+checkCrossing : {auto c : Ref Ctxt Defs} -> {0 w : CheckedWorld} -> {0 fam : Name} ->
+                (gd : GlobalDef) -> Declaration w gd ->
+                (actuals : List (Term vs)) -> (family : Name) -> (0 sameFam : family = fam) ->
+                CertifiedSequence w fam -> BoundaryDirection ->
                 Core (Maybe (Crossing w gd actuals))
-checkCrossing gd decl actuals family spec dir = do
+checkCrossing gd decl actuals family _ cert dir = do
+  let spec = certifiedLayout cert
   PMDef _ xs body <- pure gd.definition | _ => pure Nothing
   fn <- toFullNames (declarationName decl)
   let run : {0 src,dst : Nat} -> Name -> ConsShape src -> Name -> ConsShape dst -> Core (Either () ())

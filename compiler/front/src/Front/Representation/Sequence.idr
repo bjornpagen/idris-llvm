@@ -1,10 +1,9 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| A resolved sequence declaration licenses one physical List layout. Each
-||| forward still requires a saturated use of a verified conversion.
+||| Thin consumer over the single sealed `Front.Builder.sealSequenceRep`
+||| issuer. Zero duplicated family, eliminator, carrier, or trust validation.
 module Front.Representation.Sequence
 
-import Algebra
 import Core.Context
 import Core.Core
 import Core.Env
@@ -18,7 +17,6 @@ import Core.TT.Binder
 import Core.TT.Term
 import Data.List
 import Data.Maybe
-import Decidable.Equality
 import Front.Builder
 import Front.Diag
 import Front.Lower.Audit
@@ -50,40 +48,22 @@ refuseSequenceRep fc rej =
 
 %default covering
 
--- A method or result must return an instantiation of the motive. Merely
--- accepting a predicate as an input claims nothing. Only count definitions
--- owned by the family's own producer module.
-methods : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
-          {auto ls : Ref LSt (LowerState world)} ->
-          ModuleIdent -> Namespace -> Name ->
-          Core (List (Name, (gd : GlobalDef ** Declaration world gd)))
-methods ownerMod ns f = do
-  defs <- get Ctxt
-  flip mapMaybeM (sortBy contentOrder (foldlNames own [] defs.gamma.resolvedAs)) $ \n => do
-    Just (Right (gd ** owner)) <- resolveBindW n | _ => pure Nothing
-    let True = producerModule owner == ownerMod | False => pure Nothing
-    (PMDef {}, OwnDefinition) <- pure (gd.definition, gd.belongsTo) | _ => pure Nothing
-    ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
-    pure (toMaybe (claims 0 [] ty) (n, (gd ** owner)))
-  where
-    own : List Name -> Name -> Int -> List Name
-    own acc n@(NS owner (UN (Basic _))) _ = if owner == ns then n :: acc else acc
-    own acc _ _ = acc
+-- Populate `Unchecked` termination/positivity flags in `defs.gamma` prior to
+-- calling the sole `Front.Builder.sealSequenceRep` issuer. Passes zero Booleans
+-- or evidence into the seal.
+settleUncheckedClosure : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
+                         {auto ls : Ref LSt (LowerState world)} -> Name -> Core ()
+settleUncheckedClosure f = do
+  Just (tgd ** tdecl) <- resolveDeclW f | Nothing => pure ()
+  TCon 2 _ _ fl [] (Just [c0, c1]) _ <- pure tgd.definition | _ => pure ()
+  True <- pure (not fl.external) | False => pure ()
+  st <- get LSt
+  modDecls <- case st.worldEq of Refl => moduleDeclarations st.checkedWorld (producerModule tdecl)
+  let modNames = map (\(gd ** d) => declarationName d) modDecls
+  traverse_ (\nm => ignore (isProofTermTrusted (Ref EmptyFC Func nm))) (f :: c0 :: c1 :: listN :: modNames)
 
-    returnsMotive : {0 vs : Scope} -> Nat -> Nat -> Term vs -> Bool
-    returnsMotive d p (Bind _ _ (Pi {}) sc) = returnsMotive (S d) p sc
-    returnsMotive d p t = isSeqMotiveApp d p (const True) (const True) t
-
-    claims : {0 vs : Scope} -> Nat -> List Nat -> Term vs -> Bool
-    claims d as (Bind _ _ (Pi _ _ _ t) sc) =
-      (any (\a => isSeqMotiveType False f d a t) as && returnsMotive (S d) d sc) ||
-      claims (S d) (if isSeqTypeTerm t then d :: as else as) sc
-    claims _ _ _ = False
-
-||| Discover and seal a `CertifiedSequence world fam` when `raw` is a
-||| module-owned indexed sequence family with a unique trusted eliminator and
-||| verified `Prelude.Basics.List` carrier. Unrelated ordinary families return
-||| `Right Nothing`.
+||| Discover and cache a `CertifiedSequence world fam` strictly via the sole
+||| sealed issuer `Front.Builder.sealSequenceRep`.
 export
 discoverSequenceCert : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
                        {auto ls : Ref LSt (LowerState world)} ->
@@ -95,65 +75,24 @@ discoverSequenceCert raw = do
     Just NoSeqRep         => pure (Right Nothing)
     Just (HasSeqRep cert) => pure (Right (Just cert))
     Nothing => do
-      res <- discoverUncached f
-      case res of
-        Right Nothing     => update LSt { seqCache $= NameMap.insert f NoSeqRep }
-        Right (Just cert) => update LSt { seqCache $= NameMap.insert f (HasSeqRep cert) }
-        Left _            => pure ()
-      pure res
-  where
-    discoverUncached : Name -> Core (Either RepReject (Maybe (fam : Name ** CertifiedSequence world fam)))
-    discoverUncached f = do
-      NS ns (UN (Basic _)) <- pure f | _ => pure (Right Nothing)
       fam <- family f
-      let Nothing = fam.kind | Just _ => pure (Right Nothing)
-      if f == listN then pure (Right Nothing) else do
-        Just (tgd ** tdecl) <- resolveDeclW f | Nothing => pure (Left (RejNotOwnerScoped f))
-        TCon 2 _ _ fl [] (Just [c0, c1]) _ <- pure tgd.definition | _ => pure (Right Nothing)
-        True <- pure (not fl.external) | False => pure (Right Nothing)
-        tTy <- unfoldPiSpine Env.empty tgd.type >>= toFullNames
-        Bind _ _ (Pi _ _ _ domA) (Bind _ _ (Pi _ _ _ domN) ret) <- pure tTy
-          | _ => pure (Right Nothing)
-        True <- pure (isSeqTypeTerm domA && isSeqNatTy domN && isSeqTypeTerm ret)
-          | False => pure (Right Nothing)
-        Just (gd0 ** d0) <- resolveDeclW c0 | Nothing => pure (Left (RejUntrustedFamily f))
-        Just (gd1 ** d1) <- resolveDeclW c1 | Nothing => pure (Left (RejUntrustedFamily f))
-        (DCon _ ar0 _, DCon _ ar1 _) <- pure (gd0.definition, gd1.definition)
-          | _ => pure (Right Nothing)
-        ((zgd ** zdecl), (sgd ** sdecl)) <- pure $
-          if ar0 == 1 && ar1 == 4 then ((gd0 ** d0), (gd1 ** d1))
-          else if ar1 == 1 && ar0 == 4 then ((gd1 ** d1), (gd0 ** d0))
-          else ((gd0 ** d0), (gd1 ** d1))
-        case (zgd.definition, sgd.definition) of
-          (DCon _ 1 _, DCon _ 4 _) => do
-            [(en, (egd ** edecl))] <- methods (producerModule tdecl) ns f
-              | [] => pure (Right Nothing)
-              | ((n, _) :: (m, _) :: _) => pure (Left (RejAmbiguousRealization n m))
-            True <- pure (producerModule edecl == producerModule tdecl)
-              | False => pure (Left (RejNotOwnerScoped en))
-            Just (lgd ** ldecl) <- resolveDeclW listN | Nothing => pure (Left (RejMissingCarrier f))
-            TCon 1 _ _ _ [] (Just [lc0, lc1]) _ <- pure lgd.definition
-              | _ => pure (Left (RejMissingCarrier f))
-            Just (lgd0 ** ld0) <- resolveDeclW lc0 | Nothing => pure (Left (RejMissingCarrier f))
-            Just (lgd1 ** ld1) <- resolveDeclW lc1 | Nothing => pure (Left (RejMissingCarrier f))
-            ((lnilGd ** lnilDecl), (lconsGd ** lconsDecl)) <- pure $
-              case (lgd0.definition, lgd1.definition) of
-                (DCon 0 1 _, DCon 1 3 _) => ((lgd0 ** ld0), (lgd1 ** ld1))
-                _ => ((lgd1 ** ld1), (lgd0 ** ld0))
-            case decEq (declarationName tdecl) f of
-              No _ => pure (Left (RejNotOwnerScoped f))
-              Yes sameFam => do
-                Right (Just cert) <- sealSequenceRep tgd tdecl sameFam zgd zdecl sgd sdecl egd edecl lgd ldecl lnilGd lnilDecl lconsGd lconsDecl
-                  | Left err => pure (Left err)
-                  | Right Nothing => pure (Right Nothing)
-                let layout = certifiedLayout cert
-                zN <- toFullNames (declarationName zdecl)
-                sN <- toFullNames (declarationName sdecl)
-                True <- allM (isProofTermTrusted . Ref EmptyFC Func)
-                          [f, zN, sN, listN, layout.carrier.carrierNil, layout.carrier.carrierCons.ctorName, en]
-                  | False => pure (Left (RejUntrustedFamily f))
-                pure (Right (Just (f ** cert)))
-          _ => pure (Right Nothing)
+      case fam.kind of
+        Just _  => do
+          update LSt { seqCache $= NameMap.insert f NoSeqRep }
+          pure (Right Nothing)
+        Nothing => do
+          settleUncheckedClosure f
+          st1 <- get LSt
+          res <- case st1.worldEq of
+            Refl => sealSequenceRep st1.checkedWorld f
+          case res of
+            Right Nothing     => do
+              update LSt { seqCache $= NameMap.insert f NoSeqRep }
+              pure (Right Nothing)
+            Right (Just cert) => do
+              update LSt { seqCache $= NameMap.insert f (HasSeqRep (f ** cert)) }
+              pure (Right (Just (f ** cert)))
+            Left err => pure (Left err)
 
 -- The outer sum and every nested element use the same saturation decision.
 export
@@ -230,8 +169,8 @@ placeCtor info src (Just (Project _ name tag mask)) = do
 export
 tryCarrierIdentityCall : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
                          {auto ls : Ref LSt (LowerState world)} ->
-                         (gd : GlobalDef) -> Declaration w gd -> (args : List (Term vs)) ->
-                         Core (Either RepReject (Maybe (Crossing w gd args)))
+                         (gd : GlobalDef) -> Declaration world gd -> (args : List (Term vs)) ->
+                         Core (Either RepReject (Maybe (Crossing world gd args)))
 tryCarrierIdentityCall gd decl args = do
   PMDef _ xs _ <- pure gd.definition | _ => pure (Right Nothing)
   let ar = length xs
@@ -241,8 +180,7 @@ tryCarrierIdentityCall gd decl args = do
   Right (Just (certFam ** cert)) <- discoverSequenceCert famName
     | Left rejection => pure (Left rejection)
     | Right Nothing => pure (Right Nothing)
-  let layout = certifiedLayout cert
-  Just law <- checkCrossing gd decl args certFam layout dir | Nothing => pure (Right Nothing)
+  Just law <- checkCrossing gd decl args certFam Refl cert dir | Nothing => pure (Right Nothing)
   False <- pure (NatSet.elem (operandIndex dir) gd.eraseArgs) | True => pure (Left (RejOwnershipMismatch (declarationName decl)))
   True <- isProofTermTrusted (Ref EmptyFC Func (declarationName decl))
     | False => pure (Left (RejUntrustedFamily certFam))

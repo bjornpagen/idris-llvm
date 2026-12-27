@@ -792,7 +792,7 @@ finishCallDest m callFc fnInfo aUids expRet b1 = case tailCompat m b1 fnInfo.ret
     map (liftCallOut m) <$> coerceUnionVal callFc rUid fnInfo.retTy expRet b2
 
 export
-lowerHookAtDest : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> SourceCall -> List (Term vars) ->
+lowerHookAtDest : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> SourceCall world -> List (Term vars) ->
                   LocalEnv vars -> Ty -> FnBuilder -> LowerM (CallOut m)
 lowerHookAtDest m cb fc call args lenv expTy b0 = do
   let Just (FnHook hook) = knownCall call | _ => failE (ErrInternal (show call.callee.fullname) Misfit)
@@ -879,7 +879,7 @@ ioResult word tys raw = do
 -- Only bypass construction of a fresh primitive closure when exactly
 -- its linear World remains. No already executed result qualifies.
 export
-primitiveAction : {auto c : Ref Ctxt Defs} -> SourceCall -> Nat -> Core Bool
+primitiveAction : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} -> SourceCall world -> Nat -> Core Bool
 primitiveAction call count = do
   let Just (FnHook hook) = knownCall call | _ => pure False
   if isDirectPrimIOHook hook then remaining count call.callee.type else pure False
@@ -898,8 +898,8 @@ ioSignature word tys ret raw = do
 
 -- Never adapt an arbitrary action by its type. Only a direct primitive
 -- application under the checked coercion wrapper can end in EXIT.
-exitOperand : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> SourceCall -> LocalEnv vars ->
-              List (Term vars) -> Core (Maybe (FC, SourceCall, Term vars))
+exitOperand : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt (LowerState world)} -> SourceCall world -> LocalEnv vars ->
+              List (Term vars) -> Core (Maybe (FC, SourceCall world, Term vars))
 exitOperand wrapper env [target, source, App loc (Ref _ Func prim) code] = do
   Just call <- fileCall !(toFullNames prim) | _ => pure Nothing
   let Just (FnHook HookExit) = knownCall call | _ => pure Nothing
@@ -938,7 +938,7 @@ rustArgs loc _ _ _ =
   Left (refuseAt RefForeign loc "unexpected Rust operand count" "use the declared import arity")
 
 export
-lowerForeign : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> SourceCall -> List (Term vars) -> LocalEnv vars ->
+lowerForeign : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> SourceCall world -> List (Term vars) -> LocalEnv vars ->
                Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
 lowerForeign cb fc call args lenv expTy b = case (call.callee.definition, call.selection) of
   (ExternDef arity, Just (Element (ImportLeaf leaf) licensed)) => do
@@ -1039,7 +1039,7 @@ unfoldStaticBind fc gdef rtTerms callArgs extraArgs lenv = do
       pure (Just (if isBind then foldl (App fc) (Ref fc Func bindN) (map (weakenClosed lenv) preArgs ++ [act, k]) else ordTm))
     _ => pure (Just ordTm)
 
-lowerMonoCall : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> SourceCall ->
+lowerMonoCall : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> SourceCall world ->
                 List (Term vars) -> List (Term vars) -> Params -> List RtArg ->
                 LocalEnv vars -> Ty -> FnBuilder -> LowerM (CallOut m)
 lowerMonoCall m cb fc call callArgs extraArgs params rtTerms lenv expTy b0 =
@@ -1068,7 +1068,7 @@ lowerMonoCall m cb fc call callArgs extraArgs params rtTerms lenv expTy b0 =
 
 ||| Post-partition ordinary PMDef lowering shared by over-app and `lowerExecMode` fallbacks.
 export
-lowerPartitionedPm : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> SourceCall ->
+lowerPartitionedPm : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> SourceCall world ->
                      List (Term vars) -> List (Term vars) ->
                      Params -> List RtArg -> LocalEnv vars -> Ty ->
                      FnBuilder -> LowerM (UOpId, FnBuilder)
@@ -1124,7 +1124,7 @@ lowerPassage m cb fc fn path args extra env target b = do
 ||| Single resolved function-application lowerer shared by expression (`DestExpr`)
 ||| and tail (`DestTail`) lowering.
 export
-lowerResolvedFuncApp : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> FC -> SourceCall ->
+lowerResolvedFuncApp : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> FC -> SourceCall world ->
                        List (Term vars) -> LocalEnv vars -> Ty -> FnBuilder -> LowerM (CallOut m)
 lowerResolvedFuncApp m cb callFc refFc call args lenv expTy b0 = do
   st <- get LSt

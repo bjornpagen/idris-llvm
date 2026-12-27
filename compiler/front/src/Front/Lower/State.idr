@@ -451,7 +451,9 @@ public export
 data ProofTrust = BodyTrusted | SignatureTrusted | BodyRejected
 
 public export
-data SeqCache (0 w : CheckedWorld) = NoSeqRep | HasSeqRep (fam : Name ** CertifiedSequence w fam)
+data SeqCache : (0 w : CheckedWorld) -> Type where
+  NoSeqRep  : SeqCache w
+  HasSeqRep : (fam : Name ** CertifiedSequence w fam) -> SeqCache w
 
 public export
 record LowerState (0 world : CheckedWorld) where
@@ -562,13 +564,12 @@ public export
 data LSt : Type where
 
 public export
-record SourceCall where
+record SourceCall (0 world : CheckedWorld) where
   constructor OnFile
-  0 checked : CheckedWorld
   callee : GlobalDef
-  origin : Declaration checked callee
+  origin : Declaration world callee
   registry : RustRegistry
-  0 catalog : Providers KnownFn checked registry
+  0 catalog : Providers KnownFn world registry
   selection : Maybe (Subset (Provider KnownFn) (Granted catalog origin))
 
 export
@@ -588,21 +589,21 @@ resolveBindW nm = do
   case st.worldEq of Refl => resolveBinding st.checkedWorld nm
 
 export
-resolveCall : {0 world : CheckedWorld} -> LowerState world -> Name -> Core (Maybe (Either (n : Nat ** PrimFn n) SourceCall))
+resolveCall : {0 world : CheckedWorld} -> LowerState world -> Name -> Core (Maybe (Either (n : Nat ** PrimFn n) (SourceCall world)))
 resolveCall st name = do
   Just (Right (gd ** d)) <- (case st.worldEq of Refl => resolveBinding st.checkedWorld name)
     | Just (Left op) => pure (Just (Left op))
     | Nothing => pure Nothing
-  pure (Just (Right (OnFile world gd d st.rustImports st.providers (provider st.providers gd d))))
+  pure (Just (Right (OnFile gd d st.rustImports st.providers (provider st.providers gd d))))
 
 export
-fileCall : {0 world : CheckedWorld} -> {auto ls : Ref LSt (LowerState world)} -> Name -> Core (Maybe SourceCall)
+fileCall : {0 world : CheckedWorld} -> {auto ls : Ref LSt (LowerState world)} -> Name -> Core (Maybe (SourceCall world))
 fileCall name = do
   Just (Right call) <- resolveCall !(get LSt) name | _ => pure Nothing
   pure (Just call)
 
 export
-knownCall : SourceCall -> Maybe KnownFn
+knownCall : {0 world : CheckedWorld} -> SourceCall world -> Maybe KnownFn
 knownCall call = do
   Element (LibraryHook meaning) _ <- call.selection | _ => Nothing
   Just meaning
@@ -643,8 +644,8 @@ LowerM {world} a = {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
 public export
 record LowerCallbacks (0 world : CheckedWorld) where
   constructor MkCallbacks
-  cbEnsureFn    : {0 vs : Scope} -> FC -> SourceCall -> Params -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
-  cbEnsureFnIO  : {0 vs : Scope} -> FC -> SourceCall -> Params -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
+  cbEnsureFn    : {0 vs : Scope} -> FC -> SourceCall world -> Params -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
+  cbEnsureFnIO  : {0 vs : Scope} -> FC -> SourceCall world -> Params -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
   cbLowerExpr   : {0 vars : Scope} -> FC -> (env : LocalEnv vars) -> (tm : Term vars) -> (ty : Ty) ->
                   (b0 : FnBuilder) ->
                   LowerM (res : (UOpId, FnBuilder) ** LoweredTerm world env (TargetReturn ty) tm b0 DestExpr res)
@@ -654,7 +655,7 @@ record LowerCallbacks (0 world : CheckedWorld) where
   cbLowerExecIO : {0 vars : Scope} -> FC -> (env : LocalEnv vars) -> (tm : Term vars) -> (ty : Ty) ->
                   (b0 : FnBuilder) ->
                   LowerM (res : (UOpId, FnBuilder) ** LoweredTerm world env (TargetIOReturn ty) tm b0 DestExpr res)
-  cbLowerInlineIO : {0 vars : Scope} -> FC -> LocalEnv vars -> SourceCall -> List (Term vars) ->
+  cbLowerInlineIO : {0 vars : Scope} -> FC -> LocalEnv vars -> SourceCall world -> List (Term vars) ->
                     Nat -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
   cbTryRewriteExpr : {0 vars : Scope} -> FC -> Name -> List (Term vars) -> List StaticArg ->
                      LocalEnv vars -> List UOpId -> Ty -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))

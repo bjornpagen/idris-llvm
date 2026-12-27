@@ -687,7 +687,7 @@ mutual
       fallback : Core (Either FrontErr (CallOut m))
       fallback = lowerExecFallback m cb fc lenv tm innerTy b0
 
-      execViaPartitioned : FC -> SourceCall -> List (Term vars) -> List (Term vars) ->
+      execViaPartitioned : FC -> SourceCall world -> List (Term vars) -> List (Term vars) ->
                            Params -> List RtArg -> Core (Either FrontErr (CallOut m))
       execViaPartitioned loc call callArgs extraArgs params rtTerms =
         runActionClos m loc innerTy (\ty => lowerPartitionedPm cb loc call callArgs extraArgs params rtTerms lenv ty b0)
@@ -787,7 +787,7 @@ mutual
   ||| Preserves eager `io_pure`/`pureST` evaluation, syntactic-value `act` deferral,
   ||| and strict CBV for all non-value operands before closure creation.
   public export
-  lowerInlineIOValue : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> SourceCall -> List (Term vars) ->
+  lowerInlineIOValue : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> SourceCall world -> List (Term vars) ->
                        Nat -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
   lowerInlineIOValue cb fc lenv call args cid b0 =
     bindL (requireClosHandle fc cid) $ \h =>
