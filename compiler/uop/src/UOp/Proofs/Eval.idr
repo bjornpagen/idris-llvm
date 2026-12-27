@@ -50,16 +50,6 @@ eqNatTrue (S a) (S b) eq = cong S (eqNatTrue a b eq)
 eqNatTrue Z (S _) eq = absurd eq
 eqNatTrue (S _) Z eq = absurd eq
 
-0 eqNatReflLocal : (n : Nat) -> (n == n) = True
-eqNatReflLocal Z = Refl
-eqNatReflLocal (S n) = eqNatReflLocal n
-
-0 neqNatFalse : (a, b : Nat) -> Not (a = b) -> (a == b) = False
-neqNatFalse Z Z neq = void (neq Refl)
-neqNatFalse Z (S _) _ = Refl
-neqNatFalse (S _) Z _ = Refl
-neqNatFalse (S a) (S b) neq = neqNatFalse a b (\p => neq (cong S p))
-
 0 ltNotEq : (a, b : Nat) -> (a < b) = True -> (a == b) = False
 ltNotEq Z Z lt = absurd lt
 ltNotEq Z (S _) _ = Refl
@@ -206,11 +196,6 @@ FoOk False _   _    = ()
 foNil {fo = False} _  = ()
 foNil {fo = True}  wk = (Refl, wk Refl)
 
-0 foMap : {0 fo : Bool} -> {0 fns : List FnGraph} -> {0 w1, w2 : Type} ->
-          (0 f : w1 -> w2) -> FoOk fo fns w1 -> FoOk fo fns w2
-foMap {fo = False} _ _       = ()
-foMap {fo = True}  f (e, w1) = (e, f w1)
-
 0 foApp : {0 fo : Bool} -> {0 xs, ys : List FnGraph} -> {0 w1, w2, w3 : Type} ->
           FoOk fo xs w1 -> FoOk fo ys w2 -> (0 f : w1 -> w2 -> w3) -> FoOk fo (xs ++ ys) w3
 foApp {fo = False} _ _ _ = ()
@@ -232,10 +217,13 @@ mutual
   validValLive {fo} (_ ** VBig _)           _  = (Refl, foNil {fo} (\_ => Refl))
   validValLive {fo} (_ ** VStr _)           _  = (Refl, foNil {fo} (\_ => Refl))
   validValLive {fo} (_ ** VBuilder _)       _  = (Refl, foNil {fo} (\_ => Refl))
-  validValLive {fo} (_ ** VPlain sid cid vs)    ok =
-    let (vOk, rest) = splitAnd {a = validVals fo sums plain hp vs} ok
-        (lv, fk) = validValsLive {fo} {hp} vs vOk
-    in (lv, foMap {fo} (\w => mkAnd w rest) fk)
+  validValLive {fo = False} (_ ** VPlain _ _ vs) ok =
+    (fst (validValsLive {fo = False} {hp} vs (fst (splitAnd ok))), ())
+  validValLive {fo = True} (_ ** VPlain _ _ vs) ok with (validVals True sums plain hp vs) proof eq
+    _ | False = absurd ok
+    _ | True  =
+      let (lv, (fnNil, wv)) = validValsLive {fo = True} {hp} vs eq
+      in (lv, (fnNil, mkAnd wv ok))
   validValLive {fo} (_ ** VCell _)          ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
   validValLive {fo} (_ ** VArray OfArray _) ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
   validValLive {fo} (_ ** VArray OfShared _) ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
@@ -272,10 +260,14 @@ validFieldsLive {fo} (_ :: ts) (Whole v :: fs) ok =
       (lh, fh) = validValLive {fo} {hp} v hv
       (lt, ft) = validFieldsLive {fo} {hp} ts fs tOk
   in (mkAnd lh lt, foApp {fo} fh ft (\wv, wf => mkAnd (mkAnd wv ht) wf))
-validFieldsLive {fo} (t :: ts) (Open a :: fs) ok =
-  let (hOk, tOk) = splitAnd {a = validField fo sums plain hp t (Open a)} ok
-      (lt, ft) = validFieldsLive {fo} {hp} ts fs tOk
-  in (mkAnd (addrMatchesAlive hOk) lt, foMap {fo} (mkAnd hOk) ft)
+validFieldsLive {fo = False} (_ :: ts) (Open _ :: fs) ok =
+  let (hOk, tOk) = splitAnd ok
+  in (mkAnd (addrMatchesAlive hOk) (fst (validFieldsLive {fo = False} {hp} ts fs tOk)), ())
+validFieldsLive {fo = True} (t :: ts) (Open a :: fs) ok with (validField False sums plain hp t (Open a)) proof eq
+  _ | False = absurd (rewrite eq in ok)
+  _ | True  =
+    let (lt, (fnNil, wf)) = validFieldsLive {fo = True} {hp} ts fs (rewrite eq in ok)
+    in (mkAnd (addrMatchesAlive eq) lt, (fnNil, mkAnd eq wf))
 validFieldsLive [] (_ :: _) ok = absurd ok
 validFieldsLive (_ :: _) [] ok = absurd ok
 
@@ -697,24 +689,24 @@ export
                        {0 k0 : Kind} ->
                        HeapEquiv (presentAddrRel h) h ({ next $= S, objects $= ((h.next, (k0 ** Dead)) ::) } h)
 heapEquivFreshDead (MkHeap next objs cafs frames tr al rc unc) cl clT keys {k0} =
-  let h = MkHeap next objs cafs frames tr al rc unc
-      he = heapEquivRefl h cl clT
+  let he = heapEquivRefl (MkHeap next objs cafs frames tr al rc unc) cl clT
       0 below = fst (splitAnd keys)
       0 checkRight : {0 k : Kind} -> (b : Addr k) -> (s : State k) ->
                      stateAt b (MkHeap (S next) ((next, (k0 ** Dead)) :: objs) cafs frames tr al rc unc) = Right s ->
-                     held s = True -> (a : Addr k ** (a = b, addrPresent a h = True))
-      checkRight {k} b s eB hd = case decEq b.number next of
-        Yes eq =>
-          let 0 eHead = trans (sym (rowAtFreshEq b next Dead objs (rewrite eq in eqNatReflLocal next))) eB
+                     held s = True -> (a : Addr k ** (a = b, addrPresent a (MkHeap next objs cafs frames tr al rc unc) = True))
+      checkRight {k} b s eB hd with (b.number == next) proof eq
+        _ | True =
+          let 0 eHead = trans (sym (rowAtFreshEq b next Dead objs eq)) eB
               0 (Refl ** sEq) = headRowEq (sameKind k0 k) eHead
           in absurd (replace {p = \x => held x = True} (sym sEq) hd)
-        No neq =>
-          let 0 eOld = trans (sym (rowAtFreshNeq b next Dead objs (neqNatFalse b.number next neq))) eB
+        _ | False =
+          let 0 eOld = trans (sym (rowAtFreshNeq b next Dead objs eq)) eB
           in (b ** (Refl, aliveImpliesPresent {h = MkHeap next objs cafs frames tr al rc unc} (heldImpliesAlive {h = MkHeap next objs cafs frames tr al rc unc} eOld hd)))
   in MkHeapEquiv he.func he.inj he.traceEq Refl Refl
-       (\r => let (s1 ** s2 ** (eA, eB, st)) = he.objsOk r
-                  0 neq = ltNotEq _ next (elemKeyLt below (rowAtToElem objs eA))
-              in (s1 ** s2 ** (eA, trans (rowAtFreshNeq _ next Dead objs neq) eB, st)))
+       (\r@(eq, _) => case eq of
+         Refl => let (s1 ** s2 ** (eA, eB, st)) = he.objsOk r
+                     0 neq = ltNotEq _ next (elemKeyLt below (rowAtToElem objs eA))
+                 in (s1 ** s2 ** (eA, trans (rowAtFreshNeq _ next Dead objs neq) eB, st)))
        he.leftCov
        (\eB, hd => checkRight _ _ eB hd)
 
