@@ -6,6 +6,7 @@ module Front.Lower.Tail
 
 import Algebra
 import Libraries.Data.IntMap
+import Libraries.Data.List.SizeOf
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import Core.Case.CaseTree
@@ -704,7 +705,7 @@ mutual
         DestExpr => case (unwrapDelayedArg t, unwrapDelayedArg f) of
           (Just ti, Just fi) =>
             bindL (lowerExpr cb ifc lenv c TBool b0) $ \(cUid, b1) =>
-              execTwoArm DestExpr ifc lenv cUid TBool innerTy ti fi
+              execTwoArm ifc lenv cUid TBool innerTy ti fi
                 (\fnInfo, cP, capParams, hb0, initEq, hEnv, sT, sF =>
                   bindL (cb.cbLowerTail ifc hEnv sT (TargetIOReturn innerTy) (enterArm hb0)) $ \(tEnd ** tOk) =>
                   case checkE (finishSubRegion tEnd) of
@@ -976,13 +977,13 @@ mutual
               pure (emitCall (fcToLoc fc) fnInfo (scrutUid :: map fst captured) b0)
       go fnInfo _ _ _ _ = failE (ErrInternal fnInfo.mangledName Misfit)
 
-  execTwoArm : {0 world : CheckedWorld} -> (m : CallDest) -> FC -> LocalEnv vars -> UOpId -> Ty -> Ty -> Term vars -> Term vars ->
+  execTwoArm : {0 world : CheckedWorld} -> FC -> LocalEnv vars -> UOpId -> Ty -> Ty -> Term vars -> Term vars ->
                ((fnInfo : FnInfo) -> (scrutP : UOpId) -> (capParams : List UOpId) -> (hb0 : FnBuilder) ->
                 (0 initEq : initFnBuilder fnInfo = (scrutP :: capParams, hb0)) ->
                 LocalEnv vars -> Term vars -> Term vars ->
                 Core (Either FrontErr (CertifiedBranchEnd world fnInfo))) ->
-               FnBuilder -> LowerM {world} (CallOut m)
-  execTwoArm DestExpr fc lenv u scrutTy innerTy a b build b1 = do
+               FnBuilder -> LowerM {world} (UOpId, FnBuilder)
+  execTwoArm fc lenv u scrutTy innerTy a b build b1 = do
     sa <- prepareStatic lenv a
     sb <- prepareStatic lenv b
     emitExecBranchHelper fc lenv (NatSet.union (freeIndicesSet 0 sa) (freeIndicesSet 0 sb)) u scrutTy innerTy
@@ -996,7 +997,7 @@ mutual
       emitTwoCtorSwitch cb fc mLeft c1 t1 aIn bIn u lenv (TargetIOReturn innerTy) b1
   lowerTwoCtorMode DestExpr isEither cb fc fullN preArgs aLazy bLazy scrutTm lenv innerTy b0 fallbackAct =
     matchTwoCtorControl isEither cb fc fullN preArgs aLazy bLazy scrutTm lenv b0 fallbackAct $ \sid, mLeft, c1, t1, aIn, bIn, u, b1 =>
-      execTwoArm DestExpr fc lenv u (TSum sid) innerTy aIn bIn
+      execTwoArm fc lenv u (TSum sid) innerTy aIn bIn
         (\fnInfo, p, capParams, hb, initEq, env, sA, sB =>
           emitTwoCtorSwitchCertified cb fc mLeft c1 t1 sA sB fnInfo p capParams initEq env innerTy hb) b1
 
