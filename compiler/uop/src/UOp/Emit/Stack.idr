@@ -511,12 +511,6 @@ verifyPostPassWireRoots ops rootFns = do
   verifyExportOrder ops rootFns
   pairExactRoots ops rootFns
 
-wasmClosureToCompileError : WasmRootClosureError -> CompileError
-wasmClosureToCompileError (WasmMissingRootFn fid)     = lost (ErrMissingFunction fid)
-wasmClosureToCompileError (WasmMissingRootSum _ sid) = lost (ErrOpenType (TSum sid))
-wasmClosureToCompileError (WasmMissingNestedSum _ s) = lost (ErrOpenType (TSum s))
-wasmClosureToCompileError (WasmVisitOutOfBounds sid) = lost (ErrOpenType (TSum sid))
-
 planStack : (src : SourceGraph hw imports) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
             (order : SumOrder (emissionLayouts image.result)) ->
             ShardPlan (emissionModule image.result) (emissionLayouts image.result) ->
@@ -554,11 +548,10 @@ planStack src opts image order plan = runST (\s => do
             defs = libraryDefs lib
         Right rootFns <- lookupRootsST fns ids | Left e => pure (Left e)
         Right bound <- pure (verifyPostPassWireRoots ops rootFns) | Left e => pure (Left (WasmContract e))
-        -- Reuse the Wasm root closure computed once at layout selection (HQ 16:42 UTC).
-        case (lays.image, lays.wasmClosureErr) of
-          (_, Just we)              => pure (Left (wasmClosureToCompileError we))
-          (ProgramImage, Nothing)   => pure (Left WrongImage)
-          (LibraryImage _, Nothing) => do
+        -- Reuse the Wasm root closure discharged by `computeLayoutsWithNotesForImage src.product` (HQ 16:42 / 16:54 UTC).
+        case lays.image of
+          ProgramImage   => pure (Left WrongImage)
+          LibraryImage _ => do
             edges <- mapReverseST (\(op,fn) => do
               adapter <- addRow rows next [Calls (invokeName op.id) 0 [(fn, RetainFrame)]]
               pure (adapter, RetainFrame)) bound

@@ -213,13 +213,10 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
     Revised (selected ** returns) routed <- mapFst ErrDirectResult (routeResults src (afterPromotion cells))
     let ready = demandProgram selected
     ok <- mapFst (ErrVerifyStage "direct-results(PostArrays)") (checkLinked PhPostArrays imports ready)
-    let tables = computeLayoutsWithNotes cfg ready hw
-        layouts = fst tables
-    case layouts.wasmClosureErr of
-      Just err => Left (ErrWasmRootClosure err)
-      Nothing  => Right ()
+    Element (layouts, layoutNotes) layoutExact <-
+      recorded ErrWasmRootClosure (computeLayoutsWithNotesForImage src.product cfg ready hw)
     Element plan planExact <- recorded ErrLayoutPlan (buildLayoutPlan layouts)
-    let 0 placed = crossLayout cfg layouts ok Refl
+    let 0 placed = crossLayout cfg layouts layoutNotes ok layoutExact
         0 preMem = compose (compose revPost (compose promoted routed)) placed
         protect = isDirectTransfer returns
         Revised (owned, ms, borrowNotes) mem = allocateRowsWithNotes src cfg protect layouts
@@ -235,7 +232,7 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
     let program = MkVerifiedModule (revisedModule owned edited) verified
         0 preTail = compose preMem (compose mem reuse)
         totals = stats cells.promotedCount ms
-        log = notes ++ snd tables ++ borrowNotes
+        log = notes ++ layoutNotes ++ borrowNotes
     Right $ \() => do
       let tails@(Revised (tailed, _, _) _) = runTailPassWithNotes src cfg layouts
             (enterStage (AtTail cfg layouts plan planExact) program preTail verified)

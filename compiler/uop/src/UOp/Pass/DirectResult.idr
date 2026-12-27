@@ -395,8 +395,7 @@ routeResults : (0 src : SourceGraph hw imports) -> (calls : PromotedCalls import
 routeResults src calls with (routes calls) proof exact
   _ | Left err = Left err
   _ | Right Nothing =
-    -- @A5 Demand request: export promotedCallsOk to supply LinkedProof to unchanged.
-    Right (Revised (originalCalls calls ** CheckedReturns SM.empty (rewrite exact in Refl)) unchanged)
+    Right (Revised (originalCalls calls ** CheckedReturns SM.empty (rewrite exact in Refl)) (unchanged (promotedCallsOk calls)))
   _ | Right (Just (_, _)) =
     -- @A5 Sweep boundary: fail visibly instead of passing unchanged for a changed graph.
     Left (LostTail "direct-results" "missing A5 Sweep.Revision rule for tail-transfer rewrite")

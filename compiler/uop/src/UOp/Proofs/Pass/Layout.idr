@@ -63,3 +63,12 @@ public export
 layoutsIgnoreNotes cfg m tgt with (optNotesEnabled cfg)
   _ | False = Refl
   _ | True  = Refl
+
+public export
+0 layoutsForImageIgnoreNotes : (img : ImageKind) -> (cfg : OptNotesConfig) -> (m : UIRModule) -> (tgt : HwTarget) ->
+                               map fst (computeLayoutsWithNotesForImage img cfg m tgt) = computeLayoutsForImage img m tgt
+layoutsForImageIgnoreNotes img cfg m tgt with (computeLayoutsForImage img m tgt)
+  _ | Left _  = Refl
+  _ | Right _ with (optNotesEnabled cfg)
+    _ | False = Refl
+    _ | True  = Refl
