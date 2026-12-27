@@ -2354,6 +2354,28 @@ data SimSweep : (0 imports : RustRegistry) -> (0 place : Maybe LayoutTable) -> (
   SimAdd : (0 g : FnGraph) -> (0 nonRoot : Not (Elem g.fnId (forget after.roots))) -> (0 origin : IntroReason) ->
            SimSweep imports place p q plain plans before after lBefore lAfter fs gs -> SimSweep imports place p q plain plans before after lBefore lAfter fs (g :: gs)
 
+-- Negative #6 (HQ 17:06): SimPlanned still rejects changed worker return type
+failing "Mismatch between"
+  0 simPlannedRejectsChangedRet :
+    {0 imports : RustRegistry} -> {0 place : Maybe LayoutTable} -> {0 p, q : Phase} -> {0 plain : List Nat} ->
+    {0 plans : CalleePlans} -> {0 before, after : UIRModule} ->
+    {0 lB : LinkedProof p imports before} -> {0 lA : LinkedProof q imports after} ->
+    {0 old, new : List BlockArg} -> {0 plan : SigPlan old new} ->
+    {0 f, g : FnGraph} ->
+    (0 nonRoot : Not (Elem f.fnId (forget before.roots))) ->
+    (0 entry : plans f.fnId = Just (old ** new ** plan)) ->
+    (0 oldArgs : f.rootArgs = Just old) ->
+    (0 newArgs : g.rootArgs = Just new) ->
+    (0 fRet : f.retTy = TSum 0) -> (0 gRet : g.retTy = TBool) ->
+    (0 obs : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
+             (xs, ys : List Val) -> PlanValsRel old new plan xs ys ->
+             (h : Heap) -> (0 ent : LegalEntry before plain f xs h) ->
+             RunsEquiv (\k => runFnWith oracle k before.fns f xs h)
+                       (\k => runFnWith oracle k after.fns g ys h)) ->
+    SimSweep imports place p q plain plans before after lB lA [f] [g]
+  simPlannedRejectsChangedRet nr ent oa na fRet gRet obs =
+    SimPlanned nr old new plan ent oa na (rewrite fRet in rewrite gRet in Refl) (GId Refl) CallsNil obs SimNil
+
 -- ---------------------------------------------------------------------------
 -- 7b. Coupled multi-function revision algebra (HQ 16:46 / 17:00 / 17:06 UTC)
 -- ---------------------------------------------------------------------------

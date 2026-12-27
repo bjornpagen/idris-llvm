@@ -1249,14 +1249,23 @@ wcBeforeMod = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) ctS
 wcAfterMod  = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) ctSumDefs [] [wcWorkerA, wcCallerA]
 
 0 wcVal10Neq20 : the Val (TInt W64 Signed ** word W64 Signed 10) = (TInt W64 Signed ** word W64 Signed 20) -> Void
-wcVal10Neq20 eq = absurd (cong (eqVal (TInt W64 Signed ** word W64 Signed 10)) eq)
+wcVal10Neq20 eq =
+  let 0 eqInt : rawBits (bitsWord W64 10) = rawBits (bitsWord W64 20)
+      eqInt = cong (\v => case v of (TInt W64 Signed ** VBits W64 Signed x) => rawBits x; _ => 0) eq
+  in case eqInt of {}
+
+0 evalBefore10 : (oracle : HostOracle) ->
+                 (h1 : Heap ** runFnWith oracle 4 SweepClients.wcBeforeMod.fns SweepClients.wcCallerB [] UOp.Eval.emptyHeap
+                                 = OutReturned (TInt W64 Signed ** word W64 Signed 10) h1)
+evalBefore10 _ = (_ ** Refl)
 
 0 evalAfter20 : (oracle : HostOracle) -> (j : Nat) -> (0 acc : Accessible LT (S (S j))) ->
-                evalRegionWith oracle (S (S j)) acc SweepClients.wcAfterMod.fns SweepClients.wcCallerA
-                  SweepClients.wcCallerA.root [] (MkScope [] []) UOp.Eval.emptyHeap
-                = Right ((TInt W64 Signed ** word W64 Signed 20), UOp.Eval.emptyHeap, MkFuelRem (S j) (lteSuccRight reflexive))
-evalAfter20 _ _ (Access rec) with (rec (S _) (LTESucc reflexive))
-  _ | Access _ = Refl
+                (r : FuelRem (S (S j)) **
+                  evalRegionWith oracle (S (S j)) acc SweepClients.wcAfterMod.fns SweepClients.wcCallerA
+                    SweepClients.wcCallerA.root [] (MkScope [] []) UOp.Eval.emptyHeap
+                    = Right ((TInt W64 Signed ** word W64 Signed 20), UOp.Eval.emptyHeap, r))
+evalAfter20 _ j (Access rec) with (rec (S j) (LTESucc reflexive))
+  _ | Access _ = (_ ** Refl)
 
 0 wcWrongConstNoRunsEquiv :
   (oracle : HostOracle) ->
@@ -1264,24 +1273,27 @@ evalAfter20 _ _ (Access rec) with (rec (S _) (LTESucc reflexive))
             (\k => runFnWith oracle k SweepClients.wcAfterMod.fns SweepClients.wcCallerA [] UOp.Eval.emptyHeap) ->
   Void
 wcWrongConstNoRunsEquiv oracle (_, fwd, _, _, _) =
-  let (k2 ** fin2 ** m) = fwd 4 FinRet
-  in checkK2 k2 fin2 m
+  let 0 (h1 ** eqB) = evalBefore10 oracle
+  in go eqB (fwd 4 (rewrite eqB in FinRet))
   where
-    0 checkK2 : (k2 : Nat) ->
-                (fin2 : Finished (runFnWith oracle k2 SweepClients.wcAfterMod.fns SweepClients.wcCallerA [] UOp.Eval.emptyHeap)) ->
-                MatchObs (runFnWith oracle 4 SweepClients.wcBeforeMod.fns SweepClients.wcCallerB [] UOp.Eval.emptyHeap)
-                         (runFnWith oracle k2 SweepClients.wcAfterMod.fns SweepClients.wcCallerA [] UOp.Eval.emptyHeap)
-                         FinRet fin2 -> Void
-    checkK2 Z fin2 _ = case fin2 of {}
-    checkK2 (S Z) fin2 _ = case fin2 of {}
-    checkK2 (S (S j)) fin2 m =
-      let 0 eqA = evalAfter20 oracle j (sizeAccessible (S (S j)))
-      in checkRet (rewrite eqA in m)
-      where
-        0 checkRet : MatchObs (OutReturned (TInt W64 Signed ** word W64 Signed 10) UOp.Eval.emptyHeap)
-                              (OutReturned (TInt W64 Signed ** word W64 Signed 20) UOp.Eval.emptyHeap)
-                              FinRet FinRet -> Void
-        checkRet (_ ** (_, ObsScalar _ eq, _, _)) = wcVal10Neq20 eq
+    0 checkRet : (h1 : Heap) ->
+                 MatchObs (OutReturned (TInt W64 Signed ** word W64 Signed 10) h1)
+                          (OutReturned (TInt W64 Signed ** word W64 Signed 20) UOp.Eval.emptyHeap)
+                          FinRet FinRet -> Void
+    checkRet _ (_ ** (_, ObsScalar _ eq, _, _)) = wcVal10Neq20 eq
+
+    0 go : {0 h1 : Heap} ->
+           (0 eqB : runFnWith oracle 4 SweepClients.wcBeforeMod.fns SweepClients.wcCallerB [] UOp.Eval.emptyHeap
+                      = OutReturned (TInt W64 Signed ** word W64 Signed 10) h1) ->
+           (k2 : Nat ** fin2 : Finished (runFnWith oracle k2 SweepClients.wcAfterMod.fns SweepClients.wcCallerA [] UOp.Eval.emptyHeap) **
+            MatchObs (runFnWith oracle 4 SweepClients.wcBeforeMod.fns SweepClients.wcCallerB [] UOp.Eval.emptyHeap)
+                     (runFnWith oracle k2 SweepClients.wcAfterMod.fns SweepClients.wcCallerA [] UOp.Eval.emptyHeap)
+                     (rewrite eqB in FinRet) fin2) -> Void
+    go _ (Z ** fin2 ** _) = case fin2 of {}
+    go _ (S Z ** fin2 ** _) = case fin2 of {}
+    go eqB (S (S j) ** fin2 ** m) =
+      let 0 (r ** eqA) = evalAfter20 oracle j (sizeAccessible (S (S j)))
+      in checkRet h1 (rewrite sym eqB in rewrite sym eqA in m)
 
 0 wcWrongConstBlocked :
   {0 imports : RustRegistry} -> {0 plain : List Nat} ->
@@ -1335,23 +1347,3 @@ ctRebuiltSumRejected (_ :: bad :: _) = absurd bad
   CoupledEntry imports PhPostArrays PhPostArrays plain SweepClients.ctBeforeMod SweepClients.ctAfterMod lB lA
                [SweepClients.ctCallerB] [] -> Void
 ctRetireRootRejected (CERetire _ nonRoot _) = nonRoot Here
-
--- Negative #6: SimPlanned still rejects changed worker return type
-failing "Mismatch between"
-  0 ctSimPlannedRejectsChangedRet :
-    {0 imports : RustRegistry} -> {0 place : Maybe LayoutTable} -> {0 p, q : Phase} -> {0 plain : List Nat} ->
-    {0 plans : CalleePlans} -> {0 before, after : UIRModule} ->
-    {0 lB : LinkedProof p imports before} -> {0 lA : LinkedProof q imports after} ->
-    {0 old, new : List BlockArg} -> {0 plan : SigPlan old new} ->
-    (0 nonRoot : Not (Elem SweepClients.ctWorkerId (forget before.roots))) ->
-    (0 entry : plans SweepClients.ctWorkerId = Just (old ** new ** plan)) ->
-    (0 oldArgs : SweepClients.ctWorkerB.rootArgs = Just old) ->
-    (0 newArgs : SweepClients.ctWorkerA.rootArgs = Just new) ->
-    (0 obs : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
-             (xs, ys : List Val) -> PlanValsRel old new plan xs ys ->
-             (h : Heap) -> (0 ent : LegalEntry before plain SweepClients.ctWorkerB xs h) ->
-             RunsEquiv (\k => runFnWith oracle k before.fns SweepClients.ctWorkerB xs h)
-                       (\k => runFnWith oracle k after.fns SweepClients.ctWorkerA ys h)) ->
-    SimSweep imports place p q plain plans before after lB lA [SweepClients.ctWorkerB] [SweepClients.ctWorkerA]
-  ctSimPlannedRejectsChangedRet nr ent oa na obs =
-    SimPlanned nr old new plan ent oa na Refl (GId Refl) CallsNil obs SimNil
