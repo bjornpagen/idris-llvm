@@ -45,6 +45,7 @@ data PipelineError
   | ErrInlineFrontier Nat
   | ErrArrays PullLookupError
   | ErrRewrite RewriteError
+  | ErrStaticPromote StaticPromoteError
   | ErrLayoutPlan LayoutPlanError
   | ErrDirectResult DirectError
   | ErrFrames FrameError
@@ -66,6 +67,7 @@ Show PipelineError where
   show (ErrInlineFrontier n)   = "inline frontier non-empty at stop: " ++ show n
   show (ErrArrays e)           = "array fusion failed: " ++ show e
   show (ErrRewrite e)          = "rewrite pass failed: " ++ show e
+  show (ErrStaticPromote e)    = "static promotion failed: " ++ show e
   show (ErrLayoutPlan e)       = "cannot build layout plan: " ++ showLayoutPlanError e
   show (ErrDirectResult e)     = "cannot transfer constructed result: " ++ show e
   show (ErrFrames e)         = "cannot lower recursive frames: " ++ show e
@@ -204,7 +206,7 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
   let stats = MkPipelineStats ds ({ cafsMemoized $= (+ cafAdd) } counts) rwSt swSt as0
       notes = ns ++ rwNotes
   Right $ \() => do
-    Revised cells promoted <- mapFst (ErrVerifyStage "promotion(PostArrays)")
+    Revised cells promoted <- mapFst ErrStaticPromote
                              (runStaticPromotion imports src (enterStage (AtPromote imports) closed revPost linked) linked)
     Revised (selected ** returns) routed <- mapFst ErrDirectResult (routeResults src (afterPromotion cells))
     let ready = demandProgram selected

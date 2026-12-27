@@ -131,31 +131,60 @@ export
 0 promotionOk : (p : Promotion imports m) -> LinkedProof PhPostArrays imports p.promoted
 promotionOk (StaticCells _ ok _) = ok
 
+public export
+data StaticPromoteError
+  = ErrPromoSumsNotClosed
+  | ErrPromoFnRejected String String
+  | ErrPromoLink VerifyError
+
+public export
+Eq StaticPromoteError where
+  ErrPromoSumsNotClosed == ErrPromoSumsNotClosed = True
+  ErrPromoFnRejected f1 r1 == ErrPromoFnRejected f2 r2 = f1 == f2 && r1 == r2
+  ErrPromoLink a == ErrPromoLink b = a == b
+  _ == _ = False
+
+public export
+Show StaticPromoteError where
+  show ErrPromoSumsNotClosed = "static promotion eligible sum set failed closure certification"
+  show (ErrPromoFnRejected fnNm reason) = "@" ++ fnNm ++ ": static promotion rejected: " ++ reason
+  show (ErrPromoLink err) = "verify failed at promotion(PostArrays): " ++ show err
+
+private
+data PromoRun : (0 input : UIRModule) -> Type where
+  MkPromoRun : (0 allowed : NatMap ()) ->
+               (afterFns : List FnGraph) ->
+               (tally : Nat) ->
+               (0 sumsOk : ClosedPromoSums input allowed) ->
+               (0 fnsOk : All2 (FnPromoProof allowed) input.fns afterFns) ->
+               PromoRun input
+
 ||| The input phase excludes resets. Reuse pairing only sees the resulting
 ||| allocation forms, so a promoted cell cannot be its fresh destination.
 export
 runStaticPromotion : (imports : RustRegistry) -> (0 src : SourceGraph hw imports) -> {0 m : UIRModule} ->
                      (1 job : Pipeline.Start src PromoteAt imports m m) -> LinkedProof PhPostArrays imports m ->
-                     Either VerifyError (Change {a=Promotion imports m} src Nothing Nothing PhPostArrays PhPostArrays m (.promoted))
+                     Either StaticPromoteError (Change {a=Promotion imports m} src Nothing Nothing PhPostArrays PhPostArrays m (.promoted))
 runStaticPromotion imports src job linked = takeInput job (\(Given input) => do
     let env = moduleTypeEnvOf input
+        res : Either StaticPromoteError (PromoRun input)
         res = runST (\s => do
           eligible <- closedSumsST {s} promotionDependencies env input.fns
           allowed <- collectAllowedST eligible input.sums
           Just (Element () sumsOk) <- pure (checkClosedPromoSums input allowed)
-            | Nothing => pure (Left (ErrDuplicateSum 0))
+            | Nothing => pure (Left ErrPromoSumsNotClosed)
           Right (afterFns ** (tally, Element () fnsOk)) <-
             promoteFnsST allowed input.fns (\fg =>
               if hasFreshCon fg then promoteFnST eligible fg else pure Nothing)
-            | Left (fnNm, _) => pure (Left (ErrInFunction fnNm (ErrPhaseViolation PhPostArrays OpCon (fst (allot emptyBound)))))
-          pure (Right (allowed ** afterFns ** (tally, sumsOk, fnsOk))))
+            | Left (fnNm, reason) => pure (Left (ErrPromoFnRejected fnNm reason))
+          pure (Right (MkPromoRun allowed afterFns tally sumsOk fnsOk)))
     case res of
       Left err => Left err
-      Right (allowed ** afterFns ** (tally, sumsOk, fnsOk)) =>
+      Right (MkPromoRun allowed afterFns tally sumsOk fnsOk) =>
         if tally == 0
           then Right (Revised (StaticCells input linked 0) (unchanged linked))
           else do
             let out = MkUIRModule input.roots input.nextFn input.sums input.closures afterFns
-            ok <- checkLinked PhPostArrays imports out
+            ok <- mapFst ErrPromoLink (checkLinked PhPostArrays imports out)
             let 0 rev = promoteStaticRevision linked ok Refl Refl Refl Refl sumsOk fnsOk
             Right (Revised (StaticCells out ok tally) rev))
