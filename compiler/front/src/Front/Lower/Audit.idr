@@ -3,6 +3,7 @@
 ||| Pre/post-lowering user-module audit and transitive proof-totality check.
 module Front.Lower.Audit
 
+import Core.Binary
 import Core.Case.CaseTree
 import Core.Context
 import Core.Core
@@ -21,6 +22,7 @@ import Front.Diag
 import Front.Lower.Env
 import Front.Lower.RelParam
 import Front.Lower.State
+import Front.Prims.Hooks
 import Front.Prims.Types
 import Idris.Syntax.Pragmas
 import Libraries.Data.NameMap
@@ -38,48 +40,24 @@ namesHatch : String -> Bool
 namesHatch name = name `elem` ["prim__believe_me", "believe_me", "prim__crash", "idris_crash",
                                "assert_total", "assert_smaller", "assert_linear"]
 
-checkPragmaList : List PragmaUse -> Either FrontErr ()
-checkPragmaList [] = Right ()
-checkPragmaList (MkPragmaUse k loc :: rest) =
-  if isForbiddenPragma k
-    then Left (refuse RefPragma loc ("%" ++ spelling k ++ " pragma is forbidden in user code")
-                 "remove backend or unsafe pragmas from user modules")
-    else checkPragmaList rest
-
 unsolvedHole : Ident -> FC -> Either FrontErr ()
 unsolvedHole hId hLoc =
   Left (refuse RefEscapeHatch hLoc ("unsolved hole ?" ++ show hId) "fill all program holes before compilation")
 
-checkHolesAndFin : FC -> SourceSpelling -> Either FrontErr ()
-checkHolesAndFin fallbackFc sp = case sp.holes of
-  ((hId, hLoc) :: _) => unsolvedHole hId hLoc
-  [] => go sp.identifiers
-  where
-    go : List Ident -> Either FrontErr ()
-    go [] = Right ()
-    go (idn :: rest) = case idn.text of
-      "onCollectAny" => finErr; "onCollect" => finErr; "prim__onCollectAny" => finErr; "prim__onCollect" => finErr
-      "makeMutex" => thrErr; "makeCondition" => thrErr; "mutexAcquire" => thrErr
-      "mutexRelease" => thrErr; "conditionWait" => thrErr; "conditionSignal" => thrErr
-      _ => go rest
-      where
-        finErr : Either FrontErr ()
-        finErr = Left (refuse RefFinalizer fallbackFc ("GC finalizer Prelude.IO." ++ idn.text ++ " is forbidden in counted memory")
-                   "remove finalizer registration; resources are released by reference counting")
-        thrErr : Either FrontErr ()
-        thrErr = Left (refuse RefThreads fallbackFc ("concurrency primitive System.Concurrency." ++ idn.text ++ " is not supported")
-                   "remove System.Concurrency thread primitives")
+checkSource : FC -> List PragmaUse -> SourceSpelling -> Either FrontErr ()
+checkSource _ ps sp = case find (\p => isForbiddenPragma p.kind) ps of
+  Just (MkPragmaUse k loc) => Left (refuse RefPragma loc ("%" ++ spelling k ++ " pragma is forbidden in user code")
+                                  "remove backend or unsafe pragmas from user modules")
+  Nothing => case sp.holes of
+    (h,fc) :: _ => unsolvedHole h fc
+    [] => Right ()
 
 checkEscapes : FC -> SourceSpelling -> Either FrontErr ()
-checkEscapes fallbackFc sp = go sp.identifiers
-  where
-    go : List Ident -> Either FrontErr ()
-    go [] = Right ()
-    go (idn :: rest) =
-      if not (namesHatch idn.text) then go rest else
-        let shown = if isPrefixOf "prim__" idn.text then idn.text else "Builtin." ++ idn.text in
-        Left (refuse RefEscapeHatch fallbackFc ("escape hatch " ++ shown ++ " is forbidden in user code")
-                "remove unchecked casts, crashes, and totality assertions")
+checkEscapes fc sp = case find (\i => namesHatch i.text) sp.identifiers of
+  Nothing => Right ()
+  Just i => let shown = if isPrefixOf "prim__" i.text then i.text else "Builtin." ++ i.text in
+            Left (refuse RefEscapeHatch fc ("escape hatch " ++ shown ++ " is forbidden in user code")
+                    "remove unchecked casts, crashes, and totality assertions")
 
 -- A freshly parsed root has its own spelling. A reloaded root is among
 -- the local imports, in the order the context records them.
@@ -99,18 +77,6 @@ auditLoadedWith f fc defs = do
 
 mainFcOf : ModuleIdent -> GlobalDef -> FC
 mainFcOf mainMod mainDef = if mainDef.location == EmptyFC then MkFC (PhysicalIdrSrc mainMod) (0, 0) (0, 0) else mainDef.location
-
-||| Every entry, including a library, runs the same source audit.
-export
-auditSource : {auto c : Ref Ctxt Defs} -> ModuleIdent -> GlobalDef -> Core (Either FrontErr ())
-auditSource mainMod mainDef = do
-  defs <- get Ctxt
-  let mainFc = mainFcOf mainMod mainDef
-      preCheck = \fc, ps, sp => checkPragmaList ps >> checkHolesAndFin fc sp
-  Right () <- pure (auditLoadedWith preCheck mainFc defs) | Left err => pure (Left err)
-  case !(externalHole defs) of
-    Just (h, fc) => pure (unsolvedHole h fc)
-    Nothing => pure (Right ())
 
 export
 auditMain : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Name -> GlobalDef -> Core (Either FrontErr ())
@@ -169,6 +135,38 @@ mentions src tm = visit tm (Just empty)
 export
 signatureRefs : GlobalDef -> Maybe (List Name)
 signatureRefs gd = keys <$> mentions Signature gd.type
+
+-- The checked tree keeps calls in erased arguments. Audit its references
+-- and the signature of every local declaration, including private imports.
+export
+auditSource : {auto c : Ref Ctxt Defs} -> ModuleIdent -> GlobalDef -> Core (Either FrontErr ())
+auditSource mainMod mainDef = do
+  defs <- get Ctxt
+  Right () <- pure (auditLoadedWith checkSource (mainFcOf mainMod mainDef) defs) | Left err => pure (Left err)
+  Nothing <- externalHole defs | Just (h,fc) => pure (unsolvedHole h fc)
+  names <- for (mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported) $ \m => do
+    file <- moduleFile defs.files defs.gamma.idents !(settledFile defs.files EmptyFC m)
+    pure (map fst file.definitions)
+  audit defs (savedNames defs ++ concat names)
+  where
+    forbidden : FC -> Name -> Maybe FrontErr
+    forbidden fc n = do
+      FnHook (HookRefuse k pre suf how) <- classifyKnownFn n | _ => Nothing
+      let err = Just (refuse k fc (pre ++ show n ++ suf) how)
+      case k of RefThreads => err; RefFinalizer => err; _ => Nothing
+
+    audit : Defs -> List Name -> Core (Either FrontErr ())
+    audit _ [] = pure (Right ())
+    audit defs (n :: ns) = do
+      Just gd <- lookupCtxtExact n defs.gamma | Nothing => throw (UndefinedName EmptyFC n)
+      let Just sig = signatureRefs gd | Nothing => throw (InternalError ("cannot resolve signature of " ++ show n))
+      deps <- case (gd.definition, gd.refersToM) of
+        (PMDef _ _ body, Nothing) => keys . CaseTree.addRefs (NS builtinNS (knownUN Kassert_total)) empty <$> treeOf body
+        _ => pure (map fst (refersTo gd))
+      refs <- traverse toFullNames (deps ++ sig)
+      case mapMaybe (forbidden gd.location) refs of
+        [] => audit defs ns
+        e :: _ => pure (Left e)
 
 ||| Trust a complete proof only when its entire reference closure is
 ||| total, covering, strictly positive, and escape-hatch-free.
