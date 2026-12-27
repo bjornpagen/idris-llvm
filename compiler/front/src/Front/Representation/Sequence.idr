@@ -62,8 +62,7 @@ Show RepReject where
   show (RejBadCtorTelescope n) = "constructor " ++ show n ++ " requires runtime head then tail"
   show (RejOwnershipMismatch n) = "constructor " ++ show n ++ " requires linear ownership incompatible with Owned carrier"
   show (RejNonErasedMotive n) = "eliminator " ++ show n ++ " does not erase its motive"
-  show (RejBadElimBody n) = "eliminator " ++ show n ++ " is not the fold of its family, which matches the sequence directly, returns the base"
-                              ++ " method, and applies the step to head, tail and a self-call with the same motive and methods"
+  show (RejBadElimBody n) = "eliminator " ++ show n ++ " must match the family directly and implement its base and step methods"
   show (RejStrictnessMismatch n) = "eliminator " ++ show n ++ " delays its self-call where its step does not, or the reverse"
   show (RejNonDescendingRec n) = "eliminator " ++ show n ++ " fails strict structural descent"
   show (RejAmbiguousRealization a b) = "ambiguous sequence realizations: " ++ show a ++ " and " ++ show b
@@ -158,8 +157,7 @@ isMotiveApp depth pPos checkK checkX tm = case unwindApp (stripWrap tm) of
 
 %default covering
 
--- First recognize the unordered telescope. Keep layout defects as evidence
--- until a motive is found, so an unrelated tree stays an ordinary ADT.
+-- Keep layout defects until an eliminator claims the family.
 emptyCase : Name -> ClosedTerm -> Bool
 emptyCase f (Bind _ _ (Pi _ q _ a) t) = case unwindApp (stripWrap t) of
   (Ref _ (TyCon _) n, [x,z]) => isErased q && isTypeTerm a && n == f && isLocalPos 1 0 x && isZeroTerm z
@@ -219,28 +217,30 @@ isMotiveType reqErasedK fam depth aPos (Bind _ _ (Pi _ rigK _ domK) (Bind _ _ (P
   (not reqErasedK || isErased rigK) && isNatTy domK && isFamilyApp fam (S depth) aPos depth domX && isTypeTerm ret
 isMotiveType _ _ _ _ _ = False
 
--- Force lazy definitions only for the requested owner. Private methods
--- participate in uniqueness just like exported ones.
+-- A method or result must instantiate the motive. Merely accepting a
+-- predicate claims nothing. Count private and malformed claims before validation.
 methods : {auto c : Ref Ctxt Defs} -> Namespace -> Name -> Core (List (Name, GlobalDef, ClosedTerm))
 methods ns f = do
   defs <- get Ctxt
-  mapMaybeM (inspect defs) (sortBy contentOrder (foldlNames own [] defs.gamma.resolvedAs))
+  flip mapMaybeM (sortBy contentOrder (foldlNames own [] defs.gamma.resolvedAs)) $ \n => do
+    Just gd <- lookupCtxtExact n defs.gamma | Nothing => throw (UndefinedName EmptyFC n)
+    (PMDef {}, OwnDefinition) <- pure (gd.definition, gd.belongsTo) | _ => pure Nothing
+    ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
+    pure (toMaybe (claims 0 [] ty) (n,gd,ty))
   where
     own : List Name -> Name -> Int -> List Name
     own acc n@(NS owner (UN (Basic _))) _ = if owner == ns then n :: acc else acc
     own acc _ _ = acc
 
-    motive : {0 vs : Scope} -> Nat -> List Nat -> Term vs -> Bool
-    motive d as (Bind _ _ (Pi _ _ _ t) sc) =
-      any (\a => isMotiveType False f d a t) as || motive (S d) (if isTypeTerm t then d :: as else as) sc
-    motive _ _ _ = False
+    applied : {0 vs : Scope} -> Nat -> Nat -> Term vs -> Bool
+    applied d p (Bind _ _ (Pi _ _ _ t) sc) = applied d p t || applied (S d) p sc
+    applied d p t = isMotiveApp d p (const True) (const True) t
 
-    inspect : Defs -> Name -> Core (Maybe (Name, GlobalDef, ClosedTerm))
-    inspect defs n = do
-      Just gd <- lookupCtxtExact n defs.gamma | Nothing => throw (UndefinedName EmptyFC n)
-      (PMDef {}, OwnDefinition) <- pure (gd.definition, gd.belongsTo) | _ => pure Nothing
-      ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
-      pure (if motive 0 [] ty then Just (n,gd,ty) else Nothing)
+    claims : {0 vs : Scope} -> Nat -> List Nat -> Term vs -> Bool
+    claims d as (Bind _ _ (Pi _ _ _ t) sc) =
+      (any (\a => isMotiveType False f d a t) as && applied (S d) d sc) ||
+      claims (S d) (if isTypeTerm t then d :: as else as) sc
+    claims _ _ _ = False
 
 -- The length precedes the tail, which precedes its induction hypothesis.
 -- Only the head can move freely. Keep its slot for the actual application.
@@ -270,8 +270,9 @@ classifyConsMethod fam consCon depth aPos pPos = go depth Nothing Nothing Nothin
       toMaybe (isPCons d k h t ret) (minus h depth, fromMaybe OneLayerCase ih)
     go _ _ _ _ _ _ = Nothing
 
-classifyElimTelescope : Name -> Name -> ConsShape 4 -> Name -> ClosedTerm -> Maybe (Either RepReject ElimSig)
-classifyElimTelescope fam nilCon consCon fnName = go 0 Nothing Nothing Nothing Nothing Nothing Nothing
+classifyElimTelescope : Name -> Name -> ConsShape 4 -> Name -> ClosedTerm -> Either RepReject ElimSig
+classifyElimTelescope fam nilCon consCon fnName ty =
+  fromMaybe (Left (RejBadElimBody fnName)) (go 0 Nothing Nothing Nothing Nothing Nothing Nothing ty)
   where
     isNilApp : Nat -> Nat -> Term vs -> Bool
     isNilApp d aPos t = case unwindApp (stripWrap t) of
@@ -392,9 +393,7 @@ discoverSequenceRep raw = do
   True <- pure (zt == 0) | False => pure (Left (RejBadCtorTag z zt 0))
   True <- pure (st == 1) | False => pure (Left (RejBadCtorTag s st 1))
   Right shape <- pure step | Left err => pure (Left err)
-  Just (Right e) <- pure (classifyElimTelescope f z shape n sig)
-    | Just (Left err) => pure (Left err)
-    | Nothing => pure (Left (RejBadElimBody n))
+  Right e <- pure (classifyElimTelescope f z shape n sig) | Left err => pure (Left err)
   Right () <- verifyElimBody z shape e elim | Left err => pure (Left err)
   Right l <- verifyListCarrier f | Left err => pure (Left err)
   -- Without a proof the family keeps its own layout: the program is still legal.
