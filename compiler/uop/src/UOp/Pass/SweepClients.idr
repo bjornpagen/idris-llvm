@@ -38,7 +38,7 @@ emptyRel = MkAddrRel (\_, _ => Void)
 
 0 emptyEq : HeapEquiv emptyRel emptyHeap emptyHeap
 emptyEq = MkHeapEquiv (\v, _ => absurd v) (\v, _ => absurd v) Nil2 Refl Refl
-                      (\v => absurd v) (\_, eq => case eq of {}) (\_, eq => case eq of {})
+                      (\v => case v of {}) (\_, eq => case eq of {}) (\_, eq => case eq of {})
 
 -- HQ 06:12 falsifier 1: constant True cannot be equated to False under any AddrRel.
 0 boolDisjoint : {0 bij : AddrRel} -> ObsVal bij (TBool ** VBool True) (TBool ** VBool False) -> Void
@@ -88,10 +88,10 @@ parameters {0 hw : HwTarget} {0 imports : RustRegistry} (src : SourceGraph hw im
   lawfulRoots _ r = revisionRoots r
 
   failing "Mismatch between"
-    wrongMiddle : {0 mA, mB, mC : UIRModule} ->
-                  Revision src Nothing Nothing PhPostArrays PhPostArrays mA mB ->
-                  Revision src Nothing Nothing PhPostArrays PhPostArrays mC mA ->
-                  Revision src Nothing Nothing PhPostArrays PhPostArrays mA mA
+    0 wrongMiddle : {0 mA, mB, mC : UIRModule} ->
+                    Revision src Nothing Nothing PhPostArrays PhPostArrays mA mB ->
+                    Revision src Nothing Nothing PhPostArrays PhPostArrays mC mA ->
+                    Revision src Nothing Nothing PhPostArrays PhPostArrays mA mA
     wrongMiddle r1 r2 = compose r1 r2
   failing
     inventedStill : {0 mFake : UIRModule} -> Revision src Nothing Nothing PhPostArrays PhPostArrays mFake mFake
@@ -727,7 +727,7 @@ promoNestedNodesRel =
 export
 promoNestedCertRun :
   {0 hw : HwTarget} -> (imports : RustRegistry) -> (0 src : SourceGraph hw imports) ->
-  Either String (out : UIRModule ** Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.promoNestedMod out)
+  Either String (Subset UIRModule (\out => Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.promoNestedMod out))
 promoNestedCertRun imports src = do
   lBefore <- mapFst show (checkLinked PhPostArrays imports SweepClients.promoNestedMod)
   Element after prf <- promoteFnFromOrder SweepClients.promoAllowed SweepClients.promoNestedFn [SweepClients.u9Id, SweepClients.u10Id]
@@ -735,7 +735,7 @@ promoNestedCertRun imports src = do
   if after.nodes == SweepClients.promoNestedAfter.nodes
     then do
       lAfter <- mapFst show (checkLinked PhPostArrays imports out)
-      Right (out ** promoteStaticRevision {allowed = SweepClients.promoAllowed} lBefore lAfter Refl Refl Refl Refl promoNestedSumsOk (Cons2 prf Nil2))
+      Right (Element out (promoteStaticRevision {allowed = SweepClients.promoAllowed} lBefore lAfter Refl Refl Refl Refl promoNestedSumsOk (Cons2 prf Nil2)))
     else Left "promoted nodes did not match expected promoNestedAfter"
 
 -- Negative #0a: wrong order (`u10Id` before its dependency `u9Id`) rejected
@@ -829,7 +829,7 @@ promoCollideDup4096Rejected (PromoOrderCons _ _ _ _ _ _ _ _ _ (PromoOrderCons _ 
 export
 promoCollideCertRun :
   {0 hw : HwTarget} -> (imports : RustRegistry) -> (0 src : SourceGraph hw imports) ->
-  Either String (out : UIRModule ** Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.promoCollideMod out)
+  Either String (Subset UIRModule (\out => Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.promoCollideMod out))
 promoCollideCertRun imports src = do
   lBefore <- mapFst show (checkLinked PhPostArrays imports SweepClients.promoCollideMod)
   Element after prf <- promoteFnFromOrder SweepClients.promoAllowed SweepClients.promoCollideFn [SweepClients.promoId0, SweepClients.promoId4096]
@@ -837,7 +837,7 @@ promoCollideCertRun imports src = do
   if after.nodes == SweepClients.promoCollideAfter.nodes
     then do
       lAfter <- mapFst show (checkLinked PhPostArrays imports out)
-      Right (out ** promoteStaticRevision {allowed = SweepClients.promoAllowed} lBefore lAfter Refl Refl Refl Refl promoCollideSumsOk (Cons2 prf Nil2))
+      Right (Element out (promoteStaticRevision {allowed = SweepClients.promoAllowed} lBefore lAfter Refl Refl Refl Refl promoCollideSumsOk (Cons2 prf Nil2)))
     else Left "colliding 0/4096 promoted nodes did not match expected promoCollideAfter"
 
 failing "MkFnPromoProof is private"

@@ -54,13 +54,13 @@ noBuildsIn (nd :: ns) z with (nd.op == OpArrayBuild) proof eq
 shiftMut [] = []
 shiftMut (p :: ps) = (\eq => There (p eq)) :: shiftMut ps
 
-collectMuts : (ns : List UOpNode) -> (ms : List UOpId ** All (\nd => isArrayMutation nd = True -> Elem nd.nodeId ms) ns)
-collectMuts [] = ([] ** [])
+collectMuts : (ns : List UOpNode) -> (ms : List UOpId ** Subset () (\_ => All (\nd => isArrayMutation nd = True -> Elem nd.nodeId ms) ns))
+collectMuts [] = ([] ** Element () [])
 collectMuts (nd :: ns) =
-  let (ms ** rest) = collectMuts ns
+  let (ms ** Element () rest) = collectMuts ns
   in case decideBool (isArrayMutation nd) of
-       IsTrue _  => (nd.nodeId :: ms ** (\_ => Here) :: shiftMut rest)
-       IsFalse f => (ms ** (\t => absurd (trans (sym f) t)) :: rest)
+       IsTrue _  => (nd.nodeId :: ms ** Element () ((\_ => Here) :: shiftMut rest))
+       IsFalse f => (ms ** Element () ((\t => absurd (trans (sym f) t)) :: rest))
 
 -- Bounded by exact initial live `OpArrayBuild` count: when budget hits `Z`,
 -- `bound` proves `countBuilds cur = Z` with zero runtime proof allocation.
@@ -72,7 +72,7 @@ lower stats deltasRef f = fuseAll (countBuilds f) f reflexive
     fuseAll : (budget : Nat) -> (cur : FnGraph) -> (0 bound : LTE (countBuilds cur) budget) ->
               ST s (Either PullLookupError (ArrayFnDone plain cur))
     fuseAll Z cur bound =
-      let (muts ** mutOk) = collectMuts cur.nodes
+      let (muts ** Element () mutOk) = collectMuts cur.nodes
       in pure (Right (FnDoneSame muts (noBuildsIn cur.nodes (countBuildsZeroEq bound), mutOk)))
     fuseAll (S k) cur bound = fusePullRoundST {plain} cur >>= \case
       NoPullCandidates muts complete => pure (Right (FnDoneSame muts complete))
