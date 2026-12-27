@@ -583,7 +583,7 @@ lowerBoolAccumInFnST layouts plain totalFns fg = do
   let True = all pinned arms | False => pure Nothing
   -- The call closure already checked shrinking on these same self edges.
   -- No tail transfers or pre-existing loops reach this point.
-  let borrowOnly = all (\a => a.argMode == Borrow || not (isManagedTy a.argTy)) body.args
+  let borrowOnly = all (\a => a.argMode == Borrow || not (isTrackedLayoutTy a.argTy layouts)) body.args
   let absorbing = boolAbsorbing op
   ifST (borrowOnly && safe)
     (do root <- allotST arena.nextRgn

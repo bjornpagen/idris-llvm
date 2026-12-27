@@ -440,7 +440,7 @@ measureReuseMetrics fg = runST (\s => do
       Just candidate <- lookupST nMap sc | Nothing => pure ()
       let (_, [x], InstIsUnique) = viewNode candidate | _ => pure ()
       forEachST (switchEntries arms defR) (\(r, fact) => whenST (branchFact x fact == Unpack x)
-        (do _ <- pushSTVec rootsVec r; pure ()))
+        (ignore (pushSTVec rootsVec r)))
     _ => pure ())
   hotRoots <- toListSTVec rootsVec
   cTbl <- buildChildRgnTblST False fg.regions

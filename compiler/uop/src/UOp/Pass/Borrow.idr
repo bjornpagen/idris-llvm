@@ -283,8 +283,7 @@ enqueueClearWhy env why gs = do
     -- Slots only lose eligibility. Removing the bit claims the work.
     clearBitST env.candBorrow gs
     whenST (optNotesEnabled env.optNotes.cfg) (insertST env.declineWhy gs why)
-    _ <- pushSTVec env.clearWork gs
-    pure ()
+    ignore (pushSTVec env.clearWork gs)
 
 enqueueClear : BorrowEnv s -> Nat -> ST s ()
 enqueueClear env = enqueueClearWhy env DeclBorrowConsumed
@@ -331,7 +330,7 @@ linkTailArg : BorrowEnv s -> FnBorrowMeta s -> Nat -> UOpId ->
               STSet UOpId s -> STVec s UOpId -> STVec s UOpId -> STVec s Nat -> ST s ()
 linkTailArg env caller calleeGs startId vis dirty stk reached = do
   clearSTVec reached
-  bad <- walkLoanRootsST env caller vis dirty stk (\slot => do _ <- pushSTVec reached slot; pure True) startId
+  bad <- walkLoanRootsST env caller vis dirty stk (\slot => ignore (pushSTVec reached slot) >> pure True) startId
   ifST bad (enqueueClearWhy env DeclBorrowTailCycle calleeGs) $ do
     nR <- lenSTVec reached
     forRangeST 0 nR (\i => do mg <- readSTVec reached i; whenJustST mg (\cgs => addClearDep env cgs calleeGs))
@@ -449,8 +448,8 @@ buildBorrowEnv noteCfg boundaries mod layouts = do
           setBitST destr s
           modifyST destrRgnsTbl s (\cur => Just (nd.home :: fromMaybe [] cur))
         (InstCon sid cid FreshCell, _) => do
-          let Just (Element i inside) = sumPosition sid layouts | Nothing => pure ()
-          let si = index1 layouts.bySlot (natToFinLT i {prf = inside})
+          let Just i = sumSlot sid layouts | Nothing => pure ()
+          let Just si = findSum sid layouts | Nothing => pure ()
           True <- pure (si.maxCellBytes > 0) | False => pure ()
           Just c <- pure (findCtor cid si) | Nothing => pure ()
           whenST (not (ctorIsAtom c) && ctorTotalBytes c >= 8) $ do
@@ -467,7 +466,7 @@ buildBorrowEnv noteCfg boundaries mod layouts = do
     whenJustST mRoot (\r => initFnSlots noteLog fg.fnName rCap rgnTbl origBorrow candBorrow alwaysAliased
                                       destrRgnsTbl conRgnsTbl slots
                                       (canInferBorrow boundaries fg.fnId) 0 pOff r.args)
-    _ <- pushSTVec fnMetas (MkFnBorrowMeta fg pOff pLen nCap nodeTbl slots rgnTbl mRoot destr); pure ())
+    ignore (pushSTVec fnMetas (MkFnBorrowMeta fg pOff pLen nCap nodeTbl slots rgnTbl mRoot destr)))
   pure (MkBorrowEnv layouts fnSlots fnMetas origBorrow candBorrow clearDeps clearWork noteLog declineWhy, totP)
   where
     hasDominatedConST : Bound Regions -> STMap RegionId s RegionNode -> List RegionId -> List RegionId -> ST s Bool
@@ -724,7 +723,7 @@ preparedCallsWithNotes src noteCfg protected layouts job linked = takeInput job 
         whenJustST fg2.rootArgs $ \args => do
           tags <- collectTags meta.pOff args
           writeSTArrayNat rows fg2.fnId.ordinal (Just (args, tags))
-        _ <- pushSTVec outFns fg2
+        ignore (pushSTVec outFns fg2)
         modifySTRef totCnt (+ c)))
     fns' <- toListSTVec outFns; cnt <- readSTRef totCnt
     calls <- freezeSTArray rows

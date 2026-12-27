@@ -97,12 +97,12 @@ bindLanes _ _ _ _ = Nothing
 
 -- A repeated borrow of the same owner stays outside the loop. A different
 -- borrowed value would need a separate lifetime argument at each transfer.
-classify : UOpId -> List Lane -> Maybe State
-classify iv lanes = do
+classify : LayoutTable -> UOpId -> List Lane -> Maybe State
+classify layouts iv lanes = do
   let (indices, rest) = partition (\l => l.binder.argId == iv) lanes
       (stable, moving) = partition (\l => l.binder.argId == defId l.update) rest
   [index] <- pure indices | _ => Nothing
-  _ <- guard (all (\l => l.binder.argMode /= Borrow || not (isManagedTy l.binder.argTy)) moving)
+  _ <- guard (all (\l => l.binder.argMode /= Borrow || not (isTrackedLayoutTy l.binder.argTy layouts)) moving)
   pure (VectorOf index moving (SM.fromList (map (\l => (l.binder.argId, defId l.seed)) stable)))
 
 invariant : SM.SortedMap UOpId Definition -> State -> UOpId -> Maybe Invariant
@@ -144,8 +144,8 @@ progression ns lane = do
   if delta == 1 then Just (Rising, u)
     else if delta == widthMod w - 1 then Just (Falling, u) else Nothing
 
-orderedFold : FnGraph -> Maybe OrderedFold
-orderedFold fg = do
+orderedFold : LayoutTable -> FnGraph -> Maybe OrderedFold
+orderedFold layouts fg = do
   root <- fastRootRegion fg
   ([], [(0, headId)]) <- pure (root.stmts, root.decls) | _ => Nothing
   start <- lookupNode root.term fg.nodes
@@ -182,7 +182,7 @@ orderedFold fg = do
   lanes <- bindLanes ns start.src header.args back.src
   let select : Bool -> UOpId -> UOpId -> Maybe OrderedFold
       select first iv limit = do
-        state <- classify iv lanes
+        state <- classify layouts iv lanes
         bound <- invariant ns state limit
         (dir, one) <- progression ns state.index
         endPoint <- domain dir first truth op
@@ -610,7 +610,7 @@ lowerCountedLoops : (0 src : SourceGraph hw imports) -> (layouts : LayoutTable) 
   (tails : Change {a=(UIRModule, TailStats, List OptNote)} src (Just layouts) (Just layouts) PhPostMemory PhPostTRMC before Builtin.fst) ->
   (0 linked : LinkedProof PhPostTRMC imports (case tails of Revised (m, _, _) _ => m)) ->
   Change {a=(UIRModule, TailStats, List OptNote)} src (Just layouts) (Just layouts) PhPostMemory PhPostTRMC before Builtin.fst
-lowerCountedLoops src layouts tails@(Revised (m, stats, notes) prior) linked = case mapMaybe orderedFold m.fns of
+lowerCountedLoops src layouts tails@(Revised (m, stats, notes) prior) linked = case mapMaybe (orderedFold layouts) m.fns of
   [] => tails
   folds => runST (\s => do
     let b = hwBackend layouts.target

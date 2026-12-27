@@ -36,9 +36,8 @@ discoverST : STSet (Id space) s -> STVec s (Id space) -> STVec s (Id space) -> I
 discoverST seen dirty pending u = do
   False <- testBitST seen u | True => pure ()
   setBitST seen u
-  _ <- pushSTVec dirty u
-  _ <- pushSTVec pending u
-  pure ()
+  ignore (pushSTVec dirty u)
+  ignore (pushSTVec pending u)
 
 -- Flat O(1) per-function index (shared directly with Perceus RC & Reuse)
 
@@ -194,7 +193,7 @@ classifyNodeOperandsST lookupCalleeArgs idx consVec borVec nd = do
     addRole : Bool -> UOpId -> ST s ()
     addRole isBorrow u = do
       isT <- testBitST idx.trackedNonIm u
-      whenST isT (do _ <- pushSTVec (if isBorrow then borVec else consVec) u; pure ())
+      whenST isT (ignore (pushSTVec (if isBorrow then borVec else consVec) u))
 
     addAll : Bool -> List UOpId -> ST s ()
     addAll _ [] = pure ()
