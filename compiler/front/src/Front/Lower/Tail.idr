@@ -708,9 +708,9 @@ mutual
                       case checkE (finishSubRegion fEnd) of
                         Left err => failE (ErrInternal (builderFnName (snd fEnd)) (Misbuilt (show err)))
                         Right (Element (fArm, hb2) fClosed) =>
-                          ok ((BranchOn cP [(1, tArm)] fArm, hb2) **
-                              (\body, infoEq, sealed =>
-                                DerivedBranchBool (rewrite infoEq in initEq) tOk tClosed fOk fClosed sealed))) b1
+                          ok (MkBranchEnd (BranchOn cP [(1, tArm)] fArm, hb2)
+                                (\body, infoEq, sealed =>
+                                  DerivedBranchBool (rewrite infoEq in initEq) tOk tClosed fOk fClosed sealed))) b1
           _ => lowerExecFallback DestExpr cb fc lenv tm innerTy b0
 
       -- A bare primitive action is fresh. A named or previously shared
@@ -896,15 +896,19 @@ mutual
           Nothing => fallbackAct
       _ => fallbackAct
 
+  record CertifiedBranchEnd (0 world : CheckedWorld) (0 fnInfo : FnInfo) where
+    constructor MkBranchEnd
+    branchEnd : RegionEnd
+    0 branchAcc : (body : BuiltBody) -> (0 _ : bodyInfo body = fnInfo) ->
+                  (0 _ : finishRoot branchEnd = Right body) -> Accounted world body
+
   emitTwoCtorSwitchCertified : {0 world : CheckedWorld} -> LowerCallbacks world -> FC ->
                                Maybe (CtorInfo, Ty) -> CtorInfo -> Ty ->
                                Term vars -> Term vars -> (fnInfo : FnInfo) ->
                                (scrutP : UOpId) -> (capParams : List UOpId) ->
                                (0 initEq : initFnBuilder fnInfo = (scrutP :: capParams, b0)) ->
                                LocalEnv vars -> (innerTy : Ty) -> (b0 : FnBuilder) ->
-                               LowerM {world} (end : RegionEnd **
-                                 (0 mkAcc : (body : BuiltBody) -> (0 _ : bodyInfo body = fnInfo) ->
-                                            (0 _ : finishRoot end = Right body) -> Accounted world body))
+                               LowerM {world} (CertifiedBranchEnd world fnInfo)
   emitTwoCtorSwitchCertified cb fc mLeft c1 ty1 arm0Tm arm1Tm fnInfo scrutP capParams initEq lenv innerTy b0 =
     let loc = fcToLoc fc
         tgt = TargetIOReturn innerTy
@@ -939,7 +943,7 @@ mutual
                case checkE (finishSubRegion bEnd) of
                  Left err => failE (ErrInternal (builderFnName (snd bEnd)) (Misbuilt (show err)))
                  Right (Element (arm1, b3) bClosed) =>
-                   ok ((BranchOn tagUid [(0, arm0)] arm1, b3) **
+                   ok (MkBranchEnd (BranchOn tagUid [(0, arm0)] arm1, b3)
                        (\body, infoEq, sealed =>
                          DerivedBranchTwoCtor (rewrite infoEq in initEq) tagged aArm aClosed bArm bClosed sealed))
 
@@ -949,9 +953,7 @@ mutual
                          ((fnInfo : FnInfo) -> (scrutP : UOpId) -> (capParams : List UOpId) ->
                           (bInit : FnBuilder) -> (0 initEq : initFnBuilder fnInfo = (scrutP :: capParams, bInit)) ->
                           LocalEnv vars ->
-                          Core (Either FrontErr (end : RegionEnd **
-                            (0 mkAcc : (body : BuiltBody) -> (0 _ : bodyInfo body = fnInfo) ->
-                                       (0 _ : finishRoot end = Right body) -> Accounted world body)))) ->
+                          Core (Either FrontErr (CertifiedBranchEnd world fnInfo))) ->
                          FnBuilder -> LowerM {world} (UOpId, FnBuilder)
   emitExecBranchHelper fc lenv freeSet scrutUid scrutTy innerTy buildBranch b0 = do
     let (captured, install) = prepareCaptures freeSet lenv
@@ -964,7 +966,7 @@ mutual
            Core (Either FrontErr (UOpId, FnBuilder))
       go fnInfo captured install ((scrutP :: capParams), hb0) initEq =
         bindL (openCaptures hb0 (install capParams)) $ \inner =>
-        bindL (buildBranch fnInfo scrutP capParams hb0 initEq inner) $ \(end ** mkAcc) =>
+        bindL (buildBranch fnInfo scrutP capParams hb0 initEq inner) $ \(MkBranchEnd end mkAcc) =>
         bindL (finishRootProofM end) $ \(Element body sealed) =>
           case decEqFnInfo (bodyInfo body) fnInfo of
             No _ => failE (ErrInternal fnInfo.mangledName Misfit)
@@ -979,9 +981,7 @@ mutual
                ((fnInfo : FnInfo) -> (scrutP : UOpId) -> (capParams : List UOpId) ->
                 (0 initEq : initFnBuilder fnInfo = (scrutP :: capParams, hb0)) ->
                 LocalEnv vars -> Term vars -> Term vars -> LowerTarget -> (hb0 : FnBuilder) ->
-                Core (Either FrontErr (end : RegionEnd **
-                  (0 mkAcc : (body : BuiltBody) -> (0 _ : bodyInfo body = fnInfo) ->
-                             (0 _ : finishRoot end = Right body) -> Accounted world body)))) ->
+                Core (Either FrontErr (CertifiedBranchEnd world fnInfo))) ->
                FnBuilder -> LowerM {world} (CallOut m)
   execTwoArm DestExpr fc lenv u scrutTy innerTy a b build b1 = do
     sa <- prepareStatic lenv a
