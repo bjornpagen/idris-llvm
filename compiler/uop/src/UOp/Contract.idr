@@ -267,32 +267,6 @@ wirePrimTy WString = Just TStr
 wirePrimTy WBytes  = Just TBuffer
 wirePrimTy _       = Nothing
 
-shapeFitsTy : WireShape -> Ty -> Bool
-shapeFitsTy (Primitive tag) ty       = wirePrimTy tag == Just ty
-shapeFitsTy (Sequence _)    (TSum _) = True
-shapeFitsTy (Optional _)    (TSum _) = True
-shapeFitsTy (Named _)       (TSum _) = True
-shapeFitsTy _               _        = False
-
-export
-verifyExportOrder : List WireOp -> List FnGraph -> Either ContractError ()
-verifyExportOrder ops fns = go 0 Set.empty ops fns
-  where
-    go : Nat -> SortedSet String -> List WireOp -> List FnGraph -> Either ContractError ()
-    go _ _ [] [] = Right ()
-    go i seen (op :: moreOps) (fn :: moreFns) = do
-      True <- pure (op.id == i) | _ => Left ErrInvalidOperationTable
-      False <- pure (Set.contains op.name seen) | _ => Left (ErrDuplicateName op.name)
-      True <- pure (length op.args == length fn.params &&
-                    all (\(s, (t, _)) => shapeFitsTy s t) (zip op.args fn.params))
-        | _ => Left ErrInvalidOperationTable
-      True <- pure (case op.failure of
-                      Nothing => shapeFitsTy op.result fn.retTy
-                      Just _  => case fn.retTy of TSum _ => True; _ => False)
-        | _ => Left ErrInvalidOperationTable
-      go (S i) (Set.insert op.name seen) moreOps moreFns
-    go _ _ _ _ = Left ErrInvalidOperationTable
-
 export
 decodeRelease : List Bits8 -> Either ContractError (List WireOp, List WireDef)
 decodeRelease bytes = do
@@ -351,7 +325,7 @@ mutual
                   Nat -> SM.SortedMap Nat WireShape -> WireShape -> Ty ->
                   Either ContractError (SM.SortedMap Nat WireShape)
   checkShapeRec _ _ _ seen (Primitive tag) ty =
-    if shapeFitsTy (Primitive tag) ty then Right seen else Left ErrInvalidOperationTable
+    if wirePrimTy tag == Just ty then Right seen else Left ErrInvalidOperationTable
   checkShapeRec sumTree defMap fuel seen sh (TSum sid) =
     case SM.lookup sid seen of
       Just prev => if eqWireShape prev sh then Right seen else Left ErrInvalidOperationTable
