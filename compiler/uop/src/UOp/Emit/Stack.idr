@@ -497,6 +497,26 @@ lookupRootsST fns (fid :: rest) = case !(lookupST fns fid) of
   Nothing => pure (Left (lost (ErrMissingFunction fid)))
   Just fg => map (map (fg ::)) (lookupRootsST fns rest)
 
+pairExactRoots : List WireOp -> List FnGraph -> Either ContractError (List (WireOp, FnId))
+pairExactRoots [] [] = Right []
+pairExactRoots (op :: ops) (fn :: fns) = map ((op, fn.fnId) ::) (pairExactRoots ops fns)
+pairExactRoots _ _ = Left ErrInvalidOperationTable
+
+||| Discharges the post-pass root signature obligation against the exact
+||| post-pass `FnGraph`s and returns lockstep `(op, fnId)` bindings without
+||| zipping unproved lists or re-decoding raw contract bytes (HQ 16:32 UTC).
+export
+verifyPostPassWireRoots : List WireOp -> List FnGraph -> Either ContractError (List (WireOp, FnId))
+verifyPostPassWireRoots ops rootFns = do
+  verifyExportOrder ops rootFns
+  pairExactRoots ops rootFns
+
+wasmClosureToCompileError : WasmRootClosureError -> CompileError
+wasmClosureToCompileError (WasmMissingRootFn fid)     = lost (ErrMissingFunction fid)
+wasmClosureToCompileError (WasmMissingRootSum _ sid) = lost (ErrOpenType (TSum sid))
+wasmClosureToCompileError (WasmMissingNestedSum _ s) = lost (ErrOpenType (TSum s))
+wasmClosureToCompileError (WasmVisitOutOfBounds sid) = lost (ErrOpenType (TSum sid))
+
 planStack : (src : SourceGraph hw imports) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
             (order : SumOrder (emissionLayouts image.result)) ->
             ShardPlan (emissionModule image.result) (emissionLayouts image.result) ->
@@ -519,26 +539,29 @@ planStack src opts image order plan = runST (\s => do
     insertST rows f.fnId [Calls f.fnName incoming []])
   let groups = concatMap (.releases) (codeUnits plan)
       ids = List1.forget m.roots
-  Right (root, boundary) <- (case (src.product, codeUnits plan) of
-    (ProgramImage, _ :: _) => do
-      [entry] <- pure ids | _ => pure (Left WrongImage)
-      Just f <- lookupST fns entry | Nothing => pure (Left (lost (ErrMissingFunction entry)))
-      body <- addRow rows next [Calls bodyName 0 [(entry, RetainFrame)]]
-      whenST (hwBackend tp.hw == BackendCpu) $
-        ignore (addRow rows next [Calls "main" 0 [(body, RetainFrame)]])
-      pure (Right (Just (body, f.retTy), ProgramRoot entry))
-    (LibraryImage contract, [_]) => do
-      False <- pure checked | True => pure (Left CheckedWasm)
-      Right (ops, defs) <- pure (decodeRelease contract) | Left e => pure (Left (WasmContract e))
-      Right rootFns <- lookupRootsST fns ids | Left e => pure (Left e)
-      Right () <- pure (verifyExportOrder ops rootFns) | Left e => pure (Left (WasmContract e))
-      let bound = zip ops ids
-      edges <- mapReverseST (\(op,fn) => do
-        adapter <- addRow rows next [Calls (invokeName op.id) 0 [(fn, RetainFrame)]]
-        pure (adapter, RetainFrame)) bound
-      _ <- addRow rows next [Calls "run" 0 edges]
-      pure (Right (Nothing, WireRoots contract bound defs))
-    _ => pure (Left WrongUnits))
+      buildEntry : (img : ImageKind) -> ImageLibrary img -> List CodeUnit ->
+                   ST s (Either CompileError (Maybe (FnId, Ty), EntryPlan))
+      buildEntry ProgramImage _ (_ :: _) = do
+        [entry] <- pure ids | _ => pure (Left WrongImage)
+        Just f <- lookupST fns entry | Nothing => pure (Left (lost (ErrMissingFunction entry)))
+        body <- addRow rows next [Calls bodyName 0 [(entry, RetainFrame)]]
+        whenST (hwBackend tp.hw == BackendCpu) $
+          ignore (addRow rows next [Calls "main" 0 [(body, RetainFrame)]])
+        pure (Right (Just (body, f.retTy), ProgramRoot entry))
+      buildEntry (LibraryImage contract) lib [_] = do
+        False <- pure checked | True => pure (Left CheckedWasm)
+        let ops = libraryOps lib
+            defs = libraryDefs lib
+        Right rootFns <- lookupRootsST fns ids | Left e => pure (Left e)
+        Right bound <- pure (verifyPostPassWireRoots ops rootFns) | Left e => pure (Left (WasmContract e))
+        Right _ <- pure (wasmRootPinnedSums m) | Left we => pure (Left (wasmClosureToCompileError we))
+        edges <- mapReverseST (\(op,fn) => do
+          adapter <- addRow rows next [Calls (invokeName op.id) 0 [(fn, RetainFrame)]]
+          pure (adapter, RetainFrame)) bound
+        _ <- addRow rows next [Calls "run" 0 edges]
+        pure (Right (Nothing, WireRoots contract bound defs))
+      buildEntry _ _ _ = pure (Left WrongUnits)
+  Right (root, boundary) <- buildEntry src.product (sourceLibrary src) (codeUnits plan)
     | Left e => pure (Left e)
   finalizer <- ifST checked
     (Just <$> addRow rows next [Calls "__idris_release_cells" 0 []]) (pure Nothing)

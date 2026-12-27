@@ -1299,17 +1299,50 @@ foldMaxBytes (MkMaxAligned b p) (cl :: rest) =
   foldMaxBytes (MkMaxAligned (maxOf b (ctorTotalBytes cl)) (maxOfAligned8 p (ctorTotalAligned8 cl))) rest
 
 export
+public export
+data WasmRootClosureError
+  = WasmMissingRootFn FnId
+  | WasmMissingRootSum FnId Nat
+  | WasmMissingNestedSum Nat Nat
+  | WasmVisitOutOfBounds Nat
+
+public export
+Eq WasmRootClosureError where
+  WasmMissingRootFn a == WasmMissingRootFn b = a == b
+  WasmMissingRootSum f1 s1 == WasmMissingRootSum f2 s2 = f1 == f2 && s1 == s2
+  WasmMissingNestedSum c1 s1 == WasmMissingNestedSum c2 s2 = c1 == c2 && s1 == s2
+  WasmVisitOutOfBounds a == WasmVisitOutOfBounds b = a == b
+  _ == _ = False
+
+export
+Show WasmRootClosureError where
+  show (WasmMissingRootFn fid)    = "missing Wasm root function " ++ show fid
+  show (WasmMissingRootSum f sid) = "missing Wasm root sum " ++ show sid ++ " in fn " ++ show f
+  show (WasmMissingNestedSum c s) = "missing nested Wasm sum " ++ show s ++ " referenced by sum " ++ show c
+  show (WasmVisitOutOfBounds s)   = "Wasm root closure visit out of bounds at slot " ++ show s
+
+splitSumDeps : KeyIndex Nat -> List Nat -> (List Nat, Maybe Nat)
+splitSumDeps _ [] = ([], Nothing)
+splitSumDeps slots (sid :: rest) =
+  let (resolved, miss) = splitSumDeps slots rest
+  in case lookupKey sid slots of
+       Just j  => (j :: resolved, miss)
+       Nothing => (resolved, Just sid)
+
 orderedSumsST : List (Nat, a) -> (a -> List Nat) ->
-                ST s (KeyIndex Nat, STVec s (Nat, a), STIdTable Nat s (List Nat), List (List Nat))
+                ST s (KeyIndex Nat, STVec s (Nat, a), STIdTable Nat s (List Nat), STIdTable Nat s (Maybe Nat), List (List Nat))
 orderedSumsST entries deps = do
   let n = length entries
       slots = ranks fst entries
   arr <- newSTVec n
   adj <- newSTIdTable n (the (List Nat) [])
+  miss <- newSTIdTable n (the (Maybe Nat) Nothing)
   forEachST entries (\e => do
     i <- pushSTVec arr e
-    writeIdTable adj i (mapMaybe (flip lookupKey slots) (deps (snd e))))
-  pure (slots, arr, adj, !(strongComponentsST adj))
+    let (resolved, firstMiss) = splitSumDeps slots (deps (snd e))
+    writeIdTable adj i resolved
+    writeIdTable miss i firstMiss)
+  pure (slots, arr, adj, miss, !(strongComponentsST adj))
 
 export collectSumIds : Ty -> List Nat -> List Nat
 collectSumIds t acc = fromMaybe acc (inspectTy (Undeclared (const True)) (\s, xs => Just (s :: xs)) t acc)
@@ -1853,26 +1886,57 @@ collectPinnedInlineSums mod = runST (\s => do
       _ => pure ()))
   readSTRef pinRef)
 
--- On Wasm64, pin every sum transitively reachable from exported root signatures
--- (arguments, success and failure shapes, including nested, shared, and recursive
--- sums) to Wasm-wire-legal coarse layouts without disabling compaction for
--- unrelated internal sums (HQ 16:17 UTC).
-pinWasmRootsST : UIRModule -> KeyIndex Nat -> STVec s (Nat, List (List Ty)) ->
-                 STIdTable Nat s (List Nat) -> SM.SortedMap Nat () -> ST s (SM.SortedMap Nat ())
-pinWasmRootsST mod slots arr adj base = do
-  let rootSet = foldl (\m, fid => SM.insert fid () m) (the (SM.SortedMap FnId ()) SM.empty) (forget mod.roots)
-      rootSids = foldl (\acc, fg =>
-        if isNothing (SM.lookup fg.fnId rootSet) then acc
-        else collectSumIds fg.retTy (collectSumIdsList (map fst fg.params) acc)) [] mod.fns
-      seeds = mapMaybe (flip lookupKey slots) rootSids
-  ifST (null seeds) (pure base) $ do
-    Right visited <- visitOnceCheckedST (length mod.sums) seeds (\i => readIdTableOr adj i [])
-      | Left _ => pure base
-    pinRef <- newSTRef {s} base
-    forRangeST 0 (length mod.sums) (\i =>
-      whenST !(memberVisited visited i) $
-        whenJustST !(readSTVec arr i) (\(sid, _) => modifySTRef pinRef (SM.insert sid ())))
-    readSTRef pinRef
+-- On Wasm64, resolve and pin every sum transitively reachable from exported
+-- root signatures (arguments, success and failure shapes, including nested,
+-- shared, and recursive sums) to Wasm-wire-legal coarse layouts without
+-- disabling compaction for unrelated internal sums (HQ 16:17 / 16:32 UTC).
+-- Missing root functions, missing root/nested sums, or out-of-bounds visits
+-- return an explicit `WasmRootClosureError` instead of silently dropping seeds.
+resolveWasmRootClosureST : UIRModule -> KeyIndex Nat -> STVec s (Nat, List (List Ty)) ->
+                           STIdTable Nat s (List Nat) -> STIdTable Nat s (Maybe Nat) ->
+                           ST s (Either WasmRootClosureError (SM.SortedMap Nat ()))
+resolveWasmRootClosureST mod slots arr adj missing = do
+  let fnMap = foldl (\m, fg => SM.insert fg.fnId fg m) (the (SM.SortedMap FnId FnGraph) SM.empty) mod.fns
+  case collectSeeds fnMap [] (forget mod.roots) of
+    Left err => pure (Left err)
+    Right [] => pure (Right SM.empty)
+    Right seeds => do
+      Right visited <- visitOnceCheckedST (length mod.sums) seeds (\i => readIdTableOr adj i [])
+        | Left bad => pure (Left (WasmVisitOutOfBounds bad))
+      pinRef <- newSTRef {s} (the (SM.SortedMap Nat ()) SM.empty)
+      errRef <- newSTRef {s} (the (Maybe WasmRootClosureError) Nothing)
+      forRangeST 0 (length mod.sums) (\i =>
+        whenST !(memberVisited visited i) $
+          whenJustST !(readSTVec arr i) (\(sid, _) => do
+            mMiss <- readIdTableOr missing i Nothing
+            case mMiss of
+              Just missSid => modifySTRef errRef (\e => e <|> Just (WasmMissingNestedSum sid missSid))
+              Nothing      => modifySTRef pinRef (SM.insert sid ())))
+      Nothing <- readSTRef errRef | Just err => pure (Left err)
+      Right <$> readSTRef pinRef
+  where
+    resolveSids : FnId -> List Nat -> List Nat -> Either WasmRootClosureError (List Nat)
+    resolveSids _ [] acc = Right acc
+    resolveSids f (s :: ss) acc = case lookupKey s slots of
+      Nothing => Left (WasmMissingRootSum f s)
+      Just i  => resolveSids f ss (i :: acc)
+
+    collectSeeds : SM.SortedMap FnId FnGraph -> List Nat -> List FnId ->
+                   Either WasmRootClosureError (List Nat)
+    collectSeeds _ acc [] = Right acc
+    collectSeeds fnMap acc (fid :: rest) = case SM.lookup fid fnMap of
+      Nothing => Left (WasmMissingRootFn fid)
+      Just fg => do
+        let sids = collectSumIds fg.retTy (collectSumIdsList (map fst fg.params) [])
+        acc' <- resolveSids fid sids acc
+        collectSeeds fnMap acc' rest
+
+||| Total Wasm64 root-closure check over a module's declared sum universe.
+public export
+wasmRootPinnedSums : UIRModule -> Either WasmRootClosureError (SM.SortedMap Nat ())
+wasmRootPinnedSums mod = runST (\s => do
+  (slots, arr, adj, missing, _) <- orderedSumsST {s} mod.sums (concatMap (\fs => reverse (collectSumIdsList fs [])))
+  resolveWasmRootClosureST mod slots arr adj missing)
 
 isNonNullPtrTy : (Nat -> Maybe SumRepr) -> Ty -> Bool
 isNonNullPtrTy _ TStr = True
@@ -1966,7 +2030,7 @@ tyLeafCount sumLeaves isZero t =
 -- holds definitionally.
 classifyAllSums : UIRModule -> HwTarget -> (SM.SortedMap Nat SumRepr, SM.SortedMap Nat Bool)
 classifyAllSums mod tgt = runST (\s => do
-  (slots, arr, adj, comps) <- orderedSumsST {s} mod.sums (concatMap (\fs => reverse (collectSumIdsList fs [])))
+  (slots, arr, adj, missing, comps) <- orderedSumsST {s} mod.sums (concatMap (\fs => reverse (collectSumIdsList fs [])))
   let zero : SM.SortedMap Nat SumRepr -> Nat -> Bool
       zero rs sid = SM.lookup sid rs == Just SLZeroWord
   coarse <- foldListST (\rs => foldListST (\seen, i => do
@@ -1976,7 +2040,10 @@ classifyAllSums mod tgt = runST (\s => do
     let basePinned = collectPinnedInlineSums mod
         isZero = zero coarse
     pinned <- ifST (hwBackend tgt == BackendWasm64)
-                (pinWasmRootsST mod slots arr adj basePinned)
+                (do res <- resolveWasmRootClosureST mod slots arr adj missing
+                    pure $ case res of
+                      Right rootPinned => foldl (\m, k => SM.insert k () m) basePinned (SM.keys rootPinned)
+                      Left _           => foldl (\m, (sid, _) => SM.insert sid () m) basePinned mod.sums)
                 (pure basePinned)
     chosen <- newSTRef {s} (the (SM.SortedMap Nat (SumRepr, Nat, Bool)) SM.empty)
     let choose : Nat -> (SumRepr, Nat, Bool) -> ST s ()
