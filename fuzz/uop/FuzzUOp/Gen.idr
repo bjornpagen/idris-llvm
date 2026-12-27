@@ -803,20 +803,39 @@ genDevice = withSpan (CustomSpan "device-plan") $ do
   let fp = MkFpContract True True False False False
   pure (p,denseProduct "probe" (FixedRows m) 64 32 PrecF16F32 layout fp 0,!genKernel)
 
+public export
+ConstructedPlanIssuer : Type
+ConstructedPlanIssuer = (o : KernelOrder) -> (c : KernelConstruction) -> ConstructedKernel c ->
+  Either String (Subset (SourceGraph (kernelHardware o) UOp.ExtSym.noImports)
+    (\src => ((src.input.mod = kernelModule (sourceGraph (constructKernel c)) [], src.intent.artifact = EmitKernel (constructKernel c) o), Permission src)))
+
 export
-checkDevicePlan : (GpuProfileId, KernelSource, UIRModule) -> Either String ()
-checkDevicePlan (p,k,_) = do
-  vk <- mapFst show (verifySource (gpuProfileTarget p) k)
+checkDevicePlan : ConstructedPlanIssuer -> (GpuProfileId, KernelSource, UIRModule) -> Either String ()
+checkDevicePlan issue (p,k,_) = do
+  Right (c ** (Refl, Right ck)) <- pure (splitKernelSource k)
+    | Left _ => Left "device plan requires a constructed kernel"
+    | Right (_ ** (_, Left e)) => Left (show e)
+  let fp = MkFpContract True True False False False
+      order = Grid p ReqMatrixAuto fp
+  Element src (boundS, permit) <- issue order c ck
+  Element vk issued <- mapFst show (verifySource order (constructKernel c) src boundS permit)
   let other = if p == ProfPtx PtxSm86 then ProfMetal MetalM2 else ProfPtx PtxSm86
-  Left (PlanProfileError _) <- pure (planGpuKernel other ReqElement vk)
+  Left (PlanProfileError _) <- pure (planGpuKernel other ReqElement vk fp (snd issued))
     | _ => Left "wrong profile accepted"
-  spec <- mapFst show (planGpuKernel p ReqMatrixAuto vk)
+  Element spec _ <- mapFst show (planGpuKernel p ReqMatrixAuto vk fp (snd issued))
   unless spec.usesTensorMma (Left "tensor product was not selected")
-  Left (ArithmeticDenied _ _) <- pure (requireArithmetic fpContractStrict spec)
+  let strictOrder = Grid p ReqMatrixAuto fpContractStrict
+  Element sSrc (sBound, sPermit) <- issue strictOrder c ck
+  Element sVk sIssued <- mapFst show (verifySource strictOrder (constructKernel c) sSrc sBound sPermit)
+  Element sSpec _ <- mapFst show (planGpuKernel p ReqMatrixAuto sVk fpContractStrict (snd sIssued))
+  sBoundL <- mapFst show (bindLaunch sSpec [])
+  Left (ArithmeticDenied _ _) <- pure (authorizeLaunch sBoundL)
     | _ => Left "strict grant admitted reassociation"
+  bound <- mapFst show (bindLaunch spec [])
+  Element img _ <- mapFst show (authorizeLaunch bound)
   case p of
-    ProfMetal _ => mapFst show (ignoreResult (emitMetal [spec]))
-    ProfPtx tier => mapFst show (ignoreResult (emitPTX tier [spec]))
+    ProfMetal _ => mapFst show (ignoreResult (emitMetal [img]))
+    ProfPtx tier => mapFst show (ignoreResult (emitPTX tier [img]))
   where
     ignoreResult : Either e a -> Either e ()
     ignoreResult = map (const ())

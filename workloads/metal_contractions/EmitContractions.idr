@@ -25,8 +25,8 @@ import UOp.Module
 import UOp.Op
 import UOp.Pass.Rangeify
 import UOp.Request
+import UOp.Schedule.Apply
 import UOp.Schedule.Contraction
-import UOp.Schedule.CostModel
 import UOp.Schedule.Legality
 import UOp.Schedule.Search
 import UOp.Schedule.Spec
@@ -1237,9 +1237,20 @@ isBufF16 _                = False
 public export
 record Inputs where
   constructor Supply
-  origins : KernelSources
+  constructed : ConstructedSources
+  incoming : IncomingSources
   matrix : String -> Either String ContractionSchedule
   arguments : String -> Either String (List LaunchArg)
+
+translate : Inputs -> (o : KernelOrder) -> (k : KernelSource) -> IO (Either String (Translation o k))
+translate inputs order k = case splitKernelSource k of
+  Left (g ** kEq) => do
+    Right tr <- inputs.incoming order g | Left err => pure (Left err)
+    pure (Right (rewrite kEq in tr))
+  Right (_ ** (_, Left rej)) => pure (Left (show rej))
+  Right (c ** (kEq, Right ck)) => do
+    Right tr <- inputs.constructed order c ck | Left err => pure (Left err)
+    pure (Right (rewrite kEq in tr))
 
 request : Inputs -> String -> (meta : WorkloadMeta) ->
           Either String (PlanRequest (ProfMetal (metalTier meta.wmProfile)))
@@ -1251,34 +1262,35 @@ request inputs name meta = case meta.wmExpected of
     _ => ReqMatrixFixed <$> inputs.matrix name
   _ => Right ReqElement
 
-prepareWorkload : Inputs -> WorkloadSpec -> Either String Prepared
+prepareWorkload : Inputs -> WorkloadSpec -> IO (Either String Prepared)
 prepareWorkload inputs w = do
   let meta = workload w.name w.body
       tier = metalTier meta.wmProfile
       p = ProfMetal tier
-  req <- request inputs w.name meta
+  Right req <- pure (request inputs w.name meta) | Left err => pure (Left err)
   let order = Grid p req meta.wmGrant
-  Element src rights <- inputs.origins order meta.wmKernel
-  Element kernel issued <- mapFst show (verifySource order meta.wmKernel src (fst rights) (snd rights))
-  Element spec selected <- mapFst show (planGpuKernel p req kernel meta.wmGrant (snd issued))
-  args <- inputs.arguments w.name
-  ready <- mapFst show (bindLaunch spec args)
-  Element image exact <- mapFst show (authorizeLaunch ready)
-  unless ((artifactSpec image).name == w.name) (Left ("wrong plan entry for " ++ w.name))
-  vl <- verifyLaunchContract w.name meta image
-  case w.body of
-    WVocabFusedS1 _ _ _ chunks _ _ _ _ _ => unless (vl.gx == chunks) (Left ("wrong merge width for " ++ w.name))
-    _ => Right ()
-  code <- mapFst show (emitMetal {p = ProfMetal tier} [image])
-  let plan = Require tier src (canonicalOf (snd rights)) kernel (snd (snd (fst issued))) spec (fst selected) ready image exact code
-      source = code.metalSource
-  unless (isPrefixOf ("// " ++ show p ++ "\n") source) (Left ("wrong profile for " ++ w.name))
-  unless (isInfixOf ("kernel void " ++ w.name ++ "(") source) (Left ("missing entry point " ++ w.name))
-  detAcc <- verifyEmittedMsl w.name meta.wmAccFrag source
-  let note = "contract=" ++ fpContractName (artifactArithmetic image) ++ ",acc_frag=" ++ detectedAccFragStr detAcc
-      f16 = spec.usesTensorMma && isBufF16 meta.wmInDt && isBufF16 meta.wmOutDt
-      diag = if spec.usesTensorMma then Nothing else Just (w.name ++ " [" ++ vl.vlDescriptor ++ "; " ++ note ++ "]")
-  Right (CheckedRow plan (formatManifestRow plan meta vl) note f16 diag)
+  Right (Element src rights) <- translate inputs order meta.wmKernel | Left err => pure (Left err)
+  pure $ do
+    Element kernel issued <- mapFst show (verifySource order meta.wmKernel src (fst rights) (snd rights))
+    Element spec selected <- mapFst show (planGpuKernel p req kernel meta.wmGrant (snd issued))
+    args <- inputs.arguments w.name
+    ready <- mapFst show (bindLaunch spec args)
+    Element image exact <- mapFst show (authorizeLaunch ready)
+    unless ((artifactSpec image).name == w.name) (Left ("wrong plan entry for " ++ w.name))
+    vl <- verifyLaunchContract w.name meta image
+    case w.body of
+      WVocabFusedS1 _ _ _ chunks _ _ _ _ _ => unless (vl.gx == chunks) (Left ("wrong merge width for " ++ w.name))
+      _ => Right ()
+    code <- mapFst show (emitMetal {p = ProfMetal tier} [image])
+    let plan = Require tier src (canonicalOf (snd rights)) kernel (snd (snd (fst issued))) spec (fst selected) ready image exact code
+        source = code.metalSource
+    unless (isPrefixOf ("// " ++ show p ++ "\n") source) (Left ("wrong profile for " ++ w.name))
+    unless (isInfixOf ("kernel void " ++ w.name ++ "(") source) (Left ("missing entry point " ++ w.name))
+    detAcc <- verifyEmittedMsl w.name meta.wmAccFrag source
+    let note = "contract=" ++ fpContractName (artifactArithmetic image) ++ ",acc_frag=" ++ detectedAccFragStr detAcc
+        f16 = spec.usesTensorMma && isBufF16 meta.wmInDt && isBufF16 meta.wmOutDt
+        diag = if spec.usesTensorMma then Nothing else Just (w.name ++ " [" ++ vl.vlDescriptor ++ "; " ++ note ++ "]")
+    Right (CheckedRow plan (formatManifestRow plan meta vl) note f16 diag)
 
 verifyWave0QuantHonesty : Either String String
 verifyWave0QuantHonesty = do
@@ -1313,7 +1325,7 @@ main : Inputs -> String -> IO (List RequiredPlan)
 main inputs dir = do
   Right quant <- pure verifyWave0QuantHonesty | Left err => die err
   let jobs = allWorkloads ++ mapMaybe mergeFor allWorkloads
-  Right rows <- pure (traverse (prepareWorkload inputs) jobs) | Left err => die err
+  Right rows <- sequence <$> traverse (prepareWorkload inputs) jobs | Left err => die err
   case !(createDir dir) of
     Right () => pure ()
     Left FileExists => pure ()

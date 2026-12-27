@@ -92,8 +92,7 @@ cpuMaxRegs (CpuX86 Zen3) = 16
 cpuMaxRegs (CpuX86 _)    = 32
 cpuMaxRegs _             = 32
 
--- Authoritative hardware limits separating per-thread, per-group, per-SM,
--- static vs opt-in dynamic shared storage, and Blackwell TMEM.
+-- Authoritative GPU limits live solely in `UOp.TargetProofs` (re-exported above).
 
 ||| A post-compile or driver-queried hardware fact. Modeled estimates cannot
 ||| inhabit `Known` and cannot satisfy a launch clearance obligation.
@@ -110,110 +109,6 @@ public export
 Show a => Show (CompileFact a) where
   show (Known x)          = "known(" ++ show x ++ ")"
   show UnknownPostCompile = "unknown_post_compile"
-
-public export
-record GridLimits where
-  constructor MkGridLimits
-  maxGridX, maxGridY, maxGridZ : Nat
-  maxGlobalCoord32             : Maybe Nat
-
-public export
-record GroupLimits where
-  constructor MkGroupLimits
-  maxBlockX, maxBlockY, maxBlockZ : Nat
-  maxThreadsPerGroup              : Nat
-  subgroupWidth                   : Nat
-  maxLocalBytesPerThread          : Nat
-  maxBufferSlots                  : Nat
-  maxNamedBarriers                : Nat
-  maxClusterBlocks                : Nat
-  allowsCrossBlockSpin            : Bool
-
-public export
-data SharedLimits
-  = ||| perSm, maxBlockOptIn, maxStatic, align, tmaAlign (bytes)
-    PtxSharedLim Nat Nat Nat Nat Nat
-  | ||| maxThreadgroup, align (bytes)
-    MetalTgLim Nat Nat
-
-public export
-record SmLimits where
-  constructor MkSmLimits
-  maxThreadsPerSm : Nat
-  maxWarpsPerSm   : Nat
-  regsPerSm       : Nat
-  maxRegsPerThread: Nat
-  regGranularity  : Nat
-  subPartitions   : Nat
-
-public export
-record TmemLimits where
-  constructor MkTmemLimits
-  bytesPerSm : Nat
-  maxCols    : Nat
-  minCols    : Nat
-
-public export
-record GpuLimits where
-  constructor MkGpuLimits
-  grid               : GridLimits
-  group              : GroupLimits
-  shared             : SharedLimits
-  sm                 : Maybe SmLimits
-  tmem               : Maybe TmemLimits
-  mmaM, mmaN, mmaK   : Nat
-
-public export
-maxStaticSharedOf : SharedLimits -> Nat
-maxStaticSharedOf (PtxSharedLim _ _ st _ _) = st
-maxStaticSharedOf (MetalTgLim tg _)         = tg
-
-public export
-maxBlockSharedOf : SharedLimits -> Nat
-maxBlockSharedOf (PtxSharedLim _ opt _ _ _) = opt
-maxBlockSharedOf (MetalTgLim tg _)          = tg
-
-public export
-sharedAlignOf : SharedLimits -> Nat
-sharedAlignOf (PtxSharedLim _ _ _ al _) = al
-sharedAlignOf (MetalTgLim _ al)         = al
-
-public export
-gpuLimits : GpuProfileId -> GpuLimits
-gpuLimits (ProfMetal _) = MkGpuLimits
-  (MkGridLimits 4294967295 4294967295 4294967295 (Just 4294967295))
-  (MkGroupLimits 1024 1024 1024 1024 32 16384 31 0 1 False)
-  (MetalTgLim 32768 16)
-  Nothing Nothing
-  8 8 8
-gpuLimits (ProfPtx PtxSm86) = MkGpuLimits
-  (MkGridLimits 2147483647 65535 65535 Nothing)
-  (MkGroupLimits 1024 1024 64 1024 32 0 128 16 1 False)
-  (PtxSharedLim 102400 101376 49152 16 0)
-  (Just (MkSmLimits 1536 48 65536 255 8 4))
-  Nothing
-  16 8 16
-gpuLimits (ProfPtx (PtxBlackwell _)) = MkGpuLimits
-  (MkGridLimits 2147483647 65535 65535 Nothing)
-  (MkGroupLimits 1024 1024 64 1024 32 0 128 16 16 False)
-  (PtxSharedLim 233472 232448 49152 16 128)
-  (Just (MkSmLimits 2048 64 65536 255 8 4))
-  (Just (MkTmemLimits 262144 512 32))
-  16 16 16  -- scheduling granularity; hardware instruction geometry lives in InstructionGeom
-
-public export
-0 allGpuLimitsConsistent :
-  ( maxStaticSharedOf (gpuLimits (ProfPtx PtxSm86)).shared = 49152
-  , maxBlockSharedOf (gpuLimits (ProfPtx PtxSm86)).shared = 101376
-  , isJust (gpuLimits (ProfPtx PtxSm86)).tmem = False
-  , (a : BlackwellArch) ->
-    ( maxBlockSharedOf (gpuLimits (ProfPtx (PtxBlackwell a))).shared = 232448
-    , isJust (gpuLimits (ProfPtx (PtxBlackwell a))).tmem = True )
-  , (t : MetalTier) ->
-    ( maxStaticSharedOf (gpuLimits (ProfMetal t)).shared = 32768
-    , (gpuLimits (ProfMetal t)).group.allowsCrossBlockSpin = False )
-  )
-allGpuLimitsConsistent = (Refl, Refl, Refl, \_ => (Refl, Refl), \_ => (Refl, Refl))
 
 -- Reduction padding and closed 9-dimension numeric contract.
 
@@ -436,38 +331,7 @@ isMmaTileKind TileScalarExact = False
 isMmaTileKind TileCpuRegBlock = False
 isMmaTileKind _               = True
 
-||| Hardware matrix instruction geometry, strictly separate from scheduling granularity.
-||| Per PTX ISA §9.7.18.2.1 Table 48, dense `tcgen05.mma.cta_group::1.kind::f16` requires
-||| M ∈ {64, 128} and K=16; sparse requires K=32.
-public export
-data InstructionGeom
-  = AppleSimdgroup8x8x8
-  | AmpereWarp16x8x16
-  | BlackwellTcgen05Dense Nat Nat
-  | BlackwellTcgen05Sparse Nat Nat
-
-public export
-Eq InstructionGeom where
-  AppleSimdgroup8x8x8           == AppleSimdgroup8x8x8           = True
-  AmpereWarp16x8x16             == AmpereWarp16x8x16             = True
-  BlackwellTcgen05Dense m1 k1   == BlackwellTcgen05Dense m2 k2   = m1 == m2 && k1 == k2
-  BlackwellTcgen05Sparse m1 k1  == BlackwellTcgen05Sparse m2 k2  = m1 == m2 && k1 == k2
-  _                             == _                             = False
-
-public export
-Show InstructionGeom where
-  show AppleSimdgroup8x8x8          = "apple.simdgroup.8x8x8"
-  show AmpereWarp16x8x16            = "ptx.mma.m16n8k16"
-  show (BlackwellTcgen05Dense m k)  = "ptx.tcgen05.dense.m" ++ show m ++ "k" ++ show k
-  show (BlackwellTcgen05Sparse m k) = "ptx.tcgen05.sparse.m" ++ show m ++ "k" ++ show k
-
-public export
-instructionGeomFor : GpuProfileId -> ContractionTileKind -> Maybe InstructionGeom
-instructionGeomFor (ProfMetal _)          TileSimdgroupMma     = Just AppleSimdgroup8x8x8
-instructionGeomFor (ProfMetal (MetalFamily _)) TileMetal4Coop  = Just AppleSimdgroup8x8x8
-instructionGeomFor (ProfPtx PtxSm86)      TileAmpereMma        = Just AmpereWarp16x8x16
-instructionGeomFor (ProfPtx (PtxBlackwell _)) TileBlackwellTcgen05 = Just (BlackwellTcgen05Dense 128 16)
-instructionGeomFor _                      _                    = Nothing
+-- Hardware instruction geometry lives in `UOp.TargetProofs.GpuMmaSpec`.
 
 public export
 numericContractOf : ContractionDesc -> Bits32 -> ContractionTileKind -> NumericContract

@@ -5,6 +5,7 @@
 #ifndef IDRIS_ML_PLAN_H
 #define IDRIS_ML_PLAN_H
 
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -13,6 +14,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -94,15 +96,10 @@ struct DTypeInfo {
 };
 
 constexpr DTypeInfo dtypeInfo(DType dt) {
-  switch (dt) {
-    case DType::F32:  return {"f32", 4u};
-    case DType::F16:  return {"f16", 2u};
-    case DType::BF16: return {"bf16", 2u};
-    case DType::F64:  return {"f64", 8u};
-    case DType::I64:  return {"i64", 8u};
-    case DType::I32:  return {"i32", 4u};
-    case DType::U8:   return {"u8", 1u};
-  }
+  constexpr std::array<DTypeInfo, 7> kTable{{
+      {"f32", 4u}, {"f16", 2u}, {"bf16", 2u}, {"f64", 8u},
+      {"i64", 8u}, {"i32", 4u}, {"u8", 1u}}};
+  return kTable[static_cast<size_t>(dt)];
 }
 
 constexpr uint64_t scalarKindBytes(ScalarKind k) {
@@ -110,30 +107,14 @@ constexpr uint64_t scalarKindBytes(ScalarKind k) {
 }
 
 constexpr const char* errorRuleName(ErrorRule r) {
-  switch (r) {
-    case ErrorRule::ParseSyntax:            return "parse_syntax";
-    case ErrorRule::UnknownReference:       return "unknown_reference";
-    case ErrorRule::InvalidAlignment:       return "invalid_alignment";
-    case ErrorRule::InvalidLayout:          return "invalid_layout";
-    case ErrorRule::AliasOutOfBounds:       return "alias_out_of_bounds";
-    case ErrorRule::ReadOnlyWriteViolation: return "readonly_write_violation";
-    case ErrorRule::DagCycle:               return "dag_cycle";
-    case ErrorRule::UnresolvedExtent:       return "unresolved_extent";
-    case ErrorRule::MissingExtent:          return "missing_extent";
-    case ErrorRule::NegativeExtent:         return "negative_extent";
-    case ErrorRule::OverflowExtent:         return "overflow_extent";
-    case ErrorRule::InvalidDivisor:         return "invalid_divisor";
-    case ErrorRule::ZeroBlockDim:           return "zero_block_dim";
-    case ErrorRule::BindingConflict:        return "binding_conflict";
-    case ErrorRule::DeviceUnsupported:      return "device_unsupported";
-    case ErrorRule::AllocationFailed:       return "allocation_failed";
-    case ErrorRule::SafetensorsIo:          return "safetensors_io";
-    case ErrorRule::ShaderCompileFailed:    return "shader_compile_failed";
-    case ErrorRule::PipelineFailed:         return "pipeline_failed";
-    case ErrorRule::ThreadgroupExceeded:    return "threadgroup_exceeded";
-    case ErrorRule::CommandBufferFailed:    return "command_buffer_failed";
-    case ErrorRule::CallerBufferMismatch:   return "caller_buffer_mismatch";
-  }
+  constexpr std::array<const char*, 22> kNames{{
+      "parse_syntax", "unknown_reference", "invalid_alignment", "invalid_layout",
+      "alias_out_of_bounds", "readonly_write_violation", "dag_cycle", "unresolved_extent",
+      "missing_extent", "negative_extent", "overflow_extent", "invalid_divisor",
+      "zero_block_dim", "binding_conflict", "device_unsupported", "allocation_failed",
+      "safetensors_io", "shader_compile_failed", "pipeline_failed", "threadgroup_exceeded",
+      "command_buffer_failed", "caller_buffer_mismatch"}};
+  return kNames[static_cast<size_t>(r)];
 }
 
 std::string formatError(const PlanError& err);
@@ -289,44 +270,35 @@ class ValidatedPlan {
       std::string_view expected_requests = {}, std::string_view expected_build = {});
   bool validPayload(AllocIdx idx, std::span<const uint8_t> bytes) const;
   bool hasIndexLaw(AllocIdx idx) const;
-
+  bool externalDenseOk() const { return external_dense_ok_; }
   const std::string& name() const { return plan_.name; }
   Profile profile() const { return plan_.profile; }
   const std::string& requestsDigest() const { return requests_digest_; }
   const std::string& buildDigest() const { return build_digest_; }
   const Program& program(const KernelSpec& k) const { return plan_.programs[k.program]; }
   const std::vector<ExtentLaw>& laws() const { return plan_.laws; }
-  const std::vector<std::string>& extentNames() const {
-    return plan_.extent_names;
-  }
-  const std::vector<AllocSpec>& allocations() const {
-    return plan_.allocations;
-  }
+  const std::vector<std::string>& extentNames() const { return plan_.extent_names; }
+  const std::vector<AllocSpec>& allocations() const { return plan_.allocations; }
   const std::vector<ViewSpec>& views() const { return plan_.views; }
   const std::vector<KernelSpec>& kernels() const { return plan_.kernels; }
-
-  const std::vector<ResolvedAlloc>& resolvedAllocs() const {
-    return resolved_allocs_;
-  }
-  const std::vector<PhysicalBufferSpec>& physicalBuffers() const {
-    return physical_buffers_;
-  }
-  // Exact physical byte offset for a view inside its owning PhysicalBufferSpec.
+  const std::vector<ResolvedAlloc>& resolvedAllocs() const { return resolved_allocs_; }
+  const std::vector<PhysicalBufferSpec>& physicalBuffers() const { return physical_buffers_; }
   PhysBufIdx viewPhysicalBuffer(ViewIdx v) const;
   uint64_t bindingOffset(const KernelSpec& k, ViewIdx v) const;
-
   std::optional<AllocIdx> findAlloc(std::string_view id) const;
   std::optional<ExtentIdx> findExtent(std::string_view name) const;
-
  private:
   friend class MetalSession;
   ValidatedPlan() = default;
-  // Immutable at admission and consumed exactly once by a prepared session.
+  void buildLookupTables();
   std::vector<std::unique_ptr<const char[]>> weights_;
   std::string requests_digest_, build_digest_;
   ExecutionPlan plan_;
   std::vector<ResolvedAlloc> resolved_allocs_;
   std::vector<PhysicalBufferSpec> physical_buffers_;
+  std::unordered_map<std::string_view, AllocIdx> alloc_index_;
+  std::unordered_map<std::string_view, ExtentIdx> extent_index_;
+  bool external_dense_ok_ = false;
 };
 
 // Runtime extents supplied per execution call (indexed by ExtentIdx; std::nullopt

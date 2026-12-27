@@ -325,7 +325,7 @@ mutual
                 armPairs = map (\(t, _) => (armLabel t, t)) grouped
             s2 <- foldlM (\s, (t, keys) => foldlM (dispatch scSc scR (armLabel t)) s keys) s1 grouped
             DoneStrict s3 rem1 lt1 <- emitRegionP kernel rem acc defR retTgt activeLoops s2
-            let acc1 = case acc of MkAccLT step => step (length rem1) lt1
+            let 0 acc1 = case acc of MkAccLT step => step (length rem1) lt1
             DoneRegions s4 rem2 le2 <- emitSwitchArmBodiesP kernel rem1 acc1 retTgt activeLoops endL armPairs (insn ("bra " ++ endL ++ ";") s3)
             Right (DoneRegions (label endL s4) rem2 (subTrans le2 (lteSuccLeft lt1)))
           _ => ptxArity term

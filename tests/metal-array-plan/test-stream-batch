@@ -59,7 +59,7 @@ def dispatch(i,k,args,dynamic=False):
                 grid=grid,x=4,y=1,z=1,args=args,sync=1)
 
 def plan(allocs,views,kernels,calls,outputs):
-    return dict(family=16,profile=1,language=1,flags=0,wire=18,features=0,credits=1,
+    return dict(family=16,profile=1,language=1,flags=0,wire=19,features=0,credits=1,
                 requests=requests,build=build,name='stream',allocs=allocs,views=views,
                 kernels=kernels,dispatches=calls,extents=[],checks=[],
                 exports=[dict(view=x,policy=1) for x in outputs])
@@ -417,7 +417,7 @@ for family,profile in [(26,6),(27,7)]:
     q=deepcopy(p)
     q.update(family=family,profile=profile)
     reject(q,'why=device_unsupported')
-for change in [dict(family=19,profile=2),dict(profile=0),dict(family=21),dict(profile=2),dict(family=17),dict(language=3),dict(wire=17)]:
+for change in [dict(family=19,profile=2),dict(profile=0),dict(family=21),dict(profile=2),dict(family=17),dict(language=3),dict(wire=17),dict(wire=18)]:
     q=deepcopy(p)
     q.update(change)
     reject(q,'wrong GPU profile')

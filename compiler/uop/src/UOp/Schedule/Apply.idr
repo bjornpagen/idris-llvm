@@ -20,141 +20,13 @@ import UOp.Types
 %hide UOp.TargetProofs.MmaGeom.m
 %hide UOp.TargetProofs.MmaGeom.k
 
+-- Array kernels and scheduled kernels use one state thread. Only the
+-- instruction emitters can mint references. The type and the reduction
+-- index's region are erased once the corresponding instructions exist.
 public export
 i64T : Ty
 i64T = TInt W64 Signed
 
-public export
-natMax : Nat -> Nat -> Nat
-natMax Z     b     = b
-natMax (S a) Z     = S a
-natMax (S a) (S b) = S (natMax a b)
-
-public export
-maxList : Nat -> List Nat -> Nat
-maxList acc []        = acc
-maxList acc (x :: xs) = maxList (natMax acc x) xs
-
-public export
-sumGaps : Nat -> List Nat -> Nat
-sumGaps _ []        = 0
-sumGaps m (x :: xs) = minus m x + sumGaps m xs
-
-||| Single-pass online step maintaining `(count, runningMax, runningGapSum)`.
-public export
-onlineStep : (Nat, Nat, Nat) -> Nat -> (Nat, Nat, Nat)
-onlineStep (cnt, m, d) x =
-  let m' = natMax m x
-  in (S cnt, m', d + cnt * minus m' m + minus m' x)
-
-public export
-onlineRun : (Nat, Nat, Nat) -> List Nat -> (Nat, Nat, Nat)
-onlineRun st []        = st
-onlineRun st (x :: xs) = onlineRun (onlineStep st x) xs
-
-0 lteMaxLeft : (a, b : Nat) -> LTE a (natMax a b)
-lteMaxLeft Z     _     = LTEZero
-lteMaxLeft (S a) Z     = reflexive {rel = LTE}
-lteMaxLeft (S a) (S b) = LTESucc (lteMaxLeft a b)
-
-0 lteMaxRight : (a, b : Nat) -> LTE b (natMax a b)
-lteMaxRight Z     b     = reflexive {rel = LTE}
-lteMaxRight (S _) Z     = LTEZero
-lteMaxRight (S a) (S b) = LTESucc (lteMaxRight a b)
-
-0 minusZeroSplit : (m, m' : Nat) -> LTE m m' -> m' = m + minus m' m
-minusZeroSplit Z     m'     _           = sym (minusZeroRight m')
-minusZeroSplit (S _) Z      p           = absurd p
-minusZeroSplit (S m) (S m') (LTESucc p) = cong S (minusZeroSplit m m' p)
-
-0 minusSplit : (x, m, m' : Nat) -> LTE x m -> LTE m m' ->
-               minus m' x = minus m x + minus m' m
-minusSplit Z     Z     Z      _          _          = Refl
-minusSplit Z     Z     (S m') _          _          = Refl
-minusSplit Z     (S m) Z      _          q          = absurd q
-minusSplit Z     (S m) (S m') _          (LTESucc p) = cong S (minusZeroSplit m m' p)
-minusSplit (S _) Z     _      p          _          = absurd p
-minusSplit (S _) (S _) Z      _          q          = absurd q
-minusSplit (S x) (S m) (S m') (LTESucc p) (LTESucc q) = minusSplit x m m' p q
-
-public export
-data AllLte : Nat -> List Nat -> Type where
-  ALNil  : AllLte m []
-  ALCons : LTE x m -> AllLte m xs -> AllLte m (x :: xs)
-
-0 allLteWeaken : LTE m m' -> AllLte m xs -> AllLte m' xs
-allLteWeaken _  ALNil        = ALNil
-allLteWeaken le (ALCons h t) = ALCons (transitive h le) (allLteWeaken le t)
-
-0 sumGapsRescale : (m, m' : Nat) -> (xs : List Nat) ->
-                   AllLte m xs -> LTE m m' ->
-                   sumGaps m' xs = sumGaps m xs + length xs * minus m' m
-sumGapsRescale _ _  []        _            _  = Refl
-sumGapsRescale m m' (x :: xs) (ALCons h t) le =
-  rewrite minusSplit x m m' h le in
-  rewrite sumGapsRescale m m' xs t le in
-  rewrite sym (plusAssociative (minus m x) (minus m' m) (sumGaps m xs + length xs * minus m' m)) in
-  rewrite plusAssociative (minus m' m) (sumGaps m xs) (length xs * minus m' m) in
-  rewrite plusCommutative (minus m' m) (sumGaps m xs) in
-  rewrite sym (plusAssociative (sumGaps m xs) (minus m' m) (length xs * minus m' m)) in
-  plusAssociative (minus m x) (sumGaps m xs) (minus m' m + length xs * minus m' m)
-
-0 onlineRunInv : (seen, rest : List Nat) -> (m : Nat) -> AllLte m seen ->
-                 onlineRun (length seen, m, sumGaps m seen) rest =
-                 (length seen + length rest, maxList m rest, sumGaps (maxList m rest) (seen ++ rest))
-onlineRunInv seen [] m _ =
-  rewrite plusZeroRightNeutral (length seen) in
-  rewrite appendNilRightNeutral seen in Refl
-onlineRunInv seen (x :: xs) m allLe =
-  let leM = lteMaxLeft m x
-      leX = lteMaxRight m x
-      allNext = appendAll (allLteWeaken leM allLe) (ALCons leX ALNil)
-      lenEq : (length (seen ++ [x]) = S (length seen))
-      lenEq = lenSnoc seen x
-      sumEq : (sumGaps m seen + length seen * minus (natMax m x) m + minus (natMax m x) x = sumGaps (natMax m x) (seen ++ [x]))
-      sumEq = rewrite sumGapsAppend (natMax m x) seen x in rewrite sumGapsRescale m (natMax m x) seen allLe leM in Refl
-      lhsEq : (onlineRun (S (length seen), natMax m x, sumGaps m seen + length seen * minus (natMax m x) m + minus (natMax m x) x) xs
-               = onlineRun (length (seen ++ [x]), natMax m x, sumGaps (natMax m x) (seen ++ [x])) xs)
-      lhsEq = rewrite lenEq in rewrite sumEq in Refl
-      rhsLen : (length (seen ++ [x]) + length xs = length seen + S (length xs))
-      rhsLen = rewrite lenEq in plusSuccRightSucc (length seen) (length xs)
-      rhsApp : ((seen ++ [x]) ++ xs = seen ++ (x :: xs))
-      rhsApp = sym (appendAssociative seen [x] xs)
-  in trans lhsEq (rewrite sym rhsLen in rewrite sym rhsApp in onlineRunInv (seen ++ [x]) xs (natMax m x) allNext)
-  where
-    0 lenSnoc : (as : List a) -> (y : a) -> length (as ++ [y]) = S (length as)
-    lenSnoc []        _ = Refl
-    lenSnoc (_ :: as) y = cong S (lenSnoc as y)
-
-    0 appendAll : AllLte k as -> AllLte k bs -> AllLte k (as ++ bs)
-    appendAll ALNil        bs = bs
-    appendAll (ALCons h t) bs = ALCons h (appendAll t bs)
-
-    0 sumGapsAppend : (k : Nat) -> (as : List Nat) -> (y : Nat) ->
-                      sumGaps k (as ++ [y]) = sumGaps k as + minus k y
-    sumGapsAppend k []        y = plusZeroRightNeutral (minus k y)
-    sumGapsAppend k (a :: as) y =
-      rewrite sumGapsAppend k as y in plusAssociative (minus k a) (sumGaps k as) (minus k y)
-
-||| A single scan gives the same maximum and gap sum as two passes over naturals.
-public export
-0 onlineRescaleSound : (xs : List Nat) ->
-                       onlineRun (0, 0, 0) xs = (length xs, maxList 0 xs, sumGaps (maxList 0 xs) xs)
-onlineRescaleSound xs = onlineRunInv [] xs 0 ALNil
-
-||| Explicit S2 merge boundary witness: the natural-number identity above
-||| grants NO permission to reorder strict floating-point reductions.
-public export
-record OnlineMergeSpec where
-  constructor MkOnlineMergeSpec
-  chunkContract : FpContract
-  0 permitsMerge : (chunkContract.allowReassoc && chunkContract.allowApproxMath) = True
-  0 natIdentity  : (xs : List Nat) ->
-                   onlineRun (0, 0, 0) xs = (length xs, maxList 0 xs, sumGaps (maxList 0 xs) xs)
-
--- Array kernels and scheduled kernels use one state thread. Only the
--- instruction emitters can mint references. The type and the reduction
--- index's region are erased once the corresponding instructions exist.
 public export
 i32T : Ty
 i32T = TInt W32 Signed
@@ -502,39 +374,6 @@ data ConstructionClaim
   = ProductClaim (ContractionDesc, Bits32, UOpId, UOpId)
   | ArrayClaim UOpId UOpId
 
-export
-data KernelSource
-  = Incoming FnGraph
-  | Generated KernelConstruction FnGraph (Either ContractionReject ConstructionClaim)
-
-export generalKernel : FnGraph -> KernelSource
-generalKernel = Incoming
-
-export sourceGraph : KernelSource -> FnGraph
-sourceGraph (Incoming g) = g
-sourceGraph (Generated _ g _) = g
-
-export constructionClaim : KernelSource -> Maybe (KernelConstruction, Either ContractionReject ConstructionClaim)
-constructionClaim (Incoming _) = Nothing
-constructionClaim (Generated c _ claim) = Just (c, claim)
-
-export productClaim : KernelSource -> Maybe (Either ContractionReject (ContractionDesc, Bits32, UOpId, UOpId))
-productClaim (Generated (ConstructDenseProduct {}) _ (Right (ProductClaim d))) = Just (Right d)
-productClaim (Generated (ConstructDenseProduct {}) _ (Left e)) = Just (Left e)
-productClaim _ = Nothing
-
-export kernelConstruction : KernelSource -> Maybe KernelConstruction
-kernelConstruction (Incoming _) = Nothing
-kernelConstruction (Generated c _ _) = Just c
-
-export
-0 generalKernelUnlicensed : (g : FnGraph) -> kernelConstruction (generalKernel g) = Nothing
-generalKernelUnlicensed _ = Refl
-
-export
-0 incomingUnclaimed : (g : FnGraph) -> constructionClaim (generalKernel g) = Nothing
-incomingUnclaimed _ = Refl
-
 extentClaim : List Nat -> a -> Either ContractionReject a
 extentClaim dims val =
   let longest = foldl max 0 dims
@@ -668,10 +507,44 @@ buildKernel (ConstructWeightedRows name rows bits) =
   in (fst built, extentClaim (rowExtentDims rows) (ArrayClaim (fst (snd built)) (snd (snd built))))
 
 export
+data KernelSource : Type where
+  Incoming  : FnGraph -> KernelSource
+  Generated : (c : KernelConstruction) -> (g : FnGraph) ->
+              (claim : Either ContractionReject ConstructionClaim) ->
+              (0 exactG : g = fst (buildKernel c)) ->
+              (0 exactC : claim = snd (buildKernel c)) -> KernelSource
+
+export generalKernel : FnGraph -> KernelSource
+generalKernel = Incoming
+
+export sourceGraph : KernelSource -> FnGraph
+sourceGraph (Incoming g) = g
+sourceGraph (Generated _ g _ _ _) = g
+
+export constructionClaim : KernelSource -> Maybe (KernelConstruction, Either ContractionReject ConstructionClaim)
+constructionClaim (Incoming _) = Nothing
+constructionClaim (Generated c _ claim _ _) = Just (c, claim)
+
+export productClaim : KernelSource -> Maybe (Either ContractionReject (ContractionDesc, Bits32, UOpId, UOpId))
+productClaim (Generated (ConstructDenseProduct {}) _ (Right (ProductClaim d)) _ _) = Just (Right d)
+productClaim (Generated (ConstructDenseProduct {}) _ (Left e) _ _) = Just (Left e)
+productClaim _ = Nothing
+
+export kernelConstruction : KernelSource -> Maybe KernelConstruction
+kernelConstruction (Incoming _) = Nothing
+kernelConstruction (Generated c _ _ _ _) = Just c
+
+export
+0 generalKernelUnlicensed : (g : FnGraph) -> kernelConstruction (generalKernel g) = Nothing
+generalKernelUnlicensed _ = Refl
+
+export
+0 incomingUnclaimed : (g : FnGraph) -> constructionClaim (generalKernel g) = Nothing
+incomingUnclaimed _ = Refl
+
+export
 constructKernel : KernelConstruction -> KernelSource
-constructKernel c =
-  let built = buildKernel c
-  in Generated c (fst built) (snd built)
+constructKernel c = Generated c (fst (buildKernel c)) (snd (buildKernel c)) Refl Refl
 
 export
 denseProduct : String -> RowExtent -> Nat -> Nat -> DensePrec -> RhsLayout -> FpContract -> Bits64 -> KernelSource
@@ -707,3 +580,14 @@ constructClaimed : (c : KernelConstruction) -> Either ContractionReject (Constru
 constructClaimed c with (snd (buildKernel c)) proof eq
   _ | Left err    = Left err
   _ | Right claim = Right (AdmittedConstruction c claim (cong (\r => Just (c, r)) eq))
+
+||| Recover the exact origin of any `KernelSource` without erasing its proof.
+||| `Incoming` graphs stay strictly in `Left`; `Generated` graphs carry their
+||| exact `ConstructedKernel c` (or the construction rejection).
+export
+splitKernelSource : (k : KernelSource) ->
+                    Either (g : FnGraph ** k = generalKernel g)
+                           (c : KernelConstruction ** (k = constructKernel c, Either ContractionReject (ConstructedKernel c)))
+splitKernelSource (Incoming g) = Left (g ** Refl)
+splitKernelSource (Generated c _ _ Refl Refl) =
+  Right (c ** (Refl, constructClaimed c))

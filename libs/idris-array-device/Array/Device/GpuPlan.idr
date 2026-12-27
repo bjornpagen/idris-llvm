@@ -59,7 +59,7 @@ table f xs = count32 (length xs) <+> foldMap f xs
 export label : String -> Block
 label s =
   let n = cast {to=Nat} (stringByteLength s) in
-  if n == 0 || elem '\0' (unpack s) then Invalid "empty or NUL label"
+  if n == 0 || isInfixOf "\0" s then Invalid "empty or NUL label"
     else count32 n <+> Put n (\b,i => setString b i s $> True)
 
 export digest : Digest -> Block
@@ -82,7 +82,7 @@ weightsFile dir path = do
 codeBytes : String -> Block
 codeBytes src =
   let n = stringByteLength src in
-  if n <= 0 || elem '\0' (unpack src) then Invalid "empty or NUL kernel"
+  if n <= 0 || isInfixOf "\0" src then Invalid "empty or NUL kernel"
     else Put (40 + cast n) $ \b,i => do
       setBits64 b (i + 32) (cast n)
       setString b (i + 40) src
@@ -120,18 +120,43 @@ public export
 Capture : HwTarget -> Type
 Capture hw = Subset (SourceGraph hw UOp.ExtSym.noImports) (CanonicalCapture hw)
 
--- Feed each complete length-prefixed request before encoding the next.
--- Only one graph's wire bytes need to coexist with the executable.
+-- Stream the 8-byte length prefix, framed header, and each function body
+-- separately so only one graph's wire bytes coexist with the executable.
+streamBufCap : Int
+streamBufCap = 65536
+
+flushSlice : RawStream s -> Buffer -> Int -> EitherT String IO ()
+flushSlice _ _ 0 = pure ()
+flushSlice stream buf n = do
+  Just sl <- liftIO (slice buf 0 n) | Nothing => left "invalid stream buffer slice"
+  liftIO (updateRaw stream sl)
+
+feedBytes : RawStream s -> Buffer -> Int -> List Bits8 -> EitherT String IO Int
+feedBytes _ _ pos [] = pure pos
+feedBytes stream buf pos (b :: bs) = do
+  liftIO (setBits8 buf pos b)
+  let next = pos + 1
+  if next == streamBufCap
+    then flushSlice stream buf next *> feedBytes stream buf 0 bs
+    else feedBytes stream buf next bs
+
 requests : (hw : HwTarget) -> RawStream s -> List (Capture hw) -> IO (Either String ())
 requests _ _ [] = pure (Right ())
-requests hw stream (Element src _ :: fs) = do
-  let m = src.input.mod
-      payload = encodeRequestHeader hw src ++ encodeListElems encodeFnBody m.fns
-      n = length payload
-  Right buf <- materialize (extent n <+> Put n (\b,i => fillBuf b i payload $> True))
-    | Left e => pure (Left e)
-  updateRaw stream !(wholeBuffer buf)
-  requests hw stream fs
+requests hw stream units = do
+  Just buf <- newBuffer streamBufCap | Nothing => pure (Left "stream buffer allocation failed")
+  runEitherT (go buf units)
+  where
+    go : Buffer -> List (Capture hw) -> EitherT String IO ()
+    go _ [] = pure ()
+    go buf (Element src _ :: fs) = do
+      let n = requestByteLength hw src
+      when (n > 9223372036854775807) (left "extent exceeds i64")
+      liftIO (setBits64 buf 0 (cast n))
+      flushSlice stream buf 8
+      feedRequestChunks (\chunk => do
+        end <- feedBytes stream buf 0 chunk
+        flushSlice stream buf end) hw src
+      go buf fs
 
 export size : Nat -> Block -> Block
 size _ (Invalid e) = Invalid e

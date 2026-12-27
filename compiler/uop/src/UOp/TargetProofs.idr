@@ -248,34 +248,6 @@ allConcreteTargets =
   , TgtX86 Zen3, TgtX86 Zen4, TgtX86 Zen5
   , TgtWasm64 ] ++ map TgtGpu allGpuProfiles
 
-public export
-0 concreteTargetCount : length UOp.TargetProofs.allConcreteTargets = 21
-concreteTargetCount = Refl
-
-public export
-0 concreteTargetCodeRoundtrip : (t : ConcreteTarget) -> concreteTargetFromCode (concreteTargetCode t) = Just t
-concreteTargetCodeRoundtrip (TgtMac MacHost)              = Refl
-concreteTargetCodeRoundtrip (TgtMac MacM1)                = Refl
-concreteTargetCodeRoundtrip (TgtMac MacM2)                = Refl
-concreteTargetCodeRoundtrip (TgtMac MacM3)                = Refl
-concreteTargetCodeRoundtrip (TgtMac MacM4)                = Refl
-concreteTargetCodeRoundtrip (TgtMac MacM5)                = Refl
-concreteTargetCodeRoundtrip (TgtMac MacM6)                = Refl
-concreteTargetCodeRoundtrip (TgtIos IosIPad)              = Refl
-concreteTargetCodeRoundtrip (TgtIos IosIPhone18Pro)       = Refl
-concreteTargetCodeRoundtrip (TgtArm64Linux Arm64Linux4K)  = Refl
-concreteTargetCodeRoundtrip (TgtArm64Linux Arm64Linux16K) = Refl
-concreteTargetCodeRoundtrip (TgtX86 Zen3)                 = Refl
-concreteTargetCodeRoundtrip (TgtX86 Zen4)                 = Refl
-concreteTargetCodeRoundtrip (TgtX86 Zen5)                 = Refl
-concreteTargetCodeRoundtrip TgtWasm64                     = Refl
-concreteTargetCodeRoundtrip (TgtGpu (ProfMetal MetalM2)) = Refl
-concreteTargetCodeRoundtrip (TgtGpu (ProfMetal (MetalFamily Apple10))) = Refl
-concreteTargetCodeRoundtrip (TgtGpu (ProfMetal (MetalFamily Apple11))) = Refl
-concreteTargetCodeRoundtrip (TgtGpu (ProfPtx PtxSm86)) = Refl
-concreteTargetCodeRoundtrip (TgtGpu (ProfPtx (PtxBlackwell Sm100a))) = Refl
-concreteTargetCodeRoundtrip (TgtGpu (ProfPtx (PtxBlackwell Sm103a))) = Refl
-
 ||| CLI / user-level target selection separating unresolved host discovery from
 ||| concrete hardware targets.
 public export
@@ -409,12 +381,146 @@ isTaggedMacTarget _              = False
 public export data Mxf4Mode     = Mxf4SwUnpack | Mxf4Tcgen05
 
 public export
+record GridLimits where
+  constructor MkGridLimits
+  maxGridX, maxGridY, maxGridZ : Nat
+  maxGlobalCoord32             : Maybe Nat
+
+public export
+record GroupLimits where
+  constructor MkGroupLimits
+  maxBlockX, maxBlockY, maxBlockZ : Nat
+  maxThreadsPerGroup              : Nat
+  subgroupWidth                   : Nat
+  maxLocalBytesPerThread          : Nat
+  maxBufferSlots                  : Nat
+  maxNamedBarriers                : Nat
+  maxClusterBlocks                : Nat
+  allowsCrossBlockSpin            : Bool
+
+public export
+data SharedLimits
+  = ||| perSm, maxBlockOptIn, maxStatic, align, tmaAlign (bytes)
+    PtxSharedLim Nat Nat Nat Nat Nat
+  | ||| maxThreadgroup, align (bytes)
+    MetalTgLim Nat Nat
+
+public export
+record SmLimits where
+  constructor MkSmLimits
+  maxThreadsPerSm  : Nat
+  maxWarpsPerSm    : Nat
+  regsPerSm        : Nat
+  maxRegsPerThread : Nat
+  regGranularity   : Nat
+  subPartitions    : Nat
+
+public export
+record TmemLimits where
+  constructor MkTmemLimits
+  bytesPerSm : Nat
+  maxCols    : Nat
+  minCols    : Nat
+
+public export
+maxStaticSharedOf : SharedLimits -> Nat
+maxStaticSharedOf (PtxSharedLim _ _ st _ _) = st
+maxStaticSharedOf (MetalTgLim tg _)         = tg
+
+public export
+maxBlockSharedOf : SharedLimits -> Nat
+maxBlockSharedOf (PtxSharedLim _ opt _ _ _) = opt
+maxBlockSharedOf (MetalTgLim tg _)          = tg
+
+public export
+sharedAlignOf : SharedLimits -> Nat
+sharedAlignOf (PtxSharedLim _ _ _ al _) = al
+sharedAlignOf (MetalTgLim _ al)         = al
+
+public export
 record MmaGeom where
   constructor MkMmaGeom
   m, n, k : Nat
   0 posM  : LTE 1 m
   0 posN  : LTE 1 n
   0 posK  : LTE 1 k
+
+-- Blackwell `tcgen05.mma.cta_group::1.kind::f16` (PTX ISA §9.7.18.2.1 Table 48):
+-- dense K is strictly 16, sparse K is strictly 32, eligible M ∈ {64, 128},
+-- eligible N ∈ {8, 16, ..., 256} (step 8). Scheduling/logical tiles live separately
+-- in `LogicalTile` so `16x16x16` can never be relabeled as the hardware instruction.
+public export
+tcgen05DenseK : Nat
+tcgen05DenseK = 16
+
+public export
+tcgen05SparseK : Nat
+tcgen05SparseK = 32
+
+public export
+data Tcgen05DenseM : Nat -> Type where
+  TcM64  : Tcgen05DenseM 64
+  TcM128 : Tcgen05DenseM 128
+
+public export
+record Tcgen05DenseN (n : Nat) where
+  constructor MkTcgen05DenseN
+  nSteps  : Nat
+  0 lo    : LTE 1 nSteps
+  0 hi    : LTE nSteps 32
+  0 exact : n = nSteps * 8
+
+public export
+record Tcgen05DenseInstr where
+  constructor MkTcgen05DenseInstr
+  m, n     : Nat
+  0 validM : Tcgen05DenseM m
+  0 validN : Tcgen05DenseN n
+
+public export
+ptxBlackwellEmittedDense : Tcgen05DenseInstr
+ptxBlackwellEmittedDense =
+  MkTcgen05DenseInstr 128 64 TcM128
+    (MkTcgen05DenseN 8 (LTESucc LTEZero)
+      (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))
+      Refl)
+
+public export
+record LogicalTile where
+  constructor MkLogicalTile
+  tileM, tileN, tileK : Nat
+  sgM, sgN            : Nat
+
+public export
+record Tcgen05LogicalTileFits (instr : Tcgen05DenseInstr) (tile : LogicalTile) where
+  constructor MkTcgen05LogicalTileFits
+  mSteps, nSteps, kSteps : Nat
+  0 posM  : LTE 1 mSteps
+  0 posN  : LTE 1 nSteps
+  0 posK  : LTE 1 kSteps
+  0 eqM   : tile.tileM = mSteps * instr.m
+  0 eqN   : tile.tileN = nSteps * instr.n
+  0 eqK   : tile.tileK = kSteps * UOp.TargetProofs.tcgen05DenseK
+  0 warps : tile.sgM * tile.sgN * 32 = 128
+
+||| Hardware matrix instruction geometry across all GPU profiles.
+||| Distinguishes fixed warp-level MMA atoms from CTA-level dense Blackwell `tcgen05`.
+public export
+data GpuMmaSpec : Type where
+  MmaWarpAtom      : MmaGeom -> GpuMmaSpec
+  MmaTcgen05Dense  : (instr : Tcgen05DenseInstr) -> (denseK : Nat) ->
+                     (0 kEq : denseK = UOp.TargetProofs.tcgen05DenseK) -> GpuMmaSpec
+
+||| Single authoritative GPU limits table (supersedes any second table in Schedule.Spec).
+public export
+record GpuLimits where
+  constructor MkGpuLimits
+  grid   : GridLimits
+  group  : GroupLimits
+  shared : SharedLimits
+  sm     : Maybe SmLimits
+  tmem   : Maybe TmemLimits
+  mma    : GpuMmaSpec
 
 public export
 record CpuCaps where
@@ -434,13 +540,13 @@ record CpuCaps where
 public export
 record GpuCaps where
   constructor MkGpuCaps
-  pageSize                                       : PageSize
+  pageSize                                            : PageSize
   cacheLineBytes, vectorBits, warpWidth, sharedMemBytes : Nat
-  0 warpGt1                                      : LTE 2 warpWidth
-  0 posShared                                    : LTE 1 sharedMemBytes
-  mma                                            : Maybe MmaGeom
-  hasUnifiedMemory                               : Bool
-  hasAsyncCopy                                   : Bool
+  0 warpGt1                                           : LTE 2 warpWidth
+  0 posShared                                         : LTE 1 sharedMemBytes
+  mma                                                 : GpuMmaSpec
+  hasUnifiedMemory                                    : Bool
+  hasAsyncCopy                                        : Bool
 
 public export
 data TargetCaps
@@ -476,8 +582,27 @@ ptxAmpereMma : MmaGeom
 ptxAmpereMma = MkMmaGeom 16 8 16 (LTESucc LTEZero) (LTESucc LTEZero) (LTESucc LTEZero)
 
 public export
-ptxBlackwellMma : MmaGeom
-ptxBlackwellMma = MkMmaGeom 16 16 32 (LTESucc LTEZero) (LTESucc LTEZero) (LTESucc LTEZero)
+gpuLimits : GpuProfileId -> GpuLimits
+gpuLimits (ProfMetal _) = MkGpuLimits
+  (MkGridLimits 4294967295 4294967295 4294967295 (Just 4294967295))
+  (MkGroupLimits 1024 1024 1024 1024 32 16384 31 0 1 False)
+  (MetalTgLim 32768 16)
+  Nothing Nothing
+  (MmaWarpAtom metalMma)
+gpuLimits (ProfPtx PtxSm86) = MkGpuLimits
+  (MkGridLimits 2147483647 65535 65535 Nothing)
+  (MkGroupLimits 1024 1024 64 1024 32 0 128 16 1 False)
+  (PtxSharedLim 102400 101376 49152 16 0)
+  (Just (MkSmLimits 1536 48 65536 255 8 4))
+  Nothing
+  (MmaWarpAtom ptxAmpereMma)
+gpuLimits (ProfPtx (PtxBlackwell _)) = MkGpuLimits
+  (MkGridLimits 2147483647 65535 65535 Nothing)
+  (MkGroupLimits 1024 1024 64 1024 32 0 128 16 16 False)
+  (PtxSharedLim 233472 232448 49152 16 128)
+  (Just (MkSmLimits 2048 64 65536 255 8 4))
+  (Just (MkTmemLimits 262144 512 32))
+  (MmaTcgen05Dense ptxBlackwellEmittedDense 16 Refl)
 
 public export
 macCaps : MacTier -> CpuCaps
@@ -507,12 +632,18 @@ x86Caps Zen5 = MkCpuCaps Page4K 64 512 Nothing False True True True  False False
 
 public export
 metalCaps : MetalTier -> GpuCaps
-metalCaps _ = MkGpuCaps Page16K 128 1024 32 32768 (LTESucc (LTESucc LTEZero)) (LTESucc LTEZero) (Just metalMma) True False
+metalCaps _ = MkGpuCaps Page16K 128 1024 32 32768
+                        (LTESucc (LTESucc LTEZero)) (LTESucc LTEZero)
+                        (MmaWarpAtom metalMma) True False
 
 public export
 ptxCaps : PtxTier -> GpuCaps
-ptxCaps PtxSm86   = MkGpuCaps Page4K 128 1024 32 101376 (LTESucc (LTESucc LTEZero)) (LTESucc LTEZero) (Just ptxAmpereMma)    False True
-ptxCaps (PtxBlackwell _) = MkGpuCaps Page4K 128 1024 32 232448 (LTESucc (LTESucc LTEZero)) (LTESucc LTEZero) (Just ptxBlackwellMma) False True
+ptxCaps PtxSm86 = MkGpuCaps Page4K 128 1024 32 101376
+                            (LTESucc (LTESucc LTEZero)) (LTESucc LTEZero)
+                            (MmaWarpAtom ptxAmpereMma) False True
+ptxCaps (PtxBlackwell _) = MkGpuCaps Page4K 128 1024 32 232448
+                                     (LTESucc (LTESucc LTEZero)) (LTESucc LTEZero)
+                                     (MmaTcgen05Dense ptxBlackwellEmittedDense 16 Refl) False True
 
 public export
 targetCaps : ConcreteTarget -> TargetCaps
@@ -557,8 +688,9 @@ GpuGeomValid g =
   ( g.warpWidth * 4 = g.cacheLineBytes
   , g.warpWidth * 32 = g.vectorBits
   , LTE 1 g.sharedMemBytes
-  , (mma : MmaGeom ** (g.mma = Just mma, (e ** (LTE 1 e, mma.m * mma.n = g.warpWidth * e))))
-  )
+  , case g.mma of
+      MmaWarpAtom mma => (e ** (LTE 1 e, mma.m * mma.n = g.warpWidth * e))
+      MmaTcgen05Dense instr k _ => (k = 16, (e ** (LTE 1 e, instr.m * instr.n = g.warpWidth * e))) )
 
 public export
 TargetGeomValid : TargetCaps -> Type
@@ -587,9 +719,9 @@ targetGeomValid (TgtX86 Zen3)                 = ((16 ** (LTESucc LTEZero, Refl))
 targetGeomValid (TgtX86 Zen4)                 = ((16 ** (LTESucc LTEZero, Refl)), (8 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
 targetGeomValid (TgtX86 Zen5)                 = ((16 ** (LTESucc LTEZero, Refl)), (8 ** (LTESucc LTEZero, Refl)), LTESucc LTEZero)
 targetGeomValid TgtWasm64                     = ()
-targetGeomValid (TgtGpu (ProfMetal _)) = (Refl, Refl, LTESucc LTEZero, (metalMma ** (Refl, (2 ** (LTESucc LTEZero, Refl)))))
-targetGeomValid (TgtGpu (ProfPtx PtxSm86)) = (Refl, Refl, LTESucc LTEZero, (ptxAmpereMma ** (Refl, (4 ** (LTESucc LTEZero, Refl)))))
-targetGeomValid (TgtGpu (ProfPtx (PtxBlackwell _))) = (Refl, Refl, LTESucc LTEZero, (ptxBlackwellMma ** (Refl, (8 ** (LTESucc LTEZero, Refl)))))
+targetGeomValid (TgtGpu (ProfMetal _)) = (Refl, Refl, LTESucc LTEZero, (2 ** (LTESucc LTEZero, Refl)))
+targetGeomValid (TgtGpu (ProfPtx PtxSm86)) = (Refl, Refl, LTESucc LTEZero, (4 ** (LTESucc LTEZero, Refl)))
+targetGeomValid (TgtGpu (ProfPtx (PtxBlackwell _))) = (Refl, Refl, LTESucc LTEZero, (Refl, (256 ** (LTESucc LTEZero, Refl))))
 
 ||| Sealed hardware descriptor. Constructible ONLY via `targetHardware`,
 ||| carrying zero text fields, zero sentinel numbers, and a machine-checked
@@ -689,14 +821,6 @@ hwSharedMemBytes hw = case hwCaps hw of
   _           => Nothing
 
 export
-hwMmaGeom : HwTarget -> Maybe MmaGeom
-hwMmaGeom hw = case hwCaps hw of
-  CapsCpu c   => c.mma
-  CapsMetal g => g.mma
-  CapsPtx g   => g.mma
-  _           => Nothing
-
-export
 hwHasDmp : HwTarget -> Bool
 hwHasDmp hw = case hwCaps hw of
   CapsCpu c => c.hasDmp
@@ -739,20 +863,8 @@ targetAppleHost = targetHardware (TgtMac MacHost)
 export targetAppleM6 : HwTarget
 targetAppleM6 = targetHardware (TgtMac MacM6)
 
-export targetArm64Linux4K : HwTarget
-targetArm64Linux4K = targetHardware (TgtArm64Linux Arm64Linux4K)
-
-export targetArm64Linux16K : HwTarget
-targetArm64Linux16K = targetHardware (TgtArm64Linux Arm64Linux16K)
-
-export targetZen3 : HwTarget
-targetZen3 = targetHardware (TgtX86 Zen3)
-
 export targetWasm64 : HwTarget
 targetWasm64 = targetHardware TgtWasm64
-
-export targetPtxSm86 : HwTarget
-targetPtxSm86 = gpuProfileTarget (ProfPtx PtxSm86)
 
 -- Total boundary display & LLVM descriptor functions (NEVER stored in HwTarget)
 
@@ -866,10 +978,6 @@ targetDataLayout (TgtX86 _)        = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64
 targetDataLayout TgtWasm64         = "e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"
 targetDataLayout (TgtGpu (ProfPtx _)) = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-i128:128:128-f32:32:32-f64:64:64-v16:16:16-v32:32:32-v64:64:64-v128:128:128-n16:32:64"
 
-public export
-0 hwTargetGeometrySound : (t : ConcreteTarget) -> TargetGeomValid (targetCaps t)
-hwTargetGeometrySound = targetGeomValid
-
 -- 2. Refined Rangeify 1D -> 2D Tile-Split Bijection & Non-Multiple Tail Guard
 
 ||| Refined Euclidean split of index `i` by tile width `S tm`:
@@ -881,10 +989,12 @@ record TileSplit (tm, i : Nat) where
   laneIdx  : Fin (S tm)
   0 exact  : blockIdx * S tm + finToNat laneIdx = i
 
+public export
 data FinStep : (tm : Nat) -> Fin (S tm) -> Type where
   StepNext : (next : Fin (S tm)) -> (0 eq : finToNat next = S (finToNat r)) -> FinStep tm r
   StepWrap : (0 eq : S (finToNat r) = S tm) -> FinStep tm r
 
+public export
 finStep : (tm : Nat) -> (r : Fin (S tm)) -> FinStep tm r
 finStep Z     FZ     = StepWrap Refl
 finStep (S _) FZ     = StepNext (FS FZ) Refl
@@ -892,18 +1002,22 @@ finStep (S m) (FS r) = case finStep m r of
   StepNext next eq => StepNext (FS next) (cong S eq)
   StepWrap eq      => StepWrap (cong S eq)
 
+public export
 0 plusSuccRight : (a, b : Nat) -> a + S b = S (a + b)
 plusSuccRight Z     _ = Refl
 plusSuccRight (S a) b = cong S (plusSuccRight a b)
 
+public export
 0 plusZeroRight : (a : Nat) -> a + 0 = a
 plusZeroRight Z     = Refl
 plusZeroRight (S a) = cong S (plusZeroRight a)
 
+public export
 0 plusCommNat : (a, b : Nat) -> a + b = b + a
 plusCommNat Z     b = sym (plusZeroRight b)
 plusCommNat (S a) b = rewrite plusCommNat a b in sym (plusSuccRight b a)
 
+public export
 divModStep : (tm : Nat) -> TileSplit tm k -> TileSplit tm (S k)
 divModStep tm (MkTileSplit q r eqk) = case finStep tm r of
   StepNext next eqNext =>
@@ -986,63 +1100,6 @@ public export
 ceilDivTile : (tm, n : Nat) -> Nat
 ceilDivTile _  Z     = 0
 ceilDivTile tm (S k) = S (divModTile tm k).blockIdx
-
-0 divModStepMono : (tm : Nat) -> (s : TileSplit tm k) -> LTE s.blockIdx (divModStep tm s).blockIdx
-divModStepMono tm (MkTileSplit q r eq) with (finStep tm r)
-  _ | StepNext _ _ = reflexive {x = q}
-  _ | StepWrap _   = lteSuccRight (reflexive {x = q})
-
-0 blockIdxStepMono : (tm, k : Nat) -> LTE (divModTile tm k).blockIdx (divModTile tm (S k)).blockIdx
-blockIdxStepMono tm k = divModStepMono tm (divModTile tm k)
-
-0 blockIdxAddMono : (tm, i, d : Nat) -> LTE (divModTile tm i).blockIdx (divModTile tm (i + d)).blockIdx
-blockIdxAddMono tm i Z     = rewrite plusZeroRight i in reflexive
-blockIdxAddMono tm i (S d) =
-  rewrite plusSuccRight i d in
-  transitive (blockIdxAddMono tm i d) (blockIdxStepMono tm (i + d))
-
-0 lteToAdd : LTE i j -> (d ** i + d = j)
-lteToAdd LTEZero       = (_ ** Refl)
-lteToAdd (LTESucc lte) = let (d ** eq) = lteToAdd lte in (d ** cong S eq)
-
-0 divModBlockMono : (tm, i, j : Nat) -> LTE i j -> LTE (divModTile tm i).blockIdx (divModTile tm j).blockIdx
-divModBlockMono tm i j lte =
-  let (d ** eq) = lteToAdd lte
-  in rewrite sym eq in blockIdxAddMono tm i d
-
-||| Every in-bounds linear index `i < n` maps to a block strictly inside `ceilDivTile tm n`.
-public export
-0 tileGridCoversExtent : (tm, n, i : Nat) -> LTE (S i) n ->
-                         LTE (S (divModTile tm i).blockIdx) (ceilDivTile tm n)
-tileGridCoversExtent _  Z     _ lte         = absurd lte
-tileGridCoversExtent tm (S k) i (LTESucc p) = LTESucc (divModBlockMono tm i k p)
-
-0 finToNatNatToFinLT : (x, n : Nat) -> (0 lt : LTE (S x) n) -> finToNat (natToFinLT x {prf = lt}) = x
-finToNatNatToFinLT _     Z     lt           = absurd lt
-finToNatNatToFinLT Z     (S _) (LTESucc _)  = Refl
-finToNatNatToFinLT (S x) (S n) (LTESucc lt) = cong S (finToNatNatToFinLT x n lt)
-
-||| Non-multiple tail-guarded grid coverage: every `i < n` is hit by an in-grid `(g, l)`.
-public export
-0 tailGuardCoversAll : (tm, n, i : Nat) -> LTE (S i) n ->
-                       (g : Fin (ceilDivTile tm n) **
-                        (l : Fin (S tm) ** finToNat g * S tm + finToNat l = i))
-tailGuardCoversAll tm n i lt =
-  let gl = tileGridCoversExtent tm n i lt
-  in (natToFinLT (divModTile tm i).blockIdx {prf = gl} **
-      ((divModTile tm i).laneIdx **
-       trans (cong (\x => x * S tm + finToNat (divModTile tm i).laneIdx)
-                   (finToNatNatToFinLT (divModTile tm i).blockIdx (ceilDivTile tm n) gl))
-             (divModTile tm i).exact))
-
-||| Non-multiple tail-guarded injectivity: distinct active threads never write the same slot.
-public export
-0 tailGuardInjective : (tm, n, g1, g2 : Nat) -> (l1, l2 : Fin (S tm)) ->
-                       LTE (S (g1 * S tm + finToNat l1)) n ->
-                       LTE (S (g2 * S tm + finToNat l2)) n ->
-                       g1 * S tm + finToNat l1 = g2 * S tm + finToNat l2 ->
-                       (g1 = g2, l1 = l2)
-tailGuardInjective tm _ g1 g2 l1 l2 _ _ = tileSplitInjective tm g1 g2 l1 l2
 
 -- 3. IR-Connected GPU Admissibility & Memory-Safety Gate (Zero Wildcards)
 
@@ -1244,54 +1301,6 @@ gpuOpAllowed OpHole        = False
 gpuOpAllowed OpFrameOp     = False
 gpuOpAllowed OpExtCall     = False
 
-public export
-0 gpuScalarTyStorage : (tenv : TypeEnv) -> GpuScalarTy t -> (isSendTy tenv t = True, isManagedTy t = False)
-gpuScalarTyStorage _ GSUnit        = (Refl, Refl)
-gpuScalarTyStorage _ GSBool        = (Refl, Refl)
-gpuScalarTyStorage _ (GSInt _ _)   = (Refl, Refl)
-gpuScalarTyStorage _ GSF64         = (Refl, Refl)
-gpuScalarTyStorage _ GSF32         = (Refl, Refl)
-gpuScalarTyStorage _ GSF16         = (Refl, Refl)
-gpuScalarTyStorage _ GSBF16        = (Refl, Refl)
-gpuScalarTyStorage _ GSF8E4M3      = (Refl, Refl)
-gpuScalarTyStorage _ GSF8E5M2      = (Refl, Refl)
-gpuScalarTyStorage _ (GSPacked4 _) = (Refl, Refl)
-gpuScalarTyStorage e (GSVec _ g)   = gpuScalarTyStorage e g
-
-public export
-0 gpuScalarStorage : (tenv : TypeEnv) -> (t : Ty) ->
-                     isGpuScalarTy t = True -> (isSendTy tenv t = True, isManagedTy t = False)
-gpuScalarStorage tenv t ok with (decideGpuScalarTy t)
-  _ | Just g  = gpuScalarTyStorage tenv g
-  _ | Nothing = absurd ok
-
-public export
-0 gpuParamTyStorage : (tenv : TypeEnv) -> GpuParamTy t ->
-                      (isSendTy tenv t = True, isManagedTy (deviceElement t) = False)
-gpuParamTyStorage e (GpuParamScalar g) =
-  let (s, m) = gpuScalarTyStorage e g
-  in case g of
-    GSUnit        => (s, m)
-    GSBool        => (s, m)
-    GSInt _ _     => (s, m)
-    GSF64         => (s, m)
-    GSF32         => (s, m)
-    GSF16         => (s, m)
-    GSBF16        => (s, m)
-    GSF8E4M3      => (s, m)
-    GSF8E5M2      => (s, m)
-    GSPacked4 _   => (s, m)
-    GSVec _ _     => (s, m)
-gpuParamTyStorage e (GpuParamArray _ g)  = gpuScalarTyStorage e g
-gpuParamTyStorage e (GpuParamLArray _ g) = gpuScalarTyStorage e g
-
-public export
-0 gpuParamStorage : (tenv : TypeEnv) -> (t : Ty) ->
-                    isGpuParamTy t = True -> (isSendTy tenv t = True, isManagedTy (deviceElement t) = False)
-gpuParamStorage tenv t ok with (decideGpuParamTy t)
-  _ | Just p  = gpuParamTyStorage tenv p
-  _ | Nothing = absurd ok
-
 -- 4. Exhaustive Apple Silicon DMP Heap-Pointer Predicate (Zero Wildcard)
 
 public export
@@ -1361,52 +1370,10 @@ flattenTree : ReduceTree a -> List a
 flattenTree (RTLeaf x)   = [x]
 flattenTree (RTNode l r) = flattenTree l ++ flattenTree r
 
-0 foldlApp : (op : a -> a -> a) -> (acc : a) -> (xs, ys : List a) ->
-             foldl op acc (xs ++ ys) = foldl op (foldl op acc xs) ys
-foldlApp _  _   []        _  = Refl
-foldlApp op acc (x :: xs) ys = foldlApp op (op acc x) xs ys
-
-||| Semigroup tree-reassociation law (requires only associativity, no identity).
-public export
-0 treeReduceSemiFold : (s : ReduceSemigroup a) -> (acc : a) -> (t : ReduceTree a) ->
-                       foldl s.op acc (flattenTree t) = s.op acc (evalTree s.op t)
-treeReduceSemiFold _ _   (RTLeaf _)   = Refl
-treeReduceSemiFold s acc (RTNode l r) =
-  rewrite foldlApp s.op acc (flattenTree l) (flattenTree r) in
-  rewrite treeReduceSemiFold s acc l in
-  rewrite treeReduceSemiFold s (s.op acc (evalTree s.op l)) r in
-  s.assoc acc (evalTree s.op l) (evalTree s.op r)
-
-||| Monoid parallel tree-reduction equals sequential left-fold.
-public export
-0 treeReduceEqSeqFold : (m : ReduceMonoid a) -> (t : ReduceTree a) ->
-                        evalTree m.semi.op t = foldl m.semi.op m.ident (flattenTree t)
-treeReduceEqSeqFold m t =
-  rewrite treeReduceSemiFold m.semi m.ident t in sym (m.leftId (evalTree m.semi.op t))
-
 public export
 allIdentTree : a -> ReduceTree a -> Type
 allIdentTree idt (RTLeaf x)   = x = idt
 allIdentTree idt (RTNode l r) = (allIdentTree idt l, allIdentTree idt r)
-
-0 evalAllIdent : (m : ReduceMonoid a) -> (p : ReduceTree a) -> allIdentTree m.ident p ->
-                 evalTree m.semi.op p = m.ident
-evalAllIdent _ (RTLeaf _)   eq       = eq
-evalAllIdent m (RTNode l r) (pl, pr) =
-  rewrite evalAllIdent m l pl in
-  rewrite evalAllIdent m r pr in
-  m.leftId m.ident
-
-||| Inactive-lane identity padding preserves tree reductions.
-public export
-0 paddedTreeReduceSound : (m : ReduceMonoid a) -> (active, pad : ReduceTree a) ->
-                          allIdentTree m.ident pad ->
-                          evalTree m.semi.op (RTNode active pad) =
-                          foldl m.semi.op m.ident (flattenTree active)
-paddedTreeReduceSound m active pad okPad =
-  rewrite evalAllIdent m pad okPad in
-  rewrite m.rightId (evalTree m.semi.op active) in
-  treeReduceEqSeqFold m active
 
 ||| Lane-XOR butterfly swap permutation on a binary warp reduction tree.
 public export
@@ -1415,27 +1382,6 @@ butterflySwap []            t            = t
 butterflySwap _             (RTLeaf x)   = RTLeaf x
 butterflySwap (False :: ms) (RTNode l r) = RTNode (butterflySwap ms l) (butterflySwap ms r)
 butterflySwap (True  :: ms) (RTNode l r) = RTNode (butterflySwap ms r) (butterflySwap ms l)
-
-||| Commutative-monoid butterfly permutation invariance (`shfl.sync.bfly`).
-public export
-0 butterflyPermSound : (cm : CommReduceMonoid a) -> (mask : List Bool) -> (t : ReduceTree a) ->
-                       evalTree cm.mon.semi.op (butterflySwap mask t) =
-                       foldl cm.mon.semi.op cm.mon.ident (flattenTree t)
-butterflyPermSound cm []            t            = treeReduceEqSeqFold cm.mon t
-butterflyPermSound cm (_ :: _)      (RTLeaf x)   = sym (cm.mon.leftId x)
-butterflyPermSound cm (False :: ms) (RTNode l r) =
-  rewrite butterflyPermSound cm ms l in
-  rewrite butterflyPermSound cm ms r in
-  rewrite sym (treeReduceEqSeqFold cm.mon l) in
-  rewrite sym (treeReduceEqSeqFold cm.mon r) in
-  treeReduceEqSeqFold cm.mon (RTNode l r)
-butterflyPermSound cm (True  :: ms) (RTNode l r) =
-  rewrite butterflyPermSound cm ms r in
-  rewrite butterflyPermSound cm ms l in
-  rewrite sym (treeReduceEqSeqFold cm.mon r) in
-  rewrite sym (treeReduceEqSeqFold cm.mon l) in
-  rewrite cm.comm (evalTree cm.mon.semi.op r) (evalTree cm.mon.semi.op l) in
-  treeReduceEqSeqFold cm.mon (RTNode l r)
 
 -- Machine-type commutative monoid witnesses connected directly to `AcOp`
 

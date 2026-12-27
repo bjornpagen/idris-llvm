@@ -53,9 +53,9 @@ emitFold : GpuArtifact p -> Nat -> Merge -> CooperativeFold ->
            MetalState -> Either MetalFault MetalState
 emitFold a ind merge f step st = do
   ready <- demandM a ind [f.red.extent, f.red.seed] st
+  extent <- lookupVarM ready f.red.extent
+  seed <- lookupVarM ready f.red.seed
   let (lane, stride) = case merge of RowWarp => ("simd_lane", "32ul"); _ => ("lid", "tg_size")
-      extent = nameOf ready f.red.extent
-      seed = nameOf ready f.red.seed
       pad = case f.padding of ByIdentity i => mslIdentity i f.red.accTy; BySeed => seed
       ty = mslType f.red.accTy
       acc = "acc" ++ show f.redId
@@ -82,9 +82,10 @@ emitFold a ind merge f step st = do
 openRow : GpuArtifact p -> String -> (UOpId, UOpId) -> MetalState -> Either MetalFault MetalState
 openRow a index (rp, rows) st = do
   root <- demandM a 1 [rows] st
+  rName <- lookupVarM root rows
   let row = "v" ++ show rp
   pure (emitLines 1 ["const long " ++ row ++ " = " ++ index ++ ";",
-                     "if (" ++ row ++ " < " ++ nameOf root rows ++ ") {"] (bindVar rp row root))
+                     "if (" ++ row ++ " < " ++ rName ++ ") {"] (bindVar rp row root))
 
 public export
 0 groupOf : LaunchMapping p -> Maybe (RowFoldPlan, Maybe (UOpId, UOpId))
@@ -108,7 +109,8 @@ emitMetalGroup a plan domain _ stmt step st = do
                            (emitLine 2 "if (lid == 0u) {" results)
     ColumnLoop body col width => do
       ready <- demandM a 2 [width] results
-      emitStmtsSpanM a body.stmts 3 stmt (stripe 2 "" col (nameOf ready width) "lid" "tg_size" ready)
+      wName <- lookupVarM ready width
+      emitStmtsSpanM a body.stmts 3 stmt (stripe 2 "" col wName "lid" "tg_size" ready)
   Right (emitLines 0 ["    }", "  }"] done)
   where
     loops : List CooperativeFold -> MetalState -> Either MetalFault MetalState
@@ -141,6 +143,7 @@ emitMetalWarp a plan dest _ stmt step st = do
   done <- case dest of
     Left (Just v) => do
       ready <- demandM a 2 [v] post
-      pure (emitLine 2 ("out_result[0] = " ++ nameOf ready v ++ ";") ready)
+      vName <- lookupVarM ready v
+      pure (emitLine 2 ("out_result[0] = " ++ vName ++ ";") ready)
     _ => pure post
   pure (emitLines 0 (map (\i => indentStr i ++ "}") (reverse [1..ind])) done)

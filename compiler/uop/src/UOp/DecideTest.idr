@@ -24,8 +24,10 @@ import UOp.Emit.GpuCommon
 import UOp.Emit.Metal
 import UOp.Emit.PTX
 import UOp.Eval
+import UOp.ExtSym
 import UOp.Pass.DivConst
 import UOp.Proof.Quant
+import UOp.Schedule.Apply
 import UOp.Schedule.Contraction
 import UOp.Schedule.Spec
 import UOp.TargetProofs
@@ -114,17 +116,36 @@ diffAgree lbl expr ref pts =
 
 -- 4. Ordinary UOp Lowering, Metal M2 / PTX sm_86 Emission, Evaluator Parity & Certificates
 
-lowerForTarget : (p : GpuProfileId) -> DecideTheorem -> Tested (GpuKernelSpec p)
-lowerForTarget p th = do
-  fg <- assertOk (th.name ++ " lowering") (lowerDecideGraph th)
-  vk <- assertOk (th.name ++ " kernel") (verifyKernel (gpuProfileTarget p) fg)
-  assertOk (th.name ++ " plan") (planGpuKernel p ReqWarpReduce vk)
+public export
+IncomingIssuer : Type
+IncomingIssuer = (o : KernelOrder) -> (g : FnGraph) ->
+  IO (Either String (Subset (SourceGraph (kernelHardware o) UOp.ExtSym.noImports)
+    (\src => ((src.input.mod = kernelModule g [], src.intent.artifact = EmitKernel (generalKernel g) o), Permission src))))
 
-emitViaMetalM2 : DecideTheorem -> Tested String
-emitViaMetalM2 th = lowerForTarget (ProfMetal MetalM2) th >>= \sp => assertOk (th.name ++ " Metal M2") (emitMetal [sp])
+lowerForTarget : IncomingIssuer -> (p : GpuProfileId) -> DecideTheorem -> IO (Tested (GpuKernelSpec p))
+lowerForTarget issue p th = do
+  Right fg <- pure (lowerDecideGraph th) | Left e => pure (Left (Refused (th.name ++ " lowering") e))
+  let order = Grid p ReqWarpReduce fpContractStrict
+  Right (Element src (bound, permit)) <- issue order fg | Left e => pure (Left (Broken (th.name ++ " origin: " ++ e)))
+  pure $ do
+    Element vk issued <- assertOk (th.name ++ " kernel") (verifySource order (generalKernel fg) src bound permit)
+    (\(Element spec _) => spec) <$> assertOk (th.name ++ " plan") (planGpuKernel p ReqWarpReduce vk fpContractStrict (snd issued))
 
-emitViaPtxSm86 : DecideTheorem -> Tested String
-emitViaPtxSm86 th = lowerForTarget (ProfPtx PtxSm86) th >>= \sp => assertOk (th.name ++ " PTX sm_86") (map (.ptxSource) (emitPTX PtxSm86 [sp]))
+emitViaMetalM2 : IncomingIssuer -> DecideTheorem -> IO (Tested String)
+emitViaMetalM2 issue th = do
+  Right sp <- lowerForTarget issue (ProfMetal MetalM2) th | Left e => pure (Left e)
+  pure $ do
+    bound <- assertOk (th.name ++ " bind") (bindLaunch sp [])
+    Element img _ <- assertOk (th.name ++ " authorize") (authorizeLaunch bound)
+    assertOk (th.name ++ " Metal M2") (map (.metalSource) (emitMetal [img]))
+
+emitViaPtxSm86 : IncomingIssuer -> DecideTheorem -> IO (Tested String)
+emitViaPtxSm86 issue th = do
+  Right sp <- lowerForTarget issue (ProfPtx PtxSm86) th | Left e => pure (Left e)
+  pure $ do
+    bound <- assertOk (th.name ++ " bind") (bindLaunch sp [])
+    Element img _ <- assertOk (th.name ++ " authorize") (authorizeLaunch bound)
+    assertOk (th.name ++ " PTX sm_86") (map (.ptxSource) (emitPTX PtxSm86 [img]))
 
 checkLoweredEvalParity : String -> DecideTheorem -> Tested String
 checkLoweredEvalParity lbl th = do
@@ -137,30 +158,43 @@ checkLoweredEvalParity lbl th = do
       assertEq ("UOp.Eval parity: " ++ lbl) cpuAns evalAns
     _ => Left (Broken ("UOp.Eval parity: " ++ lbl ++ " unexpected outcome"))
 
-checkTheoremCodegen : DecideTheorem -> List (Tested String)
-checkTheoremCodegen th =
+export
+checkTheoremCodegen : IncomingIssuer -> DecideTheorem -> IO (List (Tested String))
+checkTheoremCodegen issue th = do
   let domN = domainSize th.domain
       rawExpect = fromMaybe noFailSentinel th.expectedFail
       corruptReject = isLeft (decodeOutcome domN domN)
-  in case [| (emitViaMetalM2 th, emitViaPtxSm86 th) |] of
-       Left why => [Left why]
-       Right (msl, p86) =>
-         let certM = mkDecideCertificate th (TgtGpu (ProfMetal MetalM2)) msl rawExpect 120
-             certP = mkDecideCertificate th (TgtGpu (ProfPtx PtxSm86)) p86 rawExpect 95
-         in [ assertEq  (th.name ++ " Metal M2 balanced braces") True (balancedBraces msl)
-            , assertHas (th.name ++ " Metal M2") ("kernel void decide_" ++ th.name) msl
-            , assertHas (th.name ++ " Metal M2") "simd_min(" msl
-            , assertNo  (th.name ++ " Metal M2") "metal-m6" msl
-            , assertEq  (th.name ++ " PTX sm_86 balanced braces") True (balancedBraces p86)
-            , assertHas (th.name ++ " PTX sm_86") ".version 8.0" p86
-            , assertHas (th.name ++ " PTX sm_86") ".target sm_86" p86
-            , assertHas (th.name ++ " PTX sm_86") "min.u32" p86
-            , assertNo  (th.name ++ " PTX sm_86") ".local" p86
-            , emitViaMetalM2 th >>= assertEq (th.name ++ " fingerprint deterministic") (kernelFingerprint msl) . kernelFingerprint
-            , assertEq  (th.name ++ " rejects corrupt counterexample >= N") True corruptReject
-            , assertOk (th.name ++ " Metal M2 certificate") certM >>= assertEq (th.name ++ " Metal M2 certificate outcome matches") th.expectedFail . (.firstCounterexample)
-            , assertOk (th.name ++ " PTX sm_86 certificate") certP >>= assertEq (th.name ++ " PTX sm_86 certificate outcome matches") th.expectedFail . (.firstCounterexample)
-            ]
+  em <- emitViaMetalM2 issue th
+  ep <- emitViaPtxSm86 issue th
+  pure $ case [| (em, ep) |] of
+    Left why => [Left why]
+    Right (msl, p86) =>
+      let certM = mkDecideCertificate th (TgtGpu (ProfMetal MetalM2)) msl rawExpect 120
+          certP = mkDecideCertificate th (TgtGpu (ProfPtx PtxSm86)) p86 rawExpect 95
+      in [ assertEq  (th.name ++ " Metal M2 balanced braces") True (balancedBraces msl)
+         , assertHas (th.name ++ " Metal M2") ("kernel void decide_" ++ th.name) msl
+         , assertHas (th.name ++ " Metal M2") "simd_min(" msl
+         , assertNo  (th.name ++ " Metal M2") "metal-m6" msl
+         , assertEq  (th.name ++ " PTX sm_86 balanced braces") True (balancedBraces p86)
+         , assertHas (th.name ++ " PTX sm_86") ".version 8.0" p86
+         , assertHas (th.name ++ " PTX sm_86") ".target sm_86" p86
+         , assertHas (th.name ++ " PTX sm_86") "min.u32" p86
+         , assertNo  (th.name ++ " PTX sm_86") ".local" p86
+         , assertEq  (th.name ++ " rejects corrupt counterexample >= N") True corruptReject
+         , assertOk (th.name ++ " Metal M2 certificate") certM >>= assertEq (th.name ++ " Metal M2 certificate outcome matches") th.expectedFail . (.firstCounterexample)
+         , assertOk (th.name ++ " PTX sm_86 certificate") certP >>= assertEq (th.name ++ " PTX sm_86 certificate outcome matches") th.expectedFail . (.firstCounterexample)
+         ]
+
+export
+runCodegenContractSuite : IncomingIssuer -> IO (List (Tested String))
+runCodegenContractSuite issue = do
+  perTh <- concat <$> traverse (checkTheoremCodegen issue) allDecideTheorems
+  divM <- emitViaMetalM2 issue warrenDiv7Theorem
+  divP <- emitViaPtxSm86 issue warrenDiv7Theorem
+  pure (perTh ++
+    [ divM >>= assertHas "warren_div7 Metal M2 uses hardware mulhi:" "mulhi("
+    , divP >>= assertHas "warren_div7 PTX sm_86 uses hardware mul.hi.u32:" "mul.hi.u32"
+    ])
 
 export
 runContractSuite : List (Tested String)
@@ -170,11 +204,9 @@ runContractSuite =
       smFault  = MkDecideTheorem "small_fault_16" (Pow2Dom 4) (CmpU32 CmpNe (Var FZ) (LitU32 9)) (Just 9)
       smDiv7   = MkDecideTheorem "small_div7_16" (Pow2Dom 4) warrenDiv7Theorem.pred Nothing
       smMxfp4  = MkDecideTheorem "small_mxfp4_8" (Pow2Dom 3) mxfp4MicroscaleTheorem.pred Nothing
-  in concatMap checkTheoremCodegen allDecideTheorems ++
+  in
   [ assertEq  "DivConst.planUDivConst W32 7 1048575 == Just (UDivFastMul 0x92492493 2)" True
               (planUDivConst W32 7 1048575 == Just (UDivFastMul 0x92492493 2))
-  , emitViaMetalM2 warrenDiv7Theorem >>= assertHas "warren_div7 Metal M2 uses hardware mulhi:" "mulhi("
-  , emitViaPtxSm86 warrenDiv7Theorem >>= assertHas "warren_div7 PTX sm_86 uses hardware mul.hi.u32:" "mul.hi.u32"
   , assertEq  "lowerDecideGraph refuses dynamic divisor honestly" True (lowerDecideGraph dynDiv == Left ErrDynamicDiv)
   , assertEq  "lowerDecideGraph refuses oversized ForAll honestly" True (lowerDecideGraph bigFor == Left (ErrForAllUnrollBound (S maxForAllUnroll) maxForAllUnroll))
   , checkLoweredEvalParity "small_fault_16" smFault

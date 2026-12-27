@@ -73,8 +73,9 @@ export
 kernelBindings : FnGraph -> SM.SortedMap UOpId (RegionId, Nat, BlockArg) -> (UOpId -> Bool) ->
                  Maybe (List KernelParam, SM.SortedMap Nat OutputWrites)
 kernelBindings fg args scratch = do
+  rootArgs <- fg.rootArgs
   written <- collect SM.empty fg.nodes
-  pure (params 0 written (fromMaybe [] fg.rootArgs), written)
+  pure (params 0 written rootArgs, written)
   where
     collect : SM.SortedMap Nat OutputWrites -> List UOpNode -> Maybe (SM.SortedMap Nat OutputWrites)
     collect acc [] = Just acc
@@ -279,37 +280,6 @@ separateRows : AffineBound -> AffineBound -> Bool
 separateRows (BoundNat width) (BoundNat pitch) = pitch > 0 && width <= pitch
 separateRows (BoundArg width) (BoundArg pitch) = width == pitch
 separateRows _ _ = False
-
-0 notLtSelf : {0 n : Nat} -> LT n n -> Void
-notLtSelf {n = Z}   x          = absurd x
-notLtSelf {n = S _} (LTESucc x) = notLtSelf x
-
-0 plusCancelL : (k, a, b : Nat) -> k + a = k + b -> a = b
-plusCancelL Z     _ _ eq = eq
-plusCancelL (S k) a b eq = plusCancelL k a b (injective eq)
-
-||| Erased injectivity theorem for ordinary 64-bit row addressing:
-||| if columns fit inside `width <= pitch`, equal linear offsets imply equal `(row, col)`.
-public export
-0 rowAddressInjective : (r1, r2, c1, c2, w, p : Nat) ->
-                        LT c1 w -> LT c2 w -> LTE w p ->
-                        r1 * p + c1 = r2 * p + c2 -> (r1 = r2, c1 = c2)
-rowAddressInjective Z Z c1 c2 _ _ _ _ _ eq = (Refl, eq)
-rowAddressInjective Z (S r2) c1 c2 w p h1 _ hw eq =
-  let c1LtP : LT c1 p = transitive h1 hw
-      rhsGeP : LTE p (S r2 * p + c2) =
-        transitive (lteAddRight p) (plusLteMonotoneRight p (r2 * p) (r2 * p + c2) (lteAddRight (r2 * p)))
-      rhsGeC1 : LTE (S c1) (S r2 * p + c2) = transitive c1LtP rhsGeP
-  in absurd (notLtSelf (replace {p = \m => LTE (S c1) m} (sym eq) rhsGeC1))
-rowAddressInjective (S r1) Z c1 c2 w p h1 h2 hw eq =
-  let (hr, hc) = rowAddressInjective Z (S r1) c2 c1 w p h2 h1 hw (sym eq)
-  in (sym hr, sym hc)
-rowAddressInjective (S r1) (S r2) c1 c2 w p h1 h2 hw eq =
-  let eq' : p + (r1 * p + c1) = p + (r2 * p + c2) =
-        trans (plusAssociative p (r1 * p) c1)
-              (trans eq (sym (plusAssociative p (r2 * p) c2)))
-      (hr, hc) = rowAddressInjective r1 r2 c1 c2 w p h1 h2 hw (plusCancelL p (r1 * p + c1) (r2 * p + c2) eq')
-  in (cong S hr, hc)
 
 public export
 record RowPartition where

@@ -290,8 +290,8 @@ checkStorage env (MkArrayKernel rows action) = do
 node : FnGraph -> UOpId -> Maybe UOpNode
 node fg u = lookupNode u fg.nodes
 
-entryArgs : FnGraph -> List BlockArg
-entryArgs fg = maybe [] id fg.rootArgs
+entryArgs : FnGraph -> Maybe (List BlockArg)
+entryArgs fg = fg.rootArgs
 
 ||| Only a root parameter can name an invocation argument.
 slotOf : FnGraph -> Ty -> OwnershipMode -> UOpId -> Maybe Nat
@@ -627,10 +627,12 @@ rhsLayoutMatches _                _                    = False
 inspect : KernelSource -> FnGraph -> Either KernelError (KernelForm, Maybe (UOpId, UOpId))
 inspect input fg = do
   let original = sourceGraph input
-  unless (fg.fnId == original.fnId && sameArgumentSpecs (entryArgs fg) (entryArgs original) && fg.retTy == original.retTy)
+  let Just fgArgs = entryArgs fg | Nothing => Left NotClosed
+      Just origArgs = entryArgs original | Nothing => Left NotClosed
+  unless (fg.fnId == original.fnId && sameArgumentSpecs fgArgs origArgs && fg.retTy == original.retTy)
     (Left SignatureChanged)
   let external = \a => a.argMode /= Owned || isGpuScalarTy a.argTy
-  unless (isFnGpuAdmissible fg && isGpuScalarTy fg.retTy && all external (entryArgs fg)) (Left BadABI)
+  unless (isFnGpuAdmissible fg && isGpuScalarTy fg.retTy && all external fgArgs) (Left BadABI)
   form <- mapFst KernelStorage (classify fg)
   case constructionClaim input of
     Nothing => Right (form, Nothing)
@@ -699,7 +701,7 @@ record Admission (0 order : KernelOrder) (0 entry : FnGraph) (0 form : KernelFor
 export
 data VerifiedKernel : Type where
   Checked : (0 order : KernelOrder) -> (fg : FnGraph) -> (form : KernelForm) -> Admission order fg form ->
-            (0 owned : portModes (entryArgs fg) form = True) -> VerifiedKernel
+            (0 owned : portModes (maybe [] id (entryArgs fg)) form = True) -> VerifiedKernel
 
 export
 0 kernelOrder : VerifiedKernel -> KernelOrder
@@ -748,7 +750,7 @@ verifySource order input src bound permit with (prepareArrays OptNotesOff (kerne
   _ | Right plan with ((arrayModule plan).fns) proof exact
     _ | [entry] with (inspect input entry) proof matched
       _ | Left err = Left err
-      _ | Right (form, axes) = case decideBool (portModes (entryArgs entry) form) of
+      _ | Right (form, axes) = case decideBool (portModes (maybe [] id (entryArgs entry)) form) of
         IsFalse _ => Left BadPorts
         IsTrue owned =>
           let admitted = Planned src input bound permit plan scheduled exact axes matched

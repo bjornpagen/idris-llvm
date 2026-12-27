@@ -227,8 +227,8 @@ paramAt spec idx = case listNth idx spec.params of
   Nothing    => Left (MetalDevice (MissingParam spec.name idx))
 
 public export
-nameOf : MetalState -> UOpId -> String
-nameOf st u = fromMaybe ("v" ++ show u) (SM.lookup u st.varMap)
+lookupVarM : MetalState -> UOpId -> Either MetalFault String
+lookupVarM st u = maybe (Left (MetalDevice (MissingBinding u))) Right (SM.lookup u st.varMap)
 
 public export
 isEmitted : MetalState -> UOpId -> Bool

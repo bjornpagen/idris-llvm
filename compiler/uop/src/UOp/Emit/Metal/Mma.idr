@@ -138,21 +138,19 @@ f64Sqrt2OverPiBits = 0x3FE9884533D43651 -- sqrt(2 / pi)
 ||| against the UOp GELU-tanh DAG (`exp(-2|z|)` avoids overflow for large `|z|`).
 emitGeGluHelper : MetalState -> MetalState
 emitGeGluHelper =
-  let cScale = formatMslFloatBits f64Sqrt2OverPiBits
-      cCoeff = formatMslFloatBits f64GeluCoeffBits
-  in emitLines 0
-       [ "#ifndef IDRIS_GEGLU_F32_DEFINED"
-       , "#define IDRIS_GEGLU_F32_DEFINED"
-       , "static inline float idris_geglu_f32(float g, float u) {"
-       , "  const float z = " ++ cScale ++ " * (g + " ++ cCoeff ++ " * (g * g * g));"
-       , "  const bool pos = (0.0f <= z);"
-       , "  const float two_z = 2.0f * z;"
-       , "  const float e = exp(pos ? -two_z : two_z);"
-       , "  const float t = (1.0f - e) / (1.0f + e);"
-       , "  return (0.5f * g) * (1.0f + (pos ? t : -t)) * u;"
-       , "}"
-       , "#endif"
-       ]
+  emitLines 0
+    [ "#ifndef IDRIS_GEGLU_F32_DEFINED"
+    , "#define IDRIS_GEGLU_F32_DEFINED"
+    , "static inline float idris_geglu_f32(float g, float u) {"
+    , "  const float z = " ++ formatMslFloatBits f64Sqrt2OverPiBits
+      ++ " * (g + " ++ formatMslFloatBits f64GeluCoeffBits ++ " * (g * g * g));"
+    , "  const bool pos = (0.0f <= z);"
+    , "  const float two_z = 2.0f * z;"
+    , "  const float e = exp(pos ? -two_z : two_z);"
+    , "  const float t = (1.0f - e) / (1.0f + e);"
+    , "  return (0.5f * g) * (1.0f + (pos ? t : -t)) * u;"
+    , "}"
+    , "#endif" ]
 
 argmaxIdentity : String
 argmaxIdentity = mslIdentity DomainMax (TInt W32 Signed)

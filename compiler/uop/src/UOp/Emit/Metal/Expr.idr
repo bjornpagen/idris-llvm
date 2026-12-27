@@ -70,7 +70,9 @@ emitAluExpr st nd op =
       divide = if ty == TF16 then two "/" else call "::idris_div"
       unit = mslType ty ++ "(1.0f)"
       integral = \f, x => one (mslType ty) (f ++ "(::idris_integral(float(" ++ x ++ ")))")
-  in case (op, map (nameOf st) nd.src) of
+  in do
+  srcs <- traverse (lookupVarM st) nd.src
+  case (op, srcs) of
     (AluNeg, [a])    => Right (mslArithmetic ty "-" "0" a)
     (AluFNeg, [a])   => Right (neg a)
     (AluBitNot, [a]) => one "~" a
@@ -125,9 +127,9 @@ emitAluExpr st nd op =
 euclid : Nat -> UOpNode -> Bool -> MetalState -> Either MetalFault MetalState
 euclid indent n modulo st = do
   let [x,y] = n.src | _ => Left (metalArity n)
-  let a = nameOf st x
-      b = nameOf st y
-      v = "v" ++ show n.nodeId
+  a <- lookupVarM st x
+  b <- lookupVarM st y
+  let v = "v" ++ show n.nodeId
       d = "d" ++ v
       r = "r" ++ v
       decl = "const " ++ mslType n.ty ++ " "
@@ -140,13 +142,13 @@ euclid indent n modulo st = do
     , decl ++ r ++ " = " ++ a ++ " % " ++ d ++ ";"
     , decl ++ v ++ " = " ++ r ++ " < 0 ? " ++ correction ++ " : " ++ base ++ ";" ] st))
 
-indexExpr : MetalState -> IndexAddress -> String
-indexExpr st (Address base [] []) = nameOf st base ++ "[0]"
-indexExpr st (Address base origins terms) =
-  let word = \u => "ulong(" ++ nameOf st u ++ ")"
-      term = \(i, stride) => word i ++ " * " ++ word stride
-      linear = joinBy " + " (foldr ((::) . word) (map term terms) origins)
-  in nameOf st base ++ "[" ++ linear ++ "]"
+indexExpr : MetalState -> IndexAddress -> Either MetalFault String
+indexExpr st (Address base [] []) = (++ "[0]") <$> lookupVarM st base
+indexExpr st (Address base origins terms) = do
+  b <- lookupVarM st base
+  os <- traverse (\u => (\s => "ulong(" ++ s ++ ")") <$> lookupVarM st u) origins
+  ts <- traverse (\(i, stride) => [| (\a, s => "ulong(" ++ a ++ ") * ulong(" ++ s ++ ")") (lookupVarM st i) (lookupVarM st stride) |]) terms
+  Right (b ++ "[" ++ joinBy " + " (os ++ ts) ++ "]")
 
 bindExpressionM : IndexedGraph -> Nat -> UOpNode -> MetalState -> Either MetalFault MetalState
 bindExpressionM ig indent nd st =
@@ -165,8 +167,8 @@ bindExpressionM ig indent nd st =
          InstCast cop => do
            let [s0] = nd.src | _ => Left (metalArity nd)
            srcTy <- mapFst MetalDevice (valueTyM ig s0)
-           let x = nameOf st s0
-               convert = \v => bindDecl ("static_cast<" ++ nm ++ ">(" ++ v ++ ")")
+           x <- lookupVarM st s0
+           let convert = \v => bindDecl ("static_cast<" ++ nm ++ ">(" ++ v ++ ")")
                extend = \sign => convert <$> wordView sign s0 srcTy x
            case cop of
              CastBitcast => case decideBitcast srcTy nd.ty of
@@ -177,14 +179,19 @@ bindExpressionM ig indent nd st =
              _ => Right (convert x)
          InstWhere => do
            let [c, t, f] = nd.src | _ => Left (metalArity nd)
-           Right (bindDecl ("select(" ++ nameOf st f ++ ", " ++ nameOf st t ++ ", " ++ nameOf st c ++ ")"))
+           sc <- lookupVarM st c
+           st_ <- lookupVarM st t
+           sf <- lookupVarM st f
+           Right (bindDecl ("select(" ++ sf ++ ", " ++ st_ ++ ", " ++ sc ++ ")"))
          InstArrayView _ => do
            view <- mapFst MetalDevice (gpuView ig nd.nodeId)
-           pure (bindVar nd.nodeId (nameOf st view.base) st)
+           vb <- lookupVarM st view.base
+           pure (bindVar nd.nodeId vb st)
          InstArrayIndex => do
            let arr :: ix = nd.src | [] => Left (metalArity nd)
            addr <- mapFst (MetalDevice . DeviceAddress) (indexAddress (SM.lookup arr ig.views) arr ix)
-           pure (bindDecl (indexExpr st addr))
+           expr <- indexExpr st addr
+           pure (bindDecl expr)
          _ => Left (MetalDevice (UnsupportedOp nd.nodeId nd.op))
 
 -- Anchored statements may already have a binding. Recipe demand has

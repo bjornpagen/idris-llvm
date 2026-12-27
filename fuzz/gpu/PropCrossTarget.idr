@@ -16,9 +16,11 @@ import Data.Vect
 import Test.Search
 import UOp.Arena
 import UOp.Emit.PTX
-import UOp.Emit.PTX.BlackwellDequant
+import UOp.Emit.GpuCommon
+import UOp.ExtSym
 import UOp.Op
 import UOp.Proof.Quant
+import UOp.Schedule.Apply
 import UOp.Schedule.Contraction
 import UOp.Schedule.Legality
 import UOp.Schedule.Spec
@@ -152,24 +154,33 @@ balancedBracesC s = go (unpack s) 0
     go ('}' :: cs) d = d > 0 && go cs (d - 1)
     go (_ :: cs) d = go cs d
 
-checkPtxStructural : Product -> (String -> String) -> Either String ()
-checkPtxStructural c mutate = do
+checkPtxStructural :
+  ((o : KernelOrder) -> (c : KernelConstruction) -> ConstructedKernel c ->
+   Either String (Subset (SourceGraph (kernelHardware o) UOp.ExtSym.noImports)
+     (\src => ((src.input.mod = kernelModule (sourceGraph (constructKernel c)) [], src.intent.artifact = EmitKernel (constructKernel c) o), Permission src)))) ->
+  Product -> (String -> String) -> Either String ()
+checkPtxStructural issue c mutate = do
   let p = ProfPtx c.tier
       dt = if c.bf16 then PrecBF16F32 else PrecF16F32
       layout = if c.transposed then RhsTransposed else RhsNormal
       fp = if c.matrix then MkFpContract True True False False False else fpContractStrict
-      fg = denseProduct "fuzz_product" (FixedRows c.m) c.n c.k dt layout fp 0
+      specC = ConstructDenseProduct "fuzz_product" (FixedRows c.m) c.n c.k dt layout fp 0
+      fg = constructKernel specC
+      order = Grid p (if c.matrix then ReqMatrixAuto else ReqElement) fp
       ty = if c.bf16 then TBF16 else TF16
       inp = \slot,size => BufferArg slot ParamReadOnly (TLArray 1 ty) (2 * size)
       args : List LaunchArg
       args = [inp 1 (c.m*c.k), inp 2 (c.k*c.n), BufferArg 3 ParamReadWrite (TLArray 1 TF32) (4*c.m*c.n)]
-  vk <- mapFst show (verifySource (gpuProfileTarget p) fg)
-  for_ (filter (/= c.tier) allPtxTiers) $ \other => case planGpuKernel (ProfPtx other) ReqElement vk of
+  Right ck <- pure (constructClaimed specC) | Left e => Left (show e)
+  Element src (bound, permit) <- issue order specC ck
+  Element vk issued <- mapFst show (verifySource order fg src bound permit)
+  for_ (filter (/= c.tier) allPtxTiers) $ \other => case planGpuKernel (ProfPtx other) ReqElement vk fp (snd issued) of
     Left (PlanProfileError _) => Right ()
     _ => Left "verified kernel accepted by a different profile"
-  spec <- mapFst show (planGpuKernel (ProfPtx c.tier) (if c.matrix then ReqMatrixAuto else ReqElement) vk)
-  bound <- mapFst show (bindLaunch spec args)
-  emitted <- mapFst show (emitPTX c.tier [boundSpec bound])
+  Element spec _ <- mapFst show (planGpuKernel (ProfPtx c.tier) (if c.matrix then ReqMatrixAuto else ReqElement) vk fp (snd issued))
+  boundL <- mapFst show (bindLaunch spec args)
+  Element image _ <- mapFst show (authorizeLaunch boundL)
+  emitted <- mapFst show (emitPTX c.tier [image])
   let [binding] = emitted.bindingPlans | _ => Left "missing or extra binding"
   let src = mutate emitted.ptxSource
       dc = c.tier /= PtxSm86
@@ -303,8 +314,8 @@ simMxf4ShiftWordC q =
 simMxf4PrmtLutWordC : Bits32 -> Vect 4 Bits32
 simMxf4PrmtLutWordC q =
   let mag = q .&. 0x77777777
-      hi0 = simPrmtB32C e2m1Lut0 e2m1Lut1 mag
-      hi1 = simPrmtB32C e2m1Lut0 e2m1Lut1 (shiftR mag 16)
+      hi0 = simPrmtB32C e2m1Fp16Lut0 e2m1Fp16Lut1 mag
+      hi1 = simPrmtB32C e2m1Fp16Lut0 e2m1Fp16Lut1 (shiftR mag 16)
   in [ simLop3EAC (shiftL q 12) 0x80008000 (simPrmtB32C hi0 hi1 0x4000 .&. 0x7F007F00)
      , simLop3EAC (shiftL q 8)  0x80008000 (simPrmtB32C hi0 hi1 0x5010 .&. 0x7F007F00)
      , simLop3EAC (shiftL q 4)  0x80008000 (simPrmtB32C hi0 hi1 0x6020 .&. 0x7F007F00)
@@ -397,11 +408,17 @@ situationsOf c =
              (if q.transposed then [CfTransposed] else []) ++ (if q.bf16 then [CfBF16] else [])
   in map Single base ++ [Pair arch engine, Pair arch CfSwizzleBankFree]
 
+public export
+ConstructedIssuer : Type
+ConstructedIssuer = (o : KernelOrder) -> (c : KernelConstruction) -> ConstructedKernel c ->
+  Either String (Subset (SourceGraph (kernelHardware o) UOp.ExtSym.noImports)
+    (\src => ((src.input.mod = kernelModule (sourceGraph (constructKernel c)) [], src.intent.artifact = EmitKernel (constructKernel c) o), Permission src)))
+
 checkCrossCase :
-  (String -> String) -> (shiftDelta : Nat) -> (scaleDrift : Nat) ->
+  ConstructedIssuer -> (String -> String) -> (shiftDelta : Nat) -> (scaleDrift : Nat) ->
   CrossTargetCase -> Either String (List (Situation CrossFeat))
-checkCrossCase mutPtx shiftDelta scaleDrift c = do
-  checkPtxStructural c.productCase mutPtx
+checkCrossCase issue mutPtx shiftDelta scaleDrift c = do
+  checkPtxStructural issue c.productCase mutPtx
   checkSwizzleOracle shiftDelta c.swiz
   checkQuantOracle scaleDrift c.quant
   Right (situationsOf c)
@@ -466,33 +483,33 @@ mutPtxRelease : String -> String
 mutPtxRelease = replaceFirstP "tcgen05.dealloc." "tcgen05.alloc."
 
 export
-crossTargetProperty : NamedProperty
-crossTargetProperty =
+crossTargetProperty : ConstructedIssuer -> NamedProperty
+crossTargetProperty issue =
   let kills : List (Kill CrossTargetCase)
       kills =
         [ MkKill "wrong-xor-swizzle-shift"
             "off-by-1 XOR shift breaks CuTe Swizzle involution and causes 32-bank conflicts"
-            (\c => map (\_ => ()) (checkCrossCase id 1 0 c))
+            (\c => map (\_ => ()) (checkCrossCase issue id 1 0 c))
         , MkKill "ptx-local-stack-spill"
             "injected .local declaration violates the storage contract"
-            (\c => map (\_ => ()) (checkCrossCase mutPtxSpill 0 0 c))
+            (\c => map (\_ => ()) (checkCrossCase issue mutPtxSpill 0 0 c))
         , MkKill "missed-ptx-barrier"
             "dropped CTA barrier breaks PTX synchronization contract"
-            (\c => map (\_ => ()) (checkCrossCase mutPtxDropBarrier 0 0 c))
+            (\c => map (\_ => ()) (checkCrossCase issue mutPtxDropBarrier 0 0 c))
         , MkKill "wrong-target" "emitted target disagrees with the selected plan"
-            (\c => map (\_ => ()) (checkCrossCase mutPtxProfile 0 0 c))
+            (\c => map (\_ => ()) (checkCrossCase issue mutPtxProfile 0 0 c))
         , MkKill "wrong-dialect" "one Blackwell target emitted in the dialect of the other"
-            (\c => map (\_ => ()) (checkCrossCase mutPtxDialect 0 0 c))
+            (\c => map (\_ => ()) (checkCrossCase issue mutPtxDialect 0 0 c))
         , MkKill "unreleased-tmem" "completed MMA failed to release its columns"
-            (\c => map (\_ => ()) (checkCrossCase mutPtxRelease 0 0 c))
+            (\c => map (\_ => ()) (checkCrossCase issue mutPtxRelease 0 0 c))
         , MkKill "quant-e8m0-scale-drift"
             "off-by-1 E8M0 scale fold violates exact E2M1->E4M3FN roundtrip"
-            (\c => map (\_ => ()) (checkCrossCase id 0 1 c))
+            (\c => map (\_ => ()) (checkCrossCase issue id 0 1 c))
         ]
   in named "gpu-ptx-quant-swizzle" $ explore (MkExploreSpec
        (Plain genCrossCase)
        (map Single (allFiniteList CrossFeat))
-       (checkCrossCase id 0 0)
+       (checkCrossCase issue id 0 0)
        show
        []
        kills

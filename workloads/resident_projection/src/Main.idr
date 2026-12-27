@@ -100,7 +100,7 @@ report err = do
   _ <- fPutStrLn stderr (formatRefusal err)
   exitFailure
 
-main : KernelSources -> ((t : DeviceTarget) -> ArrayCall -> Either Refusal (ArrayOrder t)) -> IO ()
+main : ConstructedSources -> ((t : DeviceTarget) -> ArrayCall -> Either Refusal (ArrayOrder t)) -> IO ()
 main origins select = do
   _ :: args <- getArgs | [] => exitFailure
   case args of

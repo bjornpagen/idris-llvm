@@ -262,6 +262,7 @@ data MatrixEngine : GpuProfileId -> Type where
 
 packWarpMma : GpuLimits -> ContractionSchedule -> MmaInputFmt -> Bool -> Maybe AmperePacking
 packWarpMma lim s fmt trB = do
+  MmaWarpAtom atom <- pure lim.mma | _ => Nothing
   t <- case fmt of FmtF16 => Just AmpereF16; FmtBf16Native => Just AmpereBF16; _ => Nothing
   guard (s.stageLhsSmem && s.stageRhsSmem && s.useXorSwizzle && s.smemPadElems == 0)
   let (aPackets, _) = rowPackets Swizzle243
@@ -271,14 +272,14 @@ packWarpMma lim s fmt trB = do
   shift <- case s.sgN of 1 => Just 0; 2 => Just 1; 4 => Just 2; 8 => Just 3; _ => Nothing
   let wm = natDiv s.tileM s.sgM
       wn = natDiv s.tileN s.sgN
-      m  = natDiv wm lim.mmaM
-      n  = natDiv wn lim.mmaN
+      m  = natDiv wm atom.m
+      n  = natDiv wn atom.n
       a  = natDiv s.threadsX aPackets
       b  = natDiv s.threadsX bPackets
       (ba, bb) = stageBytes 2 s
       bRows = if trB then s.tileN else s.tileK
   guard (a > 0 && b > 0 && natMod s.tileM a == 0 && natMod bRows b == 0)
-  pure (PackedTile t trB shift wm wn m n (natDiv s.tileK lim.mmaK) a (natDiv s.tileM a) b (natDiv bRows b) ba bb)
+  pure (PackedTile t trB shift wm wn m n (natDiv s.tileK atom.k) a (natDiv s.tileM a) b (natDiv bRows b) ba bb)
 
 matrixEngine : (p : GpuProfileId) -> ContractionSchedule -> MmaInputFmt -> Bool -> Maybe (MatrixEngine p)
 matrixEngine (ProfMetal tier) s fmt _ = do
@@ -294,11 +295,11 @@ matrixEngine (ProfPtx PtxSm86) s fmt trB = case s.tileKind of
   _ => Nothing
 matrixEngine (ProfPtx (PtxBlackwell arch)) s fmt _ = case s.tileKind of
   TileBlackwellTcgen05 => do
+    MmaTcgen05Dense instr denseK _ <- pure (gpuLimits (ProfPtx (PtxBlackwell arch))).mma | _ => Nothing
     t <- case fmt of FmtF16 => Just AmpereF16; FmtBf16Native => Just AmpereBF16; _ => Nothing
-    guard (s.stageLhsSmem && s.stageRhsSmem && s.threadsY == 1 && s.tmemCols >= 32)
+    guard (s.stageLhsSmem && s.stageRhsSmem && s.threadsY == 1 && s.tileM == instr.m && s.tileN == instr.n && s.tmemCols == instr.n)
     let (ba, bb) = stageBytes 2 s
-    let lim = gpuLimits (ProfPtx (PtxBlackwell arch))
-    pure (TcGen05Matrix (MkTcGen05Packing t s.tmemCols (natDiv s.tileK lim.mmaK) ba bb))
+    pure (TcGen05Matrix (MkTcGen05Packing t s.tmemCols (natDiv s.tileK denseK) ba bb))
   _ => Nothing
 
 transposedB : ContractionDesc -> Bool
@@ -1386,7 +1387,9 @@ scheduleMma p ig kernel sched = do
       when (bn == 0 || bn /= vs.sched.tileN) (refuse BlockWidth)
       Right (RhsBlockedN bn)
   kind <- case d.form of
-    FormDenseSingle => Right CkDenseSingle
+    FormDenseSingle => do
+      Just _ <- pure (productGrid kernel) | Nothing => refuse NotContraction
+      Right CkDenseSingle
     FormGateUpGeGlu upNode => do
       upOff <- needConst upNode
       when (upOff < n) (refuse GateOffset)
@@ -1676,8 +1679,6 @@ data BoundLaunch : (p : GpuProfileId) -> GpuKernelSpec p -> Type where
                   (0 projected : resources spec args = Right (grid, bill)) ->
                   (admitted : StaticAdmitted p bill) -> BoundLaunch p spec
 
-export boundSpec     : BoundLaunch p spec -> GpuKernelSpec p
-boundSpec (MkBoundLaunch s _ _ _ _ _) = s
 export boundArgs     : BoundLaunch p spec -> List LaunchArg
 boundArgs (MkBoundLaunch _ a _ _ _ _) = a
 export boundGrid     : BoundLaunch p spec -> DispatchGrid
@@ -1743,7 +1744,7 @@ data GpuArtifact : GpuProfileId -> Type where
                GpuArtifact p
 
 export artifactSpec : GpuArtifact p -> GpuKernelSpec p
-artifactSpec (Authorized b _) = boundSpec b
+artifactSpec (Authorized (MkBoundLaunch s _ _ _ _ _) _) = s
 export artifactLaunch : (a : GpuArtifact p) -> BoundLaunch p (artifactSpec a)
 artifactLaunch (Authorized b@(MkBoundLaunch _ _ _ _ _ _) _) = b
 export artifactArithmetic : GpuArtifact p -> FpContract

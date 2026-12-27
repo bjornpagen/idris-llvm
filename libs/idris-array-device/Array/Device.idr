@@ -65,6 +65,12 @@ public export
 ConstructedSources : Type
 ConstructedSources = (o : KernelOrder) -> (c : KernelConstruction) -> ConstructedKernel c -> IO (Either String (ConstructedTranslation o c))
 
+||| Fixed-order callback strictly for non-constructed `Incoming` graphs.
+||| Never accepts or upgrades an `Incoming` graph into a `ConstructedKernel`.
+public export
+IncomingSources : Type
+IncomingSources = (o : KernelOrder) -> (g : FnGraph) -> IO (Either String (Translation o (generalKernel g)))
+
 public export
 arithmetic : ArithPolicy -> FpContract
 arithmetic p = MkFpContract (allowsFmaContraction p) (allowsReductionReassoc p)
@@ -137,7 +143,7 @@ lower mode p bits outputs = do
       unless (a.rows == m && a.cols == k && b.rows == k && b.cols == n && c.rows == m && c.cols == n)
         (refuse UnsupportedShape p.planName "Match each projection view to its ordered axes.")
       layout <- if dense b then Right RhsNormal
-                else if b.offset == 0 && b.rowStride == 1 && b.colStride == k then Right RhsTransposed
+                else if b.orientation == Transposed && b.offset == 0 && b.rowStride == 1 && b.colStride == k then Right RhsTransposed
                 else refuse UnsupportedShape b.slotName "Use a contiguous RHS or its transpose."
       if dense a
         then Right (ConstructDenseProduct p.planName (rows m) n k prec layout (arithmetic p.arithPolicy) bits)
@@ -360,9 +366,9 @@ compile origins abi vs k = do
 -- can construct a `ProgramRef`. `requests` keeps every occurrence in order
 -- for `receipts` even when `codeDefs` shares identical wire code bytes.
 data ProgramRef : Type where
-  MkProgramRef : (slot : Nat) -> (0 tag : String) -> ProgramRef
+  MkProgramRef : (slot : Nat) -> (0 tag : Digest) -> ProgramRef
 
-mkRef : (limit, slot : Nat) -> String -> Either String ProgramRef
+mkRef : (limit, slot : Nat) -> Digest -> Either String ProgramRef
 mkRef limit slot tag =
   if slot < limit then Right (MkProgramRef slot tag)
   else Left ("dangling GPU program reference " ++ show slot ++ " >= " ++ show limit)
@@ -373,7 +379,7 @@ record Batch (0 p : GpuProfileId) (0 abi : ABI) (0 vs : Registry Port) where
   requests : List (UnitImage p abi vs)
   codeDefs : List (Bits64, Block)
   calls : List Block
-  seenDefs : M.SortedMap String ProgramRef
+  seenDefs : M.SortedMap Digest ProgramRef
 
 -- Only an invocation's identity and predecessors vary between uses.
 -- Identical program entries share one GPUP code slot keyed by exact wire
@@ -409,7 +415,7 @@ assemble origins abi vs ids acc (Begin (Run name deps k) rest) = do
           _ => Left "empty dispatch in GPU series"
         Just (flags, def, run) => do
           Right defBuf <- materialize def | Left err => pure (Left err)
-          defKey <- toHex <$> hashRawSlices [!(wholeBuffer defBuf)]
+          defKey <- hashRawSlices [!(wholeBuffer defBuf)]
           case M.lookup defKey defs of
             Just ref@(MkProgramRef prev _) =>
               case mkRef n prev defKey of
@@ -425,7 +431,7 @@ assemble origins abi vs ids acc (Begin (Run name deps k) rest) = do
     go (Run key names action :: xs) ref first b = do
       let Right emit = site key names | Left err => pure (Left err)
       case action of
-        RepeatFirst => case mkRef b.next (case ref of MkProgramRef s _ => s) "repeat" of
+        RepeatFirst => case mkRef b.next (case ref of MkProgramRef s _ => s) (fromWordsLE 0 0 0 0) of
           Left err => pure (Left err)
           Right _ => go xs ref first ({calls $= ((emit ref <+> first) ::)} b)
         Local body => do
@@ -480,7 +486,7 @@ sealBatch p abi allocs ports kernels units defs calls = do
                 <+> foldMap (size 0) sections <+> byte (gpuTargetCode p) <+> byte (gpuProfileCode p)
                 <+> byte (gpuLanguageCode p) <+> byte 0 <+> count32 (cast wireVersion)
                 <+> word64 flags <+> word64 1 <+> digest req <+> digest build
-        Right buf <- materialize (header <+> foldMap byte (Data.List.replicate 32 0) <+> payload)
+        Right buf <- materialize (header <+> Put 32 (\b, i => writeDigest b i (fromWordsLE 0 0 0 0)) <+> payload)
           | Left e => pure (Left e)
         Just first <- slice buf 0 144 | Nothing => pure (Left "short header")
         Just rest <- slice buf 176 (!(rawSize buf) - 176) | Nothing => pure (Left "short payload")
@@ -622,14 +628,16 @@ payload scratch value = do
 -- Read each backing directly. Building a boxed list of samples doubles
 -- the lifetime of the source and erases the bound we already know.
 packValues : {0 n : Nat} -> Vector n a -> (Int -> a -> IO ()) -> (step, off : Int) ->
-             (i, left : Nat) -> (0 fits : i + left = n) -> IO ()
-packValues _ _ _ _ _ Z _ = pure ()
-packValues {n} xs put step off i (S left) fits = do
-  let 0 next = trans (plusSuccRightSucc i left) fits
-      0 inside : LT i n
-      inside = replace {p = LTE (S i)} next (lteAddRight (S i))
-  put off (index1 xs (natToFinLT i {prf = inside}))
-  packValues xs put step (off + step) (S i) left next
+             (i, left : Nat) -> IO ()
+packValues xs put step off _ left = case asROFlat xs of
+  Nothing => pure ()
+  Just ro => loop ro off 0 left
+  where
+    loop : ROFlat n a -> Int -> Int -> Nat -> IO ()
+    loop _  _   _   Z     = pure ()
+    loop ro cur idx (S k) = do
+      put cur (readRO ro idx)
+      loop ro (cur + step) (idx + 1) k
 
 writeInput : Buffer -> String -> Input -> IO (Either Refusal ())
 writeInput scratch dir (Backing bid src) = do
@@ -639,11 +647,11 @@ writeInput scratch dir (Backing bid src) = do
   Just buf <- newBuffer (max 1 bytes)
     | Nothing => pure (refuse InvalidBounds "input allocation" "Reduce the backing size.")
   case src of
-    Packed16 _ xs => packValues xs (setBits16 buf) (cast width) 0 0 n Refl
-    Index64 xs => packValues xs (\i,x => setBits64 buf i (cast x)) (cast width) 0 0 n Refl
+    Packed16 _ xs => packValues xs (setBits16 buf) (cast width) 0 0 n
+    Index64 xs => packValues xs (\i,x => setBits64 buf i (cast x)) (cast width) 0 0 n
     Singles xs => packValues xs (\i,x => do
       bits <- payload scratch x
-      setBits32 buf i (UOp.Schedule.Spec.f64BitsToF32Bits bits)) (cast width) 0 0 n Refl
+      setBits32 buf i (UOp.Schedule.Spec.f64BitsToF32Bits bits)) (cast width) 0 0 n
   Right () <- writeBufferToFile (dir ++ "/" ++ show bid ++ ".bin") buf bytes
     | Left (err, _) => pure (refuse CompileError (show err) "Supply a writable output directory.")
   pure (Right ())

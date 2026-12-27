@@ -20,8 +20,10 @@ import Test.Search
 import UOp.Arena
 import UOp.Emit.GpuCommon
 import UOp.Emit.Metal
+import UOp.ExtSym
 import UOp.Module
 import UOp.Op
+import UOp.Schedule.Apply
 import UOp.Schedule.Contraction
 import UOp.Schedule.Legality
 import UOp.Schedule.Spec
@@ -235,38 +237,55 @@ ro slot dt n = BufferArg slot ParamReadOnly (TLArray 1 (elemTyOf dt)) (n * (if d
 rw : Nat -> ElemDType -> Nat -> LaunchArg
 rw slot dt n = BufferArg slot ParamReadWrite (TLArray 1 (elemTyOf dt)) (n * (if dt == EF16 then 2 else 4))
 
-prepare : String -> String -> KernelSource -> List LaunchArg -> PlanRequest (ProfMetal MetalM2) ->
+public export
+record TensorIssuer where
+  constructor MkTensorIssuer
+  issueIncoming : (o : KernelOrder) -> (g : FnGraph) ->
+    Either String (Subset (SourceGraph (kernelHardware o) UOp.ExtSym.noImports)
+      (\src => ((src.input.mod = kernelModule g [], src.intent.artifact = EmitKernel (generalKernel g) o), Permission src)))
+  issueConstructed : (o : KernelOrder) -> (c : KernelConstruction) -> ConstructedKernel c ->
+    Either String (Subset (SourceGraph (kernelHardware o) UOp.ExtSym.noImports)
+      (\src => ((src.input.mod = kernelModule (sourceGraph (constructKernel c)) [], src.intent.artifact = EmitKernel (constructKernel c) o), Permission src)))
+
+prepare : TensorIssuer -> String -> String -> KernelSource -> List LaunchArg ->
+          (req : PlanRequest (ProfMetal MetalM2)) -> FpContract ->
           Nat -> Nat -> Nat -> Bits64 -> Double -> Double -> String ->
           Bool -> Bits64 -> Double -> Either String EmittedPlan
-prepare kind dt fg args req m n k seed a b ops half ulps eps = do
-  vk <- mapFst show (verifySource (gpuProfileTarget (ProfMetal MetalM2)) fg)
-  spec <- mapFst show (planGpuKernel (ProfMetal MetalM2) req vk)
+prepare issue kind dt fg args req fp m n k seed a b ops half ulps eps = do
+  let order = Grid (ProfMetal MetalM2) req fp
+  Element src (boundS, permit) <- case splitKernelSource fg of
+    Left (g ** Refl) => issue.issueIncoming order g
+    Right (c ** (Refl, Right ck)) => issue.issueConstructed order c ck
+    Right (_ ** (Refl, Left e)) => Left (show e)
+  Element vk issued <- mapFst show (verifySource order fg src boundS permit)
+  Element spec _ <- mapFst show (planGpuKernel (ProfMetal MetalM2) req vk fp (snd issued))
   bound <- mapFst show (bindLaunch spec args)
   let DispatchRun gx gy 1 tx ty 1 = boundGrid bound | _ => Left "expected nonempty 2D dispatch"
-  msl <- mapFst show (emitMetal [boundSpec bound])
-  pure (MkEmittedPlan kind dt vk.graph.fnName m n k seed a b ops tx ty gx gy 40 half ulps eps msl)
+  Element img _ <- mapFst show (authorizeLaunch bound)
+  msl <- mapFst show (emitMetal [img])
+  pure (MkEmittedPlan kind dt vk.graph.fnName m n k seed a b ops tx ty gx gy 40 half ulps eps msl.metalSource)
 
-compileTensorCase : TensorCase -> Either String EmittedPlan
-compileTensorCase (TCaseElem1D dt n m pad padded ops a b seed) =
+compileTensorCase : TensorIssuer -> TensorCase -> Either String EmittedPlan
+compileTensorCase issue (TCaseElem1D dt n m pad padded ops a b seed) =
   let fg = generalKernel (mkElem1DFn "fuzz_elem" dt n m pad padded ops a b)
       chain = joinBy "," ((if padded then ["PADSLICE"] else []) ++ map show ops)
-  in prepare "ELEM1D" (show dt) fg [ro 1 dt n, ro 2 dt m, rw 3 dt n] ReqElement
+  in prepare issue "ELEM1D" (show dt) fg [ro 1 dt n, ro 2 dt m, rw 3 dt n] ReqElement fpContractStrict
              m n pad seed a b chain (dt==EF16) (if dt==EF16 then 4 else 8) (if dt==EF16 then 4.0e-3 else 1.0e-6)
-compileTensorCase (TCaseReduceRow op m n seed) =
-  prepare "REDUCE_ROW" "F32" (generalKernel $ mkRowReduce "fuzz_reduce" EF32 m n op False)
-          [ro 1 EF32 (m*n),rw 2 EF32 m] ReqWarpReduce
+compileTensorCase issue (TCaseReduceRow op m n seed) =
+  prepare issue "REDUCE_ROW" "F32" (generalKernel $ mkRowReduce "fuzz_reduce" EF32 m n op False)
+          [ro 1 EF32 (m*n),rw 2 EF32 m] ReqWarpReduce fpContractStrict
           m n 1 seed 0.0 0.0 (show op) False 12 1.5e-6
-compileTensorCase (TCaseSoftmax dt m n seed) =
-  prepare "SOFTMAX" (show dt) (generalKernel $ mkNorm "fuzz_softmax" dt m n True False)
-          [ro 1 dt (m*n),rw 2 dt (m*n)] ReqGroupReduce
+compileTensorCase issue (TCaseSoftmax dt m n seed) =
+  prepare issue "SOFTMAX" (show dt) (generalKernel $ mkNorm "fuzz_softmax" dt m n True False)
+          [ro 1 dt (m*n),rw 2 dt (m*n)] ReqGroupReduce fpContractStrict
           m n 1 seed 0.0 0.0 "-" (dt==EF16) (if dt==EF16 then 4 else 12) (if dt==EF16 then 4.0e-3 else 1.5e-6)
-compileTensorCase (TCaseLayerNorm affine m n seed) =
-  prepare (if affine then "LAYERNORM_AFFINE" else "LAYERNORM") "F32"
+compileTensorCase issue (TCaseLayerNorm affine m n seed) =
+  prepare issue (if affine then "LAYERNORM_AFFINE" else "LAYERNORM") "F32"
           (generalKernel $ mkNorm "fuzz_norm" EF32 m n False affine)
           (if affine then [ro 1 EF32 (m*n),ro 2 EF32 n,ro 3 EF32 n,rw 4 EF32 (m*n)]
-           else [ro 1 EF32 (m*n),rw 2 EF32 (m*n)]) ReqGroupReduce
+           else [ro 1 EF32 (m*n),rw 2 EF32 (m*n)]) ReqGroupReduce fpContractStrict
           m n 1 seed 1.0e-5 0.0 "-" False 24 2.0e-6
-compileTensorCase (TCaseGemm mode plan m n k seed) =
+compileTensorCase issue (TCaseGemm mode plan m n k seed) =
   let bias = mode == GmBiasReluF32
       dt = if mode == GmF16 || mode == GmF16F32 then EF16 else EF32
       out = if mode == GmF16 then EF16 else EF32
@@ -276,11 +295,11 @@ compileTensorCase (TCaseGemm mode plan m n k seed) =
       fg = if bias then generalKernel (mkBiased "fuzz_biased" m n k)
            else denseProduct "fuzz_gemm" (FixedRows m) n k prec RhsNormal fp 0
       req = case plan of Direct => ReqElement; Matrix => ReqMatrixAuto
-  in prepare (if bias then "GEMM_BIAS_RELU" else "GEMM") (if mode == GmF16F32 then "F16_F32" else show dt)
-             fg args req m n k seed 0.0 0.0 "-" (out==EF16) (if out==EF16 then 8 else 24) (if out==EF16 then 6.0e-3 else 2.0e-6)
-compileTensorCase (TCaseGemv dt m k seed) =
-  prepare "GEMV" (show dt) (generalKernel $ mkRowReduce "fuzz_gemv" dt m k RedAdd True)
-          [ro 1 dt (m*k),ro 2 dt k,rw 3 dt m] ReqWarpReduce
+  in prepare issue (if bias then "GEMM_BIAS_RELU" else "GEMM") (if mode == GmF16F32 then "F16_F32" else show dt)
+             fg args req fp m n k seed 0.0 0.0 "-" (out==EF16) (if out==EF16 then 8 else 24) (if out==EF16 then 6.0e-3 else 2.0e-6)
+compileTensorCase issue (TCaseGemv dt m k seed) =
+  prepare issue "GEMV" (show dt) (generalKernel $ mkRowReduce "fuzz_gemv" dt m k RedAdd True)
+          [ro 1 dt (m*k),ro 2 dt k,rw 3 dt m] ReqWarpReduce fpContractStrict
           m 1 k seed 0.0 0.0 "-" (dt==EF16) (if dt==EF16 then 8 else 24) (if dt==EF16 then 6.0e-3 else 2.0e-6)
 isOddDim : Nat -> Bool
 isOddDim n = mod n 2 == 1
@@ -332,9 +351,9 @@ situationsOf tc =
     rawFeats (TCaseGemv _ r c _) =
       FtGemv :: (if isOddDim r || isOddDim c then [FtOddTailShape] else [])
 
-runPlanOnMetal : MetalServer -> (String -> String) -> TensorCase -> Either String (List (Situation TensorFeat))
-runPlanOnMetal srv mutateMsl tc = do
-  plan <- compileTensorCase tc
+runPlanOnMetal : TensorIssuer -> MetalServer -> (String -> String) -> TensorCase -> Either String (List (Situation TensorFeat))
+runPlanOnMetal issue srv mutateMsl tc = do
+  plan <- compileTensorCase issue tc
   let msl = mutateMsl plan.mslSrc
   -- Reject a missing team arrival before submitting a racy shader.
   let arrivals = \src => length (filter (isPrefixOf "threadgroup_barrier(") (words src))
@@ -575,26 +594,26 @@ allTensorFeats =
   , FtGemmF32, FtGemmF16, FtGemmBiasRelu, FtGemv, FtOddTailShape, FtMultiTileSwizzle ]
 
 public export
-metalTensorProperty : MetalServer -> NamedProperty
-metalTensorProperty srv =
+metalTensorProperty : TensorIssuer -> MetalServer -> NamedProperty
+metalTensorProperty issue srv =
   let aimedList : List (Situation TensorFeat, Gen TensorCase)
       aimedList = map (\f => (Single f, genForSit f)) allTensorFeats
       kills : List (Kill TensorCase)
       kills =
         [ MkKill "broken-tail-epilogue-mask"
             "off-by-1 tail epilogue mask leaves last element poisoned/wrong"
-            (\tc => map (\_ => ()) (runPlanOnMetal srv mutBrokenTailMask tc))
+            (\tc => map (\_ => ()) (runPlanOnMetal issue srv mutBrokenTailMask tc))
         , MkKill "off-by-1-ulp-drift"
             "output perturbation exceeds tight FP32/FP16 Oracle.withinUlp tolerance"
-            (\tc => map (\_ => ()) (runPlanOnMetal srv mutUlpDrift tc))
+            (\tc => map (\_ => ()) (runPlanOnMetal issue srv mutUlpDrift tc))
         , MkKill "missed-barrier-multiwarp"
             "omitting multi-warp cross-simdgroup barrier breaks softmax/layernorm"
-            (\tc => map (\_ => ()) (runPlanOnMetal srv mutMissedBarrier tc))
+            (\tc => map (\_ => ()) (runPlanOnMetal issue srv mutMissedBarrier tc))
         ]
   in named "gpu-metal-tensor-diff" $ explore (MkExploreSpec
        (aimed genTensorCaseSwarm aimedList)
        (map Single allTensorFeats)
-       (runPlanOnMetal srv id)
+       (runPlanOnMetal issue srv id)
        show
        []
        kills

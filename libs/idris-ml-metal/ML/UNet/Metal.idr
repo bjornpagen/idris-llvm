@@ -284,10 +284,9 @@ lower path budget (l :: rest) cur x st = do
       pure (emitHeadCrop l.name path crop "v_y_out" x st)
     _ => Left ("unsupported stage " ++ l.name)
 
-export
-unetPlan : MetalTier -> Schedule -> (planName, safetensorsPath : String) ->
-           (h, w, crop : Nat) -> Either String DagPlan
-unetPlan tier schedule planName safetensorsPath h w crop = do
+buildUNetPlan : MetalTier -> Schedule -> (planName, safetensorsPath : String) ->
+                 (h, w, crop : Nat) -> Either String (List DagAlloc, List DagView, List Series)
+buildUNetPlan _ schedule planName safetensorsPath h w crop = do
   when (planName == "") (Left "unetPlan: empty plan name")
   when (safetensorsPath == "") (Left "unetPlan: empty safetensors path")
   cfg <- validateTileDims h w crop
@@ -301,12 +300,22 @@ unetPlan tier schedule planName safetensorsPath h w crop = do
       x0  = MkTensorRef "v_x_in" Nothing cfg.height cfg.width 1
       cursor = Walk (toList schedule.convs) (toList schedule.ups) 1 1 []
   done <- lower safetensorsPath schedule.patchBytes (unetSpecFromBase cfg.baseH cfg.baseW crop) cursor x0 st0
-  pure (MkDagPlan tier planName (reverse done.fixedAllocsRev ++ sortScratchDesc (reverse done.scratchAllocsRev))
-                           (reverse done.viewsRev) (reverse done.kernelsRev))
+  pure (reverse done.fixedAllocsRev ++ sortScratchDesc (reverse done.scratchAllocsRev),
+        reverse done.viewsRev,
+        reverse done.kernelsRev)
 
 export
-emitUNet : MetalTier -> Schedule -> (h, w, crop : Nat) -> WeightSet -> List WeightSet -> IO (Either String (Nat, Nat))
-emitUNet tier schedule h w crop first others =
-  case unetPlan tier schedule first.planName first.safetensorsPath h w crop of
+unetPlan : MetalTier -> Schedule -> (planName, safetensorsPath : String) ->
+           (h, w, crop : Nat) -> Either String DagPlan
+unetPlan tier schedule planName safetensorsPath h w crop = do
+  (allocs, views, kernels) <- buildUNetPlan tier schedule planName safetensorsPath h w crop
+  pure (MkDagPlan (ProfMetal tier) planName allocs views kernels)
+
+export
+emitUNet : (tier : MetalTier) -> GpuSources (ProfMetal tier) -> Schedule -> (h, w, crop : Nat) ->
+           WeightSet -> List WeightSet -> IO (Either String (Nat, Nat))
+emitUNet tier sources schedule h w crop first others =
+  case buildUNetPlan tier schedule first.planName first.safetensorsPath h w crop of
     Left err => pure (Left err)
-    Right plan => emitWeightSets plan first others
+    Right (allocs, views, kernels) =>
+      emitWeightSets (MkDagPlan (ProfMetal tier) first.planName allocs views kernels) sources first others

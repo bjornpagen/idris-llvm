@@ -96,11 +96,28 @@ regionAncestors : List RegionNode -> SM.SortedMap RegionId RegionNode ->
                   Maybe (SM.SortedMap RegionId (SS.SortedSet RegionId))
 regionAncestors rgns rm = foldlM add SM.empty rgns
   where
+    -- Memoize solved ancestor sets so DAG/chain regions run in O(R * depth_miss) rather than O(R^2).
+    resolve : List RegionNode -> SS.SortedSet RegionId ->
+              SM.SortedMap RegionId (SS.SortedSet RegionId) -> RegionId ->
+              Maybe (SS.SortedSet RegionId, SM.SortedMap RegionId (SS.SortedSet RegionId))
+    resolve [] _ _ _ = Nothing
+    resolve (_ :: rest) path memo cur =
+      case SM.lookup cur memo of
+        Just cached => Just (cached, memo)
+        Nothing =>
+          if SS.contains cur path then Nothing else
+          case SM.lookup cur rm of
+            Nothing => Nothing
+            Just rn => case rn.parent of
+              Nothing => let s = SS.singleton cur in Just (s, SM.insert cur s memo)
+              Just p  => do
+                (pAnc, memo1) <- resolve rest (SS.insert cur path) memo p
+                let s = SS.insert cur pAnc
+                Just (s, SM.insert cur s memo1)
+
     add : SM.SortedMap RegionId (SS.SortedSet RegionId) -> RegionNode ->
           Maybe (SM.SortedMap RegionId (SS.SortedSet RegionId))
-    add acc rn = do
-      ancs <- climbAncestors rgns rm SS.empty rn.rgnId
-      pure (SM.insert rn.rgnId ancs acc)
+    add memo rn = snd <$> resolve rgns SS.empty memo rn.rgnId
 
 export
 isRegionDescOf : List RegionNode -> SM.SortedMap RegionId RegionNode ->
@@ -821,13 +838,11 @@ parseSeededContraction fg =
     checkRegionAndNodeClosure root rm rn rks =
       let expIds = root.rgnId :: rm.rgnId :: rn.rgnId :: map (.rgnId) rks
           expSet = foldl (flip SS.insert) SS.empty expIds
-          actSet = foldl (\s, r => SS.insert r.rgnId s) SS.empty fg.regions
-          accIds = root.stmts ++ rm.stmts ++ rn.stmts ++ concatMap (.stmts) rks
-                   ++ (root.term :: rm.term :: rn.term :: map (.term) rks)
-          accSet = foldl (flip SS.insert) SS.empty accIds
-      in if hasDup expIds || length fg.regions /= length expIds
-            || not (all (\r => SS.contains r.rgnId expSet) fg.regions)
-            || not (all (\eid => SS.contains eid actSet) expIds)
+          accSet = foldl (\s, r => foldl (flip SS.insert) (SS.insert r.term s) r.stmts)
+                         SS.empty (root :: rm :: rn :: rks)
+          allPresent = all (\r => SS.contains r.rgnId expSet) fg.regions
+      in if hasDup expIds || hasDup (map (.rgnId) fg.regions)
+            || length fg.regions /= length expIds || not allPresent
            then Left RejectRegions
            else checkNodes expSet accSet fg.nodes
       where
@@ -905,27 +920,33 @@ parseSeededContraction fg =
         go _ acc [] = reverse acc
         go seen acc (x :: xs) = if SS.contains x seen then go seen acc xs else go (SS.insert x seen) (x :: acc) xs
 
-    flattenBoolAnd : SearchCtx -> RegionId -> Nat -> UOpId -> List UOpId
-    flattenBoolAnd _   _      Z       u = [u]
-    flattenBoolAnd ctx useRgn (S lim) u = case domNode ctx useRgn TBool u of
-      Just nd => case (nd.instr, nd.src) of
-        (InstWhere, [a, b, f]) =>
-          if isConstBoolDom ctx useRgn False f
-            then flattenBoolAnd ctx useRgn lim a ++ flattenBoolAnd ctx useRgn lim b
-            else [u]
-        _ => [u]
-      Nothing => [u]
+    -- Structural descent over remaining graph nodes with cycle guard (zero arbitrary fuel).
+    flattenBoolAnd : SearchCtx -> RegionId -> List UOpNode -> SS.SortedSet UOpId -> UOpId -> List UOpId
+    flattenBoolAnd _   _      []          _    u = [u]
+    flattenBoolAnd ctx useRgn (_ :: rest) seen u =
+      if SS.contains u seen then [u] else case domNode ctx useRgn TBool u of
+        Just nd => case (nd.instr, nd.src) of
+          (InstWhere, [a, b, f]) =>
+            if isConstBoolDom ctx useRgn False f
+              then let seen' = SS.insert u seen
+                   in flattenBoolAnd ctx useRgn rest seen' a ++ flattenBoolAnd ctx useRgn rest seen' b
+              else [u]
+          _ => [u]
+        Nothing => [u]
 
-    unwrapWhereChain : SearchCtx -> RegionId -> (UOpId -> Bool) -> Nat -> UOpId -> (List UOpId, UOpId)
-    unwrapWhereChain _   _      _    Z       u = ([], u)
-    unwrapWhereChain ctx useRgn isFb (S lim) u = case SM.lookup u ctx.nm of
-      Just nd => if isDescOf ctx useRgn nd.home then case (nd.instr, nd.src) of
-          (InstWhere, [c, tVal, fVal]) =>
-            if isFb fVal then let (cs, core) = unwrapWhereChain ctx useRgn isFb lim tVal in (c :: cs, core)
-              else ([], u)
-          _ => ([], u)
-        else ([], u)
-      Nothing => ([], u)
+    unwrapWhereChain : SearchCtx -> RegionId -> (UOpId -> Bool) -> List UOpNode -> SS.SortedSet UOpId -> UOpId -> (List UOpId, UOpId)
+    unwrapWhereChain _   _      _    []          _    u = ([], u)
+    unwrapWhereChain ctx useRgn isFb (_ :: rest) seen u =
+      if SS.contains u seen then ([], u) else case SM.lookup u ctx.nm of
+        Just nd => if isDescOf ctx useRgn nd.home then case (nd.instr, nd.src) of
+            (InstWhere, [c, tVal, fVal]) =>
+              if isFb fVal
+                then let (cs, core) = unwrapWhereChain ctx useRgn isFb rest (SS.insert u seen) tVal
+                     in (c :: cs, core)
+                else ([], u)
+            _ => ([], u)
+          else ([], u)
+        Nothing => ([], u)
 
     isExactChunkCol : SearchCtx -> RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> Bool
     isExactChunkCol ctx useRgn pChunk cChunkCols pC u =
@@ -997,8 +1018,8 @@ parseSeededContraction fg =
 
     unwrapFlatConds : SearchCtx -> RegionId -> (UOpId -> Bool) -> UOpId -> (List UOpId, UOpId)
     unwrapFlatConds ctx useRgn isFb u =
-      let (conds, core) = unwrapWhereChain ctx useRgn isFb 4 u
-      in (dedupUOpIds (concatMap (flattenBoolAnd ctx useRgn 4) conds), core)
+      let (conds, core) = unwrapWhereChain ctx useRgn isFb fg.nodes SS.empty u
+      in (dedupUOpIds (concatMap (flattenBoolAnd ctx useRgn fg.nodes SS.empty) conds), core)
 
     -- Shared optional-mask unwrapper checking equality against an existing ParsedValid.
     unwrapOptValid : SearchCtx -> RegionNode -> RegionId -> UOpId -> UOpId -> UOpId ->

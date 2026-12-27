@@ -3,7 +3,9 @@
 ||| Closed-profile emission and independent dequantization and router oracles.
 module UOp.Emit.PTX.BlackwellTest
 
+import Array.Device
 import Data.Bits
+import Data.DPair
 import Data.Fin
 import Data.List
 import Data.Maybe
@@ -15,13 +17,15 @@ import UOp.Arena
 import UOp.Check
 import UOp.Decide
 import UOp.Emit.GpuCommon
-import UOp.Emit.PTX.BlackwellDequant
 import UOp.Emit.PTX.Kernel
 import UOp.Emit.PTX.Types
 import UOp.Op
-import UOp.Schedule.Spec
+import UOp.Proof.Quant
+import UOp.Schedule.Apply
 import UOp.Schedule.Contraction
+import UOp.Schedule.Spec
 import UOp.TargetProofs
+import UOp.Proofs.TargetProofs
 import UOp.Types
 
 %default total
@@ -84,8 +88,12 @@ emitBitonicTop8Router ks st0 =
   , ptxIsa (PtxBlackwell Sm103a) = "8.8", targetCpuFlag (TgtGpu (ProfPtx (PtxBlackwell Sm103a))) = "sm_103a"
   , ptxIsa (PtxBlackwell Sm100a) = "8.7", targetCpuFlag (TgtGpu (ProfPtx (PtxBlackwell Sm100a))) = "sm_100a"
   , (gpuLimits (ProfPtx PtxSm86)).tmem = Nothing
-  , (a : BlackwellArch) -> (gpuLimits (ProfPtx (PtxBlackwell a))).tmem = Just (MkTmemLimits 262144 512 32) )
-blackwellProofBundle = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, \_ => Refl)
+  , (a : BlackwellArch) -> (gpuLimits (ProfPtx (PtxBlackwell a))).tmem = Just (MkTmemLimits 262144 512 32)
+  , (a : BlackwellArch) -> (gpuLimits (ProfPtx (PtxBlackwell a))).mma = MmaTcgen05Dense ptxBlackwellEmittedDense 16 Refl
+  , Not (Tcgen05DenseM 16)
+  , Not (UOp.TargetProofs.tcgen05DenseK = UOp.TargetProofs.tcgen05SparseK) )
+blackwellProofBundle =
+  (Refl, Refl, Refl, Refl, Refl, Refl, Refl, \_ => Refl, \_ => Refl, tcgen05DenseRejects16x16x16, tcgen05DenseKNotSparseK)
 
 -- 2. Contract & Helper Utilities (Zero List/Vect Overload Ambiguity)
 
@@ -170,11 +178,16 @@ simMxf4ShiftWord q =
   , simMulF16x2Pow2 (simLop3EA (shiftL q 4)  0x80008000 (shiftL q 1 .&. 0x0E000E00)) 14
   , simMulF16x2Pow2 (simLop3EA q             0x80008000 (shiftR q 3 .&. 0x0E000E00)) 14 ]
 
+marlinMaskLo, marlinMaskHi, marlinC6400 : Bits32
+marlinMaskLo = 0x000F000F
+marlinMaskHi = 0x00F000F0
+marlinC6400  = 0x64006400
+
 simMxf4PrmtLutWord : Bits32 -> Vect 4 Bits32
 simMxf4PrmtLutWord q =
   let mag = q .&. 0x77777777
-      hi0 = simPrmtB32 e2m1Lut0 e2m1Lut1 mag
-      hi1 = simPrmtB32 e2m1Lut0 e2m1Lut1 (shiftR mag 16)
+      hi0 = simPrmtB32 e2m1Fp16Lut0 e2m1Fp16Lut1 mag
+      hi1 = simPrmtB32 e2m1Fp16Lut0 e2m1Fp16Lut1 (shiftR mag 16)
   in [ simLop3EA (shiftL q 12) 0x80008000 (simPrmtB32 hi0 hi1 0x4000 .&. 0x7F007F00)
      , simLop3EA (shiftL q 8)  0x80008000 (simPrmtB32 hi0 hi1 0x5010 .&. 0x7F007F00)
      , simLop3EA (shiftL q 4)  0x80008000 (simPrmtB32 hi0 hi1 0x6020 .&. 0x7F007F00)
@@ -302,31 +315,38 @@ runRouterSimSuite =
        , assertEq "Top-8/256 router 16 randomized/clustered-tie sweeps match oracle across all 32 lanes" True randOk
        ]
 
--- Exercise the ordinary checker, planner, and emitter. No hand-assembled entry.
-checkProfile : PtxTier -> Tested String
-checkProfile tier = do
+-- Exercise the ordinary checker, planner, and emitter through `IncomingSources`.
+checkProfile : IncomingSources -> PtxTier -> List LaunchArg -> IO (Tested String)
+checkProfile origins tier args = do
   let p = ProfPtx tier
       tgt = TgtGpu p
       label = targetCpuFlag tgt
-  fg <- assertOk "lower division" (lowerDecideGraph warrenDiv7Theorem)
-  vk <- assertOk ("verify " ++ label) (verifyKernel (gpuProfileTarget p) fg)
-  spec <- assertOk ("plan " ++ label) (planGpuKernel (ProfPtx tier) ReqWarpReduce vk)
-  result <- assertOk ("emit " ++ label) (emitPTX tier [spec])
-  let [binding] = result.bindingPlans | _ => Left (Broken "expected one PTX entry")
-      src = result.ptxSource
-  expect label True (binding.tier == tier && binding.entryName == spec.name &&
-        binding.blockDim == launchBlockDims spec.launch &&
-        binding.gridRule == launchGridRules spec.launch &&
-        binding.staticSharedBytes == spec.sharedMemBytes && binding.tmemCols == 0 &&
-        binding.requiresNoFmad && balancedBraces src)
-  _ <- assertHas label (".target " ++ label ++ "\n") src
-  _ <- assertHas label (".version " ++ ptxIsa tier ++ "\n") src
-  _ <- assertHas label (".visible .entry " ++ spec.name ++ "(") src
-  _ <- assertHas label "mul.hi.u32" src
-  _ <- traverse (\s => assertLacks label s src)
-       (the (List String) [".local", ".ftz", "tcgen05", "multimem.", "nanosleep", "st.release.sys", "ld.acquire.sys", "st.global.wt"])
-  let Left (PtxDevice (DuplicateKernel name)) = emitPTX tier [spec, spec] | _ => Left (Broken "expected duplicate entry")
-  assertEq (label ++ " admitted once with matching launch and no ungranted operation") spec.name name
+      order = Grid p ReqWarpReduce fpContractStrict
+  Right fg <- pure (lowerDecideGraph warrenDiv7Theorem)
+    | Left err => pure (Left (Refused "lower division" err))
+  Right (Element src rights) <- origins order fg
+    | Left err => pure (Left (Broken (label ++ " origin: " ++ err)))
+  pure $ do
+    Element vk issued <- assertOk ("verify " ++ label) (verifySource order (generalKernel fg) src (fst rights) (snd rights))
+    Element spec _ <- assertOk ("plan " ++ label) (planGpuKernel p ReqWarpReduce vk fpContractStrict (snd issued))
+    bound <- assertOk ("bind " ++ label) (bindLaunch spec args)
+    Element image _ <- assertOk ("authorize " ++ label) (authorizeLaunch bound)
+    result <- assertOk ("emit " ++ label) (emitPTX tier [image])
+    let [binding] = result.bindingPlans | _ => Left (Broken "expected one PTX entry")
+        srcText = result.ptxSource
+    expect label True (binding.tier == tier && binding.entryName == spec.name &&
+          binding.blockDim == launchBlockDims spec.launch &&
+          binding.gridRule == launchGridRules spec.launch &&
+          binding.staticSharedBytes == spec.sharedMemBytes && binding.tmemCols == 0 &&
+          binding.requiresNoFmad && balancedBraces srcText)
+    _ <- assertHas label (".target " ++ label ++ "\n") srcText
+    _ <- assertHas label (".version " ++ ptxIsa tier ++ "\n") srcText
+    _ <- assertHas label (".visible .entry " ++ spec.name ++ "(") srcText
+    _ <- assertHas label "mul.hi.u32" srcText
+    _ <- traverse (\s => assertLacks label s srcText)
+         (the (List String) [".local", ".ftz", "tcgen05", "multimem.", "nanosleep", "st.release.sys", "ld.acquire.sys", "st.global.wt"])
+    let Left (PtxDevice (DuplicateKernel name)) = emitPTX tier [image, image] | _ => Left (Broken "expected duplicate entry")
+    assertEq (label ++ " admitted once with matching launch and no ungranted operation") spec.name name
 
 checkFaults : Tested String
 checkFaults = do
@@ -341,24 +361,22 @@ public export
 runPtxContractSuite : Tested (List String)
 runPtxContractSuite =
   let src = initPtxState
-      (_, stMarlin) = emitMarlinInt4Core (MkMarlinConsts "%c0" "%c1" "%c2" "%c3") "%q" src
-      (_, stShift)  = emitMxf4ShiftToF16x2 "%q" "%sc" src
-      (_, stLut)    = emitMxf4PrmtLutCore ("%l0", "%l1") "%q" src
-      (_, stE5)     = emitFp8ToF16x2 Fp8E5M2 "%w" src
-      (_, stE4)     = emitFp8E4M3Core "%c5c" "%w" src
       (_, stRouter) = emitBitonicTop8Router ["%k0","%k1","%k2","%k3","%k4","%k5","%k6","%k7"] src
       rBody = fastConcat (reverse stRouter.bodyRev)
   in traverse id
-       [ checkProfile PtxSm86, checkProfile (PtxBlackwell Sm100a), checkProfile (PtxBlackwell Sm103a), checkFaults
-       , assertLacks "dequantizer preserves subnormals" ".ftz" (fastConcat stShift.bodyRev)
-       , assertHas "E2M1 LUT low" "0x3E3C3800" (hex32 e2m1Lut0)
-       , assertHas "E2M1 LUT high" "0x46444240" (hex32 e2m1Lut1)
-       , assertEq "Exact insn budgets: Marlin=9, Shift=19, LUT=19, E5M2=2, E4M3=10" [9,19,19,2,10]
-           (map (length . (.bodyRev)) (the (List PtxState) [stMarlin,stShift,stLut,stE5,stE4]))
+       [ checkFaults
+       , assertHas "E2M1 LUT low" "0x3E3C3800" (hex32 e2m1Fp16Lut0)
+       , assertHas "E2M1 LUT high" "0x46444240" (hex32 e2m1Fp16Lut1)
        , assertEq "Top-8/256 router exact counts: 40 shfl.sync.bfly.b32, 79 min.u32, 119 max.u32, 0 SMEM" (40,79,119,False)
            (countInfix "shfl.sync.bfly.b32" rBody, countInfix "min.u32" rBody,
             countInfix "max.u32" rBody, isInfixOf ".shared" rBody)
        ]
+
+export
+checkProfiles : IncomingSources -> List LaunchArg -> IO (Tested (List String))
+checkProfiles origins args = do
+  results <- traverse (\t => checkProfile origins t args) [PtxSm86, PtxBlackwell Sm100a, PtxBlackwell Sm103a]
+  pure (sequence results)
 
 main : IO ()
 main = do

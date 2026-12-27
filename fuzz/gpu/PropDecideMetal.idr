@@ -23,6 +23,8 @@ import UOp.Types
 import UOp.Emit.GpuCommon
 import UOp.Emit.Metal
 import UOp.Emit.PTX
+import UOp.ExtSym
+import UOp.Schedule.Apply
 import UOp.Schedule.Spec
 import UOp.Schedule.Contraction
 import UOp.TargetProofs
@@ -297,35 +299,46 @@ situationsOf c cpuAns =
     pairsOf (a :: b :: rest) = Pair a b :: pairsOf (b :: rest)
     pairsOf _                = []
 
-lower : (p : GpuProfileId) -> DecideTheorem -> Either String (GpuKernelSpec p)
-lower p th = do
-  fg <- mapFst show (lowerDecideGraph th)
-  vk <- mapFst show (verifyKernel (gpuProfileTarget p) fg)
-  mapFst show (planGpuKernel p ReqWarpReduce vk)
+public export
+IncomingIssuer : Type
+IncomingIssuer = (o : KernelOrder) -> (g : FnGraph) ->
+  Either String (Subset (SourceGraph (kernelHardware o) UOp.ExtSym.noImports)
+    (\src => ((src.input.mod = kernelModule g [], src.intent.artifact = EmitKernel (generalKernel g) o), Permission src)))
 
-audit : DecideTheorem -> PtxTier -> Either String ()
-audit th tier = do
-  sp <- lower (ProfPtx tier) th
-  out <- mapFst show (emitPTX tier [sp])
+lower : IncomingIssuer -> (p : GpuProfileId) -> DecideTheorem -> Either String (GpuKernelSpec p)
+lower issue p th = do
+  fg <- mapFst show (lowerDecideGraph th)
+  let order = Grid p ReqWarpReduce fpContractStrict
+  Element src (bound, permit) <- issue order fg
+  Element vk issued <- mapFst show (verifySource order (generalKernel fg) src bound permit)
+  (\(Element spec _) => spec) <$> mapFst show (planGpuKernel p ReqWarpReduce vk fpContractStrict (snd issued))
+
+audit : IncomingIssuer -> DecideTheorem -> PtxTier -> Either String ()
+audit issue th tier = do
+  sp <- lower issue (ProfPtx tier) th
+  bound <- mapFst show (bindLaunch sp [])
+  Element img _ <- mapFst show (authorizeLaunch bound)
+  out <- mapFst show (emitPTX tier [img])
   let text = out.ptxSource
   unless (balancedBraces text && not (isInfixOf ".local" text) && isInfixOf "min.u32" text)
     (Left "invalid PTX first-counterexample reduction")
 
-checkDecideWith : MetalServer -> (String -> String) -> DecideCase -> Either String (List (Situation DecideFeat))
-checkDecideWith srv mutateMsl c = do
+checkDecideWith : IncomingIssuer -> MetalServer -> (String -> String) -> DecideCase -> Either String (List (Situation DecideFeat))
+checkDecideWith issue srv mutateMsl c = do
   th <- buildTheorem c
   let dynamic = \op => { pred := CmpU32 CmpEq (BinU32 op (LitU32 1) (Var 0)) (LitU32 0) } th
   Left ErrDynamicDiv <- pure (lowerDecideGraph (dynamic U32Div)) | _ => Left "dynamic div gate"
   Left ErrDynamicRem <- pure (lowerDecideGraph (dynamic U32Rem)) | _ => Left "dynamic rem gate"
-  traverse_ (audit th) allPtxTiers
-  spec <- lower (ProfMetal MetalM2) th
+  traverse_ (audit issue th) allPtxTiers
+  spec <- lower issue (ProfMetal MetalM2) th
   let dst = \n => BufferArg 1 ParamReadWrite (TLArray 1 (TInt W32 Unsigned)) n
   Left _ <- pure (bindLaunch spec [dst 3]) | _ => Left "admitted a truncated result word"
   bound <- mapFst show (bindLaunch spec [dst 4])
   let DispatchRun 1 1 1 tg 1 1 = boundGrid bound | _ => Left "unexpected first-failure grid"
-  src <- mapFst show (emitMetal [boundSpec bound])
+  Element img _ <- mapFst show (authorizeLaunch bound)
+  mslSrc <- mapFst show (emitMetal [img])
   let dom = domainSize th.domain
-      msl = mutateMsl src
+      msl = mutateMsl mslSrc.metalSource
       answer = checkRangeCpu th.pred 0 (cast dom)
   unless (balancedBraces msl) (Left "invalid Metal reduction")
   gpu <- execDecideSync srv ("decide_" ++ th.name) dom 1 tg msl
@@ -436,21 +449,21 @@ allDecideFeats =
   , DfBoundaryCoord, DfSwizzlePred, DfDivMul64Pred, DfLutForAllPred, DfRandomAstPred ]
 
 public export
-metalDecideProperty : MetalServer -> NamedProperty
-metalDecideProperty srv =
+metalDecideProperty : IncomingIssuer -> MetalServer -> NamedProperty
+metalDecideProperty issue srv =
   let kills : List (Kill DecideCase)
       kills =
         [ MkKill "missed-single-point-fault"
             "skipping single-point fault causes Metal to report Valid when CPU finds counterexample"
-            (\c => map (\_ => ()) (checkDecideWith srv mutMissSinglePoint c))
+            (\c => map (\_ => ()) (checkDecideWith issue srv mutMissSinglePoint c))
         , MkKill "wrong-first-counterexample-max"
             "simd_max violates exact-first-counterexample contract on multi-point faults"
-            (\c => map (\_ => ()) (checkDecideWith srv mutWrongFirstCe c))
+            (\c => map (\_ => ()) (checkDecideWith issue srv mutWrongFirstCe c))
         ]
   in named "gpu-decide-cpu-vs-metal" $ explore (MkExploreSpec
        (aimed genDecideCase (map (\f => (Single f, genAimed f)) allDecideFeats))
        (map Single allDecideFeats)
-       (checkDecideWith srv id)
+       (checkDecideWith issue srv id)
        show
        []
        kills

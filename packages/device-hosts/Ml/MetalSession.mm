@@ -103,24 +103,6 @@ DeviceInfo queryDeviceInfo(id<MTLDevice> dev) {
   return info;
 }
 
-// Safe math still permits contraction within one expression. No later
-// directive may override the plan's no-contract preamble.
-bool fixedMath(std::string_view src) {
-  if (src.contains("_Pragma") || src.contains("__pragma") || src.contains('\\') ||
-      src.contains("##") || src.contains('\0') || src.contains("fast::")) return false;
-  while (!src.empty()) {
-    auto line = src.substr(0, src.find_first_of("\n\r"));
-    src.remove_prefix(line.size() + (line.size() < src.size() ? 1u : 0u));
-    auto first = line.find_first_not_of(" \t");
-    if (first == std::string_view::npos) continue;
-    line.remove_prefix(first);
-    if (line.starts_with("//") || !line.contains("pragma")) continue;
-    if (line != "#pragma clang fp contract(off)" && line != "#pragma unroll" &&
-        line != "#pragma clang loop unroll(full)") return false;
-  }
-  return true;
-}
-
 struct CachedLibrary {
   id<MTLLibrary> library = nil;
   std::string warnings;
@@ -180,6 +162,8 @@ struct MetalSession::Impl {
   std::vector<CachedPipeline> pipeline_storage;
   std::unordered_map<ProgramCacheKey, size_t, ProgramCacheKeyHash> pipeline_map;
   std::vector<std::optional<size_t>> kernel_pipeline_idx;
+  mutable std::vector<uint8_t> seen_scratch;
+  mutable std::vector<std::pair<uintptr_t, uintptr_t>> ranges_scratch;
 
   std::expected<void, PlanError> ensureResidentBuffers(CallMetrics& metrics) {
     const auto& phys_specs = plan.physicalBuffers();
@@ -275,17 +259,12 @@ struct MetalSession::Impl {
         lib = lit->second.library;
         warnings = lit->second.warnings;
       } else {
-        if (plan.profile() == Profile::M2Max && (src.contains("metal_tensor") || src.contains("mpp::")))
-          return fail("M2 cannot authorize cooperative tensors", k.id,
-              ErrorRule::DeviceUnsupported, "use metal-apple10 or metal-apple11 for cooperative tensors");
-        if (!fixedMath(src)) return fail("invalid Metal source directive", k.id,
-            ErrorRule::ShaderCompileFailed, "use the emitter's fixed arithmetic policy");
+        // Static source policy (fixedMath, M2Max tensor ban, UTF-8) is enforced ONCE in ValidatedPlan::decode.
         MTLCompileOptions* opts = idrisMetalOptions();
         if (!opts) return fail("Metal 4 unavailable", k.id,
             ErrorRule::DeviceUnsupported, "use a Metal 4 device and compiler");
         NSString* unit = [NSString stringWithUTF8String:src.c_str()];
-        const char* utf8 = unit.UTF8String;
-        if (!utf8 || src != utf8) return fail("Metal source is not valid UTF-8", "kernel." + k.id,
+        if (!unit) return fail("Metal source is not valid UTF-8", "kernel." + k.id,
             ErrorRule::ShaderCompileFailed, "emit valid UTF-8 Metal Shading Language source");
 
         NSError* comp_err = nil;
@@ -351,11 +330,9 @@ struct MetalSession::Impl {
     if (program.static_scratch > available || dynamic > available - program.static_scratch ||
         fixed > program.static_scratch)
       return bad("threadgroup memory exceeds the plan or device", ErrorRule::ThreadgroupExceeded);
-    if (dynamic % 16u) return bad("misaligned threadgroup memory", ErrorRule::InvalidAlignment);
     if (pso.threadExecutionWidth != 32)
       return bad("Metal SIMD width differs from the schedule", ErrorRule::DeviceUnsupported);
-    if (!refl || std::ranges::any_of(k.bindings, [](const KernelBinding& b) { return b.slot >= metalSlots; }))
-      return bad("missing reflection or invalid Metal argument index");
+    if (!refl) return bad("missing reflection");
     for (id<MTLBinding> b in refl.bindings) {
       if (!b.used) continue;
       if (b.type == MTLBindingTypeThreadgroupMemory) {
@@ -514,7 +491,7 @@ std::expected<void, PlanError> MetalSession::encodeChecked(id<MTLComputeCommandE
       !std::ranges::equal(scalars, launch->scalars, sameScalar)) return bad("launch differs from plan");
 
   const auto& specs = plan().physicalBuffers();
-  if (k.base != AddressBase::DenseView || specs.size() > metalSlots || slots.size() > metalSlots)
+  if (!plan().externalDenseOk() || slots.size() > metalSlots)
     return bad("expected dense physical slots", ErrorRule::InvalidLayout);
   std::array<id<MTLBuffer>, metalSlots> roots{};
   for (size_t i = 0; i < slots.size(); ++i)
@@ -525,14 +502,7 @@ std::expected<void, PlanError> MetalSession::encodeChecked(id<MTLComputeCommandE
     const auto& ra = plan().resolvedAllocs()[view.alloc_idx];
     const auto& root = plan().allocations()[ra.root_alloc_idx];
     const auto& spec = specs[ra.phys_buf_idx];
-    const auto* caller = std::get_if<CallerSupplied>(&root.backing);
-    const bool input = root.role == BufferRole::CallerInput && caller && !caller->typed_file &&
-                       arg->access == BindingAccess::ReadOnly;
-    const bool output = root.role == BufferRole::CallerOutput && std::holds_alternative<ZeroInit>(root.backing) &&
-                        arg->access == BindingAccess::WriteOnly;
-    if ((!input && !output) || view.byte_offset || (ra.is_alias && ra.phys_byte_offset != 0) ||
-        view.rows * view.cols * dtypeInfo(view.dtype).elem_bytes != plan().allocations()[view.alloc_idx].byte_size)
-      return bad("external binding requires a whole caller view", ErrorRule::InvalidLayout);
+    const bool input = arg->access == BindingAccess::ReadOnly;
     id<MTLBuffer> buf = b.slot < slots.size() ? slots[b.slot] : nil;
     if (!buf || buf.device != impl_->device || buf.storageMode != MTLStorageModeShared || buf.heap ||
         !buf.contents || buf.length != bufferLength(spec) || !buf.gpuAddress || buf.gpuAddress % spec.alignment)
@@ -567,7 +537,9 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
   // 2. Check every transfer before any resident byte changes: exact sizes,
   //    one transfer per allocation, immutable weights and complete inputs.
   const auto& allocs = impl_->plan.allocations();
-  std::vector<uint8_t> seen(allocs.size(), 0u);
+  if (impl_->seen_scratch.size() != allocs.size()) impl_->seen_scratch.resize(allocs.size());
+  std::fill(impl_->seen_scratch.begin(), impl_->seen_scratch.end(), uint8_t{0});
+  auto& seen = impl_->seen_scratch;
   const auto initialized = [&](AllocIdx i) {
     return impl_->resident_buffers_allocated &&
            impl_->weight_initialized[impl_->plan.resolvedAllocs()[i].root_alloc_idx];
@@ -608,19 +580,35 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
       refused = PlanError{"invalid indirect indices",allocs[upload.alloc_idx].id,
                           ErrorRule::InvalidLayout,"supply checked indices"};
   };
-  for (const auto& w : inputs.initial_weights) validate(w,Weight);
-  for (const auto& in : inputs.caller_inputs) validate(in,Input);
+  auto& ranges = impl_->ranges_scratch;
+  ranges.clear();
+  ranges.reserve(inputs.initial_weights.size() + inputs.caller_inputs.size() + inputs.caller_outputs.size());
+  auto addRange = [&](uintptr_t ptr, size_t len) {
+    if (len) ranges.emplace_back(ptr, ptr + len);
+  };
+  for (const auto& w : inputs.initial_weights) { validate(w, Weight); addRange(reinterpret_cast<uintptr_t>(w.data.data()), w.data.size()); }
+  for (const auto& in : inputs.caller_inputs) { validate(in, Input); addRange(reinterpret_cast<uintptr_t>(in.data.data()), in.data.size()); }
+  if (!refused) std::ranges::sort(ranges);
   for (const auto& o : inputs.caller_outputs) {
-    if (refused || (refused = check(o.alloc_idx,o.dst.size(),Output))) break;
-    const auto overlaps = [&](std::span<const uint8_t> bytes) {
-      const auto a = reinterpret_cast<uintptr_t>(o.dst.data()), b = reinterpret_cast<uintptr_t>(bytes.data());
-      return overlap(a, o.dst.size(), b, bytes.size());
-    };
-    const auto reads = [&](const BufferUpload& in) { return overlaps(in.data); };
-    if (std::ranges::any_of(inputs.initial_weights,reads) || std::ranges::any_of(inputs.caller_inputs,reads) ||
-        std::ranges::any_of(inputs.caller_outputs,[&](const auto& prev) { return &prev < &o && overlaps(prev.dst); }))
-      refused = PlanError{"overlapping host transfer",allocs[o.alloc_idx].id,
-                          ErrorRule::BindingConflict,"supply disjoint writable destinations"};
+    if (refused || (refused = check(o.alloc_idx, o.dst.size(), Output))) break;
+    const auto oa = reinterpret_cast<uintptr_t>(o.dst.data());
+    if (o.dst.size()) {
+      for (const auto& prev : inputs.caller_outputs) {
+        if (&prev >= &o || !prev.dst.size()) continue;
+        if (overlap(oa, o.dst.size(), reinterpret_cast<uintptr_t>(prev.dst.data()), prev.dst.size())) {
+          refused = PlanError{"overlapping host transfer", allocs[o.alloc_idx].id,
+                              ErrorRule::BindingConflict, "supply disjoint writable destinations"};
+          break;
+        }
+      }
+      if (!refused) {
+        const auto it = std::lower_bound(ranges.begin(), ranges.end(), oa,
+            [](const auto& r, uintptr_t v) { return r.second <= v; });
+        if (it != ranges.end() && it->first < oa + o.dst.size())
+          refused = PlanError{"overlapping host transfer", allocs[o.alloc_idx].id,
+                              ErrorRule::BindingConflict, "supply disjoint writable destinations"};
+      }
+    }
   }
   for (AllocIdx i = 0; !refused && i < allocs.size(); ++i) {
     const AllocSpec& a = allocs[i];

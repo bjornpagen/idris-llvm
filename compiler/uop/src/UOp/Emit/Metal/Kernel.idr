@@ -60,11 +60,12 @@ copyJumpArgsM : Nat -> List (BlockArg, UOpId) -> MetalState -> Either MetalFault
 copyJumpArgsM _ [] s = Right s
 copyJumpArgsM indent ((MkBlockArg _ TUnit _, _) :: rest) s = copyJumpArgsM indent rest s
 copyJumpArgsM indent ((a, v) :: rest) s = do
-  unless (isEmitted s a.argId && isEmitted s v) (Left (MetalDevice (UnboundJump a.argId v)))
+  aNm <- lookupVarM s a.argId
+  vNm <- lookupVarM s v
   let tmp = "next_v" ++ show a.argId
-      save = "const " ++ mslType a.argTy ++ " " ++ tmp ++ " = " ++ nameOf s v ++ ";"
+      save = "const " ++ mslType a.argTy ++ " " ++ tmp ++ " = " ++ vNm ++ ";"
   next <- copyJumpArgsM indent rest (emitLine indent save s)
-  pure (emitLine indent (nameOf s a.argId ++ " = " ++ tmp ++ ";") next)
+  pure (emitLine indent (aNm ++ " = " ++ tmp ++ ";") next)
 
 -- Batch only direct pairs of reads. No other statement, branch or
 -- intermediate conversion can cross the ordered multiply and add.
@@ -83,7 +84,9 @@ emitLoadM kernel nd indent st0 = do
   ready <- demandM kernel indent nd.src st0
   let [buf, ix] = nd.src | _ => Left (metalArity nd)
       v = "v" ++ show nd.nodeId
-  Right (bindVar nd.nodeId v (emitLine indent ("const " ++ mslType nd.ty ++ " " ++ v ++ " = " ++ nameOf ready buf ++ "[" ++ nameOf ready ix ++ "];") ready))
+  bNm <- lookupVarM ready buf
+  iNm <- lookupVarM ready ix
+  Right (bindVar nd.nodeId v (emitLine indent ("const " ++ mslType nd.ty ++ " " ++ v ++ " = " ++ bNm ++ "[" ++ iNm ++ "];") ready))
 
 mutual
   -- A range or reduction introduces its own jump scope.
@@ -120,38 +123,46 @@ mutual
       InstSync scope => Left (MetalFence nd.nodeId scope)
       InstShuffle sm => do
         let [valId, laneId] = nd.src | _ => Left (metalArity nd)
-        let k = "uint(" ++ nameOf st laneId ++ ")"
+        lNm <- lookupVarM st laneId
+        vNm <- lookupVarM st valId
+        let k = "uint(" ++ lNm ++ ")"
             src = case sm of
               ShflXor  => "simd_lane ^ " ++ k
               ShflDown => "simd_lane + " ++ k ++ " < 32u ? simd_lane + " ++ k ++ " : simd_lane"
               ShflUp   => "simd_lane >= " ++ k ++ " ? simd_lane - " ++ k ++ " : simd_lane"
               _ => k
-        done (bind ("simd_shuffle(" ++ nameOf st valId ++ ", ushort(" ++ src ++ "))"))
+        done (bind ("simd_shuffle(" ++ vNm ++ ", ushort(" ++ src ++ "))"))
       InstLoad => (\s => DoneRegions s rem reflexive) <$> emitLoadM kernel nd indent st
       InstStore => do
         let [buf, ix, val] = nd.src | _ => Left (metalArity nd)
-        done (emitLine indent (nameOf st buf ++ "[" ++ nameOf st ix ++ "] = " ++ nameOf st val ++ ";") st)
+        bNm <- lookupVarM st buf
+        iNm <- lookupVarM st ix
+        vNm <- lookupVarM st val
+        done (emitLine indent (bNm ++ "[" ++ iNm ++ "] = " ++ vNm ++ ";") st)
       InstRange {} => do
         (binding, ext, body, p0) <- mapFst MetalDevice (plannedRange spec nd)
+        eNm <- lookupVarM st ext
         let iv = "v" ++ show p0
-            header = rangeHeader spec binding iv (nameOf st ext)
+            header = rangeHeader spec binding iv eNm
             st1 = emitLines indent header (bindVar p0 iv st)
         DoneStrict st2 rem1 lt <- emitBodyM kernel rem acc body (S indent) (RangeExit body) st1
         Right (DoneRegions (emitLine indent "}" st2) rem1 (lteSuccLeft lt))
       InstReduce {} => do
         (red, p0) <- mapFst MetalDevice (plannedReduction spec nd)
+        seed <- lookupVarM st red.seed
+        n <- lookupVarM st red.extent
         let av = "v" ++ show nd.nodeId
             iv = "v" ++ show p0
             decl = mslType red.accTy ++ " " ++ av ++ " = "
-            seed = nameOf st red.seed
-            n = nameOf st red.extent
             start = bindVar p0 iv st
         case dotLoads (indexKernel spec) red of
           Just (x,y) => do
             let hdr = decl ++ "::idris_dot(" ++ seed ++ ", " ++ n ++ ", [&](long " ++ iv ++ ") {"
             a <- emitLoadM kernel x (S indent) (emitLine indent hdr start)
             b <- emitLoadM kernel y (S indent) a
-            let pair = "return float2(" ++ nameOf b x.nodeId ++ ", " ++ nameOf b y.nodeId ++ ");"
+            xNm <- lookupVarM b x.nodeId
+            yNm <- lookupVarM b y.nodeId
+            let pair = "return float2(" ++ xNm ++ ", " ++ yNm ++ ");"
                 res = emitLine indent "});" (emitLine (S indent) pair ({callsDot := True} b))
             done (bindVar nd.nodeId av ({varMap := st.varMap} res))
           Nothing => do
@@ -189,7 +200,7 @@ mutual
   emitSwitchArmsM kernel rem acc indent control ((tgt, keys) :: more) s = do
     let labels = emitLines indent (map (\key => "case " ++ show key ++ ":") keys) s
     DoneStrict body rem1 lt1 <- emitRegionM kernel rem acc tgt (S indent) control (emitLine indent "{" labels)
-    let acc1 = case acc of MkAccLT step => step (length rem1) lt1
+    let 0 acc1 = case acc of MkAccLT step => step (length rem1) lt1
     DoneRegions done rem2 le2 <- emitSwitchArmsM kernel rem1 acc1 indent control more (emitLine indent "} break;" body)
     pure (DoneRegions done rem2 (subTrans le2 (lteSuccLeft lt1)))
 
@@ -202,20 +213,23 @@ mutual
         case control.exitTo of
           KernelExit => case (ig.hasImplicitOut, term.src) of
             (False, _) => done (emitLine indent "return;" st)
-            (True, [rv]) =>
+            (True, [rv]) => do
+              rvNm <- lookupVarM st rv
               let cond = if usesGrid2 (artifactSpec kernel) then "(gid2.x == 0u && gid2.y == 0u)" else "(gid == 0u)"
-              in done (emitLines indent ["if " ++ cond ++ " { out_result[0] = " ++ nameOf st rv ++ "; }", "return;"] st)
+              done (emitLines indent ["if " ++ cond ++ " { out_result[0] = " ++ rvNm ++ "; }", "return;"] st)
             _ => Left (MetalKernelResult term.nodeId (length term.src))
           RangeExit rid => done (finish rid st)
           ReduceExit red rAcc => do
             let [v] = term.src | _ => Left (MetalReduceResult term.nodeId (length term.src))
-            let combine = rAcc ++ " = " ++ mslCombine red.step rAcc (nameOf st v) ++ ";"
+            vNm <- lookupVarM st v
+            let combine = rAcc ++ " = " ++ mslCombine red.step rAcc vNm ++ ";"
             done (finish red.bodyId (emitLine indent combine st))
       InstSwitch arms defR => do
         let [sc] = term.src | _ => Left (metalArity term)
-        let opened = emitLine indent ("switch (" ++ nameOf st sc ++ ") {") st
+        scNm <- lookupVarM st sc
+        let opened = emitLine indent ("switch (" ++ scNm ++ ") {") st
         DoneRegions cases rem1 le1 <- emitSwitchArmsM kernel rem acc indent control (gpuArms arms defR) opened
-        let acc1 = accWeaken le1 acc
+        let 0 acc1 = accWeaken le1 acc
         DoneStrict def rem2 lt2 <- emitRegionM kernel rem1 acc1 defR (S indent) control (emitLine indent "default: {" cases)
         Right (DoneRegions (emitLines indent ["} break;", "}"] def) rem2 (subTrans (lteSuccLeft lt2) le1))
       InstJump dest => do
