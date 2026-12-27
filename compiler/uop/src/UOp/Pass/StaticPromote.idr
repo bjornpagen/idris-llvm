@@ -14,6 +14,7 @@ import Data.Maybe
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
+import UOp.Module
 import UOp.Op
 import UOp.Types
 import UOp.Pass
@@ -166,7 +167,7 @@ export
 runStaticPromotion : (imports : RustRegistry) -> (0 src : SourceGraph hw imports) -> {0 m : UIRModule} ->
                      (1 job : Pipeline.Start src PromoteAt imports m m) -> LinkedProof PhPostArrays imports m ->
                      Either StaticPromoteError (Change {a=Promotion imports m} src Nothing Nothing PhPostArrays PhPostArrays m (.promoted))
-runStaticPromotion imports src job linked = takeInput job (\(Given input) => do
+runStaticPromotion imports src job linked = takeInput job (\(Given input) =>
     let env = moduleTypeEnvOf input
         res : Either StaticPromoteError (PromoRun input)
         res = runST (\s => do
@@ -179,7 +180,7 @@ runStaticPromotion imports src job linked = takeInput job (\(Given input) => do
               if hasFreshCon fg then promoteFnST eligible fg else pure Nothing)
             | Left (fnNm, reason) => pure (Left (ErrPromoFnRejected fnNm reason))
           pure (Right (MkPromoRun allowed afterFns tally sumsOk fnsOk)))
-    case res of
+    in case res of
       Left err => Left err
       Right (MkPromoRun allowed afterFns tally sumsOk fnsOk) =>
         if tally == 0
