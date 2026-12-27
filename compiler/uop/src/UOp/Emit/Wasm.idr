@@ -319,8 +319,9 @@ splitPair sp (Access rec) s sIn prevSid prevShape idx idxIn sid shape neq =
              rLt = minusPosLt sp mid (transitive (LTESucc LTEZero) mLt) mGe1
          in case (cmpLt s mid, cmpLt idx mid) of
               (IsLt sL, IsLt idxL) =>
-                let MkSplitRes lNext stepL = splitPair mid (rec mid mLt) s sL prevSid prevShape idx idxL sid shape neq
-                in MkSplitRes (Split mid mGe1 mLt lNext AllUnseen) (splitStepLeft mid sp _ mLt stepL)
+                case splitPair mid (rec mid mLt) s sL prevSid prevShape idx idxL sid shape neq of
+                  MkSplitRes lNext stepL =>
+                    MkSplitRes (Split mid mGe1 mLt lNext AllUnseen) (splitStepLeft mid sp _ mLt stepL)
               (IsLt sL, NotLt idxR) =>
                 let 0 idxInR : LT (minus idx mid) (minus sp mid)
                     idxInR = ltRightOfSplit idx mid sp idxR idxIn
@@ -340,8 +341,9 @@ splitPair sp (Access rec) s sIn prevSid prevShape idx idxIn sid shape neq =
                     rNeq = case neq of
                       Left lt  => Left (subLtSub idx s mid idxR lt)
                       Right lt => Right (subLtSub s idx mid sR lt)
-                    MkSplitRes rNext stepR = splitPair (minus sp mid) (rec (minus sp mid) rLt) (minus s mid) sInR prevSid prevShape (minus idx mid) idxInR sid shape rNeq
-                in MkSplitRes (Split mid mGe1 mLt AllUnseen rNext) (splitStepRight mid sp _ mLt stepR)
+                in case splitPair (minus sp mid) (rec (minus sp mid) rLt) (minus s mid) sInR prevSid prevShape (minus idx mid) idxInR sid shape rNeq of
+                     MkSplitRes rNext stepR =>
+                       MkSplitRes (Split mid mGe1 mLt AllUnseen rNext) (splitStepRight mid sp _ mLt stepR)
 
 claimSlot : (sp : Nat) -> SlotMap sp unseen ->
             (idx : Nat) -> (0 idxIn : LT idx sp) ->
@@ -352,12 +354,12 @@ claimSlot sp AllUnseen idx idxIn sid shape =
 claimSlot sp (OneSeen s sIn prevSid prevShape) idx idxIn sid shape =
   case cmpLt idx s of
     IsLt idxLtS =>
-      let MkSplitRes next step = splitPair sp (sizeAccessible sp) s sIn prevSid prevShape idx idxIn sid shape (Left idxLtS)
-      in Claimed next step
+      case splitPair sp (sizeAccessible sp) s sIn prevSid prevShape idx idxIn sid shape (Left idxLtS) of
+        MkSplitRes next step => Claimed next step
     NotLt _ => case cmpLt s idx of
       IsLt sLtIdx =>
-        let MkSplitRes next step = splitPair sp (sizeAccessible sp) s sIn prevSid prevShape idx idxIn sid shape (Right sLtIdx)
-        in Claimed next step
+        case splitPair sp (sizeAccessible sp) s sIn prevSid prevShape idx idxIn sid shape (Right sLtIdx) of
+          MkSplitRes next step => Claimed next step
       NotLt _ =>
         if prevSid == sid && eqWireShape prevShape shape
           then Matched
