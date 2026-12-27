@@ -722,30 +722,234 @@ mergeGrade GradeSig GradeSig = GradeSig
 
 data SlotAudit = SlotTrusted ClosureGrade | SlotRejected
 
-||| World-indexed settled proof-closure ledger. Constructor is private:
-||| tentative cycle nodes are NEVER committed until every reachable edge succeeds.
+||| Structural name equality that NEVER ignores `DN` display names and NEVER
+||| treats bare session-local `Resolved` context indices as declaration identity.
+public export
+exactNameEq : Name -> Name -> Bool
+exactNameEq (NS ns1 n1) (NS ns2 n2) = ns1 == ns2 && exactNameEq n1 n2
+exactNameEq (UN (Basic i1)) (UN (Basic i2)) = identId i1 == identId i2
+exactNameEq (UN (Field i1)) (UN (Field i2)) = identId i1 == identId i2
+exactNameEq (UN Underscore) (UN Underscore) = True
+exactNameEq (MN i1 k1) (MN i2 k2) = identId i1 == identId i2 && k1 == k2
+exactNameEq (PV n1 k1) (PV n2 k2) = k1 == k2 && exactNameEq n1 n2
+exactNameEq (DN d1 n1) (DN d2 n2) = identId d1 == identId d2 && exactNameEq n1 n2
+exactNameEq (Nested (a1, b1) n1) (Nested (a2, b2) n2) = a1 == a2 && b1 == b2 && exactNameEq n1 n2
+exactNameEq (CaseBlock n1 o1) (CaseBlock n2 o2) = o1 == o2 && exactNameEq n1 n2
+exactNameEq (WithBlock n1 o1) (WithBlock n2 o2) = o1 == o2 && exactNameEq n1 n2
+exactNameEq _ _ = False
+
+exactNameTypeEq : NameType -> NameType -> Bool
+exactNameTypeEq Bound Bound = True
+exactNameTypeEq Func Func = True
+exactNameTypeEq (DataCon t1 a1) (DataCon t2 a2) = t1 == t2 && a1 == a2
+exactNameTypeEq (TyCon a1) (TyCon a2) = a1 == a2
+exactNameTypeEq _ _ = False
+
+exactUseSideEq : UseSide -> UseSide -> Bool
+exactUseSideEq UseLeft UseLeft = True
+exactUseSideEq UseRight UseRight = True
+exactUseSideEq _ _ = False
+
+exactLazyReasonEq : LazyReason -> LazyReason -> Bool
+exactLazyReasonEq LInf LInf = True
+exactLazyReasonEq LLazy LLazy = True
+exactLazyReasonEq LUnknown LUnknown = True
+exactLazyReasonEq _ _ = False
+
+mutual
+  exactPiInfoEq : {0 vs1, vs2 : Scope} -> PiInfo (Term vs1) -> PiInfo (Term vs2) -> Bool
+  exactPiInfoEq Implicit Implicit = True
+  exactPiInfoEq Explicit Explicit = True
+  exactPiInfoEq AutoImplicit AutoImplicit = True
+  exactPiInfoEq (DefImplicit t1) (DefImplicit t2) = exactTermEq t1 t2
+  exactPiInfoEq _ _ = False
+
+  exactBinderEq : {0 vs1, vs2 : Scope} -> Binder (Term vs1) -> Binder (Term vs2) -> Bool
+  exactBinderEq (Lam _ r1 p1 ty1) (Lam _ r2 p2 ty2) = r1 == r2 && exactPiInfoEq p1 p2 && exactTermEq ty1 ty2
+  exactBinderEq (Let _ r1 v1 ty1) (Let _ r2 v2 ty2) = r1 == r2 && exactTermEq v1 v2 && exactTermEq ty1 ty2
+  exactBinderEq (Pi _ r1 p1 ty1) (Pi _ r2 p2 ty2) = r1 == r2 && exactPiInfoEq p1 p2 && exactTermEq ty1 ty2
+  exactBinderEq (PVar _ r1 p1 ty1) (PVar _ r2 p2 ty2) = r1 == r2 && exactPiInfoEq p1 p2 && exactTermEq ty1 ty2
+  exactBinderEq (PLet _ r1 v1 ty1) (PLet _ r2 v2 ty2) = r1 == r2 && exactTermEq v1 v2 && exactTermEq ty1 ty2
+  exactBinderEq (PVTy _ r1 ty1) (PVTy _ r2 ty2) = r1 == r2 && exactTermEq ty1 ty2
+  exactBinderEq _ _ = False
+
+  exactWhyErasedEq : {0 vs1, vs2 : Scope} -> WhyErased (Term vs1) -> WhyErased (Term vs2) -> Bool
+  exactWhyErasedEq Placeholder Placeholder = True
+  exactWhyErasedEq Impossible Impossible = True
+  exactWhyErasedEq (Dotted t1) (Dotted t2) = exactTermEq t1 t2
+  exactWhyErasedEq _ _ = False
+
+  exactTermListEq : {0 vs1, vs2 : Scope} -> List (Term vs1) -> List (Term vs2) -> Bool
+  exactTermListEq [] [] = True
+  exactTermListEq (x :: xs) (y :: ys) = exactTermEq x y && exactTermListEq xs ys
+  exactTermListEq _ _ = False
+
+  export
+  exactTermEq : {0 vs1, vs2 : Scope} -> Term vs1 -> Term vs2 -> Bool
+  exactTermEq (Local _ _ i1 _) (Local _ _ i2 _) = i1 == i2
+  exactTermEq (Ref _ nt1 n1) (Ref _ nt2 n2) = exactNameTypeEq nt1 nt2 && exactNameEq n1 n2
+  exactTermEq (Meta _ n1 i1 ts1) (Meta _ n2 i2 ts2) = i1 == i2 && exactNameEq n1 n2 && exactTermListEq ts1 ts2
+  exactTermEq (Bind _ _ b1 sc1) (Bind _ _ b2 sc2) = exactBinderEq b1 b2 && exactTermEq sc1 sc2
+  exactTermEq (App _ f1 a1) (App _ f2 a2) = exactTermEq f1 f2 && exactTermEq a1 a2
+  exactTermEq (As _ s1 a1 p1) (As _ s2 a2 p2) = exactUseSideEq s1 s2 && exactTermEq a1 a2 && exactTermEq p1 p2
+  exactTermEq (TDelayed _ r1 t1) (TDelayed _ r2 t2) = exactLazyReasonEq r1 r2 && exactTermEq t1 t2
+  exactTermEq (TDelay _ d1 ty1 a1) (TDelay _ d2 ty2 a2) = exactLazyReasonEq d1.reason d2.reason && exactTermEq ty1 ty2 && exactTermEq a1 a2
+  exactTermEq (TForce _ r1 t1) (TForce _ r2 t2) = exactLazyReasonEq r1 r2 && exactTermEq t1 t2
+  exactTermEq (PrimVal _ c1) (PrimVal _ c2) = c1 == c2
+  exactTermEq (Erased _ w1) (Erased _ w2) = exactWhyErasedEq w1 w2
+  exactTermEq (TType _ n1) (TType _ n2) = exactNameEq n1 n2
+  exactTermEq _ _ = False
+
+exactNameListEq : List Name -> List Name -> Bool
+exactNameListEq [] [] = True
+exactNameListEq (x :: xs) (y :: ys) = exactNameEq x y && exactNameListEq xs ys
+exactNameListEq _ _ = False
+
+exactRefListEq : List (Name, Bool) -> List (Name, Bool) -> Bool
+exactRefListEq [] [] = True
+exactRefListEq ((n1, b1) :: xs) ((n2, b2) :: ys) = b1 == b2 && exactNameEq n1 n2 && exactRefListEq xs ys
+exactRefListEq _ _ = False
+
+exactCoveringEq : Covering -> Covering -> Bool
+exactCoveringEq IsCovering IsCovering = True
+exactCoveringEq (MissingCases cs1) (MissingCases cs2) = exactTermListEq cs1 cs2
+exactCoveringEq (NonCoveringCall ns1) (NonCoveringCall ns2) = exactNameListEq ns1 ns2
+exactCoveringEq _ _ = False
+
+mutual
+  exactAltEq : {auto c : Ref Ctxt Defs} -> {0 t1, t2 : Scoped} -> {0 vs1, vs2 : Scope} ->
+               Leaves t1 -> Leaves t2 -> CaseAlt' t1 vs1 -> CaseAlt' t2 vs2 -> Core Bool
+  exactAltEq l1 l2 (ConCase cn1 tg1 as1 sc1) (ConCase cn2 tg2 as2 sc2) = do
+    f1 <- toFullNames cn1
+    f2 <- toFullNames cn2
+    if exactNameEq f1 f2 && tg1 == tg2 && length as1 == length as2
+      then exactTreeEq l1 l2 sc1 sc2
+      else pure False
+  exactAltEq l1 l2 (DelayCase _ _ sc1) (DelayCase _ _ sc2) = exactTreeEq l1 l2 sc1 sc2
+  exactAltEq l1 l2 (ConstCase c1 sc1) (ConstCase c2 sc2) =
+    if c1 == c2 then exactTreeEq l1 l2 sc1 sc2 else pure False
+  exactAltEq l1 l2 (DefaultCase sc1) (DefaultCase sc2) = exactTreeEq l1 l2 sc1 sc2
+  exactAltEq _ _ _ _ = pure False
+
+  exactAltsEq : {auto c : Ref Ctxt Defs} -> {0 t1, t2 : Scoped} -> {0 vs1, vs2 : Scope} ->
+                Leaves t1 -> Leaves t2 -> List (CaseAlt' t1 vs1) -> List (CaseAlt' t2 vs2) -> Core Bool
+  exactAltsEq _ _ [] [] = pure True
+  exactAltsEq l1 l2 (a :: as) (b :: bs) = do
+    okA <- exactAltEq l1 l2 a b
+    if okA then exactAltsEq l1 l2 as bs else pure False
+  exactAltsEq _ _ _ _ = pure False
+
+  exactTreeEq : {auto c : Ref Ctxt Defs} -> {0 t1, t2 : Scoped} -> {0 vs1, vs2 : Scope} ->
+                Leaves t1 -> Leaves t2 -> CaseTree' t1 vs1 -> CaseTree' t2 vs2 -> Core Bool
+  exactTreeEq l1 l2 (Case i1 _ ty1 as1) (Case i2 _ ty2 as2) = do
+    t1 <- leafTerm l1 ty1 >>= toFullNames
+    t2 <- leafTerm l2 ty2 >>= toFullNames
+    if i1 == i2 && exactTermEq t1 t2
+      then exactAltsEq l1 l2 as1 as2
+      else pure False
+  exactTreeEq l1 l2 (STerm k1 r1) (STerm k2 r2) = do
+    t1 <- leafTerm l1 r1 >>= toFullNames
+    t2 <- leafTerm l2 r2 >>= toFullNames
+    pure (k1 == k2 && exactTermEq t1 t2)
+  exactTreeEq _ _ Unmatched Unmatched = pure True
+  exactTreeEq _ _ Impossible Impossible = pure True
+  exactTreeEq _ _ _ _ = pure False
+
+exactRefersToEq : {auto c : Ref Ctxt Defs} -> Maybe (List (Name, Bool)) -> Maybe (List (Name, Bool)) -> Core Bool
+exactRefersToEq Nothing Nothing = pure True
+exactRefersToEq (Just xs) (Just ys) = do
+  fx <- normRefs xs
+  fy <- normRefs ys
+  pure (exactRefListEq fx fy)
+  where
+    normRefs : List (Name, Bool) -> Core (List (Name, Bool))
+    normRefs [] = pure []
+    normRefs ((n, b) :: rest) = do
+      fn <- toFullNames n
+      tl <- normRefs rest
+      pure ((fn, b) :: tl)
+exactRefersToEq _ _ = pure False
+
+sameDefForTotality : {auto c : Ref Ctxt Defs} -> Def -> Def -> Core Bool
+sameDefForTotality (PMDef _ args1 body1) (PMDef _ args2 body2) =
+  if length args1 /= length args2 then pure False
+  else walkTree body1 (\l1, t1 => walkTree body2 (\l2, t2 => exactTreeEq l1 l2 t1 t2))
+sameDefForTotality (TCon a1 p1 d1 fl1 m1 dc1 md1) (TCon a2 p2 d2 fl2 m2 dc2 md2) =
+  if a1 /= a2 || p1 /= p2 || d1 /= d2 || fl1.external /= fl2.external || md1 /= md2
+    then pure False
+    else do
+      fm1 <- normNames m1
+      fm2 <- normNames m2
+      case (dc1, dc2) of
+        (Nothing, Nothing) => pure (exactNameListEq fm1 fm2)
+        (Just c1, Just c2) => do
+          fc1 <- normNames c1
+          fc2 <- normNames c2
+          pure (exactNameListEq fm1 fm2 && exactNameListEq fc1 fc2)
+        _ => pure False
+  where
+    normNames : List Name -> Core (List Name)
+    normNames [] = pure []
+    normNames (n :: ns) = do
+      fn <- toFullNames n
+      tl <- normNames ns
+      pure (fn :: tl)
+sameDefForTotality (DCon t1 a1 nt1) (DCon t2 a2 nt2) = pure (t1 == t2 && a1 == a2 && nt1 == nt2)
+sameDefForTotality _ _ = pure False
+
+sameCheckedDeclForTotality : {auto c : Ref Ctxt Defs} -> {0 w : CheckedWorld} -> {0 sgd : GlobalDef} ->
+                             Declaration w sgd -> GlobalDef -> GlobalDef -> Core Bool
+sameCheckedDeclForTotality snapDecl snapGd liveGd = do
+  sn <- toFullNames (declarationName snapDecl)
+  ln <- toFullNames liveGd.fullname
+  let modOk = case snapGd.location of
+                MkFC (PhysicalIdrSrc m) _ _ => m == producerModule snapDecl
+                _ => True
+  if not (exactNameEq sn ln && modOk && liveGd.location == snapGd.location &&
+          not liveGd.isEscapeHatch && not snapGd.isEscapeHatch &&
+          liveGd.eraseArgs == snapGd.eraseArgs && liveGd.multiplicity == snapGd.multiplicity &&
+          exactCoveringEq liveGd.totality.isCovering snapGd.totality.isCovering)
+    then pure False
+    else do
+      sTy <- toFullNames snapGd.type
+      lTy <- toFullNames liveGd.type
+      if not (exactTermEq sTy lTy)
+        then pure False
+        else do
+          defOk <- sameDefForTotality snapGd.definition liveGd.definition
+          if not defOk then pure False
+          else exactRefersToEq snapGd.refersToM liveGd.refersToM
+
+isTrustedPrimFn : PrimFn ar -> Bool
+isTrustedPrimFn BelieveMe = False
+isTrustedPrimFn Crash = False
+isTrustedPrimFn _ = True
+
+||| World-indexed settled proof-closure ledger keyed strictly by `DeclHandle w`.
+||| Constructor is private: tentative cycle nodes are NEVER committed until every
+||| reachable edge succeeds. No mutable `defs.gamma` context indices enter here.
 export
 data ProofClosureLedger : (0 w : CheckedWorld) -> Type where
-  MkClosureLedger : (settled : IntMap SlotAudit) -> (visits : Nat) -> ProofClosureLedger w
+  MkClosureLedger : (settled : SortedMap (DeclHandle w) SlotAudit) -> (visits : Nat) -> ProofClosureLedger w
 
 export
 emptyClosureLedger : ProofClosureLedger w
-emptyClosureLedger = MkClosureLedger IntMap.empty 0
+emptyClosureLedger = MkClosureLedger SortedMap.empty 0
 
 export
 closureLedgerVisits : ProofClosureLedger w -> Nat
 closureLedgerVisits (MkClosureLedger _ v) = v
 
 export
-closureLedgerHasTrusted : Int -> ClosureGrade -> ProofClosureLedger w -> Bool
-closureLedgerHasTrusted idx grade (MkClosureLedger settled _) = case IntMap.lookup idx settled of
+closureLedgerHasTrusted : DeclHandle w -> ClosureGrade -> ProofClosureLedger w -> Bool
+closureLedgerHasTrusted h grade (MkClosureLedger settled _) = case SortedMap.lookup h settled of
   Just (SlotTrusted GradeBody) => True
   Just (SlotTrusted GradeSig)  => case grade of GradeSig => True; GradeBody => False
   _ => False
 
 export
-closureLedgerHasRejected : Int -> ProofClosureLedger w -> Bool
-closureLedgerHasRejected idx (MkClosureLedger settled _) = case IntMap.lookup idx settled of
+closureLedgerHasRejected : DeclHandle w -> ProofClosureLedger w -> Bool
+closureLedgerHasRejected h (MkClosureLedger settled _) = case SortedMap.lookup h settled of
   Just SlotRejected => True
   _ => False
 
@@ -755,14 +959,16 @@ export
 data TrustedClosure : (0 w : CheckedWorld) -> (0 roots : List (DeclHandle w)) -> Type where
   MkTrustedClosure : TrustedClosure w roots
 
-||| Suspended proof-closure state awaiting `checkTotal` on one `Unchecked` node.
+||| Suspended proof-closure state awaiting `checkTotal` on one `Unchecked` node,
+||| keyed strictly by `DeclHandle w`.
 export
 data PendingClosure : (0 w : CheckedWorld) -> (0 roots : List (DeclHandle w)) -> Type where
   MkPendingClosure : (ledger : ProofClosureLedger w) ->
-                     (targetFc : FC) -> (targetName : Name) -> (targetSlot : Int) ->
+                     (targetHandle : DeclHandle w) ->
                      (targetPhase : ClosureGrade) ->
-                     (workBody : List Name) -> (workSig : List Name) ->
-                     (tentative : IntMap ClosureGrade) ->
+                     (workBody : List (DeclHandle w)) ->
+                     (workSig : List (DeclHandle w)) ->
+                     (tentative : SortedMap (DeclHandle w) ClosureGrade) ->
                      (rem : Nat) -> (visits : Nat) ->
                      PendingClosure w roots
 
@@ -834,118 +1040,140 @@ seqCheckDefStatus gd = case gd.definition of
   Builtin _ => if isTrustedTotal gd then Right () else Left False
   _ => Left False
 
-commitTentative : ProofClosureLedger w -> IntMap ClosureGrade -> Nat -> ProofClosureLedger w
+commitTentative : ProofClosureLedger w -> SortedMap (DeclHandle w) ClosureGrade -> Nat -> ProofClosureLedger w
 commitTentative (MkClosureLedger settled _) tentative visits =
-  let settled' = foldl (\acc, (k, g) => case IntMap.lookup k acc of
+  let settled' = foldl (\acc, (k, g) => case SortedMap.lookup k acc of
         Just SlotRejected     => acc
-        Just (SlotTrusted g0) => IntMap.insert k (SlotTrusted (mergeGrade g0 g)) acc
-        Nothing               => IntMap.insert k (SlotTrusted g) acc) settled (IntMap.toList tentative)
+        Just (SlotTrusted g0) => SortedMap.insert k (SlotTrusted (mergeGrade g0 g)) acc
+        Nothing               => SortedMap.insert k (SlotTrusted g) acc) settled (SortedMap.toList tentative)
   in MkClosureLedger settled' visits
 
-rejectOnly : ProofClosureLedger w -> Int -> Nat -> ProofClosureLedger w
-rejectOnly (MkClosureLedger settled _) idx visits =
-  MkClosureLedger (IntMap.insert idx SlotRejected settled) visits
+rejectOnly : ProofClosureLedger w -> DeclHandle w -> Nat -> ProofClosureLedger w
+rejectOnly (MkClosureLedger settled _) h visits =
+  MkClosureLedger (SortedMap.insert h SlotRejected settled) visits
 
-putTentative : Int -> ClosureGrade -> IntMap ClosureGrade -> IntMap ClosureGrade
-putTentative idx g m = case IntMap.lookup idx m of
-  Just g0 => IntMap.insert idx (mergeGrade g0 g) m
-  Nothing => IntMap.insert idx g m
+putTentative : DeclHandle w -> ClosureGrade -> SortedMap (DeclHandle w) ClosureGrade -> SortedMap (DeclHandle w) ClosureGrade
+putTentative h g m = case SortedMap.lookup h m of
+  Just g0 => SortedMap.insert h (mergeGrade g0 g) m
+  Nothing => SortedMap.insert h g m
 
-hasGrade : Int -> ClosureGrade -> ProofClosureLedger w -> IntMap ClosureGrade -> Bool
-hasGrade idx g (MkClosureLedger settled _) tentative =
-  case (IntMap.lookup idx settled, IntMap.lookup idx tentative) of
+hasGrade : DeclHandle w -> ClosureGrade -> ProofClosureLedger w -> SortedMap (DeclHandle w) ClosureGrade -> Bool
+hasGrade h g (MkClosureLedger settled _) tentative =
+  case (SortedMap.lookup h settled, SortedMap.lookup h tentative) of
     (Just (SlotTrusted GradeBody), _) => True
     (Just (SlotTrusted GradeSig), _)  => case g of GradeSig => True; GradeBody => False
     (_, Just GradeBody)               => True
     (_, Just GradeSig)                => case g of GradeSig => True; GradeBody => False
     _                                 => False
 
-walkSigCl : {auto c : Ref Ctxt Defs} -> {0 w : CheckedWorld} -> {0 roots : List (DeclHandle w)} ->
-            ProofClosureLedger w -> Nat -> Nat -> List Name -> IntMap ClosureGrade ->
+isForbiddenHatchName : Name -> Bool
+isForbiddenHatchName n =
+  exactNameEq n (NS builtinNS (knownUN Kassert_total)) ||
+  exactNameEq n (NS builtinNS (knownUN Kassert_smaller))
+
+||| Resolve every dependency name strictly through `CheckedWorld`'s `resolveBinding`,
+||| handling BOTH its explicit primitive side and its checked declaration side.
+resolveDepsInWorld : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> List Name ->
+                     Core (Either Name (List (DeclHandle w)))
+resolveDepsInWorld w = go []
+  where
+    go : List (DeclHandle w) -> List Name -> Core (Either Name (List (DeclHandle w)))
+    go acc [] = pure (Right (reverse acc))
+    go acc (n :: ns) = do
+      fullN <- toFullNames n
+      if isForbiddenHatchName fullN then pure (Left fullN) else do
+        Just bound <- resolveBinding w fullN | Nothing => pure (Left fullN)
+        case bound of
+          Left (_ ** prim) =>
+            if isTrustedPrimFn prim then go acc ns else pure (Left fullN)
+          Right (_ ** decl) =>
+            go (declarationHandle decl :: acc) ns
+
+walkSigCl : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> {0 roots : List (DeclHandle w)} ->
+            ProofClosureLedger w -> Nat -> Nat -> List (DeclHandle w) -> SortedMap (DeclHandle w) ClosureGrade ->
             Core (ClosureStep w roots)
-walkSigCl ledger _ visits [] tentative =
+walkSigCl _ ledger _ visits [] tentative =
   pure (ClosureTrusted (commitTentative ledger tentative visits) MkTrustedClosure)
-walkSigCl ledger Z visits (n :: _) _ =
-  pure (ClosureRejected (let MkClosureLedger s _ = ledger in MkClosureLedger s visits) n)
-walkSigCl ledger (S r) visits (n :: ns) tentative = do
-  fullN <- toFullNames n
-  defs <- get Ctxt
-  Just (idx, gd) <- lookupCtxtExactI fullN defs.gamma
-    | Nothing => pure (ClosureRejected (let MkClosureLedger s _ = ledger in MkClosureLedger s visits) fullN)
-  if closureLedgerHasRejected idx ledger
-    then pure (ClosureRejected (let MkClosureLedger s _ = ledger in MkClosureLedger s visits) fullN)
-    else if hasGrade idx GradeSig ledger tentative
-      then walkSigCl ledger (S r) visits ns tentative
-      else do
-        let visits' = S visits
-            deps = refersTo gd
-        False <- pure (gd.isEscapeHatch || any snd deps ||
-                       elem fullN [NS builtinNS (knownUN Kassert_total), NS builtinNS (knownUN Kassert_smaller)])
-          | True => pure (ClosureRejected (rejectOnly ledger idx visits') fullN)
-        case seqCheckDefStatus gd of
-          Left False => pure (ClosureRejected (rejectOnly ledger idx visits') fullN)
-          Left True  =>
-            pure (ClosureNeedsCheck gd.location fullN
-                    (MkPendingClosure ledger gd.location fullN idx GradeSig [] (n :: ns) tentative (S r) visits'))
-          Right () => case keys <$> seqMentions GradeSig gd.type of
-            Nothing => pure (ClosureRejected (rejectOnly ledger idx visits') fullN)
-            Just types =>
-              walkSigCl ledger r visits' (map fst deps ++ types ++ ns) (putTentative idx GradeSig tentative)
-
-walkBodyCl : {auto c : Ref Ctxt Defs} -> {0 w : CheckedWorld} -> {0 roots : List (DeclHandle w)} ->
-             ProofClosureLedger w -> Nat -> Nat -> List Name -> List Name -> IntMap ClosureGrade ->
-             Core (ClosureStep w roots)
-walkBodyCl ledger rem visits [] later tentative = walkSigCl ledger rem visits later tentative
-walkBodyCl ledger Z visits (n :: _) _ _ =
-  pure (ClosureRejected (let MkClosureLedger s _ = ledger in MkClosureLedger s visits) n)
-walkBodyCl ledger (S r) visits (n :: ns) later tentative = do
-  fullN <- toFullNames n
-  defs <- get Ctxt
-  Just (idx, gd) <- lookupCtxtExactI fullN defs.gamma
-    | Nothing => pure (ClosureRejected (let MkClosureLedger s _ = ledger in MkClosureLedger s visits) fullN)
-  if closureLedgerHasRejected idx ledger
-    then pure (ClosureRejected (let MkClosureLedger s _ = ledger in MkClosureLedger s visits) fullN)
-    else if hasGrade idx GradeBody ledger tentative
-      then walkBodyCl ledger (S r) visits ns later tentative
-      else do
-        let visits' = S visits
-            deps = refersTo gd
-        False <- pure (gd.isEscapeHatch || any snd deps ||
-                       elem fullN [NS builtinNS (knownUN Kassert_total), NS builtinNS (knownUN Kassert_smaller)])
-          | True => pure (ClosureRejected (rejectOnly ledger idx visits') fullN)
-        case seqCheckDefStatus gd of
-          Left False => pure (ClosureRejected (rejectOnly ledger idx visits') fullN)
-          Left True  =>
-            pure (ClosureNeedsCheck gd.location fullN
-                    (MkPendingClosure ledger gd.location fullN idx GradeBody (n :: ns) later tentative (S r) visits'))
-          Right () => case keys <$> seqMentions GradeSig gd.type of
-            Nothing => pure (ClosureRejected (rejectOnly ledger idx visits') fullN)
-            Just types =>
-              walkBodyCl ledger r visits' (map fst deps ++ ns) (types ++ later) (putTentative idx GradeBody tentative)
-
-resolveRootNames : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> List (DeclHandle w) -> Core (List Name)
-resolveRootNames _ [] = pure []
-resolveRootNames w (h :: hs) = do
+walkSigCl w ledger Z visits (h :: _) _ = do
+  (_ ** decl ** _) <- resolveHandle w h
+  pure (ClosureRejected (let MkClosureLedger s _ = ledger in MkClosureLedger s visits) (declarationName decl))
+walkSigCl w ledger (S r) visits (h :: hs) tentative = do
   (gd ** decl ** _) <- resolveHandle w h
-  nm <- toFullNames (declarationName decl)
-  rest <- resolveRootNames w hs
-  pure (nm :: rest)
+  fullN <- toFullNames (declarationName decl)
+  if closureLedgerHasRejected h ledger
+    then pure (ClosureRejected (let MkClosureLedger s _ = ledger in MkClosureLedger s visits) fullN)
+    else if hasGrade h GradeSig ledger tentative
+      then walkSigCl w ledger (S r) visits hs tentative
+      else do
+        let visits' = S visits
+            deps = refersTo gd
+        False <- pure (gd.isEscapeHatch || any snd deps || isForbiddenHatchName fullN)
+          | True => pure (ClosureRejected (rejectOnly ledger h visits') fullN)
+        case seqCheckDefStatus gd of
+          Left False => pure (ClosureRejected (rejectOnly ledger h visits') fullN)
+          Left True  =>
+            pure (ClosureNeedsCheck gd.location fullN
+                    (MkPendingClosure ledger h GradeSig [] (h :: hs) tentative (S r) visits'))
+          Right () => case keys <$> seqMentions GradeSig gd.type of
+            Nothing => pure (ClosureRejected (rejectOnly ledger h visits') fullN)
+            Just types => do
+              Right depHandles <- resolveDepsInWorld w (map fst deps ++ types)
+                | Left bad => pure (ClosureRejected (rejectOnly ledger h visits') bad)
+              walkSigCl w ledger r visits' (depHandles ++ hs) (putTentative h GradeSig tentative)
 
-||| Extract checked `DeclHandle w` roots from a proof term. Returns `Nothing` if
-||| any referenced name is unresolved or contains `Meta`/`Erased` in body position.
+walkBodyCl : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> {0 roots : List (DeclHandle w)} ->
+             ProofClosureLedger w -> Nat -> Nat -> List (DeclHandle w) -> List (DeclHandle w) -> SortedMap (DeclHandle w) ClosureGrade ->
+             Core (ClosureStep w roots)
+walkBodyCl w ledger rem visits [] later tentative = walkSigCl w ledger rem visits later tentative
+walkBodyCl w ledger Z visits (h :: _) _ _ = do
+  (_ ** decl ** _) <- resolveHandle w h
+  pure (ClosureRejected (let MkClosureLedger s _ = ledger in MkClosureLedger s visits) (declarationName decl))
+walkBodyCl w ledger (S r) visits (h :: hs) later tentative = do
+  (gd ** decl ** _) <- resolveHandle w h
+  fullN <- toFullNames (declarationName decl)
+  if closureLedgerHasRejected h ledger
+    then pure (ClosureRejected (let MkClosureLedger s _ = ledger in MkClosureLedger s visits) fullN)
+    else if hasGrade h GradeBody ledger tentative
+      then walkBodyCl w ledger (S r) visits hs later tentative
+      else do
+        let visits' = S visits
+            deps = refersTo gd
+        False <- pure (gd.isEscapeHatch || any snd deps || isForbiddenHatchName fullN)
+          | True => pure (ClosureRejected (rejectOnly ledger h visits') fullN)
+        case seqCheckDefStatus gd of
+          Left False => pure (ClosureRejected (rejectOnly ledger h visits') fullN)
+          Left True  =>
+            pure (ClosureNeedsCheck gd.location fullN
+                    (MkPendingClosure ledger h GradeBody (h :: hs) later tentative (S r) visits'))
+          Right () => case keys <$> seqMentions GradeSig gd.type of
+            Nothing => pure (ClosureRejected (rejectOnly ledger h visits') fullN)
+            Just types => do
+              Right bodyDeps <- resolveDepsInWorld w (map fst deps)
+                | Left bad => pure (ClosureRejected (rejectOnly ledger h visits') bad)
+              Right sigDeps <- resolveDepsInWorld w types
+                | Left bad => pure (ClosureRejected (rejectOnly ledger h visits') bad)
+              walkBodyCl w ledger r visits' (bodyDeps ++ hs) (sigDeps ++ later) (putTentative h GradeBody tentative)
+
+countWorldSlots : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> Core Nat
+countWorldSlots w = go 0 (worldClosure w)
+  where
+    go : Nat -> List (ModuleIdent, Digest) -> Core Nat
+    go acc [] = pure acc
+    go acc ((m, _) :: rest) = do
+      ds <- moduleDeclarations w m
+      go (acc + length ds) rest
+
+||| Extract checked `DeclHandle w` roots from a proof term via `resolveBinding w`.
+||| Returns `Nothing` if any referenced name is unresolved, an untrusted primitive,
+||| or contains `Meta`/`Erased` in body position.
 export
 resolveProofTermRoots : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> ClosedTerm ->
                         Core (Maybe (List (DeclHandle w)))
 resolveProofTermRoots w tm = case keys <$> seqMentions GradeBody tm of
   Nothing => pure Nothing
-  Just ns => go ns []
-  where
-    go : List Name -> List (DeclHandle w) -> Core (Maybe (List (DeclHandle w)))
-    go [] acc = pure (Just (reverse acc))
-    go (n :: rest) acc = do
-      full <- toFullNames n
-      Just (_ ** d) <- resolveDeclaration w full | Nothing => pure Nothing
-      go rest (declarationHandle d :: acc)
+  Just ns => do
+    Right hs <- resolveDepsInWorld w ns | Left _ => pure Nothing
+    pure (Just hs)
 
 ||| Start the sole world-indexed, resumable proof-closure audit.
 export
@@ -953,37 +1181,47 @@ startProofClosure : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) ->
                     ProofClosureLedger w -> (roots : List (DeclHandle w)) ->
                     Core (ClosureStep w roots)
 startProofClosure w ledger roots = do
-  defs <- get Ctxt
-  nEntries <- coreLift (readIORef defs.gamma.nextEntry)
-  let bound : Nat = 2 * cast {to = Nat} (max 0 nEntries) + 1
+  nSlots <- countWorldSlots w
+  let bound : Nat = 2 * nSlots + 1
       MkClosureLedger _ visits0 = ledger
-  rootNames <- resolveRootNames w roots
-  walkBodyCl ledger bound visits0 rootNames [] IntMap.empty
+  walkBodyCl w ledger bound visits0 roots [] SortedMap.empty
 
 ||| Resume a suspended proof-closure audit after the covering caller settled
-||| ONLY the named `Unchecked` node. Rejects immediately if still `Unchecked`.
+||| ONLY the named `Unchecked` node. Ties the runtime `defs.gamma` lookup back
+||| to the exact `(w, targetHandle, snapDecl, snapGd)` before trusting its verdict,
+||| and continues walking `snapGd`'s dependencies strictly in `w`.
 export
 resumeProofClosure : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) ->
                      {0 roots : List (DeclHandle w)} ->
                      PendingClosure w roots -> Core (ClosureStep w roots)
-resumeProofClosure _ (MkPendingClosure ledger _ targetName targetSlot phase workBody workSig tentative rem visits) = do
+resumeProofClosure w (MkPendingClosure ledger targetHandle phase workBody workSig tentative rem visits) = do
+  (snapGd ** snapDecl ** _) <- resolveHandle w targetHandle
+  targetName <- toFullNames (declarationName snapDecl)
   defs <- get Ctxt
-  Just (idx, gd) <- lookupCtxtExactI targetName defs.gamma
-    | Nothing => pure (ClosureRejected (rejectOnly ledger targetSlot visits) targetName)
-  False <- pure (gd.isEscapeHatch || any snd (refersTo gd) ||
-                 elem targetName [NS builtinNS (knownUN Kassert_total), NS builtinNS (knownUN Kassert_smaller)])
-    | True => pure (ClosureRejected (rejectOnly ledger idx visits) targetName)
-  case seqCheckDefStatus gd of
-    Right () => case (rem, keys <$> seqMentions GradeSig gd.type) of
-      (S r, Just types) => case phase of
-        GradeBody =>
-          let tailWork = case workBody of [] => []; (_ :: rest) => rest
-          in walkBodyCl ledger r visits (map fst (refersTo gd) ++ tailWork) (types ++ workSig) (putTentative idx GradeBody tentative)
-        GradeSig =>
-          let tailWork = case workSig of [] => []; (_ :: rest) => rest
-          in walkSigCl ledger r visits (map fst (refersTo gd) ++ types ++ tailWork) (putTentative idx GradeSig tentative)
-      _ => pure (ClosureRejected (rejectOnly ledger idx visits) targetName)
-    _ => pure (ClosureRejected (rejectOnly ledger idx visits) targetName)
+  Just liveGd <- lookupCtxtExact targetName defs.gamma
+    | Nothing => pure (ClosureRejected (rejectOnly ledger targetHandle visits) targetName)
+  False <- pure (liveGd.isEscapeHatch || snapGd.isEscapeHatch ||
+                 any snd (refersTo liveGd) || any snd (refersTo snapGd) ||
+                 isForbiddenHatchName targetName)
+    | True => pure (ClosureRejected (rejectOnly ledger targetHandle visits) targetName)
+  True <- sameCheckedDeclForTotality snapDecl snapGd liveGd
+    | False => pure (ClosureRejected (rejectOnly ledger targetHandle visits) targetName)
+  case seqCheckDefStatus liveGd of
+    Right () => case (rem, keys <$> seqMentions GradeSig snapGd.type) of
+      (S r, Just types) => do
+        Right bodyDeps <- resolveDepsInWorld w (map fst (refersTo snapGd))
+          | Left bad => pure (ClosureRejected (rejectOnly ledger targetHandle visits) bad)
+        Right sigDeps <- resolveDepsInWorld w types
+          | Left bad => pure (ClosureRejected (rejectOnly ledger targetHandle visits) bad)
+        case phase of
+          GradeBody =>
+            let tailWork = case workBody of [] => []; (_ :: rest) => rest
+            in walkBodyCl w ledger r visits (bodyDeps ++ tailWork) (sigDeps ++ workSig) (putTentative targetHandle GradeBody tentative)
+          GradeSig =>
+            let tailWork = case workSig of [] => []; (_ :: rest) => rest
+            in walkSigCl w ledger r visits (bodyDeps ++ sigDeps ++ tailWork) (putTentative targetHandle GradeSig tentative)
+      _ => pure (ClosureRejected (rejectOnly ledger targetHandle visits) targetName)
+    _ => pure (ClosureRejected (rejectOnly ledger targetHandle visits) targetName)
 
 ||| Suspended sequence-representation seal awaiting proof-closure resumption.
 export
@@ -1118,16 +1356,251 @@ resolveTyConHead w tm = case unwindApp (stripWrap tm) of
     pure (Just (gd ** decl ** args ** MkHeadDecl))
   _ => pure Nothing
 
-||| Resolve a closed term's `Func` head directly to its checked `Declaration w gd`.
+||| Resolve a closed term's `Func` head directly to its checked `Declaration w gd`,
+||| preserving the full application spine `args`. A nullary-only witness
+||| `HeadDecl w tm [] decl` literally requires an empty spine.
 export
 resolveFuncHead : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> (tm : ClosedTerm) ->
-                  Core (Maybe (gd : GlobalDef ** decl : Declaration w gd ** HeadDecl w tm [] decl))
+                  Core (Maybe (gd : GlobalDef ** decl : Declaration w gd ** args : List ClosedTerm ** HeadDecl w tm args decl))
 resolveFuncHead w tm = case unwindApp (stripWrap tm) of
-  (Ref _ Func fn, _) => do
+  (Ref _ Func fn, args) => do
     full <- toFullNames fn
     Just (gd ** decl) <- resolveDeclaration w full | Nothing => pure Nothing
-    pure (Just (gd ** decl ** MkHeadDecl))
+    pure (Just (gd ** decl ** args ** MkHeadDecl))
   _ => pure Nothing
+
+||| Sealed single-step reduction witness for an applied type alias in `CheckedWorld w`.
+||| Constructor is private: issued solely by `stepAppliedAlias` / `stepAliasArg`.
+export
+data AliasStep : (0 w : CheckedWorld) -> (0 fDom : ClosedTerm) -> (0 reduced : ClosedTerm) -> Type where
+  MkAliasStep    : {0 fgd : GlobalDef} -> (0 fdecl : Declaration w fgd) ->
+                   (0 args : List ClosedTerm) -> (0 hd : HeadDecl w fDom args fdecl) ->
+                   AliasStep w fDom reduced
+  MkAliasArgStep : {0 fgd : GlobalDef} -> (0 fdecl : Declaration w fgd) ->
+                   (0 args : List ClosedTerm) -> (0 hd : HeadDecl w fDom args fdecl) ->
+                   (0 idx : Nat) -> {0 arg, arg' : ClosedTerm} ->
+                   (0 atIdx : getAt idx args = Just arg) ->
+                   (0 inner : AliasStep w arg arg') ->
+                   AliasStep w fDom reduced
+
+||| Sealed multi-branch alias expansion witness for an applied type alias in `CheckedWorld w`.
+||| Constructor is private: issued solely by `stepAppliedAlias`.
+export
+data AliasUnion : (0 w : CheckedWorld) -> (0 fDom : ClosedTerm) -> (0 leaves : List ClosedTerm) -> Type where
+  MkAliasUnion : {0 fgd : GlobalDef} -> (0 fdecl : Declaration w fgd) ->
+                 (0 args : List ClosedTerm) -> (0 hd : HeadDecl w fDom args fdecl) ->
+                 AliasUnion w fDom leaves
+
+public export
+data AliasStepResult : (0 w : CheckedWorld) -> (0 fDom : ClosedTerm) -> Type where
+  AliasNotFunc : AliasStepResult w fDom
+  AliasInvalid : String -> AliasStepResult w fDom
+  AliasReduced : (h : DeclHandle w) -> (args : List ClosedTerm) ->
+                 (reduced : ClosedTerm) -> (step : AliasStep w fDom reduced) ->
+                 AliasStepResult w fDom
+  AliasBranch  : (h : DeclHandle w) -> (args : List ClosedTerm) ->
+                 (leaves : List ClosedTerm) -> (uStep : AliasUnion w fDom leaves) ->
+                 AliasStepResult w fDom
+  AliasNeedArg : {0 fgd : GlobalDef} -> (fdecl : Declaration w fgd) ->
+                 (args : List ClosedTerm) -> (hd : HeadDecl w fDom args fdecl) ->
+                 (idx : Nat) -> (arg : ClosedTerm) -> (0 atIdx : getAt idx args = Just arg) ->
+                 AliasStepResult w fDom
+
+replaceAtList : Nat -> a -> List a -> List a
+replaceAtList _ _ [] = []
+replaceAtList Z x (_ :: xs) = x :: xs
+replaceAtList (S k) x (y :: xs) = y :: replaceAtList k x xs
+
+||| Lift a single-step reduction of one argument at index `idx` into a reduction
+||| of the enclosing applied type alias without losing its checked head or spine.
+export
+stepAliasArg : {0 w : CheckedWorld} -> {0 fDom : ClosedTerm} -> {0 fgd : GlobalDef} ->
+               (fdecl : Declaration w fgd) -> (args : List ClosedTerm) ->
+               (hd : HeadDecl w fDom args fdecl) ->
+               (idx : Nat) -> {0 arg : ClosedTerm} -> (arg' : ClosedTerm) ->
+               (0 atIdx : getAt idx args = Just arg) ->
+               AliasStep w arg arg' ->
+               (reduced : ClosedTerm ** AliasStep w fDom reduced)
+stepAliasArg fdecl args hd idx arg' atIdx inner =
+  let fc = case stripWrap fDom of
+             App f _ _ => f
+             _ => EmptyFC
+      args' = replaceAtList idx arg' args
+      reduced = case unwindApp (stripWrap fDom) of
+                  (h, _) => apply fc h args'
+  in (reduced ** MkAliasArgStep fdecl args hd idx atIdx inner)
+
+toAliasLocalVals : List ClosedTerm -> List LocalVal
+toAliasLocalVals [] = []
+toAliasLocalVals (Erased _ _ :: rest) = VErased :: toAliasLocalVals rest
+toAliasLocalVals (a :: rest) = VStatic a :: toAliasLocalVals rest
+
+data AliasWalkOut = AWLeaves (List ClosedTerm) | AWNeedIdx Nat | AWInvalid String
+
+aliasMatchConst : Constant -> List (CaseAlt' t vars) -> Maybe (CaseTree' t vars)
+aliasMatchConst _ [] = Nothing
+aliasMatchConst c (ConstCase c' sc :: rest) = if c == c' then Just sc else aliasMatchConst c rest
+aliasMatchConst c (DefaultCase sc :: _) = Just sc
+aliasMatchConst c (_ :: rest) = aliasMatchConst c rest
+
+aliasFindDefault : List (CaseAlt' t vars) -> Maybe (CaseTree' t vars)
+aliasFindDefault [] = Nothing
+aliasFindDefault (DefaultCase sc :: _) = Just sc
+aliasFindDefault (_ :: rest) = aliasFindDefault rest
+
+aliasFindDelay : {0 vars : Scope} -> List (CaseAlt' t vars) ->
+                 Maybe (ty : Name ** arg : Name ** CaseTree' t (Scope.addInner vars [ty, arg]))
+aliasFindDelay [] = Nothing
+aliasFindDelay (DelayCase ty arg sc :: _) = Just (ty ** arg ** sc)
+aliasFindDelay (_ :: rest) = aliasFindDelay rest
+
+aliasMatchCon : {auto c : Ref Ctxt Defs} -> Name -> Int -> Nat -> List (CaseAlt' t vars) ->
+                Core (Maybe (cargs : Scope ** CaseTree' t (Scope.addInner vars cargs)))
+aliasMatchCon _ _ _ [] = pure Nothing
+aliasMatchCon fullD dtag dar (ConCase cn ctag cargs sc :: rest) = do
+  fullC <- toFullNames cn
+  if exactNameEq fullD fullC && ctag == dtag && length cargs == dar
+    then pure (Just (cargs ** sc))
+    else aliasMatchCon fullD dtag dar rest
+aliasMatchCon fullD dtag dar (DefaultCase sc :: _) =
+  pure (Just ([] ** sc))
+aliasMatchCon fullD dtag dar (_ :: rest) = aliasMatchCon fullD dtag dar rest
+
+aliasMatchNamedCon : {auto c : Ref Ctxt Defs} -> Name -> List (CaseAlt' t vars) ->
+                     Core (Maybe (cargs : Scope ** CaseTree' t (Scope.addInner vars cargs)))
+aliasMatchNamedCon _ [] = pure Nothing
+aliasMatchNamedCon target (ConCase cn _ cargs sc :: rest) = do
+  fullC <- toFullNames cn
+  if exactNameEq target fullC
+    then pure (Just (cargs ** sc))
+    else aliasMatchNamedCon target rest
+aliasMatchNamedCon target (DefaultCase sc :: _) =
+  pure (Just ([] ** sc))
+aliasMatchNamedCon target (_ :: rest) = aliasMatchNamedCon target rest
+
+mutual
+  walkAliasAlts : {auto c : Ref Ctxt Defs} -> {0 t : Scoped} -> {0 vars : Scope} ->
+                  Leaves t -> LocalEnv vars -> List ClosedTerm -> List (CaseAlt' t vars) ->
+                  Core AliasWalkOut
+  walkAliasAlts _ _ _ [] = pure (AWLeaves [])
+  walkAliasAlts leaf env extra (alt :: rest) = do
+    hd <- case alt of
+            ConCase _ _ cargs sc => walkAliasTree leaf (prependErased cargs env) extra sc
+            DelayCase _ _ sc     => walkAliasTree leaf (LCons VErased (LCons VErased env)) extra sc
+            ConstCase _ sc       => walkAliasTree leaf env extra sc
+            DefaultCase sc       => walkAliasTree leaf env extra sc
+    case hd of
+      AWLeaves ls => do
+        tl <- walkAliasAlts leaf env extra rest
+        case tl of
+          AWLeaves rs => pure (AWLeaves (ls ++ rs))
+          other => pure other
+      other => pure other
+
+  walkAliasTree : {auto c : Ref Ctxt Defs} -> {0 t : Scoped} -> {0 vars : Scope} ->
+                  Leaves t -> LocalEnv vars -> List ClosedTerm -> CaseTree' t vars ->
+                  Core AliasWalkOut
+  walkAliasTree leaf env extra (STerm _ rhs) = do
+    rhsTm <- leafTerm leaf rhs >>= toFullNames
+    let inst = closeUnderEnv (\_, v => staticValTerm v) env rhsTm
+        out = apply EmptyFC inst extra
+    pure (AWLeaves [out])
+  walkAliasTree _ _ _ Unmatched = pure (AWInvalid "unmatched alias branch")
+  walkAliasTree _ _ _ Impossible = pure (AWLeaves [])
+  walkAliasTree leaf env extra (Case idx p _ alts) =
+    case lookupLocal idx env p of
+      VErased => walkAliasAlts leaf env extra alts
+      VStatic scrut => do
+        scrutF <- toFullNames (stripWrap scrut)
+        let (hd, hArgs) = unwindApp scrutF
+        case hd of
+          Ref _ Func _ => pure (AWNeedIdx idx)
+          Ref _ (DataCon dtag dar) dname => do
+            fullD <- toFullNames dname
+            Just (cargs ** sc) <- aliasMatchCon fullD dtag dar alts
+              | Nothing => pure (AWInvalid ("no matching constructor arm for " ++ show fullD))
+            let vals : List LocalVal = if isNil cargs then [] else toAliasLocalVals hArgs
+            case prependLocalsExact cargs vals env of
+              Just env' => walkAliasTree leaf env' extra sc
+              Nothing   => pure (AWInvalid ("constructor arity mismatch for " ++ show fullD))
+          Ref _ (TyCon _) tname => do
+            fullT <- toFullNames tname
+            Just (cargs ** sc) <- aliasMatchNamedCon fullT alts
+              | Nothing => pure (AWInvalid ("no matching type constructor arm for " ++ show fullT))
+            let vals : List LocalVal = if isNil cargs then [] else toAliasLocalVals hArgs
+            case prependLocalsExact cargs vals env of
+              Just env' => walkAliasTree leaf env' extra sc
+              Nothing   => pure (AWInvalid ("type constructor arity mismatch for " ++ show fullT))
+          PrimVal _ c => case aliasMatchConst c alts of
+            Just sc => walkAliasTree leaf env extra sc
+            Nothing => pure (AWInvalid "no matching constant arm in alias")
+          TType _ _ => do
+            Just (cargs ** sc) <- aliasMatchNamedCon (knownUN KType) alts
+              | Nothing => pure (AWInvalid "no matching Type arm in alias")
+            walkAliasTree leaf (prependErased cargs env) extra sc
+          TDelayed _ _ inner => case aliasFindDelay alts of
+            Just (ty ** arg ** sc) => walkAliasTree leaf (LCons {x = arg} (VStatic inner) (LCons {x = ty} VErased env)) extra sc
+            Nothing => case aliasFindDefault alts of
+              Just sc => walkAliasTree leaf env extra sc
+              Nothing => pure (AWInvalid "no matching Delay arm in alias")
+          Bind _ _ (Pi _ r info dom) cod => do
+            if plainArrow r info
+              then do
+                Just (cargs ** sc) <- aliasMatchNamedCon (knownUN KArrow) alts
+                  | Nothing => pure (AWInvalid "no matching arrow arm in alias")
+                let vals : List LocalVal = if isNil cargs then [] else [VStatic dom, VStatic (subst (Erased EmptyFC Placeholder) cod)]
+                case prependLocalsExact cargs vals env of
+                  Just env' => walkAliasTree leaf env' extra sc
+                  Nothing   => pure (AWInvalid "arrow arity mismatch in alias")
+              else case aliasFindDefault alts of
+                Just sc => walkAliasTree leaf env extra sc
+                Nothing => pure (AWInvalid "non-plain Pi cannot match arrow in alias")
+          _ => case aliasFindDefault alts of
+            Just sc => walkAliasTree leaf env extra sc
+            Nothing => pure (AWInvalid "stuck alias scrutinee")
+      _ => pure (AWInvalid "non-static alias scrutinee")
+
+checkGetAt : (idx : Nat) -> (xs : List a) -> Maybe (v : a ** getAt idx xs = Just v)
+checkGetAt Z (x :: _) = Just (x ** Refl)
+checkGetAt (S k) (_ :: xs) = case checkGetAt k xs of
+  Just (v ** eq) => Just (v ** eq)
+  Nothing => Nothing
+checkGetAt _ [] = Nothing
+
+||| Total single-step evaluator for an applied type alias strictly in `CheckedWorld w`.
+||| Preserves the full application spine, enforces structural progress, and returns
+||| sealed `AliasStep` / `AliasUnion` witnesses (never mints `FieldEvidence` freely).
+export
+stepAppliedAlias : {auto c : Ref Ctxt Defs} -> (w : CheckedWorld) -> (tm : ClosedTerm) ->
+                   Core (AliasStepResult w tm)
+stepAppliedAlias w tm = case unwindApp (stripWrap tm) of
+  (Ref _ Func fn, args) => do
+    full <- toFullNames fn
+    Just (gd ** decl) <- resolveDeclaration w full | Nothing => pure (AliasInvalid ("unknown function alias " ++ show full))
+    case gd.definition of
+      PMDef _ ps body =>
+        if length args < length ps
+          then pure (AliasInvalid ("under-applied type alias " ++ show full))
+          else
+            let (pArgs, extra) = splitAt (length ps) args
+            in case prependLocalsExact ps (toAliasLocalVals pArgs) LNil of
+                 Nothing => pure (AliasInvalid ("parameter arity mismatch in type alias " ++ show full))
+                 Just rawEnv => do
+                   let initEnv : LocalEnv ps = replace {p = LocalEnv} (appendNilRightNeutral ps) rawEnv
+                   out <- walkTree body (\leaf, tree => walkAliasTree leaf initEnv extra tree)
+                   case out of
+                     AWInvalid why => pure (AliasInvalid why)
+                     AWNeedIdx idx => case checkGetAt idx args of
+                       Just (arg ** atIdx) => pure (AliasNeedArg decl args MkHeadDecl idx arg atIdx)
+                       Nothing => pure (AliasInvalid "stuck on non-argument alias scrutinee")
+                     AWLeaves [reduced] =>
+                       if termKey reduced == termKey tm
+                         then pure (AliasInvalid ("non-progressing type alias " ++ show full))
+                         else pure (AliasReduced (declarationHandle decl) args reduced (MkAliasStep decl args MkHeadDecl))
+                     AWLeaves leaves =>
+                       pure (AliasBranch (declarationHandle decl) args leaves (MkAliasUnion decl args MkHeadDecl))
+      _ => pure (AliasInvalid ("function alias is not a PMDef: " ++ show full))
+  _ => pure AliasNotFunc
 
 ||| Resolve a `Name` directly to its checked `Declaration w gd`.
 export
@@ -3901,12 +4374,6 @@ ioHead tm = case unwindApp (stripWrap tm) of
   _ => Nothing
 
 public export
-funcHead : ClosedTerm -> Maybe Name
-funcHead tm = case unwindApp (stripWrap tm) of
-  (Ref _ Func fn, _) => Just fn
-  _ => Nothing
-
-public export
 isPiTerm : {0 vs : Scope} -> Term vs -> Bool
 isPiTerm (Bind _ _ (Pi {}) _) = True
 isPiTerm _ = False
@@ -4144,6 +4611,13 @@ isPolySumIn reg sid = case IntMap.lookup (cast sid) reg.srEntries of
   Just (MkSumRegEntry _ _ _ (PolyOpen _)) => True
   _ => False
 
+export
+unionMatches : SumRegistry w -> Nat -> Name -> List Ty -> Bool
+unionMatches reg sid fName unionTys = case IntMap.lookup (cast sid) reg.srEntries of
+  Just (MkSumRegEntry _ nm ctors (UnionSealed _)) =>
+    exactNameEq nm fName && map (\ci => case ci.fieldTys of [t] => t; _ => TUnit) ctors == unionTys
+  _ => False
+
 public export
 isCallableTy : SumRegistry w -> Ty -> Bool
 isCallableTy _   (TClosure _) = True
@@ -4221,11 +4695,21 @@ data FieldEvidence : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
   FieldType      : (0 isT : isTTypeTerm (stripWrap fDom) = True) ->
                    (0 bound : isNonErasedBound bMap pos = True) ->
                    FieldEvidence w reg bMap pos fDom TUnit
-  FieldFuncAlias : {0 fgd : GlobalDef} ->
-                   (0 fdecl : Declaration w fgd) ->
-                   (0 hd : HeadDecl w fDom [] fdecl) ->
-                   (0 isPm : isPMDef fgd.definition = True) ->
-                   FieldEvidence w reg bMap pos fDom fTy
+  FieldFuncAlias  : {0 reduced : ClosedTerm} ->
+                    (0 step : AliasStep w fDom reduced) ->
+                    FieldEvidence w reg bMap pos reduced fTy ->
+                    FieldEvidence w reg bMap pos fDom fTy
+  FieldFuncCommon : {0 leaves : List ClosedTerm} ->
+                    (0 uStep : AliasUnion w fDom leaves) ->
+                    (0 nonEmpty : NonEmpty leaves) ->
+                    All (\leaf => FieldEvidence w reg bMap pos leaf fTy) leaves ->
+                    FieldEvidence w reg bMap pos fDom fTy
+  FieldFuncUnion  : {0 sid : Nat} -> {0 fName : Name} ->
+                    {0 leaves : List ClosedTerm} -> {0 unionTys : List Ty} ->
+                    (0 uStep : AliasUnion w fDom leaves) ->
+                    (0 regOk : unionMatches reg sid fName unionTys = True) ->
+                    All (\leaf => (t : Ty ** (Elem t unionTys, FieldEvidence w reg bMap pos leaf t))) leaves ->
+                    FieldEvidence w reg bMap pos fDom (TSum sid)
   FieldWrapper   : {0 dcon : Name} -> {0 args : List ClosedTerm} ->
                    {0 tgd, dgd : GlobalDef} -> {0 slot : Nat} -> {0 unwrapped : ClosedTerm} ->
                    (0 tdecl : Declaration w tgd) ->
@@ -5190,6 +5674,19 @@ data SumTransportArm : (0 loc : Loc) -> Nat -> Nat -> List CtorInfo -> UOpId -> 
                   SumTransportArm loc srcSid dstSid dstCtors srcP sCtor b b3 (armKey, rgnId)
 
 public export
+data TwoCtorBranchArm : (0 w : CheckedWorld) -> (0 loc : Loc) -> (0 scrutP : UOpId) ->
+                        (0 innerTy : Ty) -> (0 bIn : FnBuilder) -> (0 end : RegionEnd) -> Type where
+  ArmDirect : {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tm : Term vs} ->
+              LoweredTerm w env (TargetIOReturn innerTy) tm bIn DestTail end ->
+              TwoCtorBranchArm w loc scrutP innerTy bIn end
+  ArmField  : {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 x : Name} ->
+              {0 ci : CtorInfo} -> {0 fTy : Ty} -> {0 fUid : UOpId} -> {0 b1 : FnBuilder} ->
+              {0 tm : Term (x :: vs)} ->
+              (0 fieldOk : emitField loc ci 0 scrutP bIn = Right (fUid, b1)) ->
+              LoweredTerm w (LCons {x} (VRuntime fUid fTy) env) (TargetIOReturn innerTy) tm b1 DestTail end ->
+              TwoCtorBranchArm w loc scrutP innerTy bIn end
+
+public export
 data Accounted : (0 w : CheckedWorld) -> (0 b : BuiltBody) -> Type where
   Worker               : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> {0 execIO : Bool} -> {0 b : BuiltBody} ->
                          {0 decl : Declaration w gd} -> (0 source : Specialized decl execIO b) -> Accounted w b
@@ -5251,15 +5748,14 @@ data Accounted : (0 w : CheckedWorld) -> (0 b : BuiltBody) -> Type where
                          (0 sealed : finishRoot (BranchOn condU [(1, tArm)] fArm, b2) = Right b) ->
                          Accounted w b
   DerivedBranchTwoCtor : {0 w : CheckedWorld} -> {0 b : BuiltBody} -> {0 loc : Loc} ->
-                         {0 vs0, vs1 : Scope} -> {0 env0 : LocalEnv vs0} -> {0 env1 : LocalEnv vs1} ->
-                         {0 innerTy : Ty} -> {0 aTm : Term vs0} -> {0 bTm : Term vs1} ->
+                         {0 innerTy : Ty} ->
                          {0 scrutP, tagU : UOpId} -> {0 capParams : List UOpId} -> {0 b0, b1, b2, b3 : FnBuilder} ->
                          {0 aEnd, bEnd : RegionEnd} -> {0 arm0, arm1 : RegionId} ->
                          (0 init : initFnBuilder (bodyInfo b) = (scrutP :: capParams, b0)) ->
                          (0 tagged : emitTag loc scrutP b0 = Right (tagU, b1)) ->
-                         (0 aOk : LoweredTerm w env0 (TargetIOReturn innerTy) aTm (enterArm b1) DestTail aEnd) ->
+                         (0 aOk : TwoCtorBranchArm w loc scrutP innerTy (enterArm b1) aEnd) ->
                          (0 aClosed : finishSubRegion aEnd = Right (arm0, b2)) ->
-                         (0 bOk : LoweredTerm w env1 (TargetIOReturn innerTy) bTm (enterArm b2) DestTail bEnd) ->
+                         (0 bOk : TwoCtorBranchArm w loc scrutP innerTy (enterArm b2) bEnd) ->
                          (0 bClosed : finishSubRegion bEnd = Right (arm1, b3)) ->
                          (0 sealed : finishRoot (BranchOn tagU [(0, arm0)] arm1, b3) = Right b) ->
                          Accounted w b

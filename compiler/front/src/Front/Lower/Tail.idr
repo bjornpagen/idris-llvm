@@ -699,10 +699,18 @@ mutual
           (Just ti, Just fi) =>
             bindL (lowerExpr cb ifc lenv c TBool b0) $ \(cUid, b1) =>
               execTwoArm DestExpr ifc lenv cUid TBool innerTy ti fi
-                (\cP, hEnv, sT, sF, bTgt, hb0 =>
-                  bindL (lowerArm hb0 (\ba => lowerTail cb ifc hEnv sT bTgt ba)) $ \(tArm, hb1) =>
-                  bindL (lowerArm hb1 (\ba => lowerTail cb ifc hEnv sF bTgt ba)) $ \(fArm, hb2) =>
-                    ok (BranchOn cP [(1, tArm)] fArm, hb2)) b1
+                (\fnInfo, cP, capParams, initEq, hEnv, sT, sF, bTgt, hb0 =>
+                  bindL (cb.cbLowerTail ifc hEnv sT bTgt (enterArm hb0)) $ \(tEnd ** tOk) =>
+                  case checkE (finishSubRegion tEnd) of
+                    Left err => failE (ErrInternal (builderFnName (snd tEnd)) (Misbuilt (show err)))
+                    Right (Element (tArm, hb1) tClosed) =>
+                      bindL (cb.cbLowerTail ifc hEnv sF bTgt (enterArm hb1)) $ \(fEnd ** fOk) =>
+                      case checkE (finishSubRegion fEnd) of
+                        Left err => failE (ErrInternal (builderFnName (snd fEnd)) (Misbuilt (show err)))
+                        Right (Element (fArm, hb2) fClosed) =>
+                          ok ((BranchOn cP [(1, tArm)] fArm, hb2) **
+                              (\body, infoEq, sealed =>
+                                DerivedBranchBool (rewrite infoEq in initEq) tOk tClosed fOk fClosed sealed))) b1
           _ => lowerExecFallback DestExpr cb fc lenv tm innerTy b0
 
       -- A bare primitive action is fresh. A named or previously shared
@@ -888,43 +896,110 @@ mutual
           Nothing => fallbackAct
       _ => fallbackAct
 
+  emitTwoCtorSwitchCertified : {0 world : CheckedWorld} -> LowerCallbacks world -> FC ->
+                               Maybe (CtorInfo, Ty) -> CtorInfo -> Ty ->
+                               Term vars -> Term vars -> (fnInfo : FnInfo) ->
+                               (scrutP : UOpId) -> (capParams : List UOpId) ->
+                               (0 initEq : initFnBuilder fnInfo = (scrutP :: capParams, b0)) ->
+                               LocalEnv vars -> (innerTy : Ty) -> (b0 : FnBuilder) ->
+                               LowerM {world} (end : RegionEnd **
+                                 (0 mkAcc : (body : BuiltBody) -> (0 _ : bodyInfo body = fnInfo) ->
+                                            (0 _ : finishRoot end = Right body) -> Accounted world body))
+  emitTwoCtorSwitchCertified cb fc mLeft c1 ty1 arm0Tm arm1Tm fnInfo scrutP capParams initEq lenv innerTy b0 =
+    let loc = fcToLoc fc
+        tgt = TargetIOReturn innerTy
+        runArm0 : (bIn : FnBuilder) -> Core (Either FrontErr (aEnd : RegionEnd ** TwoCtorBranchArm world loc scrutP innerTy bIn aEnd))
+        runArm0 bIn = case mLeft of
+          Nothing =>
+            bindL (cb.cbLowerTail fc lenv arm0Tm tgt bIn) $ \(aEnd ** aOk) =>
+              ok (aEnd ** ArmDirect aOk)
+          Just (c0, t0) =>
+            case checkE (emitField loc c0 0 scrutP bIn) of
+              Left err => failE err
+              Right (Element (fUid, bb) fieldOk) =>
+                bindL (cb.cbLowerTail fc (LCons {x = MN (known Kx) 0} (VRuntime fUid t0) lenv)
+                         (App fc (weaken arm0Tm) (Local fc Nothing 0 First)) tgt bb) $ \(aEnd ** aOk) =>
+                  ok (aEnd ** ArmField fieldOk aOk)
+        runArm1 : (bIn : FnBuilder) -> Core (Either FrontErr (bEnd : RegionEnd ** TwoCtorBranchArm world loc scrutP innerTy bIn bEnd))
+        runArm1 bIn =
+          case checkE (emitField loc c1 0 scrutP bIn) of
+            Left err => failE err
+            Right (Element (fUid, bb) fieldOk) =>
+              bindL (cb.cbLowerTail fc (LCons {x = MN (known Kx) 0} (VRuntime fUid ty1) lenv)
+                       (App fc (weaken arm1Tm) (Local fc Nothing 0 First)) tgt bb) $ \(bEnd ** bOk) =>
+                ok (bEnd ** ArmField fieldOk bOk)
+    in case checkE (emitTag loc scrutP b0) of
+         Left err => failE err
+         Right (Element (tagUid, b1) tagged) =>
+           bindL (runArm0 (enterArm b1)) $ \(aEnd ** aArm) =>
+           case checkE (finishSubRegion aEnd) of
+             Left err => failE (ErrInternal (builderFnName (snd aEnd)) (Misbuilt (show err)))
+             Right (Element (arm0, b2) aClosed) =>
+               bindL (runArm1 (enterArm b2)) $ \(bEnd ** bArm) =>
+               case checkE (finishSubRegion bEnd) of
+                 Left err => failE (ErrInternal (builderFnName (snd bEnd)) (Misbuilt (show err)))
+                 Right (Element (arm1, b3) bClosed) =>
+                   ok ((BranchOn tagUid [(0, arm0)] arm1, b3) **
+                       (\body, infoEq, sealed =>
+                         DerivedBranchTwoCtor (rewrite infoEq in initEq) tagged aArm aClosed bArm bClosed sealed))
+
   ||| Emit a function for a non-tail `ifThenElse`, `either` or `maybe` action,
   ||| so it lowers by `OpSwitch` with no closure and one continuation.
   emitExecBranchHelper : {0 world : CheckedWorld} -> FC -> LocalEnv vars -> NatSet -> UOpId -> Ty -> Ty ->
-                         (UOpId -> LocalEnv vars -> FnBuilder -> Core (Either FrontErr RegionEnd)) ->
-                         ((body : BuiltBody) -> (end : RegionEnd) -> (0 sealed : finishRoot end = Right body) -> Either FrontErr (Accounted world body)) ->
+                         ((fnInfo : FnInfo) -> (scrutP : UOpId) -> (capParams : List UOpId) ->
+                          (bInit : FnBuilder) -> (0 initEq : initFnBuilder fnInfo = (scrutP :: capParams, bInit)) ->
+                          LocalEnv vars ->
+                          Core (Either FrontErr (end : RegionEnd **
+                            (0 mkAcc : (body : BuiltBody) -> (0 _ : bodyInfo body = fnInfo) ->
+                                       (0 _ : finishRoot end = Right body) -> Accounted world body)))) ->
                          FnBuilder -> LowerM {world} (UOpId, FnBuilder)
-  emitExecBranchHelper fc lenv freeSet scrutUid scrutTy innerTy buildBranch certify b0 = do
+  emitExecBranchHelper fc lenv freeSet scrutUid scrutTy innerTy buildBranch b0 = do
     let (captured, install) = prepareCaptures freeSet lenv
     fnInfo <- newFn "__io_br" ((scrutTy, Owned) :: map (\(_, ty) => (ty, Owned)) captured) innerTy
-    let (pIds, hb0) = initFnBuilder fnInfo
-    case pIds of
-      (scrutP :: capParams) =>
+    go fnInfo captured install (initFnBuilder fnInfo) Refl
+    where
+      go : (fnInfo : FnInfo) -> (captured : List (UOpId, Ty)) ->
+           (install : List UOpId -> Maybe (LocalEnv vars)) ->
+           (init : (List UOpId, FnBuilder)) -> (0 initEq : initFnBuilder fnInfo = init) ->
+           Core (Either FrontErr (UOpId, FnBuilder))
+      go fnInfo captured install ((scrutP :: capParams), hb0) initEq =
         bindL (openCaptures hb0 (install capParams)) $ \inner =>
-        bindL (buildBranch scrutP inner hb0) $ \end =>
-        bindL (finishRootProofM end) $ \(Element body sealed) => do
-          Right acc <- pure (certify body end sealed) | Left err => failE err
-          installSupportBody body acc
-          pure (emitCall (fcToLoc fc) fnInfo (scrutUid :: map fst captured) b0)
-      _ => failE (ErrInternal fnInfo.mangledName Misfit)
+        bindL (buildBranch fnInfo scrutP capParams hb0 initEq inner) $ \(end ** mkAcc) =>
+        bindL (finishRootProofM end) $ \(Element body sealed) =>
+          case decEqFnInfo (bodyInfo body) fnInfo of
+            No _ => failE (ErrInternal fnInfo.mangledName Misfit)
+            Yes infoEq => do
+              let 0 acc = mkAcc body infoEq sealed
+              st <- get LSt
+              st.installSupport body acc
+              pure (emitCall (fcToLoc fc) fnInfo (scrutUid :: map fst captured) b0)
+      go fnInfo _ _ _ _ = failE (ErrInternal fnInfo.mangledName Misfit)
 
-  execTwoArm : (m : CallDest) -> FC -> LocalEnv vars -> UOpId -> Ty -> Ty -> Term vars -> Term vars ->
-               (UOpId -> LocalEnv vars -> Term vars -> Term vars -> LowerTarget -> FnBuilder -> Core (Either FrontErr RegionEnd)) ->
-               FnBuilder -> LowerM (CallOut m)
-  execTwoArm DestTail _ lenv u _ innerTy a b build b1 = build u lenv a b (TargetIOReturn innerTy) b1
+  execTwoArm : {0 world : CheckedWorld} -> (m : CallDest) -> FC -> LocalEnv vars -> UOpId -> Ty -> Ty -> Term vars -> Term vars ->
+               ((fnInfo : FnInfo) -> (scrutP : UOpId) -> (capParams : List UOpId) ->
+                (0 initEq : initFnBuilder fnInfo = (scrutP :: capParams, hb0)) ->
+                LocalEnv vars -> Term vars -> Term vars -> LowerTarget -> (hb0 : FnBuilder) ->
+                Core (Either FrontErr (end : RegionEnd **
+                  (0 mkAcc : (body : BuiltBody) -> (0 _ : bodyInfo body = fnInfo) ->
+                             (0 _ : finishRoot end = Right body) -> Accounted world body)))) ->
+               FnBuilder -> LowerM {world} (CallOut m)
   execTwoArm DestExpr fc lenv u scrutTy innerTy a b build b1 = do
     sa <- prepareStatic lenv a
     sb <- prepareStatic lenv b
     emitExecBranchHelper fc lenv (NatSet.union (freeIndicesSet 0 sa) (freeIndicesSet 0 sb)) u scrutTy innerTy
-      (\p, hEnv, hb => build p hEnv sa sb (TargetIOReturn innerTy) hb) b1
+      (\fnInfo, p, capParams, hb0, initEq, hEnv => build fnInfo p capParams initEq hEnv sa sb (TargetIOReturn innerTy) hb0) b1
 
   lowerTwoCtorMode : {0 world : CheckedWorld} -> (m : CallDest) -> Bool -> LowerCallbacks world -> FC -> Name -> List (Term vars) ->
                      Term vars -> Term vars -> Term vars -> LocalEnv vars -> Ty -> FnBuilder ->
                      Core (Either FrontErr (CallOut m)) -> LowerM {world} (CallOut m)
-  lowerTwoCtorMode m isEither cb fc fullN preArgs aLazy bLazy scrutTm lenv innerTy b0 fallbackAct =
+  lowerTwoCtorMode DestTail isEither cb fc fullN preArgs aLazy bLazy scrutTm lenv innerTy b0 fallbackAct =
     matchTwoCtorControl isEither cb fc fullN preArgs aLazy bLazy scrutTm lenv b0 fallbackAct $ \sid, mLeft, c1, t1, aIn, bIn, u, b1 =>
-      execTwoArm m fc lenv u (TSum sid) innerTy aIn bIn
-        (\p, env, sA, sB, tgt, hb => emitTwoCtorSwitch cb fc mLeft c1 t1 sA sB p env tgt hb) b1
+      emitTwoCtorSwitch cb fc mLeft c1 t1 aIn bIn u lenv (TargetIOReturn innerTy) b1
+  lowerTwoCtorMode DestExpr isEither cb fc fullN preArgs aLazy bLazy scrutTm lenv innerTy b0 fallbackAct =
+    matchTwoCtorControl isEither cb fc fullN preArgs aLazy bLazy scrutTm lenv b0 fallbackAct $ \sid, mLeft, c1, t1, aIn, bIn, u, b1 =>
+      execTwoArm DestExpr fc lenv u (TSum sid) innerTy aIn bIn
+        (\fnInfo, p, capParams, initEq, env, sA, sB, _, hb =>
+          emitTwoCtorSwitchCertified cb fc mLeft c1 t1 sA sB fnInfo p capParams initEq env innerTy hb) b1
 
   public export
   lowerTail : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> LowerTarget ->

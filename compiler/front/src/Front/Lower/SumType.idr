@@ -794,13 +794,13 @@ mutual
                     st.worldEq (resolveTyConHead st.checkedWorld)
     Right <$> f raw
 
-  resolveFuncHeadW : {0 world : CheckedWorld} -> (raw : ClosedTerm) ->
-                     LowerM {world} (Maybe (fgd : GlobalDef ** fdecl : Declaration world fgd ** HeadDecl world raw [] fdecl))
-  resolveFuncHeadW raw = do
+  stepAppliedAliasW : {0 world : CheckedWorld} -> (raw : ClosedTerm) ->
+                      LowerM {world} (AliasStepResult world raw)
+  stepAppliedAliasW raw = do
     st <- get LSt
-    let f : (tm : ClosedTerm) -> Core (Maybe (fgd : GlobalDef ** fdecl : Declaration world fgd ** HeadDecl world tm [] fdecl))
-        f = replace {p = \w => (tm : ClosedTerm) -> Core (Maybe (fgd : GlobalDef ** fdecl : Declaration w fgd ** HeadDecl w tm [] fdecl))}
-                    st.worldEq (resolveFuncHead st.checkedWorld)
+    let f : (tm : ClosedTerm) -> Core (AliasStepResult world tm)
+        f = replace {p = \w => (tm : ClosedTerm) -> Core (AliasStepResult w tm)}
+                    st.worldEq (stepAppliedAlias st.checkedWorld)
     Right <$> f raw
 
   resolveNamedDeclW : {0 world : CheckedWorld} -> (nm : Name) ->
@@ -837,9 +837,10 @@ mutual
 
   -- One-shot certification of a lowered field domain against `SumRegistry world`.
   certifyField : {0 world : CheckedWorld} -> (bMap : IntMap ClosedTerm) ->
-                 List Name -> (reg : SumRegistry world) -> ClosTable -> FC -> (pos : Nat) ->
+                 List Name -> List (DeclHandle world, List (List KeyNode)) ->
+                 (reg : SumRegistry world) -> ClosTable -> FC -> (pos : Nat) ->
                  (fDom : ClosedTerm) -> (fTy : Ty) -> LowerM {world} (FieldEvidence world reg bMap pos fDom fTy)
-  certifyField bMap seen reg tbl fc pos fDom fTy =
+  certifyField bMap seen seenAliases reg tbl fc pos fDom fTy =
     let failEv : {0 t : Ty} -> String -> Core (Either FrontErr (FieldEvidence world reg bMap pos fDom t))
         failEv why = failE (refuse RefType fc ("cannot certify constructor field layout (" ++ why ++ "): " ++ show fDom ++ " -> " ++ show fTy)
                               "report internal sum layout mismatch")
@@ -888,9 +889,57 @@ mutual
                         trySlots (sl :: sls) = case checkMaybeEq (nthLiveFieldDomain dgd.type args sl) of
                           Left _ => trySlots sls
                           Right (Element unwrapped slotOk) =>
-                            bindL (certifyField bMap (tn :: seen) reg tbl fc pos unwrapped fTy) $ \innerEv =>
+                            bindL (certifyField bMap (tn :: seen) seenAliases reg tbl fc pos unwrapped fTy) $ \innerEv =>
                               ok (FieldWrapper tdecl thd singleEq ddecl dcOk slotOk innerEv)
                     in trySlots [0, 1, 2, 3]
+        tryFallback : Core (Either FrontErr (FieldEvidence world reg bMap pos fDom fTy))
+        tryFallback = case checkDelayed (stripWrap fDom) of
+          Just (_ ** _ ** inner ** delEq) => case fTy of
+            TMemo innerTy =>
+              bindL (certifyField bMap seen seenAliases reg tbl fc pos inner innerTy) $ \innerEv =>
+                ok (FieldDelayed delEq innerEv)
+            _ => case checkSumTy fTy of
+              Just (sid ** sumEq) => case tyConHead fDom of
+                Just _ => trySeqOrSum sid sumEq >>= \case
+                  Right ev => ok ev
+                  Left _   => tryWrapper
+                Nothing => tryWrapper
+              Nothing => tryWrapper
+          Nothing => case checkSumTy fTy of
+            Just (sid ** sumEq) => case tyConHead fDom of
+              Just _ => trySeqOrSum sid sumEq >>= \case
+                Right ev => ok ev
+                Left _   => tryWrapper
+              Nothing => tryWrapper
+            Nothing => tryWrapper
+        certifyCommonLeaves : (ls : List ClosedTerm) ->
+                              Core (Either FrontErr (All (\leaf => FieldEvidence world reg bMap pos leaf fTy) ls))
+        certifyCommonLeaves [] = ok []
+        certifyCommonLeaves (l :: ls) =
+          bindL (certifyField bMap seen seenAliases reg tbl fc pos l fTy) $ \hd =>
+          bindL (certifyCommonLeaves ls) $ \tl => ok (hd :: tl)
+        findUnionElem : (t : Ty) -> (ts : List Ty) -> Maybe (Elem t ts)
+        findUnionElem _ [] = Nothing
+        findUnionElem t (u :: us) = case decEqTy t u of
+          Yes Refl => Just Here
+          No _ => There <$> findUnionElem t us
+        certifyLeafUnion : (unionTys : List Ty) -> (leaf : ClosedTerm) ->
+                           Core (Either FrontErr (t : Ty ** (Elem t unionTys, FieldEvidence world reg bMap pos leaf t)))
+        certifyLeafUnion unionTys leaf = tryAll unionTys
+          where
+            tryAll : List Ty -> Core (Either FrontErr (t : Ty ** (Elem t unionTys, FieldEvidence world reg bMap pos leaf t)))
+            tryAll [] = failEv ("no union arm matches leaf " ++ show leaf)
+            tryAll (u :: us) = case findUnionElem u unionTys of
+              Nothing => tryAll us
+              Just inU => certifyField bMap seen seenAliases reg tbl fc pos leaf u >>= \case
+                Right ev => ok (u ** (inU, ev))
+                Left _   => tryAll us
+        certifyUnionLeaves : (unionTys : List Ty) -> (ls : List ClosedTerm) ->
+                             Core (Either FrontErr (All (\leaf => (t : Ty ** (Elem t unionTys, FieldEvidence world reg bMap pos leaf t))) ls))
+        certifyUnionLeaves _ [] = ok []
+        certifyUnionLeaves unionTys (l :: ls) =
+          bindL (certifyLeafUnion unionTys l) $ \hd =>
+          bindL (certifyUnionLeaves unionTys ls) $ \tl => ok (hd :: tl)
     in case checkMaybeEq (domainPrimTy fDom) of
       Right (Element pTy okEq) => case decEqTy pTy fTy of
         Yes Refl => ok (FieldPrim okEq)
@@ -903,18 +952,18 @@ mutual
           Right (Element inner ioEq) => case fTy of
             TClosure cid => case checkMaybeEq (lookupClosHandle cid tbl) of
               Right (Element h closEq) => case decEqClosBinder h.closBinder (RuntimeBinder TUnit Owned) of
-                Yes bOk => bindL (certifyField bMap seen reg tbl fc pos inner h.retTy) $ \retEv =>
+                Yes bOk => bindL (certifyField bMap seen seenAliases reg tbl fc pos inner h.retTy) $ \retEv =>
                              ok (FieldIO ioEq closEq bOk retEv)
                 No _ => failEv "IO closure binder mismatch"
               Left _ => failEv "missing IO closure handle"
             _ => tryWrapper
           Left _ => case checkMaybeEq (containerHead fDom) of
             Right (Element (False, inner) contEq) => case fTy of
-              TIOArray innerTy => bindL (certifyField bMap seen reg tbl fc pos inner innerTy) $ \innerEv =>
+              TIOArray innerTy => bindL (certifyField bMap seen seenAliases reg tbl fc pos inner innerTy) $ \innerEv =>
                 ok (FieldContainer contEq innerEv)
               _ => failEv "ArrayData expected TIOArray"
             Right (Element (True, inner) contEq) => case fTy of
-              TIORef innerTy => bindL (certifyField bMap seen reg tbl fc pos inner innerTy) $ \innerEv =>
+              TIORef innerTy => bindL (certifyField bMap seen seenAliases reg tbl fc pos inner innerTy) $ \innerEv =>
                 ok (FieldContainer contEq innerEv)
               _ => failEv "Mut expected TIORef"
             Left _ => case checkBoolEq (isPiTerm (stripWrap fDom)) of
@@ -925,28 +974,52 @@ mutual
                 Right tEq => case (checkBoolEq (isNonErasedBound bMap pos), decEqTy fTy TUnit) of
                   (Right bEq, Yes Refl) => ok (FieldType tEq bEq)
                   _ => failEv "Type field must be bound non-erased and lower to TUnit"
-                Left _ => case funcHead fDom of
-                  Just _ => bindL (resolveFuncHeadW fDom) $ \case
-                    Nothing => failEv "unknown function alias"
-                    Just (fgd ** fdecl ** fhd) => case checkBoolEq (isPMDef fgd.definition) of
-                      Right pmEq => ok (FieldFuncAlias fdecl fhd pmEq)
-                      Left _ => failEv "function alias is not a PMDef"
-                  Nothing =>
-                    let tryFallback : Core (Either FrontErr (FieldEvidence world reg bMap pos fDom fTy))
-                        tryFallback = case checkSumTy fTy of
-                          Just (sid ** sumEq) => case tyConHead fDom of
-                            Just _ => trySeqOrSum sid sumEq >>= \case
-                              Right ev => ok ev
-                              Left _   => tryWrapper
-                            Nothing => tryWrapper
-                          Nothing => tryWrapper
-                    in case checkDelayed (stripWrap fDom) of
-                      Just (_ ** _ ** inner ** delEq) => case fTy of
-                        TMemo innerTy =>
-                          bindL (certifyField bMap seen reg tbl fc pos inner innerTy) $ \innerEv =>
-                            ok (FieldDelayed delEq innerEv)
-                        _ => tryFallback
-                      Nothing => tryFallback
+                Left _ => bindL (stepAppliedAliasW fDom) $ \case
+                  AliasNotFunc => tryFallback
+                  AliasInvalid why => failEv ("invalid type alias: " ++ why)
+                  AliasReduced h args reduced step =>
+                    let key = (h, map termKey args)
+                    in if elem key seenAliases
+                       then failEv "cyclic type alias"
+                       else bindL (certifyField bMap seen (key :: seenAliases) reg tbl fc pos reduced fTy) $ \innerEv =>
+                              ok (FieldFuncAlias step innerEv)
+                  AliasNeedArg fdecl args hd idx arg atIdx =>
+                    let key = (declarationHandle fdecl, map termKey args)
+                    in if elem key seenAliases
+                       then failEv "cyclic type alias argument"
+                       else bindL (stepAppliedAliasW arg) $ \case
+                         AliasReduced _ _ arg' innerStep =>
+                           let (reduced ** lifted) = stepAliasArg fdecl args hd idx arg' atIdx innerStep
+                           in bindL (certifyField bMap seen (key :: seenAliases) reg tbl fc pos reduced fTy) $ \innerEv =>
+                                ok (FieldFuncAlias lifted innerEv)
+                         _ => failEv "stuck type alias argument"
+                  AliasBranch h args leaves uStep =>
+                    let key = (h, map termKey args)
+                    in if elem key seenAliases
+                       then failEv "cyclic branching type alias"
+                       else case checkSumTy fTy of
+                         Just (sid ** sumEq) => case lookupSumInfoReg sid reg of
+                           Just sinfo =>
+                             let unionTys = map (\ci => case ci.fieldTys of [t] => t; _ => TUnit) sinfo.ctors
+                             in case checkBoolEq (unionMatches reg sid sinfo.tyName unionTys) of
+                               Right regOk =>
+                                 bindL (certifyUnionLeaves unionTys leaves) $ \leafEvs =>
+                                   ok (rewrite sumEq in FieldFuncUnion uStep regOk leafEvs)
+                               Left _ => case leaves of
+                                 [] => failEv "empty alias expansion"
+                                 (_ :: _) =>
+                                   bindL (certifyCommonLeaves leaves) $ \leafEvs =>
+                                     ok (FieldFuncCommon uStep IsNonEmpty leafEvs)
+                           Nothing => case leaves of
+                             [] => failEv "empty alias expansion"
+                             (_ :: _) =>
+                               bindL (certifyCommonLeaves leaves) $ \leafEvs =>
+                                 ok (FieldFuncCommon uStep IsNonEmpty leafEvs)
+                         Nothing => case leaves of
+                           [] => failEv "empty alias expansion"
+                           (_ :: _) =>
+                             bindL (certifyCommonLeaves leaves) $ \leafEvs =>
+                               ok (FieldFuncCommon uStep IsNonEmpty leafEvs)
 
   certifyTelescope : {0 world : CheckedWorld} -> (bMap : IntMap ClosedTerm) ->
                      (reg : SumRegistry world) -> ClosTable -> FC -> (pos : Nat) ->
@@ -963,7 +1036,7 @@ mutual
           bindL (certifyTelescope bMap reg tbl fc (S pos) (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) sc (fTy :: rest)) $ \tl =>
             ok (TFieldsSkip erEq tl)
         Left liveEq =>
-          bindL (certifyField bMap [] reg tbl fc pos (instantiateAll sub dom) fTy) $ \fEv =>
+          bindL (certifyField bMap [] [] reg tbl fc pos (instantiateAll sub dom) fTy) $ \fEv =>
           bindL (certifyTelescope bMap reg tbl fc (S pos) (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) sc rest) $ \tl =>
             ok (TFieldsLive liveEq fEv tl)
     _ => failE (refuse RefType fc "constructor telescope ended before lowered field list" "report internal sum layout mismatch")
