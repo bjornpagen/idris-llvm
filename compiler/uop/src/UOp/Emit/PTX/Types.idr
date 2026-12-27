@@ -31,13 +31,6 @@ public export
 data PtxRegClass = RC_Pred | RC_S32 | RC_S64 | RC_F32 | RC_F64 | RC_B32 | RC_B16
 
 public export
-Eq PtxRegClass where
-  a == b = tag a == tag b where
-    tag : PtxRegClass -> Nat
-    tag RC_Pred = 0; tag RC_S32 = 1; tag RC_S64 = 2; tag RC_F32 = 3
-    tag RC_F64 = 4; tag RC_B32 = 5; tag RC_B16 = 6
-
-public export
 data PtxFloatTy = PF16 | PBF16 | PF32 | PF64
 
 public export
@@ -97,12 +90,6 @@ public export
 data PtxParamTy
   = PParamScalar PtxScalarTy
   | PParamPtr PtxScalarTy
-
-public export
-Eq PtxParamTy where
-  PParamScalar a == PParamScalar b = a == b
-  PParamPtr a    == PParamPtr b    = a == b
-  _              == _              = False
 
 public export
 data PtxFault
@@ -320,16 +307,6 @@ data PtxRemainderMode
   | RemTcGen05Tile Nat Nat
 
 public export
-Eq PtxRemainderMode where
-  RemNone                     == RemNone                     = True
-  RemExtentBounds             == RemExtentBounds             = True
-  RemWarpLockstepMask         == RemWarpLockstepMask         = True
-  RemCtaWarpMask a            == RemCtaWarpMask b            = a == b
-  RemMmaCpAsyncZeroFill n1 k1 == RemMmaCpAsyncZeroFill n2 k2 = n1 == n2 && k1 == k2
-  RemTcGen05Tile n1 k1        == RemTcGen05Tile n2 k2        = n1 == n2 && k1 == k2
-  _                           == _                           = False
-
-public export
 Show PtxRemainderMode where
   show RemNone                       = "none"
   show RemExtentBounds               = "extent_bounds"
@@ -371,11 +348,6 @@ record PtxParamBinding where
 public export
 (.ptxParamTy) : PtxParamBinding -> String
 (.ptxParamTy) b = if b.role == RoleScalarArg then ptxScalarMemTy b.elemDtype else ".u64"
-
-public export
-Eq PtxParamBinding where
-  a == b = a.slot == b.slot && a.name == b.name && a.role == b.role
-        && a.elemDtype == b.elemDtype && a.alignBytes == b.alignBytes
 
 public export
 Show PtxParamBinding where
@@ -446,18 +418,6 @@ record PtxBindingPlan where
   remainderMode           : PtxRemainderMode
   maxRegsPerThread        : Nat
   requiresNoFmad          : Bool
-
-public export
-Eq PtxBindingPlan where
-  a == b = a.tier == b.tier && a.entryName == b.entryName && a.params == b.params
-        && a.blockDim == b.blockDim && a.gridRule == b.gridRule
-        && a.staticSharedBytes == b.staticSharedBytes
-        && a.optInDynamicSharedBytes == b.optInDynamicSharedBytes
-        && a.optInDynamicSmem == b.optInDynamicSmem
-        && a.tmemCols == b.tmemCols && a.vectorAlignBytes == b.vectorAlignBytes
-        && a.remainderMode == b.remainderMode
-        && a.maxRegsPerThread == b.maxRegsPerThread
-        && a.requiresNoFmad == b.requiresNoFmad
 
 formatPtxArithmetic : PtxRemainderMode -> String
 formatPtxArithmetic (RemMmaCpAsyncZeroFill _ _) =

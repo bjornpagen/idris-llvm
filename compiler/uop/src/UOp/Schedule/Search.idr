@@ -115,7 +115,6 @@ public export
 data AccLT : Nat -> Type where
   MkAccLT : {0 k : Nat} -> ((m : Nat) -> (0 _ : LT m k) -> AccLT m) -> AccLT k
 
-export
 0 accWeaken : {0 m, k : Nat} -> (0 _ : LTE m k) -> AccLT k -> AccLT m
 accWeaken le (MkAccLT step) = MkAccLT (\j, lt => step j (transitive lt le))
 

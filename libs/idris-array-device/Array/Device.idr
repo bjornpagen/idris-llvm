@@ -721,8 +721,8 @@ payload scratch value = do
 -- Read each backing directly. Building a boxed list of samples doubles
 -- the lifetime of the source and erases the bound we already know.
 packValues : {0 n : Nat} -> Vector n a -> (Int -> a -> IO ()) -> (step, off : Int) ->
-             (i, left : Nat) -> IO ()
-packValues xs put step off _ left = case asROFlat xs of
+             (left : Nat) -> IO ()
+packValues xs put step off left = case asROFlat xs of
   Nothing => pure ()
   Just ro => loop ro off 0 left
   where
@@ -740,11 +740,11 @@ writeInput scratch dir (Backing bid src) = do
   Just buf <- newBuffer (max 1 bytes)
     | Nothing => pure (refuse InvalidBounds "input allocation" "Reduce the backing size.")
   case src of
-    Packed16 _ xs => packValues xs (setBits16 buf) (cast width) 0 0 n
-    Index64 xs => packValues xs (\i,x => setBits64 buf i (cast x)) (cast width) 0 0 n
+    Packed16 _ xs => packValues xs (setBits16 buf) (cast width) 0 n
+    Index64 xs => packValues xs (\i,x => setBits64 buf i (cast x)) (cast width) 0 n
     Singles xs => packValues xs (\i,x => do
       bits <- payload scratch x
-      setBits32 buf i (UOp.Schedule.Spec.f64BitsToF32Bits bits)) (cast width) 0 0 n
+      setBits32 buf i (UOp.Schedule.Spec.f64BitsToF32Bits bits)) (cast width) 0 n
   Right () <- writeBufferToFile (dir ++ "/" ++ show bid ++ ".bin") buf bytes
     | Left (err, _) => pure (refuse CompileError (show err) "Supply a writable output directory.")
   pure (Right ())
@@ -755,9 +755,8 @@ utf8Bytes = map (cast . ord) . unpack
 escapeBytes : List Bits8 -> String
 escapeBytes = fastConcat . map (\b =>
   if b >= 32 && b < 127 && b /= 34 && b /= 92 then singleton (chr (cast b))
-  else let hex = "0123456789abcdef"
-           d : Bits8 -> Char
-           d n = maybe '0' id (strIndex' hex (cast n))
+  else let d : Bits8 -> Char
+           d n = chr (cast n + (if n < 10 then ord '0' else ord 'a' - 10))
        in pack ['\\', d (b `shiftR` 4), d (b .&. 15)])
 
 -- One immutable product binds the address of the worker to its descriptor.

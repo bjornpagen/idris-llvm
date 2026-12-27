@@ -749,10 +749,6 @@ export
 kernelPlan (Checked _ _ _ a _) = a.plan
 
 export
-0 plannedEntry : (k : VerifiedKernel) -> (arrayModule (kernelPlan k)).fns = [k.graph]
-plannedEntry (Checked _ _ _ a _) = a.exact
-
-export
 kernelForm : VerifiedKernel -> KernelForm
 kernelForm (Checked _ _ form _ _) = form
 

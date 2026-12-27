@@ -35,10 +35,6 @@ public export
 data PoolKind = PoolMax | PoolAvg
 
 public export
-Eq PoolKind where
-  PoolMax == PoolMax = True; PoolAvg == PoolAvg = True; _ == _ = False
-
-public export
 Show PoolKind where
   show PoolMax = "max"; show PoolAvg = "avg"
 

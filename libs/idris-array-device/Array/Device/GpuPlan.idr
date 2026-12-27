@@ -7,6 +7,7 @@ module Array.Device.GpuPlan
 import Data.Buffer
 import Data.DPair
 import Data.List
+import Data.String
 import Front
 import Hash.KT128
 import Hash.KT128.Raw
@@ -15,6 +16,7 @@ import System.File
 import Control.Monad.Either
 import UOp.Arena
 import UOp.Emit.Delivery
+import UOp.Emit.Error
 import UOp.Emit.Metal
 import UOp.Emit.PTX
 import UOp.ExtSym
@@ -59,7 +61,7 @@ table f xs = count32 (length xs) <+> foldMap f xs
 export label : String -> Block
 label s =
   let n = cast {to=Nat} (stringByteLength s) in
-  if n == 0 || isInfixOf "\0" s then Invalid "empty or NUL label"
+  if n == 0 || Data.String.isInfixOf "\0" s then Invalid "empty or NUL label"
     else count32 n <+> Put n (\b,i => setString b i s $> True)
 
 export digest : Digest -> Block
@@ -82,7 +84,7 @@ weightsFile dir path = do
 codeBytes : String -> Block
 codeBytes src =
   let n = stringByteLength src in
-  if n <= 0 || isInfixOf "\0" src then Invalid "empty or NUL kernel"
+  if n <= 0 || Data.String.isInfixOf "\0" src then Invalid "empty or NUL kernel"
     else Put (40 + cast n) $ \b,i => do
       setBits64 b (i + 32) (cast n)
       setString b (i + 40) src
@@ -92,8 +94,8 @@ codeBytes src =
 -- A GPUP program is a single entry. Only PTX carries a register budget.
 export
 data Shader : (0 p : GpuProfileId) -> (0 image : GpuArtifact p) -> Type where
-  MSL : MetalSource (ProfMetal tier) [a] -> Shader (ProfMetal tier) a
-  PTX : PtxEmitResult tier [a] -> Shader (ProfPtx tier) a
+  MSL : {0 t : MetalTier} -> MetalSource (ProfMetal t) [a] -> Shader (ProfMetal t) a
+  PTX : {0 t : PtxTier} -> PtxEmitResult t [a] -> Shader (ProfPtx t) a
 
 export
 launchCode : (p : GpuProfileId) -> (a : GpuArtifact p) -> Either String (Shader p a)

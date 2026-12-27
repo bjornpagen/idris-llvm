@@ -15,7 +15,6 @@ import public UOp.Schedule.Apply
 public export
 data RowAction = Scale Bits64 | Sum FpContract Bits64 (RowResult Bits64)
 
-public export
 toRowResultSpec : RowResult Bits64 -> RowResultSpec
 toRowResultSpec RawRows = RawRowOut
 toRowResultSpec (ScaledRows f) = ScaledRowOut f
@@ -31,12 +30,3 @@ rowConstruction nm rows x (Sum contract seed res) =
 export
 weightedConstruction : String -> RowExtent -> Bits64 -> KernelConstruction
 weightedConstruction = ConstructWeightedRows
-
-export
-rowGraph : String -> RowExtent -> TensorBindingDesc -> RowAction -> FnGraph
-rowGraph nm rows x action = sourceGraph (constructKernel (rowConstruction nm rows x action))
-
-||| Each row owns one result. Equal adjacent offsets return the seed.
-export
-weightedGraph : String -> RowExtent -> Bits64 -> FnGraph
-weightedGraph nm rows bits = sourceGraph (constructKernel (weightedConstruction nm rows bits))
