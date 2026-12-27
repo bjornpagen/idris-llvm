@@ -2602,11 +2602,8 @@ sortedRowLookup ((k1, v1) :: rest) asc k v p =
        Here => rewrite natEqSelf k in Refl
        There q =>
          let lt = ltRest (k, v) q
-             notEq : (k1 == k) = False
-             notEq with (k1 == k) proof eq
-               _ | True  = void (cmpNatLtNeq k1 k lt (natEqSound k1 k eq))
-               _ | False = Refl
-         in rewrite notEq in sortedRowLookup rest hRest k v q
+         in rewrite natNeqBoolFalse k1 k (\eq => cmpNatLtNeq k1 k lt eq) in
+            sortedRowLookup rest hRest k v q
 
 public export
 0 lookupRowSortEq : (ss : List (Nat, a)) -> checkStrictAsc (sortByKey ss) = Right () ->
@@ -2782,8 +2779,10 @@ propagateBad (S k) good (u :: q) rev ok =
 
 0 stToListFromSortedGo : (budget : Nat) -> (xs : List (Nat, a)) -> (0 ok : LTE (length xs) budget) ->
                        stToList (fromSortedGo budget xs ok) = xs
-stToListFromSortedGo _ [] _ = Refl
-stToListFromSortedGo _ [(_, _)] _ = Refl
+stToListFromSortedGo Z [] _ = Refl
+stToListFromSortedGo (S _) [] _ = Refl
+stToListFromSortedGo Z [(_, _)] _ = Refl
+stToListFromSortedGo (S _) [(_, _)] _ = Refl
 stToListFromSortedGo Z (_ :: _ :: _) ok = void (uninhabited ok)
 stToListFromSortedGo (S k) xs@(_ :: _ :: _) ok with (splitMid xs xs) proof spEq
   _ | (l, []) =
@@ -2855,10 +2854,18 @@ stLookupToList (STNode k v l r) asc q =
           missR = lookupRowNoneIf (stToList r) q (\y, el, eq =>
                     cmpNatLtNeq q (fst y) (cmpNatLtTrans q k (fst y) cmp (ltKR y el)) (sym eq))
           notK = natNeqBoolFalse k q (\eqKQ => cmpNatLtNeq q k cmp (sym eqKQ))
-      in case lookupRow q (stToList l) of
-           Just x  => trans ihL (sym (lookupRowAppendHit (stToList l) ((k, v) :: stToList r) q x Refl))
-           Nothing => trans ihL (sym (trans (lookupRowAppendMiss (stToList l) ((k, v) :: stToList r) q Refl)
-                                            (rewrite notK in missR)))
+      in goLeft (lookupRow q (stToList l)) Refl ihL missR notK
+      where
+        goLeft : (m : Maybe a) -> lookupRow q (stToList l) = m ->
+                 stLookup q l = lookupRow q (stToList l) ->
+                 lookupRow q (stToList r) = Nothing ->
+                 (k == q) = False ->
+                 stLookup q l = lookupRow q (stToList l ++ ((k, v) :: stToList r))
+        goLeft (Just x) hm ih _ _ =
+          trans ih (trans hm (sym (lookupRowAppendHit (stToList l) ((k, v) :: stToList r) q x hm)))
+        goLeft Nothing hm ih missR notK =
+          trans ih (trans hm (sym (trans (lookupRowAppendMiss (stToList l) ((k, v) :: stToList r) q hm)
+                                         (rewrite notK in missR))))
     go EQ cmp _ _ ltLKR _ =
       let eqQK = cmpNatEqSound q k cmp
           missL = lookupRowNoneIf (stToList l) q (\x, el, eqX =>
@@ -2936,23 +2943,23 @@ public export
 0 stMarkFalseTrueIff : (k : Nat) -> (t : SumTree Bool) ->
                        fst (stMarkFalse k t) = (stLookup k t == Just True)
 stMarkFalseTrueIff _ STLeaf = Refl
-stMarkFalseTrueIff k (STNode k' v l r) with (compare k k') proof cmpK
+stMarkFalseTrueIff k (STNode k' v l r) with (compare k k')
   _ | LT with (stMarkFalse k l) proof hl
-    _ | (ch, l') = rewrite cmpK in replace {p = \p => fst p = (stLookup k l == Just True)} hl (stMarkFalseTrueIff k l)
-  _ | EQ = rewrite cmpK in case v of { True => Refl; False => Refl }
+    _ | (ch, l') = replace {p = \p => fst p = (stLookup k l == Just True)} hl (stMarkFalseTrueIff k l)
+  _ | EQ = case v of { True => Refl; False => Refl }
   _ | GT with (stMarkFalse k r) proof hr
-    _ | (ch, r') = rewrite cmpK in replace {p = \p => fst p = (stLookup k r == Just True)} hr (stMarkFalseTrueIff k r)
+    _ | (ch, r') = replace {p = \p => fst p = (stLookup k r == Just True)} hr (stMarkFalseTrueIff k r)
 
 public export
 0 stLookupMarkFalseSame : (k : Nat) -> (t : SumTree Bool) ->
                           stLookup k (snd (stMarkFalse k t)) = map (\_ => False) (stLookup k t)
 stLookupMarkFalseSame _ STLeaf = Refl
-stLookupMarkFalseSame k (STNode k' v l r) with (compare k k') proof cmpK
+stLookupMarkFalseSame k (STNode k' v l r) with (compare k k')
   _ | LT with (stMarkFalse k l) proof hl
-    _ | (ch, l') = rewrite cmpK in replace {p = \p => stLookup k (snd p) = map (\_ => False) (stLookup k l)} hl (stLookupMarkFalseSame k l)
-  _ | EQ = rewrite cmpK in case v of { True => Refl; False => Refl }
+    _ | (ch, l') = replace {p = \p => stLookup k (snd p) = map (\_ => False) (stLookup k l)} hl (stLookupMarkFalseSame k l)
+  _ | EQ = case v of { True => Refl; False => Refl }
   _ | GT with (stMarkFalse k r) proof hr
-    _ | (ch, r') = rewrite cmpK in replace {p = \p => stLookup k (snd p) = map (\_ => False) (stLookup k r)} hr (stLookupMarkFalseSame k r)
+    _ | (ch, r') = replace {p = \p => stLookup k (snd p) = map (\_ => False) (stLookup k r)} hr (stLookupMarkFalseSame k r)
 
 public export
 0 stLookupMarkFalseOther : (q, k : Nat) -> (Not (q = k)) -> (t : SumTree Bool) ->
@@ -2965,9 +2972,13 @@ stLookupMarkFalseOther q k neq (STNode k' v l r) with (compare k k') proof cmpK
       _ | EQ = Refl
       _ | GT = Refl
   _ | EQ with (compare q k') proof cmpQ
-    _ | LT = case v of { True => Refl; False => Refl }
+    _ | LT = case v of
+               True  => rewrite cmpQ in Refl
+               False => rewrite cmpQ in Refl
     _ | EQ = void (neq (trans (cmpNatEqSound q k' cmpQ) (sym (cmpNatEqSound k k' cmpK))))
-    _ | GT = case v of { True => Refl; False => Refl }
+    _ | GT = case v of
+               True  => rewrite cmpQ in Refl
+               False => rewrite cmpQ in Refl
   _ | GT with (stMarkFalse k r) proof hr
     _ | (_, r') with (compare q k')
       _ | LT = Refl
@@ -2983,20 +2994,19 @@ public export
                       isJust (stLookup q (addRevEdges sid ds rev)) = isJust (stLookup q rev)
 stLookupAddRevDom _ [] _ _ = Refl
 stLookupAddRevDom sid (d :: ds) rev q =
-  let step : isJust (stLookup q (stModify d (sid ::) rev)) = isJust (stLookup q rev)
-      step = case decNatEq' q d of
+  let step = case decNatEq' q d of
         Yes eq => rewrite eq in rewrite stLookupModifySame d (sid ::) rev in isJustMap (sid ::) (stLookup d rev)
         No neq => rewrite stLookupModifyOther q d neq (sid ::) rev in Refl
   in trans (stLookupAddRevDom sid ds (stModify d (sid ::) rev) q) step
 
 0 elemConsMapJust : (sid : Nat) -> (m : Maybe (List Nat)) -> isJust m = True ->
-                    elem sid (fromMaybe [] (map (sid ::) m)) = True
+                    elem sid (fromMaybe (the (List Nat) []) (map (sid ::) m)) = True
 elemConsMapJust _ Nothing h = absurd h
 elemConsMapJust sid (Just _) _ = rewrite natEqSelf sid in Refl
 
 0 elemConsKeep : (sid, x : Nat) -> (m : Maybe (List Nat)) ->
-                 elem sid (fromMaybe [] m) = True ->
-                 elem sid (fromMaybe [] (map (x ::) m)) = True
+                 elem sid (fromMaybe (the (List Nat) []) m) = True ->
+                 elem sid (fromMaybe (the (List Nat) []) (map (x ::) m)) = True
 elemConsKeep _ _ Nothing h = absurd h
 elemConsKeep sid x (Just ys) h with (sid == x)
   _ | True  = Refl
@@ -3005,24 +3015,23 @@ elemConsKeep sid x (Just ys) h with (sid == x)
 public export
 0 stLookupAddRevHit : (sid : Nat) -> (ds : List Nat) -> (rev : SumTree (List Nat)) ->
                       (d : Nat) -> elem d ds = True -> isJust (stLookup d rev) = True ->
-                      elem sid (fromMaybe [] (stLookup d (addRevEdges sid ds rev))) = True
+                      elem sid (fromMaybe (the (List Nat) []) (stLookup d (addRevEdges sid ds rev))) = True
 stLookupAddRevHit _ [] _ _ el _ = absurd el
 stLookupAddRevHit sid (x :: ds) rev d el dom with (d == x) proof eq
   _ | True =
     let eqDX = natEqSound d x eq
-        after : elem sid (fromMaybe [] (stLookup d (stModify x (sid ::) rev))) = True
         after = rewrite eqDX in rewrite stLookupModifySame x (sid ::) rev in
                 elemConsMapJust sid (stLookup x rev) (replace {p = \y => isJust (stLookup y rev) = True} eqDX dom)
     in goKeep ds (stModify x (sid ::) rev) after
     where
       goKeep : (ys : List Nat) -> (t : SumTree (List Nat)) ->
-               elem sid (fromMaybe [] (stLookup d t)) = True ->
-               elem sid (fromMaybe [] (stLookup d (addRevEdges sid ys t))) = True
+               elem sid (fromMaybe (the (List Nat) []) (stLookup d t)) = True ->
+               elem sid (fromMaybe (the (List Nat) []) (stLookup d (addRevEdges sid ys t))) = True
       goKeep [] _ h = h
       goKeep (y :: ys) t h = goKeep ys (stModify y (sid ::) t) $
         case decNatEq' d y of
           Yes eqY => rewrite eqY in rewrite stLookupModifySame y (sid ::) t in
-                     elemConsKeep sid sid (stLookup y t) (replace {p = \z => elem sid (fromMaybe [] (stLookup z t)) = True} eqY h)
+                     elemConsKeep sid sid (stLookup y t) (replace {p = \z => elem sid (fromMaybe (the (List Nat) []) (stLookup z t)) = True} eqY h)
           No neqY => rewrite stLookupModifyOther d y neqY (sid ::) t in h
   _ | False =
     let dom' = case decNatEq' d x of
@@ -3031,8 +3040,8 @@ stLookupAddRevHit sid (x :: ds) rev d el dom with (d == x) proof eq
     in stLookupAddRevHit sid ds (stModify x (sid ::) rev) d el dom'
 
 0 elemConsInv : (sid, p : Nat) -> (m : Maybe (List Nat)) ->
-                elem p (fromMaybe [] (map (sid ::) m)) = True ->
-                Either (elem p (fromMaybe [] m) = True) (p = sid)
+                elem p (fromMaybe (the (List Nat) []) (map (sid ::) m)) = True ->
+                Either (elem p (fromMaybe (the (List Nat) []) m) = True) (p = sid)
 elemConsInv _ _ Nothing h = absurd h
 elemConsInv sid p (Just ys) h with (p == sid) proof epEq
   _ | True  = Right (natEqSound p sid epEq)
@@ -3041,16 +3050,16 @@ elemConsInv sid p (Just ys) h with (p == sid) proof epEq
 public export
 0 stLookupAddRevFrom : (sid : Nat) -> (ds : List Nat) -> (rev : SumTree (List Nat)) ->
                        (u, p : Nat) ->
-                       elem p (fromMaybe [] (stLookup u (addRevEdges sid ds rev))) = True ->
-                       Either (elem p (fromMaybe [] (stLookup u rev)) = True) (p = sid, elem u ds = True)
+                       elem p (fromMaybe (the (List Nat) []) (stLookup u (addRevEdges sid ds rev))) = True ->
+                       Either (elem p (fromMaybe (the (List Nat) []) (stLookup u rev)) = True) (p = sid, elem u ds = True)
 stLookupAddRevFrom _ [] _ _ _ h = Left h
 stLookupAddRevFrom sid (d :: ds) rev u p h =
   case stLookupAddRevFrom sid ds (stModify d (sid ::) rev) u p h of
     Right (ep, el) => Right (ep, case u == d of { True => Refl; False => el })
     Left prev => case decNatEq' u d of
-      No ne => Left (replace {p = \m => elem p (fromMaybe [] m) = True} (stLookupModifyOther u d ne (sid ::) rev) prev)
+      No ne => Left (replace {p = \m => elem p (fromMaybe (the (List Nat) []) m) = True} (stLookupModifyOther u d ne (sid ::) rev) prev)
       Yes eqUD =>
-        let prev' = replace {p = \m => elem p (fromMaybe [] m) = True} (rewrite eqUD in stLookupModifySame d (sid ::) rev) prev
+        let prev' = replace {p = \m => elem p (fromMaybe (the (List Nat) []) m) = True} (rewrite eqUD in stLookupModifySame d (sid ::) rev) prev
         in case elemConsInv sid p (stLookup d rev) prev' of
              Right ep => Right (ep, rewrite eqUD in rewrite natEqSelf d in Refl)
              Left pr  => Left (rewrite eqUD in pr)
@@ -3145,9 +3154,21 @@ export
                             immutableTree t = finishImmutable (stSize (fromSorted (sortByKey ss)))
                                                 (initImmState (fromSorted (sortByKey ss)) (sortByKey ss))
                                                 (initImmutableBudget (fromSorted (sortByKey ss)) (sortByKey ss)))
-admittedImmutableParts (MkImmutableSumTable _ eq) with (checkStrictAsc (sortByKey ss)) proof asc
-  _ | Left _   = case eq of {}
-  _ | Right () = (asc ** case eq of Refl => Refl)
+admittedImmutableParts (MkImmutableSumTable _ eq) = aux (checkStrictAsc (sortByKey ss)) Refl eq
+  where
+    aux : (r : Either Nat ()) -> checkStrictAsc (sortByKey ss) = r ->
+          (case r of
+             Left d   => Left (ErrDuplicateSum (firstDupKey d ss))
+             Right () => Right (finishImmutable (stSize (fromSorted (sortByKey ss)))
+                                  (initImmState (fromSorted (sortByKey ss)) (sortByKey ss))
+                                  (initImmutableBudget (fromSorted (sortByKey ss)) (sortByKey ss)))) =
+          Right tbl ->
+          (asc : checkStrictAsc (sortByKey ss) = Right () **
+           tbl = finishImmutable (stSize (fromSorted (sortByKey ss)))
+                   (initImmState (fromSorted (sortByKey ss)) (sortByKey ss))
+                   (initImmutableBudget (fromSorted (sortByKey ss)) (sortByKey ss)))
+    aux (Left _) _ h = case h of {}
+    aux (Right ()) asc h = (asc ** case h of Refl => Refl)
 
 ||| What a module declares around its functions. A body is checked against
 ||| this alone, so no change to another function can undo the answer.
@@ -3255,6 +3276,20 @@ declare ph imports sums closures with (allowedInPhase ph OpLambda || isNil closu
       _ | Left err = Left err
       _ | Right () = Right (MkDeclarations (fillById (length sums) (map (\(sid, cs) => (sid, ranked (map ranked cs))) sums)) sums imm (ranked closures) imports)
 
+0 checkDeclaredRight : (ds : Declarations) -> (sums : List (Nat, List (List Ty))) -> (closures : ClosEnv) ->
+                      (ds' : Declarations) ->
+                      (case checkDeclaredDecls ds sums closures of
+                         Left err => Left err
+                         Right () => Right ds) = Right ds' ->
+                      ds' = ds
+checkDeclaredRight ds sums closures ds' eq = aux (checkDeclaredDecls ds sums closures) eq
+  where
+    aux : (r : Either VerifyError ()) ->
+          (case r of { Left err => Left err; Right () => Right ds }) = Right ds' ->
+          ds' = ds
+    aux (Left _) h = case h of {}
+    aux (Right ()) h = case h of Refl => Refl
+
 export
 0 declaredSumsEq : (0 ph : Phase) -> (0 imports : RustRegistry) -> (0 sums : List (Nat, List (List Ty))) ->
                    (0 closures : ClosEnv) -> (0 ds : Declarations) ->
@@ -3264,9 +3299,10 @@ declaredSumsEq ph imports sums closures ds eq
   _ | False = case eq of {}
   _ | True with (admitImmutableSums sums)
     _ | Left _ = case eq of {}
-    _ | Right imm with (checkDeclaredDecls (MkDeclarations (fillById (length sums) (map (\(sid, cs) => (sid, ranked (map ranked cs))) sums)) sums imm (ranked closures) imports) sums closures)
-      _ | Left _ = case eq of {}
-      _ | Right () = case eq of Refl => Refl
+    _ | Right imm =
+      cong declaredSums (checkDeclaredRight
+        (MkDeclarations (fillById (length sums) (map (\(sid, cs) => (sid, ranked (map ranked cs))) sums)) sums imm (ranked closures) imports)
+        sums closures ds eq)
 
 export
 checkRoots : (FnId -> Bool) -> List1 FnId -> Either VerifyError ()
