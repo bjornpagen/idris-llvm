@@ -31,34 +31,56 @@ bindableVar True env nm@(UN (Basic n))
          else []
 bindableVar _ _ _ = []
 
--- Identify lower case names in argument position, which we can bind later.
--- Don't go under case, let, or local bindings, or IAlternative.
---
--- arg: Is the current expression in argument position? (We don't want to implicitly
---      bind funtions.)
---
--- env: Local names in scope. We only want to bind free variables, so we need this.
---
--- Each name is bound as itself; binding it away from names the term already
--- binds makes new spellings, which findUniqueBindableNames does.
-export
-findBindableNames : (arg : Bool) -> (env : List Name) ->
-                    RawImp -> List (Name, Name)
+data ScanMode = ScanBind | ScanIBind
+
+0 BindOut : ScanMode -> Type
+BindOut ScanBind  = (Name, Name)
+BindOut ScanIBind = Name
+
+0 ScanCtx : ScanMode -> Type
+ScanCtx ScanBind  = (Bool, List Name)
+ScanCtx ScanIBind = ()
+
+argCtx : {m : ScanMode} -> Bool -> ScanCtx m -> ScanCtx m
+argCtx {m = ScanBind}  a (_, env) = (a, env)
+argCtx {m = ScanIBind} _ ()       = ()
+
+bindCtx : {m : ScanMode} -> Maybe Name -> ScanCtx m -> ScanCtx m
+bindCtx {m = ScanBind}  mn (_, env) = (True, maybe env (:: env) mn)
+bindCtx {m = ScanIBind} _  ()       = ()
+
+updTerm : IFieldUpdate -> RawImp
+updTerm (ISetField _ t)    = t
+updTerm (ISetFieldApp _ t) = t
 
 -- Helper to traverse the inside of a quoted expression, looking for unquotes
 findBindableNamesQuot : List Name -> RawImp ->
                         List (Name, Name)
 
-bindableIn : (arg : Bool) -> (env : List Name) -> List RawImp -> List (Name, Name)
-bindableIn arg env [] = []
-bindableIn arg env (t :: ts) = findBindableNames arg env t ++ bindableIn arg env ts
+collectScan : {m : ScanMode} -> ScanCtx m -> RawImp -> List (BindOut m)
+collectIn : {m : ScanMode} -> ScanCtx m -> List RawImp -> List (BindOut m)
+collectUpdated : {m : ScanMode} -> ScanCtx m -> List IFieldUpdate -> List (BindOut m)
 
-bindableUpdated : (env : List Name) -> List IFieldUpdate -> List (Name, Name)
-bindableUpdated env [] = []
-bindableUpdated env (ISetField _ t :: upds)
-    = findBindableNames True env t ++ bindableUpdated env upds
-bindableUpdated env (ISetFieldApp _ t :: upds)
-    = findBindableNames True env t ++ bindableUpdated env upds
+collectIn _ [] = []
+collectIn ctx (t :: ts) = collectScan ctx t ++ collectIn ctx ts
+
+collectUpdated _ [] = []
+collectUpdated ctx (u :: us) = collectScan (argCtx True ctx) (updTerm u) ++ collectUpdated ctx us
+
+-- Identify lower case names in argument position, which we can bind later.
+-- Don't go under case, let, or local bindings, or IAlternative.
+-- Each name is bound as itself; binding it away from names the term already
+-- binds makes new spellings, which findUniqueBindableNames does.
+export
+findBindableNames : (arg : Bool) -> (env : List Name) ->
+                    RawImp -> List (Name, Name)
+findBindableNames arg env = collectScan {m = ScanBind} (arg, env)
+
+-- Find the names in a type that affect the 'using' declarations (i.e.
+-- the ones that mean the declaration will be added).
+export
+findIBindVars : RawImp -> List Name
+findIBindVars = collectScan {m = ScanIBind} ()
 
 -- The terms of quoted declarations and clauses, searched for unquotes in
 -- the order the declarations list them. What an enclosing form's own terms
@@ -138,62 +160,48 @@ quotedDecl env (IBuiltin {}) = []
 
 quotedUpdates : List Name -> List IFieldUpdate -> List (Name, Name)
 quotedUpdates env [] = []
-quotedUpdates env (ISetField _ t :: upds) = findBindableNamesQuot env t ++ quotedUpdates env upds
-quotedUpdates env (ISetFieldApp _ t :: upds) = findBindableNamesQuot env t ++ quotedUpdates env upds
+quotedUpdates env (u :: upds) = findBindableNamesQuot env (updTerm u) ++ quotedUpdates env upds
 
-findBindableNames arg env (IVar fc nm) = bindableVar arg env nm
-findBindableNames arg env (IPi fc rig p mn aty retty)
-    = findBindableNames True env aty ++
-      findBindableNames True (maybe env (\n => n :: env) mn) retty
-findBindableNames arg env (ILam fc rig p mn aty sc)
-    = findBindableNames True env aty ++
-      findBindableNames True (maybe env (\n => n :: env) mn) sc
-findBindableNames arg env (IApp fc fn av)
-    = findBindableNames False env fn ++ findBindableNames True env av
-findBindableNames arg env (INamedApp fc fn n av)
-    = findBindableNames False env fn ++ findBindableNames True env av
-findBindableNames arg env (IAutoApp fc fn av)
-    = findBindableNames False env fn ++ findBindableNames True env av
-findBindableNames arg env (IWithApp fc fn av)
-    = findBindableNames False env fn ++ findBindableNames True env av
-findBindableNames arg env (IAs fc _ _ nm@(UN (Basic _)) pat)
-    = (nm, nm) :: findBindableNames arg env pat
-findBindableNames arg env (IAs fc _ _ n pat)
-    = findBindableNames arg env pat
-findBindableNames arg env (IMustUnify fc r pat)
-    = findBindableNames arg env pat
-findBindableNames arg env (IDelayed fc r t)
-    = findBindableNames arg env t
-findBindableNames arg env (IDelay fc t)
-    = findBindableNames arg env t
-findBindableNames arg env (IForce fc t)
-    = findBindableNames arg env t
-findBindableNames arg env (IQuote fc t)
-    = findBindableNamesQuot env t
-findBindableNames arg env (IQuoteDecl fc ds)
-    = quotedDecls env [] [] ds
-findBindableNames arg env (IAlternative fc u alts)
-    = bindableIn arg env alts
--- A name either reading would bind, each written part searched once, so
--- that a tuple nested to any depth costs one search of each part. What
--- each reading holds is read off the terms typeReading and valueReading
--- build: a pair's type former and constructor are variables in function
--- position, neither unit's name is lower case, holes hold no name,
--- and the parts stand in argument position in both readings, which hold
--- the same names of them. The dependent pair's value reading refers to its
--- name, and its type reading binds it over the second part: the names that
--- part gives with the name bound are those it gives without, but for the
--- name itself, which the value reading's reference gives. The names are
--- found in the order the readings give them first.
-findBindableNames arg env (ITypeOrValue fc (PairOf l r))
-    = findBindableNames True env l ++ findBindableNames True env r
-findBindableNames arg env (ITypeOrValue fc (DPairOf opFC nameFC n r))
-    = findBindableNames True (n :: env) r ++ bindableVar True env n
-findBindableNames arg env (IUpdate fc updates tm)
-    = findBindableNames True env tm ++ bindableUpdated env updates
+collectScan {m = ScanBind} (arg, env) (IVar _ nm) = bindableVar arg env nm
+collectScan {m = ScanIBind} () (IBindVar _ v) = [v]
+collectScan ctx (IPi _ _ _ mn aty retty)
+    = collectScan (argCtx True ctx) aty ++ collectScan (bindCtx mn ctx) retty
+collectScan ctx (ILam _ _ _ mn aty sc)
+    = collectScan (argCtx True ctx) aty ++ collectScan (bindCtx mn ctx) sc
+collectScan ctx (IApp _ fn av)
+    = collectScan (argCtx False ctx) fn ++ collectScan (argCtx True ctx) av
+collectScan ctx (INamedApp _ fn _ av)
+    = collectScan (argCtx False ctx) fn ++ collectScan (argCtx True ctx) av
+collectScan ctx (IAutoApp _ fn av)
+    = collectScan (argCtx False ctx) fn ++ collectScan (argCtx True ctx) av
+collectScan ctx (IWithApp _ fn av)
+    = collectScan (argCtx False ctx) fn ++ collectScan (argCtx True ctx) av
+collectScan {m = ScanBind} ctx (IAs _ _ _ nm@(UN (Basic _)) pat)
+    = (nm, nm) :: collectScan ctx pat
+collectScan {m = ScanIBind} ctx (IAs _ _ _ n pat)
+    = n :: collectScan ctx pat
+collectScan ctx (IAs _ _ _ _ pat)
+    = collectScan ctx pat
+collectScan {m = ScanBind} ctx (IMustUnify _ _ pat)
+    = collectScan ctx pat
+collectScan ctx (IDelayed _ _ t) = collectScan ctx t
+collectScan ctx (IDelay _ t) = collectScan ctx t
+collectScan ctx (IForce _ t) = collectScan ctx t
+collectScan {m = ScanBind} (_, env) (IQuote _ t) = findBindableNamesQuot env t
+collectScan {m = ScanBind} (_, env) (IQuoteDecl _ ds) = quotedDecls env [] [] ds
+collectScan ctx (IAlternative _ _ alts) = collectIn ctx alts
+-- A name either reading would bind, each written part searched once (see PairOf/DPairOf).
+collectScan ctx (ITypeOrValue _ (PairOf l r))
+    = collectScan (argCtx True ctx) l ++ collectScan (argCtx True ctx) r
+collectScan {m = ScanBind} (_, env) (ITypeOrValue _ (DPairOf _ _ n r))
+    = collectScan {m = ScanBind} (True, n :: env) r ++ bindableVar True env n
+collectScan {m = ScanIBind} () (ITypeOrValue _ (DPairOf _ _ _ r))
+    = collectScan {m = ScanIBind} () r
+collectScan ctx (IUpdate _ updates tm)
+    = collectScan (argCtx True ctx) tm ++ collectUpdated ctx updates
 -- We've skipped case, let and local - rather than guess where the
 -- name should be bound, leave it to the programmer
-findBindableNames arg env tm = []
+collectScan _ _ = []
 
 findBindableNamesQuot env (IPi fc x y z argTy retTy)
     = findBindableNamesQuot env argTy ++ findBindableNamesQuot env retTy
@@ -253,55 +261,6 @@ findBindableNamesQuot env (IQuote fc x) = []
 findBindableNamesQuot env (IQuoteName fc x) = []
 findBindableNamesQuot env (IQuoteDecl fc xs) = []
 findBindableNamesQuot env (IRunElab _ _) = []
-
--- Find the names in a type that affect the 'using' declarations (i.e.
--- the ones that mean the declaration will be added).
-export
-findIBindVars : RawImp -> List Name
-
-iBindVarsIn : List RawImp -> List Name
-iBindVarsIn [] = []
-iBindVarsIn (t :: ts) = findIBindVars t ++ iBindVarsIn ts
-
-iBindVarsUpdated : List IFieldUpdate -> List Name
-iBindVarsUpdated [] = []
-iBindVarsUpdated (ISetField _ t :: upds) = findIBindVars t ++ iBindVarsUpdated upds
-iBindVarsUpdated (ISetFieldApp _ t :: upds) = findIBindVars t ++ iBindVarsUpdated upds
-
-findIBindVars (IPi fc rig p mn aty retty)
-    = findIBindVars aty ++ findIBindVars retty
-findIBindVars (ILam fc rig p mn aty sc)
-    = findIBindVars aty ++ findIBindVars sc
-findIBindVars (IApp fc fn av)
-    = findIBindVars fn ++ findIBindVars av
-findIBindVars (INamedApp fc fn n av)
-    = findIBindVars fn ++ findIBindVars av
-findIBindVars (IAutoApp fc fn av)
-    = findIBindVars fn ++ findIBindVars av
-findIBindVars (IWithApp fc fn av)
-    = findIBindVars fn ++ findIBindVars av
-findIBindVars (IBindVar fc v)
-    = [v]
-findIBindVars (IAs fc _ _ n pat)
-    = n :: findIBindVars pat
-findIBindVars (IDelayed fc r t)
-    = findIBindVars t
-findIBindVars (IDelay fc t)
-    = findIBindVars t
-findIBindVars (IForce fc t)
-    = findIBindVars t
-findIBindVars (IAlternative fc u alts)
-    = iBindVarsIn alts
-findIBindVars (ITypeOrValue fc (PairOf l r))
-    = findIBindVars l ++ findIBindVars r
-findIBindVars (ITypeOrValue fc UnitOf) = []
-findIBindVars (ITypeOrValue fc (DPairOf _ _ _ r))
-    = findIBindVars r
-findIBindVars (IUpdate fc updates tm)
-    = findIBindVars tm ++ iBindVarsUpdated updates
--- We've skipped case, let and local - rather than guess where the
--- name should be bound, leave it to the programmer
-findIBindVars tm = []
 
 -- The names in scope in a clause: those its left-hand side binds, whether
 -- its variables are marked as bound yet or not, and those around it.

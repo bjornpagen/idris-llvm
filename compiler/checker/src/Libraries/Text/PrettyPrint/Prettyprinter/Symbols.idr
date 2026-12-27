@@ -18,12 +18,6 @@ export
 rparen : Doc ann
 rparen = pretty0 ')'
 
-langle : Doc ann
-langle = pretty0 '<'
-
-rangle : Doc ann
-rangle = pretty0 '>'
-
 export
 lbracket : Doc ann
 lbracket = pretty0 '['
@@ -31,12 +25,6 @@ lbracket = pretty0 '['
 export
 rbracket : Doc ann
 rbracket = pretty0 ']'
-
-lbrace : Doc ann
-lbrace = pretty0 '{'
-
-rbrace : Doc ann
-rbrace = pretty0 '}'
 
 export
 semi : Doc ann
@@ -84,7 +72,7 @@ parenthesise b = if b then parens else id
 
 export
 angles : Doc ann -> Doc ann
-angles = enclose langle rangle
+angles = enclose (pretty0 '<') (pretty0 '>')
 
 export
 brackets : {default lbracket ldelim : Doc ann} ->
@@ -94,4 +82,4 @@ brackets {ldelim, rdelim} = enclose ldelim rdelim
 
 export
 braces : Doc ann -> Doc ann
-braces = enclose lbrace rbrace
+braces = enclose (pretty0 '{') (pretty0 '}')
