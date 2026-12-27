@@ -255,10 +255,13 @@ writeBytes path contents = do
   Right () <- writeBufferToFile path b n | Left _ => issue ("cannot write " ++ path)
   pure True
 
-prepareOut : Driver -> ReplayMode -> Maybe (List Bits8) -> IO String
-prepareOut d Cold _         = let out = d.tmp ++ "/library.wasm" in ignore (removeFile out) $> out
-prepareOut d Warm (Just bs) = let out = d.tmp ++ "/library.wasm" in ignore (writeBytes out bs) $> out
-prepareOut d Warm Nothing   = pure (d.tmp ++ "/library.wasm")
+prepareOut : Driver -> ReplayMode -> Maybe (List Bits8) -> IO (Maybe String)
+prepareOut d Cold _         = let out = d.tmp ++ "/library.wasm" in ignore (removeFile out) $> Just out
+prepareOut d Warm (Just bs) = do
+  let out = d.tmp ++ "/library.wasm"
+  ok <- writeBytes out bs
+  pure (if ok then Just out else Nothing)
+prepareOut d Warm Nothing   = pure (Just (d.tmp ++ "/library.wasm"))
 
 flipByte : Nat -> List Bits8 -> List Bits8
 flipByte k bs = case splitAt k bs of
@@ -283,7 +286,7 @@ allM f (x :: xs) = do
 
 rejectReplay : Driver -> ReplayMode -> List String -> List Bits8 -> String -> List Bits8 -> IO Bool
 rejectReplay d mode srcArgs beforeWasm reqName contents = do
-  out <- prepareOut d mode (Just beforeWasm)
+  Just out <- prepareOut d mode (Just beforeWasm) | Nothing => pure False
   True <- writeBytes (d.tmp ++ "/" ++ reqName) contents | False => pure False
   Right res <- replayWith d srcArgs reqName | Left e => issue (snd (report e))
   msg <- text res.errors
@@ -297,7 +300,7 @@ rejectReplay d mode srcArgs beforeWasm reqName contents = do
 
 checkPositiveReplay : Driver -> ReplayMode -> List String -> String -> IO Bool
 checkPositiveReplay d mode srcArgs reqName = do
-  out <- prepareOut d mode Nothing
+  Just out <- prepareOut d mode Nothing | Nothing => pure False
   Right res <- replayWith d srcArgs reqName | Left e => issue (snd (report e))
   if res.status == 0 && !(exists out) then pure True
     else issue ("expected positive replay for " ++ reqName ++ ": " ++ !(diagnostic res))
@@ -317,9 +320,12 @@ checkSecondChunk d = do
   True <- pure (length bigImg > 65536) | False => issue "BigChunk request did not exceed 65536 bytes"
   bigWasm <- bytes (d.tmp ++ "/library.wasm")
   True <- checkPositiveReplay d Cold bigArgs "big.uir" | False => pure False
-  let flipped = [flipByte 65536 bigImg, flipByte (minus (length bigImg) 1) bigImg]
+  let mutated = [ flipByte 65536 bigImg
+                , flipByte (minus (length bigImg) 1) bigImg
+                , take (minus (length bigImg) 1) bigImg
+                , bigImg ++ [0] ]
   allM (\(m, bs) => rejectReplay d m bigArgs bigWasm "big-bad.uir" bs)
-    [(m, bs) | m <- [Cold, Warm], bs <- flipped]
+    [(m, bs) | m <- [Cold, Warm], bs <- mutated]
 
 envelope : Driver -> List String -> IO Bool
 envelope d admitArgs = do

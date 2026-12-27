@@ -114,14 +114,32 @@ claimModFns modIds seen locals (x :: xs) =
 shardDirectCallees : List FnGraph -> List FnId
 shardDirectCallees = concatMap (\g => catMaybes (map (\nd => map (.callee) (directCall nd)) g.nodes))
 
+releaseGroupShapeOk : ReleaseGroup -> Bool
+releaseGroupShapeOk g = case (g.releaseKind, g.members) of
+  (RelAcyclic,     [_])     => True
+  (RelSpine sid,   [si])    => si.sumId == sid
+  (RelStepped sid, si :: _) => si.sumId == sid
+  _                         => False
+
+claimReleaseSums : SortedSet Nat -> List ReleaseGroup -> Maybe (SortedSet Nat)
+claimReleaseSums seen [] = Just seen
+claimReleaseSums seen (g :: gs) =
+  if not (releaseGroupShapeOk g) then Nothing
+  else claimIds seen (map (.sumId) g.members) >>= flip claimReleaseSums gs
+  where
+    claimIds : SortedSet Nat -> List Nat -> Maybe (SortedSet Nat)
+    claimIds s [] = Just s
+    claimIds s (x :: xs) = if SS.contains x s then Nothing else claimIds (SS.insert x s) xs
+
 ||| Structural integrity check for an ordered CGU shard partition:
 ||| non-empty, indices strictly `0..n-1`, valid non-empty leaf roles, every entry
 ||| in `m.fns` without duplicates, `externCallees` exactly the distinct cross-shard
-||| direct callees of `fnEntries` in `m.fns`, and all `m.fns` covered.
+||| direct callees of `fnEntries` in `m.fns`, distinct shape-valid non-empty
+||| `releases`, and all `m.fns` covered.
 public export
 shardPlanValid : UIRModule -> List CguShard -> Bool
 shardPlanValid _ [] = False
-shardPlanValid m units = go (SS.fromList (map (.fnId) m.fns)) 0 (length units) SS.empty units
+shardPlanValid m units = go (SS.fromList (map (.fnId) m.fns)) 0 (length units) SS.empty SS.empty units
   where
     roleOk : Nat -> Nat -> ShardRole -> Bool
     roleOk _ 1 ShardSingle            = True
@@ -129,19 +147,19 @@ shardPlanValid m units = go (SS.fromList (map (.fnId) m.fns)) 0 (length units) S
     roleOk (S _) (S (S _)) ShardMultiLeaf = True
     roleOk _ _ _                      = False
 
-    go : SortedSet FnId -> Nat -> Nat -> SortedSet FnId -> List CguShard -> Bool
-    go _ _ _ seen [] = all (\fg => SS.contains fg.fnId seen) m.fns
-    go modIds idx totalCount seen (sh :: rest) =
-      case claimModFns modIds seen SS.empty (map (.fnId) sh.fnEntries) of
-        Nothing => False
-        Just (seen', locals) =>
+    go : SortedSet FnId -> Nat -> Nat -> SortedSet FnId -> SortedSet Nat -> List CguShard -> Bool
+    go _ _ _ seen _ [] = all (\fg => SS.contains fg.fnId seen) m.fns
+    go modIds idx totalCount seen relSeen (sh :: rest) =
+      case (claimModFns modIds seen SS.empty (map (.fnId) sh.fnEntries), claimReleaseSums relSeen sh.releases) of
+        (Just (seen', locals), Just relSeen') =>
           let needed = filter (\c => not (SS.contains c locals)) (shardDirectCallees sh.fnEntries)
           in sh.shardIdx == idx && roleOk idx totalCount sh.role
                && not (sh.role == ShardMultiLeaf && isNil sh.fnEntries && isNil sh.releases)
                && all (\c => SS.contains c modIds) needed
                && maybe False (\(_, declared) => all (\c => SS.contains c declared) needed)
                     (claimModFns (SS.fromList needed) locals SS.empty sh.externCallees)
-               && go modIds (S idx) totalCount seen' rest
+               && go modIds (S idx) totalCount seen' relSeen' rest
+        _ => False
 
 export
 data ShardPlan : (0 m : UIRModule) -> (0 lays : LayoutTable) -> Type where
