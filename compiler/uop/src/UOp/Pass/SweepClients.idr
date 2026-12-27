@@ -37,7 +37,7 @@ import UOp.Types
 emptyRel = MkAddrRel (\_, _ => Void)
 
 0 emptyEq : HeapEquiv emptyRel emptyHeap emptyHeap
-emptyEq = MkHeapEquiv (\v, _ => absurd v) (\v, _ => absurd v) Nil2 Refl Refl
+emptyEq = MkHeapEquiv (\v, _ => case v of {}) (\v, _ => case v of {}) Nil2 Refl Refl
                       (\v => case v of {}) (\_, eq => case eq of {}) (\_, eq => case eq of {})
 
 -- HQ 06:12 falsifier 1: constant True cannot be equated to False under any AddrRel.
@@ -101,8 +101,8 @@ parameters {0 hw : HwTarget} {0 imports : RustRegistry} (src : SourceGraph hw im
                       Revision src Nothing Nothing PhPostDefunc PhPostArrays mFake mFake
     inventedNoPulls idle = noArrayWork mFake idle
   failing "Mismatch between"
-    swappedRoots : {0 m : UIRModule} -> {0 swapped : List1 FnId} ->
-                   Revision src Nothing Nothing PhPostArrays PhPostArrays m m -> m.roots = swapped
+    0 swappedRoots : {0 m : UIRModule} -> {0 swapped : List1 FnId} ->
+                     Revision src Nothing Nothing PhPostArrays PhPostArrays m m -> m.roots = swapped
     swappedRoots r = revisionRoots r
   failing "Mismatch between"
     crossedLayouts : {0 layA, layB : LayoutTable} -> {0 mA, mB, mC : UIRModule} ->
@@ -731,11 +731,11 @@ promoNestedCertRun :
 promoNestedCertRun imports src = do
   lBefore <- mapFst show (checkLinked PhPostArrays imports SweepClients.promoNestedMod)
   Element after prf <- promoteFnFromOrder SweepClients.promoAllowed SweepClients.promoNestedFn [SweepClients.u9Id, SweepClients.u10Id]
-  let out = MkUIRModule SweepClients.promoNestedMod.roots SweepClients.promoNestedMod.nextFn SweepClients.promoSums [] [after]
   if after.nodes == SweepClients.promoNestedAfter.nodes
     then do
-      lAfter <- mapFst show (checkLinked PhPostArrays imports out)
-      Right (Element out (promoteStaticRevision {allowed = SweepClients.promoAllowed} lBefore lAfter Refl Refl Refl Refl promoNestedSumsOk (Cons2 prf Nil2)))
+      lAfter <- mapFst show (checkLinked PhPostArrays imports (MkUIRModule SweepClients.promoNestedMod.roots SweepClients.promoNestedMod.nextFn SweepClients.promoSums [] [after]))
+      Right (Element (MkUIRModule SweepClients.promoNestedMod.roots SweepClients.promoNestedMod.nextFn SweepClients.promoSums [] [after])
+                     (promoteStaticRevision {allowed = SweepClients.promoAllowed} lBefore lAfter Refl Refl Refl Refl promoNestedSumsOk (Cons2 prf Nil2)))
     else Left "promoted nodes did not match expected promoNestedAfter"
 
 -- Negative #0a: wrong order (`u10Id` before its dependency `u9Id`) rejected
@@ -833,11 +833,11 @@ promoCollideCertRun :
 promoCollideCertRun imports src = do
   lBefore <- mapFst show (checkLinked PhPostArrays imports SweepClients.promoCollideMod)
   Element after prf <- promoteFnFromOrder SweepClients.promoAllowed SweepClients.promoCollideFn [SweepClients.promoId0, SweepClients.promoId4096]
-  let out = MkUIRModule SweepClients.promoCollideMod.roots SweepClients.promoCollideMod.nextFn SweepClients.promoSums [] [after]
   if after.nodes == SweepClients.promoCollideAfter.nodes
     then do
-      lAfter <- mapFst show (checkLinked PhPostArrays imports out)
-      Right (Element out (promoteStaticRevision {allowed = SweepClients.promoAllowed} lBefore lAfter Refl Refl Refl Refl promoCollideSumsOk (Cons2 prf Nil2)))
+      lAfter <- mapFst show (checkLinked PhPostArrays imports (MkUIRModule SweepClients.promoCollideMod.roots SweepClients.promoCollideMod.nextFn SweepClients.promoSums [] [after]))
+      Right (Element (MkUIRModule SweepClients.promoCollideMod.roots SweepClients.promoCollideMod.nextFn SweepClients.promoSums [] [after])
+                     (promoteStaticRevision {allowed = SweepClients.promoAllowed} lBefore lAfter Refl Refl Refl Refl promoCollideSumsOk (Cons2 prf Nil2)))
     else Left "colliding 0/4096 promoted nodes did not match expected promoCollideAfter"
 
 failing "MkFnPromoProof is private"
@@ -867,7 +867,9 @@ promoUntouchedInOrderRejected (PromoFreshToStatic _ _ Refl _ _ eq) = case eq of 
      , dropVal VDUnshare (TSum 0 ** vS) hS = Right hS
      , dropVal VDUniqueDeep (TSum 0 ** vS) hS = Left (FaultDropStatic aOut)
      , hS.liveAllocCount = 0 )
-promoNestedEvalMatches = nestedConstPromoObs
+promoNestedEvalMatches with (decEqTy (TInt W64 Signed) (TInt W64 Signed))
+  _ | No no = void (no Refl)
+  _ | Yes Refl = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
 
 -- Negative #1a: dynamic BlockArg field rejected
 public export

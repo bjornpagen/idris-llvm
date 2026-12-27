@@ -5,6 +5,7 @@
 ||| classification, bounded iteration, and phase completion to `UOp.Pass.Sweep`.
 module UOp.Pass.ArraysFuse
 
+import Data.DPair
 import Data.List
 import Data.List.Elem
 import Data.List.Quantifiers
