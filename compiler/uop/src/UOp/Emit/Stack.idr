@@ -554,12 +554,16 @@ planStack src opts image order plan = runST (\s => do
             defs = libraryDefs lib
         Right rootFns <- lookupRootsST fns ids | Left e => pure (Left e)
         Right bound <- pure (verifyPostPassWireRoots ops rootFns) | Left e => pure (Left (WasmContract e))
-        Right _ <- pure (wasmRootPinnedSums m) | Left we => pure (Left (wasmClosureToCompileError we))
-        edges <- mapReverseST (\(op,fn) => do
-          adapter <- addRow rows next [Calls (invokeName op.id) 0 [(fn, RetainFrame)]]
-          pure (adapter, RetainFrame)) bound
-        _ <- addRow rows next [Calls "run" 0 edges]
-        pure (Right (Nothing, WireRoots contract bound defs))
+        -- Reuse the Wasm root closure computed once at layout selection (HQ 16:42 UTC).
+        case (lays.image, lays.wasmClosureErr) of
+          (_, Just we)              => pure (Left (wasmClosureToCompileError we))
+          (ProgramImage, Nothing)   => pure (Left WrongImage)
+          (LibraryImage _, Nothing) => do
+            edges <- mapReverseST (\(op,fn) => do
+              adapter <- addRow rows next [Calls (invokeName op.id) 0 [(fn, RetainFrame)]]
+              pure (adapter, RetainFrame)) bound
+            _ <- addRow rows next [Calls "run" 0 edges]
+            pure (Right (Nothing, WireRoots contract bound defs))
       buildEntry _ _ _ = pure (Left WrongUnits)
   Right (root, boundary) <- buildEntry src.product (sourceLibrary src) (codeUnits plan)
     | Left e => pure (Left e)

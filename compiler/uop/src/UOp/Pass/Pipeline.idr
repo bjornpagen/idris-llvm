@@ -46,6 +46,7 @@ data PipelineError
   | ErrArrays PullLookupError
   | ErrRewrite RewriteError
   | ErrStaticPromote StaticPromoteError
+  | ErrWasmRootClosure WasmRootClosureError
   | ErrLayoutPlan LayoutPlanError
   | ErrDirectResult DirectError
   | ErrFrames FrameError
@@ -68,6 +69,7 @@ Show PipelineError where
   show (ErrArrays e)           = "array fusion failed: " ++ show e
   show (ErrRewrite e)          = "rewrite pass failed: " ++ show e
   show (ErrStaticPromote e)    = "static promotion failed: " ++ show e
+  show (ErrWasmRootClosure e)  = "Wasm root closure failed: " ++ show e
   show (ErrLayoutPlan e)       = "cannot build layout plan: " ++ showLayoutPlanError e
   show (ErrDirectResult e)     = "cannot transfer constructed result: " ++ show e
   show (ErrFrames e)         = "cannot lower recursive frames: " ++ show e
@@ -213,6 +215,9 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
     ok <- mapFst (ErrVerifyStage "direct-results(PostArrays)") (checkLinked PhPostArrays imports ready)
     let tables = computeLayoutsWithNotes cfg ready hw
         layouts = fst tables
+    case layouts.wasmClosureErr of
+      Just err => Left (ErrWasmRootClosure err)
+      Nothing  => Right ()
     Element plan planExact <- recorded ErrLayoutPlan (buildLayoutPlan layouts)
     let 0 placed = crossLayout cfg layouts ok Refl
         0 preMem = compose (compose revPost (compose promoted routed)) placed

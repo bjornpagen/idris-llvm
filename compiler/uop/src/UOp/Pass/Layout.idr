@@ -648,20 +648,48 @@ public export findCtor : Nat -> SumLayoutInfo -> Maybe CtorLayout
 findCtor cid info = denseLookup cid info.ctorIdx
 
 public export
+data WasmRootClosureError
+  = WasmMissingRootFn FnId
+  | WasmMissingRootSum FnId Nat
+  | WasmMissingNestedSum Nat Nat
+  | WasmVisitOutOfBounds Nat
+
+public export
+Eq WasmRootClosureError where
+  WasmMissingRootFn a == WasmMissingRootFn b = a == b
+  WasmMissingRootSum f1 s1 == WasmMissingRootSum f2 s2 = f1 == f2 && s1 == s2
+  WasmMissingNestedSum c1 s1 == WasmMissingNestedSum c2 s2 = c1 == c2 && s1 == s2
+  WasmVisitOutOfBounds a == WasmVisitOutOfBounds b = a == b
+  _ == _ = False
+
+export
+Show WasmRootClosureError where
+  show (WasmMissingRootFn fid)    = "missing Wasm root function " ++ show fid
+  show (WasmMissingRootSum f sid) = "missing Wasm root sum " ++ show sid ++ " in fn " ++ show f
+  show (WasmMissingNestedSum c s) = "missing nested Wasm sum " ++ show s ++ " referenced by sum " ++ show c
+  show (WasmVisitOutOfBounds s)   = "Wasm root closure visit out of bounds at slot " ++ show s
+
+public export
 record LayoutTable where
   constructor MkLayoutTable
-  target   : HwTarget
-  sums     : List SumLayoutInfo
-  sumCount : Nat
-  0 covers : sumCount = length sums
-  sumIdx   : KeyIndex (Subset Nat (\i => LT i sumCount))
-  bySlot   : Vector sumCount SumLayoutInfo
+  target         : HwTarget
+  sums           : List SumLayoutInfo
+  sumCount       : Nat
+  0 covers       : sumCount = length sums
+  sumIdx         : KeyIndex (Subset Nat (\i => LT i sumCount))
+  bySlot         : Vector sumCount SumLayoutInfo
+  image          : ImageKind
+  wasmClosureErr : Maybe WasmRootClosureError
+
+public export
+mkLayoutTableForImage : ImageKind -> Maybe WasmRootClosureError -> HwTarget -> List SumLayoutInfo -> LayoutTable
+mkLayoutTableForImage img werr tgt xs =
+  MkLayoutTable tgt xs (length xs) Refl
+    (indexKeys xs (.sumId) (\i, inside, _ => Element i inside)) (Array.fromList xs) img werr
 
 public export
 mkLayoutTable : HwTarget -> List SumLayoutInfo -> LayoutTable
-mkLayoutTable tgt xs =
-  MkLayoutTable tgt xs (length xs) Refl
-    (indexKeys xs (.sumId) (\i, inside, _ => Element i inside)) (Array.fromList xs)
+mkLayoutTable tgt xs = mkLayoutTableForImage ProgramImage Nothing tgt xs
 
 export sumPosition : Nat -> (tbl : LayoutTable) -> Maybe (Subset Nat (\i => LT i (sumCount tbl)))
 sumPosition sid tbl = lookupKey sid tbl.sumIdx
@@ -1297,28 +1325,6 @@ foldMaxBytes : MaxAligned -> List CtorLayout -> MaxAligned
 foldMaxBytes acc [] = acc
 foldMaxBytes (MkMaxAligned b p) (cl :: rest) =
   foldMaxBytes (MkMaxAligned (maxOf b (ctorTotalBytes cl)) (maxOfAligned8 p (ctorTotalAligned8 cl))) rest
-
-public export
-data WasmRootClosureError
-  = WasmMissingRootFn FnId
-  | WasmMissingRootSum FnId Nat
-  | WasmMissingNestedSum Nat Nat
-  | WasmVisitOutOfBounds Nat
-
-public export
-Eq WasmRootClosureError where
-  WasmMissingRootFn a == WasmMissingRootFn b = a == b
-  WasmMissingRootSum f1 s1 == WasmMissingRootSum f2 s2 = f1 == f2 && s1 == s2
-  WasmMissingNestedSum c1 s1 == WasmMissingNestedSum c2 s2 = c1 == c2 && s1 == s2
-  WasmVisitOutOfBounds a == WasmVisitOutOfBounds b = a == b
-  _ == _ = False
-
-export
-Show WasmRootClosureError where
-  show (WasmMissingRootFn fid)    = "missing Wasm root function " ++ show fid
-  show (WasmMissingRootSum f sid) = "missing Wasm root sum " ++ show sid ++ " in fn " ++ show f
-  show (WasmMissingNestedSum c s) = "missing nested Wasm sum " ++ show s ++ " referenced by sum " ++ show c
-  show (WasmVisitOutOfBounds s)   = "Wasm root closure visit out of bounds at slot " ++ show s
 
 splitSumDeps : KeyIndex Nat -> List Nat -> (List Nat, Maybe Nat)
 splitSumDeps _ [] = ([], Nothing)
@@ -2028,23 +2034,29 @@ tyLeafCount sumLeaves isZero t =
 -- Pure classification separated from diagnostic note emission so
 -- `layoutsIgnoreNotes : fst (computeLayoutsWithNotes cfg m tgt) = computeLayouts m tgt`
 -- holds definitionally.
-classifyAllSums : UIRModule -> HwTarget -> (SM.SortedMap Nat SumRepr, SM.SortedMap Nat Bool)
-classifyAllSums mod tgt = runST (\s => do
+-- On `LibraryImage _` targeting `BackendWasm64`, resolves the transitive root
+-- closure once and returns `Left err` directly on any missing root/nested sum
+-- or out-of-bounds visit. `ProgramImage` never pins Wasm wire roots.
+classifyAllSumsForImage : ImageKind -> UIRModule -> HwTarget ->
+                          Either WasmRootClosureError (SM.SortedMap Nat SumRepr, SM.SortedMap Nat Bool)
+classifyAllSumsForImage img mod tgt = runST (\s => do
   (slots, arr, adj, missing, comps) <- orderedSumsST {s} mod.sums (concatMap (\fs => reverse (collectSumIdsList fs [])))
   let zero : SM.SortedMap Nat SumRepr -> Nat -> Bool
       zero rs sid = SM.lookup sid rs == Just SLZeroWord
   coarse <- foldListST (\rs => foldListST (\seen, i => do
     Just (sid, cs) <- readSTVec arr i | Nothing => pure seen
     pure (SM.insert sid (classifySumWith (zero seen) cs) seen)) rs) SM.empty comps
-  ifST (null comps) (pure (coarse, map sumHasHeapCell coarse)) $ do
-    let basePinned = collectPinnedInlineSums mod
-        isZero = zero coarse
-    pinned <- ifST (hwBackend tgt == BackendWasm64)
-                (do res <- resolveWasmRootClosureST mod slots arr adj missing
-                    pure $ case res of
-                      Right rootPinned => foldl (\m, k => SM.insert k () m) basePinned (SM.keys rootPinned)
-                      Left _           => foldl (\m, (sid, _) => SM.insert sid () m) basePinned mod.sums)
-                (pure basePinned)
+  let basePinned = collectPinnedInlineSums mod
+  pinnedRes <- case (img, hwBackend tgt) of
+    (LibraryImage _, BackendWasm64) => do
+      res <- resolveWasmRootClosureST mod slots arr adj missing
+      pure $ case res of
+        Right rootPinned => Right (foldl (\m, k => SM.insert k () m) basePinned (SM.keys rootPinned))
+        Left err         => Left err
+    _ => pure (Right basePinned)
+  Right pinned <- pure pinnedRes | Left err => pure (Left err)
+  ifST (null comps) (pure (Right (coarse, map sumHasHeapCell coarse))) $ do
+    let isZero = zero coarse
     chosen <- newSTRef {s} (the (SM.SortedMap Nat (SumRepr, Nat, Bool)) SM.empty)
     let choose : Nat -> (SumRepr, Nat, Bool) -> ST s ()
         choose sid c = modifySTRef chosen (SM.insert sid c)
@@ -2070,7 +2082,7 @@ classifyAllSums mod tgt = runST (\s => do
                       SLNullPtrOption _ _ _ _ => True
                       _ => False)))
     sums <- readSTRef chosen
-    pure (map fst sums, map (snd . snd) sums))
+    pure (Right (map fst sums, map (snd . snd) sums)))
   where
     nonZeroSlots : (Nat -> Bool) -> List Ty -> List (Nat, Ty)
     nonZeroSlots isZ fs = filter (not . isZeroWordTy isZ . snd) (indexFrom 0 fs)
@@ -2155,44 +2167,82 @@ classifyAllSums mod tgt = runST (\s => do
                    Nothing => option
                _ => option
 
-public export
-computeLayouts : UIRModule -> HwTarget -> LayoutTable
-computeLayouts mod tgt =
-  let (reprMap, rcMap) = classifyAllSums mod tgt
-      reprLookup = \sid => SM.lookup sid reprMap
+buildSumLayouts : UIRModule -> SM.SortedMap Nat SumRepr -> SM.SortedMap Nat Bool -> List SumLayoutInfo
+buildSumLayouts mod reprMap rcMap =
+  let reprLookup = \sid => SM.lookup sid reprMap
       isZero = \sid => reprLookup sid == Just SLZeroWord
       initMax = \sr => if sumHasHeapCell sr then MkMaxAligned cellHeaderBytes eightAligned8
                        else MkMaxAligned 0 zeroAligned8
-      sumList = map (\(sid, cs) =>
-        let sr = fromMaybe SLTagged (reprLookup sid)
-            rc = fromMaybe (sumHasHeapCell sr) (SM.lookup sid rcMap)
-            cls = buildCtorsWith isZero reprLookup sr 0 cs
-        in case foldMaxBytes (initMax sr) cls of
-             MkMaxAligned maxB maxP =>
-               MkSumLayoutInfo sid sr maxB rc
-                 (sumHasHeapCell sr && anyList (anyList (managedSlotWith (flip SM.lookup rcMap)) . ctorFields) cls)
-                 cls (denseFromKeyed (.ctorId) cls) (uniformBytes cls) maxP) mod.sums
-  in mkLayoutTable tgt sumList
+  in map (\(sid, cs) =>
+    let sr = fromMaybe SLTagged (reprLookup sid)
+        rc = fromMaybe (sumHasHeapCell sr) (SM.lookup sid rcMap)
+        cls = buildCtorsWith isZero reprLookup sr 0 cs
+    in case foldMaxBytes (initMax sr) cls of
+         MkMaxAligned maxB maxP =>
+           MkSumLayoutInfo sid sr maxB rc
+             (sumHasHeapCell sr && anyList (anyList (managedSlotWith (flip SM.lookup rcMap)) . ctorFields) cls)
+             cls (denseFromKeyed (.ctorId) cls) (uniformBytes cls) maxP) mod.sums
+
+coarseFallbackMaps : UIRModule -> (SM.SortedMap Nat SumRepr, SM.SortedMap Nat Bool)
+coarseFallbackMaps mod = runST (\s => do
+  (_, arr, _, _, comps) <- orderedSumsST {s} mod.sums (concatMap (\fs => reverse (collectSumIdsList fs [])))
+  let zero : SM.SortedMap Nat SumRepr -> Nat -> Bool
+      zero rs sid = SM.lookup sid rs == Just SLZeroWord
+  coarse <- foldListST (\rs => foldListST (\seen, i => do
+    Just (sid, cs) <- readSTVec arr i | Nothing => pure seen
+    pure (SM.insert sid (classifySumWith (zero seen) cs) seen)) rs) SM.empty comps
+  pure (coarse, map sumHasHeapCell coarse))
+
+emitLayoutNotes : OptNotesConfig -> LayoutTable -> List OptNote
+emitLayoutNotes noteCfg tbl = runST (\s => do
+  log <- newOptNoteLog {s} noteCfg
+  forEachST tbl.sums (\si =>
+    let nm = "sum#" ++ show si.sumId
+        out = case si.repr of
+          SLZeroWord => Just (OptApplied (AppLayoutUnboxed UnboxZeroWord))
+          SLPureEnum n => Just (OptApplied (AppLayoutUnboxed (UnboxPureEnum n)))
+          SLNullPtrOption _ _ _ _ => Just (OptApplied (AppLayoutUnboxed UnboxNullPtrOption))
+          SLBitPacked s w _ => Just (OptApplied (AppLayoutUnboxed (UnboxInlineProd (length s) (widthSizeAlign w).byteSize)))
+          SLInlineProd s sa => Just (OptApplied (AppLayoutUnboxed (UnboxInlineProd (length s) sa.byteSize)))
+          SLInlineOption _ _ s sa => Just (OptApplied (AppLayoutUnboxed (UnboxInlineOption (length s) sa.byteSize)))
+          SLInlineEither _ _ _ _ sa => Just (OptApplied (AppLayoutUnboxed (UnboxInlineEither sa.byteSize)))
+          SLScalarNiche _ _ _ _ w _ => Just (OptApplied (AppLayoutUnboxed (UnboxInlineOption 1 (widthSizeAlign w).byteSize)))
+          SLScalarEither _ _ _ _ _ w _ => Just (OptApplied (AppLayoutUnboxed (UnboxInlineEither (widthSizeAlign w).byteSize)))
+          _ => Nothing
+    in whenJustST out (emitOptNoteST log PassLayout nm (SubjSum si.sumId)))
+  readOptNotesST log)
+
+||| Image-indexed layout selection: returns `Left err` directly when a Wasm64
+||| `LibraryImage` fails root-closure resolution, excluding closure errors by
+||| construction from every returned `LayoutTable`.
+public export
+computeLayoutsForImage : ImageKind -> UIRModule -> HwTarget -> Either WasmRootClosureError LayoutTable
+computeLayoutsForImage img mod tgt = do
+  (reprMap, rcMap) <- classifyAllSumsForImage img mod tgt
+  Right (mkLayoutTableForImage img Nothing tgt (buildSumLayouts mod reprMap rcMap))
+
+public export
+computeLayoutsWithNotesForImage : ImageKind -> OptNotesConfig -> UIRModule -> HwTarget ->
+                                  Either WasmRootClosureError (LayoutTable, List OptNote)
+computeLayoutsWithNotesForImage img noteCfg mod tgt = do
+  tbl <- computeLayoutsForImage img mod tgt
+  Right (if not (optNotesEnabled noteCfg) then (tbl, []) else (tbl, emitLayoutNotes noteCfg tbl))
+
+public export
+computeLayouts : UIRModule -> HwTarget -> LayoutTable
+computeLayouts mod tgt =
+  let img = case hwBackend tgt of
+              BackendWasm64 => LibraryImage []
+              _             => ProgramImage
+  in case computeLayoutsForImage img mod tgt of
+       Right tbl => tbl
+       Left err  =>
+         let (reprMap, rcMap) = coarseFallbackMaps mod
+         in mkLayoutTableForImage img (Just err) tgt (buildSumLayouts mod reprMap rcMap)
 
 public export
 computeLayoutsWithNotes : OptNotesConfig -> UIRModule -> HwTarget -> (LayoutTable, List OptNote)
 computeLayoutsWithNotes noteCfg mod tgt =
   let tbl = computeLayouts mod tgt in
   if not (optNotesEnabled noteCfg) then (tbl, [])
-  else (tbl, runST (\s => do
-    log <- newOptNoteLog {s} noteCfg
-    forEachST tbl.sums (\si =>
-      let nm = "sum#" ++ show si.sumId
-          out = case si.repr of
-            SLZeroWord => Just (OptApplied (AppLayoutUnboxed UnboxZeroWord))
-            SLPureEnum n => Just (OptApplied (AppLayoutUnboxed (UnboxPureEnum n)))
-            SLNullPtrOption _ _ _ _ => Just (OptApplied (AppLayoutUnboxed UnboxNullPtrOption))
-            SLBitPacked s w _ => Just (OptApplied (AppLayoutUnboxed (UnboxInlineProd (length s) (widthSizeAlign w).byteSize)))
-            SLInlineProd s sa => Just (OptApplied (AppLayoutUnboxed (UnboxInlineProd (length s) sa.byteSize)))
-            SLInlineOption _ _ s sa => Just (OptApplied (AppLayoutUnboxed (UnboxInlineOption (length s) sa.byteSize)))
-            SLInlineEither _ _ _ _ sa => Just (OptApplied (AppLayoutUnboxed (UnboxInlineEither sa.byteSize)))
-            SLScalarNiche _ _ _ _ w _ => Just (OptApplied (AppLayoutUnboxed (UnboxInlineOption 1 (widthSizeAlign w).byteSize)))
-            SLScalarEither _ _ _ _ _ w _ => Just (OptApplied (AppLayoutUnboxed (UnboxInlineEither (widthSizeAlign w).byteSize)))
-            _ => Nothing
-      in whenJustST out (emitOptNoteST log PassLayout nm (SubjSum si.sumId)))
-    readOptNotesST log))
+  else (tbl, emitLayoutNotes noteCfg tbl)
