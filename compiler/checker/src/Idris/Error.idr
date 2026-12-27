@@ -346,7 +346,7 @@ ploc2 {excerpts = WithSource o} fc1 fc2 =
                   let firstRow = annotate FileCtxt (spaces (cast $ nsize + 2) <+> pipe)
                   source <- lines <$> getCurrentElabSource
                   let row = \r, e => fileCtxt (space <+> byShow (r + 1)) <++> align (vsep [fileCtxt pipe <++> maybe emptyDoc pretty0 (elemAt source r), e])
-                      carets = \gap, c1, c2 => spaces (cast gap) <+> error (pretty0 (replicate (c2 `minus` c1) '^'))
+                      carets = \gap, c1, c2 => spaces (cast gap) <+> error (pretty0 (String.replicate (c2 `minus` c1) '^'))
                       one = \r, c1, c2 => row r (fileCtxt pipe <++> carets c1 c1 c2)
                       block = \mid => vsep $ [emptyDoc, head, firstRow] ++ mid ++ [emptyDoc]
                   pure $ case (sr1 == er1, sr2 == er2, sr1 == sr2) of
