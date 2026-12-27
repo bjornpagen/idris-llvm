@@ -277,7 +277,7 @@ caseBlock {vars} rigc elabinfo fc nest env opts scr scrtm scrty caseRig alts exp
          est <- get EST
          fullImps <- getToBind fc (elabMode elabinfo)
                                (implicitMode elabinfo) env []
-         log "elab.case" 5 $ "Doing a case under unbound implicits " ++ show fullImps
+         log "elab.case" 5 $ "Doing a case under unbound implicits " ++ show (map fst fullImps)
 
          scrn <- genVarName (known Kscr)
          owner <- blockOwner (defining est)
