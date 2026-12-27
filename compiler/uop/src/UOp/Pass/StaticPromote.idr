@@ -4,15 +4,13 @@
 |||
 ||| Before ownership lowering, a worklist discovers closed constructors.
 ||| Only literals and other closed cells can supply a static field.
+||| Certification and the sealed `Revision` rule live in `UOp.Pass.Sweep`
+||| (A5 `#21`, `f8e6f539`).
 module UOp.Pass.StaticPromote
 
-import Data.Bits
 import Data.DPair
 import Data.List
-import Data.List.Elem
-import Data.List.Quantifiers
 import Data.Maybe
-import Decidable.Equality
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
@@ -22,6 +20,7 @@ import UOp.Pass
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Pass.Sweep
+import UOp.Proofs.Eval
 
 %hide Prelude.(>>)
 %default total
@@ -67,391 +66,42 @@ closedSumsST dependencies env fns = do
     Left _ => \_ => pure False
     Right denied => \sid => maybe (pure False) (\i => map not (memberVisited denied i)) (lookupKey sid keys)
 
--- ---------------------------------------------------------------------------
--- Pure O(1)-bucket radix trie with erased membership & lookup soundness
--- ---------------------------------------------------------------------------
-
-private
-data PTrie : (depth : Nat) -> Type -> Type -> Type where
-  PTEmpty : PTrie d k v
-  PTLeaf  : List (k, v) -> PTrie 0 k v
-  PTNode  : PTrie d k v -> PTrie d k v -> PTrie (S d) k v
-
-private
-lookupAssoc : DecEq k => k -> List (k, v) -> Maybe v
-lookupAssoc _ [] = Nothing
-lookupAssoc k ((k', v) :: rest) = case decEq k k' of
-  Yes _ => Just v
-  No _  => lookupAssoc k rest
-
-private
-0 lookupAssocSelf : DecEq k => (k : k) -> (v : v) -> (xs : List (k, v)) ->
-                    lookupAssoc k ((k, v) :: xs) = Just v
-lookupAssocSelf k v xs with (decEq k k)
-  _ | Yes _  = Refl
-  _ | No neq = void (neq Refl)
-
-private
-0 lookupAssocOther : DecEq k => (j, k : k) -> (v : v) -> (xs : List (k, v)) ->
-                     Not (j = k) -> lookupAssoc j ((k, v) :: xs) = lookupAssoc j xs
-lookupAssocOther j k v xs neq with (decEq j k)
-  _ | Yes eq = void (neq eq)
-  _ | No _   = Refl
-
-private
-ptGetAt : (Key k, DecEq k) => (d : Nat) -> Bits32 -> k -> PTrie d k v -> Maybe v
-ptGetAt _ _ _ PTEmpty = Nothing
-ptGetAt Z _ k (PTLeaf xs) = lookupAssoc k xs
-ptGetAt (S d) b k (PTNode l r) with ((b .&. 1) /= 0)
-  _ | True  = ptGetAt d (shiftR b 1) k r
-  _ | False = ptGetAt d (shiftR b 1) k l
-
-private
-ptGet : (Key k, DecEq k) => k -> PTrie 12 k v -> Maybe v
-ptGet k t = ptGetAt 12 (cast (slot k)) k t
-
-private
-ptPutAt : (Key k, DecEq k) => (d : Nat) -> Bits32 -> k -> v -> PTrie d k v -> PTrie d k v
-ptPutAt Z _ k v PTEmpty = PTLeaf [(k, v)]
-ptPutAt (S d) b k v PTEmpty with ((b .&. 1) /= 0)
-  _ | True  = PTNode PTEmpty (ptPutAt d (shiftR b 1) k v PTEmpty)
-  _ | False = PTNode (ptPutAt d (shiftR b 1) k v PTEmpty) PTEmpty
-ptPutAt Z _ k v (PTLeaf xs) = PTLeaf ((k, v) :: xs)
-ptPutAt (S d) b k v (PTNode l r) with ((b .&. 1) /= 0)
-  _ | True  = PTNode l (ptPutAt d (shiftR b 1) k v r)
-  _ | False = PTNode (ptPutAt d (shiftR b 1) k v l) r
-
-private
-ptPut : (Key k, DecEq k) => k -> v -> PTrie 12 k v -> PTrie 12 k v
-ptPut k v t = ptPutAt 12 (cast (slot k)) k v t
-
-private
-0 ptGetAtSelf : (Key k, DecEq k) => (d : Nat) -> (b : Bits32) -> (k : k) -> (v : v) -> (t : PTrie d k v) ->
-                ptGetAt d b k (ptPutAt d b k v t) = Just v
-ptGetAtSelf Z _ k v PTEmpty = lookupAssocSelf k v []
-ptGetAtSelf Z _ k v (PTLeaf xs) = lookupAssocSelf k v xs
-ptGetAtSelf (S d) b k v PTEmpty with ((b .&. 1) /= 0)
-  _ | True  = ptGetAtSelf d (shiftR b 1) k v PTEmpty
-  _ | False = ptGetAtSelf d (shiftR b 1) k v PTEmpty
-ptGetAtSelf (S d) b k v (PTNode l r) with ((b .&. 1) /= 0)
-  _ | True  = ptGetAtSelf d (shiftR b 1) k v r
-  _ | False = ptGetAtSelf d (shiftR b 1) k v l
-
-private
-0 ptGetAtOther : (Key k, DecEq k) => (d : Nat) -> (bj, bk : Bits32) -> (j, k : k) -> (v : v) -> (t : PTrie d k v) ->
-                 Not (j = k) -> ptGetAt d bj j (ptPutAt d bk k v t) = ptGetAt d bj j t
-ptGetAtOther Z _ _ j k v PTEmpty neq = lookupAssocOther j k v [] neq
-ptGetAtOther Z _ _ j k v (PTLeaf xs) neq = lookupAssocOther j k v xs neq
-ptGetAtOther (S d) bj bk j k v PTEmpty neq with ((bk .&. 1) /= 0) | ((bj .&. 1) /= 0)
-  _ | True  | True  = ptGetAtOther d (shiftR bj 1) (shiftR bk 1) j k v PTEmpty neq
-  _ | True  | False = Refl
-  _ | False | True  = Refl
-  _ | False | False = ptGetAtOther d (shiftR bj 1) (shiftR bk 1) j k v PTEmpty neq
-ptGetAtOther (S d) bj bk j k v (PTNode l r) neq with ((bk .&. 1) /= 0) | ((bj .&. 1) /= 0)
-  _ | True  | True  = ptGetAtOther d (shiftR bj 1) (shiftR bk 1) j k v r neq
-  _ | True  | False = Refl
-  _ | False | True  = Refl
-  _ | False | False = ptGetAtOther d (shiftR bj 1) (shiftR bk 1) j k v l neq
-
-private
-record KeySet (k : Type) (0 xs : List k) where
-  constructor MkKeySet
-  trie : PTrie 12 k ()
-  0 sound    : (Key k, DecEq k) => (x : k) -> ptGet x trie = Just () -> Elem x xs
-  0 complete : (Key k, DecEq k) => (x : k) -> Elem x xs -> ptGet x trie = Just ()
-
-private
-emptyKeySet : KeySet k []
-emptyKeySet = MkKeySet PTEmpty (\_, eq => absurd eq) (\_, el => absurd el)
-
-private
-insertKeySet : (Key k, DecEq k) => (x : k) -> KeySet k xs -> KeySet k (x :: xs)
-insertKeySet x ks = MkKeySet
-  (ptPut x () ks.trie)
-  (\j, eq => case decEq j x of
-    Yes Refl => Here
-    No neq =>
-      let 0 oldEq = trans (sym (ptGetAtOther 12 (cast (slot j)) (cast (slot x)) j x () ks.trie neq)) eq
-      in There (ks.sound j oldEq))
-  (\j, el => case el of
-    Here => ptGetAtSelf 12 (cast (slot x)) x () ks.trie
-    There el' => case decEq j x of
-      Yes Refl => ptGetAtSelf 12 (cast (slot x)) x () ks.trie
-      No neq => trans (ptGetAtOther 12 (cast (slot j)) (cast (slot x)) j x () ks.trie neq) (ks.complete j el'))
-
-private
-0 keySetNotElem : (Key k, DecEq k) => (x : k) -> (ks : KeySet k xs) ->
-                  ptGet x ks.trie = Nothing -> Not (Elem x xs)
-keySetNotElem x ks eq el = absurd (trans (sym eq) (ks.complete x el))
-
-private
-0 keySetElem : (Key k, DecEq k) => (x : k) -> (ks : KeySet k xs) ->
-               ptGet x ks.trie = Just () -> Elem x xs
-keySetElem x ks eq = ks.sound x eq
-
--- ---------------------------------------------------------------------------
--- Constructive certification helpers (zero axioms, zero second graph replay)
--- ---------------------------------------------------------------------------
-
-private
-checkSumAllowed : {0 allowed : List Nat} -> (allowedSet : KeySet Nat allowed) ->
-                  (ds : List Nat) -> Maybe (0 _ : All (\d => Elem d allowed) ds)
-checkSumAllowed _ [] = Just []
-checkSumAllowed allowedSet (d :: ds) with (ptGet d allowedSet.trie) proof eq
-  _ | Nothing = Nothing
-  _ | Just () = do
-    Just rest <- pure (checkSumAllowed allowedSet ds) | Nothing => Nothing
-    Just (keySetElem d allowedSet eq :: rest)
-
-private
-checkOneSumDeps : {0 env : TypeEnv} -> {0 allowed : List Nat} ->
-                  (allowedSet : KeySet Nat allowed) ->
-                  (sm : SumMeta) -> (0 inEnv : Elem sm env.sums) ->
-                  (sid : Nat) -> (0 eqId : sm.sumId = sid) ->
-                  Maybe (0 _ : SumPromoClosed env allowed sid)
-checkOneSumDeps allowedSet sm inEnv sid eqId with (promotionDependencies sm) proof depEq
-  _ | Nothing = Nothing
-  _ | Just deps = do
-    Just allOk <- pure (checkSumAllowed allowedSet deps) | Nothing => Nothing
-    Just (MkSumPromoClosed sm inEnv eqId deps depEq allOk)
-
-private
-checkAllowedSums : {0 env : TypeEnv} -> {0 allowed : List Nat} ->
-                   (metaMap : PTrie 12 Nat (sm : SumMeta ** 0 _ : Elem sm env.sums)) ->
-                   (allowedSet : KeySet Nat allowed) ->
-                   (sids : List Nat) -> Maybe (0 _ : All (SumPromoClosed env allowed) sids)
-checkAllowedSums _ _ [] = Just []
-checkAllowedSums metaMap allowedSet (sid :: sids) = do
-  Just (sm ** inEnv) <- pure (ptGet sid metaMap) | Nothing => Nothing
-  Yes eqId <- pure (decNat sm.sumId sid) | No _ => Nothing
-  Just okHead <- pure (checkOneSumDeps allowedSet sm inEnv sid eqId) | Nothing => Nothing
-  Just okRest <- pure (checkAllowedSums metaMap allowedSet sids) | Nothing => Nothing
-  Just (okHead :: okRest)
-
-private
-checkUniqueArg : {0 allowed : List Nat} -> (allowedSet : KeySet Nat allowed) ->
-                 (arg : BlockArg) ->
-                 Maybe (0 _ : (sid : Nat) -> argPromisedUniqueSum arg = Just sid -> Not (Elem sid allowed))
-checkUniqueArg allowedSet arg with (argPromisedUniqueSum arg) proof eq
-  _ | Nothing = Just (\_, eq' => absurd (trans (sym eq) eq'))
-  _ | Just sid with (ptGet sid allowedSet.trie) proof getEq
-    _ | Just () = Nothing
-    _ | Nothing = Just (\sid', eq' =>
-        let 0 same : sid = sid'
-            same = justInjective (trans (sym eq) eq')
-        in replace {p = \s => Not (Elem s allowed)} same (keySetNotElem sid allowedSet getEq))
-
-private
-checkNoUniqueArgs : {0 allowed : List Nat} -> (allowedSet : KeySet Nat allowed) ->
-                    (args : List BlockArg) ->
-                    Maybe (0 _ : All (\a => (sid : Nat) -> argPromisedUniqueSum a = Just sid -> Not (Elem sid allowed)) args)
-checkNoUniqueArgs _ [] = Just []
-checkNoUniqueArgs allowedSet (a :: as) = do
-  Just okHead <- pure (checkUniqueArg allowedSet a) | Nothing => Nothing
-  Just okRest <- pure (checkNoUniqueArgs allowedSet as) | Nothing => Nothing
-  Just (okHead :: okRest)
-
-private
-checkNoUniqueRegions : {0 allowed : List Nat} -> (allowedSet : KeySet Nat allowed) ->
-                       (rs : List RegionNode) ->
-                       Maybe (0 _ : All (\r => All (\a => (sid : Nat) -> argPromisedUniqueSum a = Just sid -> Not (Elem sid allowed)) r.args) rs)
-checkNoUniqueRegions _ [] = Just []
-checkNoUniqueRegions allowedSet (r :: rs) = do
-  Just okHead <- pure (checkNoUniqueArgs allowedSet r.args) | Nothing => Nothing
-  Just okRest <- pure (checkNoUniqueRegions allowedSet rs) | Nothing => Nothing
-  Just (okHead :: okRest)
-
-private
-checkNoUniqueFn : {0 allowed : List Nat} -> (allowedSet : KeySet Nat allowed) ->
-                  (f : FnGraph) -> Maybe (0 _ : FnNoUniquePromoted allowed f)
-checkNoUniqueFn allowedSet f with (isUniqueIdentityFn f) proof eq
-  _ | True  = Just (UniqueIdExempt eq)
-  _ | False = map NoPromotedUniqueArg (checkNoUniqueRegions allowedSet f.regions)
-
-private
-checkNoUniqueFns : {0 allowed : List Nat} -> (allowedSet : KeySet Nat allowed) ->
-                   (fns : List FnGraph) -> Maybe (0 _ : All (FnNoUniquePromoted allowed) fns)
-checkNoUniqueFns _ [] = Just []
-checkNoUniqueFns allowedSet (fg :: fgs) = do
-  Just okHead <- pure (checkNoUniqueFn allowedSet fg) | Nothing => Nothing
-  Just okRest <- pure (checkNoUniqueFns allowedSet fgs) | Nothing => Nothing
-  Just (okHead :: okRest)
-
-private
-indexSumMetas : (sms : List SumMeta) -> PTrie 12 Nat (sm : SumMeta ** 0 _ : Elem sm sms)
-indexSumMetas [] = PTEmpty
-indexSumMetas (sm :: sms) =
-  let rest = indexSumMetas sms
-  in ptPut sm.sumId (sm ** Here) (mapTrie (\x => (x.fst ** There x.snd)) rest)
-  where
-    mapTrie : {0 d : Nat} -> (a -> b) -> PTrie d k a -> PTrie d k b
-    mapTrie _ PTEmpty = PTEmpty
-    mapTrie f (PTLeaf xs) = PTLeaf (map (\(k, v) => (k, f v)) xs)
-    mapTrie f (PTNode l r) = PTNode (mapTrie f l) (mapTrie f r)
-
-private
-indexFgNodes : (xs : List UOpNode) -> PTrie 12 UOpId (nd : UOpNode ** 0 _ : Elem nd xs)
-indexFgNodes [] = PTEmpty
-indexFgNodes (nd :: ns) =
-  let rest = indexFgNodes ns
-  in ptPut nd.nodeId (nd ** Here) (mapTrie (\x => (x.fst ** There x.snd)) rest)
-  where
-    mapTrie : {0 d : Nat} -> (a -> b) -> PTrie d k a -> PTrie d k b
-    mapTrie _ PTEmpty = PTEmpty
-    mapTrie f (PTLeaf xs) = PTLeaf (map (\(k, v) => (k, f v)) xs)
-    mapTrie f (PTNode l r) = PTNode (mapTrie f l) (mapTrie f r)
-
-private
-collectAllowedST : (Nat -> ST s Bool) -> List SumMeta ->
-                   ST s (allowed : List Nat ** KeySet Nat allowed)
-collectAllowedST eligible [] = pure ([] ** emptyKeySet)
-collectAllowedST eligible (sm :: sms) = do
-  (rest ** ks) <- collectAllowedST eligible sms
-  ok <- eligible sm.sumId
-  if not ok then pure (rest ** ks)
-  else case ptGet sm.sumId ks.trie of
-    Just () => pure (rest ** ks)
-    Nothing => pure (sm.sumId :: rest ** insertKeySet sm.sumId ks)
-
-private
-certifyClosedSums : (env : TypeEnv) -> (fns : List FnGraph) -> (Nat -> ST s Bool) ->
-                    ST s (Maybe (allowed : List Nat ** (KeySet Nat allowed, 0 _ : ClosedPromotableSums env fns allowed)))
-certifyClosedSums env fns eligible = do
-  (allowed ** allowedSet) <- collectAllowedST eligible env.sums
-  let metaMap = indexSumMetas env.sums
-  pure $ case (checkAllowedSums metaMap allowedSet allowed, checkNoUniqueFns allowedSet fns) of
-    (Just closedOk, Just noUniqOk) => Just (allowed ** (allowedSet, MkClosedPromotableSums closedOk noUniqOk))
-    _ => Nothing
-
-private
-decEqOpCon : (o : Op) -> Maybe (o = OpCon)
-decEqOpCon OpCon = Just Refl
-decEqOpCon _     = Nothing
-
-private
-checkImmortalNode : {0 fgNodes : List UOpNode} -> {0 seen : List UOpId} ->
-                    (srcNd : UOpNode) -> (0 inFg : Elem srcNd fgNodes) ->
-                    (w : UOpId) -> (0 eqId : srcNd.nodeId = w) ->
-                    Maybe (0 _ : PromoOpProof fgNodes seen w)
-checkImmortalNode srcNd inFg w eqId with (isImmortalVal srcNd) proof imm
-  _ | True  = Just (PromoOpImmortal srcNd inFg eqId imm)
-  _ | False = Nothing
-
-private
-checkOneOp : {0 fgNodes : List UOpNode} -> {0 seen : List UOpId} ->
-             (nodeMap : PTrie 12 UOpId (nd : UOpNode ** 0 _ : Elem nd fgNodes)) ->
-             (seenSet : KeySet UOpId seen) ->
-             (w : UOpId) -> Maybe (0 _ : PromoOpProof fgNodes seen w)
-checkOneOp nodeMap seenSet w with (ptGet w seenSet.trie) proof eq
-  _ | Just () = Just (PromoOpEarlier (keySetElem w seenSet eq))
-  _ | Nothing = case ptGet w nodeMap of
-      Nothing => Nothing
-      Just (srcNd ** inFg) => case decEq srcNd.nodeId w of
-        No _ => Nothing
-        Yes eqId => checkImmortalNode srcNd inFg w eqId
-
-private
-certifyOps : {0 fgNodes : List UOpNode} -> {0 seen : List UOpId} ->
-             (nodeMap : PTrie 12 UOpId (nd : UOpNode ** 0 _ : Elem nd fgNodes)) ->
-             (seenSet : KeySet UOpId seen) ->
-             (xs : List UOpId) -> Maybe (0 _ : All (PromoOpProof fgNodes seen) xs)
-certifyOps _ _ [] = Just []
-certifyOps nodeMap seenSet (v :: vs) = do
-  Just opOk <- pure (checkOneOp nodeMap seenSet v) | Nothing => Nothing
-  Just rest <- pure (certifyOps nodeMap seenSet vs) | Nothing => Nothing
-  Just (opOk :: rest)
-
-private
-checkStepNode : {0 fgNodes : List UOpNode} -> {0 allowed : List Nat} -> {0 seen : List UOpId} ->
-                (nodeMap : PTrie 12 UOpId (nd : UOpNode ** 0 _ : Elem nd fgNodes)) ->
-                (allowedSet : KeySet Nat allowed) ->
-                (seenSet : KeySet UOpId seen) ->
-                (u : UOpId) -> (0 notSeen : Not (Elem u seen)) ->
-                (nd : UOpNode) -> (0 inFg : Elem nd fgNodes) -> (0 eqId : nd.nodeId = u) ->
-                Maybe (0 _ : PromotionStep fgNodes allowed seen u)
-checkStepNode nodeMap allowedSet seenSet u notSeen nd inFg eqId with (nd.instr) proof instrEq
-  _ | InstCon sid cid FreshCell with (ptGet sid allowedSet.trie) proof sumEq
-    _ | Just () =
-      case (decEqTy nd.ty (TSum sid), decEqOpCon nd.op, certifyOps nodeMap seenSet nd.src) of
-        (Yes isSumTy, Just isConOp, Just opsOk) =>
-          Just (MkPromotionStep nd sid cid inFg eqId notSeen instrEq isSumTy isConOp
-                  (keySetElem sid allowedSet sumEq) opsOk)
-        _ => Nothing
-    _ | Nothing = Nothing
-  _ | _ = Nothing
-
-private
-certifyChain : {0 fgNodes : List UOpNode} -> {0 allowed : List Nat} -> {0 seen : List UOpId} ->
-               (nodeMap : PTrie 12 UOpId (nd : UOpNode ** 0 _ : Elem nd fgNodes)) ->
-               (allowedSet : KeySet Nat allowed) ->
-               (seenSet : KeySet UOpId seen) ->
-               (order : List UOpId) ->
-               Maybe (KeySet UOpId order, 0 _ : PromotionChain fgNodes allowed seen order)
-certifyChain _ _ _ [] = Just (emptyKeySet, PromoNil)
-certifyChain nodeMap allowedSet seenSet (u :: us) with (ptGet u seenSet.trie) proof notEq
-  _ | Just () = Nothing
-  _ | Nothing = case ptGet u nodeMap of
-      Nothing => Nothing
-      Just (nd ** inFg) => case decEq nd.nodeId u of
-        No _ => Nothing
-        Yes eqId => do
-          Just step <- pure (checkStepNode nodeMap allowedSet seenSet u (keySetNotElem u seenSet notEq) nd inFg eqId)
-            | Nothing => Nothing
-          Just (promRest, chainRest) <- pure (certifyChain nodeMap allowedSet (insertKeySet u seenSet) us)
-            | Nothing => Nothing
-          Just (insertKeySet u promRest, PromoCons step chainRest)
-
-private
-matchOneNode : {0 allowed : List Nat} -> {0 promoted : List UOpId} ->
-               {0 bs, as : List UOpNode} ->
-               (allowedSet : KeySet Nat allowed) ->
-               (promSet : KeySet UOpId promoted) ->
-               (b : UOpNode) ->
-               (asLive : List UOpNode) -> {0 eqAs : asLive = as} ->
-               (0 rest : PromotedNodesMatch allowed promoted bs as) ->
-               (out : List UOpNode ** 0 _ : PromotedNodesMatch allowed promoted (b :: bs) out)
-matchOneNode allowedSet promSet b asLive {eqAs = Refl} rest with (b.instr) proof bInstr
-  _ | InstCon sid cid FreshCell with (ptGet b.nodeId promSet.trie) proof pEq
-    _ | Just () with (ptGet sid allowedSet.trie) proof sEq
-      _ | Just () with (decEqTy b.ty (TSum sid))
-        _ | Yes bTy =
-          let a = (mkStmtNode b.nodeId (TSum sid) b.home b.src (InstCon sid cid StaticCell)).node
-          in (a :: asLive ** FlipToStatic (keySetElem b.nodeId promSet pEq)
-                                          (keySetElem sid allowedSet sEq)
-                                          bInstr bTy Refl (sym bTy) Refl Refl Refl rest)
-        _ | No _ = (b :: asLive ** KeepPromoNode Refl rest)
-      _ | Nothing = (b :: asLive ** KeepPromoNode Refl rest)
-    _ | Nothing = (b :: asLive ** KeepPromoNode Refl rest)
-  _ | _ = (b :: asLive ** KeepPromoNode Refl rest)
-
-private
-buildMatchedNodes : {0 allowed : List Nat} -> {0 promoted : List UOpId} ->
-                    (allowedSet : KeySet Nat allowed) ->
-                    (promSet : KeySet UOpId promoted) ->
-                    (bs : List UOpNode) ->
-                    (as : List UOpNode ** 0 _ : PromotedNodesMatch allowed promoted bs as)
-buildMatchedNodes _ _ [] = ([] ** PromoMatchNil)
-buildMatchedNodes allowedSet promSet (b :: bs) =
-  let (as ** rest) = buildMatchedNodes allowedSet promSet bs
-  in matchOneNode allowedSet promSet b as {eqAs = Refl} rest
-
-private
-certifyFnPromotion : {0 env : TypeEnv} -> {0 fns : List FnGraph} -> {0 allowed : List Nat} ->
-                     (allowedSet : KeySet Nat allowed) ->
-                     (0 closedOk : ClosedPromotableSums env fns allowed) ->
-                     (fg : FnGraph) -> (order : List UOpId) ->
-                     Maybe (Subset FnGraph (StaticPromoteFnWitness env fns fg))
-certifyFnPromotion allowedSet closedOk fg order = do
-  let nodeMap = indexFgNodes fg.nodes
-  Just (promSet, chainOk) <- pure (certifyChain nodeMap allowedSet emptyKeySet order) | Nothing => Nothing
-  let (afterNodes ** matchedOk) = buildMatchedNodes allowedSet promSet fg.nodes
-      after = { nodes := afterNodes } fg
-      0 w = MkStaticPromoteFnWitness allowed order closedOk chainOk matchedOk Refl Refl Refl Refl Refl
-  Just (Element after w)
-
 private
 hasFreshCon : FnGraph -> Bool
 hasFreshCon fg = any (\n => case n.instr of InstCon _ _ FreshCell => True; _ => False) fg.nodes
+
+private
+collectAllowedST : (Nat -> ST s Bool) -> List (Nat, List (List Ty)) -> ST s (NatMap ())
+collectAllowedST eligible = foldListST (\tbl, (sid, _) => do
+  ok <- eligible sid
+  pure (if ok then nmInsert sid () tbl else tbl)) NLeaf
+
+private
+0 revAll2 : {0 r : a -> b -> Type} -> {0 xs, xAcc : List a} -> {0 ys, yAcc : List b} ->
+            All2 r xs ys -> All2 r xAcc yAcc ->
+            All2 r (reverseOnto xAcc xs) (reverseOnto yAcc ys)
+revAll2 Nil2 acc = acc
+revAll2 (Cons2 p ps) acc = revAll2 ps (Cons2 p acc)
+
+private
+0 revOntoApp : (acc, xs : List a) -> reverseOnto acc xs = reverseOnto [] xs ++ acc
+revOntoApp acc [] = Refl
+revOntoApp acc (x :: xs) =
+  trans (revOntoApp (x :: acc) xs)
+        (trans (sym (appendAssociative (reverseOnto [] xs) [x] acc))
+               (cong (++ acc) (sym (revOntoApp [x] xs))))
+
+private
+0 revRevAux : (xs, acc : List a) -> reverse (reverseOnto acc xs) = reverse acc ++ xs
+revRevAux [] acc = sym (appendNilRightNeutral (reverse acc))
+revRevAux (x :: xs) acc =
+  trans (revRevAux xs (x :: acc))
+        (trans (cong (++ xs) (revOntoApp [x] acc))
+               (appendAssociative (reverse acc) [x] xs))
+
+private
+0 revRev : (xs : List a) -> reverse (reverse xs) = xs
+revRev xs = revRevAux xs []
 
 -- Only a fresh constructor can become static. A reference to a static
 -- literal by itself does not require a worklist.
@@ -496,6 +146,37 @@ promoteFnST eligible fg = do
       ord <- toListSTVec orderVec
       pure (if isNil ord then Nothing else Just ord)
 
+private
+promoteFnsST : (Nat -> ST s Bool) -> (allowed : NatMap ()) -> (fns : List FnGraph) ->
+               ST s (Either VerifyError (outFns : List FnGraph ** (Nat, 0 _ : All2 (FnPromoProof allowed) fns outFns)))
+promoteFnsST eligible allowed fns = go fns [] [] 0 Nil2 Refl
+  where
+    go : (rest, fAcc, aAcc : List FnGraph) -> Nat ->
+         (0 revOk : All2 (FnPromoProof allowed) fAcc aAcc) ->
+         (0 eqFns : reverseOnto fAcc rest = reverse fns) ->
+         ST s (Either VerifyError (outFns : List FnGraph ** (Nat, 0 _ : All2 (FnPromoProof allowed) fns outFns)))
+    go [] fAcc aAcc count revOk eqFns =
+      let outFns = reverse aAcc
+          0 fnsOk : All2 (FnPromoProof allowed) fns outFns
+          fnsOk = replace {p = \xs => All2 (FnPromoProof allowed) xs outFns}
+                          (trans (cong reverse eqFns) (revRev fns))
+                          (revAll2 revOk Nil2)
+      in pure (Right (outFns ** (count, fnsOk)))
+    go (fg :: rest) fAcc aAcc count revOk eqFns =
+      if not (hasFreshCon fg)
+        then go rest (fg :: fAcc) (fg :: aAcc) count (Cons2 (fnPromoRefl fg) revOk) eqFns
+        else do
+          Just ord <- promoteFnST eligible fg
+            | Nothing => go rest (fg :: fAcc) (fg :: aAcc) count (Cons2 (fnPromoRefl fg) revOk) eqFns
+          case promoteFnFromOrder allowed fg ord of
+            Left _ =>
+              let badId = case ord of
+                    (u :: _) => u
+                    []       => fst (allot emptyBound)
+              in pure (Left (ErrInFunction fg.fnName (ErrPhaseViolation PhPostArrays OpCon badId)))
+            Right (Element afterFg fnOk) =>
+              go rest (fg :: fAcc) (afterFg :: aAcc) (count + length ord) (Cons2 fnOk revOk) eqFns
+
 export
 data Promotion : (0 imports : RustRegistry) -> (0 input : UIRModule) -> Type where
   StaticCells : (out : UIRModule) -> (0 ok : LinkedProof PhPostArrays imports out) ->
@@ -517,35 +198,21 @@ runStaticPromotion : (imports : RustRegistry) -> (0 src : SourceGraph hw imports
                      Either VerifyError (Change {a=Promotion imports m} src Nothing Nothing PhPostArrays PhPostArrays m (.promoted))
 runStaticPromotion imports src job linked = takeInput job (\(Given input) => do
     let env = moduleTypeEnvOf input
-        (mCompleted, tally, certErr) = runST (\s => do
+        res = runST (\s => do
           eligible <- closedSumsST {s} promotionDependencies env input.fns
-          Just (allowed ** (allowedSet, closedOk)) <- certifyClosedSums env input.fns eligible
-            | Nothing => pure (Nothing, 0, Just (ErrDuplicateSum 0))
-          cnt <- newSTRef (the Nat 0)
-          err <- newSTRef (the (Maybe VerifyError) Nothing)
-          done <- sweep {stable = \_ => ()} {task = \_ => ()} src Nothing PhPostArrays input linked
-                    (\fg => pure (if hasFreshCon fg then Run () else Reuse ()))
-                    (\fg, () => do
-                      Just ord <- promoteFnST eligible fg | Nothing => pure keep
-                      case certifyFnPromotion allowedSet closedOk fg ord of
-                        Nothing => do
-                          let badId = case ord of
-                                (u :: _) => u
-                                []       => fst (allot emptyBound)
-                          writeSTRef err (Just (ErrInFunction fg.fnName (ErrPhaseViolation PhPostArrays OpCon badId)))
-                          pure keep
-                        Just (Element after witness) => do
-                          modifySTRef cnt (+ length ord)
-                          pure (promoteStaticEdit after witness))
-                    (\_ => pure ())
-          pure (Just done, !(readSTRef cnt), !(readSTRef err)))
-    case (certErr, mCompleted) of
-      (Just err, _) => Left err
-      (Nothing, Nothing) => Left (ErrDuplicateSum 0)
-      (Nothing, Just completed) =>
+          allowed <- collectAllowedST eligible input.sums
+          Just (Element () sumsOk) <- pure (checkClosedPromoSums input allowed)
+            | Nothing => pure (Left (ErrDuplicateSum 0))
+          Right (afterFns ** (tally, fnsOk)) <- promoteFnsST eligible allowed input.fns
+            | Left err => pure (Left err)
+          pure (Right (allowed ** afterFns ** (tally, sumsOk, fnsOk))))
+    case res of
+      Left err => Left err
+      Right (allowed ** afterFns ** (tally, sumsOk, fnsOk)) =>
         if tally == 0
           then Right (Revised (StaticCells input linked 0) (unchanged linked))
           else do
-            let out = output completed
+            let out = MkUIRModule input.roots input.nextFn input.sums input.closures afterFns
             ok <- checkLinked PhPostArrays imports out
-            Right (Revised (StaticCells out ok tally) (evidence completed)))
+            let 0 rev = promoteStaticRevision linked ok Refl Refl Refl Refl sumsOk fnsOk
+            Right (Revised (StaticCells out ok tally) rev))
