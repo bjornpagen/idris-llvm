@@ -1136,7 +1136,7 @@ tkFromOk TileCpuRegBlock      = Refl
 
 tileKindInj : (x, y : ContractionTileKind) -> tkCode x = tkCode y -> x = y
 tileKindInj x y eq =
-  let j : Just x = Just y
+  let j : (Just x = Just y)
       j = trans (sym (tkFromOk x)) (trans (cong tkFrom eq) (tkFromOk y))
   in case j of Refl => Refl
 
