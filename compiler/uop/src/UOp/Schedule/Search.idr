@@ -20,18 +20,6 @@ import UOp.Types
 
 %default total
 
-||| Checked 32-bit coordinate bound guarding Metal uint32 indexing against wraparound.
-public export
-coord32Max : Nat
-coord32Max = 4294967295
-
-public export
-coord32ProductSafe : (m, n, ld : Nat) -> Bool
-coord32ProductSafe m n ld =
-  m <= coord32Max && n <= coord32Max && ld <= coord32Max
-  && (cast {to = Integer} m) * (cast {to = Integer} ld) <= cast coord32Max
-  && (cast {to = Integer} n) * (cast {to = Integer} ld) <= cast coord32Max
-
 ||| chunk * width + lane must cover the vocabulary and fit signed i64 (<= INT64_MAX).
 export
 chunkPadding : (count, width, cols : Integer) -> Maybe Nat
@@ -856,25 +844,21 @@ parseSeededContraction fg =
 
     -- Shared narrowing unwrapper for single-product and GeGLU stores.
     unwrapNarrowStore : SearchCtx -> RegionId -> Maybe (UOpId, Ty) -> UOpId -> Either ContractionReject (UOpId, Ty)
-    unwrapNarrowStore ctx rnId expected stValId = case expected of
-      Just (coreId, coreTy) =>
-        if stValId == coreId then Right (coreId, coreTy)
-        else case SM.lookup stValId ctx.nm of
-          Just nd =>
-            if nd.home == rnId && nd.instr == InstCast CastNumNarrow && nd.src == [coreId]
-               && coreTy == TF32 && (nd.ty == TF16 || nd.ty == TBF16)
-              then Right (coreId, nd.ty)
-              else Left (RejectNarrow stValId)
-          Nothing => Left RejectNoOutputStore
-      Nothing => case SM.lookup stValId ctx.nm of
-        Nothing => Left RejectNoOutputStore
-        Just nd =>
-          if nd.ty == TF32 then Right (stValId, TF32)
-          else if nd.home == rnId && nd.instr == InstCast CastNumNarrow && (nd.ty == TF16 || nd.ty == TBF16) then
-            case nd.src of
-              [innerCore] => Right (innerCore, nd.ty)
-              _           => Left (RejectNarrow stValId)
-          else Left (RejectNarrow stValId)
+    unwrapNarrowStore ctx rnId expected stValId =
+      let isNarrow = \nd => nd.home == rnId && nd.instr == InstCast CastNumNarrow && (nd.ty == TF16 || nd.ty == TBF16)
+      in case (expected, SM.lookup stValId ctx.nm) of
+           (Just (coreId, coreTy), _) =>
+             if stValId == coreId then Right (coreId, coreTy)
+             else case SM.lookup stValId ctx.nm of
+               Just nd => if isNarrow nd && nd.src == [coreId] && coreTy == TF32 then Right (coreId, nd.ty)
+                          else Left (RejectNarrow stValId)
+               Nothing => Left RejectNoOutputStore
+           (Nothing, Nothing) => Left RejectNoOutputStore
+           (Nothing, Just nd) =>
+             if nd.ty == TF32 then Right (stValId, TF32)
+             else case (isNarrow nd, nd.src) of
+               (True, [innerCore]) => Right (innerCore, nd.ty)
+               _                   => Left (RejectNarrow stValId)
 
     resolveRowOff : RegionNode -> Maybe UOpId -> Maybe UOpId -> Either ContractionReject (Maybe Nat)
     resolveRowOff _ Nothing Nothing = Right Nothing
@@ -1121,8 +1105,7 @@ parseSeededContraction fg =
 
     validOf : SearchCtx -> RegionNode -> UOpId -> ChunkReduceHdr -> List UOpId -> Either ContractionReject ParsedValid
     validOf ctx root pChunk hdr conds =
-      maybe (Left (RejectMask hdr.retValId)) Right
-            (parseValidConjuncts ctx root hdr.bodyRgn.rgnId pChunk hdr.chunkExt hdr.colP conds)
+      req (RejectMask hdr.retValId) (parseValidConjuncts ctx root hdr.bodyRgn.rgnId pChunk hdr.chunkExt hdr.colP conds)
 
     rhsStrideCheck : SearchCtx -> VerifiedProdBody -> UOpId -> Bool
     rhsStrideCheck ctx prod nExt = case prod.rhsStorage of
@@ -1180,12 +1163,12 @@ parseSeededContraction fg =
             (, zId) <$> validOf ctx root pChunk hdrMax flat
           checkSum = \hdr => verifyChunkBody ctx root mp pChunk hdr (isZeroF hdr.bodyRgn.rgnId) $ \flat, expId => do
             pv <- validOf ctx root pChunk hdr flat
-            let Just zCand = matchExpZMinusMax ctx hdr.bodyRgn.rgnId rMaxNd.nodeId expId | Nothing => Left (RejectStatistic expId)
-            let Just zId = optNeg hdr pv zCand | Nothing => Left (RejectMask hdr.retValId)
+            zCand <- req (RejectStatistic expId) (matchExpZMinusMax ctx hdr.bodyRgn.rgnId rMaxNd.nodeId expId)
+            zId <- req (RejectMask hdr.retValId) (optNeg hdr pv zCand)
             Right (pv, zId)
           checkW = \hdr => verifyChunkBody ctx root mp pChunk hdr (isZeroF hdr.bodyRgn.rgnId) $ \flat, mulId => do
             pv <- validOf ctx root pChunk hdr flat
-            let Just (mA, mB) = homeBin ctx hdr.bodyRgn.rgnId TF32 AluFMul mulId | Nothing => Left (RejectStatistic mulId)
+            (mA, mB) <- req (RejectStatistic mulId) (homeBin ctx hdr.bodyRgn.rgnId TF32 AluFMul mulId)
             let matchExpArmZ = \armId => do
                   eCore <- unwrapOptValid ctx root hdr.bodyRgn.rgnId pChunk hdr.chunkExt hdr.colP (isZeroF hdr.bodyRgn.rgnId) pv armId
                   matchExpZMinusMax ctx hdr.bodyRgn.rgnId rMaxNd.nodeId eCore
@@ -1193,7 +1176,7 @@ parseSeededContraction fg =
                   z1 <- matchExpArmZ eSide >>= optNeg hdr pv
                   z2 <- matchDiffFromMax False ctx hdr.bodyRgn.rgnId rMaxNd.nodeId dSide >>= optNeg hdr pv
                   guard (z1 == z2) $> z1
-            let Just zId = pairComm tryOrd mA mB | Nothing => Left (RejectStatistic mulId)
+            zId <- req (RejectStatistic mulId) (pairComm tryOrd mA mB)
             Right (pv, zId)
       pMax <- checkMax
       ((rSumPos, hdrSum, pSum), (rWPos, hdrW, pW)) <-
@@ -1204,15 +1187,14 @@ parseSeededContraction fg =
                  (Left err, _)        => Left err
                  (_, Left err)        => Left err
       pArg <- verifyChunkBody ctx root mp pChunk hdrArg (isMaxI32 hdrArg.bodyRgn.rgnId) $ \flat, truncId => do
-        let Just (zCand, remConds) = extractEqMax rMaxNd.nodeId hdrArg.bodyRgn.rgnId [] flat
-              | Nothing => Left (RejectMask hdrArg.retValId)
+        (zCand, remConds) <- req (RejectMask hdrArg.retValId) (extractEqMax rMaxNd.nodeId hdrArg.bodyRgn.rgnId [] flat)
         pv <- validOf ctx root pChunk hdrArg remConds
-        let Just tNd = SM.lookup truncId ctx.nm | Nothing => Left (RejectStatistic truncId)
+        tNd <- req (RejectStatistic truncId) (SM.lookup truncId ctx.nm)
         let (InstCast CastTrunc, [colArg]) = (tNd.instr, tNd.src) | _ => Left (RejectStatistic truncId)
         when (tNd.ty /= TInt W32 Signed || not (isDescOf ctx hdrArg.bodyRgn.rgnId tNd.home)
               || isNothing (stage1Column ctx hdrArg.bodyRgn.rgnId pChunk hdrArg.chunkExt hdrArg.colP pv.colId pv.vExt colArg))
              (Left (RejectStatistic truncId))
-        let Just zId = optNeg hdrArg pv zCand | Nothing => Left (RejectMask zCand)
+        zId <- req (RejectMask zCand) (optNeg hdrArg pv zCand)
         Right (pv, zId)
       when (not (rMaxPos < rSumPos && rMaxPos < rWPos && rMaxPos < rArgPos)) (Left RejectChunkOrder)
       when (not (sameParsedLogit ctx.nm pMax pSum && sameParsedLogit ctx.nm pMax pW && sameParsedLogit ctx.nm pMax pArg)) (Left RejectLogits)
@@ -1339,8 +1321,8 @@ parseSeededContraction fg =
           Right (productDesc mExt nExt gateB Nothing outSlot outAff.strideId outTy (FormGateUpGeGlu upOffNode)
                    (meetFpContract gateB.fpContract upB.fpContract), 0)
 
-        [s0, s1, s2, s3, s4, s5, s6, s7] =>
-          map (, 0) (parseOnlineVocabStage1 ctx root rM rN mExt nExt mp np [s0, s1, s2, s3, s4, s5, s6, s7])
+        ss@[_, _, _, _, _, _, _, _] =>
+          map (, 0) (parseOnlineVocabStage1 ctx root rM rN mExt nExt mp np ss)
 
         _ => case find (\sid => maybe False (\nd => nd.op == OpLoad || nd.op == OpArrayIndex) (SM.lookup sid ctx.nm)) rN.stmts
                   >>= (\sid => SM.lookup sid ctx.nm) of

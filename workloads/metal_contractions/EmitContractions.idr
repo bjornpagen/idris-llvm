@@ -502,43 +502,44 @@ softmaxRows redFl ports pX pO pR pC scale afterMax = do
   closeRows ports pR.argId i (rMax.ref :: (extra ++ [rSum.ref,loop]))
     [maxBody,sumBody,MkRegionNode write (Just row) RgnRangeBody [c.indexArg] [] [ld3,st] ret]
 
-||| Reassociation permits a group to share the row and its writeback.
-||| An FMA permission alone preserves the original serial order.
-mkSoftmaxFn : String -> FpContract -> FnGraph
-mkSoftmaxFn nm redFl =
-  let fArr  = TLArray 1 TF32
-  in buildFnGraph nm TUnit $ do
-       pX     <- blockParam fArr Borrow
-       pO     <- blockParam fArr Unique
-       pR     <- blockParam i64T Borrow
-       (pCArg, pC) <- typedParam i64T Borrow
-       softmaxRows redFl [pX,pO,pR,pCArg] pX pO pR pC (\_,x => pure x) (\_,_,_ => pure [])
+emitExpShift : RegionId -> UOpId -> UOpId -> BuildM UOpId
+emitExpShift r x m = do
+  df <- emitAlu AluFSub TF32 r [x, m]
+  emitAlu AluExp TF32 r [df]
 
-||| Both folds and the final column loop use the temperature parameter.
-mkSoftmaxTempFn : String -> FpContract -> FnGraph
-mkSoftmaxTempFn nm redFl =
-  let fArr  = TLArray 1 TF32
-  in buildFnGraph nm TUnit $ do
-       pX       <- blockParam fArr Borrow
-       pO       <- blockParam fArr Unique
-       pR       <- blockParam i64T Borrow
-       (pCArg, pC) <- typedParam i64T Borrow
-       pInvTemp <- blockParam TF32 Borrow
-       softmaxRows redFl [pX,pO,pR,pCArg,pInvTemp] pX pO pR pC
-         (\r,x => aluValue AluFMul TF32 r [x.ref,pInvTemp.argId]) (\_,_,_ => pure [])
+emitLseAndEnt : RegionId -> UOpId -> UOpId -> UOpId -> BuildM (UOpId, UOpId)
+emitLseAndEnt r rMax rSum rW = do
+  logSum <- emitAlu AluLog TF32 r [rSum]
+  lse    <- emitAlu AluFAdd TF32 r [rMax, logSum]
+  wDiv   <- emitAlu AluFDiv TF32 r [rW, rSum]
+  ent    <- emitAlu AluFAdd TF32 r [logSum, wDiv]
+  pure (lse, ent)
 
-||| The intervening store must execute before the second reduction.
-mkSoftmaxAuxStoreFn : String -> FpContract -> FnGraph
-mkSoftmaxAuxStoreFn nm redFl =
-  let fArr  = TLArray 1 TF32
+||| All softmax variants share one row kernel; reassociation allows a group to
+||| share the row and its writeback while FMA-only preserves serial order.
+mkSoftmaxVariantFn : String -> SoftmaxVariant -> FpContract -> FnGraph
+mkSoftmaxVariantFn nm variant redFl =
+  let fArr = TLArray 1 TF32
   in buildFnGraph nm TUnit $ do
-       pX      <- blockParam fArr Borrow
-       pO      <- blockParam fArr Unique
-       pRowMax <- blockParam fArr Unique
-       pR      <- blockParam i64T Borrow
-       (pCArg, pC) <- typedParam i64T Borrow
-       softmaxRows redFl [pX,pO,pRowMax,pR,pCArg] pX pO pR pC
-         (\_,x => pure x) (\r,i,x => pure <$> emitStore r pRowMax.argId i x)
+       pX <- blockParam fArr Borrow
+       pO <- blockParam fArr Unique
+       case variant of
+         SoftmaxTempReassocApprox => do
+           pR <- blockParam i64T Borrow
+           (pCArg, pC) <- typedParam i64T Borrow
+           pInvTemp <- blockParam TF32 Borrow
+           softmaxRows redFl [pX,pO,pR,pCArg,pInvTemp] pX pO pR pC
+             (\r,x => aluValue AluFMul TF32 r [x.ref,pInvTemp.argId]) (\_,_,_ => pure [])
+         SoftmaxAuxStoreReassocApprox => do
+           pRowMax <- blockParam fArr Unique
+           pR <- blockParam i64T Borrow
+           (pCArg, pC) <- typedParam i64T Borrow
+           softmaxRows redFl [pX,pO,pRowMax,pR,pCArg] pX pO pR pC
+             (\_,x => pure x) (\r,i,x => pure <$> emitStore r pRowMax.argId i x)
+         _ => do
+           pR <- blockParam i64T Borrow
+           (pCArg, pC) <- typedParam i64T Borrow
+           softmaxRows redFl [pX,pO,pR,pCArg] pX pO pR pC (\_,x => pure x) (\_,_,_ => pure [])
 
 ||| Row-wise online vocabulary reduction `(pX, pLse, pEnt, pMax, pR, pC)` computing
 ||| log-sum-exp, Form-B non-negative shifted Shannon entropy, and row maximum.
@@ -557,28 +558,23 @@ mkVocabOnlineFn nm redFl =
        rOff   <- emitAlu AluMul i64T row [i.counter, pC.ref]
        negInf <- floatValue TF32 f64NegInfBits row
        z0     <- floatValue TF32 0 row
-       (peak ** c1) <- gridAxis
-       ix1    <- emitAlu AluAdd i64T peak [rOff, c1.counter]
-       ld1    <- loadValue TF32 peak pX.argId ix1
+       let readX : BuildM (r : RegionId ** (IndexParam r, Operand TF32))
+           readX = do
+             (r ** c) <- gridAxis
+             ix <- emitAlu AluAdd i64T r [rOff, c.counter]
+             ld <- loadValue TF32 r pX.argId ix
+             pure (r ** (c, ld))
+       (peak ** (c1, ld1)) <- readX
        (rMax, maxBody) <- emitReduce redFl AcMax row pC negInf peak c1 [ld1.ref] ld1
-       (sum ** c2) <- gridAxis
-       ix2    <- emitAlu AluAdd i64T sum [rOff, c2.counter]
-       ld2    <- emitLoad TF32 sum pX.argId ix2
-       df2    <- emitAlu AluFSub TF32 sum [ld2, rMax.ref]
-       ex2    <- aluValue AluExp TF32 sum [df2]
-       (rSum, sumBody) <- emitReduce redFl AcAdd row pC z0 sum c2 [ld2] ex2
-       (weight ** c3) <- gridAxis
-       ix3    <- emitAlu AluAdd i64T weight [rOff, c3.counter]
-       ld3    <- emitLoad TF32 weight pX.argId ix3
-       df3    <- emitAlu AluFSub TF32 weight [ld3, rMax.ref]
-       ex3    <- emitAlu AluExp TF32 weight [df3]
-       sh3    <- emitAlu AluFSub TF32 weight [rMax.ref, ld3]
+       (sum ** (c2, ld2)) <- readX
+       ex2    <- emitExpShift sum ld2.ref rMax.ref
+       (rSum, sumBody) <- emitReduce redFl AcAdd row pC z0 sum c2 [ld2.ref] (MkOperand ex2)
+       (weight ** (c3, ld3)) <- readX
+       ex3    <- emitExpShift weight ld3.ref rMax.ref
+       sh3    <- emitAlu AluFSub TF32 weight [rMax.ref, ld3.ref]
        tm3    <- aluValue AluFMul TF32 weight [ex3, sh3]
-       (rW, weightBody) <- emitReduce redFl AcAdd row pC z0 weight c3 [ld3] tm3
-       logSum <- emitAlu AluLog TF32 row [rSum.ref]
-       lse    <- emitAlu AluFAdd TF32 row [rMax.ref, logSum]
-       wDiv   <- emitAlu AluFDiv TF32 row [rW.ref, rSum.ref]
-       ent    <- emitAlu AluFAdd TF32 row [logSum, wDiv]
+       (rW, weightBody) <- emitReduce redFl AcAdd row pC z0 weight c3 [ld3.ref] tm3
+       (lse, ent) <- emitLseAndEnt row rMax.ref rSum.ref rW.ref
        stLse  <- emitStore row pLse.argId i.counter lse
        stEnt  <- emitStore row pEnt.argId i.counter ent
        stMax  <- emitStore row pMax.argId i.counter rMax.ref
@@ -711,14 +707,12 @@ mkVocabFusedStage1Fn nm rows cols inner numChunks prec layout hasMask dotLaw chu
        (rMax, maxBody) <- emitReduce chunkFl AcMax chunk cChunkCols negInf peak a readsA masked
        -- Chunk reduction 2: rSum = AcAdd (+0) of (where valid (exp(z - rMax)) 0)
        (sum ** (b,_,validB,zb,readsB,dotB)) <- logit
-       dfB <- emitAlu AluFSub TF32 sum [zb, rMax.ref]
-       exB <- emitAlu AluExp TF32 sum [dfB]
+       exB <- emitExpShift sum zb rMax.ref
        vS  <- whereValue TF32 sum validB exB z0.ref
        (rSum, sumBody) <- emitReduce chunkFl AcAdd chunk cChunkCols z0 sum b readsB vS
        -- Chunk reduction 3: rW = AcAdd (+0) of (where valid (exp(z - rMax) * (rMax - z)) 0)
        (weight ** (c,_,validC,zc,readsC,dotC)) <- logit
-       dfC <- emitAlu AluFSub TF32 weight [zc, rMax.ref]
-       exC <- emitAlu AluExp TF32 weight [dfC]
+       exC <- emitExpShift weight zc rMax.ref
        shC <- emitAlu AluFSub TF32 weight [rMax.ref, zc]
        tmC <- emitAlu AluFMul TF32 weight [exC, shC]
        vW  <- whereValue TF32 weight validC tmC z0.ref
@@ -780,8 +774,7 @@ mkVocabOnlineMergeStage2Fn nm redFl =
        -- Reduction 2: rescaled sum of exp across non-empty chunks
        (sum ** (c2,_,pm2,ps2)) <- summary
        ok2  <- emitAlu AluFLt TBool sum [z0.ref, ps2]
-       df2  <- emitAlu AluFSub TF32 sum [pm2, rMax.ref]
-       ex2  <- emitAlu AluExp TF32 sum [df2]
+       ex2  <- emitExpShift sum pm2 rMax.ref
        sc2  <- emitAlu AluFMul TF32 sum [ps2, ex2]
        v2   <- whereValue TF32 sum ok2 sc2 z0.ref
        (rSum, sumBody) <- emitReduce redFl AcAdd row pNumChunks z0 sum c2 [pm2, ps2] v2
@@ -789,8 +782,7 @@ mkVocabOnlineMergeStage2Fn nm redFl =
        (weight ** (c3,ix3,pm3,ps3)) <- summary
        pw3  <- emitLoad TF32 weight pPartW.argId ix3
        ok3  <- emitAlu AluFLt TBool weight [z0.ref, ps3]
-       df3  <- emitAlu AluFSub TF32 weight [pm3, rMax.ref]
-       ex3  <- emitAlu AluExp TF32 weight [df3]
+       ex3  <- emitExpShift weight pm3 rMax.ref
        sh3  <- emitAlu AluFSub TF32 weight [rMax.ref, pm3]
        psSh <- emitAlu AluFMul TF32 weight [ps3, sh3]
        wSh  <- emitAlu AluFAdd TF32 weight [pw3, psSh]
@@ -807,10 +799,7 @@ mkVocabOnlineMergeStage2Fn nm redFl =
        (rArg, argBody) <- emitReduce redFl AcMin row pNumChunks i32Max winner c4 [pm4, ps4, pa4] v4
        -- Final row outputs with explicit empty-row guard (`rSum > 0`)
        hasAny <- emitAlu AluFLt TBool row [z0.ref, rSum.ref]
-       logSum <- emitAlu AluLog TF32 row [rSum.ref]
-       lseRaw <- emitAlu AluFAdd TF32 row [rMax.ref, logSum]
-       wDiv   <- emitAlu AluFDiv TF32 row [rW.ref, rSum.ref]
-       entRaw <- emitAlu AluFAdd TF32 row [logSum, wDiv]
+       (lseRaw, entRaw) <- emitLseAndEnt row rMax.ref rSum.ref rW.ref
        lseOut <- emitWhere TF32 row hasAny lseRaw negInf.ref
        entOut <- emitWhere TF32 row hasAny entRaw z0.ref
        maxOut <- emitWhere TF32 row hasAny rMax.ref negInf.ref
@@ -895,12 +884,12 @@ workload nm (WGateUpBadConst m n k) = f32Case matrixArithmetic (mkGateUpBadConst
 workload nm (WVocabOnline m n fp) = f32Case fp (mkVocabOnlineFn nm fp) KindVocabOnline m n 0 ExpectGroupPerRow
 workload nm (WVocabFusedS2 m n fp) = f32Case fp (mkVocabOnlineMergeStage2Fn nm fp) KindVocabFusedS2 m n 0 ExpectGroupPerRow
 workload nm (WSoftmax m n variant) =
-  let (kind, build, fp, launch) = case variant of
-        SoftmaxOnlineReassocApprox => (KindSoftmax, mkSoftmaxFn, reassocApprox, ExpectGroupPerRow)
-        SoftmaxStrictFmaOnly => (KindSoftmaxStrict, mkSoftmaxFn, fmaOnly, ExpectElement1D)
-        SoftmaxTempReassocApprox => (KindSoftmaxTemp, mkSoftmaxTempFn, reassocApprox, ExpectGroupPerRow)
-        SoftmaxAuxStoreReassocApprox => (KindSoftmaxAux, mkSoftmaxAuxStoreFn, reassocApprox, ExpectElement1D)
-  in f32Case fp (build nm fp) kind m n 0 launch
+  let (kind, fp, launch) = case variant of
+        SoftmaxOnlineReassocApprox   => (KindSoftmax,       reassocApprox, ExpectGroupPerRow)
+        SoftmaxStrictFmaOnly         => (KindSoftmaxStrict, fmaOnly,       ExpectElement1D)
+        SoftmaxTempReassocApprox     => (KindSoftmaxTemp,   reassocApprox, ExpectGroupPerRow)
+        SoftmaxAuxStoreReassocApprox => (KindSoftmaxAux,    reassocApprox, ExpectElement1D)
+  in f32Case fp (mkSoftmaxVariantFn nm variant fp) kind m n 0 launch
 
 ||| Wave 0 Gate 5 quantization honesty probe: builds a verified `w4a`-style
 ||| `uitofp((u32 >> 0) & 15) * sc` reduction graph over raw `u32` weights and
@@ -1053,44 +1042,28 @@ allWorkloads =
 
 -- 5. Boundary Verification, Kernel Extraction, Emission & Manifest Formatting
 
-data DetectedAccFrag = DetHalf8x8 | DetFloat8x8 | DetCoop | DetScalar
-
-detectedAccFragStr : DetectedAccFrag -> String
-detectedAccFragStr DetHalf8x8  = "simdgroup_half8x8"
-detectedAccFragStr DetFloat8x8 = "simdgroup_float8x8"
-detectedAccFragStr DetCoop     = "cooperative_tensor"
-detectedAccFragStr DetScalar   = "scalar"
-
-verifyEmittedMsl : String -> ExpectedAccFrag -> String -> Either String DetectedAccFrag
+verifyEmittedMsl : String -> ExpectedAccFrag -> String -> Either String String
 verifyEmittedMsl nm exp msl =
   let hasHalf  = isInfixOf "simdgroup_half8x8 acc" msl
       hasFloat = isInfixOf "simdgroup_float8x8 acc" msl
       hasHdr   = isInfixOf "// idris-mma-contract:" msl
+      checkSimd : Bool -> Bool -> String -> String -> String -> Either String String
+      checkSimd want other wantMsg otherMsg det =
+        if not want then Left ("MSL acc_frag mismatch for " ++ nm ++ ": expected '" ++ wantMsg ++ "'")
+        else if other then Left ("MSL acc_frag mismatch for " ++ nm ++ ": unexpected '" ++ otherMsg ++ "'")
+        else if not hasHdr then Left ("MSL header missing for " ++ nm ++ ": expected '// idris-mma-contract:'")
+        else Right det
   in case exp of
-       AccFragHalf8x8 =>
-         if not hasHalf
-           then Left ("MSL acc_frag mismatch for " ++ nm ++ ": expected 'simdgroup_half8x8 acc'")
-         else if hasFloat
-           then Left ("MSL acc_frag mismatch for " ++ nm ++ ": unexpected 'simdgroup_float8x8 acc' on native FP16 acc")
-         else if not hasHdr
-           then Left ("MSL header missing for " ++ nm ++ ": expected '// idris-mma-contract:'")
-         else Right DetHalf8x8
-       AccFragFloat8x8 =>
-         if not hasFloat
-           then Left ("MSL acc_frag mismatch for " ++ nm ++ ": expected 'simdgroup_float8x8 acc'")
-         else if hasHalf
-           then Left ("MSL acc_frag mismatch for " ++ nm ++ ": unexpected 'simdgroup_half8x8 acc' on FP32 acc")
-         else if not hasHdr
-           then Left ("MSL header missing for " ++ nm ++ ": expected '// idris-mma-contract:'")
-         else Right DetFloat8x8
+       AccFragHalf8x8  => checkSimd hasHalf hasFloat "simdgroup_half8x8 acc" "simdgroup_float8x8 acc' on native FP16 acc" "simdgroup_half8x8"
+       AccFragFloat8x8 => checkSimd hasFloat hasHalf "simdgroup_float8x8 acc" "simdgroup_half8x8 acc' on FP32 acc" "simdgroup_float8x8"
        AccFragCoopTensor =>
          if hasHalf || hasFloat || not hasHdr || not (isInfixOf "matmul2d<" msl)
            then Left ("MSL acc_frag mismatch for " ++ nm ++ ": missing cooperative matrix multiply")
-         else Right DetCoop
+         else Right "cooperative_tensor"
        AccFragScalar =>
          if hasHalf || hasFloat
            then Left ("MSL acc_frag mismatch for " ++ nm ++ ": unexpected simdgroup MMA acc on non-MMA kernel")
-         else Right DetScalar
+         else Right "scalar"
 
 warpReduction : LaunchMapping p -> Bool
 warpReduction (MapWarpPerRow {}) = True
@@ -1242,16 +1215,6 @@ record Inputs where
   matrix : String -> Either String ContractionSchedule
   arguments : String -> Either String (List LaunchArg)
 
-translate : Inputs -> (o : KernelOrder) -> (k : KernelSource) -> IO (Either String (Translation o k))
-translate inputs order k = case splitKernelSource k of
-  Left (g ** kEq) => do
-    Right tr <- inputs.incoming order g | Left err => pure (Left err)
-    pure (Right (rewrite kEq in tr))
-  Right (_ ** (_, Left rej)) => pure (Left (show rej))
-  Right (c ** (kEq, Right ck)) => do
-    Right tr <- inputs.constructed order c ck | Left err => pure (Left err)
-    pure (Right (rewrite kEq in tr))
-
 request : Inputs -> String -> (meta : WorkloadMeta) ->
           Either String (PlanRequest (ProfMetal (metalTier meta.wmProfile)))
 request inputs name meta = case meta.wmExpected of
@@ -1269,7 +1232,7 @@ prepareWorkload inputs w = do
       p = ProfMetal tier
   Right req <- pure (request inputs w.name meta) | Left err => pure (Left err)
   let order = Grid p req meta.wmGrant
-  Right (Element src rights) <- translate inputs order meta.wmKernel | Left err => pure (Left err)
+  Right (Element src rights) <- translateKernelSource inputs.constructed inputs.incoming order meta.wmKernel | Left err => pure (Left err)
   pure $ do
     Element kernel issued <- mapFst show (verifySource order meta.wmKernel src (fst rights) (snd rights))
     Element spec selected <- mapFst show (planGpuKernel p req kernel meta.wmGrant (snd issued))
@@ -1287,7 +1250,7 @@ prepareWorkload inputs w = do
     unless (isPrefixOf ("// " ++ show p ++ "\n") source) (Left ("wrong profile for " ++ w.name))
     unless (isInfixOf ("kernel void " ++ w.name ++ "(") source) (Left ("missing entry point " ++ w.name))
     detAcc <- verifyEmittedMsl w.name meta.wmAccFrag source
-    let note = "contract=" ++ fpContractName (artifactArithmetic image) ++ ",acc_frag=" ++ detectedAccFragStr detAcc
+    let note = "contract=" ++ fpContractName (artifactArithmetic image) ++ ",acc_frag=" ++ detAcc
         f16 = spec.usesTensorMma && isBufF16 meta.wmInDt && isBufF16 meta.wmOutDt
         diag = if spec.usesTensorMma then Nothing else Just (w.name ++ " [" ++ vl.vlDescriptor ++ "; " ++ note ++ "]")
     Right (CheckedRow plan (formatManifestRow plan meta vl) note f16 diag)

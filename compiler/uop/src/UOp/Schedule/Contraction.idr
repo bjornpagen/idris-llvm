@@ -783,6 +783,42 @@ authorizeAdmittedKernel requestPath (Element src (bound, _)) = do
     | Nothing => pure (Left "kernel admission requires GenerateCode delivery")
   pure (Right (Element src (bound, permit)))
 
+runAuthorize :
+  {0 ord : KernelOrder} -> {0 spec : KernelConstruction} ->
+  {0 intent : Execution (kernelHardware ord) UOp.ExtSym.noImports} ->
+  {0 world : _} ->
+  String -> AdmittedKernel ord spec intent world ->
+  IO (Either String (AuthorizedKernel ord spec))
+runAuthorize requestPath admitted = do
+  Right out <- runEitherT (authorizeAdmittedKernel requestPath admitted)
+    | Left err => pure (Left (show err))
+  pure out
+
+||| Dependent-result issuer consuming `Front.deriveAndAdmitKernel` unchanged:
+||| carries `(ord, spec, ck)` straight from the checked declaration to one
+||| `authorizeAdmittedKernel` call without re-deciding giant record equality.
+export
+deriveAndAuthorizeKernel :
+  (world : CheckedWorld) ->
+  (auth : KernelProducers) ->
+  {0 gd : GlobalDef} ->
+  (owner : Declaration world gd) ->
+  (mkIntent : (ord : KernelOrder) -> (spec : KernelConstruction) ->
+              Subset (Execution (kernelHardware ord) UOp.ExtSym.noImports)
+                     (\intent => intent.artifact = EmitKernel (constructKernel spec) ord)) ->
+  (requestPath : String) ->
+  IO (Either String
+    (ord : KernelOrder ** spec : KernelConstruction **
+     (ConstructedKernel spec, AuthorizedKernel ord spec)))
+deriveAndAuthorizeKernel world auth owner mkIntent requestPath =
+  coreRun (deriveAndAdmitKernel world auth owner mkIntent requestPath)
+    (\err => pure (Left (show err)))
+    (\case
+      Left err => pure (Left (show err))
+      Right (ord ** spec ** _ ** (ck ** admitted)) => do
+        Right authorized <- runAuthorize requestPath admitted | Left err => pure (Left err)
+        pure (Right (ord ** spec ** (ck, authorized))))
+
 ||| End-to-end A3↔A8 P0 caller: derives provenance from a checked `PMDef` via
 ||| `Front.deriveAndAdmitExactKernel` and authorizes emission via
 ||| `authorizeAdmittedKernel`. Rejects swapped declarations, targets,
@@ -804,7 +840,4 @@ deriveAndAuthorizeExactKernel world auth owner ord spec intent intentEq requestP
     (\err => pure (Left (show err)))
     (\case
       Left err => pure (Left (show err))
-      Right admitted => do
-        Right out <- runEitherT (authorizeAdmittedKernel requestPath admitted)
-          | Left err => pure (Left (show err))
-        pure out)
+      Right admitted => runAuthorize requestPath admitted)

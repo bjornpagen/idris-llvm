@@ -83,6 +83,36 @@ sourcesFromAdmitted requestPath issue o c ck = do
     | Left err => pure (Left (show err))
   pure res
 
+||| Direct `Array.Device` consumer for a dependent `deriveAndAuthorizeKernel` result:
+||| verifies the admitted source and plans the GPU kernel without re-deciding
+||| `KernelOrder` or `KernelConstruction` equality.
+export
+planAuthorizedGpu :
+  (p : GpuProfileId) -> (req : PlanRequest p) -> (grant : FpContract) ->
+  (spec : KernelConstruction) ->
+  AuthorizedKernel (Grid p req grant) spec ->
+  Either String (Subset (GpuKernelSpec p) (\s =>
+    (plannedRequest s = req, plannedGrant s = grant)))
+planAuthorizedGpu p req grant spec (Element src (bound, permit)) = do
+  Element v issued <- mapFst show (verifySource (Grid p req grant) (constructKernel spec) src bound permit)
+  Element kspec selected <- mapFst show (planGpuKernel p req v grant (snd issued))
+  Right (Element kspec (fst (snd selected), snd (snd selected)))
+
+||| Dispatch a `KernelSource` to its matching sealed `ConstructedSources` or
+||| `IncomingSources` callback without ever upgrading an `Incoming` graph.
+export
+translateKernelSource : ConstructedSources -> IncomingSources ->
+                        (o : KernelOrder) -> (k : KernelSource) ->
+                        IO (Either String (Translation o k))
+translateKernelSource constructed incoming order k = case splitKernelSource k of
+  Left (g ** kEq) => do
+    Right tr <- incoming order g | Left err => pure (Left err)
+    pure (Right (rewrite kEq in tr))
+  Right (_ ** (_, Left rej)) => pure (Left (show rej))
+  Right (c ** (kEq, Right ck)) => do
+    Right tr <- constructed order c ck | Left err => pure (Left err)
+    pure (Right (rewrite kEq in tr))
+
 ||| Fixed-order callback strictly for non-constructed `Incoming` graphs.
 ||| Never accepts or upgrades an `Incoming` graph into a `ConstructedKernel`.
 public export

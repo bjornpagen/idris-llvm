@@ -23,25 +23,11 @@ import Workloads
 
 %default total
 
--- Only the checked issuer can supply the source and delivery permission for
--- this exact graph, target, schedule and arithmetic contract. Constructed
--- kernels carry `ConstructedKernel c`; `Incoming` controls stay strictly separate.
-translate : ConstructedSources -> IncomingSources -> (o : KernelOrder) -> (k : KernelSource) ->
-            IO (Either String (Translation o k))
-translate constructed incoming order k = case splitKernelSource k of
-  Left (g ** kEq) => do
-    Right tr <- incoming order g | Left err => pure (Left err)
-    pure (Right (rewrite kEq in tr))
-  Right (_ ** (_, Left rej)) => pure (Left (show rej))
-  Right (c ** (kEq, Right ck)) => do
-    Right tr <- constructed order c ck | Left err => pure (Left err)
-    pure (Right (rewrite kEq in tr))
-
 select : ConstructedSources -> IncomingSources -> (p : GpuProfileId) -> KernelSource -> PlanRequest p -> FpContract ->
          IO (Either String (Either PlanFailure (GpuKernelSpec p)))
 select constructed incoming p input req grant = do
   let order = Grid p req grant
-  Right (Element src rights) <- translate constructed incoming order input | Left err => pure (Left err)
+  Right (Element src rights) <- translateKernelSource constructed incoming order input | Left err => pure (Left err)
   pure $ do
     Element v issued <- mapFst show (verifySource order input src (fst rights) (snd rights))
     pure (map (\(Element spec _) => spec) (planGpuKernel p req v grant (snd issued)))
@@ -121,7 +107,7 @@ negative constructed incoming tier = do
   Left (PlanLegalityError (ErrSeedForbiddenMma _)) <- pure seedRes
     | _ => pure (Left "seeded product authorized contraction")
   let castOrder = Grid p ReqElement fpContractStrict
-  Right (Element src rights) <- translate constructed incoming castOrder badCast | Left err => pure (Left err)
+  Right (Element src rights) <- translateKernelSource constructed incoming castOrder badCast | Left err => pure (Left err)
   Left (GraphPlan (ErrVerifyStage _ (ErrInFunction _ (ErrTypeMismatch _ (TCRUnprovedFinite _ _))))) <-
     pure (verifySource castOrder badCast src (fst rights) (snd rights))
     | _ => pure (Left "missing finite-input refusal for float cast")
