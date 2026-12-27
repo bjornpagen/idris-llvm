@@ -951,9 +951,8 @@ indexOneRoot :
   SM.SortedMap String (List PackageDir, List String) ->
   IO (Either String (SM.SortedMap String (List PackageDir, List String)))
 indexOneRoot pkgNames ttcVer root acc = do
-  True <- System.File.Meta.exists root
-    | False => pure (Left ("project checker package root does not exist: " ++ root))
   Right entries <- listDir root
+    | Left FileNotFound => pure (Left ("project checker package root does not exist: " ++ root))
     | Left err => pure (Left ("cannot read project checker package root " ++ root ++ ": " ++ show err))
   go entries acc
   where
