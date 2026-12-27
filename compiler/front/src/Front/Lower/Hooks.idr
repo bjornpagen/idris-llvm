@@ -236,7 +236,7 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
           | Just n => bindL (cb.cbLowerExpr fc lenv xTm TBig b0) $ \(u, b) => requireLiveFin fc expTy n u b
         inertX <- inertValue lenv xTm
         -- A value checked here against its known bound cannot fail it later.
-        let checked = isJust bound && isJust (finBoundOfTy expTy)
+        let checked = isJust bound && isJust (tyFinBound expTy)
             cause = if trusted || isNothing bound then CrashPremiseFalse else CrashIndexOutOfBounds
         case (trusted && inertX, evalClosedNat (substStaticEnv lenv xTm) >>= finLiteral expTy bound) of
           (True, Just cv) => ok (emitConst cv b0)

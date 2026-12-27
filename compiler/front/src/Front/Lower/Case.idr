@@ -506,16 +506,10 @@ mutual
         ConCase cn _ cargs sc => map (map (\(ci, srcN, srcE) => (cast ci.ctorId, lowerCtorArm ci srcN srcE mShId cargs sc))) <$> (toFullNames cn >>= resolveSumCtor fc sinfo)
         _ => ok Nothing) []
 
-      constKey : Constant -> Maybe Integer
-      constKey (I n)   = Just (cast n);   constKey (I8 n)  = Just (cast n);  constKey (I16 n) = Just (cast n)
-      constKey (I32 n) = Just (cast n);   constKey (I64 n) = Just (cast n);  constKey (B8 n)  = Just (cast n)
-      constKey (B16 n) = Just (cast n);   constKey (B32 n) = Just (cast n);  constKey (B64 n) = Just (cast n)
-      constKey (Ch c)  = Just (cast (ord c)); constKey _  = Nothing
-
       lowerIntArms : List (CaseAlt' t vars) -> FnBuilder ->
                      Core (Either FrontErr (List (Integer, RegionId), FnBuilder))
       lowerIntArms = lowerDistinctArms (\case
-        ConstCase c sc => ok (map (\k => (k, \ba => lowerTree cb fc leaf lenv sc tgt ba)) (constKey c))
+        ConstCase c sc => ok (map (\k => (k, \ba => lowerTree cb fc leaf lenv sc tgt ba)) (constSwitchKey c))
         _ => ok Nothing) []
 
       -- TUnit also represents erased values and Fin 0 / Fin 1. Only a real
@@ -624,7 +618,7 @@ mutual
                       bindL (lowerSumArms sinfo mShId alts b1) $ \(arms, b2) =>
                         finishExhaustiveSwitch tagUid (length sinfo.ctors) (map cast mShId) arms b2
           _ =>
-            if hasConAlt alts && isJust (finBoundOfTy scrutTy)
+            if hasConAlt alts && isJust (tyFinBound scrutTy)
               then lowerFinCase cb fc leaf lenv mScrutIdx scrutUid scrutTy mShell scrutTyTerm alts mDef tgt b0
             else if isScrutTyBool scrutTy
               then bindL (lowerIntArms alts b0) $ \(arms, b1) =>

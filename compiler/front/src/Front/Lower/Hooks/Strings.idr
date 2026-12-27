@@ -271,7 +271,7 @@ ensureFinNarrowBigFn fc cause bound dstTy = let loc = fcToLoc fc in
 
 export
 finStorage : Ty -> Bool
-finStorage t = t == TBig || isJust (finBoundOfTy t)
+finStorage t = t == TBig || isJust (tyFinBound t)
 
 export
 requireLiveFin : FC -> Ty -> UOpId -> UOpId -> FnBuilder -> LowerM (UOpId, FnBuilder)
@@ -292,7 +292,7 @@ ensureFinCrashFn fc dstTy = let loc = fcToLoc fc in
 export
 finLiteral : Ty -> Maybe Integer -> Integer -> Maybe ConstVal
 finLiteral ty bound k = do
-  guard (k >= 0 && maybe True (k <) bound && maybe True (k <) (finBoundOfTy ty))
+  guard (k >= 0 && maybe True (k <) bound && maybe True (k <) (tyFinBound ty))
   case ty of
     TUnit => Just CUnit
     TFin b => Just (CFin b (cast k))
@@ -314,10 +314,10 @@ emitFinCoerce {cause} fc mDstBound uid actTy expTy b0 =
       Just cv => ok (Just (emitConst cv b0))
       Nothing => if finStorage expTy
         then call1 (ensureFinCrashFn fc expTy) [] else ok Nothing
-    (TBig, _) => maybe (ok Nothing) (\tyBnd => call1 (ensureFinNarrowBigFn fc cause (Just (maybe tyBnd (min tyBnd) mDstBound)) expTy) [uid]) (finBoundOfTy expTy)
-    _ => case finBoundOfTy actTy of
+    (TBig, _) => maybe (ok Nothing) (\tyBnd => call1 (ensureFinNarrowBigFn fc cause (Just (maybe tyBnd (min tyBnd) mDstBound)) expTy) [uid]) (tyFinBound expTy)
+    _ => case tyFinBound actTy of
       Just srcBnd => do
-        Just tyBnd <- pure (if expTy == TBig then Just srcBnd else finBoundOfTy expTy) | Nothing => ok Nothing
+        Just tyBnd <- pure (if expTy == TBig then Just srcBnd else tyFinBound expTy) | Nothing => ok Nothing
         let bnd = maybe tyBnd (min tyBnd) mDstBound
         if bnd <= 0 then call1 (ensureFinCrashFn fc expTy) []
          else if actTy == expTy && srcBnd <= bnd then ok (Just (uid, b0))
