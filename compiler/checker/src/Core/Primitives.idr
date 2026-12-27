@@ -194,9 +194,9 @@ getOp (GT _)        = binOp (cmpOp (== GT))
 getOp StrLength     = unaryOp (\case Str s => Just (I (prim__strLength s)); _ => Nothing)
 getOp StrHead       = unaryOp (\case Str s => Ch <$> stringHead s; _ => Nothing)
 getOp StrTail       = unaryOp (\case Str s => Str <$> stringTail s; _ => Nothing)
-getOp StrIndex      = binOp (\case Str s => \case I i => Ch <$> stringIndex s i; _ => Nothing; _ => const Nothing)
-getOp StrCons       = binOp (\case Ch x => \case Str y => Just (Str (prim__strCons x y)); _ => Nothing; _ => const Nothing)
-getOp StrAppend     = binOp (\case Str x => \case Str y => Just (Str (prim__strAppend x y)); _ => Nothing; _ => const Nothing)
+getOp StrIndex      = binOp (\case Str s => \case { I i => Ch <$> stringIndex s i; _ => Nothing }; _ => const Nothing)
+getOp StrCons       = binOp (\case Ch x => \case { Str y => Just (Str (prim__strCons x y)); _ => Nothing }; _ => const Nothing)
+getOp StrAppend     = binOp (\case Str x => \case { Str y => Just (Str (prim__strAppend x y)); _ => Nothing }; _ => const Nothing)
 getOp StrReverse    = unaryOp (\case Str x => Just (Str (prim__strReverse x)); _ => Nothing)
 getOp StrSubstr     = strSubstr
 getOp DoubleSqrt    = doubleOp prim__doubleSqrt
