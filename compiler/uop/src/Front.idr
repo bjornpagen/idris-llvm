@@ -651,102 +651,129 @@ resolveKernelEnv world auth path =
 eqUnique Refl Refl = Refl
 
 decBy : {0 a, b : Type} -> (k : a -> b) -> (dec : (x, y : b) -> Dec (x = y)) ->
-        (0 inj : {0 u, v : a} -> k u = k v -> u = v) -> (u, v : a) -> Dec (u = v)
+        (0 inj : (0 u, v : a) -> k u = k v -> u = v) -> (u, v : a) -> Dec (u = v)
 decBy k dec inj u v = case dec (k u) (k v) of
-  Yes eq => Yes (inj eq)
+  Yes eq => Yes (inj u v eq)
   No neq => No (\eq => neq (cong k eq))
 
-decEqRowExtent : (a, b : RowExtent) -> Dec (a = b)
-decEqRowExtent = decBy (\case ArgumentRows => Nothing; FixedRows m => Just m) decEq
-  (\case {u = ArgumentRows} {v = ArgumentRows} Refl => Refl
-         {u = FixedRows _}  {v = FixedRows _}  Refl => Refl)
+rowExtKey : RowExtent -> Maybe Nat
+rowExtKey ArgumentRows  = Nothing
+rowExtKey (FixedRows m) = Just m
+
+DecEq RowExtent where
+  decEq = decBy rowExtKey decEq inj
+    where
+      0 inj : (0 u, v : RowExtent) -> rowExtKey u = rowExtKey v -> u = v
+      inj ArgumentRows  ArgumentRows  Refl = Refl
+      inj (FixedRows _) (FixedRows _) Refl = Refl
 
 densePrecTag : DensePrec -> Bits8
-densePrecTag PrecF32 = 0; densePrecTag PrecF16F32 = 1; densePrecTag PrecF16 = 2
-densePrecTag PrecBF16F32 = 3; densePrecTag PrecBF16ViaF16F32 = 4
-densePrecTag PrecF16F32CastF16 = 5; densePrecTag PrecBF16F32CastBF16 = 6
+densePrecTag PrecF32 = 0
+densePrecTag PrecF16F32 = 1
+densePrecTag PrecF16 = 2
+densePrecTag PrecBF16F32 = 3
+densePrecTag PrecBF16ViaF16F32 = 4
+densePrecTag PrecF16F32CastF16 = 5
+densePrecTag PrecBF16F32CastBF16 = 6
 
-decEqDensePrec : (a, b : DensePrec) -> Dec (a = b)
-decEqDensePrec = decBy densePrecTag decEq
-  (\case {u = PrecF32} {v = PrecF32} Refl => Refl
-         {u = PrecF16F32} {v = PrecF16F32} Refl => Refl
-         {u = PrecF16} {v = PrecF16} Refl => Refl
-         {u = PrecBF16F32} {v = PrecBF16F32} Refl => Refl
-         {u = PrecBF16ViaF16F32} {v = PrecBF16ViaF16F32} Refl => Refl
-         {u = PrecF16F32CastF16} {v = PrecF16F32CastF16} Refl => Refl
-         {u = PrecBF16F32CastBF16} {v = PrecBF16F32CastBF16} Refl => Refl)
+DecEq DensePrec where
+  decEq = decBy densePrecTag decEq inj
+    where
+      0 inj : (0 u, v : DensePrec) -> densePrecTag u = densePrecTag v -> u = v
+      inj PrecF32             PrecF32             Refl = Refl
+      inj PrecF16F32          PrecF16F32          Refl = Refl
+      inj PrecF16             PrecF16             Refl = Refl
+      inj PrecBF16F32         PrecBF16F32         Refl = Refl
+      inj PrecBF16ViaF16F32   PrecBF16ViaF16F32   Refl = Refl
+      inj PrecF16F32CastF16   PrecF16F32CastF16   Refl = Refl
+      inj PrecBF16F32CastBF16 PrecBF16F32CastBF16 Refl = Refl
 
 rhsLayoutKey : RhsLayout -> Either Bool Nat
 rhsLayoutKey RhsNormal       = Left False
 rhsLayoutKey RhsTransposed   = Left True
 rhsLayoutKey (RhsBlockedN n) = Right n
 
-decEqRhsLayout : (a, b : RhsLayout) -> Dec (a = b)
-decEqRhsLayout = decBy rhsLayoutKey decEq
-  (\case {u = RhsNormal} {v = RhsNormal} Refl => Refl
-         {u = RhsTransposed} {v = RhsTransposed} Refl => Refl
-         {u = RhsBlockedN _ {validBn = v1}} {v = RhsBlockedN _ {validBn = v2}} Refl => rewrite eqUnique v1 v2 in Refl)
+DecEq RhsLayout where
+  decEq = decBy rhsLayoutKey decEq inj
+    where
+      0 inj : (0 u, v : RhsLayout) -> rhsLayoutKey u = rhsLayoutKey v -> u = v
+      inj RhsNormal     RhsNormal     Refl = Refl
+      inj RhsTransposed RhsTransposed Refl = Refl
+      inj (RhsBlockedN _ {validBn = v1}) (RhsBlockedN _ {validBn = v2}) Refl =
+        rewrite eqUnique v1 v2 in Refl
 
 fpKey : FpContract -> (Bool, Bool, Bool, Bool, Bool)
 fpKey (MkFpContract a b c d e) = (a, b, c, d, e)
 
-decEqFpContract : (a, b : FpContract) -> Dec (a = b)
-decEqFpContract = decBy fpKey decEq
-  (\case {u = MkFpContract {}} {v = MkFpContract {}} Refl => Refl)
+DecEq FpContract where
+  decEq = decBy fpKey decEq inj
+    where
+      0 inj : (0 u, v : FpContract) -> fpKey u = fpKey v -> u = v
+      inj (MkFpContract {}) (MkFpContract {}) Refl = Refl
 
 rowResKey : RowResultSpec -> Either () (Bool, Bits64)
 rowResKey RawRowOut        = Left ()
 rowResKey (ScaledRowOut b) = Right (False, b)
 rowResKey (BothRowOut b)   = Right (True, b)
 
-decEqRowResultSpec : (a, b : RowResultSpec) -> Dec (a = b)
-decEqRowResultSpec = decBy rowResKey decEq
-  (\case {u = RawRowOut} {v = RawRowOut} Refl => Refl
-         {u = ScaledRowOut _} {v = ScaledRowOut _} Refl => Refl
-         {u = BothRowOut _} {v = BothRowOut _} Refl => Refl)
+DecEq RowResultSpec where
+  decEq = decBy rowResKey decEq inj
+    where
+      0 inj : (0 u, v : RowResultSpec) -> rowResKey u = rowResKey v -> u = v
+      inj RawRowOut        RawRowOut        Refl = Refl
+      inj (ScaledRowOut _) (ScaledRowOut _) Refl = Refl
+      inj (BothRowOut _)   (BothRowOut _)   Refl = Refl
 
-rowExtKey : RowExtent -> Maybe Nat
-rowExtKey ArgumentRows  = Nothing
-rowExtKey (FixedRows m) = Just m
+kernelSpecKey : KernelConstruction -> Either
+  (Either (String, RowExtent, Nat, Nat, DensePrec, RhsLayout, FpContract, Bits64)
+          (String, RowExtent, Nat, Nat, Nat, Nat, Bits64))
+  (Either (String, RowExtent, Nat, Nat, Nat, Nat, FpContract, Bits64, RowResultSpec)
+          (String, RowExtent, Bits64))
+kernelSpecKey (ConstructDenseProduct n r c k p l f s) = Left (Left (n, r, c, k, p, l, f, s))
+kernelSpecKey (ConstructRowScale n r c rs cs o b)     = Left (Right (n, r, c, rs, cs, o, b))
+kernelSpecKey (ConstructRowSum n r c rs cs o f b res) = Right (Left (n, r, c, rs, cs, o, f, b, res))
+kernelSpecKey (ConstructWeightedRows n r b)           = Right (Right (n, r, b))
 
-public export
+export
 decEqKernelConstruction : (a, b : KernelConstruction) -> Dec (a = b)
-decEqKernelConstruction = decBy key decEq
-  (\case
-    {u = ConstructDenseProduct _ _ _ _ _ l1 _ _} {v = ConstructDenseProduct _ _ _ _ _ l2 _ _} eq =>
-      case (l1, l2, eq) of
-        (RhsNormal, RhsNormal, Refl) => Refl
-        (RhsTransposed, RhsTransposed, Refl) => Refl
-        (RhsBlockedN _ {validBn = v1}, RhsBlockedN _ {validBn = v2}, Refl) => rewrite eqUnique v1 v2 in Refl
-    {u = ConstructRowScale {}} {v = ConstructRowScale {}} Refl => Refl
-    {u = ConstructRowSum {}} {v = ConstructRowSum {}} Refl => Refl
-    {u = ConstructWeightedRows {}} {v = ConstructWeightedRows {}} Refl => Refl)
+decEqKernelConstruction = decBy kernelSpecKey decEq inj
   where
-    key : KernelConstruction -> Either
-            (Either (String, Maybe Nat, Nat, Nat, Bits8, Either Bool Nat, (Bool, Bool, Bool, Bool, Bool), Bits64)
-                    (String, Maybe Nat, Nat, Nat, Nat, Nat, Bits64))
-            (Either (String, Maybe Nat, Nat, Nat, Nat, Nat, (Bool, Bool, Bool, Bool, Bool), Bits64, Either () (Bool, Bits64))
-                    (String, Maybe Nat, Bits64))
-    key (ConstructDenseProduct n r c k p l f s) = Left (Left (n, rowExtKey r, c, k, densePrecTag p, rhsLayoutKey l, fpKey f, s))
-    key (ConstructRowScale n r c rs cs o b) = Left (Right (n, rowExtKey r, c, rs, cs, o, b))
-    key (ConstructRowSum n r c rs cs o f b res) = Right (Left (n, rowExtKey r, c, rs, cs, o, fpKey f, b, rowResKey res))
-    key (ConstructWeightedRows n r b) = Right (Right (n, rowExtKey r, b))
+    0 inj : (0 u, v : KernelConstruction) -> kernelSpecKey u = kernelSpecKey v -> u = v
+    inj (ConstructDenseProduct {}) (ConstructDenseProduct {}) Refl = Refl
+    inj (ConstructRowScale {})     (ConstructRowScale {})     Refl = Refl
+    inj (ConstructRowSum {})       (ConstructRowSum {})       Refl = Refl
+    inj (ConstructWeightedRows {}) (ConstructWeightedRows {}) Refl = Refl
 
-decEqCpuProfile : (a, b : CpuProfileId) -> Dec (a = b)
-decEqCpuProfile = decBy cpuConcreteTarget decEq
-  (\case {u = CpuMac _} {v = CpuMac _} Refl => Refl
-         {u = CpuIos _} {v = CpuIos _} Refl => Refl
-         {u = CpuArm64 _} {v = CpuArm64 _} Refl => Refl
-         {u = CpuX86 _} {v = CpuX86 _} Refl => Refl)
+DecEq CpuProfileId where
+  decEq = decBy cpuConcreteTarget decEq inj
+    where
+      0 inj : (0 u, v : CpuProfileId) -> cpuConcreteTarget u = cpuConcreteTarget v -> u = v
+      inj (CpuMac _)   (CpuMac _)   Refl = Refl
+      inj (CpuIos _)   (CpuIos _)   Refl = Refl
+      inj (CpuArm64 _) (CpuArm64 _) Refl = Refl
+      inj (CpuX86 _)   (CpuX86 _)   Refl = Refl
 
 cpuReqKey : CpuRequest -> Maybe (Nat, Nat)
 cpuReqKey CPUArray        = Nothing
 cpuReqKey (CPUMatrix m n) = Just (m, n)
 
-decEqCpuRequest : (a, b : CpuRequest) -> Dec (a = b)
-decEqCpuRequest = decBy cpuReqKey decEq
-  (\case {u = CPUArray} {v = CPUArray} Refl => Refl
-         {u = CPUMatrix _ _} {v = CPUMatrix _ _} Refl => Refl)
+DecEq CpuRequest where
+  decEq = decBy cpuReqKey decEq inj
+    where
+      0 inj : (0 u, v : CpuRequest) -> cpuReqKey u = cpuReqKey v -> u = v
+      inj CPUArray        CPUArray        Refl = Refl
+      inj (CPUMatrix _ _) (CPUMatrix _ _) Refl = Refl
+
+DecEq ContractionTileKind where
+  decEq = decBy tileKindCode decEq inj
+    where
+      0 inj : (0 u, v : ContractionTileKind) -> tileKindCode u = tileKindCode v -> u = v
+      inj TileScalarExact      TileScalarExact      Refl = Refl
+      inj TileSimdgroupMma     TileSimdgroupMma     Refl = Refl
+      inj TileMetal4Coop       TileMetal4Coop       Refl = Refl
+      inj TileAmpereMma        TileAmpereMma        Refl = Refl
+      inj TileBlackwellTcgen05 TileBlackwellTcgen05 Refl = Refl
+      inj TileCpuRegBlock      TileCpuRegBlock      Refl = Refl
 
 schedKey : ContractionSchedule ->
            ((Nat, Nat, Nat, Nat, Nat, Nat, Nat),
@@ -757,42 +784,37 @@ schedKey s =
    (s.stageLhsSmem, s.stageRhsSmem, s.smemPadElems, s.pipelineStages, s.useXorSwizzle, s.dynamicSharedOptIn),
    (s.tmemCols, s.clusterBlocks, s.splitK, s.tileKind, s.sharedBytes))
 
-DecEq ContractionTileKind where
-  decEq = decBy tileKindCode decEq
-    (\case {u = TileScalarExact} {v = TileScalarExact} Refl => Refl
-           {u = TileSimdgroupMma} {v = TileSimdgroupMma} Refl => Refl
-           {u = TileMetal4Coop} {v = TileMetal4Coop} Refl => Refl
-           {u = TileAmpereMma} {v = TileAmpereMma} Refl => Refl
-           {u = TileBlackwellTcgen05} {v = TileBlackwellTcgen05} Refl => Refl
-           {u = TileCpuRegBlock} {v = TileCpuRegBlock} Refl => Refl)
-
 DecEq ContractionSchedule where
-  decEq = decBy schedKey decEq
-    (\case {u = MkContractionSchedule {}} {v = MkContractionSchedule {}} Refl => Refl)
+  decEq = decBy schedKey decEq inj
+    where
+      0 inj : (0 u, v : ContractionSchedule) -> schedKey u = schedKey v -> u = v
+      inj (MkContractionSchedule {}) (MkContractionSchedule {}) Refl = Refl
+
+planReqKey : PlanRequest p -> Either (Either () ()) (Maybe ContractionSchedule)
+planReqKey ReqElement         = Left (Left ())
+planReqKey ReqWarpReduce      = Left (Right ())
+planReqKey ReqGroupReduce     = Right Nothing
+planReqKey (ReqMatrixFixed s) = Right (Just s)
 
 decEqPlanRequest : {0 p : GpuProfileId} -> (a, b : PlanRequest p) -> Dec (a = b)
-decEqPlanRequest = decBy key decEq
-  (\case
-    {u = ReqElement} {v = ReqElement} Refl => Refl
-    {u = ReqWarpReduce} {v = ReqWarpReduce} Refl => Refl
-    {u = ReqGroupReduce {isMetal = m1}} {v = ReqGroupReduce {isMetal = m2}} Refl => rewrite eqUnique m1 m2 in Refl
-    {u = ReqMatrixFixed _} {v = ReqMatrixFixed _} Refl => Refl)
+decEqPlanRequest = decBy planReqKey decEq inj
   where
-    key : PlanRequest p -> Either (Either () ()) (Maybe ContractionSchedule)
-    key ReqElement         = Left (Left ())
-    key ReqWarpReduce      = Left (Right ())
-    key ReqGroupReduce     = Right Nothing
-    key (ReqMatrixFixed s) = Right (Just s)
+    0 inj : (0 u, v : PlanRequest p) -> planReqKey u = planReqKey v -> u = v
+    inj ReqElement     ReqElement     Refl = Refl
+    inj ReqWarpReduce  ReqWarpReduce  Refl = Refl
+    inj (ReqGroupReduce {isMetal = m1}) (ReqGroupReduce {isMetal = m2}) Refl =
+      rewrite eqUnique m1 m2 in Refl
+    inj (ReqMatrixFixed _) (ReqMatrixFixed _) Refl = Refl
 
-public export
+export
 decEqKernelOrder : (a, b : KernelOrder) -> Dec (a = b)
-decEqKernelOrder (Rows c1 r1) (Rows c2 r2) = case (decEqCpuProfile c1 c2, decEqCpuRequest r1 r2) of
+decEqKernelOrder (Rows c1 r1) (Rows c2 r2) = case (decEq c1 c2, decEq r1 r2) of
   (Yes Refl, Yes Refl) => Yes Refl
   (No neq, _) => No (\case Refl => neq Refl)
   (_, No neq) => No (\case Refl => neq Refl)
 decEqKernelOrder (Grid p1 r1 f1) (Grid p2 r2 f2) = case decEq p1 p2 of
   No neq => No (\case Refl => neq Refl)
-  Yes Refl => case (decEqPlanRequest r1 r2, decEqFpContract f1 f2) of
+  Yes Refl => case (decEqPlanRequest r1 r2, decEq f1 f2) of
     (Yes Refl, Yes Refl) => Yes Refl
     (No neq, _) => No (\case Refl => neq Refl)
     (_, No neq) => No (\case Refl => neq Refl)
