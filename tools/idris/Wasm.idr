@@ -277,7 +277,9 @@ rejectStandalone d = do
 
 allM : (a -> IO Bool) -> List a -> IO Bool
 allM _ [] = pure True
-allM f (x :: xs) = do True <- f x | False => pure False; allM f xs
+allM f (x :: xs) = do
+  True <- f x | False => pure False
+  allM f xs
 
 rejectReplay : Driver -> ReplayMode -> List String -> List Bits8 -> String -> List Bits8 -> IO Bool
 rejectReplay d mode srcArgs beforeWasm reqName contents = do
