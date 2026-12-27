@@ -8,6 +8,7 @@ import Data.List
 import Data.Nat
 import Data.Vect
 import UOp.Arena
+import UOp.Bits
 import UOp.Eval
 import UOp.Op
 import UOp.Typed
@@ -262,7 +263,7 @@ CafWrapSteps retTy oldRoot newRoot mId fId rId =
                  = Apart self oldRoot [] (put (At nx) (Live 0 Forcing) (snd (allocMemo {t = retTy} (Delayed self oldRoot []) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted))))
                      (\v, h2 => orFault h2 (do
                        x <- found retTy (Leaving oldRoot) v
-                       (_, cache) <- contents (the (Addr (Memos retTy)) (At nx)) h2
+                       (_, cache) <- contents {k = Memos retTy} (At nx) h2
                        map (x,) (dupVal (retTy ** x) (cache (Forced x)))))
 cafForceStep _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ok eqNx = rewrite ok in rewrite eqNx in Refl
 
@@ -313,7 +314,8 @@ failing "Mismatch between"
 0 headDropMapWhole : (idx : Nat) -> (vs : List Val) ->
                      Either (head' (drop idx (map Whole vs)) = Nothing)
                             (x : Val ** head' (drop idx (map Whole vs)) = Just (Whole x))
-headDropMapWhole _ [] = Left Refl
+headDropMapWhole Z [] = Left Refl
+headDropMapWhole (S _) [] = Left Refl
 headDropMapWhole Z (v :: _) = Right (v ** Refl)
 headDropMapWhole (S k) (_ :: vs) = headDropMapWhole k vs
 
@@ -323,39 +325,45 @@ StaticPromoteStepLaw =
   (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
   (u : UOpId) -> (r : RegionId) -> (xs : List UOpId) ->
   (sid, cid : Nat) -> (vs : List Val) -> (h : Heap) ->
-  let tag = MkCtorTag sid cid
-      fs = map Whole vs
-      freshNd = (mkStmtNode u (TSum sid) r xs (InstCon sid cid FreshCell)).node
-      staticNd = (mkStmtNode u (TSum sid) r xs (InstCon sid cid StaticCell)).node
-      hFresh = snd (construct FreshCell tag fs h)
-      hStatic = snd (construct StaticCell tag fs h)
-      a = the (Addr Cells) (At h.next)
-      v = the Val (TSum sid ** VCell a)
-  in ( nextWith oracle prog self freshNd vs h = Done (Right (construct FreshCell tag fs h))
-     , nextWith oracle prog self staticNd vs h = Done (Right (construct StaticCell tag fs h))
-     , (ps : List Val) -> plain tag fs h = Just ps ->
-       construct StaticCell tag fs h = construct FreshCell tag fs h
-     , plain tag fs h = Nothing ->
-       ( map Builtin.fst (contents a hStatic) = Right (Cell tag fs)
-       , map Builtin.fst (contents a hFresh) = Right (Cell tag fs)
-       , (tu, tv : UOpId) -> (tr : RegionId) ->
-         ( nextWith oracle prog self (mkStmtNode tu (TInt W32 Unsigned) tr [tv] InstTag).node [v] hStatic
-             = Done (Right (word W32 Unsigned (cast cid), hStatic))
-         , nextWith oracle prog self (mkStmtNode tu (TInt W32 Unsigned) tr [tv] InstTag).node [v] hFresh
-             = Done (Right (word W32 Unsigned (cast cid), hFresh)) )
-       , (site : Site) -> (idx : Nat) -> (t : Ty) ->
-         readField site idx t [v] hStatic = readField site idx t [v] hFresh
-       , dupVal v hStatic = Right hStatic
-       , dropVal VDFull v hStatic = Right hStatic
-       , dropVal VDUnshare v hStatic = Right hStatic
-       , resetCell (VCell a) hStatic = Right (Nothing, hStatic)
-       , isUniqueVal v hStatic = Right False
-       , dropVal VDUniqueDeep v hStatic = Left (FaultDropStatic a)
-       , hStatic.liveAllocCount = h.liveAllocCount
-       , heapTrace hStatic = heapTrace h
-       , heapTrace hFresh = heapTrace h
-       , hStatic.frames = h.frames
-       , hStatic.uncounted = h.uncounted ) )
+  ( nextWith oracle prog self (mkStmtNode u (TSum sid) r xs (InstCon sid cid FreshCell)).node vs h
+      = Done (Right (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h))
+  , nextWith oracle prog self (mkStmtNode u (TSum sid) r xs (InstCon sid cid StaticCell)).node vs h
+      = Done (Right (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
+  , (ps : List Val) -> plain (MkCtorTag sid cid) (map Whole vs) h = Just ps ->
+    construct StaticCell (MkCtorTag sid cid) (map Whole vs) h
+      = construct FreshCell (MkCtorTag sid cid) (map Whole vs) h
+  , plain (MkCtorTag sid cid) (map Whole vs) h = Nothing ->
+    ( map Builtin.fst (contents {k = Cells} (At h.next) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h)))
+        = Right (Cell (MkCtorTag sid cid) (map Whole vs))
+    , map Builtin.fst (contents {k = Cells} (At h.next) (snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h)))
+        = Right (Cell (MkCtorTag sid cid) (map Whole vs))
+    , (tu, tv : UOpId) -> (tr : RegionId) ->
+      ( nextWith oracle prog self (mkStmtNode tu (TInt W32 Unsigned) tr [tv] InstTag).node
+          [(TSum sid ** VCell (At h.next))] (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
+          = Done (Right (word W32 Unsigned (cast cid), snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h)))
+      , nextWith oracle prog self (mkStmtNode tu (TInt W32 Unsigned) tr [tv] InstTag).node
+          [(TSum sid ** VCell (At h.next))] (snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h))
+          = Done (Right (word W32 Unsigned (cast cid), snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h))) )
+    , (site : Site) -> (idx : Nat) -> (t : Ty) ->
+      readField site idx t [(TSum sid ** VCell (At h.next))] (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
+        = readField site idx t [(TSum sid ** VCell (At h.next))] (snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h))
+    , dupVal (TSum sid ** VCell (At h.next)) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
+        = Right (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
+    , dropVal VDFull (TSum sid ** VCell (At h.next)) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
+        = Right (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
+    , dropVal VDUnshare (TSum sid ** VCell (At h.next)) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
+        = Right (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
+    , resetCell (VCell (At h.next)) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
+        = Right (Nothing, snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
+    , isUniqueVal (TSum sid ** VCell (At h.next)) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
+        = Right False
+    , dropVal VDUniqueDeep (TSum sid ** VCell (At h.next)) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
+        = Left (FaultDropStatic (the (Addr Cells) (At h.next)))
+    , (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h)).liveAllocCount = h.liveAllocCount
+    , heapTrace (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h)) = heapTrace h
+    , heapTrace (snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h)) = heapTrace h
+    , (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h)).frames = h.frames
+    , (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h)).uncounted = h.uncounted ) )
 
 0 staticCellObs :
   (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
@@ -366,34 +374,41 @@ StaticPromoteStepLaw =
   (allocsMade, rcOpsCount : Nat) -> (uncounted : List Nat) ->
   (0 eqNx : (nx == nx) = True) ->
   (0 plEq : plain (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted) = Nothing) ->
-  let tag = MkCtorTag sid cid
-      fs = map Whole vs
-      h = MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted
-      hFresh = snd (construct FreshCell tag fs h)
-      hStatic = snd (construct StaticCell tag fs h)
-      a = the (Addr Cells) (At nx)
-      v = the Val (TSum sid ** VCell a)
-  in ( map Builtin.fst (contents a hStatic) = Right (Cell tag fs)
-     , map Builtin.fst (contents a hFresh) = Right (Cell tag fs)
-     , (tu, tv : UOpId) -> (tr : RegionId) ->
-       ( nextWith oracle prog self (mkStmtNode tu (TInt W32 Unsigned) tr [tv] InstTag).node [v] hStatic
-           = Done (Right (word W32 Unsigned (cast cid), hStatic))
-       , nextWith oracle prog self (mkStmtNode tu (TInt W32 Unsigned) tr [tv] InstTag).node [v] hFresh
-           = Done (Right (word W32 Unsigned (cast cid), hFresh)) )
-     , (site : Site) -> (idx : Nat) -> (t : Ty) ->
-       readField site idx t [v] hStatic = readField site idx t [v] hFresh
-     , dupVal v hStatic = Right hStatic
-     , dropVal VDFull v hStatic = Right hStatic
-     , dropVal VDUnshare v hStatic = Right hStatic
-     , resetCell (VCell a) hStatic = Right (Nothing, hStatic)
-     , isUniqueVal v hStatic = Right False
-     , dropVal VDUniqueDeep v hStatic = Left (FaultDropStatic a)
-     , hStatic.liveAllocCount = h.liveAllocCount
-     , heapTrace hStatic = heapTrace h
-     , heapTrace hFresh = heapTrace h
-     , hStatic.frames = h.frames
-     , hStatic.uncounted = h.uncounted )
-staticCellObs _ _ _ _ _ _ _ _ _ _ _ _ _ eqNx plEq =
+  ( map Builtin.fst (contents {k = Cells} (At nx) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted))))
+      = Right (Cell (MkCtorTag sid cid) (map Whole vs))
+  , map Builtin.fst (contents {k = Cells} (At nx) (snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted))))
+      = Right (Cell (MkCtorTag sid cid) (map Whole vs))
+  , (tu, tv : UOpId) -> (tr : RegionId) ->
+    ( nextWith oracle prog self (mkStmtNode tu (TInt W32 Unsigned) tr [tv] InstTag).node
+        [(TSum sid ** VCell (At nx))] (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
+        = Done (Right (word W32 Unsigned (cast cid), snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted))))
+    , nextWith oracle prog self (mkStmtNode tu (TInt W32 Unsigned) tr [tv] InstTag).node
+        [(TSum sid ** VCell (At nx))] (snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
+        = Done (Right (word W32 Unsigned (cast cid), snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))) )
+  , (site : Site) -> (idx : Nat) -> (t : Ty) ->
+    readField site idx t [(TSum sid ** VCell (At nx))] (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
+      = readField site idx t [(TSum sid ** VCell (At nx))] (snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
+  , dupVal (TSum sid ** VCell (At nx)) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
+      = Right (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
+  , dropVal VDFull (TSum sid ** VCell (At nx)) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
+      = Right (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
+  , dropVal VDUnshare (TSum sid ** VCell (At nx)) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
+      = Right (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
+  , resetCell (VCell (At nx)) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
+      = Right (Nothing, snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
+  , isUniqueVal (TSum sid ** VCell (At nx)) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
+      = Right False
+  , dropVal VDUniqueDeep (TSum sid ** VCell (At nx)) (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
+      = Left (FaultDropStatic (the (Addr Cells) (At nx)))
+  , (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted))).liveAllocCount
+      = (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted).liveAllocCount
+  , heapTrace (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
+      = heapTrace (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)
+  , heapTrace (snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
+      = heapTrace (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)
+  , (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted))).frames = frames
+  , (snd (construct StaticCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted))).uncounted = uncounted )
+staticCellObs _ _ _ _ vs _ _ _ _ _ _ _ _ _ eqNx plEq =
   rewrite plEq in rewrite eqNx in
     ( Refl
     , Refl
@@ -413,14 +428,21 @@ staticCellObs _ _ _ _ _ _ _ _ _ _ _ _ _ eqNx plEq =
     , Refl
     , Refl )
 
-0 staticConStep : (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
-                  (u : UOpId) -> (r : RegionId) -> (xs : List UOpId) ->
-                  (sid, cid : Nat) -> (kind : Formation) -> (0 noHoles : holeMask kind = 0) ->
-                  (vs : List Val) -> (h : Heap) ->
-                  (0 ok : decEqTy (TSum sid) (TSum sid) = Yes Refl) ->
-                  nextWith oracle prog self (mkStmtNode u (TSum sid) r xs (InstCon sid cid kind)).node vs h
-                    = Done (Right (construct kind (MkCtorTag sid cid) (map Whole vs) h))
-staticConStep _ _ _ _ _ _ _ _ _ noHoles _ _ ok = rewrite noHoles in rewrite ok in Refl
+0 staticConFreshStep : (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
+                       (u : UOpId) -> (r : RegionId) -> (xs : List UOpId) ->
+                       (sid, cid : Nat) -> (vs : List Val) -> (h : Heap) ->
+                       (0 ok : decEqTy (TSum sid) (TSum sid) = Yes Refl) ->
+                       nextWith oracle prog self (mkStmtNode u (TSum sid) r xs (InstCon sid cid FreshCell)).node vs h
+                         = Done (Right (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h))
+staticConFreshStep _ _ _ _ _ _ _ _ _ _ ok = rewrite ok in Refl
+
+0 staticConStaticStep : (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
+                        (u : UOpId) -> (r : RegionId) -> (xs : List UOpId) ->
+                        (sid, cid : Nat) -> (vs : List Val) -> (h : Heap) ->
+                        (0 ok : decEqTy (TSum sid) (TSum sid) = Yes Refl) ->
+                        nextWith oracle prog self (mkStmtNode u (TSum sid) r xs (InstCon sid cid StaticCell)).node vs h
+                          = Done (Right (construct StaticCell (MkCtorTag sid cid) (map Whole vs) h))
+staticConStaticStep _ _ _ _ _ _ _ _ _ _ ok = rewrite ok in Refl
 
 export
 0 staticPromoteStepLaw : StaticPromoteStepLaw
@@ -428,24 +450,28 @@ staticPromoteStepLaw oracle prog self u r xs sid cid vs (MkHeap nx objs cs frs t
   with (decEqTy (TSum sid) (TSum sid)) proof ok
   _ | No no = void (no Refl)
   _ | Yes Refl =
-    ( staticConStep oracle prog self u r xs sid cid FreshCell Refl vs (MkHeap nx objs cs frs tr am rc unc) ok
-    , staticConStep oracle prog self u r xs sid cid StaticCell Refl vs (MkHeap nx objs cs frs tr am rc unc) ok
+    ( staticConFreshStep oracle prog self u r xs sid cid vs (MkHeap nx objs cs frs tr am rc unc) ok
+    , staticConStaticStep oracle prog self u r xs sid cid vs (MkHeap nx objs cs frs tr am rc unc) ok
     , \_, plEq => rewrite plEq in Refl
     , \plEq => staticCellObs oracle prog self sid cid vs nx objs cs frs tr am rc unc (equalNatSelf nx) plEq )
 
 -- Concrete nested constant promotion positive observation on `emptyHeap`:
 -- inner = Con(0, 0, [10]), outer = Con(0, 1, [20, inner]).
+public export
 nestedInnerFields : List Field
 nestedInnerFields = [Whole (TInt W64 Signed ** word W64 Signed 10)]
 
+public export
 nestedOuterFields : Value (TSum 0) -> List Field
 nestedOuterFields vIn = [Whole (TInt W64 Signed ** word W64 Signed 20), Whole (TSum 0 ** vIn)]
 
+public export
 nestedFreshOuter : (Value (TSum 0), Heap)
 nestedFreshOuter =
   let (vIn, h1) = construct FreshCell (MkCtorTag 0 0) nestedInnerFields emptyHeap
   in construct FreshCell (MkCtorTag 0 1) (nestedOuterFields vIn) h1
 
+public export
 nestedStaticOuter : (Value (TSum 0), Heap)
 nestedStaticOuter =
   let (vIn, h1) = construct StaticCell (MkCtorTag 0 0) nestedInnerFields emptyHeap
