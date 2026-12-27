@@ -629,15 +629,16 @@ lowerDataCon cb fc dconName tag arity args lenv expTy b0 = do
 
 -- Evaluate the declared operand even when the result is discarded.
 -- Additional actuals apply only to the computed result, in source order.
-suppliedResult : LowerCallbacks -> FC -> LocalEnv vars ->
-                 (Term vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)) ->
-                 Term vars -> Term vars -> List (Term vars) -> Ty -> FnBuilder ->
-                 LowerM (UOpId, FnBuilder)
-suppliedResult cb fc lenv evaluate tyTm value extra expTy b0 =
+supplied : LowerCallbacks -> FC -> LocalEnv vars ->
+           (Term vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)) ->
+           Term vars -> Term vars -> List (Term vars) -> FnBuilder -> LowerM (UOpId, Ty, FnBuilder)
+supplied cb fc lenv evaluate tyTm value extra b0 =
   bindL (lowerTypeTerm fc (substStaticEnv lenv tyTm)) $ \source =>
   bindL (evaluate value source b0) $ \(u, paid) =>
-  bindL (applyClosureArgs cb fc lenv u source extra paid) $ \(v, ty, done) =>
-    coerceUnionVal fc v ty expTy done
+    applyClosureArgs cb fc lenv u source extra paid
+
+asResult : FC -> Ty -> (UOpId, Ty, FnBuilder) -> LowerM (UOpId, FnBuilder)
+asResult fc target (v, ty, done) = coerceUnionVal fc v ty target done
 
 ||| Whether a call gives a value to go on with or ends its region.
 public export
@@ -653,21 +654,14 @@ liftCallOut : (m : CallDest) -> (UOpId, FnBuilder) -> CallOut m
 liftCallOut DestExpr r      = r
 liftCallOut DestTail (u, b) = (YieldValue u, b)
 
-isVoidTy : Ty -> LowerM Bool
-isVoidTy (TSum sid) = bindL (lookupSumInfo sid) $ \mSi => ok (maybe False (isNil . (.ctors)) mSi)
-isVoidTy _          = ok False
-
-voidTail : Ty -> FC -> Core (Either FrontErr (UOpId, FnBuilder)) ->
-           Core (Either FrontErr RegionEnd) -> LowerM RegionEnd
-voidTail expTy crashFc evalUnit regular =
-  bindL (isVoidTy expTy) $ \isVoid =>
-    if not isVoid then regular
-    else bindL evalUnit $ \(_, paid) => ok (CrashAt CrashPremiseFalse (fcToLoc crashFc), paid)
-
-voidOrElse : (m : CallDest) -> Ty -> FC -> Core (Either FrontErr (UOpId, FnBuilder)) ->
-             Core (Either FrontErr (CallOut m)) -> LowerM (CallOut m)
-voidOrElse DestExpr _     _       _        regular = regular
-voidOrElse DestTail expTy crashFc evalUnit regular = voidTail expTy crashFc evalUnit regular
+-- Only the primitive can end a refutation. Its strict operand has
+-- already been evaluated at its own type. No unit result is required.
+castResult : (m : CallDest) -> FC -> Ty -> (UOpId, Ty, FnBuilder) -> LowerM (CallOut m)
+castResult DestTail fc t@(TSum sid) value@(_, _, paid) =
+  bindL (lookupSumInfo sid) $ \case
+    Just (MkSumInfo _ _ [] (Nominal _)) => ok (CrashAt CrashPremiseFalse (fcToLoc fc), paid)
+    _ => map (liftCallOut DestTail) <$> asResult fc t value
+castResult m fc t value = map (liftCallOut m) <$> asResult fc t value
 
 export
 lowerAtDest : (m : CallDest) -> LowerCallbacks -> FC -> LocalEnv ws -> Term ws -> Ty ->
@@ -678,7 +672,7 @@ lowerAtDest DestTail cb fc env tm ty b = cb.cbLowerTail fc env tm (TargetReturn 
 lowerExecAtDest : (m : CallDest) -> LowerCallbacks -> FC -> LocalEnv vars ->
                   Term vars -> Term vars -> List (Term vars) -> Ty -> FnBuilder -> LowerM (CallOut m)
 lowerExecAtDest m cb fc lenv tyTm actTm extra expTy b =
-  let runSup = suppliedResult cb fc lenv (cb.cbLowerExecIO fc lenv) tyTm actTm extra expTy b
+  let runSup = bindL (supplied cb fc lenv (cb.cbLowerExecIO fc lenv) tyTm actTm extra b) $ \v => asResult fc expTy v
       runTail : Core (Either FrontErr RegionEnd)
       runTail = case extra of
         [] => bindL (lowerTypeTerm fc (substStaticEnv lenv tyTm)) $ \aTy =>
@@ -765,11 +759,10 @@ lowerPrimAppMode m cb fc fullN {arity} pfn args lenv expTy b0 = case pfn of
     st <- get LSt
     if isUserSite st.userMods st.activeFn.inUserCode fc || st.activeFn.inDecEqCore
       then failE (refuse RefEscapeHatch fc "prim__believe_me is forbidden in the strict subset" "remove believe_me from the program")
-      else let run : Ty -> Core (Either FrontErr (UOpId, FnBuilder))
-               run tgtTy = case args of
-                 sourceTm :: _ :: value :: extra => suppliedResult cb fc lenv (cb.cbLowerExpr fc lenv) sourceTm value extra tgtTy b0
-                 _ => lowerPartialApp cb fc Func fullN arity args lenv tgtTy b0
-           in voidOrElse m expTy fc (run TUnit) (map (liftCallOut m) <$> run expTy)
+      else case args of
+        sourceTm :: _ :: value :: extra =>
+          bindL (supplied cb fc lenv (cb.cbLowerExpr fc lenv) sourceTm value extra b0) $ \v => castResult m fc expTy v
+        _ => map (liftCallOut m) <$> lowerPartialApp cb fc Func fullN arity args lenv expTy b0
   Crash => case m of
     DestExpr => failE (refuse RefUnsupported fc "prim__crash in non-tail position" "place prim__crash in tail position")
     DestTail => lowerCrashTail cb fc lenv args b0
@@ -1134,7 +1127,7 @@ lowerResolvedFuncApp m cb callFc refFc fullN known args lenv expTy b0 = do
         else case (expTy, !(exitOperand fullN lenv args)) of
           (TClosure _, Just (loc, name, code)) =>
             map (liftCallOut m) <$> lowerExternalHook cb loc HookExit name [code] lenv expTy b0
-          _ => voidOrElse m expTy userLoc (dispatchRegular DestExpr True rawFc TUnit) (dispatchRegular m True rawFc expTy)
+          _ => dispatchRegular m True rawFc expTy
     Just FnAssertion =>
       if isUserSite st.userMods st.activeFn.inUserCode rawFc
         then failE (refuse RefEscapeHatch rawFc (show fullN ++ " is forbidden in user code")
@@ -1145,7 +1138,7 @@ lowerResolvedFuncApp m cb callFc refFc fullN known args lenv expTy b0 = do
         then failE (refuse RefLibrary rawFc "PrimIO.unsafePerformIO is forbidden in the strict subset"
                       "keep IO actions inside IO instead of escaping with unsafePerformIO")
         else map (liftCallOut m) <$> case args of
-          tyTm :: act :: extra => suppliedResult cb rawFc lenv (cb.cbLowerExecIO rawFc lenv) tyTm act extra expTy b0
+          tyTm :: act :: extra => bindL (supplied cb rawFc lenv (cb.cbLowerExecIO rawFc lenv) tyTm act extra b0) $ \v => asResult rawFc expTy v
           _ => lowerPartialApp cb rawFc Func fullN 2 args lenv expTy b0
     Just (FnControl CtrlFromPrim) => case args of
       [_, fnTm] => lowerAtDest m cb rawFc lenv fnTm expTy b0
