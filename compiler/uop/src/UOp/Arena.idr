@@ -2832,22 +2832,22 @@ cafIdentity fetch nd = do
   guard (seed.ty == TSum sid && nd.ty == TIORef seed.ty)
   Just (sid, cid)
 
--- Reject mutable cell, linear array, raw buffer, and strictly-linear return
--- types (including nested inside products, vectors, or memos) on shared CAFs.
-mutual
-  cafForbiddenRes : Ty -> Bool
-  cafForbiddenRes (TIORef _)    = True
-  cafForbiddenRes (TIOArray _)  = True
-  cafForbiddenRes (TLArray _ _) = True
-  cafForbiddenRes TBuffer       = True
-  cafForbiddenRes (TProd ts)    = cafForbiddenResList ts
-  cafForbiddenRes (TVec _ t)    = cafForbiddenRes t
-  cafForbiddenRes (TMemo t)     = cafForbiddenRes t
-  cafForbiddenRes t             = isStrictlyLinearTy t
-
-  cafForbiddenResList : List Ty -> Bool
-  cafForbiddenResList []        = False
-  cafForbiddenResList (t :: ts) = cafForbiddenRes t || cafForbiddenResList ts
+-- Transitive immutable-result closure over `Declarations`, reusing A4's
+-- `UOp.Types.inspectTy ImmutableResult`. Consumes one tick per newly visited
+-- `TSum` (`ix.sumFields.count`) so `TProd`/`TVec`/`TMemo` traverse structurally
+-- and unrelated sums never change the answer.
+immutableCafTy : Declarations -> Ty -> Bool
+immutableCafTy ix t = isJust (inspectTy ImmutableResult (visit ix.sumFields.count) t SS.empty)
+  where
+    visitCtors : Nat -> List (Ranked Ty) -> SS.SortedSet Nat -> Maybe (SS.SortedSet Nat)
+    visit : Nat -> Nat -> SS.SortedSet Nat -> Maybe (SS.SortedSet Nat)
+    visit Z sid seen = if SS.contains sid seen then Just seen else Nothing
+    visit (S k) sid seen =
+      if SS.contains sid seen then Just seen
+      else atId sid ix.sumFields >>= \ctors => visitCtors k ctors.rankedSpine (SS.insert sid seen)
+    visitCtors _ [] seen = Just seen
+    visitCtors k (fields :: rest) seen =
+      inspectFields ImmutableResult (visit k) fields.rankedSpine seen >>= visitCtors k rest
 
 ||| Phase legality of an instruction node, including sub-opcode phase gates:
 ||| constructor TRMC holes (`OpHole`), `AllocCaf`, and shared CAF delays
@@ -2861,8 +2861,8 @@ checkNodePhase ph nd = do
     InstCon _ _ kind =>
       when (holeMask kind /= 0 && not (allowedInPhase ph OpHole)) $
         Left (ErrPhaseViolation ph OpHole nd.nodeId)
-    InstMemoDelay True _ =>
-      unless (isJust (decidePhaseLe (allocMinPhase AllocCaf) ph)) $
+    InstMemoDelay caf _ =>
+      unless (memoDelayPhaseOk caf ph) $
         Left (ErrPhaseViolation ph nd.op nd.nodeId)
     InstAlloc kind =>
       unless (isJust (decidePhaseLe (allocMinPhase kind) ph)) $
@@ -2923,7 +2923,7 @@ checkInstruction ph env returns nd tys = do
       checkChild env nd.home RgnMemo memoR
       unless (memoCapturesOk caf tys) (err TCRSharedMemoHasCaptures)
       when caf $ case nd.ty of
-        TMemo resTy => when (cafForbiddenRes resTy) bad
+        TMemo resTy => unless (immutableCafTy env.index resTy) bad
         _ => bad
     InstMemoForce _ => case tys of [TMemo a] => unless (nd.ty == a) bad; _ => bad
     InstArrayBuild rk bR => do

@@ -1088,11 +1088,29 @@ data KernelOrigin : (0 world : CheckedWorld) -> (0 gd : GlobalDef) ->
                  (0 derived : KernelProvenance world gd owner site spec ord) ->
                  KernelOrigin world gd owner site spec ord
 
-checkLibraryContract : ImageKind -> List1 FnGraph -> Either AdmitError ()
-checkLibraryContract ProgramImage _ = Right ()
-checkLibraryContract (LibraryImage contract) entryFns = do
-  (ops, _) <- mapFst (ErrInvalidContract . show) (decodeRelease contract)
-  mapFst (ErrInvalidContract . show) (verifyExportOrder ops (forget entryFns))
+export
+data ImageLibrary : ImageKind -> Type where
+  NoLibrary   : ImageLibrary ProgramImage
+  WithLibrary : {0 rootFns : List FnGraph} ->
+                AdmittedContract contract rootFns -> ImageLibrary (LibraryImage contract)
+
+admitImageContract : (img : ImageKind) -> List1 FnGraph -> Either AdmitError (ImageLibrary img)
+admitImageContract ProgramImage _ = Right NoLibrary
+admitImageContract (LibraryImage contract) entryFns =
+  map WithLibrary (mapFst (ErrInvalidContract . show) (admitLibraryContract contract (forget entryFns)))
+
+export
+libraryOps : ImageLibrary (LibraryImage contract) -> List WireOp
+libraryOps (WithLibrary c) = contractOps c
+
+export
+libraryDefs : ImageLibrary (LibraryImage contract) -> List WireDef
+libraryDefs (WithLibrary c) = contractDefs c
+
+export
+0 libraryReleased : (lib : ImageLibrary (LibraryImage contract)) ->
+                    decodeRelease contract = Right (libraryOps lib, libraryDefs lib)
+libraryReleased (WithLibrary c) = contractReleased c
 
 checkOk : (r : Either e a) -> (e -> FrontErr) -> Either FrontErr (Subset a (\v => r = Right v))
 checkOk (Left err) f = Left (f err)
@@ -1186,7 +1204,8 @@ namespace Lower
              (0 labels : distinctLabels chk.mod.fns = Right ()) ->
              (0 entryFns : List1 FnGraph) ->
              (0 entries : imageEntries img chk.mod.roots Prelude.Basics.id (\fn => find (\f => f.fnId == fn) chk.mod.fns) = Right entryFns) ->
-             (0 contractOk : checkLibraryContract img entryFns = Right ()) ->
+             (0 lib : ImageLibrary img) ->
+             (0 contractOk : admitImageContract img entryFns = Right lib) ->
              (0 sites : placements place bodies = Right facts.uses) -> Admission world img chk facts
     KernelIssued : {0 chk : VerifiedModule PhPreDefunc imports} ->
                    {0 gd : GlobalDef} ->
@@ -1207,27 +1226,33 @@ namespace Lower
   export
   0 admissionProducers : {0 img : ImageKind} -> {0 chk : VerifiedModule PhPreDefunc imports} ->
                          Admission world img chk facts -> facts.producers = producerKeys world
-  admissionProducers (Issued _ _ fromWorld _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = fromWorld
+  admissionProducers (Issued _ _ fromWorld _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = fromWorld
   admissionProducers (KernelIssued _ _ _ fromWorld _ _ _ _ _ _ _ _) = fromWorld
 
   export
   data SourceGraph : (0 hw : HwTarget) -> (0 imports : RustRegistry) -> Type where
     Translated : {0 world : CheckedWorld} -> Execution hw imports -> (image : ImageKind) -> String ->
                  (checked : VerifiedModule PhPreDefunc imports) -> (facts : Interpretation) ->
+                 ImageLibrary image ->
                  (0 issued : Admission world image checked facts) -> SourceGraph hw imports
 
   export 0 (.checkedIn) : SourceGraph hw imports -> CheckedWorld
-  (.checkedIn) (Translated {world} _ _ _ _ _ _) = world
+  (.checkedIn) (Translated {world} _ _ _ _ _ _ _) = world
   export (.intent) : SourceGraph hw imports -> Execution hw imports
-  (.intent) (Translated intent _ _ _ _ _) = intent
+  (.intent) (Translated intent _ _ _ _ _ _) = intent
   export (.product) : SourceGraph hw imports -> ImageKind
-  (.product) (Translated _ image _ _ _ _) = image
+  (.product) (Translated _ image _ _ _ _ _) = image
   export (.origin) : SourceGraph hw imports -> String
-  (.origin) (Translated _ _ path _ _ _) = path
+  (.origin) (Translated _ _ path _ _ _ _) = path
   export (.input) : SourceGraph hw imports -> VerifiedModule PhPreDefunc imports
-  (.input) (Translated _ _ _ graph _ _) = graph
+  (.input) (Translated _ _ _ graph _ _ _) = graph
   export (.interpretation) : SourceGraph hw imports -> Interpretation
-  (.interpretation) (Translated _ _ _ _ facts _) = facts
+  (.interpretation) (Translated _ _ _ _ facts _ _) = facts
+
+  ||| Sealed library contract decoded and order-verified once at admission.
+  export
+  sourceLibrary : (src : SourceGraph hw imports) -> ImageLibrary src.product
+  sourceLibrary (Translated _ _ _ _ _ lib _) = lib
 
   ||| Dependent result matching `UOp.Emit.Driver.Translation i w` without
   ||| importing `Driver`. Carries erased intent and world equalities from the
@@ -1288,13 +1313,13 @@ namespace Lower
     Element linked _ <- checkOk (checkLinked PhPreDefunc imports m) (ErrInternal path . Unadmitted . ErrAdmitVerify)
     Element () labels <- checkOk (distinctLabels m.fns) (ErrInternal path . Unadmitted)
     Element entryFns entries <- checkOk (imageEntries image m.roots Prelude.Basics.id (\fn => find (\f => f.fnId == fn) m.fns)) (ErrInternal path . Unadmitted)
-    Element () contractOk <- checkOk (checkLibraryContract image entryFns) (ErrInternal path . Unadmitted)
+    Element lib contractOk <- checkOk (admitImageContract image entryFns) (ErrInternal path . Unadmitted)
     Element uses sites <- checkOk (placements place bodies) (ErrInternal path . Misbuilt . show)
     Right (Element (Translated {world} intent image path (MkVerifiedModule m linked)
-      (Interpreted (producerKeys world) uses Nothing)
+      (Interpreted (producerKeys world) uses Nothing) lib
       (Issued owner localRoot Builtin.Refl Builtin.Refl worker source others workers plan targets start workersInBound
               wrappers raw made selected bodies listed exact place numEq labels
-              entryFns entries contractOk sites))
+              entryFns entries lib contractOk sites))
       (Builtin.Refl, Builtin.Refl))
 
   ||| Construction- and origin-indexed kernel admission covering all 4 closed
@@ -1319,7 +1344,7 @@ namespace Lower
     Element linked _ <- checkOk (checkLinked PhPreDefunc UOp.ExtSym.noImports (kernelModule (sourceGraph (constructKernel spec)) [])) (ErrInternal path . Unadmitted . ErrAdmitVerify)
     Right (Element (Translated {world} intent ProgramImage path
       (MkVerifiedModule (kernelModule (sourceGraph (constructKernel spec)) []) linked)
-      (Interpreted (p :: ps) [] (Just site))
+      (Interpreted (p :: ps) [] (Just site)) NoLibrary
       (KernelIssued owner localRoot site (sym prodEq) Builtin.Refl spec ord ck provenance Builtin.Refl labels Builtin.Refl))
       ((Builtin.Refl, intentEq), (Builtin.Refl, Builtin.Refl)))
 

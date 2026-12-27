@@ -312,3 +312,41 @@ decodeRelease bytes = do
     validOp : SortedSet String -> WireOp -> Bool
     validOp names op = all (valid names) op.args && valid names op.result &&
                        maybe True (valid names) op.failure
+
+||| Sealed IDRC release contract verified once against the ordered exported
+||| root functions. Shared by `Front.admitTranslation`, `Request.decodeRequestEnvelope`,
+||| and offered to `@A6` (`Emit.Stack`/`Layout`) to retire duplicate decoding.
+export
+record AdmittedContract (0 contract : List Bits8) (0 rootFns : List FnGraph) where
+  constructor CheckedContract
+  ops  : List WireOp
+  defs : List WireDef
+  0 released : decodeRelease contract = Right (ops, defs)
+  0 ordered  : verifyExportOrder ops rootFns = Right ()
+
+export
+contractOps : AdmittedContract contract rootFns -> List WireOp
+contractOps (CheckedContract ops _ _ _) = ops
+
+export
+contractDefs : AdmittedContract contract rootFns -> List WireDef
+contractDefs (CheckedContract _ defs _ _) = defs
+
+export
+0 contractReleased : (c : AdmittedContract contract rootFns) ->
+                     decodeRelease contract = Right (contractOps c, contractDefs c)
+contractReleased (CheckedContract _ _ rel _) = rel
+
+export
+0 contractOrdered : (c : AdmittedContract contract rootFns) ->
+                    verifyExportOrder (contractOps c) rootFns = Right ()
+contractOrdered (CheckedContract _ _ _ ord) = ord
+
+export
+admitLibraryContract : (contract : List Bits8) -> (rootFns : List FnGraph) ->
+                       Either ContractError (AdmittedContract contract rootFns)
+admitLibraryContract contract rootFns with (decodeRelease contract) proof rel
+  _ | Left err = Left err
+  _ | Right (ops, defs) with (verifyExportOrder ops rootFns) proof ord
+    _ | Left err = Left err
+    _ | Right () = Right (CheckedContract ops defs rel ord)

@@ -268,11 +268,11 @@ decodeRequestEnvelope (0x55 :: 0x49 :: 0x52 :: 0x51 :: ver :: rest) = do
   case abi of
     Nothing => Right ()
     Just contractBytes => do
-      (ops, _) <- mapFst (const (ErrMalformedRequestSection 0)) (decodeRelease contractBytes)
       let findRoot = \fn => find (\f => f.fnId == fn) decoded.fns
       Just rootFns <- pure (traverse findRoot (forget decoded.roots))
         | Nothing => Left (ErrMalformedRequestSection 0)
-      mapFst (const (ErrMalformedRequestSection 0)) (verifyExportOrder ops rootFns)
+      _ <- mapFst (const (ErrMalformedRequestSection 0)) (admitLibraryContract contractBytes rootFns)
+      Right ()
   Right (MkRequestEnvelope ver abi claimRoots grantSec bodyBytes)
 decodeRequestEnvelope _ = Left (ErrRequestWire (ErrBadMagic ContainerRequest))
 
