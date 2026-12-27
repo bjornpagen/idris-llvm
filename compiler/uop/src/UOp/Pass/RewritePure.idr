@@ -361,12 +361,14 @@ trySimplifyPureWith getTy getNd resolve nd = case (nd.instr, nd.src) of
       let x = resolve xRaw
       in case getTy x of
         Nothing => SimpNone
-        Just ty => if ty == nd.ty then SimpAlias x else case (cop, ty, nd.ty) of
-          (CastNumNarrow, TInt w1 Unsigned, TInt w2 _) =>
-            if widthBits w1 < widthBits w2 then SimpRewriteNode (InstCast CastZExt) [x]
-            else if w1 == w2 then SimpRewriteNode (InstCast CastBitcast) [x]
-            else SimpNone
-          _ => SimpNone) (integerRoundTrip cop nd.ty inner)
+        Just ty => case castFinBoundRequired CastBitcast ty inner.ty of
+          Just _ => SimpNone
+          Nothing => if ty == nd.ty then SimpAlias x else case (cop, ty, nd.ty) of
+            (CastNumNarrow, TInt w1 Unsigned, TInt w2 _) =>
+              if widthBits w1 < widthBits w2 then SimpRewriteNode (InstCast CastZExt) [x]
+              else if w1 == w2 then SimpRewriteNode (InstCast CastBitcast) [x]
+              else SimpNone
+            _ => SimpNone) (integerRoundTrip cop nd.ty inner)
 
     simplifyWhere : Maybe UOpNode -> UOpId -> UOpId -> UOpId -> SimplifyOutcome
     simplifyWhere mc c t f = if t == f then SimpAlias t else case (nd.ty, getC t, getC f) of
@@ -454,3 +456,57 @@ trySimplifyPureWith getTy getNd resolve nd = case (nd.instr, nd.src) of
         AluULt => if hasIntSign Unsigned x then SimpConst (CBool False) else SimpNone
         _ => SimpNone
       _ => SimpNone
+
+public export
+0 finNarrowRoundTripRejected :
+  (u0, u1 : UOpId) -> (inner, outer : UOpNode) ->
+  (getTy : UOpId -> Maybe Ty) ->
+  (0 oInstr : outer.instr = InstCast CastBitcast) ->
+  (0 oSrc : outer.src = [u1]) ->
+  (0 oTy : outer.ty = TInt W8 Unsigned) ->
+  (0 iInstr : inner.instr = InstCast CastBitcast) ->
+  (0 iSrc : inner.src = [u0]) ->
+  (0 iTy : inner.ty = TFin 3) ->
+  (0 tyU1 : getTy u1 = Just (TFin 3)) ->
+  (0 tyU0 : getTy u0 = Just (TInt W8 Unsigned)) ->
+  trySimplifyPureWith getTy (const (Just inner)) id outer = SimpNone
+finNarrowRoundTripRejected _ _ _ _ _ oInstr oSrc oTy iInstr iSrc iTy tyU1 tyU0 =
+  rewrite oInstr in rewrite oSrc in rewrite oTy in
+  rewrite iInstr in rewrite iSrc in rewrite iTy in
+  rewrite tyU1 in rewrite tyU0 in Refl
+
+public export
+0 finTotalRoundTripPreserved :
+  (u0, u1 : UOpId) -> (inner, outer : UOpNode) ->
+  (getTy : UOpId -> Maybe Ty) ->
+  (0 oInstr : outer.instr = InstCast CastBitcast) ->
+  (0 oSrc : outer.src = [u1]) ->
+  (0 oTy : outer.ty = TFin 3) ->
+  (0 iInstr : inner.instr = InstCast CastBitcast) ->
+  (0 iSrc : inner.src = [u0]) ->
+  (0 iTy : inner.ty = TInt W8 Unsigned) ->
+  (0 tyU1 : getTy u1 = Just (TInt W8 Unsigned)) ->
+  (0 tyU0 : getTy u0 = Just (TFin 3)) ->
+  trySimplifyPureWith getTy (const (Just inner)) id outer = SimpAlias u0
+finTotalRoundTripPreserved _ _ _ _ _ oInstr oSrc oTy iInstr iSrc iTy tyU1 tyU0 =
+  rewrite oInstr in rewrite oSrc in rewrite oTy in
+  rewrite iInstr in rewrite iSrc in rewrite iTy in
+  rewrite tyU1 in rewrite tyU0 in Refl
+
+failing "Mismatch between"
+  0 negFinNarrowRoundTripErased :
+    (u0, u1 : UOpId) -> (inner, outer : UOpNode) ->
+    (getTy : UOpId -> Maybe Ty) ->
+    (0 oInstr : outer.instr = InstCast CastBitcast) ->
+    (0 oSrc : outer.src = [u1]) ->
+    (0 oTy : outer.ty = TInt W8 Unsigned) ->
+    (0 iInstr : inner.instr = InstCast CastBitcast) ->
+    (0 iSrc : inner.src = [u0]) ->
+    (0 iTy : inner.ty = TFin 3) ->
+    (0 tyU1 : getTy u1 = Just (TFin 3)) ->
+    (0 tyU0 : getTy u0 = Just (TInt W8 Unsigned)) ->
+    trySimplifyPureWith getTy (const (Just inner)) id outer = SimpAlias u0
+  negFinNarrowRoundTripErased _ _ _ _ _ oInstr oSrc oTy iInstr iSrc iTy tyU1 tyU0 =
+    rewrite oInstr in rewrite oSrc in rewrite oTy in
+    rewrite iInstr in rewrite iSrc in rewrite iTy in
+    rewrite tyU1 in rewrite tyU0 in Refl

@@ -74,7 +74,7 @@ movable : UOpNode -> Bool
 movable n = plain n.ty && case n.instr of
   InstConst _ => True
   InstAlu op => not (aluRequiresNonZero op)
-  InstCast op => not (castNeedsFinite op) && floatingRecipe n
+  InstCast op => not (castNeedsFinite op) && floatingRecipe n && (case (op, n.ty) of (CastBitcast, TFin _) => False; _ => True)
   InstWhere => floatingRecipe n
   _ => False
 

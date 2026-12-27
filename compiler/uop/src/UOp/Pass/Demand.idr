@@ -16,7 +16,6 @@ import UOp.Pass.DefuncGraph
 import UOp.Pass.Layout
 import UOp.Pass.StaticPromote
 import UOp.Pass.STTables
-import UOp.Props
 import UOp.Typed
 import UOp.Types
 

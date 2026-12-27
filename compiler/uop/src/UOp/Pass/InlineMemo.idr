@@ -55,11 +55,46 @@ site ix delay u = do
   True <- path ix delay.home (exit == Just InstReturn) ix.graph.regions n.home | False => pure Nothing
   pure (Just (ForceAt n r i exit))
 
+-- Shared capture-liveness check: reject crossing intervening uses, child-region
+-- nodes, or `RgnJoin` boundaries unless the capture is independent or uniquely
+-- consumed by `delay`.
+capturesSafe : Sites s -> UOpNode -> RegionNode -> Demand -> ST s Bool
+capturesSafe ix delay body d = do
+  Just owner <- lookupST ix.blocks delay.home | Nothing => pure False
+  Just i <- pure (findStmtIdx delay.nodeId owner.stmts) | Nothing => pure False
+  let captures = zip body.args delay.src
+      hostId = d.region.rgnId
+      stmtSafe : UOpId -> List UOpId -> ST s Bool
+      stmtSafe v stmts = allListST (\u => do
+        Just n <- lookupST ix.nodes u | Nothing => pure False
+        pure (not (elem v n.src) && null (childRegionsOfNode n))) stmts
+      chainSafe : UOpId -> Nat -> RegionId -> ST s Bool
+      chainSafe _ Z _ = pure False
+      chainSafe v (S k) cur =
+        if cur == owner.rgnId then
+          let between = if hostId == owner.rgnId
+                          then take (minus d.position (S i)) (drop (S i) owner.stmts)
+                          else drop (S i) owner.stmts
+          in stmtSafe v between
+        else do
+          Just rn <- lookupST ix.blocks cur | Nothing => pure False
+          True <- pure (rn.kind == RgnSwitchArm) | False => pure False
+          let prior = if cur == hostId then take d.position rn.stmts else rn.stmts
+          okHere <- stmtSafe v prior
+          ifST okHere (maybe (pure False) (chainSafe v k) rn.parent) (pure False)
+  allListST (\(a, v) =>
+    if independentValue a.argTy then pure True
+    else ifST !(map (== Just [delay.nodeId]) (lookupST ix.uses v))
+           (pure True)
+           (chainSafe v (S (length ix.graph.regions)) hostId)) captures
+
 -- Every possible observation returns immediately from the same activation.
 -- Replace the allocation by a declaration, making the old capture vector
 -- the jump arguments. A path that never forces the delay never enters it.
 returnJoin : Sites s -> UOpNode -> RegionNode -> List Demand -> ST s (Maybe FnGraph)
 returnJoin ix delay body demands = do
+  True <- pure (body.parent == Just delay.home) | False => pure Nothing
+  True <- allListST (capturesSafe ix delay body) demands | False => pure Nothing
   Just owner <- lookupST ix.blocks delay.home | Nothing => pure Nothing
   Right items <- pure (orderedSpine owner) | Left _ => pure Nothing
   let declared = withSpine owner (map declare items)
@@ -93,29 +128,7 @@ splice ix delay body d = do
       host = d.region
       cap = regionCapacity g
       captures = zip body.args delay.src
-  Just owner <- lookupST ix.blocks delay.home | Nothing => pure Nothing
-  Just i <- pure (findStmtIdx delay.nodeId owner.stmts) | Nothing => pure Nothing
-  -- Walk the full ancestor chain from `host` up to `owner` so intervening
-  -- regions cannot hide mutating/consuming/barrier uses of captured operands.
-  let noUseIn : List UOpId -> UOpId -> ST s Bool
-      noUseIn stmts v = allListST (\u => do
-        Just n <- lookupST ix.nodes u | Nothing => pure False
-        pure (not (elem v n.src))) stmts
-      chainSafe : Nat -> RegionId -> ST s Bool
-      chainSafe Z _ = pure False
-      chainSafe (S k) cur =
-        if cur == owner.rgnId then
-          let between = if host.rgnId == owner.rgnId
-                          then take (minus d.position (S i)) (drop (S i) owner.stmts)
-                          else drop (S i) owner.stmts
-          in allListST (\(a, v) => if independentValue a.argTy then pure True else noUseIn between v) captures
-        else do
-          Just rn <- lookupST ix.blocks cur | Nothing => pure False
-          let prior = if cur == host.rgnId then take d.position rn.stmts else rn.stmts
-          okHere <- allListST (\(a, v) => if independentValue a.argTy then pure True else noUseIn prior v) captures
-          ifST okHere (maybe (pure False) (chainSafe k) rn.parent) (pure False)
-  free <- chainSafe (S (length g.regions)) host.rgnId
-  True <- pure free | False => pure Nothing
+  True <- capturesSafe ix delay body d | False => pure Nothing
   kids <- buildChildRgnTblST False g.regions
   sub <- collectSubtreeRegionsST cap kids body.rgnId
   inside <- newSTBitSet cap
@@ -150,7 +163,7 @@ splice ix delay body d = do
         let moved = {parent $= map replace} r
             linked = if r.rgnId == host.rgnId then spliceRegion d.position body moved else moved
             done = if r.rgnId == host.rgnId && isNothing result then {term := body.term} linked else linked
-        in if r.rgnId == owner.rgnId then retainBindings done (filter (/= delay.nodeId) done.stmts) else done)
+        in if r.rgnId == delay.home then retainBindings done (filter (/= delay.nodeId) done.stmts) else done)
         (filter (\r => r.rgnId /= body.rgnId) g.regions)
   pure (Just ({nodes := nodes, regions := regions} g))
 

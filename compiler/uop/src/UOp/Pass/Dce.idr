@@ -51,6 +51,12 @@ isMustKeepStmt permit (InstCall fn) = not (canDiscard permit fn)
 isMustKeepStmt _      ins           = instrMustKeep ins
 
 public export
+isMustKeepNode : CallPermissions q -> UOpNode -> Bool
+isMustKeepNode permit nd = case (nd.instr, nd.ty) of
+  (InstCast CastBitcast, TFin _) => True
+  _                              => isMustKeepStmt permit nd.instr
+
+public export
 0 loadAlwaysKept : (permit : CallPermissions q) -> isMustKeepStmt permit InstLoad = True
 loadAlwaysKept _ = Refl
 
@@ -66,10 +72,24 @@ failing "Mismatch between"
   0 negEffectDropped : (p : CallPermissions q) -> (sc : Sync) -> (isMustKeepStmt p InstLoad, isMustKeepStmt p (InstSync sc)) = (False, False)
   negEffectDropped _ _ = Refl
 
+public export
+0 finNarrowAlwaysKept : (permit : CallPermissions q) -> (nd : UOpNode) -> (b : Bits64) ->
+                        (0 iEq : nd.instr = InstCast CastBitcast) ->
+                        (0 tEq : nd.ty = TFin b) ->
+                        isMustKeepNode permit nd = True
+finNarrowAlwaysKept _ _ _ iEq tEq = rewrite iEq in rewrite tEq in Refl
+
+failing "Mismatch between"
+  0 negFinNarrowDropped : (permit : CallPermissions q) -> (nd : UOpNode) -> (b : Bits64) ->
+                          (0 iEq : nd.instr = InstCast CastBitcast) ->
+                          (0 tEq : nd.ty = TFin b) ->
+                          isMustKeepNode permit nd = False
+  negFinNarrowDropped _ _ _ iEq tEq = rewrite iEq in rewrite tEq in Refl
+
 scanBody : Lazy Bool -> Bool -> List UOpNode -> Bool
 scanBody acyclic jumped [] = not jumped || acyclic
 scanBody acyclic jumped (n :: ns) =
-  not (isMustKeepStmt noCallPermissions n.instr) &&
+  not (isMustKeepNode noCallPermissions n) &&
   (case n.instr of
      InstField _ _ _ => False
      InstLoad => False
@@ -113,7 +133,7 @@ rewritePermissions m = runST (\s => do
           InstSwitch _ _ => pure True
           InstJump _ => pure True
           InstAlu op => pure (not (aluRequiresNonZero op))
-          InstCast op => pure (not (castNeedsFinite op))
+          InstCast op => pure (not (castNeedsFinite op) && (case (op, nd.ty) of (CastBitcast, TFin _) => False; _ => True))
           InstExtCall (BuiltinCall bs) => pure (isPureExtNode nd || isPureAllocatingBuiltin bs)
           InstCall c => testBitST pures c
           InstTailCall c => testBitST pures c
@@ -153,7 +173,7 @@ dceAndCompactWith mCarry permit fg =
       (\r => do
         Just rn <- lookupNatMap rgnTbl r | Nothing => pure ([], [])
         mustStmts <- filterListST (\sid => case !(lookupNatMap nodeTbl sid) of
-          Just (Result nd) => pure (isMustKeepStmt permit nd.instr)
+          Just (Result nd) => pure (isMustKeepNode permit nd)
           _ => pure False) rn.stmts
         allNs <- filterListST (containsNatMap nodeTbl) (rn.term :: map argId rn.args ++ mustStmts)
         pure (allNs, []))

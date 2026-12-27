@@ -16,6 +16,7 @@ import UOp.Pass.STTables
 import public UOp.Pass.STDbm
 import UOp.Typed
 import UOp.Types
+import UOp.Value
 
 %hide Prelude.(>>)
 %default total
@@ -61,7 +62,7 @@ recordScalarFactsST cap nodes aliases vis u dbm = whenJustST !(lookupNatMap node
   (InstConst (CBits w Unsigned raw), _) => addEqIntegerDbm dbm u (maskBits w raw)
   (InstConst (CBool b), _)              => addEqConstDbm dbm u (if b then 1 else 0)
   (InstConst (CChar c), _)              => addEqConstDbm dbm u (cast (ord c))
-  (InstConst (CFin _ v), _)             => addEqIntegerDbm dbm u (cast v)
+  (InstConst cv@(CFin _ v), _)          => whenST (finConstInRange cv) (addEqIntegerDbm dbm u (cast v))
   (InstCast CastBitcast, [s0Raw]) =>
     whenJustST !(resolveOkST cap aliases vis s0Raw) (\s0 =>
       whenJustST !(lookupNatMap nodes s0) (\sn => case (nd.ty, sn.ty) of
@@ -139,6 +140,18 @@ refineBoolST : Bound Definitions -> STMap UOpId s UOpNode -> STMap UOpId s Block
                STMap UOpId s UOpId -> STSet UOpId s -> UOpId -> Bool -> STDbm s -> ST s ()
 refineBoolST cap nodes args aliases vis startScrut startVal dbm = go cap.size startScrut startVal
   where
+    isDbmScalarTy : Ty -> Bool
+    isDbmScalarTy (TInt _ _) = True
+    isDbmScalarTy TBool      = True
+    isDbmScalarTy TChar      = True
+    isDbmScalarTy (TFin _)   = True
+    isDbmScalarTy _          = False
+
+    lookupTyST : UOpId -> ST s (Maybe Ty)
+    lookupTyST u = case !(lookupNatMap nodes u) of
+      Just sn => pure (Just sn.ty)
+      Nothing => map (map argTy) (lookupNatMap args u)
+
     unwrapSignedBitcast : UOpId -> ST s (UOpId, Bool)
     unwrapSignedBitcast u = do
       Just nd <- lookupNatMap nodes u | Nothing => pure (u, False)
@@ -148,9 +161,7 @@ refineBoolST cap nodes args aliases vis startScrut startVal dbm = go cap.size st
           let checkTy = \ty => case ty of
                 TInt w' Signed => if w == w' then (src, True) else (u, False)
                 _ => (u, False)
-          case !(lookupNatMap nodes src) of
-            Just sn => pure (checkTy sn.ty)
-            Nothing => map (maybe (u, False) (checkTy . argTy)) (lookupNatMap args src)
+          map (maybe (u, False) checkTy) (lookupTyST src)
         _ => pure (u, False)
 
     refineUnsignedRange : UOpId -> UOpId -> Int -> ST s ()
@@ -182,8 +193,8 @@ refineBoolST cap nodes args aliases vis startScrut startVal dbm = go cap.size st
           AluSLe => ifST val (addVarDiffDbm dbm a b 0) (addVarDiffDbm dbm b a (-1))
           AluULt => whenST val (refineUnsignedRange a b (-1))
           AluULe => whenST val (refineUnsignedRange a b 0)
-          AluEq  => whenST val (addAliasDbm dbm a b)
-          AluNe  => unlessST val (addAliasDbm dbm a b)
+          AluEq  => whenST val (whenST !(map (maybe False isDbmScalarTy) (lookupTyST a)) (addAliasDbm dbm a b))
+          AluNe  => unlessST val (whenST !(map (maybe False isDbmScalarTy) (lookupTyST a)) (addAliasDbm dbm a b))
           _ => pure ()
       _ => pure ())
 

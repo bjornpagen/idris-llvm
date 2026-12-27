@@ -67,13 +67,14 @@ cafBodyOk fg =
 -- Transitive purity covering memory, alloc, sync, crash, guard, partial ALU/cast,
 -- unknown apply, Rust FFI, IO, exit, wait, and divergence (Bug #1).
 fnHasLocalImpure : FnGraph -> Bool
-fnHasLocalImpure fg = anyList (\nd => case nd.instr of
-  InstCall _ => False
-  InstTailCall _ => False
-  InstExtCall (BuiltinCall bs) =>
+fnHasLocalImpure fg = anyList (\nd => case (nd.instr, nd.ty) of
+  (InstCall _, _) => False
+  (InstTailCall _, _) => False
+  (InstCast CastBitcast, TFin _) => True
+  (InstExtCall (BuiltinCall bs), _) =>
     let e = (builtinExtSym bs).effects
     in e.io || e.exit || e.wait || e.crash || e.diverge || not (canEliminate e)
-  _ => instrMustKeep nd.instr) fg.nodes
+  (ins, _) => instrMustKeep ins) fg.nodes
 
 wrapCaf : (fg : FnGraph) -> Edit Nothing PhPostArrays plain fg
 wrapCaf fg0 =
