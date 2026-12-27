@@ -222,16 +222,26 @@ mutual
                 case checkE (finishSubRegion (YieldValue u, b2)) of
                   Left err => failE (ErrInternal (builderFnName b2) (Misbuilt (show err)))
                   Right (Element (rgnId, b3) closed) =>
-                    case (decEq sCtor.ctorSum srcSid,
-                          decEq dCtor.ctorSum dstSid,
-                          checkFalse dCtor.isImpossible,
-                          checkTrue (dCtor.ctorName == sCtor.ctorName),
-                          decEq (length dCtor.fieldTys) (length sCtor.fieldTys),
-                          decEqListTy (map (Builtin.snd . Builtin.snd) pairs) dCtor.fieldTys) of
-                      (Yes inSrc, Yes dstSum, Just liveDst, Just sameName, Yes sameArity, Just fTysEq) =>
-                        ok (b3 ** rgnId ** TransportCon inSrc liveSrc inDst dstSum liveDst sameName sameArity Refl (rewrite sym fTysEq in flds) built closed)
-                      _ => failE (refuse RefType fc "destination constructor mismatched during sum transport"
+                    case decEq sCtor.ctorSum srcSid of
+                      No _ => failE (refuse RefType fc "destination constructor mismatched during sum transport"
                                     "report this internal sum transport mismatch")
+                      Yes inSrc => case decEq dCtor.ctorSum dstSid of
+                        No _ => failE (refuse RefType fc "destination constructor mismatched during sum transport"
+                                      "report this internal sum transport mismatch")
+                        Yes dstSum => case checkFalse dCtor.isImpossible of
+                          Nothing => failE (refuse RefType fc "destination constructor mismatched during sum transport"
+                                           "report this internal sum transport mismatch")
+                          Just liveDst => case checkTrue (dCtor.ctorName == sCtor.ctorName) of
+                            Nothing => failE (refuse RefType fc "destination constructor mismatched during sum transport"
+                                             "report this internal sum transport mismatch")
+                            Just sameName => case decEq (length dCtor.fieldTys) (length sCtor.fieldTys) of
+                              No _ => failE (refuse RefType fc "destination constructor mismatched during sum transport"
+                                            "report this internal sum transport mismatch")
+                              Yes sameArity => case decEqListTy (map (Builtin.snd . Builtin.snd) pairs) dCtor.fieldTys of
+                                Nothing => failE (refuse RefType fc "destination constructor mismatched during sum transport"
+                                                 "report this internal sum transport mismatch")
+                                Just fTysEq =>
+                                  ok (b3 ** rgnId ** TransportCon inSrc liveSrc inDst dstSum liveDst sameName sameArity Refl (rewrite sym fTysEq in flds) built closed)
       _ => failE (ErrInternal (show sCtor.ctorName) Misfit)
 
   buildSumArms : (loc : Loc) -> FC -> Basis -> (srcSid, dstSid : Nat) -> (srcP : UOpId) ->
@@ -270,7 +280,7 @@ mutual
       initTransport fnI building key ([srcP], b0) initEq = do
         update LSt { fnMap $= StringMap.insert building (SpecPending fnI)
                             . StringMap.insert key (SpecPending fnI) }
-        let reject : FrontErr -> LowerM FnInfo
+        let reject : FrontErr -> Core (Either FrontErr FnInfo)
             reject err = do
               update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecRejected err) }
               failE err
@@ -288,18 +298,23 @@ mutual
                     case finishRootProofE (YieldValue u, b2) of
                       Left err => reject err
                       Right (Element body sealed) =>
-                        case (decEq ct.ctorSum srcInfo.sumId,
-                              decEq dCtor.ctorSum dstInfo.sumId,
-                              decEqParams (bodyInfo body).paramTys [(TSum srcInfo.sumId, Owned)],
-                              decEqTy (bodyInfo body).retTy (TSum dstInfo.sumId),
-                              decEqListTy (map (Builtin.snd . Builtin.snd) pairs) dCtor.fieldTys) of
-                          (Yes inSrc, Yes dstSum, Yes paramOk, Yes retOk, Just fTysEq) => do
-                            let (_, acc) = sealSumSole srcInfo.sumId dstInfo.sumId inSrc inDst dstSum paramOk retOk initEq (rewrite sym fTysEq in flds) built sealed
-                            st' <- get LSt
-                            st'.installSupport body acc
-                            update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecResolved fnI) }
-                            ok fnI
-                          _ => reject (ErrInternal fnI.mangledName Misfit)
+                        let bad = reject (ErrInternal fnI.mangledName Misfit) in
+                        case decEq ct.ctorSum srcInfo.sumId of
+                          No _ => bad
+                          Yes inSrc => case decEq dCtor.ctorSum dstInfo.sumId of
+                            No _ => bad
+                            Yes dstSum => case decEqParams (bodyInfo body).paramTys [(TSum srcInfo.sumId, Owned)] of
+                              No _ => bad
+                              Yes paramOk => case decEqTy (bodyInfo body).retTy (TSum dstInfo.sumId) of
+                                No _ => bad
+                                Yes retOk => case decEqListTy (map (Builtin.snd . Builtin.snd) pairs) dCtor.fieldTys of
+                                  Nothing => bad
+                                  Just fTysEq => do
+                                    let (_, acc) = sealSumSole srcInfo.sumId dstInfo.sumId inSrc inDst dstSum paramOk retOk initEq (rewrite sym fTysEq in flds) built sealed
+                                    st' <- get LSt
+                                    st'.installSupport body acc
+                                    update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecResolved fnI) }
+                                    ok fnI
           cs => case checkE (emitTag loc srcP b0) of
             Left err => reject err
             Right (Element (tagU, b1) tagged) =>
