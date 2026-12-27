@@ -35,7 +35,6 @@ data LegalErr
   | ErrBlockDimOverflow Nat Nat
   | ErrGridLimitOverflow Nat Nat
   | ErrWarpMisaligned Nat Nat
-  | ErrSharedUnsupported
   | ErrSharedOverflow Nat Nat
   | ErrSharedMismatch Nat Nat
   | ErrDynamicSharedNotOptedIn Nat Nat
@@ -70,7 +69,6 @@ Show LegalErr where
   show (ErrBlockDimOverflow got lim)     = "block dimension " ++ show got ++ " > max " ++ show lim
   show (ErrGridLimitOverflow got lim)    = "grid dimension " ++ show got ++ " > max " ++ show lim
   show (ErrWarpMisaligned got w)         = "threads/group " ++ show got ++ " not multiple of subgroup " ++ show w
-  show ErrSharedUnsupported              = "shared memory unsupported on target"
   show (ErrSharedOverflow got lim)       = "shared memory " ++ show got ++ "B > max " ++ show lim ++ "B"
   show (ErrSharedMismatch got expB)      = "forged sharedBytes " ++ show got ++ "B /= exact " ++ show expB ++ "B"
   show (ErrDynamicSharedNotOptedIn g l)  = "dynamic shared " ++ show g ++ "B exceeds opt-in " ++ show l ++ "B"
@@ -141,17 +139,6 @@ record StaticBill where
   clusterBlocks       : Nat
   bufferSlots         : Nat
   grid                : Maybe (Nat, Nat, Nat)
-
-public export
-Eq StaticBill where
-  a == b = a.localBytesPerThread == b.localBytesPerThread
-        && a.blockX == b.blockX && a.blockY == b.blockY && a.blockZ == b.blockZ
-        && a.needsWarpAlign == b.needsWarpAlign
-        && a.staticSharedBytes == b.staticSharedBytes
-        && a.dynamicSharedBytes == b.dynamicSharedBytes
-        && a.tmemCols == b.tmemCols && a.namedBarriers == b.namedBarriers
-        && a.clusterBlocks == b.clusterBlocks && a.bufferSlots == b.bufferSlots
-        && a.grid == b.grid
 
 ||| The host identifies the loaded artifact. No pure public constructor
 ||| exists to forge post-compile clearance facts outside a verified host.

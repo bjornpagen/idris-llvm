@@ -35,15 +35,6 @@ public export
 data CuteSwizzle = Swizzle343 | Swizzle243
 
 public export
-Eq CuteSwizzle where
-  Swizzle343 == Swizzle343 = True; Swizzle243 == Swizzle243 = True; _ == _ = False
-
-public export
-Show CuteSwizzle where
-  show Swizzle343 = "Swizzle<3,4,3>"
-  show Swizzle243 = "Swizzle<2,4,3>"
-
-public export
 cuteSwizzleMask : CuteSwizzle -> Bits32
 cuteSwizzleMask Swizzle343 = 0x380
 cuteSwizzleMask Swizzle243 = 0x180
@@ -236,12 +227,10 @@ data MatrixEngine : GpuProfileId -> Type where
   AmpereMatrix     : AmperePacking -> (ldB : Nat) -> MatrixEngine (ProfPtx PtxSm86)
   TcGen05Matrix    : TcGen05Packing -> (rhsTransposed : Bool) -> (ldB : Nat) -> MatrixEngine (ProfPtx (PtxBlackwell arch))
 
-public export
 engineKind : MatrixEngine p -> CheckedContractionKind
 engineKind (AppleMatrix k _) = k
 engineKind _                 = CkDenseSingle
 
-public export
 engineRhs : MatrixEngine p -> RhsStorage Nat
 engineRhs (AppleMatrix _ r)      = r
 engineRhs (Metal4CoopMatrix t l) = RhsStrided t l
@@ -252,10 +241,8 @@ packWarpMma : GpuLimits -> ContractionSchedule -> MmaInputFmt -> Bool -> Maybe A
 packWarpMma lim s fmt trB = do
   MmaWarpAtom atom <- pure lim.mma | _ => Nothing
   t <- case fmt of FmtF16 => Just AmpereF16; FmtBf16Native => Just AmpereBF16; _ => Nothing
-  guard (s.stageLhsSmem && s.stageRhsSmem && s.useXorSwizzle && s.smemPadElems == 0)
   let (aPackets, _) = rowPackets Swizzle243
       (bPackets, _) = rowPackets (if trB then Swizzle243 else Swizzle343)
-  guard (s.tileK == aPackets * 8 && s.threadsY == 1 && s.pipelineStages >= 2)
   guard (if trB then s.tileK == bPackets * 8 else s.tileN == bPackets * 8)
   shift <- case s.sgN of 1 => Just 0; 2 => Just 1; 4 => Just 2; 8 => Just 3; _ => Nothing
   let wm = natDiv s.tileM s.sgM
@@ -271,8 +258,7 @@ packWarpMma lim s fmt trB = do
 
 matrixEngine : (p : GpuProfileId) -> ContractionSchedule -> MmaInputFmt ->
                CheckedContractionKind -> RhsStorage Nat -> Maybe (MatrixEngine p)
-matrixEngine (ProfMetal tier) s fmt kind rhs = do
-  guard (not (s.stageLhsSmem || s.stageRhsSmem) && s.threadsY == 1)
+matrixEngine (ProfMetal tier) s fmt kind rhs =
   case s.tileKind of
     TileSimdgroupMma => Just (AppleMatrix kind rhs)
     TileMetal4Coop => case tier of
@@ -287,12 +273,11 @@ matrixEngine (ProfPtx PtxSm86) s fmt CkDenseSingle (RhsStrided tr ldB) = case s.
   _ => Nothing
 matrixEngine (ProfPtx (PtxBlackwell arch)) s fmt CkDenseSingle (RhsStrided tr ldB) = case s.tileKind of
   TileBlackwellTcgen05 => do
-    MmaTcgen05Dense instr denseK _ <- pure (gpuLimits (ProfPtx (PtxBlackwell arch))).mma | _ => Nothing
+    MmaTcgen05Dense _ denseK _ <- pure (gpuLimits (ProfPtx (PtxBlackwell arch))).mma | _ => Nothing
     t <- case fmt of FmtF16 => Just AmpereF16; FmtBf16Native => Just AmpereBF16; _ => Nothing
     let kSteps = natDiv s.tileK denseK
         (ba, bb) = stageBytes 2 s
-    guard (s.stageLhsSmem && s.stageRhsSmem && s.threadsY == 1 && s.tileM == instr.m && s.tileN == instr.n
-           && s.tmemCols == instr.n && s.tmemCols == 64 && ba == 4096 && bb == 2048 && kSteps == 1)
+    guard (s.tmemCols == 64 && ba == 4096 && bb == 2048 && kSteps == 1)
     pure (TcGen05Matrix (MkTcGen05Packing t s.tmemCols kSteps ba bb) tr ldB)
   _ => Nothing
 matrixEngine _ _ _ _ _ = Nothing
@@ -508,10 +493,6 @@ formatLaunchDescriptor lm =
      ++ " grid_y=" ++ formatGridAxisRule ry ++ " grid_z=" ++ formatGridAxisRule rz
      ++ " block=" ++ show bx ++ "x" ++ show by ++ "x" ++ show bz
 
-public export
-Show (LaunchMapping p) where
-  show = formatLaunchDescriptor
-
 export
 maxGroups : GpuProfileId -> GridDim -> Nat -> Nat
 maxGroups p dim width =
@@ -523,20 +504,6 @@ maxGroups p dim width =
 
 public export
 data DispatchGrid = DispatchEmpty | DispatchRun Nat Nat Nat Nat Nat Nat
-
-public export
-Eq DispatchGrid where
-  DispatchEmpty == DispatchEmpty = True
-  DispatchRun gx1 gy1 gz1 bx1 by1 bz1 == DispatchRun gx2 gy2 gz2 bx2 by2 bz2 =
-    gx1 == gx2 && gy1 == gy2 && gz1 == gz2 && bx1 == bx2 && by1 == by2 && bz1 == bz2
-  _ == _ = False
-
-public export
-Show DispatchGrid where
-  show DispatchEmpty = "empty"
-  show (DispatchRun gx gy gz bx by bz) =
-    "grid=" ++ show gx ++ "x" ++ show gy ++ "x" ++ show gz
-    ++ " block=" ++ show bx ++ "x" ++ show by ++ "x" ++ show bz
 
 public export
 record IndexedGraph where
@@ -728,7 +695,7 @@ export (.params)         : GpuKernelSpec p -> List KernelParam
 (.params) spec = (realization spec).ports
 export (.launch)         : GpuKernelSpec p -> LaunchMapping p
 (.launch) spec = (realization spec).mapping
-export requiredArithmetic : GpuKernelSpec p -> FpContract
+requiredArithmetic : GpuKernelSpec p -> FpContract
 requiredArithmetic spec = (realization spec).rights
 export (.buffers)        : GpuKernelSpec p -> List SharedBuffer
 (.buffers) spec = SM.values (realization spec).scratch
@@ -781,7 +748,7 @@ data DeviceFault
   | MissingRegion RegionId | MissingTerminator RegionId UOpId | BadLabel RegionId
   | MissingScratch UOpId | MissingView UOpId | RegionDepth RegionId
   | BadArity UOpId Op Nat | UnsupportedAlu UOpId AluOp Ty Nat | UnsupportedOp UOpId Op
-  | BadBitcast UOpId Ty Ty | UnboundJump UOpId UOpId | BadTransfer RegionId RegionId
+  | BadBitcast UOpId Ty Ty | BadTransfer RegionId RegionId
   | InvisibleJoin RegionId | UndeclaredLoop RegionId | JumpType UOpId | JumpArity RegionId
   | MissingInduction RegionId | BadReduction UOpId | BadExtent UOpId
   | OuterWarp UOpId | BadAxis AxisKind | UnplannedRange UOpId
@@ -806,7 +773,6 @@ Show DeviceFault where
   show (UnsupportedAlu u op t n) = "unsupported " ++ aluOpName op ++ " " ++ show t ++ " arity " ++ show n ++ " at v" ++ show u
   show (UnsupportedOp u op) = "unsupported " ++ opName op ++ " at v" ++ show u
   show (BadBitcast u a b) = "invalid bitcast from " ++ show a ++ " to " ++ show b ++ " at v" ++ show u
-  show (UnboundJump a v) = "unbound GPU jump operand v" ++ show v ++ " for v" ++ show a
   show (BadTransfer r s) = "jump outside active loop or owner from r" ++ show r ++ " to r" ++ show s
   show (InvisibleJoin r) = "jump to invisible join r" ++ show r
   show (UndeclaredLoop r) = "undeclared loop entry r" ++ show r

@@ -100,17 +100,6 @@ cpuMaxRegs _             = 32
 public export
 data CompileFact a = Known a | UnknownPostCompile
 
-public export
-Eq a => Eq (CompileFact a) where
-  Known a            == Known b            = a == b
-  UnknownPostCompile == UnknownPostCompile = True
-  _                  == _                  = False
-
-public export
-Show a => Show (CompileFact a) where
-  show (Known x)          = "known(" ++ show x ++ ")"
-  show UnknownPostCompile = "unknown_post_compile"
-
 -- Reduction padding and closed 9-dimension numeric contract.
 
 ||| A tree can be padded by an identity or by a proved repeatable seed.
@@ -136,10 +125,6 @@ data MmaInputRounding = InputExact | InputViaF16
 public export
 Eq MmaInputRounding where
   InputExact == InputExact = True; InputViaF16 == InputViaF16 = True; _ == _ = False
-
-public export
-Show MmaInputRounding where
-  show InputExact = "InputExact"; show InputViaF16 = "InputViaF16"
 
 public export
 data AccumLaw = AccExact Ty | AccWidenF16ToF32
@@ -174,10 +159,6 @@ record NumericContract where
   constructor MkNumericContract
   accum     : AccumLaw
   narrowing : NarrowingLaw
-
-public export
-Eq NumericContract where
-  a == b = a.accum == b.accum && a.narrowing == b.narrowing
 
 -- Contraction descriptors and physical storage layouts.
 
