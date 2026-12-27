@@ -102,7 +102,7 @@ namespace Pipeline
                {0 src : SourceGraph hw imports} ->
                {0 at : Boundary} -> {0 ctx : StageCtx at} ->
                {0 before : UIRModule} ->
-               (spec : StageSpec hw imports at ctx) ->
+               (0 spec : StageSpec hw imports at ctx) ->
                (x : a) ->
                (0 prev : Revision src Nothing (stageLayout at ctx) PhPreDefunc (stagePhase at) src.input.mod before) ->
                (0 linked : LinkedProof (stagePhase at) imports before) ->

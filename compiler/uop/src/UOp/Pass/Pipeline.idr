@@ -205,7 +205,7 @@ finishProgram {hw} {imports} src (Scheduled input path cfg ds counts as0 ns) = d
       notes = ns ++ rwNotes
   Right $ \() => do
     Revised cells promoted <- mapFst (ErrVerifyStage "promotion(PostArrays)")
-                             (runStaticPromotion src (enterStage (AtPromote imports) closed revPost linked) linked)
+                             (runStaticPromotion imports src (enterStage (AtPromote imports) closed revPost linked) linked)
     Revised (selected ** returns) routed <- mapFst ErrDirectResult (routeResults src (afterPromotion cells))
     let ready = demandProgram selected
     ok <- mapFst (ErrVerifyStage "direct-results(PostArrays)") (checkLinked PhPostArrays imports ready)
