@@ -582,7 +582,7 @@ sealBatch p abi allocs ports kernels units defs calls = do
                 <+> foldMap (size 0) sections <+> byte (gpuTargetCode p) <+> byte (gpuProfileCode p)
                 <+> byte (gpuLanguageCode p) <+> byte 0 <+> count32 (cast wireVersion)
                 <+> word64 flags <+> word64 1 <+> digest req <+> digest build
-        Right buf <- materialize (header <+> Put 32 (\b, i => writeDigest b i (fromWordsLE 0 0 0 0)) <+> payload)
+        Right buf <- materialize (header <+> digest (fromWordsLE 0 0 0 0) <+> payload)
           | Left e => pure (Left e)
         Just first <- slice buf 0 144 | Nothing => pure (Left "short header")
         Just rest <- slice buf 176 (!(rawSize buf) - 176) | Nothing => pure (Left "short payload")
@@ -677,12 +677,11 @@ indexed profile request p args spec _ translated sources dir = do
   let allocs = nubBy (\a,b => a.id == b.id) (map arrayAllocation p.bindings)
       views  = map arrayView p.bindings
       slots  = map (\b => BindBuf b.slotName (if b.placement == CallerOutput then AccWrite else AccRead)) p.bindings
-      op     = MkDagKernel (constructKernel spec) p.arithPolicy (slots ++ map (BindI64 . cast) args)
       abi    = Indexed p.opKind sources
-      series = [Begin (Run p.planName [] op) []]
+      series = [Begin (Run p.planName [] (MkDagKernel (constructKernel spec) p.arithPolicy (slots ++ map (BindI64 . cast) args))) []]
   let Right (ports, vs) = resolvePorts allocs views
       | Left err => pure (Left err)
-  let Right unit = compileWith {p = profile} abi vs op request translated
+  let Right unit = compileWith {p = profile} abi vs (MkDagKernel (constructKernel spec) p.arithPolicy (slots ++ map (BindI64 . cast) args)) request translated
       | Left err => pure (Left err)
   let (defs, calls) : (List (Bits64, Block), List Block) = case unit.packet of
         Nothing => ([], [])
