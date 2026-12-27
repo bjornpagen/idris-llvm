@@ -7,6 +7,7 @@ module UOp.Pass.RewritePure
 import Data.Bits
 import Data.List
 import Data.SortedMap
+import Decidable.Equality
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
@@ -468,7 +469,9 @@ finNarrowRoundTripRejected _ = Refl
 public export
 0 finTotalRoundTripPreserved : (u0 : UOpId) ->
   roundTripOutcome CastBitcast (TFin 3) (TInt W8 Unsigned) (TFin 3) u0 = SimpAlias u0
-finTotalRoundTripPreserved _ = Refl
+finTotalRoundTripPreserved _ with (decEqTy (TFin 3) (TFin 3))
+  _ | No no = void (no Refl)
+  _ | Yes _ = Refl
 
 failing "Mismatch between"
   0 negFinNarrowRoundTripErased : (u0 : UOpId) ->
