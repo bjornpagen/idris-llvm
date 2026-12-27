@@ -128,8 +128,8 @@ claimReleaseSums layIds seen (g :: gs) =
   else claimUnique (\x => SS.contains x layIds) seen SS.empty (map (.sumId) g.members)
          >>= \(seen', _) => claimReleaseSums layIds seen' gs
 
-isPinnedFn : List1 FnId -> FnGraph -> Bool
-isPinnedFn roots g = elem g.fnId roots || any (\nd => nd.instr == InstAlloc AllocCaf) g.nodes
+isPinnedFn : SortedSet FnId -> FnGraph -> Bool
+isPinnedFn rootSet g = SS.contains g.fnId rootSet || any (\nd => nd.instr == InstAlloc AllocCaf) g.nodes
 
 ||| Structural integrity check for an ordered CGU shard partition:
 ||| non-empty, indices strictly `0..n-1`, valid non-empty leaf roles, every entry
@@ -140,7 +140,8 @@ public export
 shardPlanValid : UIRModule -> LayoutTable -> List CguShard -> Bool
 shardPlanValid _ _ [] = False
 shardPlanValid m lays units =
-  go (SS.fromList (map (.fnId) m.fns)) (SS.fromList (map (.sumId) lays.sums)) 0 (length units) SS.empty SS.empty units
+  let rootSet = SS.fromList (forget m.roots)
+  in go rootSet (SS.fromList (map (.fnId) m.fns)) (SS.fromList (map (.sumId) lays.sums)) 0 (length units) SS.empty SS.empty units
   where
     roleOk : Nat -> Nat -> ShardRole -> Bool
     roleOk _ 1 ShardSingle            = True
@@ -148,23 +149,23 @@ shardPlanValid m lays units =
     roleOk (S _) (S (S _)) ShardMultiLeaf = True
     roleOk _ _ _                      = False
 
-    go : SortedSet FnId -> SortedSet Nat -> Nat -> Nat -> SortedSet FnId -> SortedSet Nat -> List CguShard -> Bool
-    go _ _ _ _ seen relSeen [] =
+    go : SortedSet FnId -> SortedSet FnId -> SortedSet Nat -> Nat -> Nat -> SortedSet FnId -> SortedSet Nat -> List CguShard -> Bool
+    go _ _ _ _ _ seen relSeen [] =
       all (\fg => SS.contains fg.fnId seen) m.fns
         && all (\si => not si.releasesFields || SS.contains si.sumId relSeen) lays.sums
-    go modIds layIds idx totalCount seen relSeen (sh :: rest) =
+    go rootSet modIds layIds idx totalCount seen relSeen (sh :: rest) =
       case (claimUnique (\x => SS.contains x modIds) seen SS.empty (map (.fnId) sh.fnEntries),
             claimReleaseSums layIds relSeen sh.releases) of
         (Just (seen', locals), Just relSeen') =>
-          let needed  = filter (\c => not (SS.contains c locals)) (shardDirectCallees sh.fnEntries)
-              needSet = SS.fromList needed
+          let needSet  = SS.fromList (filter (\c => not (SS.contains c locals)) (shardDirectCallees sh.fnEntries))
+              needList = Prelude.toList needSet
           in sh.shardIdx == idx && roleOk idx totalCount sh.role
                && not (sh.role == ShardMultiLeaf && isNil sh.fnEntries && isNil sh.releases)
-               && not (sh.role == ShardMultiLeaf && any (isPinnedFn m.roots) sh.fnEntries)
-               && all (\c => SS.contains c modIds) needed
-               && maybe False (\(_, declared) => all (\c => SS.contains c declared) needed)
+               && not (sh.role == ShardMultiLeaf && any (isPinnedFn rootSet) sh.fnEntries)
+               && all (\c => SS.contains c modIds) needList
+               && maybe False (\(_, declared) => all (\c => SS.contains c declared) needList)
                     (claimUnique (\c => SS.contains c needSet) locals SS.empty sh.externCallees)
-               && go modIds layIds (S idx) totalCount seen' relSeen' rest
+               && go rootSet modIds layIds (S idx) totalCount seen' relSeen' rest
         _ => False
 
 export
@@ -185,10 +186,10 @@ record FnRow where
   pinned : Bool
   callees : List FnId
 
-fnRow : List1 FnId -> FnGraph -> FnRow
-fnRow roots g =
+fnRow : SortedSet FnId -> FnGraph -> FnRow
+fnRow rootSet g =
   let callees = foldl (\cs, nd => maybe cs (\c => c.callee :: cs) (directCall nd)) (the (List FnId) []) g.nodes
-  in MkFnRow (S (length g.regions) + length g.nodes) (isPinnedFn roots g) callees
+  in MkFnRow (S (length g.regions) + length g.nodes) (isPinnedFn rootSet g) callees
 
 markAll : Bound Functions -> STSet FnId s -> (rem : Nat) -> (stk : List (FnId, Bool)) ->
           List FnId -> ST s (Either ShardError (Subset (Nat, List (FnId, Bool))
@@ -306,7 +307,8 @@ partitionModule uir lays order count = do
     then sealPartition uir lays [MkCguShard 0 ShardSingle uir.fns helpers []]
     else runST (\s => do
       let reqK = min count (length uir.fns + length helpers)
-          rows = factsFrom (MkFnRow 0 True []) uir.nextFn (map (\g => (g.fnId, fnRow uir.roots g)) uir.fns)
+          rootSet = SS.fromList (forget uir.roots)
+          rows = factsFrom (MkFnRow 0 True []) uir.nextFn (map (\g => (g.fnId, fnRow rootSet g)) uir.fns)
       Right ord <- callOrder uir.nextFn rows (forget uir.roots ++ map (.fnId) uir.fns)
         | Left err => pure (Left err)
       let (kept, free) = partition (\(_, r) => r.pinned) (map (\fn => (fn, factAt rows fn)) ord)

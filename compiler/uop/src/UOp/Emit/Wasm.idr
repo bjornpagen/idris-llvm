@@ -4,6 +4,7 @@
 ||| entry signatures reach the wire. All ordinary bodies use the LLVM emitter.
 module UOp.Emit.Wasm
 
+import Array
 import Control.WellFounded
 import Data.DPair
 import Data.List
@@ -47,19 +48,26 @@ data Reply = Direct Field | Fallible Arm Arm
 refuse : String -> WasmRefusal -> Either CompileError a
 refuse fn why = Left (WasmRefused fn why)
 
-wireTable : List (WireTag, Ty, Field)
-wireTable =
-  [ (WUnit, TUnit, Empty), (WBool, TBool, Bit)
-  , (WInt, TInt W64 Signed, Word W64), (WInt8, TInt W8 Signed, Word W8)
-  , (WInt16, TInt W16 Signed, Word W16), (WInt32, TInt W32 Signed, Word W32)
-  , (WInt64, TInt W64 Signed, Word W64), (WBits8, TInt W8 Unsigned, Word W8)
-  , (WBits16, TInt W16 Unsigned, Word W16), (WBits32, TInt W32 Unsigned, Word W32)
-  , (WBits64, TInt W64 Unsigned, Word W64), (WDouble, TF64, Real64)
-  , (WString, TStr, Text), (WBytes, TBuffer, Bytes) ]
+wirePrim : WireTag -> Maybe (Ty, Field)
+wirePrim WUnit   = Just (TUnit, Empty)
+wirePrim WBool   = Just (TBool, Bit)
+wirePrim WInt    = Just (TInt W64 Signed, Word W64)
+wirePrim WInt8   = Just (TInt W8 Signed, Word W8)
+wirePrim WInt16  = Just (TInt W16 Signed, Word W16)
+wirePrim WInt32  = Just (TInt W32 Signed, Word W32)
+wirePrim WInt64  = Just (TInt W64 Signed, Word W64)
+wirePrim WBits8  = Just (TInt W8 Unsigned, Word W8)
+wirePrim WBits16 = Just (TInt W16 Unsigned, Word W16)
+wirePrim WBits32 = Just (TInt W32 Unsigned, Word W32)
+wirePrim WBits64 = Just (TInt W64 Unsigned, Word W64)
+wirePrim WDouble = Just (TF64, Real64)
+wirePrim WString = Just (TStr, Text)
+wirePrim WBytes  = Just (TBuffer, Bytes)
+wirePrim _       = Nothing
 
 checkField : ModCtx s -> String -> WireShape -> Ty -> Either CompileError Field
 checkField _ fn (Primitive tag) ty = do
-  Just (_, expected, f) <- pure (find (\(tg, _, _) => wireTag tg == wireTag tag) wireTable)
+  Just (expected, f) <- pure (wirePrim tag)
     | Nothing => refuse fn RefCompositeWireTy
   if ty == expected then Right f else refuse fn (RefTypeMismatch expected ty)
 checkField ctx fn shape (TSum sid) = do
@@ -130,6 +138,12 @@ wasmBuiltins =
 -- linear memory. External primitives need an explicit freestanding ABI.
 checkNodeTy : String -> Ty -> Either CompileError ()
 checkNodeTy fn (TMemo _)     = refuse fn RefResidualMemoValue
+checkNodeTy _  TUnit         = Right ()
+checkNodeTy _  TBool         = Right ()
+checkNodeTy _  (TInt _ _)    = Right ()
+checkNodeTy _  TF64          = Right ()
+checkNodeTy _  TStr          = Right ()
+checkNodeTy _  TBuffer       = Right ()
 checkNodeTy _  TChar         = Right ()
 checkNodeTy _  (TFin _)      = Right ()
 checkNodeTy _  TBig          = Right ()
@@ -141,8 +155,7 @@ checkNodeTy _  (TSum _)      = Right ()
 checkNodeTy _  TBuilder      = Right ()
 checkNodeTy _  TReuseTok     = Right ()
 checkNodeTy _  (THolePtr _)  = Right ()
-checkNodeTy fn t             =
-  if any (\(_, k, _) => k == t) wireTable then Right () else refuse fn (RefUnsupportedWireTy t)
+checkNodeTy fn t             = refuse fn (RefUnsupportedWireTy t)
 
 checkNode : String -> UOpNode -> Either CompileError ()
 checkNode fn n = checkInstr *> checkNodeTy fn n.ty
@@ -217,20 +230,30 @@ ctorSpec : ModCtx s -> SumLayoutInfo -> (CtorLayout, List WireShape) ->
 ctorSpec ctx si (cl, shapes) = do
   let fn = shapeRef si.sumId ++ "_" ++ show cl.ctorId
   True <- pure (length shapes == length (ctorFields cl)) | False => refuse fn RefCtorArityMismatch
-  slots <- traverse (slotSpec ctx fn cl) (zip [0 .. length shapes] shapes)
+  slots <- traverseSlots 0 shapes
   -- An atom constructor has no bytes on the wire and no base address.
   let stored = if ctorIsAtom cl then [] else map fst slots
       fields = array fn "%idris_slot" stored
       ctor = "%idris_ctor { i64 " ++ show (ctorTotalBytes cl) ++ ", i64 " ++
              show (length stored) ++ ", ptr " ++ fn ++ " }"
   pure (fields, ctor, map snd slots)
+  where
+    traverseSlots : Nat -> List WireShape -> Either CompileError (List (String, Field))
+    traverseSlots _ [] = Right []
+    traverseSlots i (sh :: rest) = do
+      pair <- slotSpec ctx fn cl (i, sh)
+      (pair ::) <$> traverseSlots (S i) rest
+
+ctorsSequential : Nat -> List CtorLayout -> Bool
+ctorsSequential _ [] = True
+ctorsSequential i (cl :: rest) = cl.ctorId == i && ctorsSequential (S i) rest
 
 sumSpec : ModCtx s -> SortedMap String WireDef -> SumLayoutInfo -> WireShape -> Either CompileError (String, List Field)
 sumSpec ctx defIdx si shape = do
   let fn = shapeRef si.sumId
   (kind, ctors) <- variants defIdx shape
   True <- pure (length ctors == length si.ctors) | False => refuse fn RefCtorCountMismatch
-  True <- pure ((kind /= 2 || immediateLimit si.repr > 0) && all (\(idx, cl) => cl.ctorId == idx) (zip [0 .. length ctors] si.ctors))
+  True <- pure ((kind /= 2 || immediateLimit si.repr > 0) && ctorsSequential 0 si.ctors)
     | False => refuse fn RefInconsistentShape
   specs <- traverse (ctorSpec ctx si) (zip si.ctors ctors)
   let ds = array (fn ++ "_ctors") "%idris_ctor" (map (fst . snd) specs)
@@ -286,41 +309,42 @@ splitPair sp (Access rec) s sIn prevSid prevShape idx idxIn sid shape neq =
       ge2 = case neq of
         Left lt  => ge2OfLtLt idx s sp lt sIn
         Right lt => ge2OfLtLt s idx sp lt idxIn
-      MkMidSplit mid mGe1 mLt = splitMid sp ge2
-      rSpan = minus sp mid
-      0 rLt : LT (minus sp mid) sp
-      rLt = minusPosLt sp mid (transitive (LTESucc LTEZero) mLt) mGe1
-  in case (cmpLt s mid, cmpLt idx mid) of
-       (IsLt sL, IsLt idxL) =>
-         case splitPair mid (rec mid mLt) s sL prevSid prevShape idx idxL sid shape neq of
-              Claimed lNext stepL => Claimed (Split mid mGe1 mLt lNext AllUnseen) (splitStepLeft mid sp _ mLt stepL)
-              Matched             => Matched
-              Refused why         => Refused why
-       (IsLt sL, NotLt idxR) =>
-         let 0 idxInR : LT (minus idx mid) (minus sp mid)
-             idxInR = ltRightOfSplit idx mid sp idxR idxIn
-             lLeaf = OneSeen s sL prevSid prevShape
-             rLeaf = OneSeen (minus idx mid) idxInR sid shape
-         in Claimed (Split mid mGe1 mLt lLeaf rLeaf) (splitClaimStep mid sp mGe1 mLt)
-       (NotLt sR, IsLt idxL) =>
-         let 0 sInR : LT (minus s mid) (minus sp mid)
-             sInR = ltRightOfSplit s mid sp sR sIn
-             lLeaf = OneSeen idx idxL sid shape
-             rLeaf = OneSeen (minus s mid) sInR prevSid prevShape
-         in Claimed (Split mid mGe1 mLt lLeaf rLeaf) (splitClaimStep mid sp mGe1 mLt)
-       (NotLt sR, NotLt idxR) =>
-         let 0 sInR : LT (minus s mid) (minus sp mid)
-             sInR = ltRightOfSplit s mid sp sR sIn
-             0 idxInR : LT (minus idx mid) (minus sp mid)
-             idxInR = ltRightOfSplit idx mid sp idxR idxIn
-             0 rNeq : Either (LT (minus idx mid) (minus s mid)) (LT (minus s mid) (minus idx mid))
-             rNeq = case neq of
-               Left lt  => Left (subLtSub idx s mid idxR lt)
-               Right lt => Right (subLtSub s idx mid sR lt)
-         in case splitPair rSpan (rec rSpan rLt) (minus s mid) sInR prevSid prevShape (minus idx mid) idxInR sid shape rNeq of
-              Claimed rNext stepR => Claimed (Split mid mGe1 mLt AllUnseen rNext) (splitStepRight mid sp _ mLt stepR)
-              Matched             => Matched
-              Refused why         => Refused why
+  in case splitMid sp ge2 of
+       MkMidSplit mid mGe1 mLt =>
+         let rSpan = minus sp mid
+             0 rLt : LT (minus sp mid) sp
+             rLt = minusPosLt sp mid (transitive (LTESucc LTEZero) mLt) mGe1
+         in case (cmpLt s mid, cmpLt idx mid) of
+              (IsLt sL, IsLt idxL) =>
+                case splitPair mid (rec mid mLt) s sL prevSid prevShape idx idxL sid shape neq of
+                     Claimed lNext stepL => Claimed (Split mid mGe1 mLt lNext AllUnseen) (splitStepLeft mid sp _ mLt stepL)
+                     Matched             => Matched
+                     Refused why         => Refused why
+              (IsLt sL, NotLt idxR) =>
+                let 0 idxInR : LT (minus idx mid) (minus sp mid)
+                    idxInR = ltRightOfSplit idx mid sp idxR idxIn
+                    lLeaf = OneSeen s sL prevSid prevShape
+                    rLeaf = OneSeen (minus idx mid) idxInR sid shape
+                in Claimed (Split mid mGe1 mLt lLeaf rLeaf) (splitClaimStep mid sp mGe1 mLt)
+              (NotLt sR, IsLt idxL) =>
+                let 0 sInR : LT (minus s mid) (minus sp mid)
+                    sInR = ltRightOfSplit s mid sp sR sIn
+                    lLeaf = OneSeen idx idxL sid shape
+                    rLeaf = OneSeen (minus s mid) sInR prevSid prevShape
+                in Claimed (Split mid mGe1 mLt lLeaf rLeaf) (splitClaimStep mid sp mGe1 mLt)
+              (NotLt sR, NotLt idxR) =>
+                let 0 sInR : LT (minus s mid) (minus sp mid)
+                    sInR = ltRightOfSplit s mid sp sR sIn
+                    0 idxInR : LT (minus idx mid) (minus sp mid)
+                    idxInR = ltRightOfSplit idx mid sp idxR idxIn
+                    0 rNeq : Either (LT (minus idx mid) (minus s mid)) (LT (minus s mid) (minus idx mid))
+                    rNeq = case neq of
+                      Left lt  => Left (subLtSub idx s mid idxR lt)
+                      Right lt => Right (subLtSub s idx mid sR lt)
+                in case splitPair rSpan (rec rSpan rLt) (minus s mid) sInR prevSid prevShape (minus idx mid) idxInR sid shape rNeq of
+                     Claimed rNext stepR => Claimed (Split mid mGe1 mLt AllUnseen rNext) (splitStepRight mid sp _ mLt stepR)
+                     Matched             => Matched
+                     Refused why         => Refused why
 
 claimSlot : (sp : Nat) -> SlotMap sp unseen ->
             (idx : Nat) -> (0 idxIn : LT idx sp) ->
@@ -339,10 +363,10 @@ claimSlot sp (OneSeen s sIn prevSid prevShape) idx idxIn sid shape =
         if prevSid == sid && eqWireShape prevShape shape
           then Matched
           else Refused RefInconsistentShape
-claimSlot sp (Split leftSpan lGe1 lLt l r) idx idxIn sid shape =
+claimSlot sp (Split {lu} {ru} leftSpan lGe1 lLt l r) idx idxIn sid shape =
   case cmpLt idx leftSpan of
     IsLt idxL => case claimSlot leftSpan l idx idxL sid shape of
-      Claimed lNext stepL => Claimed (Split leftSpan lGe1 lLt lNext r) (cong (+ _) stepL)
+      Claimed lNext stepL => Claimed (Split leftSpan lGe1 lLt lNext r) (cong (+ ru) stepL)
       Matched             => Matched
       Refused why         => Refused why
     NotLt idxR =>
@@ -350,7 +374,7 @@ claimSlot sp (Split leftSpan lGe1 lLt l r) idx idxIn sid shape =
           0 idxInR : LT (minus idx leftSpan) (minus sp leftSpan)
           idxInR = ltRightOfSplit idx leftSpan sp idxR idxIn
       in case claimSlot rSpan r (minus idx leftSpan) idxInR sid shape of
-           Claimed rNext stepR => Claimed (Split leftSpan lGe1 lLt l rNext) (trans (plusSuccRightSucc _ _) (cong (_ +) stepR))
+           Claimed rNext stepR => Claimed (Split leftSpan lGe1 lLt l rNext) (trans (plusSuccRightSucc lu _) (cong (lu +) stepR))
            Matched             => Matched
            Refused why         => Refused why
 
@@ -385,7 +409,9 @@ descriptors ctx defs fs = do
         Refused why => refuse (shapeRef sid) why
         Matched     => discover defIdx slots back rest
         Claimed slots' step => do
-          Just si <- pure (findSum sid ctx.layouts) | Nothing => refuse (shapeRef sid) RefMissingLayout
+          Just fi <- pure (checkIndex ctx.layouts.sumCount idx)
+            | Nothing => refuse (shapeRef sid) RefMissingLayout
+          let si = index1 ctx.layouts.bySlot fi
           True <- pure (si.sumId == sid) | False => refuse (shapeRef sid) RefInconsistentShape
           MkDiscoverRes slots'' back'' decRest <- discover defIdx slots' (MkPendingSlot si s :: back) rest
           Right (MkDiscoverRes slots'' back'' (transitive decRest (workClaimLte _ _ (length back) step)))
