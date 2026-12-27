@@ -4,7 +4,6 @@
 ||| order and the target's private representation of Idris values.
 module UOp.Contract
 
-import Control.Relation
 import Data.List
 import Data.SortedMap as SM
 import Data.SortedSet as Set
@@ -418,8 +417,8 @@ export
                                 verifyExportShapesTree (declaredSumTree ds) defs ops fns = Right () ->
                                 verifyExportShapes (declaredSums ds) defs ops fns = Right ()
 verifyExportShapesFromDecls ds defs ops fns ok =
-  rewrite declaredSumTreeAsc ds in
-  rewrite sym (declaredSumTreeEq ds) in ok
+  trans (cong (verifyExportShapesAfterAsc (sortByKey (declaredSums ds)) defs ops fns) (declaredSumTreeAsc ds))
+        (trans (cong (\t => verifyExportShapesTree t defs ops fns) (sym (declaredSumTreeEq ds))) ok)
 
 ||| Sealed IDRC release contract verified once against the module's declared
 ||| sums and ordered exported root functions. Shared by `Front.admitTranslation`,

@@ -368,38 +368,38 @@ readFramedRoundtrip tag body rest =
   rewrite splitAtAppend body rest in
   rewrite natEqSelf (length body) in Refl
 
-0 readSectionRoundtrip : (tag : Bits8) -> (body, rest : List Bits8) ->
+0 readSectionRoundtrip : (tag : Bits8) -> (0 tagSelf : (tag == tag) = True) -> (body, rest : List Bits8) ->
                          readSection tag (frameSection tag body ++ rest) = Right (body, rest)
-readSectionRoundtrip tag body rest =
-  rewrite natEqSelf tag in
-  rewrite sym (appendAssociative (encodeNat (length body)) body rest) in
+readSectionRoundtrip tag tagSelf body rest =
+  rewrite tagSelf in
+  rewrite appendAssociative (encodeNat (length body)) body rest in
   readFramedRoundtrip tag body rest
 
 0 readAbiRoundtrip : (abi : Maybe (List Bits8)) -> (rest : List Bits8) ->
                      readAbi (encodeAbi abi ++ rest) = Right (abi, rest)
 readAbiRoundtrip Nothing _ = Refl
 readAbiRoundtrip (Just api) rest =
-  rewrite sym (appendAssociative (encodeNat (length api)) api rest) in
+  rewrite appendAssociative (encodeNat (length api)) api rest in
   rewrite readFramedRoundtrip 0 api rest in Refl
 
 0 readClaimPrefixRoundtrip : (s : ClaimSections) -> (rest : List Bits8) ->
                              readClaimPrefix (encodeClaimSections s ++ rest) = Right (s, rest)
 readClaimPrefixRoundtrip (MkClaimSections abi c1 c2 c3 c4 c5 c6 c7) rest =
-  rewrite sym (appendAssociative (encodeAbi abi) (frameSection 1 c1 ++ (frameSection 2 c2 ++ (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ frameSection 7 c7)))))) rest) in
+  rewrite appendAssociative (encodeAbi abi) (frameSection 1 c1 ++ (frameSection 2 c2 ++ (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ frameSection 7 c7)))))) rest in
   rewrite readAbiRoundtrip abi (frameSection 1 c1 ++ (frameSection 2 c2 ++ (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7 ++ rest))))))) in
-  rewrite sym (appendAssociative (frameSection 1 c1) (frameSection 2 c2 ++ (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ frameSection 7 c7))))) rest) in
-  rewrite readSectionRoundtrip 1 c1 (frameSection 2 c2 ++ (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7 ++ rest)))))) in
-  rewrite sym (appendAssociative (frameSection 2 c2) (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ frameSection 7 c7)))) rest) in
-  rewrite readSectionRoundtrip 2 c2 (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7 ++ rest))))) in
-  rewrite sym (appendAssociative (frameSection 3 c3) (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ frameSection 7 c7))) rest) in
-  rewrite readSectionRoundtrip 3 c3 (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7 ++ rest)))) in
-  rewrite sym (appendAssociative (frameSection 4 c4) (frameSection 5 c5 ++ (frameSection 6 c6 ++ frameSection 7 c7)) rest) in
-  rewrite readSectionRoundtrip 4 c4 (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7 ++ rest))) in
-  rewrite sym (appendAssociative (frameSection 5 c5) (frameSection 6 c6 ++ frameSection 7 c7) rest) in
-  rewrite readSectionRoundtrip 5 c5 (frameSection 6 c6 ++ (frameSection 7 c7 ++ rest)) in
-  rewrite sym (appendAssociative (frameSection 6 c6) (frameSection 7 c7) rest) in
-  rewrite readSectionRoundtrip 6 c6 (frameSection 7 c7 ++ rest) in
-  rewrite readSectionRoundtrip 7 c7 rest in Refl
+  rewrite appendAssociative (frameSection 1 c1) (frameSection 2 c2 ++ (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ frameSection 7 c7))))) rest in
+  rewrite readSectionRoundtrip 1 Refl c1 (frameSection 2 c2 ++ (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7 ++ rest)))))) in
+  rewrite appendAssociative (frameSection 2 c2) (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ frameSection 7 c7)))) rest in
+  rewrite readSectionRoundtrip 2 Refl c2 (frameSection 3 c3 ++ (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7 ++ rest))))) in
+  rewrite appendAssociative (frameSection 3 c3) (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ frameSection 7 c7))) rest in
+  rewrite readSectionRoundtrip 3 Refl c3 (frameSection 4 c4 ++ (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7 ++ rest)))) in
+  rewrite appendAssociative (frameSection 4 c4) (frameSection 5 c5 ++ (frameSection 6 c6 ++ frameSection 7 c7)) rest in
+  rewrite readSectionRoundtrip 4 Refl c4 (frameSection 5 c5 ++ (frameSection 6 c6 ++ (frameSection 7 c7 ++ rest))) in
+  rewrite appendAssociative (frameSection 5 c5) (frameSection 6 c6 ++ frameSection 7 c7) rest in
+  rewrite readSectionRoundtrip 5 Refl c5 (frameSection 6 c6 ++ (frameSection 7 c7 ++ rest)) in
+  rewrite appendAssociative (frameSection 6 c6) (frameSection 7 c7) rest in
+  rewrite readSectionRoundtrip 6 Refl c6 (frameSection 7 c7 ++ rest) in
+  rewrite readSectionRoundtrip 7 Refl c7 rest in Refl
 
 public export
 readDischarge : List Bits8 -> Either RequestError ((FnId, List Bits8), List Bits8)
@@ -416,28 +416,30 @@ readDischargeRoundtrip (MkId n) bs rest =
   rewrite readFramedRoundtrip 2 bs rest in Refl
 
 public export
+readDischargesGo : Nat -> List Bits8 -> Either RequestError (List (FnId, List Bits8), List Bits8)
+readDischargesGo Z r = Right ([], r)
+readDischargesGo (S k) r = case readDischarge r of
+  Left err => Left err
+  Right (item, r1) => case readDischargesGo k r1 of
+    Left err => Left err
+    Right (items, r2) => Right (item :: items, r2)
+
+public export
 readDischarges : List Bits8 -> Either RequestError (List (FnId, List Bits8), List Bits8)
 readDischarges bs = case mapFst ErrRequestWire (decodeNat bs) of
   Left err => Left err
-  Right (n, r0) => go n r0
-  where
-    go : Nat -> List Bits8 -> Either RequestError (List (FnId, List Bits8), List Bits8)
-    go Z r = Right ([], r)
-    go (S k) r = case readDischarge r of
-      Left err => Left err
-      Right (item, r1) => case go k r1 of
-        Left err => Left err
-        Right (items, r2) => Right (item :: items, r2)
+  Right (n, r0) => readDischargesGo n r0
 
 0 readDischargesElemsRoundtrip : (xs : List (FnId, CarrierOutcome)) -> (rest : List Bits8) ->
-                                 readDischarges.go (length xs) (encodeListElems discharge xs ++ rest) =
+                                 readDischargesGo (length xs) (encodeListElems discharge xs ++ rest) =
                                  Right (map (\(h, u) => (h, carrierBytesAt h u)) xs, rest)
 readDischargesElemsRoundtrip [] _ = Refl
 readDischargesElemsRoundtrip ((h, u) :: xs) rest =
   let bs = carrierBytesAt h u
       tail = encodeListElems discharge xs ++ rest
-  in rewrite sym (appendAssociative (encodeId h) (encodeNat (length bs) ++ bs) tail) in
-     rewrite sym (appendAssociative (encodeNat (length bs)) bs tail) in
+  in rewrite appendAssociative (discharge (h, u)) (encodeListElems discharge xs) rest in
+     rewrite appendAssociative (encodeId h) (encodeNat (length bs) ++ bs) tail in
+     rewrite appendAssociative (encodeNat (length bs)) bs tail in
      rewrite readDischargeRoundtrip h bs tail in
      rewrite readDischargesElemsRoundtrip xs rest in Refl
 
@@ -445,7 +447,7 @@ readDischargesElemsRoundtrip ((h, u) :: xs) rest =
                             readDischarges (encodeList discharge xs ++ rest) =
                             Right (map (\(h, u) => (h, carrierBytesAt h u)) xs, rest)
 readDischargesRoundtrip xs rest =
-  rewrite sym (appendAssociative (encodeNat (length xs)) (encodeListElems discharge xs) rest) in
+  rewrite appendAssociative (encodeNat (length xs)) (encodeListElems discharge xs) rest in
   rewrite decodeNatLaw (length xs) (encodeListElems discharge xs ++ rest) in
   readDischargesElemsRoundtrip xs rest
 
