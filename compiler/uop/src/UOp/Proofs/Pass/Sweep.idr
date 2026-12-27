@@ -237,7 +237,7 @@ failing "Mismatch between"
 0 decEqTyRefl : (t : Ty) -> decEqTy t t = Yes Refl
 decEqTyRefl t with (decEqTy t t) proof ok
   _ | No no = void (no Refl)
-  _ | Yes Refl = ok
+  _ | Yes Refl = Refl
 
 public export
 0 CafForceEq : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId : UOpId) ->
@@ -271,7 +271,7 @@ CafWrapSteps retTy oldRoot newRoot mId fId rId =
                  (0 eqNx : (nx == nx) = True) ->
                  CafForceEq retTy oldRoot newRoot mId fId prog self (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)
 cafForceStep _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ok eqNx =
-  rewrite ok in rewrite eqNx in rewrite ok in Refl
+  rewrite ok in rewrite eqNx in rewrite ok in rewrite eqNx in Refl
 
 export
 0 cafWrapSteps : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId, rId : UOpId) ->
@@ -315,11 +315,13 @@ failing "Mismatch between"
 -- Proved-once operational law for StaticPromote (`FreshCell -> StaticCell`)
 -- ---------------------------------------------------------------------------
 
+0 fieldValAt : Nat -> List Val -> Heap -> Either MachineFault Val
+fieldValAt idx vs h =
+  maybe (Left (FaultFieldOutOfBounds idx)) Right (head' (drop idx (map Whole vs)))
+    >>= (\case Whole x => Right x; Open hole => peekHole hole h)
+
 0 readFieldMapWholeEq : (idx : Nat) -> (vs : List Val) -> (h1, h2 : Heap) ->
-  (maybe (Left (FaultFieldOutOfBounds idx)) Right (head' (drop idx (map Whole vs)))
-     >>= (\case Whole x => Right x; Open hole => peekHole hole h1))
-  = (maybe (Left (FaultFieldOutOfBounds idx)) Right (head' (drop idx (map Whole vs)))
-     >>= (\case Whole x => Right x; Open hole => peekHole hole h2))
+                        fieldValAt idx vs h1 = fieldValAt idx vs h2
 readFieldMapWholeEq Z     []        _ _ = Refl
 readFieldMapWholeEq (S _) []        _ _ = Refl
 readFieldMapWholeEq Z     (_ :: _)  _ _ = Refl
