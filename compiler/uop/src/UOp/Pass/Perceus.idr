@@ -141,7 +141,7 @@ runPerceusForScopeST calls idx env scopeRoot = do
   lastNeed <- newSTIdTable nCap (the Nat 0); lnDirty <- newSTVec 32; termLive <- newSTBitSet nCap
   markStk <- newSTVec 32; stmtNeed <- newSTBitSet nCap; needDirty <- newSTVec 16
   outStmts <- newSTVec 32; borAtTail <- newSTBitSet nCap; borDirty <- newSTVec 8
-  liveAny <- newSTBitSet nCap; keepAcross <- newSTBitSet nCap
+  branchLive <- newSTBitSet nCap
   let enqueueChild : RegionId -> Maybe (STSet UOpId s) -> Bool -> ST s ()
       enqueueChild childR mOwnedOut maskLive = do
         inSc <- testBitST sc.scopeSet childR
@@ -187,11 +187,11 @@ runPerceusForScopeST calls idx env scopeRoot = do
   let markNeedDirty = markStmtNeedST idx sc markStk stmtNeed needDirty
   let emitBranchTerm : RegionId -> RegionNode -> STSet UOpId s -> List RegionId -> ST s ()
       emitBranchTerm r rn owned children = do
-        clearAllST liveAny
+        clearAllST branchLive
         forEachST children (\cr => do
           inSc <- testBitST sc.scopeSet cr
-          whenST inSc (do mL <- scopeLiveInST sc cr; whenJustST mL (unionInPlaceST liveAny)))
-        dropDeadKeepMask r owned (Just liveAny)
+          whenST inSc (do mL <- scopeLiveInST sc cr; whenJustST mL (unionInPlaceST branchLive)))
+        dropDeadKeepMask r owned (Just branchLive)
         forEachST children (\cr => enqueueChild cr (Just owned) False)
         stmts' <- toListSTVec outStmts
         insertST env.rgnTbl r (insertBindings rn stmts')
@@ -305,10 +305,10 @@ runPerceusForScopeST calls idx env scopeRoot = do
                 clearDirtyBitsST borAtTail borDirty
               InstSwitch arms defR => emitBranchTerm r rn owned (switchTargets arms defR)
               InstJump targetR => do
-                clearAllST keepAcross
-                unionChildMinusParamsIntoST idx sc targetR keepAcross
-                consumeWithPred r termRoles owned (testBitST keepAcross)
-                dropDeadKeepMask r owned (Just keepAcross)
+                clearAllST branchLive
+                unionChildMinusParamsIntoST idx sc targetR branchLive
+                consumeWithPred r termRoles owned (testBitST branchLive)
+                dropDeadKeepMask r owned (Just branchLive)
                 enqueueChild targetR (Just owned) True
                 stmts' <- toListSTVec outStmts; insertST env.rgnTbl r (insertBindings rn stmts')
               InstCrash _ _ => do
@@ -1153,6 +1153,8 @@ indexSupply calls names links f = do
   sites <- newSTNatMap height
   origin <- newSTNatMap {a = (RegionId,Nat)} cap
   defs <- definitionTableST f
+  ancSeen <- newSTBitSet cap
+  ancDirty <- newSTVec 16
   released <- newSTNatMap {a = List ((RegionId,Nat),Retirement)} cap
   exposures <- newSTNatMap {a = Copies} cap
   nested <- newSTNatMap {a = List (FieldKey,Nat,Exposure)} cap
@@ -1184,22 +1186,24 @@ indexSupply calls names links f = do
       refuse dst v why = insertNatMap links.lost dst (AtValue f.fnId v why)
       link : Nat -> Nat -> ST s ()
       link dst k = consNatMap links.upstream dst (SameValue k) >> consNatMap links.downstream k dst
-      -- Escapes through fields follow every ancestor (cycle-safe via STBitSet).
+      -- Escapes through fields follow every ancestor (cycle-safe via reused dirty-cleared STBitSet).
       ancestry : UOpId -> ST s (Bool, List (UOpId,UOpId,FieldKey))
       ancestry start = do
-        seen <- newSTBitSet cap
         curRef <- newSTRef start
         accRef <- newSTRef (the (List (UOpId,UOpId,FieldKey)) [])
         cycRef <- newSTRef False
         whileFuelST (S cap.size) $ do
           v <- readSTRef curRef
-          hit <- testBitST seen v
-          ifST hit (writeSTRef cycRef True >> pure False) $ do
-            setBitST seen v
-            Just candidate <- resultAtST defs v | Nothing => pure False
-            let (TSum _, [parent], InstField t c i) = viewNode candidate | _ => pure False
-            modifySTRef accRef ((parent,v,(t,c,i)) ::)
-            writeSTRef curRef parent >> pure True
+          ifST (v.ordinal >= cap.size) (writeSTRef cycRef True >> pure False) $ do
+            hit <- testBitST ancSeen v
+            ifST hit (writeSTRef cycRef True >> pure False) $ do
+              setBitST ancSeen v
+              ignore (pushSTVec ancDirty v)
+              Just candidate <- resultAtST defs v | Nothing => pure False
+              let (TSum _, [parent], InstField t c i) = viewNode candidate | _ => pure False
+              modifySTRef accRef ((parent,v,(t,c,i)) ::)
+              writeSTRef curRef parent >> pure True
+        clearDirtyBitsST ancSeen ancDirty
         pure (!(readSTRef cycRef), !(readSTRef accRef))
       sourceOf : UOpId -> List (UOpId,UOpId,FieldKey) -> UOpId
       sourceOf u [] = u

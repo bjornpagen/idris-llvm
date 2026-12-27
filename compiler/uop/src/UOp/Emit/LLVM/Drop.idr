@@ -4,6 +4,7 @@
 ||| Every cycle uses tail calls and keeps pending siblings on the frame stack.
 module UOp.Emit.LLVM.Drop
 
+import Concurrent.Parallel
 import Control.WellFounded
 import Data.List
 import Data.Maybe

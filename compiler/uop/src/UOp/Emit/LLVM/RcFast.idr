@@ -4,6 +4,7 @@
 ||| Op::Dup / Op::IsUnique / Op::Reset lowering in flat `Linear.ST`.
 module UOp.Emit.LLVM.RcFast
 
+import Concurrent.Parallel
 import Control.WellFounded
 import Data.List
 import Linear.ST
@@ -152,46 +153,72 @@ emitIsDyingSum ctx cell si = emitOnSumHeapValue ctx cell si (boolVal False) "sh"
     (do cnt <- stepCount ctx cell "last" (-1) (Just (pure ()))
         emitICmp ctx "eq" cnt (ci32 1))
 
-||| Shared inline/null-niched sum traversal reused by `RcFast.emitDupAt`,
-||| `Drop.dropTyAt`, and `Drop.visitCafAt` so all three emit identical guards.
 public export
-emitInlineSum : EmitCtx s -> String -> SumLayoutInfo -> LlvmVal ->
-                (want : Ty -> ST s Bool) -> (stepOpt : Ty -> LlvmVal -> ST s ()) ->
-                (step : Ty -> LlvmVal -> ST s ()) -> ST s () -> ST s ()
-emitInlineSum ctx pfx si val want stepOpt step onHeap = case si.repr of
-  SLNullPtrOption _ _ _ pty => do
-    nn <- emitICmp ctx "ne" val (nullOptionVal pty)
-    emitIfTrue ctx nn (pfx ++ ".opt") (stepOpt pty val)
-  SLInlineProd slots _ => stepFields 0 (map snd slots)
-  SLInlineOption _ _ slots _ => do
-    tag8 <- emitExtractValue ctx val 0 lI8
-    isP <- emitICmp ctx "ne" tag8 (mkConstInt 8 0)
-    emitIfTrue ctx isP (pfx ++ ".iopt") (stepFields 1 (map snd slots))
-  SLInlineEither t0 _ t1 _ _ => withLlvmTy ctx t0 $ \lt => do
-    fv <- emitExtractValue ctx val 1 lt
-    ifST (t0 == t1) (step t0 fv) $ do
-      tag8 <- emitExtractValue ctx val 0 lI8
-      is0 <- emitICmp ctx "eq" tag8 (mkConstInt 8 0)
-      emitIfElse ctx is0 (pfx ++ ".eith") (step t0 fv) (step t1 fv)
+record InlineSumOps (0 s : Type) (v : Type) where
+  constructor MkInlineSumOps
+  onErr       : VerifyError -> ST s ()
+  onField     : v -> Nat -> LlvmTy -> (v -> ST s ()) -> ST s ()
+  onOpt       : v -> Ty -> (v -> ST s ()) -> ST s ()
+  onInlineOpt : v -> ST s () -> ST s ()
+  onEither    : v -> LlvmTy -> (same : Bool) -> (v -> ST s ()) -> (v -> ST s ()) -> ST s ()
+
+||| Shared inline/null-niched sum traversal reused by `Drop.dropTyAt`,
+||| `Drop.visitCafAt`, `RcFast.emitDup`, and `RcFast.countDupRetains`.
+public export
+walkInlineSum : {tbl : LayoutTable} -> (order : SumOrder tbl) -> PhysSumTable order ->
+                InlineSumOps s v -> SumLayoutInfo -> v ->
+                (want : Ty -> ST s Bool) -> (stepOpt : Ty -> v -> ST s ()) ->
+                (step : Ty -> v -> ST s ()) -> ST s () -> ST s ()
+walkInlineSum _ phys ops si val want stepOpt step onHeap = case si.repr of
+  SLNullPtrOption _ _ _ pty  => ops.onOpt val pty (stepOpt pty)
+  SLInlineProd slots _       => stepFields 0 (map snd slots)
+  SLInlineOption _ _ slots _ => ops.onInlineOpt val (stepFields 1 (map snd slots))
+  SLInlineEither t0 _ t1 _ _ => case resolvePhysTy phys t0 of
+    Left err      => ops.onErr err
+    Right (lt, _) => ops.onEither val lt (t0 == t1) (step t0) (step t1)
   _ => onHeap
   where
     stepFields : Nat -> List Ty -> ST s ()
     stepFields _ [] = pure ()
     stepFields i (t :: ts) = do
-      whenST !(want t) (withLlvmTy ctx t (\lt => emitExtractValue ctx val i lt >>= step t))
+      whenST !(want t) $ case resolvePhysTy phys t of
+        Left err      => ops.onErr err
+        Right (lt, _) => ops.onField val i lt (step t)
       stepFields (S i) ts
+
+public export
+llvmInlineOps : EmitCtx s -> String -> InlineSumOps s LlvmVal
+llvmInlineOps ctx pfx = MkInlineSumOps
+  (recordError ctx.mod)
+  (\v, i, lt, k => emitExtractValue ctx v i lt >>= k)
+  (\v, pty, k => do
+    nn <- emitICmp ctx "ne" v (nullOptionVal pty)
+    emitIfTrue ctx nn (pfx ++ ".opt") (k v))
+  (\v, k => do
+    tag8 <- emitExtractValue ctx v 0 lI8
+    isP <- emitICmp ctx "ne" tag8 (mkConstInt 8 0)
+    emitIfTrue ctx isP (pfx ++ ".iopt") k)
+  (\v, lt, same, k0, k1 => do
+    fv <- emitExtractValue ctx v 1 lt
+    ifST same (k0 fv) $ do
+      tag8 <- emitExtractValue ctx v 0 lI8
+      is0 <- emitICmp ctx "eq" tag8 (mkConstInt 8 0)
+      emitIfElse ctx is0 (pfx ++ ".eith") (k0 fv) (k1 fv))
+
+public export
+emitInlineSum : EmitCtx s -> String -> SumLayoutInfo -> LlvmVal ->
+                (want : Ty -> ST s Bool) -> (stepOpt : Ty -> LlvmVal -> ST s ()) ->
+                (step : Ty -> LlvmVal -> ST s ()) -> ST s () -> ST s ()
+emitInlineSum ctx pfx si val =
+  walkInlineSum ctx.mod.sumOrder ctx.mod.physSums (llvmInlineOps ctx pfx) si val
 
 record DupSink (0 s : Type) (v : Type) where
   constructor MkDupSink
-  onErr       : VerifyError -> ST s ()
-  onField     : v -> Nat -> LlvmTy -> (v -> ST s ()) -> ST s ()
-  onBig       : v -> ST s ()
-  onOpt       : v -> Ty -> (v -> ST s ()) -> ST s ()
-  onInlineOpt : v -> ST s () -> ST s ()
-  onEither    : v -> LlvmTy -> (same : Bool) -> (v -> ST s ()) -> (v -> ST s ()) -> ST s ()
-  onHeapSum   : v -> SumLayoutInfo -> ST s ()
-  onBuilder   : v -> ST s ()
-  onPtr       : v -> ST s ()
+  inline    : InlineSumOps s v
+  onBig     : v -> ST s ()
+  onHeapSum : v -> SumLayoutInfo -> ST s ()
+  onBuilder : v -> ST s ()
+  onPtr     : v -> ST s ()
 
 -- O(1) `rankOfSum` + erased `SizeAccessible` rank descent shared by LLVM emission and retain counting.
 walkDupAt : {tbl : LayoutTable} -> (bound : Nat) -> (0 acc : SizeAccessible bound) ->
@@ -202,56 +229,29 @@ walkDupAt {tbl} bound acc order phys sink val (TProd els) = dupProdAt bound acc 
     dupProdAt _ _ _ [] = pure ()
     dupProdAt b a i (t :: ts) = do
       whenST (isTrackedLayoutTy t tbl) $ case resolvePhysTy phys t of
-        Left err      => sink.onErr err
-        Right (lt, _) => sink.onField val i lt (\fv => walkDupAt b a order phys sink fv t)
+        Left err      => sink.inline.onErr err
+        Right (lt, _) => sink.inline.onField val i lt (\fv => walkDupAt b a order phys sink fv t)
       dupProdAt b a (S i) ts
 walkDupAt _ _ _ _ sink val TBig = sink.onBig val
 walkDupAt {tbl} bound (Access rec) order phys sink val (TSum sid) = case rankOfSum order sid of
-  Nothing => sink.onErr (ErrOpenType (TSum sid))
+  Nothing => sink.inline.onErr (ErrOpenType (TSum sid))
   Just (si, rk) => whenST si.needsRC $
     let stepChild : Ty -> v -> ST s ()
         stepChild ty v = case decLTE (S rk) bound of
           EYes lt => walkDupAt rk (rec rk lt) order phys sink v ty
-          ENo _   => sink.onErr (ErrOpenType (TSum sid))
-        stepFields : Nat -> List Ty -> ST s ()
-        stepFields _ [] = pure ()
-        stepFields i (t :: ts) = do
-          whenST (isTrackedLayoutTy t tbl) $ case resolvePhysTy phys t of
-            Left err      => sink.onErr err
-            Right (lt, _) => sink.onField val i lt (stepChild t)
-          stepFields (S i) ts
-    in case si.repr of
-      SLNullPtrOption _ _ _ pty  => sink.onOpt val pty (stepChild pty)
-      SLInlineProd slots _       => stepFields 0 (map snd slots)
-      SLInlineOption _ _ slots _ => sink.onInlineOpt val (stepFields 1 (map snd slots))
-      SLInlineEither t0 _ t1 _ _ => case resolvePhysTy phys t0 of
-        Left err      => sink.onErr err
-        Right (lt, _) => sink.onEither val lt (t0 == t1) (stepChild t0) (stepChild t1)
-      _ => sink.onHeapSum val si
+          ENo _   => sink.inline.onErr (ErrOpenType (TSum sid))
+    in walkInlineSum order phys sink.inline si val
+         (\t => pure (isTrackedLayoutTy t tbl)) stepChild stepChild (sink.onHeapSum val si)
 walkDupAt _ _ _ _ sink val TBuilder = sink.onBuilder val
 walkDupAt {tbl} _ _ _ phys sink val ty = whenST (isTrackedLayoutTy ty tbl) $
   case resolvePhysTy phys ty of
-    Left err      => sink.onErr err
+    Left err      => sink.inline.onErr err
     Right (lt, _) => whenST (lt == lPtr) (sink.onPtr val)
 
 llvmDupSink : EmitCtx s -> DupSink s LlvmVal
 llvmDupSink ctx = MkDupSink
-  (recordError ctx.mod)
-  (\v, i, lt, k => emitExtractValue ctx v i lt >>= k)
+  (llvmInlineOps ctx "dup")
   (\v => emitOnHeapBig ctx v "incb" (emitRetain ctx))
-  (\v, pty, k => do
-    nn <- emitICmp ctx "ne" v (nullOptionVal pty)
-    emitIfTrue ctx nn "dup.opt" (k v))
-  (\v, k => do
-    tag8 <- emitExtractValue ctx v 0 lI8
-    isP <- emitICmp ctx "ne" tag8 (mkConstInt 8 0)
-    emitIfTrue ctx isP "dup.iopt" k)
-  (\v, lt, same, k0, k1 => do
-    fv <- emitExtractValue ctx v 1 lt
-    ifST same (k0 fv) $ do
-      tag8 <- emitExtractValue ctx v 0 lI8
-      is0 <- emitICmp ctx "eq" tag8 (mkConstInt 8 0)
-      emitIfElse ctx is0 "dup.eith" (k0 fv) (k1 fv))
   (\v, si => emitOnSumHeap ctx v si "dup" (emitRetain ctx v))
   (\v => do
     cell <- emitExtractValue ctx v 0 lPtr
@@ -275,17 +275,15 @@ countDupRetains {tbl} order phys ty = runST (\s => do
   err <- newSTRef (the (Maybe VerifyError) Nothing)
   let bump : ST s ()
       bump = modifySTRef cnt S
-      sink : DupSink s ()
-      sink = MkDupSink
+      inOps : InlineSumOps s ()
+      inOps = MkInlineSumOps
         (\e => modifySTRef err (\cur => maybe (Just e) Just cur))
         (\_, _, _, k => k ())
-        (\_ => bump)
         (\_, _, k => k ())
         (\_, k => k)
         (\_, _, same, k0, k1 => ifST same (k0 ()) (k0 () >> k1 ()))
-        (\_, _ => bump)
-        (\_ => bump)
-        (\_ => bump)
+      sink : DupSink s ()
+      sink = MkDupSink inOps (\_ => bump) (\_, _ => bump) (\_ => bump) (\_ => bump)
       b = 3 + sumCount tbl
   walkDupAt b (sizeAccessible b) order phys sink () ty
   Nothing <- readSTRef err | Just e => pure (Left e)

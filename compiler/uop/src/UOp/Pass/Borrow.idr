@@ -308,8 +308,7 @@ walkLoanRootsST env caller vis dirty stk onRoot startId = do
                     (writeSTRef badRef True)
                     (discoverST vis dirty stk u)
   add startId
-  completed <- newSTRef True
-  ok <- whileFuelST (S caller.nodeCap.size) $ do
+  _ <- whileFuelST (S caller.nodeCap.size) $ do
     Just cur <- popSTVec stk | Nothing => pure False
     Just nd <- lookupST caller.nodeTbl cur | Nothing => do
       Just slot <- lookupST caller.rootSlots cur | Nothing => writeSTRef badRef True >> pure False
@@ -322,11 +321,9 @@ walkLoanRootsST env caller vis dirty stk onRoot startId = do
       roots => forEachST roots add >> pure True
   -- Fail closed if worklist remained non-empty.
   leftover <- popSTVec stk
-  whenJustST leftover (\_ => writeSTRef completed False)
   clearDirtyBitsST vis dirty
   bad <- readSTRef badRef
-  done <- readSTRef completed
-  pure (bad || not done)
+  pure (bad || isJust leftover)
 
 -- Follow the same view roots used for local reads. Disqualify `calleeGs`
 -- immediately if an owned/non-root source is reachable, else links reached caller params.
