@@ -41,7 +41,7 @@ noEmptyObj eq = case eq of {}
 
 0 emptyEq : HeapEquiv emptyRel UOp.Eval.emptyHeap UOp.Eval.emptyHeap
 emptyEq = MkHeapEquiv (\v, _ => void v) (\v, _ => void v) Nil2 Refl Refl
-                      (\v => void v) (\_, eq => noEmptyObj eq) (\_, eq => noEmptyObj eq)
+                      (\v => void v) (\eq, _ => noEmptyObj eq) (\eq, _ => noEmptyObj eq)
 
 -- HQ 06:12 falsifier 1: constant True cannot be equated to False under any AddrRel.
 0 boolDisjoint : {0 bij : AddrRel} -> ObsVal bij (TBool ** VBool True) (TBool ** VBool False) -> Void
