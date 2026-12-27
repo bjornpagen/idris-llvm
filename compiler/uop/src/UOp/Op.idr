@@ -781,17 +781,21 @@ castNeedsGuard : CastOp -> Ty -> Bool
 castNeedsGuard op t = castNeedsFinite op || castNeedsFinGuard op t
 
 public export
+castOpInfo : CastOp -> (Bits8, String)
+castOpInfo CastZExt      = (0, "zext")
+castOpInfo CastSExt      = (1, "sext")
+castOpInfo CastTrunc     = (2, "trunc")
+castOpInfo CastSIToFP    = (3, "sitofp")
+castOpInfo CastUIToFP    = (4, "uitofp")
+castOpInfo CastFPToSI    = (5, "fptosi")
+castOpInfo CastFPToUI    = (6, "fptoui")
+castOpInfo CastBitcast   = (7, "bitcast")
+castOpInfo CastNumWiden  = (8, "num_widen")
+castOpInfo CastNumNarrow = (9, "num_narrow")
+
+public export
 castOpCode : CastOp -> Bits8
-castOpCode CastZExt      = 0
-castOpCode CastSExt      = 1
-castOpCode CastTrunc     = 2
-castOpCode CastSIToFP    = 3
-castOpCode CastUIToFP    = 4
-castOpCode CastFPToSI    = 5
-castOpCode CastFPToUI    = 6
-castOpCode CastBitcast   = 7
-castOpCode CastNumWiden  = 8
-castOpCode CastNumNarrow = 9
+castOpCode c = fst (castOpInfo c)
 
 public export
 allCastOps : List CastOp
@@ -815,16 +819,7 @@ Eq CastOp where
 
 public export
 castOpName : CastOp -> String
-castOpName CastZExt      = "zext"
-castOpName CastSExt      = "sext"
-castOpName CastTrunc     = "trunc"
-castOpName CastSIToFP    = "sitofp"
-castOpName CastUIToFP    = "uitofp"
-castOpName CastFPToSI    = "fptosi"
-castOpName CastFPToUI    = "fptoui"
-castOpName CastBitcast   = "bitcast"
-castOpName CastNumWiden  = "num_widen"
-castOpName CastNumNarrow = "num_narrow"
+castOpName c = snd (castOpInfo c)
 
 public export
 Show CastOp where
@@ -1043,14 +1038,18 @@ data GuardKind
   | GuardTag
 
 public export
+guardKindInfo : GuardKind -> (Bits8, String, Nat)
+guardKindInfo GuardNonZero  = (0, "nonzero",   1)
+guardKindInfo GuardInBounds = (1, "in_bounds", 2)
+guardKindInfo GuardInRange  = (2, "in_range",  3)
+guardKindInfo GuardNonEmpty = (3, "nonempty",  1)
+guardKindInfo GuardFinite   = (4, "finite",    1)
+guardKindInfo GuardFitsByte = (5, "fits_byte", 1)
+guardKindInfo GuardTag      = (8, "tag",       2)
+
+public export
 guardKindCode : GuardKind -> Bits8
-guardKindCode GuardNonZero  = 0
-guardKindCode GuardInBounds = 1
-guardKindCode GuardInRange  = 2
-guardKindCode GuardNonEmpty = 3
-guardKindCode GuardFinite   = 4
-guardKindCode GuardFitsByte = 5
-guardKindCode GuardTag      = 8
+guardKindCode g = fst (guardKindInfo g)
 
 public export
 allGuardKinds : List GuardKind
@@ -1073,13 +1072,7 @@ Eq GuardKind where
 
 public export
 guardKindName : GuardKind -> String
-guardKindName GuardNonZero  = "nonzero"
-guardKindName GuardInBounds = "in_bounds"
-guardKindName GuardInRange  = "in_range"
-guardKindName GuardNonEmpty = "nonempty"
-guardKindName GuardFinite   = "finite"
-guardKindName GuardFitsByte = "fits_byte"
-guardKindName GuardTag      = "tag"
+guardKindName g = fst (snd (guardKindInfo g))
 
 public export
 Show GuardKind where
@@ -1100,13 +1093,7 @@ data GuardCondition a
 
 public export
 guardArity : GuardKind -> Nat
-guardArity GuardNonZero  = 1
-guardArity GuardInBounds = 2
-guardArity GuardInRange  = 3
-guardArity GuardNonEmpty = 1
-guardArity GuardFinite   = 1
-guardArity GuardFitsByte = 1
-guardArity GuardTag      = 2
+guardArity g = snd (snd (guardKindInfo g))
 
 public export
 record GuardView (a : Type) (0 kind : GuardKind) (0 xs : List a) where
@@ -1143,20 +1130,24 @@ data CrashCause
   | CrashUserMessage
 
 public export
+crashCauseInfo : CrashCause -> (Bits8, String)
+crashCauseInfo CrashDivisionByZero         = (0,  "division_by_zero")
+crashCauseInfo CrashIndexOutOfBounds       = (1,  "index_out_of_bounds")
+crashCauseInfo CrashStringIndexOutOfRange  = (2,  "string_index_out_of_range")
+crashCauseInfo CrashHeadOfEmptyString      = (3,  "head_of_empty_string")
+crashCauseInfo CrashTailOfEmptyString      = (4,  "tail_of_empty_string")
+crashCauseInfo CrashByteRangeOutsideBuffer = (5,  "byte_range_outside_buffer")
+crashCauseInfo CrashNonFiniteCast          = (6,  "non_finite_cast")
+crashCauseInfo CrashNotAString             = (7,  "not_a_string")
+crashCauseInfo CrashNoClauseMatched        = (8,  "no_clause_matched")
+crashCauseInfo CrashSuspensionForcedItself = (9,  "suspension_forced_itself")
+crashCauseInfo CrashExitStatusOutOfRange   = (10, "exit_status_out_of_range")
+crashCauseInfo CrashPremiseFalse           = (11, "premise_false")
+crashCauseInfo CrashUserMessage            = (12, "user_message")
+
+public export
 crashCauseCode : CrashCause -> Bits8
-crashCauseCode CrashDivisionByZero         = 0
-crashCauseCode CrashIndexOutOfBounds       = 1
-crashCauseCode CrashStringIndexOutOfRange  = 2
-crashCauseCode CrashHeadOfEmptyString      = 3
-crashCauseCode CrashTailOfEmptyString      = 4
-crashCauseCode CrashByteRangeOutsideBuffer = 5
-crashCauseCode CrashNonFiniteCast          = 6
-crashCauseCode CrashNotAString             = 7
-crashCauseCode CrashNoClauseMatched        = 8
-crashCauseCode CrashSuspensionForcedItself = 9
-crashCauseCode CrashExitStatusOutOfRange   = 10
-crashCauseCode CrashPremiseFalse           = 11
-crashCauseCode CrashUserMessage            = 12
+crashCauseCode c = fst (crashCauseInfo c)
 
 public export
 allCrashCauses : List CrashCause
@@ -1182,19 +1173,7 @@ Eq CrashCause where
 
 public export
 crashCauseName : CrashCause -> String
-crashCauseName CrashDivisionByZero         = "division_by_zero"
-crashCauseName CrashIndexOutOfBounds       = "index_out_of_bounds"
-crashCauseName CrashStringIndexOutOfRange  = "string_index_out_of_range"
-crashCauseName CrashHeadOfEmptyString      = "head_of_empty_string"
-crashCauseName CrashTailOfEmptyString      = "tail_of_empty_string"
-crashCauseName CrashByteRangeOutsideBuffer = "byte_range_outside_buffer"
-crashCauseName CrashNonFiniteCast          = "non_finite_cast"
-crashCauseName CrashNotAString             = "not_a_string"
-crashCauseName CrashNoClauseMatched        = "no_clause_matched"
-crashCauseName CrashSuspensionForcedItself = "suspension_forced_itself"
-crashCauseName CrashExitStatusOutOfRange   = "exit_status_out_of_range"
-crashCauseName CrashPremiseFalse           = "premise_false"
-crashCauseName CrashUserMessage            = "user_message"
+crashCauseName c = snd (crashCauseInfo c)
 
 public export
 Show CrashCause where
@@ -1314,15 +1293,19 @@ data AxisKind
   | AxisGlobal | AxisLocal | AxisWarp | AxisTensor
 
 public export
+axisKindInfo : AxisKind -> (Bits8, String)
+axisKindInfo AxisLoop   = (0, "loop")
+axisKindInfo AxisUnroll = (1, "unroll")
+axisKindInfo AxisUpcast = (2, "upcast")
+axisKindInfo AxisThread = (3, "thread")
+axisKindInfo AxisGlobal = (4, "global")
+axisKindInfo AxisLocal  = (5, "local")
+axisKindInfo AxisWarp   = (6, "warp")
+axisKindInfo AxisTensor = (7, "tensor")
+
+public export
 axisKindCode : AxisKind -> Bits8
-axisKindCode AxisLoop   = 0
-axisKindCode AxisUnroll = 1
-axisKindCode AxisUpcast = 2
-axisKindCode AxisThread = 3
-axisKindCode AxisGlobal = 4
-axisKindCode AxisLocal  = 5
-axisKindCode AxisWarp   = 6
-axisKindCode AxisTensor = 7
+axisKindCode a = fst (axisKindInfo a)
 
 public export
 allAxisKinds : List AxisKind
@@ -1342,14 +1325,7 @@ Eq AxisKind where
 
 public export
 axisKindName : AxisKind -> String
-axisKindName AxisLoop   = "loop"
-axisKindName AxisUnroll = "unroll"
-axisKindName AxisUpcast = "upcast"
-axisKindName AxisThread = "thread"
-axisKindName AxisGlobal = "global"
-axisKindName AxisLocal  = "local"
-axisKindName AxisWarp   = "warp"
-axisKindName AxisTensor = "tensor"
+axisKindName a = snd (axisKindInfo a)
 
 public export
 data AcOp = AcAdd | AcMul | AcMin | AcMax | AcAnd | AcOr | AcXor
@@ -1580,14 +1556,18 @@ foldPermission (MkScalarStep ac TBool      _) c = PaddedTree c (integerIdentity 
 foldPermission (MkScalarStep ac t          _) c = if isArithFloatTy t then floatFoldPermission ac c else Ordered c
 
 public export
+acOpInfo : AcOp -> (Bits8, String)
+acOpInfo AcAdd = (0, "add")
+acOpInfo AcMul = (1, "mul")
+acOpInfo AcMin = (2, "min")
+acOpInfo AcMax = (3, "max")
+acOpInfo AcAnd = (4, "and")
+acOpInfo AcOr  = (5, "or")
+acOpInfo AcXor = (6, "xor")
+
+public export
 acOpCode : AcOp -> Bits8
-acOpCode AcAdd = 0
-acOpCode AcMul = 1
-acOpCode AcMin = 2
-acOpCode AcMax = 3
-acOpCode AcAnd = 4
-acOpCode AcOr  = 5
-acOpCode AcXor = 6
+acOpCode a = fst (acOpInfo a)
 
 public export
 allAcOps : List AcOp
@@ -1607,13 +1587,7 @@ Eq AcOp where
 
 public export
 acOpName : AcOp -> String
-acOpName AcAdd = "add"
-acOpName AcMul = "mul"
-acOpName AcMin = "min"
-acOpName AcMax = "max"
-acOpName AcAnd = "and"
-acOpName AcOr  = "or"
-acOpName AcXor = "xor"
+acOpName a = snd (acOpInfo a)
 
 public export
 data AllocKind
@@ -1622,17 +1596,21 @@ data AllocKind
   | AllocShared | AllocPeer | AllocBuilder | AllocCaf
 
 public export
+allocKindInfo : AllocKind -> (Bits8, String)
+allocKindInfo AllocHeapUncounted = (0,  "heap_raw")
+allocKindInfo AllocHeapObject    = (1,  "heap_obj")
+allocKindInfo AllocBuffer        = (2,  "buffer")
+allocKindInfo AllocIORef         = (3,  "ioref")
+allocKindInfo AllocArena         = (5,  "arena")
+allocKindInfo AllocLocal         = (6,  "local")
+allocKindInfo AllocShared        = (7,  "shared")
+allocKindInfo AllocPeer          = (8,  "peer")
+allocKindInfo AllocBuilder       = (9,  "builder")
+allocKindInfo AllocCaf           = (10, "caf")
+
+public export
 allocKindCode : AllocKind -> Bits8
-allocKindCode AllocHeapUncounted = 0
-allocKindCode AllocHeapObject    = 1
-allocKindCode AllocBuffer        = 2
-allocKindCode AllocIORef         = 3
-allocKindCode AllocArena         = 5
-allocKindCode AllocLocal         = 6
-allocKindCode AllocShared        = 7
-allocKindCode AllocPeer          = 8
-allocKindCode AllocBuilder       = 9
-allocKindCode AllocCaf           = 10
+allocKindCode a = fst (allocKindInfo a)
 
 public export
 allAllocKinds : List AllocKind
@@ -1655,16 +1633,7 @@ Eq AllocKind where
 
 public export
 allocKindName : AllocKind -> String
-allocKindName AllocHeapUncounted = "heap_raw"
-allocKindName AllocHeapObject    = "heap_obj"
-allocKindName AllocBuffer        = "buffer"
-allocKindName AllocIORef         = "ioref"
-allocKindName AllocArena         = "arena"
-allocKindName AllocLocal         = "local"
-allocKindName AllocShared        = "shared"
-allocKindName AllocPeer          = "peer"
-allocKindName AllocBuilder       = "builder"
-allocKindName AllocCaf           = "caf"
+allocKindName a = snd (allocKindInfo a)
 
 -- An exchange moves the sole owner. A read or a retaining write must
 -- allow the caller and the slot to own the same value simultaneously.
@@ -1800,12 +1769,16 @@ data ShuffleMode
   = ShflXor | ShflDown | ShflUp | ShflIdx | ShflBroadcast
 
 public export
+shuffleModeInfo : ShuffleMode -> (Bits8, String)
+shuffleModeInfo ShflXor       = (0, "xor")
+shuffleModeInfo ShflDown      = (1, "down")
+shuffleModeInfo ShflUp        = (2, "up")
+shuffleModeInfo ShflIdx       = (3, "idx")
+shuffleModeInfo ShflBroadcast = (4, "broadcast")
+
+public export
 shuffleModeCode : ShuffleMode -> Bits8
-shuffleModeCode ShflXor       = 0
-shuffleModeCode ShflDown      = 1
-shuffleModeCode ShflUp        = 2
-shuffleModeCode ShflIdx       = 3
-shuffleModeCode ShflBroadcast = 4
+shuffleModeCode m = fst (shuffleModeInfo m)
 
 public export
 allShuffleModes : List ShuffleMode
@@ -1825,11 +1798,7 @@ Eq ShuffleMode where
 
 public export
 shuffleModeName : ShuffleMode -> String
-shuffleModeName ShflXor       = "xor"
-shuffleModeName ShflDown      = "down"
-shuffleModeName ShflUp        = "up"
-shuffleModeName ShflIdx       = "idx"
-shuffleModeName ShflBroadcast = "broadcast"
+shuffleModeName m = snd (shuffleModeInfo m)
 
 public export
 Show ShuffleMode where
@@ -1839,10 +1808,14 @@ public export
 data CacheHint = CacheDefault | CacheStreaming | CachePersist
 
 public export
+cacheHintInfo : CacheHint -> (Bits8, String)
+cacheHintInfo CacheDefault   = (0, "default")
+cacheHintInfo CacheStreaming = (1, "streaming")
+cacheHintInfo CachePersist   = (2, "persist")
+
+public export
 cacheHintCode : CacheHint -> Bits8
-cacheHintCode CacheDefault   = 0
-cacheHintCode CacheStreaming = 1
-cacheHintCode CachePersist   = 2
+cacheHintCode c = fst (cacheHintInfo c)
 
 public export
 allCacheHints : List CacheHint
@@ -1862,9 +1835,7 @@ Eq CacheHint where
 
 public export
 cacheHintName : CacheHint -> String
-cacheHintName CacheDefault   = "default"
-cacheHintName CacheStreaming = "streaming"
-cacheHintName CachePersist   = "persist"
+cacheHintName c = snd (cacheHintInfo c)
 
 public export
 Show CacheHint where
@@ -1877,12 +1848,16 @@ public export
 data Sync = FenceThread | FenceDevice | FenceSystem | ArriveWarp | ArriveCta
 
 public export
+syncInfo : Sync -> (Bits8, String)
+syncInfo FenceThread = (0, "fence.thread")
+syncInfo FenceDevice = (1, "fence.device")
+syncInfo FenceSystem = (2, "fence.system")
+syncInfo ArriveWarp  = (3, "arrive.warp.shared")
+syncInfo ArriveCta   = (4, "arrive.cta.shared")
+
+public export
 syncCode : Sync -> Bits8
-syncCode FenceThread = 0
-syncCode FenceDevice = 1
-syncCode FenceSystem = 2
-syncCode ArriveWarp  = 3
-syncCode ArriveCta   = 4
+syncCode s = fst (syncInfo s)
 
 public export
 allSyncs : List Sync
@@ -1902,22 +1877,22 @@ Eq Sync where
 
 public export
 Show Sync where
-  show FenceThread = "fence.thread"
-  show FenceDevice = "fence.device"
-  show FenceSystem = "fence.system"
-  show ArriveWarp  = "arrive.warp.shared"
-  show ArriveCta   = "arrive.cta.shared"
+  show s = snd (syncInfo s)
 
 public export
 data MemScope = ScopeThread | ScopeWarp | ScopeCta | ScopeDevice | ScopeSystem
 
 public export
+memScopeInfo : MemScope -> (Bits8, String)
+memScopeInfo ScopeThread = (0, "thread")
+memScopeInfo ScopeWarp   = (1, "warp")
+memScopeInfo ScopeCta    = (2, "cta")
+memScopeInfo ScopeDevice = (3, "device")
+memScopeInfo ScopeSystem = (4, "system")
+
+public export
 memScopeCode : MemScope -> Bits8
-memScopeCode ScopeThread = 0
-memScopeCode ScopeWarp   = 1
-memScopeCode ScopeCta    = 2
-memScopeCode ScopeDevice = 3
-memScopeCode ScopeSystem = 4
+memScopeCode s = fst (memScopeInfo s)
 
 public export
 allMemScopes : List MemScope
@@ -1937,11 +1912,7 @@ Eq MemScope where
 
 public export
 memScopeName : MemScope -> String
-memScopeName ScopeThread = "thread"
-memScopeName ScopeWarp   = "warp"
-memScopeName ScopeCta    = "cta"
-memScopeName ScopeDevice = "device"
-memScopeName ScopeSystem = "system"
+memScopeName s = snd (memScopeInfo s)
 
 public export
 Show MemScope where
@@ -2030,12 +2001,16 @@ data DropKind
   = DropFull | DropUniqueDeep | DropUnshare | DropToken | DropMaybeToken
 
 public export
+dropKindInfo : DropKind -> (Bits8, String)
+dropKindInfo DropFull       = (0, "full")
+dropKindInfo DropUniqueDeep = (1, "unique")
+dropKindInfo DropUnshare    = (2, "unshare")
+dropKindInfo DropToken      = (3, "token")
+dropKindInfo DropMaybeToken = (4, "maybe_token")
+
+public export
 dropKindCode : DropKind -> Bits8
-dropKindCode DropFull       = 0
-dropKindCode DropUniqueDeep = 1
-dropKindCode DropUnshare    = 2
-dropKindCode DropToken      = 3
-dropKindCode DropMaybeToken = 4
+dropKindCode d = fst (dropKindInfo d)
 
 public export
 allDropKinds : List DropKind
@@ -2055,11 +2030,7 @@ Eq DropKind where
 
 public export
 dropKindName : DropKind -> String
-dropKindName DropFull       = "full"
-dropKindName DropUniqueDeep = "unique"
-dropKindName DropUnshare    = "unshare"
-dropKindName DropToken      = "token"
-dropKindName DropMaybeToken = "maybe_token"
+dropKindName d = snd (dropKindInfo d)
 
 ||| Strictly typed input relation for `OpDrop`:
 ||| - `DropToken` / `DropMaybeToken` accept only `TReuseTok`.
@@ -2111,12 +2082,16 @@ data FrameKind
   = FramePush | FrameTop | FramePop | FrameFieldLoad | FrameFieldStore
 
 public export
+frameKindInfo : FrameKind -> (Bits8, String, Nat)
+frameKindInfo FramePush       = (0, "push",   0)
+frameKindInfo FrameTop        = (1, "top",    0)
+frameKindInfo FramePop        = (2, "pop",    0)
+frameKindInfo FrameFieldLoad  = (3, "fload",  1)
+frameKindInfo FrameFieldStore = (4, "fstore", 2)
+
+public export
 frameKindCode : FrameKind -> Bits8
-frameKindCode FramePush       = 0
-frameKindCode FrameTop        = 1
-frameKindCode FramePop        = 2
-frameKindCode FrameFieldLoad  = 3
-frameKindCode FrameFieldStore = 4
+frameKindCode f = fst (frameKindInfo f)
 
 public export
 allFrameKinds : List FrameKind
@@ -2136,21 +2111,13 @@ Eq FrameKind where
 
 public export
 frameKindName : FrameKind -> String
-frameKindName FramePush       = "push"
-frameKindName FrameTop        = "top"
-frameKindName FramePop        = "pop"
-frameKindName FrameFieldLoad  = "fload"
-frameKindName FrameFieldStore = "fstore"
+frameKindName f = fst (snd (frameKindInfo f))
 
 -- Frames use signed 64-bit byte addresses. Decode the wire operands once
 -- per consumer, keeping the checked address separate from the payload.
 public export
 frameArity : FrameKind -> Nat
-frameArity FramePush       = 0
-frameArity FrameTop        = 0
-frameArity FramePop        = 0
-frameArity FrameFieldLoad  = 1
-frameArity FrameFieldStore = 2
+frameArity f = snd (snd (frameKindInfo f))
 
 public export
 data FrameAccess : Type -> (a : Type) -> (0 kind : FrameKind) -> (0 xs : List a) -> Type where
@@ -2197,17 +2164,21 @@ data RegionKind
   | RgnReduceBody | RgnUpdateBody
 
 public export
+rgnKindInfo : RegionKind -> (Bits8, String)
+rgnKindInfo RgnFnBody     = (0, "fn")
+rgnKindInfo RgnJoin       = (1, "join")
+rgnKindInfo RgnLoop       = (2, "loop")
+rgnKindInfo RgnSwitchArm  = (3, "arm")
+rgnKindInfo RgnLambda     = (4, "lam")
+rgnKindInfo RgnMemo       = (5, "memo")
+rgnKindInfo RgnArrayBody  = (6, "arr")
+rgnKindInfo RgnRangeBody  = (7, "range")
+rgnKindInfo RgnReduceBody = (8, "reduce")
+rgnKindInfo RgnUpdateBody = (9, "upd")
+
+public export
 rgnKindCode : RegionKind -> Bits8
-rgnKindCode RgnFnBody     = 0
-rgnKindCode RgnJoin       = 1
-rgnKindCode RgnLoop       = 2
-rgnKindCode RgnSwitchArm  = 3
-rgnKindCode RgnLambda     = 4
-rgnKindCode RgnMemo       = 5
-rgnKindCode RgnArrayBody  = 6
-rgnKindCode RgnRangeBody  = 7
-rgnKindCode RgnReduceBody = 8
-rgnKindCode RgnUpdateBody = 9
+rgnKindCode r = fst (rgnKindInfo r)
 
 public export
 allRegionKinds : List RegionKind
@@ -2230,16 +2201,7 @@ Eq RegionKind where
 
 public export
 rgnKindName : RegionKind -> String
-rgnKindName RgnFnBody     = "fn"
-rgnKindName RgnJoin       = "join"
-rgnKindName RgnLoop       = "loop"
-rgnKindName RgnSwitchArm  = "arm"
-rgnKindName RgnLambda     = "lam"
-rgnKindName RgnMemo       = "memo"
-rgnKindName RgnArrayBody  = "arr"
-rgnKindName RgnRangeBody  = "range"
-rgnKindName RgnReduceBody = "reduce"
-rgnKindName RgnUpdateBody = "upd"
+rgnKindName r = snd (rgnKindInfo r)
 
 -- Monotonic compilation pipeline phases with inductive ordering
 

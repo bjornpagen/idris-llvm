@@ -1704,7 +1704,7 @@ mapNothingInv (Just _) h = absurd h
                          lookupRow q ss = Just cs
 lookupSumRowsJustInv q ss cs h =
   let (cs' ** (lk, eqM)) = mapJustInv (lookupRow q ss) (trans (sym (lookupSumRowsEq q ss)) h)
-  in case eqM of Refl => lk
+  in rewrite sym (cong (.ctors) eqM) in lk
 
 0 lookupSumRowsNothingInv : (q : Nat) -> (ss : List (Nat, List (List Ty))) ->
                             lookupSum q (rowsTypeEnv ss).sums = Nothing ->
