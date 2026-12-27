@@ -3,6 +3,7 @@
 module UOp.Emit.LLVM.Release
 
 import Array
+import Concurrent.Parallel
 import Control.WellFounded
 import Data.DPair
 import Data.Fin
