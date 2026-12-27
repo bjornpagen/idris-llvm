@@ -9,6 +9,7 @@ import Control.WellFounded
 import Data.Bits
 import Data.DPair
 import Data.List
+import Data.List.Elem
 import Data.Nat
 import Decidable.Equality
 import UOp.Arena
@@ -60,18 +61,18 @@ wireListElemsRoundtrip : {0 enc : a -> List Bits8} -> ((x : a) -> Either WireErr
                          (xs : List a) ->
                          Either WireError (Proven ((rest : List Bits8) ->
                            decodeListElems dec (length xs) (encodeListElems enc xs ++ rest) = Right (xs, rest)))
-wireListElemsRoundtrip law xs = go xs (Because (\_ => Refl)) (\p => p)
+wireListElemsRoundtrip law xs = go xs (\p => p)
   where
     0 ListLaw : List a -> Type
     ListLaw ys = (rest : List Bits8) ->
                  decodeListElems dec (length ys) (encodeListElems enc ys ++ rest) = Right (ys, rest)
 
-    go : (ys : List a) -> Proven (ListLaw []) -> (0 k : ListLaw ys -> ListLaw xs) ->
+    go : (ys : List a) -> (0 k : ListLaw ys -> ListLaw xs) ->
          Either WireError (Proven (ListLaw xs))
-    go [] (Because _) k = Right (Because (k (\_ => Refl)))
-    go (y :: ys) seed k = do
+    go [] k = Right (Because (k (\_ => Refl)))
+    go (y :: ys) k = do
       hy <- law y
-      go ys seed (\hRest => k (\rest => rewrite ahead hy (encodeListElems enc ys) rest in rewrite hRest rest in Refl))
+      go ys (\hRest => k (\rest => rewrite ahead hy (encodeListElems enc ys) rest in rewrite hRest rest in Refl))
 
 public export
 wireListRoundtrip : {0 enc : a -> List Bits8} -> ((x : a) -> Either WireError (Reads enc dec x)) ->
@@ -136,12 +137,12 @@ mutual
   wireTyAccRoundtrip TF8E4M3   = Right (Because (\_, (Access _) => (LTESucc reflexive ** Refl)))
   wireTyAccRoundtrip TF8E5M2   = Right (Because (\_, (Access _) => (LTESucc reflexive ** Refl)))
   wireTyAccRoundtrip (TInt w s) = Right (Because (\_, (Access _) =>
-    (LTESucc (lteSuccRight (lteSuccRight reflexive)) **
+    (transitive (LTESucc reflexive) (lteSuccRight (LTESucc reflexive)) **
       rewrite widthCodeRoundtrip w in rewrite signedCodeRoundtrip s in Refl)))
   wireTyAccRoundtrip (TPacked4 k) = Right (Because (\_, (Access _) =>
-    (LTESucc (lteSuccRight reflexive) ** rewrite packed4Law k in Refl)))
+    (lteSuccRight (LTESucc reflexive) ** rewrite packed4Law k in Refl)))
     where
-      0 packed4Law : (x : Packed4Kind) -> packed4Decode (packed4Code x) = Just x
+      0 packed4Law : (x : Packed4Kind) -> packed4FromCode (packed4Code x) = Just x
       packed4Law P4E2M1 = Refl
       packed4Law P4S4   = Refl
       packed4Law P4U4   = Refl
@@ -164,42 +165,25 @@ mutual
       in (LTESucc (transitive q2 q) ** rewrite eqN in rewrite eqL in Refl)))
   wireTyAccRoundtrip (TArray n a) = do
     Because elem <- wireTyAccRoundtrip a
-    Right (Because (\rest, (Access rec) =>
-      let (q ** eqN) = wireNatBoundLaw n (encodeTyOnto a rest)
-          (p2 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc q))
-      in (transitive p2 (lteSuccRight q) ** rewrite eqN in rewrite eqA in Refl)))
+    Right (Because (natTy n a elem))
   wireTyAccRoundtrip (TLArray n a) = do
     Because elem <- wireTyAccRoundtrip a
-    Right (Because (\rest, (Access rec) =>
-      let (q ** eqN) = wireNatBoundLaw n (encodeTyOnto a rest)
-          (p2 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc q))
-      in (transitive p2 (lteSuccRight q) ** rewrite eqN in rewrite eqA in Refl)))
+    Right (Because (natTy n a elem))
   wireTyAccRoundtrip (TVec n a) = do
     Because elem <- wireTyAccRoundtrip a
-    Right (Because (\rest, (Access rec) =>
-      let (q ** eqN) = wireNatBoundLaw n (encodeTyOnto a rest)
-          (p2 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc q))
-      in (transitive p2 (lteSuccRight q) ** rewrite eqN in rewrite eqA in Refl)))
+    Right (Because (natTy n a elem))
   wireTyAccRoundtrip (TIORef a) = do
     Because elem <- wireTyAccRoundtrip a
-    Right (Because (\rest, (Access rec) =>
-      let (p1 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc reflexive))
-      in (lteSuccRight p1 ** rewrite eqA in Refl)))
+    Right (Because (wrapTy a elem))
   wireTyAccRoundtrip (TIOArray a) = do
     Because elem <- wireTyAccRoundtrip a
-    Right (Because (\rest, (Access rec) =>
-      let (p1 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc reflexive))
-      in (lteSuccRight p1 ** rewrite eqA in Refl)))
+    Right (Because (wrapTy a elem))
   wireTyAccRoundtrip (TMemo a) = do
     Because elem <- wireTyAccRoundtrip a
-    Right (Because (\rest, (Access rec) =>
-      let (p1 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc reflexive))
-      in (lteSuccRight p1 ** rewrite eqA in Refl)))
+    Right (Because (wrapTy a elem))
   wireTyAccRoundtrip (THolePtr a) = do
     Because elem <- wireTyAccRoundtrip a
-    Right (Because (\rest, (Access rec) =>
-      let (p1 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc reflexive))
-      in (lteSuccRight p1 ** rewrite eqA in Refl)))
+    Right (Because (wrapTy a elem))
 
   wireTyListAccRoundtrip : (ts : List Ty) -> Either WireError (Proven (TysRead ts))
   wireTyListAccRoundtrip []        = Right (Because (\_, _ => (reflexive ** Refl)))
@@ -370,62 +354,82 @@ wireReusePlanRoundtrip (OpenReuse same k h) = do
     True  => rewrite ahead kept (encodeBits64LE h) rest in rewrite back holes rest in Refl
     False => rewrite ahead kept (encodeBits64LE h) rest in rewrite back holes rest in Refl))
 
+0 codeNotIn : (a -> Bits8) -> Bits8 -> List a -> Bool
+codeNotIn _    _ []        = True
+codeNotIn code b (y :: ys) = case decEq (code y) b of
+  Yes _ => False
+  No  _ => codeNotIn code b ys
+
+0 distinctCodes : (a -> Bits8) -> List a -> Bool
+distinctCodes _    []        = True
+distinctCodes code (y :: ys) = codeNotIn code (code y) ys && distinctCodes code ys
+
+0 codeNotInElim : (code : a -> Bits8) -> (b : Bits8) -> (xs : List a) ->
+                  codeNotIn code b xs = True -> Elem x xs -> code x = b -> Void
+codeNotInElim code b (y :: ys) prf el eq with (decEq (code y) b)
+  _ | Yes _  = absurd prf
+  _ | No neq = case el of
+    Here       => neq eq
+    There rest => codeNotInElim code b ys prf rest eq
+
+0 codeTableRoundtrip : (code : a -> Bits8) -> (xs : List a) ->
+                       distinctCodes code xs = True -> (x : a) -> Elem x xs ->
+                       decodeCodeTable code xs (code x) = Just x
+codeTableRoundtrip code (y :: ys) prf x el with (codeNotIn code (code y) ys) proof hni
+  _ | False = absurd prf
+  _ | True with (decEq (code y) (code x))
+    _ | Yes eq = case el of
+      Here       => Refl
+      There rest => void (codeNotInElim code (code y) ys hni rest (sym eq))
+    _ | No neq = case el of
+      Here       => void (neq Refl)
+      There rest => codeTableRoundtrip code ys prf x rest
+
+0 natTy : {0 ctor : _ -> Ty -> Ty} -> (n : _) -> (a : Ty) -> TyReads a -> TyReads (ctor n a)
+natTy n a elem rest (Access rec) =
+  let (q ** eqN) = wireNatBoundLaw n (encodeTyOnto a rest)
+      (p2 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc q))
+  in (transitive p2 (lteSuccRight q) ** rewrite eqN in rewrite eqA in Refl)
+
+0 wrapTy : {0 ctor : Ty -> Ty} -> (a : Ty) -> TyReads a -> TyReads (ctor a)
+wrapTy a elem rest (Access rec) =
+  let (p1 ** eqA) = elem rest (rec (encodeTyOnto a rest) (LTESucc reflexive))
+  in (lteSuccRight p1 ** rewrite eqA in Refl)
+
+0 elemBool : (b : Bool) -> Elem b [False, True]
+elemBool False = Here
+elemBool True  = There Here
+
+0 elemAppendL : Elem x xs -> Elem x (xs ++ ys)
+elemAppendL Here      = Here
+elemAppendL (There e) = There (elemAppendL e)
+
+0 elemAppendR : {xs : List a} -> Elem x ys -> Elem x (xs ++ ys)
+elemAppendR {xs = []}     e = e
+elemAppendR {xs = _ :: _} e = There (elemAppendR e)
+
+0 elemConcatMap : {f : a -> List b} -> Elem x xs -> Elem y (f x) -> Elem y (concatMap f xs)
+elemConcatMap Here      ey = elemAppendL ey
+elemConcatMap (There e) ey = elemAppendR (elemConcatMap e ey)
+
+0 elemFp : (fp : FpContract) -> Elem fp Wire.allFpContracts
+elemFp (MkFpContract a b c d e) =
+  elemConcatMap (elemBool a) $ elemConcatMap (elemBool b) $ elemConcatMap (elemBool c) $
+  elemConcatMap (elemBool d) $ elemMap (\z => MkFpContract a b c d z) (elemBool e)
+
 public export
 0 wireFpRoundtrip : (fp : FpContract) -> fpFromCode (fpCode fp) = Just fp
-wireFpRoundtrip (MkFpContract False False False False False) = Refl
-wireFpRoundtrip (MkFpContract False False False False True) = Refl
-wireFpRoundtrip (MkFpContract False False False True False) = Refl
-wireFpRoundtrip (MkFpContract False False False True True) = Refl
-wireFpRoundtrip (MkFpContract False False True False False) = Refl
-wireFpRoundtrip (MkFpContract False False True False True) = Refl
-wireFpRoundtrip (MkFpContract False False True True False) = Refl
-wireFpRoundtrip (MkFpContract False False True True True) = Refl
-wireFpRoundtrip (MkFpContract False True False False False) = Refl
-wireFpRoundtrip (MkFpContract False True False False True) = Refl
-wireFpRoundtrip (MkFpContract False True False True False) = Refl
-wireFpRoundtrip (MkFpContract False True False True True) = Refl
-wireFpRoundtrip (MkFpContract False True True False False) = Refl
-wireFpRoundtrip (MkFpContract False True True False True) = Refl
-wireFpRoundtrip (MkFpContract False True True True False) = Refl
-wireFpRoundtrip (MkFpContract False True True True True) = Refl
-wireFpRoundtrip (MkFpContract True False False False False) = Refl
-wireFpRoundtrip (MkFpContract True False False False True) = Refl
-wireFpRoundtrip (MkFpContract True False False True False) = Refl
-wireFpRoundtrip (MkFpContract True False False True True) = Refl
-wireFpRoundtrip (MkFpContract True False True False False) = Refl
-wireFpRoundtrip (MkFpContract True False True False True) = Refl
-wireFpRoundtrip (MkFpContract True False True True False) = Refl
-wireFpRoundtrip (MkFpContract True False True True True) = Refl
-wireFpRoundtrip (MkFpContract True True False False False) = Refl
-wireFpRoundtrip (MkFpContract True True False False True) = Refl
-wireFpRoundtrip (MkFpContract True True False True False) = Refl
-wireFpRoundtrip (MkFpContract True True False True True) = Refl
-wireFpRoundtrip (MkFpContract True True True False False) = Refl
-wireFpRoundtrip (MkFpContract True True True False True) = Refl
-wireFpRoundtrip (MkFpContract True True True True False) = Refl
-wireFpRoundtrip (MkFpContract True True True True True) = Refl
+wireFpRoundtrip fp = codeTableRoundtrip fpCode allFpContracts Refl fp (elemFp fp)
 
 0 stepRoundtrip : (s : ScalarStep) -> scalarStep s.operation s.stateTy = Just s
 stepRoundtrip (MkScalarStep _ _ ReduceInt) = Refl
 stepRoundtrip (MkScalarStep _ _ ReduceAnd) = Refl
 stepRoundtrip (MkScalarStep _ _ ReduceOr)  = Refl
 stepRoundtrip (MkScalarStep _ _ ReduceXor) = Refl
-stepRoundtrip (MkScalarStep _ _ (ReduceFAdd {flt = AFF16}))  = Refl
-stepRoundtrip (MkScalarStep _ _ (ReduceFAdd {flt = AFBF16})) = Refl
-stepRoundtrip (MkScalarStep _ _ (ReduceFAdd {flt = AFF32}))  = Refl
-stepRoundtrip (MkScalarStep _ _ (ReduceFAdd {flt = AFF64}))  = Refl
-stepRoundtrip (MkScalarStep _ _ (ReduceFMul {flt = AFF16}))  = Refl
-stepRoundtrip (MkScalarStep _ _ (ReduceFMul {flt = AFBF16})) = Refl
-stepRoundtrip (MkScalarStep _ _ (ReduceFMul {flt = AFF32}))  = Refl
-stepRoundtrip (MkScalarStep _ _ (ReduceFMul {flt = AFF64}))  = Refl
-stepRoundtrip (MkScalarStep _ _ (ReduceFMin {flt = AFF16}))  = Refl
-stepRoundtrip (MkScalarStep _ _ (ReduceFMin {flt = AFBF16})) = Refl
-stepRoundtrip (MkScalarStep _ _ (ReduceFMin {flt = AFF32}))  = Refl
-stepRoundtrip (MkScalarStep _ _ (ReduceFMin {flt = AFF64}))  = Refl
-stepRoundtrip (MkScalarStep _ _ (ReduceFMax {flt = AFF16}))  = Refl
-stepRoundtrip (MkScalarStep _ _ (ReduceFMax {flt = AFBF16})) = Refl
-stepRoundtrip (MkScalarStep _ _ (ReduceFMax {flt = AFF32}))  = Refl
-stepRoundtrip (MkScalarStep _ _ (ReduceFMax {flt = AFF64}))  = Refl
+stepRoundtrip (MkScalarStep _ _ (ReduceFAdd {flt})) = case flt of AFF16 => Refl; AFBF16 => Refl; AFF32 => Refl; AFF64 => Refl
+stepRoundtrip (MkScalarStep _ _ (ReduceFMul {flt})) = case flt of AFF16 => Refl; AFBF16 => Refl; AFF32 => Refl; AFF64 => Refl
+stepRoundtrip (MkScalarStep _ _ (ReduceFMin {flt})) = case flt of AFF16 => Refl; AFBF16 => Refl; AFF32 => Refl; AFF64 => Refl
+stepRoundtrip (MkScalarStep _ _ (ReduceFMax {flt})) = case flt of AFF16 => Refl; AFBF16 => Refl; AFF32 => Refl; AFF64 => Refl
 
 public export
 instructionRoundtrip : (ins : Instruction) ->
@@ -561,14 +565,13 @@ public export
 wireParameterRoundtrip : (p : (Ty, OwnershipMode)) -> Either WireError (Reads Wire.encodeParameter Wire.decodeParameter p)
 wireParameterRoundtrip (t, m) = do
   ty <- wireTyRoundtrip t
-  Right (Back (\rest =>
-    rewrite ahead ty [ownershipCode m] rest in
-    rewrite ownershipLaw m in Refl))
+  Right (Back (\rest => rewrite ahead ty [ownershipCode m] rest in
+    rewrite codeTableRoundtrip ownershipCode [Borrow, Owned, Unique] Refl m (elemOwn m) in Refl))
   where
-    0 ownershipLaw : (x : OwnershipMode) -> ownershipDecode (ownershipCode x) = Just x
-    ownershipLaw Borrow = Refl
-    ownershipLaw Owned  = Refl
-    ownershipLaw Unique = Refl
+    0 elemOwn : (x : OwnershipMode) -> Elem x [Borrow, Owned, Unique]
+    elemOwn Borrow = Here
+    elemOwn Owned  = There Here
+    elemOwn Unique = There (There Here)
 
 public export
 wireClosSigRoundtrip : (sig : ClosSig) -> Either WireError (Reads Wire.encodeClosSig Wire.decodeClosSig sig)

@@ -262,6 +262,14 @@ decodeRequestEnvelope (0x55 :: 0x49 :: 0x52 :: 0x51 :: ver :: rest) = do
   claimRoots <- readClosureRoots closureSec
   decoded <- mapFst ErrRequestWire (decodeModule bodyBytes)
   unless (claimRoots == decoded.roots) (Left ErrMismatchedRequestRoots)
+  case abi of
+    Nothing => Right ()
+    Just contractBytes => do
+      (ops, _) <- mapFst (const (ErrMalformedRequestSection 0)) (decodeRelease contractBytes)
+      let findRoot = \fn => find (\f => f.fnId == fn) decoded.fns
+      Just rootFns <- pure (traverse findRoot (forget decoded.roots))
+        | Nothing => Left (ErrMalformedRequestSection 0)
+      mapFst (const (ErrMalformedRequestSection 0)) (verifyExportOrder ops rootFns)
   Right (MkRequestEnvelope ver abi claimRoots grantSec bodyBytes)
 decodeRequestEnvelope _ = Left (ErrRequestWire (ErrBadMagic ContainerRequest))
 
@@ -275,21 +283,13 @@ CanonicalCapture hw src =
   (encodeRequestHeader hw src ++ encodeListElems encodeFnBody m.fns = claim hw src ++ encodeModule m,
    decodeModule (encodeModule m) = Right m)
 
-checkStrings : List String -> Either RequestError ()
-checkStrings [] = Right ()
-checkStrings (s :: ss) = do
-  _ <- mapFst ErrRequestWire (wireStringRoundtrip s)
-  checkStrings ss
-
 export
 captureProof : (hw : HwTarget) -> (src : SourceGraph hw imports) -> Either RequestError (Proven (CanonicalCapture hw src))
 captureProof hw src = do
   Nothing <- pure (find (\f => fastHasPrefix "idris_batch_" f.fnName || fastHasPrefix "idris_at_home_" f.fnName) src.input.mod.fns)
     | Just f => Left (ErrUnboundPlacement f.fnName)
-  _ <- mapFst ErrRequestWire (wireStringRoundtrip (normalizeOrigin src.origin))
-  _ <- mapFst ErrRequestWire (wireStringRoundtrip src.intent.programName)
-  checkStrings src.intent.rules; checkStrings src.intent.providers
-  checkStrings (map fst src.interpretation.producers)
+  traverse_ (mapFst ErrRequestWire . wireStringRoundtrip)
+    (normalizeOrigin src.origin :: src.intent.programName :: src.intent.rules ++ src.intent.providers ++ map fst src.interpretation.producers)
   Because body <- mapFst ErrRequestWire (wireModuleRoundtrip src.input.mod)
   Right (Because (pushed (claim hw src) {bs = encodeModuleHeader src.input.mod []} $
     cong (uirModMagic ++) $ pushed (encodeRoots src.input.mod.roots) $

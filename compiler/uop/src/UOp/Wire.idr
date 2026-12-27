@@ -87,40 +87,9 @@ data TagKind
   | TagRgnKind
   | TagSync
 
-tagKindCode : TagKind -> Bits8
-tagKindCode TagBool       = 0
-tagKindCode TagMaybe      = 1
-tagKindCode TagTy         = 2
-tagKindCode TagWidth      = 3
-tagKindCode TagSigned     = 4
-tagKindCode TagPacked4    = 5
-tagKindCode TagConst      = 6
-tagKindCode TagHoleKind   = 7
-tagKindCode TagFormation  = 8
-tagKindCode TagReusePlan  = 9
-tagKindCode TagResetMode  = 10
-tagKindCode TagExtTarget  = 11
-tagKindCode TagBuiltinSym = 12
-tagKindCode TagCast       = 13
-tagKindCode TagGuard      = 14
-tagKindCode TagCrash      = 15
-tagKindCode TagAxis       = 16
-tagKindCode TagAcOp       = 17
-tagKindCode TagFpContract = 18
-tagKindCode TagAlloc      = 19
-tagKindCode TagDrop       = 20
-tagKindCode TagFrame      = 21
-tagKindCode TagMemScope   = 22
-tagKindCode TagCacheHint  = 23
-tagKindCode TagShuffle    = 24
-tagKindCode TagOp         = 25
-tagKindCode TagOwnership  = 26
-tagKindCode TagRgnKind    = 27
-tagKindCode TagSync       = 28
-
 public export
 Eq TagKind where
-  a == b = tagKindCode a == tagKindCode b
+  a == b = show a == show b
 
 public export
 Show TagKind where
@@ -436,13 +405,9 @@ bounded enc bs (Right (x, r)) canon = Right (x, Element r (within canon))
     0 within : Yields (Wrote enc bs) (the (Either WireError (a, List Bits8)) (Right (x, r))) -> LTE (length r) (length bs)
     within (Gave ok) = shorter (enc x) ok
 
-public export
-WroteBounded : (a -> List Bits8) -> List Bits8 -> (a, Subset (List Bits8) p) -> Type
-WroteBounded enc bs (x, Element rest _) = enc x ++ rest = bs
-
 export
 0 boundedCanon : (res : Either WireError (a, List Bits8)) -> (ok : Yields (Wrote enc bs) res) ->
-                 Yields (WroteBounded enc bs) (bounded enc bs res ok)
+                 Yields (\(x, Element rest _) => enc x ++ rest = bs) (bounded enc bs res ok)
 boundedCanon (Left _)       _         = Failed
 boundedCanon (Right (_, _)) (Gave ok) = Gave ok
 
@@ -614,6 +579,14 @@ decodeTag k f bs =
     Nothing => Left (ErrInvalidTag k b)
     Just x  => Right (x, rest)
 
+public export
+decodeTagBound : TagKind -> (Bits8 -> Maybe a) -> (bs : List Bits8) ->
+                 Either WireError (a, Subset (List Bits8) (\r => LT (length r) (length bs)))
+decodeTagBound _ _ [] = Left ErrEOF
+decodeTagBound k f (b :: rest) = case f b of
+  Nothing => Left (ErrInvalidTag k b)
+  Just x  => Right (x, Element rest (LTESucc reflexive))
+
 ||| Canonical single-byte wire tags for the 26 closed `Ty` constructors.
 public export
 data TyTag
@@ -670,12 +643,14 @@ public export
 tyTagFromCodeCanon = decodeCodeTableCanon tyTagCode allTyTags
 
 public export
-packed4Decode : Bits8 -> Maybe Packed4Kind
-packed4Decode = decodeCodeTable packed4Code [P4E2M1, P4S4, P4U4]
-
-public export
-0 packed4FromCodeCanon : (b : Bits8) -> (k : Packed4Kind) -> packed4Decode b = Just k -> packed4Code k = b
-packed4FromCodeCanon = decodeCodeTableCanon packed4Code [P4E2M1, P4S4, P4U4]
+0 packed4FromCodeCanon : (b : Bits8) -> (k : Packed4Kind) -> packed4FromCode b = Just k -> packed4Code k = b
+packed4FromCodeCanon 0 P4E2M1 Refl = Refl
+packed4FromCodeCanon 1 P4S4   Refl = Refl
+packed4FromCodeCanon 2 P4U4   Refl = Refl
+packed4FromCodeCanon 0 _ prf = absurd prf
+packed4FromCodeCanon 1 _ prf = absurd prf
+packed4FromCodeCanon 2 _ prf = absurd prf
+packed4FromCodeCanon _ _ prf = absurd prf
 
 public export
 ownershipDecode : Bits8 -> Maybe OwnershipMode
@@ -747,18 +722,9 @@ decodeTyAcc (tag :: rest) (Access rec) =
     Just TyTUnit => Right (TUnit, Element rest (LTESucc reflexive))
     Just TyTBool => Right (TBool, Element rest (LTESucc reflexive))
     Just TyTInt =>
-      case rest of
-        [] => Left ErrEOF
-        (b1 :: r1) =>
-          case widthFromCode b1 of
-            Nothing => Left (ErrInvalidTag TagWidth b1)
-            Just w =>
-              case r1 of
-                [] => Left ErrEOF
-                (b2 :: r2) =>
-                  case signedFromCode b2 of
-                    Nothing => Left (ErrInvalidTag TagSigned b2)
-                    Just s => Right (TInt w s, Element r2 (LTESucc (lteSuccRight (lteSuccRight reflexive))))
+      bindE (decodeTagBound TagWidth widthFromCode rest) $ \(w, Element r1 q1) =>
+      bindE (decodeTagBound TagSigned signedFromCode r1) $ \(s, Element r2 q2) =>
+      Right (TInt w s, Element r2 (transitive q2 (lteSuccRight q1)))
     Just TyTF64     => Right (TF64, Element rest (LTESucc reflexive))
     Just TyTChar    => Right (TChar, Element rest (LTESucc reflexive))
     Just TyTBig     => Right (TBig, Element rest (LTESucc reflexive))
@@ -802,12 +768,8 @@ decodeTyAcc (tag :: rest) (Access rec) =
     Just TyTF8E4M3   => Right (TF8E4M3, Element rest (LTESucc reflexive))
     Just TyTF8E5M2   => Right (TF8E5M2, Element rest (LTESucc reflexive))
     Just TyTPacked4 =>
-      case rest of
-        [] => Left ErrEOF
-        (b1 :: r1) =>
-          case packed4Decode b1 of
-            Nothing => Left (ErrInvalidTag TagPacked4 b1)
-            Just k  => Right (TPacked4 k, Element r1 (LTESucc (lteSuccRight reflexive)))
+      bindE (decodeTagBound TagPacked4 packed4FromCode rest) $ \(k, Element r1 q1) =>
+      Right (TPacked4 k, Element r1 (lteSuccRight q1))
     Just TyTVec =>
       bindE (decodeNatBound rest) $ \(n, Element r1 q) =>
       bindE (decodeTyAcc r1 (rec r1 (LTESucc q))) $ \(el, Element r2 p2) =>
@@ -975,6 +937,10 @@ encodeReusePlan (OpenReuse True k h) = 3 :: encodeBits64LE k ++ encodeBits64LE h
 encodeReusePlan (OpenReuse False k h) = 4 :: encodeBits64LE k ++ encodeBits64LE h
 
 public export
+readTwo : (Bits64 -> Bits64 -> ReusePlan) -> List Bits8 -> Either WireError (ReusePlan, List Bits8)
+readTwo mk bs = bindE (decodeBits64LE bs) $ \(k, r1) => bindE (decodeBits64LE r1) $ \(h, r2) => Right (mk k h, r2)
+
+public export
 decodeReusePlan : List Bits8 -> Either WireError (ReusePlan, List Bits8)
 decodeReusePlan [] = Left ErrEOF
 decodeReusePlan (b :: bs) =
@@ -985,11 +951,9 @@ decodeReusePlan (b :: bs) =
       No  _ => case decEq b 2 of
         Yes _ => bindE (decodeBits64LE bs) $ \(m, rest) => Right (SameCtor m, rest)
         No  _ => case decEq b 3 of
-          Yes _ => bindE (decodeBits64LE bs) $ \(k, r1) =>
-                   bindE (decodeBits64LE r1) $ \(h, r2) => Right (OpenReuse True k h, r2)
+          Yes _ => readTwo (OpenReuse True) bs
           No  _ => case decEq b 4 of
-            Yes _ => bindE (decodeBits64LE bs) $ \(k, r1) =>
-                     bindE (decodeBits64LE r1) $ \(h, r2) => Right (OpenReuse False k h, r2)
+            Yes _ => readTwo (OpenReuse False) bs
             No  _ => Left (ErrInvalidTag TagReusePlan b)
 
 public export
@@ -1001,7 +965,8 @@ fpCode (MkFpContract a b c d e) =
 public export
 allFpContracts : List FpContract
 allFpContracts =
-  [ MkFpContract a b c d e | a <- [False, True], b <- [False, True], c <- [False, True], d <- [False, True], e <- [False, True] ]
+  let bs : List Bool = [False, True] in
+  concatMap (\a => concatMap (\b => concatMap (\c => concatMap (\d => map (MkFpContract a b c d) bs) bs) bs) bs) bs
 
 public export
 fpFromCode : Bits8 -> Maybe FpContract

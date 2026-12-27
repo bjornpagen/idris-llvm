@@ -7,6 +7,7 @@ module UOp.Arena
 
 import Array
 import Concurrent.Parallel
+import Control.Monad.Identity
 import Data.Bits
 import Data.DPair
 import Data.List
@@ -392,17 +393,6 @@ traverseNodeRegions f (BindNode u t h xs (InstReduce ac fp r) ty ar) =
   (\p => BindNode u t h xs (InstReduce ac fp p) ty ar) <$> f r
 traverseNodeRegions _ n = pure n
 
-record IdF a where
-  constructor MkIdF
-  unIdF : a
-
-Functor IdF where
-  map f (MkIdF x) = MkIdF (f x)
-
-Applicative IdF where
-  pure = MkIdF
-  MkIdF f <*> MkIdF x = MkIdF (f x)
-
 public export
 armRegions : List (Integer, RegionId) -> List RegionId -> List RegionId
 armRegions [] tail = tail
@@ -410,7 +400,7 @@ armRegions ((_, r) :: rs) tail = r :: armRegions rs tail
 
 public export
 mapNodeRegions : (RegionId -> RegionId) -> UOpNode -> UOpNode
-mapNodeRegions f n = unIdF (traverseNodeRegions (MkIdF . f) n)
+mapNodeRegions f n = runIdentity (traverseNodeRegions (Id . f) n)
 
 public export
 viewNode : UOpNode -> (Ty, List UOpId, Instruction)
@@ -1093,12 +1083,6 @@ splitExact (S k) (x :: xs) eq =
   let (vs, rest) = splitExact k xs (predEq eq)
   in (x :: vs, rest)
 
-vectExact : (k : Nat) -> (xs : List a) -> (0 exact : k = length xs) -> Vect k a
-vectExact Z     []        _  = []
-vectExact Z     (_ :: _)  Refl impossible
-vectExact (S _) []        Refl impossible
-vectExact (S k) (x :: xs) eq = x :: vectExact k xs (predEq eq)
-
 export
 viewLayout : UOpNode -> Maybe StridedView
 viewLayout (BindNode _ _ _ xs (InstArrayView rank) _ count) = Just (layout xs count)
@@ -1108,7 +1092,7 @@ viewLayout (BindNode _ _ _ xs (InstArrayView rank) _ count) = Just (layout xs co
     layout [_] Refl impossible
     layout (buf :: off :: rest) eq =
       let (es, Element tail tailEq) = splitExact rank rest (predEq (predEq eq))
-          ss = vectExact rank tail tailEq
+          (ss, _) = splitExact {m = 0} rank tail (rewrite plusZeroRightNeutral rank in tailEq)
       in MkStridedView buf off [] es ss
 viewLayout _ = Nothing
 
@@ -1952,12 +1936,6 @@ export
 malformed : UOpNode -> VerifyError
 malformed nd = ErrTypeMismatch nd.nodeId (TCRMalformed nd.op)
 
-checkAll : (a -> Either VerifyError ()) -> List a -> Either VerifyError ()
-checkAll _ [] = Right ()
-checkAll f (x :: xs) = case f x of
-  Left err => Left err
-  Right () => checkAll f xs
-
 ||| An operand names either an entry argument or an instruction result.
 public export
 data Definition = Argument RegionId BlockArg | Result UOpNode
@@ -2327,10 +2305,10 @@ declare ph imports sums closures = do
   unless (allowedInPhase ph OpLambda || isNil closures) (Left ErrResidualClosures)
   fields <- buildSums sums
   let ds = MkDeclarations fields (ranked closures) imports
-  checkAll (checkAll (checkAll (declaredTy ds)) . snd) sums
-  checkAll (\sig => do
+  traverse_ (traverse_ (traverse_ (declaredTy ds)) . snd) sums
+  traverse_ (\sig => do
     declaredTy ds sig.resTy
-    checkAll (declaredTy ds . fst) sig.argParams) closures
+    traverse_ (declaredTy ds . fst) sig.argParams) closures
   Right ds
 
 export
@@ -2653,12 +2631,8 @@ applySwitchFacts (Just sc) child facts =
 -- Even a dead recipe must denote a finite expression. The same operand
 -- walk handles disconnected components and stops at established bindings.
 checkRecipeGraph : NodeMap -> Positions -> List UOpNode -> Either VerifyError ()
-checkRecipeGraph nodes slots inventory = finish (foldlM root SS.empty inventory)
+checkRecipeGraph nodes slots inventory = ignore (foldlM root SS.empty inventory)
   where
-    finish : Either VerifyError (SS.SortedSet UOpId) -> Either VerifyError ()
-    finish (Left err) = Left err
-    finish (Right _) = Right ()
-
     known : SS.SortedSet UOpId -> UOpId -> Bool
     known seen u = SS.contains u seen || isJust (atId u slots) || isNothing (nodeAt u nodes)
 
@@ -2714,13 +2688,10 @@ checkDemands ph ix nodes slots bodies scope inventory rn factsIn kids = do
     fetch : UOpId -> Maybe UOpNode
     fetch u = if isJust (atId u slots) then Nothing else nodeAt u nodes
 
-    hasNonZero : GuardFacts -> UOpId -> Bool
-    hasNonZero facts d =
-      maybe False (establishesUnary GuardNonZero) (nodeAt d nodes) || SS.contains d facts.nonZero
-
-    hasFinite : GuardFacts -> UOpId -> Bool
-    hasFinite facts d =
-      maybe False (establishesUnary GuardFinite) (nodeAt d nodes) || SS.contains d facts.finite
+    hasUnary : GuardKind -> GuardFacts -> UOpId -> Bool
+    hasUnary k facts d =
+      maybe False (establishesUnary k) (nodeAt d nodes)
+      || SS.contains d (case k of GuardNonZero => facts.nonZero; _ => facts.finite)
 
     hasVariant : GuardFacts -> Integer -> UOpId -> Bool
     hasVariant facts c d =
@@ -2767,10 +2738,10 @@ checkDemands ph ix nodes slots bodies scope inventory rn factsIn kids = do
           (Left (ErrTypeMismatch n.nodeId (TCRUnprovedVariant (TSum t) (cast c) v)))
         Nothing => Left (ErrOpenType (TSum t))
       (InstAlu op, [_, d]) =>
-        when (aluRequiresNonZero op && not (hasNonZero facts d))
+        when (aluRequiresNonZero op && not (hasUnary GuardNonZero facts d))
           (Left (ErrTypeMismatch n.nodeId (TCRUnprovedNonZero d use)))
       (InstCast op, [v]) => do
-        when (castNeedsFinite op && not (hasFinite facts v))
+        when (castNeedsFinite op && not (hasUnary GuardFinite facts v))
           (Left (ErrTypeMismatch n.nodeId (TCRUnprovedFinite v use)))
         case castFinBoundRequired op (maybe TUnit defTy (atId v nodes)) n.ty of
           Just b => unless (provedBelow facts v (cast b))
@@ -2864,12 +2835,15 @@ cafIdentity fetch nd = do
 -- exactly one type per operand before this contextual decision.
 checkInstruction : Phase -> InstructionEnv -> Ty -> UOpNode -> List Ty -> Either VerifyError ()
 checkInstruction ph env returns nd tys = do
-  let bad = Left (ErrTypeMismatch nd.nodeId (TCRInvalidOp nd.op tys nd.ty))
+  let err : {0 a : Type} -> TypeCheckReason -> Either VerifyError a
+      err r = Left (ErrTypeMismatch nd.nodeId r)
+      bad : Either VerifyError ()
+      bad = err (TCRInvalidOp nd.op tys nd.ty)
   unless (allowedInPhase ph nd.op) (Left (ErrPhaseViolation ph nd.op nd.nodeId))
   case nd.instr of
     InstConst (CAtom sid cid) => case ctorFieldsAt env.index sid cid of
       Just (RankedBy [] _ _) => Right ()
-      _ => Left (ErrTypeMismatch nd.nodeId (TCRNonNullaryAtom (TSum sid) (cast cid)))
+      _ => err (TCRNonNullaryAtom (TSum sid) (cast cid))
     InstConst (CFin b v) => unless (isValidFinBound b && v < b) bad
     InstConst _ => Right ()
     InstAlu aop => unless (aluTypesOk aop tys nd.ty) bad
@@ -2880,27 +2854,26 @@ checkInstruction ph env returns nd tys = do
       case tys of
         [st] => if isScrutTyBool st then checkSwitchKeys nd.nodeId st SS.empty arms else bad
         _ => bad
-      checkAll (\(_, ar) => checkChild env nd.home RgnSwitchArm ar) arms
+      traverse_ (\(_, ar) => checkChild env nd.home RgnSwitchArm ar) arms
       checkChild env nd.home RgnSwitchArm defR
     InstCon sid cid kind => do
       let hmask = holeMask kind
       if kind /= StaticCell then Right ()
-        else checkAll (\u => case env.resultFor u of
+        else traverse_ (\u => case env.resultFor u of
           Just src => if isImmortalVal src then Right ()
-            else Left (ErrTypeMismatch nd.nodeId (TCRStaticConDynamicInput u))
+            else err (TCRStaticConDynamicInput u)
           Nothing => Left (ErrMissingNode u)) nd.src
       when (hmask /= 0 && not (allowedInPhase ph OpHole)) $ Left (ErrPhaseViolation ph OpHole nd.nodeId)
       Just (RankedBy allF _ _) <- pure (ctorFieldsAt env.index sid cid)
-        | Nothing => Left (ErrTypeMismatch nd.nodeId (TCRUnknownCtor (TSum sid) (cast cid)))
+        | Nothing => err (TCRUnknownCtor (TSum sid) (cast cid))
       Just expectedSrc <- pure (initializedTys hmask allF)
-        | Nothing => Left (ErrTypeMismatch nd.nodeId (TCRHoleMaskOverflow (TSum sid) (cast cid)))
-      unless (tys == expectedSrc) $
-        Left (ErrTypeMismatch nd.nodeId (TCRConFieldMismatch (TSum sid) (cast cid) expectedSrc tys))
+        | Nothing => err (TCRHoleMaskOverflow (TSum sid) (cast cid))
+      unless (tys == expectedSrc) $ err (TCRConFieldMismatch (TSum sid) (cast cid) expectedSrc tys)
     InstField sid cid fidx =>
       case (tys, ctorFieldsAt env.index sid cid >>= atRank fidx) of
         ([TSum s'], Just fty) => unless (s' == sid && nd.ty == fty) bad
         _ => bad
-    InstTag => case tys of [TSum _] => Right (); _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidTag tys))
+    InstTag => case tys of [TSum _] => Right (); _ => err (TCRInvalidTag tys)
     InstLambda _ lamR => checkChild env nd.home RgnLambda lamR
     InstApply =>
       case tys of
@@ -2908,17 +2881,15 @@ checkInstruction ph env returns nd tys = do
           Nothing => Left (ErrClosureSigMismatch nd.nodeId cid ClosUndeclaredApply)
           Just sig => unless (args == map fst sig.argParams && nd.ty == sig.resTy)
                          (Left (ErrClosureSigMismatch nd.nodeId cid ClosApplyMismatch))
-        _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidApplyTarget tys))
+        _ => err (TCRInvalidApplyTarget tys)
     InstMemoDelay caf memoR => do
       checkChild env nd.home RgnMemo memoR
-      unless (memoCapturesOk caf tys) (Left (ErrTypeMismatch nd.nodeId TCRSharedMemoHasCaptures))
+      unless (memoCapturesOk caf tys) (err TCRSharedMemoHasCaptures)
     InstMemoForce _ => case tys of [TMemo a] => unless (nd.ty == a) bad; _ => bad
     InstArrayBuild rk bR => do
       checkChild env nd.home RgnArrayBody bR
-      Just (rank, _) <- pure (arrayBuildOutput nd.ty)
-        | Nothing => Left (ErrTypeMismatch nd.nodeId TCRInvalidArrayBuild)
-      unless (rk == rank && all (== TInt W64 Signed) tys)
-        (Left (ErrTypeMismatch nd.nodeId TCRInvalidArrayBuild))
+      Just (rank, _) <- pure (arrayBuildOutput nd.ty) | Nothing => err TCRInvalidArrayBuild
+      unless (rk == rank && all (== TInt W64 Signed) tys) (err TCRInvalidArrayBuild)
     InstArrayIndex =>
       case tys of
         (TArray rk elemT :: idxs) =>
@@ -2941,23 +2912,18 @@ checkInstruction ph env returns nd tys = do
       unless (allocTypesOk kind tys nd.ty) bad
       unless (isJust (decidePhaseLe (allocMinPhase kind) ph)) $ Left (ErrPhaseViolation ph nd.op nd.nodeId)
       when (kind == AllocCaf) $ do
-        Just (sid, cid) <- pure (cafIdentity env.resultFor nd)
-          | Nothing => Left (ErrTypeMismatch nd.nodeId TCRInvalidCafInit)
-        unless (map rankedSpine (ctorFieldsAt env.index sid cid) == Just []) $
-          Left (ErrTypeMismatch nd.nodeId TCRInvalidCafInit)
+        Just (sid, cid) <- pure (cafIdentity env.resultFor nd) | Nothing => err TCRInvalidCafInit
+        unless (map rankedSpine (ctorFieldsAt env.index sid cid) == Just []) (err TCRInvalidCafInit)
     InstLoad => checkAccess nd tys
     InstStore => checkAccess nd tys
     InstExchange _ _ => checkAccess nd tys
     InstArrayUpdate uR => do
       checkChild env nd.home RgnUpdateBody uR
       case tys of
-        [TLArray 1 t, TInt W64 Signed] => unless (slotElementOk MoveSlot t) (Left (ErrTypeMismatch nd.nodeId TCRInvalidArrayUpdate))
-        _ => Left (ErrTypeMismatch nd.nodeId TCRInvalidArrayUpdate)
+        [TLArray 1 t, TInt W64 Signed] => unless (slotElementOk MoveSlot t) (err TCRInvalidArrayUpdate)
+        _ => err TCRInvalidArrayUpdate
     InstShuffle _ => case tys of [valT, TInt _ _] => unless (nd.ty == valT) bad; _ => bad
-    InstDup =>
-      case tys of
-        [t] => when (isStrictlyLinearTy t) $ Left (ErrTypeMismatch nd.nodeId (TCRDupStrictlyLinear t))
-        _ => bad
+    InstDup => case tys of [t] => when (isStrictlyLinearTy t) (err (TCRDupStrictlyLinear t)); _ => bad
     InstDrop dk => unless (isJust (decideDropTyping dk tys)) bad
     InstIsUnique =>
       case tys of
@@ -2978,9 +2944,9 @@ checkInstruction ph env returns nd tys = do
           let keep = reuseMask plan
               holes = reuseHoleMask plan
           in if prim__and_Bits64 keep holes /= 0 || not (isJust (initializedTys keep expF))
-               then Left (ErrTypeMismatch nd.nodeId (TCRReuseMaskOverflow (TSum sid) (cast cid)))
+               then err (TCRReuseMaskOverflow (TSum sid) (cast cid))
                else case initializedTys holes expF of
-                 Nothing => Left (ErrTypeMismatch nd.nodeId (TCRReuseMaskOverflow (TSum sid) (cast cid)))
+                 Nothing => err (TCRReuseMaskOverflow (TSum sid) (cast cid))
                  Just expPresent => unless (fTys == expPresent) bad
         _ => bad
     InstHole HoleRoot =>
@@ -3002,13 +2968,13 @@ checkInstruction ph env returns nd tys = do
     InstCall _ => Right ()
     InstTailCall _ => Right ()
     InstExtCall target => case checkExternal env.index.externals target tys nd.ty of
-      Left err => Left (ErrTypeMismatch nd.nodeId (TCRExternal err))
+      Left e => err (TCRExternal e)
       Right () => case target of
         RustCall _ => checkPrefixes nd.nodeId env.resultFor (zip tys nd.src)
         BuiltinCall _ => Right ()
     InstReturn => case (tys, returns) of
       ([], TUnit) => Right ()
-      ([t], result) => unless (t == result) (Left (ErrTypeMismatch nd.nodeId (TCRReturnMismatch t result)))
+      ([t], result) => unless (t == result) (err (TCRReturnMismatch t result))
       _ => bad
     InstJump toR => do
       Just target <- pure (env.regionFor toR) | Nothing => Left (ErrMissingRegion toR)
@@ -3090,8 +3056,8 @@ checkBody ph ix fg = do
                   Either VerifyError (List (RegionNode, GuardFacts))
     checkRegion nodeMap rgnMap scopes bodies slots rn factsIn kids = do
       Just scope <- pure (SM.lookup rn.rgnId scopes) | Nothing => Left (ErrMissingRegion rn.rgnId)
-      checkAll (declaredTy ix . argTy) rn.args
-      checkAll (checkDeclaration rgnMap) rn.decls
+      traverse_ (declaredTy ix . argTy) rn.args
+      traverse_ (checkDeclaration rgnMap) rn.decls
       case SM.lookup rn.rgnId bodies of
         Just (TransferTarget owner _ _) =>
           unless (rn.parent == Just owner && isLabelKind rn.kind) missingOwner
@@ -3135,11 +3101,11 @@ checkBody ph ix fg = do
     walkTree (S k) nodeMap rgnMap scopes bodies slots childrenMap rn factsIn = do
       let kids = reverse (fromMaybe [] (SM.lookup rn.rgnId childrenMap))
       childWork <- checkRegion nodeMap rgnMap scopes bodies slots rn factsIn kids
-      checkAll (\(c, f) => walkTree k nodeMap rgnMap scopes bodies slots childrenMap c f) childWork
+      traverse_ (\(c, f) => walkTree k nodeMap rgnMap scopes bodies slots childrenMap c f) childWork
 
 -- Only here does a body meet the functions the module has now.
 linkCalls : Callees -> FnGraph -> Either VerifyError (List CallDemand) -> Either VerifyError ()
-linkCalls callees fg calls = case calls >>= checkAll (checkCall callees) of
+linkCalls callees fg calls = case calls >>= traverse_ (checkCall callees) of
   Left err => Left (ErrInFunction fg.fnName err)
   Right () => Right ()
 
@@ -3311,7 +3277,7 @@ verifyFn : (ph : Phase) -> (tenv : TypeEnv) -> (closures : ClosEnv) -> (sigs : L
 verifyFn ph tenv closures sigs fg = do
   ds <- declare ph noImports (map (\sm => (sm.sumId, sm.ctors)) tenv.sums) closures
   callees <- buildSigs (spanning (.fnId) emptyBound sigs) sigs
-  checkAll (\sig => checkAll (declaredTy ds) (sig.retTy :: map Builtin.fst sig.params)) sigs
+  traverse_ (\sig => traverse_ (declaredTy ds) (sig.retTy :: map Builtin.fst sig.params)) sigs
   unless (maybe True (== graphSignature fg) (lookupCallee fg.fnId callees)) (Left (ErrDuplicateFunction fg.fnId))
   checkDefinition ph ds callees fg
 

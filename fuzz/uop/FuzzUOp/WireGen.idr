@@ -175,20 +175,15 @@ observations m =
       special = [ (WFReduceNode, has OpReduce), (WFShuffleNode, has OpShuffle), (WFSyncNode, has OpSync)
                 , (WFLop3Prmt, any lut ns && any perm ns)
                 , (WFVecPacked4F8, any packed ts && any small ts) ]
-      seen : List (WireFeat, Bool) -> List WireFeat
       seen = map fst . filter snd
-  in map Single (WFWireEvalParity :: seen (core ++ special)) ++
-     map (\f => Pair f WFWireEvalParity) (seen special)
+  in map Single (WFWireEvalParity :: seen (core ++ special)) ++ map (\f => Pair f WFWireEvalParity) (seen special)
   where
     lut, perm : UOpNode -> Bool
     lut n = case n.instr of InstAlu (AluLop3 _) => True; _ => False
     perm n = case n.instr of InstAlu AluPrmt => True; _ => False
     packed, small : Ty -> Bool
-    packed (TVec _ (TPacked4 _)) = True
-    packed _ = False
-    small (TVec _ TF8E4M3) = True
-    small (TVec _ TF8E5M2) = True
-    small _ = False
+    packed (TVec _ (TPacked4 _)) = True; packed _ = False
+    small (TVec _ TF8E4M3) = True; small (TVec _ TF8E5M2) = True; small _ = False
 
 execute : UIRModule -> Either String (Integer, List Event)
 execute m = do
@@ -201,9 +196,8 @@ execute m = do
 
 checkBody : FnGraph -> Either String ()
 checkBody fg = do
-  let tail : List Bits8 = [0xaa, 0x55]
-  (decoded, rest) <- mapFst show (decodeFnBody (encodeFnBody fg ++ tail))
-  unless (decoded == fg && rest == tail) (Left ("body roundtrip failed for " ++ fg.fnName))
+  (decoded, rest) <- mapFst show (decodeFnBody (encodeFnBody fg ++ [0xaa, 0x55]))
+  unless (decoded == fg && rest == [0xaa, 0x55]) (Left ("body roundtrip failed for " ++ fg.fnName))
   unless (isInfixOf ("@" ++ fg.fnName) (printFn decoded)) (Left ("missing printed name " ++ fg.fnName))
 
 checkBytes : UIRModule -> List Bits8 -> Either String (List (Situation WireFeat))
@@ -225,19 +219,17 @@ checkWireCase : WireCase -> Either String (List (Situation WireFeat))
 checkWireCase wc = do
   let bytes = encodeModule wc.wMod
   result <- checkBytes wc.wMod bytes
-  unless (decodeModule (bytes ++ [0]) == Left (ErrTrailingBytes ContainerModule))
-    (Left "wrong trailing byte result")
-  unless (decodeModule (take (pred (length bytes)) bytes) == Left ErrEOF)
-    (Left "wrong truncated module result")
+  unless (decodeModule (bytes ++ [0]) == Left (ErrTrailingBytes ContainerModule) &&
+          decodeModule (take (pred (length bytes)) bytes) == Left ErrEOF)
+    (Left "wrong trailing or truncated module result")
   unless (decodeConst (encodeConst (CFin 256 0)) == Left (ErrNonCanonicalFin 256 0) &&
           decodeConst (encodeConst (CFin 5 255)) == Left (ErrNonCanonicalFin 5 255))
     (Left "non-canonical Fin accepted or misclassified")
   -- Even a short tombstone must fail on the tag, before reading its payload.
-  unless (all (\t => decodeNode [0,t] == Left (ErrInvalidTag TagOp t))
-              (the (List Bits8) [1,5,6,14,15,28,33,36,255])) (Left "retired opcode accepted or misclassified")
-  unless (decodeFields OpSync [5] == Left (ErrInvalidTag TagSync 5) &&
+  unless (all (\t => decodeNode [0,t] == Left (ErrInvalidTag TagOp t)) (the (List Bits8) [1,5,6,14,15,28,33,36,255]) &&
+          decodeFields OpSync [5] == Left (ErrInvalidTag TagSync 5) &&
           decodeFields OpExtCall [2] == Left (ErrInvalidTag TagExtTarget 2))
-    (Left "invalid sync or external reference misclassified")
+    (Left "invalid opcode, sync, or external reference misclassified")
   pure result
 
 public export

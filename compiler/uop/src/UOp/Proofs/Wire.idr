@@ -41,32 +41,20 @@ public export
 public export
 0 encodeTyElemsOntoApp : (ts : List Ty) -> (acc : List Bits8) -> encodeTyElems ts ++ acc = encodeTyElemsOnto ts acc
 
-encodeTyOntoApp (TSum k) acc =
-  cong (tyTagCode TyTSum ::) (rewrite appendNilRightNeutral (encodeNat k) in Refl)
-encodeTyOntoApp (TProd xs) acc =
-  cong (tyTagCode TyTProd ::) $
-    trans (sym (appendAssociative (encodeNat (length xs)) (encodeTyElems xs) acc))
-          (cong (encodeNat (length xs) ++) (encodeTyElemsOntoApp xs acc))
-encodeTyOntoApp (TArray r a) acc =
-  cong (tyTagCode TyTArray ::) $
-    trans (sym (appendAssociative (encodeNat r) (encodeTy a) acc))
-          (cong (encodeNat r ++) (encodeTyOntoApp a acc))
-encodeTyOntoApp (TLArray r a) acc =
-  cong (tyTagCode TyTLArray ::) $
-    trans (sym (appendAssociative (encodeNat r) (encodeTy a) acc))
-          (cong (encodeNat r ++) (encodeTyOntoApp a acc))
+0 appAssoc : (t : Bits8) -> (x, y, acc : List Bits8) -> {0 z : List Bits8} -> y ++ acc = z -> t :: ((x ++ y) ++ acc) = t :: (x ++ z)
+appAssoc t x y acc eq = cong (t ::) (trans (sym (appendAssociative x y acc)) (cong (x ++) eq))
+
+encodeTyOntoApp (TSum k) acc = cong (tyTagCode TyTSum ::) (rewrite appendNilRightNeutral (encodeNat k) in Refl)
+encodeTyOntoApp (TProd xs) acc = appAssoc (tyTagCode TyTProd) (encodeNat (length xs)) (encodeTyElems xs) acc (encodeTyElemsOntoApp xs acc)
+encodeTyOntoApp (TArray r a) acc = appAssoc (tyTagCode TyTArray) (encodeNat r) (encodeTy a) acc (encodeTyOntoApp a acc)
+encodeTyOntoApp (TLArray r a) acc = appAssoc (tyTagCode TyTLArray) (encodeNat r) (encodeTy a) acc (encodeTyOntoApp a acc)
 encodeTyOntoApp (TIORef a)   acc = cong (tyTagCode TyTIORef ::) (encodeTyOntoApp a acc)
 encodeTyOntoApp (TIOArray a) acc = cong (tyTagCode TyTIOArray ::) (encodeTyOntoApp a acc)
-encodeTyOntoApp (TClosure k) acc =
-  cong (tyTagCode TyTClosure ::) (rewrite appendNilRightNeutral (encodeNat k) in Refl)
+encodeTyOntoApp (TClosure k) acc = cong (tyTagCode TyTClosure ::) (rewrite appendNilRightNeutral (encodeNat k) in Refl)
 encodeTyOntoApp (TMemo a)    acc = cong (tyTagCode TyTMemo ::) (encodeTyOntoApp a acc)
 encodeTyOntoApp (THolePtr a) acc = cong (tyTagCode TyTHolePtr ::) (encodeTyOntoApp a acc)
-encodeTyOntoApp (TVec n a)   acc =
-  cong (tyTagCode TyTVec ::) $
-    trans (sym (appendAssociative (encodeNat n) (encodeTy a) acc))
-          (cong (encodeNat n ++) (encodeTyOntoApp a acc))
-encodeTyOntoApp (TFin b)     acc =
-  cong (tyTagCode TyTFin ::) (rewrite appendNilRightNeutral (encodeBits64LE b) in Refl)
+encodeTyOntoApp (TVec n a)   acc = appAssoc (tyTagCode TyTVec) (encodeNat n) (encodeTy a) acc (encodeTyOntoApp a acc)
+encodeTyOntoApp (TFin b)     acc = cong (tyTagCode TyTFin ::) (rewrite appendNilRightNeutral (encodeBits64LE b) in Refl)
 encodeTyOntoApp TUnit        _   = Refl
 encodeTyOntoApp TBool        _   = Refl
 encodeTyOntoApp (TInt _ _)   _   = Refl
@@ -126,6 +114,15 @@ decodeTagCanon canon (b :: bs) with (fromCode b) proof hit
   _ | Nothing = Failed
   _ | Just x  = Gave (cong (:: bs) (canon b x hit))
 
+0 decodeTagBoundCanon :
+  {0 k : TagKind} -> {code : a -> Bits8} -> {fromCode : Bits8 -> Maybe a} ->
+  (0 canon : (b : Bits8) -> (x : a) -> fromCode b = Just x -> code x = b) ->
+  (bs : List Bits8) -> Yields (\(x, Element r _) => code x :: r = bs) (decodeTagBound k fromCode bs)
+decodeTagBoundCanon _ [] = Failed
+decodeTagBoundCanon canon (b :: bs) with (fromCode b) proof hit
+  _ | Nothing = Failed
+  _ | Just x  = Gave (cong (:: bs) (canon b x hit))
+
 public export
 0 decodeOpCanon : Canonical (\o => [opCode o]) (Wire.decodeTag TagOp UOp.Op.opFromCode)
 decodeOpCanon = decodeTagCanon opFromCodeCanon
@@ -173,6 +170,40 @@ WroteTy bs (t, Element r _) = encodeTyOnto t r = bs
 WroteTys n bs (ts, Element r _) = (length ts = n, encodeTyElemsOnto ts r = bs)
 
 mutual
+  0 natOnlyCanon : (tag : Bits8) -> (rest : List Bits8) -> {0 tg : TyTag} ->
+                   {0 ctor : Nat -> Ty} ->
+                   tyTagFromCode tag = Just tg ->
+                   ((k : Nat) -> (r : List Bits8) -> encodeTyOnto (ctor k) r = tyTagCode tg :: encodeNat k ++ r) ->
+                   Yields (WroteTy (tag :: rest))
+                     (bindE (decodeNatBound rest) $ \(k, Element r1 q) => Right (ctor k, Element r1 (LTESucc q)))
+  natOnlyCanon tag rest hit shape =
+    andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(k, Element r1 _), en =>
+    Gave $ trans (shape k r1) (cons (tyTagFromCodeCanon tag _ hit) en)
+
+  0 natTyCanon : (tag : Bits8) -> (rest : List Bits8) -> (rec : (ys : List Bits8) -> LT (length ys) (length (tag :: rest)) -> SizeAccessible ys) ->
+                 {0 tg : TyTag} -> {0 ctor : Nat -> Ty -> Ty} ->
+                 tyTagFromCode tag = Just tg ->
+                 ((k : Nat) -> (a : Ty) -> (r : List Bits8) -> encodeTyOnto (ctor k a) r = tyTagCode tg :: encodeNat k ++ encodeTyOnto a r) ->
+                 Yields (WroteTy (tag :: rest))
+                   (bindE (decodeNatBound rest) $ \(k, Element r1 q) =>
+                    bindE (decodeTyAcc r1 (rec r1 (LTESucc q))) $ \(el, Element r2 p2) =>
+                    Right (ctor k el, Element r2 (transitive p2 (lteSuccRight q))))
+  natTyCanon tag rest rec hit shape =
+    andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(k, Element r1 q), en =>
+    andThen (decodeTyAccCanon r1 (rec r1 (LTESucc q))) $ \(el, Element r2 _), et =>
+    Gave $ trans (shape k el r2) (cons (tyTagFromCodeCanon tag _ hit) (trans (cong (encodeNat k ++) et) en))
+
+  0 wrapTyCanon : (tag : Bits8) -> (rest : List Bits8) -> (rec : (ys : List Bits8) -> LT (length ys) (length (tag :: rest)) -> SizeAccessible ys) ->
+                  {0 tg : TyTag} -> {0 ctor : Ty -> Ty} ->
+                  tyTagFromCode tag = Just tg ->
+                  ((a : Ty) -> (r : List Bits8) -> encodeTyOnto (ctor a) r = tyTagCode tg :: encodeTyOnto a r) ->
+                  Yields (WroteTy (tag :: rest))
+                    (bindE (decodeTyAcc rest (rec rest (LTESucc reflexive))) $ \(el, Element r1 p1) =>
+                     Right (ctor el, Element r1 (lteSuccRight p1)))
+  wrapTyCanon tag rest rec hit shape =
+    andThen (decodeTyAccCanon rest (rec rest (LTESucc reflexive))) $ \(el, Element r1 _), et =>
+    Gave $ trans (shape el r1) (cons (tyTagFromCodeCanon tag _ hit) et)
+
   0 decodeTyAccCanon : (bs : List Bits8) -> (acc : SizeAccessible bs) -> Yields (WroteTy bs) (decodeTyAcc bs acc)
   decodeTyAccCanon [] _ = Failed
   decodeTyAccCanon (tag :: rest) (Access rec) with (tyTagFromCode tag) proof hit
@@ -191,57 +222,29 @@ mutual
     _ | Just TyTBF16     = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTBF16 hit))
     _ | Just TyTF8E4M3   = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTF8E4M3 hit))
     _ | Just TyTF8E5M2   = Gave (cong (:: rest) (tyTagFromCodeCanon tag TyTF8E5M2 hit))
-    _ | Just TyTInt with (rest)
-      _ | [] = Failed
-      _ | b1 :: r1 with (widthFromCode b1) proof hw
-        _ | Nothing = Failed
-        _ | Just w with (r1)
-          _ | [] = Failed
-          _ | b2 :: r2 with (signedFromCode b2) proof hs
-            _ | Nothing = Failed
-            _ | Just s = Gave $
-              rewrite tyTagFromCodeCanon tag TyTInt hit in
-              rewrite widthFromCodeCanon b1 w hw in
-              rewrite signedFromCodeCanon b2 s hs in Refl
-    _ | Just TyTPacked4 with (rest)
-      _ | [] = Failed
-      _ | b1 :: r1 with (packed4Decode b1) proof hk
-        _ | Nothing = Failed
-        _ | Just k = Gave (cong2 (\t, p => t :: p :: r1) (tyTagFromCodeCanon tag TyTPacked4 hit) (packed4FromCodeCanon b1 k hk))
+    _ | Just TyTInt =
+      andThen (decodeTagBoundCanon widthFromCodeCanon rest) $ \(w, Element r1 _), ew =>
+      andThen (decodeTagBoundCanon signedFromCodeCanon r1) $ \(_, Element _ _), es =>
+      Gave $ cons (tyTagFromCodeCanon tag TyTInt hit) (trans (cong (widthCode w ::) es) ew)
+    _ | Just TyTPacked4 =
+      andThen (decodeTagBoundCanon packed4FromCodeCanon rest) $ \(_, Element _ _), ek =>
+      Gave $ cons (tyTagFromCodeCanon tag TyTPacked4 hit) ek
     _ | Just TyTProd =
       andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(n, Element r1 q), en =>
       andThen (decodeTyListAccCanon n r1 (rec r1 (LTESucc q))) $ \(ts, Element r2 _), (len, ets) =>
       Gave $ cons (tyTagFromCodeCanon tag TyTProd hit) (trans (cong (\k => encodeNat k ++ encodeTyElemsOnto ts r2) len) (trans (cong (encodeNat n ++) ets) en))
-    _ | Just TyTSum =
-      andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(_, Element _ _), en =>
-      Gave $ cons (tyTagFromCodeCanon tag TyTSum hit) en
-    _ | Just TyTClosure =
-      andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(_, Element _ _), en =>
-      Gave $ cons (tyTagFromCodeCanon tag TyTClosure hit) en
-    _ | Just TyTArray =
       andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(n, Element r1 q), en =>
-      andThen (decodeTyAccCanon r1 (rec r1 (LTESucc q))) $ \(_, Element _ _), et =>
-      Gave $ cons (tyTagFromCodeCanon tag TyTArray hit) (trans (cong (encodeNat n ++) et) en)
-    _ | Just TyTLArray =
-      andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(n, Element r1 q), en =>
-      andThen (decodeTyAccCanon r1 (rec r1 (LTESucc q))) $ \(_, Element _ _), et =>
-      Gave $ cons (tyTagFromCodeCanon tag TyTLArray hit) (trans (cong (encodeNat n ++) et) en)
-    _ | Just TyTVec =
-      andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(n, Element r1 q), en =>
-      andThen (decodeTyAccCanon r1 (rec r1 (LTESucc q))) $ \(_, Element _ _), et =>
-      Gave $ cons (tyTagFromCodeCanon tag TyTVec hit) (trans (cong (encodeNat n ++) et) en)
-    _ | Just TyTIORef =
-      andThen (decodeTyAccCanon rest (rec rest (LTESucc reflexive))) $ \(_, Element _ _), et =>
-      Gave $ cons (tyTagFromCodeCanon tag TyTIORef hit) et
-    _ | Just TyTIOArray =
-      andThen (decodeTyAccCanon rest (rec rest (LTESucc reflexive))) $ \(_, Element _ _), et =>
-      Gave $ cons (tyTagFromCodeCanon tag TyTIOArray hit) et
-    _ | Just TyTMemo =
-      andThen (decodeTyAccCanon rest (rec rest (LTESucc reflexive))) $ \(_, Element _ _), et =>
-      Gave $ cons (tyTagFromCodeCanon tag TyTMemo hit) et
-    _ | Just TyTHolePtr =
-      andThen (decodeTyAccCanon rest (rec rest (LTESucc reflexive))) $ \(_, Element _ _), et =>
-      Gave $ cons (tyTagFromCodeCanon tag TyTHolePtr hit) et
+      andThen (decodeTyListAccCanon n r1 (rec r1 (LTESucc q))) $ \(ts, Element r2 _), (len, ets) =>
+      Gave $ cons (tyTagFromCodeCanon tag TyTProd hit) (trans (cong (\k => encodeNat k ++ encodeTyElemsOnto ts r2) len) (trans (cong (encodeNat n ++) ets) en))
+    _ | Just TyTSum     = natOnlyCanon tag rest hit (\_, _ => Refl)
+    _ | Just TyTClosure = natOnlyCanon tag rest hit (\_, _ => Refl)
+    _ | Just TyTArray   = natTyCanon tag rest rec hit (\_, _, _ => Refl)
+    _ | Just TyTLArray  = natTyCanon tag rest rec hit (\_, _, _ => Refl)
+    _ | Just TyTVec     = natTyCanon tag rest rec hit (\_, _, _ => Refl)
+    _ | Just TyTIORef   = wrapTyCanon tag rest rec hit (\_, _ => Refl)
+    _ | Just TyTIOArray = wrapTyCanon tag rest rec hit (\_, _ => Refl)
+    _ | Just TyTMemo    = wrapTyCanon tag rest rec hit (\_, _ => Refl)
+    _ | Just TyTHolePtr = wrapTyCanon tag rest rec hit (\_, _ => Refl)
     _ | Just TyTFin =
       andThen (boundedCanon (decodeBits64LE rest) (decodeBits64LECanon rest)) $ \(_, Element _ _), en =>
       Gave $ cons (tyTagFromCodeCanon tag TyTFin hit) en
@@ -334,6 +337,16 @@ decodeFormationCanon (b :: bs) with (decEq b 0)
       _ | Yes eq = rewrite eq in andThen (decodeBits64LECanon bs) $ \(m, r1), em => openFormationCanon m r1 em
       _ | No _   = Failed
 
+0 readTwoCanon : (tag : Bits8) -> (same : Bool) -> (bs : List Bits8) ->
+                (0 tagEq : tag = if same then 3 else 4) ->
+                Yields (Wrote Wire.encodeReusePlan (tag :: bs)) (readTwo (OpenReuse same) bs)
+readTwoCanon tag same bs tagEq =
+  andThen (decodeBits64LECanon bs) $ \(k, r1), ek =>
+  andThen (decodeBits64LECanon r1) $ \(h, r2), eh =>
+    Gave $ case same of
+      True  => cons (sym tagEq) (join (encodeBits64LE k) ek eh)
+      False => cons (sym tagEq) (join (encodeBits64LE k) ek eh)
+
 public export
 0 decodeReusePlanCanon : Canonical Wire.encodeReusePlan Wire.decodeReusePlan
 decodeReusePlanCanon [] = Failed
@@ -344,14 +357,10 @@ decodeReusePlanCanon (b :: bs) with (decEq b 0)
     _ | No _ with (decEq b 2)
       _ | Yes eq = andThen (decodeBits64LECanon bs) $ \(_, _), em => Gave $ cons (sym eq) em
       _ | No _ with (decEq b 3)
-        _ | Yes eq =
-          andThen (decodeBits64LECanon bs) $ \(k, r1), ek =>
-          andThen (decodeBits64LECanon r1) $ \(_, _), eh => Gave $ cons (sym eq) (join (encodeBits64LE k) ek eh)
+        _ | Yes eq = readTwoCanon b True bs eq
         _ | No _ with (decEq b 4)
-          _ | No _ = Failed
-          _ | Yes eq =
-            andThen (decodeBits64LECanon bs) $ \(k, r1), ek =>
-            andThen (decodeBits64LECanon r1) $ \(_, _), eh => Gave $ cons (sym eq) (join (encodeBits64LE k) ek eh)
+          _ | Yes eq = readTwoCanon b False bs eq
+          _ | No _   = Failed
 
 0 scalarStepFields : (ac : AcOp) -> (t : Ty) -> (step : ScalarStep) ->
                      scalarStep ac t = Just step -> (step.operation = ac, step.stateTy = t)
@@ -533,18 +542,12 @@ finishNodeCanon nid op hm srcs r4 (ins, r5) (opEq, _, ef) prefixEq with (decodeR
     _ | Left _ = Failed
     _ | Right nd =
       let (eId, eHm, eSrc, eIns, eTy) = readNodeFields nid ty hm srcs ins nd hRead
-          resEq = decodeResultWrite ins TUnit r5 nd eIns (ty, r6) hRes eTy
-          bodyEq = the (Wire.encodeFields ins ++ (Wire.encodeResult nd ++ r6) = r4)
-                       (trans (cong (Wire.encodeFields ins ++) resEq) ef)
+          bodyEq = trans (cong (Wire.encodeFields ins ++) (decodeResultWrite ins TUnit r5 nd eIns (ty, r6) hRes eTy)) ef
           inner = trans (flatNode (encodeId {space = Regions} hm) (encodeList (encodeId {space = Definitions}) srcs) (Wire.encodeFields ins) (Wire.encodeResult nd) r6)
                         (cong ((encodeId {space = Regions} hm ++ encodeList (encodeId {space = Definitions}) srcs) ++) bodyEq)
           reassoc = trans (sym (appendAssociative (encodeId {space = Definitions} nid) (opCode op :: (encodeId {space = Regions} hm ++ encodeList (encodeId {space = Definitions}) srcs ++ Wire.encodeFields ins ++ Wire.encodeResult nd)) r6))
                           (cong (encodeId {space = Definitions} nid ++) (cong (opCode op ::) inner))
-      in Gave $
-           let 0 res = the (Wire.encodeNode nd ++ r6 =
-                            (encodeId {space = Definitions} nid ++ (opCode op :: (encodeId {space = Regions} hm ++ encodeList (encodeId {space = Definitions}) srcs ++ Wire.encodeFields ins ++ Wire.encodeResult nd))) ++ r6) $
-                       rewrite eId in rewrite eHm in rewrite eSrc in rewrite eIns in rewrite opEq in Refl
-           in trans res (trans reassoc prefixEq)
+      in Gave $ trans (rewrite eId in rewrite eHm in rewrite eSrc in rewrite eIns in rewrite opEq in Refl) (trans reassoc prefixEq)
 
 public export
 0 decodeNodeCanon : Canonical Wire.encodeNode Wire.decodeNode
@@ -592,14 +595,10 @@ decodeModuleCanon bs =
   andThen (decodeNatCanon r3) $ \(count, r4), eCount =>
   andThen (decodeListElemsCanon decodeFnBodyCanon count r4) $ \(fns, trailing), (lenEq, eFns) =>
     case trailing of
-      [] => andThen (toUnitYields (addresses roots count fns)) $ \(), _ =>
-              Gave $
-                let eFns0 = trans (sym (appendNilRightNeutral (encodeListElems Wire.encodeFnBody fns))) eFns
-                    e4 = trans (cong (\k => encodeNat k ++ encodeListElems Wire.encodeFnBody fns) lenEq) (trans (cong (encodeNat count ++) eFns0) eCount)
-                    e3 = trans (cong (encodeList Wire.encodeClosSig families ++) e4) eClos
-                    e2 = trans (cong (encodeList Wire.encodeSumDecl sums ++) e3) eSums
-                    e1 = trans (cong (Wire.encodeRoots roots ++) e2) eRoots
-                in trans (cong (Wire.uirModMagic ++) e1) eMagic
+      [] => implies (toUnitYields (addresses roots count fns)) $ \(), _ =>
+              let eFns0 = trans (sym (appendNilRightNeutral (encodeListElems Wire.encodeFnBody fns))) eFns
+                  e4 = trans (cong (\k => encodeNat k ++ encodeListElems Wire.encodeFnBody fns) lenEq) (trans (cong (encodeNat count ++) eFns0) eCount)
+              in trans (cong (Wire.uirModMagic ++) (trans (cong (Wire.encodeRoots roots ++) (trans (cong (encodeList Wire.encodeSumDecl sums ++) (trans (cong (encodeList Wire.encodeClosSig families ++) e4) eClos)) eSums)) eRoots)) eMagic
       _ :: _ => Failed
   where
     0 toUnitYields : (x : Either WireError ()) -> Yields (const ()) x

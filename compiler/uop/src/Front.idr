@@ -237,7 +237,7 @@ namespace Lower
              (0 worker : BuiltBody) -> (0 source : Specialized owner (executes image) worker) ->
              (0 others : List BuiltBody) -> (0 workers : All (Accounted world) (worker :: others)) ->
              (0 plan : Adapters image) -> (0 targets : attached (worker :: others) plan) ->
-             (0 start : Bound Functions) -> (0 workerInBound : within start (bodyGraph worker).fnId = True) ->
+             (0 start : Bound Functions) -> (0 workersInBound : all (\b => within start (bodyGraph b).fnId) (worker :: others) = True) ->
              (0 wrappers : List1 BuiltBody) -> (0 raw : UIRModule) ->
              (0 wrapped : wrap gd.location worker plan start = Right (wrappers, raw.nextFn)) ->
              (0 selected : raw.roots = map (\w => (bodyGraph w).fnId) wrappers) ->
@@ -249,8 +249,6 @@ namespace Lower
              (0 entryFns : List1 FnGraph) ->
              (0 entries : imageEntries image checked.mod.roots Prelude.Basics.id (\fn => find (\f => f.fnId == fn) checked.mod.fns) = Right entryFns) ->
              (0 contractOk : checkLibraryContract image entryFns = Right ()) ->
-             (0 root : FnGraph) ->
-             (0 entry : imageEntry image checked.mod.entry Prelude.Basics.id (find (\f => f.fnId == checked.mod.entry) checked.mod.fns) = Right root) ->
              (0 sites : placements place bodies = Right facts.uses) -> Admission world image checked facts
     KernelIssued : {0 gd : GlobalDef} ->
                    (0 owner : Declaration world gd) ->
@@ -269,7 +267,7 @@ namespace Lower
 
   export
   0 admissionProducers : Admission world image checked facts -> facts.producers = producerKeys world
-  admissionProducers (Issued _ _ fromWorld _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = fromWorld
+  admissionProducers (Issued _ _ fromWorld _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = fromWorld
   admissionProducers (KernelIssued _ _ _ fromWorld _ _ _ _ _ _ _ _) = fromWorld
 
   export
@@ -344,20 +342,19 @@ namespace Lower
                      (0 exact : raw.fns = assembled bodies) ->
                      Either FrontErr (AdmittedSource hw imports intent world)
   admitTranslation imports world intent image path owner localRoot worker source others workers plan targets start wrappers bodies raw made selected listed exact = do
-    Because workerInBound <- checkTrue (within start (bodyGraph worker).fnId)
-      (ErrInternal path (Unadmitted (ErrAdmitVerify (ErrUnissuedFunction (bodyGraph worker).fnId))))
+    Because workersInBound <- checkTrue (all (\b => within start (bodyGraph b).fnId) (worker :: others))
+      (ErrInternal path (Unadmitted (ErrAdmitVerify (ErrUnissuedFunction (bodyGraph (fromMaybe worker (find (\b => not (within start (bodyGraph b).fnId)) (worker :: others)))).fnId))))
     Element (m, place) numEq <- checkOk (numbered raw) (ErrInternal path . Misbuilt . show)
     Element linked _ <- checkOk (checkLinked PhPreDefunc imports m) (ErrInternal path . Unadmitted . ErrAdmitVerify)
     Element () labels <- checkOk (distinctLabels m.fns) (ErrInternal path . Unadmitted)
     Element entryFns entries <- checkOk (imageEntries image m.roots Prelude.Basics.id (\fn => find (\f => f.fnId == fn) m.fns)) (ErrInternal path . Unadmitted)
     Element () contractOk <- checkOk (checkLibraryContract image entryFns) (ErrInternal path . Unadmitted)
-    Element root entry <- checkOk (imageEntry image m.entry Prelude.Basics.id (find (\f => f.fnId == m.entry) m.fns)) (ErrInternal path . Unadmitted)
     Element uses sites <- checkOk (placements place bodies) (ErrInternal path . Misbuilt . show)
     Right (Element (Translated {world} intent image path (MkVerifiedModule m linked)
       (Interpreted (producerKeys world) uses Nothing)
-      (Issued owner localRoot Builtin.Refl Builtin.Refl worker source others workers plan targets start workerInBound
+      (Issued owner localRoot Builtin.Refl Builtin.Refl worker source others workers plan targets start workersInBound
               wrappers raw made selected bodies listed exact place numEq labels
-              entryFns entries contractOk root entry sites))
+              entryFns entries contractOk sites))
       (Builtin.Refl, Builtin.Refl))
 
   ||| Construction- and origin-indexed kernel admission covering all 4 closed

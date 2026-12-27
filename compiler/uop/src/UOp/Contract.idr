@@ -8,7 +8,9 @@ import Data.List
 import Data.SortedSet as Set
 import Data.String
 import UOp.Arena
+import UOp.Bits
 import UOp.ExtSym
+import UOp.Op
 import UOp.Types
 import UOp.Wire
 
@@ -51,26 +53,14 @@ wireTag WMaybe = 14
 wireTag WNamed = 15
 wireTag WBytes = 16
 
+allWireTags : List WireTag
+allWireTags = [WUnit, WBool, WInt, WInt8, WInt16, WInt32, WInt64,
+               WBits8, WBits16, WBits32, WBits64, WDouble, WString,
+               WList, WMaybe, WNamed, WBytes]
+
 export
 readTag : Bits8 -> Maybe WireTag
-readTag 0  = Just WUnit
-readTag 1  = Just WBool
-readTag 2  = Just WInt
-readTag 3  = Just WInt8
-readTag 4  = Just WInt16
-readTag 5  = Just WInt32
-readTag 6  = Just WInt64
-readTag 7  = Just WBits8
-readTag 8  = Just WBits16
-readTag 9  = Just WBits32
-readTag 10 = Just WBits64
-readTag 11 = Just WDouble
-readTag 12 = Just WString
-readTag 13 = Just WList
-readTag 14 = Just WMaybe
-readTag 15 = Just WNamed
-readTag 16 = Just WBytes
-readTag _  = Nothing
+readTag = decodeCodeTable wireTag allWireTags
 
 public export
 data WireShape = Primitive WireTag | Named String | Sequence WireShape | Optional WireShape
@@ -256,6 +246,26 @@ productiveDefs defs =
                      then Set.insert d.name acc else acc) seen defs
       in if length (Prelude.toList next) == length (Prelude.toList seen) then seen else fix k next
 
+shapeFitsTy : WireShape -> Ty -> Bool
+shapeFitsTy (Primitive WUnit)   TUnit               = True
+shapeFitsTy (Primitive WBool)   TBool               = True
+shapeFitsTy (Primitive WInt)    (TInt W64 Signed)   = True
+shapeFitsTy (Primitive WInt8)   (TInt W8 Signed)    = True
+shapeFitsTy (Primitive WInt16)  (TInt W16 Signed)   = True
+shapeFitsTy (Primitive WInt32)  (TInt W32 Signed)   = True
+shapeFitsTy (Primitive WInt64)  (TInt W64 Signed)   = True
+shapeFitsTy (Primitive WBits8)  (TInt W8 Unsigned)  = True
+shapeFitsTy (Primitive WBits16) (TInt W16 Unsigned) = True
+shapeFitsTy (Primitive WBits32) (TInt W32 Unsigned) = True
+shapeFitsTy (Primitive WBits64) (TInt W64 Unsigned) = True
+shapeFitsTy (Primitive WDouble) TF64                = True
+shapeFitsTy (Primitive WString) TStr                = True
+shapeFitsTy (Primitive WBytes)  TBuffer             = True
+shapeFitsTy (Sequence _)        (TSum _)            = True
+shapeFitsTy (Optional _)        (TSum _)            = True
+shapeFitsTy (Named _)           (TSum _)            = True
+shapeFitsTy _                   _                   = False
+
 export
 verifyExportOrder : List WireOp -> List FnGraph -> Either ContractError ()
 verifyExportOrder ops fns = go 0 Set.empty ops fns
@@ -265,7 +275,13 @@ verifyExportOrder ops fns = go 0 Set.empty ops fns
     go i seen (op :: moreOps) (fn :: moreFns) = do
       True <- pure (op.id == i) | _ => Left ErrInvalidOperationTable
       False <- pure (Set.contains op.name seen) | _ => Left (ErrDuplicateName op.name)
-      True <- pure (length op.args == length fn.params) | _ => Left ErrInvalidOperationTable
+      True <- pure (length op.args == length fn.params &&
+                    all (\(s, (t, _)) => shapeFitsTy s t) (zip op.args fn.params))
+        | _ => Left ErrInvalidOperationTable
+      True <- pure (case op.failure of
+                      Nothing => shapeFitsTy op.result fn.retTy
+                      Just _  => case fn.retTy of TSum _ => True; _ => False)
+        | _ => Left ErrInvalidOperationTable
       go (S i) (Set.insert op.name seen) moreOps moreFns
     go _ _ _ _ = Left ErrInvalidOperationTable
 
