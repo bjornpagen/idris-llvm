@@ -8,6 +8,7 @@ import Data.Maybe
 import Front.Lower.CheckedRewrite
 import UOp.Arena
 import UOp.Effects
+import UOp.Op
 import UOp.Props
 
 %default total
