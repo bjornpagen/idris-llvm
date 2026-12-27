@@ -25,6 +25,7 @@ import UOp.Proofs.Eval
 import UOp.Proofs.Pass.Sweep
 import UOp.Typed
 import UOp.Types
+import UOp.Value
 
 %hide UOp.Arena.before
 %hide UOp.Eval.place
@@ -1111,7 +1112,7 @@ ctPosTransfer lB lA bodyObs =
                  Refl Refl Refl Refl Refl
                  [Refl, Refl]
                  (ctCallB ** (Here, Refl, Refl))
-                 [[(), (), ()], [(), (), ()]]
+                 [[(), (), ()], [Right (Refl, Refl, Refl), (), ()]]
                  Refl
                  (ctTailA ** (Here, Refl, Refl))
                  [[(), ()], [Refl]]
@@ -1125,6 +1126,125 @@ ctPosTransfer lB lA bodyObs =
        (PermSwap ctCallerB ctWorkerB [])
        (PermSwap ctCallerA ctWorkerA [])
        plan
+
+0 ctPosObs :
+  {0 imports : RustRegistry} -> {0 hw : HwTarget} ->
+  (0 lB : LinkedProof PhPostArrays imports SweepClients.ctBeforeMod) ->
+  (0 lA : LinkedProof PhPostArrays imports SweepClients.ctAfterMod) ->
+  (0 bodyObs : FnModLaw (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctBeforeMod lB)
+                        (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctAfterMod lA)
+                        SweepClients.ctCallerB SweepClients.ctCallerA) ->
+  LinkedModuleObs (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctBeforeMod lB)
+                  (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctAfterMod lA)
+ctPosObs lB lA bodyObs =
+  let 0 edit = MkCoupledTransferEdit
+                 ctCallerB ctCallerA ctWorkerB ctWorkerA 0 ctSiteB ctSiteA [(ctSiteB, ctSiteA)]
+                 (ctIdNeq (\case Refl impossible)) Refl Refl
+                 (\case Here impossible)
+                 Refl Refl Refl Refl Refl
+                 [Refl, Refl]
+                 (ctCallB ** (Here, Refl, Refl))
+                 [[(), (), ()], [Right (Refl, Refl, Refl), (), ()]]
+                 Refl
+                 (ctTailA ** (Here, Refl, Refl))
+                 [[(), ()], [Refl]]
+                 bodyObs
+      0 plan : CoupledPlan imports PhPostArrays PhPostArrays (plainAt Nothing hw ctBeforeMod) ctBeforeMod ctAfterMod lB lA
+                           [ctCallerB, ctWorkerB] [ctCallerA, ctWorkerA]
+      plan = CPCons (CECoupledTransfer edit) CPNil
+  in coupledStepObs [Evidence ctCallerB (There Here, Refl)]
+       ctDistinctBefore ctDistinctAfter
+       (PermSwap ctCallerB ctWorkerB [])
+       (PermSwap ctCallerA ctWorkerA [])
+       plan
+
+0 ctPosRootAbi :
+  {0 imports : RustRegistry} -> {0 hw : HwTarget} ->
+  (0 lB : LinkedProof PhPostArrays imports SweepClients.ctBeforeMod) ->
+  (0 lA : LinkedProof PhPostArrays imports SweepClients.ctAfterMod) ->
+  (0 bodyObs : FnModLaw (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctBeforeMod lB)
+                        (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctBeforeMod} SweepClients.ctAfterMod lA)
+                        SweepClients.ctCallerB SweepClients.ctCallerA) ->
+  (f1 : FnGraph ** f2 : FnGraph **
+    ( find (\g => g.fnId == SweepClients.ctCallerId) SweepClients.ctBeforeMod.fns = Just f1
+    , find (\g => g.fnId == SweepClients.ctCallerId) SweepClients.ctAfterMod.fns = Just f2
+    , f2.params = f1.params
+    , f2.retTy = f1.retTy ))
+ctPosRootAbi lB lA bodyObs =
+  let 0 edit = MkCoupledTransferEdit
+                 ctCallerB ctCallerA ctWorkerB ctWorkerA 0 ctSiteB ctSiteA [(ctSiteB, ctSiteA)]
+                 (ctIdNeq (\case Refl impossible)) Refl Refl
+                 (\case Here impossible)
+                 Refl Refl Refl Refl Refl
+                 [Refl, Refl]
+                 (ctCallB ** (Here, Refl, Refl))
+                 [[(), (), ()], [Right (Refl, Refl, Refl), (), ()]]
+                 Refl
+                 (ctTailA ** (Here, Refl, Refl))
+                 [[(), ()], [Refl]]
+                 bodyObs
+      0 plan : CoupledPlan imports PhPostArrays PhPostArrays (plainAt Nothing hw ctBeforeMod) ctBeforeMod ctAfterMod lB lA
+                           [ctCallerB, ctWorkerB] [ctCallerA, ctWorkerA]
+      plan = CPCons (CECoupledTransfer edit) CPNil
+  in coupledStepRootAbi [Evidence ctCallerB (There Here, Refl)]
+       ctDistinctBefore ctDistinctAfter
+       (PermSwap ctCallerB ctWorkerB [])
+       (PermSwap ctCallerA ctWorkerA [])
+       plan ctCallerId Here
+
+-- Positive folds-only CoupledPlan (CECaller + CERetire + CEGenerate)
+public export
+ctFoldGenFn, ctFoldRetFn : FnGraph
+ctFoldGenFn = MkFnGraph ctFoldGenId "ct_fold_gen" clientI64 ctRgnW
+                [ctLit10Nd, (mkTermNode ctRetW ctRgnW [ctLit10] InstReturn).node]
+                [MkRegionNode ctRgnW Nothing RgnFnBody [] [] [ctLit10] ctRetW]
+ctFoldRetFn = MkFnGraph ctFoldRetId "ct_fold_ret" clientI64 ctRgnW
+                [ctLit10Nd, (mkTermNode ctRetW ctRgnW [ctLit10] InstReturn).node]
+                [MkRegionNode ctRgnW Nothing RgnFnBody [] [] [ctLit10] ctRetW]
+
+public export
+ctFoldCallerB, ctFoldCallerA : FnGraph
+ctFoldCallerB = MkFnGraph ctCallerId "ct_fold_caller" clientI64 ctRgnC
+                  [(mkStmtNode ctSiteB clientI64 ctRgnC [] (InstCall ctFoldRetId) {result = Refl}).node,
+                   (mkTermNode ctRetC ctRgnC [ctSiteB] InstReturn).node]
+                  [MkRegionNode ctRgnC Nothing RgnFnBody [] [] [ctSiteB] ctRetC]
+ctFoldCallerA = MkFnGraph ctCallerId "ct_fold_caller" clientI64 ctRgnC
+                  [(mkStmtNode ctSiteA clientI64 ctRgnC [] (InstCall ctFoldGenId) {result = Refl}).node,
+                   (mkTermNode ctRetC ctRgnC [ctSiteA] InstReturn).node]
+                  [MkRegionNode ctRgnC Nothing RgnFnBody [] [] [ctSiteA] ctRetC]
+
+public export
+ctFoldBeforeMod, ctFoldAfterMod : UIRModule
+ctFoldBeforeMod = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) ctSumDefs [] [ctFoldCallerB, ctFoldRetFn]
+ctFoldAfterMod  = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) ctSumDefs [] [ctFoldCallerA, ctFoldGenFn]
+
+0 ctPosFoldsOnly :
+  {0 imports : RustRegistry} -> {0 hw : HwTarget} -> {0 src : SourceGraph hw imports} ->
+  (0 lB : LinkedProof PhPostArrays imports SweepClients.ctFoldBeforeMod) ->
+  (0 lA : LinkedProof PhPostArrays imports SweepClients.ctFoldAfterMod) ->
+  (0 callerObs : FnModLaw (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctFoldBeforeMod} SweepClients.ctFoldBeforeMod lB)
+                          (MkLinkedMod {plain = plainAt Nothing hw SweepClients.ctFoldBeforeMod} SweepClients.ctFoldAfterMod lA)
+                          SweepClients.ctFoldCallerB SweepClients.ctFoldCallerA) ->
+  Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.ctFoldBeforeMod SweepClients.ctFoldAfterMod
+ctPosFoldsOnly lB lA callerObs =
+  let 0 dead : UnreferencedIn ctFoldRetId ctFoldAfterMod.fns
+      dead _ Here _ Here _ eq = absurd eq
+      dead _ Here _ (There Here) _ eq = absurd eq
+      dead _ Here _ (There (There p)) _ _ = absurd p
+      dead _ (There Here) _ Here _ eq = absurd eq
+      dead _ (There Here) _ (There Here) _ eq = absurd eq
+      dead _ (There Here) _ (There (There p)) _ _ = absurd p
+      dead _ (There (There p)) _ _ _ _ = absurd p
+      0 plan : CoupledPlan imports PhPostArrays PhPostArrays (plainAt Nothing hw ctFoldBeforeMod) ctFoldBeforeMod ctFoldAfterMod lB lA
+                           [ctFoldCallerB, ctFoldRetFn] [ctFoldCallerA, ctFoldGenFn]
+      plan = CPCons (CECaller ctFoldCallerB ctFoldCallerA Refl Refl Refl callerObs)
+               (CPCons (CERetire ctFoldRetFn (\case Here impossible) dead)
+                 (CPCons (CEGenerate ctFoldGenFn (\case Here impossible) IntroWorker) CPNil))
+  in commitCoupledStep Refl lB lA Refl
+       [Evidence ctFoldCallerB (Here, Refl)]
+       (DFCons [ctIdNeq (\case Refl impossible)] (DFCons [] DFNil))
+       (DFCons [ctIdNeq (\case Refl impossible)] (DFCons [] DFNil))
+       (permRefl _) (permRefl _) plan
 
 -- Negative #1: HQ 17:00/17:06 critical soundness control —
 -- different result constant (10 vs 20) with identical signature, identical graph shape,
@@ -1145,8 +1265,15 @@ wcBeforeMod, wcAfterMod : UIRModule
 wcBeforeMod = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) ctSumDefs [] [wcWorkerB, wcCallerB]
 wcAfterMod  = MkUIRModule (ctCallerId ::: []) (widen emptyBound ctFoldRetId) ctSumDefs [] [wcWorkerA, wcCallerA]
 
-0 wcWord10Neq20 : word W64 Signed 10 = word W64 Signed 20 -> Void
-wcWord10Neq20 eq = case cong (viewWord W64 Signed) eq of {}
+0 wcVal10Neq20 : the Val (TInt W64 Signed ** word W64 Signed 10) = (TInt W64 Signed ** word W64 Signed 20) -> Void
+wcVal10Neq20 eq = absurd (cong (eqVal (TInt W64 Signed ** word W64 Signed 10)) eq)
+
+0 evalAfter20 : (oracle : HostOracle) -> (j : Nat) -> (0 acc : Accessible LT (S (S j))) ->
+                evalRegionWith oracle (S (S j)) acc SweepClients.wcAfterMod.fns SweepClients.wcCallerA
+                  SweepClients.wcCallerA.root [] (MkScope [] []) UOp.Eval.emptyHeap
+                = Right ((TInt W64 Signed ** word W64 Signed 20), UOp.Eval.emptyHeap, MkFuelRem (S j) (lteSuccRight reflexive))
+evalAfter20 _ _ (Access rec) with (rec (S _) (LTESucc reflexive))
+  _ | Access _ = Refl
 
 0 wcWrongConstNoRunsEquiv :
   (oracle : HostOracle) ->
@@ -1164,11 +1291,14 @@ wcWrongConstNoRunsEquiv oracle (_, fwd, _, _, _) =
                          FinRet fin2 -> Void
     checkK2 Z fin2 _ = case fin2 of {}
     checkK2 (S Z) fin2 _ = case fin2 of {}
-    checkK2 (S (S _)) FinRet (_ ** (_, ObsScalar _ eq, _, _)) =
-      wcWord10Neq20 (snd (dpairEq eq))
+    checkK2 (S (S j)) fin2 m =
+      let 0 eqA = evalAfter20 oracle j (sizeAccessible (S (S j)))
+      in checkRet (rewrite eqA in m)
       where
-        0 dpairEq : {0 t : Ty} -> {0 a, b : Value t} -> (the Val (t ** a) = (t ** b)) -> (t = t, a = b)
-        dpairEq Refl = (Refl, Refl)
+        0 checkRet : MatchObs (OutReturned (TInt W64 Signed ** word W64 Signed 10) UOp.Eval.emptyHeap)
+                              (OutReturned (TInt W64 Signed ** word W64 Signed 20) UOp.Eval.emptyHeap)
+                              FinRet FinRet -> Void
+        checkRet (_ ** (_, ObsScalar _ eq, _, _)) = wcVal10Neq20 eq
 
 0 wcWrongConstBlocked :
   {0 imports : RustRegistry} -> {0 plain : List Nat} ->
@@ -1177,11 +1307,13 @@ wcWrongConstNoRunsEquiv oracle (_, fwd, _, _, _) =
   (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
   (0 entry : LegalEntry SweepClients.wcBeforeMod plain SweepClients.wcCallerB [] UOp.Eval.emptyHeap) ->
   (edit : CoupledTransferEdit imports PhPostArrays PhPostArrays plain SweepClients.wcBeforeMod SweepClients.wcAfterMod lB lA) ->
-  edit.callerBefore = SweepClients.wcCallerB ->
-  edit.callerAfter = SweepClients.wcCallerA ->
+  (0 eqB : edit.callerBefore = SweepClients.wcCallerB) ->
+  (0 eqA : edit.callerAfter = SweepClients.wcCallerA) ->
   Void
-wcWrongConstBlocked oracle okO entry edit Refl Refl =
-  wcWrongConstNoRunsEquiv oracle (edit.callerObs oracle okO [] UOp.Eval.emptyHeap entry)
+wcWrongConstBlocked oracle okO entry edit eqB eqA =
+  let 0 obs1 = replace {p = \f => FnModLaw (MkLinkedMod {plain} wcBeforeMod lB) (MkLinkedMod {plain} wcAfterMod lA) f edit.callerAfter} eqB edit.callerObs
+      0 obs2 = replace {p = \g => FnModLaw (MkLinkedMod {plain} wcBeforeMod lB) (MkLinkedMod {plain} wcAfterMod lA) wcCallerB g} eqA obs1
+  in wcWrongConstNoRunsEquiv oracle (obs2 oracle okO [] UOp.Eval.emptyHeap entry)
 
 -- Negative #2: second caller rejected by StrictSoleCallNode
 0 ctSecondCallerRejected :
@@ -1232,6 +1364,11 @@ failing "Mismatch between"
     (0 entry : plans SweepClients.ctWorkerId = Just (old ** new ** plan)) ->
     (0 oldArgs : SweepClients.ctWorkerB.rootArgs = Just old) ->
     (0 newArgs : SweepClients.ctWorkerA.rootArgs = Just new) ->
+    (0 obs : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
+             (xs, ys : List Val) -> PlanValsRel old new plan xs ys ->
+             (h : Heap) -> (0 ent : LegalEntry before plain SweepClients.ctWorkerB xs h) ->
+             RunsEquiv (\k => runFnWith oracle k before.fns SweepClients.ctWorkerB xs h)
+                       (\k => runFnWith oracle k after.fns SweepClients.ctWorkerA ys h)) ->
     SimSweep imports place p q plain plans before after lB lA [SweepClients.ctWorkerB] [SweepClients.ctWorkerA]
-  ctSimPlannedRejectsChangedRet nr ent oa na =
-    SimPlanned nr old new plan ent oa na Refl (GId Refl) CallsNil (\_, _, _, _, _, _, _ => ?unused) SimNil
+  ctSimPlannedRejectsChangedRet nr ent oa na obs =
+    SimPlanned nr old new plan ent oa na Refl (GId Refl) CallsNil obs SimNil

@@ -2539,6 +2539,31 @@ elemAppendSplit {xs = _ :: _} (There el) = case elemAppendSplit el of
   Left l  => Left (There l)
   Right r => Right r
 
+0 coupledEntryRootIn :
+  {0 imports : RustRegistry} -> {0 p, q : Phase} -> {0 plain : List Nat} ->
+  {0 before, after : UIRModule} ->
+  {0 lBefore : LinkedProof p imports before} -> {0 lAfter : LinkedProof q imports after} ->
+  {0 bs, as : List FnGraph} ->
+  CoupledEntry imports p q plain before after lBefore lAfter bs as ->
+  (f1 : FnGraph) -> Elem f1 bs -> (rid : FnId) -> f1.fnId = rid -> Elem rid (forget before.roots) ->
+  (f2 : FnGraph ** (Elem f2 as, f2.fnId = rid, f2.params = f1.params, f2.retTy = f1.retTy,
+                    FnModLaw (MkLinkedMod {plain} before lBefore) (MkLinkedMod {plain} after lAfter) f1 f2))
+coupledEntryRootIn (CEKeep f law) f Here rid idEq _ =
+  (f ** (Here, idEq, Refl, Refl, law))
+coupledEntryRootIn (CEKeep _ _) _ (There p) _ _ _ = absurd p
+coupledEntryRootIn (CECaller bf af sameId sameParams sameRet law) bf Here rid idEq _ =
+  (af ** (Here, trans sameId idEq, sameParams, sameRet, law))
+coupledEntryRootIn (CECaller _ _ _ _ _ _) _ (There p) _ _ _ = absurd p
+coupledEntryRootIn (CECoupledTransfer edit) _ Here rid idEq _ =
+  (edit.callerAfter ** (Here, trans edit.sameCallerId idEq, edit.callerParamsEq, edit.callerRetEq, edit.callerObs))
+coupledEntryRootIn (CECoupledTransfer edit) _ (There Here) rid idEq isRoot =
+  absurd (edit.workerNonRoot (rewrite idEq in isRoot))
+coupledEntryRootIn (CECoupledTransfer _) _ (There (There p)) _ _ _ = absurd p
+coupledEntryRootIn (CERetire _ nonRoot _) _ Here rid idEq isRoot =
+  absurd (nonRoot (rewrite idEq in isRoot))
+coupledEntryRootIn (CERetire _ _ _) _ (There p) _ _ _ = absurd p
+coupledEntryRootIn (CEGenerate _ _ _) _ el _ _ _ = absurd el
+
 0 coupledPlanRootIn :
   {0 imports : RustRegistry} -> {0 p, q : Phase} -> {0 plain : List Nat} ->
   {0 before, after : UIRModule} ->
@@ -2553,17 +2578,9 @@ coupledPlanRootIn (CPCons {as} entry rest) f1 el rid idEq isRoot = case elemAppe
   Right elR =>
     let (f2 ** (elA, eq2, ps2, rt2, law)) = coupledPlanRootIn rest f1 elR rid idEq isRoot
     in (f2 ** (elemAppendRight as elA, eq2, ps2, rt2, law))
-  Left elL => case entry of
-    CEKeep f law => case elL of
-      Here => (f ** (elemAppendLeft Here, idEq, Refl, Refl, law))
-    CECaller bf af sameId sameParams sameRet law => case elL of
-      Here => (af ** (elemAppendLeft Here, trans sameId idEq, sameParams, sameRet, law))
-    CECoupledTransfer edit => case elL of
-      Here => (edit.callerAfter ** (elemAppendLeft Here, trans edit.sameCallerId idEq, edit.callerParamsEq, edit.callerRetEq, edit.callerObs))
-      There Here => absurd (edit.workerNonRoot (rewrite idEq in isRoot))
-    CERetire _ nonRoot _ => case elL of
-      Here => absurd (nonRoot (rewrite idEq in isRoot))
-    CEGenerate _ _ _ => absurd elL
+  Left elL =>
+    let (f2 ** (elA, eq2, ps2, rt2, law)) = coupledEntryRootIn entry f1 elL rid idEq isRoot
+    in (f2 ** (elemAppendLeft elA, eq2, ps2, rt2, law))
 
 export
 0 coupledStepRootMatch :
