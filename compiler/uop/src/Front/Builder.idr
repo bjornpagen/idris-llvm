@@ -2986,7 +2986,7 @@ rigidConflict (App _ f a) (App _ g b) =
 rigidConflict (App _ (Ref _ (DataCon _ _) pn) pArg) (PrimVal _ (BI n)) =
   if n < 0 then False
   else case classifyDataCon pn of
-    Just DCS => if n == 0 then True else rigidConflict pArg (PrimVal EmptyFC (BI (n - 1)))
+    Just DCS => if n == 0 then True else rigidConflict {ws = []} pArg (PrimVal EmptyFC (BI (n - 1)))
     _        => False
 rigidConflict (PrimVal _ (BI n)) val = natLitConflict n val
 rigidConflict (Ref _ (TyCon a) pn) (Ref _ (TyCon b) vn) = pn /= vn || a /= b
@@ -3114,7 +3114,7 @@ funcHead tm = case unwindApp (stripWrap tm) of
   _ => Nothing
 
 public export
-isPiTerm : Term vs -> Bool
+isPiTerm : {0 vs : Scope} -> Term vs -> Bool
 isPiTerm (Bind _ _ (Pi {}) _) = True
 isPiTerm _ = False
 
