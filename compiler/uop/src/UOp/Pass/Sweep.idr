@@ -2424,9 +2424,12 @@ findUniqueFn (x :: xs) (DFCons _ _) x Here rid eq with (x.fnId == rid) proof cmp
   _ | True  = Refl
   _ | False = absurd (trans (sym (rewrite eq in eqIdSelf rid)) cmp)
 findUniqueFn (x :: xs) (DFCons fresh rest) f (There el) rid eq =
-  let 0 neq : Not (x.fnId = f.fnId) = allElemGet fresh el
-      0 xNeq : Not (x.fnId = rid) = \h => neq (trans h (sym eq))
-      0 xFalse : (x.fnId == rid) = False = eqIdFalse x.fnId rid xNeq
+  let 0 neq : Not (x.fnId = f.fnId)
+      neq = allElemGet fresh el
+      0 xNeq : Not (x.fnId = rid)
+      xNeq = \h => neq (trans h (sym eq))
+      0 xFalse : (x.fnId == rid) = False
+      xFalse = eqIdFalse x.fnId rid xNeq
   in rewrite xFalse in findUniqueFn xs rest f el rid eq
 
 public export
@@ -2546,7 +2549,7 @@ elemAppendSplit {xs = _ :: _} (There el) = case elemAppendSplit el of
   (f2 : FnGraph ** (Elem f2 as, f2.fnId = rid, f2.params = f1.params, f2.retTy = f1.retTy,
                     FnModLaw (MkLinkedMod {plain} before lBefore) (MkLinkedMod {plain} after lAfter) f1 f2))
 coupledPlanRootIn CPNil _ el _ _ _ = absurd el
-coupledPlanRootIn (CPCons entry rest) f1 el rid idEq isRoot = case elemAppendSplit el of
+coupledPlanRootIn (CPCons {as} entry rest) f1 el rid idEq isRoot = case elemAppendSplit el of
   Right elR =>
     let (f2 ** (elA, eq2, ps2, rt2, law)) = coupledPlanRootIn rest f1 elR rid idEq isRoot
     in (f2 ** (elemAppendRight as elA, eq2, ps2, rt2, law))
@@ -2607,7 +2610,8 @@ export
 coupledStepObs rootsInBefore uniqBefore uniqAfter beforePart afterPart plan rid isRoot =
   let 0 (f1 ** f2 ** (hit1, hit2, _, _, el1, law)) =
         coupledStepRootMatch rootsInBefore uniqBefore uniqAfter beforePart afterPart plan rid isRoot
-  in rewrite hit1 in rewrite hit2 in fnModLawToRootObs el1 law
+  in rewrite hit1 in rewrite hit2 in
+     fnModLawToRootObs {m1 = MkLinkedMod {plain} before lBefore} {m2 = MkLinkedMod {plain} after lAfter} el1 law
 
 export
 0 coupledStepRootAbi :
