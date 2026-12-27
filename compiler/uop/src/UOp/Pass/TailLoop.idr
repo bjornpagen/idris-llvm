@@ -426,9 +426,6 @@ export
 receiptCheckedEdges : BoundedCycleReceipt m part -> List (FnId, UOpId)
 receiptCheckedEdges (MkBoundedCycleReceipt _ _ es) = es
 
-maxBudgetNat : Nat -> Nat -> Nat
-maxBudgetNat a b = if a >= b then a else b
-
 ||| Verify the bounded-cycle countdown invariant once over the actual graph.
 export
 verifyBoundedCycleST : (0 m : UIRModule) ->
@@ -484,7 +481,7 @@ verifyBoundedCycleST _ isRetainEdge fns callersOf part inside = do
           Just arg <- pure (last' nd.src) | Nothing => reject (CycleNonConstantBudget u v nd.nodeId)
           Just cNd <- lookupST cns arg | Nothing => reject (CycleNonConstantBudget u v nd.nodeId)
           case cNd.instr of
-            InstConst (CBits W32 Unsigned raw) => modifySTRef budgetRef (maxBudgetNat (cast (maskBits W32 raw)))
+            InstConst (CBits W32 Unsigned raw) => modifySTRef budgetRef (max (cast (maskBits W32 raw)))
             _ => reject (CycleNonConstantBudget u v nd.nodeId)))))
   Nothing <- readSTRef errRef | Just err => pure (Left err)
   rawBudget <- readSTRef budgetRef

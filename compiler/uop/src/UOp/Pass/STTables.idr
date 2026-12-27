@@ -282,9 +282,6 @@ writeIdTable (MkSTIdTable _ arr) i = writeSTArrayNat arr (slot i)
 export modifyIdTable : Key k => STIdTable k s a -> k -> (a -> a) -> ST s ()
 modifyIdTable (MkSTIdTable _ arr) i = modifySTArrayNat arr (slot i)
 
-foldIdTable : (acc -> Nat -> a -> acc) -> acc -> STIdTable Nat s a -> ST s acc
-foldIdTable f z (MkSTIdTable _ arr) = foldSTArray f z arr
-
 export fromPairsIdTable : Extent end k => end -> a -> List (k, a) -> ST s (STIdTable k s a)
 fromPairsIdTable end def kvs = do
   tbl <- newSTIdTable end def

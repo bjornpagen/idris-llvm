@@ -382,9 +382,6 @@ data Restored : (0 table : LayoutTable) -> Type where
   FromSlot : {0 table : LayoutTable} -> (load : UOpId) -> (0 field : Spill table) ->
              (0 loan : slotMode field.role = Borrow) -> Restored table
 
-restoredId : {0 table : LayoutTable} -> Restored table -> UOpId
-restoredId (FromSlot load _ _) = load
-
 restorePin : {0 table : LayoutTable} -> (slot : Spill table) -> UOpId -> Maybe (Restored table)
 restorePin (Save src off ty Pinned aligned) load =
   Just (FromSlot load (Save src off ty Pinned aligned) Refl)
@@ -416,7 +413,7 @@ record FrameGrant (0 table : LayoutTable) where
 export
 resumeAt : {0 table : LayoutTable} -> UOpId -> List (Restored table) -> List (FrameGrant table) -> List (FrameGrant table)
 resumeAt _ [] grants = grants
-resumeAt u pins grants = HeldAt u (map restoredId pins) Nothing :: grants
+resumeAt u pins grants = HeldAt u (map (\(FromSlot load _ _) => load) pins) Nothing :: grants
 
 export
 terminalGrant : {0 table : LayoutTable} -> FrameGrant table -> (UOpId, List UOpId)

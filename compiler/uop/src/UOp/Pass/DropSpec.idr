@@ -64,11 +64,8 @@ nodeAtST st = lookupNodeST st.arena
 -- IDs are never recycled. Removing a consumer retires all its edges
 -- with a single node-table deletion. Compact a reverse row when read,
 -- instead of copying a high-fanout row after every single removal.
-liveRow : Key k => STMap k s a -> STMap k s (List k) -> k -> ST s (List k)
-liveRow nodes rows at = lookupNatMapOr rows at [] >>= filterListST (containsST nodes)
-
 export usersOfST : EditST s -> UOpId -> ST s (List UOpId)
-usersOfST st = liveRow st.arena.nodeMap st.users
+usersOfST st at = lookupNatMapOr st.users at [] >>= filterListST (containsST st.arena.nodeMap)
 
 export regionAtST : EditST s -> RegionId -> ST s (Maybe RegionNode)
 regionAtST st = lookupRegionST st.arena
@@ -77,9 +74,6 @@ regionAtST st = lookupRegionST st.arena
 unlinkSlot : Id space -> Maybe (List (Id space)) -> Maybe (List (Id space))
 unlinkSlot _ Nothing = Nothing
 unlinkSlot u (Just xs) = Just (filter (\x => not (x == u)) xs)
-
-removeUses : EditST s -> UOpNode -> ST s ()
-removeUses st n = forEachST n.src (\v => modifyST st.users v (unlinkSlot n.nodeId))
 
 -- Both field discovery and cross-arm cloning read exactly the relevant
 -- home rows. Moving a node changes the row even with unchanged operands.
@@ -98,7 +92,7 @@ insertNode st n = do
 public export putNodeST : EditST s -> UOpNode -> ST s ()
 putNodeST st nd = do
   Just old <- lookupNodeST st.arena nd.nodeId | Nothing => insertNode st nd
-  unlessST (old.src == nd.src) (do removeUses st old; indexReaders st.users nd)
+  unlessST (old.src == nd.src) (do forEachST old.src (\v => modifyST st.users v (unlinkSlot old.nodeId)); indexReaders st.users nd)
   storeNode st (Just old.home) nd
 
 public export

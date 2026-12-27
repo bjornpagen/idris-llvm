@@ -104,9 +104,6 @@ instruction : Body -> UOpId -> Check (UOpNode, Nat)
 instruction b u = maybe (Left (ErrUnverifiedCredit u CFMissingDestinationInstr)) Right
                         (denseLookup u b.nodes)
 
-expectedPayloadTy : Body -> Ty
-expectedPayloadTy b = fromMaybe b.graph.retTy (b.handoff >>= (.expectedRet))
-
 step : Body -> Bool -> Progress -> UOpId -> Check Progress
 step b active state u = do
   (n, uses) <- instruction b u
@@ -126,7 +123,7 @@ step b active state u = do
           if prim__and_Bits64 keep m == 0 then Right (s, k, m) else badOpen
         _ => badOpen
       THolePtr payload <- pure n.ty | _ => invalid
-      if c == cell.nodeId && uses == 1 && payload == expectedPayloadTy b &&
+      if c == cell.nodeId && uses == 1 && payload == fromMaybe b.graph.retTy (b.handoff >>= (.expectedRet)) &&
          cell.ty == TSum sid && destinationMask b.layouts sid cid i payload == Just mask
         then Right (Open cell u cell.src) else invalid
     (_, InstHole HoleFill, [h, v]) => do

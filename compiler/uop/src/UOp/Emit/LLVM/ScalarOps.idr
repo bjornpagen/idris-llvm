@@ -292,9 +292,6 @@ findPos p = go 0
 findInlineSlotPos : Nat -> List (Nat, Ty) -> Maybe Nat
 findInlineSlotPos target = findPos (\(li, _) => li == target)
 
-findBitSlot : Nat -> List (Nat, Ty, Nat, Nat) -> Maybe (Nat, Nat)
-findBitSlot target = map (\(_, _, off, fbw) => (off, fbw)) . find (\(li, _, _, _) => li == target)
-
 withSum : EmitCtx s -> Nat -> (SumLayoutInfo -> ST s LlvmVal) -> ST s LlvmVal
 withSum ctx sid k = maybe (failEmitVal ctx (ErrOpenType (TSum sid))) k (findSum sid ctx.mod.layouts)
 
@@ -314,8 +311,8 @@ emitField ctx nd sid cid fidx cell = withSum ctx sid $ \si => withLlvmTyVal ctx 
             emitCastInst ctx "trunc" unshifted dstTy
           else pure unitVal
         SLBitPacked slots pw _ =>
-          case findBitSlot fidx slots of
-            Just (off, fbw) => do
+          case find (\(li, _, _, _) => li == fidx) slots of
+            Just (_, _, off, fbw) => do
               let bw = widthBits pw
               shifted <- if off == 0 then pure cell
                          else emitBinOp ctx "lshr" cell (mkConstInt bw (cast off))

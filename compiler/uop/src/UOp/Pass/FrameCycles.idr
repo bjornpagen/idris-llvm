@@ -92,9 +92,6 @@ data FrameSlot : (0 table : LayoutTable) -> (0 sigs : Callees) -> Type where
 install : {0 table : LayoutTable} -> {0 sigs : Callees} -> STMap FnId s (FrameSlot table sigs) -> Fragment table -> ST s ()
 install fns row = insertST fns row.graph.fnId (Generated row)
 
-retDispName : Nat -> Nat -> String
-retDispName sccId rtIdx = "__idr_ret_s" ++ show sccId ++ "_r" ++ show rtIdx
-
 Entry : {0 table : LayoutTable} -> FnId -> ResultFrame table -> Type
 Entry dispatcher reply = Subset (SccMember table) (\m => (m.dispatcher = dispatcher, m.result = reply))
 
@@ -130,7 +127,7 @@ ensureResultST sccId next layouts vec index ty = do
     Nothing => do
       let Just result = sentinel layouts ty | Nothing => pure Nothing
       n <- lenSTVec vec
-      let row = Returns !(allotST next) (retDispName sccId n) result !(newSTRef []) !(newSTRef [])
+      let row = Returns !(allotST next) ("__idr_ret_s" ++ show sccId ++ "_r" ++ show n) result !(newSTRef []) !(newSTRef [])
       _ <- pushSTVec vec row
       writeSTRef index (SM.insert key (row :: rows) known)
       pure (Just row)

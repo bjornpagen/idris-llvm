@@ -64,9 +64,6 @@ closedSumsST dependencies env fns = do
 
 -- Only a fresh constructor can become static. A reference to a static
 -- literal by itself does not require a worklist.
-canPromote : FnGraph -> Bool
-canPromote fg = any (\n => case n.instr of InstCon _ _ FreshCell => True; _ => False) fg.nodes
-
 promoteFnST : (Nat -> ST s Bool) -> STRef s Nat -> FnGraph -> ST s (Maybe (List UOpNode))
 promoteFnST eligible totalCells fg = do
     let nCap = definitionCapacity fg
@@ -137,7 +134,7 @@ runStaticPromotion {imports} src job linked = takeInput job (\(Given input) => d
           eligible <- closedSumsST {s} promotionDependencies (moduleTypeEnvOf input) input.fns
           tally <- newSTRef (the Nat 0)
           anyEd <- newSTRef False
-          fs <- mapListST (\fg => if not (canPromote fg) then pure fg else do
+          fs <- mapListST (\fg => if not (any (\n => case n.instr of InstCon _ _ FreshCell => True; _ => False) fg.nodes) then pure fg else do
               Just ns <- promoteFnST eligible tally fg | Nothing => pure fg
               writeSTRef anyEd True
               pure ({ nodes := ns } fg)) input.fns
