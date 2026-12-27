@@ -2,6 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module UOp.Pass.Sweep
 
+import Control.WellFounded
 import Data.DPair
 import Data.List
 import Data.List.Elem
@@ -921,9 +922,9 @@ project plain (MkFnGraph fn name TBool r [con,field,ret]
   pure (issue sid cid ids homes tags apart ok box read give)
   where
     issue : {0 home : RegionId} -> (sid, cid : Nat) ->
-            (0 ids : [i,j,z,first,second,p,q] = [u,v,t,x,y,u,v]) ->
-            (0 homes : [home,h,k,l] = [r,r,r,r]) ->
-            (0 tags : [s,s',c] = [sid,sid,cid]) ->
+            (0 ids : the (List UOpId) [i,j,z,first,second,p,q] = [u,v,t,x,y,u,v]) ->
+            (0 homes : the (List RegionId) [home,h,k,l] = [r,r,r,r]) ->
+            (0 tags : the (List Nat) [s,s',c] = [sid,sid,cid]) ->
             (0 apart : Data.List.nub [x,y,u,v,t] = [x,y,u,v,t]) ->
             (0 ok : elem sid plain = True) ->
             (0 box : readNode i (TSum sid) h [first,second] (InstCon s cid FreshCell) = Right con) ->
@@ -939,7 +940,7 @@ project plain (MkFnGraph fn name TBool r [con,field,ret]
             rewrite bEq in rewrite rEq in rewrite gEq in headSteps sid cid r x y u v t
       in Used (MkFnGraph fn name TBool r [(mkTermNode t r [x] InstReturn).node]
                 [MkRegionNode r Nothing RgnFnBody [MkBlockArg x TBool a,MkBlockArg y TBool b] [] [] t])
-              (Head {fn} {name} {a} {b} Refl apart ok box read give
+              (Head {fn} {name} Refl apart ok box read give
                     (cong (.nodeId) bEq) (cong (.nodeId) rEq) (cong (.nodeId) gEq) steps)
 project _ _ = Nothing
 
@@ -1183,20 +1184,33 @@ finishPullRound : {0 plain : List Nat} -> (fg0 : FnGraph) ->
                   (tbl : PullEditTable) ->
                   PullRoundResult plain fg0
 finishPullRound {plain} fg0 fusable ne tbl =
-  let after = pullApplyGraph tbl fg0 in
-  case checkValidPullTableAt fg0 (map (.cand) fusable) tbl after Refl of
-       Left err => FuseStepFailed err
-       Right (Element () valid) => case sameSignatureDec after fg0 of
-         No _ => FuseStepFailed (ErrPullSignatureChanged fg0.fnId)
-         Yes sigEq => case isLTE (S (countBuilds after)) (countBuilds fg0) of
-           No _ => FuseStepFailed (ErrPullNoDecrease (countBuilds after) (countBuilds fg0))
-           Yes ltProof =>
-             let fusedCnt = length fusable
-                 remCnt = countRemovedNodes tbl fg0
-                 deltas = MkEditDeltas remCnt 0 0 0 fusedCnt 0 fusedCnt 0 0
-                 0 cands = toCandAll {fg0} fusable
-                 0 rule = PullStep {plain} {before = fg0} {tbl} sigEq cands (nonEmptyMap ne) valid (allPullLaws (map (.cand) fusable)) ltProof
-             in FusedPullStep after rule fusedCnt deltas ltProof
+  go (pullApplyGraph tbl fg0) Refl
+  where
+    mkRes : (after : FnGraph) -> {0 g : FnGraph} -> (0 eq : after = g) ->
+            {0 grp : Group fg0 g} ->
+            (0 rule : Rule Nothing PhPostDefunc plain fg0 g grp) ->
+            (fusedCnt : Nat) -> (deltas : EditDeltas) ->
+            (0 lt : LT (countBuilds g) (countBuilds fg0)) ->
+            PullRoundResult plain fg0
+    mkRes after Refl rule fc d lt = FusedPullStep after rule fc d lt
+
+    go : (after : FnGraph) -> (0 eqAfter : after = pullApplyGraph tbl fg0) -> PullRoundResult plain fg0
+    go after eqAfter =
+      case checkValidPullTableAt fg0 (map (.cand) fusable) tbl after eqAfter of
+           Left err => FuseStepFailed err
+           Right (Element () valid) => case sameSignatureDec after fg0 of
+             No _ => FuseStepFailed (ErrPullSignatureChanged fg0.fnId)
+             Yes sigEq => case isLTE (S (countBuilds after)) (countBuilds fg0) of
+               No _ => FuseStepFailed (ErrPullNoDecrease (countBuilds after) (countBuilds fg0))
+               Yes ltProof =>
+                 let fusedCnt = length fusable
+                     remCnt = countRemovedNodes tbl fg0
+                     deltas = MkEditDeltas remCnt 0 0 0 fusedCnt 0 fusedCnt 0 0
+                     0 cands = toCandAll {fg0} fusable
+                     0 sigP = replace {p = \g => graphSignature g = graphSignature fg0} eqAfter sigEq
+                     0 ltP = replace {p = \g => LT (countBuilds g) (countBuilds fg0)} eqAfter ltProof
+                     0 rule = PullStep {plain} {before = fg0} {tbl} sigP cands (nonEmptyMap ne) valid (allPullLaws (map (.cand) fusable)) ltP
+                 in mkRes after eqAfter rule fusedCnt deltas ltP
 
 export
 fusePullRoundST : {0 plain : List Nat} -> (fg0 : FnGraph) -> ST s (PullRoundResult plain fg0)
@@ -1602,8 +1616,8 @@ noArrayWork m linked idle = NoPulls linked idle
 
 export
 0 completeArrays : {0 src : SourceGraph hw imports} -> {0 before, after : UIRModule} ->
-                   Revision src Nothing Nothing PhPostDefunc PhPostDefunc before after ->
-                   ArrayPhaseComplete after ->
+                   (0 _ : Revision src Nothing Nothing PhPostDefunc PhPostDefunc before after) ->
+                   (0 _ : ArrayPhaseComplete after) ->
                    Revision src Nothing Nothing PhPostDefunc PhPostArrays before after
 completeArrays = CompleteArrays
 
@@ -1626,7 +1640,7 @@ export
 unchanged = Still
 
 export
-0 compose : Revision src pl0 pl1 p q x y -> Revision src pl1 pl2 q r y z -> Revision src pl0 pl2 p r x z
+0 compose : (0 _ : Revision src pl0 pl1 p q x y) -> (0 _ : Revision src pl1 pl2 q r y z) -> Revision src pl0 pl2 p r x z
 compose = Chain
 
 export
@@ -1653,18 +1667,18 @@ sweep : {0 stable, task : FnGraph -> Type} -> (0 src : SourceGraph hw imports) -
         (decide : (f : FnGraph) -> ST s (Verdict (stable f) (task f))) ->
         (worker : (f : FnGraph) -> task f -> ST s (Edit place p (plainAt place hw input) f)) ->
         (changed : FnId -> ST s ()) -> ST s (Completed src place p input)
-sweep {hw} {stable} {task} src place p input linked decide worker changed = walk False input.fns [] Begin (\_ => Refl)
+sweep {hw} {stable} {task} src place p input linked decide worker changed = walk False input.fns [] Begin
   where
     walk : (dirty : Bool) -> (fs, acc : List FnGraph) ->
            (0 trace : Sweep place p (plainAt place hw input) stable task input.fns fs acc) ->
-           (0 same : dirty = False -> reverseOnto acc fs = input.fns) -> ST s (Completed src place p input)
-    walk False [] _ _ _ = pure (Closed input (Still linked))
-    walk True [] acc trace _ = pure (Closed (MkUIRModule input.roots input.nextFn input.sums input.closures (reverse acc)) (Bodies linked trace))
-    walk dirty (f :: fs) acc trace same = decide f >>= \case
-      Reuse why => walk dirty fs (f :: acc) (Kept trace (Reuse why)) same
+           ST s (Completed src place p input)
+    walk False [] _ _ = pure (Closed input (Still linked))
+    walk True [] acc trace = pure (Closed (MkUIRModule input.roots input.nextFn input.sums input.closures (reverse acc)) (Bodies linked trace))
+    walk dirty (f :: fs) acc trace = decide f >>= \case
+      Reuse why => walk dirty fs (f :: acc) (Kept trace (Reuse why))
       Run job => worker f job >>= \case
-        Same => walk dirty fs (f :: acc) (Kept trace (Run job)) same
-        Used g rule => changed f.fnId >> walk True fs (g :: acc) (Changed trace job rule) (\eq => absurd eq)
+        Same => walk dirty fs (f :: acc) (Kept trace (Run job))
+        Used g rule => changed f.fnId >> walk True fs (g :: acc) (Changed trace job rule)
 
 -- ---------------------------------------------------------------------------
 -- 8. Array-phase completion sweep (returns generic `r` -> 0 extra graph exports!)
@@ -1712,30 +1726,36 @@ sweepArraysST {hw} src input linked worker = walk input.fns [] [] Begin []
            (0 doneAcc : All (\fg => (ms : List UOpId ** (Elem (fg.fnId, ms) mutsAcc, FnArrayComplete fg ms))) acc) ->
            ST s (Either PullLookupError (CompletedArrays src input))
     walk [] acc mutsAcc trace doneAcc =
-      let outFns = reverse acc
-          outMod = MkUIRModule input.roots input.nextFn input.sums input.closures outFns
-          0 prev : Revision src Nothing Nothing PhPostDefunc PhPostDefunc input outMod
-          prev = Bodies linked trace
-          0 doneOut : All (\fg => (ms : List UOpId ** (Elem (fg.fnId, ms) mutsAcc, FnArrayComplete fg ms))) outFns
-          doneOut = revAll doneAcc []
-          0 complete : ArrayPhaseComplete outMod
-          complete = MkArrayPhaseComplete mutsAcc doneOut
-      in pure (Right (ClosedArrays outMod (CompleteArrays prev complete)))
+      finish (reverse acc) Refl
       where
         0 revAll : All p xs -> All p ys -> All p (reverseOnto ys xs)
         revAll [] ys = ys
         revAll (px :: pxs) ys = revAll pxs (px :: ys)
+
+        finish : (outFns : List FnGraph) -> (0 eqFns : outFns = reverse acc) ->
+                 ST s (Either PullLookupError (CompletedArrays src input))
+        finish outFns eqFns =
+          let 0 prev : Revision src Nothing Nothing PhPostDefunc PhPostDefunc input
+                         (MkUIRModule input.roots input.nextFn input.sums input.closures outFns)
+              prev = replace {p = \fs => Revision src Nothing Nothing PhPostDefunc PhPostDefunc input
+                                           (MkUIRModule input.roots input.nextFn input.sums input.closures fs)}
+                             (sym eqFns) (Bodies linked trace)
+              0 doneOut : All (\fg => (ms : List UOpId ** (Elem (fg.fnId, ms) mutsAcc, FnArrayComplete fg ms))) outFns
+              doneOut = replace {p = All (\fg => (ms : List UOpId ** (Elem (fg.fnId, ms) mutsAcc, FnArrayComplete fg ms)))}
+                                (sym eqFns) (revAll doneAcc [])
+              0 complete : ArrayPhaseComplete (MkUIRModule input.roots input.nextFn input.sums input.closures outFns)
+              complete = MkArrayPhaseComplete mutsAcc doneOut
+          in pure (Right (ClosedArrays (MkUIRModule input.roots input.nextFn input.sums input.closures outFns)
+                                       (CompleteArrays prev complete)))
     walk (f :: fs) acc mutsAcc trace doneAcc = do
       Right res <- worker f | Left err => pure (Left err)
       case res of
         FnDoneSame muts ok =>
-          let muts' = (f.fnId, muts) :: mutsAcc
-              0 done' = (muts ** (Here, ok)) :: mapAllThere doneAcc
-          in walk fs (f :: acc) muts' (Kept trace (Run ())) done'
+          walk fs (f :: acc) ((f.fnId, muts) :: mutsAcc) (Kept trace (Run ()))
+               ((muts ** (Here, ok)) :: mapAllThere doneAcc)
         FnDoneEdit g rule muts ok =>
-          let muts' = (g.fnId, muts) :: mutsAcc
-              0 done' = (muts ** (Here, ok)) :: mapAllThere doneAcc
-          in walk fs (g :: acc) muts' (Changed trace () rule) done'
+          walk fs (g :: acc) ((g.fnId, muts) :: mutsAcc) (Changed trace () rule)
+               ((muts ** (Here, ok)) :: mapAllThere doneAcc)
       where
         0 mapAllThere : {0 hd : (FnId, List UOpId)} ->
                         All (\fg => (ms : List UOpId ** (Elem (fg.fnId, ms) mutsAcc, FnArrayComplete fg ms))) xs ->
