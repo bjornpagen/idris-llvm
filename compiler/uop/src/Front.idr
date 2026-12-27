@@ -808,28 +808,28 @@ decEqRowExtent (FixedRows m) (FixedRows n) = case decEq m n of
 decEqRowExtent ArgumentRows  (FixedRows _) = No (\case Refl impossible)
 decEqRowExtent (FixedRows _) ArgumentRows  = No (\case Refl impossible)
 
+densePrecCode : DensePrec -> Bits8
+densePrecCode PrecF32             = 0
+densePrecCode PrecF16F32          = 1
+densePrecCode PrecF16             = 2
+densePrecCode PrecBF16F32         = 3
+densePrecCode PrecBF16ViaF16F32   = 4
+densePrecCode PrecF16F32CastF16   = 5
+densePrecCode PrecBF16F32CastBF16 = 6
+
+0 densePrecInj : (0 x, y : DensePrec) -> densePrecCode x = densePrecCode y -> x = y
+densePrecInj PrecF32             PrecF32             Refl = Refl
+densePrecInj PrecF16F32          PrecF16F32          Refl = Refl
+densePrecInj PrecF16             PrecF16             Refl = Refl
+densePrecInj PrecBF16F32         PrecBF16F32         Refl = Refl
+densePrecInj PrecBF16ViaF16F32   PrecBF16ViaF16F32   Refl = Refl
+densePrecInj PrecF16F32CastF16   PrecF16F32CastF16   Refl = Refl
+densePrecInj PrecBF16F32CastBF16 PrecBF16F32CastBF16 Refl = Refl
+
 decEqDensePrec : (a, b : DensePrec) -> Dec (a = b)
 decEqDensePrec a b = case decEq (densePrecCode a) (densePrecCode b) of
   Yes eq => Yes (densePrecInj a b eq)
   No h   => No (\eq => h (cong densePrecCode eq))
-  where
-    densePrecCode : DensePrec -> Bits8
-    densePrecCode PrecF32             = 0
-    densePrecCode PrecF16F32          = 1
-    densePrecCode PrecF16             = 2
-    densePrecCode PrecBF16F32         = 3
-    densePrecCode PrecBF16ViaF16F32   = 4
-    densePrecCode PrecF16F32CastF16   = 5
-    densePrecCode PrecBF16F32CastBF16 = 6
-
-    0 densePrecInj : (0 x, y : DensePrec) -> densePrecCode x = densePrecCode y -> x = y
-    densePrecInj PrecF32             PrecF32             Refl = Refl
-    densePrecInj PrecF16F32          PrecF16F32          Refl = Refl
-    densePrecInj PrecF16             PrecF16             Refl = Refl
-    densePrecInj PrecBF16F32         PrecBF16F32         Refl = Refl
-    densePrecInj PrecBF16ViaF16F32   PrecBF16ViaF16F32   Refl = Refl
-    densePrecInj PrecF16F32CastF16   PrecF16F32CastF16   Refl = Refl
-    densePrecInj PrecBF16F32CastBF16 PrecBF16F32CastBF16 Refl = Refl
 
 decEqRhsLayout : (a, b : RhsLayout) -> Dec (a = b)
 decEqRhsLayout RhsNormal     RhsNormal     = Yes Refl
@@ -934,18 +934,18 @@ decEqCpuRequest (CPUMatrix m1 n1) (CPUMatrix m2 n2) = case dec2 (decEq m1 m2) (d
 decEqCpuRequest CPUArray        (CPUMatrix _ _) = No (\case Refl impossible)
 decEqCpuRequest (CPUMatrix _ _) CPUArray        = No (\case Refl impossible)
 
+0 tileKindInj : (0 x, y : ContractionTileKind) -> tileKindCode x = tileKindCode y -> x = y
+tileKindInj TileScalarExact      TileScalarExact      Refl = Refl
+tileKindInj TileSimdgroupMma     TileSimdgroupMma     Refl = Refl
+tileKindInj TileMetal4Coop       TileMetal4Coop       Refl = Refl
+tileKindInj TileAmpereMma        TileAmpereMma        Refl = Refl
+tileKindInj TileBlackwellTcgen05 TileBlackwellTcgen05 Refl = Refl
+tileKindInj TileCpuRegBlock      TileCpuRegBlock      Refl = Refl
+
 decEqTileKind : (a, b : ContractionTileKind) -> Dec (a = b)
 decEqTileKind a b = case decEq (tileKindCode a) (tileKindCode b) of
   Yes eq => Yes (tileKindInj a b eq)
   No h   => No (\eq => h (cong tileKindCode eq))
-  where
-    0 tileKindInj : (0 x, y : ContractionTileKind) -> tileKindCode x = tileKindCode y -> x = y
-    tileKindInj TileScalarExact      TileScalarExact      Refl = Refl
-    tileKindInj TileSimdgroupMma     TileSimdgroupMma     Refl = Refl
-    tileKindInj TileMetal4Coop       TileMetal4Coop       Refl = Refl
-    tileKindInj TileAmpereMma        TileAmpereMma        Refl = Refl
-    tileKindInj TileBlackwellTcgen05 TileBlackwellTcgen05 Refl = Refl
-    tileKindInj TileCpuRegBlock      TileCpuRegBlock      Refl = Refl
 
 decEqContractionSchedule : (a, b : ContractionSchedule) -> Dec (a = b)
 decEqContractionSchedule
@@ -1300,7 +1300,7 @@ namespace Lower
     ck <- mapFst (ErrInternal path . Unadmitted . ErrKernelOrigin . show) (constructClaimed spec)
     Because orderOk <- checkTrue (kernelOrderMatchesSpec spec ord)
       (ErrInternal path (Unadmitted (ErrKernelOrigin "kernel order disagrees with construction contract")))
-    let 0 gdTypeOk : checkKernelDeclType env gd.type = True
+    let 0 gdTypeOk : (checkKernelDeclType env gd.type = True)
         gdTypeOk = rewrite sym (declarationDefEq owner) in typeOk
         0 occ : DeclOccurrence world gd Scope.empty rhs
         occ = declOccurrence owner pm raw (rewrite leafEq in HereTree) HereTerm
@@ -1335,7 +1335,7 @@ namespace Lower
                KernelOrigin world gd owner (kernelSiteOf owner) spec ord)))
       go (PMDef meta [] source) defEq = do
         Element rawTree raw <- readTreeOf source
-        let 0 pm : gd.definition = PMDef meta [] source
+        let 0 pm : (gd.definition = PMDef meta [] source)
             pm = trans (cong (.definition) (sym (declarationDefEq owner))) defEq
         pure (deriveKernelOriginFromTree world env owner pm rawTree raw path)
       go _ _ = pure (Left (ErrInternal path (Unadmitted (ErrKernelOrigin "kernel declaration must be a nullary pattern-matching definition"))))
