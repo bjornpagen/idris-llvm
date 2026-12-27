@@ -685,7 +685,7 @@ promoNestedAfterMod = MkUIRModule (splitFnId ::: []) (widen emptyBound splitFnId
 0 promoNestedSumsOk : ClosedPromoSums SweepClients.promoNestedMod SweepClients.promoAllowed
 promoNestedSumsOk =
   MkClosedPromoSums
-    [(promoSums ** [0, 0] ** (Here, Refl, [Refl, Refl]))]
+    [([[clientI64], [clientI64, TSum 0]] ** [0] ** (Here, Refl, [Refl]))]
     [\_ => [[]]]
 
 0 promoNestedFnOk : FnPromoProof SweepClients.promoAllowed SweepClients.promoNestedFn SweepClients.promoNestedAfter
@@ -699,9 +699,9 @@ promoNestedFnOk =
         (Cons2 (PromoFreshToStatic 0 0 Refl Refl Refl Refl)
           (Cons2 (PromoFreshToStatic 0 1 Refl Refl Refl Refl)
             (Cons2 (PromoUnchanged Refl) Nil2)))))
-    (PromoOrderCons promoInF (There (There Here)) Refl 0 0 Refl Refl
+    (PromoOrderCons (\el => absurd el) promoInF (There (There Here)) Refl 0 0 Refl Refl
       [DepImmortal promoC1 Here Refl Refl]
-      (PromoOrderCons promoOutF (There (There (There Here))) Refl 0 1 Refl Refl
+      (PromoOrderCons (\case Here impossible) promoOutF (There (There (There Here))) Refl 0 1 Refl Refl
         [DepImmortal promoC2 (There Here) Refl Refl, DepEarlier Here]
         PromoOrderNil))
     (promotedMapCovers [u9Id, u10Id])
@@ -718,8 +718,8 @@ promoNestedRevisionOk src lBefore lAfter =
     (Cons2 promoNestedFnOk Nil2)
 
 0 promoNestedEvalMatches :
-  let (vF, hF) = Sweep.nestedFreshOuter
-      (vS, hS) = Sweep.nestedStaticOuter
+  let (vF, hF) = UOp.Proofs.Pass.Sweep.nestedFreshOuter
+      (vS, hS) = UOp.Proofs.Pass.Sweep.nestedStaticOuter
       aOut = the (Addr Cells) (At 2)
       aIn  = the (Addr Cells) (At 1)
   in ( vF = VCell aOut
@@ -751,12 +751,12 @@ promoDynArgFn =
 
 0 promoDynArgRejected :
   ClosedPromoOrder SweepClients.promoAllowed SweepClients.promoDynArgFn [] [SweepClients.u9Id] -> Void
-promoDynArgRejected (PromoOrderCons _ Here Refl _ _ _ _ [DepEarlier el] _) = absurd el
-promoDynArgRejected (PromoOrderCons _ Here Refl _ _ _ _ [DepImmortal _ Here idEq _] _) = absurd idEq
-promoDynArgRejected (PromoOrderCons _ Here Refl _ _ _ _ [DepImmortal _ (There Here) idEq _] _) = absurd idEq
-promoDynArgRejected (PromoOrderCons _ Here Refl _ _ _ _ [DepImmortal _ (There (There p)) _ _] _) = absurd p
-promoDynArgRejected (PromoOrderCons _ (There Here) idEq _ _ _ _ _ _) = absurd idEq
-promoDynArgRejected (PromoOrderCons _ (There (There p)) _ _ _ _ _ _ _) = absurd p
+promoDynArgRejected (PromoOrderCons _ _ Here Refl _ _ _ _ [DepEarlier el] _) = absurd el
+promoDynArgRejected (PromoOrderCons _ _ Here Refl _ _ _ _ [DepImmortal _ Here idEq _] _) = absurd idEq
+promoDynArgRejected (PromoOrderCons _ _ Here Refl _ _ _ _ [DepImmortal _ (There Here) idEq _] _) = absurd idEq
+promoDynArgRejected (PromoOrderCons _ _ Here Refl _ _ _ _ [DepImmortal _ (There (There p)) _ _] _) = absurd p
+promoDynArgRejected (PromoOrderCons _ _ (There Here) idEq _ _ _ _ _ _) = absurd idEq
+promoDynArgRejected (PromoOrderCons _ _ (There (There p)) _ _ _ _ _ _ _) = absurd p
 
 -- Negative #1b: dynamic InstAlu field rejected
 public export
@@ -774,16 +774,16 @@ promoDynAluFn =
 
 0 promoDynAluRejected :
   ClosedPromoOrder SweepClients.promoAllowed SweepClients.promoDynAluFn [] [SweepClients.u10Id] -> Void
-promoDynAluRejected (PromoOrderCons _ Here idEq _ _ _ _ _ _) = absurd idEq
-promoDynAluRejected (PromoOrderCons _ (There Here) idEq _ _ _ _ _ _) = absurd idEq
-promoDynAluRejected (PromoOrderCons _ (There (There Here)) Refl _ _ _ _ [DepEarlier el] _) = absurd el
-promoDynAluRejected (PromoOrderCons _ (There (There Here)) Refl _ _ _ _ [DepImmortal _ Here idEq _] _) = absurd idEq
-promoDynAluRejected (PromoOrderCons _ (There (There Here)) Refl _ _ _ _ [DepImmortal _ (There Here) _ imm] _) = absurd imm
-promoDynAluRejected (PromoOrderCons _ (There (There Here)) Refl _ _ _ _ [DepImmortal _ (There (There Here)) idEq _] _) = absurd idEq
-promoDynAluRejected (PromoOrderCons _ (There (There Here)) Refl _ _ _ _ [DepImmortal _ (There (There (There Here))) idEq _] _) = absurd idEq
-promoDynAluRejected (PromoOrderCons _ (There (There Here)) Refl _ _ _ _ [DepImmortal _ (There (There (There (There p)))) _ _] _) = absurd p
-promoDynAluRejected (PromoOrderCons _ (There (There (There Here))) idEq _ _ _ _ _ _) = absurd idEq
-promoDynAluRejected (PromoOrderCons _ (There (There (There (There p)))) _ _ _ _ _ _ _) = absurd p
+promoDynAluRejected (PromoOrderCons _ _ Here idEq _ _ _ _ _ _) = absurd idEq
+promoDynAluRejected (PromoOrderCons _ _ (There Here) idEq _ _ _ _ _ _) = absurd idEq
+promoDynAluRejected (PromoOrderCons _ _ (There (There Here)) Refl _ _ _ _ [DepEarlier el] _) = absurd el
+promoDynAluRejected (PromoOrderCons _ _ (There (There Here)) Refl _ _ _ _ [DepImmortal _ Here idEq _] _) = absurd idEq
+promoDynAluRejected (PromoOrderCons _ _ (There (There Here)) Refl _ _ _ _ [DepImmortal _ (There Here) _ imm] _) = absurd imm
+promoDynAluRejected (PromoOrderCons _ _ (There (There Here)) Refl _ _ _ _ [DepImmortal _ (There (There Here)) idEq _] _) = absurd idEq
+promoDynAluRejected (PromoOrderCons _ _ (There (There Here)) Refl _ _ _ _ [DepImmortal _ (There (There (There Here))) idEq _] _) = absurd idEq
+promoDynAluRejected (PromoOrderCons _ _ (There (There Here)) Refl _ _ _ _ [DepImmortal _ (There (There (There (There p)))) _ _] _) = absurd p
+promoDynAluRejected (PromoOrderCons _ _ (There (There (There Here))) idEq _ _ _ _ _ _) = absurd idEq
+promoDynAluRejected (PromoOrderCons _ _ (There (There (There (There p)))) _ _ _ _ _ _ _) = absurd p
 
 -- Negative #2: changed constructor tag rejected (`cid 0 -> cid 1`)
 0 promoChangedTagRejected :
@@ -807,12 +807,17 @@ promoSelfCycleFn =
 
 0 promoSelfCycleRejected :
   ClosedPromoOrder SweepClients.promoAllowed SweepClients.promoSelfCycleFn [] [SweepClients.u9Id] -> Void
-promoSelfCycleRejected (PromoOrderCons _ Here Refl _ _ _ _ [DepEarlier el] _) = absurd el
-promoSelfCycleRejected (PromoOrderCons _ Here Refl _ _ _ _ [DepImmortal _ Here Refl imm] _) = absurd imm
-promoSelfCycleRejected (PromoOrderCons _ Here Refl _ _ _ _ [DepImmortal _ (There Here) idEq _] _) = absurd idEq
-promoSelfCycleRejected (PromoOrderCons _ Here Refl _ _ _ _ [DepImmortal _ (There (There p)) _ _] _) = absurd p
-promoSelfCycleRejected (PromoOrderCons _ (There Here) idEq _ _ _ _ _ _) = absurd idEq
-promoSelfCycleRejected (PromoOrderCons _ (There (There p)) _ _ _ _ _ _ _) = absurd p
+promoSelfCycleRejected (PromoOrderCons _ _ Here Refl _ _ _ _ [DepEarlier el] _) = absurd el
+promoSelfCycleRejected (PromoOrderCons _ _ Here Refl _ _ _ _ [DepImmortal _ Here Refl imm] _) = absurd imm
+promoSelfCycleRejected (PromoOrderCons _ _ Here Refl _ _ _ _ [DepImmortal _ (There Here) idEq _] _) = absurd idEq
+promoSelfCycleRejected (PromoOrderCons _ _ Here Refl _ _ _ _ [DepImmortal _ (There (There p)) _ _] _) = absurd p
+promoSelfCycleRejected (PromoOrderCons _ _ (There Here) idEq _ _ _ _ _ _) = absurd idEq
+promoSelfCycleRejected (PromoOrderCons _ _ (There (There p)) _ _ _ _ _ _ _) = absurd p
+
+-- Negative #3b: duplicate ID in promotion order rejected (A6 `notSeen` obligation)
+0 promoDuplicateOrderRejected :
+  ClosedPromoOrder SweepClients.promoAllowed SweepClients.promoNestedFn [] [SweepClients.u9Id, SweepClients.u9Id] -> Void
+promoDuplicateOrderRejected (PromoOrderCons _ _ _ _ _ _ _ _ _ (PromoOrderCons notSeen _ _ _ _ _ _ _ _ _)) = notSeen Here
 
 -- Negative #4: unique caller (non-identity) rejected
 public export
@@ -837,7 +842,7 @@ promoUniqueCallerMod =
 promoUniqueCallerRejected closed =
   let _ :: noU :: [] = closed.noUnique
       [argOk] = noU Refl
-      bad = argOk Here
+      [bad] = argOk
   in absurd (bad Refl 0 Refl)
 
 -- Negative #5: `Sweep.unchanged` remains strictly `m -> m`
