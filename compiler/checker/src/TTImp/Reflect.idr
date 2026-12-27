@@ -21,8 +21,7 @@ writtenSearchDepth = 50
 export
 Reflect BindMode where
   reflect fc defs lhs env (PI c)
-      = do c' <- reflect fc defs lhs env c
-           appCon fc defs (reflectionttimp KPI) [c']
+      = appCon fc defs (reflectionttimp KPI) [!(reflect fc defs lhs env c)]
   reflect fc defs lhs env PATTERN
       = getCon fc defs (reflectionttimp KPATTERN)
   reflect fc defs lhs env COVERAGE
@@ -74,86 +73,54 @@ mutual
   export
   Reflect RawImp where
     reflect fc defs lhs env (IVar tfc n)
-        = do fc' <- reflect fc defs lhs env tfc
-             n' <- reflect fc defs lhs env n
-             appCon fc defs (reflectionttimp KIVar) [fc', n']
+        = appCon fc defs (reflectionttimp KIVar) [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env n)]
     reflect fc defs lhs env (IPi tfc c p mn aty rty)
-        = do fc' <- reflect fc defs lhs env tfc
-             c' <- reflect fc defs lhs env c
-             p' <- reflect fc defs lhs env p
-             mn' <- reflect fc defs lhs env mn
-             aty' <- reflect fc defs lhs env aty
-             rty' <- reflect fc defs lhs env rty
-             appCon fc defs (reflectionttimp KIPi) [fc', c', p', mn', aty', rty']
+        = appCon fc defs (reflectionttimp KIPi)
+            [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env c), !(reflect fc defs lhs env p),
+             !(reflect fc defs lhs env mn), !(reflect fc defs lhs env aty), !(reflect fc defs lhs env rty)]
     reflect fc defs lhs env (ILam tfc c p mn aty rty)
-        = do fc' <- reflect fc defs lhs env tfc
-             c' <- reflect fc defs lhs env c
-             p' <- reflect fc defs lhs env p
-             mn' <- reflect fc defs lhs env mn
-             aty' <- reflect fc defs lhs env aty
-             rty' <- reflect fc defs lhs env rty
-             appCon fc defs (reflectionttimp KILam) [fc', c', p', mn', aty', rty']
+        = appCon fc defs (reflectionttimp KILam)
+            [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env c), !(reflect fc defs lhs env p),
+             !(reflect fc defs lhs env mn), !(reflect fc defs lhs env aty), !(reflect fc defs lhs env rty)]
     reflect fc defs lhs env (ILet tfc lhsFC c n aty aval sc)
-        = do fc' <- reflect fc defs lhs env tfc
-             lhsFC' <- reflect fc defs lhs env lhsFC
-             c' <- reflect fc defs lhs env c
-             n' <- reflect fc defs lhs env n
-             aty' <- reflect fc defs lhs env aty
-             aval' <- reflect fc defs lhs env aval
-             sc' <- reflect fc defs lhs env sc
-             appCon fc defs (reflectionttimp KILet) [fc', lhsFC', c', n', aty', aval', sc']
+        = appCon fc defs (reflectionttimp KILet)
+            [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env lhsFC), !(reflect fc defs lhs env c),
+             !(reflect fc defs lhs env n), !(reflect fc defs lhs env aty), !(reflect fc defs lhs env aval),
+             !(reflect fc defs lhs env sc)]
     reflect fc defs lhs env (ICase tfc opts sc ty cs)
-        = do fc' <- reflect fc defs lhs env tfc
-             opts' <- reflect fc defs lhs env opts
-             sc' <- reflect fc defs lhs env sc
-             ty' <- reflect fc defs lhs env ty
-             cs' <- reflect fc defs lhs env cs
-             appCon fc defs (reflectionttimp KICase) [fc', opts', sc', ty', cs']
+        = appCon fc defs (reflectionttimp KICase)
+            [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env opts), !(reflect fc defs lhs env sc),
+             !(reflect fc defs lhs env ty), !(reflect fc defs lhs env cs)]
     reflect fc defs lhs env (ILocal tfc ds sc)
-        = do fc' <- reflect fc defs lhs env tfc
-             ds' <- reflect fc defs lhs env ds
-             sc' <- reflect fc defs lhs env sc
-             appCon fc defs (reflectionttimp KILocal) [fc', ds', sc']
+        = appCon fc defs (reflectionttimp KILocal)
+            [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env ds), !(reflect fc defs lhs env sc)]
     reflect fc defs lhs env (ICaseLocal tfc u i args t)
         = reflect fc defs lhs env t -- shouldn't see this anyway...
     reflect fc defs lhs env (IUpdate tfc ds sc)
-        = do fc' <- reflect fc defs lhs env tfc
-             ds' <- reflect fc defs lhs env ds
-             sc' <- reflect fc defs lhs env sc
-             appCon fc defs (reflectionttimp KIUpdate) [fc', ds', sc']
+        = appCon fc defs (reflectionttimp KIUpdate)
+            [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env ds), !(reflect fc defs lhs env sc)]
     reflect fc defs lhs env (IApp tfc f a)
-        = do fc' <- reflect fc defs lhs env tfc
-             f' <- reflect fc defs lhs env f
-             a' <- reflect fc defs lhs env a
-             appCon fc defs (reflectionttimp KIApp) [fc', f', a']
+        = appCon fc defs (reflectionttimp KIApp)
+            [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env f), !(reflect fc defs lhs env a)]
     reflect fc defs lhs env (IAutoApp tfc f a)
-        = do fc' <- reflect fc defs lhs env tfc
-             f' <- reflect fc defs lhs env f
-             a' <- reflect fc defs lhs env a
-             appCon fc defs (reflectionttimp KIAutoApp) [fc', f', a']
+        = appCon fc defs (reflectionttimp KIAutoApp)
+            [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env f), !(reflect fc defs lhs env a)]
     reflect fc defs lhs env (INamedApp tfc f m a)
-        = do fc' <- reflect fc defs lhs env tfc
-             f' <- reflect fc defs lhs env f
-             m' <- reflect fc defs lhs env m
-             a' <- reflect fc defs lhs env a
-             appCon fc defs (reflectionttimp KINamedApp) [fc', f', m', a']
+        = appCon fc defs (reflectionttimp KINamedApp)
+            [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env f), !(reflect fc defs lhs env m),
+             !(reflect fc defs lhs env a)]
     reflect fc defs lhs env (IWithApp tfc f a)
-        = do fc' <- reflect fc defs lhs env tfc
-             f' <- reflect fc defs lhs env f
-             a' <- reflect fc defs lhs env a
-             appCon fc defs (reflectionttimp KIWithApp) [fc', f', a']
+        = appCon fc defs (reflectionttimp KIWithApp)
+            [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env f), !(reflect fc defs lhs env a)]
     -- A quoted search is the term its syntax writes in the language, with
     -- the depth the language gives `%search`. This checker's search has no
     -- depth, so it is only what a script sees of the term it quoted.
     reflect fc defs lhs env (ISearch tfc)
-        = do fc' <- reflect fc defs lhs env tfc
-             d' <- reflect fc defs lhs env writtenSearchDepth
-             appCon fc defs (reflectionttimp KISearch) [fc', d']
+        = appCon fc defs (reflectionttimp KISearch)
+            [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env writtenSearchDepth)]
     reflect fc defs lhs env (IAlternative tfc t as)
-        = do fc' <- reflect fc defs lhs env tfc
-             t' <- reflect fc defs lhs env t
-             as' <- reflect fc defs lhs env as
-             appCon fc defs (reflectionttimp KIAlternative) [fc', t', as']
+        = appCon fc defs (reflectionttimp KIAlternative)
+            [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env t), !(reflect fc defs lhs env as)]
     -- Base's reflected syntax has no such node, so a script sees the
     -- alternative upstream builds for the same syntax: its two readings,
     -- the value the default.
@@ -162,57 +129,34 @@ mutual
             (IAlternative tfc (UniqueDefault (valueReading tfc ovl))
                           [typeReading tfc ovl, valueReading tfc ovl])
     reflect fc defs lhs env (IRewrite tfc t sc)
-        = do fc' <- reflect fc defs lhs env tfc
-             t' <- reflect fc defs lhs env t
-             sc' <- reflect fc defs lhs env sc
-             appCon fc defs (reflectionttimp KIRewrite) [fc', t', sc']
+        = appCon fc defs (reflectionttimp KIRewrite)
+            [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env t), !(reflect fc defs lhs env sc)]
     reflect fc defs lhs env (ICoerced tfc d) = reflect fc defs lhs env d
     reflect fc defs lhs env (IBindHere tfc n sc)
-        = do fc' <- reflect fc defs lhs env tfc
-             n' <- reflect fc defs lhs env n
-             sc' <- reflect fc defs lhs env sc
-             appCon fc defs (reflectionttimp KIBindHere) [fc', n', sc']
+        = appCon fc defs (reflectionttimp KIBindHere)
+            [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env n), !(reflect fc defs lhs env sc)]
     reflect fc defs lhs env (IBindVar tfc n)
-        = do fc' <- reflect fc defs lhs env tfc
-             n' <- reflect fc defs lhs env n
-             appCon fc defs (reflectionttimp KIBindVar) [fc', n']
+        = appCon fc defs (reflectionttimp KIBindVar) [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env n)]
     reflect fc defs lhs env (IAs tfc nameFC s n t)
-        = do fc' <- reflect fc defs lhs env tfc
-             nameFC' <- reflect fc defs lhs env nameFC
-             s' <- reflect fc defs lhs env s
-             n' <- reflect fc defs lhs env n
-             t' <- reflect fc defs lhs env t
-             appCon fc defs (reflectionttimp KIAs) [fc', nameFC', s', n', t']
+        = appCon fc defs (reflectionttimp KIAs)
+            [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env nameFC), !(reflect fc defs lhs env s),
+             !(reflect fc defs lhs env n), !(reflect fc defs lhs env t)]
     reflect fc defs lhs env (IMustUnify tfc r t)
-        = do fc' <- reflect fc defs lhs env tfc
-             r' <- reflect fc defs lhs env r
-             t' <- reflect fc defs lhs env t
-             appCon fc defs (reflectionttimp KIMustUnify) [fc', r', t']
+        = appCon fc defs (reflectionttimp KIMustUnify)
+            [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env r), !(reflect fc defs lhs env t)]
     reflect fc defs lhs env (IDelayed tfc r t)
-        = do fc' <- reflect fc defs lhs env tfc
-             r' <- reflect fc defs lhs env r
-             t' <- reflect fc defs lhs env t
-             appCon fc defs (reflectionttimp KIDelayed) [fc', r', t']
+        = appCon fc defs (reflectionttimp KIDelayed)
+            [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env r), !(reflect fc defs lhs env t)]
     reflect fc defs lhs env (IDelay tfc t)
-        = do fc' <- reflect fc defs lhs env tfc
-             t' <- reflect fc defs lhs env t
-             appCon fc defs (reflectionttimp KIDelay) [fc', t']
+        = appCon fc defs (reflectionttimp KIDelay) [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env t)]
     reflect fc defs lhs env (IForce tfc t)
-        = do fc' <- reflect fc defs lhs env tfc
-             t' <- reflect fc defs lhs env t
-             appCon fc defs (reflectionttimp KIForce) [fc', t']
+        = appCon fc defs (reflectionttimp KIForce) [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env t)]
     reflect fc defs lhs env (IQuote tfc t)
-        = do fc' <- reflect fc defs lhs env tfc
-             t' <- reflect fc defs lhs env t
-             appCon fc defs (reflectionttimp KIQuote) [fc', t']
+        = appCon fc defs (reflectionttimp KIQuote) [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env t)]
     reflect fc defs lhs env (IQuoteName tfc t)
-        = do fc' <- reflect fc defs lhs env tfc
-             t' <- reflect fc defs lhs env t
-             appCon fc defs (reflectionttimp KIQuoteName) [fc', t']
+        = appCon fc defs (reflectionttimp KIQuoteName) [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env t)]
     reflect fc defs lhs env (IQuoteDecl tfc t)
-        = do fc' <- reflect fc defs lhs env tfc
-             t' <- reflect fc defs lhs env t
-             appCon fc defs (reflectionttimp KIQuoteDecl) [fc', t']
+        = appCon fc defs (reflectionttimp KIQuoteDecl) [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env t)]
     reflect fc defs lhs env (IUnquote tfc (IVar _ t@(MN _ _)))
         = pure (Ref tfc Bound t)
     reflect fc defs lhs env (IUnquote tfc _)
@@ -220,48 +164,34 @@ mutual
     reflect fc defs lhs env (IRunElab tfc _)
         = throw (Unsupported tfc (RefusedElab (knownUN KMacro)))
     reflect fc defs lhs env (IPrimVal tfc t)
-        = do fc' <- reflect fc defs lhs env tfc
-             t' <- reflect fc defs lhs env t
-             appCon fc defs (reflectionttimp KIPrimVal) [fc', t']
+        = appCon fc defs (reflectionttimp KIPrimVal) [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env t)]
     reflect fc defs lhs env (IType tfc)
-        = do fc' <- reflect fc defs lhs env tfc
-             appCon fc defs (reflectionttimp KIType) [fc']
+        = appCon fc defs (reflectionttimp KIType) [!(reflect fc defs lhs env tfc)]
     reflect fc defs lhs env (IHole tfc t)
-        = do fc' <- reflect fc defs lhs env tfc
-             t' <- reflect fc defs lhs env t
-             appCon fc defs (reflectionttimp KIHole) [fc', t']
+        = appCon fc defs (reflectionttimp KIHole) [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env t)]
     reflect fc defs lhs env (IUnifyLog tfc _ t)
         = reflect fc defs lhs env t
     reflect fc defs True env (Implicit tfc t)
         = pure (Erased fc Placeholder)
     reflect fc defs lhs env (Implicit tfc t)
-        = do fc' <- reflect fc defs lhs env tfc
-             t' <- reflect fc defs lhs env t
-             appCon fc defs (reflectionttimp KImplicit) [fc', t']
+        = appCon fc defs (reflectionttimp KImplicit) [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env t)]
     reflect fc defs lhs env (IWithUnambigNames tfc ns t)
-        = do fc' <- reflect fc defs lhs env tfc
-             ns' <- reflect fc defs lhs env ns
-             t' <- reflect fc defs lhs env t
-             appCon fc defs (reflectionttimp KIWithUnambigNames) [fc', ns', t']
+        = appCon fc defs (reflectionttimp KIWithUnambigNames)
+            [!(reflect fc defs lhs env tfc), !(reflect fc defs lhs env ns), !(reflect fc defs lhs env t)]
 
   export
   Reflect IFieldUpdate where
     reflect fc defs lhs env (ISetField p t)
-        = do p' <- reflect fc defs lhs env p
-             t' <- reflect fc defs lhs env t
-             appCon fc defs (reflectionttimp KISetField) [p', t']
+        = appCon fc defs (reflectionttimp KISetField) [!(reflect fc defs lhs env p), !(reflect fc defs lhs env t)]
     reflect fc defs lhs env (ISetFieldApp p t)
-        = do p' <- reflect fc defs lhs env p
-             t' <- reflect fc defs lhs env t
-             appCon fc defs (reflectionttimp KISetFieldApp) [p', t']
+        = appCon fc defs (reflectionttimp KISetFieldApp) [!(reflect fc defs lhs env p), !(reflect fc defs lhs env t)]
 
   export
   Reflect AltType where
     reflect fc defs lhs env FirstSuccess = getCon fc defs (reflectionttimp KFirstSuccess)
     reflect fc defs lhs env Unique = getCon fc defs (reflectionttimp KUnique)
     reflect fc defs lhs env (UniqueDefault x)
-        = do x' <- reflect fc defs lhs env x
-             appCon fc defs (reflectionttimp KUniqueDefault) [x']
+        = appCon fc defs (reflectionttimp KUniqueDefault) [!(reflect fc defs lhs env x)]
 
   export
   Reflect FnOpt where
@@ -271,37 +201,29 @@ mutual
     reflect fc defs lhs env Deprecate = getCon fc defs (reflectionttimp KDeprecate)
     reflect fc defs lhs env TCInline = getCon fc defs (reflectionttimp KTCInline)
     reflect fc defs lhs env (Hint x)
-        = do x' <- reflect fc defs lhs env x
-             appCon fc defs (reflectionttimp KHint) [x']
+        = appCon fc defs (reflectionttimp KHint) [!(reflect fc defs lhs env x)]
     reflect fc defs lhs env (GlobalHint x)
-        = do x' <- reflect fc defs lhs env x
-             appCon fc defs (reflectionttimp KGlobalHint) [x']
+        = appCon fc defs (reflectionttimp KGlobalHint) [!(reflect fc defs lhs env x)]
     reflect fc defs lhs env ExternFn = getCon fc defs (reflectionttimp KExternFn)
     reflect fc defs lhs env (ForeignFn x)
-        = do x' <- reflect fc defs lhs env x
-             appCon fc defs (reflectionttimp KForeignFn) [x']
+        = appCon fc defs (reflectionttimp KForeignFn) [!(reflect fc defs lhs env x)]
     reflect fc defs lhs env Macro = getCon fc defs (reflectionttimp KMacro)
     reflect fc defs lhs env Invertible = getCon fc defs (reflectionttimp KInvertible)
     reflect fc defs lhs env (Totality r)
-        = do r' <- reflect fc defs lhs env r
-             appCon fc defs (reflectionttimp KTotality) [r']
+        = appCon fc defs (reflectionttimp KTotality) [!(reflect fc defs lhs env r)]
     reflect fc defs lhs env (SpecArgs r)
-        = do r' <- reflect fc defs lhs env r
-             appCon fc defs (reflectionttimp KSpecArgs) [r']
+        = appCon fc defs (reflectionttimp KSpecArgs) [!(reflect fc defs lhs env r)]
 
   export
   Reflect ImpTy where
     reflect fc defs lhs env ty
-        = do w' <- reflect fc defs lhs env ty.fc
-             x' <- reflect fc defs lhs env ty.tyName
-             z' <- reflect fc defs lhs env ty.val
-             appCon fc defs (reflectionttimp KMkTy) [w', x', z']
+        = appCon fc defs (reflectionttimp KMkTy)
+            [!(reflect fc defs lhs env ty.fc), !(reflect fc defs lhs env ty.tyName), !(reflect fc defs lhs env ty.val)]
 
   export
   Reflect DataOpt where
     reflect fc defs lhs env (SearchBy x)
-        = do x' <- reflect fc defs lhs env x
-             appCon fc defs (reflectionttimp KSearchBy) [x']
+        = appCon fc defs (reflectionttimp KSearchBy) [!(reflect fc defs lhs env x)]
     reflect fc defs lhs env NoHints = getCon fc defs (reflectionttimp KNoHints)
     reflect fc defs lhs env UniqueSearch = getCon fc defs (reflectionttimp KUniqueSearch)
     reflect fc defs lhs env External = getCon fc defs (reflectionttimp KExternal)
@@ -310,37 +232,27 @@ mutual
   export
   Reflect ImpData where
     reflect fc defs lhs env (MkImpData v w x y z)
-        = do v' <- reflect fc defs lhs env v
-             w' <- reflect fc defs lhs env w
-             x' <- reflect fc defs lhs env x
-             y' <- reflect fc defs lhs env y
-             z' <- reflect fc defs lhs env z
-             appCon fc defs (reflectionttimp KMkData) [v', w', x', y', z']
+        = appCon fc defs (reflectionttimp KMkData)
+            [!(reflect fc defs lhs env v), !(reflect fc defs lhs env w), !(reflect fc defs lhs env x),
+             !(reflect fc defs lhs env y), !(reflect fc defs lhs env z)]
     reflect fc defs lhs env (MkImpLater x y z)
-        = do x' <- reflect fc defs lhs env x
-             y' <- reflect fc defs lhs env y
-             z' <- reflect fc defs lhs env z
-             appCon fc defs (reflectionttimp KMkLater) [x', y', z']
+        = appCon fc defs (reflectionttimp KMkLater)
+            [!(reflect fc defs lhs env x), !(reflect fc defs lhs env y), !(reflect fc defs lhs env z)]
 
   export
   Reflect IField where
     reflect fc defs lhs env field -- Order matters to maintain compatibility with elab reflection
-        = do v' <- reflect fc defs lhs env field.fc
-             w' <- reflect fc defs lhs env field.rig
-             x' <- reflect fc defs lhs env field.val.info
-             y' <- reflect fc defs lhs env field.name.val
-             z' <- reflect fc defs lhs env field.val.boundType
-             appCon fc defs (reflectionttimp KMkIField) [v', w', x', y', z']
+        = appCon fc defs (reflectionttimp KMkIField)
+            [!(reflect fc defs lhs env field.fc), !(reflect fc defs lhs env field.rig),
+             !(reflect fc defs lhs env field.val.info), !(reflect fc defs lhs env field.name.val),
+             !(reflect fc defs lhs env field.val.boundType)]
   export
   Reflect ImpRecord where
     reflect fc defs lhs env r@(MkFCVal _ $ MkImpRecord header body)
-        = do v' <- reflect fc defs lhs env r.fc
-             w' <- reflect fc defs lhs env header.name.val
-             x' <- reflect fc defs lhs env (map toOldParams header.val)
-             y' <- reflect fc defs lhs env body.opts
-             z' <- reflect fc defs lhs env body.name.val
-             a' <- reflect fc defs lhs env body.val
-             appCon fc defs (reflectionttimp KMkRecord) [v', w', x', y', z', a']
+        = appCon fc defs (reflectionttimp KMkRecord)
+            [!(reflect fc defs lhs env r.fc), !(reflect fc defs lhs env header.name.val),
+             !(reflect fc defs lhs env (map toOldParams header.val)), !(reflect fc defs lhs env body.opts),
+             !(reflect fc defs lhs env body.name.val), !(reflect fc defs lhs env body.val)]
 
   export
   Reflect WithFlag where
@@ -350,79 +262,55 @@ mutual
   export
   Reflect ImpClause where
     reflect fc defs lhs env (PatClause x y z)
-        = do x' <- reflect fc defs lhs env x
-             y' <- reflect fc defs lhs env y
-             z' <- reflect fc defs lhs env z
-             appCon fc defs (reflectionttimp KPatClause) [x', y', z']
+        = appCon fc defs (reflectionttimp KPatClause)
+            [!(reflect fc defs lhs env x), !(reflect fc defs lhs env y), !(reflect fc defs lhs env z)]
     reflect fc defs lhs env (WithClause u v w x y z a)
-        = do u' <- reflect fc defs lhs env u
-             v' <- reflect fc defs lhs env v
-             w' <- reflect fc defs lhs env w
-             x' <- reflect fc defs lhs env x
-             y' <- reflect fc defs lhs env y
-             z' <- reflect fc defs lhs env z
-             a' <- reflect fc defs lhs env a
-             appCon fc defs (reflectionttimp KWithClause) [u', v', w', x', y', z', a']
+        = appCon fc defs (reflectionttimp KWithClause)
+            [!(reflect fc defs lhs env u), !(reflect fc defs lhs env v), !(reflect fc defs lhs env w),
+             !(reflect fc defs lhs env x), !(reflect fc defs lhs env y), !(reflect fc defs lhs env z),
+             !(reflect fc defs lhs env a)]
     reflect fc defs lhs env (ImpossibleClause x y)
-        = do x' <- reflect fc defs lhs env x
-             y' <- reflect fc defs lhs env y
-             appCon fc defs (reflectionttimp KImpossibleClause) [x', y']
+        = appCon fc defs (reflectionttimp KImpossibleClause)
+            [!(reflect fc defs lhs env x), !(reflect fc defs lhs env y)]
 
   export
   Reflect (IClaimData Name) where
     reflect fc defs lhs env (MkIClaimData w x y z)
-        = do w' <- reflect fc defs lhs env w
-             x' <- reflect fc defs lhs env x
-             y' <- reflect fc defs lhs env y
-             z' <- reflect fc defs lhs env z
-             appCon fc defs (reflectionttimp KMkIClaimData) [w', x', y', z']
+        = appCon fc defs (reflectionttimp KMkIClaimData)
+            [!(reflect fc defs lhs env w), !(reflect fc defs lhs env x),
+             !(reflect fc defs lhs env y), !(reflect fc defs lhs env z)]
 
   export
   Reflect ImpDecl where
     reflect fc defs lhs env (IClaim v)
-        = do v' <- reflect fc defs lhs env v
-             appCon fc defs (reflectionttimp KIClaim) [v']
+        = appCon fc defs (reflectionttimp KIClaim) [!(reflect fc defs lhs env v)]
     reflect fc defs lhs env (IData x y z w)
-        = do x' <- reflect fc defs lhs env x
-             y' <- reflect fc defs lhs env y
-             z' <- reflect fc defs lhs env z
-             w' <- reflect fc defs lhs env w
-             appCon fc defs (reflectionttimp KIData) [x', y', z', w']
+        = appCon fc defs (reflectionttimp KIData)
+            [!(reflect fc defs lhs env x), !(reflect fc defs lhs env y),
+             !(reflect fc defs lhs env z), !(reflect fc defs lhs env w)]
     reflect fc defs lhs env (IDef x y z)
-        = do x' <- reflect fc defs lhs env x
-             y' <- reflect fc defs lhs env y
-             z' <- reflect fc defs lhs env z
-             appCon fc defs (reflectionttimp KIDef) [x', y', z']
+        = appCon fc defs (reflectionttimp KIDef)
+            [!(reflect fc defs lhs env x), !(reflect fc defs lhs env y), !(reflect fc defs lhs env z)]
     reflect fc defs lhs env (IParameters x y z)
-        = do x' <- reflect fc defs lhs env x
-             y' <- reflect fc defs lhs env (map toOldParams (forget y))
-             z' <- reflect fc defs lhs env z
-             appCon fc defs (reflectionttimp KIParameters) [x', y', z']
+        = appCon fc defs (reflectionttimp KIParameters)
+            [!(reflect fc defs lhs env x), !(reflect fc defs lhs env (map toOldParams (forget y))),
+             !(reflect fc defs lhs env z)]
     reflect fc defs lhs env (IRecord w x y z u)
-        = do w' <- reflect fc defs lhs env w
-             -- Base holds the nested namespace as its text.
-             x' <- reflect fc defs lhs env (map show x)
-             y' <- reflect fc defs lhs env y
-             z' <- reflect fc defs lhs env z
-             u' <- reflect fc defs lhs env u
-             appCon fc defs (reflectionttimp KIRecord) [w', x', y', z', u']
+        = appCon fc defs (reflectionttimp KIRecord)
+            [!(reflect fc defs lhs env w), !(reflect fc defs lhs env (map show x)), -- Base holds nested ns as text.
+             !(reflect fc defs lhs env y), !(reflect fc defs lhs env z), !(reflect fc defs lhs env u)]
     reflect fc defs lhs env (IFail {})
         = throw (GenericMsg fc "Can't reflect a failing block")
     reflect fc defs lhs env (INamespace x y z)
-        = do x' <- reflect fc defs lhs env x
-             y' <- reflect fc defs lhs env y
-             z' <- reflect fc defs lhs env z
-             appCon fc defs (reflectionttimp KINamespace) [x', y', z']
+        = appCon fc defs (reflectionttimp KINamespace)
+            [!(reflect fc defs lhs env x), !(reflect fc defs lhs env y), !(reflect fc defs lhs env z)]
     reflect fc defs lhs env (ITransform w x y z)
-        = do w' <- reflect fc defs lhs env w
-             x' <- reflect fc defs lhs env x
-             y' <- reflect fc defs lhs env y
-             z' <- reflect fc defs lhs env z
-             appCon fc defs (reflectionttimp KITransform) [w', x', y', z']
+        = appCon fc defs (reflectionttimp KITransform)
+            [!(reflect fc defs lhs env w), !(reflect fc defs lhs env x),
+             !(reflect fc defs lhs env y), !(reflect fc defs lhs env z)]
     reflect fc defs lhs env (IPragma _ _ x)
         = throw (GenericMsg fc "Can't reflect a pragma")
     reflect fc defs lhs env (ILog x)
-        = do x' <- reflect fc defs lhs env x
-             appCon fc defs (reflectionttimp KILog) [x']
+        = appCon fc defs (reflectionttimp KILog) [!(reflect fc defs lhs env x)]
     reflect fc defs lhs env (IBuiltin {})
         = throw (GenericMsg fc "Can't reflect a %builtin")

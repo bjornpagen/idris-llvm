@@ -284,10 +284,7 @@ TTC t => TTC (PiBindData t) where
   toBuf (MkPiBindData info ty)
     = do toBuf info
          toBuf ty
-  fromBuf
-    = do info <- fromBuf
-         ty <- fromBuf
-         pure (MkPiBindData info ty)
+  fromBuf = [| MkPiBindData fromBuf fromBuf |]
 
 -- A payload with metadata is written as its fields, each after a 1, in
 -- order, then a 0, then the payload. Each combination of metadata writes
@@ -319,56 +316,33 @@ readLastMetaField
 export
 TTC a => TTC (WithFC a) where
   toBuf (MkFCVal fc x) = do lastMetaField fc; toBuf x
-  fromBuf
-    = do fc <- readLastMetaField
-         x <- fromBuf
-         pure (MkFCVal fc x)
+  fromBuf = [| MkFCVal readLastMetaField fromBuf |]
 
 export
 TTC a => TTC (WithDocFC a) where
   toBuf (MkWithDocFC doc fc x) = do toBuf doc; toBuf fc; toBuf x
-  fromBuf
-    = do doc <- fromBuf
-         fc <- fromBuf
-         x <- fromBuf
-         pure (MkWithDocFC doc fc x)
+  fromBuf = [| MkWithDocFC fromBuf fromBuf fromBuf |]
 
 export
 TTC a => TTC (WithName a) where
   toBuf (MkWithName n x) = do lastMetaField n; toBuf x
-  fromBuf
-    = do n <- readLastMetaField
-         x <- fromBuf
-         pure (MkWithName n x)
+  fromBuf = [| MkWithName readLastMetaField fromBuf |]
 
 export
 TTC a => TTC (WithFCTyName a) where
   toBuf (MkWithFCTyName fc n x) = do metaField fc; lastMetaField n; toBuf x
-  fromBuf
-    = do fc <- readMetaField
-         n <- readLastMetaField
-         x <- fromBuf
-         pure (MkWithFCTyName fc n x)
+  fromBuf = [| MkWithFCTyName readMetaField readLastMetaField fromBuf |]
 
 export
 TTC a => TTC (WithRigName a) where
   toBuf (MkWithRigName rig n x) = do metaField rig; lastMetaField n; toBuf x
-  fromBuf
-    = do rig <- readMetaField
-         n <- readLastMetaField
-         x <- fromBuf
-         pure (MkWithRigName rig n x)
+  fromBuf = [| MkWithRigName readMetaField readLastMetaField fromBuf |]
 
 export
 TTC a => TTC (WithFCRigName a) where
   toBuf (MkWithFCRigName fc rig n x)
     = do metaField fc; metaField rig; lastMetaField n; toBuf x
-  fromBuf
-    = do fc <- readMetaField
-         rig <- readMetaField
-         n <- readLastMetaField
-         x <- fromBuf
-         pure (MkWithFCRigName fc rig n x)
+  fromBuf = [| MkWithFCRigName readMetaField readMetaField readLastMetaField fromBuf |]
 
 export
 TTC PrimType where
@@ -424,20 +398,20 @@ TTC Constant where
 
   fromBuf
       = case !getTag of
-             0  => do x <- fromBuf; pure (I x)
-             1  => do x <- fromBuf; pure (I8 x)
-             2  => do x <- fromBuf; pure (I16 x)
-             3  => do x <- fromBuf; pure (I32 x)
-             4  => do x <- fromBuf; pure (I64 x)
-             5  => do x <- fromBuf; pure (BI x)
-             6  => do x <- fromBuf; pure (B8 x)
-             7  => do x <- fromBuf; pure (B16 x)
-             8  => do x <- fromBuf; pure (B32 x)
-             9  => do x <- fromBuf; pure (B64 x)
-             10 => do x <- fromBuf; pure (Str x)
-             11 => do x <- fromBuf; pure (Ch x)
-             12 => do x <- fromBuf; pure (Db x)
-             13 => do x <- fromBuf; pure (PrT x)
+             0  => I <$> fromBuf
+             1  => I8 <$> fromBuf
+             2  => I16 <$> fromBuf
+             3  => I32 <$> fromBuf
+             4  => I64 <$> fromBuf
+             5  => BI <$> fromBuf
+             6  => B8 <$> fromBuf
+             7  => B16 <$> fromBuf
+             8  => B32 <$> fromBuf
+             9  => B64 <$> fromBuf
+             10 => Str <$> fromBuf
+             11 => Ch <$> fromBuf
+             12 => Db <$> fromBuf
+             13 => PrT <$> fromBuf
              14 => pure WorldVal
              _ => corrupt "Constant"
 
@@ -533,8 +507,8 @@ TTC NameType where
       = case !getTag of
              0 => pure Bound
              1 => pure Func
-             2 => do x <- fromBuf; y <- fromBuf; pure (DataCon x y)
-             3 => do y <- fromBuf; pure (TyCon y)
+             2 => [| DataCon fromBuf fromBuf |]
+             3 => TyCon <$> fromBuf
              _ => corrupt "NameType"
 
 -- A TTC stores a local variable as its de Bruijn index; reading it back
@@ -588,21 +562,14 @@ TTC PairNames where
       = do toBuf (pairType l)
            toBuf (fstName l)
            toBuf (sndName l)
-  fromBuf
-      = do ty <- fromBuf
-           d <- fromBuf
-           f <- fromBuf
-           pure (MkPairNs ty d f)
+  fromBuf = [| MkPairNs fromBuf fromBuf fromBuf |]
 
 export
 TTC RewriteNames where
   toBuf l
       = do toBuf (equalType l)
            toBuf (rewriteName l)
-  fromBuf
-      = do ty <- fromBuf
-           l <- fromBuf
-           pure (MkRewriteNs ty l)
+  fromBuf = [| MkRewriteNs fromBuf fromBuf |]
 
 export
 TTC PrimNames where
@@ -614,15 +581,7 @@ TTC PrimNames where
            toBuf (fromTTImpName l)
            toBuf (fromNameName l)
            toBuf (fromDeclsName l)
-  fromBuf
-      = do i <- fromBuf
-           str <- fromBuf
-           c <- fromBuf
-           d <- fromBuf
-           t <- fromBuf
-           n <- fromBuf
-           dl <- fromBuf
-           pure (MkPrimNs i str c d t n dl)
+  fromBuf = [| MkPrimNs fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf fromBuf |]
 
 export
 TTC HoleInfo where
@@ -632,7 +591,7 @@ TTC HoleInfo where
   fromBuf
       = case !getTag of
              0 => pure NotHole
-             1 => do n <- fromBuf; pure (SolvedHole n)
+             1 => SolvedHole <$> fromBuf
              _ => corrupt "HoleInfo"
 
 export
@@ -640,20 +599,14 @@ TTC PMDefInfo where
   toBuf l
       = do toBuf (holeInfo l)
            toBuf (alwaysReduce l)
-  fromBuf
-      = do h <- fromBuf
-           r <- fromBuf
-           pure (MkPMDefInfo h r)
+  fromBuf = [| MkPMDefInfo fromBuf fromBuf |]
 
 export
 TTC TypeFlags where
   toBuf l
       = do toBuf (uniqueAuto l)
            toBuf (external l)
-  fromBuf
-      = do u <- fromBuf
-           e <- fromBuf
-           pure (MkTypeFlags u e)
+  fromBuf = [| MkTypeFlags fromBuf fromBuf |]
 
 
 export
@@ -673,12 +626,7 @@ export
 TTC a => TTC (WithNameRigTot a) where
   toBuf (MkWithNameRigTot n rig treq x)
     = do metaField n; metaField rig; lastMetaField treq; toBuf x
-  fromBuf
-    = do n <- readMetaField
-         rig <- readMetaField
-         treq <- readLastMetaField
-         x <- fromBuf
-         pure (MkWithNameRigTot n rig treq x)
+  fromBuf = [| MkWithNameRigTot readMetaField readMetaField readLastMetaField fromBuf |]
 
 TTC NaturalOperation where
   toBuf OfInteger = tag 0
