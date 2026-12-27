@@ -342,24 +342,27 @@ export
 0 rootArgsEqToSpecs : {0 f1, f2 : FnGraph} -> f2.rootArgs = f1.rootArgs -> RootParamSpecs f2 = RootParamSpecs f1
 rootArgsEqToSpecs eq = cong (map (map UOp.Arena.argSpec)) eq
 
+0 maybeMapFromMaybe : (f : a -> b) -> (m : Maybe (List a)) ->
+                      maybe [] (map f) m = fromMaybe [] (map (map f) m)
+maybeMapFromMaybe _ Nothing  = Refl
+maybeMapFromMaybe _ (Just _) = Refl
+
 export
 0 rootSpecsEqToParams : {0 f1, f2 : FnGraph} -> RootParamSpecs f2 = RootParamSpecs f1 -> f2.params = f1.params
 rootSpecsEqToParams {f1} {f2} eq =
-  let 0 h1 : Equal f2.params (fromMaybe [] (RootParamSpecs f2))
-      h1 = case f2.rootArgs of Nothing => Refl; Just _ => Refl
-      0 h2 : Equal (fromMaybe [] (RootParamSpecs f1)) f1.params
-      h2 = case f1.rootArgs of Nothing => Refl; Just _ => Refl
-  in trans h1 (trans (cong (fromMaybe []) eq) h2)
+  trans (maybeMapFromMaybe UOp.Arena.argSpec f2.rootArgs)
+        (trans (cong (fromMaybe []) eq)
+               (sym (maybeMapFromMaybe UOp.Arena.argSpec f1.rootArgs)))
+
+0 consInj : {0 a : Type} -> {0 x, y : a} -> {0 xs, ys : List a} -> x :: xs = y :: ys -> (x = y, xs = ys)
+consInj Refl = (Refl, Refl)
 
 0 mapArgTyFromSpecs : (ps1, ps2 : List BlockArg) ->
                       map UOp.Arena.argSpec ps2 = map UOp.Arena.argSpec ps1 ->
                       map (.argTy) ps2 = map (.argTy) ps1
 mapArgTyFromSpecs [] [] _ = Refl
 mapArgTyFromSpecs (p1 :: ps1) (p2 :: ps2) eq =
-  let 0 hd : Equal (UOp.Arena.argSpec p2) (UOp.Arena.argSpec p1)
-      hd = case eq of Refl => Refl
-      0 tl : Equal (map UOp.Arena.argSpec ps2) (map UOp.Arena.argSpec ps1)
-      tl = case eq of Refl => Refl
+  let (hd, tl) = consInj eq
   in cong2 (::) (cong Builtin.fst hd) (mapArgTyFromSpecs ps1 ps2 tl)
 mapArgTyFromSpecs [] (_ :: _) eq = absurd eq
 mapArgTyFromSpecs (_ :: _) [] eq = absurd eq
@@ -372,12 +375,9 @@ uniqueAddrsOkFromSpecs [] [] [] _ _ _ _ = Refl
 uniqueAddrsOkFromSpecs [] [] (_ :: _) _ _ _ _ = Refl
 uniqueAddrsOkFromSpecs (p1 :: ps1) (p2 :: ps2) [] _ _ _ _ = Refl
 uniqueAddrsOkFromSpecs (p1 :: ps1) (p2 :: ps2) (v :: vs) h sa ss eq =
-  let 0 hd : Equal (UOp.Arena.argSpec p2) (UOp.Arena.argSpec p1)
-      hd = case eq of Refl => Refl
+  let (hd, tl) = consInj eq
       0 modeEq : Equal p2.argMode p1.argMode
       modeEq = cong Builtin.snd hd
-      0 tl : Equal (map UOp.Arena.argSpec ps2) (map UOp.Arena.argSpec ps1)
-      tl = case eq of Refl => Refl
   in rewrite modeEq in cong (\b => (disjointNats (linearAddrs v) sa && (case p1.argMode of Unique => allUniqueCredit v h && disjointNats (ownedAddrs v) sa; _ => disjointNats (ownedAddrs v) ss)) && b) (uniqueAddrsOkFromSpecs ps1 ps2 vs h (ownedAddrs v ++ sa) (case p1.argMode of Unique => ownedAddrs v ++ linearAddrs v ++ ss; _ => linearAddrs v ++ ss) tl)
 uniqueAddrsOkFromSpecs [] (_ :: _) _ _ _ _ eq = absurd eq
 uniqueAddrsOkFromSpecs (_ :: _) [] _ _ _ _ eq = absurd eq
@@ -1710,6 +1710,28 @@ stepProofToRunsEquiv p oracle okO args h entry =
   , p.traceFwd oracle okO args h entry
   , p.traceBwd oracle okO args h entry )
 
+0 stepRelNoFault : {0 o1, o2 : EvalOutcome} -> StepOutcomeRel o1 o2 -> (NoMachineFault o1, NoMachineFault o2)
+stepRelNoFault (StepBothFuel _ _)    = ((), ())
+stepRelNoFault (StepBothFin f1 f2 _) = (finNoFault f1, finNoFault f2)
+
+0 stepRelFwd : {0 o1, o2 : EvalOutcome} -> StepOutcomeRel o1 o2 -> (fin1 : Finished o1) ->
+               (fin2 : Finished o2 ** MatchObs o1 o2 fin1 fin2)
+stepRelFwd (StepBothFuel _ _)      fin1 = absurd (noFinAtFuel Refl fin1)
+stepRelFwd (StepBothFin f1 f2 obs) fin1 = case finishedUnique fin1 f1 of Refl => (f2 ** obs)
+
+0 stepRelBwd : {0 o1, o2 : EvalOutcome} -> StepOutcomeRel o1 o2 -> (fin2 : Finished o2) ->
+               (fin1 : Finished o1 ** MatchObs o1 o2 fin1 fin2)
+stepRelBwd (StepBothFuel _ _)      fin2 = absurd (noFinAtFuel Refl fin2)
+stepRelBwd (StepBothFin f1 f2 obs) fin2 = case finishedUnique fin2 f2 of Refl => (f1 ** obs)
+
+0 stepRelTraceFwd : {0 o1, o2 : EvalOutcome} -> StepOutcomeRel o1 o2 -> ObsTracePrefix (OutcomeHeap o1) (OutcomeHeap o2)
+stepRelTraceFwd (StepBothFuel p12 _)  = p12
+stepRelTraceFwd (StepBothFin _ _ obs) = fst (matchObsToTracePrefixes obs)
+
+0 stepRelTraceBwd : {0 o1, o2 : EvalOutcome} -> StepOutcomeRel o1 o2 -> ObsTracePrefix (OutcomeHeap o2) (OutcomeHeap o1)
+stepRelTraceBwd (StepBothFuel _ p21)  = p21
+stepRelTraceBwd (StepBothFin _ _ obs) = snd (matchObsToTracePrefixes obs)
+
 export
 0 directCallerFromStepPair :
   {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
@@ -1722,21 +1744,11 @@ export
   DirectCallerStepProof before after callerBefore callerAfter
 directCallerFromStepPair rel =
   MkDirectCallerStepProof
-    (\oracle, okO, args, h, entry, k => case rel oracle okO args h entry k of
-      StepBothFuel _ _      => ((), ())
-      StepBothFin f1 f2 _   => (finNoFault f1, finNoFault f2))
-    (\oracle, okO, args, h, entry, k, fin1 => case rel oracle okO args h entry k of
-      StepBothFuel _ _      => absurd (noFinAtFuel Refl fin1)
-      StepBothFin f1 f2 obs => case finishedUnique fin1 f1 of Refl => (k ** f2 ** obs))
-    (\oracle, okO, args, h, entry, k, fin2 => case rel oracle okO args h entry k of
-      StepBothFuel _ _      => absurd (noFinAtFuel Refl fin2)
-      StepBothFin f1 f2 obs => case finishedUnique fin2 f2 of Refl => (k ** f1 ** obs))
-    (\oracle, okO, args, h, entry, k => case rel oracle okO args h entry k of
-      StepBothFuel p12 _    => (k ** p12)
-      StepBothFin _ _ obs   => (k ** fst (matchObsToTracePrefixes obs)))
-    (\oracle, okO, args, h, entry, k => case rel oracle okO args h entry k of
-      StepBothFuel _ p21    => (k ** p21)
-      StepBothFin _ _ obs   => (k ** snd (matchObsToTracePrefixes obs)))
+    (\oracle, okO, args, h, entry, k => stepRelNoFault (rel oracle okO args h entry k))
+    (\oracle, okO, args, h, entry, k, fin1 => let (f2 ** obs) = stepRelFwd (rel oracle okO args h entry k) fin1 in (k ** f2 ** obs))
+    (\oracle, okO, args, h, entry, k, fin2 => let (f1 ** obs) = stepRelBwd (rel oracle okO args h entry k) fin2 in (k ** f1 ** obs))
+    (\oracle, okO, args, h, entry, k => (k ** stepRelTraceFwd (rel oracle okO args h entry k)))
+    (\oracle, okO, args, h, entry, k => (k ** stepRelTraceBwd (rel oracle okO args h entry k)))
 
 export
 0 directCallerFromShiftedStep :
@@ -1756,45 +1768,34 @@ directCallerFromShiftedStep atZero shifted =
   MkDirectCallerStepProof
     (\oracle, okO, args, h, entry, k =>
       let 0 nf1 = case k of
-                    Z   => let (h0 ** (eqZ, _)) = atZero oracle okO args h entry in rewrite eqZ in ()
-                    S j => case shifted oracle okO args h entry j of
-                             StepBothFuel _ _    => ()
-                             StepBothFin f1 _ _  => finNoFault f1
-          0 nf2 = case shifted oracle okO args h entry k of
-                    StepBothFuel _ _    => ()
-                    StepBothFin _ f2 _  => finNoFault f2
+                    Z   => let (_ ** (eqZ, _)) = atZero oracle okO args h entry in rewrite eqZ in ()
+                    S j => fst (stepRelNoFault (shifted oracle okO args h entry j))
+          0 nf2 = snd (stepRelNoFault (shifted oracle okO args h entry k))
       in (nf1, nf2))
     (\oracle, okO, args, h, entry, k1, fin1 => case k1 of
-      Z => let (h0 ** (eqZ, _)) = atZero oracle okO args h entry in absurd (noFinAtFuel eqZ fin1)
-      S j => case shifted oracle okO args h entry j of
-               StepBothFuel _ _      => absurd (noFinAtFuel Refl fin1)
-               StepBothFin f1 f2 obs => case finishedUnique fin1 f1 of Refl => (j ** f2 ** obs))
-    (\oracle, okO, args, h, entry, k2, fin2 => case shifted oracle okO args h entry k2 of
-      StepBothFuel _ _      => absurd (noFinAtFuel Refl fin2)
-      StepBothFin f1 f2 obs => case finishedUnique fin2 f2 of Refl => (S k2 ** f1 ** obs))
+      Z   => let (_ ** (eqZ, _)) = atZero oracle okO args h entry in absurd (noFinAtFuel eqZ fin1)
+      S j => let (f2 ** obs) = stepRelFwd (shifted oracle okO args h entry j) fin1 in (j ** f2 ** obs))
+    (\oracle, okO, args, h, entry, k2, fin2 =>
+      let (f1 ** obs) = stepRelBwd (shifted oracle okO args h entry k2) fin2 in (S k2 ** f1 ** obs))
     (\oracle, okO, args, h, entry, k1 => case k1 of
-      Z => let (_ ** (eqZ, prefZ)) = atZero oracle okO args h entry in (Z ** rewrite eqZ in prefZ)
-      S j => case shifted oracle okO args h entry j of
-               StepBothFuel p12 _  => (j ** p12)
-               StepBothFin _ _ obs => (j ** fst (matchObsToTracePrefixes obs)))
-    (\oracle, okO, args, h, entry, k2 => case shifted oracle okO args h entry k2 of
-      StepBothFuel _ p21  => (S k2 ** p21)
-      StepBothFin _ _ obs => (S k2 ** snd (matchObsToTracePrefixes obs)))
+      Z   => let (_ ** (eqZ, prefZ)) = atZero oracle okO args h entry in (Z ** rewrite eqZ in prefZ)
+      S j => (j ** stepRelTraceFwd (shifted oracle okO args h entry j)))
+    (\oracle, okO, args, h, entry, k2 => (S k2 ** stepRelTraceBwd (shifted oracle okO args h entry k2)))
 
 public export
-data OtherRootEv : {0 ph1, ph2 : Phase} -> {0 imports : RustRegistry} -> {0 plain : List Nat} ->
-                   (0 before : LinkedMod ph1 imports plain) ->
-                   (0 after  : LinkedMod ph2 imports plain) ->
-                   (0 rid : FnId) -> Type where
+data OtherRootEv {0 ph1, ph2 : Phase} {0 imports : RustRegistry} {0 pl : List Nat}
+                 (0 before : LinkedMod ph1 imports pl)
+                 (0 after  : LinkedMod ph2 imports pl)
+                 (0 rid : FnId) : Type where
   UnchangedRootEv : (0 f : FnGraph) ->
                     (0 hitB : find (\x => x.fnId == rid) before.mod.fns = Just f) ->
                     (0 hitA : find (\x => x.fnId == rid) after.mod.fns = Just f) ->
                     (0 ok : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
-                            (args : List Val) -> (h : Heap) -> (0 entry : RootEntryOk plain before.mod f args h) ->
+                            (args : List Val) -> (h : Heap) -> (0 entry : RootEntryOk pl before.mod f args h) ->
                             (k : Nat) -> (NoMachineFault (runFnWith oracle k before.mod.fns f args h),
                                           OutcomeClosed (runFnWith oracle k before.mod.fns f args h))) ->
                     (0 sameSteps : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
-                                   (args : List Val) -> (h : Heap) -> (0 entry : RootEntryOk plain before.mod f args h) ->
+                                   (args : List Val) -> (h : Heap) -> (0 entry : RootEntryOk pl before.mod f args h) ->
                                    (k : Nat) -> runFnWith oracle k before.mod.fns f args h = runFnWith oracle k after.mod.fns f args h) ->
                     OtherRootEv before after rid
   StepRootEv      : (0 f1, f2 : FnGraph) ->
