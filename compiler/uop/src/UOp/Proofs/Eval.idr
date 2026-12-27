@@ -1230,13 +1230,13 @@ decEqTyRefl t with (decEqTy t t)
 setAssocNatRestore _ _ _ [] eq = absurd eq
 setAssocNatRestore n old new ((k, w) :: rest) eq with (n == k) proof p
   _ | True =
-        let 0 eqNK : n = k
+        let 0 eqNK : Equal n k
             eqNK = eqNatTrue n k p
         in rewrite eqNK in rewrite eqNatSelf k in rewrite justInj eq in Refl
   _ | False =
         rewrite p in cong ((k, w) ::) (setAssocNatRestore n old new rest eq)
 
-0 setAssocNatHit : {0 v : Type} -> (n : Nat) -> (val : v) -> (rows : List (Nat, v)) ->
+0 setAssocNatHit : {0 v : Type} -> {0 old : v} -> (n : Nat) -> (val : v) -> (rows : List (Nat, v)) ->
                    lookup n rows = Just old ->
                    lookup n (setAssoc n val rows) = Just val
 setAssocNatHit _ _ [] eq = absurd eq
@@ -1247,17 +1247,22 @@ setAssocNatHit n val ((k, w) :: rest) eq with (n == k) proof p
 0 headDropMapWhole : (idx : Nat) -> (vs : List Val) -> (x : Val) ->
                      head' (drop idx vs) = Just x ->
                      head' (drop idx (map Whole vs)) = Just (Whole x)
-headDropMapWhole _     []        _ eq = absurd eq
+headDropMapWhole Z     []        _ eq = absurd eq
+headDropMapWhole (S _) []        _ eq = absurd eq
 headDropMapWhole Z     (_ :: _)  _ eq = cong (map Whole) eq
 headDropMapWhole (S k) (_ :: vs) x eq = headDropMapWhole k vs x eq
 
+0 fieldValOf : Field -> Maybe Val
+fieldValOf (Whole v) = Just v
+fieldValOf (Open _)  = Nothing
+
 0 traverseWhole : (vs : List Val) ->
-                  traverse (\case Whole w => Just w; Open _ => Nothing) (map Whole vs) = Just vs
+                  traverse fieldValOf (map Whole vs) = Just vs
 traverseWhole [] = Refl
-traverseWhole (_ :: vs) = rewrite traverseWhole vs in Refl
+traverseWhole (v :: vs) = rewrite traverseWhole vs in Refl
 
 0 plainMapWhole : (tag : CtorTag) -> (vs, ps : List Val) -> (h : Heap) ->
-                  Eval.plain tag (map Whole vs) h = Just ps -> ps = vs
+                  UOp.Eval.plain tag (map Whole vs) h = Just ps -> ps = vs
 plainMapWhole _ [] _ _ eq = sym (justInj eq)
 plainMapWhole tag (v :: vs) _ h eq with (elem tag.sumId h.uncounted)
   _ | False = absurd eq
@@ -1332,7 +1337,7 @@ export
                             [(TSum sid ** vCell)] hCell
                             = Done (Right (word W32 Unsigned (cast cid), hCell)) )
 directConTagStep _ _ _ _ _ _ _ _ _ sid cid vs h@(MkHeap nx objs cafs frs tr am rc unc)
-  with (Eval.plain (MkCtorTag sid cid) (map Whole vs) h) proof plEq
+  with (UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h) proof plEq
   _ | Just ps =
         rewrite decEqTyRefl (TSum sid) in
         rewrite decEqTyRefl (TInt W32 Unsigned) in
@@ -1355,7 +1360,7 @@ export
                             [(TSum sid ** vCell)] hCell
                           = Done (Right (fv, hCell))
 directConFieldStep _ _ _ _ _ _ sid cid idx fieldTy fv vs h@(MkHeap nx objs cafs frs tr am rc unc) hit
-  with (Eval.plain (MkCtorTag sid cid) (map Whole vs) h) proof plEq
+  with (UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h) proof plEq
   _ | Just ps =
         rewrite plainMapWhole (MkCtorTag sid cid) vs ps h plEq in
         rewrite hit in
@@ -1370,8 +1375,8 @@ directConFieldStep _ _ _ _ _ _ sid cid idx fieldTy fv vs h@(MkHeap nx objs cafs 
 
 export
 0 directFreshCellDropEquiv : (sid, cid : Nat) -> (vs : List Val) -> (h : Heap) ->
-                           (0 nonPlain : Eval.plain (MkCtorTag sid cid) (map Whole vs) h = Nothing) ->
-                           (0 allPlain : all isPlainVal vs = True) ->
+                           (0 nonPlain : UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h = Nothing) ->
+                           (0 allPlain : all UOp.Eval.isPlainVal vs = True) ->
                            (0 cl : heapAddrsClosed h = True) ->
                            (0 clT : heapTraceClosed h = True) ->
                            (0 keys : distinctKeysBelow h.next h.objects = True) ->
@@ -1380,7 +1385,7 @@ export
                            in ( dropVal VDFull (TSum sid ** vCell) hCell = Right hAfter
                               , HeapEquiv (presentAddrRel h) h hAfter )
 directFreshCellDropEquiv sid cid vs h@(MkHeap nx objs cafs frs tr am rc unc) nonPlain allPlain cl clT keys =
-  let 0 allFieldsPlain : all isPlainVal (map Eval.fieldToVal (map Whole vs)) = True
+  let 0 allFieldsPlain : all UOp.Eval.isPlainVal (map Eval.fieldToVal (map Whole vs)) = True
       allFieldsPlain = goPlain vs allPlain
       0 dropEq : dropVal VDFull (TSum sid ** VCell (At nx))
                    (MkHeap (S nx) ((nx, (Cells ** Live 0 (Cell (MkCtorTag sid cid) (map Whole vs)))) :: objs) cafs frs tr (S am) rc unc)
@@ -1393,14 +1398,14 @@ directFreshCellDropEquiv sid cid vs h@(MkHeap nx objs cafs frs tr am rc unc) non
       he = heapEquivIgnoreCounters (heapEquivFreshDead {k0 = Cells} h cl clT keys)
   in rewrite nonPlain in (dropEq, he)
   where
-    0 goPlain : (xs : List Val) -> all isPlainVal xs = True -> all isPlainVal (map Eval.fieldToVal (map Whole xs)) = True
+    0 goPlain : (xs : List Val) -> all UOp.Eval.isPlainVal xs = True -> all UOp.Eval.isPlainVal (map Eval.fieldToVal (map Whole xs)) = True
     goPlain [] _ = Refl
     goPlain (x :: xs) ok =
       let (hx, hxs) = splitAnd ok
       in rewrite hx in goPlain xs hxs
 
 0 releasePlainIgnored : (bound : Nat) -> (v : Val) -> (h : Heap) ->
-                        isPlainVal v = True ->
+                        UOp.Eval.isPlainVal v = True ->
                         evalRelease bound VDFull v h = Right h
 releasePlainIgnored _ v h ok with (owns v)
   _ | Plain       = Refl
@@ -1415,8 +1420,8 @@ export
 0 directFreshCellOwnedChildDropEquiv :
   (sid, cid, csid : Nat) -> (scalarVal : Val) -> (child : Addr Cells) -> (h : Heap) ->
   {0 extra : Nat} -> {0 childC : Contents Cells} ->
-  (0 scPlain : isPlainVal scalarVal = True) ->
-  (0 nonPlain : Eval.plain (MkCtorTag sid cid) (map Whole [scalarVal, (TSum csid ** VCell child)]) h = Nothing) ->
+  (0 scPlain : UOp.Eval.isPlainVal scalarVal = True) ->
+  (0 nonPlain : UOp.Eval.plain (MkCtorTag sid cid) (map Whole [scalarVal, (TSum csid ** VCell child)]) h = Nothing) ->
   (0 stChild : stateAt child h = Right (Live extra childC)) ->
   (0 cl : heapAddrsClosed h = True) ->
   (0 clT : heapTraceClosed h = True) ->
