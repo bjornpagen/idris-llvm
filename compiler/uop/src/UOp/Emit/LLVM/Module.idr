@@ -19,7 +19,6 @@ import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.Drop
 import UOp.Emit.LLVM.Control
-import UOp.Emit.LLVM.Contraction
 import UOp.Emit.LLVM.Release
 import UOp.Emit.LLVM.Shard
 import UOp.ExtSym
@@ -27,21 +26,11 @@ import UOp.Op
 import UOp.Pass.FrameCycles
 import UOp.Pass.Layout
 import UOp.Emit.Stack
-import UOp.Schedule.Contraction
-import UOp.Schedule.Physical
 import UOp.Typed
 import UOp.Types
 
 %hide Prelude.(>>)
 %default total
-
-||| Array clients lend raw storage and a fresh output. Managed Idris
-||| functions keep their own calling convention and ownership lowering.
-export
-emitArrayModule : VerifiedKernel -> List LaunchArg -> Either KernelError String
-emitArrayModule kernel args = do
-  body <- emitCpuContraction kernel args
-  pure ("target triple = \"" ++ targetTriple (hwTargetId (kernelTarget kernel)) ++ "\"\n\n" ++ body)
 
 -- 1. Runtime Entry Trampoline (`__idris_body`, `__idris_release_cells`, `@main`)
 

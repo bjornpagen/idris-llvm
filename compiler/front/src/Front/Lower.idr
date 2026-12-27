@@ -17,6 +17,7 @@ import Core.TT
 import Core.TT.Binder
 import Core.TT.Term
 import Data.Buffer
+import Data.DPair
 import Data.List
 import Data.List1
 import Data.Maybe
@@ -487,8 +488,8 @@ otherExports rw fc (name :: names) =
 
 -- Operations and elisions come from the same lowering run. The emitter
 -- cannot reconstruct this relation from a decoded list of functions.
-finishSource : Execution -> (0 hw : HwTarget) -> (imports : RustRegistry) -> String -> Entry -> LowerState ->
-               UIRModule -> Either FrontErr (SourceGraph hw imports)
+finishSource : (intent : Execution) -> (0 hw : HwTarget) -> (imports : RustRegistry) -> String -> Entry -> LowerState ->
+               UIRModule -> Either FrontErr (Subset (SourceGraph hw imports) (\src => src.intent = intent))
 finishSource intent hw imports path entry st raw = do
   let malformed = ErrInternal path . Misbuilt . show
   (m, place) <- mapFst malformed (numbered raw)
@@ -501,12 +502,12 @@ finishSource intent hw imports path entry st raw = do
   uses <- for (concat (values st.useSites)) $ \u => do
     home <- mapFst malformed (place (fst (carrierSite u)))
     Right (Forwarded (carrierSite u) home (carrierBytes u))
-  Right (Translated intent image path checked (Interpreted sources uses))
+  Right (Element (Translated intent image path checked (Interpreted sources uses)) Refl)
 
 export
 lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-              Entry -> CheckedWorld -> String -> Bool -> Execution -> (0 hw : HwTarget) ->
-              (imports : RustRegistry) -> Core (Either FrontErr (SourceGraph hw imports))
+              Entry -> CheckedWorld -> String -> Bool -> (intent : Execution) -> (0 hw : HwTarget) ->
+              (imports : RustRegistry) -> Core (Either FrontErr (Subset (SourceGraph hw imports) (\src => src.intent = intent)))
 lowerModule entry world path doTrace intent hw imports = do
   let mainMod = worldRoot world
   defs <- get Ctxt

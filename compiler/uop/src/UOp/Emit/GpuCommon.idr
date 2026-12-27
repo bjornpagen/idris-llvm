@@ -1,8 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Single checked GPU physical realization shared by Metal, PTX, and GPUPlan v1:
-||| profile-indexed sealed static certificates (`GpuKernelSpec p`), zero-replan
-||| dynamic bindings (`BoundLaunch p spec`), post-compile clearance (`ClearedLaunch`),
+||| static plans, dynamic bindings, arithmetic-authorized artifacts and post-compile clearance,
 ||| shared footprint/cooperation checks, and bit-exact literal codecs.
 module UOp.Emit.GpuCommon
 
@@ -14,17 +13,17 @@ import Data.Nat
 import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Data.String
+import Data.Vect
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.InlineUtil
 import UOp.Schedule.Contraction
-import UOp.Schedule.CostModel
 import UOp.Schedule.Legality
 import public UOp.Schedule.Physical
 import UOp.Schedule.Search
-import UOp.Schedule.Spec
+import public UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -184,9 +183,7 @@ Show PlanRefusal where
 
 public export
 data PlanFailure
-  = PlanProfileError ProfileRefusal
-  | PlanLegalityError LegalErr
-  | PlanWinnerError WinnerError
+  = PlanLegalityError LegalErr
   | PlanStorageError StorageFault
   | PlanUnsupported PlanRefusal
   | PlanMissingParam Nat
@@ -201,25 +198,12 @@ checkBacking = mapFst PlanStorageError
 
 public export
 Show PlanFailure where
-  show (PlanProfileError e)       = show e
   show (PlanLegalityError e)      = show e
-  show (PlanWinnerError e)        = show e
   show (PlanStorageError s)       = show s
   show (PlanUnsupported s)        = show s
   show (PlanMissingParam sl)      = "missing launch parameter slot " ++ show sl
   show (PlanNegativeExtent sl v)  = "negative extent " ++ show v ++ " at slot " ++ show sl
   show (PlanGridOverflow ax n l)  = "grid" ++ dimSuffix ax ++ " overflow: " ++ show n ++ " > " ++ show l
-
-||| Explicit realization request — eliminates silent fallback from failed
-||| specialized operations to element launches.
-public export
-data PlanRequest : GpuProfileId -> Type where
-  ReqElement      : PlanRequest p
-  ReqWarpReduce   : PlanRequest p
-  ReqGroupReduce  : {auto 0 isMetal : gpuBackend p = BackendMetal} -> PlanRequest p
-  ReqMatrixFixed  : ContractionSchedule -> PlanRequest p
-  ReqMatrixWinner : GpuTuningSku p -> (source, compiler, tool : Bits64) -> ContractionSchedule -> MeasuredWinner -> PlanRequest p
-  ReqMatrixAuto   : PlanRequest p
 
 public export
 data CheckedContractionKind : Type where
@@ -736,22 +720,20 @@ realize : (p : GpuProfileId) -> PlanRequest p -> VerifiedKernel -> Either PlanFa
 
 export
 data GpuKernelSpec : (p : GpuProfileId) -> Type where
-  MkGpuKernelSpec :
-    (kernel : VerifiedKernel) -> (0 req : PlanRequest p) ->
-    (0 target : hwTargetId (kernelTarget kernel) = TgtGpu p) ->
+  MkGpuKernelSpec : (kernel : VerifiedKernel) -> (0 req : PlanRequest p) ->
+    (grant : FpContract) -> (0 target : kernelOrder kernel = Grid p req grant) ->
     (r : Realization p) -> (0 selected : realize p req kernel = Right r) -> GpuKernelSpec p
 
 realization : GpuKernelSpec p -> Realization p
-realization (MkGpuKernelSpec _ _ _ r _) = r
+realization (MkGpuKernelSpec _ _ _ _ r _) = r
 
 export plannedKernel : GpuKernelSpec p -> VerifiedKernel
-plannedKernel (MkGpuKernelSpec k _ _ _ _) = k
+plannedKernel (MkGpuKernelSpec k _ _ _ _ _) = k
 export
 0 plannedRequest : GpuKernelSpec p -> PlanRequest p
-plannedRequest (MkGpuKernelSpec _ req _ _ _) = req
-export
-0 plannedTarget : (s : GpuKernelSpec p) -> hwTargetId (kernelTarget (plannedKernel s)) = TgtGpu p
-plannedTarget (MkGpuKernelSpec _ _ target _ _) = target
+plannedRequest (MkGpuKernelSpec _ req _ _ _ _) = req
+export plannedGrant : GpuKernelSpec p -> FpContract
+plannedGrant (MkGpuKernelSpec _ _ grant _ _ _) = grant
 
 export (.profile)        : {p : GpuProfileId} -> GpuKernelSpec p -> GpuProfileId
 (.profile) {p} _ = p
@@ -863,13 +845,6 @@ Show DeviceFault where
 export scratchAt : GpuKernelSpec p -> UOpId -> Either DeviceFault SharedBuffer
 scratchAt spec u = maybe (Left (MissingScratch u)) Right (SM.lookup u (realization spec).scratch)
 
-export
-requireArithmetic : FpContract -> GpuKernelSpec p -> Either DeviceFault FpContract
-requireArithmetic grant spec =
-  let law = requiredArithmetic spec
-  in if combineRights grant law == grant then Right law
-     else Left (ArithmeticDenied law grant)
-
 public export
 sanitizeKernelName : String -> String
 sanitizeKernelName raw =
@@ -880,17 +855,6 @@ sanitizeKernelName raw =
 
 export (.name) : GpuKernelSpec p -> String
 (.name) spec = sanitizeKernelName spec.body.fnName
-
-export
-emitKernelBatch : (DeviceFault -> e) -> (GpuKernelSpec p -> Either e a) -> List (GpuKernelSpec p) -> Either e (List a)
-emitKernelBatch fault emit = go SS.empty []
-  where
-    go : SS.SortedSet String -> List a -> List (GpuKernelSpec p) -> Either e (List a)
-    go _ acc [] = Right (reverse acc)
-    go seen acc (k :: ks) =
-      let name = k.name in
-      if SS.contains name seen then Left (fault (DuplicateKernel name))
-      else do res <- emit k; go (SS.insert name seen) (res :: acc) ks
 
 export (.usesTensorMma) : GpuKernelSpec p -> Bool
 (.usesTensorMma) spec = case spec.launch of MapTiledMma _ => True; _ => False
@@ -1398,17 +1362,11 @@ decision : (choice : Maybe a) -> Maybe (Subset a (\x => choice = Just x))
 decision Nothing  = Nothing
 decision (Just x) = Just (Element x Refl)
 
-scheduleMma : (p : GpuProfileId) -> IndexedGraph -> VerifiedKernel -> PlanRequest p ->
+scheduleMma : (p : GpuProfileId) -> IndexedGraph -> VerifiedKernel -> ContractionSchedule ->
               Either PlanFailure (LaunchMapping p)
-scheduleMma p ig kernel req = do
+scheduleMma p ig kernel sched = do
   ProductForm d seed _ <- pure (kernelForm kernel) | _ => refuse NotContraction
-  vs <- case req of
-    ReqMatrixFixed sched => mapFst PlanLegalityError (checkContractionSchedule p d seed sched)
-    ReqMatrixWinner sku src comp tool tile w =>
-      let key = buildMeasuredKey p sku kernel.graph d seed src comp tool tile
-      in either (Left . PlanWinnerError) (Right . winnerSchedule) (verifyMeasuredWinner p d seed key w)
-    ReqMatrixAuto => mapFst PlanLegalityError (checkContractionSchedule p d seed (defaultGpuSchedule p d))
-    _ => refuse NotContraction
+  vs <- mapFst PlanLegalityError (checkContractionSchedule p d seed sched)
   when (isJust d.rowOffSlot) (refuse DynamicRow)
   let Just (Element fmt selected) = decision (mmaFragment p d)
         | Nothing => Left (PlanLegalityError ErrTensorCoreUnsupported)
@@ -1655,8 +1613,8 @@ realize p req kernel = do
           in Right (MapElement2D (axis row b.rows) (axis col b.cols), [])
     ReqWarpReduce => reduceAt dests !(matchWarpLaunch p fg ig width)
     ReqGroupReduce {isMetal} => reduceAt dests !(matchMetalGroup p {isMetal} fg ig width)
-    _ => do
-      mapping <- scheduleMma p ig kernel req
+    ReqMatrixFixed sched => do
+      mapping <- scheduleMma p ig kernel sched
       Right (mapping, [])
   let (bx, by, bz) = launchBlockDims lm
       threads = bx * by * bz
@@ -1701,12 +1659,12 @@ realize p req kernel = do
 ||| includes the selected algorithm, both axes, all bindings and the bill.
 export
 planGpuKernel : (p : GpuProfileId) -> (req : PlanRequest p) -> (kernel : VerifiedKernel) ->
-                Either PlanFailure (Subset (GpuKernelSpec p) (\s => (plannedKernel s = kernel, plannedRequest s = req)))
-planGpuKernel p req kernel with (verifyGpuTarget p (kernelTarget kernel))
-  _ | Left err = Left (PlanProfileError err)
-  _ | Right target with (realize p req kernel) proof selected
-    _ | Left err = Left err
-    _ | Right r = Right (Element (MkGpuKernelSpec kernel req target r selected) (Refl, Refl))
+                (grant : FpContract) -> (0 target : kernelOrder kernel = Grid p req grant) ->
+                Either PlanFailure (Subset (GpuKernelSpec p) (\s =>
+                  (plannedKernel s = kernel, plannedRequest s = req, plannedGrant s = grant)))
+planGpuKernel p req kernel grant target with (realize p req kernel) proof selected
+  _ | Left err = Left err
+  _ | Right r = Right (Element (MkGpuKernelSpec kernel req grant target r selected) (Refl, Refl, Refl))
 
 resources : {p : GpuProfileId} -> GpuKernelSpec p -> List LaunchArg -> Either PlanFailure (DispatchGrid, StaticBill)
 
@@ -1775,24 +1733,62 @@ bindLaunch {p} spec args with (resources spec args) proof projected
     Right adm <- pure (admitStaticBill p bill) | Left err => Left (PlanLegalityError err)
     Right (MkBoundLaunch spec args grid bill projected adm)
 
-||| Sealed launch cleared for device submission ONLY after post-compile facts
-||| (`ptxas` regs / `MTLComputePipelineState` limits / dynamic opt-in) are `Known`.
+-- Permission belongs to this binding. The grant can be wider than the
+-- required arithmetic, but only the latter is recorded in the device ABI.
 export
-data ClearedLaunch : (p : GpuProfileId) -> GpuKernelSpec p -> Type where
-  MkClearedLaunch : (bound : BoundLaunch p spec) -> (facts : PostCompileFacts) ->
-                    (cleared : LaunchCleared p (boundBill bound) facts) -> ClearedLaunch p spec
+data GpuArtifact : GpuProfileId -> Type where
+  Authorized : {0 spec : GpuKernelSpec p} -> (launch : BoundLaunch p spec) ->
+               (0 rights : (combineRights (plannedGrant spec) (requiredArithmetic spec) == plannedGrant spec) = True) ->
+               GpuArtifact p
 
-export clearedBound : ClearedLaunch p spec -> BoundLaunch p spec
-clearedBound (MkClearedLaunch b _ _) = b
-export clearedFacts : ClearedLaunch p spec -> PostCompileFacts
+export artifactSpec : GpuArtifact p -> GpuKernelSpec p
+artifactSpec (Authorized b _) = boundSpec b
+export artifactLaunch : (a : GpuArtifact p) -> BoundLaunch p (artifactSpec a)
+artifactLaunch (Authorized b@(MkBoundLaunch _ _ _ _ _ _) _) = b
+export artifactArithmetic : GpuArtifact p -> FpContract
+artifactArithmetic a = requiredArithmetic (artifactSpec a)
+
+export
+authorizeLaunch : {0 spec : GpuKernelSpec p} -> (ready : BoundLaunch p spec) ->
+                  Either DeviceFault (Subset (GpuArtifact p) (\a => artifactLaunch a ~=~ ready))
+authorizeLaunch ready@(MkBoundLaunch s _ _ _ _ _) =
+  let law = requiredArithmetic s
+      grant = plannedGrant s in
+  case decideBool (combineRights grant law == grant) of
+    IsFalse _ => Left (ArithmeticDenied law grant)
+    IsTrue ok => Right (Element (Authorized ready ok) Refl)
+
+export
+emitKernelBatch : (DeviceFault -> e) -> (GpuArtifact p -> Either e a) -> (ks : List (GpuArtifact p)) ->
+                  Either e (Vect (length ks) a)
+emitKernelBatch fault emit = go SS.empty []
+  where
+    go : {0 n : Nat} -> SS.SortedSet String -> Vect n a -> (ks : List (GpuArtifact p)) ->
+         Either e (Vect (n + length ks) a)
+    go {n} _ acc [] = rewrite plusZeroRightNeutral n in Right (reverse acc)
+    go {n} seen acc (k :: ks) = do
+      let name = (artifactSpec k).name
+      when (SS.contains name seen) (Left (fault (DuplicateKernel name)))
+      res <- emit k
+      rewrite sym (plusSuccRightSucc n (length ks)) in go (SS.insert name seen) (res :: acc) ks
+
+||| Submission also requires the post-compile facts for this bound bill.
+export
+data ClearedLaunch : (p : GpuProfileId) -> GpuArtifact p -> Type where
+  MkClearedLaunch : (a : GpuArtifact p) -> (facts : PostCompileFacts) ->
+                    (cleared : LaunchCleared p (boundBill (artifactLaunch a)) facts) -> ClearedLaunch p a
+
+export clearedBound : ClearedLaunch p a -> BoundLaunch p (artifactSpec a)
+clearedBound (MkClearedLaunch a _ _) = artifactLaunch a
+export clearedFacts : ClearedLaunch p a -> PostCompileFacts
 clearedFacts (MkClearedLaunch _ f _) = f
 
 export
-clearBoundLaunch : {p : GpuProfileId} -> {0 spec : GpuKernelSpec p} -> (bl : BoundLaunch p spec) -> (facts : PostCompileFacts) ->
-                   Either PlanFailure (ClearedLaunch p spec)
-clearBoundLaunch {p} bl facts = case clearForLaunch p (boundAdmitted bl) facts of
+clearBoundLaunch : {p : GpuProfileId} -> (a : GpuArtifact p) -> (facts : PostCompileFacts) ->
+                   Either PlanFailure (ClearedLaunch p a)
+clearBoundLaunch {p} a facts = case clearForLaunch p (boundAdmitted (artifactLaunch a)) facts of
   Left err => Left (PlanLegalityError err)
-  Right cl => Right (MkClearedLaunch bl facts cl)
+  Right cl => Right (MkClearedLaunch a facts cl)
 
 -- 9. Pure IEEE-754 Literal Codecs & On-Demand Pure Recipe Materialization
 
@@ -1841,9 +1837,10 @@ formatMslFloatBits b tyName ty =
        in case ty of TF16 => "half(" ++ lit ++ ")"; TBF16 => "bfloat(" ++ lit ++ ")"; _ => lit
 
 export
-demandGpu : (DeviceFault -> e) -> FnGraph -> IndexedGraph -> (st -> UOpId -> Bool) ->
+demandGpu : (DeviceFault -> e) -> GpuArtifact p -> (st -> UOpId -> Bool) ->
             (UOpNode -> st -> Either e st) -> List UOpId -> st -> Either e st
-demandGpu fault fg ig ready = foldRecipes fg.nodes recipe ready (fault . UnavailableOperand)
+demandGpu fault a ready = foldRecipes (artifactSpec a).body.nodes recipe ready (fault . UnavailableOperand)
   where
     recipe : UOpId -> Maybe UOpNode
-    recipe u = if SS.contains u ig.anchored then Nothing else findNodeM ig u
+    recipe u = let ig = indexKernel (artifactSpec a) in
+               if SS.contains u ig.anchored then Nothing else findNodeM ig u

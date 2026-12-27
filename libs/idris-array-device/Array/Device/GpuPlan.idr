@@ -13,6 +13,7 @@ import Hash.KT128.Raw
 import System
 import System.File
 import UOp.Arena
+import UOp.Emit.Delivery
 import UOp.Emit.Metal
 import UOp.Emit.PTX
 import UOp.ExtSym
@@ -87,15 +88,24 @@ codeBytes src =
       Just bytes <- slice b (i + 40) n | Nothing => pure False
       writeDigest b i !(hashRawSlices [bytes])
 
+-- A GPUP program is a single entry. Only PTX carries a register budget.
 export
-launchCode : (p : GpuProfileId) -> {0 spec : GpuKernelSpec p} -> BoundLaunch p spec -> Either String (Block, Nat)
-launchCode (ProfMetal tier) ready = do
-  source <- mapFst show (emitMetal [boundSpec ready])
-  pure (codeBytes source, 0)
-launchCode (ProfPtx tier) ready = do
-  ptx <- mapFst show (emitPTX tier [boundSpec ready])
-  [plan] <- pure ptx.bindingPlans | _ => Left "expected one PTX entry"
-  pure (codeBytes ptx.ptxSource, plan.maxRegsPerThread)
+data Shader : (0 p : GpuProfileId) -> (0 image : GpuArtifact p) -> Type where
+  MSL : MetalSource (ProfMetal tier) [a] -> Shader (ProfMetal tier) a
+  PTX : PtxEmitResult tier [a] -> Shader (ProfPtx tier) a
+
+export
+launchCode : (p : GpuProfileId) -> (a : GpuArtifact p) -> Either String (Shader p a)
+launchCode (ProfMetal tier) a = MSL <$> mapFst show (emitMetal {p = ProfMetal tier} [a])
+launchCode (ProfPtx tier) a = PTX <$> mapFst show (emitPTX tier [a])
+
+export shaderBytes : Shader p a -> Block
+shaderBytes (MSL unit) = codeBytes unit.metalSource
+shaderBytes (PTX unit) = codeBytes unit.ptxSource
+
+export registerLimit : Shader p a -> Nat
+registerLimit (MSL _) = 0
+registerLimit (PTX unit) = (singleBinding unit).maxRegsPerThread
 
 export materialize : Block -> IO (Either String Buffer)
 materialize (Invalid e) = pure (Left e)
@@ -117,14 +127,10 @@ requests hw stream (Element src _ :: fs) = do
   let m = src.input.mod
       payload = encodeRequestHeader hw src ++ encodeListElems (encodeFnBody (moduleBodies m)) m.fns
       n = length payload
-  Right buf <- materialize (extent n <+> Put n (\b,i => fill b i payload))
+  Right buf <- materialize (extent n <+> Put n (\b,i => fillBuf b i payload $> True))
     | Left e => pure (Left e)
   updateRaw stream !(wholeBuffer buf)
   requests hw stream fs
-  where
-    fill : Buffer -> Int -> List Bits8 -> IO Bool
-    fill b i [] = pure True
-    fill b i (x :: xs) = do setBits8 b i x; fill b (i + 1) xs
 
 export size : Nat -> Block -> Block
 size _ (Invalid e) = Invalid e

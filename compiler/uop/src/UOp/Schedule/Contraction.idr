@@ -9,6 +9,7 @@ import Data.List
 import Front
 import UOp.Arena
 import UOp.Bits
+import UOp.Emit.Delivery
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
@@ -152,7 +153,7 @@ data KernelError
   = GraphPlan PipelineError | KernelStorage StorageFault
   | NonProduct ContractionReject | SignatureChanged | NotClosed | BadPorts | BadABI
   | MissingRange UOpId | BadRange UOpId | RangeBinding UOpId
-  | CpuProfile ProfileRefusal | CpuLegality LegalErr | CpuTargetMismatch
+  | CpuLegality LegalErr | CpuRequestMismatch
   | CpuSlot Nat | CpuRows | CpuRhs | CpuOperand Ty MmaInputRounding
   | CpuOutput Ty | CpuAccumulator Ty | CpuSymbol
 
@@ -168,16 +169,15 @@ Show KernelError where
   show (MissingRange u) = "missing product range " ++ show u
   show (BadRange u) = "invalid product range " ++ show u
   show (RangeBinding u) = "product range binding mismatch at " ++ show u
-  show (CpuProfile err) = show err
   show (CpuLegality err) = show err
-  show CpuTargetMismatch = "CPU kernel target does not match requested CPU profile"
+  show CpuRequestMismatch = "CPU row operation and requested schedule disagree"
   show (CpuSlot i) = "CPU kernel expects a flat view or signed i64 bound at slot " ++ show i
   show CpuRows = "row output requires a unique buffer"
   show CpuRhs = "CPU tiles require a strided RHS"
   show (CpuOperand t r) = "unsupported CPU input " ++ show t ++ " with " ++ show r
   show (CpuOutput t) = "unsupported CPU result type " ++ show t
   show (CpuAccumulator t) = "CPU register tiles require F32 accumulation, got " ++ show t
-  show CpuSymbol = "CPU kernel name contains a control character"
+  show CpuSymbol = "CPU kernel name is empty or contains a control character"
 
 boundValue : (Nat -> Either StorageFault (Maybe Integer)) -> AffineBound -> Either StorageFault (Maybe Integer)
 boundValue _ (BoundNat n) = Right (Just (cast n))
@@ -626,25 +626,30 @@ inspect input fg = do
       unless (loop.extent == bound) (Left (RangeBinding site))
       Right (site, loop.body)
 
-record Admission (0 chip : HwTarget) (0 entry : FnGraph) (0 form : KernelForm) where
+record Admission (0 order : KernelOrder) (0 entry : FnGraph) (0 form : KernelForm) where
   constructor Planned
-  0 src : SourceGraph chip UOp.ExtSym.noImports
+  0 src : SourceGraph (kernelHardware order) UOp.ExtSym.noImports
   0 input : KernelSource
-  0 bound : src.input.mod = kernelModule (sourceGraph input) []
-  0 plan : ArrayProgram UOp.ExtSym.noImports chip src
-  0 scheduled : prepareArrays OptNotesOff chip noImports src = Right plan
+  0 bound : (src.input.mod = kernelModule (sourceGraph input) [], src.intent.artifact = EmitKernel input order)
+  0 permit : Permission src
+  0 plan : ArrayProgram UOp.ExtSym.noImports (kernelHardware order) src
+  0 scheduled : prepareArrays OptNotesOff (kernelHardware order) noImports src = Right plan
   0 exact : (arrayModule plan).fns = [entry]
   axes : Maybe (UOpId, UOpId)
   0 matched : inspect input entry = Right (form, axes)
 
 export
 data VerifiedKernel : Type where
-  Checked : (chip : HwTarget) -> (fg : FnGraph) -> (form : KernelForm) -> Admission chip fg form ->
+  Checked : (0 order : KernelOrder) -> (fg : FnGraph) -> (form : KernelForm) -> Admission order fg form ->
             (0 owned : portModes (entryArgs fg) form = True) -> VerifiedKernel
 
 export
-kernelTarget : VerifiedKernel -> HwTarget
-kernelTarget (Checked chip _ _ _ _) = chip
+0 kernelOrder : VerifiedKernel -> KernelOrder
+kernelOrder (Checked order _ _ _ _) = order
+
+export
+0 kernelTarget : VerifiedKernel -> HwTarget
+kernelTarget k = kernelHardware (kernelOrder k)
 
 export
 (.graph) : VerifiedKernel -> FnGraph
@@ -675,11 +680,12 @@ productGrid (Checked _ _ (ProductForm _ _ (Right b)) admission _) = map (\(y,x) 
 productGrid _ = Nothing
 
 export
-verifySource : (target : HwTarget) -> (input : KernelSource) -> (src : SourceGraph target UOp.ExtSym.noImports) ->
-               (0 bound : src.input.mod = kernelModule (sourceGraph input) []) ->
+verifySource : (order : KernelOrder) -> (input : KernelSource) -> (src : SourceGraph (kernelHardware order) UOp.ExtSym.noImports) ->
+               (0 bound : (src.input.mod = kernelModule (sourceGraph input) [], src.intent.artifact = EmitKernel input order)) ->
+               (0 permit : Permission src) ->
                Either KernelError (Subset VerifiedKernel (\k =>
-                 (kernelTarget k = target, kernelInput k = input, kernelSource k ~=~ src)))
-verifySource target input src bound with (prepareArrays OptNotesOff target noImports src) proof scheduled
+                 ((kernelTarget k = kernelHardware order, kernelInput k = input, kernelSource k ~=~ src), kernelOrder k = order)))
+verifySource order input src bound permit with (prepareArrays OptNotesOff (kernelHardware order) noImports src) proof scheduled
   _ | Left err = Left (GraphPlan err)
   _ | Right plan with ((arrayModule plan).fns) proof exact
     _ | [entry] with (inspect input entry) proof matched
@@ -687,6 +693,6 @@ verifySource target input src bound with (prepareArrays OptNotesOff target noImp
       _ | Right (form, axes) = case decideBool (portModes (entryArgs entry) form) of
         IsFalse _ => Left BadPorts
         IsTrue owned =>
-          let admitted = Planned src input bound plan scheduled exact axes matched
-          in Right (Element (Checked target entry form admitted owned) (Refl, Refl, Refl))
+          let admitted = Planned src input bound permit plan scheduled exact axes matched
+          in Right (Element (Checked order entry form admitted owned) ((Refl, Refl, Refl), Refl))
     _ | _ = Left NotClosed

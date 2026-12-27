@@ -43,20 +43,21 @@ emitCtaReduce lane warp nw ac ty acc pad st0 = do
   Right (label skipWarp s11)
 
 export
-emitWarpButterflyReducePlan : {tier : PtxTier} -> (spec : GpuKernelSpec (ProfPtx tier)) -> PtxParams spec ->
-                              (planMatch : WarpReduceMatch) -> PtxReduction spec.launch planMatch ->
+emitWarpButterflyReducePlan : {tier : PtxTier} -> (a : GpuArtifact (ProfPtx tier)) -> PtxParams a ->
+                              (planMatch : WarpReduceMatch) -> PtxReduction (artifactSpec a).launch planMatch ->
                               (List UOpId -> PtxState -> Either PtxFault PtxState) ->
                               (RegionId -> String -> AcOp -> PtxScalarTy -> PtxState -> Either PtxFault PtxState) ->
-                              Either PtxFault (PtxBody (ProfPtx tier) spec)
-emitWarpButterflyReducePlan {tier} spec params planMatch mode span step = do
-  let warp = (gpuLimits (ProfPtx tier)).group.subgroupWidth
+                              Either PtxFault (PtxBody (ProfPtx tier) a)
+emitWarpButterflyReducePlan {tier} a params planMatch mode span step = do
+  let spec = artifactSpec a
+      warp = (gpuLimits (ProfPtx tier)).group.subgroupWidth
       p    = planMatch.reduction
   sc <- parsePtxScalarTy p.red.accTy
   let nw = natDiv spec.blockX warp
       (remMode, scratch) = case mode of
         RowPerWarp {} => (RemWarpLockstepMask, [])
         SingleCta {}  => (RemCtaWarpMask nw, [Reserve WarpSums (nw * ptxScalarBytes sc)])
-  s1 <- loadValidatedParamsP spec params
+  s1 <- loadValidatedParamsP a params
   let (tid, s2) = r32 s1
       (lane, s3) = r32 s2
       (warpR, s4) = r32 s3
@@ -66,7 +67,7 @@ emitWarpButterflyReducePlan {tier} spec params planMatch mode span step = do
          $ mov ".u32" tid "%tid.x" s5
   (first, stride, s7) <- case mode of
     RowPerWarp row rows _ => do
-      root <- demandP spec [rows] s6
+      root <- demandP a [rows] s6
       limit <- lookupRegP root rows
       let (cta, sa) = r32 root
           (index, sb) = r64 sa
@@ -81,7 +82,7 @@ emitWarpButterflyReducePlan {tier} spec params planMatch mode span step = do
     SingleCta {} =>
       Right (tid, spec.blockX, s6)
   pre <- span planMatch.preS s7
-  s8 <- demandP spec [p.red.extent, p.red.seed] pre
+  s8 <- demandP a [p.red.extent, p.red.seed] pre
   limit <- lookupRegP s8 p.red.extent
   seed <- lookupRegP s8 p.red.seed
   pad <- case p.padding of
@@ -110,7 +111,7 @@ emitWarpButterflyReducePlan {tier} spec params planMatch mode span step = do
   s22 <- span planMatch.postS (bindP p.redId value (label finish s21))
   s23 <- case mode of
     SingleCta (Just rv) _ => do
-      ready <- demandP spec [rv] s22
+      ready <- demandP a [rv] s22
       ret <- lookupRegP ready rv
       retSc <- parsePtxScalarTy spec.body.retTy
       Right (emitStoreScalarP retSc ready.outBufReg ret False ready)

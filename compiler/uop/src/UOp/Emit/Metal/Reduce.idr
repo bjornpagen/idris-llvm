@@ -48,11 +48,11 @@ stripe ind decl iv extent lane stride st =
 
 data Merge = SharedPartials | GlobalBlock | RowWarp
 
-emitFold : GpuKernelSpec p -> Nat -> Merge -> CooperativeFold ->
+emitFold : GpuArtifact p -> Nat -> Merge -> CooperativeFold ->
            (Reduction -> Nat -> String -> MetalState -> Either MetalFault MetalState) ->
            MetalState -> Either MetalFault MetalState
-emitFold spec ind merge f step st = do
-  ready <- demandM spec ind [f.red.extent, f.red.seed] st
+emitFold a ind merge f step st = do
+  ready <- demandM a ind [f.red.extent, f.red.seed] st
   let (lane, stride) = case merge of RowWarp => ("simd_lane", "32ul"); _ => ("lid", "tg_size")
       extent = nameOf ready f.red.extent
       seed = nameOf ready f.red.seed
@@ -67,7 +67,7 @@ emitFold spec ind merge f step st = do
       seeded = \v => extent ++ " > 0l ? " ++ mslCombine f.red.step seed v ++ " : " ++ seed
       leader = \s => emitLine ind ("if (" ++ lane ++ " == 0u) { " ++ rv ++ " = " ++ seeded rv ++ ";") s
       merged = case merge of
-        GlobalBlock => leader (emitGlobalCombine f.red spec.blockX pad rv acc local)
+        GlobalBlock => leader (emitGlobalCombine f.red (artifactSpec a).blockX pad rv acc local)
         RowWarp => leader (emitLine ind (ty ++ " " ++ rv ++ " = " ++ simd acc ++ ";") local)
         SharedPartials =>
           let incoming = "simd_lane < ((tg_size + 31u) >> 5u) ? as_type<" ++ ty ++ ">(partials[simd_lane]) : " ++ pad
@@ -79,9 +79,9 @@ emitFold spec ind merge f step st = do
             , "const " ++ ty ++ " " ++ rv ++ " = " ++ seeded acc ++ ";" ] local
   pure (bindVar f.redId rv merged)
 
-openRow : GpuKernelSpec p -> String -> (UOpId, UOpId) -> MetalState -> Either MetalFault MetalState
-openRow spec index (rp, rows) st = do
-  root <- demandM spec 1 [rows] st
+openRow : GpuArtifact p -> String -> (UOpId, UOpId) -> MetalState -> Either MetalFault MetalState
+openRow a index (rp, rows) st = do
+  root <- demandM a 1 [rows] st
   let row = "v" ++ show rp
   pure (emitLines 1 ["const long " ++ row ++ " = " ++ index ++ ";",
                      "if (" ++ row ++ " < " ++ nameOf root rows ++ ") {"] (bindVar rp row root))
@@ -93,28 +93,28 @@ groupOf (MapGroupPerRow _ _ rp rows plan) = Just (plan, Just (rp, rows))
 groupOf _ = Nothing
 
 export
-emitMetalGroup : (spec : GpuKernelSpec p) -> (plan : RowFoldPlan) -> (domain : Maybe (UOpId, UOpId)) ->
-                 (0 chosen : groupOf spec.launch = Just (plan, domain)) ->
+emitMetalGroup : (a : GpuArtifact p) -> (plan : RowFoldPlan) -> (domain : Maybe (UOpId, UOpId)) ->
+                 (0 chosen : groupOf (artifactSpec a).launch = Just (plan, domain)) ->
                  (UOpNode -> Nat -> MetalState -> Either MetalFault MetalState) ->
                  (Reduction -> Nat -> String -> MetalState -> Either MetalFault MetalState) ->
                  MetalState -> Either MetalFault MetalState
-emitMetalGroup spec plan domain _ stmt step st = do
-  let parts = show (rowPartialCount spec.blockX)
+emitMetalGroup a plan domain _ stmt step st = do
+  let parts = show (rowPartialCount (artifactSpec a).blockX)
       init = emitLine 1 ("threadgroup uint partials[" ++ parts ++ "];") st
-  start <- maybe (Right (emitLine 1 "{" init)) (\row => openRow spec "long(tgid)" row init) domain
+  start <- maybe (Right (emitLine 1 "{" init)) (\row => openRow a "long(tgid)" row init) domain
   results <- loops plan.folds start
   done <- case plan.output of
-    LeaderStores post => emitStmtsSpanM spec post 3 stmt
+    LeaderStores post => emitStmtsSpanM a post 3 stmt
                            (emitLine 2 "if (lid == 0u) {" results)
     ColumnLoop body col width => do
-      ready <- demandM spec 2 [width] results
-      emitStmtsSpanM spec body.stmts 3 stmt (stripe 2 "" col (nameOf ready width) "lid" "tg_size" ready)
+      ready <- demandM a 2 [width] results
+      emitStmtsSpanM a body.stmts 3 stmt (stripe 2 "" col (nameOf ready width) "lid" "tg_size" ready)
   Right (emitLines 0 ["    }", "  }"] done)
   where
     loops : List CooperativeFold -> MetalState -> Either MetalFault MetalState
     loops [] s = Right s
     loops (f :: rest) s = do
-      reduced <- emitFold spec 2 SharedPartials f step s
+      reduced <- emitFold a 2 SharedPartials f step s
       -- All groups must finish reading before any writer reuses the array.
       loops rest (if isNil rest then reduced else emitLine 2 "threadgroup_barrier(mem_flags::mem_threadgroup);" reduced)
 
@@ -125,22 +125,22 @@ warpOf (MapGlobalReduce _ out plan) = Just (plan, Left out)
 warpOf _ = Nothing
 
 export
-emitMetalWarp : {auto 0 apple : gpuBackend p = BackendMetal} -> (spec : GpuKernelSpec p) ->
+emitMetalWarp : {auto 0 apple : gpuBackend p = BackendMetal} -> (a : GpuArtifact p) ->
                 (plan : WarpReduceMatch) -> (dest : Either (Maybe UOpId) (UOpId, UOpId)) ->
-                (0 chosen : warpOf spec.launch = Just (plan, dest)) ->
+                (0 chosen : warpOf (artifactSpec a).launch = Just (plan, dest)) ->
                 (UOpNode -> Nat -> MetalState -> Either MetalFault MetalState) ->
                 (Reduction -> Nat -> String -> MetalState -> Either MetalFault MetalState) ->
                 MetalState -> Either MetalFault MetalState
-emitMetalWarp spec plan dest _ stmt step st = do
+emitMetalWarp a plan dest _ stmt step st = do
   (ind, merge, start) <- case dest of
     Left _ => Right (1, GlobalBlock, st)
-    Right row => pure (2, RowWarp, !(openRow spec "long(tgid) * long(tg_size >> 5u) + long(simd_id)" row st))
-  pre <- emitStmtsSpanM spec plan.preS ind stmt start
-  reduced <- emitFold spec ind merge plan.reduction step pre
-  post <- emitStmtsSpanM spec plan.postS (S ind) stmt reduced
+    Right row => pure (2, RowWarp, !(openRow a "long(tgid) * long(tg_size >> 5u) + long(simd_id)" row st))
+  pre <- emitStmtsSpanM a plan.preS ind stmt start
+  reduced <- emitFold a ind merge plan.reduction step pre
+  post <- emitStmtsSpanM a plan.postS (S ind) stmt reduced
   done <- case dest of
     Left (Just v) => do
-      ready <- demandM spec 2 [v] post
+      ready <- demandM a 2 [v] post
       pure (emitLine 2 ("out_result[0] = " ++ nameOf ready v ++ ";") ready)
     _ => pure post
   pure (emitLines 0 (map (\i => indentStr i ++ "}") (reverse [1..ind])) done)

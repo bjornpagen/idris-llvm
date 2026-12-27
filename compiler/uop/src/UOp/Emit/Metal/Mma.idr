@@ -264,7 +264,7 @@ emitMetal4CoopTensorMma plan st2 = do
       bBase = if tr then "0, int32_t(col_base)" else "int32_t(col_base), 0"
       st2b  = emitTileCoords
                 (emitLines 1 ["constexpr int32_t BM = " ++ show tc.tileM ++ ", BN = " ++ show tc.tileN ++ ";", matrixDims plan] st2)
-  Right $ emitLine 0 "}" $ emitLines 1
+  Right $ emitLines 1
     [ "if (row_base >= dim_m || col_base >= dim_n) { return; }"
     , tensorView "A" inTy (ptr plan.pA.name) "int32_t(dim_k), int32_t(dim_m)" "ld_a"
     , tensorView "B" inTy (ptr plan.pB.name) bDims "ld_b"
@@ -579,7 +579,7 @@ emitSimdgroupMma plan epi st1 =
                , "const uint l_row = ((simd_lane >> 1u) & 3u) + ((simd_lane >> 4u) << 2u), l_col = ((simd_lane & 1u) << 1u) + (((simd_lane >> 3u) & 1u) << 2u);"
                ] (emitTileCoords st2)
       stT = emitKTraversal 1 plan fullGrid st3a
-  in emitLine 0 "}" (emitSimdStore plan epi fullGrid stT)
+  in emitSimdStore plan epi fullGrid stT
 
 -- 5. Fused Stage-1 Tiled Online Vocabulary Projection Emitter
 --    Adjacent chunks can share a physical tile. Only columns in the source
@@ -693,7 +693,7 @@ emitOnlineVocabStage1Mma plan vp st1 =
               , "    }"
               , "  }"
               , "}" ]) stP
-  in emitLine 0 "}" stR
+  in stR
 
 mmaContractComment : MetalMmaPlanInfo p -> String
 mmaContractComment plan =
@@ -707,12 +707,12 @@ mmaContractComment plan =
        _ => ""
 
 export
-emitTensorMmaKernel : {auto 0 apple : gpuBackend p = BackendMetal} ->
-                      (spec : GpuKernelSpec p) -> (m : CheckedContraction p) ->
-                      (0 chosen : spec.launch = MapTiledMma m) -> Either MetalFault MetalState
-emitTensorMmaKernel spec m chosen = do
-  start <- beginMetal spec
-  plan <- parseMetalMmaPlan spec m chosen
+emitMetalMma : {auto 0 apple : gpuBackend p = BackendMetal} ->
+               (a : GpuArtifact p) -> (m : CheckedContraction p) ->
+               (0 chosen : (artifactSpec a).launch = MapTiledMma m) -> Either MetalFault MetalState
+emitMetalMma a m chosen = do
+  start <- beginMetal a
+  plan <- parseMetalMmaPlan (artifactSpec a) m chosen
   let emitHdr : MetalState -> MetalState
       emitHdr s = {linesRev := start.linesRev ++ (mmaContractComment plan :: s.linesRev)} start
   case m.engine of
@@ -724,4 +724,4 @@ emitTensorMmaKernel spec m chosen = do
           in Right (emitSimdgroupMma plan store (emitHdr helpers))
         KindOnlineVocabStage1 vocabPlan =>
           Right (emitOnlineVocabStage1Mma plan vocabPlan (emitHdr (emitFormBOnlineHelpers vocabPlan.chunkLaw initMetalState)))
-    _ => Left (MetalPtxTile spec.name)
+    _ => Left (MetalPtxTile (artifactSpec a).name)

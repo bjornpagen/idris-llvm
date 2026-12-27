@@ -242,8 +242,9 @@ usesGrid2 spec = case spec.launch of
   _ => False
 
 export
-beginMetal : {auto 0 apple : gpuBackend p = BackendMetal} -> GpuKernelSpec p -> Either MetalFault MetalState
-beginMetal spec = do
+beginMetal : {auto 0 apple : gpuBackend p = BackendMetal} -> GpuArtifact p -> Either MetalFault MetalState
+beginMetal artifact = do
+  let spec = artifactSpec artifact
   metalPrecision spec
   let ig = indexKernel spec
       nextSlot = length spec.params

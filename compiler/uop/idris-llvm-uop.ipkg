@@ -49,7 +49,6 @@ modules
   , UOp.Proof.Quant
   , UOp.Schedule.Spec
   , UOp.Schedule.Legality
-  , UOp.Schedule.CostModel
   , UOp.Schedule.Apply
   , UOp.Schedule.Search
   , UOp.Schedule.Contraction
@@ -123,6 +122,7 @@ modules
   , UOp.Emit.LLVM.PieceLayout
   , UOp.Emit.LLVM.Release
   , UOp.Emit.Error
+  , UOp.Emit.Delivery
   , UOp.Emit.LLVM.Shard
   , UOp.Emit.TimeTrace
   , UOp.Emit.Stack

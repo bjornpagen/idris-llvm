@@ -1,7 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Extract graph-checked contractions and build deterministic schedule defaults
-||| and measured-winner provenance keys (zero speculative ranking hints).
+||| Extract contractions. Scheduling is explicit at the call site.
 module UOp.Schedule.Search
 
 import Data.Bits
@@ -14,7 +13,6 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.InlineUtil
-import UOp.Schedule.CostModel
 import UOp.Schedule.Legality
 import UOp.Schedule.Spec
 import UOp.TargetProofs
@@ -1405,61 +1403,3 @@ cpuLanes cpu ty = max 1 (natDiv (cpuSimdBytes cpu) (tyElemBytes ty))
 export
 elementWidth : Nat
 elementWidth = 16
-
-||| Resolve exact/parameter/unknown dimension WITHOUT ever coercing unknown/zero to 1.
-public export
-resolveDimBound : SM.SortedMap UOpId UOpNode -> Maybe RegionNode -> UOpId -> DimBound
-resolveDimBound nm mRoot u = case constI64InMap nm u of
-  Just v  => if v >= 0 then DimExact (cast v) else DimUnknown
-  Nothing => case mRoot >>= (\r => rootSlot r u) of
-    Just sl => DimParam sl
-    Nothing => DimUnknown
-
-||| Build exact provenance key for external measured-winner verification.
-export
-buildMeasuredKey : (p : GpuProfileId) -> GpuTuningSku p -> FnGraph -> ContractionDesc -> Bits32 ->
-                   (srcDigest, compDigest, toolDigest : Bits64) -> ContractionSchedule -> MeasuredKey
-buildMeasuredKey p sku fg d seed srcD compD toolD tile =
-  let nm    = foldl (\m, n => SM.insert n.nodeId n m) SM.empty fg.nodes
-      mRoot = lookupRegion fg.root fg.regions
-      dim   = resolveDimBound nm mRoot
-      rhsD  = case d.rhsStorage of
-        RhsStrided tr s => RhsStrided tr (dim s)
-        RhsBlockedN bn  => RhsBlockedN bn
-  in MkMeasuredKey fg.fnName p (showTuningSku sku)
-       (dim d.mExtent, dim d.nExtent, dim d.kExtent)
-       (dim d.lhsStride, rhsD, dim d.outStride)
-       (if gpuBackend p == BackendMetal then "metal_device" else "ptx_global")
-       (numericContractOf d seed tile.tileKind)
-       (maxStaticSharedOf (gpuLimits p).shared)
-       srcD compD toolD tile
-
-||| Single deterministic canonical GPU matrix schedule per profile (zero speculative ranking).
-export
-defaultGpuSchedule : (p : GpuProfileId) -> ContractionDesc -> ContractionSchedule
-defaultGpuSchedule p desc = withExactSharedBytes p desc $ case p of
-  ProfMetal MetalM2 => metalTile
-  ProfMetal (MetalFamily _) => case (desc.form, desc.rhsStorage) of
-    (FormDenseSingle, RhsStrided _ _) =>
-      if desc.accTy == TF32 && desc.outTy == TF32 && fpContractAllowsMma desc.fpContract
-        then MkContractionSchedule 64 64 32 2 2 128 1 False False 0 1 False False 0 1 1 TileMetal4Coop 0
-        else metalTile
-    _ => metalTile
-  ProfPtx PtxSm86 => MkContractionSchedule 64 64 32 2 2 128 1 True True 0 3 True False 0 1 1 TileAmpereMma 0
-  ProfPtx (PtxBlackwell _) => MkContractionSchedule 128 64 16 2 2 128 1 True True 0 1 False False 64 1 1 TileBlackwellTcgen05 0
-  where
-    metalTile : ContractionSchedule
-    metalTile = case (desc.rhsStorage, desc.form) of
-      (RhsBlockedN 128, FormDenseSingle) =>
-        MkContractionSchedule 64 128 32 2 4 256 1 False False 0 1 False False 0 1 1 TileSimdgroupMma 0
-      (RhsBlockedN 32, FormDenseSingle) =>
-        MkContractionSchedule 64 32 32 2 2 128 1 False False 0 1 False False 0 1 1 TileSimdgroupMma 0
-      _ =>
-        MkContractionSchedule 64 64 32 2 2 128 1 False False 0 1 False False 0 1 1 TileSimdgroupMma 0
-
-export
-defaultCpuTile : CpuProfileId -> ContractionDesc -> (Nat, Nat)
-defaultCpuTile cpu desc =
-  let lanes = cpuLanes cpu desc.accTy
-      rows  : Nat = if cpuMaxRegs cpu >= 10 then 4 else if cpuMaxRegs cpu >= 6 then 2 else 1
-  in (rows, lanes)

@@ -31,7 +31,7 @@ bound (BoundNat n) = show n
 dispatchName : String -> Either KernelError String
 dispatchName name =
   let chars = unpack name in
-  if any (\c => ord c < 32) chars then Left CpuSymbol
+  if isNil chars || any (\c => ord c < 32) chars then Left CpuSymbol
   else Right ("@\"" ++ concatMap escape chars ++ "_dispatch\"")
   where
     escape : Char -> String
@@ -41,14 +41,20 @@ dispatchName name =
 
 -- Every partition sees the original argument table. A dynamic extent
 -- can also be a stride or a reduction bound, so it keeps its full value.
+abiAlignment : Nat
+abiAlignment = 1
+
+alignment : String
+alignment = ", align " ++ show abiAlignment
+
 abiParams : Nat -> List KernelParam -> List String
 abiParams _ [] = []
 abiParams i (role :: rest) =
   let x = arg i
       slot = "  " ++ x ++ ".slot = getelementptr ptr, ptr %args, i64 " ++ show i
-      pointer = \name => "  " ++ name ++ " = load ptr, ptr " ++ x ++ ".slot, align 1"
+      pointer = \name => "  " ++ name ++ " = load ptr, ptr " ++ x ++ ".slot" ++ alignment
       loadSlot = if isArrayTy role.ty then [pointer x]
-                   else [pointer (x ++ ".ref"), "  " ++ x ++ " = load i64, ptr " ++ x ++ ".ref, align 1"]
+                   else [pointer (x ++ ".ref"), "  " ++ x ++ " = load i64, ptr " ++ x ++ ".ref" ++ alignment]
   in slot :: (loadSlot ++ abiParams (S i) rest)
 
 -- Each block starts at the first unprocessed index. Checking remaining
@@ -125,10 +131,10 @@ address elemTy name slot row pitch col =
   , atIndex elemTy name slot (name ++ ".ix") ]
 
 load : String -> String -> String
-load name ty = "  " ++ name ++ " = load " ++ ty ++ ", ptr " ++ name ++ ".ptr, align 1"
+load name ty = "  " ++ name ++ " = load " ++ ty ++ ", ptr " ++ name ++ ".ptr" ++ alignment
 
 store : String -> String -> String -> String
-store name ty value = "  store " ++ ty ++ " " ++ value ++ ", ptr " ++ name ++ ".ptr, align 1"
+store name ty value = "  store " ++ ty ++ " " ++ value ++ ", ptr " ++ name ++ ".ptr" ++ alignment
 
 shortTy : ShortFloat -> String
 shortTy Binary16 = "half"
@@ -295,15 +301,40 @@ arrayBody hw part action =
         SegmentedRows offsets indices weights samples => rows 1 (\_, row, _ =>
           segment offsets indices weights samples ++ sumOutput row 1 result)
 
-||| The caller supplies in-range views and fresh outputs. Disjoint calls
-||| satisfy 0 <= begin <= end <= rows and share only immutable reads.
+-- A plan is internal to one binding. Neither the ABI nor the dispatch
+-- symbol can be replaced between partitioning and emission.
 export
-emitCpuContraction : VerifiedKernel -> List LaunchArg -> Either KernelError String
-emitCpuContraction verified args = do
-  Right hw <- pure (admitCpuProfile (hwTargetId (kernelTarget verified))) | Left err => Left (CpuProfile err)
-  let fg = verified.graph
-  kernel <- planCpuKernel hw verified args
-  name <- dispatchName fg.fnName
+data CpuArtifact : (0 v : VerifiedKernel) -> (0 args : List LaunchArg) -> (0 choice : CpuRequest) -> Type where
+  LinkedRows : (v : VerifiedKernel) -> (args : List LaunchArg) -> (hw : CpuProfileId) ->
+               (plan : CpuKernel hw) -> (name : String) ->
+               (0 target : kernelOrder v = Rows hw choice) ->
+               (0 exact : planCpuKernel hw v args choice target = Right plan) ->
+               (0 symbol : dispatchName v.graph.fnName = Right name) -> CpuArtifact v args choice
+
+export
+emitArrayModule : (v : VerifiedKernel) -> (args : List LaunchArg) -> (choice : CpuRequest) ->
+                  (hw : CpuProfileId) -> (0 target : kernelOrder v = Rows hw choice) ->
+                  Either KernelError (CpuArtifact v args choice)
+emitArrayModule v args choice hw target with (planCpuKernel hw v args choice target) proof exact
+  _ | Left err = Left err
+  _ | Right plan with (dispatchName v.graph.fnName) proof symbol
+    _ | Left err = Left err
+    _ | Right name = Right (LinkedRows v args hw plan name target exact symbol)
+
+export cpuEntry : CpuArtifact v args choice -> String
+cpuEntry (LinkedRows v _ _ _ _ _ _ _) = v.graph.fnName
+export cpuArguments : CpuArtifact v args choice -> List LaunchArg
+cpuArguments (LinkedRows _ args _ _ _ _ _ _) = args
+export cpuAlignments : CpuArtifact v args choice -> List Nat
+cpuAlignments (LinkedRows _ _ _ plan _ _ _ _) = map (const abiAlignment) plan.slots
+export cpuPartition : CpuArtifact v args choice -> RowPartition
+cpuPartition (LinkedRows _ _ _ plan _ _ _ _) = plan.partition
+export cpuTarget : CpuArtifact v args choice -> HwTarget
+cpuTarget (LinkedRows _ _ hw _ _ _ _ _) = cpuTargetOf hw
+
+export
+cpuIR : CpuArtifact v args choice -> String
+cpuIR (LinkedRows v _ hw kernel name _ _ _) =
   -- A worker with no output rows has no views to borrow.
   let body = case (kernel.partition.rows, kernel.partition.cols) of
         (BoundNat 0, _) => []
@@ -316,4 +347,5 @@ emitCpuContraction verified args = do
                 OrderedArray op => arrayBody hw kernel.partition op) ++
              ["  br label %done", "done:"]
       entry = "define void " ++ name ++ "(ptr %args, i64 %begin, i64 %end) {"
-  pure (unlines ([entry, "entry:"] ++ body ++ ["  ret void", "}"]))
+  in unlines (["target triple = \"" ++ targetTriple (hwTargetId (kernelTarget v)) ++ "\"", "",
+               entry, "entry:"] ++ body ++ ["  ret void", "}"])

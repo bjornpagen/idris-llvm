@@ -4,6 +4,8 @@ module Front
 
 import UOp.Arena
 import UOp.ExtSym
+import UOp.Schedule.Apply
+import UOp.Schedule.Spec
 import UOp.TargetProofs
 import Concurrent.Process
 
@@ -23,6 +25,31 @@ record Interpretation where
   producers : List (String, Bits64, Bits64, Bits64, Bits64)
   uses : List Discharge
 
+public export
+data RequestUse = Save | Revalidate
+
+public export
+data Delivery = RequestOnly | GenerateCode (Maybe (RequestUse, String))
+
+-- Array LLVM and managed LLVM have different entry and storage contracts.
+public export
+data EmitKind = EmitExe | EmitObj | EmitLlvm | EmitAsm | EmitUir | EmitMetal | EmitPtx
+              | EmitKernel KernelSource KernelOrder
+
+public export
+machineOutput : EmitKind -> Bool
+machineOutput EmitExe = True
+machineOutput EmitObj = True
+machineOutput EmitLlvm = True
+machineOutput EmitAsm = True
+machineOutput _ = False
+
+-- Retain the identity of the admission, including non-serializable
+-- inputs. The runtime only needs the selected execution fields.
+public export
+data Origin : Type where
+  BoundInputs : {0 t : Type} -> (0 value : t) -> Origin
+
 -- A compiler process grant is distinct from any execution domain
 -- requested by the program itself. Neither can imply the other.
 public export
@@ -36,6 +63,10 @@ record Execution where
   thin : Bool
   rules : List String
   providers : List String
+  artifact : EmitKind
+  programName : String
+  delivery : Delivery
+  0 binding : Origin
 
 -- Only Front.Lower can issue a source. A linked module alone establishes
 -- nothing about its producer. Never retain the checker context in a plan.

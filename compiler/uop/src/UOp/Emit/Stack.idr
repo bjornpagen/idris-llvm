@@ -11,6 +11,7 @@ import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.Error
+import UOp.Emit.Delivery
 import UOp.Emit.LLVM.Shard
 import Front
 import UOp.ExtSym
@@ -47,19 +48,34 @@ data Managed : BackendKind -> ImageKind -> Type where
   NativeImage : Managed BackendCpu ProgramImage
   PortableImage : Managed BackendWasm64 (LibraryImage contract)
 
--- The selected calling convention, runtime symbols and frame roles must
--- come from this exact plan. No emitter can substitute a different table.
+-- Only the checked result determines the callable and runtime conventions.
 public export
-record Image (0 src : SourceGraph hw imports) (0 kind : ImageKind) (0 opts : LlvmEmitOptions) where
-  constructor Rendering
-  result : PipelineResult imports hw src
-  0 product : src.product = kind
-  0 machine : opts.target.hw = hw
-  0 symbols : opts.rustImports = imports
-  0 convention : opts.frameRoles = emissionRoles result
-  0 managed : Managed (hwBackend hw) kind
-  0 configured : (opts.checkedRuntime, opts.optimize, opts.debugInfo) =
-                 (src.intent.checked, src.intent.improve, src.intent.debug)
+llvmOptions : (src : SourceGraph hw imports) -> TargetProfile -> RustRegistry ->
+              PipelineResult imports hw src -> LlvmEmitOptions
+llvmOptions src target imports result =
+  let run = src.intent in MkLlvmEmitOptions target run.checked run.improve run.debug
+                       run.programName imports (emissionRoles result)
+
+export
+data Image : (0 src : SourceGraph hw imports) -> (0 kind : ImageKind) -> (0 opts : LlvmEmitOptions) -> Type where
+  Rendering : {0 src : SourceGraph hw imports} -> {0 tp : TargetProfile} ->
+              (p : PipelineResult imports hw src) -> (0 same : tp.hw = hw) ->
+              (0 managed : Managed (hwBackend hw) src.product) -> (0 permission : Permission src) ->
+              (0 physical : machineOutput src.intent.artifact = True) ->
+              Image src src.product (llvmOptions src tp imports p)
+
+export
+(.result) : {0 src : SourceGraph hw imports} -> Image src kind opts -> PipelineResult imports hw src
+(.result) (Rendering result _ _ _ _) = result
+
+export
+renderImage : (src : SourceGraph hw imports) -> (tp : TargetProfile) -> (imports' : RustRegistry) ->
+              (planned : PipelineResult imports hw src) -> (0 same : tp.hw = hw) -> (0 registry : imports' = imports) ->
+              (0 managed : Managed (hwBackend hw) src.product) -> (0 permission : Permission src) ->
+              (0 physical : machineOutput src.intent.artifact = True) ->
+              Image src src.product (llvmOptions src tp imports' planned)
+renderImage src tp _ planned same Refl managed permission physical =
+  Rendering {src} {tp} planned same managed permission physical
 
 export
 (.redZoneBytes) : TargetProfile -> Nat

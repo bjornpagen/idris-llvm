@@ -8,7 +8,6 @@ import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.Nat
-import Decidable.Equality
 import UOp.Arena
 import UOp.Bits
 import public UOp.Op
@@ -52,15 +51,6 @@ tyElemBytes TF32         = 4
 tyElemBytes TF64         = 8
 tyElemBytes _            = 8
 
-||| A measured winner is local to a physical device within the compiled profile.
-public export
-data GpuTuningSku : GpuProfileId -> Type where
-  MeasuredOn : (p : GpuProfileId) -> (device : Bits64) -> GpuTuningSku p
-
-public export
-showTuningSku : GpuTuningSku p -> String
-showTuningSku (MeasuredOn p device) = show p ++ ":" ++ show device
-
 ||| Active CPU compilation profiles (retains MacM6 CPU key 6 and x86 Zen3/4/5).
 public export
 data CpuProfileId
@@ -99,43 +89,6 @@ cpuMaxRegs : CpuProfileId -> Nat
 cpuMaxRegs (CpuX86 Zen3) = 16
 cpuMaxRegs (CpuX86 _)    = 32
 cpuMaxRegs _             = 32
-
-public export
-data ProfileRefusal
-  = RefusedNonGpuTarget ConcreteTarget
-  | RefusedNonCpuTarget ConcreteTarget
-  | RefusedProfileMismatch GpuProfileId ConcreteTarget
-
-public export
-Show ProfileRefusal where
-  show (RefusedNonGpuTarget t)      = "non-GPU target refused by GPU planner: " ++ targetName t
-  show (RefusedNonCpuTarget t)      = "non-CPU target refused by CPU planner: " ++ targetName t
-  show (RefusedProfileMismatch p t) = "target " ++ targetName t ++ " does not match profile " ++ show p
-
-public export
-admitGpuProfile : ConcreteTarget -> Either ProfileRefusal GpuProfileId
-admitGpuProfile t = maybe (Left (RefusedNonGpuTarget t)) Right (executionProfile t)
-
-public export
-0 admitGpuProfileRoundtrip : (p : GpuProfileId) -> admitGpuProfile (TgtGpu p) = Right p
-admitGpuProfileRoundtrip _ = Refl
-
-public export
-verifyGpuTarget : (p : GpuProfileId) -> (t : HwTarget) ->
-                  Either ProfileRefusal (hwTargetId t = TgtGpu p)
-verifyGpuTarget p t = case decEq (hwTargetId t) (TgtGpu p) of
-  Yes eq => Right eq
-  No _   => case admitGpuProfile (hwTargetId t) of
-    Left err => Left err
-    Right _  => Left (RefusedProfileMismatch p (hwTargetId t))
-
-public export
-admitCpuProfile : ConcreteTarget -> Either ProfileRefusal CpuProfileId
-admitCpuProfile (TgtMac t)        = Right (CpuMac t)
-admitCpuProfile (TgtIos t)        = Right (CpuIos t)
-admitCpuProfile (TgtArm64Linux t) = Right (CpuArm64 t)
-admitCpuProfile (TgtX86 t)        = Right (CpuX86 t)
-admitCpuProfile t                 = Left (RefusedNonCpuTarget t)
 
 -- Authoritative hardware limits separating per-thread, per-group, per-SM,
 -- static vs opt-in dynamic shared storage, and Blackwell TMEM.
@@ -278,22 +231,6 @@ foldPadding red bits = case mergeIdentity red.permission of
         (AcMax, Just b) => if b == f64NegInfBits then Just BySeed else Nothing
         _ => Nothing
       else Nothing
-
-public export
-data DimBound = DimExact Nat | DimParam Nat | DimUnknown
-
-public export
-Eq DimBound where
-  DimExact a == DimExact b = a == b
-  DimParam a == DimParam b = a == b
-  DimUnknown == DimUnknown = True
-  _          == _          = False
-
-public export
-Show DimBound where
-  show (DimExact n) = show n
-  show (DimParam s) = "p" ++ show s
-  show DimUnknown   = "unknown"
 
 public export
 data MmaInputRounding = InputExact | InputViaF16
@@ -543,6 +480,7 @@ data ContractionTileKind
   | TileBlackwellTcgen05
   | TileCpuRegBlock
 
+export
 tileKindCode : ContractionTileKind -> Bits8
 tileKindCode TileScalarExact      = 0
 tileKindCode TileSimdgroupMma     = 1
@@ -604,6 +542,26 @@ record ContractionSchedule where
   splitK                : Nat
   tileKind              : ContractionTileKind
   sharedBytes           : Nat
+
+public export
+data CpuRequest = CPUArray | CPUMatrix Nat Nat
+
+public export
+data PlanRequest : GpuProfileId -> Type where
+  ReqElement      : PlanRequest p
+  ReqWarpReduce   : PlanRequest p
+  ReqGroupReduce  : {auto 0 isMetal : gpuBackend p = BackendMetal} -> PlanRequest p
+  ReqMatrixFixed  : ContractionSchedule -> PlanRequest p
+
+public export
+data KernelOrder : Type where
+  Rows : CpuProfileId -> CpuRequest -> KernelOrder
+  Grid : (p : GpuProfileId) -> PlanRequest p -> FpContract -> KernelOrder
+
+public export
+kernelHardware : KernelOrder -> HwTarget
+kernelHardware (Rows c _) = cpuTargetOf c
+kernelHardware (Grid p _ _) = gpuProfileTarget p
 
 public export
 Eq ContractionSchedule where

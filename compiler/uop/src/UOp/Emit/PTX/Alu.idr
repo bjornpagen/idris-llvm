@@ -382,9 +382,10 @@ bindInteger u w s raw st =
   let (dst, st1) = allocS (ptxScalarRegClass (PSInt w s)) st
   in bindP u dst (op2 (ptxIntMoveOpc w s raw) dst (ptxIntLit w s raw) st1)
 
-public export
-emitExpressionP : IndexedGraph -> UOpNode -> PtxState -> Either PtxFault PtxState
-emitExpressionP ig nd st0 =
+export
+emitExpressionP : GpuArtifact p -> UOpNode -> PtxState -> Either PtxFault PtxState
+emitExpressionP a nd st0 =
+  let ig = indexKernel (artifactSpec a) in
   if isEmittedP st0 nd.nodeId then Right st0
   else case nd.instr of
     InstConst cv =>
@@ -478,5 +479,5 @@ emitExpressionP ig nd st0 =
     _ => Left (PtxDevice (UnsupportedOp nd.nodeId nd.op))
 
 export
-demandP : GpuKernelSpec p -> List UOpId -> PtxState -> Either PtxFault PtxState
-demandP spec = demandGpu PtxDevice spec.body (indexKernel spec) isEmittedP (emitExpressionP (indexKernel spec))
+demandP : GpuArtifact p -> List UOpId -> PtxState -> Either PtxFault PtxState
+demandP a = demandGpu PtxDevice a isEmittedP (emitExpressionP a)

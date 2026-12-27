@@ -12,6 +12,8 @@ import UOp.Contract
 import UOp.ExtSym
 import UOp.HashName
 import UOp.Module
+import UOp.Schedule.Apply
+import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Types
 import UOp.Wire
@@ -44,13 +46,40 @@ claim hw src =
               LibraryImage api => libraryMagic ++ encodeNat (length api) ++ api
       facts = src.interpretation
       run = src.intent in
-  abi ++ [0x55, 0x49, 0x52, 0x51, 19, concreteTargetCode t] ++
+  abi ++ [0x55, 0x49, 0x52, 0x51, 20, concreteTargetCode t] ++ output run.artifact ++
+  encodeString run.programName ++
   maybe [] (\p => [gpuProfileCode p]) (executionProfile t) ++ encodeString src.origin ++
   encodeNat run.units ++ encodeMaybe (encodeNat . budgetProcesses) run.tools ++
   encodeBool run.checked ++ encodeBool run.improve ++ encodeBool run.debug ++ encodeBool run.thin ++
   encodeList encodeString run.rules ++ encodeList encodeString run.providers ++
   encodeList producer facts.producers ++ encodeList discharge facts.uses
   where
+    gpu : PlanRequest p -> List Bits8
+    gpu ReqElement = [0]
+    gpu ReqWarpReduce = [1]
+    gpu ReqGroupReduce = [2]
+    gpu (ReqMatrixFixed s) =
+      [3, tileKindCode s.tileKind] ++
+      concatMap encodeNat [s.tileM, s.tileN, s.tileK, s.sgM, s.sgN, s.threadsX, s.threadsY,
+                           s.smemPadElems, s.pipelineStages, s.tmemCols, s.clusterBlocks, s.splitK, s.sharedBytes] ++
+      concatMap encodeBool [s.stageLhsSmem, s.stageRhsSmem, s.useXorSwizzle, s.dynamicSharedOptIn]
+
+    order : KernelOrder -> List Bits8
+    order (Rows _ CPUArray) = [0]
+    order (Rows _ (CPUMatrix m n)) = 1 :: (encodeNat m ++ encodeNat n)
+    order (Grid p req grant) = [2, gpuProfileCode p, fpCode grant] ++ gpu req
+
+    output : EmitKind -> List Bits8
+    output EmitExe = [0]
+    output EmitObj = [1]
+    output EmitLlvm = [2]
+    output EmitAsm = [3]
+    output EmitUir = [4]
+    output EmitMetal = [5]
+    output EmitPtx = [6]
+    output (EmitKernel k o) = [7, concreteTargetCode (hwTargetId (kernelHardware o))] ++
+      encodeBool (isJust (productClaim k)) ++ order o
+
     discharge : Discharge -> List Bits8
     discharge d = encodeId d.home ++ encodeList (\b => [b]) (force d.law)
 
@@ -80,6 +109,7 @@ captureProof hw src = do
   Nothing <- pure (find (\f => fastHasPrefix "idris_batch_" f.fnName || fastHasPrefix "idris_at_home_" f.fnName) m.fns)
     | Just f => Left (ErrUnboundPlacement f.fnName)
   _ <- mapFst ErrRequestWire (wireStringRoundtrip src.origin)
+  _ <- mapFst ErrRequestWire (wireStringRoundtrip src.intent.programName)
   Because body <- mapFst ErrRequestWire (wireModuleRoundtrip m)
   Right (Because (pushed (claim hw src) {bs = encodeModuleHeader m []} $
     cong (uirModMagic ++) $ pushed (encodeFnRef (moduleBodies m) m.entry) $

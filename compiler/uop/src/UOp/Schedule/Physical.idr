@@ -19,7 +19,6 @@ import UOp.Op
 import UOp.Pass.InlineUtil
 import UOp.Schedule.Contraction
 import UOp.Schedule.Legality
-import UOp.Schedule.Search
 import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Types
@@ -347,33 +346,32 @@ conversions vc = do
     _     => Left (CpuOutput vc.outTy)
   Right (src, dst)
 
-||| Check supplied storage and plan a strict CPU row kernel tied to an admitted CPU profile.
 export
 planCpuKernel : (cpu : CpuProfileId) -> (kernel : VerifiedKernel) -> List LaunchArg ->
+                (choice : CpuRequest) -> (0 selected : kernelOrder kernel = Rows cpu choice) ->
                 Either KernelError (CpuKernel cpu)
-planCpuKernel cpu kernel args = do
-  when (hwTargetId (kernelTarget kernel) /= cpuConcreteTarget cpu) (Left CpuTargetMismatch)
+planCpuKernel cpu kernel args choice selected = do
   let fg = kernel.graph
       Just (slots, _) = kernelBindings fg (indexArgs fg.regions) (const False) | Nothing => Left CpuRows
   env <- mapFst KernelStorage (bindArguments slots args)
-  case kernelForm kernel of
-    ArrayForm op => do
+  case (kernelForm kernel, choice) of
+    (ArrayForm op, CPUArray) => do
       mapFst KernelStorage (checkStorage env op)
       cpuSlots 0 slots
       let width = rowWidth op.action
       part <- mapFst KernelStorage (rowPartition op.rows width width)
       Right (ScopedRows slots part (OrderedArray op.action))
-    ProductForm vc seed (Right shape) => do
+    (ProductForm vc seed (Right shape), CPUMatrix tm tn) => do
       let RhsStrided tr pitch = shape.rhs | _ => Left CpuRhs
       mapFst KernelStorage (checkProduct env vc shape SameWidth)
       cpuSlots 0 slots
       (src, dst) <- conversions vc
       part <- mapFst KernelStorage (rowPartition shape.rows shape.cols shape.outPitch)
-      let (tm, tn) = defaultCpuTile cpu vc
       dec <- mapFst CpuLegality (checkCpuSchedule cpu vc tm tn)
       Right (ScopedRows slots part (OrderedDot (MkCpuDot vc dec src dst seed shape.inner shape.lhsPitch pitch tr)))
-    ProductForm _ _ (Left err) => Left (NonProduct err)
-    OtherForm err => Left (NonProduct err)
+    (ProductForm _ _ (Left err), _) => Left (NonProduct err)
+    (OtherForm err, _) => Left (NonProduct err)
+    _ => Left CpuRequestMismatch
   where
     cpuSlots : Nat -> List KernelParam -> Either KernelError ()
     cpuSlots _ [] = Right ()

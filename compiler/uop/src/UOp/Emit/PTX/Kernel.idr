@@ -8,6 +8,7 @@ import Data.Maybe
 import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Data.String
+import Data.Vect
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.GpuCommon
@@ -22,18 +23,6 @@ import UOp.TargetProofs
 import UOp.Types
 
 %default total
-
-export
-data PtxEmitResult : Type where
-  MkPtxEmitResult : String -> List PtxBindingPlan -> PtxEmitResult
-
-export
-(.ptxSource) : PtxEmitResult -> String
-(.ptxSource) (MkPtxEmitResult src _) = src
-
-export
-(.bindingPlans) : PtxEmitResult -> List PtxBindingPlan
-(.bindingPlans) (MkPtxEmitResult _ bs) = bs
 
 axisSuffix : ElementDim -> String
 axisSuffix ElementX = ".x"
@@ -198,46 +187,47 @@ emitShuffleP ig nd sm st0 =
     laneTo32 _ origTy _ _ = Left (PtxLane nd.nodeId origTy)
 
 mutual
-  emitStmtsListP : GpuKernelSpec p -> Nat -> List GpuSite -> PtxState -> Either PtxFault PtxState
+  emitStmtsListP : GpuArtifact p -> Nat -> List GpuSite -> PtxState -> Either PtxFault PtxState
   emitStmtsListP _ _ [] st = Right st
-  emitStmtsListP spec depth (site :: rest) st = do
+  emitStmtsListP kernel depth (site :: rest) st = do
     st1 <- case site of
       BindLabel child => declareP child st
-      EmitBinding n => emitStmtP spec depth n st
-    emitStmtsListP spec depth rest st1
+      EmitBinding n => emitStmtP kernel depth n st
+    emitStmtsListP kernel depth rest st1
 
-  emitBodyP : GpuKernelSpec p -> Nat -> RegionId -> PtxReturnTarget -> PtxState -> Either PtxFault PtxState
-  emitBodyP spec depth rid out st = do
-    s <- emitRegionP spec depth rid out [] ({pendingJoins := []} st)
+  emitBodyP : GpuArtifact p -> Nat -> RegionId -> PtxReturnTarget -> PtxState -> Either PtxFault PtxState
+  emitBodyP kernel depth rid out st = do
+    s <- emitRegionP kernel depth rid out [] ({pendingJoins := []} st)
     pure ({pendingJoins := st.pendingJoins} s)
 
-  emitSerialP : GpuKernelSpec p -> Nat -> RegionId -> UOpId -> UOpId ->
+  emitSerialP : GpuArtifact p -> Nat -> RegionId -> UOpId -> UOpId ->
                 (String -> PtxReturnTarget) -> PtxState -> Either PtxFault PtxState
-  emitSerialP spec depth body extent param exit st = do
+  emitSerialP kernel depth body extent param exit st = do
     limit <- lookupRegP st extent
     let (iv, s1) = r64 st
         (hdr, s2) = freshLbl "lp_hdr" (mov ".b64" iv "0" s1)
         (step,s3) = freshLbl "lp_step" s2
         (end, s4) = freshLbl "lp_end" s3
         s5 = brUnless "lt.s64" iv limit end (label hdr s4)
-    s6 <- emitBodyP spec depth body (exit step) (bindP param iv s5)
+    s6 <- emitBodyP kernel depth body (exit step) (bindP param iv s5)
     Right (label end (insn ("bra " ++ hdr ++ ";") (op3 "add.u64" iv iv "1" (label step s6))))
 
-  emitReduceStepP : GpuKernelSpec p -> Nat -> RegionId -> String -> AcOp -> PtxScalarTy ->
+  emitReduceStepP : GpuArtifact p -> Nat -> RegionId -> String -> AcOp -> PtxScalarTy ->
                     PtxState -> Either PtxFault PtxState
   emitReduceStepP _ Z rid _ _ _ _ = Left (PtxDevice (RegionDepth rid))
-  emitReduceStepP spec (S depth) bodyRgn accReg ac accSc st0 = do
+  emitReduceStepP kernel (S depth) bodyRgn accReg ac accSc st0 = do
     let (stepL, s1) = freshLbl "red_step" st0
-    s2 <- emitBodyP spec depth bodyRgn (RetReduceVal accReg ac accSc stepL) s1
+    s2 <- emitBodyP kernel depth bodyRgn (RetReduceVal accReg ac accSc stepL) s1
     Right (label stepL s2)
 
-  emitStmtP : GpuKernelSpec p -> Nat -> UOpNode -> PtxState -> Either PtxFault PtxState
+  emitStmtP : GpuArtifact p -> Nat -> UOpNode -> PtxState -> Either PtxFault PtxState
   emitStmtP _ Z nd _ = Left (PtxDevice (RegionDepth nd.home))
-  emitStmtP spec (S depth) nd st0 = do
-    let ig = indexKernel spec
-    ready <- demandP spec nd.src st0
+  emitStmtP kernel (S depth) nd st0 = do
+    let spec = artifactSpec kernel
+        ig = indexKernel spec
+    ready <- demandP kernel nd.src st0
     let st = if nd.ty == TUnit then markUnitEmittedP nd.nodeId ready else ready
-    if gpuExpression nd then emitExpressionP ig nd st else case nd.instr of
+    if gpuExpression nd then emitExpressionP kernel nd st else case nd.instr of
       InstAlloc _ => mapFst PtxDevice (scratchAt spec nd.nodeId) >>= \b => allocateScratchP spec b st
       InstSync FenceThread => Right st
       InstSync ArriveWarp  => Right (insn "bar.warp.sync 0xffffffff;" st)
@@ -269,58 +259,59 @@ mutual
       InstRange {} => do
         (binding, ext, body, p0) <- mapFst PtxDevice (plannedRange spec nd)
         case binding of
-          BindSeqLoop _ => emitSerialP spec depth body ext p0 RetRangeExit st
+          BindSeqLoop _ => emitSerialP kernel depth body ext p0 RetRangeExit st
           PerThread coord => do
             limit <- lookupRegP st ext
             let (end, s1) = freshLbl "rng_end" st
                 (iv, s2) = threadIndexP coord s1
                 s3 = brUnless "lt.s64" iv limit end s2
-            s4 <- emitBodyP spec depth body (RetRangeExit end) (bindP p0 iv s3)
+            s4 <- emitBodyP kernel depth body (RetRangeExit end) (bindP p0 iv s3)
             Right (label end s4)
       InstReduce {} => do
         (red, p0) <- mapFst PtxDevice (plannedReduction spec nd)
         accSc <- parsePtxScalarTy red.accTy
         seed <- lookupRegP st red.seed
         let (acc, s1) = allocS (ptxScalarRegClass accSc) st
-        s2 <- emitSerialP spec depth red.bodyId red.extent p0 (RetReduceVal acc red.combiner accSc)
+        s2 <- emitSerialP kernel depth red.bodyId red.extent p0 (RetReduceVal acc red.combiner accSc)
                 (emitCopyScalarP accSc acc seed s1)
         Right (bindP nd.nodeId acc s2)
       _      => Left (PtxDevice (UnsupportedOp nd.nodeId nd.op))
 
-  emitSwitchArmBodiesP : GpuKernelSpec p -> Nat -> PtxReturnTarget -> List (RegionId, String) ->
+  emitSwitchArmBodiesP : GpuArtifact p -> Nat -> PtxReturnTarget -> List (RegionId, String) ->
                          String -> List (String, RegionId) -> PtxState -> Either PtxFault PtxState
   emitSwitchArmBodiesP _ _ _ _ _ [] st = Right st
-  emitSwitchArmBodiesP spec depth retTgt activeLoops endL ((lbl, tgt) :: rest) st0 = do
-    st1 <- emitRegionP spec depth tgt retTgt activeLoops (label lbl st0)
-    emitSwitchArmBodiesP spec depth retTgt activeLoops endL rest (insn ("bra " ++ endL ++ ";") st1)
+  emitSwitchArmBodiesP kernel depth retTgt activeLoops endL ((lbl, tgt) :: rest) st0 = do
+    st1 <- emitRegionP kernel depth tgt retTgt activeLoops (label lbl st0)
+    emitSwitchArmBodiesP kernel depth retTgt activeLoops endL rest (insn ("bra " ++ endL ++ ";") st1)
 
-  flushPendingJoinsP : GpuKernelSpec p -> Nat -> RegionId -> PtxReturnTarget -> List (RegionId, String) ->
+  flushPendingJoinsP : GpuArtifact p -> Nat -> RegionId -> PtxReturnTarget -> List (RegionId, String) ->
                        PtxState -> Either PtxFault PtxState
-  flushPendingJoinsP spec depth owner retTgt activeLoops st = do
+  flushPendingJoinsP kernel depth owner retTgt activeLoops st = do
     Just (jid, scope, rest) <- pure (localJoin owner st.pendingJoins) | Nothing => Right st
     let S d = depth | Z => Left (PtxDevice (PendingJoinDepth (length st.pendingJoins)))
-    body <- emitRegionP spec d jid retTgt activeLoops
+    body <- emitRegionP kernel d jid retTgt activeLoops
               (label ("L_join_r" ++ show jid) ({ pendingJoins := rest, varMap := scope } st))
-    flushPendingJoinsP spec d owner retTgt activeLoops body
+    flushPendingJoinsP kernel d owner retTgt activeLoops body
 
-  emitRegionP : GpuKernelSpec p -> Nat -> RegionId -> PtxReturnTarget -> List (RegionId, String) ->
+  emitRegionP : GpuArtifact p -> Nat -> RegionId -> PtxReturnTarget -> List (RegionId, String) ->
                 PtxState -> Either PtxFault PtxState
   emitRegionP _ Z rid _ _ _ = Left (PtxDevice (RegionDepth rid))
-  emitRegionP spec (S depth) rgnId retTgt activeLoops st0 = do
-    let ig = indexKernel spec
+  emitRegionP kernel (S depth) rgnId retTgt activeLoops st0 = do
+    let ig = indexKernel (artifactSpec kernel)
     let Just rn = findRgnM ig rgnId | Nothing => Left (PtxDevice (MissingRegion rgnId))
     spine <- mapFst PtxDevice (gpuSpine ig rn)
-    st1 <- emitStmtsListP spec depth spine st0
+    st1 <- emitStmtsListP kernel depth spine st0
     let Just term = findNodeM ig rn.term | Nothing => Left (PtxDevice (MissingTerminator rgnId rn.term))
-    ready <- demandP spec term.src st1
-    st2 <- emitTermP spec depth rn term retTgt activeLoops ready
-    end <- flushPendingJoinsP spec depth rgnId retTgt activeLoops st2
+    ready <- demandP kernel term.src st1
+    st2 <- emitTermP kernel depth rn term retTgt activeLoops ready
+    end <- flushPendingJoinsP kernel depth rgnId retTgt activeLoops st2
     pure ({varMap := st0.varMap} end)
 
-  emitTermP : GpuKernelSpec p -> Nat -> RegionNode -> UOpNode -> PtxReturnTarget -> List (RegionId, String) ->
+  emitTermP : GpuArtifact p -> Nat -> RegionNode -> UOpNode -> PtxReturnTarget -> List (RegionId, String) ->
               PtxState -> Either PtxFault PtxState
-  emitTermP spec depth rn term retTgt activeLoops st =
-    let ig = indexKernel spec in case term.instr of
+  emitTermP kernel depth rn term retTgt activeLoops st =
+    let spec = artifactSpec kernel
+        ig = indexKernel spec in case term.instr of
       InstReturn =>
         case retTgt of
           RetKernel => if not ig.hasImplicitOut then Right (insn "ret;" st) else do
@@ -354,8 +345,8 @@ mutual
                 grouped = gpuArms arms defR
                 armPairs = map (\(t, _) => (armLabel t, t)) grouped
             s2 <- foldlM (\s, (t, keys) => foldlM (dispatch scSc scR (armLabel t)) s keys) s1 grouped
-            s3 <- emitRegionP spec depth defR retTgt activeLoops s2
-            s4 <- emitSwitchArmBodiesP spec depth retTgt activeLoops endL armPairs (insn ("bra " ++ endL ++ ";") s3)
+            s3 <- emitRegionP kernel depth defR retTgt activeLoops s2
+            s4 <- emitSwitchArmBodiesP kernel depth retTgt activeLoops endL armPairs (insn ("bra " ++ endL ++ ";") s3)
             Right (label endL s4)
           _ => ptxArity term
       InstJump targetR => do
@@ -368,7 +359,7 @@ mutual
             Right (insn ("bra " ++ lp ++ ";") s1)
           EnterLoop =>
             let (lp, s2) = freshLbl ("loop_r" ++ show targetR) s1
-            in emitRegionP spec depth targetR retTgt ((targetR, lp) :: activeLoops) (label lp s2)
+            in emitRegionP kernel depth targetR retTgt ((targetR, lp) :: activeLoops) (label lp s2)
       _ => Left (PtxDevice (UnsupportedOp term.nodeId term.op))
     where
       armLabel : RegionId -> String
@@ -383,45 +374,49 @@ mutual
             cmp = op3 (ptxIntEqOpc w sign k) pm src (ptxIntLit w sign k) sa
         in Right (insn ("@" ++ pm ++ " bra " ++ dest ++ ";") cmp)
 
-emitPtxBody : {tier : PtxTier} -> (spec : GpuKernelSpec (ProfPtx tier)) -> PtxParams spec ->
-              Either PtxFault (PtxBody (ProfPtx tier) spec)
-emitPtxBody {tier} spec params = dispatch spec.launch Refl
+emitPtxBody : {tier : PtxTier} -> (artifact : GpuArtifact (ProfPtx tier)) -> PtxParams artifact ->
+              Either PtxFault (PtxBody (ProfPtx tier) artifact)
+emitPtxBody {tier} artifact params = dispatch (artifactSpec artifact).launch Refl
   where
+    spec : GpuKernelSpec (ProfPtx tier)
+    spec = artifactSpec artifact
+
     depth : Nat
     depth = S (S (length spec.body.regions) * 3)
 
     spanFn : List UOpId -> PtxState -> Either PtxFault PtxState
     spanFn ss s = do
       sites <- mapFst PtxDevice (traverse (gpuBinding (indexKernel spec)) ss)
-      emitStmtsListP spec depth sites s
+      emitStmtsListP artifact depth sites s
 
-    direct : PtxRemainderMode -> Either PtxFault (PtxBody (ProfPtx tier) spec)
+    direct : PtxRemainderMode -> Either PtxFault (PtxBody (ProfPtx tier) artifact)
     direct mode = do
       allocs <- traverse sharedAlloc spec.buffers
       let align = foldl (\a, b => if b.role == RoleScalarArg then a else max a b.alignBytes) 1 (bindings params)
-      st <- loadValidatedParamsP spec params
-      code <- emitRegionP spec depth spec.body.root RetKernel [] (bindSharedBuffers allocs st)
+      st <- loadValidatedParamsP artifact params
+      code <- emitRegionP artifact depth spec.body.root RetKernel [] (bindSharedBuffers allocs st)
       Right (Body allocs align mode code)
 
-    dispatch : (lm : LaunchMapping (ProfPtx tier)) -> (0 picked : spec.launch = lm) ->
-               Either PtxFault (PtxBody (ProfPtx tier) spec)
-    dispatch (MapTiledMma m) picked = emitTensorMma spec params m picked
+    dispatch : (lm : LaunchMapping (ProfPtx tier)) -> (0 picked : (artifactSpec artifact).launch = lm) ->
+               Either PtxFault (PtxBody (ProfPtx tier) artifact)
+    dispatch (MapTiledMma m) picked = emitTensorMma artifact params m picked
     dispatch (MapWarpPerRow n w rp rows wm) picked =
-      emitWarpButterflyReducePlan spec params wm (RowPerWarp {n} {w} rp rows picked) spanFn (emitReduceStepP spec depth)
+      emitWarpButterflyReducePlan artifact params wm (RowPerWarp {n} {w} rp rows picked) spanFn (emitReduceStepP artifact depth)
     dispatch (MapGlobalReduce w out wm) picked =
-      emitWarpButterflyReducePlan spec params wm (SingleCta {w} out picked) spanFn (emitReduceStepP spec depth)
+      emitWarpButterflyReducePlan artifact params wm (SingleCta {w} out picked) spanFn (emitReduceStepP artifact depth)
     dispatch (MapGroupPerRow {}) _ = Left PtxGroupReduce
     dispatch (MapSingleGroup {}) _ = Left PtxGroupReduce
     dispatch MapScalar _ = direct RemNone
     dispatch (MapElement1D _) _ = direct RemExtentBounds
     dispatch (MapElement2D _ _) _ = direct RemExtentBounds
 
-emitPtxKernelWithPlan : (tier : PtxTier) -> GpuKernelSpec (ProfPtx tier) -> Either PtxFault (String, PtxBindingPlan)
-emitPtxKernelWithPlan tier spec = do
-  params <- ptxParams spec
-  plan <- emitPtxBody spec params
-  cap <- validatePtxBody spec params plan
-  let bill = spec.staticBill
+emitPtxKernelWithPlan : (tier : PtxTier) -> GpuArtifact (ProfPtx tier) -> Either PtxFault (String, PtxBindingPlan)
+emitPtxKernelWithPlan tier artifact = do
+  params <- ptxParams artifact
+  plan <- emitPtxBody artifact params
+  cap <- validatePtxBody artifact params plan
+  let spec = artifactSpec artifact
+      bill = boundBill (artifactLaunch artifact)
       dims@(bx, by, bz) = launchBlockDims spec.launch
       binding = MkPtxBindingPlan tier spec.name (bindings params) dims (launchGridRules spec.launch)
                   bill.staticSharedBytes bill.dynamicSharedBytes (bill.dynamicSharedBytes > 0)
@@ -439,13 +434,31 @@ emitPtxKernelWithPlan tier spec = do
     fmtParams [] = ""
     fmtParams ps = joinBy ",\n" ps ++ "\n"
 
-export
-emitPTX : (tier : PtxTier) -> List (GpuKernelSpec (ProfPtx tier)) -> Either PtxFault PtxEmitResult
-emitPTX tier kernels = do
+renderPTX : (tier : PtxTier) -> (ks : List (GpuArtifact (ProfPtx tier))) ->
+            Either PtxFault (String, Vect (length ks) PtxBindingPlan)
+renderPTX tier kernels = do
   emitted <- emitKernelBatch PtxDevice (emitPtxKernelWithPlan tier) kernels
   let (sources, plans) = unzip emitted
       hdr = ".version " ++ ptxIsa tier ++ "\n.target " ++ ptxArch tier ++ "\n.address_size 64\n\n"
       slab = if any (\b => b.optInDynamicSmem) plans
                then ".extern .shared .align 16 .b8 smem_dyn[];\n"
                else ""
-  Right (MkPtxEmitResult (hdr ++ slab ++ fastConcat sources) plans)
+  Right (hdr ++ slab ++ fastConcat (toList sources), plans)
+
+export
+data PtxEmitResult : (0 tier : PtxTier) -> (0 ks : List (GpuArtifact (ProfPtx tier))) -> Type where
+  Assembled : (src : String) -> (plans : Vect (length ks) PtxBindingPlan) ->
+              (0 exact : renderPTX tier ks = Right (src, plans)) -> PtxEmitResult tier ks
+
+export (.ptxSource) : PtxEmitResult tier ks -> String
+(.ptxSource) (Assembled src _ _) = src
+export (.bindingPlans) : PtxEmitResult tier ks -> List PtxBindingPlan
+(.bindingPlans) (Assembled _ plans _) = toList plans
+export singleBinding : PtxEmitResult tier [a] -> PtxBindingPlan
+singleBinding (Assembled _ [plan] _) = plan
+
+export
+emitPTX : (tier : PtxTier) -> (ks : List (GpuArtifact (ProfPtx tier))) -> Either PtxFault (PtxEmitResult tier ks)
+emitPTX tier ks with (renderPTX tier ks) proof exact
+  _ | Left err = Left err
+  _ | Right (src, plans) = Right (Assembled src plans exact)

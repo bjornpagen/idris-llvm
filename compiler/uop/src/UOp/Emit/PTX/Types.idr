@@ -452,17 +452,17 @@ slotsFor spec = parseSlots (length spec.params) 0 (launchParams spec)
       (MkPtxParamBinding i p.name role sc align ::) <$> parseSlots count (S i) ps
 
 export
-data PtxParams : {0 p : GpuProfileId} -> (0 spec : GpuKernelSpec p) -> Type where
-  Parsed : {0 spec : GpuKernelSpec p} -> (slots : List PtxParamBinding) ->
-           (0 exact : slotsFor spec = Right slots) -> PtxParams spec
+data PtxParams : {0 p : GpuProfileId} -> (0 a : GpuArtifact p) -> Type where
+  Parsed : {0 a : GpuArtifact p} -> (slots : List PtxParamBinding) ->
+           (0 exact : slotsFor (artifactSpec a) = Right slots) -> PtxParams a
 
 export
-bindings : {0 spec : GpuKernelSpec p} -> PtxParams spec -> List PtxParamBinding
+bindings : {0 a : GpuArtifact p} -> PtxParams a -> List PtxParamBinding
 bindings (Parsed ps _) = ps
 
 export
-ptxParams : (spec : GpuKernelSpec p) -> Either PtxFault (PtxParams spec)
-ptxParams spec with (slotsFor spec) proof exact
+ptxParams : (a : GpuArtifact (ProfPtx tier)) -> Either PtxFault (PtxParams a)
+ptxParams a with (slotsFor (artifactSpec a)) proof exact
   _ | Left err = Left err
   _ | Right ps = Right (Parsed ps exact)
 
@@ -553,7 +553,7 @@ record PtxState where
 -- A fragment has no entry point. Only the kernel emitter joins it to
 -- the parameter bindings and resource limits of the same admitted spec.
 public export
-record PtxBody (0 p : GpuProfileId) (0 spec : GpuKernelSpec p) where
+record PtxBody (0 p : GpuProfileId) (0 a : GpuArtifact p) where
   constructor Body
   sharedAllocs : List PtxSharedAlloc
   vectorAlignBytes : Nat
@@ -819,9 +819,10 @@ emitIndexedAddrP ig bufId ixIds elSc st0 = do
       pure (addr, shared, out)
 
 export
-loadValidatedParamsP : (spec : GpuKernelSpec p) -> PtxParams spec -> Either PtxFault PtxState
-loadValidatedParamsP spec ps = do
-  let root = spec.body.root
+loadValidatedParamsP : (a : GpuArtifact p) -> PtxParams a -> Either PtxFault PtxState
+loadValidatedParamsP a ps = do
+  let spec = artifactSpec a
+      root = spec.body.root
   rr <- maybe (Left (PtxDevice (MissingRegion root))) Right (findRgnM (indexKernel spec) root)
   loadList rr.args (bindings ps) initPtxState
   where
@@ -915,9 +916,10 @@ emitWarpButterflyP ac sc acc st0 = foldlM step st0 (the (List Nat) [16, 8, 4, 2,
 -- Charge each shared declaration once. The plan owns allocation sizes;
 -- emission cannot silently choose a different budget or opt into a larger CTA.
 export
-validatePtxBody : {p : GpuProfileId} -> (spec : GpuKernelSpec p) -> PtxParams spec -> PtxBody p spec -> Either PtxFault Nat
-validatePtxBody {p} spec params plan = do
-  let bill = spec.staticBill
+validatePtxBody : {p : GpuProfileId} -> (a : GpuArtifact p) -> PtxParams a -> PtxBody p a -> Either PtxFault Nat
+validatePtxBody {p} a params plan = do
+  let spec = artifactSpec a
+      bill = boundBill (artifactLaunch a)
       lim = gpuLimits p
       width = lim.group.subgroupWidth
       bt = bill.blockX * bill.blockY * bill.blockZ
@@ -948,6 +950,6 @@ validatePtxBody {p} spec params plan = do
             RemWarpLockstepMask => ax == DimX && d * (gpuLimits p).group.subgroupWidth == width
             _                   => False
       unless (d >= 1 && matches) (Left (PtxDivisor ax d))
-      let Just par = listNth sl (bindings params) | Nothing => Left (PtxDevice (MissingParam spec.name sl))
+      let Just par = listNth sl (bindings params) | Nothing => Left (PtxDevice (MissingParam (artifactSpec a).name sl))
       let (RoleScalarArg, PSInt _ _) = (par.role, par.elemDtype) | _ => Left (PtxGridType sl)
       Right ()

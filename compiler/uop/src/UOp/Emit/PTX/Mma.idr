@@ -79,11 +79,12 @@ addRowChunk : String -> Nat -> PtxState -> PtxState
 addRowChunk _ Z = id
 addRowChunk r n = op3 "add.u32" r r (show n)
 
-emitWarpMma : (spec : GpuKernelSpec (ProfPtx PtxSm86)) -> PtxParams spec ->
+emitWarpMma : (artifact : GpuArtifact (ProfPtx PtxSm86)) -> PtxParams artifact ->
               (tile : CheckedContraction (ProfPtx PtxSm86)) -> (p : AmperePacking) ->
-              (0 chosen : spec.launch = MapTiledMma tile) -> (0 packed : tile.engine = AmpereMatrix p) ->
-              Either PtxFault (PtxBody (ProfPtx PtxSm86) spec)
-emitWarpMma spec params tile p _ _ = do
+              (0 chosen : (artifactSpec artifact).launch = MapTiledMma tile) -> (0 packed : tile.engine = AmpereMatrix p) ->
+              Either PtxFault (PtxBody (ProfPtx PtxSm86) artifact)
+emitWarpMma artifact params tile p _ _ = do
+  let spec = artifactSpec artifact
   let RhsStrided tr ldB = tile.rhsStorage | _ => Left (PtxStrides tile.rhsStorage)
   unless (tile.lhsStride == tile.inner && ldB == (if tr then tile.inner else tile.cols) &&
           tile.outStride == tile.cols && natMod tile.inner 8 == 0 && (tr || natMod tile.cols 8 == 0))
@@ -94,7 +95,7 @@ emitWarpMma spec params tile p _ _ = do
   aid <- operand spec tile.desc.lhsSlot
   bid <- operand spec tile.desc.rhsSlot
   cid <- operand spec tile.desc.outBufSlot
-  st1 <- loadValidatedParamsP spec params
+  st1 <- loadValidatedParamsP artifact params
   rdA <- lookupRegP st1 aid
   rdB <- lookupRegP st1 bid
   rdC <- lookupRegP st1 cid
@@ -109,7 +110,7 @@ emitWarpMma spec params tile p _ _ = do
       (rOff, s20) = r32 s19; (rSwzT, s21) = r32 s20; (rSwz, s22) = r32 s21
       (rDstS, s23) = r32 s22; (rTmp, s24) = r32 s23
       (rRowL, s25) = r32 s24; (rColL, s26) = r32 s25
-      smem = if spec.staticBill.dynamicSharedBytes > 0
+      smem = if (boundBill (artifactLaunch artifact)).dynamicSharedBytes > 0
                then op3 "add.u32" rSmB0 rSmA0 (show (stages * p.stageBA)) (mov ".u32" rSmA0 "smem_dyn" s26)
                else mov ".u32" rSmB0 (sharedName RightStages) (mov ".u32" rSmA0 (sharedName LeftStages) s26)
       s27 = mov ".u32" rStWr (show (minus stages 1))
@@ -368,17 +369,17 @@ release (Consumed st) = writeOps st
   , "@%first tcgen05.dealloc.cta_group::1.sync.aligned.b32 %tm, 64;", "}", "ret;"
   ]
 
-emitTcGen05 : (spec : GpuKernelSpec (ProfPtx (PtxBlackwell arch))) -> PtxParams spec ->
+emitTcGen05 : (artifact : GpuArtifact (ProfPtx (PtxBlackwell arch))) -> PtxParams artifact ->
               (m : CheckedContraction (ProfPtx (PtxBlackwell arch))) -> (plan : TcGen05Packing) ->
-              (0 chosen : spec.launch = MapTiledMma m) -> (0 packed : m.engine = TcGen05Matrix plan) ->
-              Either PtxFault (PtxBody (ProfPtx (PtxBlackwell arch)) spec)
-emitTcGen05 spec params m plan _ _ = do
+              (0 chosen : (artifactSpec artifact).launch = MapTiledMma m) -> (0 packed : m.engine = TcGen05Matrix plan) ->
+              Either PtxFault (PtxBody (ProfPtx (PtxBlackwell arch)) artifact)
+emitTcGen05 artifact params m plan _ _ = do
   let RhsStrided tr ldB = m.rhsStorage | _ => Left (PtxStrides m.rhsStorage)
   unless (natMod m.inner 16 == 0 && m.outStride >= m.cols && plan.tmemCols == 64 &&
           plan.stageBA == 4096 && plan.stageBB == 2048 && plan.kSteps == 1)
      (Left (PtxTcShape m.inner m.cols m.outStride plan))
-  st <- loadValidatedParamsP spec params
-  let param = \slot => operand spec slot >>= lookupRegP st
+  st <- loadValidatedParamsP artifact params
+  let param = \slot => operand (artifactSpec artifact) slot >>= lookupRegP st
   a <- param m.desc.lhsSlot
   b <- param m.desc.rhsSlot
   c <- param m.desc.outBufSlot
@@ -387,11 +388,11 @@ emitTcGen05 spec params m plan _ _ = do
   Right (Body slabs 2 (RemTcGen05Tile 64 16) (release (readOutput m c full)))
 
 export
-emitTensorMma : (spec : GpuKernelSpec (ProfPtx tier)) -> PtxParams spec ->
-                (m : CheckedContraction (ProfPtx tier)) -> (0 chosen : spec.launch = MapTiledMma m) ->
-                Either PtxFault (PtxBody (ProfPtx tier) spec)
-emitTensorMma spec params m chosen with (m.kind)
+emitTensorMma : (a : GpuArtifact (ProfPtx tier)) -> PtxParams a ->
+                (m : CheckedContraction (ProfPtx tier)) -> (0 chosen : (artifactSpec a).launch = MapTiledMma m) ->
+                Either PtxFault (PtxBody (ProfPtx tier) a)
+emitTensorMma a params m chosen with (m.kind)
   _ | CkDenseSingle with (m.engine) proof packed
-    _ | AmpereMatrix plan = emitWarpMma spec params m plan chosen packed
-    _ | TcGen05Matrix plan = emitTcGen05 spec params m plan chosen packed
+    _ | AmpereMatrix plan = emitWarpMma a params m plan chosen packed
+    _ | TcGen05Matrix plan = emitTcGen05 a params m plan chosen packed
   _ | kind = Left (PtxEpilogue kind)
