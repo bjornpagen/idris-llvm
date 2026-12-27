@@ -196,7 +196,7 @@ public export
 Eq ConcreteTarget where
   a == b = concreteTargetCode a == concreteTargetCode b
 
-decEqInj : DecEq a => (f : a -> b) -> (0 inj : {x, y : a} -> f x = f y -> x = y) ->
+decEqInj : DecEq a => (f : a -> b) -> (inj : {0 x, y : a} -> f x = f y -> x = y) ->
            (x, y : a) -> Dec (f x = f y)
 decEqInj f inj x y = case decEq x y of
   Yes Refl => Yes Refl
@@ -955,7 +955,7 @@ finStep (S m) (FS r) = case finStep m r of
 
 public export
 0 plusSuccRight : (a, b : Nat) -> a + S b = S (a + b)
-plusSuccRight = plusSuccRightSucc
+plusSuccRight a b = sym (plusSuccRightSucc a b)
 
 public export
 0 plusZeroRight : (a : Nat) -> a + 0 = a
