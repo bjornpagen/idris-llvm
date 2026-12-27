@@ -1300,7 +1300,7 @@ foldMaxBytes (MkMaxAligned b p) (cl :: rest) =
 
 export
 orderedSumsST : List (Nat, a) -> (a -> List Nat) ->
-                ST s (STVec s (Nat, a), STIdTable Nat s (List Nat), List (List Nat))
+                ST s (KeyIndex Nat, STVec s (Nat, a), STIdTable Nat s (List Nat), List (List Nat))
 orderedSumsST entries deps = do
   let n = length entries
       slots = ranks fst entries
@@ -1309,7 +1309,7 @@ orderedSumsST entries deps = do
   forEachST entries (\e => do
     i <- pushSTVec arr e
     writeIdTable adj i (mapMaybe (flip lookupKey slots) (deps (snd e))))
-  pure (arr, adj, !(strongComponentsST adj))
+  pure (slots, arr, adj, !(strongComponentsST adj))
 
 export collectSumIds : Ty -> List Nat -> List Nat
 collectSumIds t acc = fromMaybe acc (inspectTy (Undeclared (const True)) (\s, xs => Just (s :: xs)) t acc)
@@ -1853,6 +1853,27 @@ collectPinnedInlineSums mod = runST (\s => do
       _ => pure ()))
   readSTRef pinRef)
 
+-- On Wasm64, pin every sum transitively reachable from exported root signatures
+-- (arguments, success and failure shapes, including nested, shared, and recursive
+-- sums) to Wasm-wire-legal coarse layouts without disabling compaction for
+-- unrelated internal sums (HQ 16:17 UTC).
+pinWasmRootsST : UIRModule -> KeyIndex Nat -> STVec s (Nat, List (List Ty)) ->
+                 STIdTable Nat s (List Nat) -> SM.SortedMap Nat () -> ST s (SM.SortedMap Nat ())
+pinWasmRootsST mod slots arr adj base = do
+  let rootSet = foldl (\m, fid => SM.insert fid () m) (the (SM.SortedMap FnId ()) SM.empty) (forget mod.roots)
+      rootSids = foldl (\acc, fg =>
+        if isNothing (SM.lookup fg.fnId rootSet) then acc
+        else collectSumIds fg.retTy (collectSumIdsList (map fst fg.params) acc)) [] mod.fns
+      seeds = mapMaybe (flip lookupKey slots) rootSids
+  ifST (null seeds) (pure base) $ do
+    Right visited <- visitOnceCheckedST (length mod.sums) seeds (\i => readIdTableOr adj i [])
+      | Left _ => pure base
+    pinRef <- newSTRef {s} base
+    forRangeST 0 (length mod.sums) (\i =>
+      whenST !(memberVisited visited i) $
+        whenJustST !(readSTVec arr i) (\(sid, _) => modifySTRef pinRef (SM.insert sid ())))
+    readSTRef pinRef
+
 isNonNullPtrTy : (Nat -> Maybe SumRepr) -> Ty -> Bool
 isNonNullPtrTy _ TStr = True
 isNonNullPtrTy _ TBig = True
@@ -1945,15 +1966,18 @@ tyLeafCount sumLeaves isZero t =
 -- holds definitionally.
 classifyAllSums : UIRModule -> HwTarget -> (SM.SortedMap Nat SumRepr, SM.SortedMap Nat Bool)
 classifyAllSums mod tgt = runST (\s => do
-  (arr, adj, comps) <- orderedSumsST {s} mod.sums (concatMap (\fs => reverse (collectSumIdsList fs [])))
+  (slots, arr, adj, comps) <- orderedSumsST {s} mod.sums (concatMap (\fs => reverse (collectSumIdsList fs [])))
   let zero : SM.SortedMap Nat SumRepr -> Nat -> Bool
       zero rs sid = SM.lookup sid rs == Just SLZeroWord
   coarse <- foldListST (\rs => foldListST (\seen, i => do
     Just (sid, cs) <- readSTVec arr i | Nothing => pure seen
     pure (SM.insert sid (classifySumWith (zero seen) cs) seen)) rs) SM.empty comps
   ifST (null comps) (pure (coarse, map sumHasHeapCell coarse)) $ do
-    let pinned = collectPinnedInlineSums mod
+    let basePinned = collectPinnedInlineSums mod
         isZero = zero coarse
+    pinned <- ifST (hwBackend tgt == BackendWasm64)
+                (pinWasmRootsST mod slots arr adj basePinned)
+                (pure basePinned)
     chosen <- newSTRef {s} (the (SM.SortedMap Nat (SumRepr, Nat, Bool)) SM.empty)
     let choose : Nat -> (SumRepr, Nat, Bool) -> ST s ()
         choose sid c = modifySTRef chosen (SM.insert sid c)
