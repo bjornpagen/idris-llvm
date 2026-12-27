@@ -352,13 +352,7 @@ struct MetalSession::Impl {
           return bad("mutable shader argument on read-only binding", ErrorRule::ReadOnlyWriteViolation);
       } else {
         const auto* c = std::get_if<ScalarConstArg>(&it->payload);
-        const auto kind = c ? std::visit([](auto val) {
-          using T = std::decay_t<decltype(val)>;
-          if constexpr (std::is_same_v<T, float>) return ScalarKind::F32;
-          else if constexpr (std::is_same_v<T, int64_t>) return ScalarKind::I64;
-          else if constexpr (std::is_same_v<T, uint32_t>) return ScalarKind::U32;
-          else return ScalarKind::U64;
-        }, c->value) : std::get<ScalarExtentArg>(it->payload).kind;
+        const auto kind = c ? scalarKindOf(c->value) : std::get<ScalarExtentArg>(it->payload).kind;
         const auto type = kind == ScalarKind::I64 ? MTLDataTypeLong :
                           kind == ScalarKind::U64 ? MTLDataTypeULong :
                           kind == ScalarKind::U32 ? MTLDataTypeUInt : MTLDataTypeFloat;
@@ -546,30 +540,24 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
   };
   enum : uint8_t { Weight = 1u, Input = 2u, Output = 4u };
   const auto check = [&](AllocIdx idx, size_t bytes, uint8_t kind) -> std::optional<PlanError> {
-    if (idx >= allocs.size()) {
+    if (idx >= allocs.size())
       return PlanError{"transfer references an out-of-range alloc_idx", "MetalSession::execute",
                        ErrorRule::UnknownReference, "use a ValidatedPlan AllocIdx"};
-    }
     const AllocSpec& a = allocs[idx];
-    const bool weight = allocs[impl_->plan.resolvedAllocs()[idx].root_alloc_idx].role==BufferRole::ReadOnlyWeight;
-    const bool supplied = std::holds_alternative<CallerSupplied>(a.backing);
-    const struct { bool bad; const char* what; ErrorRule why; } rules[] = {
-        {(seen[idx] & kind) != 0u, "duplicate transfer for one allocation", ErrorRule::CallerBufferMismatch},
-        {bytes != a.byte_size, "transfer size differs from the allocation byte_size", ErrorRule::CallerBufferMismatch},
-        {kind == Weight && (!weight || !supplied),
-         "initial_weights can only initialize a CallerSupplied ReadOnlyWeight", ErrorRule::CallerBufferMismatch},
-        {kind == Weight && initialized(idx),
-         "ReadOnlyWeight was already uploaded and is immutable", ErrorRule::ReadOnlyWriteViolation},
-        {kind == Input && weight, "cannot overwrite a ReadOnlyWeight via caller_inputs", ErrorRule::ReadOnlyWriteViolation},
-        {kind == Input && (!supplied || a.role != BufferRole::CallerInput),
-         "caller_inputs requires a caller-supplied input", ErrorRule::CallerBufferMismatch},
-        {kind == Output && a.role != BufferRole::CallerOutput,
-         "caller_outputs requires an output allocation", ErrorRule::CallerBufferMismatch},
+    const auto where = "alloc." + a.id;
+    const auto mk = [&](const char* what, ErrorRule why) {
+      return PlanError{what, where, why, "pass exactly one full payload per allocation"};
     };
+    const bool weight = allocs[impl_->plan.resolvedAllocs()[idx].root_alloc_idx].role == BufferRole::ReadOnlyWeight;
+    const bool supplied = std::holds_alternative<CallerSupplied>(a.backing);
+    if (seen[idx] & kind) return mk("duplicate transfer for one allocation", ErrorRule::CallerBufferMismatch);
     seen[idx] |= kind;
-    for (const auto& r : rules) {
-      if (r.bad) return PlanError{r.what, "alloc." + a.id, r.why, "pass exactly one full payload per allocation"};
-    }
+    if (bytes != a.byte_size) return mk("transfer size differs from the allocation byte_size", ErrorRule::CallerBufferMismatch);
+    if (kind == Weight && (!weight || !supplied)) return mk("initial_weights can only initialize a CallerSupplied ReadOnlyWeight", ErrorRule::CallerBufferMismatch);
+    if (kind == Weight && initialized(idx)) return mk("ReadOnlyWeight was already uploaded and is immutable", ErrorRule::ReadOnlyWriteViolation);
+    if (kind == Input && weight) return mk("cannot overwrite a ReadOnlyWeight via caller_inputs", ErrorRule::ReadOnlyWriteViolation);
+    if (kind == Input && (!supplied || a.role != BufferRole::CallerInput)) return mk("caller_inputs requires a caller-supplied input", ErrorRule::CallerBufferMismatch);
+    if (kind == Output && a.role != BufferRole::CallerOutput) return mk("caller_outputs requires an output allocation", ErrorRule::CallerBufferMismatch);
     return std::nullopt;
   };
   std::optional<PlanError> refused;

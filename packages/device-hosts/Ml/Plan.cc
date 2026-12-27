@@ -461,7 +461,7 @@ std::optional<PlanError> decodeViews(
       return bad("invalid view units or bounds", x.id, ErrorRule::InvalidLayout).error();
     x.row_stride_elems = rs / unit;
     x.col_stride_elems = cs / unit;
-    if ((x.access & 2) && (storage.role == BufferRole::ReadOnlyWeight || storage.role == BufferRole::CallerInput))
+    if ((x.access & 2) && isReadOnlyRole(storage.role))
       return bad("write to read-only storage", x.id, ErrorRule::ReadOnlyWriteViolation).error();
     if (x.rows && x.cols) {
       uint64_t rows = 0, cols = 0, span = 0;
@@ -560,19 +560,22 @@ std::optional<PlanError> decodePrograms(
       : std::optional<PlanError>(bad("kernel framing or feature mismatch").error());
 }
 
+bool wholeView(const ViewSpec& x, const AllocSpec& a) {
+  uint64_t count = 0, size = 0;
+  return !x.byte_offset && x.dense() && checkedMulU64(x.rows, x.cols, count) &&
+         checkedMulU64(count, dtypeInfo(x.dtype).elem_bytes, size) && size == a.byte_size;
+}
+
 }  // namespace
 
-std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
-    Bytes bytes, Bytes expected, const std::filesystem::path& dir, Bytes exp_req, Bytes exp_bld) {
-  if (bytes.size() < 176 || bytes.size() > INT64_MAX || expected.size() != 64)
-    return bad("missing trusted digest or truncated GPUPlan");
-  Cursor h{bytes};
-  auto hdr = envelope(h, bytes.size(), exp_req, exp_bld);
-  if (!hdr) return std::unexpected(hdr.error());
-  const auto& [sizes, product, features, req_d, bld_d] = *hdr;
+struct PlanDecoder {
+  static std::expected<ValidatedPlan, PlanError> decodeWithEnvelope(
+      const Envelope& hdr, Bytes bytes, Bytes expected, const std::filesystem::path& dir) {
+  const auto& [sizes, product, features, req_d, bld_d] = hdr;
   const auto body = digest(bytes.substr(0, 144), bytes.substr(176));
-  if (!h.ok || hex(body) != expected || std::memcmp(h.take(32).data(), body.data(), 32))
+  if (hex(body) != expected || std::memcmp(bytes.data() + 144, body.data(), 32))
     return bad("untrusted GPUPlan digest");
+  Cursor h{bytes.substr(176)};
   Cursor a{h.take(sizes[0])}, v{h.take(sizes[1])}, c{h.take(sizes[2])},
          d{h.take(sizes[3])}, e{h.take(sizes[4])};
   if (!h.done()) return bad("invalid section lengths");
@@ -592,11 +595,7 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
   if (auto err = decodePrograms(c, plan.profile, metal, features, plan, params)) return std::unexpected(*err);
 
   const auto n_allocs = allocs.size(), n_views = plan.views.size(), n_programs = plan.programs.size();
-  auto whole = [&](const ViewSpec& x) {
-    uint64_t count = 0, size = 0;
-    return !x.byte_offset && x.dense() && checkedMulU64(x.rows, x.cols, count) &&
-           checkedMulU64(count, dtypeInfo(x.dtype).elem_bytes, size) && size == allocs[x.alloc_idx].byte_size;
-  };
+  auto whole = [&](const ViewSpec& x) { return wholeView(x, allocs[x.alloc_idx]); };
   std::unordered_set<std::string> seen;
   const auto n_extents = d.count(29);
   for (uint32_t i = 0; i < n_extents; ++i) {
@@ -708,7 +707,7 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
   if (!d.done() || std::ranges::find(used, false) != used.end() || (!n_kernels && n_extents))
     return bad("dispatch framing or unused program");
   for (const auto& x : allocs) {
-    if (n_kernels && x.byte_size && (x.role == BufferRole::ReadOnlyWeight || x.role == BufferRole::CallerInput) &&
+    if (n_kernels && x.byte_size && isReadOnlyRole(x.role) &&
         std::holds_alternative<ZeroInit>(x.backing)) return bad("missing backing for nonempty input", x.id);
     if (!n_kernels && !std::holds_alternative<ZeroInit>(x.backing)) return bad("empty plan must not request payloads", x.id);
   }
@@ -780,7 +779,7 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
       if (!x.rows || !x.cols) continue;
       const auto& ra = resolved[x.alloc_idx];
       const auto root = ra.root_alloc_idx;
-      if (allocs[root].role == BufferRole::ReadOnlyWeight || allocs[root].role == BufferRole::CallerInput) continue;
+      if (isReadOnlyRole(allocs[root].role)) continue;
       if (users[root].empty() || users[root].back() != i) users[root].push_back(i);
       const uint64_t begin = ra.phys_byte_offset + x.byte_offset;
       const uint64_t end = begin + ((x.rows - 1) * x.row_stride_elems +
@@ -864,6 +863,17 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
   vp.buildLookupTables();
   return vp;
 }
+};
+
+std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
+    Bytes bytes, Bytes expected, const std::filesystem::path& dir, Bytes exp_req, Bytes exp_bld) {
+  if (bytes.size() < 176 || bytes.size() > INT64_MAX || expected.size() != 64)
+    return bad("missing trusted digest or truncated GPUPlan");
+  Cursor h{bytes};
+  auto hdr = envelope(h, bytes.size(), exp_req, exp_bld);
+  if (!hdr) return std::unexpected(hdr.error());
+  return PlanDecoder::decodeWithEnvelope(*hdr, bytes, expected, dir);
+}
 
 std::expected<ValidatedPlan, PlanError> readPlan(
     const std::filesystem::path& path, Bytes expected, Bytes exp_req, Bytes exp_bld) {
@@ -874,8 +884,8 @@ std::expected<ValidatedPlan, PlanError> readPlan(
   if (!file.read(header.data(), header.size())) return bad("truncated GPUP header");
   Cursor h{Bytes(header.data(), header.size())};
   const auto length = static_cast<uint64_t>(file.identity.st_size);
-  auto parsed = envelope(h, length, exp_req, exp_bld);
-  if (!parsed) return std::unexpected(parsed.error());
+  auto hdr = envelope(h, length, exp_req, exp_bld);
+  if (!hdr) return std::unexpected(hdr.error());
   Digest advertised{};
   std::memcpy(advertised.data(), header.data() + 144, advertised.size());
   if (hex(advertised) != expected) return bad("untrusted GPUPlan digest");
@@ -885,7 +895,7 @@ std::expected<ValidatedPlan, PlanError> readPlan(
   std::memcpy(bytes.get(), header.data(), header.size());
   if (!file.read(bytes.get() + header.size(), length - header.size(), header.size()))
     return bad("changed GPUPlan file");
-  return ValidatedPlan::decode(Bytes(bytes.get(), length), expected, path.parent_path(), exp_req, exp_bld);
+  return PlanDecoder::decodeWithEnvelope(*hdr, Bytes(bytes.get(), length), expected, path.parent_path());
 }
 
 bool ValidatedPlan::hasIndexLaw(AllocIdx idx) const {

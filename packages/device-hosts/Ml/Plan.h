@@ -27,59 +27,23 @@ using ExtentIdx = uint32_t;
 using PhysBufIdx = uint32_t;
 
 enum class BufferRole : uint8_t {
-  ReadOnlyWeight,
-  MutableState,
-  CallerInput,
-  CallerOutput,
-  ScratchWorkspace,
+  ReadOnlyWeight, MutableState, CallerInput, CallerOutput, ScratchWorkspace,
 };
+constexpr bool isReadOnlyRole(BufferRole r) {
+  return r == BufferRole::ReadOnlyWeight || r == BufferRole::CallerInput;
+}
 
-enum class DType : uint8_t {
-  F32,
-  F16,
-  BF16,
-  F64,
-  I64,
-  I32,
-  U8,
-};
-
-enum class ScalarKind : uint8_t {
-  U32,
-  U64,
-  I64,
-  F32,
-};
-
-enum class BindingAccess : uint8_t {
-  ReadOnly,
-  WriteOnly,
-  ReadWrite,
-};
+enum class DType : uint8_t { F32, F16, BF16, F64, I64, I32, U8 };
+enum class ScalarKind : uint8_t { U32, U64, I64, F32 };
+enum class BindingAccess : uint8_t { ReadOnly, WriteOnly, ReadWrite };
 
 enum class ErrorRule : uint8_t {
-  ParseSyntax,
-  UnknownReference,
-  InvalidAlignment,
-  InvalidLayout,
-  AliasOutOfBounds,
-  ReadOnlyWriteViolation,
-  DagCycle,
-  UnresolvedExtent,
-  MissingExtent,
-  NegativeExtent,
-  OverflowExtent,
-  InvalidDivisor,
-  ZeroBlockDim,
-  BindingConflict,
-  DeviceUnsupported,
-  AllocationFailed,
-  SafetensorsIo,
-  ShaderCompileFailed,
-  PipelineFailed,
-  ThreadgroupExceeded,
-  CommandBufferFailed,
-  CallerBufferMismatch,
+  ParseSyntax, UnknownReference, InvalidAlignment, InvalidLayout,
+  AliasOutOfBounds, ReadOnlyWriteViolation, DagCycle, UnresolvedExtent,
+  MissingExtent, NegativeExtent, OverflowExtent, InvalidDivisor,
+  ZeroBlockDim, BindingConflict, DeviceUnsupported, AllocationFailed,
+  SafetensorsIo, ShaderCompileFailed, PipelineFailed, ThreadgroupExceeded,
+  CommandBufferFailed, CallerBufferMismatch,
 };
 
 // Structured 4-field refusal used across planning, extent resolution, and runtime.
@@ -168,6 +132,11 @@ struct GridAxisRule {
 };
 
 using ScalarValue = std::variant<uint32_t, uint64_t, int64_t, float>;
+constexpr ScalarKind scalarKindOf(const ScalarValue& v) {
+  if (std::holds_alternative<float>(v)) return ScalarKind::F32;
+  if (std::holds_alternative<int64_t>(v)) return ScalarKind::I64;
+  return std::holds_alternative<uint32_t>(v) ? ScalarKind::U32 : ScalarKind::U64;
+}
 
 struct BufferArg {
   ViewIdx view_idx = 0;
@@ -289,6 +258,7 @@ class ValidatedPlan {
   std::optional<ExtentIdx> findExtent(std::string_view name) const;
  private:
   friend class MetalSession;
+  friend struct PlanDecoder;
   ValidatedPlan() = default;
   void buildLookupTables();
   std::vector<std::unique_ptr<const char[]>> weights_;
