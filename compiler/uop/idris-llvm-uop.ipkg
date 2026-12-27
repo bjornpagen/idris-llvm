@@ -41,6 +41,12 @@ modules
   , UOp.Eval
   , UOp.Props
   , UOp.Proofs
+  , UOp.Proofs.Eval, UOp.Proofs.Value, UOp.Proofs.Props, UOp.Proofs.Wire
+  , UOp.Proofs.TargetProofs, UOp.Proofs.Schedule.Legality, UOp.Proofs.Schedule.Physical
+  , UOp.Proofs.Pass.STTables, UOp.Proofs.Pass.Layout, UOp.Proofs.Pass.Sweep
+  , UOp.Proofs.Pass.InlineUtil, UOp.Proofs.Pass.SoAUnboxTypes
+  , UOp.Proofs.Emit.Stack, UOp.Proofs.Emit.Delivery
+  , UOp.Proofs.Emit.LLVM.PieceLayout, UOp.Proofs.Emit.LLVM.Shard
   , UOp.WireProofs
   , UOp.LowerProofs
   , UOp.TargetProofs
@@ -151,7 +157,6 @@ modules
   , UOp.Emit.PTX.Reduce
   , UOp.Emit.PTX.Mma
   , UOp.Emit.PTX.Kernel
-  , UOp.Emit.PTX.BlackwellDequant
   , UOp.Emit.PTX.BlackwellTest
   , UOp.Emit.PTX
   , UOp.Examples

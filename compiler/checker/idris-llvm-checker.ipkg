@@ -61,6 +61,7 @@ modules =
     Core.TT.Subst,
     Core.TT.Term,
     Core.TT.Term.Subst,
+    Core.Proofs.TT.Term.Subst,
     Core.TT.Var,
     Core.TTC,
     Core.Termination,
