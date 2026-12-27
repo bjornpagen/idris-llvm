@@ -228,13 +228,12 @@ saved=$target.old.uir
 refusal standalone-uir 2 'supply the Idris source and --replay-request' \
   compile --checked --tool-processes=1 -o "$tmp/cold/standalone" "$saved"
 test ! -e "$tmp/cold/standalone"
-unchanged() {
-  if [ "$mode" = warm ]; then cmp "$target" "$tmp/before"; else [ ! -e "$target" ]; fi
-}
+seed_out() { if [ "$mode" = warm ]; then cp "$1" "$2"; else rm -f "$2"; fi; }
+assert_unchanged() { if [ "$mode" = warm ]; then cmp "$2" "$1"; else [ ! -e "$2" ]; fi; }
 reject_replay() {
   label=$1; exits=$2; reason=$3; shift 3
   refusal "$mode-$label" "$exits" "$reason" replay_layout "$@"
-  unchanged
+  assert_unchanged "$tmp/before" "$target"
 }
 stale_msg='request differs from the current checked translation'
 mutate_req "$saved" "$tmp/saved.trunc.uir" trunc 1
@@ -245,7 +244,7 @@ require_success compile --prefix "$prefix" --checked --tool-processes=1 --save-r
 mutate_req "$tmp/big.uir" "$tmp/big.flip65536.uir" flip 65536
 for mode in warm cold; do
   target="$tmp/$mode/program"
-  if [ "$mode" = warm ]; then cp "$tmp/before" "$target"; else rm -f "$target"; fi
+  seed_out "$tmp/before" "$target"
   require_success replay_layout old old "$saved" "$tmp/Main.idr" -p family -p consumer
   run_checked
   if [ "$mode" = cold ]; then rm -f "$target"; fi
@@ -258,15 +257,15 @@ for mode in warm cold; do
   reject_replay suffix 1 "$stale_msg" old old "$tmp/saved.suffix.uir" "$tmp/Main.idr" -p family -p consumer
   reject_replay flip0 1 "$stale_msg" old old "$tmp/saved.flip0.uir" "$tmp/Main.idr" -p family -p consumer
   big_target="$tmp/$mode/big.out"
-  if [ "$mode" = warm ]; then cp "$tmp/big.out" "$big_target"; else rm -f "$big_target"; fi
+  seed_out "$tmp/big.out" "$big_target"
   require_success compile --prefix "$prefix" --checked --tool-processes=1 --replay-request="$tmp/big.uir" -o "$big_target" "$tmp/Big.idr"
   if [ "$mode" = cold ]; then rm -f "$big_target"; fi
   refusal "$mode-flip65536" 1 "$stale_msg" compile --prefix "$prefix" --checked --tool-processes=1 \
     --replay-request="$tmp/big.flip65536.uir" -o "$big_target" "$tmp/Big.idr"
-  if [ "$mode" = warm ]; then cmp "$big_target" "$tmp/big.out"; else [ ! -e "$big_target" ]; fi
+  assert_unchanged "$tmp/big.out" "$big_target"
   refusal "$mode-layout" 3 'stale interface Observe.*Sequence' layout new old
   test ! -e "$target.new.uir"
-  unchanged
+  assert_unchanged "$tmp/before" "$target"
   require_success layout new new
   run_checked
 done

@@ -214,10 +214,12 @@ build d Lifecycle args = do
     ignore (removeFile (d.tmp ++ "/library.wasm"))
     replayWith d args "library.uir" "library.wasm"
 
+libArgs : Driver -> String -> List String
+libArgs d src = ["--prefix", d.packages, "--library", src]
+
 library : Driver -> String -> List String -> Protocol -> List Call -> IO Bool
 library d name extra mode calls = do
-  let source = d.fixture ++ "/" ++ name ++ ".idr"
-  Right wasm <- build d mode (["--prefix", d.packages, "--library", source] ++ extra)
+  Right wasm <- build d mode (libArgs d (d.fixture ++ "/" ++ name ++ ".idr") ++ extra)
     | Left e => issue (snd (report e))
   0 <- pure wasm.status | _ => issue !(diagnostic wasm)
   Right stream <- openFile (d.tmp ++ "/calls") WriteTruncate | Left e => issue (show e)
@@ -253,6 +255,11 @@ writeBytes path contents = do
   Right () <- writeBufferToFile path b n | Left _ => issue ("cannot write " ++ path)
   pure True
 
+prepareOut : ReplayMode -> String -> Maybe (List Bits8) -> IO ()
+prepareOut Cold out _         = ignore (removeFile out)
+prepareOut Warm out (Just bs) = ignore (writeBytes out bs)
+prepareOut Warm _   Nothing   = pure ()
+
 flipByte : Nat -> List Bits8 -> List Bits8
 flipByte k bs = case splitAt k bs of
   (pre, b :: post) => pre ++ xor b 1 :: post
@@ -271,9 +278,7 @@ rejectStandalone d = do
 rejectReplay : Driver -> ReplayMode -> List String -> List Bits8 -> String -> List Bits8 -> IO Bool
 rejectReplay d mode srcArgs beforeWasm reqName contents = do
   let out = d.tmp ++ "/library.wasm"
-  case mode of
-    Cold => ignore (removeFile out)
-    Warm => ignore (writeBytes out beforeWasm)
+  prepareOut mode out (Just beforeWasm)
   True <- writeBytes (d.tmp ++ "/" ++ reqName) contents | False => pure False
   Right res <- replayWith d srcArgs reqName "library.wasm" | Left e => issue (snd (report e))
   msg <- text res.errors
@@ -288,9 +293,7 @@ rejectReplay d mode srcArgs beforeWasm reqName contents = do
 checkPositiveReplay : Driver -> ReplayMode -> List String -> String -> IO Bool
 checkPositiveReplay d mode srcArgs reqName = do
   let out = d.tmp ++ "/library.wasm"
-  case mode of
-    Cold => ignore (removeFile out)
-    Warm => pure ()
+  prepareOut mode out Nothing
   Right res <- replayWith d srcArgs reqName "library.wasm" | Left e => issue (snd (report e))
   if res.status == 0 && !(exists out) then pure True
     else issue ("expected positive replay for " ++ reqName ++ ": " ++ !(diagnostic res))
@@ -298,7 +301,7 @@ checkPositiveReplay d mode srcArgs reqName = do
 checkSecondChunk : Driver -> IO Bool
 checkSecondChunk d = do
   let bigSrc = d.tmp ++ "/BigChunk.idr"
-      bigArgs = ["--prefix", d.packages, "--library", bigSrc]
+      bigArgs = libArgs d bigSrc
       payload = fastConcat (replicate 66000 "a")
       source = unlines ["module BigChunk", "%default total", "export",
                         "big : Bool -> String", "big b = if b then \"" ++ payload ++ "\" else \"\""]
@@ -325,7 +328,7 @@ envelope d admitArgs = do
   beforeWasm <- bytes (d.tmp ++ "/library.wasm")
   True <- rejectStandalone d | False => pure False
   let end = start + length section
-      nestedArgs = ["--prefix", d.packages, "--library", d.fixture ++ "/Nested.idr"]
+      nestedArgs = libArgs d (d.fixture ++ "/Nested.idr")
       (before, _ :: after) = splitAt (minus end 4) image | _ => issue "missing reply"
       badCases = [ (admitArgs, drop end image)
                  , (admitArgs, take start image)
@@ -337,9 +340,9 @@ envelope d admitArgs = do
   True <- all id <$> traverse (\(m, (args, bs)) => rejectReplay d m args beforeWasm "bad.uir" bs)
             [(m, c) | m <- [Cold, Warm], c <- badCases]
     | False => pure False
-  True <- checkPositiveReplay d Cold admitArgs "library.uir" | False => pure False
-  checkPositiveReplay d Warm admitArgs "library.uir" >>= \ok =>
-    if ok then checkSecondChunk d else pure False
+  True <- all id <$> traverse (\m => checkPositiveReplay d m admitArgs "library.uir") [Cold, Warm]
+    | False => pure False
+  checkSecondChunk d
 
 check : Driver -> IO Bool
 check d = do
@@ -347,7 +350,7 @@ check d = do
   True <- library d "Nested" [] Invoke nested | False => pure False
   True <- library d "Integers" [] Invoke integers | False => pure False
   True <- library d "Admit" [] Lifecycle admissions | False => pure False
-  envelope d ["--prefix", d.packages, "--library", d.fixture ++ "/Admit.idr"]
+  envelope d (libArgs d (d.fixture ++ "/Admit.idr"))
 
 export
 run : List String -> IO Bool

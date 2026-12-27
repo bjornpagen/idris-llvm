@@ -256,8 +256,7 @@ callWasm ctx sym args = declRtSym ctx.mod sym >>= \fn => emitRuntime ctx fn args
 readArgument : EmitCtx s -> Field -> ST s LlvmVal
 readArgument _ Empty = pure (mkConstInt 8 0)
 readArgument ctx Bit = callWasm ctx RtWasmWord [ci32 1] >>= \r => emitCastInst ctx "trunc" r lI1
-readArgument ctx (Word W64) = callWasm ctx RtWasmWord [ci32 64]
-readArgument ctx (Word w) = let b = widthBits w in callWasm ctx RtWasmWord [ci32 b] >>= \r => emitCastInst ctx "trunc" r (LInt b)
+readArgument ctx (Word w) = let b = widthBits w in callWasm ctx RtWasmWord [ci32 b] >>= \r => if b == 64 then pure r else emitCastInst ctx "trunc" r (LInt b)
 readArgument ctx Real64 = callWasm ctx RtWasmWord [ci32 64] >>= \r => emitCastInst ctx "bitcast" r lF64
 readArgument ctx Text = callWasm ctx RtWasmText []
 readArgument ctx Bytes = callWasm ctx RtWasmBuffer []
@@ -272,8 +271,7 @@ readArgument ctx (Composite sid _ lt) = do
 writeAnswer : EmitCtx s -> LlvmVal -> Field -> ST s LlvmVal
 writeAnswer ctx _ Empty = callWasm ctx RtWasmReply [ci64 0, ci32 0]
 writeAnswer ctx val Bit = emitCastInst ctx "zext" val lI64 >>= \w => callWasm ctx RtWasmReply [w, ci32 1]
-writeAnswer ctx val (Word W64) = callWasm ctx RtWasmReply [val, ci32 8]
-writeAnswer ctx val (Word width) = emitCastInst ctx "zext" val lI64 >>= \w => callWasm ctx RtWasmReply [w, ci32 (widthBits width `div` 8)]
+writeAnswer ctx val (Word w) = let b = widthBits w in (if b == 64 then pure val else emitCastInst ctx "zext" val lI64) >>= \v => callWasm ctx RtWasmReply [v, ci32 (b `div` 8)]
 writeAnswer ctx val Real64 = emitCastInst ctx "bitcast" val lI64 >>= \b => callWasm ctx RtWasmReply [b, ci32 8]
 writeAnswer ctx val Text = callWasm ctx RtWasmReplyText [val]
 writeAnswer ctx val Bytes = callWasm ctx RtWasmReplyBuffer [val]
