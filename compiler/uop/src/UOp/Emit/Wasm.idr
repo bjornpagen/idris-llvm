@@ -28,7 +28,7 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
-data VariantAbi = VarPtr | VarI64 | VarTrunc Nat
+data VariantAbi = VarPtr | VarTrunc Nat
 
 data Field = Empty | Bit | Word Width | Real64 | Text | Bytes | Composite Nat WireShape VariantAbi
 
@@ -60,13 +60,15 @@ checkField _ fn (Primitive tag) ty = do
     | Nothing => refuse fn RefCompositeWireTy
   if ty == expected then Right f else refuse fn (RefTypeMismatch expected ty)
 checkField ctx fn shape (TSum sid) = do
-  lt <- mapFst (\_ => WasmRefused fn RefMissingLayout) (llvmTyChecked ctx (TSum sid))
-  -- Parse the physical variant ABI once at boundary admission; reject struct/float/vec sums.
-  case lt of
-    LPtr    => Right (Composite sid shape VarPtr)
-    LInt 64 => Right (Composite sid shape VarI64)
-    LInt w  => if w > 0 && w < 64 then Right (Composite sid shape (VarTrunc w)) else refuse fn (RefUnsupportedWireTy (TSum sid))
-    _       => refuse fn (RefUnsupportedWireTy (TSum sid))
+  Just si <- pure (findSum sid ctx.layouts) | Nothing => refuse fn RefMissingLayout
+  -- Only representations understood by `runtime/rust/wasm/codec.rs` (`%idris_shape`) may cross the wire.
+  case si.repr of
+    SLZeroWord     => Right (Composite sid shape (VarTrunc 8))
+    SLPureEnum n   => Right (Composite sid shape (VarTrunc (enumBits n)))
+    SLSingle       => Right (Composite sid shape VarPtr)
+    SLPtrNiche _ _ => Right (Composite sid shape VarPtr)
+    SLTagged       => Right (Composite sid shape VarPtr)
+    _              => refuse fn (RefUnsupportedWireTy (TSum sid))
 checkField _ fn _ ty = refuse fn (RefExpectedSum ty)
 
 replyOf : ModCtx s -> FnGraph -> WireShape -> Maybe WireShape -> Either CompileError Reply
@@ -76,7 +78,7 @@ replyOf ctx entry ok (Just err) = do
   Just si <- pure (findSum sid ctx.layouts) | Nothing => refuse entry.fnName RefExpectedTaggedEither
   SLTagged <- pure si.repr | _ => refuse entry.fnName RefExpectedTaggedEither
   [l, r] <- pure si.ctors | _ => refuse entry.fnName RefExpectedTaggedEither
-  True <- pure (l.ctorId == 0 && r.ctorId == 1 && not (ctorIsAtom l) && not (ctorIsAtom r)) | False => refuse entry.fnName RefExpectedTaggedEither
+  True <- pure (l.ctorId == 0 && r.ctorId == 1 && ctorTotalBytes l >= cellHeaderBytes && ctorTotalBytes r >= cellHeaderBytes) | False => refuse entry.fnName RefExpectedTaggedEither
   [failure] <- pure (ctorFields l) | _ => refuse entry.fnName RefExpectedTaggedEither
   [success] <- pure (ctorFields r) | _ => refuse entry.fnName RefExpectedTaggedEither
   left <- checkField ctx entry.fnName err failure.ty
@@ -215,7 +217,7 @@ sumSpec ctx defs si shape = do
   let fn = shapeRef si.sumId
   (kind, ctors) <- variants defs shape
   True <- pure (length ctors == length si.ctors) | False => refuse fn RefCtorCountMismatch
-  True <- pure (all (\(idx, cl) => cl.ctorId == idx) (zip [0 .. length ctors] si.ctors))
+  True <- pure ((kind /= 2 || immediateLimit si.repr > 0) && all (\(idx, cl) => cl.ctorId == idx) (zip [0 .. length ctors] si.ctors))
     | False => refuse fn RefInconsistentShape
   specs <- traverse (ctorSpec ctx si) (zip si.ctors ctors)
   let ds = array (fn ++ "_ctors") "%idris_ctor" (map (fst . snd) specs)
@@ -277,7 +279,6 @@ readArgument ctx (Composite sid _ abi) = do
   raw <- callWasm ctx RtWasmReadVariant [mkConst lPtr (shapeRef sid)]
   case abi of
     VarPtr     => emitCastInst ctx "inttoptr" raw lPtr
-    VarI64     => pure raw
     VarTrunc w => emitCastInst ctx "trunc" raw (LInt w)
 
 writeAnswer : EmitCtx s -> LlvmVal -> Field -> ST s LlvmVal
@@ -290,7 +291,6 @@ writeAnswer ctx val Bytes = callWasm ctx RtWasmReplyBuffer [val]
 writeAnswer ctx val (Composite sid _ abi) = do
   bits <- case abi of
     VarPtr     => emitCastInst ctx "ptrtoint" val lI64
-    VarI64     => pure val
     VarTrunc _ => emitCastInst ctx "zext" val lI64
   callWasm ctx RtWasmWriteVariant [mkConst lPtr (shapeRef sid), bits]
 
@@ -302,7 +302,6 @@ fieldLlvmTy Real64                    = lF64
 fieldLlvmTy Text                      = lPtr
 fieldLlvmTy Bytes                     = lPtr
 fieldLlvmTy (Composite _ _ VarPtr)     = lPtr
-fieldLlvmTy (Composite _ _ VarI64)     = lI64
 fieldLlvmTy (Composite _ _ (VarTrunc w)) = LInt w
 
 emitArmReply : EmitCtx s -> LlvmVal -> Arm -> ST s LlvmVal
@@ -381,7 +380,10 @@ openShard kind opts image work idx shard assigned = do
         Right (ctx, Left entry)
     WireRoots contract ops defs => case shard.role of
       ShardSingle => do
-        traverse_ (\f => traverse_ (checkNode f.fnName) f.nodes) ctx.uir.fns
+        traverse_ (\f => checkNodeTy f.fnName f.retTy
+                      *> traverse_ (checkNodeTy f.fnName . fst) f.params
+                      *> traverse_ (\r => traverse_ (checkNodeTy f.fnName . (.argTy)) r.args) f.regions
+                      *> traverse_ (checkNode f.fnName) f.nodes) ctx.uir.fns
         entries <- traverse (signature ctx) ops
         ds <- descriptors ctx defs (concatMap wireFields entries)
         Right (ctx, Right $ do

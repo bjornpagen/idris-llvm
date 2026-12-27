@@ -17,14 +17,10 @@ required key = do
   if value == "" then die ("empty " ++ key) else pure value
 
 readResult : String -> IO String
-readResult file = do
-  Right s <- readFile file | Left e => die (file ++ ": " ++ show e)
-  pure s
+readResult file = readFile file >>= either (\e => die (file ++ ": " ++ show e)) pure
 
 store : String -> String -> IO ()
-store file contents = do
-  Right () <- writeFile file contents | Left e => die (file ++ ": " ++ show e)
-  pure ()
+store file contents = writeFile file contents >>= either (\e => die (file ++ ": " ++ show e)) pure
 
 public export
 data NativeInput = FromSource String String (List String)
