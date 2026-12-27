@@ -673,7 +673,7 @@ record TransferStepCert (0 wm : SM.SortedMap FnId WorkerExpect)
   0 tailSiteEq     : tailNode.nodeId = st.afterSite
   0 tailCallEq     : directCall tailNode = Just (MkCallTarget TailCall st.workerId)
   0 sitePackedOk   : st.packRelocate st.beforeSite = Just st.afterSite
-  0 callerParamsEq : callerAfter.params = callerBefore.params
+  0 callerSpecsEq  : RootParamSpecs callerAfter = RootParamSpecs callerBefore
   0 rootRetFixed   : callerAfter.retTy = callerBefore.retTy
   0 workerOldSum   : workerBefore.retTy = TSum st.sid
   0 workerNewRet   : workerAfter.retTy = callerBefore.retTy
@@ -703,20 +703,14 @@ decEqCallKind TailCall   TailCall   = Yes Refl
 decEqCallKind DirectCall TailCall   = No (\case Refl impossible)
 decEqCallKind TailCall   DirectCall = No (\case Refl impossible)
 
-decEqParam : (a, b : (Ty, OwnershipMode)) -> Dec (a = b)
-decEqParam (t1, m1) (t2, m2) = case (decEqTy t1 t2, decEq m1 m2) of
-  (Yes Refl, Yes Refl) => Yes Refl
-  (No neq, _) => No (\case Refl => neq Refl)
-  (_, No neq) => No (\case Refl => neq Refl)
-
-decEqParams : (xs, ys : List (Ty, OwnershipMode)) -> Dec (xs = ys)
-decEqParams [] [] = Yes Refl
-decEqParams (x :: xs) (y :: ys) = case (decEqParam x y, decEqParams xs ys) of
-  (Yes Refl, Yes Refl) => Yes Refl
-  (No neq, _) => No (\case Refl => neq Refl)
-  (_, No neq) => No (\case Refl => neq Refl)
-decEqParams [] (_ :: _) = No (\case Refl impossible)
-decEqParams (_ :: _) [] = No (\case Refl impossible)
+checkRootParamSpecs : (ca, cb : FnGraph) ->
+                      Either DirectError (Subset () (\_ => RootParamSpecs ca = RootParamSpecs cb))
+checkRootParamSpecs ca cb with (ca.rootArgs) | (cb.rootArgs)
+  _ | Just xs | Just ys = case argumentAgreement xs ys of
+    EYes eq => Right (Element () (cong Just eq))
+    ENo _   => Left (LostResult ca.fnName cb.retTy ca.retTy)
+  _ | Nothing | _ = Left (BrokenTransfer (ErrInFunction ca.fnName (ErrMissingRegion ca.root)))
+  _ | _ | Nothing = Left (BrokenTransfer (ErrInFunction cb.fnName (ErrMissingRegion cb.root)))
 
 checkAllE : {0 p : a -> Type} ->
             ((x : a) -> Either DirectError (Subset () (\_ => p x))) ->
@@ -891,8 +885,7 @@ checkStepCert wm bFns aFns obs tails st = do
   (tailNd ** tailLk) <- lookupMapChecked st.workerId tails (LostTail st.callerName st.workerName)
   Element () (obsSiteEq, obsCallEq) <- checkCallNodeExact DirectCall st.beforeSite st.workerId obsNd (LostIncoming st.callerName)
   Element () (tailSiteEq, tailCallEq) <- checkCallNodeExact TailCall st.afterSite st.workerId tailNd (LostTail st.callerName st.workerName)
-  Yes paramsEq <- pure (decEqParams ca.params cb.params)
-    | No _ => Left (LostResult st.callerName cb.retTy ca.retTy)
+  Element () specsEq <- checkRootParamSpecs ca cb
   Yes rootRetEq <- pure (decEqTy ca.retTy cb.retTy)
     | No _ => Left (LostResult st.callerName cb.retTy ca.retTy)
   Yes wOldSum <- pure (decEqTy wb.retTy (TSum st.sid))
@@ -909,7 +902,7 @@ checkStepCert wm bFns aFns obs tails st = do
     wb wa cb ca obsNd tailNd
     wbLk waLk cbLk caLk obsLk tailLk
     obsSiteEq obsCallEq tailSiteEq tailCallEq
-    st.sitePackedOk paramsEq rootRetEq wOldSum wNewRet wNotSum))
+    st.sitePackedOk specsEq rootRetEq wOldSum wNewRet wNotSum))
 
 export
 certifyDirectTransfers : (before, after : UIRModule) -> (steps : List DirectTransferStep) ->
@@ -946,10 +939,10 @@ routeResults imports src calls with (routes calls) proof exact
         baseMod = maybe (demandProgram (originalCalls calls)) (.afterMod) plan.foldSynth
     _ <- mapFst BrokenTransfer (checkLinked PhPostArrays imports outMod)
     Element () _batch <- certifyDirectTransfers baseMod outMod plan.transfers
-    -- @A5 Sweep + @A1 Eval boundary: single-pass batch certificate `_batch` retained erased
-    -- alongside single after-linkage check; awaiting A5 Sweep coupled SimSweep constructor
-    -- and A1 operational ModuleSim bridge (NOT structural-only!) to issue commitModuleStep.
-    Left (LostTail "direct-results" "awaiting A5 Sweep coupled SimSweep + A1 ModuleSim bridge for commitModuleStep")
+    -- HQ 17:17 UTC: awaiting @A1 LegalEntry-generalized step law (for FnModLaw),
+    -- @A5 tied FoldSynthesis before/after partition, and @A5 unified single
+    -- ModuleStep/CoupledStep commit boundary (no fake FnModLaw or unchanged pass-through).
+    Left (LostTail "direct-results" "awaiting HQ 17:17 A1 LegalEntry step law + A5 tied FoldSynthesis & unified commit")
 
 -- The initial charge covers the owned rows. The residual check certifies
 -- the entire edited spine before tail lowering changes it again.
