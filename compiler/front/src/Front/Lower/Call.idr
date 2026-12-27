@@ -154,38 +154,77 @@ layoutMismatch fc actTy expTy = failE (refuse RefType fc
   ("type mismatch: value has type " ++ show actTy ++ ", expected " ++ show expTy)
   "ensure expressions have consistent concrete types across calls and branches")
 
-mutual
-  coerceFields : FC -> Basis -> UOpId -> CtorInfo -> Nat -> List ((ClosedTerm, Ty), (ClosedTerm, Ty)) ->
-                 FnBuilder -> LowerM (List UOpId, FnBuilder)
-  coerceFields _ _ _ _ _ [] b = ok ([], b)
-  coerceFields fc basis srcP sCtor i (((sTm, sTy), (dTm, dTy)) :: rest) b0 =
-    bindL (pure (emitField (fcToLoc fc) sCtor i srcP b0)) $ \(fU, b1) =>
-    bindL (coerceTransport fc basis fU sTm sTy dTm dTy b1) $ \(fU', b2) =>
-    bindL (coerceFields fc basis srcP sCtor (S i) rest b2) $ \(fs, b3) =>
-      ok (fU' :: fs, b3)
+  checkFalse : (b : Bool) -> Maybe (b = False)
+  checkFalse False = Just Refl
+  checkFalse True  = Nothing
 
-  buildCtorTransport : FC -> Basis -> UOpId -> ClosedTerm -> CtorInfo -> ClosedTerm -> SumInfo ->
-                       FnBuilder -> LowerM RegionEnd
-  buildCtorTransport fc basis srcP srcTyTm sCtor dstTyTm dstInfo b0 =
-    let loc = fcToLoc fc
-        nFields = length sCtor.fieldTys in
-    case (sCtor.isImpossible, find (\dc => dc.ctorName == sCtor.ctorName && not dc.isImpossible && length dc.fieldTys == nFields) dstInfo.ctors) of
-      (False, Just dCtor) => do
-        Right src <- transportFields fc srcTyTm sCtor | Left err => failE err
-        Right dst <- transportFields fc dstTyTm dCtor | Left err => failE err
-        bindL (coerceFields fc basis srcP sCtor 0 (zip src dst) b0) $ \(fUids, b1) =>
-          pure (mapFst YieldValue <$> emitCon loc dCtor fUids b1)
-      _ => ok (CrashAt CrashPremiseFalse loc, b0)
+  matchTransportDst : CtorInfo -> CtorInfo -> Bool
+  matchTransportDst sCtor dc =
+    dc.ctorName == sCtor.ctorName && not dc.isImpossible && length dc.fieldTys == length sCtor.fieldTys
 
-  buildSumArms : FC -> Basis -> UOpId -> ClosedTerm -> List CtorInfo -> ClosedTerm -> SumInfo ->
-                 FnBuilder -> LowerM (List (Integer, RegionId), FnBuilder)
-  buildSumArms _ _ _ _ [] _ _ b = ok ([], b)
-  buildSumArms fc basis srcP srcTyTm (sc :: rest) dstTyTm dstInfo b0 =
-    let ba = enterArm b0 in
-    bindL (buildCtorTransport fc basis srcP srcTyTm sc dstTyTm dstInfo ba) $ \end =>
-    bindL (finishSubRegionM end) $ \(armR, b1) =>
-    bindL (buildSumArms fc basis srcP srcTyTm rest dstTyTm dstInfo b1) $ \(more, b2) =>
-      ok ((cast sc.ctorId, armR) :: more, b2)
+  coerceFields : {0 loc : Loc} -> FC -> Basis -> (srcP : UOpId) -> (sCtor : CtorInfo) -> (i : Nat) ->
+                 (pairs : List ((ClosedTerm, Ty), (ClosedTerm, Ty))) -> (b0 : FnBuilder) ->
+                 LowerM (res : (List UOpId, FnBuilder) **
+                   TransportFields loc b0 (Builtin.snd res) sCtor srcP i (map (Builtin.snd . Builtin.snd) pairs) (Builtin.fst res))
+  coerceFields _ _ _ _ _ [] b = ok (([], b) ** TFieldsNil)
+  coerceFields fc basis srcP sCtor i (((sTm, sTy), (dTm, dTy)) :: rest) b0 with (emitField loc sCtor i srcP b0) proof fldEq
+    _ | Left err = failE err
+    _ | Right (fU, b1) =
+      bindL (coerceTransport fc basis fU sTm sTy dTm dTy b1) $ \(fU', b2) =>
+        case (checkTyEq b2 fU' dTy, checkSameFn b2 b1) of
+          (Just tyEq, Just fnEq) =>
+            bindL (coerceFields {loc} fc basis srcP sCtor (S i) rest b2) $ \((fs, b3) ** restPrf) =>
+              ok ((fU' :: fs, b3) ** TFieldsCons fldEq tyEq fnEq restPrf)
+          _ => failE (refuse RefType fc "transported field failed type or function identity check"
+                        "report this internal sum transport mismatch")
+
+  -- Construct a single constructor's transport body and its sealed `SumTransportArm` certificate in one pass.
+  buildCtorArm : (loc : Loc) -> FC -> Basis -> (srcSid, dstSid : Nat) -> (srcP : UOpId) ->
+                 ClosedTerm -> (sCtor : CtorInfo) -> ClosedTerm -> (dstInfo : SumInfo) -> (b0 : FnBuilder) ->
+                 LowerM (bFin : FnBuilder ** rgnId : RegionId **
+                   SumTransportArm loc srcSid dstSid dstInfo.ctors srcP sCtor b0 bFin (cast sCtor.ctorId, rgnId))
+  buildCtorArm loc fc basis srcSid dstSid srcP srcTyTm sCtor dstTyTm dstInfo b0 =
+    let closeDead : Either (sCtor.isImpossible = True) (noLiveTransportDst sCtor dstInfo.ctors = True) ->
+                    LowerM (bFin : FnBuilder ** rgnId : RegionId **
+                      SumTransportArm loc srcSid dstSid dstInfo.ctors srcP sCtor b0 bFin (cast sCtor.ctorId, rgnId))
+        closeDead deadOk with (finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b0)) proof closed
+          _ | Left err = failE (ErrInternal (builderFnName b0) (Misbuilt (show err)))
+          _ | Right (rgnId, b2) =
+            case (checkTrue (sCtor.ctorSum == srcSid)) of
+              _ => ok (b2 ** rgnId ** TransportDead Refl Refl deadOk closed)
+    in case (checkTrue sCtor.isImpossible, checkFalse sCtor.isImpossible) of
+      (Just imp, _) => closeDead (Left imp)
+      (_, Just liveSrc) => case findElem (matchTransportDst sCtor) dstInfo.ctors of
+        Nothing => case checkTrue (noLiveTransportDst sCtor dstInfo.ctors) of
+          Just noDst => closeDead (Right noDst)
+          Nothing    => failE (ErrInternal (show sCtor.ctorName) Misfit)
+        Just (dCtor ** (inDst, _)) => do
+          Right src <- transportFields fc srcTyTm sCtor | Left err => failE err
+          Right dst <- transportFields fc dstTyTm dCtor | Left err => failE err
+          bindL (coerceFields {loc} fc basis srcP sCtor 0 (zip src dst) b0) $ \((fUids, b1) ** flds) =>
+            with (emitCon loc dCtor fUids b1) proof built
+              _ | Left err = failE err
+              _ | Right (u, b2) with (finishSubRegion (YieldValue u, b2)) proof closed
+                _ | Left err = failE (ErrInternal (builderFnName b2) (Misbuilt (show err)))
+                _ | Right (rgnId, b3) =
+                  case (checkFalse dCtor.isImpossible,
+                        checkTrue (dCtor.ctorName == sCtor.ctorName),
+                        decEq (length dCtor.fieldTys) (length sCtor.fieldTys)) of
+                    (Just liveDst, Just sameName, Yes sameArity) =>
+                      ok (b3 ** rgnId ** TransportCon Refl liveSrc inDst Refl liveDst sameName sameArity Refl flds built closed)
+                    _ => failE (refuse RefType fc "destination constructor mismatched during sum transport"
+                                  "report this internal sum transport mismatch")
+      _ => failE (ErrInternal (show sCtor.ctorName) Misfit)
+
+  buildSumArms : (loc : Loc) -> FC -> Basis -> (srcSid, dstSid : Nat) -> (srcP : UOpId) ->
+                 ClosedTerm -> (cs : List CtorInfo) -> ClosedTerm -> (dstInfo : SumInfo) -> (b0 : FnBuilder) ->
+                 LowerM (res : (List (Integer, RegionId), FnBuilder) **
+                   ArmSpine (SumTransportArm loc srcSid dstSid dstInfo.ctors srcP) cs b0 (Builtin.snd res) (Builtin.fst res))
+  buildSumArms _ _ _ _ _ _ _ [] _ _ b = ok (([], b) ** ArmsNil)
+  buildSumArms loc fc basis srcSid dstSid srcP srcTyTm (sc :: rest) dstTyTm dstInfo b0 =
+    bindL (buildCtorArm loc fc basis srcSid dstSid srcP srcTyTm sc dstTyTm dstInfo b0) $ \(_ ** armR ** hdPrf) =>
+    bindL (buildSumArms loc fc basis srcSid dstSid srcP srcTyTm rest dstTyTm dstInfo _) $ \((more, b2) ** tlPrf) =>
+      ok (((cast sc.ctorId, armR) :: more, b2) ** ArmsCons hdPrf tlPrf)
 
   ensureSumTransportFn : FC -> Basis -> CastEnd src -> SumInfo -> CastEnd dst -> SumInfo -> LowerM FnInfo
   ensureSumTransportFn fc basis (AtBounds srcTyTm _) srcInfo (AtBounds dstTyTm _) dstInfo = do
@@ -224,9 +263,13 @@ mutual
                 Right (Element body sealed) => case (decEqParams (bodyInfo body).paramTys [(TSum srcInfo.sumId, Owned)], decEqTy (bodyInfo body).retTy (TSum dstInfo.sumId)) of
                   (Yes paramOk, Yes retOk) => do
                     st' <- get LSt
-                    st'.installSupport body (DerivedSumTransport srcInfo.sumId dstInfo.sumId paramOk retOk sealed)
-                    update LSt { fnMap $= StringMap.insert key (SpecResolved info) }
-                    ok info
+                    case srcInfo.ctors of
+                      [ct] => case buildSoleCert loc srcInfo.sumId dstInfo.sumId dstInfo.ctors srcP ct b0 body paramOk retOk sealed of
+                        Right acc => st'.installSupport body acc >> update LSt { fnMap $= StringMap.insert key (SpecResolved info) } >> ok info
+                        Left err  => update LSt { fnMap $= StringMap.insert key (SpecRejected err) } >> failE err
+                      cs => case buildMultiCert loc srcInfo.sumId dstInfo.sumId dstInfo.ctors srcP cs b0 body paramOk retOk sealed of
+                        Right acc => st'.installSupport body acc >> update LSt { fnMap $= StringMap.insert key (SpecResolved info) } >> ok info
+                        Left err  => update LSt { fnMap $= StringMap.insert key (SpecRejected err) } >> failE err
                   _ => failE (ErrInternal info.mangledName Misfit)
           _ => failE (ErrInternal info.mangledName Misfit)
 
@@ -328,7 +371,8 @@ coerceUnionVal fc uid actTy expTy b0 = do
     Just ci => pure (emitCon (fcToLoc fc) ci (if actTy == TUnit then [] else [uid]) b0)
     Nothing => case unionOf sums actTy of
       Just info => do
-        let project = \ci, ty => bindL (pure (projectMember (fcToLoc fc) info ci uid b0)) $ \(u, b1) =>
+        let isSole = case info.ctors of [_] => True; _ => False
+            project = \ci, ty => bindL (pure (emitSelectMember (fcToLoc fc) isSole ci uid b0)) $ \(u, b1) =>
               coerceUnionVal fc u ty expTy b1
             member = unionMember expTy info
             held = numbers info
@@ -434,7 +478,7 @@ applyClosureArgs cb fc lenv curUid curTy@(TSum sid) (a :: rest) b0 = do
           Just s  => pure s
           Nothing => do
             info <- newFn ("__idris_poly_apply_" ++ show sid) ((TSum sid, Owned) :: either (const []) singleton arg) retTy
-            let s = MkPolyApplySite info sid fc (map fst arg) 0 False
+            let s = MkPolyApplySite info sid fc arg 0 False
             update LSt (registerPolySite sid key s)
             pure s
         let apply : List UOpId -> FnBuilder -> Core (Either FrontErr (UOpId, Ty, FnBuilder))
@@ -495,13 +539,8 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
         -- under a false proof, and then the operand's coercion checks it.
         _ => flip (maybe (succOf nTm)) (finBoundOfTy expTy) $ \bnd =>
           let loc = fcToLoc fc; predTy = finTyForBound (bnd - 1) in
-          bindL (cb.cbLowerExpr fc lenv nTm predTy b0) $ \(xU, b1) => pure $ do
-            (raw, _, b2) <- emitFinUnwrap loc xU predTy b1
-            let w = case expTy of TFin b => finBoundWidth b; TInt v _ => v; _ => W64
-            (wid, b3) <- emitIntConvert loc w Unsigned raw b2
-            let (one, b4) = emitConst (CBits w Unsigned 1) b3
-            (sumU, b5) <- emitPrimAlu loc AluAdd (TInt w Unsigned) [wid, one] b4
-            emitFinWrap loc sumU bnd expTy b5
+          bindL (cb.cbLowerExpr fc lenv nTm predTy b0) $ \(xU, b1) =>
+            pure (emitFinSucc loc xU predTy expTy b1)
   case kind of
     Just DCMkUnit  => emitConstCoerce CUnit
     Just DCFalse   => emitConstCoerce (CBool False)
@@ -813,8 +852,10 @@ exitOperand _ _ _ = pure Nothing
 rustArgs : Loc -> List Ty -> List UOpId -> FnBuilder -> Either FrontErr (List UOpId, FnBuilder)
 rustArgs loc (TBuffer :: TInt W64 Signed :: ts) (buf :: n :: us) b = do
   (checked, b2) <- if establishedPrefix b buf n then Right (n, b)
-                     else let (zero, b1) = emitConst (CBits W64 Signed 0) b in
-                            bufCheckRange loc buf n zero b1
+                     else do
+                       let (zero, b1) = emitConst (CBits W64 Signed 0) b
+                       (sz, b1a) <- emitExtent loc buf b1
+                       emitGuardVal GuardInRange CrashByteRangeOutsideBuffer loc n [zero, sz] b1a
   (tail, b3) <- rustArgs loc ts us b2
   Right (buf :: checked :: tail, b3)
 rustArgs loc (TBuffer :: _) _ _ =
@@ -1077,15 +1118,14 @@ lowerResolvedFuncApp m cb callFc refFc call args lenv expTy b0 = do
         ExternDef _    => map (liftCallOut dm) <$> lowerForeign cb fc call args lenv targetTy b0
         PMDef _ pmArgs _ =>
           let ar = length pmArgs
-              lowerOp : OperandLowering call.checked site.activeFn.owner lenv targetTy dm
-              lowerOp x start = bindL (lowerAtDest dm cb fc lenv x targetTy start) $ \out =>
-                pure (observeLowered dm (fcToLoc fc) (LKCall fullN) start out)
+              lowerOp : Term vars -> FnBuilder -> Core (Either FrontErr (CallOut dm))
+              lowerOp x start = lowerAtDest dm cb fc lenv x targetTy start
               lowerSat : List (Term vars) -> List (Term vars) -> Core (Either FrontErr (CallOut dm))
               lowerSat actuals extra = do
                 Right Nothing <- tryCarrierIdentityCall call.callee call.origin actuals
                   | Left rej => failE (refuseSequenceRep fc rej)
                   | Right (Just law) => case extra of
-                      [] => bindL (lowerCrossing dm actuals law site.activeFn.owner refFc lenv targetTy b0 lowerOp) (\(Element out _) => ok out)
+                      [] => lowerCrossing dm actuals law site.activeFn.owner refFc lenv targetTy b0 lowerOp
                       _ => failE (refuseSequenceRep fc (RejPartialFamily fullN (length args)))
                 Nothing <- passage fullN call.callee
                   | Just path => lowerPassage dm cb fc fullN path actuals extra lenv targetTy b0

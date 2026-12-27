@@ -344,7 +344,7 @@ mutual
               invoke = case (site.paArgument, rtUids) of
                 (Left arg, []) =>
                   lowerTail (cbs world bds rw) m.pmFc capEnv (App m.pmFc bodyTm (weakenClosed capEnv arg)) target ba1
-                (Right ty, [u]) =>
+                (Right (ty, _), [u]) =>
                   let nm = MN (known Kx) 0
                       env = LCons {x = nm} (VRuntime u ty) capEnv
                   in lowerTail (cbs world bds rw) m.pmFc env (App m.pmFc (weaken bodyTm) (Local m.pmFc Nothing 0 First)) target ba1
@@ -529,8 +529,9 @@ adapters : (world : CheckedWorld) -> Ref Bds (SortedMap FnId (Subset BuiltBody (
            Ref RW RewriteSession -> FC -> (entry : Entry world) -> BuiltBody -> LowerM (Adapters (entryImage entry))
 adapters _ _ _ _ Program _ = ok RunAction
 adapters world bds rw fc (Library api) worker =
-  bindL (resultGroups fc (bodyInfo worker).retTy) $ \first =>
-    map (map (Operations first)) (more (tail (forget (rootDecls api))))
+  let (_ ::: restOps) = rootDecls api
+  in bindL (resultGroups fc (bodyInfo worker).retTy) $ \first =>
+       map (map (Operations first)) (more restOps)
   where
     more : List (o : Operation world ** Declaration world (opDef o)) ->
            LowerM (List (FnInfo, List ClosHandle, Ty))

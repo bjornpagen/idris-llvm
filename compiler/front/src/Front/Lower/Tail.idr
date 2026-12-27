@@ -888,10 +888,11 @@ mutual
 
   ||| Emit a function for a non-tail `ifThenElse`, `either` or `maybe` action,
   ||| so it lowers by `OpSwitch` with no closure and one continuation.
-  emitExecBranchHelper : FC -> LocalEnv vars -> NatSet -> UOpId -> Ty -> Ty ->
+  emitExecBranchHelper : {0 world : CheckedWorld} -> FC -> LocalEnv vars -> NatSet -> UOpId -> Ty -> Ty ->
                          (UOpId -> LocalEnv vars -> FnBuilder -> Core (Either FrontErr RegionEnd)) ->
+                         ((body : BuiltBody) -> (end : RegionEnd) -> (0 sealed : finishRoot end = Right body) -> Either FrontErr (Accounted world body)) ->
                          FnBuilder -> LowerM (UOpId, FnBuilder)
-  emitExecBranchHelper fc lenv freeSet scrutUid scrutTy innerTy buildBranch b0 = do
+  emitExecBranchHelper fc lenv freeSet scrutUid scrutTy innerTy buildBranch certify b0 = do
     let (captured, install) = prepareCaptures freeSet lenv
     fnInfo <- newFn "__io_br" ((scrutTy, Owned) :: map (\(_, ty) => (ty, Owned)) captured) innerTy
     let (pIds, hb0) = initFnBuilder fnInfo
@@ -900,7 +901,8 @@ mutual
         bindL (openCaptures hb0 (install capParams)) $ \inner =>
         bindL (buildBranch scrutP inner hb0) $ \end =>
         bindL (finishRootProofM end) $ \(Element body sealed) => do
-          installSupportBody body (IOBranchHelper sealed)
+          Right acc <- pure (certify body end sealed) | Left err => failE err
+          installSupportBody body acc
           pure (emitCall (fcToLoc fc) fnInfo (scrutUid :: map fst captured) b0)
       _ => failE (ErrInternal fnInfo.mangledName Misfit)
 

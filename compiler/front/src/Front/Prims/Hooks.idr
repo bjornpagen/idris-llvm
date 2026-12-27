@@ -257,85 +257,72 @@ refuseSysNs ns =
   if hasNsPrefix2 "System" "Concurrency" ns then hk refuseThr
   else if hasNsPrefix2 "System" "Signal" ns then hk refuseSig else Nothing
 
-eqBufScalar : BufScalarKind -> BufScalarKind -> Bool
-eqBufScalar BSByte BSByte = True; eqBufScalar BSIntNative BSIntNative = True; eqBufScalar BSDouble BSDouble = True
-eqBufScalar (BSBits a) (BSBits b) = a == b; eqBufScalar (BSInt a) (BSInt b) = a == b
-eqBufScalar _ _ = False
-
 bufKey : BufHook -> (Nat, Maybe BufScalarKind, Maybe PlainSym)
-bufKey BufSize         = (0, Nothing, Nothing); bufKey BufNew          = (1, Nothing, Nothing)
-bufKey BufCopy         = (2, Nothing, Nothing); bufKey BufSetString    = (3, Nothing, Nothing)
-bufKey BufGetString    = (4, Nothing, Nothing); bufKey (BufGet a)      = (5, Just a, Nothing)
-bufKey (BufSet a)      = (6, Just a, Nothing);  bufKey (BufFileIO a)   = (7, Nothing, Just a)
+bufKey BufSize = (0, Nothing, Nothing); bufKey BufNew = (1, Nothing, Nothing)
+bufKey BufCopy = (2, Nothing, Nothing); bufKey BufSetString = (3, Nothing, Nothing)
+bufKey BufGetString = (4, Nothing, Nothing); bufKey (BufGet a) = (5, Just a, Nothing)
+bufKey (BufSet a) = (6, Just a, Nothing); bufKey (BufFileIO a) = (7, Nothing, Just a)
 
 public export
 Eq BufHook where
   a == b = let (ta, ka, sa) = bufKey a; (tb, kb, sb) = bufKey b in
-    ta == tb && sa == sb && case (ka, kb) of (Nothing, Nothing) => True; (Just x, Just y) => eqBufScalar x y; _ => False
-
-strNatTag : StrNatHook -> (Nat, Maybe PlainSym)
-strNatTag StrByteLen    = (0, Nothing); strNatTag StrFastConcat = (1, Nothing); strNatTag StrFastPack   = (2, Nothing)
-strNatTag StrFastUnpack = (3, Nothing); strNatTag StrIsPrefixOf = (4, Nothing); strNatTag StrCharAt     = (5, Nothing)
-strNatTag NatFromBig    = (6, Nothing); strNatTag NatToBig      = (7, Nothing); strNatTag NatPlus       = (8, Nothing)
-strNatTag NatMinus      = (9, Nothing); strNatTag NatMult       = (10, Nothing); strNatTag NatEq        = (11, Nothing)
-strNatTag NatCmp        = (12, Nothing); strNatTag NatLte       = (13, Nothing); strNatTag (NatDivMod a) = (14, Just a)
+    ta == tb && sa == sb && case (ka, kb) of
+      (Nothing, Nothing) => True
+      (Just BSByte, Just BSByte) => True; (Just BSIntNative, Just BSIntNative) => True; (Just BSDouble, Just BSDouble) => True
+      (Just (BSBits x), Just (BSBits y)) => x == y; (Just (BSInt x), Just (BSInt y)) => x == y; _ => False
 
 public export
 Eq StrNatHook where
-  a == b = strNatTag a == strNatTag b
-
-finTag : FinHook -> (Nat, Nat)
-finTag FinToBig = (0, 0); finTag (FinWeaken a) = (1, a); finTag FinLast = (2, 0)
-finTag FinShift = (3, 0); finTag FinFromNat = (4, 0); finTag FinNatToFin = (5, 0); finTag FinStrengthen = (6, 0)
+  StrByteLen == StrByteLen = True; StrFastConcat == StrFastConcat = True; StrFastPack == StrFastPack = True
+  StrFastUnpack == StrFastUnpack = True; StrIsPrefixOf == StrIsPrefixOf = True; StrCharAt == StrCharAt = True
+  NatFromBig == NatFromBig = True; NatToBig == NatToBig = True; NatPlus == NatPlus = True
+  NatMinus == NatMinus = True; NatMult == NatMult = True; NatEq == NatEq = True
+  NatCmp == NatCmp = True; NatLte == NatLte = True; NatDivMod a == NatDivMod b = a == b; _ == _ = False
 
 public export
 Eq FinHook where
-  a == b = finTag a == finTag b
+  FinToBig == FinToBig = True; FinWeaken a == FinWeaken b = a == b; FinLast == FinLast = True
+  FinShift == FinShift = True; FinFromNat == FinFromNat = True; FinNatToFin == FinNatToFin = True
+  FinStrengthen == FinStrengthen = True; _ == _ = False
 
 public export
 Eq ClockPart where
   ClockSecond == ClockSecond = True; ClockNanosecond == ClockNanosecond = True; _ == _ = False
 
-ctrlTag : KnownControl -> Nat
-ctrlTag CtrlAnd = 0; ctrlTag CtrlOr = 1; ctrlTag CtrlIfThenElse = 2; ctrlTag CtrlEither = 3; ctrlTag CtrlMaybe = 4
-ctrlTag CtrlFromPrim = 5; ctrlTag CtrlToPrim = 6; ctrlTag CtrlIOPure = 7; ctrlTag CtrlIOBind = 8; ctrlTag CtrlIOMap = 9
-
 public export
 Eq KnownControl where
-  a == b = ctrlTag a == ctrlTag b
-
-decEqTag : DecEqKind -> Nat
-decEqTag DecEqCore = 0; decEqTag DecEqStd = 1; decEqTag DecEqFin = 2; decEqTag FastArrIdx1D = 3
+  CtrlAnd == CtrlAnd = True; CtrlOr == CtrlOr = True; CtrlIfThenElse == CtrlIfThenElse = True
+  CtrlEither == CtrlEither = True; CtrlMaybe == CtrlMaybe = True; CtrlFromPrim == CtrlFromPrim = True
+  CtrlToPrim == CtrlToPrim = True; CtrlIOPure == CtrlIOPure = True; CtrlIOBind == CtrlIOBind = True
+  CtrlIOMap == CtrlIOMap = True; _ == _ = False
 
 public export
 Eq DecEqKind where
-  a == b = decEqTag a == decEqTag b
+  DecEqCore == DecEqCore = True; DecEqStd == DecEqStd = True; DecEqFin == DecEqFin = True
+  FastArrIdx1D == FastArrIdx1D = True; _ == _ = False
 
 public export
 Eq ExternalHook where
   HookDirectRt a == HookDirectRt b = a == b; HookPureRt a == HookPureRt b = a == b
-  HookConstStr a == HookConstStr b = a == b; HookGetChar == HookGetChar = True
-  HookExit == HookExit = True; HookConstI64 a == HookConstI64 b = a == b
-  HookConstIOI64 a == HookConstIOI64 b = a == b; HookNoOpIO == HookNoOpIO = True
-  HookDirEntryError == HookDirEntryError = True; HookOsClockValid == HookOsClockValid = True
-  HookOsClockPart a == HookOsClockPart b = a == b; HookNewArray == HookNewArray = True
-  HookArrayGet == HookArrayGet = True; HookArraySet == HookArraySet = True
+  HookConstStr a == HookConstStr b = a == b; HookGetChar == HookGetChar = True; HookExit == HookExit = True
+  HookConstI64 a == HookConstI64 b = a == b; HookConstIOI64 a == HookConstIOI64 b = a == b
+  HookNoOpIO == HookNoOpIO = True; HookDirEntryError == HookDirEntryError = True
+  HookOsClockValid == HookOsClockValid = True; HookOsClockPart a == HookOsClockPart b = a == b
+  HookNewArray == HookNewArray = True; HookArrayGet == HookArrayGet = True; HookArraySet == HookArraySet = True
   HookArrayExchange == HookArrayExchange = True; HookArraySwap == HookArraySwap = True
-  HookNewIORef == HookNewIORef = True; HookReadIORef == HookReadIORef = True
-  HookWriteIORef == HookWriteIORef = True; HookBuf a == HookBuf b = a == b
-  HookStrNat a == HookStrNat b = a == b; HookFin a == HookFin b = a == b
+  HookNewIORef == HookNewIORef = True; HookReadIORef == HookReadIORef = True; HookWriteIORef == HookWriteIORef = True
+  HookBuf a == HookBuf b = a == b; HookStrNat a == HookStrNat b = a == b; HookFin a == HookFin b = a == b
   HookHandleNull == HookHandleNull = True; HookHandleNullTyped == HookHandleNullTyped = True
-  HookHandleIdentityTyped == HookHandleIdentityTyped = True
-  HookHandleGetString == HookHandleGetString = True; HookHandleFree == HookHandleFree = True
+  HookHandleIdentityTyped == HookHandleIdentityTyped = True; HookHandleGetString == HookHandleGetString = True
+  HookHandleFree == HookHandleFree = True; HookDeprecated a == HookDeprecated b = a == b
   HookRefuse k1 p1 s1 g1 == HookRefuse k2 p2 s2 g2 =
     refusalKindName k1 == refusalKindName k2 && p1 == p2 && s1 == s2 && g1 == g2
-  HookDeprecated a == HookDeprecated b = a == b; _ == _ = False
+  _ == _ = False
 
 public export
 Eq KnownFn where
-  FnControl a == FnControl b = a == b; FnDecEq a == FnDecEq b = a == b
-  FnHook a == FnHook b = a == b; FnCoercion == FnCoercion = True
-  FnAssertion == FnAssertion = True; FnUnsafePerformIO == FnUnsafePerformIO = True
+  FnControl a == FnControl b = a == b; FnDecEq a == FnDecEq b = a == b; FnHook a == FnHook b = a == b
+  FnCoercion == FnCoercion = True; FnAssertion == FnAssertion = True; FnUnsafePerformIO == FnUnsafePerformIO = True
   _ == _ = False
 
 public export

@@ -237,10 +237,18 @@ record Family where
 
 -- What a literal is compared by. A type of 256 values ends by itself, as do the primitive types.
 literalSize : Constant -> Nat
-literalSize (BI n) = cast (abs n)
-literalSize (I8 _) = 0
-literalSize (B8 _) = 0
-literalSize c = maybe (length (show c)) (cast . abs) (constToSwitchKey c)
+literalSize (I n)   = cast (abs n)
+literalSize (I8 _)  = 0
+literalSize (I16 n) = cast (abs n)
+literalSize (I32 n) = cast (abs n)
+literalSize (I64 n) = cast (abs n)
+literalSize (BI n)  = cast (abs n)
+literalSize (B8 _)  = 0
+literalSize (B16 n) = cast n
+literalSize (B32 n) = cast n
+literalSize (B64 n) = cast n
+literalSize (Ch c)  = cast (ord c)
+literalSize c       = length (show c)
 
 ||| The largest literal of a key.
 export
@@ -345,7 +353,7 @@ record PolyApplySite where
   function     : FnInfo
   paPolySid    : Nat
   paFc         : FC
-  paArgument   : Either ClosedTerm Ty
+  paArgument   : Either ClosedTerm (Ty, OwnershipMode)
   paDischarged : Nat
   paBuilt      : Bool
 

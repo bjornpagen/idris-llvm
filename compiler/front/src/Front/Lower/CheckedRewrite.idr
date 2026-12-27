@@ -765,8 +765,11 @@ btLookupSame (I :: bs) v (BTNode _ _ r) = btLookupSame bs v r
 0 btLookupDiff : (k1, k2 : List Bit) -> Not (k1 = k2) -> (v : a) -> (t : BitTrie a) ->
                  btLookup k2 (btInsert k1 v t) = btLookup k2 t
 btLookupDiff []        []        neq _ _              = absurd (neq Refl)
-btLookupDiff []        (O :: _)  _   _ BTLeaf         = Refl
-btLookupDiff []        (I :: _)  _   _ BTLeaf         = Refl
+btLookupDiff (O :: a)  (O :: b)  neq v BTLeaf         = btLookupDiff a b (\e => neq (cong (O ::) e)) v BTLeaf
+btLookupDiff (O :: a)  (O :: b)  neq v (BTNode _ l _) = btLookupDiff a b (\e => neq (cong (O ::) e)) v l
+btLookupDiff (I :: a)  (I :: b)  neq v BTLeaf         = btLookupDiff a b (\e => neq (cong (I ::) e)) v BTLeaf
+btLookupDiff (I :: a)  (I :: b)  neq v (BTNode _ _ r) = btLookupDiff a b (\e => neq (cong (I ::) e)) v r
+btLookupDiff []        (_ :: _)  _   _ BTLeaf         = Refl
 btLookupDiff []        (O :: _)  _   _ (BTNode _ _ _) = Refl
 btLookupDiff []        (I :: _)  _   _ (BTNode _ _ _) = Refl
 btLookupDiff (O :: _)  []        _   _ BTLeaf         = Refl
@@ -777,10 +780,6 @@ btLookupDiff (O :: _)  (I :: _)  _   _ BTLeaf         = Refl
 btLookupDiff (I :: _)  (O :: _)  _   _ BTLeaf         = Refl
 btLookupDiff (O :: _)  (I :: _)  _   _ (BTNode _ _ _) = Refl
 btLookupDiff (I :: _)  (O :: _)  _   _ (BTNode _ _ _) = Refl
-btLookupDiff (O :: a)  (O :: b)  neq v BTLeaf         = btLookupDiff a b (\e => neq (cong (O ::) e)) v BTLeaf
-btLookupDiff (O :: a)  (O :: b)  neq v (BTNode _ l _) = btLookupDiff a b (\e => neq (cong (O ::) e)) v l
-btLookupDiff (I :: a)  (I :: b)  neq v BTLeaf         = btLookupDiff a b (\e => neq (cong (I ::) e)) v BTLeaf
-btLookupDiff (I :: a)  (I :: b)  neq v (BTNode _ _ r) = btLookupDiff a b (\e => neq (cong (I ::) e)) v r
 
 -- O(log N) cached bit-path reference so comparisons never call `natBits i`.
 public export
@@ -804,26 +803,46 @@ data DAGNode : (nid : Nat) -> Type where
             (rs : List (DAGChild nid)) -> DAGNode nid
 
 public export
-constTag : Constant -> (Nat, String)
-constTag (I x)   = (0, show x);  constTag (I8 x)  = (1, show x);  constTag (I16 x) = (2, show x)
-constTag (I32 x) = (3, show x);  constTag (I64 x) = (4, show x);  constTag (BI x)  = (5, show x)
-constTag (B8 x)  = (6, show x);  constTag (B16 x) = (7, show x);  constTag (B32 x) = (8, show x)
-constTag (B64 x) = (9, show x);  constTag (Str x) = (10, x);      constTag (Ch x)  = (11, singleton x)
-constTag (Db x)  = (12, show x); constTag WorldVal = (13, "");    constTag (PrT p) = (14, show p)
-
-public export
 data NodeKey
   = NKVar Nat
-  | NKConst (Nat, String)
-  | NKApp Bool Name (List Nat) (List Nat)
+  | NKConst Constant
+  | NKApp AppKind Name (List Nat) (List Nat)
 
-nodeKeyOrd : NodeKey -> (Nat, Nat, String, List Nat, List Nat)
-nodeKeyOrd (NKVar v)           = (0, v, "", [], [])
-nodeKeyOrd (NKConst (t, s))    = (1, t, s, [], [])
-nodeKeyOrd (NKApp isF n es rs) = (if isF then 2 else 3, 0, show n, es, rs)
+appKindTag : AppKind -> Nat
+appKindTag KFun = 0
+appKindTag KCon = 1
 
-Eq NodeKey where a == b = nodeKeyOrd a == nodeKeyOrd b
-Ord NodeKey where compare a b = compare (nodeKeyOrd a) (nodeKeyOrd b)
+public export
+Eq NodeKey where
+  NKVar a == NKVar b = a == b
+  NKConst a == NKConst b = a == b
+  NKApp k1 n1 e1 r1 == NKApp k2 n2 e2 r2 = k1 == k2 && n1 == n2 && e1 == e2 && r1 == r2
+  _ == _ = False
+
+public export
+Ord NodeKey where
+  compare (NKVar a) (NKVar b) = compare a b
+  compare (NKVar _) _         = LT
+  compare _         (NKVar _) = GT
+  compare (NKConst a) (NKConst b) = compare a b
+  compare (NKConst _) _           = LT
+  compare _           (NKConst _) = GT
+  compare (NKApp k1 n1 e1 r1) (NKApp k2 n2 e2 r2) =
+    case compare (appKindTag k1) (appKindTag k2) of
+      EQ => case compare n1 n2 of
+        EQ => case compare e1 e2 of
+          EQ => compare r1 r2
+          o  => o
+        o => o
+      o => o
+
+reflexiveConst : Constant -> Bool
+reflexiveConst c = c == c
+
+dagNodeKey : DAGNode nid -> Maybe NodeKey
+dagNodeKey (DNVar v)         = Just (NKVar v)
+dagNodeKey (DNConst c)       = if reflexiveConst c then Just (NKConst c) else Nothing
+dagNodeKey (DNApp k nm es rs) = Just (NKApp k nm es (map (\ch => ch.chRef.nrId) rs))
 
 public export
 0 DAGTable : Type
@@ -994,7 +1013,7 @@ record LpoDAG where
   nextBits : List Bit
   0 nbEq   : nextBits = natBits nextId
   tbl      : DAGTable
-  dedup    : SortedMap NodeKey NodeRef
+  dedup    : SortedMap NodeKey (List NodeRef)
 
 public export
 emptyLpoDAG : LpoDAG
@@ -1078,29 +1097,38 @@ record InternListRes (ord : PrecOrder) (dag0 : LpoDAG) (0 want : List NatPat) wh
   0 extLE  : LTE dag0.nextId dagAfter.nextId
   0 extFn  : (c : Nat) -> LT c dag0.nextId -> dagPat ord dagAfter.tbl c = dagPat ord dag0.tbl c
 
-internFresh : (ord : PrecOrder) -> (dag0 : LpoDAG) -> (key : NodeKey) ->
+internFresh : (ord : PrecOrder) -> (dag0 : LpoDAG) -> (mKey : Maybe NodeKey) ->
               (nd : DAGNode dag0.nextId) ->
               InternRes ord dag0 (dagNodeDenote ord dag0.tbl dag0.nextId nd)
-internFresh ord (MkLpoDAG nid bits nbEq tbl dedup) key nd =
-  let 0 atEq : (btLookup (natBits nid) (btInsert bits (nid ** nd) tbl) = Just (nid ** nd))
+internFresh ord (MkLpoDAG nid bits nbEq tbl dedup) mKey nd =
+  let dedup' = case mKey of
+        Nothing  => dedup
+        Just key => SortedMap.insert key (MkNodeRef nid bits nbEq :: fromMaybe [] (SortedMap.lookup key dedup)) dedup
+      0 atEq : (btLookup (natBits nid) (btInsert bits (nid ** nd) tbl) = Just (nid ** nd))
       atEq = rewrite sym nbEq in btLookupSame bits (nid ** nd) tbl
       0 eq1 : (dagPat ord (btInsert bits (nid ** nd) tbl) nid = dagNodeDenote ord tbl nid nd)
       eq1 = trans (dagPatAt ord (btInsert bits (nid ** nd) tbl) nid nd atEq)
                   (rewrite nbEq in denoteInsertBelow ord tbl nid nd)
   in MkInternRes (MkNodeRef nid bits nbEq)
-       (MkLpoDAG (S nid) (incBits bits) (rewrite nbEq in Refl) (btInsert bits (nid ** nd) tbl) (SortedMap.insert key (MkNodeRef nid bits nbEq) dedup))
+       (MkLpoDAG (S nid) (incBits bits) (rewrite nbEq in Refl) (btInsert bits (nid ** nd) tbl) dedup')
        (LTESucc lteReflNat) eq1 (lteSuccRight lteReflNat)
        (\c, lt => replace {p = \b => dagPat ord (btInsert b (nid ** nd) tbl) c = dagPat ord tbl c}
                           (sym nbEq) (dagPatInsertBelow ord tbl nid nd c lt))
 
-internNode : (ord : PrecOrder) -> (dag0 : LpoDAG) -> (key : NodeKey) ->
-             (nd : DAGNode dag0.nextId) ->
+findDupBucket : (ord : PrecOrder) -> (dag0 : LpoDAG) -> List NodeRef ->
+                (nd : DAGNode dag0.nextId) -> Maybe (InternRes ord dag0 (dagNodeDenote ord dag0.tbl dag0.nextId nd))
+findDupBucket _ _ [] _ = Nothing
+findDupBucket ord dag0 (ref :: rest) nd = case checkDupNode ord dag0 ref nd of
+  DupHit lt eq => Just (MkInternRes ref dag0 lt eq lteReflNat (\_, _ => Refl))
+  DupMiss      => findDupBucket ord dag0 rest nd
+
+internNode : (ord : PrecOrder) -> (dag0 : LpoDAG) -> (nd : DAGNode dag0.nextId) ->
              InternRes ord dag0 (dagNodeDenote ord dag0.tbl dag0.nextId nd)
-internNode ord dag0 key nd = case SortedMap.lookup key dag0.dedup of
-  Nothing => internFresh ord dag0 key nd
-  Just ref => case checkDupNode ord dag0 ref nd of
-    DupHit lt eq => MkInternRes ref dag0 lt eq lteReflNat (\_, _ => Refl)
-    DupMiss      => internFresh ord dag0 key nd
+internNode ord dag0 nd = case dagNodeKey nd of
+  Nothing => internFresh ord dag0 Nothing nd
+  Just key => case findDupBucket ord dag0 (fromMaybe [] (SortedMap.lookup key dag0.dedup)) nd of
+    Just hit => hit
+    Nothing  => internFresh ord dag0 (Just key) nd
 
 -- Pre-interned substitution table preserving DAG sharing at every variable occurrence.
 data SubDAG : (0 o : PrecOrder) -> (0 d : LpoDAG) -> (0 s : List (Nat, FOPat)) -> Type where
@@ -1169,7 +1197,7 @@ mutual
                      InternRes o dag0 (toNatPat (ordRank o) (substPat sub p))
   internPatWithSub o sub (PVar v) dag0 sd = case lookupSubDAG v sub sd of
     SubMiss miss =>
-      let res = internNode o dag0 (NKVar v) (DNVar v)
+      let res = internNode o dag0 (DNVar v)
           0 eq : (dagPat o res.dagAfter.tbl res.nodeRef.nrId = toNatPat (ordRank o) (fromMaybe (PVar v) (lookup v sub)))
           eq = rewrite miss in res.idEq
       in MkInternRes res.nodeRef res.dagAfter res.idLT eq res.extLE res.extFn
@@ -1178,15 +1206,13 @@ mutual
           eq' = rewrite hit in eq
       in MkInternRes ref dag0 lt eq' lteReflNat (\_, _ => Refl)
   internPatWithSub o _ (PConst c) dag0 _ =
-    internNode o dag0 (NKConst (constTag c)) (DNConst c)
+    internNode o dag0 (DNConst c)
   internPatWithSub o sub (PApp k nm es rs) dag0 sd =
     let eRes = internListWithSub o sub es dag0 sd
         sdE  = weakenSubDAG eRes.extLE eRes.extFn sd
         rRes = internListWithSub o sub rs eRes.dagAfter sdE
         eIds = map (\ch => ch.chRef.nrId) eRes.nodeRefs
-        rIds = map (\ch => ch.chRef.nrId) rRes.nodeRefs
-        key  = NKApp (case k of KFun => True; KCon => False) nm eIds rIds
-        res  = internNode o rRes.dagAfter key (DNApp k nm eIds rRes.nodeRefs)
+        res  = internNode o rRes.dagAfter (DNApp k nm eIds rRes.nodeRefs)
         0 eq : (dagPat o res.dagAfter.tbl res.nodeRef.nrId = toNatPat (ordRank o) (substPat sub (PApp k nm es rs)))
         eq = trans res.idEq
                    (trans (cong (NPApp k (headRk (ordRank o) k nm)) rRes.idsEq)
@@ -1563,10 +1589,9 @@ public export
 normBudgetFor : FOPat -> FOPat -> Nat
 normBudgetFor a b = S (64 + patTotalNodes a + patTotalNodes b)
 
-zipExact : List FOPat -> List FOPat -> Maybe (List (FOPat, FOPat))
-zipExact [] [] = Just []
-zipExact (a :: as) (b :: bs) = ((a, b) ::) <$> zipExact as bs
-zipExact _ _ = Nothing
+public export
+applySubstFOPat : List (Nat, FOPat) -> FOPat -> FOPat
+applySubstFOPat = substPat
 
 ------------------------------------------------------------------------
 -- 4b. Diamond-Safe Total DAG Unification & Well-Founded LPO Accessibility
@@ -1574,31 +1599,54 @@ zipExact _ _ = Nothing
 
 data UDAGNode = DVar Nat | DConst Constant | DApp AppKind Name (List Nat) (List Nat)
 
+eqUDAGNode : UDAGNode -> UDAGNode -> Bool
+eqUDAGNode (DVar a) (DVar b) = a == b
+eqUDAGNode (DConst a) (DConst b) = a == b
+eqUDAGNode (DApp k1 n1 e1 r1) (DApp k2 n2 e2 r2) = k1 == k2 && n1 == n2 && e1 == e2 && r1 == r2
+eqUDAGNode _ _ = False
+
+unifyNodeKey : UDAGNode -> Maybe NodeKey
+unifyNodeKey (DVar v)          = Just (NKVar v)
+unifyNodeKey (DConst c)        = if reflexiveConst c then Just (NKConst c) else Nothing
+unifyNodeKey (DApp k nm es rs) = Just (NKApp k nm es rs)
+
 record UnifyDAG where
   constructor MkUnifyDAG
   nextId : Nat
   nodes  : SortedMap Nat UDAGNode
-  dedup  : SortedMap NodeKey Nat
+  dedup  : SortedMap NodeKey (List Nat)
   parent : SortedMap Nat Nat
 
 emptyDAG : UnifyDAG
 emptyDAG = MkUnifyDAG 0 SortedMap.empty SortedMap.empty SortedMap.empty
 
-internUnifyNode : NodeKey -> UDAGNode -> UnifyDAG -> (Nat, UnifyDAG)
-internUnifyNode key nd dag = case SortedMap.lookup key dag.dedup of
-  Just nid => (nid, dag)
+findUDupBucket : UnifyDAG -> List Nat -> UDAGNode -> Maybe Nat
+findUDupBucket _ [] _ = Nothing
+findUDupBucket dag (nid :: rest) nd = case SortedMap.lookup nid dag.nodes of
+  Just existing => if eqUDAGNode existing nd then Just nid else findUDupBucket dag rest nd
+  Nothing       => findUDupBucket dag rest nd
+
+internUnifyNode : UDAGNode -> UnifyDAG -> (Nat, UnifyDAG)
+internUnifyNode nd dag = case unifyNodeKey nd of
   Nothing =>
     let nid = dag.nextId
-    in (nid, { nextId := S nid, nodes $= SortedMap.insert nid nd, dedup $= SortedMap.insert key nid } dag)
+    in (nid, { nextId := S nid, nodes $= SortedMap.insert nid nd } dag)
+  Just key =>
+    let bucket = fromMaybe [] (SortedMap.lookup key dag.dedup)
+    in case findUDupBucket dag bucket nd of
+      Just nid => (nid, dag)
+      Nothing =>
+        let nid = dag.nextId
+        in (nid, { nextId := S nid, nodes $= SortedMap.insert nid nd, dedup $= SortedMap.insert key (nid :: bucket) } dag)
 
 mutual
   internPat : FOPat -> UnifyDAG -> (Nat, UnifyDAG)
-  internPat (PVar v) dag = internUnifyNode (NKVar v) (DVar v) dag
-  internPat (PConst c) dag = internUnifyNode (NKConst (constTag c)) (DConst c) dag
+  internPat (PVar v) dag = internUnifyNode (DVar v) dag
+  internPat (PConst c) dag = internUnifyNode (DConst c) dag
   internPat (PApp k n es rs) dag0 =
     let (eIds, dag1) = internUnifyList es dag0
         (rIds, dag2) = internUnifyList rs dag1
-    in internUnifyNode (NKApp (case k of KFun => True; KCon => False) n eIds rIds) (DApp k n eIds rIds) dag2
+    in internUnifyNode (DApp k n eIds rIds) dag2
 
   internUnifyList : List FOPat -> UnifyDAG -> (List Nat, UnifyDAG)
   internUnifyList [] dag = ([], dag)
@@ -1623,18 +1671,14 @@ zipExactNat _ _ = Nothing
 data VisitState = Visiting | Done
 
 ||| Single diamond-safe DAG unifier (Corbin-Bidoit / Martelli-Montanari).
-||| When `mLimit = Nothing`, runs budget-free `unifyTotal` with strict
-||| lexicographic descent `(cls, pairs)`: equal roots drop without consuming a
-||| class merge; merges strictly decrement `cls`. When `mLimit = Just budget`,
-||| runs explicit observation-bounded `unifyObs`, returning `FOUnifyUnknown` on
-||| exhaustion. Incompleteness NEVER maps to `FOUnifyDisjoint` or a forged term.
+||| One loop descends lexicographically on `(cls, pairs)`; optional `obs` token
+||| is consumed only on a nonempty step (empty queue succeeds even at `Just Z`).
+||| Incompleteness NEVER maps to `FOUnifyDisjoint` or a forged term.
 export
 unifyDAG : Maybe Nat -> List (FOPat, FOPat) -> FOUnifyResult
 unifyDAG mLimit eqs0 =
   let (pairs, dag0) = internPairs eqs0 emptyDAG
-      unifyRes = case mLimit of
-        Nothing     => unifyTotal dag0.nextId pairs dag0
-        Just budget => unifyObs budget dag0.nextId pairs dag0
+      unifyRes = unifyLoop dag0.nextId pairs mLimit dag0
   in case unifyRes of
        Left UnifyIncomplete => FOUnifyUnknown
        Left UnifyDisjoint   => FOUnifyDisjoint
@@ -1668,32 +1712,20 @@ unifyDAG mLimit eqs0 =
           _ => Left UnifyDisjoint
       _ => Left UnifyDisjoint
 
-    unifyTotal : (cls : Nat) -> (pairs : List (Nat, Nat)) -> UnifyDAG -> Either UnifyFail UnifyDAG
-    unifyTotal _   []               dag = Right dag
-    unifyTotal cls ((a, b) :: rest) dag = do
+    unifyLoop : (cls : Nat) -> (pairs : List (Nat, Nat)) -> (obs : Maybe Nat) -> UnifyDAG -> Either UnifyFail UnifyDAG
+    unifyLoop _   []               _        dag = Right dag
+    unifyLoop _   (_ :: _)         (Just Z) _   = Left UnifyIncomplete
+    unifyLoop cls ((a, b) :: rest) obs      dag = do
+      let obs' = map pred obs
       ra <- findRoot (S dag.nextId) dag.parent a
       rb <- findRoot (S dag.nextId) dag.parent b
       if ra == rb
-        then unifyTotal cls rest dag
+        then unifyLoop cls rest obs' dag
         else case cls of
           Z    => Left UnifyIncomplete
           S c' => do
             (more, dag1) <- mergeRoots ra rb dag
-            unifyTotal c' (more ++ rest) dag1
-
-    unifyObs : (budget : Nat) -> (cls : Nat) -> (pairs : List (Nat, Nat)) -> UnifyDAG -> Either UnifyFail UnifyDAG
-    unifyObs _      _   []               dag = Right dag
-    unifyObs Z      _   (_ :: _)         _   = Left UnifyIncomplete
-    unifyObs (S b') cls ((a, b) :: rest) dag = do
-      ra <- findRoot (S dag.nextId) dag.parent a
-      rb <- findRoot (S dag.nextId) dag.parent b
-      if ra == rb
-        then unifyObs b' cls rest dag
-        else case cls of
-          Z    => Left UnifyIncomplete
-          S c' => do
-            (more, dag1) <- mergeRoots ra rb dag
-            unifyObs b' c' (more ++ rest) dag1
+            unifyLoop c' (more ++ rest) obs' dag1
 
     hasCycle : UnifyDAG -> Either UnifyFail ()
     hasCycle dag = goRoots SortedMap.empty (map fst (SortedMap.toList dag.nodes))
@@ -2327,40 +2359,52 @@ data NormDriver : (0 o : PrecOrder) -> (0 t : FOPat) -> Type where
 
 ||| Unified single normalization engine for both total proof-admitted
 ||| normalization and bounded observation. Zero duplicate `normalizeFO` loop.
+normalizeFOWithStats : {0 ord : PrecOrder} -> (rules : List PatternRule) -> (cur : FOPat) ->
+                       NormDriver ord cur -> (NormCert rules cur, Nat, LpoStats)
+normalizeFOWithStats rules cur (ObserveSteps k) = goObs k cur
+  where
+    chainCert : {0 a, b : FOPat} -> (0 st : stepFO rules a = Just b) ->
+                (NormCert rules b, Nat, LpoStats) -> (NormCert rules a, Nat, LpoStats)
+    chainCert st (IsNormalForm nf p nfStop, steps, lpo)     = (IsNormalForm nf (PathStep st p) nfStop, S steps, lpo)
+    chainCert st (NormUnordered x y p stStep, steps, lpo)   = (NormUnordered x y (PathStep st p) stStep, S steps, lpo)
+    chainCert st (NormInterrupted x y p stStep, steps, lpo) = (NormInterrupted x y (PathStep st p) stStep, S steps, lpo)
+
+    goObs : Nat -> (tm : FOPat) -> (NormCert rules tm, Nat, LpoStats)
+    goObs rem tm = goStep rem tm (stepFO rules tm) Refl
+      where
+        goStep : Nat -> (t0 : FOPat) -> (r : Maybe FOPat) -> (0 _ : stepFO rules t0 = r) -> (NormCert rules t0, Nat, LpoStats)
+        goStep _     t0 Nothing     stopped = (IsNormalForm t0 PathRefl stopped, 0, zeroLpoStats)
+        goStep Z     t0 (Just next) stopped = (NormInterrupted t0 next PathRefl stopped, 0, zeroLpoStats)
+        goStep (S n) t0 (Just next) stopped = chainCert stopped (goObs n next)
+normalizeFOWithStats rules cur (TotalOrder o0 acc0) = goOrd o0 cur acc0
+  where
+    addLpo : LpoStats -> LpoStats -> LpoStats
+    addLpo a b = MkLpoStats
+      (a.demandedGt + b.demandedGt) (a.cacheHitsGt + b.cacheHitsGt)
+      (a.succeededGt + b.succeededGt) (a.failedGt + b.failedGt)
+      (a.demandedEq + b.demandedEq) (a.cacheHitsEq + b.cacheHitsEq)
+      (a.dagNodes + b.dagNodes)
+
+    chainCert : {0 a, b : FOPat} -> (0 st : stepFO rules a = Just b) -> LpoStats ->
+                (NormCert rules b, Nat, LpoStats) -> (NormCert rules a, Nat, LpoStats)
+    chainCert st l0 (IsNormalForm nf p nfStop, steps, lpo)     = (IsNormalForm nf (PathStep st p) nfStop, S steps, addLpo l0 lpo)
+    chainCert st l0 (NormUnordered x y p stStep, steps, lpo)   = (NormUnordered x y (PathStep st p) stStep, S steps, addLpo l0 lpo)
+    chainCert st l0 (NormInterrupted x y p stStep, steps, lpo) = (NormInterrupted x y (PathStep st p) stStep, S steps, addLpo l0 lpo)
+
+    goOrd : (o : PrecOrder) -> (tm : FOPat) -> (0 acc : Accessible LpoLT (toNatPat (ordRank o) tm)) ->
+            (NormCert rules tm, Nat, LpoStats)
+    goOrd o tm (Access rec) = goStep (stepFO rules tm) Refl
+      where
+        goStep : (r : Maybe FOPat) -> (0 _ : stepFO rules tm = r) -> (NormCert rules tm, Nat, LpoStats)
+        goStep Nothing     stopped = (IsNormalForm tm PathRefl stopped, 0, zeroLpoStats)
+        goStep (Just next) stopped = case decideLpoDAG o tm next of
+          (NotLpo,      lSt) => (NormUnordered tm next PathRefl stopped, 0, lSt)
+          (IsLpo ltPrf, lSt) => chainCert stopped lSt (goOrd o next (rec (toNatPat (ordRank o) next) ltPrf))
+
 export
 normalizeFOWith : {0 ord : PrecOrder} -> (rules : List PatternRule) -> (cur : FOPat) ->
                   NormDriver ord cur -> NormCert rules cur
-normalizeFOWith rules cur (ObserveSteps k) = goObs k cur
-  where
-    chainCert : {0 a, b : FOPat} -> (0 st : stepFO rules a = Just b) ->
-                NormCert rules b -> NormCert rules a
-    chainCert st (IsNormalForm nf p nfStop)     = IsNormalForm nf (PathStep st p) nfStop
-    chainCert st (NormUnordered x y p stStep)   = NormUnordered x y (PathStep st p) stStep
-    chainCert st (NormInterrupted x y p stStep) = NormInterrupted x y (PathStep st p) stStep
-
-    goObs : Nat -> (tm : FOPat) -> NormCert rules tm
-    goObs rem tm = goStep rem tm (stepFO rules tm) Refl
-      where
-        goStep : Nat -> (t0 : FOPat) -> (r : Maybe FOPat) -> (0 _ : stepFO rules t0 = r) -> NormCert rules t0
-        goStep _     t0 Nothing     stopped = IsNormalForm t0 PathRefl stopped
-        goStep Z     t0 (Just next) stopped = NormInterrupted t0 next PathRefl stopped
-        goStep (S n) t0 (Just next) stopped = chainCert stopped (goObs n next)
-normalizeFOWith rules cur (TotalOrder o0 acc0) = goOrd o0 cur acc0
-  where
-    chainCert : {0 a, b : FOPat} -> (0 st : stepFO rules a = Just b) ->
-                NormCert rules b -> NormCert rules a
-    chainCert st (IsNormalForm nf p nfStop)     = IsNormalForm nf (PathStep st p) nfStop
-    chainCert st (NormUnordered x y p stStep)   = NormUnordered x y (PathStep st p) stStep
-    chainCert st (NormInterrupted x y p stStep) = NormInterrupted x y (PathStep st p) stStep
-
-    goOrd : (o : PrecOrder) -> (tm : FOPat) -> (0 acc : Accessible LpoLT (toNatPat (ordRank o) tm)) -> NormCert rules tm
-    goOrd o tm (Access rec) = goStep (stepFO rules tm) Refl
-      where
-        goStep : (r : Maybe FOPat) -> (0 _ : stepFO rules tm = r) -> NormCert rules tm
-        goStep Nothing     stopped = IsNormalForm tm PathRefl stopped
-        goStep (Just next) stopped = case fst (decideLpoDAG o tm next) of
-          NotLpo      => NormUnordered tm next PathRefl stopped
-          IsLpo ltPrf => chainCert stopped (goOrd o next (rec (toNatPat (ordRank o) next) ltPrf))
+normalizeFOWith rules cur drv = fst (normalizeFOWithStats rules cur drv)
 
 ||| Total budget-free normalization driven by erased `Accessible LpoLT` and the
 ||| memoized shared-DAG `decideLpoDAG` authority.
@@ -2370,64 +2414,116 @@ normalizeFOTotal : (ord : PrecOrder) -> (rules : List PatternRule) ->
 normalizeFOTotal ord rules start =
   normalizeFOWith {ord} rules start (TotalOrder ord (lpoAcc (toNatPat (ordRank ord) start)))
 
+||| Cost counters for full critical-pair unification, normalization and comparison.
+public export
+record OverlapStats where
+  constructor MkOverlapStats
+  rulePairsChecked : Nat
+  unifyAttempts    : Nat
+  unifyDisjoint    : Nat
+  unifyUnified     : Nat
+  unifyUnknown     : Nat
+  normPairsRun     : Nat
+  normStepsLhs     : Nat
+  normStepsRhs     : Nat
+  normComparisons  : Nat
+  lpoDemandedGt    : Nat
+  lpoDemandedEq    : Nat
+
+public export
+zeroOverlapStats : OverlapStats
+zeroOverlapStats = MkOverlapStats 0 0 0 0 0 0 0 0 0 0 0
+
 ||| Unified total critical-pair overlap checker parameterized by unifier and normalizer.
-checkOverlapsWith : (FOPat -> FOPat -> FOUnifyResult) ->
-                    (FOPat -> FOPat -> Either (FOPat, FOPat) (FOPat, FOPat)) ->
-                    List PatternRule -> Either RewriteReject ()
-checkOverlapsWith unifyFn normPair rules = checkOuter rules
+checkOverlapsWithStats : (FOPat -> FOPat -> FOUnifyResult) ->
+                         (FOPat -> FOPat -> (Either (FOPat, FOPat) (FOPat, FOPat), Nat, Nat, LpoStats, LpoStats)) ->
+                         List PatternRule -> (OverlapStats, Either RewriteReject ())
+checkOverlapsWithStats unifyFn normPair rules = checkOuter zeroOverlapStats rules
   where
-    checkPair : PatternRule -> PatternRule -> Either RewriteReject ()
-    checkPair r1 r2 =
+    addLpoObs : Nat -> Nat -> LpoStats -> LpoStats -> OverlapStats -> OverlapStats
+    addLpoObs s1 s2 l1 l2 =
+      { normPairsRun $= S
+      , normStepsLhs $= (+ s1)
+      , normStepsRhs $= (+ s2)
+      , lpoDemandedGt $= (+ (l1.demandedGt + l2.demandedGt))
+      , lpoDemandedEq $= (+ (l1.demandedEq + l2.demandedEq))
+      }
+
+    checkPair : OverlapStats -> PatternRule -> PatternRule -> (OverlapStats, Either RewriteReject ())
+    checkPair st0 r1 r2 =
       let off = S r1.prBinderCount
           l2 = shiftPat off r2.prLhs
           rhs2 = shiftPat off r2.prRhs
-      in go (nonVarContexts (r1.prName /= r2.prName) r1.prLhs) l2 rhs2
+      in go ({ rulePairsChecked $= S } st0) (nonVarContexts (r1.prName /= r2.prName) r1.prLhs) l2 rhs2
       where
-        go : List (FOPat, FOPat -> FOPat) -> FOPat -> FOPat -> Either RewriteReject ()
-        go [] _ _ = Right ()
-        go ((sub, ctx) :: rest) l2 rhs2 = case unifyFn sub l2 of
-          FOUnifyDisjoint => go rest l2 rhs2
-          FOUnifyUnknown =>
-            reject r1.prName (RjOverlapUnknown r2.prName)
-              ("unification inconclusive checking overlap with " ++ show r2.prName)
-          FOUnifyUnified mgu =>
-            case normPair (substPat mgu r1.prRhs) (substPat mgu (ctx rhs2)) of
-              Right (nf1, nf2) =>
-                if nf1 == nf2 then go rest l2 rhs2
-                else reject r1.prName (RjUnjoinableOverlap r2.prName)
-                       ("non-joinable critical pair with " ++ show r2.prName)
-              Left _ => reject r1.prName (RjOverlapUnknown r2.prName)
-                          ("critical pair normalization inconclusive with " ++ show r2.prName)
+        go : OverlapStats -> List (FOPat, FOPat -> FOPat) -> FOPat -> FOPat -> (OverlapStats, Either RewriteReject ())
+        go st [] _ _ = (st, Right ())
+        go st ((sub, ctx) :: rest) l2 rhs2 =
+          let st1 = { unifyAttempts $= S } st
+          in case unifyFn sub l2 of
+            FOUnifyDisjoint => go ({ unifyDisjoint $= S } st1) rest l2 rhs2
+            FOUnifyUnknown =>
+              ({ unifyUnknown $= S } st1,
+               reject r1.prName (RjOverlapUnknown r2.prName)
+                 ("unification inconclusive checking overlap with " ++ show r2.prName))
+            FOUnifyUnified mgu =>
+              let st2 = { unifyUnified $= S } st1
+                  (nRes, s1, s2, l1, l2s) = normPair (substPat mgu r1.prRhs) (substPat mgu (ctx rhs2))
+                  st3 = addLpoObs s1 s2 l1 l2s st2
+              in case nRes of
+                Right (nf1, nf2) =>
+                  let st4 = { normComparisons $= S } st3
+                  in if nf1 == nf2 then go st4 rest l2 rhs2
+                     else (st4, reject r1.prName (RjUnjoinableOverlap r2.prName)
+                            ("non-joinable critical pair with " ++ show r2.prName))
+                Left _ => (st3, reject r1.prName (RjOverlapUnknown r2.prName)
+                            ("critical pair normalization inconclusive with " ++ show r2.prName))
 
-    checkInner : PatternRule -> List PatternRule -> Either RewriteReject ()
-    checkInner _ [] = Right ()
-    checkInner r1 (r2 :: rest) = checkPair r1 r2 >> checkInner r1 rest
+    checkInner : OverlapStats -> PatternRule -> List PatternRule -> (OverlapStats, Either RewriteReject ())
+    checkInner st _ [] = (st, Right ())
+    checkInner st r1 (r2 :: rest) = case checkPair st r1 r2 of
+      (st1, Right ()) => checkInner st1 r1 rest
+      failRes         => failRes
 
-    checkOuter : List PatternRule -> Either RewriteReject ()
-    checkOuter [] = Right ()
-    checkOuter (r1 :: rest) = checkInner r1 rules >> checkOuter rest
+    checkOuter : OverlapStats -> List PatternRule -> (OverlapStats, Either RewriteReject ())
+    checkOuter st [] = (st, Right ())
+    checkOuter st (r1 :: rest) = case checkInner st r1 rules of
+      (st1, Right ()) => checkOuter st1 rest
+      failRes         => failRes
 
-||| Total budget-free critical-pair overlap check for `admitRuleSet`: uses
-||| diamond-safe `unifyFOTotal` + unified `normalizeFOTotal`.
-checkAdmittedOverlaps : PrecOrder -> List PatternRule -> Either RewriteReject ()
-checkAdmittedOverlaps ord rules =
-  checkOverlapsWith (\a, b => unifyFOTotal [(a, b)])
-    (\cp1, cp2 => case (normalizeFOTotal ord rules cp1, normalizeFOTotal ord rules cp2) of
-      (IsNormalForm nf1 _ _, IsNormalForm nf2 _ _) => Right (nf1, nf2)
-      _ => Left (cp1, cp2))
+||| Total budget-free critical-pair overlap check returning full normalization
+||| and comparison counters.
+export
+checkAdmittedOverlapsWithStats : PrecOrder -> List PatternRule -> (OverlapStats, Either RewriteReject ())
+checkAdmittedOverlapsWithStats ord rules =
+  checkOverlapsWithStats (\a, b => unifyFOTotal [(a, b)])
+    (\cp1, cp2 =>
+      let (c1, s1, l1) = normalizeFOWithStats {ord} rules cp1 (TotalOrder ord (lpoAcc (toNatPat (ordRank ord) cp1)))
+          (c2, s2, l2) = normalizeFOWithStats {ord} rules cp2 (TotalOrder ord (lpoAcc (toNatPat (ordRank ord) cp2)))
+          r = case (c1, c2) of
+                (IsNormalForm nf1 _ _, IsNormalForm nf2 _ _) => Right (nf1, nf2)
+                _ => Left (cp1, cp2)
+      in (r, s1, s2, l1, l2))
     rules
 
-||| Controlled-budget overlap check routed through the ONE `checkOverlapsWith`,
-||| `unifyDAG`, and `normalizeFOWith` implementation (for `tests/checked-rewrite/witness/Main.idr:215-218`).
+checkAdmittedOverlaps : PrecOrder -> List PatternRule -> Either RewriteReject ()
+checkAdmittedOverlaps ord rules = snd (checkAdmittedOverlapsWithStats ord rules)
+
+||| Controlled-budget overlap check routed through the ONE `checkOverlapsWithStats`,
+||| `unifyDAG`, and `normalizeFOWithStats` implementation (for `tests/checked-rewrite/witness/Main.idr:215-218`).
 public export
 checkPatternOverlaps : (FOPat -> FOPat -> Nat) -> (FOPat -> FOPat -> Nat) ->
                        List PatternRule -> Either RewriteReject ()
 checkPatternOverlaps uBudget nBudget rules =
-  checkOverlapsWith (\a, b => unifyDAG (Just (uBudget a b)) [(a, b)])
-    (\cp1, cp2 => case (normalizeFOWith {ord = emptyPrecOrder} rules cp1 (ObserveSteps (nBudget cp1 cp2)),
-                        normalizeFOWith {ord = emptyPrecOrder} rules cp2 (ObserveSteps (nBudget cp1 cp2))) of
-      (IsNormalForm nf1 _ _, IsNormalForm nf2 _ _) => Right (nf1, nf2)
-      _ => Left (cp1, cp2))
+  snd $ checkOverlapsWithStats (\a, b => unifyDAG (Just (uBudget a b)) [(a, b)])
+    (\cp1, cp2 =>
+      let b = nBudget cp1 cp2
+          (c1, s1, l1) = normalizeFOWithStats {ord = emptyPrecOrder} rules cp1 (ObserveSteps b)
+          (c2, s2, l2) = normalizeFOWithStats {ord = emptyPrecOrder} rules cp2 (ObserveSteps b)
+          r = case (c1, c2) of
+                (IsNormalForm nf1 _ _, IsNormalForm nf2 _ _) => Right (nf1, nf2)
+                _ => Left (cp1, cp2)
+      in (r, s1, s2, l1, l2))
     rules
 
 export covering
@@ -2510,18 +2606,47 @@ mutual
     matchActivePat admit b act p u env >>= matchActiveList admit b act ps us
   matchActiveList _ _ _ _ _ _ = Nothing
 
-wrapOut : (pos : CallPos) -> (UOpId, FnBuilder) -> RewriteOut pos
-wrapOut ExprPos r      = r
-wrapOut TailPos (u, b) = (YieldValue u, b)
+||| Sealed output certificate constructed ONLY when a rewrite result satisfies
+||| the expected result type and (for tail calls) the exact owned parameter ABI.
+export
+data CheckedOut : (pos : CallPos) -> (expTy : Ty) -> Type where
+  CheckedExpr      : (u : UOpId) -> (b : FnBuilder) ->
+                     (0 tyOk : (tyOfNode b u == Just expTy) = True) ->
+                     CheckedOut ExprPos expTy
+  CheckedTailYield : (u : UOpId) -> (b : FnBuilder) ->
+                     (0 tyOk : (tyOfNode b u == Just expTy) = True) ->
+                     CheckedOut TailPos expTy
+  CheckedTailCall  : (fnInfo : FnInfo) -> (uids : List UOpId) -> (b : FnBuilder) ->
+                     (0 retOk : (fnInfo.retTy == expTy) = True) ->
+                     (0 ownOk : Prelude.all (\(_, m) => m == Owned) fnInfo.paramTys = True) ->
+                     (0 argOk : (traverse (tyOfNode b) uids == Just (map Builtin.fst fnInfo.paramTys)) = True) ->
+                     CheckedOut TailPos expTy
 
-validateOut : (pos : CallPos) -> Ty -> RewriteOut pos -> Bool
-validateOut ExprPos expTy (u, b) = tyOfNode b u == Just expTy
-validateOut TailPos expTy (YieldValue u, b) = tyOfNode b u == Just expTy
-validateOut TailPos expTy (TailTo fnInfo uids, b) =
-  fnInfo.retTy == expTy
-    && all (\(_, m) => m == Owned) fnInfo.paramTys
-    && traverse (tyOfNode b) uids == Just (map fst fnInfo.paramTys)
-validateOut TailPos _ _ = False
+export
+checkedOutValue : CheckedOut pos expTy -> RewriteOut pos
+checkedOutValue (CheckedExpr u b _)             = (u, b)
+checkedOutValue (CheckedTailYield u b _)        = (YieldValue u, b)
+checkedOutValue (CheckedTailCall fi us b _ _ _) = (TailTo fi us, b)
+
+invalidRewriteErr : FC -> String -> FrontErr
+invalidRewriteErr fc msg =
+  refuse RefUnsupported fc msg "fix rewrite rule emission or disable the offending --rewrite-rule"
+
+mkCheckedVal : FC -> (pos : CallPos) -> (expTy : Ty) -> (u : UOpId) -> (b : FnBuilder) ->
+               Either FrontErr (CheckedOut pos expTy)
+mkCheckedVal fc pos expTy u b with (tyOfNode b u == Just expTy) proof eq
+  _ | True  = Right (case pos of ExprPos => CheckedExpr u b eq; TailPos => CheckedTailYield u b eq)
+  _ | False = Left (invalidRewriteErr fc ("rewrite emitted node of unexpected type; expected " ++ show expTy))
+
+mkCheckedTailCall : FC -> (expTy : Ty) -> (fi : FnInfo) -> (uids : List UOpId) -> (b : FnBuilder) ->
+                    Either FrontErr (CheckedOut TailPos expTy)
+mkCheckedTailCall fc expTy fi uids b with (fi.retTy == expTy) proof rEq
+  _ | False = Left (invalidRewriteErr fc ("rewrite tail call return type mismatch; expected " ++ show expTy))
+  _ | True with (Prelude.all (\(_, m) => m == Owned) fi.paramTys) proof oEq
+    _ | False = Left (invalidRewriteErr fc "rewrite tail call requires owned parameters")
+    _ | True with (traverse (tyOfNode b) uids == Just (map Builtin.fst fi.paramTys)) proof aEq
+      _ | False = Left (invalidRewriteErr fc "rewrite tail call argument types do not match callee ABI")
+      _ | True  = Right (CheckedTailCall fi uids b rEq oEq aEq)
 
 bumpStats : (pos : CallPos) -> Bool -> Nat -> RewriteStats -> RewriteStats
 bumpStats pos reset steps st =
@@ -2533,13 +2658,14 @@ bumpStats pos reset steps st =
   , rwStepsNormalized $= (+ steps)
   } st
 
-||| Outcome of budget-free single-site rewriting: distinguishes normal form
-||| (no rule matched / reached NF), no change, and an unordered instantiated step.
+||| Outcome of budget-free single-site rewriting: distinguishes clean non-match,
+||| valid checked rewrite, unordered step, and explicit invalid emission.
 public export
-data SiteNormResult : CallPos -> Type where
-  SiteRewritten : RewriteOut pos -> ActiveValues -> Nat -> SiteNormResult pos
-  SiteNoMatch   : SiteNormResult pos
-  SiteUnordered : SiteNormResult pos
+data SiteNormResult : (pos : CallPos) -> (expTy : Ty) -> Type where
+  SiteRewritten : CheckedOut pos expTy -> ActiveValues -> Nat -> SiteNormResult pos expTy
+  SiteNoMatch   : SiteNormResult pos expTy
+  SiteUnordered : SiteNormResult pos expTy
+  SiteInvalid   : FrontErr -> SiteNormResult pos expTy
 
 -- Substitute runtime pattern variables strictly within the matched `rtSub`.
 -- Returns `Nothing` on any unbound pattern variable so an unbound `PVar v`
@@ -2557,7 +2683,7 @@ mutual
 
 ||| Single application kernel for both `ExprPos` and `TailPos`.
 ||| Budget-free: instantiates `decideLpoGT` under the actual matched substitution
-||| and never truncates a descending chain at an arbitrary `rewriteBudget`.
+||| and propagates invalid matched-rule emissions explicitly via `SiteInvalid`.
 export covering
 applyRewriteKernel : (pos : CallPos) -> CheckedRuleSet -> RewriteHooks ->
                      ActiveValues -> RewriteSite -> FnBuilder -> RewriteStats ->
@@ -2573,26 +2699,24 @@ applyRewriteKernel pos rs hooks rawAct site b0 stats0 = do
         then ok (bumpStats pos reset 0 stats0, Nothing)
         else bindL (stepSite pos admit site act0 b0) $ \case
             SiteNoMatch   => ok (bumpStats pos reset 0 stats0, Nothing)
-            SiteUnordered => failE (refuse RefUnsupported site.siteFc
-                               ("instantiated rewrite step at " ++ show site.callee ++ " failed strict LPO descent")
-                               "fix rule orientation or disable the offending --rewrite-rule")
+            SiteUnordered => failE (invalidRewriteErr site.siteFc
+                               ("instantiated rewrite step at " ++ show site.callee ++ " failed strict LPO descent"))
+            SiteInvalid err => failE err
             SiteRewritten out act1 steps =>
-              if validateOut pos site.expectedTy out
-                then ok (bumpStats pos reset steps stats0, Just (out, act1))
-                else ok (bumpStats pos reset 0 stats0, Nothing)
+              ok (bumpStats pos reset steps stats0, Just (checkedOutValue out, act1))
   where
     lookupErased : List (Nat, ErasedArg) -> FOPat -> Maybe ErasedArg
     lookupErased sub (PVar v) = lookup v sub
     lookupErased _ _ = Nothing
 
     mutual
-      stepSite : (p : CallPos) -> (Ty -> Bool) -> RewriteSite -> ActiveValues -> FnBuilder ->
-                 Core (Either FrontErr (SiteNormResult p))
+      stepSite : (p : CallPos) -> (Ty -> Bool) -> (curSite : RewriteSite) -> ActiveValues -> FnBuilder ->
+                 Core (Either FrontErr (SiteNormResult p curSite.expectedTy))
       stepSite p admit curSite act b =
         tryRules p admit curSite act b (fromMaybe [] (NameMap.lookup curSite.callee rs.byHead))
 
-      tryRules : (p : CallPos) -> (Ty -> Bool) -> RewriteSite -> ActiveValues -> FnBuilder ->
-                 List AdmittedRule -> Core (Either FrontErr (SiteNormResult p))
+      tryRules : (p : CallPos) -> (Ty -> Bool) -> (curSite : RewriteSite) -> ActiveValues -> FnBuilder ->
+                 List AdmittedRule -> Core (Either FrontErr (SiteNormResult p curSite.expectedTy))
       tryRules _ _ _ _ _ [] = ok SiteNoMatch
       tryRules p admit curSite act b (r :: rest) =
         case matchErasedList r.lhsErased curSite.erasedArgs (MkMatchEnv [] []) >>= \e1 =>
@@ -2603,74 +2727,65 @@ applyRewriteKernel pos rs hooks rawAct site b0 stats0 = do
               (Just instLhs, Just instRhs) =>
                 if not (isLpoGT rs.precOrder instLhs instRhs && patWeight instRhs <= patWeight instLhs)
                   then ok SiteUnordered
-                  else bindL (emitRHS p admit curSite.siteFc env.erasedSub env.rtSub curSite.expectedTy r.rhs b act) $ \case
-                    Just (out, act1, subSteps) => ok (SiteRewritten out act1 (S subSteps))
-                    Nothing => tryRules p admit curSite act b rest
+                  else bindL (emitRHS p admit curSite.siteFc env.erasedSub env.rtSub curSite.expectedTy r.rhs b act) $
+                    \(out, act1, subSteps) => ok (SiteRewritten out act1 (S subSteps))
               _ => ok SiteUnordered
 
       emitArgs : (Ty -> Bool) -> FC -> List (Nat, ErasedArg) -> List (Nat, (UOpId, Ty)) ->
                  List FOPat -> List Ty -> FnBuilder -> ActiveValues ->
-                 Core (Either FrontErr (Maybe (List UOpId, FnBuilder, ActiveValues, Nat)))
-      emitArgs _ _ _ _ [] [] b act = ok (Just ([], b, act, 0))
+                 Core (Either FrontErr (List UOpId, FnBuilder, ActiveValues, Nat))
+      emitArgs _ _ _ _ [] [] b act = ok ([], b, act, 0)
       emitArgs admit fc erSub rtSub (p :: ps) (t :: ts) b act =
-        bindL (emitRHS ExprPos admit fc erSub rtSub t p b act) $ \case
-          Nothing => ok Nothing
-          Just ((u, b1), act1, s1) =>
-            bindL (emitArgs admit fc erSub rtSub ps ts b1 act1) $ \case
-              Nothing => ok Nothing
-              Just (us, b2, act2, s2) => ok (Just (u :: us, b2, act2, s1 + s2))
-      emitArgs _ _ _ _ _ _ _ _ = ok Nothing
+        bindL (emitRHS ExprPos admit fc erSub rtSub t p b act) $ \(CheckedExpr u b1 _, act1, s1) =>
+        bindL (emitArgs admit fc erSub rtSub ps ts b1 act1) $ \(us, b2, act2, s2) =>
+          ok (u :: us, b2, act2, s1 + s2)
+      emitArgs _ fc _ _ _ _ _ _ = failE (invalidRewriteErr fc "rewrite emission argument count mismatch")
 
       emitRHS : (p : CallPos) -> (Ty -> Bool) -> FC -> List (Nat, ErasedArg) -> List (Nat, (UOpId, Ty)) ->
-                Ty -> FOPat -> FnBuilder -> ActiveValues ->
-                Core (Either FrontErr (Maybe (RewriteOut p, ActiveValues, Nat)))
-      emitRHS p _ _ _ rtSub wantTy (PVar v) b act = case lookup v rtSub of
+                (wantTy : Ty) -> FOPat -> FnBuilder -> ActiveValues ->
+                Core (Either FrontErr (CheckedOut p wantTy, ActiveValues, Nat))
+      emitRHS p _ fc _ rtSub wantTy (PVar v) b act = case lookup v rtSub of
         Just (u, ty) =>
-          if ty == wantTy && tyOfNode b u == Just wantTy
-            then ok (Just (wrapOut p (u, b), act, 0))
-            else ok Nothing
-        Nothing => ok Nothing
-      emitRHS p _ _ _ _ wantTy (PConst c) b act = case constToUOp c of
+          if ty == wantTy
+            then pure (map (\chk => (chk, act, 0)) (mkCheckedVal fc p wantTy u b))
+            else failE (invalidRewriteErr fc "rewrite variable binding type mismatch")
+        Nothing => failE (invalidRewriteErr fc "rewrite RHS references unbound runtime variable")
+      emitRHS p _ fc _ _ wantTy (PConst c) b act = case constToUOp c of
         Just cv =>
           if constTy cv == wantTy then
             let (u, b1) = emitConst cv b
-            in ok (Just (wrapOut p (u, b1), recordConstVal b1 u c wantTy act, 0))
-          else ok Nothing
-        Nothing => ok Nothing
+            in pure (map (\chk => (chk, recordConstVal b1 u c wantTy act, 0)) (mkCheckedVal fc p wantTy u b1))
+          else failE (invalidRewriteErr fc "rewrite constant type mismatch")
+        Nothing => failE (invalidRewriteErr fc "rewrite constant cannot be lowered to UOp")
       emitRHS p admit fc erSub rtSub wantTy (PApp KCon cn es rsArgs) b act =
         case traverse (lookupErased erSub) es of
-          Nothing => ok Nothing
+          Nothing => failE (invalidRewriteErr fc ("rewrite constructor " ++ show cn ++ " has unbound erased arg"))
           Just pairs =>
             bindL (hooks.resolveCtor fc cn wantTy) $ \case
-              Nothing => ok Nothing
+              Nothing => failE (invalidRewriteErr fc ("rewrite constructor " ++ show cn ++ " could not be resolved"))
               Just ci =>
-                bindL (emitArgs admit fc erSub rtSub rsArgs ci.fieldTys b act) $ \case
-                  Nothing => ok Nothing
-                  Just (fUids, b1, act1, sArg) =>
-                    bindL (pure (emitCon (fcToLoc fc) ci fUids b1)) $ \(u, b2) =>
-                      ok (Just (wrapOut p (u, b2), recordPureCon b2 u cn pairs fUids wantTy act1, sArg))
+                bindL (emitArgs admit fc erSub rtSub rsArgs ci.fieldTys b act) $ \(fUids, b1, act1, sArg) =>
+                bindL (pure (emitCon (fcToLoc fc) ci fUids b1)) $ \(u, b2) =>
+                  pure (map (\chk => (chk, recordPureCon b2 u cn pairs fUids wantTy act1, sArg)) (mkCheckedVal fc p wantTy u b2))
       emitRHS p admit fc erSub rtSub wantTy (PApp KFun fn es rsArgs) b act =
         case traverse (lookupErased erSub) es of
-          Nothing => ok Nothing
+          Nothing => failE (invalidRewriteErr fc ("rewrite call " ++ show fn ++ " has unbound erased arg"))
           Just pairs =>
             bindL (hooks.resolveFn fc fn (map (.erStat) pairs)) $ \case
-              Nothing => ok Nothing
+              Nothing => failE (invalidRewriteErr fc ("rewrite callee " ++ show fn ++ " could not be resolved"))
               Just fnInfo =>
-                if fnInfo.retTy /= wantTy || not (all (\(_, m) => m == Owned) fnInfo.paramTys)
-                  then ok Nothing
-                  else bindL (emitArgs admit fc erSub rtSub rsArgs (map fst fnInfo.paramTys) b act) $ \case
-                    Nothing => ok Nothing
-                    Just (aUids, b1, act1, sArg) =>
-                      let nextSite = MkRewriteSite fc fn pairs aUids wantTy in
-                      bindL (stepSite p admit nextSite act1 b1) $ \case
-                        SiteRewritten out act2 sNorm => ok (Just (out, act2, sArg + sNorm))
-                        SiteUnordered => failE (refuse RefUnsupported fc
-                                           ("nested rewrite step at " ++ show fn ++ " failed strict LPO descent")
-                                           "fix rule orientation or disable the offending --rewrite-rule")
-                        SiteNoMatch => case p of
-                          TailPos => ok (Just ((TailTo fnInfo aUids, b1), act1, sArg))
-                          ExprPos => bindL (pure (emitCall (fcToLoc fc) fnInfo aUids b1)) $ \(u, b2) =>
-                            ok (Just ((u, b2), recordPureCall b2 u fn pairs aUids wantTy act1, sArg))
+                if fnInfo.retTy /= wantTy || not (Prelude.all (\(_, m) => m == Owned) fnInfo.paramTys)
+                  then failE (invalidRewriteErr fc ("rewrite callee " ++ show fn ++ " ABI mismatch"))
+                  else bindL (emitArgs admit fc erSub rtSub rsArgs (map Builtin.fst fnInfo.paramTys) b act) $ \(aUids, b1, act1, sArg) =>
+                    bindL (stepSite p admit (MkRewriteSite fc fn pairs aUids wantTy) act1 b1) $ \case
+                      SiteRewritten out act2 sNorm => ok (out, act2, sArg + sNorm)
+                      SiteInvalid err => failE err
+                      SiteUnordered => failE (invalidRewriteErr fc
+                                         ("nested rewrite step at " ++ show fn ++ " failed strict LPO descent"))
+                      SiteNoMatch => case p of
+                        TailPos => pure (map (\chk => (chk, act1, sArg)) (mkCheckedTailCall fc wantTy fnInfo aUids b1))
+                        ExprPos => bindL (pure (emitCall (fcToLoc fc) fnInfo aUids b1)) $ \(u, b2) =>
+                          pure (map (\chk => (chk, recordPureCall b2 u fn pairs aUids wantTy act1, sArg)) (mkCheckedVal fc ExprPos wantTy u b2))
 
 ||| Single callback entrypoint delegating directly to `applyRewriteKernel`.
 export covering

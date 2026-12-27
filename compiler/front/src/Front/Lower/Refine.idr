@@ -44,16 +44,10 @@ public export total
 bindConFieldsWith : FC -> CtorInfo -> List Bool -> UOpId -> FnBuilder -> Either FrontErr (List LocalVal, FnBuilder)
 bindConFieldsWith fc ci erasedMask scrut b = do
   (fields, b1) <- emitFields (fcToLoc fc) ci scrut b
-  Just vals <- pure (go erasedMask fields)
+  Just vals <- pure (maskToLocalVals erasedMask fields)
     | Nothing => Left (refuse RefType fc ("constructor " ++ show ci.ctorName ++ " field layout mismatch in sum#" ++ show ci.ctorSum)
                          "report this internal constructor layout mismatch")
   Right (vals, b1)
-  where
-    go : List Bool -> List (UOpId, Ty) -> Maybe (List LocalVal)
-    go [] [] = Just []
-    go (True :: es) fields = (VErased ::) <$> go es fields
-    go (False :: es) ((u, t) :: fields) = (VRuntime u t ::) <$> go es fields
-    go _ _ = Nothing
 
 public export total
 findDefault : List (CaseAlt' t vars) -> Maybe (CaseTree' t vars)
@@ -167,23 +161,7 @@ resolveSumCtor fc sinfo fullC = case placeCtor sinfo fullC Nothing of
       Just placed => ok (Just placed)
       Nothing => failE (refuseSequenceRep fc (RejMissingCarrier fullC))
 
--- A type index can identify a constructor on a different runtime
--- value from the one just matched. Establish the layout on the cell
--- actually projected, including closed type-family results.
-selectCtor : Loc -> SumInfo -> CtorInfo -> UOpId -> FnBuilder -> Either FrontErr FnBuilder
-selectCtor loc info ci cell b = case info.ctors of
-  [_] => Right b
-  _ => do
-    (actual, next) <- emitTag loc cell b
-    let (expected, lit) = emitConst (CBits W32 Unsigned (cast ci.ctorId)) next
-    snd <$> emitGuardVal GuardTag CrashPremiseFalse loc actual [expected] lit
-
--- A zero-word arm still owes its tag. It has no field to load.
-export
-projectMember : Loc -> SumInfo -> CtorInfo -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-projectMember loc info ci cell b = do
-  selected <- selectCtor loc info ci cell b
-  if isNil ci.fieldTys then Right (emitConst CUnit selected) else emitField loc ci 0 cell selected
+-- Keep sole/tag-checked payload selection in Front.Builder (single source of truth).
 
 ||| Normalize each witness once. Aliases are already expanded by the scoped substitution.
 public export
@@ -273,8 +251,8 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
                   let rtBefore = length (filter not (take argIdx trimE))
                   case (getAt argIdx trimE, getAt rtBefore ci.fieldTys) of
                     (Just False, Just fTy) => pure $ do
-                      selected <- selectCtor (fcToLoc fc) sinfo ci u b1
-                      (fUid, b2) <- emitField (fcToLoc fc) ci rtBefore u selected
+                      let isSole = case sinfo.ctors of [_] => True; _ => False
+                      (fUid, b2) <- emitSelectField (fcToLoc fc) isSole ci rtBefore u b1
                       Right ((outIdx, fUid, fTy) :: rest, b2)
                     _ => skip
             (u, TBig) => case classifyDataCon !(toFullNames cn) of

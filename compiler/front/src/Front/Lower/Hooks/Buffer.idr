@@ -23,17 +23,6 @@ import UOp.Types
 
 %default covering
 
-export
-bufCheckRange : Loc -> UOpId -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-bufCheckRange loc bu off len b0 = do
-  (sz, b1) <- emitExtent loc bu b0
-  emitGuardVal GuardInRange CrashByteRangeOutsideBuffer loc off [len, sz] b1
-
-bufCheckFixed : Loc -> UOpId -> UOpId -> Integer -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-bufCheckFixed loc bu off nBytes b0 =
-  let (cnt, b1) = emitConst (CBits W64 Signed nBytes) b0
-  in bufCheckRange loc bu off cnt b1
-
 public export
 lowerBufHook : LowerCallbacks -> FC -> BufHook -> List (Term vars) ->
                LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)

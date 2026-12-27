@@ -353,18 +353,13 @@ mutual
                  LowerTarget -> FnBuilder -> LowerM RegionEnd
   lowerFinCase cb fc leaf lenv mScrutIdx scrutUid scrutTy mShell scrutTyTerm alts mDef tgt b0 = do
     let loc = fcToLoc fc
-    Right (uVal, w, b1) <- pure (emitFinUnwrap loc scrutUid scrutTy b0) | Left err => failE err
-    let predBnd = fromMaybe 2 (finBoundOfTy scrutTy) - 1
-        predTy = finTyForBound predBnd
-        (zU, b2) = emitConst (CBits w Unsigned 0) b1
-    Right (isZ, b3) <- pure (emitPrimAlu loc AluEq TBool [uVal, zU] b2) | Left err => failE err
-    let mkFinPred : FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-        mkFinPred b = case predTy of
-          TUnit => Right (emitConst CUnit b)
-          _ => let (oneU, ba) = emitConst (CBits w Unsigned 1) b in
-               emitPrimAlu loc AluSub (TInt w Unsigned) [uVal, oneU] ba >>= \(subU, bb) => emitFinWrap loc subU predBnd predTy bb
+    Right fv <- pure (emitFinUnwrap loc scrutUid scrutTy b0) | Left err => failE err
+    let predTy = finTyForBound (fv.fvBound - 1)
+        (zU, b2) = emitConst (CBits fv.fvWidth Unsigned 0) fv.fvBuilder
+    Right (isZ, b3) <- pure (emitPrimAlu loc AluEq TBool [fv.fvRaw, zU] b2) | Left err => failE err
     lowerZeroSuccCase cb fc leaf lenv mScrutIdx scrutUid predTy mShell scrutTyTerm alts mDef tgt isZ True
-      (== Just DCFZ) (== Just DCFS) mkFinPred b3
+      (== Just DCFZ) (== Just DCFS)
+      (\b => emitFinPredNonZero loc fv.fvRaw fv.fvWidth fv.fvBound fv.fvProof predTy b) b3
 
   lowerNonScrutConstCases : {0 t : Scoped} -> LowerCallbacks -> FC -> Leaves t -> LocalEnv vars ->
                             UOpId -> Ty -> List (Constant, CaseTree' t vars) ->
@@ -444,10 +439,11 @@ mutual
       lowerDistinctArms matchArm seen (alt :: rs) b = bindL (matchArm alt) $ \case
         Nothing => lowerDistinctArms matchArm seen rs b
         Just (key, runArm) =>
-          if elem key seen then lowerDistinctArms matchArm seen rs b
-          else bindL (runArm (enterArm b)) $ \term =>
-               bindL (finishSubRegionM term) $ \(armR, bc) =>
-               bindL (lowerDistinctArms matchArm (key :: seen) rs bc) $ \(rest, bd) => ok ((key, armR) :: rest, bd)
+          if elem key seen
+            then failE (refuse RefUnsupported fc ("duplicate case switch key " ++ show key) "remove redundant overlapping case branch")
+            else bindL (runArm (enterArm b)) $ \term =>
+                 bindL (finishSubRegionM term) $ \(armR, bc) =>
+                 bindL (lowerDistinctArms matchArm (key :: seen) rs bc) $ \(rest, bd) => ok ((key, armR) :: rest, bd)
 
       lowerBoolArms : Maybe Integer -> List (CaseAlt' t vars) -> FnBuilder ->
                       Core (Either FrontErr (List (Integer, RegionId), FnBuilder))
@@ -510,10 +506,16 @@ mutual
         ConCase cn _ cargs sc => map (map (\(ci, srcN, srcE) => (cast ci.ctorId, lowerCtorArm ci srcN srcE mShId cargs sc))) <$> (toFullNames cn >>= resolveSumCtor fc sinfo)
         _ => ok Nothing) []
 
+      constKey : Constant -> Maybe Integer
+      constKey (I n)   = Just (cast n);   constKey (I8 n)  = Just (cast n);  constKey (I16 n) = Just (cast n)
+      constKey (I32 n) = Just (cast n);   constKey (I64 n) = Just (cast n);  constKey (B8 n)  = Just (cast n)
+      constKey (B16 n) = Just (cast n);   constKey (B32 n) = Just (cast n);  constKey (B64 n) = Just (cast n)
+      constKey (Ch c)  = Just (cast (ord c)); constKey _  = Nothing
+
       lowerIntArms : List (CaseAlt' t vars) -> FnBuilder ->
                      Core (Either FrontErr (List (Integer, RegionId), FnBuilder))
       lowerIntArms = lowerDistinctArms (\case
-        ConstCase c sc => ok (map (\k => (k, \ba => lowerTree cb fc leaf lenv sc tgt ba)) (constToSwitchKey c))
+        ConstCase c sc => ok (map (\k => (k, \ba => lowerTree cb fc leaf lenv sc tgt ba)) (constKey c))
         _ => ok Nothing) []
 
       -- TUnit also represents erased values and Fin 0 / Fin 1. Only a real
@@ -547,8 +549,10 @@ mutual
       dispatchUnionMember : SumInfo -> Ty -> Core (Either FrontErr RegionEnd)
       dispatchUnionMember sinfo innerTy =
         case unionMember innerTy sinfo of
-          Just uci => bindL (pure (projectMember (fcToLoc fc) sinfo uci scrutUid b0)) $ \(u, b1) =>
-            lowerRuntimeCase cb fc leaf lenv Nothing u innerTy Nothing scrutTyTerm alts tgt b1
+          Just uci =>
+            let isSole = case sinfo.ctors of [_] => True; _ => False
+            in bindL (pure (emitSelectMember (fcToLoc fc) isSole uci scrutUid b0)) $ \(u, b1) =>
+                 lowerRuntimeCase cb fc leaf lenv Nothing u innerTy Nothing scrutTyTerm alts tgt b1
           Nothing  => failE (refuse RefUnsupported fc ("cannot select " ++ show innerTy ++ " in union sum#" ++ show sinfo.sumId)
                                "refine the type index before matching the value")
 

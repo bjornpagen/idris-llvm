@@ -322,10 +322,10 @@ emitFinCoerce {cause} fc mDstBound uid actTy expTy b0 =
         if bnd <= 0 then call1 (ensureFinCrashFn fc expTy) []
          else if actTy == expTy && srcBnd <= bnd then ok (Just (uid, b0))
          else pure $ do
-          (raw, _, b1) <- emitFinUnwrap loc uid actTy b0
-          b2 <- emitBelow loc raw srcBnd bnd b1
-          Just <$> if expTy == TBig then emitCast loc CastNumWiden TBig raw b2
-                                   else emitFinWrap loc raw (min srcBnd bnd) expTy b2
+          fv <- emitFinUnwrap loc uid actTy b0
+          (b2 ** prf) <- emitBelow loc fv.fvRaw fv.fvBound fv.fvProof bnd fv.fvBuilder
+          Just <$> if expTy == TBig then emitCast loc CastNumWiden TBig fv.fvRaw b2
+                                   else emitFinWrap loc fv.fvRaw (min fv.fvBound bnd) prf expTy b2
       Nothing => ok Nothing
 
 -- Two paths into the same child share its conversion. Project the
