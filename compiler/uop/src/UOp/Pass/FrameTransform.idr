@@ -33,7 +33,6 @@ frameSizeAlign layouts = sizeAlignUsing (\sid => case findSum sid layouts of
     _ => sumReprSizeAlign si.repr
   Nothing => MkSizeAlign wordBytes A8)
 
-public export
 frameSize : LayoutTable -> Ty -> Nat
 frameSize layouts t = (frameSizeAlign layouts t).byteSize
 

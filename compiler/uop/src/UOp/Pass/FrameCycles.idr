@@ -542,20 +542,17 @@ splitAllST scc tag next layouts members source credit reads arena (Built fg gran
   -- Remove only owned regions. An outer join reached by a jump remains
   -- in the caller, even though it also appears in the continuation.
   remSeeds <- newSTVec 16
-  let addOwned : UOpId -> ST s ()
-      addOwned v = do
-        Just nd <- lookupNodeST arena v | Nothing => pure ()
-        forEachST (childRegionsOfNode nd) (\cr => ignore (pushSTVec remSeeds cr))
-  forEachST (after.term :: after.stmts) addOwned
-  forEachST rn.decls (\(_, cr) => ignore (pushSTVec remSeeds cr))
+  let pushOwned : STVec s RegionId -> List (Nat, RegionId) -> List UOpId -> ST s ()
+      pushOwned dst ds us = do
+        forEachST ds (\(_, cr) => ignore (pushSTVec dst cr))
+        forEachST us (\v =>
+          whenJustST !(lookupNodeST arena v) (\nd =>
+            forEachST (childRegionsOfNode nd) (\cr => ignore (pushSTVec dst cr))))
+  pushOwned remSeeds rn.decls (after.term :: after.stmts)
   rSeeds <- toListSTVec remSeeds
   Right removedView <- visitOnceCheckedST cap rSeeds (\rid => do
     nexts <- newSTVec 8
-    whenJustST !(lookupRegionST arena rid) (\r => do
-      forEachST r.decls (\(_, cr) => ignore (pushSTVec nexts cr))
-      forEachST (r.term :: r.stmts) (\v =>
-        whenJustST !(lookupNodeST arena v) (\nd =>
-          forEachST (childRegionsOfNode nd) (\cr => ignore (pushSTVec nexts cr)))))
+    whenJustST !(lookupRegionST arena rid) (\r => pushOwned nexts r.decls (r.term :: r.stmts))
     deleteRegionST arena rid
     toListSTVec nexts) | Left bad => broken (ErrMissingRegion bad)
   (stores, saved) <- saveCapturesST arena rn.rgnId recordAt callee call.src

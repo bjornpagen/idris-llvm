@@ -415,21 +415,17 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
   loopSet <- newSTBitSet idx.rgnCap
   ancDirty <- newSTVec 8; fwdDirty <- newSTVec 16; loopVec <- newSTVec 8
   walkSeen <- newSTBitSet idx.rgnCap; walkDirty <- newSTVec 8
+  let markBit : STSet RegionId s -> STVec RegionId s -> RegionId -> ST s ()
+      markBit bs dirty d = do
+        False <- testBitST bs d | True => pure ()
+        setBitST bs d
+        ignore (pushSTVec dirty d)
   forEachST candidates (\rn => do
         let r = rn.rgnId
-        _ <- anyAncestorST idx walkSeen walkDirty (\a => do
-          False <- testBitST ancOfR a | True => pure False
-          setBitST ancOfR a
-          ignore (pushSTVec ancDirty a)
-          pure False) r
+        _ <- anyAncestorST idx walkSeen walkDirty (\a => markBit ancOfR ancDirty a >> pure False) r
         descAll <- collectSubtreeRegionsST idx.rgnCap idx.scopeChildren r
         let descRgns = filter (/= r) descAll
-        let markFwd : RegionId -> ST s ()
-            markFwd d = do
-              False <- testBitST fwdSet d | True => pure ()
-              setBitST fwdSet d
-              ignore (pushSTVec fwdDirty d)
-        forEachST descRgns markFwd
+        forEachST descRgns (markBit fwdSet fwdDirty)
         let classifyTgts : List RegionId -> ST s (List RegionId)
             classifyTgts ts = do
               nexts <- newSTVec 8
@@ -440,8 +436,8 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
                   whenJustST mTrn (\trn => do
                     isAnc <- testBitST ancOfR t
                     ifST (trn.kind == RgnLoop && isAnc)
-                      (whenST (not !(testBitST loopSet t)) (setBitST loopSet t >> ignore (pushSTVec loopVec t)))
-                      (markFwd t >> ignore (pushSTVec nexts t))))
+                      (markBit loopSet loopVec t)
+                      (markBit fwdSet fwdDirty t >> ignore (pushSTVec nexts t))))
               toListSTVec nexts
         initVec <- newSTVec 8
         forEachST (r :: descRgns) (\d => whenJustST !(lookupST rgnOutTgts d) (\ts => classifyTgts ts >>= \ns => forEachST ns (ignore . pushSTVec initVec)))

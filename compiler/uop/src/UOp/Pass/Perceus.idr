@@ -1633,7 +1633,7 @@ checkUniquenessPromises m _ =
       | Left bad => pure (Left (refusal names m.fns bad bad AtBoundary))
     -- Start exactly at reached resets. Traverse their predecessors
     -- with the observed discriminator, widening at conflicting uses.
-    required <- pure (Needed size !(newSTNatMap size) !(newSTWorklist size) !(newSTRef (maxDomainHeight * size)) !(newSTRef False))
+    let required = Needed size !(newSTNatMap size) !(newSTWorklist size) !(newSTRef (maxDomainHeight * size)) !(newSTRef False)
     forEachBitST ends $ \k => do
       True <- memberVisited startsView k | False => pure ()
       request required !(lookupNatMapOr tags k EveryCtor) k k

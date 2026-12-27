@@ -102,7 +102,6 @@ accumInstr (WordAccum _ _ alu _ _) = InstAlu alu
 accumInstr AccBigAdd = InstExtCall (BuiltinCall SymBigAdd)
 accumInstr AccBigMul = InstExtCall (BuiltinCall SymBigMul)
 
-export
 accumNode : (op : AccumOp) -> UOpId -> RegionId -> UOpId -> UOpId ->
             CheckedNode (if isBigAccum op then RoleStmt else RolePure)
 accumNode (WordAccum w sign alu _ _ {binary}) u r a b =
