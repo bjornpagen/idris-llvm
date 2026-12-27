@@ -34,7 +34,10 @@ readArtifact path wanted = do
     if maybe False (/= n) wanted then pure (Right Nothing) else do
       Just buf <- newBuffer n | Nothing => pure (Left FileReadError)
       Right got <- readBufferData h buf 0 n | Left err => pure (Left err)
-      pure (Right (if got == n then Just buf else Nothing))
+      if got /= n then pure (Right Nothing) else do
+        Just probe <- newBuffer 1 | Nothing => pure (Left FileReadError)
+        Right extra <- readBufferData h probe 0 1 | Left err => pure (Left err)
+        pure (Right (if extra == 0 then Just buf else Nothing))
   maybe (throwE (StaleRequest path)) pure result
 
 -- Separate local chunk index (`[0, span)`) from stream index (`[base, base + span)`).

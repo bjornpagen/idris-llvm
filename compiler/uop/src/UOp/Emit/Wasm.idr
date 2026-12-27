@@ -29,7 +29,9 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
-data Field = Empty | Bit | Word Width | Real64 | Text | Bytes | Composite Nat WireShape LlvmTy
+data VariantAbi = VarPtr | VarI64 | VarTrunc Nat
+
+data Field = Empty | Bit | Word Width | Real64 | Text | Bytes | Composite Nat WireShape VariantAbi
 
 -- The erased Either type is represented by its two one-field constructors.
 -- Keep each payload paired with its physical offset through emission.
@@ -60,10 +62,12 @@ checkField _ fn (Primitive tag) ty = do
   if ty == expected then Right f else refuse fn (RefTypeMismatch expected ty)
 checkField ctx fn shape (TSum sid) = do
   lt <- mapFst (\_ => WasmRefused fn RefMissingLayout) (llvmTyChecked ctx (TSum sid))
-  -- Inline struct sums cannot be passed through the scalar i64 variant wire ABI.
+  -- Parse the physical variant ABI once at boundary admission; reject struct/float/vec sums.
   case lt of
-    LStruct _ _ => refuse fn (RefUnsupportedWireTy (TSum sid))
-    _           => Right (Composite sid shape lt)
+    LPtr    => Right (Composite sid shape VarPtr)
+    LInt 64 => Right (Composite sid shape VarI64)
+    LInt w  => Right (Composite sid shape (VarTrunc w))
+    _       => refuse fn (RefUnsupportedWireTy (TSum sid))
 checkField _ fn _ ty = refuse fn (RefExpectedSum ty)
 
 replyOf : ModCtx s -> FnGraph -> WireShape -> Maybe WireShape -> Either CompileError Reply
@@ -260,13 +264,12 @@ readArgument ctx (Word w) = let b = widthBits w in callWasm ctx RtWasmWord [ci32
 readArgument ctx Real64 = callWasm ctx RtWasmWord [ci32 64] >>= \r => emitCastInst ctx "bitcast" r lF64
 readArgument ctx Text = callWasm ctx RtWasmText []
 readArgument ctx Bytes = callWasm ctx RtWasmBuffer []
-readArgument ctx (Composite sid _ lt) = do
+readArgument ctx (Composite sid _ abi) = do
   raw <- callWasm ctx RtWasmReadVariant [mkConst lPtr (shapeRef sid)]
-  case lt of
-    LPtr   => emitCastInst ctx "inttoptr" raw lPtr
-    LInt 64 => pure raw
-    LInt w => emitCastInst ctx "trunc" raw (LInt w)
-    _      => failEmitVal ctx (ErrOpenType (TSum sid))
+  case abi of
+    VarPtr     => emitCastInst ctx "inttoptr" raw lPtr
+    VarI64     => pure raw
+    VarTrunc w => emitCastInst ctx "trunc" raw (LInt w)
 
 writeAnswer : EmitCtx s -> LlvmVal -> Field -> ST s LlvmVal
 writeAnswer ctx _ Empty = callWasm ctx RtWasmReply [ci64 0, ci32 0]
@@ -275,22 +278,23 @@ writeAnswer ctx val (Word w) = let b = widthBits w in (if b == 64 then pure val 
 writeAnswer ctx val Real64 = emitCastInst ctx "bitcast" val lI64 >>= \b => callWasm ctx RtWasmReply [b, ci32 8]
 writeAnswer ctx val Text = callWasm ctx RtWasmReplyText [val]
 writeAnswer ctx val Bytes = callWasm ctx RtWasmReplyBuffer [val]
-writeAnswer ctx val (Composite sid _ lt) = do
-  bits <- case lt of
-    LPtr    => emitCastInst ctx "ptrtoint" val lI64
-    LInt 64 => pure val
-    LInt _  => emitCastInst ctx "zext" val lI64
-    _       => failEmitVal ctx (ErrOpenType (TSum sid))
+writeAnswer ctx val (Composite sid _ abi) = do
+  bits <- case abi of
+    VarPtr     => emitCastInst ctx "ptrtoint" val lI64
+    VarI64     => pure val
+    VarTrunc _ => emitCastInst ctx "zext" val lI64
   callWasm ctx RtWasmWriteVariant [mkConst lPtr (shapeRef sid), bits]
 
 fieldLlvmTy : Field -> LlvmTy
-fieldLlvmTy Empty             = lI8
-fieldLlvmTy Bit               = lI1
-fieldLlvmTy (Word w)          = LInt (widthBits w)
-fieldLlvmTy Real64            = lF64
-fieldLlvmTy Text              = lPtr
-fieldLlvmTy Bytes             = lPtr
-fieldLlvmTy (Composite _ _ lt) = lt
+fieldLlvmTy Empty                     = lI8
+fieldLlvmTy Bit                       = lI1
+fieldLlvmTy (Word w)                  = LInt (widthBits w)
+fieldLlvmTy Real64                    = lF64
+fieldLlvmTy Text                      = lPtr
+fieldLlvmTy Bytes                     = lPtr
+fieldLlvmTy (Composite _ _ VarPtr)     = lPtr
+fieldLlvmTy (Composite _ _ VarI64)     = lI64
+fieldLlvmTy (Composite _ _ (VarTrunc w)) = LInt w
 
 emitArmReply : EmitCtx s -> LlvmVal -> Arm -> ST s LlvmVal
 emitArmReply ctx cell a = case a.slot.byteSize of
