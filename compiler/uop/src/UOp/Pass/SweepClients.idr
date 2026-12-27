@@ -12,6 +12,7 @@ import Data.Maybe
 import Data.Nat
 import Data.Vect
 import UOp.Arena
+import UOp.Bits
 import UOp.Eval
 import UOp.ExtSym
 import UOp.Id.Numbered
@@ -36,7 +37,7 @@ emptyRel = MkAddrRel (\_, _ => Void)
 
 0 emptyEq : HeapEquiv emptyRel emptyHeap emptyHeap
 emptyEq = MkHeapEquiv (\v, _ => absurd v) (\v, _ => absurd v) Nil2 Refl Refl
-                      (\v => absurd v) (\b, _ => absurd b) (\b, _ => absurd b)
+                      (\v => absurd v) (\b, _ => absurd b) (\_, eq => case eq of {})
 
 -- HQ 06:12 falsifier 1: constant True cannot be equated to False under any AddrRel.
 0 boolDisjoint : {0 bij : AddrRel} -> ObsVal bij (TBool ** VBool True) (TBool ** VBool False) -> Void
@@ -77,7 +78,7 @@ admitSilentJump =
   , \k2 => case k2 of Z => (0 ** obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl); S Z => (0 ** obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl); S (S _) => (1 ** obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl) )
 
 parameters {0 hw : HwTarget} {0 imports : RustRegistry} (src : SourceGraph hw imports)
-  lawfulChain : (cfg : OptNotesConfig) -> (m : UIRModule) -> (lay : LayoutTable) ->
+  0 lawfulChain : (cfg : OptNotesConfig) -> (m : UIRModule) -> (lay : LayoutTable) ->
                 (0 linked : LinkedProof PhPostArrays imports m) ->
                 (0 exact : fst (computeLayoutsWithNotes cfg m hw) = lay) ->
                 Revision src Nothing (Just lay) PhPostArrays PhPostArrays m m
@@ -115,7 +116,7 @@ failing "Mismatch between"
 failing "Mismatch between"
   backwardsPhase : {0 m1, m2 : UIRModule} -> PhaseStep Nothing PhPostArrays PhPostDefunc m1 m2
   backwardsPhase = Refl
-failing "Mismatch between"
+failing "Can't solve constraint"
   wrongOwnershipSplit : (a : BlockArg) -> (0 isOwned : a.argMode = Owned) -> ParamEdit a [{ argMode := Unique } a]
   wrongOwnershipSplit a isOwned = BorrowArg a isOwned
 failing "Mismatch between"
@@ -534,7 +535,7 @@ chainEditSameOk :
   {0 pl : Maybe LayoutTable} -> {0 p : Phase} -> {0 plain : List Nat} ->
   {0 f, g : FnGraph} -> {0 d1 : Group f g} ->
   (gLive : FnGraph) -> {0 eqG : gLive = g} -> Rule pl p plain f g d1 -> Edit pl p plain f
-chainEditSameOk gLive {eqG} r1 = chainEdit gLive {eqG} r1 Same
+chainEditSameOk gLive {eqG} r1 = chainEdit gLive {eqG} r1 keep
 
 failing "Mismatch between"
   wrongMiddleChain : {0 pl : Maybe LayoutTable} -> {0 p : Phase} -> {0 plain : List Nat} ->
@@ -724,15 +725,15 @@ promoNestedNodesRel =
 -- (no universal LinkedProof assumption; fails with Left if certifier or linkage fails).
 export
 promoNestedCertRun :
-  {0 hw : HwTarget} -> (0 src : SourceGraph hw noImports) ->
+  {0 hw : HwTarget} -> (imports : RustRegistry) -> (0 src : SourceGraph hw imports) ->
   Either String (out : UIRModule ** Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.promoNestedMod out)
-promoNestedCertRun src = do
-  lBefore <- mapFst show (checkLinked PhPostArrays noImports SweepClients.promoNestedMod)
+promoNestedCertRun imports src = do
+  lBefore <- mapFst show (checkLinked PhPostArrays imports SweepClients.promoNestedMod)
   Element after prf <- promoteFnFromOrder SweepClients.promoAllowed SweepClients.promoNestedFn [SweepClients.u9Id, SweepClients.u10Id]
   let out = MkUIRModule SweepClients.promoNestedMod.roots SweepClients.promoNestedMod.nextFn SweepClients.promoSums [] [after]
   if after.nodes == SweepClients.promoNestedAfter.nodes
     then do
-      lAfter <- mapFst show (checkLinked PhPostArrays noImports out)
+      lAfter <- mapFst show (checkLinked PhPostArrays imports out)
       Right (out ** promoteStaticRevision {allowed = SweepClients.promoAllowed} lBefore lAfter Refl Refl Refl Refl promoNestedSumsOk (Cons2 prf Nil2))
     else Left "promoted nodes did not match expected promoNestedAfter"
 
@@ -826,15 +827,15 @@ promoCollideDup4096Rejected (PromoOrderCons _ _ _ _ _ _ _ _ _ (PromoOrderCons _ 
 
 export
 promoCollideCertRun :
-  {0 hw : HwTarget} -> (0 src : SourceGraph hw noImports) ->
+  {0 hw : HwTarget} -> (imports : RustRegistry) -> (0 src : SourceGraph hw imports) ->
   Either String (out : UIRModule ** Revision src Nothing Nothing PhPostArrays PhPostArrays SweepClients.promoCollideMod out)
-promoCollideCertRun src = do
-  lBefore <- mapFst show (checkLinked PhPostArrays noImports SweepClients.promoCollideMod)
+promoCollideCertRun imports src = do
+  lBefore <- mapFst show (checkLinked PhPostArrays imports SweepClients.promoCollideMod)
   Element after prf <- promoteFnFromOrder SweepClients.promoAllowed SweepClients.promoCollideFn [SweepClients.promoId0, SweepClients.promoId4096]
   let out = MkUIRModule SweepClients.promoCollideMod.roots SweepClients.promoCollideMod.nextFn SweepClients.promoSums [] [after]
   if after.nodes == SweepClients.promoCollideAfter.nodes
     then do
-      lAfter <- mapFst show (checkLinked PhPostArrays noImports out)
+      lAfter <- mapFst show (checkLinked PhPostArrays imports out)
       Right (out ** promoteStaticRevision {allowed = SweepClients.promoAllowed} lBefore lAfter Refl Refl Refl Refl promoCollideSumsOk (Cons2 prf Nil2))
     else Left "colliding 0/4096 promoted nodes did not match expected promoCollideAfter"
 

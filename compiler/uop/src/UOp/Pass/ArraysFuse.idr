@@ -10,6 +10,7 @@ import Data.Maybe
 import Data.Nat
 import Linear.ST
 import UOp.Arena
+import UOp.ExtSym
 import UOp.Op
 import UOp.Pass
 import UOp.Pass.InlineUtil

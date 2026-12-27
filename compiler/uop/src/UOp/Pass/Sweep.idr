@@ -200,7 +200,7 @@ export
 0 resolveIntroEndpoints : Group before after -> List (List1 Endpoint, IntroReason)
 resolveIntroEndpoints g = map (mapFst (map siteEndpoint)) (resolveIntros g)
 
-export
+public export
 0 headFate : {0 x, u, v, t : UOpId} -> {0 r : RegionId} -> {0 args : List BlockArg} ->
              {0 con, field, ret : UOpNode} ->
              (w : UOpId) ->
@@ -1633,7 +1633,7 @@ sameSignatureDec a b =
     mkEq {s1 = MkFnSig _ _ _} {s2 = MkFnSig _ _ _} Refl Refl Refl = Refl
 
 public export
-0 lteNotLt : (0 _ : LTE a Z) -> (0 _ : LT b a) -> Void
+lteNotLt : (0 _ : LTE a Z) -> (0 _ : LT b a) -> Void
 lteNotLt LTEZero lt = absurd lt
 
 public export
