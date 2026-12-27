@@ -39,9 +39,9 @@ emptyRel = MkAddrRel (\_, _ => Void)
 0 noEmptyObj : {0 k : Kind} -> {0 a : Addr k} -> {0 s : State k} -> stateAt a UOp.Eval.emptyHeap = Right s -> Void
 noEmptyObj eq = case eq of {}
 
-0 emptyEq : HeapEquiv emptyRel UOp.Eval.emptyHeap UOp.Eval.emptyHeap
+0 emptyEq : HeapEquiv SweepClients.emptyRel UOp.Eval.emptyHeap UOp.Eval.emptyHeap
 emptyEq = MkHeapEquiv (\v, _ => void v) (\v, _ => void v) Nil2 Refl Refl
-                      (\v => void v) (\eq, _ => noEmptyObj eq) (\eq, _ => noEmptyObj eq)
+                      (\v => void v) (\eq, _ => void (noEmptyObj eq)) (\eq, _ => void (noEmptyObj eq))
 
 -- HQ 06:12 falsifier 1: constant True cannot be equated to False under any AddrRel.
 0 boolDisjoint : {0 bij : AddrRel} -> ObsVal bij (TBool ** VBool True) (TBool ** VBool False) -> Void
