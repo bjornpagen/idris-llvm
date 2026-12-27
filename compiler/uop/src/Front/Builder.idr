@@ -917,8 +917,9 @@ sameCheckedDeclForTotality snapDecl snapGd liveGd = do
         then pure False
         else do
           defOk <- sameDefForTotality snapGd.definition liveGd.definition
-          if not defOk then pure False
-          else exactRefersToEq snapGd.refersToM liveGd.refersToM
+          if not defOk
+            then pure False
+            else exactRefersToEq snapGd.refersToM liveGd.refersToM
 
 isTrustedPrimFn : PrimFn ar -> Bool
 isTrustedPrimFn BelieveMe = False
