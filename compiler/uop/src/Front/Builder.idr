@@ -2415,6 +2415,18 @@ export
 checkSameFn : (b1, b0 : FnBuilder) -> Maybe (builderFnId b1 = builderFnId b0)
 checkSameFn b1 b0 = case decEq (builderFnId b1) (builderFnId b0) of Yes eq => Just eq; No _ => Nothing
 
+emitFieldsInArmGo : (loc : Loc) -> (ci : CtorInfo) -> (cell : UOpId) -> (b : FnBuilder) ->
+                    (0 chkEq : checkCell loc ci cell (enterArm b) = Right ()) ->
+                    (go : Subset (List (UOpId, Ty), FnBuilder) (\res => Equal (Builtin.snd res).parents (enterArm b).parents)) ->
+                    (0 goEq : goFieldsP ci cell 0 ci.fieldTys (enterArm b) = go) ->
+                    Either FrontErr (Subset (List (UOpId, Ty), FnBuilder) (\res =>
+                      (emitFields loc ci cell (enterArm b) = Right res,
+                       builderFnId (Builtin.snd res) = builderFnId b,
+                       (Builtin.snd res).parents = (enterArm b).parents)))
+emitFieldsInArmGo loc ci cell b chkEq (Element res sameParents) goEq = case checkSameFn (Builtin.snd res) b of
+  Just sameFn => Right (Element res (emitFieldsEq loc ci cell (enterArm b) res sameParents chkEq goEq, sameFn, sameParents))
+  Nothing => Left (badOperand loc "emitFields changed owning function")
+
 ||| Emit all constructor fields inside an opened arm, returning erased proofs
 ||| that `emitFields` produced `res` with unchanged function and region parent stack.
 export
@@ -2423,13 +2435,10 @@ emitFieldsInArm : (loc : Loc) -> (ci : CtorInfo) -> (cell : UOpId) -> (b : FnBui
                     (emitFields loc ci cell (enterArm b) = Right res,
                      builderFnId (Builtin.snd res) = builderFnId b,
                      (Builtin.snd res).parents = (enterArm b).parents)))
-emitFieldsInArm loc ci cell b with (checkCell loc ci cell (enterArm b)) proof chkEq
-  _ | Left err = Left err
-  _ | Right () with (goFieldsP ci cell 0 ci.fieldTys (enterArm b)) proof goEq
-    _ | Element res sameParents = case checkSameFn (Builtin.snd res) b of
-      Just sameFn =>
-        Right (Element res (emitFieldsEq loc ci cell (enterArm b) res sameParents chkEq goEq, sameFn, sameParents))
-      Nothing => Left (badOperand loc "emitFields changed owning function")
+emitFieldsInArm loc ci cell b = case checkE (checkCell loc ci cell (enterArm b)) of
+  Left err => Left err
+  Right (Element () chkEq) =>
+    emitFieldsInArmGo loc ci cell b chkEq (goFieldsP ci cell 0 ci.fieldTys (enterArm b)) Refl
 
 -- Coercion issuers (sole route to `CoercedVal`).
 export
@@ -2869,7 +2878,7 @@ closedNatVal _ = Nothing
 
 ||| Checked per-constructor field layout derived from a checked `DCon` declaration.
 public export
-data CtorFieldLayout : (0 w : CheckedWorld) -> (0 dconName : Name) -> Type where
+data CtorFieldLayout : (0 w : CheckedWorld) -> Name -> Type where
   LayoutLive : {0 w : CheckedWorld} -> {0 gd : GlobalDef} -> {0 dconName : Name} ->
                {0 ctag : Int} -> {0 car : Nat} -> {0 flag : Maybe (Bool, Nat)} ->
                (0 decl : Declaration w gd) ->
