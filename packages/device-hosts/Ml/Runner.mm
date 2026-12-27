@@ -261,7 +261,7 @@ int run(int argc, char** argv) {
     } else if (arg == "--prepare") do_prepare = true;
     else if (arg == "--quiet") quiet = true;
     else if (arg == "--device-info") info_only = true;
-    else { std::cerr << "idris-ml-run: unknown or incomplete option '" << arg << "'\n"; printUsage(argv[0]); return 2; }
+    else { printUsage(argv[0]); return usageErr("unknown or incomplete option '" + std::string(arg) + "'"); }
   }
   const bool stream_mode = !cli_sin.empty() || !cli_sout.empty() || stream_count.has_value();
   const bool manifest_mode = manifest_path.has_value();
@@ -289,7 +289,7 @@ int run(int argc, char** argv) {
                      std::vector<bool>& seen, std::string_view label, std::string_view pfx = {}) -> std::optional<AllocIdx> {
     const auto idx = p.findAlloc(name);
     if (!idx || p.allocations()[*idx].role != BufferRole::CallerOutput || seen[*idx] || !results.bind(file, true)) {
-      std::cerr << "idris-ml-run: " << pfx << "invalid or duplicate " << label << " '" << name << "'\n";
+      failMsg(std::string(pfx) + "invalid or duplicate " + std::string(label) + " '" + std::string(name) + "'");
       return std::nullopt;
     }
     seen[*idx] = true;
@@ -302,11 +302,15 @@ int run(int argc, char** argv) {
     if (!idx) return 1;
     out_slots.push_back({*idx, file, {}});
   }
+  auto finishOutputs = [&](const std::vector<bool>* mask = nullptr) {
+    for (const auto& os : out_slots)
+      if ((!mask || (*mask)[os.alloc_idx]) && !results.write(os.path, os.buf)) return 1;
+    return results.publish();
+  };
   if (vp->kernels().empty()) {
     if (auto dev = MetalSession::probe(vp->profile()); !dev) return fatal(dev.error());
     if (!cli_extents.empty() || !cli_in.empty() || !cli_wt.empty() || stream_mode || manifest_mode) return 1;
-    for (const auto& os : out_slots) if (!results.write(os.path, os.buf)) return 1;
-    if (results.publish()) return 1;
+    if (finishOutputs()) return 1;
     std::cout << "empty result, no GPU submission\n";
     return 0;
   }
@@ -354,10 +358,9 @@ int run(int argc, char** argv) {
     for (AllocIdx i = 0; i < slots.size(); ++i) {
       const auto& a = slots[i];
       if (!std::holds_alternative<CallerSupplied>(a.backing) || !a.byte_size) continue;
-      const bool miss_wt = a.role == BufferRole::ReadOnlyWeight && need_wt && !uploads[i];
-      const bool miss_in = a.role == BufferRole::CallerInput && !uploads[i] && !extra_in[i];
-      if (miss_wt || miss_in) {
-        std::cerr << "idris-ml-run: " << ctx << "missing payload for '" << a.id << "' (" << a.byte_size << " B)\n";
+      if ((a.role == BufferRole::ReadOnlyWeight && need_wt && !uploads[i]) ||
+          (a.role == BufferRole::CallerInput && !uploads[i] && !extra_in[i])) {
+        failMsg(std::string(ctx) + "missing payload for '" + a.id + "' (" + std::to_string(a.byte_size) + " B)");
         return true;
       }
     }
@@ -366,7 +369,7 @@ int run(int argc, char** argv) {
   auto prepare = [&] {
     if (!do_prepare) return true;
     auto m = sess.prepare();
-    if (!m) std::cerr << "idris-ml-run: fatal: " << formatError(m.error()) << "\n";
+    if (!m) failMsg("fatal: " + formatError(m.error()));
     else printCallMetrics("prepare", *m);
     return m.has_value();
   };
@@ -379,10 +382,14 @@ int run(int argc, char** argv) {
         ci.initial_weights.push_back({i, *uploads[i]});
     }
   };
+  auto bindBuf = [](std::vector<BufferDownload>& dst, AllocIdx idx, std::vector<uint8_t>& buf, size_t n) {
+    buf.resize(n);
+    dst.push_back({idx, buf});
+  };
   BatchSummary summary;
   auto execOne = [&](const CallInputs& ci, const std::string& label) {
     const auto m = sess.execute(ci);
-    if (!m) { std::cerr << "idris-ml-run: fatal: " << label << ": " << formatError(m.error()) << "\n"; return false; }
+    if (!m) { failMsg("fatal: " + label + ": " + formatError(m.error())); return false; }
     summary.count += 1u;
     summary.total_gpu_ms += m->gpu_completed_ms;
     summary.total_allocs += m->allocations_made;
@@ -432,7 +439,7 @@ int run(int argc, char** argv) {
     CallInputs ci{std::move(ext), {}, {}, {}};
     pushDefaults(ci, true, nullptr);
     for (auto& s : sins) ci.caller_inputs.push_back({s.idx, s.buf});
-    for (auto& os : out_slots) { os.buf.resize(slots[os.alloc_idx].byte_size); ci.caller_outputs.push_back({os.alloc_idx, os.buf}); }
+    for (auto& os : out_slots) bindBuf(ci.caller_outputs, os.alloc_idx, os.buf, slots[os.alloc_idx].byte_size);
     for (auto& s : souts) ci.caller_outputs.push_back({s.alloc_idx, s.buf});
     const auto t0 = Clock::now();
     for (uint64_t i = 0; i < count; ++i) {
@@ -444,8 +451,7 @@ int run(int argc, char** argv) {
       for (const auto& s : souts) if (!results.write(s.path, s.buf, true)) return 1;
     }
     summary.total_wall_ms = elapsedMs(t0);
-    for (const auto& os : out_slots) if (!results.write(os.path, os.buf)) return 1;
-    if (results.publish()) return 1;
+    if (finishOutputs()) return 1;
     if (stream_mode) printBatchSummary(summary);
     return 0;
   }
@@ -517,20 +523,17 @@ int run(int argc, char** argv) {
     pushDefaults(ci, i == 0u, &ov_in);
     std::fill(ov_out.begin(), ov_out.end(), false);
     for (const auto& [idx, _] : mi.outputs) {
-      item_out[idx].resize(slots[idx].byte_size);
       ov_out[idx] = true;
-      ci.caller_outputs.push_back({idx, item_out[idx]});
+      bindBuf(ci.caller_outputs, idx, item_out[idx], slots[idx].byte_size);
     }
     for (auto& os : out_slots) if (!ov_out[os.alloc_idx]) {
       used_def[os.alloc_idx] = true;
-      os.buf.resize(slots[os.alloc_idx].byte_size);
-      ci.caller_outputs.push_back({os.alloc_idx, os.buf});
+      bindBuf(ci.caller_outputs, os.alloc_idx, os.buf, slots[os.alloc_idx].byte_size);
     }
     if (!execOne(ci, "call " + std::to_string(i + 1u))) return 1;
     for (const auto& [idx, path] : mi.outputs) if (!results.write(path, item_out[idx])) return 1;
   }
-  for (const auto& os : out_slots) if (used_def[os.alloc_idx] && !results.write(os.path, os.buf)) return 1;
-  if (results.publish()) return 1;
+  if (finishOutputs(&used_def)) return 1;
   summary.total_wall_ms = elapsedMs(t0);
   printBatchSummary(summary);
   return 0;

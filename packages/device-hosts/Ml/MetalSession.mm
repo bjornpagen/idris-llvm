@@ -54,13 +54,9 @@ bool sameScalar(const ResolvedScalarArg& arg, const ResolvedScalarArg& expected)
 
 struct ProgramCacheKeyHash {
   size_t operator()(const ProgramCacheKey& k) const noexcept {
-    auto mix = [](size_t h, size_t v) noexcept -> size_t {
-      return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u));
-    };
-    const auto source = std::hash<std::string>{}(k.code_digest);
-    const auto entry = std::hash<std::string>{}(k.entry_name);
-    const auto h = mix(mix(source,entry),std::hash<uint64_t>{}(k.registry_id));
-    return h;
+    auto mix = [](size_t h, size_t v) noexcept { return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u)); };
+    return mix(mix(std::hash<std::string>{}(k.code_digest), std::hash<std::string>{}(k.entry_name)),
+               std::hash<uint64_t>{}(k.registry_id));
   }
 };
 
@@ -71,13 +67,8 @@ std::string nsStringToStd(NSString* s) {
 }
 
 std::string sanitizeMessage(std::string s, size_t max_len = 512u) {
-  for (char& c : s) {
-    if (c == '\r' || c == '\t') c = ' ';
-  }
-  if (s.size() > max_len) {
-    s.resize(max_len - 3u);
-    s += "...";
-  }
+  std::replace_if(s.begin(), s.end(), [](char c) { return c == '\r' || c == '\t'; }, ' ');
+  if (s.size() > max_len) { s.resize(max_len - 3u); s += "..."; }
   return s;
 }
 
@@ -94,11 +85,9 @@ DeviceInfo queryDeviceInfo(id<MTLDevice> dev) {
   static_cast<IdrisMetalFacts&>(info) = idrisMetalFacts(dev);
   info.name = nsStringToStd(dev.name);
   info.registry_id = static_cast<uint64_t>(dev.registryID);
-  info.recommended_max_working_set_bytes =
-      static_cast<uint64_t>(dev.recommendedMaxWorkingSetSize);
+  info.recommended_max_working_set_bytes = static_cast<uint64_t>(dev.recommendedMaxWorkingSetSize);
   info.max_buffer_length = static_cast<uint64_t>(dev.maxBufferLength);
-  info.max_threadgroup_memory_length =
-      static_cast<uint64_t>(dev.maxThreadgroupMemoryLength);
+  info.max_threadgroup_memory_length = static_cast<uint64_t>(dev.maxThreadgroupMemoryLength);
   info.has_unified_memory = static_cast<bool>(dev.hasUnifiedMemory);
   return info;
 }
@@ -165,39 +154,31 @@ struct MetalSession::Impl {
   mutable std::vector<uint8_t> seen_scratch;
   mutable std::vector<std::pair<uintptr_t, uintptr_t>> ranges_scratch;
 
+  AllocIdx rootIdx(AllocIdx i) const { return plan.resolvedAllocs()[i].root_alloc_idx; }
+
   std::expected<void, PlanError> ensureResidentBuffers(CallMetrics& metrics) {
     const auto& phys_specs = plan.physicalBuffers();
-    const size_t n_phys = phys_specs.size();
     std::vector<id<MTLBuffer>> new_bufs;
-    new_bufs.reserve(n_phys);
-    uint64_t total_bytes = 0;
+    new_bufs.reserve(phys_specs.size());
     std::vector<bool> new_weight_init(plan.allocations().size(), false);
+    uint64_t total_bytes = 0, made = 0, h2d = 0, weight_xfer = 0;
 
-    uint64_t made = 0;
-    uint64_t h2d = 0;
-    uint64_t weight_xfer = 0;
-
-    for (size_t i = 0; i < n_phys; ++i) {
-      const PhysicalBufferSpec& pb = phys_specs[i];
+    for (size_t i = 0; i < phys_specs.size(); ++i) {
+      const auto& pb = phys_specs[i];
       const auto& backing = plan.allocations()[pb.member_allocs.front()].backing;
       assert(!std::holds_alternative<AliasOf>(backing));
       const uint64_t alloc_len = bufferLength(pb);
-      const std::string where =
-          "phys_buf[" + std::to_string(i) + "](" +
-          plan.allocations()[pb.member_allocs.front()].id + ")";
-
+      const std::string where = "phys_buf[" + std::to_string(i) + "](" +
+                                plan.allocations()[pb.member_allocs.front()].id + ")";
       if (alloc_len > device_info.max_buffer_length)
         return fail("buffer size " + std::to_string(alloc_len) +
                         " exceeds device maxBufferLength=" + std::to_string(device_info.max_buffer_length),
                     where, ErrorRule::AllocationFailed, "shard or partition allocations within device maxBufferLength");
-
-      id<MTLBuffer> buf =
-          [device newBufferWithLength:static_cast<NSUInteger>(alloc_len)
-                              options:MTLResourceStorageModeShared];
+      id<MTLBuffer> buf = [device newBufferWithLength:static_cast<NSUInteger>(alloc_len)
+                                              options:MTLResourceStorageModeShared];
       if (!buf)
         return fail("Metal newBufferWithLength failed (OOM) for " + std::to_string(alloc_len) + " bytes",
                     where, ErrorRule::AllocationFailed, "reduce working set below recommendedMaxWorkingSetSize");
-
       if (!buf.gpuAddress || buf.gpuAddress % pb.alignment != 0u)
         return fail("Metal buffer does not satisfy the declared alignment",
                     where, ErrorRule::InvalidAlignment, "Use a supported backing alignment");
@@ -208,28 +189,25 @@ struct MetalSession::Impl {
         return fail("total resident allocation exceeds device recommended working set",
                     "phys_buf." + std::to_string(pb.phys_idx), ErrorRule::AllocationFailed,
                     "reduce plan footprint or tile size");
-
       void* ptr = [buf contents];
       assert(ptr != nullptr);
-
       if (const auto* st = std::get_if<SafetensorsSlice>(&backing)) {
         // The immutable image is exactly what passed the plan seal and
         // directory check. Binding never resolves a filename a second time.
-        std::memcpy(ptr,plan.weights_[st->image].get()+st->offset,st->bytes);
-        std::memset(static_cast<uint8_t*>(ptr)+st->bytes,0,alloc_len-st->bytes);
+        std::memcpy(ptr, plan.weights_[st->image].get() + st->offset, st->bytes);
+        std::memset(static_cast<uint8_t*>(ptr) + st->bytes, 0, alloc_len - st->bytes);
         h2d += st->bytes;
         weight_xfer += st->bytes;
         new_weight_init[pb.member_allocs.front()] = true;
-      } else std::memset(ptr,0,alloc_len);
-
+      } else {
+        std::memset(ptr, 0, alloc_len);
+      }
       new_bufs.push_back(buf);
     }
-
     plan.weights_.clear();
     phys_buffers = std::move(new_bufs);
     weight_initialized = std::move(new_weight_init);
     resident_buffers_allocated = true;
-
     metrics.allocations_made += made;
     metrics.bytes_allocated += total_bytes;
     metrics.host_to_device_bytes += h2d;
@@ -535,8 +513,7 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
   std::fill(impl_->seen_scratch.begin(), impl_->seen_scratch.end(), uint8_t{0});
   auto& seen = impl_->seen_scratch;
   const auto initialized = [&](AllocIdx i) {
-    return impl_->resident_buffers_allocated &&
-           impl_->weight_initialized[impl_->plan.resolvedAllocs()[i].root_alloc_idx];
+    return impl_->resident_buffers_allocated && impl_->weight_initialized[impl_->rootIdx(i)];
   };
   enum : uint8_t { Weight = 1u, Input = 2u, Output = 4u };
   const auto check = [&](AllocIdx idx, size_t bytes, uint8_t kind) -> std::optional<PlanError> {
@@ -544,11 +521,10 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
       return PlanError{"transfer references an out-of-range alloc_idx", "MetalSession::execute",
                        ErrorRule::UnknownReference, "use a ValidatedPlan AllocIdx"};
     const AllocSpec& a = allocs[idx];
-    const auto where = "alloc." + a.id;
     const auto mk = [&](const char* what, ErrorRule why) {
-      return PlanError{what, where, why, "pass exactly one full payload per allocation"};
+      return PlanError{what, "alloc." + a.id, why, "pass exactly one full payload per allocation"};
     };
-    const bool weight = allocs[impl_->plan.resolvedAllocs()[idx].root_alloc_idx].role == BufferRole::ReadOnlyWeight;
+    const bool weight = allocs[impl_->rootIdx(idx)].role == BufferRole::ReadOnlyWeight;
     const bool supplied = std::holds_alternative<CallerSupplied>(a.backing);
     if (seen[idx] & kind) return mk("duplicate transfer for one allocation", ErrorRule::CallerBufferMismatch);
     seen[idx] |= kind;
@@ -563,51 +539,47 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
   std::optional<PlanError> refused;
   const auto validate = [&](const BufferUpload& upload, uint8_t kind) {
     if (refused) return;
-    refused = check(upload.alloc_idx,upload.data.size(),kind);
-    if (!refused && !impl_->plan.validPayload(upload.alloc_idx,upload.data))
-      refused = PlanError{"invalid indirect indices",allocs[upload.alloc_idx].id,
-                          ErrorRule::InvalidLayout,"supply checked indices"};
+    refused = check(upload.alloc_idx, upload.data.size(), kind);
+    if (!refused && !impl_->plan.validPayload(upload.alloc_idx, upload.data))
+      refused = PlanError{"invalid indirect indices", allocs[upload.alloc_idx].id,
+                          ErrorRule::InvalidLayout, "supply checked indices"};
   };
   auto& ranges = impl_->ranges_scratch;
   ranges.clear();
   ranges.reserve(inputs.initial_weights.size() + inputs.caller_inputs.size() + inputs.caller_outputs.size());
-  auto addRange = [&](uintptr_t ptr, size_t len) {
-    if (len) ranges.emplace_back(ptr, ptr + len);
-  };
+  auto addRange = [&](uintptr_t ptr, size_t len) { if (len) ranges.emplace_back(ptr, ptr + len); };
   for (const auto& w : inputs.initial_weights) { validate(w, Weight); addRange(reinterpret_cast<uintptr_t>(w.data.data()), w.data.size()); }
   for (const auto& in : inputs.caller_inputs) { validate(in, Input); addRange(reinterpret_cast<uintptr_t>(in.data.data()), in.data.size()); }
   if (!refused) std::ranges::sort(ranges);
+  auto overlapErr = [&](AllocIdx idx) {
+    return PlanError{"overlapping host transfer", allocs[idx].id,
+                     ErrorRule::BindingConflict, "supply disjoint writable destinations"};
+  };
   for (const auto& o : inputs.caller_outputs) {
     if (refused || (refused = check(o.alloc_idx, o.dst.size(), Output))) break;
+    if (!o.dst.size()) continue;
     const auto oa = reinterpret_cast<uintptr_t>(o.dst.data());
-    if (o.dst.size()) {
-      for (const auto& prev : inputs.caller_outputs) {
-        if (&prev >= &o || !prev.dst.size()) continue;
-        if (overlap(oa, o.dst.size(), reinterpret_cast<uintptr_t>(prev.dst.data()), prev.dst.size())) {
-          refused = PlanError{"overlapping host transfer", allocs[o.alloc_idx].id,
-                              ErrorRule::BindingConflict, "supply disjoint writable destinations"};
-          break;
-        }
+    for (const auto& prev : inputs.caller_outputs) {
+      if (&prev >= &o || !prev.dst.size()) continue;
+      if (overlap(oa, o.dst.size(), reinterpret_cast<uintptr_t>(prev.dst.data()), prev.dst.size())) {
+        refused = overlapErr(o.alloc_idx);
+        break;
       }
-      if (!refused) {
-        const auto it = std::lower_bound(ranges.begin(), ranges.end(), oa,
-            [](const auto& r, uintptr_t v) { return r.second <= v; });
-        if (it != ranges.end() && it->first < oa + o.dst.size())
-          refused = PlanError{"overlapping host transfer", allocs[o.alloc_idx].id,
-                              ErrorRule::BindingConflict, "supply disjoint writable destinations"};
-      }
+    }
+    if (!refused) {
+      const auto it = std::lower_bound(ranges.begin(), ranges.end(), oa,
+          [](const auto& r, uintptr_t v) { return r.second <= v; });
+      if (it != ranges.end() && it->first < oa + o.dst.size()) refused = overlapErr(o.alloc_idx);
     }
   }
   for (AllocIdx i = 0; !refused && i < allocs.size(); ++i) {
     const AllocSpec& a = allocs[i];
     const bool owed = std::holds_alternative<CallerSupplied>(a.backing) && a.byte_size > 0u &&
         (a.role == BufferRole::CallerInput ? !(seen[i] & Input)
-         : a.role == BufferRole::ReadOnlyWeight &&
-               !initialized(i) && !(seen[i] & Weight));
-    if (owed) {
+         : a.role == BufferRole::ReadOnlyWeight && !initialized(i) && !(seen[i] & Weight));
+    if (owed)
       refused = PlanError{"caller-supplied allocation has no payload for this call", "alloc." + a.id,
                           ErrorRule::CallerBufferMismatch, "supply every caller input and each weight once"};
-    }
   }
   if (refused) return std::unexpected(*refused);
 
@@ -622,7 +594,7 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
     for (const BufferUpload& u : list) {
       if (!u.data.empty()) std::memcpy(resident(u.alloc_idx), u.data.data(), u.data.size());
       if (is_weight) {
-        impl_->weight_initialized[impl_->plan.resolvedAllocs()[u.alloc_idx].root_alloc_idx] = true;
+        impl_->weight_initialized[impl_->rootIdx(u.alloc_idx)] = true;
         metrics.weight_bytes_transferred += u.data.size();
       }
       metrics.host_to_device_bytes += u.data.size();
@@ -699,14 +671,9 @@ uint64_t MetalSession::cachedPipelineCount() const {
   return static_cast<uint64_t>(impl_->pipeline_storage.size());
 }
 
-std::optional<PipelineInfo> MetalSession::pipelineInfo(
-    KernelIdx kernel_idx) const {
-  if (kernel_idx >= impl_->kernel_pipeline_idx.size() ||
-      !impl_->kernel_pipeline_idx[kernel_idx].has_value()) {
-    return std::nullopt;
-  }
-  const CachedPipeline& cp =
-      impl_->pipeline_storage[*impl_->kernel_pipeline_idx[kernel_idx]];
+std::optional<PipelineInfo> MetalSession::pipelineInfo(KernelIdx kernel_idx) const {
+  if (kernel_idx >= impl_->kernel_pipeline_idx.size() || !impl_->kernel_pipeline_idx[kernel_idx]) return std::nullopt;
+  const auto& cp = impl_->pipeline_storage[*impl_->kernel_pipeline_idx[kernel_idx]];
   return PipelineInfo{
       .kernel_id = impl_->plan.kernels()[kernel_idx].id,
       .cache_key = cp.key,

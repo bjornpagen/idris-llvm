@@ -15,7 +15,6 @@
 #include <charconv>
 #include <cstring>
 #include <numeric>
-#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -26,11 +25,8 @@ extern "C" void idris_rt_chez_kt128_finalize(uint8_t*, size_t, uint8_t*, size_t)
 namespace idris::ml {
 
 std::string formatError(const PlanError& err) {
-  std::ostringstream os;
-  os << "unsupported/error [why=" << errorRuleName(err.why)
-     << "] where=" << err.where << " what=" << err.what
-     << " guidance=" << err.guidance;
-  return os.str();
+  return "unsupported/error [why=" + std::string(errorRuleName(err.why)) +
+         "] where=" + err.where + " what=" + err.what + " guidance=" + err.guidance;
 }
 
 struct PinnedShard {
@@ -190,8 +186,8 @@ std::expected<Envelope, PlanError> envelope(
   if ((hdr.features & hdr.product->features) != hdr.features || h.q() != 1)
     return bad("unsupported GPU features or credits");
   const auto req = h.take(32), bld = h.take(32);
-  if (req.find_first_not_of('\0') == Bytes::npos || bld.find_first_not_of('\0') == Bytes::npos)
-    return bad("missing producer identity");
+  const auto nonZero = [](Bytes s) { return s.find_first_not_of('\0') != Bytes::npos; };
+  if (!nonZero(req) || !nonZero(bld)) return bad("missing producer identity");
   std::memcpy(hdr.requests.data(), req.data(), 32);
   std::memcpy(hdr.build.data(), bld.data(), 32);
   if (!exp_req.empty() && hex(hdr.requests) != exp_req) return bad("untrusted requests digest pin");
@@ -352,7 +348,7 @@ bool isCovered(const std::vector<Interval>& ivs, uint64_t lo, uint64_t hi) {
   return it != ivs.end() && it->first <= lo && it->second >= hi;
 }
 
-std::optional<PlanError> decodeAllocs(
+std::expected<void, PlanError> decodeAllocs(
     Cursor& a, const std::filesystem::path& dir, ExecutionPlan& plan,
     std::vector<ResolvedAlloc>& resolved, std::vector<std::unique_ptr<const char[]>>& weights) {
   struct Shard { uint64_t size; Bytes key; size_t image; Directory table; };
@@ -368,7 +364,7 @@ std::optional<PlanError> decodeAllocs(
     x.alignment = a.size();
     const auto backing = a.byte();
     if (!a.ok || !named(seen, x.id) || !role || role > 5 || !isPow2(x.alignment))
-      return bad("invalid storage, alignment or duplicate name", x.id).error();
+      return bad("invalid storage, alignment or duplicate name", x.id);
     x.role = static_cast<BufferRole>(role - 1);
     ResolvedAlloc r{i, i, 0, 0, false};
     if (backing == 1) {
@@ -376,63 +372,63 @@ std::optional<PlanError> decodeAllocs(
       uint64_t key = 0;
       if ((role != 1 && role != 3) ||
           (backing == 5 && (!parseU64Strict(x.id, key) || std::to_string(key) != x.id)))
-        return bad("invalid caller backing", x.id).error();
+        return bad("invalid caller backing", x.id);
       x.backing = CallerSupplied{backing == 5};
     } else if (backing == 6) {
       const auto rel = a.text();
       const std::filesystem::path relp(rel);
       if (rel.empty() || relp.is_absolute() ||
           std::ranges::any_of(relp, [](const auto& part) { return part == ".."; }))
-        return bad("invalid safetensors path", x.id, ErrorRule::SafetensorsIo).error();
+        return bad("invalid safetensors path", x.id, ErrorRule::SafetensorsIo);
       const auto file = (dir / relp).string();
       const auto len = a.size();
       const auto key = a.take(32);
       const auto tensor = a.text();
       if (!a.ok || role != 1 || len < 8 || key.find_first_not_of('\0') == Bytes::npos)
-        return bad("invalid safetensors binding", x.id).error();
+        return bad("invalid safetensors binding", x.id);
       auto [it, fresh] = shards.try_emplace(file);
       auto& shard = it->second;
       if (fresh) {
         PinnedShard src(file);
         if (!src.current() || src.identity.st_size != static_cast<int64_t>(len) || src.sparse())
-          return bad("safetensors file size mismatch", file, ErrorRule::SafetensorsIo).error();
+          return bad("safetensors file size mismatch", file, ErrorRule::SafetensorsIo);
         std::unique_ptr<char[]> data(new (std::nothrow) char[len]);
         if (!data || !src.read(data.get(), len))
-          return bad("cannot capture safetensors", file, ErrorRule::SafetensorsIo).error();
+          return bad("cannot capture safetensors", file, ErrorRule::SafetensorsIo);
         const Bytes image(data.get(), len);
         if (std::memcmp(digest(image).data(), key.data(), 32))
-          return bad("safetensors digest mismatch", file, ErrorRule::SafetensorsIo).error();
+          return bad("safetensors digest mismatch", file, ErrorRule::SafetensorsIo);
         auto meta = directory(image, len, file);
-        if (!meta) return meta.error();
+        if (!meta) return std::unexpected(meta.error());
         shard = {len, key, weights.size(), std::move(*meta)};
         weights.push_back(std::move(data));
       } else if (len != shard.size || key != shard.key)
-        return bad("conflicting safetensors identity", file, ErrorRule::SafetensorsIo).error();
+        return bad("conflicting safetensors identity", file, ErrorRule::SafetensorsIo);
       const auto item = shard.table.find(tensor);
-      if (item == shard.table.end()) return bad("missing tensor", file, ErrorRule::UnknownReference).error();
-      if (item->second.byte_length != x.byte_size) return bad("safetensors size mismatch", x.id).error();
+      if (item == shard.table.end()) return bad("missing tensor", file, ErrorRule::UnknownReference);
+      if (item->second.byte_length != x.byte_size) return bad("safetensors size mismatch", x.id);
       x.backing = SafetensorsSlice{file, item->second.file_offset, x.byte_size, item->second.dtype, shard.image};
     } else if (backing == 4) {
       const auto parent = a.n();
       const auto off = a.size();
       if (!a.ok || parent >= i || x.role != allocs[parent].role || role == 4 ||
           off > allocs[parent].byte_size || x.byte_size > allocs[parent].byte_size - off)
-        return bad("invalid or oversized alias", x.id, ErrorRule::AliasOutOfBounds).error();
+        return bad("invalid or oversized alias", x.id, ErrorRule::AliasOutOfBounds);
       r.root_alloc_idx = resolved[parent].root_alloc_idx;
       r.phys_byte_offset = resolved[parent].phys_byte_offset + off;
-      if (r.phys_byte_offset % x.alignment) return bad("misaligned alias", x.id, ErrorRule::InvalidAlignment).error();
+      if (r.phys_byte_offset % x.alignment) return bad("misaligned alias", x.id, ErrorRule::InvalidAlignment);
       r.is_alias = true;
       allocs[r.root_alloc_idx].alignment = std::max(allocs[r.root_alloc_idx].alignment, x.alignment);
       x.backing = AliasOf{parent, off};
     } else {
-      return bad("unknown backing", x.id).error();
+      return bad("unknown backing", x.id);
     }
     resolved.push_back(r);
   }
-  return a.done() ? std::nullopt : std::optional<PlanError>(bad("storage framing").error());
+  return a.done() ? std::expected<void, PlanError>{} : bad("storage framing");
 }
 
-std::optional<PlanError> decodeViews(
+std::expected<void, PlanError> decodeViews(
     Cursor& v, bool metal, ExecutionPlan& plan, const std::vector<ResolvedAlloc>& resolved) {
   std::unordered_set<std::string> seen;
   const auto& allocs = plan.allocations;
@@ -445,7 +441,7 @@ std::optional<PlanError> decodeViews(
     x.access = v.byte();
     if (!named(seen, x.id) || x.alloc_idx >= allocs.size() || !type || type > 7 ||
         (metal && type == 4) || trans > 1 || !x.access || x.access > 3 || v.n() != 2)
-      return bad("invalid view metadata", x.id, ErrorRule::InvalidLayout).error();
+      return bad("invalid view metadata", x.id, ErrorRule::InvalidLayout);
     x.dtype = static_cast<DType>(type - 1);
     x.transposed = trans != 0;
     x.byte_offset = v.size();
@@ -455,28 +451,28 @@ std::optional<PlanError> decodeViews(
     const auto& storage = allocs[x.alloc_idx];
     const auto& root = allocs[resolved[x.alloc_idx].root_alloc_idx];
     if (auto* st = std::get_if<SafetensorsSlice>(&root.backing); st && x.dtype != st->dtype)
-      return bad("safetensors dtype mismatch", x.id).error();
+      return bad("safetensors dtype mismatch", x.id);
     if (!v.ok || rs % unit || cs % unit || x.byte_offset % unit || storage.byte_size % unit ||
         storage.alignment < unit || x.byte_offset > storage.byte_size)
-      return bad("invalid view units or bounds", x.id, ErrorRule::InvalidLayout).error();
+      return bad("invalid view units or bounds", x.id, ErrorRule::InvalidLayout);
     x.row_stride_elems = rs / unit;
     x.col_stride_elems = cs / unit;
     if ((x.access & 2) && isReadOnlyRole(storage.role))
-      return bad("write to read-only storage", x.id, ErrorRule::ReadOnlyWriteViolation).error();
+      return bad("write to read-only storage", x.id, ErrorRule::ReadOnlyWriteViolation);
     if (x.rows && x.cols) {
       uint64_t rows = 0, cols = 0, span = 0;
       if (!checkedMulU64(rs, x.rows - 1, rows) || !checkedMulU64(cs, x.cols - 1, cols) ||
           !checkedAddU64(rows, cols, span) || !checkedAddU64(span, unit, span) ||
           span > storage.byte_size - x.byte_offset)
-        return bad("view outside storage", x.id, ErrorRule::InvalidLayout).error();
+        return bad("view outside storage", x.id, ErrorRule::InvalidLayout);
       if (x.access & 2) {
         const auto gcd = std::gcd(rs, cs);
         if ((x.rows > 1 && !rs) || (x.cols > 1 && !cs) || (gcd && x.rows > cs / gcd && x.cols > rs / gcd))
-          return bad("non-injective write", x.id, ErrorRule::InvalidLayout).error();
+          return bad("non-injective write", x.id, ErrorRule::InvalidLayout);
       }
     }
   }
-  return v.done() ? std::nullopt : std::optional<PlanError>(bad("view framing").error());
+  return v.done() ? std::expected<void, PlanError>{} : bad("view framing");
 }
 
 // Safe math still permits contraction within one expression. No later
@@ -497,7 +493,7 @@ bool fixedMath(Bytes src) {
   return true;
 }
 
-std::optional<PlanError> decodePrograms(
+std::expected<void, PlanError> decodePrograms(
     Cursor& c, Profile profile, bool metal, uint64_t features,
     ExecutionPlan& plan, std::vector<std::vector<Param>>& params) {
   const auto n_programs = c.count(88);
@@ -510,15 +506,15 @@ std::optional<PlanError> decodePrograms(
     prog.entry = c.text();
     auto advertised = c.take(32), data = c.take(c.size());
     if (!c.ok || data.empty() || !utf8(data) || prog.entry.empty())
-      return bad("invalid code or entry").error();
+      return bad("invalid code or entry");
     auto key = digest(data);
     if (std::memcmp(advertised.data(), key.data(), 32))
-      return bad("kernel code digest mismatch").error();
+      return bad("kernel code digest mismatch");
     if (metal) {
       if (profile == Profile::M2Max && (data.contains("metal_tensor") || data.contains("mpp::")))
-        return bad("M2 cannot authorize cooperative tensors", prog.entry, ErrorRule::DeviceUnsupported).error();
+        return bad("M2 cannot authorize cooperative tensors", prog.entry, ErrorRule::DeviceUnsupported);
       if (!fixedMath(data))
-        return bad("invalid Metal source directive", prog.entry, ErrorRule::ShaderCompileFailed).error();
+        return bad("invalid Metal source directive", prog.entry, ErrorRule::ShaderCompileFailed);
       prog.source = "#pragma clang fp contract(off)\n";
     }
     prog.source += data;
@@ -528,19 +524,19 @@ std::optional<PlanError> decodePrograms(
     required |= prog.features;
     prog.schedule = c.text();
     if (!validSchedule(prog.schedule, prog.features) || c.n() != 32)
-      return bad("invalid schedule or SIMD width", prog.entry).error();
+      return bad("invalid schedule or SIMD width", prog.entry);
     prog.static_scratch = c.size();
     prog.dynamic_scratch = c.size();
     prog.registers = c.n();
     if (metal && prog.dynamic_scratch % 16u)
-      return bad("misaligned threadgroup memory", prog.entry, ErrorRule::InvalidAlignment).error();
+      return bad("misaligned threadgroup memory", prog.entry, ErrorRule::InvalidAlignment);
     if (!c.ok || prog.numeric > 31 || (prog.numeric > 3 && (prog.numeric & 3) != 3) ||
         (metal && prog.registers) || (!metal && (!prog.registers || prog.registers > 255)) ||
         ((prog.features & 0xbu) && (prog.numeric & 3) != 3))
-      return bad("invalid numerical policy or resources", prog.entry).error();
+      return bad("invalid numerical policy or resources", prog.entry);
     const auto count = c.count(11);
     if (metal && count > 31)
-      return bad("too many Metal slots", prog.entry, ErrorRule::BindingConflict).error();
+      return bad("too many Metal slots", prog.entry, ErrorRule::BindingConflict);
     for (uint32_t j = 0; j < count; ++j) {
       const Param p{c.byte(), c.byte(), c.byte(), c.size()};
       const bool buf = p.kind == 1;
@@ -550,14 +546,14 @@ std::optional<PlanError> decodePrograms(
       if (!c.ok || !isPow2(p.alignment) ||
           !(buf ? p.type && p.type <= 7 && p.access && p.access <= 3 && p.alignment >= unit
                 : (p.kind == 2 || p.kind == 3) && scalar && !p.access && p.alignment == unit))
-        return bad("invalid argument declaration", prog.entry, ErrorRule::BindingConflict).error();
+        return bad("invalid argument declaration", prog.entry, ErrorRule::BindingConflict);
       params[i].push_back(p);
     }
     if (!c.ok || !defs.insert(before.substr(0, before.size() - c.rest.size())).second)
-      return bad("truncated or duplicate program", prog.entry).error();
+      return bad("truncated or duplicate program", prog.entry);
   }
-  return (c.done() && required == features) ? std::nullopt
-      : std::optional<PlanError>(bad("kernel framing or feature mismatch").error());
+  return (c.done() && required == features) ? std::expected<void, PlanError>{}
+      : bad("kernel framing or feature mismatch");
 }
 
 bool wholeView(const ViewSpec& x, const AllocSpec& a) {
@@ -566,10 +562,10 @@ bool wholeView(const ViewSpec& x, const AllocSpec& a) {
          checkedMulU64(count, dtypeInfo(x.dtype).elem_bytes, size) && size == a.byte_size;
 }
 
-bool checkAccessAndPool(
+std::expected<void, PlanError> checkAccessAndPool(
     ExecutionPlan& plan, std::vector<ResolvedAlloc>& resolved,
     std::vector<PhysicalBufferSpec>& pools, const std::vector<uint8_t>& access,
-    const std::vector<bool>& checked, std::optional<PlanError>& err) {
+    const std::vector<bool>& checked) {
   const auto n_allocs = plan.allocations.size(), n_views = plan.views.size(), n_kernels = plan.kernels.size();
   auto& allocs = plan.allocations;
   std::vector<KernelIdx> stack, chain(n_kernels);
@@ -613,15 +609,11 @@ bool checkAccessAndPool(
       const bool writes = arg->access != BindingAccess::ReadOnly;
       auto& prior = accesses[root];
       for (const auto& t : prior)
-        if ((writes || t.writes) && begin < t.end && t.begin < end && !ordered(t.kernel, i)) {
-          err = bad("unordered overlapping mutable bindings", x.id, ErrorRule::BindingConflict).error();
-          return false;
-        }
+        if ((writes || t.writes) && begin < t.end && t.begin < end && !ordered(t.kernel, i))
+          return bad("unordered overlapping mutable bindings", x.id, ErrorRule::BindingConflict);
       if (allocs[root].role == BufferRole::ScratchWorkspace) {
-        if (arg->access != BindingAccess::WriteOnly && !isCovered(written_dense[root], begin, end)) {
-          err = bad("scratch read without covering write", x.id).error();
-          return false;
-        }
+        if (arg->access != BindingAccess::WriteOnly && !isCovered(written_dense[root], begin, end))
+          return bad("scratch read without covering write", x.id);
         if (writes && x.dense()) addCovered(written_dense[root], begin, end);
       }
       prior.push_back({i, begin, end, writes});
@@ -629,12 +621,10 @@ bool checkAccessAndPool(
   }
   for (ViewIdx i = 0; i < n_views && n_kernels; ++i) {
     const auto& x = plan.views[i];
-    if (x.dtype == DType::I64 && x.access == 1 && !checked[x.alloc_idx]) {
-      err = bad("missing index validation", x.id).error(); return false;
-    }
-    if (x.access != access[i]) {
-      err = bad("inconsistent view access", x.id, ErrorRule::BindingConflict).error(); return false;
-    }
+    if (x.dtype == DType::I64 && x.access == 1 && !checked[x.alloc_idx])
+      return bad("missing index validation", x.id);
+    if (x.access != access[i])
+      return bad("inconsistent view access", x.id, ErrorRule::BindingConflict);
   }
   auto before = [&](AllocIdx x, AllocIdx y) {
     if (users[x].empty() || users[y].empty() || users[x].back() >= users[y].front()) return false;
@@ -672,215 +662,228 @@ bool checkAccessAndPool(
       p.member_allocs.push_back(i);
     }
   }
-  return true;
+  return {};
 }
 
 }  // namespace
 
 struct PlanDecoder {
+  static std::expected<void, PlanError> decodeDispatches(
+      Cursor& d, bool metal, const ValidatedPlan& vp, ExecutionPlan& plan,
+      const std::vector<std::vector<Param>>& params, std::vector<uint8_t>& access) {
+    const auto& allocs = plan.allocations;
+    const auto n_allocs = allocs.size(), n_views = plan.views.size(), n_programs = plan.programs.size();
+    std::unordered_set<std::string> seen;
+    const auto n_extents = d.count(29);
+    for (uint32_t i = 0; i < n_extents; ++i) {
+      auto name = d.text();
+      ExtentLaw law{d.size(), d.size(), d.size()};
+      if (!d.ok || !named(seen, name) || law.maximum < law.minimum || !law.multiple)
+        return bad("invalid or duplicate extent", name);
+      plan.extent_names.push_back(std::move(name));
+      plan.laws.push_back(law);
+    }
+    seen.clear();
+    const auto n_kernels = d.count(54);
+    std::vector<bool> used(n_programs, false), indexed_output(n_allocs, false);
+    auto maxGroups = [&](const GridAxisRule& g) {
+      return groups(g, g.extent ? plan.laws[*g.extent].maximum : 0);
+    };
+    for (KernelIdx i = 0; i < n_kernels; ++i) {
+      auto& k = plan.kernels.emplace_back();
+      k.id = d.text();
+      k.program = d.n();
+      const auto mode = d.byte();
+      if (!d.ok || !named(seen, k.id) || k.program >= n_programs || !mode || mode > 2)
+        return bad("invalid dispatch identity", k.id);
+      used[k.program] = true;
+      k.base = mode == 1 ? AddressBase::IndexedStorage : AddressBase::DenseView;
+      if (mode == 1 && plan.programs[k.program].dynamic_scratch) return bad("indexed dynamic scratch", k.id);
+      for (auto left = d.count(4); left; --left) {
+        auto j = d.n();
+        if (j >= i || (!k.depends_on.empty() && k.depends_on.back() >= j))
+          return bad("dependencies must be sorted earlier dispatches", k.id, ErrorRule::DagCycle);
+        k.depends_on.push_back(j);
+      }
+      for (auto* g : {&k.grid_x, &k.grid_y, &k.grid_z}) {
+        const auto tag = d.byte();
+        if (tag == 2) {
+          g->extent = d.n();
+          if (*g->extent >= n_extents) return bad("invalid grid extent", k.id);
+        } else if (tag != 1) return bad("unknown grid rule", k.id);
+        g->value = d.size();
+        if (tag == 2 && !g->value) return bad("zero grid divisor", k.id, ErrorRule::InvalidDivisor);
+      }
+      k.tg_x = d.n(); k.tg_y = d.n(); k.tg_z = d.n();
+      if (!k.tg_x || !k.tg_y || !k.tg_z) return bad("zero team", k.id, ErrorRule::ZeroBlockDim);
+      if (!metal && (k.tg_z > 64 || uint64_t{k.tg_x} * k.tg_y > 1024u / k.tg_z ||
+          maxGroups(k.grid_y) > 65535u || maxGroups(k.grid_z) > 65535u))
+        return bad("PTX block or grid limit exceeded", k.id, ErrorRule::ThreadgroupExceeded);
+      if (maxGroups(k.grid_x) > UINT32_MAX / k.tg_x || maxGroups(k.grid_y) > UINT32_MAX / k.tg_y ||
+          maxGroups(k.grid_z) > UINT32_MAX / k.tg_z)
+        return bad("grid overflow", k.id, ErrorRule::OverflowExtent);
+      for (auto p : params[k.program]) {
+        KernelBinding arg;
+        arg.slot = static_cast<uint32_t>(k.bindings.size());
+        if (p.kind == 1) {
+          const auto ref = d.n();
+          if (ref >= n_views) return bad("invalid view binding", k.id, ErrorRule::BindingConflict);
+          const auto& view = plan.views[ref];
+          if (mode == 2 && !view.dense())
+            return bad("session requires contiguous row-major storage", view.id, ErrorRule::InvalidLayout);
+          if ((p.access & 2) && !(view.access & 2))
+            return bad("write on read-only view", view.id, ErrorRule::ReadOnlyWriteViolation);
+          if (p.type - 1 != static_cast<int>(view.dtype) || (p.access & view.access) != p.access ||
+              p.alignment > allocs[view.alloc_idx].alignment || vp.bindingOffset(k, ref) % p.alignment)
+            return bad("view and parameter disagree", view.id, ErrorRule::BindingConflict);
+          access[ref] |= p.access;
+          arg.payload = BufferArg{ref, static_cast<BindingAccess>(p.access - 1)};
+        } else if (p.kind == 2) {
+          const auto bits = d.q();
+          if (p.alignment == 4 && bits > UINT32_MAX) return bad("unused high scalar bits", k.id);
+          const auto lo = static_cast<uint32_t>(bits);
+          if (p.type == 1) arg.payload = ScalarConstArg{std::bit_cast<float>(lo)};
+          if (p.type == 5) arg.payload = ScalarConstArg{std::bit_cast<int64_t>(bits)};
+          if (p.type == 8) arg.payload = ScalarConstArg{lo};
+          if (p.type == 9) arg.payload = ScalarConstArg{bits};
+        } else {
+          const auto idx = d.n();
+          if (idx >= n_extents || (p.type == 8 && plan.laws[idx].maximum > UINT32_MAX))
+            return bad("invalid extent binding", k.id);
+          arg.payload = ScalarExtentArg{idx, p.type == 8 ? ScalarKind::U32 : p.type == 9 ? ScalarKind::U64 : ScalarKind::I64};
+        }
+        k.bindings.push_back(std::move(arg));
+      }
+      if (k.base == AddressBase::IndexedStorage) {
+        std::optional<uint64_t> rows;
+        if (n_extents) return bad("indexed launch cannot import extents", k.id, ErrorRule::BindingConflict);
+        for (const auto& b : k.bindings) {
+          if (const auto* arg = std::get_if<BufferArg>(&b.payload)) {
+            const auto& x = plan.views[arg->view_idx];
+            const auto& allocation = allocs[x.alloc_idx];
+            if (arg->access == BindingAccess::ReadOnly && !rows && !x.transposed &&
+                (allocation.role == BufferRole::CallerInput || allocation.role == BufferRole::ReadOnlyWeight))
+              continue;
+            if (arg->access != BindingAccess::WriteOnly || allocation.role != BufferRole::CallerOutput ||
+                indexed_output[x.alloc_idx] || (rows && *rows != x.rows) || !wholeView(x, allocation))
+              return bad("indexed output binding", k.id, ErrorRule::BindingConflict);
+            indexed_output[x.alloc_idx] = true;
+            rows = x.rows;
+          } else {
+            const auto* cst = std::get_if<ScalarConstArg>(&b.payload);
+            const auto* n = cst ? std::get_if<int64_t>(&cst->value) : nullptr;
+            if (!n || &b != &k.bindings.back() || !rows || *n != static_cast<int64_t>(*rows))
+              return bad("indexed row count mismatch", k.id, ErrorRule::BindingConflict);
+          }
+        }
+        if (!rows) return bad("missing indexed result", k.id, ErrorRule::BindingConflict);
+      }
+      if (!d.ok || d.byte() != 1) return bad("invalid dispatch completion", k.id);
+    }
+    if (!d.done() || std::ranges::find(used, false) != used.end() || (!n_kernels && n_extents))
+      return bad("dispatch framing or unused program");
+    for (const auto& x : allocs) {
+      if (n_kernels && x.byte_size && isReadOnlyRole(x.role) &&
+          std::holds_alternative<ZeroInit>(x.backing)) return bad("missing backing for nonempty input", x.id);
+      if (!n_kernels && !std::holds_alternative<ZeroInit>(x.backing)) return bad("empty plan must not request payloads", x.id);
+    }
+    return {};
+  }
+
+  static std::expected<void, PlanError> decodeExportsAndChecks(
+      Cursor& e, ExecutionPlan& plan, const std::vector<uint8_t>& access, std::vector<bool>& checked) {
+    const auto& allocs = plan.allocations;
+    const auto n_allocs = allocs.size(), n_views = plan.views.size();
+    std::vector<bool> exported(n_allocs, false);
+    std::optional<ViewIdx> prev;
+    for (auto count = e.count(5); count; --count) {
+      const auto idx = e.n();
+      if (idx >= n_views || e.byte() != 1 || (prev && idx <= *prev))
+        return bad("duplicate, unordered or invalid export");
+      prev = idx;
+      const auto& x = plan.views[idx];
+      const auto id = x.alloc_idx;
+      if (allocs[id].role != BufferRole::CallerOutput || exported[id] || !(x.access & 2) ||
+          !wholeView(x, allocs[id]) || (allocs[id].byte_size && !(access[idx] & 2)))
+        return bad("invalid or unwritten output", x.id);
+      exported[id] = true;
+    }
+    if (!prev) return bad("missing output export");
+    for (AllocIdx i = 0; i < n_allocs; ++i)
+      if (allocs[i].role == BufferRole::CallerOutput && !exported[i]) return bad("missing export", allocs[i].id);
+    for (auto count = e.count(13); count; --count) {
+      const auto tag = e.byte();
+      const auto idx = e.n();
+      const auto limit = e.size();
+      if (!e.ok || idx >= n_views || !tag || tag > 2) return bad("invalid index obligation");
+      const auto& x = plan.views[idx];
+      const auto id = x.alloc_idx;
+      if (x.dtype != DType::I64 || !wholeView(x, allocs[id]) || x.access != 1 || checked[id] ||
+          !std::holds_alternative<CallerSupplied>(allocs[id].backing))
+        return bad("invalid index slot", x.id);
+      checked[id] = true;
+      plan.checks.push_back({id, tag == 1, limit});
+    }
+    return e.done() ? std::expected<void, PlanError>{} : bad("export framing");
+  }
+
   static std::expected<ValidatedPlan, PlanError> decodeWithEnvelope(
       const Envelope& hdr, Bytes bytes, Bytes expected, const std::filesystem::path& dir) {
-  const auto& [sizes, product, features, req_d, bld_d] = hdr;
-  const auto body = digest(bytes.substr(0, 144), bytes.substr(176));
-  if (hex(body) != expected || std::memcmp(bytes.data() + 144, body.data(), 32))
-    return bad("untrusted GPUPlan digest");
-  Cursor h{bytes.substr(176)};
-  Cursor a{h.take(sizes[0])}, v{h.take(sizes[1])}, c{h.take(sizes[2])},
-         d{h.take(sizes[3])}, e{h.take(sizes[4])};
-  if (!h.done()) return bad("invalid section lengths");
+    const auto& [sizes, product, features, req_d, bld_d] = hdr;
+    const auto body = digest(bytes.substr(0, 144), bytes.substr(176));
+    if (hex(body) != expected || std::memcmp(bytes.data() + 144, body.data(), 32))
+      return bad("untrusted GPUPlan digest");
+    Cursor h{bytes.substr(176)};
+    Cursor a{h.take(sizes[0])}, v{h.take(sizes[1])}, c{h.take(sizes[2])},
+           d{h.take(sizes[3])}, e{h.take(sizes[4])};
+    if (!h.done()) return bad("invalid section lengths");
 
-  ValidatedPlan vp;
-  vp.requests_digest_ = hex(req_d);
-  vp.build_digest_ = hex(bld_d);
-  auto& plan = vp.plan_;
-  plan.profile = product->profile;
-  const bool metal = product->language == 1;
-  plan.name = a.text();
-  auto& allocs = plan.allocations;
-  auto& resolved = vp.resolved_allocs_;
-  if (auto err = decodeAllocs(a, dir, plan, resolved, vp.weights_)) return std::unexpected(*err);
-  if (auto err = decodeViews(v, metal, plan, resolved)) return std::unexpected(*err);
-  std::vector<std::vector<Param>> params;
-  if (auto err = decodePrograms(c, plan.profile, metal, features, plan, params)) return std::unexpected(*err);
-
-  const auto n_allocs = allocs.size(), n_views = plan.views.size(), n_programs = plan.programs.size();
-  auto whole = [&](const ViewSpec& x) { return wholeView(x, allocs[x.alloc_idx]); };
-  std::unordered_set<std::string> seen;
-  const auto n_extents = d.count(29);
-  for (uint32_t i = 0; i < n_extents; ++i) {
-    auto name = d.text();
-    ExtentLaw law{d.size(), d.size(), d.size()};
-    if (!d.ok || !named(seen, name) || law.maximum < law.minimum || !law.multiple)
-      return bad("invalid or duplicate extent", name);
-    plan.extent_names.push_back(std::move(name));
-    plan.laws.push_back(law);
-  }
-  seen.clear();
-  const auto n_kernels = d.count(54);
-  std::vector<bool> used(n_programs, false), indexed_output(n_allocs, false);
-  std::vector<uint8_t> access(n_views, 0);
-  for (KernelIdx i = 0; i < n_kernels; ++i) {
-    auto& k = plan.kernels.emplace_back();
-    k.id = d.text();
-    k.program = d.n();
-    const auto mode = d.byte();
-    if (!d.ok || !named(seen, k.id) || k.program >= n_programs || !mode || mode > 2)
-      return bad("invalid dispatch identity", k.id);
-    used[k.program] = true;
-    k.base = mode == 1 ? AddressBase::IndexedStorage : AddressBase::DenseView;
-    if (mode == 1 && plan.programs[k.program].dynamic_scratch) return bad("indexed dynamic scratch", k.id);
-    for (auto left = d.count(4); left; --left) {
-      auto j = d.n();
-      if (j >= i || (!k.depends_on.empty() && k.depends_on.back() >= j))
-        return bad("dependencies must be sorted earlier dispatches", k.id, ErrorRule::DagCycle);
-      k.depends_on.push_back(j);
+    ValidatedPlan vp;
+    vp.requests_digest_ = hex(req_d);
+    vp.build_digest_ = hex(bld_d);
+    auto& plan = vp.plan_;
+    plan.profile = product->profile;
+    const bool metal = product->language == 1;
+    plan.name = a.text();
+    auto& allocs = plan.allocations;
+    auto& resolved = vp.resolved_allocs_;
+    std::vector<std::vector<Param>> params;
+    std::vector<uint8_t> access;
+    std::vector<bool> checked;
+    auto r = decodeAllocs(a, dir, plan, resolved, vp.weights_)
+        .and_then([&] { return decodeViews(v, metal, plan, resolved); })
+        .and_then([&] { return decodePrograms(c, plan.profile, metal, features, plan, params); })
+        .and_then([&] {
+          access.assign(plan.views.size(), 0);
+          checked.assign(allocs.size(), false);
+          return decodeDispatches(d, metal, vp, plan, params, access);
+        })
+        .and_then([&] { return decodeExportsAndChecks(e, plan, access, checked); })
+        .and_then([&] { return checkAccessAndPool(plan, resolved, vp.physical_buffers_, access, checked); });
+    if (!r) return std::unexpected(r.error());
+    // Precompute static single-dense-external binding eligibility ONCE at decode
+    // so MetalSession::encodeChecked never re-validates static plan invariants.
+    if (plan.kernels.size() == 1 && plan.kernels[0].base == AddressBase::DenseView &&
+        vp.physical_buffers_.size() <= 31u) {
+      vp.external_dense_ok_ = std::ranges::all_of(plan.kernels[0].bindings, [&](const auto& b) {
+        const auto* arg = std::get_if<BufferArg>(&b.payload);
+        if (!arg) return true;
+        const auto& view = plan.views[arg->view_idx];
+        const auto& ra = resolved[view.alloc_idx];
+        const auto& root = allocs[ra.root_alloc_idx];
+        const auto* caller = std::get_if<CallerSupplied>(&root.backing);
+        const bool input = root.role == BufferRole::CallerInput && caller && !caller->typed_file &&
+                           arg->access == BindingAccess::ReadOnly;
+        const bool output = root.role == BufferRole::CallerOutput &&
+                            std::holds_alternative<ZeroInit>(root.backing) &&
+                            arg->access == BindingAccess::WriteOnly;
+        return (input || output) && !view.byte_offset && (!ra.is_alias || ra.phys_byte_offset == 0) &&
+               wholeView(view, allocs[view.alloc_idx]);
+      });
     }
-    for (auto* g : {&k.grid_x, &k.grid_y, &k.grid_z}) {
-      const auto tag = d.byte();
-      if (tag == 2) {
-        g->extent = d.n();
-        if (*g->extent >= n_extents) return bad("invalid grid extent", k.id);
-      } else if (tag != 1) return bad("unknown grid rule", k.id);
-      g->value = d.size();
-      if (tag == 2 && !g->value) return bad("zero grid divisor", k.id, ErrorRule::InvalidDivisor);
-    }
-    k.tg_x = d.n(); k.tg_y = d.n(); k.tg_z = d.n();
-    if (!k.tg_x || !k.tg_y || !k.tg_z) return bad("zero team", k.id, ErrorRule::ZeroBlockDim);
-    auto fits = [&](const GridAxisRule& g, uint32_t team) {
-      return groups(g, g.extent ? plan.laws[*g.extent].maximum : 0) <= UINT32_MAX / team;
-    };
-    if (!metal && (k.tg_z > 64 || uint64_t{k.tg_x} * k.tg_y > 1024u / k.tg_z ||
-        groups(k.grid_y, k.grid_y.extent ? plan.laws[*k.grid_y.extent].maximum : 0) > 65535u ||
-        groups(k.grid_z, k.grid_z.extent ? plan.laws[*k.grid_z.extent].maximum : 0) > 65535u))
-      return bad("PTX block or grid limit exceeded", k.id, ErrorRule::ThreadgroupExceeded);
-    if (!fits(k.grid_x, k.tg_x) || !fits(k.grid_y, k.tg_y) || !fits(k.grid_z, k.tg_z))
-      return bad("grid overflow", k.id, ErrorRule::OverflowExtent);
-    for (auto p : params[k.program]) {
-      KernelBinding arg;
-      arg.slot = static_cast<uint32_t>(k.bindings.size());
-      if (p.kind == 1) {
-        const auto ref = d.n();
-        if (ref >= n_views) return bad("invalid view binding", k.id, ErrorRule::BindingConflict);
-        const auto& view = plan.views[ref];
-        if (mode == 2 && !view.dense())
-          return bad("session requires contiguous row-major storage", view.id, ErrorRule::InvalidLayout);
-        if ((p.access & 2) && !(view.access & 2))
-          return bad("write on read-only view", view.id, ErrorRule::ReadOnlyWriteViolation);
-        if (p.type - 1 != static_cast<int>(view.dtype) || (p.access & view.access) != p.access ||
-            p.alignment > allocs[view.alloc_idx].alignment || vp.bindingOffset(k, ref) % p.alignment)
-          return bad("view and parameter disagree", view.id, ErrorRule::BindingConflict);
-        access[ref] |= p.access;
-        arg.payload = BufferArg{ref, static_cast<BindingAccess>(p.access - 1)};
-      } else if (p.kind == 2) {
-        const auto bits = d.q();
-        if (p.alignment == 4 && bits > UINT32_MAX) return bad("unused high scalar bits", k.id);
-        const auto lo = static_cast<uint32_t>(bits);
-        if (p.type == 1) arg.payload = ScalarConstArg{std::bit_cast<float>(lo)};
-        if (p.type == 5) arg.payload = ScalarConstArg{std::bit_cast<int64_t>(bits)};
-        if (p.type == 8) arg.payload = ScalarConstArg{lo};
-        if (p.type == 9) arg.payload = ScalarConstArg{bits};
-      } else {
-        const auto idx = d.n();
-        if (idx >= n_extents || (p.type == 8 && plan.laws[idx].maximum > UINT32_MAX))
-          return bad("invalid extent binding", k.id);
-        arg.payload = ScalarExtentArg{idx, p.type == 8 ? ScalarKind::U32 : p.type == 9 ? ScalarKind::U64 : ScalarKind::I64};
-      }
-      k.bindings.push_back(std::move(arg));
-    }
-    if (k.base == AddressBase::IndexedStorage) {
-      std::optional<uint64_t> rows;
-      if (n_extents) return bad("indexed launch cannot import extents", k.id, ErrorRule::BindingConflict);
-      for (const auto& b : k.bindings) {
-        if (const auto* arg = std::get_if<BufferArg>(&b.payload)) {
-          const auto& x = plan.views[arg->view_idx];
-          const auto& allocation = allocs[x.alloc_idx];
-          if (arg->access == BindingAccess::ReadOnly && !rows && !x.transposed &&
-              (allocation.role == BufferRole::CallerInput || allocation.role == BufferRole::ReadOnlyWeight))
-            continue;
-          if (arg->access != BindingAccess::WriteOnly || allocation.role != BufferRole::CallerOutput ||
-              indexed_output[x.alloc_idx] || (rows && *rows != x.rows) || !whole(x))
-            return bad("indexed output binding", k.id, ErrorRule::BindingConflict);
-          indexed_output[x.alloc_idx] = true;
-          rows = x.rows;
-        } else {
-          const auto* cst = std::get_if<ScalarConstArg>(&b.payload);
-          const auto* n = cst ? std::get_if<int64_t>(&cst->value) : nullptr;
-          if (!n || &b != &k.bindings.back() || !rows || *n != static_cast<int64_t>(*rows))
-            return bad("indexed row count mismatch", k.id, ErrorRule::BindingConflict);
-        }
-      }
-      if (!rows) return bad("missing indexed result", k.id, ErrorRule::BindingConflict);
-    }
-    if (!d.ok || d.byte() != 1) return bad("invalid dispatch completion", k.id);
+    vp.buildLookupTables();
+    return vp;
   }
-  if (!d.done() || std::ranges::find(used, false) != used.end() || (!n_kernels && n_extents))
-    return bad("dispatch framing or unused program");
-  for (const auto& x : allocs) {
-    if (n_kernels && x.byte_size && isReadOnlyRole(x.role) &&
-        std::holds_alternative<ZeroInit>(x.backing)) return bad("missing backing for nonempty input", x.id);
-    if (!n_kernels && !std::holds_alternative<ZeroInit>(x.backing)) return bad("empty plan must not request payloads", x.id);
-  }
-
-  std::vector<bool> exported(n_allocs, false), checked(n_allocs, false);
-  std::optional<ViewIdx> prev;
-  for (auto count = e.count(5); count; --count) {
-    const auto idx = e.n();
-    if (idx >= n_views || e.byte() != 1 || (prev && idx <= *prev))
-      return bad("duplicate, unordered or invalid export");
-    prev = idx;
-    const auto& x = plan.views[idx];
-    const auto id = x.alloc_idx;
-    if (allocs[id].role != BufferRole::CallerOutput || exported[id] || !(x.access & 2) ||
-        !whole(x) || (allocs[id].byte_size && !(access[idx] & 2)))
-      return bad("invalid or unwritten output", x.id);
-    exported[id] = true;
-  }
-  if (!prev) return bad("missing output export");
-  for (AllocIdx i = 0; i < n_allocs; ++i)
-    if (allocs[i].role == BufferRole::CallerOutput && !exported[i]) return bad("missing export", allocs[i].id);
-  for (auto count = e.count(13); count; --count) {
-    const auto tag = e.byte();
-    const auto idx = e.n();
-    const auto limit = e.size();
-    if (!e.ok || idx >= n_views || !tag || tag > 2) return bad("invalid index obligation");
-    const auto& x = plan.views[idx];
-    const auto id = x.alloc_idx;
-    if (x.dtype != DType::I64 || !whole(x) || x.access != 1 || checked[id] ||
-        !std::holds_alternative<CallerSupplied>(allocs[id].backing))
-      return bad("invalid index slot", x.id);
-    checked[id] = true;
-    plan.checks.push_back({id, tag == 1, limit});
-  }
-  if (!e.done()) return bad("export framing");
-
-  std::optional<PlanError> pool_err;
-  if (!checkAccessAndPool(plan, resolved, vp.physical_buffers_, access, checked, pool_err))
-    return std::unexpected(*pool_err);
-  auto& pools = vp.physical_buffers_;
-  // Precompute static single-dense-external binding eligibility ONCE at decode
-  // so MetalSession::encodeChecked never re-validates static plan invariants.
-  if (n_kernels == 1 && plan.kernels[0].base == AddressBase::DenseView && pools.size() <= 31u) {
-    bool ok = true;
-    for (const auto& b : plan.kernels[0].bindings) {
-      const auto* arg = std::get_if<BufferArg>(&b.payload);
-      if (!arg) continue;
-      const auto& view = plan.views[arg->view_idx];
-      const auto& ra = resolved[view.alloc_idx];
-      const auto& root = allocs[ra.root_alloc_idx];
-      const auto* caller = std::get_if<CallerSupplied>(&root.backing);
-      const bool input = root.role == BufferRole::CallerInput && caller && !caller->typed_file &&
-                         arg->access == BindingAccess::ReadOnly;
-      const bool output = root.role == BufferRole::CallerOutput &&
-                          std::holds_alternative<ZeroInit>(root.backing) &&
-                          arg->access == BindingAccess::WriteOnly;
-      if ((!input && !output) || view.byte_offset || (ra.is_alias && ra.phys_byte_offset != 0) ||
-          !whole(view)) { ok = false; break; }
-    }
-    vp.external_dense_ok_ = ok;
-  }
-  vp.buildLookupTables();
-  return vp;
-}
 };
 
 std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
