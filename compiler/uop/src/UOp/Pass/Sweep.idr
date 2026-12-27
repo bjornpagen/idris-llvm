@@ -814,7 +814,7 @@ data Rule : (0 place : Maybe LayoutTable) -> (0 at : Phase) -> (0 plain : List N
   RSeq : (0 first : Rule place p plain f mid g1) ->
          (0 second : Rule place p plain mid h g2) ->
          Rule place p plain f h (GChain g1 g2)
-  Head : {0 args : List BlockArg} -> (0 params : args = [MkBlockArg x TBool a, MkBlockArg y TBool b]) ->
+  Head : {0 a, b : OwnershipMode} -> {0 args : List BlockArg} -> (0 params : args = [MkBlockArg x TBool a, MkBlockArg y TBool b]) ->
          (0 apart : Data.List.nub [x,y,u,v,t] = [x,y,u,v,t]) -> (0 storage : elem sid plain = True) ->
          (0 box : readNode u (TSum sid) r [x,y] (InstCon sid cid FreshCell) = Right con) ->
          (0 read : readNode v TBool r [u] (InstField sid cid 0) = Right field) ->
@@ -940,7 +940,7 @@ project plain (MkFnGraph fn name TBool r [con,field,ret]
             rewrite bEq in rewrite rEq in rewrite gEq in headSteps sid cid r x y u v t
       in Used (MkFnGraph fn name TBool r [(mkTermNode t r [x] InstReturn).node]
                 [MkRegionNode r Nothing RgnFnBody [MkBlockArg x TBool a,MkBlockArg y TBool b] [] [] t])
-              (Head {fn} {name} Refl apart ok box read give
+              (Head {fn} {name} {a} {b} Refl apart ok box read give
                     (cong (.nodeId) bEq) (cong (.nodeId) rEq) (cong (.nodeId) gEq) steps)
 project _ _ = Nothing
 
