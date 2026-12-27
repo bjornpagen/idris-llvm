@@ -111,8 +111,8 @@ claimUnique ok seen locals (x :: xs) =
     then claimUnique ok (SS.insert x seen) (SS.insert x locals) xs
     else Nothing
 
-shardDirectCallees : List FnGraph -> List FnId
-shardDirectCallees = concatMap (\g => catMaybes (map (\nd => map (.callee) (directCall nd)) g.nodes))
+fnDirectCallees : FnGraph -> List FnId
+fnDirectCallees g = foldl (\cs, nd => maybe cs (\c => c.callee :: cs) (directCall nd)) [] g.nodes
 
 releaseGroupShapeOk : ReleaseGroup -> Bool
 releaseGroupShapeOk g = any (.releasesFields) g.members && case (g.releaseKind, g.members) of
@@ -157,11 +157,10 @@ shardPlanValid m lays units =
       case (claimUnique (\x => SS.contains x modIds) seen SS.empty (map (.fnId) sh.fnEntries),
             claimReleaseSums layIds relSeen sh.releases) of
         (Just (seen', locals), Just relSeen') =>
-          let needSet  = SS.fromList (filter (\c => not (SS.contains c locals)) (shardDirectCallees sh.fnEntries))
+          let needSet  = SS.fromList (filter (\c => not (SS.contains c locals)) (concatMap fnDirectCallees sh.fnEntries))
               needList = Prelude.toList needSet
           in sh.shardIdx == idx && roleOk idx totalCount sh.role
-               && not (sh.role == ShardMultiLeaf && isNil sh.fnEntries && isNil sh.releases)
-               && not (sh.role == ShardMultiLeaf && any (isPinnedFn rootSet) sh.fnEntries)
+               && not (sh.role == ShardMultiLeaf && ((isNil sh.fnEntries && isNil sh.releases) || any (isPinnedFn rootSet) sh.fnEntries))
                && all (\c => SS.contains c modIds) needList
                && maybe False (\(_, declared) => all (\c => SS.contains c declared) needList)
                     (claimUnique (\c => SS.contains c needSet) locals SS.empty sh.externCallees)
@@ -187,9 +186,7 @@ record FnRow where
   callees : List FnId
 
 fnRow : SortedSet FnId -> FnGraph -> FnRow
-fnRow rootSet g =
-  let callees = foldl (\cs, nd => maybe cs (\c => c.callee :: cs) (directCall nd)) (the (List FnId) []) g.nodes
-  in MkFnRow (S (length g.regions) + length g.nodes) (isPinnedFn rootSet g) callees
+fnRow rootSet g = MkFnRow (S (length g.regions) + length g.nodes) (isPinnedFn rootSet g) (fnDirectCallees g)
 
 markAll : Bound Functions -> STSet FnId s -> (rem : Nat) -> (stk : List (FnId, Bool)) ->
           List FnId -> ST s (Either ShardError (Subset (Nat, List (FnId, Bool))

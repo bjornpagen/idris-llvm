@@ -151,12 +151,14 @@ observed _ _ _ = False
 issue : String -> IO Bool
 issue msg = fPutStrLn stderr ("wasm-library: " ++ msg) $> False
 
+allM : (a -> IO Bool) -> List a -> IO Bool
+allM _ [] = pure True
+allM f (x :: xs) = do
+  True <- f x | False => pure False
+  allM f xs
+
 send : File -> List Call -> IO Bool
-send f [] = pure True
-send f (c :: cs) = do
-  Right () <- fPutStrLn f (fastConcat (show c.method :: " " :: c.payload))
-    | Left err => issue (show err)
-  send f cs
+send f = allM (\c => fPutStrLn f (fastConcat (show c.method :: " " :: c.payload)) >>= either (issue . show) (const (pure True)))
 
 verify : File -> Protocol -> Nat -> List Call -> IO Bool
 verify f mode i [] = do
@@ -220,10 +222,9 @@ library d name extra mode calls = do
   sent <- send stream calls
   closeFile stream
   True <- pure sent | False => pure False
-  let flags = case mode of
-        Invoke => []
-        Lifecycle => ["lifecycle"]
-  Right result <- execute d (["node", d.fixture ++ "/check.mjs"] ++ flags)
+  Right result <- execute d (case mode of
+                    Invoke    => ["node", d.fixture ++ "/check.mjs"]
+                    Lifecycle => ["node", d.fixture ++ "/check.mjs", "lifecycle"])
     | Left e => issue (snd (report e))
   0 <- pure result.status | _ => issue !(text result.errors)
   Right answers <- openFile result.output Read | Left e => issue (show e)
@@ -270,12 +271,6 @@ rejectStandalone d = do
   if res.status == 2 && isInfixOf "supply the Idris source and --replay-request" msg
     then pure True else issue ("expected standalone refusal: " ++ msg)
 
-allM : (a -> IO Bool) -> List a -> IO Bool
-allM _ [] = pure True
-allM f (x :: xs) = do
-  True <- f x | False => pure False
-  allM f xs
-
 rejectReplay : Driver -> ReplayMode -> List String -> List Bits8 -> String -> List Bits8 -> IO Bool
 rejectReplay d mode srcArgs beforeWasm reqName contents = do
   Just out <- prepareOut d mode (Just beforeWasm) | Nothing => pure False
@@ -297,6 +292,17 @@ checkPositiveReplay d mode srcArgs reqName = do
   if res.status == 0 && !(exists out) then pure True
     else issue ("expected positive replay for " ++ reqName ++ ": " ++ !(diagnostic res))
 
+truncAndPad : List Bits8 -> List (List Bits8)
+truncAndPad bs = [take (minus (length bs) 1) bs, bs ++ [0]]
+
+checkReplaySuite : Driver -> List String -> List Bits8 -> String -> String ->
+                   List (List String, List Bits8) -> IO Bool
+checkReplaySuite d okArgs beforeWasm okReq badReq badCases = do
+  True <- allM (\(m, (args, bs)) => rejectReplay d m args beforeWasm badReq bs)
+            [(m, c) | m <- [Cold, Warm], c <- badCases]
+    | False => pure False
+  allM (\m => checkPositiveReplay d m okArgs okReq) [Cold, Warm]
+
 checkSecondChunk : Driver -> IO Bool
 checkSecondChunk d = do
   let bigSrc = d.tmp ++ "/BigChunk.idr"
@@ -311,13 +317,8 @@ checkSecondChunk d = do
   bigImg <- bytes (d.tmp ++ "/big.uir")
   True <- pure (length bigImg > 65536) | False => issue "BigChunk request did not exceed 65536 bytes"
   bigWasm <- bytes (d.tmp ++ "/library.wasm")
-  True <- allM (\m => checkPositiveReplay d m bigArgs "big.uir") [Cold, Warm] | False => pure False
-  let mutated = [ flipByte 65536 bigImg
-                , flipByte (minus (length bigImg) 1) bigImg
-                , take (minus (length bigImg) 1) bigImg
-                , bigImg ++ [0] ]
-  allM (\(m, bs) => rejectReplay d m bigArgs bigWasm "big-bad.uir" bs)
-    [(m, bs) | m <- [Cold, Warm], bs <- mutated]
+  let bads = map (bigArgs,) (flipByte 65536 bigImg :: flipByte (minus (length bigImg) 1) bigImg :: truncAndPad bigImg)
+  checkReplaySuite d bigArgs bigWasm "big.uir" "big-bad.uir" bads
 
 envelope : Driver -> List String -> IO Bool
 envelope d admitArgs = do
@@ -332,17 +333,9 @@ envelope d admitArgs = do
   let end = start + length section
       nestedArgs = libArgs d (d.fixture ++ "/Nested.idr")
       (before, _ :: after) = splitAt (minus end 4) image | _ => issue "missing reply"
-      badCases = [ (admitArgs, drop end image)
-                 , (admitArgs, take start image)
-                 , (admitArgs, take (minus (length image) 1) image)
-                 , (admitArgs, image ++ [0])
-                 , (admitArgs, flipByte 8 image)
-                 , (admitArgs, before ++ 3 :: after)
-                 , (nestedArgs, image) ]
-  True <- allM (\(m, (args, bs)) => rejectReplay d m args beforeWasm "bad.uir" bs)
-            [(m, c) | m <- [Cold, Warm], c <- badCases]
-    | False => pure False
-  True <- allM (\m => checkPositiveReplay d m admitArgs "library.uir") [Cold, Warm]
+      badCases = map (admitArgs,) (drop end image :: take start image :: flipByte 8 image :: (before ++ 3 :: after) :: truncAndPad image)
+                   ++ [(nestedArgs, image)]
+  True <- checkReplaySuite d admitArgs beforeWasm "library.uir" "bad.uir" badCases
     | False => pure False
   checkSecondChunk d
 

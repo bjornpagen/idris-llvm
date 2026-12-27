@@ -39,11 +39,6 @@ subLtSub (S _) Z     (S _) _            lt = absurd lt
 subLtSub (S a) (S b) (S c) (LTESucc ca) (LTESucc lt) = subLtSub a b c ca lt
 
 public export
-0 ltRightOfSplit : (idx, mid, sp : Nat) -> LTE mid idx -> LT idx sp ->
-                   LT (minus idx mid) (minus sp mid)
-ltRightOfSplit idx mid sp le lt = subLtSub idx sp mid le lt
-
-public export
 0 ge2OfLtLt : (a, b, sp : Nat) -> LT a b -> LT b sp -> LTE 2 sp
 ge2OfLtLt _ _ _ (LTESucc _) (LTESucc (LTESucc _)) = LTESucc (LTESucc LTEZero)
 
@@ -112,17 +107,3 @@ workStepLt u' u r b' b dec =
   rewrite plusCommutative (twice u) (S r) in
   rewrite sym (plusAssociative (S r) (twice u) b) in
   LTESucc (plusLteMonotone reflexive dec)
-
-public export
-0 workFlipStepLt : (u', u, r, b' : Nat) -> (back : List a) ->
-                   length (reverse back) = S r ->
-                   LTE (twice u' + b') (twice u + 0) ->
-                   LT (twice u' + (r + b')) (twice u + (0 + length back))
-workFlipStepLt u' u r b' back revEq dec =
-  rewrite lenEq in
-  rewrite sym (plusZeroRightNeutral (S r)) in step
-  where
-    lenEq : length back = S r
-    lenEq = trans (sym (lengthRev back)) revEq
-    step : LT (twice u' + (r + b')) (twice u + (S r + 0))
-    step = workStepLt u' u r b' 0 dec

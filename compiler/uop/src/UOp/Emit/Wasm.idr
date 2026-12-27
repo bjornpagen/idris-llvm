@@ -215,30 +215,24 @@ array : String -> String -> List String -> String
 array name ty items = name ++ " = private constant [" ++ show (length items) ++ " x "
                    ++ ty ++ "] [" ++ fastJoinBy ", " items ++ "]"
 
-fieldWireBytes : Field -> Nat
-fieldWireBytes Empty                    = 0
-fieldWireBytes Bit                      = 1
-fieldWireBytes (Word w)                 = widthBits w `div` 8
-fieldWireBytes Real64                   = 8
-fieldWireBytes Text                     = 8
-fieldWireBytes Bytes                    = 8
-fieldWireBytes (Composite _ _ VarPtr)   = 8
-fieldWireBytes (Composite _ _ (VarTrunc w)) = w `div` 8
+fieldAbi : Field -> (Nat, LlvmTy, Nat, String)
+fieldAbi Empty                          = (0, lI8, 0, "null")
+fieldAbi Bit                            = (1, lI1, 1, "null")
+fieldAbi (Word w)                       = (widthBits w `div` 8, LInt (widthBits w), 0, "null")
+fieldAbi Real64                         = (8, lF64, 0, "null")
+fieldAbi Text                           = (8, lPtr, 2, "null")
+fieldAbi Bytes                          = (8, lPtr, 4, "null")
+fieldAbi (Composite sid _ VarPtr)       = (8, lPtr, 3, shapeRef sid)
+fieldAbi (Composite sid _ (VarTrunc w)) = (w `div` 8, LInt w, 3, shapeRef sid)
 
 slotSpec : ModCtx s -> String -> CtorLayout -> (Nat, WireShape) -> Either CompileError (String, Field)
 slotSpec ctx fn cl (i, shape) = do
   Just slot <- pure (findLogicalField i cl) | _ => refuse fn RefMissingCtorField
   f <- checkField ctx fn shape slot.ty
-  True <- pure (slot.byteSize == fieldWireBytes f) | False => refuse fn RefInconsistentShape
-  let (kind, ref) = case f of
-        Empty             => (0, "null")
-        Bit               => (1, "null")
-        Word _            => (0, "null")
-        Real64            => (0, "null")
-        Text              => (2, "null")
-        Bytes             => (4, "null")
-        Composite sid _ _ => (3, shapeRef sid)
-  pure (descriptor "%idris_slot" slot.byteOffset slot.byteSize kind ref, f)
+  case fieldAbi f of
+    (wireBytes, _, kind, ref) => do
+      True <- pure (slot.byteSize == wireBytes) | False => refuse fn RefInconsistentShape
+      pure (descriptor "%idris_slot" slot.byteOffset slot.byteSize kind ref, f)
 
 ctorSpec : ModCtx s -> SumLayoutInfo -> (CtorLayout, List WireShape) ->
            Either CompileError (String, String, List Field)
@@ -342,25 +336,17 @@ splitPair sp (Access rec) s sIn prevSid prevShape idx idxIn sid shape neq =
                   MkSplitRes lNext stepL =>
                     MkSplitRes (Split mid mGe1 mLt lNext AllUnseen) (splitStepLeft mid sp _ mLt stepL)
               (IsLt sL, NotLt idxR) =>
-                let 0 idxInR : LT (minus idx mid) (minus sp mid)
-                    idxInR = ltRightOfSplit idx mid sp idxR idxIn
-                in MkSplitRes (Split mid mGe1 mLt (OneSeen s sL prevSid prevShape) (OneSeen (minus idx mid) idxInR sid shape))
-                              (splitClaimStep mid sp mGe1 mLt)
+                MkSplitRes (Split mid mGe1 mLt (OneSeen s sL prevSid prevShape) (OneSeen (minus idx mid) (subLtSub idx sp mid idxR idxIn) sid shape))
+                           (splitClaimStep mid sp mGe1 mLt)
               (NotLt sR, IsLt idxL) =>
-                let 0 sInR : LT (minus s mid) (minus sp mid)
-                    sInR = ltRightOfSplit s mid sp sR sIn
-                in MkSplitRes (Split mid mGe1 mLt (OneSeen idx idxL sid shape) (OneSeen (minus s mid) sInR prevSid prevShape))
-                              (splitClaimStep mid sp mGe1 mLt)
+                MkSplitRes (Split mid mGe1 mLt (OneSeen idx idxL sid shape) (OneSeen (minus s mid) (subLtSub s sp mid sR sIn) prevSid prevShape))
+                           (splitClaimStep mid sp mGe1 mLt)
               (NotLt sR, NotLt idxR) =>
-                let 0 sInR : LT (minus s mid) (minus sp mid)
-                    sInR = ltRightOfSplit s mid sp sR sIn
-                    0 idxInR : LT (minus idx mid) (minus sp mid)
-                    idxInR = ltRightOfSplit idx mid sp idxR idxIn
-                    0 rNeq : Either (LT (minus idx mid) (minus s mid)) (LT (minus s mid) (minus idx mid))
+                let 0 rNeq : Either (LT (minus idx mid) (minus s mid)) (LT (minus s mid) (minus idx mid))
                     rNeq = case neq of
                       Left lt  => Left (subLtSub idx s mid idxR lt)
                       Right lt => Right (subLtSub s idx mid sR lt)
-                in case splitPair (minus sp mid) (rec (minus sp mid) rLt) (minus s mid) sInR prevSid prevShape (minus idx mid) idxInR sid shape rNeq of
+                in case splitPair (minus sp mid) (rec (minus sp mid) rLt) (minus s mid) (subLtSub s sp mid sR sIn) prevSid prevShape (minus idx mid) (subLtSub idx sp mid idxR idxIn) sid shape rNeq of
                      MkSplitRes rNext stepR =>
                        MkSplitRes (Split mid mGe1 mLt AllUnseen rNext) (splitStepRight mid sp _ mLt stepR)
 
@@ -371,14 +357,13 @@ claimSlot : (sp : Nat) -> SlotMap sp unseen ->
 claimSlot sp AllUnseen idx idxIn sid shape =
   Claimed (OneSeen idx idxIn sid shape) (minusOneSucc sp (transitive (LTESucc LTEZero) idxIn))
 claimSlot sp (OneSeen s sIn prevSid prevShape) idx idxIn sid shape =
-  case cmpLt idx s of
-    IsLt idxLtS =>
-      case splitPair sp (sizeAccessible sp) s sIn prevSid prevShape idx idxIn sid shape (Left idxLtS) of
+  let doSplit : (0 neq : Either (LT idx s) (LT s idx)) -> ClaimRes sp (minus sp 1)
+      doSplit neq = case splitPair sp (sizeAccessible sp) s sIn prevSid prevShape idx idxIn sid shape neq of
         MkSplitRes next step => Claimed next step
+  in case cmpLt idx s of
+    IsLt idxLtS => doSplit (Left idxLtS)
     NotLt _ => case cmpLt s idx of
-      IsLt sLtIdx =>
-        case splitPair sp (sizeAccessible sp) s sIn prevSid prevShape idx idxIn sid shape (Right sLtIdx) of
-          MkSplitRes next step => Claimed next step
+      IsLt sLtIdx => doSplit (Right sLtIdx)
       NotLt _ =>
         if prevSid == sid && eqWireShape prevShape shape
           then Matched
@@ -390,12 +375,10 @@ claimSlot sp (Split {lu} {ru} leftSpan lGe1 lLt l r) idx idxIn sid shape =
       Matched             => Matched
       Refused why         => Refused why
     NotLt idxR =>
-      let 0 idxInR : LT (minus idx leftSpan) (minus sp leftSpan)
-          idxInR = ltRightOfSplit idx leftSpan sp idxR idxIn
-      in case claimSlot (minus sp leftSpan) r (minus idx leftSpan) idxInR sid shape of
-           Claimed rNext stepR => Claimed (Split leftSpan lGe1 lLt l rNext) (trans (plusSuccRightSucc lu _) (cong (lu +) stepR))
-           Matched             => Matched
-           Refused why         => Refused why
+      case claimSlot (minus sp leftSpan) r (minus idx leftSpan) (subLtSub idx sp leftSpan idxR idxIn) sid shape of
+        Claimed rNext stepR => Claimed (Split leftSpan lGe1 lLt l rNext) (trans (plusSuccRightSucc lu _) (cong (lu +) stepR))
+        Matched             => Matched
+        Refused why         => Refused why
 
 -- Descriptor walk over the bounded `LayoutTable` slot domain using a single
 -- `SortedMap` definition index, O(1) `sumPosition`/`bySlot`, a two-list FIFO
@@ -435,33 +418,32 @@ descriptors ctx defs fs = do
           Right (MkDiscoverRes slots'' back'' (transitive decRest (workClaimLte _ _ (length back) step)))
     discover slots back (_ :: rest) = discover slots back rest
 
+    data PopRes : (0 qLen : Nat) -> Type where
+      PopEmpty : PopRes qLen
+      Popped   : SumLayoutInfo -> WireShape -> (rest, qBack : List PendingSlot) ->
+                 (0 eq : S (length rest + length qBack) = qLen) -> PopRes qLen
+
+    popQueue : (front, back : List PendingSlot) -> PopRes (length front + length back)
+    popQueue (MkPendingSlot si sh :: rest) back = Popped si sh rest back Refl
+    popQueue [] back with (reverse back) proof revEq
+      _ | [] = PopEmpty
+      _ | (MkPendingSlot si sh :: rest) =
+        Popped si sh rest []
+          (trans (cong S (plusZeroRightNeutral (length rest)))
+                 (trans (sym (cong length revEq)) (lengthRev back)))
+
     go : SortedMap String WireDef ->
          SlotMap ctx.layouts.sumCount unseen ->
-         (front : List PendingSlot) ->
-         (back : List PendingSlot) ->
+         (front, back : List PendingSlot) ->
          (0 acc : SizeAccessible (twice unseen + (length front + length back))) ->
          Either CompileError (List String)
-    go defIdx slots (MkPendingSlot si shape :: rest) back (Access rec) =
-      stepQueue defIdx slots si shape rest back _ rec (\_, _, dec => workStepLt _ _ (length rest) _ (length back) dec)
-    go defIdx slots [] back (Access rec) with (reverse back) proof revEq
-      _ | [] = Right []
-      _ | (MkPendingSlot si shape :: rest) =
-        stepQueue defIdx slots si shape rest [] _ rec (\_, _, dec => workFlipStepLt _ _ (length rest) _ back (cong length revEq) dec)
-
-    stepQueue : SortedMap String WireDef ->
-                SlotMap ctx.layouts.sumCount unseen ->
-                SumLayoutInfo -> WireShape ->
-                (rest, qBack : List PendingSlot) ->
-                (0 prevTot : Nat) ->
-                (0 rec : (y : Nat) -> LT y prevTot -> SizeAccessible y) ->
-                (0 bound : (0 u', b' : Nat) ->
-                           LTE (twice u' + b') (twice unseen + length qBack) ->
-                           LT (twice u' + (length rest + b')) prevTot) ->
-                Either CompileError (List String)
-    stepQueue di sl si sh rest qb _ rec bound = do
-      (txt, moreFields) <- sumSpec ctx di si sh
-      MkDiscoverRes sl' qb' dec <- discover sl qb moreFields
-      (txt ::) <$> go di sl' rest qb' (rec _ (bound _ _ dec))
+    go defIdx slots front back (Access rec) = case popQueue front back of
+      PopEmpty => Right []
+      Popped si shape rest qBack lenEq => do
+        (txt, moreFields) <- sumSpec ctx defIdx si shape
+        MkDiscoverRes sl' qb' dec <- discover slots qBack moreFields
+        (txt ::) <$> go defIdx sl' rest qb'
+          (rec _ (rewrite sym lenEq in workStepLt _ _ (length rest) (length qb') (length qBack) dec))
 
 callWasm : EmitCtx s -> RtSym -> List LlvmVal -> ST s LlvmVal
 callWasm ctx sym args = declRtSym ctx.mod sym >>= \fn => emitRuntime ctx fn args
@@ -492,20 +474,11 @@ writeAnswer ctx val (Composite sid _ abi) = do
     VarTrunc _ => emitCastInst ctx "zext" val lI64
   callWasm ctx RtWasmWriteVariant [mkConst lPtr (shapeRef sid), bits]
 
-fieldLlvmTy : Field -> LlvmTy
-fieldLlvmTy Empty                     = lI8
-fieldLlvmTy Bit                       = lI1
-fieldLlvmTy (Word w)                  = LInt (widthBits w)
-fieldLlvmTy Real64                    = lF64
-fieldLlvmTy Text                      = lPtr
-fieldLlvmTy Bytes                     = lPtr
-fieldLlvmTy (Composite _ _ VarPtr)     = lPtr
-fieldLlvmTy (Composite _ _ (VarTrunc w)) = LInt w
-
 emitArmReply : EmitCtx s -> LlvmVal -> Arm -> ST s LlvmVal
 emitArmReply ctx cell a = case a.slot.byteSize of
   Z   => writeAnswer ctx unitVal a.payload
-  S _ => loadInv ctx (fieldLlvmTy a.payload) cell a.slot.byteOffset (alignBytes a.slot.align) >>= \v => writeAnswer ctx v a.payload
+  S _ => case fieldAbi a.payload of
+    (_, ty, _, _) => loadInv ctx ty cell a.slot.byteOffset (alignBytes a.slot.align) >>= \v => writeAnswer ctx v a.payload
 
 invokeDecl : Nat -> ExternDecl
 invokeDecl idx = MkExternDecl (invokeName idx) (plainAbi lI32) [] "" True CCC
