@@ -1338,34 +1338,25 @@ conStepVal _ _ _ _ _ _ sid cid vs h
     _ | No no = void (no Refl)
     _ | Yes Refl = Refl
 
+0 inspectMaybe : (m : Maybe a) -> Either (m = Nothing) (x : a ** m = Just x)
+inspectMaybe Nothing  = Left Refl
+inspectMaybe (Just x) = Right (x ** Refl)
+
 export
 0 directConTagStep : (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
                      (conId, tagId, callId : UOpId) -> (r, r2 : RegionId) -> (xs : List UOpId) ->
                      (sid, cid : Nat) -> (vs : List Val) -> (h : Heap) ->
-                     let (vCell, hCell) = construct FreshCell (MkCtorTag sid cid) (map Whole vs) h
-                     in ( nextWith oracle prog self (mkStmtNode conId (TSum sid) r xs (InstCon sid cid FreshCell)).node vs h
-                            = Done (Right (vCell, hCell))
-                        , nextWith oracle prog self (mkStmtNode tagId (TInt W32 Unsigned) r2 [callId] InstTag).node
-                            [(TSum sid ** vCell)] hCell
-                            = Done (Right (word W32 Unsigned (cast cid), hCell)) )
+                     ( nextWith oracle prog self (mkStmtNode conId (TSum sid) r xs (InstCon sid cid FreshCell)).node vs h
+                         = Done (Right (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h))
+                     , nextWith oracle prog self (mkStmtNode tagId (TInt W32 Unsigned) r2 [callId] InstTag).node
+                         [(TSum sid ** fst (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h))]
+                         (snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h))
+                         = Done (Right (word W32 Unsigned (cast cid), snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h))) )
 directConTagStep oracle prog self conId tagId callId r r2 xs sid cid vs (MkHeap nx objs cafs frs tr am rc unc) =
-  let h = MkHeap nx objs cafs frs tr am rc unc
-  in go (UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) h) Refl
-  where
-    0 go : (m : Maybe (List Val)) ->
-           (0 plEq : UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frs tr am rc unc) = m) ->
-           let (vCell, hCell) = construct FreshCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frs tr am rc unc)
-           in ( nextWith oracle prog self (mkStmtNode conId (TSum sid) r xs (InstCon sid cid FreshCell)).node vs (MkHeap nx objs cafs frs tr am rc unc)
-                  = Done (Right (vCell, hCell))
-              , nextWith oracle prog self (mkStmtNode tagId (TInt W32 Unsigned) r2 [callId] InstTag).node
-                  [(TSum sid ** vCell)] hCell
-                  = Done (Right (word W32 Unsigned (cast cid), hCell)) )
-    go (Just _) plEq =
-      ( rewrite plEq in conStepVal oracle prog self conId r xs sid cid vs (MkHeap nx objs cafs frs tr am rc unc)
-      , rewrite plEq in Refl )
-    go Nothing plEq =
-      ( rewrite plEq in conStepVal oracle prog self conId r xs sid cid vs (MkHeap nx objs cafs frs tr am rc unc)
-      , rewrite plEq in rewrite equalNatSelf' nx in Refl )
+  ( conStepVal oracle prog self conId r xs sid cid vs (MkHeap nx objs cafs frs tr am rc unc)
+  , case inspectMaybe (UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frs tr am rc unc)) of
+      Left plEq => rewrite plEq in rewrite equalNatSelf' nx in Refl
+      Right (_ ** plEq) => rewrite plEq in Refl )
 
 export
 0 directConFieldStep : (oracle : HostOracle) -> (prog : List FnGraph) -> (self : FnGraph) ->
@@ -1373,31 +1364,23 @@ export
                        (sid, cid, idx : Nat) -> (fieldTy : Ty) -> (fv : Value fieldTy) ->
                        (vs : List Val) -> (h : Heap) ->
                        (0 hit : head' (drop idx vs) = Just (fieldTy ** fv)) ->
-                       let (vCell, hCell) = construct FreshCell (MkCtorTag sid cid) (map Whole vs) h
-                       in nextWith oracle prog self
-                            (mkStmtNode fldId fieldTy r2 [callId] (InstField sid cid idx) {result = Refl}).node
-                            [(TSum sid ** vCell)] hCell
-                          = Done (Right (fv, hCell))
-directConFieldStep oracle prog self fldId callId r2 sid cid idx fieldTy fv vs (MkHeap nx objs cafs frs tr am rc unc) hit =
-  go (UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frs tr am rc unc)) Refl
-  where
-    0 go : (m : Maybe (List Val)) ->
-           (0 plEq : UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frs tr am rc unc) = m) ->
-           let (vCell, hCell) = construct FreshCell (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frs tr am rc unc)
-           in nextWith oracle prog self
-                (mkStmtNode fldId fieldTy r2 [callId] (InstField sid cid idx) {result = Refl}).node
-                [(TSum sid ** vCell)] hCell
-              = Done (Right (fv, hCell))
-    go (Just ps) plEq =
-      rewrite plEq in
-      rewrite plainMapWhole (MkCtorTag sid cid) vs ps (MkHeap nx objs cafs frs tr am rc unc) plEq in
-      rewrite hit in
-      rewrite decEqTyRefl fieldTy in
-      Refl
-    go Nothing plEq =
+                       nextWith oracle prog self
+                         (mkStmtNode fldId fieldTy r2 [callId] (InstField sid cid idx) {result = Refl}).node
+                         [(TSum sid ** fst (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h))]
+                         (snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h))
+                       = Done (Right (fv, snd (construct FreshCell (MkCtorTag sid cid) (map Whole vs) h)))
+directConFieldStep _ _ _ _ _ _ sid cid idx fieldTy fv vs (MkHeap nx objs cafs frs tr am rc unc) hit =
+  case inspectMaybe (UOp.Eval.plain (MkCtorTag sid cid) (map Whole vs) (MkHeap nx objs cafs frs tr am rc unc)) of
+    Left plEq =>
       rewrite plEq in
       rewrite equalNatSelf' nx in
       rewrite headDropMapWhole idx vs (fieldTy ** fv) hit in
+      rewrite decEqTyRefl fieldTy in
+      Refl
+    Right (ps ** plEq) =>
+      rewrite plEq in
+      rewrite plainMapWhole (MkCtorTag sid cid) vs ps (MkHeap nx objs cafs frs tr am rc unc) plEq in
+      rewrite hit in
       rewrite decEqTyRefl fieldTy in
       Refl
 
