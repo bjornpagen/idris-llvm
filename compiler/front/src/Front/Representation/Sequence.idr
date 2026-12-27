@@ -58,8 +58,9 @@ settleUncheckedClosure f = do
   TCon 2 _ _ fl [] (Just [c0, c1]) _ <- pure tgd.definition | _ => pure ()
   True <- pure (not fl.external) | False => pure ()
   st <- get LSt
-  modDecls <- case st.worldEq of Refl => moduleDeclarations st.checkedWorld (producerModule tdecl)
-  let modNames = map (\(gd ** d) => declarationName d) modDecls
+  rawDecls <- moduleDeclarations st.checkedWorld (producerModule tdecl)
+  let modDecls = withWorldEq st {p = \w => List (gd : GlobalDef ** Declaration w gd)} rawDecls
+      modNames = map (\(gd ** d) => declarationName d) modDecls
   traverse_ (\nm => ignore (isProofTermTrusted (Ref EmptyFC Func nm))) (f :: c0 :: c1 :: listN :: modNames)
 
 ||| Discover and cache a `CertifiedSequence world fam` strictly via the sole
@@ -83,8 +84,8 @@ discoverSequenceCert raw = do
         Nothing => do
           settleUncheckedClosure f
           st1 <- get LSt
-          res <- case st1.worldEq of
-            Refl => sealSequenceRep st1.checkedWorld f
+          rawRes <- sealSequenceRep st1.checkedWorld f
+          let res = withWorldEq st1 {p = \w => Either RepReject (Maybe (CertifiedSequence w f))} rawRes
           case res of
             Right Nothing     => do
               update LSt { seqCache $= NameMap.insert f NoSeqRep }

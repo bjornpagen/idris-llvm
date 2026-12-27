@@ -564,13 +564,18 @@ public export
 data LSt : Type where
 
 public export
-record SourceCall (0 world : CheckedWorld) where
+record SourceCall (0 scWorld : CheckedWorld) where
   constructor OnFile
   callee : GlobalDef
-  origin : Declaration world callee
+  origin : Declaration scWorld callee
   registry : RustRegistry
-  0 catalog : Providers KnownFn world registry
+  0 catalog : Providers KnownFn scWorld registry
   selection : Maybe (Subset (Provider KnownFn) (Granted catalog origin))
+
+public export
+withWorldEq : {0 world : CheckedWorld} -> (st : LowerState world) ->
+              {0 p : CheckedWorld -> Type} -> p st.checkedWorld -> p world
+withWorldEq st x = replace {p} st.worldEq x
 
 export
 resolveDeclW : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
@@ -578,7 +583,8 @@ resolveDeclW : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
                Name -> Core (Maybe (gd : GlobalDef ** Declaration world gd))
 resolveDeclW nm = do
   st <- get LSt
-  case st.worldEq of Refl => resolveDeclaration st.checkedWorld nm
+  res <- resolveDeclaration st.checkedWorld nm
+  pure (withWorldEq st {p = \w => Maybe (gd : GlobalDef ** Declaration w gd)} res)
 
 export
 resolveBindW : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
@@ -586,12 +592,14 @@ resolveBindW : {0 world : CheckedWorld} -> {auto c : Ref Ctxt Defs} ->
                Name -> Core (Maybe (Either (n : Nat ** PrimFn n) (gd : GlobalDef ** Declaration world gd)))
 resolveBindW nm = do
   st <- get LSt
-  case st.worldEq of Refl => resolveBinding st.checkedWorld nm
+  res <- resolveBinding st.checkedWorld nm
+  pure (withWorldEq st {p = \w => Maybe (Either (n : Nat ** PrimFn n) (gd : GlobalDef ** Declaration w gd))} res)
 
 export
 resolveCall : {0 world : CheckedWorld} -> LowerState world -> Name -> Core (Maybe (Either (n : Nat ** PrimFn n) (SourceCall world)))
 resolveCall st name = do
-  Just (Right (gd ** d)) <- (case st.worldEq of Refl => resolveBinding st.checkedWorld name)
+  raw <- resolveBinding st.checkedWorld name
+  Just (Right (gd ** d)) <- pure (withWorldEq st {p = \w => Maybe (Either (n : Nat ** PrimFn n) (gd : GlobalDef ** Declaration w gd))} raw)
     | Just (Left op) => pure (Just (Left op))
     | Nothing => pure Nothing
   pure (Just (Right (OnFile gd d st.rustImports st.providers (provider st.providers gd d))))
@@ -642,30 +650,30 @@ LowerM {world} a = {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
 
 ||| Callback interface breaking circularity across `Hooks`, `Case`, `Expr`, and `Lower`.
 public export
-record LowerCallbacks (0 world : CheckedWorld) where
+record LowerCallbacks (0 cbWorld : CheckedWorld) where
   constructor MkCallbacks
-  cbEnsureFn    : {0 vs : Scope} -> FC -> SourceCall world -> Params -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
-  cbEnsureFnIO  : {0 vs : Scope} -> FC -> SourceCall world -> Params -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
+  cbEnsureFn    : {0 vs : Scope} -> FC -> SourceCall cbWorld -> Params -> LocalEnv vs -> List (Term vs) -> LowerM {world = cbWorld} FnInfo
+  cbEnsureFnIO  : {0 vs : Scope} -> FC -> SourceCall cbWorld -> Params -> LocalEnv vs -> List (Term vs) -> LowerM {world = cbWorld} FnInfo
   cbLowerExpr   : {0 vars : Scope} -> FC -> (env : LocalEnv vars) -> (tm : Term vars) -> (ty : Ty) ->
                   (b0 : FnBuilder) ->
-                  LowerM (res : (UOpId, FnBuilder) ** LoweredTerm world env (TargetReturn ty) tm b0 DestExpr res)
+                  LowerM {world = cbWorld} (res : (UOpId, FnBuilder) ** LoweredTerm cbWorld env (TargetReturn ty) tm b0 DestExpr res)
   cbLowerTail   : {0 vars : Scope} -> FC -> (env : LocalEnv vars) -> (tm : Term vars) ->
                   (tgt : LowerTarget) -> (b0 : FnBuilder) ->
-                  LowerM (end : RegionEnd ** LoweredTerm world env tgt tm b0 DestTail end)
+                  LowerM {world = cbWorld} (end : RegionEnd ** LoweredTerm cbWorld env tgt tm b0 DestTail end)
   cbLowerExecIO : {0 vars : Scope} -> FC -> (env : LocalEnv vars) -> (tm : Term vars) -> (ty : Ty) ->
                   (b0 : FnBuilder) ->
-                  LowerM (res : (UOpId, FnBuilder) ** LoweredTerm world env (TargetIOReturn ty) tm b0 DestExpr res)
-  cbLowerInlineIO : {0 vars : Scope} -> FC -> LocalEnv vars -> SourceCall world -> List (Term vars) ->
-                    Nat -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
+                  LowerM {world = cbWorld} (res : (UOpId, FnBuilder) ** LoweredTerm cbWorld env (TargetIOReturn ty) tm b0 DestExpr res)
+  cbLowerInlineIO : {0 vars : Scope} -> FC -> LocalEnv vars -> SourceCall cbWorld -> List (Term vars) ->
+                    Nat -> FnBuilder -> LowerM {world = cbWorld} (Maybe (UOpId, FnBuilder))
   cbTryRewriteExpr : {0 vars : Scope} -> FC -> Name -> List (Term vars) -> List StaticArg ->
-                     LocalEnv vars -> List UOpId -> Ty -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
+                     LocalEnv vars -> List UOpId -> Ty -> FnBuilder -> LowerM {world = cbWorld} (Maybe (UOpId, FnBuilder))
   cbTryRewriteTail : {0 vars : Scope} -> FC -> Name -> List (Term vars) -> List StaticArg ->
-                     LocalEnv vars -> List UOpId -> Ty -> FnBuilder -> LowerM (Maybe RegionEnd)
+                     LocalEnv vars -> List UOpId -> Ty -> FnBuilder -> LowerM {world = cbWorld} (Maybe RegionEnd)
   cbRecordPureCall : {0 vars : Scope} -> UOpId -> Name -> List (Term vars) -> List StaticArg ->
-                     LocalEnv vars -> List UOpId -> Ty -> FnBuilder -> LowerM ()
+                     LocalEnv vars -> List UOpId -> Ty -> FnBuilder -> LowerM {world = cbWorld} ()
   cbRecordPureCon  : {0 vars : Scope} -> UOpId -> Name -> List (Term vars) ->
-                     LocalEnv vars -> List UOpId -> Ty -> FnBuilder -> LowerM ()
-  cbRecordConst    : UOpId -> Constant -> Ty -> FnBuilder -> LowerM ()
+                     LocalEnv vars -> List UOpId -> Ty -> FnBuilder -> LowerM {world = cbWorld} ()
+  cbRecordConst    : UOpId -> Constant -> Ty -> FnBuilder -> LowerM {world = cbWorld} ()
 
 ||| Project the runtime `(UOpId, FnBuilder)` out of a sealed `cbLowerExpr` call.
 public export
