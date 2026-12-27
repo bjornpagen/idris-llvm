@@ -2832,6 +2832,23 @@ cafIdentity fetch nd = do
   guard (seed.ty == TSum sid && nd.ty == TIORef seed.ty)
   Just (sid, cid)
 
+-- Reject mutable cell, linear array, raw buffer, and strictly-linear return
+-- types (including nested inside products, vectors, or memos) on shared CAFs.
+mutual
+  cafForbiddenRes : Ty -> Bool
+  cafForbiddenRes (TIORef _)    = True
+  cafForbiddenRes (TIOArray _)  = True
+  cafForbiddenRes (TLArray _ _) = True
+  cafForbiddenRes TBuffer       = True
+  cafForbiddenRes (TProd ts)    = cafForbiddenResList ts
+  cafForbiddenRes (TVec _ t)    = cafForbiddenRes t
+  cafForbiddenRes (TMemo t)     = cafForbiddenRes t
+  cafForbiddenRes t             = isStrictlyLinearTy t
+
+  cafForbiddenResList : List Ty -> Bool
+  cafForbiddenResList []        = False
+  cafForbiddenResList (t :: ts) = cafForbiddenRes t || cafForbiddenResList ts
+
 ||| Phase legality of an instruction node, including sub-opcode phase gates:
 ||| constructor TRMC holes (`OpHole`), `AllocCaf`, and shared CAF delays
 ||| (`InstMemoDelay True _`) all require their minimum pipeline phase
@@ -2906,7 +2923,7 @@ checkInstruction ph env returns nd tys = do
       checkChild env nd.home RgnMemo memoR
       unless (memoCapturesOk caf tys) (err TCRSharedMemoHasCaptures)
       when caf $ case nd.ty of
-        TMemo resTy => when (isStrictlyLinearTy resTy || (case resTy of TIORef _ => True; TIOArray _ => True; _ => False)) bad
+        TMemo resTy => when (cafForbiddenRes resTy) bad
         _ => bad
     InstMemoForce _ => case tys of [TMemo a] => unless (nd.ty == a) bad; _ => bad
     InstArrayBuild rk bR => do
