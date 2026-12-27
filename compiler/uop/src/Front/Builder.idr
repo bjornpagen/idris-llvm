@@ -1446,47 +1446,6 @@ toAliasLocalVals (a :: rest) = VStatic a :: toAliasLocalVals rest
 
 data AliasWalkOut = AWLeaves (List ClosedTerm) | AWNeedIdx Nat | AWInvalid String
 
-aliasMatchConst : Constant -> List (CaseAlt' t vars) -> Maybe (CaseTree' t vars)
-aliasMatchConst _ [] = Nothing
-aliasMatchConst c (ConstCase c' sc :: rest) = if c == c' then Just sc else aliasMatchConst c rest
-aliasMatchConst c (DefaultCase sc :: _) = Just sc
-aliasMatchConst c (_ :: rest) = aliasMatchConst c rest
-
-aliasFindDefault : List (CaseAlt' t vars) -> Maybe (CaseTree' t vars)
-aliasFindDefault [] = Nothing
-aliasFindDefault (DefaultCase sc :: _) = Just sc
-aliasFindDefault (_ :: rest) = aliasFindDefault rest
-
-aliasFindDelay : {0 vars : Scope} -> List (CaseAlt' t vars) ->
-                 Maybe (ty : Name ** arg : Name ** CaseTree' t (Scope.addInner vars [ty, arg]))
-aliasFindDelay [] = Nothing
-aliasFindDelay (DelayCase ty arg sc :: _) = Just (ty ** arg ** sc)
-aliasFindDelay (_ :: rest) = aliasFindDelay rest
-
-aliasMatchCon : {auto c : Ref Ctxt Defs} -> Name -> Int -> Nat -> List (CaseAlt' t vars) ->
-                Core (Maybe (cargs : Scope ** CaseTree' t (Scope.addInner vars cargs)))
-aliasMatchCon _ _ _ [] = pure Nothing
-aliasMatchCon fullD dtag dar (ConCase cn ctag cargs sc :: rest) = do
-  fullC <- toFullNames cn
-  if exactNameEq fullD fullC && ctag == dtag && length cargs == dar
-    then pure (Just (cargs ** sc))
-    else aliasMatchCon fullD dtag dar rest
-aliasMatchCon fullD dtag dar (DefaultCase sc :: _) =
-  pure (Just ([] ** sc))
-aliasMatchCon fullD dtag dar (_ :: rest) = aliasMatchCon fullD dtag dar rest
-
-aliasMatchNamedCon : {auto c : Ref Ctxt Defs} -> Name -> List (CaseAlt' t vars) ->
-                     Core (Maybe (cargs : Scope ** CaseTree' t (Scope.addInner vars cargs)))
-aliasMatchNamedCon _ [] = pure Nothing
-aliasMatchNamedCon target (ConCase cn _ cargs sc :: rest) = do
-  fullC <- toFullNames cn
-  if exactNameEq target fullC
-    then pure (Just (cargs ** sc))
-    else aliasMatchNamedCon target rest
-aliasMatchNamedCon target (DefaultCase sc :: _) =
-  pure (Just ([] ** sc))
-aliasMatchNamedCon target (_ :: rest) = aliasMatchNamedCon target rest
-
 mutual
   walkAliasAlts : {auto c : Ref Ctxt Defs} -> {0 t : Scoped} -> {0 vars : Scope} ->
                   Leaves t -> LocalEnv vars -> List ClosedTerm -> List (CaseAlt' t vars) ->
@@ -1505,6 +1464,69 @@ mutual
           AWLeaves rs => pure (AWLeaves (ls ++ rs))
           other => pure other
       other => pure other
+
+  walkAliasConAlts : {auto c : Ref Ctxt Defs} -> {0 t : Scoped} -> {0 vars : Scope} ->
+                     Leaves t -> LocalEnv vars -> List ClosedTerm -> Name -> Int -> Nat -> List ClosedTerm ->
+                     List (CaseAlt' t vars) -> Core AliasWalkOut
+  walkAliasConAlts _ _ _ fullD _ _ _ [] = pure (AWInvalid ("no matching constructor arm for " ++ show fullD))
+  walkAliasConAlts leaf env extra fullD dtag dar hArgs (ConCase cn ctag cargs sc :: rest) = do
+    fullC <- toFullNames cn
+    if exactNameEq fullD fullC && ctag == dtag && length cargs == dar
+      then let vals : List LocalVal = if isNil cargs then [] else toAliasLocalVals hArgs
+           in case prependLocalsExact cargs vals env of
+                Just env' => walkAliasTree leaf env' extra sc
+                Nothing   => pure (AWInvalid ("constructor arity mismatch for " ++ show fullD))
+      else walkAliasConAlts leaf env extra fullD dtag dar hArgs rest
+  walkAliasConAlts leaf env extra _ _ _ _ (DefaultCase sc :: _) =
+    walkAliasTree leaf env extra sc
+  walkAliasConAlts leaf env extra fullD dtag dar hArgs (_ :: rest) =
+    walkAliasConAlts leaf env extra fullD dtag dar hArgs rest
+
+  walkAliasNamedConAlts : {auto c : Ref Ctxt Defs} -> {0 t : Scoped} -> {0 vars : Scope} ->
+                          Leaves t -> LocalEnv vars -> List ClosedTerm -> Name -> List LocalVal ->
+                          List (CaseAlt' t vars) -> Core AliasWalkOut
+  walkAliasNamedConAlts _ _ _ target _ [] = pure (AWInvalid ("no matching arm for " ++ show target))
+  walkAliasNamedConAlts leaf env extra target vals (ConCase cn _ cargs sc :: rest) = do
+    fullC <- toFullNames cn
+    if exactNameEq target fullC
+      then let vs : List LocalVal = if isNil cargs then [] else vals
+           in case prependLocalsExact cargs vs env of
+                Just env' => walkAliasTree leaf env' extra sc
+                Nothing   => pure (AWInvalid ("arity mismatch for " ++ show target))
+      else walkAliasNamedConAlts leaf env extra target vals rest
+  walkAliasNamedConAlts leaf env extra _ _ (DefaultCase sc :: _) =
+    walkAliasTree leaf env extra sc
+  walkAliasNamedConAlts leaf env extra target vals (_ :: rest) =
+    walkAliasNamedConAlts leaf env extra target vals rest
+
+  walkAliasConstAlts : {auto c : Ref Ctxt Defs} -> {0 t : Scoped} -> {0 vars : Scope} ->
+                       Leaves t -> LocalEnv vars -> List ClosedTerm -> Constant ->
+                       List (CaseAlt' t vars) -> Core AliasWalkOut
+  walkAliasConstAlts _ _ _ _ [] = pure (AWInvalid "no matching constant arm in alias")
+  walkAliasConstAlts leaf env extra cv (ConstCase c' sc :: rest) =
+    if cv == c' then walkAliasTree leaf env extra sc else walkAliasConstAlts leaf env extra cv rest
+  walkAliasConstAlts leaf env extra _ (DefaultCase sc :: _) =
+    walkAliasTree leaf env extra sc
+  walkAliasConstAlts leaf env extra cv (_ :: rest) =
+    walkAliasConstAlts leaf env extra cv rest
+
+  walkAliasDelayAlts : {auto c : Ref Ctxt Defs} -> {0 t : Scoped} -> {0 vars : Scope} ->
+                       Leaves t -> LocalEnv vars -> List ClosedTerm -> ClosedTerm ->
+                       List (CaseAlt' t vars) -> Core AliasWalkOut
+  walkAliasDelayAlts _ _ _ _ [] = pure (AWInvalid "no matching Delay arm in alias")
+  walkAliasDelayAlts leaf env extra inner (DelayCase ty arg sc :: _) =
+    walkAliasTree leaf (LCons {x = ty} VErased (LCons {x = arg} (VStatic inner) env)) extra sc
+  walkAliasDelayAlts leaf env extra _ (DefaultCase sc :: _) =
+    walkAliasTree leaf env extra sc
+  walkAliasDelayAlts leaf env extra inner (_ :: rest) =
+    walkAliasDelayAlts leaf env extra inner rest
+
+  walkAliasDefaultAlts : {auto c : Ref Ctxt Defs} -> {0 t : Scoped} -> {0 vars : Scope} ->
+                         Leaves t -> LocalEnv vars -> List ClosedTerm -> String ->
+                         List (CaseAlt' t vars) -> Core AliasWalkOut
+  walkAliasDefaultAlts _ _ _ msg [] = pure (AWInvalid msg)
+  walkAliasDefaultAlts leaf env extra _ (DefaultCase sc :: _) = walkAliasTree leaf env extra sc
+  walkAliasDefaultAlts leaf env extra msg (_ :: rest) = walkAliasDefaultAlts leaf env extra msg rest
 
   walkAliasTree : {auto c : Ref Ctxt Defs} -> {0 t : Scoped} -> {0 vars : Scope} ->
                   Leaves t -> LocalEnv vars -> List ClosedTerm -> CaseTree' t vars ->
@@ -1527,47 +1549,19 @@ mutual
           Ref _ Func _ => pure (AWNeedIdx idx)
           Ref _ (DataCon dtag dar) dname => do
             fullD <- toFullNames dname
-            Just (cargs ** sc) <- aliasMatchCon fullD dtag dar alts
-              | Nothing => pure (AWInvalid ("no matching constructor arm for " ++ show fullD))
-            let vals : List LocalVal = if isNil cargs then [] else toAliasLocalVals hArgs
-            case prependLocalsExact cargs vals env of
-              Just env' => walkAliasTree leaf env' extra sc
-              Nothing   => pure (AWInvalid ("constructor arity mismatch for " ++ show fullD))
+            walkAliasConAlts leaf env extra fullD dtag dar hArgs alts
           Ref _ (TyCon _) tname => do
             fullT <- toFullNames tname
-            Just (cargs ** sc) <- aliasMatchNamedCon fullT alts
-              | Nothing => pure (AWInvalid ("no matching type constructor arm for " ++ show fullT))
-            let vals : List LocalVal = if isNil cargs then [] else toAliasLocalVals hArgs
-            case prependLocalsExact cargs vals env of
-              Just env' => walkAliasTree leaf env' extra sc
-              Nothing   => pure (AWInvalid ("type constructor arity mismatch for " ++ show fullT))
-          PrimVal _ c => case aliasMatchConst c alts of
-            Just sc => walkAliasTree leaf env extra sc
-            Nothing => pure (AWInvalid "no matching constant arm in alias")
-          TType _ _ => do
-            Just (cargs ** sc) <- aliasMatchNamedCon (knownUN KType) alts
-              | Nothing => pure (AWInvalid "no matching Type arm in alias")
-            walkAliasTree leaf (prependErased cargs env) extra sc
-          TDelayed _ _ inner => case aliasFindDelay alts of
-            Just (ty ** arg ** sc) => walkAliasTree leaf (LCons {x = ty} VErased (LCons {x = arg} (VStatic inner) env)) extra sc
-            Nothing => case aliasFindDefault alts of
-              Just sc => walkAliasTree leaf env extra sc
-              Nothing => pure (AWInvalid "no matching Delay arm in alias")
-          Bind _ _ (Pi _ r info dom) cod => do
+            walkAliasNamedConAlts leaf env extra fullT (toAliasLocalVals hArgs) alts
+          PrimVal _ cv => walkAliasConstAlts leaf env extra cv alts
+          TType _ _ => walkAliasNamedConAlts leaf env extra (knownUN KType) [] alts
+          TDelayed _ _ inner => walkAliasDelayAlts leaf env extra inner alts
+          Bind _ _ (Pi _ r info dom) cod =>
             if plainArrow r info
-              then do
-                Just (cargs ** sc) <- aliasMatchNamedCon (knownUN KArrow) alts
-                  | Nothing => pure (AWInvalid "no matching arrow arm in alias")
-                let vals : List LocalVal = if isNil cargs then [] else [VStatic dom, VStatic (subst (Erased EmptyFC Placeholder) cod)]
-                case prependLocalsExact cargs vals env of
-                  Just env' => walkAliasTree leaf env' extra sc
-                  Nothing   => pure (AWInvalid "arrow arity mismatch in alias")
-              else case aliasFindDefault alts of
-                Just sc => walkAliasTree leaf env extra sc
-                Nothing => pure (AWInvalid "non-plain Pi cannot match arrow in alias")
-          _ => case aliasFindDefault alts of
-            Just sc => walkAliasTree leaf env extra sc
-            Nothing => pure (AWInvalid "stuck alias scrutinee")
+              then walkAliasNamedConAlts leaf env extra (knownUN KArrow)
+                     [VStatic dom, VStatic (subst (Erased EmptyFC Placeholder) cod)] alts
+              else walkAliasDefaultAlts leaf env extra "non-plain Pi cannot match arrow in alias" alts
+          _ => walkAliasDefaultAlts leaf env extra "stuck alias scrutinee" alts
       _ => pure (AWInvalid "non-static alias scrutinee")
 
 checkGetAt : (idx : Nat) -> (xs : List a) -> Maybe (Subset a (\v => getAt idx xs = Just v))
