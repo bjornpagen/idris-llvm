@@ -1328,6 +1328,7 @@ splitSumDeps slots (sid :: rest) =
        Just j  => (j :: resolved, miss)
        Nothing => (resolved, Just sid)
 
+export
 orderedSumsST : List (Nat, a) -> (a -> List Nat) ->
                 ST s (KeyIndex Nat, STVec s (Nat, a), STIdTable Nat s (List Nat), STIdTable Nat s (Maybe Nat), List (List Nat))
 orderedSumsST entries deps = do
@@ -1932,10 +1933,10 @@ resolveWasmRootClosureST mod slots arr adj missing = do
 
 ||| Total Wasm64 root-closure check over a module's declared sum universe.
 public export
-wasmRootPinnedSums : UIRModule -> Either WasmRootClosureError (SM.SortedMap Nat ())
+wasmRootPinnedSums : UIRModule -> Either WasmRootClosureError (List Nat)
 wasmRootPinnedSums mod = runST (\s => do
   (slots, arr, adj, missing, _) <- orderedSumsST {s} mod.sums (concatMap (\fs => reverse (collectSumIdsList fs [])))
-  resolveWasmRootClosureST mod slots arr adj missing)
+  map (map SM.keys) (resolveWasmRootClosureST mod slots arr adj missing))
 
 isNonNullPtrTy : (Nat -> Maybe SumRepr) -> Ty -> Bool
 isNonNullPtrTy _ TStr = True
