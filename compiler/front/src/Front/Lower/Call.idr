@@ -162,12 +162,6 @@ matchTransportDst : CtorInfo -> CtorInfo -> Bool
 matchTransportDst sCtor dc =
   dc.ctorName == sCtor.ctorName && not dc.isImpossible && length dc.fieldTys == length sCtor.fieldTys
 
-findElemP : (p : a -> Bool) -> (xs : List a) -> Maybe (x : a ** (Elem x xs, p x = True))
-findElemP _ [] = Nothing
-findElemP p (x :: xs) with (p x) proof px
-  _ | True  = Just (x ** (Here, px))
-  _ | False = map (\(y ** (el, py)) => (y ** (There el, py))) (findElemP p xs)
-
 decEqListTy : (a, b : List Ty) -> Maybe (a = b)
 decEqListTy [] [] = Just Refl
 decEqListTy (x :: xs) (y :: ys) = do
@@ -182,16 +176,17 @@ mutual
                  LowerM (res : (List UOpId, FnBuilder) **
                    TransportFields loc b0 (Builtin.snd res) sCtor srcP i (map (Builtin.snd . Builtin.snd) pairs) (Builtin.fst res))
   coerceFields _ _ _ _ _ [] b = ok (([], b) ** TFieldsNil)
-  coerceFields fc basis srcP sCtor i (((sTm, sTy), (dTm, dTy)) :: rest) b0 with (emitField loc sCtor i srcP b0) proof fldEq
-    _ | Left err = failE err
-    _ | Right (fU, b1) =
-      bindL (coerceTransport fc basis fU sTm sTy dTm dTy b1) $ \(fU', b2) =>
-        case (checkTyEq b2 fU' dTy, checkSameFn b2 b1) of
-          (Just tyEq, Just fnEq) =>
-            bindL (coerceFields {loc} fc basis srcP sCtor (S i) rest b2) $ \((fs, b3) ** restPrf) =>
-              ok ((fU' :: fs, b3) ** TFieldsCons fldEq tyEq fnEq restPrf)
-          _ => failE (refuse RefType fc "transported field failed type or function identity check"
-                        "report this internal sum transport mismatch")
+  coerceFields fc basis srcP sCtor i (((sTm, sTy), (dTm, dTy)) :: rest) b0 =
+    case checkE (emitField loc sCtor i srcP b0) of
+      Left err => failE err
+      Right (Element (fU, b1) fldEq) =>
+        bindL (coerceTransport fc basis fU sTm sTy dTm dTy b1) $ \(fU', b2) =>
+          case (checkTyEq b2 fU' dTy, checkSameFn b2 b1) of
+            (Just tyEq, Just fnEq) =>
+              bindL (coerceFields {loc} fc basis srcP sCtor (S i) rest b2) $ \((fs, b3) ** restPrf) =>
+                ok ((fU' :: fs, b3) ** TFieldsCons fldEq tyEq fnEq restPrf)
+            _ => failE (refuse RefType fc "transported field failed type or function identity check"
+                          "report this internal sum transport mismatch")
 
   -- Construct a single constructor's transport body and its sealed `SumTransportArm` certificate in one pass.
   buildCtorArm : (loc : Loc) -> FC -> Basis -> (srcSid, dstSid : Nat) -> (srcP : UOpId) ->
@@ -202,39 +197,40 @@ mutual
     let closeDead : Either (sCtor.isImpossible = True) (noLiveTransportDst sCtor dstInfo.ctors = True) ->
                     LowerM (bFin : FnBuilder ** rgnId : RegionId **
                       SumTransportArm loc srcSid dstSid dstInfo.ctors srcP sCtor b0 bFin (cast sCtor.ctorId, rgnId))
-        closeDead deadOk with (finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b0)) proof closed
-          _ | Left err = failE (ErrInternal (builderFnName b0) (Misbuilt (show err)))
-          _ | Right (rgnId, b2) =
+        closeDead deadOk = case checkE (finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b0)) of
+          Left err => failE (ErrInternal (builderFnName b0) (Misbuilt (show err)))
+          Right (Element (rgnId, b2) closed) =>
             case decEq sCtor.ctorSum srcSid of
               Yes inSrc => ok (b2 ** rgnId ** TransportDead inSrc Refl deadOk closed)
               No _ => failE (refuse RefType fc "source constructor sum mismatch during transport"
                                "report this internal sum transport mismatch")
     in case (checkTrue sCtor.isImpossible, checkFalse sCtor.isImpossible) of
       (Just imp, _) => closeDead (Left imp)
-      (_, Just liveSrc) => case findElemP (matchTransportDst sCtor) dstInfo.ctors of
+      (_, Just liveSrc) => case findElem (matchTransportDst sCtor) dstInfo.ctors of
         Nothing => case checkTrue (noLiveTransportDst sCtor dstInfo.ctors) of
           Just noDst => closeDead (Right noDst)
           Nothing    => failE (ErrInternal (show sCtor.ctorName) Misfit)
-        Just (dCtor ** (inDst, _)) => do
+        Just (MkDPair dCtor (inDst, _)) => do
           Right src <- transportFields fc srcTyTm sCtor | Left err => failE err
           Right dst <- transportFields fc dstTyTm dCtor | Left err => failE err
           let pairs = zip src dst
-          bindL (coerceFields {loc} fc basis srcP sCtor 0 pairs (enterArm b0)) $ \((fUids, b1) ** flds) =>
-            with (emitCon loc dCtor fUids b1) proof built
-              _ | Left err = failE err
-              _ | Right (u, b2) with (finishSubRegion (YieldValue u, b2)) proof closed
-                _ | Left err = failE (ErrInternal (builderFnName b2) (Misbuilt (show err)))
-                _ | Right (rgnId, b3) =
-                  case (decEq sCtor.ctorSum srcSid,
-                        decEq dCtor.ctorSum dstSid,
-                        checkFalse dCtor.isImpossible,
-                        checkTrue (dCtor.ctorName == sCtor.ctorName),
-                        decEq (length dCtor.fieldTys) (length sCtor.fieldTys),
-                        decEqListTy (map (Builtin.snd . Builtin.snd) pairs) dCtor.fieldTys) of
-                    (Yes inSrc, Yes dstSum, Just liveDst, Just sameName, Yes sameArity, Just fTysEq) =>
-                      ok (b3 ** rgnId ** TransportCon inSrc liveSrc inDst dstSum liveDst sameName sameArity Refl (rewrite sym fTysEq in flds) built closed)
-                    _ => failE (refuse RefType fc "destination constructor mismatched during sum transport"
-                                  "report this internal sum transport mismatch")
+          bindL (coerceFields {loc} fc basis srcP sCtor 0 pairs (enterArm b0)) $ \(MkDPair (fUids, b1) flds) =>
+            case checkE (emitCon loc dCtor fUids b1) of
+              Left err => failE err
+              Right (Element (u, b2) built) =>
+                case checkE (finishSubRegion (YieldValue u, b2)) of
+                  Left err => failE (ErrInternal (builderFnName b2) (Misbuilt (show err)))
+                  Right (Element (rgnId, b3) closed) =>
+                    case (decEq sCtor.ctorSum srcSid,
+                          decEq dCtor.ctorSum dstSid,
+                          checkFalse dCtor.isImpossible,
+                          checkTrue (dCtor.ctorName == sCtor.ctorName),
+                          decEq (length dCtor.fieldTys) (length sCtor.fieldTys),
+                          decEqListTy (map (Builtin.snd . Builtin.snd) pairs) dCtor.fieldTys) of
+                      (Yes inSrc, Yes dstSum, Just liveDst, Just sameName, Yes sameArity, Just fTysEq) =>
+                        ok (b3 ** rgnId ** TransportCon inSrc liveSrc inDst dstSum liveDst sameName sameArity Refl (rewrite sym fTysEq in flds) built closed)
+                      _ => failE (refuse RefType fc "destination constructor mismatched during sum transport"
+                                    "report this internal sum transport mismatch")
       _ => failE (ErrInternal (show sCtor.ctorName) Misfit)
 
   buildSumArms : (loc : Loc) -> FC -> Basis -> (srcSid, dstSid : Nat) -> (srcP : UOpId) ->
@@ -273,16 +269,16 @@ mutual
             let reject : FrontErr -> LowerM FnInfo
                 reject err = update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecRejected err) } >> failE err
             case srcInfo.ctors of
-              [ct] => case findElemP (matchTransportDst ct) dstInfo.ctors of
+              [ct] => case findElem (matchTransportDst ct) dstInfo.ctors of
                 Nothing => reject (ErrInternal (show ct.ctorName) Misfit)
-                Just (dCtor ** (inDst, _)) => do
+                Just (MkDPair dCtor (inDst, _)) => do
                   Right sFs <- transportFields fc srcTyTm ct | Left err => reject err
                   Right dFs <- transportFields fc dstTyTm dCtor | Left err => reject err
                   let pairs = zip sFs dFs
-                  bindL (coerceFields {loc} fc basis srcP ct 0 pairs b0) $ \((fUids, b1) ** flds) =>
-                    with (emitCon loc dCtor fUids b1) proof built
-                      _ | Left err => reject err
-                      _ | Right (u, b2) =>
+                  bindL (coerceFields {loc} fc basis srcP ct 0 pairs b0) $ \(MkDPair (fUids, b1) flds) =>
+                    case checkE (emitCon loc dCtor fUids b1) of
+                      Left err => reject err
+                      Right (Element (u, b2) built) =>
                         case finishRootProofE (YieldValue u, b2) of
                           Left err => reject err
                           Right (Element body sealed) =>
@@ -298,13 +294,13 @@ mutual
                                 update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecResolved info) }
                                 ok info
                               _ => reject (ErrInternal info.mangledName Misfit)
-              cs => with (emitTag loc srcP b0) proof tagged
-                _ | Left err => reject err
-                _ | Right (tagU, b1) =>
-                  bindL (buildSumArms loc fc basis srcInfo.sumId dstInfo.sumId srcP srcTyTm cs dstTyTm dstInfo b1) $ \((arms, b2) ** armsOk) =>
-                    with (finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b2)) proof defOk
-                      _ | Left err => reject (ErrInternal (builderFnName b2) (Misbuilt (show err)))
-                      _ | Right (defR, b3) =>
+              cs => case checkE (emitTag loc srcP b0) of
+                Left err => reject err
+                Right (Element (tagU, b1) tagged) =>
+                  bindL (buildSumArms loc fc basis srcInfo.sumId dstInfo.sumId srcP srcTyTm cs dstTyTm dstInfo b1) $ \(MkDPair (arms, b2) armsOk) =>
+                    case checkE (finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b2)) of
+                      Left err => reject (ErrInternal (builderFnName b2) (Misbuilt (show err)))
+                      Right (Element (defR, b3) defOk) =>
                         case finishRootProofE (BranchOn tagU arms defR, b3) of
                           Left err => reject err
                           Right (Element body sealed) =>
