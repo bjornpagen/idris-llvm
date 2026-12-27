@@ -96,15 +96,11 @@ geluCoeffBits : GeluCoeff -> Bits64
 geluCoeffBits GeluCoeffCanonical = f64GeluCoeffBits
 geluCoeffBits GeluCoeffCorrupted = f64BadGeluCoeffBits
 
-data ReduceOrder
-  = OrderStrictFmaOnly
-  | OrderReassocOnly
-  | OrderReassocApprox
-
-reduceOrder : ReduceOrder -> FpContract
-reduceOrder OrderStrictFmaOnly = MkFpContract True False False False False
-reduceOrder OrderReassocOnly   = MkFpContract False True False False False
-reduceOrder OrderReassocApprox = MkFpContract False True False True False
+fmaOnly, reassocOnly, reassocApprox, matrixArithmetic : FpContract
+fmaOnly = {allowFma := True} fpContractStrict
+reassocOnly = {allowReassoc := True} fpContractStrict
+reassocApprox = {allowApproxMath := True} reassocOnly
+matrixArithmetic = {allowFma := True} reassocOnly
 
 data EmitProfile = EmitM2Live | EmitSimd AppleFamily | EmitCoop AppleFamily
 
@@ -119,9 +115,6 @@ data DenseMode
   | DenseReassocOnly
   | DenseRelaxedMma      RhsLayout EmitProfile
   | DenseRelaxedMmaWiden RhsLayout EmitProfile
-
-matrixArithmetic : FpContract
-matrixArithmetic = MkFpContract True True False False False
 
 bufferZero : (dt : BufferDType) -> RegionId -> BuildM (Operand (bufferTy dt))
 bufferZero (BufFloat dt) = floatValue (floatTy dt) {flt = floatProof dt} 0
@@ -150,13 +143,13 @@ data SoftmaxVariant
 
 ||| Closed row-sum workload variants (captures f32 warp, f32 strict, i64 and bf16 lane-0 gates).
 data RowSumVariant
-  = RowSumF32Warp
+  = RowSumF32Reassoc
   | RowSumF32StrictFmaOnly
   | RowSumI64Reassoc
   | RowSumBF16Reassoc
 
 ||| Closed FP16 overflow silicon-divergence pair (`simdgroup_half8x8` vs explicit widened `simdgroup_float8x8`).
-data F16OverflowMode = OverflowNativeF16Acc | OverflowWidenedF32Acc
+data F16OverflowMode = OverflowRelaxedMmaF16Acc | OverflowRelaxedMmaWidenF32Acc
 
 data ManifestKind
   = KindDense
@@ -261,19 +254,19 @@ data WorkloadBody : Type where
                       (prec : DensePrec) -> {auto 0 accF32 : denseAccDType prec = DtF32} ->
                       {auto 0 exactIn : denseRounding prec = InputExact} ->
                       (layout : RhsLayout) -> {auto 0 unblocked : isUnblockedLayout layout = True} ->
-                      WorkloadBody
+                      FpContract -> WorkloadBody
   WGateUpBadConst   : (rows : Nat) -> (halfCols : Nat) -> (inner : Nat) -> WorkloadBody
   WSoftmax          : (rows : Nat) -> (cols : Nat) -> SoftmaxVariant -> WorkloadBody
-  WVocabOnline      : (rows : Nat) -> (cols : Nat) -> WorkloadBody
+  WVocabOnline      : (rows : Nat) -> (cols : Nat) -> FpContract -> WorkloadBody
   WRowSum           : (rows : Nat) -> (cols : Nat) -> RowSumVariant -> WorkloadBody
   WPackBlk64        : (rows : Nat) -> (cols : Nat) -> FloatDType -> WorkloadBody
   WVocabFusedS1     : (rows : Nat) -> (cols : Nat) -> (inner : Nat) ->
                       (numChunks : Nat) -> {auto 0 posChunks : (numChunks > 0) = True} ->
                       (prec : DensePrec) -> {auto 0 accF32 : denseAccDType prec = DtF32} ->
                       {auto 0 exactIn : denseRounding prec = InputExact} ->
-                      RhsLayout -> VocabMaskMode -> WorkloadBody
-  WVocabFusedS2     : (rows : Nat) -> (numChunks : Nat) -> WorkloadBody
-  WScSparseTop64    : (rows : Nat) -> (dimD : Nat) -> (topK : Nat) -> WorkloadBody
+                      RhsLayout -> VocabMaskMode -> (dot, chunk : FpContract) -> WorkloadBody
+  WVocabFusedS2     : (rows : Nat) -> (numChunks : Nat) -> FpContract -> WorkloadBody
+  WScSparseTop64    : (rows : Nat) -> (dimD : Nat) -> (topK : Nat) -> FpContract -> WorkloadBody
 
 record WorkloadSpec where
   constructor MkWorkloadSpec
@@ -284,6 +277,7 @@ record WorkloadSpec where
 record WorkloadMeta where
   constructor MkWorkloadMeta
   wmKernel   : KernelSource
+  wmGrant    : FpContract
   wmKind     : ManifestKind
   wmProfile  : EmitProfile
   wmInDt     : BufferDType
@@ -312,7 +306,7 @@ denseCase nm m n k prec mode =
       build : RhsLayout -> FpContract -> ManifestKind -> EmitProfile -> ExpectedLaunch -> ExpectedAccFrag -> WorkloadMeta
       build layout fp kind profile =
         MkWorkloadMeta (denseProduct nm (FixedRows m) n k prec layout fp f64PosZeroBits)
-                       kind profile (BufFloat ps.inDt) (BufFloat ps.outDt) m n k
+                       fp kind profile (BufFloat ps.inDt) (BufFloat ps.outDt) m n k
       scalar : ManifestKind -> FpContract -> WorkloadMeta
       scalar kind fp = build RhsNormal fp kind EmitM2Live ExpectElement2D AccFragScalar
       matrix : RhsLayout -> EmitProfile -> FloatDType -> FpContract -> WorkloadMeta
@@ -331,8 +325,8 @@ denseCase nm m n k prec mode =
         in build layout fp kind prof ExpectTiledMma frag
   in case mode of
     DenseExact => scalar KindDenseExact fpContractStrict
-    DenseContractOnly => scalar KindDense (reduceOrder OrderStrictFmaOnly)
-    DenseReassocOnly => scalar KindDense (reduceOrder OrderReassocOnly)
+    DenseContractOnly => scalar KindDense fmaOnly
+    DenseReassocOnly => scalar KindDense reassocOnly
     DenseRelaxedMma layout prof => matrix layout prof ps.accDt matrixArithmetic
     DenseRelaxedMmaWiden layout prof => matrix layout prof DtF32 ({allowAccWiden := True} matrixArithmetic)
 
@@ -414,21 +408,20 @@ mkGeGluFn nm rows halfCols =
 ||| over packed weights `B[K, 2*halfCols]` (`RhsNormal`) or `B[2*halfCols, K]`
 ||| (`RhsTransposed`). Widens narrow inputs to `TF32` inside both reductions,
 ||| evaluates overflow-safe GeGLU in `TF32`, and narrows post-activation when `outT /= TF32`.
-mkGateUpGeGluFusedWithCoeff : String -> Nat -> Nat -> Nat ->
-                              (prec : DensePrec) ->
-                              {auto 0 accF32 : denseAccDType prec = DtF32} ->
-                              {auto 0 exactIn : denseRounding prec = InputExact} ->
-                              (layout : RhsLayout) ->
-                              {auto 0 unblocked : isUnblockedLayout layout = True} ->
-                              GeluCoeff -> FnGraph
-mkGateUpGeGluFusedWithCoeff nm rows halfCols inner prec layout {unblocked} coeff =
+mkGateUpGeGluFusedFn : String -> Nat -> Nat -> Nat ->
+                       (prec : DensePrec) ->
+                       {auto 0 accF32 : denseAccDType prec = DtF32} ->
+                       {auto 0 exactIn : denseRounding prec = InputExact} ->
+                       (layout : RhsLayout) ->
+                       {auto 0 unblocked : isUnblockedLayout layout = True} ->
+                       FpContract -> GeluCoeff -> FnGraph
+mkGateUpGeGluFusedFn nm rows halfCols inner prec layout {unblocked} redFl coeff =
   let ps       = densePrecSpec prec
       inT      = floatTy ps.inDt
       outT     = floatTy ps.outDt
       aT       = TLArray 1 inT
       oT       = TLArray 1 outT
       fullCols = halfCols + halfCols
-      redFl    = matrixArithmetic
   in buildFnGraph nm TUnit $ do
        pA        <- blockParam aT Borrow
        pB        <- blockParam aT Borrow
@@ -459,22 +452,13 @@ mkGateUpGeGluFusedWithCoeff nm rows halfCols inner prec layout {unblocked} coeff
        stO       <- emitStore col pO.argId oIx resOut
        closeGrid [pA,pB,pO] cM cN i j [redGate.ref,redUp.ref,stO] [gateBody,upBody]
 
-mkGateUpGeGluFusedFn : String -> Nat -> Nat -> Nat ->
-                       (prec : DensePrec) ->
-                       {auto 0 accF32 : denseAccDType prec = DtF32} ->
-                       {auto 0 exactIn : denseRounding prec = InputExact} ->
-                       (layout : RhsLayout) ->
-                       {auto 0 unblocked : isUnblockedLayout layout = True} -> FnGraph
-mkGateUpGeGluFusedFn nm rows halfCols inner prec layout =
-  mkGateUpGeGluFusedWithCoeff nm rows halfCols inner prec layout GeluCoeffCanonical
-
 ||| Negative soundness workload: shares the exact `FnGraph` structure of
 ||| `mkGateUpGeGluFusedFn` except the GELU cubic constant is `0.044716`
 ||| (`0x3FA6E503FB374363` -> F32 `0x3D372820` /= `0x3D372713`). Must be rejected
 ||| by `parseContractionGraph` and fall back honestly to `element_2d` (`usesMma = 0`).
 mkGateUpBadConstFn : String -> Nat -> Nat -> Nat -> FnGraph
 mkGateUpBadConstFn nm rows halfCols inner =
-  mkGateUpGeGluFusedWithCoeff nm rows halfCols inner PrecF32 RhsNormal GeluCoeffCorrupted
+  mkGateUpGeGluFusedFn nm rows halfCols inner PrecF32 RhsNormal matrixArithmetic GeluCoeffCorrupted
 
 -- Each traversal reads its own input. The optional row store belongs
 -- between the maximum and the sum, before the column loop writes back.
@@ -514,10 +498,9 @@ softmaxRows redFl ports pX pO pR pC scale afterMax = do
 
 ||| Reassociation permits a group to share the row and its writeback.
 ||| An FMA permission alone preserves the original serial order.
-mkSoftmaxFn : String -> ReduceOrder -> FnGraph
-mkSoftmaxFn nm ord =
+mkSoftmaxFn : String -> FpContract -> FnGraph
+mkSoftmaxFn nm redFl =
   let fArr  = TLArray 1 TF32
-      redFl = reduceOrder ord
   in buildFnGraph nm TUnit $ do
        pX     <- blockParam fArr Borrow
        pO     <- blockParam fArr Unique
@@ -526,10 +509,9 @@ mkSoftmaxFn nm ord =
        softmaxRows redFl [pX,pO,pR,pCArg] pX pO pR pC (\_,x => pure x) (\_,_,_ => pure [])
 
 ||| Both folds and the final column loop use the temperature parameter.
-mkSoftmaxTempFn : String -> FnGraph
-mkSoftmaxTempFn nm =
+mkSoftmaxTempFn : String -> FpContract -> FnGraph
+mkSoftmaxTempFn nm redFl =
   let fArr  = TLArray 1 TF32
-      redFl = reduceOrder OrderReassocApprox
   in buildFnGraph nm TUnit $ do
        pX       <- blockParam fArr Borrow
        pO       <- blockParam fArr Unique
@@ -540,10 +522,9 @@ mkSoftmaxTempFn nm =
          (\r,x => aluValue AluFMul TF32 r [x.ref,pInvTemp.argId]) (\_,_,_ => pure [])
 
 ||| The intervening store must execute before the second reduction.
-mkSoftmaxAuxStoreFn : String -> FnGraph
-mkSoftmaxAuxStoreFn nm =
+mkSoftmaxAuxStoreFn : String -> FpContract -> FnGraph
+mkSoftmaxAuxStoreFn nm redFl =
   let fArr  = TLArray 1 TF32
-      redFl = reduceOrder OrderReassocApprox
   in buildFnGraph nm TUnit $ do
        pX      <- blockParam fArr Borrow
        pO      <- blockParam fArr Unique
@@ -556,10 +537,9 @@ mkSoftmaxAuxStoreFn nm =
 ||| Row-wise online vocabulary reduction `(pX, pLse, pEnt, pMax, pR, pC)` computing
 ||| log-sum-exp, Form-B non-negative shifted Shannon entropy, and row maximum.
 ||| All three reductions contribute to the final row stores.
-mkVocabOnlineFn : String -> ReduceOrder -> FnGraph
-mkVocabOnlineFn nm ord =
+mkVocabOnlineFn : String -> FpContract -> FnGraph
+mkVocabOnlineFn nm redFl =
   let fArr  = TLArray 1 TF32
-      redFl = reduceOrder ord
   in buildFnGraph nm TUnit $ do
        pX     <- blockParam fArr Borrow
        pLse   <- blockParam fArr Unique
@@ -600,14 +580,13 @@ mkVocabOnlineFn nm ord =
          [rMax.ref,rSum.ref,rW.ref,stLse,stEnt,stMax] [maxBody,sumBody,weightBody]
 
 ||| Row-wise single summation `(pX, pO, pR, pC)` computing `O[row] = sum_c X[row * C + c]`.
-||| `OrderReassocOnly` (`4096`) lowers `f32` to cooperative 1-warp-per-row (`warp_per_row`),
-||| while `i64` and `bf16` (lacking Metal `simd_sum` intrinsics) and `OrderStrictFmaOnly`
+||| `reassocOnly` (`4096`) lowers `f32` to cooperative 1-warp-per-row (`warp_per_row`),
+||| while `i64` and `bf16` (lacking Metal `simd_sum` intrinsics) and `fmaOnly`
 ||| (`512`) stay exact sequential per row (`element_1d`).
-mkRowSumFn : String -> BufferDType -> ReduceOrder -> FnGraph
-mkRowSumFn nm dt ord =
+mkRowSumFn : String -> BufferDType -> FpContract -> FnGraph
+mkRowSumFn nm dt redFl =
   let elT   = bufferTy dt
       arrT  = TLArray 1 elT
-      redFl = reduceOrder ord
   in buildFnGraph nm TUnit $ do
        pX   <- blockParam arrT Borrow
        pO   <- blockParam arrT Unique
@@ -647,9 +626,9 @@ mkPackBlk64Fn nm rows cols dt =
 emitVocabChunkLogit : DensePrecSpec -> RhsLayout ->
                       UOpId -> UOpId -> UOpId -> UOpId -> UOpId -> Operand (TInt W64 Signed) ->
                       UOpId -> UOpId -> UOpId -> UOpId -> UOpId ->
-                      Maybe UOpId -> Operand TF32 ->
+                      Maybe UOpId -> Operand TF32 -> FpContract ->
                       BuildM (r : RegionId ** (IndexParam r, UOpId, UOpId, UOpId, List UOpId, RegionNode))
-emitVocabChunkLogit ps layout pA pB pI pChunk cV cK cChunkCols pInvTemp pSoftcap cZeroI64 cI32Zero mMask zDot = do
+emitVocabChunkLogit ps layout pA pB pI pChunk cV cK cChunkCols pInvTemp pSoftcap cZeroI64 cI32Zero mMask zDot dotLaw = do
   let inT = floatTy ps.inDt
   (rBody ** pC) <- gridAxis
   chunkBase <- emitAlu AluMul i64T rBody [pChunk, cChunkCols]
@@ -672,7 +651,7 @@ emitVocabChunkLogit ps layout pA pB pI pChunk cV cK cChunkCols pInvTemp pSoftcap
   aW    <- emitAccumOperand psF32 rDot aV
   bW    <- emitAccumOperand psF32 rDot bV
   pr    <- aluValue AluFMul TF32 rDot [aW, bW]
-  (dot, dotRgn) <- emitReduce matrixArithmetic AcAdd rBody cK zDot rDot pKi [aV, bV] pr
+  (dot, dotRgn) <- emitReduce dotLaw AcAdd rBody cK zDot rDot pKi [aV, bV] pr
   z0     <- emitAlu AluFMul TF32 rBody [dot.ref, pInvTemp]
   cZeroF <- emitFloatBits TF32 f64PosZeroBits rBody
   hasCap <- emitAlu AluFLt TBool rBody [cZeroF, pSoftcap]
@@ -686,8 +665,9 @@ emitVocabChunkLogit ps layout pA pB pI pChunk cV cK cChunkCols pInvTemp pSoftcap
 ||| `numChunks` chunks of width `ceilDiv (ceilDiv cols 64) numChunks * 64`).
 ||| Computes per-chunk `(partMax, partSum, partW, partArgmax)` directly from the
 ||| temperature-scaled, overflow-safe softcapped dot products without materializing `[M, V]` logits.
-mkVocabFusedStage1Fn : String -> Nat -> Nat -> Nat -> Nat -> DensePrec -> RhsLayout -> Bool -> FnGraph
-mkVocabFusedStage1Fn nm rows cols inner numChunks prec layout hasMask =
+mkVocabFusedStage1Fn : String -> Nat -> Nat -> Nat -> Nat -> DensePrec -> RhsLayout -> Bool ->
+                       (dotLaw, chunkFl : FpContract) -> FnGraph
+mkVocabFusedStage1Fn nm rows cols inner numChunks prec layout hasMask dotLaw chunkFl =
   let ps        = densePrecSpec prec
       inT       = floatTy ps.inDt
       inArr     = TLArray 1 inT
@@ -695,7 +675,6 @@ mkVocabFusedStage1Fn nm rows cols inner numChunks prec layout hasMask =
       i32Arr    = TLArray 1 i32T
       effChunks = max 1 numChunks
       chunkCols = natCeilDiv (natCeilDiv cols 64) effChunks * 64
-      chunkFl   = reduceOrder OrderReassocApprox
   in buildFnGraph nm TUnit $ do
        pA          <- blockParam inArr Borrow
        pB          <- blockParam inArr Borrow
@@ -719,7 +698,7 @@ mkVocabFusedStage1Fn nm rows cols inner numChunks prec layout hasMask =
        negInf      <- floatValue TF32 f64NegInfBits chunk
        z0          <- floatValue TF32 0 chunk
        let logit = emitVocabChunkLogit ps layout pA.argId pB.argId i.counter j.counter cV cK
-                    cChunkCols.ref pInvTemp.argId pSoftcap.argId cZeroI64 cI32Zero.ref mMask z0
+                    cChunkCols.ref pInvTemp.argId pSoftcap.argId cZeroI64 cI32Zero.ref mMask z0 dotLaw
        -- Chunk reduction 1: rMax = AcMax (-inf) of (where valid z (-inf))
        (peak ** (a,_,validA,za,readsA,dotA)) <- logit
        masked <- whereValue TF32 peak validA za negInf.ref
@@ -759,11 +738,10 @@ mkVocabFusedStage1Fn nm rows cols inner numChunks prec layout hasMask =
 ||| Stage-2 Deterministic Cross-Chunk Online Vocabulary Merge
 ||| `(partMax, partSum, partW, partArgmax, outLse, outEnt, outMax, outArgmax, pRows, pNumChunks)`.
 ||| The empty-row guard is part of the scalar writeback.
-mkVocabOnlineMergeStage2Fn : String -> FnGraph
-mkVocabOnlineMergeStage2Fn nm =
+mkVocabOnlineMergeStage2Fn : String -> FpContract -> FnGraph
+mkVocabOnlineMergeStage2Fn nm redFl =
   let fArr   = TLArray 1 TF32
       i32Arr = TLArray 1 i32T
-      redFl  = reduceOrder OrderReassocApprox
   in buildFnGraph nm TUnit $ do
        pPartMax    <- blockParam fArr Borrow
        pPartSum    <- blockParam fArr Borrow
@@ -841,12 +819,11 @@ mkVocabOnlineMergeStage2Fn nm =
 
 ||| Explicit sparse top-K embedding gather-dot (`pOut[i, d] = sum_{t < topK} pProb[i, t] * widen(pEmb[pIdx[i, t], d])`).
 ||| Distinct from dense self-conditioning; lowers directly via `element_2d` (indirect gather).
-mkScEmbedSparseTop64Fn : String -> Nat -> Nat -> Nat -> FnGraph
-mkScEmbedSparseTop64Fn nm rows dimD topK =
+mkScEmbedSparseTop64Fn : String -> Nat -> Nat -> Nat -> FpContract -> FnGraph
+mkScEmbedSparseTop64Fn nm rows dimD topK redFl =
   let i32Arr = TLArray 1 i32T
       fArr   = TLArray 1 TF32
       hArr   = TLArray 1 TF16
-      redFl  = (reduceOrder OrderStrictFmaOnly)
   in buildFnGraph nm TUnit $ do
        pIdx    <- blockParam i32Arr Borrow
        pProb   <- blockParam fArr Borrow
@@ -871,52 +848,53 @@ mkScEmbedSparseTop64Fn nm rows dimD topK =
        stO <- emitStore col pOut.argId oIx red.ref
        closeGrid [pIdx,pProb,pEmb,pOut] cM cD i j [red.ref,stO] [body]
 
-f32Case : FnGraph -> ManifestKind -> Nat -> Nat -> Nat -> ExpectedLaunch -> WorkloadMeta
-f32Case fg kind m n k launch =
-  MkWorkloadMeta (generalKernel fg) kind EmitM2Live (BufFloat DtF32) (BufFloat DtF32) m n k launch AccFragScalar
+f32Case : FpContract -> FnGraph -> ManifestKind -> Nat -> Nat -> Nat -> ExpectedLaunch -> WorkloadMeta
+f32Case fp fg kind m n k launch =
+  MkWorkloadMeta (generalKernel fg) fp kind EmitM2Live (BufFloat DtF32) (BufFloat DtF32) m n k launch AccFragScalar
 
 workload : String -> WorkloadBody -> WorkloadMeta
 workload nm (WDense m n k prec mode {modeOk}) = denseCase nm m n k prec mode {modeOk}
-workload nm (WF16AccOverflow m n k OverflowNativeF16Acc) =
+workload nm (WF16AccOverflow m n k OverflowRelaxedMmaF16Acc) =
   {wmKind := KindF16AccOverflow} (denseCase nm m n k PrecF16 (DenseRelaxedMma RhsNormal EmitM2Live))
-workload nm (WF16AccOverflow m n k OverflowWidenedF32Acc) =
+workload nm (WF16AccOverflow m n k OverflowRelaxedMmaWidenF32Acc) =
   {wmKind := KindF16AccOverflowWidened} (denseCase nm m n k PrecF16 (DenseRelaxedMmaWiden RhsNormal EmitM2Live))
-workload nm (WGateUpGeGluFused m n k prec {accF32} {exactIn} lay {unblocked}) =
+workload nm (WGateUpGeGluFused m n k prec {accF32} {exactIn} lay {unblocked} fp) =
   let ps = densePrecSpec prec
-      fg = mkGateUpGeGluFusedFn nm m n k prec {accF32} {exactIn} lay {unblocked}
-  in MkWorkloadMeta (generalKernel fg) (gateUpKind lay unblocked) EmitM2Live
+      fg = mkGateUpGeGluFusedFn nm m n k prec {accF32} {exactIn} lay {unblocked} fp GeluCoeffCanonical
+  in MkWorkloadMeta (generalKernel fg) fp (gateUpKind lay unblocked) EmitM2Live
                     (BufFloat ps.inDt) (BufFloat ps.outDt) m n k ExpectTiledMma AccFragFloat8x8
-workload nm (WVocabFusedS1 m n k chunks prec lay maskMode) =
+workload nm (WVocabFusedS1 m n k chunks prec lay maskMode dotLaw chunkLaw) =
   let (kind, masked) = case maskMode of
         VocabUnmasked => (KindVocabFusedS1, False)
         VocabMasked => (KindVocabFusedS1Masked, True)
-      fg = mkVocabFusedStage1Fn nm m n k chunks prec lay masked
-  in MkWorkloadMeta (generalKernel fg) kind EmitM2Live (BufFloat (densePrecSpec prec).inDt)
-                    (BufFloat DtF32) m n k ExpectTiledMma AccFragFloat8x8
+      fg = mkVocabFusedStage1Fn nm m n k chunks prec lay masked dotLaw chunkLaw
+  -- The union admits the whole kernel. Each nested fold receives only its own grant.
+  in MkWorkloadMeta (generalKernel fg) (combineRights dotLaw chunkLaw) kind EmitM2Live
+                    (BufFloat (densePrecSpec prec).inDt) (BufFloat DtF32) m n k ExpectTiledMma AccFragFloat8x8
 workload nm (WRowSum m n variant) =
-  let (kind, dt, order, launch) = case variant of
-        RowSumF32Warp => (KindRowSum, BufFloat DtF32, OrderReassocOnly, ExpectWarpPerRow)
-        RowSumF32StrictFmaOnly => (KindRowSumStrict, BufFloat DtF32, OrderStrictFmaOnly, ExpectElement1D)
-        RowSumI64Reassoc => (KindRowSumI64, BufI64, OrderReassocOnly, ExpectElement1D)
-        RowSumBF16Reassoc => (KindRowSumBF16, BufFloat DtBF16, OrderReassocOnly, ExpectElement1D)
-  in MkWorkloadMeta (generalKernel (mkRowSumFn nm dt order)) kind EmitM2Live dt dt m n 0 launch AccFragScalar
+  let (kind, dt, fp, launch) = case variant of
+        RowSumF32Reassoc => (KindRowSum, BufFloat DtF32, reassocOnly, ExpectWarpPerRow)
+        RowSumF32StrictFmaOnly => (KindRowSumStrict, BufFloat DtF32, fmaOnly, ExpectElement1D)
+        RowSumI64Reassoc => (KindRowSumI64, BufI64, reassocOnly, ExpectElement1D)
+        RowSumBF16Reassoc => (KindRowSumBF16, BufFloat DtBF16, reassocOnly, ExpectElement1D)
+  in MkWorkloadMeta (generalKernel (mkRowSumFn nm dt fp)) fp kind EmitM2Live dt dt m n 0 launch AccFragScalar
 workload nm (WPackBlk64 m n dt) =
-  MkWorkloadMeta (generalKernel (mkPackBlk64Fn nm m n dt)) KindPackBlk64 EmitM2Live
+  MkWorkloadMeta (generalKernel (mkPackBlk64Fn nm m n dt)) fpContractStrict KindPackBlk64 EmitM2Live
                  (BufFloat dt) (BufFloat dt) m n 0 ExpectElement2D AccFragScalar
-workload nm (WScSparseTop64 m n k) =
-  MkWorkloadMeta (generalKernel (mkScEmbedSparseTop64Fn nm m n k)) KindScSparseTop64 EmitM2Live
+workload nm (WScSparseTop64 m n k fp) =
+  MkWorkloadMeta (generalKernel (mkScEmbedSparseTop64Fn nm m n k fp)) fp KindScSparseTop64 EmitM2Live
                  (BufFloat DtF16) (BufFloat DtF32) m n k ExpectElement2D AccFragScalar
-workload nm (WGeGlu m n) = f32Case (mkGeGluFn nm m n) KindGeGlu m n 0 ExpectElement2D
-workload nm (WGateUpBadConst m n k) = f32Case (mkGateUpBadConstFn nm m n k) KindGateUpBadConst m n k ExpectElement2D
-workload nm (WVocabOnline m n) = f32Case (mkVocabOnlineFn nm OrderReassocApprox) KindVocabOnline m n 0 ExpectGroupPerRow
-workload nm (WVocabFusedS2 m n) = f32Case (mkVocabOnlineMergeStage2Fn nm) KindVocabFusedS2 m n 0 ExpectGroupPerRow
+workload nm (WGeGlu m n) = f32Case fpContractStrict (mkGeGluFn nm m n) KindGeGlu m n 0 ExpectElement2D
+workload nm (WGateUpBadConst m n k) = f32Case matrixArithmetic (mkGateUpBadConstFn nm m n k) KindGateUpBadConst m n k ExpectElement2D
+workload nm (WVocabOnline m n fp) = f32Case fp (mkVocabOnlineFn nm fp) KindVocabOnline m n 0 ExpectGroupPerRow
+workload nm (WVocabFusedS2 m n fp) = f32Case fp (mkVocabOnlineMergeStage2Fn nm fp) KindVocabFusedS2 m n 0 ExpectGroupPerRow
 workload nm (WSoftmax m n variant) =
-  let (kind, fg, launch) = case variant of
-        SoftmaxOnlineReassocApprox => (KindSoftmax, mkSoftmaxFn nm OrderReassocApprox, ExpectGroupPerRow)
-        SoftmaxStrictFmaOnly => (KindSoftmaxStrict, mkSoftmaxFn nm OrderStrictFmaOnly, ExpectElement1D)
-        SoftmaxTempReassocApprox => (KindSoftmaxTemp, mkSoftmaxTempFn nm, ExpectGroupPerRow)
-        SoftmaxAuxStoreReassocApprox => (KindSoftmaxAux, mkSoftmaxAuxStoreFn nm, ExpectElement1D)
-  in f32Case fg kind m n 0 launch
+  let (kind, build, fp, launch) = case variant of
+        SoftmaxOnlineReassocApprox => (KindSoftmax, mkSoftmaxFn, reassocApprox, ExpectGroupPerRow)
+        SoftmaxStrictFmaOnly => (KindSoftmaxStrict, mkSoftmaxFn, fmaOnly, ExpectElement1D)
+        SoftmaxTempReassocApprox => (KindSoftmaxTemp, mkSoftmaxTempFn, reassocApprox, ExpectGroupPerRow)
+        SoftmaxAuxStoreReassocApprox => (KindSoftmaxAux, mkSoftmaxAuxStoreFn, reassocApprox, ExpectElement1D)
+  in f32Case fp (build nm fp) kind m n 0 launch
 
 ||| Wave 0 Gate 5 quantization honesty probe: builds a verified `w4a`-style
 ||| `uitofp((u32 >> 0) & 15) * sc` reduction graph over raw `u32` weights and
@@ -998,12 +976,12 @@ allWorkloads =
   , MkWorkloadSpec "gateup_256x4224x2816_f16_f32"           (WDense 256 4224 2816 PrecF16F32  (DenseRelaxedMma RhsNormal EmitM2Live))
   , MkWorkloadSpec "gateup_256x4224x2816_bf16_f32"          (WDense 256 4224 2816 PrecBF16F32 (DenseRelaxedMma RhsNormal EmitM2Live))
   , MkWorkloadSpec "geglu_256x2112_f32"                     (WGeGlu 256 2112)
-  , MkWorkloadSpec "gateup_geglu_fused_256x2112x2816_f32"      (WGateUpGeGluFused 256 2112 2816 PrecF32           RhsNormal)
-  , MkWorkloadSpec "gateup_geglu_fused_256x2112x2816_f16_f32"  (WGateUpGeGluFused 256 2112 2816 PrecF16F32        RhsNormal)
-  , MkWorkloadSpec "gateup_geglu_fused_256x2112x2816_bf16_f32" (WGateUpGeGluFused 256 2112 2816 PrecBF16F32       RhsNormal)
-  , MkWorkloadSpec "gateup_geglu_fused_256x2112x2816_f16_cast" (WGateUpGeGluFused 256 2112 2816 PrecF16F32CastF16 RhsNormal)
-  , MkWorkloadSpec "gateup_geglu_fused_odd_17x35x53_f32"       (WGateUpGeGluFused 17  35   53   PrecF32           RhsNormal)
-  , MkWorkloadSpec "gateup_geglu_fused_bt_256x2112x2816_f16_f32" (WGateUpGeGluFused 256 2112 2816 PrecF16F32      RhsTransposed)
+  , MkWorkloadSpec "gateup_geglu_fused_256x2112x2816_f32"      (WGateUpGeGluFused 256 2112 2816 PrecF32           RhsNormal matrixArithmetic)
+  , MkWorkloadSpec "gateup_geglu_fused_256x2112x2816_f16_f32"  (WGateUpGeGluFused 256 2112 2816 PrecF16F32        RhsNormal matrixArithmetic)
+  , MkWorkloadSpec "gateup_geglu_fused_256x2112x2816_bf16_f32" (WGateUpGeGluFused 256 2112 2816 PrecBF16F32       RhsNormal matrixArithmetic)
+  , MkWorkloadSpec "gateup_geglu_fused_256x2112x2816_f16_cast" (WGateUpGeGluFused 256 2112 2816 PrecF16F32CastF16 RhsNormal matrixArithmetic)
+  , MkWorkloadSpec "gateup_geglu_fused_odd_17x35x53_f32"       (WGateUpGeGluFused 17  35   53   PrecF32           RhsNormal matrixArithmetic)
+  , MkWorkloadSpec "gateup_geglu_fused_bt_256x2112x2816_f16_f32" (WGateUpGeGluFused 256 2112 2816 PrecF16F32      RhsTransposed matrixArithmetic)
     -- Negative soundness check: corrupted GELU constant 0.044716 must refuse MMA
   , MkWorkloadSpec "gateup_bad_const_17x35x53_f32"             (WGateUpBadConst 17 35 53)
     -- Vocabulary 256x262144x2816 + row-wise Softmax + online LSE/Entropy/Max
@@ -1016,15 +994,15 @@ allWorkloads =
   , MkWorkloadSpec "softmax_255x1027_f32"                  (WSoftmax 255 1027   SoftmaxOnlineReassocApprox)
   , MkWorkloadSpec "softmax_257x4099_f32"                  (WSoftmax 257 4099   SoftmaxOnlineReassocApprox)
   , MkWorkloadSpec "softmax_0x1027_f32"                    (WSoftmax 0   1027   SoftmaxOnlineReassocApprox)
-  , MkWorkloadSpec "vocab_online_lse_ent_256x262144_f32"   (WVocabOnline 256 262144)
-  , MkWorkloadSpec "vocab_online_lse_ent_1x262144_f32"     (WVocabOnline 1   262144)
-  , MkWorkloadSpec "vocab_online_lse_ent_odd_17x1027_f32"  (WVocabOnline 17  1027)
-  , MkWorkloadSpec "vocab_online_lse_ent_255x1027_f32"     (WVocabOnline 255 1027)
-  , MkWorkloadSpec "vocab_online_lse_ent_257x4099_f32"     (WVocabOnline 257 4099)
-  , MkWorkloadSpec "vocab_online_lse_ent_0x1027_f32"       (WVocabOnline 0   1027)
+  , MkWorkloadSpec "vocab_online_lse_ent_256x262144_f32"   (WVocabOnline 256 262144 reassocApprox)
+  , MkWorkloadSpec "vocab_online_lse_ent_1x262144_f32"     (WVocabOnline 1   262144 reassocApprox)
+  , MkWorkloadSpec "vocab_online_lse_ent_odd_17x1027_f32"  (WVocabOnline 17  1027 reassocApprox)
+  , MkWorkloadSpec "vocab_online_lse_ent_255x1027_f32"     (WVocabOnline 255 1027 reassocApprox)
+  , MkWorkloadSpec "vocab_online_lse_ent_257x4099_f32"     (WVocabOnline 257 4099 reassocApprox)
+  , MkWorkloadSpec "vocab_online_lse_ent_0x1027_f32"       (WVocabOnline 0   1027 reassocApprox)
     -- Cooperative 1-warp-per-row reduction (reassociation only)
-  , MkWorkloadSpec "row_sum_warp_17x1027_f32"              (WRowSum 17  1027 RowSumF32Warp)
-  , MkWorkloadSpec "row_sum_warp_257x4099_f32"             (WRowSum 257 4099 RowSumF32Warp)
+  , MkWorkloadSpec "row_sum_warp_17x1027_f32"              (WRowSum 17  1027 RowSumF32Reassoc)
+  , MkWorkloadSpec "row_sum_warp_257x4099_f32"             (WRowSum 257 4099 RowSumF32Reassoc)
     -- Strict reduction order preservation (FMA only)
   , MkWorkloadSpec "row_sum_strict_fma_only_17x1027_f32"   (WRowSum  17 1027 RowSumF32StrictFmaOnly)
   , MkWorkloadSpec "softmax_strict_fma_only_17x1027_f32"   (WSoftmax 17 1027 SoftmaxStrictFmaOnly)
@@ -1035,8 +1013,8 @@ allWorkloads =
   , MkWorkloadSpec "softmax_temp_17x257_f32"               (WSoftmax 17 257 SoftmaxTempReassocApprox)
   , MkWorkloadSpec "softmax_aux_store_17x257_f32"          (WSoftmax 17 257 SoftmaxAuxStoreReassocApprox)
     -- Wave 0 Gate 4: Live silicon PrecF16 (simdgroup_half8x8 -> +Inf) vs widened (simdgroup_float8x8 -> 0.0h)
-  , MkWorkloadSpec "f16_acc_overflow_1x1x2048"             (WF16AccOverflow 1 1 2048 OverflowNativeF16Acc)
-  , MkWorkloadSpec "f16_acc_overflow_widened_1x1x2048"     (WF16AccOverflow 1 1 2048 OverflowWidenedF32Acc)
+  , MkWorkloadSpec "f16_acc_overflow_1x1x2048"             (WF16AccOverflow 1 1 2048 OverflowRelaxedMmaF16Acc)
+  , MkWorkloadSpec "f16_acc_overflow_widened_1x1x2048"     (WF16AccOverflow 1 1 2048 OverflowRelaxedMmaWidenF32Acc)
     -- Wave C: Blocked-N packing (`W[N, K] -> W_blk[N/64, K, 64]`)
   , MkWorkloadSpec "pack_blk64_262144x2816_f16"            (WPackBlk64 262144 2816 DtF16)
   , MkWorkloadSpec "pack_blk64_262144x2816_bf16"           (WPackBlk64 262144 2816 DtBF16)
@@ -1049,13 +1027,13 @@ allWorkloads =
   , MkWorkloadSpec "dense_bf16_via_fp16_256x2816x2816"     (WDense 256 2816 2816 PrecBF16ViaF16F32 (DenseRelaxedMma RhsNormal EmitM2Live))
   , MkWorkloadSpec "gateup_256x4224x2816_bf16_via_fp16"    (WDense 256 4224 2816 PrecBF16ViaF16F32 (DenseRelaxedMma RhsNormal EmitM2Live))
     -- Wave C: 2-dispatch Fused Online Vocabulary (Stage 1 + Stage 2)
-  , MkWorkloadSpec "vocab_fused_s1_256x262144x2816_f16_f32"  (WVocabFusedS1 256 262144 2816 64 PrecF16F32  (RhsBlockedN 64) VocabUnmasked)
-  , MkWorkloadSpec "vocab_fused_s1_256x262144x2816_bf16_f32" (WVocabFusedS1 256 262144 2816 64 PrecBF16F32 (RhsBlockedN 64) VocabUnmasked)
-  , MkWorkloadSpec "vocab_fused_s1_odd_17x4099x53_f32"       (WVocabFusedS1 17  4099   53   8  PrecF32     RhsNormal        VocabUnmasked)
-  , MkWorkloadSpec "vocab_fused_s1_adv_17x515x53_f32"        (WVocabFusedS1 17  515    53   8  PrecF32     RhsNormal        VocabMasked)
-  , MkWorkloadSpec "vocab_fused_s2_merge_f32"                (WVocabFusedS2 256 64)
+  , MkWorkloadSpec "vocab_fused_s1_256x262144x2816_f16_f32"  (WVocabFusedS1 256 262144 2816 64 PrecF16F32  (RhsBlockedN 64) VocabUnmasked matrixArithmetic reassocApprox)
+  , MkWorkloadSpec "vocab_fused_s1_256x262144x2816_bf16_f32" (WVocabFusedS1 256 262144 2816 64 PrecBF16F32 (RhsBlockedN 64) VocabUnmasked matrixArithmetic reassocApprox)
+  , MkWorkloadSpec "vocab_fused_s1_odd_17x4099x53_f32"       (WVocabFusedS1 17  4099   53   8  PrecF32     RhsNormal        VocabUnmasked matrixArithmetic reassocApprox)
+  , MkWorkloadSpec "vocab_fused_s1_adv_17x515x53_f32"        (WVocabFusedS1 17  515    53   8  PrecF32     RhsNormal        VocabMasked matrixArithmetic reassocApprox)
+  , MkWorkloadSpec "vocab_fused_s2_merge_f32"                (WVocabFusedS2 256 64 reassocApprox)
     -- Wave C: Explicit sparse top-64 continuous embedding gather-dot
-  , MkWorkloadSpec "sc_embed_sparse_top64_256x2816_f16_f32"  (WScSparseTop64 256 2816 64)
+  , MkWorkloadSpec "sc_embed_sparse_top64_256x2816_f16_f32"  (WScSparseTop64 256 2816 64 fmaOnly)
   ] ++ concatMap familyWorkloads allGpuProfiles
   where
     familyWorkloads : GpuProfileId -> List WorkloadSpec
@@ -1265,12 +1243,14 @@ emitOneWorkload w = do
   kernel <- mapFst show (verifySource (gpuProfileTarget p) meta.wmKernel)
   Right spec <- pure (planGpuKernel (ProfMetal tier) (request meta) kernel)
     | Left err => Left (w.name ++ ": " ++ show err)
+  Right law <- pure (requireArithmetic meta.wmGrant spec)
+    | Left err => Left (w.name ++ ": " ++ show err)
   vl <- verifyLaunchContract w.name meta spec
   source <- mapFst show (emitMetal [spec])
   unless (isPrefixOf ("// " ++ show p ++ "\n") source) (Left ("wrong profile for " ++ w.name))
   unless (containsSubstr ("kernel void " ++ w.name ++ "(") source) (Left ("missing entry point " ++ w.name))
   detAcc <- verifyEmittedMsl w.name meta.wmAccFrag source
-  let note = "contract=" ++ fpContractName (requiredArithmetic spec) ++ ",acc_frag=" ++ detectedAccFragStr detAcc
+  let note = "contract=" ++ fpContractName law ++ ",acc_frag=" ++ detectedAccFragStr detAcc
       row = formatManifestRow w meta spec vl file
       f16 = spec.usesTensorMma && isBufF16 meta.wmInDt && isBufF16 meta.wmOutDt
       diag = if spec.usesTensorMma then Nothing else Just (w.name ++ " [" ++ vl.vlDescriptor ++ "; " ++ note ++ "]")

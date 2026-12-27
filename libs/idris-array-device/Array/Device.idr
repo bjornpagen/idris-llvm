@@ -234,21 +234,12 @@ denseArgs vs kernel slots = do
           (r.rows,r.cols) == dims) (Left "product view shape mismatch")
   Right args
 
-record Render where
-  constructor Rendered
-  source : String
-  alignment : List Nat
-  registers : Nat
-
-render : (p : GpuProfileId) -> GpuKernelSpec p -> Either String Render
-render (ProfMetal tier) s = do
-  code <- mapFst show (emitMetal [s])
-  let align = \t => (if s.usesTensorMma && isArrayTy t then 2 else 1) * deviceStride (arrayElemTy t)
-  pure (Rendered code (map (align . (.ty)) s.params) 0)
+render : (p : GpuProfileId) -> GpuKernelSpec p -> Either String (String, Nat)
+render (ProfMetal tier) s = (, 0) <$> mapFst show (emitMetal [s])
 render (ProfPtx tier) s = do
   ptx <- mapFst show (emitPTX tier [s])
   [plan] <- pure ptx.bindingPlans | _ => Left "expected one PTX entry"
-  pure (Rendered ptx.ptxSource (map (.alignBytes) plan.params) plan.maxRegsPerThread)
+  pure (ptx.ptxSource, plan.maxRegsPerThread)
 
 engine : MatrixEngine p -> Bits64
 engine AppleMatrix = 1
@@ -261,15 +252,15 @@ features s =
   let flag : Bits64 = if any (\a => arrayElemTy a.ty == TBF16) s.params then 4 else 0
   in case s.launch of MapTiledMma c => flag .|. engine c.engine; _ => flag
 
-slot : Registry Port -> DagBinding -> KernelParam -> Nat -> Either String (Block, Block)
-slot vs (BindBuf s r) param align = do
+slot : Registry Port -> DagBinding -> (KernelParam, Nat) -> Either String (Block, Block)
+slot vs (BindBuf s r) (param, align) = do
   Resolved i v _ a <- viewAt vs s
   let (dt,t) = encoding v.dtype
   unless (isArrayTy param.ty && arrayElemTy param.ty == t && align >= dtypeBytes v.dtype &&
           align <= a.align && (param.access == ParamReadOnly) == (access r == 1))
     (Left ("GPU argument ABI mismatch " ++ s))
   pure (byte 1 <+> byte dt <+> byte (access r) <+> extent align, count32 i)
-slot _ (BindI64 i) param align = do
+slot _ (BindI64 i) (param, align) = do
   unless (param.ty == TInt W64 Signed && align == 8 && i >= -9223372036854775808 && i <= 9223372036854775807)
     (Left "GPU scalar ABI mismatch")
   pure (byte 2 <+> byte 5 <+> byte 0 <+> extent 8, word64 (cast i))
@@ -279,15 +270,15 @@ encodeOp : {p : GpuProfileId} -> {0 spec : GpuKernelSpec p} -> BoundLaunch p spe
 encodeOp ready law vs name k = do
   let s = boundSpec ready
   DispatchRun x y z bx by bz <- pure (boundGrid ready) | _ => Left "empty operation in live DAG"
-  rendered <- render p s
-  unless (length s.params == length k.bindings && length rendered.alignment == length s.params)
-    (Left ("GPU argument count mismatch " ++ name))
-  args <- sequence (zipWith3 (slot vs) k.bindings s.params rendered.alignment)
+  let ps = launchParams s
+  unless (length ps == length k.bindings) (Left ("GPU argument count mismatch " ++ name))
+  args <- sequence (zipWith (slot vs) k.bindings ps)
+  (source, registers) <- render p s
   let needs = features s
-      def = label s.name <+> codeBytes rendered.source <+> byte law <+> word64 needs
+      def = label s.name <+> codeBytes source <+> byte law <+> word64 needs
           <+> label (launchModeName s.launch) <+> count32 (gpuLimits p).group.subgroupWidth
           <+> extent s.staticBill.staticSharedBytes <+> extent s.staticBill.dynamicSharedBytes
-          <+> count32 rendered.registers <+> table fst args
+          <+> count32 registers <+> table fst args
       run = foldMap (\n => byte 1 <+> extent n) (the (List Nat) [x,y,z])
           <+> count32 bx <+> count32 by <+> count32 bz <+> foldMap snd args <+> byte 1
   pure (needs, def, run)
@@ -472,7 +463,9 @@ arguments p sources args = do
       let (key, access) = case b.role of
             RoleOutput => (fresh, ParamReadWrite)
             _ => (b.backingId, ParamReadOnly)
-      Right (BufferArg key access (TLArray 1 t) b.backingBytes)
+      Right $ case p.target of
+        TargetCpuNative => BufferArg key access (TLArray 1 t) b.backingBytes
+        TargetGpu _ => let a = arrayAllocation b in SliceArg key 0 a.bytes a.bytes a.align access (TLArray 1 t)
 
     bind : Nat -> List TensorBindingDesc -> Either Refusal (List LaunchArg)
     bind _ [] = Right []

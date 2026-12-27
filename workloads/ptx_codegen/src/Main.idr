@@ -31,10 +31,10 @@ emitCase tier wc = do
   let DispatchRun {} = boundGrid ready | _ => Left "nonempty workload was skipped"
   case wc.expectation of
     DenseMma _ _ => do
-      let x :: BufferArg key mode t (S bytes) :: rest = wc.buffers
+      let x :: SliceArg key off (S bytes) capacity align mode t :: rest = wc.buffers
             | _ => Left "matrix workload needs a nonempty RHS"
       Left (PlanStorageError (ShortBuffer (AtSlot 1))) <-
-        pure (bindLaunch spec (x :: BufferArg key mode t bytes :: rest))
+        pure (bindLaunch spec (x :: SliceArg key off bytes capacity align mode t :: rest))
         | _ => Left "matrix RHS accepted with its last byte missing"
       Right ()
     _ => Right ()

@@ -49,13 +49,13 @@ input slot t n = BufferArg slot ParamReadOnly (TLArray 1 t) (n * deviceStride t)
 output : Ty -> Nat -> LaunchArg
 output t n = BufferArg 3 ParamReadWrite (TLArray 1 t) (n * deviceStride t)
 
-dense : String -> (m, n, k : Nat) -> DensePrec -> RhsLayout -> Expectation -> WorkloadCase
-dense nm m n k prec layout want =
+dense : FpContract -> String -> (m, n, k : Nat) -> DensePrec -> RhsLayout -> Expectation -> WorkloadCase
+dense fp nm m n k prec layout want =
   let ps = densePrecSpec prec
       ty = floatTy ps.inDt
-      fp = case want of DenseMma _ _ => relaxed; _ => fpContractStrict
+      matrix = \slot, n => let bytes = n * deviceStride ty in SliceArg slot 0 bytes bytes 16 ParamReadOnly (TLArray 1 ty)
   in Example (denseProduct nm (FixedRows m) n k prec layout fp 0)
-             [input 1 ty (m*k), input 2 ty (n*k), output (floatTy ps.outDt) (m*n)] want
+             [matrix 1 (m*k), matrix 2 (n*k), output (floatTy ps.outDt) (m*n)] want
 
 -- Same-width products additionally cover reversed parameter order and
 -- integer accumulation, which are outside the library's F32 result surface.
@@ -82,11 +82,10 @@ plain nm t mul {ar} {ok} zero m n k swap =
         globalRange rootId row mN i [inner] children
   in Example (generalKernel fg) [input 1 t (if swap then n*k else m*k), input 2 t (if swap then m*k else n*k), output t (m*n)] Scalar
 
-foldRows : String -> (t : Ty) -> {auto 0 flt : IsArithFloat t} -> (op : AcOp) ->
+foldRows : FpContract -> String -> (t : Ty) -> {auto 0 flt : IsArithFloat t} -> (op : AcOp) ->
            {auto 0 ok : ReduceTyping op t} -> Bits64 -> Expectation -> WorkloadCase
-foldRows nm t {flt} op {ok} bits want =
-  let fp = case want of WarpReduction => relaxed; _ => fpContractStrict
-      fg = arrayKernel nm (FixedRows 16) [(TLArray 1 t, Borrow), (TLArray 1 t, Unique)] $ \[x,y], n => do
+foldRows fp nm t {flt} op {ok} bits want =
+  let fg = arrayKernel nm (FixedRows 16) [(TLArray 1 t, Borrow), (TLArray 1 t, Unique)] $ \[x,y], n => do
         (row ** i) <- gridAxis
         (col ** q) <- gridAxis
         width <- extent 64 rootId
@@ -145,35 +144,35 @@ badCast = (pairMap "no_finite" (TInt W32 Unsigned) i32T i32T (casts False) Scala
 
 export
 badWarps : List KernelSource
-badWarps = [ (foldRows "warp_bmax" TBF16 AcMax f64NegInfBits WarpReduction).kernel
-           , (foldRows "warp_bmin" TBF16 AcMin f64PosInfBits WarpReduction).kernel ]
+badWarps = [ (foldRows relaxed "warp_bmax" TBF16 AcMax f64NegInfBits WarpReduction).kernel
+           , (foldRows relaxed "warp_bmin" TBF16 AcMin f64PosInfBits WarpReduction).kernel ]
 
 export
 tail40 : WorkloadCase
-tail40 = dense "tail40" 65 72 40 PrecF16F32 RhsNormal (DenseMma "f16" False)
+tail40 = dense relaxed "tail40" 65 72 40 PrecF16F32 RhsNormal (DenseMma "f16" False)
 
 export
 cases : List WorkloadCase
 cases =
-  [ dense "f16" 64 64 32 PrecF16F32 RhsNormal (DenseMma "f16" False)
-  , dense "bf16" 64 64 32 PrecBF16F32 RhsNormal (DenseMma "bf16" False)
-  , dense "transpose_f16" 129 72 32 PrecF16F32 RhsTransposed (DenseMma "f16" True)
-  , dense "transpose_bf16" 65 72 32 PrecBF16F32 RhsTransposed (DenseMma "bf16" True)
-  , dense "tail48" 65 72 48 PrecF16F32 RhsNormal (DenseMma "f16" False)
-  , dense "strict_f32" 64 64 32 PrecF32 RhsNormal Scalar
-  , dense "strict_f16" 65 70 36 PrecF16F32 RhsNormal Scalar
-  , dense "strict_tail" 65 72 40 PrecF32 RhsNormal Scalar
+  [ dense relaxed "f16" 64 64 32 PrecF16F32 RhsNormal (DenseMma "f16" False)
+  , dense relaxed "bf16" 64 64 32 PrecBF16F32 RhsNormal (DenseMma "bf16" False)
+  , dense relaxed "transpose_f16" 129 72 32 PrecF16F32 RhsTransposed (DenseMma "f16" True)
+  , dense relaxed "transpose_bf16" 65 72 32 PrecBF16F32 RhsTransposed (DenseMma "bf16" True)
+  , dense relaxed "tail48" 65 72 48 PrecF16F32 RhsNormal (DenseMma "f16" False)
+  , dense fpContractStrict "strict_f32" 64 64 32 PrecF32 RhsNormal Scalar
+  , dense fpContractStrict "strict_f16" 65 70 36 PrecF16F32 RhsNormal Scalar
+  , dense fpContractStrict "strict_tail" 65 72 40 PrecF32 RhsNormal Scalar
   , plain "bf16_result" TBF16 AluFMul (floatValue TBF16 0) 64 64 32 False
   , plain "bf16_tail" TBF16 AluFMul (floatValue TBF16 0) 65 72 40 False
   , plain "swap_f32" TF32 AluFMul (floatValue TF32 0) 64 64 32 True
   , plain "exact_i32" i32T AluMul (int32 0) 64 64 32 False
-  , foldRows "strict_neg" TF32 AcAdd f64NegZeroBits (StrictReduction "add.rn.f32")
-  , foldRows "strict_pos" TF32 AcAdd 0 (StrictReduction "add.rn.f32")
-  , foldRows "strict_double" TF64 AcAdd f64NegZeroBits (StrictReduction "add.rn.f64")
-  , foldRows "warp_sum" TF32 AcAdd 0 WarpReduction
-  , foldRows "warp_max" TF32 AcMax f64NegInfBits WarpReduction
-  , foldRows "serial_bmax" TBF16 AcMax f64NegInfBits (StrictReduction "max.f32")
-  , foldRows "serial_bmin" TBF16 AcMin f64PosInfBits (StrictReduction "min.f32")
+  , foldRows fpContractStrict "strict_neg" TF32 AcAdd f64NegZeroBits (StrictReduction "add.rn.f32")
+  , foldRows fpContractStrict "strict_pos" TF32 AcAdd 0 (StrictReduction "add.rn.f32")
+  , foldRows fpContractStrict "strict_double" TF64 AcAdd f64NegZeroBits (StrictReduction "add.rn.f64")
+  , foldRows relaxed "warp_sum" TF32 AcAdd 0 WarpReduction
+  , foldRows relaxed "warp_max" TF32 AcMax f64NegInfBits WarpReduction
+  , foldRows fpContractStrict "serial_bmax" TBF16 AcMax f64NegInfBits (StrictReduction "max.f32")
+  , foldRows fpContractStrict "serial_bmin" TBF16 AcMin f64PosInfBits (StrictReduction "min.f32")
   , pairMap "fne" TF32 TF32 TF32 (\r,x,y => emitWhere TF32 r !(emitAlu AluFNe TBool r [x,y]) x y) Unordered
   , pairMap "casts" (TInt W32 Unsigned) i32T i32T (casts True) Scalar
   , pairMap "bitops" u64T i64T i64T bits64 Scalar
