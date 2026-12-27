@@ -186,7 +186,7 @@ encodeRequestHeader hw src = claim hw src ++ encodeModuleHeader src.input.mod []
 ||| Stream the canonical `UIRQ 22` request chunk by chunk without materializing
 ||| a single whole-module byte list.
 export
-feedRequestChunks : Monad m => (List Bits8 -> m ()) -> (hw : HwTarget) -> SourceGraph hw imports -> m ()
+feedRequestChunks : Monad f => (List Bits8 -> f ()) -> (hw : HwTarget) -> SourceGraph hw imports -> f ()
 feedRequestChunks emit hw src = emit (encodeRequestHeader hw src) >> traverse_ (emit . encodeFnBody) src.input.mod.fns
 
 export
@@ -288,7 +288,7 @@ captureProof : (hw : HwTarget) -> (src : SourceGraph hw imports) -> Either Reque
 captureProof hw src = do
   Nothing <- pure (find (\f => fastHasPrefix "idris_batch_" f.fnName || fastHasPrefix "idris_at_home_" f.fnName) src.input.mod.fns)
     | Just f => Left (ErrUnboundPlacement f.fnName)
-  traverse_ (mapFst ErrRequestWire . wireStringRoundtrip)
+  traverse_ (\s => mapFst ErrRequestWire (const () <$> wireStringRoundtrip s))
     (normalizeOrigin src.origin :: src.intent.programName :: src.intent.rules ++ src.intent.providers ++ map fst src.interpretation.producers)
   Because body <- mapFst ErrRequestWire (wireModuleRoundtrip src.input.mod)
   Right (Because (pushed (claim hw src) {bs = encodeModuleHeader src.input.mod []} $
