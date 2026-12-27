@@ -139,3 +139,40 @@ public export
 0 typedAdmitsGuardedFin3Cast :
   Binding UOp.Types.emptyTypeEnv [TInt W8 Unsigned] [FFinBelow 3 Here] (TFin 3)
 typedAdmitsGuardedFin3Cast = ECast CastBitcast Here (TFin 3)
+
+public export
+0 invalidFinOpsRejected :
+  (isScrutTyBool (TFin 0) = False,
+   isScrutTyBool (TFin 1) = False,
+   isScrutTyBool (TFin 256) = False,
+   isScrutTyBool (TFin 3) = True,
+   decideAluTyping AluEq [TFin 0, TFin 0] TBool = Nothing,
+   decideAluTyping AluEq [TFin 1, TFin 1] TBool = Nothing,
+   decideAluTyping AluEq [TFin 256, TFin 256] TBool = Nothing,
+   decideAluTyping AluNe [TFin 0, TFin 0] TBool = Nothing,
+   decideAluTyping AluNe [TFin 1, TFin 1] TBool = Nothing,
+   decideAluTyping AluNe [TFin 256, TFin 256] TBool = Nothing,
+   decideCastTyping CastNumWiden (TFin 0) TBig = Nothing,
+   decideCastTyping CastNumWiden (TFin 1) TBig = Nothing,
+   decideCastTyping CastNumWiden (TFin 256) TBig = Nothing,
+   foldAlu AluEq TBool [CFin 0 0, CFin 0 0] = Nothing,
+   foldCast CastNumWiden TBig (CFin 0 0) = Nothing,
+   foldCast CastBitcast (TFin 3) (CBits W8 Unsigned 4) = Nothing,
+   foldCast CastBitcast (TFin 3) (CBits W8 Unsigned 2) = Just (CFin 3 2))
+invalidFinOpsRejected =
+  (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+
+public export
+0 packed4CodeTableLaws :
+  (packed4FromCode (packed4Code P4E2M1) = Just P4E2M1,
+   packed4FromCode (packed4Code P4S4) = Just P4S4,
+   packed4FromCode (packed4Code P4U4) = Just P4U4,
+   packed4FromCode 3 = Nothing)
+packed4CodeTableLaws = (Refl, Refl, Refl, Refl)
+
+public export
+0 narrowFinCheckedAgrees :
+  {bound : Bits64} -> (src : FinBoundSource bound) ->
+  (v : Value (TInt (finBoundWidth bound) Unsigned)) ->
+  narrowFinChecked src v = scalarCast (CTUIntFin {b = bound} {valid = finBoundSourceValid src}) v
+narrowFinCheckedAgrees _ _ = Refl

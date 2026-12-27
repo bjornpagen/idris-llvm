@@ -18,24 +18,6 @@ import UOp.Types
 
 %default total
 
--- Single-source wire-code table decoding and universal converse canonicality
-
-public export
-decodeCodeTable : (a -> Bits8) -> List a -> Bits8 -> Maybe a
-decodeCodeTable _    []        _ = Nothing
-decodeCodeTable code (x :: xs) b =
-  case decEq (code x) b of
-    Yes _ => Just x
-    No  _ => decodeCodeTable code xs b
-
-public export
-0 decodeCodeTableCanon : (code : a -> Bits8) -> (xs : List a) -> (b : Bits8) -> (x : a) ->
-                         decodeCodeTable code xs b = Just x -> code x = b
-decodeCodeTableCanon _    []        _ _ prf = absurd prf
-decodeCodeTableCanon code (y :: ys) b x prf with (decEq (code y) b)
-  _ | Yes eq = case prf of Refl => eq
-  _ | No  _  = decodeCodeTableCanon code ys b x prf
-
 -- Closed 38-op opcode set (hard cap <= 45)
 
 public export
@@ -422,11 +404,11 @@ data AluBinTyping : AluOp -> Ty -> Ty -> Ty -> Type where
   ABTEqInt    : AluBinTyping AluEq      (TInt w s) (TInt w s) TBool
   ABTEqBool   : AluBinTyping AluEq      TBool TBool TBool
   ABTEqChar   : AluBinTyping AluEq      TChar TChar TBool
-  ABTEqFin    : AluBinTyping AluEq      (TFin b) (TFin b) TBool
+  ABTEqFin    : {auto 0 valid : ValidFinBound b} -> AluBinTyping AluEq      (TFin b) (TFin b) TBool
   ABTNeInt    : AluBinTyping AluNe      (TInt w s) (TInt w s) TBool
   ABTNeBool   : AluBinTyping AluNe      TBool TBool TBool
   ABTNeChar   : AluBinTyping AluNe      TChar TChar TBool
-  ABTNeFin    : AluBinTyping AluNe      (TFin b) (TFin b) TBool
+  ABTNeFin    : {auto 0 valid : ValidFinBound b} -> AluBinTyping AluNe      (TFin b) (TFin b) TBool
   ABTSLt      : AluBinTyping AluSLt     (TInt w Signed) (TInt w Signed) TBool
   ABTSLe      : AluBinTyping AluSLe     (TInt w Signed) (TInt w Signed) TBool
   ABTULt      : AluBinTyping AluULt     (TInt w Unsigned) (TInt w Unsigned) TBool
@@ -640,14 +622,15 @@ decideEqNe : (op : AluOp) ->
              ({w : Width} -> {s : Signedness} -> AluBinTyping op (TInt w s) (TInt w s) TBool) ->
              AluBinTyping op TBool TBool TBool ->
              AluBinTyping op TChar TChar TBool ->
-             ({b : Bits64} -> AluBinTyping op (TFin b) (TFin b) TBool) ->
+             ({b : Bits64} -> {auto 0 valid : ValidFinBound b} -> AluBinTyping op (TFin b) (TFin b) TBool) ->
              (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
 decideEqNe op cInt _     _     _    [TInt w1 s1, TInt w2 s2] TBool = decideIntCmp op cInt [TInt w1 s1, TInt w2 s2] TBool
 decideEqNe _  _    cBool _     _    [TBool, TBool]           TBool = Just (ATBin cBool)
 decideEqNe _  _    _     cChar _    [TChar, TChar]           TBool = Just (ATBin cChar)
-decideEqNe _  _    _     _     cFin [TFin b1, TFin b2]       TBool = case decEq b1 b2 of
-  Yes Refl => Just (ATBin cFin)
-  No  _    => Nothing
+decideEqNe _  _    _     _     cFin [TFin b1, TFin b2]       TBool =
+  case (decEq b1 b2, decBoolTrue (isValidFinBound b1)) of
+    (Yes Refl, Just valid) => Just (ATBin (cFin {valid}))
+    _                      => Nothing
 decideEqNe _  _    _     _     _    _                        _     = Nothing
 
 ||| Single-source decision procedure for `AluTyping` (exhaustive over all 65 `AluOp`s).
@@ -856,7 +839,7 @@ data CastTyping : CastOp -> Ty -> Ty -> Type where
   CTUIntFin        : {auto 0 valid : ValidFinBound b} ->
                      CastTyping CastBitcast (TInt (finBoundWidth b) Unsigned) (TFin b)
   CTNumWiden       : CastTyping CastNumWiden (TInt w s) TBig
-  CTFinWiden       : CastTyping CastNumWiden (TFin b) TBig
+  CTFinWiden       : {auto 0 valid : ValidFinBound b} -> CastTyping CastNumWiden (TFin b) TBig
   CTNumWidenFloat  : {auto 0 fltA : IsArithFloat a} -> {auto 0 fltB : IsArithFloat b} ->
                      {auto 0 ok : floatRank a < floatRank b = True} ->
                      CastTyping CastNumWiden a b
@@ -947,7 +930,7 @@ decideBitcastOnly _           _ _ = Nothing
 
 public export
 decideBigDst : (cop : CastOp) -> (a : Ty) -> Maybe (CastTyping cop a TBig)
-decideBigDst CastNumWiden (TFin _)   = Just CTFinWiden
+decideBigDst CastNumWiden (TFin b)   = map (\valid => CTFinWiden {valid}) (decBoolTrue (isValidFinBound b))
 decideBigDst CastNumWiden (TInt _ _) = Just CTNumWiden
 decideBigDst _            _          = Nothing
 
@@ -964,7 +947,7 @@ decideFinDst CastBitcast (TInt w Unsigned) b =
     _                      => Nothing
 decideFinDst _ _ _ = Nothing
 
-||| Single-source decision procedure for `CastTyping` (exhaustive over all 26 `Ty`s).
+||| Single-source decision procedure for `CastTyping` (exhaustive over all 27 `Ty`s).
 ||| Dispatches on the destination type first so capability types (`TReuseTok`,
 ||| `THolePtr _`) reject every cast in one definitional step (`Refl`).
 public export
@@ -2038,7 +2021,7 @@ decodeSlotAccess op result args = case args of
 
 public export
 0 slotSignature : BufferAction () -> Ty -> List Ty -> Bool
-slotSignature op result args = maybe False (const True) (decodeSlotAccess op result (map (, ()) args))
+slotSignature op result args = isJust (decodeSlotAccess op result (map (, ()) args))
 
 -- A closed suspension may still allocate a fresh memo on each execution.
 public export

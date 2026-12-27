@@ -49,10 +49,7 @@ byteClassForBound n =
 
 public export
 pow2Width : Width -> Integer
-pow2Width W8  = 256
-pow2Width W16 = 65536
-pow2Width W32 = 4294967296
-pow2Width W64 = 18446744073709551616
+pow2Width = widthMod
 
 ||| Exact byte-class width for a strict sub-word `Fin` upper bound (`2 <= b < 2^64`).
 public export
@@ -62,6 +59,24 @@ finBoundWidth n =
   else if n <= 65536 then W16
   else if n <= 4294967296 then W32
   else W64
+
+-- Single-source wire-code table decoding and universal converse canonicality
+
+public export
+decodeCodeTable : (a -> Bits8) -> List a -> Bits8 -> Maybe a
+decodeCodeTable _    []        _ = Nothing
+decodeCodeTable code (x :: xs) b =
+  case decEq (code x) b of
+    Yes _ => Just x
+    No  _ => decodeCodeTable code xs b
+
+public export
+0 decodeCodeTableCanon : (code : a -> Bits8) -> (xs : List a) -> (b : Bits8) -> (x : a) ->
+                         decodeCodeTable code xs b = Just x -> code x = b
+decodeCodeTableCanon _    []        _ _ prf = absurd prf
+decodeCodeTableCanon code (y :: ys) b x prf with (decEq (code y) b)
+  _ | Yes eq = case prf of Refl => eq
+  _ | No  _  = decodeCodeTableCanon code ys b x prf
 
 ||| Packed 4-bit nibble pairs (1 byte = 2 packed 4-bit elements, unmanaged scalar).
 public export
@@ -74,11 +89,17 @@ packed4Code P4S4   = 1
 packed4Code P4U4   = 2
 
 public export
+allPacked4Kinds : List Packed4Kind
+allPacked4Kinds = [P4E2M1, P4S4, P4U4]
+
+public export
 packed4FromCode : Bits8 -> Maybe Packed4Kind
-packed4FromCode 0 = Just P4E2M1
-packed4FromCode 1 = Just P4S4
-packed4FromCode 2 = Just P4U4
-packed4FromCode _ = Nothing
+packed4FromCode = decodeCodeTable packed4Code allPacked4Kinds
+
+public export
+0 packed4Canon : (b : Bits8) -> (k : Packed4Kind) ->
+                 packed4FromCode b = Just k -> packed4Code k = b
+packed4Canon = decodeCodeTableCanon packed4Code allPacked4Kinds
 
 public export
 decEqPacked4Kind : (a, b : Packed4Kind) -> Dec (a = b)
@@ -346,19 +367,16 @@ data IsScrutTy : Ty -> Type where
   ScrutBool : IsScrutTy TBool
   ScrutInt  : IsScrutTy (TInt w s)
   ScrutChar : IsScrutTy TChar
-  ScrutFin  : IsScrutTy (TFin b)
+  ScrutFin  : {auto 0 valid : ValidFinBound b} -> IsScrutTy (TFin b)
 
 public export
 isScrutTyBool : Ty -> Bool
 isScrutTyBool TBool      = True
 isScrutTyBool (TInt _ _) = True
 isScrutTyBool TChar      = True
-isScrutTyBool (TFin _)   = True
+isScrutTyBool (TFin b)   = isValidFinBound b
 isScrutTyBool _          = False
 
-||| Bitcastable raw scalar pairs of equal bit width.
-||| Capability and heap types (`TReuseTok`, `THolePtr`, `TSum`, `TLArray`, ...)
-||| are intentionally excluded so casts can NEVER forge capabilities.
 public export
 isFloatTy : Ty -> Bool
 isFloatTy TF64    = True
@@ -379,6 +397,9 @@ floatRank TF32    = 3
 floatRank TF64    = 4
 floatRank _       = 0
 
+||| Bitcastable raw scalar pairs of equal bit width.
+||| Capability and heap types (`TReuseTok`, `THolePtr`, `TSum`, `TLArray`, ...)
+||| are intentionally excluded so casts can NEVER forge capabilities.
 public export
 data CanBitcast : Ty -> Ty -> Type where
   BitcastIntSign    : CanBitcast (TInt w s1) (TInt w s2)

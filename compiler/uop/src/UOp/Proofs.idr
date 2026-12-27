@@ -271,7 +271,7 @@ castFacts (CTUIntFin {b} {valid}) =
   rewrite decEqRefl decEqWidth (finBoundWidth b) in
   rewrite boolTrueRestore (isValidFinBound b) valid in (Refl, Refl)
 castFacts CTNumWiden = (Refl, Refl)
-castFacts CTFinWiden = (Refl, Refl)
+castFacts (CTFinWiden {b} {valid}) = rewrite boolTrueRestore (isValidFinBound b) valid in (Refl, Refl)
 castFacts (CTNumWidenFloat {a} {fltA} {fltB = AFF16} {ok}) =
   rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF16) ok in rewrite floatImmediate fltA in (Refl, Refl)
 castFacts (CTNumWidenFloat {a} {fltA} {fltB = AFBF16} {ok}) =
@@ -478,11 +478,13 @@ aluFacts (ATBin (ABTFPow {flt}))         = MkAluFacts (decideBinFloatSound     A
 aluFacts (ATBin (ABTEqInt {w} {s}))      = MkAluFacts (decideIntCmpSound       AluEq     ABTEqInt  w s) (Left PSBool)
 aluFacts (ATBin ABTEqBool)               = MkAluFacts Refl (Left PSBool)
 aluFacts (ATBin ABTEqChar)               = MkAluFacts Refl (Left PSBool)
-aluFacts (ATBin (ABTEqFin {b}))          = MkAluFacts (rewrite decEqRefl decEq b in Refl) (Left PSBool)
+aluFacts (ATBin (ABTEqFin {b} {valid})) =
+  MkAluFacts (rewrite decEqRefl decEq b in rewrite boolTrueRestore (isValidFinBound b) valid in Refl) (Left PSBool)
 aluFacts (ATBin (ABTNeInt {w} {s}))      = MkAluFacts (decideIntCmpSound       AluNe     ABTNeInt  w s) (Left PSBool)
 aluFacts (ATBin ABTNeBool)               = MkAluFacts Refl (Left PSBool)
 aluFacts (ATBin ABTNeChar)               = MkAluFacts Refl (Left PSBool)
-aluFacts (ATBin (ABTNeFin {b}))          = MkAluFacts (rewrite decEqRefl decEq b in Refl) (Left PSBool)
+aluFacts (ATBin (ABTNeFin {b} {valid})) =
+  MkAluFacts (rewrite decEqRefl decEq b in rewrite boolTrueRestore (isValidFinBound b) valid in Refl) (Left PSBool)
 aluFacts (ATBin (ABTSLt {w}))            = MkAluFacts (decideSignedIntCmpSound AluSLt    Signed   ABTSLt w) (Left PSBool)
 aluFacts (ATBin (ABTSLe {w}))            = MkAluFacts (decideSignedIntCmpSound AluSLe    Signed   ABTSLe w) (Left PSBool)
 aluFacts (ATBin (ABTULt {w}))            = MkAluFacts (decideSignedIntCmpSound AluULt    Unsigned ABTULt w) (Left PSBool)

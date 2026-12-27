@@ -18,27 +18,36 @@ record PropsLaws (ins : Instruction) where
   0 invEq       : instrInvalidatesHeapReads ins = instInvalidatesHeapReads ins
   0 retEq       : instrRetainsInSlot ins = retainsInSlot ins
   0 nonPureKept : canEliminate (localEffects ins) = False -> instrMustKeep ins = True
+  0 invKept     : instrInvalidatesHeapReads ins = True -> instrMustKeep ins = True
+  0 retKept     : instrRetainsInSlot ins = True -> instrMustKeep ins = True
 
 0 okProps : {0 ins : Instruction} ->
             {auto 0 inv : instrInvalidatesHeapReads ins = instInvalidatesHeapReads ins} ->
             {auto 0 ret : instrRetainsInSlot ins = retainsInSlot ins} ->
             (0 f : canEliminate (localEffects ins) = False -> instrMustKeep ins = True) ->
+            (0 fi : instrInvalidatesHeapReads ins = True -> instrMustKeep ins = True) ->
+            (0 fr : instrRetainsInSlot ins = True -> instrMustKeep ins = True) ->
             PropsLaws ins
-okProps f = CheckedProps inv ret f
+okProps f fi fr = CheckedProps inv ret f fi fr
 
 0 okKeep : {0 ins : Instruction} ->
            {auto 0 inv : instrInvalidatesHeapReads ins = instInvalidatesHeapReads ins} ->
            {auto 0 ret : instrRetainsInSlot ins = retainsInSlot ins} ->
            {auto 0 np : instrMustKeep ins = True} ->
            PropsLaws ins
-okKeep = okProps (\_ => np)
+okKeep = okProps (\_ => np) (\_ => np) (\_ => np)
 
 0 okPure : {0 ins : Instruction} ->
            {auto 0 inv : instrInvalidatesHeapReads ins = instInvalidatesHeapReads ins} ->
            {auto 0 ret : instrRetainsInSlot ins = retainsInSlot ins} ->
            {auto 0 pu : canEliminate (localEffects ins) = True} ->
+           {auto 0 ninv : instrInvalidatesHeapReads ins = False} ->
+           {auto 0 nret : instrRetainsInSlot ins = False} ->
            PropsLaws ins
-okPure = okProps (\h => absurd (trans (sym pu) h))
+okPure = okProps
+  (\h => absurd (trans (sym pu) h))
+  (\h => absurd (trans (sym ninv) h))
+  (\h => absurd (trans (sym nret) h))
 
 0 allocPropsLaws : (k : AllocKind) -> PropsLaws (InstAlloc k)
 allocPropsLaws AllocHeapUncounted = okKeep
@@ -58,12 +67,20 @@ holePropsLaws (HoleField _) = okKeep
 holePropsLaws HoleFill      = okKeep
 holePropsLaws HoleTake      = okKeep
 
+0 orTrueR : (a : Bool) -> (a || True) = True
+orTrueR True  = Refl
+orTrueR False = Refl
+
 0 extPropsLaws : (bs : BuiltinSym) -> PropsLaws (InstExtCall (BuiltinCall bs))
-extPropsLaws bs = CheckedProps Refl Refl (keepExt (builtinExtSym bs))
+extPropsLaws bs = CheckedProps Refl Refl (keepExt (builtinExtSym bs)) (invExt (builtinExtSym bs)) absurd
   where
     0 keepExt : (s : ExtSym) -> canEliminate s.effects = False ->
                 (not (canEliminate s.effects) || extSymInvalidatesHeapReads s) = True
     keepExt s h = rewrite h in Refl
+
+    0 invExt : (s : ExtSym) -> extSymInvalidatesHeapReads s = True ->
+               (not (canEliminate s.effects) || extSymInvalidatesHeapReads s) = True
+    invExt s h = rewrite h in orTrueR (not (canEliminate s.effects))
 
 0 isRetainSlot : InstrProps -> Bool
 isRetainSlot p = case p.ownership of
@@ -79,10 +96,14 @@ aluRowProps True  eq inv ret = CheckedProps
   (trans (cong (.invalidatesHeapReads) eq) (sym inv))
   (trans (cong isRetainSlot eq) (sym ret))
   (\_ => cong (.mustKeep) eq)
+  (\_ => cong (.mustKeep) eq)
+  (\_ => cong (.mustKeep) eq)
 aluRowProps False eq inv ret = CheckedProps
   (trans (cong (.invalidatesHeapReads) eq) (sym inv))
   (trans (cong isRetainSlot eq) (sym ret))
   (\h => absurd (trans (sym (cong (canEliminate . (.effects)) eq)) h))
+  (\h => absurd (trans (sym (cong (.invalidatesHeapReads) eq)) h))
+  (\h => absurd (trans (sym (cong isRetainSlot eq)) h))
 
 public export
 0 instrPropsLaws : (ins : Instruction) -> PropsLaws ins
@@ -141,6 +162,14 @@ droppableIsNotMustKeep _ = Refl
 public export
 0 mustKeepCoversNonPure : (ins : Instruction) -> canEliminate (localEffects ins) = False -> instrMustKeep ins = True
 mustKeepCoversNonPure ins = (instrPropsLaws ins).nonPureKept
+
+public export
+0 invalidatesImpliesMustKeep : (ins : Instruction) -> instrInvalidatesHeapReads ins = True -> instrMustKeep ins = True
+invalidatesImpliesMustKeep ins = (instrPropsLaws ins).invKept
+
+public export
+0 retainsImpliesMustKeep : (ins : Instruction) -> instrRetainsInSlot ins = True -> instrMustKeep ins = True
+retainsImpliesMustKeep ins = (instrPropsLaws ins).retKept
 
 public export
 0 pureEffDoesNotImplyDroppable :
