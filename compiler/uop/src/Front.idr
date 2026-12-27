@@ -232,7 +232,6 @@ record SpecSchedAuth where
 
 record AuthTable where
   constructor MkAuthTable
-  producerDigests : List (String, Digest)
   base            : BaseAuth
   appCtor         : ApplyCtorAuth
   tgts            : TargetEnums
@@ -246,12 +245,6 @@ record AuthTable where
 export
 data KernelEnv : (0 world : CheckedWorld) -> Type where
   MkKernelEnv : {0 world : CheckedWorld} -> (table : AuthTable) -> KernelEnv world
-
-||| The 5 authenticated compiler/GPU producer module digests captured when
-||| `KernelEnv world` was resolved.
-export
-envProducerDigests : KernelEnv world -> List (String, Digest)
-envProducerDigests (MkKernelEnv tbl) = tbl.producerDigests
 
 matchAuthCon : AuthCon -> ClosedTerm -> Maybe (List ClosedTerm)
 matchAuthCon c tm = case unwindApp (stripWrap tm) of
@@ -837,15 +830,15 @@ resolveKernelEnv world path = do
     | Left e => pure (Left e)
   Right (mPt, _)    <- pure (findInstalledMod world ["Prelude", "Types"] ["prelude"] Nothing path)
     | Left e => pure (Left e)
-  Right (mOp, dOpK) <- pure (findInstalledMod world ["UOp", "Op"] compilerPkgs Nothing path)
+  Right (mOp, _) <- pure (findInstalledMod world ["UOp", "Op"] compilerPkgs Nothing path)
     | Left e => pure (Left e)
-  Right (mAp, dApK) <- pure (findInstalledMod world ["UOp", "Schedule", "Apply"] compilerPkgs Nothing path)
+  Right (mAp, _) <- pure (findInstalledMod world ["UOp", "Schedule", "Apply"] compilerPkgs Nothing path)
     | Left e => pure (Left e)
-  Right (mTp, dTpK) <- pure (findInstalledMod world ["UOp", "TargetProofs"] compilerPkgs Nothing path)
+  Right (mTp, _) <- pure (findInstalledMod world ["UOp", "TargetProofs"] compilerPkgs Nothing path)
     | Left e => pure (Left e)
-  Right (mGp, dGpK) <- pure (findInstalledMod world ["Array", "Gpu"] ["idris-array"] Nothing path)
+  Right (mGp, _) <- pure (findInstalledMod world ["Array", "Gpu"] ["idris-array"] Nothing path)
     | Left e => pure (Left e)
-  Right (mSp, dSpK) <- pure (findInstalledMod world ["UOp", "Schedule", "Spec"] compilerPkgs Nothing path)
+  Right (mSp, _) <- pure (findInstalledMod world ["UOp", "Schedule", "Spec"] compilerPkgs Nothing path)
     | Left e => pure (Left e)
   bi <- (mBi,) <$> moduleDeclarations world mBi
   pb <- (mPb,) <$> moduleDeclarations world mPb
@@ -863,13 +856,7 @@ resolveKernelEnv world path = do
   Right gpu     <- pure (buildGpuAuth st gp path) | Left e => pure (Left e)
   Right spcBase <- pure (buildSpecBaseAuth tcs st sp path) | Left e => pure (Left e)
   Right spcSch  <- pure (buildSpecSchedAuth tcs st sp path) | Left e => pure (Left e)
-  let digests = [ ("UOp.Op", dOpK)
-                , ("UOp.Schedule.Apply", dApK)
-                , ("UOp.TargetProofs", dTpK)
-                , ("Array.Gpu", dGpK)
-                , ("UOp.Schedule.Spec", dSpK)
-                ]
-  pure (Right (MkKernelEnv (MkAuthTable digests base appCtor tgts gpu spcBase spcSch)))
+  pure (Right (MkKernelEnv (MkAuthTable base appCtor tgts gpu spcBase spcSch)))
 
 -- Exact flat structural equality helpers for KernelConstruction / KernelOrder.
 -- Avoids large nested-tuple DecEq searches during elaboration.
@@ -1091,13 +1078,13 @@ data KernelOrigin : (0 world : CheckedWorld) -> (0 gd : GlobalDef) ->
 export
 data ImageLibrary : ImageKind -> Type where
   NoLibrary   : ImageLibrary ProgramImage
-  WithLibrary : {0 rootFns : List FnGraph} ->
-                AdmittedContract contract rootFns -> ImageLibrary (LibraryImage contract)
+  WithLibrary : {0 rawSums : List (Nat, List (List Ty))} -> {0 rootFns : List FnGraph} ->
+                AdmittedContract contract rawSums rootFns -> ImageLibrary (LibraryImage contract)
 
-admitImageContract : (img : ImageKind) -> List1 FnGraph -> Either AdmitError (ImageLibrary img)
-admitImageContract ProgramImage _ = Right NoLibrary
-admitImageContract (LibraryImage contract) entryFns =
-  map WithLibrary (mapFst (ErrInvalidContract . show) (admitLibraryContract contract (forget entryFns)))
+admitImageContract : (img : ImageKind) -> List (Nat, List (List Ty)) -> List1 FnGraph -> Either AdmitError (ImageLibrary img)
+admitImageContract ProgramImage _ _ = Right NoLibrary
+admitImageContract (LibraryImage contract) rawSums entryFns =
+  map WithLibrary (mapFst (ErrInvalidContract . show) (admitLibraryContract contract rawSums (forget entryFns)))
 
 export
 libraryOps : ImageLibrary (LibraryImage contract) -> List WireOp
@@ -1205,7 +1192,7 @@ namespace Lower
              (0 entryFns : List1 FnGraph) ->
              (0 entries : imageEntries img chk.mod.roots Prelude.Basics.id (\fn => find (\f => f.fnId == fn) chk.mod.fns) = Right entryFns) ->
              (0 lib : ImageLibrary img) ->
-             (0 contractOk : admitImageContract img entryFns = Right lib) ->
+             (0 contractOk : admitImageContract img chk.mod.sums entryFns = Right lib) ->
              (0 sites : placements place bodies = Right facts.uses) -> Admission world img chk facts
     KernelIssued : {0 chk : VerifiedModule PhPreDefunc imports} ->
                    {0 gd : GlobalDef} ->
@@ -1313,7 +1300,7 @@ namespace Lower
     Element linked _ <- checkOk (checkLinked PhPreDefunc imports m) (ErrInternal path . Unadmitted . ErrAdmitVerify)
     Element () labels <- checkOk (distinctLabels m.fns) (ErrInternal path . Unadmitted)
     Element entryFns entries <- checkOk (imageEntries image m.roots Prelude.Basics.id (\fn => find (\f => f.fnId == fn) m.fns)) (ErrInternal path . Unadmitted)
-    Element lib contractOk <- checkOk (admitImageContract image entryFns) (ErrInternal path . Unadmitted)
+    Element lib contractOk <- checkOk (admitImageContract image m.sums entryFns) (ErrInternal path . Unadmitted)
     Element uses sites <- checkOk (placements place bodies) (ErrInternal path . Misbuilt . show)
     Right (Element (Translated {world} intent image path (MkVerifiedModule m linked)
       (Interpreted (producerKeys world) uses Nothing) lib

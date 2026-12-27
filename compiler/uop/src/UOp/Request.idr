@@ -196,16 +196,6 @@ requestByteLength : (hw : HwTarget) -> SourceGraph hw imports -> Nat
 requestByteLength hw src =
   length (encodeRequestHeader hw src) + foldl (\acc, fg => acc + length (encodeFnBody fg)) 0 src.input.mod.fns
 
-||| Streaming KT128 digest binding the complete framed `UIRQ 22` claim and every
-||| byte of the `UIRM 19` body.
-export
-requestDigest : (HasIO io, Monad io) => (hw : HwTarget) -> SourceGraph hw imports -> io Digest
-requestDigest hw src = snd <$> withTtcInput (\_, h => feedRequestChunks (feed h) hw src)
-  where
-    feed : Hasher s -> List Bits8 -> io ()
-    feed _ [] = pure ()
-    feed h (b :: bs) = updateU8 h b >> feed h bs
-
 ||| Inspection-only view of a decoded `UIRQ 22` envelope (grants NO authority).
 public export
 record RequestEnvelope where
@@ -271,7 +261,7 @@ decodeRequestEnvelope (0x55 :: 0x49 :: 0x52 :: 0x51 :: ver :: rest) = do
       let findRoot = \fn => find (\f => f.fnId == fn) decoded.fns
       Just rootFns <- pure (traverse findRoot (forget decoded.roots))
         | Nothing => Left (ErrMalformedRequestSection 0)
-      _ <- mapFst (const (ErrMalformedRequestSection 0)) (admitLibraryContract contractBytes rootFns)
+      _ <- mapFst (const (ErrMalformedRequestSection 0)) (admitLibraryContract contractBytes decoded.sums rootFns)
       Right ()
   Right (MkRequestEnvelope ver abi claimRoots grantSec bodyBytes)
 decodeRequestEnvelope _ = Left (ErrRequestWire (ErrBadMagic ContainerRequest))
