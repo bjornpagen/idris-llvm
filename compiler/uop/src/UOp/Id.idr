@@ -8,16 +8,6 @@ import Decidable.Equality
 
 %default total
 
-0 eqNatSound : (m, n : Nat) -> (m == n) = True -> m = n
-eqNatSound Z     Z     _  = Refl
-eqNatSound Z     (S _) eq = absurd eq
-eqNatSound (S _) Z     eq = absurd eq
-eqNatSound (S m) (S n) eq = cong S (eqNatSound m n eq)
-
-0 eqNatSelf : (n : Nat) -> (n == n) = True
-eqNatSelf Z     = Refl
-eqNatSelf (S n) = eqNatSelf n
-
 ||| Instructions and block arguments share one numbering. Regions have another,
 ||| and so do the functions of a module.
 public export
@@ -89,9 +79,9 @@ Ord (Id space) where
 
 public export
 DecEq (Id space) where
-  decEq (MkId a) (MkId b) with (a == b) proof eq
-    _ | True  = Yes (cong MkId (eqNatSound a b eq))
-    _ | False = No (\same => absurd (trans (sym eq) (replace {p = \k => (a == k) = True} (cong (.ordinal) same) (eqNatSelf a))))
+  decEq (MkId a) (MkId b) = case decEq a b of
+    Yes same => Yes (cong MkId same)
+    No apart => No (\same => apart (cong (.ordinal) same))
 
 export
 Show (Id space) where
