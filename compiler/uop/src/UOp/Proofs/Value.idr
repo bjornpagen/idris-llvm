@@ -2073,7 +2073,7 @@ public export
       immutableResultTyIn (run sparsePerm) (TSum 1000) = isImmutableResultTy (sumsTypeEnv sparsePerm) (TSum 1000),
       lookupSum 1000 (sumsTypeEnv sparsePerm).sums = map (\cs => MkSumMeta 1000 cs False) (stLookup 1000 (fromSorted (sortByKey sparsePerm))),
       the (List (List Ty)) [[], [TInt W64 Signed, TSum 1000]] = [[], [TInt W64 Signed, TSum 1000]],
-      admitImmutableSums dupSum = Left (ErrDuplicateSum 7))
+      computeImmutableSumTree dupSum = Left (ErrDuplicateSum 7))
 concreteBridgeControls =
   (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl,
    Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl,
