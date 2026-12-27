@@ -124,7 +124,7 @@ mutual
         put LSt (recordPolyMember sid newMem sinfo' st)
         ok pair
 
-  lowerLambda : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> RigCount -> Term (x :: vars) ->
+  lowerLambda : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> RigCount -> Term (x :: vars) ->
                 Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
   lowerLambda cb fc lenv fullTm rig sc expTy b0 = do
     st <- get LSt
@@ -166,7 +166,7 @@ mutual
           let body : LocalVal -> List UOpId -> Core (Either FrontErr (UOpId, FnBuilder))
               body arg ids =
                 bindL (openCaptures b1 (install ids)) $ \inner =>
-                bindL (cb.cbLowerTail fc (LCons {x} arg inner) source (TargetReturn h.retTy) b1) $ \term =>
+                bindL (lowerTailU cb fc (LCons {x} arg inner) source (TargetReturn h.retTy) b1) $ \term =>
                   pure (finishBody (fcToLoc fc) term)
           in case (isErased rig, h.closBinder, pIds) of
             (True, ErasedBinder, ids) => body VErased ids
@@ -174,7 +174,7 @@ mutual
             _ => failE (refuse RefType fc "lambda multiplicity disagrees with closure signature"
                           "preserve the erased and runtime binders of the declared function type")
 
-  lowerMemoDelay : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> Term vars -> Ty ->
+  lowerMemoDelay : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> Term vars -> Ty ->
                    FnBuilder -> LowerM (UOpId, FnBuilder)
   lowerMemoDelay cb fc lenv tyTm argTm expTy b0 =
     let resTyAct = case expTy of TMemo inner => ok inner; _ => lowerTypeTerm fc (substStaticEnv lenv tyTm) in
@@ -183,11 +183,11 @@ mutual
       let (captured, install) = prepareCaptures (freeIndicesSet 0 source) lenv
       bindL (pure (enterMemo (fcToLoc fc) resTy captured b0)) $ \(capParamUids, b1) =>
         bindL (openCaptures b1 (install capParamUids)) $ \innerEnv =>
-        bindL (cb.cbLowerTail fc innerEnv source (TargetReturn resTy) b1) $ \term =>
+        bindL (lowerTailU cb fc innerEnv source (TargetReturn resTy) b1) $ \term =>
            bindL (pure (finishBody (fcToLoc fc) term)) $ \(mUid, b4) =>
              coerceUnionVal fc mUid (TMemo resTy) expTy b4
 
-  lowerApp : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> List (Term vars) -> Ty ->
+  lowerApp : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> List (Term vars) -> Ty ->
              FnBuilder -> LowerM (UOpId, FnBuilder)
   lowerApp cb fc lenv (App _ f a) args expTy b0 = lowerApp cb fc lenv f (a :: args) expTy b0
   lowerApp cb fc lenv (Bind _ _ (Lam _ rig _ domTy) sc) (a :: as) expTy b0 =
@@ -273,7 +273,7 @@ mutual
   ||| The one lowering of a `let` for a value, a function applied and a tail: inside
   ||| the delay it belongs to, or bound before `scope` lowers the rest.
   public export
-  lowerLet : LowerCallbacks -> FC -> LocalEnv vars -> (x : Name) -> RigCount -> Term vars -> Term vars ->
+  lowerLet : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> (x : Name) -> RigCount -> Term vars -> Term vars ->
              Term (x :: vars) -> Ty -> FnBuilder -> (value : UOpId -> a) ->
              (scope : LocalEnv (x :: vars) -> FnBuilder -> Core (Either FrontErr (a, FnBuilder))) -> LowerM (a, FnBuilder)
   lowerLet cb fc lenv x rig val ty sc expTy b0 value scope = case (case expTy of TMemo _ => unwrapDelayedLet sc; _ => Nothing) of
@@ -285,7 +285,7 @@ mutual
     Nothing => bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) => scope (LCons lv lenv) b1
 
   public export
-  lowerExpr : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder ->
+  lowerExpr : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder ->
               LowerM (UOpId, FnBuilder)
   lowerExpr cb fc lenv (Local _ _ idx p) expTy b0 = case lookupLocal idx lenv p of
     VStatic sTm => lowerExpr cb fc LNil sTm expTy b0

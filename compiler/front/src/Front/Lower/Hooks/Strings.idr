@@ -117,28 +117,28 @@ ensureStrCharAtFn loc =
 ensureNamedSum : FC -> List String -> String -> List ClosedTerm -> LowerM Nat
 ensureNamedSum fc nsParts nm args = do ns <- mkNS nsParts; idn <- intern nm; ensureSum fc (NS ns (UN (Basic idn))) args
 
-lowerTwo : LowerCallbacks -> FC -> Ty -> Ty -> LocalEnv vars -> List (Term vars) -> FnBuilder ->
+lowerTwo : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> Ty -> Ty -> LocalEnv vars -> List (Term vars) -> FnBuilder ->
            (UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)) -> LowerM (UOpId, FnBuilder)
 lowerTwo cb fc aTy bTy lenv (aTm :: bTm :: _) b0 f =
-  bindL (cb.cbLowerExpr fc lenv aTm aTy b0) $ \(aU, b1) => bindL (cb.cbLowerExpr fc lenv bTm bTy b1) $ \(bU, b2) => pure (f aU bU b2)
+  bindL (lowerExprU cb fc lenv aTm aTy b0) $ \(aU, b1) => bindL (lowerExprU cb fc lenv bTm bTy b1) $ \(bU, b2) => pure (f aU bU b2)
 lowerTwo _ fc _ _ _ _ _ _ = failE (refuse RefPrimitive fc "binary primitive expects 2 arguments" "apply to 2 arguments")
 
-lowerListToStr : LowerCallbacks -> FC -> PrimType -> Ty -> Term vars -> LocalEnv vars -> FnBuilder -> LowerM (UOpId, FnBuilder)
+lowerListToStr : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> PrimType -> Ty -> Term vars -> LocalEnv vars -> FnBuilder -> LowerM (UOpId, FnBuilder)
 lowerListToStr cb fc pt elemTy xsTm lenv b0 =
   bindL (ensureNamedSum fc ["Prelude", "Basics"] "List" [PrimVal fc (PrT pt)]) $ \lsid =>
-  bindL (cb.cbLowerExpr fc lenv xsTm (TSum lsid) b0) $ \(xsU, b1) => bindL (ensureListToStrFn (fcToLoc fc) lsid elemTy) $ \info =>
+  bindL (lowerExprU cb fc lenv xsTm (TSum lsid) b0) $ \(xsU, b1) => bindL (ensureListToStrFn (fcToLoc fc) lsid elemTy) $ \info =>
     let (bld0, b2) = emitBuilder b1 in pure (emitCall (fcToLoc fc) info [xsU, bld0] b2)
 
 public export
-lowerStrNatHook : LowerCallbacks -> FC -> StrNatHook -> List (Term vars) ->
+lowerStrNatHook : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> StrNatHook -> List (Term vars) ->
                   LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
 lowerStrNatHook cb fc StrByteLen (sTm :: _) lenv _ b0 =
-  bindL (cb.cbLowerExpr fc lenv sTm TStr b0) $ \(sU, b1) => pure (emitBuiltin (fcToLoc fc) SymStrBytesLength [sU] b1)
+  bindL (lowerExprU cb fc lenv sTm TStr b0) $ \(sU, b1) => pure (emitBuiltin (fcToLoc fc) SymStrBytesLength [sU] b1)
 lowerStrNatHook cb fc StrFastConcat (xsTm :: _) lenv _ b0 = lowerListToStr cb fc StringType TStr xsTm lenv b0
 lowerStrNatHook cb fc StrFastPack   (xsTm :: _) lenv _ b0 = lowerListToStr cb fc CharType TChar xsTm lenv b0
 lowerStrNatHook cb fc StrFastUnpack (sTm :: _) lenv _ b0 =
   bindL (ensureNamedSum fc ["Prelude", "Basics"] "List" [PrimVal fc (PrT CharType)]) $ \lsid =>
-  bindL (cb.cbLowerExpr fc lenv sTm TStr b0) $ \(sU, b1) => bindL (ensureStrUnpackFn (fcToLoc fc) lsid) $ \info =>
+  bindL (lowerExprU cb fc lenv sTm TStr b0) $ \(sU, b1) => bindL (ensureStrUnpackFn (fcToLoc fc) lsid) $ \info =>
     pure $ do
       (blen, b2) <- emitBuiltin (fcToLoc fc) SymStrBytesLength [sU] b1
       let (z0, b3) = emitConst (CBits W64 Signed 0) b2
@@ -148,8 +148,8 @@ lowerStrNatHook cb fc StrIsPrefixOf args lenv _ b0 = bindL (ensureStrIsPrefixFn 
 lowerStrNatHook cb fc StrCharAt args lenv _ b0 = bindL (ensureStrCharAtFn (fcToLoc fc)) $ \info =>
   lowerTwo cb fc TStr ti64 lenv args b0 (\s, i => emitCall (fcToLoc fc) info [s, i])
 lowerStrNatHook cb fc NatFromBig (xTm :: _) lenv _ b0 =
-  bindL (cb.cbLowerExpr fc lenv xTm TBig b0) $ \(xU, b1) => pure (emitBuiltin (fcToLoc fc) SymNatFromBig [xU] b1)
-lowerStrNatHook cb fc NatToBig (xTm :: _) lenv _ b0 = cb.cbLowerExpr fc lenv xTm TBig b0
+  bindL (lowerExprU cb fc lenv xTm TBig b0) $ \(xU, b1) => pure (emitBuiltin (fcToLoc fc) SymNatFromBig [xU] b1)
+lowerStrNatHook cb fc NatToBig (xTm :: _) lenv _ b0 = lowerExprU cb fc lenv xTm TBig b0
 lowerStrNatHook cb fc NatPlus  args lenv _ b0 = lowerTwo cb fc TBig TBig lenv args b0 (\a, b, s => emitBuiltin (fcToLoc fc) SymBigAdd [a, b] s)
 lowerStrNatHook cb fc NatMinus args lenv _ b0 = lowerTwo cb fc TBig TBig lenv args b0 (\a, b => emitHookOp (fcToLoc fc) OpNatMinus [a, b])
 lowerStrNatHook cb fc NatMult  args lenv _ b0 = lowerTwo cb fc TBig TBig lenv args b0 (\a, b => emitBuiltin (fcToLoc fc) SymBigMul [a, b])
@@ -216,7 +216,7 @@ ensureDecEqFn fc argTy decSid [TSum eqSid] [TClosure noCid] =
     ErasedBinder => ok Nothing
 ensureDecEqFn _ _ _ _ _ = ok Nothing
 
-emitNatDecEq : LowerCallbacks -> FC -> Ty -> Nat -> Term vars -> Term vars -> LocalEnv vars -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
+emitNatDecEq : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> Ty -> Nat -> Term vars -> Term vars -> LocalEnv vars -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
 emitNatDecEq cb fc argTy decSid aTm bTm lenv b0 = bindL (lookupSumInfo decSid) $ \sinfo => case map (.ctors) sinfo of
   Just [cYes, cNo] =>
     bindM (ensureDecEqFn fc argTy decSid cYes.fieldTys cNo.fieldTys) $ \info =>
@@ -224,7 +224,7 @@ emitNatDecEq cb fc argTy decSid aTm bTm lenv b0 = bindL (lookupSumInfo decSid) $
   _ => ok Nothing
 
 public export
-tryLowerNatDecEq : LowerCallbacks -> FC -> DecEqKind -> Name -> List (Term vars) -> LocalEnv vars -> Ty ->
+tryLowerNatDecEq : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> DecEqKind -> Name -> List (Term vars) -> LocalEnv vars -> Ty ->
                    FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
 tryLowerNatDecEq cb fc FastArrIdx1D _ [aTm, sTm, arrTm, idxTm] lenv expTy b0 = do
   let sCl = substStaticEnv lenv sTm; aCl = substStaticEnv lenv aTm
@@ -235,8 +235,8 @@ tryLowerNatDecEq cb fc FastArrIdx1D _ [aTm, sTm, arrTm, idxTm] lenv expTy b0 = d
     else bindL (ensureNamedSum fc ["Array", "Core"] "Array" [sCl, aCl]) $ \arrSid =>
          bindM (arrayElement arrSid) $ \elTy' => if elTy' /= elTy then ok Nothing
            else get LSt >>= \st => bindL (ensureIdx1DFn (crashLoc st fc) arrSid jTy elTy) $ \idxFn =>
-                bindL (cb.cbLowerExpr fc lenv arrTm (TSum arrSid) b0) $ \(arrU, b1) =>
-                bindL (cb.cbLowerExpr fc lenv jTm jTy b1) $ \(jU, b2) =>
+                bindL (lowerExprU cb fc lenv arrTm (TSum arrSid) b0) $ \(arrU, b1) =>
+                bindL (lowerExprU cb fc lenv jTm jTy b1) $ \(jU, b2) =>
                   pure (map Just (emitCall (fcToLoc fc) idxFn [arrU, jU] b2))
 tryLowerNatDecEq cb fc dk fullN args lenv (TSum decSid) b0 = case (dk, args) of
   (DecEqFin, [nTm, aTm, bTm]) => do

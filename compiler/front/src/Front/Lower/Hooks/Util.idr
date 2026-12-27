@@ -54,11 +54,11 @@ lowerConstant _ (Db d) b = do
 lowerConstant _ c      b = ok (emitConst (fromMaybe CUnit (constToUOp c)) b)
 
 public export
-lowerExprListH : LowerCallbacks -> FC -> LocalEnv vars -> List (Term vars, Ty) ->
+lowerExprListH : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> List (Term vars, Ty) ->
                  FnBuilder -> LowerM (List UOpId, FnBuilder)
 lowerExprListH _ _ _ [] b = ok ([], b)
 lowerExprListH cb fc lenv ((t, ty) :: rs) b0 =
-  bindL (cb.cbLowerExpr fc lenv t ty b0) $ \(u, b1) =>
+  bindL (lowerExprU cb fc lenv t ty b0) $ \(u, b1) =>
   bindL (lowerExprListH cb fc lenv rs b1) $ \(us, b2) => ok (u :: us, b2)
 
 -- The index is the actual Core action. Each step must lower exactly
@@ -179,7 +179,7 @@ abstractRemaining _ _ _ _ _ (S _) _ = MissingBinder
 ||| binders, so residual closures capture evaluated values instead of re-evaluating
 ||| or dropping supplied arguments.
 public export
-lowerPartialApp : LowerCallbacks -> FC -> NameType -> Name -> Nat -> List (Term vars) ->
+lowerPartialApp : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> NameType -> Name -> Nat -> List (Term vars) ->
                   LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
 lowerPartialApp cb fc nt fullN arity args lenv expTy b0 = do
   defs <- get Ctxt
@@ -197,7 +197,7 @@ lowerPartialApp cb fc nt fullN arity args lenv expTy b0 = do
       EtaBody body _ <- pure (abstractRemaining fc nt fullN n slots need (weakenClosed extEnv ty))
         | MissingBinder => failE (refuse RefType fc ("partial application exceeds the declared type of " ++ show fullN)
                                "give the remaining parameters a concrete function type")
-      cb.cbLowerExpr fc extEnv body expTy bCur
+      lowerExprU cb fc extEnv body expTy bCur
     stepSupplied past (arg :: rest) extEnv n slots bCur = do
       Just (_ ** (rig, dom, cod, pass)) <- openPi past
         | _ => failE (refuse RefType fc ("cannot partially apply " ++ show fullN ++ " at non-function type " ++ show !(normaliseHead (restOf past)))
@@ -222,7 +222,7 @@ lowerPartialApp cb fc nt fullN arity args lenv expTy b0 = do
             if not isBarePh && isPureClosedData source
               then pushVal (VStatic index) index bCur
               else bindL (lowerTypeTerm fc dom) $ \domTy =>
-                   bindL (cb.cbLowerExpr fc lenv arg domTy bCur) $ \(u, b1) =>
+                   bindL (lowerExprU cb fc lenv arg domTy bCur) $ \(u, b1) =>
                      let refined : Maybe ClosedTerm
                          refined = if static then toMaybe (not (isStuckFunc index)) index else case arg of
                            Local _ _ idx p => case lookupLocal idx lenv p of
@@ -299,28 +299,28 @@ data Invocation : (0 evaluateOne : Lower vs) -> (0 inputs : Vect n (Term vs, Ty)
             Invocation evaluateOne inputs (first :: second :: rest) emit ioSite ty b (failE (ioMismatch ioSite))
 
 public export
-lowerWithIOVect : {0 n : Nat} -> LowerCallbacks -> FC -> LocalEnv vars -> Vect n (Term vars, Ty) ->
+lowerWithIOVect : {0 world : CheckedWorld} -> {0 n : Nat} -> LowerCallbacks world -> FC -> LocalEnv vars -> Vect n (Term vars, Ty) ->
                   List (Term vars) -> Ty ->
                   (Vect n UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)) ->
                   FnBuilder -> LowerM (UOpId, FnBuilder)
 lowerWithIOVect cb fc lenv inputs [] expTy emit b =
-  bindL (lowerExprVect (\tm, ty, acc => cb.cbLowerExpr fc lenv tm ty acc) inputs b) $ \pair =>
+  bindL (lowerExprVect (\tm, ty, acc => lowerExprU cb fc lenv tm ty acc) inputs b) $ \pair =>
   captureIO fc inputs expTy emit (ioMismatch fc) (fst pair) (snd pair)
 lowerWithIOVect cb fc lenv inputs [world] _ emit b =
-  bindL (lowerExprVect (\tm, ty, acc => cb.cbLowerExpr fc lenv tm ty acc) inputs b) $ \pair =>
-  bindL (cb.cbLowerExpr fc lenv world TUnit (snd pair)) $ \unit => pure (emit (fst pair) (snd unit))
+  bindL (lowerExprVect (\tm, ty, acc => lowerExprU cb fc lenv tm ty acc) inputs b) $ \pair =>
+  bindL (lowerExprU cb fc lenv world TUnit (snd pair)) $ \unit => pure (emit (fst pair) (snd unit))
 lowerWithIOVect _ fc _ _ (_ :: _ :: _) _ _ _ = failE (ioMismatch fc)
 
 total
-0 invocationOrder : {0 n : Nat} -> {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
+0 invocationOrder : {0 world : CheckedWorld} -> {0 n : Nat} -> {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
                     {auto ls : Ref LSt LowerState} ->
-                    (cb : LowerCallbacks) -> (fc : FC) -> (lenv : LocalEnv vs) ->
+                    (cb : LowerCallbacks world) -> (fc : FC) -> (lenv : LocalEnv vs) ->
                     (inputs : Vect n (Term vs, Ty)) -> (worlds : List (Term vs)) ->
                     (expTy : Ty) -> (emit : Emit n) -> (b : FnBuilder) ->
-                    Invocation (\tm, ty, acc => cb.cbLowerExpr fc lenv tm ty acc) inputs worlds emit fc expTy b
+                    Invocation (\tm, ty, acc => lowerExprU cb fc lenv tm ty acc) inputs worlds emit fc expTy b
                       (lowerWithIOVect cb fc lenv inputs worlds expTy emit b)
-invocationOrder cb fc lenv inputs [] _ _ b = CaptureAll (ordered (\tm, ty, acc => cb.cbLowerExpr fc lenv tm ty acc) inputs b)
-invocationOrder cb fc lenv inputs [_] _ _ b = AfterWorld (ordered (\tm, ty, acc => cb.cbLowerExpr fc lenv tm ty acc) inputs b)
+invocationOrder cb fc lenv inputs [] _ _ b = CaptureAll (ordered (\tm, ty, acc => lowerExprU cb fc lenv tm ty acc) inputs b)
+invocationOrder cb fc lenv inputs [_] _ _ b = AfterWorld (ordered (\tm, ty, acc => lowerExprU cb fc lenv tm ty acc) inputs b)
 invocationOrder _ _ _ _ (_ :: _ :: _) _ _ _ = Invalid
 
 -- The split must reconstruct both the declaration and every actual in

@@ -649,16 +649,19 @@ LowerM a = {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
 
 ||| Callback interface breaking circularity across `Hooks`, `Case`, `Expr`, and `Lower`.
 public export
-record LowerCallbacks where
+record LowerCallbacks (0 world : CheckedWorld) where
   constructor MkCallbacks
   cbEnsureFn    : {0 vs : Scope} -> FC -> SourceCall -> Params -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
   cbEnsureFnIO  : {0 vs : Scope} -> FC -> SourceCall -> Params -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
-  cbLowerExpr   : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars -> Ty ->
-                  FnBuilder -> LowerM (UOpId, FnBuilder)
-  cbLowerTail   : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars ->
-                  LowerTarget -> FnBuilder -> LowerM RegionEnd
-  cbLowerExecIO : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars -> Ty ->
-                  FnBuilder -> LowerM (UOpId, FnBuilder)
+  cbLowerExpr   : {0 vars : Scope} -> FC -> (env : LocalEnv vars) -> (tm : Term vars) -> (ty : Ty) ->
+                  (b0 : FnBuilder) ->
+                  LowerM (res : (UOpId, FnBuilder) ** LoweredTerm world env (TargetReturn ty) tm b0 DestExpr res)
+  cbLowerTail   : {0 vars : Scope} -> FC -> (env : LocalEnv vars) -> (tm : Term vars) ->
+                  (tgt : LowerTarget) -> (b0 : FnBuilder) ->
+                  LowerM (end : RegionEnd ** LoweredTerm world env tgt tm b0 DestTail end)
+  cbLowerExecIO : {0 vars : Scope} -> FC -> (env : LocalEnv vars) -> (tm : Term vars) -> (ty : Ty) ->
+                  (b0 : FnBuilder) ->
+                  LowerM (res : (UOpId, FnBuilder) ** LoweredTerm world env (TargetIOReturn ty) tm b0 DestExpr res)
   cbLowerInlineIO : {0 vars : Scope} -> FC -> LocalEnv vars -> SourceCall -> List (Term vars) ->
                     Nat -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
   cbTryRewriteExpr : {0 vars : Scope} -> FC -> Name -> List (Term vars) -> List StaticArg ->
@@ -670,6 +673,24 @@ record LowerCallbacks where
   cbRecordPureCon  : {0 vars : Scope} -> UOpId -> Name -> List (Term vars) ->
                      LocalEnv vars -> List UOpId -> Ty -> FnBuilder -> LowerM ()
   cbRecordConst    : UOpId -> Constant -> Ty -> FnBuilder -> LowerM ()
+
+||| Project the runtime `(UOpId, FnBuilder)` out of a sealed `cbLowerExpr` call.
+public export
+lowerExprU : {0 world : CheckedWorld} -> {0 vars : Scope} ->
+             LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+lowerExprU cb fc env tm ty b0 = map (map (\(r ** _) => r)) (cb.cbLowerExpr fc env tm ty b0)
+
+||| Project the runtime `RegionEnd` out of a sealed `cbLowerTail` call.
+public export
+lowerTailU : {0 world : CheckedWorld} -> {0 vars : Scope} ->
+             LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> LowerTarget -> FnBuilder -> LowerM RegionEnd
+lowerTailU cb fc env tm tgt b0 = map (map (\(e ** _) => e)) (cb.cbLowerTail fc env tm tgt b0)
+
+||| Project the runtime `(UOpId, FnBuilder)` out of a sealed `cbLowerExecIO` call.
+public export
+lowerExecIOU : {0 world : CheckedWorld} -> {0 vars : Scope} ->
+               LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+lowerExecIOU cb fc env tm ty b0 = map (map (\(r ** _) => r)) (cb.cbLowerExecIO fc env tm ty b0)
 
 public export
 ok : a -> Core (Either FrontErr a)

@@ -174,7 +174,7 @@ mutual
 mutual
   -- Erasure gives us no tag or literal to dispatch on. Only a unique
   -- surviving branch can determine a result, regardless of source order.
-  lowerErasedCase : {0 t : Scoped} -> LowerCallbacks -> FC -> Leaves t -> LocalEnv vars ->
+  lowerErasedCase : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
                     Maybe Nat -> String -> Core (Term vars) -> List (CaseAlt' t vars) -> LowerTarget -> FnBuilder ->
                     LowerM RegionEnd
   lowerErasedCase cb fc leaf lenv mIdx origin scrutTyAct alts tgt b0 =
@@ -233,7 +233,7 @@ mutual
           live : {0 vs : Scope} -> CaseTree' t vs -> Bool
           live Unmatched = False; live Impossible = False; live _ = True
 
-  lowerStaticCase : {0 t : Scoped} -> LowerCallbacks -> FC -> Leaves t -> LocalEnv vars ->
+  lowerStaticCase : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
                     NF [] -> List (CaseAlt' t vars) -> LowerTarget -> FnBuilder ->
                     LowerM RegionEnd
   lowerStaticCase _ fc _ _ _ [] _ b0 = emitUnmatchedCrash fc b0
@@ -278,7 +278,7 @@ mutual
       stuck = failE (refuse RefUnsupported fc "type case on a type its patterns do not decide"
                        "match no erased, linear or implicit function type against an arrow, or pass an explicit tag")
 
-  buildDefaultArm : {0 t : Scoped} -> LowerCallbacks -> FC -> Leaves t -> LocalEnv vars ->
+  buildDefaultArm : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
                     Maybe (CaseTree' t vars) -> LowerTarget -> FnBuilder ->
                     LowerM (RegionId, FnBuilder)
   buildDefaultArm cb fc leaf lenv mDef tgt b0 =
@@ -295,7 +295,7 @@ mutual
     bindL (finishSubRegionM succEnd) $ \(sRgn, b2) =>
       ok (BranchOn isZ [(1, zRgn)] sRgn, b2)
 
-  lowerZeroSuccCase : {0 t : Scoped} -> LowerCallbacks -> FC -> Leaves t -> LocalEnv vars ->
+  lowerZeroSuccCase : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
                       Maybe Nat -> UOpId -> Ty -> Maybe ClosedTerm -> Term vars ->
                       List (CaseAlt' t vars) -> Maybe (CaseTree' t vars) -> LowerTarget ->
                       UOpId -> Bool ->
@@ -337,7 +337,7 @@ mutual
             else runBranch mInnerSh isZero rs b
       runBranch mInnerSh isZero (_ :: rs) b = runBranch mInnerSh isZero rs b
 
-  lowerNatCase : {0 t : Scoped} -> LowerCallbacks -> FC -> Leaves t -> LocalEnv vars ->
+  lowerNatCase : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
                  Maybe Nat -> UOpId -> Maybe ClosedTerm -> Term vars -> List (CaseAlt' t vars) -> Maybe (CaseTree' t vars) ->
                  LowerTarget -> FnBuilder -> LowerM RegionEnd
   lowerNatCase cb fc leaf lenv mScrutIdx scrutUid mShell scrutTyTerm alts mDef tgt b0 = do
@@ -348,7 +348,7 @@ mutual
       (\dc => dc == Just DCZ || dc == Just DCFZ) (\dc => dc == Just DCS || dc == Just DCFS)
       (\b => emitBuiltin (fcToLoc fc) SymBigPred [scrutUid] b) b3
 
-  lowerFinCase : {0 t : Scoped} -> LowerCallbacks -> FC -> Leaves t -> LocalEnv vars ->
+  lowerFinCase : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
                  Maybe Nat -> UOpId -> Ty -> Maybe ClosedTerm -> Term vars -> List (CaseAlt' t vars) -> Maybe (CaseTree' t vars) ->
                  LowerTarget -> FnBuilder -> LowerM RegionEnd
   lowerFinCase cb fc leaf lenv mScrutIdx scrutUid scrutTy mShell scrutTyTerm alts mDef tgt b0 = do
@@ -361,7 +361,7 @@ mutual
       (== Just DCFZ) (== Just DCFS)
       (\b => emitFinPredNonZero loc fv.fvRaw fv.fvWidth fv.fvBound fv.fvProof predTy b) b3
 
-  lowerNonScrutConstCases : {0 t : Scoped} -> LowerCallbacks -> FC -> Leaves t -> LocalEnv vars ->
+  lowerNonScrutConstCases : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
                             UOpId -> Ty -> List (Constant, CaseTree' t vars) ->
                             Maybe (CaseTree' t vars) -> LowerTarget -> FnBuilder ->
                             LowerM RegionEnd
@@ -387,7 +387,7 @@ mutual
                bindL (finishSubRegionM elseEnd) $ \(elseR, b8) =>
                  ok (BranchOn eqBool [(1, matchR)] elseR, b8)
 
-  lowerRuntimeCase : {0 t : Scoped} -> LowerCallbacks -> FC -> Leaves t -> LocalEnv vars ->
+  lowerRuntimeCase : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
                      Maybe Nat -> UOpId -> Ty -> Maybe ClosedTerm -> Term vars -> List (CaseAlt' t vars) -> LowerTarget -> FnBuilder ->
                      LowerM RegionEnd
   lowerRuntimeCase cb fc leaf lenv mScrutIdx scrutUid scrutTy mShell scrutTyTerm alts tgt b0 =
@@ -627,12 +627,12 @@ mutual
             else nonScrutConst
 
   public export
-  lowerTree : {0 t : Scoped} -> LowerCallbacks -> FC -> Leaves t -> LocalEnv vars ->
+  lowerTree : {0 world : CheckedWorld} -> {0 t : Scoped} -> LowerCallbacks world -> FC -> Leaves t -> LocalEnv vars ->
               CaseTree' t vars -> LowerTarget -> FnBuilder ->
               LowerM RegionEnd
   lowerTree cb fc leaf lenv (STerm _ rhs) tgt b0 = do
     tm <- leafTerm leaf rhs
-    cb.cbLowerTail fc lenv (replace {p = Term} (appendNilRightNeutral vars) tm) tgt b0
+    lowerTailU cb fc lenv (replace {p = Term} (appendNilRightNeutral vars) tm) tgt b0
   lowerTree _ fc _ _ Unmatched _ b0 = emitUnmatchedCrash fc b0
   lowerTree _ fc _ _ Impossible _ b0 = do
     st <- get LSt
@@ -669,7 +669,7 @@ mutual
                     st <- scrutTyAct
                     let domain = substStaticEnv lenv st
                     let runtime = bindL (lowerTypeTerm fc domain) $ \sTy =>
-                                  bindL (cb.cbLowerExpr fc bEnv bTm sTy bx) $ \(u, b1) =>
+                                  bindL (lowerExprU cb fc bEnv bTm sTy bx) $ \(u, b1) =>
                                     inFunction consumer (lowerRuntimeCase cb fc leaf lenv Nothing u sTy Nothing st alts tgt b1)
                     -- A field declared at Type can itself be scrutinised.
                     -- Check its domain, never normalise a payload to guess.

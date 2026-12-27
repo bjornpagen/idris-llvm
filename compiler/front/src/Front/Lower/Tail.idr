@@ -158,7 +158,7 @@ captureStaticVal fc lenv val = do
   let (cTm, caps) = abstractRuntimeLocals fc lenv prepVal
   pure (VStaticCap cTm caps)
 
-deferBindLet : LowerCallbacks -> FC -> LocalEnv vars -> RigCount -> Term vars -> Term vars ->
+deferBindLet : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> RigCount -> Term vars -> Term vars ->
                Term (x :: rest) -> FnBuilder -> LowerM (LocalVal, FnBuilder)
 deferBindLet cb fc lenv rig val ty sc b0 =
   if isErased rig || (not (isLinear rig) && not (NatSet.elem 0 (liveFreeIndicesSet 0 sc)))
@@ -378,7 +378,7 @@ mutual
       arm a = if !(formedAt ActionPayload scope a) then pure True else (.inertFormation) <$> actionFacts scope a
   actionFacts _ _ = pure strictAction
 
-bindInlineArgs : LowerCallbacks -> FC -> LocalEnv vars -> Past -> InlineBody pmArgs ->
+bindInlineArgs : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Past -> InlineBody pmArgs ->
                  Maybe Nat -> Nat -> List (Term vars) -> FnBuilder ->
                  LowerM (List LocalVal, FnBuilder)
 bindInlineArgs _ _ _ _ _ _ _ [] b = ok ([], b)
@@ -535,7 +535,7 @@ lowerArm : FnBuilder -> (FnBuilder -> Core (Either FrontErr RegionEnd)) -> Lower
 lowerArm b0 build = bindL (build (enterArm b0)) (\re => finishSubRegionM re)
 
 mutual
-  prepLazyBranch : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> LowerTarget ->
+  prepLazyBranch : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> LowerTarget ->
                    FnBuilder -> LowerM (LazyBranch vars, FnBuilder)
   prepLazyBranch cb fc lenv tm tgt b0 =
     case unwrapDelayedArg tm of
@@ -544,14 +544,14 @@ mutual
         if isTrivialLazy tm then ok (LBDelayed (TForce fc LLazy tm), b0)
         else case tgt of
           TargetIOReturn innerTy => eagerIO innerTy
-          TargetReturn _ => bindL (cb.cbLowerExpr fc lenv tm (TMemo (targetTy tgt)) b0) $ \(mUid, b1) => ok (LBEager mUid Nothing, b1)
+          TargetReturn _ => bindL (lowerExprU cb fc lenv tm (TMemo (targetTy tgt)) b0) $ \(mUid, b1) => ok (LBEager mUid Nothing, b1)
     where
       eagerIO : Ty -> Core (Either FrontErr (LazyBranch vars, FnBuilder))
       eagerIO innerTy =
         bindL (ensureClosHandle (RuntimeBinder TUnit Owned) innerTy) $ \h =>
-        bindL (cb.cbLowerExpr fc lenv tm (TMemo (TClosure h.closId)) b0) $ \(mUid, b1) => ok (LBEager mUid (Just h), b1)
+        bindL (lowerExprU cb fc lenv tm (TMemo (TClosure h.closId)) b0) $ \(mUid, b1) => ok (LBEager mUid (Just h), b1)
 
-  runLazyBranch : LowerCallbacks -> FC -> LocalEnv vars -> LazyBranch vars -> LowerTarget ->
+  runLazyBranch : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> LazyBranch vars -> LowerTarget ->
                   FnBuilder -> LowerM RegionEnd
   runLazyBranch cb fc lenv (LBDelayed body) tgt b0 = lowerTail cb fc lenv body tgt b0
   runLazyBranch _ fc _ (LBEager mUid mIoH) tgt b0 = do
@@ -572,12 +572,12 @@ mutual
       let (wU, b2) = emitConst CUnit b1
       in map (liftCallOut m) <$> emitApplyHandleM loc h actU [wU] b2
 
-  lowerExecFallback : (m : CallDest) -> LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder ->
+  lowerExecFallback : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder ->
                       LowerM (CallOut m)
   lowerExecFallback m cb fc lenv tm innerTy b0 =
-    runActionClos m fc innerTy (\ty => cb.cbLowerExpr fc lenv tm ty b0)
+    runActionClos m fc innerTy (\ty => lowerExprU cb fc lenv tm ty b0)
 
-  lowerExecMode : (m : CallDest) -> LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder ->
+  lowerExecMode : {0 world : CheckedWorld} -> (m : CallDest) -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder ->
                   LowerM (CallOut m)
   lowerExecMode m cb fc lenv (Bind _ _ (Let _ rig val ty) sc) innerTy b0 =
     bindL (deferBindLet cb fc lenv rig val ty sc b0) $ \(lv, b1) => lowerExecMode m cb fc (LCons lv lenv) sc innerTy b1
@@ -754,7 +754,7 @@ mutual
               else bindL (deferBindLet cb bfc env' rig (Local bfc Nothing 0 First) (weaken dom) body b1) $ \(lv, b2) =>
                      lowerExecMode m cb bfc (LCons lv lenv) body innerTy b2
 
-  tryUnfoldInlineIO : LowerCallbacks -> FC -> LocalEnv vars -> Name -> GlobalDef -> (pmArgs : Scope) ->
+  tryUnfoldInlineIO : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Name -> GlobalDef -> (pmArgs : Scope) ->
                       Body pmArgs -> List (Term vars) -> FnBuilder ->
                       Core (Either FrontErr r) ->
                       (InlineBody pmArgs -> Core (Maybe (Maybe Nat))) ->
@@ -778,7 +778,7 @@ mutual
                   fromMaybe onMiss (withInlineBody initEnv ib (\finalEnv, rhsTm => onHit finalEnv rhsTm b1))
 
   public export
-  lowerExecIO : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+  lowerExecIO : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
   lowerExecIO = lowerExecMode DestExpr
 
   ||| Single unified value-position lowering for unit-state binds (`io_bind`,
@@ -787,7 +787,7 @@ mutual
   ||| Preserves eager `io_pure`/`pureST` evaluation, syntactic-value `act` deferral,
   ||| and strict CBV for all non-value operands before closure creation.
   public export
-  lowerInlineIOValue : LowerCallbacks -> FC -> LocalEnv vars -> SourceCall -> List (Term vars) ->
+  lowerInlineIOValue : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> SourceCall -> List (Term vars) ->
                        Nat -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
   lowerInlineIOValue cb fc lenv call args cid b0 =
     bindL (requireClosHandle fc cid) $ \h =>
@@ -801,14 +801,14 @@ mutual
             bindL (lowerTypeTerm fc aClosed) $ \aTy => do
               case !(unwrapPureAction lenv act) of
                 Just xTm =>
-                  bindL (cb.cbLowerExpr fc lenv xTm aTy b0) $ \(xUid, b1) =>
+                  bindL (lowerExprU cb fc lenv xTm aTy b0) $ \(xUid, b1) =>
                     emitFusedBind fc h lenv k (VRuntime xUid aTy) b1 $ \innerEnv, b2 =>
                       lowerExecMode DestTail cb fc innerEnv (App fc (Local fc Nothing 1 (Later First)) (Local fc Nothing 0 First)) h.retTy b2
                 Nothing =>
                   bindL (ensureClosHandle (RuntimeBinder TUnit Owned) aTy) $ \actH => do
                     bindL (if !(formedAt ClosureInput (AtCall lenv) act)
                              then (\lv => Right (lv, b0)) <$> captureStaticVal fc lenv act
-                             else bindL (cb.cbLowerExpr fc lenv act (TClosure actH.closId) b0) $ \(u, b1) =>
+                             else bindL (lowerExprU cb fc lenv act (TClosure actH.closId) b0) $ \(u, b1) =>
                                     ok (VRuntime u (TClosure actH.closId), b1)) $ \(actLV, b1) =>
                       emitFusedBind fc h lenv k actLV b1 $ \innerEnv, b2 =>
                         bindL (lowerExecMode DestExpr cb fc innerEnv (Local fc Nothing 0 First) aTy b2) $ \(xUid, b3) =>
@@ -824,7 +824,7 @@ mutual
                           withInlineCallSite fc gdef (lowerExecMode DestTail cb fc innerEnv source h.retTy b2))
             _ => ok Nothing
 
-  lowerShortCircuitBool : LowerCallbacks -> FC -> Bool -> Term vars -> Term vars -> LocalEnv vars ->
+  lowerShortCircuitBool : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> Bool -> Term vars -> Term vars -> LocalEnv vars ->
                           LowerTarget -> FnBuilder -> LowerM RegionEnd
   lowerShortCircuitBool cb fc isAnd lhsTm rhsTm lenv tgt b0 =
     bindL (lowerExpr cb fc lenv lhsTm TBool b0) $ \(lUid, b1) =>
@@ -834,7 +834,7 @@ mutual
       let (tArm, fArm) = if isAnd then (rhsArm, shortArm) else (shortArm, rhsArm)
       in ok (BranchOn lUid [(1, tArm)] fArm, b7)
 
-  lowerIfThenElse : LowerCallbacks -> FC -> Term vars -> Term vars -> Term vars -> LocalEnv vars ->
+  lowerIfThenElse : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> Term vars -> Term vars -> Term vars -> LocalEnv vars ->
                     LowerTarget -> FnBuilder -> LowerM RegionEnd
   lowerIfThenElse cb fc condTm tTm fTm lenv tgt b0 =
     bindL (lowerExpr cb fc lenv condTm TBool b0) $ \(cUid, b1) =>
@@ -858,7 +858,7 @@ mutual
         _ => ok Nothing
       _ => ok Nothing
 
-  emitTwoCtorSwitch : LowerCallbacks -> FC -> Maybe (CtorInfo, Ty) -> CtorInfo -> Ty ->
+  emitTwoCtorSwitch : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> Maybe (CtorInfo, Ty) -> CtorInfo -> Ty ->
                       Term vars -> Term vars -> UOpId -> LocalEnv vars -> LowerTarget ->
                       FnBuilder -> LowerM RegionEnd
   emitTwoCtorSwitch cb fc mLeft c1 ty1 arm0Tm arm1Tm scrutUid lenv tgt b0 =
@@ -871,7 +871,7 @@ mutual
        bindL (lowerArm b2 (runField c1 ty1 arm1Tm)) $ \(arm1, b3) =>
          ok (BranchOn tagUid [(0, arm0)] arm1, b3)
 
-  matchTwoCtorControl : Bool -> LowerCallbacks -> FC -> Name -> List (Term vars) -> Term vars -> Term vars -> Term vars ->
+  matchTwoCtorControl : {0 world : CheckedWorld} -> Bool -> LowerCallbacks world -> FC -> Name -> List (Term vars) -> Term vars -> Term vars -> Term vars ->
                         LocalEnv vars -> FnBuilder -> Core (Either FrontErr r) ->
                         (Nat -> Maybe (CtorInfo, Ty) -> CtorInfo -> Ty -> Term vars -> Term vars -> UOpId -> FnBuilder -> Core (Either FrontErr r)) ->
                         LowerM r
@@ -916,7 +916,7 @@ mutual
     emitExecBranchHelper fc lenv (NatSet.union (freeIndicesSet 0 sa) (freeIndicesSet 0 sb)) u scrutTy innerTy
       (\p, hEnv, hb => build p hEnv sa sb (TargetIOReturn innerTy) hb) b1
 
-  lowerTwoCtorMode : (m : CallDest) -> Bool -> LowerCallbacks -> FC -> Name -> List (Term vars) ->
+  lowerTwoCtorMode : {0 world : CheckedWorld} -> (m : CallDest) -> Bool -> LowerCallbacks world -> FC -> Name -> List (Term vars) ->
                      Term vars -> Term vars -> Term vars -> LocalEnv vars -> Ty -> FnBuilder ->
                      Core (Either FrontErr (CallOut m)) -> LowerM (CallOut m)
   lowerTwoCtorMode m isEither cb fc fullN preArgs aLazy bLazy scrutTm lenv innerTy b0 fallbackAct =
@@ -925,7 +925,7 @@ mutual
         (\p, env, sA, sB, tgt, hb => emitTwoCtorSwitch cb fc mLeft c1 t1 sA sB p env tgt hb) b1
 
   public export
-  lowerTail : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> LowerTarget ->
+  lowerTail : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> LowerTarget ->
               FnBuilder -> LowerM RegionEnd
   lowerTail cb fc lenv tm (TargetIOReturn innerTy) b0 =
     lowerExecMode DestTail cb fc lenv tm innerTy b0

@@ -24,7 +24,7 @@ import UOp.Types
 %default covering
 
 public export
-lowerBufHook : LowerCallbacks -> FC -> BufHook -> List (Term vars) ->
+lowerBufHook : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> BufHook -> List (Term vars) ->
                LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
 lowerBufHook cb fc hook args lenv expTy b0 = do
   st <- get LSt
@@ -33,7 +33,7 @@ lowerBufHook cb fc hook args lenv expTy b0 = do
       emit op xs rest = lowerWithIOVect cb fc lenv xs rest expTy (\us => emitHookOp loc op (toList us)) b0
   case (hook, args) of
     (BufSize, bTm :: _) =>
-      bindL (cb.cbLowerExpr fc lenv bTm TBuffer b0) $ \(bUid, b1) => pure (emitHookOp loc OpExtent [bUid] b1)
+      bindL (lowerExprU cb fc lenv bTm TBuffer b0) $ \(bUid, b1) => pure (emitHookOp loc OpExtent [bUid] b1)
     (BufNew, szTm :: rest) => emit OpBufNew [(szTm, ti64)] rest
     (BufGet k, bTm :: oTm :: rest) => emit (OpBufGet k) [(bTm, TBuffer), (oTm, ti64)] rest
     (BufSet k, bTm :: oTm :: vTm :: rest) => emit (OpBufSet k) [(bTm, TBuffer), (oTm, ti64), (vTm, bufScalarTy k)] rest

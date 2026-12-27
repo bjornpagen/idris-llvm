@@ -54,10 +54,10 @@ alreadyBound (RtExpr {}) = False
 
 ||| Evaluate arguments, each at the type its parameter was lowered to.
 public export
-lowerRtArgList : LowerCallbacks -> FC -> List RtArg -> List Ty -> FnBuilder -> LowerM (List UOpId, FnBuilder)
+lowerRtArgList : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> List RtArg -> List Ty -> FnBuilder -> LowerM (List UOpId, FnBuilder)
 lowerRtArgList _ _ [] [] b = ok ([], b)
 lowerRtArgList cb fc (arg :: args) (ty :: tys) b =
-  bindL (case arg of RtVal u => ok (u, b); RtExpr env tm => cb.cbLowerExpr fc env tm ty b) $ \(u, next) =>
+  bindL (case arg of RtVal u => ok (u, b); RtExpr env tm => lowerExprU cb fc env tm ty b) $ \(u, next) =>
     map (map (mapFst (u ::))) (lowerRtArgList cb fc args tys next)
 lowerRtArgList _ _ _ _ b = failE (ErrInternal (builderFnName b) Misfit)
 
@@ -232,7 +232,7 @@ runtimeParams = concatMap (\case PRuntime t m _ => [(t, m)]; PStaticCap _ ts => 
 
 ||| Evaluate the live arguments of a value that stores none of them.
 export
-evaluateArgs : LowerCallbacks -> FC -> List (Name, ParamStep) -> List RtArg -> FnBuilder -> LowerM FnBuilder
+evaluateArgs : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> List (Name, ParamStep) -> List RtArg -> FnBuilder -> LowerM FnBuilder
 evaluateArgs cb fc steps args b =
   bindL (types steps) $ \tys => map (map snd) (lowerRtArgList cb fc args tys b)
   where
@@ -984,7 +984,7 @@ closedActual index dom tm = do
     _ => if !(isTypeData domHead) then normaliseHead tm else partsTaken <$> toFullNames tm
 
 export
-bindStaticArg : LowerCallbacks -> FC -> LocalEnv vars -> RigCount -> ClosedTerm -> Term vars -> FnBuilder ->
+bindStaticArg : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> RigCount -> ClosedTerm -> Term vars -> FnBuilder ->
                 LowerM (Maybe (LocalVal, FnBuilder))
 bindStaticArg cb fc env rig dom arg b =
   bindL (templateKind dom) $ \case

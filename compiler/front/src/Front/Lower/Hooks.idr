@@ -35,7 +35,7 @@ import UOp.Types
 emitIsNullHandle : FC -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitIsNullHandle fc hU = emitHookOp (fcToLoc fc) OpIsNullHandle [hU]
 
-withElemIOVect : {0 n : Nat} -> LowerCallbacks -> FC -> Term vars -> List (Term vars) -> LocalEnv vars -> Ty ->
+withElemIOVect : {0 world : CheckedWorld} -> {0 n : Nat} -> LowerCallbacks world -> FC -> Term vars -> List (Term vars) -> LocalEnv vars -> Ty ->
                  (Ty -> Vect n (Term vars, Ty)) -> (Ty -> HookOp) ->
                  FnBuilder -> LowerM (UOpId, FnBuilder)
 withElemIOVect cb fc tyTm rest lenv expTy mkArgs mkOp b0 = do
@@ -43,7 +43,7 @@ withElemIOVect cb fc tyTm rest lenv expTy mkArgs mkOp b0 = do
   bindL (lowerTypeTerm fc (substStaticEnv lenv tyTm)) $ \elTy =>
     lowerWithIOVect cb fc lenv (mkArgs elTy) rest expTy (\us => emitHookOp loc (mkOp elTy) (toList us)) b0
 
-lowerArrayMut : (UOpId -> ArrayAccess) -> LowerCallbacks -> FC ->
+lowerArrayMut : {0 world : CheckedWorld} -> (UOpId -> ArrayAccess) -> LowerCallbacks world -> FC ->
                 Term vars -> Term vars -> Term vars -> Term vars -> List (Term vars) ->
                 LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
 lowerArrayMut op cb fc tyTm arrTm idxTm valTm rest lenv expTy b0 =
@@ -59,7 +59,7 @@ isDirectPrimIOHook h = case h of
   HookReadIORef => True; HookWriteIORef => True; HookHandleFree => True; HookBuf BufSize => False
   HookBuf _ => True; _ => False
 
-lowerRtCall : Bool -> LowerCallbacks -> FC -> Name -> PlainSym -> List (Term vars) ->
+lowerRtCall : {0 world : CheckedWorld} -> Bool -> LowerCallbacks world -> FC -> Name -> PlainSym -> List (Term vars) ->
               LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
 lowerRtCall isIO cb fc fullN bs args lenv expTy b0 =
   let argTys = map fst (builtinExtSym bs.rawSym).params in
@@ -89,7 +89,7 @@ exitContinuation loc code value b ended ran = rewrite ran in Refl
 
 -- Only the exit primitive lacks a returning edge. The status is a strict
 -- input to action creation. The status check and exit await the World.
-exitAction : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> Nat -> FnBuilder ->
+exitAction : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> Nat -> FnBuilder ->
              LowerM (UOpId, FnBuilder)
 exitAction cb fc env status cid b = do
   st <- get LSt
@@ -97,13 +97,13 @@ exitAction cb fc env status cid b = do
   let loc = crashLoc st fc
       bad = refuse RefType fc "invalid exit action" "supply an Int and a World"
   True <- pure (h.closBinder == RuntimeBinder TUnit Owned) | False => failE bad
-  Right (code, paid) <- cb.cbLowerExpr fc env status ti64 b | Left err => failE err
+  Right (code, paid) <- lowerExprU cb fc env status ti64 b | Left err => failE err
   pure $ do
     ([_, u], body) <- enterLambda loc h [(code, ti64)] paid | _ => Left bad
     exitBody loc u body >>= finishBody loc
 
 public export
-lowerExternalHook : LowerCallbacks -> FC -> ExternalHook -> Name -> List (Term vars) ->
+lowerExternalHook : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> ExternalHook -> Name -> List (Term vars) ->
                     LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
 lowerExternalHook _ fc (HookRefuse k pre suf guid) fullN _ _ _ _ =
   let msg = if suf == "" then pre else pre ++ show fullN ++ suf in
@@ -159,15 +159,15 @@ lowerExternalHook cb fc HookReadIORef _ (tyTm :: refTm :: rest) lenv expTy b0 =
 lowerExternalHook cb fc HookWriteIORef _ (tyTm :: refTm :: valTm :: rest) lenv expTy b0 =
   withElemIOVect cb fc tyTm rest lenv expTy (\elTy => [(refTm, TIORef elTy), (valTm, elTy)]) (\_ => OpWriteIORef) b0
 lowerExternalHook cb fc HookHandleNull fullN args lenv expTy b0 = case args of
-  (h :: _) => bindL (cb.cbLowerExpr fc lenv h ti64 b0) $ \(u, b1) => pure (emitIsNullHandle fc u b1)
+  (h :: _) => bindL (lowerExprU cb fc lenv h ti64 b0) $ \(u, b1) => pure (emitIsNullHandle fc u b1)
   [] => lowerPartialApp cb fc Func fullN 1 [] lenv expTy b0
 lowerExternalHook cb fc HookHandleNullTyped fullN args lenv expTy b0 = case (length args >= 2, reverse args) of
-  (True, h :: _) => bindL (cb.cbLowerExpr fc lenv h ti64 b0) $ \(u, b1) => pure (emitIsNullHandle fc u b1)
+  (True, h :: _) => bindL (lowerExprU cb fc lenv h ti64 b0) $ \(u, b1) => pure (emitIsNullHandle fc u b1)
   _ => lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
 lowerExternalHook cb fc HookHandleIdentityTyped fullN args lenv expTy b0 = case (length args >= 2, reverse args) of
-  (True, h :: _) => cb.cbLowerExpr fc lenv h ti64 b0; _ => lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
+  (True, h :: _) => lowerExprU cb fc lenv h ti64 b0; _ => lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
 lowerExternalHook cb fc HookHandleGetString fullN args lenv expTy b0 = case args of
-  (h :: _) => bindL (cb.cbLowerExpr fc lenv h ti64 b0) $ \(u, b1) => pure (emitBuiltin (fcToLoc fc) SymHandleString [u] b1)
+  (h :: _) => bindL (lowerExprU cb fc lenv h ti64 b0) $ \(u, b1) => pure (emitBuiltin (fcToLoc fc) SymHandleString [u] b1)
   [] => lowerPartialApp cb fc Func fullN 1 [] lenv expTy b0
 lowerExternalHook cb fc HookHandleFree fullN args lenv expTy b0 = case args of
   (h :: rest) => lowerWithIOVect cb fc lenv [(h, ti64)] rest expTy (\[hu], b => emitBuiltin (fcToLoc fc) SymIoHandleFree [hu] b) b0
@@ -198,33 +198,33 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
                     srcTy = if isStrengthen then maybe TBig (finTyForBound . (+ 1)) mBnd else TBig
                     lowerN : FnBuilder -> Core (Either FrontErr (List UOpId, FnBuilder))
                     lowerN b = if inertN && isJust mBnd then ok ([], b) else
-                      bindL (cb.cbLowerExpr fc lenv nTm TBig b) $ \(nU, b1) => ok (if isJust mBnd then [] else [nU], b1)
+                      bindL (lowerExprU cb fc lenv nTm TBig b) $ \(nU, b1) => ok (if isJust mBnd then [] else [nU], b1)
                 if isStrengthen
-                  then bindL (lowerN b0) $ \(ns, b1) => bindL (cb.cbLowerExpr fc lenv xTm srcTy b1) $ \(xU, b2) => call srcTy (ns ++ [xU]) b2
-                  else bindL (cb.cbLowerExpr fc lenv xTm srcTy b0) $ \(xU, b1) => bindL (lowerN b1) $ \(ns, b2) => call srcTy (ns ++ [xU]) b2
+                  then bindL (lowerN b0) $ \(ns, b1) => bindL (lowerExprU cb fc lenv xTm srcTy b1) $ \(xU, b2) => call srcTy (ns ++ [xU]) b2
+                  else bindL (lowerExprU cb fc lenv xTm srcTy b0) $ \(xU, b1) => bindL (lowerN b1) $ \(ns, b2) => call srcTy (ns ++ [xU]) b2
               _ => bad
             _ => bad
           _ => bad
   in case fh of
   FinToBig => case args of
-      (_ :: xTm :: _) => cb.cbLowerExpr fc lenv xTm TBig b0
+      (_ :: xTm :: _) => lowerExprU cb fc lenv xTm TBig b0
       _ => lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
   FinWeaken 2 => case args of
-      (_ :: mTm :: xTm :: _) => bindL (cb.cbLowerExpr fc lenv mTm TBig b0) $ \(_, b1) => cb.cbLowerExpr fc lenv xTm expTy b1
+      (_ :: mTm :: xTm :: _) => bindL (lowerExprU cb fc lenv mTm TBig b0) $ \(_, b1) => lowerExprU cb fc lenv xTm expTy b1
       _ => lowerPartialApp cb fc Func fullN 3 args lenv expTy b0
   FinWeaken idx => maybe (lowerPartialApp cb fc Func fullN (S idx) args lenv expTy b0)
-                         (\xTm => cb.cbLowerExpr fc lenv xTm expTy b0) (getAt idx args)
+                         (\xTm => lowerExprU cb fc lenv xTm expTy b0) (getAt idx args)
   FinLast => case args of
       (nTm :: _) => do
         inertN <- inertValue lenv nTm
         case (inertN, evalClosedNat (substStaticEnv lenv nTm) >>= finLiteral expTy Nothing) of
           (True, Just cv) => ok (emitConst cv b0)
-          _ => bindL (cb.cbLowerExpr fc lenv nTm TBig b0) $ \(u, b1) => coerceBig CrashPremiseFalse Nothing u b1
+          _ => bindL (lowerExprU cb fc lenv nTm TBig b0) $ \(u, b1) => coerceBig CrashPremiseFalse Nothing u b1
       _ => lowerPartialApp cb fc Func fullN 1 args lenv expTy b0
   FinShift => case args of
            (_ :: mTm :: fTm :: _) =>
-             bindL (cb.cbLowerExpr fc lenv mTm TBig b0) $ \(mU, b1) =>
-             bindL (cb.cbLowerExpr fc lenv fTm TBig b1) $ \(fU, b2) =>
+             bindL (lowerExprU cb fc lenv mTm TBig b0) $ \(mU, b1) =>
+             bindL (lowerExprU cb fc lenv fTm TBig b1) $ \(fU, b2) =>
              bindL (pure (emitBuiltin (fcToLoc fc) SymBigAdd [mU, fU] b2)) $ \(sumU, b3) =>
                coerceBig CrashPremiseFalse Nothing sumU b3
            _ => lowerPartialApp cb fc Func fullN 3 args lenv expTy b0
@@ -233,14 +233,14 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
         trusted <- isProofTermTrusted (substStaticEnv lenv prf)
         bound <- closedNatBound (substStaticEnv lenv nTm)
         Nothing <- pure (if finStorage expTy && isNothing bound then liveNat lenv nTm else Nothing)
-          | Just n => bindL (cb.cbLowerExpr fc lenv xTm TBig b0) $ \(u, b) => requireLiveFin fc expTy n u b
+          | Just n => bindL (lowerExprU cb fc lenv xTm TBig b0) $ \(u, b) => requireLiveFin fc expTy n u b
         inertX <- inertValue lenv xTm
         -- A value checked here against its known bound cannot fail it later.
         let checked = isJust bound && isJust (tyFinBound expTy)
             cause = if trusted || isNothing bound then CrashPremiseFalse else CrashIndexOutOfBounds
         case (trusted && inertX, evalClosedNat (substStaticEnv lenv xTm) >>= finLiteral expTy bound) of
           (True, Just cv) => ok (emitConst cv b0)
-          _ => bindL (cb.cbLowerExpr fc lenv xTm TBig b0) $ \(u, b1) =>
+          _ => bindL (lowerExprU cb fc lenv xTm TBig b0) $ \(u, b1) =>
                  coerceBig cause bound u (if trusted || checked then b1 else remember (Coordinate (fcToLoc fc) bound) u b1)
       _ => lowerPartialApp cb fc Func fullN 3 args lenv expTy b0
   FinNatToFin => case args of
