@@ -239,8 +239,9 @@ stale_msg='request differs from the current checked translation'
 mutate_req "$saved" "$tmp/saved.trunc.uir" trunc 1
 mutate_req "$saved" "$tmp/saved.suffix.uir" suffix 0
 mutate_req "$saved" "$tmp/saved.flip0.uir" flip 8
+big_compile() { compile --prefix "$prefix" --checked --tool-processes=1 "$@" "$tmp/Big.idr"; }
 python3 -I -c 'import sys; open(sys.argv[1],"w").write("module Main\nmain : IO ()\nmain = putStrLn \""+"a"*66000+"\"\n")' "$tmp/Big.idr"
-require_success compile --prefix "$prefix" --checked --tool-processes=1 --save-request="$tmp/big.uir" -o "$tmp/big.out" "$tmp/Big.idr"
+require_success big_compile --save-request="$tmp/big.uir" -o "$tmp/big.out"
 mutate_req "$tmp/big.uir" "$tmp/big.flip65536.uir" flip 65536
 for mode in warm cold; do
   target="$tmp/$mode/program"
@@ -258,10 +259,9 @@ for mode in warm cold; do
   reject_replay flip0 1 "$stale_msg" old old "$tmp/saved.flip0.uir" "$tmp/Main.idr" -p family -p consumer
   big_target="$tmp/$mode/big.out"
   seed_out "$tmp/big.out" "$big_target"
-  require_success compile --prefix "$prefix" --checked --tool-processes=1 --replay-request="$tmp/big.uir" -o "$big_target" "$tmp/Big.idr"
+  require_success big_compile --replay-request="$tmp/big.uir" -o "$big_target"
   if [ "$mode" = cold ]; then rm -f "$big_target"; fi
-  refusal "$mode-flip65536" 1 "$stale_msg" compile --prefix "$prefix" --checked --tool-processes=1 \
-    --replay-request="$tmp/big.flip65536.uir" -o "$big_target" "$tmp/Big.idr"
+  refusal "$mode-flip65536" 1 "$stale_msg" big_compile --replay-request="$tmp/big.flip65536.uir" -o "$big_target"
   assert_unchanged "$tmp/big.out" "$big_target"
   refusal "$mode-layout" 3 'stale interface Observe.*Sequence' layout new old
   test ! -e "$target.new.uir"
