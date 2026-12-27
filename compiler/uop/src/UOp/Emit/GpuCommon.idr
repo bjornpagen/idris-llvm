@@ -1763,13 +1763,111 @@ formatMslFloatBits b =
            expStr = if expVal >= 0 then "p+" ++ show expVal else "p" ++ show expVal
        in lead ++ hexPad 13 (cast {to = Integer} frac64) ++ expStr ++ "f"
 
-public export
 keepRegions : {rem : List RegionNode} -> s -> SubRegions rem s
 keepRegions st = DoneRegions st rem reflexive
 
-public export
 withRegions : {rem : List RegionNode} -> Either e s -> Either e (SubRegions rem s)
 withRegions = map keepRegions
+
+public export
+data StmtAction st ctx
+  = StmtDone st
+  | StmtBody st RegionId ctx (st -> st)
+
+public export
+data TermAction st ctx
+  = TermDone st
+  | TermBranch st (List (st -> st, RegionId, ctx, st -> st)) (st -> st)
+
+public export
+record GpuRegionOps e st ctx binding where
+  constructor MkGpuRegionOps
+  fault        : DeviceFault -> e
+  getVarMap    : st -> SM.SortedMap UOpId binding
+  setVarMap    : SM.SortedMap UOpId binding -> st -> st
+  getJoins     : st -> List (PendingJoin binding)
+  setJoins     : List (PendingJoin binding) -> st -> st
+  demand       : List UOpId -> ctx -> st -> Either e st
+  declareLabel : RegionNode -> ctx -> st -> Either e st
+  emitStmt     : UOpNode -> ctx -> st -> Either e (StmtAction st ctx)
+  emitTerm     : RegionNode -> UOpNode -> ctx -> st -> Either e (TermAction st ctx)
+  joinCtx      : ctx -> ctx
+  openJoin     : RegionId -> ctx -> st -> st
+  closeJoin    : ctx -> st -> st
+
+mutual
+  runGpuSitesAcc : GpuRegionOps e st ctx b -> GpuArtifact p ->
+                   (rem : List RegionNode) -> (0 bound : Nat) -> (0 fits : LTE (length rem) bound) ->
+                   (0 acc : AccLT bound) -> List GpuSite -> ctx -> st -> Either e (SubRegions rem st)
+  runGpuSitesAcc _ _ rem _ _ _ [] _ st = Right (keepRegions {rem} st)
+  runGpuSitesAcc ops k rem bound fits acc (site :: rest) ctx st = do
+    DoneRegions st1 rem1 le1 <- case site of
+      BindLabel child => withRegions {rem} (ops.declareLabel child ctx st)
+      EmitBinding n => do
+        ready <- ops.demand n.src ctx st
+        case !(ops.emitStmt n ctx ready) of
+          StmtDone s => Right (keepRegions {rem} s)
+          StmtBody sOpen bodyId childCtx closeFn => do
+            let savedJoins = ops.getJoins sOpen
+            DoneStrict sBody rem1 lt <- runGpuRegionAcc ops k rem bound fits acc bodyId childCtx (ops.setJoins [] sOpen)
+            Right (DoneRegions (closeFn (ops.setJoins savedJoins sBody)) rem1 (lteSuccLeft lt))
+    DoneRegions st2 rem2 le2 <- runGpuSitesAcc ops k rem1 bound (transitive le1 fits) acc rest ctx st1
+    pure (DoneRegions st2 rem2 (subTrans le2 le1))
+
+  runGpuBranchesAcc : GpuRegionOps e st ctx b -> GpuArtifact p ->
+                      (rem : List RegionNode) -> (0 bound : Nat) -> (0 fits : LTE (length rem) bound) ->
+                      (0 acc : AccLT bound) -> List (st -> st, RegionId, ctx, st -> st) -> st ->
+                      Either e (SubRegions rem st)
+  runGpuBranchesAcc _ _ rem _ _ _ [] st = Right (keepRegions {rem} st)
+  runGpuBranchesAcc ops k rem bound fits acc@(MkAccLT step) ((openB, rid, bCtx, closeB) :: more) st = do
+    DoneStrict s1 rem1 lt1 <- runGpuRegionAcc ops k rem bound fits acc rid bCtx (openB st)
+    DoneRegions s2 rem2 le2 <- runGpuBranchesAcc ops k rem1 (length rem1) reflexive (step (length rem1) (transitive lt1 fits)) more (closeB s1)
+    pure (DoneRegions s2 rem2 (subTrans le2 (lteSuccLeft lt1)))
+
+  runGpuJoinsAcc : GpuRegionOps e st ctx b -> GpuArtifact p ->
+                   (rem : List RegionNode) -> (0 bound : Nat) -> (0 fits : LTE (length rem) bound) ->
+                   (0 acc : AccLT bound) -> RegionId -> ctx -> st -> Either e (SubRegions rem st)
+  runGpuJoinsAcc ops k rem bound fits acc@(MkAccLT step) owner ctx st = do
+    Just (jid, scope, rest) <- pure (localJoin owner (ops.getJoins st)) | Nothing => Right (keepRegions {rem} st)
+    let stOpen = ops.openJoin jid ctx (ops.setVarMap scope (ops.setJoins rest st))
+    DoneStrict body rem1 lt1 <- runGpuRegionAcc ops k rem bound fits acc jid (ops.joinCtx ctx) stOpen
+    DoneRegions final rem2 le2 <- runGpuJoinsAcc ops k rem1 (length rem1) reflexive (step (length rem1) (transitive lt1 fits)) owner ctx (ops.closeJoin ctx body)
+    pure (DoneRegions final rem2 (subTrans le2 (lteSuccLeft lt1)))
+
+  runGpuRegionAcc : GpuRegionOps e st ctx b -> GpuArtifact p ->
+                    (rem : List RegionNode) -> (0 bound : Nat) -> (0 fits : LTE (length rem) bound) ->
+                    (0 acc : AccLT bound) -> RegionId -> ctx -> st -> Either e (StrictSubRegions rem st)
+  runGpuRegionAcc ops k rem bound fits (MkAccLT step) rgnId ctx st0 = do
+    let ig = indexKernel (artifactSpec k)
+    Just (CutRegion rn rest lt0) <- pure (takeRegion rgnId rem) | Nothing => Left (ops.fault (RegionDepth rgnId))
+    sites <- mapFst ops.fault (gpuSpine ig rn)
+    DoneRegions st1 rem1 le1 <- runGpuSitesAcc ops k rest (length rest) reflexive (step (length rest) (transitive lt0 fits)) sites ctx st0
+    Just term <- pure (findNodeM ig rn.term) | Nothing => Left (ops.fault (MissingTerminator rgnId rn.term))
+    ready <- ops.demand term.src ctx st1
+    DoneRegions st2 rem2 le2 <- case !(ops.emitTerm rn term ctx ready) of
+      TermDone s => Right (keepRegions {rem = rem1} s)
+      TermBranch sOpen branches closeAll => do
+        DoneRegions sB remB leB <- runGpuBranchesAcc ops k rem1 (length rest) le1 (step (length rest) (transitive lt0 fits)) branches sOpen
+        Right (DoneRegions (closeAll sB) remB leB)
+    DoneRegions end rem3 le3 <- runGpuJoinsAcc ops k rem2 (length rest) (transitive le2 le1) (step (length rest) (transitive lt0 fits)) rgnId ctx st2
+    pure (DoneStrict (ops.setVarMap (ops.getVarMap st0) end) rem3 (subLT (subTrans le3 (subTrans le2 le1)) lt0))
+
+export
+runGpuRegion : GpuRegionOps e st ctx b -> GpuArtifact p -> RegionId -> ctx -> st -> Either e st
+runGpuRegion ops k rid ctx st =
+  let rgns = (artifactSpec k).body.regions
+  in (.state) <$> runGpuRegionAcc ops k rgns (length rgns) reflexive (accNat (length rgns)) rid ctx st
+
+export
+runGpuBody : GpuRegionOps e st ctx b -> GpuArtifact p -> RegionId -> ctx -> st -> Either e st
+runGpuBody ops k rid ctx st =
+  ops.setJoins (ops.getJoins st) <$> runGpuRegion ops k rid ctx (ops.setJoins [] st)
+
+export
+runGpuSites : GpuRegionOps e st ctx b -> GpuArtifact p -> List GpuSite -> ctx -> st -> Either e st
+runGpuSites ops k sites ctx st =
+  let rgns = (artifactSpec k).body.regions
+  in (.state) <$> runGpuSitesAcc ops k rgns (length rgns) reflexive (accNat (length rgns)) sites ctx st
 
 export
 demandGpu : (DeviceFault -> e) -> GpuArtifact p -> (st -> UOpId -> Bool) ->

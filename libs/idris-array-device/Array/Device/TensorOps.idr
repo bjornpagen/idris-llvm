@@ -250,12 +250,6 @@ im2col2dSliceGraph name h w cin kh kw padH padW strideH strideW oyStart hSlice =
          pure ([], [rawV, st], [])
 
 export
-im2col2dGraph : (name : String) ->
-                (h, w, cin, kh, kw, padH, padW, strideH, strideW : Nat) -> FnGraph
-im2col2dGraph name h w cin kh kw padH padW strideH strideW =
-  im2col2dSliceGraph name h w cin kh kw padH padW strideH strideW 0 (im2colOutDim h kh padH strideH)
-
-export
 biasActSliceGraph : (name : String) -> (rows, cols, outRowStart : Nat) -> Activation -> FnGraph
 biasActSliceGraph name rows cols outRowStart act =
   grid2D name [inBuf, inBuf, outBuf] rows cols $
@@ -318,26 +312,6 @@ pixelShuffleBiasConcatGraph name h w sh sw cout cskip =
          xv <- emitLoad TF32 r2 pX !(rowIndex r2 slotBase cCout ch)
          bv <- emitLoad TF32 r2 pB ch
          pure (!(emitAlu AluFAdd TF32 r2 [xv, bv]), [xv, bv], []))
-
-export
-crop2dBiasActGraph : (name : String) ->
-                     (h, w, c, cropTop, cropBottom, cropLeft, cropRight : Nat) ->
-                     Activation -> FnGraph
-crop2dBiasActGraph name h w c cropTop cropBottom cropLeft cropRight act =
-  let hOut : Nat = cropDim h cropTop cropBottom
-      wOut : Nat = cropDim w cropLeft cropRight
-      rows : Nat = hOut * wOut
-  in if rows == 0 || c == 0
-       then zeroGrid2D name [inBuf, inBuf, outBuf] rows c (\[_, _, o] => o)
-       else grid2D name [inBuf, inBuf, outBuf] rows c $
-         \[pX, pB, pOut], r1, r2, pos, ch, ldC => do
-           [cW, cC, cTop, cLeft] <- rootDims [w, c, cropTop, cropLeft]
-           (oy, ox) <- divModConst r1 pos wOut
-           inPos <- rowIndex r1 !(emitAlu AluAdd i64T r1 [oy, cTop]) cW !(emitAlu AluAdd i64T r1 [ox, cLeft])
-           xv <- emitLoad TF32 r2 pX !(rowIndex r2 inPos cC ch)
-           bv <- emitLoad TF32 r2 pB ch
-           st <- emitStore r2 pOut !(rowIndex r2 pos ldC ch) !(applyAct act r2 !(emitAlu AluFAdd TF32 r2 [xv, bv]))
-           pure ([inPos], [xv, bv, st], [])
 
 export
 directConv2dCropBiasActGraph :

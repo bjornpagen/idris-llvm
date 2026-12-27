@@ -749,10 +749,6 @@ export
 kernelInput (Checked _ _ _ a _) = a.input
 
 export
-0 kernelPlan : (k : VerifiedKernel) -> ArrayProgram UOp.ExtSym.noImports (kernelTarget k) (kernelSource k)
-kernelPlan (Checked _ _ _ a _) = a.plan
-
-export
 kernelForm : VerifiedKernel -> KernelForm
 kernelForm (Checked _ _ form _ _) = form
 
@@ -847,28 +843,6 @@ deriveAndAuthorizeKernel world env owner mkIntent requestPath =
       Right (ord ** spec ** _ ** (ck ** admitted)) => do
         Right authorized <- authorizeAdmittedKernelIO ord requestPath admitted | Left err => pure (Left err)
         pure (Right (ord ** spec ** (ck, authorized))))
-
-||| End-to-end A3↔A8 P0 caller: derives provenance from a checked `PMDef` via
-||| `Front.deriveAndAdmitExactKernel` and authorizes emission via
-||| `authorizeAdmittedKernelIO`. Rejects swapped declarations, targets,
-||| orders, bare `generalKernel`, and `RequestOnly` deliveries.
-export
-deriveAndAuthorizeExactKernel :
-  (world : CheckedWorld) ->
-  {0 gd : GlobalDef} ->
-  (owner : Declaration world gd) ->
-  (ord : KernelOrder) ->
-  (spec : KernelConstruction) ->
-  (intent : Execution (kernelHardware ord) UOp.ExtSym.noImports) ->
-  (0 intentEq : intent.artifact = EmitKernel (constructKernel spec) ord) ->
-  (requestPath : String) ->
-  IO (Either String (AuthorizedKernel ord spec))
-deriveAndAuthorizeExactKernel world owner ord spec intent intentEq requestPath =
-  coreRun (deriveAndAdmitExactKernel world owner ord spec intent intentEq requestPath)
-    (pure . Left . coreErrMsg)
-    (\case
-      Left err => pure (Left (formatFrontErr err))
-      Right admitted => authorizeAdmittedKernelIO ord requestPath admitted)
 
 public export
 kernelIntent :
@@ -1089,26 +1063,6 @@ deriveAdmittedExactSourceFile cfg sourcePath modName declName delivery ord spec 
     Right admitted <- deriveAndAdmitExactKernel world owner ord spec intent intentEq sourcePath
       | Left err => pure (Left (formatFrontErr err))
     pure (Right (world ** intent ** admitted))
-
-||| Check a kernel source file once with explicit `ProjectCheckerConfig`,
-||| resolve `KernelEnv world` once per world, derive the dependent
-||| `(ord, spec, ck, authorized)` proof, and authorize output.
-export covering
-checkKernelSourceFile :
-  (cfg : ProjectCheckerConfig) ->
-  (sourcePath, modName, declName : String) ->
-  (delivery : Delivery) ->
-  (requestPath : String) ->
-  IO (Either String
-    (ord : KernelOrder ** spec : KernelConstruction **
-     (ConstructedKernel spec, AuthorizedKernel ord spec)))
-checkKernelSourceFile cfg sourcePath modName declName delivery requestPath = do
-  Right (_ ** ord ** spec ** _ ** (ck, admitted)) <-
-    deriveAdmittedSourceFile cfg sourcePath modName declName delivery
-    | Left err => pure (Left err)
-  Right authorized <- authorizeAdmittedKernelIO ord requestPath admitted
-    | Left err => pure (Left err)
-  pure (Right (ord ** spec ** (ck, authorized)))
 
 ||| Check a kernel source file against an independently supplied `(ord, spec)`
 ||| reusing one `CheckedWorld`/owner across admission and authorization.
