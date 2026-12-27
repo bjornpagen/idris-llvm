@@ -3114,9 +3114,14 @@ funcHead tm = case unwindApp (stripWrap tm) of
   _ => Nothing
 
 public export
-isPiTerm : ClosedTerm -> Bool
+isPiTerm : Term vs -> Bool
 isPiTerm (Bind _ _ (Pi {}) _) = True
 isPiTerm _ = False
+
+public export
+isTCon2 : Def -> Bool
+isTCon2 (TCon 2 _ _ fl _ (Just _) _) = not fl.external
+isTCon2 _ = False
 
 public export
 isTTypeTerm : ClosedTerm -> Bool
@@ -3358,8 +3363,15 @@ data FieldEvidence : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
                    FieldEvidence w reg bMap pos unwrapped fTy ->
                    FieldEvidence w reg bMap pos fDom fTy
   FieldSeqCarrier : {0 tn : Name} -> {0 args : List ClosedTerm} ->
-                    {0 sid : Nat} -> {0 listTy : Name} -> {0 elemArg : ClosedTerm} ->
+                    {0 seqGd : GlobalDef} -> {0 sid : Nat} -> {0 listTy : Name} ->
+                    {0 elemArg, lenArg : ClosedTerm} ->
                     (0 headOk : tyConHead fDom = Just (tn, args)) ->
+                    (0 listEq : listTy = NS basicsNS (knownUN KList)) ->
+                    (0 notList : (tn == listTy) = False) ->
+                    (0 twoArgs : args = [elemArg, lenArg]) ->
+                    (0 seqDecl : Declaration w seqGd) ->
+                    (0 sameSeq : declarationName seqDecl = tn) ->
+                    (0 isSeqTCon : isTCon2 seqGd.definition = True) ->
                     (0 regOk : nominalMatches reg sid listTy [elemArg] = True) ->
                     FieldEvidence w reg bMap pos fDom (TSum sid)
 
@@ -3370,7 +3382,8 @@ data TelescopeFields : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
                        (0 bMap : IntMap ClosedTerm) -> (0 pos : Nat) ->
                        {0 vs : Scope} -> (0 sub : SubstEnv vs []) ->
                        (0 tm : Term vs) -> (0 fTys : List Ty) -> Type where
-  TFieldsDone  : TelescopeFields w reg bMap pos sub tm []
+  TFieldsDone  : (0 noMorePi : isPiTerm tm = False) ->
+                 TelescopeFields w reg bMap pos sub tm []
   TFieldsSkip  : {0 x : Name} -> {0 bfc : FC} -> {0 rig : RigCount} -> {0 info : PiInfo (Term vs)} ->
                  {0 dom : Term vs} -> {0 sc : Term (x :: vs)} -> {0 rest : List Ty} ->
                  (0 erased : isErased rig = True) ->
