@@ -196,26 +196,30 @@ argumentPathST gi u path tree = do
   Just a <- lookupNatMap gi.argMap u | Nothing => pure False
   pure (a.argTy == flatTreeTy tree && pathUsesOnlySums path tree)
 
-canCloneWithoutConST : STGraphIndex s -> RegionId -> STWorklist UOpId s VisitOnce -> UOpId -> ST s Bool
-canCloneWithoutConST gi bodyR wl startId = do
+canCloneWithoutConST : STGraphIndex s -> RegionId -> UOpId -> ST s Bool
+canCloneWithoutConST gi bodyR startId = do
   okRef <- newSTRef True
-  let enq = \v => ifST (within gi.nodeCap v) (ignore (pushWorklist wl v)) (writeSTRef okRef False)
-  enq startId
-  drainVisitOnce wl (\u => do
-    True <- readSTRef okRef | False => pure ()
-    Just nd <- lookupNatMap gi.nodeMap u | Nothing => containsNatMap gi.argMap u >>= writeSTRef okRef
-    whenST (nd.home == bodyR) (case (nd.instr, nd.src) of
+  res <- visitOnceCheckedST gi.nodeCap [startId] (\u => do
+    True <- readSTRef okRef | False => pure []
+    Just nd <- lookupNatMap gi.nodeMap u | Nothing => containsNatMap gi.argMap u >>= writeSTRef okRef >> pure []
+    if nd.home /= bodyR then pure [] else case (nd.instr, nd.src) of
       (InstField sid 0 fidx, [base]) => do
-        Just con <- lookupNatMap gi.nodeMap base | Nothing => enq base
-        let InstCon tag 0 FreshCell = con.instr | _ => enq base
-        ifST (sid == tag) (maybe (writeSTRef okRef False) enq (listNth fidx con.src)) (enq base)
+        Just con <- lookupNatMap gi.nodeMap base | Nothing => pure [base]
+        let InstCon tag 0 FreshCell = con.instr | _ => pure [base]
+        if sid == tag
+          then case listNth fidx con.src of
+            Just x => pure [x]
+            Nothing => writeSTRef okRef False >> pure []
+          else pure [base]
       (InstTag, [base]) => do
-        Just con <- lookupNatMap gi.nodeMap base | Nothing => enq base
+        Just con <- lookupNatMap gi.nodeMap base | Nothing => pure [base]
         case con.instr of
-          InstCon _ _ FreshCell => pure ()
-          _ => enq base
-      _ => ifST (floatingRecipe nd) (forEachST nd.src enq) (writeSTRef okRef False)))
-  readSTRef okRef
+          InstCon _ _ FreshCell => pure []
+          _ => pure [base]
+      _ => if floatingRecipe nd then pure nd.src else writeSTRef okRef False >> pure [])
+  case res of
+    Left _ => pure False
+    Right _ => readSTRef okRef
 
 -- HQ 07:23 UTC: Single shared, memoized, typed projection DAG builder.
 -- Eliminates exponential re-walks on correlated `InstWhere` diamonds,
@@ -281,8 +285,7 @@ buildNodeProjST st (S fuel) u path tree = do
           then map Right (dagNodePush st (PCloneDep u))
           else pure (Left (ErrProjInvalidPath []))
       BodyScope r => do
-        wl <- newVisitWorklist st.gi.nodeCap
-        True <- canCloneWithoutConST st.gi r wl u | False => pure (Left (ErrProjUnclonable u))
+        True <- canCloneWithoutConST st.gi r u | False => pure (Left (ErrProjUnclonable u))
         map Right (dagNodePush st (PCloneDep u))
     expand u p@(f :: rest) tree = do
       mnd <- lookupNatMap st.gi.nodeMap u
@@ -313,13 +316,11 @@ buildNodeProjST st (S fuel) u path tree = do
             if nd.home /= r
               then if pathUsesOnlySums p tree
                      then do
-                       wl <- newVisitWorklist st.gi.nodeCap
-                       True <- canCloneWithoutConST st.gi r wl u | False => pure (Left (ErrProjUnclonable u))
+                       True <- canCloneWithoutConST st.gi r u | False => pure (Left (ErrProjUnclonable u))
                        emitChainFromBase st u p tree
                      else pure (Left (ErrProjNonSumField u))
               else do
-                wl <- newVisitWorklist st.gi.nodeCap
-                True <- canCloneWithoutConST st.gi r wl condId | False => pure (Left (ErrProjUnclonable condId))
+                True <- canCloneWithoutConST st.gi r condId | False => pure (Left (ErrProjUnclonable condId))
                 let Just lTy = leafTyOf tree p | Nothing => pure (Left (ErrProjInvalidPath p))
                 condDag <- dagNodePush st (PCloneDep condId)
                 Right tDag <- buildNodeProjST st fuel tId p tree | Left err => pure (Left err)
@@ -343,8 +344,7 @@ buildNodeProjST st (S fuel) u path tree = do
         fallbackBody r =
           if pathUsesOnlySums p tree
             then do
-              wl <- newVisitWorklist st.gi.nodeCap
-              True <- canCloneWithoutConST st.gi r wl u | False => pure (Left (ErrProjUnclonable u))
+              True <- canCloneWithoutConST st.gi r u | False => pure (Left (ErrProjUnclonable u))
               emitChainFromBase st u p tree
             else pure (Left (ErrProjNonSumField u))
 
@@ -432,82 +432,82 @@ visitUsers gi okRef sourceId visit = forEachST !(lookupNatMapOr gi.useMap source
 
 checkElemUsesST : STGraphIndex s -> UOpId -> FlatTree -> ST s (Maybe (List LeafProjection, List UOpId))
 checkElemUsesST gi elemId rootTree = do
-  work <- newSTVec 16
+  states <- newSTNatMap gi.nodeCap
+  insertNatMap states elemId (the Nat 0, rootTree)
   ls <- newSTVec 8
   ds <- newSTVec 8
   okRef <- newSTRef True
-  ignore (pushSTVec work (elemId, the Nat 0, rootTree))
-  whileFuelST (S gi.nodeCap.size) (do
-    True <- readSTRef okRef | False => pure False
-    Just (curId, curBase, curTree) <- popSTVec work | Nothing => pure False
+  res <- visitOnceCheckedST gi.nodeCap [elemId] (\curId => do
+    True <- readSTRef okRef | False => pure []
+    Just (curBase, curTree) <- lookupNatMap states curId | Nothing => writeSTRef okRef False >> pure []
+    next <- newSTVec 4
     visitUsers gi okRef curId (\uId, nd => do
       let (InstField sid 0 fidx, [srcId], FTSum tag _) = (nd.instr, nd.src, curTree) | _ => writeSTRef okRef False
       ifST (srcId /= curId || sid /= tag) (writeSTRef okRef False) (case stepFlatField curBase fidx curTree of
         Just (ProjLeaf colIdx sTy _) => ignore (pushSTVec ls (MkLeafProjection uId colIdx sTy))
-        Just (ProjSub nextBase subT) => ignore (pushSTVec work (uId, nextBase, subT)) >> ignore (pushSTVec ds uId)
+        Just (ProjSub nextBase subT) => do
+          False <- containsNatMap states uId | True => writeSTRef okRef False
+          insertNatMap states uId (nextBase, subT)
+          ignore (pushSTVec ds uId)
+          ignore (pushSTVec next uId)
         Nothing => writeSTRef okRef False))
-    pure True)
-  ok <- readSTRef okRef
-  rem <- lenSTVec work
-  ifST (ok && rem == 0 && !(lenSTVec ls) > 0)
-    (pure (Just (!(toListSTVec ls), !(toListSTVec ds))))
-    (pure Nothing)
+    toListSTVec next)
+  case res of
+    Left _ => pure Nothing
+    Right _ => do
+      ok <- readSTRef okRef
+      ifST (ok && !(lenSTVec ls) > 0)
+        (pure (Just (!(toListSTVec ls), !(toListSTVec ds))))
+        (pure Nothing)
 
 checkCandidateST : STGraphIndex s -> UOpNode -> ArrayKind -> FlatProduct -> ST s (Maybe SoAPlan)
 checkCandidateST gi rootNd arrKind fp = do
-  vis <- newSTBitSet gi.nodeCap
-  setBitST vis rootNd.nodeId
-  work <- newSTVec 16
-  ignore (pushSTVec work rootNd.nodeId)
-  qHead <- newSTRef (the Nat 0)
+  seenViews <- newSTBitSet gi.nodeCap
+  setBitST seenViews rootNd.nodeId
   views <- newSTVec 8
   reads <- newSTVec 16
   stores <- newSTVec 8
   drops <- newSTVec 4
   dups <- newSTVec 4
   okRef <- newSTRef True
-  let cap1 = S gi.nodeCap.size
-  whileFuelST cap1 (do
-    ok <- readSTRef okRef
-    h <- readSTRef qHead
-    len <- lenSTVec work
-    ifST (not ok || h >= len) (pure False) (do
-      writeSTRef qHead (S h)
-      Just arr <- readSTVec work h | Nothing => pure False
-      visitUsers gi okRef arr (\u, nd => do
-        let reject = writeSTRef okRef False
-            atRoot = \base => base == arr && arr == rootNd.nodeId
-            readAt = \load, idxs => do
-              Just (ls, ds) <- checkElemUsesST gi u fp.tree | Nothing => reject
-              ignore (pushSTVec reads (MkElemReadInfo u arr load nd.home idxs ls ds))
-        case inputs nd of
-          FromNode (InstArrayView rank) (base :: off :: rest) exact =>
-            ifST (base == arr && not (isLinearKind arrKind) && not (elem arr (off :: rest))) (do
-              False <- testBitST vis u | True => pure ()
-              setBitST vis u
-              ignore (pushSTVec views (MkViewInfo u arr rank nd.home (off :: rest) exact))
-              ignore (pushSTVec work u)) reject
-          FromNode InstArrayIndex (base :: idxs) _ =>
-            ifST (base == arr && not (isLinearKind arrKind) && not (elem arr idxs)) (readAt False idxs) reject
-          FromNode InstLoad [base, idx] _ =>
-            ifST (base == arr && isLinearKind arrKind && idx /= arr) (readAt True [idx]) reject
-          FromNode InstStore [base, idx, val] _ =>
-            ifST (atRoot base && isLinearKind arrKind && idx /= arr && val /= arr) (do
-              Right sDag <- buildProjDagST gi (StoreScope nd.home) val fp | Left _ => reject
-              ignore (pushSTVec stores (MkStoreInfo u nd.home idx val sDag))) reject
-          FromNode (InstDrop dk) [base] _ =>
-            ifST (atRoot base && dk /= DropToken && dk /= DropMaybeToken) (ignore (pushSTVec drops (MkDropInfo u nd.home dk))) reject
-          FromNode InstDup [base] _ =>
-            ifST (atRoot base) (ignore (pushSTVec dups (MkDupInfo u nd.home))) reject
-          _ => reject)
-      pure True))
-  ok <- readSTRef okRef
-  h <- readSTRef qHead
-  len <- lenSTVec work
-  ifST (ok && h == len && !(lenSTVec reads) > 0)
-    (pure (Just (MkSoAPlan rootNd.nodeId rootNd.home arrKind fp
-      !(toListSTVec views) !(toListSTVec reads) !(toListSTVec stores) !(toListSTVec drops) !(toListSTVec dups))))
-    (pure Nothing)
+  res <- visitOnceCheckedST gi.nodeCap [rootNd.nodeId] (\arr => do
+    True <- readSTRef okRef | False => pure []
+    next <- newSTVec 4
+    visitUsers gi okRef arr (\u, nd => do
+      let reject = writeSTRef okRef False
+          atRoot = \base => base == arr && arr == rootNd.nodeId
+          readAt = \load, idxs => do
+            Just (ls, ds) <- checkElemUsesST gi u fp.tree | Nothing => reject
+            ignore (pushSTVec reads (MkElemReadInfo u arr load nd.home idxs ls ds))
+      case inputs nd of
+        FromNode (InstArrayView rank) (base :: off :: rest) exact =>
+          ifST (base == arr && not (isLinearKind arrKind) && not (elem arr (off :: rest))) (do
+            False <- testBitST seenViews u | True => pure ()
+            setBitST seenViews u
+            ignore (pushSTVec views (MkViewInfo u arr rank nd.home (off :: rest) exact))
+            ignore (pushSTVec next u)) reject
+        FromNode InstArrayIndex (base :: idxs) _ =>
+          ifST (base == arr && not (isLinearKind arrKind) && not (elem arr idxs)) (readAt False idxs) reject
+        FromNode InstLoad [base, idx] _ =>
+          ifST (base == arr && isLinearKind arrKind && idx /= arr) (readAt True [idx]) reject
+        FromNode InstStore [base, idx, val] _ =>
+          ifST (atRoot base && isLinearKind arrKind && idx /= arr && val /= arr) (do
+            Right sDag <- buildProjDagST gi (StoreScope nd.home) val fp | Left _ => reject
+            ignore (pushSTVec stores (MkStoreInfo u nd.home idx val sDag))) reject
+        FromNode (InstDrop dk) [base] _ =>
+          ifST (atRoot base && dk /= DropToken && dk /= DropMaybeToken) (ignore (pushSTVec drops (MkDropInfo u nd.home dk))) reject
+        FromNode InstDup [base] _ =>
+          ifST (atRoot base) (ignore (pushSTVec dups (MkDupInfo u nd.home))) reject
+        _ => reject)
+    toListSTVec next)
+  case res of
+    Left _ => pure Nothing
+    Right _ => do
+      ok <- readSTRef okRef
+      ifST (ok && !(lenSTVec reads) > 0)
+        (pure (Just (MkSoAPlan rootNd.nodeId rootNd.home arrKind fp
+          !(toListSTVec views) !(toListSTVec reads) !(toListSTVec stores) !(toListSTVec drops) !(toListSTVec dups))))
+        (pure Nothing)
 
 export
 data Candidate : Type where

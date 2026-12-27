@@ -16,6 +16,7 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Pass
 import UOp.Pass.Layout
+import UOp.Proofs.Pass.Sweep
 import UOp.Typed
 import UOp.Types
 

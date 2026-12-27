@@ -242,12 +242,16 @@ discoverDemands src imports _ p0 linked =
           ins => unlessST (wrapperSafe ins) (dropSum nd.ty >> dropSrc nd.src)))
       seeds <- readSTRef pinnedRef
       unlessST (null seeds) $ do
-        rows <- fromListSTVec m0.sums; wl <- newVisitWorklist (length m0.sums)
+        rows <- fromListSTVec m0.sums
         let slots = ranks fst m0.sums
-            visit = \xs => pushAllWorklist wl (mapMaybe (flip lookupKey slots) xs)
-        visit seeds
-        drainVisitOnce wl (\i => whenJustST !(readSTVec rows i) (\(sid, cs) =>
-          modifySTRef tbl (SM.delete sid) >> forEachST cs (\fs => visit (collectSumIdsList fs []))))
+            nSums = length m0.sums
+            toSlots = \xs => filter (< nSums) (mapMaybe (flip lookupKey slots) xs)
+        _ <- visitOnceCheckedST nSums (toSlots seeds) (\i => case !(readSTVec rows i) of
+          Nothing => pure []
+          Just (sid, cs) => do
+            modifySTRef tbl (SM.delete sid)
+            pure (toSlots (concatMap (\fs => collectSumIdsList fs []) cs)))
+        pure ()
       raw <- readSTRef tbl
       (arr, adj, comps) <- orderedSumsST (SM.toList raw) (\info => collectSumIds info.targetTy [])
       active <- foldListST (\act, comp => do

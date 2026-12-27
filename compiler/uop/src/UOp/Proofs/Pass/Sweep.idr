@@ -1,0 +1,185 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+||| Erased upstream multi-rank dense pull-fusion soundness proofs for `UOp.Pass.Sweep` (R6).
+module UOp.Proofs.Pass.Sweep
+
+import Data.List
+import Data.Nat
+import Data.Vect
+import UOp.Eval
+import UOp.Types
+
+%hide Data.Vect.length
+%default total
+
+public export
+0 prodNat : Vect rank Nat -> Nat
+prodNat [] = 1
+prodNat (k :: ks) = k * prodNat ks
+
+public export
+0 flatOffset : (extents, coords : Vect rank Nat) -> Nat
+flatOffset [] [] = 0
+flatOffset (_ :: ks) (i :: is) = i * prodNat ks + flatOffset ks is
+
+public export
+data AllLT : Vect rank Nat -> Vect rank Nat -> Type where
+  AllLTNil  : AllLT [] []
+  AllLTCons : {0 i, k : Nat} -> LT i k -> AllLT is ks -> AllLT (i :: is) (k :: ks)
+
+public export
+0 buildFrom : (start, cnt : Nat) -> (Nat -> List a) -> List a
+buildFrom _ Z _ = []
+buildFrom start (S k) f = f start ++ buildFrom (S start) k f
+
+public export
+0 buildRowMajor : (extents : Vect rank Nat) -> (body : Vect rank Nat -> Value e) -> List (Value e)
+buildRowMajor [] body = [body []]
+buildRowMajor (k :: ks) body = buildFrom 0 k (\i => buildRowMajor ks (\is => body (i :: is)))
+
+public export
+0 listLen : List a -> Nat
+listLen [] = 0
+listLen (_ :: xs) = S (listLen xs)
+
+public export
+0 listGetAt : Nat -> List a -> Maybe a
+listGetAt Z     (x :: _)  = Just x
+listGetAt (S k) (_ :: xs) = listGetAt k xs
+listGetAt _     []        = Nothing
+
+0 lengthMap : (f : a -> b) -> (xs : List a) -> listLen (map f xs) = listLen xs
+lengthMap _ [] = Refl
+lengthMap f (_ :: xs) = cong S (lengthMap f xs)
+
+0 lengthAppend : (xs, ys : List a) -> listLen (xs ++ ys) = listLen xs + listLen ys
+lengthAppend [] _ = Refl
+lengthAppend (_ :: xs) ys = cong S (lengthAppend xs ys)
+
+0 lengthBuildFrom : (start, cnt : Nat) -> (f : Nat -> List a) -> (sz : Nat) ->
+                    ((i : Nat) -> listLen (f i) = sz) ->
+                    listLen (buildFrom start cnt f) = cnt * sz
+lengthBuildFrom _ Z _ _ _ = Refl
+lengthBuildFrom start (S k) f sz same =
+  rewrite lengthAppend (f start) (buildFrom (S start) k f) in
+  rewrite same start in
+  rewrite lengthBuildFrom (S start) k f sz same in
+  Refl
+
+0 lengthBuildRowMajor : (extents : Vect rank Nat) -> (body : Vect rank Nat -> Value e) ->
+                        listLen (buildRowMajor extents body) = prodNat extents
+lengthBuildRowMajor [] _ = Refl
+lengthBuildRowMajor (k :: ks) body =
+  lengthBuildFrom 0 k (\i => buildRowMajor ks (\is => body (i :: is))) (prodNat ks)
+    (\i => lengthBuildRowMajor ks (\is => body (i :: is)))
+
+0 getAtAppendRight : (k : Nat) -> (xs, ys : List a) ->
+                     listGetAt (listLen xs + k) (xs ++ ys) = listGetAt k ys
+getAtAppendRight _ [] _ = Refl
+getAtAppendRight k (_ :: xs) ys = getAtAppendRight k xs ys
+
+0 getAtAppendLeft : (k : Nat) -> (xs, ys : List a) -> LT k (listLen xs) ->
+                    listGetAt k (xs ++ ys) = listGetAt k xs
+getAtAppendLeft _ [] _ lt = absurd lt
+getAtAppendLeft Z (_ :: _) _ _ = Refl
+getAtAppendLeft (S k) (_ :: xs) ys (LTESucc lt) = getAtAppendLeft k xs ys lt
+
+0 getAtBuildFrom : (start, cnt, i, off, sz : Nat) -> (f : Nat -> List a) ->
+                   ((j : Nat) -> listLen (f j) = sz) ->
+                   LT i cnt -> LT off sz ->
+                   listGetAt (i * sz + off) (buildFrom start cnt f) = listGetAt off (f (start + i))
+getAtBuildFrom _ Z _ _ _ _ _ lt _ = absurd lt
+getAtBuildFrom start (S k) Z off sz f same _ ltOff =
+  let eqLen : Equal (listLen (f start)) sz
+      eqLen = same start
+      0 ltLen : LT off (listLen (f start))
+      ltLen = rewrite eqLen in ltOff
+  in rewrite getAtAppendLeft off (f start) (buildFrom (S start) k f) ltLen in
+     rewrite plusZeroRightNeutral start in
+     Refl
+getAtBuildFrom start (S k) (S i) off sz f same (LTESucc ltI) ltOff =
+  let eqIdx : Equal (sz + (i * sz + off)) (listLen (f start) + (i * sz + off))
+      eqIdx = cong (\x => x + (i * sz + off)) (sym (same start))
+      eqAssoc : Equal (S i * sz + off) (sz + (i * sz + off))
+      eqAssoc = sym (plusAssociative sz (i * sz) off)
+      0 step : Equal (listGetAt (i * sz + off) (buildFrom (S start) k f)) (listGetAt off (f (S start + i)))
+      step = getAtBuildFrom (S start) k i off sz f same ltI ltOff
+      0 eqStart : Equal (S start + i) (start + S i)
+      eqStart = plusSuccRightSucc start i
+  in rewrite eqAssoc in
+     rewrite eqIdx in
+     rewrite getAtAppendRight (i * sz + off) (f start) (buildFrom (S start) k f) in
+     rewrite step in
+     rewrite eqStart in
+     Refl
+
+0 multMonoLeft : (sz : Nat) -> {0 a, b : Nat} -> LTE a b -> LTE (a * sz) (b * sz)
+multMonoLeft _ {a = Z} _ = LTEZero
+multMonoLeft sz {a = S a} {b = S b} (LTESucc le) =
+  plusLteMonotoneLeft sz (a * sz) (b * sz) (multMonoLeft sz le)
+
+0 flatOffsetBound : (extents, coords : Vect rank Nat) -> AllLT coords extents ->
+                    LT (flatOffset extents coords) (prodNat extents)
+flatOffsetBound [] [] AllLTNil = LTESucc LTEZero
+flatOffsetBound (k :: ks) (i :: is) (AllLTCons ltI ltRest) =
+  let ih = flatOffsetBound ks is ltRest
+      step1 : LTE (S i * prodNat ks) (k * prodNat ks)
+      step1 = multMonoLeft (prodNat ks) ltI
+      step2 : LT (i * prodNat ks + flatOffset ks is) (S i * prodNat ks)
+      step2 = replace {p = \x => LT (i * prodNat ks + flatOffset ks is) x}
+                      (plusCommutative (i * prodNat ks) (prodNat ks))
+                      (replace {p = \y => LTE y (i * prodNat ks + prodNat ks)}
+                               (sym (plusSuccRightSucc (i * prodNat ks) (flatOffset ks is)))
+                               (plusLteMonotoneLeft (i * prodNat ks) (S (flatOffset ks is)) (prodNat ks) ih))
+  in transitive step2 step1
+
+0 mapBuildFrom : (g : a -> b) -> (start, cnt : Nat) -> (f : Nat -> List a) ->
+                 map g (buildFrom start cnt f) = buildFrom start cnt (map g . f)
+mapBuildFrom _ _ Z _ = Refl
+mapBuildFrom g start (S k) f =
+  rewrite mapAppend g (f start) (buildFrom (S start) k f) in
+  cong (map g (f start) ++) (mapBuildFrom g (S start) k f)
+  where
+    0 mapAppend : (h : a -> b) -> (xs, ys : List a) -> map h (xs ++ ys) = map h xs ++ map h ys
+    mapAppend _ [] _ = Refl
+    mapAppend h (x :: xs) ys = cong (h x ::) (mapAppend h xs ys)
+
+0 getAtRowMajor : (extents, coords : Vect rank Nat) -> AllLT coords extents ->
+                  (body : Vect rank Nat -> Value e) ->
+                  listGetAt (flatOffset extents coords) (map SlotVal (buildRowMajor extents body)) =
+                    Just (SlotVal (body coords))
+getAtRowMajor [] [] AllLTNil body = Refl
+getAtRowMajor (k :: ks) (i :: is) (AllLTCons ltI ltRest) body =
+  let sub : Nat -> List (ArraySlot e)
+      sub j = map SlotVal (buildRowMajor ks (\js => body (j :: js)))
+      lenOk : (j : Nat) -> listLen (sub j) = prodNat ks
+      lenOk j = trans (lengthMap SlotVal _) (lengthBuildRowMajor ks (\js => body (j :: js)))
+      0 offLt : LT (flatOffset ks is) (prodNat ks)
+      offLt = flatOffsetBound ks is ltRest
+      0 mp : Equal (map SlotVal (buildRowMajor (k :: ks) body)) (buildFrom 0 k sub)
+      mp = mapBuildFrom SlotVal 0 k (\j => buildRowMajor ks (\js => body (j :: js)))
+      0 gt : Equal (listGetAt (i * prodNat ks + flatOffset ks is) (buildFrom 0 k sub)) (listGetAt (flatOffset ks is) (sub i))
+      gt = getAtBuildFrom 0 k i (flatOffset ks is) (prodNat ks) sub lenOk ltI offLt
+      0 ih : Equal (listGetAt (flatOffset ks is) (sub i)) (Just (SlotVal (body (i :: is))))
+      ih = getAtRowMajor ks is ltRest (\js => body (i :: js))
+  in rewrite mp in trans gt ih
+
+public export
+0 PullDenseLaw : Type
+PullDenseLaw =
+  {0 rank : Nat} -> {0 e : Ty} ->
+  (extents, coords : Vect rank Nat) -> (0 inB : AllLT coords extents) ->
+  (body : Vect rank Nat -> Value e) -> (a : Addr (Arrays e)) -> (h1 : Heap) ->
+  (0 stored : stateAt a h1 = Right (Live 0 (Slots (map SlotVal (buildRowMajor extents body))))) ->
+  (idx : Integer) -> (0 nonNeg : (idx < 0) = False) -> (0 idxMatch : cast idx = flatOffset extents coords) ->
+  (0 slotAgree : slotOf idx (map SlotVal (buildRowMajor extents body)) =
+                 listGetAt (flatOffset extents coords) (map SlotVal (buildRowMajor extents body))) ->
+  map Builtin.fst (heldSlot a idx h1) = Right (body coords)
+
+export
+0 pullDenseSound : PullDenseLaw
+pullDenseSound extents coords inB body a h1 stored idx _ _ slotAgree =
+  let getEq = getAtRowMajor extents coords inB body
+      slotsEq : Equal (slotOf idx (map SlotVal (buildRowMajor extents body))) (Just (SlotVal (body coords)))
+      slotsEq = trans slotAgree getEq
+  in rewrite stored in rewrite slotsEq in Refl

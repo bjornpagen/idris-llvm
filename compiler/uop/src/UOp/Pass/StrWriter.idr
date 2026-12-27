@@ -36,12 +36,6 @@ record StrWriterStats where
 public export Eq StrWriterStats where a == b = a.tailAccLowered == b.tailAccLowered && a.selfRecLowered == b.selfRecLowered
 public export Show StrWriterStats where show s = "strWriter(tailAcc=" ++ show s.tailAccLowered ++ ",selfRec=" ++ show s.selfRecLowered ++ ")"
 
-public export
-record WriterEvidence where
-  constructor MkWriterEvidence
-  wrapperFn, workerFn : FnId
-  isTailAcc : Bool
-
 record SwST (0 s : Type) where
   constructor MkSwST
   self : FnId; root : RegionNode

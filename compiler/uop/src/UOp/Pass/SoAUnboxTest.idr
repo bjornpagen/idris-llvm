@@ -21,6 +21,7 @@ import UOp.Typed
 import UOp.Types
 import UOp.Pass.Perceus
 import UOp.Pass.SoAUnbox
+import UOp.Proofs.Pass.SoAUnboxTypes
 import UOp.Pass.Pipeline as Pipeline
 import UOp.Pass.TestPipe
 

@@ -32,21 +32,22 @@ target nd = case nd.instr of
 needsCollection : FnGraph -> Bool
 needsCollection fg = anyList (\r => r.kind == RgnLambda || (r.kind == RgnMemo && not (null r.args))) fg.regions
 
-liveCaptures : FnGraph -> STMap RegionId s RegionNode -> ST s (Maybe (STWorklist UOpId s VisitOnce))
+liveCaptures : FnGraph -> STMap RegionId s RegionNode -> ST s (Maybe (VisitedView UOpId s))
 liveCaptures fg regions =
   if not (anyList (\n => not (null n.src) && isJust (target n)) fg.nodes) then pure Nothing else do
     let cap = definitionCapacity fg
-    live <- newVisitWorklist cap
+    seeds <- newSTVec 8
     edges <- newSTTable cap
     forEachST fg.nodes (\n => case target n of
-      Nothing => pushAllWorklist live n.src
+      Nothing => forEachST n.src (\u => whenST (within cap u) (ignore (pushSTVec seeds u)))
       Just r => whenJustST !(lookupST regions r) (\br =>
         forEachST (zip (drop (minus (length br.args) (length n.src)) br.args) n.src) (\(a, u) => insertST edges a.argId u)))
-    drainVisitOnce live (\u => whenJustST !(lookupST edges u) (ignore . pushWorklist live))
-    pure (Just live)
+    res <- visitOnceCheckedST cap !(toListSTVec seeds) (\u =>
+      map (maybe [] (\v => if within cap v then [v] else [])) (lookupST edges u))
+    pure (either (const Nothing) Just res)
 
 -- Never prune unused Unique or strictly-linear captures (Bug #10a).
-project : STMap RegionId s RegionNode -> Maybe (STWorklist UOpId s VisitOnce) ->
+project : STMap RegionId s RegionNode -> Maybe (VisitedView UOpId s) ->
           UOpNode -> RegionId -> Nat -> ST s (Either VerifyError (UOpNode, List BlockArg))
 project regions live n r arity = do
   Just body <- lookupST regions r | Nothing => pure (Left (ErrMissingRegion r))
@@ -57,7 +58,7 @@ project regions live n r arity = do
       Nothing => pure (Right (n, caps))
       Just demand => do
         kept <- filterListST (\(_, a) =>
-          ifST (classifyCapture (a.argTy, a.argMode) == LinearCap) (pure True) (isVisited demand a.argId)) (zip n.src caps)
+          ifST (classifyCapture (a.argTy, a.argMode) == LinearCap) (pure True) (memberVisited demand a.argId)) (zip n.src caps)
         if length kept == length caps then pure (Right (n, caps))
           else let (xs, ps) = unzip kept
                in insertST regions r ({args := params ++ ps} body) >> pure (Right (pruneCaptureNode xs n, ps))
@@ -82,7 +83,7 @@ collectFn supply families i fg =
       Just _ => map (map (\rows => withGraphBody nodes rows fg))
                     (mapCheckedST (orMissing ErrMissingRegion (lookupST regions) . (.rgnId)) fg.regions)
   where
-    collect : STMap RegionId s RegionNode -> Nat -> Maybe (STWorklist UOpId s VisitOnce) ->
+    collect : STMap RegionId s RegionNode -> Nat -> Maybe (VisitedView UOpId s) ->
               UOpNode -> ST s (Either VerifyError UOpNode)
     collect regions limit live nd = case nd.instr of
       InstLambda cid r => do

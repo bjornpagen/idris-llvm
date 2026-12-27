@@ -40,18 +40,17 @@ readyValuesST : STMap UOpId s UOpNode -> STMap UOpId s BlockArg -> Bound Definit
                 (UOpId -> ST s (Maybe Bool)) -> List UOpId -> ST s Bool
 readyValuesST _ _ _ _ [] = pure True
 readyValuesST nodes args cap scheduled roots = do
-  wl <- newVisitWorklist cap
   ok <- newSTRef True
-  let enqueue = \xs => forEachST xs (\u => ifST (within cap u) (ignore (pushWorklist wl u)) (writeSTRef ok False))
-  enqueue roots
-  drainVisitOnce wl (\u => do
-    True <- readSTRef ok | False => pure ()
+  res <- visitOnceCheckedST cap roots (\u => do
+    True <- readSTRef ok | False => pure []
     case !(scheduled u) of
-      Just before => writeSTRef ok before
+      Just before => writeSTRef ok before >> pure []
       Nothing => do
-        Just nd <- lookupNatMap nodes u | Nothing => containsNatMap args u >>= writeSTRef ok
-        ifST (floatingRecipe nd && scalar nd.instr) (enqueue nd.src) (writeSTRef ok False))
-  readSTRef ok
+        Just nd <- lookupNatMap nodes u | Nothing => containsNatMap args u >>= writeSTRef ok >> pure []
+        ifST (floatingRecipe nd && scalar nd.instr) (pure nd.src) (writeSTRef ok False >> pure []))
+  case res of
+    Left _ => pure False
+    Right _ => readSTRef ok
   where
     scalar : Instruction -> Bool
     scalar (InstConst _) = True

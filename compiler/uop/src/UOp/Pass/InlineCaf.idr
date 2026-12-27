@@ -75,13 +75,6 @@ fnHasLocalImpure fg = anyList (\nd => case nd.instr of
     in e.io || e.exit || e.wait || e.crash || e.diverge || not (canEliminate e)
   _ => isEffectfulInstr nd.instr) fg.nodes
 
-public export
-record CafMemoEvidence where
-  constructor MkCafMemoEvidence
-  cafFn : FnId
-  transitivePure : Bool
-  nonLinearRet : Bool
-
 wrapCaf : (fg : FnGraph) -> Edit Nothing PhPostArrays plain fg
 wrapCaf fg0 =
   let fg1 = normalizeDenseIds fg0
@@ -126,7 +119,7 @@ memoizePureCafs {hw} src done linked =
              ty => if elem ty ts then acc else (sids, ty :: ts)
            (uniqSums, uniqOther) = foldl (\a, fg => foldl uniqueArg a (fromMaybe [] fg.rootArgs)) (SS.empty, []) mod.fns
        called <- newSTBitSet {s} end
-       mayMulti <- newVisitWorklist end
+       multiSeeds <- newSTVec 8
        let repeats = \r => elem r.kind [RgnLoop, RgnRangeBody, RgnReduceBody, RgnArrayBody]
        forEachST mod.fns (\fg => do
          loopRgns <- ifST (anyList repeats fg.regions) (do
@@ -138,21 +131,22 @@ memoizePureCafs {hw} src done linked =
            again <- testBitST called ci
            setBitST called ci
            inLoop <- maybe (pure False) (\tbl => lookupNatMapOr tbl nd.home False) loopRgns
-           whenST (again || inLoop) (ignore (pushWorklist mayMulti ci)))))
+           whenST ((again || inLoop) && within end ci) (ignore (pushSTVec multiSeeds ci)))))
        edges <- callEdgesST mod
        inCycle <- newSTBitSet end
        forEachST !(callComponentsST edges) (\comp => do
          cyclic <- case comp of
            [u] => map (elem u) (calleesST edges u)
            _ => pure True
-         whenST cyclic (forEachST comp (\u => setBitST inCycle u >> ignore (pushWorklist mayMulti u))))
-       drainVisitOnce mayMulti (\u => calleesST edges u >>= pushAllWorklist mayMulti)
+         whenST cyclic (forEachST comp (\u => setBitST inCycle u >> whenST (within end u) (ignore (pushSTVec multiSeeds u)))))
+       Right mayMultiView <- visitOnceCheckedST end !(toListSTVec multiSeeds) (\u => map (filter (within end)) (calleesST edges u))
+         | Left _ => pure (Revised (Cached mod 0) (unchanged linked))
        let sumTbl = keyIndex fst mod.sums
            unique = \t => case t of
              TSum sid => SS.contains sid uniqSums
              _ => elem t uniqOther
        eligible <- filterListST (\fg => do
-         True <- isVisited mayMulti fg.fnId | False => pure False
+         True <- memberVisited mayMultiView fg.fnId | False => pure False
          False <- testBitST inCycle fg.fnId | True => pure False
          pure (not (exposedRoot mod.roots fg) && fg.retTy /= TUnit && freshNullary fg &&
                not (unique fg.retTy) && cafBodyOk fg && pureReturn sumTbl sumBound fg.retTy)) mod.fns

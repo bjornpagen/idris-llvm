@@ -4,18 +4,13 @@
 ||| utilities, and the single finite-domain cycle-detecting alias resolver.
 module UOp.Pass.InlineUtil
 
-import Control.WellFounded
 import Data.List
-import Data.List.Elem
-import Data.List.Quantifiers
 import Data.Maybe
 import Data.Nat
-import Data.SortedMap as SM
 import Data.SortedSet
 import Decidable.Equality
 import Linear.ST
 import UOp.Arena
-import UOp.Effects
 import UOp.ExtSym
 import UOp.Op
 import public UOp.Pass.STTables
@@ -58,17 +53,7 @@ addDeltas a b = MkEditDeltas
   (a.loopsAdded + b.loopsAdded)
   (a.clonesCreated + b.clonesCreated)
 
--- Shared execution-frequency lattice and capture/effect classification.
-public export
-data ExecFreq = Zero | Once | Many
-
-public export
-Eq ExecFreq where
-  Zero == Zero = True
-  Once == Once = True
-  Many == Many = True
-  _    == _    = False
-
+-- Shared capture/effect classification.
 public export
 data CaptureClass = PureCap | ManagedCap | LinearCap
 
@@ -88,32 +73,11 @@ classifyCapture (ty, mode) =
 
 public export
 isEffectfulInstr : Instruction -> Bool
-isEffectfulInstr ins = case ins of
-  InstLoad                      => True
-  InstStore                     => True
-  InstExchange _ _              => True
-  InstArrayUpdate _             => True
-  InstAlloc _                   => True
-  InstSync _                    => True
-  InstCrash _ _                 => True
-  InstGuard _ _ _               => True
-  InstApply                     => True
-  InstCall _                    => True
-  InstTailCall _                => True
-  InstExtCall (RustCall _)      => True
-  InstExtCall (BuiltinCall bs)  =>
-    let sym = builtinExtSym bs
-    in not (canEliminate sym.effects) || extSymInvalidatesHeapReads sym
-  InstAlu op                    => aluRequiresNonZero op
-  InstCast op                   => castNeedsFinite op
-  InstShuffle _                 => True
-  InstRange _ _                 => True
-  InstReduce _ _ _              => True
-  _                             => retainsInSlot ins || opWritesMemory (instructionOp ins) || not (canEliminate (localEffects ins))
+isEffectfulInstr = instrMustKeep
 
 public export
 isPureTotalInstr : Instruction -> Bool
-isPureTotalInstr = not . isEffectfulInstr
+isPureTotalInstr = instrDroppable
 
 -- Single finite-domain alias resolution: cycle-detecting, path-compressing
 -- (including self-roots `a -> b -> c -> c`), and fail-closed on cycles,
@@ -314,8 +278,7 @@ demoteTailCall tn home fg = case tn.instr of
   _ => fg
 
 -- ---------------------------------------------------------------------------
--- Canonical specialization keys, positional slot origins, erased finite
--- universe, pigeonhole bound, and well-founded SparseTable (HQ 06:30 / 06:37).
+-- Canonical specialization keys and positional slot origins (HQ 06:30 / 06:37).
 -- ---------------------------------------------------------------------------
 
 public export
@@ -370,11 +333,6 @@ Eq SpecPat where
 public export
 Ord SpecPat where
   compare = cmpPat
-
-public export
-record ValidIn (0 xs : List a) (0 x : a) where
-  constructor MkValidIn
-  0 here : Elem x xs
 
 mutual
   public export
@@ -502,340 +460,4 @@ mergeSpecPatPositional pats ((fp, _) :: rest) (Nothing :: ops) =
 mergeSpecPatPositional pats ((fp, _) :: rest) (Just (sid, cid, arity, _) :: ops) =
   mergeSpecPatPositional (extendPat pats fp (PCtor sid cid (replicate arity PAny))) rest ops
 
--- ---------------------------------------------------------------------------
--- 100% erased (0-quantity) finite universe & constructive pigeonhole theorem.
--- Zero runtime Nat product is materialized at runtime.
--- ---------------------------------------------------------------------------
-
-public export
-0 CtorSpec : Type
-CtorSpec = (Nat, Nat, Nat)
-
-public export
-0 allListsOf : Nat -> List a -> List (List a)
-allListsOf Z _ = [[]]
-allListsOf (S n) xs = concatMap (\x => map (x ::) (allListsOf n xs)) xs
-
-public export
-0 allSpecPats : (depth : Nat) -> List CtorSpec -> List SpecPat
-allSpecPats Z _ = [PAny]
-allSpecPats (S d) cs =
-  PAny :: concatMap (\(s, c, ar) => map (PCtor s c) (allListsOf ar (allSpecPats d cs))) cs
-
-public export
-0 allSpecKeys : List (FnId, Nat) -> List CtorSpec -> (depth : Nat) -> List SpecKey
-allSpecKeys fns cs d = concatMap (\(fn, ar) => map (fn,) (allListsOf ar (allSpecPats d cs))) fns
-
-public export
-0 allInlineKeys : List SpecKey -> List (Maybe Nat) -> List InlineKey
-allInlineKeys keys arms =
-  concatMap (\c => concatMap (\g => map (\a => (c, g, a)) arms) keys) keys
-
-public export
-data ValidSpecPat : (depth : Nat) -> List CtorSpec -> SpecPat -> Type where
-  VPAny  : ValidSpecPat d cs PAny
-  VPCtor : (0 inCs : Elem (s, c, length fs) cs) ->
-           (0 okFs : All (ValidSpecPat d cs) fs) ->
-           ValidSpecPat (S d) cs (PCtor s c fs)
-
-0 elemAppendLeft : Elem x xs -> Elem x (xs ++ ys)
-elemAppendLeft Here = Here
-elemAppendLeft (There p) = There (elemAppendLeft p)
-
-0 elemAppendRight : (xs : List a) -> Elem x ys -> Elem x (xs ++ ys)
-elemAppendRight [] p = p
-elemAppendRight (_ :: xs) p = There (elemAppendRight xs p)
-
-0 elemConcatMap : {0 f : a -> List b} -> Elem x xs -> Elem y (f x) -> Elem y (concatMap f xs)
-elemConcatMap Here py = elemAppendLeft py
-elemConcatMap {f} (There px) py = elemAppendRight (f _) (elemConcatMap px py)
-
-0 memAllListsOf : {0 xs : List a} -> All (\x => Elem x u) xs -> Elem xs (allListsOf (length xs) u)
-memAllListsOf [] = Here
-memAllListsOf {xs = x :: xs} (px :: pxs) = elemConcatMap px (elemMap (x ::) (memAllListsOf pxs))
-
-0 memAllSpecPats : {0 p : SpecPat} -> ValidSpecPat d cs p -> Elem p (allSpecPats d cs)
-memAllSpecPats {d = Z} VPAny = Here
-memAllSpecPats {d = S _} VPAny = Here
-memAllSpecPats {d = S d} {cs} (VPCtor inCs okFs) =
-  There (elemConcatMap inCs (elemMap (PCtor _ _) (memAllListsOf (mapProp memAllSpecPats okFs))))
-  where
-    mapProp : (forall y. ValidSpecPat d cs y -> Elem y (allSpecPats d cs)) ->
-              All (ValidSpecPat d cs) ys -> All (\y => Elem y (allSpecPats d cs)) ys
-    mapProp _ [] = []
-    mapProp f (h :: t) = f h :: mapProp f t
-
-public export
-0 memAllSpecKeys : {0 fnArs : List (FnId, Nat)} -> {0 cs : List CtorSpec} -> {0 d : Nat} ->
-                   {0 fn : FnId} -> {0 pats : List SpecPat} ->
-                   Elem (fn, length pats) fnArs ->
-                   All (ValidSpecPat d cs) pats ->
-                   Elem (fn, pats) (allSpecKeys fnArs cs d)
-memAllSpecKeys inFns allOk =
-  elemConcatMap inFns (elemMap (fn,) (memAllListsOf (mapAll allOk)))
-  where
-    mapAll : {0 ys : List SpecPat} -> All (ValidSpecPat d cs) ys -> All (\y => Elem y (allSpecPats d cs)) ys
-    mapAll [] = []
-    mapAll (h :: t) = memAllSpecPats h :: mapAll t
-
-public export
-0 memAllInlineKeys : {0 keys : List SpecKey} -> {0 arms : List (Maybe Nat)} ->
-                     {0 c, g : SpecKey} -> {0 a : Maybe Nat} ->
-                     Elem c keys -> Elem g keys -> Elem a arms ->
-                     Elem (c, g, a) (allInlineKeys keys arms)
-memAllInlineKeys {keys} {arms} {c} {g} inC inG inA =
-  elemConcatMap {f = \x => concatMap (\y => map (\z => (x, y, z)) arms) keys} inC
-    (elemConcatMap {f = \y => map (\z => (c, y, z)) arms} inG
-      (elemMap (\z => (c, g, z)) inA))
-
-mutual
-  public export
-  checkValidSpecPat : (d : Nat) -> (cs : List CtorSpec) -> (p : SpecPat) -> Maybe (ValidSpecPat d cs p)
-  checkValidSpecPat _ _ PAny = Just VPAny
-  checkValidSpecPat Z _ (PCtor _ _ _) = Nothing
-  checkValidSpecPat (S d) cs (PCtor s c fs) =
-    case isElem (s, c, length fs) cs of
-      No _ => Nothing
-      Yes inCs => case checkValidSpecPats d cs fs of
-        Nothing => Nothing
-        Just okFs => Just (VPCtor inCs okFs)
-
-  public export
-  checkValidSpecPats : (d : Nat) -> (cs : List CtorSpec) -> (ps : List SpecPat) ->
-                       Maybe (All (ValidSpecPat d cs) ps)
-  checkValidSpecPats _ _ [] = Just []
-  checkValidSpecPats d cs (p :: ps) = do
-    hp <- checkValidSpecPat d cs p
-    tp <- checkValidSpecPats d cs ps
-    pure (hp :: tp)
-
-public export
-checkValidSpecKey : (fnArs : List (FnId, Nat)) -> (cs : List CtorSpec) -> (d : Nat) ->
-                    (k : SpecKey) -> Maybe (ValidIn (allSpecKeys fnArs cs d) k)
-checkValidSpecKey fnArs cs d (fn, pats) =
-  case isElem (fn, length pats) fnArs of
-    No _ => Nothing
-    Yes inFns => map (\ok => MkValidIn (memAllSpecKeys inFns ok)) (checkValidSpecPats d cs pats)
-
-public export
-checkValidInlineKey : (fnArs : List (FnId, Nat)) -> (cs : List CtorSpec) -> (d : Nat) ->
-                      (arms : List (Maybe Nat)) -> (ik : InlineKey) ->
-                      Maybe (ValidIn (allInlineKeys (allSpecKeys fnArs cs d) arms) ik)
-checkValidInlineKey fnArs cs d arms (c, g, a) = do
-  MkValidIn inC <- checkValidSpecKey fnArs cs d c
-  MkValidIn inG <- checkValidSpecKey fnArs cs d g
-  case isElem a arms of
-    No _ => Nothing
-    Yes inA => Just (MkValidIn (memAllInlineKeys inC inG inA))
-
-public export
-data Distinct : List a -> Type where
-  DNil  : Distinct []
-  DCons : (0 fresh : Not (Elem x xs)) -> (0 rest : Distinct xs) -> Distinct (x :: xs)
-
-public export
-0 removeElem : (x : a) -> (xs : List a) -> Elem x xs ->
-               (ys : List a ** (length xs = S (length ys), (z : a) -> Elem z xs -> Either (z = x) (Elem z ys)))
-removeElem x (x :: xs) Here =
-  (xs ** (Refl, \z, el => case el of
-    Here => Left Refl
-    There p => Right p))
-removeElem x (y :: xs) (There p) =
-  let (ys ** (lenEq, split)) = removeElem x xs p
-  in (y :: ys ** (cong S lenEq, \z, el => case el of
-       Here => Right Here
-       There q => case split z q of
-         Left eq => Left eq
-         Right r => Right (There r)))
-
-public export
-0 distinctLenLe : {0 xs, u : List a} -> Distinct xs -> All (\x => Elem x u) xs -> LTE (length xs) (length u)
-distinctLenLe DNil [] = LTEZero
-distinctLenLe {xs = x :: xs} {u} (DCons fresh rest) (inU :: allInU) =
-  let (u' ** (lenEq, split)) = removeElem x u inU
-      allInU' : All (\z => Elem z u') xs
-      allInU' = narrow split allInU fresh
-      sub : LTE (length xs) (length u')
-      sub = distinctLenLe rest allInU'
-  in rewrite lenEq in LTESucc sub
-  where
-    narrow : {0 ys : List a} ->
-             ((z : a) -> Elem z u -> Either (z = x) (Elem z u')) ->
-             All (\z => Elem z u) ys ->
-             (0 _ : Not (Elem x ys)) -> All (\z => Elem z u') ys
-    narrow _ [] _ = []
-    narrow sp (pz :: pzs) notX =
-      case sp _ pz of
-        Left eq => absurd (notX (rewrite eq in Here))
-        Right inU' => inU' :: narrow sp pzs (\el => notX (There el))
-
--- ---------------------------------------------------------------------------
--- Sparse finite-domain table: O(log N) SortedMap hits at runtime, erased
--- cover + Accessible LT witness on remaining unseen universe keys.
--- ---------------------------------------------------------------------------
-
-public export
-record SparseTable (k : Type) (0 univ : List k) (v : Type) where
-  constructor MkSparseTable
-  fast    : SM.SortedMap k v
-  seen    : List k
-  0 avail : List k
-  0 cover : (x : k) -> Elem x univ -> Either (Elem x seen) (Elem x avail)
-  0 acc   : Accessible LT (length avail)
-
-public export
-emptySparse : Ord k => (0 univ : List k) -> SparseTable k univ v
-emptySparse univ = MkSparseTable SM.empty [] univ (\_, el => Right el) (sizeAccessible (length univ))
-
-public export
-lookupSparse : Ord k => k -> SparseTable k univ v -> Maybe v
-lookupSparse key t = SM.lookup key t.fast
-
-0 lteSelf : (n : Nat) -> LTE n n
-lteSelf Z = LTEZero
-lteSelf (S k) = LTESucc (lteSelf k)
-
-0 mkInsertStep : {0 visited : List k} -> {0 univ : List k} -> (key : k) -> (0 inU : Elem key univ) ->
-                 (0 notSeen : Not (Elem key visited)) ->
-                 (0 avail : List k) ->
-                 (0 cover : (x : k) -> Elem x univ -> Either (Elem x visited) (Elem x avail)) ->
-                 (0 acc : Accessible LT (length avail)) ->
-                 (avail' : List k **
-                   (LT (length avail') (length avail),
-                    (x : k) -> Elem x univ -> Either (Elem x (key :: visited)) (Elem x avail'),
-                    Accessible LT (length avail')))
-mkInsertStep key inU notSeen avail cover acc =
-  let inAvail : Elem key avail
-      inAvail = case cover key inU of
-        Left elSeen => absurd (notSeen elSeen)
-        Right elAvail => elAvail
-  in case removeElem key avail inAvail of
-       (avail' ** (lenEq, split)) =>
-         let ltStep : LT (length avail') (length avail)
-             ltStep = rewrite lenEq in LTESucc (lteSelf (length avail'))
-             cover' : (x : k) -> Elem x univ -> Either (Elem x (key :: visited)) (Elem x avail')
-             cover' x el = case cover x el of
-               Left elS => Left (There elS)
-               Right elA => case split x elA of
-                 Left Refl => Left Here
-                 Right elA' => Right elA'
-             acc' : Accessible LT (length avail')
-             acc' = case acc of
-               Access f => f (length avail') ltStep
-         in (avail' ** (ltStep, cover', acc'))
-
-public export
-record SparseInsert (k : Type) (0 univ : List k) (v : Type) (0 oldAvail : List k) where
-  constructor MkSparseInsert
-  next : SparseTable k univ v
-  0 lt : LT (length next.avail) (length oldAvail)
-
-export
-insertSparse : (Ord k, DecEq k) => (key : k) -> v -> (0 inU : Elem key univ) ->
-               (t : SparseTable k univ v) ->
-               Either (Maybe v) (SparseInsert k univ v t.avail)
-insertSparse key val inU t =
-  case SM.lookup key t.fast of
-    Just old => Left (Just old)
-    Nothing => case isElem key t.seen of
-      Yes _ => Left Nothing
-      No notSeen =>
-        let 0 step = mkInsertStep key inU notSeen t.avail t.cover t.acc
-        in Right (MkSparseInsert
-                    (MkSparseTable (SM.insert key val t.fast) (key :: t.seen)
-                       (fst step) (fst (snd (snd step))) (snd (snd (snd step))))
-                    (fst (snd step)))
-
-public export
-record SparseEntry (k : Type) (0 univ : List k) (v : Type) where
-  constructor MkSparseEntry
-  key   : k
-  val   : v
-  0 inU : Elem key univ
-
-export
-saturateSparse : (Ord k, DecEq k) => (t : SparseTable k univ v) ->
-                 (step : SparseTable k univ v -> Maybe (SparseEntry k univ v)) ->
-                 SparseTable k univ v
-saturateSparse t step = go t t.acc
-  where
-    go : (cur : SparseTable k univ v) -> (0 _ : Accessible LT (length cur.avail)) -> SparseTable k univ v
-    go cur (Access rec) =
-      case step cur of
-        Nothing => cur
-        Just (MkSparseEntry k v inU) =>
-          case insertSparse k v inU cur of
-            Left _ => cur
-            Right (MkSparseInsert nxt lt) => go nxt (rec (length nxt.avail) lt)
-
-export
-saturateEither : (Ord k, DecEq k) => (t : SparseTable k univ v) ->
-                 (step : SparseTable k univ v -> Either e (Maybe (SparseEntry k univ v))) ->
-                 Either e (SparseTable k univ v)
-saturateEither t step = go t t.acc
-  where
-    go : (cur : SparseTable k univ v) -> (0 _ : Accessible LT (length cur.avail)) ->
-         Either e (SparseTable k univ v)
-    go cur (Access rec) =
-      case step cur of
-        Left err => Left err
-        Right Nothing => Right cur
-        Right (Just (MkSparseEntry k v inU)) =>
-          case insertSparse k v inU cur of
-            Left _ => Right cur
-            Right (MkSparseInsert nxt lt) => go nxt (rec (length nxt.avail) lt)
-
--- ---------------------------------------------------------------------------
--- Live compile-time positive & negative controls (HQ 06:30 / 06:37 UTC).
--- ---------------------------------------------------------------------------
-
-0 eqNatSelfL : (n : Nat) -> (n == n) = True
-eqNatSelfL Z = Refl
-eqNatSelfL (S n) = eqNatSelfL n
-
--- 1. Any two distinct concrete Cons cells are both admitted (nested depth 2).
-public export
-0 twoConcreteConsAdmitted :
-  (fn : FnId) -> (u0, u1 : UOpId) ->
-  (diff : (u1.ordinal == u0.ordinal) = False) ->
-  (admitConOpening (fn, u1) [(fn, u0)] = True,
-   mergeSpecPatPositional
-     (mergeSpecPatPositional (baseOriginOf fn 1).pat (baseOriginOf fn 1).slotPaths [Just (10, 1, 2, (fn, u0))])
-     (extendSlotPositional (baseOriginOf fn 1).slotPaths [Just (10, 1, 2, (fn, u0))])
-     [Nothing, Just (10, 1, 2, (fn, u1))]
-   = [PCtor 10 1 [PAny, PCtor 10 1 [PAny, PAny]]])
-twoConcreteConsAdmitted fn u0 u1 diff =
-  (rewrite eqNatSelfL fn.ordinal in rewrite diff in Refl, Refl)
-
--- 2. Any recursive backedge reusing the same OrigConId is rejected.
-public export
-0 backedgeRejected : (site : OrigConId) -> admitConOpening site [site] = False
-backedgeRejected (f, u) =
-  rewrite eqNatSelfL f.ordinal in rewrite eqNatSelfL u.ordinal in Refl
-
--- 3. L inner and R inner specialized to Inner.K yield distinct, order-independent SpecKeys.
-public export
-0 distinctLRKeys :
-  (fn : FnId) -> (u0, u1 : UOpId) ->
-  let b  = baseOriginOf fn 1
-      wL = mergeSpecPatPositional
-             (mergeSpecPatPositional b.pat b.slotPaths [Just (1, 0, 1, (fn, u0))])
-             (extendSlotPositional b.slotPaths [Just (1, 0, 1, (fn, u0))])
-             [Just (2, 0, 0, (fn, u1))]
-      wR = mergeSpecPatPositional
-             (mergeSpecPatPositional b.pat b.slotPaths [Just (1, 1, 1, (fn, u0))])
-             (extendSlotPositional b.slotPaths [Just (1, 1, 1, (fn, u0))])
-             [Just (2, 0, 0, (fn, u1))]
-  in (eqPats wL wR = False, wL = [PCtor 1 0 [PCtor 2 0 []]], wR = [PCtor 1 1 [PCtor 2 0 []]])
-distinctLRKeys _ _ _ = (Refl, Refl, Refl)
-
--- 4. Single outer Wrap with two independent inner sum fields produces both nested ctors.
-public export
-0 nestedWrapAdmitted :
-  (fn : FnId) -> (u0, u1, u2 : UOpId) ->
-  let b  = baseOriginOf fn 1
-      p1 = mergeSpecPatPositional b.pat b.slotPaths [Just (3, 0, 2, (fn, u0))]
-      s1 = extendSlotPositional b.slotPaths [Just (3, 0, 2, (fn, u0))]
-  in mergeSpecPatPositional p1 s1 [Just (4, 1, 0, (fn, u1)), Just (5, 2, 0, (fn, u2))]
-     = [PCtor 3 0 [PCtor 4 1 [], PCtor 5 2 []]]
-nestedWrapAdmitted _ _ _ _ = Refl
+-- Compile-time controls moved to `UOp.Proofs.Pass.InlineUtil` (R6).

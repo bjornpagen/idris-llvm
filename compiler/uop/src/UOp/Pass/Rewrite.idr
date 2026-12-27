@@ -687,13 +687,17 @@ record SplitEditWitness where
 zeroSplitWitness : SplitEditWitness
 zeroSplitWitness = MkSplitEditWitness [] [] zeroDeltas
 
+data SplitOutcome : (0 input : UIRModule) -> Type where
+  SplitUnchanged : List OptNote -> SplitOutcome input
+  SplitChanged   : (out : UIRModule) -> ScalarSplitStats -> SplitEditWitness -> List OptNote -> SplitOutcome input
+
 -- Simultaneous caller+callee scalar parameter splitting (no heuristic 4/12 cutoffs,
 -- non-root only, exact `(Ty, OwnershipMode)` preservation). Returns full witness
 -- recording every split signature and every rewritten call/tail-call site.
-expandSplits : UIRModule -> OptNoteLog s -> ST s (UIRModule, ScalarSplitStats, SplitEditWitness, List OptNote)
+expandSplits : (m : UIRModule) -> OptNoteLog s -> ST s (SplitOutcome m)
 expandSplits m notes = do
   let singleMap = singleCtorTable m.sums
-  if null singleMap then pure (m, zeroScalarSplitStats, zeroSplitWitness, []) else do
+  if null singleMap then pure (SplitUnchanged []) else do
     hits <- newSTIdTable m.nextFn (Just (the (SM.SortedMap Nat ()) SM.empty))
     blk <- newSTRef (the (SM.SortedMap Nat ()) SM.empty)
     let blockTy = \t => case t of TSum sid => modifySTRef blk (SM.insert sid ()); _ => pure ()
@@ -731,7 +735,7 @@ expandSplits m notes = do
             _ => pure (KeepParam, 0)
       (sp, cnt) <- foldListST (\(ps, c), (i, a) => map (\(p, d) => (p :: ps, c + d)) (choose i a)) ([], 0) (indexFrom 0 root.args)
       pure (if cnt == 0 then acc else (tot + cnt, (fg.fnId, Just (MkFnSplitPlan (length root.args) (reverse sp))) :: rows))) (0, []) m.fns
-    if pCount == 0 then pure (m, zeroScalarSplitStats, zeroSplitWitness, !(readOptNotesST notes)) else do
+    if pCount == 0 then pure (SplitUnchanged !(readOptNotesST notes)) else do
       let plans = factsFrom Nothing m.nextFn planRows
       callsRef <- newSTRef (the Nat 0)
       splitFnsRef <- newSTRef (the (List (FnId, List BlockArg, List BlockArg)) [])
@@ -741,7 +745,7 @@ expandSplits m notes = do
       fns' <- mapListST (\fg => rewriteSplitFn plans callsRef splitFnsRef callEditsRef removedRef addedRef fg) m.fns
       let witness = MkSplitEditWitness !(readSTRef splitFnsRef) !(readSTRef callEditsRef)
                       (MkEditDeltas !(readSTRef removedRef) !(readSTRef addedRef) 0 0 0 0 0 0 0)
-      pure ({ fns := fns' } m, MkScalarSplitStats pCount !(readSTRef callsRef), witness, !(readOptNotesST notes))
+      pure (SplitChanged ({ fns := fns' } m) (MkScalarSplitStats pCount !(readSTRef callsRef)) witness !(readOptNotesST notes))
   where
     onlyProjected : FnGraph -> Nat -> BlockArg -> Nat -> Nat -> Bool
     onlyProjected fg slotIdx arg sid nF = all (\nd =>
@@ -851,7 +855,7 @@ simplifyAfterArrays : (hw : HwTarget) -> (0 origin : SourceGraph hw imports) -> 
                       (1 job : Pipeline.Start SimplifyAt (hw, cfg) source) ->
                       Either RewriteError
                         (Change {a=Simplified hw cfg source.mod} origin Nothing Nothing PhPostArrays PhPostArrays source.mod (.simplified))
-simplifyAfterArrays hw origin cfg job = takeInput job (\(Given input) => runST (\s => do
+simplifyAfterArrays hw origin cfg job = takeInput job $ \(Given input) => runST $ \s => do
   let src = input.mod
       old = rewritePermissions src
       rows = constructorRows src.sums
@@ -871,5 +875,9 @@ simplifyAfterArrays hw origin cfg job = takeInput job (\(Given input) => runST (
     Just err => pure (Left err)
     Nothing => do
       notes <- newOptNoteLog cfg
-      (splitMod, counts, witness, ns) <- expandSplits (output cold) notes
-      pure (Right (Revised (Done splitMod !(readSTRef stats) counts witness ns) (evidence cold)))))
+      out <- expandSplits (output cold) notes
+      case out of
+        SplitUnchanged ns =>
+          pure (Right (Revised (Done (output cold) !(readSTRef stats) zeroScalarSplitStats zeroSplitWitness ns) (evidence cold)))
+        SplitChanged splitMod counts witness ns =>
+          pure (Right (Revised (Done splitMod !(readSTRef stats) counts witness ns) (compose (evidence cold))))

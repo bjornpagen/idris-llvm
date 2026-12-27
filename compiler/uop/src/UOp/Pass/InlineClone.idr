@@ -328,27 +328,36 @@ resumeAt home joinR ty part = do
 continuation : BodyIndex s -> UOpNode -> RegionNode -> RegionNode -> UOpId -> List UOpId ->
                ST s (Maybe (List UOpNode, List RegionNode))
 continuation ix site r dest param direct = do
-  moved <- newVisitWorklist !(readSTRef ix.nextNode)
+  nCap <- readSTRef ix.nextNode
+  rCap <- readSTRef ix.nextRegion
   complete <- newSTRef True
-  pushAllWorklist moved (r.term :: dest.stmts)
-  pushAllWorklist moved direct
-  children <- newVisitWorklist !(readSTRef ix.nextRegion)
-  forEachST dest.decls (\(_, k) => ignore (pushWorklist children k))
+  childSeeds <- newSTVec 8
+  forEachST dest.decls (\(_, k) =>
+    ifST (within rCap k) (ignore (pushSTVec childSeeds k)) (writeSTRef complete False))
   changes <- newSTRef []
-  drainVisitOnce moved (\u => do
-    Just n <- lookupST ix.nodes u | Nothing => writeSTRef complete False
+  movedRes <- visitOnceCheckedST nCap (r.term :: dest.stmts ++ direct) (\u => do
+    Just n <- lookupST ix.nodes u | Nothing => writeSTRef complete False >> pure []
     let replaced = redirect site.nodeId param n
     ifST (n.home == r.rgnId)
       (do modifySTRef changes (rehomeNode dest.rgnId replaced ::)
-          pushAllWorklist children (childRegionsOfNode n)
+          forEachST (childRegionsOfNode n) (\k =>
+            ifST (within rCap k) (ignore (pushSTVec childSeeds k)) (writeSTRef complete False))
           users <- liveReaders ix u
           ifST (null users) (deleteST ix.readers u) (insertST ix.readers u users)
-          pushAllWorklist moved users)
-      (whenST (elem site.nodeId n.src) (modifySTRef changes (replaced ::))))
+          pure users)
+      (do whenST (elem site.nodeId n.src) (modifySTRef changes (replaced ::))
+          pure []))
+  case movedRes of
+    Left _ => writeSTRef complete False
+    Right _ => pure ()
   touched <- newSTRef []
-  drainVisitOnce children (\k => do
-    Just child <- lookupST ix.regions k | Nothing => writeSTRef complete False
-    whenST (child.parent == Just r.rgnId) (modifySTRef touched ({ parent := Just dest.rgnId } child ::)))
+  childRes <- visitOnceCheckedST rCap !(toListSTVec childSeeds) (\k => do
+    Just child <- lookupST ix.regions k | Nothing => writeSTRef complete False >> pure []
+    whenST (child.parent == Just r.rgnId) (modifySTRef touched ({ parent := Just dest.rgnId } child ::))
+    pure [])
+  case childRes of
+    Left _ => writeSTRef complete False
+    Right _ => pure ()
   ifST !(readSTRef complete) (pure (Just (!(readSTRef changes), !(readSTRef touched)))) (pure Nothing)
 
 export

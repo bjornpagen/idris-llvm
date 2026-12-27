@@ -66,7 +66,9 @@ recordScalarFactsST cap nodes aliases vis u dbm = whenJustST !(lookupNatMap node
     whenJustST !(resolveOkST cap aliases vis s0Raw) (\s0 =>
       whenJustST !(lookupNatMap nodes s0) (\sn => case (nd.ty, sn.ty) of
         (TInt w Unsigned, TFin b) =>
-          whenST (widthBits w <= 32) (addGeConstDbm dbm u 0 >> addLeIntegerDbm dbm u (cast b - 1))
+          let bi : Integer = cast b
+          in whenST (widthBits w <= 32 && isValidFinBound b && bi < widthMod w)
+               (addGeConstDbm dbm u 0 >> addLeIntegerDbm dbm u (bi - 1))
         _ => pure ()))
   (InstCast CastZExt, [s0Raw]) =>
     whenJustST !(resolveOkST cap aliases vis s0Raw) (\s0 =>

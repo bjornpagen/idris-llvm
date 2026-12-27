@@ -396,47 +396,76 @@ planWorkers src cfg imports input valid = do
   ok <- mapFst PlanFailure (linkProgram p)
   planWorkersWith src cfg imports SM.empty (seedModuleCons (programModule p)) SM.empty p demands ok discovered label
 
--- Single-pass indexed join merger (HQ 07:42 & 07:57 UTC): O(1)-merge StmtRope/DeclRope,
--- strictly tail-recursive flatteners, 1 table build, zero dense clears per lookup,
--- lexicographic (liveJoins, pending) worklist termination, fail-closed errors,
--- and 1 final node relabel + region flatten pass.
-data StmtRope = SLeaf (List UOpId) | SCat StmtRope StmtRope
+-- Single-pass indexed join merger (HQ 07:42 & 07:57 UTC): O(1)-merge size-indexed
+-- StmtRope/DeclRope with erased tree indices, strictly tail-recursive O(1)-stack
+-- flatteners (zero impossible clauses or silent Z truncation), 1 table build, zero
+-- dense clears per lookup, lexicographic (liveLeft, pend) worklist termination,
+-- fail-closed errors, and 1 final node relabel + region flatten pass.
+data StmtRope : Nat -> Type where
+  SLeaf : List UOpId -> StmtRope 1
+  SCat  : {0 n, m : Nat} -> StmtRope n -> StmtRope m -> StmtRope (S (n + m))
 
-data DeclRope = DLeaf (List (Nat, RegionId)) | DCat DeclRope Nat DeclRope
+data StmtStack : Nat -> Type where
+  SNil  : StmtStack 0
+  SCons : {0 n, m : Nat} -> StmtRope n -> StmtStack m -> StmtStack (n + m)
 
-flattenStmts : StmtRope -> List UOpId
-flattenStmts root = reverse (go [root] [])
+data DeclRope : Nat -> Type where
+  DLeaf : List (Nat, RegionId) -> DeclRope 1
+  DCat  : {0 n, m : Nat} -> DeclRope n -> Nat -> DeclRope m -> DeclRope (S (n + m))
+
+data DeclStack : Nat -> Type where
+  DNil  : DeclStack 0
+  DCons : {0 n, m : Nat} -> Nat -> DeclRope n -> DeclStack m -> DeclStack (n + m)
+
+revPush : List a -> List a -> List a
+revPush [] acc = acc
+revPush (x :: xs) acc = revPush xs (x :: acc)
+
+record SomeStmtRope where
+  constructor MkStmtRope
+  0 size : Nat
+  rope   : StmtRope size
+
+record SomeDeclRope where
+  constructor MkDeclRope
+  0 size : Nat
+  rope   : DeclRope size
+
+flattenStmts : SomeStmtRope -> List UOpId
+flattenStmts (MkStmtRope n r) = reverse (go n (sizeAccessible n) (replace {p = StmtStack} (plusZeroRightNeutral n) (SCons r SNil)) [])
   where
-    revPush : List UOpId -> List UOpId -> List UOpId
-    revPush [] acc = acc
-    revPush (x :: xs) acc = revPush xs (x :: acc)
+    go : (0 rem : Nat) -> (0 _ : Accessible LT rem) -> StmtStack rem -> List UOpId -> List UOpId
+    go 0 _ SNil acc = acc
+    go (S m) (Access rec) (SCons {m} (SLeaf xs) stk) acc =
+      go m (rec m reflexive) stk (revPush xs acc)
+    go (S ((nl + nr) + m)) (Access rec) (SCons {m} (SCat {n = nl} {m = nr} l r) stk) acc =
+      go ((nl + nr) + m) (rec ((nl + nr) + m) reflexive)
+         (replace {p = StmtStack} (plusAssociative nl nr m) (SCons l (SCons r stk))) acc
 
-    go : List StmtRope -> List UOpId -> List UOpId
-    go [] acc = acc
-    go (SLeaf xs :: stk) acc = go stk (revPush xs acc)
-    go (SCat l r :: stk) acc = go (l :: r :: stk) acc
-
-flattenDecls : DeclRope -> List (Nat, RegionId)
-flattenDecls root = reverse (go [(0, root)] [])
+flattenDecls : SomeDeclRope -> List (Nat, RegionId)
+flattenDecls (MkDeclRope n r) = reverse (go n (sizeAccessible n) (replace {p = DeclStack} (plusZeroRightNeutral n) (DCons 0 r DNil)) [])
   where
     revShift : Nat -> List (Nat, RegionId) -> List (Nat, RegionId) -> List (Nat, RegionId)
     revShift _ [] acc = acc
     revShift base ((i, k) :: ds) acc = revShift base ds ((base + i, k) :: acc)
 
-    go : List (Nat, DeclRope) -> List (Nat, RegionId) -> List (Nat, RegionId)
-    go [] acc = acc
-    go ((base, DLeaf ds) :: stk) acc = go stk (revShift base ds acc)
-    go ((base, DCat l lLen r) :: stk) acc = go ((base, l) :: (base + lLen, r) :: stk) acc
+    go : (0 rem : Nat) -> (0 _ : Accessible LT rem) -> DeclStack rem -> List (Nat, RegionId) -> List (Nat, RegionId)
+    go 0 _ DNil acc = acc
+    go (S m) (Access rec) (DCons {m} base (DLeaf ds) stk) acc =
+      go m (rec m reflexive) stk (revShift base ds acc)
+    go (S ((nl + nr) + m)) (Access rec) (DCons {m} base (DCat {n = nl} {m = nr} l lLen r) stk) acc =
+      go ((nl + nr) + m) (rec ((nl + nr) + m) reflexive)
+         (replace {p = DeclStack} (plusAssociative nl nr m) (DCons base l (DCons (base + lLen) r stk))) acc
 
 record LiveRgn where
   constructor MkLiveRgn
-  stmts   : StmtRope
-  decls   : DeclRope
+  stmts   : SomeStmtRope
+  decls   : SomeDeclRope
   stmtLen : Nat
   term    : UOpId
 
 initLiveRgn : RegionNode -> LiveRgn
-initLiveRgn rn = MkLiveRgn (SLeaf rn.stmts) (DLeaf rn.decls) (length rn.stmts) rn.term
+initLiveRgn rn = MkLiveRgn (MkStmtRope 1 (SLeaf rn.stmts)) (MkDeclRope 1 (DLeaf rn.decls)) (length rn.stmts) rn.term
 
 clearTrailST : STSet RegionId s -> List RegionId -> ST s ()
 clearTrailST _ [] = pure ()
@@ -471,7 +500,7 @@ resolveHomeST rCap homeMap vis start = go rCap.size [] start
 isLiveDescST : Bound Regions -> STMap RegionId s RegionId -> STSet RegionId s ->
                STSet RegionId s -> STMap RegionId s RegionNode ->
                RegionId -> RegionId -> ST s (Either RewriteError Bool)
-isLiveDescST rCap homeMap homeVis ancVis rm start target = go rCap.size [] start
+isLiveDescST rCap homeMap homeVis ancVis rm start target = go (S rCap.size) [] start
   where
     go : Nat -> List RegionId -> RegionId -> ST s (Either RewriteError Bool)
     go Z trail cur = clearTrailST ancVis trail >> pure (Left (ErrRegionCycle cur))
@@ -481,10 +510,10 @@ isLiveDescST rCap homeMap homeVis ancVis rm start target = go rCap.size [] start
       if liveCur == target
         then clearTrailST ancVis trail >> pure (Right True)
         else do
-          False <- testBitST ancVis liveCur
-            | True => clearTrailST ancVis trail >> pure (Left (ErrRegionCycle liveCur))
           Just rn <- lookupST rm liveCur
             | Nothing => clearTrailST ancVis trail >> pure (Left (ErrMissingRegion liveCur))
+          False <- testBitST ancVis liveCur
+            | True => clearTrailST ancVis trail >> pure (Left (ErrRegionCycle liveCur))
           case rn.parent of
             Nothing => clearTrailST ancVis trail >> pure (Right False)
             Just p  => setBitST ancVis liveCur >> go fuel (liveCur :: trail) p
@@ -557,8 +586,12 @@ simplifyJoinsST fg0 =
             let (InstJump jTgt) = jmp.instr | _ => pure (Right NoMerge)
             True <- pure (jTgt == jr && length jmp.src == length target.args) | False => pure (Right NoMerge)
             True <- ready jmp.src | False => pure (Right NoMerge)
-            let newStmts = SCat predBuf.stmts bodyBuf.stmts
-                newDecls = DCat predBuf.decls predBuf.stmtLen bodyBuf.decls
+            let MkStmtRope sn1 sr1 = predBuf.stmts
+                MkStmtRope sn2 sr2 = bodyBuf.stmts
+                MkDeclRope dn1 dr1 = predBuf.decls
+                MkDeclRope dn2 dr2 = bodyBuf.decls
+                newStmts = MkStmtRope (S (sn1 + sn2)) (SCat sr1 sr2)
+                newDecls = MkDeclRope (S (dn1 + dn2)) (DCat dr1 predBuf.stmtLen dr2)
                 newLen = predBuf.stmtLen + bodyBuf.stmtLen
             forEachST (zip target.params jmp.src) (\(p, a) => insertST subst p a >> setBitST removed p)
             setBitST deadTerms predBuf.term
@@ -876,13 +909,19 @@ inlineRound src noteCfg plan (pinned, priorSpent) = runST (\s => do
                   !(newSTTable mod.nextFn) !(newSTTable mod.nextFn) stats deltas !(newOptNoteLog noteCfg) spentRef novelRef
       forEachST plan.fixed (setBitST fixed)
       forEachST pinned (setBitST pinnedSet)
-      active <- newVisitWorklist mod.nextFn
+      seedAct <- newSTVec 8
       forEachST prepared (\f => do
         insertST table f.graph.fnId f
-        whenST (within plan.originals f.graph.fnId && !(isRetainedST env f.graph.fnId)) (ignore (pushWorklist active f.graph.fnId)))
-      activeView <- drainToVisited active (\i => whenJustST !(graphAt env i) (\g => do
-        insertST env.infoTbl i !(classifyFnST g)
-        forEachST !(calleesST edges i) (\j => ignore (pushWorklist active j) >> modifyST env.callCountTbl j (Just . S . fromMaybe 0))))
+        whenST (within plan.originals f.graph.fnId && !(isRetainedST env f.graph.fnId) && within mod.nextFn f.graph.fnId)
+          (ignore (pushSTVec seedAct f.graph.fnId)))
+      Right activeView <- visitOnceCheckedST mod.nextFn !(toListSTVec seedAct) (\i => case !(graphAt env i) of
+        Nothing => pure []
+        Just g => do
+          insertST env.infoTbl i !(classifyFnST g)
+          cs <- calleesST edges i
+          forEachST cs (\j => modifyST env.callCountTbl j (Just . S . fromMaybe 0))
+          pure (filter (within mod.nextFn) cs))
+        | Left badFn => pure (Left (ErrInvalidSplitPlan badFn))
       promised <- filterListST (\i => ifST !(memberVisited activeView i) (isRetainedST env i)
         (deleteST table i >> pure False)) order
       let actions = mod.nextFn.size * S (foldl (\n, (_, cs) => n + S (length cs)) 0 mod.sums)
@@ -904,9 +943,7 @@ inlineRound src noteCfg plan (pinned, priorSpent) = runST (\s => do
         Just err => pure (Left err)
         Nothing => do
           residual <- readSTRef residualRef
-          roots <- newVisitWorklist mod.nextFn
-          pushAllWorklist roots promised
-          live <- reachableST (.graph) order table roots
+          live <- reachableST (.graph) mod.nextFn promised order table
           mFinalRef <- newSTRef (the Nat 0)
           final <- mapListST (\f => do
             (fg1, m1) <- inlineNonEscapingMemosST f.graph
@@ -984,19 +1021,6 @@ runInlining : (0 src : SourceGraph hw reg) -> (cfg : OptNotesConfig) -> (imports
 runInlining src cfg imports job ok = takeInput job (\(Given program) => do
   Revised (plan, prior) a <- planWorkers src cfg imports program ok
   let m = programModule plan.program
-      -- Erased finite-universe descriptors (0-quantity; zero runtime Nat product).
-      0 cSpecs : List CtorSpec
-      cSpecs = concatMap (\(s, cs) => map (\(c, fs) => (s, c, length fs)) (indexFrom 0 cs)) m.sums
-      0 fnArs : List (FnId, Nat)
-      fnArs = map (\fg => (fg.fnId, maybe 0 length fg.rootArgs)) m.fns
-      0 maxDepth : Nat
-      maxDepth = foldl (\acc, cm => acc + length (SM.toList cm)) 0 (map snd (SM.toList plan.conOrigins))
-      0 specUniv : List SpecKey
-      specUniv = allSpecKeys fnArs cSpecs maxDepth
-      0 armUniv : List (Maybe Nat)
-      armUniv = Nothing :: concatMap (\(_, cs) => map (Just . fst) (indexFrom 0 cs)) m.sums
-      0 inlineUniv : List InlineKey
-      inlineUniv = allInlineKeys specUniv armUniv
       -- Runtime budget derived from distinct original constructor occurrences and functions;
       -- non-empty residual frontiers ALWAYS fail closed with `InlineResidualFrontier`.
       bound = S (foldl (\acc, cm => acc + length (SM.toList cm)) (length m.fns) (map snd (SM.toList plan.conOrigins)))

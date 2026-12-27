@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Effect-gated `STWorklist` (`VisitOnce`) reachability DCE and O(1) dense compaction.
+||| Effect-gated closed two-frontier reachability DCE and O(1) dense compaction.
 module UOp.Pass.Dce
 
 import Data.List
@@ -43,13 +43,12 @@ canShare (Snapshot t) fn = case factAt t fn of
   Known c _ => c
   Missing => False
 
--- `InstLoad` stays live because out-of-bounds load can fault (Bug #7a).
+-- Delegates single instruction retention policy to `UOp.Props.instrMustKeep`
+-- (keeps `InstLoad`, `InstApply`, `InstSync`, etc.).
 public export
 isMustKeepStmt : CallPermissions q -> Instruction -> Bool
-isMustKeepStmt permit ins = case ins of
-  InstCall fn => not (canDiscard permit fn)
-  InstLoad => True
-  _ => isEffectfulInstr ins
+isMustKeepStmt permit (InstCall fn) = not (canDiscard permit fn)
+isMustKeepStmt _      ins           = instrMustKeep ins
 
 public export
 0 loadAlwaysKept : (permit : CallPermissions q) -> isMustKeepStmt permit InstLoad = True
@@ -122,9 +121,6 @@ rewritePermissions m = runST (\s => do
     pure (f.fnId, Known sh (scanBody (sh || acyclicTransfers f) False f.nodes))) m.fns
   pure (Snapshot (factsFrom Missing m.nextFn rows)))
 
-pushIfInTbl : Key k => STMap k s a -> STWorklist k s VisitOnce -> k -> ST s ()
-pushIfInTbl tbl wl k = whenST !(containsNatMap tbl k) (ignore (pushWorklist wl k))
-
 public export
 record CompactedMap (a : Type) where
   constructor MkCompactedMap
@@ -143,25 +139,21 @@ dceAndCompactWith mCarry permit fg =
     rgnTbl <- newSTNatMap rCap
     forEachST defs (\d => insertNatMap nodeTbl (defId d) d)
     forEachST fg.regions (\rn => insertNatMap rgnTbl rn.rgnId rn)
-    nodeWL <- newVisitWorklist nCap
-    rgnWL <- newVisitWorklist rCap
-    pushIfInTbl rgnTbl rgnWL fg.root
-    whileFuelST (S (nCap.size + rCap.size)) $ do
-      Just r <- popVisitOnce rgnWL | Nothing => do
-        Just u <- popVisitOnce nodeWL | Nothing => pure False
-        Just (Result nd) <- lookupNatMap nodeTbl u | _ => pure True
-        forEachST nd.src (pushIfInTbl nodeTbl nodeWL)
-        forEachST (nodeRefRegions nd) (pushIfInTbl rgnTbl rgnWL)
-        pure True
-      Just rn <- lookupNatMap rgnTbl r | Nothing => pure True
-      forEachST rn.args (pushIfInTbl nodeTbl nodeWL . argId)
-      pushIfInTbl nodeTbl nodeWL rn.term
-      forEachST rn.stmts (\sid => whenJustST !(lookupNatMap nodeTbl sid) (\case
-        Result nd => whenST (isMustKeepStmt permit nd.instr) (ignore (pushWorklist nodeWL sid))
-        _ => pure ()))
-      pure True
-    liveN <- sealVisited nodeWL
-    liveR <- sealVisited rgnWL
+    rootSeed <- ifST !(containsNatMap rgnTbl fg.root) (pure [fg.root]) (pure [])
+    Right (liveN, liveR) <- visitTwoOnceCheckedST nCap rCap [] rootSeed
+      (\u => do
+        Just (Result nd) <- lookupNatMap nodeTbl u | _ => pure ([], [])
+        ns <- filterListST (containsNatMap nodeTbl) nd.src
+        rs <- filterListST (containsNatMap rgnTbl) (nodeRefRegions nd)
+        pure (ns, rs))
+      (\r => do
+        Just rn <- lookupNatMap rgnTbl r | Nothing => pure ([], [])
+        mustStmts <- filterListST (\sid => case !(lookupNatMap nodeTbl sid) of
+          Just (Result nd) => pure (isMustKeepStmt permit nd.instr)
+          _ => pure False) rn.stmts
+        allNs <- filterListST (containsNatMap nodeTbl) (rn.term :: map argId rn.args ++ mustStmts)
+        pure (allNs, []))
+      | Left _ => pure (fg, 0, fromMaybe SM.empty mCarry)
     nodes <- rankLive defId defs nodeIds (memberVisited liveN . defId)
     regions <- rankLive (.rgnId) fg.regions regionIds (memberVisited liveR . rgnId)
     out <- packGraphST fg nodes regions (\rn => do

@@ -99,9 +99,10 @@ reachable cap ws rows fs = do
   es <- newSTNatMap cap
   forEachST rows (\(_, d) => insertST es d.base (map (\(r, at) => (at, d.owner, r)) d.order))
   forEachST fs (transfers ws es)
-  wl <- newVisitWorklist cap
-  _ <- pushWorklist wl 0
-  seen <- drainToVisited wl (\i => lookupOrST es i [] >>= pushAllWorklist wl . map fst)
+  Right seen <- visitOnceCheckedST cap [0] (\i => map (map fst) (lookupOrST es i []))
+    | Left _ => case rows of
+        (_, d) :: _ => pure (Left (ErrInFunction d.owner (ErrOrphanRegion d.root)))
+        [] => map Right (emptyVisitedView cap)
   live <- toListNatMap es >>= filterListST (memberVisited seen . fst)
   lost <- filterListST (map not . memberVisited seen . fst) (concatMap snd live)
   pure $ case lost of
@@ -164,11 +165,6 @@ rebind f g = install f.rootArgs g.rootArgs Refl Refl
             (cong (\ps => MkFnSig f.fnId ps f.retTy)
                   (trans (cong sides after) (trans same (sym (cong sides before))))))
     install _ _ _ _ = Left (ErrInFunction f.fnName (ErrMissingRegion g.root))
-
-public export
-record TransitionEvidence (0 source : List FnGraph) where
-  constructor MkTransitionEvidence
-  revision : BodyRevision (\_ => ()) source
 
 export
 optimizeTransitions : (0 src : SourceGraph hw imports) -> {0 v : VerifiedModule PhPostDefunc imports} ->

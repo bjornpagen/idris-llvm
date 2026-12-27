@@ -20,6 +20,7 @@ import UOp.Op
 import UOp.Pass.InlineGraph
 import UOp.Pass.InlineUtil
 import UOp.Pass.Layout
+import UOp.Proofs.Pass.Sweep
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -220,26 +221,8 @@ headFate _ (InNode _ (There (There Here)) _) =
 chainNoDangling _ _ _ _ _ _ _ = Refl
 
 -- ---------------------------------------------------------------------------
--- 2. Pure Refl-reducing monad & balanced AVL NatMap
+-- 2. Balanced AVL NatMap
 -- ---------------------------------------------------------------------------
-
-public export
-record Pure (a : Type) where
-  constructor MkPure
-  runPure : a
-
-public export
-Functor Pure where
-  map f (MkPure x) = MkPure (f x)
-
-public export
-Applicative Pure where
-  pure = MkPure
-  MkPure f <*> MkPure x = MkPure (f x)
-
-public export
-Monad Pure where
-  MkPure x >>= k = k x
 
 public export
 data NatMap : Type -> Type where
@@ -354,46 +337,8 @@ public export
 isArrayMutation : UOpNode -> Bool
 isArrayMutation nd = nd.op == OpExchange || nd.op == OpArrayUpdate
 
-public export
-isBuildOp : (o : Op) -> Dec (o = OpArrayBuild)
-isBuildOp OpArrayBuild = Yes Refl
-isBuildOp OpConst = No (\case Refl impossible)
-isBuildOp OpAlu = No (\case Refl impossible)
-isBuildOp OpCast = No (\case Refl impossible)
-isBuildOp OpWhere = No (\case Refl impossible)
-isBuildOp OpJump = No (\case Refl impossible)
-isBuildOp OpSwitch = No (\case Refl impossible)
-isBuildOp OpReturn = No (\case Refl impossible)
-isBuildOp OpCall = No (\case Refl impossible)
-isBuildOp OpTailCall = No (\case Refl impossible)
-isBuildOp OpGuard = No (\case Refl impossible)
-isBuildOp OpCrash = No (\case Refl impossible)
-isBuildOp OpCon = No (\case Refl impossible)
-isBuildOp OpField = No (\case Refl impossible)
-isBuildOp OpTag = No (\case Refl impossible)
-isBuildOp OpLambda = No (\case Refl impossible)
-isBuildOp OpApply = No (\case Refl impossible)
-isBuildOp OpMemoDelay = No (\case Refl impossible)
-isBuildOp OpMemoForce = No (\case Refl impossible)
-isBuildOp OpArrayIndex = No (\case Refl impossible)
-isBuildOp OpArrayView = No (\case Refl impossible)
-isBuildOp OpRange = No (\case Refl impossible)
-isBuildOp OpReduce = No (\case Refl impossible)
-isBuildOp OpSync = No (\case Refl impossible)
-isBuildOp OpAlloc = No (\case Refl impossible)
-isBuildOp OpLoad = No (\case Refl impossible)
-isBuildOp OpStore = No (\case Refl impossible)
-isBuildOp OpExchange = No (\case Refl impossible)
-isBuildOp OpArrayUpdate = No (\case Refl impossible)
-isBuildOp OpShuffle = No (\case Refl impossible)
-isBuildOp OpDup = No (\case Refl impossible)
-isBuildOp OpDrop = No (\case Refl impossible)
-isBuildOp OpIsUnique = No (\case Refl impossible)
-isBuildOp OpReset = No (\case Refl impossible)
-isBuildOp OpReuse = No (\case Refl impossible)
-isBuildOp OpHole = No (\case Refl impossible)
-isBuildOp OpFrameOp = No (\case Refl impossible)
-isBuildOp OpExtCall = No (\case Refl impossible)
+0 notBuildOp : {0 o : Op} -> (o == OpArrayBuild) = False -> o = OpArrayBuild -> Void
+notBuildOp eq Refl = absurd eq
 
 public export
 extentLiteralVal : UOpNode -> Maybe Integer
@@ -401,16 +346,14 @@ extentLiteralVal nd = case nd.instr of
   InstConst (CBits W64 Signed raw) => Just (interpBits W64 Signed raw)
   _ => Nothing
 
-public export
-fitsExtentsM : {0 mo : Type -> Type} -> Monad mo =>
-               (UOpId -> mo (Maybe Integer)) -> Integer -> List UOpId -> mo Bool
-fitsExtentsM _ capacity [] = pure (capacity > 0)
-fitsExtentsM upper capacity (u :: us) = do
-  Just k <- upper u | Nothing => pure False
-  if k < 0 then pure False
-    else if k == 0 then pure True
-    else if k > capacity then pure False
-    else fitsExtentsM upper (capacity `div` k) us
+fitsExtents : (UOpId -> Maybe Integer) -> Integer -> List UOpId -> Bool
+fitsExtents _     capacity []        = capacity > 0
+fitsExtents upper capacity (u :: us) = case upper u of
+  Nothing => False
+  Just k  => if k < 0 then False
+             else if k == 0 then True
+             else if k > capacity then False
+             else fitsExtents upper (capacity `div` k) us
 
 public export
 data PullLookupError
@@ -483,16 +426,6 @@ data PullDecision : (0 prod : UOpNode) -> Type where
   PullMalformed : PullLookupError -> PullDecision prod
 
 public export
-record PullLookup (mo : Type -> Type) where
-  constructor MkPullLookup
-  findNode    : UOpId -> mo (Maybe UOpNode)
-  findRegion  : RegionId -> mo (Maybe RegionNode)
-  useCount    : UOpId -> mo Nat
-  findIndex   : UOpId -> mo (Maybe UOpNode)
-  sameNonRep  : RegionId -> RegionId -> mo Bool
-  lookupBound : UOpId -> mo (Maybe UOpId)
-
-public export
 record PurePullIndex where
   constructor MkPurePullIndex
   nodeMap  : NatMap UOpNode
@@ -553,97 +486,70 @@ sameOrOuterNonRepeatingFrom rm (S k) cur anc =
                   Nothing => False
                   Just p  => sameOrOuterNonRepeatingFrom rm k p anc
 
-public export
-indexedPullLookup : PurePullIndex -> PullLookup Pure
-indexedPullLookup idx = MkPullLookup
-  (\u => MkPure (nmLookup u.ordinal idx.nodeMap))
-  (\r => MkPure (nmLookup r.ordinal idx.rgnMap))
-  (\u => MkPure (fromMaybe 0 (nmLookup u.ordinal idx.useMap)))
-  (\u => MkPure (nmLookup u.ordinal idx.idxMap))
-  (\c, p => MkPure (sameOrOuterNonRepeatingFrom idx.rgnMap idx.rgnCount c p))
-  (\u => MkPure (nmLookup u.ordinal idx.boundMap))
+pullLiteral : PurePullIndex -> UOpId -> Maybe Integer
+pullLiteral idx u = nmLookup u.ordinal idx.nodeMap >>= extentLiteralVal
 
-public export
-pullLiteralM : {0 mo : Type -> Type} -> Monad mo => PullLookup mo -> UOpId -> mo (Maybe Integer)
-pullLiteralM lk u = map (>>= extentLiteralVal) (lk.findNode u)
+pullUpper : PurePullIndex -> UOpId -> Maybe Integer
+pullUpper idx u = case nmLookup u.ordinal idx.boundMap of
+  Just len => map (subtract 1) (pullLiteral idx len)
+  Nothing  => case nmLookup u.ordinal idx.nodeMap of
+    Nothing => Nothing
+    Just nd => case nd.instr of
+      InstGuard g _ _ => case guardCondition g nd.src of
+        Just (Guarded _ (SignedSliceWithin _ len) _) => pullLiteral idx len
+        _ => Nothing
+      _ => extentLiteralVal nd
 
-public export
-pullUpperM : {0 mo : Type -> Type} -> Monad mo => PullLookup mo -> UOpId -> mo (Maybe Integer)
-pullUpperM lk u = do
-  mb <- lk.lookupBound u
-  case mb of
-    Just len => map (map (subtract 1)) (pullLiteralM lk len)
-    Nothing => do
-      mnd <- lk.findNode u
-      case mnd of
-        Nothing => pure Nothing
-        Just nd => case nd.instr of
-          InstGuard g _ _ => case guardCondition g nd.src of
-            Just (Guarded _ (SignedSliceWithin _ len) _) => pullLiteralM lk len
-            _ => pure Nothing
-          _ => pure (extentLiteralVal nd)
+pullBinding : PurePullIndex -> UOpId -> UOpId -> UOpId -> Maybe (UOpId, UOpId)
+pullBinding idx p i e =
+  let bound = nmLookup i.ordinal idx.boundMap
+  in if bound == Just e then Just (p, i)
+     else do
+       k <- pullLiteral idx e
+       let ok = case bound of
+                  Just len => maybe False (<= k) (pullUpper idx len)
+                  Nothing  => maybe False (\v => 0 <= v && v < k) (pullLiteral idx i)
+       if ok then Just (p, i) else Nothing
 
-public export
-pullBindingM : {0 mo : Type -> Type} -> Monad mo => PullLookup mo -> UOpId -> UOpId -> UOpId -> mo (Maybe (UOpId, UOpId))
-pullBindingM lk p i e = do
-  bound <- lk.lookupBound i
-  if bound == Just e
-    then pure (Just (p, i))
-    else do
-      Just k <- pullLiteralM lk e | Nothing => pure Nothing
-      ok <- case bound of
-              Just len => map (maybe False (<= k)) (pullUpperM lk len)
-              Nothing  => map (maybe False (\v => 0 <= v && v < k)) (pullLiteralM lk i)
-      pure (if ok then Just (p, i) else Nothing)
-
-public export
-pullBindAxesM : {0 mo : Type -> Type} -> Monad mo => PullLookup mo -> Nat ->
-                List UOpId -> List UOpId -> List UOpId -> mo (Maybe (List (UOpId, UOpId)))
-pullBindAxesM _ Z [] [] [] = pure (Just [])
-pullBindAxesM lk (S rk) (p :: ps) (i :: is) (e :: es) = do
-  Just pair <- pullBindingM lk p i e | Nothing => pure Nothing
-  map (map (pair ::)) (pullBindAxesM lk rk ps is es)
-pullBindAxesM _ _ _ _ _ = pure Nothing
-
-public export
-decidePullM : {0 mo : Type -> Type} -> Monad mo => PullLookup mo -> (prod : UOpNode) -> mo (PullDecision prod)
-decidePullM lk prod = do
-  let InstArrayBuild rank rid = prod.instr | _ => pure (MustKeepPull ResidualNoIndexConsumer)
-  uCnt <- lk.useCount prod.nodeId
-  if uCnt /= 1
-    then pure (MustKeepPull (ResidualMultiUse uCnt))
-    else do
-      Just c <- lk.findIndex prod.nodeId | Nothing => pure (MustKeepPull ResidualNoIndexConsumer)
-      let (OpArrayIndex, p :: args) = (c.op, c.src) | _ => pure (MustKeepPull ResidualNoIndexConsumer)
-      if p /= prod.nodeId
-        then pure (MustKeepPull ResidualNoIndexConsumer)
-        else do
-          sameHome <- lk.sameNonRep c.home prod.home
-          if not sameHome
-            then pure (MustKeepPull ResidualRepeatingOrUnrelatedHome)
-            else do
-              Just body <- lk.findRegion rid | Nothing => pure (PullMalformed (ErrMissingBuildBody prod.nodeId rid))
-              let ([], []) = (body.stmts, body.decls) | _ => pure (MustKeepPull ResidualNonEmptyBody)
-              Just term <- lk.findNode body.term | Nothing => pure (PullMalformed (ErrMissingBuildTerm prod.nodeId rid body.term))
-              let (InstReturn, [v]) = (term.instr, term.src) | _ => pure (MustKeepPull ResidualNonReturnTerm)
-              immOk <- if isManagedTy c.ty
-                         then map (maybe False isImmortalVal) (lk.findNode v)
-                         else pure True
-              if not immOk
-                then pure (MustKeepPull ResidualManagedNonImmortal)
-                else do
-                  fits <- fitsExtentsM (pullUpperM lk) (denseArrayLimit rank (tySize c.ty)) prod.src
-                  if not fits
-                    then pure (MustKeepPull ResidualExtentUnproven)
-                    else do
-                      mb <- pullBindAxesM lk rank body.params args prod.src
-                      case mb of
-                        Nothing       => pure (MustKeepPull ResidualAxisUnbound)
-                        Just bindings => pure (CanFusePull (MkPullCandidate c prod body term v bindings) Refl)
+pullBindAxes : PurePullIndex -> Nat -> List UOpId -> List UOpId -> List UOpId -> Maybe (List (UOpId, UOpId))
+pullBindAxes _   Z      []        []        []        = Just []
+pullBindAxes idx (S rk) (p :: ps) (i :: is) (e :: es) = do
+  pair <- pullBinding idx p i e
+  map (pair ::) (pullBindAxes idx rk ps is es)
+pullBindAxes _   _      _         _         _         = Nothing
 
 public export
 classifyPullFrom : PurePullIndex -> (prod : UOpNode) -> PullDecision prod
-classifyPullFrom idx prod = (decidePullM (indexedPullLookup idx) prod).runPure
+classifyPullFrom idx prod =
+  let InstArrayBuild rank rid = prod.instr | _ => MustKeepPull ResidualNoIndexConsumer
+      uCnt = fromMaybe 0 (nmLookup prod.nodeId.ordinal idx.useMap)
+  in if uCnt /= 1 then MustKeepPull (ResidualMultiUse uCnt)
+     else case nmLookup prod.nodeId.ordinal idx.idxMap of
+       Nothing => MustKeepPull ResidualNoIndexConsumer
+       Just c  => case (c.op, c.src) of
+         (OpArrayIndex, p :: args) =>
+           if p /= prod.nodeId then MustKeepPull ResidualNoIndexConsumer
+           else if not (sameOrOuterNonRepeatingFrom idx.rgnMap idx.rgnCount c.home prod.home)
+             then MustKeepPull ResidualRepeatingOrUnrelatedHome
+           else case nmLookup rid.ordinal idx.rgnMap of
+             Nothing   => PullMalformed (ErrMissingBuildBody prod.nodeId rid)
+             Just body => case (body.stmts, body.decls) of
+               ([], []) => case nmLookup body.term.ordinal idx.nodeMap of
+                 Nothing   => PullMalformed (ErrMissingBuildTerm prod.nodeId rid body.term)
+                 Just term => case (term.instr, term.src) of
+                   (InstReturn, [v]) =>
+                     let immOk = if isManagedTy c.ty
+                                   then maybe False isImmortalVal (nmLookup v.ordinal idx.nodeMap)
+                                   else True
+                     in if not immOk then MustKeepPull ResidualManagedNonImmortal
+                        else if not (fitsExtents (pullUpper idx) (denseArrayLimit rank (tySize c.ty)) prod.src)
+                          then MustKeepPull ResidualExtentUnproven
+                        else case pullBindAxes idx rank body.params args prod.src of
+                          Nothing       => MustKeepPull ResidualAxisUnbound
+                          Just bindings => CanFusePull (MkPullCandidate c prod body term v bindings) Refl
+                   _ => MustKeepPull ResidualNonReturnTerm
+               _ => MustKeepPull ResidualNonEmptyBody
+         _ => MustKeepPull ResidualNoIndexConsumer
 
 public export
 classifyPull : FnGraph -> (prod : UOpNode) -> PullDecision prod
@@ -666,182 +572,7 @@ record ArrayPhaseComplete (0 mod : UIRModule) where
   0 accounted   : All (\fg => (muts : List UOpId ** (Elem (fg.fnId, muts) liveMutations, FnArrayComplete fg muts))) mod.fns
 
 -- ---------------------------------------------------------------------------
--- 4. Multi-rank PullDenseLaw directly over UOp.Eval public exports
---    (note: Prelude.Types.getAt is `export`, so `slotAgree` links listGetAt to slotOf
---     pending A1 EVAL-491 exposing public export listGetAt / stateAtAllocArray)
--- ---------------------------------------------------------------------------
-
-public export
-prodNat : Vect rank Nat -> Nat
-prodNat [] = 1
-prodNat (k :: ks) = k * prodNat ks
-
-public export
-flatOffset : (extents, coords : Vect rank Nat) -> Nat
-flatOffset [] [] = 0
-flatOffset (_ :: ks) (i :: is) = i * prodNat ks + flatOffset ks is
-
-public export
-data AllLT : Vect rank Nat -> Vect rank Nat -> Type where
-  AllLTNil  : AllLT [] []
-  AllLTCons : {0 i, k : Nat} -> LT i k -> AllLT is ks -> AllLT (i :: is) (k :: ks)
-
-public export
-buildFrom : (start, cnt : Nat) -> (Nat -> List a) -> List a
-buildFrom _ Z _ = []
-buildFrom start (S k) f = f start ++ buildFrom (S start) k f
-
-public export
-buildRowMajor : (extents : Vect rank Nat) -> (body : Vect rank Nat -> Value e) -> List (Value e)
-buildRowMajor [] body = [body []]
-buildRowMajor (k :: ks) body = buildFrom 0 k (\i => buildRowMajor ks (\is => body (i :: is)))
-
-public export
-listLen : List a -> Nat
-listLen [] = 0
-listLen (_ :: xs) = S (listLen xs)
-
-public export
-listGetAt : Nat -> List a -> Maybe a
-listGetAt Z     (x :: _)  = Just x
-listGetAt (S k) (_ :: xs) = listGetAt k xs
-listGetAt _     []        = Nothing
-
-0 lengthMap : (f : a -> b) -> (xs : List a) -> listLen (map f xs) = listLen xs
-lengthMap _ [] = Refl
-lengthMap f (_ :: xs) = cong S (lengthMap f xs)
-
-0 lengthAppend : (xs, ys : List a) -> listLen (xs ++ ys) = listLen xs + listLen ys
-lengthAppend [] _ = Refl
-lengthAppend (_ :: xs) ys = cong S (lengthAppend xs ys)
-
-0 lengthBuildFrom : (start, cnt : Nat) -> (f : Nat -> List a) -> (sz : Nat) ->
-                    ((i : Nat) -> listLen (f i) = sz) ->
-                    listLen (buildFrom start cnt f) = cnt * sz
-lengthBuildFrom _ Z _ _ _ = Refl
-lengthBuildFrom start (S k) f sz same =
-  rewrite lengthAppend (f start) (buildFrom (S start) k f) in
-  rewrite same start in
-  rewrite lengthBuildFrom (S start) k f sz same in
-  Refl
-
-0 lengthBuildRowMajor : (extents : Vect rank Nat) -> (body : Vect rank Nat -> Value e) ->
-                        listLen (buildRowMajor extents body) = prodNat extents
-lengthBuildRowMajor [] _ = Refl
-lengthBuildRowMajor (k :: ks) body =
-  lengthBuildFrom 0 k (\i => buildRowMajor ks (\is => body (i :: is))) (prodNat ks)
-    (\i => lengthBuildRowMajor ks (\is => body (i :: is)))
-
-0 getAtAppendRight : (k : Nat) -> (xs, ys : List a) ->
-                     listGetAt (listLen xs + k) (xs ++ ys) = listGetAt k ys
-getAtAppendRight _ [] _ = Refl
-getAtAppendRight k (_ :: xs) ys = getAtAppendRight k xs ys
-
-0 getAtAppendLeft : (k : Nat) -> (xs, ys : List a) -> LT k (listLen xs) ->
-                    listGetAt k (xs ++ ys) = listGetAt k xs
-getAtAppendLeft _ [] _ lt = absurd lt
-getAtAppendLeft Z (_ :: _) _ _ = Refl
-getAtAppendLeft (S k) (_ :: xs) ys (LTESucc lt) = getAtAppendLeft k xs ys lt
-
-0 getAtBuildFrom : (start, cnt, i, off, sz : Nat) -> (f : Nat -> List a) ->
-                   ((j : Nat) -> listLen (f j) = sz) ->
-                   LT i cnt -> LT off sz ->
-                   listGetAt (i * sz + off) (buildFrom start cnt f) = listGetAt off (f (start + i))
-getAtBuildFrom _ Z _ _ _ _ _ lt _ = absurd lt
-getAtBuildFrom start (S k) Z off sz f same _ ltOff =
-  let eqLen : Equal (listLen (f start)) sz
-      eqLen = same start
-      0 ltLen : LT off (listLen (f start))
-      ltLen = rewrite eqLen in ltOff
-  in rewrite getAtAppendLeft off (f start) (buildFrom (S start) k f) ltLen in
-     rewrite plusZeroRightNeutral start in
-     Refl
-getAtBuildFrom start (S k) (S i) off sz f same (LTESucc ltI) ltOff =
-  let eqIdx : Equal (sz + (i * sz + off)) (listLen (f start) + (i * sz + off))
-      eqIdx = cong (\x => x + (i * sz + off)) (sym (same start))
-      eqAssoc : Equal (S i * sz + off) (sz + (i * sz + off))
-      eqAssoc = sym (plusAssociative sz (i * sz) off)
-      0 step : Equal (listGetAt (i * sz + off) (buildFrom (S start) k f)) (listGetAt off (f (S start + i)))
-      step = getAtBuildFrom (S start) k i off sz f same ltI ltOff
-      0 eqStart : Equal (S start + i) (start + S i)
-      eqStart = plusSuccRightSucc start i
-  in rewrite eqAssoc in
-     rewrite eqIdx in
-     rewrite getAtAppendRight (i * sz + off) (f start) (buildFrom (S start) k f) in
-     rewrite step in
-     rewrite eqStart in
-     Refl
-
-0 multMonoLeft : (sz : Nat) -> {0 a, b : Nat} -> LTE a b -> LTE (a * sz) (b * sz)
-multMonoLeft _ {a = Z} _ = LTEZero
-multMonoLeft sz {a = S a} {b = S b} (LTESucc le) =
-  plusLteMonotoneLeft sz (a * sz) (b * sz) (multMonoLeft sz le)
-
-0 flatOffsetBound : (extents, coords : Vect rank Nat) -> AllLT coords extents ->
-                    LT (flatOffset extents coords) (prodNat extents)
-flatOffsetBound [] [] AllLTNil = LTESucc LTEZero
-flatOffsetBound (k :: ks) (i :: is) (AllLTCons ltI ltRest) =
-  let ih = flatOffsetBound ks is ltRest
-      step1 : LTE (S i * prodNat ks) (k * prodNat ks)
-      step1 = multMonoLeft (prodNat ks) ltI
-      step2 : LT (i * prodNat ks + flatOffset ks is) (S i * prodNat ks)
-      step2 = replace {p = \x => LT (i * prodNat ks + flatOffset ks is) x}
-                      (plusCommutative (i * prodNat ks) (prodNat ks))
-                      (replace {p = \y => LTE y (i * prodNat ks + prodNat ks)}
-                               (sym (plusSuccRightSucc (i * prodNat ks) (flatOffset ks is)))
-                               (plusLteMonotoneLeft (i * prodNat ks) (S (flatOffset ks is)) (prodNat ks) ih))
-  in transitive step2 step1
-
-0 mapBuildFrom : (g : a -> b) -> (start, cnt : Nat) -> (f : Nat -> List a) ->
-                 map g (buildFrom start cnt f) = buildFrom start cnt (map g . f)
-mapBuildFrom _ _ Z _ = Refl
-mapBuildFrom g start (S k) f =
-  rewrite mapAppend g (f start) (buildFrom (S start) k f) in
-  cong (map g (f start) ++) (mapBuildFrom g (S start) k f)
-  where
-    0 mapAppend : (h : a -> b) -> (xs, ys : List a) -> map h (xs ++ ys) = map h xs ++ map h ys
-    mapAppend _ [] _ = Refl
-    mapAppend h (x :: xs) ys = cong (h x ::) (mapAppend h xs ys)
-
-0 getAtRowMajor : (extents, coords : Vect rank Nat) -> AllLT coords extents ->
-                  (body : Vect rank Nat -> Value e) ->
-                  listGetAt (flatOffset extents coords) (map SlotVal (buildRowMajor extents body)) =
-                    Just (SlotVal (body coords))
-getAtRowMajor [] [] AllLTNil body = Refl
-getAtRowMajor (k :: ks) (i :: is) (AllLTCons ltI ltRest) body =
-  let sub : Nat -> List (ArraySlot e)
-      sub j = map SlotVal (buildRowMajor ks (\js => body (j :: js)))
-      lenOk : (j : Nat) -> listLen (sub j) = prodNat ks
-      lenOk j = trans (lengthMap SlotVal _) (lengthBuildRowMajor ks (\js => body (j :: js)))
-      0 offLt : LT (flatOffset ks is) (prodNat ks)
-      offLt = flatOffsetBound ks is ltRest
-      0 mp : Equal (map SlotVal (buildRowMajor (k :: ks) body)) (buildFrom 0 k sub)
-      mp = mapBuildFrom SlotVal 0 k (\j => buildRowMajor ks (\js => body (j :: js)))
-      0 gt : Equal (listGetAt (i * prodNat ks + flatOffset ks is) (buildFrom 0 k sub)) (listGetAt (flatOffset ks is) (sub i))
-      gt = getAtBuildFrom 0 k i (flatOffset ks is) (prodNat ks) sub lenOk ltI offLt
-      0 ih : Equal (listGetAt (flatOffset ks is) (sub i)) (Just (SlotVal (body (i :: is))))
-      ih = getAtRowMajor ks is ltRest (\js => body (i :: js))
-  in rewrite mp in trans gt ih
-
-public export
-0 PullDenseLaw : Type
-PullDenseLaw =
-  {0 rank : Nat} -> {0 e : Ty} ->
-  (extents, coords : Vect rank Nat) -> (0 inB : AllLT coords extents) ->
-  (body : Vect rank Nat -> Value e) -> (a : Addr (Arrays e)) -> (h1 : Heap) ->
-  (0 stored : stateAt a h1 = Right (Live 0 (Slots (map SlotVal (buildRowMajor extents body))))) ->
-  (idx : Integer) -> (0 nonNeg : (idx < 0) = False) -> (0 idxMatch : cast idx = flatOffset extents coords) ->
-  (0 slotAgree : slotOf idx (map SlotVal (buildRowMajor extents body)) =
-                 listGetAt (flatOffset extents coords) (map SlotVal (buildRowMajor extents body))) ->
-  map Builtin.fst (heldSlot a idx h1) = Right (body coords)
-
-export
-0 pullDenseSound : PullDenseLaw
-pullDenseSound extents coords inB body a h1 stored idx _ _ slotAgree =
-  let getEq = getAtRowMajor extents coords inB body
-      slotsEq : Equal (slotOf idx (map SlotVal (buildRowMajor extents body))) (Just (SlotVal (body coords)))
-      slotsEq = trans slotAgree getEq
-  in rewrite stored in rewrite slotsEq in Refl
+-- 4. Multi-rank PullCandidateLaw (dense soundness proofs live in UOp.Proofs.Pass.Sweep)
 
 public export
 candRank : PullCandidate -> Nat
@@ -1159,22 +890,6 @@ chainEdit : {0 f, g : FnGraph} -> {0 g1 : Group f g} ->
 chainEdit gLive {eqG = Refl} first Same = Used gLive first
 chainEdit _ first (Used h second) = Used h (RSeq first second)
 
-export
-bindEdit : {0 f : FnGraph} -> (fLive : FnGraph) -> {0 eqF : fLive = f} ->
-           Edit place p plain f ->
-           ((g : FnGraph) -> Edit place p plain g) ->
-           Edit place p plain f
-bindEdit fLive {eqF = Refl} Same k = k fLive
-bindEdit _ (Used g first) k = chainEdit g {eqG = Refl} first (k g)
-
-export
-bindEditST : {0 f : FnGraph} -> (fLive : FnGraph) -> {0 eqF : fLive = f} ->
-             Edit place p plain f ->
-             ((g : FnGraph) -> ST s (Edit place p plain g)) ->
-             ST s (Edit place p plain f)
-bindEditST fLive {eqF = Refl} Same k = k fLive
-bindEditST _ (Used g first) k = map (chainEdit g {eqG = Refl} first) (k g)
-
 data Examined : (0 n : UOpNode) -> Type where
   Fields : (u : UOpId) -> (ty : Ty) -> (r : RegionId) -> (xs : List UOpId) -> (i : Instruction) ->
            (0 eq : readNode u ty r xs i = Right n) -> Examined n
@@ -1423,14 +1138,14 @@ scanNodes : (0 fg0 : FnGraph) -> (idx : PurePullIndex) ->
 scanNodes _ _ [] [] = ScanKeep [] [] []
 scanNodes fg0 idx (nd :: rest) (el :: subRest) =
   let tailRes = scanNodes fg0 idx rest subRest
-  in case isBuildOp nd.op of
-    Yes _ => scanBuild fg0 idx nd el (classifyPullFrom idx nd) Refl tailRes
-    No neq => case tailRes of
+  in case decideBool (nd.op == OpArrayBuild) of
+    IsTrue _ => scanBuild fg0 idx nd el (classifyPullFrom idx nd) Refl tailRes
+    IsFalse neq => case tailRes of
       ScanErr err => ScanErr err
       ScanFuse cs ne => ScanFuse cs ne
       ScanKeep ms ks mutPs => case decEq (isArrayMutation nd) True of
-        Yes _ => ScanKeep (nd.nodeId :: ms) ((\eq => absurd (neq eq)) :: ks) ((\_ => Here) :: liftMutAll mutPs)
-        No bad => ScanKeep ms ((\eq => absurd (neq eq)) :: ks) ((\meq => absurd (bad meq)) :: mutPs)
+        Yes _ => ScanKeep (nd.nodeId :: ms) ((\eq => absurd (notBuildOp neq eq)) :: ks) ((\_ => Here) :: liftMutAll mutPs)
+        No bad => ScanKeep ms ((\eq => absurd (notBuildOp neq eq)) :: ks) ((\meq => absurd (bad meq)) :: mutPs)
 
 0 nonEmptyMap : {0 xs : List a} -> {0 f : a -> b} -> NonEmpty xs -> NonEmpty (map f xs)
 nonEmptyMap IsNonEmpty = IsNonEmpty
@@ -1444,15 +1159,14 @@ toCandAll (MkVerifiedPull _ mem dec :: rest) = (mem, dec) :: toCandAll rest
 allPullLaws [] = []
 allPullLaws (c :: cs) = pullCandidateSound c :: allPullLaws cs
 
-finishPullRoundWith : {0 plain : List Nat} -> (fg0 : FnGraph) ->
-                      (fusable : List (VerifiedPull fg0 (buildPullIndex fg0))) ->
-                      (0 ne : NonEmpty fusable) ->
-                      (tbl : PullEditTable) ->
-                      (after : FnGraph) ->
-                      (0 eqAfter : after = pullApplyGraph tbl fg0) ->
-                      PullRoundResult plain fg0
-finishPullRoundWith {plain} fg0 fusable ne tbl after eqAfter =
-  case checkValidPullTableAt fg0 (map (.cand) fusable) tbl after eqAfter of
+finishPullRound : {0 plain : List Nat} -> (fg0 : FnGraph) ->
+                  (fusable : List (VerifiedPull fg0 (buildPullIndex fg0))) ->
+                  (0 ne : NonEmpty fusable) ->
+                  (tbl : PullEditTable) ->
+                  PullRoundResult plain fg0
+finishPullRound {plain} fg0 fusable ne tbl =
+  let after = pullApplyGraph tbl fg0 in
+  case checkValidPullTableAt fg0 (map (.cand) fusable) tbl after Refl of
        Left err => FuseStepFailed err
        Right (Element () valid) => case sameSignatureDec after fg0 of
          No _ => FuseStepFailed (ErrPullSignatureChanged fg0.fnId)
@@ -1463,19 +1177,8 @@ finishPullRoundWith {plain} fg0 fusable ne tbl after eqAfter =
                  remCnt = countRemovedNodes tbl fg0
                  deltas = MkEditDeltas remCnt 0 0 0 fusedCnt 0 fusedCnt 0 0
                  0 cands = toCandAll {fg0} fusable
-                 0 sigApply : graphSignature (pullApplyGraph tbl fg0) = graphSignature fg0
-                 sigApply = replace {p = \g => graphSignature g = graphSignature fg0} eqAfter sigEq
-                 0 ltApply : LT (countBuilds (pullApplyGraph tbl fg0)) (countBuilds fg0)
-                 ltApply = replace {p = \g => LT (countBuilds g) (countBuilds fg0)} eqAfter ltProof
-                 0 rule = PullStep {plain} {before = fg0} {tbl} sigApply cands (nonEmptyMap ne) valid (allPullLaws (map (.cand) fusable)) ltApply
-             in FusedPullStep after (replace {p = \g => Rule Nothing PhPostDefunc plain fg0 g (GStep (cong (.fnId) sigApply) (pullApplySameName tbl fg0) (pullExactFate fg0 tbl valid) [])} (sym eqAfter) rule) fusedCnt deltas ltProof
-
-finishPullRound : {0 plain : List Nat} -> (fg0 : FnGraph) ->
-                  (fusable : List (VerifiedPull fg0 (buildPullIndex fg0))) ->
-                  (0 ne : NonEmpty fusable) ->
-                  (tbl : PullEditTable) ->
-                  PullRoundResult plain fg0
-finishPullRound fg0 fusable ne tbl = finishPullRoundWith fg0 fusable ne tbl (pullApplyGraph tbl fg0) Refl
+                 0 rule = PullStep {plain} {before = fg0} {tbl} sigEq cands (nonEmptyMap ne) valid (allPullLaws (map (.cand) fusable)) ltProof
+             in FusedPullStep after rule fusedCnt deltas ltProof
 
 export
 fusePullRoundST : {0 plain : List Nat} -> (fg0 : FnGraph) -> ST s (PullRoundResult plain fg0)
@@ -1486,30 +1189,25 @@ fusePullRoundST fg0 = do
     ScanFuse fusable ne => do
       let ps = map (.cand) fusable
           nCap = definitionCapacity fg0
-          rCap = regionCapacity fg0
+          mMap = foldl (\tbl, p => nmInsert p.body.rgnId.ordinal p.producer.home tbl) NLeaf ps
+          rrMap = foldl (\tbl, p => nmInsert p.body.rgnId.ordinal () tbl) NLeaf ps
       subst <- newSTNatMap nCap
-      moves <- newSTNatMap rCap
       vis <- newSTBitSet nCap
       removed <- newSTBitSet nCap
       rawSubst <- newSTRef (the (List UOpId) [])
-      rawMoves <- newSTRef (the (List RegionId) [])
-      rawRemN <- newSTRef (the (List UOpId) [])
-      rawRemR <- newSTRef (the (List RegionId) [])
+      rnRef <- newSTRef (the (NatMap ()) NLeaf)
       forEachST ps (\p => do
         forEachST p.bindings (\(u, v) => do
           insertNatMap subst u v
           setBitST removed u
           modifySTRef rawSubst (u ::)
-          modifySTRef rawRemN (u ::))
+          modifySTRef rnRef (nmInsert u.ordinal ()))
         v <- lookupNatMapOr subst p.retVal p.retVal
         insertNatMap subst p.access.nodeId v
         modifySTRef rawSubst (p.access.nodeId ::)
-        insertNatMap moves p.body.rgnId p.producer.home
-        modifySTRef rawMoves (p.body.rgnId ::)
-        modifySTRef rawRemR (p.body.rgnId ::)
         forEachST [p.access.nodeId, p.producer.nodeId, p.body.term] (\x => do
           setBitST removed x
-          modifySTRef rawRemN (x ::)))
+          modifySTRef rnRef (nmInsert x.ordinal ())))
       let alive = \u => map not (testBitST removed u)
           resolve = resolveSubstCapST nCap subst vis alive
       badAccess <- findFirstBadST (\p => map isNothing (resolve p.access.nodeId)) ps
@@ -1521,17 +1219,10 @@ fusePullRoundST fg0 = do
             Just p => pure (FuseStepFailed (ErrPullSubstUnresolved p.producer.nodeId))
             Nothing => do
               sKeys <- readSTRef rawSubst
-              mKeys <- readSTRef rawMoves
-              rnKeys <- readSTRef rawRemN
-              rrKeys <- readSTRef rawRemR
+              rnMap <- readSTRef rnRef
               sMap <- foldListST (\tbl, u => do
                 Just t <- resolve u | Nothing => pure tbl
                 pure (nmInsert u.ordinal t tbl)) NLeaf sKeys
-              mMap <- foldListST (\tbl, r => do
-                t <- lookupNatMapOr moves r r
-                pure (nmInsert r.ordinal t tbl)) NLeaf mKeys
-              let rnMap = foldl (\tbl, u => nmInsert u.ordinal () tbl) NLeaf rnKeys
-                  rrMap = foldl (\tbl, r => nmInsert r.ordinal () tbl) NLeaf rrKeys
               pure (finishPullRound fg0 fusable ne (MkPullEditTable sMap mMap rnMap rrMap))
   where
     findFirstBadST : (a -> ST s Bool) -> List a -> ST s (Maybe a)
@@ -1778,29 +1469,29 @@ data PlanValsRel : (0 old, new : List BlockArg) -> SigPlan old new -> List Val -
             PlanValsRel (a :: as) (fs ++ cs) (PlanCons (SplitArg a sid isSum fs ms nu) rest) ((TSum sid ** VPlain sid 0 ws) :: xs) (ws ++ ys)
 
 export
-data SimSweep : (0 place : Maybe LayoutTable) -> (0 p : Phase) -> (0 plain : List Nat) ->
+data SimSweep : (0 imports : RustRegistry) -> (0 place : Maybe LayoutTable) -> (0 p : Phase) -> (0 plain : List Nat) ->
                 (0 plans : CalleePlans) -> (0 before, after : UIRModule) -> (0 inFns, outFns : List FnGraph) -> Type where
-  SimNil : SimSweep place p plain plans before after [] []
+  SimNil : SimSweep imports place p plain plans before after [] []
   SimKeep : (0 f : FnGraph) -> (0 none : plans f.fnId = Nothing) -> (0 callsOk : CallsAligned plans f f (directCalls f) (directCalls f)) ->
-            SimSweep place p plain plans before after fs gs -> SimSweep place p plain plans before after (f :: fs) (f :: gs)
+            SimSweep imports place p plain plans before after fs gs -> SimSweep imports place p plain plans before after (f :: fs) (f :: gs)
   SimCaller : {0 f, g : FnGraph} -> (0 none : plans f.fnId = Nothing) -> (0 sameSig : graphSignature g = graphSignature f) ->
               (0 sites : Group f g) -> (0 callsOk : CallsAligned plans f g (directCalls f) (directCalls g)) ->
               (0 bodyOk : FnModEquiv plain before.fns after.fns f g) ->
-              SimSweep place p plain plans before after fs gs -> SimSweep place p plain plans before after (f :: fs) (g :: gs)
+              SimSweep imports place p plain plans before after fs gs -> SimSweep imports place p plain plans before after (f :: fs) (g :: gs)
   SimPlanned : {0 f, g : FnGraph} -> (0 nonRoot : Not (Elem f.fnId (forget before.roots))) ->
                (0 old, new : List BlockArg) -> (0 plan : SigPlan old new) -> (0 entry : plans f.fnId = Just (old ** new ** plan)) ->
                (0 oldArgs : f.rootArgs = Just old) -> (0 newArgs : g.rootArgs = Just new) -> (0 sameRet : g.retTy = f.retTy) ->
                (0 sites : Group f g) -> (0 callsOk : CallsAligned plans f g (directCalls f) (directCalls g)) ->
-               (0 bodyOk : (oracle : HostOracle) -> (0 okO : ValidOracle oracle) ->
+               (0 bodyOk : (oracle : HostOracle) -> (0 okO : ValidOracle imports oracle) ->
                            (xs, ys : List Val) -> PlanValsRel old new plan xs ys ->
                            (h : Heap) -> (0 entry : LegalEntry before plain f xs h) ->
                            RunsEquiv (\k => runFnWith oracle k before.fns f xs h)
                                      (\k => runFnWith oracle k after.fns g ys h)) ->
-               SimSweep place p plain plans before after fs gs -> SimSweep place p plain plans before after (f :: fs) (g :: gs)
+               SimSweep imports place p plain plans before after fs gs -> SimSweep imports place p plain plans before after (f :: fs) (g :: gs)
   SimRetire : (0 f : FnGraph) -> (0 nonRoot : Not (Elem f.fnId (forget before.roots))) -> (0 dead : UnreferencedIn f.fnId after.fns) ->
-              SimSweep place p plain plans before after fs gs -> SimSweep place p plain plans before after (f :: fs) gs
+              SimSweep imports place p plain plans before after fs gs -> SimSweep imports place p plain plans before after (f :: fs) gs
   SimAdd : (0 g : FnGraph) -> (0 nonRoot : Not (Elem g.fnId (forget after.roots))) -> (0 origin : IntroReason) ->
-           SimSweep place p plain plans before after fs gs -> SimSweep place p plain plans before after fs (g :: gs)
+           SimSweep imports place p plain plans before after fs gs -> SimSweep imports place p plain plans before after fs (g :: gs)
 
 data Sweep : (0 place : Maybe LayoutTable) -> (0 at : Phase) -> (0 plain : List Nat) ->
              (0 stable, task : FnGraph -> Type) -> (0 input, rest, rev : List FnGraph) -> Type where
@@ -1853,7 +1544,7 @@ data Revision : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (0 src : Sour
                (0 linkedBefore : LinkedProof p imports before) -> (0 linkedAfter : LinkedProof q imports after) ->
                (0 plans : CalleePlans) -> (0 noRoot : (fn : FnId) -> isJust (plans fn) = True -> Not (Elem fn (forget before.roots))) ->
                (0 sameRoots : after.roots = before.roots) ->
-               (0 sim : SimSweep pl p (plainAt pl hw before) plans before after before.fns after.fns) ->
+               (0 sim : SimSweep imports pl p (plainAt pl hw before) plans before after before.fns after.fns) ->
                (0 law : ModuleObsEquiv (plainAt pl hw before) before after) -> Revision src pl pl p q before after
   NoClosures : (0 src : SourceGraph hw imports) -> (0 idle : defuncIdle src.input.mod = True) ->
                Revision src Nothing Nothing PhPreDefunc PhPostDefunc src.input.mod src.input.mod
@@ -1903,7 +1594,7 @@ export
                      (0 plans : CalleePlans) ->
                      (0 noRoot : (fn : FnId) -> isJust (plans fn) = True -> Not (Elem fn (forget before.roots))) ->
                      (0 sameRoots : after.roots = before.roots) ->
-                     (0 sim : SimSweep pl p (plainAt pl hw before) plans before after before.fns after.fns) ->
+                     (0 sim : SimSweep imports pl p (plainAt pl hw before) plans before after before.fns after.fns) ->
                      (0 law : ModuleObsEquiv (plainAt pl hw before) before after) ->
                      Revision src pl pl p q before after
 commitModuleStep = ModuleStep
@@ -1933,10 +1624,6 @@ output (Closed out _) = out
 export
 0 evidence : (c : Completed src place p input) -> Revision src place place p p input (output c)
 evidence (Closed _ rev) = rev
-
-export
-followedBy : (0 first : Completed src place p input) -> Completed src place p (output first) -> Completed src place p input
-followedBy first (Closed out right) = Closed out (compose (evidence first) right)
 
 export
 sweep : {0 stable, task : FnGraph -> Type} -> (0 src : SourceGraph hw imports) -> (0 place : Maybe LayoutTable) ->
@@ -2033,16 +1720,3 @@ sweepArraysST {hw} src input linked worker = walk input.fns [] [] Begin []
                         All (\fg => (ms : List UOpId ** (Elem (fg.fnId, ms) (hd :: mutsAcc), FnArrayComplete fg ms))) xs
         mapAllThere [] = []
         mapAllThere ((ms ** (el, ok)) :: rest) = (ms ** (There el, ok)) :: mapAllThere rest
-
-public export
-record Remapped where
-  constructor MkRemapped
-  nodes : List UOpNode
-  regions : List RegionNode
-
-export
-remapNodesST : (UOpId -> ST s UOpId) -> (UOpId -> ST s (List UOpId)) -> List UOpNode -> List RegionNode -> ST s Remapped
-remapNodesST resolve expandStmt ns rs = do
-  ns' <- mapListST (\nd => map (withNodeSrc nd) (remapSrcM resolve nd.src)) ns
-  rs' <- mapListST (expandStmtsST expandStmt) rs
-  pure (MkRemapped ns' rs')

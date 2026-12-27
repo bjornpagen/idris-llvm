@@ -162,22 +162,15 @@ isRgnDescendantST : Bound Regions -> STSet RegionId s -> STMap RegionId s Region
 isRgnDescendantST rCap vis rm cur anc =
   walkAncestorST rCap.size vis (const False) rm [] cur anc
 
-export
-isSameOrOuterNonRepeatingST : Bound Regions -> STSet RegionId s -> STMap RegionId s RegionNode ->
-                              RegionId -> RegionId -> ST s Bool
-isSameOrOuterNonRepeatingST rCap vis rm useR prodR =
-  walkAncestorST rCap.size vis (\rn => elem rn.kind [RgnRangeBody, RgnReduceBody, RgnArrayBody]) rm [] useR prodR
-
 public export
 collectSubtreeRegionsST : Bound Regions -> STMap RegionId s (List RegionId) -> RegionId -> ST s (List RegionId)
 collectSubtreeRegionsST rCap childTbl start = do
+  let bound = widen rCap start
   out <- newSTVec 16
-  todo <- newVisitWorklist (widen rCap start)
-  ignore (pushWorklist todo start)
-  drainVisitOnce todo (\r => do
+  _ <- visitOnceCheckedST bound [start] (\r => do
     ignore (pushSTVec out r)
     kids <- lookupNatMapOr childTbl r []
-    pushAllWorklist todo (reverse kids))
+    pure (filter (within bound) (reverse kids)))
   toListSTVec out
 
 export
@@ -186,14 +179,20 @@ inheritST : (Maybe a -> RegionNode -> ST s a) -> STMap RegionId s RegionNode ->
 inheritST step rgnMap rgns rCap = do
   inner <- buildChildRgnTblST False rgns
   taken <- newSTTable rCap
-  todo <- newVisitWorklist rCap
+  roots <- newSTVec 8
   let enter = \outer, r => do
         insertST taken r.rgnId !(step outer r)
-        ignore (pushWorklist todo r.rgnId)
-  forEachST rgns (\r => whenST (isNothing r.parent) (enter Nothing r))
-  drainVisitOnce todo (\r => do
+        pure (within rCap r.rgnId)
+  forEachST rgns (\r => whenST (isNothing r.parent) $ do
+    ok <- enter Nothing r
+    whenST ok (ignore (pushSTVec roots r.rgnId)))
+  _ <- visitOnceCheckedST rCap !(toListSTVec roots) (\r => do
     here <- lookupST taken r
-    forEachST !(lookupNatMapOr inner r []) (\k => whenJustST !(lookupST rgnMap k) (enter here)))
+    next <- newSTVec 4
+    forEachST !(lookupNatMapOr inner r []) (\k => whenJustST !(lookupST rgnMap k) (\rn => do
+      ok <- enter here rn
+      whenST ok (ignore (pushSTVec next rn.rgnId))))
+    toListSTVec next)
   pure taken
 
 export
@@ -215,14 +214,18 @@ public export
 collectReachableRegionsST : Bound Regions -> STMap UOpId s UOpNode -> STMap RegionId s RegionNode ->
                             RegionId -> ST s (List RegionId)
 collectReachableRegionsST rCap nm rm rootR = do
+  let bound = widen rCap rootR
   out <- newSTVec 16
-  todo <- newVisitWorklist (widen rCap rootR)
-  ignore (pushWorklist todo rootR)
-  drainVisitOnce todo (\r => whenJustST !(lookupST rm r) (\rn => do
-    ignore (pushSTVec out r)
-    pushAllWorklist todo (reverse (map snd rn.decls))
-    forEachST (rn.term :: reverse rn.stmts) (\u =>
-      whenJustST !(lookupST nm u) (pushAllWorklist todo . reverse . childRegionsOfNode))))
+  _ <- visitOnceCheckedST bound [rootR] (\r => case !(lookupST rm r) of
+    Nothing => pure []
+    Just rn => do
+      ignore (pushSTVec out r)
+      next <- newSTVec 8
+      forEachST (reverse (map snd rn.decls)) (\k => whenST (within bound k) (ignore (pushSTVec next k)))
+      forEachST (rn.term :: reverse rn.stmts) (\u =>
+        whenJustST !(lookupST nm u) (\nd =>
+          forEachST (reverse (childRegionsOfNode nd)) (\k => whenST (within bound k) (ignore (pushSTVec next k)))))
+      toListSTVec next)
   toListSTVec out
 
 public export
@@ -392,13 +395,13 @@ callComponentsST (Calls edges) = idComponentsST edges
 
 export
 callersST : (m : UIRModule) -> CallEdges s m -> List FnGraph -> ST s (VisitedView FnId s)
-callersST m _ [] = newVisitWorklist m.nextFn >>= sealVisited
+callersST m _ [] = emptyVisitedView m.nextFn
 callersST m edges fns = do
   callers <- newSTIdTable m.nextFn (the (List FnId) [])
-  reached <- newVisitWorklist m.nextFn
   forEachST m.fns (\f => forEachST !(calleesST edges f.fnId) (\fn => modifyIdTable callers fn (f.fnId ::)))
-  pushAllWorklist reached (map (.fnId) fns)
-  drainToVisited reached (\fn => whenJustST !(readIdTable callers fn) (pushAllWorklist reached))
+  res <- visitOnceCheckedST m.nextFn (filter (within m.nextFn) (map (.fnId) fns))
+           (\fn => map (filter (within m.nextFn) . fromMaybe []) (readIdTable callers fn))
+  either (const (emptyVisitedView m.nextFn)) pure res
 
 export
 carriersST : (FnGraph -> Bool) -> (m : UIRModule) -> CallEdges s m -> ST s (VisitedView FnId s)

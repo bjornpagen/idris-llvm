@@ -44,19 +44,24 @@ public export Show InlineStats where
         ++ ",cafs=" ++ show s.cafsMemoized ++ ",joins=" ++ show s.joinsSimplified ++ ")"
 
 export
-reachableST : (a -> FnGraph) -> List FnId -> STMap FnId s a -> STWorklist FnId s VisitOnce -> ST s (List a)
-reachableST graph order table live = do
-  drainVisitOnce live (\fn => whenJustST !(lookupST table fn) (\f =>
-    targetsST (graph f).nodes (ignore . pushWorklist live)))
-  map reverse $ foldListST (\out, fn => do
-    True <- isVisited live fn | False => pure out
-    pure (maybe out (\f => f :: out) !(lookupST table fn))) [] order
+reachableST : (a -> FnGraph) -> Bound Functions -> List FnId -> List FnId -> STMap FnId s a -> ST s (List a)
+reachableST graph cap seeds order table = do
+  res <- visitOnceCheckedST cap (filter (within cap) seeds) (\fn => case !(lookupST table fn) of
+    Nothing => pure []
+    Just f => do
+      ns <- newSTVec 4
+      targetsST (graph f).nodes (\callee => whenST (within cap callee) (ignore (pushSTVec ns callee)))
+      toListSTVec ns)
+  case res of
+    Left _ => pure []
+    Right live => map reverse $ foldListST (\out, fn => do
+      True <- memberVisited live fn | False => pure out
+      pure (maybe out (\f => f :: out) !(lookupST table fn))) [] order
 
 retire : (Demands, FnId -> Bool, UIRModule) -> UIRModule
 retire (owners, candidate, m) = runST (\s => do
-  live <- newVisitWorklist {s} m.nextFn
-  forEachST m.fns (\f => unlessST (candidate f.fnId && privateBoundary owners f.fnId) (ignore (pushWorklist live f.fnId)))
-  fs <- reachableST id (map (.fnId) m.fns) !(indexFnsST m) live
+  let seeds = map (.fnId) (filter (\f => not (candidate f.fnId && privateBoundary owners f.fnId)) m.fns)
+  fs <- reachableST {s} id m.nextFn seeds (map (.fnId) m.fns) !(indexFnsST m)
   pure ({fns := fs} m))
 
 export retireDetached : (Demands, FnId -> Bool, UIRModule) -> UIRModule

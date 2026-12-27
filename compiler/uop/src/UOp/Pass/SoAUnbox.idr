@@ -228,15 +228,22 @@ rewritePerColOpST rootCols xs getId emitOne rw = forEachST xs (\x => do
 pruneDeadPeeledConsST : Bound Definitions -> List UOpId -> FnGraph -> ST s FnGraph
 pruneDeadPeeledConsST _ [] fg = pure fg
 pruneDeadPeeledConsST nCap peeled fg0 = do
-  useCnt <- newSTIdTable nCap (the Nat 0); nodeTbl <- newSTNatMap nCap
-  candSet <- newSTBitSet nCap; dead <- newSTBitSet nCap; wl <- newVisitWorklist nCap
+  useCnt <- newSTIdTable nCap (the Nat 0)
+  nodeTbl <- newSTNatMap nCap
+  candSet <- newSTBitSet nCap
+  seeds <- newSTVec 8
   forEachST fg0.nodes (\nd => insertNatMap nodeTbl nd.nodeId nd >> forEachST nd.src (\u => modifyIdTable useCnt u S))
-  forEachST peeled (\u => setBitST candSet u >> whenST (!(map (fromMaybe 0) (readIdTable useCnt u)) == 0) (ignore (pushWorklist wl u)))
-  drainVisitOnce wl (\u => setBitST dead u >> whenJustST !(lookupNatMap nodeTbl u) (\nd =>
-    forEachST nd.src (\s => modifyIdTable useCnt s pred >>
-      whenST (!(map (fromMaybe 0) (readIdTable useCnt s)) == 0 && !(testBitST candSet s)) (ignore (pushWorklist wl s)))))
-  ns <- filterListST (map not . testBitST dead . (.nodeId)) fg0.nodes
-  rs <- mapListST (\rn => map (retainBindings rn) (filterListST (map not . testBitST dead) rn.stmts)) fg0.regions
+  forEachST peeled (\u => setBitST candSet u >> whenST (within nCap u && !(map (fromMaybe 0) (readIdTable useCnt u)) == 0) (ignore (pushSTVec seeds u)))
+  Right dead <- visitOnceCheckedST nCap !(toListSTVec seeds) (\u => case !(lookupNatMap nodeTbl u) of
+    Nothing => pure []
+    Just nd => do
+      next <- newSTVec 4
+      forEachST nd.src (\s => modifyIdTable useCnt s pred >>
+        whenST (within nCap s && !(map (fromMaybe 0) (readIdTable useCnt s)) == 0 && !(testBitST candSet s)) (ignore (pushSTVec next s)))
+      toListSTVec next)
+    | Left _ => pure fg0
+  ns <- filterListST (map not . memberVisited dead . (.nodeId)) fg0.nodes
+  rs <- mapListST (\rn => map (retainBindings rn) (filterListST (map not . memberVisited dead) rn.stmts)) fg0.regions
   pure ({ nodes := ns, regions := rs } fg0)
 
 applySoAPlanST : FnGraph -> STGraphIndex s -> SoAPlan -> ST s (Maybe (FnGraph, SoAStats, EditDeltas))
@@ -267,14 +274,6 @@ data Unboxed : {0 imports : RustRegistry} -> (0 input : VerifiedModule PhPostDef
 export
 unboxedModule : {0 m : VerifiedModule PhPostDefunc imports} -> Unboxed m -> UIRModule
 unboxedModule (ColumnsReady out _ _) = out
-
-export
-unboxedStats : {0 m : VerifiedModule PhPostDefunc imports} -> Unboxed m -> SoAStats
-unboxedStats (ColumnsReady _ stats _) = stats
-
-export
-unboxedDeltas : {0 m : VerifiedModule PhPostDefunc imports} -> Unboxed m -> EditDeltas
-unboxedDeltas (ColumnsReady _ _ deltas) = deltas
 
 -- Accumulate all valid SoA column splits from `f` into one final graph before
 -- emitting a single `offer` anchored at `f` (never overwriting/discarding a prior
