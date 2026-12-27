@@ -228,3 +228,69 @@ failing "Mismatch between"
 failing "Mismatch between"
   0 negTranspose2x2 : listGetAt (flatOffset [2, 2] [0, 1]) (buildFrom 0 2 (\r => buildFrom 0 2 (\c => [r * 10 + c]))) = Just 10
   negTranspose2x2 = Refl
+
+-- ---------------------------------------------------------------------------
+-- Proved-once operational laws for CAF memoization wrap and tail-to-call
+-- ---------------------------------------------------------------------------
+
+public export
+0 CafWrapSteps : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId, rId : UOpId) -> Type
+CafWrapSteps retTy oldRoot newRoot mId fId rId =
+  (prog : List FnGraph) -> (self : FnGraph) -> (h : Heap) ->
+  let mNd = (mkStmtNode mId (TMemo retTy) newRoot [] (InstMemoDelay True oldRoot)).node
+      fNd = (mkStmtNode fId retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
+      rNd = (mkTermNode rId newRoot [fId] InstReturn).node
+      memoAddr : Addr (Memos retTy)
+      memoAddr = At h.next
+      h1 : Heap
+      h1 = snd (allocMemo (Delayed self oldRoot []) h)
+      hForcing : Heap
+      hForcing = put memoAddr (Live 0 Forcing) h1
+  in ( next prog self mNd [] h = Done (Right (VMemo memoAddr, h1))
+     , next prog self fNd [(TMemo retTy ** VMemo memoAddr)] h1 =
+         Apart self oldRoot [] hForcing
+           (\v, h2 => orFault h2 (do
+             x <- found retTy (Leaving oldRoot) v
+             (_, cache) <- contents memoAddr h2
+             map (x,) (dupVal (retTy ** x) (cache (Forced x)))))
+     , (v : Val) -> next prog self rNd [v] h = Leaves (StopFault (FaultMisplaced OpReturn) h) (Give v) )
+
+export
+0 cafWrapSteps : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId, rId : UOpId) ->
+                 CafWrapSteps retTy oldRoot newRoot mId fId rId
+cafWrapSteps retTy oldRoot newRoot mId fId rId prog self h
+  with (decEqTy retTy retTy) proof ok
+  _ | No no = void (no Refl)
+  _ | Yes Refl = rewrite equalNatSelf h.next in rewrite ok in (Refl, Refl, \_ => Refl)
+
+failing "Mismatch between"
+  0 negCafWrapWrongRoot : (retTy : Ty) -> (r1, r2, newRoot : RegionId) -> (mId, fId, rId : UOpId) ->
+                          CafWrapSteps retTy r1 newRoot mId fId rId ->
+                          CafWrapSteps retTy r2 newRoot mId fId rId
+  negCafWrapWrongRoot _ _ _ _ _ _ _ law = law
+
+public export
+0 TailToCallSteps : (retTy : Ty) -> (rgnId : RegionId) -> (termId, callId : UOpId) ->
+                    (callee : FnId) -> (args : List UOpId) -> Type
+TailToCallSteps retTy rgnId termId callId callee args =
+  (prog : List FnGraph) -> (self, target : FnGraph) -> (vs : List Val) -> (h : Heap) ->
+  find (\f => f.fnId == callee) prog = Just target ->
+  let tailNd = (mkTermNode termId rgnId args (InstTailCall callee)).node
+      callNd = (mkStmtNode callId retTy rgnId args (InstCall callee) {result = Refl}).node
+      retNd  = (mkTermNode termId rgnId [callId] InstReturn).node
+  in ( next prog self tailNd vs h = Leaves (StopFault (FaultMisplaced OpTailCall) h) (Become target)
+     , next prog self callNd vs h = Apart target target.root vs h (\v, h1 => orFault h1 (map (, h1) (found retTy (Leaving target.root) v)))
+     , (v : Val) -> next prog self retNd [v] h = Leaves (StopFault (FaultMisplaced OpReturn) h) (Give v) )
+
+export
+0 tailToCallSteps : (retTy : Ty) -> (rgnId : RegionId) -> (termId, callId : UOpId) ->
+                    (callee : FnId) -> (args : List UOpId) ->
+                    TailToCallSteps retTy rgnId termId callId callee args
+tailToCallSteps _ _ _ _ _ _ _ _ _ _ _ hit = rewrite hit in (Refl, Refl, \_ => Refl)
+
+failing "Mismatch between"
+  0 negTailToCallWrongCallee : (retTy : Ty) -> (rgnId : RegionId) -> (termId, callId : UOpId) ->
+                               (c1, c2 : FnId) -> (args : List UOpId) ->
+                               TailToCallSteps retTy rgnId termId callId c1 args ->
+                               TailToCallSteps retTy rgnId termId callId c2 args
+  negTailToCallWrongCallee _ _ _ _ _ _ _ law = law

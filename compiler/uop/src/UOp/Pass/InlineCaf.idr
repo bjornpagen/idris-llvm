@@ -75,45 +75,6 @@ fnHasLocalImpure fg = anyList (\nd => case nd.instr of
     in e.io || e.exit || e.wait || e.crash || e.diverge || not (canEliminate e)
   _ => nodeMustKeep nd) fg.nodes
 
-wrapCaf : (fg : FnGraph) -> Edit Nothing PhPostArrays plain fg
-wrapCaf fg0 =
-  let (nodes2, extra, rgns2, capN) =
-        if anyList ((== OpTailCall) . (.op)) fg0.nodes
-          then runST (\s => do
-            nm <- loadNodeTblST {s} fg0.nodes
-            rm <- loadRgnTblST fg0.regions
-            kids <- buildChildRgnTblST True fg0.regions
-            sub <- collectSubtreeRegionsST (regionCapacity fg0) kids fg0.root
-            nextN <- newSTRef (definitionCapacity fg0)
-            added <- newSTVec 8
-            forEachST sub (\r => whenJustST !(lookupST rm r) (\rn =>
-              whenJustST !(lookupST nm rn.term) (\tn => case tn.instr of
-                InstTailCall fn => do
-                  cid <- allotST nextN
-                  ignore (pushSTVec added (mkStmtNode cid fg0.retTy r tn.src (InstCall fn) {result = Refl}).node)
-                  insertST nm tn.nodeId (mkTermNode tn.nodeId r [cid] InstReturn).node
-                  insertST rm r ({ stmts := rn.stmts ++ [cid] } rn)
-                _ => pure ())))
-            ns' <- mapListST (\n => lookupNatMapOr nm n.nodeId n) fg0.nodes
-            ex <- toListSTVec added
-            rs' <- mapListST (\rn => lookupNatMapOr rm rn.rgnId rn) fg0.regions
-            cap <- readSTRef nextN
-            pure (ns', ex, rs', cap))
-          else (fg0.nodes, [], fg0.regions, definitionCapacity fg0)
-      (newRoot, _) = allot (regionCapacity fg0)
-      (mId, a1) = allot capN
-      (fId, a2) = allot a1
-      (rId, _) = allot a2
-      mNd = (mkStmtNode mId (TMemo fg0.retTy) newRoot [] (InstMemoDelay True fg0.root)).node
-      fNd = (mkStmtNode fId fg0.retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
-      rNd = (mkTermNode rId newRoot [fId] InstReturn).node
-      rootRgn = MkRegionNode newRoot Nothing RgnFnBody [] [] [mId, fId] rId
-      rgs' = map (\rn => if rn.rgnId == fg0.root then { parent := Just newRoot, kind := RgnMemo } rn else rn) rgns2 ++ [rootRgn]
-      out = { root := newRoot, nodes := nodes2 ++ extra ++ [mNd, fNd, rNd], regions := rgs' } fg0
-  in case sameSignatureDec out fg0 of
-       Yes _ => offer out
-       No _  => keep
-
 export
 data Memoized : (0 hw : HwTarget) -> (0 cfg : OptNotesConfig) -> (0 input : UIRModule) -> Type where
   Cached : UIRModule -> Nat -> Memoized hw cfg input
@@ -180,5 +141,5 @@ memoizePureCafs {hw} src done linked =
              IsFalse no => Reuse no
        count <- newSTRef (the Nat 0)
        result <- sweep {stable = \f => factAt selected f.fnId = False} {task = \_ => ()}
-                  src Nothing PhPostArrays mod linked select (\f, _ => pure (wrapCaf f)) (\_ => modifySTRef count S)
+                  src Nothing PhPostArrays mod linked select (\f, _ => pure (wrapPureCaf f)) (\_ => modifySTRef count S)
        pure (Revised (Cached (output result) !(readSTRef count)) (evidence result)))

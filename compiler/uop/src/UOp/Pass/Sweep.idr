@@ -305,6 +305,10 @@ elemAppendLeft (There p) = There (elemAppendLeft p)
 elemAppendRight [] p = p
 elemAppendRight (_ :: xs) p = There (elemAppendRight xs p)
 
+0 elemMap : (f : a -> b) -> {0 x : a} -> {0 xs : List a} -> Elem x xs -> Elem (f x) (map f xs)
+elemMap _ Here = Here
+elemMap f (There p) = There (elemMap f p)
+
 0 compareEqRefl : (q, k : Nat) -> compare q k = EQ -> q = k
 compareEqRefl Z Z _ = Refl
 compareEqRefl (S q) (S k) eq = cong S (compareEqRefl q k eq)
@@ -778,6 +782,179 @@ pullExactFate (MkFnGraph fid fnm frt froot ns rs) tbl valid u (InFormal r rIn a 
     _ | Just target = resolvedTargetFate {before = MkFnGraph fid fnm frt froot ns rs} tbl valid.substTargetsDef u target sEq
 
 -- ---------------------------------------------------------------------------
+-- 5b. Pure CAF memoization wrap & tail-to-call specifications + checked issuer
+-- ---------------------------------------------------------------------------
+
+public export
+cafWrapNewRoot : FnGraph -> RegionId
+cafWrapNewRoot fg = fst (allot (regionCapacity fg))
+
+public export
+cafWrapMId : FnGraph -> UOpId
+cafWrapMId fg = fst (allot (definitionCapacity fg))
+
+public export
+cafWrapFId : FnGraph -> UOpId
+cafWrapFId fg = fst (allot (snd (allot (definitionCapacity fg))))
+
+public export
+cafWrapRId : FnGraph -> UOpId
+cafWrapRId fg = fst (allot (snd (allot (snd (allot (definitionCapacity fg))))))
+
+public export
+cafWrapMNd : FnGraph -> UOpNode
+cafWrapMNd fg = (mkStmtNode (cafWrapMId fg) (TMemo fg.retTy) (cafWrapNewRoot fg) [] (InstMemoDelay True fg.root)).node
+
+public export
+cafWrapFNd : FnGraph -> UOpNode
+cafWrapFNd fg = (mkStmtNode (cafWrapFId fg) fg.retTy (cafWrapNewRoot fg) [cafWrapMId fg] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
+
+public export
+cafWrapRNd : FnGraph -> UOpNode
+cafWrapRNd fg = (mkTermNode (cafWrapRId fg) (cafWrapNewRoot fg) [cafWrapFId fg] InstReturn).node
+
+public export
+cafWrapRgn : RegionId -> RegionId -> RegionNode -> RegionNode
+cafWrapRgn oldRoot newRoot rn =
+  if rn.rgnId == oldRoot then { parent := Just newRoot, kind := RgnMemo } rn else rn
+
+0 cafWrapRgnArgs : (oldRoot, newRoot : RegionId) -> (rn : RegionNode) ->
+                   (cafWrapRgn oldRoot newRoot rn).args = rn.args
+cafWrapRgnArgs oldRoot newRoot rn with (rn.rgnId == oldRoot)
+  _ | True  = Refl
+  _ | False = Refl
+
+public export
+cafWrapGraph : FnGraph -> FnGraph
+cafWrapGraph fg =
+  let newRoot = cafWrapNewRoot fg
+      mId = cafWrapMId fg
+      fId = cafWrapFId fg
+      rId = cafWrapRId fg
+      rootRgn = MkRegionNode newRoot Nothing RgnFnBody [] [] [mId, fId] rId
+      rgs' = map (cafWrapRgn fg.root newRoot) fg.regions ++ [rootRgn]
+  in MkFnGraph fg.fnId fg.fnName fg.retTy newRoot (fg.nodes ++ [cafWrapMNd fg, cafWrapFNd fg, cafWrapRNd fg]) rgs'
+
+0 cafWrapSameName : (fg : FnGraph) -> (cafWrapGraph fg).fnName = fg.fnName
+cafWrapSameName _ = Refl
+
+export
+0 cafWrapFate : (0 fg : FnGraph) -> (u : UOpId) -> DefIn fg u -> FateOut (cafWrapGraph fg)
+cafWrapFate fg u (InNode nd nIn eq) =
+  singleton (Survives (MkDefSite u (InNode nd (elemAppendLeft nIn) eq)))
+cafWrapFate fg u (InFormal r rIn a aIn eq) =
+  let 0 rIn' = elemAppendLeft (elemMap (cafWrapRgn fg.root (cafWrapNewRoot fg)) rIn)
+      0 aIn' = replace {p = Elem a} (sym (cafWrapRgnArgs fg.root (cafWrapNewRoot fg) r)) aIn
+  in singleton (Survives (MkDefSite u (InFormal (cafWrapRgn fg.root (cafWrapNewRoot fg) r) rIn' a aIn' eq)))
+
+export
+0 cafWrapIntros : (0 fg : FnGraph) -> List (DefSite (cafWrapGraph fg), IntroReason)
+cafWrapIntros fg =
+  [ (MkDefSite (cafWrapMId fg) (InNode (cafWrapMNd fg) (elemAppendRight fg.nodes Here) Refl), IntroRewrite)
+  , (MkDefSite (cafWrapFId fg) (InNode (cafWrapFNd fg) (elemAppendRight fg.nodes (There Here)) Refl), IntroRewrite)
+  , (MkDefSite (cafWrapRId fg) (InNode (cafWrapRNd fg) (elemAppendRight fg.nodes (There (There Here))) Refl), IntroRewrite) ]
+
+public export
+record TailCallEdit where
+  constructor MkTailCallEdit
+  rgnId  : RegionId
+  termId : UOpId
+  callee : FnId
+  callId : UOpId
+  args   : List UOpId
+
+public export
+tailToCallNode : Ty -> NatMap TailCallEdit -> UOpNode -> UOpNode
+tailToCallNode retTy byTerm nd = case nmLookup nd.nodeId.ordinal byTerm of
+  Just e  => (mkTermNode nd.nodeId e.rgnId [e.callId] InstReturn).node
+  Nothing => nd
+
+0 tailToCallNodeId : (retTy : Ty) -> (byTerm : NatMap TailCallEdit) -> (nd : UOpNode) ->
+                     (tailToCallNode retTy byTerm nd).nodeId = nd.nodeId
+tailToCallNodeId _ byTerm nd with (nmLookup nd.nodeId.ordinal byTerm)
+  _ | Just _  = Refl
+  _ | Nothing = Refl
+
+public export
+tailToCallRgn : NatMap TailCallEdit -> RegionNode -> RegionNode
+tailToCallRgn byRgn rn = case nmLookup rn.rgnId.ordinal byRgn of
+  Just e  => { stmts := rn.stmts ++ [e.callId] } rn
+  Nothing => rn
+
+0 tailToCallRgnArgs : (byRgn : NatMap TailCallEdit) -> (rn : RegionNode) ->
+                      (tailToCallRgn byRgn rn).args = rn.args
+tailToCallRgnArgs byRgn rn with (nmLookup rn.rgnId.ordinal byRgn)
+  _ | Just _  = Refl
+  _ | Nothing = Refl
+
+public export
+tailToCallAddedNode : Ty -> TailCallEdit -> UOpNode
+tailToCallAddedNode retTy e = (mkStmtNode e.callId retTy e.rgnId e.args (InstCall e.callee) {result = Refl}).node
+
+public export
+tailToCallAdded : Ty -> List TailCallEdit -> List UOpNode
+tailToCallAdded retTy = map (tailToCallAddedNode retTy)
+
+public export
+tailToCallGraph : NatMap TailCallEdit -> NatMap TailCallEdit -> List TailCallEdit -> FnGraph -> FnGraph
+tailToCallGraph byTerm byRgn edits fg =
+  MkFnGraph fg.fnId fg.fnName fg.retTy fg.root
+    (map (tailToCallNode fg.retTy byTerm) fg.nodes ++ tailToCallAdded fg.retTy edits)
+    (map (tailToCallRgn byRgn) fg.regions)
+
+0 tailToCallSameName : (byTerm, byRgn : NatMap TailCallEdit) -> (edits : List TailCallEdit) -> (fg : FnGraph) ->
+                       (tailToCallGraph byTerm byRgn edits fg).fnName = fg.fnName
+tailToCallSameName _ _ _ _ = Refl
+
+export
+0 tailToCallFate : (0 byTerm, byRgn : NatMap TailCallEdit) -> (0 edits : List TailCallEdit) -> (0 fg : FnGraph) ->
+                   (u : UOpId) -> DefIn fg u -> FateOut (tailToCallGraph byTerm byRgn edits fg)
+tailToCallFate byTerm byRgn edits fg u (InNode nd nIn eq) =
+  let 0 el' = elemAppendLeft (elemMap (tailToCallNode fg.retTy byTerm) nIn)
+      0 idEq = trans (tailToCallNodeId fg.retTy byTerm nd) eq
+  in singleton (Survives (MkDefSite u (InNode (tailToCallNode fg.retTy byTerm nd) el' idEq)))
+tailToCallFate byTerm byRgn edits fg u (InFormal r rIn a aIn eq) =
+  let 0 rIn' = elemMap (tailToCallRgn byRgn) rIn
+      0 aIn' = replace {p = Elem a} (sym (tailToCallRgnArgs byRgn r)) aIn
+  in singleton (Survives (MkDefSite u (InFormal (tailToCallRgn byRgn r) rIn' a aIn' eq)))
+
+0 tailToCallIntrosGo : (0 retTy : Ty) -> (0 base : List UOpNode) -> (0 es : List TailCallEdit) ->
+                       (0 full : List UOpNode) ->
+                       (0 sub : (nd : UOpNode) -> Elem nd (map (tailToCallAddedNode retTy) es) -> Elem nd full) ->
+                       (0 fg : FnGraph) -> (0 eqN : fg.nodes = base ++ full) ->
+                       List (DefSite fg, IntroReason)
+tailToCallIntrosGo _ _ [] _ _ _ _ = []
+tailToCallIntrosGo retTy base (e :: es) full sub fg eqN =
+  let nd = tailToCallAddedNode retTy e
+      0 el = replace {p = Elem nd} (sym eqN) (elemAppendRight base (sub nd Here))
+  in (MkDefSite e.callId (InNode nd el Refl), IntroRewrite)
+     :: tailToCallIntrosGo retTy base es full (\m, p => sub m (There p)) fg eqN
+
+export
+0 tailToCallIntros : (0 byTerm, byRgn : NatMap TailCallEdit) -> (0 edits : List TailCallEdit) -> (0 fg : FnGraph) ->
+                     List (DefSite (tailToCallGraph byTerm byRgn edits fg), IntroReason)
+tailToCallIntros byTerm byRgn edits fg =
+  tailToCallIntrosGo fg.retTy (map (tailToCallNode fg.retTy byTerm) fg.nodes) edits
+    (tailToCallAdded fg.retTy edits) (\_, p => p) (tailToCallGraph byTerm byRgn edits fg) Refl
+
+public export
+0 TailEditValid : NatMap TailCallEdit -> NatMap TailCallEdit -> FnGraph -> TailCallEdit -> Type
+TailEditValid byTerm byRgn before e =
+  ( nmLookup e.termId.ordinal byTerm = Just e
+  , nmLookup e.rgnId.ordinal byRgn = Just e
+  , Exists (\tn => (Elem tn before.nodes, tn.nodeId = e.termId, tn.home = e.rgnId,
+                    tn.instr = InstTailCall e.callee, tn.src = e.args)) )
+
+public export
+0 ValidTailCallEdits : NatMap TailCallEdit -> NatMap TailCallEdit -> List TailCallEdit -> FnGraph -> Type
+ValidTailCallEdits byTerm byRgn edits before = All (TailEditValid byTerm byRgn before) edits
+
+0 allTailLaws : (retTy : Ty) -> (edits : List TailCallEdit) ->
+                All (\e => TailToCallSteps retTy e.rgnId e.termId e.callId e.callee e.args) edits
+allTailLaws _ [] = []
+allTailLaws retTy (e :: es) = tailToCallSteps retTy e.rgnId e.termId e.callId e.callee e.args :: allTailLaws retTy es
+
+-- ---------------------------------------------------------------------------
 -- 5. Collapsed LocalPre + closed Rule algebra + live-intermediate chainEdit
 -- ---------------------------------------------------------------------------
 
@@ -825,6 +1002,23 @@ data Rule : (0 place : Maybe LayoutTable) -> (0 at : Phase) -> (0 plain : List N
              (0 shrinks : LT (countBuilds (pullApplyGraph tbl before)) (countBuilds before)) ->
              Rule Nothing PhPostDefunc plain before (pullApplyGraph tbl before)
                (GStep (cong (.fnId) sig) (pullApplySameName tbl before) (pullExactFate before tbl valid) [])
+  CafWrapStep : {0 before : FnGraph} ->
+                (0 sig : graphSignature (cafWrapGraph before) = graphSignature before) ->
+                (0 nullary : before.rootArgs = Just []) ->
+                (0 noTails : anyList ((== OpTailCall) . (.op)) before.nodes = False) ->
+                (0 law : CafWrapSteps before.retTy before.root (cafWrapNewRoot before)
+                                      (cafWrapMId before) (cafWrapFId before) (cafWrapRId before)) ->
+                Rule Nothing PhPostArrays plain before (cafWrapGraph before)
+                  (GStep (cong (.fnId) sig) (cafWrapSameName before) (cafWrapFate before) (cafWrapIntros before))
+  TailToCallStep : {0 before : FnGraph} -> {0 byTerm, byRgn : NatMap TailCallEdit} ->
+                   {0 edits : List TailCallEdit} ->
+                   (0 sig : graphSignature (tailToCallGraph byTerm byRgn edits before) = graphSignature before) ->
+                   (0 nonEmpty : NonEmpty edits) ->
+                   (0 valid : ValidTailCallEdits byTerm byRgn edits before) ->
+                   (0 laws : All (\e => TailToCallSteps before.retTy e.rgnId e.termId e.callId e.callee e.args) edits) ->
+                   Rule Nothing PhPostArrays plain before (tailToCallGraph byTerm byRgn edits before)
+                     (GStep (cong (.fnId) sig) (tailToCallSameName byTerm byRgn edits before)
+                            (tailToCallFate byTerm byRgn edits before) (tailToCallIntros byTerm byRgn edits before))
   RSemStep : (0 pre : LocalPre place) ->
              (0 sig : graphSignature after = graphSignature before) ->
              (0 sites : Group before after) ->
@@ -1410,6 +1604,162 @@ failing "Mismatch between"
          (GStep Refl Refl (pullExactFate Sweep.pull2x2Before Sweep.pull2x2Tbl valid) [])
   omittedStrictUseAfterRejected =
     PullStep Refl cands IsNonEmpty valid (allPullLaws [Sweep.pull2x2Cand]) (LTESucc LTEZero)
+
+-- ---------------------------------------------------------------------------
+-- 6b. Checked CAF memoization wrap & tail-to-call issuer + controls
+-- ---------------------------------------------------------------------------
+
+eqTailCallEdit : (a, b : TailCallEdit) -> Dec (a = b)
+eqTailCallEdit (MkTailCallEdit r1 t1 c1 k1 a1) (MkTailCallEdit r2 t2 c2 k2 a2) =
+  case decEq r1 r2 of
+    No bad => No (\case Refl => bad Refl)
+    Yes Refl => case decEq t1 t2 of
+      No bad => No (\case Refl => bad Refl)
+      Yes Refl => case decEq c1 c2 of
+        No bad => No (\case Refl => bad Refl)
+        Yes Refl => case decEq k1 k2 of
+          No bad => No (\case Refl => bad Refl)
+          Yes Refl => case decEq a1 a2 of
+            No bad => No (\case Refl => bad Refl)
+            Yes Refl => Yes Refl
+
+checkTailLookup : (tbl : NatMap TailCallEdit) -> (k : Nat) -> (e : TailCallEdit) ->
+                  Maybe (Subset () (\_ => nmLookup k tbl = Just e))
+checkTailLookup tbl k e with (nmLookup k tbl) proof eq
+  _ | Nothing => Nothing
+  _ | Just e' => case eqTailCallEdit e' e of
+    Yes Refl => Just (Element () eq)
+    No _     => Nothing
+
+checkTailNode : (e : TailCallEdit) -> (ns : List UOpNode) ->
+                Maybe (Subset () (\_ => Exists (\tn => (Elem tn ns, tn.nodeId = e.termId, tn.home = e.rgnId,
+                                                        tn.instr = InstTailCall e.callee, tn.src = e.args))))
+checkTailNode _ [] = Nothing
+checkTailNode e (tn :: rest) =
+  case (decEq tn.nodeId e.termId, decEq tn.home e.rgnId, decEq tn.src e.args) of
+    (Yes idEq, Yes hEq, Yes sEq) => case tn.instr of
+      InstTailCall fn => case decEq fn e.callee of
+        Yes fnEq => Just (Element () (Evidence tn (Here, idEq, hEq, cong InstTailCall fnEq, sEq)))
+        No _     => map (\(Element () (Evidence m (el, p))) => Element () (Evidence m (There el, p))) (checkTailNode e rest)
+      _ => map (\(Element () (Evidence m (el, p))) => Element () (Evidence m (There el, p))) (checkTailNode e rest)
+    _ => map (\(Element () (Evidence m (el, p))) => Element () (Evidence m (There el, p))) (checkTailNode e rest)
+
+checkValidTailEdits : (byTerm, byRgn : NatMap TailCallEdit) -> (edits : List TailCallEdit) -> (before : FnGraph) ->
+                      Maybe (Subset () (\_ => ValidTailCallEdits byTerm byRgn edits before))
+checkValidTailEdits byTerm byRgn edits before = checkAll0 (\e => do
+  Element () hT <- checkTailLookup byTerm e.termId.ordinal e
+  Element () hR <- checkTailLookup byRgn e.rgnId.ordinal e
+  Element () hN <- checkTailNode e before.nodes
+  pure (Element () (hT, hR, hN))) edits
+
+wrapNoTails : {0 plain : List Nat} -> (fg : FnGraph) ->
+              (0 noTails : anyList ((== OpTailCall) . (.op)) fg.nodes = False) ->
+              Edit Nothing PhPostArrays plain fg
+wrapNoTails fg noTails with (fg.rootArgs) proof rEq
+  _ | Just [] => case sameSignatureDec (cafWrapGraph fg) fg of
+    No _      => keep
+    Yes sigEq => Used (cafWrapGraph fg)
+                      (CafWrapStep sigEq rEq noTails
+                        (cafWrapSteps fg.retTy fg.root (cafWrapNewRoot fg) (cafWrapMId fg) (cafWrapFId fg) (cafWrapRId fg)))
+  _ | _ => keep
+
+export
+wrapPureCaf : {0 plain : List Nat} -> (fg : FnGraph) -> Edit Nothing PhPostArrays plain fg
+wrapPureCaf {plain} fg = case decideBool (anyList ((== OpTailCall) . (.op)) fg.nodes) of
+  IsFalse noTails => wrapNoTails fg noTails
+  IsTrue _ =>
+    let edits = runST (\s => do
+          nm <- loadNodeTblST {s} fg.nodes
+          rm <- loadRgnTblST fg.regions
+          kids <- buildChildRgnTblST True fg.regions
+          sub <- collectSubtreeRegionsST (regionCapacity fg) kids fg.root
+          nextN <- newSTRef (definitionCapacity fg)
+          acc <- newSTVec 8
+          forEachST sub (\r => whenJustST !(lookupST rm r) (\rn =>
+            whenJustST !(lookupST nm rn.term) (\tn => case tn.instr of
+              InstTailCall fn => do
+                cid <- allotST nextN
+                ignore (pushSTVec acc (MkTailCallEdit r tn.nodeId fn cid tn.src))
+              _ => pure ())))
+          toListSTVec acc)
+    in case edits of
+      [] => keep
+      (e :: es) =>
+        let allEdits = e :: es
+            byTerm = foldl (\m, ed => nmInsert ed.termId.ordinal ed m) NLeaf allEdits
+            byRgn = foldl (\m, ed => nmInsert ed.rgnId.ordinal ed m) NLeaf allEdits
+            fg1 = tailToCallGraph byTerm byRgn allEdits fg
+        in case checkValidTailEdits byTerm byRgn allEdits fg of
+          Nothing => keep
+          Just (Element () valid) => case sameSignatureDec fg1 fg of
+            No _ => keep
+            Yes sig1 => case decideBool (anyList ((== OpTailCall) . (.op)) fg1.nodes) of
+              IsTrue _ => keep
+              IsFalse noTails1 =>
+                let 0 r1 = TailToCallStep {plain} {before = fg} {byTerm} {byRgn} {edits = allEdits}
+                             sig1 IsNonEmpty valid (allTailLaws fg.retTy allEdits)
+                in chainEdit fg1 {eqG = Refl} r1 (wrapNoTails fg1 noTails1)
+
+-- Concrete positive & negative CAF-wrap controls
+cafDemoIds : (FnId, RegionId, UOpId)
+cafDemoIds = (fst (allot emptyBound), fst (allot emptyBound), fst (allot emptyBound))
+
+cafDemoNd : UOpNode
+cafDemoNd = (mkTermNode (Builtin.snd (Builtin.snd cafDemoIds)) (Builtin.fst (Builtin.snd cafDemoIds)) [] InstReturn).node
+
+cafDemoBefore : FnGraph
+cafDemoBefore =
+  MkFnGraph (Builtin.fst cafDemoIds) "caf_demo" TBool (Builtin.fst (Builtin.snd cafDemoIds))
+    [cafDemoNd]
+    [MkRegionNode (Builtin.fst (Builtin.snd cafDemoIds)) Nothing RgnFnBody [] [] [] (Builtin.snd (Builtin.snd cafDemoIds))]
+
+0 cafDemoEndpoints :
+  ( map Sweep.siteEndpoint (cafWrapFate Sweep.cafDemoBefore (Builtin.snd (Builtin.snd Sweep.cafDemoIds)) (InNode Sweep.cafDemoNd Here Refl)) =
+      singleton (KeptNode (Builtin.snd (Builtin.snd Sweep.cafDemoIds)))
+  , map (mapFst (map Sweep.siteEndpoint . singleton . Survives)) (cafWrapIntros Sweep.cafDemoBefore) =
+      [ (singleton (KeptNode (cafWrapMId Sweep.cafDemoBefore)), IntroRewrite)
+      , (singleton (KeptNode (cafWrapFId Sweep.cafDemoBefore)), IntroRewrite)
+      , (singleton (KeptNode (cafWrapRId Sweep.cafDemoBefore)), IntroRewrite) ] )
+cafDemoEndpoints = (Refl, Refl)
+
+failing "Mismatch between"
+  forgedCafWrongGraphRejected :
+    {0 plain : List Nat} ->
+    (0 sig : graphSignature Sweep.cafDemoBefore = graphSignature Sweep.cafDemoBefore) ->
+    Rule Nothing PhPostArrays plain Sweep.cafDemoBefore Sweep.cafDemoBefore
+      (GStep (cong (.fnId) sig) (cafWrapSameName Sweep.cafDemoBefore) (cafWrapFate Sweep.cafDemoBefore) (cafWrapIntros Sweep.cafDemoBefore))
+  forgedCafWrongGraphRejected sig =
+    CafWrapStep sig Refl Refl
+      (cafWrapSteps Sweep.cafDemoBefore.retTy Sweep.cafDemoBefore.root (cafWrapNewRoot Sweep.cafDemoBefore)
+                    (cafWrapMId Sweep.cafDemoBefore) (cafWrapFId Sweep.cafDemoBefore) (cafWrapRId Sweep.cafDemoBefore))
+
+failing "Mismatch between"
+  forgedCafNonNullaryRejected :
+    {0 plain : List Nat} ->
+    let argId = fst (allot emptyBound)
+        nonNullary = MkFnGraph (Builtin.fst Sweep.cafDemoIds) "caf_non_nullary" TBool (Builtin.fst (Builtin.snd Sweep.cafDemoIds))
+                       [Sweep.cafDemoNd]
+                       [MkRegionNode (Builtin.fst (Builtin.snd Sweep.cafDemoIds)) Nothing RgnFnBody [MkBlockArg argId TBool Borrow] [] [] (Builtin.snd (Builtin.snd Sweep.cafDemoIds))]
+    in (0 sig : graphSignature (cafWrapGraph nonNullary) = graphSignature nonNullary) ->
+       Rule Nothing PhPostArrays plain nonNullary (cafWrapGraph nonNullary)
+         (GStep (cong (.fnId) sig) (cafWrapSameName nonNullary) (cafWrapFate nonNullary) (cafWrapIntros nonNullary))
+  forgedCafNonNullaryRejected sig =
+    CafWrapStep sig Refl Refl
+      (cafWrapSteps _ _ _ _ _ _)
+
+failing "Mismatch between"
+  forgedCafWithTailCallRejected :
+    {0 plain : List Nat} ->
+    let tailNd = (mkTermNode (Builtin.snd (Builtin.snd Sweep.cafDemoIds)) (Builtin.fst (Builtin.snd Sweep.cafDemoIds)) [] (InstTailCall (Builtin.fst Sweep.cafDemoIds))).node
+        withTail = MkFnGraph (Builtin.fst Sweep.cafDemoIds) "caf_tail" TBool (Builtin.fst (Builtin.snd Sweep.cafDemoIds))
+                     [tailNd]
+                     [MkRegionNode (Builtin.fst (Builtin.snd Sweep.cafDemoIds)) Nothing RgnFnBody [] [] [] (Builtin.snd (Builtin.snd Sweep.cafDemoIds))]
+    in (0 sig : graphSignature (cafWrapGraph withTail) = graphSignature withTail) ->
+       Rule Nothing PhPostArrays plain withTail (cafWrapGraph withTail)
+         (GStep (cong (.fnId) sig) (cafWrapSameName withTail) (cafWrapFate withTail) (cafWrapIntros withTail))
+  forgedCafWithTailCallRejected sig =
+    CafWrapStep sig Refl Refl
+      (cafWrapSteps _ _ _ _ _ _)
 
 -- ---------------------------------------------------------------------------
 -- 7. Simultaneous caller + parameter rewrite algebra
