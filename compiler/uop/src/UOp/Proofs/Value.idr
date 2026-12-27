@@ -7,6 +7,7 @@ module UOp.Proofs.Value
 import Data.List.Elem
 import Data.List.Quantifiers
 import Data.Maybe
+import Data.Nat
 import Decidable.Equality
 import UOp.Bits
 import UOp.Op
@@ -711,10 +712,21 @@ memoDelayPhaseLaws = (Refl, Refl, Refl, Refl, \_ => Refl)
 
 public export
 0 immutableResultLaws :
-  let e1   = MkTypeEnv [MkSumMeta 0 [[TBool, TBool]] False]
-      e2   = MkTypeEnv [MkSumMeta 0 [[TBool, TBool]] False, MkSumMeta 99 [[TBuilder]] False]
-      eRec = MkTypeEnv [MkSumMeta 0 [[], [TInt W64 Signed, TSum 0]] False]
-      eMut = MkTypeEnv [MkSumMeta 0 [[TSum 1]] False, MkSumMeta 1 [[TIORef TBool]] False]
+  let e1    = MkTypeEnv [MkSumMeta 0 [[TBool, TBool]] False]
+      e2    = MkTypeEnv [MkSumMeta 0 [[TBool, TBool]] False, MkSumMeta 99 [[TBuilder]] False]
+      e2Bad = MkTypeEnv [MkSumMeta 0 [[TBool, TBool]] False, MkSumMeta 99 [[TIORef TBool]] False]
+      eRec  = MkTypeEnv [MkSumMeta 0 [[], [TInt W64 Signed, TSum 0]] False]
+      eMut  = MkTypeEnv [MkSumMeta 0 [[TSum 1]] False, MkSumMeta 1 [[TIORef TBool]] False]
+      eEve  = MkTypeEnv [MkSumMeta 0 [[], [TSum 1]] False, MkSumMeta 1 [[TSum 0]] False]
+      eCyc  = MkTypeEnv [MkSumMeta 0 [[TSum 1]] False, MkSumMeta 1 [[TSum 0, TIORef TBool]] False]
+      eBuf  = MkTypeEnv [MkSumMeta 0 [[TBuffer]] False]
+      eLArr = MkTypeEnv [MkSumMeta 0 [[TLArray 1 (TInt W64 Signed)]] False]
+      eIArr = MkTypeEnv [MkSumMeta 0 [[TIOArray TBool]] False]
+      eArr  = MkTypeEnv [MkSumMeta 0 [[TArray 1 (TInt W64 Signed)]] False]
+      eClos = MkTypeEnv [MkSumMeta 0 [[TClosure 0]] False]
+      eBld  = MkTypeEnv [MkSumMeta 0 [[TBuilder]] False]
+      eHole = MkTypeEnv [MkSumMeta 0 [[THolePtr TUnit]] False]
+      eTok  = MkTypeEnv [MkSumMeta 0 [[TReuseTok]] False]
   in (isImmutableResultTy e1 (TSum 0) = True,
       isImmutableResultTy e2 (TSum 0) = True,
       isImmutableResultTy eRec (TSum 0) = True,
@@ -728,8 +740,818 @@ public export
       isImmutableResultTy e1 (TLArray 1 (TInt W64 Signed)) = False,
       isImmutableResultTy e1 (TClosure 0) = False,
       isImmutableResultTy e1 (TFin 0) = False,
-      isImmutableResultTy e1 (TVec 0 (TInt W32 Signed)) = False)
-immutableResultLaws = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+      isImmutableResultTy e1 (TVec 0 (TInt W32 Signed)) = False,
+      isImmutableResultTy eEve (TSum 0) = True,
+      isImmutableResultTy eEve (TSum 1) = True,
+      isImmutableResultTy eEve (TProd [TSum 0, TSum 1]) = True,
+      isImmutableResultTy e1 (TProd [TSum 0, TSum 0]) = True,
+      isImmutableResultTy e2Bad (TProd [TSum 0, TSum 0]) = True,
+      isImmutableResultTy eCyc (TSum 0) = False,
+      isImmutableResultTy eCyc (TSum 1) = False,
+      isImmutableResultTy eBuf (TSum 0) = False,
+      isImmutableResultTy eLArr (TSum 0) = False,
+      isImmutableResultTy eIArr (TSum 0) = False,
+      isImmutableResultTy eArr (TSum 0) = False,
+      isImmutableResultTy eClos (TSum 0) = False,
+      isImmutableResultTy eBld (TSum 0) = False,
+      isImmutableResultTy eHole (TSum 0) = False,
+      isImmutableResultTy eTok (TSum 0) = False,
+      isImmutableResultTy e1 (TProd [TBool, TSum 42]) = False,
+      isImmutableResultTy e1 (TMemo (TSum 42)) = False)
+immutableResultLaws =
+  (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl,
+   Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl,
+   Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+
+-- Precomputed per-sum immutable table contract and equivalence with `isImmutableResultTy`
+
+0 elemConsHead : (x : Nat) -> (xs : List Nat) -> elem x (x :: xs) = True
+elemConsHead x xs = rewrite equalNatSelf x in Refl
+
+0 elemConsTail : (x, y : Nat) -> (xs : List Nat) -> elem x xs = True -> elem x (y :: xs) = True
+elemConsTail x y xs h with (x == y)
+  _ | True  = Refl
+  _ | False = h
+
+0 elemConsFalse : (x, y : Nat) -> (xs : List Nat) -> (x = y -> Void) -> elem x xs = False -> elem x (y :: xs) = False
+elemConsFalse x y xs neq h with (x == y) proof eq
+  _ | True  = absurd (neq (equalNatSound x y eq))
+  _ | False = h
+
+0 elemConsInv : (x, y : Nat) -> (xs : List Nat) -> elem x (y :: xs) = True -> Either (x = y) (elem x xs = True)
+elemConsInv x y xs h with (x == y) proof eq
+  _ | True  = Left (equalNatSound x y eq)
+  _ | False = Right h
+
+0 Subset : List Nat -> List Nat -> Type
+Subset xs ys = (x : Nat) -> elem x xs = True -> elem x ys = True
+
+0 subRefl : Subset xs xs
+subRefl _ h = h
+
+0 subTrans : Subset xs ys -> Subset ys zs -> Subset xs zs
+subTrans f g x h = g x (f x h)
+
+0 subCons : (x : Nat) -> Subset xs (x :: xs)
+subCons x y h = elemConsTail y x xs h
+
+0 countUnvisited : List SumMeta -> List Nat -> Nat
+countUnvisited []        _    = Z
+countUnvisited (s :: ss) seen =
+  if elem s.sumId seen then countUnvisited ss seen else S (countUnvisited ss seen)
+
+0 countUnvisitedNil : (ss : List SumMeta) -> countUnvisited ss Prelude.Nil = length ss
+countUnvisitedNil []        = Refl
+countUnvisitedNil (s :: ss) = cong S (countUnvisitedNil ss)
+
+0 countUnvisitedMono : (ss : List SumMeta) -> (a, b : List Nat) -> Subset a b ->
+                       LTE (countUnvisited ss b) (countUnvisited ss a)
+countUnvisitedMono []        _ _ _   = LTEZero
+countUnvisitedMono (s :: ss) a b sub with (elem s.sumId a) proof ea
+  _ | True  = rewrite sub s.sumId ea in countUnvisitedMono ss a b sub
+  _ | False with (elem s.sumId b)
+    _ | True  = lteSuccRight (countUnvisitedMono ss a b sub)
+    _ | False = LTESucc (countUnvisitedMono ss a b sub)
+
+0 countUnvisitedStrict : (ss : List SumMeta) -> (sid : Nat) -> (seen : List Nat) -> (sm : SumMeta) ->
+                         lookupSum sid ss = Just sm -> elem sid seen = False ->
+                         LTE (S (countUnvisited ss (sid :: seen))) (countUnvisited ss seen)
+countUnvisitedStrict []        _   _    _  lk _    = absurd lk
+countUnvisitedStrict (s :: ss) sid seen sm lk notS with (s.sumId == sid) proof eq
+  _ | True =
+    let sEq : s.sumId = sid
+        sEq = equalNatSound s.sumId sid eq
+    in rewrite sEq in
+       rewrite notS in
+       rewrite equalNatSelf sid in
+       LTESucc (countUnvisitedMono ss seen (sid :: seen) (subCons sid))
+  _ | False =
+    let ih = countUnvisitedStrict ss sid seen sm lk notS
+    in case decBool (elem s.sumId seen) of
+         Left yes =>
+           rewrite yes in
+           rewrite elemConsTail s.sumId sid seen yes in ih
+         Right no =>
+           let neq : (s.sumId = sid -> Void)
+               neq h = absurd (trans (sym eq) (rewrite h in equalNatSelf sid))
+           in rewrite no in
+              rewrite elemConsFalse s.sumId sid seen neq no in
+              LTESucc ih
+  where
+    decBool : (b : Bool) -> Either (b = True) (b = False)
+    decBool True  = Left Refl
+    decBool False = Right Refl
+
+0 lookupSumAppendJust : (sid : Nat) -> (xs, ys : List SumMeta) -> (sm : SumMeta) ->
+                        lookupSum sid xs = Just sm -> lookupSum sid (xs ++ ys) = Just sm
+lookupSumAppendJust _   []        _  _  lk = absurd lk
+lookupSumAppendJust sid (s :: ss) ys sm lk with (s.sumId == sid)
+  _ | True  = lk
+  _ | False = lookupSumAppendJust sid ss ys sm lk
+
+public export
+0 sumTableVisit : (Nat -> Bool) -> Nat -> () -> Maybe ()
+sumTableVisit okSum sid _ = if okSum sid then Just () else Nothing
+
+public export
+0 ClosedSumTable : Reachability -> TypeEnv -> (Nat -> Bool) -> Type
+ClosedSumTable k env okSum =
+  (sid : Nat) -> okSum sid = True ->
+  (sm : SumMeta ** (lookupSum sid env.sums = Just sm,
+                    inspectSum k (sumTableVisit okSum) sm () = Just ()))
+
+public export
+0 MaximalSumTable : Reachability -> TypeEnv -> (Nat -> Bool) -> Type
+MaximalSumTable k env okSum =
+  (cand : Nat -> Bool) -> ClosedSumTable k env cand ->
+  (sid : Nat) -> cand sid = True -> okSum sid = True
+
+0 bindJustInv : (m : Maybe a) -> (f : a -> Maybe b) -> (y : b) ->
+                (m >>= f) = Just y -> (x : a ** (m = Just x, f x = Just y))
+bindJustInv Nothing  _ _ h = absurd h
+bindJustInv (Just x) _ _ h = (x ** (Refl, h))
+
+0 justUnitEq : {0 u : ()} -> u = ()
+justUnitEq {u = ()} = Refl
+
+0 sumTableVisitJust : (p : Nat -> Bool) -> (sid : Nat) -> (u : ()) ->
+                      sumTableVisit p sid u = Just () -> p sid = True
+sumTableVisitJust p sid _ h with (p sid)
+  _ | True  = Refl
+  _ | False = absurd h
+
+0 sumTableVisitOfTrue : (p : Nat -> Bool) -> (sid : Nat) -> p sid = True ->
+                        sumTableVisit p sid () = Just ()
+sumTableVisitOfTrue p sid h = rewrite h in Refl
+
+mutual
+  0 inspectTyMono :
+    (k : Reachability) -> (p, q : Nat -> Bool) ->
+    ((sid : Nat) -> p sid = True -> q sid = True) ->
+    (t : Ty) -> inspectTy k (sumTableVisit p) t () = Just () ->
+    inspectTy k (sumTableVisit q) t () = Just ()
+  inspectTyMono k p q pq (TSum sid) h = sumTableVisitOfTrue q sid (pq sid (sumTableVisitJust p sid () h))
+  inspectTyMono k p q pq (TProd xs) h = inspectFieldsMono k p q pq xs h
+  inspectTyMono (FirstOrder SharedCall) _ _ _ (TArray _ _) h = absurd h
+  inspectTyMono (FirstOrder SharedCall) _ _ _ (TLArray _ _) h = absurd h
+  inspectTyMono ImmutableResult _ _ _ (TArray _ _) h = absurd h
+  inspectTyMono ImmutableResult _ _ _ (TLArray _ _) h = absurd h
+  inspectTyMono k p q pq (TArray _ t) h = inspectTyMono k p q pq t h
+  inspectTyMono PromisedCell _ _ _ (TLArray _ _) h = absurd h
+  inspectTyMono k p q pq (TLArray _ t) h = inspectTyMono k p q pq t h
+  inspectTyMono PromisedCell p q pq (TVec lanes t) h with (lanes > 0)
+    _ | True  = inspectTyMono PromisedCell p q pq t h
+    _ | False = absurd h
+  inspectTyMono ImmutableResult p q pq (TVec lanes t) h with (lanes > 0)
+    _ | True  = inspectTyMono ImmutableResult p q pq t h
+    _ | False = absurd h
+  inspectTyMono k p q pq (TVec _ t) h = inspectTyMono k p q pq t h
+  inspectTyMono (FirstOrder _) _ _ _ TBig _ = Refl
+  inspectTyMono (FirstOrder _) _ _ _ TStr _ = Refl
+  inspectTyMono (FirstOrder _) _ _ _ t h = h
+  inspectTyMono PromisedCell _ _ _ (TMemo _) h = absurd h
+  inspectTyMono k p q pq (TMemo t) h = inspectTyMono k p q pq t h
+  inspectTyMono PromisedCell _ _ _ (TFin _) h = h
+  inspectTyMono ImmutableResult _ _ _ (TFin _) h = h
+  inspectTyMono (Undeclared kn) p q pq (TIORef t) h = inspectTyMono (Undeclared kn) p q pq t h
+  inspectTyMono (Undeclared kn) p q pq (TIOArray t) h = inspectTyMono (Undeclared kn) p q pq t h
+  inspectTyMono (Undeclared kn) p q pq (THolePtr t) h = inspectTyMono (Undeclared kn) p q pq t h
+  inspectTyMono (Undeclared _) _ _ _ (TClosure _) h = h
+  inspectTyMono (Undeclared _) _ _ _ _ h = h
+  inspectTyMono _ _ _ _ (TClosure _) h = absurd h
+  inspectTyMono _ _ _ _ TBuilder h = absurd h
+  inspectTyMono _ _ _ _ TBuffer h = absurd h
+  inspectTyMono _ _ _ _ (TIORef _) h = absurd h
+  inspectTyMono _ _ _ _ (TIOArray _) h = absurd h
+  inspectTyMono _ _ _ _ (THolePtr _) h = absurd h
+  inspectTyMono _ _ _ _ TReuseTok h = absurd h
+  inspectTyMono _ _ _ _ _ _ = Refl
+
+  0 inspectFieldsMono :
+    (k : Reachability) -> (p, q : Nat -> Bool) ->
+    ((sid : Nat) -> p sid = True -> q sid = True) ->
+    (xs : List Ty) -> inspectFields k (sumTableVisit p) xs () = Just () ->
+    inspectFields k (sumTableVisit q) xs () = Just ()
+  inspectFieldsMono _ _ _ _ [] _ = Refl
+  inspectFieldsMono k p q pq (x :: xs) h =
+    let (u ** (hx, hxs)) = bindJustInv (inspectTy k (sumTableVisit p) x ()) (inspectFields k (sumTableVisit p) xs) () h
+        eqU : u = ()
+        eqU = justUnitEq
+        hx' : inspectTy k (sumTableVisit q) x () = Just ()
+        hx' = inspectTyMono k p q pq x (rewrite sym eqU in hx)
+    in rewrite hx' in inspectFieldsMono k p q pq xs (rewrite sym eqU in hxs)
+
+  0 inspectCtorsMono :
+    (k : Reachability) -> (p, q : Nat -> Bool) ->
+    ((sid : Nat) -> p sid = True -> q sid = True) ->
+    (cs : List (List Ty)) -> inspectCtors k (sumTableVisit p) cs () = Just () ->
+    inspectCtors k (sumTableVisit q) cs () = Just ()
+  inspectCtorsMono _ _ _ _ [] _ = Refl
+  inspectCtorsMono k p q pq (c :: cs) h =
+    let (u ** (hc, hcs)) = bindJustInv (inspectFields k (sumTableVisit p) c ()) (inspectCtors k (sumTableVisit p) cs) () h
+        eqU : u = ()
+        eqU = justUnitEq
+        hc' : inspectFields k (sumTableVisit q) c () = Just ()
+        hc' = inspectFieldsMono k p q pq c (rewrite sym eqU in hc)
+    in rewrite hc' in inspectCtorsMono k p q pq cs (rewrite sym eqU in hcs)
+
+  0 inspectSumMono :
+    (k : Reachability) -> (p, q : Nat -> Bool) ->
+    ((sid : Nat) -> p sid = True -> q sid = True) ->
+    (sm : SumMeta) -> inspectSum k (sumTableVisit p) sm () = Just () ->
+    inspectSum k (sumTableVisit q) sm () = Just ()
+  inspectSumMono PromisedCell p q pq sm h with (sm.hasInPlacePromise)
+    _ | True  = absurd h
+    _ | False = inspectCtorsMono PromisedCell p q pq sm.ctors h
+  inspectSumMono k p q pq sm h = inspectCtorsMono k p q pq sm.ctors h
+
+mutual
+  0 inspectTySimOk :
+    (k : Reachability) -> (okSum : Nat -> Bool) ->
+    {0 a : Type} -> {0 Inv : a -> Type} -> (v : Nat -> a -> Maybe a) ->
+    ((sid : Nat) -> (acc : a) -> Inv acc -> okSum sid = True ->
+     (acc' : a ** (v sid acc = Just acc', Inv acc'))) ->
+    (t : Ty) -> inspectTy k (sumTableVisit okSum) t () = Just () ->
+    (acc : a) -> Inv acc -> (acc' : a ** (inspectTy k v t acc = Just acc', Inv acc'))
+  inspectTySimOk _ okSum _ step (TSum sid) h acc inv =
+    step sid acc inv (sumTableVisitJust okSum sid () h)
+  inspectTySimOk k okSum v step (TProd xs) h acc inv =
+    inspectFieldsSimOk k okSum v step xs h acc inv
+  inspectTySimOk (FirstOrder SharedCall) _ _ _ (TArray _ _) h _ _ = absurd h
+  inspectTySimOk (FirstOrder SharedCall) _ _ _ (TLArray _ _) h _ _ = absurd h
+  inspectTySimOk ImmutableResult _ _ _ (TArray _ _) h _ _ = absurd h
+  inspectTySimOk ImmutableResult _ _ _ (TLArray _ _) h _ _ = absurd h
+  inspectTySimOk k okSum v step (TArray _ t) h acc inv =
+    inspectTySimOk k okSum v step t h acc inv
+  inspectTySimOk PromisedCell _ _ _ (TLArray _ _) h _ _ = absurd h
+  inspectTySimOk k okSum v step (TLArray _ t) h acc inv =
+    inspectTySimOk k okSum v step t h acc inv
+  inspectTySimOk PromisedCell okSum v step (TVec lanes t) h acc inv with (lanes > 0)
+    _ | True  = inspectTySimOk PromisedCell okSum v step t h acc inv
+    _ | False = absurd h
+  inspectTySimOk ImmutableResult okSum v step (TVec lanes t) h acc inv with (lanes > 0)
+    _ | True  = inspectTySimOk ImmutableResult okSum v step t h acc inv
+    _ | False = absurd h
+  inspectTySimOk k okSum v step (TVec _ t) h acc inv =
+    inspectTySimOk k okSum v step t h acc inv
+  inspectTySimOk (FirstOrder _) _ _ _ TBig _ acc inv = (acc ** (Refl, inv))
+  inspectTySimOk (FirstOrder _) _ _ _ TStr _ acc inv = (acc ** (Refl, inv))
+  inspectTySimOk (FirstOrder _) _ _ _ t h acc inv with (isManagedTy t)
+    _ | True  = absurd h
+    _ | False = (acc ** (Refl, inv))
+  inspectTySimOk PromisedCell _ _ _ (TMemo _) h _ _ = absurd h
+  inspectTySimOk k okSum v step (TMemo t) h acc inv =
+    inspectTySimOk k okSum v step t h acc inv
+  inspectTySimOk PromisedCell _ _ _ (TFin b) h acc inv with (isValidFinBound b)
+    _ | True  = (acc ** (Refl, inv))
+    _ | False = absurd h
+  inspectTySimOk ImmutableResult _ _ _ (TFin b) h acc inv with (isValidFinBound b)
+    _ | True  = (acc ** (Refl, inv))
+    _ | False = absurd h
+  inspectTySimOk (Undeclared kn) okSum v step (TIORef t) h acc inv =
+    inspectTySimOk (Undeclared kn) okSum v step t h acc inv
+  inspectTySimOk (Undeclared kn) okSum v step (TIOArray t) h acc inv =
+    inspectTySimOk (Undeclared kn) okSum v step t h acc inv
+  inspectTySimOk (Undeclared kn) okSum v step (THolePtr t) h acc inv =
+    inspectTySimOk (Undeclared kn) okSum v step t h acc inv
+  inspectTySimOk (Undeclared kn) _ _ _ (TClosure cid) h acc inv with (kn cid)
+    _ | True  = (acc ** (Refl, inv))
+    _ | False = absurd h
+  inspectTySimOk (Undeclared _) _ _ _ _ _ acc inv = (acc ** (Refl, inv))
+  inspectTySimOk _ _ _ _ (TClosure _) h _ _ = absurd h
+  inspectTySimOk _ _ _ _ TBuilder h _ _ = absurd h
+  inspectTySimOk _ _ _ _ TBuffer h _ _ = absurd h
+  inspectTySimOk _ _ _ _ (TIORef _) h _ _ = absurd h
+  inspectTySimOk _ _ _ _ (TIOArray _) h _ _ = absurd h
+  inspectTySimOk _ _ _ _ (THolePtr _) h _ _ = absurd h
+  inspectTySimOk _ _ _ _ TReuseTok h _ _ = absurd h
+  inspectTySimOk _ _ _ _ _ _ acc inv = (acc ** (Refl, inv))
+
+  0 inspectFieldsSimOk :
+    (k : Reachability) -> (okSum : Nat -> Bool) ->
+    {0 a : Type} -> {0 Inv : a -> Type} -> (v : Nat -> a -> Maybe a) ->
+    ((sid : Nat) -> (acc : a) -> Inv acc -> okSum sid = True ->
+     (acc' : a ** (v sid acc = Just acc', Inv acc'))) ->
+    (xs : List Ty) -> inspectFields k (sumTableVisit okSum) xs () = Just () ->
+    (acc : a) -> Inv acc -> (acc' : a ** (inspectFields k v xs acc = Just acc', Inv acc'))
+  inspectFieldsSimOk _ _ _ _ [] _ acc inv = (acc ** (Refl, inv))
+  inspectFieldsSimOk k okSum v step (x :: xs) h acc inv =
+    let (u ** (hx, hxs)) = bindJustInv (inspectTy k (sumTableVisit okSum) x ()) (inspectFields k (sumTableVisit okSum) xs) () h
+        eqU : u = ()
+        eqU = justUnitEq
+        (mid ** (hvx, invM)) = inspectTySimOk k okSum v step x (rewrite sym eqU in hx) acc inv
+        (out ** (hvxs, invO)) = inspectFieldsSimOk k okSum v step xs (rewrite sym eqU in hxs) mid invM
+    in (out ** (rewrite hvx in hvxs, invO))
+
+  0 inspectCtorsSimOk :
+    (k : Reachability) -> (okSum : Nat -> Bool) ->
+    {0 a : Type} -> {0 Inv : a -> Type} -> (v : Nat -> a -> Maybe a) ->
+    ((sid : Nat) -> (acc : a) -> Inv acc -> okSum sid = True ->
+     (acc' : a ** (v sid acc = Just acc', Inv acc'))) ->
+    (cs : List (List Ty)) -> inspectCtors k (sumTableVisit okSum) cs () = Just () ->
+    (acc : a) -> Inv acc -> (acc' : a ** (inspectCtors k v cs acc = Just acc', Inv acc'))
+  inspectCtorsSimOk _ _ _ _ [] _ acc inv = (acc ** (Refl, inv))
+  inspectCtorsSimOk k okSum v step (c :: cs) h acc inv =
+    let (u ** (hc, hcs)) = bindJustInv (inspectFields k (sumTableVisit okSum) c ()) (inspectCtors k (sumTableVisit okSum) cs) () h
+        eqU : u = ()
+        eqU = justUnitEq
+        (mid ** (hvc, invM)) = inspectFieldsSimOk k okSum v step c (rewrite sym eqU in hc) acc inv
+        (out ** (hvcs, invO)) = inspectCtorsSimOk k okSum v step cs (rewrite sym eqU in hcs) mid invM
+    in (out ** (rewrite hvc in hvcs, invO))
+
+  0 inspectSumSimOk :
+    (k : Reachability) -> (okSum : Nat -> Bool) ->
+    {0 a : Type} -> {0 Inv : a -> Type} -> (v : Nat -> a -> Maybe a) ->
+    ((sid : Nat) -> (acc : a) -> Inv acc -> okSum sid = True ->
+     (acc' : a ** (v sid acc = Just acc', Inv acc'))) ->
+    (sm : SumMeta) -> inspectSum k (sumTableVisit okSum) sm () = Just () ->
+    (acc : a) -> Inv acc -> (acc' : a ** (inspectSum k v sm acc = Just acc', Inv acc'))
+  inspectSumSimOk PromisedCell okSum v step sm h acc inv with (sm.hasInPlacePromise)
+    _ | True  = absurd h
+    _ | False = inspectCtorsSimOk PromisedCell okSum v step sm.ctors h acc inv
+  inspectSumSimOk k okSum v step sm h acc inv =
+    inspectCtorsSimOk k okSum v step sm.ctors h acc inv
+
+0 ValidStep : Reachability -> TypeEnv -> List Nat -> List Nat -> Type
+ValidStep k env seen out =
+  (Subset seen out,
+   (u : Nat) -> elem u out = True -> elem u seen = False ->
+   (sm : SumMeta ** (lookupSum u env.sums = Just sm,
+                     inspectSum k (sumTableVisit (\x => elem x out)) sm () = Just ())))
+
+0 validStepRefl : ValidStep k env seen seen
+validStepRefl = (subRefl, \_, yin, yout => absurd (trans (sym yin) yout))
+
+0 validStepTrans : ValidStep k env a b -> ValidStep k env b c -> ValidStep k env a c
+validStepTrans (subAB, clAB) (subBC, clBC) =
+  (subTrans subAB subBC,
+   \u, uc, notA =>
+     case decBoolEq (elem u b) of
+       Left ub =>
+         let (sm ** (lk, ins)) = clAB u ub notA
+         in (sm ** (lk, inspectSumMono k (\x => elem x b) (\x => elem x c) subBC sm ins))
+       Right notB => clBC u uc notB)
+  where
+    decBoolEq : (x : Bool) -> Either (x = True) (x = False)
+    decBoolEq True  = Left Refl
+    decBoolEq False = Right Refl
+
+mutual
+  0 inspectTyVisitStep :
+    (k : Reachability) -> (env : TypeEnv) ->
+    (v : Nat -> List Nat -> Maybe (List Nat)) ->
+    ((sid : Nat) -> (s, s' : List Nat) -> v sid s = Just s' -> (ValidStep k env s s', elem sid s' = True)) ->
+    (t : Ty) -> (seen, out : List Nat) ->
+    inspectTy k v t seen = Just out ->
+    (ValidStep k env seen out, inspectTy k (sumTableVisit (\x => elem x out)) t () = Just ())
+  inspectTyVisitStep _ _ _ vLaw (TSum sid) seen out h =
+    let (vs, el) = vLaw sid seen out h
+    in (vs, sumTableVisitOfTrue (\x => elem x out) sid el)
+  inspectTyVisitStep k env v vLaw (TProd xs) seen out h =
+    inspectFieldsVisitStep k env v vLaw xs seen out h
+  inspectTyVisitStep (FirstOrder SharedCall) _ _ _ (TArray _ _) _ _ h = absurd h
+  inspectTyVisitStep (FirstOrder SharedCall) _ _ _ (TLArray _ _) _ _ h = absurd h
+  inspectTyVisitStep ImmutableResult _ _ _ (TArray _ _) _ _ h = absurd h
+  inspectTyVisitStep ImmutableResult _ _ _ (TLArray _ _) _ _ h = absurd h
+  inspectTyVisitStep k env v vLaw (TArray _ t) seen out h =
+    inspectTyVisitStep k env v vLaw t seen out h
+  inspectTyVisitStep PromisedCell _ _ _ (TLArray _ _) _ _ h = absurd h
+  inspectTyVisitStep k env v vLaw (TLArray _ t) seen out h =
+    inspectTyVisitStep k env v vLaw t seen out h
+  inspectTyVisitStep PromisedCell env v vLaw (TVec lanes t) seen out h with (lanes > 0)
+    _ | True  = inspectTyVisitStep PromisedCell env v vLaw t seen out h
+    _ | False = absurd h
+  inspectTyVisitStep ImmutableResult env v vLaw (TVec lanes t) seen out h with (lanes > 0)
+    _ | True  = inspectTyVisitStep ImmutableResult env v vLaw t seen out h
+    _ | False = absurd h
+  inspectTyVisitStep k env v vLaw (TVec _ t) seen out h =
+    inspectTyVisitStep k env v vLaw t seen out h
+  inspectTyVisitStep (FirstOrder _) _ _ _ TBig seen out h =
+    case h of Refl => (validStepRefl, Refl)
+  inspectTyVisitStep (FirstOrder _) _ _ _ TStr seen out h =
+    case h of Refl => (validStepRefl, Refl)
+  inspectTyVisitStep (FirstOrder _) _ _ _ t seen out h with (isManagedTy t)
+    _ | True  = absurd h
+    _ | False = case h of Refl => (validStepRefl, Refl)
+  inspectTyVisitStep PromisedCell _ _ _ (TMemo _) _ _ h = absurd h
+  inspectTyVisitStep k env v vLaw (TMemo t) seen out h =
+    inspectTyVisitStep k env v vLaw t seen out h
+  inspectTyVisitStep PromisedCell _ _ _ (TFin b) seen out h with (isValidFinBound b)
+    _ | True  = case h of Refl => (validStepRefl, Refl)
+    _ | False = absurd h
+  inspectTyVisitStep ImmutableResult _ _ _ (TFin b) seen out h with (isValidFinBound b)
+    _ | True  = case h of Refl => (validStepRefl, Refl)
+    _ | False = absurd h
+  inspectTyVisitStep (Undeclared kn) env v vLaw (TIORef t) seen out h =
+    inspectTyVisitStep (Undeclared kn) env v vLaw t seen out h
+  inspectTyVisitStep (Undeclared kn) env v vLaw (TIOArray t) seen out h =
+    inspectTyVisitStep (Undeclared kn) env v vLaw t seen out h
+  inspectTyVisitStep (Undeclared kn) env v vLaw (THolePtr t) seen out h =
+    inspectTyVisitStep (Undeclared kn) env v vLaw t seen out h
+  inspectTyVisitStep (Undeclared kn) _ _ _ (TClosure cid) seen out h with (kn cid)
+    _ | True  = case h of Refl => (validStepRefl, Refl)
+    _ | False = absurd h
+  inspectTyVisitStep (Undeclared _) _ _ _ _ seen out h =
+    case h of Refl => (validStepRefl, Refl)
+  inspectTyVisitStep _ _ _ _ (TClosure _) _ _ h = absurd h
+  inspectTyVisitStep _ _ _ _ TBuilder _ _ h = absurd h
+  inspectTyVisitStep _ _ _ _ TBuffer _ _ h = absurd h
+  inspectTyVisitStep _ _ _ _ (TIORef _) _ _ h = absurd h
+  inspectTyVisitStep _ _ _ _ (TIOArray _) _ _ h = absurd h
+  inspectTyVisitStep _ _ _ _ (THolePtr _) _ _ h = absurd h
+  inspectTyVisitStep _ _ _ _ TReuseTok _ _ h = absurd h
+  inspectTyVisitStep _ _ _ _ _ seen out h =
+    case h of Refl => (validStepRefl, Refl)
+
+  0 inspectFieldsVisitStep :
+    (k : Reachability) -> (env : TypeEnv) ->
+    (v : Nat -> List Nat -> Maybe (List Nat)) ->
+    ((sid : Nat) -> (s, s' : List Nat) -> v sid s = Just s' -> (ValidStep k env s s', elem sid s' = True)) ->
+    (xs : List Ty) -> (seen, out : List Nat) ->
+    inspectFields k v xs seen = Just out ->
+    (ValidStep k env seen out, inspectFields k (sumTableVisit (\x => elem x out)) xs () = Just ())
+  inspectFieldsVisitStep _ _ _ _ [] seen out h =
+    case h of Refl => (validStepRefl, Refl)
+  inspectFieldsVisitStep k env v vLaw (x :: xs) seen out h =
+    let (mid ** (hx, hxs)) = bindJustInv (inspectTy k v x seen) (inspectFields k v xs) out h
+        (vs1, okX) = inspectTyVisitStep k env v vLaw x seen mid hx
+        (vs2, okXs) = inspectFieldsVisitStep k env v vLaw xs mid out hxs
+        okX' = inspectTyMono k (\z => elem z mid) (\z => elem z out) (fst vs2) x okX
+    in (validStepTrans vs1 vs2, rewrite okX' in okXs)
+
+  0 inspectCtorsVisitStep :
+    (k : Reachability) -> (env : TypeEnv) ->
+    (v : Nat -> List Nat -> Maybe (List Nat)) ->
+    ((sid : Nat) -> (s, s' : List Nat) -> v sid s = Just s' -> (ValidStep k env s s', elem sid s' = True)) ->
+    (cs : List (List Ty)) -> (seen, out : List Nat) ->
+    inspectCtors k v cs seen = Just out ->
+    (ValidStep k env seen out, inspectCtors k (sumTableVisit (\x => elem x out)) cs () = Just ())
+  inspectCtorsVisitStep _ _ _ _ [] seen out h =
+    case h of Refl => (validStepRefl, Refl)
+  inspectCtorsVisitStep k env v vLaw (c :: cs) seen out h =
+    let (mid ** (hc, hcs)) = bindJustInv (inspectFields k v c seen) (inspectCtors k v cs) out h
+        (vs1, okC) = inspectFieldsVisitStep k env v vLaw c seen mid hc
+        (vs2, okCs) = inspectCtorsVisitStep k env v vLaw cs mid out hcs
+        okC' = inspectFieldsMono k (\z => elem z mid) (\z => elem z out) (fst vs2) c okC
+    in (validStepTrans vs1 vs2, rewrite okC' in okCs)
+
+  0 inspectSumVisitStep :
+    (k : Reachability) -> (env : TypeEnv) ->
+    (v : Nat -> List Nat -> Maybe (List Nat)) ->
+    ((sid : Nat) -> (s, s' : List Nat) -> v sid s = Just s' -> (ValidStep k env s s', elem sid s' = True)) ->
+    (sm : SumMeta) -> (seen, out : List Nat) ->
+    inspectSum k v sm seen = Just out ->
+    (ValidStep k env seen out, inspectSum k (sumTableVisit (\x => elem x out)) sm () = Just ())
+  inspectSumVisitStep PromisedCell env v vLaw sm seen out h with (sm.hasInPlacePromise)
+    _ | True  = absurd h
+    _ | False = inspectCtorsVisitStep PromisedCell env v vLaw sm.ctors seen out h
+  inspectSumVisitStep k env v vLaw sm seen out h =
+    inspectCtorsVisitStep k env v vLaw sm.ctors seen out h
+
+0 visitSumSound :
+  (k : Reachability) -> (env : TypeEnv) -> (fuel : List SumMeta) ->
+  (sid : Nat) -> (seen, out : List Nat) ->
+  visitSum k env fuel sid seen = Just out ->
+  (ValidStep k env seen out, elem sid out = True)
+visitSumSound _ _ [] sid seen out h with (elem sid seen) proof el
+  _ | True  = case h of Refl => (validStepRefl, el)
+  _ | False = absurd h
+visitSumSound k env (_ :: rest) sid seen out h with (elem sid seen) proof el
+  _ | True  = case h of Refl => (validStepRefl, el)
+  _ | False =
+    let (sm ** (lk, ins)) = bindJustInv (lookupSum sid env.sums) (\sm => inspectSum k (visitSum k env rest) sm (sid :: seen)) out h
+        ((subOut, clOut), okSm) = inspectSumVisitStep k env (visitSum k env rest) (visitSumSound k env rest) sm (sid :: seen) out ins
+        elOut = subOut sid (elemConsHead sid seen)
+        subSeenOut = subTrans (subCons sid) subOut
+        clSeenOut : (u : Nat) -> elem u out = True -> elem u seen = False ->
+                    (sm' : SumMeta ** (lookupSum u env.sums = Just sm', inspectSum k (sumTableVisit (\x => elem x out)) sm' () = Just ()))
+        clSeenOut u uIn uNotSeen with (u == sid) proof uEq
+          _ | True =
+            let eqS : u = sid
+                eqS = equalNatSound u sid uEq
+            in (sm ** (rewrite eqS in lk, okSm))
+          _ | False =
+            let notIn : elem u (sid :: seen) = False
+                notIn = rewrite uEq in uNotSeen
+            in clOut u uIn notIn
+    in ((subSeenOut, clSeenOut), elOut)
+
+0 visitSumComplete :
+  (k : Reachability) -> (env : TypeEnv) -> (okSum : Nat -> Bool) ->
+  ClosedSumTable k env okSum ->
+  (fuel : List SumMeta) -> (sid : Nat) -> (seen : List Nat) ->
+  LTE (countUnvisited env.sums seen) (length fuel) ->
+  okSum sid = True ->
+  (out : List Nat ** (visitSum k env fuel sid seen = Just out, Subset seen out))
+visitSumComplete k env okSum cl [] sid seen bud okSid with (elem sid seen) proof el
+  _ | True  = (seen ** (Refl, subRefl))
+  _ | False =
+    let (sm ** (lk, _)) = cl sid okSid
+        lt = countUnvisitedStrict env.sums sid seen sm lk el
+    in absurd (lteTransitive lt bud)
+visitSumComplete k env okSum cl (_ :: rest) sid seen bud okSid with (elem sid seen) proof el
+  _ | True  = (seen ** (Refl, subRefl))
+  _ | False =
+    let (sm ** (lk, okSm)) = cl sid okSid
+        lt = countUnvisitedStrict env.sums sid seen sm lk el
+        bud' = fromLteSucc (lteTransitive lt bud)
+        Inv : List Nat -> Type
+        Inv s = (Subset (sid :: seen) s, LTE (countUnvisited env.sums s) (length rest))
+        step : (u : Nat) -> (s : List Nat) -> Inv s -> okSum u = True ->
+               (s' : List Nat ** (visitSum k env rest u s = Just s', Inv s'))
+        step u s (subS, budS) okU =
+          let (s' ** (hv, subSS')) = visitSumComplete k env okSum cl rest u s budS okU
+          in (s' ** (hv, (subTrans subS subSS', lteTransitive (countUnvisitedMono env.sums s s' subSS') budS)))
+        (out ** (hIns, (subOut, _))) = inspectSumSimOk k okSum (visitSum k env rest) step sm okSm (sid :: seen) (subRefl, bud')
+    in (out ** (rewrite lk in hIns, subTrans (subCons sid) subOut))
+
+0 inspectTyVisitClosed :
+  (k : Reachability) -> (env : TypeEnv) -> (fuel : List SumMeta) ->
+  (t : Ty) -> (final : List Nat) ->
+  inspectTy k (visitSum k env fuel) t Prelude.Nil = Just final ->
+  (ClosedSumTable k env (\x => elem x final), inspectTy k (sumTableVisit (\x => elem x final)) t () = Just ())
+inspectTyVisitClosed k env fuel t final h =
+  let ((_, cl), okT) = inspectTyVisitStep k env (visitSum k env fuel) (visitSumSound k env fuel) t Prelude.Nil final h
+  in (\u, uIn => cl u uIn Refl, okT)
+
+0 closedTableImpliesImmutable :
+  (env : TypeEnv) -> (okSum : Nat -> Bool) ->
+  ClosedSumTable ImmutableResult env okSum ->
+  (t : Ty) -> inspectTy ImmutableResult (sumTableVisit okSum) t () = Just () ->
+  isImmutableResultTy env t = True
+closedTableImpliesImmutable env okSum cl t okT =
+  let step : (sid : Nat) -> (s : List Nat) ->
+             LTE (countUnvisited env.sums s) (length env.sums) -> okSum sid = True ->
+             (s' : List Nat ** (visitSum ImmutableResult env env.sums sid s = Just s',
+                                LTE (countUnvisited env.sums s') (length env.sums)))
+      step sid s bud okSid =
+        let (s' ** (hv, sub)) = visitSumComplete ImmutableResult env okSum cl env.sums sid s bud okSid
+        in (s' ** (hv, lteTransitive (countUnvisitedMono env.sums s s' sub) bud))
+      init : LTE (countUnvisited env.sums Prelude.Nil) (length env.sums)
+      init = rewrite countUnvisitedNil env.sums in reflexive
+      (out ** (hOut, _)) = inspectTySimOk ImmutableResult okSum (visitSum ImmutableResult env env.sums) step t okT Prelude.Nil init
+  in rewrite hOut in Refl
+
+public export
+0 immutableTableExact :
+  (env : TypeEnv) -> (okSum : Nat -> Bool) ->
+  ClosedSumTable ImmutableResult env okSum ->
+  MaximalSumTable ImmutableResult env okSum ->
+  (t : Ty) ->
+  isJust (inspectTy ImmutableResult (sumTableVisit okSum) t ()) = isImmutableResultTy env t
+immutableTableExact env okSum cl mx t with (inspectTy ImmutableResult (sumTableVisit okSum) t ()) proof ht
+  _ | Just () with (inspectTy ImmutableResult (visitSum ImmutableResult env env.sums) t Prelude.Nil) proof hv
+    _ | Just _  = Refl
+    _ | Nothing =
+      let eq = closedTableImpliesImmutable env okSum cl t ht
+      in absurd (rewrite hv in eq)
+  _ | Nothing with (inspectTy ImmutableResult (visitSum ImmutableResult env env.sums) t Prelude.Nil) proof hv
+    _ | Nothing = Refl
+    _ | Just final =
+      let (clF, okF) = inspectTyVisitClosed ImmutableResult env env.sums t final hv
+          okT = inspectTyMono ImmutableResult (\x => elem x final) okSum (mx (\x => elem x final) clF) t okF
+      in absurd (trans (sym ht) okT)
+
+public export
+0 immutableResultAppendTrue :
+  (env : TypeEnv) -> (extra : List SumMeta) -> (t : Ty) ->
+  isImmutableResultTy env t = True ->
+  isImmutableResultTy (MkTypeEnv (env.sums ++ extra)) t = True
+immutableResultAppendTrue env extra t h with (inspectTy ImmutableResult (visitSum ImmutableResult env env.sums) t Prelude.Nil) proof hv
+  _ | Nothing = absurd h
+  _ | Just final =
+    let (clF, okF) = inspectTyVisitClosed ImmutableResult env env.sums t final hv
+        clExt : ClosedSumTable ImmutableResult (MkTypeEnv (env.sums ++ extra)) (\x => elem x final)
+        clExt sid sIn =
+          let (sm ** (lk, okSm)) = clF sid sIn
+          in (sm ** (lookupSumAppendJust sid env.sums extra sm lk, okSm))
+    in closedTableImpliesImmutable (MkTypeEnv (env.sums ++ extra)) (\x => elem x final) clExt t okF
+
+0 justUnitBoth : (m1, m2 : Maybe ()) -> m1 = Just () -> m2 = Just () -> (u : () ** (m1 = Just u, m2 = Just u))
+justUnitBoth _ _ h1 h2 = (() ** (h1, h2))
+
+mutual
+  0 inspectTyImmAndDom :
+    (s, dom : Nat -> Bool) -> (t : Ty) ->
+    inspectTy ImmutableResult (sumTableVisit s) t () = Just () ->
+    inspectTy (Undeclared (const True)) (sumTableVisit dom) t () = Just () ->
+    inspectTy ImmutableResult (sumTableVisit (\x => s x && dom x)) t () = Just ()
+  inspectTyImmAndDom s dom (TSum sid) hs hd =
+    let sT = sumTableVisitJust s sid () hs
+        dT = sumTableVisitJust dom sid () hd
+    in sumTableVisitOfTrue (\x => s x && dom x) sid (rewrite sT in dT)
+  inspectTyImmAndDom s dom (TProd xs) hs hd = inspectFieldsImmAndDom s dom xs hs hd
+  inspectTyImmAndDom _ _ (TArray _ _) hs _ = absurd hs
+  inspectTyImmAndDom _ _ (TLArray _ _) hs _ = absurd hs
+  inspectTyImmAndDom s dom (TVec lanes t) hs hd with (lanes > 0)
+    _ | True  = inspectTyImmAndDom s dom t hs hd
+    _ | False = absurd hs
+  inspectTyImmAndDom s dom (TMemo t) hs hd = inspectTyImmAndDom s dom t hs hd
+  inspectTyImmAndDom _ _ (TFin _) hs _ = hs
+  inspectTyImmAndDom _ _ (TClosure _) hs _ = absurd hs
+  inspectTyImmAndDom _ _ TBuilder hs _ = absurd hs
+  inspectTyImmAndDom _ _ TBuffer hs _ = absurd hs
+  inspectTyImmAndDom _ _ (TIORef _) hs _ = absurd hs
+  inspectTyImmAndDom _ _ (TIOArray _) hs _ = absurd hs
+  inspectTyImmAndDom _ _ (THolePtr _) hs _ = absurd hs
+  inspectTyImmAndDom _ _ TReuseTok hs _ = absurd hs
+  inspectTyImmAndDom _ _ TUnit _ _ = Refl
+  inspectTyImmAndDom _ _ TBool _ _ = Refl
+  inspectTyImmAndDom _ _ (TInt _ _) _ _ = Refl
+  inspectTyImmAndDom _ _ TF64 _ _ = Refl
+  inspectTyImmAndDom _ _ TChar _ _ = Refl
+  inspectTyImmAndDom _ _ TBig _ _ = Refl
+  inspectTyImmAndDom _ _ TStr _ _ = Refl
+  inspectTyImmAndDom _ _ TF32 _ _ = Refl
+  inspectTyImmAndDom _ _ TF16 _ _ = Refl
+  inspectTyImmAndDom _ _ TBF16 _ _ = Refl
+  inspectTyImmAndDom _ _ TF8E4M3 _ _ = Refl
+  inspectTyImmAndDom _ _ TF8E5M2 _ _ = Refl
+  inspectTyImmAndDom _ _ (TPacked4 _) _ _ = Refl
+
+  0 inspectFieldsImmAndDom :
+    (s, dom : Nat -> Bool) -> (xs : List Ty) ->
+    inspectFields ImmutableResult (sumTableVisit s) xs () = Just () ->
+    inspectFields (Undeclared (const True)) (sumTableVisit dom) xs () = Just () ->
+    inspectFields ImmutableResult (sumTableVisit (\x => s x && dom x)) xs () = Just ()
+  inspectFieldsImmAndDom _ _ [] _ _ = Refl
+  inspectFieldsImmAndDom s dom (x :: xs) hs hd =
+    let (u1 ** (hx1, hxs1)) = bindJustInv (inspectTy ImmutableResult (sumTableVisit s) x ()) (inspectFields ImmutableResult (sumTableVisit s) xs) () hs
+        (u2 ** (hx2, hxs2)) = bindJustInv (inspectTy (Undeclared (const True)) (sumTableVisit dom) x ()) (inspectFields (Undeclared (const True)) (sumTableVisit dom) xs) () hd
+        e1 : u1 = ()
+        e1 = justUnitEq
+        e2 : u2 = ()
+        e2 = justUnitEq
+        hx' = inspectTyImmAndDom s dom x (rewrite sym e1 in hx1) (rewrite sym e2 in hx2)
+        hxs' = inspectFieldsImmAndDom s dom xs (rewrite sym e1 in hxs1) (rewrite sym e2 in hxs2)
+    in rewrite hx' in hxs'
+
+  0 inspectCtorsImmAndDom :
+    (s, dom : Nat -> Bool) -> (cs : List (List Ty)) ->
+    inspectCtors ImmutableResult (sumTableVisit s) cs () = Just () ->
+    inspectCtors (Undeclared (const True)) (sumTableVisit dom) cs () = Just () ->
+    inspectCtors ImmutableResult (sumTableVisit (\x => s x && dom x)) cs () = Just ()
+  inspectCtorsImmAndDom _ _ [] _ _ = Refl
+  inspectCtorsImmAndDom s dom (c :: cs) hs hd =
+    let (u1 ** (hc1, hcs1)) = bindJustInv (inspectFields ImmutableResult (sumTableVisit s) c ()) (inspectCtors ImmutableResult (sumTableVisit s) cs) () hs
+        (u2 ** (hc2, hcs2)) = bindJustInv (inspectFields (Undeclared (const True)) (sumTableVisit dom) c ()) (inspectCtors (Undeclared (const True)) (sumTableVisit dom) cs) () hd
+        e1 : u1 = ()
+        e1 = justUnitEq
+        e2 : u2 = ()
+        e2 = justUnitEq
+        hc' = inspectFieldsImmAndDom s dom c (rewrite sym e1 in hc1) (rewrite sym e2 in hc2)
+        hcs' = inspectCtorsImmAndDom s dom cs (rewrite sym e1 in hcs1) (rewrite sym e2 in hcs2)
+    in rewrite hc' in hcs'
+
+0 immutableResultEnvDir :
+  (env1, env2 : TypeEnv) -> (dom : Nat -> Bool) -> (t : Ty) ->
+  inspectTy (Undeclared (const True)) (sumTableVisit dom) t () = Just () ->
+  ((u : Nat) -> dom u = True -> lookupSum u env1.sums = lookupSum u env2.sums) ->
+  ((u : Nat) -> (sm : SumMeta) -> dom u = True -> lookupSum u env1.sums = Just sm ->
+   inspectSum (Undeclared (const True)) (sumTableVisit dom) sm () = Just ()) ->
+  isImmutableResultTy env1 t = True -> isImmutableResultTy env2 t = True
+immutableResultEnvDir env1 env2 dom t tDom eqLk domCl h1 with (inspectTy ImmutableResult (visitSum ImmutableResult env1 env1.sums) t Prelude.Nil) proof hv
+  _ | Nothing = absurd h1
+  _ | Just final =
+    let (clF, okF) = inspectTyVisitClosed ImmutableResult env1 env1.sums t final hv
+        sAnd : Nat -> Bool
+        sAnd x = elem x final && dom x
+        clAnd : ClosedSumTable ImmutableResult env2 sAnd
+        clAnd u uAnd with (elem u final) proof uF
+          _ | False = absurd uAnd
+          _ | True =
+            let (sm ** (lk1, okSm)) = clF u uF
+                lk2 = rewrite sym (eqLk u uAnd) in lk1
+                smDom = domCl u sm uAnd lk1
+                okAnd = inspectCtorsImmAndDom (\x => elem x final) dom sm.ctors okSm smDom
+            in (sm ** (lk2, okAnd))
+        okAndT = inspectTyImmAndDom (\x => elem x final) dom t okF tDom
+    in closedTableImpliesImmutable env2 sAnd clAnd t okAndT
+
+public export
+0 immutableResultEnvAgree :
+  (env1, env2 : TypeEnv) -> (dom : Nat -> Bool) -> (t : Ty) ->
+  inspectTy (Undeclared (const True)) (sumTableVisit dom) t () = Just () ->
+  ((u : Nat) -> dom u = True -> lookupSum u env1.sums = lookupSum u env2.sums) ->
+  ((u : Nat) -> (sm : SumMeta) -> dom u = True -> lookupSum u env1.sums = Just sm ->
+   inspectSum (Undeclared (const True)) (sumTableVisit dom) sm () = Just ()) ->
+  isImmutableResultTy env1 t = isImmutableResultTy env2 t
+immutableResultEnvAgree env1 env2 dom t tDom eqLk domCl =
+  let fwd = immutableResultEnvDir env1 env2 dom t tDom eqLk domCl
+      bwd = immutableResultEnvDir env2 env1 dom t tDom
+              (\u, d => sym (eqLk u d))
+              (\u, sm, d, lk2 => domCl u sm d (rewrite eqLk u d in lk2))
+  in go (isImmutableResultTy env1 t) (isImmutableResultTy env2 t) Refl Refl fwd bwd
+  where
+    go : (b1, b2 : Bool) -> isImmutableResultTy env1 t = b1 -> isImmutableResultTy env2 t = b2 ->
+         (isImmutableResultTy env1 t = True -> isImmutableResultTy env2 t = True) ->
+         (isImmutableResultTy env2 t = True -> isImmutableResultTy env1 t = True) ->
+         isImmutableResultTy env1 t = isImmutableResultTy env2 t
+    go True  True  e1 e2 _ _ = trans e1 (sym e2)
+    go False False e1 e2 _ _ = trans e1 (sym e2)
+    go True  False e1 e2 f _ = absurd (trans (sym e2) (f e1))
+    go False True  e1 e2 _ b = absurd (trans (sym e1) (b e2))
+
+public export
+0 immutableResultRejectsOmittedSum :
+  (env : TypeEnv) -> (sid : Nat) -> lookupSum sid env.sums = Nothing ->
+  isImmutableResultTy env (TSum sid) = False
+immutableResultRejectsOmittedSum (MkTypeEnv []) _ _ = Refl
+immutableResultRejectsOmittedSum (MkTypeEnv (_ :: _)) sid lk =
+  rewrite equalNatSelf sid in
+  rewrite lk in Refl
+
+mutual
+  0 inspectTyConstNone :
+    (k : Reachability) -> {0 a : Type} -> (v : Nat -> a -> Maybe a) ->
+    (t : Ty) -> inspectTy k (\_, _ => Just ()) t () = Nothing ->
+    (acc : a) -> inspectTy k v t acc = Nothing
+  inspectTyConstNone _ _ (TSum _) h _ = absurd h
+  inspectTyConstNone k v (TProd xs) h acc = inspectFieldsConstNone k v xs h acc
+  inspectTyConstNone (FirstOrder SharedCall) _ (TArray _ _) _ _ = Refl
+  inspectTyConstNone (FirstOrder SharedCall) _ (TLArray _ _) _ _ = Refl
+  inspectTyConstNone ImmutableResult _ (TArray _ _) _ _ = Refl
+  inspectTyConstNone ImmutableResult _ (TLArray _ _) _ _ = Refl
+  inspectTyConstNone k v (TArray _ t) h acc = inspectTyConstNone k v t h acc
+  inspectTyConstNone PromisedCell _ (TLArray _ _) _ _ = Refl
+  inspectTyConstNone k v (TLArray _ t) h acc = inspectTyConstNone k v t h acc
+  inspectTyConstNone PromisedCell v (TVec lanes t) h acc with (lanes > 0)
+    _ | True  = inspectTyConstNone PromisedCell v t h acc
+    _ | False = Refl
+  inspectTyConstNone ImmutableResult v (TVec lanes t) h acc with (lanes > 0)
+    _ | True  = inspectTyConstNone ImmutableResult v t h acc
+    _ | False = Refl
+  inspectTyConstNone k v (TVec _ t) h acc = inspectTyConstNone k v t h acc
+  inspectTyConstNone (FirstOrder _) _ TBig h _ = absurd h
+  inspectTyConstNone (FirstOrder _) _ TStr h _ = absurd h
+  inspectTyConstNone (FirstOrder _) _ t h _ with (isManagedTy t)
+    _ | True  = Refl
+    _ | False = absurd h
+  inspectTyConstNone PromisedCell _ (TMemo _) _ _ = Refl
+  inspectTyConstNone k v (TMemo t) h acc = inspectTyConstNone k v t h acc
+  inspectTyConstNone PromisedCell _ (TFin b) h _ with (isValidFinBound b)
+    _ | True  = absurd h
+    _ | False = Refl
+  inspectTyConstNone ImmutableResult _ (TFin b) h _ with (isValidFinBound b)
+    _ | True  = absurd h
+    _ | False = Refl
+  inspectTyConstNone (Undeclared kn) v (TIORef t) h acc = inspectTyConstNone (Undeclared kn) v t h acc
+  inspectTyConstNone (Undeclared kn) v (TIOArray t) h acc = inspectTyConstNone (Undeclared kn) v t h acc
+  inspectTyConstNone (Undeclared kn) v (THolePtr t) h acc = inspectTyConstNone (Undeclared kn) v t h acc
+  inspectTyConstNone (Undeclared kn) _ (TClosure cid) h _ with (kn cid)
+    _ | True  = absurd h
+    _ | False = Refl
+  inspectTyConstNone (Undeclared _) _ _ h _ = absurd h
+  inspectTyConstNone _ _ (TClosure _) _ _ = Refl
+  inspectTyConstNone _ _ TBuilder _ _ = Refl
+  inspectTyConstNone _ _ TBuffer _ _ = Refl
+  inspectTyConstNone _ _ (TIORef _) _ _ = Refl
+  inspectTyConstNone _ _ (TIOArray _) _ _ = Refl
+  inspectTyConstNone _ _ (THolePtr _) _ _ = Refl
+  inspectTyConstNone _ _ TReuseTok _ _ = Refl
+  inspectTyConstNone _ _ _ h _ = absurd h
+
+  0 inspectFieldsConstNone :
+    (k : Reachability) -> {0 a : Type} -> (v : Nat -> a -> Maybe a) ->
+    (xs : List Ty) -> inspectFields k (\_, _ => Just ()) xs () = Nothing ->
+    (acc : a) -> inspectFields k v xs acc = Nothing
+  inspectFieldsConstNone _ _ [] h _ = absurd h
+  inspectFieldsConstNone k v (x :: xs) h acc with (inspectTy k (\_, _ => Just ()) x ()) proof hx
+    _ | Nothing = rewrite inspectTyConstNone k v x hx acc in Refl
+    _ | Just () = bindNothing (inspectTy k v x acc) (inspectFieldsConstNone k v xs h)
+
+  0 inspectCtorsConstNone :
+    (k : Reachability) -> {0 a : Type} -> (v : Nat -> a -> Maybe a) ->
+    (cs : List (List Ty)) -> inspectCtors k (\_, _ => Just ()) cs () = Nothing ->
+    (acc : a) -> inspectCtors k v cs acc = Nothing
+  inspectCtorsConstNone _ _ [] h _ = absurd h
+  inspectCtorsConstNone k v (c :: cs) h acc with (inspectFields k (\_, _ => Just ()) c ()) proof hc
+    _ | Nothing = rewrite inspectFieldsConstNone k v c hc acc in Refl
+    _ | Just () = bindNothing (inspectFields k v c acc) (inspectCtorsConstNone k v cs h)
+
+  0 inspectSumConstNone :
+    (k : Reachability) -> {0 a : Type} -> (v : Nat -> a -> Maybe a) ->
+    (sm : SumMeta) -> inspectSum k (\_, _ => Just ()) sm () = Nothing ->
+    (acc : a) -> inspectSum k v sm acc = Nothing
+  inspectSumConstNone PromisedCell v sm h acc with (sm.hasInPlacePromise)
+    _ | True  = Refl
+    _ | False = inspectCtorsConstNone PromisedCell v sm.ctors h acc
+  inspectSumConstNone k v sm h acc = inspectCtorsConstNone k v sm.ctors h acc
+
+public export
+0 immutableResultRejectsMutableSum :
+  (env : TypeEnv) -> (sid : Nat) -> (sm : SumMeta) ->
+  lookupSum sid env.sums = Just sm ->
+  inspectSum ImmutableResult (\_, _ => Just ()) sm () = Nothing ->
+  isImmutableResultTy env (TSum sid) = False
+immutableResultRejectsMutableSum (MkTypeEnv []) _ _ lk _ = absurd lk
+immutableResultRejectsMutableSum (MkTypeEnv (s :: rest)) sid sm lk bad =
+  let env : TypeEnv
+      env = MkTypeEnv (s :: rest)
+  in rewrite equalNatSelf sid in
+     rewrite lk in
+     rewrite inspectSumConstNone ImmutableResult (visitSum ImmutableResult env rest) sm bad [sid] in
+     Refl
 
 mutual
   0 strictlyLinearImmutableNone :
