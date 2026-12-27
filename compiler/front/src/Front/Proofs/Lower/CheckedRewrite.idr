@@ -35,40 +35,45 @@ export
                                (instrProps ins).invalidatesHeapReads = True ->
                                isJust (boundaryOfInstr ins) = True
 invalidatesCrossesBoundary (InstGuard {}) _ = Refl
-invalidatesCrossesBoundary (InstConst _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstAlu _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstCast _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary InstWhere inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstSwitch _ _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstCon _ _ _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstField _ _ _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary InstTag inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstLambda _ _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary InstApply inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstMemoDelay _ _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstMemoForce _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstArrayBuild _ _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary InstArrayIndex inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstArrayView _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstRange _ _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstReduce _ _ _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstSync _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstAlloc _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary InstLoad inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary InstStore inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstExchange _ _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstArrayUpdate _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstShuffle _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary InstDup inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstDrop _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary InstIsUnique inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstReset _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstReuse _ _ _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstHole _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstFrameOp _ _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstCall _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstTailCall _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstExtCall _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary InstReturn inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstJump _) inv = boundaryOfPropsInvalidates _ inv
-invalidatesCrossesBoundary (InstCrash _ _) inv = boundaryOfPropsInvalidates _ inv
+invalidatesCrossesBoundary (InstConst _) inv impossible
+invalidatesCrossesBoundary (InstAlu op) inv with (aluRequiresNonZero op)
+  _ | False impossible
+  _ | True impossible
+invalidatesCrossesBoundary (InstCast op) inv with (castNeedsFinite op)
+  _ | False impossible
+  _ | True impossible
+invalidatesCrossesBoundary InstWhere inv impossible
+invalidatesCrossesBoundary (InstSwitch _ _) inv impossible
+invalidatesCrossesBoundary (InstCon _ _ _) inv impossible
+invalidatesCrossesBoundary (InstField _ _ _) inv impossible
+invalidatesCrossesBoundary InstTag inv impossible
+invalidatesCrossesBoundary (InstLambda _ _) inv impossible
+invalidatesCrossesBoundary InstApply _ = Refl
+invalidatesCrossesBoundary (InstMemoDelay _ _) inv impossible
+invalidatesCrossesBoundary (InstMemoForce _) _ = Refl
+invalidatesCrossesBoundary (InstArrayBuild _ _) _ = Refl
+invalidatesCrossesBoundary InstArrayIndex inv impossible
+invalidatesCrossesBoundary (InstArrayView _) inv impossible
+invalidatesCrossesBoundary (InstRange _ _) _ = Refl
+invalidatesCrossesBoundary (InstReduce _ _ _) _ = Refl
+invalidatesCrossesBoundary (InstSync _) _ = Refl
+invalidatesCrossesBoundary (InstAlloc kind) inv = boundaryOfPropsInvalidates (allocProps kind) inv
+invalidatesCrossesBoundary InstLoad inv impossible
+invalidatesCrossesBoundary InstStore _ = Refl
+invalidatesCrossesBoundary (InstExchange _ _) _ = Refl
+invalidatesCrossesBoundary (InstArrayUpdate _) _ = Refl
+invalidatesCrossesBoundary (InstShuffle _) inv impossible
+invalidatesCrossesBoundary InstDup inv impossible
+invalidatesCrossesBoundary (InstDrop _) _ = Refl
+invalidatesCrossesBoundary InstIsUnique inv impossible
+invalidatesCrossesBoundary (InstReset _) _ = Refl
+invalidatesCrossesBoundary (InstReuse _ _ _) _ = Refl
+invalidatesCrossesBoundary (InstHole hk) inv = boundaryOfPropsInvalidates (holeProps hk) inv
+invalidatesCrossesBoundary (InstFrameOp _ _) _ = Refl
+invalidatesCrossesBoundary (InstCall _) _ = Refl
+invalidatesCrossesBoundary (InstTailCall _) _ = Refl
+invalidatesCrossesBoundary (InstExtCall (BuiltinCall bs)) inv = boundaryOfPropsInvalidates (extBuiltinProps (builtinExtSym bs)) inv
+invalidatesCrossesBoundary (InstExtCall (RustCall _)) _ = Refl
+invalidatesCrossesBoundary InstReturn inv impossible
+invalidatesCrossesBoundary (InstJump _) inv impossible
+invalidatesCrossesBoundary (InstCrash _ _) inv impossible
