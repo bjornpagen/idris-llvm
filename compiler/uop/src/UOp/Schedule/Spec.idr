@@ -134,14 +134,11 @@ data MmaInputRounding = InputExact | InputViaF16
 
 public export
 Eq MmaInputRounding where
-  InputExact  == InputExact  = True
-  InputViaF16 == InputViaF16 = True
-  _           == _           = False
+  InputExact == InputExact = True; InputViaF16 == InputViaF16 = True; _ == _ = False
 
 public export
 Show MmaInputRounding where
-  show InputExact  = "InputExact"
-  show InputViaF16 = "InputViaF16"
+  show InputExact = "InputExact"; show InputViaF16 = "InputViaF16"
 
 public export
 data AccumLaw = AccExact Ty | AccWidenF16ToF32
@@ -160,18 +157,14 @@ Show AccumLaw where
 
 public export
 Eq AccumLaw where
-  AccExact a       == AccExact b       = a == b
-  AccWidenF16ToF32 == AccWidenF16ToF32 = True
-  _                == _                = False
+  AccExact a == AccExact b = a == b; AccWidenF16ToF32 == AccWidenF16ToF32 = True; _ == _ = False
 
 public export
 data NarrowingLaw = NarrowNone | NarrowRneTo Ty
 
 public export
 Eq NarrowingLaw where
-  NarrowNone    == NarrowNone    = True
-  NarrowRneTo a == NarrowRneTo b = a == b
-  _             == _             = False
+  NarrowNone == NarrowNone = True; NarrowRneTo a == NarrowRneTo b = a == b; _ == _ = False
 
 ||| Minimal numeric contract consumed by legality and emitters.
 ||| Full permissions stay on ContractionDesc.fpContract.
@@ -207,14 +200,11 @@ data ColumnRead = LogicalColumns | WholeChunks
 
 public export
 Eq ColumnRead where
-  LogicalColumns == LogicalColumns = True
-  WholeChunks    == WholeChunks    = True
-  _              == _              = False
+  LogicalColumns == LogicalColumns = True; WholeChunks == WholeChunks = True; _ == _ = False
 
 public export
 Show ColumnRead where
-  show LogicalColumns = "logical"
-  show WholeChunks    = "chunks"
+  show LogicalColumns = "logical"; show WholeChunks = "chunks"
 
 public export
 data ContractionForm : Type where
@@ -273,12 +263,11 @@ fragmentType FmtBf16Native = TBF16
 
 public export
 Eq MmaInputFmt where
-  FmtF32        == FmtF32        = True
-  FmtF16        == FmtF16        = True
-  FmtBf16Widen  == FmtBf16Widen  = True
-  FmtBf16ViaF16 == FmtBf16ViaF16 = True
-  FmtBf16Native == FmtBf16Native = True
-  _             == _             = False
+  a == b = tag a == tag b
+    where
+      tag : MmaInputFmt -> Nat
+      tag FmtF32 = 0; tag FmtF16 = 1; tag FmtBf16Widen = 2
+      tag FmtBf16ViaF16 = 3; tag FmtBf16Native = 4
 
 public export
 Show MmaInputFmt where
@@ -306,12 +295,9 @@ data ContractionTileKind
 
 export
 tileKindCode : ContractionTileKind -> Bits8
-tileKindCode TileScalarExact      = 0
-tileKindCode TileSimdgroupMma     = 1
-tileKindCode TileMetal4Coop       = 2
-tileKindCode TileAmpereMma        = 3
-tileKindCode TileBlackwellTcgen05 = 4
-tileKindCode TileCpuRegBlock      = 6
+tileKindCode TileScalarExact = 0; tileKindCode TileSimdgroupMma = 1
+tileKindCode TileMetal4Coop = 2; tileKindCode TileAmpereMma = 3
+tileKindCode TileBlackwellTcgen05 = 4; tileKindCode TileCpuRegBlock = 6
 
 public export
 Eq ContractionTileKind where a == b = tileKindCode a == tileKindCode b
@@ -408,15 +394,14 @@ kernelHardware (Grid p _ _) = gpuProfileTarget p
 
 public export
 Eq ContractionSchedule where
-  a == b = a.tileM == b.tileM && a.tileN == b.tileN && a.tileK == b.tileK
-        && a.sgM == b.sgM && a.sgN == b.sgN
-        && a.threadsX == b.threadsX && a.threadsY == b.threadsY
-        && a.stageLhsSmem == b.stageLhsSmem && a.stageRhsSmem == b.stageRhsSmem
-        && a.smemPadElems == b.smemPadElems && a.pipelineStages == b.pipelineStages
-        && a.useXorSwizzle == b.useXorSwizzle && a.dynamicSharedOptIn == b.dynamicSharedOptIn
-        && a.tmemCols == b.tmemCols && a.clusterBlocks == b.clusterBlocks
-        && a.splitK == b.splitK && a.tileKind == b.tileKind
-        && a.sharedBytes == b.sharedBytes
+  a == b = (a.tileM, a.tileN, a.tileK, a.sgM, a.sgN, a.threadsX, a.threadsY)
+        == (b.tileM, b.tileN, b.tileK, b.sgM, b.sgN, b.threadsX, b.threadsY)
+        && (a.stageLhsSmem, a.stageRhsSmem, a.smemPadElems, a.pipelineStages)
+        == (b.stageLhsSmem, b.stageRhsSmem, b.smemPadElems, b.pipelineStages)
+        && (a.useXorSwizzle, a.dynamicSharedOptIn, a.tmemCols, a.clusterBlocks)
+        == (b.useXorSwizzle, b.dynamicSharedOptIn, b.tmemCols, b.clusterBlocks)
+        && (a.splitK, a.tileKind, a.sharedBytes)
+        == (b.splitK, b.tileKind, b.sharedBytes)
 
 public export
 Show ContractionSchedule where

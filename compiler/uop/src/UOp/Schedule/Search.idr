@@ -42,17 +42,12 @@ chunkPadding count width cols = do
 
 export
 constI64InMap : SM.SortedMap UOpId UOpNode -> UOpId -> Maybe Integer
-constI64InMap nm u = case SM.lookup u nm of
-  Just nd => case nd.instr of
-    InstConst (CBits w s raw) => Just (interpBits w s raw)
-    _ => Nothing
-  Nothing => Nothing
+constI64InMap nm u = case (.instr) <$> SM.lookup u nm of
+  Just (InstConst (CBits w s raw)) => Just (interpBits w s raw)
+  _ => Nothing
 
 eqExtent : SM.SortedMap UOpId UOpNode -> UOpId -> UOpId -> Bool
-eqExtent nm a b =
-  a == b || case (constI64InMap nm a, constI64InMap nm b) of
-              (Just va, Just vb) => va == vb
-              _                  => False
+eqExtent nm a b = a == b || fromMaybe False [| (==) (constI64InMap nm a) (constI64InMap nm b) |]
 
 rootSlot : RegionNode -> UOpId -> Maybe Nat
 rootSlot r u = map fst (parameterAt r u)
@@ -233,14 +228,14 @@ record Affine2D where
   colShift : Maybe UOpId
 
 eqOptExtent : SM.SortedMap UOpId UOpNode -> Maybe UOpId -> Maybe UOpId -> Bool
-eqOptExtent _  Nothing  Nothing  = True
+eqOptExtent _ Nothing Nothing = True
 eqOptExtent nm (Just a) (Just b) = eqExtent nm a b
-eqOptExtent _  _        _        = False
+eqOptExtent _ _ _ = False
 
 eqRhsStorage : SM.SortedMap UOpId UOpNode -> RhsStorage UOpId -> RhsStorage UOpId -> Bool
 eqRhsStorage nm (RhsStrided t1 l1) (RhsStrided t2 l2) = t1 == t2 && eqExtent nm l1 l2
-eqRhsStorage _  (RhsBlockedN b1)   (RhsBlockedN b2)   = b1 == b2
-eqRhsStorage _  _                  _                  = False
+eqRhsStorage _ (RhsBlockedN b1) (RhsBlockedN b2) = b1 == b2
+eqRhsStorage _ _ _ = False
 
 dominatingBound : (Integer -> Bool) -> SearchCtx -> RegionId -> UOpId -> Bool
 dominatingBound accepts ctx useRgn uid = case SM.lookup uid ctx.nm of
@@ -265,8 +260,7 @@ domConstI64 ctx useRgn uid = do
   nd <- SM.lookup uid ctx.nm
   guard (isDescOf ctx useRgn nd.home)
   case nd.instr of
-    InstConst (CBits W64 Signed raw)   => Just (interpBits W64 Signed raw)
-    InstConst (CBits W64 Unsigned raw) => Just (interpBits W64 Unsigned raw)
+    InstConst (CBits W64 s raw) => Just (interpBits W64 s raw)
     _ => Nothing
 
 flattenAdd4 : SearchCtx -> RegionId -> (UOpId -> Bool) -> Nat -> UOpId -> Maybe (List UOpId)
@@ -333,16 +327,11 @@ parseAffine2D ctx useRgn rVar cVar =
   parseAffine2DWith ctx useRgn (== rVar) (== cVar)
 
 blockedShiftFor : Integer -> Maybe (Nat, Integer)
-blockedShiftFor 32  = Just (32, 5)
-blockedShiftFor 64  = Just (64, 6)
-blockedShiftFor 128 = Just (128, 7)
-blockedShiftFor _   = Nothing
+blockedShiftFor 32 = Just (32, 5); blockedShiftFor 64 = Just (64, 6)
+blockedShiftFor 128 = Just (128, 7); blockedShiftFor _ = Nothing
 
 blockedBnForMask : Integer -> Maybe Nat
-blockedBnForMask 31  = Just 32
-blockedBnForMask 63  = Just 64
-blockedBnForMask 127 = Just 128
-blockedBnForMask _   = Nothing
+blockedBnForMask m = fst <$> blockedShiftFor (m + 1)
 
 unwrapI64SignCast : SearchCtx -> RegionId -> UOpId -> Maybe UOpNode
 unwrapI64SignCast ctx useRgn u = do
@@ -520,9 +509,7 @@ isConstF32 ctx useRgn target u = constF32Bits ctx useRgn u == Just target
 data SignPolarity = PolNonNeg | PolNeg
 
 Eq SignPolarity where
-  PolNonNeg == PolNonNeg = True
-  PolNeg    == PolNeg    = True
-  _         == _         = False
+  PolNonNeg == PolNonNeg = True; PolNeg == PolNeg = True; _ == _ = False
 
 matchOverflowSafeTanh : SearchCtx -> RegionId -> UOpId -> Maybe UOpId
 matchOverflowSafeTanh ctx useRgn thId = do

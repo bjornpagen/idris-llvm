@@ -340,17 +340,15 @@ int run(int argc, char** argv) {
     if (!sess.plan().validPayload(*idx, out)) { err = "invalid indirect indices in backing " + id; return std::nullopt; }
     return idx;
   };
-  auto loadAll = [&](const Files& files, BufferRole role) {
-    for (const auto& [id, path] : files) {
+  for (const auto& [files, role] : {std::pair{&cli_wt, BufferRole::ReadOnlyWeight}, {&cli_in, BufferRole::CallerInput}}) {
+    for (const auto& [id, path] : *files) {
       std::vector<uint8_t> bytes;
       std::string err = "missing payload or input aliases an output";
       auto idx = loadPayload(id, path, role, bytes, err);
-      if (!idx || uploads[*idx]) return failMsg(idx ? "duplicate payload '" + id + "'" : err), false;
+      if (!idx || uploads[*idx]) return failMsg(idx ? "duplicate payload '" + id + "'" : err);
       uploads[*idx] = std::move(bytes);
     }
-    return true;
-  };
-  if (!loadAll(cli_wt, BufferRole::ReadOnlyWeight) || !loadAll(cli_in, BufferRole::CallerInput)) return 1;
+  }
 
   auto missingRequired = [&](bool need_wt, const std::vector<bool>& extra_in, std::string_view ctx) {
     for (AllocIdx i = 0; i < slots.size(); ++i) {

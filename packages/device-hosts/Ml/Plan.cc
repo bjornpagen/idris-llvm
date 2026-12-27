@@ -566,6 +566,115 @@ bool wholeView(const ViewSpec& x, const AllocSpec& a) {
          checkedMulU64(count, dtypeInfo(x.dtype).elem_bytes, size) && size == a.byte_size;
 }
 
+bool checkAccessAndPool(
+    ExecutionPlan& plan, std::vector<ResolvedAlloc>& resolved,
+    std::vector<PhysicalBufferSpec>& pools, const std::vector<uint8_t>& access,
+    const std::vector<bool>& checked, std::optional<PlanError>& err) {
+  const auto n_allocs = plan.allocations.size(), n_views = plan.views.size(), n_kernels = plan.kernels.size();
+  auto& allocs = plan.allocations;
+  std::vector<KernelIdx> stack, chain(n_kernels);
+  for (KernelIdx i = 0; i < n_kernels; ++i) {
+    const auto& deps = plan.kernels[i].depends_on;
+    chain[i] = !deps.empty() && deps.back() + 1 == i ? chain[i - 1] : i;
+  }
+  std::vector<uint64_t> visited(n_kernels);
+  uint64_t mark = 0;
+  auto ordered = [&](KernelIdx u, KernelIdx z) {
+    if (u >= z) return false;
+    if (u >= chain[z]) return true;
+    ++mark;
+    stack.assign(1, z);
+    while (!stack.empty()) {
+      auto node = stack.back(); stack.pop_back();
+      for (auto pred : plan.kernels[node].depends_on) {
+        if (pred == u) return true;
+        if (pred > u && visited[pred] != mark) { visited[pred] = mark; stack.push_back(pred); }
+      }
+    }
+    return false;
+  };
+  struct Access { KernelIdx kernel; uint64_t begin, end; bool writes; };
+  std::vector<std::vector<Access>> accesses(n_allocs);
+  std::vector<std::vector<Interval>> written_dense(n_allocs);
+  std::vector<std::vector<KernelIdx>> users(n_allocs);
+  for (KernelIdx i = 0; i < n_kernels; ++i) {
+    for (const auto& b : plan.kernels[i].bindings) {
+      const auto* arg = std::get_if<BufferArg>(&b.payload);
+      if (!arg) continue;
+      const auto& x = plan.views[arg->view_idx];
+      if (!x.rows || !x.cols) continue;
+      const auto& ra = resolved[x.alloc_idx];
+      const auto root = ra.root_alloc_idx;
+      if (isReadOnlyRole(allocs[root].role)) continue;
+      if (users[root].empty() || users[root].back() != i) users[root].push_back(i);
+      const uint64_t begin = ra.phys_byte_offset + x.byte_offset;
+      const uint64_t end = begin + ((x.rows - 1) * x.row_stride_elems +
+          (x.cols - 1) * x.col_stride_elems + 1) * dtypeInfo(x.dtype).elem_bytes;
+      const bool writes = arg->access != BindingAccess::ReadOnly;
+      auto& prior = accesses[root];
+      for (const auto& t : prior)
+        if ((writes || t.writes) && begin < t.end && t.begin < end && !ordered(t.kernel, i)) {
+          err = bad("unordered overlapping mutable bindings", x.id, ErrorRule::BindingConflict).error();
+          return false;
+        }
+      if (allocs[root].role == BufferRole::ScratchWorkspace) {
+        if (arg->access != BindingAccess::WriteOnly && !isCovered(written_dense[root], begin, end)) {
+          err = bad("scratch read without covering write", x.id).error();
+          return false;
+        }
+        if (writes && x.dense()) addCovered(written_dense[root], begin, end);
+      }
+      prior.push_back({i, begin, end, writes});
+    }
+  }
+  for (ViewIdx i = 0; i < n_views && n_kernels; ++i) {
+    const auto& x = plan.views[i];
+    if (x.dtype == DType::I64 && x.access == 1 && !checked[x.alloc_idx]) {
+      err = bad("missing index validation", x.id).error(); return false;
+    }
+    if (x.access != access[i]) {
+      err = bad("inconsistent view access", x.id, ErrorRule::BindingConflict).error(); return false;
+    }
+  }
+  auto before = [&](AllocIdx x, AllocIdx y) {
+    if (users[x].empty() || users[y].empty() || users[x].back() >= users[y].front()) return false;
+    for (auto u : users[x]) for (auto z : users[y]) if (!ordered(u, z)) return false;
+    return true;
+  };
+  std::vector<PhysBufIdx> scratch_pools;
+  for (AllocIdx i = 0; i < n_allocs; ++i) {
+    auto& r = resolved[i];
+    if (r.is_alias) { r.phys_buf_idx = resolved[r.root_alloc_idx].phys_buf_idx; continue; }
+    const auto& x = allocs[i];
+    std::optional<PhysBufIdx> best_idx;
+    if (x.role == BufferRole::ScratchWorkspace) {
+      bool best_fits = false;
+      uint64_t best_diff = UINT64_MAX;
+      for (PhysBufIdx pid : scratch_pools) {
+        const auto& p = pools[pid];
+        if (!std::ranges::all_of(p.member_allocs, [&](AllocIdx j) { return before(i, j) || before(j, i); })) continue;
+        const bool fits = p.byte_size >= x.byte_size;
+        const uint64_t diff = fits ? p.byte_size - x.byte_size : x.byte_size - p.byte_size;
+        if (!best_idx || (fits && !best_fits) || (fits == best_fits && diff < best_diff)) {
+          best_idx = pid; best_fits = fits; best_diff = diff;
+        }
+      }
+    }
+    if (!best_idx) {
+      r.phys_buf_idx = static_cast<PhysBufIdx>(pools.size());
+      if (x.role == BufferRole::ScratchWorkspace) scratch_pools.push_back(r.phys_buf_idx);
+      pools.push_back({r.phys_buf_idx, x.role, x.byte_size, x.alignment, {i}});
+    } else {
+      auto& p = pools[*best_idx];
+      r.phys_buf_idx = p.phys_idx;
+      p.byte_size = std::max(p.byte_size, x.byte_size);
+      p.alignment = std::max(p.alignment, x.alignment);
+      p.member_allocs.push_back(i);
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 struct PlanDecoder {
@@ -744,101 +853,10 @@ struct PlanDecoder {
   }
   if (!e.done()) return bad("export framing");
 
-  std::vector<KernelIdx> stack, chain(n_kernels);
-  for (KernelIdx i = 0; i < n_kernels; ++i) {
-    const auto& deps = plan.kernels[i].depends_on;
-    chain[i] = !deps.empty() && deps.back() + 1 == i ? chain[i - 1] : i;
-  }
-  std::vector<uint64_t> visited(n_kernels);
-  uint64_t mark = 0;
-  auto ordered = [&](KernelIdx u, KernelIdx z) {
-    if (u >= z) return false;
-    if (u >= chain[z]) return true;
-    ++mark;
-    stack.clear();
-    stack.push_back(z);
-    while (!stack.empty()) {
-      auto node = stack.back();
-      stack.pop_back();
-      for (auto pred : plan.kernels[node].depends_on) {
-        if (pred == u) return true;
-        if (pred > u && visited[pred] != mark) { visited[pred] = mark; stack.push_back(pred); }
-      }
-    }
-    return false;
-  };
-  struct Access { KernelIdx kernel; uint64_t begin, end; bool writes; };
-  std::vector<std::vector<Access>> accesses(n_allocs);
-  std::vector<std::vector<Interval>> written_dense(n_allocs);
-  std::vector<std::vector<KernelIdx>> users(n_allocs);
-  for (KernelIdx i = 0; i < n_kernels; ++i) {
-    for (const auto& b : plan.kernels[i].bindings) {
-      const auto* arg = std::get_if<BufferArg>(&b.payload);
-      if (!arg) continue;
-      const auto& x = plan.views[arg->view_idx];
-      if (!x.rows || !x.cols) continue;
-      const auto& ra = resolved[x.alloc_idx];
-      const auto root = ra.root_alloc_idx;
-      if (isReadOnlyRole(allocs[root].role)) continue;
-      if (users[root].empty() || users[root].back() != i) users[root].push_back(i);
-      const uint64_t begin = ra.phys_byte_offset + x.byte_offset;
-      const uint64_t end = begin + ((x.rows - 1) * x.row_stride_elems +
-          (x.cols - 1) * x.col_stride_elems + 1) * dtypeInfo(x.dtype).elem_bytes;
-      const bool writes = arg->access != BindingAccess::ReadOnly;
-      auto& prior = accesses[root];
-      for (const auto& t : prior)
-        if ((writes || t.writes) && begin < t.end && t.begin < end && !ordered(t.kernel, i))
-          return bad("unordered overlapping mutable bindings", x.id, ErrorRule::BindingConflict);
-      if (allocs[root].role == BufferRole::ScratchWorkspace) {
-        if (arg->access != BindingAccess::WriteOnly && !isCovered(written_dense[root], begin, end))
-          return bad("scratch read without covering write", x.id);
-        if (writes && x.dense()) addCovered(written_dense[root], begin, end);
-      }
-      prior.push_back({i, begin, end, writes});
-    }
-  }
-  for (ViewIdx i = 0; i < n_views && n_kernels; ++i) {
-    const auto& x = plan.views[i];
-    if (x.dtype == DType::I64 && x.access == 1 && !checked[x.alloc_idx]) return bad("missing index validation", x.id);
-    if (x.access != access[i]) return bad("inconsistent view access", x.id, ErrorRule::BindingConflict);
-  }
-  auto before = [&](AllocIdx x, AllocIdx y) {
-    if (users[x].empty() || users[y].empty() || users[x].back() >= users[y].front()) return false;
-    for (auto u : users[x]) for (auto z : users[y]) if (!ordered(u, z)) return false;
-    return true;
-  };
+  std::optional<PlanError> pool_err;
+  if (!checkAccessAndPool(plan, resolved, vp.physical_buffers_, access, checked, pool_err))
+    return std::unexpected(*pool_err);
   auto& pools = vp.physical_buffers_;
-  std::vector<PhysBufIdx> scratch_pools;
-  for (AllocIdx i = 0; i < n_allocs; ++i) {
-    auto& r = resolved[i];
-    if (r.is_alias) { r.phys_buf_idx = resolved[r.root_alloc_idx].phys_buf_idx; continue; }
-    const auto& x = allocs[i];
-    std::optional<PhysBufIdx> best_idx;
-    if (x.role == BufferRole::ScratchWorkspace) {
-      bool best_fits = false;
-      uint64_t best_diff = UINT64_MAX;
-      for (PhysBufIdx pid : scratch_pools) {
-        const auto& p = pools[pid];
-        if (!std::ranges::all_of(p.member_allocs, [&](AllocIdx j) { return before(i, j) || before(j, i); })) continue;
-        const bool fits = p.byte_size >= x.byte_size;
-        const uint64_t diff = fits ? p.byte_size - x.byte_size : x.byte_size - p.byte_size;
-        if (!best_idx || (fits && !best_fits) || (fits == best_fits && diff < best_diff)) {
-          best_idx = pid; best_fits = fits; best_diff = diff;
-        }
-      }
-    }
-    if (!best_idx) {
-      r.phys_buf_idx = static_cast<PhysBufIdx>(pools.size());
-      if (x.role == BufferRole::ScratchWorkspace) scratch_pools.push_back(r.phys_buf_idx);
-      pools.push_back({r.phys_buf_idx, x.role, x.byte_size, x.alignment, {i}});
-    } else {
-      auto& p = pools[*best_idx];
-      r.phys_buf_idx = p.phys_idx;
-      p.byte_size = std::max(p.byte_size, x.byte_size);
-      p.alignment = std::max(p.alignment, x.alignment);
-      p.member_allocs.push_back(i);
-    }
-  }
   // Precompute static single-dense-external binding eligibility ONCE at decode
   // so MetalSession::encodeChecked never re-validates static plan invariants.
   if (n_kernels == 1 && plan.kernels[0].base == AddressBase::DenseView && pools.size() <= 31u) {
