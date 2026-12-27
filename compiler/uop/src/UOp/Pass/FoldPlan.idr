@@ -171,7 +171,7 @@ synthesizeFolds calls = do
   (Just plan, bodies) <- pure (foldl (rewriteCaller sources start) (Nothing, []) m.fns) | _ => Nothing
   guard (not (null plan.generated))
   let all = { fns := reverseOnto (reverse plan.generated) bodies, nextFn := plan.end } m
-      live = retireProjections (demands, (\fn => isJust (SM.lookup fn plan.projected)), all)
+      live = retireDetached (demands, (\fn => isJust (SM.lookup fn plan.projected)), all)
       obligation = \f => do
         Just (ty, form) <- SM.lookup f.fnId plan.projected | Nothing => Nothing
         pure (f, ty, form)

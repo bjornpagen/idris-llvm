@@ -88,8 +88,8 @@ projected folds observer g = do
       next <- requireAt st v child.observer
       pure (next, SM.insert child.value v names)
 
-    visit : Ty -> Frontier -> FnId -> UOpNode -> Maybe Frontier
-    visit result st name n = do
+    visit : SM.SortedMap UOpId UOpNode -> Ty -> Frontier -> FnId -> UOpNode -> Maybe Frontier
+    visit defs result st name n = do
       f <- SM.lookup name folds
       let link = \callee => Just ({links $= ((n.nodeId, (callee, name)) ::)} st)
           observe = \s, c => do
@@ -116,7 +116,7 @@ projected folds observer g = do
         [] => Nothing
         _ :: rest => do
           n <- SM.lookup v defs
-          next <- visit t ({work := pending} st) name n
+          next <- visit defs t ({work := pending} st) name n
           drain defs t rest next
 
     legal : Frontier -> UOpNode -> Bool
@@ -155,28 +155,20 @@ instantiate site (BoundAt arm _ inputs) out = do
           more = if opRole n.op == RoleStmt then u :: ss else ss
       pure (SM.insert n.nodeId u names, {fresh := fresh, rev $= (next ::)} work, more)
 
--- Close each identity path once, independent of definition order.
--- A pending row belongs to this path, so revisiting it is a cycle.
+-- Close each identity path once using the single cycle-detecting resolver.
 finish : FnGraph -> Output -> Maybe FnGraph
-finish g out = do
-  let keys = SM.keys out.aliases
-  roots <- foldlM (follow keys []) SM.empty keys
-  let resolve = \u => fromMaybe (Just u) (SM.lookup u roots)
-      splice = \u => fromMaybe [u] (SM.lookup u out.sites)
-      update = \r => {stmts $= concatMap splice} r
-  ns <- traverse (\n => map (withNodeSrc n) (remapSrcM resolve n.src)) (reverse out.rev)
-  pure ({nodes := ns, regions $= map update} g)
-  where
-    follow : List UOpId -> List UOpId -> SM.SortedMap UOpId (Maybe UOpId) ->
-             UOpId -> Maybe (SM.SortedMap UOpId (Maybe UOpId))
-    follow room path rows u =
-      let close = \v => foldl (\m, x => SM.insert x (Just v) m) rows path in
-      case (SM.lookup u rows, SM.lookup u out.aliases) of
-        (Just root, _) => map close root
-        (_, Nothing) => Just (close u)
-        (_, Just v) => case room of
-          [] => Nothing
-          _ :: rest => follow rest (u :: path) (SM.insert u Nothing rows) v
+finish g out = runST (\s => do
+  subst <- newSTNatMap {s} out.fresh
+  vis <- newSTBitSet {s} out.fresh
+  forEachST (SM.toList out.aliases) (\(k, v) => insertNatMap subst k v)
+  let remapOne : UOpNode -> ST s (Maybe UOpNode)
+      remapOne n = do
+        Right ss <- resolveRemapCapST out.fresh subst vis (const (pure True)) n.src
+          | Left _ => pure Nothing
+        pure (Just (withNodeSrc n ss))
+  Just ns <- mapStrictST remapOne (reverse out.rev) | Nothing => pure Nothing
+  rs <- mapListST (expandStmtsST (\u => pure (fromMaybe [u] (SM.lookup u out.sites)))) g.regions
+  pure (Just ({nodes := ns, regions := rs} g)))
 
 closed : FnId -> UOpNode -> Bool
 closed fn n = case n.instr of

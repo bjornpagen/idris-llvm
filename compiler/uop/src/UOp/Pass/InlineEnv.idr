@@ -66,6 +66,3 @@ retire (owners, candidate, m) = runST (\s => do
 
 export retireDetached : (Demands, FnId -> Bool, UIRModule) -> UIRModule
 retireDetached = retire
-
-export retireProjections : (Demands, FnId -> Bool, UIRModule) -> UIRModule
-retireProjections = retire

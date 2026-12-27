@@ -78,22 +78,39 @@ fnHasLocalImpure fg = anyList (\nd => case nd.instr of
 
 wrapCaf : (fg : FnGraph) -> Edit Nothing PhPostArrays plain fg
 wrapCaf fg0 =
-  let fg1 = normalizeDenseIds fg0
-      oldRoot = fg1.root
-      sub = if anyList ((== OpTailCall) . (.op)) fg1.nodes then collectSubtreeRegions True fg1 oldRoot else []
-      fg2 = foldl (\g, r => case lookupRegion r g.regions >>= (\rn => lookupNode rn.term g.nodes) of
-              Just tn => demoteTailCall tn r g
-              Nothing => g) fg1 sub
-      (newRoot, _) = allot (regionCapacity fg2)
-      (mId, afterDelay) = allot (definitionCapacity fg2)
-      (fId, afterForce) = allot afterDelay
-      (rId, _) = allot afterForce
-      mNd = (mkStmtNode mId (TMemo fg2.retTy) newRoot [] (InstMemoDelay True oldRoot)).node
-      fNd = (mkStmtNode fId fg2.retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
+  let (nodes2, extra, rgns2, capN) =
+        if anyList ((== OpTailCall) . (.op)) fg0.nodes
+          then runST (\s => do
+            nm <- loadNodeTblST {s} fg0.nodes
+            rm <- loadRgnTblST fg0.regions
+            kids <- buildChildRgnTblST False fg0.regions
+            sub <- collectSubtreeRegionsST (regionCapacity fg0) kids fg0.root
+            nextN <- newSTRef (definitionCapacity fg0)
+            added <- newSTVec 8
+            forEachST sub (\r => whenJustST !(lookupST rm r) (\rn =>
+              whenJustST !(lookupST nm rn.term) (\tn => case tn.instr of
+                InstTailCall fn => do
+                  cid <- allotST nextN
+                  ignore (pushSTVec added (mkStmtNode cid fg0.retTy r tn.src (InstCall fn) {result = Refl}).node)
+                  insertST nm tn.nodeId (mkTermNode tn.nodeId r [cid] InstReturn).node
+                  insertST rm r ({ stmts := rn.stmts ++ [cid] } rn)
+                _ => pure ())))
+            ns' <- mapListST (\n => lookupNatMapOr nm n.nodeId n) fg0.nodes
+            ex <- toListSTVec added
+            rs' <- mapListST (\rn => lookupNatMapOr rm rn.rgnId rn) fg0.regions
+            cap <- readSTRef nextN
+            pure (ns', ex, rs', cap))
+          else (fg0.nodes, [], fg0.regions, definitionCapacity fg0)
+      (newRoot, _) = allot (regionCapacity fg0)
+      (mId, a1) = allot capN
+      (fId, a2) = allot a1
+      (rId, _) = allot a2
+      mNd = (mkStmtNode mId (TMemo fg0.retTy) newRoot [] (InstMemoDelay True fg0.root)).node
+      fNd = (mkStmtNode fId fg0.retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
       rNd = (mkTermNode rId newRoot [fId] InstReturn).node
       rootRgn = MkRegionNode newRoot Nothing RgnFnBody [] [] [mId, fId] rId
-      rgs' = map (\rn => if rn.rgnId == oldRoot then { parent := Just newRoot, kind := RgnMemo } rn else rn) fg2.regions ++ [rootRgn]
-  in offer ({ root := newRoot, nodes := fg2.nodes ++ [mNd, fNd, rNd], regions := rgs' } fg0)
+      rgs' = map (\rn => if rn.rgnId == fg0.root then { parent := Just newRoot, kind := RgnMemo } rn else rn) rgns2 ++ [rootRgn]
+  in offer ({ root := newRoot, nodes := nodes2 ++ extra ++ [mNd, fNd, rNd], regions := rgs' } fg0)
 
 export
 data Memoized : (0 hw : HwTarget) -> (0 cfg : OptNotesConfig) -> (0 input : UIRModule) -> Type where

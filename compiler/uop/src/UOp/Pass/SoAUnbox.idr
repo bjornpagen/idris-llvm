@@ -255,10 +255,19 @@ applySoAPlanST fg gi plan = do
   rewritePerColOpST rootCols plan.drops (.dropId) (\dr, c => rwStmt rw TUnit dr.home [c] (InstDrop dr.dropKind)) rw
   rewritePerColOpST rootCols plan.dups (.dupId) (\dp, c => rwStmt rw TUnit dp.home [c] InstDup) rw
   newN <- toListSTVec rw.newNodes; newR <- toListSTVec rw.newRgns; peeled <- toListSTVec rw.peeledCons
+  cap <- readSTRef rw.nextNode
+  vis <- newSTBitSet cap
+  okRef <- newSTRef True
   allNVec <- newSTVec (length fg.nodes + length newN)
-  let push = \nd => remapSrcM (\u => lookupNatMapOr rw.substMap u u) nd.src >>= \ss => ignore (pushSTVec allNVec (withNodeSrc nd ss))
+  let alive = map not . testBitST rw.deadNodes
+      push : UOpNode -> ST s ()
+      push nd = do
+        Right ss <- resolveRemapCapST cap rw.substMap vis alive nd.src
+          | Left _ => writeSTRef okRef False
+        ignore (pushSTVec allNVec (withNodeSrc nd ss))
   forEachST fg.nodes (\nd => unlessST !(testBitST rw.deadNodes nd.nodeId) (push nd))
   forEachST newN push
+  True <- readSTRef okRef | False => pure Nothing
   allRVec <- newSTVec (length fg.regions + length newR)
   forEachST fg.regions (\rn => unlessST !(testBitST rw.deadRgns rn.rgnId) (expandStmtsST (\u => lookupNatMapOr rw.stmtRepls u [u]) rn >>= ignore . pushSTVec allRVec))
   forEachST newR (ignore . pushSTVec allRVec)

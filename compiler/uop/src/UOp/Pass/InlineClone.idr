@@ -211,17 +211,18 @@ export
 indexBody : FnGraph -> ST s (BodyIndex s)
 indexBody g = do
   let n = definitionCapacity g
+      rCap = regionCapacity g
   pure (IndexedBody
     !(loadNodeTblST g.nodes)
     !(loadRgnTblST g.regions)
-    !(newSTTable emptyBound)
+    !(newSTTable rCap)
     !(newSTRef g.nodes)
-    !(newSTTable emptyBound)
-    !(newSTTable emptyBound)
+    !(newSTTable n)
+    !(newSTTable n)
     !(newSTRef SM.empty)
     !(newSTBitSet n)
     !(newSTRef n)
-    !(newSTRef (regionCapacity g)))
+    !(newSTRef rCap))
 
 export
 originalSite : BodyIndex s -> UOpId -> ST s Bool

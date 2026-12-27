@@ -256,18 +256,6 @@ public export
 mkUnitTombstoneNode : UOpId -> RegionId -> UOpNode
 mkUnitTombstoneNode nid home = (mkPureNode nid TUnit home [] (InstConst CUnit)).node
 
-public export
-demoteTailCall : UOpNode -> RegionId -> FnGraph -> FnGraph
-demoteTailCall tn home fg = case tn.instr of
-  InstTailCall fn =>
-    let cid = fst (allot (definitionCapacity fg))
-        call = (mkStmtNode cid fg.retTy home tn.src (InstCall fn) {result = Refl}).node
-        tn' = (mkTermNode tn.nodeId home [cid] InstReturn).node
-        rgs' = maybe fg.regions (\rn => replaceRegion ({ stmts := rn.stmts ++ [cid] } rn) fg.regions)
-                     (lookupRegion home fg.regions)
-    in { nodes := replaceNode tn' (fg.nodes ++ [call]), regions := rgs' } fg
-  _ => fg
-
 -- ---------------------------------------------------------------------------
 -- Canonical specialization keys and positional slot origins (HQ 06:30 / 06:37).
 -- ---------------------------------------------------------------------------
