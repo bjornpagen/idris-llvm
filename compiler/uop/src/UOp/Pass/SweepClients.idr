@@ -1355,24 +1355,28 @@ decEqSum0 with (irrelevantEq (equalNatSound 0 0 Refl))
 noFinFuel Refl f = case f of {}
 
 0 evalWorkerTrue : (oracle : HostOracle) -> (0 acc : Accessible LT 1) ->
-                   evalRegionWith oracle 1 acc SweepClients.wcBeforeMod.fns SweepClients.wcWorkerB
-                     SweepClients.wcWorkerB.root [] (MkScope [] []) UOp.Eval.emptyHeap
-                     = Right ((TSum 0 ** VCell (At 1)), SweepClients.wcCellHeap, MkFuelRem 0 LTEZero)
+                   (le : LTE 0 1 **
+                     evalRegionWith oracle 1 acc SweepClients.wcBeforeMod.fns SweepClients.wcWorkerB
+                       SweepClients.wcWorkerB.root [] (MkScope [] []) UOp.Eval.emptyHeap
+                       = Right ((TSum 0 ** VCell (At 1)), SweepClients.wcCellHeap, MkFuelRem 0 le))
 evalWorkerTrue _ (Access _) with (irrelevantEq (equalNatSound 0 0 Refl))
-  _ | Refl = Refl
+  _ | Refl = (_ ** Refl)
 
 0 evalBeforeTrueStep : (oracle : HostOracle) -> (0 acc : Accessible LT 2) ->
-                       evalRegionWith oracle 2 acc SweepClients.wcBeforeMod.fns SweepClients.wcCallerB
-                         SweepClients.wcCallerB.root [] (MkScope [] []) UOp.Eval.emptyHeap
-                         = Right ((TBool ** VBool True), SweepClients.wcCellHeap, MkFuelRem 0 LTEZero)
+                       (le : LTE 0 2 **
+                         evalRegionWith oracle 2 acc SweepClients.wcBeforeMod.fns SweepClients.wcCallerB
+                           SweepClients.wcCallerB.root [] (MkScope [] []) UOp.Eval.emptyHeap
+                           = Right ((TBool ** VBool True), SweepClients.wcCellHeap, MkFuelRem 0 le))
 evalBeforeTrueStep oracle (Access rec) with (irrelevantEq (equalNatSound 0 0 Refl))
-  _ | Refl = rewrite evalWorkerTrue oracle (rec 1 (LTESucc reflexive)) in rewrite decEqSum0 in Refl
+  _ | Refl with (evalWorkerTrue oracle (rec 1 (LTESucc reflexive)))
+    _ | (_ ** eqW) = rewrite eqW in rewrite decEqSum0 in (_ ** Refl)
 
 0 evalBeforeTrue : (oracle : HostOracle) ->
                    runFnWith oracle 2 SweepClients.wcBeforeMod.fns SweepClients.wcCallerB [] UOp.Eval.emptyHeap
                      = OutReturned (TBool ** VBool True) SweepClients.wcCellHeap
 evalBeforeTrue oracle =
-  rewrite evalBeforeTrueStep oracle (sizeAccessible (the Nat 2)) in Refl
+  let 0 (_ ** eq) = evalBeforeTrueStep oracle (sizeAccessible (the Nat 2))
+  in rewrite eq in Refl
 
 0 evalAfterFuel0 : (oracle : HostOracle) ->
                    runFnWith oracle Z SweepClients.wcAfterMod.fns SweepClients.wcCallerA [] UOp.Eval.emptyHeap
