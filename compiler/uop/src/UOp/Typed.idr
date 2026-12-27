@@ -64,7 +64,7 @@ switchKey : ConstVal -> Maybe Integer
 switchKey (CBits w s raw) = Just (interpBits w s raw)
 switchKey (CBool b) = Just (if b then 1 else 0)
 switchKey (CChar c) = Just (cast (ord c))
-switchKey (CFin _ v) = Just (cast v)
+switchKey (CFin b v) = if isValidFinBound b && v < b then Just (cast v) else Nothing
 switchKey _ = Nothing
 
 public export

@@ -159,21 +159,35 @@ public export
 invalidFinOpsRejected =
   (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
 
-0 foldAluEqInvalidFin0 : foldAlu AluEq TBool [CFin 0 0, CFin 0 0] = Nothing
-foldAluEqInvalidFin0 with (decideAluTyping AluEq [TFin 0, TFin 0] TBool)
-  _ | Nothing = Refl
-  _ | Just (ATBin (ABTEqFin {valid})) = absurd valid
-
-0 foldCastWidenInvalidFin0 : foldCast CastNumWiden TBig (CFin 0 0) = Nothing
-foldCastWidenInvalidFin0 with (decideCastTyping CastNumWiden (TFin 0) TBig)
-  _ | Nothing = Refl
-  _ | Just (CTFinWiden {valid}) = absurd valid
-
 public export
 0 foldInvalidFinRejected :
   (foldAlu AluEq TBool [CFin 0 0, CFin 0 0] = Nothing,
-   foldCast CastNumWiden TBig (CFin 0 0) = Nothing)
-foldInvalidFinRejected = (foldAluEqInvalidFin0, foldCastWidenInvalidFin0)
+   foldAlu AluEq TBool [CFin 3 5, CFin 3 5] = Nothing,
+   foldAlu AluEq TBool [CFin 5 4, CFin 5 4] = Just (CBool True),
+   foldCast CastNumWiden TBig (CFin 0 0) = Nothing,
+   foldCast CastNumWiden TBig (CFin 3 5) = Nothing,
+   foldCast CastBitcast (TInt W8 Unsigned) (CFin 3 5) = Nothing,
+   foldCast CastNumWiden TBig (CFin 5 4) = Just (CBig 4))
+foldInvalidFinRejected = (Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+
+public export
+0 switchKeyFinLaws :
+  (switchKey (CFin 0 0) = Nothing,
+   switchKey (CFin 1 0) = Nothing,
+   switchKey (CFin 256 0) = Nothing,
+   switchKey (CFin 3 5) = Nothing,
+   switchKey (CFin 5 4) = Just 4,
+   switchKey (CFin 3 2) = Just 2)
+switchKeyFinLaws = (Refl, Refl, Refl, Refl, Refl, Refl)
+
+public export
+0 localOnlyRejectsLinear :
+  (isSendTy UOp.Types.emptyTypeEnv TBuilder = False,
+   isSendTy UOp.Types.emptyTypeEnv TBuffer = False,
+   isSendTy UOp.Types.emptyTypeEnv TReuseTok = False,
+   isSendTy UOp.Types.emptyTypeEnv (THolePtr TUnit) = False,
+   isSendTy UOp.Types.emptyTypeEnv (TFin 5) = True)
+localOnlyRejectsLinear = (Refl, Refl, Refl, Refl, Refl)
 
 0 decEqReflWidth : (w : Width) -> decEqWidth w w = Yes Refl
 decEqReflWidth w with (decEqWidth w w)

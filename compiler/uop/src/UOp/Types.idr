@@ -556,6 +556,7 @@ inspectTy (Undeclared known) visit (THolePtr t) acc = inspectTy (Undeclared know
 inspectTy (Undeclared known) _ (TClosure cid) acc = if known cid then Just acc else Nothing
 inspectTy LocalOnly _ (TClosure _) _ = Nothing
 inspectTy PromisedCell _ (TClosure _) _ = Nothing
+inspectTy LocalOnly _ TBuilder _ = Nothing
 inspectTy LocalOnly _ TBuffer _ = Nothing
 inspectTy LocalOnly _ (TIORef _) _ = Nothing
 inspectTy LocalOnly _ (TIOArray _) _ = Nothing

@@ -535,9 +535,20 @@ constants [] = []
 constants (c :: cs) = constant c :: constants cs
 
 public export
+finConstInRange : ConstVal -> Bool
+finConstInRange (CFin b v) = isValidFinBound b && v < b
+finConstInRange _          = True
+
+public export
 foldAlu : AluOp -> Ty -> List ConstVal -> Maybe ConstVal
-foldAlu op t cs = decideAluTyping op (map constTy cs) t >>= \ty => written (scalarAlu ty (constants cs))
+foldAlu op t cs =
+  if all finConstInRange cs
+    then decideAluTyping op (map constTy cs) t >>= \ty => written (scalarAlu ty (constants cs))
+    else Nothing
 
 public export
 foldCast : CastOp -> Ty -> ConstVal -> Maybe ConstVal
-foldCast op t c = decideCastTyping op (constTy c) t >>= \ty => written (scalarCast ty (constant c))
+foldCast op t c =
+  if finConstInRange c
+    then decideCastTyping op (constTy c) t >>= \ty => written (scalarCast ty (constant c))
+    else Nothing
