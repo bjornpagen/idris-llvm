@@ -9,6 +9,7 @@ module UOp.Pass.DropSpec
 import Data.DPair
 import Data.List
 import Data.Maybe
+import Data.Nat
 import Linear.ST
 import UOp.Arena
 import UOp.Op
