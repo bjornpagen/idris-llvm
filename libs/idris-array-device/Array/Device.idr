@@ -66,23 +66,10 @@ public export
 ConstructedSources : Type
 ConstructedSources = (o : KernelOrder) -> (c : KernelConstruction) -> ConstructedKernel c -> IO (Either String (ConstructedTranslation o c))
 
-||| Authorize a sealed `Front.AdmittedKernel` for output emission via
-||| `UOp.Emit.Delivery.authorizeOutput`, refusing `RequestOnly` deliveries.
-export
-authorizeAdmittedKernel :
-  {0 ord : KernelOrder} -> {0 spec : KernelConstruction} ->
-  {0 intent : Execution (kernelHardware ord) UOp.ExtSym.noImports} ->
-  {0 world : _} ->
-  String -> AdmittedKernel ord spec intent world ->
-  Build (Either String (ConstructedTranslation ord spec))
-authorizeAdmittedKernel requestPath (Element src (bound, _)) = do
-  Just permit <- authorizeOutput (kernelHardware ord) requestPath src
-    | Nothing => pure (Left "kernel admission requires GenerateCode delivery")
-  pure (Right (Element src (bound, permit)))
-
 ||| Bridge an A3 `Front.deriveAndAdmitExactKernel` / A8
 ||| `UOp.Schedule.Contraction.deriveAndAuthorizeExactKernel` issuer directly
-||| into `ConstructedSources` for `compileArray` and `resident_projection`.
+||| into `ConstructedSources` for `compileArray` and `resident_projection`,
+||| delegating authorization to `UOp.Schedule.Contraction.authorizeAdmittedKernel`.
 export
 sourcesFromAdmitted :
   String ->

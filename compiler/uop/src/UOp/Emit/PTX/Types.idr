@@ -213,19 +213,28 @@ ptxBitSuffix W64 = ".b64"
 ptxBitSuffix _   = ".b32"
 
 public export
+isHalfFloat : PtxFloatTy -> Bool
+isHalfFloat PF16  = True
+isHalfFloat PBF16 = True
+isHalfFloat _     = False
+
+public export
+ptxFloatSuffix : PtxFloatTy -> String
+ptxFloatSuffix PF64 = ".f64"
+ptxFloatSuffix _    = ".f32"
+
+public export
 ptxScalarArithTy : PtxScalarTy -> String
-ptxScalarArithTy PSBool         = ".pred"
-ptxScalarArithTy (PSInt w s)    = ptxIntSuffix w s
-ptxScalarArithTy (PSFloat PF64) = ".f64"
-ptxScalarArithTy (PSFloat _)    = ".f32"
+ptxScalarArithTy PSBool       = ".pred"
+ptxScalarArithTy (PSInt w s)  = ptxIntSuffix w s
+ptxScalarArithTy (PSFloat ft) = ptxFloatSuffix ft
 
 public export
 ptxScalarMoveTy : PtxScalarTy -> String
-ptxScalarMoveTy PSBool         = ".pred"
-ptxScalarMoveTy (PSInt W64 _)  = ".b64"
-ptxScalarMoveTy (PSInt _ _)    = ".b32"
-ptxScalarMoveTy (PSFloat PF64) = ".f64"
-ptxScalarMoveTy (PSFloat _)    = ".f32"
+ptxScalarMoveTy PSBool        = ".pred"
+ptxScalarMoveTy (PSInt W64 _) = ".b64"
+ptxScalarMoveTy (PSInt _ _)   = ".b32"
+ptxScalarMoveTy (PSFloat ft)  = ptxFloatSuffix ft
 
 public export
 ptxScalarShift : PtxScalarTy -> Nat
@@ -235,18 +244,17 @@ public export
 ptxScalarBytes : PtxScalarTy -> Nat
 ptxScalarBytes = byteWidth . ptxScalarInfo
 
+isI64Min : Width -> Signedness -> Integer -> Bool
+isI64Min W64 Signed raw = interpBits W64 Signed raw == (-9223372036854775808)
+isI64Min _   _      _   = False
+
 public export
 ptxIntLit : Width -> Signedness -> Integer -> String
 ptxIntLit w s raw =
-  let v = interpBits w s raw
-  in if w == W64 && s == Signed && v == (-9223372036854775808)
-       then "0x8000000000000000"
-       else show v
+  if isI64Min w s raw then "0x8000000000000000" else show (interpBits w s raw)
 
 ptxIntImmSuffix : Width -> Signedness -> Integer -> String
-ptxIntImmSuffix W64 Signed raw =
-  if interpBits W64 Signed raw == (-9223372036854775808) then ".b64" else ".s64"
-ptxIntImmSuffix w s _ = ptxIntSuffix w s
+ptxIntImmSuffix w s raw = if isI64Min w s raw then ".b64" else ptxIntSuffix w s
 
 public export
 ptxIntMoveOpc : Width -> Signedness -> Integer -> String
@@ -645,14 +653,11 @@ canonIntP _   _        _ = id
 
 public export
 canonFloatP : PtxFloatTy -> String -> PtxState -> PtxState
-canonFloatP ft r st0 = case ft of
-  PF16  => roundHalf "f16"
-  PBF16 => roundHalf "bf16"
-  _     => st0
-  where
-    roundHalf : String -> PtxState
-    roundHalf nm = let (h, s1) = allocS RC_B16 st0
-                   in op2 ("cvt.f32." ++ nm) r h (op2 ("cvt.rn." ++ nm ++ ".f32") h r s1)
+canonFloatP ft r st0 =
+  if isHalfFloat ft
+    then let (h, s1) = rB16 st0; nm = show ft
+         in op2 ("cvt.f32." ++ nm) r h (op2 ("cvt.rn." ++ nm ++ ".f32") h r s1)
+    else st0
 
 public export
 maskSubWordP : Width -> Signedness -> String -> PtxState -> (String, PtxState)
@@ -675,13 +680,14 @@ public export
 emitLoadIntoScalarP : PtxScalarTy -> String -> String -> String -> PtxState -> PtxState
 emitLoadIntoScalarP sc dst addr space st0 =
   let mem = "[" ++ addr ++ "]"
-      ldHalf = \nm => let (t, st1) = allocS RC_B16 st0
-                      in op2 ("cvt.f32." ++ nm) dst t (op2 ("ld" ++ space ++ ".b16") t mem st1)
   in case sc of
        PSBool => let (t, st1) = r32 st0
                  in op3 "setp.ne.u32" dst t "0" (op2 ("ld" ++ space ++ ".u8") t mem st1)
-       PSFloat PF16  => ldHalf "f16"
-       PSFloat PBF16 => ldHalf "bf16"
+       PSFloat ft =>
+         if isHalfFloat ft
+           then let (t, st1) = rB16 st0
+                in op2 ("cvt.f32." ++ show ft) dst t (op2 ("ld" ++ space ++ ".b16") t mem st1)
+           else op2 ("ld" ++ space ++ ptxScalarMemTy sc) dst mem st0
        _ => op2 ("ld" ++ space ++ ptxScalarMemTy sc) dst mem st0
 
 public export
@@ -695,13 +701,14 @@ emitStoreScalarP : PtxScalarTy -> String -> String -> Bool -> PtxState -> PtxSta
 emitStoreScalarP sc addr val shared st0 =
   let sp  = if shared then ".shared" else ".global"
       mem = "[" ++ addr ++ "]"
-      stHalf = \nm => let (t, st1) = allocS RC_B16 st0
-                      in op2 ("st" ++ sp ++ ".b16") mem t (op2 ("cvt.rn." ++ nm ++ ".f32") t val st1)
   in case sc of
        PSBool => let (t, st1) = r32 st0
                  in op2 ("st" ++ sp ++ ".u8") mem t (selp ".u32" t "1" "0" val st1)
-       PSFloat PF16  => stHalf "f16"
-       PSFloat PBF16 => stHalf "bf16"
+       PSFloat ft =>
+         if isHalfFloat ft
+           then let (t, st1) = rB16 st0
+                in op2 ("st" ++ sp ++ ".b16") mem t (op2 ("cvt.rn." ++ show ft ++ ".f32") t val st1)
+           else op2 ("st" ++ sp ++ ptxScalarMemTy sc) mem val st0
        _ => op2 ("st" ++ sp ++ ptxScalarMemTy sc) mem val st0
 
 public export
@@ -808,7 +815,7 @@ emitCombineScalarP ac PSBool dst a b st =
     AcXor => Right (op3 "xor.pred" dst a b st)
     _     => Left (PtxCombine ac PSBool)
 emitCombineScalarP ac (PSFloat ft) dst a b st =
-  let sfx = if ft == PF64 then ".f64" else ".f32"
+  let sfx = ptxFloatSuffix ft
   in case ac of
        AcAdd => Right (canonFloatP ft dst (op3 ("add.rn" ++ sfx) dst a b st))
        AcMul => Right (canonFloatP ft dst (op3 ("mul.rn" ++ sfx) dst a b st))

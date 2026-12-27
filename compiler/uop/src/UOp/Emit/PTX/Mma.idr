@@ -6,6 +6,7 @@ module UOp.Emit.PTX.Mma
 
 import Data.List
 import Data.Maybe
+import Data.Vect
 import UOp.Arena
 import UOp.Emit.GpuCommon
 import UOp.Emit.PTX.Types
@@ -20,6 +21,9 @@ import UOp.Types
 operand : GpuKernelSpec p -> Nat -> Either PtxFault UOpId
 operand spec slot = maybe (Left (PtxDevice (MissingParam spec.name slot))) Right
                           (rootParamIdM (indexKernel spec) spec.body.root slot)
+
+operandReg : GpuKernelSpec p -> PtxState -> Nat -> Either PtxFault String
+operandReg spec st slot = operand spec slot >>= lookupRegP st
 
 amperePtxElem : AmpereInputTy -> String
 amperePtxElem AmpereF16  = "f16"
@@ -55,11 +59,8 @@ emitWarpOrigin shift cols rWarp rWm rWn wm wn =
   . op3 "shr.u32" rWm rWarp (show shift)
 
 rangeN : Nat -> List Nat
-rangeN n = go n []
-  where
-    go : Nat -> List Nat -> List Nat
-    go 0 acc = acc
-    go (S i) acc = go i (i :: acc)
+rangeN Z     = []
+rangeN (S k) = [0..k]
 
 allocAccQuad : PtxState -> ((String, String, String, String), PtxState)
 allocAccQuad s0 =
@@ -92,28 +93,24 @@ emitWarpMma artifact params tile p _ _ = do
   let mElem = amperePtxElem p.inTy
       sc = tile.sched
       stages = sc.pipelineStages
-  aid <- operand spec tile.desc.lhsSlot
-  bid <- operand spec tile.desc.rhsSlot
-  cid <- operand spec tile.desc.outBufSlot
   st1 <- loadValidatedParamsP artifact params
-  rdA <- lookupRegP st1 aid
-  rdB <- lookupRegP st1 bid
-  rdC <- lookupRegP st1 cid
+  rdA <- operandReg spec st1 tile.desc.lhsSlot
+  rdB <- operandReg spec st1 tile.desc.rhsSlot
+  rdC <- operandReg spec st1 tile.desc.outBufSlot
   let (rdM, s2) = dimRegP tile.rows st1
       (rdN, s3) = dimRegP tile.cols s2
       (rdK, s4) = dimRegP tile.inner s3
-      (rCx, s5) = r32 s4; (rCy, s6) = r32 s5; (rTid, s7) = r32 s6
-      (rWarp, s8) = r32 s7; (rLane, s9) = r32 s8; (rWm, s10) = r32 s9; (rWn, s11) = r32 s10
-      (rdRowB, s12) = r64 s11; (rdColB, s13) = r64 s12
-      (rSmA0, s14) = r32 s13; (rSmB0, s15) = r32 s14
-      (rStCur, s16) = r32 s15; (rStWr, s17) = r32 s16; (rStAOff, s18) = r32 s17; (rStBOff, s19) = r32 s18
-      (rOff, s20) = r32 s19; (rSwzT, s21) = r32 s20; (rSwz, s22) = r32 s21
-      (rDstS, s23) = r32 s22; (rTmp, s24) = r32 s23
-      (rRowL, s25) = r32 s24; (rColL, s26) = r32 s25
+      ([rCx, rCy, rTid, rWarp, rLane, rWm, rWn, rSmA0, rSmB0, rStCur, rStWr, rStAOff, rStBOff, rOff, rSwzT, rSwz, rDstS, rTmp, rRowL, rColL, rLan15, rLanHi], s5) = allocN 22 RC_S32 s4
+      ([rdRowB, rdColB, rdKb, rdPreKb, rdRow, rdCol, rdT1, rdSrc], s6) = allocN 8 RC_S64 s5
+      ([a0, a1, a2, a3, b0, b1], s7) = allocN 6 RC_B32 s6
+      ([pIgnore, pPastCol, pHasN, pWrap], s8) = allocN 4 RC_Pred s7
       smem = if (boundBill (artifactLaunch artifact)).dynamicSharedBytes > 0
-               then op3 "add.u32" rSmB0 rSmA0 (show (stages * p.stageBA)) (mov ".u32" rSmA0 "smem_dyn" s26)
-               else mov ".u32" rSmB0 (sharedName RightStages) (mov ".u32" rSmA0 (sharedName LeftStages) s26)
-      s27 = mov ".u32" rStWr (show (minus stages 1))
+               then op3 "add.u32" rSmB0 rSmA0 (show (stages * p.stageBA)) (mov ".u32" rSmA0 "smem_dyn" s8)
+               else mov ".u32" rSmB0 (sharedName RightStages) (mov ".u32" rSmA0 (sharedName LeftStages) s8)
+      s27 = op3 "shl.b32" rLanHi rLanHi "4"
+          $ op3 "shr.u32" rLanHi rLane "4"
+          $ op3 "and.b32" rLan15 rLane "15"
+          $ mov ".u32" rStWr (show (minus stages 1))
           $ mov ".u32" rStCur "0"
           $ op3 "mul.wide.u32" rdColB rCx (show sc.tileN)
           $ op3 "mul.wide.u32" rdRowB rCy (show sc.tileM)
@@ -124,16 +121,7 @@ emitWarpMma artifact params tile p _ _ = do
           $ mov ".u32" rCy "%ctaid.y"
           $ mov ".u32" rCx "%ctaid.x" smem
       tilePairs = [(mi, ni) | mi <- rangeN p.mTiles, ni <- rangeN p.nTiles]
-      (accs, s28) = allocTileAccs tilePairs s27
-      (a0, s29) = rB32 s28; (a1, s30) = rB32 s29; (a2, s31) = rB32 s30; (a3, s32) = rB32 s31
-      (b0, s33) = rB32 s32; (b1, s34) = rB32 s33
-      (rdKb, s35) = r64 s34; (rdPreKb, s36) = r64 s35; (rdRow, s37) = r64 s36
-      (rdCol, s38) = r64 s37; (rdT1, s39) = r64 s38; (rdSrc, s40) = r64 s39
-      (pIgnore, s41) = rP s40; (pPastCol, s42) = rP s41; (pHasN, s43) = rP s42; (pWrap, s44) = rP s43
-      (rLan15, s45) = r32 s44; (rLanHi, s46) = r32 s45
-      s47 = op3 "shl.b32" rLanHi rLanHi "4"
-          $ op3 "shr.u32" rLanHi rLane "4"
-          $ op3 "and.b32" rLan15 rLane "15" s46
+      (accs, s47) = allocTileAccs tilePairs s27
       as = "{" ++ a0 ++ ", " ++ a1 ++ ", " ++ a2 ++ ", " ++ a3 ++ "}"
       bs = "{" ++ b0 ++ ", " ++ b1 ++ "}"
       -- Strides are multiples of 8 halfwords. Out-of-bounds lanes redirect `src`
@@ -145,24 +133,30 @@ emitWarpMma artifact params tile p _ _ = do
                    $ op3 "add.u64" rdT1 rdCol "8"
                    $ op3 "setp.ge.u64" pIgnore rdRow height s
         in insn ("cp.async.cg.shared.global [" ++ rDstS ++ "], [" ++ rdSrc ++ "], " ++ show ampereCopyBytes ++ ", " ++ pIgnore ++ ";")
-           $ insn ("selp.b64 " ++ rdSrc ++ ", " ++ base ++ ", " ++ rdSrc ++ ", " ++ pIgnore ++ ";")
+           $ selp ".b64" rdSrc base rdSrc pIgnore
            $ emitMatAddr rdT1 base rdRow stride rdCol "1" rdSrc bounds
+      swizzledSmem : CuteSwizzle -> String -> String -> PtxState -> PtxState
+      swizzledSmem sw smBase smOff =
+        op3 "add.u32" rDstS rDstS rSwz
+        . op3 "add.u32" rDstS smBase smOff
+        . emitCuteSwizzlePtx sw rOff rSwzT rSwz
+        . op3 "or.b32" rOff rOff rTmp
+        . op3 "shl.b32" rOff rRowL (show (snd (rowPackets sw) + 4))
+      stageOffs : String -> PtxState -> PtxState
+      stageOffs stIdx = op3 "mul.lo.u32" rStBOff stIdx (show p.stageBB) . op3 "mul.lo.u32" rStAOff stIdx (show p.stageBA)
+      bumpStage : String -> PtxState -> PtxState
+      bumpStage r = selp ".u32" r "0" r pWrap . op3 "setp.ge.u32" pWrap r (show stages) . op3 "add.u32" r r "1"
       emitChunk : Bool -> String -> String -> Nat -> PtxState -> PtxState
       emitChunk lhs kbR stage ch s =
         let sw = if lhs || tr then Swizzle243 else Swizzle343
             (packets, bits) = rowPackets sw
             (base, rows) = if lhs then (rSmA0, p.aRowsPerChunk) else (rSmB0, p.bRowsPerChunk)
-            sa = op3 "shl.b32" rColL rTmp "3"
+            sa = op3 "shl.b32" rTmp rTmp "4"
+               $ op3 "shl.b32" rColL rTmp "3"
                $ op3 "and.b32" rTmp rTid (show (minus packets 1))
                $ addRowChunk rRowL (ch * rows)
                $ op3 "shr.u32" rRowL rTid (show bits) s
-            sb = op3 "or.b32" rOff rOff rTmp
-               $ op3 "shl.b32" rTmp rTmp "4"
-               $ op3 "shl.b32" rOff rRowL (show (bits + 4)) sa
-            dst = op3 "add.u32" rDstS rDstS rSwz
-                $ op3 "add.u32" rDstS base stage
-                $ emitCuteSwizzlePtx sw rOff rSwzT rSwz sb
-            sd = op2 "cvt.u64.u32" rdCol rColL (op2 "cvt.u64.u32" rdRow rRowL dst)
+            sd = op2 "cvt.u64.u32" rdCol rColL (op2 "cvt.u64.u32" rdRow rRowL (swizzledSmem sw base stage sa))
         in if lhs then copyVector rdA rdM rdK $ op3 "add.u64" rdCol kbR rdCol $ op3 "add.u64" rdRow rdRowB rdRow sd
            else if tr then copyVector rdB rdN rdK $ op3 "add.u64" rdCol kbR rdCol $ op3 "add.u64" rdRow rdColB rdRow sd
            else copyVector rdB rdK rdN $ op3 "add.u64" rdCol rdColB rdCol $ op3 "add.u64" rdRow kbR rdRow sd
@@ -185,12 +179,8 @@ emitWarpMma artifact params tile p _ _ = do
             doTile s (mi, ni, (c0, c1, c2, c3)) =
               let cs = "{" ++ c0 ++ ", " ++ c1 ++ ", " ++ c2 ++ ", " ++ c3 ++ "}"
                   sA = op2 "ldmatrix.sync.aligned.m8n8.x4.shared.b16" as ("[" ++ rDstS ++ "]")
-                     $ op3 "add.u32" rDstS rDstS rSwz
-                     $ op3 "add.u32" rDstS rSmA0 rStAOff
-                     $ emitCuteSwizzlePtx Swizzle243 rOff rSwzT rSwz
-                     $ op3 "or.b32" rOff rOff rTmp
+                     $ swizzledSmem Swizzle243 rSmA0 rStAOff
                      $ op3 "add.u32" rTmp rLanHi (show kByte)
-                     $ op3 "shl.b32" rOff rRowL (show (snd (rowPackets Swizzle243) + 4))
                      $ op3 "add.u32" rRowL rRowL rLan15
                      $ op3 "add.u32" rRowL rWm (show (mi * 16)) s
                   bRow = if tr
@@ -205,12 +195,7 @@ emitWarpMma artifact params tile p _ _ = do
                        $ op3 "add.u32" rRowL rLan15 (show kHalf) sA
                   sw = if tr then Swizzle243 else Swizzle343
                   bLoad = "ldmatrix.sync.aligned.m8n8.x2" ++ (if tr then "" else ".trans") ++ ".shared.b16"
-                  sB = op2 bLoad bs ("[" ++ rDstS ++ "]")
-                     $ op3 "add.u32" rDstS rDstS rSwz
-                     $ op3 "add.u32" rDstS rSmB0 rStBOff
-                     $ emitCuteSwizzlePtx sw rOff rSwzT rSwz
-                     $ op3 "or.b32" rOff rOff rTmp
-                     $ op3 "shl.b32" rOff rRowL (show (snd (rowPackets sw) + 4)) bRow
+                  sB = op2 bLoad bs ("[" ++ rDstS ++ "]") (swizzledSmem sw rSmB0 rStBOff bRow)
               in insn ("mma.sync.aligned.m16n8k16.row.col.f32." ++ mElem ++ "." ++ mElem ++ ".f32 "
                        ++ cs ++ ", " ++ as ++ ", " ++ bs ++ ", " ++ cs ++ ";") sB
         in foldl doTile s0 accs
@@ -220,11 +205,9 @@ emitWarpMma artifact params tile p _ _ = do
   -- the previous step (WAR), so the prefetch into `rStWr` overlaps with MMA on `rStCur`.
   let (hdrL, s48) = freshLbl "mma_k_hdr" (mov ".u64" rdKb "0" s47)
       s49 = foldl (\s, si => emitPrologueStage si s) s48 (rangeN (minus stages 1))
-      s50 = op3 "mul.lo.u32" rStBOff rStCur (show p.stageBB)
-          $ op3 "mul.lo.u32" rStAOff rStCur (show p.stageBA)
+      s50 = stageOffs rStCur
           $ emitAsyncStage rdPreKb rStAOff rStBOff
-          $ op3 "mul.lo.u32" rStBOff rStWr (show p.stageBB)
-          $ op3 "mul.lo.u32" rStAOff rStWr (show p.stageBA)
+          $ stageOffs rStWr
           $ op3 "add.u64" rdPreKb rdKb (show ((minus stages 1) * sc.tileK))
           $ insn "bar.sync 0;"
           $ insn ("cp.async.wait_group " ++ show (minus stages 2) ++ ";")
@@ -234,20 +217,14 @@ emitWarpMma artifact params tile p _ _ = do
           $ insn ("@" ++ pHasN ++ " bra " ++ hdrL ++ ";")
           $ op3 "setp.lt.u64" pHasN rdKb rdK
           $ op3 "add.u64" rdKb rdKb (show sc.tileK)
-          $ insn ("selp.u32 " ++ rStWr ++ ", 0, " ++ rStWr ++ ", " ++ pWrap ++ ";")
-          $ op3 "setp.ge.u32" pWrap rStWr (show stages)
-          $ op3 "add.u32" rStWr rStWr "1"
-          $ insn ("selp.u32 " ++ rStCur ++ ", 0, " ++ rStCur ++ ", " ++ pWrap ++ ";")
-          $ op3 "setp.ge.u32" pWrap rStCur (show stages)
-          $ op3 "add.u32" rStCur rStCur "1" s51
+          $ bumpStage rStWr $ bumpStage rStCur s51
       -- C-fragment lane offsets matching `UOp.Proof.TensorCore.ampereFragC`
-      (rGrp, s53) = r32 s52; (rTg, s54) = r32 s53
-      (rR0, s55) = r32 s54; (rR1, s56) = r32 s55; (rC0, s57) = r32 s56; (rC1, s58) = r32 s57
-      (dR, s59) = r64 s58; (dC, s60) = r64 s59; (dDst, s61) = r64 s60
-      (pR, s62) = rP s61; (pC2, s63) = rP s62; (pOk, s64) = rP s63
+      ([rGrp, rTg, rR0, rR1, rC0, rC1], s53) = allocN 6 RC_S32 s52
+      ([dR, dC, dDst], s54) = allocN 3 RC_S64 s53
+      ([pR, pC2, pOk], s55) = allocN 3 RC_Pred s54
       s65 = op3 "shl.b32" rTg rTg "1"
           $ op3 "and.b32" rTg rLane "3"
-          $ op3 "shr.u32" rGrp rLane "2" s64
+          $ op3 "shr.u32" rGrp rLane "2" s55
       stAcc : String -> String -> String -> PtxState -> PtxState
       stAcc rr rc fv s =
         let (sk, sa) = freshLbl "epi_sk" s
@@ -379,7 +356,7 @@ emitTcGen05 artifact params m plan _ _ = do
           plan.stageBA == 4096 && plan.stageBB == 2048 && plan.kSteps == 1)
      (Left (PtxTcShape m.inner m.cols m.outStride plan))
   st <- loadValidatedParamsP artifact params
-  let param = \slot => operand (artifactSpec artifact) slot >>= lookupRegP st
+  let param = operandReg (artifactSpec artifact) st
   a <- param m.desc.lhsSlot
   b <- param m.desc.rhsSlot
   c <- param m.desc.outBufSlot

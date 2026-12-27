@@ -760,69 +760,51 @@ verifySource order input src bound permit with (prepareArrays OptNotesOff (kerne
           in Right (Element (Checked order entry form admitted owned) ((Refl, Refl, Refl), Refl))
     _ | _ = Left NotClosed
 
-authorizeAdmitted :
-  {0 ord : KernelOrder} -> {0 spec : KernelConstruction} ->
-  {0 intent : Execution (kernelHardware ord) UOp.ExtSym.noImports} ->
-  {0 world : CheckedWorld} ->
-  String -> Either FrontErr (AdmittedKernel ord spec intent world) ->
-  Build (Either String (Subset (SourceGraph (kernelHardware ord) UOp.ExtSym.noImports)
+||| Authorized kernel source carrying an output `Permission` from `UOp.Emit.Delivery`.
+public export
+AuthorizedKernel : KernelOrder -> KernelConstruction -> Type
+AuthorizedKernel ord spec =
+  Subset (SourceGraph (kernelHardware ord) UOp.ExtSym.noImports)
     (\src => ((src.input.mod = kernelModule (sourceGraph (constructKernel spec)) [],
                src.intent.artifact = EmitKernel (constructKernel spec) ord),
-              Permission src))))
-authorizeAdmitted _ (Left err) = pure (Left (show err))
-authorizeAdmitted requestPath (Right (Element src (bound, _))) = do
+              Permission src))
+
+||| Sole A8 caller of `UOp.Emit.Delivery.authorizeOutput`. Refuses `RequestOnly`
+||| deliveries so every kernel passed to `verifySource` carries an output `Permission`.
+export
+authorizeAdmittedKernel :
+  {0 ord : KernelOrder} -> {0 spec : KernelConstruction} ->
+  {0 intent : Execution (kernelHardware ord) UOp.ExtSym.noImports} ->
+  {0 world : _} ->
+  String -> AdmittedKernel ord spec intent world ->
+  Build (Either String (AuthorizedKernel ord spec))
+authorizeAdmittedKernel requestPath (Element src (bound, _)) = do
   Just permit <- authorizeOutput (kernelHardware ord) requestPath src
     | Nothing => pure (Left "kernel admission requires GenerateCode delivery")
   pure (Right (Element src (bound, permit)))
 
-||| Direct production caller of A3's `Front.admitKernel` and A7's
-||| `UOp.Emit.Delivery.authorizeOutput`. Refuses `RequestOnly` deliveries so
-||| every kernel passed to `verifySource` carries an output `Permission`.
-export
-admitAndAuthorizeKernel :
-  (world : CheckedWorld) ->
-  {0 gd : GlobalDef} ->
-  (0 owner : Declaration world gd) ->
-  (0 localRoot : (producerModule owner == worldRoot world) = True) ->
-  (site : KernelSite) ->
-  (spec : KernelConstruction) ->
-  (ord : KernelOrder) ->
-  (ck : ConstructedKernel spec) ->
-  (0 provenance : KernelOrigin world gd owner site spec ord) ->
-  (intent : Execution (kernelHardware ord) UOp.ExtSym.noImports) ->
-  (0 intentEq : intent.artifact = EmitKernel (constructKernel spec) ord) ->
-  (requestPath : String) ->
-  Build (Either String (Subset (SourceGraph (kernelHardware ord) UOp.ExtSym.noImports)
-    (\src => ((src.input.mod = kernelModule (sourceGraph (constructKernel spec)) [],
-               src.intent.artifact = EmitKernel (constructKernel spec) ord),
-              Permission src))))
-admitAndAuthorizeKernel world owner localRoot site spec ord ck provenance intent intentEq requestPath =
-  authorizeAdmitted requestPath
-    (admitKernel world owner localRoot site spec ord ck provenance intent intentEq requestPath)
-
 ||| End-to-end A3↔A8 P0 caller: derives provenance from a checked `PMDef` via
 ||| `Front.deriveAndAdmitExactKernel` and authorizes emission via
-||| `UOp.Emit.Delivery.authorizeOutput`. Rejects swapped declarations, targets,
+||| `authorizeAdmittedKernel`. Rejects swapped declarations, targets,
 ||| orders, bare `generalKernel`, and `RequestOnly` deliveries.
 export
 deriveAndAuthorizeExactKernel :
   (world : CheckedWorld) ->
+  (auth : KernelProducers) ->
   {0 gd : GlobalDef} ->
   (owner : Declaration world gd) ->
-  (ordinal : Nat) ->
   (ord : KernelOrder) ->
   (spec : KernelConstruction) ->
   (intent : Execution (kernelHardware ord) UOp.ExtSym.noImports) ->
   (0 intentEq : intent.artifact = EmitKernel (constructKernel spec) ord) ->
   (requestPath : String) ->
-  IO (Either String (Subset (SourceGraph (kernelHardware ord) UOp.ExtSym.noImports)
-    (\src => ((src.input.mod = kernelModule (sourceGraph (constructKernel spec)) [],
-               src.intent.artifact = EmitKernel (constructKernel spec) ord),
-              Permission src))))
-deriveAndAuthorizeExactKernel world owner ordinal ord spec intent intentEq requestPath =
-  coreRun (deriveAndAdmitExactKernel world owner ordinal ord spec intent intentEq requestPath)
+  IO (Either String (AuthorizedKernel ord spec))
+deriveAndAuthorizeExactKernel world auth owner ord spec intent intentEq requestPath =
+  coreRun (deriveAndAdmitExactKernel world auth owner ord spec intent intentEq requestPath)
     (\err => pure (Left (show err)))
-    (\res => do
-      Right out <- runEitherT (authorizeAdmitted requestPath res)
-        | Left err => pure (Left (show err))
-      pure out)
+    (\case
+      Left err => pure (Left (show err))
+      Right admitted => do
+        Right out <- runEitherT (authorizeAdmittedKernel requestPath admitted)
+          | Left err => pure (Left (show err))
+        pure out)

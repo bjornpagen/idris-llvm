@@ -134,23 +134,36 @@ f64GeluCoeffBits = 0x3FA6E4E26D4801F7 -- 0.044715
 f64Sqrt2OverPiBits : Bits64
 f64Sqrt2OverPiBits = 0x3FE9884533D43651 -- sqrt(2 / pi)
 
+tanhLines : String -> String -> List String
+tanhLines arg out =
+  [ "  const bool _pos = (0.0f <= " ++ arg ++ ");"
+  , "  const float _two = 2.0f * " ++ arg ++ ";"
+  , "  const float _e = exp(_pos ? -_two : _two);"
+  , "  const float _t = (1.0f - _e) / (1.0f + _e);"
+  , "  const float " ++ out ++ " = _pos ? _t : -_t;" ]
+
+unrollFor : String -> String -> String -> List String
+unrollFor iv bound suffix =
+  [ "#pragma clang loop unroll(full)"
+  , "for (uint " ++ iv ++ " = 0u; " ++ iv ++ " < " ++ bound ++ "; ++" ++ iv ++ ")" ++ suffix ]
+
+tileCoordsLine : String
+tileCoordsLine = "const uint row_base = tgid2.y * uint(BM), col_base = tgid2.x * uint(BN);"
+
 ||| Overflow-safe FP32 GeGLU activation with exact hex-float bit parity
 ||| against the UOp GELU-tanh DAG (`exp(-2|z|)` avoids overflow for large `|z|`).
 emitGeGluHelper : MetalState -> MetalState
 emitGeGluHelper =
   emitLines 0
-    [ "#ifndef IDRIS_GEGLU_F32_DEFINED"
+    ([ "#ifndef IDRIS_GEGLU_F32_DEFINED"
     , "#define IDRIS_GEGLU_F32_DEFINED"
     , "static inline float idris_geglu_f32(float g, float u) {"
     , "  const float z = " ++ formatMslFloatBits f64Sqrt2OverPiBits
-      ++ " * (g + " ++ formatMslFloatBits f64GeluCoeffBits ++ " * (g * g * g));"
-    , "  const bool pos = (0.0f <= z);"
-    , "  const float two_z = 2.0f * z;"
-    , "  const float e = exp(pos ? -two_z : two_z);"
-    , "  const float t = (1.0f - e) / (1.0f + e);"
-    , "  return (0.5f * g) * (1.0f + (pos ? t : -t)) * u;"
+      ++ " * (g + " ++ formatMslFloatBits f64GeluCoeffBits ++ " * (g * g * g));" ]
+    ++ tanhLines "z" "_th" ++
+    [ "  return (0.5f * g) * (1.0f + _th) * u;"
     , "}"
-    , "#endif" ]
+    , "#endif" ])
 
 argmaxIdentity : String
 argmaxIdentity = mslIdentity DomainMax (TInt W32 Signed)
@@ -179,12 +192,8 @@ emitFormBOnlineHelpers fma =
        ([ "#ifndef IDRIS_SOFTCAP_F32_DEFINED"
        , "#define IDRIS_SOFTCAP_F32_DEFINED"
        , "static inline float idris_softcap_f32(float z, float softcap) {"
-       , "  const float sc_arg = z / softcap;"
-       , "  const float two_a = 2.0f * sc_arg;"
-       , "  const bool pos = (0.0f <= sc_arg);"
-       , "  const float ex = exp(pos ? -two_a : two_a);"
-       , "  const float th = (1.0f - ex) / (1.0f + ex);"
-       , "  return softcap * (pos ? th : -th);"
+       , "  const float sc_arg = z / softcap;" ] ++ tanhLines "sc_arg" "_th" ++
+       [ "  return softcap * _th;"
        , "}"
        , "#endif"
        , "#ifndef " ++ guard
@@ -238,7 +247,7 @@ emitFormBOnlineHelpers fma =
 
 
 emitTileCoords : MetalState -> MetalState
-emitTileCoords = emitLine 1 "const uint row_base = tgid2.y * uint(BM), col_base = tgid2.x * uint(BN);"
+emitTileCoords = emitLine 1 tileCoordsLine
 
 -- MPP assumes unit innermost stride even when a different stride is encoded.
 -- The contraction witness only admits affine views with one contiguous axis.
@@ -307,10 +316,7 @@ blockedNIdxExpr bn sliceOff colExpr krExpr =
 
 emitMacLoop : Nat -> String -> MetalState -> MetalState
 emitMacLoop ind accName =
-  emitLines ind
-    [ "#pragma clang loop unroll(full)"
-    , "for (uint mi = 0u; mi < TM; ++mi) simdgroup_multiply_accumulate(" ++ accName ++ "[mi][ni], mA[mi], mB, " ++ accName ++ "[mi][ni]);"
-    ]
+  emitLines ind (unrollFor "mi" "TM" (" simdgroup_multiply_accumulate(" ++ accName ++ "[mi][ni], mA[mi], mB, " ++ accName ++ "[mi][ni]);"))
 
 streamRhsLoadLines : MetalMmaPlanInfo p -> RhsSlice -> List String
 streamRhsLoadLines plan sl =
@@ -340,14 +346,14 @@ emitRhsSlice ind accName loadLines st0 =
 
 emitMmaNLoop : Nat -> MetalMmaPlanInfo p -> List String -> (RhsSlice -> List String) -> MetalState -> MetalState
 emitMmaNLoop ind plan preamble loadRhs st0 =
-  let st1 = emitLines ind ("#pragma clang loop unroll(full)" :: "for (uint ni = 0u; ni < TN; ++ni) {" :: preamble) st0
+  let st1 = emitLines ind (unrollFor "ni" "TN" " {" ++ preamble) st0
       st2 = foldl (\s, sl => emitRhsSlice (S ind) sl.accName (loadRhs sl) s) st1 (rhsSlicesOf plan.kindPlan)
   in emitLine ind "}" st2
 
 emitStreamWmmaStep : Nat -> MetalMmaPlanInfo p -> MetalState -> MetalState
 emitStreamWmmaStep ind plan st0 =
   let matIn = fmtMatIn plan.contr.inputFormat
-      st1   = emitLines ind [matIn ++ " mA[TM];", "#pragma clang loop unroll(full)", "for (uint mi = 0u; mi < TM; ++mi) {"] st0
+      st1   = emitLines ind (matIn ++ " mA[TM];" :: unrollFor "mi" "TM" " {") st0
       st2   = emitLines (S ind) (loadPairAssign plan.contr.inputFormat plan.alignedA "mA[mi]" "gA + ulong(mi * 8u) * ld_a + k") st1
   in emitMmaNLoop ind plan ["  " ++ matIn ++ " mB;"] (streamRhsLoadLines plan) (emitLine ind "}" st2)
 
@@ -416,16 +422,13 @@ emitBoundaryKLoop ind plan st0 =
       bBufTy                 = mslType plan.pB.ty
       (bBaseLines, bStepLine) = boundaryRhsSetup plan.contr.rhsStorage bBufTy plan.pB.name
       st1 = emitLines ind
-              ([ "bool okM[TM]; ulong offA[TM]; bool okN0[TN], okN1[TN]; uint cB0[TN], cB1[TN];"
-               , "#pragma clang loop unroll(full)"
-               , "for (uint mi = 0u; mi < TM; ++mi) { const uint gr = row_base + sg_r + mi * 8u + l_row; okM[mi] = (gr < dim_m); offA[mi] = ulong(min(gr, dim_m - 1u)) * ld_a + l_col; }"
-               , "#pragma clang loop unroll(full)"
-               , "for (uint ni = 0u; ni < TN; ++ni) { const uint gc0 = col_base + sg_c + ni * 8u + l_col; okN0[ni] = (gc0 < dim_n); okN1[ni] = (gc0 + 1u < dim_n); cB0[ni] = min(gc0, dim_n - 1u); cB1[ni] = min(gc0 + 1u, dim_n - 1u); }"
-               ] ++ bBaseLines ++
+              ([ "bool okM[TM]; ulong offA[TM]; bool okN0[TN], okN1[TN]; uint cB0[TN], cB1[TN];" ]
+               ++ unrollFor "mi" "TM" " { const uint gr = row_base + sg_r + mi * 8u + l_row; okM[mi] = (gr < dim_m); offA[mi] = ulong(min(gr, dim_m - 1u)) * ld_a + l_col; }"
+               ++ unrollFor "ni" "TN" " { const uint gc0 = col_base + sg_c + ni * 8u + l_col; okN0[ni] = (gc0 < dim_n); okN1[ni] = (gc0 + 1u < dim_n); cB0[ni] = min(gc0, dim_n - 1u); cB1[ni] = min(gc0 + 1u, dim_n - 1u); }"
+               ++ bBaseLines ++
                [ "for (; kb + 8u <= dim_k; kb += 8u) {"
-               , "  const ulong k = kb; " ++ matIn ++ " mA[TM];"
-               , "  #pragma clang loop unroll(full)"
-               , "  for (uint mi = 0u; mi < TM; ++mi) { if (okM[mi]) {" ]) st0
+               , "  const ulong k = kb; " ++ matIn ++ " mA[TM];" ]
+               ++ map ("  " ++) (unrollFor "mi" "TM" " { if (okM[mi]) {")) st0
       st2 = emitLines (ind + 2) (loadPairAssign plan.contr.inputFormat plan.alignedA "mA[mi]" (plan.pA.name ++ " + offA[mi] + k")) st1
       st3 = emitLines ind
               [ "  } else { mA[mi].thread_elements()[0] = " ++ zIn ++ "; mA[mi].thread_elements()[1] = " ++ zIn ++ "; } }"
@@ -479,14 +482,13 @@ emitSimdStore plan mode fullGrid st =
         in case mode of
           StoreGeGlu {} => [test ++ "{", "        " ++ activation i, "        " ++ put, "      }"]
           _ => [test ++ put]
-      rows = ["#pragma clang loop unroll(full)", "for (uint mi = 0u; mi < TM; ++mi) {"]
+      rows = unrollFor "mi" "TM" " {"
       scalar : MetalState -> MetalState
       scalar = emitLines 1 (rows ++
         [ "  const uint gr = row_base + sg_r + mi * 8u + l_row;"
-        , "  if (gr < dim_m) {"
-        , "    #pragma clang loop unroll(full)"
-        , "    for (uint ni = 0u; ni < TN; ++ni) {"
-        , "      const uint gc0 = col_base + sg_c + ni * 8u + l_col;" ]
+        , "  if (gr < dim_m) {" ]
+        ++ map ("    " ++) (unrollFor "ni" "TN" " {") ++
+        [ "      const uint gc0 = col_base + sg_c + ni * 8u + l_col;" ]
         ++ column "0" "gc0" ++ column "1" "gc0 + 1u" ++ ["    }", "  }", "}"])
       cols = "  for (uint ni = 0u; ni < TN; ++ni) "
       tile : List String -> List String
@@ -516,11 +518,8 @@ emitAccInit ind plan st0 =
       decls = map (\sl => matTy ++ " " ++ sl.accName ++ "[TM][TN];") slices
       fills = map (\sl => "    " ++ sl.accName ++ "[mi][ni] = " ++ zInit ++ ";") slices
   in emitLines ind
-       (decls ++
-        [ "#pragma clang loop unroll(full)"
-        , "for (uint mi = 0u; mi < TM; ++mi) {"
-        , "  #pragma clang loop unroll(full)"
-        , "  for (uint ni = 0u; ni < TN; ++ni) {" ]
+       (decls ++ unrollFor "mi" "TM" " {"
+        ++ map ("  " ++) (unrollFor "ni" "TN" " {")
         ++ fills ++
         [ "  }"
         , "}" ]) st0
@@ -561,7 +560,7 @@ emitSimdgroupMma plan epi st1 =
       fullGrid = natMod m.rows tc.tileM == 0 && natMod m.cols tc.tileN == 0
       st3a = emitLine 1 "if (row_base + sg_r >= dim_m || col_base + sg_c >= dim_n) { return; }"
            $ emitLines 1 (simdgroupPreamble plan
-               [ "const uint row_base = tgid2.y * uint(BM), col_base = tgid2.x * uint(BN);"
+               [ tileCoordsLine
                , "if (row_base >= dim_m || col_base >= dim_n) { return; }" ]) st1
       stT = emitKTraversal 1 plan fullGrid st3a
   in emitSimdStore plan epi fullGrid stT
@@ -586,12 +585,11 @@ emitVocabAccPush ind fma fullGrid pMask st0 =
   let guardHdr = if fullGrid then [] else ["  const uint gr = row_base + sg_r + mi * 8u + l_row;", "  if (gr < dim_m) {"]
       innerInd = if fullGrid then S ind else ind + 2
       closers  = if fullGrid then ["}"] else ["  }", "}"]
-      s1 = emitLines ind (["#pragma clang loop unroll(full)", "for (uint mi = 0u; mi < TM; ++mi) {"] ++ guardHdr) st0
+      s1 = emitLines ind (unrollFor "mi" "TM" " {" ++ guardHdr) st0
       s2 = emitLines innerInd
-             [ "#pragma clang loop unroll(full)"
-             , "for (uint ni = 0u; ni < TN; ++ni) {"
-             , "  const uint gc0 = col_base + sg_c + ni * 8u + l_col;"
-             , "  const uint gc1 = gc0 + 1u;" ] s1
+             (unrollFor "ni" "TN" " {" ++
+             [ "  const uint gc0 = col_base + sg_c + ni * 8u + l_col;"
+             , "  const uint gc1 = gc0 + 1u;" ]) s1
       s3 = emitVocabPushElem (S innerInd) fma pMask "gc0" "0" s2
       s4 = emitVocabPushElem (S innerInd) fma pMask "gc1" "1" s3
   in emitLines ind closers (emitLine innerInd "}" s4)
@@ -621,17 +619,14 @@ emitOnlineVocabStage1Mma plan vp st1 =
               , "const ulong chunk_lo = ulong(chunk) * CHUNK_COLS;"
               , "const ulong chunk_hi = min(ulong(dim_n), chunk_lo + CHUNK_COLS);"
               , "float rm[TM], rd[TM], rw[TM];"
-              , "int ri[TM];"
-              , "#pragma clang loop unroll(full)"
-              , "for (uint mi = 0u; mi < TM; ++mi) { rm[mi] = -INFINITY; rd[mi] = 0.0f; rw[mi] = 0.0f; ri[mi] = " ++ argmaxIdentity ++ "; }"
-              , "for (ulong col = (chunk_lo / BN) * BN; chunk_lo < chunk_hi && col < chunk_hi; col += BN) {"
-              , "  const uint col_base = uint(col);" ] st1
+              , "int ri[TM];" ] ++ unrollFor "mi" "TM" (" { rm[mi] = -INFINITY; rd[mi] = 0.0f; rw[mi] = 0.0f; ri[mi] = " ++ argmaxIdentity ++ "; }") ++
+              [ "for (ulong col = (chunk_lo / BN) * BN; chunk_lo < chunk_hi && col < chunk_hi; col += BN) {"
+              , "  const uint col_base = uint(col);" ]) st1
       stT = emitKTraversal 2 plan fullGrid st2
       stP = emitLine 1 "}" (emitVocabAccPush 2 vp.chunkLaw fullGrid vp.pMask stT)
       stR = emitLines 1
-              ([ "#pragma clang loop unroll(full)"
-              , "for (uint mi = 0u; mi < TM; ++mi) {"
-              , "  float m0 = rm[mi], d0 = rd[mi], w0 = rw[mi];"
+              (unrollFor "mi" "TM" " {" ++
+              [ "  float m0 = rm[mi], d0 = rd[mi], w0 = rw[mi];"
               , "  int i0 = ri[mi];" ] ++ shuffle "1" ++ shuffle "8" ++
               [ "  if ((simd_lane & 9u) == 0u) {"
               , "    const uint lr = sg_r + mi * 8u + l_row;"
@@ -642,10 +637,9 @@ emitOnlineVocabStage1Mma plan vp st1 =
               , "  }"
               , "}"
               , "threadgroup_barrier(mem_flags::mem_threadgroup);"
-              , "if (sg_id_n == 0u && (simd_lane & 9u) == 0u) {"
-              , "  #pragma clang loop unroll(full)"
-              , "  for (uint mi = 0u; mi < TM; ++mi) {"
-              , "    const uint lr = sg_r + mi * 8u + l_row;"
+              , "if (sg_id_n == 0u && (simd_lane & 9u) == 0u) {" ]
+              ++ map ("  " ++) (unrollFor "mi" "TM" " {") ++
+              [ "    const uint lr = sg_r + mi * 8u + l_row;"
               , "    const uint gr = row_base + lr;"
               , "    if (gr < dim_m) {"
               , "      float fm, fd, fw;"

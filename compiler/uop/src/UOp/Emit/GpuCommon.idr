@@ -1824,6 +1824,14 @@ formatMslFloatBits b =
            expStr = if expVal >= 0 then "p+" ++ show expVal else "p" ++ show expVal
        in lead ++ hexPad 13 (cast {to = Integer} frac64) ++ expStr ++ "f"
 
+public export
+keepRegions : {rem : List RegionNode} -> s -> SubRegions rem s
+keepRegions st = DoneRegions st rem reflexive
+
+public export
+withRegions : {rem : List RegionNode} -> Either e s -> Either e (SubRegions rem s)
+withRegions = map keepRegions
+
 export
 demandGpu : (DeviceFault -> e) -> GpuArtifact p -> (st -> UOpId -> Bool) ->
             (UOpNode -> st -> Either e st) -> List UOpId -> st -> Either e st

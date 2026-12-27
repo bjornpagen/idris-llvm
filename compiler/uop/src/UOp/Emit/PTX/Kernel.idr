@@ -79,12 +79,9 @@ storeResultP spec sc reg st =
       (bx, by, bz) = launchBlockDims spec.launch
       store = emitStoreScalarP sc st.outBufReg reg False
       axes : List String
-      axes = (if gx /= AxisConst 1 then ["%ctaid.x"] else [])
-          ++ (if gy /= AxisConst 1 then ["%ctaid.y"] else [])
-          ++ (if gz /= AxisConst 1 then ["%ctaid.z"] else [])
-          ++ (if bx > 1 then ["%tid.x"]   else [])
-          ++ (if by > 1 then ["%tid.y"]   else [])
-          ++ (if bz > 1 then ["%tid.z"]   else [])
+      axes = mapMaybe (\(cond, reg) => toMaybe cond reg)
+               [ (gx /= AxisConst 1, "%ctaid.x"), (gy /= AxisConst 1, "%ctaid.y"), (gz /= AxisConst 1, "%ctaid.z")
+               , (bx > 1, "%tid.x"), (by > 1, "%tid.y"), (bz > 1, "%tid.z") ]
   in case axes of
        [] => store st
        (a0 :: rest) =>
@@ -160,13 +157,22 @@ emitShuffleP ig nd sm st0 =
     laneTo32 (PSInt w   s) _ lr st = Right (maskSubWordP w s lr st)
     laneTo32 _ origTy _ _ = Left (PtxLane nd.nodeId origTy)
 
+arrayAddrP : IndexedGraph -> UOpNode -> UOpId -> UOpId -> Ty -> PtxState ->
+             Either PtxFault (PtxScalarTy, String, Bool, PtxState)
+arrayAddrP ig nd buf ix elTy st = do
+  elSc  <- parsePtxScalarTy elTy
+  bufTy <- ptxValueTy ig buf
+  unless (isArrayTy bufTy && arrayElemTy bufTy == elTy) (Left (PtxTypeMismatch nd.nodeId nd.op))
+  (addr, sh, s1) <- emitIndexedAddrP ig buf [ix] elSc st
+  Right (elSc, addr, sh, s1)
+
 mutual
   emitStmtsListP : GpuArtifact p -> (rem : List RegionNode) -> (0 acc : AccLT (length rem)) ->
                    List GpuSite -> PtxState -> Either PtxFault (SubRegions rem PtxState)
-  emitStmtsListP _ rem _ [] st = Right (DoneRegions st rem reflexive)
+  emitStmtsListP _ rem _ [] st = Right (keepRegions {rem} st)
   emitStmtsListP kernel rem acc (site :: rest) st = do
     DoneRegions st1 rem1 le1 <- case site of
-      BindLabel child => (\s => DoneRegions s rem reflexive) <$> declareP child st
+      BindLabel child => withRegions {rem} (declareP child st)
       EmitBinding n => emitStmtP kernel rem acc n st
     DoneRegions st2 rem2 le2 <- emitStmtsListP kernel rem1 (accWeaken le1 acc) rest st1
     pure (DoneRegions st2 rem2 (subTrans le2 le1))
@@ -195,24 +201,21 @@ mutual
   emitStmtP kernel rem acc nd st0 = do
     let spec = artifactSpec kernel
         ig = indexKernel spec
-        done = \s => Right (DoneRegions s rem reflexive)
+        done = \s => Right (keepRegions {rem} s)
     ready <- demandP kernel nd.src st0
     let st = if nd.ty == TUnit then markUnitEmittedP nd.nodeId ready else ready
-    if gpuExpression nd then (\s => DoneRegions s rem reflexive) <$> emitExpressionP kernel nd st else case nd.instr of
-      InstAlloc _ => mapFst PtxDevice (scratchAt spec nd.nodeId) >>= \b => (\s => DoneRegions s rem reflexive) <$> allocateScratchP spec b st
+    if gpuExpression nd then withRegions {rem} (emitExpressionP kernel nd st) else case nd.instr of
+      InstAlloc _ => mapFst PtxDevice (scratchAt spec nd.nodeId) >>= \b => withRegions {rem} (allocateScratchP spec b st)
       InstSync FenceThread => done st
       InstSync ArriveWarp  => done (insn "bar.warp.sync 0xffffffff;" st)
       InstSync ArriveCta   => done (insn "bar.sync 0;" st)
       InstSync FenceDevice => done (insn "membar.gl;" st)
       InstSync FenceSystem => done (insn "membar.sys;" st)
-      InstShuffle sm => (\s => DoneRegions s rem reflexive) <$> emitShuffleP ig nd sm st
+      InstShuffle sm => withRegions {rem} (emitShuffleP ig nd sm st)
       InstLoad =>
         case nd.src of
           [buf, ix] => do
-            elSc  <- parsePtxScalarTy nd.ty
-            bufTy <- ptxValueTy ig buf
-            unless (isArrayTy bufTy && arrayElemTy bufTy == nd.ty) (Left (PtxTypeMismatch nd.nodeId nd.op))
-            (addr, sh, s1) <- emitIndexedAddrP ig buf [ix] elSc st
+            (elSc, addr, sh, s1) <- arrayAddrP ig nd buf ix nd.ty st
             let (val, s2) = emitLoadScalarP elSc addr (if sh then ".shared" else ".global") s1
             done (bindP nd.nodeId val s2)
           _ => ptxArity nd
@@ -220,10 +223,7 @@ mutual
         case nd.src of
           [buf, ix, val] => do
             valTy <- ptxValueTy ig val
-            bufTy <- ptxValueTy ig buf
-            elSc  <- parsePtxScalarTy valTy
-            unless (isArrayTy bufTy && arrayElemTy bufTy == valTy) (Left (PtxTypeMismatch nd.nodeId nd.op))
-            (addr, sh, s1) <- emitIndexedAddrP ig buf [ix] elSc st
+            (elSc, addr, sh, s1) <- arrayAddrP ig nd buf ix valTy st
             valR <- lookupRegP s1 val
             done (emitStoreScalarP elSc addr valR sh s1)
           _ => ptxArity nd
@@ -253,7 +253,7 @@ mutual
   emitSwitchArmBodiesP : GpuArtifact p -> (rem : List RegionNode) -> (0 acc : AccLT (length rem)) ->
                          PtxReturnTarget -> List (RegionId, String) -> String -> List (String, RegionId) ->
                          PtxState -> Either PtxFault (SubRegions rem PtxState)
-  emitSwitchArmBodiesP _ rem _ _ _ _ [] st = Right (DoneRegions st rem reflexive)
+  emitSwitchArmBodiesP _ rem _ _ _ _ [] st = Right (keepRegions {rem} st)
   emitSwitchArmBodiesP kernel rem acc@(MkAccLT step) retTgt activeLoops endL ((lbl, tgt) :: rest) st0 = do
     DoneStrict st1 rem1 lt1 <- emitRegionP kernel rem acc tgt retTgt activeLoops (label lbl st0)
     DoneRegions st2 rem2 le2 <- emitSwitchArmBodiesP kernel rem1 (step (length rem1) lt1) retTgt activeLoops endL rest (insn ("bra " ++ endL ++ ";") st1)
@@ -263,7 +263,7 @@ mutual
                        RegionId -> PtxReturnTarget -> List (RegionId, String) -> PtxState ->
                        Either PtxFault (SubRegions rem PtxState)
   flushPendingJoinsP kernel rem acc@(MkAccLT step) owner retTgt activeLoops st = do
-    Just (jid, scope, rest) <- pure (localJoin owner st.pendingJoins) | Nothing => Right (DoneRegions st rem reflexive)
+    Just (jid, scope, rest) <- pure (localJoin owner st.pendingJoins) | Nothing => Right (keepRegions {rem} st)
     DoneStrict body rem1 lt1 <- emitRegionP kernel rem acc jid retTgt activeLoops
                                   (label ("L_join_r" ++ show jid) ({ pendingJoins := rest, varMap := scope } st))
     DoneRegions final rem2 le2 <- flushPendingJoinsP kernel rem1 (step (length rem1) lt1) owner retTgt activeLoops body
@@ -290,7 +290,7 @@ mutual
   emitTermP kernel rem acc rn term retTgt activeLoops st =
     let spec = artifactSpec kernel
         ig = indexKernel spec
-        done = \s => Right (DoneRegions s rem reflexive) in case term.instr of
+        done = \s => Right (keepRegions {rem} s) in case term.instr of
       InstReturn =>
         case retTgt of
           RetKernel => if not ig.hasImplicitOut then done (insn "ret;" st) else do
