@@ -263,6 +263,29 @@ CafWrapSteps retTy oldRoot newRoot mId fId rId =
   , (v : Val) -> next prog self (mkTermNode rId newRoot [fId] InstReturn).node [v] h
       = Leaves (StopFault (FaultMisplaced OpReturn) h) (Give v) )
 
+0 CafContEq : (retTy : Ty) -> (oldRoot : RegionId) -> (nx : Nat) ->
+              (obs : Value retTy -> Heap -> Either MachineFault (Value retTy, Heap)) ->
+              (v : Val) -> (h2 : Heap) -> Type
+CafContEq retTy oldRoot nx obs v h2 =
+  orFault h2 (do
+    x <- found retTy (Leaving oldRoot) v
+    (_, cache) <- contents {k = Memos retTy} (At nx) h2
+    obs x (cache (Forced {t = retTy} x)))
+  = orFault h2 (do
+    x <- found retTy (Leaving oldRoot) v
+    (_, cache) <- contents {k = Memos retTy} (At nx) h2
+    map (x,) (dupVal (retTy ** x) (cache (Forced {t = retTy} x))))
+
+0 cafContEq : (retTy : Ty) -> (oldRoot : RegionId) -> (nx : Nat) ->
+              (obs : Value retTy -> Heap -> Either MachineFault (Value retTy, Heap)) ->
+              (0 obsEq : (x : Value retTy) -> (hp : Heap) -> obs x hp = map (x,) (dupVal (retTy ** x) hp)) ->
+              (v : Val) -> (h2 : Heap) -> CafContEq retTy oldRoot nx obs v h2
+cafContEq retTy oldRoot nx obs obsEq v h2 with (found retTy (Leaving oldRoot) v)
+  _ | Left _  = Refl
+  _ | Right x with (contents {k = Memos retTy} (At nx) h2)
+    _ | Left _           = Refl
+    _ | Right (_, cache) = cong (orFault h2) (obsEq x (cache (Forced {t = retTy} x)))
+
 0 cafForceStep : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId : UOpId) ->
                  (prog : List FnGraph) -> (self : FnGraph) -> (nx : Nat) ->
                  (objs : List (Nat, (j : Kind ** State j))) ->
@@ -274,12 +297,7 @@ CafWrapSteps retTy oldRoot newRoot mId fId rId =
                  CafForceEq retTy oldRoot newRoot mId fId prog self (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)
 cafForceStep retTy oldRoot _ _ _ _ _ nx _ _ _ _ _ _ _ ok eqNx =
   rewrite ok in rewrite eqNx in rewrite ok in rewrite eqNx in
-    (_ ** (Refl, \v, h2 =>
-      case found retTy (Leaving oldRoot) v of
-        Left _  => Refl
-        Right x => case contents {k = Memos retTy} (At nx) h2 of
-          Left _           => Refl
-          Right (_, cache) => Refl))
+    (_ ** (Refl, \v, h2 => cafContEq retTy oldRoot nx _ (\_, _ => Refl) v h2))
 
 export
 0 cafWrapSteps : (retTy : Ty) -> (oldRoot, newRoot : RegionId) -> (mId, fId, rId : UOpId) ->
@@ -323,17 +341,33 @@ failing "Mismatch between"
 -- Proved-once operational law for StaticPromote (`FreshCell -> StaticCell`)
 -- ---------------------------------------------------------------------------
 
-0 fieldValAt : Nat -> Nat -> List Val -> Heap -> Either MachineFault Val
-fieldValAt errIdx idx vs h =
-  maybe (Left (FaultFieldOutOfBounds errIdx)) Right (head' (drop idx (map Whole vs)))
-    >>= (\case Whole x => Right x; Open hole => peekHole hole h)
+0 allWholeList : List Field -> Type
+allWholeList [] = ()
+allWholeList (Whole _ :: fs) = allWholeList fs
+allWholeList (Open _ :: _) = Void
 
-0 readFieldMapWholeEq : (errIdx, idx : Nat) -> (vs : List Val) -> (h1, h2 : Heap) ->
-                        fieldValAt errIdx idx vs h1 = fieldValAt errIdx idx vs h2
-readFieldMapWholeEq _ Z     []        _ _ = Refl
-readFieldMapWholeEq _ (S _) []        _ _ = Refl
-readFieldMapWholeEq _ Z     (_ :: _)  _ _ = Refl
-readFieldMapWholeEq e (S k) (_ :: vs) h1 h2 = readFieldMapWholeEq e k vs h1 h2
+0 mapWholeAll : (vs : List Val) -> allWholeList (map Whole vs)
+mapWholeAll [] = ()
+mapWholeAll (_ :: vs) = mapWholeAll vs
+
+0 ReadFieldWholeEq : (site : Site) -> (errIdx, idx : Nat) -> (t : Ty) ->
+                     (fs : List Field) -> (h1, h2 : Heap) -> Type
+ReadFieldWholeEq site errIdx idx t fs h1 h2 =
+  ((maybe (Left (FaultFieldOutOfBounds errIdx)) Right (head' (drop idx fs))
+      >>= (\case Whole x => Right x; Open hole => peekHole hole h1))
+      >>= found t site)
+  = ((maybe (Left (FaultFieldOutOfBounds errIdx)) Right (head' (drop idx fs))
+      >>= (\case Whole x => Right x; Open hole => peekHole hole h2))
+      >>= found t site)
+
+0 readFieldAllWhole : (site : Site) -> (errIdx, idx : Nat) -> (t : Ty) ->
+                      (fs : List Field) -> (0 ok : allWholeList fs) ->
+                      {0 h1, h2 : Heap} -> ReadFieldWholeEq site errIdx idx t fs h1 h2
+readFieldAllWhole _ _ Z     _ []              _  = Refl
+readFieldAllWhole _ _ (S _) _ []              _  = Refl
+readFieldAllWhole _ _ Z     _ (Whole _ :: _)  _  = Refl
+readFieldAllWhole s e (S k) t (Whole _ :: fs) ok = readFieldAllWhole s e k t fs ok
+readFieldAllWhole _ _ _     _ (Open _ :: _)   ok = absurd ok
 
 public export
 0 StaticPromoteStepLaw : Type
@@ -429,11 +463,7 @@ staticCellObs _ _ _ sid cid vs nx objs cafs frames traceRev allocsMade rcOpsCoun
     ( Refl
     , Refl
     , \_, _, _ => (Refl, Refl)
-    , \site, idx, t =>
-        cong (\r => r >>= found t site)
-             (readFieldMapWholeEq idx idx vs
-               (snd (place (Static (Cell (MkCtorTag sid cid) (map Whole vs))) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted)))
-               (snd (allocate (Cell (MkCtorTag sid cid) (map Whole vs)) (MkHeap nx objs cafs frames traceRev allocsMade rcOpsCount uncounted))))
+    , \site, idx, t => readFieldAllWhole site idx idx t (map Whole vs) (mapWholeAll vs)
     , Refl
     , Refl
     , Refl
