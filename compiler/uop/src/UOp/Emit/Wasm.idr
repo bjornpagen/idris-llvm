@@ -77,6 +77,7 @@ replyOf ctx entry ok (Just err) = do
   Just si <- pure (findSum sid ctx.layouts) | Nothing => refuse entry.fnName RefExpectedTaggedEither
   SLTagged <- pure si.repr | _ => refuse entry.fnName RefExpectedTaggedEither
   [l, r] <- pure si.ctors | _ => refuse entry.fnName RefExpectedTaggedEither
+  True <- pure (l.ctorId == 0 && r.ctorId == 1) | False => refuse entry.fnName RefExpectedTaggedEither
   [failure] <- pure (ctorFields l) | _ => refuse entry.fnName RefExpectedTaggedEither
   [success] <- pure (ctorFields r) | _ => refuse entry.fnName RefExpectedTaggedEither
   left <- checkField ctx entry.fnName err failure.ty
@@ -123,29 +124,34 @@ wasmBuiltins =
 -- Target-specific runtime dependencies have to be known before linking.
 -- Heap cells, internal algebraic data and the frame stack all live in
 -- linear memory. External primitives need an explicit freestanding ABI.
+checkNodeTy : String -> Ty -> Either CompileError ()
+checkNodeTy fn (TMemo _)     = refuse fn RefResidualMemoValue
+checkNodeTy _  TChar         = Right ()
+checkNodeTy _  (TFin _)      = Right ()
+checkNodeTy _  TBig          = Right ()
+checkNodeTy _  (TIOArray _)  = Right ()
+checkNodeTy _  (TIORef _)    = Right ()
+checkNodeTy _  (TArray _ _)  = Right ()
+checkNodeTy _  (TLArray _ _) = Right ()
+checkNodeTy _  (TSum _)      = Right ()
+checkNodeTy _  TBuilder      = Right ()
+checkNodeTy _  TReuseTok     = Right ()
+checkNodeTy _  (THolePtr _)  = Right ()
+checkNodeTy fn t             =
+  if any (\(_, k, _) => k == t) wireTable then Right () else refuse fn (RefUnsupportedWireTy t)
+
 checkNode : String -> UOpNode -> Either CompileError ()
-checkNode fn n = case n.instr of
-  InstExtCall (RustCall nm) => refuse fn (RefNativeRustImport nm)
-  InstExtCall (BuiltinCall s) =>
-    if elem s wasmBuiltins then Right () else refuse fn (RefUnavailableBuiltin s)
-  InstAlloc AllocCaf => refuse fn RefCafLifetime
-  InstMemoDelay _ _  => refuse fn RefResidualMemoDelay
-  InstMemoForce _    => refuse fn RefResidualMemoForce
-  InstFrameOp _ _    => Right ()
-  _ => case n.ty of
-    TMemo _    => refuse fn RefResidualMemoValue
-    TChar      => Right ()
-    TFin _     => Right ()
-    TBig       => Right ()
-    TIOArray _ => Right ()
-    TIORef _   => Right ()
-    TArray _ _ => Right ()
-    TLArray _ _ => Right ()
-    TSum _     => Right ()
-    TBuilder   => Right ()
-    TReuseTok  => Right ()
-    THolePtr _ => Right ()
-    t          => if any (\(_, k, _) => k == t) wireTable then Right () else refuse fn (RefUnsupportedWireTy t)
+checkNode fn n = checkInstr *> checkNodeTy fn n.ty
+  where
+    checkInstr : Either CompileError ()
+    checkInstr = case n.instr of
+      InstExtCall (RustCall nm)   => refuse fn (RefNativeRustImport nm)
+      InstExtCall (BuiltinCall s) =>
+        if elem s wasmBuiltins then Right () else refuse fn (RefUnavailableBuiltin s)
+      InstAlloc AllocCaf => refuse fn RefCafLifetime
+      InstMemoDelay _ _  => refuse fn RefResidualMemoDelay
+      InstMemoForce _    => refuse fn RefResidualMemoForce
+      _                  => Right ()
 
 -- Static descriptions are shared by all occurrences of a monomorphic sum.
 -- Constructor fields follow the public order. Each carries its actual
@@ -210,6 +216,8 @@ sumSpec ctx defs si shape = do
   let fn = shapeRef si.sumId
   (kind, ctors) <- variants defs shape
   True <- pure (length ctors == length si.ctors) | False => refuse fn RefCtorCountMismatch
+  True <- pure (all (\(idx, cl) => cl.ctorId == idx) (zip [0 .. length ctors] si.ctors))
+    | False => refuse fn RefInconsistentShape
   specs <- traverse (ctorSpec ctx si) (zip si.ctors ctors)
   let ds = array (fn ++ "_ctors") "%idris_ctor" (map (fst . snd) specs)
       header = fn ++ " = private constant " ++ descriptor "%idris_shape" kind
@@ -305,8 +313,11 @@ emitArmReply ctx cell a = case a.slot.byteSize of
     v <- loadInv ctx (fieldLlvmTy a.payload) cell a.slot.byteOffset 1
     writeAnswer ctx v a.payload
 
-emitInvokeHelper : ModCtx s -> Exported -> ST s String
-emitInvokeHelper mod op = emitHelperFn mod (invokeName op.index) lI32 "" [] CCC OptHot False (\ctx, _ => do
+invokeDecl : Nat -> ExternDecl
+invokeDecl idx = MkExternDecl (invokeName idx) (plainAbi lI32) [] "" True CCC
+
+emitInvokeHelper : ModCtx s -> Exported -> ExternDecl -> ST s ()
+emitInvokeHelper mod op decl = ignore $ emitHelperFn mod decl.name decl.ret.ty decl.ret.declAttrs decl.params decl.cc OptHot False (\ctx, _ => do
   args <- mapListST (readArgument ctx) op.arguments
   ready <- declRtSym ctx.mod RtWasmReady
   state <- emitRuntime ctx ready []
@@ -342,7 +353,8 @@ emitBoundary mod ops ds = do
     , "%idris_ctor = type { i64, i64, ptr }"
     , "%idris_shape = type { i64, i64, i64, ptr }"
     , "@idris_wasm_count = constant i32 " ++ show (length ops) ] ++ ds
-  forEachST ops (\op => ignore (emitInvokeHelper mod op))
+  let entries = map (\op => (op, invokeDecl op.index)) ops
+  forEachST entries (\(op, decl) => emitInvokeHelper mod op decl)
   -- Exported `@run(i32 %handle)` dispatcher built through `STFnBuf` + `RtSym`.
   define <- defineFn mod OptHot False []
   let hdr = define (formatFnHeader mod.opts.target.hw LinkExported CCC (plainAbi lI32) "@run"
@@ -351,14 +363,13 @@ emitBoundary mod ops ds = do
   opSym <- declRtSym mod RtWasmOperation
   opCode <- emitRuntime ctx opSym [mkReg lI32 "%handle"]
   staleBB <- mkBB ctx "stale"
-  branches <- mapListST (\op => map (op,) (mkBB ctx ("call" ++ show op.index))) ops
-  emitSwitch ctx opCode staleBB (map (\(op, bb) => (ci32 op.index, bb)) branches)
+  branches <- mapListST (\(op, decl) => map (\bb => (op, decl, bb)) (mkBB ctx ("call" ++ show op.index))) entries
+  emitSwitch ctx opCode staleBB (map (\(op, _, bb) => (ci32 op.index, bb)) branches)
   setInsertPoint ctx staleBB
   emitRet ctx (ci32 2)
-  forEachST branches (\(op, bb) => do
+  forEachST branches (\(_, decl, bb) => do
     setInsertPoint ctx bb
-    let callee = MkExternDecl (invokeName op.index) (plainAbi lI32) [] "" True CCC
-    r <- emitRuntime ctx (Registered callee) []
+    r <- emitRuntime ctx (Registered decl) []
     emitRet ctx r)
   addGlobal mod (fastConcat (hdr :: !(finishBlocks ctx Nothing)))
 
@@ -375,12 +386,14 @@ openShard kind opts image work idx shard assigned = do
       _ => do
         entry <- mapFst BrokenGraph (imageEntry ProgramImage root (.graph) (factAt ctx.fnSigs root))
         Right (ctx, Left entry)
-    WireRoots contract ops defs => do
-      traverse_ (\f => traverse_ (checkNode f.fnName) f.nodes) ctx.uir.fns
-      entries <- traverse (signature ctx) ops
-      ds <- descriptors ctx defs (concatMap wireFields entries)
-      Right (ctx, Right $ do
-        let quoted = formatLlvmBytes contract
-        ident <- internMd ctx ("!{!\"idris2ts\", !" ++ substr 1 (length quoted) quoted ++ "}")
-        addGlobal ctx ("!wasm.custom_sections = !{!" ++ show ident ++ "}")
-        emitBoundary ctx entries ds)
+    WireRoots contract ops defs => case shard.role of
+      ShardSingle => do
+        traverse_ (\f => traverse_ (checkNode f.fnName) f.nodes) ctx.uir.fns
+        entries <- traverse (signature ctx) ops
+        ds <- descriptors ctx defs (concatMap wireFields entries)
+        Right (ctx, Right $ do
+          let quoted = formatLlvmBytes contract
+          ident <- internMd ctx ("!{!\"idris2ts\", !" ++ substr 1 (length quoted) quoted ++ "}")
+          addGlobal ctx ("!wasm.custom_sections = !{!" ++ show ident ++ "}")
+          emitBoundary ctx entries ds)
+      _ => Left WrongUnits
