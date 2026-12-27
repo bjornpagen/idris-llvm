@@ -817,7 +817,7 @@ densePrecCode PrecBF16ViaF16F32   = 4
 densePrecCode PrecF16F32CastF16   = 5
 densePrecCode PrecBF16F32CastBF16 = 6
 
-densePrecInj : (0 x, y : DensePrec) -> densePrecCode x = densePrecCode y -> x = y
+densePrecInj : (x, y : DensePrec) -> densePrecCode x = densePrecCode y -> x = y
 densePrecInj PrecF32             PrecF32             Refl = Refl
 densePrecInj PrecF16F32          PrecF16F32          Refl = Refl
 densePrecInj PrecF16             PrecF16             Refl = Refl
@@ -934,7 +934,7 @@ decEqCpuRequest (CPUMatrix m1 n1) (CPUMatrix m2 n2) = case dec2 (decEq m1 m2) (d
 decEqCpuRequest CPUArray        (CPUMatrix _ _) = No (\case Refl impossible)
 decEqCpuRequest (CPUMatrix _ _) CPUArray        = No (\case Refl impossible)
 
-tileKindInj : (0 x, y : ContractionTileKind) -> tileKindCode x = tileKindCode y -> x = y
+tileKindInj : (x, y : ContractionTileKind) -> tileKindCode x = tileKindCode y -> x = y
 tileKindInj TileScalarExact      TileScalarExact      Refl = Refl
 tileKindInj TileSimdgroupMma     TileSimdgroupMma     Refl = Refl
 tileKindInj TileMetal4Coop       TileMetal4Coop       Refl = Refl
