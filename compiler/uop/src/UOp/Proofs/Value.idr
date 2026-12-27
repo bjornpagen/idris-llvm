@@ -1082,13 +1082,15 @@ mutual
   inspectFieldsImmAsDeps [] _ = Right ([] ** (Refl, \_, _ => Refl, \_, _, _, el => absurd el))
   inspectFieldsImmAsDeps (x :: xs) ds =
     immCons {s1 = SubTy x} {s2 = SubFields xs} {s12 = SubFields (x :: xs)}
-      (\_, _, _ => Refl) (inspectTyImmAsDeps x ds) (\d1 => inspectFieldsImmAsDeps xs (d1 ++ ds))
+      (\k, v, acc => bindEq (inspectTy k v x acc) (\_ => Refl))
+      (inspectTyImmAsDeps x ds) (\d1 => inspectFieldsImmAsDeps xs (d1 ++ ds))
 
   0 inspectCtorsImmAsDeps : (cs : List (List Ty)) -> (ds : List Nat) -> ImmDepsAt (SubCtors cs) ds
   inspectCtorsImmAsDeps [] _ = Right ([] ** (Refl, \_, _ => Refl, \_, _, _, el => absurd el))
   inspectCtorsImmAsDeps (c :: cs) ds =
     immCons {s1 = SubFields c} {s2 = SubCtors cs} {s12 = SubCtors (c :: cs)}
-      (\_, _, _ => Refl) (inspectFieldsImmAsDeps c ds) (\d1 => inspectCtorsImmAsDeps cs (d1 ++ ds))
+      (\k, v, acc => bindEq (inspectFields k v c acc) (\_ => Refl))
+      (inspectFieldsImmAsDeps c ds) (\d1 => inspectCtorsImmAsDeps cs (d1 ++ ds))
 
 0 inspectSubImmAsDeps : (s : ImmSubject) -> (ds : List Nat) -> ImmDepsAt s ds
 inspectSubImmAsDeps (SubTy t)      ds = inspectTyImmAsDeps t ds
@@ -1420,9 +1422,9 @@ rowsTypeEnv = sumsTypeEnv
 0 lookupSumRowEq : (q : Nat) -> (ss : List (Nat, List (List Ty))) ->
                    lookupSum q (sumsTypeEnv ss).sums = map (\cs => MkSumMeta q cs False) (lookupRow q ss)
 lookupSumRowEq _ [] = Refl
-lookupSumRowEq q ((k, cs) :: rest) with (k == q) proof eq
-  _ | True  = rewrite natEqSound k q eq in Refl
-  _ | False = lookupSumRowEq q rest
+lookupSumRowEq q ((k, cs) :: rest) = case decEq k q of
+  Yes Refl => rewrite natEqSelf k in Refl
+  No neq   => rewrite natNeqBoolFalse k q neq in lookupSumRowEq q rest
 
 public export
 record SourceSumTable (0 ss : List (Nat, List (List Ty))) where
@@ -1758,7 +1760,7 @@ stLookupAddRevMono sid (d :: ds) rv u p h =
           (ys ** hm) = elemFromMaybeJust (stLookup d rv) p h'
           eqM = the (stLookup u (stModify d (sid ::) rv) = Just (sid :: ys))
                   (trans (rewrite eq in stLookupModifySame d (sid ::) rv) (cong (map (sid ::)) hm))
-      in rewrite eqM in elemConsTail p sid ys (rewrite hm in h')
+      in rewrite eqM in elemConsTail p sid ys (replace {p = \m => elem p (fromMaybe [] m) = True} hm h')
     No neq =>
       replace {p = \m => elem p (fromMaybe [] m) = True} (sym (stLookupModifyOther u d neq (sid ::) rv)) h
 
@@ -1904,7 +1906,7 @@ initImmutableSpec ss src ((sid, cs) :: rest) st inv allLk =
       in MkInitRowsRes ih.inv' (\x, hx => sr.trueBack x (ih.trueBack x hx))
            (\u, p, he => ih.revMono u p (sr.revMono u p he))
            (\r, el => case el of
-             Here => rowCheckedMono ih.trueBack ih.revMono sr.rowOk
+             Here => rowCheckedMono {row = (sid, cs)} ih.trueBack ih.revMono sr.rowOk
              There q => ih.rowsOk r q)
 
 public export
@@ -1945,7 +1947,7 @@ finishPropagateExact ss src initRes t =
                     (b ** hb) = isJustTrueSome (stLookup d (admittedSumTree ss)) (rewrite drain.domEqF d in declD)
                 in case b of
                      True  => rewrite hb in Refl
-                     False => absurd (trans (sym hLk) (drain.badRevClosedF d sid hb inRev))
+                     False => case trans (sym hLk) (drain.badRevClosedF d sid hb inRev) of Refl impossible
           in (MkSumMeta sid cs False ** (srcBaseJustEnv src sid cs hBase, snd (inspectCtorsImmDepsTable cs deps hInsp (sumTreeOk (admittedSumTree ss))) allOk))
       mxTbl : MaximalSumTable ImmutableResult (sumsTypeEnv ss) (sumTreeOk (admittedSumTree ss))
       mxTbl cand clC sid okC =
@@ -1977,7 +1979,7 @@ concretePropagateExact ss asc t =
           (MkImmWork (stMap (\_ => True) (fromSorted (sortByKey ss))) []
                      (stMap (\_ => []) (fromSorted (sortByKey ss))))
           (initBaseInv ss)
-          (\r, el => trans (sym (src.baseEq (fst r))) (src.rowSound (fst r) (snd r) el)))
+          (\(sid, cs), el => trans (sym (src.baseEq sid)) (src.rowSound sid cs el)))
        t
 
 public export
@@ -2058,15 +2060,17 @@ public export
       immutableResultTyIn (run missing) (TSum 9999) = False,
       immutableResultTyIn (run sparsePerm) (TSum 1000) = isImmutableResultTy (sumsTypeEnv sparsePerm) (TSum 1000),
       lookupSum 1000 (sumsTypeEnv sparsePerm).sums = map (\cs => MkSumMeta 1000 cs False) (stLookup 1000 (fromSorted (sortByKey sparsePerm))),
-      [[], [TInt W64 Signed, TSum 1000]] = [[], [TInt W64 Signed, TSum 1000]],
+      the (List (List Ty)) [[], [TInt W64 Signed, TSum 1000]] = [[], [TInt W64 Signed, TSum 1000]],
       admitImmutableSums dupSum = Left (ErrDuplicateSum 7))
 concreteBridgeControls =
-  let sparse : List (Nat, List (List Ty))
-      sparse = [(50000, [[], [TInt W64 Signed, TSum 1000]]), (7, [[TIORef TBool]]), (1000, [[TBool, TSum 50000]])]
-      src = indexSourceSums sparse Refl
-  in (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl,
-      Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl,
-      concretePropagateExact sparse Refl (TSum 1000),
-      src.envParity 1000,
-      src.rowUnique 50000 [[], [TInt W64 Signed, TSum 1000]] [[], [TInt W64 Signed, TSum 1000]] Here Here,
-      Refl)
+  (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl,
+   Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl,
+   concretePropagateExact sparse Refl (TSum 1000),
+   src.envParity 1000,
+   src.rowUnique 50000 [[], [TInt W64 Signed, TSum 1000]] [[], [TInt W64 Signed, TSum 1000]] Here Here,
+   Refl)
+  where
+    0 sparse : List (Nat, List (List Ty))
+    sparse = [(50000, [[], [TInt W64 Signed, TSum 1000]]), (7, [[TIORef TBool]]), (1000, [[TBool, TSum 50000]])]
+    0 src : SourceSumTable sparse
+    src = indexSourceSums sparse Refl
