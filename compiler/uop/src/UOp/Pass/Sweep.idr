@@ -1348,6 +1348,23 @@ checkSumDeps allowed sid cs = checkSumDepsGo allowed sid cs (promotionDependenci
 0 tsumInj : {0 a, b : Nat} -> TSum a = TSum b -> a = b
 tsumInj Refl = Refl
 
+private
+sumIdOf : Ty -> Maybe Nat
+sumIdOf (TSum sid) = Just sid
+sumIdOf _ = Nothing
+
+0 sumIdOfEq : {0 t : Ty} -> {0 s : Nat} -> t = TSum s -> sumIdOf t = Just s
+sumIdOfEq Refl = Refl
+
+checkNoUniqueArgTy : (allowed : NatMap ()) -> (a : BlockArg) -> (res : Maybe Nat) -> (0 eq : sumIdOf a.argTy = res) ->
+                     Maybe (Subset () (\_ => a.argMode = Unique -> (s : Nat) -> a.argTy = TSum s -> isAllowedSum allowed s = False))
+checkNoUniqueArgTy allowed a (Just sid) eq = case decideBool (isAllowedSum allowed sid) of
+  IsFalse dis => Just (Element () (\_, s, tyEq =>
+    replace {p = \x => isAllowedSum allowed x = False} (injective (trans (sym eq) (sumIdOfEq tyEq))) dis))
+  IsTrue _ => Nothing
+checkNoUniqueArgTy _ a Nothing eq = Just (Element () (\_, _, tyEq =>
+  case trans (sym eq) (sumIdOfEq tyEq) of {}))
+
 checkNoUniqueArg : (allowed : NatMap ()) -> (fg : FnGraph) ->
                    Maybe (Subset () (\_ => NoUniqueArg allowed fg))
 checkNoUniqueArg allowed fg = case decideBool (isUniqueIdentityFn fg) of
@@ -1356,11 +1373,7 @@ checkNoUniqueArg allowed fg = case decideBool (isUniqueIdentityFn fg) of
     Element () rOk <- checkAll0 (\r => checkAll0 (\a =>
       case decEq a.argMode Unique of
         No notU => Just (Element () (\eq => absurd (notU eq)))
-        Yes _ => case a.argTy of
-          TSum sid => case decideBool (isAllowedSum allowed sid) of
-            IsFalse dis => Just (Element () (\_, s, tyEq => replace {p = \x => isAllowedSum allowed x = False} (tsumInj tyEq) dis))
-            IsTrue _ => Nothing
-          _ => Just (Element () (\_, _, tyEq => case tyEq of {}))) r.args) fg.regions
+        Yes _ => checkNoUniqueArgTy allowed a (sumIdOf a.argTy) Refl) r.args) fg.regions
     pure (Element () (\_ => rOk))
 
 0 mkSumEntryClosed : {0 allowed : NatMap ()} -> {0 mod : UIRModule} -> {0 sid : Nat} ->
@@ -2239,9 +2252,8 @@ wrapNoTails fg noTails with (fg.rootArgs) proof rEq
 wrapTailResult : {0 plain : List Nat} -> (fg : FnGraph) ->
                  (byTerm, byRgn : NatMap TailCallEdit) -> (edits : List TailCallEdit) ->
                  (0 ne : NonEmpty edits) ->
-                 (fg1 : FnGraph) -> (0 eq1 : fg1 = tailToCallGraph byTerm byRgn edits fg) ->
                  Edit Nothing PhPostArrays plain fg
-wrapTailResult fg byTerm byRgn edits ne fg1 Refl =
+wrapTailResult fg byTerm byRgn edits ne =
   case checkValidTailEdits byTerm byRgn edits fg of
     Nothing => keep
     Just (Element () valid) => case sameSignatureDec (tailToCallGraph byTerm byRgn edits fg) fg of
@@ -2251,7 +2263,7 @@ wrapTailResult fg byTerm byRgn edits ne fg1 Refl =
         IsFalse noTails1 =>
           let 0 r1 = TailToCallStep {plain} {before = fg} {byTerm} {byRgn} {edits}
                        sig1 ne valid (allTailLaws fg.retTy edits)
-          in chainEdit fg1 {eqG = Refl} r1 (wrapNoTails (tailToCallGraph byTerm byRgn edits fg) noTails1)
+          in chainEdit (tailToCallGraph byTerm byRgn edits fg) {eqG = Refl} r1 (wrapNoTails (tailToCallGraph byTerm byRgn edits fg) noTails1)
 
 export
 wrapPureCaf : {0 plain : List Nat} -> (fg : FnGraph) -> Edit Nothing PhPostArrays plain fg
@@ -2277,7 +2289,7 @@ wrapPureCaf {plain} fg = case decideBool (anyList ((== OpTailCall) . (.op)) fg.n
       (e :: es) =>
         let byTerm = foldl (\m, ed => nmInsert ed.termId.ordinal ed m) NLeaf (e :: es)
             byRgn = foldl (\m, ed => nmInsert ed.rgnId.ordinal ed m) NLeaf (e :: es)
-        in wrapTailResult fg byTerm byRgn (e :: es) IsNonEmpty (tailToCallGraph byTerm byRgn (e :: es) fg) Refl
+        in wrapTailResult fg byTerm byRgn (e :: es) IsNonEmpty
 
 -- Concrete positive & negative CAF-wrap controls
 cafDemoIds : (FnId, RegionId, UOpId)
