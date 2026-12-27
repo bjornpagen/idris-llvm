@@ -24,6 +24,7 @@ import UOp.Types
 import UOp.Value
 
 %default total
+%hide UOp.Eval.plain
 
 -- Shared erased boolean / equality helpers
 
@@ -219,11 +220,10 @@ mutual
   validValLive {fo} (_ ** VBuilder _)       _  = (Refl, foNil {fo} (\_ => Refl))
   validValLive {fo = False} (_ ** VPlain _ _ vs) ok =
     (fst (validValsLive {fo = False} {hp} vs (fst (splitAnd ok))), ())
-  validValLive {fo = True} (_ ** VPlain _ _ vs) ok with (validVals True sums plain hp vs) proof eq
-    _ | False = absurd ok
-    _ | True  =
-      let (lv, (fnNil, wv)) = validValsLive {fo = True} {hp} vs eq
-      in (lv, (fnNil, mkAnd wv ok))
+  validValLive {fo = True} (_ ** VPlain _ _ vs) ok =
+    let (vOk, restOk) = splitAnd ok
+        (lv, (fnNil, wv)) = validValsLive {fo = True} {hp} vs vOk
+    in (lv, (fnNil, mkAnd wv restOk))
   validValLive {fo} (_ ** VCell _)          ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
   validValLive {fo} (_ ** VArray OfArray _) ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
   validValLive {fo} (_ ** VArray OfShared _) ok = (addrMatchesAlive ok, foNil {fo} (\_ => ok))
@@ -260,14 +260,10 @@ validFieldsLive {fo} (_ :: ts) (Whole v :: fs) ok =
       (lh, fh) = validValLive {fo} {hp} v hv
       (lt, ft) = validFieldsLive {fo} {hp} ts fs tOk
   in (mkAnd lh lt, foApp {fo} fh ft (\wv, wf => mkAnd (mkAnd wv ht) wf))
-validFieldsLive {fo = False} (_ :: ts) (Open _ :: fs) ok =
+validFieldsLive {fo} (_ :: ts) (Open _ :: fs) ok =
   let (hOk, tOk) = splitAnd ok
-  in (mkAnd (addrMatchesAlive hOk) (fst (validFieldsLive {fo = False} {hp} ts fs tOk)), ())
-validFieldsLive {fo = True} (t :: ts) (Open a :: fs) ok with (validField False sums plain hp t (Open a)) proof eq
-  _ | False = absurd (rewrite eq in ok)
-  _ | True  =
-    let (lt, (fnNil, wf)) = validFieldsLive {fo = True} {hp} ts fs (rewrite eq in ok)
-    in (mkAnd (addrMatchesAlive eq) lt, (fnNil, mkAnd eq wf))
+      (lt, ft) = validFieldsLive {fo} {hp} ts fs tOk
+  in (mkAnd (addrMatchesAlive hOk) lt, foApp {fo} (foNil {fo} (\_ => hOk)) ft mkAnd)
 validFieldsLive [] (_ :: _) ok = absurd ok
 validFieldsLive (_ :: _) [] ok = absurd ok
 
@@ -674,13 +670,6 @@ heapEquivRefl h cl clT =
 rowAtFreshNeq a n st rows neq =
   cong (lookupToRow a) (the (lookup a.number ((n, (k0 ** st)) :: rows) = lookup a.number rows) (rewrite neq in Refl))
 
-0 rowAtFreshEq : {0 k, k0 : Kind} -> (a : Addr k) -> (n : Nat) -> (st : State k0) ->
-                 (rows : List (Nat, (j : Kind ** State j))) ->
-                 (0 eq : (a.number == n) = True) ->
-                 rowAt a ((n, (k0 ** st)) :: rows) = headRowTy (sameKind k0 k) a st
-rowAtFreshEq a n st rows eq =
-  cong (lookupToRow a) (the (lookup a.number ((n, (k0 ** st)) :: rows) = Just (k0 ** st)) (rewrite eq in Refl))
-
 ||| Reusable equivalence across allocating & immediately freeing a fresh `Dead` slot.
 export
 0 heapEquivFreshDead : (h : Heap) -> (0 cl : heapAddrsClosed h = True) ->
@@ -694,14 +683,12 @@ heapEquivFreshDead (MkHeap next objs cafs frames tr al rc unc) cl clT keys {k0} 
       0 checkRight : {0 k : Kind} -> (b : Addr k) -> (s : State k) ->
                      stateAt b (MkHeap (S next) ((next, (k0 ** Dead)) :: objs) cafs frames tr al rc unc) = Right s ->
                      held s = True -> (a : Addr k ** (a = b, addrPresent a (MkHeap next objs cafs frames tr al rc unc) = True))
-      checkRight {k} b s eB hd with (b.number == next) proof eq
+      checkRight {k} b s eB hd with (b.number == next)
         _ | True =
-          let 0 eHead = trans (sym (rowAtFreshEq b next Dead objs eq)) eB
-              0 (Refl ** sEq) = headRowEq (sameKind k0 k) eHead
+          let 0 (Refl ** sEq) = headRowEq (sameKind k0 k) eB
           in absurd (replace {p = \x => held x = True} (sym sEq) hd)
         _ | False =
-          let 0 eOld = trans (sym (rowAtFreshNeq b next Dead objs eq)) eB
-          in (b ** (Refl, aliveImpliesPresent {h = MkHeap next objs cafs frames tr al rc unc} (heldImpliesAlive {h = MkHeap next objs cafs frames tr al rc unc} eOld hd)))
+          (b ** (Refl, aliveImpliesPresent {h = MkHeap next objs cafs frames tr al rc unc} (heldImpliesAlive {h = MkHeap next objs cafs frames tr al rc unc} eB hd)))
   in MkHeapEquiv he.func he.inj he.traceEq Refl Refl
        (\r@(eq, _) => case eq of
          Refl => let (s1 ** s2 ** (eA, eB, st)) = he.objsOk r

@@ -426,6 +426,7 @@ allocHole = place (Live 0 (Hole Nothing))
 
 -- A constructor without fields has no payload, including when the target keeps
 -- a static tag header. An uncounted sum is copied with its fields.
+public export
 plain : CtorTag -> List Field -> Heap -> Maybe (List Val)
 plain _ [] _ = Just []
 plain tag fs h = if elem tag.sumId h.uncounted then traverse (\case Whole v => Just v; Open _ => Nothing) fs else Nothing
@@ -686,6 +687,7 @@ freeNode a c h =
   in if all isPlainVal cs then Right h1
      else releaseAll h1.liveAllocCount cs h1
 
+public export
 dropVals : List Val -> Heap -> Either MachineFault Heap
 
 ||| O(1) on scalars, writers, static objects, shared decrements, and leaf frees;
@@ -984,6 +986,7 @@ located a at [] [] = Right at
 located a at ((n, stride) :: axes) (i :: is) =
   if i < 0 || i >= n then Left (FaultOutOfBounds a i) else located a (at + i * stride) axes is
 
+public export
 fieldOf : Nat -> Value (TSum sid) -> Heap -> Either MachineFault Field
 fieldOf idx v h = do
   selected <- case v of
