@@ -183,10 +183,11 @@ scalePow2 v e =
     let k : Bits64 = cast (negate e)
     in foldl (\acc, (bit, _, _, inv) => if (k .&. bit) /= 0 then acc * inv else acc) v pow2Desc
 
-pow2_26, pow2_52, subnormScale, subnormInv : Double
+pow2_26, pow2_52, subnormStep1, subnormStep2, subnormInv : Double
 pow2_26 = 67108864.0
 pow2_52 = pow2_26 * pow2_26
-subnormScale = scalePow2 (scalePow2 1.0 512) 562
+subnormStep1 = scalePow2 1.0 512
+subnormStep2 = scalePow2 1.0 562
 subnormInv = scalePow2 (scalePow2 1.0 (-512)) (-562)
 minNormalDouble : Double
 minNormalDouble = subnormInv * pow2_52
@@ -210,7 +211,7 @@ doubleToF64Bits x =
     let sign : Bits64 = if x < 0.0 then doubleSignBit else 0
         ax = abs x
     in if ax < minNormalDouble
-         then sign .|. int52ToBits64 (ax * subnormScale)
+         then sign .|. int52ToBits64 (ax * subnormStep1 * subnormStep2)
          else
            let (norm, ex) =
                  if ax >= 1.0

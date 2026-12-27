@@ -18,6 +18,7 @@ import Data.List
 import Data.List.Elem
 import Data.Maybe
 import Data.Nat
+import Data.SortedMap
 import Decidable.Equality
 import UOp.Arena
 import UOp.Bits

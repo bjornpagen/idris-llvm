@@ -618,6 +618,7 @@ decideVecZip _ ctor [TVec n1 e1, TVec n2 e2] (TVec n3 e3) =
     _ => Nothing
 decideVecZip _ _ _ _ = Nothing
 
+public export
 decideEqNe : (op : AluOp) ->
              ({w : Width} -> {s : Signedness} -> AluBinTyping op (TInt w s) (TInt w s) TBool) ->
              AluBinTyping op TBool TBool TBool ->
@@ -877,6 +878,7 @@ bitcastFromInt W8  _ TF8E5M2      = Just BitcastI8F8E5M2
 bitcastFromInt W8  _ (TPacked4 _) = Just BitcastI8Packed4
 bitcastFromInt _   _ _            = Nothing
 
+public export
 bitcastToInt : (w : Width) -> ({s : Signedness} -> CanBitcast a (TInt w s)) -> (b : Ty) -> Maybe (CanBitcast a b)
 bitcastToInt w ctor b = case asIntOfWidth w b of
   Just (_ ** Refl) => Just ctor

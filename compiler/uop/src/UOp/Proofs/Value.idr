@@ -5,6 +5,7 @@
 module UOp.Proofs.Value
 
 import Data.List.Elem
+import Decidable.Equality
 import UOp.Bits
 import UOp.Op
 import UOp.Typed
@@ -154,21 +155,71 @@ public export
    decideAluTyping AluNe [TFin 256, TFin 256] TBool = Nothing,
    decideCastTyping CastNumWiden (TFin 0) TBig = Nothing,
    decideCastTyping CastNumWiden (TFin 1) TBig = Nothing,
-   decideCastTyping CastNumWiden (TFin 256) TBig = Nothing,
-   foldAlu AluEq TBool [CFin 0 0, CFin 0 0] = Nothing,
-   foldCast CastNumWiden TBig (CFin 0 0) = Nothing,
-   foldCast CastBitcast (TFin 3) (CBits W8 Unsigned 4) = Nothing,
-   foldCast CastBitcast (TFin 3) (CBits W8 Unsigned 2) = Just (CFin 3 2))
+   decideCastTyping CastNumWiden (TFin 256) TBig = Nothing)
 invalidFinOpsRejected =
-  (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+  (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+
+0 bindNothingEq : (m : Maybe a) -> (0 f : a -> Maybe b) -> m = Nothing -> (m >>= f) = Nothing
+bindNothingEq Nothing  _ _ = Refl
+bindNothingEq (Just _) _ h = absurd h
+
+public export
+0 foldInvalidFinRejected :
+  (foldAlu AluEq TBool [CFin 0 0, CFin 0 0] = Nothing,
+   foldCast CastNumWiden TBig (CFin 0 0) = Nothing)
+foldInvalidFinRejected =
+  (bindNothingEq (decideAluTyping AluEq [TFin 0, TFin 0] TBool) _ Refl,
+   bindNothingEq (decideCastTyping CastNumWiden (TFin 0) TBig) _ Refl)
+
+public export
+0 foldCastUIntFinOutOfRange :
+  (b : Bits64) -> {auto 0 valid : ValidFinBound b} ->
+  (n : Integer) -> (rawBits (bitsWord (finBoundWidth b) n) < cast b) = False ->
+  foldCast CastBitcast (TFin b) (CBits (finBoundWidth b) Unsigned n) = Nothing
+foldCastUIntFinOutOfRange b {valid} n oob =
+  rewrite decEqReflWidth (finBoundWidth b) in
+  rewrite boolTrueRestore (isValidFinBound b) valid in
+  rewrite oob in Refl
+  where
+    0 decEqReflWidth : (w : Width) -> decEqWidth w w = Yes Refl
+    decEqReflWidth w with (decEqWidth w w)
+      _ | Yes Refl = Refl
+      _ | No  neq  = void (neq Refl)
+    0 boolTrueRestore : (x : Bool) -> (0 ok : x = True) -> x = True
+    boolTrueRestore True  _    = Refl
+    boolTrueRestore False Refl impossible
+
+public export
+0 foldCastUIntFinInRange :
+  (b : Bits64) -> {auto 0 valid : ValidFinBound b} ->
+  (n : Integer) -> (rawBits (bitsWord (finBoundWidth b) n) < cast b) = True ->
+  foldCast CastBitcast (TFin b) (CBits (finBoundWidth b) Unsigned n) =
+  Just (CFin b (cast (rawBits (bitsWord (finBoundWidth b) n))))
+foldCastUIntFinInRange b {valid} n ok =
+  rewrite decEqReflWidth (finBoundWidth b) in
+  rewrite boolTrueRestore (isValidFinBound b) valid in
+  rewrite ok in Refl
+  where
+    0 decEqReflWidth : (w : Width) -> decEqWidth w w = Yes Refl
+    decEqReflWidth w with (decEqWidth w w)
+      _ | Yes Refl = Refl
+      _ | No  neq  = void (neq Refl)
+    0 boolTrueRestore : (x : Bool) -> (0 ok : x = True) -> x = True
+    boolTrueRestore True  _    = Refl
+    boolTrueRestore False Refl impossible
 
 public export
 0 packed4CodeTableLaws :
   (packed4FromCode (packed4Code P4E2M1) = Just P4E2M1,
    packed4FromCode (packed4Code P4S4) = Just P4S4,
    packed4FromCode (packed4Code P4U4) = Just P4U4,
-   packed4FromCode 3 = Nothing)
-packed4CodeTableLaws = (Refl, Refl, Refl, Refl)
+   (k : Packed4Kind) -> packed4FromCode 3 = Just k -> Void)
+packed4CodeTableLaws = (Refl, Refl, Refl, no3)
+  where
+    0 no3 : (k : Packed4Kind) -> packed4FromCode 3 = Just k -> Void
+    no3 P4E2M1 h = case packed4Canon 3 P4E2M1 h of Refl impossible
+    no3 P4S4   h = case packed4Canon 3 P4S4   h of Refl impossible
+    no3 P4U4   h = case packed4Canon 3 P4U4   h of Refl impossible
 
 public export
 0 narrowFinCheckedAgrees :
