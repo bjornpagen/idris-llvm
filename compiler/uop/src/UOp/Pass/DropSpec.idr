@@ -161,7 +161,7 @@ lookupNodesST st = map reverse . foldListST (\ns, u => map (maybe ns (:: ns)) (n
 -- Only the selected subtree is traversed. The local sorts recover the
 -- dense arena's canonical ordinal order for region and node assignment.
 export
-subtreeST : EditST s -> Bound Regions -> List RegionId -> ST s (VisitedView RegionId s, List RegionNode)
+subtreeST : EditST s -> Bound Regions -> List RegionId -> ST s (Maybe (VisitedView RegionId s, List RegionNode))
 subtreeST st cap roots = do
   found <- newSTRef (the (List RegionNode) [])
   res <- visitOnceCheckedST cap roots (\r => do
@@ -169,10 +169,10 @@ subtreeST st cap roots = do
     modifySTRef found (rn ::)
     lookupNatMapOr st.children r [])
   case res of
-    Left _ => pure (!(emptyVisitedView cap), [])
+    Left _ => pure Nothing
     Right inside => do
       regions <- readSTRef found
-      pure (inside, sortBy (\a, b => compare a.rgnId b.rgnId) regions)
+      pure (Just (inside, sortBy (\a, b => compare a.rgnId b.rgnId) regions))
 
 export
 regionNodesST : EditST s -> List RegionNode -> ST s (List UOpNode)
@@ -299,7 +299,7 @@ emitColdUnsharePrefixST xId absorbed coldR st = do
 -- Traverse exactly the forward slice of floating users owned here.
 -- Every ID enters the worklist once, even across a diamond of uses.
 public export
-visitSlice : EditST s -> RegionId -> List UOpId -> (UOpNode -> ST s ()) -> ST s (VisitedView UOpId s)
+visitSlice : EditST s -> RegionId -> List UOpId -> (UOpNode -> ST s ()) -> ST s (Maybe (VisitedView UOpId s))
 visitSlice st curR roots visit = do
   cap <- readSTRef st.arena.nextNode
   res <- visitOnceCheckedST cap roots (\u => do
@@ -308,8 +308,8 @@ visitSlice st curR roots visit = do
     deps <- lookupNatMapOr st.users u []
     filterListST (\v => map (maybe False (\n => n.home == curR && floatingRecipe n)) (lookupNodeST st.arena v)) deps)
   case res of
-    Left _ => emptyVisitedView cap
-    Right view => pure view
+    Left _ => pure Nothing
+    Right view => pure (Just view)
 
 -- Moving a node can bypass reindexing only when it retains its key
 -- and every operand in the same order.
@@ -336,8 +336,8 @@ planTailST : EditST s -> RegionNode -> List UOpId -> List UOpId ->
 planTailST st rn keep post param = do
   let roots = rn.term :: post
   moving <- newSTRef (the (List UOpNode) [])
-  moved <- visitSlice st rn.rgnId (maybe roots (:: roots) param)
-              (\n => modifySTRef moving (n ::))
+  Just moved <- visitSlice st rn.rgnId (maybe roots (:: roots) param)
+                  (\n => modifySTRef moving (n ::)) | Nothing => pure Nothing
   True <- unchanged moved keep | False => pure Nothing
   nodes <- readSTRef moving
   let cut = minus (length rn.stmts) (length post)
@@ -538,10 +538,12 @@ computeUnsizedCtors table m = MkUnsizedCtors table $ runST (\s => do
         Just (ReusedCell cs) => forEachST !(toListNatMap cs) (\(cid, _) =>
           nodeKey si.sumId (Just cid) >>= flip forEachST (\u => ignore (pushSTVec wlSeeds u)))))
     seeds <- toListSTVec wlSeeds
-    ignore $ visitOnceCheckedST totalCtors seeds (\u => do
+    case !(visitOnceCheckedST totalCtors seeds (\u => do
       es <- readIdTableOr adj u []
       forEachST es (\(_, dstSid, dstCid) => markCtor dstSid dstCid)
-      pure (map fst es))
+      pure (map fst es))) of
+      Left _  => forEachST table.sums (markRaw . (.sumId))
+      Right _ => pure ()
   foldListST (\acc, si => case sumPosition si.sumId table of
     Nothing => pure acc
     Just (Element sl ok) => do

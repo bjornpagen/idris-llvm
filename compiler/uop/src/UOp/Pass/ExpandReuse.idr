@@ -37,14 +37,14 @@ import public UOp.Pass.DropSpec
 isSafeFlatStmt : UOpId -> UOpNode -> Bool
 isSafeFlatStmt xId nd = nd.op /= OpReset && not (elem xId nd.src) && null (childRegionsOfNode nd)
 
-collectMidPuresST : EditST s -> RegionId -> List UOpId -> ST s (List UOpNode)
+collectMidPuresST : EditST s -> RegionId -> List UOpId -> ST s (Maybe (List UOpNode))
 collectMidPuresST st curR seedIds = do
   let seeds = SS.fromList seedIds
   nodes <- newSTRef (the (List UOpNode) [])
-  _ <- visitSlice st curR seedIds (\nd =>
-    whenST (not (SS.contains nd.nodeId seeds)) (modifySTRef nodes (nd ::)))
+  Just _ <- visitSlice st curR seedIds (\nd =>
+    whenST (not (SS.contains nd.nodeId seeds)) (modifySTRef nodes (nd ::))) | Nothing => pure Nothing
   ps <- readSTRef nodes
-  pure (sortBy (\a, b => compare a.nodeId b.nodeId) ps)
+  pure (Just (sortBy (\a, b => compare a.nodeId b.nodeId) ps))
 
 -- UnsizedCtors & computeUnsizedCtors live in `UOp.Pass.DropSpec` (publicly re-exported).
 
@@ -116,7 +116,7 @@ findCellST stage layouts st nCap rCap rn = go [] rn.stmts
       let False = any (\(i, _) => i > start && i <= end) rn.decls | True => pure Nothing
       nodes <- lookupNodesST st ids
       let True = all (isSafeFlatStmt xId) nodes | False => pure Nothing
-      ps <- collectMidPuresST st rn.rgnId ids
+      Just ps <- collectMidPuresST st rn.rgnId ids | Nothing => pure Nothing
       True <- map (all (== nd.nodeId)) (usersOfST st resetId) | False => pure Nothing
       True <- noEscapeST st nCap ids ps (pre ++ post) (\n => pure (n.nodeId == nd.nodeId)) | False => pure Nothing
       True <- noDeadOrCellRefST layouts st xId kt absGrps (nd :: nodes ++ ps) | False => pure Nothing
@@ -129,10 +129,10 @@ findCellST stage layouts st nCap rCap rn = go [] rn.stmts
       let start = length pre
       let False = term.op /= OpSwitch || any (\(i, _) => i > start) rn.decls | True => pure Nothing
       nodes <- lookupNodesST st midIds
-      (inside, regions) <- subtreeST st rCap (childRegionsOfNode term)
+      Just (inside, regions) <- subtreeST st rCap (childRegionsOfNode term) | Nothing => pure Nothing
       let True = length regions <= 28 && all (isSafeFlatStmt xId) nodes | False => pure Nothing
       children <- regionNodesST st regions
-      ps <- collectMidPuresST st rn.rgnId (resetId :: midIds)
+      Just ps <- collectMidPuresST st rn.rgnId (resetId :: midIds) | Nothing => pure Nothing
       let True = all (\r => r.kind == RgnSwitchArm || r.kind == RgnJoin) regions
               && any (\n => n.op == OpReuse && head' n.src == Just resetId) children
               && length nodes + length ps + length children + 1 <= 160 | False => pure Nothing
