@@ -15,6 +15,7 @@ import Data.SortedMap as M
 import Front
 import Hash.KT128
 import Hash.KT128.Raw
+import Idris.Snapshot
 import System.Directory
 import UOp.Emit.Delivery
 import UOp.Emit.Error
@@ -76,8 +77,8 @@ planAuthorizedGpu :
   AuthorizedKernel (Grid p req grant) spec ->
   Either String (Subset (GpuKernelSpec p) (\s =>
     (plannedRequest s = req, plannedGrant s = grant)))
-planAuthorizedGpu p req grant spec (Element src (bound, permit)) = do
-  Element v issued <- mapFst show (verifySource (Grid p req grant) (constructKernel spec) src bound permit)
+planAuthorizedGpu p req grant spec (Element src prf) = do
+  Element v issued <- mapFst show (verifySource (Grid p req grant) (constructKernel spec) src (fst prf) (snd prf))
   Element kspec selected <- mapFst show (planGpuKernel p req v grant (snd issued))
   Right (Element kspec (fst (snd selected), snd (snd selected)))
 
@@ -146,6 +147,12 @@ checkedSourceFor sourcePath modName declName mode ord spec _ =
   let (delivery, reqPath) = deliveryOf mode
   in checkKernelSourceExact sourcePath modName declName delivery reqPath ord spec
 
+||| Fixed-order callback strictly for non-constructed `Incoming` graphs.
+||| Never accepts or upgrades an `Incoming` graph into a `ConstructedKernel`.
+public export
+IncomingSources : Type
+IncomingSources = (o : KernelOrder) -> (g : FnGraph) -> IO (Either String (Translation o (generalKernel g)))
+
 ||| Dispatch a `KernelSource` to its matching sealed `ConstructedSources` or
 ||| `IncomingSources` callback without ever upgrading an `Incoming` graph.
 export
@@ -160,12 +167,6 @@ translateKernelSource constructed incoming order k = case splitKernelSource k of
   Right (c ** (kEq, Right ck)) => do
     Right tr <- constructed order c ck | Left err => pure (Left err)
     pure (Right (rewrite kEq in tr))
-
-||| Fixed-order callback strictly for non-constructed `Incoming` graphs.
-||| Never accepts or upgrades an `Incoming` graph into a `ConstructedKernel`.
-public export
-IncomingSources : Type
-IncomingSources = (o : KernelOrder) -> (g : FnGraph) -> IO (Either String (Translation o (generalKernel g)))
 
 public export
 arithmetic : ArithPolicy -> FpContract
@@ -441,14 +442,13 @@ compileWith : {p : GpuProfileId} -> (abi : ABI) -> (vs : Registry Port) ->
               Translation (Grid p req (arithmetic k.arith)) k.kernel ->
               Either String (UnitImage p abi vs)
 compileWith abi vs k req (Element src authority) = do
-  let grant = arithmetic k.arith
   -- A relaxed matrix cannot silently fall back to an element kernel.
   case (k.arith, req) of
     (RelaxedMma _, ReqMatrixFixed _) => Right ()
     (RelaxedMma _, _) => Left "relaxed MMA requires an explicit matrix schedule"
     _ => Right ()
-  Element v issued <- mapFst show (verifySource (Grid p req grant) k.kernel src (fst authority) (snd authority))
-  Element spec chosen <- mapFst show (planGpuKernel p req v grant (snd issued))
+  Element v issued <- mapFst show (verifySource (Grid p req (arithmetic k.arith)) k.kernel src (fst authority) (snd authority))
+  Element spec chosen <- mapFst show (planGpuKernel p req v (arithmetic k.arith) (snd issued))
   Element packet exact <- completed (encodeOp abi vs k spec)
   pure (Recorded src (canonicalOf (snd authority)) k v req issued spec chosen packet exact)
 
@@ -565,7 +565,7 @@ sealBatch p abi allocs ports kernels units defs calls = do
             _ => count32 0
           runs = count32 0 <+> table id calls
           results = table (\x => count32 x.ordinal <+> byte 1) outputs <+> checks
-          flags = foldl (\a,d => a .|. fst d) 0 defs
+          flags = foldl (\a,d => a .|. fst d) (the Bits64 0) defs
           code : Vect 4 Block = [table id layouts, table snd defs, runs, results]
           physical = case (abi, calls) of
             (Indexed {}, []) => map ({backing := BackZero}) allocs
@@ -684,7 +684,7 @@ indexed profile request p args spec _ translated sources dir = do
       | Left err => pure (Left err)
   let Right unit = compileWith {p = profile} abi vs op request translated
       | Left err => pure (Left err)
-  let (defs, calls) = case unit.packet of
+  let (defs, calls) : (List (Bits64, Block), List Block) = case unit.packet of
         Nothing => ([], [])
         Just (flags, def, run) => ([(flags, def)], [label p.planName <+> count32 0 <+> byte 1 <+> count32 0 <+> run])
   Right (count, write) <- sealBatch profile abi allocs ports series [unit] defs calls
@@ -866,10 +866,9 @@ compileArray origins dir target order mode call = do
       Right _ <- sequence <$> traverse (writeInput scratch dir) required | Left err => pure (Left err)
       pure (Right ())
     OnCpu profile choice => do
-      let order = Rows profile choice
       let Right (Element bindings actual) = completed (arguments p sources args) | Left err => pure (Left err)
-      Right (Element src authority) <- origins order spec ck | Left err => pure (compiled (Left err))
-      let Right (Element verified issued) = verifySource order (constructKernel spec) src (fst authority) (snd authority)
+      Right (Element src authority) <- origins (Rows profile choice) spec ck | Left err => pure (compiled (Left err))
+      let Right (Element verified issued) = verifySource (Rows profile choice) (constructKernel spec) src (fst authority) (snd authority)
             | Left err => pure (compiled (Left (show err)))
       let Right product = cpuProduct p bindings profile verified choice lowered actual {src} (fst issued) (snd issued)
             | Left err => pure (Left err)
