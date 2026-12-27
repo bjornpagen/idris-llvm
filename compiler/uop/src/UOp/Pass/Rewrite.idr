@@ -11,6 +11,7 @@ import Array
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
+import Front
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
@@ -26,7 +27,6 @@ import UOp.Pass.InlineGraph
 import UOp.Pass.InlineUtil
 import UOp.Pass.OptNotes
 import UOp.Pass.STTables
-import UOp.Pass.Sweep
 import public UOp.Pass.Zone
 import public UOp.Pass.RewritePure
 import public UOp.Pass.Dce
@@ -585,20 +585,20 @@ walkBodyST rules rows fg = do
       pure (withGraphBody ns rs fg, stats)
 
 export
-foldConstSwitchesST : (g : FnGraph) -> ST s (Edit g)
+foldConstSwitchesST : (g : FnGraph) -> ST s (Edit PhPostDefunc plain g)
 foldConstSwitchesST g =
   ifST (anyList (\n => n.op == OpSwitch) g.nodes)
     (do (out, stats) <- walkBodyST SwitchesOnly SM.empty g
-        pure (if stats.switchesFolded == 0 then Keep else Replace out.root out.nodes out.regions))
-    (pure Keep)
+        pure (if stats.switchesFolded == 0 then keep else offer out))
+    (pure keep)
 
 export
-projectFieldsST : ConstructorRows -> (f : FnGraph) -> ST s (Edit f)
+projectFieldsST : ConstructorRows -> (f : FnGraph) -> ST s (Edit PhPostDefunc plain f)
 projectFieldsST rows f =
   ifST (anyList (\n => n.op == OpField || n.op == OpTag) f.nodes)
     (do (out, stats) <- walkBodyST Projections rows f
-        pure (if stats.folded == 0 then Keep else Replace out.root out.nodes out.regions))
-    (pure Keep)
+        pure (if stats.folded == 0 then keep else offer out))
+    (pure keep)
 
 -- No entry into this body, including its capacity scans, on reuse.
 data Visit = First | Edited | Unobserved | DifferentAnswers
@@ -805,7 +805,7 @@ needsSplit plans fg = case factAt plans fg.fnId of
       Just _ => Just SplitCaller
       Nothing => caller ns
 
-expand : Plans -> STRef s Nat -> (fg : FnGraph) -> Needed -> ST s (Edit fg)
+expand : Plans -> STRef s Nat -> (fg : FnGraph) -> Needed -> ST s (Edit PhPostArrays plain fg)
 expand plans callsRef fg why = do
     let myPlan = case why of SplitSelf pl => Just pl; SplitCaller => Nothing
         cap0 = definitionCapacity fg
@@ -898,7 +898,7 @@ expand plans callsRef fg why = do
       let rn2 = if null termPre then rn1 else { stmts $= (++ termPre) } rn1
       pure (if rn2.rgnId == fg.root then { args := rootArgs' } rn2 else rn2)) fg.regions
     let out = settleRewrite (ExpandedBody ({ nodes := baseNodes ++ extraMapped, regions := rgns' } fg))
-    pure (Replace out.root out.nodes out.regions)
+    pure (offer out)
   where
     expandArgs : STRef s (Bound Definitions) -> STMap UOpId s (List UOpId) ->
                  List BlockArg -> List ParamSplit -> ST s (List BlockArg)
@@ -929,52 +929,60 @@ export (.splitNotes) : Simplified hw cfg input -> List OptNote
 (.splitNotes) (Done _ _ _ ns) = ns
 
 export
-simplifyAfterArrays : (hw : HwTarget) -> (cfg : OptNotesConfig) -> {0 side : Side} ->
+simplifyAfterArrays : (hw : HwTarget) -> (0 origin : SourceGraph hw imports) -> (cfg : OptNotesConfig) ->
                       {0 source : VerifiedModule PhPostArrays imports} ->
-                      (1 job : Pipeline.Start (SimplifyAt side) (hw, cfg) source) -> Simplified hw cfg source.mod
-simplifyAfterArrays hw cfg job = takeInput job (\(Given input) => runST (\s => do
+                      (1 job : Pipeline.Start SimplifyAt (hw, cfg) source) ->
+                      Change origin PhPostArrays PhPostArrays source.mod (\(r : Simplified hw cfg source.mod) => r.simplified)
+simplifyAfterArrays hw origin cfg job = takeInput job (\(Given input) => runST (\s => do
   let src = input.mod; old = rewritePermissions src; rows = constructorRows src.sums
       candidates = singleCtorTable src.sums
       maySplit = not (null candidates)
       width = if maySplit then src.nextFn.size else 0
   history <- newSTArray {s} width (the (Since hw cfg src) Unknown)
   stats <- newSTRef zeroRewriteStats
-  let visit : CallPermissions ShareAndDiscard -> (f : FnGraph) -> Visit -> ST s (Edit f)
-      visit facts f why = do
+  let visit : (plain : List Nat) -> CallPermissions ShareAndDiscard -> (f : FnGraph) -> Visit -> ST s (Edit PhPostArrays plain f)
+      visit plain facts f why = do
+        Nothing <- pure (project plain f) | Just paid => do
+          modifySTRef stats (\acc => addRewriteStats acc (MkRewriteStats 1 0 0 0 1))
+          pure paid
         let (g, changes) = rewriteOne hw rows facts f why
         modifySTRef stats (\acc => addRewriteStats acc changes)
-        let changed = Replace g.root g.nodes g.regions
-        case why of
-          First => ifST (maySplit && changes == zeroRewriteStats && g.root == f.root &&
-                         g.regions == f.regions && sameNodes g.nodes f.nodes)
-                     (writeSTArrayNat history f.fnId.ordinal UntouchedFixed >> pure Keep) (pure changed)
-          _ => pure changed
+        let fixed = case why of
+              First => maySplit && changes == zeroRewriteStats && g.root == f.root &&
+                       g.regions == f.regions && sameNodes g.nodes f.nodes
+              _ => False
+        ifST fixed (writeSTArrayNat history f.fnId.ordinal UntouchedFixed >> pure keep) (pure (offer g))
+      finish : Completed origin hw PhPostArrays src -> ScalarSplitStats -> List OptNote ->
+               ST s (Change origin PhPostArrays PhPostArrays src (\(r : Simplified hw cfg src) => r.simplified))
+      finish c counts ns = do
+        totals <- readSTRef stats
+        pure (Revised (Done (output c) totals counts ns) (evidence c))
   cold <- sweep {stable = \_ => Void} {task = \_ => Visit}
-                src (\_ => pure (Run First)) (visit old) (\_ => pure ())
+                origin hw PhPostArrays src (\_ => pure (Run First)) (visit (copied hw src) old) (\_ => pure ())
   let m = output cold
-  True <- pure maySplit | False => pure (Done m !(readSTRef stats) zeroScalarSplitStats [])
+  True <- pure maySplit | False => finish cold zeroScalarSplitStats []
   notes <- newOptNoteLog cfg
   let plan : UIRModule -> ST s PlanRows
       plan input = do
         (blocked, hits) <- collectSites input candidates
         foldListST (planFn notes candidates blocked hits) (0, []) input.fns
-  (S count, first) <- plan m | (Z, _) => pure (Done m !(readSTRef stats) zeroScalarSplitStats !(readOptNotesST notes))
+  (S count, first) <- plan m | (Z, _) => finish cold zeroScalarSplitStats !(readOptNotesST notes)
   -- Only a positive split reaches here. Both rounds add to the same
   -- write set, including callers whose parameters did not change.
   calls <- newSTRef (the Nat 0)
-  let apply : UIRModule -> List (FnId, Maybe FnSplitPlan) -> ST s UIRModule
-      apply input rows = do
-        let plans = factsFrom Nothing input.nextFn rows
+  let apply : Completed origin hw PhPostArrays src -> List (FnId, Maybe FnSplitPlan) -> ST s (Completed origin hw PhPostArrays src)
+      apply prior rows = do
+        let input = output prior; plans = factsFrom Nothing input.nextFn rows
         done <- sweep {stable = \f => needsSplit plans f = Nothing} {task = \_ => Needed}
-                      input (\f => pure (planned (needsSplit plans f))) (expand plans calls)
+                      origin hw PhPostArrays input (\f => pure (planned (needsSplit plans f))) (expand plans calls)
                       (\id => writeSTArrayNat history id.ordinal SplitEdit)
-        pure (output done)
-  mid <- apply m first
-  (more, second) <- plan mid
-  out <- ifST (more == 0) (pure mid) (apply mid second)
-  let fresh = rewritePermissions out
+        pure (followedBy prior done)
+  mid <- apply cold first
+  (more, second) <- plan (output mid)
+  split <- ifST (more == 0) (pure mid) (apply mid second)
+  let out = output split; fresh = rewritePermissions out
   seen <- freezeSTArray history
   warm <- sweep {stable = \f => (prior seen f = UntouchedFixed, sameAnswers old fresh f = True)}
-                {task = \_ => Visit} out (revisit seen old fresh) (visit fresh) (\_ => pure ())
+                {task = \_ => Visit} origin hw PhPostArrays out (revisit seen old fresh) (visit (copied hw out) fresh) (\_ => pure ())
   let counts = MkScalarSplitStats (S count + more) !(readSTRef calls)
-  pure (Done (output warm) !(readSTRef stats) counts !(readOptNotesST notes))))
+  finish (followedBy split warm) counts !(readOptNotesST notes)))

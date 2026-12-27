@@ -17,7 +17,7 @@ import UOp.Emit.Error
 import UOp.Emit.LLVM.Release
 import UOp.Op
 import UOp.Pass.Layout
-import UOp.Pass.ProfileHints
+import UOp.Pass.InlineGraph
 import UOp.Pass.STTables
 import UOp.Types
 
@@ -134,12 +134,10 @@ record FnRow where
   pinned : Bool
   callees : List FnId
 
--- Static cells belong to the entry unit, and so does every function which fills
--- one. Under a loaded profile, hot functions also co-locate there so LLVM
--- optimizes hot caller/callee pairs intra-CGU and lays hot code contiguously.
-fnRow : ProfileHints -> FnId -> FnGraph -> FnRow
-fnRow prof entry g =
-  foldl step (MkFnRow (S (4 * length g.regions)) (g.fnId == entry || fnHotness prof g.fnName == HotHint) []) g.nodes
+-- Only the entry and the producers of its static cells are pinned.
+fnRow : FnId -> FnGraph -> FnRow
+fnRow entry g =
+  foldl step (MkFnRow (S (length g.regions)) (g.fnId == entry) []) g.nodes
   where
     step : FnRow -> UOpNode -> FnRow
     step r nd = let next = { weight $= S, callees $= maybe id ((::) . (.callee)) (directCall nd) } r in case nd.instr of
@@ -176,7 +174,55 @@ assign owners helpers whole unit before left (job :: js) = do
 
 -- 4. Partitioning in Flat Linear.ST
 
-export
+-- Charge the same region weight as fnWeight for each constructor arm and
+-- for the two conditional blocks surrounding a managed field's last use.
+releaseWeight : LayoutTable -> SumLayoutInfo -> Nat
+releaseWeight tbl si = foldl cost 1 si.ctors
+  where
+    cost : Nat -> CtorLayout -> Nat
+    cost w cl = if ctorIsAtom cl then w
+                else w + 4 + 8 * length (filter (managedSlot tbl) (ctorFields cl))
+
+-- A singleton recursive sum whose constructors each have at most one direct
+-- self-link (and no indirect self-links through nested containers/products)
+-- never pushes pending siblings onto the frame stack.
+isLinearSpine : LayoutTable -> SumLayoutInfo -> Bool
+isLinearSpine tbl si = all ctorSpine si.ctors
+  where
+    ctorSpine : CtorLayout -> Bool
+    ctorSpine cl =
+      let selfSlots = filter (\s => managedSlot tbl s && elem si.sumId (releaseTargets tbl s.ty)) (ctorFields cl)
+      in case selfSlots of
+           [] => True
+           [s] => s.ty == TSum si.sumId
+           _ => False
+
+releaseGroups : LayoutTable -> List ReleaseGroup
+releaseGroups tbl = runST (\s => do
+    let cap = sumCount tbl
+    adj <- newSTIdTable {s} cap (the (List Nat) [])
+    forRangeST 0 cap (\slot =>
+      whenJustST (sumAtSlot slot tbl) (\si =>
+        eachReleaseTarget tbl si (\tid =>
+          whenJustST (sumSlot tid tbl) (\target => modifyIdTable adj slot (target ::)))))
+    groups <- strongComponentsST adj
+    out <- newSTVec {s} cap
+    forEachST groups (\ids => case ids of
+      [] => pure ()
+      slot :: rest => do
+        let Just first = sumAtSlot slot tbl | Nothing => pure ()
+        let members = first :: mapMaybe (flip sumAtSlot tbl) rest
+        whenST (any (.releasesFields) members) $ do
+          edges <- readIdTableOr adj slot []
+          let kind = if not (isNil rest) then RelStepped first.sumId
+                     else if elem slot edges then
+                       if isLinearSpine tbl first then RelSpine first.sumId else RelStepped first.sumId
+                     else RelAcyclic
+              weight = foldl (\w, si => w + releaseWeight tbl si) 0 members
+          _ <- pushSTVec out (MkReleaseGroup kind members weight)
+          pure ())
+    toListSTVec out)
+
 singleUnit : UIRModule -> List ReleaseGroup -> CguShard
 singleUnit uir helpers = MkCguShard 0 ShardSingle uir.fns helpers []
 
@@ -184,15 +230,16 @@ singleUnit uir helpers = MkCguShard 0 ShardSingle uir.fns helpers []
 ||| is non-empty (except for an empty 0-function module, which yields 1 `ShardSingle`).
 ||| The count is exact, so a program with fewer units is refused.
 public export
-partitionModuleWithProfile : ProfileHints -> (uir : UIRModule) -> (0 lays : LayoutTable) -> List ReleaseGroup ->
-                             Nat -> Either CompileError (ShardPlan uir lays)
-partitionModuleWithProfile prof uir lays helpers count =
+partitionModule : (uir : UIRModule) -> (lays : LayoutTable) -> Nat -> Either CompileError (ShardPlan uir lays)
+partitionModule _ _ Z = Left WrongUnits
+partitionModule uir lays count =
+  let helpers = releaseGroups lays in
   if count <= 1
        then Right (Partition [singleUnit uir helpers])
        else
          runST (\s => do
            let reqK = min count (length uir.fns + length helpers)
-               rows = factsFrom (MkFnRow 0 True []) uir.nextFn (map (\g => (g.fnId, fnRow prof uir.entry g)) uir.fns)
+               rows = factsFrom (MkFnRow 0 True []) uir.nextFn (map (\g => (g.fnId, fnRow uir.entry g)) uir.fns)
            order <- callOrder uir.nextFn rows (uir.entry :: map (.fnId) uir.fns)
            let (kept, free) = partition (\(_, r) => r.pinned) (map (\fn => (fn, factAt rows fn)) order)
                jobs = map EmitReleases helpers ++ map (\(i, r) => EmitFn i r.weight) free

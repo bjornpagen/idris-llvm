@@ -24,6 +24,7 @@ import Data.List1
 import Data.Nat
 import Data.SortedMap
 import Libraries.Data.List.SizeOf
+import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import Libraries.Data.SparseMatrix
 import Libraries.Data.WithDefault
@@ -764,12 +765,15 @@ record ReadIn where
 refName : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core Name
 refName r = resolvedName r.inContext r.resolving ids !nameNumber
 
-||| A metavariable's name as a writer writes it: the full name of the
-||| definition at its entry, or the name it holds where the context has none
-||| there; its entry is not written, since the reader's context numbers it.
+||| A held metavariable must still denote the same declaration. A name
+||| alone cannot repair a lost or reused position in a substitution.
 metaName : Context -> Name -> Maybe Int -> Core Name
-metaName gam x Nothing = pure x
-metaName gam x (Just i) = maybe x fullname <$> lookupCtxtExact (Resolved i) gam
+metaName _ x Nothing = pure x
+metaName gam x (Just i) = do
+  Just binding <- lookupBinding (Resolved i) gam | Nothing => throw (InternalError "missing metavariable entry")
+  let name = (either id (snd . fileEntry) binding).fullname
+  unless (x == name) (throw (InternalError "metavariable identity changed"))
+  pure name
 
 ||| A metavariable's name and entry as a reader reads them: the name the
 ||| file holds, and the entry the context resolves it to, or none, where a
@@ -916,6 +920,7 @@ distinctLocations (fc :: fcs) = go (SortedMap.singleton !(rowOf fc) 0) 1 [<fc] [
 ||| the nodes, by id, each after the nodes it holds; each distinct location
 ||| once (`distinctLocations`); then, for each slot, the number of its
 ||| location, a column read as one pass over its bytes (`rowNumbers`).
+export
 writeArena : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> FrozenTerms -> Core ()
 writeArena gam a
     = do putNatural a.nodeCount
@@ -964,6 +969,7 @@ readArena r
 -- Terms' places
 ------------------------------------------------------------------------------
 
+export
 writePos : {auto b : BinCursor} -> Pos vars -> Core ()
 writePos p = do putNatural p.node; putNatural p.slot
 
@@ -1416,13 +1422,14 @@ readGlobal r
 -- and stored as `readGlobal` reads it. Reading resolves names and looks up
 -- no definition, so nothing else is decoded, or written into the table,
 -- meanwhile.
-Core.Context.decode gam kept (Coded m name tables bin)
+Core.Context.readBinding gam kept (Coded m key name tables bin)
     = do names <- namesOfFile gam m tables
          def <- readWhole "definition" bin (\b => readGlobal {ids = tables} (MkReadIn gam names))
          unless (name == def.fullname) (corrupt "TTC definition identity")
+         let binding = the (Either GlobalDef LoadedDef) (Right ((m.moduleName, key), def))
          case kept of
-              KeepsDecodedAt idx => setEntry gam idx (LoadedDef m def)
+              KeepsDecodedAt idx => setEntry gam idx (Decoded binding)
+              KeepsPrivate => coreLift (modifyIORef gam.unimported { definitions $= NameMap.insert name (Decoded binding) })
               KeepsCoded => pure ()
-         pure def
-Core.Context.decode gam kept (LoadedDef _ def) = pure def
-Core.Context.decode gam kept (Decoded def) = pure def
+         pure binding
+Core.Context.readBinding _ _ (Decoded binding) = pure binding

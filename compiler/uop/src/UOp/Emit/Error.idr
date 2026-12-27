@@ -80,7 +80,7 @@ public export
 data FileUse
   = OpenRequest String | WriteRequest String | WriteOutput String | WriteStdout | ReadCopy
   | WriteScratch String | ReadFrames String | ReadReactorStack
-  | ReadHostTarget String | ReadProfile String | WriteOptNotes String
+  | ReadHostTarget String | WriteOptNotes String
 
 Show FileUse where
   show (OpenRequest path)    = "cannot open input file '" ++ path ++ "': "
@@ -92,7 +92,6 @@ Show FileUse where
   show (ReadFrames path)     = "cannot read " ++ path ++ ": "
   show ReadReactorStack      = "missing reactor stack report: "
   show (ReadHostTarget path) = "cannot read host target descriptor " ++ path ++ ": "
-  show (ReadProfile path)    = "cannot read profile file '" ++ path ++ "': "
   show (WriteOptNotes path)  = "cannot write opt-notes file '" ++ path ++ "': "
 
 public export
@@ -106,13 +105,13 @@ Show Place where
 public export
 data CompileError
   = MiddleEnd PipelineError | BrokenGraph AdmitError
-  | BadRequest RequestError | NotAdmitted AdmitError
+  | StaleRequest String
   | FileFailed FileUse FileError | NotWritable String RequestError | NoPlace Place | NoSpace Int | OutputIsDirectory String
   | ToolFailed ToolFailure | BadBudget BudgetError | NoBudget | BadFingerprints
   | NoLinkBudget | NoLinkFlags
   | UnreadReport String | UnreadFrames String String | CutFrames String | UnownedFrame String
   | BadReactorStack | StackCycle String | StackMoved
-  | EmptyUnits Nat Nat | WrongUnits | MetalElsewhere | PtxElsewhere
+  | EmptyUnits Nat Nat | WrongUnits | WrongImage | MetalElsewhere | PtxElsewhere
   | CheckedWasm | WasmContract ContractError | WasmRefused String WasmRefusal
   | UnknownHost String String
   | BadRustReceipt | BadRustPackage RustDecodeError | RustChanged String | RustConflict ExtSymError
@@ -121,8 +120,7 @@ export
 Show CompileError where
   show (MiddleEnd e)          = "middle-end failed: " ++ show e
   show (BrokenGraph e)        = show e
-  show (BadRequest e)         = "decode failed: " ++ show e
-  show (NotAdmitted e)        = "decode failed: " ++ show e
+  show (StaleRequest path)    = "request differs from the current checked translation: " ++ path
   show (FileFailed use e)     = show use ++ show e
   show (NotWritable path e)   = "cannot write " ++ path ++ ": " ++ show e
   show (NoPlace place)        = show place
@@ -143,6 +141,7 @@ Show CompileError where
   show StackMoved             = "stack plan changed while linking"
   show (EmptyUnits n most)    = "--cgu=" ++ show n ++ " exceeds the nonempty units of this program: " ++ show most
   show WrongUnits             = "invalid code generation unit count"
+  show WrongImage             = "target cannot emit this product"
   show MetalElsewhere         = "Metal emission is handled by UOp.Emit.Metal (use --emit=llvm/obj/asm/exe here)"
   show PtxElsewhere           = "PTX emission is handled by UOp.Emit.PTX (use --emit=llvm/obj/asm/exe here)"
   show CheckedWasm            = "the native checked runtime cannot be linked into wasm64"
@@ -171,7 +170,7 @@ data UsageError
   | BadUnits String | BadProcesses BudgetError | RepeatedProcesses | ProcessesUnused
   | MissingValue String | MissingRule | EmptyPath ValuePlace | EmptyName ValuePlace
   | NoInput | ManyInputs | ManyActions | PackageFile | PackageTarget | InspectionOutput
-  | SaveAndRequest | SavePath | SaveSource | RequestPath | RequestSource | ReplayOptions
+  | SaveAndRequest | SavePath | RequestPath | RequestSource
 
 export
 Show UsageError where
@@ -192,12 +191,10 @@ Show UsageError where
   show PackageFile            = "a package action takes only a package file"
   show PackageTarget          = "package executables require a native CPU target"
   show InspectionOutput       = "checking and interface queries do not write output files"
-  show SaveAndRequest         = "--save-request and --emit=request are mutually exclusive"
-  show SavePath               = "--save-request requires a distinct file path"
-  show SaveSource             = "--save-request expects an Idris source"
+  show SaveAndRequest         = "select one request operation"
+  show SavePath               = "a request requires a distinct file path"
   show RequestPath            = "--emit=request requires -o <path>"
-  show RequestSource          = "--emit=request expects an Idris source"
-  show ReplayOptions          = "saved requests cannot validate source, package or rewrite options"
+  show RequestSource          = "supply the Idris source and --replay-request=<path> to revalidate a capture"
 
 ||| A step of a build. The first failure ends it.
 public export

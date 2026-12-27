@@ -16,7 +16,6 @@ import UOp.Types
 import UOp.Pass
 import UOp.Pass.InlineGraph
 import UOp.Pass.STTables
-import UOp.Pass.Sweep
 import public UOp.Pass.SoAUnboxTypes
 import UOp.Pass.SoAUnboxPlan
 
@@ -352,10 +351,10 @@ unboxedStats (ColumnsReady _ stats) = stats
 
 -- Each split consumes a distinct original build. New columns are scalar.
 -- Re-read uses after each change, including earlier declined roots.
-unbox : List (Nat, List (List Ty)) -> STRef s SoAStats -> (f : FnGraph) -> Candidate -> ST s (Edit f)
-unbox sums stats f = go f.nodes f Keep
+unbox : List (Nat, List (List Ty)) -> STRef s SoAStats -> (f : FnGraph) -> Candidate -> ST s (Edit PhPostDefunc plain f)
+unbox sums stats f = go f.nodes f keep
   where
-    go : List UOpNode -> FnGraph -> Edit f -> Candidate -> ST s (Edit f)
+    go : List UOpNode -> FnGraph -> Edit PhPostDefunc plain f -> Candidate -> ST s (Edit PhPostDefunc plain f)
     go [] _ edit _ = pure edit
     go (_ :: left) fg edit c = do
       gi <- buildGraphIndexST fg
@@ -363,15 +362,17 @@ unbox sums stats f = go f.nodes f Keep
         | (Nothing, n) => do modifySTRef stats (\st => { candidatesDeclined $= (+ n) } st); pure edit
       (g, delta) <- applySoAPlanST fg gi plan
       modifySTRef stats (addSoAStats delta)
-      let out = Replace g.root g.nodes g.regions
+      let out = offer g
       let Just next = firstCandidate sums g.nodes | Nothing => pure out
       go left g out next
 
 export
-runSoAUnbox : {0 side : Side} -> {0 m : VerifiedModule PhPostDefunc imports} ->
-              (1 job : Pipeline.Start (ColumnsAt side) () m) -> Unboxed m
-runSoAUnbox job = takeInput job (\(Given checked) => runST (\s => do
+runSoAUnbox : (0 src : SourceGraph hw imports) -> {0 m : VerifiedModule PhPostDefunc imports} ->
+              (1 job : Pipeline.Start ColumnsAt () m) ->
+              Change src PhPostDefunc PhPostDefunc m.mod (\(r : Unboxed m) => unboxedModule r)
+runSoAUnbox {hw} src job = takeInput job (\(Given checked) => runST (\s => do
     stats <- newSTRef {s} zeroSoAStats
     done <- sweep {stable = \f => firstCandidate checked.mod.sums f.nodes = Nothing} {task = \_ => Candidate}
-                  checked.mod (\f => pure (planned (firstCandidate checked.mod.sums f.nodes))) (unbox checked.mod.sums stats) (\_ => pure ())
-    pure (ColumnsReady (output done) !(readSTRef stats))))
+                  src hw PhPostDefunc checked.mod (\f => pure (planned (firstCandidate checked.mod.sums f.nodes)))
+                  (unbox checked.mod.sums stats) (\_ => pure ())
+    pure (Revised (ColumnsReady (output done) !(readSTRef stats)) (evidence done))))

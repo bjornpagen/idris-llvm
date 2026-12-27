@@ -13,6 +13,7 @@ import UOp.Bits
 import UOp.Emit.GpuCommon
 import UOp.ExtSym
 import UOp.Op
+import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -33,7 +34,6 @@ data MetalFault
   | MetalScratchLayout UOpId Nat
   | MetalMmaInputs Ty Ty Ty
   | MetalBlockedTensor Nat
-  | MetalMissingTile String
   | MetalPtxTile String
 
 public export
@@ -50,7 +50,6 @@ Show MetalFault where
   show (MetalScratchLayout u n) = "PTX scratch layout in Metal at v" ++ show u ++ " with " ++ show n ++ " lanes"
   show (MetalMmaInputs ty a b) = "Metal MMA expects " ++ show ty ++ " inputs, got " ++ show a ++ " and " ++ show b
   show (MetalBlockedTensor n) = "blocked storage of width " ++ show n ++ " cannot form a Metal tensor"
-  show (MetalMissingTile name) = "Metal kernel " ++ name ++ " has no selected MMA tile"
   show (MetalPtxTile name) = "Metal kernel " ++ name ++ " has a PTX tile"
 
 export
@@ -156,12 +155,11 @@ formatConstLit _ = "0u"
 -- Metal has no FP64 arithmetic or storage. A constant may cross this
 -- boundary only through an explicit narrowing. For smaller destinations
 -- require the first cast through F32 to be exact, avoiding double rounding.
-export
-metalPrecision : IndexedGraph -> FnGraph -> Either MetalFault ()
-metalPrecision ig fg =
-  case find invalid fg.nodes of
-    Just n => Left (MetalPrecision n.nodeId n.ty fg.fnName)
-    Nothing => traverse_ (traverse_ checkArg . (.args)) fg.regions
+metalPrecision : GpuKernelSpec p -> Either MetalFault ()
+metalPrecision spec =
+  case find invalid spec.body.nodes of
+    Just n => Left (MetalPrecision n.nodeId n.ty spec.body.fnName)
+    Nothing => traverse_ (traverse_ checkArg . (.args)) spec.body.regions
   where
     representable : Ty -> Bool
     representable TF64 = False
@@ -182,8 +180,8 @@ metalPrecision ig fg =
       _ => not (representable n.ty) || any (badSource n) n.src
       where
         badSource : UOpNode -> UOpId -> Bool
-        badSource user u = case findNodeM ig u of
-          Nothing => isNothing (findValueTyM ig u)
+        badSource user u = case findNodeM (indexKernel spec) u of
+          Nothing => isNothing (findValueTyM (indexKernel spec) u)
           Just source => case source.instr of
             InstConst (CF64 bits) =>
               let exp = (bits `shiftR` 52) .&. 0x7FF
@@ -244,8 +242,9 @@ usesGrid2 spec = case spec.launch of
   _ => False
 
 export
-emitSignature : GpuKernelSpec p -> MetalState -> MetalState
-emitSignature spec st0 =
+beginMetal : {auto 0 apple : gpuBackend p = BackendMetal} -> GpuKernelSpec p -> Either MetalFault MetalState
+beginMetal spec = do
+  metalPrecision spec
   let ig = indexKernel spec
       nextSlot = length spec.params
       pArgs = zipWith param [0..nextSlot] spec.params
@@ -262,10 +261,9 @@ emitSignature spec st0 =
       sgArgs = [ "uint simd_lane [[thread_index_in_simdgroup]]"
                , "uint simd_id [[simdgroup_index_in_threadgroup]]" ]
       args = joinBy ",\n    " (pArgs ++ impArgs ++ cArgs ++ sgArgs)
-      st = emitLine 0 ("kernel void " ++ spec.name ++ "(\n    " ++ args ++ ") {") st0
-  in case findRgnM ig spec.body.root of
-       Nothing => st
-       Just rr => foldl (\s, (a, p) => bindVar a.argId p.name s) st (zip rr.args spec.params)
+      st = emitLine 0 ("kernel void " ++ spec.name ++ "(\n    " ++ args ++ ") {") initMetalState
+  let Just rr = findRgnM ig spec.body.root | Nothing => Left (MetalDevice (MissingRegion spec.body.root))
+  Right (foldl (\s, (a, p) => bindVar a.argId p.name s) st (zip rr.args spec.params))
   where
     param : Nat -> KernelParam -> String
     param idx p =

@@ -48,11 +48,11 @@ stripe ind decl iv extent lane stride st =
 
 data Merge = SharedPartials | GlobalBlock | RowWarp
 
-emitFold : GpuKernelSpec p -> IndexedGraph -> Nat -> Merge -> CooperativeFold ->
+emitFold : GpuKernelSpec p -> Nat -> Merge -> CooperativeFold ->
            (Reduction -> Nat -> String -> MetalState -> Either MetalFault MetalState) ->
            MetalState -> Either MetalFault MetalState
-emitFold spec ig ind merge f step st = do
-  ready <- demandM spec.body ig ind [f.red.extent, f.red.seed] st
+emitFold spec ind merge f step st = do
+  ready <- demandM spec ind [f.red.extent, f.red.seed] st
   let (lane, stride) = case merge of RowWarp => ("simd_lane", "32ul"); _ => ("lid", "tg_size")
       extent = nameOf ready f.red.extent
       seed = nameOf ready f.red.seed
@@ -81,52 +81,66 @@ emitFold spec ig ind merge f step st = do
 
 openRow : GpuKernelSpec p -> String -> (UOpId, UOpId) -> MetalState -> Either MetalFault MetalState
 openRow spec index (rp, rows) st = do
-  root <- demandM spec.body (indexKernel spec) 1 [rows] st
+  root <- demandM spec 1 [rows] st
   let row = "v" ++ show rp
   pure (emitLines 1 ["const long " ++ row ++ " = " ++ index ++ ";",
                      "if (" ++ row ++ " < " ++ nameOf root rows ++ ") {"] (bindVar rp row root))
 
+public export
+0 groupOf : LaunchMapping p -> Maybe (RowFoldPlan, Maybe (UOpId, UOpId))
+groupOf (MapSingleGroup _ plan) = Just (plan, Nothing)
+groupOf (MapGroupPerRow _ _ rp rows plan) = Just (plan, Just (rp, rows))
+groupOf _ = Nothing
+
 export
-emitMetalGroup : GpuKernelSpec p -> IndexedGraph -> RowFoldPlan -> Maybe (UOpId, UOpId) ->
+emitMetalGroup : (spec : GpuKernelSpec p) -> (plan : RowFoldPlan) -> (domain : Maybe (UOpId, UOpId)) ->
+                 (0 chosen : groupOf spec.launch = Just (plan, domain)) ->
                  (UOpNode -> Nat -> MetalState -> Either MetalFault MetalState) ->
                  (Reduction -> Nat -> String -> MetalState -> Either MetalFault MetalState) ->
                  MetalState -> Either MetalFault MetalState
-emitMetalGroup spec ig plan domain stmt step st = do
+emitMetalGroup spec plan domain _ stmt step st = do
   let parts = show (rowPartialCount spec.blockX)
       init = emitLine 1 ("threadgroup uint partials[" ++ parts ++ "];") st
   start <- maybe (Right (emitLine 1 "{" init)) (\row => openRow spec "long(tgid)" row init) domain
   results <- loops plan.folds start
   done <- case plan.output of
-    LeaderStores post => emitStmtsSpanM ig post 3 stmt
+    LeaderStores post => emitStmtsSpanM spec post 3 stmt
                            (emitLine 2 "if (lid == 0u) {" results)
     ColumnLoop body col width => do
-      ready <- demandM spec.body ig 2 [width] results
-      emitStmtsSpanM ig body.stmts 3 stmt (stripe 2 "" col (nameOf ready width) "lid" "tg_size" ready)
-  Right (emitLines 0 ["    }", "  }", "}"] done)
+      ready <- demandM spec 2 [width] results
+      emitStmtsSpanM spec body.stmts 3 stmt (stripe 2 "" col (nameOf ready width) "lid" "tg_size" ready)
+  Right (emitLines 0 ["    }", "  }"] done)
   where
     loops : List CooperativeFold -> MetalState -> Either MetalFault MetalState
     loops [] s = Right s
     loops (f :: rest) s = do
-      reduced <- emitFold spec ig 2 SharedPartials f step s
+      reduced <- emitFold spec 2 SharedPartials f step s
       -- All groups must finish reading before any writer reuses the array.
       loops rest (if isNil rest then reduced else emitLine 2 "threadgroup_barrier(mem_flags::mem_threadgroup);" reduced)
 
+public export
+0 warpOf : LaunchMapping p -> Maybe (WarpReduceMatch, Either (Maybe UOpId) (UOpId, UOpId))
+warpOf (MapWarpPerRow _ _ rp rows plan) = Just (plan, Right (rp, rows))
+warpOf (MapGlobalReduce _ out plan) = Just (plan, Left out)
+warpOf _ = Nothing
+
 export
-emitMetalWarp : GpuKernelSpec p -> IndexedGraph -> WarpReduceMatch ->
-                Either (Maybe UOpId) (UOpId, UOpId) ->
+emitMetalWarp : {auto 0 apple : gpuBackend p = BackendMetal} -> (spec : GpuKernelSpec p) ->
+                (plan : WarpReduceMatch) -> (dest : Either (Maybe UOpId) (UOpId, UOpId)) ->
+                (0 chosen : warpOf spec.launch = Just (plan, dest)) ->
                 (UOpNode -> Nat -> MetalState -> Either MetalFault MetalState) ->
                 (Reduction -> Nat -> String -> MetalState -> Either MetalFault MetalState) ->
                 MetalState -> Either MetalFault MetalState
-emitMetalWarp spec ig plan dest stmt step st = do
+emitMetalWarp spec plan dest _ stmt step st = do
   (ind, merge, start) <- case dest of
     Left _ => Right (1, GlobalBlock, st)
     Right row => pure (2, RowWarp, !(openRow spec "long(tgid) * long(tg_size >> 5u) + long(simd_id)" row st))
-  pre <- emitStmtsSpanM ig plan.preS ind stmt start
-  reduced <- emitFold spec ig ind merge plan.reduction step pre
-  post <- emitStmtsSpanM ig plan.postS (S ind) stmt reduced
+  pre <- emitStmtsSpanM spec plan.preS ind stmt start
+  reduced <- emitFold spec ind merge plan.reduction step pre
+  post <- emitStmtsSpanM spec plan.postS (S ind) stmt reduced
   done <- case dest of
     Left (Just v) => do
-      ready <- demandM spec.body ig 2 [v] post
+      ready <- demandM spec 2 [v] post
       pure (emitLine 2 ("out_result[0] = " ++ nameOf ready v ++ ";") ready)
     _ => pure post
-  pure (emitLines 0 (map (\i => indentStr i ++ "}") (reverse [0..ind])) done)
+  pure (emitLines 0 (map (\i => indentStr i ++ "}") (reverse [1..ind])) done)

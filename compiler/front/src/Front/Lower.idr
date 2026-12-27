@@ -18,11 +18,14 @@ import Core.TT.Binder
 import Core.TT.Term
 import Data.Buffer
 import Data.List
+import Data.List1
 import Data.Maybe
 import Data.SortedMap
 import Data.SortedSet as Seen
 import Data.String
+import Front
 import Front.Builder
+import Front.Contract
 import Front.Diag
 import Front.Lower.Audit
 import Front.Lower.Case
@@ -37,6 +40,8 @@ import Front.Lower.SumType
 import Front.Lower.Tail
 import Front.Lower.Types
 import Front.Prims.Types
+import Hash.KT128
+import Idris.Snapshot
 import Idris.Syntax
 import Libraries.Data.IntMap
 import Libraries.Data.List.SizeOf
@@ -47,6 +52,7 @@ import UOp.Contract
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
+import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
@@ -305,7 +311,7 @@ buildEntryWrapper fc mainInfo = do
 ||| Only executable programs acquire the zero-argument IO wrapper. A library
 ||| keeps the concrete parameters and return of its checked operation.
 public export
-data Entry = Program | Library Name (List Name)
+data Entry = Program | Library Contract
 
 -- A suspended memo owns its environment until it owns its result.
 -- Both states are possible at a store, even when the result is scalar.
@@ -479,15 +485,35 @@ otherExports _ _ [] = ok []
 otherExports rw fc (name :: names) =
   bindL (ensureFnMode rw False fc name Nothing LNil []) $ \callee => map (map (callee ::)) (otherExports rw fc names)
 
+-- Operations and elisions come from the same lowering run. The emitter
+-- cannot reconstruct this relation from a decoded list of functions.
+finishSource : Execution -> (0 hw : HwTarget) -> (imports : RustRegistry) -> String -> Entry -> LowerState ->
+               UIRModule -> Either FrontErr (SourceGraph hw imports)
+finishSource intent hw imports path entry st raw = do
+  let malformed = ErrInternal path . Misbuilt . show
+  (m, place) <- mapFst malformed (numbered raw)
+  let image = case entry of Program => ProgramImage; Library api => LibraryImage (renderContract Release api)
+      reject = ErrInternal path . Unadmitted
+  checked <- mapFst (reject . ErrAdmitVerify) (verifyModule PhPreDefunc imports m)
+  mapFst reject (distinctLabels m.fns)
+  _ <- mapFst reject (imageEntry image m.entry id (find (\f => f.fnId == m.entry) m.fns))
+  let sources = map (mapSnd toWordsLE) (worldInputs st.world)
+  uses <- for (concat (values st.useSites)) $ \u => do
+    home <- mapFst malformed (place (fst (carrierSite u)))
+    Right (Forwarded (carrierSite u) home (carrierBytes u))
+  Right (Translated intent image path checked (Interpreted sources uses))
+
 export
 lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-              Entry -> ModuleIdent -> Bool -> List String -> Bool -> RustRegistry -> Core (Either FrontErr UIRModule)
-lowerModule entry mainMod doTrace rewriteRules optimize imports = do
+              Entry -> CheckedWorld -> String -> Bool -> Execution -> (0 hw : HwTarget) ->
+              (imports : RustRegistry) -> Core (Either FrontErr (SourceGraph hw imports))
+lowerModule entry world path doTrace intent hw imports = do
+  let mainMod = worldRoot world
   defs <- get Ctxt
   Just buf <- coreLift (newBuffer 8)
     | Nothing => failE (ErrInternal (show mainMod) (NoSpace 8))
   foundMain <- case entry of
-    Library name _ => findMain defs [name]
+    Library api => findMain defs [fst (head (roots api))]
     Program => do
       mainIdent <- intern "main"
       findMain defs [NS (miAsNamespace mainMod) (UN (Basic mainIdent)), NS mainNS (UN (Basic mainIdent))]
@@ -501,14 +527,14 @@ lowerModule entry mainMod doTrace rewriteRules optimize imports = do
         Program => map (map (const True)) (auditMain mainMod mainName mainDef))
           | Left err => failE err
       let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
-      ls <- newRef LSt (initialLowerState buf (mainMod :: buildMods) doTrace imports)
-      Right rwRules <- resolveAndAdmitRules rewriteRules
+      ls <- newRef LSt (initialLowerState world buf (mainMod :: buildMods) doTrace imports)
+      Right rwRules <- resolveAndAdmitRules intent.rules
         | Left rej => failE (refuse RefUnsupported mainDef.location
                                ("checked rewrite rule rejected: " ++ show rej)
                                "fix or remove the invalid --rewrite-rule declaration")
-      rw <- newRef RW (initRewriteSession (if optimize then rwRules else emptyRuleSet))
+      rw <- newRef RW (initRewriteSession (if intent.improve then rwRules else emptyRuleSet))
       bindL (ensureFnMode rw execIO mainDef.location mainName Nothing LNil []) $ \mainInfo =>
-        bindL (otherExports rw mainDef.location (case entry of Program => []; Library _ rest => rest)) $ \others =>
+        bindL (otherExports rw mainDef.location (case entry of Program => []; Library api => map fst (tail (roots api)))) $ \others =>
         bindL (lowerPendingPolySites rw) $ \() => do
         when doTrace $ do
           stD <- get LSt
@@ -525,4 +551,4 @@ lowerModule entry mainMod doTrace rewriteRules optimize imports = do
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
           case checkMutableCycles entry mainDef.location stFin.sumInfos allFns of
             Left err => failE err
-            Right () => either (failE . ErrInternal first.fnName . Misbuilt . show) ok (numbered (MkUIRModule first.fnId stFin.nextFn allSums signatures allFns))
+            Right () => pure (finishSource intent hw imports path entry stFin (MkUIRModule first.fnId stFin.nextFn allSums signatures allFns))

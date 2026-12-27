@@ -2,17 +2,19 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Module-level LLVM 24 orchestration in flat `Linear.ST`: single- and
 ||| multi-CGU emission, `tailcc`/attribute inference, sum release helpers,
-||| NVPTX kernels, runtime entry trampoline, and consuming ordered emission.
+||| runtime entry trampoline, and consuming ordered emission.
 module UOp.Emit.LLVM.Module
 
-import Data.List1
+import Data.List.Elem
 import Data.Maybe
 import Data.String
 import Linear.ST
-import UOp.DisplayName
 import UOp.Arena
-import UOp.Emit.Driver
+import UOp.TargetProofs
+import UOp.Pass.Pipeline
+import Front
 import UOp.Emit.Error
+import UOp.Emit.Wasm
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.Drop
@@ -24,7 +26,7 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.FrameCycles
 import UOp.Pass.Layout
-import UOp.Pass.ProfileHints
+import UOp.Emit.Stack
 import UOp.Schedule.Contraction
 import UOp.Schedule.Physical
 import UOp.Typed
@@ -62,7 +64,7 @@ emitRuntimeEntry mod entryName entryCC entryRetTy = do
   -- External `main(i32 %argc, ptr %argv)` calling `idris_rt_start[_checked]`
   define <- defineFn mod OptHot False []
   (dbgHdr, dbgLoc) <- attachFnDebug mod "main" "main" Nothing
-  let hdr = "\n" ++ define ((if mod.opts.emitNvptxIr then "" else "dso_local ")
+  let hdr = "\n" ++ define ("dso_local "
             ++ "i32 @main(i32 %argc, ptr %argv)") dbgHdr
   withEmittedFnBuf mod hdr dbgLoc (\ctx => do
     startSym <- declRt mod (if mod.opts.checkedRuntime then "idris_rt_start_checked" else "idris_rt_start")
@@ -73,22 +75,6 @@ emitRuntimeEntry mod entryName entryCC entryRetTy = do
 
 -- 2. Module & Sharded CGU Function Emission Orchestration
 
-formatParamList : LayoutTable -> List (Ty, OwnershipMode) -> String
-formatParamList tbl ps = fastJoinBy ", " (go 0 ps)
-  where
-    go : Nat -> List (Ty, OwnershipMode) -> List String
-    go _ [] = []
-    go k ((t, _) :: rest) =
-      let attrs = valueAttrs tbl t
-      in (showLlvmTy (llvmTy tbl t) ++ (if attrs == "" then " " else " " ++ attrs ++ " ") ++ "%arg" ++ show k)
-         :: go (S k) rest
-
-localFnAttrs : Bool -> FnGraph -> List (Bool, String)
-localFnAttrs False _ = []
-localFnAttrs True fg =
-  let (noFree, noSy) = fnIsNoFree fg
-  in [(noFree, "nofree"), (noFree && noSy, "nosync"), (fnIsMustProgress fg, "mustprogress")]
-
 -- Keep each definition together with the exact ABI selected for its body.
 -- A missing signature cannot be replaced with the C calling convention.
 emitCrossCguFnDecl : ModCtx s -> FnId -> ST s ()
@@ -96,89 +82,29 @@ emitCrossCguFnDecl mod fn = do
   let Just sig = factAt mod.fnSigs fn
     | Nothing => recordError mod (ErrMissingFunction fn)
   let fg      = sig.graph
-      localOn = not mod.opts.emitNvptxIr
-      fnAttrs = fmtAttrs ((True, "nounwind") :: localFnAttrs localOn fg)
+      fnAttrs = fmtAttrs ((True, "nounwind") :: localFnAttrs fg)
       pSpecs  = map (\(t, _) => (llvmTy mod.layouts t, valueAttrs mod.layouts t)) fg.params
   ignore $ declareHiddenExtern mod
-    (MkExternDecl fg.fnName (valueAttrs mod.layouts fg.retTy) fnAttrs sig.retTy pSpecs localOn sig.cc)
-
-firstRealLoc : List UOpNode -> Maybe Loc
-firstRealLoc [] = Nothing
-firstRealLoc (nd :: rest) = case nd.instr of
-  InstGuard _ _ loc => if loc.file /= "" && loc.line > 0 then Just loc else firstRealLoc rest
-  InstCrash _ loc   => if loc.file /= "" && loc.line > 0 then Just loc else firstRealLoc rest
-  InstMemoForce loc => if loc.file /= "" && loc.line > 0 then Just loc else firstRealLoc rest
-  _                 => firstRealLoc rest
-
-moduleFileFromDispName : String -> Maybe Loc
-moduleFileFromDispName disp = case takeUpperMod (forget (split (== '.') disp)) of
-  [] => Nothing
-  ms => Just (MkLoc (fastJoinBy "/" ms ++ ".idr") 1 1)
-  where
-    takeUpperMod : List String -> List String
-    takeUpperMod (seg :: rs@(_ :: _)) = case unpack seg of
-      (c0 :: _) => if c0 >= 'A' && c0 <= 'Z' then seg :: takeUpperMod rs else []
-      []        => []
-    takeUpperMod _ = []
-
--- Hot code calls the overflow entry, so that one also stays out of line.
-roleTier : FrameRole -> (FnOptTier, Bool)
-roleTier Direct   = (OptHot, False)
-roleTier Overflow = (OptColdSize, True)
-roleTier Shadowed = (OptColdSize, False)
-roleTier Shared   = (OptSize, False)
-
-emitModuleFn : ModCtx s -> Bool -> FnGraph -> ST s ()
-emitModuleFn mod hasMainEntry fg = do
-  let Just sig = factAt mod.fnSigs fg.fnId
-    | Nothing => recordError mod (ErrMissingFunction fg.fnId)
-  let (fnTier, fnNoInline) = roleTier (factAt mod.opts.frameRoles fg.fnId)
-      isHotFn   = case fnTier of
-                    OptHot => fnHotness mod.opts.profileHints fg.fnName == HotHint
-                    _      => False
-  define <- defineFn mod fnTier fnNoInline (localFnAttrs (not mod.opts.emitNvptxIr) fg ++ [(isHotFn, "hot")])
-  let dispName = displayFnName fg.fnName
-      mDbgLoc  = if isJust mod.debugCtx then firstRealLoc fg.nodes <|> moduleFileFromDispName dispName else Nothing
-  (dbgHdr, dbgLoc) <- attachFnDebug mod dispName fg.fnName mDbgLoc
-  profMd <- case fnEntryCountHint mod.opts.profileHints fg.fnName of
-    Nothing => pure ""
-    Just cnt => map (\mid => " !prof !" ++ show mid) (internMd mod ("!{!\"function_entry_count\", i64 " ++ show cnt ++ "}"))
-  let qual = case mod.shardRole of
-               ShardSingle => (if hasMainEntry then "internal " else "") ++ (if mod.opts.emitNvptxIr then "" else "dso_local ")
-               _           => if mod.opts.emitNvptxIr then "hidden " else "dso_local hidden "
-      ra   = case valueAttrs mod.layouts fg.retTy of "" => ""; a => a ++ " "
-      hdr  = "\n" ++ define (qual ++ showCC mod.opts.target.hw sig.cc ++ ra ++ showLlvmTy sig.retTy
-             ++ " " ++ sig.globalRef ++ "(" ++ formatParamList mod.layouts fg.params ++ ")")
-             (dbgHdr ++ profMd)
-  withEmittedFnBuf mod hdr dbgLoc (\ctx => emitFunctionBody ctx fg sig.cc)
-  whenST (mod.opts.emitNvptxIr && isGpuKernelFn fg) (ignore (pushSTVec mod.nvptxKernels fg.fnName))
+    (MkExternDecl fg.fnName (valueAttrs mod.layouts fg.retTy) fnAttrs sig.retTy pSpecs True sig.cc)
 
 data EntryMode = LibraryOrKernel | ExecutableEntry FnEmitSig
 
 resolveEntry : ModCtx s -> Either AdmitError EntryMode
 resolveEntry mod =
-  if mod.opts.emitNvptxIr || mod.shardRole == ShardMultiLeaf || hwBackend mod.opts.target.hw == BackendWasm64
+  if mod.shardRole == ShardMultiLeaf || hwBackend mod.opts.target.hw == BackendWasm64
     then Right LibraryOrKernel
     else ExecutableEntry <$> imageEntry ProgramImage mod.uir.entry (.graph) (factAt mod.fnSigs mod.uir.entry)
 
-emitShardST : ModCtx s -> Bool -> CguShard -> ST s ()
-emitShardST base hasSharedPop shard = do
-  let mod = { shardRole := shard.role } base
+emitShardST : ModCtx s -> Bool -> ST s ()
+emitShardST mod hasSharedPop = do
   Right entryMode <- pure (resolveEntry mod) | Left err => recordRefusal mod err
-  let hasMain = case entryMode of ExecutableEntry _ => True; LibraryOrKernel => False
+  let shard = mod.shard
   emitSumReleases mod hasSharedPop shard.releases
   forEachST shard.externCallees (emitCrossCguFnDecl mod)
-  forEachST shard.fnEntries (\fg => unlessST !(hasError mod) (emitModuleFn mod hasMain fg))
+  emitAssignedFunctions mod
   unlessST !(hasError mod) $ case entryMode of
     LibraryOrKernel => pure ()
     ExecutableEntry ef => emitRuntimeEntry mod ef.graph.fnName ef.cc ef.graph.retTy
-
-public export
-emitAllST : ModCtx s -> ST s ()
-emitAllST mod =
-  let sh = singleUnit mod.uir (releaseGroups mod.layouts mod.opts)
-  in do indexSteps mod.sumSccGroup sh.releases
-        emitShardST mod (any needsSharedPop sh.releases) sh
 
 -- Drain each module section in canonical byte order via `popSTVec`, releasing
 -- every `ModCtx` vector slot without intermediate `chunks` or section copies.
@@ -190,36 +116,25 @@ drainPrefixed : STVec s String -> (Nat -> String -> List String -> List String) 
 drainPrefixed vec step tail =
   ifST (!(lenSTVec vec) == 0) (pure tail) (map ("\n" ::) (drainBackST vec (\k, x => pure . step k x) tail))
 
-kernelMd : Nat -> List String -> (List String, List (Nat, String))
-kernelMd _ [] = ([], [])
-kernelMd start ks = go start ks [] []
-  where
-    go : Nat -> List String -> List String -> List (Nat, String) -> (List String, List (Nat, String))
-    go _ [] refs ex = (["!nvvm.annotations = !{" ++ fastJoinBy ", " (reverse refs) ++ "}"], reverse ex)
-    go i (nm :: rs) refs ex =
-      go (S i) rs (("!" ++ show i) :: refs) ((i, "!{ptr " ++ llvmGlobalRef nm ++ ", !\"kernel\", i32 1}") :: ex)
-
 drainModuleWithNameST : ModCtx s -> String -> ST s (List String)
 drainModuleWithNameST mod srcName = do
   baseMdLen <- lenSTVec mod.mdList
-  ks <- drainBackST mod.nvptxKernels (\_, k, acc => pure (k :: acc)) []
   let pie = S baseMdLen
       picPie = [(baseMdLen, "!{i32 8, !\"PIC Level\", i32 2}"), (pie, "!{i32 7, !\"PIE Level\", i32 2}")]
-      (next0, flagNamed, flagExtra) : (Nat, List String, List (Nat, String)) =
-        if mod.opts.emitNvptxIr || hwBackend mod.opts.target.hw == BackendWasm64
-          then (baseMdLen, [], [])
+      (flagNamed, flagExtra) : (List String, List (Nat, String)) =
+        if hwBackend mod.opts.target.hw == BackendWasm64
+          then ([], [])
           else case mod.debugCtx of
-            Nothing => (S pie, ["!llvm.module.flags = !{!" ++ show baseMdLen ++ ", !" ++ show pie ++ "}"], picPie)
+            Nothing => (["!llvm.module.flags = !{!" ++ show baseMdLen ++ ", !" ++ show pie ++ "}"], picPie)
             Just d =>
-              ( S (S (S pie))
-              , [ "!llvm.dbg.cu = !{!" ++ show d.cuId ++ "}"
+              (
+                [ "!llvm.dbg.cu = !{!" ++ show d.cuId ++ "}"
                 , "!llvm.module.flags = !{!" ++ show baseMdLen ++ ", !" ++ show pie ++ ", !" ++ show (S pie) ++ ", !" ++ show (S (S pie)) ++ "}" ]
               , picPie ++ [(S pie, "!{i32 7, !\"Dwarf Version\", i32 4}"), (S (S pie), "!{i32 2, !\"Debug Info Version\", i32 3}")])
-      (nvNamed, nvExtra) = kernelMd next0 ks
       fmtMd = \mid, rhs => "!" ++ show mid ++ " = " ++ rhs ++ "\n"
-  sec8 <- ifST (baseMdLen == 0 && isNil flagExtra && isNil nvExtra) (pure [])
-            (map ("\n" ::) (drainBackST mod.mdList (\mid, rhs, acc => pure (fmtMd mid rhs :: acc)) (map (uncurry fmtMd) (flagExtra ++ nvExtra))))
-  let sec7 = case flagNamed ++ nvNamed of [] => sec8; ns => "\n" :: fastUnlines ns :: sec8
+  sec8 <- ifST (baseMdLen == 0 && isNil flagExtra) (pure [])
+            (map ("\n" ::) (drainBackST mod.mdList (\mid, rhs, acc => pure (fmtMd mid rhs :: acc)) (map (uncurry fmtMd) flagExtra)))
+  let sec7 = case flagNamed of [] => sec8; ns => "\n" :: fastUnlines ns :: sec8
   sec6 <- drainPrefixed mod.attrGroupList (\gid, txt, acc => ("attributes #" ++ show gid ++ " = { " ++ txt ++ " }\n") :: acc) sec7
   sec5 <- drainBackST mod.emittedFns (\_, body, acc => pure (body :: acc)) sec6
   sec4 <- drainBackST mod.helperFns (\_, body, acc => pure ("\n" :: body :: acc)) sec5
@@ -230,66 +145,36 @@ drainModuleWithNameST mod srcName = do
                     , "target datalayout = \"" ++ targetDataLayout tid ++ "\""
                     , "target triple = \"" ++ targetTriple tid ++ "\"" ] :: sec2)
 
-public export
-renderModuleST : ModCtx s -> ST s (List String)
-renderModuleST mod = drainModuleWithNameST mod (planBaseSrc mod.opts)
 
-data PlanIndex : Type where
-  MkPlanIndex : FnFacts (Maybe FnEmitSig) -> List (Nat, Either () (List Nat)) -> List (Nat, Nat) -> Bool -> PlanIndex
+render : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
+         (work : Distribution opts image) -> PlanIndex work -> (shard : CguShard) ->
+         (0 assigned : Elem shard (codeUnits (partitionPlan work))) -> ST s (Either CompileError (List String))
+render kind opts image work idx shard assigned = do
+  ctx <- ctxFromPlanIndex kind opts image work idx shard assigned
+  right <- case ctx.product of
+    ProgramImage => pure (Right (pure ()))
+    LibraryImage _ => prepareLibrary ctx
+  Right finish <- pure right | Left e => pure (Left e)
+  emitShardST ctx (planSharedPop idx)
+  Nothing <- readSTRef ctx.errRef | Just err => pure (Left (BrokenGraph err))
+  finish
+  Nothing <- readSTRef ctx.errRef | Just err => pure (Left (BrokenGraph err))
+  let name = case shard.role of
+        ShardSingle => planBaseSrc opts
+        _ => planBaseSrc opts ++ ".cgu" ++ show shard.shardIdx
+  Right <$> drainModuleWithNameST ctx name
 
-buildPlanIndex : (modUir : UIRModule) -> (tbl : LayoutTable) -> LlvmEmitOptions -> List CguShard -> PlanIndex
-buildPlanIndex modUir tbl opts shards = runST (\s => do
-  shared <- newSharedModMeta {s} modUir tbl opts
-  indexShards shared shards
-  ctx <- newModCtxFromShared modUir tbl opts shared 0
-  (unsized, steps) <- foldListST (\(us, st), si => do
-    us' <- case !(lookupSumEntry ctx.unsizedCells si.sumId) of
-             Nothing => pure us
-             Just RawSum => pure ((si.sumId, Left ()) :: us)
-             Just (ReusedCtors cm) => map (\cs => (si.sumId, Right (map fst cs)) :: us) (toListNatMap cm)
-    st' <- map (maybe st (\c => (si.sumId, c) :: st)) (lookupSumEntry ctx.sumSccGroup si.sumId)
-    pure (us', st')) ([], []) tbl.sums
-  pure (MkPlanIndex ctx.fnSigs unsized steps (any (any needsSharedPop . releases) shards)))
-
-ctxFromPlanIndex : UIRModule -> LayoutTable -> LlvmEmitOptions -> PlanIndex -> Nat -> ST s (ModCtx s)
-ctxFromPlanIndex modUir tbl opts (MkPlanIndex sigs us st _) fnHint = do
-  let eUir = { nextFn := emptyBound, sums := [], closures := [], fns := [] } modUir
-      eTbl = mkLayoutTable opts.target.hw []
-  base <- newSharedModMeta eUir eTbl opts >>= \sh => newModCtxFromShared eUir eTbl opts sh fnHint
-  unsized <- newSumTable tbl
-  forEachST us (\(sid, e) => case e of
-    Left () => putSumEntry unsized sid RawSum
-    Right cs => fromListNatMap (length cs) (map (, ()) cs) >>= putSumEntry unsized sid . ReusedCtors)
-  steps <- newSumTable tbl
-  forEachST st (\(sid, c) => putSumEntry steps sid c)
-  pure ({ uir := modUir, layouts := tbl, unsizedCells := unsized, fnSigs := sigs
-        , atomPool := !(newSumTable tbl)
-        , sumReleaseKnown := !(newSTBitSet (sumCount tbl))
-        , sumReleaseChildDone := !(newSTBitSet (sumCount tbl)), sumSccGroup := steps } base)
-
-emitCtxShardST : ModCtx s -> Bool -> CguShard -> ST s (Either AdmitError (List String))
-emitCtxShardST ctx hasSharedPop shard = do
-  emitShardST ctx hasSharedPop shard
-  case !(readSTRef ctx.errRef) of
-    Just err => pure (Left err)
-    Nothing =>
-      let srcName = case shard.role of
-                      ShardSingle => planBaseSrc ctx.opts
-                      _ => planBaseSrc ctx.opts ++ ".cgu" ++ show shard.shardIdx
-      in map Right (drainModuleWithNameST ctx srcName)
-
-||| Index `plan` once, then emit, drain and deliver one shard at a time. Stops on
-||| the first error, a broken graph as well as a failure of the sink.
+-- Keep the traversal linear. Membership is carried at quantity zero.
 export
-consumeLlvmShards : (modUir : UIRModule) -> (tbl : LayoutTable) -> LlvmEmitOptions -> ShardPlan modUir tbl ->
-                    (CguShard -> List String -> Build ()) -> Build ()
-consumeLlvmShards modUir tbl opts plan sink =
-  liftEither (mapFst BrokenGraph (distinctLabels modUir.fns)) *>
-  go (buildPlanIndex modUir tbl opts (codeUnits plan)) (codeUnits plan)
-    where
-      go : PlanIndex -> List CguShard -> Build ()
-      go _ [] = pure ()
-      go idx@(MkPlanIndex _ _ _ pop) (sh :: rest) = do
-        ir <- liftEither $ mapFst BrokenGraph $
-                runST (\s => ctxFromPlanIndex {s} modUir tbl opts idx (length sh.fnEntries) >>= \ctx => emitCtxShardST ctx pop sh)
-        sink sh ir >>= \() => go idx rest
+consumeLlvmShards : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
+                    Distribution opts image -> (CguShard -> List String -> Build ()) -> Build ()
+consumeLlvmShards kind opts image work sink =
+  go (buildPlanIndex opts image work) (codeUnits (partitionPlan work)) (\p => p)
+  where
+    go : PlanIndex work -> (rest : List CguShard) ->
+         (0 assigned : {0 sh : CguShard} -> Elem sh rest -> Elem sh (codeUnits (partitionPlan work))) -> Build ()
+    go _ [] _ = pure ()
+    go idx (sh :: rest) assigned = do
+      ir <- liftEither (runST (\s => render {s} kind opts image work idx sh (assigned Here)))
+      sink sh ir
+      go idx rest (\p => assigned (There p))

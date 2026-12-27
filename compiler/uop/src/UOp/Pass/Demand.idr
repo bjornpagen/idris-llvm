@@ -4,6 +4,7 @@
 ||| dominated / first-demand pure-call reuse backed by UOp effect facts.
 module UOp.Pass.Demand
 
+import Data.Either
 import Data.Maybe
 import Data.Nat
 import Data.SortedMap as SM
@@ -13,6 +14,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass
 import UOp.Pass.DefuncGraph
 import UOp.Pass.Layout
 import UOp.Pass.Rewrite
@@ -69,12 +71,14 @@ record Uses where
   outside : Nat
   fixed, observesReturn : Bool
 
--- A function without a row counts as called from outside the module.
-export data Demands = Observed UIRModule (FnFacts Uses)
+-- Rows belong to the graph they counted, even across an ABI-only change.
+callUses : UIRModule -> FnFacts Uses
+export data Demands : Type where
+  Observed : (m : UIRModule) -> (rows : FnFacts Uses) -> (0 exact : rows = callUses m) -> Demands
 export demandProgram : Demands -> UIRModule
-demandProgram (Observed m _) = m
+demandProgram (Observed m _ _) = m
 usesOf : Demands -> FnId -> Uses
-usesOf (Observed _ uses) = factAt uses
+usesOf (Observed _ uses _) = factAt uses
 export externalCalls : Demands -> FnId -> Nat
 externalCalls d fn = (usesOf d fn).outside
 export privateBoundary : Demands -> FnId -> Bool
@@ -90,7 +94,6 @@ hasUniqueSumParam g = let root = promisedSum g in any (any (isJust . root) . (.a
 export soleConsumer : Demands -> FnId -> Bool
 soleConsumer d fn = let uses = usesOf d fn in uses.outside == 1 && not (uses.fixed || uses.observesReturn)
 
-callUses : UIRModule -> FnFacts Uses
 callUses m = runST (\s => do
   uses <- newSTIdTable {s} m.nextFn (Seen 0 False False)
   forEachST m.fns (\f => do
@@ -102,8 +105,23 @@ callUses m = runST (\s => do
   rows <- mapListST (\f => map (f.fnId,) (readIdTable uses f.fnId)) m.fns
   pure (factsFrom (Seen 0 True True) m.nextFn (mapMaybe (\(fn, row) => map (fn,) row) rows)))
 
+-- Inspecting a graph grants neither a promotion nor a program revision.
 export observeCalls : UIRModule -> Demands
-observeCalls m = Observed m (callUses m)
+observeCalls m = Observed m (callUses m) Refl
+
+export data DemandPlan : (0 imports : RustRegistry) -> Type where
+  Measured : (p : Program PhPostDefunc imports) -> (d : Demands) ->
+             (0 exact : demandProgram d = programModule p) -> DemandPlan imports
+export plannedProgram : DemandPlan imports -> Program PhPostDefunc imports
+plannedProgram (Measured p _ _) = p
+export plannedDemands : DemandPlan imports -> Demands
+plannedDemands (Measured _ d _) = d
+export
+0 plannedGraph : (r : DemandPlan imports) -> demandProgram (plannedDemands r) = programModule (plannedProgram r)
+plannedGraph (Measured _ _ exact) = exact
+
+measure : Program PhPostDefunc imports -> DemandPlan imports
+measure p = Measured p (observeCalls (programModule p)) Refl
 
 export
 data PromotedCalls : (0 imports : RustRegistry) -> Type where
@@ -114,8 +132,8 @@ afterPromotion p = FromPromotion (observeCalls p.promoted) (promotionOk p)
 export originalCalls : PromotedCalls imports -> Demands
 originalCalls (FromPromotion d _) = d
 export
-0 callsValid : (c : PromotedCalls imports) -> LinkedProof PhPostArrays imports (demandProgram (originalCalls c))
-callsValid (FromPromotion _ ok) = ok
+0 promotedGraph : (p : Promotion imports input) -> demandProgram (originalCalls (afterPromotion p)) = p.promoted
+promotedGraph p = Refl
 
 -- Acyclic single-constructor newtype unboxing.
 record WrapperInfo where
@@ -171,8 +189,8 @@ wrapperSafe ins = elem (instructionOp ins)
   [ OpField, OpTag, OpWhere, OpCall, OpTailCall, OpReturn, OpJump
   , OpArrayBuild, OpArrayIndex, OpArrayView, OpArrayUpdate, OpLoad, OpStore, OpExchange, OpMemoDelay, OpMemoForce ]
 
-checkWrapperUsesST : STRef s Wrappers -> STRef s (List Nat) -> Demands -> FnGraph -> ST s ()
-checkWrapperUsesST tbl pinnedRef d fg = do
+checkWrapperUsesST : STRef s Wrappers -> STRef s (List Nat) -> DemandPlan imports -> ST s ()
+checkWrapperUsesST tbl pinnedRef plan = let d = plannedDemands plan in forEachST (demandProgram d).fns $ \fg => do
   unlessST (canInferBorrow d fg.fnId) $
     modifySTRef pinnedRef (collectSumIds fg.retTy (collectSumIdsList (map fst fg.params) []) ++)
   forPromisedSumsST fg (\sid => modifySTRef tbl (SM.delete sid))
@@ -407,12 +425,17 @@ shareSelfRecST safe status nameFor next workers sm fg = do
       map (map Just) (compactFnGraphCheckedST ({ nodes := fg.nodes ++ cloned, regions := fgRgns } fg) rmE !(newSTBitSet (regionCapacity fg)) (\_ => pure False))
 
 export
-discoverDemands : (imports : RustRegistry) -> (FnId -> String) -> (p : Program PhPostDefunc imports) ->
+discoverDemands : (0 src : SourceGraph hw registry) -> (imports : RustRegistry) ->
+                  {auto 0 same : registry = imports} -> (FnId -> String) -> (p : Program PhPostDefunc imports) ->
                   (0 linked : LinkedProof PhPostDefunc imports (programModule p)) ->
-                  Either VerifyError (Program PhPostDefunc imports, Demands)
-discoverDemands imports nameFor p0 _ = do
+                  Either VerifyError (Change src PhPostDefunc PhPostDefunc (programModule p)
+                    (\(r : DemandPlan imports) => programModule (plannedProgram r)))
+discoverDemands src imports nameFor p0 _ = do
     let m0 = programModule p0
-    p1 <- runST (\s => do
+        idle : (p : Program PhPostDefunc imports) -> Change src PhPostDefunc PhPostDefunc (programModule p)
+                 (\(r : DemandPlan imports) => programModule (plannedProgram r))
+        idle p = Pass.Revised (measure p) unchanged
+    retained@(Pass.Revised result sharing) <- runST (\s => do
       let noSm = MkFnSummary [] [] False False False
       adj <- newSTIdTable {s} m0.nextFn (the (List FnId) []); lastCaller <- newSTIdTable m0.nextFn (the (Maybe FnId) Nothing); sums <- newSTIdTable m0.nextFn noSm
       forEachST m0.fns (\fg => do
@@ -436,27 +459,33 @@ discoverDemands imports nameFor p0 _ = do
             whenST (!(allListST (isSafe status) sm.peers) && (not sm.hasSelf || strictlyDecreases fg))
               (writeIdTable status self (if sm.nonTriv then FnReusable else FnTrivial) >> writeSTRef anySafe True >> whenST sm.nonTriv (writeSTRef anyReus True))))
         _ => pure ())
-      ifST (not !(readSTRef anySafe)) (pure (Right p0)) $ do
+      ifST (not !(readSTRef anySafe)) (pure (Right (idle p0))) $ do
         hasReus <- readSTRef anyReus
         next <- newSTRef m0.nextFn; workers <- newSTVec 4
-        res <- mapCheckedST (\f => do
+        Right rows <- mapCheckedST (\f => do
           let fg = f.graph
           sm <- fromMaybe noSm <$> readIdTable sums fg.fnId
           Right edit <- reuseDominatedFnST status sm fg | Left err => pure (Left err)
-          let f1 = maybe f fresh edit
-          ifST (sm.hasSelf && hasReus && not (null sm.directCalls))
-            (map (map (maybe f1 fresh)) (shareSelfRecST safe status nameFor next workers sm f1.graph)) (pure (Right f1))) p0.bodies
-        extra <- toListSTVec workers; end <- readSTRef next
-        pure (map (\fns => withBodies p0 end (fns ++ map fresh extra)) res))
-    let m1 = programModule p1; d@(Observed _ uses) = observeCalls m1
+          Right worker <- ifST (sm.hasSelf && hasReus && not (null sm.directCalls))
+            (shareSelfRecST safe status nameFor next workers sm (fromMaybe fg edit)) (pure (Right Nothing))
+            | Left err => pure (Left err)
+          pure (Right (maybe (Left f) Right (worker <|> edit)))) p0.bodies | Left err => pure (Left err)
+        -- Only a retained body keeps its checks. No edits means the exact input.
+        ifST (all isLeft rows) (pure (Right (idle p0))) $ do
+          extra <- toListSTVec workers; end <- readSTRef next
+          pure (Right (Pass.Revised (measure (withBodies p0 end (map (either id fresh) rows ++ map fresh extra))))))
+    let m1 = demandProgram (plannedDemands result)
+        0 counted : Revision src hw PhPostDefunc PhPostDefunc m0 (demandProgram (plannedDemands result))
+        counted = rewrite plannedGraph result in sharing
         zSums = SM.fromList (mapMaybe (\(sid, cs) => case cs of [[]] => Just (sid, ()); _ => Nothing) m1.sums)
     case mapMaybe (newtypeCandidate zSums) m1.sums of
-      [] => Right (p1, d)
+      [] => Right retained
       candidates => runST (\s => do
         tbl <- newSTRef {s} (SM.fromList candidates); pinnedRef <- newSTRef (the (List Nat) [])
-        forEachST m1.fns (checkWrapperUsesST tbl pinnedRef d)
+        checkWrapperUsesST tbl pinnedRef result
         pinReachableSumsST m1.sums !(readSTRef pinnedRef) tbl; active <- resolveWrappersST !(readSTRef tbl)
-        ifST (null active) (pure (Right (p1, d))) $ do
+        ifST (null active) (pure (Right retained)) $ do
           let sums' = mapMaybe (\(sid, cs) => if isJust (SM.lookup sid active) then Nothing else Just (sid, map (rewriteTyList active) cs)) m1.sums
           fns' <- mapCheckedST (unboxFnST zSums active) m1.fns
-          pure (fns' >>= \fs => map (\p => (p, Observed (programModule p) uses)) (openProgram PhPostDefunc imports ({ sums := sums', fns := fs } m1))))
+          pure (fns' >>= \fs => map (\p => Pass.Revised (measure p) (compose counted))
+                  (openProgram PhPostDefunc imports ({ sums := sums', fns := fs } m1))))

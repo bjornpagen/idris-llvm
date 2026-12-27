@@ -715,12 +715,13 @@ demoteAcyclicTailCalls env sccOf cyclic finalBorrow protected fi meta fg =
 -- Borrowing a fresh value across a returned call would require a drop on
 -- the way back. Expose transfers on the very graph whose formals survived.
 export
-preparedCallsWithNotes : (cfg : OptNotesConfig) -> (protect : FnId -> Bool) -> (table : LayoutTable) ->
-                         {0 role : Allocation} -> {0 d : Demands} ->
-                         (1 job : Pipeline.Start (MemoryAt role) (cfg, protect, table) d) ->
+preparedCallsWithNotes : (0 src : SourceGraph hw imports) ->
+                         (cfg : OptNotesConfig) -> (protect : FnId -> Bool) -> (table : LayoutTable) ->
+                         {0 d : Demands} -> (1 job : Pipeline.Start MemoryAt (cfg, protect, table) d) ->
                          (0 linked : LinkedProof PhPostArrays imports (demandProgram d)) ->
-                         (CalleeModes, UIRModule, Nat, List OptNote)
-preparedCallsWithNotes noteCfg protected layouts job _ = takeInput job (\(Given boundaries) => runST (\s => do
+                         Change src PhPostArrays PhPostArrays (demandProgram d)
+                           (\(r : (CalleeModes, UIRModule, Nat, List OptNote)) => fst (snd r))
+preparedCallsWithNotes src noteCfg protected layouts job _ = takeInput job (\(Given boundaries) => runST (\s => do
     let mod = exposeTailCalls (prepareCalls boundaries)
     (env, totP) <- buildBorrowEnv {s} noteCfg boundaries mod layouts
     nFns <- lenSTVec env.fnMetas
@@ -831,4 +832,4 @@ preparedCallsWithNotes noteCfg protected layouts job _ = takeInput job (\(Given 
     fns' <- toListSTVec outFns; cnt <- readSTRef totCnt
     calls <- freezeSTArray rows
     notes <- readOptNotesST env.optNotes
-    pure (Resolved (MkDenseIndex calls), { fns := fns' } mod, cnt, notes)))
+    pure (Revised (Resolved (MkDenseIndex calls), { fns := fns' } mod, cnt, notes))))

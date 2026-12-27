@@ -4,10 +4,14 @@
 module UOp.Emit.LLVM.Control
 
 import Data.List
+import Data.List1
 import Data.Maybe
+import Data.String
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
+import UOp.DisplayName
+import UOp.Emit.LLVM.Shard
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.RcFast
@@ -19,6 +23,7 @@ import UOp.Emit.LLVM.Loops
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.DropSpec
+import UOp.Pass.FrameCycles
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Typed
@@ -543,11 +548,10 @@ markBigCmpEqOnly sc fg cmpIds@(c0 :: _) = do
           whenST (zn.instr == InstConst (CBits W32 Signed 0)) (insertNatMap sc.bigCmpEqOnly cid ()))
       _ => pure ())
 
-||| Lower a complete `FnGraph` into the active `EmitCtx` reusing module `FnScratch` tables.
-public export
-emitFunctionBody : EmitCtx s -> FnGraph -> CallConv -> ST s ()
-emitFunctionBody ctx fg fnCC = withFnCtx ctx fg fnCC $ \fc0 => do
-  let sc = fc0.scratch
+emitFunctionBody : FnCtx s -> ST s ()
+emitFunctionBody fc0 = do
+  let fg = fc0.fg
+      sc = fc0.scratch
   cmpIds <- foldListST (\cs, n => do
     insertNatMap sc.nodeMap n.nodeId n
     pure (case n.instr of InstExtCall (BuiltinCall SymBigCmp) => n.nodeId :: cs; _ => cs)) [] fg.nodes
@@ -559,3 +563,66 @@ emitFunctionBody ctx fg fnCC = withFnCtx ctx fg fnCC $ \fc0 => do
       whenJustST r.parent (\p => consNatMap sc.bfsChildMap p r.rgnId))
   markBigCmpEqOnly sc fg cmpIds
   lowerRegionTreeWith fg.regions fc0 fg.root RMFnReturn
+
+formatParamList : LayoutTable -> List (Ty, OwnershipMode) -> String
+formatParamList tbl ps = fastJoinBy ", " (go 0 ps)
+  where
+    go : Nat -> List (Ty, OwnershipMode) -> List String
+    go _ [] = []
+    go k ((t, _) :: rest) =
+      let attrs = valueAttrs tbl t
+      in (showLlvmTy (llvmTy tbl t) ++ (if attrs == "" then " " else " " ++ attrs ++ " ") ++ "%arg" ++ show k)
+         :: go (S k) rest
+
+export
+localFnAttrs : FnGraph -> List (Bool, String)
+localFnAttrs fg =
+  let (noFree, noSy) = fnIsNoFree fg
+  in [(noFree, "nofree"), (noFree && noSy, "nosync"), (fnIsMustProgress fg, "mustprogress")]
+
+firstRealLoc : List UOpNode -> Maybe Loc
+firstRealLoc [] = Nothing
+firstRealLoc (nd :: rest) = case nd.instr of
+  InstGuard _ _ loc => if loc.file /= "" && loc.line > 0 then Just loc else firstRealLoc rest
+  InstCrash _ loc   => if loc.file /= "" && loc.line > 0 then Just loc else firstRealLoc rest
+  InstMemoForce loc => if loc.file /= "" && loc.line > 0 then Just loc else firstRealLoc rest
+  _                 => firstRealLoc rest
+
+moduleFileFromDispName : String -> Maybe Loc
+moduleFileFromDispName disp = case takeUpperMod (forget (split (== '.') disp)) of
+  [] => Nothing
+  ms => Just (MkLoc (fastJoinBy "/" ms ++ ".idr") 1 1)
+  where
+    takeUpperMod : List String -> List String
+    takeUpperMod (seg :: rs@(_ :: _)) = case unpack seg of
+      (c0 :: _) => if c0 >= 'A' && c0 <= 'Z' then seg :: takeUpperMod rs else []
+      []        => []
+    takeUpperMod _ = []
+
+-- Hot code calls the overflow entry, so that one also stays out of line.
+roleTier : FrameRole -> (FnOptTier, Bool)
+roleTier Direct   = (OptHot, False)
+roleTier Overflow = (OptColdSize, True)
+roleTier Shadowed = (OptColdSize, False)
+roleTier Shared   = (OptSize, False)
+
+definition : ModCtx s -> FnEmitSig -> ST s (String, Maybe Nat)
+definition mod sig = do
+  let fg = sig.graph
+      (fnTier, fnNoInline) = roleTier (factAt mod.opts.frameRoles fg.fnId)
+  define <- defineFn mod fnTier fnNoInline (localFnAttrs fg)
+  let dispName = displayFnName fg.fnName
+      mDbgLoc  = if isJust mod.debugCtx then firstRealLoc fg.nodes <|> moduleFileFromDispName dispName else Nothing
+  (dbgHdr, dbgLoc) <- attachFnDebug mod dispName fg.fnName mDbgLoc
+  let qual = case (mod.shardRole, mod.product) of
+               (ShardSingle, ProgramImage) => "internal dso_local "
+               (ShardSingle, LibraryImage _) => "dso_local "
+               _ => "dso_local hidden "
+      ra   = case valueAttrs mod.layouts fg.retTy of "" => ""; a => a ++ " "
+      hdr  = "\n" ++ define (qual ++ showCC mod.opts.target.hw sig.cc ++ ra ++ showLlvmTy sig.retTy
+             ++ " " ++ sig.globalRef ++ "(" ++ formatParamList mod.layouts fg.params ++ ")") dbgHdr
+  pure (hdr, dbgLoc)
+
+export
+emitAssignedFunctions : ModCtx s -> ST s ()
+emitAssignedFunctions mod = withAssignedBodies mod (definition mod) emitFunctionBody

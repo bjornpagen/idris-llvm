@@ -15,6 +15,7 @@ import Data.List
 import Data.List1
 import Data.Maybe
 import Data.String
+import Front
 import Front.Contract
 import Front.Diag
 import Front.Holes
@@ -40,7 +41,6 @@ import UOp.Arena
 import UOp.Codec
 import UOp.Contract
 import UOp.Emit.Driver
-import UOp.Emit.Main
 import UOp.Emit.TimeTrace
 import UOp.Op
 import UOp.Request
@@ -68,20 +68,30 @@ send bytes = do
 
 -- Keep only the current wire record as a list. Grow one packed buffer
 -- before opening the file so allocation errors leave the destination alone.
-writeModule : {0 imports : RustRegistry} -> (hw : HwTarget) -> String -> (source : SourceGraph imports) ->
-              (0 reads : Replays hw source.origin source.input.mod) -> Build ()
-writeModule hw path source _ = do
-  let request = encodeRequestHeader hw source.origin source.input.mod
-  let header = case source.product of
-        ProgramImage => request
-        LibraryImage image => libraryMagic ++ encodeNat (length image) ++ image ++ request
+capture : RequestUse -> (hw : HwTarget) -> String -> (source : SourceGraph hw imports) -> Build ()
+capture use hw path source = do
+  Because _ <- liftEither (mapFst (NotWritable path) (captureProof hw source))
+  let header = encodeRequestHeader hw source
   let size = cast {to = Int} (length header)
   Just buf <- newBuffer size | Nothing => throwE (NoSpace size)
   liftIO (fillBuf buf 0 header)
   writeFns (moduleBodies source.input.mod) buf size size source.input.mod.fns
   where
+    match : Buffer -> Buffer -> Int -> Build ()
+    match buf expected end = when (end > 0) $ do
+      let i = end - 1
+      x <- getBits8 buf i
+      y <- getBits8 expected i
+      unless (x == y) (throwE (StaleRequest path))
+      match buf expected i
+
     writeFns : Bodies -> Buffer -> Int -> Int -> List FnGraph -> Build ()
-    writeFns _ buf _ used [] = onFile (WriteRequest path) (mapFst fst <$> writeBufferToFile path buf used)
+    writeFns _ buf _ used [] = case use of
+      Save => onFile (WriteRequest path) (mapFst fst <$> writeBufferToFile path buf used)
+      Revalidate => do
+        expected <- onFile (OpenRequest path) (createBufferFromFile path)
+        unless (!(rawSize expected) == used) (throwE (StaleRequest path))
+        match buf expected used
     writeFns bodies buf cap used (fg :: rest) = do
       let body = encodeFnBody bodies fg
           end = used + cast (length body)
@@ -200,13 +210,12 @@ checkDraft cfg inputs input = do
 -- scope. Both products then audit the full graph, including private imports.
 loadContract : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
                {auto o : Ref ROpts REPLOpts} ->
-               ModuleIdent -> String -> SourceBuf -> Core (Contract, List String)
+               ModuleIdent -> String -> SourceBuf -> Core (Contract, List String, CheckedWorld)
 loadContract origin input bytes = do
   checked <- checkSource Nothing origin input bytes
   contract <- describe origin checked.declarations
-  let dependencies = checked.dependencies
-  checked.reload
-  pure (contract, dependencies)
+  world <- checked.reload
+  pure (contract, checked.dependencies, world)
 
 -- Errors and spans are delivered on the same channel as a successful
 -- projection. A failed elaboration cannot publish a stale signature.
@@ -219,7 +228,7 @@ checkInterface cfg inputs input = do
   catch (do
     rustBindings cfg inputs
     Right bytes <- coreLift (readSource []) | Left err => throw (FileErr input err)
-    (contract, dependencies) <- loadContract origin input bytes
+    (contract, dependencies, _) <- loadContract origin input bytes
     let (_, gd) = head (roots contract)
     audited <- auditSource origin gd >>= either (pure . Left) (const (auditAfterLower origin gd))
     -- Audit errors carry a location in the text but no editor span.
@@ -250,21 +259,17 @@ endSpan tr name cat detail t0 = do
   t1 <- coreLift nowMicros
   coreLift (recordSpanUs tr name cat t0 t1 detail)
 
-lowerSource : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> TimeTracer -> SourceOptions -> Bool ->
-              (inputs : BuildInputs) -> Entry -> ImageKind -> ModuleIdent -> String -> Core (Either FrontErr (SourceGraph inputs.leaves))
-lowerSource tracer cfg optimize inputs entry image mainMod path = do
+lowerSource : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> TimeTracer -> SourceOptions -> Execution ->
+              (inputs : BuildInputs) -> Entry -> CheckedWorld -> String -> Core (Either FrontErr (SourceGraph inputs.profile.hw inputs.leaves))
+lowerSource tracer cfg intent inputs entry world path = do
   tLow <- beginSpan tracer
-  Right mod <- lowerModule entry mainMod cfg.traceLower cfg.rewriteRules optimize inputs.leaves
-    | Left err => pure (Left err)
+  result <- lowerModule entry world path cfg.traceLower intent inputs.profile.hw inputs.leaves
   endSpan tracer "front.lower" "front" [] tLow
-  tAdm <- beginSpan tracer
-  let admitted = admitSource inputs.leaves image path mod
-  endSpan tracer "front.admit" "front" [("fns", show (length mod.fns))] tAdm
-  pure (mapFst (ErrInternal (show mainMod) . Unadmitted) admitted)
+  pure result
 
-compileFile : TimeTracer -> SourceOptions -> Bool -> (inputs : BuildInputs) -> SourceProduct -> String -> String ->
-              Core (Either FrontErr (SourceGraph inputs.leaves))
-compileFile tracer cfg optimize inputs product inputPath buildDir = do
+compileFile : TimeTracer -> SourceOptions -> Execution -> (inputs : BuildInputs) -> SourceProduct -> String -> String ->
+              Core (Either FrontErr (SourceGraph inputs.profile.hw inputs.leaves))
+compileFile tracer cfg intent inputs product inputPath buildDir = do
   c <- newRef Ctxt !initDefs
   s <- newRef Syn initSyntax
   o <- newRef ROpts (defaultOpts ErrorLvl)
@@ -275,24 +280,21 @@ compileFile tracer cfg optimize inputs product inputPath buildDir = do
     setBuildDir buildDir
     rustBindings cfg inputs
     tElab <- beginSpan tracer
-    (entry, image) <- case product of
+    (entry, world) <- case product of
       PublicLibrary => do
         Right bytes <- coreLift (sourceFromFile inputPath) | Left err => throw (FileErr inputPath err)
-        (api, _) <- loadContract mainMod inputPath bytes
-        let ((name, _) ::: rest) = roots api
-        pure (Library name (map fst rest), LibraryImage (renderContract Release api))
-      MainProgram => do
-        Idris.ModTree.buildMain mainMod inputPath []
-        pure (Program, ProgramImage)
+        (api, _, w) <- loadContract mainMod inputPath bytes
+        pure (Library api, w)
+      MainProgram => (Program,) <$> Idris.ModTree.buildMain mainMod inputPath []
     endSpan tracer "front.elaborate" "front" [("file", inputPath)] tElab
-    lowerSource tracer cfg optimize inputs entry image mainMod inputPath)
+    lowerSource tracer cfg intent inputs entry world inputPath)
     (\err => Left <$> errorToRefusal cfg err)
 
 -- Only the lowered program and resolved installation paths survive the
 -- session. The linker runs in the caller's directory, as for source files.
-compilePackage : TimeTracer -> SourceOptions -> Bool -> PackageAction -> String -> (inputs : BuildInputs) ->
-                 Core (Either FrontErr (Maybe (String, SourceGraph inputs.leaves), Core ()))
-compilePackage tracer cfg optimize cmd file inputs = do
+compilePackage : TimeTracer -> SourceOptions -> Execution -> PackageAction -> String -> (inputs : BuildInputs) ->
+                 Core (Either FrontErr (Maybe (String, SourceGraph inputs.profile.hw inputs.leaves), Core ()))
+compilePackage tracer cfg intent cmd file inputs = do
   c <- newRef Ctxt !initDefs
   s <- newRef Syn initSyntax
   o <- newRef ROpts (defaultOpts InfoLvl)
@@ -307,7 +309,7 @@ compilePackage tracer cfg optimize cmd file inputs = do
     case program of
       Nothing => pure (Right (Nothing, publish))
       Just app => map (\source => (Just (app.destination, source), publish)) <$>
-                    lowerSource tracer cfg optimize inputs Program ProgramImage app.entry app.sourceFile)
+                    lowerSource tracer cfg intent inputs Program app.world app.sourceFile)
     (\err => Left <$> errorToRefusal cfg err)
 
 resolveOutputPath : String -> IO String
@@ -344,11 +346,6 @@ checked render code act = liftIO $ coreRun act (stop code . render)
     stop : ExitCode -> String -> IO b
     stop status text = ignore (fPutStrLn stderr text) >> exitWith status
 
-save : {0 imports : RustRegistry} -> TimeTracer -> HwTarget -> SourceGraph imports -> String -> Build ()
-save tracer hw source path = traceIO tracer "front.save_request" "front" [] $ do
-  Because reads <- liftEither (mapFst (NotWritable path) (requestReads hw source.origin source.input.mod))
-  writeModule hw path source reads
-
 buildSource : SourceOptions -> SourceProduct -> Delivery -> CompileCli -> BuildInputs -> String -> Build ()
 buildSource cfg product delivery cli inputs path = do
   tracer <- startTracer cli.timeTrace
@@ -356,25 +353,24 @@ buildSource cfg product delivery cli inputs path = do
   let out = if cli.outputPath == "" || cli.outputPath == "-" then "a.out" else cli.outputPath
   buildDir <- liftIO (resolveOutputPath (out ++ ".idris-build"))
   source <- checked (\e => "unsupported (elaboration): checker error at " ++ show (getErrorLoc e)) (ExitFailure 3)
-              (compileFile tracer cfg cli.optimize inputs product path buildDir)
+              (compileFile tracer cfg (execution cli cfg inputs) inputs product path buildDir)
   True <- changeDir cwd | False => throwE (NoPlace OutputDirectory)
-  when cfg.dumpUir $ putStr (printModuleAscii source.input.mod)
   case delivery of
-    RequestOnly => save tracer inputs.profile.hw source cli.outputPath
-    GenerateCode capture => do
-      traverse_ (save tracer inputs.profile.hw source . (.text)) capture
+    RequestOnly => capture Save inputs.profile.hw cli.outputPath source
+    GenerateCode request => do
+      for_ request $ \(use, file) => capture use inputs.profile.hw file.text source
+      when cfg.dumpUir $ putStr (printModuleAscii source.input.mod)
       runModuleTraced tracer cli inputs source
   finishTracer tracer
 
 perform : CliAction -> Build ()
 perform (ActQuery q tid) = runQuery q tid
-perform (ActReplay cli) = replay cli
 perform (ActPackage opts cmd cli) = do
   tracer <- startTracer cli.timeTrace
   cfg <- liftIO (resolvePkgPaths False opts)
   inputs <- loadInputs cli
   (program, publish) <- checked packageError (ExitFailure 3)
-                          (compilePackage tracer cfg cli.optimize cmd cli.inputPath inputs)
+                          (compilePackage tracer cfg (execution cli cfg inputs) cmd cli.inputPath inputs)
   for_ program $ \(out, source) => do
     when cfg.dumpUir $ putStr (printModuleAscii source.input.mod)
     runModuleTraced tracer ({ outputPath := out } cli) inputs source

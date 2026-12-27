@@ -261,7 +261,7 @@ readBody idents m head b
          rws <- fromBuf
          prims <- fromBuf
          pure (MkModuleFile tables deps uses spelling blob
-                 (map (\(n, bin) => (n, Coded m n tables bin)) defs)
+                 (map (\(n, bin) => (n, Coded m head.headKey n tables bin)) defs)
                  autohs typehs nextv cns nns pns rws prims)
 
 ||| A module's TTC file, read once a session. A module it imports may have
@@ -273,10 +273,14 @@ moduleFile files idents found
          let m = found.numbered
          file <- maybe (openTTC idents found.file) pure (lookup m.number known.images)
          let head = ttcHead file
-         unless (join (lookup m.number known.settled) == Just head.headKey
+         unless (map (.number) (SortedMap.lookup m.moduleName known.numbers) == Just m.number
+                 && join (lookup m.number known.settled) == Just head.headKey
                  && all (\(d, key) => settledKey known d == Just key) head.headDepDigests) $
            throw (GenericMsg EmptyFC (sourcePath found.file ++ " changed after it was verified; build again"))
          (body, file) <- ttcBody file (readBody idents m head)
+         -- A local executable may declare Main under its source name.
+         unless (body.inside == miAsNamespace m.moduleName ||
+                 (case found.foundIn of InBuild => body.inside == mainNS; _ => False)) (corrupt "TTC module identity")
          update Files @{files} { images $= insert m.number file }
          pure body
 
@@ -414,17 +418,6 @@ encodeTTCWithKey extradata bkey depDigs hadWarnings
          headBin <- freezeBinary head
          pure (headBin :: parts)
 
-||| Tables, byte offsets and lazy definitions belong to one image. Replacing
-||| that image invalidates them even when the module number stays the same.
-||| A snapshot makes a module once, before all that import it, so its key
-||| settles here and no settled module is above it.
-replaceImage : CheckedFile -> BuildKey -> ModuleFiles -> ModuleFiles
-replaceImage image key files =
-    let m = image.numbered in
-    { found $= insert m.number image
-    , images $= delete m.number
-    , settled $= insert m.number (Just (buildKeyDigest key)) } files
-
 ||| Encode a checked module into an immutable in-memory TTC `Binary` image.
 export
 buildSessionTTC : (HasNames extra, TTC extra) =>
@@ -437,54 +430,26 @@ buildSessionTTC extra bkey depDigs hadWarnings
          image <- freezeBinary buffer
          pure ({ loc := 0 } image)
 
-||| Install an immutable in-memory TTC `Binary` image into the current session.
-export
-installSessionTTC : {auto c : Ref Ctxt Defs} ->
-                    ModuleIdent -> String -> BuildKey -> Binary -> Core ()
-installSessionTTC name path key image
-    = do defs <- get Ctxt
-         m <- moduleNumber defs.files name
-         let checked = MkCheckedFile (InSession path ({ loc := 0 } image)) InBuild m
-         update Files @{defs.files} (replaceImage checked key)
-
-||| Keep the image that passed the reuse check, wherever it came from.
-export
-registerCheckedTTC : {auto c : Ref Ctxt Defs} ->
-                     ModuleIdent -> TTCSource -> CheckedTTC TTCHead ModuleFile -> Core ()
-registerCheckedTTC name source file
-    = do defs <- get Ctxt
-         m <- moduleNumber defs.files name
-         let checked = MkCheckedFile source InBuild m
-         update Files @{defs.files} (replaceImage checked (buildKeyFromDigest (ttcHead file).headKey))
-         update Files @{defs.files} { images $= insert m.number file }
-
 ||| Atomically publish a checked module's TTC file to disk with its KT128
 ||| input `BuildKey` and full payload integrity digest.
 export
 writeToTTCWithKey : (HasNames extra, TTC extra) =>
                     {auto c : Ref Ctxt Defs} ->
                     {auto u : Ref UST UState} ->
-                    extra -> (sourceFileName : String) ->
-                    ModuleNumber -> (ttcFileName : String) ->
-                    BuildKey -> List (ModuleIdent, Digest) -> Bool -> Core ()
-writeToTTCWithKey extradata sourceFileName m ttcFileName bkey depDigs hadWarnings
+                    extra -> (ttcFileName : String) -> BuildKey -> List (ModuleIdent, Digest) -> Bool -> Core TTCSource
+writeToTTCWithKey extradata ttcFileName bkey depDigs hadWarnings
     = do log "ttc.write" 5 $ "Writing " ++ ttcFileName
          parts <- encodeTTCWithKey extradata bkey depDigs hadWarnings
-         defs <- get Ctxt
          Right () <- coreLift $ writeSegmentsAtomic ttcFileName parts
                | Left err => throw (InternalError (ttcFileName ++ ": " ++ show err))
-         update Files @{defs.files} (replaceImage (MkCheckedFile (OnDisk ttcFileName) InBuild m) bkey)
+         pure (OnDisk ttcFileName)
 
 addGlobalDef : {auto c : Ref Ctxt Defs} ->
                (modns : ModuleIdent) -> (importAs : Maybe Namespace) ->
                (Name, ContextEntry) -> Core ()
 addGlobalDef modns asm (n, def)
     = do defs <- get Ctxt
-         codedentry <- lookupContextEntry n (gamma defs)
-         entry <- maybe (pure Nothing)
-                        (\ p => do x <- decode (gamma defs) KeepsCoded (snd p)
-                                   pure (Just x))
-                        codedentry
+         entry <- traverseOpt (decode defs.gamma KeepsCoded . snd) !(lookupContextEntry n defs.gamma)
          unless (maybe False (isDefined . definition) entry) $
            ignore $ writeEntry n def
 
@@ -627,6 +592,7 @@ readTTCAs : TTC extra =>
             Core (Loaded, extra, List Import)
 readTTCAs nestedns loc modNS reexp importAs checked
     = do defs <- get Ctxt
+         unless (modNS == checked.numbered.moduleName) (corrupt "TTC import identity")
          file <- moduleFile defs.files defs.gamma.idents checked
          ex <- decodeBlob file.tables file.syntax
          let localSource = case checked.foundIn of

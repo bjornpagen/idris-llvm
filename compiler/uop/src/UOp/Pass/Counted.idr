@@ -10,6 +10,7 @@ import Data.So
 import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
+import UOp.Pass
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
@@ -613,13 +614,15 @@ realizeFold starts f plan =
   in pure (Replace g.root g.nodes g.regions)
 
 export
-lowerCountedLoops : (layouts : LayoutTable) -> TailRun cfg program layouts -> UIRModule
-lowerCountedLoops layouts tails = let (m, _, _) = tailOutput tails in case mapMaybe orderedFold m.fns of
-  [] => m
+lowerCountedLoops : (0 src : SourceGraph hw imports) -> (layouts : LayoutTable) ->
+  {0 program : VerifiedModule PhPostMemory imports} -> (tails : TailRun cfg program layouts) ->
+  Change src PhPostTRMC PhPostTRMC (fst (tailOutput tails)) (the (UIRModule -> UIRModule) id)
+lowerCountedLoops src layouts tails = let m = fst (tailOutput tails) in case mapMaybe orderedFold m.fns of
+  [] => Revised m unchanged
   folds => runST (\s => do
     let b = hwBackend layouts.target
         starts = if b == BackendCpu || b == BackendWasm64 then ranges m folds else SM.empty
         jobs = SM.fromList (map (\f => (f.source.fnId, f)) folds)
     done <- sweep {s} {stable = \f => SM.lookup f.fnId jobs = Nothing} {task = \_ => OrderedFold}
                   m (\f => pure (planned (SM.lookup f.fnId jobs))) (realizeFold starts) (\_ => pure ())
-    pure (output done))
+    pure (Revised (output done) (evidence done)))

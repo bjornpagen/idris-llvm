@@ -836,6 +836,26 @@ targetFeatures tid =
        TgtGpu (ProfMetal _)       => ""
        TgtGpu (ProfPtx tier)      => "+ptx" ++ pack (filter isDigit (unpack (ptxIsa tier))) ++ ",+" ++ ptxArch tier
 
+-- Cache the feature string used on every function. All selection, including
+-- LLVM's triple and layout, comes from the same admitted hardware value.
+export
+data TargetProfile = Profile HwTarget String
+
+export
+targetProfileFor : ConcreteTarget -> TargetProfile
+targetProfileFor tid = Profile (targetHardware tid) (targetFeatures tid)
+
+export (.hw) : TargetProfile -> HwTarget
+(.hw) (Profile hw _) = hw
+export (.features) : TargetProfile -> String
+(.features) (Profile _ text) = text
+export (.targetId) : TargetProfile -> ConcreteTarget
+(.targetId) tp = hwTargetId tp.hw
+export (.isDarwin) : TargetProfile -> Bool
+(.isDarwin) tp = isDarwinTarget tp.targetId
+export (.prefer256BitVec) : TargetProfile -> Bool
+(.prefer256BitVec) tp = tp.targetId == TgtX86 Zen3
+
 public export
 targetDataLayout : ConcreteTarget -> String
 targetDataLayout (TgtMac _)        = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"

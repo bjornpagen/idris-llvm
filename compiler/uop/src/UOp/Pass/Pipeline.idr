@@ -27,7 +27,6 @@ import UOp.Pass.InlineCaf
 import UOp.Pass.Transition
 import UOp.Pass.Layout
 import public UOp.Pass.OptNotes
-import public UOp.Pass.ProfileHints
 import UOp.Pass.Defunc
 import UOp.Pass.Inline
 import UOp.Pass.Rewrite
@@ -108,299 +107,152 @@ Show PipelineStats where
         ++ show s.tailStats ++ ", "
         ++ show s.frameStats ++ "}"
 
-checkStage : String -> (ph : Phase) -> (imports : RustRegistry) ->
-             UIRModule -> Either PipelineError (VerifiedModule ph imports)
-checkStage stage ph imports m = mapLeft (ErrVerifyStage stage) (verifyModule ph imports m)
+-- A stage owns one endpoint. Its exact path to the source erases.
+record Stage (0 imports : RustRegistry) (0 hw : HwTarget)
+             (0 src : SourceGraph hw imports) (0 phase : Phase) where
+  constructor At
+  body : VerifiedModule phase imports
+  0 path : Revision src hw PhPreDefunc phase src.input.mod body.mod
 
-public export
-record PipelineOptions where
-  constructor MkPipelineOptions
-  optNotes : OptNotesConfig
-  profile  : ProfileHints
-
-public export
-defaultPipelineOptions : PipelineOptions
-defaultPipelineOptions = MkPipelineOptions OptNotesOff emptyProfileHints
-
-||| A device graph has no source admission or executable image contract.
-public export
-data ArrayOrigin : (0 imports : RustRegistry) -> Type where
-  DeviceGraph : UIRModule -> ArrayOrigin imports
-  FromSource : SourceGraph imports -> ArrayOrigin imports
-
-0 inputGraph : ArrayOrigin imports -> UIRModule
-inputGraph (DeviceGraph raw) = raw
-inputGraph (FromSource src) = src.input.mod
-
-||| The common handoff for closed array code. Keep the original affine
-||| addresses visible until the consumer has selected its storage ABI.
 export
-record ArrayProgram (0 imports : RustRegistry) (0 hw : HwTarget) (0 origin : ArrayOrigin imports) where
+record ArrayProgram (0 imports : RustRegistry) (0 hw : HwTarget) (0 src : SourceGraph hw imports) where
   constructor Scheduled
-  noteCfg : OptNotesConfig
-  body : VerifiedModule PhPostArrays imports
-  preRetained : Maybe (VerifiedModule PhPostArrays imports)
-  closed : DefuncStats
-  counts : InlineStats
+  scheduled : Stage imports hw src PhPostArrays
+  cfg : OptNotesConfig
+  defunc : DefuncStats
+  inline : InlineStats
   arrays : ArraysStats
   notes : List OptNote
 
 export
-arrayModule : ArrayProgram imports chip startGraph -> UIRModule
-arrayModule p = p.body.mod
+arrayModule : ArrayProgram imports chip src -> UIRModule
+arrayModule p = p.scheduled.body.mod
 
 inlineError : InlineFailure -> PipelineError
 inlineError (DemandFailure e) = ErrDemand e
 inlineError (PlanFailure e) = ErrVerifyStage "constructor-plan(PostDefunc)" e
 inlineError (InlineFailureAtLink e) = ErrVerifyStage "inline(PostDefunc)" e
 
-realizePass : (0 side : Side) -> (imports : RustRegistry) -> (m : UIRModule ** LinkedProof PhPostDefunc imports m) ->
-              Either PipelineError (VerifiedModule PhPostArrays imports, ArraysStats)
-realizePass side imports (inlined ** linked) = do
-  edits <- mapLeft ErrDemand (optimizeTransitions (Begin (TransitionsAt side) () (MkVerifiedModule inlined linked)))
-  accepted <- mapLeft (ErrVerifyStage "transitions(PostDefunc)")
-    (checkRevision PhPostDefunc imports inlined linked edits)
-  let checked = MkVerifiedModule (revisedModule inlined edits) accepted
-  let (arrays, counts) = runArraysPassWithStats (runSoAUnbox (Begin (ColumnsAt side) () checked))
-  scheduled <- checkStage "arrays(PostArrays)" PhPostArrays imports arrays
-  Right (scheduled, counts)
-
-scheduleInput : PipelineOptions -> (target : HwTarget) -> (imports : RustRegistry) ->
-                (0 origin : ArrayOrigin imports) -> (input : VerifiedModule PhPreDefunc imports) ->
-                (0 same : input.mod = inputGraph origin) -> Either PipelineError (ArrayProgram imports target origin)
-scheduleInput opts target imports origin input same = do
-  (graph, ds) <- mapLeft ErrDefunc (defunctionalizeModuleChecked input)
-  closed <- mapLeft (ErrVerifyStage "defunc(PostDefunc)") (openProgram PhPostDefunc imports graph)
+export
+prepareArrays : OptNotesConfig -> (hw : HwTarget) -> (imports : RustRegistry) ->
+                (src : SourceGraph hw imports) -> Either PipelineError (ArrayProgram imports hw src)
+prepareArrays cfg hw imports src = do
+  Revised (closed, ds) a <- mapLeft ErrDefunc (defunctionalizeModuleChecked imports src)
   linked <- mapLeft (ErrVerifyStage "defunc(PostDefunc)") (linkProgram closed)
-  done <- mapLeft inlineError (runInlining opts.optNotes opts.profile imports
-                                (Begin StartInline (opts.optNotes, opts.profile) closed) linked)
-  (scheduled, counts) <- realizePass SelectedPath imports done.inlinedModule
-  original <- mapLeft inlineError (beforeRetained imports (Begin PinOriginal () done))
-  pre <- traverse (map fst . realizePass PreRetainedPath imports) original
-  Right (Scheduled opts.optNotes scheduled pre ds done.inlinedStats counts done.inlinedNotes)
+  Revised done b <- mapLeft inlineError (runInlining src cfg imports (Begin StartInline cfg closed) linked)
+  let (inlined ** valid) = done.inlinedModule
+  Revised edits c <- mapLeft ErrDemand (optimizeTransitions src (Begin TransitionsAt () (MkVerifiedModule inlined valid)))
+  accepted <- mapLeft (ErrVerifyStage "transitions(PostDefunc)")
+    (checkRevision PhPostDefunc imports inlined valid edits)
+  let checked = MkVerifiedModule (revisedModule inlined edits) accepted
+      Revised columns d = runSoAUnbox src (Begin ColumnsAt () checked)
+      Revised (arrays, counts) e = runArraysPassWithStats src columns
+  ok <- mapLeft (ErrVerifyStage "arrays(PostArrays)") (checkLinked PhPostArrays imports arrays)
+  let stage = At (MkVerifiedModule arrays ok) (compose a (compose b (compose c (compose d e))))
+  Right (Scheduled stage cfg ds done.inlinedStats counts done.inlinedNotes)
 
-LinkedBodies : RustRegistry -> Type
-LinkedBodies imports = (m : UIRModule ** LinkedProof PhPostArrays imports m)
+export
+record RewrittenProgram (0 imports : RustRegistry) (0 hw : HwTarget) (0 src : SourceGraph hw imports) where
+  constructor Rewritten
+  rewritten : Stage imports hw src PhPostArrays
+  cfg : OptNotesConfig
+  defunc : DefuncStats
+  inline : InlineStats
+  arrays : ArraysStats
+  rewrites : RewriteStats
+  writers : StrWriterStats
+  notes : List OptNote
 
-rewriteFunctions : (0 side : Side) -> OptNotesConfig -> HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPostArrays imports ->
-                   Either PipelineError (LinkedBodies imports, RewriteStats, Nat, StrWriterStats, List OptNote)
-rewriteFunctions side noteCfg target imports input = do
-  let done = simplifyAfterArrays target noteCfg (Begin (SimplifyAt side) (target, noteCfg) input)
-  let memoized = memoizePureCafs done
-  let writers = lowerStringWriters memoized
-  closed <- mapLeft ErrSuspension (closeSuspensions {hw = target} writers)
+export
+rewriteArrays : {hw : HwTarget} -> (imports : RustRegistry) -> {0 src : SourceGraph hw imports} ->
+                ArrayProgram imports hw src -> Either PipelineError (RewrittenProgram imports hw src)
+rewriteArrays {hw} {src} imports (Scheduled (At input path) cfg ds counts as0 ns) = do
+  let Revised done a = simplifyAfterArrays hw src cfg (Begin SimplifyAt (hw, cfg) input)
+      Revised cached b = memoizePureCafs src done
+      Revised writers c = lowerStringWriters src cached
+  Revised closed d <- mapLeft ErrSuspension (closeSuspensions src writers)
   ok <- mapLeft (ErrVerifyStage "rewrite+writers+closures(PostArrays)") (checkLinked PhPostArrays imports closed)
-  Right ((closed ** ok), done.rewriteStats, memoized.cafCount, writers.writerStats, done.splitNotes)
+  let stage = At (MkVerifiedModule closed ok) (compose path (compose a (compose b (compose c d))))
+  Right (Rewritten stage cfg ds ({ cafsMemoized $= (+ cached.cafCount) } counts) as0
+                   done.rewriteStats writers.writerStats (ns ++ done.splitNotes))
 
--- Every ownership-changing rewrite must preserve credits, loans and the
--- destination protocol on the same graph as the linked proof.
-checkOwnership : (layouts : LayoutTable) -> (m : UIRModule) -> LinkedProof PhPostTRMC imports m ->
-                 Either PipelineError (Counted layouts m)
-checkOwnership layouts m linked =
-  mapLeft (uncurry ErrSpecialized)
-          (verifySpecializations layouts m linked)
+-- Replacing the table after Perceus or changing target breaks this derivation.
+record Physical (0 imports : RustRegistry) (0 hw : HwTarget) (0 src : SourceGraph hw imports)
+                (0 phase : Phase) (0 out : UIRModule) (0 layouts : LayoutTable) where
+  constructor Placed
+  0 logical : UIRModule
+  0 cfg : OptNotesConfig
+  0 prior : Revision src hw PhPreDefunc PhPostArrays src.input.mod logical
+  0 computed : fst (computeLayoutsWithNotes cfg logical hw) = layouts
+  0 allocated : Revision src hw PhPostArrays phase logical out
 
--- A switch path is usable only on the linked graph that established
--- its entries. Keep the same admission for the original convention
--- when routing a direct result would eliminate a promised reset.
-verifyPromises : (origin : String) -> VerifiedModule PhPostMemory imports -> Either PipelineError ()
-verifyPromises origin (MkVerifiedModule m linked) =
-  mapLeft (\r => ErrRefusal (MkDiag (MkRefusal RefUniqueness r.what r.guidance) (MkLoc origin 0 0))) (checkUniquenessPromises m linked)
-
--- Keep the equality to the run that produced the verified graph. Its
--- argument and its result need never be compared or retained at runtime.
-allocate : OptNotesConfig -> (origin : String) -> (imports : RustRegistry) -> DirectReturns -> Maybe (PromotedCalls imports) ->
-           (selected : Demands) -> (0 valid : LinkedProof PhPostArrays imports (demandProgram selected)) -> LayoutTable ->
-           Either PipelineError (VerifiedModule PhPostMemory imports, MemoryStats, List OptNote)
-allocate noteCfg origin imports returns original selected valid layouts = do
-  let protect = isDirectTransfer returns
-      rows = allocateRowsWithNotes noteCfg protect layouts (Begin (MemoryAt (Allocate SelectedPath)) (noteCfg, protect, layouts) selected) valid
-  traverse_ (\source =>
-    checkStage "original(PostMemory)" PhPostMemory imports (originalMemory layouts
-      (Begin (MemoryAt OriginalConvention) (OptNotesOff, the (FnId -> Bool) (const False), layouts) (originalCalls source)) (callsValid source) rows)
-      >>= verifyPromises origin) original
-  let (owned, stats) = memoryOutput rows
-      mNotes = memoryNotes rows
-  checked <- mapLeft (ErrVerifyStage "memory(PostMemory)") (checkLinked PhPostMemory imports owned)
-  _ <- verifyPromises origin (MkVerifiedModule owned checked)
-  complete owned checked stats mNotes
-  where
-    complete : (owned : UIRModule) -> LinkedProof PhPostMemory imports owned ->
-               MemoryStats -> List OptNote -> Either PipelineError (VerifiedModule PhPostMemory imports, MemoryStats, List OptNote)
-    complete owned checked counts mNotes = do
-      paid <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus layouts owned checked)
-      let stage = ErrVerifyStage "dropspec+expandreuse(PostMemory)"
-      edited <- mapLeft stage (runDropSpecAndExpandReuse layouts owned paid)
-      verified <- mapLeft stage (checkRevision PhPostMemory imports owned checked edited)
-      let Element answer _ = checkSpecializations layouts owned checked paid edited verified
-      _ <- mapLeft (uncurry ErrSpecialized) answer
-      Right (MkVerifiedModule (revisedModule owned edited) verified, counts, mNotes)
-
-record MemoryPlan (0 imports : RustRegistry) (0 target : HwTarget) where
-  constructor MkMemoryPlan
+export
+record PreparedProgram (0 imports : RustRegistry) (0 hw : HwTarget) (0 src : SourceGraph hw imports) where
+  constructor Prepared
   program : VerifiedModule PhPostMemory imports
   layouts : LayoutTable
+  0 physical : Physical imports hw src PhPostMemory program.mod layouts
   returns : DirectReturns
-  counts : MemoryStats
+  cfg : OptNotesConfig
+  stats : TailStats -> FrameStats -> PipelineStats
   notes : List OptNote
-  noteCfg : OptNotesConfig
-  0 input : UIRModule
-  0 computed : fst (computeLayoutsWithNotes noteCfg input target) = layouts
-  0 origin : String
-  0 selected : Demands
-  0 linked : LinkedProof PhPostArrays imports (demandProgram selected)
-  0 original : Maybe (PromotedCalls imports)
-  0 allocated : allocate noteCfg origin imports returns original selected linked layouts = Right (program, counts, notes)
 
-bindMemory : (noteCfg : OptNotesConfig) -> (origin : String) -> (imports : RustRegistry) -> (selected : Demands) ->
-             (0 linked : LinkedProof PhPostArrays imports (demandProgram selected)) ->
-             Maybe (PromotedCalls imports) -> (lays : LayoutTable) -> (results : DirectReturns) ->
-             (0 target : HwTarget) -> (0 input : UIRModule) ->
-             (0 computed : fst (computeLayoutsWithNotes noteCfg input target) = lays) -> Either PipelineError (MemoryPlan imports target)
-bindMemory noteCfg origin imports selected linked original lays results target input computed with (allocate noteCfg origin imports results original selected linked lays) proof ran
-  _ | Left e = Left e
-  _ | Right (program, stats, mNotes) =
-    Right (MkMemoryPlan program lays results stats mNotes noteCfg input computed origin selected linked original ran)
-
-lowerMemory : OptNotesConfig -> (target : HwTarget) -> (origin : String) -> (imports : RustRegistry) -> LinkedBodies imports ->
-              Either PipelineError (MemoryPlan imports target, Nat, List OptNote)
-lowerMemory noteCfg target origin imports (arrays ** linked) = lower (computeLayoutsWithNotes noteCfg arrays target) Refl
-  where
-    lower : (tables : (LayoutTable, List OptNote)) -> (0 same : computeLayoutsWithNotes noteCfg arrays target = tables) ->
-            Either PipelineError (MemoryPlan imports target, Nat, List OptNote)
-    lower tables same = do
-      cells <- mapLeft (ErrVerifyStage "promotion(PostArrays)")
-                       (runStaticPromotion (Begin (PromoteAt SelectedPath) imports arrays) linked)
-      let original = afterPromotion cells
-      routed <- mapLeft ErrDirectResult (routeResults original)
-      plan <- case routed of
-        Nothing => bindMemory noteCfg origin imports (originalCalls original) (callsValid original)
-                     Nothing (fst tables) noDirectReturns target arrays (cong fst same)
-        Just (next, promises) => do
-          let before = if any hasUniqueSumParam cells.promoted.fns then Just original else Nothing
-          ok <- mapLeft (ErrVerifyStage "direct-results(PostArrays)") (checkLinked PhPostArrays imports (demandProgram next))
-          bindMemory noteCfg origin imports next ok before (fst tables) promises target arrays (cong fst same)
-      Right (plan, cells.promotedCount, snd tables ++ plan.notes)
-
-lowerFrames : (imports : RustRegistry) -> MemoryPlan imports target ->
-              Either PipelineError (VerifiedModule PhPostFrames imports, FnFacts FrameRole, TailStats, FrameStats, List OptNote)
-lowerFrames imports plan = do
-  let tails = runTailPassWithNotes plan.noteCfg plan.layouts (Begin TailAt (plan.noteCfg, plan.layouts) plan.program)
-      (_, ts, tNotes) = tailOutput tails
-      counted = lowerCountedLoops plan.layouts tails
-  ok <- mapLeft (ErrVerifyStage "tail+counted(PostTRMC)") (checkLinked PhPostTRMC imports counted)
-  credits <- checkOwnership plan.layouts counted ok
-  (frames ** (fs, loans)) <- mapLeft ErrFrames (runFrameCyclePlanningWithStats counted plan.layouts credits)
-  linked <- mapLeft (ErrVerifyStage "tail+frames(PostFrames)") (checkLinked PhPostFrames imports frames)
-  _ <- mapLeft (ErrPerceusStage "frames(PostFrames)") (verifyFrameCredits plan.layouts credits frames linked loans)
-  _ <- mapLeft ErrDirectResult (checkDirectReturns plan.returns frames loans)
-  Right (MkVerifiedModule frames linked, frameRoles loans, ts, fs, tNotes)
-
-||| Ownership, frame planning and emission agree on the exact same table.
-||| Only this module can construct the pair after discharging its obligations.
 export
-record PipelineResult (0 imports : RustRegistry) (0 hw : HwTarget) (0 source : SourceGraph imports) where
-  constructor MkPipelineResult
+prepareMemory : {hw : HwTarget} -> {imports : RustRegistry} -> (src : SourceGraph hw imports) ->
+                RewrittenProgram imports hw src -> Either PipelineError (PreparedProgram imports hw src)
+prepareMemory {hw} {imports} src (Rewritten (At (MkVerifiedModule arrays linked) path) cfg ds is1 as0 rs sw ns) =
+  lower (computeLayoutsWithNotes cfg arrays hw) Refl
+  where
+    lower : (tables : (LayoutTable, List OptNote)) -> (0 same : computeLayoutsWithNotes cfg arrays hw = tables) ->
+            Either PipelineError (PreparedProgram imports hw src)
+    lower tables same = do
+      let layouts = fst tables
+      Revised cells a <- mapLeft (ErrVerifyStage "promotion(PostArrays)")
+                         (runStaticPromotion src (Begin PromoteAt imports arrays) linked)
+      Revised (selected, returns) b <- mapLeft ErrDirectResult (routeResults src (afterPromotion cells))
+      ok <- mapLeft (ErrVerifyStage "direct-results(PostArrays)") (checkLinked PhPostArrays imports (demandProgram selected))
+      let protect = isDirectTransfer returns
+          Revised (owned, stats, notes) c = allocateRowsWithNotes src cfg protect layouts
+            (Begin MemoryAt (cfg, protect, layouts) selected) ok
+      checked <- mapLeft (ErrVerifyStage "memory(PostMemory)") (checkLinked PhPostMemory imports owned)
+      _ <- mapLeft (\r => ErrRefusal (MkDiag (MkRefusal RefUniqueness r.what r.guidance) (MkLoc src.origin 0 0)))
+                   (checkUniquenessPromises owned checked)
+      paid <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus layouts owned checked)
+      let atReuse = ErrVerifyStage "dropspec+expandreuse(PostMemory)"
+      Revised edited d <- mapLeft atReuse (runDropSpecAndExpandReuse src layouts owned paid)
+      verified <- mapLeft atReuse (checkRevision PhPostMemory imports owned checked edited)
+      let Element answer _ = checkSpecializations layouts owned checked paid edited verified
+      _ <- mapLeft (uncurry ErrSpecialized) answer
+      let 0 physical = Placed arrays cfg path (cong fst same) (compose a (compose b (compose c d)))
+      Right (Prepared (MkVerifiedModule (revisedModule owned edited) verified) layouts physical returns cfg
+             (MkPipelineStats ds is1 rs sw as0 cells.promotedCount stats) (ns ++ snd tables ++ notes))
+
+export
+record PipelineResult (0 imports : RustRegistry) (0 hw : HwTarget) (0 src : SourceGraph hw imports) where
+  constructor Sealed
   layouts : LayoutTable
   postTail : VerifiedModule PhPostFrames imports
-  roles    : FnFacts FrameRole
-  stats    : PipelineStats
-  notes    : List OptNote
-
-||| The last portable program, before introducing native stack addresses.
-||| Keep layouts and the target together until the frame planner consumes them.
-export
-data PreparedProgram : (0 imports : RustRegistry) -> (0 hw : HwTarget) -> (0 source : SourceGraph imports) -> Type where
-  Prepared : (hw : HwTarget) -> (imports : RustRegistry) -> {0 source : SourceGraph imports} -> MemoryPlan imports hw ->
-             DefuncStats -> InlineStats -> RewriteStats ->
-             StrWriterStats -> ArraysStats -> Nat -> List OptNote -> PreparedProgram imports hw source
+  0 physical : Physical imports hw src PhPostFrames postTail.mod layouts
+  roles : FnFacts FrameRole
+  stats : PipelineStats
+  notes : List OptNote
 
 export
-memoryProgram : PreparedProgram imports chip admitted -> VerifiedModule PhPostMemory imports
-memoryProgram (Prepared _ _ plan _ _ _ _ _ _ _) = plan.program
-
-||| Rewritten, CAF-memoized, string-writer-lowered, and closure-converted program
-||| awaiting layout, static promotion, Perceus RC, and FBIP reuse.
-export
-data RewrittenProgram : (0 imports : RustRegistry) -> (0 hw : HwTarget) -> (0 source : SourceGraph imports) -> Type where
-  Rewritten : (hw : HwTarget) -> (imports : RustRegistry) -> {0 source : SourceGraph imports} -> OptNotesConfig ->
-              LinkedBodies imports ->
-              Maybe (LinkedBodies imports) ->
-              DefuncStats -> InlineStats -> RewriteStats ->
-              StrWriterStats -> ArraysStats -> List OptNote -> RewrittenProgram imports hw source
-
--- Copying a retained body can fold away its Unique boundary before Perceus
--- runs; check the pre-copy graph at the same uniqueness boundary first.
-verifyPreRetained : HwTarget -> (origin : String) -> (imports : RustRegistry) -> LinkedBodies imports -> Either PipelineError ()
-verifyPreRetained target origin imports (arrays ** linked) = do
-  let (layouts, _) = computeLayoutsWithNotes OptNotesOff arrays target
-  cells <- mapLeft (ErrVerifyStage "pre-retained(PostArrays)")
-                   (runStaticPromotion (Begin (PromoteAt PreRetainedPath) imports arrays) linked)
-  let calls = afterPromotion cells
-      protect = the (FnId -> Bool) (const False)
-      (owned, _) = memoryOutput (allocateRowsWithNotes OptNotesOff protect layouts
-        (Begin (MemoryAt (Allocate PreRetainedPath)) (OptNotesOff, protect, layouts) (originalCalls calls)) (callsValid calls))
-  checkStage "pre-retained(PostMemory)" PhPostMemory imports owned >>= verifyPromises origin
-
--- Profiling may time these boundaries independently. It cannot change the
--- policy halfway through, resume on another target, or skip an obligation.
-public export
-data MiddleStep : Type -> Type where
-  ScheduleDevice : (hw : HwTarget) -> (imports : RustRegistry) -> (m : UIRModule) ->
-                   MiddleStep (ArrayProgram imports hw (DeviceGraph m))
-  ScheduleSource : PipelineOptions -> (hw : HwTarget) -> (imports : RustRegistry) -> (src : SourceGraph imports) ->
-                   MiddleStep (ArrayProgram imports hw (FromSource src))
-  RewriteArrays : {hw : HwTarget} -> (imports : RustRegistry) -> {0 src : SourceGraph imports} ->
-                  ArrayProgram imports hw (FromSource src) -> MiddleStep (RewrittenProgram imports hw src)
-  PrepareMemory : (src : SourceGraph imports) -> RewrittenProgram imports chip src -> MiddleStep (PreparedProgram imports chip src)
-  PlanFrames : PreparedProgram imports chip src -> MiddleStep (PipelineResult imports chip src)
-
-export
-execute : MiddleStep result -> Either PipelineError result
-execute (ScheduleDevice hw imports raw) = do
-  ok <- mapLeft (ErrVerifyStage "input(PreDefunc)") (checkLinked PhPreDefunc imports raw)
-  scheduleInput defaultPipelineOptions hw imports (DeviceGraph raw) (MkVerifiedModule raw ok) Refl
-execute (ScheduleSource opts hw imports source) = scheduleInput opts hw imports (FromSource source) source.input Refl
-execute (RewriteArrays {hw} imports p) = do
-  (rewritten, rs, n, sw, sNotes) <- rewriteFunctions SelectedPath p.noteCfg hw imports p.body
-  pre <- traverse (\m => map (\(r, _, _, _, _) => r) (rewriteFunctions PreRetainedPath OptNotesOff hw imports m)) p.preRetained
-  let is1 = { cafsMemoized $= (+ n) } p.counts
-  Right (Rewritten hw imports p.noteCfg rewritten pre p.closed is1 rs sw p.arrays (p.notes ++ sNotes))
-execute (PrepareMemory source (Rewritten target imports cfg rewritten pre ds is1 rs sw as0 preNotes)) = do
-  traverse_ (verifyPreRetained target source.origin imports) pre
-  (plan, promoted, mNotes) <- lowerMemory cfg target source.origin imports rewritten
-  Right (Prepared target imports plan ds is1 rs sw as0 promoted (preNotes ++ mNotes))
-execute (PlanFrames (Prepared target imports plan ds is1 rs sw as0 promoted preNotes)) = do
-  (frames, roles, ts, fs, tNotes) <- lowerFrames imports plan
-  let stats = MkPipelineStats ds is1 rs sw as0 promoted plan.counts ts fs
-  Right (MkPipelineResult plan.layouts frames roles stats (preNotes ++ tNotes))
-
-export
-prepareArrays : (target : HwTarget) -> (imports : RustRegistry) -> (raw : UIRModule) ->
-                Either PipelineError (ArrayProgram imports target (DeviceGraph raw))
-prepareArrays target imports raw = execute (ScheduleDevice target imports raw)
-
-prepareMiddleEndWith : PipelineOptions -> (target : HwTarget) -> (imports : RustRegistry) -> (source : SourceGraph imports) ->
-                       Either PipelineError (PreparedProgram imports target source)
-prepareMiddleEndWith opts target imports source = do
-  a <- execute (ScheduleSource opts target imports source)
-  r <- execute (RewriteArrays imports a)
-  execute (PrepareMemory source r)
-
-export
-prepareMiddleEnd : (target : HwTarget) -> (imports : RustRegistry) -> (source : SourceGraph imports) ->
-                   Either PipelineError (PreparedProgram imports target source)
-prepareMiddleEnd = prepareMiddleEndWith defaultPipelineOptions
-
-export
-runMiddleEndWith : PipelineOptions -> (target : HwTarget) -> (imports : RustRegistry) -> (source : SourceGraph imports) ->
-                   Either PipelineError (PipelineResult imports target source)
-runMiddleEndWith opts target imports source = prepareMiddleEndWith opts target imports source >>= execute . PlanFrames
-
-export
-runMiddleEnd : (target : HwTarget) -> (imports : RustRegistry) -> (source : SourceGraph imports) ->
-               Either PipelineError (PipelineResult imports target source)
-runMiddleEnd = runMiddleEndWith defaultPipelineOptions
+planFrames : {imports : RustRegistry} -> {0 src : SourceGraph hw imports} ->
+             PreparedProgram imports hw src -> Either PipelineError (PipelineResult imports hw src)
+planFrames {imports} {src} (Prepared program layouts physical returns cfg stats ns) = do
+  let Revised tails a = runTailPassWithNotes src cfg layouts (Begin TailAt (cfg, layouts) program)
+      (_, ts, tNotes) = tailOutput tails
+      Revised counted b = lowerCountedLoops src layouts tails
+  ok <- mapLeft (ErrVerifyStage "tail+counted(PostTRMC)") (checkLinked PhPostTRMC imports counted)
+  credits <- mapLeft (uncurry ErrSpecialized) (verifySpecializations layouts counted ok)
+  Revised (frames ** (fs, loans)) c <- mapLeft ErrFrames (runFrameCyclePlanningWithStats src counted layouts credits)
+  linked <- mapLeft (ErrVerifyStage "tail+frames(PostFrames)") (checkLinked PhPostFrames imports frames)
+  _ <- mapLeft (ErrPerceusStage "frames(PostFrames)") (verifyFrameCredits layouts credits frames linked loans)
+  _ <- mapLeft ErrDirectResult (checkDirectReturns returns frames loans)
+  let 0 final = Placed physical.logical physical.cfg physical.prior physical.computed
+                       (compose physical.allocated (compose a (compose b c)))
+  Right (Sealed layouts (MkVerifiedModule frames linked) final (frameRoles loans) (stats ts fs) (ns ++ tNotes))
 
 export
 emissionModule : PipelineResult imports chip admitted -> UIRModule

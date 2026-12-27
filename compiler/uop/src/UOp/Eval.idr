@@ -1425,6 +1425,35 @@ mutual
   goOn fuel acc prog fg _ env _ h (Leaves _ (Pick arm)) = evalRegion fuel acc prog fg arm [] env h
   goOn fuel acc prog _ _ _ vs h (Leaves _ (Become to)) = evalRegion fuel acc prog to to.root vs (MkScope [] []) h
 
+-- The caller has already demanded both arguments. Both deleted steps must
+-- finish at the same heap, including its trace and credits. Relating the
+-- returns alone would miss a fault in either step.
+public export
+0 HeadSteps : (sid, cid : Nat) -> (box, field, ret, direct : UOpNode) -> Type
+HeadSteps sid cid box field ret direct =
+  (prog : List FnGraph) -> (before, after : FnGraph) -> (x, y : Bool) -> (h : Heap) ->
+  elem sid h.uncounted = True ->
+  let first = the Val (TBool ** VBool x)
+      args = [first, the Val (TBool ** VBool y)]
+      pair = the Val (TSum sid ** VPlain sid cid args)
+      scope = MkScope [] []
+      step : UOpNode -> List Val -> Either EvalStop (Val, Heap)
+      step n vs = map (\(v, hp, _) => (the Val (n.ty ** v), hp))
+                      (follow 0 (sizeAccessible 0) prog before scope (next prog before n vs h))
+      give : FnGraph -> UOpNode -> Either EvalStop (Val, Heap, FuelRem 0)
+      give f n = goOn 0 (sizeAccessible 0) prog f n.op scope [first] h (next prog f n [first] h)
+  in (step box args = Right (pair, h), step field [pair] = Right (first, h),
+      give before ret = give after direct, dropVal VDFull pair h = Right h)
+
+export
+0 headSteps : (sid, cid : Nat) -> (r : RegionId) -> (x, y, b, f, t : UOpId) ->
+  HeadSteps sid cid (allocatedNode b (TSum sid) r [x,y] (InstCon sid cid FreshCell))
+                    (allocatedNode f TBool r [b] (InstField sid cid 0))
+                    (mkTermNode t r [f] InstReturn).node (mkTermNode t r [x] InstReturn).node
+headSteps sid cid r x y b f t prog before after a d h uncounted with (decEqTy (TSum sid) (TSum sid)) proof ok
+  _ | No no = void (no Refl)
+  _ | Yes Refl = rewrite uncounted in rewrite ok in (Refl, Refl, Refl, Refl)
+
 ||| Execute a flat arena function on the checked reference oracle.
 public export
 runFn : Nat -> List FnGraph -> FnGraph -> List Val -> Heap -> EvalOutcome

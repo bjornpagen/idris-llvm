@@ -14,7 +14,7 @@ import UOp.Op
 import UOp.Types
 import UOp.Pass.Layout
 import UOp.Pass.STTables
-import UOp.Emit.Driver
+import UOp.TargetProofs
 import UOp.Emit.LLVM.Shard
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
@@ -279,7 +279,7 @@ emitCaf fc nd input = do
   let ctx = fc.emit
       mdl = ctx.mod
       invalid = failEmitVal ctx (ErrTypeMismatch nd.nodeId TCRInvalidCafInit)
-  let True = mdl.shardRole /= ShardMultiLeaf && not mdl.opts.emitNvptxIr && hwBackend mdl.opts.target.hw /= BackendWasm64
+  let True = mdl.shardRole /= ShardMultiLeaf && hwBackend mdl.opts.target.hw == BackendCpu
     | False => failEmitVal ctx (ErrPhaseViolation PhPostFrames nd.op nd.nodeId)
   let [u] = nd.src | _ => invalid
   seed <- lookupNatMap fc.nodeMap u

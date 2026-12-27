@@ -164,8 +164,9 @@ entryPoint f =
   in MkFnGraph f.force (forceName f.sid) answer entry nodes blocks
 
 export
-closeSuspensions : {hw : HwTarget} -> Written hw cfg input -> Either VerifyError UIRModule
-closeSuspensions {hw} prior = runST (\s => do
+closeSuspensions : {hw : HwTarget} -> (0 src : SourceGraph hw imports) -> (prior : Written hw cfg input) ->
+                   Either VerifyError (Change src PhPostArrays PhPostArrays prior.written (the (UIRModule -> UIRModule) id))
+closeSuspensions {hw} src prior = runST (\s => do
   let m = prior.written
       top = foldl (\k, (i,_) => max k (S i)) 0 m.sums
   groups <- newSTRef {s} []
@@ -175,7 +176,9 @@ closeSuspensions {hw} prior = runST (\s => do
   Right rev <- prepare reg 0 [] m.fns | Left err => pure (Left err)
   families <- readSTRef groups
   -- Every conversion of a memo registers a family, including types in sums.
-  False <- pure (isNil families) | True => pure (Right ({ closures := [] } m))
+  False <- pure (isNil families) | True => pure (Right (case m.closures of
+    [] => Revised m unchanged
+    _ => Revised ({ closures := [] } m)))
   -- Evaluation is a zero-argument closure call. Its lift and dispatcher
   -- consume the same family, including the reserved Running/Cached tags.
   entries <- mapReverseST (\f => do
@@ -187,4 +190,4 @@ closeSuspensions {hw} prior = runST (\s => do
     body <- dispatchDelay (ForDelays fam)
     let shapes = map (map fst . capParams) fam.sites
     pure ((f.sid, [] :: [f.answer] :: shapes), the (List FnGraph) [entryPoint f, body])) entries
-  pure (Right (MkUIRModule m.entry !(readSTRef supply) (sums ++ map fst helpers) [] (fs ++ concatMap snd helpers ++ impl))))
+  pure (Right (Revised (MkUIRModule m.entry !(readSTRef supply) (sums ++ map fst helpers) [] (fs ++ concatMap snd helpers ++ impl)))))

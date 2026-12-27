@@ -17,9 +17,9 @@ import UOp.Types
 
 %default total
 
-operand : PtxKernelHeader p -> Nat -> Either PtxFault UOpId
-operand hdr slot = maybe (Left (PtxDevice (MissingParam hdr.kernel.name slot))) Right
-                         (rootParamIdM (indexKernel hdr.kernel) hdr.kernel.body.root slot)
+operand : GpuKernelSpec p -> Nat -> Either PtxFault UOpId
+operand spec slot = maybe (Left (PtxDevice (MissingParam spec.name slot))) Right
+                          (rootParamIdM (indexKernel spec) spec.body.root slot)
 
 amperePtxElem : AmpereInputTy -> String
 amperePtxElem AmpereF16  = "f16"
@@ -79,9 +79,11 @@ addRowChunk : String -> Nat -> PtxState -> PtxState
 addRowChunk _ Z = id
 addRowChunk r n = op3 "add.u32" r r (show n)
 
-emitWarpMma : PtxKernelHeader (ProfPtx PtxSm86) -> CheckedContraction (ProfPtx PtxSm86) ->
-              AmperePacking -> Either PtxFault (PtxLaunchPlan (ProfPtx PtxSm86), PtxState)
-emitWarpMma hdr tile p = do
+emitWarpMma : (spec : GpuKernelSpec (ProfPtx PtxSm86)) -> PtxParams spec ->
+              (tile : CheckedContraction (ProfPtx PtxSm86)) -> (p : AmperePacking) ->
+              (0 chosen : spec.launch = MapTiledMma tile) -> (0 packed : tile.engine = AmpereMatrix p) ->
+              Either PtxFault (PtxBody (ProfPtx PtxSm86) spec)
+emitWarpMma spec params tile p _ _ = do
   let RhsStrided tr ldB = tile.rhsStorage | _ => Left (PtxStrides tile.rhsStorage)
   unless (tile.lhsStride == tile.inner && ldB == (if tr then tile.inner else tile.cols) &&
           tile.outStride == tile.cols && natMod tile.inner 8 == 0 && (tr || natMod tile.cols 8 == 0))
@@ -89,10 +91,10 @@ emitWarpMma hdr tile p = do
   let mElem = amperePtxElem p.inTy
       sc = tile.sched
       stages = sc.pipelineStages
-  aid <- operand hdr tile.desc.lhsSlot
-  bid <- operand hdr tile.desc.rhsSlot
-  cid <- operand hdr tile.desc.outBufSlot
-  st1 <- loadValidatedParamsP hdr initPtxState
+  aid <- operand spec tile.desc.lhsSlot
+  bid <- operand spec tile.desc.rhsSlot
+  cid <- operand spec tile.desc.outBufSlot
+  st1 <- loadValidatedParamsP spec params
   rdA <- lookupRegP st1 aid
   rdB <- lookupRegP st1 bid
   rdC <- lookupRegP st1 cid
@@ -107,7 +109,7 @@ emitWarpMma hdr tile p = do
       (rOff, s20) = r32 s19; (rSwzT, s21) = r32 s20; (rSwz, s22) = r32 s21
       (rDstS, s23) = r32 s22; (rTmp, s24) = r32 s23
       (rRowL, s25) = r32 s24; (rColL, s26) = r32 s25
-      smem = if hdr.kernel.staticBill.dynamicSharedBytes > 0
+      smem = if spec.staticBill.dynamicSharedBytes > 0
                then op3 "add.u32" rSmB0 rSmA0 (show (stages * p.stageBA)) (mov ".u32" rSmA0 "smem_dyn" s26)
                else mov ".u32" rSmB0 (sharedName RightStages) (mov ".u32" rSmA0 (sharedName LeftStages) s26)
       s27 = mov ".u32" rStWr (show (minus stages 1))
@@ -267,8 +269,8 @@ emitWarpMma hdr tile p = do
                $ op3 "add.u32" rR0 rWm (show (mi * 16)) s
         in stAcc rR1 rC1 c3 $ stAcc rR1 rC0 c2 $ stAcc rR0 rC1 c1 $ stAcc rR0 rC0 c0 sa
   let slabs = [Reserve LeftStages (stages * p.stageBA), Reserve RightStages (stages * p.stageBB)]
-      launch = MkPtxLaunchPlan hdr slabs ampereCopyBytes (RemMmaCpAsyncZeroFill sc.tileN sc.tileK)
-  Right (launch, insn "ret;" (foldl storeTile s65 accs))
+  Right (Body slabs ampereCopyBytes (RemMmaCpAsyncZeroFill sc.tileN sc.tileK)
+              (insn "ret;" (foldl storeTile s65 accs)))
 
 -- Only a complete session can hand back instructions. Warp 0 allocates
 -- and frees the CTA's columns. Lane 0 issues, all four warps await the
@@ -366,27 +368,30 @@ release (Consumed st) = writeOps st
   , "@%first tcgen05.dealloc.cta_group::1.sync.aligned.b32 %tm, 64;", "}", "ret;"
   ]
 
-emitTcGen05 : PtxKernelHeader (ProfPtx (PtxBlackwell arch)) -> CheckedContraction (ProfPtx (PtxBlackwell arch)) ->
-              TcGen05Packing -> Either PtxFault (PtxLaunchPlan (ProfPtx (PtxBlackwell arch)), PtxState)
-emitTcGen05 hdr m plan = do
+emitTcGen05 : (spec : GpuKernelSpec (ProfPtx (PtxBlackwell arch))) -> PtxParams spec ->
+              (m : CheckedContraction (ProfPtx (PtxBlackwell arch))) -> (plan : TcGen05Packing) ->
+              (0 chosen : spec.launch = MapTiledMma m) -> (0 packed : m.engine = TcGen05Matrix plan) ->
+              Either PtxFault (PtxBody (ProfPtx (PtxBlackwell arch)) spec)
+emitTcGen05 spec params m plan _ _ = do
   let RhsStrided tr ldB = m.rhsStorage | _ => Left (PtxStrides m.rhsStorage)
   unless (natMod m.inner 16 == 0 && m.outStride >= m.cols && plan.tmemCols == 64 &&
           plan.stageBA == 4096 && plan.stageBB == 2048 && plan.kSteps == 1)
      (Left (PtxTcShape m.inner m.cols m.outStride plan))
-  st <- loadValidatedParamsP hdr initPtxState
-  let param = \slot => operand hdr slot >>= lookupRegP st
+  st <- loadValidatedParamsP spec params
+  let param = \slot => operand spec slot >>= lookupRegP st
   a <- param m.desc.lhsSlot
   b <- param m.desc.rhsSlot
   c <- param m.desc.outBufSlot
   let slabs = [Reserve LeftStages plan.stageBA, Reserve RightStages plan.stageBB, Reserve MbarMma 16, Reserve TmemSlot 16]
       full = multiply m tr ldB a b (allocate plan.inTy st)
-  Right (MkPtxLaunchPlan hdr slabs 2 (RemTcGen05Tile 64 16), release (readOutput m c full))
+  Right (Body slabs 2 (RemTcGen05Tile 64 16) (release (readOutput m c full)))
 
 export
-emitTensorMma : PtxKernelHeader p -> CheckedContraction p -> Either PtxFault (PtxLaunchPlan p, PtxState)
-emitTensorMma hdr m = do
-  let CkDenseSingle = m.kind | _ => Left (PtxEpilogue m.kind)
-  case m.engine of
-    AmpereMatrix plan => emitWarpMma hdr m plan
-    TcGen05Matrix plan => emitTcGen05 hdr m plan
-    _ => Left PtxEngine
+emitTensorMma : (spec : GpuKernelSpec (ProfPtx tier)) -> PtxParams spec ->
+                (m : CheckedContraction (ProfPtx tier)) -> (0 chosen : spec.launch = MapTiledMma m) ->
+                Either PtxFault (PtxBody (ProfPtx tier) spec)
+emitTensorMma spec params m chosen with (m.kind)
+  _ | CkDenseSingle with (m.engine) proof packed
+    _ | AmpereMatrix plan = emitWarpMma spec params m plan chosen packed
+    _ | TcGen05Matrix plan = emitTcGen05 spec params m plan chosen packed
+  _ | kind = Left (PtxEpilogue kind)

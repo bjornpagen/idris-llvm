@@ -46,6 +46,7 @@ import Front.Prims.Arith
 import Front.Prims.Hooks
 import Front.Prims.Types
 import Front.Representation.Sequence
+import Idris.Snapshot
 import Libraries.Data.IntMap
 import Libraries.Data.NatSet
 import Libraries.Data.StringMap
@@ -596,15 +597,6 @@ supplied cb fc lenv evaluate tyTm value extra b0 =
 asResult : FC -> Ty -> (UOpId, Ty, FnBuilder) -> LowerM (UOpId, FnBuilder)
 asResult fc target (v, ty, done) = coerceUnionVal fc v ty target done
 
-||| Whether a call gives a value to go on with or ends its region.
-public export
-data CallDest = DestExpr | DestTail
-
-public export total
-CallOut : CallDest -> Type
-CallOut DestExpr = (UOpId, FnBuilder)
-CallOut DestTail = RegionEnd
-
 public export total
 liftCallOut : (m : CallDest) -> (UOpId, FnBuilder) -> CallOut m
 liftCallOut DestExpr r      = r
@@ -932,11 +924,6 @@ directBindHead tm = do
     openErased t [] = t
     openErased _ _ = tm
 
-data PeeledCall : Scope -> Type where
-  PeelNone : PeeledCall vars
-  PeelTerm : Term vars -> PeeledCall vars
-  PeelExec : Term vars -> Term vars -> ClosedTerm -> List (Term vars) -> PeeledCall vars
-
 ||| Shared `IOUnwrap` / pre-world `IOExec` peel for IO execution and static analyzers.
 export
 peelIOUnwrapFn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
@@ -949,24 +936,24 @@ peelIOUnwrapFn scope fullN args = do
         IOExec ar p st u => (ar == S n && st == n, p, u)
   if fits && !(condHoldsForFnArgs unit scope args) then pure (getAt pos args) else pure Nothing
 
-peelCallAction : FC -> Name -> GlobalDef -> List (Term vars) -> LocalEnv vars -> LowerM (PeeledCall vars)
-peelCallAction fc fullN gdef args lenv = case !(tryCarrierIdentityCall gdef args) of
-  Left rej => failE (refuseSequenceRep fc rej)
-  Right (Just use) => ok (PeelTerm (forwarded use))
-  Right Nothing => case !(lookupIOUnwrapFn fullN) of
-    Just k =>
-      let (uAr, mU) = case k of IOUnwrap a _ m => (a, m); IOExec a _ _ m => (a, m) in
-      if length args < uAr || not !(condHoldsForFnArgs mU (AtCall lenv) args) then ok PeelNone
-      else let (uArgs, extraU) = splitAt uAr args in case k of
-        IOUnwrap _ idx _ => ok (maybe PeelNone (\t => PeelTerm (foldl (App fc) t extraU)) (getAt idx uArgs))
-        IOExec _ actIdx stIdx _ => case (getAt actIdx uArgs, getAt stIdx uArgs) of
-          (Just actTm, Just stTm) =>
-            if !(inertValue lenv stTm)
-              then maybe (ok PeelNone) (\ic => ok (PeelExec actTm stTm ic extraU))
-                     !(typePast False gdef.type uArgs lenv >>= maybe (pure Nothing) (extractUnitReceiptVal . restOf))
-              else ok PeelNone
-          _ => ok PeelNone
-    Nothing => ok PeelNone
+lowerUnitAction : (m : CallDest) -> LowerCallbacks -> FC -> Name -> GlobalDef -> List (Term vs) ->
+                  LocalEnv vs -> Ty -> FnBuilder -> LowerM (Maybe (CallOut m))
+lowerUnitAction m cb fc fn gd args env ty b = do
+  Just k <- lookupIOUnwrapFn fn | Nothing => ok Nothing
+  let (arity,pos,unit) = case k of IOUnwrap a i u => (a,i,u); IOExec a i _ u => (a,i,u)
+  True <- condHoldsForFnArgs unit (AtCall env) args | False => ok Nothing
+  let (xs,more) = splitAt arity args
+  True <- pure (length xs == arity) | False => ok Nothing
+  Just act <- pure (getAt pos xs) | Nothing => ok Nothing
+  case k of
+    IOUnwrap {} => map Just <$> lowerAtDest m cb fc env (foldl (App fc) act more) ty b
+    IOExec _ _ i _ => do
+      Just st <- pure (getAt i xs) | Nothing => ok Nothing
+      True <- inertValue env st | False => ok Nothing
+      Just past <- typePast False gd.type xs env | Nothing => ok Nothing
+      Just inner <- extractUnitReceiptVal (restOf past) | Nothing => ok Nothing
+      bindL (cb.cbLowerExpr fc env st TUnit b) $ \(_,paid) =>
+        map Just <$> lowerExecAtDest m cb fc env (weakenClosed env inner) act more ty paid
 
 export
 unfoldStaticBind : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
@@ -1072,7 +1059,6 @@ lowerResolvedFuncApp : (m : CallDest) -> LowerCallbacks -> FC -> FC -> Name -> M
 lowerResolvedFuncApp m cb callFc refFc fullN known args lenv expTy b0 = do
   st <- get LSt
   let userLoc = pickCallFc st callFc refFc
-      rawFc   = if refFc == EmptyFC then callFc else refFc
   case known of
     -- A trusted wrapper is an ordinary definition. Its result can be a
     -- function, and the last actual can belong to that returned function.
@@ -1118,19 +1104,28 @@ lowerResolvedFuncApp m cb callFc refFc fullN known args lenv expTy b0 = do
         Nothing => dispatchRegular m True userLoc expTy
     _ => dispatchRegular m True userLoc expTy
   where
+    rawFc : FC
+    rawFc = if refFc == EmptyFC then callFc else refFc
+
     dispatchRegular : (dm : CallDest) -> Bool -> FC -> Ty -> Core (Either FrontErr (CallOut dm))
     dispatchRegular dm tryInlineIO fc targetTy = do
-      defs <- get Ctxt
-      Just gdef <- lookupCtxtExact fullN defs.gamma
+      Just binding <- resolveBinding (!(get LSt)).world fullN
         | Nothing => failE (refuse RefUnsupported fc ("undefined symbol " ++ show fullN) "ensure symbol is defined and imported")
+      let Right (gdef ** decl) = binding
+        | Left (_ ** op) => lowerPrimAppMode dm cb fc fullN op args lenv targetTy b0
       case gdef.definition of
-        Builtin pfn     => lowerPrimAppMode dm cb fc fullN pfn args lenv targetTy b0
         ForeignDef _ cs => map (liftCallOut dm) <$> lowerForeign cb fc fullN cs gdef.type args lenv targetTy b0
         ExternDef _     => map (liftCallOut dm) <$> lowerRust cb fc gdef args lenv targetTy b0
         PMDef _ pmArgs _ =>
           let ar = length pmArgs
               lowerSat : List (Term vars) -> List (Term vars) -> Core (Either FrontErr (CallOut dm))
               lowerSat actuals extra = do
+                Right Nothing <- tryCarrierIdentityCall gdef decl actuals
+                  | Left rej => failE (refuseSequenceRep fc rej)
+                  | Right (Just law) => case extra of
+                      [] => lowerCrossing dm actuals law (!(get LSt)).activeFn.owner rawFc lenv targetTy b0
+                              (\x, start => lowerAtDest dm cb fc lenv x targetTy start)
+                      _ => failE (refuseSequenceRep fc (RejPartialFamily fullN (length args)))
                 Nothing <- passage fullN gdef
                   | Just path => lowerPassage dm cb fc fullN path actuals extra lenv targetTy b0
                 let ordinary : Core (Either FrontErr (CallOut dm))
@@ -1141,12 +1136,9 @@ lowerResolvedFuncApp m cb callFc refFc fullN known args lenv expTy b0 = do
                       if isNil extra then call else case !(unfoldStaticBind fc gdef rt actuals extra lenv) of
                         Just next => withInlineCallSite fc gdef (lowerAtDest dm cb fc lenv next targetTy b0)
                         Nothing => call
-                bindL (peelCallAction fc fullN gdef args lenv) $ \case
-                  PeelTerm tm => lowerAtDest dm cb fc lenv tm targetTy b0
-                  PeelExec act world inner more =>
-                    bindL (cb.cbLowerExpr fc lenv world TUnit b0) $ \(_, b1) =>
-                      lowerExecAtDest dm cb fc lenv (weakenClosed lenv inner) act more targetTy b1
-                  PeelNone => case (extra, targetTy) of
+                bindL (lowerUnitAction dm cb fc fullN gdef args lenv targetTy b0) $ \case
+                  Just out => ok out
+                  Nothing => case (extra, targetTy) of
                     ([], TClosure cid) =>
                       bindL (if tryInlineIO then cb.cbLowerInlineIO fc lenv fullN actuals cid b0 else ok Nothing) $ \case
                         Just res => ok (liftCallOut dm res)

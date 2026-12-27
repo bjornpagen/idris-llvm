@@ -29,7 +29,7 @@ import public Front.Builder
 import Front.Diag
 import Front.Lower.Env
 import Front.Prims.Types
-import Hash.KT128
+import public Idris.Snapshot
 import public Idris.Syntax
 import Libraries.Data.ANameMap
 import Libraries.Data.IntMap
@@ -170,7 +170,7 @@ Specializations = NameMap (SortedMap SpecInputs SpecStatus)
 
 export
 Ord Ty where
-  compare = compareTy
+  compare = cmpTy
 
 export
 distinct : Ord a => List a -> List a
@@ -217,40 +217,6 @@ record ConstructorDecl where
   telescope : ClosedTerm
   resultFamily : Maybe Name
 
--- Inserting the erased length can never exchange the two live fields.
-public export
-data ConsOrder : Nat -> Type where
-  ListOrder : ConsOrder 3
-  BeforeType : ConsOrder 4
-  BeforeHead : ConsOrder 4
-  BeforeTail : ConsOrder 4
-
-public export
-record ConsShape (arity : Nat) where
-  constructor MkConsShape
-  ctorName : Name
-  order : ConsOrder arity
-
-public export
-record CarrierInfo where
-  constructor MkCarrierInfo
-  carrierNil : Name
-  carrierCons : ConsShape 3
-
-public export
-data BoundaryDirection = ToCarrier | FromCarrier
-
--- A conversion belongs to exactly one checked declaration. Its own
--- defining module may come from a different installed package.
-public export
-record SequenceLayout where
-  constructor Realization
-  producerKey : Digest
-  eliminator, sourceNil : Name
-  sourceCons : ConsShape 4
-  carrier : CarrierInfo
-  conversions : NameMap (Digest, Maybe BoundaryDirection)
-
 -- All that lowering keeps about one type constructor. A scan, a walk and a layout
 -- write here, so read the record again after a step that may start one.
 public export
@@ -265,7 +231,6 @@ record Family where
   scans     : SortedMap TypeArguments (List ClosedTerm, List ScanStep)
   sums      : SortedMap (Either (List Ty, List Ty) TypeArguments) Nat
   written   : Maybe Nat
-  seqLayout : Maybe (Maybe SequenceLayout)
 
 public export total
 constToSwitchKey : Constant -> Maybe Integer
@@ -425,6 +390,7 @@ data Opened : Type where
 public export
 record FnScope where
   constructor MkFnScope
+  owner : Maybe Name
   inUserCode  : Bool
   inDecEqCore : Bool
   userCallFc  : Maybe FC
@@ -513,6 +479,8 @@ data ProofTrust = BodyTrusted | SignatureTrusted | BodyRejected
 public export
 record LowerState where
   constructor MkLowerState
+  world : CheckedWorld
+  useSites : SortedMap FnId (List CarrierOutcome)
   scratchBuf  : Buffer
   nextSum     : Nat
   polySums    : SortedMap (List KeyNode) Nat
@@ -550,10 +518,10 @@ record LowerState where
   castShapes : (Nat, SortedMap (Ty, List KeyNode) (Nat, ClosedTerm))
 
 export
-initialLowerState : Buffer -> List ModuleIdent -> Bool -> RustRegistry -> LowerState
-initialLowerState buf mods tracing imports =
-  MkLowerState buf 0 empty (NameMap.empty, NameMap.empty) empty emptyClosTable emptyBound empty NameMap.empty empty
-    empty empty NameMap.empty mods (MkFnScope True False Nothing Nothing Nothing [] (Settled False) 0)
+initialLowerState : CheckedWorld -> Buffer -> List ModuleIdent -> Bool -> RustRegistry -> LowerState
+initialLowerState world buf mods tracing imports =
+  MkLowerState world empty buf 0 empty (NameMap.empty, NameMap.empty) empty emptyClosTable emptyBound empty NameMap.empty empty
+    empty empty NameMap.empty mods (MkFnScope Nothing True False Nothing Nothing Nothing [] (Settled False) 0)
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty NameMap.empty tracing empty empty empty
     imports NameMap.empty NameMap.empty NameMap.empty NameMap.empty
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty (0, empty)
@@ -565,7 +533,7 @@ export
 family : {auto ls : Ref LSt LowerState} -> Name -> Core Family
 family fullN = do
   let Nothing = NameMap.lookup fullN (!(get LSt)).families | Just known => pure known
-  let new = MkFamily (classifyTyConName fullN) Nothing Nothing Nothing empty empty empty empty Nothing Nothing
+  let new = MkFamily (classifyTyConName fullN) Nothing Nothing Nothing empty empty empty empty Nothing
   update LSt { families $= NameMap.insert fullN new }
   pure new
 
@@ -592,7 +560,8 @@ newFn stem params retTy = do
 -- application. Publish the finished graph and replace its origins together.
 export
 installBody : FnBuilder -> FnGraph -> LowerState -> LowerState
-installBody builder graph = { fnGraphs $= insert graph.fnId graph, premiseSites $= insert graph.fnId (sitesFor builder) }
+installBody builder graph = { fnGraphs $= insert graph.fnId graph, premiseSites $= insert graph.fnId (sitesFor builder)
+                            , useSites $= insert graph.fnId (carrierSites builder) }
 
 public export
 LowerM : Type -> Type
@@ -854,7 +823,7 @@ export
 functionScope : Name -> GlobalDef -> CallOrigin -> ClosedTerm -> Nat -> FnScope
 functionScope n def origin ty arity =
   let partialFn = case def.totality.isCovering of IsCovering => Nothing; _ => Just n
-  in MkFnScope origin.inUser (isDecEqCoreNS n) origin.crashFc origin.diagFc partialFn (names ty) (Raw [] ty) arity
+  in MkFnScope (Just n) origin.inUser (isDecEqCoreNS n) origin.crashFc origin.diagFc partialFn (names ty) (Raw [] ty) arity
   where
     names : Term vars -> List Name
     names (Bind _ x (Pi {}) sc) = x :: names sc

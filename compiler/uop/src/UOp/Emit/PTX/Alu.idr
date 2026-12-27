@@ -477,6 +477,6 @@ emitExpressionP ig nd st0 =
         _ => ptxArity nd
     _ => Left (PtxDevice (UnsupportedOp nd.nodeId nd.op))
 
-public export
-demandP : FnGraph -> IndexedGraph -> List UOpId -> PtxState -> Either PtxFault PtxState
-demandP fg ig = demandGpu PtxDevice fg ig isEmittedP (emitExpressionP ig)
+export
+demandP : GpuKernelSpec p -> List UOpId -> PtxState -> Either PtxFault PtxState
+demandP spec = demandGpu PtxDevice spec.body (indexKernel spec) isEmittedP (emitExpressionP (indexKernel spec))

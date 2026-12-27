@@ -10,11 +10,12 @@ import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass.InlineUtil
 import UOp.Pass.Layout
 import UOp.Pass.SoAUnbox
 import UOp.Pass.SoAUnboxPlan
 import UOp.Pass.STTables
-import UOp.Pass.Sweep
+import UOp.Pass
 import UOp.Typed
 import UOp.Types
 
@@ -201,38 +202,29 @@ verifyLinearMoves updates fg = do
         pure (if any (\x => elem buf x.src) body then count else S count)
       _ => pure (S count)) 0 updates
 
--- Every pull consumes one build and one index. Moves have independent
--- accounting even in a function with no possible pulls.
-work : List UOpNode -> Nat -> Nat -> List UOpId -> Maybe (Nat, List UOpId)
-work [] builds reads updates = case (min builds reads, updates) of
-  (0, []) => Nothing
-  job => Just job
-work (n :: ns) b r us = case n.op of
-  OpArrayBuild => work ns (S b) r us
-  OpArrayIndex => work ns b (S r) us
-  OpExchange => work ns b r (n.nodeId :: us)
-  OpArrayUpdate => work ns b r (n.nodeId :: us)
-  _ => work ns b r us
-
-lower : STRef s ArraysStats -> (f : FnGraph) -> (Nat, List UOpId) -> ST s (Edit f)
-lower stats f (limit, updates) = fuse limit 0 f Keep
+lower : STRef s ArraysStats -> (f : FnGraph) -> (Nat, List UOpId) -> ST s (Edit PhPostDefunc plain f)
+lower stats f (limit, updates) = fuse limit 0 f keep
   where
-    finish : Nat -> FnGraph -> Edit f -> ST s (Edit f)
+    finish : Nat -> FnGraph -> Edit PhPostDefunc plain f -> ST s (Edit PhPostDefunc plain f)
     finish n g edit = do
       moves <- verifyLinearMoves updates g
       modifySTRef stats (\st => MkArraysStats (st.arrayBuildsLowered + n) (st.larrayMovesVerified + moves))
       pure edit
-    fuse : Nat -> Nat -> FnGraph -> Edit f -> ST s (Edit f)
+    fuse : Nat -> Nat -> FnGraph -> Edit PhPostDefunc plain f -> ST s (Edit PhPostDefunc plain f)
     fuse Z n g edit = finish n g edit
     fuse (S k) n g edit = do
       Just (count, next) <- fusePulls g | Nothing => finish n g edit
-      let changed = Replace next.root next.nodes next.regions
+      let changed = offer next
       if n + count == limit then finish limit next changed else fuse k (n + count) next changed
 
 export
-runArraysPassWithStats : {0 m : VerifiedModule PhPostDefunc imports} -> Unboxed m -> (UIRModule, ArraysStats)
-runArraysPassWithStats input = runST (\s => do
+runArraysPassWithStats : (0 src : SourceGraph hw imports) -> {0 m : VerifiedModule PhPostDefunc imports} ->
+  (input : Unboxed m) -> Change src PhPostDefunc PhPostArrays (unboxedModule input) (\(r : (UIRModule, ArraysStats)) => fst r)
+runArraysPassWithStats {hw} src input = runST (\s => do
+  let before = unboxedModule input
+  IsFalse _ <- pure (decideBool (allList (isNothing . arrayWork) before.fns))
+    | IsTrue idle => pure (Revised (before, zeroArraysStats) (noArrayWork before idle))
   stats <- newSTRef {s} zeroArraysStats
-  done <- sweep {stable = \f => work f.nodes 0 0 [] = Nothing} {task = \_ => (Nat, List UOpId)}
-                (unboxedModule input) (\f => pure (planned (work f.nodes 0 0 []))) (lower stats) (\_ => pure ())
-  pure (output done, !(readSTRef stats)))
+  done <- sweep {stable = \f => arrayWork f = Nothing} {task = \_ => (Nat, List UOpId)}
+                src hw PhPostDefunc before (pure . planned . arrayWork) (lower stats) (\_ => pure ())
+  pure (Revised (output done, !(readSTRef stats)) (compose (evidence done))))

@@ -12,18 +12,14 @@ import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Contract
-import UOp.Emit.Driver
 import UOp.Emit.Error
 import UOp.Emit.LLVM.Constants
-import UOp.Emit.LLVM.Module
 import UOp.Emit.LLVM.Types
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Layout
-import UOp.Request
 import UOp.TargetProofs
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
@@ -67,22 +63,6 @@ payloadTy _ WDouble = Right TF64
 payloadTy _ WString = Right TStr
 payloadTy _ WBytes = Right TBuffer
 payloadTy fn _ = refuse fn RefCompositeWireTy
-
--- A library and its compiled bodies cross the filesystem together.
--- Requiring the complete envelope keeps unrelated program inputs out.
-export
-decodeLibrary : HwTarget -> List Bits8 -> Either RequestError (List Bits8, String, UIRModule)
-decodeLibrary hw bs = do
-  afterMagic <- either (Left . ErrRequestWire) Right (readWirePrefix (ErrBadMagic ContainerLibrary) libraryMagic bs)
-  (n, body) <- either (Left . ErrLibraryContract) Right (extent afterMagic)
-  let (contract, code) = splitAt n body
-  if length contract /= n
-    then Left (ErrLibraryContract (ErrTruncatedContract n (length contract)))
-    else if not (isPrefixOf releaseHeader contract)
-      then Left (ErrLibraryContract ErrExpectedRelease)
-      else do
-        (source, m) <- decodeRequest hw code
-        pure (contract, source, m)
 
 checkField : LayoutTable -> String -> WireShape -> Ty -> Either CompileError Field
 checkField _ fn (Primitive tag) ty = do
@@ -377,21 +357,17 @@ boundary ctx define ops ds =
     branch i = ["call" ++ i ++ ":", "%r" ++ i ++ " = call i32 @__idris_invoke_" ++ i ++ "()", "ret i32 %r" ++ i]
 
 export
-emitWasm : UIRModule -> LayoutTable -> LlvmEmitOptions -> List Bits8 -> Either CompileError (List String)
-emitWasm m layouts opts contract = do
-  (ops, defs) <- mapFst WasmContract (decodeRelease contract)
-  () <- mapFst BrokenGraph (distinctLabels m.fns)
-  () <- traverse_ (\f => traverse_ (checkNode f.fnName) f.nodes) m.fns
-  runST (\s => do
-      ctx <- newModCtx {s} m layouts opts
-      Right entries <- pure (traverse (signature ctx) ops) | Left e => pure (Left e)
-      Right ds <- pure (descriptors layouts defs (concatMap roots entries)) | Left e => pure (Left e)
-      emitAllST ctx
-      Nothing <- readSTRef ctx.errRef | Just err => pure (Left (BrokenGraph err))
-      -- Reuse the byte constant encoder, dropping its leading array marker.
-      let quoted = formatLlvmBytes contract
-      ident <- internMd ctx ("!{!\"idris2ts\", !" ++ substr 1 (length quoted) quoted ++ "}")
-      addGlobal ctx ("!wasm.custom_sections = !{!" ++ show ident ++ "}")
-      define <- defineFn ctx OptHot False []
-      addGlobal ctx (boundary ctx define entries ds)
-      Right <$> renderModuleST ctx)
+prepareLibrary : ModCtx s -> ST s (Either CompileError (ST s ()))
+prepareLibrary ctx = do
+  let LibraryImage contract = ctx.product | ProgramImage => pure (Left WrongImage)
+  Right (ops, defs) <- pure (decodeRelease contract) | Left err => pure (Left (WasmContract err))
+  Right () <- pure (traverse_ (\f => traverse_ (checkNode f.fnName) f.nodes) ctx.uir.fns)
+    | Left err => pure (Left err)
+  Right entries <- pure (traverse (signature ctx) ops) | Left e => pure (Left e)
+  Right ds <- pure (descriptors ctx.layouts defs (concatMap roots entries)) | Left e => pure (Left e)
+  pure $ Right $ do
+    let quoted = formatLlvmBytes contract
+    ident <- internMd ctx ("!{!\"idris2ts\", !" ++ substr 1 (length quoted) quoted ++ "}")
+    addGlobal ctx ("!wasm.custom_sections = !{!" ++ show ident ++ "}")
+    define <- defineFn ctx OptHot False []
+    addGlobal ctx (boundary ctx define entries ds)

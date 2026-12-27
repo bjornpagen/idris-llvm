@@ -54,29 +54,6 @@ callSumRelease ctx sid val = do
   _ <- emitCall ctx cc lVoid nm (if stepped then [val, ci64 0] else [val])
   pure ()
 
--- Charge the same region weight as fnWeight for each constructor arm and
--- for the two conditional blocks surrounding a managed field's last use.
-releaseWeight : LayoutTable -> SumLayoutInfo -> Nat
-releaseWeight tbl si = foldl cost 1 si.ctors
-  where
-    cost : Nat -> CtorLayout -> Nat
-    cost w cl = if ctorIsAtom cl then w
-                else w + 4 + 8 * length (filter (managedSlot tbl) (ctorFields cl))
-
--- A singleton recursive sum whose constructors each have at most one direct
--- self-link (and no indirect self-links through nested containers/products)
--- never pushes pending siblings onto the frame stack.
-isLinearSpine : LayoutTable -> SumLayoutInfo -> Bool
-isLinearSpine tbl si = all ctorSpine si.ctors
-  where
-    ctorSpine : CtorLayout -> Bool
-    ctorSpine cl =
-      let selfSlots = filter (\s => managedSlot tbl s && elem si.sumId (releaseTargets tbl s.ty)) (ctorFields cl)
-      in case selfSlots of
-           [] => True
-           [s] => s.ty == TSum si.sumId
-           _ => False
-
 -- A null-niched list whose only managed field is its self-link can walk the
 -- entire chain in a single runtime loop with the sole-shard bin hoisted.
 pureScalarSpine : LayoutTable -> SumLayoutInfo -> Maybe (CtorLayout, FieldSlot)
@@ -89,34 +66,6 @@ pureScalarSpine tbl si = case si.repr of
         _ => Nothing
       _ => Nothing
   _ => Nothing
-
-public export
-releaseGroups : LayoutTable -> LlvmEmitOptions -> List ReleaseGroup
-releaseGroups tbl opts =
-  if opts.emitNvptxIr then [] else runST (\s => do
-    let cap = sumCount tbl
-    adj <- newSTIdTable {s} cap (the (List Nat) [])
-    forRangeST 0 cap (\slot =>
-      whenJustST (sumAtSlot slot tbl) (\si =>
-        eachReleaseTarget tbl si (\tid =>
-          whenJustST (sumSlot tid tbl) (\target => modifyIdTable adj slot (target ::)))))
-    groups <- strongComponentsST adj
-    out <- newSTVec {s} cap
-    forEachST groups (\ids => case ids of
-      [] => pure ()
-      slot :: rest => do
-        let Just first = sumAtSlot slot tbl | Nothing => pure ()
-        let members = first :: mapMaybe (flip sumAtSlot tbl) rest
-        whenST (any (.releasesFields) members) $ do
-          edges <- readIdTableOr adj slot []
-          let kind = if not (isNil rest) then RelStepped first.sumId
-                     else if elem slot edges then
-                       if isLinearSpine tbl first then RelSpine first.sumId else RelStepped first.sumId
-                     else RelAcyclic
-              weight = foldl (\w, si => w + releaseWeight tbl si) 0 members
-          _ <- pushSTVec out (MkReleaseGroup kind members weight)
-          pure ())
-    toListSTVec out)
 
 -- 2. Container and value drops
 
@@ -1080,7 +1029,7 @@ emitSumReleases mod hasSharedPop groups = do
     pure ()))
   let defs = case mod.shardRole of
                ShardSingle => mod
-               _ => { helperVis := VisHidden } mod
+               _ => hiddenHelpers mod
   case mod.shardRole of
     ShardMultiLeaf => whenST (any needsSharedPop groups) $ do
       _ <- declareHiddenExtern mod (MkExternDecl sccPopName "" "nounwind" lVoid [(lPtr, ""), (lI64, "")] True CCTail)

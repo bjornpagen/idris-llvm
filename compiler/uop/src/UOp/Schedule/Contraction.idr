@@ -4,7 +4,9 @@
 ||| memory map and every arithmetic conversion together until scheduling.
 module UOp.Schedule.Contraction
 
+import Data.DPair
 import Data.List
+import Front
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
@@ -147,7 +149,7 @@ Show StorageFault where
 
 public export
 data KernelError
-  = GraphPlan PipelineError | GraphVerify VerifyError | KernelStorage StorageFault
+  = GraphPlan PipelineError | KernelStorage StorageFault
   | NonProduct ContractionReject | SignatureChanged | NotClosed | BadPorts | BadABI
   | MissingRange UOpId | BadRange UOpId | RangeBinding UOpId
   | CpuProfile ProfileRefusal | CpuLegality LegalErr | CpuTargetMismatch
@@ -157,7 +159,6 @@ data KernelError
 public export
 Show KernelError where
   show (GraphPlan err) = show err
-  show (GraphVerify err) = show err
   show (KernelStorage err) = show err
   show (NonProduct err) = show err
   show SignatureChanged = "planning changed the device entry signature"
@@ -594,17 +595,47 @@ portModes ps (ProductForm d _ _) =
   in mode d.outBufSlot == Just Unique && mode d.lhsSlot == Just Borrow && mode d.rhsSlot == Just Borrow
 portModes _ _ = True
 
-kernel : FnGraph -> UIRModule
-kernel fg = kernelModule fg []
+-- A generated product demands a grid. Its old descriptor and site ids
+-- cannot cross packing or fusion. Read both axes from the planned spine.
+inspect : KernelSource -> FnGraph -> Either KernelError (KernelForm, Maybe (UOpId, UOpId))
+inspect input fg = do
+  let original = sourceGraph input
+  unless (fg.fnId == original.fnId && sameArgumentSpecs (entryArgs fg) (entryArgs original) && fg.retTy == original.retTy)
+    (Left SignatureChanged)
+  let external = \a => a.argMode /= Owned || isGpuScalarTy a.argTy
+  unless (isFnGpuAdmissible fg && isGpuScalarTy fg.retTy && allList external (entryArgs fg)) (Left BadABI)
+  form <- mapFst KernelStorage (classify fg)
+  let Just claim = productClaim input | Nothing => Right (form, Nothing)
+  _ <- mapFst NonProduct claim
+  case form of
+    OtherForm err => Left (NonProduct err)
+    ProductForm _ _ (Left err) => Left (NonProduct err)
+    ProductForm d _ (Right _) => do
+      Just root <- pure (fastRootRegion fg) | Nothing => Left NotClosed
+      (y, row) <- axis root d.mExtent
+      (x, _) <- axis row d.nExtent
+      Right (form, Just (y,x))
+    ArrayForm _ => Left (NonProduct RejectNoContractionNest)
+  where
+    axis : RegionNode -> UOpId -> Either KernelError (UOpId, RegionNode)
+    axis parent bound = do
+      let [site] = parent.stmts | _ => Left (NonProduct (RejectSpine parent.rgnId))
+      Just n <- pure (node fg site) | Nothing => Left (MissingRange site)
+      InstRange AxisGlobal _ <- pure n.instr | _ => Left (BadRange site)
+      Just loop <- pure (counted fg parent n) | Nothing => Left (BadRange site)
+      unless (loop.extent == bound) (Left (RangeBinding site))
+      Right (site, loop.body)
 
--- Generated axes belong to the admitted product. Its checked bounds
--- are the only bounds the grid can expose.
-data Admission : HwTarget -> FnGraph -> KernelForm -> Type where
-  Planned : {0 form : KernelForm} -> (0 plan : ArrayProgram UOp.ExtSym.noImports chip (DeviceGraph raw)) ->
-            (0 exact : (arrayModule plan).fns = [entryGraph]) -> Admission chip entryGraph form
-  Declared : {0 desc : ContractionDesc} -> {0 seed : Bits32} -> {0 bounds : DenseBounds} ->
-             (0 ok : LinkedProof PhPostArrays UOp.ExtSym.noImports (kernel entryGraph)) ->
-             UOpId -> UOpId -> Admission chip entryGraph (ProductForm desc seed (Right bounds))
+record Admission (0 chip : HwTarget) (0 entry : FnGraph) (0 form : KernelForm) where
+  constructor Planned
+  0 src : SourceGraph chip UOp.ExtSym.noImports
+  0 input : KernelSource
+  0 bound : src.input.mod = kernelModule (sourceGraph input) []
+  0 plan : ArrayProgram UOp.ExtSym.noImports chip src
+  0 scheduled : prepareArrays OptNotesOff chip noImports src = Right plan
+  0 exact : (arrayModule plan).fns = [entry]
+  axes : Maybe (UOpId, UOpId)
+  0 matched : inspect input entry = Right (form, axes)
 
 export
 data VerifiedKernel : Type where
@@ -620,56 +651,42 @@ export
 (.graph) (Checked _ fg _ _ _) = fg
 
 export
+0 kernelSource : (k : VerifiedKernel) -> SourceGraph (kernelTarget k) UOp.ExtSym.noImports
+kernelSource (Checked _ _ _ a _) = a.src
+
+export
+0 kernelInput : VerifiedKernel -> KernelSource
+kernelInput (Checked _ _ _ a _) = a.input
+
+export
+0 kernelPlan : (k : VerifiedKernel) -> ArrayProgram UOp.ExtSym.noImports (kernelTarget k) (kernelSource k)
+kernelPlan (Checked _ _ _ a _) = a.plan
+
+export
+0 plannedEntry : (k : VerifiedKernel) -> (arrayModule (kernelPlan k)).fns = [k.graph]
+plannedEntry (Checked _ _ _ a _) = a.exact
+
+export
 kernelForm : VerifiedKernel -> KernelForm
 kernelForm (Checked _ _ form _ _) = form
 
 export productGrid : VerifiedKernel -> Maybe (UOpId, UOpId, DenseBounds)
-productGrid (Checked _ _ (ProductForm _ _ (Right b)) (Declared _ y x) _) = Just (y,x,b)
+productGrid (Checked _ _ (ProductForm _ _ (Right b)) admission _) = map (\(y,x) => (y,x,b)) admission.axes
 productGrid _ = Nothing
 
-admit : (target : HwTarget) -> (entry : FnGraph) -> (form : KernelForm) -> Admission target entry form ->
-        Either KernelError VerifiedKernel
-admit target entry form admission = do
-  -- The caller owns all backing storage. An entry can write through an
-  -- exclusive view but cannot consume a managed value or return a buffer.
-  let external = \a => a.argMode /= Owned || isGpuScalarTy a.argTy
-  unless (isFnGpuAdmissible entry && isGpuScalarTy entry.retTy && allList external (entryArgs entry)) (Left BadABI)
-  let IsTrue owned = decideBool (portModes (entryArgs entry) form)
-        | IsFalse _ => Left BadPorts
-  Right (Checked target entry form admission owned)
-
-admitEntry : (target : HwTarget) -> (fg : FnGraph) ->
-             ArrayProgram UOp.ExtSym.noImports target (DeviceGraph (kernel fg)) -> Either KernelError VerifiedKernel
-admitEntry target fg plan with ((arrayModule plan).fns) proof exact
- admitEntry target fg plan | [entry] = do
-  unless (entry.fnId == fg.fnId && sameArgumentSpecs (entryArgs entry) (entryArgs fg) && entry.retTy == fg.retTy)
-    (Left SignatureChanged)
-  form <- mapFst KernelStorage (classify entry)
-  admit target entry form (Planned plan exact)
- admitEntry target fg plan | _ = Left NotClosed
-
 export
-verifyKernel : HwTarget -> FnGraph -> Either KernelError VerifiedKernel
-verifyKernel target fg = do
-  plan <- mapFst GraphPlan (prepareArrays target noImports (kernel fg))
-  admitEntry target fg plan
-
-export
-verifySource : HwTarget -> KernelSource -> Either KernelError VerifiedKernel
-verifySource target src = do
-  let fg = sourceGraph src
-      Just claim = productClaim src | Nothing => verifyKernel target fg
-  (d,seed,y,x) <- mapFst NonProduct claim
-  ok <- mapFst GraphVerify (checkLinked PhPostArrays noImports (kernel fg))
-  row <- axis fg fg.root y d.mExtent
-  _ <- axis fg row x d.nExtent
-  bounds <- mapFst NonProduct (directBounds fg d)
-  mapFst KernelStorage (checkProduct planning d bounds SameWidth)
-  admit target fg (ProductForm d seed (Right bounds)) (Declared ok y x)
-  where
-    axis : FnGraph -> RegionId -> UOpId -> UOpId -> Either KernelError RegionId
-    axis fg home site bound = do
-      Just n <- pure (node fg site) | Nothing => Left (MissingRange site)
-      InstRange AxisGlobal r <- pure n.instr | _ => Left (BadRange site)
-      unless (n.home == home && n.src == [bound]) (Left (RangeBinding site))
-      pure r
+verifySource : (target : HwTarget) -> (input : KernelSource) -> (src : SourceGraph target UOp.ExtSym.noImports) ->
+               (0 bound : src.input.mod = kernelModule (sourceGraph input) []) ->
+               Either KernelError (Subset VerifiedKernel (\k =>
+                 (kernelTarget k = target, kernelInput k = input, kernelSource k ~=~ src)))
+verifySource target input src bound with (prepareArrays OptNotesOff target noImports src) proof scheduled
+  _ | Left err = Left (GraphPlan err)
+  _ | Right plan with ((arrayModule plan).fns) proof exact
+    _ | [entry] with (inspect input entry) proof matched
+      _ | Left err = Left err
+      _ | Right (form, axes) = case decideBool (portModes (entryArgs entry) form) of
+        IsFalse _ => Left BadPorts
+        IsTrue owned =>
+          let admitted = Planned src input bound plan scheduled exact axes matched
+          in Right (Element (Checked target entry form admitted owned) (Refl, Refl, Refl))
+    _ | _ = Left NotClosed

@@ -986,7 +986,7 @@ Eq PureKey where
   PKWhere t1 c1 a1 b1 == PKWhere t2 c2 a2 b2 = t1 == t2 && c1 == c2 && a1 == a2 && b1 == b2
   _ == _ = False
 
-cmpTy : Ty -> Ty -> Ordering
+export cmpTy : Ty -> Ty -> Ordering
 cmpTyList : List Ty -> List Ty -> Ordering
 
 cmpTy (TInt w1 s1)    (TInt w2 s2)    = compare (widthCode w1) (widthCode w2) <+> compare (signedCode s1) (signedCode s2)
@@ -3529,6 +3529,14 @@ openProgram ph imports m with (declare ph imports m.sums m.closures) proof holds
   _ | Left err = Left err
   _ | Right ds = Right (MkProgram m.entry m.nextFn m.sums m.closures ds holds (map fresh m.fns))
 
+export
+0 openedGraph : (ph : Phase) -> (imports : RustRegistry) -> (m : UIRModule) ->
+                {0 p : Program ph imports} -> openProgram ph imports m = Right p -> programModule p = m
+openedGraph ph imports (MkUIRModule e n ss cs fs) eq with (declare ph imports ss cs)
+  openedGraph ph imports (MkUIRModule e n ss cs fs) Refl | Left _ impossible
+  openedGraph ph imports (MkUIRModule e n ss cs fs) Refl | Right ds =
+    cong (MkUIRModule e n ss cs) (graphsOf ph ds fs)
+
 linkBodies : (m : UIRModule) -> (ds : Declarations) -> (0 declared : declare ph imports m.sums m.closures = Right ds) ->
              (fs : List (Function ph ds)) -> (0 same : map (.graph) fs = m.fns) -> Either VerifyError (LinkedProof ph imports m)
 linkBodies m ds declared fs same with (calleesFor m.entry m.nextFn (map graphSignature m.fns)) proof named
@@ -3715,7 +3723,7 @@ Show OwnershipError where
   show (ErrUnverifiedEntry r why) = "unverified credit at r" ++ show r ++ " " ++ show why
 
 ||| Linkage certifies the exact signatures and graph list. Entry selection
-||| is specific to an executable or library and is checked by admitSource.
+||| is specific to an executable or library and belongs to lowering.
 public export
 record VerifiedModule (0 ph : Phase) (0 imports : RustRegistry) where
   constructor MkVerifiedModule
@@ -3768,34 +3776,3 @@ distinctLabels = go SS.empty
     go _ [] = Right ()
     go seen (f :: fs) =
       if SS.contains f.fnName seen then Left (ErrDuplicateLabel f.fnName) else go (SS.insert f.fnName seen) fs
-
-||| Both lowering and replay use the actual import registry and the same
-||| function index for resolving the entry, calls and closure families.
-export
-data SourceGraph : (0 imports : RustRegistry) -> Type where
-  Admitted : ImageKind -> String -> FnGraph -> VerifiedModule PhPreDefunc imports -> SourceGraph imports
-
-export
-(.product) : SourceGraph imports -> ImageKind
-(.product) (Admitted p _ _ _) = p
-
-export
-(.origin) : SourceGraph imports -> String
-(.origin) (Admitted _ name _ _) = name
-
-export
-(.entryFn) : SourceGraph imports -> FnGraph
-(.entryFn) (Admitted _ _ entry _) = entry
-
-export
-(.input) : SourceGraph imports -> VerifiedModule PhPreDefunc imports
-(.input) (Admitted _ _ _ m) = m
-
-export
-admitSource : (imports : RustRegistry) -> ImageKind -> String -> UIRModule ->
-              Either AdmitError (SourceGraph imports)
-admitSource imports product source m = do
-  linked <- mapFst ErrAdmitVerify (checkLinked PhPreDefunc imports m)
-  distinctLabels m.fns
-  entry <- imageEntry product m.entry id (find (\f => f.fnId == m.entry) m.fns)
-  Right (Admitted product source entry (MkVerifiedModule m linked))

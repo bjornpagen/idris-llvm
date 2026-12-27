@@ -135,10 +135,10 @@ promotionOk (StaticCells _ ok _) = ok
 ||| The input phase excludes resets. Reuse pairing only sees the resulting
 ||| allocation forms, so a promoted cell cannot be its fresh destination.
 export
-runStaticPromotion : {0 side : Side} -> {0 m : UIRModule} ->
-                     (1 job : Pipeline.Start (PromoteAt side) imports m) -> LinkedProof PhPostArrays imports m ->
-                     Either VerifyError (Promotion imports m)
-runStaticPromotion {imports} job linked = takeInput job (\(Given input) => do
+runStaticPromotion : (0 src : SourceGraph hw imports) -> {0 m : UIRModule} ->
+                     (1 job : Pipeline.Start PromoteAt imports m) -> LinkedProof PhPostArrays imports m ->
+                     Either VerifyError (Change src PhPostArrays PhPostArrays m (\(r : Promotion imports m) => r.promoted))
+runStaticPromotion {imports} src job linked = takeInput job (\(Given input) => do
     let (revision, count) = runST (\s => do
           eligible <- closedSumsST {s} promotionDependencies (moduleTypeEnv input) input.fns
           tally <- newSTRef (the Nat 0)
@@ -146,4 +146,4 @@ runStaticPromotion {imports} job linked = takeInput job (\(Given input) => do
                               input inspect (promoteFnST eligible tally)
           pure (done, !(readSTRef tally)))
     ok <- checkRevision PhPostArrays imports input linked revision
-    Right (StaticCells (revisedModule input revision) ok count))
+    Right (Revised (StaticCells (revisedModule input revision) ok count)))

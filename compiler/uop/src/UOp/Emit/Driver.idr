@@ -6,6 +6,8 @@
 module UOp.Emit.Driver
 
 import Data.Bits
+import Data.Buffer
+import Decidable.Equality
 import Data.List
 import Data.List1
 import Data.Maybe
@@ -16,11 +18,20 @@ import Linear.String.Iterator as StrIter
 import System
 import System.Directory
 import System.File
+import System.File.Buffer
 import UOp.Arena
+import UOp.Codec
+import UOp.Emit.Analysis
+import UOp.ExtSym
+import UOp.Refusal
 import UOp.Bits
 import public UOp.Emit.Error
 import public Concurrent.Process
 import UOp.Emit.LLVM.Shard
+import Front
+import UOp.Emit.LLVM.Types
+import UOp.Emit.LLVM.Module
+import public UOp.Emit.Stack
 import UOp.Emit.LLVM.PieceLayout
 import UOp.Emit.LLVM.Release
 import UOp.Emit.TimeTrace
@@ -39,35 +50,6 @@ import UOp.Types
 %hide StrIter.unpack
 %hide StrIter.foldl
 %default total
-
--- 1. Hardware Target Profiles (single source of truth from UOp.TargetProofs)
-
--- Cache the feature string used on every function. All selection, including
--- LLVM's triple and layout, comes from the same admitted hardware value.
-export
-data TargetProfile = Profile HwTarget String
-
-export
-targetProfileFor : ConcreteTarget -> TargetProfile
-targetProfileFor tid = Profile (targetHardware tid) (targetFeatures tid)
-
-export (.hw) : TargetProfile -> HwTarget
-(.hw) (Profile hw _) = hw
-export (.features) : TargetProfile -> String
-(.features) (Profile _ text) = text
-export (.targetId) : TargetProfile -> ConcreteTarget
-(.targetId) tp = hwTargetId tp.hw
-export (.isDarwin) : TargetProfile -> Bool
-(.isDarwin) tp = isDarwinTarget tp.targetId
-export (.prefer256BitVec) : TargetProfile -> Bool
-(.prefer256BitVec) tp = tp.targetId == TgtX86 Zen3
-
-(.redZoneBytes) : TargetProfile -> Nat
-(.redZoneBytes) tp = case tp.targetId of
-  TgtMac _ => 128
-  TgtIos _ => 128
-  TgtX86 _ => 128
-  _        => 0
 
 (.mitigationFlags) : TargetProfile -> List String
 (.mitigationFlags) tp = case tp.targetId of
@@ -203,7 +185,6 @@ record CompileCli where
   showStats      : Bool
   dumpLayout     : Bool
   optNotes       : OptNotesTarget
-  profilePath    : Maybe FileName
   optimize       : Bool
   enableLto      : Bool
   ltoCache       : LtoCachePolicy
@@ -225,7 +206,10 @@ public export
 data SourceProduct = MainProgram | PublicLibrary
 
 public export
-data Delivery = RequestOnly | GenerateCode (Maybe FileName)
+data RequestUse = Save | Revalidate
+
+public export
+data Delivery = RequestOnly | GenerateCode (Maybe (RequestUse, FileName))
 
 public export
 data SourceCommand = CheckDraft | DescribeAPI | Lower SourceProduct Delivery
@@ -235,7 +219,6 @@ data CliAction
   = ActQuery QueryKind TargetSpec
   | ActPackage SourceOptions PackageAction CompileCli
   | ActSource SourceOptions SourceCommand CompileCli
-  | ActReplay CompileCli
 
 data Selection = SelectLibrary | SelectCheck | SelectInterface | SelectPkg PackageAction String
 
@@ -246,7 +229,7 @@ record RawCli where
   query          : Maybe QueryKind
   inputPath      : Maybe FileName
   output         : OutputSelection
-  saveRequest    : Maybe FileName
+  saveRequest    : Maybe (RequestUse, FileName)
   selection      : Maybe Selection
   source         : SourceOptions
   config         : CompileCli
@@ -255,12 +238,12 @@ emptyRawCli : RawCli
 emptyRawCli = MkRawCli Nothing Nothing ByTarget Nothing Nothing
   (MkSourceOptions Nothing Nothing [] [] [] False False False False)
   (MkCompileCli "" "" SpecHost EmitExe 1 Nothing False False False
-                OptNotesNone Nothing True True LtoCacheDefault False Nothing [])
+                OptNotesNone True True LtoCacheDefault False Nothing [])
 
 public export
 usageText : String
 usageText =
-  "Usage: idris-llvm [options] <input.idr|request.uir>\n\nOptions:\n"
+  "Usage: idris-llvm [options] <input.idr|input.lidr>\n\nOptions:\n"
   ++ "  --check, -c                   Check the source without lowering\n"
   ++ "  --interface                   Read a draft from stdin and write IDRC\n"
   ++ "  --library                     Lower public operations for Wasm64\n"
@@ -273,6 +256,7 @@ usageText =
   ++ "  --trace, --dump-uir           Trace lowering or print the source graph\n"
   ++ "  --emit=request -o <path>      Write the canonical request and stop\n"
   ++ "  --save-request=<path>         Save the canonical request and continue\n"
+  ++ "  --replay-request=<path>       Require an exact match against current source and packages\n"
   ++ "  --target=<host|apple-m1..m6|apple-ipad|apple-iphone18-pro|aarch64-linux-4k|aarch64-linux-16k|zen3|zen4|zen5|" ++ joinBy "|" (map show allGpuProfiles) ++ "|wasm64-unknown-unknown>\n"
   ++ "  --emit=<exe|obj|llvm|asm|uir|metal|ptx>\n"
   ++ "  --emit-llvm, --emit-ir        Alias for --emit=llvm (single-module dump)\n"
@@ -291,7 +275,6 @@ usageText =
   ++ "  --dump-layout                 Print DMP pointer-first and niche ADT layouts\n"
   ++ "  --opt-notes[=<path>]          Emit structured optimization notes (stderr or file)\n"
   ++ "  --opt-notes-filter=<substr>   Filter optimization notes by function name substring\n"
-  ++ "  --profile <path>              Load untrusted sampling profile hints for inlining/LLVM\n"
   ++ "  --print-cpu-flags             Print target clang CPU flags and exit\n"
   ++ "  --print-target-triple         Print target LLVM triple and exit\n"
   ++ "  --print-link-flags            Print target ThinLTO+lld linker flags and exit\n"
@@ -307,9 +290,9 @@ parseCli args = go args emptyRawCli
       (RequestFile, Nothing) => if r.config.outputPath == "" || r.config.outputPath == "-"
                                   then Left RequestPath
                                   else Right RequestOnly
-      (_, Just path) => if path.text == r.config.outputPath || path.text == "-"
+      (_, Just (use, path)) => if path.text == r.config.outputPath || path.text == "-"
                             then Left SavePath
-                            else Right (GenerateCode (Just path))
+                            else Right (GenerateCode (Just (use, path)))
       _ => Right (GenerateCode Nothing)
 
     sourceAction : SourceProduct -> RawCli -> CompileCli -> Either UsageError CliAction
@@ -349,13 +332,7 @@ parseCli args = go args emptyRawCli
           Just SelectLibrary => sourceAction PublicLibrary r cli
           Nothing => if isSuffixOf ".idr" inp || isSuffixOf ".lidr" inp
                        then sourceAction MainProgram r cli
-                       else case (r.output, r.saveRequest) of
-                              (RequestFile, _) => Left RequestSource
-                              (_, Just _) => Left SaveSource
-                              _ => case r.source of
-                                MkSourceOptions Nothing Nothing [] [] [] False False False False =>
-                                  Right (ActReplay cli)
-                                _ => Left ReplayOptions
+                       else Left RequestSource
 
     finish : RawCli -> Either UsageError CliAction
     finish r = case (r.query, r.inputPath, r.selection) of
@@ -390,14 +367,18 @@ parseCli args = go args emptyRawCli
 
     acceptsValue : String -> Bool
     acceptsValue k = elem k (the (List String) ["--target", "--emit", "--cgu", "--lto-cache", "--save-request",
-                             "--time-trace", "--opt-notes-filter", "--profile", "--rewrite-rule"])
+                             "--replay-request", "--time-trace", "--opt-notes-filter", "--rewrite-rule"])
 
     named : ValuePlace -> String -> Either UsageError FileName
     named place = maybe (Left (EmptyPath place)) Right . fileName
 
     option : String -> String -> ValuePlace -> RawCli -> Either UsageError RawCli
     option k v place r =
-      let path = named place v in case k of
+      let path = named place v
+          request = \mode => case r.saveRequest of
+            Just _ => Left SaveAndRequest
+            Nothing => path >>= \d => Right ({ saveRequest := Just (mode, d) } r)
+      in case k of
         "--tool-processes" => case r.config.toolProcesses of
           Just _ => Left RepeatedProcesses
           Nothing => mapFst BadProcesses (parseProcessRequest v) >>= \n => Right ({ config->toolProcesses := Just n } r)
@@ -407,11 +388,11 @@ parseCli args = go args emptyRawCli
         "--emit" => setOutput v r
         "--cgu" => bimap (const (BadUnits v)) (\c => { config->cguCount := requestedProcesses c } r) (parseProcessRequest v)
         "--lto-cache" => path >>= \d => Right ({ config->ltoCache := LtoCacheDir d } r)
-        "--save-request" => maybe (Left SavePath) (\d => Right ({ saveRequest := Just d } r)) (fileName v)
+        "--save-request" => request Save
+        "--replay-request" => request Revalidate
         "--time-trace" => path >>= \d => Right ({ config->timeTrace := Just d } r)
         "--opt-notes" => path >>= \d => Right ({ config->optNotes := OptNotesFile d.text (optFilter r.config.optNotes) } r)
         "--opt-notes-filter" => Right ({ config->optNotes := setOptFilter v r.config.optNotes } r)
-        "--profile" => path >>= \d => Right ({ config->profilePath := Just d } r)
         "--rewrite-rule" => if trim v == "" then Left (EmptyName place)
                             else Right ({ source->rewriteRules $= (++ [trim v]) } r)
         _ => Left (UnknownOption (k ++ "=" ++ v))
@@ -506,23 +487,6 @@ parseHexNat s =
                          Just d  => go (acc * 16 + d) cs
                          Nothing => Nothing
 
-insertMaxStr : String -> Nat -> StrMap Nat -> StrMap Nat
-insertMaxStr k v m =
-  case smLookup k m of
-    Just old => smInsert k (maxOf old v) m
-    Nothing  => smInsert k v m
-
-smEntries : StrMap v -> List (String, v)
-smEntries m = go m []
-  where
-    go : StrMap v -> List (String, v) -> List (String, v)
-    go SME acc = acc
-    go (SMT _ l _ k v r) acc = go l ((k, v) :: go r acc)
-
-public export
-mergeFrameSizes : StrMap Nat -> StrMap Nat -> StrMap Nat
-mergeFrameSizes a b = foldl (\acc, (k, v) => insertMaxStr k v acc) a (smEntries b)
-
 matchStrAt : String -> Nat -> String -> Nat -> Nat -> Bool
 matchStrAt hay hi pat pi Z = True
 matchStrAt hay hi pat pi (S rem) =
@@ -590,484 +554,6 @@ parseWarnStackSizes txt = go (S len) 0 smEmpty
         Just (name, size, next) => go fuel next (insertMaxStr name size acc)
         Nothing => Left (UnreadReport (substr at (minus stop at) txt))
 
-public export
-record StackReport where
-  constructor MkStackReport
-  maxFrameBytes, maxStackBytes : Nat
-
-public export
-Eq StackReport where
-  a == b = a.maxFrameBytes == b.maxFrameBytes && a.maxStackBytes == b.maxStackBytes
-
-public export
-Show StackReport where
-  show r = "maxFrame=" ++ show r.maxFrameBytes ++ "B maxStack=" ++ show r.maxStackBytes ++ "B"
-
--- Both tail conventions move the argument area on a replacement, and take
--- the same arguments in registers on x86-64. The anchor is just
--- above the incoming arguments, including padding. The saved PC on x86
--- is charged by the ordinary caller and stays constant on a replacement.
-returnSlot : TargetProfile -> Nat
-returnSlot tp = if isX86Target tp.targetId then wordBytes else 0
-
--- Both scalar register banks cover this prefix. After the first aggregate
--- a bank may have been exhausted by a consecutive group. Allow every
--- remaining value on the stack. A builder is four machine words.
-scalarArg : Maybe LayoutTable -> Ty -> Bool
-scalarArg _ (TProd (_ :: _)) = False
-scalarArg _ TBuilder = False
-scalarArg _ (TVec _ _) = False
-scalarArg (Just lays) (TSum sid) =
-  maybe True (\si => not (sumIsInlineAggregate si.repr)) (findSum sid lays)
-scalarArg _ _ = True
-
--- A fixed vector can be split, widened or scalarized. Allow each lane
--- one native vector slot and up to another slot of alignment padding.
-mutual
-  argumentBytes : Maybe LayoutTable -> Nat -> Ty -> Nat
-  argumentBytes ml v (TProd (t :: ts)) = argumentBytes ml v t + fieldBytes ml v ts
-  argumentBytes _  v (TVec n _) = n * (v + v)
-  argumentBytes _  _ TBuilder = builderBytes
-  argumentBytes (Just lays) _ (TSum sid) = case findSum sid lays of
-    Just si => case si.repr of
-      SLInlineProd _ sa         => max wordBytes (alignUp sa.byteSize A8)
-      SLInlineOption _ _ _ sa   => max wordBytes (alignUp sa.byteSize A8)
-      SLInlineEither _ _ _ _ sa => max wordBytes (alignUp sa.byteSize A8)
-      _ => wordBytes
-    Nothing => wordBytes
-  argumentBytes _  _ _ = wordBytes
-
-  fieldBytes : Maybe LayoutTable -> Nat -> List Ty -> Nat
-  fieldBytes _  _ [] = 0
-  fieldBytes ml v (t :: ts) = argumentBytes ml v t + fieldBytes ml v ts
-
--- Reserve ordinary arguments too. A caller may adjust its stack at
--- the call site instead of reserving a fixed outgoing area at entry.
-incomingArea : Maybe LayoutTable -> TargetProfile -> CallConv -> Ty -> List (Ty, a) -> Nat
-incomingArea ml tp cc result args =
-  let registers : Nat = if isArm64Target tp.targetId then 8
-                        else if isX86Target tp.targetId then 6
-                        else 0
-      slot = if cc == CCTail then returnSlot tp else 0
-      simd = if isX86Target tp.targetId then divNatNZ (hwVectorBits tp.hw) 8 ItIsSucc else 16
-      raw = if scalarArg ml result then spilled simd registers args
-            else wordBytes + spilled simd 0 args
-  in if registers == 0 then 0 else minus (16 * divNatNZ (raw + slot + 15) 16 ItIsSucc) slot
-  where
-    spilled : Nat -> Nat -> List (Ty, a) -> Nat
-    spilled v k [] = 0
-    spilled v (S k) ((t,_) :: rest) =
-      if scalarArg ml t then spilled v k rest else argumentBytes ml v t + spilled v 0 rest
-    spilled v Z ((t,_) :: rest) = argumentBytes ml v t + spilled v 0 rest
-
-record StackActivation where
-  constructor Calls
-  symbol : String
-  incoming : Nat
-  edges : List (FnId, Transfer)
-
--- A release SCC already has a single depth. Keep each member's retained
--- calls paired with its own frame. The member with the largest frame need
--- not be the one with the deepest callee.
-Vertices : Type -> Type
-Vertices s = STMap FnId s (List StackActivation)
-
-record Component where
-  constructor TogetherAt
-  indices : List FnId
-  frames : List StackActivation
-  depthBound : Nat
-
-export
-data StackPlan = Components TargetProfile (Bound Functions) (StrMap ()) (List Component)
-
--- Only our emitter asks LLVM for frame sizes, so every row is a function
--- of the plan, an export adapter or a function of an imported package.
--- LLVM names a copy after its original (`f.llvm.1.specialized.2`) and may
--- delete the original. The largest copy stands for it: a copy can lose
--- calls or absorb a callee, but it gains no callee the plan lacks. Any
--- other row would be a frame that the bound leaves out.
-claimFrames : List RustPackage -> StackPlan -> StrMap Nat -> StrMap Nat -> Either CompileError (StrMap Nat)
-claimFrames imports (Components _ _ names _) measured rows =
-  foldlM (\acc, (name, size) => claim name size acc (reverse (forget (split (== '.') name)))) measured (smEntries rows)
-  where
-    known : String -> Bool
-    known name = isJust (smLookup name names) || isPrefixOf "__idris_invoke_" name
-      || any (\p => isJust (lookup name p.helpers) || any ((== name) . (.symbol)) p.leaves) imports
-
-    claim : String -> Nat -> StrMap Nat -> List String -> Either CompileError (StrMap Nat)
-    claim name size acc parts =
-      let original = joinBy "." (reverse parts)
-      in if known original then Right (insertMaxStr original size acc) else case parts of
-           _ :: kind :: older => if kind == "llvm" || kind == "specialized" then claim name size acc older
-                                 else Left (UnownedFrame name)
-           _ => Left (UnownedFrame name)
-
--- Verify that every intra-component RetainFrame edge strictly decrements a
--- trailing unsigned 32-bit countdown parameter checked for zero at entry, and
--- that every external caller supplies a constant upper bound on that parameter.
-verifyBoundedCycleST : STMap FnId s FnGraph -> STSet FnId s -> STIdTable FnId s (List FnId) ->
-                       List FnId -> STSet FnId s -> ST s (Maybe Nat)
-verifyBoundedCycleST fns tailCC callersOf part inside = do
-  okRef <- newSTRef True
-  budgetRef <- newSTRef (the Nat 0)
-  forEachST part (\i => whenST !(readSTRef okRef) $ do
-      Just fg <- lookupST fns i | Nothing => writeSTRef okRef False
-      ifST (any (isValueSubRgnKind . (.kind)) fg.regions) (writeSTRef okRef False) $ do
-        Just root <- pure (fastRootRegion fg) | Nothing => writeSTRef okRef False
-        Just (MkBlockArg bId (TInt W32 Unsigned) _) <- pure (last' root.args)
-          | _ => writeSTRef okRef False
-        ns <- loadNodeTblST fg.nodes
-        Just sw <- lookupST ns root.term | Nothing => writeSTRef okRef False
-        (InstSwitch [(0, rSlow)] rBody, [sc]) <- pure (sw.instr, sw.src)
-          | _ => writeSTRef okRef False
-        ifST (sc /= bId || rSlow == rBody) (writeSTRef okRef False) $ do
-          rgnMap <- loadRgnTblST fg.regions
-          slowRgns <- computeDescRgnsST rgnMap fg.regions (regionCapacity fg) rSlow
-          setBitST slowRgns root.rgnId
-          callerTail <- testBitST tailCC i
-          let isSubOne : UOpId -> ST s Bool
-              isSubOne u = do
-                Just n <- lookupST ns u | Nothing => pure False
-                (InstAlu AluSub, [x, y]) <- pure (n.instr, n.src) | _ => pure False
-                ifST (x /= bId) (pure False) $ do
-                  Just k <- lookupST ns y | Nothing => pure False
-                  case k.instr of
-                    InstConst (CBits W32 Unsigned raw) => pure (maskBits W32 raw == 1)
-                    _ => pure False
-          forEachST fg.nodes (\nd => whenST !(readSTRef okRef) $ case directCall nd of
-            Nothing => pure ()
-            Just ct => whenJustST !(lookupST fns ct.callee) (\callee => whenST !(testBitST inside ct.callee) $ do
-              inSlow <- testBitST slowRgns nd.home
-              ifST inSlow (writeSTRef okRef False) $ do
-                Just arg <- pure (last' nd.src) | Nothing => writeSTRef okRef False
-                isRetain <- case nd.instr of
-                  InstCall _ => pure True
-                  InstTailCall _ => do
-                    calleeTail <- testBitST tailCC ct.callee
-                    pure (case tailTransfer (returnSite True) (if callerTail then CCTail else CCC)
-                                 (if calleeTail then CCTail else CCC) fg.retTy callee.retTy of
-                            RetainFrame => True
-                            ReplaceFrame => False)
-                  _ => pure True
-                valid <- ifST isRetain (isSubOne arg)
-                           (ifST (arg == bId) (pure True) (isSubOne arg))
-                unlessST valid (writeSTRef okRef False))))
-  -- Verify every external caller supplies a constant u32 budget.
-  forEachST part (\v => whenST !(readSTRef okRef) $ do
-    Just callers <- readIdTable callersOf v | Nothing => writeSTRef okRef False
-    forEachST callers (\u => whenST !(readSTRef okRef) $ do
-      inPart <- testBitST inside u
-      unlessST inPart $ do
-          Just callerFg <- lookupST fns u | Nothing => writeSTRef okRef False
-          cns <- loadNodeTblST callerFg.nodes
-          forEachST callerFg.nodes (\nd => whenST !(readSTRef okRef) $ case directCall nd of
-            Nothing => pure ()
-            Just ct => whenST (ct.callee == v) $ do
-                Just arg <- pure (last' nd.src) | Nothing => writeSTRef okRef False
-                Just cNd <- lookupST cns arg | Nothing => writeSTRef okRef False
-                case cNd.instr of
-                  InstConst (CBits W32 Unsigned raw) =>
-                    modifySTRef budgetRef (maxOf (cast (maskBits W32 raw)))
-                  _ => writeSTRef okRef False)))
-  ok <- readSTRef okRef
-  k <- readSTRef budgetRef
-  pure (if ok then Just (max 1 k) else Nothing)
-
-lost : VerifyError -> CompileError
-lost = BrokenGraph . ErrAdmitVerify
-
--- Only entry-reachable components can contribute to the bound. All
--- successors precede their callers in Tarjan order.
-sealStackST : TargetProfile -> (hosts : List String) -> (roots, end : Bound Functions) -> STMap FnId s FnGraph ->
-              STSet FnId s -> Vertices s -> ST s (Either CompileError StackPlan)
-sealStackST tp hosts roots end fns tailCC rows = do
-  adj <- newSTIdTable end (the (List FnId) [])
-  callersOf <- newSTIdTable end (the (List FnId) [])
-  -- An unreachable function can still be emitted, so it keeps its name.
-  names <- newSTRef (foldr (\name => smInsert name ()) smEmpty hosts)
-  forIdsST end (\i => do
-    Just members <- lookupST rows i | Nothing => pure ()
-    modifySTRef names (\seen => foldr (\row => smInsert row.symbol ()) seen members)
-    let es = foldr (\row, rest => foldr ((::) . fst) rest row.edges) [] members
-    writeIdTable adj i es
-    forEachST es (\v => modifyIdTable callersOf v (i ::)))
-  parts <- idComponentsST adj
-  inside <- newSTBitSet end
-  reached <- newSTBitSet end
-  err <- newSTRef (the (Maybe CompileError) Nothing)
-  groups <- newSTRef (the (List Component) [])
-  forEachST (reverse parts) (\part => do
-    active <- anyListST (\i => if within roots i then containsST rows i else testBitST reached i) part
-    whenST active $ do
-      forEachST part (setBitST inside)
-      cycle <- newSTRef (the (Maybe CompileError) Nothing)
-      members <- foldListST (\acc, i => do
-        Just frames <- lookupST rows i
-          | Nothing => do writeSTRef err (Just (lost (ErrMissingFunction i)))
-                          pure acc
-        forEachST frames (\row => forEachST row.edges (\(v,t) => do
-          unlessST (within roots v) (setBitST reached v)
-          case t of
-            ReplaceFrame => pure ()
-            RetainFrame => do
-              cyclic <- testBitST inside v
-              whenST cyclic (modifySTRef cycle (<|> Just (StackCycle row.symbol)))))
-        pure (frames ++ acc)) [] part
-      bound <- case !(readSTRef cycle) of
-        Nothing => pure (the Nat 0)
-        found => do
-          mb <- verifyBoundedCycleST fns tailCC callersOf part inside
-          case mb of
-            Just k => pure k
-            Nothing => do
-              writeSTRef err found
-              pure 0
-      forEachST part (clearBitST inside)
-      modifySTRef groups (TogetherAt part members bound ::))
-  Nothing <- readSTRef err | Just e => pure (Left e)
-  Right <$> (Components tp end <$> readSTRef names <*> readSTRef groups)
-
-record Disposal where
-  constructor Release
-  full, children : FnId
-  kind : ReleaseKind
-
-record StackGraph (0 s : Type) where
-  constructor Graph
-  rows : Vertices s
-  next : STRef s (Bound Functions)
-  finalizer : Maybe FnId
-  sums : SumTable s Disposal
-  failed : STRef s (Maybe CompileError)
-
--- The functions of the runtime are numbered after those of the program.
-addRow : Vertices s -> STRef s (Bound Functions) -> List StackActivation -> ST s FnId
-addRow rows next row = do
-  fn <- allotST next
-  insertST rows fn row
-  pure fn
-
-connect : StackGraph s -> FnId -> FnId -> Transfer -> ST s ()
-connect g i j how = do
-  Just (caller :: rest) <- lookupST g.rows i
-    | _ => writeSTRef g.failed (Just (lost (ErrMissingFunction i)))
-  insertST g.rows i ({ edges := (j,how) :: caller.edges } caller :: rest)
-
-dropValue : StackGraph s -> FnId -> Ty -> ST s ()
-dropValue g i ty = forEachST (releaseTargets (sumTableLayouts g.sums) ty) (\sid => do
-  Just dest <- lookupSumEntry g.sums sid | Nothing => pure ()
-  connect g i dest.full RetainFrame)
-
--- Each full-release group is already maximal under musttail or an iterative
--- spine loop. A reset retains the child helper even when it calls back into
--- that group.
-releaseGraph : Nat -> StackGraph s -> List ReleaseGroup -> ST s ()
-releaseGraph tailBase g groups = do
-  let lays = sumTableLayouts g.sums
-  forEachST groups (\group => do
-    full <- addRow g.rows g.next (if needsSharedPop group then [Calls sccPopName tailBase []] else [])
-    forEachST group.members (\si => do
-      children <- addRow g.rows g.next [Calls (sumReleaseChildName si.sumId) 0 []]
-      putSumEntry g.sums si.sumId (Release full children group.releaseKind)))
-  forEachST groups (\group => forEachST group.members (\si => do
-    Just node <- lookupSumEntry g.sums si.sumId | Nothing => writeSTRef g.failed (Just (lost (ErrOpenType (TSum si.sumId))))
-    Just peers <- lookupST g.rows node.full | Nothing => writeSTRef g.failed (Just (lost (ErrOpenType (TSum si.sumId))))
-    insertST g.rows node.full (Calls (sumReleaseName si.sumId) (if isSteppedKind node.kind then tailBase else 0) [] :: peers)
-    eachReleaseTarget lays si (\sid => do
-      Just dest <- lookupSumEntry g.sums sid | Nothing => pure ()
-      connect g node.children dest.full RetainFrame
-      unlessST (sameReleaseCycle node.kind dest.kind)
-               (connect g node.full dest.full RetainFrame))))
-
--- Only subtrees of a value-producing region return into a continuation.
--- The same parent walk classifies these sites during tail lowering.
-callsST : StackGraph s -> STMap FnId s FnGraph -> STSet FnId s -> FnGraph -> ST s ()
-callsST g fns tailCC f = do
-  leaves <- leavesFnST f
-  caller <- testBitST tailCC f.fnId
-  defs <- newSTRef (the (Maybe (STMap UOpId s Definition)) Nothing)
-  forEachST f.nodes (\nd => do
-    let call = \fn, isTail => case !(lookupST fns fn) of
-          Nothing => writeSTRef g.failed (Just (lost (ErrTypeMismatch nd.nodeId (TCRUnknownCallee fn))))
-          Just target => do
-            transfer <- ifST isTail (do
-              callee <- testBitST tailCC fn
-              outer <- leaves nd.home
-              pure (tailTransfer (returnSite outer)
-                     (if caller then CCTail else CCC) (if callee then CCTail else CCC)
-                     f.retTy target.retTy)) (pure RetainFrame)
-            connect g f.fnId fn transfer
-    let release = \x => do
-          seen <- readSTRef defs
-          table <- case seen of
-            Just d => pure d
-            Nothing => do
-              d <- definitionTableST f
-              writeSTRef defs (Just d)
-              pure d
-          Just arg <- lookupNatMap table x | Nothing => writeSTRef g.failed (Just (lost (ErrMissingNode x)))
-          case (nd.instr, defTy arg) of
-            -- Fused unpack bypasses the helper, but its children fit the
-            -- same entry bound (fusedDropBound).
-            (InstReset ReleaseFields, TSum id) => do
-              Just route <- lookupSumEntry g.sums id | Nothing => pure ()
-              connect g f.fnId route.children RetainFrame
-            (_, ty) => dropValue g f.fnId ty
-    case nd.instr of
-      InstCall fn => call fn False
-      InstTailCall fn => call fn True
-      InstAlloc AllocCaf => whenJustST g.finalizer (\j => dropValue g j nd.ty)
-      InstDrop DropFull => forEachST nd.src release
-      InstDrop DropUniqueDeep => forEachST nd.src release
-      InstReset ReleaseFields => whenJustST (head' nd.src) release
-      InstStore => whenJustST (head' (reverse nd.src)) release
-      _ => pure ())
-
-export
-planStack : {lays : LayoutTable} -> TargetProfile -> Bool -> (m : UIRModule) -> ShardPlan m lays ->
-            Either CompileError StackPlan
-planStack {lays} tp checked m plan = runST (\s => do
-  let isWasm = hwBackend tp.hw == BackendWasm64
-      isPtx  = hwBackend tp.hw == BackendPTX
-  fns <- indexFnsST {s} m
-  tailCC <- tailConventionsST isPtx m
-  next <- newSTRef m.nextFn
-  rows <- newSTTable m.nextFn
-  forEachST m.fns (\f => do
-    tail <- testBitST tailCC f.fnId
-    let incoming = incomingArea (Just lays) tp (if tail then CCTail else CCC) f.retTy f.params
-    insertST rows f.fnId [Calls f.fnName incoming []])
-  let groups = concatMap (.releases) (codeUnits plan)
-  entry <- ifST (isWasm || isPtx) (pure Nothing) (lookupST fns m.entry)
-  root <- case entry of
-    Nothing => pure Nothing
-    Just f => do
-      body <- addRow rows next [Calls bodyName 0 [(f.fnId, RetainFrame)]]
-      pure (Just (body, f.retTy))
-  finalizer <- ifST checked
-    (Just <$> addRow rows next [Calls "__idris_release_cells" 0 []]) (pure Nothing)
-  roots <- readSTRef next
-  g <- Graph rows next finalizer <$> newSumTable lays <*> newSTRef Nothing
-  releaseGraph (returnSlot tp) g groups
-  whenJustST root (\(body,ty) => dropValue g body ty)
-  forEachST m.fns (callsST g fns tailCC)
-  Nothing <- readSTRef g.failed | Just e => pure (Left e)
-  end <- readSTRef next
-  -- `main` runs on the process stack, before the bounded one exists.
-  sealStackST tp (if isWasm then ["run"] else maybe [] (const ["main"]) root) roots end fns tailCC rows)
-
--- One edge contributes its own retained bytes in addition to the depth
--- reached below it. A replacement contributes no bytes across the call.
-edgeDemand : Transfer -> Nat -> Nat -> Nat -> Nat
-edgeDemand RetainFrame frame slot k = frame + slot + k
-edgeDemand ReplaceFrame _ _ k = k
-
--- The update retains the witness for every already-seen caller and
--- establishes the new obligation for any successor's eventual demand.
-0 coversBoth : (a,b : Nat) -> (LTE a (maxOf a b), LTE b (maxOf a b))
-coversBoth Z Z = (LTEZero, LTEZero)
-coversBoth Z (S b) = (LTEZero, reflexive)
-coversBoth (S a) Z = (reflexive, LTEZero)
-coversBoth (S a) (S b) with (coversBoth a b)
-  _ | (x,y) with (a <= b)
-    _ | True = (LTESucc x, LTESucc y)
-    _ | False = (LTESucc x, LTESucc y)
-
-0 underCall : (t : Transfer) -> (f, slot : Nat) -> LTE a b ->
-              LTE (edgeDemand t f slot a) (edgeDemand t f slot b)
-underCall ReplaceFrame _ _ le = le
-underCall RetainFrame _ _ le = plusLteMonotone reflexive le
-
-export
-0 coversEdge : {0 actual : Nat} -> (t : Transfer) -> (f, slot, best, k : Nat) -> LTE actual k ->
-               let bound = maxOf (edgeDemand t f slot k) best in
-               (LTE best bound, LTE (edgeDemand t f slot actual) bound)
-coversEdge t f slot best k ok =
-  let (next, old) = coversBoth (edgeDemand t f slot k) best
-  in (old, transitive (underCall t f slot ok) next)
-
--- A point reached after any finite sequence of transfers. The anchor
--- precedes incoming arguments. Only an ordinary call advances it.
-data StackPoint : Nat -> Nat -> Nat -> Type where
-  InFrame : LTE a area -> LTE l localCap -> LTE (area + localCap) k ->
-            StackPoint p k (p + (a + l))
-  Retarget : LTE (edgeDemand ReplaceFrame 0 0 kNext) k ->
-             StackPoint p kNext h -> StackPoint p k h
-  Descend : LTE a area -> LTE l localCap -> LTE s slotCap ->
-            LTE (edgeDemand RetainFrame (area + localCap) slotCap kNext) k ->
-            StackPoint (p + (a + l + s)) kNext h -> StackPoint p k h
-
-0 coversPoint : StackPoint p k h -> LTE h (p + k)
-coversPoint (InFrame args local row) =
-  plusLteMonotone reflexive (transitive (plusLteMonotone args local) row)
-coversPoint (Retarget edge rest) =
-  transitive (coversPoint rest) (plusLteMonotone reflexive edge)
-coversPoint {p} (Descend {a,l,s,kNext} args local ret edge rest) =
-  let charged = plusLteMonotone (plusLteMonotone args local) ret
-      below = transitive (plusLteMonotone charged reflexive) edge
-  in transitive (coversPoint rest)
-       (rewrite sym (plusAssociative p (a + l + s) kNext) in plusLteMonotone reflexive below)
-
--- Fusing an unpack can call a child directly. In a stepped component
--- the child already has its parent's depth. Across components the full
--- entry pays at least that much, including the retained return slot.
-0 fusedDropBound : (t : Transfer) -> (caller, parent, slot, child, best : Nat) ->
-    LTE (edgeDemand RetainFrame caller slot child)
-        (edgeDemand RetainFrame caller slot (maxOf (edgeDemand t parent slot child) best))
-fusedDropBound t caller parent slot child best =
-  underCall RetainFrame caller slot
-    (transitive (dominates t parent slot child) (fst (coversBoth (edgeDemand t parent slot child) best)))
-  where
-    0 dominates : (how : Transfer) -> (parent, slot, child : Nat) -> LTE child (edgeDemand how parent slot child)
-    dominates ReplaceFrame _ _ _ = reflexive
-    dominates RetainFrame parent slot child =
-      rewrite plusCommutative (parent + slot) child in lteAddRight child
-
-export
-computeMaxStackBytes : StackPlan -> StrMap Nat -> StackReport
-computeMaxStackBytes (Components tp n _ parts) frames = runST (\s => do
-  let maxFrame = foldl (\mx, (_, sz) => maxOf mx sz) 0 (smEntries frames)
-  depths <- newSTIdTable {s} n (the Nat 0)
-  peak <- newSTRef maxFrame
-  forEachST parts (\group => do
-    ifST (group.depthBound == 0)
-      (do best <- newSTRef (the Nat 0)
-          forEachST group.frames (\row => do
-            let size = row.incoming + fromMaybe 0 (smLookup row.symbol frames)
-            modifySTRef best (maxOf size)
-            forEachST row.edges (\(v, transfer) => do
-              Just downstream <- readIdTable depths v | Nothing => pure ()
-              modifySTRef best (maxOf (edgeDemand transfer size (returnSlot tp) downstream))))
-          depth <- readSTRef best
-          forEachST group.indices (\i => writeIdTable depths i depth)
-          modifySTRef peak (maxOf depth))
-      (do inGroup <- newSTBitSet n
-          forEachST group.indices (setBitST inGroup)
-          maxSelfRef <- newSTRef (the Nat 0)
-          maxOutRef <- newSTRef (the Nat 0)
-          forEachST group.frames (\row => do
-            let size = row.incoming + fromMaybe 0 (smLookup row.symbol frames)
-            modifySTRef maxSelfRef (maxOf (size + returnSlot tp))
-            forEachST row.edges (\(v, transfer) => do
-              intra <- testBitST inGroup v
-              unlessST intra $ do
-                Just downstream <- readIdTable depths v | Nothing => pure ()
-                modifySTRef maxOutRef (maxOf (edgeDemand transfer size (returnSlot tp) downstream))))
-          maxSelf <- readSTRef maxSelfRef
-          maxOut <- readSTRef maxOutRef
-          let depth = group.depthBound * maxSelf + maxOf maxSelf maxOut
-          forEachST group.indices (\i => writeIdTable depths i depth)
-          modifySTRef peak (maxOf depth)))
-  depth <- readSTRef peak
-  -- A Wasm export enters through run and exactly one generated invoke.
-  -- The application graph is independent of the export table, so bound
-  -- that one adapter by the largest reported frame.
-  let boundary = if hwBackend tp.hw == BackendWasm64
-                    then fromMaybe 0 (smLookup "run" frames) + maxFrame
-                    else returnSlot tp
-  pure (MkStackReport maxFrame (depth + boundary + tp.redZoneBytes)))
-
 -- 4. Pure `idris_rt_program_built` LLVM IR Emitter
 
 hexDigit : Nat -> Char
@@ -1100,7 +586,6 @@ builtStackPlan tp maxStackBytes maxFrameBytes =
 
 ||| Canonical LLVM 24 IR for `idris_rt_program_built` carrying the compile-time
 ||| stack bound, guard frame margin, signal stack margin, and program name.
-public export
 emitProgramBuiltIR : TargetProfile -> String -> Nat -> Nat -> String
 emitProgramBuiltIR tp rawName maxStackBytes maxFrameBytes =
   let progName   = if rawName == "" then "a.out" else rawName
@@ -1148,7 +633,6 @@ reactorFrames tc packages =
     let [Just depth, Just frame] = map parseDecNat (lines (trim text)) | _ => throwE BadReactorStack
     if depth >= frame && frame > 0 then pure (MkRustStack depth frame) else throwE BadReactorStack
 
-public export
 record DriverOptions where
   constructor MkDriverOptions
   target         : TargetProfile
@@ -1170,7 +654,6 @@ targetAttrArg : TargetProfile -> List String
 targetAttrArg tp = if tp.features == "" then [] else ["-mattr=" ++ tp.features]
 
 ||| Stage 1 (raw `opt`): `opt -O3` (or `-passes=verify` under `--no-opt`).
-public export
 optO3Args : ToolchainPaths -> TargetProfile -> Bool -> Bool -> String -> String -> List String
 optO3Args tc tp optimize emitText inPath outPath =
   [ tc.llvmDir ++ "/opt"
@@ -1187,7 +670,6 @@ optO3Args tc tp optimize emitText inPath outPath =
 ||| shard straight to `lld` with zero `clang -cc1` subprocesses and defers all
 ||| O3 optimization, cross-CGU importing, and codegen into `lld`'s single
 ||| multi-threaded ThinLTO pool.
-public export
 optThinBcArgs : ToolchainPaths -> TargetProfile -> String -> String -> List String
 optThinBcArgs tc tp inLl outObj =
   [ tc.llvmDir ++ "/opt"
@@ -1200,7 +682,6 @@ optThinBcArgs tc tp inLl outObj =
   ++ [inLl, "-o", outObj]
 
 ||| Stage 3a: Emit target assembly with `llc`.
-public export
 emitAsmArgs : ToolchainPaths -> TargetProfile -> Bool -> String -> String -> List String
 emitAsmArgs tc tp optimize inBc outAsm =
   [ tc.llvmDir ++ "/llc"
@@ -1214,7 +695,6 @@ emitAsmArgs tc tp optimize inBc outAsm =
   ++ [inBc, "-o", outAsm]
 
 ||| Stage 3b: Emit native `.o` with `-fstack-size-section`, PIE, and CPU mitigations.
-public export
 emitObjArgs : ToolchainPaths -> TargetProfile -> Bool -> String -> String -> List String
 emitObjArgs tc tp optimize inPath outObj =
   [ tc.llvmDir ++ "/clang"
@@ -1231,7 +711,6 @@ emitObjArgs tc tp optimize inPath outObj =
   ++ [inPath, "-o", outObj]
 
 ||| Stage 4: Read `.stack_sizes` section via `llvm-readobj --stack-sizes`.
-public export
 readStackSizesArgs : ToolchainPaths -> String -> List String
 readStackSizesArgs tc objPath =
   [tc.llvmDir ++ "/llvm-readobj", "--stack-sizes", objPath]
@@ -1242,7 +721,6 @@ thinLtoCachePolicy : String
 thinLtoCachePolicy = "cache_size_bytes=536870912:prune_after=86400s:prune_interval=3600s"
 
 ||| Target-specific `lld` incremental ThinLTO cache flags (Darwin Mach-O vs ELF).
-public export
 thinLtoCacheArgs : TargetProfile -> Maybe FileName -> List String
 thinLtoCacheArgs _ Nothing = []
 thinLtoCacheArgs tp (Just dir) =
@@ -1366,7 +844,6 @@ parseFrameMapSidecar txt =
 
 -- 7. IO Pipeline Execution (cleanly isolated at boundary)
 
-public export
 record DriverResult where
   constructor MkDriverResult
   outputPath  : String
@@ -1393,7 +870,6 @@ ensureDirExists dir = unless !(exists dir) $ do
 runInput : String -> (stdin : String) -> List String -> Build String
 runInput label input = MkEitherT . map (mapFst ToolFailed) . runCommand label input
 
-export
 runStep : String -> List String -> Build String
 runStep label = runInput label ""
 
@@ -1426,7 +902,6 @@ buildCguJob opts dir sh =
         then job (Invoke (optThinBcArgs tc tp ir obj) Together) []
         else job (Invoke (emitObjArgs tc tp opts.optimize ir obj) (SaveStderr (unitPath dir sh ".warn.log"))) sizes
 
-export
 putIr : File -> List String -> IO (Either FileError ())
 putIr file [] = pure (Right ())
 putIr file (chunk :: rest) = do
@@ -1646,7 +1121,7 @@ compileShards plan works opts dir = do
     (BackendWasm64, EmitLlvm, [sh]) => runSingleArtifactPipeline plan (unitIr opts dir sh) opts outPath baseTmp
     (BackendWasm64, _, [sh]) => compileWasm plan (unitIr opts dir sh) opts outPath baseTmp
     (BackendWasm64, _, _) => throwE WrongUnits
-    (_, EmitExe, _ :: _) => do
+    (BackendCpu, EmitExe, _ :: _) => do
       Just budget <- pure opts.budget | Nothing => throwE NoBudget
       let builtLl     = baseTmp ++ ".built.ll"
           builtObj    = baseTmp ++ ".built.o"
@@ -1711,7 +1186,7 @@ compileShards plan works opts dir = do
           ignore $ traceIO opts.tracer "driver.lld_link" "driver" []
                      (runStep "clang(lld)" (linkExeArgsWithLtoObj budget opts' dir Nothing cguOuts builtObj))
           MkDriverResult outPath report <$ dsym
-    (_, _, [sh]) => runSingleArtifactPipeline plan (unitIr opts dir sh) opts outPath baseTmp
+    (BackendCpu, _, [sh]) => runSingleArtifactPipeline plan (unitIr opts dir sh) opts outPath baseTmp
     _ => throwE WrongUnits
 
 -- The ISA flag lets LLVM use MTE. Process enforcement comes from the
@@ -1745,18 +1220,24 @@ taggedExecutable plan shards opts dir = do
     optional (runStep "publish dSYM" ["/bin/mv", "-f", "--", image ++ ".dSYM", dest ++ ".dSYM"])
   pure ({ outputPath := dest } result)
 
--- Intermediate files belong to this invocation. Names beside the requested
--- output can already belong to the caller, even on a failed compilation.
-export
+-- Staging consumes the very split and stack plan approved for the image.
 covering
-runStagedPipeline : {lays : LayoutTable} -> (mod : UIRModule) -> (jobs : ShardPlan mod lays) ->
-                    DriverOptions -> ((CguShard -> List String -> Build ()) -> Build ()) -> Build DriverResult
-runStagedPipeline {lays} mod jobs opts stage = do
-  plan <- liftEither =<< tracePure opts.tracer "driver.plan_stack" "driver" []
-                           (\() => planStack {lays} opts.target opts.checkedRuntime mod jobs)
+runStagedPipeline : (kind : ImageKind) -> (cg : LlvmEmitOptions) -> (image : Image src kind cg) ->
+                    Distribution cg image -> (opts : DriverOptions) ->
+                    (0 providers : rustLeaves opts.imports = Right cg.rustImports) ->
+                    (0 exact : (opts.target, opts.checkedRuntime, opts.optimize, opts.debugInfo,
+                                opts.programName, opts.budget, opts.enableLto, map (.digest) opts.imports) =
+                               (cg.target, cg.checkedRuntime, cg.optimize, cg.debugInfo,
+                                cg.programName, src.intent.tools, src.intent.thin, src.intent.providers)) ->
+                    Build DriverResult
+runStagedPipeline kind cg image work opts providers exact = do
+  let plan = stackPlan work
+      jobs = partitionPlan work
   dir <- trim <$> runStep "compiler working directory" ["mktemp", "-d"]
   result <- tryError $ do
-    stage $ \sh, ir => let path = unitIr opts dir sh in onFile (WriteScratch path) (writeIr path ir)
+    traceIO opts.tracer "llvm.emit_write_shards" "llvm" [("cgus", show (length (codeUnits jobs)))] $
+      consumeLlvmShards kind cg image work $ \sh, ir =>
+        let path = unitIr opts dir sh in onFile (WriteScratch path) (writeIr path ir)
     if opts.emit == EmitExe && isTaggedMacTarget opts.target.targetId
        then taggedExecutable plan (codeUnits jobs) opts dir
        else compileShards plan (codeUnits jobs) opts dir
@@ -1768,3 +1249,250 @@ runStagedPipeline {lays} mod jobs opts stage = do
       Right names <- listDir sub | Left _ => pure ()
       traverse_ (\f => ignore (removeFile (sub ++ "/" ++ f))) names
       removeDir sub
+
+%default covering
+
+||| The one place where a failed build is told to the user.
+export
+runBuild : Build a -> IO a
+runBuild build = runEitherT build >>= either stop pure
+  where
+    stop : CompileError -> IO a
+    stop (MiddleEnd (ErrRefusal d)) = ignore (fPutStrLn stderr (formatDiag d)) >> exitWith (ExitFailure 3)
+    stop e = ignore (fPutStrLn stderr ("idris-llvm: error: " ++ show e)) >> exitWith (ExitFailure 1)
+
+readBufBytes : Buffer -> Int -> List Bits8 -> IO (List Bits8)
+readBufBytes buf i acc =
+  if i < 0 then pure acc
+  else do
+    b <- getBits8 buf i
+    readBufBytes buf (i - 1) (b :: acc)
+
+readBinaryFile : String -> Build (List Bits8)
+readBinaryFile path = do
+  buf <- onFile (OpenRequest path) (createBufferFromFile path)
+  sz <- rawSize buf
+  liftIO (readBufBytes buf (sz - 1) [])
+
+export
+targetProduct : TargetProfile -> SourceProduct
+targetProduct tp = case hwBackend tp.hw of
+  BackendWasm64 => PublicLibrary
+  _             => MainProgram
+
+findRepoRootFrom : Nat -> String -> IO (Maybe FileName)
+findRepoRootFrom Z _ = pure Nothing
+findRepoRootFrom (S k) dir =
+  if !(exists (dir ++ "/.toolchain/llvm/bin/clang")) then pure (fileName dir) else case parentDir dir of
+    Nothing => pure Nothing
+    Just up => if up.text == dir then pure Nothing else findRepoRootFrom k up.text
+
+discoverRoot : IO String
+discoverRoot = do
+  Nothing <- (>>= fileName) <$> getEnv "IDRIS_LLVM_ROOT" | Just root => pure root.text
+  Just cwd <- currentDir | Nothing => pure "."
+  Nothing <- findRepoRootFrom 16 cwd | Just root => pure root.text
+  Just exeDir <- (\args => head' args >>= parentDir) <$> getArgs | Nothing => pure cwd
+  maybe cwd (.text) <$> findRepoRootFrom 16 exeDir.text
+
+discoverRuntimeDir : String -> IO String
+discoverRuntimeDir root = do
+  Nothing <- (>>= fileName) <$> getEnv "IDRIS_LLVM_RUNTIME_DIR" | Just dir => pure dir.text
+  let devDir = root ++ "/build/dev/runtime"
+      relDir = root ++ "/build/release/runtime"
+  True <- pure (not !(complete devDir)) | False => pure devDir
+  pure (if !(complete relDir) then relDir else devDir)
+  where
+    complete : String -> IO Bool
+    complete dir = do
+      True <- exists (dir ++ "/libidris_rt.a") | False => pure False
+      exists (dir ++ "/idris_rt.thin.o")
+
+discoverToolchain : IO ToolchainPaths
+discoverToolchain = do
+  root  <- discoverRoot
+  rtDir <- discoverRuntimeDir root
+  let gmp = root ++ "/.toolchain/sysroot/usr/lib/libgmp.a"
+  hasGmp <- exists gmp
+  pure (MkToolchainPaths (root ++ "/.toolchain/llvm/bin") rtDir (if hasGmp then fileName gmp else Nothing))
+
+-- Output sent to stdout must not borrow a filename beside the input. Two
+-- compilers can read the same module, including from a read-only directory.
+stdoutTemp : Build String
+stdoutTemp = trim <$> runStep "temporary output" ["mktemp"]
+
+writeTextOrStdout : String -> String -> Build ()
+writeTextOrStdout path content =
+  if path == "" || path == "-" then putStr content else onFile (WriteOutput path) (writeFile path content)
+
+resolveRuntimeTarget : ToolchainPaths -> TargetSpec -> Build TargetProfile
+resolveRuntimeTarget tc SpecHost = do
+  let path = tc.runtimeDir ++ "/rust-target"
+  txt <- trim <$> onFile (ReadHostTarget path) (readFile path)
+  maybe (throwE (UnknownHost path txt)) (pure . targetProfileFor) (parseRuntimeHostTarget txt)
+resolveRuntimeTarget _ (SpecConcrete tid) = pure (targetProfileFor tid)
+
+export
+runQuery : QueryKind -> TargetSpec -> Build ()
+runQuery QueryHelp _ = putStr usageText
+runQuery query spec = do
+  tc <- liftIO discoverToolchain
+  tp <- resolveRuntimeTarget tc spec
+  case query of
+    QueryHelp => putStr usageText
+    QueryCpuFlags => putStrLn (cpuFlagsForTarget tp)
+    QueryTargetTriple => putStrLn (targetTriple tp.targetId)
+    QueryLinkFlags request => do
+      flags <- liftEither (linkFlagsForTarget tp request)
+      putStrLn (flags ++ if hwBackend tp.hw == BackendWasm64 then "" else maybe "" ((" " ++) . (.text)) tc.gmpArchive)
+
+trimTrailingSlashes : String -> String
+trimTrailingSlashes s =
+  let cs = reverse (dropWhile (== '/') (reverse (unpack s)))
+  in case cs of
+       [] => "/"
+       _  => pack cs
+
+resolveLtoCacheDir : LtoCachePolicy -> Build (Maybe FileName)
+resolveLtoCacheDir LtoCacheDisabled = pure Nothing
+resolveLtoCacheDir (LtoCacheDir dir) = pure (fileName (trimTrailingSlashes (trim dir.text)))
+resolveLtoCacheDir LtoCacheDefault = do
+  base <- maybe "/tmp" (trimTrailingSlashes . trim . (.text)) . (>>= fileName) <$> getEnv "TMPDIR"
+  pure (fileName (base ++ "/idris-llvm-lto-cache"))
+
+-- One verification covers the ordered providers. The binding key belongs
+-- to the compiler cache, never to a public name or a saved graph.
+public export
+record NativeBindings where
+  constructor MkNativeBindings
+  sourceKey : String
+  providers : List RustPackage
+  tools : ToolchainPaths
+
+loadRust : HwTarget -> ToolchainPaths -> List String -> Build NativeBindings
+loadRust hw tc paths = do
+  Just cwd <- currentDir | Nothing => throwE (NoPlace RustDirectory)
+  let dirs = map (\p => if isPrefixOf "/" p then p else cwd ++ "/" ++ p) paths
+  ids <- runStep "Rust package verification"
+    (["env", "IDRIS_LLVM_RUNTIME_DIR=" ++ tc.runtimeDir, "rust2idris", "verify",
+      "--native-bindings", show (hwPageBytes hw)] ++ dirs)
+  let (key :: digests) = words ids | [] => throwE BadRustReceipt
+  unless (length key == 64 && all isHexDigit (unpack key) && length dirs == length digests) $
+    throwE BadRustReceipt
+  providers <- traverse load (zip dirs digests)
+  pure (MkNativeBindings key providers tc)
+  where
+    load : (String, String) -> Build RustPackage
+    load (dir, digest) = do
+      bs <- readBinaryFile (dir ++ "/native/imports.r2i")
+      pkg <- liftEither (mapFst BadRustPackage (decodeRustPackage hw dir bs))
+      unless (pkg.digest == digest) (throwE (RustChanged dir))
+      pure pkg
+
+export
+data BuildInputs : Type where
+  Admitted : (tp : TargetProfile) -> (leaves : RustRegistry) -> (bindings : Maybe NativeBindings) ->
+             Maybe ProcessBudget -> (0 exact : rustLeaves (maybe [] (.providers) bindings) = Right leaves) ->
+             BuildInputs
+
+export (.profile) : BuildInputs -> TargetProfile
+(.profile) (Admitted tp _ _ _ _) = tp
+export (.leaves) : BuildInputs -> RustRegistry
+(.leaves) (Admitted _ imports _ _ _) = imports
+export (.bindings) : BuildInputs -> Maybe NativeBindings
+(.bindings) (Admitted _ _ bindings _ _) = bindings
+
+export
+execution : CompileCli -> SourceOptions -> BuildInputs -> Execution
+execution cli cfg (Admitted _ _ bindings budget _) =
+  Requested cli.cguCount budget cli.checkedRuntime cli.optimize cli.debugInfo cli.enableLto
+            cfg.rewriteRules (map (.digest) (maybe [] (.providers) bindings))
+
+bindInputs : TargetProfile -> Maybe ProcessBudget -> Maybe NativeBindings -> Build BuildInputs
+bindInputs tp budget native with (rustLeaves (maybe [] (.providers) native)) proof checked
+  _ | Left err = throwE (RustConflict err)
+  _ | Right imports = pure (Admitted tp imports native budget checked)
+
+export
+loadInputs : CompileCli -> Build BuildInputs
+loadInputs cli = do
+  budget <- traverse (MkEitherT . map (mapFst BadBudget) . admitProcessBudget) cli.toolProcesses
+  case (cli.targetSpec, cli.rustPackages) of
+    (SpecConcrete tid, []) => bindInputs (targetProfileFor tid) budget Nothing
+    (target, dirs) => do
+      tc <- liftIO discoverToolchain
+      tp <- resolveRuntimeTarget tc target
+      bindings <- if isNil dirs then pure Nothing else Just <$> loadRust tp.hw tc dirs
+      bindInputs tp budget bindings
+
+emitOptNotesOutput : OptNotesTarget -> List OptNote -> Build ()
+emitOptNotesOutput OptNotesNone _ = pure ()
+emitOptNotesOutput (OptNotesStderr _) notes = ignore (fPutStr stderr (renderOptNotesReport notes))
+emitOptNotesOutput (OptNotesFile path _) notes =
+  onFile (WriteOptNotes path) (writeFile path (renderOptNotesReport notes))
+
+managed : (backend : BackendKind) -> (kind : ImageKind) -> Either CompileError (Managed backend kind)
+managed BackendCpu ProgramImage = Right NativeImage
+managed BackendWasm64 (LibraryImage _) = Right PortableImage
+managed BackendMetal _ = Left MetalElsewhere
+managed BackendPTX _ = Left PtxElsewhere
+managed _ _ = Left WrongImage
+
+emitProgram : TimeTracer -> CompileCli -> (inputs : BuildInputs) -> (src : SourceGraph inputs.profile.hw inputs.leaves) ->
+              PipelineResult inputs.leaves inputs.profile.hw src -> Build ()
+emitProgram tracer cli (Admitted tp imports bindings _ providers) src planned = do
+  let product = src.product
+      packages = maybe [] (.providers) bindings
+      mod = emissionModule planned
+      run = src.intent
+      budget = run.tools
+  when cli.showStats $ ignore (fPutStrLn stderr (show (pipelineStats planned)))
+  when cli.dumpLayout $ ignore (fPutStr stderr (dumpLayoutTable (emissionLayouts planned)))
+  emitOptNotesOutput cli.optNotes (pipelineOptNotes planned)
+  case cli.emit of
+    EmitUir => writeTextOrStdout cli.outputPath (printModuleAscii mod)
+    EmitMetal => throwE MetalElsewhere
+    EmitPtx => throwE PtxElsewhere
+    _ => do
+      permit <- liftEither (managed (hwBackend tp.hw) product)
+      Yes same <- pure (decEq (map (.digest) packages) run.providers) | No _ => throwE BadRustReceipt
+      let isWasm = hwBackend tp.hw == BackendWasm64
+      when (cli.emit == EmitExe && not isWasm && isNothing budget) (throwE NoBudget)
+      when (cli.emit /= EmitExe && run.units /= 1) $ throwE WrongUnits
+      let wantStdout = (cli.emit == EmitLlvm || cli.emit == EmitAsm) && (cli.outputPath == "" || cli.outputPath == "-")
+          progName = if wantStdout then "a.out" else baseName cli.outputPath
+          emitOpts = MkLlvmEmitOptions tp run.checked run.improve run.debug progName imports (emissionRoles planned)
+          image = the (Image src product emitOpts) (Rendering planned Refl Refl Refl Refl permit Refl)
+      plan <- liftEither =<< tracePure tracer "llvm.partition_stack" "llvm"
+                [("fns", show (length mod.fns))] (\() => distribute src emitOpts image)
+      tc <- maybe (liftIO discoverToolchain) (pure . (.tools)) bindings
+      reactor <- reactorFrames tc packages
+      cacheDir <- resolveLtoCacheDir cli.ltoCache
+      actualOut <- if wantStdout then stdoutTemp else pure cli.outputPath
+      let drvOpts = MkDriverOptions tp cli.emit run.improve run.checked run.thin cacheDir run.debug
+                                   tracer progName actualOut tc budget packages reactor
+      result <- tryError $ runStagedPipeline product emitOpts image plan drvOpts providers (rewrite same in Refl)
+      Right res <- pure result | Left err => do
+        when wantStdout (ignore (removeFile actualOut))
+        throwE err
+      when cli.showStats $
+        ignore (fPutStr stderr (describeTargetProfile tp
+                 ++ "llvm: cpus=" ++ maybe "none" (show . budgetProcesses) budget ++ " cgu=" ++ show run.units
+                 ++ (if isWasm then "" else " " ++ show res.stackReport) ++ "\n"))
+      when wantStdout $ putStr =<< onFile ReadCopy (readFile actualOut <* removeFile actualOut)
+
+export
+runModuleTraced : TimeTracer -> CompileCli -> (inputs : BuildInputs) -> SourceGraph inputs.profile.hw inputs.leaves -> Build ()
+runModuleTraced tracer cli inputs source = do
+  let opts = optNotesConfigOf cli.optNotes
+      nFns = [("fns", show (length source.input.mod.fns))]
+  scheduled <- stage "middle.defunc_inline_arrays" nFns
+                 (\() => prepareArrays opts inputs.profile.hw inputs.leaves source)
+  rewritten <- stage "middle.rewrite_caf_str_susp" [("fns", show (length (arrayModule scheduled).fns))]
+                 (\() => rewriteArrays inputs.leaves scheduled)
+  prepared <- stage "middle.layout_perceus_reuse" [] (\() => prepareMemory source rewritten)
+  planned <- stage "middle.tail_frames_verify" [] (\() => planFrames prepared)
+  emitProgram tracer cli inputs source planned
+  where
+    stage : String -> List (String, String) -> (() -> Either PipelineError a) -> Build a
+    stage name detail run = liftEither . mapFst MiddleEnd =<< tracePure tracer name "middle" detail run

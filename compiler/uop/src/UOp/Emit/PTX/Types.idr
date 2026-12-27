@@ -117,7 +117,7 @@ data PtxFault
   | PtxStrides (RhsStorage Nat)
   | PtxWarpShape Nat Nat (Nat, RhsStorage Nat, Nat)
   | PtxTcShape Nat Nat Nat TcGen05Packing
-  | PtxEpilogue CheckedContractionKind | PtxEngine
+  | PtxEpilogue CheckedContractionKind
 
 public export
 Show PtxFault where
@@ -159,7 +159,6 @@ Show PtxFault where
   show (PtxTcShape k n ld plan) = "tcgen05 requires complete K16 panels and a 128x64 CTA with 64 columns, (K,N,ld)=" ++
     show (k,n,ld) ++ " TMEM=" ++ show plan.tmemCols ++ " (A,B,steps)=" ++ show (plan.stageBA,plan.stageBB,plan.kSteps)
   show (PtxEpilogue kind) = "PTX MMA requires a dense product without an epilogue, got " ++ show kind
-  show PtxEngine = "non-PTX matrix engine"
 
 export
 ptxArity : UOpNode -> Either PtxFault a
@@ -439,22 +438,33 @@ record PtxSharedAlloc where
   object : SharedObject
   bytes  : Nat
 
-declaredBytes : List PtxSharedAlloc -> Nat
-declaredBytes = foldl (\acc, a => acc + alignUpNat a.bytes 16) 0
+slotsFor : GpuKernelSpec p -> Either PtxFault (List PtxParamBinding)
+slotsFor spec = parseSlots (length spec.params) 0 (launchParams spec)
+  where
+    parseSlots : Nat -> Nat -> List (KernelParam, Nat) -> Either PtxFault (List PtxParamBinding)
+    parseSlots _ _ [] = Right []
+    parseSlots count i ((p, align) :: ps) = do
+      ty <- parsePtxParamTy p.ty
+      let (role, sc) = case ty of
+            PParamScalar t => (RoleScalarArg, t)
+            PParamPtr t => (if i == count then RoleImplicitOut else
+                            if isOutputParam p then RoleOutputBuffer else RoleInputBuffer, t)
+      (MkPtxParamBinding i p.name role sc align ::) <$> parseSlots count (S i) ps
 
-public export
-record PtxKernelHeader (0 p : GpuProfileId) where
-  constructor MkPtxKernelHeader
-  kernel : GpuKernelSpec p
-  params : List PtxParamBinding
+export
+data PtxParams : {0 p : GpuProfileId} -> (0 spec : GpuKernelSpec p) -> Type where
+  Parsed : {0 spec : GpuKernelSpec p} -> (slots : List PtxParamBinding) ->
+           (0 exact : slotsFor spec = Right slots) -> PtxParams spec
 
-public export
-record PtxLaunchPlan (0 p : GpuProfileId) where
-  constructor MkPtxLaunchPlan
-  header           : PtxKernelHeader p
-  sharedAllocs     : List PtxSharedAlloc
-  vectorAlignBytes : Nat
-  remainderMode    : PtxRemainderMode
+export
+bindings : {0 spec : GpuKernelSpec p} -> PtxParams spec -> List PtxParamBinding
+bindings (Parsed ps _) = ps
+
+export
+ptxParams : (spec : GpuKernelSpec p) -> Either PtxFault (PtxParams spec)
+ptxParams spec with (slotsFor spec) proof exact
+  _ | Left err = Left err
+  _ | Right ps = Right (Parsed ps exact)
 
 public export
 record PtxBindingPlan where
@@ -539,6 +549,16 @@ record PtxState where
   varMap         : SM.SortedMap UOpId PtxValue
   sharedBufs     : SS.SortedSet UOpId
   pendingJoins   : List (PendingJoin PtxValue)
+
+-- A fragment has no entry point. Only the kernel emitter joins it to
+-- the parameter bindings and resource limits of the same admitted spec.
+public export
+record PtxBody (0 p : GpuProfileId) (0 spec : GpuKernelSpec p) where
+  constructor Body
+  sharedAllocs : List PtxSharedAlloc
+  vectorAlignBytes : Nat
+  remainderMode : PtxRemainderMode
+  code : PtxState
 
 public export
 initPtxState : PtxState
@@ -798,12 +818,12 @@ emitIndexedAddrP ig bufId ixIds elSc st0 = do
       let (addr, out) = scaleAndAddAddrP baseReg idx elSc st
       pure (addr, shared, out)
 
-public export
-loadValidatedParamsP : PtxKernelHeader p -> PtxState -> Either PtxFault PtxState
-loadValidatedParamsP hdr st0 = do
-  let root = hdr.kernel.body.root
-  rr <- maybe (Left (PtxDevice (MissingRegion root))) Right (findRgnM (indexKernel hdr.kernel) root)
-  loadList rr.args hdr.params st0
+export
+loadValidatedParamsP : (spec : GpuKernelSpec p) -> PtxParams spec -> Either PtxFault PtxState
+loadValidatedParamsP spec ps = do
+  let root = spec.body.root
+  rr <- maybe (Left (PtxDevice (MissingRegion root))) Right (findRgnM (indexKernel spec) root)
+  loadList rr.args (bindings ps) initPtxState
   where
     pointer : PtxParamBinding -> PtxState -> (String, PtxState)
     pointer p st = let (r, s) = r64 st in (r, op2 "ld.param.u64" r ("[" ++ p.name ++ "]") s)
@@ -894,15 +914,15 @@ emitWarpButterflyP ac sc acc st0 = foldlM step st0 (the (List Nat) [16, 8, 4, 2,
 
 -- Charge each shared declaration once. The plan owns allocation sizes;
 -- emission cannot silently choose a different budget or opt into a larger CTA.
-validatePtxLaunchPlan : {p : GpuProfileId} -> PtxLaunchPlan p -> Either PtxFault Nat
-validatePtxLaunchPlan {p} plan = do
-  let spec = plan.header.kernel
-      bill = spec.staticBill
+export
+validatePtxBody : {p : GpuProfileId} -> (spec : GpuKernelSpec p) -> PtxParams spec -> PtxBody p spec -> Either PtxFault Nat
+validatePtxBody {p} spec params plan = do
+  let bill = spec.staticBill
       lim = gpuLimits p
       width = lim.group.subgroupWidth
       bt = bill.blockX * bill.blockY * bill.blockZ
       (gx,gy,gz) = launchGridRules spec.launch
-      slab = declaredBytes plan.sharedAllocs
+      slab = foldl (\acc, a => acc + alignUpNat a.bytes 16) 0 plan.sharedAllocs
   let Just sm = lim.sm | Nothing => Left PtxSmLimits
   unless (bill.clusterBlocks == 1 && all (\a => a.bytes > 0) plan.sharedAllocs)
      (Left (PtxCta bill.clusterBlocks))
@@ -928,44 +948,6 @@ validatePtxLaunchPlan {p} plan = do
             RemWarpLockstepMask => ax == DimX && d * (gpuLimits p).group.subgroupWidth == width
             _                   => False
       unless (d >= 1 && matches) (Left (PtxDivisor ax d))
-      let Just par = listNth sl plan.header.params | Nothing => Left (PtxDevice (MissingParam plan.header.kernel.name sl))
+      let Just par = listNth sl (bindings params) | Nothing => Left (PtxDevice (MissingParam spec.name sl))
       let (RoleScalarArg, PSInt _ _) = (par.role, par.elemDtype) | _ => Left (PtxGridType sl)
       Right ()
-
-buildPtxBindingPlan : (tier : PtxTier) -> PtxLaunchPlan (ProfPtx tier) -> Nat -> PtxBindingPlan
-buildPtxBindingPlan tier plan regCap =
-  let hdr = plan.header
-      bill = hdr.kernel.staticBill
-  in MkPtxBindingPlan tier hdr.kernel.name hdr.params
-       (launchBlockDims hdr.kernel.launch) (launchGridRules hdr.kernel.launch)
-       bill.staticSharedBytes bill.dynamicSharedBytes (bill.dynamicSharedBytes > 0)
-       bill.tmemCols plan.vectorAlignBytes plan.remainderMode regCap
-       (remModeRequiresNoFmad plan.remainderMode)
-
-renderKernel : PtxLaunchPlan p -> PtxState -> String
-renderKernel plan st =
-  let hdr = plan.header
-      (bx, by, bz) = launchBlockDims hdr.kernel.launch
-      reserve : PtxSharedAlloc -> String
-      reserve a = "  .shared .align 16 .b8 " ++ sharedName a.object ++ "[" ++ show a.bytes ++ "];\n"
-      slabs = if hdr.kernel.staticBill.dynamicSharedBytes > 0 then "" else fastConcat (map reserve plan.sharedAllocs)
-      ps = map (\p => "  .param " ++ p.ptxParamTy ++ " " ++ p.name) hdr.params
-  in ".visible .entry " ++ hdr.kernel.name ++ "(\n" ++ fmtParams ps ++ ")\n"
-     ++ ".reqntid " ++ show bx ++ ", " ++ show by ++ ", " ++ show bz ++ "\n"
-     ++ "{\n"
-     ++ regBankDecls st.regs
-     ++ slabs
-     ++ fastConcat (reverse st.bodyRev)
-     ++ "}\n"
-  where
-    fmtParams : List String -> String
-    fmtParams []        = ""
-    fmtParams [p]       = p ++ "\n"
-    fmtParams (p :: ps) = p ++ ",\n" ++ fmtParams ps
-
-export
-wrapPtxLaunchPlan : (tier : PtxTier) -> PtxLaunchPlan (ProfPtx tier) -> PtxState ->
-                    Either PtxFault (String, PtxBindingPlan)
-wrapPtxLaunchPlan tier plan st = do
-  cap <- validatePtxLaunchPlan plan
-  pure (renderKernel plan st, buildPtxBindingPlan tier plan cap)

@@ -15,7 +15,6 @@ import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Effects
-import UOp.Emit.Driver
 import UOp.ExtSym
 import UOp.Op
 import UOp.TargetProofs
@@ -128,7 +127,7 @@ targetFnAttrs : LlvmEmitOptions -> FnOptTier -> Bool -> String
 targetFnAttrs opts tier noInline =
   let cpu      = targetCpuFlag opts.target.targetId
       ft       = opts.target.features
-      isCpu    = not opts.emitNvptxIr && hwBackend opts.target.hw == BackendCpu
+      isCpu    = hwBackend opts.target.hw == BackendCpu
       -- Match `idris_rt.thin.o` (compiled with `-Zbranch-protection=bti,pac-ret`
       -- on Apple Silicon) so ThinLTO inlines runtime fast paths across modules,
       -- and preserve frame pointers on Darwin or when emitting debug unwind info.
@@ -146,8 +145,8 @@ targetFnAttrs opts tier noInline =
        , (darwinBp, "\"sign-return-address\"=\"non-leaf\" \"sign-return-address-key\"=\"a_key\"")
        , (cpu /= "", "\"target-cpu\"=\"" ++ cpu ++ "\"")
        , (ft /= "", "\"target-features\"=\"" ++ ft ++ "\"")
-       , (not opts.emitNvptxIr, "\"warn-stack-size\"=\"0\"")
-       , (not opts.emitNvptxIr && opts.target.prefer256BitVec, "\"prefer-vector-width\"=\"256\"") ]
+       , (True, "\"warn-stack-size\"=\"0\"")
+       , (opts.target.prefer256BitVec, "\"prefer-vector-width\"=\"256\"") ]
 
 ||| Opens the definition of a function, given its signature and metadata.
 ||| Only this writes a program's definitions, so LLVM reports every frame.
@@ -488,7 +487,7 @@ emitHelperFn mod name retTy retAttrs params cc tier noInline body = do
   define <- defineFn mod tier noInline []
   (dbgHdr, dbgLoc) <- attachFnDebug mod name name Nothing
   let (pStrs, argVals) = mkP 0 params
-      hdr = define ("internal " ++ (if mod.opts.emitNvptxIr then "" else "dso_local ")
+      hdr = define ("internal dso_local "
             ++ showCC mod.opts.target.hw cc ++ (if retAttrs == "" then "" else retAttrs ++ " ")
             ++ showLlvmTy retTy ++ " " ++ llvmGlobalRef name
             ++ "(" ++ fastJoinBy ", " pStrs ++ ")") dbgHdr
@@ -584,7 +583,7 @@ declRtFull mod name rt ra ps memEff noRet cold extra =
               , (extra /= "", extra) ]
       attrs = runtimeAttrs mod.opts.target ("@" ++ name)
       params = map (\(ty, a) => (ty, attrs ty a)) ps
-  in declareExtern mod (MkExternDecl name (attrs rt ra) fna rt params (not mod.opts.emitNvptxIr) CCC)
+  in declareExtern mod (MkExternDecl name (attrs rt ra) fna rt params True CCC)
 
 public export
 declRt : ModCtx s -> String -> LlvmTy -> List LlvmTy -> LlvmMemEff -> Bool -> Bool -> Bool -> ST s String

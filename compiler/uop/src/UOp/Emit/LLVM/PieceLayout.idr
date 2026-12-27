@@ -62,11 +62,11 @@ projectExit (RMInlineExit _) src dst x y = Refl
 
 -- Only the call site can discharge a frame, even for a tail-call symbol.
 export
-tailConventionsST : Bool -> UIRModule -> ST s (STSet FnId s)
-tailConventionsST isPtx m = do
+tailConventionsST : UIRModule -> ST s (STSet FnId s)
+tailConventionsST m = do
   bits <- newSTBitSet m.nextFn
   fns <- indexFnsST m
-  unlessST isPtx $ forEachST m.fns (\f => forEachST f.nodes (\n => case n.instr of
+  forEachST m.fns (\f => forEachST f.nodes (\n => case n.instr of
     InstTailCall fn => whenJustST !(lookupST fns fn) (\callee => whenST (callee.retTy == f.retTy) $ do
       setBitST bits f.fnId
       setBitST bits fn)

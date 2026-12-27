@@ -195,14 +195,14 @@ emitExpressionM ig indent nd st =
   if isEmitted st nd.nodeId then Right st else bindExpressionM ig indent nd st
 
 export
-demandM : FnGraph -> IndexedGraph -> Nat -> List UOpId -> MetalState -> Either MetalFault MetalState
-demandM fg ig indent = demandGpu MetalDevice fg ig isEmitted (bindExpressionM ig indent)
+demandM : GpuKernelSpec p -> Nat -> List UOpId -> MetalState -> Either MetalFault MetalState
+demandM spec indent = demandGpu MetalDevice spec.body (indexKernel spec) isEmitted (bindExpressionM (indexKernel spec) indent)
 
-public export
-emitStmtsSpanM : IndexedGraph -> List UOpId -> Nat ->
+export
+emitStmtsSpanM : GpuKernelSpec p -> List UOpId -> Nat ->
                  (UOpNode -> Nat -> MetalState -> Either MetalFault MetalState) ->
                  MetalState -> Either MetalFault MetalState
-emitStmtsSpanM ig stmts indent emitStmtFn st0 =
+emitStmtsSpanM spec stmts indent emitStmtFn st0 =
   foldlM (\st, sid => do
-    Just n <- pure (findNodeM ig sid) | Nothing => Left (MetalDevice (MissingStatement sid))
+    Just n <- pure (findNodeM (indexKernel spec) sid) | Nothing => Left (MetalDevice (MissingStatement sid))
     emitStmtFn n indent st) st0 stmts

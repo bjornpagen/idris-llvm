@@ -10,11 +10,16 @@ import public Array.Device.DagPlan
 import Array.Device.GpuPlan
 import Array.Device.Graph
 import Data.Bits
+import Data.DPair
 import Data.Maybe
 import Data.SortedMap as M
+import Front
 import Hash.KT128
+import Hash.KT128.Raw
 import System.Directory
 import UOp.Emit.GpuCommon
+import UOp.ExtSym
+import UOp.Request
 import UOp.Schedule.Legality
 import UOp.Schedule.Physical
 import UOp.Wire
@@ -30,8 +35,6 @@ import UOp.Arena
 import UOp.Bits
 import UOp.Op
 import UOp.Emit.LLVM.Module
-import UOp.Emit.Metal
-import UOp.Emit.PTX
 import UOp.Schedule.Contraction
 import UOp.Schedule.Spec
 import UOp.TargetProofs
@@ -42,6 +45,13 @@ import UOp.Types
 ||| Runtime rows have an i64 argument. Static rows are graph constants.
 public export
 data RowBinding = StaticRows | RuntimeRows
+
+||| Lowering supplies the exact translation of each requested kernel.
+||| This library cannot issue a source from a standalone function.
+public export
+KernelSources : Type
+KernelSources = (hw : HwTarget) -> (input : KernelSource) ->
+  Either String (Subset (SourceGraph hw UOp.ExtSym.noImports) (\src => src.input.mod = kernelModule (sourceGraph input) []))
 
 export
 arithmetic : ArithPolicy -> FpContract
@@ -234,13 +244,6 @@ denseArgs vs kernel slots = do
           (r.rows,r.cols) == dims) (Left "product view shape mismatch")
   Right args
 
-render : (p : GpuProfileId) -> GpuKernelSpec p -> Either String (String, Nat)
-render (ProfMetal tier) s = (, 0) <$> mapFst show (emitMetal [s])
-render (ProfPtx tier) s = do
-  ptx <- mapFst show (emitPTX tier [s])
-  [plan] <- pure ptx.bindingPlans | _ => Left "expected one PTX entry"
-  pure (ptx.ptxSource, plan.maxRegsPerThread)
-
 engine : MatrixEngine p -> Bits64
 engine AppleMatrix = 1
 engine Metal4CoopMatrix = 3
@@ -265,54 +268,78 @@ slot _ (BindI64 i) (param, align) = do
     (Left "GPU scalar ABI mismatch")
   pure (byte 2 <+> byte 5 <+> byte 0 <+> extent 8, word64 (cast i))
 
-encodeOp : {p : GpuProfileId} -> {0 spec : GpuKernelSpec p} -> BoundLaunch p spec ->
-           Bits8 -> Registry Port -> String -> DagKernel -> Either String (Bits64, Block, Block)
-encodeOp ready law vs name k = do
+request : ABI -> ArithPolicy -> PlanRequest p
+request (Indexed (OpProject {}) _) (RelaxedMma _) = ReqMatrixAuto
+request Dense (RelaxedMma _) = ReqMatrixAuto
+request _ _ = ReqElement
+
+Packet : Type
+Packet = (Bits64, Block, Block)
+
+-- The binding supplies the grid, arithmetic, generated code and ABI together.
+-- An empty indexed operation still contributes its checked source.
+encodeOp : {p : GpuProfileId} -> ABI -> Registry Port -> DagKernel -> GpuKernelSpec p -> Either String (Maybe Packet)
+encodeOp abi vs k spec = do
+  law <- fpCode <$> mapFst show (requireArithmetic (arithmetic k.arith) spec)
+  actual <- case abi of Dense => denseArgs vs (plannedKernel spec) k.bindings; Indexed _ xs => Right xs
+  ready <- mapFst show (bindLaunch spec actual)
   let s = boundSpec ready
-  DispatchRun x y z bx by bz <- pure (boundGrid ready) | _ => Left "empty operation in live DAG"
+  DispatchRun x y z bx by bz <- pure (boundGrid ready)
+    | DispatchEmpty => case abi of Indexed {} => Right Nothing; Dense => Left "empty operation in live DAG"
   let ps = launchParams s
-  unless (length ps == length k.bindings) (Left ("GPU argument count mismatch " ++ name))
+  unless (length ps == length k.bindings) (Left ("GPU argument count mismatch " ++ s.name))
   args <- sequence (zipWith (slot vs) k.bindings ps)
-  (source, registers) <- render p s
+  (code, registers) <- launchCode p ready
   let needs = features s
-      def = label s.name <+> codeBytes source <+> byte law <+> word64 needs
+      def = label s.name <+> code <+> byte law <+> word64 needs
           <+> label (launchModeName s.launch) <+> count32 (gpuLimits p).group.subgroupWidth
-          <+> extent s.staticBill.staticSharedBytes <+> extent s.staticBill.dynamicSharedBytes
+          <+> extent (boundBill ready).staticSharedBytes <+> extent (boundBill ready).dynamicSharedBytes
           <+> count32 registers <+> table fst args
       run = foldMap (\n => byte 1 <+> extent n) (the (List Nat) [x,y,z])
           <+> count32 bx <+> count32 by <+> count32 bz <+> foldMap snd args <+> byte 1
-  pure (needs, def, run)
+  pure (Just (needs, def, run))
 
-compile : (p : GpuProfileId) -> ABI -> Registry Port -> String -> DagKernel -> Either String (UnitImage p, Maybe Block)
-compile p abi vs name k = prepareUnit p k.kernel $ \verified => do
-  let request : PlanRequest p = case (abi,k.arith) of
-        (Indexed (OpProject {}) _, RelaxedMma _) => ReqMatrixAuto
-        (Dense, RelaxedMma _) => ReqMatrixAuto
-        _ => ReqElement
-  spec <- mapFst show (planGpuKernel p request verified)
-  law <- fpCode <$> mapFst show (requireArithmetic (arithmetic k.arith) spec)
-  args <- case abi of Dense => denseArgs vs verified k.bindings; Indexed _ xs => Right xs
-  Right ready <- pure (bindLaunch spec args) | Left e => Left (show e)
-  case (abi, boundGrid ready) of
-    (Indexed _ _,DispatchEmpty) => Right Nothing
-    _ => Just <$> encodeOp ready law vs name k
+record UnitImage (0 p : GpuProfileId) (0 abi : ABI) (0 vs : Registry Port) where
+  constructor Recorded
+  source : SourceGraph (gpuProfileTarget p) UOp.ExtSym.noImports
+  0 canonical : CanonicalCapture (gpuProfileTarget p) source
+  0 op : DagKernel
+  0 verified : VerifiedKernel
+  0 issued : (kernelTarget verified = gpuProfileTarget p, kernelInput verified = op.kernel, kernelSource verified ~=~ source)
+  0 spec : GpuKernelSpec p
+  0 selected : (plannedKernel spec = verified, plannedRequest spec = request abi op.arith)
+  packet : Maybe Packet
+  0 encoded : encodeOp abi vs op spec = Right packet
 
-record Batch (0 p : GpuProfileId) where
+compile : KernelSources -> (p : GpuProfileId) -> (abi : ABI) -> (vs : Registry Port) ->
+          DagKernel -> Either String (UnitImage p abi vs)
+compile origins p abi vs k = do
+  let hw = gpuProfileTarget p
+  Element src bound <- origins hw k.kernel
+  Element v issued <- mapFst show (verifySource hw k.kernel src bound)
+  Element spec chosen <- mapFst show (planGpuKernel p (request abi k.arith) v)
+  Because canonical <- mapFst show (captureProof hw src)
+  Element packet exact <- completed (encodeOp abi vs k spec)
+  pure (Recorded src canonical k v issued spec chosen packet exact)
+  where
+    completed : (r : Either String a) -> Either String (Subset a (\answer => r = Right answer))
+    completed (Left err) = Left err
+    completed (Right answer) = Right (Element answer Refl)
+
+record Batch (0 p : GpuProfileId) (0 abi : ABI) (0 vs : Registry Port) where
   constructor Acc
   next : Nat
-  programs : List (UnitImage p)
+  programs : List (UnitImage p abi vs)
   calls : List Block
 
 -- Only an invocation's identity and predecessors vary between uses.
 -- The first binding survives intervening local declarations unchanged.
-assemble : (p : GpuProfileId) -> ABI -> Registry Port -> Registry String -> Batch p -> Series -> Either String (Batch p)
-assemble p abi vs ids acc (Begin (Run name deps k) rest) = do
+assemble : KernelSources -> (p : GpuProfileId) -> (abi : ABI) -> (vs : Registry Port) ->
+           Registry String -> Batch p abi vs -> Series -> Either String (Batch p abi vs)
+assemble origins p abi vs ids acc (Begin (Run name deps k) rest) = do
   emit <- site name deps
-  (unit, Just run) <- compile p abi vs name k
-    | (empty, Nothing) => case M.toList ids of
-        [_] => Right (Acc 0 [empty] [])
-        _ => Left "empty dispatch in GPU series"
-  foldlM (later run) (add acc unit run emit) rest
+  (start, Just run) <- add acc emit k | (empty, Nothing) => Right empty
+  foldlM (later run) start rest
   where
     earlier : Nat -> List Nat -> Bool
     earlier _ [] = True
@@ -327,20 +354,31 @@ assemble p abi vs ids acc (Begin (Run name deps k) rest) = do
       let mode : Bits8 = case abi of Dense => 2; Indexed _ _ => 1
       pure (\j => label key <+> count32 j <+> byte mode <+> table count32 parents)
 
-    add : Batch p -> UnitImage p -> Block -> (Nat -> Block) -> Batch p
-    add (Acc n ops calls) unit run emit = Acc (S n) (unit :: ops) ((emit n <+> run) :: calls)
+    add : Batch p abi vs -> (Nat -> Block) -> DagKernel -> Either String (Batch p abi vs, Maybe Block)
+    add (Acc n ops calls) emit body = do
+      unit <- compile origins p abi vs body
+      Just (_, _, run) <- pure unit.packet
+        | Nothing => case M.toList ids of
+            [_] => Right (Acc 0 [unit] [], Nothing)
+            _ => Left "empty dispatch in GPU series"
+      pure (Acc (S n) (unit :: ops) ((emit n <+> run) :: calls), Just run)
 
-    later : Block -> Batch p -> Dispatch Later -> Either String (Batch p)
+    later : Block -> Batch p abi vs -> Dispatch Later -> Either String (Batch p abi vs)
     later first b (Run key names action) = do
       emit <- site key names
       case action of
         RepeatFirst => pure ({calls $= ((emit acc.next <+> first) ::)} b)
-        Local body => do
-          (unit, Just run) <- compile p abi vs key body | (_, Nothing) => Left "empty dispatch in GPU series"
-          pure (add b unit run emit)
+        Local body => fst <$> add b emit body
 
 Image : Type
 Image = (Buffer, Digest)
+
+publish : String -> Image -> IO (Either String ())
+publish dir (buf,key) = do
+  Right () <- writeBufferToFile (dir ++ "/plan.gpup") buf !(rawSize buf)
+    | Left _ => pure (Left "cannot write plan.gpup")
+  putStrLn ("GPUP " ++ toHex key)
+  pure (Right ())
 
 uses : M.SortedMap String Bits8 -> Series -> M.SortedMap String Bits8
 uses used (Begin first rest) = foldl later (foldl mark used first.action.bindings) rest where
@@ -348,16 +386,21 @@ uses used (Begin first rest) = foldl later (foldl mark used first.action.binding
   later m (Run _ _ RepeatFirst) = m
   later m (Run _ _ (Local k)) = foldl mark m k.bindings
 
-prepare : (p : GpuProfileId) -> ABI -> List DagAlloc -> List DagView -> List Series ->
-          Either String (Nat, IO (Either String (Block -> IO (Either String Image))))
-prepare p abi allocs views kernels = do
+Writer : Type
+Writer = String -> WeightSet -> IO (Either String (String,Image))
+
+-- Project code and requests from one ordered set of admitted units. The
+-- resulting writer can only rebind the weight image of these allocations.
+prepare : KernelSources -> (p : GpuProfileId) -> ABI -> List DagAlloc -> List DagView -> List Series ->
+          Either String (Nat, IO (Either String Writer))
+prepare origins p abi allocs views kernels = do
   owners <- keysFor (.id) allocs
   ports <- traverse (port owners) (numbered views)
   vs <- keysFor (\x => x.view.id) ports
   ks <- keysFor id (concatMap (\s => s.first.id :: map (.id) s.rest) kernels)
   let outputs = filter (\x => x.alloc.role == CallerOutput) ports
   layouts <- traverse (viewBlock (foldl uses M.empty kernels)) ports
-  batch <- foldlM (assemble p abi vs ks) (Acc 0 [] []) kernels
+  batch <- foldlM (assemble origins p abi vs ks) (Acc 0 [] []) kernels
   when (null outputs || (null batch.calls && any (\x => x.alloc.bytes /= 0) outputs))
     (Left "no producer for GPU output")
   let checks = case (abi, batch.calls) of
@@ -366,19 +409,33 @@ prepare p abi allocs views kernels = do
         _ => count32 0
       runs = count32 0 <+> table id (reverse batch.calls)
       results = table (\x => count32 x.ordinal <+> byte 1) outputs <+> checks
-  pure (length batch.calls, linkProgram p (reverse batch.programs) (table id layouts) runs results)
-
-issue : (Block -> IO (Either String Image)) -> List DagAlloc -> String ->
-        WeightSet -> IO (Either String (String,Image))
-issue write physical path w = do
-  weights <- if any (\a => case a.backing of BackSafetensors _ _ => True; _ => False) physical
-                then Just <$> weightsFile w.outDir w.safetensorsPath
-                else pure Nothing
-  let Right storageRows = traverse (storage path weights) physical
-        | Left err => pure (Left err)
-  Right artifact <- write (label w.planName <+> table id storageRows)
-    | Left err => pure (Left err)
-  pure (Right (w.outDir,artifact))
+      units = reverse batch.programs
+      defs = mapMaybe (.packet) units
+      flags = foldl (\a,d => a .|. fst d) 0 defs
+      code : Vect 4 Block = [table id layouts, table (fst . snd) defs, runs, results]
+      physical = case (abi, batch.calls) of
+        (Indexed {}, []) => map ({backing := BackZero}) allocs
+        _ => allocs
+      weighted = any (\a => case a.backing of BackSafetensors _ _ => True; _ => False) physical
+  pure (length batch.calls, do
+    Right (req,build) <- receipts (gpuProfileTarget p) (map (\u => Element u.source u.canonical) units)
+      | Left err => pure (Left err)
+    pure $ Right $ \path,w => do
+      weights <- if weighted then Just <$> weightsFile w.outDir w.safetensorsPath else pure Nothing
+      let Right rows = traverse (storage path weights) physical | Left err => pure (Left err)
+      let sections = (label w.planName <+> table id rows) :: code
+          payload = foldMap id sections
+          header = word64 0x0000000250555047 <+> size 176 payload
+              <+> foldMap (size 0) sections <+> byte (gpuTargetCode p) <+> byte (gpuProfileCode p)
+              <+> byte (gpuLanguageCode p) <+> byte 0 <+> count32 (cast wireVersion)
+              <+> word64 flags <+> word64 1 <+> digest req <+> digest build
+      Right buf <- materialize (header <+> foldMap byte (Data.List.replicate 32 0) <+> payload)
+        | Left e => pure (Left e)
+      Just first <- slice buf 0 144 | Nothing => pure (Left "short header")
+      Just rest <- slice buf 176 (!(rawSize buf) - 176) | Nothing => pure (Left "short payload")
+      key <- hashRawSlices [first,rest]
+      True <- writeDigest buf 144 key | False => pure (Left "short plan")
+      pure (Right (w.outDir,(buf,key))))
 
 writePlans : List (String, Image) -> IO (Either String ())
 writePlans [] = pure (Right ())
@@ -401,8 +458,8 @@ distinctTargets what (x :: xs) =
 
 ||| Validate every weight binding and seal every plan before publication.
 export
-emitWeightSets : DagPlan -> WeightSet -> List WeightSet -> IO (Either String (Nat, Nat))
-emitWeightSets plan first more = do
+emitWeightSets : KernelSources -> DagPlan -> WeightSet -> List WeightSet -> IO (Either String (Nat, Nat))
+emitWeightSets origins plan first more = do
   let targets = first :: more
       profile = ProfMetal plan.tier
       valid = \s => s /= "" && not (elem '\0' (unpack s))
@@ -410,9 +467,9 @@ emitWeightSets plan first more = do
       | False => pure (Left "incomplete plan destinations")
   let Right () = distinctTargets "name" (map (.planName) targets) | Left err => pure (Left err)
   let Right () = distinctTargets "directory" (map (.outDir) targets) | Left err => pure (Left err)
-  let Right (count,link) = prepare profile Dense plan.allocs plan.views plan.kernels | Left err => pure (Left err)
+  let Right (count,link) = prepare origins profile Dense plan.allocs plan.views plan.kernels | Left err => pure (Left err)
   Right write <- link | Left err => pure (Left err)
-  Right plans <- sequence <$> traverse (issue write plan.allocs first.safetensorsPath) targets
+  Right plans <- sequence <$> traverse (write first.safetensorsPath) targets
     | Left err => pure (Left err)
   Right () <- writePlans plans | Left err => pure (Left err)
   pure (Right (count, length plans))
@@ -430,17 +487,16 @@ arrayView : TensorBindingDesc -> DagView
 arrayView b = MkDagView b.slotName (rootId b) b.dtype b.rows b.cols b.rowStride b.colStride
                          (b.offset * dtypeBytes b.dtype) (b.orientation == Transposed)
 
-indexed : GpuProfileId -> ExecutionPlanDesc -> List Nat -> List LaunchArg -> KernelSource -> List Input ->
+indexed : KernelSources -> GpuProfileId -> ExecutionPlanDesc -> List Nat -> List LaunchArg -> KernelSource -> List Input ->
           IO (Either String (Image, List Input))
-indexed profile p args bindings graph sources = do
+indexed origins profile p args bindings graph sources = do
   let allocs = nubBy (\a,b => a.id == b.id) (map arrayAllocation p.bindings)
       slots = map (\b => BindBuf b.slotName (if b.placement == CallerOutput then AccWrite else AccRead)) p.bindings
       op = MkDagKernel graph p.arithPolicy (slots ++ map (BindI64 . cast) args)
       abi = Indexed p.opKind bindings
-  let Right (count,link) = prepare profile abi allocs (map arrayView p.bindings) [Begin (Run p.planName [] op) []] | Left err => pure (Left err)
+  let Right (count,link) = prepare origins profile abi allocs (map arrayView p.bindings) [Begin (Run p.planName [] op) []] | Left err => pure (Left err)
   Right write <- link | Left err => pure (Left err)
-  let physical = if count == 0 then map ({backing := BackZero}) allocs else allocs
-  Right (_,image) <- issue write physical "" (MkWeightSet "" p.planName "") | Left err => pure (Left err)
+  Right (_,image) <- write "" (MkWeightSet "" p.planName "") | Left err => pure (Left err)
   pure (Right (image, if count == 0 then [] else sources))
 
 arguments : ExecutionPlanDesc -> List Input -> List Nat -> Either Refusal (List LaunchArg)
@@ -513,8 +569,8 @@ writeText path str = do
 
 ||| Verify one launch and emit its executable and backing storage.
 export
-compileArray : String -> DeviceTarget -> RowBinding -> ArrayCall -> IO (Either Refusal ())
-compileArray dir target mode call = do
+compileArray : KernelSources -> String -> DeviceTarget -> RowBinding -> ArrayCall -> IO (Either Refusal ())
+compileArray origins dir target mode call = do
   let (p, sources) = describe target call
       (rows, literal, results) = case p.opKind of
         OpProject m _ _ seed => (m, seed, RawRows)
@@ -540,12 +596,15 @@ compileArray dir target mode call = do
   let Right bindings = arguments p sources args | Left err => pure (Left err)
   case p.target of
     TargetGpu profile => do
-      Right (image,required) <- indexed profile p args bindings kernel sources | Left err => pure (compiled (Left err))
+      Right (image,required) <- indexed origins profile p args bindings kernel sources | Left err => pure (compiled (Left err))
       Right _ <- sequence <$> traverse (writeInput scratch dir) required | Left err => pure (Left err)
       compiled <$> publish dir image
     TargetCpuNative => do
       let host = resolveHost SpecHost
-      let Right ir = verifySource (targetHardware host) kernel >>= flip emitArrayModule bindings
+      let Right (Element src bound) = origins (targetHardware host) kernel | Left err => pure (compiled (Left err))
+      let Right (Element verified _) = verifySource (targetHardware host) kernel src bound
+            | Left err => pure (compiled (Left (show err)))
+      let Right ir = emitArrayModule verified bindings
             | Left err => pure (compiled (Left (show err)))
       Right _ <- sequence <$> traverse (writeInput scratch dir) sources | Left err => pure (Left err)
       Right () <- writeText (dir ++ "/kernel.ll") ir | Left err => pure (Left err)

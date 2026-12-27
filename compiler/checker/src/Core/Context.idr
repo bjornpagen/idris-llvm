@@ -49,17 +49,17 @@ import System.File.Error
 
 %default total
 
-||| What decoding an entry leaves behind: the definition decoded, at the
-||| entry of the table it was read from, so it is decoded once; or nothing,
-||| for an entry some of whose names are not yet resolved, or one no entry
-||| of the table holds.
+||| Cache a read only at its original position, or by full name on a private walk.
 public export
-data KeptEntry = KeepsDecodedAt Int | KeepsCoded
+data KeptEntry = KeepsDecodedAt Int | KeepsPrivate | KeepsCoded
 
--- Implemented later, once we can convert to and from full names
--- Defined in Core.TTC
+-- Defined in Core.TTC after name resolution.
+export total
+readBinding : Context -> KeptEntry -> ContextEntry -> Core (Either GlobalDef LoadedDef)
+
 export total
 decode : Context -> KeptEntry -> ContextEntry -> Core GlobalDef
+decode gam kept entry = either id snd <$> readBinding gam kept entry
 
 initSize : Int
 initSize = 10000
@@ -204,7 +204,7 @@ addCtxt n val ctxt
               when (maybe True completedTwice old) $
                 throw (AlreadyDefined (location val) (fullname val))
               coreLift (modifyIORef ctxt.unimported { apart := Nothing })
-         addEntry n (Decoded val) ctxt
+         addEntry n (Decoded (Left val)) ctxt
   where
     others : List ModuleIdent
     others = case userNameRoot (fullname val) of
@@ -218,18 +218,14 @@ addCtxt n val ctxt
 
 -- The definition an entry at a position holds, where the scope shows it.
 shownAt : LookupScope -> Int -> Context -> ContextEntry -> Core (Maybe GlobalDef)
-shownAt scope idx ctxt (Decoded def) = pure (returnDef scope def)
 shownAt scope idx ctxt entry = returnDef scope <$> decode ctxt (KeepsDecodedAt idx) entry
 
 -- The definition at a position, of those `scope` shows, so that a caller
 -- overrides `lookupReturns` without copying the context.
 lookupCtxtExactByIdWith : LookupScope -> Int -> Context -> Core (Maybe GlobalDef)
 lookupCtxtExactByIdWith scope idx ctxt
-    = case lookup idx (staging ctxt) of
-           Just entry => shownAt scope idx ctxt entry
-           Nothing => do Just (HoldsEntry entry) <- slotAt ctxt idx
-                           | _ => pure Nothing
-                         shownAt scope idx ctxt entry
+    = do Just entry <- entryById idx ctxt | Nothing => pure Nothing
+         shownAt scope idx ctxt entry
 
 export
 lookupCtxtExactById : Int -> Context -> Core (Maybe GlobalDef)
@@ -240,20 +236,14 @@ lookupCtxtExactById idx ctxt = lookupCtxtExactByIdWith (lookupReturns ctxt) idx 
 export
 lookupContextEntry : Name -> Context -> Core (Maybe (Int, ContextEntry))
 lookupContextEntry n ctxt
-    = do Just idx <- pure (getNameID n ctxt)
-              | Nothing => pure Nothing
-         Just entry <- entryById idx ctxt
-              | Nothing => pure Nothing
-         pure (Just (idx, entry))
+    = do Just idx <- pure (getNameID n ctxt) | Nothing => pure Nothing
+         map (idx,) <$> entryById idx ctxt
 
 export
 lookupCtxtExactI : Name -> Context -> Core (Maybe (Int, GlobalDef))
 lookupCtxtExactI n ctxt
-    = do Just idx <- pure (getNameID n ctxt)
-              | Nothing => pure Nothing
-         Just def <- lookupCtxtExactById idx ctxt
-              | Nothing => pure Nothing
-         pure (Just (idx, def))
+    = do Just idx <- pure (getNameID n ctxt) | Nothing => pure Nothing
+         map (idx,) <$> lookupCtxtExactById idx ctxt
 
 -- A full name the context does not resolve may be a definition of a module
 -- the context reaches without importing it (`Unimported`): the first lookup
@@ -262,42 +252,53 @@ lookupCtxtExactI n ctxt
 -- reaches its imports, which may hold the name in turn; each namespace that
 -- encloses the name is walked at most once, so there are as many rounds as
 -- such namespaces, the first of them the name's own.
-lookupUnimportedWith : LookupScope -> Name -> Context -> Core (Maybe GlobalDef)
-lookupUnimportedWith scope n@(NS ns _) ctxt = rounds (allParents ns)
+lookupUnimported : Name -> Context -> Core (Maybe ContextEntry)
+lookupUnimported n@(NS ns _) ctxt = rounds (allParents ns)
   where
-    judged : GlobalDef -> GlobalDef
-    judged def = maybe def (\tot => { totality->isTerminating := tot } def)
-                       (lookup n (reachedVerdicts ctxt))
-
-    found : Unimported -> Core (Maybe GlobalDef)
-    found u = case unimportedEntry n u of
-      Nothing => pure Nothing
-      Just (Decoded def) => pure (returnDef scope (judged def))
-      Just entry =>
-        do def <- decode ctxt KeepsCoded entry
-           coreLift (modifyIORef ctxt.unimported (decodedUnimported n def))
-           pure (returnDef scope (judged def))
-
-    rounds : List Namespace -> Core (Maybe GlobalDef)
-    rounds [] = found !(coreLift (readIORef ctxt.unimported))
+    rounds : List Namespace -> Core (Maybe ContextEntry)
+    rounds [] = unimportedEntry n <$> coreLift (readIORef ctxt.unimported)
     rounds (_ :: more)
         = do u <- coreLift (readIORef ctxt.unimported)
-             Nothing <- found u
-               | Just def => pure (Just def)
+             let Nothing = unimportedEntry n u | Just entry => pure (Just entry)
              let Just (walk, u') = takeUnwalked ns u
                    | Nothing => pure Nothing
              coreLift (writeIORef ctxt.unimported u')
              walked <- coreLift walk
              coreLift (modifyIORef ctxt.unimported (applyWalked walked))
              rounds more
-lookupUnimportedWith _ _ _ = pure Nothing
+lookupUnimported _ _ = pure Nothing
+
+-- Only a lookup in this context can issue a binding for it.
+export
+data FileBinding : (0 ctx : Context) -> Type where
+  HeldHere : LoadedDef -> FileBinding ctx
+
+export
+fileEntry : FileBinding ctx -> LoadedDef
+fileEntry (HeldHere entry) = entry
+
+export
+lookupBinding : Name -> (ctx : Context) -> Core (Maybe (Either GlobalDef (FileBinding ctx)))
+lookupBinding n ctx = do
+  Just entry <- (case getNameID n ctx of
+    Just i => entryById i ctx >>= traverseOpt (readBinding ctx (KeepsDecodedAt i))
+    Nothing => lookupUnimported n ctx >>= traverseOpt (readBinding ctx KeepsPrivate))
+    | Nothing => pure Nothing
+  let actual = (either id snd entry).fullname
+      matches = case n of
+        Resolved i => NameMap.lookup actual ctx.resolvedAs == Just i
+        _ => actual == n
+  pure (if matches then Just (map HeldHere entry) else Nothing)
 
 export
 lookupCtxtExactWith : LookupScope -> Name -> Context -> Core (Maybe GlobalDef)
 lookupCtxtExactWith scope n ctxt
     = case getNameID n ctxt of
            Just idx => lookupCtxtExactByIdWith scope idx ctxt
-           Nothing => lookupUnimportedWith scope n ctxt
+           Nothing => do Just entry <- lookupUnimported n ctxt | Nothing => pure Nothing
+                         def <- decode ctxt KeepsPrivate entry
+                         pure $ returnDef scope (maybe def (\tot => { totality->isTerminating := tot } def)
+                                                          (lookup n ctxt.reachedVerdicts))
 
 export
 lookupCtxtExact : Name -> Context -> Core (Maybe GlobalDef)
@@ -489,7 +490,7 @@ definedName gam i
     = do Just entry <- entryById i gam
               | Nothing => pure Nothing
          case (entry, lookupReturns gam) of
-              (Coded _ n _ _, ReturnsEvery) => pure (Just n)
+              (Coded _ _ n _ _, ReturnsEvery) => pure (Just n)
               (_, scope) => map fullname <$> shownAt scope i gam entry
 
 export
@@ -1194,7 +1195,7 @@ moduleNumber files m
     = do t <- get Files @{files}
          case lookup m t.numbers of
               Just n => pure n
-              Nothing => do let n = MkModuleNumber t.next
+              Nothing => do let n = MkModuleNumber t.next m
                             put Files @{files} ({ numbers $= insert m n, next $= (+ 1) } t)
                             pure n
 
@@ -1469,7 +1470,7 @@ definitionOf fc n
 -- What is recorded of a definition there is: it defines nothing, so it is
 -- written past the check of a new one (`addCtxt`).
 changeDef : {auto c : Ref Ctxt Defs} -> FC -> Name -> (GlobalDef -> GlobalDef) -> Core ()
-changeDef fc n change = ignore $ writeEntry n (Decoded (change !(definitionOf fc n)))
+changeDef fc n change = ignore $ writeEntry n (Decoded (Left (change !(definitionOf fc n))))
 
 export
 updateTy : {auto c : Ref Ctxt Defs} ->

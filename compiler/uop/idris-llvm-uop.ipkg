@@ -33,7 +33,7 @@ modules
   , UOp.Contract
   , UOp.Rust
   , UOp.Codec
-  , UOp.Request
+  , Front, UOp.Request
   , UOp.Decide
   , UOp.DecideTest
   , UOp.Check
@@ -59,7 +59,6 @@ modules
   , UOp.Pass.STDbm
   , UOp.Pass.OptNotes
   , UOp.Pass.Layout
-  , UOp.Pass.ProfileHints
   , UOp.Pass.DefuncTypes
   , UOp.Pass.DefuncGraph
   , UOp.Pass.DefuncLift
@@ -126,6 +125,7 @@ modules
   , UOp.Emit.Error
   , UOp.Emit.LLVM.Shard
   , UOp.Emit.TimeTrace
+  , UOp.Emit.Stack
   , UOp.Emit.Driver
   , UOp.Emit.LLVM.Types
   , UOp.Emit.LLVM.Constants

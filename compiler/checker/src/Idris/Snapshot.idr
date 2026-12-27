@@ -116,57 +116,58 @@ record PlannedMod where
   modImports  : List Import
   fromOverlay : Bool
 
--- The module number addresses this particular reload. Its name and checked
--- image survive a different numbering on another host.
-Producer : Type
-Producer = (ModuleIdent, CheckedTTC TTCHead ModuleFile)
+-- Session positions cannot identify a file across reloads.
+Images : Type
+Images = SortedMap (ModuleIdent, Digest) (CheckedTTC TTCHead ModuleFile)
 
 export
-data CheckedWorld = FromRoot ModuleIdent Context (IntMap Producer)
+data CheckedWorld : Type where
+  FromRoot : (root : ModuleIdent) -> Context -> (images : Images) ->
+             (0 included : (key : Digest ** file : CheckedTTC TTCHead ModuleFile **
+                            SortedMap.lookup (root, key) images = Just file)) -> CheckedWorld
 
 export total
 worldRoot : CheckedWorld -> ModuleIdent
-worldRoot (FromRoot name _ _) = name
+worldRoot (FromRoot name _ _ _) = name
 
 export total
 worldInputs : CheckedWorld -> List (String, Digest)
-worldInputs (FromRoot _ _ images) = sort (map (\(m, file) => (show m, (ttcHead file).headKey)) (IntMap.values images))
+worldInputs (FromRoot _ _ images _) = sort (map (\(m, key) => (show m, key)) (SortedMap.keys images))
 
 export
 data Declaration : (0 world : CheckedWorld) -> (0 def : GlobalDef) -> Type where
-  OwnedBy : {0 i : Int} -> (source : Producer) -> (0 member : IntMap.lookup i images = Just source) ->
-            (def : GlobalDef) -> Declaration (FromRoot root ctx images) def
+  OwnedBy : (binding : FileBinding ctx) -> (0 member : SortedMap.lookup (fst (fileEntry binding)) images = Just file) ->
+            Declaration (FromRoot root ctx images included) (snd (fileEntry binding))
 
 export total
 producerModule : Declaration world def -> ModuleIdent
-producerModule (OwnedBy (m, _) _ _) = m
+producerModule (OwnedBy b _) = fst (fst (fileEntry b))
 
 export total
 producerKey : Declaration world def -> Digest
-producerKey (OwnedBy (_, file) _ _) = (ttcHead file).headKey
+producerKey (OwnedBy b _) = snd (fst (fileEntry b))
 
 export total
 declarationName : Declaration world def -> Name
-declarationName (OwnedBy _ _ def) = def.fullname
+declarationName (OwnedBy b _) = (snd (fileEntry b)).fullname
 
 -- Only the checker installs primitives without a file. A decoded import
 -- keeps the module of its coded slot, including private and erased imports.
 export total
 resolveBinding : (w : CheckedWorld) -> Name ->
                  Core (Maybe (Either (arity : Nat ** PrimFn arity) (d : GlobalDef ** Declaration w d)))
-resolveBinding (FromRoot root ctx images) name = do
-  Just (idx, entry) <- lookupContextEntry name ctx | Nothing => pure Nothing
+resolveBinding (FromRoot root ctx images included) name = do
+  Just entry <- lookupBinding name ctx | Nothing => pure Nothing
   case entry of
-    Decoded d => case d.definition of
+    Left d => case d.definition of
       Builtin {arity} op => pure (Just (Left (arity ** op)))
       _ => pure Nothing
-    LoadedDef m d => pure (issue m.number d)
-    Coded m _ _ _ => issue m.number <$> decode ctx (KeepsDecodedAt idx) entry
+    Right b => pure (issue b)
   where
-    issue : Int -> GlobalDef -> Maybe (Either (arity : Nat ** PrimFn arity) (d : GlobalDef ** Declaration (FromRoot root ctx images) d))
-    issue i d with (IntMap.lookup i images) proof owner
+    issue : FileBinding ctx -> Maybe (Either (arity : Nat ** PrimFn arity) (d : GlobalDef ** Declaration (FromRoot root ctx images included) d))
+    issue b with (SortedMap.lookup (fst (fileEntry b)) images) proof owner
       _ | Nothing = Nothing
-      _ | Just src = Just (Right (d ** OwnedBy {i} src owner d))
+      _ | Just file = Just (Right (snd (fileEntry b) ** OwnedBy b owner))
 
 export total
 resolveDeclaration : (w : CheckedWorld) -> Name -> Core (Maybe (d : GlobalDef ** Declaration w d))
@@ -282,8 +283,11 @@ resolveDep imp = do
   file <- settledFile (!(get Ctxt)).files imp.loc imp.path
   pure (imp, file.foundIn, key)
 
+Hit : Type
+Hit = (TTCSource, CheckedTTC TTCHead ModuleFile, CheckStats)
+
 reuse : {auto c : Ref Ctxt Defs} -> PublishPolicy -> ObservableNeeds -> MemoryCacheHooks -> Bool ->
-        PlannedMod -> BuildKey -> List (ModuleIdent, Digest) -> String -> CheckStats -> Core (Maybe CheckStats)
+        PlannedMod -> BuildKey -> List (ModuleIdent, Digest) -> String -> CheckStats -> Core (Maybe Hit)
 reuse policy obs cache root m key deps path st = do
   False <- pure (root && (isJust obs.needGoals || obs.needDecls)) | True => pure Nothing
   case !(cache.lookupImage m.modIdent key) of
@@ -294,15 +298,14 @@ reuse policy obs cache root m key deps path st = do
         accept src file ({ modulesReusedMem $= S } st)
     Nothing => disk
   where
-    accept : TTCSource -> CheckedTTC TTCHead ModuleFile -> CheckStats -> Core (Maybe CheckStats)
+    accept : TTCSource -> CheckedTTC TTCHead ModuleFile -> CheckStats -> Core (Maybe Hit)
     accept src file next = do
       let hd = ttcHead file
       unless (hd.headKey == buildKeyDigest key && hd.headDepDigests == deps) $
         throw (GenericMsg EmptyFC ("stale interface " ++ show m.modIdent ++ ": inconsistent checked inputs"))
-      registerCheckedTTC m.modIdent src file
-      pure (Just next)
+      pure (Just (src, file, next))
 
-    disk : Core (Maybe CheckStats)
+    disk : Core (Maybe Hit)
     disk = do
       False <- pure (case policy of PublishDisk => False; PublishSessionOnly => m.fromOverlay) | True => pure Nothing
       Just file <- verifyTTCSource (!(get Ctxt)).gamma.idents (OnDisk path) | Nothing => pure Nothing
@@ -327,8 +330,14 @@ loadRoot (Just root) opts ids settled = do
   images <- for defs.allImported $ \m => do
     Just slot <- pure (SortedMap.lookup m.ident ready.numbers) | Nothing => throw (ModuleNotFound EmptyFC m.ident)
     Just file <- pure (IntMap.lookup slot.number ready.images) | Nothing => throw (ModuleNotFound EmptyFC m.ident)
-    pure (slot.number, m.ident, file)
-  pure (FromRoot root defs.gamma (IntMap.fromList images))
+    pure ((m.ident, (ttcHead file).headKey), file)
+  Just key <- pure (settledKey ready root) | Nothing => throw (ModuleNotFound EmptyFC root)
+  issue defs.gamma key (SortedMap.fromList images)
+  where
+    issue : Context -> Digest -> Images -> Core CheckedWorld
+    issue ctx key images with (SortedMap.lookup (root, key) images) proof included
+      _ | Nothing = throw (ModuleNotFound EmptyFC root)
+      _ | Just file = pure (FromRoot root ctx images (key ** file ** included))
 
 export
 checkSnapshot : {auto c : Ref Ctxt Defs} ->
@@ -374,9 +383,19 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
           litCls  = classifyLitSource m.modFile
       bkey <- coreLift (computeBuildKey ttcVersion defs0.options.session effNativeKey m.modIdent litCls m.modSource depEntries)
       ttcFile <- moduleFileName m.modIdent "ttc"
+      slot <- moduleNumber defs0.files m.modIdent
+      -- Settle the source's own inputs, never a key supplied by its cache.
+      -- Keep exactly the bytes checked on a hit. A new image owns new tables.
       let depDigs = map (\(imp, _, key) => (imp.path, key)) depEntries
+          settle : TTCSource -> Maybe (CheckedTTC TTCHead ModuleFile) -> Core ()
+          settle src image = update Files @{defs0.files}
+            { found $= IntMap.insert slot.number (MkCheckedFile src InBuild slot)
+            , images $= maybe (IntMap.delete slot.number) (IntMap.insert slot.number) image
+            , settled $= IntMap.insert slot.number (Just (buildKeyDigest bkey)) }
       case !(reuse policy obs memCache isRoot m bkey depDigs ttcFile st) of
-        Just next => stepMods rootSet (S num) totalLen ms decls ws next
+        Just (src, file, next) => do
+          settle src (Just file)
+          stepMods rootSet (S num) totalLen ms decls ws next
         Nothing => do
           resetContext
           u <- newRef UST initUState
@@ -408,10 +427,10 @@ checkSnapshot snap policy obs memCache primaryRoot roots = do
               case policy of
                 PublishDisk => do
                   makeBuildDirectory m.modIdent
-                  mNum <- moduleNumber (!(get Ctxt)).files m.modIdent
-                  writeToTTCWithKey syn m.modFile mNum ttcFile bkey depDigs hadWarns
+                  src <- writeToTTCWithKey syn ttcFile bkey depDigs hadWarns
+                  settle src Nothing
                 PublishSessionOnly => do
                   img <- buildSessionTTC syn bkey depDigs hadWarns
                   memCache.storeImage m.modIdent bkey (MkCachedImage m.modFile img (cast img.used))
-                  installSessionTTC m.modIdent m.modFile bkey img
+                  settle (InSession m.modFile img) Nothing
               stepMods rootSet (S num) totalLen ms decls' (ws ++ told) ({ modulesElaborated $= S } st)

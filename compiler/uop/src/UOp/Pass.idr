@@ -2,23 +2,29 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module UOp.Pass
 
+import public Front
 import UOp.Arena
+import UOp.ExtSym
+import UOp.Op
+import public UOp.Pass.Sweep
+import UOp.TargetProofs
 
 %default total
 
--- A linked graph alone does not identify the pass or the branch that
--- produced it. The pipeline hands over that same value with both erased.
+-- The observer is fixed by the receiving stage. A pass cannot hand back
+-- a linked graph and a revision of a different projection of its answer.
+public export
+data Change : {0 chip : HwTarget} -> {0 imports : RustRegistry} ->
+              (0 source : SourceGraph chip imports) -> (0 p, q : Phase) ->
+              (0 before : UIRModule) -> (0 graph : a -> UIRModule) -> Type where
+  Revised : {0 source : SourceGraph chip imports} -> (answer : a) ->
+            (0 meaning : Revision source chip p q before (graph answer)) ->
+            Change source p q before graph
+
 namespace Pipeline
   public export
-  data Side = SelectedPath | PreRetainedPath
-
-  public export
-  data Allocation = Allocate Side | OriginalConvention
-
-  public export
-  data Boundary = StartInline | PinOriginal | TransitionsAt Side
-                | ColumnsAt Side | SimplifyAt Side | PromoteAt Side
-                | MemoryAt Allocation | TailAt
+  data Boundary = StartInline | TransitionsAt | ColumnsAt | SimplifyAt
+                | PromoteAt | MemoryAt | TailAt
 
   export
   data Start : (0 at : Boundary) -> (0 context : c) -> (0 subject : a) -> Type where

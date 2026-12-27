@@ -17,7 +17,7 @@ import UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import UOp.Pass.Rewrite
 import UOp.Pass.STTables
-import UOp.Pass.Sweep
+import UOp.Pass
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -123,7 +123,7 @@ fnHasLocalImpure fg = anyList (\nd => case nd.instr of
   InstExtCall (BuiltinCall bs) => let e = (builtinExtSym bs).effects in e.io || e.exit || e.wait
   _ => False) fg.nodes
 
-wrapCaf : (fg : FnGraph) -> Edit fg
+wrapCaf : (fg : FnGraph) -> Edit PhPostArrays plain fg
 wrapCaf fg0 =
   let fg1     = normalizeDenseIds fg0
       oldRoot = fg1.root
@@ -143,7 +143,7 @@ wrapCaf fg0 =
       rgs'    = map (\rn => if rn.rgnId == oldRoot
                               then { parent := Just newRoot, kind := RgnMemo } rn
                               else rn) fg2.regions ++ [rootRgn]
-  in Replace newRoot (fg2.nodes ++ [mNd, fNd, rNd]) rgs'
+  in offer ({ root := newRoot, nodes := fg2.nodes ++ [mNd, fNd, rNd], regions := rgs' } fg0)
 
 export
 data Memoized : (0 hw : HwTarget) -> (0 cfg : OptNotesConfig) -> (0 input : UIRModule) -> Type where
@@ -157,11 +157,12 @@ export (.cafCount) : Memoized hw cfg input -> Nat
 ||| Wrap pure multi-call / in-loop 0-parameter work-doing CAFs in a shared
 ||| `OpMemoDelay True` + `OpMemoForce` thunk.
 export
-memoizePureCafs : Simplified hw cfg input -> Memoized hw cfg input
-memoizePureCafs done =
+memoizePureCafs : (0 src : SourceGraph hw imports) -> (done : Simplified hw cfg input) ->
+                  Change src PhPostArrays PhPostArrays done.simplified (\(m : Memoized hw cfg input) => m.memoized)
+memoizePureCafs {hw} src done =
   let mod = done.simplified
       candidate = \fg => fg.fnId /= mod.entry && fg.retTy /= TUnit && maybe False null fg.rootArgs
-  in if not (anyList candidate mod.fns) then Cached mod 0
+  in if not (anyList candidate mod.fns) then Revised (Cached mod 0) unchanged
      else runST (\s => do
        let end       = mod.nextFn
            sumBound  = S (length mod.sums * 8 + 32)
@@ -224,7 +225,7 @@ memoizePureCafs done =
              pure (fg.fnId /= mod.entry && fg.retTy /= TUnit && freshNullary fg &&
                    not (unique fg.retTy) && cafBodyOk table fg && pureReturn sumTbl sumBound table fg.retTy)
        eligible <- filterListST syntacticCafOk mod.fns
-       False <- pure (isNil eligible) | True => pure (Cached mod 0)
+       False <- pure (isNil eligible) | True => pure (Revised (Cached mod 0) unchanged)
        impure <- carriersST fnHasLocalImpure mod edges
        clean <- filterListST (map not . testBitST impure . (.fnId)) eligible
        tables <- anyListST (testBitST tableRoots . (.fnId)) clean
@@ -233,7 +234,7 @@ memoizePureCafs done =
          filterListST (\fg => do
            True <- testBitST tableRoots fg.fnId | False => pure True
            map not (testBitST unsafe fg.fnId)) clean) (pure clean)
-       False <- pure (isNil cafs) | True => pure (Cached mod 0)
+       False <- pure (isNil cafs) | True => pure (Revised (Cached mod 0) unchanged)
        let selected = factsFrom False end (map (\f => (f.fnId, True)) cafs)
            select : (f : FnGraph) -> ST s (Verdict (factAt selected f.fnId = False) ())
            select f = pure $ case decideBool (factAt selected f.fnId) of
@@ -241,5 +242,5 @@ memoizePureCafs done =
              IsFalse no => Reuse no
        count <- newSTRef (the Nat 0)
        result <- sweep {stable = \f => factAt selected f.fnId = False} {task = \_ => ()}
-                  mod select (\f, _ => pure (wrapCaf f)) (\_ => modifySTRef count S)
-       pure (Cached (output result) !(readSTRef count)))
+                  src hw PhPostArrays mod select (\f, _ => pure (wrapCaf f)) (\_ => modifySTRef count S)
+       pure (Revised (Cached (output result) !(readSTRef count)) (evidence result)))

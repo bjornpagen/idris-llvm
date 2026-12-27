@@ -297,7 +297,6 @@ packWarpMma lim s fmt trB = do
   guard (a > 0 && b > 0 && natMod s.tileM a == 0 && natMod bRows b == 0)
   pure (PackedTile t trB shift wm wn m n (natDiv s.tileK lim.mmaK) a (natDiv s.tileM a) b (natDiv bRows b) ba bb)
 
-export
 matrixEngine : (p : GpuProfileId) -> ContractionSchedule -> MmaInputFmt -> Bool -> Maybe (MatrixEngine p)
 matrixEngine (ProfMetal tier) s fmt _ = do
   guard (not (s.stageLhsSmem || s.stageRhsSmem) && s.threadsY == 1)
@@ -319,16 +318,18 @@ matrixEngine (ProfPtx (PtxBlackwell arch)) s fmt _ = case s.tileKind of
     pure (TcGen05Matrix (MkTcGen05Packing t s.tmemCols (natDiv s.tileK lim.mmaK) ba bb))
   _ => Nothing
 
-||| Sealed checked GPU contraction. Private constructor prevents post-validation
-||| mutation of dimensions, strides, format, or engine.
+transposedB : ContractionDesc -> Bool
+transposedB d = case d.rhsStorage of RhsStrided True _ => True; _ => False
+
 export
 data CheckedContraction : (p : GpuProfileId) -> Type where
   MkCheckedContraction :
     (desc : ContractionDesc) -> (valid : ValidContractionSchedule p desc) ->
     (rows, cols, inner, lhsStride, outStride : Nat) ->
     (kind : CheckedContractionKind) -> (rhsStorage : RhsStorage Nat) ->
-    (inputFormat : MmaInputFmt) -> (0 selected : mmaFragment p desc = Just inputFormat) ->
-    (engine : MatrixEngine p) -> CheckedContraction p
+    (inputFormat : MmaInputFmt) -> (engine : MatrixEngine p) ->
+    (0 selected : (mmaFragment p desc = Just inputFormat,
+                   matrixEngine p valid.sched inputFormat (transposedB desc) = Just engine)) -> CheckedContraction p
 
 export (.desc)         : CheckedContraction p -> ContractionDesc
 (.desc) (MkCheckedContraction d _ _ _ _ _ _ _ _ _ _ _) = d
@@ -353,7 +354,7 @@ export (.rhsStorage)   : CheckedContraction p -> RhsStorage Nat
 export (.inputFormat)  : CheckedContraction p -> MmaInputFmt
 (.inputFormat) (MkCheckedContraction _ _ _ _ _ _ _ _ _ f _ _) = f
 export (.engine)       : CheckedContraction p -> MatrixEngine p
-(.engine) (MkCheckedContraction _ _ _ _ _ _ _ _ _ _ _ e) = e
+(.engine) (MkCheckedContraction _ _ _ _ _ _ _ _ _ _ e _) = e
 
 export ampereCopyBytes : Nat
 ampereCopyBytes = 16
@@ -720,37 +721,61 @@ data LaunchStorage
   | ProductDomains ContractionDesc DenseBounds ProductColumns
   | DirectDomains (List (Nat, Ty, StorageDomain)) (List Footprint)
 
--- 6. Sealed Static Certificate (`GpuKernelSpec p`), Zero-Replan Dynamic Binding
---    (`BoundLaunch p spec`), and Post-Compile Clearance (`ClearedLaunch p spec`)
+record Realization (0 p : GpuProfileId) where
+  constructor Realized
+  indexed : IndexedGraph
+  ports : List KernelParam
+  mapping : LaunchMapping p
+  rights : FpContract
+  storage : LaunchStorage
+  scratch : SM.SortedMap UOpId SharedBuffer
+  bill : StaticBill
+  admitted : StaticAdmitted p bill
+
+realize : (p : GpuProfileId) -> PlanRequest p -> VerifiedKernel -> Either PlanFailure (Realization p)
 
 export
 data GpuKernelSpec : (p : GpuProfileId) -> Type where
   MkGpuKernelSpec :
-    (fg : FnGraph) -> (ig : IndexedGraph) -> (ps : List KernelParam) ->
-    (lm : LaunchMapping p) -> (rights : FpContract) ->
-    (storage : LaunchStorage) -> (scratch : SM.SortedMap UOpId SharedBuffer) ->
-    (bill : StaticBill) -> (admitted : StaticAdmitted p bill) -> GpuKernelSpec p
+    (kernel : VerifiedKernel) -> (0 req : PlanRequest p) ->
+    (0 target : hwTargetId (kernelTarget kernel) = TgtGpu p) ->
+    (r : Realization p) -> (0 selected : realize p req kernel = Right r) -> GpuKernelSpec p
+
+realization : GpuKernelSpec p -> Realization p
+realization (MkGpuKernelSpec _ _ _ r _) = r
+
+export plannedKernel : GpuKernelSpec p -> VerifiedKernel
+plannedKernel (MkGpuKernelSpec k _ _ _ _) = k
+export
+0 plannedRequest : GpuKernelSpec p -> PlanRequest p
+plannedRequest (MkGpuKernelSpec _ req _ _ _) = req
+export
+0 plannedTarget : (s : GpuKernelSpec p) -> hwTargetId (kernelTarget (plannedKernel s)) = TgtGpu p
+plannedTarget (MkGpuKernelSpec _ _ target _ _) = target
 
 export (.profile)        : {p : GpuProfileId} -> GpuKernelSpec p -> GpuProfileId
 (.profile) {p} _ = p
 export (.body)           : GpuKernelSpec p -> FnGraph
-(.body) (MkGpuKernelSpec fg _ _ _ _ _ _ _ _) = fg
+(.body) spec = (plannedKernel spec).graph
+export
+0 plannedBody : (s : GpuKernelSpec p) -> s.body = (plannedKernel s).graph
+plannedBody _ = Refl
 export indexKernel       : GpuKernelSpec p -> IndexedGraph
-indexKernel (MkGpuKernelSpec _ ig _ _ _ _ _ _ _) = ig
+indexKernel spec = (realization spec).indexed
 export (.params)         : GpuKernelSpec p -> List KernelParam
-(.params) (MkGpuKernelSpec _ _ ps _ _ _ _ _ _) = ps
+(.params) spec = (realization spec).ports
 export (.launch)         : GpuKernelSpec p -> LaunchMapping p
-(.launch) (MkGpuKernelSpec _ _ _ lm _ _ _ _ _) = lm
+(.launch) spec = (realization spec).mapping
 export requiredArithmetic : GpuKernelSpec p -> FpContract
-requiredArithmetic (MkGpuKernelSpec _ _ _ _ law _ _ _ _) = law
+requiredArithmetic spec = (realization spec).rights
 export (.buffers)        : GpuKernelSpec p -> List SharedBuffer
-(.buffers) (MkGpuKernelSpec _ _ _ _ _ _ bs _ _) = SM.values bs
+(.buffers) spec = SM.values (realization spec).scratch
 export (.staticBill)     : GpuKernelSpec p -> StaticBill
-(.staticBill) (MkGpuKernelSpec _ _ _ _ _ _ _ b _) = b
+(.staticBill) spec = (realization spec).bill
 export (.staticAdmitted) : (spec : GpuKernelSpec p) -> StaticAdmitted p spec.staticBill
-(.staticAdmitted) (MkGpuKernelSpec _ _ _ _ _ _ _ _ adm) = adm
+(.staticAdmitted) spec = (realization spec).admitted
 export (.sharedMemBytes) : GpuKernelSpec p -> Nat
-(.sharedMemBytes) (MkGpuKernelSpec _ _ _ _ _ _ _ b _) = b.staticSharedBytes + b.dynamicSharedBytes
+(.sharedMemBytes) spec = spec.staticBill.staticSharedBytes + spec.staticBill.dynamicSharedBytes
 
 -- A slot used for both inputs must meet both accesses. Scalar arguments,
 -- ancillary buffers and the optional return keep their own natural ABI.
@@ -836,7 +861,7 @@ Show DeviceFault where
   show (UnplannedRange u) = "unplanned parallel range v" ++ show u
 
 export scratchAt : GpuKernelSpec p -> UOpId -> Either DeviceFault SharedBuffer
-scratchAt (MkGpuKernelSpec _ _ _ _ _ _ bs _ _) u = maybe (Left (MissingScratch u)) Right (SM.lookup u bs)
+scratchAt spec u = maybe (Left (MissingScratch u)) Right (SM.lookup u (realization spec).scratch)
 
 export
 requireArithmetic : FpContract -> GpuKernelSpec p -> Either DeviceFault FpContract
@@ -1373,14 +1398,21 @@ decision : (choice : Maybe a) -> Maybe (Subset a (\x => choice = Just x))
 decision Nothing  = Nothing
 decision (Just x) = Just (Element x Refl)
 
-scheduleMma : (p : GpuProfileId) -> IndexedGraph -> (vc : ContractionDesc) ->
-              ValidContractionSchedule p vc -> Either PlanFailure (LaunchMapping p)
-scheduleMma p ig d vs = do
+scheduleMma : (p : GpuProfileId) -> IndexedGraph -> VerifiedKernel -> PlanRequest p ->
+              Either PlanFailure (LaunchMapping p)
+scheduleMma p ig kernel req = do
+  ProductForm d seed _ <- pure (kernelForm kernel) | _ => refuse NotContraction
+  vs <- case req of
+    ReqMatrixFixed sched => mapFst PlanLegalityError (checkContractionSchedule p d seed sched)
+    ReqMatrixWinner sku src comp tool tile w =>
+      let key = buildMeasuredKey p sku kernel.graph d seed src comp tool tile
+      in either (Left . PlanWinnerError) (Right . winnerSchedule) (verifyMeasuredWinner p d seed key w)
+    ReqMatrixAuto => mapFst PlanLegalityError (checkContractionSchedule p d seed (defaultGpuSchedule p d))
+    _ => refuse NotContraction
   when (isJust d.rowOffSlot) (refuse DynamicRow)
   let Just (Element fmt selected) = decision (mmaFragment p d)
         | Nothing => Left (PlanLegalityError ErrTensorCoreUnsupported)
-  let trB = case d.rhsStorage of RhsStrided True _ => True; _ => False
-  let Just engine = matrixEngine p vs.sched fmt trB
+  let Just (Element engine chosen) = decision (matrixEngine p vs.sched fmt (transposedB d))
         | Nothing => Left (PlanLegalityError (ErrContractionGeometry vs.sched.tileKind vs.sched.threadsX vs.sched.threadsY))
   let needConst = \u => maybe (refuse (StaticOperand u)) Right (constI64InMap ig.nodeMap u)
   m <- needConst d.mExtent
@@ -1435,7 +1467,7 @@ scheduleMma p ig d vs = do
       RhsStrided _ _ <- pure rhsStor | _ => refuse StridedB
       when (mod k 16 /= 0) (refuse AlignK16)
   Right (MapTiledMma (MkCheckedContraction d vs (cast m) (cast n) (cast k)
-                        (cast ldA) (cast ldC) kind rhsStor fmt selected engine))
+                        (cast ldA) (cast ldC) kind rhsStor fmt engine (selected, chosen)))
   where
     warp : Integer -> Integer -> Integer -> Integer -> RhsStorage Nat -> Either PlanFailure ()
     warp k n ldA ldC rhs = do
@@ -1587,15 +1619,7 @@ cooperativeDomains fg writes lm = case lm of
     columns : AffineBound -> UOpId -> Maybe (List (Nat, Ty, StorageDomain))
     columns m w = map (\n => map (\wr => (wr.slot, wr.element, rectangle m n n)) writes) (affineBound fg w)
 
-||| Single checked GPU planning entry point. Consumes an explicit `GpuProfileId`
-||| and `PlanRequest p`, performs single-pass graph indexing, cooperation/sync
-||| checks, numeric legality, and static resource admission, returning the exact
-||| first `PlanFailure` with ZERO silent fallback to `elementLaunch`.
-export
-planGpuKernel : (p : GpuProfileId) -> PlanRequest p -> VerifiedKernel ->
-                Either PlanFailure (GpuKernelSpec p)
-planGpuKernel p req kernel = do
-  Right _ <- pure (verifyGpuTarget p (kernelTarget kernel)) | Left err => Left (PlanProfileError err)
+realize p req kernel = do
   let fg  = kernel.graph
       lim = gpuLimits p
       base = MkIndexedGraph
@@ -1631,11 +1655,9 @@ planGpuKernel p req kernel = do
           in Right (MapElement2D (axis row b.rows) (axis col b.cols), [])
     ReqWarpReduce => reduceAt dests !(matchWarpLaunch p fg ig width)
     ReqGroupReduce {isMetal} => reduceAt dests !(matchMetalGroup p {isMetal} fg ig width)
-    ReqMatrixFixed sched => planMatrix ig (\vc, seed => mapFst PlanLegalityError (checkContractionSchedule p vc seed sched))
-    ReqMatrixWinner sku src comp tool tile w => planMatrix ig $ \vc, seed =>
-      let key = buildMeasuredKey p sku fg vc seed src comp tool tile
-      in either (Left . PlanWinnerError) (Right . winnerSchedule) (verifyMeasuredWinner p vc seed key w)
-    ReqMatrixAuto => planMatrix ig (\vc, seed => mapFst PlanLegalityError (checkContractionSchedule p vc seed (defaultGpuSchedule p vc)))
+    _ => do
+      mapping <- scheduleMma p ig kernel req
+      Right (mapping, [])
   let (bx, by, bz) = launchBlockDims lm
       threads = bx * by * bz
       (rights, hasWarpOp) = foldl requirements (fpContractStrict, False) fg.nodes
@@ -1657,19 +1679,10 @@ planGpuKernel p req kernel = do
                staticSharedBytes $= (+ scratchSh),
                bufferSlots := length ps + (if ig.hasImplicitOut then 1 else 0) } baseBill
   Right adm <- pure (admitStaticBill p bill) | Left err => Left (PlanLegalityError err)
-  Right (MkGpuKernelSpec fg ig ps lm rights storage bs bill adm)
+  Right (Realized ig ps lm rights storage bs bill adm)
   where
     reduceAt : List OutputWrites -> LaunchMapping p -> Either PlanFailure (LaunchMapping p, List (Nat, Ty, StorageDomain))
     reduceAt dests lm = maybe (refuse ReductionDomain) (Right . MkPair lm) (cooperativeDomains kernel.graph dests lm)
-
-    planMatrix : IndexedGraph ->
-                  ((vc : ContractionDesc) -> Bits32 -> Either PlanFailure (ValidContractionSchedule p vc)) ->
-                  Either PlanFailure (LaunchMapping p, List (Nat, Ty, StorageDomain))
-    planMatrix ig checkV = do
-      ProductForm vc seed _ <- pure (kernelForm kernel) | _ => refuse NotContraction
-      vs <- checkV vc seed
-      lm <- scheduleMma p ig vc vs
-      Right (lm, [])
 
     allocScratch : IndexedGraph -> Nat -> UOpNode -> Either PlanFailure SharedBuffer
     allocScratch ig threads n = maybe (refuse (BadAllocation n.nodeId)) Right $ do
@@ -1684,25 +1697,36 @@ planGpuKernel p req kernel = do
         _ => Nothing
       pure (MkSharedBuffer n.nodeId t (cast count) space)
 
-||| Zero-replan dynamic launch binding: validates ONLY changed dynamic arguments,
-||| extents, backing slice intervals, grid limits, and footprints/storage spans
-||| against the reusable static certificate `GpuKernelSpec p` (0 graph walks!).
+||| Keep the subject and request at the call boundary. The physical answer
+||| includes the selected algorithm, both axes, all bindings and the bill.
+export
+planGpuKernel : (p : GpuProfileId) -> (req : PlanRequest p) -> (kernel : VerifiedKernel) ->
+                Either PlanFailure (Subset (GpuKernelSpec p) (\s => (plannedKernel s = kernel, plannedRequest s = req)))
+planGpuKernel p req kernel with (verifyGpuTarget p (kernelTarget kernel))
+  _ | Left err = Left (PlanProfileError err)
+  _ | Right target with (realize p req kernel) proof selected
+    _ | Left err = Left err
+    _ | Right r = Right (Element (MkGpuKernelSpec kernel req target r selected) (Refl, Refl))
+
+resources : {p : GpuProfileId} -> GpuKernelSpec p -> List LaunchArg -> Either PlanFailure (DispatchGrid, StaticBill)
+
 export
 data BoundLaunch : (p : GpuProfileId) -> GpuKernelSpec p -> Type where
   MkBoundLaunch : (spec : GpuKernelSpec p) -> (args : List LaunchArg) ->
                   (grid : DispatchGrid) -> (bill : StaticBill) ->
+                  (0 projected : resources spec args = Right (grid, bill)) ->
                   (admitted : StaticAdmitted p bill) -> BoundLaunch p spec
 
 export boundSpec     : BoundLaunch p spec -> GpuKernelSpec p
-boundSpec (MkBoundLaunch s _ _ _ _) = s
+boundSpec (MkBoundLaunch s _ _ _ _ _) = s
 export boundArgs     : BoundLaunch p spec -> List LaunchArg
-boundArgs (MkBoundLaunch _ a _ _ _) = a
+boundArgs (MkBoundLaunch _ a _ _ _ _) = a
 export boundGrid     : BoundLaunch p spec -> DispatchGrid
-boundGrid (MkBoundLaunch _ _ g _ _) = g
+boundGrid (MkBoundLaunch _ _ g _ _ _) = g
 export boundBill     : BoundLaunch p spec -> StaticBill
-boundBill (MkBoundLaunch _ _ _ b _) = b
+boundBill (MkBoundLaunch _ _ _ b _ _) = b
 export boundAdmitted : (bl : BoundLaunch p spec) -> StaticAdmitted p (boundBill bl)
-boundAdmitted (MkBoundLaunch _ _ _ _ adm) = adm
+boundAdmitted (MkBoundLaunch _ _ _ _ _ adm) = adm
 
 ||| Grid arithmetic for diagnostics and binding. No storage or launch authority.
 export
@@ -1728,14 +1752,11 @@ projectGrid {p} lm arg = do
       let lim = maxGroups p dim width
       if n <= lim then Right n else Left (PlanGridOverflow dim n lim)
 
-export
-bindLaunch : {p : GpuProfileId} -> (spec : GpuKernelSpec p) -> (args : List LaunchArg) ->
-             Either PlanFailure (BoundLaunch p spec)
-bindLaunch {p} spec args = do
+resources {p} spec args = do
   env <- checkBacking (bindAligned (launchParams spec) args)
   grid <- projectGrid spec.launch (\sl => case nthList sl args of Just (IntArg _ _ v) => Just v; _ => Nothing)
   when (indexKernel spec).hasImplicitOut (checkBacking (env.requireBytes (AtSlot (length spec.params)) (deviceStride spec.body.retTy)))
-  case domains spec of
+  case (realization spec).storage of
     ArrayDomains op => checkBacking (checkStorage env op)
     ProductDomains vc b shape => checkBacking (checkProduct env vc b shape)
     DirectDomains writes fps => do
@@ -1743,11 +1764,16 @@ bindLaunch {p} spec args = do
       foldlM (checkFootprint env) SM.empty fps $> ()
   let dynGrid = case grid of DispatchEmpty => Nothing; DispatchRun x y z _ _ _ => Just (x, y, z)
       bill = { grid := dynGrid } (spec.staticBill)
-  Right adm <- pure (admitStaticBill p bill) | Left err => Left (PlanLegalityError err)
-  Right (MkBoundLaunch spec args grid bill adm)
-  where
-    domains : GpuKernelSpec p -> LaunchStorage
-    domains (MkGpuKernelSpec _ _ _ _ _ storage _ _ _) = storage
+  Right (grid, bill)
+
+export
+bindLaunch : {p : GpuProfileId} -> (spec : GpuKernelSpec p) -> (args : List LaunchArg) ->
+             Either PlanFailure (BoundLaunch p spec)
+bindLaunch {p} spec args with (resources spec args) proof projected
+  _ | Left err = Left err
+  _ | Right (grid, bill) = do
+    Right adm <- pure (admitStaticBill p bill) | Left err => Left (PlanLegalityError err)
+    Right (MkBoundLaunch spec args grid bill projected adm)
 
 ||| Sealed launch cleared for device submission ONLY after post-compile facts
 ||| (`ptxas` regs / `MTLComputePipelineState` limits / dynamic opt-in) are `Known`.

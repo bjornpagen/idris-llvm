@@ -333,18 +333,21 @@ rebind f g = install f.rootArgs g.rootArgs Refl Refl
 -- Only rewritten entries are owed. Discovery reads the original module
 -- throughout. Retained rows are the original graph values.
 export
-optimizeTransitions : {0 side : Side} -> {0 v : VerifiedModule PhPostDefunc imports} ->
-                      (1 job : Pipeline.Start (TransitionsAt side) () v) -> Either VerifyError (BodyRevision (\_ => ()) v.mod.fns)
-optimizeTransitions job = takeInput job (\(Given (MkVerifiedModule m _)) => do
+optimizeTransitions : (0 src : SourceGraph hw imports) -> {0 v : VerifiedModule PhPostDefunc imports} ->
+  (1 job : Pipeline.Start TransitionsAt () v) -> Either VerifyError (Change src PhPostDefunc PhPostDefunc v.mod
+    (\(r : BodyRevision (\_ => ()) v.mod.fns) => revisedModule v.mod r))
+optimizeTransitions src job = takeInput job (\(Given (MkVerifiedModule m@(MkUIRModule _ _ _ _ fs) _)) => do
     let (cap, rows) = foldl (indexWorker m.entry) (1, []) m.fns
-    if null rows then Right (Revised m.fns [] (unchanged m.fns)) else runST (\s => do
+    let same = Pass.Revised (Arena.Revised fs [] (retained fs)) unchanged
+    if null rows then Right same else runST (\s => do
       let ws = factsFrom Nothing m.nextFn (map (\(f, d) => (f, Just d)) rows)
       Right seen <- reachable {s} cap ws rows m.fns | Left err => pure (Left err)
-      lower m.fns seen ws m.fns [] [] (\_,_,rest => rest)))
+      Right r <- lower fs seen ws fs [] [] (\_,_,rest => rest) | Left err => pure (Left err)
+      pure (Right (if null r.pending then same else Pass.Revised r))))
   where
-    0 unchanged : (fs : List FnGraph) -> BodyEdits (\_ => ()) fs fs []
-    unchanged [] = Unedited
-    unchanged (_ :: fs) = RetainedBody () (unchanged fs)
+    0 retained : (fs : List FnGraph) -> BodyEdits (\_ => ()) fs fs []
+    retained [] = Unedited
+    retained (_ :: fs) = RetainedBody () (retained fs)
 
     edit : STBitSet s -> Workers -> FnGraph -> ST s (Either VerifyError (Maybe FnGraph))
     edit seen ws g = do
@@ -364,7 +367,7 @@ optimizeTransitions job = takeInput job (\(Given (MkVerifiedModule m _)) => do
                        BodyEdits (\_ => ()) source (reverseOnto xs out) (reverseOnto ys todo)) ->
             ST s (Either VerifyError (BodyRevision (\_ => ()) source))
     lower _ _ _ [] out todo resume =
-      pure (Right (Revised (reverseOnto [] out) (reverseOnto [] todo) (resume [] [] Unedited)))
+      pure (Right (Arena.Revised (reverseOnto [] out) (reverseOnto [] todo) (resume [] [] Unedited)))
     lower source seen ws (f :: more) out todo resume = do
       Right result <- edit seen ws f | Left err => pure (Left err)
       case result of

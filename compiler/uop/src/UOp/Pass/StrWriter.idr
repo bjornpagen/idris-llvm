@@ -23,7 +23,6 @@ import UOp.Pass.InlineUtil
 import UOp.Pass.OptNotes
 import UOp.Pass.STTables
 import UOp.Pass.Rewrite
-import UOp.Pass.Sweep
 import UOp.Pass.Zone
 
 %hide Prelude.(>>)
@@ -115,7 +114,7 @@ writerFor fg = do
              then scan r ar direct valid tail ns else Nothing
 
 -- The wrapper keeps the function's id and label, so its callers stay as they are.
-buildWrapper : (fg : FnGraph) -> List BlockArg -> FnId -> Maybe Nat -> Edit fg
+buildWrapper : FnGraph -> List BlockArg -> FnId -> Maybe Nat -> FnGraph
 buildWrapper fg params writer accIdx =
   let pIds = map argId params
       (b0Id, afterB0) = allot (spanning (.argId) emptyBound params)
@@ -130,7 +129,8 @@ buildWrapper fg params writer accIdx =
       stmts = start ++ [ (mkStmtNode bOutId TBuilder rootId args (InstCall writer)).node
                        , (mkStmtNode sId TStr rootId [bOutId] (InstExtCall (BuiltinCall SymStrFreeze))).node ]
       ret = (mkTermNode retId rootId [sId] InstReturn).node
-  in Replace rootId (stmts ++ [ret]) [MkRegionNode rootId Nothing RgnFnBody params [] (map (.nodeId) stmts) retId]
+  in MkFnGraph fg.fnId fg.fnName fg.retTy rootId (stmts ++ [ret])
+       [MkRegionNode rootId Nothing RgnFnBody params [] (map (.nodeId) stmts) retId]
 
 -- Tail-recursive string accumulator lowering
 
@@ -181,7 +181,7 @@ checkTailAccST g outside accIdx accId = do
   False <- anyListST (anyListST (testBitST chain) . (.src)) outside | True => pure Nothing
   pure (Just chain)
 
-tryLowerTailAcc : FnId -> String -> RegionNode -> (fg : FnGraph) -> Maybe (Edit fg, FnGraph)
+tryLowerTailAcc : FnId -> String -> RegionNode -> FnGraph -> Maybe (FnGraph, FnGraph)
 tryLowerTailAcc writer label rootR fg =
   runST (\s => do
     g <- loadSwST {s} fg rootR
@@ -209,7 +209,7 @@ tryLowerTailAcc writer label rootR fg =
               [] => map (sid ::) (rewriteTailAccStmts g cats aliasMap rid rest))
         (map (sid ::) (rewriteTailAccStmts g cats aliasMap rid rest))
 
-    tryParams : SwST s -> List UOpNode -> Nat -> List BlockArg -> ST s (Maybe (Edit fg, FnGraph))
+    tryParams : SwST s -> List UOpNode -> Nat -> List BlockArg -> ST s (Maybe (FnGraph, FnGraph))
     tryParams g outside accIdx (a :: ps) =
       ifST (a.argTy /= TStr) (tryParams g outside (S accIdx) ps) (do
         Just cats <- checkTailAccST g outside accIdx a.argId | Nothing => tryParams g outside (S accIdx) ps
@@ -282,7 +282,7 @@ data PostSwitchPlan
 readyBeforeST : SwST s -> STMap UOpId s BlockArg -> STMap UOpId s Bool -> List UOpId -> ST s Bool
 readyBeforeST g args ready parts = readyValuesST g.nodes args !(readSTRef g.nextId) (lookupNatMap ready) parts
 
-tryLowerSelfRec : FnId -> String -> RegionNode -> Nat -> (fg : FnGraph) -> Maybe (Edit fg, FnGraph)
+tryLowerSelfRec : FnId -> String -> RegionNode -> Nat -> FnGraph -> Maybe (FnGraph, FnGraph)
 tryLowerSelfRec writer label rootR arity fg0 = runST (\s => do
   g <- loadSwST {s} fg0 rootR
   nCap <- readSTRef g.nextId
@@ -513,17 +513,18 @@ export (.written) : Written hw cfg input -> UIRModule
 export (.writerStats) : Written hw cfg input -> StrWriterStats
 (.writerStats) (Writers _ stats) = stats
 
--- Only original slots are eligible. Assign a fresh binder on success and
--- append the helpers in that same order, outside the traversal.
+-- The wrapper calls a fresh helper. Neither can be installed separately.
 export
-lowerStringWriters : Memoized hw cfg input -> Written hw cfg input
-lowerStringWriters prior = runST (\s => do
+lowerStringWriters : (0 src : SourceGraph hw imports) -> (prior : Memoized hw cfg input) ->
+                     Change src PhPostArrays PhPostArrays prior.memoized (\(r : Written hw cfg input) => r.written)
+lowerStringWriters src prior = runST (\s => do
   let m = prior.memoized
   names <- newSTRef {s} (the (Maybe (SortedSet String)) Nothing)
   facts <- newSTRef (the (Maybe (CallPermissions Discard)) Nothing)
   state <- newSTRef (m.nextFn, the (List FnGraph) [], MkStrWriterStats 0 0)
-  let lower : (fg : FnGraph) -> Writer -> ST s (Edit fg)
-      lower fg job = do
+  let propose : FnGraph -> ST s FnGraph
+      propose fg = do
+        Just job <- pure (writerFor fg) | Nothing => pure fg
         (end, added, stats) <- readSTRef state
         used <- cached names (moduleLabels m)
         let (writer, next) = allot end
@@ -531,7 +532,7 @@ lowerStringWriters prior = runST (\s => do
             result = case job of
               Accumulator root => tryLowerTailAcc writer label root fg
               Recursive root ar => tryLowerSelfRec writer label root ar fg
-        Just (edit, sw) <- pure result | Nothing => pure Keep
+        Just (wrapper, sw) <- pure result | Nothing => pure fg
         (worker, counts) <- case job of
           Accumulator _ => pure (sw, { tailAccLowered $= S } stats)
           Recursive _ _ => do
@@ -539,14 +540,12 @@ lowerStringWriters prior = runST (\s => do
             pure (settleWriter (WriterBody permit sw), { selfRecLowered $= S } stats)
         writeSTRef names (Just (insert label used))
         writeSTRef state (next, worker :: added, counts)
-        pure edit
-  done <- sweep {stable = \fg => writerFor fg = Nothing} {task = \_ => Writer}
-                m (\fg => pure (planned (writerFor fg))) lower (\_ => pure ())
+        pure wrapper
+  bodies <- mapListST propose m.fns
   (end, added, stats) <- readSTRef state
-  let result = output done
-  pure (Writers (case added of
-    [] => result
-    _ => { nextFn := end, fns := result.fns ++ reverse added } result) stats))
+  pure (case added of
+    [] => Revised (Writers m stats) unchanged
+    _ => Revised (Writers ({ nextFn := end, fns := bodies ++ reverse added } m) stats)))
   where
     cached : STRef s (Maybe a) -> Lazy a -> ST s a
     cached ref make = do

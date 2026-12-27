@@ -13,6 +13,7 @@ import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass
 import UOp.Pass.Borrow
 import UOp.Pass.Demand
 import UOp.Pass.FoldPlan
@@ -399,14 +400,18 @@ routeDirect demands = do
                 Nothing => out
                 Just f => { bodies $= SM.insert g.fnId (normalizeDenseIds f) } out)
 
-||| Recount only when a synthesized worker has changed the graph. Even a
-||| fold-only change requires both the original and new ownership checks.
+||| Even a fold-only change owes a transfer of the original promises.
 export
-routeResults : PromotedCalls imports -> Either DirectError (Maybe (Demands, DirectReturns))
-routeResults calls = do
-  Just (m, observed) <- pure (synthesizeFolds calls) | Nothing => routeDirect (originalCalls calls)
+routeResults : (0 src : SourceGraph hw imports) -> (calls : PromotedCalls imports) ->
+               Either DirectError (Change src PhPostArrays PhPostArrays (demandProgram (originalCalls calls))
+                 (\(r : (Demands, DirectReturns)) => demandProgram (fst r)))
+routeResults src calls = do
+  Just (m, observed) <- pure (synthesizeFolds calls) | Nothing => do
+    Just routed <- routeDirect (originalCalls calls)
+      | Nothing => Right (Revised (originalCalls calls, noDirectReturns) unchanged)
+    Right (Revised routed)
   let next = observeCalls m
   routed <- routeDirect next
   let (out, CheckedReturns transfers) = fromMaybe (next, noDirectReturns) routed
       laws = foldl (\acc, (f, ty, form) => SM.insert f.fnId (f.fnName, ObserveAs ty form) acc) transfers observed
-  pure (Just (out, CheckedReturns laws))
+  pure (Revised (out, CheckedReturns laws))

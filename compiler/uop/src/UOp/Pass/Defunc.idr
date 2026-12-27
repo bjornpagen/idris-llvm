@@ -36,20 +36,29 @@ rewriteBody families fg =
       | Left err => pure (Left err)
     pure (Right (MkFnGraph fg.fnId fg.fnName ret fg.root nodes rs))
 
--- Every family has a layout. Only an application needs a dispatcher.
+-- Even an empty family inventory can follow edits during call preparation.
 export
-defunctionalizeModuleChecked : VerifiedModule PhPreDefunc imports ->
-                              Either VerifyError (UIRModule, DefuncStats)
-defunctionalizeModuleChecked input = runST (\s => do
-  Right (m, families, needed, calls) <- collectPlan {s} input | Left err => pure (Left err)
-  ifST (isNil families) (pure (Right (m, MkDefuncStats 0 0 0 0))) $ do
-    let sites = concatMap (\f => map (f,) f.sites) families
-        layouts = map (\f => (f.sumId, map (map fst . capParams) f.sites)) families
-    table <- newSTTable (length families)
-    forEachST families (\fam => insertST table fam.closId fam)
-    Right (owners, lifted) <- liftClosures (ForClosures (m, sites)) | Left err => pure (Left err)
-    workers <- mapListST (\fam => dispatchClosure (ForClosures fam)) needed
-    Right sums <- mapCheckedST (closeSum (Dispatch table)) (m.sums ++ layouts) | Left err => pure (Left err)
-    Right fs <- mapCheckedST (rewriteBody table) (owners ++ lifted ++ workers) | Left err => pure (Left err)
-    let typed = MkUIRModule m.entry m.nextFn sums [] fs
-    pure (Right (typed, MkDefuncStats (length sites) calls (length layouts) (length needed))))
+defunctionalizeModuleChecked : (imports : RustRegistry) -> (source : SourceGraph hw imports) ->
+  Either VerifyError (Change source PhPreDefunc PhPostDefunc source.input.mod
+                     (\(r : (Program PhPostDefunc imports, DefuncStats)) => programModule (fst r)))
+defunctionalizeModuleChecked imports source with (defuncIdle source.input.mod) proof idle
+  _ | True with (openProgram PhPostDefunc imports source.input.mod) proof opened
+    _ | Left err = Left err
+    _ | Right p = Right (Revised (p, MkDefuncStats 0 0 0 0)
+       (alreadyClosed source.input idle (openedGraph PhPostDefunc imports source.input.mod opened)))
+  _ | False = do
+    (graph, stats) <- runST (\s => do
+      Right (m, families, needed, calls) <- collectPlan {s} source.input | Left err => pure (Left err)
+      ifST (isNil families) (pure (Right (m, MkDefuncStats 0 0 0 0))) $ do
+        let sites = concatMap (\f => map (f,) f.sites) families
+            layouts = map (\f => (f.sumId, map (map fst . capParams) f.sites)) families
+        table <- newSTTable (length families)
+        forEachST families (\fam => insertST table fam.closId fam)
+        Right (owners, lifted) <- liftClosures (ForClosures (m, sites)) | Left err => pure (Left err)
+        workers <- mapListST (\fam => dispatchClosure (ForClosures fam)) needed
+        Right sums <- mapCheckedST (closeSum (Dispatch table)) (m.sums ++ layouts) | Left err => pure (Left err)
+        Right fs <- mapCheckedST (rewriteBody table) (owners ++ lifted ++ workers) | Left err => pure (Left err)
+        let typed = MkUIRModule m.entry m.nextFn sums [] fs
+        pure (Right (typed, MkDefuncStats (length sites) calls (length layouts) (length needed))))
+    program <- openProgram PhPostDefunc imports graph
+    Right (Revised (program, stats))

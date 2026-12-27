@@ -1,7 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Structural function inline classifier (`FnInlineInfo`, `classifyFnST`)
-||| backed by flat O(1) `Linear.ST` node tables (100% total, spelling-free).
+||| Structural obligations for whole-body inlining and switch peeling.
 module UOp.Pass.InlineScore
 
 import Data.List
@@ -24,46 +23,26 @@ public export
 data OpClass = HardBlocked | SoftBlocked | SingleDelay | NonLeafClean | LeafClean
 
 public export
-data ScopeShape = SingleRegion | TreeRegions | HasJoins | HasScopedArgs
+data ScopeShape = PlainScope | HasJoins | HasScopedArgs
 
 public export
 data UniqueUse = NoUnique | Preserved | Carries Nat Nat | WrapsSelf | Forwarded | ConsumesUnique
 
 public export
-data RootShape = RootOther | RootReturn | RootTrivialTail
-
-public export
 record FnInlineInfo where
   constructor MkFnInlineInfo
-  opClass        : OpClass
-  scopeShape     : ScopeShape
-  uniqueUse      : UniqueUse
-  rootShape      : RootShape
-  hasExitVal     : Bool
-  hasMemoForce   : Bool
-  rgnCount       : Nat
-  nodeCount      : Nat
-  rootStmts      : Nat
-  isLeafTiny1Rgn : Bool
-  switchInput    : SwitchInput
-
-public export
-emptyInlineInfo : FnInlineInfo
-emptyInlineInfo =
-  MkFnInlineInfo HardBlocked HasScopedArgs ConsumesUnique RootOther False False 0 0 0 False OtherSwitch
+  opClass     : OpClass
+  scopeShape  : ScopeShape
+  uniqueUse   : UniqueUse
+  hasExitVal  : Bool
+  rgnCount    : Nat
+  switchInput : SwitchInput
 
 public export
 carriedProduct : FnInlineInfo -> Maybe (Nat, Nat)
 carriedProduct info = case (info.uniqueUse, info.scopeShape) of
   (Carries s k, HasJoins) => Just (s, k)
   _                       => Nothing
-
-public export
-isLeafPreserved : UniqueUse -> Bool
-isLeafPreserved NoUnique      = True
-isLeafPreserved Preserved     = True
-isLeafPreserved (Carries _ _) = True
-isLeafPreserved _             = False
 
 combineUnique : UniqueUse -> UniqueUse -> UniqueUse
 combineUnique NoUnique       x              = x
@@ -191,10 +170,24 @@ classifySwitch nm root fg (Just term) = do
         _ => pure Nothing
 classifySwitch _ _ _ Nothing = pure OtherSwitch
 
-data ScanSt = MkScan OpClass Bool Bool Bool Nat
+-- A join constrains splicing even when a child also has local arguments.
+data RegionScan = Scopes (Maybe RegionNode) Nat OpClass ScopeShape Bool
+
+regionStep : RegionId -> RegionScan -> RegionNode -> RegionScan
+regionStep root (Scopes found n op scope unique) r =
+  let child = r.rgnId /= root
+      shape = case (scope, r.kind) of
+        (HasJoins, _) => HasJoins
+        (_, RgnJoin) => HasJoins
+        _ => if child && not (null r.args) then HasScopedArgs else scope
+  in Scopes (if child then found else found <|> Just r) (S n)
+            (if r.kind == RgnLoop then SoftBlocked else op) shape
+            (unique || (child && any uniqueSumArg r.args))
+
+data ScanSt = MkScan OpClass ScopeShape Bool (Bound Definitions)
 
 stepScan : ScanSt -> UOpNode -> ScanSt
-stepScan (MkScan cur mf ex jn cnt) nd =
+stepScan (MkScan cur scope ex end) nd =
   let op = nd.op
       next = case (cur, nd.instr) of
         (HardBlocked, _) => HardBlocked
@@ -208,55 +201,42 @@ stepScan (MkScan cur mf ex jn cnt) nd =
                NonLeafClean => NonLeafClean
                _            => SoftBlocked
              else cur
-  in MkScan next (mf || op == OpMemoForce) (ex || op == OpReturn || op == OpTailCall)
-            (jn || op == OpJump) (S cnt)
+  in MkScan next (if op == OpJump then HasJoins else scope)
+            (ex || op == OpReturn || op == OpTailCall) (widen end nd.nodeId)
 
 public export
 classifyFnST : FnGraph -> ST s FnInlineInfo
-classifyFnST fg = case fastRootRegion fg of
-  Nothing => pure emptyInlineInfo
-  Just root => do
-    let init = MkScan (if any (\r => r.kind == RgnLoop) fg.regions then SoftBlocked else LeafClean)
-                      False False (any (\r => r.kind == RgnJoin) fg.regions)
-                      (foldl (\n, r => n + length r.args + length r.decls) 0 fg.regions)
-        MkScan sop hasMF hasExit hasJoin nNodes = foldl stepScan init fg.nodes
-        nRgns = length fg.regions
-        rStmts = length root.stmts
-    nm <- loadNodeTblST fg.nodes
+classifyFnST fg = case foldl (regionStep fg.root) (Scopes Nothing 0 LeafClean PlainScope False) fg.regions of
+  Scopes Nothing _ _ _ _ => pure (MkFnInlineInfo HardBlocked HasScopedArgs ConsumesUnique False 0 OtherSwitch)
+  Scopes (Just root) nRgns seed scope nested => do
+    let MkScan sop shape hasExit end = foldl stepScan (MkScan seed scope False emptyBound) fg.nodes
+        rootUniques = if nested then [] else filter uniqueSumArg root.args
+    nm <- newSTTable end
+    let add : UOpNode -> ST s ()
+        add n = insertST nm n.nodeId n
+    -- Only a unique sum at the root needs a path-sensitive reader index.
+    indexed <- ifST (null rootUniques) (forEachST fg.nodes add >> pure Nothing) $ do
+      readers <- newSTTable end
+      forEachST fg.nodes (\nd => add nd >> indexReaders readers nd)
+      pure (Just readers)
     rt <- lookupST nm root.term
-    rv0 <- maybe (pure Nothing) (\tn => case (tn.instr, tn.src) of
-      (InstReturn, [v]) => lookupST nm v
-      _ => pure Nothing) rt
-    let (ret1, nonSelfTail) = case rt of
-          Just tn => (tn.op == OpReturn && length tn.src == 1, case tn.instr of
-            InstTailCall c => c /= fg.fnId
-            _ => False)
-          Nothing => (False, False)
-        opCls = case sop of
-          SingleDelay => if nRgns == 2 && maybe False (\r => r.op == OpMemoDelay) rv0 then SingleDelay else SoftBlocked
-          other => other
-        leafOk = case opCls of
-          LeafClean => True
-          _ => False
-        noNonRootArgs = all (\rn => rn.rgnId == fg.root || null rn.args) fg.regions
-        scShape = if hasJoin then HasJoins else if not noNonRootArgs then HasScopedArgs
-                  else if nRgns == 1 then SingleRegion else TreeRegions
-        rootUniques = filter uniqueSumArg root.args
-    uUse <- ifST (any (\rn => rn.rgnId /= fg.root && any uniqueSumArg rn.args) fg.regions)
-              (pure ConsumesUnique) $ ifST (null rootUniques) (pure NoUnique) $ do
-                rm <- loadRgnTblST fg.regions
-                readers <- newSTTable emptyBound
-                forEachST fg.nodes (indexReaders readers)
-                foldListST (\cur, a => case (cur, a.argTy) of
-                  (ConsumesUnique, _) => pure ConsumesUnique
-                  (_, TSum sid) => map (combineUnique cur) (classifyUniqueParam nm rm readers fg root nRgns leafOk a.argId sid)
-                  _ => pure cur) NoUnique rootUniques
+    -- A single delay can only move with the return that exposes it.
+    opCls <- case sop of
+      SingleDelay => case (nRgns, map viewNode rt) of
+        (2, Just (_, [v], InstReturn)) => do
+          Just nd <- lookupST nm v | Nothing => pure SoftBlocked
+          pure (if nd.op == OpMemoDelay then SingleDelay else SoftBlocked)
+        _ => pure SoftBlocked
+      other => pure other
+    uUse <- case indexed of
+      Nothing => pure (if nested then ConsumesUnique else NoUnique)
+      Just readers => do
+        rm <- loadRgnTblST fg.regions
+        let leafOk = case opCls of LeafClean => True; _ => False
+        foldListST (\cur, a => case (cur, a.argTy) of
+          (ConsumesUnique, _) => pure ConsumesUnique
+          (_, TSum sid) => map (combineUnique cur) (classifyUniqueParam nm rm readers fg root nRgns leafOk a.argId sid)
+          _ => pure cur) NoUnique rootUniques
     swParamIdx <- classifySwitch nm root fg rt
-    let ownedNL = all (\a => a.argMode == Owned && not (isStrictlyLinearTy a.argTy)) root.args
-        singleClean = nRgns == 1 && not hasJoin && noNonRootArgs
-        rShape = if ret1 then RootReturn
-                 else if singleClean && nonSelfTail && rStmts == 0 && ownedNL then RootTrivialTail else RootOther
-        leafTiny1 = leafOk && isLeafPreserved uUse && singleClean && ret1 && nNodes <= 80
-                    && rStmts <= (if maybe False (\r => r.op == OpCon) rv0 then 48 else 24)
-    pure (MkFnInlineInfo opCls scShape uUse rShape hasExit hasMF nRgns nNodes rStmts leafTiny1 swParamIdx)
+    pure (MkFnInlineInfo opCls shape uUse hasExit nRgns swParamIdx)
 

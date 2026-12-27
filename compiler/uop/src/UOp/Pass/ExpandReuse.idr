@@ -18,6 +18,7 @@ import Decidable.Equality
 import Concurrent.Parallel
 import Linear.ST
 import UOp.Arena
+import UOp.Pass
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
@@ -1272,10 +1273,11 @@ verifyModulePerceus table m p with (map DropSpec.measureBody m.fns) proof same
        (trans (sym (chargedExactly table (linkedSignatures p) m.fns batch same)) valid))
 
 export
-runDropSpecAndExpandReuse : (table : LayoutTable) -> (m : UIRModule) ->
-                            Charged table sigs m.fns -> Either VerifyError (BodyRevision NoShallow m.fns)
-runDropSpecAndExpandReuse table m (Accepted batch same _) =
-  commit table m.fns batch same [] [] (\_, _, rest => rest)
+runDropSpecAndExpandReuse : (0 src : SourceGraph hw imports) -> (table : LayoutTable) -> (m : UIRModule) ->
+  Charged table sigs m.fns -> Either VerifyError
+    (Change src PhPostMemory PhPostMemory m (\(r : BodyRevision NoShallow m.fns) => revisedModule m r))
+runDropSpecAndExpandReuse src table m (Accepted batch same _) =
+  Revised <$> commit table m.fns batch same [] [] (\_, _, rest => rest)
 
 recordSites : Bool -> (table : LayoutTable) -> Callees -> (g : FnGraph) -> PendingChecks g ->
               Destinations g -> Own (CallCredits table g)

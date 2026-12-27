@@ -7,6 +7,7 @@ module UOp.Emit.LLVM.Types
 
 import Data.Bits
 import Data.List
+import Data.List.Elem
 import Data.Maybe
 import Data.SortedMap as SM
 import Data.String
@@ -14,10 +15,10 @@ import Linear.ST
 import Linear.String.Iterator as StrIter
 import UOp.Arena
 import UOp.Bits
-import UOp.Emit.Driver
 import public UOp.Emit.LLVM.PieceLayout
 import UOp.Emit.LLVM.Release
 import UOp.Emit.LLVM.Shard
+import public UOp.Emit.Stack
 import UOp.Op
 import UOp.ExtSym
 import UOp.TargetProofs
@@ -26,7 +27,8 @@ import UOp.Types
 import UOp.Pass.FrameCycles
 import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
-import UOp.Pass.ProfileHints
+import Front
+import UOp.Pass.Pipeline
 import UOp.Pass.STTables
 import public UOp.Pass.TailLoop
 
@@ -34,23 +36,6 @@ import public UOp.Pass.TailLoop
 %hide StrIter.unpack
 %hide StrIter.foldl
 %default total
-
--- 1. Emit Options & Canonical Node Flags
-
-public export
-record LlvmEmitOptions where
-  constructor MkLlvmEmitOptions
-  target         : TargetProfile
-  checkedRuntime : Bool
-  optimize       : Bool
-  debugInfo      : Bool
-  programName    : String
-  rustImports    : RustRegistry
-  profileHints   : ProfileHints
-  frameRoles     : FnFacts FrameRole
-
-export (.emitNvptxIr) : LlvmEmitOptions -> Bool
-(.emitNvptxIr) opts = hwBackend opts.target.hw == BackendPTX
 
 -- 2. Closed LLVM IR Type & Value Representations
 
@@ -378,7 +363,6 @@ Eq (STBlock s) where
 ||| Dense O(1) mutable function IR buffer: `blocks[bid]` IS block `bid` in
 ||| exact creation order. A block and a phi are named by themselves, so an
 ||| instruction, an edge or a branch cannot name one that does not exist.
-public export
 record STFnBuf (0 s : Type) where
   constructor MkSTFnBuf
   header       : String
@@ -401,7 +385,6 @@ newSTBlock bid lbl = do
   tr <- newSTRef (the (Maybe BlockTerm) Nothing)
   pure (MkSTBlock bid lbl ("%" ++ lbl) ps is tr)
 
-public export
 newSTFnBuf : String -> Maybe Nat -> ST s (STFnBuf s)
 newSTFnBuf hdr initDbgLoc = do
   nr <- newSTRef (the Nat 0)
@@ -413,7 +396,7 @@ newSTFnBuf hdr initDbgLoc = do
   pure (MkSTFnBuf hdr nr cb bs as (maybe "" (\lid => ", !dbg !" ++ show lid) initDbgLoc))
 
 ||| Reusable per-function lowering scratch tables allocated once per module and
-||| cleared on entry and exit of each function via `withFnCtx`.
+||| cleared on entry and exit of each assigned function.
 public export
 record FnScratch (0 s : Type) where
   constructor MkFnScratch
@@ -511,26 +494,25 @@ record DebugCtx (0 s : Type) where
   defaultFile : Nat
   filePoolRef : STRef s (StrMap Nat)
 
-||| Module-scoped mutable LLVM emission context (allocated once per module, never copied).
-public export
-record ModCtx (0 s : Type) where
-  constructor MkModCtx
-  uir                 : UIRModule
-  layouts             : LayoutTable
-  opts                : LlvmEmitOptions
+-- Shards share immutable signatures and sparse release facts. No mutable
+-- table escapes the computation which indexed the image.
+export
+data PlanIndex : (0 work : Distribution opts image) -> Type where
+  Indexed : FnFacts (Maybe FnEmitSig) -> List (Nat, Either () (List Nat)) ->
+            List (Nat, Nat) -> Bool -> PlanIndex work
+
+export
+planSharedPop : PlanIndex work -> Bool
+planSharedPop (Indexed _ _ _ pop) = pop
+
+record Buffers (0 s : Type) where
+  constructor MkBuffers
   unsizedCells        : SumTable s (UnsizedCells s)
-  fnSigs              : FnFacts (Maybe FnEmitSig)
   externSeenRef       : STRef s (StrMap ())
-  externDecls         : STVec s String
-  globals             : STVec s String
-  helperFns           : STVec s String
-  emittedFns          : STVec s String
-  nvptxKernels        : STVec s String
-  strPoolRef          : STRef s (StrMap String)
-  textPoolRef         : STRef s (StrMap String)
+  externDecls, globals, helperFns, emittedFns : STVec s String
+  strPoolRef, textPoolRef : STRef s (StrMap String)
   atomPool            : SumTable s (STNatMap s String)
-  sumReleaseKnown     : STBitSet s
-  sumReleaseChildDone : STBitSet s
+  sumReleaseKnown, sumReleaseChildDone : STBitSet s
   sumSccGroup         : SumTable s Nat
   cafGlobals          : STRef s (StrMap (), List (LlvmVal, Nat))
   mdPoolRef           : STRef s (StrMap Nat)
@@ -539,31 +521,101 @@ record ModCtx (0 s : Type) where
   attrGroupMapRef     : STRef s (StrMap Nat)
   attrGroupList       : STVec s String
   uniqueCounterRef    : STRef s Nat
-  shardRole           : ShardRole
-  helperVis           : HelperVis
   errRef              : STRef s (Maybe AdmitError)
   scratch             : FnScratch s
 
-||| Active-function builder context: pairs module state with a live `STFnBuf`
-||| so emitting into a missing function is unrepresentable by type.
-public export
+-- The graph, layouts and calling conventions are projections of one image.
+-- A helper can change linkage without replacing any part of that image.
+export
+data ModCtx : (0 s : Type) -> Type where
+  MkModCtx : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
+             {0 work : Distribution opts image} -> PlanIndex work -> (shard : CguShard) ->
+             (0 assigned : Elem shard (codeUnits (partitionPlan work))) -> HelperVis -> Buffers s -> ModCtx s
+
+export
+hiddenHelpers : ModCtx s -> ModCtx s
+hiddenHelpers (MkModCtx k opts image ix sh atSh _ buf) = MkModCtx k opts image ix sh atSh VisHidden buf
+
+buffers : ModCtx s -> Buffers s
+buffers (MkModCtx _ _ _ _ _ _ _ buf) = buf
+
+namespace ModCtx
+  export (.product) : ModCtx s -> ImageKind
+  (.product) (MkModCtx k _ _ _ _ _ _ _) = k
+  export (.shard) : ModCtx s -> CguShard
+  (.shard) (MkModCtx _ _ _ _ sh _ _ _) = sh
+  export (.uir) : ModCtx s -> UIRModule
+  (.uir) (MkModCtx _ _ image _ _ _ _ _) = emissionModule image.result
+  export (.layouts) : ModCtx s -> LayoutTable
+  (.layouts) (MkModCtx _ _ image _ _ _ _ _) = emissionLayouts image.result
+  export (.opts) : ModCtx s -> LlvmEmitOptions
+  (.opts) (MkModCtx _ opts _ _ _ _ _ _) = opts
+  export (.fnSigs) : ModCtx s -> FnFacts (Maybe FnEmitSig)
+  (.fnSigs) (MkModCtx _ _ _ (Indexed sigs _ _ _) _ _ _ _) = sigs
+  export (.shardRole) : ModCtx s -> ShardRole
+  (.shardRole) m = m.shard.role
+  export (.unsizedCells) : ModCtx s -> SumTable s (UnsizedCells s)
+  (.unsizedCells) m = (buffers m).unsizedCells
+  export (.externDecls) : ModCtx s -> STVec s String
+  (.externDecls) m = (buffers m).externDecls
+  export (.globals) : ModCtx s -> STVec s String
+  (.globals) m = (buffers m).globals
+  export (.helperFns) : ModCtx s -> STVec s String
+  (.helperFns) m = (buffers m).helperFns
+  export (.emittedFns) : ModCtx s -> STVec s String
+  (.emittedFns) m = (buffers m).emittedFns
+  export (.strPoolRef) : ModCtx s -> STRef s (StrMap String)
+  (.strPoolRef) m = (buffers m).strPoolRef
+  export (.textPoolRef) : ModCtx s -> STRef s (StrMap String)
+  (.textPoolRef) m = (buffers m).textPoolRef
+  export (.atomPool) : ModCtx s -> SumTable s (STNatMap s String)
+  (.atomPool) m = (buffers m).atomPool
+  export (.sumReleaseKnown) : ModCtx s -> STBitSet s
+  (.sumReleaseKnown) m = (buffers m).sumReleaseKnown
+  export (.sumReleaseChildDone) : ModCtx s -> STBitSet s
+  (.sumReleaseChildDone) m = (buffers m).sumReleaseChildDone
+  export (.sumSccGroup) : ModCtx s -> SumTable s Nat
+  (.sumSccGroup) m = (buffers m).sumSccGroup
+  export (.cafGlobals) : ModCtx s -> STRef s (StrMap (), List (LlvmVal, Nat))
+  (.cafGlobals) m = (buffers m).cafGlobals
+  export (.mdList) : ModCtx s -> STVec s String
+  (.mdList) m = (buffers m).mdList
+  export (.debugCtx) : ModCtx s -> Maybe (DebugCtx s)
+  (.debugCtx) m = (buffers m).debugCtx
+  export (.attrGroupList) : ModCtx s -> STVec s String
+  (.attrGroupList) m = (buffers m).attrGroupList
+  export (.errRef) : ModCtx s -> STRef s (Maybe AdmitError)
+  (.errRef) m = (buffers m).errRef
+  export (.scratch) : ModCtx s -> FnScratch s
+  (.scratch) m = (buffers m).scratch
+
+export
 record EmitCtx (0 s : Type) where
   constructor MkEmitCtx
-  mod : ModCtx s
+  owner : ModCtx s
   fb  : STFnBuf s
 
-||| Per-function UOp lowering context borrowing the module's single `FnScratch`
-||| owner via direct projection, with an undo trail isolating inline scopes.
-public export
-record FnCtx (0 s : Type) where
-  constructor MkFnCtx
-  emit    : EmitCtx s
-  fg      : FnGraph
-  fnCC    : CallConv
-  rgnCap  : Bound Regions
-  scratch : FnScratch s
+export (.mod) : EmitCtx s -> ModCtx s
+(.mod) ctx = ctx.owner
+
+export
+data FnCtx : (0 s : Type) -> Type where
+  MkFnCtx : (ctx : EmitCtx s) -> (sig : FnEmitSig) -> Bound Regions ->
+            {0 fg : FnGraph} -> (0 assigned : Elem fg ctx.mod.shard.fnEntries) ->
+            (0 selected : factAt ctx.mod.fnSigs fg.fnId = Just sig) -> FnCtx s
 
 namespace FnCtx
+  export (.emit) : FnCtx s -> EmitCtx s
+  (.emit) (MkFnCtx ctx _ _ _ _) = ctx
+  export (.fg) : FnCtx s -> FnGraph
+  (.fg) (MkFnCtx _ sig _ _ _) = sig.graph
+  export (.fnCC) : FnCtx s -> CallConv
+  (.fnCC) (MkFnCtx _ sig _ _ _) = sig.cc
+  export (.rgnCap) : FnCtx s -> Bound Regions
+  (.rgnCap) (MkFnCtx _ _ cap _ _) = cap
+  export (.scratch) : FnCtx s -> FnScratch s
+  (.scratch) fc = fc.emit.mod.scratch
+
   public export (.nodeMap)     : FnCtx s -> STMap UOpId s UOpNode
   (.nodeMap) fc = fc.scratch.nodeMap
 
@@ -576,8 +628,6 @@ namespace FnCtx
   public export (.bigCmpEqRes) : FnCtx s -> STMap UOpId s LlvmVal
   (.bigCmpEqRes) fc = fc.scratch.bigCmpEqRes
 
-||| Clear all 14 per-function lowering scratch tables.
-public export
 resetFnScratch : FnScratch s -> ST s ()
 resetFnScratch sc = do
   clearNatMap sc.nodeMap; clearNatMap sc.argMap; clearNatMap sc.rgnMap
@@ -587,38 +637,18 @@ resetFnScratch sc = do
   clearNatMap sc.bfsChildMap; clearNatMap sc.views; clearSTVec sc.bfsQueue
   clearNatMap sc.bigCmpEqOnly; clearNatMap sc.bigCmpEqRes
 
-||| Run `body` with a cleanly reset `FnCtx` over `ctx.mod.scratch` and release
-||| all per-function scratch references on exit.
-public export
-withFnCtx : EmitCtx s -> FnGraph -> CallConv -> (FnCtx s -> ST s a) -> ST s a
-withFnCtx ctx fg fnCC body = do
-  let sc = ctx.mod.scratch
-  resetFnScratch sc
-  res <- body (MkFnCtx ctx fg fnCC (regionCapacity fg) sc)
-  resetFnScratch sc
-  pure res
-
 -- Arguments and instruction results share an ID space. Only results
 -- have an instruction to inspect when choosing a lowering.
 public export
 lookupValueTy : FnCtx s -> UOpId -> ST s (Maybe Ty)
 lookupValueTy fc = lookupValueTyST fc.scratch.nodeMap fc.scratch.argMap
 
-buildFnSigsST : UIRModule -> LayoutTable -> LlvmEmitOptions -> ST s (FnFacts (Maybe FnEmitSig))
-buildFnSigsST uir lays opts = do
-  tails <- tailConventionsST opts.emitNvptxIr uir
+buildFnSigsST : UIRModule -> LayoutTable -> ST s (FnFacts (Maybe FnEmitSig))
+buildFnSigsST uir lays = do
+  tails <- tailConventionsST uir
   factsFrom Nothing uir.nextFn <$> mapListST (\fg => do
     isTail <- testBitST tails fg.fnId
     pure (fg.fnId, Just (MkFnEmitSig fg (llvmGlobalRef fg.fnName) (if isTail then CCTail else CCC) (llvmTy lays fg.retTy)))) uir.fns
-
-||| Shared read-only module-wide signature and layout cache reused across CGU shards.
-export
-record SharedModMeta (0 s : Type) (0 uir : UIRModule) (0 lays : LayoutTable) where
-  constructor MkSharedModMeta
-  steps        : SumTable s Nat
-  unsizedCells : SumTable s (UnsizedCells s)
-  fnSigs       : FnFacts (Maybe FnEmitSig)
-  scratch      : FnScratch s
 
 public export
 sumCtor : LayoutTable -> (sid, cid : Nat) -> Maybe (SumLayoutInfo, CtorLayout)
@@ -718,11 +748,8 @@ buildArmTagMapST fg = do
     readSTRef changed
   pure tags
 
-public export
-newSharedModMeta : (uir : UIRModule) -> (lays : LayoutTable) -> LlvmEmitOptions -> ST s (SharedModMeta s uir lays)
-newSharedModMeta uir lays opts = do
-  fnSigs <- buildFnSigsST uir lays opts
-  scratch <- newFnScratch
+unsizedCtors : UIRModule -> LayoutTable -> ST s (SumTable s (UnsizedCells s))
+unsizedCtors uir lays = do
   -- A reuse token carries no size and can cross function and shard boundaries.
   -- Only mark a constructor unsized when a reuse can actually supply a cell
   -- of a different (or unknown) allocation size class.
@@ -868,12 +895,10 @@ newSharedModMeta uir lays opts = do
           added <- markCtor dstSid dstCid
           whenST added (writeSTRef changed True))
       readSTRef changed)
-  steps <- newSumTable lays
-  pure (MkSharedModMeta steps unsized fnSigs scratch)
+  pure unsized
 
 -- Resolve the entire plan before the first shard can import a release.
 -- A recursive group owns one entry per sum, with initial depth zero.
-export
 indexSteps : SumTable s Nat -> List ReleaseGroup -> ST s ()
 indexSteps steps groups = forEachST groups (\g =>
   case g.releaseKind of
@@ -881,8 +906,24 @@ indexSteps steps groups = forEachST groups (\g =>
     _ => pure ())
 
 export
-indexShards : SharedModMeta s wire lays -> List CguShard -> ST s ()
-indexShards meta units = forEachST units (indexSteps meta.steps . releases)
+buildPlanIndex : (0 opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
+                 (work : Distribution opts image) -> PlanIndex work
+buildPlanIndex opts image work = runST (\s => do
+  let graph = emissionModule image.result
+      lays = emissionLayouts image.result
+      units = codeUnits (partitionPlan work)
+  sigs <- buildFnSigsST {s} graph lays
+  cells <- unsizedCtors graph lays
+  groups <- newSumTable lays
+  forEachST units (indexSteps groups . releases)
+  (us, steps) <- foldListST (\(us, st), si => do
+    us' <- case !(lookupSumEntry cells si.sumId) of
+             Nothing => pure us
+             Just RawSum => pure ((si.sumId, Left ()) :: us)
+             Just (ReusedCtors cm) => map (\cs => (si.sumId, Right (map fst cs)) :: us) (toListNatMap cm)
+    st' <- map (maybe st (\c => (si.sumId, c) :: st)) (lookupSumEntry groups si.sumId)
+    pure (us', st')) ([], []) lays.sums
+  pure (Indexed sigs us steps (any (any needsSharedPop . releases) units)))
 
 splitDebugPath : String -> (String, String)
 splitDebugPath path =
@@ -893,16 +934,24 @@ splitDebugPath path =
       in (if dir == "" then "/" else dir, if file == "" then path else file)
     _ => (".", if path == "" then "idris_module.idr" else path)
 
-public export
-newModCtxFromShared : (uir : UIRModule) -> (lays : LayoutTable) -> LlvmEmitOptions ->
-                      SharedModMeta s uir lays -> Nat -> ST s (ModCtx s)
-newModCtxFromShared uir lays opts shared fnHint = do
+export
+ctxFromPlanIndex : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
+                   (0 work : Distribution opts image) -> PlanIndex work -> (shard : CguShard) ->
+                   (0 assigned : Elem shard (codeUnits (partitionPlan work))) -> ST s (ModCtx s)
+ctxFromPlanIndex kind opts image work ix@(Indexed _ us st _) shard assigned = do
+  let lays = emissionLayouts image.result
+  unsized <- newSumTable lays
+  forEachST us (\(sid, e) => case e of
+    Left () => putSumEntry unsized sid RawSum
+    Right cs => fromListNatMap (length cs) (map (, ()) cs) >>= putSumEntry unsized sid . ReusedCtors)
+  steps <- newSumTable lays
+  forEachST st (\(sid, c) => putSumEntry steps sid c)
+  scratch <- newFnScratch
   externSeenRef <- newSTRef (the (StrMap ()) smEmpty)
   externDecls <- newSTVec 32
   globals <- newSTVec 32
   helperFns <- newSTVec 16
-  emittedFns <- newSTVec (max 16 fnHint)
-  nvptxKernels <- newSTVec 4
+  emittedFns <- newSTVec (max 16 (length shard.fnEntries))
   strPoolRef <- newSTRef (the (StrMap String) smEmpty)
   textPoolRef <- newSTRef (the (StrMap String) smEmpty)
   atomPool <- newSumTable lays
@@ -912,7 +961,7 @@ newModCtxFromShared uir lays opts shared fnHint = do
   mdPoolRef <- newSTRef (smInsert "!{}" (the Nat 0) smEmpty)
   mdList <- newSTVec 16
   _ <- pushSTVec mdList "!{}"
-  mDbg <- ifST (opts.debugInfo && not opts.emitNvptxIr && hwBackend opts.target.hw == BackendCpu)
+  mDbg <- ifST (opts.debugInfo && hwBackend opts.target.hw == BackendCpu)
             (do let defPath = if opts.programName == "" then "idris_module.idr" else opts.programName
                     (defDir, defFile) = splitDebugPath defPath
                     optStr = if opts.optimize then "true" else "false"
@@ -929,18 +978,10 @@ newModCtxFromShared uir lays opts shared fnHint = do
   attrGroupList <- newSTVec 16
   uniqueCounterRef <- newSTRef (the Nat 0)
   errRef <- newSTRef (the (Maybe AdmitError) Nothing)
-  pure (MkModCtx uir lays opts shared.unsizedCells shared.fnSigs
-          externSeenRef externDecls globals helperFns emittedFns nvptxKernels
-          strPoolRef textPoolRef atomPool
-          sumReleaseKnown sumReleaseChildDone shared.steps
-          cafGlobals mdPoolRef mdList mDbg attrGroupMapRef attrGroupList
-          uniqueCounterRef ShardSingle VisInternal errRef shared.scratch)
-
-public export
-newModCtx : UIRModule -> LayoutTable -> LlvmEmitOptions -> ST s (ModCtx s)
-newModCtx uir lays opts = do
-  shared <- newSharedModMeta uir lays opts
-  newModCtxFromShared uir lays opts shared (length uir.fns)
+  pure (MkModCtx kind opts image ix shard assigned VisInternal
+    (MkBuffers unsized externSeenRef externDecls globals helperFns emittedFns
+      strPoolRef textPoolRef atomPool sumReleaseKnown sumReleaseChildDone steps
+      cafGlobals mdPoolRef mdList mDbg attrGroupMapRef attrGroupList uniqueCounterRef errRef scratch))
 
 ||| Bind an SSA value in `fc.scratch.vals`, logging to `valTrail` only inside inline scopes.
 public export
@@ -992,31 +1033,31 @@ failEmitVal ctx err = do recordError ctx.mod err; pure unitVal
 public export
 freshUnique : ModCtx s -> ST s Nat
 freshUnique mod = do
-  n <- readSTRef mod.uniqueCounterRef
-  writeSTRef mod.uniqueCounterRef (S n)
+  n <- readSTRef (buffers mod).uniqueCounterRef
+  writeSTRef (buffers mod).uniqueCounterRef (S n)
   pure n
 
 public export
 internAttrGroup : ModCtx s -> String -> ST s (Maybe Nat)
 internAttrGroup _ "" = pure Nothing
 internAttrGroup mod txt = do
-  am <- readSTRef mod.attrGroupMapRef
+  am <- readSTRef (buffers mod).attrGroupMapRef
   case smLookup txt am of
     Just gid => pure (Just gid)
     Nothing  => do
       gid <- pushSTVec mod.attrGroupList txt
-      writeSTRef mod.attrGroupMapRef (smInsert txt gid am)
+      writeSTRef (buffers mod).attrGroupMapRef (smInsert txt gid am)
       pure (Just gid)
 
 public export
 internMd : ModCtx s -> String -> ST s Nat
 internMd mod body = do
-  mp <- readSTRef mod.mdPoolRef
+  mp <- readSTRef (buffers mod).mdPoolRef
   case smLookup body mp of
     Just mid => pure mid
     Nothing  => do
       mid <- pushSTVec mod.mdList body
-      writeSTRef mod.mdPoolRef (smInsert body mid mp)
+      writeSTRef (buffers mod).mdPoolRef (smInsert body mid mp)
       pure mid
 
 public export
@@ -1034,13 +1075,13 @@ freshSelfRefLoopMd mod extras = do
 
 declareExternWith : Bool -> ModCtx s -> ExternDecl -> ST s String
 declareExternWith hidden mod decl = do
-  seen <- readSTRef mod.externSeenRef
+  seen <- readSTRef (buffers mod).externSeenRef
   case smLookup decl.name seen of
     Just _  => pure decl.name
     Nothing => do
       mGrp <- internAttrGroup mod decl.fnAttrs
       ignore (pushSTVec mod.externDecls (formatExternDecl mod.opts.target.hw hidden mGrp decl))
-      modifySTRef mod.externSeenRef (smInsert decl.name ())
+      modifySTRef (buffers mod).externSeenRef (smInsert decl.name ())
       pure decl.name
 
 public export
@@ -1111,15 +1152,39 @@ withFnBuf mod texts hdr dbgLoc body = do
   body (MkEmitCtx mod fb)
   ignore (pushSTVec texts !(renderFnBufST fb))
 
-public export
+export
 withHelperFnBuf : ModCtx s -> String -> Maybe Nat -> (EmitCtx s -> ST s ()) -> ST s ()
-withHelperFnBuf mod hdr = withFnBuf mod mod.helperFns $ case mod.helperVis of
+withHelperFnBuf mod@(MkModCtx _ _ _ _ _ _ vis _) hdr = withFnBuf mod mod.helperFns $ case vis of
   VisInternal => hdr
   VisHidden   => promoteInternalToHidden hdr
 
-public export
+export
 withEmittedFnBuf : ModCtx s -> String -> Maybe Nat -> (EmitCtx s -> ST s ()) -> ST s ()
 withEmittedFnBuf mod = withFnBuf mod mod.emittedFns
+
+-- Header and body share a single lookup in this shard's image.
+export
+withAssignedBodies : (mod : ModCtx s) -> (FnEmitSig -> ST s (String, Maybe Nat)) ->
+                     (FnCtx s -> ST s ()) -> ST s ()
+withAssignedBodies mod header body = go mod.shard.fnEntries (\p => p)
+  where
+    emit : (fg : FnGraph) -> (0 assigned : Elem fg mod.shard.fnEntries) -> ST s ()
+    emit fg assigned with (factAt mod.fnSigs fg.fnId) proof selected
+      _ | Nothing = recordError mod (ErrMissingFunction fg.fnId)
+      _ | Just sig = do
+        (hdr, loc) <- header sig
+        fb <- newSTFnBuf hdr loc
+        resetFnScratch mod.scratch
+        body (MkFnCtx (MkEmitCtx mod fb) sig (regionCapacity sig.graph) assigned selected)
+        resetFnScratch mod.scratch
+        ignore (pushSTVec mod.emittedFns !(renderFnBufST fb))
+
+    go : (todo : List FnGraph) ->
+         (0 owns : {0 fg : FnGraph} -> Elem fg todo -> Elem fg mod.shard.fnEntries) -> ST s ()
+    go [] _ = pure ()
+    go (fg :: rest) owns = unlessST !(hasError mod) $ do
+      emit fg (owns Here)
+      go rest (\p => owns (There p))
 
 public export
 freshReg : EmitCtx s -> String -> ST s String

@@ -1779,96 +1779,22 @@ runPerceusOnFnST calls layouts counters note fg =
     runReusePairingOnEnvST env layouts (map (.rgnId) fg.regions)
     materializeFnST fg idx.defs idx.rgnTbl newVec
 
--- Preparation reaches a separate fixed point on each module. A physical
--- body depends only on its exact prepared graph, the common layouts,
--- and the modes of every direct call it makes. Eq ConstVal
--- compares represented words, so also check the original integer bits.
-sameInputs : CalleeModes -> CalleeModes -> FnGraph -> FnGraph -> FnGraph -> Bool
-sameInputs earlier current f g result =
-  result.fnId == f.fnId && calleeParamCtors f.fnId earlier == calleeParamCtors f.fnId current
-    && { nodes := [] } f == { nodes := [] } g && agree f.nodes g.nodes
-  where
-    same : UOpNode -> UOpNode -> Bool
-    same x y = case directCall x of
-      Just ct => case calleeArgs ct.callee earlier of
-        Just ps => maybe False (sameArgumentSpecs ps) (calleeArgs ct.callee current)
-        Nothing => False
-      Nothing => case (x.instr, y.instr) of
-        (InstConst (CBits _ _ a), InstConst (CBits _ _ b)) => a == b
-        _ => True
-
-    agree : List UOpNode -> List UOpNode -> Bool
-    agree [] [] = True
-    agree (x :: xs) (y :: ys) = x == y && same x y && agree xs ys
-    agree _ _ = False
-
-record CompletedRows where
-  constructor Finished
-  facts : CalleeModes
-  rows : FnFacts (Maybe (FnGraph, FnGraph))
-
--- The sole reusable body is the result at this id in the selected run.
--- Only the proofs of lookup and input agreement erase.
-data RowPlan : (0 source : Maybe CompletedRows) -> (0 calls : CalleeModes) -> (0 f : FnGraph) -> Type where
-  Fresh : RowPlan source calls f
-  Shared : (0 g : FnGraph) -> (body : FnGraph) ->
-           (0 found : factAt sel.rows f.fnId = Just (g, body)) ->
-           (0 exact : sameInputs calls sel.facts f g body = True) ->
-           RowPlan (Just sel) calls f
-
-chooseRow : (source : Maybe CompletedRows) -> (calls : CalleeModes) -> (f : FnGraph) -> RowPlan source calls f
-chooseRow Nothing _ _ = Fresh
-chooseRow (Just sel) calls f with (factAt sel.rows f.fnId) proof found
-  _ | Nothing = Fresh
-  _ | Just (g, body) with (sameInputs calls sel.facts f g body) proof same
-    _ | False = Fresh
-    _ | True = Shared g body found same
-
-runMemoryModule : OptNotesConfig -> CalleeModes -> UIRModule -> LayoutTable -> Nat -> Maybe CompletedRows ->
-                  ((UIRModule, MemoryStats), List OptNote)
-runMemoryModule noteCfg calls mod layouts borrowCnt reuse =
-  if isNil mod.fns then ((mod, { borrowParams := borrowCnt } zeroMemoryStats), [])
-  else runST (\s => do
-    counters <- newMemCounters {s} zeroMemoryStats
-    noteLog <- newOptNoteLog noteCfg
-    fns' <- mapListST (\fg => case chooseRow reuse calls fg of
-      Shared _ done _ _ => pure done
-      Fresh => runPerceusOnFnST calls layouts counters (emitOptNoteST noteLog PassPerceusReuse fg.fnName) fg) mod.fns
-    st <- readMemStats borrowCnt counters
-    notes <- readOptNotesST noteLog
-    pure (({ fns := fns' } mod, st), notes))
-
--- Keep the input and its actual result together only while discharging
--- the original promise. Stats always come from the selected module.
+-- There is one allocation. Each rewrite that removed an original call
+-- must transport its uniqueness obligation, even if the callee is dead.
 export
-data MemoryRun : (0 imports : RustRegistry) -> (0 layouts : LayoutTable) -> Type where
-  Rows : (0 cfg : OptNotesConfig) -> (calls : CalleeModes) -> (source : UIRModule) -> (0 count : Nat) ->
-         (result : ((UIRModule, MemoryStats), List OptNote)) -> (borrowNotes : List OptNote) ->
-         (0 produced : runMemoryModule cfg calls source layouts count Nothing = result) ->
-         MemoryRun imports layouts
-
-export
-allocateRowsWithNotes : (cfg : OptNotesConfig) -> (protect : FnId -> Bool) -> (layouts : LayoutTable) ->
-                        {0 side : Side} -> {0 d : Demands} ->
-                        (1 job : Pipeline.Start (MemoryAt (Allocate side)) (cfg, protect, layouts) d) ->
-                        (0 linked : LinkedProof PhPostArrays imports (demandProgram d)) -> MemoryRun imports layouts
-allocateRowsWithNotes cfg protect layouts job linked = case preparedCallsWithNotes cfg protect layouts job linked of
-  (calls, source, count, ns) => Rows cfg calls source count (runMemoryModule cfg calls source layouts count Nothing) ns Refl
-
-export
-memoryOutput : MemoryRun imports layouts -> (UIRModule, MemoryStats)
-memoryOutput (Rows _ _ _ _ (result, _) _ _) = result
-
-export
-memoryNotes : MemoryRun imports layouts -> List OptNote
-memoryNotes (Rows _ _ _ _ (_, notes) borrowed _) = borrowed ++ notes
-
-export
-originalMemory : (layouts : LayoutTable) -> {0 d : Demands} ->
-                 (1 job : Pipeline.Start (MemoryAt OriginalConvention) (OptNotesOff, the (FnId -> Bool) (const False), layouts) d) ->
-                 (0 linked : LinkedProof PhPostArrays imports (demandProgram d)) -> MemoryRun imports layouts -> UIRModule
-originalMemory layouts job linked (Rows _ current source _ ((owned, _), _) _ _) =
-  case preparedCallsWithNotes OptNotesOff (const False) layouts job linked of
-    (earlier, original, count, _) =>
-      let rows = factsFrom Nothing source.nextFn (zipWith (\g, f => (g.fnId, Just (g, f))) source.fns owned.fns)
-      in fst (fst (runMemoryModule OptNotesOff earlier original layouts count (Just (Finished current rows))))
+allocateRowsWithNotes : (0 src : SourceGraph hw imports) ->
+                        (cfg : OptNotesConfig) -> (protect : FnId -> Bool) -> (layouts : LayoutTable) ->
+                        {0 d : Demands} -> (1 job : Pipeline.Start MemoryAt (cfg, protect, layouts) d) ->
+                        (0 linked : LinkedProof PhPostArrays imports (demandProgram d)) ->
+                        Change src PhPostArrays PhPostMemory (demandProgram d)
+                          (\(r : (UIRModule, MemoryStats, List OptNote)) => fst r)
+allocateRowsWithNotes src cfg protect layouts job linked =
+  case preparedCallsWithNotes src cfg protect layouts job linked of
+    Revised (calls, source, count, borrowed) modes =>
+      let (out, stats, notes) = runST (\s => do
+            counters <- newMemCounters {s} zeroMemoryStats
+            log <- newOptNoteLog cfg
+            bodies <- mapListST (\f => runPerceusOnFnST calls layouts counters
+                        (emitOptNoteST log PassPerceusReuse f.fnName) f) source.fns
+            pure ({ fns := bodies } source, !(readMemStats count counters), !(readOptNotesST log)))
+      in Revised (out, stats, borrowed ++ notes) (compose modes)

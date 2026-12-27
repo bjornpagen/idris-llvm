@@ -845,7 +845,8 @@ tailOutput : TailRun cfg program layouts -> (UIRModule, TailStats, List OptNote)
 tailOutput (Lowered result _) = result
 
 export
-runTailPassWithNotes : (cfg : OptNotesConfig) -> (layouts : LayoutTable) ->
+runTailPassWithNotes : (0 src : SourceGraph hw imports) -> (cfg : OptNotesConfig) -> (layouts : LayoutTable) ->
                        {0 program : VerifiedModule PhPostMemory imports} ->
-                       (1 job : Pipeline.Start TailAt (cfg, layouts) program) -> TailRun cfg program layouts
-runTailPassWithNotes cfg layouts job = takeInput job (\(Given program) => Lowered (lowerTails cfg program layouts) Refl)
+                       (1 job : Pipeline.Start TailAt (cfg, layouts) program) ->
+                       Change src PhPostMemory PhPostTRMC program.mod (\(r : TailRun cfg program layouts) => fst (tailOutput r))
+runTailPassWithNotes src cfg layouts job = takeInput job (\(Given program) => Revised (Lowered (lowerTails cfg program layouts) Refl))

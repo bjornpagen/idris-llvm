@@ -22,6 +22,7 @@ modules
   , UOp.Emit.Error
   , UOp.Emit.LLVM.Shard
   , UOp.Emit.TimeTrace
+  , UOp.Emit.Stack
   , UOp.Emit.Driver
   , UOp.Emit.LLVM.Types
   , UOp.Emit.LLVM.Constants
@@ -34,4 +35,3 @@ modules
   , UOp.Emit.LLVM.Control
   , UOp.Emit.LLVM.Module
   , UOp.Emit.Wasm
-  , UOp.Emit.Main

@@ -87,8 +87,9 @@ record MetalMmaPlanInfo (p : GpuProfileId) where
 
 -- The verifier tied each operand slot to the matching read or store.
 -- Resolve the binding names in that same kernel, including all partials.
-parseMetalMmaPlan : GpuKernelSpec p -> CheckedContraction p -> Either MetalFault (MetalMmaPlanInfo p)
-parseMetalMmaPlan spec m = do
+parseMetalMmaPlan : (spec : GpuKernelSpec p) -> (m : CheckedContraction p) ->
+                    (0 chosen : spec.launch = MapTiledMma m) -> Either MetalFault (MetalMmaPlanInfo p)
+parseMetalMmaPlan spec m _ = do
   let param = paramAt spec
   a <- param m.desc.lhsSlot
   b <- param m.desc.rhsSlot
@@ -706,19 +707,21 @@ mmaContractComment plan =
        _ => ""
 
 export
-emitTensorMmaKernel : GpuKernelSpec p -> MetalState -> Either MetalFault MetalState
-emitTensorMmaKernel spec st0 = do
-  let MapTiledMma m = spec.launch | _ => Left (MetalMissingTile spec.name)
-  plan <- parseMetalMmaPlan spec m
+emitTensorMmaKernel : {auto 0 apple : gpuBackend p = BackendMetal} ->
+                      (spec : GpuKernelSpec p) -> (m : CheckedContraction p) ->
+                      (0 chosen : spec.launch = MapTiledMma m) -> Either MetalFault MetalState
+emitTensorMmaKernel spec m chosen = do
+  start <- beginMetal spec
+  plan <- parseMetalMmaPlan spec m chosen
   let emitHdr : MetalState -> MetalState
-      emitHdr s = emitSignature spec (emitLine 0 (mmaContractComment plan) s)
+      emitHdr s = {linesRev := start.linesRev ++ (mmaContractComment plan :: s.linesRev)} start
   case m.engine of
-    Metal4CoopMatrix => emitMetal4CoopTensorMma plan (emitHdr st0)
+    Metal4CoopMatrix => emitMetal4CoopTensorMma plan (emitHdr initMetalState)
     AppleMatrix =>
       case plan.kindPlan of
         KindStore store =>
-          let start = case store of StoreGeGlu {} => emitGeGluHelper st0; _ => st0
-          in Right (emitSimdgroupMma plan store (emitHdr start))
+          let helpers = case store of StoreGeGlu {} => emitGeGluHelper initMetalState; _ => initMetalState
+          in Right (emitSimdgroupMma plan store (emitHdr helpers))
         KindOnlineVocabStage1 vocabPlan =>
-          Right (emitOnlineVocabStage1Mma plan vocabPlan (emitHdr (emitFormBOnlineHelpers vocabPlan.chunkLaw st0)))
+          Right (emitOnlineVocabStage1Mma plan vocabPlan (emitHdr (emitFormBOnlineHelpers vocabPlan.chunkLaw initMetalState)))
     _ => Left (MetalPtxTile spec.name)

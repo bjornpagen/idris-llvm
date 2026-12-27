@@ -20,6 +20,7 @@ import Data.IORef
 import Data.List1
 import Data.SortedMap
 import Data.String
+import Hash.KT128
 
 import Libraries.Data.IntMap
 import Libraries.Data.NameMap
@@ -400,31 +401,23 @@ findSetTotal (_ :: xs) = findSetTotal xs
 
 %prefix_record_projections off
 
-||| A module as the session numbers it the first time it finds it (its file
-||| searched for, its build begun): every table the session keeps of the
-||| modules' files, and every context's names of a module's file, address
-||| the module by this number, so no reader after that compares the
-||| module's name.
+||| The number addresses session tables. Only the name travels with a definition.
 public export
 record ModuleNumber where
   constructor MkModuleNumber
   number : Int
+  moduleName : ModuleIdent
 
 %prefix_record_projections on
 
--- A context entry. If it's never been looked up, we haven't decoded the
--- binary blob yet, so decode it first time. A coded entry carries the full
--- name its TTC keys it by, its definition's `fullname`, so naming it decodes
--- nothing.
+-- Only local definitions have no producer. Both caches store the same read.
 public export
-data ContextEntry : Type where
-     Coded : ModuleNumber -> -- the module whose file holds it
-             Name -> -- the full name its TTC keys it by
-             FileTables -> -- the tables of that file
-             Binary -> -- its bytes there
-             ContextEntry
-     LoadedDef : ModuleNumber -> GlobalDef -> ContextEntry
-     Decoded : GlobalDef -> ContextEntry
+LoadedDef : Type
+LoadedDef = ((ModuleIdent, Digest), GlobalDef)
+
+public export
+data ContextEntry = Coded ModuleNumber Digest Name FileTables Binary
+                  | Decoded (Either GlobalDef LoadedDef)
 
 ||| What a context holds at a position it made: the name the position was
 ||| claimed for, while nothing is defined there (a declaration whose type is
@@ -599,11 +592,6 @@ applyWalked (MkWalkedModule defs reached) u
 export
 unimportedEntry : Name -> Unimported -> Maybe ContextEntry
 unimportedEntry n u = lookup n u.definitions
-
-||| A definition of a module walked, as this context decoded it.
-export
-decodedUnimported : Name -> GlobalDef -> Unimported -> Unimported
-decodedUnimported n def = { definitions $= insert n (Decoded def) }
 
 -- All the GlobalDefs. We can only have one context, because name references
 -- point at locations in here, and if we have more than one the indices won't

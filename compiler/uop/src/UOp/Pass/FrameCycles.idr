@@ -18,6 +18,7 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
+import UOp.Pass
 import UOp.Typed
 import UOp.Types
 import UOp.Pass.InlineGraph
@@ -722,10 +723,11 @@ lowerCyclicSccST sccId layouts cycle next fns roles evidence = do
 ||| Plan and lower every non-tail recursive call cycle onto the contiguous LIFO
 ||| frame stack with explicit frame operations and mandatory tail transfers.
 public export
-runFrameCyclePlanningWithStats : (source : UIRModule) -> (layouts : LayoutTable) ->
-  (counted : Counted layouts source) ->
-  Either FrameError (m : UIRModule ** (FrameStats, FrameLoans layouts source counted m))
-runFrameCyclePlanningWithStats mod0 layouts counted = runST (\s => do
+runFrameCyclePlanningWithStats : (0 src : SourceGraph hw imports) -> (source : UIRModule) ->
+  (layouts : LayoutTable) -> (counted : Counted layouts source) ->
+  Either FrameError (Change src PhPostTRMC PhPostFrames source
+    (\(r : (m : UIRModule ** (FrameStats, FrameLoans layouts source counted m))) => fst r))
+runFrameCyclePlanningWithStats src mod0 layouts counted = runST (\s => do
   let end = mod0.nextFn
   fns <- newSTNatMap {s, a = FrameSlot layouts} end
   forEachST (countedRows counted) (\paid@(g ** _) => insertST fns g.fnId (Original paid))
@@ -749,5 +751,5 @@ runFrameCyclePlanningWithStats mod0 layouts counted = runST (\s => do
   acts <- toListSTVec evidence
   last <- readSTRef next
   parts <- readSTRef roles
-  pure (Right (MkUIRModule mod0.entry last mod0.sums mod0.closures (map graph rows) **
-               (stats, Delivered acts (factsFrom Direct last parts) rows Refl))))
+  pure (Right (Revised (MkUIRModule mod0.entry last mod0.sums mod0.closures (map graph rows) **
+               (stats, Delivered acts (factsFrom Direct last parts) rows Refl)))))

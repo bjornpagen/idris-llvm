@@ -27,8 +27,7 @@ import Front.Lower.Unify
 import Front.Prims.Types
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
-import Hash.KT128
-import Idris.ProcessIdr
+import Idris.Snapshot
 import UOp.Types
 
 %default total
@@ -38,7 +37,6 @@ data ElimStepKind = OneLayerCase | InductiveStrict | InductiveDelayed
 public export
 data RepReject
   = RejNotOwnerScoped Name
-  | RejChangedProducer Name
   | RejUntrustedFamily Name
   | RejBadCtorTag Name Int Int
   | RejRetainedIndex Name
@@ -55,12 +53,11 @@ data RepReject
 public export
 Show RepReject where
   show (RejNotOwnerScoped n) = "family " ++ show n ++ " lacks a module-owned declaration"
-  show (RejChangedProducer n) = "installed dependencies changed during lowering of " ++ show n
   show (RejUntrustedFamily n) = "declaration " ++ show n ++ " failed transitive totality/positivity audit"
   show (RejBadCtorTag n got exp) = "constructor " ++ show n ++ " has tag " ++ show got ++ ", required " ++ show exp
   show (RejRetainedIndex n) = "constructor " ++ show n ++ " retains runtime Nat index"
   show (RejBadCtorTelescope n) = "constructor " ++ show n ++ " requires runtime head then tail"
-  show (RejOwnershipMismatch n) = "constructor " ++ show n ++ " requires linear ownership incompatible with Owned carrier"
+  show (RejOwnershipMismatch n) = show n ++ " requires an unrestricted runtime operand for the carrier"
   show (RejNonErasedMotive n) = "eliminator " ++ show n ++ " does not erase its motive"
   show (RejBadElimBody n) = "eliminator " ++ show n ++ " must match the family directly and implement its base and step methods"
   show (RejStrictnessMismatch n) = "eliminator " ++ show n ++ " delays its self-call where its step does not, or the reverse"
@@ -74,19 +71,6 @@ refuseSequenceRep : FC -> RepReject -> FrontErr
 refuseSequenceRep fc rej =
   refuse RefType fc ("invalid custom sequence representation: " ++ show rej)
     "satisfy the indexed-sequence representation contract or remove the malformed eliminator"
-
--- The tail is always last. The index can precede the head or follow it.
-slots : ConsOrder ar -> (Nat, Nat)
-slots ListOrder  = (1,2)
-slots BeforeType = (2,3)
-slots BeforeHead = (2,3)
-slots BeforeTail = (1,3)
-
-fields : ConsOrder ar -> List a -> Maybe (a, a)
-fields order args = do
-  let (h,t) = slots order
-  guard (length args == S t)
-  [| MkPair (getAt h args) (getAt t args) |]
 
 record ElimSig where
   constructor MkElimSig
@@ -115,9 +99,6 @@ isZeroTerm tm = case stripWrap tm of
   Ref _ (DataCon 0 0) zn => classifyDataCon zn == Just DCZ
   PrimVal _ (BI 0) => True
   _ => False
-
-isLocalIdx : Nat -> Term vs -> Bool
-isLocalIdx want tm = case stripWrap tm of Local _ _ i _ => i == want; _ => False
 
 isLocalPos : Nat -> Nat -> Term vs -> Bool
 isLocalPos depth targetPos tm = targetPos < depth && isLocalIdx (minus depth (S targetPos)) tm
@@ -197,9 +178,8 @@ stepCase f n erased = go 0 Nothing Nothing Nothing Nothing Nothing
 verifyListCarrier : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                     Name -> Core (Either RepReject CarrierInfo)
 verifyListCarrier fam = do
-  defs <- get Ctxt
   let bad : Either RepReject CarrierInfo = Left (RejMissingCarrier fam)
-  Just tdef <- lookupCtxtExact listN defs.gamma | Nothing => pure bad
+  Just (tdef ** _) <- resolveDeclaration (!(get LSt)).world listN | Nothing => pure bad
   TCon 1 _ _ fl [] (Just [c0, c1]) _ <- pure tdef.definition | _ => pure bad
   False <- pure fl.external | True => pure bad
   Just (DeclaredCtor full0 0 1 _ (Bind _ _ (Pi _ q _ dom) end) _) <- constructorDecl c0 | _ => pure bad
@@ -219,14 +199,14 @@ isMotiveType _ _ _ _ _ = False
 
 -- A method or result must instantiate the motive. Merely accepting a
 -- predicate claims nothing. Count private and malformed claims before validation.
-methods : {auto c : Ref Ctxt Defs} -> Namespace -> Name -> Core (List (Name, GlobalDef, ClosedTerm))
-methods ns f = do
+methods : {auto c : Ref Ctxt Defs} -> CheckedWorld -> Namespace -> Name -> Core (List (Name, GlobalDef, ClosedTerm, ModuleIdent))
+methods world ns f = do
   defs <- get Ctxt
   flip mapMaybeM (sortBy contentOrder (foldlNames own [] defs.gamma.resolvedAs)) $ \n => do
-    Just gd <- lookupCtxtExact n defs.gamma | Nothing => throw (UndefinedName EmptyFC n)
+    Just (gd ** owner) <- resolveDeclaration world n | Nothing => throw (UndefinedName EmptyFC n)
     (PMDef {}, OwnDefinition) <- pure (gd.definition, gd.belongsTo) | _ => pure Nothing
     ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
-    pure (toMaybe (claims 0 [] ty) (n,gd,ty))
+    pure (toMaybe (claims 0 [] ty) (n,gd,ty,producerModule owner))
   where
     own : List Name -> Name -> Int -> List Name
     own acc n@(NS owner (UN (Basic _))) _ = if owner == ns then n :: acc else acc
@@ -301,32 +281,6 @@ classifyElimTelescope fam nilCon consCon fnName ty =
       else Just (Right (MkElimSig fnName d pPos zPos sPos xPos kind))
     go _ _ _ _ _ _ _ _ = Nothing
 
--- Shared strict two-branch constructor CaseTree verifier (no lets, defaults, or swapped tags).
-matchTwoCtorCase : {auto c : Ref Ctxt Defs} -> {0 pmArgs : Scope} ->
-                   Body pmArgs -> Nat -> Name -> ConsShape ar -> e ->
-                   ({0 vs : Scope} -> Nat -> Term vs -> Either e ()) ->
-                   ({0 vs : Scope} -> Nat -> Nat -> Nat -> Term vs -> Either e ()) -> Core (Either e ())
-matchTwoCtorCase body scrutPos nilCon shape wrong checkNil checkCons =
-  walkTree body $ \leaf, tree => case tree of
-    Case idx _ _ [a1, a2] => do
-      True <- pure (idx == scrutPos) | False => pure (Left wrong)
-      Right r1 <- checkAlt leaf a1 | Left err => pure (Left err)
-      Right r2 <- checkAlt leaf a2 | Left err => pure (Left err)
-      pure (if r1 /= r2 then Right () else Left wrong)
-    _ => pure (Left wrong)
-  where
-    checkAlt : {0 t : Scoped} -> {0 vs : Scope} -> Leaves t -> CaseAlt' t vs -> Core (Either e Int)
-    checkAlt leaf (ConCase cn tag cargs (STerm _ rhs)) = do
-      fullC <- toFullNames cn
-      rtm <- leafTerm leaf rhs >>= toFullNames
-      let nCargs = length cargs
-      pure $ map (const tag) $
-        if fullC == nilCon && tag == 0 && nCargs == 1 then checkNil nCargs rtm
-        else if fullC == shape.ctorName && tag == 1 then
-          let (h,t) = slots shape.order in if nCargs == S t then checkCons nCargs h t rtm else Left wrong
-        else Left wrong
-    checkAlt _ _ = pure (Left wrong)
-
 -- No default, let, hidden recursion or change to the motive/methods.
 verifyElimBody : {auto c : Ref Ctxt Defs} -> Name -> ConsShape 4 -> ElimSig -> GlobalDef -> Core (Either RepReject ())
 verifyElimBody z s sig gd = do
@@ -367,43 +321,32 @@ discoverSequenceRep raw = do
   f <- toFullNames raw
   NS ns (UN (Basic _)) <- pure f | _ => pure (Right Nothing)
   fam <- family f
-  let owner = nsAsModuleIdent ns
-  let Nothing = fam.seqLayout
-    | Just Nothing => pure (Right Nothing)
-    | Just (Just known) => do
-        key <- installedKey EmptyFC owner
-        pure (if key == known.producerKey then Right (Just (MkSequenceRep f known)) else Left (RejChangedProducer f))
   let Nothing = fam.kind | Just _ => pure (Right Nothing)
-  Just gd <- lookupCtxtExact f (!(get Ctxt)).gamma | Nothing => settle f Nothing
-  TCon 2 _ _ fl [] (Just [c0,c1]) _ <- pure gd.definition | _ => settle f Nothing
+  let world = (!(get LSt)).world
+  Just (gd ** owner) <- resolveDeclaration world f | Nothing => pure (Left (RejNotOwnerScoped f))
+  TCon 2 _ _ fl [] (Just [c0,c1]) _ <- pure gd.definition | _ => pure (Right Nothing)
   Bind _ _ (Pi _ _ _ domA) (Bind _ _ (Pi _ _ _ domN) ret) <- unfoldPiSpine Env.empty gd.type >>= toFullNames
-    | _ => settle f Nothing
-  True <- pure (isTypeTerm domA && isNatTy domN && isTypeTerm ret && not fl.external) | False => settle f Nothing
+    | _ => pure (Right Nothing)
+  True <- pure (isTypeTerm domA && isNatTy domN && isTypeTerm ret && not fl.external) | False => pure (Right Nothing)
   Just x <- constructorDecl c0 | _ => pure (Left (RejUntrustedFamily f))
   Just y <- constructorDecl c1 | _ => pure (Left (RejUntrustedFamily f))
   (DeclaredCtor z zt 1 _ ztp _, DeclaredCtor s st 4 er stp _) <- pure (if x.ctorArity == 1 then (x,y) else (y,x))
-    | _ => settle f Nothing
-  True <- pure (emptyCase f ztp) | False => settle f Nothing
-  Just step <- pure (stepCase f s er stp) | Nothing => settle f Nothing
-  [(n,elim,sig)] <- methods ns f
-    | [] => settle f Nothing
-    | ((n,_,_) :: (m,_,_) :: _) => pure (Left (RejAmbiguousRealization n m))
-  True <- pure (fcModuleIdent gd.location == Just owner) | False => pure (Left (RejNotOwnerScoped f))
-  True <- pure (fcModuleIdent elim.location == Just owner) | False => pure (Left (RejNotOwnerScoped n))
+    | _ => pure (Right Nothing)
+  True <- pure (emptyCase f ztp) | False => pure (Right Nothing)
+  Just step <- pure (stepCase f s er stp) | Nothing => pure (Right Nothing)
+  [(n,elim,sig,origin)] <- methods world ns f
+    | [] => pure (Right Nothing)
+    | ((n,_,_,_) :: (m,_,_,_) :: _) => pure (Left (RejAmbiguousRealization n m))
+  True <- pure (origin == producerModule owner) | False => pure (Left (RejNotOwnerScoped n))
   True <- pure (zt == 0) | False => pure (Left (RejBadCtorTag z zt 0))
   True <- pure (st == 1) | False => pure (Left (RejBadCtorTag s st 1))
   Right shape <- pure step | Left err => pure (Left err)
   Right e <- pure (classifyElimTelescope f z shape n sig) | Left err => pure (Left err)
   Right () <- verifyElimBody z shape e elim | Left err => pure (Left err)
   Right l <- verifyListCarrier f | Left err => pure (Left err)
-  -- Without a proof the family keeps its own layout: the program is still legal.
-  key <- installedKey EmptyFC owner
   True <- allM (isProofTermTrusted . Ref EmptyFC Func) [f,z,s,listN,l.carrierNil,l.carrierCons.ctorName,n]
-    | False => settle f Nothing
-  settle f (Just (Realization key n z shape l NameMap.empty))
-  where
-    settle : Name -> Maybe SequenceLayout -> Core (Either RepReject (Maybe SequenceRep))
-    settle f found = note f { seqLayout := Just found } >> pure (Right (MkSequenceRep f <$> found))
+    | False => pure (Left (RejUntrustedFamily f))
+  pure (Right (Just (MkSequenceRep f (Realization (producerKey owner) n z shape l))))
 
 -- The outer sum and every nested element use the same saturation decision.
 export
@@ -470,105 +413,39 @@ placeCtor info src (Just (Project _ name tag mask)) = do
          ci.arity == length layout && ci.erasedPos == layout && S (length ci.fieldTys) == ci.arity)
   Just (ci, src, mask)
 
-total
-operand : BoundaryDirection -> Nat
-operand ToCarrier = 2
-operand FromCarrier = 1
-
-||| A conversion discharges this occurrence only.
-export
-data CarrierUse : (0 decl : GlobalDef) -> (0 actuals : List (Term vs)) -> Type where
-  Forward : (0 key : Digest) -> (0 layout : SequenceRep) -> (0 dir : BoundaryDirection) ->
-            (x : Term vs) -> (0 selected : getAt (operand dir) args = Just x) -> CarrierUse gd args
-
-export total
-forwarded : {0 args : List (Term vs)} -> CarrierUse gd args -> Term vs
-forwarded (Forward _ _ _ x _) = x
-
-total
-discharge : (0 gd : GlobalDef) -> (0 key : Digest) -> (0 layout : SequenceRep) ->
-            (args : List (Term vs)) -> BoundaryDirection -> Maybe (CarrierUse gd args)
-discharge gd key rep args dir with (getAt (operand dir) args) proof chosen
-  _ | Just x = Just (Forward key rep dir x chosen)
-  _ | Nothing = Nothing
-
+-- Read the complete telescope once. A non-structural traversal is real work,
+-- even if its domain and codomain use identical storage.
 export
 tryCarrierIdentityCall : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                         (gd : GlobalDef) -> (args : List (Term vs)) -> Core (Either RepReject (Maybe (CarrierUse gd args)))
-tryCarrierIdentityCall gd actuals = do
-  PMDef _ pmArgs body <- pure gd.definition | _ => pure (Right Nothing)
-  let ar = length pmArgs
-  if ar < 2 || ar > 3 || length actuals /= ar then pure (Right Nothing) else do
-    Just (family, other) <- pure (candidate Nothing gd.type) | Nothing => pure (Right Nothing)
-    True <- (== listN) <$> toFullNames other | False => pure (Right Nothing)
-    Right (Just rep@(MkSequenceRep fam layout)) <- discoverSequenceRep family
-      | Left rej => pure (Left rej)
-      | Right Nothing => pure (Right Nothing)
-    fn <- toFullNames gd.fullname
-    Just m <- pure (fcModuleIdent gd.location) | Nothing => pure (Left (RejNotOwnerScoped fn))
-    key <- installedKey EmptyFC m
-    let use = discharge gd key rep actuals
-        remember : Maybe BoundaryDirection -> Core (Either RepReject (Maybe (CarrierUse gd actuals)))
-        remember law = do
-          let fresh = { conversions $= NameMap.insert fn (key,law) } layout
-          note fam { seqLayout := Just (Just fresh) }
-          pure (Right (law >>= use))
-    let Nothing = NameMap.lookup fn layout.conversions
-      | Just (old,law) => pure (if key == old then Right (law >>= use) else Left (RejChangedProducer fn))
-    ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
-    Just dir <- pure (crossing fam ar ty) | Nothing => remember Nothing
-    False <- pure (NatSet.elem (operand dir) gd.eraseArgs) | True => remember Nothing
-    Right () <- verifyIdBody fn layout dir ar body | Left () => remember Nothing
-    True <- isProofTermTrusted (Ref EmptyFC Func fn) | False => remember Nothing
-    remember (Just dir)
+                         (gd : GlobalDef) -> Declaration w gd -> (args : List (Term vs)) ->
+                         Core (Either RepReject (Maybe (Crossing w gd args)))
+tryCarrierIdentityCall gd decl args = do
+  PMDef _ xs _ <- pure gd.definition | _ => pure (Right Nothing)
+  let ar = length xs
+  True <- pure (ar == 2 || ar == 3) | False => pure (Right Nothing)
+  ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
+  Just (family, dir) <- pure (crossing ar 0 Nothing Nothing ty) | Nothing => pure (Right Nothing)
+  Right (Just (MkSequenceRep fam layout)) <- discoverSequenceRep family
+    | Left rejection => pure (Left rejection)
+    | Right Nothing => pure (Right Nothing)
+  Just law <- checkCrossing gd decl args fam layout dir | Nothing => pure (Right Nothing)
+  False <- pure (NatSet.elem (operandIndex dir) gd.eraseArgs) | True => pure (Left (RejOwnershipMismatch (declarationName decl)))
+  True <- isProofTermTrusted (Ref EmptyFC Func (declarationName decl))
+    | False => pure (Left (RejUntrustedFamily fam))
+  pure (Right (Just law))
   where
-    candidate : {0 ws : Scope} -> Maybe (Name, Nat) -> Term ws -> Maybe (Name, Name)
-    candidate sel (Bind _ _ (Pi _ q _ dom) sc) =
-      if isErased q then candidate sel sc
-      else case (sel, unwindApp (stripWrap dom)) of
-        (Nothing, Ref _ (TyCon _) n, args) => if isLinear q then Nothing else candidate (Just (n,length args)) sc
-        _ => Nothing
-    candidate (Just (n,k)) ret = case (k, unwindApp (stripWrap ret)) of
-      (2, Ref _ (TyCon _) m, [_]) => Just (n,m)
-      (1, Ref _ (TyCon _) m, [_,_]) => Just (m,n)
-      _ => Nothing
-    candidate Nothing _ = Nothing
-
-    crossing : Name -> Nat -> ClosedTerm -> Maybe BoundaryDirection
-    crossing fam ar = go 0 Nothing Nothing Nothing
-      where
-        go : {0 vs : Scope} -> Nat -> Maybe Nat -> Maybe Nat -> Maybe BoundaryDirection -> Term vs -> Maybe BoundaryDirection
-        go d a n dir (Bind _ _ (Pi _ rig _ dom) sc) =
-          if isErased rig && isTypeTerm dom && isNothing a then go (S d) (Just d) n dir sc
-          else if isErased rig && isNatTy dom && isNothing n then go (S d) a (Just d) dir sc
-          else do
-            guard (not (isErased rig || isLinear rig) && isNothing dir)
-            i <- a
-            way <- case n of
-              Just j => toMaybe (isFamilyApp fam d i j dom) ToCarrier
-              Nothing => toMaybe (isUnaryTyApp listN d i dom) FromCarrier
-            guard (d == operand way)
-            go (S d) a n (Just way) sc
-        go d (Just i) _ (Just ToCarrier) ret = toMaybe (d == ar && isUnaryTyApp listN d i ret) ToCarrier
-        go d (Just i) _ (Just FromCarrier) ret = case unwindApp (stripWrap ret) of
-          (Ref _ (TyCon _) tn, [a,_]) => toMaybe (d == ar && tn == fam && isLocalPos d i a) FromCarrier
-          _ => Nothing
-        go _ _ _ _ _ = Nothing
-
-    verifyIdBody : {0 pmArgs : Scope} -> Name -> SequenceLayout -> BoundaryDirection -> Nat -> Body pmArgs -> Core (Either () ())
-    verifyIdBody fn spec dir ar body =
-      case dir of
-        ToCarrier => run spec.sourceNil spec.sourceCons spec.carrier.carrierNil spec.carrier.carrierCons
-        FromCarrier => run spec.carrier.carrierNil spec.carrier.carrierCons spec.sourceNil spec.sourceCons
-      where
-        run : Name -> ConsShape src -> Name -> ConsShape dst -> Core (Either () ())
-        run srcNil srcCons dstNil dstCons = matchTwoCtorCase body (operand dir) srcNil srcCons ()
-          (\_, rhs => case unwindApp (stripWrap rhs) of
-            (Ref _ (DataCon 0 1) cn, [_]) => if cn == dstNil then Right () else Left ()
-            _ => Left ())
-          (\_, h, t, rhs => do
-            (Ref _ (DataCon 1 size) cn, args) <- pure (unwindApp (stripWrap rhs)) | _ => Left ()
-            Just (x,xs) <- pure (fields dstCons.order args) | Nothing => Left ()
-            (Ref _ Func callee, rec) <- pure (unwindApp (stripWrap xs)) | _ => Left ()
-            if cn == dstCons.ctorName && size == length args && isLocalIdx h x && callee == fn && length rec == ar
-               && maybe False (isLocalIdx t) (getAt (operand dir) rec) then Right () else Left ())
+    crossing : Nat -> Nat -> Maybe Nat -> Maybe Nat -> Term vs -> Maybe (Name, BoundaryDirection)
+    crossing ar d a n (Bind _ _ (Pi _ rig _ dom) sc) =
+      if isErased rig && isTypeTerm dom && isNothing a then crossing ar (S d) (Just d) n sc
+      else if isErased rig && isNatTy dom && isNothing n then crossing ar (S d) a (Just d) sc
+      else do
+        guard (not (isErased rig || isLinear rig) && S d == ar)
+        i <- a
+        case n of
+          Just j => do
+            (Ref _ (TyCon _) f, _) <- pure (unwindApp (stripWrap dom)) | _ => Nothing
+            toMaybe (isFamilyApp f d i j dom && isUnaryTyApp listN ar i sc) (f,ToCarrier)
+          Nothing => do
+            (Ref _ (TyCon _) f, [t,_]) <- pure (unwindApp (stripWrap sc)) | _ => Nothing
+            toMaybe (isUnaryTyApp listN d i dom && isLocalPos ar i t) (f,FromCarrier)
+    crossing _ _ _ _ _ = Nothing

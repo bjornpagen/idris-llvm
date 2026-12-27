@@ -7,11 +7,28 @@
 ||| recipes together, unless it runs in isolation.
 module Front.Builder
 
+import Algebra
+import Core.Binary.Prims
+import Core.Case.CaseTree
+import Core.Context
+import Core.Core
+import Core.FC
 import Core.Name
+import Core.Name.Scoped
+import Core.TT
+import Core.TT.Stored
+import Core.TT.Term
+import Core.TTC
 import Data.List
 import Data.Maybe
 import Front.Diag
+import Front.Lower.Env
 import public Front.Lower.Premise
+import Hash.KT128
+import Hash.KT128.Raw
+import Idris.Snapshot
+import Libraries.Data.List.SizeOf
+import Libraries.Utils.Binary
 import Data.SortedMap
 import Libraries.Data.IntMap
 import UOp.Arena
@@ -22,52 +39,9 @@ import UOp.Op
 import UOp.Pass.RewritePure
 import UOp.Typed
 import UOp.Types
+import UOp.Wire
 
 %default total
-
-compareWidth : Width -> Width -> Ordering
-compareWidth a b = compare (widthBits a) (widthBits b)
-
-compareSign : Signedness -> Signedness -> Ordering
-compareSign Signed   Signed   = EQ
-compareSign Signed   Unsigned = LT
-compareSign Unsigned Signed   = GT
-compareSign Unsigned Unsigned = EQ
-
-comparePacked4 : Packed4Kind -> Packed4Kind -> Ordering
-comparePacked4 a b = compare (packed4Code a) (packed4Code b)
-
-compareMode : OwnershipMode -> OwnershipMode -> Ordering
-compareMode a b = compare (ownershipCode a) (ownershipCode b)
-
-mutual
-  export
-  compareTy : Ty -> Ty -> Ordering
-  compareTy a b = case compare (tyTag a) (tyTag b) of
-    EQ => compareSame a b
-    o  => o
-    where
-      compareSame : Ty -> Ty -> Ordering
-      compareSame (TInt w1 s1)   (TInt w2 s2)   = case compareWidth w1 w2 of EQ => compareSign s1 s2; o => o
-      compareSame (TFin a)       (TFin b)       = compare a b
-      compareSame (TSum x)       (TSum y)       = compare x y
-      compareSame (TProd xs)     (TProd ys)     = compareTyList xs ys
-      compareSame (TArray r1 x)  (TArray r2 y)  = case compare r1 r2 of EQ => compareTy x y; o => o
-      compareSame (TLArray r1 x) (TLArray r2 y) = case compare r1 r2 of EQ => compareTy x y; o => o
-      compareSame (TIORef x)     (TIORef y)     = compareTy x y
-      compareSame (TIOArray x)   (TIOArray y)   = compareTy x y
-      compareSame (TClosure x)   (TClosure y)   = compare x y
-      compareSame (TMemo x)      (TMemo y)      = compareTy x y
-      compareSame (THolePtr x)   (THolePtr y)   = compareTy x y
-      compareSame (TPacked4 x)   (TPacked4 y)   = comparePacked4 x y
-      compareSame (TVec n1 x)    (TVec n2 y)    = case compare n1 n2 of EQ => compareTy x y; o => o
-      compareSame _              _              = EQ
-
-  compareTyList : List Ty -> List Ty -> Ordering
-  compareTyList []        []        = EQ
-  compareTyList []        (_ :: _)  = LT
-  compareTyList (_ :: _)  []        = GT
-  compareTyList (x :: xs) (y :: ys) = case compareTy x y of EQ => compareTyList xs ys; o => o
 
 ||| Each application consumes one source argument. Only a runtime
 ||| binder contributes an operand to the closure calling convention.
@@ -84,9 +58,7 @@ Ord ClosBinder where
   compare ErasedBinder ErasedBinder = EQ
   compare ErasedBinder (RuntimeBinder {}) = LT
   compare (RuntimeBinder {}) ErasedBinder = GT
-  compare (RuntimeBinder t m) (RuntimeBinder u n) = case compareTy t u of
-    EQ => compareMode m n
-    o => o
+  compare (RuntimeBinder t m) (RuntimeBinder u n) = cmpTy t u <+> compare (ownershipCode m) (ownershipCode n)
 
 record ClosSigKey where
   constructor MkClosSigKey
@@ -97,9 +69,7 @@ Eq ClosSigKey where
   a == b = a.sigBinder == b.sigBinder && a.sigRet == b.sigRet
 
 Ord ClosSigKey where
-  compare a b = case compare a.sigBinder b.sigBinder of
-    EQ => compareTy a.sigRet b.sigRet
-    o  => o
+  compare a b = compare a.sigBinder b.sigBinder <+> cmpTy a.sigRet b.sigRet
 
 ||| Only the registry can pair a family ID with its signature.
 export
@@ -227,15 +197,202 @@ record OpenRegion where
   bindings  : SortedMap UOpId LocalDef
   recipes   : SortedMap PureKey UOpId
 
-data Body = Arm | LambdaBody ClosHandle (List UOpId) | MemoBody Ty (List UOpId) | ArrayBody UOpId
+-- Inserting the erased length never exchanges the two live fields.
+public export
+data ConsOrder : Nat -> Type where
+  ListOrder : ConsOrder 3
+  BeforeType : ConsOrder 4
+  BeforeHead : ConsOrder 4
+  BeforeTail : ConsOrder 4
 
-bodyKind : Body -> RegionKind
+public export
+record ConsShape (arity : Nat) where
+  constructor MkConsShape
+  ctorName : Name
+  order : ConsOrder arity
+
+public export
+record CarrierInfo where
+  constructor MkCarrierInfo
+  carrierNil : Name
+  carrierCons : ConsShape 3
+
+public export
+record SequenceLayout where
+  constructor Realization
+  familyKey : Digest
+  eliminator, sourceNil : Name
+  sourceCons : ConsShape 4
+  carrier : CarrierInfo
+
+public export
+data BoundaryDirection = ToCarrier | FromCarrier
+
+public export
+operandIndex : BoundaryDirection -> Nat
+operandIndex ToCarrier = 2
+operandIndex FromCarrier = 1
+
+public export
+data CallDest = DestExpr | DestTail
+
+export
+slots : ConsOrder ar -> (Nat, Nat)
+slots ListOrder  = (1,2)
+slots BeforeType = (2,3)
+slots BeforeHead = (2,3)
+slots BeforeTail = (1,3)
+
+export
+fields : ConsOrder ar -> List a -> Maybe (a, a)
+fields order args = do
+  let (h,t) = slots order
+  guard (length args == S t)
+  [| MkPair (getAt h args) (getAt t args) |]
+
+-- Conversion and elimination require the same two distinct arms.
+export
+matchTwoCtorCase : {auto c : Ref Ctxt Defs} -> {0 pmArgs : Scope} ->
+                   Body pmArgs -> Nat -> Name -> ConsShape ar -> e ->
+                   ({0 vs : Scope} -> Nat -> Term vs -> Either e ()) ->
+                   ({0 vs : Scope} -> Nat -> Nat -> Nat -> Term vs -> Either e ()) -> Core (Either e ())
+matchTwoCtorCase body scrutPos nilCon shape wrong checkNil checkCons =
+  walkTree body $ \leaf, tree => case tree of
+    Case idx _ _ [a1, a2] => do
+      True <- pure (idx == scrutPos) | False => pure (Left wrong)
+      Right r1 <- checkAlt leaf a1 | Left err => pure (Left err)
+      Right r2 <- checkAlt leaf a2 | Left err => pure (Left err)
+      pure (if r1 /= r2 then Right () else Left wrong)
+    _ => pure (Left wrong)
+  where
+    checkAlt : {0 t : Scoped} -> {0 vs : Scope} -> Leaves t -> CaseAlt' t vs -> Core (Either e Int)
+    checkAlt leaf (ConCase cn tag cargs (STerm _ rhs)) = do
+      fullC <- toFullNames cn
+      rtm <- leafTerm leaf rhs >>= toFullNames
+      let nCargs = length cargs
+      pure $ map (const tag) $
+        if fullC == nilCon && tag == 0 && nCargs == 1 then checkNil nCargs rtm
+        else if fullC == shape.ctorName && tag == 1 then
+          let (h,t) = slots shape.order in if nCargs == S t then checkCons nCargs h t rtm else Left wrong
+        else Left wrong
+    checkAlt _ _ = pure (Left wrong)
+
+-- Only the body of the resolved declaration can license dropping this call.
+export
+data Crossing : (0 w : CheckedWorld) -> (0 gd : GlobalDef) -> (0 args : List (Term vs)) -> Type where
+  Structural : Declaration w gd -> Name -> Name -> SequenceLayout -> (dir : BoundaryDirection) ->
+               (x : Term vs) -> (0 chosen : getAt (operandIndex dir) args = Just x) -> Crossing w gd args
+
+export
+isLocalIdx : Nat -> Term vs -> Bool
+isLocalIdx want tm = case stripWrap tm of Local _ _ i _ => i == want; _ => False
+
+export
+checkCrossing : {auto c : Ref Ctxt Defs} -> (gd : GlobalDef) -> Declaration w gd ->
+                (actuals : List (Term vs)) -> Name -> SequenceLayout -> BoundaryDirection ->
+                Core (Maybe (Crossing w gd actuals))
+checkCrossing gd decl actuals family spec dir = do
+  PMDef _ xs body <- pure gd.definition | _ => pure Nothing
+  fn <- toFullNames (declarationName decl)
+  let run : {0 src,dst : Nat} -> Name -> ConsShape src -> Name -> ConsShape dst -> Core (Either () ())
+      run srcNil srcCons dstNil dstCons = matchTwoCtorCase body (operandIndex dir) srcNil srcCons ()
+        (\_, rhs => case unwindApp (stripWrap rhs) of
+          (Ref _ (DataCon 0 1) cn, [_]) => if cn == dstNil then Right () else Left ()
+          _ => Left ())
+        (\_, h, t, rhs => do
+          (Ref _ (DataCon 1 size) cn, args) <- pure (unwindApp (stripWrap rhs)) | _ => Left ()
+          Just (x,rest) <- pure (fields dstCons.order args) | Nothing => Left ()
+          (Ref _ Func callee, rec) <- pure (unwindApp (stripWrap rest)) | _ => Left ()
+          if cn == dstCons.ctorName && size == length args && isLocalIdx h x && callee == fn && length rec == length xs
+             && maybe False (isLocalIdx t) (getAt (operandIndex dir) rec) then Right () else Left ())
+  Right () <- (case dir of
+    ToCarrier => run spec.sourceNil spec.sourceCons spec.carrier.carrierNil spec.carrier.carrierCons
+    FromCarrier => run spec.carrier.carrierNil spec.carrier.carrierCons spec.sourceNil spec.sourceCons)
+    | Left () => pure Nothing
+  select fn dir actuals
+  where
+    select : Name -> (d : BoundaryDirection) -> (args : List (Term vs)) -> Core (Maybe (Crossing w gd args))
+    select n ToCarrier [_,_,x] = pure (Just (Structural decl n family spec ToCarrier x Refl))
+    select n FromCarrier [_,x] = pure (Just (Structural decl n family spec FromCarrier x Refl))
+    select _ _ _ = throw (InternalError "unsaturated carrier operand")
+
+-- Use the checker’s own binder, locale and full-name tables. One arena
+-- shares the actuals (including erased ones), refinements and captures.
+valueWriter : {auto b : BinCursor} -> {auto sp : Spelling} -> LocalVal -> Freeze (Core ())
+valueWriter VErased = pure (tag 4)
+valueWriter (VRuntime u ty) = pure (tag 5 >> putNatural u.ordinal >> toBuf (encodeTy ty))
+valueWriter (VStatic t) = (\i => tag 6 >> writePos i) <$> freeze t
+valueWriter (VRefined u ty t) = (\i => tag 7 >> putNatural u.ordinal >> toBuf (encodeTy ty) >> writePos i) <$> freeze t
+valueWriter (VStaticCap t caps) = (\i => tag 8 >> writePos i >> toBuf (encodeList (encodePair encodeId encodeTy) caps)) <$> freeze t
+
+scopeWriter : {auto b : BinCursor} -> {auto sp : Spelling} -> LocalEnv vs -> Freeze (Core ())
+scopeWriter LNil = pure (tag 0)
+scopeWriter (LIndex x xs) = (\next => do tag 1; putNatural x.varIdx; next) <$> scopeWriter xs
+scopeWriter (LWitness pairs xs) = do
+  ps <- traverse (\(l,r) => [| MkPair (freeze l) (freeze r) |]) pairs
+  next <- scopeWriter xs
+  pure $ do tag 2; putNatural (length ps); for_ ps (\(l,r) => writePos l >> writePos r); next
+scopeWriter (LTerm t v xs) = [| (\i, here, next => tag 3 >> writePos i >> here >> next) (freeze t) (valueWriter v) (scopeWriter xs) |]
+scopeWriter (LCons v xs) = [| (\here, next => here >> next) (valueWriter v) (scopeWriter xs) |]
+
+-- The digest only binds replay to this independently checked application.
+-- It can never issue a conversion or select its operand.
+application : {auto c : Ref Ctxt Defs} -> Maybe Name -> FC -> List Name ->
+              LocalEnv vs -> List (Term vs) -> Core Digest
+application owner fc names env args = do
+  buf <- initBinaryS 256
+  sp <- initSpelling
+  toBuf !(traverseOpt toFullNames owner)
+  toBuf fc
+  toBuf !(traverse toFullNames names)
+  let (arena,(roots,writeScope)) = frozenArena [| MkPair (traverse freeze args) (scopeWriter env) |]
+  writeArena (!(get Ctxt)).gamma arena
+  putNatural (length roots)
+  traverse_ writePos roots
+  writeScope
+  putTables sp
+  putSpellings sp
+  image <- freezeBinary buf
+  Just bytes <- coreLift (slice image.buf 0 image.used) | Nothing => throw (InternalError "invalid application extent")
+  coreLift (hashRawSlices [bytes])
+
+-- A site is numbered when entering the application, before its operand can
+-- introduce another use. Tail sites point to the actual enclosing terminator.
+export
+data CarrierOutcome : Type where
+  Kept : (fn : FnId) -> RegionId -> (site, depth : Nat) -> Loc ->
+         (producer,family,substitution : Digest) -> ConsOrder 4 -> BoundaryDirection ->
+         Ty -> CallDest -> UOpId -> {0 actuals : List (Term vs)} ->
+         {0 bindings : LocalEnv vs} -> (0 license : Crossing w gd actuals) -> CarrierOutcome
+
+export
+carrierSite : CarrierOutcome -> (FnId, RegionId, Nat, UOpId)
+carrierSite (Kept f r i _ _ _ _ _ _ _ _ _ u _) = (f,r,i,u)
+
+export
+carrierBytes : CarrierOutcome -> List Bits8
+carrierBytes (Kept f r i depth loc key family substitution slots dir ty dest u _) =
+  encodeId f ++ encodeId r ++ encodeNat i ++ encodeNat depth ++ encodeLoc loc ++
+  digest key ++ digest family ++ digest substitution ++
+  [order slots, cast (operandIndex dir), case dest of DestExpr => 0; DestTail => 1] ++
+  encodeTy ty ++ encodeId u
+  where
+    order : ConsOrder 4 -> Bits8
+    order BeforeType = 0
+    order BeforeHead = 1
+    order BeforeTail = 2
+    digest : Digest -> List Bits8
+    digest d = let (a,b,c,e) = toWordsLE d in concatMap encodeBits64LE [a,b,c,e]
+
+data RegionBody = Arm | LambdaBody ClosHandle (List UOpId) | MemoBody Ty (List UOpId) | ArrayBody UOpId
+
+bodyKind : RegionBody -> RegionKind
 bodyKind Arm = RgnSwitchArm
 bodyKind (LambdaBody _ _) = RgnLambda
 bodyKind (MemoBody _ _) = RgnMemo
 bodyKind (ArrayBody _) = RgnArrayBody
 
-data Parents = AtRoot | InSub Body OpenRegion Parents
+data Parents = AtRoot | InSub RegionBody OpenRegion Parents
 
 export
 record FnBuilder where
@@ -248,6 +405,11 @@ record FnBuilder where
   current         : OpenRegion
   parents         : Parents
   origins         : List (UOpId, Origin)
+  uses            : (Nat, SortedMap Nat CarrierOutcome)
+
+export
+carrierSites : FnBuilder -> List CarrierOutcome
+carrierSites b = SortedMap.values (snd b.uses)
 
 -- What the next node to be emitted will be called.
 nextId : FnBuilder -> UOpId
@@ -287,7 +449,7 @@ initFnBuilder : FnInfo -> (List UOpId, FnBuilder)
 initFnBuilder info =
   let (rid, rgns) = allot emptyBound
       (root, next) = openRegion rid info.retTy info.paramTys emptyBound SortedMap.empty SortedMap.empty
-  in (map argId root.args, MkFnBuilder info next rgns [] [] root AtRoot [])
+  in (map argId root.args, MkFnBuilder info next rgns [] [] root AtRoot [] (0, SortedMap.empty))
 
 binding : FnBuilder -> UOpId -> Maybe LocalDef
 binding b uid = SortedMap.lookup uid b.current.bindings
@@ -341,7 +503,7 @@ badOperand loc msg = refuseAt RefType loc msg "check the primitive's operands an
 atSite : Loc -> Either RegionError a -> Either FrontErr a
 atSite loc = either (Left . badOperand loc . show) Right
 
-enter : Body -> Ty -> List (Ty, OwnershipMode) -> FnBuilder -> (List UOpId, FnBuilder)
+enter : RegionBody -> Ty -> List (Ty, OwnershipMode) -> FnBuilder -> (List UOpId, FnBuilder)
 enter body ret params b =
   let (env, recipes) = if not (isIsolatedKind (bodyKind body)) then (b.current.bindings, b.current.recipes)
                          else (SortedMap.empty, SortedMap.empty)
@@ -356,7 +518,7 @@ enterArm b = snd (enter Arm b.current.result [] b)
 
 -- Resolve the environment before entering isolation. The same captures
 -- that determine the parameter types will be stored when the body closes.
-enterCaptured : Loc -> (List UOpId -> Body) -> Ty -> List (Ty, OwnershipMode) ->
+enterCaptured : Loc -> (List UOpId -> RegionBody) -> Ty -> List (Ty, OwnershipMode) ->
                 List (UOpId, Ty) -> FnBuilder -> Either FrontErr (List UOpId, FnBuilder)
 enterCaptured loc body ret params captures b = atSite loc $ do
   let (ids, expected) = unzip captures
@@ -384,6 +546,38 @@ data RegionExit
 public export
 RegionEnd : Type
 RegionEnd = (RegionExit, FnBuilder)
+
+public export
+CallOut : CallDest -> Type
+CallOut DestExpr = (UOpId, FnBuilder)
+CallOut DestTail = RegionEnd
+
+-- Lower the one unrestricted operand once, at its original demand. Keep
+-- the resulting builder intact, including effects, captures and drops.
+export
+lowerCrossing : {auto c : Ref Ctxt Defs} -> (m : CallDest) -> (args : List (Term vs)) ->
+                Crossing w gd args -> Maybe Name -> FC -> LocalEnv vs -> Ty ->
+                FnBuilder -> (Term vs -> FnBuilder -> Core (Either FrontErr (CallOut m))) ->
+                Core (Either FrontErr (CallOut m))
+lowerCrossing m args permit@(Structural decl fn fam rep dir x chosen) owner fc env ty b lower = do
+  key <- application owner fc [fn,fam,rep.eliminator,rep.sourceNil,rep.sourceCons.ctorName,
+                              rep.carrier.carrierNil,rep.carrier.carrierCons.ctorName] env args
+  let (i,old) = b.uses
+      loc = fcToLoc fc
+      keep : UOpId -> FnBuilder -> Either FrontErr FnBuilder
+      keep u out = do
+        True <- pure (builderFn b == builderFn out && builderRegionId b == builderRegionId out)
+          | False => Left (badOperand loc "carrier left its lexical region")
+        let site = Kept (builderFn b) (builderRegionId b) i (envSize env).size loc
+                        (producerKey decl) rep.familyKey key rep.sourceCons.order dir ty m u
+                        {actuals=args} {bindings=env} permit
+        Right ({ uses $= mapSnd (SortedMap.insert i site) } out)
+  Right result <- lower x ({ uses := (S i,old) } b) | Left err => pure (Left err)
+  case m of
+    DestExpr => let (u,out) = result in pure $ do
+      atSite loc (checkOperands out [u] [ty] "carrier")
+      (u,) <$> keep u out
+    DestTail => let (exit,out) = result in pure ((exit,) <$> keep (nextId out) out)
 
 checkedCall : FnBuilder -> FnInfo -> List UOpId -> Ty -> CallKind -> Either RegionError ()
 checkedCall b info ids ret kind = do
@@ -417,7 +611,7 @@ terminal exit b =
 seal : OpenRegion -> Maybe RegionId -> RegionKind -> UOpId -> RegionNode
 seal r parent kind term = MkRegionNode r.rgnId parent kind r.args [] (reverse r.stepsRev) term
 
-close : RegionEnd -> Either RegionError (Body, RegionId, FnBuilder)
+close : RegionEnd -> Either RegionError (RegionBody, RegionId, FnBuilder)
 close (exit, b) = do
   InSub body parent rest <- pure b.parents | AtRoot => Left ErrCloseAtRoot
   nd <- terminal exit b
@@ -584,7 +778,7 @@ emitIntConvert loc w s src b = do
   v <- resolveOperand loc b src
   let convert = \op => castValue loc op (TInt w s) v b
   case bindingTy v of
-    TInt from sign => case compareWidth from w of
+    TInt from sign => case compare (widthBits from) (widthBits w) of
       EQ => if sign == s then Right (src, b) else convert CastBitcast
       LT => convert (case sign of Signed => CastSExt; Unsigned => CastZExt)
       GT => convert CastTrunc
@@ -691,7 +885,7 @@ emitCon loc ci fields b = do
       emitField loc ci 0 u mid = Right (v, out),
       builderStepsRev out = v :: u :: builderStepsRev b,
       fieldAccess (packedField (holeMask FreshCell) 0) [x,y] = FirstInput {xs = [y]} x)
-freshPairOrder loc ci x y (MkFnBuilder _ _ _ _ _ (MkOpenRegion _ _ _ _ _ _) _ _) t other live fields supplied cell =
+freshPairOrder loc ci x y (MkFnBuilder _ _ _ _ _ (MkOpenRegion _ _ _ _ _ _) _ _ _) t other live fields supplied cell =
   (rewrite live in rewrite fields in rewrite supplied in Refl,
    rewrite cell in rewrite fields in Refl, Refl, Refl)
 
