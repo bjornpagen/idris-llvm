@@ -415,7 +415,7 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
   loopSet <- newSTBitSet idx.rgnCap
   ancDirty <- newSTVec 8; fwdDirty <- newSTVec 16; loopVec <- newSTVec 8
   walkSeen <- newSTBitSet idx.rgnCap; walkDirty <- newSTVec 8
-  let markBit : STSet RegionId s -> STVec RegionId s -> RegionId -> ST s ()
+  let markBit : STSet RegionId s -> STVec s RegionId -> RegionId -> ST s ()
       markBit bs dirty d = do
         False <- testBitST bs d | True => pure ()
         setBitST bs d
