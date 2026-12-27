@@ -809,16 +809,9 @@ decEqRowExtent ArgumentRows  (FixedRows _) = No (\case Refl impossible)
 decEqRowExtent (FixedRows _) ArgumentRows  = No (\case Refl impossible)
 
 decEqDensePrec : (a, b : DensePrec) -> Dec (a = b)
-decEqDensePrec PrecF32             PrecF32             = Yes Refl
-decEqDensePrec PrecF16F32          PrecF16F32          = Yes Refl
-decEqDensePrec PrecF16             PrecF16             = Yes Refl
-decEqDensePrec PrecBF16F32         PrecBF16F32         = Yes Refl
-decEqDensePrec PrecBF16ViaF16F32   PrecBF16ViaF16F32   = Yes Refl
-decEqDensePrec PrecF16F32CastF16   PrecF16F32CastF16   = Yes Refl
-decEqDensePrec PrecBF16F32CastBF16 PrecBF16F32CastBF16 = Yes Refl
 decEqDensePrec a b = case decEq (densePrecCode a) (densePrecCode b) of
-  Yes _ => No (\case Refl impossible)
-  No h  => No (\eq => h (cong densePrecCode eq))
+  Yes eq => Yes (densePrecInj a b eq)
+  No h   => No (\eq => h (cong densePrecCode eq))
   where
     densePrecCode : DensePrec -> Bits8
     densePrecCode PrecF32             = 0
@@ -828,6 +821,15 @@ decEqDensePrec a b = case decEq (densePrecCode a) (densePrecCode b) of
     densePrecCode PrecBF16ViaF16F32   = 4
     densePrecCode PrecF16F32CastF16   = 5
     densePrecCode PrecBF16F32CastBF16 = 6
+
+    0 densePrecInj : (0 x, y : DensePrec) -> densePrecCode x = densePrecCode y -> x = y
+    densePrecInj PrecF32             PrecF32             Refl = Refl
+    densePrecInj PrecF16F32          PrecF16F32          Refl = Refl
+    densePrecInj PrecF16             PrecF16             Refl = Refl
+    densePrecInj PrecBF16F32         PrecBF16F32         Refl = Refl
+    densePrecInj PrecBF16ViaF16F32   PrecBF16ViaF16F32   Refl = Refl
+    densePrecInj PrecF16F32CastF16   PrecF16F32CastF16   Refl = Refl
+    densePrecInj PrecBF16F32CastBF16 PrecBF16F32CastBF16 Refl = Refl
 
 decEqRhsLayout : (a, b : RhsLayout) -> Dec (a = b)
 decEqRhsLayout RhsNormal     RhsNormal     = Yes Refl
@@ -899,39 +901,18 @@ decEqKernelConstruction (ConstructWeightedRows {}) (ConstructRowScale {})     = 
 decEqKernelConstruction (ConstructWeightedRows {}) (ConstructRowSum {})       = No (\case Refl impossible)
 
 decEqCpuProfile : (a, b : CpuProfileId) -> Dec (a = b)
-decEqCpuProfile (CpuMac x)   (CpuMac y)   = case decEq (cpuConcreteTarget (CpuMac x)) (cpuConcreteTarget (CpuMac y)) of
-  Yes eq => Yes (injMac x y eq)
-  No h   => No (\eq => h (cong cpuConcreteTarget eq))
-  where
-    0 injMac : (0 u, v : MacTarget) -> cpuConcreteTarget (CpuMac u) = cpuConcreteTarget (CpuMac v) -> CpuMac u = CpuMac v
-    injMac u v eq = case (u, v) of
-      (MacHost, MacHost) => Refl; (MacM1, MacM1) => Refl; (MacM2, MacM2) => Refl
-      (MacM3, MacM3) => Refl; (MacM4, MacM4) => Refl; (MacM5, MacM5) => Refl; (MacM6, MacM6) => Refl
-      _ => absurd eq
-decEqCpuProfile (CpuIos x)   (CpuIos y)   = case decEq (cpuConcreteTarget (CpuIos x)) (cpuConcreteTarget (CpuIos y)) of
-  Yes eq => Yes (injIos x y eq)
-  No h   => No (\eq => h (cong cpuConcreteTarget eq))
-  where
-    0 injIos : (0 u, v : IosTarget) -> cpuConcreteTarget (CpuIos u) = cpuConcreteTarget (CpuIos v) -> CpuIos u = CpuIos v
-    injIos u v eq = case (u, v) of
-      (IosIPad, IosIPad) => Refl; (IosIPhone18Pro, IosIPhone18Pro) => Refl
-      _ => absurd eq
-decEqCpuProfile (CpuArm64 x) (CpuArm64 y) = case decEq (cpuConcreteTarget (CpuArm64 x)) (cpuConcreteTarget (CpuArm64 y)) of
-  Yes eq => Yes (injArm x y eq)
-  No h   => No (\eq => h (cong cpuConcreteTarget eq))
-  where
-    0 injArm : (0 u, v : Arm64LinuxTarget) -> cpuConcreteTarget (CpuArm64 u) = cpuConcreteTarget (CpuArm64 v) -> CpuArm64 u = CpuArm64 v
-    injArm u v eq = case (u, v) of
-      (Arm64Linux4K, Arm64Linux4K) => Refl; (Arm64Linux16K, Arm64Linux16K) => Refl
-      _ => absurd eq
-decEqCpuProfile (CpuX86 x)   (CpuX86 y)   = case decEq (cpuConcreteTarget (CpuX86 x)) (cpuConcreteTarget (CpuX86 y)) of
-  Yes eq => Yes (injX86 x y eq)
-  No h   => No (\eq => h (cong cpuConcreteTarget eq))
-  where
-    0 injX86 : (0 u, v : X86Target) -> cpuConcreteTarget (CpuX86 u) = cpuConcreteTarget (CpuX86 v) -> CpuX86 u = CpuX86 v
-    injX86 u v eq = case (u, v) of
-      (Zen3, Zen3) => Refl; (Zen4, Zen4) => Refl; (Zen5, Zen5) => Refl
-      _ => absurd eq
+decEqCpuProfile (CpuMac x)   (CpuMac y)   = case decEq x y of
+  Yes Refl => Yes Refl
+  No h     => No (\case Refl => h Refl)
+decEqCpuProfile (CpuIos x)   (CpuIos y)   = case decEq x y of
+  Yes Refl => Yes Refl
+  No h     => No (\case Refl => h Refl)
+decEqCpuProfile (CpuArm64 x) (CpuArm64 y) = case decEq x y of
+  Yes Refl => Yes Refl
+  No h     => No (\case Refl => h Refl)
+decEqCpuProfile (CpuX86 x)   (CpuX86 y)   = case decEq x y of
+  Yes Refl => Yes Refl
+  No h     => No (\case Refl => h Refl)
 decEqCpuProfile (CpuMac _)   (CpuIos _)   = No (\case Refl impossible)
 decEqCpuProfile (CpuMac _)   (CpuArm64 _) = No (\case Refl impossible)
 decEqCpuProfile (CpuMac _)   (CpuX86 _)   = No (\case Refl impossible)
@@ -954,15 +935,17 @@ decEqCpuRequest CPUArray        (CPUMatrix _ _) = No (\case Refl impossible)
 decEqCpuRequest (CPUMatrix _ _) CPUArray        = No (\case Refl impossible)
 
 decEqTileKind : (a, b : ContractionTileKind) -> Dec (a = b)
-decEqTileKind TileScalarExact      TileScalarExact      = Yes Refl
-decEqTileKind TileSimdgroupMma     TileSimdgroupMma     = Yes Refl
-decEqTileKind TileMetal4Coop       TileMetal4Coop       = Yes Refl
-decEqTileKind TileAmpereMma        TileAmpereMma        = Yes Refl
-decEqTileKind TileBlackwellTcgen05 TileBlackwellTcgen05 = Yes Refl
-decEqTileKind TileCpuRegBlock      TileCpuRegBlock      = Yes Refl
 decEqTileKind a b = case decEq (tileKindCode a) (tileKindCode b) of
-  Yes _ => No (\case Refl impossible)
-  No h  => No (\eq => h (cong tileKindCode eq))
+  Yes eq => Yes (tileKindInj a b eq)
+  No h   => No (\eq => h (cong tileKindCode eq))
+  where
+    0 tileKindInj : (0 x, y : ContractionTileKind) -> tileKindCode x = tileKindCode y -> x = y
+    tileKindInj TileScalarExact      TileScalarExact      Refl = Refl
+    tileKindInj TileSimdgroupMma     TileSimdgroupMma     Refl = Refl
+    tileKindInj TileMetal4Coop       TileMetal4Coop       Refl = Refl
+    tileKindInj TileAmpereMma        TileAmpereMma        Refl = Refl
+    tileKindInj TileBlackwellTcgen05 TileBlackwellTcgen05 Refl = Refl
+    tileKindInj TileCpuRegBlock      TileCpuRegBlock      Refl = Refl
 
 decEqContractionSchedule : (a, b : ContractionSchedule) -> Dec (a = b)
 decEqContractionSchedule
