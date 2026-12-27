@@ -471,18 +471,23 @@ verifyBoundedCycleST _ isRetainEdge fns callersOf part inside = do
               ok <- if retain then isSubOne arg else ifST (arg == bId) (pure True) (isSubOne arg)
               ifST ok (modifySTRef edgesRef ((i, nd.nodeId) ::))
                 (reject (CycleMissingDecrement i nd.nodeId))))))
+  let cap = idTableCap callersOf
+  checkedCallers <- newSTBitSet cap
   forEachST part (\v => guardOk $ do
     Just callers <- readIdTable callersOf v | Nothing => reject (CycleMissingFn v)
     forEachST callers (\u => guardOk $ unlessST !(testBitST inside u) $ do
-      Just callerFg <- lookupST fns u | Nothing => reject (CycleMissingFn u)
-      cns <- loadNodeTblST callerFg.nodes
-      forEachST callerFg.nodes (\nd => guardOk $ whenJustST (directCall nd) (\ct =>
-        whenST (ct.callee == v) $ do
-          Just arg <- pure (last' nd.src) | Nothing => reject (CycleNonConstantBudget u v nd.nodeId)
-          Just cNd <- lookupST cns arg | Nothing => reject (CycleNonConstantBudget u v nd.nodeId)
-          case cNd.instr of
-            InstConst (CBits W32 Unsigned raw) => modifySTRef budgetRef (max (cast (maskBits W32 raw)))
-            _ => reject (CycleNonConstantBudget u v nd.nodeId)))))
+      ifST (u.ordinal >= cap) (reject (CycleMissingFn u)) $
+        unlessST !(testBitST checkedCallers u.ordinal) $ do
+          setBitST checkedCallers u.ordinal
+          Just callerFg <- lookupST fns u | Nothing => reject (CycleMissingFn u)
+          cns <- loadNodeTblST callerFg.nodes
+          forEachST callerFg.nodes (\nd => guardOk $ whenJustST (directCall nd) (\ct =>
+            whenST !(testBitST inside ct.callee) $ do
+              Just arg <- pure (last' nd.src) | Nothing => reject (CycleNonConstantBudget u ct.callee nd.nodeId)
+              Just cNd <- lookupST cns arg | Nothing => reject (CycleNonConstantBudget u ct.callee nd.nodeId)
+              case cNd.instr of
+                InstConst (CBits W32 Unsigned raw) => modifySTRef budgetRef (max (cast (maskBits W32 raw)))
+                _ => reject (CycleNonConstantBudget u ct.callee nd.nodeId)))))
   Nothing <- readSTRef errRef | Just err => pure (Left err)
   rawBudget <- readSTRef budgetRef
   edges <- readSTRef edgesRef

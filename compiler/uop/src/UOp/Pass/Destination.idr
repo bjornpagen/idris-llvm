@@ -97,6 +97,7 @@ record Body where
   graph   : FnGraph
   scope   : Scope
   nodes   : DenseIndex UOpId (UOpNode, Nat)
+  regions : DenseIndex RegionId RegionNode
   callees : Callees
   handoff : Maybe Handoff
 
@@ -140,7 +141,7 @@ step b active state u = do
     (Clear, InstFrameOp FrameFieldStore _, [base, val]) =>
       if safe then Right Clear else do
         (Just row, Worker root cursor) <- pure (b.handoff, b.scope) | _ => invalid
-        Just region <- pure (lookupRegion n.home b.graph.regions) | Nothing => invalid
+        Just region <- pure (denseLookup n.home b.regions) | Nothing => invalid
         if ordinary b.scope [base] && (val == root || val == cursor) &&
            SM.lookup region.term row.saved == Just (root, cursor)
           then Right Clear else invalid
@@ -225,9 +226,10 @@ workerPair fg = do
   guard (ty == fg.retTy)
   pure pair
 
-scopeOf : List1 FnId -> Maybe Handoff -> FnGraph -> DenseIndex UOpId (UOpNode, Nat) -> Check Scope
-scopeOf roots lifted fg nodes = do
-  Just root <- pure (lookupRegion fg.root fg.regions)
+scopeOf : List1 FnId -> Maybe Handoff -> FnGraph -> DenseIndex UOpId (UOpNode, Nat) ->
+           DenseIndex RegionId RegionNode -> Check Scope
+scopeOf roots lifted fg nodes regIdx = do
+  Just root <- pure (denseLookup fg.root regIdx)
     | Nothing => Left (ErrUnverifiedEntry fg.root CFMissingDestinationEntry)
   let invalid = Left (ErrUnverifiedCredit root.term CFInvalidDestinationEntry)
       worker = \(r, h) => if exposedRoot roots fg then invalid else Right (Worker r h)
@@ -244,7 +246,7 @@ scopeOf roots lifted fg nodes = do
       (InstHole HoleRoot, [], True) <- pure (n.instr, n.src, n.ty == THolePtr fg.retTy) | _ => invalid
       Just (t, _) <- pure (denseLookup root.term nodes) | Nothing => invalid
       (InstJump dest, x :: xs) <- pure (t.instr, t.src) | _ => invalid
-      Just loop <- pure (lookupRegion k fg.regions) | Nothing => invalid
+      Just loop <- pure (denseLookup k regIdx) | Nothing => invalid
       h :: _ <- pure loop.args | _ => invalid
       let scope = Local k u h.argId
       if loop.kind == RgnLoop && k == dest && x == u && ordinary scope xs &&
@@ -264,8 +266,9 @@ inspect layouts roots sigs lifted fg = do
         nodes <- mapListST (\n => map (n,) (map (fromMaybe 0) (readIdTable uses n.nodeId))) fg.nodes
         blocks <- mapListST (\r => map (r,) (testBitST returns r.rgnId)) fg.regions
         pure (denseFromKeyed (nodeId . fst) nodes, blocks))
-  scope <- scopeOf roots lifted fg ns
-  let b = InBody layouts roots fg scope ns sigs lifted
+  let regIdx = denseFromKeyed (.rgnId) fg.regions
+  scope <- scopeOf roots lifted fg ns regIdx
+  let b = InBody layouts roots fg scope ns regIdx sigs lifted
   foldlM (\_, n => case n.instr of
     InstHole _ => Right ()
     InstFrameOp FrameFieldLoad _ => if isHole n.ty && not (maybe False (\h => elem n.nodeId h.restored) lifted)
@@ -275,8 +278,8 @@ inspect layouts roots sigs lifted fg = do
            else Right ()) () fg.nodes
   foldlM (block b) SS.empty regions
   where
-    onlyJoins : RegionNode -> Bool
-    onlyJoins rn = allList (\(_, rid) => maybe False (\r => r.kind == RgnJoin) (lookupRegion rid fg.regions)) rn.decls
+    onlyJoins : DenseIndex RegionId RegionNode -> RegionNode -> Bool
+    onlyJoins regIdx rn = allList (\(_, rid) => maybe False (\r => r.kind == RgnJoin) (denseLookup rid regIdx)) rn.decls
 
     block : Body -> Payloads -> (RegionNode, Bool) -> Check Payloads
     block b held (rn, active) = do
@@ -289,7 +292,7 @@ inspect layouts roots sigs lifted fg = do
             Local _ _ _ => rn.rgnId == fg.root && not (null rn.decls)
             _ => False
       if skipLocal then Right held else do
-        let declsOk = null rn.decls || (rn.rgnId == fg.root && isJust b.handoff && onlyJoins rn)
+        let declsOk = null rn.decls || (rn.rgnId == fg.root && isJust b.handoff && onlyJoins b.regions rn)
         True <- pure declsOk | False => bad
         end <- foldlM (step b active) Clear rn.stmts
         (t, _) <- instruction b rn.term
