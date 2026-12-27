@@ -728,7 +728,8 @@ btLookupDiff (O :: a)  (O :: b)  neq v BTLeaf         = btLookupDiff a b (\e => 
 btLookupDiff (O :: a)  (O :: b)  neq v (BTNode _ l _) = btLookupDiff a b (\e => neq (cong (O ::) e)) v l
 btLookupDiff (I :: a)  (I :: b)  neq v BTLeaf         = btLookupDiff a b (\e => neq (cong (I ::) e)) v BTLeaf
 btLookupDiff (I :: a)  (I :: b)  neq v (BTNode _ _ r) = btLookupDiff a b (\e => neq (cong (I ::) e)) v r
-btLookupDiff []        (_ :: _)  _   _ BTLeaf         = Refl
+btLookupDiff []        (O :: _)  _   _ BTLeaf         = Refl
+btLookupDiff []        (I :: _)  _   _ BTLeaf         = Refl
 btLookupDiff []        (O :: _)  _   _ (BTNode _ _ _) = Refl
 btLookupDiff []        (I :: _)  _   _ (BTNode _ _ _) = Refl
 btLookupDiff (O :: _)  []        _   _ BTLeaf         = Refl
