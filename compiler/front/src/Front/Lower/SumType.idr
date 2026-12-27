@@ -928,7 +928,7 @@ mutual
         certifyLeafUnion unionTys leaf = tryAll unionTys
           where
             tryAll : List Ty -> Core (Either FrontErr (t : Ty ** (Elem t unionTys, FieldEvidence world reg bMap pos leaf t)))
-            tryAll [] = failEv ("no union arm matches leaf " ++ show leaf)
+            tryAll [] = failE (refuse RefType fc ("no union arm matches leaf " ++ show leaf) "report internal sum layout mismatch")
             tryAll (u :: us) = case findUnionElem u unionTys of
               Nothing => tryAll us
               Just inU => certifyField bMap seen seenAliases reg tbl fc pos leaf u >>= \case
