@@ -764,6 +764,10 @@ mutual
   checkDelayed (TDelayed dfc r inner) = Just (dfc ** r ** inner ** Refl)
   checkDelayed _ = Nothing
 
+  checkSumTy : (t : Ty) -> Maybe (sid : Nat ** t = TSum sid)
+  checkSumTy (TSum sid) = Just (sid ** Refl)
+  checkSumTy _ = Nothing
+
   checkDCon : (d : Def) -> Maybe (ctag : Int ** car : Nat ** flag : Maybe (Bool, Nat) ** d = DCon ctag car flag)
   checkDCon (DCon ctag car flag) = Just (ctag ** car ** flag ** Refl)
   checkDCon _ = Nothing
@@ -850,7 +854,7 @@ mutual
                       Left _ => failEv "not List carrier"
                       Right isList =>
                         bindL (certifySeqCanon fc elemArg) $ \(elemCanon ** canonOk) =>
-                          case checkBoolEq (nominalMatches reg sid (NS basicsNS (knownUN KList)) [elemCanon]) of
+                          case checkBoolEq (nominalMatches reg sid seqListN [elemCanon]) of
                             Left _ => failEv "sequence-canonical List mismatch"
                             Right regOk => ok (rewrite fTyEq in FieldListSeqCanon hd isList canonOk regOk)
                     [elemArg, lenArg] => do
@@ -858,7 +862,7 @@ mutual
                         | Left rej => failE (refuseSequenceRep fc rej)
                         | Right Nothing => failEv "not a certified sequence family"
                       bindL (certifySeqCanon fc elemArg) $ \(elemCanon ** canonOk) =>
-                        case checkBoolEq (nominalMatches reg sid (NS basicsNS (knownUN KList)) [elemCanon]) of
+                        case checkBoolEq (nominalMatches reg sid seqListN [elemCanon]) of
                           Left _ => failEv "sequence carrier List mismatch"
                           Right regOk => ok (rewrite fTyEq in FieldSeqCarrier hd cert canonOk regOk)
                     _ => failEv "nominal sum mismatch"
@@ -921,23 +925,22 @@ mutual
                     Just (fgd ** fdecl ** fhd) => case checkBoolEq (isPMDef fgd.definition) of
                       Right pmEq => ok (FieldFuncAlias fdecl fhd pmEq)
                       Left _ => failEv "function alias is not a PMDef"
-                  Nothing => case checkDelayed (stripWrap fDom) of
-                    Just (_ ** _ ** inner ** delEq) => case fTy of
-                      TMemo innerTy =>
-                        bindL (certifyField bMap seen reg tbl fc pos inner innerTy) $ \innerEv =>
-                          ok (FieldDelayed delEq innerEv)
-                      _ => case (tyConHead fDom, fTy) of
-                        (Just _, TSum sid) =>
-                          trySeqOrSum sid Refl >>= \case
-                            Right ev => ok ev
-                            Left _   => tryWrapper
-                        _ => tryWrapper
-                    Nothing => case (tyConHead fDom, fTy) of
-                      (Just _, TSum sid) =>
-                        trySeqOrSum sid Refl >>= \case
-                          Right ev => ok ev
-                          Left _   => tryWrapper
-                      _ => tryWrapper
+                  Nothing =>
+                    let tryFallback : Core (Either FrontErr (FieldEvidence world reg bMap pos fDom fTy))
+                        tryFallback = case checkSumTy fTy of
+                          Just (sid ** sumEq) => case tyConHead fDom of
+                            Just _ => trySeqOrSum sid sumEq >>= \case
+                              Right ev => ok ev
+                              Left _   => tryWrapper
+                            Nothing => tryWrapper
+                          Nothing => tryWrapper
+                    in case checkDelayed (stripWrap fDom) of
+                      Just (_ ** _ ** inner ** delEq) => case fTy of
+                        TMemo innerTy =>
+                          bindL (certifyField bMap seen reg tbl fc pos inner innerTy) $ \innerEv =>
+                            ok (FieldDelayed delEq innerEv)
+                        _ => tryFallback
+                      Nothing => tryFallback
 
   certifyTelescope : {0 world : CheckedWorld} -> (bMap : IntMap ClosedTerm) ->
                      (reg : SumRegistry world) -> ClosTable -> FC -> (pos : Nat) ->

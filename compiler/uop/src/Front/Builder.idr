@@ -439,6 +439,7 @@ Show RepReject where
   show (RejMissingCarrier n) = "verified List carrier unavailable for " ++ show n
   show (RejPartialFamily n got) = "sequence family " ++ show n ++ " requires exact saturation (2 args), got " ++ show got
 
+export
 seqListN : Name
 seqListN = NS basicsNS (knownUN KList)
 
@@ -4174,13 +4175,13 @@ data SeqCanon : (0 w : CheckedWorld) -> (0 raw : ClosedTerm) -> (0 canon : Close
                  (0 hd : HeadDecl w raw [a, n] tdecl) ->
                  (0 seqRep : CertifiedSequence w (declarationHandle tdecl)) ->
                  SeqCanon w a inner ->
-                 SeqCanon w raw (App fc (Ref fc (TyCon 1) (NS basicsNS (knownUN KList))) inner)
+                 SeqCanon w raw (App fc (Ref fc (TyCon 1) seqListN) inner)
   SeqCanonList : {0 fc : FC} -> {0 a, inner : ClosedTerm} ->
                  {0 lgd : GlobalDef} -> {0 ldecl : Declaration w lgd} ->
                  (0 hd : HeadDecl w raw [a] ldecl) ->
                  (0 isList : isListDecl ldecl = True) ->
                  SeqCanon w a inner ->
-                 SeqCanon w raw (App fc (Ref fc (TyCon 1) (NS basicsNS (knownUN KList))) inner)
+                 SeqCanon w raw (App fc (Ref fc (TyCon 1) seqListN) inner)
 
 ||| Exact per-field type evidence binding a lowered UOp `Ty` directly to the
 ||| instantiated `Pi` binder domain of the checked constructor declaration.
@@ -4239,14 +4240,14 @@ data FieldEvidence : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
                     (0 hd : HeadDecl w fDom [elemArg, lenArg] tdecl) ->
                     (0 seqRep : CertifiedSequence w (declarationHandle tdecl)) ->
                     (0 canonOk : SeqCanon w elemArg elemCanon) ->
-                    (0 regOk : nominalMatches reg sid (NS basicsNS (knownUN KList)) [elemCanon] = True) ->
+                    (0 regOk : nominalMatches reg sid seqListN [elemCanon] = True) ->
                     FieldEvidence w reg bMap pos fDom (TSum sid)
   FieldListSeqCanon : {0 sid : Nat} -> {0 elemArg, elemCanon : ClosedTerm} ->
                       {0 lgd : GlobalDef} -> {0 ldecl : Declaration w lgd} ->
                       (0 hd : HeadDecl w fDom [elemArg] ldecl) ->
                       (0 isList : isListDecl ldecl = True) ->
                       (0 canonOk : SeqCanon w elemArg elemCanon) ->
-                      (0 regOk : nominalMatches reg sid (NS basicsNS (knownUN KList)) [elemCanon] = True) ->
+                      (0 regOk : nominalMatches reg sid seqListN [elemCanon] = True) ->
                       FieldEvidence w reg bMap pos fDom (TSum sid)
 
 ||| Positional telescope walk matching every non-erased `Pi` binder of a
