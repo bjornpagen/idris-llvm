@@ -876,10 +876,8 @@ resolveKernelEnv world path = do
 0 eqUnique : {0 x, y : a} -> (p, q : x = y) -> p = q
 eqUnique Refl Refl = Refl
 
-dec2 : Dec (a1 = b1) -> Dec (a2 = b2) -> Dec ((a1, a2) = (b1, b2))
-dec2 (Yes Refl) (Yes Refl) = Yes Refl
-dec2 (No h)     _          = No (\case Refl => h Refl)
-dec2 _          (No h)     = No (\case Refl => h Refl)
+pairDec : Dec (a1 = b1) -> Dec (a2 = b2) -> Dec ((a1, a2) = (b1, b2))
+pairDec = UOp.Types.dec2 {f = MkPair} (\case Refl => (Refl, Refl))
 
 dec3 : Dec (a1 = b1) -> Dec (a2 = b2) -> Dec (a3 = b3) -> Dec ((a1, a2, a3) = (b1, b2, b3))
 dec3 (Yes Refl) (Yes Refl) (Yes Refl) = Yes Refl
@@ -889,9 +887,7 @@ dec3 _          _          (No h)     = No (\case Refl => h Refl)
 
 decEqRowExtent : (a, b : RowExtent) -> Dec (a = b)
 decEqRowExtent ArgumentRows  ArgumentRows  = Yes Refl
-decEqRowExtent (FixedRows m) (FixedRows n) = case decEq m n of
-  Yes Refl => Yes Refl
-  No h     => No (\case Refl => h Refl)
+decEqRowExtent (FixedRows m) (FixedRows n) = dec1 {f = FixedRows} (\case Refl => Refl) (decEq m n)
 decEqRowExtent ArgumentRows  (FixedRows _) = No (\case Refl impossible)
 decEqRowExtent (FixedRows _) ArgumentRows  = No (\case Refl impossible)
 
@@ -934,18 +930,14 @@ decEqRhsLayout (RhsBlockedN _) RhsTransposed  = No (\case Refl impossible)
 
 decEqFpContract : (a, b : FpContract) -> Dec (a = b)
 decEqFpContract (MkFpContract a1 a2 a3 a4 a5) (MkFpContract b1 b2 b3 b4 b5) =
-  case dec2 (dec3 (decEq a1 b1) (decEq a2 b2) (decEq a3 b3)) (dec2 (decEq a4 b4) (decEq a5 b5)) of
+  case pairDec (dec3 (decEq a1 b1) (decEq a2 b2) (decEq a3 b3)) (pairDec (decEq a4 b4) (decEq a5 b5)) of
     Yes Refl => Yes Refl
     No h     => No (\case Refl => h Refl)
 
 decEqRowResultSpec : (a, b : RowResultSpec) -> Dec (a = b)
 decEqRowResultSpec RawRowOut        RawRowOut        = Yes Refl
-decEqRowResultSpec (ScaledRowOut x) (ScaledRowOut y) = case decEq x y of
-  Yes Refl => Yes Refl
-  No h     => No (\case Refl => h Refl)
-decEqRowResultSpec (BothRowOut x)   (BothRowOut y)   = case decEq x y of
-  Yes Refl => Yes Refl
-  No h     => No (\case Refl => h Refl)
+decEqRowResultSpec (ScaledRowOut x) (ScaledRowOut y) = dec1 {f = ScaledRowOut} (\case Refl => Refl) (decEq x y)
+decEqRowResultSpec (BothRowOut x)   (BothRowOut y)   = dec1 {f = BothRowOut} (\case Refl => Refl) (decEq x y)
 decEqRowResultSpec RawRowOut        (ScaledRowOut _) = No (\case Refl impossible)
 decEqRowResultSpec RawRowOut        (BothRowOut _)   = No (\case Refl impossible)
 decEqRowResultSpec (ScaledRowOut _) RawRowOut        = No (\case Refl impossible)
@@ -956,13 +948,13 @@ decEqRowResultSpec (BothRowOut _)   (ScaledRowOut _) = No (\case Refl impossible
 export
 decEqKernelConstruction : (a, b : KernelConstruction) -> Dec (a = b)
 decEqKernelConstruction (ConstructDenseProduct n1 r1 c1 k1 p1 l1 f1 s1) (ConstructDenseProduct n2 r2 c2 k2 p2 l2 f2 s2) =
-  case dec2 (dec2 (dec2 (decEq n1 n2) (decEqRowExtent r1 r2)) (dec2 (decEq c1 c2) (decEq k1 k2)))
-            (dec2 (dec2 (decEqDensePrec p1 p2) (decEqRhsLayout l1 l2)) (dec2 (decEqFpContract f1 f2) (decEq s1 s2))) of
+  case pairDec (pairDec (pairDec (decEq n1 n2) (decEqRowExtent r1 r2)) (pairDec (decEq c1 c2) (decEq k1 k2)))
+               (pairDec (pairDec (decEqDensePrec p1 p2) (decEqRhsLayout l1 l2)) (pairDec (decEqFpContract f1 f2) (decEq s1 s2))) of
     Yes Refl => Yes Refl
     No h     => No (\case Refl => h Refl)
 decEqKernelConstruction (ConstructRowScale n1 r1 c1 rs1 cs1 o1 b1) (ConstructRowScale n2 r2 c2 rs2 cs2 o2 b2) =
-  case dec2 (dec2 (decEq n1 n2) (decEqRowExtent r1 r2))
-            (dec2 (dec3 (decEq c1 c2) (decEq rs1 rs2) (decEq cs1 cs2)) (dec2 (decEq o1 o2) (decEq b1 b2))) of
+  case pairDec (pairDec (decEq n1 n2) (decEqRowExtent r1 r2))
+               (pairDec (dec3 (decEq c1 c2) (decEq rs1 rs2) (decEq cs1 cs2)) (pairDec (decEq o1 o2) (decEq b1 b2))) of
     Yes Refl => Yes Refl
     No h     => No (\case Refl => h Refl)
 decEqKernelConstruction (ConstructRowSum n1 r1 c1 rs1 cs1 o1 f1 b1 res1) (ConstructRowSum n2 r2 c2 rs2 cs2 o2 f2 b2 res2) =
@@ -989,18 +981,10 @@ decEqKernelConstruction (ConstructWeightedRows {}) (ConstructRowScale {})     = 
 decEqKernelConstruction (ConstructWeightedRows {}) (ConstructRowSum {})       = No (\case Refl impossible)
 
 decEqCpuProfile : (a, b : CpuProfileId) -> Dec (a = b)
-decEqCpuProfile (CpuMac x)   (CpuMac y)   = case decEq x y of
-  Yes Refl => Yes Refl
-  No h     => No (\case Refl => h Refl)
-decEqCpuProfile (CpuIos x)   (CpuIos y)   = case decEq x y of
-  Yes Refl => Yes Refl
-  No h     => No (\case Refl => h Refl)
-decEqCpuProfile (CpuArm64 x) (CpuArm64 y) = case decEq x y of
-  Yes Refl => Yes Refl
-  No h     => No (\case Refl => h Refl)
-decEqCpuProfile (CpuX86 x)   (CpuX86 y)   = case decEq x y of
-  Yes Refl => Yes Refl
-  No h     => No (\case Refl => h Refl)
+decEqCpuProfile (CpuMac x)   (CpuMac y)   = dec1 {f = CpuMac} (\case Refl => Refl) (decEq x y)
+decEqCpuProfile (CpuIos x)   (CpuIos y)   = dec1 {f = CpuIos} (\case Refl => Refl) (decEq x y)
+decEqCpuProfile (CpuArm64 x) (CpuArm64 y) = dec1 {f = CpuArm64} (\case Refl => Refl) (decEq x y)
+decEqCpuProfile (CpuX86 x)   (CpuX86 y)   = dec1 {f = CpuX86} (\case Refl => Refl) (decEq x y)
 decEqCpuProfile (CpuMac _)   (CpuIos _)   = No (\case Refl impossible)
 decEqCpuProfile (CpuMac _)   (CpuArm64 _) = No (\case Refl impossible)
 decEqCpuProfile (CpuMac _)   (CpuX86 _)   = No (\case Refl impossible)
@@ -1016,9 +1000,8 @@ decEqCpuProfile (CpuX86 _)   (CpuArm64 _) = No (\case Refl impossible)
 
 decEqCpuRequest : (a, b : CpuRequest) -> Dec (a = b)
 decEqCpuRequest CPUArray          CPUArray          = Yes Refl
-decEqCpuRequest (CPUMatrix m1 n1) (CPUMatrix m2 n2) = case dec2 (decEq m1 m2) (decEq n1 n2) of
-  Yes Refl => Yes Refl
-  No h     => No (\case Refl => h Refl)
+decEqCpuRequest (CPUMatrix m1 n1) (CPUMatrix m2 n2) =
+  UOp.Types.dec2 {f = CPUMatrix} (\case Refl => (Refl, Refl)) (decEq m1 m2) (decEq n1 n2)
 decEqCpuRequest CPUArray        (CPUMatrix _ _) = No (\case Refl impossible)
 decEqCpuRequest (CPUMatrix _ _) CPUArray        = No (\case Refl impossible)
 
@@ -1026,7 +1009,7 @@ decEqContractionSchedule : (a, b : ContractionSchedule) -> Dec (a = b)
 decEqContractionSchedule
   (MkContractionSchedule a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18)
   (MkContractionSchedule b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 b16 b17 b18) =
-  case dec2
+  case pairDec
          (dec3 (dec3 (decEq a1 b1) (decEq a2 b2) (decEq a3 b3))
                (dec3 (decEq a4 b4) (decEq a5 b5) (decEq a6 b6))
                (dec3 (decEq a7 b7) (decEq a8 b8) (decEq a9 b9)))
@@ -1041,9 +1024,8 @@ decEqPlanRequest ReqElement    ReqElement    = Yes Refl
 decEqPlanRequest ReqWarpReduce ReqWarpReduce = Yes Refl
 decEqPlanRequest (ReqGroupReduce {isMetal = m1}) (ReqGroupReduce {isMetal = m2}) =
   Yes (rewrite eqUnique m1 m2 in Refl)
-decEqPlanRequest (ReqMatrixFixed s1) (ReqMatrixFixed s2) = case decEqContractionSchedule s1 s2 of
-  Yes Refl => Yes Refl
-  No h     => No (\case Refl => h Refl)
+decEqPlanRequest (ReqMatrixFixed s1) (ReqMatrixFixed s2) =
+  dec1 {f = ReqMatrixFixed} (\case Refl => Refl) (decEqContractionSchedule s1 s2)
 decEqPlanRequest ReqElement         ReqWarpReduce      = No (\case Refl impossible)
 decEqPlanRequest ReqElement         ReqGroupReduce     = No (\case Refl impossible)
 decEqPlanRequest ReqElement         (ReqMatrixFixed _) = No (\case Refl impossible)
@@ -1059,14 +1041,11 @@ decEqPlanRequest (ReqMatrixFixed _) ReqGroupReduce     = No (\case Refl impossib
 
 export
 decEqKernelOrder : (a, b : KernelOrder) -> Dec (a = b)
-decEqKernelOrder (Rows c1 r1) (Rows c2 r2) = case dec2 (decEqCpuProfile c1 c2) (decEqCpuRequest r1 r2) of
-  Yes Refl => Yes Refl
-  No h     => No (\case Refl => h Refl)
+decEqKernelOrder (Rows c1 r1) (Rows c2 r2) =
+  UOp.Types.dec2 {f = Rows} (\case Refl => (Refl, Refl)) (decEqCpuProfile c1 c2) (decEqCpuRequest r1 r2)
 decEqKernelOrder (Grid p1 r1 f1) (Grid p2 r2 f2) = case decEq p1 p2 of
   No h     => No (\case Refl => h Refl)
-  Yes Refl => case dec2 (decEqPlanRequest r1 r2) (decEqFpContract f1 f2) of
-    Yes Refl => Yes Refl
-    No h     => No (\case Refl => h Refl)
+  Yes Refl => UOp.Types.dec2 {f = Grid p1} (\case Refl => (Refl, Refl)) (decEqPlanRequest r1 r2) (decEqFpContract f1 f2)
 decEqKernelOrder (Rows _ _) (Grid _ _ _) = No (\case Refl impossible)
 decEqKernelOrder (Grid _ _ _) (Rows _ _) = No (\case Refl impossible)
 
