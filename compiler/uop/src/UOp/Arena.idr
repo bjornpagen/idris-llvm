@@ -2282,9 +2282,13 @@ stToList STLeaf = []
 stToList (STNode k v l r) = stToList l ++ ((k, v) :: stToList r)
 
 public export
+prependLeft : a -> (List a, List a) -> (List a, List a)
+prependLeft x pair = (x :: fst pair, snd pair)
+
+public export
 splitMid : List a -> List a -> (List a, List a)
 splitMid (_ :: _ :: fast) (x :: slow) =
-  (x :: fst (splitMid fast slow), snd (splitMid fast slow))
+  prependLeft x (splitMid fast slow)
 splitMid _ slow = ([], slow)
 
 public export
@@ -2370,9 +2374,10 @@ sortByKeyGo _ [] _ = []
 sortByKeyGo _ [x] _ = [x]
 sortByKeyGo Z (_ :: _ :: _) ok = void (uninhabited ok)
 sortByKeyGo (S k) (x :: y :: rest) ok =
-  mergeByKey
-    (sortByKeyGo k (fst (splitMid (x :: y :: rest) (x :: y :: rest))) (sortLeftOk k x y rest ok))
-    (sortByKeyGo k (snd (splitMid (x :: y :: rest) (x :: y :: rest))) (sortRightOk k x y rest ok))
+  let halves = splitMid (x :: y :: rest) (x :: y :: rest)
+  in mergeByKey
+       (sortByKeyGo k (fst halves) (sortLeftOk k x y rest ok))
+       (sortByKeyGo k (snd halves) (sortRightOk k x y rest ok))
 
 public export
 sortByKey : List (Nat, a) -> List (Nat, a)
@@ -2386,27 +2391,29 @@ checkStrictAsc ((k1, _) :: rest@((k2, _) :: _)) = case compareNat k1 k2 of
   LT => checkStrictAsc rest
   _  => Left k1
 
-||| Build a balanced BST from strictly ascending rows (no zero-budget or empty-right fallback).
-public export
-fromSortedGo : (budget : Nat) -> (xs : List (Nat, a)) -> (0 ok : LTE (length xs) budget) -> SumTree a
+mutual
+  ||| Build a balanced BST from strictly ascending rows (no zero-budget or empty-right fallback).
+  public export
+  total
+  fromSortedGo : (budget : Nat) -> (xs : List (Nat, a)) -> (0 ok : LTE (length xs) budget) -> SumTree a
+  fromSortedGo _ [] _ = STLeaf
+  fromSortedGo _ [x] _ = STNode (fst x) (snd x) STLeaf STLeaf
+  fromSortedGo Z (_ :: _ :: _) ok = void (uninhabited ok)
+  fromSortedGo (S k) (x :: y :: rest) ok =
+    fromSortedSplit k x y rest ok (splitMid (x :: y :: rest) (x :: y :: rest)) Refl
 
-public export
-fromSortedSplit : (k : Nat) -> (x, y : (Nat, a)) -> (rest : List (Nat, a)) ->
-                  (0 ok : LTE (length (x :: y :: rest)) (S k)) ->
-                  (sp : (List (Nat, a), List (Nat, a))) ->
-                  (0 spEq : splitMid (x :: y :: rest) (x :: y :: rest) = sp) -> SumTree a
-fromSortedSplit k x y rest ok (_, []) spEq =
-  void (splitMidSndNonEmpty (x :: y :: rest) (LTESucc (LTESucc LTEZero)) (cong snd spEq))
-fromSortedSplit k x y rest ok (l, (mKey, mVal) :: r) spEq =
-  STNode mKey mVal
-    (fromSortedGo k l (splitTreeLeftOk k x y rest ok spEq))
-    (fromSortedGo k r (splitTreeRightOk k x y rest ok spEq))
-
-fromSortedGo _ [] _ = STLeaf
-fromSortedGo _ [(k, v)] _ = STNode k v STLeaf STLeaf
-fromSortedGo Z (_ :: _ :: _) ok = void (uninhabited ok)
-fromSortedGo (S k) (x :: y :: rest) ok =
-  fromSortedSplit k x y rest ok (splitMid (x :: y :: rest) (x :: y :: rest)) Refl
+  public export
+  total
+  fromSortedSplit : (k : Nat) -> (x, y : (Nat, a)) -> (rest : List (Nat, a)) ->
+                    (0 ok : LTE (length (x :: y :: rest)) (S k)) ->
+                    (sp : (List (Nat, a), List (Nat, a))) ->
+                    (0 spEq : splitMid (x :: y :: rest) (x :: y :: rest) = sp) -> SumTree a
+  fromSortedSplit k x y rest ok (_, []) spEq =
+    void (splitMidSndNonEmpty (x :: y :: rest) (LTESucc (LTESucc LTEZero)) (cong snd spEq))
+  fromSortedSplit k x y rest ok (l, (mKey, mVal) :: r) spEq =
+    STNode mKey mVal
+      (fromSortedGo k l (splitTreeLeftOk k x y rest ok spEq))
+      (fromSortedGo k r (splitTreeRightOk k x y rest ok spEq))
 
 public export
 fromSorted : List (Nat, a) -> SumTree a
@@ -2764,7 +2771,8 @@ propagateBad _ good [] _ _ = good
 propagateBad Z good (_ :: q) _ ok = void (emptyQueueBudget (countTrue good) (length q) ok)
 propagateBad (S k) good (u :: q) rev ok =
   let revU = fromMaybe [] (stLookup u rev)
-  in propagateBad k (fst (enqueueBad good q revU)) (snd (enqueueBad good q revU)) rev
+      next = enqueueBad good q revU
+  in propagateBad k (fst next) (snd next) rev
        (fromLteSucc (replace {p = \n => LTE n (S k)}
          (trans (sym (plusSuccRightSucc (countTrue good) (length q)))
                 (cong S (sym (enqueueBadMeasure good q revU)))) ok))
@@ -2788,8 +2796,10 @@ stToListFromSortedGo (S k) (x :: y :: rest) ok =
     aux (l, (mKey, mVal) :: r) spEq =
       let app = replace {p = \sp => fst sp ++ snd sp = x :: y :: rest} spEq
                   (splitMidAppend (x :: y :: rest) (x :: y :: rest))
-      in rewrite stToListFromSortedGo k l (splitTreeLeftOk k x y rest ok spEq) in
-         rewrite stToListFromSortedGo k r (splitTreeRightOk k x y rest ok spEq) in app
+      in trans (cong2 (\ls, rs => ls ++ ((mKey, mVal) :: rs))
+                  (stToListFromSortedGo k l (splitTreeLeftOk k x y rest ok spEq))
+                  (stToListFromSortedGo k r (splitTreeRightOk k x y rest ok spEq)))
+               app
 
 public export
 0 stToListFromSorted : {0 a : Type} -> (xs : List (Nat, a)) -> stToList (fromSorted xs) = xs
@@ -3073,18 +3083,19 @@ firstDupKey fallback = go SS.empty
       if SS.contains k seen then k else go (SS.insert k seen) rest
 
 public export
-computeImmutableAfterAsc : List (Nat, List (List Ty)) -> Either Nat () -> Either VerifyError (SumTree Bool)
-computeImmutableAfterAsc ss (Left d)   = Left (ErrDuplicateSum (firstDupKey d ss))
-computeImmutableAfterAsc ss (Right ()) =
-  let sorted = sortByKey ss
-      base   = fromSorted sorted
+computeImmutableAfterAsc : List (Nat, List (List Ty)) -> List (Nat, List (List Ty)) -> Either Nat () -> Either VerifyError (SumTree Bool)
+computeImmutableAfterAsc ss _      (Left d)   = Left (ErrDuplicateSum (firstDupKey d ss))
+computeImmutableAfterAsc _  sorted (Right ()) =
+  let base = fromSorted sorted
   in Right (finishImmutable (stSize base) (initImmState base sorted) (initImmutableBudget base sorted))
 
 ||| Compute the exact greatest fixed point of A4's `inspectCtors ImmutableResult`
 ||| via reverse-edge BFS over unique sorted sum IDs (dense or sparse).
 public export
 computeImmutableSumTree : List (Nat, List (List Ty)) -> Either VerifyError (SumTree Bool)
-computeImmutableSumTree ss = computeImmutableAfterAsc ss (checkStrictAsc (sortByKey ss))
+computeImmutableSumTree ss =
+  let sorted = sortByKey ss
+  in computeImmutableAfterAsc ss sorted (checkStrictAsc sorted)
 
 public export
 sumsTypeEnv : List (Nat, List (List Ty)) -> TypeEnv
@@ -3139,7 +3150,7 @@ export
 admittedImmutableParts {ss} (MkImmutableSumTable tbl eq) = aux (checkStrictAsc (sortByKey ss)) Refl eq
   where
     aux : (r : Either Nat ()) -> checkStrictAsc (sortByKey ss) = r ->
-          computeImmutableAfterAsc ss r = Right tbl ->
+          computeImmutableAfterAsc ss (sortByKey ss) r = Right tbl ->
           (asc : checkStrictAsc (sortByKey ss) = Right () **
            tbl = finishImmutable (stSize (fromSorted (sortByKey ss)))
                    (initImmState (fromSorted (sortByKey ss)) (sortByKey ss))
