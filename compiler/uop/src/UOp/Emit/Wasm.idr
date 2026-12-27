@@ -75,12 +75,15 @@ checkField ctx fn shape (TSum sid) = do
   Just si <- pure (findSum sid ctx.layouts) | Nothing => refuse fn RefMissingLayout
   -- Only representations understood by `runtime/rust/wasm/codec.rs` (`%idris_shape`) may cross the wire.
   case si.repr of
-    SLZeroWord     => Right (Composite sid shape (VarTrunc 8))
-    SLPureEnum n   => Right (Composite sid shape (VarTrunc (enumBits n)))
-    SLSingle       => Right (Composite sid shape VarPtr)
-    SLPtrNiche _ _ => Right (Composite sid shape VarPtr)
-    SLTagged       => Right (Composite sid shape VarPtr)
-    _              => refuse fn (RefUnsupportedWireTy (TSum sid))
+    SLZeroWord        => Right (Composite sid shape (VarTrunc 8))
+    SLPureEnum n      => Right (Composite sid shape (VarTrunc (enumBits n)))
+    SLSingle          => Right (Composite sid shape VarPtr)
+    SLPtrNiche sole atom =>
+      if sole == atom
+        then Right (Composite sid shape VarPtr)
+        else refuse fn (RefUnsupportedWireTy (TSum sid))
+    SLTagged          => Right (Composite sid shape VarPtr)
+    _                 => refuse fn (RefUnsupportedWireTy (TSum sid))
 checkField _ fn _ ty = refuse fn (RefExpectedSum ty)
 
 replyOf : ModCtx s -> FnGraph -> WireShape -> Maybe WireShape -> Either CompileError Reply
@@ -212,10 +215,21 @@ array : String -> String -> List String -> String
 array name ty items = name ++ " = private constant [" ++ show (length items) ++ " x "
                    ++ ty ++ "] [" ++ fastJoinBy ", " items ++ "]"
 
+fieldWireBytes : Field -> Nat
+fieldWireBytes Empty                    = 0
+fieldWireBytes Bit                      = 1
+fieldWireBytes (Word w)                 = widthBits w `div` 8
+fieldWireBytes Real64                   = 8
+fieldWireBytes Text                     = 8
+fieldWireBytes Bytes                    = 8
+fieldWireBytes (Composite _ _ VarPtr)   = 8
+fieldWireBytes (Composite _ _ (VarTrunc w)) = w `div` 8
+
 slotSpec : ModCtx s -> String -> CtorLayout -> (Nat, WireShape) -> Either CompileError (String, Field)
 slotSpec ctx fn cl (i, shape) = do
   Just slot <- pure (findLogicalField i cl) | _ => refuse fn RefMissingCtorField
   f <- checkField ctx fn shape slot.ty
+  True <- pure (slot.byteSize == fieldWireBytes f) | False => refuse fn RefInconsistentShape
   let (kind, ref) = case f of
         Empty             => (0, "null")
         Bit               => (1, "null")
@@ -245,16 +259,21 @@ ctorSpec ctx si (cl, shapes) = do
       pair <- slotSpec ctx fn cl (i, sh)
       (pair ::) <$> traverseSlots (S i) rest
 
-ctorsSequential : Nat -> List CtorLayout -> Bool
-ctorsSequential _ [] = True
-ctorsSequential i (cl :: rest) = cl.ctorId == i && ctorsSequential (S i) rest
+ctorsValid : Nat -> Nat -> List CtorLayout -> Bool
+ctorsValid _ _ [] = True
+ctorsValid i imm (cl :: rest) =
+  let b = ctorTotalBytes cl
+  in cl.ctorId == i
+       && ((b == 0) == (i < imm))
+       && (b == 0 || b >= cellHeaderBytes)
+       && ctorsValid (S i) imm rest
 
 sumSpec : ModCtx s -> SortedMap String WireDef -> SumLayoutInfo -> WireShape -> Either CompileError (String, List Field)
 sumSpec ctx defIdx si shape = do
   let fn = shapeRef si.sumId
   (kind, ctors) <- variants defIdx shape
   True <- pure (length ctors == length si.ctors) | False => refuse fn RefCtorCountMismatch
-  True <- pure ((kind /= 2 || immediateLimit si.repr > 0) && ctorsSequential 0 si.ctors)
+  True <- pure ((kind /= 2 || si.repr == SLPtrNiche 1 1) && ctorsValid 0 (immediateLimit si.repr) si.ctors)
     | False => refuse fn RefInconsistentShape
   specs <- traverse (ctorSpec ctx si) (zip si.ctors ctors)
   let ds = array (fn ++ "_ctors") "%idris_ctor" (map (fst . snd) specs)
@@ -486,7 +505,7 @@ fieldLlvmTy (Composite _ _ (VarTrunc w)) = LInt w
 emitArmReply : EmitCtx s -> LlvmVal -> Arm -> ST s LlvmVal
 emitArmReply ctx cell a = case a.slot.byteSize of
   Z   => writeAnswer ctx unitVal a.payload
-  S _ => loadInv ctx (fieldLlvmTy a.payload) cell a.slot.byteOffset 1 >>= \v => writeAnswer ctx v a.payload
+  S _ => loadInv ctx (fieldLlvmTy a.payload) cell a.slot.byteOffset (alignBytes a.slot.align) >>= \v => writeAnswer ctx v a.payload
 
 invokeDecl : Nat -> ExternDecl
 invokeDecl idx = MkExternDecl (invokeName idx) (plainAbi lI32) [] "" True CCC
@@ -544,6 +563,10 @@ emitBoundary mod ops ds = do
     emitRuntime ctx (Registered decl) [] >>= emitRet ctx)
   addGlobal mod (fastConcat (hdr :: !(finishBlocks ctx Nothing)))
 
+opsSequential : Nat -> List (WireOp, FnId) -> Bool
+opsSequential _ []              = True
+opsSequential i ((op, _) :: rs) = op.id == i && opsSequential (S i) rs
+
 export
 openShard : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
             (work : Distribution opts image) -> PlanIndex work -> (shard : CguShard) ->
@@ -559,6 +582,7 @@ openShard kind opts image work idx shard assigned = do
         Right (ctx, Left entry)
     WireRoots contract ops defs => case shard.role of
       ShardSingle => do
+        True <- pure (opsSequential 0 ops) | False => refuse (invokeName 0) RefInconsistentShape
         traverse_ (\f => checkNodeTy f.fnName f.retTy
                       *> traverse_ (checkNodeTy f.fnName . fst) f.params
                       *> traverse_ (\r => traverse_ (checkNodeTy f.fnName . (.argTy)) r.args) f.regions
