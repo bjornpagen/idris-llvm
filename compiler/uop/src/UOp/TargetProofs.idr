@@ -44,112 +44,90 @@ pageSizeBytes Page4K  = 4096
 pageSizeBytes Page16K = 16384
 
 public export
-data BackendKind
-  = BackendCpu
-  | BackendWasm64
-  | BackendMetal
-  | BackendPTX
+data BackendKind = BackendCpu | BackendWasm64 | BackendMetal | BackendPTX
 
 backendTag : BackendKind -> Nat
-backendTag BackendCpu    = 0
-backendTag BackendWasm64 = 1
-backendTag BackendMetal  = 2
-backendTag BackendPTX    = 3
+backendTag BackendCpu = 0; backendTag BackendWasm64 = 1
+backendTag BackendMetal = 2; backendTag BackendPTX = 3
 
 public export
-Eq BackendKind where
-  a == b = backendTag a == backendTag b
+Eq BackendKind where a == b = backendTag a == backendTag b
 
 public export
 DecEq BackendKind where
   decEq a b with (decNat (backendTag a) (backendTag b))
     decEq a b | No neq = No (\eq => neq (cong backendTag eq))
-    decEq BackendCpu    BackendCpu    | Yes _ = Yes Refl
+    decEq BackendCpu BackendCpu | Yes _ = Yes Refl
     decEq BackendWasm64 BackendWasm64 | Yes _ = Yes Refl
-    decEq BackendMetal  BackendMetal  | Yes _ = Yes Refl
-    decEq BackendPTX    BackendPTX    | Yes _ = Yes Refl
+    decEq BackendMetal BackendMetal | Yes _ = Yes Refl
+    decEq BackendPTX BackendPTX | Yes _ = Yes Refl
 
 public export
 data MacTier = MacHost | MacM1 | MacM2 | MacM3 | MacM4 | MacM5 | MacM6
 
 macTag : MacTier -> Nat
-macTag MacHost = 0
-macTag MacM1   = 1
-macTag MacM2   = 2
-macTag MacM3   = 3
-macTag MacM4   = 4
-macTag MacM5   = 5
-macTag MacM6   = 6
+macTag MacHost = 0; macTag MacM1 = 1; macTag MacM2 = 2; macTag MacM3 = 3
+macTag MacM4 = 4; macTag MacM5 = 5; macTag MacM6 = 6
 
 public export
-Eq MacTier where
-  a == b = macTag a == macTag b
+Eq MacTier where a == b = macTag a == macTag b
 
 public export
 DecEq MacTier where
   decEq a b with (decNat (macTag a) (macTag b))
     decEq a b | No neq = No (\eq => neq (cong macTag eq))
     decEq MacHost MacHost | Yes _ = Yes Refl
-    decEq MacM1   MacM1   | Yes _ = Yes Refl
-    decEq MacM2   MacM2   | Yes _ = Yes Refl
-    decEq MacM3   MacM3   | Yes _ = Yes Refl
-    decEq MacM4   MacM4   | Yes _ = Yes Refl
-    decEq MacM5   MacM5   | Yes _ = Yes Refl
-    decEq MacM6   MacM6   | Yes _ = Yes Refl
+    decEq MacM1 MacM1 | Yes _ = Yes Refl
+    decEq MacM2 MacM2 | Yes _ = Yes Refl
+    decEq MacM3 MacM3 | Yes _ = Yes Refl
+    decEq MacM4 MacM4 | Yes _ = Yes Refl
+    decEq MacM5 MacM5 | Yes _ = Yes Refl
+    decEq MacM6 MacM6 | Yes _ = Yes Refl
 
 public export
 data IosTier = IosIPad | IosIPhone18Pro
 
 public export
 Eq IosTier where
-  IosIPad        == IosIPad        = True
-  IosIPhone18Pro == IosIPhone18Pro = True
-  _              == _              = False
+  IosIPad == IosIPad = True; IosIPhone18Pro == IosIPhone18Pro = True; _ == _ = False
 
 public export
 DecEq IosTier where
-  decEq IosIPad        IosIPad        = Yes Refl
+  decEq IosIPad IosIPad = Yes Refl
   decEq IosIPhone18Pro IosIPhone18Pro = Yes Refl
-  decEq IosIPad        IosIPhone18Pro = No (\case Refl impossible)
-  decEq IosIPhone18Pro IosIPad        = No (\case Refl impossible)
+  decEq IosIPad IosIPhone18Pro = No (\case Refl impossible)
+  decEq IosIPhone18Pro IosIPad = No (\case Refl impossible)
 
 public export
 data Arm64LinuxTier = Arm64Linux4K | Arm64Linux16K
 
 public export
 Eq Arm64LinuxTier where
-  Arm64Linux4K  == Arm64Linux4K  = True
-  Arm64Linux16K == Arm64Linux16K = True
-  _             == _             = False
+  Arm64Linux4K == Arm64Linux4K = True; Arm64Linux16K == Arm64Linux16K = True; _ == _ = False
 
 public export
 DecEq Arm64LinuxTier where
-  decEq Arm64Linux4K  Arm64Linux4K  = Yes Refl
+  decEq Arm64Linux4K Arm64Linux4K = Yes Refl
   decEq Arm64Linux16K Arm64Linux16K = Yes Refl
-  decEq Arm64Linux4K  Arm64Linux16K = No (\case Refl impossible)
-  decEq Arm64Linux16K Arm64Linux4K  = No (\case Refl impossible)
+  decEq Arm64Linux4K Arm64Linux16K = No (\case Refl impossible)
+  decEq Arm64Linux16K Arm64Linux4K = No (\case Refl impossible)
 
 public export
 data X86Tier = Zen3 | Zen4 | Zen5
 
+x86Tag : X86Tier -> Nat
+x86Tag Zen3 = 0; x86Tag Zen4 = 1; x86Tag Zen5 = 2
+
 public export
-Eq X86Tier where
-  Zen3 == Zen3 = True
-  Zen4 == Zen4 = True
-  Zen5 == Zen5 = True
-  _    == _    = False
+Eq X86Tier where a == b = x86Tag a == x86Tag b
 
 public export
 DecEq X86Tier where
-  decEq Zen3 Zen3 = Yes Refl
-  decEq Zen4 Zen4 = Yes Refl
-  decEq Zen5 Zen5 = Yes Refl
-  decEq Zen3 Zen4 = No (\case Refl impossible)
-  decEq Zen3 Zen5 = No (\case Refl impossible)
-  decEq Zen4 Zen3 = No (\case Refl impossible)
-  decEq Zen4 Zen5 = No (\case Refl impossible)
-  decEq Zen5 Zen3 = No (\case Refl impossible)
-  decEq Zen5 Zen4 = No (\case Refl impossible)
+  decEq a b with (decNat (x86Tag a) (x86Tag b))
+    decEq a b | No neq = No (\eq => neq (cong x86Tag eq))
+    decEq Zen3 Zen3 | Yes _ = Yes Refl
+    decEq Zen4 Zen4 | Yes _ = Yes Refl
+    decEq Zen5 Zen5 | Yes _ = Yes Refl
 
 ||| GPU callers supply the exact same profile as the array planner.
 ||| Unresolved host requests live in `TargetSpec` and can never reach passes or profiles.

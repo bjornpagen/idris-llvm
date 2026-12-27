@@ -6,10 +6,13 @@ module UOp.Schedule.Contraction
 
 import Data.DPair
 import Data.List
+import Core.Context
 import Front
+import Idris.Snapshot
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.Delivery
+import UOp.Emit.Error
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
@@ -756,3 +759,32 @@ verifySource order input src bound permit with (prepareArrays OptNotesOff (kerne
           let admitted = Planned src input bound permit plan scheduled exact axes matched
           in Right (Element (Checked order entry form admitted owned) ((Refl, Refl, Refl), Refl))
     _ | _ = Left NotClosed
+
+||| Direct production caller of A3's `Front.admitKernel` and A7's
+||| `UOp.Emit.Delivery.authorizeOutput`. Refuses `RequestOnly` deliveries so
+||| every kernel passed to `verifySource` carries an output `Permission`.
+export
+admitAndAuthorizeKernel :
+  (world : CheckedWorld) ->
+  {0 gd : GlobalDef} ->
+  (0 owner : Declaration world gd) ->
+  (0 localRoot : (producerModule owner == worldRoot world) = True) ->
+  (site : KernelSite) ->
+  (spec : KernelConstruction) ->
+  (ord : KernelOrder) ->
+  (ck : ConstructedKernel spec) ->
+  (0 provenance : KernelOrigin world gd owner site spec ord) ->
+  (intent : Execution (kernelHardware ord) UOp.ExtSym.noImports) ->
+  (0 intentEq : intent.artifact = EmitKernel (constructKernel spec) ord) ->
+  (requestPath : String) ->
+  Build (Either String (Subset (SourceGraph (kernelHardware ord) UOp.ExtSym.noImports)
+    (\src => ((src.input.mod = kernelModule (sourceGraph (constructKernel spec)) [],
+               src.intent.artifact = EmitKernel (constructKernel spec) ord),
+              Permission src))))
+admitAndAuthorizeKernel world owner localRoot site spec ord ck provenance intent intentEq requestPath =
+  case admitKernel world owner localRoot site spec ord ck provenance intent intentEq requestPath of
+    Left err => pure (Left (show err))
+    Right (Element src (bound, _)) => do
+      Just permit <- authorizeOutput (kernelHardware ord) requestPath src
+        | Nothing => pure (Left "kernel admission requires GenerateCode delivery")
+      pure (Right (Element src (bound, permit)))

@@ -9,6 +9,7 @@ import Data.List
 import Data.Maybe
 import Data.Nat
 import Data.Vect
+import Front
 import UOp.Arena
 import UOp.Bits
 import UOp.Check
@@ -423,6 +424,27 @@ checkArithmetic = do
     [ assertEq "no extra permissions for sum" True (foldArithmetic sumRed.permission == sumLaw)
     , assertEq "combineRights preserves both grants" both (combineRights sumLaw both) ]
 
+checkKernelProvenanceContract : Tested (List String)
+checkKernelProvenanceContract = do
+  let coulee = ConstructDenseProduct "coulee_qk" (FixedRows 319) 1476 64 PrecF32 RhsNormal fpContractStrict 0
+      relaxed = ConstructDenseProduct "relaxed_gemm" (FixedRows 64) 64 32 PrecF16F32 RhsNormal (MkFpContract True True False False False) 0
+      rowScale = ConstructRowScale "scale" (FixedRows 16) 32 32 1 0 0x3FF0000000000000
+      badExtent = ConstructDenseProduct "bad_ext" (FixedRows 0x8000000000000000) 64 64 PrecF32 RhsNormal fpContractStrict 0
+      badSeed = ConstructDenseProduct "bad_seed" (FixedRows 64) 64 64 PrecF16F32 RhsNormal fpContractStrict 0x3FF0000000000000
+      bare = generalKernel (sourceGraph (constructKernel coulee))
+  _ <- assertOk "coulee 319x64x1476 strict claimed" (constructClaimed coulee)
+  _ <- assertOk "relaxed dense claimed" (constructClaimed relaxed)
+  Left (RejectExtent _) <- pure (constructClaimed badExtent) | _ => Left (Broken "extent overflow admitted")
+  Left (RejectSeedBits _) <- pure (constructClaimed badSeed) | _ => Left (Broken "non-zero f16 seed admitted")
+  Left _ <- pure (splitKernelSource bare) | _ => Left (Broken "bare generalKernel promoted to constructed")
+  traverse id
+    [ assertEq "coulee strict on MetalM2" True (kernelOrderMatchesSpec coulee (Grid (ProfMetal MetalM2) ReqElement fpContractStrict))
+    , assertEq "coulee strict rejected on relaxed grant" False (kernelOrderMatchesSpec coulee (Grid (ProfMetal MetalM2) ReqElement (MkFpContract True True False False False)))
+    , assertEq "dense rejected on warp reduce" False (kernelOrderMatchesSpec coulee (Grid (ProfMetal MetalM2) ReqWarpReduce fpContractStrict))
+    , assertEq "rowScale strict accepted" True (kernelOrderMatchesSpec rowScale (Grid (ProfMetal MetalM2) ReqElement fpContractStrict))
+    , assertEq "rowScale relaxed rejected" False (kernelOrderMatchesSpec rowScale (Grid (ProfMetal MetalM2) ReqElement (MkFpContract True True False False False)))
+    , assertEq "relaxed dense rejected on strict grant" False (kernelOrderMatchesSpec relaxed (Grid (ProfPtx PtxSm86) ReqElement fpContractStrict)) ]
+
 public export
 runScheduleTestSuite : Tested (List String)
 runScheduleTestSuite = do
@@ -431,4 +453,5 @@ runScheduleTestSuite = do
   matrix <- runPropertySearch
   applications <- checkApplication
   arithmetic <- checkArithmetic
-  Right (legality ++ binding ++ [matrix] ++ applications ++ arithmetic)
+  provenance <- checkKernelProvenanceContract
+  Right (legality ++ binding ++ [matrix] ++ applications ++ arithmetic ++ provenance)

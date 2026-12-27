@@ -17,6 +17,7 @@ import Hash.KT128
 import Hash.KT128.Raw
 import System.Directory
 import UOp.Emit.Delivery
+import UOp.Emit.Error
 import UOp.Emit.GpuCommon
 import UOp.ExtSym
 import UOp.Request
@@ -64,6 +65,35 @@ ConstructedTranslation o c = Translation o (constructKernel c)
 public export
 ConstructedSources : Type
 ConstructedSources = (o : KernelOrder) -> (c : KernelConstruction) -> ConstructedKernel c -> IO (Either String (ConstructedTranslation o c))
+
+||| Authorize a sealed `Front.AdmittedKernel` for output emission via
+||| `UOp.Emit.Delivery.authorizeOutput`, refusing `RequestOnly` deliveries.
+export
+authorizeAdmittedKernel :
+  {0 ord : KernelOrder} -> {0 spec : KernelConstruction} ->
+  {0 intent : Execution (kernelHardware ord) UOp.ExtSym.noImports} ->
+  {0 world : _} ->
+  String -> AdmittedKernel ord spec intent world ->
+  Build (Either String (ConstructedTranslation ord spec))
+authorizeAdmittedKernel requestPath (Element src (bound, _)) = do
+  Just permit <- authorizeOutput (kernelHardware ord) requestPath src
+    | Nothing => pure (Left "kernel admission requires GenerateCode delivery")
+  pure (Right (Element src (bound, permit)))
+
+||| Bridge an A3 `Front.admitKernel` / `deriveAndAdmitKernel` issuer directly
+||| into `ConstructedSources` for `compileArray` and `resident_projection`.
+export
+sourcesFromAdmitted :
+  String ->
+  ((o : KernelOrder) -> (c : KernelConstruction) -> ConstructedKernel c ->
+   IO (Either String (intent : Execution (kernelHardware o) UOp.ExtSym.noImports **
+                      (world : _ ** AdmittedKernel o c intent world)))) ->
+  ConstructedSources
+sourcesFromAdmitted requestPath issue o c ck = do
+  Right (_ ** (_ ** admitted)) <- issue o c ck | Left err => pure (Left err)
+  Right res <- runEitherT (authorizeAdmittedKernel requestPath admitted)
+    | Left err => pure (Left (show err))
+  pure res
 
 ||| Fixed-order callback strictly for non-constructed `Incoming` graphs.
 ||| Never accepts or upgrades an `Incoming` graph into a `ConstructedKernel`.
@@ -551,10 +581,6 @@ preparePlan plan origins first more = do
     | Left err => pure (Left err)
   Right () <- writePlans plans | Left err => pure (Left err)
   pure (Right (count, length plans))
-
-export
-emitWeightSets : (plan : DagPlan) -> GpuSources plan.profile -> WeightSet -> List WeightSet -> IO (Either String (Nat, Nat))
-emitWeightSets = preparePlan
 
 -- Output names identify distinct fresh storage. Tied read-only operands
 -- contribute two views but only one physical allocation.

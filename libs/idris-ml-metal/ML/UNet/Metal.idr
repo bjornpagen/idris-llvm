@@ -318,4 +318,4 @@ emitUNet tier sources schedule h w crop first others =
   case buildUNetPlan tier schedule first.planName first.safetensorsPath h w crop of
     Left err => pure (Left err)
     Right (allocs, views, kernels) =>
-      emitWeightSets (MkDagPlan (ProfMetal tier) first.planName allocs views kernels) sources first others
+      preparePlan (MkDagPlan (ProfMetal tier) first.planName allocs views kernels) sources first others
