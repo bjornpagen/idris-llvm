@@ -16,11 +16,16 @@ import UOp.Types
 public export
 record PropsLaws (ins : Instruction) where
   constructor CheckedProps
-  0 invEq       : instrInvalidatesHeapReads ins = instInvalidatesHeapReads ins
-  0 retEq       : instrRetainsInSlot ins = retainsInSlot ins
-  0 nonPureKept : canEliminate (localEffects ins) = False -> instrMustKeep ins = True
-  0 invKept     : instrInvalidatesHeapReads ins = True -> instrMustKeep ins = True
-  0 retKept     : instrRetainsInSlot ins = True -> instrMustKeep ins = True
+  0 invEq          : instrInvalidatesHeapReads ins = instInvalidatesHeapReads ins
+  0 retEq          : instrRetainsInSlot ins = retainsInSlot ins
+  0 nonPureKept    : canEliminate (localEffects ins) = False -> instrMustKeep ins = True
+  0 invKept        : instrInvalidatesHeapReads ins = True -> instrMustKeep ins = True
+  0 retKept        : instrRetainsInSlot ins = True -> instrMustKeep ins = True
+  0 finNarrowNoInv : (t : Ty) -> instrIsFinNarrow ins t = True -> instInvalidatesHeapReads ins = False
+
+0 noCastFinNarrow : {0 ins : Instruction} -> castInstrOp ins = Nothing ->
+                    (t : Ty) -> instrIsFinNarrow ins t = True -> instInvalidatesHeapReads ins = False
+noCastFinNarrow eq _ h = absurd (replace {p = \m => maybe False _ m = True} eq h)
 
 0 okProps : {0 ins : Instruction} ->
             {auto 0 inv : instrInvalidatesHeapReads ins = instInvalidatesHeapReads ins} ->
@@ -28,15 +33,17 @@ record PropsLaws (ins : Instruction) where
             (0 f : canEliminate (localEffects ins) = False -> instrMustKeep ins = True) ->
             (0 fi : instrInvalidatesHeapReads ins = True -> instrMustKeep ins = True) ->
             (0 fr : instrRetainsInSlot ins = True -> instrMustKeep ins = True) ->
+            (0 fn : (t : Ty) -> instrIsFinNarrow ins t = True -> instInvalidatesHeapReads ins = False) ->
             PropsLaws ins
-okProps f fi fr = CheckedProps inv ret f fi fr
+okProps f fi fr fn = CheckedProps inv ret f fi fr fn
 
 0 okKeep : {0 ins : Instruction} ->
            {auto 0 inv : instrInvalidatesHeapReads ins = instInvalidatesHeapReads ins} ->
            {auto 0 ret : instrRetainsInSlot ins = retainsInSlot ins} ->
            {auto 0 np : instrMustKeep ins = True} ->
+           {auto 0 nc : castInstrOp ins = Nothing} ->
            PropsLaws ins
-okKeep = okProps (\_ => np) (\_ => np) (\_ => np)
+okKeep = okProps (\_ => np) (\_ => np) (\_ => np) (noCastFinNarrow nc)
 
 0 okPure : {0 ins : Instruction} ->
            {auto 0 inv : instrInvalidatesHeapReads ins = instInvalidatesHeapReads ins} ->
@@ -44,11 +51,13 @@ okKeep = okProps (\_ => np) (\_ => np) (\_ => np)
            {auto 0 pu : canEliminate (localEffects ins) = True} ->
            {auto 0 ninv : instrInvalidatesHeapReads ins = False} ->
            {auto 0 nret : instrRetainsInSlot ins = False} ->
+           {auto 0 nc : castInstrOp ins = Nothing} ->
            PropsLaws ins
 okPure = okProps
   (\h => absurd (trans (sym pu) h))
   (\h => absurd (trans (sym ninv) h))
   (\h => absurd (trans (sym nret) h))
+  (noCastFinNarrow nc)
 
 0 allocPropsLaws : (k : AllocKind) -> PropsLaws (InstAlloc k)
 allocPropsLaws AllocHeapUncounted = okKeep
@@ -73,7 +82,7 @@ orTrueR True  = Refl
 orTrueR False = Refl
 
 0 extPropsLaws : (bs : BuiltinSym) -> PropsLaws (InstExtCall (BuiltinCall bs))
-extPropsLaws bs = CheckedProps Refl Refl (keepExt (builtinExtSym bs)) (invExt (builtinExtSym bs)) absurd
+extPropsLaws bs = CheckedProps Refl Refl (keepExt (builtinExtSym bs)) (invExt (builtinExtSym bs)) absurd (noCastFinNarrow Refl)
   where
     0 keepExt : (s : ExtSym) -> canEliminate s.effects = False ->
                 (not (canEliminate s.effects) || extSymInvalidatesHeapReads s) = True
@@ -99,12 +108,14 @@ aluRowProps True  eq inv ret = CheckedProps
   (\_ => cong (.mustKeep) eq)
   (\_ => cong (.mustKeep) eq)
   (\_ => cong (.mustKeep) eq)
+  (\_, _ => inv)
 aluRowProps False eq inv ret = CheckedProps
   (trans (cong (.invalidatesHeapReads) eq) (sym inv))
   (trans (cong isRetainSlot eq) (sym ret))
   (\h => absurd (trans (sym (cong (canEliminate . (.effects)) eq)) h))
   (\h => absurd (trans (sym (cong (.invalidatesHeapReads) eq)) h))
   (\h => absurd (trans (sym (cong isRetainSlot eq)) h))
+  (\_, _ => inv)
 
 public export
 0 instrPropsLaws : (ins : Instruction) -> PropsLaws ins
@@ -190,48 +201,29 @@ public export
 0 nodeDroppableIsNotMustKeep : (nd : UOpNode) -> nodeDroppable nd = not (nodeMustKeep nd)
 nodeDroppableIsNotMustKeep _ = Refl
 
+0 castGuardRowEq : (op : CastOp) -> (t : Ty) ->
+                   (if castNeedsFinGuard op t then aluProps True else instrProps (InstCast op)) =
+                   aluProps (castNeedsGuard op t)
+castGuardRowEq CastZExt      _ = Refl
+castGuardRowEq CastSExt      _ = Refl
+castGuardRowEq CastTrunc     _ = Refl
+castGuardRowEq CastSIToFP    _ = Refl
+castGuardRowEq CastUIToFP    _ = Refl
+castGuardRowEq CastFPToSI    _ = Refl
+castGuardRowEq CastFPToUI    _ = Refl
+castGuardRowEq CastNumWiden  _ = Refl
+castGuardRowEq CastNumNarrow _ = Refl
+castGuardRowEq CastBitcast   t with (castNeedsFinGuard CastBitcast t)
+  _ | True  = Refl
+  _ | False = Refl
+
 public export
 0 nodeCastAgreesWithGuard :
   (nd : UOpNode) -> (op : CastOp) -> (0 iEq : nd.instr = InstCast op) ->
   nodeProps nd = aluProps (castNeedsGuard op nd.ty)
-nodeCastAgreesWithGuard nd op iEq = case op of
-  CastZExt      => rewrite iEq in Refl
-  CastSExt      => rewrite iEq in Refl
-  CastTrunc     => rewrite iEq in Refl
-  CastSIToFP    => rewrite iEq in Refl
-  CastUIToFP    => rewrite iEq in Refl
-  CastFPToSI    => rewrite iEq in Refl
-  CastFPToUI    => rewrite iEq in Refl
-  CastNumWiden  => rewrite iEq in Refl
-  CastNumNarrow => rewrite iEq in Refl
-  CastBitcast   => case nd.ty of
-    TFin _ => rewrite iEq in Refl
-    TUnit => rewrite iEq in Refl
-    TBool => rewrite iEq in Refl
-    TInt _ _ => rewrite iEq in Refl
-    TF64 => rewrite iEq in Refl
-    TChar => rewrite iEq in Refl
-    TBig => rewrite iEq in Refl
-    TStr => rewrite iEq in Refl
-    TBuilder => rewrite iEq in Refl
-    TSum _ => rewrite iEq in Refl
-    TProd _ => rewrite iEq in Refl
-    TArray _ _ => rewrite iEq in Refl
-    TLArray _ _ => rewrite iEq in Refl
-    TBuffer => rewrite iEq in Refl
-    TIORef _ => rewrite iEq in Refl
-    TIOArray _ => rewrite iEq in Refl
-    TClosure _ => rewrite iEq in Refl
-    TMemo _ => rewrite iEq in Refl
-    THolePtr _ => rewrite iEq in Refl
-    TReuseTok => rewrite iEq in Refl
-    TF32 => rewrite iEq in Refl
-    TF16 => rewrite iEq in Refl
-    TBF16 => rewrite iEq in Refl
-    TF8E4M3 => rewrite iEq in Refl
-    TF8E5M2 => rewrite iEq in Refl
-    TPacked4 _ => rewrite iEq in Refl
-    TVec _ _ => rewrite iEq in Refl
+nodeCastAgreesWithGuard nd op iEq =
+  trans (cong (\ins => if instrIsFinNarrow ins nd.ty then aluProps True else instrProps ins) iEq)
+        (castGuardRowEq op nd.ty)
 
 public export
 0 nodeMustKeepCoversInstr : (nd : UOpNode) -> instrMustKeep nd.instr = True -> nodeMustKeep nd = True
@@ -255,51 +247,4 @@ public export
 0 nodeInvalidatesAgrees : (nd : UOpNode) -> (nodeProps nd).invalidatesHeapReads = instInvalidatesHeapReads nd.instr
 nodeInvalidatesAgrees nd with (nodeIsFinNarrow nd) proof eq
   _ | False = propsInvalidatesAgrees nd.instr
-  _ | True  = case nd.instr of
-    InstCast CastBitcast => Refl
-    InstCast CastZExt => absurd eq
-    InstCast CastSExt => absurd eq
-    InstCast CastTrunc => absurd eq
-    InstCast CastSIToFP => absurd eq
-    InstCast CastUIToFP => absurd eq
-    InstCast CastFPToSI => absurd eq
-    InstCast CastFPToUI => absurd eq
-    InstCast CastNumWiden => absurd eq
-    InstCast CastNumNarrow => absurd eq
-    InstConst _ => absurd eq
-    InstAlu _ => absurd eq
-    InstWhere => absurd eq
-    InstJump _ => absurd eq
-    InstSwitch _ _ => absurd eq
-    InstReturn => absurd eq
-    InstCall _ => absurd eq
-    InstTailCall _ => absurd eq
-    InstGuard _ _ _ => absurd eq
-    InstCrash _ _ => absurd eq
-    InstCon _ _ _ => absurd eq
-    InstField _ _ _ => absurd eq
-    InstTag => absurd eq
-    InstLambda _ _ => absurd eq
-    InstApply => absurd eq
-    InstMemoDelay _ _ => absurd eq
-    InstMemoForce _ => absurd eq
-    InstArrayBuild _ _ => absurd eq
-    InstArrayIndex => absurd eq
-    InstArrayView _ => absurd eq
-    InstRange _ _ => absurd eq
-    InstReduce _ _ _ => absurd eq
-    InstSync _ => absurd eq
-    InstAlloc _ => absurd eq
-    InstLoad => absurd eq
-    InstStore => absurd eq
-    InstExchange _ _ => absurd eq
-    InstArrayUpdate _ => absurd eq
-    InstShuffle _ => absurd eq
-    InstDup => absurd eq
-    InstDrop _ => absurd eq
-    InstIsUnique => absurd eq
-    InstReset _ => absurd eq
-    InstReuse _ _ _ => absurd eq
-    InstHole _ => absurd eq
-    InstFrameOp _ _ => absurd eq
-    InstExtCall _ => absurd eq
+  _ | True  = sym ((instrPropsLaws nd.instr).finNarrowNoInv nd.ty eq)

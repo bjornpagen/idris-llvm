@@ -288,152 +288,133 @@ memoSlotRejectsLinearAndInvalidFin = (Refl, Refl, Refl, Refl, Refl)
 splitAndTrue {a = True} p = (Refl, p)
 splitAndTrue {a = False} p = absurd p
 
+0 primScalarFacts : (t : Ty) -> isPrimScalarTy t = True ->
+                    (isStrictlyLinearTy t = False, isManagedTy t = False,
+                     (env : TypeEnv) -> isSendTy env t = True)
+primScalarFacts t h with (decidePrimScalar t)
+  _ | Just PSBool           = (Refl, Refl, \_ => Refl)
+  _ | Just PSInt            = (Refl, Refl, \_ => Refl)
+  _ | Just (PSFloat AFF16)  = (Refl, Refl, \_ => Refl)
+  _ | Just (PSFloat AFBF16) = (Refl, Refl, \_ => Refl)
+  _ | Just (PSFloat AFF32)  = (Refl, Refl, \_ => Refl)
+  _ | Just (PSFloat AFF64)  = (Refl, Refl, \_ => Refl)
+  _ | Nothing               = absurd h
+
 0 primScalarNotLinear : (t : Ty) -> isPrimScalarTy t = True -> isStrictlyLinearTy t = False
-primScalarNotLinear TBool _ = Refl
-primScalarNotLinear (TInt _ _) _ = Refl
-primScalarNotLinear TF64 _ = Refl
-primScalarNotLinear TF32 _ = Refl
-primScalarNotLinear TF16 _ = Refl
-primScalarNotLinear TBF16 _ = Refl
-primScalarNotLinear TUnit h = absurd h
-primScalarNotLinear TChar h = absurd h
-primScalarNotLinear TBig h = absurd h
-primScalarNotLinear TStr h = absurd h
-primScalarNotLinear TBuilder h = absurd h
-primScalarNotLinear (TSum _) h = absurd h
-primScalarNotLinear (TProd _) h = absurd h
-primScalarNotLinear (TArray _ _) h = absurd h
-primScalarNotLinear (TLArray _ _) h = absurd h
-primScalarNotLinear TBuffer h = absurd h
-primScalarNotLinear (TIORef _) h = absurd h
-primScalarNotLinear (TIOArray _) h = absurd h
-primScalarNotLinear (TClosure _) h = absurd h
-primScalarNotLinear (TMemo _) h = absurd h
-primScalarNotLinear (THolePtr _) h = absurd h
-primScalarNotLinear TReuseTok h = absurd h
-primScalarNotLinear TF8E4M3 h = absurd h
-primScalarNotLinear TF8E5M2 h = absurd h
-primScalarNotLinear (TPacked4 _) h = absurd h
-primScalarNotLinear (TVec _ _) h = absurd h
-primScalarNotLinear (TFin _) h = absurd h
+primScalarNotLinear t h = fst (primScalarFacts t h)
 
-0 primScalarNotManaged : (t : Ty) -> isPrimScalarTy t = True -> isManagedTy t = False
-primScalarNotManaged TBool _ = Refl
-primScalarNotManaged (TInt _ _) _ = Refl
-primScalarNotManaged TF64 _ = Refl
-primScalarNotManaged TF32 _ = Refl
-primScalarNotManaged TF16 _ = Refl
-primScalarNotManaged TBF16 _ = Refl
-primScalarNotManaged TUnit h = absurd h
-primScalarNotManaged TChar h = absurd h
-primScalarNotManaged TBig h = absurd h
-primScalarNotManaged TStr h = absurd h
-primScalarNotManaged TBuilder h = absurd h
-primScalarNotManaged (TSum _) h = absurd h
-primScalarNotManaged (TProd _) h = absurd h
-primScalarNotManaged (TArray _ _) h = absurd h
-primScalarNotManaged (TLArray _ _) h = absurd h
-primScalarNotManaged TBuffer h = absurd h
-primScalarNotManaged (TIORef _) h = absurd h
-primScalarNotManaged (TIOArray _) h = absurd h
-primScalarNotManaged (TClosure _) h = absurd h
-primScalarNotManaged (TMemo _) h = absurd h
-primScalarNotManaged (THolePtr _) h = absurd h
-primScalarNotManaged TReuseTok h = absurd h
-primScalarNotManaged TF8E4M3 h = absurd h
-primScalarNotManaged TF8E5M2 h = absurd h
-primScalarNotManaged (TPacked4 _) h = absurd h
-primScalarNotManaged (TVec _ _) h = absurd h
-primScalarNotManaged (TFin _) h = absurd h
+0 primScalarLocalOnly : (t : Ty) -> isPrimScalarTy t = True ->
+                        (v : Nat -> a -> Maybe a) -> (acc : a) -> inspectTy LocalOnly v t acc = Just acc
+primScalarLocalOnly t h _ _ with (decidePrimScalar t)
+  _ | Just PSBool           = Refl
+  _ | Just PSInt            = Refl
+  _ | Just (PSFloat AFF16)  = Refl
+  _ | Just (PSFloat AFBF16) = Refl
+  _ | Just (PSFloat AFF32)  = Refl
+  _ | Just (PSFloat AFF64)  = Refl
+  _ | Nothing               = absurd h
 
-0 primScalarSendable : (k : Reachability) -> (t : Ty) -> isPrimScalarTy t = True ->
-                       (v : Nat -> a -> Maybe a) -> (acc : a) -> inspectTy k v t acc = Just acc
-primScalarSendable (Undeclared _) TBool _ _ _ = Refl
-primScalarSendable LocalOnly TBool _ _ _ = Refl
-primScalarSendable PromisedCell TBool _ _ _ = Refl
-primScalarSendable (FirstOrder _) TBool _ _ _ = Refl
-primScalarSendable (Undeclared _) (TInt _ _) _ _ _ = Refl
-primScalarSendable LocalOnly (TInt _ _) _ _ _ = Refl
-primScalarSendable PromisedCell (TInt _ _) _ _ _ = Refl
-primScalarSendable (FirstOrder _) (TInt _ _) _ _ _ = Refl
-primScalarSendable (Undeclared _) TF64 _ _ _ = Refl
-primScalarSendable LocalOnly TF64 _ _ _ = Refl
-primScalarSendable PromisedCell TF64 _ _ _ = Refl
-primScalarSendable (FirstOrder _) TF64 _ _ _ = Refl
-primScalarSendable (Undeclared _) TF32 _ _ _ = Refl
-primScalarSendable LocalOnly TF32 _ _ _ = Refl
-primScalarSendable PromisedCell TF32 _ _ _ = Refl
-primScalarSendable (FirstOrder _) TF32 _ _ _ = Refl
-primScalarSendable (Undeclared _) TF16 _ _ _ = Refl
-primScalarSendable LocalOnly TF16 _ _ _ = Refl
-primScalarSendable PromisedCell TF16 _ _ _ = Refl
-primScalarSendable (FirstOrder _) TF16 _ _ _ = Refl
-primScalarSendable (Undeclared _) TBF16 _ _ _ = Refl
-primScalarSendable LocalOnly TBF16 _ _ _ = Refl
-primScalarSendable PromisedCell TBF16 _ _ _ = Refl
-primScalarSendable (FirstOrder _) TBF16 _ _ _ = Refl
-primScalarSendable _ TUnit h _ _ = absurd h
-primScalarSendable _ TChar h _ _ = absurd h
-primScalarSendable _ TBig h _ _ = absurd h
-primScalarSendable _ TStr h _ _ = absurd h
-primScalarSendable _ TBuilder h _ _ = absurd h
-primScalarSendable _ (TSum _) h _ _ = absurd h
-primScalarSendable _ (TProd _) h _ _ = absurd h
-primScalarSendable _ (TArray _ _) h _ _ = absurd h
-primScalarSendable _ (TLArray _ _) h _ _ = absurd h
-primScalarSendable _ TBuffer h _ _ = absurd h
-primScalarSendable _ (TIORef _) h _ _ = absurd h
-primScalarSendable _ (TIOArray _) h _ _ = absurd h
-primScalarSendable _ (TClosure _) h _ _ = absurd h
-primScalarSendable _ (TMemo _) h _ _ = absurd h
-primScalarSendable _ (THolePtr _) h _ _ = absurd h
-primScalarSendable _ TReuseTok h _ _ = absurd h
-primScalarSendable _ TF8E4M3 h _ _ = absurd h
-primScalarSendable _ TF8E5M2 h _ _ = absurd h
-primScalarSendable _ (TPacked4 _) h _ _ = absurd h
-primScalarSendable _ (TVec _ _) h _ _ = absurd h
-primScalarSendable _ (TFin _) h _ _ = absurd h
+0 orTrueR : (b : Bool) -> (b || True) = True
+orTrueR True  = Refl
+orTrueR False = Refl
+
+0 andFalseR : (b : Bool) -> (b && False) = False
+andFalseR True  = Refl
+andFalseR False = Refl
+
+0 vecRetainRejectsLinear : (lanes : Nat) -> (a : Ty) -> isStrictlyLinearTy a = True ->
+                           slotElementOk RetainSlot (TVec lanes a) = False
+vecRetainRejectsLinear lanes a h with (lanes > 0)
+  _ | False = Refl
+  _ | True  with (isPrimScalarTy a) proof sc
+    _ | False = Refl
+    _ | True  = absurd (trans (sym h) (primScalarNotLinear a sc))
+
+0 LinearTyLaws : Ty -> Type
+LinearTyLaws t =
+  (isManagedTy t = True,
+   slotElementOk RetainSlot t = False,
+   (k : Reachability) -> Either (k = LocalOnly) (k = PromisedCell) ->
+   {0 a : Type} -> (v : Nat -> a -> Maybe a) -> (acc : a) -> inspectTy k v t acc = Nothing)
+
+0 handleInspectNone :
+  {0 t : Ty} ->
+  ((v : Nat -> a -> Maybe a) -> (acc : a) -> inspectTy LocalOnly v t acc = Nothing) ->
+  ((v : Nat -> a -> Maybe a) -> (acc : a) -> inspectTy PromisedCell v t acc = Nothing) ->
+  (k : Reachability) -> Either (k = LocalOnly) (k = PromisedCell) ->
+  {0 a : Type} -> (v : Nat -> a -> Maybe a) -> (acc : a) -> inspectTy k v t acc = Nothing
+handleInspectNone fL _ LocalOnly    _            v acc = fL v acc
+handleInspectNone _ fP PromisedCell _            v acc = fP v acc
+handleInspectNone _ _  (Undeclared _) (Left eq)  _ _   = absurd eq
+handleInspectNone _ _  (Undeclared _) (Right eq) _ _   = absurd eq
+handleInspectNone _ _  (FirstOrder _) (Left eq)  _ _   = absurd eq
+handleInspectNone _ _  (FirstOrder _) (Right eq) _ _   = absurd eq
 
 mutual
-  public export
-  0 strictlyLinearIsManaged : (t : Ty) -> isStrictlyLinearTy t = True -> isManagedTy t = True
-  strictlyLinearIsManaged TReuseTok _ = Refl
-  strictlyLinearIsManaged (THolePtr _) _ = Refl
-  strictlyLinearIsManaged TBuilder _ = Refl
-  strictlyLinearIsManaged (TVec _ a) h = strictlyLinearIsManaged a h
-  strictlyLinearIsManaged (TProd ts) h = strictlyLinearIsManagedProd ts h
-  strictlyLinearIsManaged TUnit h = absurd h
-  strictlyLinearIsManaged TBool h = absurd h
-  strictlyLinearIsManaged (TInt _ _) h = absurd h
-  strictlyLinearIsManaged TF64 h = absurd h
-  strictlyLinearIsManaged TChar h = absurd h
-  strictlyLinearIsManaged TBig h = absurd h
-  strictlyLinearIsManaged TStr h = absurd h
-  strictlyLinearIsManaged (TSum _) h = absurd h
-  strictlyLinearIsManaged (TArray _ _) h = absurd h
-  strictlyLinearIsManaged (TLArray _ _) h = absurd h
-  strictlyLinearIsManaged TBuffer h = absurd h
-  strictlyLinearIsManaged (TIORef _) h = absurd h
-  strictlyLinearIsManaged (TIOArray _) h = absurd h
-  strictlyLinearIsManaged (TClosure _) h = absurd h
-  strictlyLinearIsManaged (TMemo _) h = absurd h
-  strictlyLinearIsManaged TF32 h = absurd h
-  strictlyLinearIsManaged TF16 h = absurd h
-  strictlyLinearIsManaged TBF16 h = absurd h
-  strictlyLinearIsManaged TF8E4M3 h = absurd h
-  strictlyLinearIsManaged TF8E5M2 h = absurd h
-  strictlyLinearIsManaged (TPacked4 _) h = absurd h
-  strictlyLinearIsManaged (TFin _) h = absurd h
+  0 strictlyLinearLaws : (t : Ty) -> isStrictlyLinearTy t = True -> LinearTyLaws t
+  strictlyLinearLaws TReuseTok _ =
+    (Refl, Refl, handleInspectNone (\_, _ => Refl) (\_, _ => Refl))
+  strictlyLinearLaws (THolePtr _) _ =
+    (Refl, Refl, handleInspectNone (\_, _ => Refl) (\_, _ => Refl))
+  strictlyLinearLaws TBuilder _ =
+    (Refl, Refl, handleInspectNone (\_, _ => Refl) (\_, _ => Refl))
+  strictlyLinearLaws (TVec lanes a) h =
+    let (mg, _, insp) = strictlyLinearLaws a h
+    in (mg, vecRetainRejectsLinear lanes a h, \k, kp, v, acc => insp k kp v acc)
+  strictlyLinearLaws (TProd ts) h = strictlyLinearLawsProd ts h
+  strictlyLinearLaws TUnit h = absurd h
+  strictlyLinearLaws TBool h = absurd h
+  strictlyLinearLaws (TInt _ _) h = absurd h
+  strictlyLinearLaws TF64 h = absurd h
+  strictlyLinearLaws TChar h = absurd h
+  strictlyLinearLaws TBig h = absurd h
+  strictlyLinearLaws TStr h = absurd h
+  strictlyLinearLaws (TSum _) h = absurd h
+  strictlyLinearLaws (TArray _ _) h = absurd h
+  strictlyLinearLaws (TLArray _ _) h = absurd h
+  strictlyLinearLaws TBuffer h = absurd h
+  strictlyLinearLaws (TIORef _) h = absurd h
+  strictlyLinearLaws (TIOArray _) h = absurd h
+  strictlyLinearLaws (TClosure _) h = absurd h
+  strictlyLinearLaws (TMemo _) h = absurd h
+  strictlyLinearLaws TF32 h = absurd h
+  strictlyLinearLaws TF16 h = absurd h
+  strictlyLinearLaws TBF16 h = absurd h
+  strictlyLinearLaws TF8E4M3 h = absurd h
+  strictlyLinearLaws TF8E5M2 h = absurd h
+  strictlyLinearLaws (TPacked4 _) h = absurd h
+  strictlyLinearLaws (TFin _) h = absurd h
 
-  0 strictlyLinearIsManagedProd : (ts : List Ty) -> isStrictlyLinearTy (TProd ts) = True -> isManagedTy (TProd ts) = True
-  strictlyLinearIsManagedProd [] h = absurd h
-  strictlyLinearIsManagedProd (x :: xs) h with (isStrictlyLinearTy x) proof lx
-    _ | True  = rewrite strictlyLinearIsManaged x lx in Refl
-    _ | False = let ih = strictlyLinearIsManagedProd xs h in rewrite ih in orTrueR (isManagedTy x)
-      where
-        0 orTrueR : (b : Bool) -> (b || True) = True
-        orTrueR True  = Refl
-        orTrueR False = Refl
+  0 strictlyLinearLawsProd : (ts : List Ty) -> isStrictlyLinearTy (TProd ts) = True -> LinearTyLaws (TProd ts)
+  strictlyLinearLawsProd [] h = absurd h
+  strictlyLinearLawsProd (x :: xs) h with (isStrictlyLinearTy x) proof lx
+    _ | True =
+      let (mg, slot, insp) = strictlyLinearLaws x lx
+      in (rewrite mg in Refl,
+          rewrite slot in Refl,
+          \k, kp, v, acc => rewrite insp k kp v acc in Refl)
+    _ | False =
+      let (mg, slot, insp) = strictlyLinearLawsProd xs h
+      in (rewrite mg in orTrueR (isManagedTy x),
+          rewrite slot in andFalseR (slotElementOk RetainSlot x),
+          \k, kp, v, acc => case inspectTy k v x acc of
+            Nothing   => Refl
+            Just acc' => insp k kp v acc')
+
+public export
+0 strictlyLinearIsManaged : (t : Ty) -> isStrictlyLinearTy t = True -> isManagedTy t = True
+strictlyLinearIsManaged t h = fst (strictlyLinearLaws t h)
+
+public export
+0 retainSlotRejectsStrictlyLinear : (t : Ty) -> isStrictlyLinearTy t = True -> slotElementOk RetainSlot t = False
+retainSlotRejectsStrictlyLinear t h = fst (snd (strictlyLinearLaws t h))
+
+public export
+0 strictlyLinearInspectNone :
+  (k : Reachability) -> Either (k = LocalOnly) (k = PromisedCell) ->
+  (t : Ty) -> isStrictlyLinearTy t = True ->
+  (v : Nat -> a -> Maybe a) -> (acc : a) -> inspectTy k v t acc = Nothing
+strictlyLinearInspectNone k kp t h v acc = snd (snd (strictlyLinearLaws t h)) k kp v acc
 
 mutual
   public export
@@ -472,103 +453,6 @@ mutual
     let (hx, hxs) = splitAndTrue h
     in rewrite retainSlotImpliesMoveSlot x hx in retainSlotImpliesMoveSlotProd xs hxs
 
-mutual
-  public export
-  0 retainSlotRejectsStrictlyLinear : (t : Ty) -> isStrictlyLinearTy t = True -> slotElementOk RetainSlot t = False
-  retainSlotRejectsStrictlyLinear TReuseTok _ = Refl
-  retainSlotRejectsStrictlyLinear (THolePtr _) _ = Refl
-  retainSlotRejectsStrictlyLinear TBuilder _ = Refl
-  retainSlotRejectsStrictlyLinear (TVec lanes a) h with (lanes > 0)
-    _ | False = Refl
-    _ | True  = case isPrimScalarTy a proof sc of
-      False => Refl
-      True  => absurd (trans (sym h) (primScalarNotLinear a sc))
-  retainSlotRejectsStrictlyLinear (TProd ts) h = retainSlotRejectsStrictlyLinearProd ts h
-  retainSlotRejectsStrictlyLinear TUnit h = absurd h
-  retainSlotRejectsStrictlyLinear TBool h = absurd h
-  retainSlotRejectsStrictlyLinear (TInt _ _) h = absurd h
-  retainSlotRejectsStrictlyLinear TF64 h = absurd h
-  retainSlotRejectsStrictlyLinear TChar h = absurd h
-  retainSlotRejectsStrictlyLinear TBig h = absurd h
-  retainSlotRejectsStrictlyLinear TStr h = absurd h
-  retainSlotRejectsStrictlyLinear (TSum _) h = absurd h
-  retainSlotRejectsStrictlyLinear (TArray _ _) h = absurd h
-  retainSlotRejectsStrictlyLinear (TLArray _ _) h = absurd h
-  retainSlotRejectsStrictlyLinear TBuffer h = absurd h
-  retainSlotRejectsStrictlyLinear (TIORef _) h = absurd h
-  retainSlotRejectsStrictlyLinear (TIOArray _) h = absurd h
-  retainSlotRejectsStrictlyLinear (TClosure _) h = absurd h
-  retainSlotRejectsStrictlyLinear (TMemo _) h = absurd h
-  retainSlotRejectsStrictlyLinear TF32 h = absurd h
-  retainSlotRejectsStrictlyLinear TF16 h = absurd h
-  retainSlotRejectsStrictlyLinear TBF16 h = absurd h
-  retainSlotRejectsStrictlyLinear TF8E4M3 h = absurd h
-  retainSlotRejectsStrictlyLinear TF8E5M2 h = absurd h
-  retainSlotRejectsStrictlyLinear (TPacked4 _) h = absurd h
-  retainSlotRejectsStrictlyLinear (TFin _) h = absurd h
-
-  0 retainSlotRejectsStrictlyLinearProd : (ts : List Ty) -> isStrictlyLinearTy (TProd ts) = True -> slotElementOk RetainSlot (TProd ts) = False
-  retainSlotRejectsStrictlyLinearProd [] h = absurd h
-  retainSlotRejectsStrictlyLinearProd (x :: xs) h with (isStrictlyLinearTy x) proof lx
-    _ | True  = rewrite retainSlotRejectsStrictlyLinear x lx in Refl
-    _ | False = rewrite retainSlotRejectsStrictlyLinearProd xs h in andFalseR (slotElementOk RetainSlot x)
-      where
-        0 andFalseR : (b : Bool) -> (b && False) = False
-        andFalseR True  = Refl
-        andFalseR False = Refl
-
-mutual
-  public export
-  0 strictlyLinearInspectNone :
-    (k : Reachability) -> Either (k = LocalOnly) (k = PromisedCell) ->
-    (t : Ty) -> isStrictlyLinearTy t = True ->
-    (v : Nat -> a -> Maybe a) -> (acc : a) -> inspectTy k v t acc = Nothing
-  strictlyLinearInspectNone LocalOnly _ TReuseTok _ _ _ = Refl
-  strictlyLinearInspectNone PromisedCell _ TReuseTok _ _ _ = Refl
-  strictlyLinearInspectNone LocalOnly _ (THolePtr _) _ _ _ = Refl
-  strictlyLinearInspectNone PromisedCell _ (THolePtr _) _ _ _ = Refl
-  strictlyLinearInspectNone LocalOnly _ TBuilder _ _ _ = Refl
-  strictlyLinearInspectNone PromisedCell _ TBuilder _ _ _ = Refl
-  strictlyLinearInspectNone (Undeclared _) (Left Refl) _ _ _ _ impossible
-  strictlyLinearInspectNone (Undeclared _) (Right Refl) _ _ _ _ impossible
-  strictlyLinearInspectNone (FirstOrder _) (Left Refl) _ _ _ _ impossible
-  strictlyLinearInspectNone (FirstOrder _) (Right Refl) _ _ _ _ impossible
-  strictlyLinearInspectNone k kp (TVec _ t) h v acc = strictlyLinearInspectNone k kp t h v acc
-  strictlyLinearInspectNone k kp (TProd ts) h v acc = strictlyLinearInspectFieldsNone k kp ts h v acc
-  strictlyLinearInspectNone _ _ TUnit h _ _ = absurd h
-  strictlyLinearInspectNone _ _ TBool h _ _ = absurd h
-  strictlyLinearInspectNone _ _ (TInt _ _) h _ _ = absurd h
-  strictlyLinearInspectNone _ _ TF64 h _ _ = absurd h
-  strictlyLinearInspectNone _ _ TChar h _ _ = absurd h
-  strictlyLinearInspectNone _ _ TBig h _ _ = absurd h
-  strictlyLinearInspectNone _ _ TStr h _ _ = absurd h
-  strictlyLinearInspectNone _ _ (TSum _) h _ _ = absurd h
-  strictlyLinearInspectNone _ _ (TArray _ _) h _ _ = absurd h
-  strictlyLinearInspectNone _ _ (TLArray _ _) h _ _ = absurd h
-  strictlyLinearInspectNone _ _ TBuffer h _ _ = absurd h
-  strictlyLinearInspectNone _ _ (TIORef _) h _ _ = absurd h
-  strictlyLinearInspectNone _ _ (TIOArray _) h _ _ = absurd h
-  strictlyLinearInspectNone _ _ (TClosure _) h _ _ = absurd h
-  strictlyLinearInspectNone _ _ (TMemo _) h _ _ = absurd h
-  strictlyLinearInspectNone _ _ TF32 h _ _ = absurd h
-  strictlyLinearInspectNone _ _ TF16 h _ _ = absurd h
-  strictlyLinearInspectNone _ _ TBF16 h _ _ = absurd h
-  strictlyLinearInspectNone _ _ TF8E4M3 h _ _ = absurd h
-  strictlyLinearInspectNone _ _ TF8E5M2 h _ _ = absurd h
-  strictlyLinearInspectNone _ _ (TPacked4 _) h _ _ = absurd h
-  strictlyLinearInspectNone _ _ (TFin _) h _ _ = absurd h
-
-  0 strictlyLinearInspectFieldsNone :
-    (k : Reachability) -> Either (k = LocalOnly) (k = PromisedCell) ->
-    (ts : List Ty) -> isStrictlyLinearTy (TProd ts) = True ->
-    (v : Nat -> a -> Maybe a) -> (acc : a) -> inspectFields k v ts acc = Nothing
-  strictlyLinearInspectFieldsNone _ _ [] h _ _ = absurd h
-  strictlyLinearInspectFieldsNone k kp (x :: xs) h v acc with (isStrictlyLinearTy x) proof lx
-    _ | True  = rewrite strictlyLinearInspectNone k kp x lx v acc in Refl
-    _ | False with (inspectTy k v x acc)
-      _ | Nothing   = Refl
-      _ | Just acc' = strictlyLinearInspectFieldsNone k kp xs h v acc'
-
 public export
 0 strictlyLinearNotSendable : (env : TypeEnv) -> (t : Ty) -> isStrictlyLinearTy t = True -> isSendTy env t = False
 strictlyLinearNotSendable env t h =
@@ -598,8 +482,9 @@ zeroSlotCoherent TF8E5M2 _ = (Refl, Refl, Refl, \_ => Refl)
 zeroSlotCoherent (TPacked4 _) _ = (Refl, Refl, Refl, \_ => Refl)
 zeroSlotCoherent (TVec _ el) h =
   let (_, sc) = splitAndTrue h
-  in (h, primScalarNotManaged el sc, primScalarNotLinear el sc,
-      \env => rewrite primScalarSendable LocalOnly el sc (visitSum LocalOnly env env.sums) [] in Refl)
+      (linF, mgF, _) = primScalarFacts el sc
+  in (h, mgF, linF,
+      \env => rewrite primScalarLocalOnly el sc (visitSum LocalOnly env env.sums) [] in Refl)
 zeroSlotCoherent (TFin _) h = (h, Refl, Refl, \_ => Refl)
 zeroSlotCoherent TBig h = absurd h
 zeroSlotCoherent TStr h = absurd h

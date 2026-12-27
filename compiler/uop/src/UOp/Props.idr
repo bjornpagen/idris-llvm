@@ -174,12 +174,19 @@ instrLlvmAttrs ins = (instrProps ins).llvm
 public export instrMustProgress : Instruction -> Bool
 instrMustProgress ins = (instrProps ins).llvm.mustProgress
 
+public export
+castInstrOp : Instruction -> Maybe CastOp
+castInstrOp (InstCast op) = Just op
+castInstrOp _             = Nothing
+
+public export
+instrIsFinNarrow : Instruction -> Ty -> Bool
+instrIsFinNarrow ins t = maybe False (\op => castNeedsFinGuard op t) (castInstrOp ins)
+
 ||| True iff `nd` is a checked `CTUIntFin` narrowing cast into `TFin`.
 public export
 nodeIsFinNarrow : UOpNode -> Bool
-nodeIsFinNarrow nd = case nd.instr of
-  InstCast op => castNeedsFinGuard op nd.ty
-  _           => False
+nodeIsFinNarrow nd = instrIsFinNarrow nd.instr nd.ty
 
 ||| Single-source node-level intrinsic properties, refining `instrProps`
 ||| with result-type-dependent domain guards (`CTUIntFin` into `TFin`).
