@@ -162,14 +162,6 @@ export
 lookupClosHandle : Nat -> ClosTable -> Maybe ClosHandle
 lookupClosHandle cid tbl = IntMap.lookup (cast cid) tbl.closSigs
 
-export
-lookupClosHandleExact : (cid : Nat) -> ClosTable -> Maybe (Subset ClosHandle (\h => h.closId = cid))
-lookupClosHandleExact cid tbl = case lookupClosHandle cid tbl of
-  Nothing => Nothing
-  Just h  => case decEq h.closId cid of
-    Yes eq => Just (Element h eq)
-    No _   => Nothing
-
 ||| Proof-carrying `Either` boundary helper.
 public export
 checkE : (x : Either e a) -> Either e (Subset a (\v => x = Right v))
@@ -3054,14 +3046,15 @@ data SwitchWalk : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv vs
                   (0 seenKeys : List Integer) -> (0 seenDef : Maybe (CaseTree vs)) ->
                   (0 b0 : FnBuilder) -> (0 b1 : FnBuilder) ->
                   (0 arms : List (Integer, RegionId)) ->
+                  (0 outKeys : List Integer) ->
                   (0 outDef : Maybe (CaseTree vs)) -> Type where
   SwWalkNil : {0 seenKeys : List Integer} -> {0 seenDef : Maybe (CaseTree vs)} -> {0 b : FnBuilder} ->
-              SwitchWalk w env tgt idx p kind [] seenKeys seenDef b b [] seenDef
+              SwitchWalk w env tgt idx p kind [] seenKeys seenDef b b [] seenKeys seenDef
   SwWalkCon : {0 cn : Name} -> {0 ctag : Int} -> {0 cargs : Scope} ->
               {0 sc : CaseTree (Scope.addInner vs cargs)} -> {0 rest : List (CaseAlt vs)} ->
               {0 vals : List (UOpId, Ty)} -> {0 refEnv : LocalEnv vs} ->
               {0 innerEnv : LocalEnv (Scope.addInner vs cargs)} ->
-              {0 seenKeys : List Integer} -> {0 seenDef, outDef : Maybe (CaseTree vs)} ->
+              {0 seenKeys, outKeys : List Integer} -> {0 seenDef, outDef : Maybe (CaseTree vs)} ->
               {0 ba1, b0, b1, b2 : FnBuilder} -> {0 armKey : Integer} -> {0 rgnId : RegionId} ->
               {0 armEnd : RegionEnd} -> {0 restArms : List (Integer, RegionId)} ->
               (0 entry : ConArmEntry kind cn armKey b0 ba1) ->
@@ -3069,58 +3062,97 @@ data SwitchWalk : (0 w : CheckedWorld) -> {0 vs : Scope} -> (0 env : LocalEnv vs
               (0 bound : prependLocalsExact cargs vals refEnv = Just innerEnv) ->
               LoweredTree w innerEnv tgt sc ba1 armEnd ->
               (0 closed : finishSubRegion armEnd = Right (rgnId, b1)) ->
-              SwitchWalk w env tgt idx p kind rest (armKey :: seenKeys) seenDef b1 b2 restArms outDef ->
-              SwitchWalk w env tgt idx p kind (ConCase cn ctag cargs sc :: rest) seenKeys seenDef b0 b2 ((armKey, rgnId) :: restArms) outDef
+              SwitchWalk w env tgt idx p kind rest (armKey :: seenKeys) seenDef b1 b2 restArms outKeys outDef ->
+              SwitchWalk w env tgt idx p kind (ConCase cn ctag cargs sc :: rest) seenKeys seenDef b0 b2 ((armKey, rgnId) :: restArms) outKeys outDef
   SwWalkConDead : {0 cn : Name} -> {0 ctag : Int} -> {0 cargs : Scope} ->
                   {0 sc : CaseTree (Scope.addInner vs cargs)} -> {0 rest : List (CaseAlt vs)} ->
-                  {0 loc : Loc} -> {0 seenKeys : List Integer} -> {0 seenDef, outDef : Maybe (CaseTree vs)} ->
+                  {0 loc : Loc} -> {0 seenKeys, outKeys : List Integer} -> {0 seenDef, outDef : Maybe (CaseTree vs)} ->
                   {0 b0, b1, b2 : FnBuilder} -> {0 armKey : Integer} -> {0 rgnId : RegionId} ->
                   {0 restArms : List (Integer, RegionId)} ->
                   (0 dead : AltDeadForScrut env idx p (ConCase cn ctag cargs sc)) ->
                   (0 keyOk : ConArmKey kind cn armKey) ->
                   (0 fresh : Not (Elem armKey seenKeys)) ->
                   (0 closed : finishSubRegion (CrashAt CrashPremiseFalse loc, enterArm b0) = Right (rgnId, b1)) ->
-                  SwitchWalk w env tgt idx p kind rest (armKey :: seenKeys) seenDef b1 b2 restArms outDef ->
-                  SwitchWalk w env tgt idx p kind (ConCase cn ctag cargs sc :: rest) seenKeys seenDef b0 b2 ((armKey, rgnId) :: restArms) outDef
+                  SwitchWalk w env tgt idx p kind rest (armKey :: seenKeys) seenDef b1 b2 restArms outKeys outDef ->
+                  SwitchWalk w env tgt idx p kind (ConCase cn ctag cargs sc :: rest) seenKeys seenDef b0 b2 ((armKey, rgnId) :: restArms) outKeys outDef
   SwWalkConst : {0 ty : Ty} -> {0 scrutU : UOpId} ->
                 {0 c : Constant} -> {0 sc : CaseTree vs} -> {0 rest : List (CaseAlt vs)} ->
-                {0 seenKeys : List Integer} -> {0 seenDef, outDef : Maybe (CaseTree vs)} ->
+                {0 seenKeys, outKeys : List Integer} -> {0 seenDef, outDef : Maybe (CaseTree vs)} ->
                 {0 b0, b1, b2 : FnBuilder} -> {0 armKey : Integer} -> {0 rgnId : RegionId} ->
                 {0 armEnd : RegionEnd} -> {0 restArms : List (Integer, RegionId)} ->
                 (0 keyEq : constSwitchKey c = Just armKey) ->
                 (0 fresh : Not (Elem armKey seenKeys)) ->
                 LoweredTree w env tgt sc (enterArm b0) armEnd ->
                 (0 closed : finishSubRegion armEnd = Right (rgnId, b1)) ->
-                SwitchWalk w env tgt idx p (SKInt ty scrutU) rest (armKey :: seenKeys) seenDef b1 b2 restArms outDef ->
-                SwitchWalk w env tgt idx p (SKInt ty scrutU) (ConstCase c sc :: rest) seenKeys seenDef b0 b2 ((armKey, rgnId) :: restArms) outDef
+                SwitchWalk w env tgt idx p (SKInt ty scrutU) rest (armKey :: seenKeys) seenDef b1 b2 restArms outKeys outDef ->
+                SwitchWalk w env tgt idx p (SKInt ty scrutU) (ConstCase c sc :: rest) seenKeys seenDef b0 b2 ((armKey, rgnId) :: restArms) outKeys outDef
   SwWalkConShadowed : {0 cn : Name} -> {0 ctag : Int} -> {0 cargs : Scope} ->
                       {0 sc : CaseTree (Scope.addInner vs cargs)} -> {0 rest : List (CaseAlt vs)} ->
-                      {0 seenKeys : List Integer} -> {0 seenDef, outDef : Maybe (CaseTree vs)} ->
+                      {0 seenKeys, outKeys : List Integer} -> {0 seenDef, outDef : Maybe (CaseTree vs)} ->
                       {0 b0, b1 : FnBuilder} -> {0 armKey : Integer} ->
                       {0 arms : List (Integer, RegionId)} ->
                       (0 keyOk : ConArmKey kind cn armKey) ->
                       (0 cov : PriorCovered seenKeys seenDef armKey) ->
-                      SwitchWalk w env tgt idx p kind rest seenKeys seenDef b0 b1 arms outDef ->
-                      SwitchWalk w env tgt idx p kind (ConCase cn ctag cargs sc :: rest) seenKeys seenDef b0 b1 arms outDef
+                      SwitchWalk w env tgt idx p kind rest seenKeys seenDef b0 b1 arms outKeys outDef ->
+                      SwitchWalk w env tgt idx p kind (ConCase cn ctag cargs sc :: rest) seenKeys seenDef b0 b1 arms outKeys outDef
   SwWalkConstShadowed : {0 ty : Ty} -> {0 scrutU : UOpId} ->
                         {0 c : Constant} -> {0 sc : CaseTree vs} -> {0 rest : List (CaseAlt vs)} ->
-                        {0 seenKeys : List Integer} -> {0 seenDef, outDef : Maybe (CaseTree vs)} ->
+                        {0 seenKeys, outKeys : List Integer} -> {0 seenDef, outDef : Maybe (CaseTree vs)} ->
                         {0 b0, b1 : FnBuilder} -> {0 armKey : Integer} ->
                         {0 arms : List (Integer, RegionId)} ->
                         (0 keyEq : constSwitchKey c = Just armKey) ->
                         (0 cov : PriorCovered seenKeys seenDef armKey) ->
-                        SwitchWalk w env tgt idx p (SKInt ty scrutU) rest seenKeys seenDef b0 b1 arms outDef ->
-                        SwitchWalk w env tgt idx p (SKInt ty scrutU) (ConstCase c sc :: rest) seenKeys seenDef b0 b1 arms outDef
+                        SwitchWalk w env tgt idx p (SKInt ty scrutU) rest seenKeys seenDef b0 b1 arms outKeys outDef ->
+                        SwitchWalk w env tgt idx p (SKInt ty scrutU) (ConstCase c sc :: rest) seenKeys seenDef b0 b1 arms outKeys outDef
   SwWalkDefaultFirst : {0 sc : CaseTree vs} -> {0 rest : List (CaseAlt vs)} ->
-                       {0 seenKeys : List Integer} -> {0 outDef : Maybe (CaseTree vs)} ->
+                       {0 seenKeys, outKeys : List Integer} -> {0 outDef : Maybe (CaseTree vs)} ->
                        {0 b0, b1 : FnBuilder} -> {0 arms : List (Integer, RegionId)} ->
-                       SwitchWalk w env tgt idx p kind rest seenKeys (Just sc) b0 b1 arms outDef ->
-                       SwitchWalk w env tgt idx p kind (DefaultCase sc :: rest) seenKeys Nothing b0 b1 arms outDef
+                       SwitchWalk w env tgt idx p kind rest seenKeys (Just sc) b0 b1 arms outKeys outDef ->
+                       SwitchWalk w env tgt idx p kind (DefaultCase sc :: rest) seenKeys Nothing b0 b1 arms outKeys outDef
   SwWalkDefaultShadowed : {0 prev, sc : CaseTree vs} -> {0 rest : List (CaseAlt vs)} ->
-                          {0 seenKeys : List Integer} -> {0 outDef : Maybe (CaseTree vs)} ->
+                          {0 seenKeys, outKeys : List Integer} -> {0 outDef : Maybe (CaseTree vs)} ->
                           {0 b0, b1 : FnBuilder} -> {0 arms : List (Integer, RegionId)} ->
-                          SwitchWalk w env tgt idx p kind rest seenKeys (Just prev) b0 b1 arms outDef ->
-                          SwitchWalk w env tgt idx p kind (DefaultCase sc :: rest) seenKeys (Just prev) b0 b1 arms outDef
+                          SwitchWalk w env tgt idx p kind rest seenKeys (Just prev) b0 b1 arms outKeys outDef ->
+                          SwitchWalk w env tgt idx p kind (DefaultCase sc :: rest) seenKeys (Just prev) b0 b1 arms outKeys outDef
+
+||| Authenticated closed sum domain tied directly to a checked non-external `TCon`
+||| declaration in `CheckedWorld`. Private constructor prevents caller-chosen `ctorCount`.
+export
+data ClosedSumDomain : (0 w : CheckedWorld) -> (0 sid : Nat) -> (0 domainKeys : List Integer) -> Type where
+  MkClosedSumDomain : ClosedSumDomain w sid domainKeys
+
+export
+0 sealClosedSumDomain : {0 w : CheckedWorld} -> {0 gd : GlobalDef} ->
+                        (0 decl : Declaration w gd) ->
+                        {0 ar : Nat} -> {0 paramPos, detPos : NatSet} ->
+                        {0 flags : TypeFlags} -> {0 mut : List Name} -> {0 dcons : List Name} ->
+                        {0 mdet : Maybe NatSet} ->
+                        (0 isTCon : gd.definition = TCon ar paramPos detPos flags mut (Just dcons) mdet) ->
+                        (0 closed : flags.external = False) ->
+                        (0 sid : Nat) -> (0 ctors : List CtorInfo) ->
+                        (0 sameCount : length ctors = length dcons) ->
+                        (0 allInSum : All (\ci => ci.ctorSum = sid) ctors) ->
+                        (0 allCovered : All (\dc => Any (\ci => ci.ctorName = dc) ctors) dcons) ->
+                        ClosedSumDomain w sid (map (\ci => cast ci.ctorId) ctors)
+sealClosedSumDomain _ _ _ _ _ _ _ _ = MkClosedSumDomain
+
+||| Proof that `outKeys` covers the ENTIRE closed, authenticated domain for `kind`.
+||| Intentionally has NO constructor for open `TInt` / `TChar` / `TStr` domains.
+public export
+data ExhaustiveDomain : (0 w : CheckedWorld) -> (0 kind : ScrutKind) -> (0 outKeys : List Integer) -> Type where
+  ExhaustBool : {0 scrutU : UOpId} -> {0 outKeys : List Integer} ->
+                (0 has0 : Elem 0 outKeys) -> (0 has1 : Elem 1 outKeys) ->
+                ExhaustiveDomain w (SKInt TBool scrutU) outKeys
+  ExhaustNat  : {0 scrutU : UOpId} -> {0 outKeys : List Integer} ->
+                (0 hasZ : Elem 1 outKeys) -> (0 hasS : Elem 0 outKeys) ->
+                ExhaustiveDomain w (SKNat scrutU) outKeys
+  ExhaustFin  : {0 fv : FinVal} -> {0 predTy : Ty} -> {0 outKeys : List Integer} ->
+                (0 hasZ : Elem 1 outKeys) -> (0 hasS : Elem 0 outKeys) ->
+                ExhaustiveDomain w (SKFin fv predTy) outKeys
+  ExhaustSum  : {0 sid : Nat} -> {0 scrutU : UOpId} -> {0 domainKeys, outKeys : List Integer} ->
+                (0 closed : ClosedSumDomain w sid domainKeys) ->
+                (0 covers : All (\k => Elem k outKeys) domainKeys) ->
+                ExhaustiveDomain w (SKSum sid scrutU) outKeys
 
 ||| Residual default arm bound to the exact `outDef` produced by `SwitchWalk`.
 public export
@@ -3234,12 +3266,13 @@ compileTreeSelect _ = MkLoweredTree
 
 export
 compileTreeSwitch : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
-                    {0 kind : ScrutKind} -> {0 alts : List (CaseAlt vs)} -> {0 outDef : Maybe (CaseTree vs)} ->
+                    {0 kind : ScrutKind} -> {0 alts : List (CaseAlt vs)} ->
+                    {0 outKeys : List Integer} -> {0 outDef : Maybe (CaseTree vs)} ->
                     {0 b0, b1, bDef0, bFin : FnBuilder} -> {0 scrut : UOpId} ->
                     {0 arms : List (Integer, RegionId)} -> {0 defR : RegionId} ->
                     {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vs} -> {0 scTy : Term vs} ->
                     ScrutineeOf w env idx p b0 scrut kind b1 ->
-                    SwitchWalk w env tgt idx p kind alts [] Nothing b1 bDef0 arms outDef ->
+                    SwitchWalk w env tgt idx p kind alts [] Nothing b1 bDef0 arms outKeys outDef ->
                     SwitchResidual w env tgt outDef bDef0 defR bFin ->
                     LoweredTree w env tgt (Case {name=nm} idx p scTy alts) b0 (BranchOn scrut arms defR, bFin)
 compileTreeSwitch _ _ _ = MkLoweredTree
@@ -3249,22 +3282,23 @@ compileTreeSwitchExhaustive : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env :
                               {0 kind : ScrutKind} -> {0 alts : List (CaseAlt vs)} ->
                               {0 b0, b1, bFin : FnBuilder} -> {0 scrut : UOpId} ->
                               {0 initArms : List (Integer, RegionId)} -> {0 lastKey : Integer} ->
-                              {0 defR : RegionId} -> {0 ctorCount : Nat} ->
+                              {0 defR : RegionId} -> {0 outKeys : List Integer} ->
                               {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vs} -> {0 scTy : Term vs} ->
                               ScrutineeOf w env idx p b0 scrut kind b1 ->
-                              SwitchWalk w env tgt idx p kind alts [] Nothing b1 bFin (initArms ++ [(lastKey, defR)]) Nothing ->
-                              (0 full : length (initArms ++ [(lastKey, defR)]) = ctorCount) ->
+                              SwitchWalk w env tgt idx p kind alts [] Nothing b1 bFin (initArms ++ [(lastKey, defR)]) outKeys Nothing ->
+                              ExhaustiveDomain w kind outKeys ->
                               LoweredTree w env tgt (Case {name=nm} idx p scTy alts) b0 (BranchOn scrut initArms defR, bFin)
 compileTreeSwitchExhaustive _ _ _ = MkLoweredTree
 
 export
 compileTreeZeroSuccPartial : {0 w : CheckedWorld} -> {0 vs : Scope} -> {0 env : LocalEnv vs} -> {0 tgt : LowerTarget} ->
-                             {0 kind : ScrutKind} -> {0 alts : List (CaseAlt vs)} -> {0 outDef : Maybe (CaseTree vs)} ->
+                             {0 kind : ScrutKind} -> {0 alts : List (CaseAlt vs)} ->
+                             {0 outKeys : List Integer} -> {0 outDef : Maybe (CaseTree vs)} ->
                              {0 b0, b1, bDef0, bFin : FnBuilder} -> {0 isZ : UOpId} ->
                              {0 zRgn, sRgn : RegionId} ->
                              {0 nm : Name} -> {0 idx : Nat} -> {0 p : IsVar nm idx vs} -> {0 scTy : Term vs} ->
                              ScrutineeOf w env idx p b0 isZ kind b1 ->
-                             SwitchWalk w env tgt idx p kind alts [] Nothing b1 bDef0 [(1, zRgn)] outDef ->
+                             SwitchWalk w env tgt idx p kind alts [] Nothing b1 bDef0 [(1, zRgn)] outKeys outDef ->
                              SwitchResidual w env tgt outDef bDef0 sRgn bFin ->
                              LoweredTree w env tgt (Case {name=nm} idx p scTy alts) b0 (BranchOn isZ [(1, zRgn)] sRgn, bFin)
 compileTreeZeroSuccPartial _ _ _ = MkLoweredTree
