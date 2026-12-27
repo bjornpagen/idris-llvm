@@ -16,18 +16,6 @@ import Libraries.Data.List.SizeOf
 export
 data QVar : Type where
 
-||| How deep a read back follows stuck applications: everywhere, or at most
-||| so many nested. One that would go deeper ends with `TooDeep`, which only
-||| the entry that set a depth (`quoteWithin`) meets.
-public export
-data Depth = AnyDepth | AtMost Nat
-
--- The depth left under a stuck application.
-below : Depth -> Core Depth
-below AnyDepth = pure AnyDepth
-below (AtMost Z) = throw TooDeep
-below (AtMost (S k)) = pure (AtMost k)
-
 ||| A fresh machine name from a counter of its own, which the conversion
 ||| check numbers its binders by.
 export
@@ -40,31 +28,31 @@ genName n
 -- Read back under the binders crossed (`sz`), whose number is the next one's level.
 parameters {auto c : Ref Ctxt Defs} {0 free : Scope} (defs : Defs) (env : Env Term free)
   mutual
-    quoteArg : {0 bound : Scope} -> Depth -> LookupScope ->
+    quoteArg : {0 bound : Scope} -> LookupScope ->
                SizeOf bound -> Closure free -> Core (Term (bound ++ free))
-    quoteArg depth scope sz (MkSharedClosure var _) = quoteArg depth scope sz var
+    quoteArg scope sz (MkSharedClosure var _) = quoteArg scope sz var
     -- No `let`'s variable, so itself: most of what an unknown is applied to.
-    quoteArg depth _ sz (MkClosure o _ EmptyL _ (Local fc r@(Just False) _ p))
-        = headLocal sz fc r (outerVar o p) <$ below depth
-    quoteArg depth scope sz a = quoteNF depth scope sz !(evalClosureWith scope defs a)
+    quoteArg _ sz (MkClosure o _ EmptyL _ (Local fc r@(Just False) _ p))
+        = pure (headLocal sz fc r (outerVar o p))
+    quoteArg scope sz a = quoteNF scope sz !(evalClosureWith scope defs a)
 
-    quoteStack : {0 bound : Scope} -> Depth -> LookupScope ->
+    quoteStack : {0 bound : Scope} -> LookupScope ->
                  SizeOf bound -> Stack free -> Core (List (FC, Term (bound ++ free)))
-    quoteStack depth scope sz = traverse (\(fc, a) => (fc,) <$> quoteArg depth scope sz a)
+    quoteStack scope sz = traverse (\(fc, a) => (fc,) <$> quoteArg scope sz a)
 
-    quoteHead : {0 bound : Scope} -> Depth -> LookupScope ->
+    quoteHead : {0 bound : Scope} -> LookupScope ->
                 SizeOf bound -> FC -> NHead free -> Core (Term (bound ++ free))
-    quoteHead _ _ sz fc (NLocal mrig _ prf) = pure (headLocal sz fc mrig prf)
-    quoteHead _ _ sz fc (NRef rk n) = pure (headRef sz fc (nameTypeOf rk) n)
-    quoteHead depth scope sz fc (NMeta n i args) = Meta fc n i <$> traverse (quoteArg depth scope sz) args
+    quoteHead _ sz fc (NLocal mrig _ prf) = pure (headLocal sz fc mrig prf)
+    quoteHead _ sz fc (NRef rk n) = pure (headRef sz fc (nameTypeOf rk) n)
+    quoteHead scope sz fc (NMeta n i args) = Meta fc n i <$> traverse (quoteArg scope sz) args
 
-    quotePi : {0 bound : Scope} -> Depth -> LookupScope ->
+    quotePi : {0 bound : Scope} -> LookupScope ->
               SizeOf bound -> PiInfo (Closure free) -> Core (PiInfo (Term (bound ++ free)))
-    quotePi depth scope sz = traverse (quoteArg depth scope sz)
+    quotePi scope sz = traverse (quoteArg scope sz)
 
-    quoteBinder : {0 bound : Scope} -> Depth -> LookupScope ->
+    quoteBinder : {0 bound : Scope} -> LookupScope ->
                   SizeOf bound -> Binder (Closure free) -> Core (Binder (Term (bound ++ free)))
-    quoteBinder depth scope sz = traverse (quoteArg depth scope sz)
+    quoteBinder scope sz = traverse (quoteArg scope sz)
 
     -- A binder's scope at the variable it binds. One that is only a shared
     -- `let`'s variable is that variable, as an argument is (`quoteArg`): its
@@ -72,42 +60,42 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope} (defs : Defs) (env : Env Te
     -- `let`s would double at each. One applied is its value applied: the
     -- totality check follows a `let`'s variable only where it stands alone
     -- (`CallGraph.findSC`), and would lose the calls its value makes.
-    quoteScope : {0 bound : Scope} -> Depth -> LookupScope ->
+    quoteScope : {0 bound : Scope} -> LookupScope ->
                  SizeOf bound -> ScopeClosure free -> Closure free -> Core (Term (bound ++ free))
-    quoteScope depth scope sz (Sharing val sc) var = quoteScope depth scope sz sc (MkSharedClosure var val)
-    quoteScope depth scope sz (Evaluating o ev env' locs sc []) var
-        = quoteArg depth scope sz (mkClosure o ev (ConsL var locs) env' sc)
-    quoteScope depth scope sz sc var = quoteNF depth scope sz !(applyScopeWith scope defs sc var)
+    quoteScope scope sz (Sharing val sc) var = quoteScope scope sz sc (MkSharedClosure var val)
+    quoteScope scope sz (Evaluating o ev env' locs sc []) var
+        = quoteArg scope sz (mkClosure o ev (ConsL var locs) env' sc)
+    quoteScope scope sz sc var = quoteNF scope sz !(applyScopeWith scope defs sc var)
 
-    quoteNF : {0 bound : Scope} -> Depth -> LookupScope ->
+    quoteNF : {0 bound : Scope} -> LookupScope ->
               SizeOf bound -> NF free -> Core (Term (bound ++ free))
-    quoteNF depth scope sz (NBind fc n b sc)
-        = do sc' <- quoteScope depth scope (suc sz) sc (toClosure defaultOpts env (Ref fc Bound (levelName (cast (size sz)))))
-             (\b' => Bind fc n b' sc') <$> quoteBinder depth scope sz b
-    quoteNF depth scope sz (NApp fc f args)
-        = do f' <- quoteHead depth scope sz fc f
-             applyStackWithFC f' <$> quoteStack !(below depth) scope sz args
+    quoteNF scope sz (NBind fc n b sc)
+        = do sc' <- quoteScope scope (suc sz) sc (toClosure defaultOpts env (Ref fc Bound (levelName (cast (size sz)))))
+             (\b' => Bind fc n b' sc') <$> quoteBinder scope sz b
+    quoteNF scope sz (NApp fc f args)
+        = do f' <- quoteHead scope sz fc f
+             applyStackWithFC f' <$> quoteStack scope sz args
     -- Closed naturals held as counts read back as `natTerm` (`literalIn`).
-    quoteNF depth scope sz (NDCon fc n t ar args) = case literalIn args of
+    quoteNF scope sz (NDCon fc n t ar args) = case literalIn args of
       Just (m, i) => pure (natTerm fc m i)
-      Nothing => applyStackWithFC (Ref fc (DataCon t ar) n) <$> quoteStack depth scope sz args
-    quoteNF depth scope sz (NTCon fc n ar args)
-        = applyStackWithFC (Ref fc (TyCon ar) n) <$> quoteStack depth scope sz args
-    quoteNF depth scope sz (NAs fc side n pat) = As fc side <$> quoteNF depth scope sz n <*> quoteNF depth scope sz pat
-    quoteNF depth scope sz (NDelayed fc r arg) = TDelayed fc r <$> quoteNF depth scope sz arg
-    quoteNF depth scope sz (NDelay fc r ty tm)
-        = do tm' <- quoteArg depth scope sz (toHolesOnly tm)
-             (\ty' => TDelay fc r ty' tm') <$> quoteArg depth scope sz (toHolesOnly ty)
-    quoteNF depth scope sz (NForce fc r tm args)
-        = do args' <- quoteStack depth scope sz args
+      Nothing => applyStackWithFC (Ref fc (DataCon t ar) n) <$> quoteStack scope sz args
+    quoteNF scope sz (NTCon fc n ar args)
+        = applyStackWithFC (Ref fc (TyCon ar) n) <$> quoteStack scope sz args
+    quoteNF scope sz (NAs fc side n pat) = As fc side <$> quoteNF scope sz n <*> quoteNF scope sz pat
+    quoteNF scope sz (NDelayed fc r arg) = TDelayed fc r <$> quoteNF scope sz arg
+    quoteNF scope sz (NDelay fc r ty tm)
+        = do tm' <- quoteArg scope sz (toHolesOnly tm)
+             (\ty' => TDelay fc r ty' tm') <$> quoteArg scope sz (toHolesOnly ty)
+    quoteNF scope sz (NForce fc r tm args)
+        = do args' <- quoteStack scope sz args
              (`applyStackWithFC` args') <$> case tm of
-               NDelay _ _ _ a => quoteArg depth scope sz a
-               _ => TForce fc r <$> quoteNF depth scope sz tm
-    quoteNF _ _ _ (NPrimVal fc c) = pure (PrimVal fc c)
-    quoteNF _ _ _ (NErased fc Placeholder) = pure (Erased fc Placeholder)
-    quoteNF _ _ _ (NErased fc Impossible) = pure (Erased fc Impossible)
-    quoteNF depth scope sz (NErased fc (Dotted t)) = Erased fc . Dotted <$> quoteNF depth scope sz t
-    quoteNF _ _ _ (NType fc u) = pure (TType fc u)
+               NDelay _ _ _ a => quoteArg scope sz a
+               _ => TForce fc r <$> quoteNF scope sz tm
+    quoteNF _ _ (NPrimVal fc c) = pure (PrimVal fc c)
+    quoteNF _ _ (NErased fc Placeholder) = pure (Erased fc Placeholder)
+    quoteNF _ _ (NErased fc Impossible) = pure (Erased fc Impossible)
+    quoteNF scope sz (NErased fc (Dotted t)) = Erased fc . Dotted <$> quoteNF scope sz t
+    quoteNF _ _ (NType fc u) = pure (TType fc u)
 
 ||| What reads back to a term: a value, or a closure, evaluated first.
 public export
@@ -127,19 +115,19 @@ Quote Closure where
   sharingItsLets = toSharedLets
 
 quoteAt : Quote tm => {auto c : Ref Ctxt Defs} -> {0 vars : Scope} ->
-          LookupScope -> Depth -> Defs -> Env Term vars -> tm vars -> Core (Term vars)
-quoteAt scope depth defs env tm = quoteNF defs env depth scope zero !(valueIn scope defs tm)
+          LookupScope -> Defs -> Env Term vars -> tm vars -> Core (Term vars)
+quoteAt scope defs env tm = quoteNF defs env scope zero !(valueIn scope defs tm)
 
 export
 quote : Quote tm => {auto c : Ref Ctxt Defs} -> {0 vars : Scope} ->
         Defs -> Env Term vars -> tm vars -> Core (Term vars)
-quote = quoteAt ReturnsEvery AnyDepth
+quote = quoteAt ReturnsEvery
 
 ||| Quote seeing only `alwaysReduce` definitions, without copying `Defs`/`Context`.
 export
 quoteCleared : Quote tm => {auto c : Ref Ctxt Defs} -> {0 vars : Scope} ->
                Defs -> Env Term vars -> tm vars -> Core (Term vars)
-quoteCleared = quoteAt ReturnsReducing AnyDepth
+quoteCleared = quoteAt ReturnsReducing
 
 ||| A type quoted to be kept: as `quoteCleared`, but a `let` stays a `let`,
 ||| its value written once however often its variable is used.
@@ -147,19 +135,6 @@ export
 quoteType : Quote tm => {auto c : Ref Ctxt Defs} -> {0 vars : Scope} ->
             Defs -> Env Term vars -> tm vars -> Core (Term vars)
 quoteType defs env tm = quoteCleared defs env (sharingItsLets tm)
-
-||| Quoting, seeing what `scope` shows, with stuck applications followed at
-||| most `limit` deep, or, where they go deeper, the term `otherwise` makes.
-||| The depth decides only how much work a stored term's form costs, never
-||| whether a program is accepted.
-export
-quoteWithin : Quote tm => {auto c : Ref Ctxt Defs} -> {0 vars : Scope} ->
-              LookupScope -> (limit : Nat) -> Defs -> Env Term vars -> tm vars ->
-              (otherwise : Lazy (Core (Term vars))) -> Core (Term vars)
-quoteWithin scope limit defs env tm otherwise
-    = catch (quoteAt scope (AtMost limit) defs env tm) $ \case
-        TooDeep => otherwise
-        err => throw err
 
 ||| A type read back with its head open, and the head of what each of its Pis
 ||| ends in. The value is walked, so each argument's type is read back once,
@@ -170,10 +145,10 @@ quoteSpine defs env = walk zero
   where
     walk : {0 bound : Scope} -> SizeOf bound -> NF vars -> Core (Term (bound ++ vars))
     walk sz (NBind fc x b@(Pi {}) sc)
-        = do b' <- quoteBinder (clearDefs defs) env AnyDepth ReturnsEvery sz b
-             scNF <- applyScope defs sc (toClosure defaultOpts env (Ref fc Bound (levelName (cast (size sz)))))
+        = do b' <- quoteBinder defs env ReturnsReducing sz b
+             scNF <- applyScopeWith ReturnsReducing defs sc (toClosure defaultOpts env (Ref fc Bound (levelName (cast (size sz)))))
              Bind fc x b' <$> walk (suc sz) scNF
-    walk sz v = quoteNF (clearDefs defs) env AnyDepth ReturnsEvery sz v
+    walk sz v = quoteNF defs env ReturnsReducing sz v
 
 ||| The binders a metavariable's type opens for a solution that abstracts
 ||| `n` variables: `n` Pis, each with its places, name, quantity and how it
@@ -197,7 +172,7 @@ abstractedFrom : {auto _ : Ref Ctxt Defs} ->
 abstractedFrom (S n) defs sz env (NBind fc x (Pi pfc c p _) sc)
     = do scNF <- applyScope defs sc (toClosure defaultOpts env (Ref fc Bound (levelName (cast (size sz)))))
          sc' <- abstractedFrom n defs (suc sz) env scNF
-         p' <- quotePi defs env AnyDepth ReturnsReducing sz p
+         p' <- quotePi defs env ReturnsReducing sz p
          pure (AbstractsPi fc x pfc c p' sc')
 abstractedFrom _ _ _ _ _ = pure Unabstracted
 

@@ -54,9 +54,10 @@ mkOrigST fg = do
 
 -- Each region has one parent, so even the roots of previously detached
 -- subtrees consume at most one visit each. Return reverse preorder.
-detach : OrigST s -> Nat -> List RegionId -> List RegionId -> ST s (List RegionId)
-detach _ _ [] rev = pure rev
-detach _ Z _ rev = pure rev
+-- Fails closed on bound exhaustion instead of dropping unvisited regions (HQ-R3).
+detach : OrigST s -> Nat -> List RegionId -> List RegionId -> ST s (Either VerifyError (List RegionId))
+detach _ _ [] rev = pure (Right rev)
+detach _ Z (r :: _) _ = pure (Left (ErrOrphanRegion r))
 detach st (S k) (r :: todo) rev = do
   False <- testBitST st.rmRgns r | True => detach st k todo rev
   setBitST st.rmRgns r
@@ -66,7 +67,7 @@ detach st (S k) (r :: todo) rev = do
 extractBodyST : OrigST s -> LambdaSite -> Ty -> STMap RegionId s RegionId -> STMap UOpId s UOpId ->
                 ST s (Either VerifyError FnGraph)
 extractBodyST st site ty rMap nMap = do
-  rev <- detach st st.rgnLimit [site.bodyRgn] []
+  Right rev <- detach st st.rgnLimit [site.bodyRgn] [] | Left err => pure (Left err)
   let subRgns = reverse rev
   -- A definition belongs to exactly one home region.
   subNodes <- foldListST (\us, r => map (reverseOnto us) (lookupNatMapOr st.nodesByRgn r [])) [] rev
@@ -137,14 +138,14 @@ liftGroup stage (m, sites) = do
   pure (Right (fs, lifted))
 
 export
-liftClosures : (1 work : ClosureWork (UIRModule, List (ResolvedFamily, LambdaSite))) ->
+liftClosures : (UIRModule, List (ResolvedFamily, LambdaSite)) ->
                ST s (Either VerifyError (List FnGraph, List FnGraph))
-liftClosures work = fromClosures work (liftGroup Functions)
+liftClosures = liftGroup Functions
 
 export
-liftDelays : (1 work : DelayWork (UIRModule, List (ResolvedFamily, LambdaSite))) ->
+liftDelays : (UIRModule, List (ResolvedFamily, LambdaSite)) ->
              ST s (Either VerifyError (List FnGraph, List FnGraph))
-liftDelays work = fromDelays work (liftGroup Suspensions)
+liftDelays = liftGroup Suspensions
 
 dispatcherST : CloseStage -> ResolvedFamily -> ST s FnGraph
 dispatcherST stage fam = do
@@ -193,14 +194,10 @@ dispatcherST stage fam = do
         finishFnBuildST b rootId
     sites => emitSwitch sites
 
-||| Pass the owned environment separately from the declared arguments.
-||| Forward every declared ownership mode unchanged.
 export
-dispatchDelay : (1 work : DelayWork ResolvedFamily) -> ST s FnGraph
-dispatchDelay work = fromDelays work (dispatcherST Suspensions)
+dispatchDelay : ResolvedFamily -> ST s FnGraph
+dispatchDelay = dispatcherST Suspensions
 
-||| Build a closure dispatcher whose site list is proven exhaustive for its
-||| callers, allowing any singleton site to project directly without a switch.
 export
-dispatchClosure : (1 work : ClosureWork ResolvedFamily) -> ST s FnGraph
-dispatchClosure work = fromClosures work (dispatcherST Functions)
+dispatchClosure : ResolvedFamily -> ST s FnGraph
+dispatchClosure = dispatcherST Functions

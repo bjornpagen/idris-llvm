@@ -5,8 +5,11 @@
 module UOp.Contract
 
 import Data.List
-import Data.String
 import Data.SortedSet as Set
+import Data.String
+import UOp.Arena
+import UOp.ExtSym
+import UOp.Types
 import UOp.Wire
 
 %default total
@@ -50,9 +53,24 @@ wireTag WBytes = 16
 
 export
 readTag : Bits8 -> Maybe WireTag
-readTag b = find (\tag => wireTag tag == b)
-  [ WUnit, WBool, WInt, WInt8, WInt16, WInt32, WInt64
-  , WBits8, WBits16, WBits32, WBits64, WDouble, WString, WList, WMaybe, WNamed, WBytes ]
+readTag 0  = Just WUnit
+readTag 1  = Just WBool
+readTag 2  = Just WInt
+readTag 3  = Just WInt8
+readTag 4  = Just WInt16
+readTag 5  = Just WInt32
+readTag 6  = Just WInt64
+readTag 7  = Just WBits8
+readTag 8  = Just WBits16
+readTag 9  = Just WBits32
+readTag 10 = Just WBits64
+readTag 11 = Just WDouble
+readTag 12 = Just WString
+readTag 13 = Just WList
+readTag 14 = Just WMaybe
+readTag 15 = Just WNamed
+readTag 16 = Just WBytes
+readTag _  = Nothing
 
 public export
 data WireShape = Primitive WireTag | Named String | Sequence WireShape | Optional WireShape
@@ -60,6 +78,7 @@ data WireShape = Primitive WireTag | Named String | Sequence WireShape | Optiona
 public export
 record WireOp where
   constructor MkWireOp
+  name : String
   id : Nat
   args : List WireShape
   result : WireShape
@@ -83,27 +102,27 @@ data ContractError
   | ErrInvalidResultTag
   | ErrEmptyDataType
   | ErrExpectedRelease
-  | ErrTruncatedContract Nat Nat
   | ErrTrailingContractBytes
   | ErrInvalidOperationTable
   | ErrUnknownDataType
+  | ErrUnproductiveDataType String
 
 public export
 Eq ContractError where
-  ErrInvalidExtent           == ErrInvalidExtent           = True
-  ErrInvalidUtf8             == ErrInvalidUtf8             = True
-  ErrEmptyOrTruncatedName    == ErrEmptyOrTruncatedName    = True
-  ErrMissingShape            == ErrMissingShape            = True
-  ErrInvalidShapeTag a       == ErrInvalidShapeTag b       = a == b
-  ErrDuplicateName a         == ErrDuplicateName b         = a == b
-  ErrInvalidResultTag        == ErrInvalidResultTag        = True
-  ErrEmptyDataType           == ErrEmptyDataType           = True
-  ErrExpectedRelease         == ErrExpectedRelease         = True
-  ErrTruncatedContract a1 b1 == ErrTruncatedContract a2 b2 = a1 == a2 && b1 == b2
-  ErrTrailingContractBytes   == ErrTrailingContractBytes   = True
-  ErrInvalidOperationTable   == ErrInvalidOperationTable   = True
-  ErrUnknownDataType         == ErrUnknownDataType         = True
-  _                          == _                          = False
+  ErrInvalidExtent         == ErrInvalidExtent         = True
+  ErrInvalidUtf8           == ErrInvalidUtf8           = True
+  ErrEmptyOrTruncatedName  == ErrEmptyOrTruncatedName  = True
+  ErrMissingShape          == ErrMissingShape          = True
+  ErrInvalidShapeTag a     == ErrInvalidShapeTag b     = a == b
+  ErrDuplicateName a       == ErrDuplicateName b       = a == b
+  ErrInvalidResultTag      == ErrInvalidResultTag      = True
+  ErrEmptyDataType         == ErrEmptyDataType         = True
+  ErrExpectedRelease       == ErrExpectedRelease       = True
+  ErrTrailingContractBytes == ErrTrailingContractBytes = True
+  ErrInvalidOperationTable == ErrInvalidOperationTable = True
+  ErrUnknownDataType       == ErrUnknownDataType       = True
+  ErrUnproductiveDataType a == ErrUnproductiveDataType b = a == b
+  _                        == _                        = False
 
 public export
 Show ContractError where
@@ -116,11 +135,10 @@ Show ContractError where
   show ErrInvalidResultTag      = "invalid IDRC result"
   show ErrEmptyDataType         = "empty IDRC data type"
   show ErrExpectedRelease       = "expected IDRC release contract"
-  show (ErrTruncatedContract expected actual) =
-    "truncated IDRC release contract (expected " ++ show expected ++ " bytes, got " ++ show actual ++ ")"
   show ErrTrailingContractBytes = "trailing IDRC bytes"
   show ErrInvalidOperationTable = "invalid IDRC operation table"
   show ErrUnknownDataType       = "unknown IDRC data type"
+  show (ErrUnproductiveDataType name) = "unproductive recursive IDRC data type " ++ name
 
 Reader : Type -> Type
 Reader a = List Bits8 -> Either ContractError (a, List Bits8)
@@ -128,9 +146,9 @@ Reader a = List Bits8 -> Either ContractError (a, List Bits8)
 -- IDRC counts are canonical ULEB32 even on 64-bit machines.
 export
 extent : List Bits8 -> Either ContractError (Nat, List Bits8)
-extent bs = case decodeNat (take 5 bs) of
+extent bs = case decodeNat bs of
   Left _ => Left ErrInvalidExtent
-  Right (n, rest) => if n <= 4294967295 then Right (n, rest ++ drop 5 bs) else Left ErrInvalidExtent
+  Right (n, rest) => if n <= 4294967295 then Right (n, rest) else Left ErrInvalidExtent
 
 -- Validate before making a host String. Replacing a malformed scalar would
 -- give distinct wire identifiers the same name.
@@ -199,16 +217,16 @@ members read bs = do
 fields : Reader (List WireShape)
 fields = map (mapFst (map snd)) . members shape
 
-operation : Reader WireOp
+operation : Reader (Nat, List WireShape, WireShape, Maybe WireShape)
 operation bs = do
   (id, params) <- extent bs
   (args, output) <- fields params
   (result, status) <- shape output
   case status of
-    0 :: tail => Right (MkWireOp id args result Nothing, tail)
+    0 :: tail => Right ((id, args, result, Nothing), tail)
     1 :: body => do
       (failure, tail) <- shape body
-      Right (MkWireOp id args result (Just failure), tail)
+      Right ((id, args, result, Just failure), tail)
     _ => Left ErrInvalidResultTag
 
 constructors : Reader (List (List WireShape))
@@ -217,6 +235,40 @@ constructors bs = do
   False <- pure (null ctors) | _ => Left ErrEmptyDataType
   pure (map snd ctors, tail)
 
+productiveDefs : List WireDef -> Either ContractError ()
+productiveDefs defs =
+  let inhabited = fix (length defs) Set.empty
+  in case find (\d => not (Set.contains d.name inhabited)) defs of
+       Nothing => Right ()
+       Just bad => Left (ErrUnproductiveDataType bad.name)
+  where
+    inhabitedShape : SortedSet String -> WireShape -> Bool
+    inhabitedShape _    (Primitive _) = True
+    inhabitedShape _    (Sequence _)  = True
+    inhabitedShape _    (Optional _)  = True
+    inhabitedShape seen (Named n)     = Set.contains n seen
+
+    fix : Nat -> SortedSet String -> SortedSet String
+    fix Z seen = seen
+    fix (S k) seen =
+      let next = foldl (\acc, d =>
+                   if not (Set.contains d.name acc) && any (all (inhabitedShape acc)) d.constructors
+                     then Set.insert d.name acc else acc) seen defs
+      in if length (Prelude.toList next) == length (Prelude.toList seen) then seen else fix k next
+
+export
+verifyExportOrder : List WireOp -> List FnGraph -> Either ContractError ()
+verifyExportOrder ops fns = go 0 Set.empty ops fns
+  where
+    go : Nat -> SortedSet String -> List WireOp -> List FnGraph -> Either ContractError ()
+    go _ _ [] [] = Right ()
+    go i seen (op :: moreOps) (fn :: moreFns) = do
+      True <- pure (op.id == i) | _ => Left ErrInvalidOperationTable
+      False <- pure (Set.contains op.name seen) | _ => Left (ErrDuplicateName op.name)
+      True <- pure (length op.args == length fn.params) | _ => Left ErrInvalidOperationTable
+      go (S i) (Set.insert op.name seen) moreOps moreFns
+    go _ _ _ _ = Left ErrInvalidOperationTable
+
 export
 decodeRelease : List Bits8 -> Either ContractError (List WireOp, List WireDef)
 decodeRelease bytes = do
@@ -224,12 +276,14 @@ decodeRelease bytes = do
   (_, body) <- label (drop (length releaseHeader) bytes)
   (exports, types) <- members operation body
   (defs, []) <- members constructors types | _ => Left ErrTrailingContractBytes
-  let ops = map snd exports
+  let ops = map (\(nm, (id, args, res, fail)) => MkWireOp nm id args res fail) exports
+      wireDefs = map (uncurry MkWireDef) defs
   True <- pure (not (null ops) && sequential 0 ops) | _ => Left ErrInvalidOperationTable
   let names = Set.fromList (map fst defs)
   True <- pure (all (validOp names) ops && all (all (all (valid names)) . snd) defs)
     | _ => Left ErrUnknownDataType
-  pure (ops, map (uncurry MkWireDef) defs)
+  productiveDefs wireDefs
+  pure (ops, wireDefs)
   where
     sequential : Nat -> List WireOp -> Bool
     sequential _ [] = True

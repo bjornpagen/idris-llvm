@@ -96,14 +96,6 @@ mkPatternHole loc rig n topenv imode (Just expty_in)
 mkPatternHole loc rig n env _ _
     = throw (GenericMsg loc ("Unknown type for pattern variable " ++ show n))
 
--- Ideally just normalise the holes, but if it gets too big, try normalising
--- everything instead
-normaliseType : {auto c : Ref Ctxt Defs} ->
-                {free : _} ->
-                Defs -> Env Term free -> Term free -> Core (Term free)
-normaliseType defs env tm
-    = quoteWithin ReturnsEvery 5 defs env !(nfOpts withHoles defs env tm) (normalise defs env tm)
-
 -- For any of the 'bindIfUnsolved' - these were added as holes during
 -- elaboration, but are as yet unsolved, so create a pattern variable for
 -- them and unify.
@@ -241,7 +233,7 @@ getToBind {vars} fc elabmode impmode env excepts
                   COVERAGE => when !(isEmpty defs env !(nf defs env (bindingType bound))) $
                                  throw ImpossibleCase
                   _ => pure ()
-             ty <- normaliseType defs env (bindingType bound)
+             ty <- normaliseHoles defs env (bindingType bound)
              case bound of
                   NameBinding loc c p tm _ => pure $ NameBinding loc c p tm ty
                   AsBinding c p tm _ pat => AsBinding c p tm ty <$> normaliseHoles defs env pat

@@ -21,8 +21,6 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
--- Both conversions run this traversal. A successful return carries
--- the postcondition of the actual table lookup, not of a model map.
 public export
 data Closing : Type -> CloseStage -> Type where
   Dispatch : STTable s ResolvedFamily -> Closing s Functions
@@ -33,60 +31,44 @@ Closed k = Subset Ty (\t => closedTy k t = True)
 
 mutual
   convert : Closing s k -> Ty -> ST s (Maybe (Closed k))
-  convert (Dispatch families) (TClosure cid) = do
-    Just fam <- lookupST families cid | _ => pure Nothing
-    pure (Just (Element (TSum fam.sumId) Refl))
+  convert (Dispatch families) (TClosure cid) =
+    map (map (\fam => Element (TSum fam.sumId) Refl)) (lookupST families cid)
   convert (Suspend _) (TClosure _) = pure Nothing
-  convert env@(Dispatch _) (TMemo t) = do
-    Just (Element a ok) <- convert env t | _ => pure Nothing
-    pure (Just (Element (TMemo a) ok))
+  convert env@(Dispatch _) (TMemo t) =
+    map (map (\(Element a ok) => Element (TMemo a) ok)) (convert env t)
   convert env@(Suspend family) (TMemo t) = do
     Just (Element a _) <- convert env t | _ => pure Nothing
-    sid <- family a
-    pure (Just (Element (TIORef (TSum sid)) Refl))
-  convert env (TProd ts) = do
-    Just (Element xs ok) <- convertList env ts | _ => pure Nothing
-    pure (Just (Element (TProd xs) ok))
-  convert env (TArray r t) = do
-    Just (Element a ok) <- convert env t | _ => pure Nothing
-    pure (Just (Element (TArray r a) ok))
-  convert env (TLArray r t) = do
-    Just (Element a ok) <- convert env t | _ => pure Nothing
-    pure (Just (Element (TLArray r a) ok))
-  convert env (TIORef t) = do
-    Just (Element a ok) <- convert env t | _ => pure Nothing
-    pure (Just (Element (TIORef a) ok))
-  convert env (TIOArray t) = do
-    Just (Element a ok) <- convert env t | _ => pure Nothing
-    pure (Just (Element (TIOArray a) ok))
-  convert env (TVec n t) = do
-    Just (Element a ok) <- convert env t | _ => pure Nothing
-    pure (Just (Element (TVec n a) ok))
-  convert env (THolePtr t) = do
-    Just (Element a ok) <- convert env t | _ => pure Nothing
-    pure (Just (Element (THolePtr a) ok))
-  convert _ t@TUnit = pure (Just (Element t Refl))
-  convert _ t@TBool = pure (Just (Element t Refl))
-  convert _ t@(TInt _ _) = pure (Just (Element t Refl))
-  convert _ t@TF64 = pure (Just (Element t Refl))
-  convert _ t@TChar = pure (Just (Element t Refl))
-  convert _ t@TBig = pure (Just (Element t Refl))
-  convert _ t@TStr = pure (Just (Element t Refl))
-  convert _ t@TBuilder = pure (Just (Element t Refl))
-  convert _ t@(TSum _) = pure (Just (Element t Refl))
-  convert _ t@TBuffer = pure (Just (Element t Refl))
-  convert _ t@TReuseTok = pure (Just (Element t Refl))
-  convert _ t@TF32 = pure (Just (Element t Refl))
-  convert _ t@TF16 = pure (Just (Element t Refl))
-  convert _ t@TBF16 = pure (Just (Element t Refl))
-  convert _ t@TF8E4M3 = pure (Just (Element t Refl))
-  convert _ t@TF8E5M2 = pure (Just (Element t Refl))
-  convert _ t@(TPacked4 _) = pure (Just (Element t Refl))
-  convert _ t@(TFin _) = pure (Just (Element t Refl))
+    map (\sid => Just (Element (TIORef (TSum sid)) Refl)) (family a)
+  convert env (TProd ts) = map (map (\(Element xs ok) => Element (TProd xs) ok)) (convertList env ts)
+  convert env (TArray r t) = map (map (\(Element a ok) => Element (TArray r a) ok)) (convert env t)
+  convert env (TLArray r t) = map (map (\(Element a ok) => Element (TLArray r a) ok)) (convert env t)
+  convert env (TIORef t) = map (map (\(Element a ok) => Element (TIORef a) ok)) (convert env t)
+  convert env (TIOArray t) = map (map (\(Element a ok) => Element (TIOArray a) ok)) (convert env t)
+  convert env (TVec n t) = map (map (\(Element a ok) => Element (TVec n a) ok)) (convert env t)
+  convert env (THolePtr t) = map (map (\(Element a ok) => Element (THolePtr a) ok)) (convert env t)
+  convert _ t = pure $ case t of
+    TUnit => Just (Element t Refl)
+    TBool => Just (Element t Refl)
+    TInt _ _ => Just (Element t Refl)
+    TF64 => Just (Element t Refl)
+    TChar => Just (Element t Refl)
+    TBig => Just (Element t Refl)
+    TStr => Just (Element t Refl)
+    TBuilder => Just (Element t Refl)
+    TSum _ => Just (Element t Refl)
+    TBuffer => Just (Element t Refl)
+    TReuseTok => Just (Element t Refl)
+    TF32 => Just (Element t Refl)
+    TF16 => Just (Element t Refl)
+    TBF16 => Just (Element t Refl)
+    TF8E4M3 => Just (Element t Refl)
+    TF8E5M2 => Just (Element t Refl)
+    TPacked4 _ => Just (Element t Refl)
+    TFin _ => Just (Element t Refl)
+    _ => Nothing
 
-  convertList : Closing s k -> List Ty ->
-                ST s (Maybe (Subset (List Ty) (\ts => closedTys k ts = True)))
-  convertList env [] = pure (Just (Element [] Refl))
+  convertList : Closing s k -> List Ty -> ST s (Maybe (Subset (List Ty) (\ts => closedTys k ts = True)))
+  convertList _ [] = pure (Just (Element [] Refl))
   convertList env (t :: ts) = do
     Just (Element a ok) <- convert env t | _ => pure Nothing
     Just (Element rest good) <- convertList env ts | _ => pure Nothing
@@ -98,17 +80,14 @@ closeType env ty = map (maybe (Left (ErrOpenType ty)) (Right . fst)) (convert en
 
 export
 closeRegions : Closing s k -> List RegionNode -> ST s (Either VerifyError (List RegionNode))
-closeRegions env = mapCheckedST (\r =>
-  map (map (\args => {args := args} r))
-      (mapCheckedST (\a => map (map (\t => {argTy := t} a)) (closeType env a.argTy)) r.args))
+closeRegions env = mapCheckedST (\r => map (map (\args => { args := args } r))
+  (mapCheckedST (\a => map (map (\t => { argTy := t } a)) (closeType env a.argTy)) r.args))
 
 export
 closeSum : Closing s k -> (Nat, List (List Ty)) -> ST s (Either VerifyError (Nat, List (List Ty)))
 closeSum env (sid, cs) = map (map (sid,)) (mapCheckedST (\fields =>
   map (maybe (Left (ErrOpenType (TSum sid))) (Right . fst)) (convertList env fields)) cs)
 
-||| A lift must reach this function's root. The containing region count
-||| bounds a simple parent path. A cycle or an absent parent is an error.
 export
 regionDepthST : Nat -> STMap RegionId s RegionNode -> RegionId -> RegionId -> ST s (Either VerifyError Nat)
 regionDepthST limit rm root = walk limit 0
@@ -121,9 +100,6 @@ regionDepthST limit rm root = walk limit 0
         Nothing => pure (if r == root && row.kind == RgnFnBody then Right depth else Left (ErrOrphanRegion r))
         Just parent => walk fuel (S depth) parent
 
--- Domain-specific node rewrite helpers & checked `FnBuildST` graph builder
-
-||| Close the instruction and its result at the same time.
 public export
 retargetLambdaToClosureCtor : Nat -> Nat -> Bool -> UOpNode -> UOpNode
 retargetLambdaToClosureCtor sumId ctorId isZeroCap nd =
@@ -131,24 +107,20 @@ retargetLambdaToClosureCtor sumId ctorId isZeroCap nd =
     then recipeNode nd.nodeId nd.home (PKConst (CAtom sumId ctorId))
     else (mkStmtNode nd.nodeId (TSum sumId) nd.home nd.src (InstCon sumId ctorId FreshCell)).node
 
-||| Rewrite an `OpApply` node into a direct call to its closure family's dispatcher.
 public export
 rewriteApplyToCall : FnId -> UOpNode -> UOpNode
 rewriteApplyToCall dispatcher nd =
   (mkStmtNode nd.nodeId nd.ty nd.home nd.src (InstCall dispatcher)).node
 
-||| Update a capture-bearing `OpLambda` or `OpMemoDelay` after dead-capture pruning.
 public export
 pruneCaptureNode : List UOpId -> UOpNode -> UOpNode
-pruneCaptureNode liveSrc nd =
-  -- A captured suspension stays per-allocation even when its last field dies.
-  case nd.instr of
-    InstMemoDelay caf r => (mkStmtNode nd.nodeId nd.ty nd.home liveSrc (InstMemoDelay (caf && isNil nd.src) r)).node
-    InstLambda cid r => (mkStmtNode nd.nodeId (TClosure cid) nd.home liveSrc (InstLambda cid r)).node
-    _ => nd
+pruneCaptureNode liveSrc nd = case nd.instr of
+  InstMemoDelay caf r =>
+    (mkStmtNode nd.nodeId nd.ty nd.home liveSrc (InstMemoDelay (caf && isNil nd.src) r)).node
+  InstLambda cid r =>
+    (mkStmtNode nd.nodeId (TClosure cid) nd.home liveSrc (InstLambda cid r)).node
+  _ => nd
 
-||| Terminator node handle minted exclusively by terminator emitters on `FnBuildST`,
-||| making non-terminator region terminators unrepresentable during synthesis.
 export
 data TermId : Type where
   MkTermId : UOpId -> TermId
@@ -156,107 +128,86 @@ data TermId : Type where
 export
 record FnBuildST (0 s : Type) where
   constructor MkFnBuildST
-  fnId     : FnId
-  fnName   : String
-  fnRetTy  : Ty
-  nextN    : STRef s (Bound Definitions)
-  nextR    : STRef s (Bound Regions)
+  fnId : FnId
+  fnName : String
+  fnRetTy : Ty
+  nextN : STRef s (Bound Definitions)
+  nextR : STRef s (Bound Regions)
   nodesVec : STVec s UOpNode
-  rgnsVec  : STVec s RegionNode
+  rgnsVec : STVec s RegionNode
 
 export
 newFnBuildST : FnId -> String -> Ty -> ST s (FnBuildST s)
-newFnBuildST fn nm rt = do
-  nn <- newSTRef emptyBound
-  nr <- newSTRef (snd (allot emptyBound))
-  nv <- newSTVec 16
-  rv <- newSTVec 8
-  pure (MkFnBuildST fn nm rt nn nr nv rv)
+newFnBuildST fn nm rt =
+  pure (MkFnBuildST fn nm rt !(newSTRef emptyBound) !(newSTRef (snd (allot emptyBound))) !(newSTVec 16) !(newSTVec 8))
 
 export
 allocRegionIdST : FnBuildST s -> ST s RegionId
 allocRegionIdST b = allotST b.nextR
 
-pushCheckedNodeST : FnBuildST s -> CheckedNode role -> ST s UOpId
-pushCheckedNodeST b cn = do
-  _ <- pushSTVec b.nodesVec cn.node
+pushCn : FnBuildST s -> CheckedNode role -> ST s UOpId
+pushCn b cn = do
+  ignore (pushSTVec b.nodesVec cn.node)
   pure cn.node.nodeId
 
 export
 emitArgST : FnBuildST s -> (Ty, OwnershipMode) -> ST s BlockArg
-emitArgST b (t, m) = do
-  nid <- allotST b.nextN
-  pure (MkBlockArg nid t m)
+emitArgST b (t, m) = map (\nid => MkBlockArg nid t m) (allotST b.nextN)
 
 export
 emitFieldST : FnBuildST s -> RegionId -> Nat -> Nat -> Nat -> Ty -> UOpId -> ST s UOpId
-emitFieldST b h sid cid fidx fty cell = do
-  nid <- allotST b.nextN
-  pushCheckedNodeST b (mkStmtNode nid fty h [cell] (InstField sid cid fidx))
+emitFieldST b h sid cid fidx fty cell =
+  allotST b.nextN >>= \nid => pushCn b (mkStmtNode nid fty h [cell] (InstField sid cid fidx))
 
 export
 emitTagST : FnBuildST s -> RegionId -> UOpId -> ST s UOpId
-emitTagST b h cell = do
-  nid <- allotST b.nextN
-  pushCheckedNodeST b (mkStmtNode nid (TInt W32 Unsigned) h [cell] InstTag)
+emitTagST b h cell =
+  allotST b.nextN >>= \nid => pushCn b (mkStmtNode nid (TInt W32 Unsigned) h [cell] InstTag)
 
 export
 emitTailCallTermST : FnBuildST s -> RegionId -> FnId -> List UOpId -> ST s TermId
-emitTailCallTermST b h fn args = do
-  nid <- allotST b.nextN
-  map MkTermId (pushCheckedNodeST b (mkTermNode nid h args (InstTailCall fn)))
+emitTailCallTermST b h fn args =
+  allotST b.nextN >>= \nid => map MkTermId (pushCn b (mkTermNode nid h args (InstTailCall fn)))
 
 export
 emitSwitchTermST : FnBuildST s -> RegionId -> UOpId -> List (Integer, RegionId) -> RegionId -> ST s TermId
-emitSwitchTermST b h scrut arms defR = do
-  nid <- allotST b.nextN
-  map MkTermId (pushCheckedNodeST b (mkTermNode nid h [scrut] (InstSwitch arms defR)))
+emitSwitchTermST b h scrut arms defR =
+  allotST b.nextN >>= \nid => map MkTermId (pushCn b (mkTermNode nid h [scrut] (InstSwitch arms defR)))
 
 export
 emitCrashTermST : FnBuildST s -> RegionId -> CrashCause -> Loc -> ST s TermId
-emitCrashTermST b h cause loc = do
-  nid <- allotST b.nextN
-  map MkTermId (pushCheckedNodeST b (mkTermNode nid h [] (InstCrash cause loc)))
+emitCrashTermST b h cause loc =
+  allotST b.nextN >>= \nid => map MkTermId (pushCn b (mkTermNode nid h [] (InstCrash cause loc)))
 
 export
 addRootRegionST : FnBuildST s -> RegionId -> List BlockArg -> List UOpId -> TermId -> ST s ()
-addRootRegionST b rid ps ss (MkTermId tm) = do
-  _ <- pushSTVec b.rgnsVec (MkRegionNode rid Nothing RgnFnBody ps [] ss tm)
-  pure ()
+addRootRegionST b rid ps ss (MkTermId tm) =
+  ignore (pushSTVec b.rgnsVec (MkRegionNode rid Nothing RgnFnBody ps [] ss tm))
 
 export
-addChildRegionST : FnBuildST s -> RegionId -> RegionId -> RegionKind ->
-                   List BlockArg -> List UOpId -> TermId -> ST s ()
-addChildRegionST b rid par knd ps ss (MkTermId tm) = do
-  _ <- pushSTVec b.rgnsVec (MkRegionNode rid (Just par) knd ps [] ss tm)
-  pure ()
+addChildRegionST : FnBuildST s -> RegionId -> RegionId -> RegionKind -> List BlockArg -> List UOpId -> TermId -> ST s ()
+addChildRegionST b rid par knd ps ss (MkTermId tm) =
+  ignore (pushSTVec b.rgnsVec (MkRegionNode rid (Just par) knd ps [] ss tm))
 
 export
 finishFnBuildST : FnBuildST s -> RegionId -> ST s FnGraph
-finishFnBuildST b rootR = do
-  nds <- toListSTVec b.nodesVec
-  rgs <- toListSTVec b.rgnsVec
-  pure (MkFnGraph b.fnId b.fnName b.fnRetTy rootR nds rgs)
+finishFnBuildST b rootR =
+  pure (MkFnGraph b.fnId b.fnName b.fnRetTy rootR !(toListSTVec b.nodesVec) !(toListSTVec b.rgnsVec))
 
-||| Compact surviving nodes and regions densely (`0..N'-1`, `0..R'-1`) while
-||| verifying that no surviving node, region, instruction, or root references
-||| a removed/stale node or region handle.
 public export
 compactFnGraphCheckedST : FnGraph -> STSet UOpId s -> STSet RegionId s ->
                           (UOpId -> ST s Bool) -> ST s (Either VerifyError FnGraph)
 compactFnGraphCheckedST fg rmNodeBits rmRgnBits unschedule = do
   let ds = definitionsOf fg
-  nodes <- rankLive defId ds (idExtent defId ds emptyBound) keep
+      keepDef : Definition -> ST s Bool
+      keepDef (Argument r _) = map not (testBitST rmRgnBits r)
+      keepDef (Result n) = map not (testBitST rmNodeBits n.nodeId)
+      retain : UOpId -> ST s (List UOpId)
+      retain u = do
+        False <- testBitST rmNodeBits u | _ => pure []
+        skip <- unschedule u
+        pure (if skip then [] else [u])
+  nodes <- rankLive defId ds (idExtent defId ds emptyBound) keepDef
   regions <- rankLive (.rgnId) fg.regions (idExtent (.rgnId) fg.regions emptyBound)
-                      (\r => map not (testBitST rmRgnBits r.rgnId))
+                      (map not . testBitST rmRgnBits . (.rgnId))
   packGraphST fg nodes regions (expandStmtsST retain)
-  where
-    keep : Definition -> ST s Bool
-    keep (Argument r _) = map not (testBitST rmRgnBits r)
-    keep (Result n) = map not (testBitST rmNodeBits n.nodeId)
-
-    retain : UOpId -> ST s (List UOpId)
-    retain u = do
-      False <- testBitST rmNodeBits u | _ => pure []
-      skip <- unschedule u
-      pure (if skip then [] else [u])

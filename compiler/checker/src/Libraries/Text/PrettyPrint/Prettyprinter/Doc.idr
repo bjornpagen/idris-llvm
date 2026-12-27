@@ -24,7 +24,6 @@ data Doc : Type -> Type where
   Align : Doc ann -> Doc ann
   ||| A document printed with its lines joined.
   Joined : Doc ann -> Doc ann
-  Annotated : ann -> Doc ann -> Doc ann
 
 export
 Semigroup (Doc ann) where
@@ -88,7 +87,6 @@ keepsLines : Doc ann -> Bool
 keepsLines Line = True
 keepsLines (Cat x y) = keepsLines x || keepsLines y
 keepsLines (Nest _ x) = keepsLines x
-keepsLines (Annotated _ x) = keepsLines x
 keepsLines _ = False
 
 ||| Lays out a document on a single line by joining the lines it contains;
@@ -149,23 +147,22 @@ export
 surround : Doc ann -> Doc ann -> Doc ann -> Doc ann
 surround x l r = l <+> x <+> r
 
-||| Adds an annotation to a document.
+||| Annotations are erased at layout time: all documents render plain text.
 export
 annotate : ann -> Doc ann -> Doc ann
-annotate = Annotated
+annotate _ x = x
 
-||| Changes the annotations of a document.
+||| Re-tag a document's phantom annotation type.
 export
 reAnnotate : (ann -> ann') -> Doc ann -> Doc ann'
-reAnnotate re Empty = Empty
-reAnnotate re (Text t) = Text t
-reAnnotate re Line = Line
+reAnnotate _ Empty = Empty
+reAnnotate _ (Text t) = Text t
+reAnnotate _ Line = Line
 reAnnotate re (FlatAlt x y) = FlatAlt (reAnnotate re x) (reAnnotate re y)
 reAnnotate re (Cat x y) = Cat (reAnnotate re x) (reAnnotate re y)
 reAnnotate re (Nest i x) = Nest i (reAnnotate re x)
 reAnnotate re (Align x) = Align (reAnnotate re x)
 reAnnotate re (Joined x) = Joined (reAnnotate re x)
-reAnnotate re (Annotated ann x) = Annotated (re ann) (reAnnotate re x)
 
 ||| Overloaded conversion to `Doc`.
 ||| @ ann is the type of annotations
@@ -259,7 +256,6 @@ print joined i (Cat x y) out = print joined i y (print joined i x out)
 print joined i (Nest j x) out = print joined (i + j) x out
 print joined _ (Align x) out = print joined out.column x out
 print _ i (Joined x) out = print True i x out
-print joined i (Annotated _ x) out = print joined i x out
 
 export
 Show (Doc ann) where

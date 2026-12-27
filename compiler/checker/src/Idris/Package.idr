@@ -10,6 +10,7 @@ import Data.List1
 import Data.Maybe
 import Data.Nat
 import Data.Nat.Order.Properties
+import Data.So
 import Data.String
 
 import Parser.Lex
@@ -88,192 +89,213 @@ PK_ANDOP     : TokTag; PK_ANDOP     = 12
 PK_STRING    : TokTag; PK_STRING    = 13
 PK_INT       : TokTag; PK_INT       = 14
 
-data PkgFuel : Type where
-  PFZ : PkgFuel
-  PFS : PkgFuel -> PkgFuel
+public export
+record ScanAdvance (p, len : Nat) where
+  constructor MkScanAdvance
+  nextPos : Nat
+  0 moved : LT p nextPos
+  0 inBounds : LTE nextPos len
+
+export total
+0 shrinkSuffix : (len, p, nxt : Nat) -> LT p nxt -> LTE nxt len -> LT (minus len nxt) (minus len p)
+shrinkSuffix Z _ _ (LTESucc _) fits = absurd fits
+shrinkSuffix (S k) Z (S q) (LTESucc _) (LTESucc _) = LTESucc (minusLTE q k)
+shrinkSuffix (S k) (S p) (S q) (LTESucc lt) (LTESucc fits) = shrinkSuffix k p q lt fits
+
+export total
+verifyScanStep : (p, len, nxt : Nat) -> Maybe (ScanAdvance p len)
+verifyScanStep p len nxt =
+  case choose (p < nxt) of
+    Right _ => Nothing
+    Left pLt =>
+      case choose (nxt < S len) of
+        Right _ => Nothing
+        Left nxtLt =>
+          Just (MkScanAdvance nxt (ltOpReflectsLT p nxt pLt)
+                                  (fromLteSucc (ltOpReflectsLT nxt (S len) nxtLt)))
+
+export total
+verifyScanStepInt : (p, len : Nat) -> (nxtI : Int) -> Maybe (ScanAdvance p len)
+verifyScanStepInt p len nxtI =
+  if nxtI < 0 then Nothing else verifyScanStep p len (cast nxtI)
+
+public export
+data PkgScanStep : (p, len : Nat) -> Type where
+  PkgAdvance : (adv : ScanAdvance p len) -> (line', col' : Int) -> TapeWriter -> PkgScanStep p len
+  PkgStop    : StopReason -> PkgScanStep p len
+
+export total
+runPkgScanner : SourceBuf ->
+                ((len, p : Nat) -> (0 lt : LT p len) -> Int -> Int -> TapeWriter -> IO (PkgScanStep p len)) ->
+                IO (Either StopReason TokenTape)
+runPkgScanner src step = do
+  let lenI = sourceLen src
+  if lenI < 0
+    then pure (Left (NoRuleApply 0 0))
+    else do
+      let len : Nat = cast lenI
+          initCap = max 16 (prim__shr_Int lenI 2)
+      Just w0 <- newTapeWriter initCap
+        | Nothing => pure (Left (NoRuleApply 0 0))
+      go len 0 LTEZero (wellFounded (minus len 0)) 0 0 w0
+  where
+    go : (len, p : Nat) -> (0 le : LTE p len) -> (0 acc : Accessible LT (minus len p)) ->
+         Int -> Int -> TapeWriter -> IO (Either StopReason TokenTape)
+    go len p le (Access rec) line col w =
+      case choose (p < len) of
+        Right _ => do
+          -- Single factored end-of-input exit: le : LTE p len and not (p < len) implies p = len.
+          tape <- freezeTapeWriter w src (packLC line col)
+          pure (Right tape)
+        Left pLt =>
+          case !(step len p (ltOpReflectsLT p len pLt) line col w) of
+            PkgStop reason => pure (Left reason)
+            PkgAdvance (MkScanAdvance nxt moved inB) l' c' w' =>
+              go len nxt inB (rec (minus len nxt) (shrinkSuffix len p nxt moved inB)) l' c' w'
 
 total
-mkPkgFuel : Nat -> PkgFuel
-mkPkgFuel Z = PFZ
-mkPkgFuel (S k) = PFS (mkPkgFuel k)
-
-total
-pkgFuel256 : PkgFuel
-pkgFuel256 = mkPkgFuel 256
-
-total
-mkPkgRamp : Nat -> PkgFuel -> List PkgFuel
-mkPkgRamp Z _ = []
-mkPkgRamp (S k) f = f :: mkPkgRamp k (PFS f)
-
-total
-pkgRamp22 : List PkgFuel
-pkgRamp22 = mkPkgRamp 22 PFZ
-
-record PkgLexSt where
-  constructor MkPkgLexSt
-  plPos  : Int
-  plLine : Int
-  plCol  : Int
-  plW    : TapeWriter
+scanPkgOne : SourceBuf -> (len, p : Nat) -> (0 lt : LT p len) ->
+             Int -> Int -> TapeWriter -> IO (PkgScanStep p len)
+scanPkgOne src len p _ line col w = do
+  let lenI : Int = cast len
+      pI   : Int = cast p
+      stepTo : Int -> Int -> Int -> TapeWriter -> PkgScanStep p len
+      stepTo nxtI l' c' w' =
+        case verifyScanStepInt p len nxtI of
+          Just adv => PkgAdvance adv l' c' w'
+          Nothing  => PkgStop (NoRuleApply line col)
+  b <- byteAtIO src pI
+  isNbsp <- if b == 0xC2 then isUtf8NbspIO src pI b else pure False
+  if isAsciiSpace b || isNbsp
+    then do
+      MkScanPos nxt l' c' <- swarSkipSpacesIO src pI line col 0 True
+      pure (stepTo nxt l' c' w)
+    else if b == 45
+      then if pI + 1 < lenI
+        then do
+          b1 <- byteAtIO src (pI + 1)
+          if b1 == 45
+            then do
+              extra <- swarCountByteIO src (pI + 2) 45
+              let dashEnd = pI + 2 + extra
+              isClose <- if dashEnd < lenI then (== 125) <$> byteAtIO src dashEnd else pure False
+              if isClose
+                then pure (PkgStop (NoRuleApply line col))
+                else do
+                  (eolP, eolC) <- swarScanToEolIO src dashEnd (col + (dashEnd - pI))
+                  pure (stepTo eolP line eolC w)
+            else if isAsciiDigit b1
+              then do
+                endP <- swarScanDigitsIO src (pI + 1)
+                let endC = col + (endP - pI)
+                w' <- pushTapeTokIO w PK_INT 0 pI (endP - pI) (packLC line col) (packLC line endC)
+                pure (stepTo endP line endC w')
+              else pure (PkgStop (NoRuleApply line col))
+        else pure (PkgStop (NoRuleApply line col))
+    else if b == 123
+      then do
+        isOpen <- if pI + 1 < lenI then (== 45) <$> byteAtIO src (pI + 1) else pure False
+        if isOpen
+          then case !(scanBlockCommentIO src pI line col) of
+            Just (MkScanPos endP endL endC) => pure (stepTo endP endL endC w)
+            Nothing => pure (PkgStop (NoRuleApply line col))
+          else pure (PkgStop (NoRuleApply line col))
+    else if !(isIdentStartBufIO src pI)
+      then do
+        (endD, colD) <- scanIdentDashFromIO src pI col
+        hasTrailDot <- if endD < lenI then (== 46) <$> byteAtIO src endD else pure False
+        if not hasTrailDot
+          then do
+            mp <- propertyOfBuf src pI (endD - pI)
+            let tag = case mp of { Just _ => PK_PROPERTY; Nothing => PK_IDENT }
+            w' <- pushTapeTokIO w tag 0 pI (endD - pI) (packLC line col) (packLC line colD)
+            pure (stepTo endD line colD w')
+          else if !(isCapStartBufIO src pI)
+            then do
+              (endN, colN, hasDot) <- scanNamespacedIdentIO src pI col
+              let tag = if hasDot then PK_DOT_IDENT else PK_IDENT
+              w' <- pushTapeTokIO w tag 0 pI (endN - pI) (packLC line col) (packLC line colN)
+              pure (stepTo endN line colN w')
+            else pure (PkgStop (NoRuleApply line col))
+    else if b == 44 || b == 46
+      then do
+        w' <- pushTapeTokIO w (if b == 44 then PK_SEP else PK_DOT) 0 pI 1 (packLC line col) (packLC line (col + 1))
+        pure (stepTo (pI + 1) line (col + 1) w')
+    else if b == 60 || b == 61 || b == 62
+      then do
+        isEq <- if pI + 1 < lenI then (== 61) <$> byteAtIO src (pI + 1) else pure False
+        let n : Int = if isEq then 2 else 1
+            tag = if b == 60 then (if isEq then PK_LTE else PK_LT)
+                  else if b == 61 then (if isEq then PK_EQOP else PK_EQUALS)
+                  else (if isEq then PK_GTE else PK_GT)
+        w' <- pushTapeTokIO w tag 0 pI n (packLC line col) (packLC line (col + n))
+        pure (stepTo (pI + n) line (col + n) w')
+    else if b == 38
+      then do
+        isAnd <- if pI + 1 < lenI then (== 38) <$> byteAtIO src (pI + 1) else pure False
+        if isAnd
+          then do
+            w' <- pushTapeTokIO w PK_ANDOP 0 pI 2 (packLC line col) (packLC line (col + 2))
+            pure (stepTo (pI + 2) line (col + 2) w')
+          else pure (PkgStop (NoRuleApply line col))
+    else if b == 34
+      then case !(swarScanPlainStringIO src pI line col 0) of
+        Just (MkScanPos endP endL endC) =>
+          if endP >= pI + 2
+            then do
+              w' <- pushTapeTokIO w PK_STRING 0 (pI + 1) ((endP - pI) - 2) (packLC line col) (packLC endL endC)
+              pure (stepTo endP endL endC w')
+            else pure (PkgStop (NoRuleApply line col))
+        Nothing => pure (PkgStop (NoRuleApply line col))
+    else if isAsciiDigit b
+      then do
+        endP <- swarScanDigitsIO src pI
+        let endC = col + (endP - pI)
+        w' <- pushTapeTokIO w PK_INT 0 pI (endP - pI) (packLC line col) (packLC line endC)
+        pure (stepTo endP line endC w')
+    else pure (PkgStop (NoRuleApply line col))
 
 total
 lexPkgBufIO : SourceBuf -> IO (Either StopReason TokenTape)
-lexPkgBufIO src = do
-  let len = sourceLen src
-      initCap = max 16 (prim__shr_Int len 2)
-  Just w0 <- newTapeWriter initCap
-    | Nothing => pure (Left (NoRuleApply 0 0))
-  go pkgRamp22 len (MkPkgLexSt 0 0 0 w0)
-  where
-    total
-    leaf : PkgFuel -> Int -> PkgLexSt -> IO (Either (Either StopReason TokenTape) PkgLexSt)
-    leaf PFZ _ st = pure (Right st)
-    leaf (PFS k) len (MkPkgLexSt p line col w) =
-      if p >= len then do
-        tape <- freezeTapeWriter w src (packLC line col)
-        pure (Left (Right tape))
-      else do
-        b <- byteAtIO src p
-        isNbsp <- if b == 0xC2 then isUtf8NbspIO src p b else pure False
-        if isAsciiSpace b || isNbsp
-          then do
-            MkScanPos nxt l' c' <- swarSkipSpacesIO src p line col 0 True
-            leaf k len (MkPkgLexSt nxt l' c' w)
-          else if b == 45
-            then if p + 1 < len
-              then do
-                b1 <- byteAtIO src (p + 1)
-                if b1 == 45
-                  then do
-                    extra <- swarCountByteIO src (p + 2) 45
-                    let dashEnd = p + 2 + extra
-                    isClose <- if dashEnd < len then (== 125) <$> byteAtIO src dashEnd else pure False
-                    if isClose
-                      then pure (Left (Left (NoRuleApply line col)))
-                      else do
-                        (eolP, eolC) <- swarScanToEolIO src dashEnd (col + (dashEnd - p))
-                        leaf k len (MkPkgLexSt eolP line eolC w)
-                  else if isAsciiDigit b1
-                    then do
-                      endP <- swarScanDigitsIO src (p + 1)
-                      let endC = col + (endP - p)
-                      w' <- pushTapeTokIO w PK_INT 0 p (endP - p) (packLC line col) (packLC line endC)
-                      leaf k len (MkPkgLexSt endP line endC w')
-                    else pure (Left (Left (NoRuleApply line col)))
-              else pure (Left (Left (NoRuleApply line col)))
-          else if b == 123
-            then do
-              isOpen <- if p + 1 < len then (== 45) <$> byteAtIO src (p + 1) else pure False
-              if isOpen
-                then case !(scanBlockCommentIO src p line col) of
-                  Just (MkScanPos endP endL endC) => leaf k len (MkPkgLexSt endP endL endC w)
-                  Nothing => pure (Left (Left (NoRuleApply line col)))
-                else pure (Left (Left (NoRuleApply line col)))
-          else if !(isIdentStartBufIO src p)
-            then do
-              (endD, colD) <- scanIdentDashFromIO src p col
-              hasTrailDot <- if endD < len then (== 46) <$> byteAtIO src endD else pure False
-              if not hasTrailDot
-                then do
-                  mp <- propertyOfBuf src p (endD - p)
-                  let tag = case mp of { Just _ => PK_PROPERTY; Nothing => PK_IDENT }
-                  w' <- pushTapeTokIO w tag 0 p (endD - p) (packLC line col) (packLC line colD)
-                  leaf k len (MkPkgLexSt endD line colD w')
-                else if !(isCapStartBufIO src p)
-                  then do
-                    (endN, colN, hasDot) <- scanNamespacedIdentIO src p col
-                    let tag = if hasDot then PK_DOT_IDENT else PK_IDENT
-                    w' <- pushTapeTokIO w tag 0 p (endN - p) (packLC line col) (packLC line colN)
-                    leaf k len (MkPkgLexSt endN line colN w')
-                  else pure (Left (Left (NoRuleApply line col)))
-          else if b == 44 || b == 46
-            then do
-              w' <- pushTapeTokIO w (if b == 44 then PK_SEP else PK_DOT) 0 p 1 (packLC line col) (packLC line (col + 1))
-              leaf k len (MkPkgLexSt (p + 1) line (col + 1) w')
-          else if b == 60 || b == 61 || b == 62
-            then do
-              isEq <- if p + 1 < len then (== 61) <$> byteAtIO src (p + 1) else pure False
-              let n : Int = if isEq then 2 else 1
-                  tag = if b == 60 then (if isEq then PK_LTE else PK_LT)
-                        else if b == 61 then (if isEq then PK_EQOP else PK_EQUALS)
-                        else (if isEq then PK_GTE else PK_GT)
-              w' <- pushTapeTokIO w tag 0 p n (packLC line col) (packLC line (col + n))
-              leaf k len (MkPkgLexSt (p + n) line (col + n) w')
-          else if b == 38
-            then do
-              isAnd <- if p + 1 < len then (== 38) <$> byteAtIO src (p + 1) else pure False
-              if isAnd
-                then do
-                  w' <- pushTapeTokIO w PK_ANDOP 0 p 2 (packLC line col) (packLC line (col + 2))
-                  leaf k len (MkPkgLexSt (p + 2) line (col + 2) w')
-                else pure (Left (Left (NoRuleApply line col)))
-          else if b == 34
-            then case !(swarScanPlainStringIO src p line col 0) of
-              Just (MkScanPos endP endL endC) => do
-                w' <- pushTapeTokIO w PK_STRING 0 (p + 1) ((endP - p) - 2) (packLC line col) (packLC endL endC)
-                leaf k len (MkPkgLexSt endP endL endC w')
-              Nothing => pure (Left (Left (NoRuleApply line col)))
-          else if isAsciiDigit b
-            then do
-              endP <- swarScanDigitsIO src p
-              let endC = col + (endP - p)
-              w' <- pushTapeTokIO w PK_INT 0 p (endP - p) (packLC line col) (packLC line endC)
-              leaf k len (MkPkgLexSt endP line endC w')
-          else pure (Left (Left (NoRuleApply line col)))
-
-    total
-    bin : PkgFuel -> Int -> PkgLexSt -> IO (Either (Either StopReason TokenTape) PkgLexSt)
-    bin PFZ len st = leaf pkgFuel256 len st
-    bin (PFS k) len st =
-      case !(bin k len st) of
-        Left done => pure (Left done)
-        Right st1 => bin k len st1
-
-    total
-    go : List PkgFuel -> Int -> PkgLexSt -> IO (Either StopReason TokenTape)
-    go [] _ st = pure (Left (NoRuleApply st.plLine st.plCol))
-    go (f :: fs) len st =
-      case !(bin f len st) of
-        Left done => pure done
-        Right st1 => go fs len st1
+lexPkgBufIO src = runPkgScanner src (scanPkgOne src)
 
 total
 splitDotSliceIO : SourceBuf -> Int -> Int -> IO (List String, String)
-splitDotSliceIO src off len = go pkgRamp22 [<] off off (off + len)
+splitDotSliceIO src off len =
+  if len <= 0
+    then do
+      lastSeg <- sliceUtf8IO src off off
+      pure ([], lastSeg)
+    else
+      let end : Nat = cast (off + len)
+          start : Nat = cast off
+      in case choose (start < S end) of
+           Right _ => do
+             lastSeg <- sliceUtf8IO src off off
+             pure ([], lastSeg)
+           Left stLt =>
+             let 0 stLe : LTE start end = fromLteSucc (ltOpReflectsLT start (S end) stLt)
+             in go end [<] start start stLe (wellFounded (minus end start))
   where
     total
-    leaf : PkgFuel -> SnocList String -> Int -> Int -> Int -> IO (Either (List String, String) (SnocList String, Int, Int))
-    leaf PFZ acc segStart cur _ = pure (Right (acc, segStart, cur))
-    leaf (PFS k) acc segStart cur end =
-      if cur >= end then do
-        lastSeg <- sliceUtf8IO src segStart end
-        pure (Left (acc <>> [], lastSeg))
-      else do
-        b <- byteAtIO src cur
-        if b == 46
-          then do
-            seg <- sliceUtf8IO src segStart cur
-            leaf k (acc :< seg) (cur + 1) (cur + 1) end
-          else leaf k acc segStart (cur + 1) end
-
-    total
-    bin : PkgFuel -> SnocList String -> Int -> Int -> Int -> IO (Either (List String, String) (SnocList String, Int, Int))
-    bin PFZ acc s c e = leaf pkgFuel256 acc s c e
-    bin (PFS k) acc s c e =
-      case !(bin k acc s c e) of
-        Left done => pure (Left done)
-        Right (a1, s1, c1) => bin k a1 s1 c1 e
-
-    total
-    go : List PkgFuel -> SnocList String -> Int -> Int -> Int -> IO (List String, String)
-    go [] acc segStart _ end = do
-      lastSeg <- sliceUtf8IO src segStart end
-      pure (acc <>> [], lastSeg)
-    go (f :: fs) acc segStart cur end =
-      case !(bin f acc segStart cur end) of
-        Left done => pure done
-        Right (a1, s1, c1) => go fs a1 s1 c1 end
+    go : (end : Nat) -> SnocList String -> (segStart, cur : Nat) ->
+         (0 le : LTE cur end) -> (0 acc : Accessible LT (minus end cur)) ->
+         IO (List String, String)
+    go end acc segStart cur le (Access rec) =
+      case choose (cur < end) of
+        Right _ => do
+          lastSeg <- sliceUtf8IO src (cast segStart) (cast end)
+          pure (acc <>> [], lastSeg)
+        Left curLt => do
+          b <- byteAtIO src (cast cur)
+          let 0 moved : LT cur (S cur) = reflexive
+              0 inB   : LTE (S cur) end = ltOpReflectsLT cur end curLt
+              0 dec   : LT (minus end (S cur)) (minus end cur) = shrinkSuffix end cur (S cur) moved inB
+          if b == 46
+            then do
+              seg <- sliceUtf8IO src (cast segStart) (cast cur)
+              go end (acc :< seg) (S cur) (S cur) inB (rec _ dec)
+            else go end acc segStart (S cur) inB (rec _ dec)
 
 PkgState : (0 rem : Nat) -> Type
 PkgState rem = DirectState () rem

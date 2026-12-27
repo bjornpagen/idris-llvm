@@ -127,10 +127,7 @@ class MetalSession {
       std::span<const ResolvedScalarArg>, MTLSize requestedGrid, MTLSize requestedBlock) const;
 #endif
 
-  uint64_t physicalBufferCount() const;
   uint64_t cachedPipelineCount() const;
-  uint64_t totalAllocatedBytes() const;
-  uint64_t allocatedBytesForRole(BufferRole role) const;
   std::optional<PipelineInfo> pipelineInfo(KernelIdx kernel_idx) const;
 
  private:

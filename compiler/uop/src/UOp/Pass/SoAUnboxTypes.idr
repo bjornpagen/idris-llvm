@@ -146,6 +146,66 @@ public export
 stepFlatField : (base : Nat) -> (fidx : Nat) -> FlatTree -> Maybe FlatProjResult
 stepFlatField base fidx ft = projectFieldPath base [fidx] ft
 
+-- HQ 07:23 UTC: Indexed typed field paths, finite suffix table, and exact zip
+||| Proof-carrying path from a `FlatTree` root to a specific scalar leaf type.
+public export
+data FieldPath : (0 tree : FlatTree) -> (0 leafTy : Ty) -> Type where
+  HereLeaf : {0 ty : Ty} -> (0 ok : isSoAScalarTy ty = True) -> FieldPath (FTLeaf ty ok) ty
+  StepSum  : (sid : Nat) -> (fidx : Nat) -> {0 off : Nat} -> (sub : FlatTree) -> {0 rest : List FlatTree} ->
+             (0 hit : stepFieldList 0 fidx rest = Just (off, sub)) ->
+             FieldPath sub leafTy -> FieldPath (FTSum sid rest) leafTy
+  StepProd : (fidx : Nat) -> {0 off : Nat} -> {0 sub : FlatTree} -> {0 rest : List FlatTree} ->
+             (0 hit : stepFieldList 0 fidx rest = Just (off, sub)) ->
+             FieldPath sub leafTy -> FieldPath (FTProd rest) leafTy
+
+||| Parse a raw `List Nat` path against `ft`, producing an indexed `FieldPath` or rejecting invalid/non-leaf paths.
+public export
+checkFieldPath : (ft : FlatTree) -> (path : List Nat) -> Maybe (ty : Ty ** FieldPath ft ty)
+checkFieldPath (FTLeaf ty ok) [] = Just (ty ** HereLeaf ok)
+checkFieldPath (FTLeaf _ _) (_ :: _) = Nothing
+checkFieldPath (FTSum _ _) [] = Nothing
+checkFieldPath (FTProd _) [] = Nothing
+checkFieldPath (FTSum sid ts) (f :: fs) with (stepFieldList 0 f ts) proof hit
+  _ | Nothing = Nothing
+  _ | Just (_, sub) = map (\(ty ** p) => (ty ** StepSum sid f sub hit p)) (checkFieldPath sub fs)
+checkFieldPath (FTProd ts) (f :: fs) with (stepFieldList 0 f ts) proof hit
+  _ | Nothing = Nothing
+  _ | Just (_, sub) = map (\(ty ** p) => (ty ** StepProd f hit p)) (checkFieldPath sub fs)
+
+||| Extract `(sumId, fieldIdx, resultTy)` steps for `InstField` emission.
+||| Fails closed (`Nothing`) if any step traverses a non-sum `FTProd`.
+public export
+fieldPathSumSteps : {0 t : FlatTree} -> {0 ty : Ty} -> FieldPath t ty -> Maybe (List (Nat, Nat, Ty))
+fieldPathSumSteps (HereLeaf _) = Just []
+fieldPathSumSteps (StepProd _ _ _) = Nothing
+fieldPathSumSteps (StepSum sid fidx sub _ rest) =
+  map (MkPair sid (MkPair fidx (flatTreeTy sub)) ::) (fieldPathSumSteps rest)
+
+||| Finite distinct list of all suffixes of `col.fieldPath` across `ft`.
+public export
+pathSuffixes : List Nat -> List (List Nat)
+pathSuffixes [] = [[]]
+pathSuffixes xs@(_ :: rest) = xs :: pathSuffixes rest
+
+public export
+treePathSuffixes : FlatTree -> List (List Nat)
+treePathSuffixes ft = nub (concatMap (pathSuffixes . (.fieldPath)) (flattenTreeAt 0 ft))
+
+public export
+findSuffixIdx : List (List Nat) -> List Nat -> Maybe Nat
+findSuffixIdx xs q = go 0 xs
+  where
+    go : Nat -> List (List Nat) -> Maybe Nat
+    go _ [] = Nothing
+    go i (y :: ys) = if y == q then Just i else go (S i) ys
+
+||| Length-checked zip that fails closed (`Nothing`) instead of silently dropping elements.
+public export
+zipExact : List a -> List b -> Maybe (List (a, b))
+zipExact [] [] = Just []
+zipExact (x :: xs) (y :: ys) = map ((x, y) ::) (zipExact xs ys)
+zipExact _ _ = Nothing
+
 -- 2. Mechanized Representation Invariants & Soundness Proofs
 
 ||| Every SoA column scalar is unboxed (no heap header / pointer indirection).

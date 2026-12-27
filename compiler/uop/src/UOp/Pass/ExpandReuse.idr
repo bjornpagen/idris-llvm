@@ -7,7 +7,6 @@ import Array.Core
 import Data.Bits
 import Data.Either
 import Data.List.Elem
-import Data.SortedMap.Dependent as DM
 import Data.DPair
 import Data.Nat
 import Data.List
@@ -15,6 +14,7 @@ import Data.List1
 import Data.List.Quantifiers
 import Data.Maybe
 import Data.SortedMap as SM
+import Data.SortedSet as SS
 import Decidable.Equality
 import Concurrent.Parallel
 import Linear.ST
@@ -25,7 +25,6 @@ import UOp.Module
 import UOp.Op
 import UOp.Types
 import UOp.Pass.Layout
-import UOp.Pass.Borrow
 import UOp.Pass.Destination
 import UOp.Pass.InlineGraph
 import UOp.Pass.STTables
@@ -37,19 +36,18 @@ import public UOp.Pass.DropSpec
 
 -- 1. Linear.ST Cloning Helpers
 
-public export popcount64 : Bits64 -> Nat
-popcount64 = cast . countBits64
-
 isSafeFlatStmt : UOpId -> UOpNode -> Bool
 isSafeFlatStmt xId nd = nd.op /= OpReset && not (elem xId nd.src) && null (childRegionsOfNode nd)
 
 collectMidPuresST : EditST s -> RegionId -> List UOpId -> ST s (List UOpNode)
 collectMidPuresST st curR seedIds = do
   nodes <- newSTRef (the (List UOpNode) [])
-  reached <- visitSlice st curR seedIds (\nd => modifySTRef nodes (nd ::))
-  forEachST seedIds (clearBitST reached)
-  ps <- filterListST (testBitST reached . (.nodeId)) !(readSTRef nodes)
+  _ <- visitSlice st curR seedIds (\nd =>
+    whenST (not (elem nd.nodeId seedIds)) (modifySTRef nodes (nd ::)))
+  ps <- readSTRef nodes
   pure (sortBy (\a, b => compare a.nodeId b.nodeId) ps)
+
+-- UnsizedCtors & computeUnsizedCtors live in `UOp.Pass.DropSpec` (publicly re-exported).
 
 noDeadOrCellRefST : LayoutTable -> EditST s -> UOpId -> KnownTag -> List FieldTransfer -> List UOpNode -> ST s Bool
 noDeadOrCellRefST layouts st xId kt absorbed = allListST (allListST live . (.src))
@@ -58,17 +56,16 @@ noDeadOrCellRefST layouts st xId kt absorbed = allListST (allListST live . (.src
     live u = do
       let False = u == xId | True => pure False
       Just (i, ty) <- fieldIdxOfCellST st xId kt u | Nothing => pure True
-      pure (not (isTrackedLayoutTy ty layouts) || isJust (transferred i absorbed))
+      pure (not (isTrackedLayoutTy ty layouts) ||
+            maybe False (\t => t.projectionId == u) (transferred i absorbed))
 
-allocNodeIdsST : List UOpNode -> STMap UOpId s UOpId -> EditST s -> ST s ()
-allocNodeIdsST ns mp st = forEachST ns (\nd => do nid <- freshNodeIdST st; insertNatMap mp nd.nodeId nid)
 cloneFlatSliceST : RegionId -> List UOpNode -> List (UOpId, UOpId) -> EditST s -> ST s (STMap UOpId s UOpId)
 cloneFlatSliceST dstR nodes initPairs st = do
-  nCap <- nodeBoundST st; nMap <- fromListNatMap nCap initPairs; allocNodeIdsST nodes nMap st
+  nMap <- fromListNatMap !(nodeBoundST st) initPairs
+  forEachST nodes (numberValueST st.arena.nextNode nMap . (.nodeId))
   forEachST nodes (\nd => do
     nid <- lookupNatMapOr nMap nd.nodeId nd.nodeId
-    ss <- remapSrcM (\u => lookupNatMapOr nMap u u) nd.src
-    putNodeST st (relabelNode nid dstR nd ss))
+    putNodeST st (relabelNode nid dstR nd !(remapIdsST nMap nd.src)))
   pure nMap
 
 -- 2. Mode 1 (Same-Region) & Mode 2 (Cross-Region Switch Subtree) Expansion
@@ -143,13 +140,13 @@ findCellST stage layouts st nCap rCap rn = go [] rn.stmts
       let valid : UOpId -> ST s Bool
           valid u = do
             Just n <- nodeAtST st u | Nothing => pure False
-            True <- testBitST inside n.home | False => pure False
+            True <- memberVisited inside n.home | False => pure False
             pure (case (n.instr, n.src) of
               (InstReuse _ _ _, t :: _) => t == resetId
               (InstDrop DropMaybeToken, [t]) => t == resetId
               _ => False)
       True <- allListST valid !(usersOfST st resetId) | False => pure Nothing
-      True <- noEscapeST st nCap midIds ps pre (\n => ifST (n.nodeId == rn.term) (pure True) (testBitST inside n.home))
+      True <- noEscapeST st nCap midIds ps pre (\n => ifST (n.nodeId == rn.term) (pure True) (memberVisited inside n.home))
         | False => pure Nothing
       True <- noDeadOrCellRefST layouts st xId kt absGrps (term :: nodes ++ ps ++ children) | False => pure Nothing
       let slice = Cloned midIds (ps ++ nodes ++ (term :: children)) (midIds ++ map (.nodeId) ps ++ map (.nodeId) children)
@@ -206,8 +203,9 @@ cloneSubtreeArmST isHot resetId kt rn armR (Cloned midIds nodes _) descRgns tokH
   rMap <- fromListNatMap rCap [(curR, armR)]; forEachST descRgns (\r => do nr <- freshRgnIdST st; insertNatMap rMap r.rgnId nr)
   let skipCold : UOpNode -> Bool; skipCold n = not isHot && n.instr == InstDrop DropMaybeToken && n.src == [resetId]
       keptNodes = if isHot then nodes else filter (not . skipCold) nodes
-  nMap <- fromListNatMap nCap (if isHot then [(resetId, tokHot)] else []); allocNodeIdsST keptNodes nMap st
-  forEachST descRgns (\r => forEachST r.args (\a => do u <- freshNodeIdST st; insertNatMap nMap a.argId u))
+  nMap <- fromListNatMap nCap (if isHot then [(resetId, tokHot)] else [])
+  forEachST keptNodes (numberValueST st.arena.nextNode nMap . (.nodeId))
+  forEachST descRgns (\r => forEachST r.args (numberValueST st.arena.nextNode nMap . argId))
   forEachST keptNodes (\nd => do
     nid <- lookupNatMapOr nMap nd.nodeId nd.nodeId; hm <- lookupNatMapOr rMap nd.home nd.home
     let copyNode = do ss <- remapSrcM (\u => lookupNatMapOr nMap u u) nd.src
@@ -226,13 +224,10 @@ cloneSubtreeArmST isHot resetId kt rn armR (Cloned midIds nodes _) descRgns tokH
   mids' <- remapIdsST nMap midIds; tm' <- lookupNatMapOr nMap rn.term rn.term
   putRgnST st (MkRegionNode armR (Just curR) RgnSwitchArm [] [] (pfxStmts ++ mids') tm')
   forEachST descRgns (\r => do
-    nr <- lookupNatMapOr rMap r.rgnId r.rgnId; par <- maybe (pure armR) (\p => lookupNatMapOr rMap p p) r.parent
-    args <- mapListST (\a => do u <- lookupNatMapOr nMap a.argId a.argId; pure ({argId := u} a)) r.args
-    rtm' <- lookupNatMapOr nMap r.term r.term
     ids <- if isHot then pure r.stmts else filterListST (map (not . maybe False skipCold) . nodeAtST st) r.stmts
-    ss' <- remapIdsST nMap ids
-    decls <- mapListST (\(i, child) => do c <- lookupNatMapOr rMap child child; pure (i, c)) (retainBindings r ids).decls
-    putRgnST st (MkRegionNode nr (Just par) r.kind args decls ss' rtm'))
+    let trimmed = retainBindings r ids
+    Right mv <- relocateRegionST nMap rMap ({ parent := Just (fromMaybe curR r.parent) } trimmed) | Left _ => pure ()
+    putRgnST st mv)
 
 applyCellST : LayoutTable -> EditST s -> RegionNode -> CellPlan -> ST s ()
 applyCellST layouts st rn (PlanSameRegion resetId reuseId xId kt pre (Cloned midIds nodes old)
@@ -319,11 +314,21 @@ splitCellsST layouts st stage n = visit emptyBound (S n) False
       applyCellST layouts st rn p
       visit at k True
 
+-- Count ReleaseFields resets and DropFull drops in one pass over `f.nodes`.
+countCellOps : List UOpNode -> (Nat, Nat)
+countCellOps [] = (0, 0)
+countCellOps (n :: ns) =
+  let (r, d) = countCellOps ns in
+  case n.instr of
+    InstReset ReleaseFields => (S r, d)
+    InstDrop DropFull       => (r, S d)
+    _                       => (r, d)
+
 -- Both stages own the same arena. Only expansion invalidates the initial
 -- drop count, and rebuilding the graph between them would lose the index.
-editCells : LayoutTable -> (f : FnGraph) -> (counts : Census) -> (0 current : measureBody f = counts) ->
-            Maybe (List UOpNode, List RegionNode)
-editCells layouts f (Counts resets drops _ _) _ =
+editCells : LayoutTable -> FnGraph -> Maybe (List UOpNode, List RegionNode)
+editCells layouts f =
+  let (resets, drops) = countCellOps f.nodes in
   if (drops == 0 && resets == 0) || isNil f.regions then Nothing else runST (\s => do
     st <- initEditST {s} f
     expanded <- splitCellsST layouts st ExpandResets resets
@@ -373,29 +378,26 @@ NoShallow f = filter Destination.takesFields f.nodes = []
 -- Only edited or unlicensed rows enter the residual. Both accumulators
 -- preserve source order. The continuation records that fact at zero cost.
 commit : {0 source : List FnGraph} ->
-         LayoutTable -> (graphs : List FnGraph) -> (batch : List Census) ->
-         (0 exact : map DropSpec.measureBody graphs = batch) ->
+         LayoutTable -> (graphs : List FnGraph) ->
          (out, todo : List FnGraph) ->
          (0 resume : (xs, ys : List FnGraph) -> BodyEdits NoShallow graphs xs ys ->
                      BodyEdits NoShallow source (reverseOnto xs out) (reverseOnto ys todo)) ->
          Either VerifyError (BodyRevision NoShallow source)
-commit _ [] [] _ out todo resume =
+commit _ [] out todo resume =
   Right (Revised (reverseOnto [] out) (reverseOnto [] todo) (resume [] [] Unedited))
-commit _ [] (_ :: _) Refl _ _ _ impossible
-commit _ (_ :: _) [] Refl _ _ _ impossible
-commit layouts (f :: fs) (c :: cs) exact out todo resume
-    with (editCells layouts f c (fst (consInjective exact)))
-  _ | Nothing = case c of
-    Counts _ _ Z Z =>
-      commit layouts fs cs (snd (consInjective exact)) (f :: out) todo
+commit layouts (f :: fs) out todo resume with (editCells layouts f)
+  _ | Nothing with ((pendingChecks f).shallowResets) proof sr
+    _ | [] =
+      commit layouts fs (f :: out) todo
         (\xs, ys, rest => resume (f :: xs) ys
-          (RetainedBody (noTransfers f (fst (consInjective exact))) rest))
-    _ => commit layouts fs cs (snd (consInjective exact)) (f :: out) (f :: todo)
-           (\xs, ys, rest => resume (f :: xs) (f :: ys) (ReplacedBody Refl rest))
+          (RetainedBody (trans (pendingChecks f).exactResets sr) rest))
+    _ | (_ :: _) =
+      commit layouts fs (f :: out) (f :: todo)
+        (\xs, ys, rest => resume (f :: xs) (f :: ys) (ReplacedBody Refl rest))
   _ | Just (ns, rs) = case newBody f ns rs of
     Left err => Left (ErrInFunction f.fnName err)
     Right (Element g same) =>
-      commit layouts fs cs (snd (consInjective exact)) (g :: out) (g :: todo)
+      commit layouts fs (g :: out) (g :: todo)
         (\xs, ys, rest => resume (g :: xs) (g :: ys) (ReplacedBody same rest))
 
 -- 3. Hot-Path Quantitative Analyzer & Specialized Perceus Ownership Verifier
@@ -441,13 +443,17 @@ measureReuseMetrics fg = runST (\s => do
       forEachST (switchEntries arms defR) (\(r, fact) => whenST (branchFact x fact == Unpack x)
         (do _ <- pushSTVec rootsVec r; pure ()))
     _ => pure ())
-  hotRoots <- toListSTVec rootsVec; hotRgns <- collectSubtreeRgnsST fg.regions rCap hotRoots; hDups <- newSTRef {s} (the Nat 0); hDrops <- newSTRef {s} (the Nat 0)
+  hotRoots <- toListSTVec rootsVec
+  cTbl <- buildChildRgnTblST False fg.regions
+  hotRgns <- newSTBitSet rCap
+  forEachST hotRoots (\hr => collectSubtreeRegionsST rCap cTbl hr >>= \rs => forEachST rs (setBitST hotRgns))
+  hDups <- newSTRef {s} (the Nat 0); hDrops <- newSTRef {s} (the Nat 0)
   forEachST fg.nodes (\n => do inH <- testBitST hotRgns n.home; whenST inH (ifST (n.op == OpDup) (modifySTRef hDups S) (whenST (n.op == OpDrop) (modifySTRef hDrops S))))
   hd <- readSTRef hDups; hdr <- readSTRef hDrops
   let uses = mapMaybe reuse fg.nodes
       held = count (needsToken . fst) uses
       same = map snd (filter (keepsTag . fst) uses)
-      maxM = foldl (\m, p => max m (popcount64 (reuseMask (fst p)))) Z uses
+      maxM = foldl (\m, p => max m (cast (countBits64 (reuseMask (fst p))))) Z uses
       minW = case same of [] => Z; (r0 :: rs) => foldl min r0 rs
   pure (MkReuseMetrics (cnt (\n => n.op == OpDup)) (cnt (\n => n.op == OpDrop))
     (cnt (\n => n.instr == InstReset ReleaseFields)) (minus (length uses) held)
@@ -457,7 +463,7 @@ measureReuseMetrics fg = runST (\s => do
     cnt : (UOpNode -> Bool) -> Nat; cnt p = length (filter p fg.nodes)
     reuse : UOpNode -> Maybe (ReusePlan, Nat)
     reuse n = case (n.instr, n.src) of
-      (InstReuse _ _ plan, _ :: fs) => Just (plan, minus (length fs) (popcount64 (reuseMask plan)))
+      (InstReuse _ _ plan, _ :: fs) => Just (plan, minus (length fs) (cast (countBits64 (reuseMask plan))))
       _ => Nothing
 
 public export
@@ -489,12 +495,12 @@ afterFirst : Credit -> Maybe Credit
 afterFirst (Copies (S k)) = Just (Copies k)
 afterFirst _ = Nothing
 
-record Change (0 available : Credit) (0 paid : Credit) where
+record CreditChange (0 available : Credit) (0 paid : Credit) where
   constructor Remainder
   left : Maybe Credit
   0 exact : positive available = positive paid + quantity left
 
-withdraw : (available, paid : Credit) -> Maybe (Change available paid)
+withdraw : (available, paid : Credit) -> Maybe (CreditChange available paid)
 withdraw (NonNullToken s c) (NonNullToken t d) =
   if s == t && c == d then Just (Remainder Nothing Refl) else Nothing
 withdraw (Copies _) (NonNullToken _ _) = Nothing
@@ -504,7 +510,7 @@ withdraw (Copies Z) (Copies Z) = Just (Remainder Nothing Refl)
 withdraw available@(Copies (S k)) (Copies Z) = Just (Remainder (afterFirst available) Refl)
 withdraw (Copies n) (Copies (S k)) =
   let rest = case minus n (S k) of Z => Nothing; S j => Just (Copies j)
-  in case decEq (S n) (S (S k) + quantity rest) of
+  in case decNat (S n) (S (S k) + quantity rest) of
     Yes exact => Just (Remainder rest exact)
     No _ => Nothing
 
@@ -526,7 +532,7 @@ debitRest (Just k) = map (.left) (withdraw k k)
 
 0 copiesPaid : (n : Nat) -> debitRest (Just (Copies n)) = Just Nothing
 copiesPaid Z = Refl
-copiesPaid (S n) with (decEq (S (S n)) (S (S n) + 0)) proof decision
+copiesPaid (S n) with (decNat (S (S n)) (S (S n) + 0)) proof decision
   _ | Yes eq = rewrite sym (minusZeroN n) in rewrite decision in Refl
   _ | No contra = void (contra (sym (plusZeroRightNeutral _)))
 
@@ -640,64 +646,23 @@ noFrameRights = FrameRules SM.empty [] SM.empty SM.empty noOrigins
 
 -- A live credit stops the search at this value. An uncounted view
 -- instead depends on every possible backing value, including both
--- alternatives of a select. Missing or spent sources have no proof.
+-- alternatives of a select. Missing, cyclic, or spent sources fail closed.
 data Backing = Pinned | Spent | Through UOpId (List UOpId)
 
-data Readable : (0 source : UOpId -> Backing) -> UOpId -> Type where
-  Held : (0 ok : source u = Pinned) -> Readable source u
-  Loan : (0 via : source u = Through v vs) ->
-         (0 roots : All (Readable source) (v :: vs)) -> Readable source u
-
--- Evidence is tied to the exact credit query, so an invalidating
--- ownership operation cannot reuse the previous walk.
-record ReadProof (0 source : UOpId -> Backing) (0 u : UOpId) where
-  constructor Proven
-  0 evidence : Readable source u
-
-record CheckedReads (0 source : UOpId -> Backing) (0 us : List UOpId) where
-  constructor ReadOK
-  seen : DM.SortedDMap UOpId (\u => ReadProof source u)
-  0 readable : All (Readable source) us
-
--- A credited projection terminates the path. Otherwise *any* parent
--- can be the actual backing, including the unselected arm of a Where.
-data PathTo : (0 source : UOpId -> Backing) -> UOpId -> UOpId -> Type where
-  ThisValue : PathTo source u u
-  ViaParent : source u = Through v vs -> Elem p (v :: vs) ->
-              PathTo source p x -> PathTo source u x
-
-0 noDanglingRead : CheckedReads source us -> Elem u us ->
-                   PathTo source u x -> source x = Spent -> Void
-noDanglingRead reads atUse path dead = follow (indexAll atUse reads.readable) path dead
-  where
-    follow : Readable source a -> PathTo source a b -> source b = Spent -> Void
-    follow (Held ok) ThisValue gone = case trans (sym ok) gone of Refl impossible
-    follow (Loan via _) ThisValue gone = case trans (sym via) gone of Refl impossible
-    follow (Held ok) (ViaParent via _ _) _ = case trans (sym ok) via of Refl impossible
-    follow (Loan first roots) (ViaParent via atParent next) gone =
-      case trans (sym first) via of Refl => follow (indexAll atParent roots) next gone
-
--- A simple projection path contains at most one occurrence of each
--- definition. Only proofs with all parents discharged enter the memo.
-checkReads : Nat -> (source : UOpId -> Backing) ->
-             DM.SortedDMap UOpId (\u => ReadProof source u) -> (us : List UOpId) ->
-             Either OwnershipError (CheckedReads source us)
-checkReads _ _ seen [] = Right (ReadOK seen [])
-checkReads path source seen (u :: us) with (source u) proof origin
-  _ | Spent = Left (ErrUseAfterConsume u)
-  _ | Pinned = do
-    ReadOK done rest <- checkReads path source seen us
-    Right (ReadOK done (Held origin :: rest))
-  _ | Through v vs = case DM.lookupPrecise u seen of
-    Just (Proven known) => do
-      ReadOK done rest <- checkReads path source seen us
-      Right (ReadOK done (known :: rest))
-    Nothing => case path of
+checkReads : Nat -> (UOpId -> Backing) -> SS.SortedSet UOpId -> SS.SortedSet UOpId ->
+             List UOpId -> Either OwnershipError (SS.SortedSet UOpId)
+checkReads _ _ _ verified [] = Right verified
+checkReads fuel source visiting verified (u :: us) =
+  if SS.contains u verified then checkReads fuel source visiting verified us
+  else if SS.contains u visiting then Left (ErrUseAfterConsume u)
+  else case source u of
+    Spent => Left (ErrUseAfterConsume u)
+    Pinned => checkReads fuel source visiting (SS.insert u verified) us
+    Through v vs => case fuel of
       Z => Left (ErrUseAfterConsume u)
       S shorter => do
-        ReadOK parents roots <- checkReads shorter source seen (v :: vs)
-        ReadOK done rest <- checkReads path source (DM.insert u (Proven (Loan origin roots)) parents) us
-        Right (ReadOK done (Loan origin roots :: rest))
+        done <- checkReads shorter source (SS.insert u visiting) verified (v :: vs)
+        checkReads fuel source visiting (SS.insert u done) us
 
 -- A single sparse-ID table owns each definition and its read obligation.
 -- Both projections are built from the same binder, including frame loans.
@@ -740,7 +705,7 @@ backingAt values credit u = case denseLookup u values.slots of
 
 readValues : Values -> (UOpId -> Bool) -> List UOpId -> Either OwnershipError ()
 readValues values credit us =
-  map (const ()) (checkReads values.depth (backingAt values credit) DM.empty us)
+  map (const ()) (checkReads values.depth (backingAt values credit) SS.empty SS.empty us)
 
 -- Only the original function, without local credits or restored grants,
 -- can establish that a spill is pinned across suspension.
@@ -824,45 +789,16 @@ callModes l u fn = case lookupCallee fn l.signatures of
   Just sig => Right (BySignature sig.params)
   Nothing => Left (ErrUnverifiedCredit u (CFUnknownCallee fn))
 
--- The comparison is on machine IDs. Its successful result identifies
--- the entire logical key, even when the layout reordered the fields.
-0 sameSlot : (found : Maybe SlotKey) -> (key : SlotKey) ->
-             (found == Just key) = True -> found = Just key
-sameSlot Nothing _ eq = absurd eq
-sameSlot (Just (a,b,c,d)) (w,x,y,z) eq with (a == w) proof aw
-  _ | False = absurd eq
-  _ | True with (b == x) proof bx
-    _ | False = absurd eq
-    _ | True with (c == y) proof cy
-      _ | False = absurd eq
-      _ | True = cong Just (cong2 MkPair (ordinalInjective (equalNatSound a.ordinal w.ordinal aw))
-           (cong2 MkPair (equalNatSound b x bx)
-           (cong2 MkPair (equalNatSound c y cy) (equalNatSound d z eq))))
-
 -- There is exactly one transition for each tracked slot in physical
 -- order. Neither a missing name nor an extra credit can finish the row.
-data Granted : Ledger -> UOpId -> Nat -> Nat -> List FieldSlot ->
-               List UOpId -> Balance -> Balance -> Type where
-  Settled : Granted l x s c [] [] b b
-  Named : {0 f : FieldSlot} ->
-          (0 key : slot l v = Just (x,s,c,f.logicalIdx)) ->
-          (0 rest : Granted l x s c fs vs (grant v b) outgoing) ->
-          Granted l x s c (f :: fs) (v :: vs) b outgoing
-
-handoff : (l : Ledger) -> UOpId -> (cell : UOpId) -> (sid, cid : Nat) ->
-          (planSlots : List FieldSlot) -> (witnessIds : List UOpId) -> (initial : Balance) ->
-          Own (Subset Balance (Granted l cell sid cid planSlots witnessIds initial))
-handoff l u cell sid cid planSlots witnessIds initial = give planSlots witnessIds initial id
-  where
-    give : (fs : List FieldSlot) -> (vs : List UOpId) -> (b : Balance) ->
-           (0 done : {0 z : Balance} -> Granted l cell sid cid fs vs b z ->
-                     Granted l cell sid cid planSlots witnessIds initial z) ->
-           Own (Subset Balance (Granted l cell sid cid planSlots witnessIds initial))
-    give [] [] b done = Right (Element b (done Settled))
-    give (f :: fs) (v :: vs) b done with (slot l v == Just (cell,sid,cid,f.logicalIdx)) proof eq
-      _ | True = give fs vs (grant v b) (\rest => done (Named (sameSlot _ _ eq) rest))
-      _ | False = Left (ErrUnverifiedCredit v CFUnpackSlotMismatch)
-    give _ _ _ _ = Left (ErrUnverifiedCredit u CFUnpackFieldCount)
+handoff : Ledger -> UOpId -> UOpId -> Nat -> Nat ->
+          List FieldSlot -> List UOpId -> Balance -> Own Balance
+handoff _ _ _ _ _ [] [] b = Right b
+handoff l u cell sid cid (f :: fs) (v :: vs) b =
+  if slot l v == Just (cell, sid, cid, f.logicalIdx)
+    then handoff l u cell sid cid fs vs (grant v b)
+    else Left (ErrUnverifiedCredit v CFUnpackSlotMismatch)
+handoff _ u _ _ _ _ _ _ = Left (ErrUnverifiedCredit u CFUnpackFieldCount)
 
 -- Each transferred field is an actual use before retirement. Charge
 -- the parent once, then credit exactly the ordered list of witnesses.
@@ -874,9 +810,8 @@ reset l u (TakeFields sid cid) b cell fields = do
   Just kt <- pure (SM.lookup u l.known) | Nothing => Left (ErrShallowResetUnknownTag u cell)
   True <- pure (sid == kt.sumId && cid == kt.ctorId) | False => Left (ErrShallowResetUnknownTag u cell)
   spent <- debit l b cell
-  Element final _ <- handoff l u cell sid cid (transferSlots l.creditLayouts kt) fields
-                             (deposit (NonNullToken sid cid) u spent)
-  Right final
+  handoff l u cell sid cid (transferSlots l.creditLayouts kt) fields
+          (deposit (NonNullToken sid cid) u spent)
 
 -- A skipped write must name the very same field of the cell consumed
 -- by this reset. After a suspension both ends are compared in the
@@ -969,8 +904,13 @@ charge l before n = do
           (DropUnshare, [v]) =>
             if st.fact == Unshare v then debit l stable v
             else Left (if st.fact == Unpack v then ErrUnshareOnKnownUnique u v else ErrUnshareNotShared u v)
-          (DropFull, [v]) => debit l stable v
-          (DropUniqueDeep, [v]) => debit l stable v
+          (DropFull, [v]) =>
+            case map defTy (definedAt l v) of
+              Just TReuseTok => Left (ErrUnverifiedCredit u (CFInvalidStmt OpDrop))
+              _ => debit l stable v
+          (DropUniqueDeep, [v]) =>
+            if st.fact == Unpack v then debit l stable v
+            else Left (ErrUnshareNotShared u v)
           (DropMaybeToken, [v]) => debit l stable v
           _ => Left (ErrUnverifiedCredit u (CFInvalidStmt OpDrop))
         InstIsUnique => case n.src of
@@ -985,6 +925,17 @@ charge l before n = do
                  (Left (ErrReuseKnownNonNullBadTok u t))
             _ <- when (keepsTag plan && SM.lookup t st.owned /= Just (NonNullToken sid cid))
                  (Left (ErrUnverifiedCredit u CFReuseTagMismatch))
+            _ <- case SM.lookup t st.owned of
+                   Just (NonNullToken tokSid tokCid) =>
+                     let okSize = do
+                           siTok <- findSum tokSid l.creditLayouts
+                           tokB  <- cellBytes siTok tokCid
+                           siDst <- findSum sid l.creditLayouts
+                           dstB  <- cellBytes siDst cid
+                           pure (tokB == dstB)
+                     in if okSize == Just True then Right ()
+                        else Left (ErrUnverifiedCredit u CFReuseTagMismatch)
+                   _ => Right ()
             _ <- unless (unchanged l t sid cid (reuseMask plan) (reuseHoleMask plan) fs)
                    (Left (ErrUnverifiedCredit u CFReuseMaskUnchanged))
             produce <$> foldlM (debit l) stable n.src
@@ -1085,7 +1036,9 @@ walk observe l depth headers rid entry seen = do
                 | Nothing => Left (ErrBranchOwnershipMismatch dest t.src [])
               after <- transfer l end (ByArguments target.args) t
               walk observe l less more dest after next
-            (InstCrash _ _, _) => Right next
+            (InstCrash _ _, _) => do
+              _ <- finish rid end
+              Right next
             _ => Left (ErrUnverifiedCredit t.nodeId CFInvalidTerminator)
   where
     move : Balance -> (UOpId, Credit) -> Own Balance
@@ -1151,9 +1104,10 @@ verifyTransfers l = traverse_ incoming
         Just sig => transfer n (BySignature sig.params)
       _ => Right ()
 
-checkBalance : Observe history -> history -> FrameRights -> LayoutTable ->
-               SM.SortedMap UOpId KnownTag -> Callees ->
-               (fg : FnGraph) -> Destinations fg -> Own history
+checkBalance : {0 roots : List1 FnId} -> {0 lifted : Maybe Handoff} ->
+               Observe history -> history -> FrameRights -> (layouts : LayoutTable) ->
+               SM.SortedMap UOpId KnownTag -> (sigs : Callees) ->
+               (fg : FnGraph) -> Destinations layouts roots sigs lifted fg -> Own history
 checkBalance observe initial rights layouts known sigs fg ok = do
   let ledger = Accounts (valuesAt rights layouts fg) (denseFromKeyed (.rgnId) fg.regions)
                         layouts (anchored ok) known sigs rights
@@ -1167,24 +1121,27 @@ audit _ _ () = ()
 remember : Observe Sites
 remember u paid sites = SM.insert u (paid :: fromMaybe [] (SM.lookup u sites)) sites
 
-expanded : Observe history -> history -> FrameRights -> LayoutTable -> Callees ->
-           (fg : FnGraph) -> PendingChecks fg -> Destinations fg -> Own history
+expanded : {0 roots : List1 FnId} -> {0 lifted : Maybe Handoff} ->
+           Observe history -> history -> FrameRights -> (layouts : LayoutTable) -> (sigs : Callees) ->
+           (fg : FnGraph) -> PendingChecks fg -> Destinations layouts roots sigs lifted fg -> Own history
 expanded observe initial rights layouts sigs fg facts =
   checkBalance observe initial rights layouts (resetTags rights.origins layouts fg facts) sigs fg
 
 -- The post-tail walk is the only consumer of suspended balances. The
--- graph, the layout, and the successful walk are erased indices.
+-- graph, the layout, the exact Callees environment, and the successful walk are erased indices.
 export
-data CallCredits : (0 table : LayoutTable) -> (0 g : FnGraph) -> Type where
-  Discharged : {0 sigs : Callees} -> {0 facts : PendingChecks g} -> {0 dest : Destinations g} ->
+data CallCredits : (0 table : LayoutTable) -> (0 sigs : Callees) -> (0 g : FnGraph) -> Type where
+  Discharged : {0 roots : List1 FnId} -> {0 facts : PendingChecks g} ->
+               {0 dest : Destinations table roots sigs Nothing g} ->
                (0 exact : expanded ExpandReuse.audit () ExpandReuse.noFrameRights table sigs g facts dest = Right ()) ->
-               CallCredits table g
-  Saved : {0 sigs : Callees} -> {0 facts : PendingChecks g} -> {0 dest : Destinations g} -> (sites : Sites) ->
+               CallCredits table sigs g
+  Saved : {0 roots : List1 FnId} -> {0 facts : PendingChecks g} ->
+          {0 dest : Destinations table roots sigs Nothing g} -> (sites : Sites) ->
           (0 exact : expanded ExpandReuse.remember SM.empty ExpandReuse.noFrameRights table sigs g facts dest = Right sites) ->
-          CallCredits table g
+          CallCredits table sigs g
 
 export
-remainingAmount : CallCredits table g -> UOpId -> UOpId -> Either OwnershipError (Maybe Credit)
+remainingAmount : CallCredits table sigs g -> UOpId -> UOpId -> Either OwnershipError (Maybe Credit)
 remainingAmount (Discharged _) site _ = Left (ErrUnverifiedCredit site CFMissingSuspension)
 remainingAmount (Saved sites _) site u = do
   Just (b :: bs) <- pure (SM.lookup site sites)
@@ -1202,105 +1159,79 @@ remainingAmount (Saved sites _) site u = do
                else Left (ErrUnverifiedCredit site (CFPathDependentCapture u))
 
 export
-remainingCredit : CallCredits table g -> UOpId -> UOpId -> Either OwnershipError Nat
+remainingCredit : CallCredits table sigs g -> UOpId -> UOpId -> Either OwnershipError Nat
 remainingCredit cs site u = quantity <$> remainingAmount cs site u
 
-0 paidBody : (g : FnGraph ** CallCredits table g) -> FnGraph
+0 paidBody : (g : FnGraph ** CallCredits table sigs g) -> FnGraph
 paidBody (g ** _) = g
 
 -- The actual table consumed by the splitter. Its erased projection is
 -- exactly the admitted source order, including acyclic members.
 export
-data Counted : (0 table : LayoutTable) -> (0 m : UIRModule) -> Type where
-  CheckedCalls : (groups : List (List FnId)) -> (rows : List (g : FnGraph ** CallCredits table g)) ->
-                 (0 exact : map ExpandReuse.paidBody rows = m.fns) -> Counted table m
+data Counted : (0 table : LayoutTable) -> (0 sigs : Callees) -> (0 m : UIRModule) -> Type where
+  CheckedCalls : (groups : List (List FnId)) -> (rows : List (g : FnGraph ** CallCredits table sigs g)) ->
+                 (0 exact : map ExpandReuse.paidBody rows = m.fns) -> Counted table sigs m
 
 export
-countedRows : Counted table m -> List (g : FnGraph ** CallCredits table g)
+countedRows : Counted table sigs m -> List (g : FnGraph ** CallCredits table sigs g)
 countedRows (CheckedCalls _ rows _) = rows
 
 export
-frameGroups : Counted table m -> List (List FnId)
+frameGroups : Counted table sigs m -> List (List FnId)
 frameGroups (CheckedCalls groups _ _) = groups
 
 -- Before reset expansion there are no shallow grants or open destinations.
-verifyIndexed : LayoutTable -> Callees -> FnGraph -> Either OwnershipError ()
-verifyIndexed layouts sigs fg =
-  initialRow fg (checkBalance audit () noFrameRights layouts SM.empty sigs fg)
-
--- The independent census cannot fail. All initial charges still precede
--- any edits, in source order, with the first diagnostic unchanged.
-0 splitCensus : {0 a,b : Census} -> {0 xs,ys : List Census} -> a :: xs = b :: ys -> (a = b, xs = ys)
-splitCensus Refl = (Refl, Refl)
-
-chargeRows : LayoutTable -> Callees -> (fs : List FnGraph) -> (batch : List Census) ->
-             (0 exact : map DropSpec.measureBody fs = batch) -> Either OwnershipError ()
-chargeRows _ _ [] [] _ = Right ()
-chargeRows _ _ [] (_ :: _) Refl impossible
-chargeRows _ _ (_ :: _) [] Refl impossible
-chargeRows table sigs (f :: fs) (c :: cs) exact =
-  case measuredRow f (measuredNodes f c (fst (splitCensus exact)))
-         (checkBalance audit () noFrameRights table SM.empty sigs f) of
-    Left err => Left err
-    Right () => chargeRows table sigs fs cs (snd (splitCensus exact))
-
-0 chargedExactly : (table : LayoutTable) -> (sigs : Callees) -> (fs : List FnGraph) ->
-                   (batch : List Census) -> (same : map DropSpec.measureBody fs = batch) ->
-                   chargeRows table sigs fs batch same =
-                   firstResult (verifyIndexed table sigs) fs
-chargedExactly table sigs [] _ Refl = Refl
-chargedExactly table sigs (f :: fs) _ Refl with (verifyIndexed table sigs f) proof answer
-  _ | Left err =
-    rewrite trans (measuredExactly f (measuredNodes f (measureBody f) Refl)
-      (checkBalance audit () noFrameRights table SM.empty sigs f)) answer in Refl
-  _ | Right () =
-    rewrite trans (measuredExactly f (measuredNodes f (measureBody f) Refl)
-      (checkBalance audit () noFrameRights table SM.empty sigs f)) answer in
-    chargedExactly table sigs fs _ Refl
+verifyIndexed : (layouts : LayoutTable) -> (roots : List1 FnId) -> (sigs : Callees) ->
+                FnGraph -> Either OwnershipError ()
+verifyIndexed layouts roots sigs fg =
+  initialRow {table = layouts} {roots} {sigs} fg
+    (checkBalance audit () noFrameRights layouts SM.empty sigs fg)
 
 export
-data Charged : (0 table : LayoutTable) -> (0 sigs : Callees) -> (0 fs : List FnGraph) -> Type where
-  Accepted : (batch : List Census) -> (0 same : map DropSpec.measureBody fs = batch) ->
-             (0 paid : firstResult (verifyIndexed table sigs) fs = Right ()) -> Charged table sigs fs
+data Charged : (0 table : LayoutTable) -> (0 roots : List1 FnId) ->
+               (0 sigs : Callees) -> (0 fs : List FnGraph) -> Type where
+  Accepted : (0 paid : firstResult (verifyIndexed table roots sigs) fs = Right ()) ->
+             Charged table roots sigs fs
 
 export
 verifyModulePerceus : (table : LayoutTable) -> (m : UIRModule) ->
                       (p : LinkedProof PhPostMemory imports m) ->
-                      Either OwnershipError (Charged table (linkedSignatures p) m.fns)
-verifyModulePerceus table m p with (map DropSpec.measureBody m.fns) proof same
-  _ | batch with (chargeRows table (linkedSignatures p) m.fns batch same) proof valid
-    _ | Left err = Left err
-    _ | Right () = Right (Accepted batch same
-       (trans (sym (chargedExactly table (linkedSignatures p) m.fns batch same)) valid))
+                      Either OwnershipError (Charged table m.roots (linkedSignatures p) m.fns)
+verifyModulePerceus table m p with (firstResult (verifyIndexed table m.roots (linkedSignatures p)) m.fns) proof valid
+  _ | Left err = Left err
+  _ | Right () = Right (Accepted valid)
 
 export
 runDropSpecAndExpandReuse : (0 src : SourceGraph hw imports) -> (table : LayoutTable) -> (m : UIRModule) ->
-  Charged table sigs m.fns -> Either VerifyError
-    (Change {a=BodyRevision NoShallow m.fns} src (Just table) PhPostMemory PhPostMemory m (revisedModule m))
-runDropSpecAndExpandReuse src table m (Accepted batch same _) =
-  Revised <$> commit table m.fns batch same [] [] (\_, _, rest => rest)
+  Charged table m.roots sigs m.fns -> Either VerifyError
+    (Change {a=BodyRevision NoShallow m.fns} src (Just table) (Just table) PhPostMemory PhPostMemory m (revisedModule m))
+runDropSpecAndExpandReuse src table m (Accepted _) =
+  -- A4 R2 boundary: produces real BodyRevision; needs A4's public Sweep constructor
+  -- certifying credit-conserving drop specialization and cell reuse (Just table -> Just table).
+  Revised <$> commit table m.fns [] [] (\_, _, rest => rest)
 
-recordSites : Bool -> (table : LayoutTable) -> Callees -> (g : FnGraph) -> PendingChecks g ->
-              Destinations g -> Own (CallCredits table g)
+recordSites : {0 roots : List1 FnId} -> Bool -> (table : LayoutTable) -> (sigs : Callees) ->
+              (g : FnGraph) -> PendingChecks g ->
+              Destinations table roots sigs Nothing g -> Own (CallCredits table sigs g)
 recordSites False table sigs g facts dest with (expanded audit () noFrameRights table sigs g facts dest) proof exact
   _ | Left err = Left err
-  _ | Right () = Right (Discharged {sigs} {facts} {dest} exact)
+  _ | Right () = Right (Discharged {roots} {facts} {dest} exact)
 recordSites True table sigs g facts dest with (expanded remember SM.empty noFrameRights table sigs g facts dest) proof exact
   _ | Left err = Left err
-  _ | Right sites = Right (Saved {sigs} {facts} {dest} sites exact)
+  _ | Right sites = Right (Saved {roots} {facts} {dest} sites exact)
 
 export
-verifySpecializations : (layouts : LayoutTable) -> (m : UIRModule) -> LinkedProof PhPostTRMC imports m ->
-                        Either (String, OwnershipError) (Counted layouts m)
+verifySpecializations : (layouts : LayoutTable) -> (m : UIRModule) -> (linked : LinkedProof PhPostTRMC imports m) ->
+                        Either (String, OwnershipError) (Counted layouts (linkedSignatures linked) m)
 verifySpecializations layoutTable m linked = do
   let groups = suspendingGroups m
       suspending = factsFrom False m.nextFn (map (, True) (concat groups))
   Element rows exact <- collect (linkedSignatures linked) suspending m.fns
   Right (CheckedCalls groups rows exact)
   where
-    collect : Callees -> FnFacts Bool -> (gs : List FnGraph) ->
+    collect : (sigs : Callees) -> FnFacts Bool -> (gs : List FnGraph) ->
               Either (String, OwnershipError) (Subset
-                (List (g : FnGraph ** CallCredits layoutTable g)) (\rows => map ExpandReuse.paidBody rows = gs))
+                (List (g : FnGraph ** CallCredits layoutTable sigs g)) (\rows => map ExpandReuse.paidBody rows = gs))
     collect _ _ [] = Right (Element [] Refl)
     collect sigs suspending (g :: gs) = do
       let keep = factAt suspending g.fnId
@@ -1310,8 +1241,9 @@ verifySpecializations layoutTable m linked = do
       Right (Element ((g ** balance) :: rest) (cong (g ::) same))
 
 export
-verifyRestored : FrameRights -> LayoutTable -> Callees -> (fg : FnGraph) ->
-                 PendingChecks fg -> Destinations fg -> Either OwnershipError ()
+verifyRestored : {0 roots : List1 FnId} -> {0 lifted : Maybe Handoff} ->
+                 FrameRights -> (layouts : LayoutTable) -> (sigs : Callees) -> (fg : FnGraph) ->
+                 PendingChecks fg -> Destinations layouts roots sigs lifted fg -> Either OwnershipError ()
 verifyRestored = expanded audit ()
 
 specialized : LayoutTable -> List1 FnId -> Callees -> FnGraph -> Either (String, OwnershipError) ()
@@ -1323,7 +1255,7 @@ specialized layouts roots sigs f =
 -- tag map and signature environment. A successful standalone check has
 -- also proved the absence of any open destination.
 0 kept : (table : LayoutTable) -> (roots : List1 FnId) -> (sigs : Callees) ->
-         (f : FnGraph) -> NoShallow f -> verifyIndexed table sigs f = Right () ->
+         (f : FnGraph) -> NoShallow f -> verifyIndexed table roots sigs f = Right () ->
          specialized table roots sigs f = Right ()
 kept table roots sigs f none ok =
   trans (cong (\tags => linkedRow table roots sigs f (pendingChecks f)
@@ -1338,20 +1270,20 @@ kept table roots sigs f none ok =
 export
 checkSpecializations : (table : LayoutTable) -> (m : UIRModule) ->
                        (0 prior : LinkedProof PhPostMemory imports m) ->
-                       (0 paid : Charged table (linkedSignatures prior) m.fns) ->
+                       (0 paid : Charged table m.roots (linkedSignatures prior) m.fns) ->
                        (r : BodyRevision NoShallow m.fns) ->
                        (linked : LinkedProof PhPostMemory imports (revisedModule m r)) ->
                        Subset (Either (String, OwnershipError) ())
                          (\answer => answer = firstResult
                            (specialized table m.roots (linkedSignatures linked)) r.bodies)
-checkSpecializations table m prior (Accepted _ _ paid) r admission =
+checkSpecializations table m prior (Accepted paid) r admission =
   Element (firstResult (specialized table m.roots (linkedSignatures admission)) r.pending) exact
   where
     0 exact : firstResult (specialized table m.roots (linkedSignatures admission)) r.pending =
               firstResult (specialized table m.roots (linkedSignatures admission)) r.bodies
     exact =
       rewrite revisedSignatures m r prior admission in
-      residual (verifyIndexed table (linkedSignatures prior))
+      residual (verifyIndexed table m.roots (linkedSignatures prior))
                (specialized table m.roots (linkedSignatures prior))
                (kept table m.roots (linkedSignatures prior))
                r.edits paid

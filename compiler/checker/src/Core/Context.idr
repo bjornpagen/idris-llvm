@@ -99,7 +99,7 @@ addPossible : PossibleName ->
 addPossible p ps
     = case userNameRoot p.spelled of
            Nothing => ps
-           Just nr => UserNameMap.insertWith (++) nr [p] ps
+           Just nr => UserNameMap.insertWith (\new, old => new ++ old) nr [p] ps
 
 ||| `slot` written at `idx`. The context numbers its entries from 0 up, so
 ||| every index it writes has a slot; an index with none is a broken
@@ -280,15 +280,22 @@ fileEntry (HeldHere entry) = entry
 export
 lookupBinding : Name -> (ctx : Context) -> Core (Maybe (Either GlobalDef (FileBinding ctx)))
 lookupBinding n ctx = do
+  let verdict = case n of
+                     Resolved _ => Nothing
+                     _ => lookup n ctx.reachedVerdicts
   Just entry <- (case getNameID n ctx of
     Just i => entryById i ctx >>= traverseOpt (readBinding ctx (KeepsDecodedAt i))
     Nothing => lookupUnimported n ctx >>= traverseOpt (readBinding ctx KeepsPrivate))
     | Nothing => pure Nothing
-  let actual = (either id snd entry).fullname
+  let applyVerdict : Either GlobalDef LoadedDef -> Either GlobalDef LoadedDef
+      applyVerdict (Left gd) = Left (maybe gd (\tot => { totality->isTerminating := tot } gd) verdict)
+      applyVerdict (Right (src, gd)) = Right (src, maybe gd (\tot => { totality->isTerminating := tot } gd) verdict)
+      entry' = applyVerdict entry
+      actual = (either id snd entry').fullname
       matches = case n of
         Resolved i => NameMap.lookup actual ctx.resolvedAs == Just i
         _ => actual == n
-  pure (if matches then Just (map HeldHere entry) else Nothing)
+  pure (if matches then Just (map HeldHere entry') else Nothing)
 
 export
 lookupCtxtExactWith : LookupScope -> Name -> Context -> Core (Maybe GlobalDef)
@@ -651,6 +658,12 @@ data TreeOf : Body args -> CaseTree args -> Type where
   LiveTreeOf : TreeOf (LiveBody tree clauses) tree
   StoredTreeOf : TreeOf (StoredBody roots clauses) (decodedTree roots)
 
+export total
+0 treeOfUnique : {0 body : Body args} -> {0 t1, t2 : CaseTree args} ->
+                 TreeOf body t1 -> TreeOf body t2 -> t1 = t2
+treeOfUnique LiveTreeOf LiveTreeOf = Refl
+treeOfUnique StoredTreeOf StoredTreeOf = Refl
+
 ||| A pattern-matching definition's case tree, with what it was read from:
 ||| every reader of a definition's case tree reads it here. Total, so that
 ||| a total program reads it directly.
@@ -939,7 +952,6 @@ onNamesError to gam (LazyPatternVar fc) = pure (LazyPatternVar fc)
 onNamesError to gam (LexFail fc x) = pure (LexFail fc x)
 onNamesError to gam (ParseFail xs) = pure (ParseFail xs)
 onNamesError to gam (ModuleNotFound fc x) = pure (ModuleNotFound fc x)
-onNamesError to gam TooDeep = pure TooDeep
 onNamesError to gam (InternalError x) = pure (InternalError x)
 onNamesError to gam (Unsupported fc r) = pure (Unsupported fc r)
 onNamesError to gam (UserError x) = pure (UserError x)
@@ -1028,12 +1040,14 @@ record CheckedFile where
   foundIn : Found
   numbered : ModuleNumber
 
-||| What the head of a module's TTC file says: its build key, whether the
-||| module was checked with warnings, and the key of each module it imports.
+||| What the head of a module's TTC file says: its build key, totality
+||| requirement, whether the module was checked with warnings, and the key of
+||| each module it imports.
 public export
 record TTCHead where
   constructor MkTTCHead
   headKey : Digest
+  headTotalReq : TotalReq
   headHadWarnings : Bool
   headDepDigests : List (ModuleIdent, Digest)
 
@@ -1398,11 +1412,14 @@ addContextAlias : {auto c : Ref Ctxt Defs} ->
                   Name -> Name -> Core ()
 addContextAlias alias full
     = do defs <- get Ctxt
-         -- Check presence without decoding an existing coded TTC entry.
-         Nothing <- lookupContextEntry alias (gamma defs)
-             | _ => pure () -- Don't add the alias if the name exists already
          (idx, gam) <- getPosition full (gamma defs)
-         put Ctxt ({ gamma := { possibles $= addPossible (MkPossibleName alias full idx) } gam } defs)
+         let already = case userNameRoot alias of
+                            Nothing => True
+                            Just nr => case UserNameMap.lookup nr (possibles gam) of
+                                            Nothing => False
+                                            Just ps => any (\p => p.spelled == alias && p.named == full && p.position == idx) ps
+         unless already $
+           put Ctxt ({ gamma := { possibles $= addPossible (MkPossibleName alias full idx) } gam } defs)
 
 export
 addBuiltin : {arity : _} ->
@@ -1447,16 +1464,45 @@ blockOwner parent
                                     OwnDefinition => Resolved parent
                      Nothing => Resolved parent
 
+-- Read a binding preserving its LoadedDef owner if it was loaded from a TTC.
+bindingOf : Context -> FC -> Name -> Core (Either GlobalDef LoadedDef, Bool)
+bindingOf ctxt fc n
+    = case getNameID n ctxt of
+           Just i => do Just entry <- entryById i ctxt
+                          | Nothing => throw (UndefinedName fc n)
+                        b <- readBinding ctxt (KeepsDecodedAt i) entry
+                        pure (b, True)
+           Nothing => do Just entry <- lookupUnimported n ctxt
+                           | Nothing => throw (UndefinedName fc n)
+                         b <- readBinding ctxt KeepsPrivate entry
+                         pure (b, False)
+
+writeUpdatedBinding : {auto c : Ref Ctxt Defs} -> Name -> Either GlobalDef LoadedDef -> Bool -> Core ()
+writeUpdatedBinding n binding True = ignore $ writeEntry n (Decoded binding)
+writeUpdatedBinding n binding False
+    = do defs <- get Ctxt
+         coreLift (modifyIORef defs.gamma.unimported { definitions $= NameMap.insert n (Decoded binding) })
+
 export
 updateDef : {auto c : Ref Ctxt Defs} ->
             Name -> (Def -> Maybe Def) -> Core ()
 updateDef n fdef
     = do defs <- get Ctxt
-         Just gdef <- lookupCtxtExact n (gamma defs)
-             | Nothing => pure ()
-         case fdef (definition gdef) of
+         mres <- case getNameID n (gamma defs) of
+                      Just i => do Just entry <- entryById i (gamma defs) | Nothing => pure Nothing
+                                   b <- readBinding (gamma defs) (KeepsDecodedAt i) entry
+                                   pure (Just (b, True))
+                      Nothing => do Just entry <- lookupUnimported n (gamma defs) | Nothing => pure Nothing
+                                    b <- readBinding (gamma defs) KeepsPrivate entry
+                                    pure (Just (b, False))
+         Just (binding, inMain) <- pure mres | Nothing => pure ()
+         case fdef (definition (either id snd binding)) of
               Nothing => pure ()
-              Just def' => ignore $ addDef n ({ definition := def' } gdef)
+              Just def' => do
+                let updated = either (\gd => Left ({ definition := def' } gd))
+                                     (\(owner, gd) => Right (owner, { definition := def' } gd))
+                                     binding
+                writeUpdatedBinding n updated inMain
 
 -- The definition `n` names, which there must be.
 export
@@ -1468,9 +1514,13 @@ definitionOf fc n
          pure def
 
 -- What is recorded of a definition there is: it defines nothing, so it is
--- written past the check of a new one (`addCtxt`).
+-- written past the check of a new one (`addCtxt`), preserving LoadedDef owner.
 changeDef : {auto c : Ref Ctxt Defs} -> FC -> Name -> (GlobalDef -> GlobalDef) -> Core ()
-changeDef fc n change = ignore $ writeEntry n (Decoded (Left (change !(definitionOf fc n))))
+changeDef fc n change
+    = do defs <- get Ctxt
+         (binding, inMain) <- bindingOf (gamma defs) fc n
+         let updated = either (Left . change) (\(owner, gd) => Right (owner, change gd)) binding
+         writeUpdatedBinding n updated inMain
 
 export
 updateTy : {auto c : Ref Ctxt Defs} ->
@@ -1646,7 +1696,15 @@ setIsEscapeHatch fc n = changeDef fc n { isEscapeHatch := True }
 export
 isTrustedTotal : GlobalDef -> Bool
 isTrustedTotal gd = case (gd.totality.isTerminating, gd.totality.isCovering) of
-  (IsTerminating, IsCovering) => not gd.isEscapeHatch
+  (IsTerminating, IsCovering) =>
+    not gd.isEscapeHatch &&
+    not (any snd (refersTo gd)) &&
+    case gd.definition of
+      PMDef {} => True
+      DCon {} => True
+      TCon {} => True
+      Builtin {} => True
+      _ => False
   _ => False
 
 export
@@ -1662,7 +1720,7 @@ setNameFlag fc n fl
          [(n', i, def)] <- lookupCtxtName n (gamma defs)
               | res => ambiguousName fc n (map fst res)
          let flags' = fl :: filter (/= fl) (flags def)
-         ignore $ addDef (Resolved i) ({ flags := flags' } def)
+         changeDef fc (Resolved i) { flags := flags' }
 
 export
 unsetFlag : {auto c : Ref Ctxt Defs} ->
@@ -1695,6 +1753,7 @@ getTotality : {auto c : Ref Ctxt Defs} ->
 getTotality loc n = totality <$> definitionOf loc n
 
 -- What is recorded of a type constructor there is, which is read once.
+-- Preserves LoadedDef owner when modifying a loaded definition.
 changeTyCon : {auto c : Ref Ctxt Defs} -> FC -> Name ->
               (GlobalDef -> (arity : Nat) -> (params, dets : NatSet) -> TypeFlags -> List Name ->
                Maybe (List Name) -> Maybe NatSet -> Core Def) -> Core ()
@@ -1702,7 +1761,8 @@ changeTyCon fc n change
     = do g <- definitionOf fc n
          let TCon a ps dets fl ms cons det = definition g
               | _ => throw (GenericMsg fc (show (fullname g) ++ " is not a type constructor"))
-         ignore $ addDef n ({ definition := !(change g a ps dets fl ms cons det) } g)
+         def' <- change g a ps dets fl ms cons det
+         changeDef fc n { definition := def' }
 
 export
 setMutWith : {auto c : Ref Ctxt Defs} ->

@@ -58,8 +58,7 @@ expandAmbigName {vars} mode nest env orig args (IVar fc x) exp
                             ns <- lookupCtxtName x (gamma defs)
                             let ns' = filter (\(_, _, def) => isNothing (visibilityError defs fc def)) ns
                             case ns' of
-                               [] => do log "elab.ambiguous" 50 $ "Failed to find " ++ show orig
-                                        pure orig
+                               [] => pure orig
                                [nalt] =>
                                      do log "elab.ambiguous" 40 $ "Only one " ++ show (fst nalt)
                                         pure $ mkAlt primApp est nalt
@@ -255,8 +254,6 @@ pruneByType env target alts
          matches <- traverse (\alt => (, alt) <$> couldBe defs (stripDelay target) alt) alts
          let sure = any (\case { (Concrete, _) => True; _ => False }) matches
          res <- map snd <$> filterM (keeps defs sure) matches
-         logNF "elab.prune" 10 "Prune by" env target
-         log "elab.prune" 10 $ "Keep " ++ show res
          -- if none of them work, better to show all the errors
          pure (if isNil res then alts else res)
   where
@@ -317,15 +314,7 @@ checkDefaultDelayed : {vars : _} ->
                       Core (Term vars, Glued vars)
 checkDefaultDelayed rig elabinfo nest env fc def alts solvemode delayed expected
     = do solveConstraints solvemode Normal
-         logGlueNF "elab.ambiguous" 5 (fastConcat
-           [ "Ambiguous elaboration at ", show fc, ":\n"
-           , unlines (map (("  " ++) . show) alts)
-           , "With default. Target type "
-           ]) env expected
          alts' <- pruneByType env !(getNF expected) alts
-         log "elab.prune" 5 $
-           "Pruned " ++ show (minus (length alts) (length alts')) ++ " alts."
-           ++ " Kept:\n" ++ unlines (map show alts')
 
          withDefault fc env delayed
            (map (\t => (getName t, checkImp rig elabinfo nest env t (Just expected))) alts')
@@ -345,16 +334,6 @@ checkAlternativeDelayed : {vars : _} ->
                           Core (Term vars, Glued vars)
 checkAlternativeDelayed rig elabinfo nest env fc uniq alts solvemode delayed expected
     = do alts' <- pruneByType env !(getNF expected) alts
-
-         logGlueNF "elab.ambiguous" 5 (fastConcat
-             [ "Ambiguous elaboration"
-             , " (kept ", show (length alts'), " out of "
-             , show (length alts), " candidates)"
-             , " (", if delayed then "" else "not ", "delayed)"
-             , " at ", show fc, ":\n"
-             , unlines (map show alts')
-             , "Target type "
-             ]) env expected
          let tryall = case uniq of
                            FirstSuccess => anyOne fc
                            _ => exactlyOne' (not delayed) fc env

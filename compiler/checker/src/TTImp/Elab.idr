@@ -161,7 +161,6 @@ elabTermSubMarked {vars} defining mode opts nest env env' sub tm ty
               -- helpful errors.
               solveConstraintsAfter constart solvemode LastChance
 
-         dumpConstraints "elab" 4 False
          defs <- get Ctxt
          -- A left-hand side was put in that form when its names were bound.
          chktm <- case mode of
@@ -206,8 +205,7 @@ elabTermSubMarked {vars} defining mode opts nest env env' sub tm ty
                     let ret = doPLetRenames vs chktm
                     pure (ret, gnf env (doPLetRenames vs !(getTerm chkty)),
                           unified est)
-              _ => do dumpConstraints "elab" 2 False
-                      pure (chktm, chkty, unified est)
+              _ => pure (chktm, chkty, unified est)
 
 export
 elabTermSub : {inner, vars : _} ->

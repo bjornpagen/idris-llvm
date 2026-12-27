@@ -42,7 +42,7 @@ emitMinMax ctx isMin ty lhs rhs =
              else case ty of
                TInt _ Signed => if isMin then "smin" else "smax"
                _             => if isMin then "umin" else "umax"
-  in emitIntrinsic ctx ("llvm." ++ base ++ "." ++ llvmIntrSuffix lhs.ty) lhs.ty [lhs, rhs]
+  in emitIntrinsicCall ctx (IntrMath base 2 lhs.ty) [lhs, rhs]
 
 emitTotalShift : EmitCtx s -> (left, isSigned : Bool) -> Nat -> LlvmVal -> LlvmVal -> ST s LlvmVal
 emitTotalShift ctx left isSigned bw a places = do
@@ -81,7 +81,7 @@ emitConst : EmitCtx s -> UOpNode -> ConstVal -> ST s LlvmVal
 emitConst ctx nd cv = case cv of
   CUnit         => pure unitVal
   CBool b       => pure (boolVal b)
-  CBits _ _ n   => case llvmTy ctx.mod.layouts nd.ty of
+  CBits _ _ n   => withLlvmTyVal ctx nd.ty $ \lt => case lt of
     LInt bw => pure (makeMaskedIntConst bw n)
     _       => failEmitVal ctx (malformed nd)
   CF64 bits     => pure (mkConst lF64 ("0x" ++ hexBits bits))
@@ -115,10 +115,8 @@ emitAlu fc nd aluOp srcs = case (lowering aluOp, srcs) of
     sized f v = maybe (failEmitVal ctx (malformed nd)) (\bw => f bw v) (llvmIntBits v.ty)
     integers : (Nat -> LlvmVal -> LlvmVal -> ST s LlvmVal) -> Lowering s
     integers f = Binary (\a => sized (\bw => f bw a))
-    intrinsic : String -> LlvmVal -> List LlvmVal -> ST s LlvmVal
-    intrinsic name v = emitIntrinsic ctx ("llvm." ++ name ++ "." ++ llvmIntrSuffix v.ty) v.ty
     math : String -> Lowering s
-    math name = Unary (\a => intrinsic name a [a])
+    math name = Unary (\a => emitIntrinsicCall ctx (IntrMath name 1 a.ty) [a])
     binary : String -> Lowering s
     binary = Binary . emitBinOp ctx
     emitSignedShift : EmitCtx s -> Bool -> Nat -> LlvmVal -> LlvmVal -> ST s LlvmVal
@@ -132,26 +130,14 @@ emitAlu fc nd aluOp srcs = case (lowering aluOp, srcs) of
       ifST (imm == 0) (pure (mkConstInt bw 0)) $
         ifST (imm == 0xFF) (pure (mkConstInt bw (-1))) $ do
           let ones = mkConstInt bw (-1)
-          na <- emitBinOp ctx "xor" a ones
-          nb <- emitBinOp ctx "xor" b ones
-          nc <- emitBinOp ctx "xor" c ones
-          let addTerm : Bits8 -> LlvmVal -> LlvmVal -> LlvmVal -> Maybe LlvmVal -> ST s (Maybe LlvmVal)
-              addTerm bit x y z acc =
-                ifST ((imm .&. bit) == 0) (pure acc) $ do
-                  xy <- emitBinOp ctx "and" x y
-                  t  <- emitBinOp ctx "and" xy z
-                  case acc of
-                    Nothing => pure (Just t)
-                    Just pr => map Just (emitBinOp ctx "or" pr t)
-          m0 <- addTerm 0x01 na nb nc Nothing
-          m1 <- addTerm 0x02 na nb c  m0
-          m2 <- addTerm 0x04 na b  nc m1
-          m3 <- addTerm 0x08 na b  c  m2
-          m4 <- addTerm 0x10 a  nb nc m3
-          m5 <- addTerm 0x20 a  nb c  m4
-          m6 <- addTerm 0x40 a  b  nc m5
-          m7 <- addTerm 0x80 a  b  c  m6
-          pure (fromMaybe (mkConstInt bw 0) m7)
+          na <- emitBinOp ctx "xor" a ones; nb <- emitBinOp ctx "xor" b ones; nc <- emitBinOp ctx "xor" c ones
+          let terms = [(0x01, na, nb, nc), (0x02, na, nb, c), (0x04, na, b, nc), (0x08, na, b, c)
+                      ,(0x10, a, nb, nc),  (0x20, a, nb, c),  (0x40, a, b, nc),  (0x80, a, b, c)]
+          m <- foldListST (\acc, (bit, x, y, z) =>
+                 ifST ((imm .&. bit) == 0) (pure acc) $ do
+                   xy <- emitBinOp ctx "and" x y; t <- emitBinOp ctx "and" xy z
+                   maybe (pure (Just t)) (\pr => Just <$> emitBinOp ctx "or" pr t) acc) Nothing terms
+          pure (fromMaybe (mkConstInt bw 0) m)
     emitMulHi : EmitCtx s -> Ty -> Nat -> LlvmVal -> LlvmVal -> ST s LlvmVal
     emitMulHi ctx resTy bw s0 s1 = do
       let wTy = LInt (bw + bw)
@@ -180,13 +166,10 @@ emitAlu fc nd aluOp srcs = case (lowering aluOp, srcs) of
             sExt <- emitBinOp ctx "ashr" raw8 (mkConstInt 8 7)
             bOut <- emitSelect ctx isS sExt raw8
             emitCastInst ctx "zext" bOut lI32
-      p0 <- pickByte 0
-      p1 <- pickByte 4; p1s <- emitBinOp ctx "shl" p1 (ci32 8)
-      p2 <- pickByte 8; p2s <- emitBinOp ctx "shl" p2 (ci32 16)
-      p3 <- pickByte 12; p3s <- emitBinOp ctx "shl" p3 (ci32 24)
-      o01 <- emitBinOp ctx "or" p0 p1s
-      o23 <- emitBinOp ctx "or" p2s p3s
-      emitBinOp ctx "or" o01 o23
+      foldListST (\acc, sh => do
+        p <- pickByte sh
+        ps <- ifST (sh == 0) (pure p) (emitBinOp ctx "shl" p (ci32 (sh * 2)))
+        emitBinOp ctx "or" acc ps) (ci32 0) [0, 4, 8, 12]
     fmtZipMask : Nat -> Nat -> Nat -> String
     fmtZipMask n startOff k =
       let pairs = go startOff k
@@ -201,14 +184,14 @@ emitAlu fc nd aluOp srcs = case (lowering aluOp, srcs) of
       msk <- emitBinOp ctx "and" nib (mkConstInt bw 15)
       sh  <- emitBinOp ctx "shl" msk (mkConstInt bw 2)
       shifted <- emitBinOp ctx "lshr" table sh
-      emitCastInst ctx "trunc" shifted (llvmTy ctx.mod.layouts nd.ty)
+      withLlvmTyVal ctx nd.ty (emitCastInst ctx "trunc" shifted)
     splat : LlvmVal -> ST s LlvmVal
-    splat a = do
-      let vTy@(LVec n _) = llvmTy ctx.mod.layouts nd.ty | _ => failEmitVal ctx (malformed nd)
+    splat a = withLlvmTyVal ctx nd.ty $ \vTy => do
+      let LVec n _ = vTy | _ => failEmitVal ctx (malformed nd)
       r0 <- freshReg ctx "splat.ins"
-      emitLine ctx (r0 ++ " = insertelement " ++ showLlvmTy vTy ++ " poison, " ++ showTypedVal a ++ ", i32 0")
+      emitLine ctx (r0 ++ " = insertelement " ++ showLlvmTy vTy ++ " zeroinitializer, " ++ showTypedVal a ++ ", i32 0")
       r1 <- freshReg ctx "splat"
-      emitLine ctx (r1 ++ " = shufflevector " ++ showLlvmTy vTy ++ " " ++ r0 ++ ", " ++ showLlvmTy vTy ++ " poison, <" ++ show n ++ " x i32> zeroinitializer")
+      emitLine ctx (r1 ++ " = shufflevector " ++ showLlvmTy vTy ++ " " ++ r0 ++ ", " ++ showLlvmTy vTy ++ " zeroinitializer, <" ++ show n ++ " x i32> zeroinitializer")
       pure (mkReg vTy r1)
     zip : String -> (Nat -> Nat) -> LlvmVal -> LlvmVal -> ST s LlvmVal
     zip tag start a b = do
@@ -217,85 +200,46 @@ emitAlu fc nd aluOp srcs = case (lowering aluOp, srcs) of
       emitLine ctx (r ++ " = shufflevector " ++ showTypedVal a ++ ", " ++ showTypedVal b ++ ", " ++ fmtZipMask n (start n) n)
       pure (mkReg a.ty r)
     lowering : AluOp -> Lowering s
-    lowering AluSqrt = math "sqrt"
-    lowering AluSin = math "sin"
-    lowering AluCos = math "cos"
-    lowering AluTan = math "tan"
-    lowering AluASin = math "asin"
-    lowering AluACos = math "acos"
-    lowering AluATan = math "atan"
-    lowering AluExp = math "exp"
-    lowering AluLog = math "log"
-    lowering AluFloor = math "floor"
-    lowering AluCeil = math "ceil"
-    lowering AluPopcnt = math "ctpop"
-    lowering AluExp2 = math "exp2"
-    lowering AluLog2 = math "log2"
+    lowering AluSqrt = math "sqrt"; lowering AluSin = math "sin"; lowering AluCos = math "cos"
+    lowering AluTan = math "tan"; lowering AluASin = math "asin"; lowering AluACos = math "acos"
+    lowering AluATan = math "atan"; lowering AluExp = math "exp"; lowering AluLog = math "log"
+    lowering AluFloor = math "floor"; lowering AluCeil = math "ceil"; lowering AluPopcnt = math "ctpop"
+    lowering AluExp2 = math "exp2"; lowering AluLog2 = math "log2"
     lowering AluNeg = Unary (sized (\bw => emitBinOp ctx "sub" (mkConstInt bw 0)))
     lowering AluBitNot = Unary (sized (\bw, a => emitBinOp ctx "xor" a (mkConstInt bw (-1))))
     lowering AluNot = Unary (\a => emitBinOp ctx "xor" a (boolVal True))
-    lowering AluFNeg = Unary (\a => do
-      r <- freshReg ctx "fneg"
-      emitLine ctx (r ++ " = fneg " ++ showLlvmTy a.ty ++ " " ++ a.repr)
-      pure (mkReg a.ty r))
+    lowering AluFNeg = Unary (\a => do r <- freshReg ctx "fneg"; emitLine ctx (r ++ " = fneg " ++ showLlvmTy a.ty ++ " " ++ a.repr); pure (mkReg a.ty r))
     lowering AluRecip = Unary (\a => emitBinOp ctx "fdiv" (mkConst a.ty "1.0") a)
-    lowering AluRsqrt = Unary (\a => intrinsic "sqrt" a [a] >>= emitBinOp ctx "fdiv" (mkConst a.ty "1.0"))
-    lowering AluClz = Unary (\a => intrinsic "ctlz" a [a, boolVal False])
-    lowering AluCtz = Unary (\a => intrinsic "cttz" a [a, boolVal False])
-    lowering AluBswap = Unary (\a => ifST (a.ty == lI8) (pure a) (intrinsic "bswap" a [a]))
+    lowering AluRsqrt = Unary (\a => emitIntrinsicCall ctx (IntrMath "sqrt" 1 a.ty) [a] >>= emitBinOp ctx "fdiv" (mkConst a.ty "1.0"))
+    lowering AluClz = Unary (\a => emitIntrinsicCall ctx (IntrBitCount True a.ty) [a, boolVal False])
+    lowering AluCtz = Unary (\a => emitIntrinsicCall ctx (IntrBitCount False a.ty) [a, boolVal False])
+    lowering AluBswap = Unary (\a => ifST (a.ty == lI8) (pure a) (emitIntrinsicCall ctx (IntrBswap a.ty) [a]))
     lowering AluSplat = Unary splat
-    lowering AluAdd = binary "add"
-    lowering AluSub = binary "sub"
-    lowering AluMul = binary "mul"
-    lowering AluUDiv = binary "udiv"
-    lowering AluURem = binary "urem"
-    lowering AluFAdd = binary "fadd"
-    lowering AluFSub = binary "fsub"
-    lowering AluFMul = binary "fmul"
-    lowering AluFDiv = binary "fdiv"
-    lowering AluAnd = binary "and"
-    lowering AluOr = binary "or"
-    lowering AluXor = binary "xor"
-    lowering AluEq = Binary (emitICmp ctx "eq")
-    lowering AluNe = Binary (emitICmp ctx "ne")
-    lowering AluSLt = Binary (emitICmp ctx "slt")
-    lowering AluSLe = Binary (emitICmp ctx "sle")
-    lowering AluULt = Binary (emitICmp ctx "ult")
-    lowering AluULe = Binary (emitICmp ctx "ule")
-    lowering AluFEq = Binary (emitFCmp ctx "oeq")
-    lowering AluFNe = Binary (emitFCmp ctx "une")
-    lowering AluFLt = Binary (emitFCmp ctx "olt")
-    lowering AluFLe = Binary (emitFCmp ctx "ole")
-    lowering AluEuclidDiv = integers (emitEuclid ctx False)
-    lowering AluEuclidMod = integers (emitEuclid ctx True)
-    lowering AluFPow = Binary (\a, b => intrinsic "pow" a [a, b])
-    lowering AluShlU = integers (emitTotalShift ctx True False)
-    lowering AluShrU = integers (emitTotalShift ctx False False)
-    lowering AluShlS = integers (emitSignedShift ctx True)
-    lowering AluShrS = integers (emitSignedShift ctx False)
-    lowering AluMin = Binary (emitMinMax ctx True nd.ty)
-    lowering AluMax = Binary (emitMinMax ctx False nd.ty)
-    lowering AluRotl = Binary (\a, b => intrinsic "fshl" a [a, a, b])
-    lowering AluMulHi = integers (emitMulHi ctx nd.ty)
-    lowering AluLut4 = integers lut4
-    lowering AluExtract = Binary (\a, b => do
-      r <- freshReg ctx "vext"
-      emitLine ctx (r ++ " = extractelement " ++ showTypedVal a ++ ", " ++ showTypedVal b)
-      pure (mkReg (llvmTy ctx.mod.layouts nd.ty) r))
-    lowering AluZipLo = Binary (zip "ziplo" (const 0))
-    lowering AluZipHi = Binary (zip "ziphi" (\n => divNatNZ n 2 ItIsSucc))
-    lowering AluFma = Ternary (\a, b, c => intrinsic "fma" a [a, b, c])
-    lowering (AluLop3 imm) = Ternary (\a, b => sized (emitLop3 ctx imm a b))
-    lowering AluPrmt = Ternary (emitPrmt ctx)
-    lowering AluInsert = Ternary (\a, b, c => do
-      r <- freshReg ctx "vins"
-      emitLine ctx (r ++ " = insertelement " ++ showTypedVal a ++ ", " ++ showTypedVal b ++ ", " ++ showTypedVal c)
-      pure (mkReg a.ty r))
+    lowering AluAdd = binary "add"; lowering AluSub = binary "sub"; lowering AluMul = binary "mul"
+    lowering AluUDiv = binary "udiv"; lowering AluURem = binary "urem"
+    lowering AluFAdd = binary "fadd"; lowering AluFSub = binary "fsub"; lowering AluFMul = binary "fmul"; lowering AluFDiv = binary "fdiv"
+    lowering AluAnd = binary "and"; lowering AluOr = binary "or"; lowering AluXor = binary "xor"
+    lowering AluEq = Binary (emitICmp ctx "eq"); lowering AluNe = Binary (emitICmp ctx "ne")
+    lowering AluSLt = Binary (emitICmp ctx "slt"); lowering AluSLe = Binary (emitICmp ctx "sle")
+    lowering AluULt = Binary (emitICmp ctx "ult"); lowering AluULe = Binary (emitICmp ctx "ule")
+    lowering AluFEq = Binary (emitFCmp ctx "oeq"); lowering AluFNe = Binary (emitFCmp ctx "une")
+    lowering AluFLt = Binary (emitFCmp ctx "olt"); lowering AluFLe = Binary (emitFCmp ctx "ole")
+    lowering AluEuclidDiv = integers (emitEuclid ctx False); lowering AluEuclidMod = integers (emitEuclid ctx True)
+    lowering AluFPow = Binary (\a, b => emitIntrinsicCall ctx (IntrMath "pow" 2 a.ty) [a, b])
+    lowering AluShlU = integers (emitTotalShift ctx True False); lowering AluShrU = integers (emitTotalShift ctx False False)
+    lowering AluShlS = integers (emitSignedShift ctx True); lowering AluShrS = integers (emitSignedShift ctx False)
+    lowering AluMin = Binary (emitMinMax ctx True nd.ty); lowering AluMax = Binary (emitMinMax ctx False nd.ty)
+    lowering AluRotl = Binary (\a, b => emitIntrinsicCall ctx (IntrFshl a.ty) [a, a, b])
+    lowering AluMulHi = integers (emitMulHi ctx nd.ty); lowering AluLut4 = integers lut4
+    lowering AluExtract = Binary (\a, b => withLlvmTyVal ctx nd.ty (\lt => do r <- freshReg ctx "vext"; emitLine ctx (r ++ " = extractelement " ++ showTypedVal a ++ ", " ++ showTypedVal b); pure (mkReg lt r)))
+    lowering AluZipLo = Binary (zip "ziplo" (const 0)); lowering AluZipHi = Binary (zip "ziphi" (\n => divNatNZ n 2 ItIsSucc))
+    lowering AluFma = Ternary (\a, b, c => emitIntrinsicCall ctx (IntrMath "fma" 3 a.ty) [a, b, c])
+    lowering (AluLop3 imm) = Ternary (\a, b => sized (emitLop3 ctx imm a b)); lowering AluPrmt = Ternary (emitPrmt ctx)
+    lowering AluInsert = Ternary (\a, b, c => do r <- freshReg ctx "vins"; emitLine ctx (r ++ " = insertelement " ++ showTypedVal a ++ ", " ++ showTypedVal b ++ ", " ++ showTypedVal c); pure (mkReg a.ty r))
 
 emitCast : FnCtx s -> UOpNode -> CastOp -> LlvmVal -> ST s LlvmVal
-emitCast fc nd castOp srcVal = do
+emitCast fc nd castOp srcVal = withLlvmTyVal fc.emit nd.ty $ \dst => do
   let ctx = fc.emit
-      dst = llvmTy ctx.mod.layouts nd.ty
   Just srcTy <- lookupSrcTy fc nd.src | Nothing => failEmitVal ctx (malformed nd)
   case castOp of
     CastZExt    => emitCastInst ctx "zext" srcVal dst
@@ -310,7 +254,7 @@ emitCast fc nd castOp srcVal = do
       ifST (nd.ty == TBig)
         (do let s = case srcTy of TInt _ Signed => True; _ => False
             w64 <- emitCastInst ctx (if s then "sext" else "zext") srcVal lI64
-            fn <- declRt ctx.mod (if s then "idris_rt_big_from_int_s" else "idris_rt_big_from_int_u") lI64 [lI64] EffDefault False False False
+            fn <- declRtSym ctx.mod (RtBigFromInt s)
             emitRuntime ctx fn [w64])
         (emitCastInst ctx "fpext" srcVal dst)
     CastNumNarrow => case (srcTy, nd.ty) of
@@ -325,7 +269,7 @@ emitCast fc nd castOp srcVal = do
         raw <- emitCastInst ctx "trunc" x dst
         emitSelect ctx ok raw (ci32 0)
       (TBig, _) => do
-        fn <- declRt ctx.mod "idris_rt_big_to_int" lI64 [lI64] EffReadOnly False False False
+        fn <- declRtSym ctx.mod RtBigToInt
         v64 <- emitRuntime ctx fn [srcVal]
         emitCastInst ctx "trunc" v64 dst
       _ => emitCastInst ctx "fptrunc" srcVal dst
@@ -334,43 +278,45 @@ emitCast fc nd castOp srcVal = do
     -- undefined outside the range of the destination, even for finite inputs.
     emitFPToInt : EmitCtx s -> LlvmVal -> LlvmTy -> ST s LlvmVal
     emitFPToInt ctx sv d = do
-      fn <- declRt ctx.mod "idris_rt_to_int" lI64 [lF64] EffNone False False False
+      fn <- declRtSym ctx.mod RtToInt
       v64 <- emitRuntime ctx fn [sv]
       emitCastInst ctx "trunc" v64 d
 
-findInlineSlotPos : Nat -> Nat -> List (Nat, Ty) -> Maybe Nat
-findInlineSlotPos _ _ [] = Nothing
-findInlineSlotPos target pos ((li, _) :: rest) =
-  if li == target then Just pos else findInlineSlotPos target (S pos) rest
+findPos : (a -> Bool) -> List a -> Maybe Nat
+findPos p = go 0
+  where
+    go : Nat -> List a -> Maybe Nat
+    go _ []        = Nothing
+    go i (x :: xs) = if p x then Just i else go (S i) xs
+
+findInlineSlotPos : Nat -> List (Nat, Ty) -> Maybe Nat
+findInlineSlotPos target = findPos (\(li, _) => li == target)
 
 findBitSlot : Nat -> List (Nat, Ty, Nat, Nat) -> Maybe (Nat, Nat)
-findBitSlot _ [] = Nothing
-findBitSlot target ((li, _, off, fbw) :: rest) =
-  if li == target then Just (off, fbw) else findBitSlot target rest
+findBitSlot target = map (\(_, _, off, fbw) => (off, fbw)) . find (\(li, _, _, _) => li == target)
+
+withSum : EmitCtx s -> Nat -> (SumLayoutInfo -> ST s LlvmVal) -> ST s LlvmVal
+withSum ctx sid k = maybe (failEmitVal ctx (ErrOpenType (TSum sid))) k (findSum sid ctx.mod.layouts)
 
 public export emitField : EmitCtx s -> UOpNode -> (sid, cid, fidx : Nat) -> LlvmVal -> ST s LlvmVal
-emitField ctx nd sid cid fidx cell =
-    case findSum sid ctx.mod.layouts of
-      Nothing => failEmitVal ctx (ErrOpenType (TSum sid))
-      Just si => case si.repr of
+emitField ctx nd sid cid fidx cell = withSum ctx sid $ \si => withLlvmTyVal ctx nd.ty $ \dstTy => case si.repr of
         SLNullPtrOption _ payCid pIdx _ =>
           if cid == payCid && fidx == pIdx then pure cell else pure unitVal
         SLScalarNiche _ payCid pIdx _ _ _ =>
           if cid == payCid && fidx == pIdx
-            then emitCastInst ctx "trunc" cell (llvmTy ctx.mod.layouts nd.ty)
+            then emitCastInst ctx "trunc" cell dstTy
             else pure unitVal
         SLScalarEither _ idx0 hi0 _ idx1 pw _ =>
           if cid == 0 && fidx == idx0 then
-            emitCastInst ctx "trunc" cell (llvmTy ctx.mod.layouts nd.ty)
+            emitCastInst ctx "trunc" cell dstTy
           else if cid == 1 && fidx == idx1 then do
             unshifted <- emitBinOpFlags ctx "sub" "nuw" cell (mkConstInt (widthBits pw) hi0)
-            emitCastInst ctx "trunc" unshifted (llvmTy ctx.mod.layouts nd.ty)
+            emitCastInst ctx "trunc" unshifted dstTy
           else pure unitVal
         SLBitPacked slots pw _ =>
           case findBitSlot fidx slots of
             Just (off, fbw) => do
-              let bw    = widthBits pw
-                  dstTy = llvmTy ctx.mod.layouts nd.ty
+              let bw = widthBits pw
               shifted <- if off == 0 then pure cell
                          else emitBinOp ctx "lshr" cell (mkConstInt bw (cast off))
               let needMask = off + fbw < bw && not (fbw == 1 && dstTy == lI1)
@@ -380,69 +326,59 @@ emitField ctx nd sid cid fidx cell =
               emitCastInst ctx "trunc" masked dstTy
             Nothing => pure unitVal
         SLInlineProd slots _ =>
-          case findInlineSlotPos fidx 0 slots of
-            Just pos => emitExtractValue ctx cell pos (llvmTy ctx.mod.layouts nd.ty)
-            Nothing  => pure unitVal
+          maybe (pure unitVal) (\pos => emitExtractValue ctx cell pos dstTy) (findInlineSlotPos fidx slots)
         SLInlineOption _ payCid slots _ =>
-          if cid == payCid then
-            case findInlineSlotPos fidx 0 slots of
-              Just pos => emitExtractValue ctx cell (S pos) (llvmTy ctx.mod.layouts nd.ty)
-              Nothing  => pure unitVal
-          else pure unitVal
+          if cid == payCid
+            then maybe (pure unitVal) (\pos => emitExtractValue ctx cell (S pos) dstTy) (findInlineSlotPos fidx slots)
+            else pure unitVal
         SLInlineEither _ idx0 _ idx1 _ =>
           let want = if cid == 0 then idx0 else idx1 in
           if fidx == want
-            then emitExtractValue ctx cell 1 (llvmTy ctx.mod.layouts nd.ty)
+            then emitExtractValue ctx cell 1 dstTy
             else pure unitVal
         _ => case findCtor cid si >>= findLogicalField fidx of
           Nothing => failEmitVal ctx (malformed nd)
           Just slot =>
             ifST (slot.byteSize == 0)
               (pure unitVal)
-              (loadDecorated ctx (llvmTy ctx.mod.layouts nd.ty) nd.ty cell slot.byteOffset (max (alignBytes slot.align) 1) True True)
+              (loadDecorated ctx nd.ty cell slot.byteOffset (max (alignBytes slot.align) 1) True True)
 
 public export emitTag : FnCtx s -> UOpNode -> LlvmVal -> ST s LlvmVal
 emitTag fc nd cell = do
   let ctx = fc.emit
   mst <- lookupSrcTy fc nd.src
   case mst of
-    Just (TSum sid) => do
-      case findSum sid ctx.mod.layouts of
-        Nothing => failEmitVal ctx (ErrOpenType (TSum sid))
-        Just si => case si.repr of
-          SLZeroWord => pure (ci32 0)
-          SLSingle => pure (ci32 0)
-          SLInlineProd _ _ => pure (ci32 0)
-          SLBitPacked _ _ _ => pure (ci32 0)
-          SLPureEnum _ => emitCastInst ctx "zext" cell lI32
-          SLNullPtrOption atomCid payCid _ pty => do
-            isNil <- emitICmp ctx "eq" cell (nullOptionVal pty)
-            emitSelect ctx isNil (ci32 atomCid) (ci32 payCid)
-          SLScalarNiche atomCid payCid _ _ nw hi => do
-            isAtom <- emitICmp ctx "eq" cell (mkConstInt (widthBits nw) hi)
-            emitSelect ctx isAtom (ci32 atomCid) (ci32 payCid)
-          SLScalarEither _ _ hi0 _ _ pw _ => do
-            isRight <- emitICmp ctx "uge" cell (mkConstInt (widthBits pw) hi0)
-            emitCastInst ctx "zext" isRight lI32
-          SLInlineOption atomCid payCid _ _ => do
-            tag8 <- emitExtractValue ctx cell 0 lI8
-            ifST (atomCid == 0 && payCid == 1)
-              (emitCastInst ctx "zext" tag8 lI32)
-              (do isAtom <- emitICmp ctx "eq" tag8 (mkConstInt 8 0)
-                  emitSelect ctx isAtom (ci32 atomCid) (ci32 payCid))
-          SLInlineEither _ _ _ _ _ => do
-            tag8 <- emitExtractValue ctx cell 0 lI8
-            emitCastInst ctx "zext" tag8 lI32
-          SLPtrNiche payload atoms => do
-            let limit = atomLimit payload atoms
-            ifST (limit == 1)
-              (do isNil <- emitICmp ctx "eq" cell nullPtr
-                  emitSelect ctx isNil (ci32 0) (ci32 payload))
-              (do word <- emitCastInst ctx "ptrtoint" cell lI64
-                  low <- emitICmp ctx "ult" word (ci64 limit)
-                  tag <- emitCastInst ctx "trunc" word lI32
-                  emitSelect ctx low tag (ci32 payload))
-          SLTagged => loadCtorTag ctx cell si
+    Just (TSum sid) => withSum ctx sid $ \si => case si.repr of
+      SLZeroWord       => pure (ci32 0)
+      SLSingle         => pure (ci32 0)
+      SLInlineProd _ _ => pure (ci32 0)
+      SLBitPacked _ _ _ => pure (ci32 0)
+      SLPureEnum _     => emitCastInst ctx "zext" cell lI32
+      SLNullPtrOption atomCid payCid _ pty => do
+        isNil <- emitICmp ctx "eq" cell (nullOptionVal pty)
+        emitSelect ctx isNil (ci32 atomCid) (ci32 payCid)
+      SLScalarNiche atomCid payCid _ _ nw hi => do
+        isAtom <- emitICmp ctx "eq" cell (mkConstInt (widthBits nw) hi)
+        emitSelect ctx isAtom (ci32 atomCid) (ci32 payCid)
+      SLScalarEither _ _ hi0 _ _ pw _ => do
+        isRight <- emitICmp ctx "uge" cell (mkConstInt (widthBits pw) hi0)
+        emitCastInst ctx "zext" isRight lI32
+      SLInlineOption atomCid payCid _ _ => do
+        tag8 <- emitExtractValue ctx cell 0 lI8
+        ifST (atomCid == 0 && payCid == 1)
+          (emitCastInst ctx "zext" tag8 lI32)
+          (do isAtom <- emitICmp ctx "eq" tag8 (mkConstInt 8 0)
+              emitSelect ctx isAtom (ci32 atomCid) (ci32 payCid))
+      SLInlineEither _ _ _ _ _ => emitExtractValue ctx cell 0 lI8 >>= \t => emitCastInst ctx "zext" t lI32
+      SLPtrNiche payload atoms => do
+        let limit = atomLimit payload atoms
+        ifST (limit == 1)
+          (emitICmp ctx "eq" cell nullPtr >>= \isNil => emitSelect ctx isNil (ci32 0) (ci32 payload))
+          (do word <- emitCastInst ctx "ptrtoint" cell lI64
+              low <- emitICmp ctx "ult" word (ci64 limit)
+              tag <- emitCastInst ctx "trunc" word lI32
+              emitSelect ctx low tag (ci32 payload))
+      SLTagged => loadCtorTag ctx cell si
     other => failEmitVal ctx (ErrTypeMismatch nd.nodeId (TCRInvalidTag (toList other)))
 
 -- Descriptors stay in the lexical graph. No interior pointer can be
@@ -540,7 +476,7 @@ emitArrayIndex fc nd get require = do
     Just v => viewIndex ctx nd get require count v indices
   let slot = slotLayout lays nd.ty
   ep <- emitElemPtr ctx cell i slot (arrayHeaderBytes arrTy)
-  loadDecorated ctx (llvmTy lays nd.ty) nd.ty ep 0 (slotAlign slot) False False
+  loadDecorated ctx nd.ty ep 0 (slotAlign slot) False False
 
 public export
 emitScalar : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal

@@ -6,12 +6,14 @@
 ||| `compiler/uop/`, with total encoder/decoder pairs for every IR entity.
 module UOp.Wire
 
+import Array
 import Control.WellFounded
 import Data.Bits
 import Data.DPair
 import Data.List
 import Data.Nat
 import Decidable.Equality
+import Linear.Notation
 import UOp.Arena
 import UOp.Bits
 import public UOp.Digits
@@ -22,6 +24,7 @@ import UOp.Op
 import UOp.Typed
 import UOp.Types
 
+%hide Linear.Notation.(.)
 %default total
 
 ||| A function body has the same layout in every enclosing container.
@@ -164,6 +167,7 @@ data WireError
   | ErrNonCanonicalStr
   | ErrInvalidUnicodeScalar Integer
   | ErrNonCanonicalBits Width Integer
+  | ErrNonCanonicalFin Bits64 Bits64
   | ErrEmptyFieldMask
   | ErrInvalidReductionStep AcOp Ty
   | ErrAlu AluWireErr
@@ -184,6 +188,7 @@ Eq WireError where
   ErrNonCanonicalStr        == ErrNonCanonicalStr        = True
   ErrInvalidUnicodeScalar a == ErrInvalidUnicodeScalar b = a == b
   ErrNonCanonicalBits w1 n1 == ErrNonCanonicalBits w2 n2 = w1 == w2 && n1 == n2
+  ErrNonCanonicalFin b1 v1  == ErrNonCanonicalFin b2 v2  = b1 == b2 && v1 == v2
   ErrEmptyFieldMask         == ErrEmptyFieldMask         = True
   ErrInvalidReductionStep a1 t1 == ErrInvalidReductionStep a2 t2 = a1 == a2 && t1 == t2
   ErrAlu a                  == ErrAlu b                  = a == b
@@ -205,6 +210,7 @@ Show WireError where
   show ErrNonCanonicalStr          = "noncanonical string"
   show (ErrInvalidUnicodeScalar u) = "invalid Unicode scalar value: " ++ show u
   show (ErrNonCanonicalBits w n)   = "noncanonical " ++ show w ++ "-bit literal: " ++ show n
+  show (ErrNonCanonicalFin b v)    = "invalid Fin<" ++ show b ++ "> literal: " ++ show v
   show ErrEmptyFieldMask           = "empty field mask"
   show (ErrInvalidReductionStep ac t) = "invalid reduction combiner " ++ acOpName ac ++ " for " ++ show t
   show (ErrAlu e)                  = show e
@@ -212,23 +218,6 @@ Show WireError where
   show (ErrUnwritable _)           = "a constant would be read back as another"
   show (ErrUnwritableFunction fn)  = "invalid function ordinal f" ++ show fn
   show (ErrModuleIdentity err) = show err
-
-||| Combined decode-and-verify error for verified binary ingress.
-public export
-data WireVerifyError
-  = ErrWire WireError
-  | ErrVerify VerifyError
-
-public export
-Eq WireVerifyError where
-  ErrWire a   == ErrWire b   = a == b
-  ErrVerify a == ErrVerify b = a == b
-  _           == _           = False
-
-public export
-Show WireVerifyError where
-  show (ErrWire e)   = show e
-  show (ErrVerify e) = show e
 
 ||| Definitional `Either` bind so structural codec round-trip proofs reduce
 ||| directly without dictionary-passing overhead.
@@ -276,6 +265,7 @@ public export
 Canonical : (a -> List Bits8) -> (List Bits8 -> Either WireError (a, List Bits8)) -> Type
 Canonical enc dec = (bs : List Bits8) -> Yields (Wrote enc bs) (dec bs)
 
+public export
 0 readWirePrefixCanon : (other : WireError) -> (pref, bs : List Bits8) ->
                         Yields (\rest => pref ++ rest = bs) (readWirePrefix other pref bs)
 readWirePrefixCanon _ [] _ = Gave Refl
@@ -367,7 +357,7 @@ readAsCanon _ (Left _) _ = Failed
 readAsCanon enc (Right (x, other)) bs = andThen (readWirePrefixCanon other (enc x) bs) $ \_, ok => Gave ok
 
 -- Digits spell a number unless the bytes end first.
-spelled : Maybe Nat -> (Nat -> (a, WireError)) -> Either WireError (a, WireError)
+spelled : Maybe t -> (t -> (a, WireError)) -> Either WireError (a, WireError)
 spelled Nothing  _ = Left ErrEOF
 spelled (Just n) f = Right (f n)
 
@@ -508,7 +498,7 @@ decodeChar bs = bindE (decodeNat bs) $ \(cp, rest) => scalar cp rest
 
 0 scalarCanon : (cp : _) -> (rest : List Bits8) -> encodeNat cp ++ rest = bs ->
                 Yields (Wrote Wire.encodeChar bs) (scalar cp rest)
-scalarCanon cp rest ok with (the Nat (cast (the Char (cast cp))) == cp) proof agree
+scalarCanon cp rest ok with (the _ (cast (the Char (cast cp))) == cp) proof agree
   _ | False = Failed
   _ | True  = Gave (trans (cong (\n => encodeNat n ++ rest) (equalNatSound _ cp agree)) ok)
 
@@ -681,19 +671,45 @@ tyTagFromCodeCanon = decodeCodeTableCanon tyTagCode allTyTags
 
 public export
 packed4Decode : Bits8 -> Maybe Packed4Kind
-packed4Decode = decodeCodeTable packed4Code [P4E2M1, P4S4, P4U4]
+packed4Decode b =
+  case decEq b 0 of
+    Yes _ => Just P4E2M1
+    No  _ => case decEq b 1 of
+      Yes _ => Just P4S4
+      No  _ => case decEq b 2 of
+        Yes _ => Just P4U4
+        No  _ => Nothing
 
 public export
-0 packed4DecodeCanon : (b : Bits8) -> (k : Packed4Kind) -> packed4Decode b = Just k -> packed4Code k = b
-packed4DecodeCanon = decodeCodeTableCanon packed4Code [P4E2M1, P4S4, P4U4]
+0 packed4FromCodeCanon : (b : Bits8) -> (k : Packed4Kind) -> packed4Decode b = Just k -> packed4Code k = b
+packed4FromCodeCanon b k eq with (decEq b 0)
+  _ | Yes p = case eq of Refl => sym p
+  _ | No _ with (decEq b 1)
+    _ | Yes p = case eq of Refl => sym p
+    _ | No _ with (decEq b 2)
+      _ | Yes p = case eq of Refl => sym p
+      _ | No _ = absurd eq
 
 public export
 ownershipDecode : Bits8 -> Maybe OwnershipMode
-ownershipDecode = decodeCodeTable ownershipCode [Borrow, Owned, Unique]
+ownershipDecode b =
+  case decEq b 0 of
+    Yes _ => Just Borrow
+    No  _ => case decEq b 1 of
+      Yes _ => Just Owned
+      No  _ => case decEq b 2 of
+        Yes _ => Just Unique
+        No  _ => Nothing
 
 public export
-0 ownershipDecodeCanon : (b : Bits8) -> (m : OwnershipMode) -> ownershipDecode b = Just m -> ownershipCode m = b
-ownershipDecodeCanon = decodeCodeTableCanon ownershipCode [Borrow, Owned, Unique]
+0 ownershipFromCodeCanon : (b : Bits8) -> (m : OwnershipMode) -> ownershipDecode b = Just m -> ownershipCode m = b
+ownershipFromCodeCanon b m eq with (decEq b 0)
+  _ | Yes p = case eq of Refl => sym p
+  _ | No _ with (decEq b 1)
+    _ | Yes p = case eq of Refl => sym p
+    _ | No _ with (decEq b 2)
+      _ | Yes p = case eq of Refl => sym p
+      _ | No _ = absurd eq
 
 ||| Linear-time difference-list `Ty` encoder (exhaustive over all 26 constructors).
 public export
@@ -880,6 +896,15 @@ public export
 constTagFromCodeCanon = decodeCodeTableCanon constTagCode allConstTags
 
 public export
+canonFin : Bits64 -> Bits64 -> Bool
+canonFin b v = b >= 2 && v < b
+
+public export
+checkCanonFin : (b, v : Bits64) -> List Bits8 -> BoolDec (canonFin b v) -> Either WireError (ConstVal, List Bits8)
+checkCanonFin b v rest (IsTrue _)  = Right (CFin b v, rest)
+checkCanonFin b v _    (IsFalse _) = Left (ErrNonCanonicalFin b v)
+
+public export
 encodeConst : ConstVal -> List Bits8
 encodeConst CUnit         = [constTagCode CTUnit]
 encodeConst (CBool b)     = constTagCode CTBool :: encodeBool b
@@ -920,7 +945,7 @@ decodeConst bs =
     CTFin =>
       bindE (decodeBits64LE rest) $ \(b, r1) =>
       bindE (decodeBits64LE r1) $ \(v, r2) =>
-      Right (CFin b v, r2)
+      checkCanonFin b v r2 (decideBool (canonFin b v))
 
 public export
 encodeHoleKind : HoleKind -> List Bits8
@@ -1322,7 +1347,7 @@ addresses : List1 FnId -> Nat -> List FnGraph -> Either WireError ()
 addresses roots count fns = do
   mapFst ErrModuleIdentity (distinctLabels fns)
   mapFst (ErrModuleIdentity . ErrAdmitVerify) (checkRoots present roots)
-  walk 0 fns
+  walk (idAt 0) fns
   where
     present : FnId -> Bool
     present fn = fn.ordinal < count
@@ -1330,12 +1355,12 @@ addresses roots count fns = do
     refers node = case directCall node of
       Just call => unless (present call.callee) (Left (ErrUnwritableFunction call.callee))
       Nothing => Right ()
-    walk : Nat -> List FnGraph -> Either WireError ()
-    walk i [] = unless (i == count) (Left (ErrUnwritableFunction (idAt i)))
+    walk : FnId -> List FnGraph -> Either WireError ()
+    walk i [] = unless (i.ordinal == count) (Left (ErrUnwritableFunction i))
     walk i (f :: fs) = do
-      unless (f.fnId.ordinal == i) (Left (ErrUnwritableFunction f.fnId))
+      unless (f.fnId == i) (Left (ErrUnwritableFunction f.fnId))
       traverse_ refers f.nodes
-      walk (S i) fs
+      walk (idAt (S i.ordinal)) fs
 
 ||| Frame the module's function bodies. A buffered writer can emit the
 ||| header with an empty tail, then encode one function at a time.
@@ -1349,16 +1374,67 @@ encodeModuleHeader m bodies =
   ++ encodeNat (length m.fns)
   ++ bodies
 
-||| Relocate by id. Labels have to be distinct, but never select a callee.
+||| Relocate by id. Rejects duplicate or out-of-range function ordinals, and
+||| avoids cloning when the module is already densely numbered `0..count-1`.
 export
 numbered : UIRModule -> Either WireError (UIRModule, FnId -> Either WireError FnId)
 numbered m = do
-  let positions = factsFrom Nothing m.nextFn (zipWith (\f, i => (f.fnId, Just (the FnId (idAt i)))) m.fns [0 .. length m.fns])
-      place = \fn => maybe (Left (ErrUnwritableFunction fn)) Right (factAt positions fn)
-      moved = \nd => maybe (Right nd) (\ct => (\fn => retargetCall nd fn nd.src) <$> place ct.callee) (directCall nd)
-  roots <- traverse place m.roots
-  fns <- traverse (\f => do { fn <- place f.fnId; nodes <- traverse moved f.nodes; Right ({ fnId := fn, nodes := nodes } f) }) m.fns
-  Right ({ roots := roots, nextFn := boundAt (length fns), fns := fns } m, place)
+  let count = length m.fns
+      alreadyDense = isDense (idAt 0) m.fns
+  if alreadyDense
+    then do
+      let ok = \fn => if fn.ordinal < count then Right fn else Left (ErrUnwritableFunction fn)
+      traverse_ (\fn => ignore (ok fn)) (forget m.roots)
+      traverse_ (\f => traverse_ (\nd => maybe (Right ()) (ignore . ok . (.callee)) (directCall nd)) f.nodes) m.fns
+      Right ({ nextFn := boundAt count } m, ok)
+    else do
+      positions <- buildPositions m.nextFn m.fns
+      let place = \fn => case checkIndex m.nextFn.size fn.ordinal of
+                           Nothing => Left (ErrUnwritableFunction fn)
+                           Just k  => maybe (Left (ErrUnwritableFunction fn)) Right (index1 positions k)
+      roots <- mapRoots place m.roots
+      fns <- traverseE (remapFn place) m.fns []
+      Right ({ roots := roots, nextFn := boundAt count, fns := fns } m, place)
+  where
+    traverseE : (a -> Either WireError b) -> List a -> List b -> Either WireError (List b)
+    traverseE _ [] acc = Right (reverse acc)
+    traverseE f (x :: xs) acc = case f x of
+      Left err => Left err
+      Right y  => traverseE f xs (y :: acc)
+
+    isDense : FnId -> List FnGraph -> Bool
+    isDense _ [] = True
+    isDense i (f :: fs) = f.fnId == i && isDense (idAt (S i.ordinal)) fs
+
+    buildPositions : (b : Bound Functions) -> List FnGraph -> Either WireError (Vector b.size (Maybe FnId))
+    buildPositions end fs =
+      unrestricted (LArray.withArray [<end.size] Nothing (fill end (idAt 0) fs))
+      where
+        fill : (b : Bound Functions) -> FnId -> List FnGraph -> (1 arr : LArray [<b.size] (Maybe FnId)) ->
+               !* (Either WireError (Vector b.size (Maybe FnId)))
+        fill b _ [] arr = case LArray.freeze arr of
+          MkBang slots => MkBang (Right slots)
+        fill b i (f :: rest) arr = case checkIndex b.size f.fnId.ordinal of
+          Nothing => case LArray.freeze arr of
+            MkBang _ => MkBang (Left (ErrUnwritableFunction f.fnId))
+          Just k => case LArray.exchange arr [<k] (Just i) of
+            Just _  # next => case LArray.freeze next of
+              MkBang _ => MkBang (Left (ErrUnwritableFunction f.fnId))
+            Nothing # next => fill b (idAt (S i.ordinal)) rest next
+
+    remapNode : (FnId -> Either WireError FnId) -> UOpNode -> Either WireError UOpNode
+    remapNode place nd = case directCall nd of
+      Nothing => Right nd
+      Just ct => map (\fn => retargetCall nd fn nd.src) (place ct.callee)
+
+    remapFn : (FnId -> Either WireError FnId) -> FnGraph -> Either WireError FnGraph
+    remapFn place f = do
+      fn <- place f.fnId
+      nodes <- traverseE (remapNode place) f.nodes []
+      Right ({ fnId := fn, nodes := nodes } f)
+
+    mapRoots : (FnId -> Either WireError FnId) -> List1 FnId -> Either WireError (List1 FnId)
+    mapRoots place (r ::: rs) = [| place r ::: traverseE place rs [] |]
 
 public export
 encodeModule : UIRModule -> List Bits8
@@ -1376,13 +1452,3 @@ decodeModule bytes =
   case trailing of
     [] => bindE (addresses roots count fns) $ \() => Right (MkUIRModule roots (boundAt count) sums families fns)
     _  => Left (ErrTrailingBytes ContainerModule)
-
-export
-decodeVerifiedModule : (ph : Phase) -> (imports : RustRegistry) -> List Bits8 ->
-                       Either WireVerifyError (VerifiedModule ph imports)
-decodeVerifiedModule ph imports bs =
-  case decodeModule bs of
-    Left err => Left (ErrWire err)
-    Right m  => case verifyModule ph imports m of
-      Left err => Left (ErrVerify err)
-      Right vm => Right vm

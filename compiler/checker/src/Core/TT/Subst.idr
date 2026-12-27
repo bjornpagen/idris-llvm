@@ -18,6 +18,11 @@ public export
 empty : Subst tm Scope.empty vars
 empty = []
 
+public export
+mapSubst : {0 tm : Scoped} -> {0 ds, vars1, vars2 : Scope} ->
+           (tm vars1 -> tm vars2) -> Subst tm ds vars1 -> Subst tm ds vars2
+mapSubst _ [] = []
+mapSubst f (t :: ts) = f t :: mapSubst f ts
 
 namespace Var
 
@@ -26,6 +31,15 @@ namespace Var
   index [] (MkVar p) impossible
   index (t :: _) (MkVar First) = t
   index (_ :: ts) (MkVar (Later p)) = index ts (MkVar p)
+
+export
+0 mapSubstIndex : {0 tm : Scoped} -> {0 ds, vars1, vars2 : Scope} ->
+                  (f : tm vars1 -> tm vars2) ->
+                  (s : Subst tm ds vars1) -> (v : Var ds) ->
+                  Var.index (mapSubst f s) v = f (Var.index s v)
+mapSubstIndex _ [] (MkVar _) impossible
+mapSubstIndex f (t :: _) (MkVar First) = Refl
+mapSubstIndex f (_ :: ts) (MkVar (Later p)) = mapSubstIndex f ts (MkVar p)
 
 -- What a variable becomes once values are put in for the variables of
 -- `dropped`, each step a function of the side `locateVar` finds it on, and

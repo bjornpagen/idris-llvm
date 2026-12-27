@@ -163,7 +163,7 @@ mutual
                     (opts : Evaluation) ->
                     Env Term free -> LocalEnv free vars ->
                     Term (x :: Scope.addInner ext vars) -> List (FC, Closure free) -> ScopeClosure free
-       Applied : Defs -> (opts : Evaluation) -> Env Term free -> ScopeClosure free -> List (FC, Closure free) -> ScopeClosure free
+       Applied : (opts : Evaluation) -> Env Term free -> ScopeClosure free -> List (FC, Closure free) -> ScopeClosure free
        ||| The scope of a `let` the evaluation shares: its argument is
        ||| shared with the `let`'s value (`MkSharedClosure`).
        Sharing : (value : Closure free) -> ScopeClosure free -> ScopeClosure free
@@ -319,34 +319,3 @@ HasNames (NF free) where
   resolved defs (NPrimVal fc cst) = pure $ NPrimVal fc cst
   resolved defs (NErased fc imp) = pure $ NErased fc imp
   resolved defs (NType fc n) = pure $ NType fc !(resolved defs n)
-
-export
-Show (NF free) where
-  show (NBind _ x (Lam _ c info ty) _)
-    = "\\" ++ withPiInfo info (showCount c ++ show x ++ " : " ++ show ty) ++
-      " => [closure]"
-  show (NBind _ x (Let _ c val ty) _)
-    = "let " ++ showCount c ++ show x ++ " : " ++ show ty ++
-      " = " ++ show val ++ " in [closure]"
-  show (NBind _ x (Pi _ c info ty) _)
-    = withPiInfo info (showCount c ++ show x ++ " : " ++ show ty) ++
-      " -> [closure]"
-  show (NBind _ x (PVar _ c info ty) _)
-    = withPiInfo info ("pat " ++ showCount c ++ show x ++ " : " ++ show ty) ++
-      " => [closure]"
-  show (NBind _ x (PLet _ c val ty) _)
-    = "plet " ++ showCount c ++ show x ++ " : " ++ show ty ++
-      " = " ++ show val ++ " in [closure]"
-  show (NBind _ x (PVTy _ c ty) _)
-    = "pty " ++ showCount c ++ show x ++ " : " ++ show ty ++
-      " => [closure]"
-  show (NApp _ hd args) = "%NApp " ++ show hd ++ " [" ++ show (length args) ++ " closures]"
-  show (NDCon _ n _ _ args) = "%NDCon " ++ show n ++ " [" ++ show (length args) ++ " closures]"
-  show (NTCon _ n _ args) = "%NTCon " ++ show n ++ " [" ++ show (length args) ++ " closures]"
-  show (NAs _ _ n tm) = "%NAs " ++ show n ++ "@" ++ show tm
-  show (NDelayed _ _ tm) = "%Delayed " ++ show tm
-  show (NDelay {}) = "%Delay [closure]"
-  show (NForce _ _ tm args) = "%Force " ++ show tm ++ " [" ++ show (length args) ++ " closures]"
-  show (NPrimVal _ c) = show c
-  show (NErased {}) = "[__]"
-  show (NType {}) = "Type"

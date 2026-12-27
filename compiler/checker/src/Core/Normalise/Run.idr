@@ -338,7 +338,7 @@ outerWalked inner (StuckWith b locs) = StuckWith b (dropInner inner locs)
 ||| before the first that binds a name, which would name a part of it.
 export
 triedOnResult : ScopeClosure free -> List (CaseAlt' t args) -> List (CaseAlt' t args)
-triedOnResult (Applied _ _ _ sc _) alts = triedOnResult sc alts
+triedOnResult (Applied _ _ sc _) alts = triedOnResult sc alts
 triedOnResult (Sharing _ sc) alts = triedOnResult sc alts
 triedOnResult (Evaluating _ _ _ _ sc _) alts = if isJust (shrink sc (Drop Refl)) then alts else takeWhile bindsNothing alts
   where
@@ -409,7 +409,9 @@ primitiveTable ev op = case tableOf ev of
 
 public export
 asserts : GlobalDef -> Bool
-asserts d = fullname d == NS builtinNS (knownUN Kassert_total)
+asserts d =
+  let n = fullname d
+  in n == NS builtinNS (knownUN Kassert_total) || n == NS builtinNS (knownUN Kassert_smaller)
 
 ||| A solved hole substitutes its right-hand side. It has no termination
 ||| verdict of its own. Names in that solution still need their own verdict.
@@ -421,6 +423,9 @@ unfolds defs opts res = case opts.unfolding of
   KeepsAssertions => visibleIn defs res && not (asserts res)
   TotalDefinitions => case res.definition of
     PMDef (MkPMDefInfo (SolvedHole _) _) _ _ => not res.isEscapeHatch
+    Builtin BelieveMe => False
+    Builtin Crash => False
+    Builtin _ => not res.isEscapeHatch && case res.totality.isCovering of IsCovering => True; _ => False
     _ => isTrustedTotal res && not (asserts res)
 
 ||| A closed natural of the Prelude's `Nat` held as its count, the natural

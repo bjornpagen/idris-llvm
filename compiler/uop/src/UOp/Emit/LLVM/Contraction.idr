@@ -44,18 +44,24 @@ abiParams i (role :: rest) =
                    else [pointer (x ++ ".ref"), "  " ++ x ++ " = load i64, ptr " ++ x ++ ".ref" ++ alignment]
   in slot :: (loadSlot ++ abiParams (S i) rest)
 
+loopHead : String -> String -> String -> List String -> List String
+loopHead tag lo step phis =
+  let v = "%" ++ tag in
+  [ "  br label " ++ v ++ ".start"
+  , tag ++ ".start:"
+  , "  br label " ++ v ++ ".head"
+  , tag ++ ".head:"
+  , "  " ++ v ++ " = phi i64 [ " ++ lo ++ ", " ++ v ++ ".start ], [ " ++ v ++ ".next, " ++ step ++ " ]"
+  ] ++ phis
+
 -- Each block starts at the first unprocessed index. Checking remaining
 -- length before the step avoids both overflow and a padded memory access.
 strip : String -> String -> String -> Nat -> (String -> String -> Nat -> List String) -> List String
 strip tag lo hi width body =
   let v = "%" ++ tag
       w = show width in
-  [ "  br label " ++ v ++ ".start"
-  , tag ++ ".start:"
-  , "  br label " ++ v ++ ".head"
-  , tag ++ ".head:"
-  , "  " ++ v ++ " = phi i64 [ " ++ lo ++ ", " ++ v ++ ".start ], [ " ++ v ++ ".next, " ++ v ++ ".step ]"
-  , "  " ++ v ++ ".left = sub i64 " ++ hi ++ ", " ++ v
+  loopHead tag lo (v ++ ".step") [] ++
+  [ "  " ++ v ++ ".left = sub i64 " ++ hi ++ ", " ++ v
   , "  " ++ v ++ ".more = icmp sge i64 " ++ v ++ ".left, " ++ w
   , "  br i1 " ++ v ++ ".more, label " ++ v ++ ".body, label " ++ v ++ ".done"
   , tag ++ ".body:"
@@ -91,12 +97,7 @@ reduce tag hi ty seed sums terms =
       phi = \s => "  " ++ s ++ " = phi " ++ ty ++ " [ " ++ seed ++ ", " ++ v ++ ".start ], [ "
                     ++ s ++ ".next, " ++ v ++ ".body ]"
       add = \s => "  " ++ s ++ ".next = fadd " ++ ty ++ " " ++ s ++ ", " ++ s ++ ".term" in
-  [ "  br label " ++ v ++ ".start"
-  , tag ++ ".start:"
-  , "  br label " ++ v ++ ".head"
-  , tag ++ ".head:"
-  , "  " ++ v ++ " = phi i64 [ 0, " ++ v ++ ".start ], [ " ++ v ++ ".next, " ++ v ++ ".body ]"
-  ] ++ map phi sums ++
+  loopHead tag "0" (v ++ ".body") (map phi sums) ++
   [ "  " ++ v ++ ".more = icmp slt i64 " ++ v ++ ", " ++ hi
   , "  br i1 " ++ v ++ ".more, label " ++ v ++ ".body, label " ++ v ++ ".done"
   , tag ++ ".body:"

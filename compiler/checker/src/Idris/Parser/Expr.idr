@@ -390,6 +390,20 @@ parseOpExprBase q indents env rec le st =
 isParenOpen : TokTag -> Bool
 isParenOpen t = t == TOK_SYM_PAREN || t == TOK_SYM_DOT_PAREN || t == TOK_SYM_QUOTE_PAREN
 
+-- Shared zero-alloc flat-array paren scanner: returns the index immediately
+-- after the matching `)` for an open paren at `start - 1`, or `Nothing`.
+scanCloseParen : TokenTape -> (i : Int) -> (depth : Int) -> (fuel : Nat) -> IO (Maybe Int)
+scanCloseParen _ _ _ Z = pure Nothing
+scanCloseParen tape i depth (S fuel) = do
+  t <- tapeTagIO tape i
+  if isParenOpen t then scanCloseParen tape (i + 1) (depth + 1) fuel
+    else if t == TOK_SYM_PAREN_CLOSE then
+      if depth == 1 then pure (Just (i + 1))
+        else if depth > 1 then scanCloseParen tape (i + 1) (depth - 1) fuel
+        else pure Nothing
+    else if t == TOK_END_INPUT then pure Nothing
+    else scanCloseParen tape (i + 1) depth fuel
+
 -- Zero-alloc flat-array lookahead: can `(` at `pos` possibly start an
 -- autobind operator `(pat : ty <- e) op rhs` or `(pat <- e) op rhs`?
 -- Requires `:` or `<-` at paren-depth 1 AND `TOK_SYMBOL`/`TOK_SYM_BACKQUOTE`
@@ -398,7 +412,6 @@ hasAutobindShape : PRead -> Int -> IO Bool
 hasAutobindShape env pos =
   let start = pos + 1
       cnt   = env.tape.count
-      fuel : Nat
       fuel  = if start < cnt then cast (cnt - start) else Z
   in go start 1 False fuel
   where
@@ -430,29 +443,17 @@ hasExplicitPiShape env pos = do
     else
       let p3   = p2 + 1
           cnt  = env.tape.count
-          fuel : Nat
           fuel = if p3 < cnt then cast (cnt - p3) else Z
       in skipNames p3 fuel
   where
-    skipToClose : Int -> Int -> Nat -> IO Bool
-    skipToClose _ _ Z = pure False
-    skipToClose i depth (S fuel) = do
-      t <- tapeTagIO env.tape i
-      if isParenOpen t then skipToClose (i + 1) (depth + 1) fuel
-        else if t == TOK_SYM_PAREN_CLOSE then
-          if depth == 1 then do
-              tNext <- tapeTagIO env.tape (i + 1)
-              pure (tNext == TOK_SYM_ARROW || tNext == TOK_SYM_FAT_ARROW)
-            else if depth > 1 then skipToClose (i + 1) (depth - 1) fuel
-            else pure False
-        else if t == TOK_END_INPUT then pure False
-        else skipToClose (i + 1) depth fuel
-
     skipNames : Int -> Nat -> IO Bool
     skipNames _ Z = pure False
     skipNames i (S fuel) = do
       t <- tapeTagIO env.tape i
-      if t == TOK_SYM_COLON then skipToClose (i + 1) 1 fuel
+      if t == TOK_SYM_COLON then do
+          Just after <- scanCloseParen env.tape (i + 1) 1 fuel | Nothing => pure False
+          tNext <- tapeTagIO env.tape after
+          pure (tNext == TOK_SYM_ARROW || tNext == TOK_SYM_FAT_ARROW)
         else if t == TOK_SYM_COMMA then do
           tN <- tapeTagIO env.tape (i + 1)
           if tN == TOK_IDENT || tN == TOK_SYM_UNDERSCORE then

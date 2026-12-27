@@ -10,7 +10,9 @@ import Core.Primitives
 addPrim : {auto c : Ref Ctxt Defs} ->
           Prim -> Core ()
 addPrim p
-    = addBuiltin (UN (Basic !(intern (called p)))) (type p) (totality p) (fn p)
+    = do let n = UN (Basic !(intern (called p)))
+         addBuiltin n (type p) (totality p) (fn p)
+         when p.escapeHatch (setIsEscapeHatch emptyFC n)
 
 export
 addPrimitives : {auto c : Ref Ctxt Defs} -> Core ()

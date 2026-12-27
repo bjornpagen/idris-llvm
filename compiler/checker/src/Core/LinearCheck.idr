@@ -343,8 +343,7 @@ mutual
            tynf <- getNF gty
            case tynf of
                 NDelayed _ r narg
-                    => do defs <- get Ctxt
-                          pure (TForce fc r val', glueBack defs env narg, u)
+                    => pure (TForce fc r val', glueBack env narg, u)
                 _ => throw (GenericMsg fc "Not a delayed type")
   lcheck rig env (PrimVal fc c)
       = pure (PrimVal fc c, gErased fc, [])
@@ -526,7 +525,7 @@ mutual
                    do let checkRig = rigf |*| rig
                       (a', aused) <- usedArg checkRig env a
                       sc' <- applyScope defs scdone (toClosure defaultOpts env a')
-                      pure (App fc f' a', glueBack defs env sc', interleave aused fused)
+                      pure (App fc f' a', glueBack env sc', interleave aused fused)
                 NApp _ (NRef _ n) _ =>
                       do Just _ <- lookupCtxtExact n (gamma defs)
                               | _ => throw (UndefinedName fc n)
@@ -567,8 +566,7 @@ mutual
                       ++ show !(toFullNames n) ++ " (" ++ show !(toFullNames ty)
                       ++ " not a function type)"))
   lcheckMeta rig env fc n idx [] chk nty
-      = do defs <- get Ctxt
-           pure (Meta fc n idx (reverse chk), glueBack defs env nty, [])
+      = pure (Meta fc n idx (reverse chk), glueBack env nty, [])
 
 
 -- Linearity check an elaborated term.

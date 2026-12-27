@@ -97,7 +97,7 @@ elabScript rig fc nest env (NDCon _ n _ _ args) = do
       idx <- resolveName (knownUN KElabScript)
       e <- newRef EST (initEStateSub idx env Refl)
       (checked, _) <- runDelays (const True) $
-          check rig (initElabInfo InExpr) nest env syntax (Just (glueBack defs env expected))
+          check rig (initElabInfo InExpr) nest env syntax (Just (glueBack env expected))
       nfCleared !(get Ctxt) env checked
     action _ (Just KElabQuote) [_, tm] = do
       defs <- get Ctxt

@@ -171,6 +171,25 @@ public export
 localOf : FC -> Maybe Bool -> Var vars -> Term vars
 localOf fc r (MkVar p) = Local fc r _ p
 
+||| A term that is the local at index `i`, whatever its proof.
+public export
+data LocalAt : FC -> Maybe Bool -> Nat -> Term vars -> Type where
+  IsLocalAt : {0 p : IsVar nm i vars} -> LocalAt fc r i (Local fc r i p)
+
+0 localSameName : (0 p : IsVar n i vars) -> (0 q : IsVar m i vars) -> n = m ->
+                  Local fc r i p = Local fc r i q
+localSameName p q Refl = cong (\x => Local fc r i x) (isVarUnique p q)
+
+||| Two terms that are the local at one index, at one location with one hint, are one term.
+export
+0 localAtSame : LocalAt fc r i t -> LocalAt fc r i u -> t = u
+localAtSame (IsLocalAt {p}) (IsLocalAt {p = q}) = localSameName p q (isVarName p q)
+
+||| The local at a variable's index is the local at that index.
+export
+0 localOfIdx : (w : Var vars) -> LocalAt fc r (varIdx w) (localOf fc r w)
+localOfIdx (MkVar p) = IsLocalAt
+
 ------------------------------------------------------------------------
 -- A scope action only decides how to cross a binder and how to read a
 -- local. Substitution weakens an inserted value, never visits it again
@@ -417,35 +436,6 @@ IsScoped Term where
 -- A local is its location, its `let` hint and its index: the name and the
 -- proof are erased, and two proofs that a name is at an index are one. So
 -- a proof over terms reads off an operation which local it makes, by
--- index, and two locals it reads so are one term.
-
-||| A term that is the local at index `i`, whatever its proof.
-public export
-data LocalAt : FC -> Maybe Bool -> Nat -> Term vars -> Type where
-  IsLocalAt : {0 p : IsVar nm i vars} -> LocalAt fc r i (Local fc r i p)
-
-0 localSameName : (0 p : IsVar n i vars) -> (0 q : IsVar m i vars) -> n = m ->
-                  Local fc r i p = Local fc r i q
-localSameName p q Refl = cong (\x => Local fc r i x) (isVarUnique p q)
-
-||| Two terms that are the local at one index, at one location with one
-||| hint, are one term.
-export
-0 localAtSame : LocalAt fc r i t -> LocalAt fc r i u -> t = u
-localAtSame (IsLocalAt {p}) (IsLocalAt {p = q}) = localSameName p q (isVarName p q)
-
-||| The local at a variable's index is the local at that index.
-export
-0 localOfIdx : (w : Var vars) -> LocalAt fc r (varIdx w) (localOf fc r w)
-localOfIdx (MkVar p) = IsLocalAt
-
-||| Weakening a local past `ns` adds their count to its index.
-export
-0 weakenLocalAt : (s : SizeOf ns) -> (0 p : IsVar nm idx vars) ->
-                  LocalAt fc r (size s + idx) (weakenNs s (Local fc r idx p))
-weakenLocalAt (MkSizeOf Z HasLength.Z) p = IsLocalAt
-weakenLocalAt (MkSizeOf (S k) (HasLength.S hl)) p = IsLocalAt
-
 ------------------------------------------------------------------------
 -- Smart constructors
 
@@ -594,115 +584,53 @@ Eq (Term vars) where
   (==) = eqTerm
 
 ------------------------------------------------------------------------
--- Scope checking
+-- Shared structural-sharing term traversal & scope checking
 
--- A bound reference to a name of `vars` becomes the local of that name,
--- past the binders of the term it is under (`inner`), preserving full
--- structural sharing on every unchanged subtree (`Nothing` = unchanged,
--- zero allocations). A term names its own binders by locals, so a bound
--- reference is always to the scope around it: a binder of the term that
--- has the same name does not take it. Each kind of node that holds terms
--- is traversed by a function of its own, so that every recursive call is
--- on a part of its argument.
-mutual
-  resolvePiOpt : {0 inner : Scope} -> SizeOf inner -> (vars : Scope) ->
-                 PiInfo (Term (inner ++ vars)) -> Maybe (PiInfo (Term (inner ++ vars)))
-  resolvePiOpt s vars (DefImplicit t) =
-    case resolveUnderOpt s vars t of
-      Nothing => Nothing
-      Just t' => Just (DefImplicit t')
-  resolvePiOpt _ _ _ = Nothing
+opt2 : (a -> b -> c) -> a -> b -> Maybe a -> Maybe b -> Maybe c
+opt2 _ _ _ Nothing Nothing = Nothing
+opt2 k x _ Nothing (Just y') = Just (k x y')
+opt2 k _ y (Just x') Nothing = Just (k x' y)
+opt2 k _ _ (Just x') (Just y') = Just (k x' y')
 
-  resolveBinderOpt : {0 inner : Scope} -> SizeOf inner -> (vars : Scope) ->
-                     Binder (Term (inner ++ vars)) -> Maybe (Binder (Term (inner ++ vars)))
-  resolveBinderOpt s vars (Lam fc c p ty) =
-    case resolvePiOpt s vars p of
-      Nothing => case resolveUnderOpt s vars ty of
-        Nothing => Nothing
-        Just ty' => Just (Lam fc c p ty')
-      Just p' => Just (Lam fc c p' (fromMaybe ty (resolveUnderOpt s vars ty)))
-  resolveBinderOpt s vars (Let fc c val ty) =
-    case resolveUnderOpt s vars val of
-      Nothing => case resolveUnderOpt s vars ty of
-        Nothing => Nothing
-        Just ty' => Just (Let fc c val ty')
-      Just val' => Just (Let fc c val' (fromMaybe ty (resolveUnderOpt s vars ty)))
-  resolveBinderOpt s vars (Pi fc c p ty) =
-    case resolvePiOpt s vars p of
-      Nothing => case resolveUnderOpt s vars ty of
-        Nothing => Nothing
-        Just ty' => Just (Pi fc c p ty')
-      Just p' => Just (Pi fc c p' (fromMaybe ty (resolveUnderOpt s vars ty)))
-  resolveBinderOpt s vars (PVar fc c p ty) =
-    case resolvePiOpt s vars p of
-      Nothing => case resolveUnderOpt s vars ty of
-        Nothing => Nothing
-        Just ty' => Just (PVar fc c p ty')
-      Just p' => Just (PVar fc c p' (fromMaybe ty (resolveUnderOpt s vars ty)))
-  resolveBinderOpt s vars (PLet fc c val ty) =
-    case resolveUnderOpt s vars val of
-      Nothing => case resolveUnderOpt s vars ty of
-        Nothing => Nothing
-        Just ty' => Just (PLet fc c val ty')
-      Just val' => Just (PLet fc c val' (fromMaybe ty (resolveUnderOpt s vars ty)))
-  resolveBinderOpt s vars (PVTy fc c ty) =
-    case resolveUnderOpt s vars ty of
-      Nothing => Nothing
-      Just ty' => Just (PVTy fc c ty')
+||| Bottom-up/leaf-short-circuiting structural-sharing traversal over a term,
+||| tracking accumulated binder depth (`SizeOf outer`). Returns `Nothing` on
+||| unchanged subtrees so callers allocate zero nodes when nothing changes.
+export
+mapTermOpt : {0 vars : Scope} ->
+             ({0 outer : Scope} -> SizeOf outer -> Term (outer ++ vars) -> Maybe (Term (outer ++ vars))) ->
+             Term vars -> Maybe (Term vars)
+mapTermOpt f = go zero
+  where
+    mutual
+      goPi : {0 outer : Scope} -> SizeOf outer -> PiInfo (Term (outer ++ vars)) -> Maybe (PiInfo (Term (outer ++ vars)))
+      goPi s (DefImplicit t) = DefImplicit <$> go s t
+      goPi _ _ = Nothing
 
-  resolveTermsOpt : {0 inner : Scope} -> SizeOf inner -> (vars : Scope) ->
-                    List (Term (inner ++ vars)) -> Maybe (List (Term (inner ++ vars)))
-  resolveTermsOpt _ _ [] = Nothing
-  resolveTermsOpt s vars (t :: ts) =
-    case resolveUnderOpt s vars t of
-      Nothing => case resolveTermsOpt s vars ts of
-        Nothing => Nothing
-        Just ts' => Just (t :: ts')
-      Just t' => Just (t' :: fromMaybe ts (resolveTermsOpt s vars ts))
+      goBinder : {0 outer : Scope} -> SizeOf outer -> Binder (Term (outer ++ vars)) -> Maybe (Binder (Term (outer ++ vars)))
+      goBinder s (Lam fc c p ty) = opt2 (Lam fc c) p ty (goPi s p) (go s ty)
+      goBinder s (Let fc c val ty) = opt2 (Let fc c) val ty (go s val) (go s ty)
+      goBinder s (Pi fc c p ty) = opt2 (Pi fc c) p ty (goPi s p) (go s ty)
+      goBinder s (PVar fc c p ty) = opt2 (PVar fc c) p ty (goPi s p) (go s ty)
+      goBinder s (PLet fc c val ty) = opt2 (PLet fc c) val ty (go s val) (go s ty)
+      goBinder s (PVTy fc c ty) = PVTy fc c <$> go s ty
 
-  resolveUnderOpt : {0 inner : Scope} -> SizeOf inner -> (vars : Scope) ->
-                    Term (inner ++ vars) -> Maybe (Term (inner ++ vars))
-  resolveUnderOpt s vars (Ref fc Bound name)
-      = case isVar name vars of
-             Just (MkVar {varIdx} prf) => Just (Local fc (Just False) (size s + varIdx) (weakenIsVar s prf))
-             Nothing => Nothing
-  resolveUnderOpt s vars (Meta fc n i xs) =
-    case resolveTermsOpt s vars xs of
-      Nothing => Nothing
-      Just xs' => Just (Meta fc n i xs')
-  resolveUnderOpt s vars (Bind fc x b scope) =
-    case resolveBinderOpt s vars b of
-      Nothing => case resolveUnderOpt (suc s) vars scope of
-        Nothing => Nothing
-        Just scope' => Just (Bind fc x b scope')
-      Just b' => Just (Bind fc x b' (fromMaybe scope (resolveUnderOpt (suc s) vars scope)))
-  resolveUnderOpt s vars (App fc fn arg) =
-    case resolveUnderOpt s vars fn of
-      Nothing => case resolveUnderOpt s vars arg of
-        Nothing => Nothing
-        Just arg' => Just (App fc fn arg')
-      Just fn' => Just (App fc fn' (fromMaybe arg (resolveUnderOpt s vars arg)))
-  resolveUnderOpt s vars (As fc u as pat) =
-    case resolveUnderOpt s vars as of
-      Nothing => case resolveUnderOpt s vars pat of
-        Nothing => Nothing
-        Just pat' => Just (As fc u as pat')
-      Just as' => Just (As fc u as' (fromMaybe pat (resolveUnderOpt s vars pat)))
-  resolveUnderOpt s vars (TDelayed fc x y) =
-    case resolveUnderOpt s vars y of
-      Nothing => Nothing
-      Just y' => Just (TDelayed fc x y')
-  resolveUnderOpt s vars (TDelay fc x t y) =
-    case resolveUnderOpt s vars t of
-      Nothing => case resolveUnderOpt s vars y of
-        Nothing => Nothing
-        Just y' => Just (TDelay fc x t y')
-      Just t' => Just (TDelay fc x t' (fromMaybe y (resolveUnderOpt s vars y)))
-  resolveUnderOpt s vars (TForce fc r x) =
-    case resolveUnderOpt s vars x of
-      Nothing => Nothing
-      Just x' => Just (TForce fc r x')
-  resolveUnderOpt _ _ _ = Nothing
+      goTerms : {0 outer : Scope} -> SizeOf outer -> List (Term (outer ++ vars)) -> Maybe (List (Term (outer ++ vars)))
+      goTerms _ [] = Nothing
+      goTerms s (t :: ts) = opt2 (::) t ts (go s t) (goTerms s ts)
+
+      go : {0 outer : Scope} -> SizeOf outer -> Term (outer ++ vars) -> Maybe (Term (outer ++ vars))
+      go s tm = case f s tm of
+        Just tm' => Just tm'
+        Nothing => case tm of
+          Meta fc n i xs => Meta fc n i <$> goTerms s xs
+          Bind fc x b sc => opt2 (Bind fc x) b sc (goBinder s b) (go (suc s) sc)
+          App fc fn arg => opt2 (App fc) fn arg (go s fn) (go s arg)
+          As fc u as pat => opt2 (As fc u) as pat (go s as) (go s pat)
+          TDelayed fc x y => TDelayed fc x <$> go s y
+          TDelay fc x t y => opt2 (TDelay fc x) t y (go s t) (go s y)
+          TForce fc r x => TForce fc r <$> go s x
+          Erased fc (Dotted t) => Erased fc . Dotted <$> go s t
+          _ => Nothing
 
 ||| A term with each bound reference to a name of its scope replaced by
 ||| that name's local. Closed terms have no scope names to resolve, so
@@ -710,7 +638,12 @@ mutual
 export
 resolveNames : (vars : Scope) -> Term vars -> Term vars
 resolveNames [] tm = tm
-resolveNames vars tm = fromMaybe tm (resolveUnderOpt zero vars tm)
+resolveNames vars tm = fromMaybe tm (mapTermOpt step tm)
+  where
+    step : {0 outer : Scope} -> SizeOf outer -> Term (outer ++ vars) -> Maybe (Term (outer ++ vars))
+    step s (Ref fc Bound name) =
+      (\(MkVar {varIdx} prf) => Local fc (Just False) (size s + varIdx) (weakenIsVar s prf)) <$> isVar name vars
+    step _ _ = Nothing
 
 ------------------------------------------------------------------------
 -- Showing

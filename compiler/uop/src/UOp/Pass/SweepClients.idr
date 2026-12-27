@@ -1,69 +1,532 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| What a client of the scheduled rewrite may write, beside what it may not.
+||| Compile-time adversarial controls for the sole Revision engine,
+||| non-lossy formal-aware Group composition, and unified pull decision.
 module UOp.Pass.SweepClients
 
-import Linear.ST
+import Control.WellFounded
+import Data.List
+import Data.List.Elem
+import Data.Maybe
+import Data.Nat
+import Data.Vect
 import UOp.Arena
+import UOp.Eval
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass
-import UOp.Pass.OptNotes
-import UOp.Pass.Rewrite
-import UOp.Pass.Sweep
-import UOp.TargetProofs
+import UOp.Pass.Layout
+import UOp.Typed
+import UOp.Types
 
+%hide UOp.Arena.before
+%hide UOp.Eval.place
+%hide UOp.Eval.plain
+%hide Data.List1.length
+%hide Data.Vect.length
 %default total
 
-parameters (hw : HwTarget) (kept, chosen : VerifiedModule PhPostArrays imports)
-  own : (1 job : Start (SimplifyAt side) (hw, OptNotesOff) kept) -> Simplified hw OptNotesOff kept.mod
-  own job = simplifyAfterArrays hw OptNotesOff job
+0 emptyRel : AddrRel
+emptyRel = MkAddrRel (\_, _ => Void)
 
-  failing "Mismatch between: chosen and kept"
-    other : (1 job : Start (SimplifyAt side) (hw, OptNotesOff) chosen) -> Simplified hw OptNotesOff kept.mod
-    other job = simplifyAfterArrays hw OptNotesOff job
+0 emptyEq : HeapEquiv emptyRel emptyHeap emptyHeap
+emptyEq = MkHeapEquiv (\v, _ => absurd v) (\v, _ => absurd v) Nil2 Refl Refl
+                      (\v => absurd v) (\b, _ => absurd b) (\b, _ => absurd b)
 
-  failing "Mismatch between: VerifiedModule PhPostArrays imports and Start"
-    unscheduled : Simplified hw OptNotesOff kept.mod
-    unscheduled = simplifyAfterArrays {side = SelectedPath, source = kept} hw OptNotesOff kept
+-- HQ 06:12 falsifier 1: constant True cannot be equated to False under any AddrRel.
+0 boolDisjoint : {0 bij : AddrRel} -> ObsVal bij (TBool ** VBool True) (TBool ** VBool False) -> Void
+boolDisjoint (ObsScalar _ eq) = absurd eq
 
-  failing "Pipeline.Begin is private"
-    forged : Start (SimplifyAt SelectedPath) (hw, OptNotesOff) kept
-    forged = Pipeline.Begin (SimplifyAt SelectedPath) (hw, OptNotesOff) kept
+-- HQ 06:12 falsifier 2: equal live/frame counts & traces with different cell payloads.
+0 sameCountDiffContent :
+  let hT = MkHeap 2 [(1, (Cells ** Live 0 (Cell (MkCtorTag 0 0) [Whole (TBool ** VBool True)])))] [] [] [] 1 0 []
+      hF = MkHeap 2 [(1, (Cells ** Live 0 (Cell (MkCtorTag 0 0) [Whole (TBool ** VBool False)])))] [] [] [] 1 0 []
+      v = (TSum 0 ** VCell (At 1))
+  in (bij : AddrRel ** (HeapEquiv bij hT hF, ObsVal bij v v)) -> Void
+sameCountDiffContent (bij ** (heq, ObsCell r)) with (heq.objsOk r)
+  _ | (Live 0 (Cell _ [Whole (TBool ** VBool True)]) ** Live 0 (Cell _ [Whole (TBool ** VBool False)]) **
+       (Refl, Refl, OStLive (OCCell (Cons2 (OFWhole (ObsScalar _ eq)) Nil2)))) = absurd eq
 
-  failing "between: (kept `.mod`) and made .simplified"
-    unverified : Simplified hw OptNotesOff kept.mod -> VerifiedModule PhPostArrays imports
-    unverified made = MkVerifiedModule made.simplified kept.linked
+-- HQ 06:12 falsifier 3: a machine fault cannot be hidden by exhaustion at step 0.
+0 faultHiddenByExhaustion :
+  let silentDiv : Nat -> EvalOutcome; silentDiv _ = OutFault FaultOutOfFuel emptyHeap
+      faultAt2 : Nat -> EvalOutcome
+      faultAt2 (S (S _)) = OutFault FaultLinearDup emptyHeap
+      faultAt2 _ = OutFault FaultOutOfFuel emptyHeap
+  in RunsEquiv silentDiv faultAt2 -> Void
+faultHiddenByExhaustion (safe, _, _, _, _) = snd (safe 2)
 
--- An edit has no place for another id, name or return type. That its body
--- came from this function is not in the type.
-parameters {0 f, g : FnGraph}
-  body : FnGraph -> Edit f
-  body from = Replace from.root from.nodes from.regions
+-- HQ 06:12 positive control: extra silent jump is admitted across different step counts.
+0 admitSilentJump :
+  let fast : Nat -> EvalOutcome
+      fast Z = OutFault FaultOutOfFuel emptyHeap; fast (S _) = OutReturned (TBool ** VBool True) emptyHeap
+      jumped : Nat -> EvalOutcome
+      jumped Z = OutFault FaultOutOfFuel emptyHeap; jumped (S Z) = OutFault FaultOutOfFuel emptyHeap
+      jumped (S (S _)) = OutReturned (TBool ** VBool True) emptyHeap
+  in RunsEquiv fast jumped
+admitSilentJump =
+  ( \k => case k of Z => ((), ()); S Z => ((), ()); S (S _) => ((), ())
+  , \k1, f1 => case k1 of Z => case f1 of {}; S _ => case f1 of FinRet => (2 ** FinRet ** (emptyRel ** (emptyEq, ObsScalar Refl Refl, Refl, Refl)))
+  , \k2, f2 => case k2 of Z => case f2 of {}; S Z => case f2 of {}; S (S _) => case f2 of FinRet => (1 ** FinRet ** (emptyRel ** (emptyEq, ObsScalar Refl Refl, Refl, Refl)))
+  , \k1 => case k1 of Z => (0 ** obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl); S _ => (1 ** obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl)
+  , \k2 => case k2 of Z => (0 ** obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl); S Z => (0 ** obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl); S (S _) => (1 ** obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl) )
 
-  failing "Mismatch between: g and f"
-    moved : Edit g -> Edit f
-    moved edit = edit
+parameters {0 hw : HwTarget} {0 imports : RustRegistry} (src : SourceGraph hw imports)
+  lawfulChain : (cfg : OptNotesConfig) -> (m : UIRModule) -> (lay : LayoutTable) ->
+                (0 linked : LinkedProof PhPostArrays imports m) ->
+                (0 exact : fst (computeLayoutsWithNotes cfg m hw) = lay) ->
+                Revision src Nothing (Just lay) PhPostArrays PhPostArrays m m
+  lawfulChain cfg m lay linked exact = compose (unchanged linked) (crossLayout cfg lay linked exact)
+  lawfulRoots : (m : UIRModule) -> (0 r : Revision src Nothing (Just lay) PhPostArrays PhPostArrays m m) -> m.roots = m.roots
+  lawfulRoots _ r = revisionRoots r
 
-  failing "Mismatch between: FnGraph and Id Regions"
-    whole : FnGraph -> Edit f
-    whole from = Replace from
+  failing "Mismatch between"
+    wrongMiddle : {0 mA, mB, mC : UIRModule} ->
+                  Revision src Nothing Nothing PhPostArrays PhPostArrays mA mB ->
+                  Revision src Nothing Nothing PhPostArrays PhPostArrays mC mA ->
+                  Revision src Nothing Nothing PhPostArrays PhPostArrays mA mA
+    wrongMiddle r1 r2 = compose r1 r2
+  failing
+    inventedStill : {0 mFake : UIRModule} -> Revision src Nothing Nothing PhPostArrays PhPostArrays mFake mFake
+    inventedStill = unchanged
+  failing
+    inventedNoPulls : {0 mFake : UIRModule} -> allList (Data.Maybe.isNothing . Sweep.arrayWork) mFake.fns = True ->
+                      Revision src Nothing Nothing PhPostDefunc PhPostArrays mFake mFake
+    inventedNoPulls idle = noArrayWork mFake idle
+  failing "Mismatch between"
+    swappedRoots : {0 m : UIRModule} -> {0 swapped : List1 FnId} ->
+                   Revision src Nothing Nothing PhPostArrays PhPostArrays m m -> m.roots = swapped
+    swappedRoots r = revisionRoots r
+  failing "Mismatch between"
+    crossedLayouts : {0 layA, layB : LayoutTable} -> {0 mA, mB, mC : UIRModule} ->
+                     Revision src (Just layA) (Just layA) PhPostMemory PhPostMemory mA mB ->
+                     Revision src (Just layB) (Just layB) PhPostMemory PhPostMemory mB mC ->
+                     Revision src (Just layA) (Just layB) PhPostMemory PhPostMemory mA mC
+    crossedLayouts r1 r2 = compose r1 r2
 
--- Not open: the worker, its evidence, the cursor, the end of a sweep, the facts,
--- and work in the name of the one pass that may hand it over.
--- Every implicit is given, because a block passes on any unsolved hole.
-failing "rewriteOne is private"
-  worker : let _ = rewriteOne in ()
-failing "Snapshot is private"
-  facts : let _ = Snapshot in ()
-failing "InlinedBody is private"
-  settled : (f : FnGraph) -> let _ = the (InlineEdit CleanBody) (InlinedBody f ()) in ()
-failing "ForClosures is private"
-  lifted : (f : FnGraph) -> let _ = the (ClosureWork FnGraph) (ForClosures f) in ()
-failing "UntouchedFixed is private"
-  evidence : (hw : HwTarget) -> (m : UIRModule) -> let _ = UntouchedFixed {hw, cfg = OptNotesOff, src = m} in ()
-failing "AtSlot is private"
-  cursor : let _ = AtSlot {a = const Void, b = const (), xs = [], fs = [], acc = []} in ()
-failing "Closed is private"
-  end : (m : UIRModule) -> let _ = Closed {s = (), stable = const Void, task = const (), input = m, rev = [],
-                                           decide = \_ => pure (Run ()), worker = \_, _ => pure Keep} in ()
+failing "Mismatch between"
+  preLayoutToMemory : {0 m1, m2 : UIRModule} -> PhaseStep Nothing PhPostArrays PhPostMemory m1 m2
+  preLayoutToMemory = Refl
+failing "Mismatch between"
+  backwardsPhase : {0 m1, m2 : UIRModule} -> PhaseStep Nothing PhPostArrays PhPostDefunc m1 m2
+  backwardsPhase = Refl
+failing "Mismatch between"
+  wrongOwnershipSplit : (a : BlockArg) -> (0 isOwned : a.argMode = Owned) -> ParamEdit a [{ argMode := Unique } a]
+  wrongOwnershipSplit a isOwned = BorrowArg a isOwned
+failing "Mismatch between"
+  swappedSubArgs : {0 b, af : FnGraph} -> {0 bs : List (UOpId, Ty)} -> {0 x, y : BlockArg} -> {0 u, v : UOpId} ->
+                   ActualsMap b af bs [x, y] [x, y] (PlanCons (KeepArg x) (PlanCons (KeepArg y) PlanNil)) [u, v] [v, u]
+  swappedSubArgs = MapKeep (MapKeep MapNil)
+failing "Mismatch between"
+  reusedCallNode : {0 ps : CalleePlans} -> {0 b, af : FnGraph} -> {0 n1, n2, m1 : UOpNode} -> {0 ct : CallTarget} ->
+                   CallsAligned ps b af [(n1, ct), (n2, ct)] [(m1, ct)]
+  reusedCallNode = CallsKept Refl Refl CallsNil
+failing "Mismatch between"
+  uncheckedDrop : {0 b, af : FnGraph} -> {0 bs : List (UOpId, Ty)} -> {0 a : BlockArg} -> {0 u : UOpId} ->
+                  (0 sd : Either (a.argMode = Borrow) (isManagedTy a.argTy = False)) ->
+                  ActualsMap b af bs [a] [] (PlanCons (DropArg a sd) PlanNil) [u] []
+  uncheckedDrop _ = MapDrop () MapNil
+failing "Mismatch between"
+  movedEdit : {0 pl : Maybe LayoutTable} -> {0 p : Phase} -> {0 plain : List Nat} -> {0 f, g : FnGraph} ->
+              Edit pl p plain g -> Edit pl p plain f
+  movedEdit edit = edit
+
+failing "Pipeline.Begin is private"
+  forgedBegin : {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (m : VerifiedModule PhPostArrays imports) -> Start SimplifyAt (hw, ()) m
+  forgedBegin m = Pipeline.Begin SimplifyAt (hw, ()) m
+failing "Closed is private"; forgedClosed : let _ = Closed in ()
+failing "Head is private"; forgedHead : let _ = Head in ()
+failing "PullStep is private"; forgedPullStep : let _ = PullStep in ()
+failing "RSeq is private"; forgedRSeq : let _ = RSeq in ()
+failing "RSemStep is private"; forgedRSemStep : let _ = RSemStep in ()
+failing "Still is private"; forgedStill : let _ = Still in ()
+failing "Chain is private"; forgedChain : let _ = Chain in ()
+failing "CrossLayout is private"; forgedCrossLayout : let _ = CrossLayout in ()
+failing "ModuleStep is private"; forgedModuleStep : let _ = ModuleStep in ()
+failing "GStep is private"; forgedGStep : let _ = GStep in ()
+failing "GChain is private"; forgedGChain : let _ = GChain in ()
+failing "CompleteArrays is private"; forgedCompleteArrays : let _ = CompleteArrays in ()
+failing "ClosedArrays is private"; forgedClosedArrays : let _ = ClosedArrays in ()
+
+-- ---------------------------------------------------------------------------
+-- HQ 07:02 UTC: REAL non-lossy Group composition controls via localRule / chainRule / ruleGroup
+-- (ZERO hypotheses about the resulting survivor or erased list!)
+-- ---------------------------------------------------------------------------
+
+clientIds8 : (Vect 8 UOpId, Vect 4 RegionId, FnId)
+clientIds8 =
+  let (us, _) = allotAll 8 emptyBound
+      (rs, _) = allotAll 4 emptyBound
+      (fn, _) = allot emptyBound
+  in (us, rs, fn)
+
+public export
+clientI64 : Ty
+clientI64 = TInt W64 Signed
+
+public export
+clientConst64 : UOpId -> RegionId -> Integer -> UOpNode
+clientConst64 u r v = allocatedNode u clientI64 r [] (InstConst (CBits W64 Signed v))
+
+public export
+u7Id, u9Id, u10Id, u11Id, u20Id, u21Id : UOpId
+u7Id  = let ([a,_,_,_,_,_,_,_], _, _) = clientIds8 in a
+u9Id  = let ([_,a,_,_,_,_,_,_], _, _) = clientIds8 in a
+u10Id = let ([_,_,a,_,_,_,_,_], _, _) = clientIds8 in a
+u11Id = let ([_,_,_,a,_,_,_,_], _, _) = clientIds8 in a
+u20Id = let ([_,_,_,_,a,_,_,_], _, _) = clientIds8 in a
+u21Id = let ([_,_,_,_,_,a,_,_], _, _) = clientIds8 in a
+
+public export
+rTargetId, rOtherId : RegionId
+rTargetId = let (_, [a,_,_,_], _) = clientIds8 in a
+rOtherId  = let (_, [_,a,_,_], _) = clientIds8 in a
+
+public export
+splitFnId : FnId
+splitFnId = let (_, _, f) = clientIds8 in f
+
+public export
+rtNode, roNode : RegionNode
+rtNode = MkRegionNode rTargetId Nothing RgnFnBody [MkBlockArg u11Id clientI64 Borrow] [] [] u21Id
+roNode = MkRegionNode rOtherId (Just rTargetId) RgnSwitchArm [] [] [] u21Id
+
+sf1, sf2, sf3 : FnGraph
+sf1 = MkFnGraph splitFnId "split" clientI64 rTargetId [clientConst64 u7Id rTargetId 7] [rtNode, roNode]
+sf2 = MkFnGraph splitFnId "split" clientI64 rTargetId [clientConst64 u9Id rTargetId 9, clientConst64 u10Id rTargetId 10, clientConst64 u20Id rTargetId 20] [rtNode, roNode]
+sf3 = MkFnGraph splitFnId "split" clientI64 rTargetId [clientConst64 u21Id rTargetId 21] [rtNode, roNode]
+
+0 formalMembership : {0 fg : FnGraph} -> {0 r : RegionNode} -> {0 a : BlockArg} ->
+                     Elem r fg.regions -> Elem a r.args -> DefIn fg a.argId
+formalMembership rIn aIn = InFormal r rIn a aIn Refl
+
+0 split7ToErasedAndFormal :
+  {0 plain : List Nat} ->
+  (0 law1 : FnObsEquiv plain SweepClients.sf1 SweepClients.sf2) ->
+  (0 law2 : FnObsEquiv plain SweepClients.sf2 SweepClients.sf3) ->
+  let r1 = localRule {place = Nothing} {p = PhPostArrays} {plain} {before = SweepClients.sf1} {after = SweepClients.sf2}
+             PreLogical (the (graphSignature SweepClients.sf2 = graphSignature SweepClients.sf1) Refl) Refl
+             (\w, _ => if w == SweepClients.u7Id
+                         then Survives (MkDefSite SweepClients.u9Id (InNode (clientConst64 SweepClients.u9Id SweepClients.rTargetId 9) Here Refl))
+                              ::: [Survives (MkDefSite SweepClients.u10Id (InNode (clientConst64 SweepClients.u10Id SweepClients.rTargetId 10) (There Here) Refl))]
+                         else singleton (Erased EraseDeadPure))
+             [] law1
+      r2 = localRule {place = Nothing} {p = PhPostArrays} {plain} {before = SweepClients.sf2} {after = SweepClients.sf3}
+             PreLogical (the (graphSignature SweepClients.sf3 = graphSignature SweepClients.sf2) Refl) Refl
+             (\w, _ => if w == SweepClients.u9Id
+                         then singleton (Erased EraseDeadPure)
+                         else singleton (Survives (MkDefSite SweepClients.u11Id (InFormal SweepClients.rtNode Here (MkBlockArg SweepClients.u11Id SweepClients.clientI64 Borrow) Here Refl))))
+             [] law2
+  in resolveEndpoints (ruleGroup (chainRule r1 r2)) SweepClients.u7Id (InNode (clientConst64 SweepClients.u7Id SweepClients.rTargetId 7) Here Refl) =
+       Lost EraseDeadPure ::: [KeptFormal SweepClients.rTargetId SweepClients.u11Id]
+split7ToErasedAndFormal _ _ = Refl
+
+0 split7ReversedOrder :
+  {0 plain : List Nat} ->
+  (0 law1 : FnObsEquiv plain SweepClients.sf1 SweepClients.sf2) ->
+  (0 law2 : FnObsEquiv plain SweepClients.sf2 SweepClients.sf3) ->
+  let r1 = localRule {place = Nothing} {p = PhPostArrays} {plain} {before = SweepClients.sf1} {after = SweepClients.sf2}
+             PreLogical (the (graphSignature SweepClients.sf2 = graphSignature SweepClients.sf1) Refl) Refl
+             (\w, _ => if w == SweepClients.u7Id
+                         then Survives (MkDefSite SweepClients.u10Id (InNode (clientConst64 SweepClients.u10Id SweepClients.rTargetId 10) (There Here) Refl))
+                              ::: [Survives (MkDefSite SweepClients.u9Id (InNode (clientConst64 SweepClients.u9Id SweepClients.rTargetId 9) Here Refl))]
+                         else singleton (Erased EraseDeadPure))
+             [] law1
+      r2 = localRule {place = Nothing} {p = PhPostArrays} {plain} {before = SweepClients.sf2} {after = SweepClients.sf3}
+             PreLogical (the (graphSignature SweepClients.sf3 = graphSignature SweepClients.sf2) Refl) Refl
+             (\w, _ => if w == SweepClients.u9Id
+                         then singleton (Erased EraseDeadPure)
+                         else singleton (Survives (MkDefSite SweepClients.u11Id (InFormal SweepClients.rtNode Here (MkBlockArg SweepClients.u11Id SweepClients.clientI64 Borrow) Here Refl))))
+             [] law2
+  in resolveEndpoints (ruleGroup (chainRule r1 r2)) SweepClients.u7Id (InNode (clientConst64 SweepClients.u7Id SweepClients.rTargetId 7) Here Refl) =
+       KeptFormal SweepClients.rTargetId SweepClients.u11Id ::: [Lost EraseDeadPure]
+split7ReversedOrder _ _ = Refl
+
+0 split7BothErasedDistinct :
+  {0 plain : List Nat} ->
+  (0 law1 : FnObsEquiv plain SweepClients.sf1 SweepClients.sf2) ->
+  (0 law2 : FnObsEquiv plain SweepClients.sf2 SweepClients.sf3) ->
+  let r1 = localRule {place = Nothing} {p = PhPostArrays} {plain} {before = SweepClients.sf1} {after = SweepClients.sf2}
+             PreLogical (the (graphSignature SweepClients.sf2 = graphSignature SweepClients.sf1) Refl) Refl
+             (\w, _ => if w == SweepClients.u7Id
+                         then Survives (MkDefSite SweepClients.u9Id (InNode (clientConst64 SweepClients.u9Id SweepClients.rTargetId 9) Here Refl))
+                              ::: [Survives (MkDefSite SweepClients.u10Id (InNode (clientConst64 SweepClients.u10Id SweepClients.rTargetId 10) (There Here) Refl))]
+                         else singleton (Erased EraseDeadPure))
+             [] law1
+      r2 = localRule {place = Nothing} {p = PhPostArrays} {plain} {before = SweepClients.sf2} {after = SweepClients.sf3}
+             PreLogical (the (graphSignature SweepClients.sf3 = graphSignature SweepClients.sf2) Refl) Refl
+             (\w, _ => if w == SweepClients.u9Id
+                         then singleton (Erased EraseProjectedCon)
+                         else singleton (Erased EraseFoldedProj))
+             [] law2
+  in resolveEndpoints (ruleGroup (chainRule r1 r2)) SweepClients.u7Id (InNode (clientConst64 SweepClients.u7Id SweepClients.rTargetId 7) Here Refl) =
+       Lost EraseProjectedCon ::: [Lost EraseFoldedProj]
+split7BothErasedDistinct _ _ = Refl
+
+0 introSplitLater :
+  {0 plain : List Nat} ->
+  (0 law1 : FnObsEquiv plain SweepClients.sf1 SweepClients.sf2) ->
+  (0 law2 : FnObsEquiv plain SweepClients.sf2 SweepClients.sf3) ->
+  let r1 = localRule {place = Nothing} {p = PhPostArrays} {plain} {before = SweepClients.sf1} {after = SweepClients.sf2}
+             PreLogical (the (graphSignature SweepClients.sf2 = graphSignature SweepClients.sf1) Refl) Refl
+             (\_, _ => singleton (Erased EraseDeadPure))
+             [(MkDefSite SweepClients.u20Id (InNode (clientConst64 SweepClients.u20Id SweepClients.rTargetId 20) (There (There Here)) Refl), IntroWorker)] law1
+      r2 = localRule {place = Nothing} {p = PhPostArrays} {plain} {before = SweepClients.sf2} {after = SweepClients.sf3}
+             PreLogical (the (graphSignature SweepClients.sf3 = graphSignature SweepClients.sf2) Refl) Refl
+             (\w, _ => if w == SweepClients.u20Id
+                         then Survives (MkDefSite SweepClients.u21Id (InNode (clientConst64 SweepClients.u21Id SweepClients.rTargetId 21) Here Refl))
+                              ::: [Erased EraseLoweredOp]
+                         else singleton (Erased EraseDeadPure))
+             [] law2
+  in resolveIntroEndpoints (ruleGroup (chainRule r1 r2)) =
+       [(KeptNode SweepClients.u21Id ::: [Lost EraseLoweredOp], IntroWorker)]
+introSplitLater _ _ = Refl
+
+0 wrongRegionFormalRejected :
+  Elem (MkBlockArg SweepClients.u11Id SweepClients.clientI64 Borrow) SweepClients.roNode.args -> Void
+wrongRegionFormalRejected el = case el of {}
+
+0 headProductionFate :
+  {0 x, y, u, v, t : UOpId} -> {0 r : RegionId} -> {0 a, b : OwnershipMode} ->
+  {0 fn : FnId} -> {0 nm : String} -> {0 sid, cid : Nat} ->
+  ( map Sweep.siteEndpoint (headFate {fn} {fnm = nm} {args = [MkBlockArg x TBool a, MkBlockArg y TBool b]}
+                                     {con = allocatedNode u (TSum sid) r [x, y] (InstCon sid cid FreshCell)}
+                                     {field = allocatedNode v TBool r [u] (InstField sid cid 0)}
+                                     {ret = allocatedNode t TUnit r [v] InstReturn}
+                                     {x} {u} {v} {t} {r}
+                                     x (InFormal (MkRegionNode r Nothing RgnFnBody [MkBlockArg x TBool a, MkBlockArg y TBool b] [] [u, v] t) Here (MkBlockArg x TBool a) Here Refl)) = singleton (KeptFormal r x)
+  , map Sweep.siteEndpoint (headFate {fn} {fnm = nm} {args = [MkBlockArg x TBool a, MkBlockArg y TBool b]}
+                                     {con = allocatedNode u (TSum sid) r [x, y] (InstCon sid cid FreshCell)}
+                                     {field = allocatedNode v TBool r [u] (InstField sid cid 0)}
+                                     {ret = allocatedNode t TUnit r [v] InstReturn}
+                                     {x} {u} {v} {t} {r}
+                                     u (InNode (allocatedNode u (TSum sid) r [x, y] (InstCon sid cid FreshCell)) Here Refl)) = singleton (Lost EraseProjectedCon)
+  , map Sweep.siteEndpoint (headFate {fn} {fnm = nm} {args = [MkBlockArg x TBool a, MkBlockArg y TBool b]}
+                                     {con = allocatedNode u (TSum sid) r [x, y] (InstCon sid cid FreshCell)}
+                                     {field = allocatedNode v TBool r [u] (InstField sid cid 0)}
+                                     {ret = allocatedNode t TUnit r [v] InstReturn}
+                                     {x} {u} {v} {t} {r}
+                                     v (InNode (allocatedNode v TBool r [u] (InstField sid cid 0)) (There Here) Refl)) = singleton (Lost EraseFoldedProj)
+  , map Sweep.siteEndpoint (headFate {fn} {fnm = nm} {args = [MkBlockArg x TBool a, MkBlockArg y TBool b]}
+                                     {con = allocatedNode u (TSum sid) r [x, y] (InstCon sid cid FreshCell)}
+                                     {field = allocatedNode v TBool r [u] (InstField sid cid 0)}
+                                     {ret = allocatedNode t TUnit r [v] InstReturn}
+                                     {x} {u} {v} {t} {r}
+                                     t (InNode (allocatedNode t TUnit r [v] InstReturn) (There (There Here)) Refl)) = singleton (KeptNode t) )
+headProductionFate = (Refl, Refl, Refl, Refl)
+
+-- ---------------------------------------------------------------------------
+-- HQ 06:53 UTC: Unified pull decision & live-intermediate chainEdit controls
+-- ---------------------------------------------------------------------------
+
+missingBodyGraph : FnGraph
+missingBodyGraph =
+  let ([pExt, pIdx, pBuild, _, pAcc, _, _, _], [rRoot, rMissing, _, _], fn) = clientIds8
+      extNd = clientConst64 pExt rRoot 4
+      idxNd = clientConst64 pIdx rRoot 2
+      bldNd = allocatedNode pBuild (TArray 1 clientI64) rRoot [pExt] (InstArrayBuild 1 rMissing)
+      accNd = allocatedNode pAcc clientI64 rRoot [pBuild, pIdx] InstArrayIndex
+      rootR = MkRegionNode rRoot Nothing RgnFnBody [] [] [pExt, pIdx, pBuild, pAcc] pAcc
+  in MkFnGraph fn "missing_body" clientI64 rRoot [extNd, idxNd, bldNd, accNd] [rootR]
+
+0 missingBodyIsMalformed :
+  let ([_, _, pBuild, _, _, _, _, _], [_, rMissing, _, _], _) = clientIds8
+      [_, _, bldNd, _] = SweepClients.missingBodyGraph.nodes
+  in classifyPull SweepClients.missingBodyGraph bldNd = PullMalformed (ErrMissingBuildBody pBuild rMissing)
+missingBodyIsMalformed = Refl
+
+0 missingBodyNotResidual :
+  let [_, _, bldNd, _] = SweepClients.missingBodyGraph.nodes
+  in (why : ArrayResidualReason ** classifyPull SweepClients.missingBodyGraph bldNd = MustKeepPull why) -> Void
+missingBodyNotResidual (_ ** eq) = case eq of {}
+
+nonEmptyBodyGraph : FnGraph
+nonEmptyBodyGraph =
+  let ([pExt, pIdx, pBuild, pRet, pAcc, pBodyIdx, _, _], [rRoot, rBody, _, _], fn) = clientIds8
+      extNd = clientConst64 pExt rRoot 4
+      idxNd = clientConst64 pIdx rRoot 2
+      retNd = allocatedNode pRet clientI64 rBody [pBodyIdx] InstReturn
+      bldNd = allocatedNode pBuild (TArray 1 clientI64) rRoot [pExt] (InstArrayBuild 1 rBody)
+      accNd = allocatedNode pAcc clientI64 rRoot [pBuild, pIdx] InstArrayIndex
+      rootR = MkRegionNode rRoot Nothing RgnFnBody [] [] [pExt, pIdx, pBuild, pAcc] pAcc
+      bodyR = MkRegionNode rBody (Just rRoot) RgnArrayBody [MkBlockArg pBodyIdx clientI64 Borrow] [] [pBodyIdx] pRet
+  in MkFnGraph fn "nonempty_body" clientI64 rRoot [extNd, idxNd, retNd, bldNd, accNd] [rootR, bodyR]
+
+0 nonEmptyBodyResidual :
+  let [_, _, _, bldNd, _] = SweepClients.nonEmptyBodyGraph.nodes
+  in classifyPull SweepClients.nonEmptyBodyGraph bldNd = MustKeepPull ResidualNonEmptyBody
+nonEmptyBodyResidual = Refl
+
+managedFreshGraph : FnGraph
+managedFreshGraph =
+  let ([pExt, pIdx, pBuild, pRet, pAcc, pCell, pBodyIdx, _], [rRoot, rBody, _, _], fn) = clientIds8
+      extNd = clientConst64 pExt rRoot 4
+      idxNd = clientConst64 pIdx rRoot 2
+      cellNd = allocatedNode pCell (TSum 0) rBody [] (InstCon 0 0 FreshCell)
+      retNd = allocatedNode pRet (TSum 0) rBody [pCell] InstReturn
+      bldNd = allocatedNode pBuild (TArray 1 (TSum 0)) rRoot [pExt] (InstArrayBuild 1 rBody)
+      accNd = allocatedNode pAcc (TSum 0) rRoot [pBuild, pIdx] InstArrayIndex
+      rootR = MkRegionNode rRoot Nothing RgnFnBody [] [] [pExt, pIdx, pBuild, pAcc] pAcc
+      bodyR = MkRegionNode rBody (Just rRoot) RgnArrayBody [MkBlockArg pBodyIdx clientI64 Borrow] [] [] pRet
+  in MkFnGraph fn "managed_fresh" (TSum 0) rRoot [extNd, idxNd, cellNd, retNd, bldNd, accNd] [rootR, bodyR]
+
+0 managedFreshResidual :
+  let [_, _, _, _, bldNd, _] = SweepClients.managedFreshGraph.nodes
+  in classifyPull SweepClients.managedFreshGraph bldNd = MustKeepPull ResidualManagedNonImmortal
+managedFreshResidual = Refl
+
+exGraph : FnGraph
+exGraph =
+  let ([pArr, pIdx, pVal, pEx, _, _, _, _], [rRoot, _, _, _], fn) = clientIds8
+      exNd = allocatedNode pEx clientI64 rRoot [pArr, pIdx, pVal] (InstExchange ScopeDevice CacheDefault)
+      rootR = MkRegionNode rRoot Nothing RgnFnBody [] [] [pEx] pEx
+  in MkFnGraph fn "exchange" clientI64 rRoot [exNd] [rootR]
+
+public export
+exNodeId : UOpId
+exNodeId = let ([_, _, _, pEx, _, _, _, _], _, _) = clientIds8 in pEx
+
+0 exchangeOmittedRejected : FnArrayComplete SweepClients.exGraph [] -> Void
+exchangeOmittedRejected (_, (here :: _)) = absurd (here Refl)
+
+0 exchangeAccountedOk : FnArrayComplete SweepClients.exGraph [SweepClients.exNodeId]
+exchangeAccountedOk = ([(\eq => case eq of {})], [(\_ => Here)])
+
+0 pull2DControl :
+  (body : Vect 2 Nat -> Value (TInt W64 Signed)) -> (a : Addr (Arrays (TInt W64 Signed))) -> (h1 : Heap) ->
+  (0 stored : stateAt a h1 = Right (Live 0 (Slots (map SlotVal (buildRowMajor [2, 3] body))))) ->
+  (0 slotAgree : slotOf 5 (map SlotVal (buildRowMajor [2, 3] body)) =
+                 listGetAt (flatOffset [2, 3] [1, 2]) (map SlotVal (buildRowMajor [2, 3] body))) ->
+  map Builtin.fst (heldSlot a 5 h1) = Right (body [1, 2])
+pull2DControl body a h1 stored slotAgree =
+  pullDenseSound [2, 3] [1, 2]
+    (AllLTCons (LTESucc (LTESucc LTEZero)) (AllLTCons (LTESucc (LTESucc (LTESucc LTEZero))) AllLTNil))
+    body a h1 stored 5 Refl Refl slotAgree
+
+chainEditSameOk :
+  {0 pl : Maybe LayoutTable} -> {0 p : Phase} -> {0 plain : List Nat} ->
+  {0 f, g : FnGraph} -> {0 d1 : Group f g} ->
+  (gLive : FnGraph) -> {0 eqG : gLive = g} -> Rule pl p plain f g d1 -> Edit pl p plain f
+chainEditSameOk gLive {eqG} r1 = chainEdit gLive {eqG} r1 Same
+
+failing "Mismatch between"
+  wrongMiddleChain : {0 pl : Maybe LayoutTable} -> {0 p : Phase} -> {0 plain : List Nat} ->
+                     {0 f, g1, g2, h : FnGraph} -> {0 d1 : Group f g1} -> {0 d2 : Group g2 h} ->
+                     Rule pl p plain f g1 d1 -> Rule pl p plain g2 h d2 ->
+                     Rule pl p plain f h (composeGroup d1 d2)
+  wrongMiddleChain r1 r2 = chainRule r1 r2
+
+failing "Mismatch between"
+  wrongMiddleChainEdit :
+    {0 pl : Maybe LayoutTable} -> {0 p : Phase} -> {0 plain : List Nat} ->
+    {0 f, g1, g2 : FnGraph} -> {0 d1 : Group f g1} ->
+    (gLive : FnGraph) -> {0 eqG : gLive = g1} ->
+    Rule pl p plain f g1 d1 -> Edit pl p plain g2 -> Edit pl p plain f
+  wrongMiddleChainEdit gLive {eqG} r1 e2 = chainEdit gLive {eqG} r1 e2
+
+failing "Mismatch between"
+  forgedPhysicalWithLogicalPre :
+    {0 lay : LayoutTable} -> {0 p : Phase} -> {0 plain : List Nat} ->
+    {0 b : FnGraph} -> (a : FnGraph) ->
+    (0 sig : graphSignature a = graphSignature b) ->
+    (0 sameName : a.fnName = b.fnName) ->
+    (0 fate : (u : UOpId) -> DefIn b u -> FateOut a) ->
+    (0 law : FnObsEquiv plain b a) ->
+    Edit (Just lay) p plain b
+  forgedPhysicalWithLogicalPre a sig sameName fate law =
+    applyLocal a PreLogical sig sameName fate [] law
+
+-- ---------------------------------------------------------------------------
+-- HQ-EVAL-491 (A1) client controls: live runsDelay/runsRefl, addrAlive, mixed module
+-- ---------------------------------------------------------------------------
+
+0 admitSilentJumpRuns :
+  let fast : Nat -> EvalOutcome
+      fast Z = OutFault FaultOutOfFuel UOp.Eval.emptyHeap
+      fast (S _) = OutReturned (TBool ** VBool True) UOp.Eval.emptyHeap
+      jumped : Nat -> EvalOutcome
+      jumped Z = OutFault FaultOutOfFuel UOp.Eval.emptyHeap
+      jumped (S Z) = OutFault FaultOutOfFuel UOp.Eval.emptyHeap
+      jumped (S (S _)) = OutReturned (TBool ** VBool True) UOp.Eval.emptyHeap
+  in RunsEquiv fast jumped
+admitSilentJumpRuns =
+  runsDelay
+    (runsRefl (\k => case k of
+      Z => ((), (Refl, Refl))
+      S _ => ((), (Refl, Refl, Refl))))
+    (UOp.Eval.emptyHeap ** (Refl, obsTracePrefixRefl UOp.Eval.emptyHeap Refl Refl))
+    (\k => case k of
+      Z => Refl
+      S _ => Refl)
+
+0 absentViewNotAlive : addrAlive {k = Arrays SweepClients.clientI64} (At 99) UOp.Eval.emptyHeap = True -> Void
+absentViewNotAlive eq = case eq of {}
+
+0 absentViewInvalid :
+  validVal False [] [] UOp.Eval.emptyHeap (TArray 1 SweepClients.clientI64 ** VView (At 99) 0 [(4, 1)]) = True -> Void
+absentViewInvalid eq = case eq of {}
+
+0 danglingReturnRejected : OutcomeClosed (OutReturned (TSum 0 ** VCell (At 99)) UOp.Eval.emptyHeap) -> Void
+danglingReturnRejected (_, _, live) = case live of {}
+
+mixedPureFn : FnGraph
+mixedPureFn =
+  let ([r0], _) = allotAll 1 emptyBound
+      ([uT, uRet], _) = allotAll 2 emptyBound
+      (fn, _) = allot emptyBound
+  in MkFnGraph fn "pure_fn" TBool r0
+       [allocatedNode uT TBool r0 [] (InstConst (CBool True)), allocatedNode uRet TBool r0 [uT] InstReturn]
+       [MkRegionNode r0 Nothing RgnFnBody [] [] [] uRet]
+
+mixedPureJumped : FnGraph
+mixedPureJumped =
+  let ([r0, rJ], _) = allotAll 2 emptyBound
+      ([uJ, uT, uRet], _) = allotAll 3 emptyBound
+      (fn, _) = allot emptyBound
+  in MkFnGraph fn "pure_fn" TBool r0
+       [ allocatedNode uJ TUnit r0 [] (InstJump rJ)
+       , allocatedNode uT TBool rJ [] (InstConst (CBool True))
+       , allocatedNode uRet TBool rJ [uT] InstReturn ]
+       [ MkRegionNode r0 Nothing RgnFnBody [] [(0, rJ)] [] uJ
+       , MkRegionNode rJ (Just r0) RgnJoin [] [] [] uRet ]
+
+mixedExtFn : FnGraph
+mixedExtFn =
+  let ([r0], _) = allotAll 1 emptyBound
+      ([uX, uCall, uRet], _) = allotAll 3 emptyBound
+      ([_, fnExt], _) = allotAll 2 emptyBound
+  in MkFnGraph fnExt "ext_fn" TBool r0
+       [ allocatedNode uCall TBool r0 [uX] (InstExtCall (RustCall "demo::echo"))
+       , allocatedNode uRet TBool r0 [uCall] InstReturn ]
+       [MkRegionNode r0 Nothing RgnFnBody [MkBlockArg uX TBool Borrow] [] [uCall] uRet]
+
+0 mixedModulePureVsJumped :
+  (oracle : HostOracle) ->
+  (0 acc : Accessible LT 3) ->
+  map Builtin.fst (evalRegionWith oracle 3 acc [SweepClients.mixedPureFn, SweepClients.mixedExtFn] SweepClients.mixedPureFn SweepClients.mixedPureFn.root [] (MkScope [] []) UOp.Eval.emptyHeap) =
+    map Builtin.fst (evalRegionWith oracle 3 acc [SweepClients.mixedPureJumped, SweepClients.mixedExtFn] SweepClients.mixedPureJumped SweepClients.mixedPureJumped.root [] (MkScope [] []) UOp.Eval.emptyHeap)
+mixedModulePureVsJumped _ (Access rec) with (rec 2 (LTESucc (LTESucc (LTESucc LTEZero))))
+  _ | Access rec2 with (rec2 1 (LTESucc (LTESucc LTEZero)))
+    _ | Access _ = Refl
+
+0 releaseCycleIsFault : NoMachineFault (OutFault FaultReleaseCycle emptyHeap) -> Void
+releaseCycleIsFault bad = bad
+
+0 demandCycleIsFault : {0 u : UOpId} -> NoMachineFault (OutFault (FaultDemandCycle u) emptyHeap) -> Void
+demandCycleIsFault bad = bad
+
+failing
+  forgedCompleteArraysMissingProof :
+    {0 hw : HwTarget} -> {0 imports : RustRegistry} -> (src : SourceGraph hw imports) ->
+    {0 b, a : UIRModule} -> Revision src Nothing Nothing PhPostDefunc PhPostDefunc b a ->
+    Revision src Nothing Nothing PhPostDefunc PhPostArrays b a
+  forgedCompleteArraysMissingProof src prev = completeArrays prev
+
+failing
+  forgedLocalNoLaw :
+    {0 pl : Maybe LayoutTable} -> {0 p : Phase} -> {0 plain : List Nat} -> {0 b, a : FnGraph} ->
+    (0 pre : LocalPre pl) -> (0 sig : graphSignature a = graphSignature b) ->
+    (0 sameName : a.fnName = b.fnName) ->
+    (0 fate : (u : UOpId) -> DefIn b u -> FateOut a) ->
+    Edit pl p plain b
+  forgedLocalNoLaw pre sig sameName fate = applyLocal a pre sig sameName fate []

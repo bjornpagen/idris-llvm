@@ -5,6 +5,7 @@ module Core.TT.Var
 import Data.Fin
 import Data.List
 import Data.Nat
+import Data.Nat.Order.Properties
 import Data.So
 import Data.SnocList
 
@@ -344,13 +345,18 @@ shrinkIsVar (Later x) (Drop p) = shrinkIsVar x p
 shrinkIsVar First (Keep p) = Just first
 shrinkIsVar (Later x) (Keep p) = later <$> shrinkIsVar x p
 
+||| Thin a variable while retaining its erased name index (shared by `Core.Case.CaseTree`
+||| and downstream `Front.Builder`/`Front.Lower.FnSig`).
+export
+shrinkVar : Thin xs ys -> {i : Nat} -> (0 p : IsVar n i ys) -> Maybe (NVar n xs)
+shrinkVar Refl p = Just (MkNVar p)
+shrinkVar (Drop _) First = Nothing
+shrinkVar (Drop th) (Later p) = shrinkVar th p
+shrinkVar (Keep _) First = Just NVar.first
+shrinkVar (Keep th) (Later p) = NVar.later <$> shrinkVar th p
+
 ------------------------------------------------------------------------
 -- Putting it all together
-
-export
-%hint
-0 FreelyEmbeddableIsVar : FreelyEmbeddable (IsVar x k)
-FreelyEmbeddableIsVar = MkFreelyEmbeddable embedIsVar
 
 export
 GenWeaken (Var {a = Name}) where
@@ -380,11 +386,6 @@ export
 GenWeaken (NVar {a = Name} nm) where
   genWeakenNs = insertNVarNames
 
-%hint
-export
-WeakenNVar : Weaken (NVar {a = Name} nm)
-WeakenNVar = GenWeakenWeakens
-
 export
 Strengthen (NVar {a = Name} nm) where
   strengthenNs = strengthenNVar
@@ -395,14 +396,6 @@ FreelyEmbeddable (NVar {a = Name} nm) where
 
 ------------------------------------------------------------------------
 -- Corollaries
-
-------------------------------------------------------------------------
--- What each operation does to a variable's index
-
--- A variable is its index: the name and the proof beside it are erased,
--- and two proofs that a name is at an index of a scope are one proof. So a
--- proof over terms reads off each operation on variables what it does to
--- the index, and nothing else.
 
 ||| Two proofs that a name is at an index of a scope name one name.
 export
@@ -416,6 +409,18 @@ export
 isVarUnique First First = Refl
 isVarUnique (Later p) (Later q) = cong Later (isVarUnique p q)
 
+||| The variable at each index below the size of a scope.
+export
+0 varAt : (s : SizeOf vs) -> (j : Nat) -> LT j (size s) -> (w : Var vs ** varIdx w = j)
+varAt (MkSizeOf n hl) j lt = at hl j lt
+  where
+    at : HasLength k xs -> (j : Nat) -> LT j k -> (w : Var xs ** varIdx w = j)
+    at Z j lt = absurd lt
+    at (S h) Z _ = (MkVar First ** Refl)
+    at (S h) (S j) (LTESucc lt) = case at h j lt of
+      (MkVar q ** same) => (MkVar (Later q) ** cong S same)
+
+export
 0 varAtSame : (0 p : IsVar n i vs) -> (0 q : IsVar m i vs) -> n = m -> MkVar p = MkVar q
 varAtSame p q Refl = cong (\x => MkVar x) (isVarUnique p q)
 
@@ -435,76 +440,36 @@ varBelowSize (MkSizeOf n hl) (MkVar p) = below hl p
     below (S _) First = LTESucc LTEZero
     below (S h) (Later q) = LTESucc (below h q)
 
-||| The variable at each index below the size of a scope.
+||| Embedding a variable preserves its de Bruijn index.
 export
-0 varAt : (s : SizeOf vs) -> (j : Nat) -> LT j (size s) -> (w : Var vs ** varIdx w = j)
-varAt (MkSizeOf n hl) j lt = at hl j lt
-  where
-    at : HasLength k xs -> (j : Nat) -> LT j k -> (w : Var xs ** varIdx w = j)
-    at Z j lt = absurd lt
-    at (S h) Z _ = (MkVar First ** Refl)
-    at (S h) (S j) (LTESucc lt) = case at h j lt of
-      (MkVar q ** same) => (MkVar (Later q) ** cong S same)
+0 embedVarIdx : (v : Var vars) -> varIdx (embed {outer} v) = varIdx v
+embedVarIdx (MkVar First) = Refl
+embedVarIdx (MkVar (Later p)) = cong S (embedVarIdx {outer} (MkVar p))
 
--- An index below a size, or at or past it, as a found side says.
-data Side : (bound, idx : Nat) -> Either a b -> Type where
-  Below : (0 _ : LT idx bound) -> Side bound idx (Left l)
-  Past : (0 _ : LTE bound idx) -> Side bound idx (Right r)
+||| Where `locateVar` puts a variable, by its index.
+public export
+data VarLocated : SizeOf local -> Var (local ++ outer) -> Either (Var local) (Var outer) -> Type where
+  LocatedIn   : (0 _ : varIdx w = varIdx v) -> (0 _ : LT (varIdx v) (size s)) -> VarLocated s v (Left w)
+  LocatedPast : (0 _ : varIdx v = size s + varIdx w) -> VarLocated s v (Right w)
 
 0 notLessIsAtLeast : (m, n : Nat) -> So (not (m < n)) -> LTE n m
-notLessIsAtLeast m Z _ = LTEZero
-notLessIsAtLeast Z (S k) so = absurd so
+notLessIsAtLeast _ Z _ = LTEZero
+notLessIsAtLeast Z (S _) so = absurd so
 notLessIsAtLeast (S j) (S k) so = LTESucc (notLessIsAtLeast j k so)
 
 0 pastMinus : (n, m : Nat) -> LTE n m -> n + (m `minus` n) = m
 pastMinus Z m _ = minusZeroRight m
-pastMinus (S n) Z lte = absurd lte
+pastMinus (S _) Z lte = absurd lte
 pastMinus (S n) (S m) (LTESucc lte) = cong S (pastMinus n m lte)
 
-0 locatedBySide : {idx : Nat} -> (s : SizeOf local) -> (0 p : IsVar x idx (local ++ outer)) ->
-                  (c : Either (So (idx < size s)) (So (not (idx < size s)))) ->
-                  Side (size s) idx (locatedBy {outer} s p c)
-locatedBySide s p (Left so) = Below (ltOpReflectsLT idx (size s) so)
-locatedBySide s p (Right so) = Past (notLessIsAtLeast idx (size s) so)
-
-0 locateIsVarSide : {idx : Nat} -> (s : SizeOf local) -> (0 p : IsVar x idx (local ++ outer)) ->
-                    Side (size s) idx (locateIsVar {outer} s p)
-locateIsVarSide s p = locatedBySide s p (choose (idx < size s))
-
--- Where `locateNVar` puts a named variable, by its index.
-data NLocated : SizeOf local -> NVar nm (local ++ outer) -> Either (NVar nm local) (NVar nm outer) -> Type where
-  NIn : (0 _ : nvarIdx w = nvarIdx v) -> (0 _ : LT (nvarIdx v) (size s)) -> NLocated s v (Left w)
-  NPast : (0 _ : nvarIdx v = size s + nvarIdx w) -> NLocated s v (Right w)
-
-0 nvarAtLocated : {idx : Nat} -> (s : SizeOf local) -> (0 p : IsVar nm idx (local ++ outer)) ->
-                  (e : Either (Erased (IsVar nm idx local)) (Erased (IsVar nm (idx `minus` size s) outer))) ->
-                  Side (size s) idx e ->
-                  NLocated {outer} s (MkNVar p) (nvarAt {local} {outer} {k = size s} e)
-nvarAtLocated s p (Left q) (Below lt) = NIn Refl lt
-nvarAtLocated s p (Right q) (Past atLeast) = NPast (sym (pastMinus (size s) idx atLeast))
-
-0 locateNVarLocated : (s : SizeOf local) -> (v : NVar nm (local ++ outer)) -> NLocated {outer} s v (locateNVar {outer} s v)
-locateNVarLocated s (MkNVar p) = nvarAtLocated s p (locateIsVar s p) (locateIsVarSide s p)
-
-||| Where `locateVar` puts a variable, by its index: below the local
-||| part's size, at the same index there; at or past it, at the index past
-||| it.
-public export
-data VarLocated : SizeOf local -> Var (local ++ outer) -> Either (Var local) (Var outer) -> Type where
-  LocatedIn : (0 _ : varIdx w = varIdx v) -> (0 _ : LT (varIdx v) (size s)) -> VarLocated s v (Left w)
-  LocatedPast : (0 _ : varIdx v = size s + varIdx w) -> VarLocated s v (Right w)
-
-0 forgetLocated : NLocated {outer} s (MkNVar p) e ->
-                  VarLocated {outer} s (MkVar p) (bimap TT.Var.forgetName TT.Var.forgetName e)
-forgetLocated (NIn {w = MkNVar q} same lt) = LocatedIn same lt
-forgetLocated (NPast {w = MkNVar q} same) = LocatedPast same
+0 locatedVarBy : {idx : Nat} -> (s : SizeOf local) -> (0 p : IsVar nm idx (local ++ outer)) ->
+                 (c : Either (So (idx < size s)) (So (not (idx < size s)))) ->
+                 VarLocated {outer} s (MkVar p)
+                   (bimap TT.Var.forgetName TT.Var.forgetName (nvarAt {local} {outer} {k = size s} (locatedBy {outer} s p c)))
+locatedVarBy s p (Left so) = LocatedIn Refl (ltOpReflectsLT idx (size s) so)
+locatedVarBy s p (Right so) = LocatedPast (sym (pastMinus (size s) idx (notLessIsAtLeast idx (size s) so)))
 
 ||| What `locateVar` does to a variable's index.
 export
 0 locateVarLocated : (s : SizeOf local) -> (v : Var (local ++ outer)) -> VarLocated {outer} s v (locateVar {outer} s v)
-locateVarLocated s (MkVar p) = forgetLocated (locateNVarLocated s (MkNVar p))
-
-||| Embedding a variable in a larger scope keeps its index.
-export
-0 embedVarIdx : (v : Var vars) -> varIdx (embed {outer} v) = varIdx v
-embedVarIdx (MkVar p) = Refl
+locateVarLocated s (MkVar {varIdx = idx} p) = locatedVarBy s p (choose (idx < size s))

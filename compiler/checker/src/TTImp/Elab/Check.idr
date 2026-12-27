@@ -724,7 +724,6 @@ checkExp rig elabinfo env fc tm got (Just exp)
                     do logTerm "elab" 5 "Not solved" tm
                        cty <- getTerm exp
                        ctm <- newConstant fc rig env tm cty cs
-                       dumpConstraints "elab" 5 False
                        coerced ctm (addLazy vs)
   where
     delayed : LazyReason -> Term vars -> Glued vars -> Core (Term vars, Glued vars)

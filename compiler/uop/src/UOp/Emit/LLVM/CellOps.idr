@@ -55,7 +55,7 @@ buildInlineStruct : EmitCtx s -> LlvmTy -> List LlvmVal -> ST s LlvmVal
 buildInlineStruct ctx stTy vals =
   if all isConstVal vals
     then pure (mkConst stTy ("{ " ++ fastJoinBy ", " (map showTypedVal vals) ++ " }"))
-    else go (poisonVal stTy) 0 vals
+    else go (zeroVal stTy) 0 vals
   where
     go : LlvmVal -> Nat -> List LlvmVal -> ST s LlvmVal
     go acc _ [] = pure acc
@@ -105,8 +105,7 @@ emitCon ctx nd sid cid formation srcs = do
     SLInlineProd slots _ => given (fields slots) struct
     SLInlineOption atomCid _ slots _ =>
       if cid /= atomCid then given (fields slots) (\vs => struct (mkConstInt 8 1 :: vs))
-      else if static then pure (mkConst structTy "zeroinitializer")
-      else emitInsertValue ctx (poisonVal structTy) (mkConstInt 8 0) 0
+      else withLlvmTyVal ctx (TSum sid) (pure . zeroVal)
     SLInlineEither _ idx0 _ idx1 _ =>
       field (if cid == 0 then idx0 else idx1) (\v => struct [mkConstInt 8 (cast cid), v])
     _ => do
@@ -125,11 +124,8 @@ emitCon ctx nd sid cid formation srcs = do
     bad : ST s LlvmVal
     bad = failEmitVal ctx (malformed nd)
 
-    structTy : LlvmTy
-    structTy = llvmTy ctx.mod.layouts (TSum sid)
-
     struct : List LlvmVal -> ST s LlvmVal
-    struct vs = buildInlineStruct ctx structTy vs
+    struct vs = withLlvmTyVal ctx (TSum sid) (\st => buildInlineStruct ctx st vs)
 
     given : Maybe a -> (a -> ST s LlvmVal) -> ST s LlvmVal
     given picked k = maybe bad k picked
@@ -173,10 +169,10 @@ public export emitHole : FnCtx s -> UOpNode -> HoleKind -> List LlvmVal -> ST s 
 emitHole fc nd kind srcs = let ctx = fc.emit in case kind of
   HoleRoot => do
     THolePtr el <- pure nd.ty | _ => bad
-    let elTy = llvmTy ctx.mod.layouts el
-    slot <- emitEntryAlloca ctx "trmc.root" elTy 0
-    storeAt ctx (mkConst elTy "zeroinitializer") slot 0 0
-    pure slot
+    withLlvmTyVal ctx el $ \elTy => do
+      slot <- emitEntryAlloca ctx "trmc.root" elTy 0
+      storeAt ctx (mkConst elTy "zeroinitializer") slot 0 0
+      pure slot
   HoleField fIdx => case (nd.src, srcs) of
     (sId :: _, s0 :: _) => do
       Just src <- lookupNatMap fc.nodeMap sId | Nothing => failEmitVal ctx (ErrMissingNode sId)
@@ -187,7 +183,7 @@ emitHole fc nd kind srcs = let ctx = fc.emit in case kind of
     [hp, val] => do storeAt ctx val hp 0 0; pure unitVal
     _ => bad
   HoleTake => case srcs of
-    [hp] => loadAt ctx (llvmTy ctx.mod.layouts nd.ty) hp 0 0
+    [hp] => withLlvmTyVal ctx nd.ty (\lt => loadAt ctx lt hp 0 0)
     _ => bad
   where
     bad : ST s LlvmVal
@@ -224,7 +220,7 @@ emitFrameOp ctx nd fk n srcs = do
     FrameLeave bytes => emitFramePop ctx bytes >> pure unitVal
     FrameRead base off => do
       p <- emitCastInst ctx "inttoptr" base lPtr
-      loadAt ctx (llvmTy ctx.mod.layouts nd.ty) p off (frameAlignment off)
+      withLlvmTyVal ctx nd.ty (\lt => loadAt ctx lt p off (frameAlignment off))
     FrameWrite base off v => do
       p <- emitCastInst ctx "inttoptr" base lPtr
       storeAt ctx v p off (frameAlignment off)
@@ -249,7 +245,9 @@ emitSequence ctx nd slot countVal require = do
   -- not change their counted representation on the host.
   payload <- emitBinOp ctx "mul" safeCount (ci64 eb)
   totBytes <- emitBinOp ctx "add" (ci64 hdrBytes) payload
-  cell <- emitAllocCell ctx totBytes
+  -- Dynamic sequence allocations omit `allockind("alloc,uninitialized")` so
+  -- release `-O3` cannot elide OOM-inducing allocations.
+  cell <- emitAllocCellDyn ctx totBytes
   storeBufferHeader ctx cell
   whenST storesLen (storeInv ctx safeCount cell cellHeaderBytes wordBytes)
   -- A build publishes only after its latch has written every ordinal.
@@ -279,7 +277,9 @@ emitCaf fc nd input = do
     | Nothing => invalid
   let ty = TSum sid
       stride = (slotLayout mdl.layouts ty).slotStride
-  let True = isConstVal input && input.ty == llvmTy mdl.layouts ty && stride <= wordBytes
+  Right expectTy <- pure (llvmTyChecked mdl ty)
+    | Left err => failEmitVal ctx err
+  let True = isConstVal input && input.ty == expectTy && stride <= wordBytes
     | False => invalid
   let name = "__idris_caf_s" ++ show sid ++ "_c" ++ show cid
       cell = mkConst lPtr (llvmGlobalRef name)
@@ -345,18 +345,19 @@ emitBufferAccess fc nd srcs = do
     | Nothing => failEmitVal ctx (malformed nd)
   (ptr, al) <- slotAddress ctx access
   let t = access.elementTy
-      lt = llvmTy ctx.mod.layouts t
   case access.action of
     ReadCell => case access.address of
       ExtentOf _ => loadWithRange ctx lI64 ptr 0 al True 64 0 9223372036854775808
-      _ => loadDecorated ctx lt t ptr 0 al False False
+      _ => loadDecorated ctx t ptr 0 al False False
     WriteCell val => do
-      ifST (isManagedTy t)
-        (do emitDup ctx val t
-            old <- loadAt ctx lt ptr 0 al
-            storeAt ctx val ptr 0 al
-            emitDropIfNonNull ctx old t)
-        (storeAt ctx val ptr 0 al)
+      ifST (isTrackedTy ctx.mod.layouts t)
+        (withLlvmTyVal ctx t $ \lt => do
+           emitDup ctx val t
+           old <- loadAt ctx lt ptr 0 al
+           storeAt ctx val ptr 0 al
+           emitDropIfNonNull ctx old t
+           pure unitVal)
+        (storeAt ctx val ptr 0 al >> pure unitVal)
       pure unitVal
     ExchangeCell _ _ val => do
       old <- loadDecorated ctx lt t ptr 0 al False False

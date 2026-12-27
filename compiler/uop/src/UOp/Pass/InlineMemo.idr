@@ -95,11 +95,26 @@ splice ix delay body d = do
       captures = zip body.args delay.src
   Just owner <- lookupST ix.blocks delay.home | Nothing => pure Nothing
   Just i <- pure (findStmtIdx delay.nodeId owner.stmts) | Nothing => pure Nothing
-  free <- if host.rgnId /= owner.rgnId then pure True else do
-    let between = take (minus d.position (S i)) (drop (S i) host.stmts)
-    allListST (\(a,v) => if independentValue a.argTy then pure True else
-      allListST (\u => do Just n <- lookupST ix.nodes u | Nothing => pure False
-                          pure (not (elem v n.src))) between) captures
+  -- Walk the full ancestor chain from `host` up to `owner` so intervening
+  -- regions cannot hide mutating/consuming/barrier uses of captured operands.
+  let noUseIn : List UOpId -> UOpId -> ST s Bool
+      noUseIn stmts v = allListST (\u => do
+        Just n <- lookupST ix.nodes u | Nothing => pure False
+        pure (not (elem v n.src))) stmts
+      chainSafe : Nat -> RegionId -> ST s Bool
+      chainSafe Z _ = pure False
+      chainSafe (S k) cur =
+        if cur == owner.rgnId then
+          let between = if host.rgnId == owner.rgnId
+                          then take (minus d.position (S i)) (drop (S i) owner.stmts)
+                          else drop (S i) owner.stmts
+          in allListST (\(a, v) => if independentValue a.argTy then pure True else noUseIn between v) captures
+        else do
+          Just rn <- lookupST ix.blocks cur | Nothing => pure False
+          let prior = if cur == host.rgnId then take d.position rn.stmts else rn.stmts
+          okHere <- allListST (\(a, v) => if independentValue a.argTy then pure True else noUseIn prior v) captures
+          ifST okHere (maybe (pure False) (chainSafe k) rn.parent) (pure False)
+  free <- chainSafe (S (length g.regions)) host.rgnId
   True <- pure free | False => pure Nothing
   kids <- buildChildRgnTblST False g.regions
   sub <- collectSubtreeRegionsST cap kids body.rgnId
@@ -143,7 +158,8 @@ tryDelay : Sites s -> UOpNode -> ST s (Maybe FnGraph)
 tryDelay ix delay = do
   InstMemoDelay False r <- pure delay.instr | _ => pure Nothing
   Just body <- lookupST ix.blocks r | Nothing => pure Nothing
-  True <- pure (length body.args == length delay.src && not (any (isStrictlyLinearTy . argTy) body.args))
+  True <- pure (length body.args == length delay.src &&
+                not (any (\a => classifyCapture (a.argTy, a.argMode) == LinearCap) body.args))
     | False => pure Nothing
   Just users <- lookupST ix.uses delay.nodeId | Nothing => pure Nothing
   Just ds <- mapStrictST (site ix delay) users | Nothing => pure Nothing
@@ -153,8 +169,8 @@ tryDelay ix delay = do
 -- Any rewrite removes one actual delay and introduces none. Index every
 -- occurrence, including operands in unscheduled or currently dead code.
 export
-inlineNonEscapingMemosST : (1 edit : InlineEdit InlineMemos) -> ST s (FnGraph, Nat)
-inlineNonEscapingMemosST edit = finishInline edit (\g => go (filter localDelay g.nodes) g 0)
+inlineNonEscapingMemosST : FnGraph -> ST s (FnGraph, Nat)
+inlineNonEscapingMemosST g0 = go (filter localDelay g0.nodes) g0 0
   where
     localDelay : UOpNode -> Bool
     localDelay n = case n.instr of InstMemoDelay False _ => True; _ => False

@@ -109,17 +109,38 @@ record TrmcPlan (0 s : Type) (0 f : FnGraph) where
   armRgnBS         : STSet RegionId s
   shape            : TrmcShape
 
-isTrackedTrmcTy : LayoutTable -> Ty -> Bool
-isTrackedTrmcTy lays ty = not (isStrictlyLinearTy ty) && isManagedTy ty && case ty of
-  TSum sid => maybe True (.needsRC) (findSum sid lays)
-  _        => True
+insertUniq : Nat -> List Nat -> List Nat
+insertUniq x [] = [x]
+insertUniq x (y :: ys) = if x == y then y :: ys else if x < y then x :: y :: ys else y :: insertUniq x ys
 
-insertUniqNat : Nat -> List Nat -> List Nat
-insertUniqNat x [] = [x]
-insertUniqNat x (y :: ys) = if x == y then y :: ys else if x < y then x :: y :: ys else y :: insertUniqNat x ys
+-- True iff `u` transitively derives from any node ID in `targets` via
+-- field projections, aliases, or selects (fails closed on cycle/unseen).
+dependsOnAnyST : STFnArena s -> STSet UOpId s -> UOpId -> ST s Bool
+dependsOnAnyST arena targets start = do
+  nCap <- readSTRef arena.nextNode
+  wl <- newVisitWorklist nCap
+  _ <- pushWorklist wl start
+  hit <- newSTRef False
+  drainVisitOnce wl (\u => do
+    isTgt <- testBitST targets u
+    ifST isTgt (writeSTRef hit True) $ do
+      Just nd <- lookupNodeST arena u | Nothing => pure ()
+      case nd.instr of
+        InstField _ _ _ => pushAllWorklist wl nd.src
+        InstDup         => pushAllWorklist wl nd.src
+        InstWhere       => pushAllWorklist wl (drop 1 nd.src)
+        InstGuard _ _ _ => pushAllWorklist wl (take 1 nd.src)
+        _               => pure ())
+  readSTRef hit
 
-validatePostDropsST : LayoutTable -> STIdTable UOpId s Nat -> RegionNode -> List TrmcArm -> ST s (Maybe (List Nat))
-validatePostDropsST layouts uses body = go []
+-- Reject promoting a Borrow slot if an unpromoted Borrow operand in the same
+-- self-call derives from it (otherwise dropping the owner leaves the view dangling).
+validatePostDropsST : LayoutTable -> STFnArena s -> STIdTable UOpId s Nat -> RegionNode -> List TrmcArm -> ST s (Maybe (List Nat))
+validatePostDropsST layouts arena uses body arms = do
+  Just slots <- go [] arms | Nothing => pure Nothing
+  nCap <- readSTRef arena.nextNode
+  ok <- allListST (viewsSafe nCap slots) arms
+  pure (if ok then Just slots else Nothing)
   where
     promote : List UOpId -> List Nat -> List (UOpId, UOpId) -> ST s (Maybe (List Nat))
     promote _ acc [] = pure (Just acc)
@@ -128,15 +149,32 @@ validatePostDropsST layouts uses body = go []
       Just 2 <- readIdTable uses v | _ => pure Nothing
       let Just slot = findStmtIdx v args | Nothing => pure Nothing
       let Just arg = nthList slot body.args | Nothing => pure Nothing
-      let True = arg.argMode == Borrow && isTrackedTrmcTy layouts arg.argTy | False => pure Nothing
-      promote args (insertUniqNat slot acc) rest
+      let True = arg.argMode == Borrow && isTrackedLayoutTy arg.argTy layouts | False => pure Nothing
+      promote args (insertUniq slot acc) rest
 
     go : List Nat -> List TrmcArm -> ST s (Maybe (List Nat))
     go acc [] = pure (Just acc)
-    go acc (a :: arms) = do
+    go acc (a :: rest) = do
       let True = a.topId == a.cell.nodeId | False => pure Nothing
       Just slots <- promote a.call.src acc a.postDrops | Nothing => pure Nothing
-      go slots arms
+      go slots rest
+
+    viewsSafe : Bound Definitions -> List Nat -> TrmcArm -> ST s Bool
+    viewsSafe nCap slots a = do
+      promoted <- newSTBitSet nCap
+      forEachST a.postDrops (\(_, v) => setBitST promoted v)
+      checkArgs promoted 0 a.call.src
+      where
+        checkArgs : STSet UOpId s -> Nat -> List UOpId -> ST s Bool
+        checkArgs _ _ [] = pure True
+        checkArgs promoted idx (u :: us) = do
+          let isProm = elem idx slots
+              isBorrow = maybe False (\arg => arg.argMode == Borrow) (nthList idx body.args)
+          if isProm || not isBorrow
+            then checkArgs promoted (S idx) us
+            else do
+              dangling <- dependsOnAnyST arena promoted u
+              if dangling then pure False else checkArgs promoted (S idx) us
 
 -- Explain the first failed constructor suffix in the same return regions.
 declineReason : STFnArena s -> STSet RegionId s -> List RegionNode -> ST s OptDeclineReason
@@ -157,7 +195,7 @@ planTrmcST : OptNoteLog s -> LayoutTable -> (f : FnGraph) -> ST s (Maybe (TrmcPl
 planTrmcST notes layouts f = do
   let decline : ST s OptDeclineReason -> ST s (Maybe (TrmcPlan s f))
       decline reason = do
-        whenST (optNotesMatches notes.cfg f.fnName && any (\n => n.instr == InstCall f.fnId) f.nodes) $
+        whenST (optNotesMatches notes.cfg f.fnName && anyList (\n => n.instr == InstCall f.fnId) f.nodes) $
           do emitOptNoteST notes PassTrmc f.fnName SubjFn (OptDeclined !reason)
         pure Nothing
   let TSum _ = f.retTy | _ => decline (pure DeclTrmcNonSumReturn)
@@ -189,11 +227,11 @@ planTrmcST notes layouts f = do
   split <- anyListST other f.nodes
   let accept : TrmcShape -> ST s (Maybe (TrmcPlan s f))
       accept shape = pure (Just (MkTrmcPlan body arena calls exits arms regions shape))
-  if all (null . (.postDrops)) arms
+  if allList (null . (.postDrops)) arms
     then accept (if split then TrmcSplitWorker else TrmcSingleLoop [])
     else do
-      False <- pure (split || any (\n => n.instr == InstTailCall f.fnId) f.nodes) | True => reject
-      Just slots <- validatePostDropsST layouts uses body arms | Nothing => reject
+      False <- pure (split || anyList (\n => n.instr == InstTailCall f.fnId) f.nodes) | True => reject
+      Just slots <- validatePostDropsST layouts arena uses body arms | Nothing => reject
       accept (TrmcSingleLoop slots)
 
 -- Keeping the scrutinee just to recycle it across recursion can force

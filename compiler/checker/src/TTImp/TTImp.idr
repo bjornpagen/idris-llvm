@@ -199,76 +199,6 @@ mutual
        DPairOf : (opFC : FC) -> (nameFC : FC) -> Name -> RawImp' nm -> Overlaid' nm
   %name Overlaid' ovl
 
-  export
-  covering
-  Show nm => Show (RawImp' nm) where
-      show (IVar fc n) = show n
-      show (IPi fc c p n arg ret)
-         = "(%pi " ++ show c ++ " " ++ show p ++ " " ++
-           showPrec App n ++ " " ++ show arg ++ " " ++ show ret ++ ")"
-      show (ILam fc c p n arg sc)
-         = "(%lam " ++ show c ++ " " ++ show p ++ " " ++
-           showPrec App n ++ " " ++ show arg ++ " " ++ show sc ++ ")"
-      show (ILet fc lhsFC c n ty val sc)
-         = "(%let " ++ show c ++ " " ++ " " ++ show n ++ " " ++ show ty ++
-           " " ++ show val ++ " " ++ show sc ++ ")"
-      show (ICase _ _ scr scrty alts)
-         = "(%case (" ++ show scr ++ " : " ++ show scrty ++ ") " ++ show alts ++ ")"
-      show (ILocal _ def scope)
-         = "(%local (" ++ show def ++ ") " ++ show scope ++ ")"
-      show (ICaseLocal _ uname iname args sc)
-         = "(%caselocal (" ++ show uname ++ " " ++ show iname
-               ++ " " ++ show args ++ ") " ++ show sc ++ ")"
-      show (IUpdate _ flds rec)
-         = "(%record " ++ showSep ", " (map show flds) ++ " " ++ show rec ++ ")"
-      show (IApp fc f a)
-         = "(" ++ show f ++ " " ++ show a ++ ")"
-      show (INamedApp fc f n a)
-         = "(" ++ show f ++ " [" ++ show n ++ " = " ++ show a ++ "])"
-      show (IAutoApp fc f a)
-         = "(" ++ show f ++ " [" ++ show a ++ "])"
-      show (IWithApp fc f a)
-         = "(" ++ show f ++ " | " ++ show a ++ ")"
-      show (ISearch fc)
-         = "%search"
-      show (IAlternative fc ty alts)
-         = "(|" ++ showSep "," (map show alts) ++ "|)"
-      show (ITypeOrValue fc (PairOf l r))
-         = "(" ++ show l ++ ", " ++ show r ++ ")"
-      show (ITypeOrValue fc UnitOf) = "()"
-      show (ITypeOrValue fc (DPairOf _ _ n r))
-         = "(" ++ show n ++ " ** " ++ show r ++ ")"
-      show (IRewrite _ rule tm)
-         = "(%rewrite (" ++ show rule ++ ") (" ++ show tm ++ "))"
-      show (ICoerced _ tm) = "(%coerced " ++ show tm ++ ")"
-
-      show (IBindHere fc b sc)
-         = "(%bindhere " ++ show sc ++ ")"
-      show (IBindVar fc n) = "$" ++ show n
-      show (IAs fc _ _ n tm) = show n ++ "@(" ++ show tm ++ ")"
-      show (IMustUnify fc r tm) = ".(" ++ show tm ++ ")"
-      show (IDelayed fc r tm) = "(%delayed " ++ show tm ++ ")"
-      show (IDelay fc tm) = "(%delay " ++ show tm ++ ")"
-      show (IForce fc tm) = "(%force " ++ show tm ++ ")"
-      show (IQuote fc tm) = "(%quote " ++ show tm ++ ")"
-      show (IQuoteName fc tm) = "(%quotename " ++ show tm ++ ")"
-      show (IQuoteDecl fc tm) = "(%quotedecl " ++ show tm ++ ")"
-      show (IUnquote fc tm) = "(%unquote " ++ show tm ++ ")"
-      show (IRunElab fc tm) = "(%runelab " ++ show tm ++ ")"
-      show (IPrimVal fc c) = show c
-      show (IHole _ x) = "?" ++ x.text
-      show (IUnifyLog _ lvl x) = "(%logging " ++ show lvl ++ " " ++ show x ++ ")"
-      show (IType fc) = "%type"
-      show (Implicit fc True) = "_"
-      show (Implicit fc False) = "?"
-      show (IWithUnambigNames fc ns rhs) = "(%with " ++ show ns ++ " " ++ show rhs ++ ")"
-
-  export
-  covering
-  Show nm => Show (IFieldUpdate' nm) where
-    show (ISetField p val) = showSep "->" (map (.text) p) ++ " = " ++ show val
-    show (ISetFieldApp p val) = showSep "->" (map (.text) p) ++ " $= " ++ show val
-
   public export
   FnOpt : Type
   FnOpt = FnOpt' Name
@@ -310,25 +240,6 @@ mutual
   findTotality : List (FnOpt' nm) -> Maybe TotalReq
   findTotality = foldr (\elem, acc => extractTotality elem <|> acc) empty
 
-  export
-  covering
-  Show nm => Show (FnOpt' nm) where
-    show Unsafe = "%unsafe"
-    show Inline = "%inline"
-    show NoInline = "%noinline"
-    show Deprecate = "%deprecate"
-    show TCInline = "%tcinline"
-    show (Hint t) = "%hint " ++ show t
-    show (GlobalHint t) = "%globalhint " ++ show t
-    show ExternFn = "%extern"
-    show (ForeignFn cs) = "%foreign " ++ showSep " " (map show cs)
-    show Invertible = "%invertible"
-    show (Totality Total) = "total"
-    show (Totality CoveringOnly) = "covering"
-    show (Totality PartialOK) = "partial"
-    show Macro = "%macro"
-    show (SpecArgs ns) = "%spec " ++ showSep " " (map show ns)
-
   public export
   ImpTy : Type
   ImpTy = ImpTy' Name
@@ -336,11 +247,6 @@ mutual
   public export
   ImpTy' : Type -> Type
   ImpTy' = WithFCTyName . RawImp'
-
-  export
-  covering
-  Show nm => Show (ImpTy' nm) where
-    show ty = "(%claim " ++ show ty.tyName.val ++ " " ++ show ty.val ++ ")"
 
   public export
   ImpData : Type
@@ -357,16 +263,6 @@ mutual
        MkImpLater : FC -> (n : Name) -> (tycon : RawImp' nm) -> ImpData' nm
 
   %name ImpData' dat
-
-  export
-  covering
-  Show nm => Show (ImpData' nm) where
-    show (MkImpData fc n (Just tycon) _ cons)
-        = "(%data " ++ show n ++ " " ++ show tycon ++ " " ++ show cons ++ ")"
-    show (MkImpData fc n Nothing _ cons)
-        = "(%data " ++ show n ++ " " ++ show cons ++ ")"
-    show (MkImpLater fc n tycon)
-        = "(%datadecl " ++ show n ++ " " ++ show tycon ++ ")"
 
   public export
   IField : Type
@@ -393,10 +289,6 @@ mutual
   toOldParams : ImpParameter' (RawImp' nm) -> OldParameters' nm
   toOldParams bind = (bind.name.val, bind.rig, bind.val.info, bind.val.boundType)
 
-  export
-  Show nm => Show (ImpParameter' nm) where
-    show x = "\{show x.rig}\{show x.name.val} \{show x.val.boundType}"
-
   public export 0
   ImpRecord : Type
   ImpRecord = WithFC $ ImpRecordData Name
@@ -416,20 +308,6 @@ mutual
     constructor MkImpRecord
     header : DataHeader nm
     body : RecordBody nm
-
-  export
-  covering
-  Show nm => Show (IField' nm) where
-    show f@(MkWithFCRigName _ _ _ (MkPiBindData Explicit ty)) = show f.name.val ++ " : " ++ show ty
-    show f@(MkWithFCRigName _ _ _ ty) = "{" ++ show f.name.val ++ " : " ++ show ty.boundType ++ "}"
-
-  export
-  covering
-  Show nm => Show (ImpRecordData nm) where
-    show (MkImpRecord header body)
-        = "record " ++ show header.name.val ++ " " ++ show header.val ++
-          " " ++ show body.name.val ++ "\n\t" ++
-          showSep "\n\t" (map show body.val) ++ "\n"
 
   public export
   data WithFlag
@@ -454,19 +332,6 @@ mutual
        ImpossibleClause : FC -> (lhs : RawImp' nm) -> ImpClause' nm
 
   %name ImpClause' cl
-
-  export
-  covering
-  Show nm => Show (ImpClause' nm) where
-    show (PatClause fc lhs rhs)
-       = show lhs ++ " = " ++ show rhs
-    show (WithClause fc lhs rig wval prf flags block)
-       = show lhs
-       ++ " with " ++ showCount rig ++ "(" ++ show wval ++ ")"
-       ++ maybe "" (\(rg, nm) => " proof " ++ showCount rg ++ show nm) prf
-       ++ "\n\t" ++ show block
-    show (ImpossibleClause fc lhs)
-       = show lhs ++ " impossible"
 
   public export
   ImpDecl : Type
@@ -572,44 +437,6 @@ mutual
        IBuiltin : FC -> BuiltinType -> Name -> ImpDecl' nm
 
   %name ImpDecl' decl
-
-  -- A declaration holding declarations shows them through showDecls, not
-  -- `map show`, so that showing one recurses on its own parts.
-  covering
-  showDecl : Show nm => ImpDecl' nm -> String
-  showDecl (IClaim (MkFCVal _ $ MkIClaimData c _ opts ty))
-      = show opts ++ " " ++ show c ++ " " ++ show ty
-  showDecl (IData _ _ _ d) = show d
-  showDecl (IDef _ n cs) = "(%def " ++ show n ++ " " ++ show cs ++ ")"
-  showDecl (IParameters _ ps ds)
-      = "parameters " ++ show ps ++ "\n\t" ++
-        showSep "\n\t" (showDecls ds)
-  showDecl (IRecord _ _ _ _ d) = show d.val
-  showDecl (IFail _ msg decls)
-      = "fail" ++ maybe "" ((" " ++) . show) msg ++ "\n" ++
-        showSep "\n" (map ("  " ++) (showDecls decls))
-  showDecl (INamespace _ ns decls)
-      = "namespace " ++ show ns ++
-        showSep "\n" (showDecls decls)
-  showDecl (ITransform _ n lhs rhs)
-      = "%transform " ++ show n ++ " " ++ show lhs ++ " ==> " ++ show rhs
-  showDecl (IPragma {}) = "[externally defined pragma]"
-  showDecl (ILog Nothing) = "%logging off"
-  showDecl (ILog (Just (topic, lvl))) = "%logging " ++ case topic of
-    [] => show lvl
-    _  => concat (intersperse "." topic) ++ " " ++ show lvl
-  showDecl (IBuiltin _ type name) = "%builtin " ++ show type ++ " " ++ show name
-
-  covering
-  showDecls : Show nm => List (ImpDecl' nm) -> List String
-  showDecls [] = []
-  showDecls (d :: ds) = showDecl d :: showDecls ds
-
-  export
-  covering
-  Show nm => Show (ImpDecl' nm) where
-    show = showDecl
-
 
 -- Each `with` after the first is a clause of the one before it, its
 -- left-hand side that one's applied to the value matched.
@@ -780,10 +607,6 @@ implicitsAs n defs ns tm
             Just ty =>
                do ty' <- nf defs Env.empty ty
                   implicits <- findImps is es ns ty'
-                  log "declare.def.lhs.implicits" 30 $
-                    "\n  In the type of " ++ show n ++ ": " ++ show ty ++
-                    "\n  Using locals: " ++ show ns ++
-                    "\n  Found implicits: " ++ show implicits
                   pure $ impAs (virtualiseFC loc) implicits (IVar loc nm)
       where
         -- If there's an @{c} in the list of given implicits, that's the next
@@ -1101,10 +924,3 @@ getFn (IAutoApp _ f _) = getFn f
 getFn (IAs _ _ _ _ f) = getFn f
 getFn (IMustUnify _ _ f) = getFn f
 getFn f = f
-
--- Log message with a RawImp
--- Covering, as showing a term is.
-export covering
-logRaw : {auto c : Ref Ctxt Defs} ->
-         LogTopic -> Nat -> Lazy String -> RawImp -> Core ()
-logRaw s n msg tm = log s n $ msg ++ ": " ++ show tm

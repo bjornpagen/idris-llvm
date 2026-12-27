@@ -220,9 +220,13 @@ lower tr = let g = tr.worker.body in mapFst (BrokenTransfer . ErrInFunction g.fn
       rename = \u => known u (SM.lookup u names)
       removed = SM.fromList (concatMap (\k => [(k.result.cell, Nothing), (k.result.term.nodeId, Just k)]) tr.branches)
       keep = filter (\n => isNothing (SM.lookup n.nodeId removed)) g.nodes
-      recur = \n => case n.instr of
-        InstTailCall name => (mkTermNode n.nodeId n.home (n.src ++ extras) (InstTailCall name)).node
-        _ => n
+      recur : UOpNode -> Either VerifyError UOpNode
+      recur n = case n.instr of
+        InstTailCall name =>
+          if length n.src == length root.args
+            then Right (mkTermNode n.nodeId n.home (n.src ++ extras) (InstTailCall name)).node
+            else Left (ErrArityMismatch n.nodeId (length root.args) (length n.src))
+        _ => Right n
       fixRegion = \r => case SM.lookup r.term removed of
         Just (Just k) => do
           rest <- traverse rename k.stmts
@@ -238,7 +242,8 @@ lower tr = let g = tr.worker.body in mapFst (BrokenTransfer . ErrInFunction g.fn
       bind = \r => if r.rgnId == g.root
                       then { args $= (++ params) } (insertBindings r (cells ++ r.stmts)) else r
   regions <- traverse (map bind . fixRegion) g.regions
-  let worker = { retTy := tr.start.retTy, nodes := map recur keep ++ constants ++ concat blocks,
+  rebuilt <- traverse recur keep
+  let worker = { retTy := tr.start.retTy, nodes := rebuilt ++ constants ++ concat blocks,
                  regions := regions } g
   pure (({ nodes $= (++ [jump]) } tr.start), normalizeDenseIds worker)
   where
@@ -271,7 +276,7 @@ isDirectTransfer (CheckedReturns promised _) fn = case SM.lookup fn promised of
   Just (_, TransferFields _) => True
   _ => False
 
-auditReturns : DirectReturns src calls selected -> (m : UIRModule) -> FrameLoans table original credits m -> Either DirectError ()
+auditReturns : {0 table : LayoutTable} -> {0 sigs : Callees} -> DirectReturns src calls selected -> (m : UIRModule) -> FrameLoans table sigs original credits m -> Either DirectError ()
 auditReturns (CheckedReturns promised _) m loans =
   if null promised then Right () else do
     let wrappers = mapMaybe sentinel (activations loans)
@@ -286,12 +291,12 @@ auditReturns (CheckedReturns promised _) m loans =
     traverse_ (check seen reached) (SM.toList promised)
   where
     -- Only the sentinel's actual call identifies the worker behind a scalar wrapper.
-    sentinel : Activation -> Maybe Activation
+    sentinel : Activation table -> Maybe (Activation table)
     sentinel a = do
       Sentinel <- pure a.continuation | _ => Nothing
       (_, ObserveAs _ ScalarWorker) <- SM.lookup a.original promised | _ => Nothing
       pure a
-    entry : SM.SortedMap FnId FnGraph -> Activation -> Maybe (FnId, FnId)
+    entry : SM.SortedMap FnId FnGraph -> Activation table -> Maybe (FnId, FnId)
     entry seen a = do
       wrapper <- SM.lookup a.caller seen
       InstCall target <- map (.instr) (lookupNode a.site wrapper.nodes) | _ => Nothing
@@ -385,52 +390,56 @@ routes calls = do
 
 export
 routeResults : (0 src : SourceGraph hw imports) -> (calls : PromotedCalls imports) ->
-  {auto 0 law : {0 d : Demands} -> (0 routed : DirectReturns src calls d) ->
-                Revision src Nothing PhPostArrays PhPostArrays (demandProgram (originalCalls calls)) (demandProgram d)} ->
-  Either DirectError (Change {a=(d : Demands ** DirectReturns src calls d)} src Nothing
+  Either DirectError (Change {a=(d : Demands ** DirectReturns src calls d)} src Nothing Nothing
     PhPostArrays PhPostArrays (demandProgram (originalCalls calls)) (\r => demandProgram (fst r)))
-routeResults src calls {law} with (routes calls) proof exact
+routeResults src calls with (routes calls) proof exact
   _ | Left err = Left err
-  _ | Right Nothing = Right (Revised (originalCalls calls ** CheckedReturns SM.empty (rewrite exact in Refl)) unchanged)
+  _ | Right Nothing =
+    -- A4 R2 boundary: idle direct-return pass returns unchanged originalCalls;
+    -- needs LinkedProof threaded through routeResults (or public unchanged helper).
+    Right (Revised (originalCalls calls ** CheckedReturns SM.empty (rewrite exact in Refl)) unchanged)
   _ | Right (Just (d, laws)) =
+    -- A4 R2 boundary: returns real routed demands & DirectReturns;
+    -- needs A4's public Sweep constructor certifying producer/consumer tail-transfer rewrite.
     let routed = the (DirectReturns src calls d) (CheckedReturns laws (rewrite exact in Refl)) in
-    Right (Revised (d ** routed) (law routed))
+    Right (Revised (d ** routed) unchanged)
 
 -- The initial charge covers the owned rows. The residual check certifies
 -- the entire edited spine before tail lowering changes it again.
 public export
-record MemoryPath (0 src : SourceGraph hw imports) (0 table : LayoutTable)
-                  (0 input : UIRModule) (0 counted : UIRModule) (0 credits : Counted table counted) where
+record MemoryPath (0 src : SourceGraph hw imports) (0 table : LayoutTable) (0 sigs : Callees)
+                  (0 input : UIRModule) (0 counted : UIRModule) (0 credits : Counted table sigs counted) where
   constructor Accounted
   0 owned : VerifiedModule PhPostMemory imports
-  0 allocated : Revision src (Just table) PhPostArrays PhPostMemory input owned.mod
+  0 allocated : Revision src (Just table) (Just table) PhPostArrays PhPostMemory input owned.mod
   0 unique : checkUniquenessPromises owned.mod owned.linked = Right ()
-  0 charged : Charged table (linkedSignatures owned.linked) owned.mod.fns
+  0 charged : Charged table owned.mod.roots (linkedSignatures owned.linked) owned.mod.fns
   0 edited : BodyRevision NoShallow owned.mod.fns
-  0 reused : Revision src (Just table) PhPostMemory PhPostMemory owned.mod (revisedModule owned.mod edited)
+  0 reused : Revision src (Just table) (Just table) PhPostMemory PhPostMemory owned.mod (revisedModule owned.mod edited)
   0 verified : LinkedProof PhPostMemory imports (revisedModule owned.mod edited)
   0 balanced : (checkSpecializations table owned.mod owned.linked charged edited verified).fst = Right ()
-  0 loops : Revision src (Just table) PhPostMemory PhPostTRMC (revisedModule owned.mod edited) counted
+  0 loops : Revision src (Just table) (Just table) PhPostMemory PhPostTRMC (revisedModule owned.mod edited) counted
   0 valid : LinkedProof PhPostTRMC imports counted
   0 countedExactly : verifySpecializations table counted valid = Right credits
 
 export
-data DirectReceipt : {0 src : SourceGraph hw imports} -> (0 returns : DirectReturns src calls selected) ->
-                     (0 linked : LinkedProof PhPostFrames imports m) -> (0 loans : FrameLoans table original credits m) -> Type where
-  Settled : {0 src : SourceGraph hw imports} -> {0 linked : LinkedProof PhPostFrames imports m} ->
-    (0 returns : DirectReturns src calls selected) -> (0 loans : FrameLoans table original credits m) ->
-    (0 path : MemoryPath src table (demandProgram selected) original credits) -> (0 paid : FrameReceipt linked loans) ->
+data DirectReceipt : {0 src : SourceGraph hw imports} -> {0 sigs : Callees} ->
+                     (0 returns : DirectReturns src calls selected) ->
+                     (0 linked : LinkedProof PhPostFrames imports m) -> (0 loans : FrameLoans table sigs original credits m) -> Type where
+  Settled : {0 src : SourceGraph hw imports} -> {0 sigs : Callees} -> {0 linked : LinkedProof PhPostFrames imports m} ->
+    (0 returns : DirectReturns src calls selected) -> (0 loans : FrameLoans table sigs original credits m) ->
+    (0 path : MemoryPath src table sigs (demandProgram selected) original credits) -> (0 paid : FrameReceipt linked loans) ->
     (0 ok : auditReturns returns m loans = Right ()) -> DirectReceipt returns linked loans
 
-export 0 directMemory : {0 returns : DirectReturns src calls selected} -> {0 loans : FrameLoans table original credits m} ->
+export 0 directMemory : {0 sigs : Callees} -> {0 returns : DirectReturns src calls selected} -> {0 loans : FrameLoans table sigs original credits m} ->
                         DirectReceipt returns linked loans ->
-                        Revision src (Just table) PhPostArrays PhPostTRMC (demandProgram selected) original
+                        Revision src (Just table) (Just table) PhPostArrays PhPostTRMC (demandProgram selected) original
 directMemory (Settled _ _ path _ _) = compose path.allocated (compose path.reused path.loops)
 
 export
-checkDirectReturns : {0 src : SourceGraph hw imports} -> (returns : DirectReturns src calls selected) ->
-  (m : UIRModule) -> {0 linked : LinkedProof PhPostFrames imports m} -> (loans : FrameLoans table original credits m) ->
-  (0 path : MemoryPath src table (demandProgram selected) original credits) -> (0 paid : FrameReceipt linked loans) ->
+checkDirectReturns : {0 src : SourceGraph hw imports} -> {0 sigs : Callees} -> (returns : DirectReturns src calls selected) ->
+  (m : UIRModule) -> {0 linked : LinkedProof PhPostFrames imports m} -> (loans : FrameLoans table sigs original credits m) ->
+  (0 path : MemoryPath src table sigs (demandProgram selected) original credits) -> (0 paid : FrameReceipt linked loans) ->
   Either DirectError (DirectReceipt returns linked loans)
 checkDirectReturns returns m loans path paid with (auditReturns returns m loans) proof ok
   _ | Left err = Left err

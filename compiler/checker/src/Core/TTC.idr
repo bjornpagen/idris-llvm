@@ -23,6 +23,7 @@ import Data.List
 import Data.List1
 import Data.Nat
 import Data.SortedMap
+import Libraries.Data.IntMap
 import Libraries.Data.List.SizeOf
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
@@ -1348,9 +1349,9 @@ readBelonging r
 
 ||| A definition as its module's file holds it: its location, quantity and
 ||| full name; its arena, then the place of its type there; the names it
-||| refers to; its definition; and, for a name a user wrote, the rest of
-||| what a reader reads of it. Each term is frozen here, where the
-||| definition is written, and only here.
+||| refers to; its definition; and its full metadata (including for non-user
+||| MN/PV helpers and solved metavariables so totality, escape hatches, flags,
+||| erased args, visibility and ownership never reset on TTC reload).
 export
 writeGlobal : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> GlobalDef -> Core ()
 writeGlobal gam gdef
@@ -1367,19 +1368,18 @@ writeGlobal gam gdef
                               putNatural (length rs)
                               traverse_ (\(n, v) => do writeFull gam n; toBuf v) rs
          writeDef
-         when (isUserName (fullname gdef)) $
-            do toBuf (eraseArgs gdef)
-               toBuf (specArgs gdef)
-               toBuf (localVars gdef)
-               toBuf (visibility gdef)
-               writeTerminating gam (totality gdef).isTerminating
-               writeCovering gam covAt
-               toBuf (isEscapeHatch gdef)
-               putNatural (length (flags gdef)); traverse_ (writeFlag gam) (flags gdef)
-               toBuf (invertible gdef)
-               toBuf (noCycles gdef)
-               putNatural (length (sizeChange gdef)); traverse_ (writeCall gam) (sizeChange gdef)
-               writeBelonging gam (belongsTo gdef)
+         toBuf (eraseArgs gdef)
+         toBuf (specArgs gdef)
+         toBuf (localVars gdef)
+         toBuf (visibility gdef)
+         writeTerminating gam (totality gdef).isTerminating
+         writeCovering gam covAt
+         toBuf (isEscapeHatch gdef)
+         putNatural (length (flags gdef)); traverse_ (writeFlag gam) (flags gdef)
+         toBuf (invertible gdef)
+         toBuf (noCycles gdef)
+         putNatural (length (sizeChange gdef)); traverse_ (writeCall gam) (sizeChange gdef)
+         writeBelonging gam (belongsTo gdef)
 
 ||| A definition as `writeGlobal` writes it, stored as the file holds it:
 ||| its arena read once, its references resolved in the reader's context as
@@ -1399,36 +1399,35 @@ readGlobal r
                       1 => Just <$> readCounted [| MkPair (refName r) (fromBuf {a = Bool}) |]
                       _ => corrupt "refersTo"
          def <- readDefinition r a
-         if isUserName name
-            then do eargs <- fromBuf
-                    specargs <- fromBuf
-                    vars <- fromBuf
-                    vis <- fromBuf
-                    term <- readTerminating r
-                    cov <- readCovering r a
-                    hatch <- fromBuf
-                    fl <- readCounted (readFlag r)
-                    inv <- fromBuf
-                    c <- fromBuf
-                    sc <- readCounted (readCall r)
-                    owner <- readBelonging r
-                    pure (MkGlobalDef loc name ty eargs specargs
-                                      mul vars vis (MkTotality term cov) hatch fl refs inv c True def sc owner)
-            else pure (MkGlobalDef loc name ty NatSet.empty NatSet.empty
-                                   mul Scope.empty (specified Public) unchecked False [] refs
-                                   False False True def [] OwnDefinition)
+         eargs <- fromBuf
+         specargs <- fromBuf
+         vars <- fromBuf
+         vis <- fromBuf
+         term <- readTerminating r
+         cov <- readCovering r a
+         hatch <- fromBuf
+         fl <- readCounted (readFlag r)
+         inv <- fromBuf
+         c <- fromBuf
+         sc <- readCounted (readCall r)
+         owner <- readBelonging r
+         pure (MkGlobalDef loc name ty eargs specargs
+                           mul vars vis (MkTotality term cov) hatch fl refs inv c True def sc owner)
 
 -- A definition is read from its bytes in its file, with the file's tables,
 -- and stored as `readGlobal` reads it. Reading resolves names and looks up
 -- no definition, so nothing else is decoded, or written into the table,
--- meanwhile.
+-- meanwhile. Never overwrite the shared content array with a staged entry
+-- while inside a speculative branch.
 Core.Context.readBinding gam kept (Coded m key name tables bin)
     = do names <- namesOfFile gam m tables
          def <- readWhole "definition" bin (\b => readGlobal {ids = tables} (MkReadIn gam names))
          unless (name == def.fullname) (corrupt "TTC definition identity")
          let binding = the (Either GlobalDef LoadedDef) (Right ((m.moduleName, key), def))
          case kept of
-              KeepsDecodedAt idx => setEntry gam idx (Decoded binding)
+              KeepsDecodedAt idx =>
+                unless (gam.branchDepth > 0 && isJust (IntMap.lookup idx gam.staging)) $
+                  setEntry gam idx (Decoded binding)
               KeepsPrivate => coreLift (modifyIORef gam.unimported { definitions $= NameMap.insert name (Decoded binding) })
               KeepsCoded => pure ()
          pure binding

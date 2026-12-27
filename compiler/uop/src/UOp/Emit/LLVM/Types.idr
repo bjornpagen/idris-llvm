@@ -5,7 +5,9 @@
 ||| dead-block pruning, and split `ModCtx` / `EmitCtx` / `FnCtx` emission contexts.
 module UOp.Emit.LLVM.Types
 
+import Array
 import Data.Bits
+import Data.Fin
 import Data.List
 import Data.List.Elem
 import Data.Maybe
@@ -15,6 +17,7 @@ import Linear.ST
 import Linear.String.Iterator as StrIter
 import UOp.Arena
 import UOp.Bits
+import UOp.Effects
 import public UOp.Emit.LLVM.PieceLayout
 import UOp.Emit.LLVM.Release
 import UOp.Emit.LLVM.Shard
@@ -24,6 +27,7 @@ import UOp.ExtSym
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
+import UOp.Pass.DropSpec
 import UOp.Pass.FrameCycles
 import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
@@ -45,13 +49,23 @@ data LlvmTy = LVoid | LPtr | LInt Nat | LF16 | LBF16 | LF32 | LF64 | LVec Nat Ll
 mutual
   public export
   showLlvmTy : LlvmTy -> String
-  showLlvmTy t = case t of
-    LVoid => "void"; LPtr => "ptr"; LInt bw => "i" ++ show bw
-    LF16 => "half"; LBF16 => "bfloat"; LF32 => "float"; LF64 => "double"
-    LVec n el => "<" ++ show n ++ " x " ++ showLlvmTy el ++ ">"
-    LArray n el => "[" ++ show n ++ " x " ++ showLlvmTy el ++ "]"
-    LStruct False fs => "{ " ++ showLlvmTyList fs ++ " }"
-    LStruct True  fs => "<{ " ++ showLlvmTyList fs ++ " }>"
+  showLlvmTy LVoid      = "void"
+  showLlvmTy LPtr       = "ptr"
+  showLlvmTy (LInt 1)   = "i1"
+  showLlvmTy (LInt 8)   = "i8"
+  showLlvmTy (LInt 16)  = "i16"
+  showLlvmTy (LInt 32)  = "i32"
+  showLlvmTy (LInt 64)  = "i64"
+  showLlvmTy (LInt 128) = "i128"
+  showLlvmTy (LInt bw)  = "i" ++ show bw
+  showLlvmTy LF16       = "half"
+  showLlvmTy LBF16      = "bfloat"
+  showLlvmTy LF32       = "float"
+  showLlvmTy LF64       = "double"
+  showLlvmTy (LVec n el) = "<" ++ show n ++ " x " ++ showLlvmTy el ++ ">"
+  showLlvmTy (LArray n el) = "[" ++ show n ++ " x " ++ showLlvmTy el ++ "]"
+  showLlvmTy (LStruct False fs) = "{ " ++ showLlvmTyList fs ++ " }"
+  showLlvmTy (LStruct True  fs) = "<{ " ++ showLlvmTyList fs ++ " }>"
 
   showLlvmTyList : List LlvmTy -> String
   showLlvmTyList []        = ""
@@ -83,8 +97,8 @@ Show LlvmTy where show = showLlvmTy
 public export
 Eq LlvmTy where (==) = eqLlvmTy
 
-public export lVoid, lPtr, lI1, lI8, lI32, lI64, lF16, lBF16, lF32, lF64, lBuilderTy : LlvmTy
-lVoid = LVoid; lPtr = LPtr; lI1 = LInt 1; lI8 = LInt 8; lI32 = LInt 32; lI64 = LInt 64
+public export lVoid, lPtr, lI1, lI8, lI16, lI32, lI64, lF16, lBF16, lF32, lF64, lBuilderTy : LlvmTy
+lVoid = LVoid; lPtr = LPtr; lI1 = LInt 1; lI8 = LInt 8; lI16 = LInt 16; lI32 = LInt 32; lI64 = LInt 64
 lF16 = LF16; lBF16 = LBF16; lF32 = LF32; lF64 = LF64
 lBuilderTy = LStruct False [lPtr, lI64, lI64, lI64]
 
@@ -104,39 +118,128 @@ llvmIntrSuffix LPtr        = "p0"
 llvmIntrSuffix (LVec n el) = "v" ++ show n ++ llvmIntrSuffix el
 llvmIntrSuffix t           = showLlvmTy t
 
-mutual
-  llvmTyFuel : Nat -> LayoutTable -> Ty -> LlvmTy
-  llvmTyFuel Z _ (TSum _) = lPtr
-  llvmTyFuel (S k) lays (TSum sid) = case findSum sid lays of
-    Just si => case si.repr of
-      SLZeroWord                   => lI8
-      SLPureEnum nc                => LInt (enumBits nc)
-      SLNullPtrOption _ _ _ pty    => if pty == TBig then lI64 else lPtr
-      SLScalarNiche _ _ _ _ nw _   => LInt (widthBits nw)
-      SLScalarEither _ _ _ _ _ w _ => LInt (widthBits w)
-      SLBitPacked _ w _            => LInt (widthBits w)
-      SLInlineProd slots _         => LStruct False (llvmTyListFuel k lays (map snd slots))
-      SLInlineOption _ _ slots _   => LStruct False (lI8 :: llvmTyListFuel k lays (map snd slots))
-      SLInlineEither t0 _ _ _ _    => LStruct False [lI8, llvmTyFuel k lays t0]
-      _                            => lPtr
-    Nothing => lPtr
-  llvmTyFuel k lays t = case t of
-    TUnit => lI8; TBool => lI1; TInt w _ => LInt (widthBits w)
-    TF64 => lF64; TF32 => lF32; TF16 => lF16; TBF16 => lBF16
-    TF8E4M3 => lI8; TF8E5M2 => lI8; TPacked4 _ => lI8
-    TVec n el => LVec n (llvmTyFuel k lays el)
-    TChar => lI32; TFin b => LInt (widthBits (finBoundWidth b)); TBig => lI64; TBuilder => lBuilderTy
-    TProd []  => lI8
-    TProd els => LStruct False (llvmTyListFuel k lays els)
-    _ => lPtr
+||| Single physical pointer facts alias directly from `UOp.Pass.Layout`.
+public export
+PtrFacts : Type
+PtrFacts = PtrPhysicalFacts
 
-  llvmTyListFuel : Nat -> LayoutTable -> List Ty -> List LlvmTy
-  llvmTyListFuel _ _    []        = []
-  llvmTyListFuel k lays (x :: xs) = llvmTyFuel k lays x :: llvmTyListFuel k lays xs
+emptyPtrFacts : PtrFacts
+emptyPtrFacts = MkPtrPhysicalFacts False 0 0 0 0 False
+
+scalarLlvmTy : Ty -> LlvmTy
+scalarLlvmTy TUnit = lI8; scalarLlvmTy TBool = lI1; scalarLlvmTy (TInt w _) = LInt (widthBits w)
+scalarLlvmTy TF64 = lF64; scalarLlvmTy TF32 = lF32; scalarLlvmTy TF16 = lF16; scalarLlvmTy TBF16 = lBF16
+scalarLlvmTy TF8E4M3 = lI8; scalarLlvmTy TF8E5M2 = lI8; scalarLlvmTy (TPacked4 _) = lI8
+scalarLlvmTy TChar = lI32; scalarLlvmTy (TFin b) = LInt (widthBits (finBoundWidth b))
+scalarLlvmTy TBig = lI64; scalarLlvmTy TBuilder = lBuilderTy; scalarLlvmTy (TProd []) = lI8
+scalarLlvmTy _ = lPtr
+
+||| Linear O(total bytes) string join via `fastConcat` (avoids quadratic `joinBy`).
+public export
+fastJoinBy : String -> List String -> String
+fastJoinBy _   []        = ""
+fastJoinBy _   [x]       = x
+fastJoinBy sep (x :: xs) = fastConcat (x :: go xs)
+  where
+    go : List String -> List String
+    go []        = []
+    go (y :: ys) = sep :: y :: go ys
 
 public export
-llvmTy : LayoutTable -> Ty -> LlvmTy
-llvmTy lays = llvmTyFuel (S (sumCount lays)) lays
+fmtAttrs : List (Bool, String) -> String
+fmtAttrs = fastJoinBy " " . map snd . filter fst
+
+||| Sum-indexed LLVM physical types and pointer facts sealed to the exact
+||| `LayoutTable` and `SumOrder`. Private constructor forbids forging from a
+||| generic `Vector` or `SealedSumVec`.
+export
+data PhysSumTable : {0 tbl : LayoutTable} -> (0 order : SumOrder tbl) -> Type where
+  MkPhysSumTable : {0 tbl : LayoutTable} -> {0 order : SumOrder tbl} ->
+                   SealedSumVec tbl (LlvmTy, PtrFacts) -> PhysSumTable order
+
+||| Single-lookup physical type and pointer-fact resolver bound to `phys`.
+export
+resolvePhysTy : PhysSumTable order -> Ty -> Either VerifyError (LlvmTy, PtrFacts)
+resolvePhysTy (MkPhysSumTable sv) ty = case ty of
+  TSum sid => maybe (Left (ErrOpenType (TSum sid))) Right (lookupSealedSum sv sid)
+  TVec n el => do
+    (elt, _) <- resolvePhysTy (MkPhysSumTable sv) el
+    Right (LVec n elt, fromMaybe emptyPtrFacts (ptrFactsForTy (sealedSumTable sv) ty))
+  TProd els@(_ :: _) => do
+    elts <- traverse (\e => fst <$> resolvePhysTy (MkPhysSumTable sv) e) els
+    Right (LStruct False elts, fromMaybe emptyPtrFacts (ptrFactsForTy (sealedSumTable sv) ty))
+  _ => Right (scalarLlvmTy ty, fromMaybe emptyPtrFacts (ptrFactsForTy (sealedSumTable sv) ty))
+
+||| Single-lookup physical type, pointer facts, and LLVM attributes (avoids
+||| re-resolving the same `TSum` slot for attributes).
+export
+resolvePhysSlot : PhysSumTable order -> Ty -> Either VerifyError (LlvmTy, PtrFacts, String)
+resolvePhysSlot phys@(MkPhysSumTable sv) ty = do
+  (lty, pf) <- resolvePhysTy phys ty
+  let attrs = case lty of
+        LPtr => fmtAttrs
+          [ (pf.nonNull, "nonnull")
+          , (pf.align > 1, "align " ++ show pf.align)
+          , (pf.derefBytes > 0, "dereferenceable(" ++ show pf.derefBytes ++ ")") ]
+        LInt bw => case intRangeForTy (sealedSumTable sv) ty of
+          Just (w, hi) => if widthBits w == bw then "range(i" ++ show bw ++ " 0, " ++ show hi ++ ")" else ""
+          Nothing => ""
+        _ => ""
+  Right (lty, pf, attrs)
+
+||| Checked LLVM physical type lookup bound to the exact table and order.
+export
+llvmTyCheckedPhys : PhysSumTable order -> Ty -> Either VerifyError LlvmTy
+llvmTyCheckedPhys phys ty = fst <$> resolvePhysTy phys ty
+
+||| Checked pointer facts lookup bound to the exact table and order.
+export
+ptrFactsPhysChecked : PhysSumTable order -> Ty -> Either VerifyError PtrFacts
+ptrFactsPhysChecked phys ty = snd <$> resolvePhysTy phys ty
+
+||| Checked LLVM attribute string bound to the exact table and order.
+export
+valueAttrsChecked : PhysSumTable order -> Ty -> Either VerifyError String
+valueAttrsChecked phys ty = (snd . snd) <$> resolvePhysSlot phys ty
+
+export
+buildPhysSumTable : (tbl : LayoutTable) -> (order : SumOrder tbl) -> Either VerifyError (PhysSumTable order)
+buildPhysSumTable tbl order = runST (\s => do
+  res <- foldSumOrderST order (lPtr, emptyPtrFacts) (\readSlot, fi => do
+    let si = index1 tbl.bySlot fi
+        readLT : Ty -> ST s (Either VerifyError LlvmTy)
+        readLTList : List Ty -> ST s (Either VerifyError (List LlvmTy))
+        readLT (TSum sid) = case slotOfSum tbl sid of
+          Just sl => Right . fst <$> readSlot sl
+          Nothing => pure (Left (ErrOpenType (TSum sid)))
+        readLT (TVec k el) = map (map (LVec k)) (readLT el)
+        readLT (TProd es@(_ :: _)) = map (map (LStruct False)) (readLTList es)
+        readLT t = pure (Right (scalarLlvmTy t))
+        readLTList [] = pure (Right [])
+        readLTList (t :: ts) = do
+          Right lt <- readLT t | Left e => pure (Left e)
+          map (map (lt ::)) (readLTList ts)
+    eLt <- case si.repr of
+      SLZeroWord                   => pure (Right lI8)
+      SLPureEnum nc                => pure (Right (LInt (enumBits nc)))
+      SLNullPtrOption _ _ _ pty    => pure (Right (if nullOptionIsInt64 pty then lI64 else lPtr))
+      SLScalarNiche _ _ _ _ nw _   => pure (Right (LInt (widthBits nw)))
+      SLScalarEither _ _ _ _ _ w _ => pure (Right (LInt (widthBits w)))
+      SLBitPacked _ w _            => pure (Right (LInt (widthBits w)))
+      SLInlineProd slots _         => map (map (LStruct False)) (readLTList (map snd slots))
+      SLInlineOption _ _ slots _   => map (map (LStruct False . (lI8 ::))) (readLTList (map snd slots))
+      SLInlineEither t0 _ _ _ _    => map (map (\et => LStruct False [lI8, et])) (readLT t0)
+      _                            => pure (Right lPtr)
+    case eLt of
+      Left e   => pure (Left e)
+      Right lt => case si.repr of
+        SLNullPtrOption _ _ _ (TSum inner) => case slotOfSum tbl inner of
+          Just sl => do
+            (_, innerPf) <- readSlot sl
+            pure (Right (lt, MkPtrPhysicalFacts False innerPf.align 0 0 0 False))
+          Nothing => pure (Left (ErrOpenType (TSum inner)))
+        _ => pure (Right (lt, fromMaybe emptyPtrFacts (ptrFactsForTy tbl (TSum si.sumId)))))
+  pure (map (MkPhysSumTable . sealSumVec tbl) res))
 
 public export
 data ValKind = VKReg | VKConst | VKConstInt Integer
@@ -174,8 +277,10 @@ nullOptionVal TBig = mkConstInt 64 0
 nullOptionVal _    = nullPtr
 
 public export
-poisonVal : LlvmTy -> LlvmVal
-poisonVal t = mkConst t "poison"
+zeroVal : LlvmTy -> LlvmVal
+zeroVal LPtr      = nullPtr
+zeroVal (LInt bw) = mkConstInt bw 0
+zeroVal t         = mkConst t "zeroinitializer"
 
 public export
 boolVal : Bool -> LlvmVal
@@ -200,17 +305,6 @@ isConstVal v = case v.kind of VKReg => False; _ => True
 public export
 asConstInt : LlvmVal -> Maybe Integer
 asConstInt v = case v.kind of VKConstInt n => Just n; _ => Nothing
-
-||| Linear O(total bytes) string join via `fastConcat` (avoids quadratic `joinBy`).
-public export
-fastJoinBy : String -> List String -> String
-fastJoinBy _   []        = ""
-fastJoinBy _   [x]       = x
-fastJoinBy sep (x :: xs) = fastConcat (x :: go xs)
-  where
-    go : List String -> List String
-    go []        = []
-    go (y :: ys) = sep :: y :: go ys
 
 public export
 hexNibble : Bits8 -> Char
@@ -249,22 +343,23 @@ public export
 escapeLlvmString : String -> String
 escapeLlvmString = escapeBytes . utf8Bytes
 
-isBareLlvmIdent : String -> Nat -> Bool
-isBareLlvmIdent _ Z = False
-isBareLlvmIdent s (S rest) =
-  isBareIdentChar True (StrIter.strCharAt s 0) && scan rest 1
+isBareLlvmIdent : String -> Bool
+isBareLlvmIdent s = StrIter.withString s $ \it =>
+  case StrIter.uncons s it of
+    Nothing => False
+    Just (c0, rest) => isBareIdentChar True c0 && scan s rest
   where
-    scan : Nat -> Int -> Bool
-    scan Z _ = True
-    scan (S k) i = isBareIdentChar False (StrIter.strCharAt s i) && scan k (i + 1)
+    scan : (str : String) -> StrIter.StringIterator str -> Bool
+    scan str it = case StrIter.uncons str it of
+      Nothing => True
+      Just (c, rest) => isBareIdentChar False c && scan str rest
 
 public export
 llvmIdent : String -> String
 llvmIdent s =
-  let n = length s
-  in if n == 0 then "\"\""
-     else if isBareLlvmIdent s n then s
-     else "\"" ++ escapeLlvmString s ++ "\""
+  if s == "" then "\"\""
+  else if isBareLlvmIdent s then s
+  else "\"" ++ escapeLlvmString s ++ "\""
 
 public export
 llvmGlobalRef : String -> String
@@ -272,21 +367,92 @@ llvmGlobalRef s = "@" ++ llvmIdent s
 
 -- 3. Conventions, Extern Declarations & Function Signature Summary
 
+public export
 data HelperVis = VisInternal | VisHidden
-public export data LlvmMemEff = EffDefault | EffNone | EffReadOnly | EffArgMemRead
+
+public export
+data FnLinkage = LinkInternal | LinkHidden | LinkExported
+
+public export
+showLinkage : FnLinkage -> Bool -> String
+showLinkage LinkInternal dso = if dso then "internal dso_local " else "internal "
+showLinkage LinkHidden   dso = if dso then "dso_local hidden " else "hidden "
+showLinkage LinkExported dso = if dso then "dso_local " else ""
+
+||| Required C-ABI small-integer extensions. Kept separate from declaration-only
+||| attributes so call sites ALWAYS keep `zeroext`/`signext` and NEVER receive
+||| `allocptr`, `readonly`, `captures(none)`, `noalias`, `dereferenceable`, or `range`.
+public export
+data AbiExt = ExtNone | ExtZExt | ExtSExt
+
+public export
+Eq AbiExt where
+  ExtNone == ExtNone = True
+  ExtZExt == ExtZExt = True
+  ExtSExt == ExtSExt = True
+  _       == _       = False
+
+public export
+showAbiExt : AbiExt -> String
+showAbiExt ExtNone = ""
+showAbiExt ExtZExt = "zeroext"
+showAbiExt ExtSExt = "signext"
+
+public export
+rustExtToAbi : RustExtension -> AbiExt
+rustExtToAbi RustPlain   = ExtNone
+rustExtToAbi RustZeroExt = ExtZExt
+rustExtToAbi RustSignExt = ExtSExt
+
+public export
+record AbiSlot where
+  constructor MkAbiSlot
+  ty        : LlvmTy
+  abiExt    : AbiExt
+  declAttrs : String
+
+public export
+Eq AbiSlot where
+  a == b = a.ty == b.ty && a.abiExt == b.abiExt && a.declAttrs == b.declAttrs
+
+public export ParamAbi, RetAbi : Type
+ParamAbi = AbiSlot; RetAbi = AbiSlot
+
+public export plainAbi : LlvmTy -> AbiSlot
+plainAbi t = MkAbiSlot t ExtNone ""
+
+fmtExtAttr : AbiExt -> String -> String
+fmtExtAttr ext decl =
+  let e = showAbiExt ext
+  in if e == "" then decl else if decl == "" then e else e ++ " " ++ decl
+
+public export
+formatDeclRet : RetAbi -> String
+formatDeclRet r = let a = fmtExtAttr r.abiExt r.declAttrs in (if a == "" then "" else a ++ " ") ++ showLlvmTy r.ty
+
+public export
+formatCallRet : RetAbi -> String
+formatCallRet r = let e = showAbiExt r.abiExt in (if e == "" then "" else e ++ " ") ++ showLlvmTy r.ty
+
+public export
+formatDeclParam : ParamAbi -> String -> String
+formatDeclParam p name =
+  let a = fmtExtAttr p.abiExt p.declAttrs
+  in showLlvmTy p.ty ++ (if a == "" then "" else " " ++ a) ++ (if name == "" then "" else " " ++ name)
+
+||| Check physical operand type against declared `ParamAbi` and emit ONLY the
+||| required ABI extension (`zeroext`/`signext`), never declaration-only attrs.
+public export
+formatCallArg : ParamAbi -> LlvmVal -> Either () String
+formatCallArg p v =
+  if p.ty /= v.ty then Left ()
+  else let e = showAbiExt p.abiExt
+       in Right (showLlvmTy p.ty ++ (if e == "" then " " else " " ++ e ++ " ") ++ v.repr)
 
 ||| Optimization tier for an emitted LLVM function.
 ||| Separates hot execution paths from cold overflow and size-sensitive dispatchers/releases.
 public export
 data FnOptTier = OptHot | OptCold | OptSize | OptColdSize
-
-public export
-Eq LlvmMemEff where
-  EffDefault    == EffDefault    = True
-  EffNone       == EffNone       = True
-  EffReadOnly   == EffReadOnly   = True
-  EffArgMemRead == EffArgMemRead = True
-  _             == _             = False
 
 -- WebAssembly has no tailcc, and on x86-64 it returns only three integers.
 export
@@ -295,41 +461,93 @@ showCC _  CCC    = ""
 showCC hw CCTail = if isX86Target (hwTargetId hw) || hwBackend hw == BackendWasm64 then "swifttailcc " else "tailcc "
 
 public export
-showMemEff : LlvmMemEff -> String
-showMemEff EffDefault    = ""
-showMemEff EffNone       = "memory(none)"
-showMemEff EffReadOnly   = "memory(read)"
-showMemEff EffArgMemRead = "memory(argmem: read)"
+showMemEff : MemEffect -> String
+showMemEff MemWrite      = ""
+showMemEff MemNone       = "memory(none)"
+showMemEff MemRead       = "memory(read)"
+showMemEff MemArgMemRead = "memory(argmem: read)"
 
 public export
 record ExternDecl where
   constructor MkExternDecl
-  name, retAttrs, fnAttrs : String
-  retTy    : LlvmTy
-  params   : List (LlvmTy, String)
+  name     : String
+  ret      : RetAbi
+  params   : List ParamAbi
+  fnAttrs  : String
   dsoLocal : Bool
   cc       : CallConv
 
+||| Single canonical function header formatter shared by definitions and helpers.
+public export
+formatFnHeader : HwTarget -> FnLinkage -> CallConv -> RetAbi -> String -> List (ParamAbi, String) -> String
+formatFnHeader hw link cc ret globalRef ps =
+  showLinkage link True ++ showCC hw cc ++ formatDeclRet ret ++ " " ++ globalRef
+  ++ "(" ++ fastJoinBy ", " (map (uncurry formatDeclParam) ps) ++ ")"
+
 formatExternDecl : HwTarget -> Bool -> Maybe Nat -> ExternDecl -> String
 formatExternDecl hw hidden mGrp d =
-  let vis = (if d.dsoLocal then "dso_local " else "") ++ (if hidden then "hidden " else "")
-      ra  = if d.retAttrs == "" then "" else d.retAttrs ++ " "
-      ps  = fastJoinBy ", " (map (\(t, a) => if a == "" then showLlvmTy t else showLlvmTy t ++ " " ++ a) d.params)
-      ga  = maybe "" (\g => " #" ++ show g) mGrp
-  in "declare " ++ vis ++ showCC hw d.cc ++ ra ++ showLlvmTy d.retTy ++ " " ++ llvmGlobalRef d.name ++ "(" ++ ps ++ ")" ++ ga
+  let link = if hidden then LinkHidden else LinkExported
+      ga   = maybe "" (\g => " #" ++ show g) mGrp
+  in "declare " ++ showLinkage link d.dsoLocal ++ showCC hw d.cc ++ formatDeclRet d.ret
+     ++ " " ++ llvmGlobalRef d.name
+     ++ "(" ++ fastJoinBy ", " (map (\p => formatDeclParam p "") d.params) ++ ")" ++ ga
 
-||| Unified per-function call signature computed once at module entry.
+public export
+record FnParamSpec where
+  constructor MkFnParamSpec
+  sourceTy  : Ty
+  ownership : OwnershipMode
+  abi       : ParamAbi
+
+||| Unified per-function signature computed once in `PlanIndex`.
+||| Drives body parameters, return attributes, calling convention, linkage,
+||| cross-CGU declarations, worker call checks, and Wasm wrappers.
 export
-data FnEmitSig = Resolved FnGraph String CallConv LlvmTy
+record FnEmitSig where
+  constructor Resolved
+  graph     : FnGraph
+  globalRef : String
+  cc        : CallConv
+  ret       : RetAbi
+  params    : List FnParamSpec
+  optTier   : FnOptTier
+  noInline  : Bool
+  fnAttrs   : String
+  linkage   : FnLinkage
 
-export (.graph) : FnEmitSig -> FnGraph
-(.graph) (Resolved g _ _ _) = g
-export (.globalRef) : FnEmitSig -> String
-(.globalRef) (Resolved _ ref _ _) = ref
-export (.cc) : FnEmitSig -> CallConv
-(.cc) (Resolved _ _ cc _) = cc
 export (.retTy) : FnEmitSig -> LlvmTy
-(.retTy) (Resolved _ _ _ result) = result
+(.retTy) sig = sig.ret.ty
+
+export
+sigToExternDecl : FnEmitSig -> ExternDecl
+sigToExternDecl sig =
+  MkExternDecl sig.graph.fnName sig.ret (map (.abi) sig.params) sig.fnAttrs True sig.cc
+
+-- Hot code calls the overflow entry, so that one also stays out of line.
+export
+roleTier : FrameRole -> (FnOptTier, Bool)
+roleTier Direct   = (OptHot, False)
+roleTier Overflow = (OptColdSize, True)
+roleTier Shadowed = (OptColdSize, False)
+roleTier Shared   = (OptSize, False)
+
+||| Whether `tp` requires `zeroext`/`signext` on small (`i1`/`i8`/`i16`) C-ABI integers.
+public export
+needsSmallIntExt : TargetProfile -> Bool
+needsSmallIntExt tp =
+  isX86Target tp.targetId || tp.isDarwin || hwBackend tp.hw == BackendWasm64 || isArm64Target tp.targetId
+
+||| Small-integer C-ABI extension for a source type on `tp`.
+||| Required on BOTH declarations and call sites across macOS arm64, Linux, and Wasm64.
+public export
+cAbiExt : TargetProfile -> Ty -> AbiExt
+cAbiExt tp ty = if not (needsSmallIntExt tp) then ExtNone else case ty of
+  TBool             => ExtZExt
+  TInt W8 Unsigned  => ExtZExt
+  TInt W8 Signed    => ExtSExt
+  TInt W16 Unsigned => ExtZExt
+  TInt W16 Signed   => ExtSExt
+  _                 => ExtNone
 
 -- 4. Flat Linear.ST Basic Block, PHI, and Function IR Buffer
 
@@ -465,13 +683,13 @@ renderFnBufST fb errors loc = do
   let reject : AdmitError -> ST s ()
       reject err = modifySTRef errors (<|> Just err)
   ignore (pushWorklist wl 0)
-  drainVisitOnce wl (\bid => do
+  reachedView <- drainToVisited wl (\bid => do
     mbb <- readSTVec fb.blocks bid
     whenJustST mbb (\bb => do
       whenJustST !(readSTRef bb.termRef) (\tm => forEachST tm.succs (\dest => do
         consNatMap incoming dest bid
         ignore (pushWorklist wl dest)))))
-  let reached = testBitST (visitedSet wl)
+  let reached = memberVisited reachedView
       suffix = maybe "" (\lid => ", !dbg !" ++ show lid) loc
       line : String -> List String -> List String
       line text below = "  " :: text :: suffix :: "\n" :: below
@@ -515,11 +733,14 @@ record DebugCtx (0 s : Type) where
   defaultFile : Nat
   filePoolRef : STRef s (StrMap Nat)
 
--- Shards share immutable signatures and sparse release facts. No mutable
--- table escapes the computation which indexed the image.
+-- Shards share immutable signatures, single-issuer `SumOrder`, and dense O(1)
+-- physical type & pointer-fact vectors. No mutable table escapes indexing.
 export
-data PlanIndex : (0 work : Distribution opts image) -> Type where
-  Indexed : FnFacts (Maybe FnEmitSig) -> List (Nat, Either () (List Nat)) ->
+data PlanIndex : {0 opts : LlvmEmitOptions} -> {0 image : Image src kind opts} ->
+                 (0 work : Distribution opts image) -> Type where
+  Indexed : (order : SumOrder (emissionLayouts image.result)) ->
+            (phys : PhysSumTable order) ->
+            FnFacts (Maybe FnEmitSig) -> List (Nat, SumUnsizedState) ->
             List (Nat, ReleaseKind) -> Bool -> PlanIndex work
 
 record Buffers (0 s : Type) where
@@ -568,9 +789,17 @@ namespace ModCtx
   export (.opts) : ModCtx s -> LlvmEmitOptions
   (.opts) (MkModCtx _ opts _ _ _ _ _ _) = opts
   export (.fnSigs) : ModCtx s -> FnFacts (Maybe FnEmitSig)
-  (.fnSigs) (MkModCtx _ _ _ (Indexed sigs _ _ _) _ _ _ _) = sigs
+  (.fnSigs) (MkModCtx _ _ _ (Indexed _ _ sigs _ _ _) _ _ _ _) = sigs
   export (.sharedPop) : ModCtx s -> Bool
-  (.sharedPop) (MkModCtx _ _ _ (Indexed _ _ _ pop) _ _ _ _) = pop
+  (.sharedPop) (MkModCtx _ _ _ (Indexed _ _ _ _ _ pop) _ _ _ _) = pop
+  export (.sumOrder) : (m : ModCtx s) -> SumOrder m.layouts
+  (.sumOrder) (MkModCtx _ _ _ (Indexed ord _ _ _ _ _) _ _ _ _) = ord
+  export (.physSums) : (m : ModCtx s) -> PhysSumTable m.sumOrder
+  (.physSums) (MkModCtx _ _ _ (Indexed _ phys _ _ _ _) _ _ _ _) = phys
+  export llvmTyChecked : ModCtx s -> Ty -> Either VerifyError LlvmTy
+  llvmTyChecked m = llvmTyCheckedPhys m.physSums
+  export ptrFactsChecked : ModCtx s -> Ty -> Either VerifyError PtrFacts
+  ptrFactsChecked m = ptrFactsPhysChecked m.physSums
   export (.shardRole) : ModCtx s -> ShardRole
   (.shardRole) m = m.shard.role
   export (.unsizedCells) : ModCtx s -> SumTable s (UnsizedCells s)
@@ -683,13 +912,6 @@ public export
 lookupValueTy : FnCtx s -> UOpId -> ST s (Maybe Ty)
 lookupValueTy fc = lookupValueTyST fc.scratch.nodeMap fc.scratch.argMap
 
-buildFnSigsST : UIRModule -> LayoutTable -> ST s (FnFacts (Maybe FnEmitSig))
-buildFnSigsST uir lays = do
-  tails <- tailConventionsST uir
-  factsFrom Nothing uir.nextFn <$> mapListST (\fg => do
-    isTail <- testBitST tails fg.fnId
-    pure (fg.fnId, Just (Resolved fg (llvmGlobalRef fg.fnName) (if isTail then CCTail else CCC) (llvmTy lays fg.retTy)))) uir.fns
-
 public export
 sumCtor : LayoutTable -> (sid, cid : Nat) -> Maybe (SumLayoutInfo, CtorLayout)
 sumCtor lays sid cid = do
@@ -697,262 +919,86 @@ sumCtor lays sid cid = do
   cl <- findCtor cid si
   Just (si, cl)
 
-ctorCellBytes : LayoutTable -> Nat -> Nat -> Maybe Nat
-ctorCellBytes lays sid cid = do
-  (_, cl) <- sumCtor lays sid cid
-  if ctorIsAtom cl then Nothing else Just (ctorTotalBytes cl)
-
-markUnsizedCtor : SumTable s (UnsizedCells s) -> STRef s Bool -> Nat -> Nat -> ST s Bool
-markUnsizedCtor unsized anyMarkedRef sid cid = do
-  entry <- lookupSumEntry unsized sid
-  case entry of
-    Just RawSum => pure False
-    Just (ReusedCtors cs) => do
-      already <- containsNatMap cs cid
-      ifST already (pure False) (do insertNatMap cs cid (); writeSTRef anyMarkedRef True; pure True)
-    Nothing => do
-      cs <- newSTNatMap (the Nat 4)
-      insertNatMap cs cid ()
-      putSumEntry unsized sid (ReusedCtors cs)
-      writeSTRef anyMarkedRef True
-      pure True
-
-checkUnsized : LayoutTable -> SumTable s (UnsizedCells s) -> Nat -> Maybe Nat -> ST s Bool
-checkUnsized lays unsized sid mcid = do
-  entry <- lookupSumEntry unsized sid
-  case entry of
-    Nothing => pure False
-    Just RawSum => pure True
-    Just (ReusedCtors cs) => case mcid of
-      Just cid => containsNatMap cs cid
-      Nothing => case findSum sid lays of
-        Nothing => pure True
-        Just si => anyListST (\cl => containsNatMap cs cl.ctorId) si.ctors
-
-data TokOrigin = TokUnknown | TokKnown (List (Nat, Maybe Nat, Nat))
-
-mergeTokOrigin : TokOrigin -> TokOrigin -> TokOrigin
-mergeTokOrigin TokUnknown _ = TokUnknown
-mergeTokOrigin _ TokUnknown = TokUnknown
-mergeTokOrigin (TokKnown a) (TokKnown b) = TokKnown (a ++ b)
-
-localTokOriginST : LayoutTable -> STMap UOpId s Definition -> UOpId -> ST s TokOrigin
-localTokOriginST lays defs tok = do
-  mTok <- lookupST defs tok
-  case mTok of
-    Just (Result rst) => case (rst.instr, rst.src) of
-      (InstReset (TakeFields srcSid srcCid), _) =>
-        pure (case ctorCellBytes lays srcSid srcCid of
-          Just b => TokKnown [(srcSid, Just srcCid, b)]
-          Nothing => TokUnknown)
-      (InstReset ReleaseFields, src :: _) => do
-        mSrc <- lookupST defs src
-        pure (case map defTy mSrc of
-          Just (TSum srcSid) => case findSum srcSid lays >>= (.uniformCellBytes) of
-            Just b => TokKnown [(srcSid, Nothing, b)]
-            Nothing => TokUnknown
-          _ => TokUnknown)
-      _ => pure TokUnknown
-    _ => pure TokUnknown
-
-mergeTokMap : Ord k => k -> TokOrigin -> SM.SortedMap k TokOrigin -> SM.SortedMap k TokOrigin
-mergeTokMap k o m = case SM.lookup k m of
-  Nothing => SM.insert k o m
-  Just prev => SM.insert k (mergeTokOrigin prev o) m
-
-findRootArgIdx : UOpId -> List BlockArg -> Maybe Nat
-findRootArgIdx target = go 0
-  where
-    go : Nat -> List BlockArg -> Maybe Nat
-    go _ [] = Nothing
-    go k (a :: rest) = if a.argId == target then Just k else go (S k) rest
-
-buildArmTagMapST : FnGraph -> ST s (STMap RegionId s Integer)
-buildArmTagMapST fg = do
-  tags <- newSTTable (regionCapacity fg)
-  ns <- newSTTable (definitionCapacity fg)
-  forEachST fg.nodes (\nd => insertNatMap ns nd.nodeId nd)
-  forEachST fg.regions (\rn => do
-    mTerm <- lookupNatMap ns rn.term
-    whenJustST mTerm (\tn => case tn.instr of
-      InstSwitch arms _ => forEachST arms (\(k, armR) => insertNatMap tags armR k)
-      _ => pure ()))
-  -- Propagate switch-arm tags to child regions without their own tag.
-  whileFuelST (S (length fg.regions)) $ do
-    changed <- newSTRef False
-    forEachST fg.regions (\rn => do
-      has <- containsNatMap tags rn.rgnId
-      unlessST has $ whenJustST rn.parent (\p => do
-        mp <- lookupNatMap tags p
-        whenJustST mp (\k => do insertNatMap tags rn.rgnId k; writeSTRef changed True)))
-    readSTRef changed
-  pure tags
-
-unsizedCtors : UIRModule -> LayoutTable -> ST s (SumTable s (UnsizedCells s))
-unsizedCtors uir lays = do
-  -- A reuse token carries no size and can cross function and shard boundaries.
-  -- Only mark a constructor unsized when a reuse can actually supply a cell
-  -- of a different (or unknown) allocation size class.
-  unsized <- newSumTable lays
-  depsRef <- newSTRef (the (List (Nat, Maybe Nat, Nat, Nat)) [])
-  anyMarkedRef <- newSTRef False
-  let markCtor = markUnsizedCtor unsized anyMarkedRef
-  let hasCrossFnTok = any (\fg => any (\p => fst p == TReuseTok) fg.params) uir.fns
-  paramMapRef <- newSTRef (the (SM.SortedMap (FnId, Nat) TokOrigin) SM.empty)
-  whenST hasCrossFnTok $ do
-    -- Undirected connected components over tail calls group each framed
-    -- worker with its return dispatcher and continuations without crossing
-    -- sentinel `InstCall` boundaries.
-    uf <- newSTUnionFind uir.nextFn.size
-    forEachST uir.fns (\fg => forEachST fg.nodes (\nd => case nd.instr of
-      InstTailCall fn => ignore (unionUF uf fg.fnId.ordinal fn.ordinal)
-      _ => pure ()))
-    taintedGroups <- newSTBitSet uir.nextFn.size
-    frameMapRef <- newSTRef (the (SM.SortedMap (Nat, Integer, Nat) TokOrigin) SM.empty)
-    -- Pass A: collect frame-stored TReuseTok origins keyed by (group, contTag, offset).
-    forEachST uir.fns (\fg =>
-      whenST (any (\nd => nd.op == OpFrameOp) fg.nodes) $ do
-        defs <- definitionTableST fg
-        grp <- findUF uf fg.fnId.ordinal
-        forEachST fg.regions (\rn =>
-          unlessST (isNil rn.stmts) $ do
-            pushRef <- newSTRef (the (Maybe (UOpId, Nat)) Nothing)
-            multiPush <- newSTRef False
-            tokStores <- newSTVec 4
-            forEachST rn.stmts (\u => do
-              Just (Result nd) <- lookupST defs u | _ => pure ()
-              case (nd.instr, nd.src) of
-                (InstFrameOp FramePush sz, _) => do
-                  prev <- readSTRef pushRef
-                  case prev of
-                    Nothing => writeSTRef pushRef (Just (nd.nodeId, sz))
-                    Just _ => writeSTRef multiPush True
-                (InstFrameOp FrameFieldStore off, [p, v]) => do
-                  Just dv <- lookupST defs v | Nothing => pure ()
-                  whenST (defTy dv == TReuseTok) (ignore (pushSTVec tokStores (off, p, v)))
-                _ => pure ())
-            nToks <- lenSTVec tokStores
-            whenST (nToks > 0) $ do
-              mp <- readSTRef multiPush
-              mPush <- readSTRef pushRef
-              case (mp, mPush) of
-                (False, Just (pushId, sz)) => ifST (sz < 8) (setBitST taintedGroups grp) $ do
-                  let tagOff = minus sz 8
-                  tagRef <- newSTRef (the (Maybe Integer) Nothing)
-                  forEachST rn.stmts (\u => do
-                    Just (Result nd) <- lookupST defs u | _ => pure ()
-                    case (nd.instr, nd.src) of
-                      (InstFrameOp FrameFieldStore off, [p, tv]) =>
-                        whenST (p == pushId && off == tagOff) $ do
-                          Just (Result tnd) <- lookupST defs tv | _ => pure ()
-                          case tnd.instr of
-                            InstConst (CBits W64 _ raw) => writeSTRef tagRef (Just raw)
-                            _ => pure ()
-                      _ => pure ())
-                  mTag <- readSTRef tagRef
-                  case mTag of
-                    Nothing => setBitST taintedGroups grp
-                    Just tag => do
-                      ts <- toListSTVec tokStores
-                      forEachST ts (\(off, p, v) =>
-                        ifST (p /= pushId) (setBitST taintedGroups grp) $ do
-                          orig <- localTokOriginST lays defs v
-                          modifySTRef frameMapRef (mergeTokMap (grp, tag, off) orig))
-                _ => setBitST taintedGroups grp))
-    -- Pass B: collect TReuseTok origins passed into function parameters.
-    fMap <- readSTRef frameMapRef
-    forEachST uir.fns (\fg => do
-      let usesTok = any (\nd => nd.ty == TReuseTok) fg.nodes || any (\p => fst p == TReuseTok) fg.params
-      whenST usesTok $ do
-        defs <- definitionTableST fg
-        grp <- findUF uf fg.fnId.ordinal
-        tainted <- testBitST taintedGroups grp
-        armTags <- ifST (any (\nd => nd.op == OpFrameOp) fg.nodes)
-                     (buildArmTagMapST fg) (newSTTable emptyBound)
-        forEachST fg.nodes (\nd => whenJustST (directCall nd) (\ct => do
-          let walkArgs : Nat -> List UOpId -> ST s ()
-              walkArgs _ [] = pure ()
-              walkArgs k (u :: us) = do
-                Just du <- lookupST defs u | Nothing => walkArgs (S k) us
-                whenST (defTy du == TReuseTok) $ do
-                  orig <- case du of
-                    Result rn => case rn.instr of
-                      InstReset _ => localTokOriginST lays defs u
-                      InstFrameOp FrameFieldLoad off =>
-                        ifST tainted (pure TokUnknown) $ do
-                          mTag <- lookupNatMap armTags rn.home
-                          pure (case mTag of
-                            Just tag => fromMaybe TokUnknown (SM.lookup (grp, tag, off) fMap)
-                            Nothing => TokUnknown)
-                      _ => pure TokUnknown
-                    _ => pure TokUnknown
-                  modifySTRef paramMapRef (mergeTokMap (ct.callee, k) orig)
-                walkArgs (S k) us
-          walkArgs 0 nd.src)))
-  paramMap <- readSTRef paramMapRef
-  forEachST uir.fns (\fg => do
-    let needsScan = any (\nd => nd.op == OpReuse || nd.op == OpAlloc) fg.nodes
-    whenST needsScan $ do
-      defs <- definitionTableST fg
-      let rootArgs = fromMaybe [] fg.rootArgs
-      forEachST fg.nodes (\nd => case nd.instr of
-        InstReuse sid cid plan =>
-          unlessST (keepsTag plan) $ case nd.src of
-            tok :: _ => do
-              let dstBytes = ctorCellBytes lays sid cid
-              mTok <- lookupST defs tok
-              orig <- case mTok of
-                Just (Result _) => localTokOriginST lays defs tok
-                Just (Argument rId _) =>
-                  ifST (rId == fg.root && not (elem fg.fnId uir.roots))
-                    (pure (case findRootArgIdx tok rootArgs of
-                       Just k => fromMaybe TokUnknown (SM.lookup (fg.fnId, k) paramMap)
-                       Nothing => TokUnknown))
-                    (pure TokUnknown)
-                Nothing => pure TokUnknown
-              case orig of
-                TokKnown srcs@(_ :: _) =>
-                  if isJust dstBytes && all (\(_, _, b) => Just b == dstBytes) srcs
-                    then forEachST srcs (\(srcSid, mSrcCid, _) =>
-                           unlessST (srcSid == sid && mSrcCid == Just cid)
-                             (modifySTRef depsRef ((srcSid, mSrcCid, sid, cid) ::)))
-                    else ignore (markCtor sid cid)
-                _ => ignore (markCtor sid cid)
-            [] => ignore (markCtor sid cid)
-        InstAlloc _ => case nd.ty of
-          TSum sid => do putSumEntry unsized sid RawSum; writeSTRef anyMarkedRef True
-          _ => pure ()
-        _ => pure ()))
-  -- Propagate unsized taint along same-size cross-constructor reuse edges.
-  anyMarked <- readSTRef anyMarkedRef
-  whenST anyMarked $ do
-    deps <- readSTRef depsRef
-    whileFuelST (S (length deps)) (do
-      changed <- newSTRef False
-      forEachST deps (\(srcSid, mSrcCid, dstSid, dstCid) => do
-        bad <- checkUnsized lays unsized srcSid mSrcCid
-        whenST bad $ do
-          added <- markCtor dstSid dstCid
-          whenST added (writeSTRef changed True))
-      readSTRef changed)
-  pure unsized
+-- Exhaustive effect summary per Instruction (zero wildcard fallback):
+-- allocating, trapping, panicking, or synchronizing instructions cannot be
+-- marked `nofree nosync mustprogress`.
+localEffects : UOpNode -> (Bool, Bool, Bool)
+localEffects n = case n.instr of
+  InstCon _ _ _ => w; InstDup => w; InstDrop _ => w; InstStore => w; InstArrayUpdate _ => w
+  InstArrayBuild _ _ => w; InstReset _ => w; InstReuse _ _ _ => w; InstFrameOp _ _ => w; InstMemoDelay _ _ => w
+  InstExchange _ _ => (True, False, True); InstSync _ => (True, False, True)
+  InstAlloc _ => u; InstGuard _ _ _ => u; InstCrash _ _ => u; InstMemoForce _ => u
+  InstCall _ => u; InstTailCall _ => u; InstApply => u; InstExtCall (RustCall _) => u
+  InstExtCall (BuiltinCall bs) =>
+    let s = builtinExtSym bs in (s.mem /= MemWrite, canEliminate s.effects, not (s.effects.diverge || s.effects.wait))
+  InstConst _ => p; InstAlu _ => p; InstCast _ => p; InstWhere => p; InstSwitch _ _ => p
+  InstField _ _ _ => p; InstTag => p; InstArrayIndex => p; InstArrayView _ => p; InstRange _ _ => p
+  InstReduce _ _ _ => p; InstLoad => p; InstShuffle _ => p; InstIsUnique => p; InstHole _ => p
+  InstReturn => p; InstJump _ => p; InstLambda _ _ => p
+  where p, w, u : (Bool, Bool, Bool); p = (True, True, True); w = (False, False, True); u = (False, False, False)
 
 export
-buildPlanIndex : (0 opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
-                 (work : Distribution opts image) -> PlanIndex work
-buildPlanIndex opts image work = runST (\s => do
-  let graph = emissionModule image.result
-      lays = emissionLayouts image.result
+localProgress : UOpNode -> Bool
+localProgress = snd . snd . localEffects
+
+export
+localFnAttrs : FnGraph -> List (Bool, String)
+localFnAttrs fg =
+  let (nf, ns, mp, jumps) = foldl step (True, True, True, False) fg.nodes
+  in [(nf, "nofree"), (nf && ns, "nosync"), (mp && (not jumps || acyclicTransfers fg), "mustprogress")]
+  where
+    step : (Bool, Bool, Bool, Bool) -> UOpNode -> (Bool, Bool, Bool, Bool)
+    step (nf, ns, mp, j) n =
+      let (f, s, p) = localEffects n in (nf && f, ns && s, mp && p, j || n.op == OpJump)
+
+export
+abiSlotOf : TargetProfile -> PhysSumTable order -> Ty -> Either VerifyError AbiSlot
+abiSlotOf tp phys ty = do
+  (lty, _, attrs) <- resolvePhysSlot phys ty
+  Right (MkAbiSlot lty (cAbiExt tp ty) attrs)
+
+describeParams : TargetProfile -> PhysSumTable order -> List (Ty, Ownership) -> Either VerifyError (List FnParamSpec)
+describeParams _ _ [] = Right []
+describeParams tp phys ((t, own) :: rest) = do
+  slot <- abiSlotOf tp phys t
+  (MkFnParamSpec t own slot ::) <$> describeParams tp phys rest
+
+describeAllFns : {0 tbl : LayoutTable} -> {0 order : SumOrder tbl} ->
+                 SealedSumVec tbl (LlvmTy, PtrFacts) -> PhysSumTable order ->
+                 LlvmEmitOptions -> FnFacts CallConv -> FnLinkage ->
+                 List FnGraph -> Either VerifyError (List (FnId, Maybe FnEmitSig))
+describeAllFns _ _ _ _ _ [] = Right []
+describeAllFns sv phys opts callConvs linkage (fg :: rest) = do
+  checkFnClosedTysIn sv fg
+  retAbi <- abiSlotOf opts.target phys fg.retTy
+  paramSpecs <- describeParams opts.target phys fg.params
+  let fnAttrs = fmtAttrs ((True, "nounwind") :: localFnAttrs fg)
+      (tier, noInl) = roleTier (factAt opts.frameRoles fg.fnId)
+      sig = (fg.fnId, Just (Resolved fg (llvmGlobalRef fg.fnName) (factAt callConvs fg.fnId)
+                                     retAbi paramSpecs tier noInl fnAttrs linkage))
+  (sig ::) <$> describeAllFns sv phys opts callConvs linkage rest
+
+export
+buildPlanIndex : (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
+                 (work : Distribution opts image) ->
+                 Either VerifyError (PlanIndex work)
+buildPlanIndex opts image work = do
+  let lays = emissionLayouts image.result
+      order = sumOrderOf work
+      graph = emissionModule image.result
       units = codeUnits (partitionPlan work)
-  sigs <- buildFnSigsST {s} graph lays
-  cells <- unsizedCtors graph lays
-  us <- foldListST (\us, si => do
-    case !(lookupSumEntry cells si.sumId) of
-      Nothing => pure us
-      Just RawSum => pure ((si.sumId, Left ()) :: us)
-      Just (ReusedCtors cm) => map (\cs => (si.sumId, Right (map fst cs)) :: us) (toListNatMap cm)) [] lays.sums
-  let groups = concatMap (.releases) units
-  pure (Indexed sigs us [(si.sumId, g.releaseKind) | g <- groups, si <- g.members] (any needsSharedPop groups)))
+      linkage = case units of
+                  [_] => LinkInternal
+                  _   => LinkHidden
+      callConvs = tailConventionsOf work
+  phys@(MkPhysSumTable sv) <- buildPhysSumTable lays order
+  sigList <- describeAllFns sv phys opts callConvs linkage graph.fns
+  let sigs = factsFrom Nothing graph.nextFn sigList
+      us = unsizedEntries (emissionUnsizedCtors image.result)
+      groups = concatMap (.releases) units
+  Right (Indexed order phys sigs us
+                 [(si.sumId, g.releaseKind) | g <- groups, si <- g.members]
+                 (any needsSharedPop groups))
 
 splitDebugPath : String -> (String, String)
 splitDebugPath path =
@@ -967,12 +1013,12 @@ export
 ctxFromPlanIndex : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
                    (0 work : Distribution opts image) -> PlanIndex work -> (shard : CguShard) ->
                    (0 assigned : Elem shard (codeUnits (partitionPlan work))) -> ST s (ModCtx s)
-ctxFromPlanIndex kind opts image work ix@(Indexed _ us st _) shard assigned = do
+ctxFromPlanIndex kind opts image work ix@(Indexed _ _ _ us st _) shard assigned = do
   let lays = emissionLayouts image.result
   unsized <- newSumTable lays
-  forEachST us (\(sid, e) => case e of
-    Left () => putSumEntry unsized sid RawSum
-    Right cs => fromListNatMap (length cs) (map (, ()) cs) >>= putSumEntry unsized sid . ReusedCtors)
+  forEachST us (\(sid, state) => case state of
+    RawSumUnsized => ignore (putSumEntryChecked unsized sid RawSum)
+    ReusedCtorIds cs => fromListNatMap (length cs) (map (, ()) cs) >>= ignore . putSumEntryChecked unsized sid . ReusedCtors)
   releases <- newSumTable lays
   errRef <- newSTRef (the (Maybe AdmitError) Nothing)
   forEachST st (\(sid, release) => do
@@ -1060,38 +1106,42 @@ failEmitVal : EmitCtx s -> VerifyError -> ST s LlvmVal
 failEmitVal ctx err = do recordError ctx.mod err; pure unitVal
 
 public export
+withLlvmTy : EmitCtx s -> Ty -> (LlvmTy -> ST s ()) -> ST s ()
+withLlvmTy ctx ty k = case llvmTyChecked ctx.mod ty of
+  Right lt => k lt
+  Left err => recordError ctx.mod err
+
+public export
+withLlvmTyVal : EmitCtx s -> Ty -> (LlvmTy -> ST s LlvmVal) -> ST s LlvmVal
+withLlvmTyVal ctx ty k = case llvmTyChecked ctx.mod ty of
+  Right lt => k lt
+  Left err => failEmitVal ctx err
+
+public export
 freshUnique : ModCtx s -> ST s Nat
 freshUnique mod = do
   n <- readSTRef (buffers mod).uniqueCounterRef
   writeSTRef (buffers mod).uniqueCounterRef (S n)
   pure n
 
+internInPool : STRef s (StrMap Nat) -> STVec s String -> String -> String -> ST s Nat
+internInPool mapRef listRef key body = do
+  m <- readSTRef mapRef
+  case smLookup key m of
+    Just idx => pure idx
+    Nothing => do
+      idx <- pushSTVec listRef body
+      writeSTRef mapRef (smInsert key idx m)
+      pure idx
+
 public export
 internAttrGroup : ModCtx s -> String -> ST s (Maybe Nat)
 internAttrGroup _ "" = pure Nothing
-internAttrGroup mod txt = do
-  am <- readSTRef (buffers mod).attrGroupMapRef
-  case smLookup txt am of
-    Just gid => pure (Just gid)
-    Nothing  => do
-      gid <- pushSTVec (buffers mod).attrGroupList txt
-      writeSTRef (buffers mod).attrGroupMapRef (smInsert txt gid am)
-      pure (Just gid)
+internAttrGroup mod txt = Just <$> internInPool (buffers mod).attrGroupMapRef (buffers mod).attrGroupList txt txt
 
 public export
 internMd : ModCtx s -> String -> ST s Nat
-internMd mod body = do
-  mp <- readSTRef (buffers mod).mdPoolRef
-  case smLookup body mp of
-    Just mid => pure mid
-    Nothing  => do
-      mid <- pushSTVec (buffers mod).mdList body
-      writeSTRef (buffers mod).mdPoolRef (smInsert body mid mp)
-      pure mid
-
-public export
-freshDistinctMd : ModCtx s -> String -> ST s Nat
-freshDistinctMd mod body = pushSTVec (buffers mod).mdList ("distinct " ++ body)
+internMd mod body = internInPool (buffers mod).mdPoolRef (buffers mod).mdList body body
 
 ||| Allocate a self-referencing distinct loop metadata node `!lid = distinct !{!lid, !m1, ...}`.
 public export
@@ -1108,8 +1158,8 @@ declareExternWith hidden mod decl = do
   case smLookup decl.name seen of
     Just (visibility, prior) => do
       unlessST (visibility == hidden && prior.cc == decl.cc && prior.dsoLocal == decl.dsoLocal &&
-                prior.retTy == decl.retTy && prior.params == decl.params &&
-                prior.retAttrs == decl.retAttrs && prior.fnAttrs == decl.fnAttrs)
+                prior.ret == decl.ret && prior.params == decl.params &&
+                prior.fnAttrs == decl.fnAttrs)
         (modifySTRef (buffers mod).errRef (<|> Just (ErrDuplicateLabel decl.name)))
     Nothing => do
       mGrp <- internAttrGroup mod decl.fnAttrs
@@ -1128,27 +1178,13 @@ public export
 addGlobal : ModCtx s -> String -> ST s ()
 addGlobal mod l = ignore (pushSTVec (buffers mod).globals l)
 
-promoteInternalToHidden : String -> String
-promoteInternalToHidden hdr =
-  if isPrefixOf "define internal dso_local " hdr
-    then "define dso_local hidden " ++ substr 26 (minus (length hdr) 26) hdr
-  else if isPrefixOf "define internal " hdr
-    then "define hidden " ++ substr 16 (minus (length hdr) 16) hdr
-  else hdr
-
 internDebugFile : ModCtx s -> DebugCtx s -> String -> ST s Nat
 internDebugFile mod dctx path =
   if path == "" then pure dctx.defaultFile
-  else do
-    fp <- readSTRef dctx.filePoolRef
-    case smLookup path fp of
-      Just fid => pure fid
-      Nothing => do
-        let (dir, file) = splitDebugPath path
-        fid <- internMd mod ("!DIFile(filename: \"" ++ escapeLlvmString file
-                             ++ "\", directory: \"" ++ escapeLlvmString dir ++ "\")")
-        writeSTRef dctx.filePoolRef (smInsert path fid fp)
-        pure fid
+  else let (dir, file) = splitDebugPath path
+       in internInPool dctx.filePoolRef (buffers mod).mdList path
+            ("!DIFile(filename: \"" ++ escapeLlvmString file
+             ++ "\", directory: \"" ++ escapeLlvmString dir ++ "\")")
 
 ||| Allocate a DWARF v4 `!DISubprogram` and entry `!DILocation` for a defined
 ||| function when `--debug` is enabled; no-op otherwise.
@@ -1160,21 +1196,14 @@ attachFnDebug mod dispName linkName mLoc = case mod.debugCtx of
     fId <- case mLoc of
              Just loc => internDebugFile mod dctx loc.file
              Nothing  => pure dctx.defaultFile
-    let ln  = case mLoc of Just loc => if loc.line > 0 then loc.line else 1; Nothing => 1
-        col = case mLoc of Just loc => if loc.col > 0 then loc.col else 1; Nothing => 1
-        spFlags = if mod.opts.optimize
-                    then "DISPFlagDefinition | DISPFlagOptimized"
-                    else "DISPFlagDefinition"
-    spId <- freshDistinctMd mod
-              ("!DISubprogram(name: \"" ++ escapeLlvmString dispName
-               ++ "\", linkageName: \"" ++ escapeLlvmString linkName
-               ++ "\", scope: !" ++ show fId
-               ++ ", file: !" ++ show fId
-               ++ ", line: " ++ show ln
-               ++ ", type: !" ++ show dctx.subTyId
-               ++ ", scopeLine: " ++ show ln
-               ++ ", flags: DIFlagPrototyped, spFlags: " ++ spFlags
-               ++ ", unit: !" ++ show dctx.cuId ++ ")")
+    let ln = maybe 1 (\l => if l.line > 0 then l.line else 1) mLoc
+        col = maybe 1 (\l => if l.col > 0 then l.col else 1) mLoc
+        spFlags = "DISPFlagDefinition" ++ if mod.opts.optimize then " | DISPFlagOptimized" else ""
+    spId <- pushSTVec (buffers mod).mdList
+              ("distinct !DISubprogram(name: \"" ++ escapeLlvmString dispName ++ "\", linkageName: \"" ++ escapeLlvmString linkName
+               ++ "\", scope: !" ++ show fId ++ ", file: !" ++ show fId ++ ", line: " ++ show ln
+               ++ ", type: !" ++ show dctx.subTyId ++ ", scopeLine: " ++ show ln
+               ++ ", flags: DIFlagPrototyped, spFlags: " ++ spFlags ++ ", unit: !" ++ show dctx.cuId ++ ")")
     locId <- internMd mod ("!DILocation(line: " ++ show ln ++ ", column: " ++ show col ++ ", scope: !" ++ show spId ++ ")")
     pure (" !dbg !" ++ show spId, Just locId)
 
@@ -1187,14 +1216,14 @@ finishBlocks : EmitCtx s -> Maybe Nat -> ST s (List String)
 finishBlocks ctx = renderFnBufST ctx.fb (buffers ctx.mod).errRef
 
 export
-withHelperFnBuf : ModCtx s -> String -> Maybe Nat -> (EmitCtx s -> ST s ()) -> ST s ()
-withHelperFnBuf mod@(MkModCtx _ _ _ _ _ _ vis _) hdr loc body = do
-  let header = case vis of
-        VisInternal => hdr
-        VisHidden   => promoteInternalToHidden hdr
+withHelperFnBuf : ModCtx s -> (FnLinkage -> String) -> Maybe Nat -> (EmitCtx s -> ST s ()) -> ST s ()
+withHelperFnBuf mod@(MkModCtx _ _ _ _ _ _ vis _) mkHeader loc body = do
+  let link = case vis of
+        VisInternal => LinkInternal
+        VisHidden   => LinkHidden
   ctx <- beginBlocks mod
   body ctx
-  ignore (pushSTVec (buffers mod).helperFns (fastConcat (header :: !(finishBlocks ctx loc))))
+  ignore (pushSTVec (buffers mod).helperFns (fastConcat (mkHeader link :: !(finishBlocks ctx loc))))
 
 -- The shard supplies the graph. Only the ABI comes from the global index.
 export
@@ -1297,6 +1326,14 @@ addPhiIncoming phi val pred = ignore (pushSTVec phi.incoming (pred.bbId, val, pr
 public export
 RegionExit : Type -> Type
 RegionExit s = ReturnMode (STBlock s, Maybe (STPhi s))
+
+public export
+lookupArgTys : FnCtx s -> List UOpId -> ST s (Maybe (List Ty))
+lookupArgTys _  []        = pure (Just [])
+lookupArgTys fc (u :: us) = do
+  Just t  <- lookupValueTy fc u | Nothing => pure Nothing
+  Just ts <- lookupArgTys fc us | Nothing => pure Nothing
+  pure (Just (t :: ts))
 
 public export
 LowerRegionFn : Type -> Type

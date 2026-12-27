@@ -265,8 +265,6 @@ mutual
     t <- if fullNamespace !(getPPrint)
       then shownRef fc nm
       else sugarApp <$> shownRef fc ({ rawName $= bareName } nm)
-    log "resugar.var" 70 $
-      unwords [ "Resugaring", show @{Raw} nm.rawName, "to", show t]
     pure t
   toPTerm p (IPi fc rig Implicit n arg ret)
       = if needsBind n

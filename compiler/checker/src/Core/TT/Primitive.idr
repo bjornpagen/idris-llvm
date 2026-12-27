@@ -189,86 +189,51 @@ Ord Precision where
   compare Unlimited _         = GT
   compare _         Unlimited = LT
 
+primOpName : Bool -> PrimFn arity -> String
+primOpName s (Add ty)       = if s then "+" else "+" ++ show ty
+primOpName s (Sub ty)       = if s then "-" else "-" ++ show ty
+primOpName s (Mul ty)       = if s then "*" else "*" ++ show ty
+primOpName s (Div ty)       = if s then "div" else "/" ++ show ty
+primOpName s (Mod ty)       = if s then "mod" else "%" ++ show ty
+primOpName s (Neg ty)       = if s then "-" else "neg " ++ show ty
+primOpName s (ShiftL ty)    = if s then "shiftl" else "shl " ++ show ty
+primOpName s (ShiftR ty)    = if s then "shiftr" else "shr " ++ show ty
+primOpName s (BAnd ty)      = if s then "&&" else "and " ++ show ty
+primOpName s (BOr ty)       = if s then "||" else "or " ++ show ty
+primOpName s (BXOr ty)      = if s then "xor" else "xor " ++ show ty
+primOpName s (LT ty)        = if s then "<" else "<" ++ show ty
+primOpName s (LTE ty)       = if s then "<=" else "<=" ++ show ty
+primOpName s (EQ ty)        = if s then "==" else "==" ++ show ty
+primOpName s (GTE ty)       = if s then ">=" else ">=" ++ show ty
+primOpName s (GT ty)        = if s then ">" else ">" ++ show ty
+primOpName s StrLength      = if s then "length" else "op_strlen"
+primOpName s StrHead        = if s then "head" else "op_strhead"
+primOpName s StrTail        = if s then "tail" else "op_strtail"
+primOpName _ StrIndex       = "op_strindex"
+primOpName s StrCons        = if s then "::" else "op_strcons"
+primOpName _ StrAppend      = "++"
+primOpName s StrReverse     = if s then "reverse" else "op_strrev"
+primOpName _ StrSubstr      = "op_strsubstr"
+primOpName s DoubleExp      = if s then "exp" else "op_doubleExp"
+primOpName s DoubleLog      = if s then "log" else "op_doubleLog"
+primOpName s DoublePow      = if s then "pow" else "op_doublePow"
+primOpName s DoubleSin      = if s then "sin" else "op_doubleSin"
+primOpName s DoubleCos      = if s then "cos" else "op_doubleCos"
+primOpName s DoubleTan      = if s then "tan" else "op_doubleTan"
+primOpName s DoubleASin     = if s then "asin" else "op_doubleASin"
+primOpName s DoubleACos     = if s then "acos" else "op_doubleACos"
+primOpName s DoubleATan     = if s then "atan" else "op_doubleATan"
+primOpName s DoubleSqrt     = if s then "sqrt" else "op_doubleSqrt"
+primOpName s DoubleFloor    = if s then "floor" else "op_doubleFloor"
+primOpName s DoubleCeiling  = if s then "ceiling" else "op_doubleCeiling"
+primOpName _ (Cast x y)     = "cast-" ++ show x ++ "-" ++ show y
+primOpName _ BelieveMe      = "believe_me"
+primOpName _ Crash          = "crash"
+
 export
 Show (PrimFn arity) where
-  show (Add ty) = "+" ++ show ty
-  show (Sub ty) = "-" ++ show ty
-  show (Mul ty) = "*" ++ show ty
-  show (Div ty) = "/" ++ show ty
-  show (Mod ty) = "%" ++ show ty
-  show (Neg ty) = "neg " ++ show ty
-  show (ShiftL ty) = "shl " ++ show ty
-  show (ShiftR ty) = "shr " ++ show ty
-  show (BAnd ty) = "and " ++ show ty
-  show (BOr ty) = "or " ++ show ty
-  show (BXOr ty) = "xor " ++ show ty
-  show (LT ty) = "<" ++ show ty
-  show (LTE ty) = "<=" ++ show ty
-  show (EQ ty) = "==" ++ show ty
-  show (GTE ty) = ">=" ++ show ty
-  show (GT ty) = ">" ++ show ty
-  show StrLength = "op_strlen"
-  show StrHead = "op_strhead"
-  show StrTail = "op_strtail"
-  show StrIndex = "op_strindex"
-  show StrCons = "op_strcons"
-  show StrAppend = "++"
-  show StrReverse = "op_strrev"
-  show StrSubstr = "op_strsubstr"
-  show DoubleExp = "op_doubleExp"
-  show DoubleLog = "op_doubleLog"
-  show DoublePow = "op_doublePow"
-  show DoubleSin = "op_doubleSin"
-  show DoubleCos = "op_doubleCos"
-  show DoubleTan = "op_doubleTan"
-  show DoubleASin = "op_doubleASin"
-  show DoubleACos = "op_doubleACos"
-  show DoubleATan = "op_doubleATan"
-  show DoubleSqrt = "op_doubleSqrt"
-  show DoubleFloor = "op_doubleFloor"
-  show DoubleCeiling = "op_doubleCeiling"
-  show (Cast x y) = "cast-" ++ show x ++ "-" ++ show y
-  show BelieveMe = "believe_me"
-  show Crash = "crash"
+  show = primOpName False
 
 export
 [Sugared] Show (PrimFn arity) where
-  show (Add ty) = "+"
-  show (Sub ty) = "-"
-  show (Mul ty) = "*"
-  show (Div ty) = "div"
-  show (Mod ty) = "mod"
-  show (Neg ty) = "-"
-  show (ShiftL ty) = "shiftl"
-  show (ShiftR ty) = "shiftr"
-  show (BAnd ty) = "&&"
-  show (BOr ty) = "||"
-  show (BXOr ty) = "xor"
-  show (LT ty) = "<"
-  show (LTE ty) = "<="
-  show (EQ ty) = "=="
-  show (GTE ty) = ">="
-  show (GT ty) = ">"
-  show StrLength = "length"
-  show StrHead = "head"
-  show StrTail = "tail"
-  show StrIndex = "op_strindex"
-  show StrCons = "::"
-  show StrAppend = "++"
-  show StrReverse = "reverse"
-  show StrSubstr = "op_strsubstr"
-  show DoubleExp = "exp"
-  show DoubleLog = "log"
-  show DoublePow = "pow"
-  show DoubleSin = "sin"
-  show DoubleCos = "cos"
-  show DoubleTan = "tan"
-  show DoubleASin = "asin"
-  show DoubleACos = "acos"
-  show DoubleATan = "atan"
-  show DoubleSqrt = "sqrt"
-  show DoubleFloor = "floor"
-  show DoubleCeiling = "ceiling"
-  show (Cast x y) = "cast-" ++ show x ++ "-" ++ show y
-  show BelieveMe = "believe_me"
-  show Crash = "crash"
+  show = primOpName True

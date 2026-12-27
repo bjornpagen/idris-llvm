@@ -29,174 +29,6 @@ import UOp.Types
 -- Only payloads are roots of the producer's scalar demand.
 data Occurrence = BoundAt Equation (List UOpId) (SM.SortedMap UOpId UOpId)
 
--- Shared calls must agree on both control and observed payloads.
--- The recursive argument edges close those demands over every depth.
--- Each SSA definition is visited at most once, including on back edges.
-observed : SM.SortedMap UOpId Occurrence -> FnGraph -> List BlockArg ->
-           List (Slots UOpId) -> List Nat
-observed rules g args calls = runST (\s => do
-  let cap = definitionCapacity g
-      slots = indexArgs g.regions
-  defs <- loadNodeTblST {s} g.nodes
-  work <- newVisitWorklist cap
-  let push = \u => do _ <- pushWorklist work u; pure ()
-  forEachST g.nodes (\n => case n.instr of
-    InstSwitch _ _ => forEachST n.src push
-    InstCon {} => whenJustST (SM.lookup n.nodeId rules) (\(BoundAt _ fields _) => forEachST fields push)
-    _ => pure ())
-  drainVisitOnce work (\u => do
-    case SM.lookup u slots of
-      Just (_, i, _) => forEachST calls (\actuals => whenJustST (slotAt i actuals) push)
-      Nothing => do
-        Just n <- lookupST defs u | Nothing => pure ()
-        forEachST n.src push)
-  positions work 0 args [])
-  where
-    positions : STWorklist UOpId s VisitOnce -> Nat -> List BlockArg -> List Nat -> ST s (List Nat)
-    positions _ _ [] acc = pure (reverse acc)
-    positions work i (arg :: rest) acc = do
-      used <- isVisited work arg.argId
-      positions work (S i) rest (if used then i :: acc else acc)
-
--- A second evaluation at the same observed arguments can only repeat
--- the first. Sharing stays in a single statement spine: the first call
--- must return before the second can execute, even for a partial producer.
-sharedCalls : SM.SortedMap UOpId Occurrence -> FnGraph -> List BlockArg -> List UOpNode -> List (UOpId, UOpId)
-sharedCalls rules g args calls =
-  let rows = map (\n => (n.nodeId, slotsOf n.src)) calls
-      byId = SM.fromList rows
-      positions = observed rules g args (map snd rows)
-      key : Slots UOpId -> List UOpId
-      key = \actuals => mapMaybe (\i => slotAt i actuals) positions
-      step : (SM.SortedMap (List UOpId) UOpId, List (UOpId, UOpId)) -> UOpId -> (SM.SortedMap (List UOpId) UOpId, List (UOpId, UOpId))
-      step = \(seen, edits), u => case SM.lookup u byId of
-        Nothing => (seen, edits)
-        Just n => let actual = key n in case SM.lookup actual seen of
-          Just prior => (seen, (u, prior) :: edits)
-          Nothing => (SM.insert actual u seen, edits)
-  in concatMap (\r => snd (foldl step (SM.empty, []) r.stmts)) g.regions
-
--- Control and termination must depend only on ordinary value arguments.
--- At this boundary, anything inspecting an intermediate cell, invoking
--- an unknown function, or carrying an ownership effect is outside the grammar.
-closed : FnId -> UOpNode -> Bool
-closed fn n = case n.instr of
-  InstCon _ _ form => holeMask form == 0
-  InstCall self => self == fn
-  InstAlu op => elem op [AluAdd, AluSub, AluMul, AluAnd, AluOr, AluXor,
-                                          AluEq, AluNe, AluSLt, AluSLe, AluULt, AluULe]
-  _ => elem n.op [OpConst, OpReturn, OpSwitch]
-
--- The emitter and the algebraic model use the same transition.
-applyAffine : Monad m => (mul, add : t -> t -> m t) -> (a,b,x : t) -> m t
-applyAffine mul add a b x = do
-  product <- mul a x
-  add product b
-
-composeAffine : Monad m => (mul, add : t -> t -> m t) -> (a,b,k,c : t) -> m (t,t)
-composeAffine mul add a b k c = do
-  offset <- applyAffine mul add a b c
-  scale <- mul a k
-  pure (scale, offset)
-
--- The two hypotheses say that word multiplication and addition project
--- the corresponding natural operations, including every intermediate wrap.
-0 composeCorrect : (r : Nat -> t) -> (mul,add : t -> t -> t) ->
-  (0 times : (u,v : Nat) -> mul (r u) (r v) = r (u*v)) ->
-  (0 plus : (u,v : Nat) -> add (r u) (r v) = r (u+v)) ->
-  (a,b,k,c,x : Nat) ->
-  (let m = \u,v => Just (mul u v)
-       p = \u,v => Just (add u v) in
-     do (scale, offset) <- composeAffine m p (r a) (r b) (r k) (r c)
-        applyAffine m p scale offset (r x)) =
-  Just (r (a * (k * x + c) + b))
-composeCorrect r mul add times plus a b k c x =
-  rewrite times a k in
-  rewrite times a c in
-  rewrite plus (a*c) b in
-  rewrite times (a*k) x in
-  rewrite plus ((a*k)*x) (a*c+b) in
-  rewrite multDistributesOverPlusRight a (k*x) c in
-  rewrite multAssociative a k x in
-  rewrite plusAssociative ((a*k)*x) (a*c) b in Refl
-
--- On natural representatives, the final projection needs no assumptions.
-0 composeResidue : (n : Nat) -> (0 nz : NonZero n) -> (a,b,k,c,x : Nat) ->
-  (do (scale, offset) <- composeAffine (\u,v => Just (u*v)) (\u,v => Just (u+v)) a b k c
-      pure (modNatNZ (scale*x + offset) n nz)) =
-  Just (modNatNZ (a * (k * x + c) + b) n nz)
-composeResidue n nz a b k c x =
-  cong (map (\v => modNatNZ v n nz))
-       (composeCorrect id (*) (+) (\_,_ => Refl) (\_,_ => Refl) a b k c x)
-
--- In a terminal arm with one shared call, the return can be k*x+c.
--- Scalar arguments affect the offset. A literal factor changes the
--- coefficient as well. Evaluate both in the original word width.
-affineLoop : Width -> Signedness -> FnGraph -> Maybe FnGraph
-affineLoop w sign g = runST (\s => do
-  arena <- loadFnArenaST {s} g
-  coeff <- newSTTable (definitionCapacity g)
-  Just body <- lookupRegionST arena g.root | Nothing => pure Nothing
-  forEachST body.args (\a => insertST coeff a.argId (the Integer 0))
-  let constant = \u => do
-        Just n <- lookupNodeST arena u | Nothing => pure Nothing
-        let InstConst (CBits _ _ k) = n.instr | _ => pure Nothing
-        pure (Just k)
-  forEachST g.nodes (\n => case (n.instr, n.src) of
-    (InstConst _, _) => insertST coeff n.nodeId (the Integer 0)
-    (InstCall _, _) => insertST coeff n.nodeId 1
-    (InstAlu op, [u,v]) => do
-      Just a <- lookupST coeff u | Nothing => pure ()
-      Just b <- lookupST coeff v | Nothing => pure ()
-      let put = insertST coeff n.nodeId
-      case op of
-        AluAdd => put (bitAdd w a b)
-        AluSub => put (bitSub w a b)
-        AluMul => do
-          ifST (a == 0 && b == 0) (put 0) $ do
-            Just k <- constant (if a == 0 then u else v) | Nothing => pure ()
-            put (bitMul w k (if a == 0 then b else a))
-        _ => pure ()
-    _ => pure ())
-  root <- allotST arena.nextRgn
-  let literal = \r, x => appendFreshPureST arena (TInt w sign) r [] (InstConst (CBits w sign x))
-  one <- literal root 1
-  zero <- literal root 0
-  scaleArg <- freshArgST arena g.retTy Owned
-  offsetArg <- freshArgST arena g.retTy Owned
-  enterLoopST arena root ({stmts := []} body) [] [(scaleArg, one), (offsetArg, zero)]
-  let a = scaleArg.argId
-      b = offsetArg.argId
-  -- The pending continuation is y => a*y+b. Compose on descent, even
-  -- when k wraps to zero, since the recursive computation can diverge.
-  Just _ <- mapStrictST (\r => do
-    let home = r.rgnId
-        mul = \u, v => appendFreshPureST arena g.retTy home [u,v] (InstAlu AluMul)
-        add = \u, v => appendFreshPureST arena g.retTy home [u,v] (InstAlu AluAdd)
-    unlessST (home == g.root) (putRegionST arena ({stmts := []} r))
-    Just t <- lookupNodeST arena r.term | Nothing => pure Nothing
-    case (t.instr, t.src, r.stmts) of
-      (InstSwitch _ _, _, []) => pure (Just ())
-      (InstReturn, [v], ss) => do
-        case ss of
-          [] => do
-            offset <- applyAffine mul add a b v
-            putNodeST arena (mkTermNode t.nodeId t.home [offset] InstReturn).node
-            pure (Just ())
-          [u] => do
-            Just call <- lookupNodeST arena u | Nothing => pure Nothing
-            let True = call.instr == InstCall g.fnId | False => pure Nothing
-            Just k <- lookupST coeff v | Nothing => pure Nothing
-            -- The original expression evaluated at x=0 is the offset c.
-            putNodeST arena (mkPureNode u (TInt w sign) home [] (InstConst (CBits w sign 0))).node
-            factor <- literal home k
-            (scale, offset) <- composeAffine mul add a b factor v
-            putNodeST arena (mkTermNode r.term home (scale :: offset :: call.src) (InstJump g.root)).node
-            pure (Just ())
-          _ => pure Nothing
-      _ => pure Nothing) g.regions | Nothing => pure Nothing
-  map Just (freezeFnArenaST arena))
-
 -- A scalar observer may retain recursion. A closed loop also discharges
 -- the continuation, so frame planning must preserve that stronger result.
 public export
@@ -262,6 +94,8 @@ projected folds observer g = do
       let link = \callee => Just ({links $= ((n.nodeId, (callee, name)) ::)} st)
           observe = \s, c => do
             _ <- guard (s == f.sid)
+            -- Reject erasing constructors containing strictly-linear fields (Bug #12a).
+            _ <- guard (all (\u => maybe True (\d => not (isStrictlyLinearTy d.ty)) (SM.lookup u defs)) n.src)
             arm <- equation f c
             _ <- guard (n.op /= OpConst || all floatingRecipe arm.code)
             let actual = slotsOf n.src
@@ -344,11 +178,19 @@ finish g out = do
           [] => Nothing
           _ :: rest => follow rest (u :: path) (SM.insert u Nothing rows) v
 
+closed : FnId -> UOpNode -> Bool
+closed fn n = case n.instr of
+  InstCon _ _ form => holeMask form == 0
+  InstCall self => self == fn
+  InstAlu op => elem op [AluAdd, AluSub, AluMul, AluAnd, AluOr, AluXor,
+                         AluEq, AluNe, AluSLt, AluSLe, AluULt, AluULe]
+  _ => elem n.op [OpConst, OpReturn, OpSwitch]
+
 export
 summarizeProducer : (g : FnGraph) -> (0 rules : SM.SortedMap FnId FoldSpec) -> (0 observer : FnId) ->
-                    FnId -> String -> (1 work : Requested (Reading rules observer g)) ->
+                    FnId -> String -> Reading rules observer g ->
                     SM.SortedMap (FnId,FnId) (FnId, String) -> Maybe (FnGraph, Ty, FoldForm)
-summarizeProducer g _ _ fn name work workers = fromRequest work (\(ReadWith spec bodies links) => do
+summarizeProducer g _ _ fn name (ReadWith spec bodies links) workers = do
   root <- fastRootRegion g
   routes <- traverse (\(u, key) => map ((u,) . fst) (SM.lookup key workers)) links
   let targets = SM.fromList routes
@@ -356,19 +198,13 @@ summarizeProducer g _ _ fn name work workers = fromRequest work (\(ReadWith spec
       whole = spec.result /= TBig && all (scalar . argSpec) root.args &&
               all (closed g.fnId) g.nodes &&
               all (\n => SM.lookup n.nodeId targets == Just fn) calls
-      aliases = if whole && length calls > 1 then SM.fromList (sharedCalls bodies g root.args calls) else SM.empty
-      start = Projected (definitionCapacity g) [] (map (const []) aliases) aliases
+      start = Projected (definitionCapacity g) [] SM.empty SM.empty
   out <- foldlM (lower spec bodies targets) start g.nodes
   worker <- finish ({fnId := fn, fnName := name, retTy := spec.result} g) out
-  case spec.basis >>= (\(op, seed) => closeFold (ProjectFold (op, seed, worker))) of
+  -- Only close fold into a loop when `whole == True` (prevents effect reordering, Bug #12b).
+  case (if whole then spec.basis else Nothing) >>= (\(op, seed) => closeFold (op, seed, worker)) of
     Just loop => pure (loop, spec.result, if isClosedLoop loop then ClosedLoop else ScalarWorker)
-    Nothing => do
-      let body = normalizeDenseIds worker
-      case (whole && not (null calls), spec.result) of
-        (True, TInt w sign) => case affineLoop w sign body of
-          Just loop => pure (loop, spec.result, ClosedLoop)
-          Nothing => pure (body, spec.result, ScalarWorker)
-        _ => pure (body, spec.result, ScalarWorker))
+    Nothing => pure (normalizeDenseIds worker, spec.result, ScalarWorker)
   where
     scalar : (Ty, OwnershipMode) -> Bool
     scalar (TInt _ _, Owned) = True

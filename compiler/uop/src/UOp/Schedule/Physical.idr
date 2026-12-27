@@ -16,7 +16,6 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
-import UOp.Pass.InlineUtil
 import UOp.Schedule.Contraction
 import UOp.Schedule.Legality
 import UOp.Schedule.Spec
@@ -102,17 +101,9 @@ kernelBindings fg args scratch = do
 -- overflow BEFORE cancellation such as 4*2^62 + 4*(-2^62) = 0).
 
 public export
-i64Min : Integer
-i64Min = -9223372036854775808
-
-public export
-i64Max : Integer
-i64Max = 9223372036854775807
-
-public export
 checkedI64Range : (Integer, Integer) -> Either StorageFault (Integer, Integer)
 checkedI64Range (lo, hi) =
-  if lo >= i64Min && hi <= i64Max then Right (lo, hi)
+  if lo >= -9223372036854775808 && hi <= 9223372036854775807 then Right (lo, hi)
   else Left CoordOverflow
 
 public export
@@ -197,6 +188,7 @@ observe w xs start endExclusive = do
 record BackingEntry where
   constructor MkBackingEntry
   allocBytes : Nat
+  alignBytes : Nat
   slices     : List (OwnershipMode, Ty, Nat, Nat)
   indexed    : Bool
 
@@ -244,12 +236,12 @@ bindAligned ps args = do
           unless (isPow2Nat alignment && isPow2Nat required && alignment >= required &&
                   required >= naturalAlignment p && natMod lo required == 0) (Left (Misaligned i))
           unless (hi <= bytes && bytes <= 0x7FFFFFFFFFFFFFFF) (Left (SliceOutside i))
-          let entry = fromMaybe (MkBackingEntry bytes [] False) (SM.lookup key seen)
-          when (entry.allocBytes /= bytes) (Left (SizeConflict i))
-          when (anyList (\(mode, t, s0, s1) => lo < s1 && s0 < hi &&
+          let entry = fromMaybe (MkBackingEntry bytes alignment [] False) (SM.lookup key seen)
+          when (entry.allocBytes /= bytes || entry.alignBytes /= alignment) (Left (SizeConflict i))
+          when (any (\(mode, t, s0, s1) => lo < s1 && s0 < hi &&
                   (p.passing /= Borrow || mode /= Borrow || t /= el)) entry.slices) (Left (Overlap i))
           when (isJust window && entry.indexed) (Left (DuplicateSnapshot i))
-          let updated = MkBackingEntry bytes ((p.passing, el, lo, hi) :: entry.slices) (isJust window || entry.indexed)
+          let updated = MkBackingEntry bytes alignment ((p.passing, el, lo, hi) :: entry.slices) (isJust window || entry.indexed)
               cap = if isOutputParam p then Just (maybe len (min len) budget) else budget
           Right (SM.insert key updated seen, SM.insert i (BufferSlot len window) m, cap)
     validate _ _ _ _ _ _ = Left CountMismatch
@@ -280,11 +272,44 @@ bindArguments : List KernelParam -> List LaunchArg -> Either StorageFault Domain
 bindArguments = bindAligned . map (\p => (p, naturalAlignment p))
 
 ||| Row separation forbids broadcast destinations (`pitch == 0` refused).
+||| For `BoundArg`, equality checks the parameter slot index (slot 0 is valid;
+||| runtime positivity of the slot value is checked by `checkDomain` / `i64Range*`).
 public export
 separateRows : AffineBound -> AffineBound -> Bool
 separateRows (BoundNat width) (BoundNat pitch) = pitch > 0 && width <= pitch
 separateRows (BoundArg width) (BoundArg pitch) = width == pitch
 separateRows _ _ = False
+
+0 notLtSelf : {0 n : Nat} -> LT n n -> Void
+notLtSelf {n = Z}   x          = absurd x
+notLtSelf {n = S _} (LTESucc x) = notLtSelf x
+
+0 plusCancelL : (k, a, b : Nat) -> k + a = k + b -> a = b
+plusCancelL Z     _ _ eq = eq
+plusCancelL (S k) a b eq = plusCancelL k a b (injective eq)
+
+||| Erased injectivity theorem for ordinary 64-bit row addressing:
+||| if columns fit inside `width <= pitch`, equal linear offsets imply equal `(row, col)`.
+public export
+0 rowAddressInjective : (r1, r2, c1, c2, w, p : Nat) ->
+                        LT c1 w -> LT c2 w -> LTE w p ->
+                        r1 * p + c1 = r2 * p + c2 -> (r1 = r2, c1 = c2)
+rowAddressInjective Z Z c1 c2 _ _ _ _ _ eq = (Refl, eq)
+rowAddressInjective Z (S r2) c1 c2 w p h1 _ hw eq =
+  let c1LtP : LT c1 p = transitive h1 hw
+      rhsGeP : LTE p (S r2 * p + c2) =
+        transitive (lteAddRight p) (plusLteMonotoneRight p (r2 * p) (r2 * p + c2) (lteAddRight (r2 * p)))
+      rhsGeC1 : LTE (S c1) (S r2 * p + c2) = transitive c1LtP rhsGeP
+  in absurd (notLtSelf (replace {p = \m => LTE (S c1) m} (sym eq) rhsGeC1))
+rowAddressInjective (S r1) Z c1 c2 w p h1 h2 hw eq =
+  let (hr, hc) = rowAddressInjective Z (S r1) c2 c1 w p h2 h1 hw (sym eq)
+  in (sym hr, sym hc)
+rowAddressInjective (S r1) (S r2) c1 c2 w p h1 h2 hw eq =
+  let eq' : p + (r1 * p + c1) = p + (r2 * p + c2) =
+        trans (plusAssociative p (r1 * p) c1)
+              (trans eq (sym (plusAssociative p (r2 * p) c2)))
+      (hr, hc) = rowAddressInjective r1 r2 c1 c2 w p h1 h2 hw (plusCancelL p (r1 * p + c1) (r2 * p + c2) eq')
+  in (cong S hr, hc)
 
 public export
 record RowPartition where

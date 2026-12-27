@@ -1,12 +1,8 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| General-purpose, compiler-verified 2D/ND tensor `FnGraph` builders
-||| (vectorized im2col, register-tiled direct Conv2D + bias + activation +
-||| optional spatial crop, bias + activation, 2D max/avg pooling,
-||| pixel-shuffle + bias + optional skip concat, and 2D crop + bias + activation).
-|||
-||| Every builder produces a closed, `%default total` FP32 `FnGraph` with
-||| provably in-bounds indexing and zero model- or domain-specific hardcoding.
+||| Representation-first verified 2D NHWC tensor `FnGraph` builders.
+||| One canonical lowering per operation; zero hardcoded vec4/TW2/TC heuristics
+||| or node-insertion-order tricks.
 module Array.Device.TensorOps
 
 import Array.Device.Graph
@@ -17,20 +13,14 @@ import Data.Vect
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
-import UOp.Module
 import UOp.Op
 import UOp.Schedule.Spec
-import UOp.Typed
 import UOp.Types
 
 %default total
 
-||| Pointwise activation applied after bias addition.
 public export
-data Activation
-  = ActLinear
-  | ActRelu
-  | ActReluClamp01
+data Activation = ActLinear | ActRelu | ActReluClamp01
 
 public export
 Eq Activation where
@@ -45,11 +35,8 @@ Show Activation where
   show ActRelu        = "relu"
   show ActReluClamp01 = "relu_clamp01"
 
-||| Spatial pooling reduction operator.
 public export
-data PoolKind
-  = PoolMax
-  | PoolAvg
+data PoolKind = PoolMax | PoolAvg
 
 public export
 Eq PoolKind where
@@ -62,353 +49,239 @@ Show PoolKind where
   show PoolMax = "max"
   show PoolAvg = "avg"
 
-------------------------------------------------------------------------------
--- Exact Output Dimension Arithmetic
-------------------------------------------------------------------------------
-
-||| Exact 1D output extent for 2D convolution / im2col:
-||| `floor((dim + 2*pad - k) / stride) + 1` when `stride > 0`, `k > 0`, and
-||| `dim + 2*pad >= k`, otherwise `0`.
 public export
 im2colOutDim : (dim, k, pad, stride : Nat) -> Nat
 im2colOutDim dim k pad stride =
   let padded = dim + 2 * pad
-  in if k == 0 || stride == 0 || padded < k
-       then 0
-       else S (natDiv (minus padded k) stride)
+  in if k == 0 || stride == 0 || padded < k then 0 else S (natDiv (minus padded k) stride)
 
-||| Exact 1D output extent for valid 2D spatial pooling:
-||| `floor((dim - k) / stride) + 1` when `stride > 0`, `k > 0`, and
-||| `dim >= k`, otherwise `0`. Equals `dim / stride` whenever `k == stride`
-||| (e.g. 2x2 stride 2) and stays strictly in-bounds for all `k, stride`.
 public export
 poolOutDim : (dim, k, stride : Nat) -> Nat
 poolOutDim dim k stride =
-  if k == 0 || stride == 0 || dim < k
-    then 0
-    else S (natDiv (minus dim k) stride)
+  if k == 0 || stride == 0 || dim < k then 0 else S (natDiv (minus dim k) stride)
 
-------------------------------------------------------------------------------
--- Tensor helpers over the shared `UOp.Schedule.Apply` builder
-------------------------------------------------------------------------------
+-- Shared helpers
 
 bufF32 : Ty
 bufF32 = TLArray 1 TF32
 
+inBuf, outBuf : (Ty, OwnershipMode)
+inBuf  = (bufF32, Borrow)
+outBuf = (bufF32, Unique)
+
+cropDim : Nat -> Nat -> Nat -> Nat
+cropDim d a b = if d < a + b then 0 else minus d (a + b)
+
+snocV : {0 len : Nat} -> Vect len a -> a -> Vect (S len) a
+snocV [] x = [x]
+snocV (y :: ys) x = y :: snocV ys x
+
+splitLastV : {0 len : Nat} -> Vect (S len) a -> (Vect len a, a)
+splitLastV [x] = ([], x)
+splitLastV (x :: y :: ys) = let (init, last) = splitLastV (y :: ys) in (x :: init, last)
+
 f64OneBits : Bits64
 f64OneBits = 0x3FF0000000000000
 
-shl64 : Nat -> Bits64 -> Bits64
-shl64 Z     v = v
-shl64 (S k) v = shl64 k (shiftL v 1)
-
-shr64 : Nat -> Bits64 -> Bits64
-shr64 Z     v = v
-shr64 (S k) v = shr64 k (shiftR v 1)
-
--- Pure IEEE-754 binary64 encoding for an exact nonnegative integer (no FFI).
+-- Exact IEEE-754 binary64 bits for nonnegative integer counts (clamped safely at 2^53).
 natToF64Bits : Nat -> Bits64
 natToF64Bits Z = f64PosZeroBits
 natToF64Bits n =
   let v : Bits64 = cast n
-      e : Nat = highestBit 64 0 v
-      expBits : Bits64 = shiftL (cast (1023 + e)) 52
-      lead : Bits64 = shl64 e 1
-      rem : Bits64 = v `xor` lead
-      frac : Bits64 =
-        if e <= 52
-          then shl64 (minus 52 e) rem
-          else shr64 (minus e 52) rem
-  in expBits .|. (frac .&. 0x000FFFFFFFFFFFFF)
+      e : Nat = hb 64 0 v
+      rem = v `xor` shiftL 1 (restrict 63 (cast e))
+      frac = if e <= 52 then shiftL rem (restrict 63 (cast (minus 52 e)))
+             else shiftR rem (restrict 63 (cast (minus e 52)))
+  in shiftL (cast (1023 + e)) 52 .|. (frac .&. 0x000FFFFFFFFFFFFF)
   where
-    highestBit : Nat -> Nat -> Bits64 -> Nat
-    highestBit Z acc _ = acc
-    highestBit (S fuel) acc x =
-      let next = shiftR x 1
-      in if next == 0 then acc else highestBit fuel (S acc) next
+    hb : Nat -> Nat -> Bits64 -> Nat
+    hb Z acc _ = acc
+    hb (S f) acc x = let y = shiftR x 1 in if y == 0 then acc else hb f (S acc) y
 
-||| Compute `(x / d, x mod d)` for nonnegative `x` and constant `d >= 1` using
-||| at most ONE division and ZERO modulo ops, with `rem` clamped to `[0, d - 1]`
-||| so static interval analysis proves exact bounds.
 divModConst : RegionId -> UOpId -> Nat -> BuildM (UOpId, UOpId)
 divModConst r x d =
-  if d <= 1
-    then do
-      z <- emitI64 0 r
-      pure (x, z)
-    else do
-      cZero <- emitI64 0 r
-      cD <- emitI64 (cast d) r
-      cDMax <- emitI64 (cast (minus d 1)) r
-      q <- emitAlu AluEuclidDiv i64T r [x, cD]
-      qd <- emitAlu AluMul i64T r [q, cD]
-      remRaw <- emitAlu AluSub i64T r [x, qd]
-      remCap <- emitAlu AluMin i64T r [remRaw, cDMax]
-      rem <- emitAlu AluMax i64T r [cZero, remCap]
-      pure (q, rem)
+  if d <= 1 then pure (x, !(emitI64 0 r))
+  else do
+    c0 <- emitI64 0 r; cD <- emitI64 (cast d) r; cM <- emitI64 (cast (minus d 1)) r
+    q <- emitAlu AluEuclidDiv i64T r [x, cD]
+    remRaw <- emitAlu AluSub i64T r [x, !(emitAlu AluMul i64T r [q, cD])]
+    rem <- emitAlu AluMax i64T r [c0, !(emitAlu AluMin i64T r [remRaw, cM])]
+    pure (q, rem)
 
-natList : Nat -> List Nat
-natList n = go 0 n
-  where
-    go : Nat -> Nat -> List Nat
-    go _ Z     = []
-    go i (S k) = i :: go (S i) k
+applyRelu : RegionId -> UOpId -> BuildM UOpId
+applyRelu r v = do
+  z <- emitFloatBits TF32 f64PosZeroBits r
+  emitWhere TF32 r !(emitAlu AluFLe TBool r [v, z]) z v
 
-rectify : RegionId -> UOpId -> BuildM UOpId
-rectify r v = do
-  z0 <- emitFloatBits TF32 f64PosZeroBits r
-  nonpos <- emitAlu AluFLe TBool r [v, z0]
-  emitWhere TF32 r nonpos z0 v
-
-applyActivation : Activation -> RegionId -> UOpId -> BuildM UOpId
-applyActivation ActLinear _ v = pure v
-applyActivation ActRelu r v = rectify r v
-applyActivation ActReluClamp01 r v = do
-  relu <- rectify r v
+applyAct : Activation -> RegionId -> UOpId -> BuildM UOpId
+applyAct ActLinear _ v = pure v
+applyAct ActRelu r v = applyRelu r v
+applyAct ActReluClamp01 r v = do
+  rl <- applyRelu r v
   one <- emitFloatBits TF32 f64OneBits r
-  high <- emitAlu AluFLt TBool r [one, relu]
-  emitWhere TF32 r high one relu
+  emitWhere TF32 r !(emitAlu AluFLt TBool r [one, rl]) one rl
 
-buildGrid2DKernel : {0 arity : Nat} -> String -> Vect arity (Ty, OwnershipMode) -> Nat -> Nat ->
-                    (Vect arity UOpId -> RegionId -> RegionId -> UOpId -> UOpId -> UOpId ->
-                     BuildM (List UOpId, List UOpId, List RegionNode)) ->
-                    FnGraph
-buildGrid2DKernel nm params rows cols bodyFn =
+grid2D : {0 arity : Nat} -> String -> Vect arity (Ty, OwnershipMode) -> Nat -> Nat ->
+         (Vect arity UOpId -> RegionId -> RegionId -> UOpId -> UOpId -> UOpId ->
+          BuildM (List UOpId, List UOpId, List RegionNode)) -> FnGraph
+grid2D nm params rows cols body =
   arrayKernel nm (FixedRows rows) params $ \ps, cRows => do
     cCols <- rootNat cols
-    ldCols <- pitch cols cCols
+    ldC <- pitch cols cCols
     (r1 ** pR) <- gridAxis
     (r2 ** pC) <- gridAxis
-    (pre, inner, extra) <- bodyFn ps r1 r2 pR.counter pC.counter ldCols
-    (rnC, children) <- globalRange r1 r2 cCols pC inner extra
-    globalRange rootId r1 cRows pR (pre ++ [rnC]) children
+    (pre, inner, extra) <- body ps r1 r2 pR.counter pC.counter ldC
+    (rnC, ch) <- globalRange r1 r2 cCols pC inner extra
+    globalRange rootId r1 cRows pR (pre ++ [rnC]) ch
 
-buildGrid1DKernel : {0 arity : Nat} -> String -> Vect arity (Ty, OwnershipMode) -> Nat ->
-                    (Vect arity UOpId -> RegionId -> UOpId ->
-                     BuildM (List UOpId, List RegionNode)) ->
-                    FnGraph
-buildGrid1DKernel nm params count bodyFn =
-  arrayKernel nm (FixedRows count) params $ \ps, cCount => do
-    (r1 ** pI) <- gridAxis
-    (stmts, extra) <- bodyFn ps r1 pI.counter
-    globalRange rootId r1 cCount pI stmts extra
+checkedCoord : RegionId -> (dim, pad, stride, offset : Nat) -> (outCoord, kc : UOpId) ->
+               BuildM (UOpId, UOpId)
+checkedCoord r dim pad stride offset oc kc = do
+  [cStride, cOff, cPad, cZero, cLast] <- rootDims [stride, offset, pad, 0, minus dim 1]
+  base <- emitAlu AluMul i64T r [!(emitAlu AluAdd i64T r [oc, cOff]), cStride]
+  raw <- emitAlu AluSub i64T r [!(emitAlu AluAdd i64T r [base, kc]), cPad]
+  ge <- emitAlu AluSLe TBool r [cZero, raw]
+  le <- emitAlu AluSLe TBool r [raw, cLast]
+  ok <- emitBoolAnd r ge le
+  clamped <- emitAlu AluMin i64T r [!(emitAlu AluMax i64T r [raw, cZero]), cLast]
+  pure (ok, clamped)
 
-------------------------------------------------------------------------------
--- Public General 2D/ND Tensor Kernel Builders
-------------------------------------------------------------------------------
+-- Returns `(rawLoadId, paddedValueId)` so callers anchor `rawLoadId` in `stmts`.
+loadPadded : RegionId -> UOpId -> UOpId -> UOpId -> BuildM (UOpId, UOpId)
+loadPadded r ok buf idx = do
+  raw <- emitLoad TF32 r buf idx
+  z <- emitFloatBits TF32 f64PosZeroBits r
+  val <- emitWhere TF32 r ok raw z
+  pure (raw, val)
 
-||| General 2D `im2col` lowering from NHWC `[h, w, cin]` to `[hOut * wOut, kh * kw * cin]`.
-|||
-||| Column layout is `col = ((ky * kw) + kx) * cin + c`, matching standard
-||| `[kh, kw, cin, cout]` weights flattened to `[kh * kw * cin, cout]`.
-||| When `cin` is a positive multiple of 4, lowers as a 1D `256`-thread kernel
-||| with a 4-lane `#pragma unroll` channel vector loop for coalesced 128-bit
-||| loads/stores and amortized coordinate math. Out-of-bounds padded pixels are
-||| 2D NHWC `im2col` for a contiguous horizontal strip of `hSlice` output rows
-||| starting at output row `oyStart`: maps input `x : [h, w, cin]` to a compact
-||| 2D patch matrix `[hOut * wOut, kh * kw * cin]` where
-||| `hOut = min hSlice (im2colOutDim h kh padH strideH - oyStart)`.
-||| Out-of-bounds padded pixels (including top/bottom borders) are zero-filled via
-||| branchless `InstWhere` with provably in-bounds clamped loads, while interior
-||| strip boundaries read the exact neighboring halo rows from `x`.
-|||
-||| Buffer slots:
-||| - `0`: `x`   (Borrow, `[h * w * cin]` F32)
-||| - `1`: `out` (Unique, `[hOut * wOut * kh * kw * cin]` F32)
+zeroGrid2D : {0 arity : Nat} -> String -> Vect arity (Ty, OwnershipMode) -> Nat -> Nat ->
+             (Vect arity UOpId -> UOpId) -> FnGraph
+zeroGrid2D nm params rows cols pickOut =
+  grid2D nm params rows cols $ \ps, _, r2, r, c, ldC => do
+    st <- emitStore r2 (pickOut ps) !(rowIndex r2 r ldC c) !(emitFloatBits TF32 f64PosZeroBits r2)
+    pure ([], [st], [])
+
+subPixelCoords : RegionId -> (pos : UOpId) -> (w, outW, sh, sw : Nat) ->
+                 BuildM (UOpId, UOpId)
+subPixelCoords r1 pos w outW sh sw = do
+  [cW, cSw] <- rootDims [w, sw]
+  (oy, ox) <- divModConst r1 pos outW
+  (iy, ry) <- divModConst r1 oy sh
+  (ix, rx) <- divModConst r1 ox sw
+  pure (!(rowIndex r1 iy cW ix), !(rowIndex r1 ry cSw rx))
+
+-- Shared `cskip == 0` vs `cskip > 0` ABI dispatch preserving exact buffer slot counts.
+emitSubPixelWithSkip : {0 arity : Nat} -> String -> Vect arity (Ty, OwnershipMode) ->
+                       (rows, cout, cskip, sh, sw : Nat) ->
+                       (RegionId -> RegionId -> Vect arity UOpId -> UOpId ->
+                        BuildM (List UOpId, UOpId -> BuildM (UOpId, List UOpId, List RegionNode))) ->
+                       FnGraph
+emitSubPixelWithSkip name baseParams rows cout cskip sh sw mkMain =
+  let cTotal = cout + cskip
+      badDims = rows == 0 || sh == 0 || sw == 0
+  in case cskip of
+       Z =>
+         let params = snocV baseParams outBuf
+         in if badDims || cout == 0
+              then zeroGrid2D name params rows cTotal (snd . splitLastV)
+              else grid2D name params rows cTotal $ \ps, r1, r2, pos, ch, ldC => do
+                let (basePs, pOut) = splitLastV ps
+                outIdx <- rowIndex r2 pos ldC ch
+                (pre, chFn) <- mkMain r1 r2 basePs pos
+                (val, stmts, extra) <- chFn ch
+                st <- emitStore r2 pOut outIdx val
+                pure (pre, stmts ++ [st], extra)
+       S _ =>
+         let params = snocV (snocV baseParams inBuf) outBuf
+         in if badDims
+              then zeroGrid2D name params rows cTotal (snd . splitLastV)
+              else grid2D name params rows cTotal $ \ps, r1, r2, pos, ch, ldC => do
+                let (restPs, pOut) = splitLastV ps
+                    (basePs, pSkip) = splitLastV restPs
+                outIdx <- rowIndex r2 pos ldC ch
+                if cout == 0
+                  then do
+                    sv <- emitLoad TF32 r2 pSkip !(rowIndex r2 pos !(rootNat cskip) ch)
+                    st <- emitStore r2 pOut outIdx sv
+                    pure ([], [sv, st], [])
+                  else do
+                    [cCout, cCoutMax, cCskip, cZero] <- rootDims [cout, minus cout 1, cskip, 0]
+                    isMain <- emitAlu AluSLt TBool r2 [ch, cCout]
+                    safeCh <- emitAlu AluMin i64T r2 [ch, cCoutMax]
+                    (pre, chFn) <- mkMain r1 r2 basePs pos
+                    (mainV, mainStmts, extra) <- chFn safeCh
+                    skipCh <- emitAlu AluMax i64T r2 [cZero, !(emitAlu AluSub i64T r2 [ch, cCout])]
+                    sv <- emitLoad TF32 r2 pSkip !(rowIndex r2 pos cCskip skipCh)
+                    val <- emitWhere TF32 r2 isMain mainV sv
+                    st <- emitStore r2 pOut outIdx val
+                    pure (pre, mainStmts ++ [sv, st], extra)
+
+projectChannel : RegionId -> Operand (TInt W64 Signed) ->
+                 (pX, pW, pBias, inBase, subOff, cColsS, ch : UOpId) ->
+                 BuildM (UOpId, UOpId, UOpId, RegionNode)
+projectChannel r2 cCin pX pW pBias inBase subOff cColsS ch = do
+  rRed <- freshRgn
+  pIc <- reductionIndex rRed
+  bv <- emitLoad TF32 r2 pBias ch
+  seed <- floatValue TF32 f64PosZeroBits r2
+  xv <- emitLoad TF32 rRed pX !(emitAlu AluAdd i64T rRed [inBase, pIc.counter])
+  wc <- emitAlu AluAdd i64T rRed [subOff, ch]
+  wv <- emitLoad TF32 rRed pW !(rowIndex rRed pIc.counter cColsS wc)
+  prod <- aluValue AluFMul TF32 rRed [xv, wv]
+  (acc, rgn) <- emitReduce fpContractStrict AcAdd {ok = ReduceFAdd} r2 cCin seed rRed pIc [xv, wv] prod
+  sumV <- emitAlu AluFAdd TF32 r2 [acc.ref, bv]
+  pure (bv, acc.ref, sumV, rgn)
+
+-- Public canonical builders (one implementation per op; exact cskip==0 vs cskip>0 ABI)
+
 export
 im2col2dSliceGraph : (name : String) ->
                      (h, w, cin, kh, kw, padH, padW, strideH, strideW, oyStart, hSlice : Nat) -> FnGraph
 im2col2dSliceGraph name h w cin kh kw padH padW strideH strideW oyStart hSlice =
-  let hFull  = im2colOutDim h kh padH strideH
-      hOut   = min hSlice (minus hFull oyStart)
-      wOut   = im2colOutDim w kw padW strideW
-      rows   = hOut * wOut
-      kTotal = kh * kw
-      cols   = kTotal * cin
-      -- Both grids use the same padded source coordinates. The scalar grid
-      -- computes the tap in its column region, the four-wide grid at the tile.
-      dims : BuildM (Vect 10 UOpId)
-      dims = rootDims [h, w, cin, minus h 1, minus w 1, 0, padH, padW, strideH, strideW]
-      pixel : RegionId -> UOpId -> BuildM (UOpId, UOpId)
-      pixel r pos = do
-        (sy, ox) <- divModConst r pos wOut
-        if oyStart == 0 then pure (sy, ox) else do
-          start <- rootNat oyStart
-          oy <- emitAlu AluAdd i64T r [sy, start]
-          pure (oy, ox)
-      tap : RegionId -> Vect 10 UOpId -> (oy, ox, kIdx : UOpId) -> BuildM (UOpId, UOpId, UOpId)
-      tap r [cH, cW, cCin, cHMax, cWMax, cZero, cPadH, cPadW, cStrH, cStrW] oy ox kIdx = do
-        (ky, kx) <- divModConst r kIdx kw
-        iyRaw <- rowIndex r oy cStrH ky
-        iy <- emitAlu AluSub i64T r [iyRaw, cPadH]
-        ixRaw <- rowIndex r ox cStrW kx
-        ix <- emitAlu AluSub i64T r [ixRaw, cPadW]
-        yGe0 <- emitAlu AluSLe TBool r [cZero, iy]
-        yLtH <- emitAlu AluSLt TBool r [iy, cH]
-        xGe0 <- emitAlu AluSLe TBool r [cZero, ix]
-        xLtW <- emitAlu AluSLt TBool r [ix, cW]
-        yOk <- emitBoolAnd r yGe0 yLtH
-        xOk <- emitBoolAnd r xGe0 xLtW
-        inBounds <- emitBoolAnd r yOk xOk
-        iyCap <- emitAlu AluMin i64T r [iy, cHMax]
-        safeY <- emitAlu AluMax i64T r [cZero, iyCap]
-        ixCap <- emitAlu AluMin i64T r [ix, cWMax]
-        safeX <- emitAlu AluMax i64T r [cZero, ixCap]
-        yx <- rowIndex r safeY cW safeX
-        pure (inBounds, yx, cCin)
-  in if h > 0 && w > 0 && cin > 0 && rows > 0 && cols > 0 && modNatNZ cin 4 ItIsSucc == 0
-       then
-         let cGroups = divNatNZ cin 4 ItIsSucc
-             nTiles  = rows * kTotal * cGroups
-         in buildGrid1DKernel name [(bufF32, Borrow), (bufF32, Unique)] nTiles $
-              \[pX, pOut], r1, tid => do
-                rV <- freshRgn
-                pV <- blockParam i64T Borrow
-                cFour <- rootNat 4
-                window <- dims
-                (t1, cg) <- divModConst r1 tid cGroups
-                (r, kIdx) <- divModConst r1 t1 kTotal
-                (oy, ox) <- pixel r1 r
-                (inBounds, yx, cCin) <- tap r1 window oy ox kIdx
-                cBase <- emitAlu AluMul i64T r1 [cg, cFour]
-                inBase <- rowIndex r1 yx cCin cBase
-                inIdx <- emitAlu AluAdd i64T rV [inBase, pV.argId]
-                rawV <- emitLoad TF32 rV pX inIdx
-                z0 <- emitFloatBits TF32 f64PosZeroBits rV
-                val <- emitWhere TF32 rV inBounds rawV z0
-                outIdx <- rowIndex rV tid cFour pV.argId
-                st <- emitStore rV pOut outIdx val
-                rVt <- emitUnitRet rV
-                rnV <- emitRange AxisUnroll r1 cFour rV
-                pure ([inBounds, inBase, rnV], [MkRegionNode rV (Just r1) RgnRangeBody [pV] [] [rawV, st] rVt])
-       else
-         buildGrid2DKernel name [(bufF32, Borrow), (bufF32, Unique)] rows cols $
-           \[pX, pOut], r1, r2, r, col, ldCols => do
-             outIdx <- rowIndex r2 r ldCols col
-             if h == 0 || w == 0 || cin == 0 || rows == 0 || cols == 0
-               then do
-                 z0 <- emitFloatBits TF32 f64PosZeroBits r2
-                 st <- emitStore r2 pOut outIdx z0
-                 pure ([], [st], [])
-               else do
-                 window <- dims
-                 (oy, ox) <- pixel r1 r
-                 (kIdx, c) <- divModConst r2 col cin
-                 (inBounds, yx, cCin) <- tap r2 window oy ox kIdx
-                 safeIdx <- rowIndex r2 yx cCin c
-                 rawV <- emitLoad TF32 r2 pX safeIdx
-                 z0 <- emitFloatBits TF32 f64PosZeroBits r2
-                 val <- emitWhere TF32 r2 inBounds rawV z0
-                 st <- emitStore r2 pOut outIdx val
-                 pure ([oy, ox], [rawV, st], [])
+  let hFull = im2colOutDim h kh padH strideH
+      wOut  = im2colOutDim w kw padW strideW
+      hOut  = min hSlice (minus hFull oyStart)
+      rows  = hOut * wOut
+      cols  = kh * kw * cin
+  in if rows == 0 || cols == 0 || h == 0 || w == 0 || cin == 0
+       then zeroGrid2D name [inBuf, outBuf] rows cols (\[_, o] => o)
+       else grid2D name [inBuf, outBuf] rows cols $ \[pX, pOut], r1, r2, pos, col, ldC => do
+         [cW, cCin] <- rootDims [w, cin]
+         (oy, ox) <- divModConst r1 pos wOut
+         (kIdx, ch) <- divModConst r2 col cin
+         (ky, kx) <- divModConst r2 kIdx kw
+         (okY, iy) <- checkedCoord r2 h padH strideH oyStart oy ky
+         (okX, ix) <- checkedCoord r2 w padW strideW 0 ox kx
+         ok <- emitBoolAnd r2 okY okX
+         inIdx <- rowIndex r2 !(rowIndex r2 iy cW ix) cCin ch
+         (rawV, val) <- loadPadded r2 ok pX inIdx
+         st <- emitStore r2 pOut !(rowIndex r2 pos ldC col) val
+         pure ([], [rawV, st], [])
 
-||| 2D NHWC `im2col`: maps input `x : [h, w, cin]` to a 2D patch matrix
-||| `[hOut * wOut, kh * kw * cin]`. Out-of-bounds padded pixels are
-||| zero-filled via branchless `InstWhere` with provably in-bounds clamped loads.
-|||
-||| Buffer slots:
-||| - `0`: `x`   (Borrow, `[h * w * cin]` F32)
-||| - `1`: `out` (Unique, `[hOut * wOut * kh * kw * cin]` F32)
 export
 im2col2dGraph : (name : String) ->
                 (h, w, cin, kh, kw, padH, padW, strideH, strideW : Nat) -> FnGraph
 im2col2dGraph name h w cin kh kw padH padW strideH strideW =
   im2col2dSliceGraph name h w cin kh kw padH padW strideH strideW 0 (im2colOutDim h kh padH strideH)
 
-||| Fused bias addition and pointwise activation on a `[rows, cols]` F32 slice,
-||| writing into rows `[outRowStart .. outRowStart + rows - 1]` of `out`:
-||| `out[r + outRowStart, c] = act(x[r, c] + bias[c])`.
-|||
-||| Buffer slots:
-||| - `0`: `x`    (Borrow, `[rows * cols]` F32)
-||| - `1`: `bias` (Borrow, `[cols]` F32)
-||| - `2`: `out`  (Unique, `[(outRowStart + rows) * cols]` F32 or larger)
 export
 biasActSliceGraph : (name : String) -> (rows, cols, outRowStart : Nat) -> Activation -> FnGraph
 biasActSliceGraph name rows cols outRowStart act =
-  if rows > 0 && cols > 0 && modNatNZ cols 4 ItIsSucc == 0
-    then
-      let nGroups = divNatNZ cols 4 ItIsSucc
-          nTiles  = rows * nGroups
-      in buildGrid1DKernel name [(bufF32, Borrow), (bufF32, Borrow), (bufF32, Unique)] nTiles $
-           \[pX, pBias, pOut], r1, tid => do
-             rV <- freshRgn
-             pV <- blockParam i64T Borrow
-             cFour <- rootNat 4
-             (_, cg) <- divModConst r1 tid nGroups
-             cBase <- emitAlu AluMul i64T r1 [cg, cFour]
-             inIdx <- rowIndex rV tid cFour pV.argId
-             outIdx <- if outRowStart == 0
-                         then pure inIdx
-                         else do
-                           cVecShift <- rootNat (outRowStart * nGroups)
-                           outTile <- emitAlu AluAdd i64T rV [tid, cVecShift]
-                           rowIndex rV outTile cFour pV.argId
-             bIdx <- emitAlu AluAdd i64T rV [cBase, pV.argId]
-             xv <- emitLoad TF32 rV pX inIdx
-             bv <- emitLoad TF32 rV pBias bIdx
-             s <- emitAlu AluFAdd TF32 rV [xv, bv]
-             v <- applyActivation act rV s
-             st <- emitStore rV pOut outIdx v
-             rVt <- emitUnitRet rV
-             rnV <- emitRange AxisUnroll r1 cFour rV
-             pure ([cBase, rnV], [MkRegionNode rV (Just r1) RgnRangeBody [pV] [] [xv, bv, st] rVt])
-    else
-      buildGrid2DKernel name [(bufF32, Borrow), (bufF32, Borrow), (bufF32, Unique)] rows cols $
-        \[pX, pBias, pOut], _, r2, r, c, ldCols => do
-          inIdx <- rowIndex r2 r ldCols c
-          outIdx <- if outRowStart == 0
-                      then pure inIdx
-                      else do
-                        cRowOff <- rootNat outRowStart
-                        outR <- emitAlu AluAdd i64T r2 [r, cRowOff]
-                        rowIndex r2 outR ldCols c
-          xv <- emitLoad TF32 r2 pX inIdx
-          bv <- emitLoad TF32 r2 pBias c
-          s <- emitAlu AluFAdd TF32 r2 [xv, bv]
-          v <- applyActivation act r2 s
-          st <- emitStore r2 pOut outIdx v
-          pure ([], [xv, bv, st], [])
+  grid2D name [inBuf, inBuf, outBuf] rows cols $
+    \[pX, pB, pOut], _, r2, r, c, ldC => do
+      inIdx <- rowIndex r2 r ldC c
+      outIdx <- if outRowStart == 0 then pure inIdx
+                else rowIndex r2 !(emitAlu AluAdd i64T r2 [r, !(rootNat outRowStart)]) ldC c
+      xv <- emitLoad TF32 r2 pX inIdx
+      bv <- emitLoad TF32 r2 pB c
+      s <- emitAlu AluFAdd TF32 r2 [xv, bv]
+      st <- emitStore r2 pOut outIdx !(applyAct act r2 s)
+      pure ([], [xv, bv, st], [])
 
-||| Fused bias addition and pointwise activation on a `[rows, cols]` F32 matrix:
-||| `out[r, c] = act(x[r, c] + bias[c])`.
-|||
-||| Buffer slots:
-||| - `0`: `x`    (Borrow, `[rows * cols]` F32)
-||| - `1`: `bias` (Borrow, `[cols]` F32)
-||| - `2`: `out`  (Unique, `[rows * cols]` F32)
 export
 biasActGraph : (name : String) -> (rows, cols : Nat) -> Activation -> FnGraph
 biasActGraph name rows cols act = biasActSliceGraph name rows cols 0 act
 
--- Both grids reduce exactly the same input window in source order.
-poolWindow : PoolKind -> Nat -> RegionId -> (body : RegionId) -> IndexParam body ->
-             UOpId -> UOpId -> UOpId -> UOpId -> BuildM (List UOpId, RegionNode)
-poolWindow kind count parent body k input ix out dst = do
-  n <- extent count rootId
-  x <- loadValue TF32 body input ix
-  (acc, rgn) <- case kind of
-    PoolMax => do
-      seed <- floatValue TF32 f64NegInfBits parent
-      emitReduce fpContractStrict AcMax parent n seed body k [x.ref] x
-    PoolAvg => do
-      seed <- floatValue TF32 f64PosZeroBits parent
-      emitReduce fpContractStrict AcAdd parent n seed body k [x.ref] x
-  value <- case kind of
-    PoolMax => pure acc.ref
-    PoolAvg => do
-      denom <- emitFloatBits TF32 (natToF64Bits count) parent
-      emitAlu AluFDiv TF32 parent [acc.ref, denom]
-  st <- emitStore parent out dst value
-  pure ([acc.ref, st], rgn)
-
-||| General valid 2D spatial pooling (`PoolMax` or `PoolAvg`) on NHWC `[h, w, c]`
-||| producing `[hOut, wOut, c]` where `hOut = poolOutDim h kh strideH`,
-||| `wOut = poolOutDim w kw strideW`.
-|||
-||| Buffer slots:
-||| - `0`: `x`   (Borrow, `[h * w * c]` F32)
-||| - `1`: `out` (Unique, `[hOut * wOut * c]` F32)
 export
 pool2dGraph : (name : String) -> PoolKind ->
               (h, w, c, kh, kw, strideH, strideW : Nat) -> FnGraph
@@ -416,600 +289,65 @@ pool2dGraph name kind h w c kh kw strideH strideW =
   let hOut = poolOutDim h kh strideH
       wOut = poolOutDim w kw strideW
       rows = hOut * wOut
-      kTotal = kh * kw
-  in if rows > 0 && c > 0 && kTotal > 0 && modNatNZ c 4 ItIsSucc == 0
-       then
-         let nGroups = divNatNZ c 4 ItIsSucc
-             nTiles  = rows * nGroups
-         in buildGrid1DKernel name [(bufF32, Borrow), (bufF32, Unique)] nTiles $
-              \[pX, pOut], r1, tid => do
-                rV <- freshRgn
-                rRed <- freshRgn
-                pV <- blockParam i64T Borrow
-                kArg <- reductionIndex rRed
-                [cFour, cW, cC, cStrH, cStrW] <- rootDims [4, w, c, strideH, strideW]
-                (pos, cg) <- divModConst r1 tid nGroups
-                (oy, ox) <- divModConst r1 pos wOut
-                oyBase <- emitAlu AluMul i64T r1 [oy, cStrH]
-                oxBase <- emitAlu AluMul i64T r1 [ox, cStrW]
-                cBase <- emitAlu AluMul i64T r1 [cg, cFour]
-                ch <- emitAlu AluAdd i64T rV [cBase, pV.argId]
-                outIdx <- rowIndex rV tid cFour pV.argId
-                (ky, kx) <- divModConst rRed kArg.counter kw
-                iy <- emitAlu AluAdd i64T rRed [oyBase, ky]
-                ix <- emitAlu AluAdd i64T rRed [oxBase, kx]
-                yx <- rowIndex rRed iy cW ix
-                inIdx <- rowIndex rRed yx cC ch
-                (redStmts, rgnRed) <- poolWindow kind kTotal rV rRed kArg pX inIdx pOut outIdx
-                rVt <- emitUnitRet rV
-                rnV <- emitRange AxisUnroll r1 cFour rV
-                pure ([oyBase, oxBase, cBase, rnV],
-                      [MkRegionNode rV (Just r1) RgnRangeBody [pV] [] redStmts rVt, rgnRed])
-       else
-         buildGrid2DKernel name [(bufF32, Borrow), (bufF32, Unique)] rows c $
-           \[pX, pOut], r1, r2, pos, ch, ldC => do
-             outIdx <- rowIndex r2 pos ldC ch
-             if rows == 0 || c == 0 || kTotal == 0
-               then do
-                 z0 <- emitFloatBits TF32 f64PosZeroBits r2
-                 st <- emitStore r2 pOut outIdx z0
-                 pure ([], [st], [])
-               else do
-                 rRed <- freshRgn
-                 [cW, cC, cStrH, cStrW] <- rootDims [w, c, strideH, strideW]
-                 (oy, ox) <- divModConst r1 pos wOut
-                 oyBase <- emitAlu AluMul i64T r1 [oy, cStrH]
-                 oxBase <- emitAlu AluMul i64T r1 [ox, cStrW]
-                 kArg <- reductionIndex rRed
-                 (ky, kx) <- divModConst rRed kArg.counter kw
-                 iy <- emitAlu AluAdd i64T rRed [oyBase, ky]
-                 ix <- emitAlu AluAdd i64T rRed [oxBase, kx]
-                 yx <- rowIndex rRed iy cW ix
-                 inIdx <- rowIndex rRed yx cC ch
-                 (stmts, rgn) <- poolWindow kind kTotal r2 rRed kArg pX inIdx pOut outIdx
-                 pure ([oyBase, oxBase], stmts, [rgn])
+      kTot = kh * kw
+  in if rows == 0 || c == 0 || kTot == 0
+       then zeroGrid2D name [inBuf, outBuf] rows c (\[_, o] => o)
+       else grid2D name [inBuf, outBuf] rows c $ \[pX, pOut], r1, r2, pos, ch, ldC => do
+         [cW, cC, cSH, cSW] <- rootDims [w, c, strideH, strideW]
+         (oy, ox) <- divModConst r1 pos wOut
+         by <- emitAlu AluMul i64T r1 [oy, cSH]
+         bx <- emitAlu AluMul i64T r1 [ox, cSW]
+         rRed <- freshRgn
+         pK <- reductionIndex rRed
+         (ky, kx) <- divModConst rRed pK.counter kw
+         iy <- emitAlu AluAdd i64T rRed [by, ky]
+         ix <- emitAlu AluAdd i64T rRed [bx, kx]
+         val <- loadValue TF32 rRed pX !(rowIndex rRed !(rowIndex rRed iy cW ix) cC ch)
+         n <- extent kTot rootId
+         (acc, rgn) <- case kind of
+           PoolMax => emitReduce fpContractStrict AcMax {ok = ReduceFMax} r2 n !(floatValue TF32 f64NegInfBits r2) rRed pK [val.ref] val
+           PoolAvg => emitReduce fpContractStrict AcAdd {ok = ReduceFAdd} r2 n !(floatValue TF32 f64PosZeroBits r2) rRed pK [val.ref] val
+         outVal <- case kind of
+           PoolMax => pure acc.ref
+           PoolAvg => emitAlu AluFDiv TF32 r2 [acc.ref, !(emitFloatBits TF32 (natToF64Bits kTot) r2)]
+         st <- emitStore r2 pOut !(rowIndex r2 pos ldC ch) outVal
+         pure ([by, bx], [acc.ref, st], [rgn])
 
-||| Fused sub-pixel upsampling (depth-to-space / pixel-shuffle), bias addition,
-||| and optional channel concatenation with a skip tensor.
-|||
-||| Maps input `x : [h, w, sh * sw * cout]` and `bias : [cout]` (plus optional
-||| `skip : [h * sh, w * sw, cskip]` when `cskip > 0`) to
-||| `out : [h * sh, w * sw, cout + cskip]`:
-||| - `oy = iy * sh + dy`, `ox = ix * sw + dx`
-||| - for `ch < cout`: `x[((iy * w + ix) * (sh * sw) + (dy * sw + dx)) * cout + ch] + bias[ch]`
-||| - for `ch >= cout` (`cskip > 0`): `skip[(oy * (w * sw) + ox) * cskip + (ch - cout)]`
-|||
-||| Buffer slots:
-||| - When `cskip == 0`: `0: x`, `1: bias`, `2: out`
-||| - When `cskip > 0`:  `0: x`, `1: bias`, `2: skip`, `3: out`
 export
-pixelShuffleBiasConcatGraph : (name : String) ->
-                              (h, w, sh, sw, cout, cskip : Nat) -> FnGraph
+pixelShuffleBiasConcatGraph : (name : String) -> (h, w, sh, sw, cout, cskip : Nat) -> FnGraph
 pixelShuffleBiasConcatGraph name h w sh sw cout cskip =
-  let hOut = h * sh
-      wOut = w * sw
-      rows = hOut * wOut
-      cTotal = cout + cskip
-  in case cskip of
-       Z =>
-         if rows > 0 && cout > 0 && modNatNZ cout 4 ItIsSucc == 0
-           then
-             let nGroups = divNatNZ cout 4 ItIsSucc
-                 nTiles  = rows * nGroups
-             in buildGrid1DKernel name [(bufF32, Borrow), (bufF32, Borrow), (bufF32, Unique)] nTiles $
-                  \[pX, pBias, pOut], r1, tid => do
-                    rV <- freshRgn
-                    pV <- blockParam i64T Borrow
-                    [cFour, cW, cShSw, cSw, cCout] <- rootDims [4, w, sh * sw, sw, cout]
-                    (pos, cg) <- divModConst r1 tid nGroups
-                    (oy, ox) <- divModConst r1 pos wOut
-                    (iy, dy) <- divModConst r1 oy sh
-                    (ix, dx) <- divModConst r1 ox sw
-                    inPix <- rowIndex r1 iy cW ix
-                    subPix <- rowIndex r1 dy cSw dx
-                    slotBase <- rowIndex r1 inPix cShSw subPix
-                    cBase <- emitAlu AluMul i64T r1 [cg, cFour]
-                    xBase <- rowIndex r1 slotBase cCout cBase
-                    xIdx <- emitAlu AluAdd i64T rV [xBase, pV.argId]
-                    bIdx <- emitAlu AluAdd i64T rV [cBase, pV.argId]
-                    xv <- emitLoad TF32 rV pX xIdx
-                    bv <- emitLoad TF32 rV pBias bIdx
-                    val <- emitAlu AluFAdd TF32 rV [xv, bv]
-                    outIdx <- rowIndex rV tid cFour pV.argId
-                    st <- emitStore rV pOut outIdx val
-                    rVt <- emitUnitRet rV
-                    rnV <- emitRange AxisUnroll r1 cFour rV
-                    pure ([cBase, xBase, rnV], [MkRegionNode rV (Just r1) RgnRangeBody [pV] [] [xv, bv, st] rVt])
-           else
-             buildGrid2DKernel name [(bufF32, Borrow), (bufF32, Borrow), (bufF32, Unique)] rows cTotal $
-               \[pX, pBias, pOut], r1, r2, pos, ch, ldCols => do
-                 outIdx <- rowIndex r2 pos ldCols ch
-                 if rows == 0 || cout == 0
-                   then do
-                     z0 <- emitFloatBits TF32 f64PosZeroBits r2
-                     st <- emitStore r2 pOut outIdx z0
-                     pure ([], [st], [])
-                   else do
-                     [cW, cShSw, cSw, cCout] <- rootDims [w, sh * sw, sw, cout]
-                     (oy, ox) <- divModConst r1 pos wOut
-                     (iy, dy) <- divModConst r1 oy sh
-                     (ix, dx) <- divModConst r1 ox sw
-                     inPix <- rowIndex r1 iy cW ix
-                     subPix <- rowIndex r1 dy cSw dx
-                     slotBase <- rowIndex r1 inPix cShSw subPix
-                     xIdx <- rowIndex r2 slotBase cCout ch
-                     xv <- emitLoad TF32 r2 pX xIdx
-                     bv <- emitLoad TF32 r2 pBias ch
-                     val <- emitAlu AluFAdd TF32 r2 [xv, bv]
-                     st <- emitStore r2 pOut outIdx val
-                     pure ([slotBase], [xv, bv, st], [])
-       S _ =>
-         if rows > 0 && cout > 0 && modNatNZ cout 4 ItIsSucc == 0 && modNatNZ cskip 4 ItIsSucc == 0
-           then
-             let nGroups = divNatNZ cTotal 4 ItIsSucc
-                 nTiles  = rows * nGroups
-             in buildGrid1DKernel name [(bufF32, Borrow), (bufF32, Borrow), (bufF32, Borrow), (bufF32, Unique)] nTiles $
-                  \[pX, pBias, pSkip, pOut], r1, tid => do
-                    rV <- freshRgn
-                    pV <- blockParam i64T Borrow
-                    [cFour, cW, cShSw, cSw, cCout] <- rootDims [4, w, sh * sw, sw, cout]
-                    [cCoutBaseMax, cCskip, cZero] <- rootDims [minus cout 4, cskip, 0]
-                    (pos, cg) <- divModConst r1 tid nGroups
-                    (oy, ox) <- divModConst r1 pos wOut
-                    (iy, dy) <- divModConst r1 oy sh
-                    (ix, dx) <- divModConst r1 ox sw
-                    inPix <- rowIndex r1 iy cW ix
-                    subPix <- rowIndex r1 dy cSw dx
-                    slotBase <- rowIndex r1 inPix cShSw subPix
-                    cBase <- emitAlu AluMul i64T r1 [cg, cFour]
-                    isMain <- emitAlu AluSLt TBool r1 [cBase, cCout]
-                    safeCBase <- emitAlu AluMin i64T r1 [cBase, cCoutBaseMax]
-                    xBase <- rowIndex r1 slotBase cCout safeCBase
-                    chSub <- emitAlu AluSub i64T r1 [cBase, cCout]
-                    skipCBase <- emitAlu AluMax i64T r1 [cZero, chSub]
-                    skipBase <- rowIndex r1 pos cCskip skipCBase
-                    xIdx <- emitAlu AluAdd i64T rV [xBase, pV.argId]
-                    bIdx <- emitAlu AluAdd i64T rV [safeCBase, pV.argId]
-                    skipIdx <- emitAlu AluAdd i64T rV [skipBase, pV.argId]
-                    xv <- emitLoad TF32 rV pX xIdx
-                    bv <- emitLoad TF32 rV pBias bIdx
-                    mainVal <- emitAlu AluFAdd TF32 rV [xv, bv]
-                    sv <- emitLoad TF32 rV pSkip skipIdx
-                    val <- emitWhere TF32 rV isMain mainVal sv
-                    outIdx <- rowIndex rV tid cFour pV.argId
-                    st <- emitStore rV pOut outIdx val
-                    rVt <- emitUnitRet rV
-                    rnV <- emitRange AxisUnroll r1 cFour rV
-                    pure ([isMain, safeCBase, xBase, skipBase, rnV],
-                          [MkRegionNode rV (Just r1) RgnRangeBody [pV] [] [xv, bv, sv, st] rVt])
-           else
-             buildGrid2DKernel name [(bufF32, Borrow), (bufF32, Borrow), (bufF32, Borrow), (bufF32, Unique)] rows cTotal $
-               \[pX, pBias, pSkip, pOut], r1, r2, pos, ch, ldCols => do
-                 outIdx <- rowIndex r2 pos ldCols ch
-                 if rows == 0
-                   then do
-                     z0 <- emitFloatBits TF32 f64PosZeroBits r2
-                     st <- emitStore r2 pOut outIdx z0
-                     pure ([], [st], [])
-                   else if cout == 0
-                     then do
-                       cCskip <- rootNat cskip
-                       skipIdx <- rowIndex r2 pos cCskip ch
-                       sv <- emitLoad TF32 r2 pSkip skipIdx
-                       st <- emitStore r2 pOut outIdx sv
-                       pure ([], [sv, st], [])
-                     else do
-                       [cW, cShSw, cSw, cCout] <- rootDims [w, sh * sw, sw, cout]
-                       [cCoutMax, cCskip, cZero] <- rootDims [minus cout 1, cskip, 0]
-                       (oy, ox) <- divModConst r1 pos wOut
-                       (iy, dy) <- divModConst r1 oy sh
-                       (ix, dx) <- divModConst r1 ox sw
-                       inPix <- rowIndex r1 iy cW ix
-                       subPix <- rowIndex r1 dy cSw dx
-                       slotBase <- rowIndex r1 inPix cShSw subPix
-                       isMain <- emitAlu AluSLt TBool r2 [ch, cCout]
-                       safeCh <- emitAlu AluMin i64T r2 [ch, cCoutMax]
-                       xIdx <- rowIndex r2 slotBase cCout safeCh
-                       xv <- emitLoad TF32 r2 pX xIdx
-                       bv <- emitLoad TF32 r2 pBias safeCh
-                       mainVal <- emitAlu AluFAdd TF32 r2 [xv, bv]
-                       chSub <- emitAlu AluSub i64T r2 [ch, cCout]
-                       skipCh <- emitAlu AluMax i64T r2 [cZero, chSub]
-                       skipIdx <- rowIndex r2 pos cCskip skipCh
-                       sv <- emitLoad TF32 r2 pSkip skipIdx
-                       val <- emitWhere TF32 r2 isMain mainVal sv
-                       st <- emitStore r2 pOut outIdx val
-                       pure ([slotBase], [xv, bv, sv, st], [])
+  let outW = w * sw
+      rows = (h * sh) * outW
+      shSw = sh * sw
+  in emitSubPixelWithSkip name [inBuf, inBuf] rows cout cskip sh sw $ \r1, r2, [pX, pB], pos => do
+       (inPix, subPix) <- subPixelCoords r1 pos w outW sh sw
+       slotBase <- rowIndex r1 inPix !(rootNat shSw) subPix
+       cCout <- rootNat cout
+       pure ([slotBase], \ch => do
+         xv <- emitLoad TF32 r2 pX !(rowIndex r2 slotBase cCout ch)
+         bv <- emitLoad TF32 r2 pB ch
+         pure (!(emitAlu AluFAdd TF32 r2 [xv, bv]), [xv, bv], []))
 
-||| Fused 2D spatial crop, bias addition, and pointwise activation on NHWC
-||| `[h, w, c]` producing `[h - cropTop - cropBottom, w - cropLeft - cropRight, c]`.
-|||
-||| Buffer slots:
-||| - `0`: `x`    (Borrow, `[h * w * c]` F32)
-||| - `1`: `bias` (Borrow, `[c]` F32)
-||| - `2`: `out`  (Unique, `[hOut * wOut * c]` F32)
 export
 crop2dBiasActGraph : (name : String) ->
                      (h, w, c, cropTop, cropBottom, cropLeft, cropRight : Nat) ->
                      Activation -> FnGraph
 crop2dBiasActGraph name h w c cropTop cropBottom cropLeft cropRight act =
-  let hOut = minus h (cropTop + cropBottom)
-      wOut = minus w (cropLeft + cropRight)
-      rows = hOut * wOut
-  in buildGrid2DKernel name [(bufF32, Borrow), (bufF32, Borrow), (bufF32, Unique)] rows c $
-       \[pX, pBias, pOut], r1, r2, pos, ch, ldC => do
-         outIdx <- rowIndex r2 pos ldC ch
-         if rows == 0 || c == 0
-           then do
-             z0 <- emitFloatBits TF32 f64PosZeroBits r2
-             st <- emitStore r2 pOut outIdx z0
-             pure ([], [st], [])
-           else do
-             [cW, cC, cTop, cLeft] <- rootDims [w, c, cropTop, cropLeft]
-             (oy, ox) <- divModConst r1 pos wOut
-             iy <- emitAlu AluAdd i64T r1 [oy, cTop]
-             ix <- emitAlu AluAdd i64T r1 [ox, cLeft]
-             yx <- rowIndex r1 iy cW ix
-             inIdx <- rowIndex r2 yx cC ch
-             xv <- emitLoad TF32 r2 pX inIdx
-             bv <- emitLoad TF32 r2 pBias ch
-             s <- emitAlu AluFAdd TF32 r2 [xv, bv]
-             v <- applyActivation act r2 s
-             st <- emitStore r2 pOut outIdx v
-             pure ([yx], [xv, bv, st], [])
+  let hOut : Nat = cropDim h cropTop cropBottom
+      wOut : Nat = cropDim w cropLeft cropRight
+      rows : Nat = hOut * wOut
+  in if rows == 0 || c == 0
+       then zeroGrid2D name [inBuf, inBuf, outBuf] rows c (\[_, _, o] => o)
+       else grid2D name [inBuf, inBuf, outBuf] rows c $
+         \[pX, pB, pOut], r1, r2, pos, ch, ldC => do
+           [cW, cC, cTop, cLeft] <- rootDims [w, c, cropTop, cropLeft]
+           (oy, ox) <- divModConst r1 pos wOut
+           inPos <- rowIndex r1 !(emitAlu AluAdd i64T r1 [oy, cTop]) cW !(emitAlu AluAdd i64T r1 [ox, cLeft])
+           xv <- emitLoad TF32 r2 pX !(rowIndex r2 inPos cC ch)
+           bv <- emitLoad TF32 r2 pB ch
+           st <- emitStore r2 pOut !(rowIndex r2 pos ldC ch) !(applyAct act r2 !(emitAlu AluFAdd TF32 r2 [xv, bv]))
+           pure ([inPos], [xv, bv, st], [])
 
-------------------------------------------------------------------------------
--- Register-Tiled Direct 2D Convolution + Bias + Activation (+ Optional Crop)
-------------------------------------------------------------------------------
-
--- Load `uStep` contiguous input floats at `(pixBase + ciBase) + u` with
--- NaN-safe branchless zero-padding (`select(0.0f, x[...], inBounds)`),
--- anchoring each masked value immediately so raw loads do not stay live.
-loadMaskedInVec : RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> UOpId ->
-                  List Nat -> BuildM (List UOpId, List UOpId)
-loadMaskedInVec r pX pixBase ciBase inBounds z0 us = do
-  tapBase <- emitAlu AluAdd i64T r [pixBase, ciBase]
-  (lds, vals) <- go tapBase us
-  pure (tapBase :: lds, vals)
-  where
-    go : UOpId -> List Nat -> BuildM (List UOpId, List UOpId)
-    go _ [] = pure ([], [])
-    go base (u :: rem) = do
-      cU <- rootNat u
-      xIdx <- emitAlu AluAdd i64T r [base, cU]
-      raw <- emitLoad TF32 r pX xIdx
-      val <- emitWhere TF32 r inBounds raw z0
-      (restLds, restVals) <- go base rem
-      pure (raw :: val :: restLds, val :: restVals)
-
--- Update `tc` register-promoted local accumulators for one `(xVal, rowOff)` step
--- using a single shared weight base pointer `wBaseCg + (rowOff + t)` so the
--- backend emits base+immediate contiguous vector weight loads with zero inner multiplies.
-accumRowTC : RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> Nat ->
-             List Nat -> BuildM (List UOpId)
-accumRowTC _ _ _ _ _ _ [] = pure []
-accumRowTC r pW sAcc xVal wBaseCg rowOff (t :: ts) = do
-  [cT, cOff] <- rootDims [t, rowOff + t]
-  wIdx <- emitAlu AluAdd i64T r [wBaseCg, cOff]
-  wv <- emitLoad TF32 r pW wIdx
-  a0 <- emitLoad TF32 r sAcc cT
-  prod <- emitAlu AluFMul TF32 r [xVal, wv]
-  a1 <- emitAlu AluFAdd TF32 r [a0, prod]
-  st <- emitStore r sAcc cT a1
-  rest <- accumRowTC r pW sAcc xVal wBaseCg rowOff ts
-  pure (wv :: a0 :: st :: rest)
-
--- Update `tc` register-promoted local accumulators across all `(xVal, u)` pairs (`TW = 1`).
-accumChannelsTC : RegionId -> UOpId -> UOpId -> UOpId -> Nat ->
-                  List (UOpId, Nat) -> List Nat -> BuildM (List UOpId)
-accumChannelsTC _ _ _ _ _ [] _ = pure []
-accumChannelsTC r pW sAcc wBaseCg rowStride ((xVal, u) :: rest) ts = do
-  here <- accumRowTC r pW sAcc xVal wBaseCg (u * rowStride) ts
-  more <- accumChannelsTC r pW sAcc wBaseCg rowStride rest ts
-  pure (here ++ more)
-
--- Update `2 * cout` register-promoted local accumulators for one `(xL, xR, rowOff)` step
--- using a single shared weight base pointer `wBaseCg + (rowOff + co)` so every loaded
--- weight uses a compile-time constant offset and is shared across 2 adjacent pixels.
-accumRowTW2 : RegionId -> UOpId -> UOpId -> Nat -> UOpId -> UOpId -> UOpId -> Nat ->
-              List Nat -> BuildM (List UOpId)
-accumRowTW2 _ _ _ _ _ _ _ _ [] = pure []
-accumRowTW2 r pW sAcc cout xL xR wBaseCg rowOff (co :: cos) = do
-  [c0, c1, cOff] <- rootDims [co, cout + co, rowOff + co]
-  wIdx <- emitAlu AluAdd i64T r [wBaseCg, cOff]
-  wv <- emitLoad TF32 r pW wIdx
-  a0 <- emitLoad TF32 r sAcc c0
-  prodL <- emitAlu AluFMul TF32 r [xL, wv]
-  a0' <- emitAlu AluFAdd TF32 r [a0, prodL]
-  st0 <- emitStore r sAcc c0 a0'
-  a1 <- emitLoad TF32 r sAcc c1
-  prodR <- emitAlu AluFMul TF32 r [xR, wv]
-  a1' <- emitAlu AluFAdd TF32 r [a1, prodR]
-  st1 <- emitStore r sAcc c1 a1'
-  rest <- accumRowTW2 r pW sAcc cout xL xR wBaseCg rowOff cos
-  pure (wv :: a0 :: st0 :: a1 :: st1 :: rest)
-
--- Update `2 * cout` register-promoted local accumulators across all `(xL, xR, rowOff)` triples.
-accumChannelsTW2 : RegionId -> UOpId -> UOpId -> Nat -> UOpId ->
-                   List (UOpId, UOpId, Nat) -> List Nat -> BuildM (List UOpId)
-accumChannelsTW2 _ _ _ _ _ [] _ = pure []
-accumChannelsTW2 r pW sAcc cout wBaseCg ((xL, xR, rowOff) :: rest) cos = do
-  here <- accumRowTW2 r pW sAcc cout xL xR wBaseCg rowOff cos
-  more <- accumChannelsTW2 r pW sAcc cout wBaseCg rest cos
-  pure (here ++ more)
-
--- The seed, product and bias are three separate roundings. Bias is added
--- only after the complete ordered fold, including for paired pixels.
-clearChannels : RegionId -> UOpId -> List Nat -> BuildM (List UOpId)
-clearChannels r acc lanes = do
-  z <- emitFloatBits TF32 f64PosZeroBits r
-  for lanes $ \t => do
-    ix <- rootNat t
-    emitStore r acc ix z
-
-finishChannels : RegionId -> UOpId -> UOpId -> UOpId -> List Nat -> List Nat ->
-                 BuildM (List UOpId)
-finishChannels r acc bias base pixels channels = map concat $ for channels $ \t => do
-  lane <- rootNat t
-  ix <- emitAlu AluAdd i64T r [base, lane]
-  b <- emitLoad TF32 r bias ix
-  stores <- for pixels $ \pixel => do
-    dst <- rootNat (pixel + t)
-    dot <- emitLoad TF32 r acc dst
-    out <- emitAlu AluFAdd TF32 r [dot, b]
-    st <- emitStore r acc dst out
-    pure [dot, st]
-  pure (b :: concat stores)
-
--- The paired tile uses a flattened spatial loop, the general tile two
--- nested loops. Once the tap is selected their padded coordinates agree.
-verticalTap : RegionId -> (cy, ky, cStrH, cPadH, cZero, cH, cHMax, cW : UOpId) ->
-              BuildM (UOpId, UOpId)
-verticalTap r cy ky cStrH cPadH cZero cH cHMax cW = do
-  iyRaw <- rowIndex r cy cStrH ky
-  iy <- emitAlu AluSub i64T r [iyRaw, cPadH]
-  yGe0 <- emitAlu AluSLe TBool r [cZero, iy]
-  yLtH <- emitAlu AluSLt TBool r [iy, cH]
-  yOk <- emitBoolAnd r yGe0 yLtH
-  iyCap <- emitAlu AluMin i64T r [iy, cHMax]
-  safeY <- emitAlu AluMax i64T r [cZero, iyCap]
-  rowBase <- emitAlu AluMul i64T r [safeY, cW]
-  pure (yOk, rowBase)
-
-horizontalTap : RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> UOpId ->
-                UOpId -> UOpId -> UOpId -> BuildM (UOpId, UOpId)
-horizontalTap r ox yOk rowBase cW cWMax cCin cZero cPadW = do
-  ix <- emitAlu AluSub i64T r [ox, cPadW]
-  xGe0 <- emitAlu AluSLe TBool r [cZero, ix]
-  xLtW <- emitAlu AluSLt TBool r [ix, cW]
-  xOk <- emitBoolAnd r xGe0 xLtW
-  ok <- emitBoolAnd r yOk xOk
-  ixCap <- emitAlu AluMin i64T r [ix, cWMax]
-  safeX <- emitAlu AluMax i64T r [cZero, ixCap]
-  yx <- emitAlu AluAdd i64T r [rowBase, safeX]
-  pixBase <- emitAlu AluMul i64T r [yx, cCin]
-  pure (ok, pixBase)
-
-channelGroups : Nat -> (Nat, Nat)
-channelGroups cin = if modNatNZ cin 4 ItIsSucc == 0
-                      then (4, divNatNZ cin 4 ItIsSucc) else (1, cin)
-
-channelBases : RegionId -> (group, step, stride, base : UOpId) -> BuildM (UOpId, UOpId)
-channelBases r group step stride base = do
-  ciBase <- emitAlu AluMul i64T r [group, step]
-  wCgOff <- emitAlu AluMul i64T r [group, stride]
-  wBaseCg <- emitAlu AluAdd i64T r [base, wCgOff]
-  pure (ciBase, wBaseCg)
-
--- TW = 2 horizontal pixel tiling + full `cout` channel tiling (`1 < cout <= 16`).
-directConv2dTW2 : (name : String) ->
-                  (h, w, cin, cout, kh, kw, padH, padW, strideH : Nat) ->
-                  (hOut, wOut, cropTop, cropLeft : Nat) ->
-                  Activation -> FnGraph
-directConv2dTW2 name h w cin cout kh kw padH padW strideH hOut wOut cropTop cropLeft act =
-  let wTiles  = divNatNZ wOut 2 ItIsSucc
-      nTiles  = hOut * wTiles
-      outSpan = 2 * cout
-      (uStep, cGroups) = channelGroups cin
-      us      = natList uStep
-      cos     = natList cout
-  in buildGrid1DKernel name [(bufF32, Borrow), (bufF32, Borrow), (bufF32, Borrow), (bufF32, Unique)] nTiles $
-       \[pX, pW, pBias, pOut], r1, tid => do
-         rStore <- freshRgn
-         rKy <- freshRgn
-         rCg <- freshRgn
-         pT <- blockParam i64T Borrow
-         pKy <- blockParam i64T Borrow
-         pCg <- blockParam i64T Borrow
-         [cOutSpan, cH, cW, cCin, cKh] <- rootDims [outSpan, h, w, cin, kh * kw]
-         [cWKyStride, cWCgStride] <- rootDims [cin * cout, uStep * cout]
-         [cHMax, cWMax, cZero, cTwo] <- rootDims [minus h 1, minus w 1, 0, 2]
-         [cUStep, cCGroups] <- rootDims [uStep, cGroups]
-         [cPadH, cPadW, cStrH, cCropTop, cCropLeft] <- rootDims [padH, padW, strideH, cropTop, cropLeft]
-         -- Allocate register-promoted local accumulators `sAcc[2 * cout]`.
-         sAcc <- emitAllocLocal TF32 r1 cOutSpan
-         -- Construct the trailing output store range BEFORE the compute loops in `fg.nodes`
-         -- so `MapElement1D` output-partition verification selects `(tid, t)` directly,
-         -- while scheduling `rnStore` LAST in `r1.stmts` execution order.
-         accFinal <- emitLoad TF32 rStore sAcc pT.argId
-         outVal <- applyActivation act rStore accFinal
-         outIdx <- rowIndex rStore tid cOutSpan pT.argId
-         stOut <- emitStore rStore pOut outIdx outVal
-         rStoreT <- emitUnitRet rStore
-         rnStore <- emitRange AxisUnroll r1 cOutSpan rStore
-         seeds <- clearChannels r1 sAcc (natList outSpan)
-         -- Pixel coordinates anchored once per thread.
-         (oy, oxTile) <- divModConst r1 tid wTiles
-         cy <- emitAlu AluAdd i64T r1 [oy, cCropTop]
-         oxPair <- emitAlu AluMul i64T r1 [oxTile, cTwo]
-         ox0 <- emitAlu AluAdd i64T r1 [oxPair, cCropLeft]
-         -- Flatten the taps in row-major order. The channel loop must be
-         -- inside both spatial axes, even when two pixels share one weight.
-         (ky, kx) <- divModConst rKy pKy.argId kw
-         (yOk, rowBase) <- verticalTap rKy cy ky cStrH cPadH cZero cH cHMax cW
-         wBaseKy <- emitAlu AluMul i64T rKy [pKy.argId, cWKyStride]
-         one <- rootNat 1
-         left <- emitAlu AluAdd i64T rKy [ox0, kx]
-         right <- emitAlu AluAdd i64T rKy [left, one]
-         (okL, baseL) <- horizontalTap rKy left yOk rowBase cW cWMax cCin cZero cPadW
-         (okR, baseR) <- horizontalTap rKy right yOk rowBase cW cWMax cCin cZero cPadW
-         -- Input-channel loop `cg = 0 .. cGroups - 1` (unrolled by `uStep`) with a
-         -- single shared weight base pointer `wBaseCg` + compile-time constant offsets.
-         (ciBase, wBaseCg) <- channelBases rCg pCg.argId cUStep cWCgStride wBaseKy
-         z0 <- emitFloatBits TF32 f64PosZeroBits rCg
-         (loadsL, xs) <- loadMaskedInVec rCg pX baseL ciBase okL z0 us
-         (loadsR, ys) <- loadMaskedInVec rCg pX baseR ciBase okR z0 us
-         let triples = zipWith3 (\x,y,u => (x,y,u * cout)) xs ys us
-         macStmts <- accumChannelsTW2 rCg pW sAcc cout wBaseCg triples cos
-         rCgT <- emitUnitRet rCg
-         rnCg <- emitRange AxisLoop rKy cCGroups rCg
-         rKyT <- emitUnitRet rKy
-         rnKy <- emitRange AxisUnroll r1 cKh rKy
-         bias <- finishChannels r1 sAcc pBias cZero [0,cout] cos
-         pure (sAcc :: seeds ++ [cy, ox0, rnKy] ++ bias ++ [rnStore],
-               [ MkRegionNode rStore (Just r1) RgnRangeBody [pT] [] [accFinal, stOut] rStoreT
-               , MkRegionNode rKy (Just r1) RgnRangeBody [pKy] [] [wBaseKy,okL,baseL,okR,baseR,rnCg] rKyT
-               , MkRegionNode rCg (Just rKy) RgnRangeBody [pCg] [] (ciBase :: wBaseCg :: loadsL ++ loadsR ++ macStmts) rCgT
-               ])
-
--- General `TC`-channel register-tiled direct Conv2D (`TC in {16, 8, 4, 1}`).
-directConv2dTC : (name : String) ->
-                 (h, w, cin, cout, kh, kw, padH, padW, strideH, strideW : Nat) ->
-                 (hOut, wOut, cropTop, cropLeft, tc : Nat) ->
-                 Activation -> FnGraph
-directConv2dTC name h w cin cout kh kw padH padW strideH strideW hOut wOut cropTop cropLeft tc act =
-  let outRows  = hOut * wOut
-      nCGroups = case tc of
-                   Z   => 1
-                   S m => divNatNZ cout (S m) ItIsSucc
-      nTiles   = outRows * nCGroups
-      (uStep, cGroups) = channelGroups cin
-      us       = natList uStep
-      ts       = natList tc
-      noPad1x1 = kh == 1 && kw == 1 && padH == 0 && padW == 0
-  in buildGrid1DKernel name [(bufF32, Borrow), (bufF32, Borrow), (bufF32, Borrow), (bufF32, Unique)] nTiles $
-       \[pX, pW, pBias, pOut], r1, tid => do
-         [cTc, cH, cW, cCin, cKh, cKw] <- rootDims [tc, h, w, cin, kh, kw]
-         [cWKyStride, cWKxStride, cWCgStride] <- rootDims [kw * cin * cout, cin * cout, uStep * cout]
-         [cHMax, cWMax, cZero] <- rootDims [minus h 1, minus w 1, 0]
-         [cUStep, cCGroups] <- rootDims [uStep, cGroups]
-         [cPadH, cPadW, cStrH, cStrW] <- rootDims [padH, padW, strideH, strideW]
-         [cCropTop, cCropLeft] <- rootDims [cropTop, cropLeft]
-         -- Allocate register-promoted local accumulators `sAcc[tc]`.
-         sAcc <- emitAllocLocal TF32 r1 cTc
-         -- When `tc > 1`, allocate `rnStore` FIRST among depth-1 ranges so `MapElement1D`
-         -- output-partition verification matches `(tid, t)`, while running it LAST in `r1`.
-         (storeStmts, storeRgns) <-
-           if tc == 1
-             then pure (the (List UOpId) [], the (List RegionNode) [])
-             else do
-               rStore <- freshRgn
-               pT <- blockParam i64T Borrow
-               accFinal <- emitLoad TF32 rStore sAcc pT.argId
-               outVal <- applyActivation act rStore accFinal
-               outIdx <- rowIndex rStore tid cTc pT.argId
-               stOut <- emitStore rStore pOut outIdx outVal
-               rStoreT <- emitUnitRet rStore
-               rnStore <- emitRange AxisUnroll r1 cTc rStore
-               pure (the (List UOpId) [rnStore], the (List RegionNode) [MkRegionNode rStore (Just r1) RgnRangeBody [pT] [] [accFinal, stOut] rStoreT])
-         -- Thread coordinates anchored once per thread.
-         (pos, cgOut) <- divModConst r1 tid nCGroups
-         (oy, ox) <- divModConst r1 pos wOut
-         cy <- emitAlu AluAdd i64T r1 [oy, cCropTop]
-         cx <- emitAlu AluAdd i64T r1 [ox, cCropLeft]
-         cBase <- emitAlu AluMul i64T r1 [cgOut, cTc]
-         seeds <- clearChannels r1 sAcc ts
-         -- An empty dot still adds the bias to its positive-zero seed.
-         (compStmts, compRgns) <-
-           if cin == 0 then pure (the (List UOpId) [], the (List RegionNode) [])
-           else if noPad1x1
-             then do
-               rCg <- freshRgn
-               pCg <- blockParam i64T Borrow
-               iy <- emitAlu AluMul i64T r1 [cy, cStrH]
-               ix <- emitAlu AluMul i64T r1 [cx, cStrW]
-               iyCap <- emitAlu AluMin i64T r1 [iy, cHMax]
-               safeY <- emitAlu AluMax i64T r1 [cZero, iyCap]
-               ixCap <- emitAlu AluMin i64T r1 [ix, cWMax]
-               safeX <- emitAlu AluMax i64T r1 [cZero, ixCap]
-               yx <- rowIndex r1 safeY cW safeX
-               pixBase <- emitAlu AluMul i64T r1 [yx, cCin]
-               (ciBase, wBaseCg) <- channelBases rCg pCg.argId cUStep cWCgStride cBase
-               bTrue <- emitBool True rCg
-               z0 <- emitFloatBits TF32 f64PosZeroBits rCg
-               (xLds, xVals) <- loadMaskedInVec rCg pX pixBase ciBase bTrue z0 us
-               macStmts <- accumChannelsTC rCg pW sAcc wBaseCg cout (zip xVals us) ts
-               rCgT <- emitUnitRet rCg
-               rnCg <- emitRange AxisLoop r1 cCGroups rCg
-               pure (the (List UOpId) [pixBase, rnCg], the (List RegionNode) [MkRegionNode rCg (Just r1) RgnRangeBody [pCg] [] (ciBase :: wBaseCg :: xLds ++ macStmts) rCgT])
-             else do
-               rKy <- freshRgn
-               rKx <- freshRgn
-               rCg <- freshRgn
-               pKy <- blockParam i64T Borrow
-               pKx <- blockParam i64T Borrow
-               pCg <- blockParam i64T Borrow
-               (yOk, rowBase) <- verticalTap rKy cy pKy.argId cStrH cPadH cZero cH cHMax cW
-               wKyOff <- emitAlu AluMul i64T rKy [pKy.argId, cWKyStride]
-               wBaseKy <- emitAlu AluAdd i64T rKy [cBase, wKyOff]
-               ixRaw <- rowIndex rKx cx cStrW pKx.argId
-               (inBounds, pixBase) <- horizontalTap rKx ixRaw yOk rowBase cW cWMax cCin cZero cPadW
-               wKxOff <- emitAlu AluMul i64T rKx [pKx.argId, cWKxStride]
-               wBaseKx <- emitAlu AluAdd i64T rKx [wBaseKy, wKxOff]
-               (ciBase, wBaseCg) <- channelBases rCg pCg.argId cUStep cWCgStride wBaseKx
-               z0 <- emitFloatBits TF32 f64PosZeroBits rCg
-               -- A wholly padded image has no safe address to clamp to.
-               -- Every tap still multiplies its weight by positive zero.
-               (xLds, xVals) <- if h == 0 || w == 0
-                                   then pure (the (List UOpId) [], map (const z0) us)
-                                   else loadMaskedInVec rCg pX pixBase ciBase inBounds z0 us
-               macStmts <- accumChannelsTC rCg pW sAcc wBaseCg cout (zip xVals us) ts
-               rCgT <- emitUnitRet rCg
-               rnCg <- emitRange AxisLoop rKx cCGroups rCg
-               rKxT <- emitUnitRet rKx
-               rnKx <- emitRange AxisUnroll rKy cKw rKx
-               rKyT <- emitUnitRet rKy
-               rnKy <- emitRange AxisUnroll r1 cKh rKy
-               pure (the (List UOpId) [rnKy],
-                     the (List RegionNode)
-                       [ MkRegionNode rKy (Just r1) RgnRangeBody [pKy] [] [yOk, rowBase, wBaseKy, rnKx] rKyT
-                       , MkRegionNode rKx (Just rKy) RgnRangeBody [pKx] [] [inBounds, pixBase, wBaseKx, rnCg] rKxT
-                       , MkRegionNode rCg (Just rKx) RgnRangeBody [pCg] [] (ciBase :: wBaseCg :: xLds ++ macStmts) rCgT
-                       ])
-         -- Scalar `tc == 1` stores directly to `pOut[tid]`.
-         finalStoreStmts <-
-           if tc == 1
-             then do
-               acc0 <- emitLoad TF32 r1 sAcc cZero
-               outVal <- applyActivation act r1 acc0
-               stOut <- emitStore r1 pOut tid outVal
-               pure (the (List UOpId) [acc0, stOut])
-             else pure storeStmts
-         bias <- finishChannels r1 sAcc pBias cBase [0] ts
-         pure (sAcc :: cBase :: cy :: cx :: seeds ++ compStmts ++ bias ++ finalStoreStmts,
-               storeRgns ++ compRgns)
-
-chooseDirectChannelTile : (cout : Nat) -> Nat
-chooseDirectChannelTile cout =
-  if modNatNZ cout 8 ItIsSucc == 0 then 8
-  else if modNatNZ cout 4 ItIsSucc == 0 then 4
-  else 1
-
-||| Fused register-tiled direct 2D NHWC convolution, spatial crop, bias
-||| addition, and pointwise activation in a single verified GPU kernel with
-||| ZERO `im2col` scratch workspace.
-|||
-||| Computes the exact same result as:
-||| 1. `im2col2dGraph h w cin kh kw padH padW strideH strideW`
-||| 2. matrix multiply against `weight : [kh * kw * cin, cout]`
-||| 3. `crop2dBiasActGraph hConv wConv cout cropTop cropBottom cropLeft cropRight act`
-||| while computing ONLY the cropped `[hOut, wOut, cout]` output pixels.
-|||
-||| Buffer slots:
-||| - `0`: `x`      (Borrow, `[h * w * cin]` F32)
-||| - `1`: `weight` (Borrow, `[kh * kw * cin * cout]` F32)
-||| - `2`: `bias`   (Borrow, `[cout]` F32)
-||| - `3`: `out`    (Unique, `[hOut * wOut * cout]` F32)
 export
 directConv2dCropBiasActGraph :
   (name : String) ->
@@ -1017,34 +355,36 @@ directConv2dCropBiasActGraph :
   (cropTop, cropBottom, cropLeft, cropRight : Nat) ->
   Activation -> FnGraph
 directConv2dCropBiasActGraph name h w cin cout kh kw padH padW strideH strideW cropTop cropBottom cropLeft cropRight act =
-  let hConv   = im2colOutDim h kh padH strideH
-      wConv   = im2colOutDim w kw padW strideW
-      hOut    = minus hConv (cropTop + cropBottom)
-      wOut    = minus wConv (cropLeft + cropRight)
-      outRows = hOut * wOut
-  in if outRows == 0 || cout == 0
-       then
-         buildGrid2DKernel name [(bufF32, Borrow), (bufF32, Borrow), (bufF32, Borrow), (bufF32, Unique)] outRows cout $
-           \[_, _, _, pOut], _, r2, r, c, ldCols => do
-             outIdx <- rowIndex r2 r ldCols c
-             z0 <- emitFloatBits TF32 f64PosZeroBits r2
-             st <- emitStore r2 pOut outIdx z0
-             pure ([], [st], [])
-       else if h > 0 && w > 0 && cin > 0 && strideW == 1 && kh <= 3 && kw <= 3 &&
-               cout > 1 && cout <= 16 && cin <= 64 && modNatNZ wOut 2 ItIsSucc == 0
-         then directConv2dTW2 name h w cin cout kh kw padH padW strideH hOut wOut cropTop cropLeft act
-         else directConv2dTC name h w cin cout kh kw padH padW strideH strideW hOut wOut cropTop cropLeft
-                             (chooseDirectChannelTile cout) act
+  let hConv : Nat = im2colOutDim h kh padH strideH
+      wConv : Nat = im2colOutDim w kw padW strideW
+      hOut  : Nat = cropDim hConv cropTop cropBottom
+      wOut  : Nat = cropDim wConv cropLeft cropRight
+      rows  : Nat = hOut * wOut
+      kTot  : Nat = kh * kw * cin
+  in if rows == 0 || cout == 0 || kTot == 0 || h == 0 || w == 0 || cin == 0
+       then zeroGrid2D name [inBuf, inBuf, inBuf, outBuf] rows cout (\[_, _, _, o] => o)
+       else grid2D name [inBuf, inBuf, inBuf, outBuf] rows cout $
+         \[pX, pW, pB, pOut], r1, r2, pos, oc, ldC => do
+           [cW, cCin, cCout] <- rootDims [w, cin, cout]
+           (oy, ox) <- divModConst r1 pos wOut
+           rRed <- freshRgn
+           pK <- reductionIndex rRed
+           (spatial, ic) <- divModConst rRed pK.counter cin
+           (ky, kx) <- divModConst rRed spatial kw
+           (okY, iy) <- checkedCoord rRed h padH strideH cropTop oy ky
+           (okX, ix) <- checkedCoord rRed w padW strideW cropLeft ox kx
+           ok <- emitBoolAnd rRed okY okX
+           (rawV, xv) <- loadPadded rRed ok pX !(rowIndex rRed !(rowIndex rRed iy cW ix) cCin ic)
+           wv <- emitLoad TF32 rRed pW !(rowIndex rRed pK.counter cCout oc)
+           prod <- aluValue AluFMul TF32 rRed [xv, wv]
+           n <- extent kTot rootId
+           seed <- floatValue TF32 f64PosZeroBits r2
+           (acc, rgn) <- emitReduce fpContractStrict AcAdd {ok = ReduceFAdd} r2 n seed rRed pK [rawV, wv] prod
+           bv <- emitLoad TF32 r2 pB oc
+           val <- applyAct act r2 !(emitAlu AluFAdd TF32 r2 [acc.ref, bv])
+           st <- emitStore r2 pOut !(rowIndex r2 pos ldC oc) val
+           pure ([], [bv, acc.ref, st], [rgn])
 
-||| Fused register-tiled direct 2D NHWC convolution, bias addition, and
-||| pointwise activation in a single verified GPU kernel with ZERO `im2col`
-||| scratch workspace.
-|||
-||| Buffer slots:
-||| - `0`: `x`      (Borrow, `[h * w * cin]` F32)
-||| - `1`: `weight` (Borrow, `[kh * kw * cin * cout]` F32)
-||| - `2`: `bias`   (Borrow, `[cout]` F32)
-||| - `3`: `out`    (Unique, `[hOut * wOut * cout]` F32)
 export
 directConv2dBiasActGraph :
   (name : String) ->
@@ -1053,174 +393,22 @@ directConv2dBiasActGraph :
 directConv2dBiasActGraph name h w cin cout kh kw padH padW strideH strideW act =
   directConv2dCropBiasActGraph name h w cin cout kh kw padH padW strideH strideW 0 0 0 0 act
 
-------------------------------------------------------------------------------
--- Fused Direct Transposed 2D Convolution (Kernel = Stride) + Bias + Concat
-------------------------------------------------------------------------------
-
--- Copy `cskip` skip channels from `pSkip[skipBase + c]` into `sAcc[cout + c]`.
-copySkipToAcc : RegionId -> UOpId -> UOpId -> UOpId -> Nat -> List Nat -> BuildM (List UOpId)
-copySkipToAcc _ _ _ _ _ [] = pure []
-copySkipToAcc r pSkip sAcc skipBase cout (c :: cs) = do
-  [cC, cDst] <- rootDims [c, cout + c]
-  sIdx <- emitAlu AluAdd i64T r [skipBase, cC]
-  sv <- emitLoad TF32 r pSkip sIdx
-  st <- emitStore r sAcc cDst sv
-  rest <- copySkipToAcc r pSkip sAcc skipBase cout cs
-  pure (sv :: st :: rest)
-
-projectChannel : (r, body : RegionId) -> Operand (TInt W64 Signed) ->
-                 (input, weights, bias, base, offset, stride, ch : UOpId) ->
-                 BuildM (UOpId, UOpId, RegionNode)
-projectChannel r body cin input weights bias base offset stride ch = do
-  seed <- floatValue TF32 f64PosZeroBits r
-  bv <- emitLoad TF32 r bias ch
-  k <- reductionIndex body
-  xi <- emitAlu AluAdd i64T body [base, k.counter]
-  x <- emitLoad TF32 body input xi
-  wc <- emitAlu AluAdd i64T body [offset, ch]
-  wi <- rowIndex body k.counter stride wc
-  w <- emitLoad TF32 body weights wi
-  item <- aluValue AluFMul TF32 body [x, w]
-  (sum, region) <- emitReduce fpContractStrict AcAdd r cin seed body k [x,w] item
-  pure (bv, sum.ref, region)
-
-||| Fused stride-`(sh, sw)` kernel-`(sh, sw)` transposed 2D convolution, bias
-||| addition, and optional channel concatenation with a skip tensor in a single
-||| verified GPU kernel with ZERO intermediate pre-shuffle scratch workspace.
-|||
-||| Computes the exact same result as:
-||| 1. `denseProduct [h*w, cin] x [cin, sh * sw * cout] -> [h*w, sh * sw * cout]`
-||| 2. `pixelShuffleBiasConcatGraph h w sh sw cout cskip`
-|||
-||| Buffer slots:
-||| - When `cskip == 0`: `0: x`, `1: weight`, `2: bias`, `3: out`
-||| - When `cskip > 0`:  `0: x`, `1: weight`, `2: bias`, `3: skip`, `4: out`
 export
 directConvTranspose2dBiasConcatGraph :
   (name : String) -> (h, w, sh, sw, cin, cout, cskip : Nat) -> FnGraph
 directConvTranspose2dBiasConcatGraph name h w sh sw cin cout cskip =
-  let hOut   = h * sh
-      wOut   = w * sw
-      rows   = hOut * wOut
-      colsS  = sh * sw * cout
-      cTotal = cout + cskip
-      tiled = rows > 0 && cin > 0 && cout > 0 && cTotal <= 32
-      offsets : RegionId -> (pos, cW, cSw, cCin, cCout : UOpId) -> BuildM (UOpId, UOpId)
-      offsets r pos cW cSw cCin cCout = do
-        (oy, ox) <- divModConst r pos wOut
-        (iy, dy) <- divModConst r oy sh
-        (ix, dx) <- divModConst r ox sw
-        inPix <- rowIndex r iy cW ix
-        inBase <- emitAlu AluMul i64T r [inPix, cCin]
-        subPix <- rowIndex r dy cSw dx
-        subOff <- emitAlu AluMul i64T r [subPix, cCout]
-        pure (inBase, subOff)
-      -- Only the register tile enumerates channels. General grids carry
-      -- their extents directly, even when one dimension is empty.
-      tile : (pX, pW, pBias, pOut : UOpId) -> Maybe UOpId -> RegionId -> UOpId ->
-             BuildM (List UOpId, List RegionNode)
-      tile pX pW pBias pOut skip r1 tid = do
-        let (uStep, cGroups) = channelGroups cin
-            us = natList uStep
-            cos = natList cout
-        rStore <- freshRgn
-        rCg <- freshRgn
-        pT <- blockParam i64T Borrow
-        pCg <- blockParam i64T Borrow
-        [cW, cSw, cCin, cCout] <- rootDims [w, sw, cin, cout]
-        (width, extra) <- case skip of
-          Nothing => pure (cCout, the (Maybe (UOpId, UOpId)) Nothing)
-          Just buf => do
-            [nSkip, channels] <- rootDims [cskip, cTotal]
-            pure (channels, Just (buf, nSkip))
-        [_, cWCgStride, cZero, cUStep, cCGroups] <- rootDims [colsS, uStep * colsS, 0, uStep, cGroups]
-        sAcc <- emitAllocLocal TF32 r1 width
-        accFinal <- emitLoad TF32 rStore sAcc pT.argId
-        outIdx <- rowIndex rStore tid width pT.argId
-        stOut <- emitStore rStore pOut outIdx accFinal
-        rStoreT <- emitUnitRet rStore
-        rnStore <- emitRange AxisUnroll r1 width rStore
-        seeds <- clearChannels r1 sAcc cos
-        (inBase, subOff) <- offsets r1 tid cW cSw cCin cCout
-        (ciBase, wBaseCg) <- channelBases rCg pCg.argId cUStep cWCgStride subOff
-        tap <- emitAlu AluAdd i64T rCg [inBase, ciBase]
-        xs <- for us $ \u => do
-          cU <- rootNat u
-          ix <- emitAlu AluAdd i64T rCg [tap, cU]
-          emitLoad TF32 rCg pX ix
-        macs <- accumChannelsTC rCg pW sAcc wBaseCg colsS (zip xs us) cos
-        rCgT <- emitUnitRet rCg
-        rnCg <- emitRange AxisLoop r1 cCGroups rCg
-        (bases, copies) <- case extra of
-          Nothing => pure (the (List UOpId) [], the (List UOpId) [])
-          Just (buf, nSkip) => do
-            base <- emitAlu AluMul i64T r1 [tid, nSkip]
-            stores <- copySkipToAcc r1 buf sAcc base cout (natList cskip)
-            pure ([base], stores)
-        bias <- finishChannels r1 sAcc pBias cZero [0] cos
-        pure (sAcc :: seeds ++ [inBase, subOff, rnCg] ++ bases ++ bias ++ copies ++ [rnStore],
-              [ MkRegionNode rStore (Just r1) RgnRangeBody [pT] [] [accFinal, stOut] rStoreT
-              , MkRegionNode rCg (Just r1) RgnRangeBody [pCg] [] (ciBase :: wBaseCg :: tap :: xs ++ macs) rCgT ])
-  in case cskip of
-       Z =>
-         if tiled
-           then
-             buildGrid1DKernel name [(bufF32, Borrow), (bufF32, Borrow), (bufF32, Borrow), (bufF32, Unique)] rows $
-               \[pX, pW, pBias, pOut] => tile pX pW pBias pOut Nothing
-           else
-             buildGrid2DKernel name [(bufF32, Borrow), (bufF32, Borrow), (bufF32, Borrow), (bufF32, Unique)] rows cTotal $
-               \[pX, pW, pBias, pOut], r1, r2, pos, ch, ldCols => do
-                 outIdx <- rowIndex r2 pos ldCols ch
-                 if rows == 0 || cout == 0
-                   then do
-                     z0 <- emitFloatBits TF32 f64PosZeroBits r2
-                     st <- emitStore r2 pOut outIdx z0
-                     pure ([], [st], [])
-                   else do
-                     rRed <- freshRgn
-                     [cW, cSw] <- rootDims [w, sw]
-                     cCin <- extent cin rootId
-                     [cCout, cColsS] <- rootDims [cout, colsS]
-                     (inBase, subOff) <- offsets r1 pos cW cSw cCin.ref cCout
-                     (bv, red, rgn) <- projectChannel r2 rRed cCin pX pW pBias inBase subOff cColsS ch
-                     value <- emitAlu AluFAdd TF32 r2 [red, bv]
-                     st <- emitStore r2 pOut outIdx value
-                     pure ([inBase, subOff], [bv, red, st], [rgn])
-       S _ =>
-         if tiled
-           then
-             buildGrid1DKernel name [(bufF32, Borrow), (bufF32, Borrow), (bufF32, Borrow), (bufF32, Borrow), (bufF32, Unique)] rows $
-               \[pX, pW, pBias, pSkip, pOut] => tile pX pW pBias pOut (Just pSkip)
-           else
-             buildGrid2DKernel name [(bufF32, Borrow), (bufF32, Borrow), (bufF32, Borrow), (bufF32, Borrow), (bufF32, Unique)] rows cTotal $
-               \[pX, pW, pBias, pSkip, pOut], r1, r2, pos, ch, ldCols => do
-                 outIdx <- rowIndex r2 pos ldCols ch
-                 if rows == 0
-                   then do
-                     z0 <- emitFloatBits TF32 f64PosZeroBits r2
-                     st <- emitStore r2 pOut outIdx z0
-                     pure ([], [st], [])
-                   else if cout == 0
-                     then do
-                       cCskip <- rootNat cskip
-                       skipIdx <- rowIndex r2 pos cCskip ch
-                       sv <- emitLoad TF32 r2 pSkip skipIdx
-                       st <- emitStore r2 pOut outIdx sv
-                       pure ([], [sv, st], [])
-                     else do
-                       rRed <- freshRgn
-                       [cW, cSw] <- rootDims [w, sw]
-                       cCin <- extent cin rootId
-                       [cCout, cCoutMax, cCskip, cColsS, cZero] <- rootDims [cout, minus cout 1, cskip, colsS, 0]
-                       (inBase, subOff) <- offsets r1 pos cW cSw cCin.ref cCout
-                       isMain <- emitAlu AluSLt TBool r2 [ch, cCout]
-                       safeCh <- emitAlu AluMin i64T r2 [ch, cCoutMax]
-                       (bv, red, rgn) <- projectChannel r2 rRed cCin pX pW pBias inBase subOff cColsS safeCh
-                       chSub <- emitAlu AluSub i64T r2 [ch, cCout]
-                       skipCh <- emitAlu AluMax i64T r2 [cZero, chSub]
-                       skipIdx <- rowIndex r2 pos cCskip skipCh
-                       sv <- emitLoad TF32 r2 pSkip skipIdx
-                       value <- emitAlu AluFAdd TF32 r2 [red, bv]
-                       val <- emitWhere TF32 r2 isMain value sv
-                       st <- emitStore r2 pOut outIdx val
-                       pure ([inBase, subOff], [bv, red, sv, st], [rgn])
+  let outW  = w * sw
+      rows  = (h * sh) * outW
+      colsS = sh * sw * cout
+  in if cskip == 0 && cin == 0
+       then zeroGrid2D name [inBuf, inBuf, inBuf, outBuf] rows cout (\[_, _, _, o] => o)
+       else emitSubPixelWithSkip name [inBuf, inBuf, inBuf] rows cout cskip sh sw $ \r1, r2, [pX, pW, pB], pos => do
+         (inPix, subPix) <- subPixelCoords r1 pos w outW sh sw
+         [cCin, cCout] <- rootDims [cin, cout]
+         inBase <- emitAlu AluMul i64T r1 [inPix, cCin]
+         subOff <- emitAlu AluMul i64T r1 [subPix, cCout]
+         cCinExt <- extent cin rootId
+         cColsS <- rootNat colsS
+         pure ([inBase, subOff], \ch => do
+           (bv, acc, val, rgn) <- projectChannel r2 cCinExt pX pW pB inBase subOff cColsS ch
+           pure (val, [bv, acc], [rgn]))

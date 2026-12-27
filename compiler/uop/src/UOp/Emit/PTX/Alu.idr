@@ -130,48 +130,35 @@ emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
               _     => ptxScalarArithTy sc
         finish (op3 ("setp." ++ op ++ suffix) dst x y st1)
       -- Narrow values live in f32 registers. Round each primitive, including the root in rsqrt.
+      fSfx : PtxFloatTy -> String
+      fSfx ft = if ft == PF64 then ".f64" else ".f32"
       rounded : PtxFloatTy -> String -> String -> PtxState -> PtxState
-      rounded ft opcode x = canonFloatP ft dst . op2 (opcode ++ ".rn" ++ ptxScalarArithTy (PSFloat ft)) dst x
+      rounded ft opcode x = canonFloatP ft dst . op2 (opcode ++ ".rn" ++ fSfx ft) dst x
+      w64u32 : String -> String -> Either PtxFault PtxState
+      w64u32 opc x = let (t, s2) = r32 st1 in finish (op2 "cvt.u64.u32" dst t (op2 opc t x s2))
   in case (aop, resSc, srcTys, srcRegs) of
     -- Unary integer ops
     (AluNeg, PSInt w s, [_], [a0]) =>
       finish (canonIntP w s dst (op2 ("neg" ++ ptxIntSuffix w Signed) dst a0 st1))
     (AluBitNot, PSInt w s, [_], [a0]) =>
       finish (canonIntP w s dst (op2 ("not" ++ ptxBitSuffix w) dst a0 st1))
-    (AluPopcnt, PSInt W64 _, [_], [a0]) =>
-      let (t, s2) = r32 st1
-      in finish (op2 "cvt.u64.u32" dst t (op2 "popc.b64" t a0 s2))
+    (AluPopcnt, PSInt W64 _, [_], [a0]) => w64u32 "popc.b64" a0
     (AluPopcnt, PSInt w s, [_], [a0]) =>
       let (m0, s2) = maskSubWordP w s a0 st1
       in finish (op2 "popc.b32" dst m0 s2)
-    (AluClz, PSInt W64 _, [_], [a0]) =>
-      let (t, s2) = r32 st1
-      in finish (op2 "cvt.u64.u32" dst t (op2 "clz.b64" t a0 s2))
+    (AluClz, PSInt W64 _, [_], [a0]) => w64u32 "clz.b64" a0
     (AluClz, PSInt W32 _, [_], [a0]) =>
       finish (op2 "clz.b32" dst a0 st1)
-    (AluClz, PSInt W16 s, [_], [a0]) =>
-      let (m0, s2) = maskSubWordP W16 s a0 st1
-          (t,  s3) = r32 s2
-      in finish (op3 "sub.u32" dst t "16" (op2 "clz.b32" t m0 s3))
-    (AluClz, PSInt W8 s, [_], [a0]) =>
-      let (m0, s2) = maskSubWordP W8 s a0 st1
-          (t,  s3) = r32 s2
-      in finish (op3 "sub.u32" dst t "24" (op2 "clz.b32" t m0 s3))
+    (AluClz, PSInt W16 s, [_], [a0]) => subwordClz W16 s "16" dst a0 st1
+    (AluClz, PSInt W8  s, [_], [a0]) => subwordClz W8  s "24" dst a0 st1
     (AluCtz, PSInt W64 _, [_], [a0]) =>
-      let (rev, s2) = r64 st1
-          (t,   s3) = r32 s2
+      let (rev, s2) = r64 st1; (t, s3) = r32 s2
       in finish (op2 "cvt.u64.u32" dst t (op2 "clz.b64" t rev (op2 "brev.b64" rev a0 s3)))
     (AluCtz, PSInt W32 _, [_], [a0]) =>
       let (rev, s2) = r32 st1
       in finish (op2 "clz.b32" dst rev (op2 "brev.b32" rev a0 s2))
-    (AluCtz, PSInt W16 _, [_], [a0]) =>
-      let (tmp, s2) = r32 st1
-          (rev, s3) = r32 s2
-      in finish (op2 "clz.b32" dst rev (op2 "brev.b32" rev tmp (op3 "or.b32" tmp a0 "0x10000" s3)))
-    (AluCtz, PSInt W8 _, [_], [a0]) =>
-      let (tmp, s2) = r32 st1
-          (rev, s3) = r32 s2
-      in finish (op2 "clz.b32" dst rev (op2 "brev.b32" rev tmp (op3 "or.b32" tmp a0 "0x100" s3)))
+    (AluCtz, PSInt W16 _, [_], [a0]) => subwordCtz "0x10000" dst a0 st1
+    (AluCtz, PSInt W8  _, [_], [a0]) => subwordCtz "0x100"   dst a0 st1
     (AluBswap, PSInt W8 _, [_], [a0]) =>
       finish (mov ".b32" dst a0 st1)
     (AluBswap, PSInt W16 s, [_], [a0]) =>
@@ -179,28 +166,22 @@ emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
     (AluBswap, PSInt W32 _, [_], [a0]) =>
       finish (insn ("prmt.b32 " ++ dst ++ ", " ++ a0 ++ ", 0, 0x0123;") st1)
     (AluBswap, PSInt W64 _, [_], [a0]) =>
-      let (lo, s2) = rB32 st1; (hi, s3) = rB32 s2
-          (nlo, s4) = rB32 s3; (nhi, s5) = rB32 s4
-          s6 = op2 "mov.b64" dst ("{" ++ nlo ++ ", " ++ nhi ++ "}")
+      let (lo, hi, s1) = splitB64 a0 st1
+          (nlo, s2) = rB32 s1; (nhi, s3) = rB32 s2
+          s4 = joinB64 dst nlo nhi
              $ insn ("prmt.b32 " ++ nhi ++ ", " ++ lo ++ ", 0, 0x0123;")
-             $ insn ("prmt.b32 " ++ nlo ++ ", " ++ hi ++ ", 0, 0x0123;")
-             $ op2 "mov.b64" ("{" ++ lo ++ ", " ++ hi ++ "}") a0 s5
-      in finish s6
+             $ insn ("prmt.b32 " ++ nlo ++ ", " ++ hi ++ ", 0, 0x0123;") s3
+      in finish s4
     -- Unary boolean op
     (AluNot, PSBool, [_], [a0]) =>
       finish (op2 "not.pred" dst a0 st1)
     -- Unary float ops
-    (AluFNeg, PSFloat ft, [_], [a0]) =>
-      finish (op2 ("neg" ++ (if ft == PF64 then ".f64" else ".f32")) dst a0 st1)
-    (AluSqrt, PSFloat ft, [_], [a0])  => finish (rounded ft "sqrt" a0 st1)
+    (AluFNeg,  PSFloat ft, [_], [a0]) => finish (op2 ("neg" ++ fSfx ft) dst a0 st1)
+    (AluSqrt,  PSFloat ft, [_], [a0]) => finish (rounded ft "sqrt" a0 st1)
     (AluRecip, PSFloat ft, [_], [a0]) => finish (rounded ft "rcp" a0 st1)
     (AluRsqrt, PSFloat ft, [_], [a0]) => finish (rounded ft "rcp" dst (rounded ft "sqrt" a0 st1))
-    (AluFloor, PSFloat ft, [_], [a0]) =>
-      let fs = if ft == PF64 then ".f64" else ".f32"
-      in finish (op2 ("cvt.rmi" ++ fs ++ fs) dst a0 st1)
-    (AluCeil, PSFloat ft, [_], [a0]) =>
-      let fs = if ft == PF64 then ".f64" else ".f32"
-      in finish (op2 ("cvt.rpi" ++ fs ++ fs) dst a0 st1)
+    (AluFloor, PSFloat ft, [_], [a0]) => finish (op2 ("cvt.rmi" ++ fSfx ft ++ fSfx ft) dst a0 st1)
+    (AluCeil,  PSFloat ft, [_], [a0]) => finish (op2 ("cvt.rpi" ++ fSfx ft ++ fSfx ft) dst a0 st1)
     -- Binary integer arithmetic, bitwise, div/rem, shifts, rotl, mulhi
     (AluSub, PSInt w s, [_, _], [a0, a1]) =>
       finish (canonIntP w s dst (op3 ("sub" ++ ptxIntSuffix w s) dst a0 a1 st1))
@@ -236,10 +217,8 @@ emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
                             (op3 ("mul.lo" ++ sfx) pr a0 a1 s2)))
 
     -- Binary float ops
-    (AluFSub, PSFloat ft, [_, _], [a0, a1]) =>
-      finish (canonFloatP ft dst (op3 ("sub.rn" ++ (if ft == PF64 then ".f64" else ".f32")) dst a0 a1 st1))
-    (AluFDiv, PSFloat ft, [_, _], [a0, a1]) =>
-      finish (canonFloatP ft dst (op3 ("div.rn" ++ (if ft == PF64 then ".f64" else ".f32")) dst a0 a1 st1))
+    (AluFSub, PSFloat ft, [_, _], [a0, a1]) => finish (canonFloatP ft dst (op3 ("sub.rn" ++ fSfx ft) dst a0 a1 st1))
+    (AluFDiv, PSFloat ft, [_, _], [a0, a1]) => finish (canonFloatP ft dst (op3 ("div.rn" ++ fSfx ft) dst a0 a1 st1))
     -- aluTypesOk fixes both operand types and signedness. IEEE != is unordered.
     (AluEq, PSBool, [TBool, _], [x, y]) =>
       let (t, s2) = rP st1 in finish (op2 "not.pred" dst t (op3 "xor.pred" t x y s2))
@@ -269,17 +248,14 @@ emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
          else finish (fused dst a b c st1)
     (AluLop3 imm, PSInt W64 _, [_, _, _], [a0, a1, a2]) =>
       let immS = show (cast {to = Nat} imm)
-          (l0, s2) = rB32 st1; (h0, s3) = rB32 s2
-          (l1, s4) = rB32 s3;  (h1, s5) = rB32 s4
-          (l2, s6) = rB32 s5;  (h2, s7) = rB32 s6
-          (dl, s8) = rB32 s7;  (dh, s9) = rB32 s8
-          s10 = op2 "mov.b64" dst ("{" ++ dl ++ ", " ++ dh ++ "}")
-              $ insn ("lop3.b32 " ++ dh ++ ", " ++ h0 ++ ", " ++ h1 ++ ", " ++ h2 ++ ", " ++ immS ++ ";")
-              $ insn ("lop3.b32 " ++ dl ++ ", " ++ l0 ++ ", " ++ l1 ++ ", " ++ l2 ++ ", " ++ immS ++ ";")
-              $ op2 "mov.b64" ("{" ++ l2 ++ ", " ++ h2 ++ "}") a2
-              $ op2 "mov.b64" ("{" ++ l1 ++ ", " ++ h1 ++ "}") a1
-              $ op2 "mov.b64" ("{" ++ l0 ++ ", " ++ h0 ++ "}") a0 s9
-      in finish s10
+          (l0, h0, s1) = splitB64 a0 st1
+          (l1, h1, s2) = splitB64 a1 s1
+          (l2, h2, s3) = splitB64 a2 s2
+          (dl, s4) = rB32 s3; (dh, s5) = rB32 s4
+          s6 = joinB64 dst dl dh
+             $ insn ("lop3.b32 " ++ dh ++ ", " ++ h0 ++ ", " ++ h1 ++ ", " ++ h2 ++ ", " ++ immS ++ ";")
+             $ insn ("lop3.b32 " ++ dl ++ ", " ++ l0 ++ ", " ++ l1 ++ ", " ++ l2 ++ ", " ++ immS ++ ";") s5
+      in finish s6
     (AluLop3 imm, PSInt w s, [_, _, _], [a0, a1, a2]) =>
       finish (canonIntP w s dst
                 (insn ("lop3.b32 " ++ dst ++ ", " ++ a0 ++ ", " ++ a1 ++ ", " ++ a2 ++ ", " ++ show (cast {to = Nat} imm) ++ ";") st1))
@@ -295,6 +271,18 @@ emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
   where
     unsupported : Either PtxFault PtxState
     unsupported = Left (PtxDevice (UnsupportedAlu nd.nodeId aop nd.ty (length nd.src)))
+
+    subwordClz : Width -> Signedness -> String -> String -> String -> PtxState -> Either PtxFault PtxState
+    subwordClz w s bias dstReg a0 st =
+      let (m0, s1) = maskSubWordP w s a0 st
+          (t, s2) = r32 s1
+      in Right (bindP nd.nodeId dstReg (op3 "sub.u32" dstReg t bias (op2 "clz.b32" t m0 s2)))
+
+    subwordCtz : String -> String -> String -> PtxState -> Either PtxFault PtxState
+    subwordCtz sentinel dstReg a0 st =
+      let (tmp, s1) = r32 st
+          (rev, s2) = r32 s1
+      in Right (bindP nd.nodeId dstReg (op2 "clz.b32" dstReg rev (op2 "brev.b32" rev tmp (op3 "or.b32" tmp a0 sentinel s2))))
 
 emitAluP : IndexedGraph -> UOpNode -> AluOp -> PtxState -> Either PtxFault PtxState
 emitAluP ig nd aop st0 = do
@@ -314,12 +302,15 @@ wideToBF16 src dst value st =
       (wide, s1) = allocS (ptxScalarRegClass src) st
       (inexact, s2) = rP s1
       (sticky, s3) = r32 s2
+      (bits, s4) = r32 s3
   in canonFloatP PBF16 dst
-   $ op3 "or.b32" dst dst sticky
+   $ op2 "mov.b32" dst bits
+   $ op3 "or.b32" bits bits sticky
+   $ op2 "mov.b32" bits dst
    $ insn ("selp.u32 " ++ sticky ++ ", 1, 0, " ++ inexact ++ ";")
    $ op3 ("setp.ne" ++ ty) inexact wide value
    $ op2 (back ++ ty ++ ".f32") wide dst
-   $ op2 ("cvt.rz.f32" ++ ty) dst value s3
+   $ op2 ("cvt.rz.f32" ++ ty) dst value s4
 
 integerToFloat : Width -> Signedness -> PtxFloatTy -> String -> String -> PtxState -> PtxState
 integerToFloat w sign ft dst value st =
@@ -361,20 +352,16 @@ emitCastScalarP CastBitcast (PSInt W64 _) (PSFloat PF64) dst s st1 = Right (mov 
 emitCastScalarP CastBitcast (PSFloat PF64) (PSInt W64 _) dst s st1 = Right (mov ".b64" dst s st1)
 emitCastScalarP CastBitcast (PSInt W32 _) (PSFloat PF32) dst s st1 = Right (mov ".b32" dst s st1)
 emitCastScalarP CastBitcast (PSFloat PF32) (PSInt W32 _) dst s st1 = Right (mov ".b32" dst s st1)
-emitCastScalarP CastBitcast (PSInt W16 _) (PSFloat PF16) dst s st1 =
-  let (h, s2) = allocS RC_B16 st1
-  in Right (op2 "cvt.f32.f16" dst h (op2 "cvt.u16.u32" h s s2))
-emitCastScalarP CastBitcast (PSFloat PF16) (PSInt W16 s2) dst s st1 =
-  let (h, st2) = allocS RC_B16 st1
-      ext = if s2 == Signed then "cvt.s32.s16" else "cvt.u32.u16"
-  in Right (op2 ext dst h (op2 "cvt.rn.f16.f32" h s st2))
-emitCastScalarP CastBitcast (PSInt W16 _) (PSFloat PBF16) dst s st1 =
-  let (h, s2) = allocS RC_B16 st1
-  in Right (op2 "cvt.f32.bf16" dst h (op2 "cvt.u16.u32" h s s2))
-emitCastScalarP CastBitcast (PSFloat PBF16) (PSInt W16 s2) dst s st1 =
-  let (h, st2) = allocS RC_B16 st1
-      ext = if s2 == Signed then "cvt.s32.s16" else "cvt.u32.u16"
-  in Right (op2 ext dst h (op2 "cvt.rn.bf16.f32" h s st2))
+emitCastScalarP CastBitcast (PSInt W16 _) (PSFloat ft) dst s st1 =
+  if ft == PF16 || ft == PBF16
+    then let (h, s2) = rB16 st1 in Right (op2 ("cvt.f32." ++ show ft) dst h (op2 "cvt.u16.u32" h s s2))
+    else Left (PtxCast CastBitcast)
+emitCastScalarP CastBitcast (PSFloat ft) (PSInt W16 s2) dst s st1 =
+  if ft == PF16 || ft == PBF16
+    then let (h, st2) = rB16 st1
+             ext = if s2 == Signed then "cvt.s32.s16" else "cvt.u32.u16"
+         in Right (op2 ext dst h (op2 ("cvt.rn." ++ show ft ++ ".f32") h s st2))
+    else Left (PtxCast CastBitcast)
 emitCastScalarP cop _ _ _ _ _ = Left (PtxCast cop)
 
 bindInteger : UOpId -> Width -> Signedness -> Integer -> PtxState -> PtxState

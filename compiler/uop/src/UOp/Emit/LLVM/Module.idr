@@ -56,32 +56,30 @@ emitRuntimeEntry mod entry = do
   -- External `main(i32 %argc, ptr %argv)` calling `idris_rt_start[_checked]`
   define <- defineFn mod OptHot False []
   (dbgHdr, dbgLoc) <- attachFnDebug mod "main" "main" Nothing
-  let hdr = "\n" ++ define ("dso_local "
-            ++ "i32 @main(i32 %argc, ptr %argv)") dbgHdr
+  let hdr = "\n" ++ define (formatFnHeader mod.opts.target.hw LinkExported CCC (plainAbi lI32) "@main"
+                                           [(plainAbi lI32, "%argc"), (plainAbi lPtr, "%argv")]) dbgHdr
   ctx <- beginBlocks mod
-  startSym <- declRt ctx.mod (if ctx.mod.opts.checkedRuntime then "idris_rt_start_checked" else "idris_rt_start")
-                lVoid [lPtr, lI32, lPtr] EffDefault True False False
+  startSym <- declRtSym ctx.mod (RtStart ctx.mod.opts.checkedRuntime)
   _ <- emitRuntime ctx startSym
          [mkConst lPtr "@__idris_program", mkReg lI32 "%argc", mkReg lPtr "%argv"]
   emitUnreachable ctx
   pure (fastConcat (hdr :: !(finishBlocks ctx dbgLoc)))
 
--- Keep each definition together with the exact ABI selected for its body.
--- A missing signature cannot be replaced with the C calling convention.
+-- Single-signature cross-CGU declaration: reuses the exact `FnEmitSig`
+-- (including `cold`/`optsize`/`noinline`, `abiExt`, `declAttrs`, and `cc`).
 emitCrossCguFnDecl : ModCtx s -> FnId -> ST s ()
 emitCrossCguFnDecl mod fn = do
   let Just sig = factAt mod.fnSigs fn
     | Nothing => recordError mod (ErrMissingFunction fn)
-  let fg      = sig.graph
-      fnAttrs = fmtAttrs ((True, "nounwind") :: localFnAttrs fg)
-      pSpecs  = map (\(t, _) => (llvmTy mod.layouts t, valueAttrs mod.layouts t)) fg.params
-  ignore $ declareHiddenExtern mod
-    (MkExternDecl fg.fnName (valueAttrs mod.layouts fg.retTy) fnAttrs sig.retTy pSpecs True sig.cc)
+  declareHiddenExtern mod (sigToExternDecl sig)
 
-drainModule : (mod : ModCtx s) -> FunctionSection mod -> Maybe String -> ST s (List String)
+data EntrySection = NoEntry | WithEntry String
+
+drainModule : (mod : ModCtx s) -> FunctionSection mod -> EntrySection -> ST s (List String)
 drainModule mod bodies entry = do
   metadata <- drainMetadata mod
-  functions <- drainFunctions bodies (maybe metadata (:: metadata) entry)
+  let tailSections = case entry of NoEntry => metadata; WithEntry e => e :: metadata
+  functions <- drainFunctions bodies tailSections
   sections <- drainDeclarations mod functions
   let tid = mod.opts.target.targetId
       srcName = case mod.shardRole of
@@ -101,8 +99,8 @@ render kind opts image work idx shard assigned = do
   bodies <- emitAssignedFunctions ctx
   Nothing <- emissionError ctx | Just err => pure (Left (BrokenGraph err))
   entry <- case action of
-    Left fn => Just <$> emitRuntimeEntry ctx fn
-    Right finish => Nothing <$ finish
+    Left fn => WithEntry <$> emitRuntimeEntry ctx fn
+    Right finish => NoEntry <$ finish
   Nothing <- emissionError ctx | Just err => pure (Left (BrokenGraph err))
   Right <$> drainModule ctx bodies entry
 
@@ -110,11 +108,14 @@ export
 unitPath : String -> CguShard -> String -> String
 unitPath dir sh suffix = dir ++ "/module.cgu" ++ show sh.shardIdx ++ suffix
 
--- Close before readback. Keep just one chunk alongside the live shard.
+-- Close before readback. Reuse one readback buffer instead of allocating
+-- a fresh Buffer per 1-byte newline chunk.
 putIr : (path : String) -> (ir : List String) -> Exists (\done : Type => Build (Proven done))
 putIr path ir = Evidence (Readback path ir 0) $ onFile (WriteScratch path) $ do
   Right () <- withFile path WriteTruncate pure (\file => write file ir) | Left err => pure (Left err)
-  withFile path Read pure (\file => inspect file ir 0 id)
+  let maxChunk = foldl (\mx, c => max mx (stringByteLength c)) 64 ir
+  Just buf <- newBuffer maxChunk | Nothing => pure (Left FileReadError)
+  withFile path Read pure (\file => inspect file buf ir 0 id)
   where
     data Readback : String -> List String -> Int -> Type where [noHints]
       End : (0 size : Int) -> (0 exact : size = used) -> Readback path [] used
@@ -128,29 +129,30 @@ putIr path ir = Evidence (Readback path ir 0) $ onFile (WriteScratch path) $ do
       Right () <- fPutStr file chunk | Left err => pure (Left err)
       write file rest
 
-    inspect : File -> (xs : List String) -> (used : Int) ->
+    inspect : File -> Buffer -> (xs : List String) -> (used : Int) ->
               (0 close : Readback path xs used -> Readback path ir 0) ->
               IO (Either FileError (Proven (Readback path ir 0)))
-    inspect file [] used close = do
+    inspect file _ [] used close = do
       Right size <- fileSize file | Left err => pure (Left err)
       Yes exact <- pure (decEq size used) | No _ => pure (Left FileWriteError)
       pure (Right (Because (close (End size exact))))
-    inspect file (chunk :: rest) used close = do
+    inspect file buf (chunk :: rest) used close = do
       let n = stringByteLength chunk
-      Just buf <- newBuffer n | Nothing => pure (Left FileReadError)
       Right count <- readBufferData file buf 0 n | Left err => pure (Left err)
       Yes full <- pure (decEq count n) | No _ => pure (Left FileReadError)
       got <- getString buf 0 count
       Yes same <- pure (decEq got chunk) | No _ => pure (Left FileWriteError)
-      inspect file rest (used + count) (\more => close (Chunk count full got same more))
+      inspect file buf rest (used + count) (\more => close (Chunk count full got same more))
 
 -- Each occurrence carries its exact rendering and matching write receipt.
 export
 stageLlvm : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
-            (work : Distribution opts image) -> (dir : String) -> Exists (\done : Type => Build (Proven done))
+            (work : Distribution opts image) -> (dir : String) ->
+            Exists (\done : Type => Build (Proven done))
 stageLlvm kind opts image work dir =
-  let idx = buildPlanIndex opts image work in
-  Evidence (Complete idx) (go idx (codeUnits (partitionPlan work)) (\_, p => p) id)
+  case buildPlanIndex opts image work of
+    Left err => Evidence Void (throwE (BrokenGraph (ErrAdmitVerify err)))
+    Right idx => Evidence (Complete idx) (go idx (codeUnits (partitionPlan work)) (\_, p => p) id)
   where
     Members : List CguShard -> Type
     Members xs = (0 sh : CguShard) -> Elem sh xs -> Elem sh (codeUnits (partitionPlan work))
@@ -165,10 +167,12 @@ stageLlvm kind opts image work dir =
     Complete idx = Written idx dir (codeUnits (partitionPlan work)) (\_, p => p)
 
     go : (idx : PlanIndex work) -> (rest : List CguShard) -> (0 assigned : Members rest) ->
-         (0 close : Written idx dir rest assigned -> Complete idx) -> Build (Proven (Complete idx))
+         (0 close : Written idx dir rest assigned -> Complete idx) ->
+         Build (Proven (Complete idx))
     go _ [] _ close = pure (Because (close Done))
     go idx (sh :: rest) assigned close with (runST (\s => render {s} kind opts image work idx sh (assigned sh Here))) proof exact
       _ | Left err = throwE err
       _ | Right ir = do
         Because stored <- (putIr (unitPath dir sh ".ll") ir).snd
-        go idx rest (\x, p => assigned x (There p)) (\more => close (Flushed assigned ir exact stored more))
+        go idx rest (\x, p => assigned x (There p))
+           (\more => close (Flushed assigned ir exact stored more))

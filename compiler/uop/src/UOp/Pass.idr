@@ -5,123 +5,99 @@ module UOp.Pass
 import public Front
 import UOp.Arena
 import UOp.ExtSym
-import UOp.Op
 import public UOp.Pass.Layout
+import UOp.Pass.OptNotes
 import public UOp.Pass.Sweep
-import UOp.TargetProofs
+import public UOp.TargetProofs
 
 %default total
 
--- The receiving stage fixes the placement and the projection of the answer.
+-- The receiving stage fixes the before/after layout placement and the
+-- projection of the answer. Only a Revision can install a changed program.
 public export
 data Change : {0 chip : HwTarget} -> {0 imports : RustRegistry} ->
-              (0 source : SourceGraph chip imports) -> (0 place : Maybe LayoutTable) -> (0 p, q : Phase) ->
+              (0 source : SourceGraph chip imports) ->
+              (0 pl0, pl1 : Maybe LayoutTable) ->
+              (0 p, q : Phase) ->
               (0 before : UIRModule) -> (0 graph : a -> UIRModule) -> Type where
   Revised : {0 source : SourceGraph chip imports} -> (answer : a) ->
-            (0 meaning : Revision source place p q before (graph answer)) ->
-            Change source place p q before graph
+            (0 meaning : Revision source pl0 pl1 p q before (graph answer)) ->
+            Change source pl0 pl1 p q before graph
 
 namespace Pipeline
   public export
   data Boundary = StartInline | TransitionsAt | ColumnsAt | SimplifyAt
                 | PromoteAt | MemoryAt | TailAt
 
+  ||| Exact context, layout placement, and phase required at each stage entry.
+  ||| Post-layout stages (`AtMemory`, `AtTail`) require the single runtime
+  ||| `LayoutPlan` issued once at `CrossLayout`.
+  public export
+  data StageSpec : (at : Boundary) -> {0 c : Type} -> (0 ctx : c) ->
+                   (0 pl : Maybe LayoutTable) -> (0 p : Phase) -> Type where
+    AtStartInline : (cfg : OptNotesConfig) -> StageSpec StartInline cfg Nothing PhPostDefunc
+    AtTransitions : StageSpec TransitionsAt () Nothing PhPostDefunc
+    AtColumns     : StageSpec ColumnsAt () Nothing PhPostDefunc
+    AtSimplify    : (hw : HwTarget) -> (cfg : OptNotesConfig) ->
+                    StageSpec SimplifyAt (hw, cfg) Nothing PhPostArrays
+    AtPromote     : (imports : RustRegistry) -> StageSpec PromoteAt imports Nothing PhPostArrays
+    AtMemory      : (cfg : OptNotesConfig) -> (protect : FnId -> Bool) ->
+                    (layouts : LayoutTable) -> (plan : LayoutPlan layouts) ->
+                    (0 planExact : buildLayoutPlan layouts = Right plan) ->
+                    StageSpec MemoryAt (cfg, protect, layouts) (Just layouts) PhPostArrays
+    AtTail        : (cfg : OptNotesConfig) -> (layouts : LayoutTable) ->
+                    (plan : LayoutPlan layouts) ->
+                    (0 planExact : buildLayoutPlan layouts = Right plan) ->
+                    StageSpec TailAt (cfg, layouts) (Just layouts) PhPostMemory
+
   export
   data Start : (0 at : Boundary) -> (0 context : c) -> (0 subject : a) -> Type where
-    Begin : (0 at : Boundary) -> (0 context : c) -> (x : a) -> Start at context x
+    Begin : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
+            {0 src : SourceGraph hw imports} ->
+            {0 pl : Maybe LayoutTable} -> {0 p : Phase} -> {0 before : UIRModule} ->
+            (0 at : Boundary) -> (0 context : c) -> (x : a) ->
+            (0 proj : a -> UIRModule) ->
+            (0 prev : Revision src Nothing pl PhPreDefunc p src.input.mod before) ->
+            (0 matchMod : proj x = before) ->
+            (0 linked : LinkedProof p imports before) ->
+            Start at context x
+
+  ||| Sole sealed stage-entry issuer (keeps `Begin` strictly private).
+  export
+  enterStage : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
+               {0 src : SourceGraph hw imports} ->
+               {0 pl : Maybe LayoutTable} -> {0 p : Phase} -> {0 before : UIRModule} ->
+               {0 c : Type} -> {0 ctx : c} -> {0 at : Boundary} ->
+               (spec : StageSpec at ctx pl p) ->
+               (x : a) ->
+               (0 proj : a -> UIRModule) ->
+               (0 prev : Revision src Nothing pl PhPreDefunc p src.input.mod before) ->
+               (0 matchMod : proj x = before) ->
+               (0 linked : LinkedProof p imports before) ->
+               Start at ctx x
+  enterStage _ x proj prev matchMod linked = Begin _ _ x proj prev matchMod linked
 
   public export
-  data Taken : a -> Type where
+  data Taken : (0 _ : a) -> Type where
     Given : (x : a) -> Taken x
 
   export
   takeInput : (1 job : Start at context subject) -> (Taken subject -> r) -> r
-  takeInput (Begin _ _ x) use = use (Given x)
+  takeInput (Begin _ _ x _ _ _ _) use = use (Given x)
 
--- Only the producing namespace can submit a body or a group. The
--- operation consumes its actual input, including any observed facts.
-namespace Inline
   public export
-  data InlineTask = CleanBody | OpenClone | FoldFields | FoldSwitches | InlineMemos
+  data StageEvidence : (0 at : Boundary) -> (0 _ : a) -> Type where
+    Evidenced : {0 hw : HwTarget} -> {0 imports : RustRegistry} ->
+                {0 src : SourceGraph hw imports} ->
+                {0 pl : Maybe LayoutTable} -> {0 p : Phase} -> {0 before : UIRModule} ->
+                (x : a) ->
+                (0 proj : a -> UIRModule) ->
+                (0 prev : Revision src Nothing pl PhPreDefunc p src.input.mod before) ->
+                (0 matchMod : proj x = before) ->
+                (0 linked : LinkedProof p imports before) ->
+                StageEvidence at x
 
   export
-  data InlineEdit : (0 task : InlineTask) -> Type where
-    InlinedBody : FnGraph -> (1 token : ()) -> InlineEdit task
-
-  export
-  finishInline : (1 edit : InlineEdit task) -> (FnGraph -> a) -> a
-  finishInline (InlinedBody g ()) k = k g
-
-namespace Defunc
-  export
-  data ClosureWork : Type -> Type where
-    ForClosures : a -> ClosureWork a
-
-  export
-  fromClosures : (1 work : ClosureWork a) -> (a -> b) -> b
-  fromClosures (ForClosures group) k = k group
-
-namespace FoldWorker
-  export
-  data FoldProjection : Type -> Type where
-    ProjectFold : a -> FoldProjection a
-
-  export
-  fromProjection : (1 work : FoldProjection a) -> (a -> b) -> b
-  fromProjection (ProjectFold row) k = k row
-
-namespace Borrow
-  export
-  data Retirement : Type -> Type where
-    RetireForBorrow : a -> Retirement a
-
-  export
-  fromBorrow : (1 work : Retirement a) -> (a -> b) -> b
-  fromBorrow (RetireForBorrow rows) k = k rows
-
-namespace FoldPlan
-  export
-  data Requested : Type -> Type where
-    RequestFold : a -> Requested a
-
-  export
-  fromRequest : (1 work : Requested a) -> (a -> b) -> b
-  fromRequest (RequestFold reading) k = k reading
-
-  export
-  data Participants : Type -> Type where
-    RetireProjected : a -> Participants a
-
-  export
-  fromFolds : (1 work : Participants a) -> (a -> b) -> b
-  fromFolds (RetireProjected rows) k = k rows
-
-namespace Suspension
-  export
-  data DelayWork : Type -> Type where
-    ForDelays : a -> DelayWork a
-
-  export
-  fromDelays : (1 work : DelayWork a) -> (a -> b) -> b
-  fromDelays (ForDelays group) k = k group
-
-namespace StrWriter
-  export
-  data WriterEdit : Type -> Type where
-    WriterBody : p -> FnGraph -> WriterEdit p
-
-  export
-  finishWriter : (1 edit : WriterEdit p) -> (p -> FnGraph -> a) -> a
-  finishWriter (WriterBody facts g) k = k facts g
-
-namespace Rewrite
-  export
-  data RewriteEdit : Type -> Type -> Type where
-    ExpandedBody : FnGraph -> RewriteEdit p FnGraph
-    RewrittenBody : p -> FnGraph -> RewriteEdit p (FnGraph, Nat)
-
-  export
-  finishRewrite : (1 edit : RewriteEdit p result) -> (FnGraph -> FnGraph) ->
-                  (p -> FnGraph -> (FnGraph, Nat)) -> result
-  finishRewrite (ExpandedBody g) compact _ = compact g
-  finishRewrite (RewrittenBody facts g) _ sink = sink facts g
+  takeStage : (1 job : Start at context subject) -> (StageEvidence at subject -> r) -> r
+  takeStage (Begin _ _ x proj prev matchMod linked) use =
+    use (Evidenced x proj prev matchMod linked)

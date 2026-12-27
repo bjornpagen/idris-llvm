@@ -244,7 +244,6 @@ data Error : Type where
      LexFail : FC -> String -> Error
      ParseFail : List1 (FC, String) -> Error
      ModuleNotFound : FC -> ModuleIdent -> Error
-     TooDeep : Error
      InternalError : String -> Error
      ||| A construct the checker refuses where it reads it.
      Unsupported : FC -> CheckerRefusal -> Error
@@ -353,7 +352,6 @@ getErrorLoc (LazyPatternVar loc) = Just loc
 getErrorLoc (LexFail loc _) = Just loc
 getErrorLoc (ParseFail ((loc, _) ::: _)) = Just loc
 getErrorLoc (ModuleNotFound loc _) = Just loc
-getErrorLoc TooDeep = Nothing
 getErrorLoc (InternalError _) = Nothing
 getErrorLoc (Unsupported loc _) = Just loc
 getErrorLoc (UserError _) = Nothing

@@ -69,7 +69,7 @@ record Series where
 public export
 record DagPlan where
   constructor MkDagPlan
-  tier : MetalTier
+  profile : GpuProfileId
   name : String
   allocs : List DagAlloc
   views : List DagView

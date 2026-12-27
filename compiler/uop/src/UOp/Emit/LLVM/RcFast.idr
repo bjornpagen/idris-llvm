@@ -4,6 +4,7 @@
 ||| Op::Dup / Op::IsUnique / Op::Reset lowering in flat `Linear.ST`.
 module UOp.Emit.LLVM.RcFast
 
+import Control.WellFounded
 import Data.List
 import Linear.ST
 import UOp.Arena
@@ -41,44 +42,41 @@ public export forEachManagedField : EmitCtx s -> LlvmVal -> CtorLayout -> (Field
 forEachManagedField ctx cell cl onF =
   forEachST (ctorFields cl) (\s =>
     whenST (managedSlot ctx.mod.layouts s) $ do
-      fv <- loadDecorated ctx (llvmTy ctx.mod.layouts s.ty) s.ty cell s.byteOffset (max (alignBytes s.align) 1) False True
+      fv <- loadDecorated ctx s.ty cell s.byteOffset (max (alignBytes s.align) 1) False True
       onF s fv)
 
+-- Dynamic allocations omit `allockind("alloc,uninitialized")` so release `-O3`
+-- cannot elide an OOM-aborting allocation+free pair and break strict failure.
+emitAllocCellFlag : EmitCtx s -> Bool -> LlvmVal -> ST s LlvmVal
+emitAllocCellFlag ctx fixedSmall bs =
+  declRtSym ctx.mod (RtCell fixedSmall) >>= \fn => emitRuntime ctx fn [bs] >>= emitLaunderInvGroup ctx
+
+public export emitAllocCellDyn : EmitCtx s -> LlvmVal -> ST s LlvmVal
+emitAllocCellDyn ctx = emitAllocCellFlag ctx False
+
 public export emitAllocCell : EmitCtx s -> LlvmVal -> ST s LlvmVal
-emitAllocCell ctx bs = do
-  fn <- declRtFull ctx.mod "idris_rt_cell" lPtr "noalias nonnull align 8" [(lI64, "")] EffDefault False False
-    (if ctx.mod.opts.checkedRuntime then "" else "allocsize(0) allockind(\"alloc,uninitialized\") \"alloc-family\"=\"idris_rt_cell\"")
-  emitRuntime ctx fn [bs] >>= emitLaunderInvGroup ctx
+emitAllocCell ctx = emitAllocCellFlag ctx True
 
 public export data Deallocation = FreeToken | FreeMaybeToken | FreeStr | FreeBytes Nat
 
 export freeCell : EmitCtx s -> LlvmVal -> Deallocation -> ST s ()
 freeCell ctx cell how = do
-  let (name, nonnull, sizes) : (String, Bool, List LlvmVal) = case how of
-        FreeToken => ("idris_rt_free_token", True, [])
-        FreeMaybeToken => ("idris_rt_free_maybe_token", False, [])
-        FreeStr => ("idris_rt_free_str", True, [])
-        FreeBytes bytes => ("idris_rt_free_sized", True, [ci64 bytes])
-      attrs = fmtAttrs [(nonnull, "nonnull"), (True, "align 8"), (not ctx.mod.opts.checkedRuntime, "allocptr")]
-      params = (lPtr, attrs) :: map (\v => (v.ty, "")) sizes
-  fn <- declRtFull ctx.mod name lVoid "" params EffDefault False False
-    (if ctx.mod.opts.checkedRuntime then "" else "allockind(\"free\") \"alloc-family\"=\"idris_rt_cell\"")
+  let (sym, sizes) = case how of
+        FreeToken       => (RtFreeToken, [])
+        FreeMaybeToken  => (RtFreeMaybeToken, [])
+        FreeStr         => (RtFreeStr, [])
+        FreeBytes bytes => (RtFreeSized, [ci64 bytes])
+  fn <- declRtSym ctx.mod sym
   ignore (emitRuntime ctx fn (cell :: sizes))
 
 export emitFramePush : EmitCtx s -> Nat -> ST s LlvmVal
-emitFramePush ctx bytes = do
-  fn <- declRt ctx.mod "idris_rt_frame_push" lPtr [lI64] EffDefault False False False
-  emitRuntime ctx fn [ci64 bytes]
+emitFramePush ctx bytes = declRtSym ctx.mod RtFramePush >>= \fn => emitRuntime ctx fn [ci64 bytes]
 
 export emitFrameTop : EmitCtx s -> ST s LlvmVal
-emitFrameTop ctx = do
-  fn <- declRt ctx.mod "idris_rt_frame_top" lPtr [] EffDefault False False False
-  emitRuntime ctx fn []
+emitFrameTop ctx = declRtSym ctx.mod RtFrameTop >>= \fn => emitRuntime ctx fn []
 
 export emitFramePop : EmitCtx s -> Nat -> ST s ()
-emitFramePop ctx bytes = do
-  fn <- declRt ctx.mod "idris_rt_frame_pop" lVoid [lI64] EffDefault False False False
-  ignore (emitRuntime ctx fn [ci64 bytes])
+emitFramePop ctx bytes = declRtSym ctx.mod RtFramePop >>= \fn => ignore (emitRuntime ctx fn [ci64 bytes])
 
 -- 2. Inline Perceus RC Fast Paths & Op::Dup / Op::IsUnique / Op::Reset
 
@@ -104,12 +102,12 @@ data CountCall = IncCell | UnshareCell | UniqueCell | LastCell
 
 checkedCount : EmitCtx s -> LlvmVal -> CountCall -> ST s LlvmVal
 checkedCount ctx cell op = do
-  let (name, ret, eff) = case op of
-        IncCell => ("idris_rt_inc_cell", lVoid, EffDefault)
-        UnshareCell => ("idris_rt_unshare", lVoid, EffDefault)
-        UniqueCell => ("idris_rt_is_unique", lI1, EffArgMemRead)
-        LastCell => ("idris_rt_last_cell", lI1, EffDefault)
-  fn <- declRt ctx.mod name ret [lPtr] eff False False False
+  let sym = case op of
+        IncCell     => RtIncCell
+        UnshareCell => RtUnshare
+        UniqueCell  => RtIsUnique
+        LastCell    => RtLastCell
+  fn <- declRtSym ctx.mod sym
   emitRuntime ctx fn [cell]
 
 emitRetain : EmitCtx s -> LlvmVal -> ST s ()
@@ -154,45 +152,69 @@ emitIsDyingSum ctx cell si = emitOnSumHeapValue ctx cell si (boolVal False) "sh"
     (do cnt <- stepCount ctx cell "last" (-1) (Just (pure ()))
         emitICmp ctx "eq" cnt (ci32 1))
 
-mutual
-  -- Products descend structurally. Only unfolding a named sum spends fuel.
-  emitDupFuel : Nat -> EmitCtx s -> LlvmVal -> Ty -> ST s ()
-  emitDupFuel fuel ctx val (TProd els) = dupProdFuel fuel ctx val 0 els
-  emitDupFuel _ ctx val TBig = emitOnHeapBig ctx val "incb" (emitRetain ctx)
-  emitDupFuel Z ctx _ (TSum sid) = recordError ctx.mod (ErrOpenType (TSum sid))
-  emitDupFuel (S fuel) ctx val (TSum sid) = do
-      Just si <- pure (findSum sid ctx.mod.layouts) | Nothing => recordError ctx.mod (ErrOpenType (TSum sid))
-      whenST si.needsRC $ case si.repr of
-        SLNullPtrOption _ _ _ pty => do
-          nn <- emitICmp ctx "ne" val (nullOptionVal pty)
-          emitIfTrue ctx nn "dup.opt" (emitDupFuel fuel ctx val pty)
-        SLInlineProd slots _ => dupProdFuel fuel ctx val 0 (map snd slots)
-        SLInlineOption _ _ slots _ => do
-          tag8 <- emitExtractValue ctx val 0 lI8
-          isP <- emitICmp ctx "ne" tag8 (mkConstInt 8 0)
-          emitIfTrue ctx isP "dup.iopt" (dupProdFuel fuel ctx val 1 (map snd slots))
-        SLInlineEither t0 _ t1 _ _ => do
-          fv <- emitExtractValue ctx val 1 (llvmTy ctx.mod.layouts t0)
-          ifST (t0 == t1) (emitDupFuel fuel ctx fv t0) $ do
-            tag8 <- emitExtractValue ctx val 0 lI8
-            is0 <- emitICmp ctx "eq" tag8 (mkConstInt 8 0)
-            emitIfElse ctx is0 "dup.eith" (emitDupFuel fuel ctx fv t0) (emitDupFuel fuel ctx fv t1)
-        _ => emitOnSumHeap ctx val si "dup" (emitRetain ctx val)
-  emitDupFuel _ ctx val ty = whenST (isManagedTy ty) $ do
+||| Shared inline/null-niched sum traversal reused by `RcFast.emitDupAt`,
+||| `Drop.dropTyAt`, and `Drop.visitCafAt` so all three emit identical guards.
+public export
+emitInlineSum : EmitCtx s -> String -> SumLayoutInfo -> LlvmVal ->
+                (want : Ty -> ST s Bool) -> (stepOpt : Ty -> LlvmVal -> ST s ()) ->
+                (step : Ty -> LlvmVal -> ST s ()) -> ST s () -> ST s ()
+emitInlineSum ctx pfx si val want stepOpt step onHeap = case si.repr of
+  SLNullPtrOption _ _ _ pty => do
+    nn <- emitICmp ctx "ne" val (nullOptionVal pty)
+    emitIfTrue ctx nn (pfx ++ ".opt") (stepOpt pty val)
+  SLInlineProd slots _ => stepFields 0 (map snd slots)
+  SLInlineOption _ _ slots _ => do
+    tag8 <- emitExtractValue ctx val 0 lI8
+    isP <- emitICmp ctx "ne" tag8 (mkConstInt 8 0)
+    emitIfTrue ctx isP (pfx ++ ".iopt") (stepFields 1 (map snd slots))
+  SLInlineEither t0 _ t1 _ _ => withLlvmTy ctx t0 $ \lt => do
+    fv <- emitExtractValue ctx val 1 lt
+    ifST (t0 == t1) (step t0 fv) $ do
+      tag8 <- emitExtractValue ctx val 0 lI8
+      is0 <- emitICmp ctx "eq" tag8 (mkConstInt 8 0)
+      emitIfElse ctx is0 (pfx ++ ".eith") (step t0 fv) (step t1 fv)
+  _ => onHeap
+  where
+    stepFields : Nat -> List Ty -> ST s ()
+    stepFields _ [] = pure ()
+    stepFields i (t :: ts) = do
+      whenST !(want t) (withLlvmTy ctx t (\lt => emitExtractValue ctx val i lt >>= step t))
+      stepFields (S i) ts
+
+-- O(1) `rankOfSum` + erased `SizeAccessible` rank descent (no bound counter, no list scan).
+emitDupAt : (bound : Nat) -> (0 acc : SizeAccessible bound) -> EmitCtx s -> LlvmVal -> Ty -> ST s ()
+emitDupAt bound acc ctx val (TProd els) = dupProdAt bound acc ctx val 0 els
+  where
+    dupProdAt : (b : Nat) -> (0 a : SizeAccessible b) -> EmitCtx s -> LlvmVal -> Nat -> List Ty -> ST s ()
+    dupProdAt _ _ _ _ _ [] = pure ()
+    dupProdAt b a ctx agg i (t :: ts) = do
+      whenST (isManagedTy t) $ withLlvmTy ctx t $ \lt => do
+        fv <- emitExtractValue ctx agg i lt
+        emitDupAt b a ctx fv t
+      dupProdAt b a ctx agg (S i) ts
+emitDupAt _ _ ctx val TBig = emitOnHeapBig ctx val "incb" (emitRetain ctx)
+emitDupAt bound (Access rec) ctx val (TSum sid) = case rankOfSum ctx.mod.sumOrder sid of
+  Nothing => recordError ctx.mod (ErrOpenType (TSum sid))
+  Just (si, rk) => whenST si.needsRC $
+    let stepChild = \ty, v => case decLTE (S rk) bound of
+          EYes lt => emitDupAt rk (rec rk lt) ctx v ty
+          ENo _   => recordError ctx.mod (ErrOpenType (TSum sid))
+    in emitInlineSum ctx "dup" si val (pure . isManagedTy) stepChild stepChild
+         (emitOnSumHeap ctx val si "dup" (emitRetain ctx val))
+emitDupAt _ _ ctx val TBuilder = do
+  cell <- emitExtractValue ctx val 0 lPtr
+  nn <- emitICmp ctx "ne" cell nullPtr
+  emitIfTrue ctx nn "dupb" (emitRetain ctx cell)
+emitDupAt _ _ ctx val ty = whenST (isManagedTy ty) $ withLlvmTy ctx ty $ \lt =>
+  whenST (lt == lPtr) $ do
     nn <- emitICmp ctx "ne" val nullPtr
     emitIfTrue ctx nn "incm" (emitRetain ctx val)
 
-  dupProdFuel : Nat -> EmitCtx s -> LlvmVal -> Nat -> List Ty -> ST s ()
-  dupProdFuel _ _ _ _ [] = pure ()
-  dupProdFuel fuel ctx agg i (t :: ts) = do
-    whenST (isManagedTy t) $ do
-      fv <- emitExtractValue ctx agg i (llvmTy ctx.mod.layouts t)
-      emitDupFuel fuel ctx fv t
-    dupProdFuel fuel ctx agg (S i) ts
-
 public export
 emitDup : EmitCtx s -> LlvmVal -> Ty -> ST s ()
-emitDup ctx val ty = emitDupFuel (S (sumCount ctx.mod.layouts)) ctx val ty
+emitDup ctx val ty =
+  let b = 3 + sumCount ctx.mod.layouts
+  in emitDupAt b (sizeAccessible b) ctx val ty
 
 public export
 emitIsUnique : EmitCtx s -> LlvmVal -> Ty -> ST s LlvmVal

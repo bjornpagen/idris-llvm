@@ -110,10 +110,12 @@ data CompileError
   | ToolFailed ToolFailure | BadBudget BudgetError | NoBudget | BadCache
   | NoLinkBudget | NoLinkFlags
   | UnreadReport String | UnreadFrames String String | CutFrames String | UnownedFrame String
+  | MissingFrameReceipt String
   | BadReactorStack | StackCycle String | StackMoved
   | EmptyUnits Nat Nat | WrongUnits | WrongImage | MetalElsewhere | PtxElsewhere
   | CheckedWasm | WasmContract ContractError | WasmRefused String WasmRefusal
-  | UnknownHost String String | MissingBinding String
+  | UnknownHost String String | RuntimeTargetMismatch ConcreteTarget ConcreteTarget | MissingBinding String
+  | ArchiveModeMismatch String | MissingArtifact String | ArtifactWriteFailed String
   | BadRustReceipt | BadRustPackage RustDecodeError | RustChanged String | RustConflict ExtSymError
 
 export
@@ -136,6 +138,7 @@ Show CompileError where
   show (UnreadFrames path l)  = "cannot read the stack-size report for " ++ path ++ " at " ++ l
   show (CutFrames path)       = "cannot read the stack-size report for " ++ path ++ " at its end"
   show (UnownedFrame fn)      = "internal error: no function in the stack plan owns the frame of " ++ fn
+  show (MissingFrameReceipt p) = "missing frame receipt for " ++ p
   show BadReactorStack        = "invalid reactor stack report"
   show (StackCycle fn)        = "unbounded native stack cycle through " ++ fn
   show StackMoved             = "stack plan changed while linking"
@@ -150,7 +153,12 @@ Show CompileError where
     "unsupported (wasm): " ++ show why ++ "\n  where: " ++ fn
     ++ "\n  why: wasm\n  guidance: use a closed data type with freestanding operations"
   show (UnknownHost path txt) = "unrecognized host target descriptor in " ++ path ++ ": " ++ txt
+  show (RuntimeTargetMismatch want got) =
+    "runtime target mismatch: requested " ++ targetName want ++ ", runtime built for " ++ targetName got
   show (MissingBinding key)   = "supply an absolute path for " ++ key
+  show (ArchiveModeMismatch p) = "runtime archive mode mismatch: " ++ p
+  show (MissingArtifact p)    = "missing required runtime/output artifact: " ++ p
+  show (ArtifactWriteFailed p) = "final artifact write verification failed: " ++ p
   show BadRustReceipt         = "invalid Rust package binding receipt"
   show (BadRustPackage e)     = show e
   show (RustChanged dir)      = "Rust package contract changed at " ++ dir
@@ -186,7 +194,7 @@ Show UsageError where
   show MissingRule            = "missing rule name after --rewrite-rule"
   show (EmptyPath place)      = "empty path " ++ show place
   show (EmptyName place)      = "empty name " ++ show place
-  show NoInput                = "expected an Idris source or a binary request (try --help)"
+  show NoInput                = "expected an Idris source file (try --help)"
   show ManyInputs             = "multiple input files specified"
   show ManyActions            = "select exactly one checking, compilation or package action"
   show PackageFile            = "a package action takes only a package file"

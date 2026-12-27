@@ -9,8 +9,6 @@ import Core.Env
 import Core.Normalise
 import Core.Value
 
-import Idris.Pretty.Annotations
-
 import Data.DPair
 import Data.String
 import Data.Vect
@@ -23,11 +21,7 @@ import Libraries.Data.List01.Quantifiers
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 
-import Libraries.Text.PrettyPrint.Prettyprinter
-
 %default covering
-
-%hide Symbols.equals
 
 ||| The name a case tree gives the alternative of a function type: the
 ||| type constructor `->`, applied to its domain and codomain.
@@ -104,10 +98,6 @@ record PatInfo (pvar : Name) (vars : Scope) where
   -- the patterns the clause writes. A column made of a part of a pattern
   -- has what of that part is unified.
   unified : Unified
-
-covering
-{vars : _} -> Show (PatInfo n vars) where
-  show pi = show (pat pi) ++ " : " ++ show (argType pi)
 
 HasNames (PatInfo n vars) where
   full gam (MkInfo pat loc argType unified)
@@ -247,27 +237,6 @@ HasNames (NamedPats todo vars) where
   resolved gam [] = pure []
   resolved gam (x::xs) = [| (::) (resolved gam x) (resolved gam xs) |]
 
-covering
-{vars : _} -> {todo : _} -> Show (NamedPats todo vars) where
-  show xs = "[" ++ showAll xs ++ "]"
-    where
-      showAll : {vs, ts : _} -> NamedPats ts vs -> String
-      showAll [] = ""
-      showAll {ts = t :: _} [x]
-          = show t ++ " " ++ show (pat x) ++ " [" ++ show (argType x) ++ "]"
-      showAll {ts = t :: _} (x :: xs)
-          = show t ++ " " ++ show (pat x) ++ " [" ++ show (argType x) ++ "]"
-                     ++ ", " ++ showAll xs
-
-{vars : _} -> {todo : _} -> Pretty IdrisSyntax (NamedPats todo vars) where
-  pretty xs = hsep $ prettyAll xs
-    where
-      prettyAll : {vs, ts : _} -> NamedPats ts vs -> List (Doc IdrisSyntax)
-      prettyAll [] = []
-      prettyAll {ts = t :: _} (x :: xs)
-          = parens (pretty0 t <++> equals <++> pretty (pat x))
-          :: prettyAll xs
-
 Weaken ArgType where
   weakenNs s (Known c ty) = Known c (weakenNs s ty)
   weakenNs s (Stuck fty) = Stuck (weakenNs s fty)
@@ -319,10 +288,6 @@ covering
 {vars : _} -> {todo : _} -> Show (PatClause todo vars) where
   show (MkPatClause _ ps pid rhs)
      = show ps ++ " => " ++ show rhs
-
-{vars : _} -> {todo : _} -> Pretty IdrisSyntax (PatClause todo vars) where
-  pretty (MkPatClause _ ps _ rhs)
-     = pretty ps <++> fatArrow <++> byShow rhs
 
 HasNames (PatClause todo vars) where
   full gam (MkPatClause ns nps i rhs)
@@ -1488,9 +1453,6 @@ mkPatClause fc fn args colTys pid un (ps, rhs)
            Nothing => throw (CaseCompile fc fn DifferingArgNumbers)
            Just eq =>
              do let ns = mkNames zero args colTys ps eq
-                log "compile.casetree" 20 $
-                  "Make pat clause for names " ++ show ns
-                   ++ " in LHS " ++ show ps
                 pure (MkPatClause [] ns pid
                         (rewrite sym (appendNilRightNeutral args) in
                                  (weakenNs (mkSizeOf args) rhs)))
@@ -1517,13 +1479,9 @@ patCompile fc fn phase ty (p :: ps)
          defs <- get Ctxt
          colTys <- mkColTypes defs fc ns ty
          pats <- mkPatClausesFrom 0 ns colTys (p :: ps)
-         -- low verbosity level: pretty print fully resolved names
-         logC "compile.casetree" 5 $ do
+         logC "compile.casetree" 10 $ do
            pats <- traverse toFullNames $ forget pats
-           pure $ "Pattern clauses:\n"
-                ++ show (indent 2 $ vcat $ pretty <$> pats)
-         -- higher verbosity: dump the raw data structure
-         log "compile.casetree" 10 $ show pats
+           pure $ "Pattern clauses:\n" ++ fastConcat (map (\p => "  " ++ show p ++ "\n") pats)
          i <- newRef PName (MkBuilding 0 (runs phase))
          cases <- match fc fn phase colTys pats Nothing
          pure (_ ** (cases, covers !(get PName)))
@@ -1567,9 +1525,8 @@ simpleCase : {auto c : Ref Ctxt Defs} ->
 simpleCase fc phase fn ty clauses
     = do logC "compile.casetree" 5 $
                 do cs <- traverse (\ (_,c,d) => [| MkPair (toFullNames c) (toFullNames d) |]) (forget clauses)
-                   pure $ "simpleCase: Clauses:\n" ++ show (
-                     indent 2 $ vcat $ flip map cs $ \ lrhs =>
-                       byShow (fst lrhs) <++> pretty "=" <++> byShow (snd lrhs))
+                   pure $ "simpleCase: Clauses:\n"
+                        ++ fastConcat (map (\(l, r) => "  " ++ show l ++ " = " ++ show r ++ "\n") cs)
          ps <- traverseList01 (toPatClause fc fn) clauses
          patCompile fc fn phase ty ps
 

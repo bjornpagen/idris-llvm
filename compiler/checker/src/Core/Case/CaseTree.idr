@@ -8,11 +8,11 @@ import Core.TT
 import Data.DPair
 import Data.List
 import Data.String
-import Idris.Pretty.Annotations
+import Decidable.Equality
 
 import Libraries.Data.NameMap
-import Libraries.Text.PrettyPrint.Prettyprinter
 import Libraries.Data.List.SizeOf
+import Libraries.Data.List.Thin
 
 %default total
 
@@ -206,56 +206,6 @@ export
 {vars : _} -> Show (CaseTree vars) where
   show = showCT showTerm ""
 
--- A pattern shown with the patterns it holds shown by a function of its
--- own, so that every recursive call is on a part of its argument.
-mutual
-  showPat : Pat -> String
-  showPat (PAs _ n p) = show n ++ "@(" ++ showPat p ++ ")"
-  showPat (PCon _ n i _ args) = show n ++ " " ++ show i ++ " " ++ showPatList args
-  showPat (PTyCon _ n _ args) = "<TyCon>" ++ show n ++ " " ++ showPatList args
-  showPat (PConst _ c) = show c
-  showPat (PArrow _ x s t) = "(" ++ showPat s ++ " -> " ++ showPat t ++ ")"
-  showPat (PDelay _ _ _ p) = "(Delay " ++ showPat p ++ ")"
-  showPat (PLoc _ n) = show n
-  showPat (PUnmatchable _ tm) = ".(" ++ show tm ++ ")"
-  showPat (PCount _ _ i) = show i
-
-  -- The patterns as `show` shows a list: bracketed, separated by commas.
-  showPatList : List Pat -> String
-  showPatList ps = "[" ++ showSep ", " (showPats ps) ++ "]"
-  showPats : List Pat -> List String
-  showPats [] = []
-  showPats (p :: ps) = showPat p :: showPats ps
-
-export
-Show Pat where
-  show = showPat
-
--- A pattern laid out with the patterns it holds laid out by a function of
--- its own, so that every recursive call is on a part of its argument.
-mutual
-  prettyPat : Prec -> Pat -> Doc IdrisSyntax
-  prettyPat d (PAs _ n p) = pretty0 n <++> keyword "@" <+> parens (prettyPat Open p)
-  prettyPat d (PCon _ n _ _ args) =
-    parenthesise (d > Open) $ hsep (pretty0 n :: prettyPats args)
-  prettyPat d (PTyCon _ n _ args) =
-    parenthesise (d > Open) $ hsep (pretty0 n :: prettyPats args)
-  prettyPat d (PConst _ c) = pretty c
-  prettyPat d (PArrow _ _ p q) =
-    parenthesise (d > Open) $ prettyPat Open p <++> arrow <++> prettyPat Open q
-  prettyPat d (PDelay _ _ _ p) = parens ("Delay" <++> prettyPat Open p)
-  prettyPat d (PLoc _ n) = pretty0 n
-  prettyPat d (PUnmatchable _ tm) = keyword "." <+> parens (byShow tm)
-  prettyPat d (PCount _ _ i) = byShow i
-
-  prettyPats : List Pat -> List (Doc IdrisSyntax)
-  prettyPats [] = []
-  prettyPats (p :: ps) = prettyPat App p :: prettyPats ps
-
-export
-Pretty IdrisSyntax Pat where
-  prettyPrec = prettyPat
-
 -- The alternatives are walked by a function of their own. A constructor's
 -- subtree is reached through the associativity of its scope, a rewrite the
 -- totality checker does not follow, so the walk is covering.
@@ -305,9 +255,26 @@ export covering
 Weaken CaseTree where
   weakenNs ns t = insertCaseNames zero ns t
 
+mutual
+  addTreeRefs : (aTotal : Name) -> NameMap Bool -> CaseTree vars -> NameMap Bool
+  addTreeRefs at ns (Case _ _ scTy alts) = addAltsRefs at (addRefs False at ns scTy) alts
+  addTreeRefs at ns (STerm _ tm) = addRefs False at ns tm
+  addTreeRefs _ ns Unmatched = ns
+  addTreeRefs _ ns Impossible = ns
+
+  addAltsRefs : (aTotal : Name) -> NameMap Bool -> List (CaseAlt vars) -> NameMap Bool
+  addAltsRefs _ ns [] = ns
+  addAltsRefs at ns (alt :: alts) = addAltsRefs at (addAltRefs at ns alt) alts
+
+  addAltRefs : (aTotal : Name) -> NameMap Bool -> CaseAlt vars -> NameMap Bool
+  addAltRefs at ns (ConCase cn _ _ sc) = addTreeRefs at (insertWith (\new, old => new && old) cn False ns) sc
+  addAltRefs at ns (DelayCase _ _ sc) = addTreeRefs at ns sc
+  addAltRefs at ns (ConstCase _ sc) = addTreeRefs at ns sc
+  addAltRefs at ns (DefaultCase sc) = addTreeRefs at ns sc
+
 export
 addRefs : (aTotal : Name) -> NameMap Bool -> CaseTree vars -> NameMap Bool
-addRefs at = foldLeaves (\ns, _, tm => addRefs False at ns tm)
+addRefs = addTreeRefs
 
 export
 getMetas : CaseTree vars -> NameMap Bool
@@ -365,3 +332,206 @@ mutual
   substPats : (to : List (Name, Pat)) -> List Pat -> List Pat
   substPats to [] = []
   substPats to (p :: ps) = substPat to p :: substPats to ps
+
+------------------------------------------------------------------------------
+-- Canonical CaseTree thinning (replaces downstream Front.Builder.smallerTree)
+------------------------------------------------------------------------------
+
+mutual
+  export
+  shrinkCaseTree : Thin xs ys -> CaseTree ys -> Maybe (CaseTree xs)
+  shrinkCaseTree th (Case {name} _ p ty alts) = do
+    MkNVar slot <- shrinkVar th p
+    pure (Case {name} _ slot !(shrink ty th) !(shrinkCaseAlts th alts))
+  shrinkCaseTree th (STerm i t) = STerm i <$> shrink t th
+  shrinkCaseTree _ Impossible = Just Impossible
+  shrinkCaseTree _ Unmatched = Just Unmatched
+
+  shrinkCaseAlts : Thin xs ys -> List (CaseAlt ys) -> Maybe (List (CaseAlt xs))
+  shrinkCaseAlts _ [] = Just []
+  shrinkCaseAlts th (a :: rest) = [| shrinkCaseAlt th a :: shrinkCaseAlts th rest |]
+
+  shrinkCaseAlt : Thin xs ys -> CaseAlt ys -> Maybe (CaseAlt xs)
+  shrinkCaseAlt th (ConCase n k args sc) = ConCase n k args <$> shrinkCaseTree (keeps args th) sc
+  shrinkCaseAlt th (ConstCase c sc) = ConstCase c <$> shrinkCaseTree th sc
+  shrinkCaseAlt th (DelayCase t a sc) = DelayCase t a <$> shrinkCaseTree (Keep (Keep th)) sc
+  shrinkCaseAlt th (DefaultCase sc) = DefaultCase <$> shrinkCaseTree th sc
+
+------------------------------------------------------------------------------
+-- R3 Checked Occurrence Identities (CaseTree & Term)
+------------------------------------------------------------------------------
+
+public export
+elemAt : Nat -> List a -> Maybe a
+elemAt _ [] = Nothing
+elemAt Z (x :: _) = Just x
+elemAt (S k) (_ :: xs) = elemAt k xs
+
+0 justEq : {0 a, b : x} -> Prelude.Just a = Prelude.Just b -> a = b
+justEq Refl = Refl
+
+0 consHead : {0 x, y : a} -> {0 xs, ys : List a} -> x :: xs = y :: ys -> x = y
+consHead Refl = Refl
+
+0 consTail : {0 x, y : a} -> {0 xs, ys : List a} -> x :: xs = y :: ys -> xs = ys
+consTail Refl = Refl
+
+public export
+data AltChild : {0 t : Scoped} -> {0 vs : Scope} -> CaseAlt' t vs -> (0 child : Scope) -> CaseTree' t child -> Type where
+  ConChild     : AltChild (ConCase cn tag cargs sc) (Scope.addInner vs cargs) sc
+  ConstChild   : AltChild (ConstCase c sc) vs sc
+  DelayChild   : AltChild (DelayCase tyNm argNm sc) (Scope.addInner vs [tyNm, argNm]) sc
+  DefaultChild : AltChild (DefaultCase sc) vs sc
+
+0 altChildEq : {0 t : Scoped} -> {0 vs, c1, c2 : Scope} -> {0 alt : CaseAlt' t vs} ->
+               {0 s1 : CaseTree' t c1} -> {0 s2 : CaseTree' t c2} ->
+               AltChild alt c1 s1 -> AltChild alt c2 s2 -> (c1 = c2, s1 = s2)
+altChildEq ConChild     ConChild     = (Refl, Refl)
+altChildEq ConstChild   ConstChild   = (Refl, Refl)
+altChildEq DelayChild   DelayChild   = (Refl, Refl)
+altChildEq DefaultChild DefaultChild = (Refl, Refl)
+
+public export
+data TreeOccurrence : (0 root, leaf : Scope) -> (0 tree : CaseTree' t root) -> (0 sub : CaseTree' t leaf) -> Type where
+  HereTree : TreeOccurrence vs vs tree tree
+  InAlt    : {0 alt : CaseAlt' t vs} -> {0 next : Scope} -> {0 sc : CaseTree' t next} ->
+             (altIdx : Nat) ->
+             (0 atAlt : elemAt altIdx alts = Just alt) ->
+             (0 child : AltChild alt next sc) ->
+             TreeOccurrence next leaf sc sub ->
+             TreeOccurrence vs leaf (Case idx p ty alts) sub
+
+export
+treeOccPath : TreeOccurrence root leaf tree sub -> List Nat
+treeOccPath HereTree = []
+treeOccPath (InAlt i _ _ rest) = i :: treeOccPath rest
+
+public export
+data SameTreeOcc : TreeOccurrence root l1 tree s1 -> TreeOccurrence root l2 tree s2 -> Type where
+  IsSameTreeOcc : {0 leaf : Scope} -> {0 sub : CaseTree' t leaf} ->
+                  {0 o1, o2 : TreeOccurrence root leaf tree sub} ->
+                  SameTreeOcc o1 o2
+
+export
+0 treeOccDeterminesSub : (0 o1 : TreeOccurrence root l1 tree s1) ->
+                         (0 o2 : TreeOccurrence root l2 tree s2) ->
+                         (0 _ : treeOccPath o1 = treeOccPath o2) ->
+                         SameTreeOcc o1 o2
+treeOccDeterminesSub HereTree HereTree _ = IsSameTreeOcc
+treeOccDeterminesSub (InAlt i1 a1 c1 r1) (InAlt i2 a2 c2 r2) eq =
+  case consHead eq of
+    Refl => case justEq (trans (sym a1) a2) of
+      Refl => case altChildEq c1 c2 of
+        (Refl, Refl) => case treeOccDeterminesSub r1 r2 (consTail eq) of
+          IsSameTreeOcc => IsSameTreeOcc
+treeOccDeterminesSub HereTree (InAlt {}) Refl impossible
+treeOccDeterminesSub (InAlt {}) HereTree Refl impossible
+
+public export
+data TermStep
+  = StepAppFn
+  | StepAppArg
+  | StepBindTy
+  | StepBindVal
+  | StepBindSc
+  | StepDelayTy
+  | StepDelayTm
+  | StepForce
+  | StepAsPat
+
+termStepTag : TermStep -> Nat
+termStepTag StepAppFn   = 0
+termStepTag StepAppArg  = 1
+termStepTag StepBindTy  = 2
+termStepTag StepBindVal = 3
+termStepTag StepBindSc  = 4
+termStepTag StepDelayTy = 5
+termStepTag StepDelayTm = 6
+termStepTag StepForce   = 7
+termStepTag StepAsPat   = 8
+
+termStepInj : (x, y : TermStep) -> termStepTag x = termStepTag y -> x = y
+termStepInj StepAppFn   StepAppFn   Refl = Refl
+termStepInj StepAppArg  StepAppArg  Refl = Refl
+termStepInj StepBindTy  StepBindTy  Refl = Refl
+termStepInj StepBindVal StepBindVal Refl = Refl
+termStepInj StepBindSc  StepBindSc  Refl = Refl
+termStepInj StepDelayTy StepDelayTy Refl = Refl
+termStepInj StepDelayTm StepDelayTm Refl = Refl
+termStepInj StepForce   StepForce   Refl = Refl
+termStepInj StepAsPat   StepAsPat   Refl = Refl
+
+export
+Eq TermStep where
+  a == b = termStepTag a == termStepTag b
+
+export
+Ord TermStep where
+  compare a b = compare (termStepTag a) (termStepTag b)
+
+export
+DecEq TermStep where
+  decEq x y = case decEq (termStepTag x) (termStepTag y) of
+    Yes prf => Yes (termStepInj x y prf)
+    No contra => No (\eq => contra (cong termStepTag eq))
+
+public export
+data StepChild : TermStep -> {0 vs : Scope} -> Term vs -> (0 next : Scope) -> Term next -> Type where
+  ChildAppFn    : StepChild StepAppFn (App loc f a) vs f
+  ChildAppArg   : StepChild StepAppArg (App loc f a) vs a
+  ChildBindTy   : StepChild StepBindTy (Bind loc x b sc) vs (binderType b)
+  ChildBindVal  : StepChild StepBindVal (Bind loc x (Let bfc c v ty) sc) vs v
+  ChildBindPVal : StepChild StepBindVal (Bind loc x (PLet bfc c v ty) sc) vs v
+  ChildBindSc   : StepChild StepBindSc (Bind loc x b sc) (Scope.bind vs x) sc
+  ChildDelayTy  : StepChild StepDelayTy (TDelay loc d ty tm) vs ty
+  ChildDelayTm  : StepChild StepDelayTm (TDelay loc d ty tm) vs tm
+  ChildForce    : StepChild StepForce (TForce loc r tm) vs tm
+  ChildAsPat    : StepChild StepAsPat (As loc side as pat) vs pat
+
+0 stepChildEq : {0 st : TermStep} -> {0 vs, n1, n2 : Scope} -> {0 tm : Term vs} ->
+                {0 c1 : Term n1} -> {0 c2 : Term n2} ->
+                StepChild st tm n1 c1 -> StepChild st tm n2 c2 -> (n1 = n2, c1 = c2)
+stepChildEq ChildAppFn    ChildAppFn    = (Refl, Refl)
+stepChildEq ChildAppArg   ChildAppArg   = (Refl, Refl)
+stepChildEq ChildBindTy   ChildBindTy   = (Refl, Refl)
+stepChildEq ChildBindVal  ChildBindVal  = (Refl, Refl)
+stepChildEq ChildBindPVal ChildBindPVal = (Refl, Refl)
+stepChildEq ChildBindSc   ChildBindSc   = (Refl, Refl)
+stepChildEq ChildDelayTy  ChildDelayTy  = (Refl, Refl)
+stepChildEq ChildDelayTm  ChildDelayTm  = (Refl, Refl)
+stepChildEq ChildForce    ChildForce    = (Refl, Refl)
+stepChildEq ChildAsPat    ChildAsPat    = (Refl, Refl)
+
+public export
+data TermOccurrence : (0 outer, inner : Scope) -> (0 root : Term outer) -> (0 sub : Term inner) -> Type where
+  HereTerm : TermOccurrence vs vs tm tm
+  InStep   : {0 next : Scope} -> {0 child : Term next} ->
+             (step : TermStep) ->
+             (0 edge : StepChild step tm next child) ->
+             TermOccurrence next inner child sub ->
+             TermOccurrence vs inner tm sub
+
+export
+termOccPath : TermOccurrence outer inner root sub -> List TermStep
+termOccPath HereTerm = []
+termOccPath (InStep s _ r) = s :: termOccPath r
+
+public export
+data SameTermOcc : TermOccurrence outer i1 root s1 -> TermOccurrence outer i2 root s2 -> Type where
+  IsSameTermOcc : {0 inner : Scope} -> {0 sub : Term inner} ->
+                  {0 o1, o2 : TermOccurrence outer inner root sub} ->
+                  SameTermOcc o1 o2
+
+export
+0 termOccDeterminesSub : (0 o1 : TermOccurrence outer i1 root s1) ->
+                         (0 o2 : TermOccurrence outer i2 root s2) ->
+                         (0 _ : termOccPath o1 = termOccPath o2) ->
+                         SameTermOcc o1 o2
+termOccDeterminesSub HereTerm HereTerm _ = IsSameTermOcc
+termOccDeterminesSub (InStep s1 e1 r1) (InStep s2 e2 r2) eq =
+  case consHead eq of
+    Refl => case stepChildEq e1 e2 of
+      (Refl, Refl) => case termOccDeterminesSub r1 r2 (consTail eq) of
+        IsSameTermOcc => IsSameTermOcc
+termOccDeterminesSub HereTerm (InStep {}) Refl impossible
+termOccDeterminesSub (InStep {}) HereTerm Refl impossible

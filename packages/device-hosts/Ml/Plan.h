@@ -57,12 +57,10 @@ enum class BindingAccess : uint8_t {
 
 enum class ErrorRule : uint8_t {
   ParseSyntax,
-  DuplicateId,
   UnknownReference,
   InvalidAlignment,
   InvalidLayout,
   AliasOutOfBounds,
-  AliasCycle,
   ReadOnlyWriteViolation,
   DagCycle,
   UnresolvedExtent,
@@ -95,11 +93,6 @@ struct DTypeInfo {
   uint64_t elem_bytes;
 };
 
-struct ScalarKindInfo {
-  const char* name;
-  uint64_t byte_size;
-};
-
 constexpr DTypeInfo dtypeInfo(DType dt) {
   switch (dt) {
     case DType::F32:  return {"f32", 4u};
@@ -112,34 +105,17 @@ constexpr DTypeInfo dtypeInfo(DType dt) {
   }
 }
 
-constexpr ScalarKindInfo scalarKindInfo(ScalarKind k) {
-  switch (k) {
-    case ScalarKind::U32: return {"u32", 4u};
-    case ScalarKind::U64: return {"u64", 8u};
-    case ScalarKind::I64: return {"i64", 8u};
-    case ScalarKind::F32: return {"f32", 4u};
-  }
-}
-
-constexpr const char* bufferRoleName(BufferRole role) {
-  switch (role) {
-    case BufferRole::ReadOnlyWeight:   return "readonly_weight";
-    case BufferRole::MutableState:     return "mutable_state";
-    case BufferRole::CallerInput:      return "caller_input";
-    case BufferRole::CallerOutput:     return "caller_output";
-    case BufferRole::ScratchWorkspace: return "scratch_workspace";
-  }
+constexpr uint64_t scalarKindBytes(ScalarKind k) {
+  return (k == ScalarKind::U64 || k == ScalarKind::I64) ? 8u : 4u;
 }
 
 constexpr const char* errorRuleName(ErrorRule r) {
   switch (r) {
     case ErrorRule::ParseSyntax:            return "parse_syntax";
-    case ErrorRule::DuplicateId:            return "duplicate_id";
     case ErrorRule::UnknownReference:       return "unknown_reference";
     case ErrorRule::InvalidAlignment:       return "invalid_alignment";
     case ErrorRule::InvalidLayout:          return "invalid_layout";
     case ErrorRule::AliasOutOfBounds:       return "alias_out_of_bounds";
-    case ErrorRule::AliasCycle:             return "alias_cycle";
     case ErrorRule::ReadOnlyWriteViolation: return "readonly_write_violation";
     case ErrorRule::DagCycle:               return "dag_cycle";
     case ErrorRule::UnresolvedExtent:       return "unresolved_extent";
@@ -233,7 +209,7 @@ struct KernelBinding {
 };
 
 struct Program {
-  std::string entry, digest, source;
+  std::string entry, digest, source, schedule;
   uint64_t features, static_scratch, dynamic_scratch;
   uint32_t registers;
   uint8_t numeric;
@@ -309,12 +285,15 @@ class ValidatedPlan {
  public:
   ValidatedPlan(ValidatedPlan&&) = default;
   static std::expected<ValidatedPlan, PlanError> decode(
-      std::string_view bytes, std::string_view expected, const std::filesystem::path& dir);
+      std::string_view bytes, std::string_view expected, const std::filesystem::path& dir,
+      std::string_view expected_requests = {}, std::string_view expected_build = {});
   bool validPayload(AllocIdx idx, std::span<const uint8_t> bytes) const;
   bool hasIndexLaw(AllocIdx idx) const;
 
   const std::string& name() const { return plan_.name; }
   Profile profile() const { return plan_.profile; }
+  const std::string& requestsDigest() const { return requests_digest_; }
+  const std::string& buildDigest() const { return build_digest_; }
   const Program& program(const KernelSpec& k) const { return plan_.programs[k.program]; }
   const std::vector<ExtentLaw>& laws() const { return plan_.laws; }
   const std::vector<std::string>& extentNames() const {
@@ -344,6 +323,7 @@ class ValidatedPlan {
   ValidatedPlan() = default;
   // Immutable at admission and consumed exactly once by a prepared session.
   std::vector<std::unique_ptr<const char[]>> weights_;
+  std::string requests_digest_, build_digest_;
   ExecutionPlan plan_;
   std::vector<ResolvedAlloc> resolved_allocs_;
   std::vector<PhysicalBufferSpec> physical_buffers_;
@@ -396,22 +376,9 @@ struct ResolvedPlanDispatch {
 std::expected<ResolvedPlanDispatch, PlanError> resolvePlanDispatches(
     const ValidatedPlan& plan, const ExtentValues& extents);
 
-// Safetensors header inspection (reads ONLY the 8-byte header length + small
-// JSON header via pread — never touches tensor payload bytes).
-struct SafetensorsTensorInfo {
-  std::string tensor_name;
-  DType dtype = DType::BF16;
-  std::vector<uint64_t> shape;
-  uint64_t file_offset = 0;
-  uint64_t byte_length = 0;
-  uint64_t file_size = 0;
-};
-
-std::expected<SafetensorsTensorInfo, PlanError> inspectSafetensorsTensor(
-    const std::filesystem::path& shard_path, std::string_view tensor_name);
-
 std::expected<ValidatedPlan, PlanError> readPlan(
-    const std::filesystem::path& path, std::string_view expected);
+    const std::filesystem::path& path, std::string_view expected,
+    std::string_view expected_requests = {}, std::string_view expected_build = {});
 
 }  // namespace idris::ml
 

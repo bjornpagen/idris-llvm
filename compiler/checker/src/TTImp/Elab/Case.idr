@@ -311,10 +311,8 @@ caseBlock {vars} rigc elabinfo fc nest env opts scr scrtm scrty caseRig alts exp
                             (maybe (Bind fc scrn (Pi fc caseRig Explicit scrty)
                                        (weaken caseretty))
                                    (const caseretty) splitOn)
-         -- If we can normalise the type without the result being excessively
-         -- big do it. It's the depth of stuck applications - 10 is already
-         -- pretty much unreadable!
-         casefnty <- normaliseSizeLimit defs 10 Env.empty casefnty (pure casefnty)
+         -- Use the single scope-indexed, sharing-preserving readback.
+         casefnty <- normaliseHoles defs Env.empty casefnty
          (casefnty, taking) <- takenAs splitOn casefnty
 
          logEnv "elab.case" 10 "Case env" env

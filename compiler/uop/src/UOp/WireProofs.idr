@@ -29,6 +29,7 @@ import UOp.Wire
 public export
 CanonConst : ConstVal -> Type
 CanonConst (CBits w _ n) = maskBits w n = n
+CanonConst (CFin b v)    = canonFin b v = True
 CanonConst _             = ()
 
 public export
@@ -71,11 +72,18 @@ wireListElemsRoundtrip : {0 enc : a -> List Bits8} -> ((x : a) -> Either WireErr
                          (xs : List a) ->
                          Either WireError (Proven ((rest : List Bits8) ->
                            decodeListElems dec (length xs) (encodeListElems enc xs ++ rest) = Right (xs, rest)))
-wireListElemsRoundtrip _   []        = Right (Because (\_ => Refl))
-wireListElemsRoundtrip law (x :: xs) = do
-  hx <- law x
-  Because hxs <- wireListElemsRoundtrip law xs
-  Right (Because (\rest => rewrite ahead hx (encodeListElems enc xs) rest in rewrite hxs rest in Refl))
+wireListElemsRoundtrip law xs = go xs (Because (\_ => Refl)) (\p => p)
+  where
+    0 ListLaw : List a -> Type
+    ListLaw ys = (rest : List Bits8) ->
+                 decodeListElems dec (length ys) (encodeListElems enc ys ++ rest) = Right (ys, rest)
+
+    go : (ys : List a) -> Proven (ListLaw []) -> (0 k : ListLaw ys -> ListLaw xs) ->
+         Either WireError (Proven (ListLaw xs))
+    go [] (Because _) k = Right (Because (k (\_ => Refl)))
+    go (y :: ys) seed k = do
+      hy <- law y
+      go ys seed (\hRest => k (\rest => rewrite ahead hy (encodeListElems enc ys) rest in rewrite hRest rest in Refl))
 
 public export
 wireListRoundtrip : {0 enc : a -> List Bits8} -> ((x : a) -> Either WireError (Reads enc dec x)) ->
@@ -166,16 +174,6 @@ encodeTyElemsOntoApp (t :: ts) acc =
   rewrite encodeTyElemsOntoApp ts acc in
   encodeTyOntoApp t (encodeTyElemsOnto ts acc)
 
-0 wirePacked4DecodeRoundtrip : (k : Packed4Kind) -> packed4Decode (packed4Code k) = Just k
-wirePacked4DecodeRoundtrip P4E2M1 = Refl
-wirePacked4DecodeRoundtrip P4S4   = Refl
-wirePacked4DecodeRoundtrip P4U4   = Refl
-
-0 wireOwnershipDecodeRoundtrip : (m : OwnershipMode) -> ownershipDecode (ownershipCode m) = Just m
-wireOwnershipDecodeRoundtrip Borrow = Refl
-wireOwnershipDecodeRoundtrip Owned  = Refl
-wireOwnershipDecodeRoundtrip Unique = Refl
-
 0 TyReads : Ty -> Type
 TyReads t = (rest : List Bits8) -> (acc : SizeAccessible (encodeTyOnto t rest)) ->
             (p : LT (length rest) (length (encodeTyOnto t rest)) **
@@ -206,7 +204,12 @@ mutual
     (LTESucc (lteSuccRight (lteSuccRight reflexive)) **
       rewrite widthCodeRoundtrip w in rewrite signedCodeRoundtrip s in Refl)))
   wireTyAccRoundtrip (TPacked4 k) = Right (Because (\_, (Access _) =>
-    (LTESucc (lteSuccRight reflexive) ** rewrite wirePacked4DecodeRoundtrip k in Refl)))
+    (LTESucc (lteSuccRight reflexive) ** rewrite packed4Law k in Refl)))
+    where
+      0 packed4Law : (x : Packed4Kind) -> packed4Decode (packed4Code x) = Just x
+      packed4Law P4E2M1 = Refl
+      packed4Law P4S4   = Refl
+      packed4Law P4U4   = Refl
   wireTyAccRoundtrip (TSum n) = Right (Because (\rest, (Access _) =>
     let (q ** eqN) = wireNatBoundLaw n rest
     in (LTESucc q ** rewrite eqN in Refl)))
@@ -309,6 +312,25 @@ literalReads : (w : Width) -> (s : Signedness) -> (n : Integer) -> (0 digits : R
 literalReads w s n digits (Yes masked) = Right (Back (back (bitsLaw w s n masked digits)))
 literalReads w s n _      (No _)       = Left (ErrNonCanonicalBits w n)
 
+0 finLaw : (b, v : Bits64) -> canonFin b v = True ->
+           Reads Wire.encodeBits64LE Wire.decodeBits64LE b ->
+           Reads Wire.encodeBits64LE Wire.decodeBits64LE v ->
+           Reads Wire.encodeConst Wire.decodeConst (CFin b v)
+finLaw b v ok bound value = Back (\rest =>
+  rewrite ahead bound (encodeBits64LE v) rest in
+  rewrite back value rest in
+  validFin (decideBool (canonFin b v)))
+  where
+    validFin : (d : BoolDec (canonFin b v)) -> checkCanonFin b v rest d = Right (CFin b v, rest)
+    validFin (IsTrue _)   = Refl
+    validFin (IsFalse no) = void (absurd (trans (sym no) ok))
+
+finReads : (b, v : Bits64) -> (0 bound : Reads Wire.encodeBits64LE Wire.decodeBits64LE b) ->
+           (0 value : Reads Wire.encodeBits64LE Wire.decodeBits64LE v) ->
+           BoolDec (canonFin b v) -> Either WireError (Reads Wire.encodeConst Wire.decodeConst (CFin b v))
+finReads b v bound value (IsTrue ok)  = Right (Back (back (finLaw b v ok bound value)))
+finReads b v _     _     (IsFalse _)  = Left (ErrNonCanonicalFin b v)
+
 public export
 wireConstRoundtrip : (c : ConstVal) -> Either WireError (Reads Wire.encodeConst Wire.decodeConst c)
 wireConstRoundtrip CUnit         = Right (Back (\_ => Refl))
@@ -335,7 +357,7 @@ wireConstRoundtrip (CAtom s c) = Right (Back (\rest =>
 wireConstRoundtrip (CFin b v) = do
   bound <- bits64Reads b
   value <- bits64Reads v
-  Right (Back (\rest => rewrite ahead bound (encodeBits64LE v) rest in rewrite back value rest in Refl))
+  finReads b v bound value (decideBool (canonFin b v))
 
 0 refusal : (w : Width) -> (s : Signedness) -> (n : Integer) -> Not (n = maskBits w n) ->
             Reads Wire.encodeInteger Wire.decodeInteger n -> (rest : List Bits8) ->
@@ -359,6 +381,32 @@ wireConstRejectsNonCanon : (w : Width) -> (s : Signedness) -> (n : Integer) -> (
 wireConstRejectsNonCanon w s n bad = do
   digits <- integerReads n
   Right (Because (refusal w s n bad digits))
+
+0 finRefusal : (b, v : Bits64) -> (0 bad : canonFin b v = False) ->
+               (0 bound : Reads Wire.encodeBits64LE Wire.decodeBits64LE b) ->
+               (0 value : Reads Wire.encodeBits64LE Wire.decodeBits64LE v) -> (rest : List Bits8) ->
+               decodeConst (constTagCode CTFin :: encodeBits64LE b ++ encodeBits64LE v ++ rest) =
+               Left (ErrNonCanonicalFin b v)
+finRefusal b v bad bound value rest =
+  rewrite appendAssociative (encodeBits64LE b) (encodeBits64LE v) rest in
+  rewrite ahead bound (encodeBits64LE v) rest in
+  rewrite back value rest in
+  reject (decideBool (canonFin b v))
+  where
+    reject : (d : BoolDec (canonFin b v)) -> checkCanonFin b v rest d = Left (ErrNonCanonicalFin b v)
+    reject (IsTrue ok) = void (absurd (trans (sym bad) ok))
+    reject (IsFalse _) = Refl
+
+||| Out-of-range or uninhabited `CFin` wire payloads (`not (b >= 2 && v < b)`) are always rejected.
+public export
+wireConstRejectsBadFin : (b, v : Bits64) -> (0 bad : canonFin b v = False) ->
+  Either WireError (Proven ((rest : List Bits8) ->
+    decodeConst (constTagCode CTFin :: encodeBits64LE b ++ encodeBits64LE v ++ rest) =
+    Left (ErrNonCanonicalFin b v)))
+wireConstRejectsBadFin b v bad = do
+  bound <- bits64Reads b
+  value <- bits64Reads v
+  Right (Because (finRefusal b v bad bound value))
 
 0 openRoundtrip : (m : Bits64) -> (0 nz : (m == 0) = False) -> (rest : List Bits8) ->
                   openFormation m rest = Right (OpenFields m nz, rest)
@@ -448,7 +496,7 @@ stepRoundtrip (MkScalarStep _ _ (ReduceFMax {flt = AFF64})) = Refl
 
 public export
 instructionRoundtrip : (ins : Instruction) ->
-                       Either WireError (Reads encodeFields (decodeFields (instructionOp ins)) ins)
+                       Either WireError (Reads Wire.encodeFields (Wire.decodeFields (instructionOp ins)) ins)
 instructionRoundtrip InstWhere      = Right (Back (\_ => Refl))
 instructionRoundtrip InstTag        = Right (Back (\_ => Refl))
 instructionRoundtrip InstApply      = Right (Back (\_ => Refl))
@@ -539,26 +587,41 @@ instructionRoundtrip (InstExchange sc ch) = Right (Back (\_ =>
   rewrite wireMemScopeRoundtrip sc in rewrite wireCacheHintRoundtrip ch in Refl))
 instructionRoundtrip (InstShuffle sm) = Right (Back (\_ => rewrite wireShuffleRoundtrip sm in Refl))
 
-0 resultLaw : (nd : UOpNode) -> Reads Wire.encodeTy Wire.decodeTy nd.ty ->
+0 ResultReads : UOpNode -> Maybe Ty -> Type
+ResultReads nd Nothing  = Reads Wire.encodeTy Wire.decodeTy nd.ty
+ResultReads _  (Just _) = ()
+
+0 resultLaw : (nd : UOpNode) -> (m : Maybe Ty) ->
+              (0 same : intrinsicResult nd.instr = m) ->
+              (0 _ : ResultReads nd m) ->
               (rest : List Bits8) -> decodeResult (intrinsicResult nd.instr) (encodeResult nd ++ rest) = Right (nd.ty, rest)
-resultLaw nd law rest with (intrinsicResult nd.instr) proof known
+resultLaw nd Nothing  same law rest with (intrinsicResult nd.instr)
   _ | Nothing = back law rest
-  _ | Just t  = cong (\x => Right (x, rest)) (trans (sym (cong (pick nd.ty) known)) (fixedTy nd))
+  _ | Just _  = absurd same
+resultLaw nd (Just t) same _   rest with (intrinsicResult nd.instr) proof known
+  _ | Nothing = absurd same
+  _ | Just _  = cong (\x => Right (x, rest)) (trans (sym (cong (pick nd.ty) known)) (fixedTy nd))
+
+resultReads : (nd : UOpNode) -> (m : Maybe Ty) -> Either WireError (Proven (ResultReads nd m))
+resultReads nd Nothing = case wireTyRoundtrip nd.ty of
+  Left err => Left err
+  Right r  => Right (Because r)
+resultReads _  (Just _) = Right (Because ())
 
 public export
 wireNodeRoundtrip : (nd : UOpNode) ->
-                    Either WireError (Reads encodeNode decodeNode nd)
+                    Either WireError (Reads Wire.encodeNode Wire.decodeNode nd)
 wireNodeRoundtrip nd = do
   srcs <- wireListRoundtrip idReads nd.src
   fields <- instructionRoundtrip nd.instr
-  ty <- wireTyRoundtrip nd.ty
+  Because ty <- resultReads nd (intrinsicResult nd.instr)
   Right (Back (\rest =>
     rewrite ahead (ident nd.nodeId) (opCode nd.op :: (encodeId nd.home ++ encodeList encodeId nd.src ++ encodeFields nd.instr ++ encodeResult nd)) rest in
     rewrite opCodeRoundtrip nd.op in
     rewrite ahead (ident nd.home) (encodeList encodeId nd.src ++ encodeFields nd.instr ++ encodeResult nd) rest in
     rewrite ahead srcs (encodeFields nd.instr ++ encodeResult nd) rest in
     rewrite ahead fields (encodeResult nd) rest in
-    rewrite resultLaw nd ty rest in
+    rewrite resultLaw nd (intrinsicResult nd.instr) Refl ty rest in
     rewrite allocatedReadback nd in Refl))
 
 public export
@@ -567,7 +630,12 @@ wireParameterRoundtrip (t, m) = do
   ty <- wireTyRoundtrip t
   Right (Back (\rest =>
     rewrite ahead ty [ownershipCode m] rest in
-    rewrite wireOwnershipDecodeRoundtrip m in Refl))
+    rewrite ownershipLaw m in Refl))
+  where
+    0 ownershipLaw : (x : OwnershipMode) -> ownershipDecode (ownershipCode x) = Just x
+    ownershipLaw Borrow = Refl
+    ownershipLaw Owned  = Refl
+    ownershipLaw Unique = Refl
 
 public export
 wireClosSigRoundtrip : (sig : ClosSig) -> Either WireError (Reads Wire.encodeClosSig Wire.decodeClosSig sig)
@@ -601,7 +669,7 @@ wireRegionRoundtrip (MkRegionNode rid par knd args decls ss tm) = do
     rewrite decodeIdLaw tm rest in Refl))
 
 public export
-wireFnBodyRoundtrip : (fg : FnGraph) -> Either WireError (Reads encodeFnBody decodeFnBody fg)
+wireFnBodyRoundtrip : (fg : FnGraph) -> Either WireError (Reads Wire.encodeFnBody Wire.decodeFnBody fg)
 wireFnBodyRoundtrip (MkFnGraph fn nm rt root nds rgs) = do
   name <- wireStringRoundtrip nm
   ty <- wireTyRoundtrip rt
@@ -615,23 +683,24 @@ wireFnBodyRoundtrip (MkFnGraph fn nm rt root nds rgs) = do
     rewrite ahead nodes (encodeList encodeRegion rgs) rest in
     rewrite back regions rest in Refl))
 
-rootReads : (roots : List1 FnId) -> Either WireError (Reads encodeRoots decodeRoots roots)
+rootReads : (roots : List1 FnId) -> Either WireError (Reads Wire.encodeRoots Wire.decodeRoots roots)
 rootReads (x ::: xs) = do
   more <- wireListRoundtrip idReads xs
   Right (Back (\rest =>
     rewrite ahead (ident x) (encodeList encodeId xs) rest in rewrite back more rest in Refl))
 
-0 moduleReads : (roots : List1 FnId) -> (rows : List Bits8) -> (fns : List FnGraph) ->
-                Reads encodeRoots decodeRoots roots ->
+0 moduleReads : {0 sums : _} -> {0 closures : _} ->
+                (roots : List1 FnId) -> (rows : List Bits8) -> (fns : List FnGraph) ->
+                Reads Wire.encodeRoots Wire.decodeRoots roots ->
                 Reads (encodeList Wire.encodeSumDecl) (decodeList Wire.decodeSumDecl) sums ->
                 Reads (encodeList Wire.encodeClosSig) (decodeList Wire.decodeClosSig) closures ->
                 addresses roots (length fns) fns = Right () ->
-                decodeListElems decodeFnBody (length fns) rows = Right (fns, []) ->
-                decodeModule (uirModMagic ++ encodeRoots roots ++ encodeList encodeSumDecl sums ++ encodeList encodeClosSig closures
+                decodeListElems Wire.decodeFnBody (length fns) rows = Right (fns, []) ->
+                decodeModule (Wire.uirModMagic ++ Wire.encodeRoots roots ++ encodeList Wire.encodeSumDecl sums ++ encodeList Wire.encodeClosSig closures
                               ++ encodeNat (length fns) ++ rows) = Right (MkUIRModule roots (boundAt (length fns)) sums closures fns)
 moduleReads {sums} {closures} roots rows fns first products families valid read =
-  rewrite back first (encodeList encodeSumDecl sums ++ encodeList encodeClosSig closures ++ encodeNat (length fns) ++ rows) in
-  rewrite back products (encodeList encodeClosSig closures ++ encodeNat (length fns) ++ rows) in
+  rewrite back first (encodeList Wire.encodeSumDecl sums ++ encodeList Wire.encodeClosSig closures ++ encodeNat (length fns) ++ rows) in
+  rewrite back products (encodeList Wire.encodeClosSig closures ++ encodeNat (length fns) ++ rows) in
   rewrite back families (encodeNat (length fns) ++ rows) in
   rewrite decodeNatLaw (length fns) rows in
   rewrite read in rewrite valid in Refl
@@ -645,11 +714,14 @@ wireModuleRoundtrip (MkUIRModule roots next sums closures fns) with (addresses r
     products <- wireListRoundtrip (wirePairRoundtrip natReads (wireListRoundtrip (wireListRoundtrip wireTyRoundtrip))) sums
     families <- wireListRoundtrip wireClosSigRoundtrip closures
     Because rows <- wireListElemsRoundtrip wireFnBodyRoundtrip fns
-    Because size <- agree (ErrUnwritableFunction (idAt (length fns))) (length fns) next.size
+    size <- case decNat (length fns) next.size of
+              Yes eq => Right (Because eq)
+              No _   => Left (ErrUnwritableFunction (idAt (length fns)))
+    let Because sizeEq = size
     Right (Because (trans
       (moduleReads roots _ fns first products families valid
-        (replace {p = \bs => decodeListElems decodeFnBody (length fns) bs = Right (fns, [])} (appendNilRightNeutral _) (rows [])))
-      (cong (\end => Right (MkUIRModule roots end sums closures fns)) (trans (cong boundAt size) (boundAtSize next)))))
+        (replace {p = \bs => decodeListElems Wire.decodeFnBody (length fns) bs = Right (fns, [])} (appendNilRightNeutral _) (rows [])))
+      (cong (\end => Right (MkUIRModule roots end sums closures fns)) (trans (cong boundAt sizeEq) (boundAtSize next)))))
 
 -- Converse canonicality: whatever a decoder answers is written back as the bytes it took
 
@@ -767,7 +839,7 @@ mutual
       _ | [] = Failed
       _ | b1 :: r1 with (packed4Decode b1) proof hk
         _ | Nothing = Failed
-        _ | Just k = Gave (cong2 (\t, p => t :: p :: r1) (tyTagFromCodeCanon tag TyTPacked4 hit) (packed4DecodeCanon b1 k hk))
+        _ | Just k = Gave (cong2 (\t, p => t :: p :: r1) (tyTagFromCodeCanon tag TyTPacked4 hit) (packed4FromCodeCanon b1 k hk))
     _ | Just TyTProd =
       andThen (boundedCanon (decodeNat rest) (decodeNatCanon rest)) $ \(n, Element r1 q), en =>
       andThen (decodeTyListAccCanon n r1 (rec r1 (LTESucc q))) $ \(ts, Element r2 _), (len, ets) =>
@@ -836,6 +908,12 @@ WroteConst bs (c, rest) = (CanonConst c, encodeConst c ++ rest = bs)
 checkedCanon w s n rest (Yes eq) all = Gave (sym eq, rewrite sym eq in all)
 checkedCanon _ _ _ _    (No _)   _   = Failed
 
+0 checkedFinCanon : (b, v : Bits64) -> (rest : List Bits8) -> (ok : BoolDec (canonFin b v)) ->
+                    constTagCode CTFin :: ((encodeBits64LE b ++ encodeBits64LE v) ++ rest) = bs ->
+                    Yields (WroteConst bs) (checkCanonFin b v rest ok)
+checkedFinCanon _ _ _ (IsTrue p)  all = Gave (p, all)
+checkedFinCanon _ _ _ (IsFalse _) _   = Failed
+
 public export
 0 decodeConstCanon : (bs : List Bits8) -> Yields (WroteConst bs) (decodeConst bs)
 decodeConstCanon bs = andThen (decodeTagCanon constTagFromCodeCanon bs) $ \(tag, r0), e0 => case tag of
@@ -855,7 +933,8 @@ decodeConstCanon bs = andThen (decodeTagCanon constTagFromCodeCanon bs) $ \(tag,
     andThen (decodeNatCanon r1) $ \(_, _), ec => Gave ((), tagged e0 (join (encodeNat s) es ec))
   CTFin  =>
     andThen (decodeBits64LECanon r0) $ \(b, r1), eb =>
-    andThen (decodeBits64LECanon r1) $ \(_, _), ev => Gave ((), tagged e0 (join (encodeBits64LE b) eb ev))
+    andThen (decodeBits64LECanon r1) $ \(v, r2), ev =>
+    checkedFinCanon b v r2 _ (tagged e0 (join (encodeBits64LE b) eb ev))
 
 public export
 0 decodeHoleKindCanon : Canonical Wire.encodeHoleKind Wire.decodeHoleKind
@@ -1022,7 +1101,7 @@ public export
 0 decodeParameterCanon : Canonical Wire.encodeParameter Wire.decodeParameter
 decodeParameterCanon bs =
   andThen (decodeTyCanon bs) $ \(ty, r1), et =>
-  andThen (decodeTagCanon ownershipDecodeCanon r1) $ \(_, _), em => Gave $ join (encodeTy ty) et em
+  andThen (decodeTagCanon ownershipFromCodeCanon r1) $ \(_, _), em => Gave $ join (encodeTy ty) et em
 
 public export
 0 decodeClosSigCanon : Canonical Wire.encodeClosSig Wire.decodeClosSig
@@ -1049,3 +1128,118 @@ decodeRegionCanon bs =
   Gave $ join (encodeId rid) e1 $ join (encodeMaybe encodeId par) e2 $ tagged e3 $
   join (encodeList encodeBlockArg args) e4 $ join (encodeList (encodePair encodeNat encodeId) decls) e5 $
   join (encodeList encodeId ss) e6 e7
+
+0 readNodeFields : (nid : UOpId) -> (ty : Ty) -> (hm : RegionId) -> (srcs : List UOpId) -> (ins : Instruction) ->
+                   (nd : UOpNode) -> readNode nid ty hm srcs ins = Right nd ->
+                   (nd.nodeId = nid, nd.home = hm, nd.src = srcs, nd.instr = ins, nd.ty = pick ty (intrinsicResult ins))
+readNodeFields nid ty hm srcs ins nd eq with (arityOf (operandCount ins) srcs)
+  _ | No _  = absurd eq
+  _ | Yes _ = case eq of Refl => (Refl, Refl, Refl, Refl, Refl)
+
+0 decodeResultWrite : (ins : Instruction) -> (t : Ty) -> (bs : List Bits8) -> (nd : UOpNode) ->
+                      (0 eIns : nd.instr = ins) -> (pair : (Ty, List Bits8)) ->
+                      (0 hRes : decodeResult (intrinsicResult ins) bs = Right pair) ->
+                      (0 eTy : nd.ty = pick (fst pair) (intrinsicResult ins)) ->
+                      Wire.encodeResult nd ++ snd pair = bs
+decodeResultWrite ins _ bs nd eIns (t, r) hRes eTy with (intrinsicResult ins) proof hInt
+  _ | Just _ = rewrite eIns in rewrite hInt in case hRes of Refl => Refl
+  _ | Nothing =
+    let ok = answered (decodeTyCanon bs) hRes
+    in rewrite eIns in rewrite hInt in rewrite eTy in ok
+
+0 flatNode : (x, y, z, w, r : List Bits8) -> (x ++ (y ++ (z ++ w))) ++ r = (x ++ y) ++ (z ++ (w ++ r))
+flatNode x y z w r =
+  trans (sym (appendAssociative x (y ++ (z ++ w)) r)) $
+  trans (cong (x ++) (sym (appendAssociative y (z ++ w) r))) $
+  trans (cong (x ++) (cong (y ++) (sym (appendAssociative z w r)))) $
+  appendAssociative x y (z ++ (w ++ r))
+
+0 finishNodeCanon : {0 bs : List Bits8} -> (nid : UOpId) -> (op : Op) -> (hm : RegionId) -> (srcs : List UOpId) ->
+                    (r4 : List Bits8) -> (pair : (Instruction, List Bits8)) ->
+                    (0 okFields : WroteFields op r4 pair) ->
+                    (0 prefixEq : encodeId {space = Definitions} nid ++ (opCode op :: ((encodeId {space = Regions} hm ++ encodeList (encodeId {space = Definitions}) srcs) ++ r4)) = bs) ->
+                    Yields (Wrote Wire.encodeNode bs) (finishNode nid hm srcs pair)
+finishNodeCanon nid op hm srcs r4 (ins, r5) (opEq, _, ef) prefixEq with (decodeResult (intrinsicResult ins) r5) proof hRes
+  _ | Left _ = Failed
+  _ | Right (ty, r6) with (readNode nid ty hm srcs ins) proof hRead
+    _ | Left _ = Failed
+    _ | Right nd =
+      let (eId, eHm, eSrc, eIns, eTy) = readNodeFields nid ty hm srcs ins nd hRead
+          resEq = decodeResultWrite ins TUnit r5 nd eIns (ty, r6) hRes eTy
+          bodyEq = the (Wire.encodeFields ins ++ (Wire.encodeResult nd ++ r6) = r4)
+                       (trans (cong (Wire.encodeFields ins ++) resEq) ef)
+          inner = trans (flatNode (encodeId {space = Regions} hm) (encodeList (encodeId {space = Definitions}) srcs) (Wire.encodeFields ins) (Wire.encodeResult nd) r6)
+                        (cong ((encodeId {space = Regions} hm ++ encodeList (encodeId {space = Definitions}) srcs) ++) bodyEq)
+          reassoc = trans (sym (appendAssociative (encodeId {space = Definitions} nid) (opCode op :: (encodeId {space = Regions} hm ++ encodeList (encodeId {space = Definitions}) srcs ++ Wire.encodeFields ins ++ Wire.encodeResult nd)) r6))
+                          (cong (encodeId {space = Definitions} nid ++) (cong (opCode op ::) inner))
+      in Gave $
+           let 0 res = the (Wire.encodeNode nd ++ r6 =
+                            (encodeId {space = Definitions} nid ++ (opCode op :: (encodeId {space = Regions} hm ++ encodeList (encodeId {space = Definitions}) srcs ++ Wire.encodeFields ins ++ Wire.encodeResult nd))) ++ r6) $
+                       rewrite eId in rewrite eHm in rewrite eSrc in rewrite eIns in rewrite opEq in Refl
+           in trans res (trans reassoc prefixEq)
+
+public export
+0 decodeNodeCanon : Canonical Wire.encodeNode Wire.decodeNode
+decodeNodeCanon bs =
+  andThen (decodeIdCanon bs) $ \(nid, r1), e1 =>
+  andThen (decodeTagCanon opFromCodeCanon r1) $ \(op, r2), e2 =>
+  andThen (decodeIdCanon r2) $ \(hm, r3), e3 =>
+  andThen (decodeListCanon decodeIdCanon r3) $ \(srcs, r4), e4 =>
+  andThen (decodeFieldsCanon op r4) $ \pair, okF =>
+    finishNodeCanon nid op hm srcs r4 pair okF $
+      trans (cong (encodeId {space = Definitions} nid ++) (tagged e2 (join (encodeId {space = Regions} hm) e3 e4))) e1
+
+public export
+0 decodeFnBodyCanon : Canonical Wire.encodeFnBody Wire.decodeFnBody
+decodeFnBodyCanon bs =
+  andThen (decodeIdCanon bs) $ \(fn, r1), e1 =>
+  andThen (decodeStringCanon r1) $ \(nm, r2), e2 =>
+  andThen (decodeTyCanon r2) $ \(rt, r3), e3 =>
+  andThen (decodeIdCanon r3) $ \(root, r4), e4 =>
+  andThen (decodeListCanon decodeNodeCanon r4) $ \(nds, r5), e5 =>
+  andThen (decodeListCanon decodeRegionCanon r5) $ \(_, _), e6 =>
+  Gave $ join (encodeId fn) e1 $ join (encodeString nm) e2 $ join (encodeTy rt) e3 $
+  join (encodeId root) e4 $ join (encodeList encodeNode nds) e5 e6
+
+public export
+0 decodeSumDeclCanon : Canonical Wire.encodeSumDecl Wire.decodeSumDecl
+decodeSumDeclCanon = decodePairCanon decodeNatCanon (decodeListCanon (decodeListCanon decodeTyCanon))
+
+public export
+0 decodeRootsCanon : Canonical Wire.encodeRoots Wire.decodeRoots
+decodeRootsCanon bs =
+  andThen (decodeIdCanon bs) $ \(first, more), e1 =>
+  andThen (decodeListCanon decodeIdCanon more) $ \(_, _), e2 =>
+  Gave (join (encodeId first) e1 e2)
+
+||| Full-module converse canonicality: any byte stream accepted by `decodeModule`
+||| equals `encodeModule m` byte-for-byte (including late bytes and trailing EOF).
+public export
+0 decodeModuleCanon : (bs : List Bits8) -> Yields (\m => Wire.encodeModule m = bs) (Wire.decodeModule bs)
+decodeModuleCanon bs =
+  andThen (readWirePrefixCanon (ErrBadMagic ContainerModule) Wire.uirModMagic bs) $ \rest, eMagic =>
+  andThen (decodeRootsCanon rest) $ \(roots, r1), eRoots =>
+  andThen (decodeListCanon decodeSumDeclCanon r1) $ \(sums, r2), eSums =>
+  andThen (decodeListCanon decodeClosSigCanon r2) $ \(families, r3), eClos =>
+  andThen (decodeNatCanon r3) $ \(count, r4), eCount =>
+  andThen (decodeListElemsCanon decodeFnBodyCanon count r4) $ \(fns, trailing), (lenEq, eFns) =>
+    case trailing of
+      [] => andThen (toUnitYields (addresses roots count fns)) $ \(), _ =>
+              Gave $
+                let eFns0 = the (encodeListElems Wire.encodeFnBody fns = r4)
+                                (trans (sym (appendNilRightNeutral (encodeListElems Wire.encodeFnBody fns))) eFns)
+                    e4 = the (encodeNat (length fns) ++ encodeListElems Wire.encodeFnBody fns = r3)
+                             (trans (cong (\k => encodeNat k ++ encodeListElems Wire.encodeFnBody fns) lenEq)
+                                    (trans (cong (encodeNat count ++) eFns0) eCount))
+                    e3 = the (encodeList Wire.encodeClosSig families ++ (encodeNat (length fns) ++ encodeListElems Wire.encodeFnBody fns) = r2)
+                             (trans (cong (encodeList Wire.encodeClosSig families ++) e4) eClos)
+                    e2 = the (encodeList Wire.encodeSumDecl sums ++ (encodeList Wire.encodeClosSig families ++ (encodeNat (length fns) ++ encodeListElems Wire.encodeFnBody fns)) = r1)
+                             (trans (cong (encodeList Wire.encodeSumDecl sums ++) e3) eSums)
+                    e1 = the (Wire.encodeRoots roots ++ (encodeList Wire.encodeSumDecl sums ++ (encodeList Wire.encodeClosSig families ++ (encodeNat (length fns) ++ encodeListElems Wire.encodeFnBody fns))) = rest)
+                             (trans (cong (Wire.encodeRoots roots ++) e2) eRoots)
+                in trans (cong (Wire.uirModMagic ++) e1) eMagic
+      _ :: _ => Failed
+  where
+    toUnitYields : (x : Either WireError ()) -> Yields (const ()) x
+    toUnitYields (Left _)   = Failed
+    toUnitYields (Right ()) = Gave ()

@@ -49,8 +49,7 @@ checkDelayAt : {vars : _} ->
                FC -> Delaying -> RawImp -> (under : NF vars) ->
                Core (Term vars, Glued vars)
 checkDelayAt rig elabinfo nest env fc d tm under
-    = do defs <- get Ctxt
-         (tm', gty) <- check rig elabinfo nest env tm (Just (glueBack defs env under))
+    = do (tm', gty) <- check rig elabinfo nest env tm (Just (glueBack env under))
          ty <- getTerm gty
          pure (TDelay fc d ty tm', gnf env (TDelayed fc d.reason ty))
 
@@ -120,10 +119,9 @@ checkForce : {vars : _} ->
              FC -> RawImp -> Maybe (Glued vars) ->
              Core (Term vars, Glued vars)
 checkForce rig elabinfo nest env fc tm exp
-    = do defs <- get Ctxt
-         expf <- traverseOpt (\gty => glueBack defs env . NDelayed fc LUnknown <$> getNF gty) exp
+    = do expf <- traverseOpt (\gty => glueBack env . NDelayed fc LUnknown <$> getNF gty) exp
          (tm', gty) <- check rig elabinfo nest env tm expf
          case !(getNF gty) of
               NDelayed _ r expnf =>
-                 pure (TForce fc r tm', glueBack defs env expnf)
+                 pure (TForce fc r tm', glueBack env expnf)
               _ => throw (GenericMsg fc "Forcing a non-delayed type")

@@ -18,7 +18,6 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
-import UOp.Pass.InlineUtil
 import UOp.Schedule.Contraction
 import UOp.Schedule.Legality
 import public UOp.Schedule.Physical
@@ -801,7 +800,7 @@ data DeviceFault
   | DuplicateKernel String | MissingParam String Nat | ArithmeticDenied FpContract FpContract
   | MissingValue UOpId | MissingStatement UOpId | UnavailableOperand UOpId
   | MissingRegion RegionId | MissingTerminator RegionId UOpId | BadLabel RegionId
-  | MissingScratch UOpId | MissingView UOpId | RegionDepth RegionId | PendingJoinDepth Nat
+  | MissingScratch UOpId | MissingView UOpId | RegionDepth RegionId
   | BadArity UOpId Op Nat | UnsupportedAlu UOpId AluOp Ty Nat | UnsupportedOp UOpId Op
   | BadBitcast UOpId Ty Ty | UnboundJump UOpId UOpId | BadTransfer RegionId RegionId
   | InvisibleJoin RegionId | UndeclaredLoop RegionId | JumpType UOpId | JumpArity RegionId
@@ -824,7 +823,6 @@ Show DeviceFault where
   show (MissingScratch u) = "missing scratch allocation v" ++ show u
   show (MissingView u) = "missing GPU view v" ++ show u
   show (RegionDepth r) = "region nesting exceeded graph region count at r" ++ show r
-  show (PendingJoinDepth n) = "pending join depth exceeded at " ++ show n
   show (BadArity u op n) = "invalid " ++ opName op ++ " arity " ++ show n ++ " at v" ++ show u
   show (UnsupportedAlu u op t n) = "unsupported " ++ aluOpName op ++ " " ++ show t ++ " arity " ++ show n ++ " at v" ++ show u
   show (UnsupportedOp u op) = "unsupported " ++ opName op ++ " at v" ++ show u
@@ -922,8 +920,8 @@ gpuJump ig source loops joins dest actuals = do
   Just target <- pure (findRgnM ig dest) | Nothing => Left (MissingRegion dest)
   Just kind <- pure (transferClass source.rgnId loops target) | Nothing => Left (BadTransfer source.rgnId dest)
   case kind of
-    EnterJoin  => unless (anyList (\(r, _) => r.rgnId == dest) joins) (Left (InvisibleJoin dest))
-    EnterLoop  => unless (anyList ((== dest) . snd) source.decls) (Left (UndeclaredLoop dest))
+    EnterJoin  => unless (any (\(r, _) => r.rgnId == dest) joins) (Left (InvisibleJoin dest))
+    EnterLoop  => unless (any ((== dest) . snd) source.decls) (Left (UndeclaredLoop dest))
     RepeatLoop => Right ()
   MkGpuJump kind <$> pair target.args actuals
   where
@@ -994,10 +992,10 @@ export gpuExpression : UOpNode -> Bool
 gpuExpression n = case n.instr of
   InstArrayView _ => True; InstArrayIndex => True; _ => opRole n.op == RolePure
 
-||| Resolve grid extent without sign-flipping W64 bitcast stripping.
-export resolveGridExtent : IndexedGraph -> RegionId -> Nat -> UOpId -> Maybe AffineBound
-resolveGridExtent _  _     Z       _ = Nothing
-resolveGridExtent ig rootR (S lim) u = do
+||| Resolve grid extent structurally over the graph's node list (zero Nat fuel).
+export resolveGridExtent : List UOpNode -> IndexedGraph -> RegionId -> UOpId -> Maybe AffineBound
+resolveGridExtent [] _ _ _ = Nothing
+resolveGridExtent (_ :: rest) ig rootR u = do
   Just nd <- pure (findNodeM ig u)
     | Nothing => do
         (owner, slot, arg) <- SM.lookup u ig.argMap
@@ -1006,18 +1004,18 @@ resolveGridExtent ig rootR (S lim) u = do
         pure (BoundArg slot)
   case (nd.instr, nd.src) of
     (InstConst (CBits w s raw), []) => let v = interpBits w s raw in guard (v >= 0) $> BoundNat (cast v)
-    (InstCast CastNumWiden, [src])  => resolveGridExtent ig rootR lim src
+    (InstCast CastNumWiden, [src])  => resolveGridExtent rest ig rootR src
     (InstCast CastZExt, [src])      => do
       TInt _ Unsigned <- findValueTyM ig src | _ => Nothing
-      resolveGridExtent ig rootR lim src
+      resolveGridExtent rest ig rootR src
     (InstCast CastSExt, [src])      => do
       TInt _ Signed <- findValueTyM ig src | _ => Nothing
-      resolveGridExtent ig rootR lim src
+      resolveGridExtent rest ig rootR src
     (InstCast CastBitcast, [src])   => do
       TInt w1 s1 <- findValueTyM ig src | _ => Nothing
       TInt w2 s2 <- pure nd.ty | _ => Nothing
       guard (w1 == w2 && s1 == s2)
-      resolveGridExtent ig rootR lim src
+      resolveGridExtent rest ig rootR src
     _ => Nothing
 
 -- 8. Unified Single-Authority Planning (`planGpuKernel`) & Dynamic Binding (`bindLaunch`)
@@ -1305,7 +1303,7 @@ matchMetalGroup p {isMetal} fg ig bx = maybe (refuse GroupForm) Right $ do
       guard (work.kind == RgnRangeBody && work.parent == Just fg.root && unitReturn ig.nodeMap work)
       row <- singleInduction work
       plan <- chain root work (Just row)
-      ext <- resolveGridExtent ig fg.root (S (length fg.nodes)) rows
+      ext <- resolveGridExtent fg.nodes ig fg.root rows
       pure (MapGroupPerRow {isMetal} ext bx row rows plan)
     _ => MapSingleGroup {isMetal} bx <$> chain root root Nothing
   where
@@ -1343,7 +1341,7 @@ matchWarpLaunch p fg ig bx = maybe (refuse WarpForm) Right $ do
           rp <- singleInduction work
           wm <- matchWarpReduceGraph fg ig root work (Just rp)
           guard (tySupportsWarpSimdCombine bk wm.reduction.red.accTy)
-          ext <- resolveGridExtent ig fg.root (S (length fg.nodes)) rows
+          ext <- resolveGridExtent fg.nodes ig fg.root rows
           pure (MapWarpPerRow ext (natDiv bx warpW) rp rows wm)
         _ => single bk root
     _ => single bk root
@@ -1419,7 +1417,11 @@ scheduleMma p ig kernel sched = do
         _ => Right ()
     Metal4CoopMatrix => do
       RhsStrided _ ldB <- pure rhsStor | _ => refuse StridedB
-      when (any (> 2147483647) [m,n,k,ldA,cast ldB,ldC]) (refuse CoopPitches)
+      let i32Cap : Integer = 2147483647
+          prodOk = \a, b => a * b <= i32Cap
+      when (any (> i32Cap) [m,n,k,ldA,cast ldB,ldC]
+            || not (prodOk m ldA && prodOk k (cast ldB) && prodOk n (cast ldB) && prodOk m ldC))
+           (refuse CoopPitches)
     AmpereMatrix _ => warp k n ldA ldC rhsStor
     TcGen05Matrix _ => do
       RhsStrided _ _ <- pure rhsStor | _ => refuse StridedB
@@ -1445,16 +1447,15 @@ outputDomain fg ig rows cols (PitchedIndex r p c) = do
   where
     shift : Maybe UOpId -> Maybe AffineBound
     shift Nothing  = Just (BoundNat 0)
-    shift (Just u) = resolveGridExtent ig fg.root 1 u
+    shift (Just u) = resolveGridExtent fg.nodes ig fg.root u
 outputDomain _ _ rows cols (InterleavedIndex b) = guard (b > 0) $> Interleaved rows cols b
 
 skippableAxis : FnGraph -> IndexedGraph -> UOpNode -> Bool
 skippableAxis fg ig axis = case axis.instr of
   InstRange _ body =>
-    let fuel = S (length fg.regions)
-    in not ig.hasImplicitOut && all (\n => case n.instr of
-         InstRange {} => True; InstReturn => True
-         _ => opRole n.op == RolePure || rgnIsDescOf ig.rgnMap fuel n.home body) fg.nodes
+    not ig.hasImplicitOut && all (\n => case n.instr of
+      InstRange {} => True; InstReturn => True
+      _ => opRole n.op == RolePure || isRegionDescOf fg.regions ig.rgnMap n.home body) fg.nodes
   _ => False
 
 checkRows : FnGraph -> IndexedGraph -> List OutputWrites -> UOpNode -> UOpNode -> Maybe (List (Nat, Ty, StorageDomain))
@@ -1478,7 +1479,7 @@ checkRows fg ig writes a b = do
       if ix == i && not (isLaunchAxis b) then Just (onePerRow rows write)
         else if ix == j && not (isLaunchAxis a) then Just (onePerRow cols write)
         else do
-          layout <- outputIndex ig.nodeMap ig.rgnMap (S (length fg.regions)) fg.root inner i j n ix
+          layout <- outputIndex ig.nodeMap ig.rgnMap fg.regions fg.root inner i j n ix
           pure (write.slot, write.element, !(outputDomain fg ig rows cols layout))
 
 elementLaunch : {p : GpuProfileId} -> FnGraph -> IndexedGraph -> List OutputWrites -> Nat ->
@@ -1511,19 +1512,19 @@ elementLaunch fg ig writes bx = maybe (refuse ElementForm) Right $ do
     axis n ext width = MkElementAxis n.nodeId (ruleForExtent (if skippableAxis fg ig n then SkipAxis else KeepLeader) ext width) width
 
     rank : UOpNode -> Maybe (Nat, UOpNode)
-    rank n = go (S (length fg.regions)) n.home 0
+    rank n = go fg.regions n.home 0
       where
-        go : Nat -> RegionId -> Nat -> Maybe (Nat, UOpNode)
-        go Z _ _ = Nothing
-        go (S k) cur depth = do
+        go : List RegionNode -> RegionId -> Nat -> Maybe (Nat, UOpNode)
+        go [] _ _ = Nothing
+        go (_ :: rest) cur depth = do
           rn <- findRgnM ig cur
           guard (rn.kind /= RgnReduceBody || not (isLaunchAxis n))
-          case rn.parent of Nothing => pure (depth, n); Just pr => go k pr (if rn.kind == RgnRangeBody then S depth else depth)
+          case rn.parent of Nothing => pure (depth, n); Just pr => go rest pr (if rn.kind == RgnRangeBody then S depth else depth)
 
     extent : Nat -> UOpNode -> Maybe AffineBound
     extent width n = do
       [u] <- pure n.src | _ => Nothing
-      ext <- resolveGridExtent ig fg.root (S (length fg.nodes)) u
+      ext <- resolveGridExtent fg.nodes ig fg.root u
       case (n.instr, ext) of
         (InstRange AxisGlobal _, _)          => Just ext
         (InstRange AxisLocal _, BoundNat k)  => guard (k <= width) $> ext
@@ -1537,9 +1538,9 @@ productStorage : FnGraph -> IndexedGraph -> ContractionDesc ->
 productStorage fg ig vc direct = case direct of
   Right b => Right (ProductDomains vc b SameWidth)
   Left _  => do
-    let bound = resolveGridExtent ig fg.root (S (length fg.nodes))
+    let bound = resolveGridExtent fg.nodes ig fg.root
         borrowed = \i => do
-          (t, Borrow) <- nthList i fg.params | _ => Nothing
+          (t, Borrow) <- listNth i fg.params | _ => Nothing
           pure (i, arrayElemTy t)
     let Just bounds = productBounds bound vc | Nothing => refuse NoBounds
     let Just columns = case vc.form of
@@ -1712,7 +1713,7 @@ projectGrid {p} lm arg = do
 
 resources {p} spec args = do
   env <- checkBacking (bindAligned (launchParams spec) args)
-  grid <- projectGrid spec.launch (\sl => case nthList sl args of Just (IntArg _ _ v) => Just v; _ => Nothing)
+  grid <- projectGrid spec.launch (\sl => case listNth sl args of Just (IntArg _ _ v) => Just v; _ => Nothing)
   when (indexKernel spec).hasImplicitOut (checkBacking (env.requireBytes (AtSlot (length spec.params)) (deviceStride spec.body.retTy)))
   case (realization spec).storage of
     ArrayDomains op => checkBacking (checkStorage env op)
@@ -1780,8 +1781,6 @@ data ClearedLaunch : (p : GpuProfileId) -> GpuArtifact p -> Type where
 
 export clearedBound : ClearedLaunch p a -> BoundLaunch p (artifactSpec a)
 clearedBound (MkClearedLaunch a _ _) = artifactLaunch a
-export clearedFacts : ClearedLaunch p a -> PostCompileFacts
-clearedFacts (MkClearedLaunch _ f _) = f
 
 export
 clearBoundLaunch : {p : GpuProfileId} -> (a : GpuArtifact p) -> (facts : PostCompileFacts) ->
@@ -1793,10 +1792,7 @@ clearBoundLaunch {p} a facts = case clearForLaunch p (boundAdmitted (artifactLau
 -- 9. Pure IEEE-754 Literal Codecs & On-Demand Pure Recipe Materialization
 
 hexChar : Integer -> Char
-hexChar 0 = '0'; hexChar 1 = '1'; hexChar 2 = '2'; hexChar 3 = '3'
-hexChar 4 = '4'; hexChar 5 = '5'; hexChar 6 = '6'; hexChar 7 = '7'
-hexChar 8 = '8'; hexChar 9 = '9'; hexChar 10 = 'A'; hexChar 11 = 'B'
-hexChar 12 = 'C'; hexChar 13 = 'D'; hexChar 14 = 'E'; hexChar _ = 'F'
+hexChar n = maybe 'F' id (strIndex' "0123456789ABCDEF" (cast n))
 
 public export
 hexPad : (digits : Nat) -> Integer -> String
@@ -1815,26 +1811,24 @@ f64BitsToF32Bits = UOp.Schedule.Spec.f64BitsToF32Bits
 public export hexF32FromF64Bits : Bits64 -> String
 hexF32FromF64Bits b = "0f" ++ hexPad 8 (cast {to = Integer} (UOp.Schedule.Spec.f64BitsToF32Bits b))
 
-||| Exact IEEE-754 binary64 -> MSL C++17 hex-float literal.
-||| Avoids double-rounding for `TF16`/`TBF16` by checking exact F32 representability.
+||| Exact IEEE-754 binary64 -> MSL C++17 `float` hex literal (single rounding).
+||| Restricted to `float` so a binary32 literal cannot silently double-round `half`/`bfloat`.
 public export
-formatMslFloatBits : Bits64 -> String -> Ty -> String
-formatMslFloatBits b tyName ty =
+formatMslFloatBits : Bits64 -> String
+formatMslFloatBits b =
   let neg = (b .&. doubleSignBit) /= 0
       exp64 : Nat = cast (shiftR b 52 .&. 0x7FF)
       frac64 : Bits64 = b .&. 0x000FFFFFFFFFFFFF
   in if exp64 == 2047 then
-       tyName ++ (if frac64 == 0 then (if neg then "(-INFINITY)" else "(INFINITY)") else "(NAN)")
+       "float(" ++ (if frac64 == 0 then (if neg then "-INFINITY" else "INFINITY") else "NAN") ++ ")"
      else if exp64 == 0 && frac64 == 0 then
-       let z = if neg then "-0.0" else "0.0"
-       in case ty of TF16 => "half(" ++ z ++ "h)"; TBF16 => "bfloat(" ++ z ++ "f)"; _ => z ++ "f"
+       if neg then "-0.0f" else "0.0f"
      else
        let (lead, expVal) : (String, Integer) =
              if exp64 == 0 then (if neg then "-0x0." else "0x0.", -1022)
              else (if neg then "-0x1." else "0x1.", cast exp64 - 1023)
            expStr = if expVal >= 0 then "p+" ++ show expVal else "p" ++ show expVal
-           lit = lead ++ hexPad 13 (cast {to = Integer} frac64) ++ expStr ++ "f"
-       in case ty of TF16 => "half(" ++ lit ++ ")"; TBF16 => "bfloat(" ++ lit ++ ")"; _ => lit
+       in lead ++ hexPad 13 (cast {to = Integer} frac64) ++ expStr ++ "f"
 
 export
 demandGpu : (DeviceFault -> e) -> GpuArtifact p -> (st -> UOpId -> Bool) ->

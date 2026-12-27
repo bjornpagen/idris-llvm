@@ -80,6 +80,8 @@ Show CpuProfileId where
 
 public export
 cpuSimdBytes : CpuProfileId -> Nat
+cpuSimdBytes (CpuMac _) = 16
+cpuSimdBytes (CpuIos _) = 16
 cpuSimdBytes cpu = case targetCaps (cpuConcreteTarget cpu) of
   CapsCpu cc => natDiv cc.vectorBits 8
   _          => 16
@@ -197,7 +199,7 @@ gpuLimits (ProfPtx (PtxBlackwell _)) = MkGpuLimits
   (PtxSharedLim 233472 232448 49152 16 128)
   (Just (MkSmLimits 2048 64 65536 255 8 4))
   (Just (MkTmemLimits 262144 512 32))
-  16 16 16
+  16 16 16  -- scheduling granularity; hardware instruction geometry lives in InstructionGeom
 
 public export
 0 allGpuLimitsConsistent :
@@ -247,16 +249,6 @@ Show MmaInputRounding where
   show InputViaF16 = "InputViaF16"
 
 public export
-data SeedLaw = SeedPosZero | SeedNegZero | SeedConstF32 Bits32
-
-public export
-Eq SeedLaw where
-  SeedPosZero     == SeedPosZero     = True
-  SeedNegZero     == SeedNegZero     = True
-  SeedConstF32 a  == SeedConstF32 b  = a == b
-  _               == _               = False
-
-public export
 data AccumLaw = AccExact Ty | AccWidenF16ToF32
 
 public export
@@ -286,69 +278,17 @@ Eq NarrowingLaw where
   NarrowRneTo a == NarrowRneTo b = a == b
   _             == _             = False
 
-public export
-data SubnormalLaw = PreserveSubnormals | SubnormalsUnspecified
-
-public export
-Eq SubnormalLaw where
-  PreserveSubnormals    == PreserveSubnormals    = True
-  SubnormalsUnspecified == SubnormalsUnspecified = True
-  _                     == _                     = False
-
-public export
-data OrderLaw = OrderStrict | OrderNonEmptyTree | OrderPaddedTree | OrderSplitK Bool
-
-public export
-Eq OrderLaw where
-  OrderStrict       == OrderStrict       = True
-  OrderNonEmptyTree == OrderNonEmptyTree = True
-  OrderPaddedTree   == OrderPaddedTree   = True
-  OrderSplitK a     == OrderSplitK b     = a == b
-  _                 == _                 = False
-
-public export
-data PaddingLaw = NoPadding | PadIdentity | PadRepeatableSeed
-
-public export
-Eq PaddingLaw where
-  NoPadding         == NoPadding         = True
-  PadIdentity       == PadIdentity       = True
-  PadRepeatableSeed == PadRepeatableSeed = True
-  _                 == _                 = False
-
-public export
-data SpecialsLaw = StrictIeee | NumberPreferred | RelaxedMmaSpecials
-
-public export
-Eq SpecialsLaw where
-  StrictIeee         == StrictIeee         = True
-  NumberPreferred    == NumberPreferred    = True
-  RelaxedMmaSpecials == RelaxedMmaSpecials = True
-  _                  == _                  = False
-
-||| Matrix contracts retain the actual element type (including packing),
-||| input conversion and all five permissions, even if a particular tile
-||| cannot exploit them. Other graphs carry their own per-fold laws.
+||| Minimal numeric contract consumed by legality and emitters.
+||| Full permissions stay on ContractionDesc.fpContract.
 public export
 record NumericContract where
   constructor MkNumericContract
-  seed        : SeedLaw
-  inputEnc    : (Ty, MmaInputRounding)
-  permissions : FpContract
-  accum       : AccumLaw
-  narrowing   : NarrowingLaw
-  subnormals  : SubnormalLaw
-  order       : OrderLaw
-  padding     : PaddingLaw
-  specials    : SpecialsLaw
+  accum     : AccumLaw
+  narrowing : NarrowingLaw
 
 public export
 Eq NumericContract where
-  a == b = a.seed == b.seed && a.inputEnc == b.inputEnc
-        && a.permissions == b.permissions && a.accum == b.accum
-        && a.narrowing == b.narrowing && a.subnormals == b.subnormals
-        && a.order == b.order && a.padding == b.padding
-        && a.specials == b.specials
+  a == b = a.accum == b.accum && a.narrowing == b.narrowing
 
 -- Contraction descriptors and physical storage layouts.
 
@@ -426,20 +366,13 @@ record ContractionDesc where
   fpContract                : FpContract
 
 public export
-seedLawOf : Bits32 -> SeedLaw
-seedLawOf 0x00000000 = SeedPosZero
-seedLawOf 0x80000000 = SeedNegZero
-seedLawOf b          = SeedConstF32 b
-
-public export
 data MmaInputFmt = FmtF32 | FmtF16 | FmtBf16Widen | FmtBf16ViaF16 | FmtBf16Native
 
--- The scalar after loading the operand can differ from the backing element.
 public export
 fragmentType : MmaInputFmt -> Ty
-fragmentType FmtF32 = TF32
-fragmentType FmtF16 = TF16
-fragmentType FmtBf16Widen = TF32
+fragmentType FmtF32        = TF32
+fragmentType FmtF16        = TF16
+fragmentType FmtBf16Widen  = TF32
 fragmentType FmtBf16ViaF16 = TF16
 fragmentType FmtBf16Native = TBF16
 
@@ -463,22 +396,18 @@ Show MmaInputFmt where
 public export
 mmaFragment : GpuProfileId -> ContractionDesc -> Maybe MmaInputFmt
 mmaFragment p d = case (p, d.inputRounding, d.inputTy) of
-  (_, InputExact, TF16)                 => Just FmtF16
-  (ProfMetal _, InputExact, TF32)          => Just FmtF32
-  (ProfMetal MetalM2, InputExact, TBF16)   => Just FmtBf16Widen
-  (ProfMetal MetalM2, InputViaF16, TBF16)  => Just FmtBf16ViaF16
+  (_, InputExact, TF16)                          => Just FmtF16
+  (ProfMetal _, InputExact, TF32)                => Just FmtF32
+  (ProfMetal MetalM2, InputExact, TBF16)         => Just FmtBf16Widen
+  (ProfMetal MetalM2, InputViaF16, TBF16)        => Just FmtBf16ViaF16
   (ProfMetal (MetalFamily _), InputExact, TBF16) => Just FmtBf16Native
-  (ProfPtx _, InputExact, TBF16)           => Just FmtBf16Native
-  _                                     => Nothing
+  (ProfPtx _, InputExact, TBF16)                 => Just FmtBf16Native
+  _                                              => Nothing
 
 public export
 data ContractionTileKind
-  = TileScalarExact
-  | TileSimdgroupMma
-  | TileMetal4Coop
-  | TileAmpereMma
-  | TileBlackwellTcgen05
-  | TileCpuRegBlock
+  = TileScalarExact | TileSimdgroupMma | TileMetal4Coop
+  | TileAmpereMma | TileBlackwellTcgen05 | TileCpuRegBlock
 
 export
 tileKindCode : ContractionTileKind -> Bits8
@@ -490,8 +419,7 @@ tileKindCode TileBlackwellTcgen05 = 4
 tileKindCode TileCpuRegBlock      = 6
 
 public export
-Eq ContractionTileKind where
-  a == b = tileKindCode a == tileKindCode b
+Eq ContractionTileKind where a == b = tileKindCode a == tileKindCode b
 
 public export
 Show ContractionTileKind where
@@ -506,23 +434,66 @@ public export
 isMmaTileKind : ContractionTileKind -> Bool
 isMmaTileKind TileScalarExact = False
 isMmaTileKind TileCpuRegBlock = False
-isMmaTileKind TileSimdgroupMma = True
-isMmaTileKind TileMetal4Coop = True
-isMmaTileKind TileAmpereMma = True
-isMmaTileKind TileBlackwellTcgen05 = True
+isMmaTileKind _               = True
 
--- Permissions travel unchanged. Only a matrix tile actually widens a
--- half accumulator or introduces padding and a different reduction order.
+||| Hardware matrix instruction geometry, strictly separate from scheduling granularity.
+||| Per PTX ISA §9.7.18.2.1 Table 48, dense `tcgen05.mma.cta_group::1.kind::f16` requires
+||| M ∈ {64, 128} and K=16; sparse requires K=32.
+public export
+data InstructionGeom
+  = AppleSimdgroup8x8x8
+  | AmpereWarp16x8x16
+  | BlackwellTcgen05Dense Nat Nat
+  | BlackwellTcgen05Sparse Nat Nat
+
+public export
+Eq InstructionGeom where
+  AppleSimdgroup8x8x8           == AppleSimdgroup8x8x8           = True
+  AmpereWarp16x8x16             == AmpereWarp16x8x16             = True
+  BlackwellTcgen05Dense m1 k1   == BlackwellTcgen05Dense m2 k2   = m1 == m2 && k1 == k2
+  BlackwellTcgen05Sparse m1 k1  == BlackwellTcgen05Sparse m2 k2  = m1 == m2 && k1 == k2
+  _                             == _                             = False
+
+public export
+Show InstructionGeom where
+  show AppleSimdgroup8x8x8          = "apple.simdgroup.8x8x8"
+  show AmpereWarp16x8x16            = "ptx.mma.m16n8k16"
+  show (BlackwellTcgen05Dense m k)  = "ptx.tcgen05.dense.m" ++ show m ++ "k" ++ show k
+  show (BlackwellTcgen05Sparse m k) = "ptx.tcgen05.sparse.m" ++ show m ++ "k" ++ show k
+
+public export
+instructionGeomFor : GpuProfileId -> ContractionTileKind -> Maybe InstructionGeom
+instructionGeomFor (ProfMetal _)          TileSimdgroupMma     = Just AppleSimdgroup8x8x8
+instructionGeomFor (ProfMetal (MetalFamily _)) TileMetal4Coop  = Just AppleSimdgroup8x8x8
+instructionGeomFor (ProfPtx PtxSm86)      TileAmpereMma        = Just AmpereWarp16x8x16
+instructionGeomFor (ProfPtx (PtxBlackwell _)) TileBlackwellTcgen05 = Just (BlackwellTcgen05Dense 128 16)
+instructionGeomFor _                      _                    = Nothing
+
 public export
 numericContractOf : ContractionDesc -> Bits32 -> ContractionTileKind -> NumericContract
-numericContractOf d seed kind =
-  let c = d.fpContract
-      mma = isMmaTileKind kind
-      law = if mma && d.accTy == TF16 && c.allowAccWiden then AccWidenF16ToF32 else AccExact d.accTy
+numericContractOf d _ kind =
+  let law = if isMmaTileKind kind && d.accTy == TF16 && d.fpContract.allowAccWiden
+            then AccWidenF16ToF32 else AccExact d.accTy
       nar = if d.outTy == accumulatorType law then NarrowNone else NarrowRneTo d.outTy
-      (sub, ord, pad, spc) = if mma then (SubnormalsUnspecified, OrderPaddedTree, PadIdentity, RelaxedMmaSpecials)
-                                    else (PreserveSubnormals, OrderStrict, NoPadding, StrictIeee)
-  in MkNumericContract (seedLawOf seed) (d.inputTy, d.inputRounding) c law nar sub ord pad spc
+  in MkNumericContract law nar
+
+||| Transparent improvement objective separating ranking from legality.
+||| Never creates legality and never hardwires a winner.
+public export
+data ScheduleObjective = MinTileWaste | MinSharedBytes | MaxThreadsPerBlock
+
+public export
+record ScheduleCost where
+  constructor MkScheduleCost
+  tileWasteElems : Nat
+  sharedBytes    : Nat
+  threads        : Nat
+
+public export
+compareScheduleCost : ScheduleObjective -> ScheduleCost -> ScheduleCost -> Ordering
+compareScheduleCost MinTileWaste a b       = compare (a.tileWasteElems, a.sharedBytes) (b.tileWasteElems, b.sharedBytes)
+compareScheduleCost MinSharedBytes a b     = compare (a.sharedBytes, a.tileWasteElems) (b.sharedBytes, b.tileWasteElems)
+compareScheduleCost MaxThreadsPerBlock a b = compare (b.threads, a.tileWasteElems) (a.threads, b.tileWasteElems)
 
 ||| Exact physical tile and launch geometry (zero modeled register estimates).
 public export
@@ -542,6 +513,14 @@ record ContractionSchedule where
   splitK                : Nat
   tileKind              : ContractionTileKind
   sharedBytes           : Nat
+
+public export
+scheduleCostFor : (m, n : Nat) -> ContractionSchedule -> ScheduleCost
+scheduleCostFor m n s =
+  let covM = natCeilDiv m (max 1 s.tileM) * s.tileM
+      covN = natCeilDiv n (max 1 s.tileN) * s.tileN
+      waste = minus (covM * covN) (m * n)
+  in MkScheduleCost waste s.sharedBytes (s.threadsX * s.threadsY)
 
 public export
 data CpuRequest = CPUArray | CPUMatrix Nat Nat
@@ -643,35 +622,21 @@ Show ContractionReject where
 public export
 f64BitsToF32Bits : Bits64 -> Bits32
 f64BitsToF32Bits b =
-  let sign   : Bits64 = shiftR b 63
+  let sign32 : Bits32 = shiftL (cast (shiftR b 63)) 31
       exp64  : Nat    = cast (shiftR b 52 .&. 0x7FF)
       frac64 : Bits64 = b .&. 0x000FFFFFFFFFFFFF
-      sign32 : Bits32 = shiftL (cast sign) 31
+      bump   : Bits64 -> Bits64 -> Bits64 -> Bits64
+      bump val rem half = val + (if rem > half || (rem == half && (val .&. 1) == 1) then 1 else 0)
   in if exp64 == 2047 then
-       if frac64 == 0
-         then sign32 .|. 0x7F800000
-         else sign32 .|. 0x7FC00000 .|. cast (shiftR frac64 29)
+       sign32 .|. (if frac64 == 0 then 0x7F800000 else 0x7FC00000 .|. cast (shiftR frac64 29))
      else if exp64 == 0 then sign32
      else
        let exp32 : Integer = cast exp64 - 896
        in if exp32 >= 255 then sign32 .|. 0x7F800000
           else if exp32 <= 0 then
             if exp32 >= (-23) then
-              let fullSig : Bits64 = 0x0010000000000000 .|. frac64
-                  sh      : Bits64 = cast (30 - exp32)
-                  mant    : Bits64 = prim__shr_Bits64 fullSig sh
-                  mask    : Bits64 = prim__shl_Bits64 1 sh - 1
-                  half    : Bits64 = prim__shl_Bits64 1 (sh - 1)
-                  rem     : Bits64 = fullSig .&. mask
-                  rUp     : Bool   = rem > half || (rem == half && (mant .&. 1) == 1)
-                  mant'   : Bits64 = if rUp then mant + 1 else mant
-              in sign32 .|. cast mant'
+              let sh = cast {to = Bits64} (30 - exp32)
+                  full = 0x0010000000000000 .|. frac64
+              in sign32 .|. cast (bump (prim__shr_Bits64 full sh) (full .&. (prim__shl_Bits64 1 sh - 1)) (prim__shl_Bits64 1 (sh - 1)))
             else sign32
-          else
-            let mant  : Bits64 = shiftR frac64 29
-                rem   : Bits64 = frac64 .&. 0x1FFFFFFF
-                half  : Bits64 = 0x10000000
-                rUp   : Bool   = rem > half || (rem == half && (mant .&. 1) == 1)
-                raw   : Bits32 = shiftL (cast exp32) 23 .|. cast mant
-                raw'  : Bits32 = if rUp then raw + 1 else raw
-            in sign32 .|. raw'
+          else sign32 .|. cast (bump (shiftL (cast exp32) 23 .|. shiftR frac64 29) (frac64 .&. 0x1FFFFFFF) 0x10000000)

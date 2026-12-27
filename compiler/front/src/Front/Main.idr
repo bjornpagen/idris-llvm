@@ -21,7 +21,7 @@ import Front.Diag
 import Front.Holes
 import Front.Lower
 import Front.Lower.Audit
-import Front.Lower.Call
+import Front.Lower.State
 import Idris.Error
 import Idris.ModTree
 import Idris.Package
@@ -161,16 +161,15 @@ checkDraft inputs input = freshChecker ErrorLvl $ do
     pure (Right ()))
     (\err => Left <$> errorToRefusal inputs.options err)
 
--- Describe the parsed root while its names and locations are still in
--- scope. Both products then audit the full graph, including private imports.
+-- The exported operations and their owners belong to the same reloaded world.
 loadContract : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
                {auto o : Ref ROpts REPLOpts} ->
-               ModuleIdent -> String -> SourceBuf -> Core (Contract, List String, CheckedWorld)
+               ModuleIdent -> String -> SourceBuf -> Core (w : CheckedWorld ** (Contract w, List String))
 loadContract origin input bytes = do
   checked <- checkSource Nothing origin input bytes
-  contract <- describe origin checked.declarations
   world <- checked.reload
-  pure (contract, checked.dependencies, world)
+  contract <- describe world checked.declarations
+  pure (world ** (contract, checked.dependencies))
 
 -- Errors and spans are delivered on the same channel as a successful
 -- projection. A failed elaboration cannot publish a stale signature.
@@ -180,9 +179,10 @@ checkInterface inputs input = freshChecker ErrorLvl $ do
   catch (do
     rustBindings inputs
     Right bytes <- coreLift (readSource []) | Left err => throw (FileErr input err)
-    (contract, dependencies, _) <- loadContract origin input bytes
-    let (_, gd) = head (roots contract)
-    audited <- auditSource origin gd >>= either (pure . Left) (const (auditAfterLower origin gd))
+    (world ** (contract, dependencies)) <- loadContract origin input bytes
+    let gd = opDef (fst (head (rootDecls contract)))
+        root = worldRoot world
+    audited <- bindL (auditSource root gd) (const (auditAfterLower root gd))
     -- Audit errors carry a location in the text but no editor span.
     send (case audited of
             Left err => diagnostic origin EmptyFC (formatFrontErr err)
@@ -212,10 +212,11 @@ endSpan tr name cat detail t0 = do
   coreLift (recordSpanUs tr name cat t0 t1 detail)
 
 lowerSource : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> TimeTracer ->
-              (inputs : BuildInputs) -> Entry -> CheckedWorld -> String -> Core (Either FrontErr (Exists (Translation inputs)))
-lowerSource tracer inputs entry world path = do
+              (inputs : BuildInputs) -> String -> (w : CheckedWorld ** Entry w) ->
+              Core (Either FrontErr (Exists (Translation inputs)))
+lowerSource tracer inputs path (world ** entry) = do
   tLow <- beginSpan tracer
-  result <- lowerModule inputs entry world path
+  result <- bindL (issueProviders inputs world) (lowerModule inputs world entry path)
   endSpan tracer "front.lower" "front" [] tLow
   pure (map (Evidence world) result)
 
@@ -229,14 +230,14 @@ compileFile tracer inputs product inputPath buildDir = freshChecker ErrorLvl $ d
     setBuildDir buildDir
     rustBindings inputs
     tElab <- beginSpan tracer
-    (entry, world) <- case product of
+    entry <- the (Core (w : CheckedWorld ** Entry w)) $ case product of
       PublicLibrary => do
         Right bytes <- coreLift (sourceFromFile inputPath) | Left err => throw (FileErr inputPath err)
-        (api, _, w) <- loadContract mainMod inputPath bytes
-        pure (Library api, w)
-      MainProgram => (Program,) <$> Idris.ModTree.buildMain mainMod inputPath []
+        (w ** (api, _)) <- loadContract mainMod inputPath bytes
+        pure (w ** Library api)
+      MainProgram => map (\w => (w ** Program)) (Idris.ModTree.buildMain mainMod inputPath [])
     endSpan tracer "front.elaborate" "front" [("file", inputPath)] tElab
-    lowerSource tracer inputs entry world inputPath)
+    lowerSource tracer inputs inputPath entry)
     (\err => Left <$> errorToRefusal inputs.options err)
 
 -- Only the lowered program and resolved installation paths survive the
@@ -258,7 +259,7 @@ compilePackage tracer cmd inputs = freshChecker InfoLvl $ do
       Just app => do
         let out = namedOutput app.destination inputs
         map (\source => (Just (out ** source), publish)) <$>
-          lowerSource tracer out Program app.world app.sourceFile)
+          lowerSource tracer out app.sourceFile (app.world ** Program))
     (\err => Left <$> errorToRefusal inputs.options err)
 
 resolveOutputPath : String -> IO String

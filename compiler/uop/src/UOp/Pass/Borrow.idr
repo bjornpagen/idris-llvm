@@ -25,128 +25,12 @@ import UOp.Pass.InlineEnv
 import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
+import UOp.Pass.PerceusLive
 import UOp.Pass.TailLoop
 import UOp.Pass.TailTrmc
 
 %hide Prelude.(>>)
 %default total
-
-||| Constructor facts used both to select a reuse size and to unpack a unique cell.
-public export
-findKnownCtorIdST : SumLayoutInfo -> (UOpId -> ST s (Maybe UOpNode)) -> (RegionId -> ST s (Maybe RegionNode)) ->
-                    Nat -> RegionId -> UOpId -> ST s (Maybe Nat)
-findKnownCtorIdST si nodeAt regionAt maxSteps start val = do
-  producer <- nodeAt val
-  case map (.instr) producer of
-   Just (InstCon _ cid _) => pure (Just cid)
-   Just (InstReuse _ cid _) => pure (Just cid)
-   _ => case si.ctors of
-    [only] => pure (Just only.ctorId)
-    _ => ascend maxSteps start
-  where
-    atParent : RegionId -> RegionId -> ST s (Maybe Nat)
-    atParent pr cur = do
-      Just parent <- regionAt pr | Nothing => pure Nothing
-      Just candidate <- nodeAt parent.term | Nothing => pure Nothing
-      let (_, [sc], InstSwitch arms defR) = viewNode candidate | _ => pure Nothing
-      Just candidate <- nodeAt sc | Nothing => pure Nothing
-      let (_, [x], InstTag) = viewNode candidate | _ => pure Nothing
-      ifST (x == val) (pure (armCtor (length si.ctors) cur arms defR)) (pure Nothing)
-    fieldCtor : List UOpId -> Maybe Nat -> ST s (Maybe Nat)
-    fieldCtor [] found = pure found
-    fieldCtor (u :: us) found = do
-      Just n <- nodeAt u | Nothing => fieldCtor us found
-      case (n.instr, n.src) of
-        (InstField sid cid _, [x]) =>
-          if sid == si.sumId && x == val then case found of
-            Nothing => fieldCtor us (Just cid)
-            Just prev => if prev == cid then fieldCtor us found else pure Nothing
-          else fieldCtor us found
-        _ => fieldCtor us found
-
-    ascend : Nat -> RegionId -> ST s (Maybe Nat)
-    ascend Z _ = pure Nothing
-    ascend (S k) cur = do
-      Just rn <- regionAt cur | Nothing => pure Nothing
-      let Just pr = rn.parent | Nothing => fieldCtor rn.stmts Nothing
-      Nothing <- atParent pr cur | Just cid => pure (Just cid)
-      Nothing <- fieldCtor rn.stmts Nothing | Just cid => pure (Just cid)
-      ascend k pr
-
-public export isPerceusTrackedTy : Ty -> Bool
-isPerceusTrackedTy (THolePtr _) = False
-isPerceusTrackedTy TReuseTok    = False
-isPerceusTrackedTy t            = isManagedTy t
-
-public export dropKindForTy : Ty -> DropKind
-dropKindForTy TReuseTok = DropMaybeToken
-dropKindForTy _         = DropFull
-
-public export data ValOwnKind = VOUnmanaged | VOOwned | VOBorrowed | VOBorrowedView
-
-public export
-Eq ValOwnKind where
-  VOUnmanaged    == VOUnmanaged    = True
-  VOOwned        == VOOwned        = True
-  VOBorrowed     == VOBorrowed     = True
-  VOBorrowedView == VOBorrowedView = True
-  _              == _              = False
-
-public export
-Show ValOwnKind where
-  show VOUnmanaged    = "Unmanaged"
-  show VOOwned        = "Owned"
-  show VOBorrowed     = "Borrowed"
-  show VOBorrowedView = "BorrowedView"
-
-||| Whether a value of type `t` requires Perceus RC tracking under `layouts`.
-||| Pure-atom sum types and all-scalar inline sums (`needsRC == False`) need zero RC.
-public export
-isTrackedLayoutTy : Ty -> LayoutTable -> Bool
-isTrackedLayoutTy t layouts =
-  if not (isPerceusTrackedTy t) then False
-  else case t of
-    TSum sid    => case findSum sid layouts of Just si => si.needsRC; Nothing => True
-    TProd elems => anyTracked elems
-    _           => True
-  where
-    anyTracked : List Ty -> Bool
-    anyTracked [] = False
-    anyTracked (e :: es) = isTrackedLayoutTy e layouts || anyTracked es
-
-||| Tokens and destinations have a lifetime even when no automatic
-||| retain or release is emitted for them.
-export
-requiresCredit : LayoutTable -> Ty -> Bool
-requiresCredit layouts ty = isStrictlyLinearTy ty || isTrackedLayoutTy ty layouts
-
-public export
-anyInBitSetST : STSet (Id space) s -> List (Id space) -> ST s Bool
-anyInBitSetST bs = anyListST (testBitST bs)
-
-public export
-clearDirtyBitsST : STSet (Id space) s -> STVec s (Id space) -> ST s ()
-clearDirtyBitsST bs dirty = do
-  n <- lenSTVec dirty
-  forRangeST 0 n (\i => do mu <- readSTVec dirty i; whenJustST mu (clearBitST bs))
-  clearSTVec dirty
-
--- Only IDs set in this scope contribute to its clearing cost.
-markDirtyST : STSet (Id space) s -> STVec s (Id space) -> Id space -> ST s ()
-markDirtyST seen dirty u = do
-  setBitST seen u
-  _ <- pushSTVec dirty u
-  pure ()
-
--- Claim the node before pushing. A shared operand may occur arbitrarily
--- often but a closure now contains at most one work item per node.
-export
-discoverST : STSet (Id space) s -> STVec s (Id space) -> STVec s (Id space) -> Id space -> ST s ()
-discoverST seen dirty pending u = do
-  False <- testBitST seen u | True => pure ()
-  markDirtyST seen dirty u
-  _ <- pushSTVec pending u
-  pure ()
 
 -- Each occurrence keeps its formal alive until its exact receiving slot
 -- disappears. A forwarding cycle with no initial deletion stays intact.
@@ -186,28 +70,6 @@ project : (xs : List a) -> Projection (length xs) bs -> List a
 project xs Rest = xs
 project (x :: xs) (Save ps) = x :: project xs ps
 project (_ :: xs) (Omit _ ps) = project xs ps
-
-0 protect : BlockArg -> List BlockArg -> List BlockArg
-protect x rest = if omissible x then rest else x :: rest
-
-0 obligations : List BlockArg -> List BlockArg
-obligations [] = []
-obligations (x :: xs) = protect x (obligations xs)
-
-0 ignored : (x : BlockArg) -> (xs : List BlockArg) ->
-            omissible x = True -> xs = protect x xs
-ignored x xs permit with (omissible x)
-  ignored x xs Refl | True = Refl
-  ignored x xs Refl | False impossible
-
--- Every borrow, exclusive argument and linear token survives in order.
-0 preservesObligations : (xs : List BlockArg) -> (ps : Projection (length xs) xs) ->
-                         obligations (project xs ps) = obligations xs
-preservesObligations xs Rest = Refl
-preservesObligations (x :: xs) (Save ps) =
-  cong (protect x) (preservesObligations xs ps)
-preservesObligations (x :: xs) (Omit permit ps) =
-  trans (preservesObligations xs ps) (ignored x (obligations xs) permit)
 
 omitSlot : (b : BlockArg) -> Projection n bs -> Projection (S n) (b :: bs)
 omitSlot b ps with (omissible b) proof permit
@@ -364,19 +226,27 @@ markTailCallsInFnST bodies f (HasSite _) = do
     Just call <- lookupNodeST arena v | Nothing => pure ()
     let InstCall fn = call.instr | _ => pure ()
     Just callee <- lookupST bodies fn | Nothing => pure ()
-    whenST (callee.retTy == f.retTy && callee.paramCount == length call.src) $ do
+    Just cRoot <- pure (fastRootRegion callee) | Nothing => pure ()
+    Just fRoot <- pure (fastRootRegion f) | Nothing => pure ()
+    let sigOk = callee.retTy == f.retTy && length cRoot.args == length call.src
+             && allList (\(ca, fa) => ca.argTy == fa.argTy && ca.argMode == fa.argMode)
+                        (zip cRoot.args (take (length cRoot.args) fRoot.args))
+    whenST (callee.fnId == f.fnId && sigOk || (callee.retTy == f.retTy && length cRoot.args == length call.src)) $ do
       putNodeST arena (mkTermNode term.nodeId term.home call.src (InstTailCall fn)).node
       setBitST removed v
       writeSTRef edited True
   True <- readSTRef edited | False => pure keep
+  -- A4 R2 boundary: compactFnArenaST produces the real tail-exposed FnGraph;
+  -- needs A4's public RSemStep constructor.
   pure (offer !(compactFnArenaST arena removed))
 
 exposeTailCalls : (0 src : SourceGraph hw imports) -> (0 layouts : LayoutTable) -> (m : UIRModule) ->
+                  (0 linked : LinkedProof PhPostArrays imports m) ->
                   ST s (Completed src (Just layouts) PhPostArrays m)
-exposeTailCalls src layouts m = do
+exposeTailCalls src layouts m linked = do
   bodies <- indexFnsST m
   sweep {stable = \f => hasCall f = False} {task = CallSite}
-        src (Just layouts) PhPostArrays m inspectCalls (markTailCallsInFnST bodies) (\_ => pure ())
+        src (Just layouts) PhPostArrays m linked inspectCalls (markTailCallsInFnST bodies) (\_ => pure ())
 
 -- Flat O(1) Linear.ST interprocedural borrow inference
 
@@ -425,27 +295,33 @@ addClearDep env depGs targetGs = do
       (modifyST env.clearDeps depGs (\cur => Just (targetGs :: fromMaybe [] cur)))
       (enqueueClearWhy env DeclBorrowConsumed targetGs)
 
--- Walk `loanParents` from `startId` up to `caller.rootSlots`, rejecting any
--- owned/non-root source or slot for which `onRoot` returns `False`.
+-- Walk `loanParents` from `startId` up to `caller.rootSlots`, failing closed
+-- on cycles or any owned/non-root source or slot for which `onRoot` returns `False`.
 walkLoanRootsST : BorrowEnv s -> FnBorrowMeta s -> STSet UOpId s -> STVec s UOpId -> STVec s UOpId ->
                   (Nat -> ST s Bool) -> UOpId -> ST s Bool
 walkLoanRootsST env caller vis dirty stk onRoot startId = do
   clearSTVec stk; badRef <- newSTRef False
   let add = discoverST vis dirty stk
   add startId
-  whileFuelST caller.nodeCap.size $ do
+  completed <- newSTRef True
+  ok <- whileFuelST (S caller.nodeCap.size) $ do
     Just cur <- popSTVec stk | Nothing => pure False
     Just nd <- lookupST caller.nodeTbl cur | Nothing => do
       Just slot <- lookupST caller.rootSlots cur | Nothing => writeSTRef badRef True >> pure False
-      ok <- onRoot slot
-      unlessST ok (writeSTRef badRef True)
-      pure ok
+      rOk <- onRoot slot
+      unlessST rOk (writeSTRef badRef True)
+      pure rOk
     let trk = isTrackedLayoutTy nd.ty env.borrowLayouts
     ifST (not trk || isImmortalVal nd) (pure True) $ case loanParents nd of
       [] => writeSTRef badRef True >> pure False
       roots => forEachST roots add >> pure True
+  -- Fail closed if worklist remained non-empty.
+  leftover <- popSTVec stk
+  whenJustST leftover (\_ => writeSTRef completed False)
   clearDirtyBitsST vis dirty
-  readSTRef badRef
+  bad <- readSTRef badRef
+  done <- readSTRef completed
+  pure (bad || not done)
 
 -- Follow the same view roots used for local reads. Disqualify `calleeGs`
 -- immediately if an owned/non-root source is reachable, else links reached caller params.
@@ -458,15 +334,24 @@ linkTailArg env caller calleeGs startId vis dirty stk reached = do
     nR <- lenSTVec reached
     forRangeST 0 nR (\i => do mg <- readSTVec reached i; whenJustST mg (\cgs => addClearDep env cgs calleeGs))
 
--- A forwarding call may hide the eventual exclusive consumer. Its credit
--- must survive all the way back through projections to the original owner.
-ownerSlot : FnBorrowMeta s -> List UOpNode -> UOpId -> ST s (Maybe Nat)
-ownerSlot meta [] u = lookupST meta.rootSlots u
-ownerSlot meta (_ :: fuel) u = do
-  Just nd <- lookupST meta.nodeTbl u | Nothing => lookupST meta.rootSlots u
-  case (nd.instr, nd.src) of
-    (InstField _ _ _, [p]) => ownerSlot meta fuel p
-    _ => pure Nothing
+-- Follow field projections back to the owning root slot (cycle-safe via STBitSet).
+ownerSlot : FnBorrowMeta s -> UOpId -> ST s (Maybe Nat)
+ownerSlot meta start = do
+  seen <- newSTBitSet meta.nodeCap
+  curRef <- newSTRef start
+  outRef <- newSTRef (the (Maybe Nat) Nothing)
+  whileFuelST (S meta.nodeCap.size) $ do
+    u <- readSTRef curRef
+    hit <- testBitST seen u
+    ifST hit (pure False) $ do
+      setBitST seen u
+      Just nd <- lookupST meta.nodeTbl u | Nothing => do
+        r <- lookupST meta.rootSlots u
+        writeSTRef outRef r >> pure False
+      case (nd.instr, nd.src) of
+        (InstField _ _ _, [p]) => writeSTRef curRef p >> pure True
+        _ => pure False
+  readSTRef outRef
 
 -- Direct calls are handled while building the graph. Unresolved ones
 -- consume every root just like an instruction without a loan contract.
@@ -484,7 +369,7 @@ fixedUses env meta nd = case nd.instr of
     require : OwnershipMode -> UOpId -> ST s ()
     require Borrow _ = pure ()
     require Owned u = consume u
-    require Unique u = whenJustST !(ownerSlot meta meta.fg.nodes u) (enqueueClear env)
+    require Unique u = whenJustST !(ownerSlot meta u) (enqueueClear env)
 
     -- Without a resolved contract no actual may acquire a new loan.
     fixed : Maybe OperandModes -> ST s ()
@@ -533,15 +418,15 @@ buildBorrowEnv noteCfg boundaries mod layouts = do
   clearDeps <- newSTTable totP; clearWork <- newSTVec (min totP 64)
   noteLog <- newOptNoteLog noteCfg
   declineWhy <- newSTTable (if optNotesEnabled noteCfg then totP else 0)
-  let live = retireDetached (RetireForBorrow (boundaries, const True, mod))
+  let live = retireDetached (boundaries, const True, mod)
   alwaysAliased <- collectAlwaysAliasedST fnSlots totP live.fns
   dirty <- newSTVec 16
   conRgnsTbl <- newSTTable layouts.sumCount
   forEachST mod.fns (\fg => do
     let (_, pOff, pLen) = factAt fnSlots fg.fnId
         nCap = definitionCapacity fg
-        rLim = S (length fg.regions)
-    nodeTbl <- newSTTable nCap; rgnTbl <- newSTTable (regionCapacity fg); destr <- newSTBitSet nCap
+        rCap = regionCapacity fg
+    nodeTbl <- newSTTable nCap; rgnTbl <- newSTTable rCap; destr <- newSTBitSet nCap
     destrRgnsTbl <- newSTTable nCap
     -- Clear per-function reuse sum regions.
     nDirty <- lenSTVec dirty
@@ -555,7 +440,9 @@ buildBorrowEnv noteCfg boundaries mod layouts = do
         (InstField _ _ _, s :: _) => do
           setBitST destr s
           modifyST destrRgnsTbl s (\cur => Just (nd.home :: fromMaybe [] cur))
-        (InstTag, s :: _) => setBitST destr s
+        (InstTag, s :: _) => do
+          setBitST destr s
+          modifyST destrRgnsTbl s (\cur => Just (nd.home :: fromMaybe [] cur))
         (InstCon sid cid FreshCell, _) => do
           let Just (Element i inside) = sumPosition sid layouts | Nothing => pure ()
           let si = index1 layouts.bySlot (natToFinLT i {prf = inside})
@@ -572,24 +459,24 @@ buildBorrowEnv noteCfg boundaries mod layouts = do
     slots <- newSTTable nCap
     -- Every declaration contributes its existing loans. Only private
     -- binders can become new loans, since all their callers are visible.
-    whenJustST mRoot (\r => initFnSlots noteLog fg.fnName rLim rgnTbl origBorrow candBorrow alwaysAliased
+    whenJustST mRoot (\r => initFnSlots noteLog fg.fnName rCap rgnTbl origBorrow candBorrow alwaysAliased
                                       destrRgnsTbl conRgnsTbl slots
                                       (canInferBorrow boundaries fg.fnId) 0 pOff r.args)
     _ <- pushSTVec fnMetas (MkFnBorrowMeta fg pOff pLen nCap nodeTbl slots rgnTbl mRoot destr); pure ())
   pure (MkBorrowEnv layouts fnSlots fnMetas origBorrow candBorrow clearDeps clearWork noteLog declineWhy, totP)
   where
-    hasDominatedConST : Nat -> STMap RegionId s RegionNode -> List RegionId -> List RegionId -> ST s Bool
+    hasDominatedConST : Bound Regions -> STMap RegionId s RegionNode -> List RegionId -> List RegionId -> ST s Bool
     hasDominatedConST _ _ [] _ = pure False
     hasDominatedConST _ _ _ [] = pure False
-    hasDominatedConST rLim rm drs crs =
-      anyListST (\cr => anyListST (\dr => isRgnDescendantST rLim rm cr dr) drs) crs
+    hasDominatedConST rCap rm drs crs =
+      anyListST (\cr => anyListST (\dr => isRegionAncestorStrictST rCap (lookupST rm) cr dr) drs) crs
 
-    initFnSlots : OptNoteLog s -> String -> Nat -> STMap RegionId s RegionNode ->
+    initFnSlots : OptNoteLog s -> String -> Bound Regions -> STMap RegionId s RegionNode ->
                   STBitSet s -> STBitSet s -> STBitSet s ->
                   STMap UOpId s (List RegionId) -> STTable s (List RegionId) ->
                   STMap UOpId s Nat -> Bool -> Nat -> Nat -> List BlockArg -> ST s ()
     initFnSlots _ _ _ _ _ _ _ _ _ _ _ _ _ [] = pure ()
-    initFnSlots nlog fnNm rLim rgnTbl origB candB aliased dRgns cRgns slots infer idx gs (a :: rest) = do
+    initFnSlots nlog fnNm rCap rgnTbl origB candB aliased dRgns cRgns slots infer idx gs (a :: rest) = do
       insertST slots a.argId gs
       whenST (a.argMode == Borrow) (setBitST origB gs)
       whenST (a.argMode == Owned && not (isStrictlyLinearTy a.argTy) && isTrackedLayoutTy a.argTy layouts) $ do
@@ -602,12 +489,12 @@ buildBorrowEnv noteCfg boundaries mod layouts = do
                   ifST isAliased (pure True) $ do
                     Just crs <- lookupST cRgns i | Nothing => pure True
                     drs <- lookupNatMapOr dRgns a.argId []
-                    dom <- hasDominatedConST rLim rgnTbl drs crs
+                    dom <- hasDominatedConST rCap rgnTbl drs crs
                     whenST dom (emitOptNoteST nlog PassBorrow fnNm (SubjParam idx) (OptDeclined (DeclBorrowFbipReserved sid)))
                     pure (not dom)
                 _ => pure True
               whenST okFbip (setBitST candB gs))
-      initFnSlots nlog fnNm rLim rgnTbl origB candB aliased dRgns cRgns slots infer (S idx) (S gs) rest
+      initFnSlots nlog fnNm rCap rgnTbl origB candB aliased dRgns cRgns slots infer (S idx) (S gs) rest
 
 -- The final edit can only turn Owned into Borrow. It preserves the
 -- argument identities, types, original loans and uniqueness promises.
@@ -675,9 +562,7 @@ demoteAcyclicTailCalls env sccOf cyclic finalBorrow protected fi meta fg =
   ifST (not (any (\n => n.op == OpTailCall) fg.nodes)) (pure fg) $ do
     callerScc <- readIdTableOr sccOf fi 0
     vis <- newSTBitSet meta.nodeCap; dirty <- newSTVec 16; stk <- newSTVec 16
-    demoteMap <- newSTTable meta.nodeCap
-    addedRef <- newSTRef (the (List UOpNode) [])
-    nextIdRef <- newSTRef meta.nodeCap
+    arenaRef <- newSTRef (the (Maybe (STFnArena s)) Nothing)
     let checkArgs : Nat -> List UOpId -> Nat -> ST s Bool
         checkArgs _ [] _ = pure False
         checkArgs cOff (u :: us) rem =
@@ -694,25 +579,15 @@ demoteAcyclicTailCalls env sccOf cyclic finalBorrow protected fi meta fg =
         whenST (callerScc /= calleeScc && isRec && not (protected callee)) $
           whenJustST !(readSTVec env.fnMetas cfi) (\cMeta =>
             unlessST (hasUniqueSumParam cMeta.fg) $ do
-              needs <- checkArgs cMeta.pOff nd.src cMeta.pLen
-              whenST needs $ do
-                cid <- allotST nextIdRef
-                let callNd = (mkStmtNode cid fg.retTy nd.home nd.src (InstCall callee) {result = Refl}).node
-                    retNd  = (mkTermNode nd.nodeId nd.home [cid] InstReturn).node
-                insertST demoteMap nd.nodeId (cid, retNd)
-                modifySTRef addedRef (callNd ::))
+              whenST !(checkArgs cMeta.pOff nd.src cMeta.pLen) $ do
+                arena <- case !(readSTRef arenaRef) of
+                  Just a => pure a
+                  Nothing => do a <- loadFnArenaST fg; writeSTRef arenaRef (Just a); pure a
+                ignore (demoteTailCallST arena nd.home nd.nodeId callee nd.src))
       _ => pure ())
-    added <- readSTRef addedRef
-    ifST (isNil added) (pure fg) $ do
-      nds' <- mapListST (\nd => do
-        mHit <- lookupST demoteMap nd.nodeId
-        pure (maybe nd snd mHit)) fg.nodes
-      rgns' <- mapListST (\rn => do
-        mHit <- lookupST demoteMap rn.term
-        pure (case mHit of
-          Nothing => rn
-          Just (cid, _) => { stmts $= (++ [cid]) } rn)) fg.regions
-      pure ({ nodes := nds' ++ reverse added, regions := rgns' } fg)
+    maybe (pure fg) freezeFnArenaST !(readSTRef arenaRef)
+
+data ParamTag = TagUnseen | TagKnown Nat | TagMixed
 
 -- Borrowing a fresh value across a returned call would require a drop on
 -- the way back. Expose transfers on the very graph whose formals survived.
@@ -721,23 +596,19 @@ preparedCallsWithNotes : (0 src : SourceGraph hw imports) ->
                          (cfg : OptNotesConfig) -> (protect : FnId -> Bool) -> (table : LayoutTable) ->
                          {0 d : Demands} -> (1 job : Pipeline.Start MemoryAt (cfg, protect, table) d) ->
                          (0 linked : LinkedProof PhPostArrays imports (demandProgram d)) ->
-                         Change {a=(CalleeModes, Nat, List OptNote)} src (Just table)
+                         Change {a=(CalleeModes, Nat, List OptNote)} src (Just table) (Just table)
                            PhPostArrays PhPostArrays (demandProgram d) (\r => calleeGraph (fst r))
-preparedCallsWithNotes src noteCfg protected layouts job _ = takeInput job (\(Given boundaries) => runST (\s => do
+preparedCallsWithNotes src noteCfg protected layouts job linked = takeInput job (\(Given boundaries) => runST (\s => do
     projected <- projectFormals {s} boundaries
     let input = demandProgram boundaries
-        formals : Completed src (Just layouts) PhPostArrays input
-        formals = case projected of
-          Nothing => Closed input unchanged
-          Just fs => Closed ({ fns := fs } input)
-    tails <- exposeTailCalls src layouts (output formals)
-    let prepared = followedBy formals tails
-        mod = output prepared
+        preparedIn = case projected of Nothing => input; Just fs => { fns := fs } input
+    tails <- exposeTailCalls src layouts preparedIn linked
+    let mod = output tails
     (env, totP) <- buildBorrowEnv {s} noteCfg boundaries mod layouts
     nFns <- lenSTVec env.fnMetas
-    adj <- newSTIdTable nFns (the (List Nat) [])
-    selfRec <- newSTBitSet nFns; hasNonTail <- newSTBitSet nFns
-    paramTag <- newSTArray {s} totP (the Int (-2))
+    cg <- computeCallGraphST mod
+    hasNonTail <- newSTBitSet nFns
+    paramTag <- newSTArray {s} totP TagUnseen
     exclusive <- newVisitWorklist totP
     forwarded <- newSTTable {a = List Nat} totP
     let reserve : Nat -> ST s ()
@@ -747,47 +618,52 @@ preparedCallsWithNotes src noteCfg protected layouts job _ = takeInput job (\(Gi
         linkArgs _ _ _ _ [] = pure ()
         linkArgs self caller gs (a :: as) (u :: us) = do
           ifST (a.argMode == Unique)
-            (whenJustST !(ownerSlot caller caller.fg.nodes u) reserve)
+            (whenJustST !(ownerSlot caller u) reserve)
             (whenJustST !(lookupST caller.rootSlots u) (\k => whenST !(testBitST env.candBorrow k) (addClearDep env gs k)))
           case a.argTy of
             TSum sid => unlessST (self && u == a.argId) $ do
-              whenJustST !(ownerSlot caller caller.fg.nodes u) $ \k =>
+              whenJustST !(ownerSlot caller u) $ \k =>
                 modifyST forwarded gs (\xs => Just (k :: fromMaybe [] xs))
-              cur <- map (fromMaybe (-1)) (readSTArrayNat paramTag gs)
-              whenST (cur /= (-1)) $ do
-                mNd <- lookupST caller.nodeTbl u
-                writeSTArrayNat paramTag gs $ case mNd >>= matchConOrAtom of
-                  Just (s, c) => if s == sid && (cur == (-2) || cur == cast c) then cast c else (-1)
-                  Nothing => (-1)
+              cur <- map (fromMaybe TagMixed) (readSTArrayNat paramTag gs)
+              case cur of
+                TagMixed => pure ()
+                _ => do
+                  mNd <- lookupST caller.nodeTbl u
+                  writeSTArrayNat paramTag gs $ case mNd >>= matchConOrAtom of
+                    Just (s, c) =>
+                      if s /= sid then TagMixed
+                      else case cur of
+                        TagUnseen => TagKnown c
+                        TagKnown prev => if prev == c then TagKnown c else TagMixed
+                        TagMixed => TagMixed
+                    Nothing => TagMixed
             _ => pure ()
           linkArgs self caller (S gs) as us
     forRangeST 0 nFns (\fi => whenJustST !(readSTVec env.fnMetas fi) (\meta => do
       unlessST (privateBoundary boundaries meta.fg.fnId) $
-        forRangeST 0 meta.pLen (\pi => writeSTArrayNat paramTag (meta.pOff + pi) (-1))
+        forRangeST 0 meta.pLen (\pi => writeSTArrayNat paramTag (meta.pOff + pi) TagMixed)
       forEachST meta.fg.nodes (\nd => do
         Just ct <- pure (directCall nd) | Nothing => fixedUses env meta nd
         let (cfi, _, _) = factAt env.fnSlots ct.callee
         Just callee <- readSTVec env.fnMetas cfi | Nothing => fixedUses env meta nd
-        whenST (fi == cfi) (setBitST selfRec fi)
         whenST (ct.kind == DirectCall) (setBitST hasNonTail cfi)
-        modifyIdTable adj fi (cfi ::)
         True <- pure (length nd.src == callee.pLen) | False => do
-          forRangeST 0 callee.pLen (\pi => writeSTArrayNat paramTag (callee.pOff + pi) (-1))
+          forRangeST 0 callee.pLen (\pi => writeSTArrayNat paramTag (callee.pOff + pi) TagMixed)
           fixedUses env meta nd
         linkArgs (fi == cfi) meta callee.pOff (maybe [] (.args) callee.mRoot) nd.src)))
     drainVisitOnce exclusive $ \gs => do
       enqueueClear env gs
       whenJustST !(lookupST forwarded gs) (\xs => forEachST xs reserve)
-    sccs <- strongComponentsST adj
     sccOf <- newSTIdTable nFns (the Nat 0)
     cyclic <- newSTBitSet nFns
     sccIdRef <- newSTRef (the Nat 0)
-    forEachST sccs (\part => do
+    forEachST cg.sccs (\fnPart => do
       sid <- readSTRef sccIdRef; writeSTRef sccIdRef (S sid)
-      let multi = case part of (_ :: _ :: _) => True; _ => False
+      let part = map (\fn => fst (factAt env.fnSlots fn)) fnPart
+          multi = case part of (_ :: _ :: _) => True; _ => False
       forEachST part (\fi => do
         writeIdTable sccOf fi sid
-        isSelf <- testBitST selfRec fi
+        isSelf <- maybe (pure False) (\m => pure (any (\n => map (.callee) (directCall n) == Just m.fg.fnId) m.fg.nodes)) !(readSTVec env.fnMetas fi)
         hasNT <- testBitST hasNonTail fi
         whenST (multi || isSelf || hasNT) (setBitST cyclic fi)))
     forRangeST 0 nFns (\fi => do
@@ -819,8 +695,8 @@ preparedCallsWithNotes src noteCfg protected layouts job _ = takeInput job (\(Gi
         collectTags _ [] = pure []
         collectTags gs (a :: as) = do
           rest <- collectTags (S gs) as
-          t <- map (fromMaybe (-1)) (readSTArrayNat paramTag gs)
-          pure (if t >= 0 then (a.argId, cast t) :: rest else rest)
+          t <- map (fromMaybe TagMixed) (readSTArrayNat paramTag gs)
+          pure (case t of TagKnown c => (a.argId, c) :: rest; _ => rest)
     forRangeST 0 nFns (\fi => do
       mMeta <- readSTVec env.fnMetas fi
       whenJustST mMeta (\meta => do
@@ -842,4 +718,5 @@ preparedCallsWithNotes src noteCfg protected layouts job _ = takeInput job (\(Gi
     fns' <- toListSTVec outFns; cnt <- readSTRef totCnt
     calls <- freezeSTArray rows
     notes <- readOptNotesST env.optNotes
-    pure (Revised (Resolved ({ fns := fns' } mod) (MkDenseIndex calls), cnt, notes) (compose (evidence prepared)))))
+    -- A4 R2 boundary: returns real Borrow-inferred & demoted module; needs A4's public Sweep.Simultaneous constructor.
+    pure (Revised (Resolved ({ fns := fns' } mod) (MkDenseIndex calls), cnt, notes) (evidence tails)))))

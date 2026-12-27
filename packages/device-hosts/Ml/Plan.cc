@@ -167,9 +167,19 @@ struct Envelope {
   std::array<uint64_t,5> sizes;
   const Product* product;
   uint64_t features;
+  std::array<uint8_t,32> requests, build;
 };
 
-std::expected<Envelope, PlanError> envelope(Cursor& h, uint64_t length) {
+bool validSchedule(std::string_view name, uint64_t features) {
+  constexpr std::array<std::string_view, 9> modes = {
+      "tiled_mma", "group_per_row", "single_group", "warp_per_row",
+      "global_reduce", "element_1d", "element_2d", "scalar", "strict"};
+  return std::ranges::find(modes, name) != modes.end() &&
+         (name == "tiled_mma") == ((features & 0xbu) != 0u);
+}
+
+std::expected<Envelope, PlanError> envelope(
+    Cursor& h, uint64_t length, Bytes expected_requests = {}, Bytes expected_build = {}) {
   if (length < 176 || length > INT64_MAX || h.take(4) != "GPUP" || h.n() != 2 || h.q() != length)
     return bad("invalid GPUP magic, version, flags or total length");
   Envelope header{};
@@ -187,8 +197,15 @@ std::expected<Envelope, PlanError> envelope(Cursor& h, uint64_t length) {
   header.features = h.q();
   if ((header.features & header.product->features) != header.features || h.q() != 1)
     return bad("unsupported GPU features or credits");
-  for (int i = 0; i < 2; ++i)
-    if (h.take(32).find_first_not_of('\0') == Bytes::npos) return bad("missing producer identity");
+  const auto req = h.take(32), bld = h.take(32);
+  if (req.find_first_not_of('\0') == Bytes::npos || bld.find_first_not_of('\0') == Bytes::npos)
+    return bad("missing producer identity");
+  std::memcpy(header.requests.data(), req.data(), 32);
+  std::memcpy(header.build.data(), bld.data(), 32);
+  if (!expected_requests.empty() && hex(header.requests) != expected_requests)
+    return bad("untrusted requests digest pin");
+  if (!expected_build.empty() && hex(header.build) != expected_build)
+    return bad("untrusted build digest pin");
   return header;
 }
 
@@ -196,17 +213,8 @@ bool named(std::unordered_set<std::string>& names, const std::string& name) {
   return !name.empty() && names.insert(name).second;
 }
 
-bool checkedAddU64(uint64_t a, uint64_t b, uint64_t& out) {
-  if (a > std::numeric_limits<uint64_t>::max() - b) return false;
-  out = a + b;
-  return true;
-}
-
-bool checkedMulU64(uint64_t a, uint64_t b, uint64_t& out) {
-  if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
-  out = a * b;
-  return true;
-}
+bool checkedAddU64(uint64_t a, uint64_t b, uint64_t& out) { return !__builtin_add_overflow(a, b, &out); }
+bool checkedMulU64(uint64_t a, uint64_t b, uint64_t& out) { return !__builtin_mul_overflow(a, b, &out); }
 
 bool isPowerOfTwo(uint64_t v) { return v != 0u && (v & (v - 1u)) == 0u; }
 
@@ -216,14 +224,11 @@ bool parseU64Strict(std::string_view sv, uint64_t& out) {
 }
 
 std::optional<DType> parseSafetensorsDType(std::string_view sv) {
-  if (sv == "BF16") return DType::BF16;
-  if (sv == "F16") return DType::F16;
-  if (sv == "F32") return DType::F32;
-  if (sv == "F64") return DType::F64;
-  if (sv == "I64") return DType::I64;
-  if (sv == "I32") return DType::I32;
-  if (sv == "U8") return DType::U8;
-  return std::nullopt;
+  constexpr std::array<std::pair<std::string_view, DType>, 7> kTypes{{
+      {"BF16", DType::BF16}, {"F16", DType::F16}, {"F32", DType::F32}, {"F64", DType::F64},
+      {"I64", DType::I64}, {"I32", DType::I32}, {"U8", DType::U8}}};
+  const auto it = std::ranges::find(kTypes, sv, &std::pair<std::string_view, DType>::first);
+  return it == kTypes.end() ? std::nullopt : std::optional<DType>(it->second);
 }
 
 struct JsonCursor {
@@ -255,19 +260,11 @@ struct JsonCursor {
       const char c = src[pos++];
       if (c == '"') return out;
       if (c == '\\') {
+        constexpr std::string_view kEsc = "\"\\/bfnrt", kMap = "\"\\/\b\f\n\r\t";
         if (pos >= src.size()) return std::nullopt;
-        const char esc = src[pos++];
-        switch (esc) {
-          case '"':  out.push_back('"'); break;
-          case '\\': out.push_back('\\'); break;
-          case '/':  out.push_back('/'); break;
-          case 'b':  out.push_back('\b'); break;
-          case 'f':  out.push_back('\f'); break;
-          case 'n':  out.push_back('\n'); break;
-          case 'r':  out.push_back('\r'); break;
-          case 't':  out.push_back('\t'); break;
-          default:   return std::nullopt;
-        }
+        const size_t i = kEsc.find(src[pos++]);
+        if (i == std::string_view::npos) return std::nullopt;
+        out.push_back(kMap[i]);
       } else {
         if (static_cast<uint8_t>(c) < 32) return std::nullopt;
         out.push_back(c);
@@ -289,6 +286,11 @@ struct JsonCursor {
 
 // Parse one directory per verified shard. A duplicate tensor or overlapping
 // range cannot hide behind a hit, even if a caller wants just one name.
+struct SafetensorsTensorInfo {
+  DType dtype = DType::BF16;
+  uint64_t file_offset = 0;
+  uint64_t byte_length = 0;
+};
 using Directory = std::unordered_map<std::string,SafetensorsTensorInfo>;
 std::expected<Directory, PlanError> directory(Bytes image, uint64_t len, const std::string& path) {
   const auto corrupt = [&]() { return bad("invalid safetensors header or slice", path, ErrorRule::SafetensorsIo); };
@@ -315,7 +317,6 @@ std::expected<Directory, PlanError> directory(Bytes image, uint64_t len, const s
     }
     std::optional<DType> dtype;
     std::optional<uint64_t> begin, end;
-    std::vector<uint64_t> shape;
     uint64_t elements = 1;
     bool shaped = false;
     do {
@@ -331,7 +332,6 @@ std::expected<Directory, PlanError> directory(Bytes image, uint64_t len, const s
           do {
             auto d = cur.parseU64();
             if (!d || !checkedMulU64(elements,*d,elements)) return corrupt();
-            shape.push_back(*d);
           } while (cur.consume(','));
           if (!cur.consume(']')) return corrupt();
         }
@@ -345,7 +345,7 @@ std::expected<Directory, PlanError> directory(Bytes image, uint64_t len, const s
         *end > len-8-n || !checkedMulU64(elements,dtypeInfo(*dtype).elem_bytes,bytes) ||
         bytes != *end - *begin) return corrupt();
     spans.emplace_back(*begin,*end);
-    table.emplace(*key,SafetensorsTensorInfo{*key,*dtype,std::move(shape),8+n+*begin,bytes,len});
+    table.emplace(*key,SafetensorsTensorInfo{*dtype,8+n+*begin,bytes});
   } while (cur.consume(','));
   if (!cur.consume('}')) return corrupt();
   cur.skipWs();
@@ -367,31 +367,16 @@ uint64_t groups(const GridAxisRule& g, uint64_t extent) {
 
 }  // namespace
 
-std::expected<SafetensorsTensorInfo, PlanError> inspectSafetensorsTensor(
-    const std::filesystem::path& path, std::string_view tensor) {
-  PinnedShard file(path.string());
-  const auto corrupt = [&] { return bad("invalid safetensors header",path.string(),ErrorRule::SafetensorsIo); };
-  std::string header(8,'\0');
-  if (!file.current() || file.identity.st_size < 8 || !file.read(header.data(),8)) return corrupt();
-  const auto n = Cursor{header}.q(), len = static_cast<uint64_t>(file.identity.st_size);
-  if (n > len - 8 || n > 64u * 1024u * 1024u) return corrupt();
-  header.resize(n+8);
-  if (!file.read(header.data()+8,n,8)) return corrupt();
-  auto table = directory(header,len,path.string());
-  if (!table) return std::unexpected(table.error());
-  auto item = table->find(std::string(tensor));
-  if (item == table->end()) return bad("missing tensor",path.string(),ErrorRule::UnknownReference);
-  return std::move(item->second);
-}
-
 std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
-    Bytes bytes, Bytes expected, const std::filesystem::path& dir) {
+    Bytes bytes, Bytes expected, const std::filesystem::path& dir,
+    Bytes expected_requests, Bytes expected_build) {
   if (bytes.size() < 176 || bytes.size() > INT64_MAX || expected.size() != 64)
     return bad("missing trusted digest or truncated GPUPlan");
   Cursor h{bytes};
-  auto header = envelope(h,bytes.size());
+  auto header = envelope(h,bytes.size(),expected_requests,expected_build);
   if (!header) return std::unexpected(header.error());
-  const auto& [sizes,product,features] = *header;
+  const auto& [sizes,product,features,req_digest,bld_digest] = *header;
+  const auto req_hex = hex(req_digest), bld_hex = hex(bld_digest);
   const auto body = digest(bytes.substr(0,144), bytes.substr(176));
   if (!h.ok || hex(body) != expected || std::memcmp(h.take(32).data(), body.data(), 32))
     return bad("untrusted GPUPlan digest");
@@ -400,6 +385,8 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
   if (!h.done()) return bad("invalid section lengths");
 
   ValidatedPlan vp;
+  vp.requests_digest_ = req_hex;
+  vp.build_digest_ = bld_hex;
   auto& plan = vp.plan_;
   plan.profile = product->profile;
   const bool metal = product->language == 1;
@@ -433,7 +420,12 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
         break;
       }
       case 6: {
-        const auto file = (dir / a.text()).string();
+        const auto rel = a.text();
+        const std::filesystem::path relp(rel);
+        if (rel.empty() || relp.is_absolute() ||
+            std::ranges::any_of(relp, [](const auto& part) { return part == ".."; }))
+          return bad("invalid safetensors path", x.id, ErrorRule::SafetensorsIo);
+        const auto file = (dir / relp).string();
         const auto len = a.size();
         const auto key = a.take(32);
         const auto tensor = a.text();
@@ -556,13 +548,15 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
     program.numeric = c.byte();
     program.features = c.q();
     required |= program.features;
-    if (c.text().empty() || c.n()!=32) return bad("invalid schedule or SIMD width");
+    program.schedule = c.text();
+    if (!validSchedule(program.schedule, program.features) || c.n()!=32)
+      return bad("invalid schedule or SIMD width", program.entry);
     program.static_scratch = c.size();
     program.dynamic_scratch = c.size();
     program.registers = c.n();
     if (!c.ok || program.numeric > 31 || (program.numeric > 3 && (program.numeric & 3) != 3) ||
-        (metal && program.registers) || (!metal && !program.registers) ||
-        ((program.features & 1) && (program.numeric & 3) != 3))
+        (metal && program.registers) || (!metal && (!program.registers || program.registers > 255)) ||
+        ((program.features & 0xbu) && (program.numeric & 3) != 3))
       return bad("invalid numerical policy or resources",program.entry);
     const auto count = c.count(11);
     if (metal && count > 31) return bad("too many Metal slots",program.entry,ErrorRule::BindingConflict);
@@ -627,6 +621,10 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
     k.tg_y = d.n();
     k.tg_z = d.n();
     if (!k.tg_x || !k.tg_y || !k.tg_z) return bad("zero team",k.id,ErrorRule::ZeroBlockDim);
+    if (!metal && (k.tg_z > 64 || uint64_t{k.tg_x} * k.tg_y > 1024u / k.tg_z ||
+        groups(k.grid_y, k.grid_y.extent ? plan.laws[*k.grid_y.extent].maximum : 0) > 65535u ||
+        groups(k.grid_z, k.grid_z.extent ? plan.laws[*k.grid_z.extent].maximum : 0) > 65535u))
+      return bad("PTX block or grid limit exceeded", k.id, ErrorRule::ThreadgroupExceeded);
     const auto fits = [&](const GridAxisRule& g, uint32_t team) {
       return groups(g,g.extent ? plan.laws[*g.extent].maximum : 0) <= UINT32_MAX/team;
     };
@@ -823,11 +821,20 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
     const auto& x = allocs[i];
     auto pool = pools.end();
     if (x.role == BufferRole::ScratchWorkspace) {
-      pool = std::ranges::find_if(pools,[&](const auto& p) {
-        return p.role == x.role && std::ranges::all_of(p.member_allocs,[&](AllocIdx j) {
-          return before(i,j) || before(j,i);
-        });
-      });
+      bool best_fits = false;
+      uint64_t best_diff = UINT64_MAX;
+      for (auto it = pools.begin(); it != pools.end(); ++it) {
+        if (it->role != x.role || !std::ranges::all_of(it->member_allocs,[&](AllocIdx j) {
+              return before(i,j) || before(j,i);
+            })) continue;
+        const bool fits = it->byte_size >= x.byte_size;
+        const uint64_t diff = fits ? it->byte_size - x.byte_size : x.byte_size - it->byte_size;
+        if (pool == pools.end() || (fits && !best_fits) || (fits == best_fits && diff < best_diff)) {
+          pool = it;
+          best_fits = fits;
+          best_diff = diff;
+        }
+      }
     }
     if (pool == pools.end()) {
       r.phys_buf_idx = static_cast<PhysBufIdx>(pools.size());
@@ -842,7 +849,9 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::decode(
   return vp;
 }
 
-std::expected<ValidatedPlan, PlanError> readPlan(const std::filesystem::path& path, Bytes expected) {
+std::expected<ValidatedPlan, PlanError> readPlan(
+    const std::filesystem::path& path, Bytes expected,
+    Bytes expected_requests, Bytes expected_build) {
   PinnedShard file(path.string());
   if (!file.current() || file.identity.st_size < 176 || expected.size() != 64)
     return bad("invalid GPUPlan file or trusted digest",path.string());
@@ -851,7 +860,8 @@ std::expected<ValidatedPlan, PlanError> readPlan(const std::filesystem::path& pa
   if (!file.read(header.data(),header.size())) return bad("truncated GPUP header");
   Cursor h{Bytes(header.data(),header.size())};
   const auto length = static_cast<uint64_t>(file.identity.st_size);
-  if (auto parsed = envelope(h,length); !parsed) return std::unexpected(parsed.error());
+  auto parsed = envelope(h,length,expected_requests,expected_build);
+  if (!parsed) return std::unexpected(parsed.error());
   Digest advertised;
   std::memcpy(advertised.data(),header.data()+144,advertised.size());
   if (hex(advertised) != expected) return bad("untrusted GPUPlan digest");
@@ -861,7 +871,8 @@ std::expected<ValidatedPlan, PlanError> readPlan(const std::filesystem::path& pa
   std::memcpy(bytes.get(),header.data(),header.size());
   if (!file.read(bytes.get()+header.size(),length-header.size(),header.size()))
     return bad("changed GPUPlan file");
-  return ValidatedPlan::decode(Bytes(bytes.get(),length),expected,path.parent_path());
+  return ValidatedPlan::decode(Bytes(bytes.get(),length),expected,path.parent_path(),
+                               expected_requests,expected_build);
 }
 
 bool ValidatedPlan::hasIndexLaw(AllocIdx idx) const {
@@ -894,17 +905,13 @@ uint64_t ValidatedPlan::bindingOffset(const KernelSpec& k, ViewIdx idx) const {
 }
 
 std::optional<AllocIdx> ValidatedPlan::findAlloc(std::string_view id) const {
-  for (size_t i = 0; i < plan_.allocations.size(); ++i) {
-    if (plan_.allocations[i].id == id) return static_cast<AllocIdx>(i);
-  }
-  return std::nullopt;
+  const auto it = std::ranges::find(plan_.allocations, id, &AllocSpec::id);
+  return it == plan_.allocations.end() ? std::nullopt : std::optional<AllocIdx>(static_cast<AllocIdx>(it - plan_.allocations.begin()));
 }
 
 std::optional<ExtentIdx> ValidatedPlan::findExtent(std::string_view name) const {
-  for (size_t i = 0; i < plan_.extent_names.size(); ++i) {
-    if (plan_.extent_names[i] == name) return static_cast<ExtentIdx>(i);
-  }
-  return std::nullopt;
+  const auto it = std::ranges::find(plan_.extent_names, name);
+  return it == plan_.extent_names.end() ? std::nullopt : std::optional<ExtentIdx>(static_cast<ExtentIdx>(it - plan_.extent_names.begin()));
 }
 
 std::expected<ResolvedPlanDispatch, PlanError> resolvePlanDispatches(

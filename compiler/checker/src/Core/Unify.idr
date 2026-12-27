@@ -335,42 +335,54 @@ mutual
   askedMeta gam acc (AName n) = maybe acc (\i => IntMap.insert i () acc) (getNameID n gam)
   askedMeta gam acc (ALiteral n _) = maybe acc (\i => IntMap.insert i () acc) (getNameID n gam)
 
-  headMetas : Context -> IntMap () -> NHead vs -> IntMap ()
-  headMetas gam acc (NMeta _ i args) = foldl (closureMetas gam) (IntMap.insert i () acc) args
-  headMetas gam acc (NRef (StuckOn (Waiting _ (OnRef a))) _) = askedMeta gam acc a
-  headMetas _ acc _ = acc
-
   closureMetas : Context -> IntMap () -> Closure vs -> IntMap ()
-  closureMetas gam acc (MkClosure _ _ locs _ tm) = termMetas (localEnvMetas gam acc locs) tm
-  closureMetas gam acc (MkNFClosure _ _ nf) = nfMetas gam acc nf
-  closureMetas _ acc (MkNatClosure _ _) = acc
-  closureMetas gam acc (MkReadClosure applied _ _ nf) = nfMetas gam (closureMetas gam acc applied) nf
-  closureMetas gam acc (MkSharedClosure var val) = closureMetas gam (closureMetas gam acc var) val
-  closureMetas gam acc (MkMarkedClosure _ val) = closureMetas gam acc val
+  closureMetas gam acc c = snd (closureMetasSeen gam (IntMap.empty, acc) c)
 
-  localEnvMetas : Context -> IntMap () -> LocalEnv free vs -> IntMap ()
-  localEnvMetas _ acc EmptyL = acc
-  localEnvMetas gam acc (ConsL c cs) = localEnvMetas gam (closureMetas gam acc c) cs
+  closureMetasSeen : Context -> (IntMap (), IntMap ()) -> Closure vs -> (IntMap (), IntMap ())
+  closureMetasSeen gam (seen, acc) (MkClosure _ _ locs _ tm) =
+    let (seen', acc') = localEnvMetasSeen gam (seen, acc) locs
+    in (seen', termMetas acc' tm)
+  closureMetasSeen gam st (MkNFClosure _ _ nf) = nfMetasSeen gam st nf
+  closureMetasSeen _ st (MkNatClosure _ _) = st
+  closureMetasSeen gam st (MkReadClosure applied _ _ nf) = nfMetasSeen gam (closureMetasSeen gam st applied) nf
+  closureMetasSeen gam st (MkSharedClosure var val) = closureMetasSeen gam (closureMetasSeen gam st var) val
+  closureMetasSeen gam (seen, acc) (MkMarkedClosure mark val) =
+    if isJust (IntMap.lookup mark seen) then (seen, acc)
+    else closureMetasSeen gam (IntMap.insert mark () seen, acc) val
 
-  stackMetas : Context -> IntMap () -> List (FC, Closure vs) -> IntMap ()
-  stackMetas gam = foldl (\a, (_, c) => closureMetas gam a c)
+  localEnvMetasSeen : Context -> (IntMap (), IntMap ()) -> LocalEnv free vs -> (IntMap (), IntMap ())
+  localEnvMetasSeen _ st EmptyL = st
+  localEnvMetasSeen gam st (ConsL c cs) = localEnvMetasSeen gam (closureMetasSeen gam st c) cs
 
-  scopeMetas : Context -> IntMap () -> ScopeClosure vs -> IntMap ()
-  scopeMetas gam acc (Evaluating _ _ _ locs sc stk) = stackMetas gam (termMetas (localEnvMetas gam acc locs) sc) stk
-  scopeMetas gam acc (Applied _ _ _ sc stk) = stackMetas gam (scopeMetas gam acc sc) stk
-  scopeMetas gam acc (Sharing val sc) = scopeMetas gam (closureMetas gam acc val) sc
+  stackMetasSeen : Context -> (IntMap (), IntMap ()) -> List (FC, Closure vs) -> (IntMap (), IntMap ())
+  stackMetasSeen gam = foldl (\st, (_, c) => closureMetasSeen gam st c)
+
+  headMetasSeen : Context -> (IntMap (), IntMap ()) -> NHead vs -> (IntMap (), IntMap ())
+  headMetasSeen gam (seen, acc) (NMeta _ i args) = foldl (closureMetasSeen gam) (seen, IntMap.insert i () acc) args
+  headMetasSeen gam (seen, acc) (NRef (StuckOn (Waiting _ (OnRef a))) _) = (seen, askedMeta gam acc a)
+  headMetasSeen _ st _ = st
+
+  scopeMetasSeen : Context -> (IntMap (), IntMap ()) -> ScopeClosure vs -> (IntMap (), IntMap ())
+  scopeMetasSeen gam st (Evaluating _ _ _ locs sc stk) =
+    let (seen', acc') = localEnvMetasSeen gam st locs
+    in stackMetasSeen gam (seen', termMetas acc' sc) stk
+  scopeMetasSeen gam st (Applied _ _ sc stk) = stackMetasSeen gam (scopeMetasSeen gam st sc) stk
+  scopeMetasSeen gam st (Sharing val sc) = scopeMetasSeen gam (closureMetasSeen gam st val) sc
+
+  nfMetasSeen : Context -> (IntMap (), IntMap ()) -> NF vs -> (IntMap (), IntMap ())
+  nfMetasSeen gam st (NBind _ _ b sc) = scopeMetasSeen gam (foldr (flip (closureMetasSeen gam)) st b) sc
+  nfMetasSeen gam st (NApp _ hd args) = stackMetasSeen gam (headMetasSeen gam st hd) args
+  nfMetasSeen gam st (NDCon _ _ _ _ args) = stackMetasSeen gam st args
+  nfMetasSeen gam st (NTCon _ _ _ args) = stackMetasSeen gam st args
+  nfMetasSeen gam st (NAs _ _ a p) = nfMetasSeen gam (nfMetasSeen gam st a) p
+  nfMetasSeen gam st (NDelayed _ _ t) = nfMetasSeen gam st t
+  nfMetasSeen gam st (NDelay _ _ ty a) = closureMetasSeen gam (closureMetasSeen gam st ty) a
+  nfMetasSeen gam st (NForce _ _ t args) = stackMetasSeen gam (nfMetasSeen gam st t) args
+  nfMetasSeen gam st (NErased _ (Dotted t)) = nfMetasSeen gam st t
+  nfMetasSeen _ st _ = st
 
   nfMetas : Context -> IntMap () -> NF vs -> IntMap ()
-  nfMetas gam acc (NBind _ _ b sc) = scopeMetas gam (foldr (flip (closureMetas gam)) acc b) sc
-  nfMetas gam acc (NApp _ hd args) = stackMetas gam (headMetas gam acc hd) args
-  nfMetas gam acc (NDCon _ _ _ _ args) = stackMetas gam acc args
-  nfMetas gam acc (NTCon _ _ _ args) = stackMetas gam acc args
-  nfMetas gam acc (NAs _ _ a p) = nfMetas gam (nfMetas gam acc a) p
-  nfMetas gam acc (NDelayed _ _ t) = nfMetas gam acc t
-  nfMetas gam acc (NDelay _ _ ty a) = closureMetas gam (closureMetas gam acc ty) a
-  nfMetas gam acc (NForce _ _ t args) = stackMetas gam (nfMetas gam acc t) args
-  nfMetas gam acc (NErased _ (Dotted t)) = nfMetas gam acc t
-  nfMetas _ acc _ = acc
+  nfMetas gam acc nf = snd (nfMetasSeen gam (IntMap.empty, acc) nf)
 
 envMetas : IntMap () -> Env Term vs -> IntMap ()
 envMetas acc [] = acc
@@ -1065,8 +1077,7 @@ mutual
                         then unifyHoleApp sides mode loc env mname mref margs margs' tmnf
                         else postponePatVar
                 Just proj =>
-                  do tm <- quoteWithin ReturnsReducing defs.options.elabDirectives.nfThreshold
-                                       defs env tmnf (quote defs env tmnf)
+                  do tm <- quoteType defs env tmnf
                      Just tm <- occursCheck loc env mode mname mref tm
                          | _ => postponeHole "Occurs check failed"
 

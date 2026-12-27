@@ -555,9 +555,7 @@ mutual
            pure (IVar (virtualiseFC fc) bn)
   desugarB side ps (PIdiom fc ns term)
       = do itm <- desugarB side ps term
-           logRaw "desugar.idiom" 10 "Desugaring idiom for" itm
            let val = idiomise fc (mbNamespace !(get Bang)) ns itm
-           logRaw "desugar.idiom" 10 "Desugared to" val
            pure val
   desugarB side ps (PList fc nilFC args)
       = expandList side ps nilFC args
@@ -949,7 +947,6 @@ mutual
     do rawlhs <- desugar LHS ps lhs
        inm <- iunless arg $ getClauseFn rawlhs
        (bound, blhs) <- bindNames arg rawlhs
-       log "desugar.lhs" 10 "Desugared \{show lhs} to \{show blhs}"
        iwhenJust inm $ \ nm =>
          when (nm `elem` bound) $ do
            let fc = getPTermLoc lhs
@@ -1327,7 +1324,6 @@ mutual
   desugarDecl ps d@(MkFCVal _ $ PFail mmsg ds)
       = do -- The content of a failing block is discarded whatever it does:
            -- its desugaring is a trial, always taken back.
-           log "desugar.failing" 20 $ "Desugaring the block:\n" ++ show d.val
            -- See whether the desugaring phase fails and return
            -- * Right ds                            if the desugaring succeeded
            --                                       the error will have to come later in the pipeline

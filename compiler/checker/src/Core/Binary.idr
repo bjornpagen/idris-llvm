@@ -231,10 +231,10 @@ openTTC : Ref Interned Idents -> TTCSource -> Core (CheckedTTC TTCHead ModuleFil
 openTTC idents src
     = do raw <- bytesOf src
          checkTTC ttcVersion (sourcePath src) raw $ \b =>
-           do ignore (fromBuf {a = TotalReq} {ids = noFileTables})
+           do treq <- fromBuf {a = TotalReq} {ids = noFileTables}
               key <- getDigest
               warned <- fromBuf {ids = noFileTables}
-              MkTTCHead key warned <$> readDepDigests {ids = idents}
+              MkTTCHead key treq warned <$> readDepDigests {ids = idents}
   where
     bytesOf : TTCSource -> Core Binary
     bytesOf (InSession _ image) = pure image

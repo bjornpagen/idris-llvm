@@ -13,7 +13,6 @@ import UOp.Emit.Delivery
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
-import UOp.Pass.InlineUtil
 import UOp.Pass.Pipeline
 import UOp.Pass.Rangeify
 import UOp.Schedule.Apply
@@ -156,6 +155,7 @@ data KernelError
   | CpuLegality LegalErr | CpuRequestMismatch
   | CpuSlot Nat | CpuRows | CpuRhs | CpuOperand Ty MmaInputRounding
   | CpuOutput Ty | CpuAccumulator Ty
+  | ConstructionMismatch String
 
 public export
 Show KernelError where
@@ -177,6 +177,7 @@ Show KernelError where
   show (CpuOperand t r) = "unsupported CPU input " ++ show t ++ " with " ++ show r
   show (CpuOutput t) = "unsupported CPU result type " ++ show t
   show (CpuAccumulator t) = "CPU register tiles require F32 accumulation, got " ++ show t
+  show (ConstructionMismatch msg) = "kernel construction mismatch: " ++ msg
 
 boundValue : (Nat -> Either StorageFault (Maybe Integer)) -> AffineBound -> Either StorageFault (Maybe Integer)
 boundValue _ (BoundNat n) = Right (Just (cast n))
@@ -210,6 +211,9 @@ planning = Domains (const (Right Nothing)) (\_, _ => Right ()) (\_, _, _ => Righ
 
 -- Metal's three-lane vector occupies four scalar slots. PTX accepts
 -- scalar buffer elements only. Both layouts agree on scalar pitches.
+-- Intentionally distinct from host `Layout.nativeSize`: un-converted `TVec`
+-- buffers are forbidden at the host/device boundary (`Array.Device.encoding`
+-- admits scalar elements only).
 export
 deviceStride : Ty -> Nat
 deviceStride (TVec n el) = (if n == 3 then 4 else n) * deviceStride el
@@ -478,7 +482,7 @@ extractArray fg = do
   -- Shape verification establishes scope. Even an unreferenced read
   -- or effect outside the matched spines cannot disappear on emission.
   let consumed = [outer, root.term, row.body.term, col.body.term] ++ row.body.stmts ++ col.body.stmts
-  guard (not (anyList (uncovered consumed) fg.nodes))
+  guard (not (any (uncovered consumed) fg.nodes))
   Just (MkArrayKernel rows action)
   where
     uncovered : List UOpId -> UOpNode -> Bool
@@ -590,31 +594,86 @@ classify fg = case extractArray fg of
 -- the same backing, so binding must establish physical separation.
 portModes : List BlockArg -> KernelForm -> Bool
 portModes ps (ProductForm d _ _) =
-  let mode = \i => map argMode (nthList i ps)
+  let mode = \i => map argMode (listNth i ps)
   in mode d.outBufSlot == Just Unique && mode d.lhsSlot == Just Borrow && mode d.rhsSlot == Just Borrow
 portModes _ _ = True
 
 -- A generated product demands a grid. Its old descriptor and site ids
 -- cannot cross packing or fusion. Read both axes from the planned spine.
+-- Every `constructKernel` case carries a unified `ConstructionClaim` so
+-- row scales, row sums, and weighted rows cannot bypass construction checks.
+rowExtentMatches : RowExtent -> AffineBound -> Bool
+rowExtentMatches (FixedRows m) (BoundNat n) = m == n
+rowExtentMatches ArgumentRows  (BoundArg _) = True
+rowExtentMatches _             _            = False
+
+sumOutMatches : RowResultSpec -> SumOutput -> Bool
+sumOutMatches RawRowOut        (SumOnly _)            = True
+sumOutMatches (ScaledRowOut f) (ScaledOnly g _)       = f == g
+sumOutMatches (BothRowOut f)   (SumAndScaled _ g _)   = f == g
+sumOutMatches _                _                      = False
+
+rowShapeOk : RowExtent -> Nat -> Nat -> Nat -> Nat -> AffineBound -> AffineRead -> Bool
+rowShapeOk rows cols rs cs off m view =
+  rowExtentMatches rows m && view.cols == BoundNat cols
+  && view.rowStride == rs && view.colStride == cs && view.offset == off
+
+rhsLayoutMatches : RhsLayout -> RhsStorage AffineBound -> Bool
+rhsLayoutMatches RhsNormal        (RhsStrided False _) = True
+rhsLayoutMatches RhsTransposed    (RhsStrided True _)  = True
+rhsLayoutMatches (RhsBlockedN bn) (RhsBlockedN bn')    = bn == bn'
+rhsLayoutMatches _                _                    = False
+
 inspect : KernelSource -> FnGraph -> Either KernelError (KernelForm, Maybe (UOpId, UOpId))
 inspect input fg = do
   let original = sourceGraph input
   unless (fg.fnId == original.fnId && sameArgumentSpecs (entryArgs fg) (entryArgs original) && fg.retTy == original.retTy)
     (Left SignatureChanged)
   let external = \a => a.argMode /= Owned || isGpuScalarTy a.argTy
-  unless (isFnGpuAdmissible fg && isGpuScalarTy fg.retTy && allList external (entryArgs fg)) (Left BadABI)
+  unless (isFnGpuAdmissible fg && isGpuScalarTy fg.retTy && all external (entryArgs fg)) (Left BadABI)
   form <- mapFst KernelStorage (classify fg)
-  let Just claim = productClaim input | Nothing => Right (form, Nothing)
-  _ <- mapFst NonProduct claim
-  case form of
-    OtherForm err => Left (NonProduct err)
-    ProductForm _ _ (Left err) => Left (NonProduct err)
-    ProductForm d _ (Right _) => do
-      Just root <- pure (fastRootRegion fg) | Nothing => Left NotClosed
-      (y, row) <- axis root d.mExtent
-      (x, _) <- axis row d.nExtent
-      Right (form, Just (y,x))
-    ArrayForm _ => Left (NonProduct RejectNoContractionNest)
+  case constructionClaim input of
+    Nothing => Right (form, Nothing)
+    Just (_, Left err) => Left (NonProduct err)
+    Just (ConstructDenseProduct _ rows cols inner prec layout fp seed, Right (ProductClaim _)) => case form of
+      OtherForm err => Left (NonProduct err)
+      ProductForm _ _ (Left err) => Left (NonProduct err)
+      ProductForm d gotSeed (Right b) => do
+        let ps = densePrecSpec prec
+        unless (rowExtentMatches rows b.rows && b.cols == BoundNat cols && b.inner == BoundNat inner
+                && d.inputTy == floatTy ps.inDt && d.outTy == floatTy ps.outDt && d.accTy == floatTy ps.accDt
+                && d.inputRounding == ps.rounding && d.fpContract == fp
+                && gotSeed == f64BitsToF32Bits seed && rhsLayoutMatches layout b.rhs)
+          (Left (ConstructionMismatch "dense product shape, precision, layout, contract, or seed differs from construction"))
+        Just root <- pure (fastRootRegion fg) | Nothing => Left NotClosed
+        (y, row) <- axis root d.mExtent
+        (x, _) <- axis row d.nExtent
+        Right (form, Just (y, x))
+      ArrayForm _ => Left (NonProduct RejectNoContractionNest)
+    Just (ConstructRowScale _ rows cols rs cs off bits, Right (ArrayClaim _ _)) =>
+      case form of
+        ArrayForm (MkArrayKernel m (ScaleMap view gotBits _)) =>
+          if rowShapeOk rows cols rs cs off m view && gotBits == bits
+            then Right (form, Nothing)
+            else Left (ConstructionMismatch "row scale view, stride, offset, or factor differs from construction")
+        _ => Left (ConstructionMismatch "expected row scale array kernel")
+    Just (ConstructRowSum _ rows cols rs cs off fp seed res, Right (ArrayClaim _ _)) =>
+      case form of
+        ArrayForm (MkArrayKernel m (SumRows (ReadRows view) gotSeed perm out)) =>
+          if rowShapeOk rows cols rs cs off m view
+             && gotSeed == seed && foldArithmetic perm == fp && sumOutMatches res out
+            then Right (form, Nothing)
+            else Left (ConstructionMismatch "row sum view, contract, seed, or result spec differs from construction")
+        _ => Left (ConstructionMismatch "expected row sum array kernel")
+    Just (ConstructWeightedRows _ rows seed, Right (ArrayClaim _ _)) =>
+      case form of
+        ArrayForm (MkArrayKernel m (SumRows (SegmentedRows _ _ _ _) gotSeed perm out)) =>
+          if rowExtentMatches rows m && gotSeed == seed
+             && foldArithmetic perm == fpContractStrict && sumOutMatches RawRowOut out
+            then Right (form, Nothing)
+            else Left (ConstructionMismatch "weighted rows extent, seed, contract, or output differs from construction")
+        _ => Left (ConstructionMismatch "expected weighted rows array kernel")
+    Just _ => Left (ConstructionMismatch "claim kind disagrees with kernel construction")
   where
     axis : RegionNode -> UOpId -> Either KernelError (UOpId, RegionNode)
     axis parent bound = do

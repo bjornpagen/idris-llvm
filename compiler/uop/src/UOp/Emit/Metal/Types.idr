@@ -34,7 +34,6 @@ data MetalFault
   | MetalScratchLayout UOpId Nat
   | MetalMmaInputs Ty Ty Ty
   | MetalBlockedTensor Nat
-  | MetalPtxTile String
 
 public export
 Show MetalFault where
@@ -50,7 +49,6 @@ Show MetalFault where
   show (MetalScratchLayout u n) = "PTX scratch layout in Metal at v" ++ show u ++ " with " ++ show n ++ " lanes"
   show (MetalMmaInputs ty a b) = "Metal MMA expects " ++ show ty ++ " inputs, got " ++ show a ++ " and " ++ show b
   show (MetalBlockedTensor n) = "blocked storage of width " ++ show n ++ " cannot form a Metal tensor"
-  show (MetalPtxTile name) = "Metal kernel " ++ name ++ " has a PTX tile"
 
 export
 metalArity : UOpNode -> MetalFault
@@ -162,13 +160,15 @@ metalPrecision spec =
     Nothing => traverse_ (traverse_ checkArg . (.args)) spec.body.regions
   where
     representable : Ty -> Bool
-    representable TF64 = False
-    representable TF8E4M3 = False
-    representable TF8E5M2 = False
-    representable (TVec _ el) = representable el
-    representable (TArray _ el) = representable el
+    representable TBool          = True
+    representable (TInt _ _)     = True
+    representable TF16           = True
+    representable TBF16          = True
+    representable TF32           = True
+    representable (TVec _ el)    = representable el
+    representable (TArray _ el)  = representable el
     representable (TLArray _ el) = representable el
-    representable _ = True
+    representable _              = False
 
     checkArg : BlockArg -> Either MetalFault ()
     checkArg arg = if representable arg.argTy then Right ()
@@ -185,7 +185,7 @@ metalPrecision spec =
           Just source => case source.instr of
             InstConst (CF64 bits) =>
               let exp = (bits `shiftR` 52) .&. 0x7FF
-                  exact = (bits .&. 0x7FFFFFFFFFFFFFFF) == 0 ||
+                  exact = (bits .&. 0x7FFFFFFFFFFFFFFF) == 0 || exp == 2047 ||
                           (exp >= 897 && exp <= 1150 && (bits .&. 0x1FFFFFFF) == 0)
               in user.instr /= InstCast CastNumNarrow ||
                  not (user.ty == TF32 || ((user.ty == TF16 || user.ty == TBF16) && exact))

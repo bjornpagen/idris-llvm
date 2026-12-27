@@ -375,7 +375,7 @@ emitTcGen05 : (artifact : GpuArtifact (ProfPtx (PtxBlackwell arch))) -> PtxParam
               Either PtxFault (PtxBody (ProfPtx (PtxBlackwell arch)) artifact)
 emitTcGen05 artifact params m plan _ _ = do
   let RhsStrided tr ldB = m.rhsStorage | _ => Left (PtxStrides m.rhsStorage)
-  unless (natMod m.inner 16 == 0 && m.outStride >= m.cols && plan.tmemCols == 64 &&
+  unless (m.inner > 0 && natMod m.inner 16 == 0 && m.outStride >= m.cols && plan.tmemCols == 64 &&
           plan.stageBA == 4096 && plan.stageBB == 2048 && plan.kSteps == 1)
      (Left (PtxTcShape m.inner m.cols m.outStride plan))
   st <- loadValidatedParamsP artifact params

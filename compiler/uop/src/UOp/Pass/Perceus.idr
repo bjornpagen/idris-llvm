@@ -130,7 +130,7 @@ emitDropST env home val outStmts = do
 
 runPerceusForScopeST : CalleeModes -> FnIndexST s -> FnMutEnv s -> RegionId -> ST s ()
 runPerceusForScopeST calls idx env scopeRoot = do
-  sc <- analyzePerceusScopeST calls idx scopeRoot
+  sc <- analyzePerceusScopeST (\fn => calleeArgs fn calls) idx scopeRoot
   let nCap = idx.nodeCap
   ownedAtEntry <- newSTTable idx.rgnCap
   qVec <- newSTVec (max 4 (length sc.scopeRgns)); qHead <- newSTRef (the Nat 0)
@@ -309,6 +309,9 @@ runPerceusForScopeST calls idx env scopeRoot = do
                 dropDeadKeepMask r owned (Just keepAcross)
                 enqueueChild targetR (Just owned) True
                 stmts' <- toListSTVec outStmts; insertST env.rgnTbl r (insertBindings rn stmts')
+              InstCrash _ _ => do
+                dropDeadKeepMask r owned Nothing
+                stmts' <- toListSTVec outStmts; insertST env.rgnTbl r (insertBindings rn stmts')
               _ => do stmts' <- toListSTVec outStmts; insertST env.rgnTbl r (insertBindings rn stmts'))
           nLn <- lenSTVec lnDirty
           forRangeST 0 nLn (\di => do mu <- readSTVec lnDirty di; whenJustST mu (\u => writeIdTable lastNeed u 0))
@@ -333,12 +336,6 @@ reuseUnchangedMaskST defs dead si cid args = do
       Just d <- lookupST defs u | Nothing => pure mask
       pure (if projection d == Just (dead, si.sumId, cid, f.logicalIdx)
               then mask .|. shiftL 1 k else mask)
-
-cellBytes : SumLayoutInfo -> Nat -> Maybe Nat
-cellBytes si cid = do
-  if not (sumHasHeapCell si.repr) then Nothing else do
-    cl <- findCtor cid si
-    if ctorIsAtom cl then Nothing else Just (ctorTotalBytes cl)
 
 -- Byte capacity alone does not license repurposing a caller's cell.
 -- Only an allocation immediately retired on the same statement spine
@@ -398,7 +395,7 @@ visitDrops env layouts stmts visit = walk 0 Nothing stmts
         -- Establish the source at retirement. A later choice of arm
         -- cannot justify a reset that executes before the switch.
         Just cid <- map (<|> lookup x env.paramCtors)
-                      (findKnownCtorIdST si (resultAtST env.defs) (lookupST env.rgnTbl) (S env.rgnCount) nd.home x)
+                      (knownCtorIdST si (resultAtST env.defs) (lookupST env.rgnTbl) (S env.rgnCount) nd.home x)
           | Nothing => whenST (sumHasHeapCell si.repr)
                          (env.note (SubjNode x) (OptDeclined DeclReuseUnknownTag))
         Just bytes <- pure (cellBytes si cid) | Nothing => pure ()
@@ -425,17 +422,15 @@ turnDropToResetST env cell = do
 data License : DropCell -> Nat -> Nat -> Bits64 -> Type where
   UpdateCell : {0 cell : DropCell} -> (0 family : cell.info.sumId = sid) ->
                (0 tag : cell.sourceCid = cid) -> License cell sid cid bits
+  RetagSameSum : {0 cell : DropCell} -> (0 family : cell.info.sumId = sid) ->
+                 (0 sameBytes : cellBytes cell.info cid = Just cell.bytes) ->
+                 License cell sid cid 0
   RetireFresh : {0 cell : DropCell} -> (0 unused : Unpublished cell.priorStmt cell.dead) ->
                 License cell sid cid 0
 
-0 repurpose : (cell : DropCell) -> (sid,cid : Nat) ->
-              Either ((cell.info.sumId /= sid) = True) ((cell.sourceCid /= cid) = True) ->
-              License cell sid cid bits -> (Unpublished cell.priorStmt cell.dead, bits = 0)
-repurpose cell sid _ (Left diff) (UpdateCell same _) =
-  absurd (UOp.Switch.apart cell.info.sumId sid diff same)
-repurpose cell _ cid (Right diff) (UpdateCell _ same) =
-  absurd (UOp.Switch.apart cell.sourceCid cid diff same)
-repurpose _ _ _ _ (RetireFresh unused) = (unused, Refl)
+0 sameMaybeNat : (a : Maybe Nat) -> (b : Nat) -> (a == Just b) = True -> a = Just b
+sameMaybeNat Nothing _ eq = absurd eq
+sameMaybeNat (Just x) b eq = cong Just (equalNatSound x b eq)
 
 record Candidate (0 cell : DropCell) where
   constructor Reusable
@@ -460,7 +455,11 @@ consider env cell choices n with (n.instr) proof fresh
     _ | KeepConstructor with (cell.info.sumId == sid) proof valid
       _ | False = pure ()
       _ | True with (cell.sourceCid == cid) proof same
-        _ | False = pure ()
+        _ | False with (cellBytes cell.info cid == Just cell.bytes) proof eqBytes
+          _ | False = pure ()
+          _ | True  =
+            enqueueCandidate choices (Reusable n sid cid 0 fresh
+              (RetagSameSum (equalNatSound cell.info.sumId sid valid) (sameMaybeNat _ _ eqBytes)))
         _ | True = do
           mask <- reuseUnchangedMaskST env.defs cell.dead cell.info cid n.src
           enqueueCandidate choices (Reusable n sid cid mask fresh
@@ -548,32 +547,36 @@ postDomJoinST env layouts bytes minDeclPos rgnId = do
       let seeds = switchTargets arms defR
       ifST (isNil seeds) (pure Nothing) $ do
         chk <- newSTVec 8
-        forEachST seeds (\a => do _ <- pushSTVec chk a; pure ())
+        seen <- newSTBitSet env.rgnCap
+        forEachST seeds (\a => ignore (pushSTVec chk a))
         okRef <- newSTRef True
         hitJRef <- newSTRef False
         whileFuelST (S env.rgnCount) $ do
           ok <- readSTRef okRef
           ifST (not ok) (pure False) $ do
             Just aId <- popSTVec chk | Nothing => pure False
-            Just aRn <- lookupST env.rgnTbl aId | Nothing => (writeSTRef okRef False >> pure False)
-            ifST (aRn.kind /= RgnSwitchArm || not (isNil aRn.decls))
-              (writeSTRef okRef False >> pure False) $ do
-                hasCon <- hasMatchingConST aRn.stmts
-                ifST hasCon (writeSTRef okRef False >> pure False) $ do
-                  Just aTerm <- resultAtST env.defs aRn.term
-                    | Nothing => (writeSTRef okRef False >> pure False)
-                  case aTerm.instr of
-                    InstJump dst =>
-                      ifST (dst == jId)
-                        (writeSTRef hitJRef True >> pure True)
-                        (writeSTRef okRef False >> pure False)
-                    InstCrash _ _ => pure True
-                    InstSwitch aArms aDef => do
-                      let kids = switchTargets aArms aDef
-                      ifST (isNil kids)
-                        (writeSTRef okRef False >> pure False)
-                        (forEachST kids (\k => do _ <- pushSTVec chk k; pure ()) >> pure True)
-                    _ => writeSTRef okRef False >> pure False
+            dup <- testBitST seen aId
+            ifST dup (writeSTRef okRef False >> pure False) $ do
+              setBitST seen aId
+              Just aRn <- lookupST env.rgnTbl aId | Nothing => (writeSTRef okRef False >> pure False)
+              ifST (aRn.kind /= RgnSwitchArm || not (isNil aRn.decls))
+                (writeSTRef okRef False >> pure False) $ do
+                  hasCon <- hasMatchingConST aRn.stmts
+                  ifST hasCon (writeSTRef okRef False >> pure False) $ do
+                    Just aTerm <- resultAtST env.defs aRn.term
+                      | Nothing => (writeSTRef okRef False >> pure False)
+                    case aTerm.instr of
+                      InstJump dst =>
+                        ifST (dst == jId)
+                          (writeSTRef hitJRef True >> pure True)
+                          (writeSTRef okRef False >> pure False)
+                      InstCrash _ _ => pure True
+                      InstSwitch aArms aDef => do
+                        let kids = switchTargets aArms aDef
+                        ifST (isNil kids)
+                          (writeSTRef okRef False >> pure False)
+                          (forEachST kids (\k => ignore (pushSTVec chk k)) >> pure True)
+                      _ => writeSTRef okRef False >> pure False
         ok <- readSTRef okRef
         hitJ <- readSTRef hitJRef
         rem <- lenSTVec chk
@@ -621,17 +624,22 @@ pairCrossRegionST env layouts active work parents rgnId = do
       rootArms <- crossNextRegionsST env layouts cell.bytes (Just (S dropIdx)) rgnId
       unlessST (isNil rootArms) $ do
         clearAllST active; clearSTVec work; clearSTVec parents
+        seen <- newSTBitSet env.rgnCap
         hits <- newSTRef {a = List (Candidate cell)} []
         descend rgnId rootArms
         whileFuelST (S env.rgnCount) $ do
           Just cr <- popSTVec work | Nothing => pure False
-          Just arm <- lookupST env.rgnTbl cr | Nothing => pure True
-          hit <- findBestConInArmST env layouts cell arm.stmts
-          case hit of
-            Just con => setBitST active cr >> modifySTRef hits (con ::)
-            Nothing => descend cr !(crossNextRegionsST env layouts cell.bytes Nothing cr)
-          pure True
-        chosen <- readSTRef hits
+          dup <- testBitST seen cr
+          ifST dup (pure True) $ do
+            setBitST seen cr
+            Just arm <- lookupST env.rgnTbl cr | Nothing => pure True
+            hit <- findBestConInArmST env layouts cell arm.stmts
+            case hit of
+              Just con => setBitST active cr >> modifySTRef hits (con ::)
+              Nothing => descend cr !(crossNextRegionsST env layouts cell.bytes Nothing cr)
+            pure True
+        leftover <- lenSTVec work
+        chosen <- ifST (leftover == 0) (readSTRef hits) (pure [])
         ifST (isNil chosen)
           (env.note (SubjNode cell.dead)
              (OptDeclined (DeclReuseNoMatchingCon cell.bytes))) $ do
@@ -736,8 +744,11 @@ record Pressure (0 s : Type) where
   constructor Needed
   -- Keep the consumer that required the transfer even when the failure
   -- is several forwarding calls upstream of the actual projection.
-  scope : STNatMap s (Domain,Nat)
-  jobs : STWorklist Nat s Requeue
+  domainLimit : Nat
+  scope       : STNatMap s (Domain,Nat)
+  jobs        : STWorklist Nat s Requeue
+  budget      : STRef s Nat
+  overflow    : STRef s Bool
 
 strengthen : Domain -> Maybe Domain -> Maybe Domain
 strengthen d Nothing = Just d
@@ -745,33 +756,64 @@ strengthen d (Just EveryCtor) = Nothing
 strengthen EveryCtor (Just (AtCtor _)) = Just EveryCtor
 strengthen (AtCtor i) (Just (AtCtor j)) = if i == j then Nothing else Just EveryCtor
 
--- A supplied or previously demanded tag survives the join.
-0 coverAccepts : (d,e : Domain) -> Either (Accepts d x) (Accepts e x) -> Accepts (cover d e) x
-coverAccepts EveryCtor _ _ = ()
-coverAccepts (AtCtor _) EveryCtor _ = ()
-coverAccepts (AtCtor i) (AtCtor j) prf with (i == j) proof same
-  _ | False = ()
-  _ | True = either id (\p => trans (equalNatSound i j same) p) prf
+domainHeight : Maybe Domain -> Nat
+domainHeight Nothing = 0
+domainHeight (Just (AtCtor _)) = 1
+domainHeight (Just EveryCtor) = 2
 
--- The first request installs its exact domain. Every subsequent one
--- either leaves the join in place or widens to the terminal domain.
-0 advanceDomain : (d,e : Domain) ->
-    Either (strengthen d (Just e) = Nothing, cover d e = e)
-           (strengthen d (Just e) = Just EveryCtor, cover d e = EveryCtor)
-advanceDomain EveryCtor EveryCtor = Left (Refl, Refl)
-advanceDomain (AtCtor _) EveryCtor = Left (Refl, Refl)
-advanceDomain EveryCtor (AtCtor _) = Right (Refl, Refl)
-advanceDomain (AtCtor i) (AtCtor j) with (i == j) proof same
-  _ | False = Right (Refl, Refl)
-  _ | True = Left (Refl, cong AtCtor (equalNatSound i j same))
+maxDomainHeight : Nat
+maxDomainHeight = domainHeight (Just EveryCtor)
 
+-- Every successful `strengthen` strictly advances the per-key domain height
+-- within `0 -> 1 -> 2`, proving at most `maxDomainHeight` (2) rises per key.
+0 domainRiseStep : (d : Domain) -> (cur : Maybe Domain) -> (next : Domain) ->
+                   strengthen d cur = Just next ->
+                   (LT (domainHeight cur) (domainHeight (Just next)), LTE (domainHeight (Just next)) maxDomainHeight)
+domainRiseStep EveryCtor    Nothing           EveryCtor Refl = (LTESucc LTEZero, reflexive)
+domainRiseStep (AtCtor _)   Nothing           (AtCtor _) Refl = (LTESucc LTEZero, LTESucc LTEZero)
+domainRiseStep EveryCtor    (Just (AtCtor _)) EveryCtor Refl = (LTESucc (LTESucc LTEZero), reflexive)
+domainRiseStep (AtCtor i)   (Just (AtCtor j)) next eq with (i == j)
+  domainRiseStep (AtCtor i) (Just (AtCtor j)) next Refl | True impossible
+  domainRiseStep (AtCtor i) (Just (AtCtor j)) EveryCtor Refl | False = (LTESucc (LTESucc LTEZero), reflexive)
 
 request : Pressure s -> Domain -> Nat -> Nat -> ST s ()
-request asks want consumer k = do
-  Just d <- map (strengthen want . map fst) (lookupNatMap asks.scope k) | Nothing => pure ()
-  insertNatMap asks.scope k (d,consumer)
-  _ <- pushWorklist asks.jobs k
-  pure ()
+request asks want consumer k =
+  ifST (k < asks.domainLimit)
+    (do cur <- map (map fst) (lookupNatMap asks.scope k)
+        tryStep cur)
+    (writeSTRef asks.overflow True)
+  where
+    tryStep : Maybe Domain -> ST s ()
+    tryStep cur with (strengthen want cur) proof eq
+      _ | Nothing = pure ()
+      _ | Just d  = do
+        let 0 _ = domainRiseStep want cur d eq
+            gain = minus (domainHeight (Just d)) (domainHeight cur)
+        rem <- readSTRef asks.budget
+        ifST (gain <= rem)
+          (writeSTRef asks.budget (minus rem gain) >> insertNatMap asks.scope k (d,consumer) >> ignore (pushWorklist asks.jobs k))
+          (writeSTRef asks.overflow True)
+
+public export
+data DrainResult = Drained | Residual Nat
+
+public export
+Eq DrainResult where
+  Drained == Drained = True
+  Residual a == Residual b = a == b
+  _ == _ = False
+
+drainDomainST : Nat -> Pressure s -> (Nat -> ST s ()) -> ST s DrainResult
+drainDomainST size asks step = do
+  whileFuelST (maxDomainHeight * size) $ do
+    over <- readSTRef asks.overflow
+    ifST over (pure False) $ do
+      mx <- popWorklist asks.jobs
+      whenJustST mx step
+      pure (isJust mx)
+  rem <- worklistPending asks.jobs
+  over <- readSTRef asks.overflow
+  pure (if rem == 0 && not over then Drained else Residual (max 1 rem))
 
 directTag : UOpNode -> Domain
 directTag n = case n.instr of
@@ -808,26 +850,12 @@ record Endpoint where
 FieldKey : Type
 FieldKey = (Nat,Nat,Nat)
 
--- A selected path was checked against its observed constructors when
--- the parent retired. The next field identifies the current value.
--- Only the last field inherits the consumer's original demand.
-0 UsesField : Domain -> List FieldKey -> Nat -> Type
-UsesField final [] x = Accepts final x
-UsesField _ ((_,c,_) :: _) x = c = x
-
-data FieldPressure : Domain -> List FieldKey -> Type where
-  Needs : {0 final : Domain} -> {0 rest : List FieldKey} -> (d : Domain) ->
-          (0 covers : {x : Nat} -> UsesField final rest x -> Accepts d x) ->
-          FieldPressure final rest
-
-fieldPressure : (final : Domain) -> (rest : List FieldKey) -> FieldPressure final rest
-fieldPressure final [] = Needs final (\prf => prf)
-fieldPressure _ ((_,c,_) :: _) = Needs (AtCtor c) (\prf => prf)
-
 pressFields : (Domain -> FieldKey -> ST s ()) -> Domain -> FieldKey -> List FieldKey -> ST s ()
 pressFields issue final key rest = do
-  let Needs d _ = fieldPressure final rest
-  issue d key
+  let demand = case rest of
+        [] => final
+        (_, c, _) :: _ => AtCtor c
+  issue demand key
   case rest of
     [] => pure ()
     k :: ks => pressFields issue final k ks
@@ -995,12 +1023,6 @@ overlap (Choice p a xs) (Choice q b ys) with (p == q) proof same
       Possible => Possible
 overlap _ _ = Possible
 
-0 coVisited : (x,y : Exposure) -> Visits x trace -> Visits y trace ->
-              overlap x y = Possible
-coVisited x y left right with (overlap x y)
-  _ | Possible = Refl
-  _ | Apart separate = absurd (separate left right)
-
 -- Only a switch arm or a checked lexical join shares this activation.
 -- A loop backedge, memo or iterator body starts another history.
 previous : RegionNode -> Maybe RegionId
@@ -1009,86 +1031,22 @@ previous r = case r.kind of
   RgnJoin => r.parent
   _ => Nothing
 
-record ArmKey (0 r : RegionId) (0 armRows : List (RegionId,SwitchFact)) where
-  constructor SoleTag
-  cid : Nat
-  0 exact : AtEntry r (SoleKey (cast cid)) armRows
-
-0 dispatchedTag : (x : Integer) -> (arms : List (Integer,RegionId)) -> (d : RegionId) ->
-    (key : ArmKey (dispatch x arms d) (switchEntries arms d)) -> (x == cast key.cid) = True
-dispatchedTag x arms d key = everyArrival x arms d key.exact
-
--- Only an exact switch entry or a sole remaining constructor in the
--- complete sum can fix a destination's discriminator.
-indexArms : STMap RegionId s (UOpId,Nat) -> UOpId -> Nat -> List (Integer,RegionId) -> RegionId -> ST s ()
-indexArms table parent size arms defaultR = do
-  loop (switchEntries arms defaultR) (\p => p)
-  whenJustST (defaultCtor size arms defaultR) (\c => insertNatMap table defaultR (parent,c))
-  where
-    mark : (r : RegionId) -> ArmKey r (switchEntries arms defaultR) -> ST s ()
-    mark r tag = insertNatMap table r (parent,tag.cid)
-
-    loop : (xs : List (RegionId,SwitchFact)) ->
-           (0 embed : {r : RegionId} -> {f : SwitchFact} ->
-                      AtEntry r f xs -> AtEntry r f (switchEntries arms defaultR)) -> ST s ()
-    loop [] _ = pure ()
-    loop ((r,fact) :: rest) embed = do
-      case fact of
-        SoleKey k => do
-          Just (Element c evidence) <- pure (constructorKey size k) | Nothing => pure ()
-          mark r (SoleTag c (replace {p = \x => AtEntry r (SoleKey x) (switchEntries arms defaultR)}
-                                    (fst evidence) (embed ThisEntry)))
-        _ => pure ()
-      loop rest (embed . InTail)
-
--- Match the very same tag operand in this activation. An intervening
--- decision about another value can never constrain this one.
-resetDemand : STMap RegionId s RegionNode -> STMap RegionId s (UOpId,Nat) -> List RegionNode ->
-              RegionId -> UOpId -> ST s (Maybe Nat)
-resetDemand blocks decisions fuel atReset u = walk fuel atReset
-  where
-    walk : List RegionNode -> RegionId -> ST s (Maybe Nat)
-    walk [] _ = pure Nothing
-    walk (_ :: rest) r = do
-      Just body <- lookupNatMap blocks r | Nothing => pure Nothing
-      Just p <- pure (previous body) | Nothing => pure Nothing
-      Just (v,c) <- lookupNatMap decisions r | Nothing => walk rest p
-      ifST (v == u) (pure (Just c)) (walk rest p)
-
 under : STMap RegionId s RegionNode -> List RegionNode -> RegionId -> RegionId -> ST s Exposure
-under blocks fuel home r = ifST (home == r) (pure Anywhere) (trace fuel r Anywhere)
+under blocks fuel home r = ifST (home == r) (pure Anywhere) (trace [] fuel r Anywhere)
   where
-    trace : List RegionNode -> RegionId -> Exposure -> ST s Exposure
-    trace [] _ _ = pure Anywhere
-    trace (_ :: rest) use path = do
-      Just block <- lookupNatMap blocks use | Nothing => pure Anywhere
-      Just p <- pure (previous block) | Nothing => pure Anywhere
-      let longer = if block.kind == RgnSwitchArm then Choice p use path else path
-      ifST (home == p) (pure longer) (trace rest p longer)
+    trace : List RegionId -> List RegionNode -> RegionId -> Exposure -> ST s Exposure
+    trace _ [] _ _ = pure Anywhere
+    trace seen (_ :: rest) use path =
+      if elem use seen then pure Anywhere else do
+        Just block <- lookupNatMap blocks use | Nothing => pure Anywhere
+        Just p <- pure (previous block) | Nothing => pure Anywhere
+        let longer = if block.kind == RgnSwitchArm then Choice p use path else path
+        ifST (home == p) (pure longer) (trace (use :: seen) rest p longer)
 
--- Joining exposures can forget branch facts, never an actual path.
-0 Covers : Exposure -> Exposure -> Type
-Covers broad narrow = {path : RegionId -> RegionId} -> Visits narrow path -> Visits broad path
-
-record CoveringPath (0 x,y : Exposure) where
-  constructor CoversBoth
-  broad : Exposure
-  0 onLeft : Covers broad x
-  0 onRight : Covers broad y
-
-0 liftPath : p = q -> a = b -> Covers xs ys -> Covers (Choice p a xs) (Choice q b ys)
-liftPath Refl Refl move (Follow chose prf) = Follow chose (move prf)
-
-common : (x,y : Exposure) -> CoveringPath x y
-common (Choice p a xs) (Choice q b ys) with (p == q) proof sameSource
-  _ | False = CoversBoth Anywhere (\_ => OpenPath) (\_ => OpenPath)
-  _ | True with (a == b) proof same
-    _ | True = let CoversBoth z left right = common xs ys in
-               CoversBoth (Choice p a z) (liftPath Refl Refl left)
-                 (liftPath (ordinalInjective (equalNatSound p.ordinal q.ordinal sameSource))
-                           (ordinalInjective (equalNatSound a.ordinal b.ordinal same)) right)
-    _ | False = CoversBoth Anywhere (\_ => OpenPath) (\_ => OpenPath)
-common _ _ = CoversBoth Anywhere (\_ => OpenPath) (\_ => OpenPath)
+commonExposure : Exposure -> Exposure -> Exposure
+commonExposure (Choice p a xs) (Choice q b ys) =
+  if p == q && a == b then Choice p a (commonExposure xs ys) else Anywhere
+commonExposure _ _ = Anywhere
 
 admit : Maybe RegionId -> Branches -> Exposure -> Maybe Branches
 admit here table Anywhere = case Data.SortedMap.lookup here table of
@@ -1165,40 +1123,9 @@ recordReset (Just x) k g@(Group d p b a (Just (prior,h))) =
     Just paths => if k == h then Group d p b a (Just (paths,k)) else addDirect k g
 recordReset Nothing k g = addDirect k g
 
--- If both operations can execute in a single activation, recording
--- another retirement always preserves it as a direct use.
-0 repeated : (x,y : Exposure) -> (k,h : Nat) -> (ps : Paths) -> Recorded ps y ->
-             Visits x trace -> Visits y trace ->
-             recordReset (Just x) k (Group d p b a (Just (ps,h))) =
-             Group (k :: d) Anywhere b a (Just (ps,h))
-repeated x y k h (One y) Refl left right = rewrite coVisited x y left right in Refl
-repeated x y k h (Split tree) present left right =
-  rewrite coRejected Nothing tree y x present right left in Refl
-
 unionSite : Exposure -> Maybe Exposure -> Maybe Exposure
 unionSite x Nothing = Just x
-unionSite x (Just y) = Just (common x y).broad
-
--- A saved event from another arm is unusable unless its region is on
--- the current path. Only verified single-entry edges extend that path.
-data History : RegionId -> List RegionId -> Type where
-  Earlier : (0 atRegion : Elem r path) -> History r path
-  Unavailable : History r path
-
-history : (r : RegionId) -> (path : List RegionId) -> History r path
-history r path = findOn path id
-  where
-    findOn : (xs : List RegionId) -> (0 embed : Elem r xs -> Elem r path) -> History r path
-    findOn [] _ = Unavailable
-    findOn (a :: xs) embed with (r == a) proof eq
-      _ | True = Earlier (embed (replace {p = \v => Elem v (a :: xs)} (sym (ordinalInjective (equalNatSound r.ordinal a.ordinal eq))) Here))
-      _ | False = findOn xs (embed . There)
-
-0 noSibling : (r : RegionId) -> (path : List RegionId) -> Not (Elem r path) ->
-              history r path = Unavailable
-noSibling r path absent with (history r path)
-  _ | Earlier present = absurd (absent present)
-  _ | Unavailable = Refl
+unionSite x (Just y) = Just (commonExposure x y)
 
 indexSupply : Demands -> FnFacts (Maybe Endpoint) -> Supply s -> FnGraph -> ST s ()
 indexSupply calls names links f = do
@@ -1209,7 +1136,6 @@ indexSupply calls names links f = do
   blocks <- fromListNatMap height (map (\r => (r.rgnId,r)) f.regions)
   returns <- computeFnRetRgnsST blocks f.regions height
   sites <- newSTNatMap height
-  decisions <- newSTNatMap height
   origin <- newSTNatMap {a = (RegionId,Nat)} cap
   defs <- definitionTableST f
   released <- newSTNatMap {a = List ((RegionId,Nat),Retirement)} cap
@@ -1243,15 +1169,23 @@ indexSupply calls names links f = do
       refuse dst v why = insertNatMap links.lost dst (AtValue f.fnId v why)
       link : Nat -> Nat -> ST s ()
       link dst k = consNatMap links.upstream dst (SameValue k) >> consNatMap links.downstream k dst
-      -- Escapes through fields follow every ancestor, even when the
-      -- projection is ambiguous or does not own a credit of its own.
-      ancestry : List UOpNode -> UOpId -> List (UOpId,UOpId,FieldKey) ->
-                 ST s (List (UOpId,UOpId,FieldKey))
-      ancestry [] _ acc = pure acc
-      ancestry (_ :: rest) v acc = do
-        Just candidate <- resultAtST defs v | Nothing => pure acc
-        let (TSum _, [parent], InstField t c i) = viewNode candidate | _ => pure acc
-        ancestry rest parent ((parent,v,(t,c,i)) :: acc)
+      -- Escapes through fields follow every ancestor (cycle-safe via STBitSet).
+      ancestry : UOpId -> ST s (Bool, List (UOpId,UOpId,FieldKey))
+      ancestry start = do
+        seen <- newSTBitSet cap
+        curRef <- newSTRef start
+        accRef <- newSTRef (the (List (UOpId,UOpId,FieldKey)) [])
+        cycRef <- newSTRef False
+        whileFuelST (S cap.size) $ do
+          v <- readSTRef curRef
+          hit <- testBitST seen v
+          ifST hit (writeSTRef cycRef True >> pure False) $ do
+            setBitST seen v
+            Just candidate <- resultAtST defs v | Nothing => pure False
+            let (TSum _, [parent], InstField t c i) = viewNode candidate | _ => pure False
+            modifySTRef accRef ((parent,v,(t,c,i)) ::)
+            writeSTRef curRef parent >> pure True
+        pure (!(readSTRef cycRef), !(readSTRef accRef))
       sourceOf : UOpId -> List (UOpId,UOpId,FieldKey) -> UOpId
       sourceOf u [] = u
       sourceOf _ ((root,_) :: _) = root
@@ -1269,9 +1203,8 @@ indexSupply calls names links f = do
         under blocks f.regions home r
       expose : Bool -> RegionId -> UOpId -> ST s ()
       expose dup r u = do
-        edges <- ancestry f.nodes u []
-        -- A projection inside a loop can expose the same outer cell on
-        -- every iteration. Only its ultimate owner anchors the decision.
+        (cyc, edges) <- ancestry u
+        whenST cyc (writeSTRef links.sealedInputs False)
         site <- siteOf r (sourceOf u edges)
         whenJustST (last' edges) $ \(_,_,leaf) =>
           forEachST edges $ \(p,_,(_,pc,_)) => do
@@ -1281,11 +1214,7 @@ indexSupply calls names links f = do
         if isNil edges then modifyNatMap copies u (unionSite site)
            else modifyNatMap exposures u (if dup then retainAt site else const (Just Escaped))
       dominates : RegionId -> RegionId -> ST s Bool
-      dominates a b = do
-        path <- lookupNatMapOr histories b []
-        pure $ case history a path of
-          Earlier _ => True
-          Unavailable => False
+      dominates a b = elem a <$> lookupNatMapOr histories b []
       findDom : (a -> RegionId) -> RegionId -> List a -> ST s (Maybe a)
       findDom at r xs = go Nothing xs
         where
@@ -1300,12 +1229,12 @@ indexSupply calls names links f = do
         ifST (a == b) (pure (i < j)) (dominates a b)
       fieldTag : UOpId -> UOpId -> Nat -> ST s Domain
       fieldTag parent child sid = do
-        Just (_, 1) <- pure (lookupKey sid links.variants) | _ => do
+        Just (_, sz) <- pure (lookupKey sid links.variants) | Nothing => supplier parent
+        if sz == 1 then pure (AtCtor 0) else do
           Just v <- resultAtST defs child | Nothing => pure EveryCtor
-          Nothing <- resetDemand blocks decisions f.regions v.home parent
+          Nothing <- knownCtorIdWithCountST sz Nothing (resultAtST defs) (lookupNatMap blocks) (S (length f.regions)) v.home parent
             | Just i => pure (AtCtor i)
           supplier parent
-        pure (AtCtor 0)
       -- Each independently retained prefix starts a new lifetime. Its
       -- old owner must be gone before the next copy or the final offer.
       detach : Nat -> RegionId -> Maybe (RegionId,Nat) -> UOpId ->
@@ -1365,7 +1294,8 @@ indexSupply calls names links f = do
                   (ifST !(dominates f.root r) (siteOf r u) (pure Anywhere))
                   (pure Anywhere)
         insertNatMap offers u ({ direct := dst :: g.direct, directPath := path } g)
-        edges <- ancestry f.nodes u []
+        (cyc, edges) <- ancestry u
+        whenST cyc (writeSTRef links.sealedInputs False)
         let root = sourceOf u edges
         forEachST edges $ \(p,_) => do
           insertNatMap offers p !(projected r dst p !(readUses p))
@@ -1436,7 +1366,8 @@ indexSupply calls names links f = do
   forEachST f.nodes $ \n => do
     case (n.ty, n.instr, n.src) of
       (TSum _, InstField _ c i, [parent]) => do
-        edges <- ancestry f.nodes parent []
+        (cyc, edges) <- ancestry parent
+        whenST cyc (writeSTRef links.sealedInputs False)
         site <- siteOf n.home (sourceOf parent edges)
         modifySTRef paths (\old =>
           let key = (parent,c,i) in
@@ -1446,10 +1377,12 @@ indexSupply calls names links f = do
       InstCon t c (OpenFields _ _) => writeSTRef links.sealedInputs False
       InstCon t c _ => recordFields t c 0 n.src
       InstReuse t c _ => recordFields t c 0 (drop 1 n.src)
+      InstLoad => unlessST (plainInput n.ty) (writeSTRef links.sealedInputs False)
       InstExtCall _ => unlessST (plainInput n.ty) (writeSTRef links.sealedInputs False)
       _ => pure ()
     let retained = if retainsInSlot n.instr then n.src else case n.instr of
           InstDup => n.src
+          InstExchange _ _ => maybe [] (\(_, v) => [v]) (exchangeTransfer n.src)
           InstExtCall _ => n.src
           _ => aliases n
     forEachST retained (expose (n.op == OpDup) n.home)
@@ -1471,13 +1404,6 @@ indexSupply calls names links f = do
       writeSTRef pos (S i)
       Just n <- resultAtST defs id | Nothing => pure ()
       case (n.instr,n.src) of
-        (InstSwitch arms d,[sc]) => do
-          Just tag <- resultAtST defs sc | Nothing => pure ()
-          let ([u], InstTag) = (tag.src,tag.instr) | _ => pure ()
-          Just subject <- lookupNatMap defs u | Nothing => pure ()
-          let TSum sid = defTy subject | _ => pure ()
-          let Just (_, size) = lookupKey sid links.variants | Nothing => pure ()
-          indexArms decisions u size arms d
         (InstDup,[u]) => consNatMap retained u (r.rgnId,i)
         (InstDrop DropFull,[u]) => consNatMap released u ((r.rgnId,i),ReturnedCell)
         (InstReset _,u :: _) => consNatMap released u ((r.rgnId,i),ResetCell)
@@ -1489,7 +1415,12 @@ indexSupply calls names links f = do
 
       case n.instr of
         InstReset _ => whenJustST (head' n.src) $ \u => do
-          tag <- resetDemand blocks decisions f.regions n.home u
+          tag <- do
+            Just subj <- lookupNatMap defs u | Nothing => pure Nothing
+            let TSum sid = defTy subj | _ => pure Nothing
+            let Just (_, sz) = lookupKey sid links.variants | Nothing => pure Nothing
+            knownCtorIdWithCountST sz (if sz == 1 then Just 0 else Nothing)
+              (resultAtST defs) (lookupNatMap blocks) (S (length f.regions)) n.home u
           let demand = maybe EveryCtor AtCtor tag
               mark = \k => do
                 modifyNatMap links.resetTags k (\old => Just (maybe demand (cover demand) old))
@@ -1507,7 +1438,8 @@ indexSupply calls names links f = do
               intact n.home k u home
             Nothing => whenJustST !(lookupNatMap origin n.nodeId) $ \(_,k) => do
               offer False n.home k u
-              edges <- ancestry f.nodes u []
+              (cyc, edges) <- ancestry u
+              whenST cyc (writeSTRef links.sealedInputs False)
               whenJustST !(lookupNatMap origin (sourceOf u edges)) (\(_,src) => consNatMap links.downstream src k)
               mark k
         InstJump r => do
@@ -1544,11 +1476,6 @@ compete : Exposure -> List Nat -> (Exposure,Nat) -> List Nat
 compete direct ks (path,k) = case overlap path direct of
   Apart _ => ks
   Possible => k :: ks
-
-0 coCharged : (direct,path : Exposure) -> (ks : List Nat) -> (k : Nat) ->
-              Visits direct trace -> Visits path trace ->
-              compete direct ks (path,k) = k :: ks
-coCharged direct path ks k a b = rewrite coVisited path direct b a in Refl
 
 -- A borrower may retain a reference inside a different result. Trace
 -- that possibility through intervening forwarding loans. Count each
@@ -1692,8 +1619,9 @@ checkUniquenessPromises m _ =
     spread starts down
     -- Start exactly at reached resets. Traverse their predecessors
     -- with the observed discriminator, widening at conflicting uses.
-    required <- pure (Needed !(newSTNatMap size) !(newSTWorklist size))
-    forEachBitST (visitedSet ends) $ \k => do
+    required <- pure (Needed size !(newSTNatMap size) !(newSTWorklist size) !(newSTRef (maxDomainHeight * size)) !(newSTRef False))
+    endsView <- sealVisited ends
+    forEachVisited endsView $ \k => do
       True <- isVisited starts k | False => pure ()
       request required !(lookupNatMapOr tags k EveryCtor) k k
     inventory <- readSTRef projects
@@ -1717,7 +1645,7 @@ checkUniquenessPromises m _ =
           _ => do
             request required (AtCtor c) dst root
             pressFields demand want key rest
-    drainWorklist (size + size) required.jobs $ \k => do
+    drain <- drainDomainST size required $ \k => do
       (want,consumer) <- lookupNatMapOr required.scope k (EveryCtor,k)
       whenJustST !(lookupNatMap lost k) (\why => writeSTRef fault (Just (k,why)))
       forEachST !(lookupNatMapOr failures k []) $ \(c,why) =>
@@ -1732,6 +1660,9 @@ checkUniquenessPromises m _ =
         let (d,sites) = fromMaybe (Nothing,[]) (Data.SortedMap.lookup key old)
         writeSTRef table (Data.SortedMap.insert key (d,src :: sites) old)
         whenJustST d (\needed => request required needed src src)
+    case drain of
+      Drained => pure ()
+      Residual _ => writeSTRef fault (Just (0, AtBoundary))
     keys <- readSTRef table
     roots <- readSTRef outside
     let active = mapMaybe (\(key,val) => if isJust (fst val) then Just key else Nothing) (Data.SortedMap.toList keys)
@@ -1756,7 +1687,7 @@ allocateRowsWithNotes : (0 src : SourceGraph hw imports) ->
                         (cfg : OptNotesConfig) -> (protect : FnId -> Bool) -> (layouts : LayoutTable) ->
                         {0 d : Demands} -> (1 job : Pipeline.Start MemoryAt (cfg, protect, layouts) d) ->
                         (0 linked : LinkedProof PhPostArrays imports (demandProgram d)) ->
-                        Change {a=(UIRModule, MemoryStats, List OptNote)} src (Just layouts)
+                        Change {a=(UIRModule, MemoryStats, List OptNote)} src (Just layouts) (Just layouts)
                           PhPostArrays PhPostMemory (demandProgram d) Builtin.fst
 allocateRowsWithNotes src cfg protect layouts job linked =
   case preparedCallsWithNotes src cfg protect layouts job linked of
@@ -1766,6 +1697,8 @@ allocateRowsWithNotes src cfg protect layouts job linked =
       log <- newOptNoteLog cfg
       bodies <- mapListST (\fg => do
         False <- pure (isNil fg.nodes || isNil fg.regions) | True => pure fg
+        d0 <- readSTRef counters.dupsRef; r0 <- readSTRef counters.dropsRef
+        s0 <- readSTRef counters.resetsRef; u0 <- readSTRef counters.reusesRef
         idx <- buildFnIndexST layouts fg
         nxtRef <- newSTRef idx.nodeCap
         newVec <- newSTVec 32
@@ -1774,7 +1707,13 @@ allocateRowsWithNotes src cfg protect layouts job linked =
             isoRoots = map (.rgnId) (filter (\rn => rn.rgnId /= fg.root && isIsolatedKind rn.kind) fg.regions)
         forEachST (fg.root :: isoRoots) (runPerceusForScopeST calls idx env)
         runReusePairingOnEnvST env layouts (map (.rgnId) fg.regions)
-        materializeFnST fg idx.defs idx.rgnTbl newVec) source.fns
+        d1 <- readSTRef counters.dupsRef; r1 <- readSTRef counters.dropsRef
+        s1 <- readSTRef counters.resetsRef; u1 <- readSTRef counters.reusesRef
+        ifST (d0 == d1 && r0 == r1 && s0 == s1 && u0 == u1)
+          (pure fg)
+          (materializeFnST fg idx.defs idx.rgnTbl newVec)) source.fns
       stats <- MkMemoryStats count <$> readSTRef counters.dupsRef <*> readSTRef counters.dropsRef
                                    <*> readSTRef counters.resetsRef <*> readSTRef counters.reusesRef
-      pure (Revised ({ fns := bodies } source, stats, borrowed ++ !(readOptNotesST log)) (compose modes))
+      -- A4 R1.1 request: allocateRowsWithNotes needs a public PhPostArrays -> PhPostMemory
+      -- constructor on Sweep.Revision certifying Perceus credit allocation.
+      pure (Revised ({ fns := bodies } source, stats, borrowed ++ !(readOptNotesST log)) modes)

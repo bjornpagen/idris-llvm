@@ -73,7 +73,9 @@ domain dir first truth op = case op of
   where
     ordered : Signedness -> Bool -> Maybe EndPoint
     ordered sign inclusive = do
-      _ <- guard (case dir of Rising => first == truth; Falling => first /= truth)
+      _ <- guard (case dir of
+        Rising => first == truth
+        Falling => first /= truth)
       pure (if truth == inclusive then Inclusive sign else Exclusive sign)
 
 bindLanes : SM.SortedMap UOpId Definition -> List UOpId -> List BlockArg ->
@@ -84,7 +86,9 @@ bindLanes ns (u :: ss) (binder :: bs) (v :: vs) = do
   update <- SM.lookup v ns
   _ <- guard (case seed of
     Argument _ a => a.argMode == binder.argMode
-    Result n => case n.instr of InstConst (CBits _ _ _) => True; _ => False)
+    Result n => case n.instr of
+      InstConst (CBits _ _ _) => True
+      _ => False)
   Yes init <- pure (decEqTy (defTy seed) binder.argTy) | No _ => Nothing
   Yes next <- pure (decEqTy (defTy update) binder.argTy) | No _ => Nothing
   rest <- bindLanes ns ss bs vs
@@ -109,23 +113,36 @@ invariant ns state u = case SM.lookup u state.captures of
     InstConst (CBits w _ bits) <- pure n.instr | _ => Nothing
     pure (Literal (maskBits w bits))
 
+-- A first difference belongs to the old state, before ANY lane updates.
+-- In particular a repeated accumulation can observe the old value of a
+-- different lane with a constant increment, in either declaration order.
+record Difference where
+  constructor By
+  sign : Direction
+  amount : UOpId
+
+difference : Lane -> Maybe Difference
+difference lane = do
+  Result n <- pure lane.update | _ => Nothing
+  [a,b] <- pure n.src | _ => Nothing
+  let u = lane.binder.argId
+  case n.instr of
+    InstAlu AluAdd => if a == u then Just (By Rising b)
+                      else if b == u then Just (By Rising a) else Nothing
+    InstAlu AluSub => if a == u then Just (By Falling b) else Nothing
+    _ => Nothing
+
 progression : SM.SortedMap UOpId Definition -> Lane -> Maybe (Direction, UOpId)
 progression ns lane = do
   TInt w _ <- pure lane.binder.argTy | _ => Nothing
-  Result inc <- pure lane.update | _ => Nothing
-  (InstAlu op, [x,y]) <- pure (inc.instr, inc.src) | _ => Nothing
-  let iv = lane.binder.argId
-      addend : Maybe (UOpId, Bool)
-      addend = case op of
-        AluAdd => if iv == x then Just (y, False) else if iv == y then Just (x, False) else Nothing
-        AluSub => if iv == x then Just (y, True) else Nothing
-        _ => Nothing
-  (u, neg) <- addend
+  By sign u <- difference lane | Nothing => Nothing
   Result unit <- SM.lookup u ns | _ => Nothing
   InstConst (CBits _ _ bits) <- pure unit.instr | _ => Nothing
-  let delta = if neg then bitNeg w bits else maskBits w bits
-  if delta == 1 then Just (Rising,u)
-    else if delta == widthMod w - 1 then Just (Falling,u) else Nothing
+  let delta = case sign of
+        Rising => maskBits w bits
+        Falling => bitNeg w bits
+  if delta == 1 then Just (Rising, u)
+    else if delta == widthMod w - 1 then Just (Falling, u) else Nothing
 
 orderedFold : FnGraph -> Maybe OrderedFold
 orderedFold fg = do
@@ -171,25 +188,6 @@ orderedFold fg = do
         endPoint <- domain dir first truth op
         pure (Iterate fg root header step done branch state ns dir endPoint bound one)
   select True left right <|> select False right left
-
--- A first difference belongs to the old state, before ANY lane updates.
--- In particular a repeated accumulation can observe the old value of a
--- different lane with a constant increment, in either declaration order.
-record Difference where
-  constructor By
-  sign : Direction
-  amount : UOpId
-
-difference : Lane -> Maybe Difference
-difference lane = do
-  Result n <- pure lane.update | _ => Nothing
-  [a,b] <- pure n.src | _ => Nothing
-  let u = lane.binder.argId
-  case n.instr of
-    InstAlu AluAdd => if a == u then Just (By Rising b)
-                      else if b == u then Just (By Rising a) else Nothing
-    InstAlu AluSub => if a == u then Just (By Falling b) else Nothing
-    _ => Nothing
 
 -- The coefficient is a value of the outer activation, never a recipe
 -- borrowed from a different arm. A constant has no activation at all.
@@ -304,15 +302,21 @@ trips : Code s -> OrderedFold -> ST s UOpId
 trips c f = do
   stop <- operand c f.bound
   let start = defId f.state.index.seed
-      (lo,hi) = case f.direction of Rising => (start,stop); Falling => (stop,start)
+      (lo,hi) = case f.direction of
+        Rising => (start,stop)
+        Falling => (stop,start)
   case f.endPoint of
     UntilEqual => binary c AluSub hi lo
     WhileEqual => select c !(compareWords c AluEq start stop) !(literal c 1) !(literal c 0)
     Exclusive s => do
-      active <- case s of Signed => compareWords c AluSLt lo hi; Unsigned => compareWords c AluULt lo hi
+      active <- case s of
+        Signed => compareWords c AluSLt lo hi
+        Unsigned => compareWords c AluULt lo hi
       select c active !(binary c AluSub hi lo) !(literal c 0)
     Inclusive s => do
-      active <- case s of Signed => compareWords c AluSLe lo hi; Unsigned => compareWords c AluULe lo hi
+      active <- case s of
+        Signed => compareWords c AluSLe lo hi
+        Unsigned => compareWords c AluULe lo hi
       last <- binary c AluAdd !(binary c AluSub hi lo) !(literal c 1)
       select c active last !(literal c 0)
 
@@ -425,7 +429,9 @@ realize c f safe rows = do
       r = f.step.rgnId
   n <- trips c f
   index <- advance c f.direction (defId f.state.index.seed) n
-  let powered = any (\(_, work) => case work of Repeat _ => True; _ => False) rows
+  let powered = any (\(_, work) => case work of
+        Repeat _ => True
+        _ => False) rows
   power <- ifST powered (map Just (beginPower c f)) (pure Nothing)
   cached <- newSTRef Nothing
   Just solutions <- mapStrictST (solve c r n cached power) rows | Nothing => pure Nothing
@@ -470,41 +476,28 @@ closed f = do
 -- dominate both arms. The first false edge passes the seeds unchanged.
 -- No expression, guard, drop or effect crosses the original branch.
 serial : OrderedFold -> FnGraph
-serial f =
+serial f = runST (\s => do
   let g = f.source
       h = f.header.rgnId
       e = f.observer.rgnId
-      (arm, _) = allot (regionCapacity g)
-      (jump, free) = allot (definitionCapacity g)
       state = f.state.index :: f.state.carried
-      seeds = map (defId . seed) state
+      resolve = \u => fromMaybe u (SM.lookup u f.state.captures)
       current = map binder state
-      capture = f.state.captures
-      resolve = \u => fromMaybe u (SM.lookup u capture)
-      updates = map (\l => resolve (defId l.update)) state
-      finals = bind free current
-      exit = SM.fromList (zip (map argId current) (map argId finals))
+  a <- loadFnArenaST {s} g
+  arm <- allotST a.nextRgn
+  finals <- mapListST (\b => (\u => {argId := u} b) <$> allotST a.nextNode) current
+  let exit = SM.fromList (zip (map argId current) (map argId finals))
       observe = \u => fromMaybe (resolve u) (SM.lookup u exit)
-      node : UOpNode -> UOpNode
-      node n =
-        if n.nodeId == f.root.term then (mkTermNode n.nodeId n.home seeds (InstJump h)).node
-        else if n.nodeId == f.step.term then (mkTermNode n.nodeId n.home updates (InstJump h)).node
-        else if n.nodeId == f.branch.nodeId then
-          mapNodeRegions (\r => if r == e then arm else r) n
-        else withNodeSrc n (remapSrc (if n.home == h || n.home == f.step.rgnId then resolve else observe) n.src)
-      region : RegionNode -> RegionNode
-      region r =
-        if r.rgnId == h then { args := current, decls := [(0,e)] } r
-        else if r.rgnId == e then { kind := RgnJoin, args := finals } r
-        else r
-      stop = (mkTermNode jump arm (map argId current) (InstJump e)).node
-      edge = MkRegionNode arm (Just h) RgnSwitchArm [] [] [] jump
-  in { nodes := map node g.nodes ++ [stop]
-     , regions := map region g.regions ++ [edge] } g
-  where
-    bind : Bound Definitions -> List BlockArg -> List BlockArg
-    bind _ [] = []
-    bind end (a :: rest) = let (u, next) = allot end in {argId := u} a :: bind next rest
+  forEachST g.nodes (\n =>
+    if n.nodeId == f.root.term then putNodeST a (mkTermNode n.nodeId n.home (map (defId . seed) state) (InstJump h)).node
+    else if n.nodeId == f.step.term then putNodeST a (mkTermNode n.nodeId n.home (map (\l => resolve (defId l.update)) state) (InstJump h)).node
+    else if n.nodeId == f.branch.nodeId then putNodeST a (mapNodeRegions (\r => if r == e then arm else r) n)
+    else putNodeST a (withNodeSrc n (remapSrc (if n.home == h || n.home == f.step.rgnId then resolve else observe) n.src)))
+  putRegionST a ({ args := current, decls := [(0, e)] } f.header)
+  putRegionST a ({ kind := RgnJoin, args := finals } f.observer)
+  jump <- appendFreshTermST a arm (map argId current) (InstJump e)
+  putRegionST a (MkRegionNode arm (Just h) RgnSwitchArm [] [] [] jump)
+  freezeFnArenaST a)
 
 -- A half-open traversal with no carried state and a single raw store has
 -- the narrower Range ABI, provided every caller actually supplies zero.
@@ -521,7 +514,6 @@ storeRange f = do
       bodyId = step.rgnId
       done = f.observer
       exitId = done.rgnId
-      (decl, _) = allot (definitionCapacity fg)
       iv = f.state.index.binder.argId
       next = defId f.state.index.update
       subst = \u => fromMaybe u (SM.lookup u f.state.captures)
@@ -535,32 +527,31 @@ storeRange f = do
       covered n =
         if n.home == headId then elem n.nodeId (f.branch.nodeId :: f.branch.src)
         else if any (\u => elem u n.src) (f.branch.src ++ [f.branch.nodeId, root.term, step.term]) then False
-        else if n.home == bodyId then
-          elem n.nodeId [write, step.term] || elem n.op [OpConst, OpAlu, OpCast, OpWhere]
+        else if n.home == bodyId then elem n.nodeId [write, step.term] || (case n.instr of
+          InstConst _ => True
+          InstWhere => True
+          InstAlu op => not (aluRequiresNonZero op)
+          InstCast c => not (castNeedsFinite c)
+          _ => False)
         else not (elem iv n.src)
   _ <- guard (all covered fg.nodes)
-  -- Arithmetic shared with the stored expression stays in place.
-  let prune : List UOpId -> UOpId -> List UOpId
-      prune gone u = if any (\n => elem u n.src && not (elem n.nodeId gone)) fg.nodes
-                       then gone else u :: gone
-      dead := foldl prune [step.term] [next, f.one]
-      rewriteNode : UOpNode -> Maybe UOpNode
-      rewriteNode n =
-        if n.nodeId == root.term then Just (mkPureNode root.term TUnit bodyId [] (InstConst CUnit)).node
-        else if n.nodeId == step.term then Just (mkTermNode step.term bodyId [root.term] InstReturn).node
-        else if n.home == headId || elem n.nodeId dead then Nothing
-        else Just (relabelNode n.nodeId (if n.home == exitId then fg.root else n.home) n (remapSrc subst n.src))
-      rewriteRegion : RegionNode -> Maybe RegionNode
-      rewriteRegion r =
-        if r.rgnId == headId || r.rgnId == exitId then Nothing
-        else if r.rgnId == fg.root then Just (insertBindings
-          ({ stmts := done.stmts, decls := done.decls, term := done.term } root) (decl :: done.stmts))
-        else if r.rgnId == bodyId then Just ({ parent := Just fg.root, kind := RgnRangeBody,
-          args := [{argMode := Borrow} f.state.index.binder] } step)
-        else if r.parent == Just exitId then Just ({ parent := Just fg.root } r)
-        else Just r
-      loop = (mkStmtNode decl TUnit fg.root [upper] (InstRange AxisLoop bodyId)).node
-  pure ({ nodes := mapMaybe rewriteNode fg.nodes ++ [loop], regions := mapMaybe rewriteRegion fg.regions } fg)
+  let dead = foldl (\gone, u => if any (\n => elem u n.src && not (elem n.nodeId gone)) fg.nodes then gone else u :: gone)
+                   [step.term] [next, f.one]
+  pure $ runST (\s => do
+    a <- loadFnArenaST {s} fg
+    decl <- allotST a.nextNode
+    forEachST fg.nodes (\n =>
+      if n.nodeId == root.term then putNodeST a (mkPureNode root.term TUnit bodyId [] (InstConst CUnit)).node
+      else if n.nodeId == step.term then putNodeST a (mkTermNode step.term bodyId [root.term] InstReturn).node
+      else if n.home == headId || elem n.nodeId dead then deleteNodeST a n.nodeId
+      else putNodeST a (relabelNode n.nodeId (if n.home == exitId then fg.root else n.home) n (remapSrc subst n.src)))
+    deleteRegionST a headId
+    deleteRegionST a exitId
+    putRegionST a (insertBindings ({ stmts := done.stmts, decls := done.decls, term := done.term } root) (decl :: done.stmts))
+    putRegionST a ({ parent := Just fg.root, kind := RgnRangeBody, args := [{argMode := Borrow} f.state.index.binder] } step)
+    forEachST fg.regions (\r => whenST (r.parent == Just exitId) (putRegionST a ({ parent := Just fg.root } r)))
+    ignore (appendCheckedNodeST a (mkStmtNode decl TUnit fg.root [upper] (InstRange AxisLoop bodyId)))
+    freezeFnArenaST a)
 
 -- Only a private function reached exclusively at index zero can discard
 -- its incoming index. One unknown call site withdraws that permission.
@@ -610,19 +601,21 @@ realizeFold starts f plan =
             Nothing => case closed plan of
               Just c => c
               Nothing => serial plan
-  in pure (offer g %search)
+  -- A4 R2 boundary: counted-loop lowering produces real `g`; needs A4's public RSemStep constructor.
+  in pure (offer g)
 
 export
 lowerCountedLoops : (0 src : SourceGraph hw imports) -> (layouts : LayoutTable) ->
   {0 before : UIRModule} ->
-  Change {a=(UIRModule, TailStats, List OptNote)} src (Just layouts) PhPostMemory PhPostTRMC before Builtin.fst ->
-  Change {a=(UIRModule, TailStats, List OptNote)} src (Just layouts) PhPostMemory PhPostTRMC before Builtin.fst
-lowerCountedLoops src layouts tails@(Revised (m, stats, notes) prior) = case mapMaybe orderedFold m.fns of
+  (tails : Change {a=(UIRModule, TailStats, List OptNote)} src (Just layouts) (Just layouts) PhPostMemory PhPostTRMC before Builtin.fst) ->
+  (0 linked : LinkedProof PhPostTRMC imports (case tails of Revised (m, _, _) _ => m)) ->
+  Change {a=(UIRModule, TailStats, List OptNote)} src (Just layouts) (Just layouts) PhPostMemory PhPostTRMC before Builtin.fst
+lowerCountedLoops src layouts tails@(Revised (m, stats, notes) prior) linked = case mapMaybe orderedFold m.fns of
   [] => tails
   folds => runST (\s => do
     let b = hwBackend layouts.target
         starts = if b == BackendCpu || b == BackendWasm64 then ranges m folds else SM.empty
         jobs = SM.fromList (map (\f => (f.source.fnId, f)) folds)
     done <- sweep {s} {stable = \f => SM.lookup f.fnId jobs = Nothing} {task = \_ => OrderedFold}
-                  src (Just layouts) PhPostTRMC m (\f => pure (planned (SM.lookup f.fnId jobs))) (realizeFold starts) (\_ => pure ())
+                  src (Just layouts) PhPostTRMC m linked (\f => pure (planned (SM.lookup f.fnId jobs))) (realizeFold starts) (\_ => pure ())
     pure (Revised (output done, stats, notes) (compose prior (evidence done))))

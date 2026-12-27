@@ -10,23 +10,8 @@ import Data.Vect
 
 %default total
 
--- A primitive the evaluator computes is the primitive itself, called by
--- its name: what `prim__add_Int` means while the compiler runs is what the
--- runtime that runs the compiler gives it, not an Idris program written to
--- agree with it. So each operation below applies `prim__...` of the same
--- name to the constants, or the prelude's `compare`, which is made of those,
--- and decides only whether it applies: it applies
--- where every host computes the runtime's one meaning, and stays applied
--- elsewhere. So a partial primitive (division by zero, the head of an
--- empty string), a cast of an infinity, a NaN or a String and a
--- fixed-width shift by an amount that is no place of its width, whose
--- value on Chez is not the runtime's, a Double's text and a Double's
--- function of the C library, which agree with the runtime only as far as
--- two printers or two libraries happen to, a Double's operation whose
--- result is a NaN, whose bits are the target's, and a cast the compiler
--- has never folded stay applied.
-
-||| A primitive: its name, its operation, its type and its totality.
+||| A primitive: its name, its operation, its type, its totality, and whether
+||| it is an escape hatch (e.g. `believe_me`, `crash`).
 public export
 record Prim where
   constructor MkPrim
@@ -35,632 +20,295 @@ record Prim where
   fn : PrimFn arity
   type : ClosedTerm
   totality : Totality
+  escapeHatch : Bool
 
 binOp : (Constant -> Constant -> Maybe Constant) ->
         Vect 2 (NF vars) -> Maybe (NF vars)
-binOp fn [NPrimVal fc x, NPrimVal _ y]
-    = map (NPrimVal fc) (fn x y)
+binOp fn [NPrimVal fc x, NPrimVal _ y] = NPrimVal fc <$> fn x y
 binOp _ _ = Nothing
 
 unaryOp : (Constant -> Maybe Constant) ->
           Vect 1 (NF vars) -> Maybe (NF vars)
-unaryOp fn [NPrimVal fc x]
-    = map (NPrimVal fc) (fn x)
+unaryOp fn [NPrimVal fc x] = NPrimVal fc <$> fn x
 unaryOp _ _ = Nothing
 
--- The runtime casts a finite Double to an integer by truncating it toward
--- zero (an Int wrapped modulo 2^64), which the primitive computes on either
--- host. Of an infinity or NaN the cast crashes the program ("cast of a
--- non-finite Double"), and on Chez it would raise in `inexact->exact` and
--- crash the compiler, so it has no value here: it stays applied, and the
--- program's run reaches the runtime's meaning. A Double is finite exactly
--- when it lies strictly between the two infinities, by IEEE 754's
--- comparisons, which both hosts' Doubles have; NaN, ordered with no
--- Double, lies between none.
 finite : Double -> Maybe Double
 finite x = if negate infinity < x && x < infinity then Just x else Nothing
   where
     infinity : Double
     infinity = 1.0 / 0.0
 
--- A Double's operation folds to its result where the result is a number,
--- an infinity among them, which IEEE 754 fixes to one double. Where the
--- result is a NaN, IEEE 754 fixes only that it is one, not its sign or its
--- payload: x86's default NaN has its sign bit set and arm64's has not, and
--- LLVM leaves payloads unspecified. So a NaN has no one value to fold to,
--- and the operation stays applied: the program's run reaches its target's
--- NaN. No constant is then a NaN (no literal is one, and a cast from an
--- integer gives a number or an infinity), which is what makes
--- the `==` of two constants compare two doubles' bits. A NaN is the one Double that IEEE's `==` finds
--- unequal to itself.
+-- NaN has target-dependent sign/payload, so only non-NaN Doubles fold.
 number : Double -> Maybe Constant
 number x = if x == x then Just (Db x) else Nothing
 
--- A Double's text stays applied, finite or not. The runtime writes a
--- finite Double in its shortest digits, laid out as the stock Chez backend
--- lays them out, so Chez's `number->string` gives the runtime's text only
--- because the runtime was written to match it: two printers that agree,
--- not one meaning. An infinity or NaN they write differently (`inf`,
--- where Chez writes `+inf.0`). The program's run writes the runtime's.
-castString : Vect 1 (NF vars) -> Maybe (NF vars)
-castString [NPrimVal fc (I i)] = Just (NPrimVal fc (Str (prim__cast_IntString i)))
-castString [NPrimVal fc (I8 i)] = Just (NPrimVal fc (Str (prim__cast_Int8String i)))
-castString [NPrimVal fc (I16 i)] = Just (NPrimVal fc (Str (prim__cast_Int16String i)))
-castString [NPrimVal fc (I32 i)] = Just (NPrimVal fc (Str (prim__cast_Int32String i)))
-castString [NPrimVal fc (I64 i)] = Just (NPrimVal fc (Str (prim__cast_Int64String i)))
-castString [NPrimVal fc (BI i)] = Just (NPrimVal fc (Str (prim__cast_IntegerString i)))
-castString [NPrimVal fc (B8 i)] = Just (NPrimVal fc (Str (prim__cast_Bits8String i)))
-castString [NPrimVal fc (B16 i)] = Just (NPrimVal fc (Str (prim__cast_Bits16String i)))
-castString [NPrimVal fc (B32 i)] = Just (NPrimVal fc (Str (prim__cast_Bits32String i)))
-castString [NPrimVal fc (B64 i)] = Just (NPrimVal fc (Str (prim__cast_Bits64String i)))
-castString [NPrimVal fc (Ch i)] = Just (NPrimVal fc (Str (prim__cast_CharString i)))
-castString _ = Nothing
+-- Extract exact integer value from any integer constant.
+intOf : Constant -> Maybe Integer
+intOf (I i)   = Just (prim__cast_IntInteger i)
+intOf (I8 i)  = Just (prim__cast_Int8Integer i)
+intOf (I16 i) = Just (prim__cast_Int16Integer i)
+intOf (I32 i) = Just (prim__cast_Int32Integer i)
+intOf (I64 i) = Just (prim__cast_Int64Integer i)
+intOf (BI i)  = Just i
+intOf (B8 i)  = Just (prim__cast_Bits8Integer i)
+intOf (B16 i) = Just (prim__cast_Bits16Integer i)
+intOf (B32 i) = Just (prim__cast_Bits32Integer i)
+intOf (B64 i) = Just (prim__cast_Bits64Integer i)
+intOf _       = Nothing
 
--- A String's number stays applied, cast to an Int, an Integer or a Double
--- as to every other type. The runtime reads only its own numerals in a
--- string: an integer literal, and for a Double a decimal, an infinity or
--- NaN; any other string is 0. Chez's primitive reads any Scheme number, so
--- there `"1.5"` is the Int 1, `"1/2"` the Double 0.5, and `"1+2i"` a
--- complex number held as a Double, which the next comparison of it raises
--- on; and the integer casts truncate what it reads exactly, raising on
--- `"1e309"`. Either raise crashes the compiler. Reading the runtime's
--- numerals here would be a second implementation of them.
+-- Wrap an exact integer back to the target integer/bits/char/double type.
+ofInt : PrimType -> Integer -> Maybe Constant
+ofInt IntType     i = Just (I   (prim__cast_IntegerInt i))
+ofInt Int8Type    i = Just (I8  (prim__cast_IntegerInt8 i))
+ofInt Int16Type   i = Just (I16 (prim__cast_IntegerInt16 i))
+ofInt Int32Type   i = Just (I32 (prim__cast_IntegerInt32 i))
+ofInt Int64Type   i = Just (I64 (prim__cast_IntegerInt64 i))
+ofInt IntegerType i = Just (BI  i)
+ofInt Bits8Type   i = Just (B8  (prim__cast_IntegerBits8 i))
+ofInt Bits16Type  i = Just (B16 (prim__cast_IntegerBits16 i))
+ofInt Bits32Type  i = Just (B32 (prim__cast_IntegerBits32 i))
+ofInt Bits64Type  i = Just (B64 (prim__cast_IntegerBits64 i))
+ofInt DoubleType  i = Just (Db  (prim__cast_IntegerDouble i))
+ofInt CharType    i = Just (Ch  (prim__cast_IntegerChar i))
+ofInt StringType  i = Just (Str (prim__cast_IntegerString i))
+ofInt WorldType   _ = Nothing
 
-castInteger : Vect 1 (NF vars) -> Maybe (NF vars)
-castInteger [NPrimVal fc (I i)] = Just (NPrimVal fc (BI (prim__cast_IntInteger i)))
-castInteger [NPrimVal fc (I8 i)] = Just (NPrimVal fc (BI (prim__cast_Int8Integer i)))
-castInteger [NPrimVal fc (I16 i)] = Just (NPrimVal fc (BI (prim__cast_Int16Integer i)))
-castInteger [NPrimVal fc (I32 i)] = Just (NPrimVal fc (BI (prim__cast_Int32Integer i)))
-castInteger [NPrimVal fc (I64 i)] = Just (NPrimVal fc (BI (prim__cast_Int64Integer i)))
-castInteger [NPrimVal fc (B8 i)] = Just (NPrimVal fc (BI (prim__cast_Bits8Integer i)))
-castInteger [NPrimVal fc (B16 i)] = Just (NPrimVal fc (BI (prim__cast_Bits16Integer i)))
-castInteger [NPrimVal fc (B32 i)] = Just (NPrimVal fc (BI (prim__cast_Bits32Integer i)))
-castInteger [NPrimVal fc (B64 i)] = Just (NPrimVal fc (BI (prim__cast_Bits64Integer i)))
-castInteger [NPrimVal fc (Ch i)] = Just (NPrimVal fc (BI (prim__cast_CharInteger i)))
-castInteger [NPrimVal fc (Db i)] = NPrimVal fc . BI . prim__cast_DoubleInteger <$> finite i
-castInteger _ = Nothing
+castTo : PrimType -> Vect 1 (NF vars) -> Maybe (NF vars)
+castTo StringType  [NPrimVal fc (Ch c)] = Just (NPrimVal fc (Str (prim__cast_CharString c)))
+castTo IntegerType [NPrimVal fc (Ch c)] = Just (NPrimVal fc (BI  (prim__cast_CharInteger c)))
+castTo IntegerType [NPrimVal fc (Db d)] = NPrimVal fc . BI . prim__cast_DoubleInteger <$> finite d
+castTo IntType     [NPrimVal fc (Ch c)] = Just (NPrimVal fc (I   (prim__cast_CharInt c)))
+castTo IntType     [NPrimVal fc (Db d)] = NPrimVal fc . I  . prim__cast_DoubleInt <$> finite d
+castTo target      [NPrimVal fc x]      = NPrimVal fc <$> (intOf x >>= ofInt target)
+castTo _           _                    = Nothing
 
-castInt : Vect 1 (NF vars) -> Maybe (NF vars)
-castInt [NPrimVal fc (I8 i)] = Just (NPrimVal fc (I (prim__cast_Int8Int i)))
-castInt [NPrimVal fc (I16 i)] = Just (NPrimVal fc (I (prim__cast_Int16Int i)))
-castInt [NPrimVal fc (I32 i)] = Just (NPrimVal fc (I (prim__cast_Int32Int i)))
-castInt [NPrimVal fc (I64 i)] = Just (NPrimVal fc (I (prim__cast_Int64Int i)))
-castInt [NPrimVal fc (BI i)] = Just (NPrimVal fc (I (prim__cast_IntegerInt i)))
-castInt [NPrimVal fc (B8 i)] = Just (NPrimVal fc (I (prim__cast_Bits8Int i)))
-castInt [NPrimVal fc (B16 i)] = Just (NPrimVal fc (I (prim__cast_Bits16Int i)))
-castInt [NPrimVal fc (B32 i)] = Just (NPrimVal fc (I (prim__cast_Bits32Int i)))
-castInt [NPrimVal fc (B64 i)] = Just (NPrimVal fc (I (prim__cast_Bits64Int i)))
-castInt [NPrimVal fc (Db i)] = NPrimVal fc . I . prim__cast_DoubleInt <$> finite i
-castInt [NPrimVal fc (Ch i)] = Just (NPrimVal fc (I (prim__cast_CharInt i)))
-castInt _ = Nothing
+intTypeOf : Constant -> Maybe (PrimType, Integer)
+intTypeOf (I i)   = Just (IntType,     prim__cast_IntInteger i)
+intTypeOf (I8 i)  = Just (Int8Type,    prim__cast_Int8Integer i)
+intTypeOf (I16 i) = Just (Int16Type,   prim__cast_Int16Integer i)
+intTypeOf (I32 i) = Just (Int32Type,   prim__cast_Int32Integer i)
+intTypeOf (I64 i) = Just (Int64Type,   prim__cast_Int64Integer i)
+intTypeOf (BI i)  = Just (IntegerType, i)
+intTypeOf (B8 i)  = Just (Bits8Type,   prim__cast_Bits8Integer i)
+intTypeOf (B16 i) = Just (Bits16Type,  prim__cast_Bits16Integer i)
+intTypeOf (B32 i) = Just (Bits32Type,  prim__cast_Bits32Integer i)
+intTypeOf (B64 i) = Just (Bits64Type,  prim__cast_Bits64Integer i)
+intTypeOf _       = Nothing
 
--- The casts to a fixed-width integer below fold from an integer only, as
--- they always have; one from a Double, a Char or a String stays applied.
+sameIntBin : (Integer -> Integer -> Integer) -> Constant -> Constant -> Maybe Constant
+sameIntBin f a b = do
+  (ta, x) <- intTypeOf a
+  (tb, y) <- intTypeOf b
+  if ta == tb then ofInt ta (f x y) else Nothing
 
-castBits8 : Vect 1 (NF vars) -> Maybe (NF vars)
-castBits8 [NPrimVal fc (I i)] = Just (NPrimVal fc (B8 (prim__cast_IntBits8 i)))
-castBits8 [NPrimVal fc (I8 i)] = Just (NPrimVal fc (B8 (prim__cast_Int8Bits8 i)))
-castBits8 [NPrimVal fc (I16 i)] = Just (NPrimVal fc (B8 (prim__cast_Int16Bits8 i)))
-castBits8 [NPrimVal fc (I32 i)] = Just (NPrimVal fc (B8 (prim__cast_Int32Bits8 i)))
-castBits8 [NPrimVal fc (I64 i)] = Just (NPrimVal fc (B8 (prim__cast_Int64Bits8 i)))
-castBits8 [NPrimVal fc (BI i)] = Just (NPrimVal fc (B8 (prim__cast_IntegerBits8 i)))
-castBits8 [NPrimVal fc (B16 i)] = Just (NPrimVal fc (B8 (prim__cast_Bits16Bits8 i)))
-castBits8 [NPrimVal fc (B32 i)] = Just (NPrimVal fc (B8 (prim__cast_Bits32Bits8 i)))
-castBits8 [NPrimVal fc (B64 i)] = Just (NPrimVal fc (B8 (prim__cast_Bits64Bits8 i)))
-castBits8 _ = Nothing
+widthOf : PrimType -> Maybe Integer
+widthOf IntType    = Just 64
+widthOf Int8Type   = Just 8
+widthOf Int16Type  = Just 16
+widthOf Int32Type  = Just 32
+widthOf Int64Type  = Just 64
+widthOf Bits8Type  = Just 8
+widthOf Bits16Type = Just 16
+widthOf Bits32Type = Just 32
+widthOf Bits64Type = Just 64
+widthOf _          = Nothing
 
-castBits16 : Vect 1 (NF vars) -> Maybe (NF vars)
-castBits16 [NPrimVal fc (I i)] = Just (NPrimVal fc (B16 (prim__cast_IntBits16 i)))
-castBits16 [NPrimVal fc (I8 i)] = Just (NPrimVal fc (B16 (prim__cast_Int8Bits16 i)))
-castBits16 [NPrimVal fc (I16 i)] = Just (NPrimVal fc (B16 (prim__cast_Int16Bits16 i)))
-castBits16 [NPrimVal fc (I32 i)] = Just (NPrimVal fc (B16 (prim__cast_Int32Bits16 i)))
-castBits16 [NPrimVal fc (I64 i)] = Just (NPrimVal fc (B16 (prim__cast_Int64Bits16 i)))
-castBits16 [NPrimVal fc (BI i)] = Just (NPrimVal fc (B16 (prim__cast_IntegerBits16 i)))
-castBits16 [NPrimVal fc (B8 i)] = Just (NPrimVal fc (B16 (prim__cast_Bits8Bits16 i)))
-castBits16 [NPrimVal fc (B32 i)] = Just (NPrimVal fc (B16 (prim__cast_Bits32Bits16 i)))
-castBits16 [NPrimVal fc (B64 i)] = Just (NPrimVal fc (B16 (prim__cast_Bits64Bits16 i)))
-castBits16 _ = Nothing
+-- Shifts fold only when shift amount is in `[0, width)` for fixed-width types.
+shiftOp : (Integer -> Integer -> Integer) -> Constant -> Constant -> Maybe Constant
+shiftOp f a b = do
+  (ta, x) <- intTypeOf a
+  (tb, y) <- intTypeOf b
+  if ta /= tb then Nothing
+    else case widthOf ta of
+    Nothing => ofInt ta (f x y)
+    Just w  => if 0 <= y && y < w then ofInt ta (f x y) else Nothing
 
-castBits32 : Vect 1 (NF vars) -> Maybe (NF vars)
-castBits32 [NPrimVal fc (I i)] = Just (NPrimVal fc (B32 (prim__cast_IntBits32 i)))
-castBits32 [NPrimVal fc (I8 i)] = Just (NPrimVal fc (B32 (prim__cast_Int8Bits32 i)))
-castBits32 [NPrimVal fc (I16 i)] = Just (NPrimVal fc (B32 (prim__cast_Int16Bits32 i)))
-castBits32 [NPrimVal fc (I32 i)] = Just (NPrimVal fc (B32 (prim__cast_Int32Bits32 i)))
-castBits32 [NPrimVal fc (I64 i)] = Just (NPrimVal fc (B32 (prim__cast_Int64Bits32 i)))
-castBits32 [NPrimVal fc (BI i)] = Just (NPrimVal fc (B32 (prim__cast_IntegerBits32 i)))
-castBits32 [NPrimVal fc (B8 i)] = Just (NPrimVal fc (B32 (prim__cast_Bits8Bits32 i)))
-castBits32 [NPrimVal fc (B16 i)] = Just (NPrimVal fc (B32 (prim__cast_Bits16Bits32 i)))
-castBits32 [NPrimVal fc (B64 i)] = Just (NPrimVal fc (B32 (prim__cast_Bits64Bits32 i)))
-castBits32 _ = Nothing
+arithBin : (Integer -> Integer -> Integer) -> (Double -> Double -> Double) ->
+           Constant -> Constant -> Maybe Constant
+arithBin _  fd (Db x) (Db y) = number (fd x y)
+arithBin fi _  x      y      = sameIntBin fi x y
 
-castBits64 : Vect 1 (NF vars) -> Maybe (NF vars)
-castBits64 [NPrimVal fc (I i)] = Just (NPrimVal fc (B64 (prim__cast_IntBits64 i)))
-castBits64 [NPrimVal fc (I8 i)] = Just (NPrimVal fc (B64 (prim__cast_Int8Bits64 i)))
-castBits64 [NPrimVal fc (I16 i)] = Just (NPrimVal fc (B64 (prim__cast_Int16Bits64 i)))
-castBits64 [NPrimVal fc (I32 i)] = Just (NPrimVal fc (B64 (prim__cast_Int32Bits64 i)))
-castBits64 [NPrimVal fc (I64 i)] = Just (NPrimVal fc (B64 (prim__cast_Int64Bits64 i)))
-castBits64 [NPrimVal fc (BI i)] = Just (NPrimVal fc (B64 (prim__cast_IntegerBits64 i)))
-castBits64 [NPrimVal fc (B8 i)] = Just (NPrimVal fc (B64 (prim__cast_Bits8Bits64 i)))
-castBits64 [NPrimVal fc (B16 i)] = Just (NPrimVal fc (B64 (prim__cast_Bits16Bits64 i)))
-castBits64 [NPrimVal fc (B32 i)] = Just (NPrimVal fc (B64 (prim__cast_Bits32Bits64 i)))
-castBits64 _ = Nothing
+div : Constant -> Constant -> Maybe Constant
+div (Db x) (Db y) = number (x / y)
+div x y = do
+  (tx, a) <- intTypeOf x
+  (ty, b) <- intTypeOf y
+  if tx /= ty then Nothing else quotient a b >>= ofInt tx
 
-castInt8 : Vect 1 (NF vars) -> Maybe (NF vars)
-castInt8 [NPrimVal fc (I i)] = Just (NPrimVal fc (I8 (prim__cast_IntInt8 i)))
-castInt8 [NPrimVal fc (I16 i)] = Just (NPrimVal fc (I8 (prim__cast_Int16Int8 i)))
-castInt8 [NPrimVal fc (I32 i)] = Just (NPrimVal fc (I8 (prim__cast_Int32Int8 i)))
-castInt8 [NPrimVal fc (I64 i)] = Just (NPrimVal fc (I8 (prim__cast_Int64Int8 i)))
-castInt8 [NPrimVal fc (BI i)] = Just (NPrimVal fc (I8 (prim__cast_IntegerInt8 i)))
-castInt8 [NPrimVal fc (B8 i)] = Just (NPrimVal fc (I8 (prim__cast_Bits8Int8 i)))
-castInt8 [NPrimVal fc (B16 i)] = Just (NPrimVal fc (I8 (prim__cast_Bits16Int8 i)))
-castInt8 [NPrimVal fc (B32 i)] = Just (NPrimVal fc (I8 (prim__cast_Bits32Int8 i)))
-castInt8 [NPrimVal fc (B64 i)] = Just (NPrimVal fc (I8 (prim__cast_Bits64Int8 i)))
-castInt8 _ = Nothing
+mod : Constant -> Constant -> Maybe Constant
+mod x y = do
+  (tx, a) <- intTypeOf x
+  (ty, b) <- intTypeOf y
+  if tx /= ty then Nothing else remainder a b >>= ofInt tx
 
-castInt16 : Vect 1 (NF vars) -> Maybe (NF vars)
-castInt16 [NPrimVal fc (I i)] = Just (NPrimVal fc (I16 (prim__cast_IntInt16 i)))
-castInt16 [NPrimVal fc (I8 i)] = Just (NPrimVal fc (I16 (prim__cast_Int8Int16 i)))
-castInt16 [NPrimVal fc (I32 i)] = Just (NPrimVal fc (I16 (prim__cast_Int32Int16 i)))
-castInt16 [NPrimVal fc (I64 i)] = Just (NPrimVal fc (I16 (prim__cast_Int64Int16 i)))
-castInt16 [NPrimVal fc (BI i)] = Just (NPrimVal fc (I16 (prim__cast_IntegerInt16 i)))
-castInt16 [NPrimVal fc (B8 i)] = Just (NPrimVal fc (I16 (prim__cast_Bits8Int16 i)))
-castInt16 [NPrimVal fc (B16 i)] = Just (NPrimVal fc (I16 (prim__cast_Bits16Int16 i)))
-castInt16 [NPrimVal fc (B32 i)] = Just (NPrimVal fc (I16 (prim__cast_Bits32Int16 i)))
-castInt16 [NPrimVal fc (B64 i)] = Just (NPrimVal fc (I16 (prim__cast_Bits64Int16 i)))
-castInt16 _ = Nothing
+-- Fixed-width negation stays applied (backend-dependent wrapping).
+neg : Constant -> Maybe Constant
+neg (BI x) = Just (BI (prim__negate_Integer x))
+neg (Db x) = number (prim__negate_Double x)
+neg _      = Nothing
 
-castInt32 : Vect 1 (NF vars) -> Maybe (NF vars)
-castInt32 [NPrimVal fc (I i)] = Just (NPrimVal fc (I32 (prim__cast_IntInt32 i)))
-castInt32 [NPrimVal fc (I8 i)] = Just (NPrimVal fc (I32 (prim__cast_Int8Int32 i)))
-castInt32 [NPrimVal fc (I16 i)] = Just (NPrimVal fc (I32 (prim__cast_Int16Int32 i)))
-castInt32 [NPrimVal fc (I64 i)] = Just (NPrimVal fc (I32 (prim__cast_Int64Int32 i)))
-castInt32 [NPrimVal fc (BI i)] = Just (NPrimVal fc (I32 (prim__cast_IntegerInt32 i)))
-castInt32 [NPrimVal fc (B8 i)] = Just (NPrimVal fc (I32 (prim__cast_Bits8Int32 i)))
-castInt32 [NPrimVal fc (B16 i)] = Just (NPrimVal fc (I32 (prim__cast_Bits16Int32 i)))
-castInt32 [NPrimVal fc (B32 i)] = Just (NPrimVal fc (I32 (prim__cast_Bits32Int32 i)))
-castInt32 [NPrimVal fc (B64 i)] = Just (NPrimVal fc (I32 (prim__cast_Bits64Int32 i)))
-castInt32 _ = Nothing
+ordering : Constant -> Constant -> Maybe Ordering
+ordering (I x)   (I y)   = Just (compare x y)
+ordering (I8 x)  (I8 y)  = Just (compare x y)
+ordering (I16 x) (I16 y) = Just (compare x y)
+ordering (I32 x) (I32 y) = Just (compare x y)
+ordering (I64 x) (I64 y) = Just (compare x y)
+ordering (BI x)  (BI y)  = Just (compare x y)
+ordering (B8 x)  (B8 y)  = Just (compare x y)
+ordering (B16 x) (B16 y) = Just (compare x y)
+ordering (B32 x) (B32 y) = Just (compare x y)
+ordering (B64 x) (B64 y) = Just (compare x y)
+ordering (Str x) (Str y) = Just (compare x y)
+ordering (Ch x)  (Ch y)  = Just (compare x y)
+ordering (Db x)  (Db y)  = Just (compare x y)
+ordering _       _       = Nothing
 
-castInt64 : Vect 1 (NF vars) -> Maybe (NF vars)
-castInt64 [NPrimVal fc (I i)] = Just (NPrimVal fc (I64 (prim__cast_IntInt64 i)))
-castInt64 [NPrimVal fc (I8 i)] = Just (NPrimVal fc (I64 (prim__cast_Int8Int64 i)))
-castInt64 [NPrimVal fc (I16 i)] = Just (NPrimVal fc (I64 (prim__cast_Int16Int64 i)))
-castInt64 [NPrimVal fc (I32 i)] = Just (NPrimVal fc (I64 (prim__cast_Int32Int64 i)))
-castInt64 [NPrimVal fc (BI i)] = Just (NPrimVal fc (I64 (prim__cast_IntegerInt64 i)))
-castInt64 [NPrimVal fc (B8 i)] = Just (NPrimVal fc (I64 (prim__cast_Bits8Int64 i)))
-castInt64 [NPrimVal fc (B16 i)] = Just (NPrimVal fc (I64 (prim__cast_Bits16Int64 i)))
-castInt64 [NPrimVal fc (B32 i)] = Just (NPrimVal fc (I64 (prim__cast_Bits32Int64 i)))
-castInt64 [NPrimVal fc (B64 i)] = Just (NPrimVal fc (I64 (prim__cast_Bits64Int64 i)))
-castInt64 _ = Nothing
+cmpOp : (Ordering -> Bool) -> Constant -> Constant -> Maybe Constant
+cmpOp p x y = (\o => I (if p o then 1 else 0)) <$> ordering x y
 
-castDouble : Vect 1 (NF vars) -> Maybe (NF vars)
-castDouble [NPrimVal fc (I i)] = Just (NPrimVal fc (Db (prim__cast_IntDouble i)))
-castDouble [NPrimVal fc (I8 i)] = Just (NPrimVal fc (Db (prim__cast_Int8Double i)))
-castDouble [NPrimVal fc (I16 i)] = Just (NPrimVal fc (Db (prim__cast_Int16Double i)))
-castDouble [NPrimVal fc (I32 i)] = Just (NPrimVal fc (Db (prim__cast_Int32Double i)))
-castDouble [NPrimVal fc (I64 i)] = Just (NPrimVal fc (Db (prim__cast_Int64Double i)))
-castDouble [NPrimVal fc (B8 i)] = Just (NPrimVal fc (Db (prim__cast_Bits8Double i)))
-castDouble [NPrimVal fc (B16 i)] = Just (NPrimVal fc (Db (prim__cast_Bits16Double i)))
-castDouble [NPrimVal fc (B32 i)] = Just (NPrimVal fc (Db (prim__cast_Bits32Double i)))
-castDouble [NPrimVal fc (B64 i)] = Just (NPrimVal fc (Db (prim__cast_Bits64Double i)))
-castDouble [NPrimVal fc (BI i)] = Just (NPrimVal fc (Db (prim__cast_IntegerDouble i)))
-castDouble _ = Nothing
-
-castChar : Vect 1 (NF vars) -> Maybe (NF vars)
-castChar [NPrimVal fc (I i)] = Just (NPrimVal fc (Ch (prim__cast_IntChar i)))
-castChar [NPrimVal fc (I8 i)] = Just (NPrimVal fc (Ch (prim__cast_Int8Char i)))
-castChar [NPrimVal fc (I16 i)] = Just (NPrimVal fc (Ch (prim__cast_Int16Char i)))
-castChar [NPrimVal fc (I32 i)] = Just (NPrimVal fc (Ch (prim__cast_Int32Char i)))
-castChar [NPrimVal fc (I64 i)] = Just (NPrimVal fc (Ch (prim__cast_Int64Char i)))
-castChar [NPrimVal fc (B8 i)] = Just (NPrimVal fc (Ch (prim__cast_Bits8Char i)))
-castChar [NPrimVal fc (B16 i)] = Just (NPrimVal fc (Ch (prim__cast_Bits16Char i)))
-castChar [NPrimVal fc (B32 i)] = Just (NPrimVal fc (Ch (prim__cast_Bits32Char i)))
-castChar [NPrimVal fc (B64 i)] = Just (NPrimVal fc (Ch (prim__cast_Bits64Char i)))
-castChar [NPrimVal fc (BI i)] = Just (NPrimVal fc (Ch (prim__cast_IntegerChar i)))
-castChar _ = Nothing
+doubleOp : (Double -> Double) -> Vect 1 (NF vars) -> Maybe (NF vars)
+doubleOp f [NPrimVal fc (Db x)] = NPrimVal fc <$> number (f x)
+doubleOp _ _ = Nothing
 
 strLength : Vect 1 (NF vars) -> Maybe (NF vars)
 strLength [NPrimVal fc (Str s)] = Just (NPrimVal fc (I (prim__strLength s)))
 strLength _ = Nothing
 
--- A partial primitive is applied through the prelude's total form of it
--- (`Core.Primitives.Host`), which stays unapplied where the primitive fails.
 strHead : Vect 1 (NF vars) -> Maybe (NF vars)
-strHead [NPrimVal fc (Str str)] = NPrimVal fc . Ch <$> stringHead str
+strHead [NPrimVal fc (Str s)] = NPrimVal fc . Ch <$> stringHead s
 strHead _ = Nothing
 
 strTail : Vect 1 (NF vars) -> Maybe (NF vars)
-strTail [NPrimVal fc (Str str)] = NPrimVal fc . Str <$> stringTail str
+strTail [NPrimVal fc (Str s)] = NPrimVal fc . Str <$> stringTail s
 strTail _ = Nothing
 
 strIndex : Vect 2 (NF vars) -> Maybe (NF vars)
-strIndex [NPrimVal fc (Str str), NPrimVal _ (I i)] = NPrimVal fc . Ch <$> stringIndex str i
+strIndex [NPrimVal fc (Str s), NPrimVal _ (I i)] = NPrimVal fc . Ch <$> stringIndex s i
 strIndex _ = Nothing
 
 strCons : Vect 2 (NF vars) -> Maybe (NF vars)
-strCons [NPrimVal fc (Ch x), NPrimVal _ (Str y)]
-    = Just (NPrimVal fc (Str (prim__strCons x y)))
+strCons [NPrimVal fc (Ch x), NPrimVal _ (Str y)] = Just (NPrimVal fc (Str (prim__strCons x y)))
 strCons _ = Nothing
 
 strAppend : Vect 2 (NF vars) -> Maybe (NF vars)
-strAppend [NPrimVal fc (Str x), NPrimVal _ (Str y)]
-    = Just (NPrimVal fc (Str (prim__strAppend x y)))
+strAppend [NPrimVal fc (Str x), NPrimVal _ (Str y)] = Just (NPrimVal fc (Str (prim__strAppend x y)))
 strAppend _ = Nothing
 
 strReverse : Vect 1 (NF vars) -> Maybe (NF vars)
-strReverse [NPrimVal fc (Str x)]
-    = Just (NPrimVal fc (Str (prim__strReverse x)))
+strReverse [NPrimVal fc (Str x)] = Just (NPrimVal fc (Str (prim__strReverse x)))
 strReverse _ = Nothing
 
 strSubstr : Vect 3 (NF vars) -> Maybe (NF vars)
-strSubstr [NPrimVal fc (I start), NPrimVal _ (I len), NPrimVal _ (Str str)]
-    = Just (NPrimVal fc (Str (prim__strSubstr start len str)))
+strSubstr [NPrimVal fc (I start), NPrimVal _ (I len), NPrimVal _ (Str s)] =
+  Just (NPrimVal fc (Str (prim__strSubstr start len s)))
 strSubstr _ = Nothing
 
-
-add : Constant -> Constant -> Maybe Constant
-add (BI x) (BI y) = pure $ BI (prim__add_Integer x y)
-add (I x) (I y) = pure $ I (prim__add_Int x y)
-add (I8 x) (I8 y) = pure $ I8 (prim__add_Int8 x y)
-add (I16 x) (I16 y) = pure $ I16 (prim__add_Int16 x y)
-add (I32 x) (I32 y) = pure $ I32 (prim__add_Int32 x y)
-add (I64 x) (I64 y) = pure $ I64 (prim__add_Int64 x y)
-add (B8 x) (B8 y) = pure $ B8 (prim__add_Bits8 x y)
-add (B16 x) (B16 y) = pure $ B16 (prim__add_Bits16 x y)
-add (B32 x) (B32 y) = pure $ B32 (prim__add_Bits32 x y)
-add (B64 x) (B64 y) = pure $ B64 (prim__add_Bits64 x y)
-add (Db x) (Db y) = number (prim__add_Double x y)
-add _ _ = Nothing
-
-sub : Constant -> Constant -> Maybe Constant
-sub (BI x) (BI y) = pure $ BI (prim__sub_Integer x y)
-sub (I x) (I y) = pure $ I (prim__sub_Int x y)
-sub (I8 x) (I8 y) = pure $ I8 (prim__sub_Int8 x y)
-sub (I16 x) (I16 y) = pure $ I16 (prim__sub_Int16 x y)
-sub (I32 x) (I32 y) = pure $ I32 (prim__sub_Int32 x y)
-sub (I64 x) (I64 y) = pure $ I64 (prim__sub_Int64 x y)
-sub (B8 x) (B8 y) = pure $ B8 (prim__sub_Bits8 x y)
-sub (B16 x) (B16 y) = pure $ B16 (prim__sub_Bits16 x y)
-sub (B32 x) (B32 y) = pure $ B32 (prim__sub_Bits32 x y)
-sub (B64 x) (B64 y) = pure $ B64 (prim__sub_Bits64 x y)
-sub (Db x) (Db y) = number (prim__sub_Double x y)
-sub _ _ = Nothing
-
-mul : Constant -> Constant -> Maybe Constant
-mul (BI x) (BI y) = pure $ BI (prim__mul_Integer x y)
-mul (B8 x) (B8 y) = pure $ B8 (prim__mul_Bits8 x y)
-mul (B16 x) (B16 y) = pure $ B16 (prim__mul_Bits16 x y)
-mul (B32 x) (B32 y) = pure $ B32 (prim__mul_Bits32 x y)
-mul (B64 x) (B64 y) = pure $ B64 (prim__mul_Bits64 x y)
-mul (I x) (I y) = pure $ I (prim__mul_Int x y)
-mul (I8 x) (I8 y) = pure $ I8 (prim__mul_Int8 x y)
-mul (I16 x) (I16 y) = pure $ I16 (prim__mul_Int16 x y)
-mul (I32 x) (I32 y) = pure $ I32 (prim__mul_Int32 x y)
-mul (I64 x) (I64 y) = pure $ I64 (prim__mul_Int64 x y)
-mul (Db x) (Db y) = number (prim__mul_Double x y)
-mul _ _ = Nothing
-
--- Through the prelude's division and remainder (`Core.Primitives.Host`),
--- which stay unapplied at a zero divisor.
-div : Constant -> Constant -> Maybe Constant
-div (BI x) (BI y) = BI <$> quotient x y
-div (I x) (I y) = I <$> quotient x y
-div (I8 x) (I8 y) = I8 <$> quotient x y
-div (I16 x) (I16 y) = I16 <$> quotient x y
-div (I32 x) (I32 y) = I32 <$> quotient x y
-div (I64 x) (I64 y) = I64 <$> quotient x y
-div (B8 x) (B8 y) = B8 <$> quotient x y
-div (B16 x) (B16 y) = B16 <$> quotient x y
-div (B32 x) (B32 y) = B32 <$> quotient x y
-div (B64 x) (B64 y) = B64 <$> quotient x y
--- A double's division never fails, but its primitive is registered partial
--- with the integers' divisions, so it is reached through `/`, which is that
--- primitive for `Double`.
-div (Db x) (Db y) = number (x / y)
-div _ _ = Nothing
-
-mod : Constant -> Constant -> Maybe Constant
-mod (BI x) (BI y) = BI <$> remainder x y
-mod (I x) (I y) = I <$> remainder x y
-mod (I8 x) (I8 y) = I8 <$> remainder x y
-mod (I16 x) (I16 y) = I16 <$> remainder x y
-mod (I32 x) (I32 y) = I32 <$> remainder x y
-mod (I64 x) (I64 y) = I64 <$> remainder x y
-mod (B8 x) (B8 y) = B8 <$> remainder x y
-mod (B16 x) (B16 y) = B16 <$> remainder x y
-mod (B32 x) (B32 y) = B32 <$> remainder x y
-mod (B64 x) (B64 y) = B64 <$> remainder x y
-mod _ _ = Nothing
-
--- A fixed-width integer's shift means the total shift the compiler
--- emits: a negative signed amount turns the direction, an amount at
--- or past the width leaves only the fill, and the result wraps to the
--- width. Each host's primitive computes it where the amount is a place of
--- the width, from 0 below it. At any other amount Chez's `ash` moves an
--- exact integer: a right shift by a negative amount is a left shift it
--- never wraps, and a left shift by a huge amount builds an integer of that
--- many bits, until memory is exhausted. So a shift folds at a place alone,
--- and elsewhere stays applied, where the program's run reaches the
--- runtime's meaning. An Integer's shift is Scheme's `ash` on both hosts,
--- at every amount.
-
--- An amount that is a place of the width: from 0 below it.
-place : Ord a => Num a => (width : a) -> a -> Maybe a
-place width y = if 0 <= y && y < width then Just y else Nothing
-
-shiftl : Constant -> Constant -> Maybe Constant
-shiftl (I x) (I y) = I . prim__shl_Int x <$> place 64 y
-shiftl (I8 x) (I8 y) = I8 . prim__shl_Int8 x <$> place 8 y
-shiftl (I16 x) (I16 y) = I16 . prim__shl_Int16 x <$> place 16 y
-shiftl (I32 x) (I32 y) = I32 . prim__shl_Int32 x <$> place 32 y
-shiftl (I64 x) (I64 y) = I64 . prim__shl_Int64 x <$> place 64 y
-shiftl (BI x) (BI y) = pure $ BI (prim__shl_Integer x y)
-shiftl (B8 x) (B8 y) = B8 . prim__shl_Bits8 x <$> place 8 y
-shiftl (B16 x) (B16 y) = B16 . prim__shl_Bits16 x <$> place 16 y
-shiftl (B32 x) (B32 y) = B32 . prim__shl_Bits32 x <$> place 32 y
-shiftl (B64 x) (B64 y) = B64 . prim__shl_Bits64 x <$> place 64 y
-shiftl _ _ = Nothing
-
-shiftr : Constant -> Constant -> Maybe Constant
-shiftr (I x) (I y) = I . prim__shr_Int x <$> place 64 y
-shiftr (I8 x) (I8 y) = I8 . prim__shr_Int8 x <$> place 8 y
-shiftr (I16 x) (I16 y) = I16 . prim__shr_Int16 x <$> place 16 y
-shiftr (I32 x) (I32 y) = I32 . prim__shr_Int32 x <$> place 32 y
-shiftr (I64 x) (I64 y) = I64 . prim__shr_Int64 x <$> place 64 y
-shiftr (BI x) (BI y) = pure $ BI (prim__shr_Integer x y)
-shiftr (B8 x) (B8 y) = B8 . prim__shr_Bits8 x <$> place 8 y
-shiftr (B16 x) (B16 y) = B16 . prim__shr_Bits16 x <$> place 16 y
-shiftr (B32 x) (B32 y) = B32 . prim__shr_Bits32 x <$> place 32 y
-shiftr (B64 x) (B64 y) = B64 . prim__shr_Bits64 x <$> place 64 y
-shiftr _ _ = Nothing
-
-band : Constant -> Constant -> Maybe Constant
-band (I x) (I y) = pure $ I (prim__and_Int x y)
-band (I8 x) (I8 y) = pure $ I8 (prim__and_Int8 x y)
-band (I16 x) (I16 y) = pure $ I16 (prim__and_Int16 x y)
-band (I32 x) (I32 y) = pure $ I32 (prim__and_Int32 x y)
-band (I64 x) (I64 y) = pure $ I64 (prim__and_Int64 x y)
-band (BI x) (BI y) = pure $ BI (prim__and_Integer x y)
-band (B8 x) (B8 y) = pure $ B8 (prim__and_Bits8 x y)
-band (B16 x) (B16 y) = pure $ B16 (prim__and_Bits16 x y)
-band (B32 x) (B32 y) = pure $ B32 (prim__and_Bits32 x y)
-band (B64 x) (B64 y) = pure $ B64 (prim__and_Bits64 x y)
-band _ _ = Nothing
-
-bor : Constant -> Constant -> Maybe Constant
-bor (I x) (I y) = pure $ I (prim__or_Int x y)
-bor (I8 x) (I8 y) = pure $ I8 (prim__or_Int8 x y)
-bor (I16 x) (I16 y) = pure $ I16 (prim__or_Int16 x y)
-bor (I32 x) (I32 y) = pure $ I32 (prim__or_Int32 x y)
-bor (I64 x) (I64 y) = pure $ I64 (prim__or_Int64 x y)
-bor (BI x) (BI y) = pure $ BI (prim__or_Integer x y)
-bor (B8 x) (B8 y) = pure $ B8 (prim__or_Bits8 x y)
-bor (B16 x) (B16 y) = pure $ B16 (prim__or_Bits16 x y)
-bor (B32 x) (B32 y) = pure $ B32 (prim__or_Bits32 x y)
-bor (B64 x) (B64 y) = pure $ B64 (prim__or_Bits64 x y)
-bor _ _ = Nothing
-
-bxor : Constant -> Constant -> Maybe Constant
-bxor (I x) (I y) = pure $ I (prim__xor_Int x y)
-bxor (B8 x) (B8 y) = pure $ B8 (prim__xor_Bits8 x y)
-bxor (B16 x) (B16 y) = pure $ B16 (prim__xor_Bits16 x y)
-bxor (B32 x) (B32 y) = pure $ B32 (prim__xor_Bits32 x y)
-bxor (B64 x) (B64 y) = pure $ B64 (prim__xor_Bits64 x y)
-bxor (I8 x) (I8 y) = pure $ I8 (prim__xor_Int8 x y)
-bxor (I16 x) (I16 y) = pure $ I16 (prim__xor_Int16 x y)
-bxor (I32 x) (I32 y) = pure $ I32 (prim__xor_Int32 x y)
-bxor (I64 x) (I64 y) = pure $ I64 (prim__xor_Int64 x y)
-bxor (BI x) (BI y) = pure $ BI (prim__xor_Integer x y)
-bxor _ _ = Nothing
-
--- A fixed-width integer's negation stays applied: there is no one meaning
--- to call. The Chez backend's does not wrap (the negation of a Bits8 is
--- negative, and of the least Int8 is 128, neither a value of its type),
--- and a backend need not have the primitive at all; base negates with
--- subtraction from zero instead.
-neg : Constant -> Maybe Constant
-neg (BI x) = pure $ BI (prim__negate_Integer x)
-neg (Db x) = number (prim__negate_Double x)
-neg _ = Nothing
-
--- How two constants of one type are ordered. No constant is a NaN, so two
--- Doubles have one order as any other two do.
-ordering : Constant -> Constant -> Maybe Ordering
-ordering (I x) (I y) = Just (compare x y)
-ordering (I8 x) (I8 y) = Just (compare x y)
-ordering (I16 x) (I16 y) = Just (compare x y)
-ordering (I32 x) (I32 y) = Just (compare x y)
-ordering (I64 x) (I64 y) = Just (compare x y)
-ordering (BI x) (BI y) = Just (compare x y)
-ordering (B8 x) (B8 y) = Just (compare x y)
-ordering (B16 x) (B16 y) = Just (compare x y)
-ordering (B32 x) (B32 y) = Just (compare x y)
-ordering (B64 x) (B64 y) = Just (compare x y)
-ordering (Str x) (Str y) = Just (compare x y)
-ordering (Ch x) (Ch y) = Just (compare x y)
-ordering (Db x) (Db y) = Just (compare x y)
-ordering _ _ = Nothing
-
-comparison : (Ordering -> Bool) -> Constant -> Constant -> Maybe Constant
-comparison holds x y = (\o => I (if holds o then 1 else 0)) <$> ordering x y
-
-lt, lte, eq, gte, gt : Constant -> Constant -> Maybe Constant
-lt = comparison (== LT)
-lte = comparison (/= GT)
-eq = comparison (== EQ)
-gte = comparison (/= LT)
-gt = comparison (== GT)
-
--- A Double's root, floor and ceiling fold: IEEE 754 defines each as one
--- double, the root rounded correctly and the floor and ceiling exact, so
--- the host computes the double the program computes on its target (Chez's
--- `flsqrt`, `flfloor` and `flceiling` on the stock host; upstream's math
--- ops on idris-llvm, as in the program). A Double's other functions (exp,
--- log, pow, sin, cos, tan and their inverses) stay applied: each is the C
--- library's, whose last digit IEEE 754 leaves to each library, so the
--- host's library could give another double than the target's.
-doubleOp : (Double -> Double) -> Vect 1 (NF vars) -> Maybe (NF vars)
-doubleOp f [NPrimVal fc (Db x)] = NPrimVal fc <$> number (f x)
-doubleOp f _ = Nothing
-
-doubleSqrt : Vect 1 (NF vars) -> Maybe (NF vars)
-doubleSqrt = doubleOp (\x => prim__doubleSqrt x)
-
-doubleFloor : Vect 1 (NF vars) -> Maybe (NF vars)
-doubleFloor = doubleOp (\x => prim__doubleFloor x)
-
-doubleCeiling : Vect 1 (NF vars) -> Maybe (NF vars)
-doubleCeiling = doubleOp (\x => prim__doubleCeiling x)
-
--- Only reduce for concrete values
 believeMe : Vect 3 (NF vars) -> Maybe (NF vars)
-believeMe [_, _, val@(NDCon {})] = Just val
-believeMe [_, _, val@(NTCon {})] = Just val
+believeMe [_, _, val@(NDCon {})]    = Just val
+believeMe [_, _, val@(NTCon {})]    = Just val
 believeMe [_, _, val@(NPrimVal {})] = Just val
-believeMe [_, _, NType fc u] = Just (NType fc u)
-believeMe [_, _, val] = Nothing
+believeMe [_, _, NType fc u]        = Just (NType fc u)
+believeMe [_, _, _]                 = Nothing
 
-primTyVal : PrimType -> ClosedTerm
-primTyVal = PrimVal emptyFC . PrT
+exactDouble : Vect 1 (NF vars) -> Maybe (NF vars)
+exactDouble [NPrimVal fc (BI i)] =
+  if abs i <= 9007199254740992
+    then Just (NPrimVal fc (Db (prim__cast_IntegerDouble i)))
+    else Nothing
+exactDouble _ = Nothing
 
--- The type of a function of primitive types.
+export
+getOp : {0 arity : Nat} -> PrimFn arity ->
+        {0 vars : Scope} -> Vect arity (NF vars) -> Maybe (NF vars)
+getOp (Add _)       = binOp (arithBin prim__add_Integer prim__add_Double)
+getOp (Sub _)       = binOp (arithBin prim__sub_Integer prim__sub_Double)
+getOp (Mul _)       = binOp (arithBin prim__mul_Integer prim__mul_Double)
+getOp (Div _)       = binOp div
+getOp (Mod _)       = binOp mod
+getOp (Neg _)       = unaryOp neg
+getOp (ShiftL _)    = binOp (shiftOp prim__shl_Integer)
+getOp (ShiftR _)    = binOp (shiftOp prim__shr_Integer)
+getOp (BAnd _)      = binOp (sameIntBin prim__and_Integer)
+getOp (BOr _)       = binOp (sameIntBin prim__or_Integer)
+getOp (BXOr _)      = binOp (sameIntBin prim__xor_Integer)
+getOp (LT _)        = binOp (cmpOp (== LT))
+getOp (LTE _)       = binOp (cmpOp (/= GT))
+getOp (EQ _)        = binOp (cmpOp (== EQ))
+getOp (GTE _)       = binOp (cmpOp (/= LT))
+getOp (GT _)        = binOp (cmpOp (== GT))
+getOp StrLength     = strLength
+getOp StrHead       = strHead
+getOp StrTail       = strTail
+getOp StrIndex      = strIndex
+getOp StrCons       = strCons
+getOp StrAppend     = strAppend
+getOp StrReverse    = strReverse
+getOp StrSubstr     = strSubstr
+getOp DoubleSqrt    = doubleOp prim__doubleSqrt
+getOp DoubleFloor   = doubleOp prim__doubleFloor
+getOp DoubleCeiling = doubleOp prim__doubleCeiling
+getOp (Cast _ y)    = castTo y
+getOp BelieveMe     = believeMe
+getOp _             = const Nothing
+
+export
+coercionOp : {0 arity : Nat} -> PrimFn arity ->
+             {0 vars : Scope} -> Vect arity (NF vars) -> Maybe (NF vars)
+coercionOp BelieveMe = believeMe
+coercionOp _         = const Nothing
+
+export
+sharedOp : {0 arity : Nat} -> PrimFn arity ->
+           {0 vars : Scope} -> Vect arity (NF vars) -> Maybe (NF vars)
+sharedOp op@(Add IntegerType)           = getOp op
+sharedOp op@(Sub IntegerType)           = getOp op
+sharedOp op@(Mul IntegerType)           = getOp op
+sharedOp op@(Div IntegerType)           = getOp op
+sharedOp op@(Mod IntegerType)           = getOp op
+sharedOp op@(Neg IntegerType)           = getOp op
+sharedOp op@(LT IntegerType)            = getOp op
+sharedOp op@(LTE IntegerType)           = getOp op
+sharedOp op@(EQ IntegerType)            = getOp op
+sharedOp op@(GTE IntegerType)           = getOp op
+sharedOp op@(GT IntegerType)            = getOp op
+sharedOp (Cast IntegerType DoubleType)  = exactDouble
+sharedOp op@(Cast IntegerType target)   =
+  case target of
+    IntType     => castTo target
+    Int8Type    => castTo target
+    Int16Type   => castTo target
+    Int32Type   => castTo target
+    Int64Type   => castTo target
+    Bits8Type   => castTo target
+    Bits16Type  => castTo target
+    Bits32Type  => castTo target
+    Bits64Type  => castTo target
+    _           => coercionOp op
+sharedOp op                             = coercionOp op
+
 arrows : List PrimType -> PrimType -> ClosedTerm
-arrows args result = foldr (fnType emptyFC . primTyVal) (primTyVal result) args
+arrows args result = foldr (fnType emptyFC . PrimVal emptyFC . PrT) (PrimVal emptyFC (PrT result)) args
 
 pi : (x : Known) -> RigCount -> PiInfo (Term xs) -> Term xs ->
      Term (knownUN x :: xs) -> Term xs
 pi x rig plic ty sc = Bind emptyFC (knownUN x) (Pi emptyFC rig plic ty) sc
 
 believeMeTy : ClosedTerm
-believeMeTy
-    = pi Ka erased Explicit (TType emptyFC (MN (known Ktop) 0)) $
-      pi Kb erased Explicit (TType emptyFC (MN (known Ktop) 0)) $
-      pi Kx linear Explicit (Local emptyFC Nothing _ (Later First)) $
-      Local emptyFC Nothing _ (Later First)
+believeMeTy =
+  pi Ka erased Explicit (TType emptyFC (MN (known Ktop) 0)) $
+  pi Kb erased Explicit (TType emptyFC (MN (known Ktop) 0)) $
+  pi Kx linear Explicit (Local emptyFC Nothing _ (Later First)) $
+  Local emptyFC Nothing _ (Later First)
 
 crashTy : ClosedTerm
-crashTy
-    = pi Ka erased Explicit (TType emptyFC (MN (known Ktop) 0)) $
-      pi Kmsg top Explicit (PrimVal emptyFC $ PrT StringType) $
-      Local emptyFC Nothing _ (Later First)
+crashTy =
+  pi Ka erased Explicit (TType emptyFC (MN (known Ktop) 0)) $
+  pi Kmsg top Explicit (PrimVal emptyFC $ PrT StringType) $
+  Local emptyFC Nothing _ (Later First)
 
-castTo : PrimType -> Vect 1 (NF vars) -> Maybe (NF vars)
-castTo IntType = castInt
-castTo Int8Type = castInt8
-castTo Int16Type = castInt16
-castTo Int32Type = castInt32
-castTo Int64Type = castInt64
-castTo IntegerType = castInteger
-castTo Bits8Type = castBits8
-castTo Bits16Type = castBits16
-castTo Bits32Type = castBits32
-castTo Bits64Type = castBits64
-castTo StringType = castString
-castTo CharType = castChar
-castTo DoubleType = castDouble
-castTo WorldType = const Nothing
-
-export
-getOp : {0 arity : Nat} -> PrimFn arity ->
-        {0 vars : Scope} -> Vect arity (NF vars) -> Maybe (NF vars)
-getOp (Add ty) = binOp add
-getOp (Sub ty) = binOp sub
-getOp (Mul ty) = binOp mul
-getOp (Div ty) = binOp div
-getOp (Mod ty) = binOp mod
-getOp (Neg ty) = unaryOp neg
-getOp (ShiftL ty) = binOp shiftl
-getOp (ShiftR ty) = binOp shiftr
-
-getOp (BAnd ty) = binOp band
-getOp (BOr ty) = binOp bor
-getOp (BXOr ty) = binOp bxor
-
-getOp (LT ty) = binOp lt
-getOp (LTE ty) = binOp lte
-getOp (EQ ty) = binOp eq
-getOp (GTE ty) = binOp gte
-getOp (GT ty) = binOp gt
-
-getOp StrLength = strLength
-getOp StrHead = strHead
-getOp StrTail = strTail
-getOp StrIndex = strIndex
-getOp StrCons = strCons
-getOp StrAppend = strAppend
-getOp StrReverse = strReverse
-getOp StrSubstr = strSubstr
-
-getOp DoubleSqrt = doubleSqrt
-getOp DoubleFloor = doubleFloor
-getOp DoubleCeiling = doubleCeiling
-
-getOp (Cast _ y) = castTo y
-getOp BelieveMe = believeMe
-
--- Every other primitive stays applied: `crash`, and a Double's functions
--- of the C library.
-getOp _ = const Nothing
-
--- A cast from Integer to Double, when the Integer is a Double exactly (no
--- more than 2^53 in magnitude), so that no rounding is involved.
-exactDouble : Vect 1 (NF vars) -> Maybe (NF vars)
-exactDouble [NPrimVal fc (BI i)]
-    = if abs i <= 9007199254740992
-         then Just (NPrimVal fc (Db (prim__cast_IntegerDouble i)))
-         else Nothing
-exactDouble _ = Nothing
-
-||| The primitive that computes nothing: `believe_me` gives a value
-||| another type, and is that value on every backend. Elaboration reduces
-||| it wherever it reduces a hole, so that a proof a library forges with it
-||| (the bound of a `Fin` literal) is the constructor it stands for once the
-||| hole it was applied to is solved.
-export
-coercionOp : {0 arity : Nat} -> PrimFn arity ->
-             {0 vars : Scope} -> Vect arity (NF vars) -> Maybe (NF vars)
-coercionOp BelieveMe = believeMe
-coercionOp _ = const Nothing
-
-||| The primitives whose result is the same on every backend, which the
-||| elaborator may compute when it reduces a literal to a constant:
-||| Integer's arithmetic and comparisons (its division and remainder are
-||| Euclidean on every backend), a cast from Integer to a fixed-width
-||| integer, which wraps, or to a Double that is exactly that Integer, and
-||| `believe_me` (coercionOp). Any other primitive, such as the text of a
-||| Double or the number a String reads as, means what the backend that
-||| runs the program computes, so it stays applied.
-export
-sharedOp : {0 arity : Nat} -> PrimFn arity ->
-           {0 vars : Scope} -> Vect arity (NF vars) -> Maybe (NF vars)
-sharedOp (Add IntegerType) = binOp add
-sharedOp (Sub IntegerType) = binOp sub
-sharedOp (Mul IntegerType) = binOp mul
-sharedOp (Div IntegerType) = binOp div
-sharedOp (Mod IntegerType) = binOp mod
-sharedOp (Neg IntegerType) = unaryOp neg
-sharedOp (LT IntegerType) = binOp lt
-sharedOp (LTE IntegerType) = binOp lte
-sharedOp (EQ IntegerType) = binOp eq
-sharedOp (GTE IntegerType) = binOp gte
-sharedOp (GT IntegerType) = binOp gt
-sharedOp (Cast IntegerType IntType) = castInt
-sharedOp (Cast IntegerType Int8Type) = castInt8
-sharedOp (Cast IntegerType Int16Type) = castInt16
-sharedOp (Cast IntegerType Int32Type) = castInt32
-sharedOp (Cast IntegerType Int64Type) = castInt64
-sharedOp (Cast IntegerType Bits8Type) = castBits8
-sharedOp (Cast IntegerType Bits16Type) = castBits16
-sharedOp (Cast IntegerType Bits32Type) = castBits32
-sharedOp (Cast IntegerType Bits64Type) = castBits64
-sharedOp (Cast IntegerType DoubleType) = exactDouble
-sharedOp op = coercionOp op
-
--- One operation at each type it has: the primitive at a type is named by
--- the operation and the type.
 at : {arity : Nat} -> List PrimType -> String -> (PrimType -> PrimFn arity) ->
      (PrimType -> ClosedTerm) -> Totality -> List Prim
-at types op fn type tot = map (\t => MkPrim "prim__\{op}_\{show t}" (fn t) (type t) tot) types
+at types op fn type tot = map (\t => MkPrim "prim__\{op}_\{show t}" (fn t) (type t) tot False) types
 
 wholes : List PrimType
 wholes = [ IntType, Int8Type, Int16Type, Int32Type, Int64Type, IntegerType
@@ -672,72 +320,68 @@ numbers = wholes ++ [DoubleType]
 ordered : List PrimType
 ordered = numbers ++ [StringType, CharType]
 
--- The casts from a type: to every integer type but itself, and to what
--- else it has one to. A Double and a String have none to a Char, nor a
--- Char one to a Double.
 castsFrom : PrimType -> List Prim
-castsFrom from
-    = map (\to => MkPrim "prim__cast_\{show from}\{show to}" (Cast from to) (arrows [from] to) unchecked)
-          (filter (/= from) (wholes ++ others from))
+castsFrom from =
+  map (\to => MkPrim "prim__cast_\{show from}\{show to}" (Cast from to) (arrows [from] to) (castTot to) False)
+      (filter (/= from) (wholes ++ others from))
   where
+    castTot : PrimType -> Totality
+    castTot to = case from of
+      DoubleType => if to `elem` wholes then notCovering else unchecked
+      _          => unchecked
+
     others : PrimType -> List PrimType
     others DoubleType = [StringType]
     others StringType = [DoubleType]
-    others CharType = [StringType]
-    others _ = [DoubleType, StringType, CharType]
+    others CharType   = [StringType]
+    others _          = [DoubleType, StringType, CharType]
 
-||| Every primitive, each once, with its name, its type and its totality, in
-||| the order the context is given them (Core.InitPrimitives). A division
-||| and a remainder, which have no value at a zero divisor, the head, tail
-||| and index of a String, which have none past its end, and `crash` are not
-||| covering; every other primitive is unchecked.
 export
 allPrimitives : List Prim
 allPrimitives =
-    at numbers "add" Add arith unchecked ++
-    at numbers "sub" Sub arith unchecked ++
-    at numbers "mul" Mul arith unchecked ++
-    at numbers "negate" Neg (\t => arrows [t] t) unchecked ++
-    at numbers "div" Div arith notCovering ++
-    at wholes "mod" Mod arith notCovering ++
-    at wholes "shl" ShiftL arith unchecked ++
-    at wholes "shr" ShiftR arith unchecked ++
-    at wholes "and" BAnd arith unchecked ++
-    at wholes "or" BOr arith unchecked ++
-    at wholes "xor" BXOr arith unchecked ++
-    at ordered "lt" LT comparison unchecked ++
-    at ordered "lte" LTE comparison unchecked ++
-    at ordered "eq" EQ comparison unchecked ++
-    at ordered "gte" GTE comparison unchecked ++
-    at ordered "gt" GT comparison unchecked ++
-    [ MkPrim "prim__strLength" StrLength (arrows [StringType] IntType) unchecked
-    , MkPrim "prim__strHead" StrHead (arrows [StringType] CharType) notCovering
-    , MkPrim "prim__strTail" StrTail (arrows [StringType] StringType) notCovering
-    , MkPrim "prim__strIndex" StrIndex (arrows [StringType, IntType] CharType) notCovering
-    , MkPrim "prim__strCons" StrCons (arrows [CharType, StringType] StringType) unchecked
-    , MkPrim "prim__strAppend" StrAppend (arith StringType) unchecked
-    , MkPrim "prim__strReverse" StrReverse (arrows [StringType] StringType) unchecked
-    , MkPrim "prim__strSubstr" StrSubstr (arrows [IntType, IntType, StringType] StringType) unchecked
-    , MkPrim "prim__believe_me" BelieveMe believeMeTy unchecked
-    , MkPrim "prim__crash" Crash crashTy notCovering
-    , MkPrim "prim__doubleExp" DoubleExp double unchecked
-    , MkPrim "prim__doubleLog" DoubleLog double unchecked
-    , MkPrim "prim__doublePow" DoublePow (arith DoubleType) unchecked
-    , MkPrim "prim__doubleSin" DoubleSin double unchecked
-    , MkPrim "prim__doubleCos" DoubleCos double unchecked
-    , MkPrim "prim__doubleTan" DoubleTan double unchecked
-    , MkPrim "prim__doubleASin" DoubleASin double unchecked
-    , MkPrim "prim__doubleACos" DoubleACos double unchecked
-    , MkPrim "prim__doubleATan" DoubleATan double unchecked
-    , MkPrim "prim__doubleSqrt" DoubleSqrt double unchecked
-    , MkPrim "prim__doubleFloor" DoubleFloor double unchecked
-    , MkPrim "prim__doubleCeiling" DoubleCeiling double unchecked
-    ] ++
-    concatMap castsFrom ordered
+  at numbers "add"    Add    arith unchecked ++
+  at numbers "sub"    Sub    arith unchecked ++
+  at numbers "mul"    Mul    arith unchecked ++
+  at numbers "negate" Neg    (\t => arrows [t] t) unchecked ++
+  at numbers "div"    Div    arith notCovering ++
+  at wholes  "mod"    Mod    arith notCovering ++
+  at wholes  "shl"    ShiftL arith unchecked ++
+  at wholes  "shr"    ShiftR arith unchecked ++
+  at wholes  "and"    BAnd   arith unchecked ++
+  at wholes  "or"     BOr    arith unchecked ++
+  at wholes  "xor"    BXOr   arith unchecked ++
+  at ordered "lt"     LT     comparison unchecked ++
+  at ordered "lte"    LTE    comparison unchecked ++
+  at ordered "eq"     EQ     comparison unchecked ++
+  at ordered "gte"    GTE    comparison unchecked ++
+  at ordered "gt"     GT     comparison unchecked ++
+  [ MkPrim "prim__strLength"     StrLength     (arrows [StringType] IntType) unchecked False
+  , MkPrim "prim__strHead"       StrHead       (arrows [StringType] CharType) notCovering False
+  , MkPrim "prim__strTail"       StrTail       (arrows [StringType] StringType) notCovering False
+  , MkPrim "prim__strIndex"      StrIndex      (arrows [StringType, IntType] CharType) notCovering False
+  , MkPrim "prim__strCons"       StrCons       (arrows [CharType, StringType] StringType) unchecked False
+  , MkPrim "prim__strAppend"     StrAppend     (arith StringType) unchecked False
+  , MkPrim "prim__strReverse"    StrReverse    (arrows [StringType] StringType) unchecked False
+  , MkPrim "prim__strSubstr"     StrSubstr     (arrows [IntType, IntType, StringType] StringType) unchecked False
+  , MkPrim "prim__believe_me"    BelieveMe     believeMeTy notCovering True
+  , MkPrim "prim__crash"         Crash         crashTy notCovering True
+  , MkPrim "prim__doubleExp"     DoubleExp     double unchecked False
+  , MkPrim "prim__doubleLog"     DoubleLog     double unchecked False
+  , MkPrim "prim__doublePow"     DoublePow     (arith DoubleType) unchecked False
+  , MkPrim "prim__doubleSin"     DoubleSin     double unchecked False
+  , MkPrim "prim__doubleCos"     DoubleCos     double unchecked False
+  , MkPrim "prim__doubleTan"     DoubleTan     double unchecked False
+  , MkPrim "prim__doubleASin"    DoubleASin    double unchecked False
+  , MkPrim "prim__doubleACos"    DoubleACos    double unchecked False
+  , MkPrim "prim__doubleATan"    DoubleATan    double unchecked False
+  , MkPrim "prim__doubleSqrt"    DoubleSqrt    double unchecked False
+  , MkPrim "prim__doubleFloor"   DoubleFloor   double unchecked False
+  , MkPrim "prim__doubleCeiling" DoubleCeiling double unchecked False
+  ] ++
+  concatMap castsFrom ordered
   where
     arith, comparison : PrimType -> ClosedTerm
-    arith t = arrows [t, t] t
+    arith t      = arrows [t, t] t
     comparison t = arrows [t, t] IntType
-
     double : ClosedTerm
-    double = arrows [DoubleType] DoubleType
+    double       = arrows [DoubleType] DoubleType

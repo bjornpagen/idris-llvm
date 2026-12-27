@@ -27,29 +27,23 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
-inSubRegionST : List RegionNode -> STMap RegionId s RegionNode -> RegionId -> RegionId -> ST s Bool
-inSubRegionST [] _ target cur = pure (cur == target)
-inSubRegionST (_ :: rest) rmap target cur =
-  ifST (cur == target) (pure True) $ do
-    mrn <- lookupNatMap rmap cur
-    case mrn of
-      Nothing => pure False
-      Just rn => case rn.parent of
-        Nothing => pure False
-        Just p  => inSubRegionST rest rmap target p
-
 ||| True iff every node inside `bodyRgn` and its descendant regions is statically
 ||| guaranteed to terminate (licenses `!{!"llvm.loop.mustprogress"}`).
+||| Uses a single-pass `STBitSet` descendant mark instead of O(L * N * d) parent walks.
 public export
 loopBodyTerminatesST : FnCtx s -> RegionId -> ST s Bool
-loopBodyTerminatesST fc bodyRgn = go False fc.fg.nodes
+loopBodyTerminatesST fc bodyRgn = do
+  let cap = fc.rgnCap
+  desc <- computeDescRgnsST fc.rgnMap fc.fg.regions cap bodyRgn
+  setBitST desc bodyRgn
+  go desc False fc.fg.nodes
   where
-    go : Bool -> List UOpNode -> ST s Bool
-    go jumps [] = pure (not jumps || acyclicTransfers fc.fg)
-    go jumps (n :: rest) =
-      ifST (n.op /= OpJump && localProgress n) (go jumps rest) $ do
-        inside <- inSubRegionST fc.fg.regions fc.rgnMap bodyRgn n.home
-        ifST inside (ifST (n.op == OpJump) (go True rest) (pure False)) (go jumps rest)
+    go : STBitSet s -> Bool -> List UOpNode -> ST s Bool
+    go _ jumps [] = pure (not jumps || acyclicTransfers fc.fg)
+    go desc jumps (n :: rest) =
+      ifST (n.op /= OpJump && localProgress n) (go desc jumps rest) $ do
+        inside <- testBitST desc n.home
+        ifST inside (ifST (n.op == OpJump) (go desc True rest) (pure False)) (go desc jumps rest)
 
 buildLoopMetadata : ModCtx s -> Bool -> AxisKind -> ST s (Maybe Nat)
 buildLoopMetadata mod terminates axis = do
@@ -145,9 +139,8 @@ emitRange lowerRgn fc u axis body ext =
 
 public export
 emitReduce : LowerRegionFn s -> FnCtx s -> UOpId -> Reduction -> LlvmVal -> LlvmVal -> ST s LlvmVal
-emitReduce lowerRgn fc u red ext initVal = do
+emitReduce lowerRgn fc u red ext initVal = withLlvmTyVal fc.emit red.accTy $ \accTy => do
   let ctx = fc.emit
-      accTy = llvmTy ctx.mod.layouts red.accTy
   (accVal, _) <- emitCountedLoop fc u red.bodyId ext [ext] "red" AxisLoop lowerRgn
     (\preBB => do
        (accPhi, accV) <- createPhi ctx accTy "red.acc"
@@ -170,20 +163,20 @@ emitArrayUpdate lowerRgn fc nd updRgn srcs = do
   let lays   = ctx.mod.layouts
       slot   = slotLayout lays elemTy
       al     = slotAlign slot
-      eLlvm  = llvmTy lays elemTy
-  ptr     <- emitElemPtr ctx bufVal idxVal slot (arrayHeaderBytes bufTy)
-  oldVal  <- loadDecorated ctx eLlvm elemTy ptr 0 al False False
-  bodyBB  <- mkBB ctx "upd.body"
-  afterBB <- mkBB ctx "upd.after"
-  emitBr ctx bodyBB
-  setInsertPoint ctx afterBB
-  (newPhi, newPhiVal) <- createPhi ctx eLlvm "upd.new"
-  withInlineScope fc $ do
-    bindVal fc p0 oldVal
-    insertNatMap fc.rgnEntryBB updRgn bodyBB
-    lowerRgn fc updRgn (RMInlineExit (afterBB, Just newPhi))
-  setInsertPoint ctx afterBB
-  storeAt ctx newPhiVal ptr 0 al
+  withLlvmTy ctx elemTy $ \eLlvm => do
+    ptr     <- emitElemPtr ctx bufVal idxVal slot (arrayHeaderBytes bufTy)
+    oldVal  <- loadDecorated ctx elemTy ptr 0 al False False
+    bodyBB  <- mkBB ctx "upd.body"
+    afterBB <- mkBB ctx "upd.after"
+    emitBr ctx bodyBB
+    setInsertPoint ctx afterBB
+    (newPhi, newPhiVal) <- createPhi ctx eLlvm "upd.new"
+    withInlineScope fc $ do
+      bindVal fc p0 oldVal
+      insertNatMap fc.rgnEntryBB updRgn bodyBB
+      lowerRgn fc updRgn (RMInlineExit (afterBB, Just newPhi))
+    setInsertPoint ctx afterBB
+    storeAt ctx newPhiVal ptr 0 al
 
 -- Decide emptiness before any multiplication. A later zero extent must
 -- suppress even a very large earlier product. Each positive partial
@@ -222,16 +215,16 @@ emitArrayBuild lowerRgn fc nd bodyRgn dims require = do
       hdrBytes = arrayHeaderBytes nd.ty
       slot     = slotLayout lays elemTy
       al       = slotAlign slot
-      eLlvm    = llvmTy lays elemTy
-  extent <- elementCount ctx dims require
-  cell <- emitSequence ctx nd slot extent require
-  whenST (rank > 1) (storeDims ctx cell 0 dims)
-  emitCountedLoop fc nd.nodeId bodyRgn extent dims "ab" AxisUpcast lowerRgn
-    (\_ => pure ())
-    (Just (eLlvm, \_, iv, v => do
-       ep <- emitElemPtr ctx cell iv slot hdrBytes
-       storeAt ctx v ep 0 al))
-  pure cell
+  withLlvmTyVal ctx elemTy $ \eLlvm => do
+    extent <- elementCount ctx dims require
+    cell <- emitSequence ctx nd slot extent require
+    whenST (rank > 1) (storeDims ctx cell 0 dims)
+    emitCountedLoop fc nd.nodeId bodyRgn extent dims "ab" AxisUpcast lowerRgn
+      (\_ => pure ())
+      (Just (eLlvm, \_, iv, v => do
+         ep <- emitElemPtr ctx cell iv slot hdrBytes
+         storeAt ctx v ep 0 al))
+    pure cell
   where
     storeDims : EmitCtx s -> LlvmVal -> Nat -> List LlvmVal -> ST s ()
     storeDims _ _ _ [] = pure ()

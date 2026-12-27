@@ -16,6 +16,7 @@ import Data.Buffer
 import Data.List
 import Data.String
 import public Hash.KT128
+import Idris.Package.Types
 import Parser.Unlit
 import Typecomb.Core.Cursor
 
@@ -41,14 +42,6 @@ Show BuildKey where
 export
 buildKeyDigest : BuildKey -> Digest
 buildKeyDigest (MkBuildKey d) = d
-
-export
-buildKeyFromDigest : Digest -> BuildKey
-buildKeyFromDigest = MkBuildKey
-
-export
-buildKeyFromWordsLE : Bits64 -> Bits64 -> Bits64 -> Bits64 -> BuildKey
-buildKeyFromWordsLE w0 w1 w2 w3 = MkBuildKey (fromWordsLE w0 w1 w2 w3)
 
 ||| Literate classification derived strictly from the source extension.
 public export
@@ -94,15 +87,30 @@ boolByte : Bool -> Bits8
 boolByte False = 0
 boolByte True  = 1
 
-feedString : Hasher s -> String -> IO ()
+feedString : Hasher s -> String -> IO (Either String ())
 feedString h str = do
   let len = stringByteLength str
   updateU64LE h (cast len)
-  when (len > 0) $ do
-    Just b <- newBuffer len | Nothing => pure ()
-    setString b 0 str
-    Just sl <- slice b 0 len | Nothing => pure ()
-    update h sl
+  if len <= 0
+    then pure (Right ())
+    else do
+      Just b <- newBuffer len | Nothing => pure (Left "BuildKey: buffer allocation failed")
+      setString b 0 str
+      Just sl <- slice b 0 len | Nothing => pure (Left "BuildKey: string slice failed")
+      update h sl
+      pure (Right ())
+
+feedModuleIdent : Hasher s -> ModuleIdent -> IO (Either String ())
+feedModuleIdent h m = do
+  let parts = unsafeUnfoldModuleIdent m
+  updateU64LE h (cast (length parts))
+  go parts
+  where
+    go : List Ident -> IO (Either String ())
+    go [] = pure (Right ())
+    go (p :: ps) = do
+      Right () <- feedString h p.text | Left err => pure (Left err)
+      go ps
 
 feedDigest : Hasher s -> Digest -> IO ()
 feedDigest h d =
@@ -112,50 +120,73 @@ feedDigest h d =
     updateU64LE h w2
     updateU64LE h w3
 
-feedSourceBuf : Hasher s -> SourceBuf -> IO ()
+feedSourceBuf : Hasher s -> SourceBuf -> IO (Either String ())
 feedSourceBuf h sb = do
   let len = sourceLen sb
   updateU64LE h (cast len)
-  when (len > 0) $ do
-    Just sl <- slice (sourceBuffer sb) 0 len | Nothing => pure ()
-    update h sl
+  if len <= 0
+    then pure (Right ())
+    else do
+      Just sl <- slice (sourceBuffer sb) 0 len | Nothing => pure (Left "BuildKey: source slice failed")
+      update h sl
+      pure (Right ())
 
-feedDep : Hasher s -> (Import, Found, Digest) -> IO ()
+feedOrigin : Hasher s -> Found -> IO (Either String ())
+feedOrigin h InBuild = updateU8 h 0x10 $> Right ()
+feedOrigin h (InPackage pkg) = do
+  updateU8 h 0x11
+  Right () <- feedString h pkg.name | Left err => pure (Left err)
+  case pkg.version of
+    Nothing => updateU8 h 0 $> Right ()
+    Just v => do
+      updateU8 h 1
+      feedString h (show v)
+feedOrigin h (InExtraDir dir) = do
+  updateU8 h 0x12
+  feedString h dir
+
+feedDep : Hasher s -> (Import, Found, Digest) -> IO (Either String ())
 feedDep h (dep, origin, key) = do
-  feedString h (show dep.path)
+  Right () <- feedModuleIdent h dep.path | Left err => pure (Left err)
   updateU8 h (boolByte dep.reexport)
-  feedString h (show dep.nameAs)
-  updateU8 h (case origin of InBuild => 0x10; _ => 0x11)
+  Right () <- feedString h (show dep.nameAs) | Left err => pure (Left err)
+  Right () <- feedOrigin h origin | Left err => pure (Left err)
   feedDigest h key
+  pure (Right ())
+
+feedDeps : Hasher s -> List (Import, Found, Digest) -> IO (Either String ())
+feedDeps _ [] = pure (Right ())
+feedDeps h (d :: ds) = do
+  Right () <- feedDep h d | Left err => pure (Left err)
+  feedDeps h ds
 
 ||| Compute the canonical 32-byte KT128 `BuildKey` for a module snapshot by
 ||| streaming every semantic input directly into `Hash.KT128.withTtcInput`. Of
 ||| the options, only the session's differ where a module's checking starts
-||| (`Core.Options.sessionOptions`).
+||| (`Core.Options.sessionOptions`). Fails explicitly on buffer/slice failure.
 export
-computeBuildKey : HasIO io =>
-                  (ttcFmtVersion : Int) ->
+computeBuildKey : (ttcFmtVersion : Int) ->
                   Session ->
                   (nativeSourceKey : Maybe String) ->
                   ModuleIdent ->
                   LitClass ->
                   SourceBuf ->
                   List (Import, Found, Digest) ->
-                  io BuildKey
-computeBuildKey ttcFmtVersion opts nativeSourceKey modIdent litClass sb deps = liftIO $ do
-  (_, dig) <- withTtcInput $ \_, h => do
+                  Core BuildKey
+computeBuildKey ttcFmtVersion opts nativeSourceKey modIdent litClass sb deps = do
+  (res, dig) <- coreLift $ withTtcInput $ \_, h => do
     -- 0x01: The checker and its format
     updateU8 h 0x01
     updateU64LE h (cast ttcFmtVersion)
-    -- 0x02: Resolved module identity
+    -- 0x02: Structured module identity
     updateU8 h 0x02
-    feedString h (show modIdent)
+    Right () <- feedModuleIdent h modIdent | Left err => pure (Left err)
     -- 0x03: Literate source classification
     updateU8 h 0x03
     updateU8 h (litClassTag litClass)
     -- 0x04: Exact logical source bytes (borrowed directly from SourceBuf)
     updateU8 h 0x04
-    feedSourceBuf h sb
+    Right () <- feedSourceBuf h sb | Left err => pure (Left err)
     -- 0x05: Effective checker options
     updateU8 h 0x05
     updateU8 h (totalReqByte opts.totalReq)
@@ -164,13 +195,15 @@ computeBuildKey ttcFmtVersion opts nativeSourceKey modIdent litClass sb deps = l
     updateU8 h (boolByte opts.showShadowingWarning)
     -- 0x06: Verified Rust package binding key
     updateU8 h 0x06
-    case nativeSourceKey of
-      Nothing => updateU8 h 0
+    Right () <- (case nativeSourceKey of
+      Nothing => updateU8 h 0 $> Right ()
       Just nk => do
         updateU8 h 1
-        feedString h nk
-    -- 0x07: Ordered named direct effective dependencies
+        feedString h nk) | Left err => pure (Left err)
+    -- 0x07: Ordered named direct effective dependencies with distinct origins
     updateU8 h 0x07
     updateU64LE h (cast (length deps))
-    traverse_ (feedDep h) deps
-  pure (MkBuildKey dig)
+    feedDeps h deps
+  case res of
+    Left err => throw (InternalError err)
+    Right () => pure (MkBuildKey dig)

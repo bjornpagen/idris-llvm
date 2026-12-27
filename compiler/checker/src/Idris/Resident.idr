@@ -275,7 +275,7 @@ record CacheKey where
   constructor MkCacheKey
   scope    : TrustScope
   modName  : String
-  buildKey : BuildKey
+  buildKey : Digest
 
 public export
 Eq CacheKey where
@@ -283,7 +283,7 @@ Eq CacheKey where
 
 public export
 Ord CacheKey where
-  compare a b = compare (a.scope, a.modName, a.buildKey) (b.scope, b.modName, b.buildKey)
+  compare a b = compare (a.scope, a.modName, toWordsLE a.buildKey) (b.scope, b.modName, toWordsLE b.buildKey)
 
 record CacheEntry where
   constructor MkCacheEntry
@@ -391,14 +391,14 @@ viewEnv : ViewState -> Coverage -> ActionKind -> a -> ResidentEnvelope a
 viewEnv vw = MkEnvelope vw.projectId vw.viewId vw.epoch vw.revision vw.snapshotId
 
 unchangedDelta : ViewState -> DiagnosticDelta
-unchangedDelta vw = MkDiagnosticDelta [] [] (SortedSet.toList vw.diagnostics)
+unchangedDelta vw = MkDiagnosticDelta [] [] (Prelude.toList vw.diagnostics)
 
 ||| The views with live waiters: the shared work in flight is their `workKey`s.
 waitedViews : ResidentState -> List ViewState
-waitedViews = filter (not . null . SortedSet.toList . waiters) . SortedMap.values . views
+waitedViews = filter (not . null . Prelude.toList . waiters) . SortedMap.values . views
 
 liveWaiters : ResidentState -> Nat
-liveWaiters = sum . map (length . SortedSet.toList . waiters) . waitedViews
+liveWaiters = sum . map (length . Prelude.toList . waiters) . waitedViews
 
 ||| The view a waiter is live in.
 waiterView : ResidentState -> Bits64 -> Maybe Bits64
@@ -442,14 +442,14 @@ snapshotDigest tag projId mRev scope roots overlays delSet = snd <$> withTtcInpu
   maybe (updateU8 h 0) (\nk => updateU8 h 1 *> hashStr h nk) scope.scopeNativeSourceKey
   when (not (null roots)) (hashList h (hashStr h) roots)
   hashList h (\(m, _, _, d) => hashStr h m *> hashDig h d) (SortedMap.toList overlays)
-  hashList h (hashStr h) (SortedSet.toList delSet))
+  hashList h (hashStr h) (Prelude.toList delSet))
 
 viewIdentity : ProjectState -> Bits64 -> SortedMap String (String, SourceBuf, Digest) -> SortedSet String -> IO (String, CacheKey)
 viewIdentity proj rev ovs dels = do
   snap <- toHex <$> snapshotDigest 0x50 proj.projectId (Just rev) proj.trustScope [] ovs dels
   let roots = map fst proj.rootModules
   wdig <- snapshotDigest 0x52 proj.projectId Nothing proj.trustScope roots ovs dels
-  pure (snap, MkCacheKey proj.trustScope (fastConcat (intersperse "," roots)) (buildKeyFromDigest wdig))
+  pure (snap, MkCacheKey proj.trustScope (fastConcat (intersperse "," roots)) wdig)
 
 sourceDigest : String -> SourceBuf -> IO Digest
 sourceDigest path sb = snd <$> withTtcInput (\_, h =>
@@ -521,7 +521,7 @@ computeAffected facts knownRoots changed =
       hasIncomplete = not (null incompleteMods) || not (null unknownRoots)
       seeds = if hasIncomplete then changed ++ incompleteMods ++ unknownRoots else changed
       cov = if hasIncomplete then CovExpandedIncompleteGraph else CovPartialAffected
-  in (SortedSet.toList (bfs rev seeds SortedSet.empty), cov)
+  in (Prelude.toList (bfs rev seeds SortedSet.empty), cov)
   where
     bfs : SortedMap String (List String) -> List String -> SortedSet String -> SortedSet String
     bfs _ [] vis = vis
@@ -546,9 +546,9 @@ fcToRange fallbackFile (MkFC origin (sl, sc) (el, ec)) =
 
 computeDelta : SortedSet Diagnostic -> SortedSet Diagnostic -> DiagnosticDelta
 computeDelta prev next =
-  MkDiagnosticDelta (SortedSet.toList (difference next prev))
-                    (SortedSet.toList (difference prev next))
-                    (SortedSet.toList next)
+  MkDiagnosticDelta (Prelude.toList (difference next prev))
+                    (Prelude.toList (difference prev next))
+                    (Prelude.toList next)
 
 ------------------------------------------------------------------------------
 -- Checker Context & Validated Identity of Checked Inputs
@@ -578,7 +578,8 @@ withProjectCtxt proj k = do
         whenJust (head' !(findPkgDirs pn anyBounds)) addPackageDir
     traverse_ addPackageDir proj.pkgDirs
     updateSession ({ noprelude := scope.scopeNoPrelude, totalReq := scope.scopeTotalReq
-                   , warningsAsErrors := scope.scopeWarningsAsErr, showShadowingWarning := scope.scopeShowShadowing })
+                   , warningsAsErrors := scope.scopeWarningsAsErr, showShadowingWarning := scope.scopeShowShadowing
+                   , nativeSourceKey := scope.scopeNativeSourceKey })
     k
   result <- catch inside (\err => setWorkingDir home *> throw err)
   setWorkingDir home *> pure result
@@ -587,14 +588,16 @@ withProjectCtxt proj k = do
 installedInputs : {auto c : Ref Ctxt Defs} -> List String -> Core CheckedInputs
 installedInputs = traverse (\nm => (Right nm,) <$> (internModName nm >>= installedKey EmptyFC))
 
-||| Whether each input still has the digest it was checked with.
+||| Whether each input still has the digest it was checked with, and no
+||| local source file has appeared to shadow an installed module.
 inputsUnchanged : ProjectState -> CheckedInputs -> Core Bool
 inputsUnchanged proj inputs = catch (withProjectCtxt proj $ do
   let (files, mods) = partitionEithers (map fst inputs)
   sources <- for files $ \p => do
     Right sb <- coreLift (sourceFromFile p) | Left err => throw (FileErr p err)
     (Left p,) <$> coreLift (sourceDigest p sb)
-  pure (sources ++ !(installedInputs mods) == inputs)) (\_ => pure False)
+  shadowed <- anyM (\nm => isJust <$> (internModName nm >>= projectSource)) mods
+  pure (not shadowed && sources ++ !(installedInputs mods) == inputs)) (\_ => pure False)
 
 ------------------------------------------------------------------------------
 -- Core 9 Resident Operations
@@ -754,7 +757,12 @@ deliverChecked svc vid expEpoch rev expected cov newDeps newDiags mSrc = withVie
       pure (Right (MkEnvelope vw.projectId vid vw.epoch fr fs CovStaleFenced ActSnapshotCheck (unchangedDelta vw)))
     (False, False) => do
       Just inputs <- pure mSrc | Nothing => pure (Right (viewEnv vw cov ActSnapshotCheck (unchangedDelta vw)))
-      let obs = maybe (Left st.tick) Right inputs
+      -- Deterministic content-addressed failure observation key (independent of st.tick).
+      failDig <- snd <$> withTtcInput (\_, h => do
+            updateU8 h 0x56
+            hashStr h expected
+            hashList h (\d => hashStr h d.moduleIdent *> hashStr h d.message) (Prelude.toList newDiags))
+      let obs = maybe (Left (let (w0, _, _, _) = toWordsLE failDig in w0)) Right inputs
           initial = fromMaybe obs vw.baseInputs
           sameErr = isNothing inputs && isNothing saved && isJust vw.baseInputs && vw.diagnostics == newDiags
       snap <- if sameErr then pure expected else if obs == initial then pure vw.baseSnapshot else snapshotWithInputs vw.baseSnapshot obs
@@ -795,11 +803,12 @@ snapshotCheck svc vid mWid = withViewProjCore svc vid $ \ref, st, vw, proj => do
   -- The one owner is here until the answer is made, so the waiter's credit is
   -- returned now, whichever way the check ends.
   let started = { waiters $= maybe id SortedSet.delete mWid } vw
-      check = coreLift (putView ref st started) *> runCheck ref vw proj
+      check = coreLift (putView ref st started) *> runCheck ref started proj
   case vw.delivered of
     Just (_, _, _, Just ds) => if !(inputsUnchanged proj ds) then check else do
-      coreLift (putView ref st ({ waiters := SortedSet.empty, cancelledWaiters := [], delivered $= map (\(r, s, c, _) => (r, s, c, Nothing)) } vw))
-      maybe (runCheck ref vw proj) (\w => pure (Left (ErrInvalidWaiter w "checked inputs changed"))) mWid
+      let cleared = { waiters := SortedSet.empty, cancelledWaiters := [], delivered $= map (\(r, s, c, _) => (r, s, c, Nothing)) } vw
+      coreLift (putView ref st cleared)
+      maybe (runCheck ref cleared proj) (\w => pure (Left (ErrInvalidWaiter w "checked inputs changed"))) mWid
     _ => check
   where
     mkDiag : String -> DiagSeverity -> FC -> String -> Diagnostic
@@ -812,14 +821,14 @@ snapshotCheck svc vid mWid = withViewProjCore svc vid $ \ref, st, vw, proj => do
           memHooks = MkMemoryCacheHooks
             (\modId, bk => do
                st <- coreLift (readIORef ref)
-               let k = MkCacheKey scope (show modId) bk
+               let k = MkCacheKey scope (show modId) (buildKeyDigest bk)
                maybe (pure Nothing) (\e => let t' = st.tick + 1 in
                  coreLift (writeIORef ref ({ tick := t', cache $= SortedMap.insert k ({ lastTick := t' } e) } st) *> pure (Just e.image)))
                  (SortedMap.lookup k st.cache))
-            (\modId, bk, img => coreLift (readIORef ref >>= writeIORef ref . cacheInsert (MkCacheKey scope (show modId) bk) img))
+            (\modId, bk, img => coreLift (readIORef ref >>= writeIORef ref . cacheInsert (MkCacheKey scope (show modId) (buildKeyDigest bk)) img))
       ((cov, deps, diagSet), stats, mInputs) <- withProjectCtxt proj $ do
         ovList <- traverse (\(nm, path, sb, _) => (,(path, sb)) <$> internModName nm) (SortedMap.toList vw0.overlays)
-        delList <- traverse internModName (SortedSet.toList vw0.deleted)
+        delList <- traverse internModName (Prelude.toList vw0.deleted)
         rootMods <- traverse (\(nm, mf) => (,mf) <$> internModName nm) proj.rootModules
         let snap = MkSourceSnapshot (SortedMap.fromList ovList) (SortedSet.fromList delList) scope.scopeNativeSourceKey
         res <- catch (Right <$> checkSnapshot snap PublishSessionOnly (MkObservableNeeds Nothing False True) memHooks Nothing rootMods)
@@ -828,7 +837,7 @@ snapshotCheck svc vid mWid = withViewProjCore svc vid $ \ref, st, vw, proj => do
           Right checked => do
             let warnDiags = map (uncurry (mkDiag proj.workDir DiagWarning)) checked.warnings
                 direct = map (\m => (show m.modIdent, map (\i => show i.path) m.modImports)) checked.plan
-                instNames = SortedSet.toList (difference (SortedSet.fromList (concatMap snd direct)) (SortedSet.fromList (map fst direct)))
+                instNames = Prelude.toList (difference (SortedSet.fromList (concatMap snd direct)) (SortedSet.fromList (map fst direct)))
             sources <- for (filter (not . fromOverlay) checked.plan) $ \m =>
               (Left m.modFile,) <$> coreLift (sourceDigest m.modFile m.modSource)
             inputs <- (sources ++) <$> installedInputs instNames
@@ -871,7 +880,7 @@ waiterCounts : HasIO io => ResidentService -> io (Nat, Nat, Nat)
 waiterCounts (MkResidentService ref) = liftIO $ do
   st <- readIORef ref
   let canc = sum (map (\(_, v) => length v.cancelledWaiters) (SortedMap.toList st.views))
-  pure (liveWaiters st, length (SortedSet.toList (SortedSet.fromList (map workKey (waitedViews st)))), canc)
+  pure (liveWaiters st, length (Prelude.toList (SortedSet.fromList (map workKey (waitedViews st)))), canc)
 
 ||| 9. `release`: Close an owned view, reclaiming all overlays, subscribers,
 ||| diagnostics, waiters, and its replay log immediately.

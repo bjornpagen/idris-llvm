@@ -10,6 +10,9 @@ import Idris.Package.Types
 
 import Parser.Unlit
 
+import Data.Buffer
+import Hash.KT128
+import Hash.KT128.Raw
 import Libraries.Utils.Path
 
 import System.Directory
@@ -103,24 +106,59 @@ firstAvailable (f :: fs)
 
 -- The TTC of a module the project holds no source of, which is installed.
 -- The build directory is not searched: a TTC there of such a module is left
--- from a source since removed.
+-- from a source since removed. If two distinct installed paths hold different
+-- bytes for the same module name, reject the ambiguity instead of shadowing.
 export
 installedFile : {auto c : Ref Ctxt Defs} ->
                 FC -> ModuleIdent -> ModuleNumber -> Core CheckedFile
-installedFile loc ns m = extraSearchDirectories >>= firstFound (ModuleIdent.toPath ns <.> "ttc")
+installedFile loc ns m = do
+  dirs <- extraSearchDirectories
+  hits <- collectFound (ModuleIdent.toPath ns <.> "ttc") dirs []
+  case hits of
+    [] => throw (ModuleNotFound loc ns)
+    [only] => pure only
+    (first :: rest) => do
+      d0 <- fileDigest first.file
+      checkSame first d0 rest
+      pure first
   where
-    firstFound : String -> List (String, Found) -> Core CheckedFile
-    firstFound file [] = throw (ModuleNotFound loc ns)
-    firstFound file ((dir, w) :: dirs)
+    fileDigest : TTCSource -> Core Digest
+    fileDigest (InSession _ img) = do
+      Just sl <- coreLift (slice img.buf 0 img.used)
+        | Nothing => throw (InternalError "invalid in-session TTC slice")
+      coreLift (hashRawSlices [sl])
+    fileDigest (OnDisk path) = do
+      Right bin <- coreLift (readFromFile path)
+        | Left err => throw (FileErr path err)
+      Just sl <- coreLift (slice bin.buf 0 bin.used)
+        | Nothing => throw (InternalError ("cannot slice TTC " ++ path))
+      coreLift (hashRawSlices [sl])
+
+    checkSame : CheckedFile -> Digest -> List CheckedFile -> Core ()
+    checkSame _ _ [] = pure ()
+    checkSame first d0 (cand :: more) =
+      if sourcePath first.file == sourcePath cand.file
+        then checkSame first d0 more
+        else do
+          dc <- fileDigest cand.file
+          if dc == d0
+            then checkSame first d0 more
+            else throw (GenericMsg loc ("ambiguous installed module " ++ show ns ++
+                                        ": found in both " ++ sourcePath first.file ++
+                                        " and " ++ sourcePath cand.file))
+
+    collectFound : String -> List (String, Found) -> List CheckedFile -> Core (List CheckedFile)
+    collectFound _ [] acc = pure (reverse acc)
+    collectFound file ((dir, w) :: dirs) acc
         = do let path = cleanPath (dir </> file)
              Right ok <- coreLift $ openFile path Read
                | Left _ => do
-                   let InPackage p = w | _ => firstFound file dirs
+                   let InPackage p = w | _ => collectFound file dirs acc
                    True <- coreLift (exists dir)
                      | False => throw (GenericMsg loc "package \{p.name} was replaced during this build, or is damaged: \{dir} is gone")
-                   firstFound file dirs
+                   collectFound file dirs acc
              coreLift $ closeFile ok
-             pure (MkCheckedFile (OnDisk path) w m)
+             collectFound file dirs (MkCheckedFile (OnDisk path) w m :: acc)
 
 ||| The source of a module of the project, by the path its name gives,
 ||| relative to the working directory; none for a module the project holds

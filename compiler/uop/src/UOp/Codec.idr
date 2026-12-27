@@ -3,9 +3,7 @@
 ||| Human-readable `.uir` printer using single-source names from `UOp.Op`.
 module UOp.Codec
 
-import Control.WellFounded
 import Data.Bits
-import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.Nat
@@ -68,7 +66,7 @@ escapeUirIdent s =
   let cs = unpack s
   in if not (null cs) && all isBareIdentChar cs
        then s
-       else "\"" ++ escapeUirString s ++ "\""
+       else "\"" ++ pack (foldl escapeChar [] (reverse cs)) ++ "\""
 
 showConst : ConstVal -> String
 showConst CUnit          = "()"
@@ -154,44 +152,31 @@ bucketBy key xs =
   foldl (\m, x => let i = key x in SM.insert i (x :: fromMaybe [] (SM.lookup i m)) m)
         SM.empty (reverse xs)
 
--- Extract the first region with `rid`, returning a strictly shorter remainder so
--- preorder traversal descends on `SizeAccessible` with zero fuel and never truncates.
-takeRegion : RegionId -> (xs : List RegionNode) ->
-             Maybe (RegionNode, Subset (List RegionNode) (\ys => LT (length ys) (length xs)))
-takeRegion _ [] = Nothing
-takeRegion rid (r :: rs) =
-  if r.rgnId == rid then Just (r, Element rs (LTESucc reflexive))
-  else case takeRegion rid rs of
-    Nothing => Nothing
-    Just (found, Element rest lt) => Just (found, Element (r :: rest) (LTESucc lt))
-
--- Pop the first stack entry still present in `rem`, returning its strictly
--- shorter unvisited remainder so `walk` descends directly on `SizeAccessible`.
-popNext : List RegionId -> (rem : List RegionNode) ->
-          Maybe (RegionNode, List RegionId, Subset (List RegionNode) (\ys => LT (length ys) (length rem)))
-popNext [] _ = Nothing
-popNext (rid :: rest) rem =
-  case takeRegion rid rem of
-    Nothing => popNext rest rem
-    Just (rn, rem') => Just (rn, rest, rem')
-
 ||| Order regions parent-first (preorder from `rootId`, followed by any orphans)
-||| so printed `.uir` functions define values before child regions use them.
+||| in O(R log R) using parent buckets and structural fuel over `rgns`.
 orderRegionsParentFirst : RegionId -> List RegionNode -> List RegionNode
 orderRegionsParentFirst rootId rgns =
-  let kids = map (map (.rgnId)) (bucketBy (.parent) rgns)
-      (ordRev, orphans) = walk kids rgns (sizeAccessible rgns) [rootId] []
+  let byId = SM.fromList (map (\r => (r.rgnId, r)) rgns)
+      kids = map (map (.rgnId)) (bucketBy (.parent) rgns)
+      (seen, ordRev) = dfs byId kids rgns SS.empty [] [rootId]
+      orphans = filter (\r => not (SS.contains r.rgnId seen)) rgns
   in reverse ordRev ++ orphans
   where
-    walk : SM.SortedMap (Maybe RegionId) (List RegionId) ->
-           (rem : List RegionNode) -> (0 _ : SizeAccessible rem) ->
-           List RegionId -> List RegionNode -> (List RegionNode, List RegionNode)
-    walk kids rem (Access rec) stk acc =
-      case popNext stk rem of
-        Nothing => (acc, rem)
-        Just (rn, rest, Element rem' lt) =>
-          let childIds = fromMaybe [] (SM.lookup (Just rn.rgnId) kids)
-          in walk kids rem' (rec rem' lt) (childIds ++ rest) (rn :: acc)
+    dfs : SM.SortedMap RegionId RegionNode ->
+          SM.SortedMap (Maybe RegionId) (List RegionId) ->
+          List RegionNode -> SS.SortedSet RegionId -> List RegionNode ->
+          List RegionId -> (SS.SortedSet RegionId, List RegionNode)
+    dfs _ _ [] seen acc _ = (seen, acc)
+    dfs _ _ _  seen acc [] = (seen, acc)
+    dfs byId kids fuel seen acc (rid :: rest) =
+      if SS.contains rid seen then dfs byId kids fuel seen acc rest
+      else case SM.lookup rid byId of
+        Nothing => dfs byId kids fuel seen acc rest
+        Just rn => case fuel of
+          [] => (seen, acc)
+          (_ :: remFuel) =>
+            let childIds = fromMaybe [] (SM.lookup (Just rid) kids)
+            in dfs byId kids remFuel (SS.insert rid seen) (rn :: acc) (childIds ++ rest)
 
 ||| The root block prints the complete function parameter signature.
 public export

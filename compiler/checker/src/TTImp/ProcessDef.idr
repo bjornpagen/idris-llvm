@@ -190,24 +190,20 @@ checkLHS : {vars : _} ->
                            (Bool, Unified))))
 checkLHS {vars} trans mult n opts nest env fc lhs_in
     = do defs <- get Ctxt
-         logRaw "declare.def.lhs" 30 "Raw LHS: " lhs_in
          lhs_raw <- if trans
                        then pure lhs_in
                        else lhsInCurrentNS nest lhs_in
-         logRaw "declare.def.lhs" 30 "Raw LHS in current NS: " lhs_raw
 
          autoimp <- isUnboundImplicits
          setUnboundImplicits True
          (_, lhs_bound) <- bindNames False lhs_raw
          setUnboundImplicits autoimp
-         logRaw "declare.def.lhs" 30 "Raw LHS with implicits bound" lhs_bound
 
          lhs <- if trans
                    then pure lhs_bound
                    else implicitsAs n defs vars lhs_bound
 
          logC "declare.def.lhs" 5 $ do pure $ "Checking LHS of " ++ show !(getFullName (Resolved n))
-         log "declare.def.lhs" 10 $ show lhs
          logEnv "declare.def.lhs" 5 "In env" env
          let lhsMode = if trans
                           then InTransform

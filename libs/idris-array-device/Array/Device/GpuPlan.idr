@@ -12,9 +12,9 @@ import Hash.KT128
 import Hash.KT128.Raw
 import System
 import System.File
+import Control.Monad.Either
 import UOp.Arena
 import UOp.Emit.Delivery
-import UOp.Emit.Error
 import UOp.Emit.Metal
 import UOp.Emit.PTX
 import UOp.ExtSym

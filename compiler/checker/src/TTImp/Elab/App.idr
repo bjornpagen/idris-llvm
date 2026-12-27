@@ -244,11 +244,8 @@ mkImplicitArg elabinfo nest env fc defs AutoImplicit _ argRig tm x aty
     = if metavarImp (elabMode elabinfo)
          then mkImplicitMeta elabinfo env fc defs AutoImplicit argRig tm x aty
          else do nm <- genMVName x
-                 -- Normalise fully, but only if it's cheap enough.
-                 -- We have to get the normal form eventually anyway, but
-                 -- it might be too early to do it now if something is
-                 -- blocking it and we're not yet ready to search.
-                 metaty <- quoteWithin ReturnsEvery 10 defs env aty (quoteCleared defs env aty)
+                 -- Use the single scope-indexed, sharing-preserving readback.
+                 metaty <- quoteType defs env aty
                  est <- get EST
                  searchVar fc argRig (Resolved (defining est)) env nest nm metaty
 mkImplicitArg elabinfo _ env fc defs (DefImplicit arg) _ argRig tm x aty
@@ -321,7 +318,7 @@ parameters {vars : Scope}
            let True = all isImplicitAs (autoargs ++ map snd (filter (not . isBindAllExpPattern . fst) namedargs))
                  | False => throw (InvalidArgs fc env (case rest of
                       { Known True => []; Unfit True => []; _ => map (const (knownUN KAutoMark)) autoargs ++ map fst namedargs }) tm)
-           checkExp rig elabinfo env fc tm (glueBack defs env ty) expty
+           checkExp rig elabinfo env fc tm (glueBack env ty) expty
 
   mutual
     -- Handle an implicit Pi binder (`Implicit`, `AutoImplicit`, or `DefImplicit`).
@@ -410,8 +407,8 @@ parameters {vars : Scope}
                                 when (isErased (multiplicity gdef)) $ addNoSolve i
                           -- a `let` the value has put in is still in the type
                           let expected = case metaty of
-                                              Bind _ _ (Let {}) _ => GlueClosure defs env (toClosure defaultOpts env metaty)
-                                              _ => glueBack defs env aty'
+                                              Bind _ _ (Let {}) _ => GlueClosure env (toClosure defaultOpts env metaty)
+                                              _ => glueBack env aty'
                           -- No later walk of the rest mends a name misused inside
                           -- the argument, so that is no failure of this trial.
                           res <- catch (Right <$> check argRig ({ topLevel := False } elabinfo) nest env arg (Just expected))
@@ -442,7 +439,7 @@ parameters {vars : Scope}
                                        expty
                            pure ("Overall expected type: " ++ show ety))
                res <- check argRig ({ topLevel := False } elabinfo)
-                                     nest env arg (Just (GlueClosure defs env aty))
+                                     nest env arg (Just (GlueClosure env aty))
                (argv, argt) <- checkValidPattern (elabMode elabinfo) rig env fc res
 
                logGlueNF "elab" 10 "Got arg type" env argt
@@ -528,7 +525,7 @@ parameters {vars : Scope}
              logGlue "elab.with" 10 "Expected function type" expfnty
              whenJust expty (logGlue "elab.with" 10 "Expected result type")
              res <- checkAppWith' fntm fnty expargs autoargs namedargs rest
-             cres <- Check.convert fc elabinfo env (glueBack defs env ty) expfnty
+             cres <- Check.convert fc elabinfo env (glueBack env ty) expfnty
              let Nothing = constraints cres
                 | Just cs => do ctm <- newConstant fc rig env (fst res) !(getTerm (snd res)) cs
                                 pure (ctm, snd res)
@@ -653,14 +650,14 @@ valuePattern waited undecided rig elabinfo env fc val exp
              (idx, hole) <- argVar fc argRig env !(genMVName x) !(quoteType defs env aty)
              res <- applied (App fc tm hole) !(applyScope defs sc (toClosure defaultOpts env hole)) args
              defs <- get Ctxt
-             let ty = GlueClosure defs env aty
+             let ty = GlueClosure env aty
              v <- evalClosure defs arg
              Nothing <- valuePattern waited undecided argRig elabinfo env fc v ty
                   | Just (p, _) => settleArg rig elabinfo env fc idx hole p res
              unless waited $ throw undecided
              (p, _) <- registerDot argRig env fc NotConstructor !(quote defs env v) ty
              settleArg rig elabinfo env fc idx hole p res
-    applied tm ty _ = checkExp rig elabinfo env fc tm (glueBack !(get Ctxt) env ty) (Just exp)
+    applied tm ty _ = checkExp rig elabinfo env fc tm (glueBack env ty) (Just exp)
 
     constructor : NameType -> Name -> Nat -> List (FC, Closure vars) -> Core (Maybe (Term vars, Glued vars))
     constructor nt n a args

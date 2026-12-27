@@ -40,7 +40,7 @@ rewriteBody families fg =
 export
 defunctionalizeModuleChecked : (imports : RustRegistry) -> (source : SourceGraph hw imports) ->
   Either VerifyError (Change {a=(Program PhPostDefunc imports, DefuncStats)}
-    source Nothing PhPreDefunc PhPostDefunc source.input.mod (\r => programModule (fst r)))
+    source Nothing Nothing PhPreDefunc PhPostDefunc source.input.mod (\r => programModule (fst r)))
 defunctionalizeModuleChecked imports source with (defuncIdle source.input.mod) proof idle
   _ | True with (openProgram PhPostDefunc imports source.input.mod) proof opened
     _ | Left err = Left err
@@ -54,8 +54,8 @@ defunctionalizeModuleChecked imports source with (defuncIdle source.input.mod) p
             layouts = map (\f => (f.sumId, map (map fst . capParams) f.sites)) families
         table <- newSTTable (length families)
         forEachST families (\fam => insertST table fam.closId fam)
-        Right (owners, lifted) <- liftClosures (ForClosures (m, sites)) | Left err => pure (Left err)
-        workers <- mapListST (\fam => dispatchClosure (ForClosures fam)) needed
+        Right (owners, lifted) <- liftClosures (m, sites) | Left err => pure (Left err)
+        workers <- mapListST (\fam => dispatchClosure fam) needed
         Right sums <- mapCheckedST (closeSum (Dispatch table)) (m.sums ++ layouts) | Left err => pure (Left err)
         Right fs <- mapCheckedST (rewriteBody table) (owners ++ lifted ++ workers) | Left err => pure (Left err)
         let typed = MkUIRModule m.roots m.nextFn sums [] fs

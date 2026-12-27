@@ -181,12 +181,12 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope}
     applyToStack : NF free -> Stack free -> Core (NF free)
     applyToStack (NBind loc x (Lam lfc q _ ty) sc) ((_, arg) :: rest)
         = if keepsApplied topopts.running
-             then pure (NBind loc x (Let lfc q arg ty) (Applied defs topopts env (Sharing arg sc) rest))
+             then pure (NBind loc x (Let lfc q arg ty) (Applied topopts env (Sharing arg sc) rest))
              else applyToStack !(applyScopeWith scope defs sc arg) rest
     applyToStack (NBind loc x b@(Let _ _ val _) sc) stk = case letHandling topopts.running of
         PutsIn => applyToStack !(applyScopeWith scope defs sc val) stk
-        _ => pure (NBind loc x b (Applied defs topopts env sc stk))
-    applyToStack (NBind loc x b sc) stk = pure (NBind loc x b (Applied defs topopts env sc stk))
+        _ => pure (NBind loc x b (Applied topopts env sc stk))
+    applyToStack (NBind loc x b sc) stk = pure (NBind loc x b (Applied topopts env sc stk))
     applyToStack (NApp loc hd args) stk = case hd of
         NRef BoundName n => pure (NApp loc hd (onto args stk))
         -- A defined name's run that stopped is run again only where what
@@ -254,9 +254,6 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope}
     evalTree loc (Case {name} idx x _ alts)
       = do let slot = argumentAt idx x loc
            xval <- opened !(evalLocClosure [] slot)
-           logC "eval.casetree" 5 $ do
-             xval <- toFullNames xval
-             pure "Evaluated \{show name} to \{show xval}"
            evalAlts (slotAsked slot) (readArgument topopts env idx x slot xval loc) xval alts
     evalTree loc (STerm _ tm) = pure (AtLeaf loc tm)
     evalTree loc Unmatched = pure (StuckWith Rigid loc)
@@ -299,11 +296,7 @@ parameters {auto c : Ref Ctxt Defs} {0 free : Scope}
     evalAlts asked loc val (alt :: _) = evalStuck asked loc val alt
 
     evalStuck : {0 args : Scope} -> {0 t : Scoped} -> AskedOf -> LocalEnv free args -> NF free -> CaseAlt' t args -> Core (Walked t free args)
-    evalStuck asked loc val alt = do
-      logC "eval.casetree.stuck" 5 $ do
-        val <- toFullNames val
-        alt <- matched alt
-        pure $ "Got stuck matching \{show val} against \{alt}"
+    evalStuck asked loc val alt =
       pure (StuckWith (rebase asked (blockerOf env val)) loc)
 
     evalFields : {0 more : Scope} -> {0 t : Scoped} -> LocalEnv free more -> Stack free ->
@@ -403,8 +396,8 @@ evalClosureWith scope defs (MkSharedClosure _ val) = evalClosureWith scope defs 
 evalClosureWith scope defs (MkMarkedClosure _ val) = evalClosureWith scope defs val
 
 applyScopeWith scope defs (Evaluating o ev env locs sc stk) arg = evalAt defs ev scope env o (ConsL arg locs) sc stk
-applyScopeWith scope defs (Applied defs' ev env sc stk) arg
-    = applyAt defs' ev scope env !(applyScopeWith scope defs sc arg) stk
+applyScopeWith scope defs (Applied ev env sc stk) arg
+    = applyAt defs ev scope env !(applyScopeWith scope defs sc arg) stk
 applyScopeWith scope defs (Sharing val sc) arg = applyScopeWith scope defs sc (MkSharedClosure arg val)
 
 ------------------------------------------------------------------------------

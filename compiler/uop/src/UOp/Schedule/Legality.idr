@@ -147,13 +147,13 @@ natLtOrGt (S a) (S b) neq = case natLtOrGt a b (\eq => neq (cong S eq)) of
 0 sliceStepEq : (k, w : Nat) -> k * w + w = S k * w
 sliceStepEq k w = plusCommutative (k * w) w
 
-0 finNatInj : (a, b : Fin n) -> finToNat a = finToNat b -> a = b
+0 finNatInj : {0 len : Nat} -> (a, b : Fin len) -> finToNat a = finToNat b -> a = b
 finNatInj FZ     FZ     _  = Refl
 finNatInj (FS x) (FS y) eq = cong FS (finNatInj x y (cong pred eq))
 finNatInj FZ     (FS _) eq = absurd eq
 finNatInj (FS _) FZ     eq = absurd eq
 
-0 finLtBound : (x : Fin n) -> LTE (S (finToNat x)) n
+0 finLtBound : {0 len : Nat} -> (x : Fin len) -> LTE (S (finToNat x)) len
 finLtBound FZ     = LTESucc LTEZero
 finLtBound (FS x) = LTESucc (finLtBound x)
 
@@ -207,8 +207,8 @@ Eq StaticBill where
         && a.clusterBlocks == b.clusterBlocks && a.bufferSlots == b.bufferSlots
         && a.grid == b.grid
 
-||| The host identifies the loaded artifact. Its observations belong to
-||| one exact profile, even when two profiles share every resource limit.
+||| The host identifies the loaded artifact. No pure public constructor
+||| exists to forge post-compile clearance facts outside a verified host.
 export
 data PostCompileFacts = NoCompilation
                       | MetalPipeline MetalTier Nat Nat Nat
@@ -216,13 +216,6 @@ data PostCompileFacts = NoCompilation
 
 export unknownPostCompile : PostCompileFacts
 unknownPostCompile = NoCompilation
-
-export metalPipeline : MetalTier -> (width, staticBytes, maxThreads : Nat) -> PostCompileFacts
-metalPipeline = MetalPipeline
-
-export ptxFunction : PtxTier -> (width, staticBytes, maxThreads, registers : Nat) ->
-                     (dynamicOptIn : CompileFact Nat) -> PostCompileFacts
-ptxFunction = PtxFunction
 
 ||| Allocate whole register granules in the busiest 32-lane warp partition.
 public export
@@ -250,30 +243,23 @@ admitStaticBill p b = do
   let lim = gpuLimits p
       g   = lim.group
       th  = b.blockX * b.blockY * b.blockZ
+      checkMax : (Nat -> Nat -> LegalErr) -> (Nat, Nat) -> Either LegalErr ()
+      checkMax err (got, cap) = when (got > cap) (Left (err got cap))
   when (b.blockX == 0 || b.blockY == 0 || b.blockZ == 0) (Left (ErrThreadsOverflow 0 g.maxThreadsPerGroup))
-  when (b.blockX > g.maxBlockX) (Left (ErrBlockDimOverflow b.blockX g.maxBlockX))
-  when (b.blockY > g.maxBlockY) (Left (ErrBlockDimOverflow b.blockY g.maxBlockY))
-  when (b.blockZ > g.maxBlockZ) (Left (ErrBlockDimOverflow b.blockZ g.maxBlockZ))
-  when (th > g.maxThreadsPerGroup) (Left (ErrThreadsOverflow th g.maxThreadsPerGroup))
+  traverse_ (checkMax ErrBlockDimOverflow) [(b.blockX, g.maxBlockX), (b.blockY, g.maxBlockY), (b.blockZ, g.maxBlockZ)]
+  checkMax ErrThreadsOverflow (th, g.maxThreadsPerGroup)
   when (b.needsWarpAlign && not (warpDivisible2D g.subgroupWidth b.blockX (b.blockY * b.blockZ)))
        (Left (ErrWarpMisaligned th g.subgroupWidth))
-  when (b.localBytesPerThread > g.maxLocalBytesPerThread)
-       (Left (ErrLocalMemOverflow b.localBytesPerThread g.maxLocalBytesPerThread))
-  when (b.bufferSlots > g.maxBufferSlots)
-       (Left (ErrBufferSlotsOverflow b.bufferSlots g.maxBufferSlots))
-  when (b.namedBarriers > g.maxNamedBarriers)
-       (Left (ErrBarriersOverflow b.namedBarriers g.maxNamedBarriers))
+  checkMax ErrLocalMemOverflow (b.localBytesPerThread, g.maxLocalBytesPerThread)
+  checkMax ErrBufferSlotsOverflow (b.bufferSlots, g.maxBufferSlots)
+  checkMax ErrBarriersOverflow (b.namedBarriers, g.maxNamedBarriers)
   when (b.clusterBlocks == 0 || b.clusterBlocks > g.maxClusterBlocks)
        (Left (ErrClusterUnsupported b.clusterBlocks g.maxClusterBlocks))
   case lim.shared of
-    MetalTgLim maxTg _ =>
-      when (b.staticSharedBytes + b.dynamicSharedBytes > maxTg)
-           (Left (ErrSharedOverflow (b.staticSharedBytes + b.dynamicSharedBytes) maxTg))
+    MetalTgLim maxTg _ => checkMax ErrSharedOverflow (b.staticSharedBytes + b.dynamicSharedBytes, maxTg)
     PtxSharedLim _ maxOptIn maxStatic _ _ => do
-      when (b.staticSharedBytes > maxStatic)
-           (Left (ErrSharedOverflow b.staticSharedBytes maxStatic))
-      let tot = b.staticSharedBytes + b.dynamicSharedBytes
-      when (tot > maxOptIn) (Left (ErrSharedOverflow tot maxOptIn))
+      checkMax ErrSharedOverflow (b.staticSharedBytes, maxStatic)
+      checkMax ErrSharedOverflow (b.staticSharedBytes + b.dynamicSharedBytes, maxOptIn)
   case (lim.tmem, b.tmemCols) of
     (_, Z) => Right ()
     (Nothing, _) => Left ErrTmemUnsupported
@@ -283,15 +269,11 @@ admitStaticBill p b = do
     Nothing => Right ()
     Just (gx, gy, gz) => do
       let gl = lim.grid
-      when (gx > gl.maxGridX) (Left (ErrGridLimitOverflow gx gl.maxGridX))
-      when (gy > gl.maxGridY) (Left (ErrGridLimitOverflow gy gl.maxGridY))
-      when (gz > gl.maxGridZ) (Left (ErrGridLimitOverflow gz gl.maxGridZ))
+      when (gx == 0 || gy == 0 || gz == 0) (Left ErrUnboundGrid)
+      traverse_ (checkMax ErrGridLimitOverflow) [(gx, gl.maxGridX), (gy, gl.maxGridY), (gz, gl.maxGridZ)]
       case gl.maxGlobalCoord32 of
         Nothing => Right ()
-        Just cap => do
-          when (gx * b.blockX > cap) (Left (ErrGridLimitOverflow (gx * b.blockX) cap))
-          when (gy * b.blockY > cap) (Left (ErrGridLimitOverflow (gy * b.blockY) cap))
-          when (gz * b.blockZ > cap) (Left (ErrGridLimitOverflow (gz * b.blockZ) cap))
+        Just cap => traverse_ (checkMax ErrGridLimitOverflow) [(gx * b.blockX, cap), (gy * b.blockY, cap), (gz * b.blockZ, cap)]
   Right (MkStaticAdmitted p b)
 
 ||| A static bill without a nonempty bound grid is never a submission.
@@ -326,23 +308,6 @@ clearForLaunch p (MkStaticAdmitted _ b) f = do
       -- The admitted bill already bounds both static and combined storage.
       when (fixed > b.staticSharedBytes) (Left (ErrSharedOverflow fixed b.staticSharedBytes))
 
-||| Resource upper bound for a cleared PTX block, never measured occupancy.
-export
-deriveSmOccupancy : (p : GpuProfileId) -> StaticBill -> PostCompileFacts -> CompileFact Nat
-deriveSmOccupancy p b f@(PtxFunction _ w fixed _ regs _) =
-  let Right adm = admitStaticBill p b | _ => UnknownPostCompile
-      Right _ = clearForLaunch p adm f | _ => UnknownPostCompile
-      lim = gpuLimits p
-      Just sm = lim.sm | _ => UnknownPostCompile
-      PtxSharedLim cap _ _ _ _ = lim.shared | _ => UnknownPostCompile
-      warps = natCeilDiv (b.blockX * b.blockY * b.blockZ) w
-      limW = natDiv sm.maxWarpsPerSm warps
-      limR = if regs == 0 then limW else natDiv sm.regsPerSm (warps * w * regs)
-      totalBytes = fixed + b.dynamicSharedBytes
-      limS = if totalBytes == 0 then limW else natDiv cap totalBytes
-  in Known (min limW (min limR limS))
-deriveSmOccupancy _ _ _ = UnknownPostCompile
-
 -- 3. Closed Numeric Legality & Unified Contraction Schedule Checking
 
 public export
@@ -366,13 +331,16 @@ stageBytes width s =
    stagedBytes s.stageRhsSmem s.tileK s.tileN s.smemPadElems width)
 
 public export
+ringSliceBytes : GpuProfileId -> ContractionDesc -> ContractionSchedule -> Nat
+ringSliceBytes p desc s = let (a, b) = stageBytes (mmaInputBytes p desc s.tileKind) s in a + b
+
+public export
 contractionSharedBytes : GpuProfileId -> ContractionDesc -> ContractionSchedule -> Nat
 contractionSharedBytes p desc sched =
-  let (lhsB, rhsB) = stageBytes (mmaInputBytes p desc sched.tileKind) sched
-      mergeB = sched.tileM * sched.sgN * mergeStride sched.tileKind desc.form
+  let mergeB = sched.tileM * sched.sgN * mergeStride sched.tileKind desc.form
       -- One aligned mbarrier and the slot for tcgen05.alloc's result.
       control = if sched.tileKind == TileBlackwellTcgen05 then the Nat 32 else 0
-  in (lhsB + rhsB) * max 1 sched.pipelineStages + mergeB + control
+  in ringSliceBytes p desc sched * max 1 sched.pipelineStages + mergeB + control
 
 ||| Single numeric legality choke point binding all 9 dimensions.
 public export
@@ -396,8 +364,11 @@ admitContractionNumerics p desc seed sched = do
       (Left (ErrMatrixOutput sched.tileKind desc.form desc.outTy))
     case desc.form of
       FormOnlineVocabStage1 _ _ _ _ _ _ _ _ _ chunkFpc => do
+        -- S2 Form-B online merge requires explicit reassoc+approx permissions,
+        -- exact F32 accumulator & output, and sgN == 2 (checked in contractionGeometry).
         unless f32 (Left (ErrMatrixOutput sched.tileKind desc.form desc.outTy))
         when (not (chunkFpc.allowReassoc && chunkFpc.allowApproxMath)) (Left ErrFpContractRequired)
+        when (sched.sgN /= 2) (Left (ErrContractionGeometry sched.tileKind sched.threadsX sched.threadsY))
       _ => Right ()
   Right nc
 
@@ -422,12 +393,15 @@ contractionGeometry p s =
             && divides lim.mmaK s.tileK
       metal = mma && not staged && not s.useXorSwizzle &&
               s.pipelineStages == 1 && s.smemPadElems == 0 && s.tmemCols == 0
+      ampere = mma && s.stageLhsSmem && s.stageRhsSmem && s.useXorSwizzle &&
+               s.smemPadElems == 0 && s.tileK == 32 && s.pipelineStages >= 2 &&
+               elem s.sgN [1, 2, 4, 8]
   in case (p, s.tileKind) of
        (_, TileScalarExact) => not staged && s.threadsX == s.tileN && s.threadsY == s.tileM
        (ProfMetal _, TileSimdgroupMma) => metal
-       (ProfMetal (MetalFamily _), TileMetal4Coop) => metal &&
-         elem (s.tileM, s.tileN, s.threadsX) [(32,32,128), (64,64,128), (64,128,256), (128,128,256)]
-       (ProfPtx PtxSm86, TileAmpereMma) => mma
+       (ProfMetal (MetalFamily _), TileMetal4Coop) =>
+         metal && s.threadsX <= lim.group.maxThreadsPerGroup && divides 32 s.tileM && divides 32 s.tileN
+       (ProfPtx PtxSm86, TileAmpereMma) => ampere
        (ProfPtx (PtxBlackwell _), TileBlackwellTcgen05) => mma && s.tileM == 128 && s.tileN == 64 &&
          s.tileK == 16 && s.threadsX == 128 && s.tmemCols == 64 && s.stageLhsSmem &&
          s.stageRhsSmem && not s.useXorSwizzle && s.smemPadElems == 0 && s.pipelineStages == 1
@@ -443,24 +417,65 @@ contractionStaticBill p desc s =
   in MkStaticBill 0 s.threadsX s.threadsY 1 (isMmaTileKind s.tileKind || s.threadsX * s.threadsY >= 32)
                   stSh dynSh s.tmemCols 0 cl 3 Nothing
 
+||| Erased witness tying multi-stage schedules (`pipelineStages >= 2`) to a
+||| valid non-aliasing RingLayout within the target's shared-memory ceiling.
 public export
-record ValidContractionSchedule (0 p : GpuProfileId) (0 desc : ContractionDesc) where
-  constructor MkValidContractionSchedule
-  sched        : ContractionSchedule
-  numeric      : NumericContract
-  0 seedBits   : Bits32
-  0 arithmetic : admitContractionNumerics p desc seedBits sched = Right numeric
-  bill         : StaticBill
-  0 billed     : bill = contractionStaticBill p desc sched
-  admitted     : StaticAdmitted p bill
-  0 geometry   : contractionGeometry p sched = True
-  0 staging    : sched.sharedBytes = contractionSharedBytes p desc sched
+data RingWitness : (multi : Bool) -> GpuProfileId -> ContractionDesc -> ContractionSchedule -> Type where
+  SingleStage : RingWitness False p desc s
+  MultiStage  : (0 l : RingLayout) ->
+                (0 stEq : l.stages = s.pipelineStages) ->
+                (0 slEq : l.sliceBytes = ringSliceBytes p desc s) ->
+                (0 mxEq : l.maxSharedBytes = maxBlockSharedOf (gpuLimits p).shared) ->
+                RingWitness True p desc s
 
-||| Check a concrete GPU contraction schedule without mutating or forging
-||| `sharedBytes`. Use `withExactSharedBytes` to compute exact staging bytes cleanly.
+-- Sealed: ONLY checkContractionSchedule can construct ValidContractionSchedule.
+export
+data ValidContractionSchedule : (0 p : GpuProfileId) -> (0 desc : ContractionDesc) -> Type where
+  MkValidContractionSchedule :
+    (sched        : ContractionSchedule) ->
+    (numeric      : NumericContract) ->
+    (0 seedBits   : Bits32) ->
+    (0 arithmetic : admitContractionNumerics p desc seedBits sched = Right numeric) ->
+    (bill         : StaticBill) ->
+    (0 billed     : bill = contractionStaticBill p desc sched) ->
+    (admitted     : StaticAdmitted p bill) ->
+    (0 geometry   : contractionGeometry p sched = True) ->
+    (0 staging    : sched.sharedBytes = contractionSharedBytes p desc sched) ->
+    (0 ring       : RingWitness (sched.pipelineStages >= 2) p desc sched) ->
+    ValidContractionSchedule p desc
+
+public export (.sched) : ValidContractionSchedule p desc -> ContractionSchedule
+(.sched) (MkValidContractionSchedule s _ _ _ _ _ _ _ _ _) = s
+public export (.numeric) : ValidContractionSchedule p desc -> NumericContract
+(.numeric) (MkValidContractionSchedule _ n _ _ _ _ _ _ _ _) = n
+public export (.bill) : ValidContractionSchedule p desc -> StaticBill
+(.bill) (MkValidContractionSchedule _ _ _ _ b _ _ _ _ _) = b
+public export (.admitted) : (v : ValidContractionSchedule p desc) -> StaticAdmitted p v.bill
+(.admitted) (MkValidContractionSchedule _ _ _ _ _ _ a _ _ _) = a
+public export 0 (.ring) : (v : ValidContractionSchedule p desc) -> RingWitness (v.sched.pipelineStages >= 2) p desc v.sched
+(.ring) (MkValidContractionSchedule _ _ _ _ _ _ _ _ _ r) = r
+
+||| Compute exact staging bytes cleanly without forging.
 public export
 withExactSharedBytes : GpuProfileId -> ContractionDesc -> ContractionSchedule -> ContractionSchedule
 withExactSharedBytes p desc s = { sharedBytes := contractionSharedBytes p desc s } s
+
+buildRingWitness : (p : GpuProfileId) -> (desc : ContractionDesc) -> (sched : ContractionSchedule) ->
+                   Either LegalErr (RingWitness (sched.pipelineStages >= 2) p desc sched)
+buildRingWitness p desc sched with (sched.pipelineStages >= 2)
+  _ | False = Right SingleStage
+  _ | True  = mkRing (ringSliceBytes p desc sched) (maxBlockSharedOf (gpuLimits p).shared) Refl Refl
+    where
+      mkRing : (sliceB, capB : Nat) ->
+               (0 slEq : sliceB = ringSliceBytes p desc sched) ->
+               (0 mxEq : capB = maxBlockSharedOf (gpuLimits p).shared) ->
+               Either LegalErr (RingWitness True p desc sched)
+      mkRing sliceB capB slEq mxEq =
+        case (decideBool (2 <= sched.pipelineStages), decideBool (1 <= sliceB), decideBool (sched.pipelineStages * sliceB <= capB)) of
+          (IsTrue p2, IsTrue p1, IsTrue pf) =>
+            Right (MultiStage (MkRingLayout sched.pipelineStages sliceB 16 capB
+                     (lteBoolSound _ _ p2) (lteBoolSound _ _ p1) (lteBoolSound _ _ pf)) Refl slEq mxEq)
+          _ => Left (ErrSharedOverflow (sched.pipelineStages * sliceB) capB)
 
 export
 checkContractionSchedule : (p : GpuProfileId) -> (desc : ContractionDesc) -> (seed : Bits32) ->
@@ -486,29 +501,31 @@ checkContractionSchedule p desc seed sched = do
     finish ok paid with (admitContractionNumerics p desc seed sched) proof actual
       _ | Left err = Left err
       _ | Right nc with (contractionStaticBill p desc sched) proof priced
-        _ | b = do
-          adm <- admitStaticBill p b
-          Right (MkValidContractionSchedule sched nc seed actual b (sym priced) adm ok paid)
+        _ | bill = do
+          adm <- admitStaticBill p bill
+          ring <- buildRingWitness p desc sched
+          Right (MkValidContractionSchedule sched nc seed actual bill (sym priced) adm ok paid ring)
 
--- CPU schedule witness (kept strictly disjoint from GPU profiles).
+-- Sealed CPU schedule witness (disjoint from GPU; bounds tm*tn + tm + tn <= cpuMaxRegs).
+export
+data ValidCpuSchedule : (0 cpu : CpuProfileId) -> (0 desc : ContractionDesc) -> Type where
+  MkValidCpuSchedule :
+    (tileM : Nat) -> (tileN : Nat) ->
+    (0 posM : LTE 1 tileM) -> (0 posN : LTE 1 tileN) ->
+    (0 regsFit : LTE (tileM * tileN + tileM + tileN) (cpuMaxRegs cpu)) ->
+    ValidCpuSchedule cpu desc
 
-public export
-record ValidCpuSchedule (0 cpu : CpuProfileId) (0 desc : ContractionDesc) where
-  constructor MkValidCpuSchedule
-  tileM : Nat
-  tileN : Nat
-  0 posM : LTE 1 tileM
-  0 posN : LTE 1 tileN
+public export (.tileM) : ValidCpuSchedule cpu desc -> Nat
+(.tileM) (MkValidCpuSchedule m _ _ _ _) = m
+public export (.tileN) : ValidCpuSchedule cpu desc -> Nat
+(.tileN) (MkValidCpuSchedule _ n _ _ _) = n
 
 export
 checkCpuSchedule : (cpu : CpuProfileId) -> (desc : ContractionDesc) -> (tm, tn : Nat) ->
                    Either LegalErr (ValidCpuSchedule cpu desc)
 checkCpuSchedule cpu desc tm tn = do
-  when (tm == 0) (Left (ErrBadTileFactor 0))
-  when (tn == 0) (Left (ErrBadTileFactor 0))
-  let regs = 2 * tm + 2
-      cap  = cpuMaxRegs cpu
-  when (regs > cap) (Left (ErrRegsOverflow regs cap))
-  let IsTrue pm = decideBool (1 <= tm) | IsFalse _ => Left (ErrBadTileFactor 0)
+  let IsTrue rf = decideBool (tm * tn + tm + tn <= cpuMaxRegs cpu)
+        | IsFalse _ => Left (ErrRegsOverflow (tm * tn + tm + tn) (cpuMaxRegs cpu))
+      IsTrue pm = decideBool (1 <= tm) | IsFalse _ => Left (ErrBadTileFactor 0)
       IsTrue pn = decideBool (1 <= tn) | IsFalse _ => Left (ErrBadTileFactor 0)
-  Right (MkValidCpuSchedule tm tn (lteBoolSound _ _ pm) (lteBoolSound _ _ pn))
+  Right (MkValidCpuSchedule tm tn (lteBoolSound _ _ pm) (lteBoolSound _ _ pn) (lteBoolSound _ _ rf))

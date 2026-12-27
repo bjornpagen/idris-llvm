@@ -7,7 +7,7 @@ license = "0BSD"
 
 sourcedir = "src"
 builddir = "build/pipeline"
-depends = base, idris-linear, idris-array, idris-concurrency, idris-llvm-checker, idris-hash
+depends = base, typecomb, idris-linear, idris-array, idris-concurrency, idris-llvm-checker, idris-hash
 opts = "--total"
 
 modules
@@ -23,7 +23,7 @@ modules
   , UOp.Pass.InlineCaf, UOp.Pass.InlineEnv
   , UOp.Pass.Demand, UOp.Pass.Inline, UOp.Pass.Transition, UOp.Pass, UOp.Pass.Sweep
   , UOp.Pass.Zone, UOp.Pass.RewritePure, UOp.Pass.Dce, UOp.Pass.Rewrite
-  , UOp.Pass.DivConst, UOp.Pass.Aegraph, UOp.Pass.StrWriter
+  , UOp.Pass.DivConst, UOp.Pass.StrWriter
   , UOp.Pass.SoAUnboxTypes, UOp.Pass.SoAUnboxPlan
   , UOp.Pass.SoAUnbox, UOp.Pass.ArraysFuse, UOp.Pass.Rangeify
   , UOp.Pass.StaticPromote, UOp.Pass.Borrow, UOp.Pass.PerceusLive

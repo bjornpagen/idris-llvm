@@ -149,10 +149,22 @@ declareType locals eopts fc tfc rig vis opts n idx env ty
          -- naturals is one by its full name, flagged once, where its type
          -- is declared, with the constructors its value is built of, named
          -- as the context names them there, where the Prelude defines them.
+         -- Require the declaring module to be loaded with Prelude enabled
+         -- and every constructor name to resolve to a real definition.
          whenJust (naturalOperationNamed n) $ \op =>
            do defs <- get Ctxt
-              built <- traverseConstructors Core.pure Core.(<*>) (resolved (gamma defs)) (writtenConstructors (operationValued op))
-              setFlag fc name (NaturalPrimitive (op ** built))
+              when (not defs.options.session.noprelude) $
+                do built <- traverseConstructors Core.pure Core.(<*>) (resolved (gamma defs)) (writtenConstructors (operationValued op))
+                   let isResolved : Name -> Bool
+                       isResolved (Resolved _) = True
+                       isResolved _ = False
+                       allResolved : {v : _} -> ValueConstructors v -> Bool
+                       allResolved (NaturalOf z s) = isResolved z && isResolved s
+                       allResolved (TruthOf f t) = isResolved f && isResolved t
+                       allResolved (OrderingOf lt eq gt) = isResolved lt && isResolved eq && isResolved gt
+                       allResolved IntegerOf = True
+                   when (allResolved built) $
+                     setFlag fc name (NaturalPrimitive (op ** built))
 
          traverse_ addToSave (keys (getMetas ty))
          addToSave n

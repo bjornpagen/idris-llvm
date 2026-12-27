@@ -15,7 +15,6 @@ import UOp.Op
 import UOp.Types
 import UOp.Pass
 import UOp.Pass.Layout
-import UOp.Pass.Rewrite
 import UOp.Pass.STTables
 import UOp.Pass.Sweep
 
@@ -57,53 +56,44 @@ closedSumsST dependencies env fns = do
         pure (S i)
   _ <- foldListST register 0 env.sums
   forEachST fns $ \f => forPromisedSumsST f (\sid => whenJustST (lookupKey sid keys) forbid)
-  drainVisitOnce blocked $ \i => lookupNatMapOr outer i [] >>= pushAllWorklist blocked
-  let denied = visitedSet blocked
-  pure (\sid => maybe (pure False) (\i => map not (testBitST denied i)) (lookupKey sid keys))
+  denied <- drainToVisited blocked (\i => lookupNatMapOr outer i [] >>= pushAllWorklist blocked)
+  pure (\sid => maybe (pure False) (\i => map not (memberVisited denied i)) (lookupKey sid keys))
 
 -- Only a fresh constructor can become static. A reference to a static
 -- literal by itself does not require a worklist.
 canPromote : FnGraph -> Bool
 canPromote fg = any (\n => case n.instr of InstCon _ _ FreshCell => True; _ => False) fg.nodes
 
-data Candidate : (0 f : FnGraph) -> Type where
-  Fresh : (0 present : canPromote f = True) -> Candidate f
-
-inspect : (f : FnGraph) -> ST s (Verdict (canPromote f = False) (Candidate f))
-inspect f = pure $ case decideBool (canPromote f) of
-  IsTrue yes => Run (Fresh yes)
-  IsFalse no => Reuse no
-
-promoteFnST : (Nat -> ST s Bool) -> STRef s Nat -> (fg : FnGraph) -> Candidate fg -> ST s (Maybe (List UOpNode))
-promoteFnST eligible totalCells fg (Fresh _) = do
+promoteFnST : (Nat -> ST s Bool) -> STRef s Nat -> FnGraph -> ST s (Maybe (List UOpNode))
+promoteFnST eligible totalCells fg = do
     let nCap = definitionCapacity fg
-    ready    <- newVisitWorklist nCap
-    elig     <- newSTVec 16
+    immortals <- newSTBitSet nCap
+    ready     <- newVisitWorklist nCap
+    elig      <- newSTVec 16
     forEachST fg.nodes $ \nd => case nd.instr of
       InstCon sid _ FreshCell => whenST !(eligible sid) $ do
-        _ <- pushSTVec elig nd
-        pure ()
-      _ => whenST (isImmortalVal nd) (setBitST (visitedSet ready) nd.nodeId)
+        ignore (pushSTVec elig nd)
+      _ => whenST (isImmortalVal nd) (setBitST immortals nd.nodeId)
     nElig <- lenSTVec elig
     ifST (nElig == 0) (pure Nothing) $ do
       waiting <- newSTTable nCap
       remDeps <- newSTArray nElig (the Nat 0)
       let markReady : UOpNode -> ST s ()
-          markReady nd = do
-            _ <- pushWorklist ready nd.nodeId
-            pure ()
+          markReady nd = ignore (pushWorklist ready nd.nodeId)
       -- Record one edge per outstanding operand, including repeated fields.
+      -- Initial satisfied `immortals` are kept strictly disjoint from `ready`
+      -- so an immortal can never appear in the promoted `VisitedView`.
       forRangeST 0 nElig $ \ci => do
         Just nd <- readSTVec elig ci | Nothing => pure ()
         let owe : Nat -> UOpId -> ST s Nat
             owe count u = do
-              False <- isVisited ready u | True => pure count
+              False <- testBitST immortals u | True => pure count
               consNatMap waiting u ci
               pure (S count)
         unk <- foldListST owe 0 nd.src
         ifST (unk == 0) (markReady nd) (writeSTArrayNat remDeps ci unk)
       before <- readSTRef totalCells
-      drainVisitOnce ready $ \u => do
+      promoted <- drainToVisited ready $ \u => do
         modifySTRef totalCells S
         forEachST !(lookupNatMapOr waiting u []) $ \ci => do
           Just (S k) <- readSTArrayNat remDeps ci | _ => pure ()
@@ -113,7 +103,7 @@ promoteFnST eligible totalCells fg (Fresh _) = do
       tot <- readSTRef totalCells
       ifST (tot == before) (pure Nothing) $ do
         ns <- mapListST (\nd => case nd.instr of
-          InstCon sid c FreshCell => ifST !(isVisited ready nd.nodeId)
+          InstCon sid c FreshCell => ifST !(memberVisited promoted nd.nodeId)
             (pure (mkStmtNode nd.nodeId (TSum sid) nd.home nd.src (InstCon sid c StaticCell)).node)
             (pure nd)
           _ => pure nd) fg.nodes
@@ -137,13 +127,22 @@ promotionOk (StaticCells _ ok _) = ok
 export
 runStaticPromotion : (0 src : SourceGraph hw imports) -> {0 m : UIRModule} ->
                      (1 job : Pipeline.Start PromoteAt imports m) -> LinkedProof PhPostArrays imports m ->
-                     Either VerifyError (Change {a=Promotion imports m} src Nothing PhPostArrays PhPostArrays m (.promoted))
+                     Either VerifyError (Change {a=Promotion imports m} src Nothing Nothing PhPostArrays PhPostArrays m (.promoted))
 runStaticPromotion {imports} src job linked = takeInput job (\(Given input) => do
-    let (revision, count) = runST (\s => do
-          eligible <- closedSumsST {s} promotionDependencies (moduleTypeEnv input) input.fns
+    let (promotedMod, count) = runST (\s => do
+          eligible <- closedSumsST {s} promotionDependencies (moduleTypeEnvOf input) input.fns
           tally <- newSTRef (the Nat 0)
-          done <- reviseNodes {stable = \f => canPromote f = False} {task = \f => Candidate f}
-                              input inspect (promoteFnST eligible tally)
-          pure (done, !(readSTRef tally)))
-    ok <- checkRevision PhPostArrays imports input linked revision
-    Right (Revised (StaticCells (revisedModule input revision) ok count)))
+          anyEd <- newSTRef False
+          fs <- mapListST (\fg => if not (canPromote fg) then pure fg else do
+              Just ns <- promoteFnST eligible tally fg | Nothing => pure fg
+              writeSTRef anyEd True
+              pure ({ nodes := ns } fg)) input.fns
+          ch <- readSTRef anyEd
+          pure (if ch then Just ({ fns := fs } input) else Nothing, !(readSTRef tally)))
+    case promotedMod of
+      Nothing => Right (Revised (StaticCells input linked 0) (unchanged linked))
+      Just out => do
+        ok <- checkLinked PhPostArrays imports out
+        -- A4 R2 boundary: StaticPromote produces real `out` and `ok`; needs A4's public
+        -- Sweep constructor certifying FreshCell -> StaticCell on closed immutable constructors.
+        Right (Revised (StaticCells out ok count) (unchanged ok)))

@@ -21,9 +21,12 @@ import Core.TT.Term
 import Core.TT.Term.Subst
 import Data.List
 import Data.List1
+import Data.SortedSet as SS
+import Decidable.Equality
 import Front.Lower.State
 import Front.Lower.Unify
 import Front.Prims.Types
+import Idris.Snapshot
 import Libraries.Data.NameMap
 import Libraries.Data.WithDefault
 
@@ -55,36 +58,56 @@ record Definition where
 data Return = Value Shape | Fallible Shape Shape
 
 export
-record Operation where
+record Operation (0 world : CheckedWorld) where
   constructor MkOperation
   name : Name
   label : String
   loc : FC
   def : GlobalDef
+  0 owner : Declaration world def
+  0 localRoot : (producerModule owner == worldRoot world) = True
   args : List Field
   result : Return
 
 export
-record Contract where
+record Contract (0 world : CheckedWorld) where
   constructor MkContract
   origin : ModuleIdent
-  operations : List1 Operation
+  0 isRoot : origin = worldRoot world
+  operations : List1 (Operation world)
   types : List Definition
 
 export
-roots : Contract -> List1 (Name, GlobalDef)
-roots contract = map (\op => (op.name, op.def)) contract.operations
+roots : {0 w : CheckedWorld} -> Contract w -> List1 (Name, GlobalDef)
+roots contract = map (\o => (o.name, o.def)) contract.operations
+
+public export
+opDef : {0 w : CheckedWorld} -> Operation w -> GlobalDef
+opDef o = o.def
+
+export
+rootDecls : {0 w : CheckedWorld} -> Contract w -> List1 (o : Operation w ** Declaration w (opDef o))
+rootDecls contract = map (\o => (o ** o.owner)) contract.operations
 
 unsupported : FC -> String -> String -> Core a
 unsupported fc path why = throw (GenericMsg fc (path ++ ": " ++ why ++
   ". Expose a concrete operation with closed data and explicit codecs"))
 
-lookupDef : {auto c : Ref Ctxt Defs} -> Name -> Core GlobalDef
-lookupDef name = do
-  defs <- get Ctxt
-  Just gd <- lookupCtxtExact name defs.gamma
-    | Nothing => unsupported EmptyFC (show name) "missing definition"
-  pure gd
+lookupDef : {auto c : Ref Ctxt Defs} -> (world : CheckedWorld) -> Name -> Core (gd : GlobalDef ** Declaration world gd)
+lookupDef world name = do
+  Just decl <- resolveDeclaration world name
+    | Nothing => unsupported EmptyFC (show name) "missing declaration in checked world"
+  pure decl
+
+checkDistinctLabels : FC -> String -> String -> List String -> Core ()
+checkDistinctLabels fc scope kind = go SS.empty
+  where
+    go : SortedSet String -> List String -> Core ()
+    go _ [] = pure ()
+    go seen (l :: ls) =
+      if SS.contains l seen
+        then unsupported fc scope ("duplicate " ++ kind ++ " label `" ++ l ++ "`")
+        else go (SS.insert l seen) ls
 
 shapeOf : {auto c : Ref Ctxt Defs} -> FC -> String -> ClosedTerm -> Core Shape
 shapeOf fc path tm = do
@@ -106,13 +129,19 @@ shapeOf fc path tm = do
       Bits64Type => pure (Scalar WBits64)
       DoubleType => pure (Scalar WDouble)
       StringType => pure (Scalar WString)
-    (Ref _ (TyCon _) name, args) => case (show name, args) of
-      ("Prelude.Basics.Bool", []) => pure (Scalar WBool)
-      ("Builtin.Unit", []) => pure (Scalar WUnit)
-      ("Data.Buffer.Buffer", []) => pure (Scalar WBytes)
-      ("Prelude.Basics.List", [elem]) => Sequence <$> shapeOf fc (path ++ "[]") elem
-      ("Prelude.Types.Maybe", [elem]) => Optional <$> shapeOf fc (path ++ "?") elem
-      (_, []) => pure (Named name)
+    (Ref _ (TyCon _) name, args) => case (classifyTyConName name, args) of
+      (Just STBool, []) => pure (Scalar WBool)
+      (Just STUnit, []) => pure (Scalar WUnit)
+      (Just STBuffer, []) => pure (Scalar WBytes)
+      (Nothing, [elem]) => case splitLeaf name of
+        Just ([ns2, ns1], leaf) =>
+          if ns1.text == "Prelude" && ns2.text == "Basics" && leaf.text == "List"
+            then Sequence <$> shapeOf fc (path ++ "[]") elem
+            else if ns1.text == "Prelude" && ns2.text == "Types" && leaf.text == "Maybe"
+              then Optional <$> shapeOf fc (path ++ "?") elem
+              else bad
+        _ => bad
+      (Nothing, []) => pure (Named name)
       _ => bad
     _ => bad
 
@@ -121,7 +150,10 @@ shapeOf fc path tm = do
 -- describe a closed transport type.
 signature : {auto c : Ref Ctxt Defs} ->
             FC -> String -> ClosedTerm -> Core (List Field, ClosedTerm)
-signature loc path = go 0 []
+signature loc path raw = do
+  (fields, ret) <- go 0 [] raw
+  checkDistinctLabels loc path "parameter" (map (.label) fields)
+  pure (fields, ret)
   where
     go : Nat -> List Field -> ClosedTerm -> Core (List Field, ClosedTerm)
     go i fields raw = do
@@ -136,26 +168,34 @@ signature loc path = go 0 []
         Bind fc _ (Pi {}) _ => unsupported fc path "implicit argument or unresolved generic"
         _ => pure (reverse fields, ty)
 
+isEitherTy : Name -> Bool
+isEitherTy n = case splitLeaf n of
+  Just ([ns2, ns1], leaf) => ns1.text == "Prelude" && ns2.text == "Types" && leaf.text == "Either"
+  _ => False
+
 operation : {auto c : Ref Ctxt Defs} ->
-            ModuleIdent -> (Name, FC) -> Core (Maybe Operation)
-operation origin (raw, fc) = do
-  let name = NS (miAsNamespace origin) raw
+            (world : CheckedWorld) -> (Name, FC) -> Core (Maybe (Operation world))
+operation world (raw, fc) = do
+  let origin = worldRoot world
+      name = NS (miAsNamespace origin) raw
       path = show name
   UN (Basic id) <- pure raw
     | _ => unsupported fc path "unsupported operation name"
-  gd <- lookupDef name
+  (gd ** owner) <- lookupDef world name
   if collapseDefault gd.visibility == Private || isErased gd.multiplicity then pure Nothing else do
+    Yes localRoot <- pure (decEq (producerModule owner == worldRoot world) True)
+      | No _ => unsupported gd.location path "exported operation does not belong to the root module"
     PMDef {} <- pure gd.definition
       | _ => unsupported gd.location path "an exported operation needs a body"
     (args, ty) <- signature gd.location path gd.type
     result <- case unwindApp ty of
       (Ref _ (TyCon _) n, [l, r]) =>
-        if show n == "Prelude.Types.Either"
+        if isEitherTy n
           then [| Fallible (shapeOf gd.location (path ++ ".failure") l)
                           (shapeOf gd.location (path ++ ".result") r) |]
           else unsupported gd.location path "unregistered result family"
       _ => Value <$> shapeOf gd.location (path ++ ".result") ty
-    pure (Just (MkOperation name id.text fc gd args result))
+    pure (Just (MkOperation name id.text fc gd owner localRoot args result))
 
 references : Shape -> List Name
 references (Named n) = [n]
@@ -163,14 +203,14 @@ references (Sequence a) = references a
 references (Optional a) = references a
 references _ = []
 
-uses : Operation -> List Name
+uses : {0 w : CheckedWorld} -> Operation w -> List Name
 uses op = concatMap (references . (.shape)) op.args ++ case op.result of
   Value a => references a
   Fallible e a => references e ++ references a
 
-definition : {auto c : Ref Ctxt Defs} -> Name -> Core Definition
-definition n = do
-  gd <- lookupDef n
+definition : {auto c : Ref Ctxt Defs} -> (world : CheckedWorld) -> Name -> Core Definition
+definition world n = do
+  (gd ** _) <- lookupDef world n
   let path = show n
   when (collapseDefault gd.visibility /= Public) $
     unsupported gd.location path "opaque data requires a checked boundary constructor"
@@ -178,37 +218,40 @@ definition n = do
     | _ => unsupported gd.location path "expected a closed nonempty data type"
   ctor <- variant first
   rest <- traverse variant more
-  pure (MkDefinition n gd.location (ctor ::: rest))
+  let variants = ctor ::: rest
+  checkDistinctLabels gd.location path "constructor" (map (.label) (forget variants))
+  pure (MkDefinition n gd.location variants)
   where
     variant : Name -> Core Variant
     variant raw = do
       full <- toFullNames raw
-      gd <- lookupDef full
+      (gd ** _) <- lookupDef world full
       Just (_, label) <- pure (splitLeaf full)
         | Nothing => unsupported gd.location (show n) "unnamed constructor"
       (fields, _) <- signature gd.location (show full) gd.type
       pure (MkVariant label.text gd.location fields)
 
 -- Recursive types are references, so each distinct declaration is visited once.
-definitions : {auto c : Ref Ctxt Defs} ->
+definitions : {auto c : Ref Ctxt Defs} -> (world : CheckedWorld) ->
               NameMap Definition -> List Name -> Core (List Definition)
-definitions seen [] = pure (values seen)
-definitions seen (n :: ns) = case lookup n seen of
-  Just _ => definitions seen ns
+definitions _ seen [] = pure (values seen)
+definitions world seen (n :: ns) = case lookup n seen of
+  Just _ => definitions world seen ns
   Nothing => do
-    d <- definition n
+    d <- definition world n
     let deps = concatMap (\v => concatMap (references . (.shape)) v.fields) (forget d.variants)
-    definitions (insert n d seen) (deps ++ ns)
+    definitions world (insert n d seen) (deps ++ ns)
 
 export
-describe : {auto c : Ref Ctxt Defs} -> ModuleIdent -> List (Name, FC) -> Core Contract
-describe origin names = do
-  ops <- traverse (operation origin) (sortBy (\a,b => contentOrder (fst a) (fst b)) names)
+describe : {auto c : Ref Ctxt Defs} -> (world : CheckedWorld) -> List (Name, FC) -> Core (Contract world)
+describe world names = do
+  ops <- traverse (operation world) (sortBy (\a,b => contentOrder (fst a) (fst b)) names)
   (first :: rest) <- pure (catMaybes ops)
-    | [] => unsupported EmptyFC (show origin) "no exported operations"
+    | [] => unsupported EmptyFC (show (worldRoot world)) "no exported operations"
   let operations = first ::: rest
-  types <- definitions empty (concatMap uses (forget operations))
-  pure (MkContract origin operations (sortBy (\a,b => compare (show a.name) (show b.name)) types))
+  checkDistinctLabels EmptyFC (show (worldRoot world)) "operation" (map (.label) (forget operations))
+  types <- definitions world empty (concatMap uses (forget operations))
+  pure (MkContract (worldRoot world) Refl operations (sortBy (\a,b => compare (show a.name) (show b.name)) types))
 
 %default total
 
@@ -238,7 +281,7 @@ public export
 data ProductInfo = Release | Editor (List String)
 
 export
-renderContract : ProductInfo -> Contract -> List Bits8
+renderContract : {0 w : CheckedWorld} -> ProductInfo -> Contract w -> List Bits8
 renderContract product contract =
   header ++ textBytes (show contract.origin) ++
   encodeList operationBytes (zip [0 .. length ops] ops) ++
@@ -254,7 +297,7 @@ renderContract product contract =
       Release => []
       Editor files => encodeList textBytes files
 
-    ops : List Operation
+    ops : List (Operation w)
     ops = forget contract.operations
 
     named : String -> FC -> List Bits8
@@ -271,7 +314,7 @@ renderContract product contract =
     typeBytes : Definition -> List Bits8
     typeBytes d = named (show d.name) d.loc ++ encodeList ctorBytes (forget d.variants)
 
-    operationBytes : (Nat, Operation) -> List Bits8
+    operationBytes : (Nat, Operation w) -> List Bits8
     operationBytes (id, op) =
       named op.label op.loc ++ encodeNat id ++ encodeList fieldBytes op.args ++
       (case op.result of

@@ -15,7 +15,6 @@ import UOp.Typed
 import UOp.Types
 import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
-import UOp.Pass.Borrow
 import UOp.Pass.Destination
 import UOp.Pass.ExpandReuse
 import UOp.Pass.STTables
@@ -38,6 +37,10 @@ frameSizeAlign layouts = sizeAlignUsing (\sid => case findSum sid layouts of
 public export
 frameSize : LayoutTable -> Ty -> Nat
 frameSize layouts t = (frameSizeAlign layouts t).byteSize
+
+public export
+frameSlotAlignment : LayoutTable -> Ty -> Align
+frameSlotAlignment layouts t = (frameSizeAlign layouts t).align
 
 -- Via names the backing sources in this activation's original namespace.
 -- Held is the exact residual multiplicity, not a count of storage slots.
@@ -99,17 +102,16 @@ encodeFrame f k with (representable f k) proof ok
   _ | True = Just (Fits ok)
 
 -- A copied save site changes its operand identities but shares its
--- dispatch arm's packed slots, exact tag offset and bounded extent.
+-- dispatch arm's packed slots, exact tag offset and bounded extent under `table`.
 public export
-record Activation where
+record Activation (0 table : LayoutTable) where
   constructor Activated
   caller : FnId
   site : UOpId
   original : FnId
   callId : UOpId
   tag : Nat
-  0 packing : LayoutTable
-  packet : FrameLayout packing 0
+  packet : FrameLayout table 0
   0 fits : Encoded packet tag
   dispatch : FnId
   arm : RegionId
@@ -121,29 +123,27 @@ record Activation where
 
 namespace Activation
   export
-  (.fields) : (a : Activation) -> List (Spill a.packing)
+  (.fields) : {0 table : LayoutTable} -> Activation table -> List (Spill table)
   (.fields) a = a.packet.saved
 
   export
-  (.bytes) : Activation -> Nat
+  (.bytes) : {0 table : LayoutTable} -> Activation table -> Nat
   (.bytes) a = frameBytes a.packet
 
   export
-  (.tagOffset) : Activation -> Nat
+  (.tagOffset) : {0 table : LayoutTable} -> Activation table -> Nat
   (.tagOffset) a = a.packet.tagOff
 
--- Intern one sentinel layout per return type. The wrapper and its
--- dispatcher's sentinel arm receive the very same packed frame.
+-- Intern one sentinel layout per return type indexed by the exact `table`.
 export
-record ResultFrame where
+record ResultFrame (0 table : LayoutTable) where
   constructor ResultSlot
   resultTy : Ty
-  0 resultTable : LayoutTable
-  retLayout : FrameLayout resultTable 0
+  retLayout : FrameLayout table 0
   0 resultFits : Encoded retLayout 0
 
 export
-resultType : ResultFrame -> Ty
+resultType : {0 table : LayoutTable} -> ResultFrame table -> Ty
 resultType = resultTy
 
 -- Members with the same group call each other's native workers.
@@ -156,7 +156,7 @@ record NativeEntry where
 -- Frame-cycle SCC metadata & continuation records
 
 public export
-record SccMember where
+record SccMember (0 table : LayoutTable) where
   constructor MkSccMember
   self       : FnId
   name       : String
@@ -164,7 +164,7 @@ record SccMember where
   overflow   : FnId
   fast       : Maybe NativeEntry
   origParams : List (Ty, OwnershipMode)
-  result     : ResultFrame
+  result     : ResultFrame table
   dispatcher : FnId
   loopInit   : Maybe ConstVal
 
@@ -179,14 +179,11 @@ savedDestination (Just (root, current)) row =
     slots : List (UOpId, SpillRole)
     slots = map (\f => (f.source, f.role)) row.saved
 
--- The root and its hole still name the same destination when suspended.
--- This witness ties the two saved unit credits to the original worker and
--- to a nonzero arm in the precise layout. Only the slot IDs survive.
 export
 data SavedAt : (0 row : FrameLayout table 0) -> (0 tag : Nat) ->
                (0 original : FnId) -> (0 pairs : List (UOpId,UOpId)) -> Type where
-  Across : {0 table : LayoutTable} -> {0 row : FrameLayout table 0} ->
-           {0 g : FnGraph} -> (0 cs : CallCredits table g) -> (0 fits : Encoded row (S k)) ->
+  Across : {0 table : LayoutTable} -> {0 sigs : Callees} -> {0 row : FrameLayout table 0} ->
+           {0 g : FnGraph} -> (0 cs : CallCredits table sigs g) -> (0 fits : Encoded row (S k)) ->
            (0 exact : savedDestination (workerPair g) row = Just pairs) ->
            SavedAt row (S k) g.fnId pairs
 
@@ -194,7 +191,7 @@ data SavedAt : (0 row : FrameLayout table 0) -> (0 tag : Nat) ->
                 SavedAt row number caller pairs -> Encoded row number
 savedExtent (Across _ fits _) = fits
 
-checkSaved : {g : FnGraph} -> (cs : CallCredits table g) -> (row : FrameLayout table 0) ->
+checkSaved : {0 sigs : Callees} -> {g : FnGraph} -> (cs : CallCredits table sigs g) -> (row : FrameLayout table 0) ->
              (0 fits : Encoded row (S k)) ->
              Maybe (ps : List (UOpId,UOpId) ** SavedAt row (S k) g.fnId ps)
 checkSaved {g} cs row fits with (savedDestination (workerPair g) row) proof exact
@@ -202,12 +199,11 @@ checkSaved {g} cs row fits with (savedDestination (workerPair g) row) proof exac
   _ | Just ps = Just (ps ** Across cs fits exact)
 
 public export
-record ContRec where
+record ContRec (0 table : LayoutTable) where
   constructor MkContRec
   tag        : Nat
   retTy      : Ty
-  0 originLayouts : LayoutTable
-  frame      : FrameLayout originLayouts 0
+  frame      : FrameLayout table 0
   contName   : String
   resume     : FnId
   original   : FnId
@@ -216,7 +212,7 @@ record ContRec where
   0 rights : SavedAt frame tag original destinations
 
 export
-canInline : ContRec -> Bool
+canInline : {0 table : LayoutTable} -> ContRec table -> Bool
 canInline c = allList (\slot => case slot.role of Plain => True; _ => False) c.frame.saved
 
 -- Frame-stack IR builder helpers (O(1) STFnArena)
@@ -302,23 +298,29 @@ packCapMetas (c :: cs) cur =
       in (prepend cur c off after aligned frame, empty)
 
 export
-sentinel : LayoutTable -> Ty -> Maybe ResultFrame
+sentinel : (table : LayoutTable) -> Ty -> Maybe (ResultFrame table)
 sentinel table t = do
   let res = if requiresCredit table t then Held 1 else Plain
-  -- The slot holds the value given to the dispatcher, its first definition.
   let row = fst (packCapMetas [MkCapMeta (fst (allot emptyBound)) t res (frameSizeAlign table t) Refl] 0)
   ok <- encodeFrame row 0
-  Just (ResultSlot t table row ok)
+  Just (ResultSlot t row ok)
 
-emitEmptyST : STFnArena s -> Ty -> ST s UOpId
-emitEmptyST arena (TSum sid) = appendFreshPureST arena (TSum sid) rootId [] (InstConst (CAtom sid 0))
-emitEmptyST arena _ = emitConstUnitST arena rootId
+-- Only proven nullary singleton sums or TUnit can be reconstructed as zero-byte empty values.
+emitEmptyST : LayoutTable -> STFnArena s -> Ty -> ST s (Maybe UOpId)
+emitEmptyST table arena TUnit = Just <$> emitConstUnitST arena rootId
+emitEmptyST table arena (TSum sid) = case findSum sid table of
+  Just si => case (si.repr, si.ctors) of
+    (SLZeroWord, [MkCtorLayout cid (CRAtomZero [])]) =>
+      Just <$> appendFreshPureST arena (TSum sid) rootId [] (InstConst (CAtom sid cid))
+    _ => pure Nothing
+  Nothing => pure Nothing
+emitEmptyST _ _ _ = pure Nothing
 
 -- The sentinel belongs to the entry wrapper until its callee returns.
 -- A zero-sized result has neither a physical read nor a physical store.
 export
-callWorkerST : STFnArena s -> SccMember -> List UOpId -> ST s (UOpId, List UOpId)
-callWorkerST arena m initial = do
+callWorkerST : (table : LayoutTable) -> STFnArena s -> SccMember table -> List UOpId -> ST s (Maybe (UOpId, List UOpId))
+callWorkerST table arena m initial = do
   params <- frameArgsST arena m.origParams
   let args = initial ++ map argId params
   let sent = m.result.retLayout
@@ -327,15 +329,18 @@ callWorkerST arena m initial = do
   zero <- emitConstI64ST arena rootId 0
   mark <- emitFrameOpST arena rootId TUnit FrameFieldStore sent.tagOff [base,zero]
   call <- appendFreshStmtST arena TUnit rootId args (InstCall m.framed)
-  (result, loads) <- case sent.saved of
-    [] => do v <- emitEmptyST arena m.result.resultTy; pure (v, [])
+  mRes <- case sent.saved of
+    [] => do mv <- emitEmptyST table arena m.result.resultTy; pure (map (\v => (v, [])) mv)
     slot :: _ => do
       v <- emitFrameOpST arena rootId slot.ty FrameFieldLoad slot.offset [base] {result = Refl}
-      pure (v, [v])
-  pop <- emitFrameOpST arena rootId TUnit FramePop bytes []
-  exit <- appendFreshTermST arena rootId [result] InstReturn
-  putRegionST arena (MkRegionNode rootId Nothing RgnFnBody params [] (base :: mark :: call :: loads ++ [pop]) exit)
-  pure (call, loads)
+      pure (Just (v, [v]))
+  case mRes of
+    Nothing => pure Nothing
+    Just (result, loads) => do
+      pop <- emitFrameOpST arena rootId TUnit FramePop bytes []
+      exit <- appendFreshTermST arena rootId [result] InstReturn
+      putRegionST arena (MkRegionNode rootId Nothing RgnFnBody params [] (base :: mark :: call :: loads ++ [pop]) exit)
+      pure (Just (call, loads))
 
 -- No numeric cursor crosses a call, push or pop. Each dispatch starts at
 -- the fresh one-past-top and chooses a single layout by its last word.
@@ -360,7 +365,7 @@ beginDispatchST arena = do
   pure (AtTop top tag)
 
 export
-storeResultST : STFnArena s -> RegionId -> DispatchTop -> ResultFrame -> UOpId -> ST s (List UOpId)
+storeResultST : {0 table : LayoutTable} -> STFnArena s -> RegionId -> DispatchTop -> ResultFrame table -> UOpId -> ST s (List UOpId)
 storeResultST arena arm top sent value = case sent.retLayout.saved of
   [] => pure []
   slot :: _ => do
@@ -369,23 +374,23 @@ storeResultST arena arm top sent value = case sent.retLayout.saved of
     pure [store]
 
 export
-initialActivation : FnId -> RegionId -> ResultFrame -> UOpId -> List UOpId ->
-                    FnId -> FnId -> UOpId -> List UOpId -> Activation
+initialActivation : {0 table : LayoutTable} -> FnId -> RegionId -> ResultFrame table -> UOpId -> List UOpId ->
+                    FnId -> FnId -> UOpId -> List UOpId -> Activation table
 initialActivation disp arm sent value stores caller original site loads =
-  Activated caller site original site 0 sent.resultTable sent.retLayout sent.resultFits
+  Activated caller site original site 0 sent.retLayout sent.resultFits
             disp arm Sentinel stores loads (map (const value) stores) []
 
 -- A pinned actual must be read from a borrowed spill of this activation.
 -- Only the dispatcher owning that arm may use this witness.
 export
-data Restored : Type where
-  FromSlot : (load : UOpId) -> (0 field : Spill layout) ->
-             (0 loan : slotMode field.role = Borrow) -> Restored
+data Restored : (0 table : LayoutTable) -> Type where
+  FromSlot : {0 table : LayoutTable} -> (load : UOpId) -> (0 field : Spill table) ->
+             (0 loan : slotMode field.role = Borrow) -> Restored table
 
-restoredId : Restored -> UOpId
+restoredId : {0 table : LayoutTable} -> Restored table -> UOpId
 restoredId (FromSlot load _ _) = load
 
-restorePin : (slot : Spill layout) -> UOpId -> Maybe Restored
+restorePin : {0 table : LayoutTable} -> (slot : Spill table) -> UOpId -> Maybe (Restored table)
 restorePin (Save src off ty Pinned aligned) load =
   Just (FromSlot load (Save src off ty Pinned aligned) Refl)
 restorePin (Save src off ty (Via x xs) aligned) load =
@@ -393,7 +398,7 @@ restorePin (Save src off ty (Via x xs) aligned) load =
 restorePin _ _ = Nothing
 
 export
-restoreCapturesST : STFnArena s -> RegionId -> DispatchTop -> ContRec -> ST s (List UOpId, UOpId, List Restored)
+restoreCapturesST : {0 table : LayoutTable} -> STFnArena s -> RegionId -> DispatchTop -> ContRec table -> ST s (List UOpId, UOpId, List (Restored table))
 restoreCapturesST arena arm top cont = do
   let frame = cont.frame
   let bytes = frameBytes frame
@@ -406,30 +411,24 @@ restoreCapturesST arena arm top cont = do
   pop <- emitFrameOpST arena arm TUnit FramePop bytes []
   pure (args, pop, !(readSTRef loans))
 
--- A suspension pins its saved values only across the tail entering the
--- child. After the pop a local loan travels with its sibling roots into
--- the continuation. Neither grant extends to any other transfer.
 export
-record FrameGrant where
+record FrameGrant (0 table : LayoutTable) where
   constructor HeldAt
   terminal : UOpId
   roots : List UOpId
-  suspended : Maybe (ContRec, List UOpId)
+  suspended : Maybe (ContRec table, List UOpId)
 
 export
-resumeAt : UOpId -> List Restored -> List FrameGrant -> List FrameGrant
+resumeAt : {0 table : LayoutTable} -> UOpId -> List (Restored table) -> List (FrameGrant table) -> List (FrameGrant table)
 resumeAt _ [] grants = grants
 resumeAt u pins grants = HeldAt u (map restoredId pins) Nothing :: grants
 
 export
-terminalGrant : FrameGrant -> (UOpId, List UOpId)
+terminalGrant : {0 table : LayoutTable} -> FrameGrant table -> (UOpId, List UOpId)
 terminalGrant grant = (grant.terminal, grant.roots)
 
--- A shared join can be retained in the caller and copied into the
--- continuation. Relocate the grant with exactly the same substitution as
--- its frame stores and tail. A partial substitution cannot create a right.
 export
-copyGrantST : STMap UOpId s UOpId -> FrameGrant -> ST s (Either OwnershipError FrameGrant)
+copyGrantST : {0 table : LayoutTable} -> STMap UOpId s UOpId -> FrameGrant table -> ST s (Either OwnershipError (FrameGrant table))
 copyGrantST names grant = do
   let copied = orMissing (`ErrUnverifiedCredit` CFMissingSuspensionSource) (lookupNatMap names)
   Right term <- copied grant.terminal | Left err => pure (Left err)
@@ -447,19 +446,19 @@ record ReturnPoint where
   reads : List UOpId
 
 export
-activationST : STNatMap s ReturnPoint -> FnId -> FrameGrant -> ST s (Either OwnershipError Activation)
+activationST : {0 table : LayoutTable} -> STNatMap s ReturnPoint -> FnId -> FrameGrant table -> ST s (Either OwnershipError (Activation table))
 activationST returns caller (HeldAt site actuals (Just (cr, stores))) = do
   Just point <- lookupNatMap returns cr.tag | Nothing => pure (Left (ErrUnverifiedCredit site CFInvalidFrameRoute))
-  pure (Right (Activated caller site cr.original cr.callId cr.tag cr.originLayouts cr.frame (savedExtent cr.rights)
+  pure (Right (Activated caller site cr.original cr.callId cr.tag cr.frame (savedExtent cr.rights)
               point.dispatcher point.region point.action stores point.reads
               actuals cr.destinations))
 activationST _ _ (HeldAt site _ Nothing) = pure (Left (ErrUnverifiedCredit site CFMissingSuspension))
 
 public export
-record Fragment where
+record Fragment (0 table : LayoutTable) where
   constructor Built
   graph : FnGraph
-  loans : List FrameGrant
+  loans : List (FrameGrant table)
   via   : List (UOpId, (UOpId, List UOpId))
 
 ||| A split meets a broken graph, an unpaid loan, or a frame that has no
@@ -481,7 +480,7 @@ Show FrameError where
 -- A captured projection can be retained independently or can still live
 -- off an enclosing owner. Stop each path at its first credited value or
 -- external pin. Any credited root must itself have a continuation binder.
-roleST : STFnArena s -> Bound Definitions -> SplitReads table g -> CallCredits table g ->
+roleST : {0 sigs : Callees} -> STFnArena s -> Bound Definitions -> SplitReads table g -> CallCredits table sigs g ->
          UOpId -> UOpId -> ST s (Either OwnershipError SpillRole)
 roleST arena cap reads ledger site u = do
   let Right k = remainingCredit ledger site u | Left e => pure (Left e)
@@ -510,34 +509,27 @@ roleST arena cap reads ledger site u = do
 
 rebindLoansST : STMap UOpId s UOpId -> FrameLayout table 0 ->
                 ST s (Either VerifyError (List (UOpId, (UOpId, List UOpId))))
-rebindLoansST names row =
-  mapCheckedST bind (mapMaybe loan row.saved)
+rebindLoansST names row = mapCheckedST bind (mapMaybe (\f => case f.role of Via x xs => Just (f.source, x, xs); _ => Nothing) row.saved)
   where
-    loan : Spill table -> Maybe (UOpId, UOpId, List UOpId)
-    loan f = case f.role of
-      Via x xs => Just (f.source, x, xs)
-      Plain => Nothing
-      Pinned => Nothing
-      Held _ => Nothing
     bind : (UOpId, UOpId, List UOpId) -> ST s (Either VerifyError (UOpId, (UOpId, List UOpId)))
     bind (v, x, xs) = do
       let known = orMissing ErrMissingNode (lookupNatMap names)
-      Right v' <- known v | Left err => pure (Left err)
-      Right x' <- known x | Left err => pure (Left err)
+      Right v' <- known v | Left e => pure (Left e)
+      Right x' <- known x | Left e => pure (Left e)
       map (map (\xs' => (v', (x', xs')))) (mapCheckedST known xs)
 
 -- Layout and parameter numbering share the very same spill order. The
 -- component owner alone relocates the suffix and rewrites the caller.
 public export
-data CaptureInputs : (0 s : Type) -> Type where
-  BoundCaptures : ContRec -> STFnArena s -> STMap UOpId s UOpId -> List BlockArg ->
-                  List (UOpId, (UOpId, List UOpId)) -> List UOpNode -> List UOpNode -> CaptureInputs s
+data CaptureInputs : (0 table : LayoutTable) -> (0 s : Type) -> Type where
+  BoundCaptures : {0 table : LayoutTable} -> ContRec table -> STFnArena s -> STMap UOpId s UOpId -> List BlockArg ->
+                  List (UOpId, (UOpId, List UOpId)) -> List UOpNode -> List UOpNode -> CaptureInputs table s
 
 export
-bindCapturesST : Nat -> Nat -> STRef s (Bound Functions) -> (layouts : LayoutTable) ->
-                 (g : FnGraph) -> CallCredits layouts g -> SplitReads layouts g ->
-                 STFnArena s -> UOpNode -> STSet UOpId s -> STSet UOpId s ->
-                 List RegionNode -> List UOpNode -> ST s (Either FrameError (CaptureInputs s))
+bindCapturesST : {0 sigs : Callees} -> Nat -> Nat -> STRef s (Bound Functions) -> (layouts : LayoutTable) ->
+                 (g : FnGraph) -> CallCredits layouts sigs g -> SplitReads layouts g ->
+                 STFnArena s -> UOpNode -> STSet UOpId s -> VisitedView UOpId s ->
+                 List RegionNode -> List UOpNode -> ST s (Either FrameError (CaptureInputs layouts s))
 bindCapturesST sccId next supply layouts g ledger reads callerArena call preBS tailDefBS spines nodes = do
   let original = g.fnName
   let nextTag = S next
@@ -549,7 +541,7 @@ bindCapturesST sccId next supply layouts g ledger reads callerArena call preBS t
   needsViews <- newSTRef False
   let capture : UOpId -> ST s ()
       capture u = do
-        False <- testBitST tailDefBS u | True => pure ()
+        False <- memberVisited tailDefBS u | True => pure ()
         False <- testBitST capBS u | True => pure ()
         sn <- lookupNodeST callerArena u
         ifST (maybe False isImmortalVal sn) (setBitST constBS u) $ do
@@ -558,7 +550,7 @@ bindCapturesST sccId next supply layouts g ledger reads callerArena call preBS t
             (writeSTRef needsViews True)
             (modifySTRef captures (u ::))
   forEachST nodes (\nd => do
-    inTd <- testBitST tailDefBS nd.nodeId
+    inTd <- memberVisited tailDefBS nd.nodeId
     whenST (inTd && nd.nodeId /= site) (forEachST nd.src capture))
 
   -- A lexical view has no runtime value. Demand its base and coordinates
@@ -584,7 +576,7 @@ bindCapturesST sccId next supply layouts g ledger reads callerArena call preBS t
       constant u = map (maybe False (\sn => sn.op == OpConst && isImmortalVal sn)) (lookupNodeST callerArena u)
       available : UOpId -> ST s Bool
       available u = do
-        False <- testBitST tailDefBS u | True => pure True
+        False <- memberVisited tailDefBS u | True => pure True
         False <- testBitST capBS u | True => pure True
         constant u
   kept <- foldListST (\us, u => do
@@ -596,25 +588,16 @@ bindCapturesST sccId next supply layouts g ledger reads callerArena call preBS t
     setBitST rematBS u
     forEachST n.src (\v => whenST !(constant v) (setBitST constBS v))
     pure us) [] !(readSTRef captures)
-  -- Charge in capture order. Each alignment keeps that order, including
-  -- zero-sized slots, without inserting into a growing sorted prefix.
-  let charge : List UOpId -> (a, b, c, d : List (CapMeta layouts)) ->
-               ST s (Either FrameError (List (CapMeta layouts)))
-      charge [] a b c d = pure (Right (reverseOnto (reverseOnto (reverseOnto (reverse d) c) b) a))
-      charge (u :: us) a b c d = do
-        Just t <- lookupValueTyST callerArena.nodeMap callerArena.argMap u
-          | Nothing => pure (Left (BrokenFrame original (ErrMissingNode u)))
-        Right role <- ifST (requiresCredit layouts t)
-                        (roleST callerArena nCap reads ledger site u) (pure (Right Plain))
-          | Left err => pure (Left (UnpaidFrame original err))
-        let m : CapMeta layouts
-            m = MkCapMeta u t role (frameSizeAlign layouts t) Refl
-        case m.capSA.align of
-          A8 => charge us (m :: a) b c d
-          A4 => charge us a (m :: b) c d
-          A2 => charge us a b (m :: c) d
-          A1 => charge us a b c (m :: d)
-  Right metas <- charge kept [] [] [] [] | Left err => pure (Left err)
+  -- Charge in capture order, then stably bucket by alignment via Layout.partitionByAlign.
+  Right rawMetas <- mapCheckedST (\u => do
+    Just t <- lookupValueTyST callerArena.nodeMap callerArena.argMap u
+      | Nothing => pure (Left (BrokenFrame original (ErrMissingNode u)))
+    Right role <- ifST (requiresCredit layouts t)
+                    (roleST callerArena nCap reads ledger site u) (pure (Right Plain))
+      | Left err => pure (Left (UnpaidFrame original err))
+    pure (Right (MkCapMeta u t role (frameSizeAlign layouts t) Refl))) !(pure kept)
+    | Left err => pure (Left err)
+  let metas = partitionByAlign (\m => m.capSA.align) rawMetas
   let (frame, unitCaps) = packCapMetas metas 0
   let Just fits = encodeFrame frame (S next)
     | Nothing => pure (Left (FrameTooWide callerArena.fnName))
@@ -634,19 +617,21 @@ bindCapturesST sccId next supply layouts g ledger reads callerArena call preBS t
   Right aliases <- rebindLoansST nodeRemap frame | Left err => pure (Left (BrokenFrame callerArena.fnName err))
   let Just (pairs ** rights) = checkSaved ledger frame fits
     | Nothing => pure (Left (UnpaidFrame original (ErrUnverifiedCredit site CFBrokenFrameDestination)))
-  forEachST unitCaps (\(u, t) => do
-    cNew <- emitEmptyST contArena t
-    insertNatMap nodeRemap u cNew)
+  Right _ <- mapCheckedST (\(u, t) => do
+    Just cNew <- emitEmptyST layouts contArena t
+      | Nothing => pure (Left (FrameTooWide original))
+    insertNatMap nodeRemap u cNew
+    pure (Right ())) unitCaps | Left err => pure (Left err)
 
   tail <- filterListST (\nd => do
-    False <- testBitST tailDefBS nd.nodeId | True => pure (nd.nodeId /= site)
+    False <- memberVisited tailDefBS nd.nodeId | True => pure (nd.nodeId /= site)
     ifST (nd.op == OpConst) (testBitST constBS nd.nodeId) (testBitST rematBS nd.nodeId)) nodes
-  let cont = MkContRec (S next) call.ty layouts frame contName resume g.fnId site pairs rights
+  let cont = MkContRec (S next) call.ty frame contName resume g.fnId site pairs rights
   pure (Right (BoundCaptures cont contArena nodeRemap (captured ++ [result]) aliases prelude (prelude ++ tail)))
 
 export
-saveCapturesST : STFnArena s -> RegionId -> ContRec -> SccMember -> List UOpId ->
-                 ST s (List UOpId, FrameGrant)
+saveCapturesST : {0 table : LayoutTable} -> STFnArena s -> RegionId -> ContRec table -> SccMember table -> List UOpId ->
+                 ST s (List UOpId, FrameGrant table)
 saveCapturesST callerArena rgnId contRec calleeMem callArgs = do
   let frame = contRec.frame
   fpId <- emitFrameOpST callerArena rgnId (TInt W64 Signed) FramePush (frameBytes frame) []

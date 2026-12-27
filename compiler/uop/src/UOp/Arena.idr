@@ -751,7 +751,7 @@ insertBindings rn us =
         then let (here, later) = span (\(pos, _) => pos == i) ds in
              map (\(_, r) => (j, r)) here ++ shift (S i) (S j) vs rest later
         else shift i (S j) old rest ds
-      [] => map (\(_, r) => (S j + length rest, r)) ds
+      [] => let end = S j + length rest in map (\(_, r) => (end, r)) ds
 
 -- Keep the declarations at the same cuts when removing statements.
 export
@@ -1775,7 +1775,6 @@ Show ClosureErrorKind where
 public export
 data TypeCheckReason
   = TCRMultipleBodyOwners RegionId
-  | TCRInvalidMemoDelay
   | TCRInvalidArrayBuild
   | TCRInvalidArrayUpdate
   | TCRSwitchKeyOutOfRange Integer Ty
@@ -1786,56 +1785,30 @@ data TypeCheckReason
   | TCRUnprovedNonZero UOpId UOpId
   | TCRUnprovedFinite UOpId UOpId
   | TCRWrongScheduledRegion RegionId
-  | TCRInvalidBufferAccess Op (List Ty) Ty
   | TCRUnprovedRustPrefix UOpId UOpId
   | TCRMissingRustBufferLen
   | TCRNonNullaryAtom Ty Integer
-  | TCRInvalidAlu AluOp (List Ty) Ty
-  | TCRInvalidCast CastOp (List Ty) Ty
-  | TCRInvalidWhere (List Ty) Ty
-  | TCRInvalidGuard GuardKind (List Ty) Ty
-  | TCRInvalidSwitchScrutinee (List Ty)
   | TCRStaticConDynamicInput UOpId
   | TCRUnknownCtor Ty Integer
   | TCRHoleMaskOverflow Ty Integer
   | TCRConFieldMismatch Ty Integer (List Ty) (List Ty)
-  | TCRInvalidFieldProj Ty Integer (List Ty) Ty
   | TCRInvalidTag (List Ty)
   | TCRInvalidApplyTarget (List Ty)
   | TCRSharedMemoHasCaptures
-  | TCRInvalidMemoForce (List Ty) Ty
-  | TCRInvalidArrayIndex (List Ty) Ty
-  | TCRInvalidArrayView (List Ty) Ty
-  | TCRInvalidRange (List Ty)
-  | TCRInvalidReduce (List Ty) Ty
-  | TCRInvalidAlloc AllocKind (List Ty) Ty
   | TCRInvalidCafInit
-  | TCRInvalidShuffle (List Ty) Ty
   | TCRDupStrictlyLinear Ty
-  | TCRInvalidDup (List Ty)
-  | TCRInvalidDrop DropKind (List Ty)
-  | TCRInvalidReset (List Ty)
   | TCRReuseMaskOverflow Ty Integer
-  | TCRInvalidReuse Ty Integer (List Ty)
-  | TCRInvalidHoleRoot (List Ty) Ty
-  | TCRInvalidHoleField (List Ty) Ty
-  | TCRInvalidHoleFill (List Ty)
-  | TCRInvalidHoleTake (List Ty) Ty
-  | TCRInvalidFrameOp FrameKind (List Ty) Ty
   | TCRExternal ExtSymError
   | TCRReturnMismatch Ty Ty
-  | TCRReturnArity (List Ty) Ty
-  | TCRInvalidCrash CrashCause (List Ty)
   | TCRArrayViewEscapes
   | TCRUnownedRegion RegionKind RegionId
-  | TCRInvalidUpdateBuffer RegionId
   | TCRRegionArgMismatch RegionId
+  | TCRInvalidOp Op (List Ty) Ty
   | TCRMalformed Op
 
 public export
 Eq TypeCheckReason where
   TCRMultipleBodyOwners a == TCRMultipleBodyOwners b = a == b
-  TCRInvalidMemoDelay == TCRInvalidMemoDelay = True
   TCRInvalidArrayBuild == TCRInvalidArrayBuild = True
   TCRInvalidArrayUpdate == TCRInvalidArrayUpdate = True
   TCRSwitchKeyOutOfRange k1 t1 == TCRSwitchKeyOutOfRange k2 t2 = k1 == k2 && t1 == t2
@@ -1846,57 +1819,31 @@ Eq TypeCheckReason where
   TCRUnprovedNonZero d1 u1 == TCRUnprovedNonZero d2 u2 = d1 == d2 && u1 == u2
   TCRUnprovedFinite v1 u1 == TCRUnprovedFinite v2 u2 = v1 == v2 && u1 == u2
   TCRWrongScheduledRegion a == TCRWrongScheduledRegion b = a == b
-  TCRInvalidBufferAccess o1 ts1 t1 == TCRInvalidBufferAccess o2 ts2 t2 = o1 == o2 && ts1 == ts2 && t1 == t2
   TCRUnprovedRustPrefix n1 b1 == TCRUnprovedRustPrefix n2 b2 = n1 == n2 && b1 == b2
   TCRMissingRustBufferLen == TCRMissingRustBufferLen = True
   TCRNonNullaryAtom t1 c1 == TCRNonNullaryAtom t2 c2 = t1 == t2 && c1 == c2
-  TCRInvalidAlu o1 ts1 t1 == TCRInvalidAlu o2 ts2 t2 = o1 == o2 && ts1 == ts2 && t1 == t2
-  TCRInvalidCast o1 ts1 t1 == TCRInvalidCast o2 ts2 t2 = o1 == o2 && ts1 == ts2 && t1 == t2
-  TCRInvalidWhere ts1 t1 == TCRInvalidWhere ts2 t2 = ts1 == ts2 && t1 == t2
-  TCRInvalidGuard g1 ts1 t1 == TCRInvalidGuard g2 ts2 t2 = g1 == g2 && ts1 == ts2 && t1 == t2
-  TCRInvalidSwitchScrutinee a == TCRInvalidSwitchScrutinee b = a == b
   TCRStaticConDynamicInput a == TCRStaticConDynamicInput b = a == b
   TCRUnknownCtor t1 c1 == TCRUnknownCtor t2 c2 = t1 == t2 && c1 == c2
   TCRHoleMaskOverflow t1 c1 == TCRHoleMaskOverflow t2 c2 = t1 == t2 && c1 == c2
   TCRConFieldMismatch t1 c1 e1 g1 == TCRConFieldMismatch t2 c2 e2 g2 = t1 == t2 && c1 == c2 && e1 == e2 && g1 == g2
-  TCRInvalidFieldProj t1 c1 ts1 r1 == TCRInvalidFieldProj t2 c2 ts2 r2 = t1 == t2 && c1 == c2 && ts1 == ts2 && r1 == r2
   TCRInvalidTag a == TCRInvalidTag b = a == b
   TCRInvalidApplyTarget a == TCRInvalidApplyTarget b = a == b
   TCRSharedMemoHasCaptures == TCRSharedMemoHasCaptures = True
-  TCRInvalidMemoForce ts1 t1 == TCRInvalidMemoForce ts2 t2 = ts1 == ts2 && t1 == t2
-  TCRInvalidArrayIndex ts1 t1 == TCRInvalidArrayIndex ts2 t2 = ts1 == ts2 && t1 == t2
-  TCRInvalidArrayView ts1 t1 == TCRInvalidArrayView ts2 t2 = ts1 == ts2 && t1 == t2
-  TCRInvalidRange a == TCRInvalidRange b = a == b
-  TCRInvalidReduce ts1 t1 == TCRInvalidReduce ts2 t2 = ts1 == ts2 && t1 == t2
-  TCRInvalidAlloc k1 ts1 t1 == TCRInvalidAlloc k2 ts2 t2 = k1 == k2 && ts1 == ts2 && t1 == t2
   TCRInvalidCafInit == TCRInvalidCafInit = True
-  TCRInvalidShuffle ts1 t1 == TCRInvalidShuffle ts2 t2 = ts1 == ts2 && t1 == t2
   TCRDupStrictlyLinear a == TCRDupStrictlyLinear b = a == b
-  TCRInvalidDup a == TCRInvalidDup b = a == b
-  TCRInvalidDrop k1 ts1 == TCRInvalidDrop k2 ts2 = k1 == k2 && ts1 == ts2
-  TCRInvalidReset a == TCRInvalidReset b = a == b
   TCRReuseMaskOverflow t1 c1 == TCRReuseMaskOverflow t2 c2 = t1 == t2 && c1 == c2
-  TCRInvalidReuse t1 c1 ts1 == TCRInvalidReuse t2 c2 ts2 = t1 == t2 && c1 == c2 && ts1 == ts2
-  TCRInvalidHoleRoot ts1 t1 == TCRInvalidHoleRoot ts2 t2 = ts1 == ts2 && t1 == t2
-  TCRInvalidHoleField ts1 t1 == TCRInvalidHoleField ts2 t2 = ts1 == ts2 && t1 == t2
-  TCRInvalidHoleFill a == TCRInvalidHoleFill b = a == b
-  TCRInvalidHoleTake ts1 t1 == TCRInvalidHoleTake ts2 t2 = ts1 == ts2 && t1 == t2
-  TCRInvalidFrameOp k1 ts1 t1 == TCRInvalidFrameOp k2 ts2 t2 = k1 == k2 && ts1 == ts2 && t1 == t2
   TCRExternal a == TCRExternal b = a == b
   TCRReturnMismatch a1 b1 == TCRReturnMismatch a2 b2 = a1 == a2 && b1 == b2
-  TCRReturnArity ts1 t1 == TCRReturnArity ts2 t2 = ts1 == ts2 && t1 == t2
-  TCRInvalidCrash c1 ts1 == TCRInvalidCrash c2 ts2 = c1 == c2 && ts1 == ts2
   TCRArrayViewEscapes == TCRArrayViewEscapes = True
   TCRUnownedRegion k1 r1 == TCRUnownedRegion k2 r2 = k1 == k2 && r1 == r2
-  TCRInvalidUpdateBuffer a == TCRInvalidUpdateBuffer b = a == b
   TCRRegionArgMismatch a == TCRRegionArgMismatch b = a == b
+  TCRInvalidOp o1 ts1 t1 == TCRInvalidOp o2 ts2 t2 = o1 == o2 && ts1 == ts2 && t1 == t2
   TCRMalformed a == TCRMalformed b = a == b
   _ == _ = False
 
 public export
 Show TypeCheckReason where
   show (TCRMultipleBodyOwners r) = "region body r" ++ show r ++ " has multiple owners"
-  show TCRInvalidMemoDelay = "memo needs a delayed result"
   show TCRInvalidArrayBuild = "invalid array_build result or extents"
   show TCRInvalidArrayUpdate = "invalid array_update operands or element"
   show (TCRSwitchKeyOutOfRange k t) = "switch key " ++ show k ++ " outside " ++ show t
@@ -1907,50 +1854,25 @@ Show TypeCheckReason where
   show (TCRUnprovedNonZero d u) = "divisor v" ++ show d ++ " not established nonzero at demand v" ++ show u
   show (TCRUnprovedFinite v u) = "unproved finite input v" ++ show v ++ " at demand v" ++ show u
   show (TCRWrongScheduledRegion r) = "wrong scheduled region r" ++ show r
-  show (TCRInvalidBufferAccess o ts t) = opName o ++ " cannot access " ++ show ts ++ " with result " ++ show t
   show (TCRUnprovedRustPrefix n b) = "Rust prefix v" ++ show n ++ " not established for buffer v" ++ show b
   show TCRMissingRustBufferLen = "missing Rust buffer length"
   show (TCRNonNullaryAtom t c) = "atom " ++ show t ++ "." ++ show c ++ " requires a nullary constructor"
-  show (TCRInvalidAlu o ts t) = "bad alu types for " ++ show o ++ ": " ++ show ts ++ " -> " ++ show t
-  show (TCRInvalidCast o ts t) = "bad cast " ++ show o ++ ": " ++ show ts ++ " -> " ++ show t
-  show (TCRInvalidWhere ts t) = "invalid where types: " ++ show ts ++ " -> " ++ show t
-  show (TCRInvalidGuard g ts t) = "bad guard types for " ++ show g ++ ": " ++ show ts ++ " -> " ++ show t
-  show (TCRInvalidSwitchScrutinee ts) = "invalid switch scrutinee " ++ show ts
   show (TCRStaticConDynamicInput u) = "static constructor depends on dynamic v" ++ show u
   show (TCRUnknownCtor t c) = "unknown constructor " ++ show t ++ "." ++ show c
   show (TCRHoleMaskOverflow t c) = "hole mask exceeds arity of " ++ show t ++ "." ++ show c
   show (TCRConFieldMismatch t c exp got) = "constructor " ++ show t ++ "." ++ show c ++ " expects " ++ show exp ++ ", got " ++ show got
-  show (TCRInvalidFieldProj t c ts r) = "invalid field projection on " ++ show t ++ "." ++ show c ++ ": " ++ show ts ++ " -> " ++ show r
   show (TCRInvalidTag ts) = "tag expects sum, got " ++ show ts
   show (TCRInvalidApplyTarget ts) = "apply expects closure, got " ++ show ts
   show TCRSharedMemoHasCaptures = "shared memo cannot have local captures"
-  show (TCRInvalidMemoForce ts t) = "invalid memo_force " ++ show ts ++ " -> " ++ show t
-  show (TCRInvalidArrayIndex ts t) = "invalid array_index " ++ show ts ++ " -> " ++ show t
-  show (TCRInvalidArrayView ts t) = "invalid array_view " ++ show ts ++ " -> " ++ show t
-  show (TCRInvalidRange ts) = "range expects i64 extent, got " ++ show ts
-  show (TCRInvalidReduce ts t) = "invalid reduce " ++ show ts ++ " -> " ++ show t
-  show (TCRInvalidAlloc k ts t) = "invalid allocation " ++ allocKindName k ++ " " ++ show ts ++ " -> " ++ show t
   show TCRInvalidCafInit = "caf requires a nullary constant atom initializer"
-  show (TCRInvalidShuffle ts t) = "invalid shuffle " ++ show ts ++ " -> " ++ show t
   show (TCRDupStrictlyLinear t) = "cannot dup strictly linear type " ++ show t
-  show (TCRInvalidDup ts) = "invalid dup operands " ++ show ts
-  show (TCRInvalidDrop k ts) = "invalid drop." ++ dropKindName k ++ " operands " ++ show ts
-  show (TCRInvalidReset ts) = "invalid reset operands " ++ show ts
   show (TCRReuseMaskOverflow t c) = "reuse mask exceeds arity of " ++ show t ++ "." ++ show c
-  show (TCRInvalidReuse t c ts) = "invalid reuse for " ++ show t ++ "." ++ show c ++ ": " ++ show ts
-  show (TCRInvalidHoleRoot ts t) = "invalid hole.root " ++ show ts ++ " -> " ++ show t
-  show (TCRInvalidHoleField ts t) = "invalid hole.field " ++ show ts ++ " -> " ++ show t
-  show (TCRInvalidHoleFill ts) = "invalid hole.fill " ++ show ts
-  show (TCRInvalidHoleTake ts t) = "invalid hole.take " ++ show ts ++ " -> " ++ show t
-  show (TCRInvalidFrameOp k ts t) = "invalid frame." ++ frameKindName k ++ " signature " ++ show ts ++ " -> " ++ show t
   show (TCRExternal e) = show e
   show (TCRReturnMismatch got exp) = "return type " ++ show got ++ " != region result " ++ show exp
-  show (TCRReturnArity ts exp) = "return operands " ++ show ts ++ " do not match region result " ++ show exp
-  show (TCRInvalidCrash c ts) = "invalid operand for " ++ crashCauseName c ++ ": " ++ show ts
   show TCRArrayViewEscapes = "array view escapes its backing"
   show (TCRUnownedRegion k r) = "unowned " ++ rgnKindName k ++ " region r" ++ show r
-  show (TCRInvalidUpdateBuffer r) = "update body r" ++ show r ++ " needs a typed buffer"
   show (TCRRegionArgMismatch r) = "region r" ++ show r ++ " argument signature mismatch"
+  show (TCRInvalidOp o ts t) = "invalid " ++ opName o ++ " " ++ show ts ++ " -> " ++ show t
   show (TCRMalformed o) = "malformed " ++ show o
 
 public export
@@ -2131,13 +2053,19 @@ atRank i row = get row.rankedSlots (shape row.rankedSlots)
 ClosureTable : Type
 ClosureTable = Ranked ClosSig
 
-data BodySignature = TransferTarget RegionId Nat Nat | IndexBody Nat Ty UOpId | UpdateBody UOpId | CapturedBody UOpId (List (Ty, OwnershipMode)) Ty
+data BodySignature
+  = TransferTarget RegionId Nat Nat
+  | SwitchArmTarget UOpId
+  | IndexBody Nat Ty UOpId
+  | UpdateBody UOpId
+  | CapturedBody UOpId (List (Ty, OwnershipMode)) Ty
 
 Bodies : Type
 Bodies = SM.SortedMap RegionId BodySignature
 
 bodyResult : NodeMap -> BodySignature -> Maybe Ty
 bodyResult _ (TransferTarget _ _ _) = Nothing
+bodyResult _ (SwitchArmTarget _) = Nothing
 bodyResult _ (IndexBody _ t _) = Just t
 bodyResult _ (CapturedBody _ _ t) = Just t
 bodyResult nodes (UpdateBody buf) = do
@@ -2149,6 +2077,13 @@ bindBody : UOpId -> RegionId -> BodySignature -> Bodies -> Either VerifyError Bo
 bindBody u body sig seen = case SM.lookup body seen of
   Just _ => Left (ErrTypeMismatch u (TCRMultipleBodyOwners body))
   Nothing => Right (SM.insert body sig seen)
+
+bindSwitchArm : UOpId -> Bodies -> RegionId -> Either VerifyError Bodies
+bindSwitchArm u seen body = case SM.lookup body seen of
+  Nothing => Right (SM.insert body (SwitchArmTarget u) seen)
+  Just (SwitchArmTarget owner) =>
+    if owner == u then Right seen else Left (ErrTypeMismatch u (TCRMultipleBodyOwners body))
+  Just _ => Left (ErrTypeMismatch u (TCRMultipleBodyOwners body))
 
 declarations : Bodies -> RegionNode -> Either VerifyError Bodies
 declarations seen r = go (length r.stmts) 0 0 r.decls seen
@@ -2162,12 +2097,13 @@ declarations seen r = go (length r.stmts) 0 0 r.decls seen
 
 valueBody : ClosureTable -> Bodies -> UOpNode -> Either VerifyError Bodies
 valueBody families seen nd = case nd.instr of
+  InstSwitch arms defR => foldlM (bindSwitchArm nd.nodeId) seen (defR :: map snd arms)
   InstLambda cid body => case atRank cid families of
     Nothing => Left (ErrClosureSigMismatch nd.nodeId cid ClosUndeclaredLambda)
     Just sig => bindBody nd.nodeId body (CapturedBody nd.nodeId sig.argParams sig.resTy) seen
   InstMemoDelay _ body => case nd.ty of
     TMemo t => bindBody nd.nodeId body (CapturedBody nd.nodeId [] t) seen
-    _ => Left (ErrTypeMismatch nd.nodeId TCRInvalidMemoDelay)
+    _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidOp nd.op [] nd.ty))
   InstReduce step _ body => bindBody nd.nodeId body (IndexBody 1 step.stateTy nd.nodeId) seen
   InstRange _ body => bindBody nd.nodeId body (IndexBody 1 TUnit nd.nodeId) seen
   InstArrayBuild _ body => case arrayBuildOutput nd.ty of
@@ -2178,179 +2114,30 @@ valueBody families seen nd = case nd.instr of
     _ => Left (ErrTypeMismatch nd.nodeId TCRInvalidArrayUpdate)
   _ => Right seen
 
--- Count every instruction exactly once. Only value owners can add to
--- the body table, and a nullary constant cannot start a dependency cycle.
--- This is also the complete size needed by the dense definition index.
-data Need = OwnsBody | RecipeEdges | PlainNode
-
-needs : Instruction -> Need
-needs (InstLambda _ _) = OwnsBody
-needs (InstMemoDelay _ _) = OwnsBody
-needs (InstReduce _ _ _) = OwnsBody
-needs (InstRange _ _) = OwnsBody
-needs (InstArrayBuild _ _) = OwnsBody
-needs (InstArrayUpdate _) = OwnsBody
-needs (InstAlu _) = RecipeEdges
-needs (InstCast _) = RecipeEdges
-needs InstWhere = RecipeEdges
-needs _ = PlainNode
-
--- A literal's Fits premise fixes its list of operands to []. It cannot
--- close a cycle, even when reached from several otherwise dead recipes.
 cycleRoot : UOpNode -> Bool
 cycleRoot n = floatingRecipe n && not (isNil n.src)
 
--- The executable classification has a catch-all for cheap tags. Its
--- erased justification is exhaustive, so a new tag must pay both folds.
-0 IdleBody : UOpNode -> Type
-IdleBody n = (families : ClosureTable) -> (labels : Bodies) ->
-             valueBody families labels n = Right labels
-
-0 Accounted : UOpNode -> Need -> Type
-Accounted n OwnsBody = cycleRoot n = False
-Accounted n RecipeEdges = IdleBody n
-Accounted n PlainNode = (IdleBody n, cycleRoot n = False)
-
-0 account : (n : UOpNode) -> Accounted n (needs n.instr)
-account (BindNode u t h xs i result count) = paid i result count
+buildById : (Key k, Ord k) => (n : Nat) -> (k -> VerifyError) -> List (k, a) -> Either VerifyError (ById k a)
+buildById n dupErr rows = unrestricted (LArray.withArray [<n] Nothing (fill n rows SM.empty))
   where
-    literal : (us : List UOpId) -> Z = length us -> not (isNil us) = False
-    literal [] _ = Refl
-    literal (_ :: _) Refl impossible
-
-    paid : (op : Instruction) -> (fixed : Concludes op t) -> (size : Fits op xs) ->
-           Accounted (BindNode u t h xs op fixed size) (needs op)
-    paid (InstConst _) _ arity = (\_, _ => Refl, literal xs arity)
-    paid (InstAlu _) _ _ = \_, _ => Refl
-    paid (InstCast _) _ _ = \_, _ => Refl
-    paid InstWhere _ _ = \_, _ => Refl
-    paid (InstGuard _ _ _) _ _ = (\_, _ => Refl, Refl)
-    paid (InstSwitch _ _) _ _ = (\_, _ => Refl, Refl)
-    paid (InstCon _ _ _) _ _ = (\_, _ => Refl, Refl)
-    paid (InstField _ _ _) _ _ = (\_, _ => Refl, Refl)
-    paid InstTag _ _ = (\_, _ => Refl, Refl)
-    paid (InstLambda _ _) _ _ = Refl
-    paid InstApply _ _ = (\_, _ => Refl, Refl)
-    paid (InstMemoDelay _ _) _ _ = Refl
-    paid (InstMemoForce _) _ _ = (\_, _ => Refl, Refl)
-    paid (InstArrayBuild _ _) _ _ = Refl
-    paid InstArrayIndex _ _ = (\_, _ => Refl, Refl)
-    paid (InstArrayView _) _ _ = (\_, _ => Refl, Refl)
-    paid (InstRange _ _) _ _ = Refl
-    paid (InstReduce _ _ _) _ _ = Refl
-    paid (InstSync _) _ _ = (\_, _ => Refl, Refl)
-    paid (InstAlloc _) _ _ = (\_, _ => Refl, Refl)
-    paid InstLoad _ _ = (\_, _ => Refl, Refl)
-    paid InstStore _ _ = (\_, _ => Refl, Refl)
-    paid (InstExchange _ _) _ _ = (\_, _ => Refl, Refl)
-    paid (InstArrayUpdate _) _ _ = Refl
-    paid (InstShuffle _) _ _ = (\_, _ => Refl, Refl)
-    paid InstDup _ _ = (\_, _ => Refl, Refl)
-    paid (InstDrop _) _ _ = (\_, _ => Refl, Refl)
-    paid InstIsUnique _ _ = (\_, _ => Refl, Refl)
-    paid (InstReset _) _ _ = (\_, _ => Refl, Refl)
-    paid (InstReuse _ _ _) _ _ = (\_, _ => Refl, Refl)
-    paid (InstHole _) _ _ = (\_, _ => Refl, Refl)
-    paid (InstFrameOp _ _) _ _ = (\_, _ => Refl, Refl)
-    paid (InstCall _) _ _ = (\_, _ => Refl, Refl)
-    paid (InstTailCall _) _ _ = (\_, _ => Refl, Refl)
-    paid (InstExtCall _) _ _ = (\_, _ => Refl, Refl)
-    paid InstReturn _ _ = (\_, _ => Refl, Refl)
-    paid (InstJump _) _ _ = (\_, _ => Refl, Refl)
-    paid (InstCrash _ _) _ _ = (\_, _ => Refl, Refl)
-
-data Measure = Measured Nat Nat Nat
-
-measure : Nat -> Nat -> Nat -> List UOpNode -> Measure
-measure a b c [] = Measured a b c
-measure a b c (n :: rest) = case needs n.instr of
-  OwnsBody => measure (S a) b c rest
-  RecipeEdges => measure a (S b) c rest
-  PlainNode => measure a b (S c) rest
-
-nodeCount : Measure -> Nat
-nodeCount (Measured a b c) = a + (b + c)
-
-0 measuredSize : (a,b,c : Nat) -> (xs : List UOpNode) ->
-                 nodeCount (measure a b c xs) = length xs + (a + (b + c))
-measuredSize a b c [] = Refl
-measuredSize a b c (n :: rest) with (needs n.instr)
-  _ | OwnsBody = trans (measuredSize (S a) b c rest)
-                       (sym (plusSuccRightSucc (length rest) (a + (b + c))))
-  _ | RecipeEdges =
-    rewrite measuredSize a (S b) c rest in
-    rewrite sym (plusSuccRightSucc a (b + c)) in
-    sym (plusSuccRightSucc (length rest) (a + (b + c)))
-  _ | PlainNode =
-    rewrite measuredSize a b (S c) rest in
-    rewrite sym (plusSuccRightSucc b c) in
-    rewrite sym (plusSuccRightSucc a (b + c)) in
-    sym (plusSuccRightSucc (length rest) (a + (b + c)))
-
--- Counting starts at an arbitrary prefix. A zero at the end pays
--- every omitted occurrence and implies the prefix was already empty.
-0 Quiet : (UOpNode -> Type) -> Nat -> Nat -> List UOpNode -> Type
-Quiet p lo hi xs = hi = 0 -> (lo = 0, All p xs)
-
-0 quietCons : (n : UOpNode) -> p n -> Quiet p a b xs -> Quiet p a b (n :: xs)
-quietCons n valid tail zero = let (start, rest) = tail zero in (start, valid :: rest)
-
-0 NoRoot : UOpNode -> Type
-NoRoot n = cycleRoot n = False
-
-0 savings : (a,b,c : Nat) -> (xs : List UOpNode) ->
-            measure a b c xs = Measured i j k ->
-            (Quiet IdleBody a i xs, Quiet NoRoot b j xs)
-savings a b c [] Refl = (\eq => (eq, []), \eq => (eq, []))
-savings a b c (n :: ns) counts with (needs n.instr) proof bill
-  _ | OwnsBody =
-    let (owners, roots) = savings (S a) b c ns counts in
-    (\z => absurd (fst (owners z)), quietCons n (replace {p = Accounted n} bill (account n)) roots)
-  _ | RecipeEdges =
-    let (owners, roots) = savings a (S b) c ns counts in
-    (quietCons n (replace {p = Accounted n} bill (account n)) owners, \z => absurd (fst (roots z)))
-  _ | PlainNode =
-    let (owners, roots) = savings a b (S c) ns counts
-        (idle, plain) = replace {p = Accounted n} bill (account n) in
-    (quietCons n idle owners, quietCons n plain roots)
-
-0 idleFold : (step : st -> UOpNode -> Either VerifyError st) -> (seed : st) ->
-             ((n : UOpNode) -> p n -> step seed n = Right seed) ->
-             (xs : List UOpNode) -> All p xs -> foldlM step seed xs = Right seed
-idleFold _ _ _ [] [] = Refl
-idleFold step seed neutral (x :: xs) (ok :: rest) =
-  rewrite neutral x ok in idleFold step seed neutral xs rest
-
--- The erased argument binds a skipped fold to its exact entering state.
-omit : (0 run : Either VerifyError st) -> (seed : st) -> (0 same : run = Right seed) ->
-       Either VerifyError st
-omit _ seed _ = Right seed
-
-buildNodeMap : (fg : FnGraph) -> (size : Nat) -> (0 exact : size = length fg.nodes) ->
-               Either VerifyError NodeMap
-buildNodeMap fg size _ =
-  let n = foldl (\k, r => k + length r.args) size fg.regions
-  in unrestricted (LArray.withArray [<n] Nothing (fill n fg.nodes fg.regions [] SM.empty))
-  where
-    fill : (n : Nat) -> List UOpNode -> List RegionNode -> List Definition ->
-           SM.SortedMap UOpId Definition -> (1 arr : LArray [<n] (Maybe Definition)) ->
-           !* (Either VerifyError NodeMap)
-    fill n (nd :: ns) rs [] high arr = fill n ns rs [Result nd] high arr
-    fill n [] (r :: rs) [] high arr = fill n [] rs (map (Argument r.rgnId) r.args) high arr
-    fill n [] [] [] high arr = case LArray.freeze arr of
+    fill : (n : Nat) -> List (k, a) -> SM.SortedMap k a -> (1 arr : LArray [<n] (Maybe a)) ->
+           !* (Either VerifyError (ById k a))
+    fill n [] high arr = case LArray.freeze arr of
       MkBang slots => MkBang (Right (Indexed n slots high))
-    fill n ns rs (v :: pending) high arr =
-      let k = defId v in case checkIndex n k.ordinal of
-        Just i => case LArray.exchange arr [<i] (Just v) of
-          Just _ # next => reject k next
-          Nothing # next => fill n ns rs pending high next
-        Nothing => case SM.lookup k high of
-          Just _ => reject k arr
-          Nothing => fill n ns rs pending (SM.insert k v high) arr
-      where
-        reject : UOpId -> (1 xs : LArray [<n] (Maybe Definition)) -> !* (Either VerifyError NodeMap)
-        reject k xs = case LArray.freeze xs of
-          MkBang _ => MkBang (Left (ErrDuplicateNodeId k))
+    fill n ((k, v) :: rest) high arr = case checkIndex n (slot k) of
+      Just i => case LArray.exchange arr [<i] (Just v) of
+        Just _  # next => case LArray.freeze next of MkBang _ => MkBang (Left (dupErr k))
+        Nothing # next => fill n rest high next
+      Nothing => case SM.lookup k high of
+        Just _  => case LArray.freeze arr of MkBang _ => MkBang (Left (dupErr k))
+        Nothing => fill n rest (SM.insert k v high) arr
+
+buildNodeMap : FnGraph -> Either VerifyError NodeMap
+buildNodeMap fg =
+  let resRows = map (\nd => (nd.nodeId, Result nd)) fg.nodes
+      argRows = concatMap (\r => map (\a => (a.argId, Argument r.rgnId a)) r.args) fg.regions
+      rows = resRows ++ argRows
+  in buildById (length rows) ErrDuplicateNodeId rows
 
 buildRgnMap : List RegionNode -> SM.SortedMap RegionId RegionNode -> Either VerifyError (SM.SortedMap RegionId RegionNode)
 buildRgnMap [] acc = Right acc
@@ -2370,7 +2157,7 @@ TransferRows = SM.SortedMap RegionId (Nat, List RegionId)
 export
 acyclicTransfers : FnGraph -> Bool
 acyclicTransfers fg = isJust $ do
-  Right nodes <- pure (buildNodeMap fg (length fg.nodes) Refl) | _ => Nothing
+  Right nodes <- pure (buildNodeMap fg) | _ => Nothing
   rows <- foldlM (schedule nodes) SM.empty fg.regions
   counted <- foldlM (\acc, (_, (_, out)) => foldlM incoming acc out) rows (SM.toList rows)
   let ready = mapMaybe (\(_, (n, out)) => if n == 0 then Just out else Nothing) (SM.toList counted)
@@ -2415,26 +2202,10 @@ acyclicTransfers fg = isJust $ do
 Positions : Type
 Positions = ById UOpId Nat
 
-positions : Nat -> List RegionNode -> Either VerifyError Positions
-positions n rs = unrestricted (LArray.withArray [<n] Nothing (fill n rs [] 0 SM.empty))
-  where
-    fill : (n : Nat) -> List RegionNode -> List UOpId -> Nat ->
-           SM.SortedMap UOpId Nat -> (1 arr : LArray [<n] (Maybe Nat)) ->
-           !* (Either VerifyError Positions)
-    fill n [] [] _ high arr = case LArray.freeze arr of
-      MkBang slots => MkBang (Right (Indexed n slots high))
-    fill n (r :: rs) [] _ high arr = fill n rs r.stmts 0 high arr
-    fill n rs (u :: us) i high arr = case checkIndex n u.ordinal of
-      Just k => case LArray.exchange arr [<k] (Just i) of
-        Just _ # next => reject u next
-        Nothing # next => fill n rs us (S i) high next
-      Nothing => case SM.lookup u high of
-        Just _ => reject u arr
-        Nothing => fill n rs us (S i) (SM.insert u i high) arr
-      where
-        reject : UOpId -> (1 xs : LArray [<n] (Maybe Nat)) -> !* (Either VerifyError Positions)
-        reject k xs = case LArray.freeze xs of
-          MkBang _ => MkBang (Left (ErrDuplicateEffectfulStmt k))
+positions : List RegionNode -> Either VerifyError Positions
+positions rs =
+  let rows = concatMap (\r => zip r.stmts [0 .. length r.stmts]) rs
+  in buildById (length rows) ErrDuplicateEffectfulStmt rows
 
 -- Dispatch compares mathematical values. Each key must have that same
 -- meaning after the emitter encodes it at the scrutinee's physical width.
@@ -2521,12 +2292,31 @@ public export
 graphSignature : FnGraph -> FnSig
 graphSignature fg = MkFnSig fg.fnId fg.params fg.retTy
 
+mutual
+  validFin : Ty -> Bool
+  validFin (TFin b)      = b >= 2
+  validFin (TProd ts)    = validFinList ts
+  validFin (TArray _ e)  = validFin e
+  validFin (TLArray _ e) = validFin e
+  validFin (TIORef e)    = validFin e
+  validFin (TIOArray e)  = validFin e
+  validFin (TMemo e)     = validFin e
+  validFin (THolePtr e)  = validFin e
+  validFin (TVec _ e)    = validFin e
+  validFin _             = True
+
+  validFinList : List Ty -> Bool
+  validFinList []        = True
+  validFinList (t :: ts) = validFin t && validFinList ts
+
 -- Close every declaration against the complete tables. An edge needs
 -- only one lookup even in mutually recursive storage and call families.
 declaredTy : Declarations -> Ty -> Either VerifyError ()
-declaredTy ix t = case inspectTy (Undeclared (< rankCount ix.families)) declared t () of
-  Just () => Right ()
-  Nothing => Left (ErrOpenType t)
+declaredTy ix t =
+  if not (validFin t) then Left (ErrOpenType t)
+  else case inspectTy (Undeclared (< rankCount ix.families)) declared t () of
+    Just () => Right ()
+    Nothing => Left (ErrOpenType t)
   where
     declared : Nat -> () -> Maybe ()
     declared sid _ = case atId sid ix.sumFields of
@@ -2536,28 +2326,7 @@ declaredTy ix t = case inspectTy (Undeclared (< rankCount ix.families)) declared
 -- Only the sum identifiers may be sparse. As for definitions, size
 -- the dense prefix by population and preserve all higher identifiers.
 buildSums : List (Nat, List (List Ty)) -> Either VerifyError SumFields
-buildSums sums =
-  let n = length sums
-  in unrestricted (LArray.withArray [<n] Nothing (fill n sums SM.empty))
-  where
-    fill : (n : Nat) -> List (Nat, List (List Ty)) -> SM.SortedMap Nat (Ranked (Ranked Ty)) ->
-           (1 arr : LArray [<n] (Maybe (Ranked (Ranked Ty)))) ->
-           !* (Either VerifyError SumFields)
-    fill n [] high arr = case LArray.freeze arr of
-      MkBang slots => MkBang (Right (Indexed n slots high))
-    fill n ((sid, cs) :: rest) high arr =
-      let row = ranked (map ranked cs) in case checkIndex n sid of
-        Just i => case LArray.exchange arr [<i] (Just row) of
-          Nothing # next => fill n rest high next
-          Just _ # next => reject next
-        Nothing => case SM.lookup sid high of
-          Nothing => fill n rest (SM.insert sid row high) arr
-          Just _ => reject arr
-      where
-        reject : (1 xs : LArray [<n] (Maybe (Ranked (Ranked Ty)))) ->
-                 !* (Either VerifyError SumFields)
-        reject xs = case LArray.freeze xs of
-          MkBang _ => MkBang (Left (ErrDuplicateSum sid))
+buildSums sums = buildById (length sums) ErrDuplicateSum (map (\(sid, cs) => (sid, ranked (map ranked cs))) sums)
 
 -- Each signature takes a slot of its own below the next id.
 buildSigs : Bound Functions -> List FnSig -> Either VerifyError Callees
@@ -2718,7 +2487,7 @@ checkAllReachesRoot rgnMap rgnCount root retTy nodes yields slots =
                    Nothing => Left (ErrTypeMismatch rn.term (TCRUnownedRegion rn.kind rn.rgnId))
                    Just s@(UpdateBody _) => case bodyResult nodes s of
                      Just ret => Right (InRegion rn.rgnId path rn.rgnId ret)
-                     Nothing  => Left (ErrTypeMismatch rn.term (TCRInvalidUpdateBuffer rn.rgnId))
+                     Nothing  => Left (ErrTypeMismatch rn.term (TCRUnownedRegion rn.kind rn.rgnId))
                    Just s => case bodyResult nodes s of
                      Just ret => Right (InRegion rn.rgnId path rn.rgnId ret)
                      Nothing  => Left (ErrTypeMismatch rn.term (TCRUnownedRegion rn.kind rn.rgnId))
@@ -2750,9 +2519,8 @@ export
 data Schedule : (0 g : FnGraph) -> Type where
   Scheduled : NodeMap -> SM.SortedMap RegionId RegionNode -> Positions -> Scopes -> Bodies -> Schedule g
 
-indexSchedule : ClosureTable -> (g : FnGraph) -> (summary : Measure) ->
-                (0 exact : measure 0 0 0 g.nodes = summary) -> Either VerifyError (Schedule g)
-indexSchedule families fg summary@(Measured owners _ _) exact = do
+indexSchedule : ClosureTable -> (g : FnGraph) -> Either VerifyError (Schedule g)
+indexSchedule families fg = do
   rgnMap  <- buildRgnMap fg.regions SM.empty
   -- Root region must exist with parent = Nothing and kind = RgnFnBody
   case SM.lookup fg.root rgnMap of
@@ -2761,47 +2529,13 @@ indexSchedule families fg summary@(Measured owners _ _) exact = do
       if rootRn.parent == Nothing && rootRn.kind == RgnFnBody
         then Right ()
         else Left (ErrBadRootRegion fg.root)
-  let 0 sized = trans (cong nodeCount (sym exact))
-                 (trans (measuredSize 0 0 0 fg.nodes) (plusZeroRightNeutral (length fg.nodes)))
-  nodeMap <- buildNodeMap fg (nodeCount summary) sized
+  nodeMap <- buildNodeMap fg
   labels <- foldlM declarations SM.empty fg.regions
-  yields <- case owners of
-    Z => omit (foldlM (valueBody families) labels fg.nodes) labels
-           (idleFold (valueBody families) labels (\_, inert => inert families labels)
-             fg.nodes (snd (fst (savings 0 0 0 fg.nodes exact) Refl)))
-    S _ => foldlM (valueBody families) labels fg.nodes
+  yields <- foldlM (valueBody families) labels fg.nodes
   let rgnCount = length fg.regions
-  slots <- positions nodeMap.count fg.regions
+  slots <- positions fg.regions
   scopes <- checkAllReachesRoot rgnMap rgnCount fg.root fg.retTy nodeMap yields slots fg.regions
   Right (Scheduled nodeMap rgnMap slots scopes yields)
-
--- The guard is an ordered source event. A floating integer division is
--- defined only where its divisor is known nonzero. An unchecked demand
--- is malformed IR, not a new source crash.
-data DivisorFact
-  = LiteralBits Width Integer
-  | PassedNonZero
-  | SelectedArm (List (Integer, RegionId)) RegionId RegionId
-
-nonzero : DivisorFact -> Bool
-nonzero (LiteralBits w n) = nonZeroLiteral (CBits w Unsigned n)
-nonzero PassedNonZero = True
-nonzero (SelectedArm cases def arm) = not (dispatch 0 cases def == arm)
-
--- The observation for a literal is its width-normalized bit pattern. A
--- switch observes its mathematical scrutinee through the actual dispatch.
-0 observed : Integer -> DivisorFact -> Type
-observed x (LiteralBits w n) = x = maskBits w n
-observed x PassedNonZero = Not (x = 0)
-observed x (SelectedArm cases def arm) = dispatch x cases def = arm
-
-0 excludesZero : (f : DivisorFact) -> nonzero f = True -> observed x f -> Not (x = 0)
-excludesZero (LiteralBits w n) ok eq Refl =
-  let bad : (not (maskBits w n == 0) = True) = ok
-  in absurd (replace {p = \v => not (v == the Integer 0) = True} (sym eq) bad)
-excludesZero PassedNonZero _ ok eq = ok eq
-excludesZero (SelectedArm cases def arm) ok eq Refl =
-  UOp.Switch.apart (dispatch 0 cases def).ordinal arm.ordinal ok (cong (.ordinal) eq)
 
 -- A guard establishes its own result. A literal establishes precisely
 -- those unary checks justified by its represented value.
@@ -2809,7 +2543,7 @@ public export
 establishesUnary : GuardKind -> UOpNode -> Bool
 establishesUnary needed n = case n.instr of
   InstConst c => case (needed, c) of
-    (GuardNonZero, CBits w _ v) => nonzero (LiteralBits w v)
+    (GuardNonZero, CBits w _ v) => nonZeroLiteral (CBits w Unsigned v)
     (GuardNonZero, CBig v) => v /= 0
     (GuardFinite, CF64 bits) => isFiniteF64Bits bits
     _ => False
@@ -2884,12 +2618,8 @@ applySwitchFacts (Just sc) child facts =
 
 -- Even a dead recipe must denote a finite expression. The same operand
 -- walk handles disconnected components and stops at established bindings.
-checkRecipeGraph : NodeMap -> Positions -> (inventory : List UOpNode) -> (edges : Nat) ->
-                   (0 free : Quiet NoRoot 0 edges inventory) -> Either VerifyError ()
-checkRecipeGraph nodes slots inventory edges free = case edges of
-  Z => omit (finish (foldlM root SS.empty inventory)) ()
-         (cong finish (idleFold root SS.empty inert inventory (snd (free Refl))))
-  S _ => finish (foldlM root SS.empty inventory)
+checkRecipeGraph : NodeMap -> Positions -> List UOpNode -> Either VerifyError ()
+checkRecipeGraph nodes slots inventory = finish (foldlM root SS.empty inventory)
   where
     finish : Either VerifyError (SS.SortedSet UOpId) -> Either VerifyError ()
     finish (Left err) = Left err
@@ -2903,9 +2633,6 @@ checkRecipeGraph nodes slots inventory edges free = case edges of
         foldRecipes inventory (\u => nodeAt u nodes) known ErrCyclicPureDag
                     (\nd, prior => Right (SS.insert nd.nodeId prior)) [n.nodeId] seen
       else Right seen
-
-    0 inert : (n : UOpNode) -> NoRoot n -> root SS.empty n = Right SS.empty
-    inert n plain = rewrite plain in Refl
 
 -- Each entry has independent dynamic demands. A scheduled scalar is an
 -- established value, never a recipe to re-execute at its consumer.
@@ -3026,7 +2753,7 @@ checkChild env parentR expectedKind childR =
 checkAccess : UOpNode -> List Ty -> Either VerifyError ()
 checkAccess nd tys = case viewBufferAccess nd.instr nd.ty (zip tys nd.src) of
   Just _ => Right ()
-  Nothing => Left (ErrTypeMismatch nd.nodeId (TCRInvalidBufferAccess nd.op tys nd.ty))
+  Nothing => Left (ErrTypeMismatch nd.nodeId (TCRInvalidOp nd.op tys nd.ty))
 
 -- The length must name the immutable extent of this buffer, or a guard
 -- result proved within it. A successful range check returns the offset.
@@ -3072,33 +2799,22 @@ cafIdentity fetch nd = do
 -- exactly one type per operand before this contextual decision.
 checkInstruction : Phase -> InstructionEnv -> Ty -> UOpNode -> List Ty -> Either VerifyError ()
 checkInstruction ph env returns nd tys = do
+  let bad = Left (ErrTypeMismatch nd.nodeId (TCRInvalidOp nd.op tys nd.ty))
   unless (allowedInPhase ph nd.op) (Left (ErrPhaseViolation ph nd.op nd.nodeId))
   case nd.instr of
     InstConst (CAtom sid cid) => case ctorFieldsAt env.index sid cid of
       Just (RankedBy [] _ _) => Right ()
       _ => Left (ErrTypeMismatch nd.nodeId (TCRNonNullaryAtom (TSum sid) (cast cid)))
+    InstConst (CFin b v) => unless (b >= 2 && v < b) bad
     InstConst _ => Right ()
-    InstAlu aop =>
-      if aluTypesOk aop tys nd.ty then Right ()
-      else Left (ErrTypeMismatch nd.nodeId (TCRInvalidAlu aop tys nd.ty))
-    InstCast cop =>
-      case tys of
-        [tIn] => if castTypesOk cop tIn nd.ty then Right ()
-                 else Left (ErrTypeMismatch nd.nodeId (TCRInvalidCast cop tys nd.ty))
-        _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidCast cop tys nd.ty))
-    InstWhere =>
-      case tys of
-        [TBool, t1, t2] => if t1 == t2 && nd.ty == t1 then Right ()
-                           else Left (ErrTypeMismatch nd.nodeId (TCRInvalidWhere tys nd.ty))
-        _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidWhere tys nd.ty))
-    InstGuard gk cause _ =>
-      if guardTypesOk gk cause tys nd.ty then Right ()
-      else Left (ErrTypeMismatch nd.nodeId (TCRInvalidGuard gk tys nd.ty))
+    InstAlu aop => unless (aluTypesOk aop tys nd.ty) bad
+    InstCast cop => case tys of [tIn] => unless (castTypesOk cop tIn nd.ty) bad; _ => bad
+    InstWhere => case tys of [TBool, t1, t2] => unless (t1 == t2 && nd.ty == t1) bad; _ => bad
+    InstGuard gk cause _ => unless (guardTypesOk gk cause tys nd.ty) bad
     InstSwitch arms defR => do
       case tys of
-        [st] => if isScrutTyBool st then checkSwitchKeys nd.nodeId st SS.empty arms
-                else Left (ErrTypeMismatch nd.nodeId (TCRInvalidSwitchScrutinee tys))
-        _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidSwitchScrutinee tys))
+        [st] => if isScrutTyBool st then checkSwitchKeys nd.nodeId st SS.empty arms else bad
+        _ => bad
       checkAll (\(_, ar) => checkChild env nd.home RgnSwitchArm ar) arms
       checkChild env nd.home RgnSwitchArm defR
     InstCon sid cid kind => do
@@ -3108,26 +2824,18 @@ checkInstruction ph env returns nd tys = do
           Just src => if isImmortalVal src then Right ()
             else Left (ErrTypeMismatch nd.nodeId (TCRStaticConDynamicInput u))
           Nothing => Left (ErrMissingNode u)) nd.src
-      if hmask /= 0 && not (allowedInPhase ph OpHole)
-        then Left (ErrPhaseViolation ph OpHole nd.nodeId)
-        else Right ()
+      when (hmask /= 0 && not (allowedInPhase ph OpHole)) $ Left (ErrPhaseViolation ph OpHole nd.nodeId)
       Just (RankedBy allF _ _) <- pure (ctorFieldsAt env.index sid cid)
         | Nothing => Left (ErrTypeMismatch nd.nodeId (TCRUnknownCtor (TSum sid) (cast cid)))
       Just expectedSrc <- pure (initializedTys hmask allF)
         | Nothing => Left (ErrTypeMismatch nd.nodeId (TCRHoleMaskOverflow (TSum sid) (cast cid)))
-      if tys == expectedSrc
-        then Right ()
-        else Left (ErrTypeMismatch nd.nodeId (TCRConFieldMismatch (TSum sid) (cast cid) expectedSrc tys))
+      unless (tys == expectedSrc) $
+        Left (ErrTypeMismatch nd.nodeId (TCRConFieldMismatch (TSum sid) (cast cid) expectedSrc tys))
     InstField sid cid fidx =>
       case (tys, ctorFieldsAt env.index sid cid >>= atRank fidx) of
-        ([TSum s'], Just fty) =>
-          if s' == sid && nd.ty == fty then Right ()
-          else Left (ErrTypeMismatch nd.nodeId (TCRInvalidFieldProj (TSum sid) (cast cid) tys nd.ty))
-        _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidFieldProj (TSum sid) (cast cid) tys nd.ty))
-    InstTag =>
-      case tys of
-        [TSum _] => Right ()
-        _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidTag tys))
+        ([TSum s'], Just fty) => unless (s' == sid && nd.ty == fty) bad
+        _ => bad
+    InstTag => case tys of [TSum _] => Right (); _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidTag tys))
     InstLambda _ lamR => checkChild env nd.home RgnLambda lamR
     InstApply =>
       case tys of
@@ -3139,11 +2847,7 @@ checkInstruction ph env returns nd tys = do
     InstMemoDelay caf memoR => do
       checkChild env nd.home RgnMemo memoR
       unless (memoCapturesOk caf tys) (Left (ErrTypeMismatch nd.nodeId TCRSharedMemoHasCaptures))
-    InstMemoForce _ =>
-      case tys of
-        [TMemo a] => if nd.ty == a then Right ()
-                     else Left (ErrTypeMismatch nd.nodeId (TCRInvalidMemoForce tys nd.ty))
-        _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidMemoForce tys nd.ty))
+    InstMemoForce _ => case tys of [TMemo a] => unless (nd.ty == a) bad; _ => bad
     InstArrayBuild rk bR => do
       checkChild env nd.home RgnArrayBody bR
       Just (rank, _) <- pure (arrayBuildOutput nd.ty)
@@ -3153,31 +2857,23 @@ checkInstruction ph env returns nd tys = do
     InstArrayIndex =>
       case tys of
         (TArray rk elemT :: idxs) =>
-          if length idxs == rk && all (== TInt W64 Signed) idxs && nd.ty == elemT && slotElementOk MoveSlot elemT then Right ()
-          else Left (ErrTypeMismatch nd.nodeId (TCRInvalidArrayIndex tys nd.ty))
-        _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidArrayIndex tys nd.ty))
+          unless (length idxs == rk && all (== TInt W64 Signed) idxs && nd.ty == elemT && slotElementOk MoveSlot elemT) bad
+        _ => bad
     InstArrayView outRk =>
       case (tys, nd.ty) of
         (TArray _ elemT :: rest, TArray outRk' elemT') =>
-          if outRk == outRk' && elemT == elemT' && slotElementOk MoveSlot elemT && all (== TInt W64 Signed) rest
-            then Right ()
-            else Left (ErrTypeMismatch nd.nodeId (TCRInvalidArrayView tys nd.ty))
-        _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidArrayView tys nd.ty))
+          unless (outRk == outRk' && elemT == elemT' && slotElementOk MoveSlot elemT && all (== TInt W64 Signed) rest) bad
+        _ => bad
     InstRange _ bR => do
       checkChild env nd.home RgnRangeBody bR
-      if tys == [TInt W64 Signed]
-        then Right ()
-        else Left (ErrTypeMismatch nd.nodeId (TCRInvalidRange tys))
+      unless (tys == [TInt W64 Signed]) bad
     InstReduce _ _ _ => do
-      Just red <- pure (viewReduction nd)
-        | Nothing => Left (ErrTypeMismatch nd.nodeId (TCRInvalidReduce tys nd.ty))
+      Just red <- pure (viewReduction nd) | Nothing => bad
       checkChild env nd.home RgnReduceBody red.bodyId
-      if tys == [TInt W64 Signed, red.accTy] then Right ()
-         else Left (ErrTypeMismatch nd.nodeId (TCRInvalidReduce tys nd.ty))
+      unless (tys == [TInt W64 Signed, red.accTy]) bad
     InstSync _ => Right ()
     InstAlloc kind => do
-      unless (allocTypesOk kind tys nd.ty) $
-        Left (ErrTypeMismatch nd.nodeId (TCRInvalidAlloc kind tys nd.ty))
+      unless (allocTypesOk kind tys nd.ty) bad
       unless (isJust (decidePhaseLe (allocMinPhase kind) ph)) $ Left (ErrPhaseViolation ph nd.op nd.nodeId)
       when (kind == AllocCaf) $ do
         Just (sid, cid) <- pure (cafIdentity env.resultFor nd)
@@ -3192,29 +2888,25 @@ checkInstruction ph env returns nd tys = do
       case tys of
         [TLArray 1 t, TInt W64 Signed] => unless (slotElementOk MoveSlot t) (Left (ErrTypeMismatch nd.nodeId TCRInvalidArrayUpdate))
         _ => Left (ErrTypeMismatch nd.nodeId TCRInvalidArrayUpdate)
-    InstShuffle _ =>
-      case tys of
-        [valT, TInt _ _] =>
-          if nd.ty == valT then Right () else Left (ErrTypeMismatch nd.nodeId (TCRInvalidShuffle tys nd.ty))
-        _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidShuffle tys nd.ty))
+    InstShuffle _ => case tys of [valT, TInt _ _] => unless (nd.ty == valT) bad; _ => bad
     InstDup =>
       case tys of
-        [t] => if isStrictlyLinearTy t
-                 then Left (ErrTypeMismatch nd.nodeId (TCRDupStrictlyLinear t))
-                 else Right ()
-        _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidDup tys))
-    InstDrop dk =>
-      case decideDropTyping dk tys of
-        Just _  => Right ()
-        Nothing => Left (ErrTypeMismatch nd.nodeId (TCRInvalidDrop dk tys))
-    InstIsUnique => Right ()
+        [t] => when (isStrictlyLinearTy t) $ Left (ErrTypeMismatch nd.nodeId (TCRDupStrictlyLinear t))
+        _ => bad
+    InstDrop dk => unless (isJust (decideDropTyping dk tys)) bad
+    InstIsUnique =>
+      case tys of
+        [t] => unless (isManagedTy t && not (isStrictlyLinearTy t)) bad
+        _ => bad
     InstReset mode =>
       case (mode, tys) of
         (ReleaseFields, [TSum _]) => Right ()
-        (TakeFields sid cid, TSum s :: _) =>
-          if sid == s && isJust (ctorFieldsAt env.index sid cid) then Right ()
-          else Left (ErrTypeMismatch nd.nodeId (TCRInvalidReset tys))
-        _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidReset tys))
+        (TakeFields sid cid, TSum s :: fieldTys) =>
+          case ctorFieldsAt env.index sid cid of
+            Just (RankedBy expF _ _) =>
+              unless (sid == s && length fieldTys <= length expF && all (\t => elem t expF) fieldTys) bad
+            Nothing => bad
+        _ => bad
     InstReuse sid cid plan =>
       case (tys, ctorFieldsAt env.index sid cid) of
         (TReuseTok :: fTys, Just (RankedBy expF _ _)) =>
@@ -3224,41 +2916,24 @@ checkInstruction ph env returns nd tys = do
                then Left (ErrTypeMismatch nd.nodeId (TCRReuseMaskOverflow (TSum sid) (cast cid)))
                else case initializedTys holes expF of
                  Nothing => Left (ErrTypeMismatch nd.nodeId (TCRReuseMaskOverflow (TSum sid) (cast cid)))
-                 Just expPresent =>
-                   if fTys == expPresent then Right ()
-                   else Left (ErrTypeMismatch nd.nodeId (TCRInvalidReuse (TSum sid) (cast cid) tys))
-        _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidReuse (TSum sid) (cast cid) tys))
+                 Just expPresent => unless (fTys == expPresent) bad
+        _ => bad
     InstHole HoleRoot =>
       case (tys, nd.ty) of
-        ([], THolePtr holeTy) =>
-          if slotElementOk MoveSlot holeTy then Right ()
-          else Left (ErrTypeMismatch nd.nodeId (TCRInvalidHoleRoot tys nd.ty))
-        _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidHoleRoot tys nd.ty))
+        ([], THolePtr holeTy) => unless (slotElementOk MoveSlot holeTy) bad
+        _ => bad
     InstHole (HoleField fidx) =>
       case (tys, nd.ty) of
         ([TSum sid], THolePtr holeTy) =>
           if fidx < 64 && slotElementOk MoveSlot holeTy
             then case atId sid env.index.sumFields of
-              Just ctors =>
-                if any (\fields => atRank fidx fields == Just holeTy) ctors.rankedSpine
-                  then Right ()
-                  else Left (ErrTypeMismatch nd.nodeId (TCRInvalidHoleField tys nd.ty))
+              Just ctors => unless (any (\fields => atRank fidx fields == Just holeTy) ctors.rankedSpine) bad
               Nothing => Left (ErrOpenType (TSum sid))
-            else Left (ErrTypeMismatch nd.nodeId (TCRInvalidHoleField tys nd.ty))
-        _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidHoleField tys nd.ty))
-    InstHole HoleFill =>
-      case tys of
-        [THolePtr a, v] => if a == v then Right ()
-                           else Left (ErrTypeMismatch nd.nodeId (TCRInvalidHoleFill tys))
-        _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidHoleFill tys))
-    InstHole HoleTake =>
-      case tys of
-        [THolePtr a] => if nd.ty == a then Right ()
-                        else Left (ErrTypeMismatch nd.nodeId (TCRInvalidHoleTake tys nd.ty))
-        _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidHoleTake tys nd.ty))
-    InstFrameOp fk n =>
-      unless (frameSignature fk n nd.ty tys)
-        (Left (ErrTypeMismatch nd.nodeId (TCRInvalidFrameOp fk tys nd.ty)))
+            else bad
+        _ => bad
+    InstHole HoleFill => case tys of [THolePtr a, v] => unless (a == v) bad; _ => bad
+    InstHole HoleTake => case tys of [THolePtr a] => unless (nd.ty == a) bad; _ => bad
+    InstFrameOp fk n => unless (frameSignature fk n nd.ty tys) bad
     InstCall _ => Right ()
     InstTailCall _ => Right ()
     InstExtCall target => case checkExternal env.index.externals target tys nd.ty of
@@ -3269,21 +2944,19 @@ checkInstruction ph env returns nd tys = do
     InstReturn => case (tys, returns) of
       ([], TUnit) => Right ()
       ([t], result) => unless (t == result) (Left (ErrTypeMismatch nd.nodeId (TCRReturnMismatch t result)))
-      _ => Left (ErrTypeMismatch nd.nodeId (TCRReturnArity tys returns))
+      _ => bad
     InstJump toR => do
       Just target <- pure (env.regionFor toR) | Nothing => Left (ErrMissingRegion toR)
       unless (tys == map argTy target.args) (Left (ErrJumpArgMismatch nd.home toR))
-    InstCrash cause _ => unless (crashTypesOk cause tys)
-      (Left (ErrTypeMismatch nd.nodeId (TCRInvalidCrash cause tys)))
+    InstCrash cause _ => unless (crashTypesOk cause tys) bad
 
 ||| Complete independent structural + type verifier for flat arena graphs.
 ||| Its answer is what the calls of the body still ask of other functions.
-checkMeasured : Phase -> Declarations -> (fg : FnGraph) -> (summary : Measure) ->
-                (0 exact : measure 0 0 0 fg.nodes = summary) -> Either VerifyError (List CallDemand)
-checkMeasured ph ix fg summary@(Measured _ edges _) exact = do
+checkBody : Phase -> Declarations -> FnGraph -> Either VerifyError (List CallDemand)
+checkBody ph ix fg = do
   declaredTy ix fg.retTy
-  (Scheduled nodeMap rgnMap slots scopes yields) <- indexSchedule ix.families fg summary exact
-  checkRecipeGraph nodeMap slots fg.nodes edges (snd (savings 0 0 0 fg.nodes exact))
+  (Scheduled nodeMap rgnMap slots scopes yields) <- indexSchedule ix.families fg
+  checkRecipeGraph nodeMap slots fg.nodes
   -- Check every node (phase, scheduling, types, dominance, isolation, children)
   let env = MkInstructionEnv ix (\u => nodeAt u nodeMap) (\r => SM.lookup r rgnMap)
   calls <- foldlM (\acc, n => maybe acc (:: acc) <$> checkNode nodeMap env scopes slots n) [] fg.nodes
@@ -3292,6 +2965,7 @@ checkMeasured ph ix fg summary@(Measured _ edges _) exact = do
   Just rootRn <- pure (SM.lookup fg.root rgnMap) | Nothing => Left (ErrMissingRegion fg.root)
   walkTree (S (length fg.regions)) nodeMap rgnMap scopes yields slots childrenMap rootRn emptyGuardFacts
   Right (reverse calls)
+
   where
     addParentEdge : SM.SortedMap RegionId (List RegionNode) -> RegionNode ->
                     SM.SortedMap RegionId (List RegionNode)
@@ -3356,6 +3030,9 @@ checkMeasured ph ix fg summary@(Measured _ edges _) exact = do
       case SM.lookup rn.rgnId bodies of
         Just (TransferTarget owner _ _) =>
           unless (rn.parent == Just owner && isLabelKind rn.kind) missingOwner
+        Just (SwitchArmTarget _) => do
+          unless (rn.kind == RgnSwitchArm) missingOwner
+          require []
         Just (CapturedBody u ps _) => do
           Just alloc <- pure (nodeAt u nodeMap) | Nothing => Left (ErrMissingNode u)
           captures <- operandTypes nodeMap alloc.src
@@ -3364,7 +3041,6 @@ checkMeasured ph ix fg summary@(Measured _ edges _) exact = do
         Just (UpdateBody _) => require [(scope.returns, Owned)]
         Nothing => case rn.kind of
           RgnFnBody => unless (rn.rgnId == fg.root) (Left (ErrBadRootRegion rn.rgnId))
-          RgnSwitchArm => require []
           _ => missingOwner
       childWork <- checkDemands ph ix nodeMap slots bodies scope fg.nodes rn factsIn kids
       Just tn <- pure (nodeAt rn.term nodeMap) | Nothing => Left (ErrMissingNode rn.term)
@@ -3395,9 +3071,6 @@ checkMeasured ph ix fg summary@(Measured _ edges _) exact = do
       let kids = reverse (fromMaybe [] (SM.lookup rn.rgnId childrenMap))
       childWork <- checkRegion nodeMap rgnMap scopes bodies slots rn factsIn kids
       checkAll (\(c, f) => walkTree k nodeMap rgnMap scopes bodies slots childrenMap c f) childWork
-
-checkBody : Phase -> Declarations -> FnGraph -> Either VerifyError (List CallDemand)
-checkBody ph ds fg = checkMeasured ph ds fg (measure 0 0 0 fg.nodes) Refl
 
 -- Only here does a body meet the functions the module has now.
 linkCalls : Callees -> FnGraph -> Either VerifyError (List CallDemand) -> Either VerifyError ()
@@ -3490,11 +3163,20 @@ export
 checkRevision : (ph : Phase) -> (0 imports : RustRegistry) -> (m : UIRModule) ->
                 LinkedProof ph imports m -> (r : BodyRevision keep m.fns) ->
                 Either VerifyError (LinkedProof ph imports (revisedModule m r))
-checkRevision ph imports (MkUIRModule entry next _ _ _) (MkLinkedProof ds callees declared named checks) (Revised _ pending edits)
+checkRevision ph imports (MkUIRModule entry next _ _ _) (MkLinkedProof ds callees declared named checks) (Revised bodies pending edits)
   with (firstResult (checkDefinition ph ds callees) pending) proof answer
   _ | Left err = Left err
-  _ | Right () = Right (MkLinkedProof ds callees declared (trans (sameCallees entry next edits) named)
+  _ | Right () = do
+      checkDistinctNames SS.empty bodies
+      Right (MkLinkedProof ds callees declared (trans (sameCallees entry next edits) named)
         (trans (sym (residual (checkDefinition ph ds callees) (checkDefinition ph ds callees) (\_, _, ok => ok) edits checks)) answer))
+  where
+    checkDistinctNames : SS.SortedSet String -> List FnGraph -> Either VerifyError ()
+    checkDistinctNames _ [] = Right ()
+    checkDistinctNames seen (f :: fs) =
+      if SS.contains f.fnName seen
+        then Left (ErrInFunction f.fnName (ErrDuplicateFunction f.fnId))
+        else checkDistinctNames (SS.insert f.fnName seen) fs
 
 ||| A module whose functions keep their checks from one round to the next.
 public export
@@ -3551,7 +3233,11 @@ checkLinked : (ph : Phase) -> (imports : RustRegistry) -> (m : UIRModule) ->
               Either VerifyError (LinkedProof ph imports m)
 checkLinked ph imports m with (declare ph imports m.sums m.closures) proof declared
   _ | Left err = Left err
-  _ | Right ds = linkBodies m ds declared (map fresh m.fns) (graphsOf ph ds m.fns)
+  _ | Right ds with (calleesFor m.roots m.nextFn (map graphSignature m.fns)) proof named
+    _ | Left err = Left err
+    _ | Right callees with (firstResult (checkDefinition ph ds callees) m.fns) proof answer
+      _ | Left err = Left err
+      _ | Right () = Right (MkLinkedProof ds callees declared named answer)
 
 ||| One function against declarations and signatures given by hand.
 export
@@ -3769,6 +3455,25 @@ imageEntry _ entry _ Nothing = Left (ErrAdmitVerify (ErrMissingEntryFn entry))
 imageEntry ProgramImage _ graph (Just fn) =
   if null (graph fn).params then Right fn else Left (ErrProgramEntryNeedsNoArgs (graph fn).fnName)
 imageEntry (LibraryImage _) _ _ (Just fn) = Right fn
+
+||| Admit every ordered root of an image, rejecting duplicate/missing roots and
+||| multi-root program images.
+export
+imageEntries : ImageKind -> List1 FnId -> (a -> FnGraph) -> (FnId -> Maybe a) -> Either AdmitError (List1 a)
+imageEntries ProgramImage (r ::: []) graph lookup = map (::: []) (imageEntry ProgramImage r graph (lookup r))
+imageEntries ProgramImage (_ ::: (dup :: _)) _ _ = Left (ErrAdmitVerify (ErrDuplicateFunction dup))
+imageEntries (LibraryImage _) (r ::: rs) graph lookup = do
+  first <- imageEntry (LibraryImage []) r graph (lookup r)
+  rest <- go (SS.singleton r) rs
+  Right (first ::: rest)
+  where
+    go : SS.SortedSet FnId -> List FnId -> Either AdmitError (List a)
+    go _ [] = Right []
+    go seen (fn :: more) =
+      if SS.contains fn seen then Left (ErrAdmitVerify (ErrDuplicateFunction fn))
+      else do
+        item <- imageEntry (LibraryImage []) fn graph (lookup fn)
+        map (item ::) (go (SS.insert fn seen) more)
 
 ||| Two functions with one label would become one symbol for the linker.
 export

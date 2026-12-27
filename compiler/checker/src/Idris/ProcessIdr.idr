@@ -86,7 +86,7 @@ finishHoles
            whenJust !(lookupCtxtExact (Resolved i) (gamma !(get Ctxt))) $ \def => do
              setNS (fst (splitNS (fullname def)))
              defs <- get Ctxt
-             ty <- normaliseSizeLimit defs 10 Env.empty def.type (normaliseHoles defs Env.empty def.type)
+             ty <- normaliseHoles defs Env.empty def.type
              ignore $ addDef (Resolved i) ({ type := ty } def)
          setNS ns
 
@@ -243,8 +243,21 @@ readAsMain mainIdent source
          -- at the REPL. Read for the session, it records no import: an
          -- import of the prelude the main module's TTC holds is among those
          -- above.
-         when (not (noprelude !getSession)) $
-              readModule True emptyFC True (nsAsModuleIdent preludeNS) preludeNS
+         let preludeMod = nsAsModuleIdent preludeNS
+             needPrelude = not (noprelude !getSession)
+                           && mainIdent /= preludeMod
+                           && not (any (\i => i.path == preludeMod) more)
+         when needPrelude $
+              readModule True emptyFC True preludeMod preludeNS
+
+         -- Verify cross-module clash freedom across the loaded program.
+         defsNow <- get Ctxt
+         mainSettled <- isJust . foundFile !(get Files @{defsNow.files}) <$> pure mainIdent
+         let allMods = (if mainSettled then [mainIdent] else [])
+                       ++ map path more
+                       ++ (if needPrelude then [preludeMod] else [])
+         when (not (null allMods)) $
+              holdProgram EmptyFC allMods
 
          -- We're in the namespace from the first TTC, so use the next name
          -- from that for the fresh metavariable name generation

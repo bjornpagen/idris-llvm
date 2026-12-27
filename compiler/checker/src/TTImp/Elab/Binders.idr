@@ -189,7 +189,7 @@ parameters {vars : Scope}
                       ust <- get UST
                       let Just waiting = constraints lambdaUnifyResult >>= stillOpen (constraints ust)
                             | Nothing => pure (lamTerm, lamType)
-                      ctm <- newConstant fc rig env lamTerm lamTerm waiting
+                      ctm <- newConstant fc rig env lamTerm elaboratedPiType waiting
                       pure (ctm, lamType)
                 _ => inferLambda rig elabinfo nest env fc rigl info n argTy scope (Just expty_in)
 

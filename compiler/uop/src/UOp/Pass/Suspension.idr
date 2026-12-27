@@ -19,7 +19,6 @@ import UOp.Pass.OptNotes
 import UOp.Pass.DefuncCollect
 import UOp.Pass.DefuncLift
 import UOp.Pass.STTables
-import UOp.Pass.StrWriter
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -61,6 +60,16 @@ intern reg ty = do
 closing : Registry s -> Closing s Suspensions
 closing reg = Suspend (\ty => map (.sid) (intern reg ty))
 
+-- Closed state-machine tag for lazy suspensions (replaces raw 0/1/2+ sentinels).
+public export
+data SuspensionTag = TagRunning | TagCached | TagThunk Nat
+
+public export
+suspTagCode : SuspensionTag -> Nat
+suspTagCode TagRunning     = 0
+suspTagCode TagCached      = 1
+suspTagCode (TagThunk idx) = 2 + idx
+
 tagTy : Ty
 tagTy = TInt W32 Unsigned
 
@@ -84,10 +93,13 @@ replace reg edit n = do
   case (n.instr, n.ty, n.src) of
     (InstMemoDelay caf r, TMemo a, caps) => do
       Just body <- lookupST edit.regions r | Nothing => pure (Left (ErrMissingRegion r))
+      -- Forbid smuggling Unique or strictly-linear captures into shared mutable TIORef (Bug #11).
+      False <- pure (any (\arg => classifyCapture (arg.argTy, arg.argMode) == LinearCap) body.args)
+        | True => pure (Left (ErrOpenType (TMemo a)))
       Right ty <- closeType (closing reg) a | Left err => pure (Left err)
       family <- intern reg ty
       let sid = family.sid
-      cid <- map (2 +) (lenSTVec family.sites)
+      cid <- map (suspTagCode . TagThunk) (lenSTVec family.sites)
       Right depth <- regionDepthST edit.limit edit.regions edit.root r | Left err => pure (Left err)
       let name = suspensionPrefix ++ show edit.number ++ "_" ++ show u
       fn <- allotST reg.supply
@@ -149,13 +161,13 @@ entryPoint f =
       [entry, cachedArm, runArm] = fst (allotAll 3 emptyBound)
       args = [MkBlockArg cell (TIORef state) Borrow, MkBlockArg held state Owned]
       nodes = [ (mkStmtNode tag tagTy entry [held] InstTag).node
-              , (mkTermNode branch entry [tag] (InstSwitch [(1,cachedArm)] runArm)).node
-              , (mkStmtNode cached answer cachedArm [held] (InstField f.sid 1 0)).node
+              , (mkTermNode branch entry [tag] (InstSwitch [(cast (suspTagCode TagCached),cachedArm)] runArm)).node
+              , (mkStmtNode cached answer cachedArm [held] (InstField f.sid (suspTagCode TagCached) 0)).node
               , (mkTermNode hit cachedArm [cached] InstReturn).node
-              , (mkPureNode running (TSum f.sid) runArm [] (InstConst (CAtom f.sid 0))).node
+              , (mkPureNode running (TSum f.sid) runArm [] (InstConst (CAtom f.sid (suspTagCode TagRunning)))).node
               , (mkStmtNode enter TUnit runArm [cell,running] InstStore).node
               , (mkStmtNode value answer runArm [held] (InstCall f.resume)).node
-              , (mkStmtNode filled (TSum f.sid) runArm [value] (InstCon f.sid 1 FreshCell)).node
+              , (mkStmtNode filled (TSum f.sid) runArm [value] (InstCon f.sid (suspTagCode TagCached) FreshCell)).node
               , (mkStmtNode leave TUnit runArm [cell,filled] InstStore).node
               , (mkTermNode miss runArm [value] InstReturn).node ]
       blocks = [ MkRegionNode entry Nothing RgnFnBody args [] [tag] branch
@@ -164,11 +176,11 @@ entryPoint f =
   in MkFnGraph f.force (forceName f.sid) answer entry nodes blocks
 
 export
-closeSuspensions : {hw : HwTarget} -> (0 src : SourceGraph hw imports) -> (prior : Written hw cfg input) ->
-                   Either VerifyError (Change src Nothing PhPostArrays PhPostArrays prior.written (the (UIRModule -> UIRModule) id))
-closeSuspensions {hw} src prior = runST (\s => do
-  let m = prior.written
-      top = foldl (\k, (i,_) => max k (S i)) 0 m.sums
+closeSuspensions : {hw : HwTarget} -> (0 src : SourceGraph hw imports) -> (m : UIRModule) ->
+                   (0 linked : LinkedProof PhPostArrays imports m) ->
+                   Either VerifyError (Change src Nothing Nothing PhPostArrays PhPostArrays m (the (UIRModule -> UIRModule) id))
+closeSuspensions {hw} src m linked = runST (\s => do
+  let top = foldl (\k, (i,_) => max k (S i)) 0 m.sums
   groups <- newSTRef {s} []
   supply <- newSTRef m.nextFn
   let reg = RegistryOf top groups supply (hwBackend hw /= BackendWasm64)
@@ -177,7 +189,7 @@ closeSuspensions {hw} src prior = runST (\s => do
   families <- readSTRef groups
   -- Every conversion of a memo registers a family, including types in sums.
   False <- pure (isNil families) | True => pure (Right (case m.closures of
-    [] => Revised m unchanged
+    [] => Revised m (unchanged linked)
     _ => Revised ({ closures := [] } m)))
   -- Evaluation is a zero-argument closure call. Its lift and dispatcher
   -- consume the same family, including the reserved Running/Cached tags.
@@ -185,9 +197,9 @@ closeSuspensions {hw} src prior = runST (\s => do
     arms <- toListSTVec f.sites
     pure (f, MkResolvedFamily f.sid f.sid f.resume ("__idris_resume_" ++ show f.sid) (MkClosSig [] f.answer) arms)) families
   let sites = concatMap (\(_, fam) => map (fam,) fam.sites) entries
-  Right (fs, impl) <- liftDelays (ForDelays ({ sums := sums, fns := reverse rev } m, sites)) | Left err => pure (Left err)
+  Right (fs, impl) <- liftDelays ({ sums := sums, fns := reverse rev } m, sites) | Left err => pure (Left err)
   helpers <- mapListST (\(f, fam) => do
-    body <- dispatchDelay (ForDelays fam)
+    body <- dispatchDelay fam
     let shapes = map (map fst . capParams) fam.sites
     pure ((f.sid, [] :: [f.answer] :: shapes), the (List FnGraph) [entryPoint f, body])) entries
   pure (Right (Revised (MkUIRModule m.roots !(readSTRef supply) (sums ++ map fst helpers) [] (fs ++ concatMap snd helpers ++ impl)))))

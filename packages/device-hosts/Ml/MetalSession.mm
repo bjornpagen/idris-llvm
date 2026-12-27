@@ -52,13 +52,6 @@ bool sameScalar(const ResolvedScalarArg& arg, const ResolvedScalarArg& expected)
   }, expected.value);
 }
 
-template <class... Ts>
-struct Overloaded : Ts... {
-  using Ts::operator()...;
-};
-template <class... Ts>
-Overloaded(Ts...) -> Overloaded<Ts...>;
-
 struct ProgramCacheKeyHash {
   size_t operator()(const ProgramCacheKey& k) const noexcept {
     auto mix = [](size_t h, size_t v) noexcept -> size_t {
@@ -88,6 +81,14 @@ std::string sanitizeMessage(std::string s, size_t max_len = 512u) {
   return s;
 }
 
+std::string nsErrText(NSError* err, const char* fallback) {
+  return err ? sanitizeMessage(nsStringToStd(err.localizedDescription)) : std::string(fallback);
+}
+
+auto fail(std::string what, std::string where, ErrorRule why, std::string guidance) {
+  return std::unexpected(PlanError{std::move(what), std::move(where), why, std::move(guidance)});
+}
+
 DeviceInfo queryDeviceInfo(id<MTLDevice> dev) {
   DeviceInfo info{};
   static_cast<IdrisMetalFacts&>(info) = idrisMetalFacts(dev);
@@ -106,12 +107,14 @@ DeviceInfo queryDeviceInfo(id<MTLDevice> dev) {
 // directive may override the plan's no-contract preamble.
 bool fixedMath(std::string_view src) {
   if (src.contains("_Pragma") || src.contains("__pragma") || src.contains('\\') ||
-      src.contains("##") || src.contains('\0')) return false;
+      src.contains("##") || src.contains('\0') || src.contains("fast::")) return false;
   while (!src.empty()) {
     auto line = src.substr(0, src.find_first_of("\n\r"));
     src.remove_prefix(line.size() + (line.size() < src.size() ? 1u : 0u));
-    if (!line.contains("pragma")) continue;
-    line.remove_prefix(line.find_first_not_of(" \t"));
+    auto first = line.find_first_not_of(" \t");
+    if (first == std::string_view::npos) continue;
+    line.remove_prefix(first);
+    if (line.starts_with("//") || !line.contains("pragma")) continue;
     if (line != "#pragma clang fp contract(off)" && line != "#pragma unroll" &&
         line != "#pragma clang loop unroll(full)") return false;
   }
@@ -163,10 +166,14 @@ struct MetalSession::Impl {
   DeviceInfo device_info;
   std::optional<PlanError> fault;
 
+  std::expected<CallMetrics, PlanError> setFault(
+      std::string what, std::string where, std::string guidance) {
+    fault = PlanError{std::move(what), std::move(where), ErrorRule::CommandBufferFailed, std::move(guidance)};
+    return std::unexpected(*fault);
+  }
+
   bool resident_buffers_allocated = false;
   std::vector<id<MTLBuffer>> phys_buffers;
-  std::array<uint64_t, 5> bytes_by_role{};
-  uint64_t total_allocated_bytes = 0;
   std::vector<bool> weight_initialized;
 
   std::unordered_map<std::string, CachedLibrary> library_map;
@@ -179,7 +186,6 @@ struct MetalSession::Impl {
     const size_t n_phys = phys_specs.size();
     std::vector<id<MTLBuffer>> new_bufs;
     new_bufs.reserve(n_phys);
-    std::array<uint64_t, 5> role_bytes{};
     uint64_t total_bytes = 0;
     std::vector<bool> new_weight_init(plan.allocations().size(), false);
 
@@ -196,39 +202,28 @@ struct MetalSession::Impl {
           "phys_buf[" + std::to_string(i) + "](" +
           plan.allocations()[pb.member_allocs.front()].id + ")";
 
-      if (alloc_len > device_info.max_buffer_length) {
-        return std::unexpected(PlanError{
-            "buffer size " + std::to_string(alloc_len) +
-                " exceeds device maxBufferLength=" +
-                std::to_string(device_info.max_buffer_length),
-            where,
-            ErrorRule::AllocationFailed,
-            "shard or partition allocations within device maxBufferLength",
-        });
-      }
+      if (alloc_len > device_info.max_buffer_length)
+        return fail("buffer size " + std::to_string(alloc_len) +
+                        " exceeds device maxBufferLength=" + std::to_string(device_info.max_buffer_length),
+                    where, ErrorRule::AllocationFailed, "shard or partition allocations within device maxBufferLength");
 
       id<MTLBuffer> buf =
           [device newBufferWithLength:static_cast<NSUInteger>(alloc_len)
                               options:MTLResourceStorageModeShared];
-      if (!buf) {
-        return std::unexpected(PlanError{
-            "Metal newBufferWithLength failed (OOM) for " +
-                std::to_string(alloc_len) + " bytes",
-            where,
-            ErrorRule::AllocationFailed,
-            "reduce working set below recommendedMaxWorkingSetSize",
-        });
-      }
+      if (!buf)
+        return fail("Metal newBufferWithLength failed (OOM) for " + std::to_string(alloc_len) + " bytes",
+                    where, ErrorRule::AllocationFailed, "reduce working set below recommendedMaxWorkingSetSize");
 
-      if (!buf.gpuAddress || buf.gpuAddress % pb.alignment != 0u) {
-        return std::unexpected(PlanError{
-            "Metal buffer does not satisfy the declared alignment", where,
-            ErrorRule::InvalidAlignment, "Use a supported backing alignment",
-        });
-      }
+      if (!buf.gpuAddress || buf.gpuAddress % pb.alignment != 0u)
+        return fail("Metal buffer does not satisfy the declared alignment",
+                    where, ErrorRule::InvalidAlignment, "Use a supported backing alignment");
       ++made;
       total_bytes += alloc_len;
-      role_bytes[static_cast<size_t>(pb.role)] += alloc_len;
+      if (device_info.recommended_max_working_set_bytes &&
+          total_bytes > device_info.recommended_max_working_set_bytes)
+        return fail("total resident allocation exceeds device recommended working set",
+                    "phys_buf." + std::to_string(pb.phys_idx), ErrorRule::AllocationFailed,
+                    "reduce plan footprint or tile size");
 
       void* ptr = [buf contents];
       assert(ptr != nullptr);
@@ -248,8 +243,6 @@ struct MetalSession::Impl {
 
     plan.weights_.clear();
     phys_buffers = std::move(new_bufs);
-    bytes_by_role = role_bytes;
-    total_allocated_bytes = total_bytes;
     weight_initialized = std::move(new_weight_init);
     resident_buffers_allocated = true;
 
@@ -282,33 +275,34 @@ struct MetalSession::Impl {
         lib = lit->second.library;
         warnings = lit->second.warnings;
       } else {
-        if (!fixedMath(src)) return std::unexpected(PlanError{"invalid Metal source directive", k.id,
-            ErrorRule::ShaderCompileFailed, "use the emitter's fixed arithmetic policy"});
+        if (plan.profile() == Profile::M2Max && (src.contains("metal_tensor") || src.contains("mpp::")))
+          return fail("M2 cannot authorize cooperative tensors", k.id,
+              ErrorRule::DeviceUnsupported, "use metal-apple10 or metal-apple11 for cooperative tensors");
+        if (!fixedMath(src)) return fail("invalid Metal source directive", k.id,
+            ErrorRule::ShaderCompileFailed, "use the emitter's fixed arithmetic policy");
         MTLCompileOptions* opts = idrisMetalOptions();
-        if (!opts) return std::unexpected(PlanError{"Metal 4 unavailable", k.id,
-            ErrorRule::DeviceUnsupported, "use a Metal 4 device and compiler"});
+        if (!opts) return fail("Metal 4 unavailable", k.id,
+            ErrorRule::DeviceUnsupported, "use a Metal 4 device and compiler");
         NSString* unit = [NSString stringWithUTF8String:src.c_str()];
         const char* utf8 = unit.UTF8String;
-        if (!utf8 || src != utf8) return std::unexpected(PlanError{
-            "Metal source is not valid UTF-8", "kernel." + k.id, ErrorRule::ShaderCompileFailed,
-            "emit valid UTF-8 Metal Shading Language source"});
+        if (!utf8 || src != utf8) return fail("Metal source is not valid UTF-8", "kernel." + k.id,
+            ErrorRule::ShaderCompileFailed, "emit valid UTF-8 Metal Shading Language source");
 
         NSError* comp_err = nil;
         lib = [device newLibraryWithSource:unit options:opts error:&comp_err];
-        if (comp_err) warnings = sanitizeMessage(nsStringToStd(comp_err.localizedDescription));
-        if (!lib) return std::unexpected(PlanError{
-            "Metal library compilation failed: " + (comp_err ? warnings : "unknown Metal compiler failure"),
+        if (comp_err) warnings = nsErrText(comp_err, "");
+        if (!lib) return fail("Metal library compilation failed: " + nsErrText(comp_err, "unknown Metal compiler failure"),
             "kernel." + k.id + " (" + program.digest + ")", ErrorRule::ShaderCompileFailed,
-            "inspect emitted MSL syntax and Metal 4.0 diagnostics"});
+            "inspect emitted MSL syntax and Metal 4.0 diagnostics");
         library_map.emplace(key.code_digest, CachedLibrary{lib, warnings});
       }
 
       NSString* ns_entry = [NSString stringWithUTF8String:program.entry.c_str()];
       id<MTLFunction> fn = [lib newFunctionWithName:ns_entry];
-      if (!fn || fn.functionType != MTLFunctionTypeKernel) return std::unexpected(PlanError{
+      if (!fn || fn.functionType != MTLFunctionTypeKernel) return fail(
           "kernel entry '" + program.entry + "' not found in compiled library",
           "kernel." + k.id + " (" + program.digest + ")", ErrorRule::PipelineFailed,
-          "match the GPUP entry to kernel void <entry>(...)"});
+          "match the GPUP entry to kernel void <entry>(...)");
 
       NSError* pso_err = nil;
       MTLAutoreleasedComputePipelineReflection refl = nil;
@@ -318,11 +312,10 @@ struct MetalSession::Impl {
                                            reflection:&refl
                                                 error:&pso_err];
       metrics.compile_ms += elapsed(t0);
-      const auto message = pso_err ? sanitizeMessage(nsStringToStd(pso_err.localizedDescription)) : std::string{};
-      if (!pso) return std::unexpected(PlanError{
-          "Metal pipeline creation failed: " + (pso_err ? message : "unknown pipeline state failure"),
+      const auto message = nsErrText(pso_err, "");
+      if (!pso) return fail("Metal pipeline creation failed: " + nsErrText(pso_err, "unknown pipeline state failure"),
           "kernel." + k.id + ":" + program.entry, ErrorRule::PipelineFailed,
-          "check register pressure, threadgroup memory, and Metal 4.0 features"});
+          "check register pressure, threadgroup memory, and Metal 4.0 features");
       if (auto error = checkPipeline(k, pso, refl)) return std::unexpected(*error);
 
       warnings += message;
@@ -382,14 +375,17 @@ struct MetalSession::Impl {
           return bad("mutable shader argument on read-only binding", ErrorRule::ReadOnlyWriteViolation);
       } else {
         const auto* c = std::get_if<ScalarConstArg>(&it->payload);
-        const auto kind = c ? std::visit(Overloaded{
-            [](float) { return ScalarKind::F32; }, [](int64_t) { return ScalarKind::I64; },
-            [](uint32_t) { return ScalarKind::U32; }, [](uint64_t) { return ScalarKind::U64; }
+        const auto kind = c ? std::visit([](auto val) {
+          using T = std::decay_t<decltype(val)>;
+          if constexpr (std::is_same_v<T, float>) return ScalarKind::F32;
+          else if constexpr (std::is_same_v<T, int64_t>) return ScalarKind::I64;
+          else if constexpr (std::is_same_v<T, uint32_t>) return ScalarKind::U32;
+          else return ScalarKind::U64;
         }, c->value) : std::get<ScalarExtentArg>(it->payload).kind;
         const auto type = kind == ScalarKind::I64 ? MTLDataTypeLong :
                           kind == ScalarKind::U64 ? MTLDataTypeULong :
                           kind == ScalarKind::U32 ? MTLDataTypeUInt : MTLDataTypeFloat;
-        if (buf.bufferDataType != type || buf.bufferDataSize != scalarKindInfo(kind).byte_size ||
+        if (buf.bufferDataType != type || buf.bufferDataSize != scalarKindBytes(kind) ||
             b.access != MTLBindingAccessReadOnly)
           return bad("Metal scalar argument mismatch");
       }
@@ -441,19 +437,15 @@ MetalSession& MetalSession::operator=(MetalSession&&) noexcept = default;
 
 static std::expected<DeviceInfo, PlanError> probeDevice(id<MTLDevice> dev,
                                                        std::optional<Profile> profile) {
-  if (!dev) return std::unexpected(PlanError{"no Metal device", "probe", ErrorRule::DeviceUnsupported,
-                                             "select a machine with a Metal GPU"});
+  if (!dev) return fail("no Metal device", "probe", ErrorRule::DeviceUnsupported,
+                        "select a machine with a Metal GPU");
   const DeviceInfo facts = queryDeviceInfo(dev);
   if (!profile) return facts;
   const auto* requested = productFor(*profile);
-  if (!requested || !facts.target || requested->name != facts.target) {
-    return std::unexpected(PlanError{
-        "selected Metal profile does not match this machine or device",
-        "MetalSession::probe",
-        ErrorRule::DeviceUnsupported,
-        "select a reviewed Mac with Metal 4 and a matching SDK and GPU family",
-    });
-  }
+  if (!requested || !facts.target || requested->name != facts.target)
+    return fail("selected Metal profile does not match this machine or device",
+                "MetalSession::probe", ErrorRule::DeviceUnsupported,
+                "select a reviewed Mac with Metal 4 and a matching SDK and GPU family");
   return facts;
 }
 
@@ -465,13 +457,13 @@ std::expected<MetalSession, PlanError> MetalSession::create(ValidatedPlan plan) 
   id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
   auto facts = probeDevice(dev,plan.profile());
   if (!facts) return std::unexpected(facts.error());
-  if (plan.kernels().empty()) return std::unexpected(PlanError{
-      "empty result needs no Metal session", "MetalSession::create", ErrorRule::InvalidLayout,
-      "probe the profile and return the empty result"});
+  if (plan.kernels().empty())
+    return fail("empty result needs no Metal session", "MetalSession::create",
+                ErrorRule::InvalidLayout, "probe the profile and return the empty result");
   id<MTLCommandQueue> q = [dev newCommandQueue];
-  if (!q) return std::unexpected(PlanError{
-      "failed to create MTLCommandQueue", "MetalSession::create", ErrorRule::DeviceUnsupported,
-      "verify Metal GPU process limits and driver health"});
+  if (!q)
+    return fail("failed to create MTLCommandQueue", "MetalSession::create",
+                ErrorRule::DeviceUnsupported, "verify Metal GPU process limits and driver health");
   return MetalSession(std::make_unique<Impl>(std::move(plan), dev, q, std::move(*facts)));
 }
 
@@ -538,7 +530,7 @@ std::expected<void, PlanError> MetalSession::encodeChecked(id<MTLComputeCommandE
                        arg->access == BindingAccess::ReadOnly;
     const bool output = root.role == BufferRole::CallerOutput && std::holds_alternative<ZeroInit>(root.backing) &&
                         arg->access == BindingAccess::WriteOnly;
-    if ((!input && !output) || view.byte_offset ||
+    if ((!input && !output) || view.byte_offset || (ra.is_alias && ra.phys_byte_offset != 0) ||
         view.rows * view.cols * dtypeInfo(view.dtype).elem_bytes != plan().allocations()[view.alloc_idx].byte_size)
       return bad("external binding requires a whole caller view", ErrorRule::InvalidLayout);
     id<MTLBuffer> buf = b.slot < slots.size() ? slots[b.slot] : nil;
@@ -650,16 +642,18 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
     const ResolvedAlloc& ra = impl_->plan.resolvedAllocs()[idx];
     return static_cast<uint8_t*>([impl_->phys_buffers[ra.phys_buf_idx] contents]) + ra.phys_byte_offset;
   };
-  for (const BufferUpload& w : inputs.initial_weights) {
-    if (!w.data.empty()) std::memcpy(resident(w.alloc_idx), w.data.data(), w.data.size());
-    impl_->weight_initialized[impl_->plan.resolvedAllocs()[w.alloc_idx].root_alloc_idx] = true;
-    metrics.weight_bytes_transferred += w.data.size();
-    metrics.host_to_device_bytes += w.data.size();
-  }
-  for (const BufferUpload& in : inputs.caller_inputs) {
-    if (!in.data.empty()) std::memcpy(resident(in.alloc_idx), in.data.data(), in.data.size());
-    metrics.host_to_device_bytes += in.data.size();
-  }
+  const auto upload = [&](const std::vector<BufferUpload>& list, bool is_weight) {
+    for (const BufferUpload& u : list) {
+      if (!u.data.empty()) std::memcpy(resident(u.alloc_idx), u.data.data(), u.data.size());
+      if (is_weight) {
+        impl_->weight_initialized[impl_->plan.resolvedAllocs()[u.alloc_idx].root_alloc_idx] = true;
+        metrics.weight_bytes_transferred += u.data.size();
+      }
+      metrics.host_to_device_bytes += u.data.size();
+    }
+  };
+  upload(inputs.initial_weights, true);
+  upload(inputs.caller_inputs, false);
 
   // 6. Submit ALL active DAG kernels in ONE batched MTLCommandBuffer with
   //    in-encoder MTLBarrierScopeBuffers between dependent kernels and ONE CPU wait.
@@ -670,9 +664,10 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
     @autoreleasepool {
       id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
       id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-      if (!enc) return std::unexpected(PlanError{
-          cb ? "Metal computeCommandEncoder returned nil" : "Metal commandBuffer allocation returned nil",
-          "MetalSession::execute", ErrorRule::CommandBufferFailed, "verify the queue and command buffer"});
+      if (!enc)
+        return impl_->setFault(
+            cb ? "Metal computeCommandEncoder returned nil" : "Metal commandBuffer allocation returned nil",
+            "MetalSession::execute", "verify the queue and command buffer");
 
       uint64_t bound_dynamic_scratch = 0;
       for (KernelIdx kidx = 0; kidx < impl_->plan.kernels().size(); ++kidx) {
@@ -697,52 +692,35 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
 
       if (cb.status != MTLCommandBufferStatusCompleted) {
         std::ostringstream os;
-        os << "MTLCommandBuffer failed with status="
-           << static_cast<int>(cb.status);
-        if (cb.error) {
-          os << " (" << sanitizeMessage(nsStringToStd([cb.error localizedDescription]))
-             << ")";
-        }
-        impl_->fault = PlanError{os.str(), "plan." + impl_->plan.name(), ErrorRule::CommandBufferFailed,
-                                 "discard the session and inspect GPU fault and buffer bounds"};
-        return std::unexpected(*impl_->fault);
+        os << "MTLCommandBuffer failed with status=" << static_cast<int>(cb.status);
+        if (cb.error) os << " (" << nsErrText(cb.error, "") << ")";
+        return impl_->setFault(os.str(), "plan." + impl_->plan.name(),
+                               "discard the session and inspect GPU fault and buffer bounds");
       }
 
       const double gpu_start = cb.GPUStartTime;
       const double gpu_end = cb.GPUEndTime;
       if (gpu_start > 0.0 && gpu_end > gpu_start)
         metrics.gpu_completed_ms = (gpu_end - gpu_start) * 1000.0;
+      if (metrics.kernel_dispatches && (!(metrics.gpu_completed_ms > 0) || !std::isfinite(metrics.gpu_completed_ms)))
+        return impl_->setFault("completed dispatch has no valid GPU timestamps", "MetalSession::execute",
+                               "refused before copying outputs; discard this session");
     }
   }
 
-  // 7. Copy requested caller outputs and account device-to-host bytes.
+  // 7. Copy requested caller outputs only after completion and timestamp checks succeed.
   for (const BufferDownload& out_dl : inputs.caller_outputs) {
     if (!out_dl.dst.empty()) {
       std::memcpy(out_dl.dst.data(), resident(out_dl.alloc_idx), out_dl.dst.size());
     }
     metrics.device_to_host_bytes += out_dl.dst.size();
   }
-  if (metrics.kernel_dispatches && (!(metrics.gpu_completed_ms > 0) || !std::isfinite(metrics.gpu_completed_ms)))
-    return std::unexpected(PlanError{"completed dispatch has no valid GPU timestamps", "MetalSession::execute",
-        ErrorRule::CommandBufferFailed, "outputs copied and state advanced, discard this timing sample"});
 
   return completed(metrics, wall0);
 }
 
-uint64_t MetalSession::physicalBufferCount() const {
-  return static_cast<uint64_t>(impl_->phys_buffers.size());
-}
-
 uint64_t MetalSession::cachedPipelineCount() const {
   return static_cast<uint64_t>(impl_->pipeline_storage.size());
-}
-
-uint64_t MetalSession::totalAllocatedBytes() const {
-  return impl_->total_allocated_bytes;
-}
-
-uint64_t MetalSession::allocatedBytesForRole(BufferRole role) const {
-  return impl_->bytes_by_role[static_cast<size_t>(role)];
 }
 
 std::optional<PipelineInfo> MetalSession::pipelineInfo(

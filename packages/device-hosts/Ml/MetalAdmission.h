@@ -72,7 +72,7 @@ static inline IdrisMetalFacts idrisMetalFacts(id<MTLDevice> dev) {
     if (strcmp(f.model, macs[i].model) || strcmp(soc, macs[i].chip)) continue;
     if (macs[i].family == 8 && f.supports_apple8 && !f.supports_apple9 &&
         !f.supports_apple10 && f.supports_apple11 != 1) f.target = "metal-m2-max";
-    if (macs[i].family == 10 && f.supports_apple10 && f.supports_apple11 == 0) f.target = "metal-apple10";
+    if (macs[i].family == 10 && f.supports_apple10 && f.supports_apple11 != 1) f.target = "metal-apple10";
     if (macs[i].family == 11 && f.supports_apple11 == 1) f.target = "metal-apple11";
     break;
   }

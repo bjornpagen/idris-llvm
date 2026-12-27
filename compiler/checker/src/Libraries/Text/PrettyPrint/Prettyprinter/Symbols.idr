@@ -75,10 +75,6 @@ pipe : Doc ann
 pipe = pretty0 '|'
 
 export
-dquotes : Doc ann -> Doc ann
-dquotes = enclose dquote dquote
-
-export
 parens : Doc ann -> Doc ann
 parens = enclose lparen rparen
 

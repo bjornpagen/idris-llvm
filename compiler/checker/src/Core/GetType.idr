@@ -92,9 +92,8 @@ mutual
            case !(getNF fty) of
                 NBind _ _ (Pi _ _ _ ty) scdone =>
                       do defs <- get Ctxt
-                         aty <- chk env a
                          sc' <- applyScope defs scdone (toClosure defaultOpts env a)
-                         pure $ glueBack defs env sc'
+                         pure $ glueBack env sc'
                 _ => do fty' <- getTerm fty
                         throw (NotFunctionType fc env fty')
   chk env (As fc s n p) = chk env p
@@ -102,14 +101,12 @@ mutual
   chk env (TDelay fc d dty tm)
       = do gtm <- chk env tm
            tm' <- getNF gtm
-           defs <- get Ctxt
-           pure $ glueBack defs env (NDelayed fc d.reason tm')
+           pure $ glueBack env (NDelayed fc d.reason tm')
   chk env (TForce fc r tm)
       = do tm' <- chk env tm
            case !(getNF tm') of
                 NDelayed fc _ fty =>
-                    do defs <- get Ctxt
-                       pure $ glueBack defs env fty
+                    pure $ glueBack env fty
                 _ => throw (GenericMsg fc "Not a delayed type")
   chk env (PrimVal fc x)
       = pure $ gnf env (maybe (TType fc (MN (known Ktop) 0)) (PrimVal fc . PrT) (primType x))
@@ -121,11 +118,9 @@ mutual
             FC -> Env Term vars -> NF vars -> List (Term vars) ->
             Core (Glued vars)
   chkMeta fc env ty []
-      = do defs <- get Ctxt
-           pure $ glueBack defs env ty
+      = pure $ glueBack env ty
   chkMeta fc env (NBind _ _ (Pi _ _ _ ty) scdone) (a :: args)
       = do defs <- get Ctxt
-           aty <- chk env a
            sc' <- applyScope defs scdone (toClosure defaultOpts env a)
            chkMeta fc env sc' args
   chkMeta fc env ty args

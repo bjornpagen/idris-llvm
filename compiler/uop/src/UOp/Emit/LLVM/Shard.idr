@@ -7,13 +7,14 @@
 ||| as a unit so internal tail calls never cross codegen units.
 module UOp.Emit.LLVM.Shard
 
+import Array
+import Data.Fin
 import Data.List
 import Data.Maybe
 import Data.Nat
 import Data.String
 import Linear.ST
 import UOp.Arena
-import UOp.Emit.Error
 import UOp.Emit.LLVM.Release
 import UOp.Op
 import UOp.Pass.Layout
@@ -83,25 +84,14 @@ isSteppedKind : ReleaseKind -> Bool
 isSteppedKind (RelStepped _) = True
 isSteppedKind _ = False
 
--- Only a continuation within the same recursive group avoids native stack recursion.
-export
-resumesIn : Maybe Nat -> Maybe Nat -> Bool
-resumesIn (Just group) dest = dest == Just group
-resumesIn Nothing _ = False
+public export
+data ShardError = ShardWrongUnits | ShardEmptyUnits Nat Nat
 
-export
+public export
 sameReleaseCycle : ReleaseKind -> ReleaseKind -> Bool
 sameReleaseCycle (RelSpine a) (RelSpine b) = a == b
 sameReleaseCycle (RelStepped a) (RelStepped b) = a == b
 sameReleaseCycle _ _ = False
-
--- The SCC builder and the stack planner stop at the same sum
--- boundaries, even inside products, inline sums, and nested containers.
-export
-eachReleaseTarget : LayoutTable -> SumLayoutInfo -> (Nat -> ST s ()) -> ST s ()
-eachReleaseTarget lays si visit = whenST si.releasesFields $
-  forEachST si.ctors (\cl => forEachST (ctorFields cl) (\slot =>
-    whenST (managedSlot lays slot) (forEachST (releaseTargets lays slot.ty) visit)))
 
 data ShardJob = EmitFn FnId Nat | EmitReleases ReleaseGroup
 
@@ -118,13 +108,42 @@ record CguShard where
   releases      : List ReleaseGroup
   externCallees : List FnId
 
+hasDupFn : List FnId -> Bool
+hasDupFn [] = False
+hasDupFn (x :: xs) = elem x xs || hasDupFn xs
+
+||| Structural integrity check for an ordered CGU shard partition:
+||| non-empty, indices strictly `0..n-1`, role matches multiplicity and position,
+||| distinct `FnId` assignments, and `externCallees` strictly outside each shard.
+public export
+shardPlanWellFormed : List CguShard -> Bool
+shardPlanWellFormed [] = False
+shardPlanWellFormed units =
+  let n = length units
+      allFns = concatMap (map (.fnId) . (.fnEntries)) units
+      indicesOk = go 0 n units
+      calleesOk = all (\sh => let localIds = map (.fnId) sh.fnEntries
+                              in all (\c => not (elem c localIds)) sh.externCallees) units
+  in indicesOk && not (hasDupFn allFns) && calleesOk
+  where
+    roleOk : Nat -> Nat -> ShardRole -> Bool
+    roleOk _ 1 ShardSingle       = True
+    roleOk Z (S (S _)) ShardMultiRoot = True
+    roleOk (S _) (S (S _)) ShardMultiLeaf = True
+    roleOk _ _ _                 = False
+
+    go : Nat -> Nat -> List CguShard -> Bool
+    go _ _ [] = True
+    go idx totalCount (sh :: rest) =
+      sh.shardIdx == idx && roleOk idx totalCount sh.role && go (S idx) totalCount rest
+
 export
 data ShardPlan : (0 m : UIRModule) -> (0 lays : LayoutTable) -> Type where
-  Partition : List CguShard -> ShardPlan m lays
+  Partition : (units : List CguShard) -> (0 canonical : shardPlanWellFormed units = True) -> ShardPlan m lays
 
 export
 codeUnits : ShardPlan m lays -> List CguShard
-codeUnits (Partition units) = units
+codeUnits (Partition units _) = units
 
 -- What the partition reads of one function: its price, whether it stays with the
 -- entry, and the functions it calls.
@@ -185,56 +204,53 @@ releaseWeight tbl si = foldl cost 1 si.ctors
 -- A singleton recursive sum whose constructors each have at most one direct
 -- self-link (and no indirect self-links through nested containers/products)
 -- never pushes pending siblings onto the frame stack.
-isLinearSpine : LayoutTable -> SumLayoutInfo -> Bool
-isLinearSpine tbl si = all ctorSpine si.ctors
+isLinearSpine : {tbl : LayoutTable} -> SumOrder tbl -> SumLayoutInfo -> Bool
+isLinearSpine order si = all ctorSpine si.ctors
   where
     ctorSpine : CtorLayout -> Bool
     ctorSpine cl =
-      let selfSlots = filter (\s => managedSlot tbl s && elem si.sumId (releaseTargets tbl s.ty)) (ctorFields cl)
+      let selfSlots = filter (\s => managedSlot tbl s && elem si.sumId (releaseTargetsOf order s.ty)) (ctorFields cl)
       in case selfSlots of
            [] => True
            [s] => s.ty == TSum si.sumId
            _ => False
 
-releaseGroups : LayoutTable -> List ReleaseGroup
-releaseGroups tbl = runST (\s => do
-    let cap = sumCount tbl
-    adj <- newSTIdTable {s} cap (the (List Nat) [])
-    forRangeST 0 cap (\slot =>
-      whenJustST (sumAtSlot slot tbl) (\si =>
-        eachReleaseTarget tbl si (\tid =>
-          whenJustST (sumSlot tid tbl) (\target => modifyIdTable adj slot (target ::)))))
-    groups <- strongComponentsST adj
-    out <- newSTVec {s} cap
-    forEachST groups (\ids => case ids of
-      [] => pure ()
-      slot :: rest => do
-        let Just first = sumAtSlot slot tbl | Nothing => pure ()
-        let members = first :: mapMaybe (flip sumAtSlot tbl) rest
-        whenST (any (.releasesFields) members) $ do
-          edges <- readIdTableOr adj slot []
-          let kind = if not (isNil rest) then RelStepped first.sumId
-                     else if elem slot edges then
-                       if isLinearSpine tbl first then RelSpine first.sumId else RelStepped first.sumId
-                     else RelAcyclic
-              weight = foldl (\w, si => w + releaseWeight tbl si) 0 members
-          _ <- pushSTVec out (MkReleaseGroup kind members weight)
-          pure ())
-    toListSTVec out)
+-- Project release groups directly from `SumOrder`'s single managed helper SCC graph.
+releaseGroups : (tbl : LayoutTable) -> SumOrder tbl -> List ReleaseGroup
+releaseGroups tbl order = mapMaybe mkGroup order.helperSccs
+  where
+    mkGroup : List (Fin tbl.sumCount) -> Maybe ReleaseGroup
+    mkGroup [] = Nothing
+    mkGroup (fi :: rest) =
+      let first   = index1 tbl.bySlot fi
+          members = first :: map (index1 tbl.bySlot) rest
+      in if not (any (.releasesFields) members) then Nothing
+         else let edges  = index1 order.helperAdj fi
+                  kind   = if not (isNil rest) then RelStepped first.sumId
+                           else if elem fi edges then
+                             if isLinearSpine order first then RelSpine first.sumId else RelStepped first.sumId
+                           else RelAcyclic
+                  weight = foldl (\w, si => w + releaseWeight tbl si) 0 members
+              in Just (MkReleaseGroup kind members weight)
 
 singleUnit : UIRModule -> List ReleaseGroup -> CguShard
 singleUnit uir helpers = MkCguShard 0 ShardSingle uir.fns helpers []
+
+sealPartition : List CguShard -> Either ShardError (ShardPlan uir lays)
+sealPartition units with (shardPlanWellFormed units) proof ok
+  _ | True  = Right (Partition units ok)
+  _ | False = Left ShardWrongUnits
 
 ||| Empty leaf shards are eliminated by construction so every shard in the plan
 ||| is non-empty (except for an empty 0-function module, which yields 1 `ShardSingle`).
 ||| The count is exact, so a program with fewer units is refused.
 public export
-partitionModule : (uir : UIRModule) -> (lays : LayoutTable) -> Nat -> Either CompileError (ShardPlan uir lays)
-partitionModule _ _ Z = Left WrongUnits
-partitionModule uir lays count =
-  let helpers = releaseGroups lays in
+partitionModule : (uir : UIRModule) -> (lays : LayoutTable) -> SumOrder lays -> Nat -> Either ShardError (ShardPlan uir lays)
+partitionModule _ _ _ Z = Left ShardWrongUnits
+partitionModule uir lays order count =
+  let helpers = releaseGroups lays order in
   if count <= 1
-       then Right (Partition [singleUnit uir helpers])
+       then sealPartition [singleUnit uir helpers]
        else
          runST (\s => do
            let reqK = min count (length uir.fns + length helpers)
@@ -263,4 +279,4 @@ partitionModule uir lays count =
                sid <- lenSTVec units
                ignore (pushSTVec units (MkCguShard sid (if b == 0 then ShardMultiRoot else ShardMultiLeaf) es (reverse defs) !(toListSTVec calls))))
            found <- lenSTVec units
-           if found == count then Right . Partition <$> toListSTVec units else pure (Left (EmptyUnits count found)))
+           if found == count then sealPartition <$> toListSTVec units else pure (Left (ShardEmptyUnits count found)))

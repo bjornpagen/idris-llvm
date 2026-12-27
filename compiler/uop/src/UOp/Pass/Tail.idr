@@ -23,7 +23,6 @@ import UOp.Types
 import UOp.Pass
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
-import UOp.Pass.Borrow
 import UOp.Pass.Demand
 import UOp.Pass.ExpandReuse
 import UOp.Pass.InlineGraph
@@ -143,16 +142,6 @@ fill : (a -> a -> b) -> Operand a -> a -> b
 fill f (Before w) x = f x w
 fill f (After w) x = f w x
 
-0 advance : (f : a -> a -> a) ->
-            (assoc : (x,y,z : a) -> f x (f y z) = f (f x y) z) ->
-            (comm : (x,y : a) -> f x y = f y x) ->
-            (edge : Operand a) -> (state, result : a) ->
-            f state (fill f edge result) = f (fill f edge state) result
-advance f assoc comm (Before w) state result =
-  trans (cong (f state) (comm result w)) (assoc state w result)
-advance f assoc comm (After w) state result =
-  trans (assoc state w result) (cong (\x => f x result) (comm state w))
-
 record AccumArm where
   constructor MkAccumArm
   term : UOpId
@@ -211,7 +200,7 @@ suffixST arena uses basis op result spine = do
 -- combines. Non-path operands stay where the original program bound them.
 consumerST : STFnArena s -> STIdTable UOpId s Nat -> AccumOp -> UOpNode -> UOpId ->
              List UOpNode -> ST s (Maybe (UOpNode, Operand UOpId))
-consumerST arena uses op top call inventory = walk inventory [top]
+consumerST arena uses op top call inventory = walk [] inventory [top]
   where
     push : UOpId -> List UOpNode -> ST s (List UOpNode)
     push u rest = do
@@ -219,17 +208,18 @@ consumerST arena uses op top call inventory = walk inventory [top]
       Just 1 <- readIdTable uses u | _ => pure rest
       pure (if n.home == top.home && classifyAccumComb n arena.retTy == Just op then n :: rest else rest)
 
-    walk : List UOpNode -> List UOpNode -> ST s (Maybe (UOpNode, Operand UOpId))
-    walk _ [] = pure Nothing
-    walk [] (_ :: _) = pure Nothing
-    walk (_ :: fuel) (n :: ns) = do
-      [x,y] <- pure n.src | _ => pure Nothing
-      ifST (x == call) (pure (Just (n, Before y))) $
-        ifST (y == call) (pure (Just (n, After x))) $
-          ifST (isBigAccum op) (pure Nothing) $ do
-            more <- push y ns
-            next <- push x more
-            walk fuel next
+    walk : List UOpId -> List UOpNode -> List UOpNode -> ST s (Maybe (UOpNode, Operand UOpId))
+    walk _ _ [] = pure Nothing
+    walk _ [] (_ :: _) = pure Nothing
+    walk seen (_ :: fuel) (n :: ns) =
+      if elem n.nodeId seen then walk seen fuel ns else do
+        [x,y] <- pure n.src | _ => pure Nothing
+        ifST (x == call) (pure (Just (n, Before y))) $
+          ifST (y == call) (pure (Just (n, After x))) $
+            ifST (isBigAccum op) (pure Nothing) $ do
+              more <- push y ns
+              next <- push x more
+              walk (n.nodeId :: seen) fuel next
 
 armST : STFnArena s -> Basis -> STIdTable UOpId s Nat -> List UOpNode -> Nat -> RegionNode ->
         ST s (Maybe (AccumOp, AccumArm))
@@ -328,17 +318,18 @@ lowerAccumInFnST basis fg = do
 
 export
 isClosedLoop : FnGraph -> Bool
-isClosedLoop g = not (any (\n => elem n.op [OpFrameOp, OpCall, OpTailCall, OpExtCall, OpCon, OpReuse]) g.nodes)
+isClosedLoop g =
+  anyList (\r => r.kind == RgnLoop) g.regions &&
+  not (anyList (\n => elem n.op [OpFrameOp, OpCall, OpTailCall, OpExtCall, OpCon, OpReuse, OpAlloc, OpHole, OpDup, OpDrop]) g.nodes)
 
--- Only a completely observed body may start at its base. An unhandled
--- recursive edge would need the original result, not a new base.
+-- Matches A5 FoldWorker.idr:205 directly (no FoldProjection wrapper).
 export
-closeFold : (1 work : FoldProjection (AccumOp, ConstVal, FnGraph)) -> Maybe FnGraph
-closeFold work = fromProjection work (\(wanted, seed, g) => do
-  _ <- guard (constTy seed == g.retTy && all (\r => elem r.kind [RgnFnBody, RgnSwitchArm]) g.regions)
+closeFold : (AccumOp, ConstVal, FnGraph) -> Maybe FnGraph
+closeFold (wanted, seed, g) = do
+  _ <- guard (constTy seed == g.retTy && allList (\r => elem r.kind [RgnFnBody, RgnSwitchArm]) g.regions)
   (op, result) <- runST (\s => lowerAccumInFnST {s} (ObservedBase seed) g)
-  _ <- guard (wanted == op && all (\n => maybe True (\ct => ct.callee /= g.fnId) (directCall n)) result.nodes)
-  pure result)
+  _ <- guard (wanted == op && allList (\n => maybe True (\ct => ct.callee /= g.fnId) (directCall n)) result.nodes)
+  pure result
 
 -- 2b. Boolean associative/commutative foldr loops (`BoolOr` / `BoolAnd`)
 --
@@ -788,8 +779,8 @@ lowerSelfST f _ = do
 export
 runTailPassWithNotes : (0 src : SourceGraph hw imports) -> (cfg : OptNotesConfig) -> (layouts : LayoutTable) ->
   {0 program : VerifiedModule PhPostMemory imports} -> (1 job : Pipeline.Start TailAt (cfg, layouts) program) ->
-  Change {a=(UIRModule, TailStats, List OptNote)} src (Just layouts) PhPostMemory PhPostTRMC program.mod Builtin.fst
-runTailPassWithNotes {hw} src cfg layouts job = takeInput job (\(Given (MkVerifiedModule mod1 _)) => runST (\s => do
+  Change {a=(UIRModule, TailStats, List OptNote)} src (Just layouts) (Just layouts) PhPostMemory PhPostTRMC program.mod Builtin.fst
+runTailPassWithNotes {hw} src cfg layouts job = takeInput job (\(Given (MkVerifiedModule mod1 linked)) => runST (\s => do
     cg <- computeCallGraphST {s} mod1
     multi <- newSTBitSet mod1.nextFn
     forSuspendingST cg (\scc => case scc of
@@ -806,7 +797,7 @@ runTailPassWithNotes {hw} src cfg layouts job = takeInput job (\(Given (MkVerifi
     let lower : (f : FnGraph) -> Recurrent f -> ST s (row f)
         lower f edge = do
           let emit : (TailStats -> TailStats) -> FnGraph -> ST s (row f)
-              emit bump g = modifySTRef stats bump >> pure (offer g %search)
+              emit bump g = modifySTRef stats bump >> pure (offer g)
           inMulti <- testBitST multi f.fnId
           plan <- ifST inMulti (pure Nothing) (planTrmcST noteLog layouts f)
           case plan of
@@ -828,7 +819,7 @@ runTailPassWithNotes {hw} src cfg layouts job = takeInput job (\(Given (MkVerifi
               Nothing <- lowerBoolAccumInFnST layouts plain totalFns f | Just g => emit ({ accumLoopsLowered $= S }) g
               maybe (pure keep) (emit ({ selfLoopsLowered $= S })) !(lowerSelfST f edge)
     done <- sweep {stable = \f => recurs f = False} {task = \f => Recurrent f}
-                  src (Just layouts) PhPostMemory mod1 tailGate lower (\_ => pure ())
+                  src (Just layouts) PhPostMemory mod1 linked tailGate lower (\_ => pure ())
     -- New workers follow their entries and never enter this input sweep.
     extra <- readSTRef workers
     end <- readSTRef next
@@ -836,4 +827,6 @@ runTailPassWithNotes {hw} src cfg layouts job = takeInput job (\(Given (MkVerifi
           [] => output done
           _ => let ws = factsFrom [] mod1.nextFn extra in
                { fns $= concatMap (\f => f :: factAt ws f.fnId), nextFn := end } (output done)
-    pure (Revised (out, !(readSTRef stats), !(readOptNotesST noteLog)) (compose (evidence done) %search))))
+    -- A4 R2 boundary: produces real TRMC/AccumLoop/BoolAccum/SelfLoop module;
+    -- needs A4's public PhPostMemory -> PhPostTRMC constructor on Sweep.Revision.
+    pure (Revised (out, !(readSTRef stats), !(readOptNotesST noteLog)) (evidence done))))

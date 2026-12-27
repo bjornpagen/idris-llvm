@@ -2,8 +2,10 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module UOp.Emit.Delivery
 
+import Control.WellFounded
 import Data.Buffer
 import Data.DPair
+import Data.Nat
 import Front
 import System.File
 import UOp.Arena
@@ -32,8 +34,83 @@ readArtifact path wanted = do
       pure (Right (if got == n then Just buf else Nothing))
   maybe (throwE (StaleRequest path)) pure result
 
--- Keep only the current wire record as a list. Grow one packed buffer
--- before opening the file so allocation errors leave the destination alone.
+-- Separate local chunk index (`[0, span)`) from stream index (`[base, base + span)`).
+-- Erased bounds prove neither buffer can be indexed out of range across chunk seams.
+compareChunk : {0 totalBytes : Nat} -> (actual, expected : Buffer) -> (base, span, rem : Nat) ->
+               (0 fitChunk : LTE rem span) -> (0 fitStream : LTE (base + span) totalBytes) ->
+               IO Bool
+compareChunk _ _ _ _ Z _ _ = pure True
+compareChunk actual expected base span (S k) fitChunk fitStream = do
+  let local  : Nat = minus span (S k)
+      stream : Nat = base + local
+  x <- getBits8 actual (cast local)
+  y <- getBits8 expected (cast stream)
+  if x == y
+    then compareChunk actual expected base span k (lteSuccLeft fitChunk) fitStream
+    else pure False
+
+-- O(1) runtime `lte` soundness returning erased proofs (zero `LTESucc` allocation).
+0 lteBoolSound : (m, n : Nat) -> lte m n = True -> LTE m n
+lteBoolSound Z     _     _ = LTEZero
+lteBoolSound (S _) Z     p = absurd p
+lteBoolSound (S m) (S n) p = LTESucc (lteBoolSound m n p)
+
+0 minusLte : (k, j : Nat) -> LTE (minus k j) k
+minusLte k     Z     = rewrite minusZeroRight k in reflexive
+minusLte Z     (S _) = LTEZero
+minusLte (S k) (S j) = lteSuccRight (minusLte k j)
+
+0 minusPosLt : (rem, d : Nat) -> LT Z rem -> LT Z d -> LT (minus rem d) rem
+minusPosLt (S k) (S j) _ _ = LTESucc (minusLte k j)
+
+0 plusMinusEq : (base, span, rem, tot : Nat) -> LTE span rem -> base + rem = tot ->
+                (base + span) + minus rem span = tot
+plusMinusEq base span rem tot spLe eq =
+  rewrite sym (plusAssociative base span (minus rem span)) in
+  rewrite plusCommutative span (minus rem span) in
+  rewrite plusMinusLte span rem spLe in eq
+
+data ChunkSpan : (cap, rem : Nat) -> Type where
+  MkSpan : (span : Nat) -> (0 pos : LT Z span) -> (0 fit : LTE span rem) -> ChunkSpan cap rem
+
+pickSpan : (cap, rem : Nat) -> (0 cPos : LT Z cap) -> (0 rPos : LT Z rem) -> ChunkSpan cap rem
+pickSpan cap rem cPos rPos with (lte cap rem) proof eq
+  _ | True  = MkSpan cap cPos (lteBoolSound cap rem eq)
+  _ | False = MkSpan rem rPos reflexive
+
+-- One canonical chunked verification shared by both `Save` and `Revalidate`.
+-- Carries `0 eq : base + rem = totalBytes` so `span <= rem` derives `base + span <= totalBytes`
+-- with zero per-chunk `isLTE` / runtime bound checks.
+verifyStream : File -> Buffer -> Nat -> IO (Either FileError Bool)
+verifyStream file expected totalBytes = do
+  Right sz <- fileSize file | Left err => pure (Left err)
+  if sz /= cast totalBytes then pure (Right False) else case totalBytes of
+    Z => pure (Right True)
+    S r0 => do
+      let MkSpan bufCap capPos _ = pickSpan 65536 (S r0) (LTESucc LTEZero) (LTESucc LTEZero)
+      Just chunk <- newBuffer (cast bufCap) | Nothing => pure (Left FileReadError)
+      go chunk (S r0) bufCap capPos 0 (S r0) Refl (sizeAccessible (S r0))
+  where
+    go : Buffer -> (0 tot : Nat) -> (bufCap : Nat) -> (0 capPos : LT Z bufCap) ->
+         (base, rem : Nat) -> (0 eq : base + rem = tot) ->
+         (0 acc : SizeAccessible rem) -> IO (Either FileError Bool)
+    go chunk _ _ _ _ Z _ _ = do
+      Right extra <- readBufferData file chunk 0 1 | Left err => pure (Left err)
+      pure (Right (extra == 0))
+    go chunk tot bufCap capPos base (S r) eq (Access rec) = do
+      let MkSpan span spanPos spanLe = pickSpan bufCap (S r) capPos (LTESucc LTEZero)
+          0 fitStream : LTE (base + span) tot
+          fitStream = rewrite sym eq in plusLteMonotone reflexive spanLe
+          0 nextEq : (base + span) + minus (S r) span = tot
+          nextEq = plusMinusEq base span (S r) tot spanLe eq
+      Right got <- readBufferData file chunk 0 (cast span) | Left err => pure (Left err)
+      if got /= cast span then pure (Right False) else do
+        ok <- compareChunk chunk expected base span span reflexive fitStream
+        if ok
+          then go chunk tot bufCap capPos (base + span) (minus (S r) span) nextEq
+                 (rec (minus (S r) span) (minusPosLt (S r) span (LTESucc LTEZero) spanPos))
+          else pure (Right False)
+
 capture : RequestUse -> (hw : HwTarget) -> String -> (source : SourceGraph hw imports) ->
           (0 canonical : CanonicalCapture hw source) -> Build ()
 capture use hw path source _ = do
@@ -43,20 +120,20 @@ capture use hw path source _ = do
   liftIO (fillBuf buf 0 header)
   writeFns buf size size source.input.mod.fns
   where
-    match : Buffer -> Buffer -> Nat -> Build ()
-    match _ _ Z = pure ()
-    match buf expected (S i) = do
-      x <- getBits8 buf (cast i)
-      y <- getBits8 expected (cast i)
-      unless (x == y) (throwE (StaleRequest path))
-      match buf expected i
+    verifyFile : Buffer -> Int -> CompileError -> Build ()
+    verifyFile buf used onBad = do
+      ok <- onFile (OpenRequest path) $ withFile path Read pure $ \h =>
+        if used < 0
+          then pure (Right False)
+          else verifyStream h buf (cast used)
+      unless ok (throwE onBad)
 
     writeFns : Buffer -> Int -> Int -> List FnGraph -> Build ()
     writeFns buf _ used [] = case use of
-      Save => onFile (WriteRequest path) (mapFst fst <$> writeBufferToFile path buf used)
-      Revalidate => do
-        expected <- readArtifact path (Just used)
-        match buf expected (cast used)
+      Save => do
+        onFile (WriteRequest path) (mapFst fst <$> writeBufferToFile path buf used)
+        verifyFile buf used (ArtifactWriteFailed path)
+      Revalidate => verifyFile buf used (StaleRequest path)
     writeFns buf cap used (fg :: rest) = do
       let body = encodeFnBody fg
           end = used + cast (length body)

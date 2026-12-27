@@ -93,32 +93,7 @@ nodeLookupAbove k (Branch p b l r) =
                 Nothing  => Just (nodeLeast r)
          else nodeLookupAbove k r
 
--- Dedicated first-order insert (zero closure allocation or apply dispatch).
-nodeInsert : Key -> v -> Node v -> Node v
-nodeInsert k val leaf@(Leaf lk _) =
-  if k == lk
-    then Leaf k val
-    else join k (Leaf k val) lk leaf
-nodeInsert k val node@(Branch p b l r) =
-  if matchPrefix k p b
-    then if prim__and_Int k b == 0
-           then Branch p b (nodeInsert k val l) r
-           else Branch p b l (nodeInsert k val r)
-    else join k (Leaf k val) p node
-
--- Insert only when `k` is absent (first-order right-leaf helper for `mergeLeft`).
-nodeInsertKeep : Key -> v -> Node v -> Node v
-nodeInsertKeep k val leaf@(Leaf lk _) =
-  if k == lk
-    then leaf
-    else join k (Leaf k val) lk leaf
-nodeInsertKeep k val node@(Branch p b l r) =
-  if matchPrefix k p b
-    then if prim__and_Int k b == 0
-           then Branch p b (nodeInsertKeep k val l) r
-           else Branch p b l (nodeInsertKeep k val r)
-    else join k (Leaf k val) p node
-
+-- Insert only when `k` is absent (used by `mergeLeft` via `mergeWith const`).
 nodeInsertWith : (v -> v -> v) -> Key -> v -> Node v -> Node v
 nodeInsertWith f k val leaf@(Leaf lk lv) =
   if k == lk
@@ -168,24 +143,7 @@ nodeMap : (a -> b) -> Node a -> Node b
 nodeMap f (Leaf k v) = Leaf k (f v)
 nodeMap f (Branch p b l r) = Branch p b (nodeMap f l) (nodeMap f r)
 
--- First-order left-biased merge of two same-sign tries (zero closure allocations).
-nodeMergeLeft : Node v -> Node v -> Node v
-nodeMergeLeft (Leaf k1 v1) t2 = nodeInsert k1 v1 t2
-nodeMergeLeft t1 (Leaf k2 v2) = nodeInsertKeep k2 v2 t1
-nodeMergeLeft t1@(Branch p1 b1 l1 r1) t2@(Branch p2 b2 l2 r2) =
-  if b1 == b2 && p1 == p2
-    then Branch p1 b1 (nodeMergeLeft l1 l2) (nodeMergeLeft r1 r2)
-    else if b1 > b2 && matchPrefix p2 p1 b1
-           then if prim__and_Int p2 b1 == 0
-                  then Branch p1 b1 (nodeMergeLeft l1 t2) r1
-                  else Branch p1 b1 l1 (nodeMergeLeft r1 t2)
-           else if b2 > b1 && matchPrefix p1 p2 b2
-                  then if prim__and_Int p1 b2 == 0
-                         then Branch p2 b2 (nodeMergeLeft t1 l2) r2
-                         else Branch p2 b2 l2 (nodeMergeLeft t1 r2)
-                  else join p1 t1 p2 t2
-
--- Merge two same-sign tries, skipping disjoint subtrees in O(1).
+-- Unified merge for two same-sign tries, skipping disjoint subtrees in O(1).
 nodeMergeWith : (v -> v -> v) -> Node v -> Node v -> Node v
 nodeMergeWith f (Leaf k1 v1) t2 = nodeInsertWith f k1 v1 t2
 nodeMergeWith f t1 (Leaf k2 v2) = nodeInsertWith (\newV, oldV => f oldV newV) k2 v2 t1
@@ -259,13 +217,7 @@ insertWith f k v (Both n p) =
 
 export
 insert : Int -> v -> IntMap v -> IntMap v
-insert k v Empty = if k < 0 then Neg (Leaf k v) else NonNeg (Leaf k v)
-insert k v (Neg n) = if k < 0 then Neg (nodeInsert k v n) else Both n (Leaf k v)
-insert k v (NonNeg p) = if k < 0 then Both (Leaf k v) p else NonNeg (nodeInsert k v p)
-insert k v (Both n p) =
-  if k < 0
-    then Both (nodeInsert k v n) p
-    else Both n (nodeInsert k v p)
+insert = insertWith const
 
 export
 singleton : Int -> v -> IntMap v
@@ -361,17 +313,7 @@ merge = mergeWith (<+>)
 ||| Left-biased merge, also keeps the ordering specified by the left map.
 export
 mergeLeft : IntMap v -> IntMap v -> IntMap v
-mergeLeft Empty y = y
-mergeLeft x Empty = x
-mergeLeft (Neg n1) (Neg n2) = Neg (nodeMergeLeft n1 n2)
-mergeLeft (Neg n1) (NonNeg p2) = Both n1 p2
-mergeLeft (Neg n1) (Both n2 p2) = Both (nodeMergeLeft n1 n2) p2
-mergeLeft (NonNeg p1) (Neg n2) = Both n2 p1
-mergeLeft (NonNeg p1) (NonNeg p2) = NonNeg (nodeMergeLeft p1 p2)
-mergeLeft (NonNeg p1) (Both n2 p2) = Both n2 (nodeMergeLeft p1 p2)
-mergeLeft (Both n1 p1) (Neg n2) = Both (nodeMergeLeft n1 n2) p1
-mergeLeft (Both n1 p1) (NonNeg p2) = Both n1 (nodeMergeLeft p1 p2)
-mergeLeft (Both n1 p1) (Both n2 p2) = Both (nodeMergeLeft n1 n2) (nodeMergeLeft p1 p2)
+mergeLeft = mergeWith const
 
 export
 Semigroup v => Semigroup (IntMap v) where

@@ -18,6 +18,7 @@ import UOp.Emit.PTX.Reduce
 import UOp.Emit.PTX.Types
 import UOp.Op
 import UOp.Schedule.Contraction
+import UOp.Schedule.Search
 import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Types
@@ -150,35 +151,8 @@ emitShuffleP ig nd sm st0 =
                     ShflIdx       => "idx"
                     ShflBroadcast => "idx"
           clamp = case sm of ShflUp => "0"; _ => "31"
-          shfl1 : String -> String -> PtxState -> PtxState
-          shfl1 d a = insn ("shfl.sync." ++ modeS ++ ".b32 " ++ d ++ ", " ++ a ++ ", "
-                            ++ lane32 ++ ", " ++ clamp ++ ", 0xffffffff;")
-      let (dst, s2) = allocS (ptxScalarRegClass valSc) s1
-          shflFloat32 : PtxState -> PtxState
-          shflFloat32 s =
-            let (b0, sa) = rB32 s; (b1, sb) = rB32 sa
-            in mov ".b32" dst b1 (shfl1 b1 b0 (mov ".b32" b0 valR sb))
-          shfl64 : PtxState -> PtxState
-          shfl64 s =
-            let (l0, s3) = rB32 s; (h0, s4) = rB32 s3; (l1, s5) = rB32 s4; (h1, s6) = rB32 s5
-            in op2 "mov.b64" dst ("{" ++ l1 ++ ", " ++ h1 ++ "}")
-               $ shfl1 h1 h0 $ shfl1 l1 l0
-               $ op2 "mov.b64" ("{" ++ l0 ++ ", " ++ h0 ++ "}") valR s6
-      case valSc of
-        PSBool =>
-          let (b0, s3) = rB32 s2; (b1, s4) = rB32 s3
-              s5 = op3 "setp.ne.u32" dst b1 "0"
-                 $ shfl1 b1 b0
-                 $ insn ("selp.u32 " ++ b0 ++ ", 1, 0, " ++ valR ++ ";") s4
-          in Right (bindP nd.nodeId dst s5)
-        PSInt W64 _   => Right (bindP nd.nodeId dst (shfl64 s2))
-        PSFloat PF64  => Right (bindP nd.nodeId dst (shfl64 s2))
-        PSInt W32 _   => Right (bindP nd.nodeId dst (shfl1 dst valR s2))
-        PSInt W16 _   => Right (bindP nd.nodeId dst (shfl1 dst valR s2))
-        PSInt W8  _   => Right (bindP nd.nodeId dst (shfl1 dst valR s2))
-        PSFloat PF32  => Right (bindP nd.nodeId dst (shflFloat32 s2))
-        PSFloat PF16  => Right (bindP nd.nodeId dst (shflFloat32 s2))
-        PSFloat PBF16 => Right (bindP nd.nodeId dst (shflFloat32 s2))
+          (dst, s2) = allocS (ptxScalarRegClass valSc) s1
+      Right (bindP nd.nodeId dst (emitShflSyncP modeS clamp lane32 valSc dst valR "0xffffffff" s2))
     _ => ptxArity nd
   where
     laneTo32 : PtxScalarTy -> Ty -> String -> PtxState -> Either PtxFault (String, PtxState)
@@ -187,54 +161,51 @@ emitShuffleP ig nd sm st0 =
     laneTo32 _ origTy _ _ = Left (PtxLane nd.nodeId origTy)
 
 mutual
-  emitStmtsListP : GpuArtifact p -> Nat -> List GpuSite -> PtxState -> Either PtxFault PtxState
-  emitStmtsListP _ _ [] st = Right st
-  emitStmtsListP kernel depth (site :: rest) st = do
-    st1 <- case site of
-      BindLabel child => declareP child st
-      EmitBinding n => emitStmtP kernel depth n st
-    emitStmtsListP kernel depth rest st1
+  emitStmtsListP : GpuArtifact p -> (rem : List RegionNode) -> (0 acc : AccLT (length rem)) ->
+                   List GpuSite -> PtxState -> Either PtxFault (SubRegions rem PtxState)
+  emitStmtsListP _ rem _ [] st = Right (DoneRegions st rem reflexive)
+  emitStmtsListP kernel rem acc (site :: rest) st = do
+    DoneRegions st1 rem1 le1 <- case site of
+      BindLabel child => (\s => DoneRegions s rem reflexive) <$> declareP child st
+      EmitBinding n => emitStmtP kernel rem acc n st
+    DoneRegions st2 rem2 le2 <- emitStmtsListP kernel rem1 (accWeaken le1 acc) rest st1
+    pure (DoneRegions st2 rem2 (subTrans le2 le1))
 
-  emitBodyP : GpuArtifact p -> Nat -> RegionId -> PtxReturnTarget -> PtxState -> Either PtxFault PtxState
-  emitBodyP kernel depth rid out st = do
-    s <- emitRegionP kernel depth rid out [] ({pendingJoins := []} st)
-    pure ({pendingJoins := st.pendingJoins} s)
+  emitBodyP : GpuArtifact p -> (rem : List RegionNode) -> (0 acc : AccLT (length rem)) ->
+              RegionId -> PtxReturnTarget -> PtxState -> Either PtxFault (StrictSubRegions rem PtxState)
+  emitBodyP kernel rem acc rid out st = do
+    DoneStrict s rest lt <- emitRegionP kernel rem acc rid out [] ({pendingJoins := []} st)
+    pure (DoneStrict ({pendingJoins := st.pendingJoins} s) rest lt)
 
-  emitSerialP : GpuArtifact p -> Nat -> RegionId -> UOpId -> UOpId ->
-                (String -> PtxReturnTarget) -> PtxState -> Either PtxFault PtxState
-  emitSerialP kernel depth body extent param exit st = do
+  emitSerialP : GpuArtifact p -> (rem : List RegionNode) -> (0 acc : AccLT (length rem)) ->
+                RegionId -> UOpId -> UOpId -> (String -> PtxReturnTarget) -> PtxState ->
+                Either PtxFault (StrictSubRegions rem PtxState)
+  emitSerialP kernel rem acc body extent param exit st = do
     limit <- lookupRegP st extent
     let (iv, s1) = r64 st
         (hdr, s2) = freshLbl "lp_hdr" (mov ".b64" iv "0" s1)
         (step,s3) = freshLbl "lp_step" s2
         (end, s4) = freshLbl "lp_end" s3
         s5 = brUnless "lt.s64" iv limit end (label hdr s4)
-    s6 <- emitBodyP kernel depth body (exit step) (bindP param iv s5)
-    Right (label end (insn ("bra " ++ hdr ++ ";") (op3 "add.u64" iv iv "1" (label step s6))))
+    DoneStrict s6 rem1 lt <- emitBodyP kernel rem acc body (exit step) (bindP param iv s5)
+    Right (DoneStrict (label end (insn ("bra " ++ hdr ++ ";") (op3 "add.u64" iv iv "1" (label step s6)))) rem1 lt)
 
-  emitReduceStepP : GpuArtifact p -> Nat -> RegionId -> String -> AcOp -> PtxScalarTy ->
-                    PtxState -> Either PtxFault PtxState
-  emitReduceStepP _ Z rid _ _ _ _ = Left (PtxDevice (RegionDepth rid))
-  emitReduceStepP kernel (S depth) bodyRgn accReg ac accSc st0 = do
-    let (stepL, s1) = freshLbl "red_step" st0
-    s2 <- emitBodyP kernel depth bodyRgn (RetReduceVal accReg ac accSc stepL) s1
-    Right (label stepL s2)
-
-  emitStmtP : GpuArtifact p -> Nat -> UOpNode -> PtxState -> Either PtxFault PtxState
-  emitStmtP _ Z nd _ = Left (PtxDevice (RegionDepth nd.home))
-  emitStmtP kernel (S depth) nd st0 = do
+  emitStmtP : GpuArtifact p -> (rem : List RegionNode) -> (0 acc : AccLT (length rem)) ->
+              UOpNode -> PtxState -> Either PtxFault (SubRegions rem PtxState)
+  emitStmtP kernel rem acc nd st0 = do
     let spec = artifactSpec kernel
         ig = indexKernel spec
+        done = \s => Right (DoneRegions s rem reflexive)
     ready <- demandP kernel nd.src st0
     let st = if nd.ty == TUnit then markUnitEmittedP nd.nodeId ready else ready
-    if gpuExpression nd then emitExpressionP kernel nd st else case nd.instr of
-      InstAlloc _ => mapFst PtxDevice (scratchAt spec nd.nodeId) >>= \b => allocateScratchP spec b st
-      InstSync FenceThread => Right st
-      InstSync ArriveWarp  => Right (insn "bar.warp.sync 0xffffffff;" st)
-      InstSync ArriveCta   => Right (insn "bar.sync 0;" st)
-      InstSync FenceDevice => Right (insn "membar.gl;" st)
-      InstSync FenceSystem => Right (insn "membar.sys;" st)
-      InstShuffle sm => emitShuffleP ig nd sm st
+    if gpuExpression nd then (\s => DoneRegions s rem reflexive) <$> emitExpressionP kernel nd st else case nd.instr of
+      InstAlloc _ => mapFst PtxDevice (scratchAt spec nd.nodeId) >>= \b => (\s => DoneRegions s rem reflexive) <$> allocateScratchP spec b st
+      InstSync FenceThread => done st
+      InstSync ArriveWarp  => done (insn "bar.warp.sync 0xffffffff;" st)
+      InstSync ArriveCta   => done (insn "bar.sync 0;" st)
+      InstSync FenceDevice => done (insn "membar.gl;" st)
+      InstSync FenceSystem => done (insn "membar.sys;" st)
+      InstShuffle sm => (\s => DoneRegions s rem reflexive) <$> emitShuffleP ig nd sm st
       InstLoad =>
         case nd.src of
           [buf, ix] => do
@@ -243,7 +214,7 @@ mutual
             unless (isArrayTy bufTy && arrayElemTy bufTy == nd.ty) (Left (PtxTypeMismatch nd.nodeId nd.op))
             (addr, sh, s1) <- emitIndexedAddrP ig buf [ix] elSc st
             let (val, s2) = emitLoadScalarP elSc addr (if sh then ".shared" else ".global") s1
-            Right (bindP nd.nodeId val s2)
+            done (bindP nd.nodeId val s2)
           _ => ptxArity nd
       InstStore =>
         case nd.src of
@@ -254,76 +225,84 @@ mutual
             unless (isArrayTy bufTy && arrayElemTy bufTy == valTy) (Left (PtxTypeMismatch nd.nodeId nd.op))
             (addr, sh, s1) <- emitIndexedAddrP ig buf [ix] elSc st
             valR <- lookupRegP s1 val
-            Right (emitStoreScalarP elSc addr valR sh s1)
+            done (emitStoreScalarP elSc addr valR sh s1)
           _ => ptxArity nd
       InstRange {} => do
         (binding, ext, body, p0) <- mapFst PtxDevice (plannedRange spec nd)
         case binding of
-          BindSeqLoop _ => emitSerialP kernel depth body ext p0 RetRangeExit st
+          BindSeqLoop _ => do
+            DoneStrict s1 rem1 lt <- emitSerialP kernel rem acc body ext p0 RetRangeExit st
+            Right (DoneRegions s1 rem1 (lteSuccLeft lt))
           PerThread coord => do
             limit <- lookupRegP st ext
             let (end, s1) = freshLbl "rng_end" st
                 (iv, s2) = threadIndexP coord s1
                 s3 = brUnless "lt.s64" iv limit end s2
-            s4 <- emitBodyP kernel depth body (RetRangeExit end) (bindP p0 iv s3)
-            Right (label end s4)
+            DoneStrict s4 rem1 lt <- emitBodyP kernel rem acc body (RetRangeExit end) (bindP p0 iv s3)
+            Right (DoneRegions (label end s4) rem1 (lteSuccLeft lt))
       InstReduce {} => do
         (red, p0) <- mapFst PtxDevice (plannedReduction spec nd)
         accSc <- parsePtxScalarTy red.accTy
         seed <- lookupRegP st red.seed
-        let (acc, s1) = allocS (ptxScalarRegClass accSc) st
-        s2 <- emitSerialP kernel depth red.bodyId red.extent p0 (RetReduceVal acc red.combiner accSc)
-                (emitCopyScalarP accSc acc seed s1)
-        Right (bindP nd.nodeId acc s2)
+        let (rAcc, s1) = allocS (ptxScalarRegClass accSc) st
+        DoneStrict s2 rem1 lt <- emitSerialP kernel rem acc red.bodyId red.extent p0 (RetReduceVal rAcc red.combiner accSc)
+                                   (emitCopyScalarP accSc rAcc seed s1)
+        Right (DoneRegions (bindP nd.nodeId rAcc s2) rem1 (lteSuccLeft lt))
       _      => Left (PtxDevice (UnsupportedOp nd.nodeId nd.op))
 
-  emitSwitchArmBodiesP : GpuArtifact p -> Nat -> PtxReturnTarget -> List (RegionId, String) ->
-                         String -> List (String, RegionId) -> PtxState -> Either PtxFault PtxState
-  emitSwitchArmBodiesP _ _ _ _ _ [] st = Right st
-  emitSwitchArmBodiesP kernel depth retTgt activeLoops endL ((lbl, tgt) :: rest) st0 = do
-    st1 <- emitRegionP kernel depth tgt retTgt activeLoops (label lbl st0)
-    emitSwitchArmBodiesP kernel depth retTgt activeLoops endL rest (insn ("bra " ++ endL ++ ";") st1)
+  emitSwitchArmBodiesP : GpuArtifact p -> (rem : List RegionNode) -> (0 acc : AccLT (length rem)) ->
+                         PtxReturnTarget -> List (RegionId, String) -> String -> List (String, RegionId) ->
+                         PtxState -> Either PtxFault (SubRegions rem PtxState)
+  emitSwitchArmBodiesP _ rem _ _ _ _ [] st = Right (DoneRegions st rem reflexive)
+  emitSwitchArmBodiesP kernel rem acc@(MkAccLT step) retTgt activeLoops endL ((lbl, tgt) :: rest) st0 = do
+    DoneStrict st1 rem1 lt1 <- emitRegionP kernel rem acc tgt retTgt activeLoops (label lbl st0)
+    DoneRegions st2 rem2 le2 <- emitSwitchArmBodiesP kernel rem1 (step (length rem1) lt1) retTgt activeLoops endL rest (insn ("bra " ++ endL ++ ";") st1)
+    pure (DoneRegions st2 rem2 (subTrans le2 (lteSuccLeft lt1)))
 
-  flushPendingJoinsP : GpuArtifact p -> Nat -> RegionId -> PtxReturnTarget -> List (RegionId, String) ->
-                       PtxState -> Either PtxFault PtxState
-  flushPendingJoinsP kernel depth owner retTgt activeLoops st = do
-    Just (jid, scope, rest) <- pure (localJoin owner st.pendingJoins) | Nothing => Right st
-    let S d = depth | Z => Left (PtxDevice (PendingJoinDepth (length st.pendingJoins)))
-    body <- emitRegionP kernel d jid retTgt activeLoops
-              (label ("L_join_r" ++ show jid) ({ pendingJoins := rest, varMap := scope } st))
-    flushPendingJoinsP kernel d owner retTgt activeLoops body
+  flushPendingJoinsP : GpuArtifact p -> (rem : List RegionNode) -> (0 acc : AccLT (length rem)) ->
+                       RegionId -> PtxReturnTarget -> List (RegionId, String) -> PtxState ->
+                       Either PtxFault (SubRegions rem PtxState)
+  flushPendingJoinsP kernel rem acc@(MkAccLT step) owner retTgt activeLoops st = do
+    Just (jid, scope, rest) <- pure (localJoin owner st.pendingJoins) | Nothing => Right (DoneRegions st rem reflexive)
+    DoneStrict body rem1 lt1 <- emitRegionP kernel rem acc jid retTgt activeLoops
+                                  (label ("L_join_r" ++ show jid) ({ pendingJoins := rest, varMap := scope } st))
+    DoneRegions final rem2 le2 <- flushPendingJoinsP kernel rem1 (step (length rem1) lt1) owner retTgt activeLoops body
+    pure (DoneRegions final rem2 (subTrans le2 (lteSuccLeft lt1)))
 
-  emitRegionP : GpuArtifact p -> Nat -> RegionId -> PtxReturnTarget -> List (RegionId, String) ->
-                PtxState -> Either PtxFault PtxState
-  emitRegionP _ Z rid _ _ _ = Left (PtxDevice (RegionDepth rid))
-  emitRegionP kernel (S depth) rgnId retTgt activeLoops st0 = do
+  emitRegionP : GpuArtifact p -> (rem : List RegionNode) -> (0 acc : AccLT (length rem)) ->
+                RegionId -> PtxReturnTarget -> List (RegionId, String) -> PtxState ->
+                Either PtxFault (StrictSubRegions rem PtxState)
+  emitRegionP kernel rem (MkAccLT step) rgnId retTgt activeLoops st0 = do
     let ig = indexKernel (artifactSpec kernel)
-    let Just rn = findRgnM ig rgnId | Nothing => Left (PtxDevice (MissingRegion rgnId))
+    Just (CutRegion rn rest lt0) <- pure (takeRegion rgnId rem) | Nothing => Left (PtxDevice (RegionDepth rgnId))
+    let 0 acc1 = step (length rest) lt0
     spine <- mapFst PtxDevice (gpuSpine ig rn)
-    st1 <- emitStmtsListP kernel depth spine st0
+    DoneRegions st1 rem1 le1 <- emitStmtsListP kernel rest acc1 spine st0
     let Just term = findNodeM ig rn.term | Nothing => Left (PtxDevice (MissingTerminator rgnId rn.term))
     ready <- demandP kernel term.src st1
-    st2 <- emitTermP kernel depth rn term retTgt activeLoops ready
-    end <- flushPendingJoinsP kernel depth rgnId retTgt activeLoops st2
-    pure ({varMap := st0.varMap} end)
+    DoneRegions st2 rem2 le2 <- emitTermP kernel rem1 (accWeaken le1 acc1) rn term retTgt activeLoops ready
+    DoneRegions end rem3 le3 <- flushPendingJoinsP kernel rem2 (accWeaken (subTrans le2 le1) acc1) rgnId retTgt activeLoops st2
+    pure (DoneStrict ({varMap := st0.varMap} end) rem3 (subLT (subTrans le3 (subTrans le2 le1)) lt0))
 
-  emitTermP : GpuArtifact p -> Nat -> RegionNode -> UOpNode -> PtxReturnTarget -> List (RegionId, String) ->
-              PtxState -> Either PtxFault PtxState
-  emitTermP kernel depth rn term retTgt activeLoops st =
+  emitTermP : GpuArtifact p -> (rem : List RegionNode) -> (0 acc : AccLT (length rem)) ->
+              RegionNode -> UOpNode -> PtxReturnTarget -> List (RegionId, String) ->
+              PtxState -> Either PtxFault (SubRegions rem PtxState)
+  emitTermP kernel rem acc rn term retTgt activeLoops st =
     let spec = artifactSpec kernel
-        ig = indexKernel spec in case term.instr of
+        ig = indexKernel spec
+        done = \s => Right (DoneRegions s rem reflexive) in case term.instr of
       InstReturn =>
         case retTgt of
-          RetKernel => if not ig.hasImplicitOut then Right (insn "ret;" st) else do
+          RetKernel => if not ig.hasImplicitOut then done (insn "ret;" st) else do
             [rv] <- pure term.src | _ => Left (PtxMissingResult spec.name)
             rvTy <- ptxValueTy ig rv
             sc <- parsePtxScalarTy rvTy
             unless (rvTy == spec.body.retTy) (Left (PtxReturnType spec.name))
             reg <- lookupRegP st rv
-            Right (insn "ret;" (storeResultP spec sc reg st))
+            done (insn "ret;" (storeResultP spec sc reg st))
           RetRangeExit stepL =>
-            if rn.kind == RgnRangeBody && null rn.decls then Right st
-            else Right (insn ("bra " ++ stepL ++ ";") st)
+            if rn.kind == RgnRangeBody && null rn.decls then done st
+            else done (insn ("bra " ++ stepL ++ ";") st)
           RetReduceVal accReg ac accSc stepL =>
             case term.src of
               [r0] => do
@@ -332,8 +311,8 @@ mutual
                 unless (r0Sc == accSc) (Left (PtxReductionResult term.nodeId))
                 r0R <- lookupRegP st r0
                 s1  <- emitCombineScalarP ac accSc accReg accReg r0R st
-                if rn.kind == RgnReduceBody && null rn.decls then Right s1
-                  else Right (insn ("bra " ++ stepL ++ ";") s1)
+                if rn.kind == RgnReduceBody && null rn.decls then done s1
+                  else done (insn ("bra " ++ stepL ++ ";") s1)
               _ => ptxArity term
       InstSwitch arms defR =>
         case term.src of
@@ -345,21 +324,23 @@ mutual
                 grouped = gpuArms arms defR
                 armPairs = map (\(t, _) => (armLabel t, t)) grouped
             s2 <- foldlM (\s, (t, keys) => foldlM (dispatch scSc scR (armLabel t)) s keys) s1 grouped
-            s3 <- emitRegionP kernel depth defR retTgt activeLoops s2
-            s4 <- emitSwitchArmBodiesP kernel depth retTgt activeLoops endL armPairs (insn ("bra " ++ endL ++ ";") s3)
-            Right (label endL s4)
+            DoneStrict s3 rem1 lt1 <- emitRegionP kernel rem acc defR retTgt activeLoops s2
+            let acc1 = case acc of MkAccLT step => step (length rem1) lt1
+            DoneRegions s4 rem2 le2 <- emitSwitchArmBodiesP kernel rem1 acc1 retTgt activeLoops endL armPairs (insn ("bra " ++ endL ++ ";") s3)
+            Right (DoneRegions (label endL s4) rem2 (subTrans le2 (lteSuccLeft lt1)))
           _ => ptxArity term
       InstJump targetR => do
         edge <- mapFst PtxDevice (gpuJump ig rn (map fst activeLoops) st.pendingJoins targetR term.src)
         s1 <- copyJumpArgsP ig edge.moves st
         case edge.transfer of
-          EnterJoin => Right (insn ("bra L_join_r" ++ show targetR ++ ";") s1)
+          EnterJoin => done (insn ("bra L_join_r" ++ show targetR ++ ";") s1)
           RepeatLoop => do
             Just lp <- pure (lookup targetR activeLoops) | Nothing => Left (PtxLoopLabel targetR)
-            Right (insn ("bra " ++ lp ++ ";") s1)
+            done (insn ("bra " ++ lp ++ ";") s1)
           EnterLoop =>
             let (lp, s2) = freshLbl ("loop_r" ++ show targetR) s1
-            in emitRegionP kernel depth targetR retTgt ((targetR, lp) :: activeLoops) (label lp s2)
+            in do DoneStrict s3 rem1 lt1 <- emitRegionP kernel rem acc targetR retTgt ((targetR, lp) :: activeLoops) (label lp s2)
+                  Right (DoneRegions s3 rem1 (lteSuccLeft lt1))
       _ => Left (PtxDevice (UnsupportedOp term.nodeId term.op))
     where
       armLabel : RegionId -> String
@@ -381,31 +362,34 @@ emitPtxBody {tier} artifact params = dispatch (artifactSpec artifact).launch Ref
     spec : GpuKernelSpec (ProfPtx tier)
     spec = artifactSpec artifact
 
-    depth : Nat
-    depth = S (S (length spec.body.regions) * 3)
+    redStep : RegionId -> String -> AcOp -> PtxScalarTy -> PtxState -> Either PtxFault PtxState
+    redStep bodyRgn accReg ac accSc st0 = do
+      let (stepL, s1) = freshLbl "red_step" st0
+      DoneStrict s2 _ _ <- emitBodyP artifact spec.body.regions (accNat (length spec.body.regions)) bodyRgn (RetReduceVal accReg ac accSc stepL) s1
+      Right (label stepL s2)
 
     spanFn : List UOpId -> PtxState -> Either PtxFault PtxState
     spanFn ss s = do
       sites <- mapFst PtxDevice (traverse (gpuBinding (indexKernel spec)) ss)
-      emitStmtsListP artifact depth sites s
+      (.state) <$> emitStmtsListP artifact spec.body.regions (accNat (length spec.body.regions)) sites s
 
     direct : PtxRemainderMode -> Either PtxFault (PtxBody (ProfPtx tier) artifact)
     direct mode = do
       allocs <- traverse sharedAlloc spec.buffers
       let align = foldl (\a, b => if b.role == RoleScalarArg then a else max a b.alignBytes) 1 (bindings params)
       st <- loadValidatedParamsP artifact params
-      code <- emitRegionP artifact depth spec.body.root RetKernel [] (bindSharedBuffers allocs st)
+      DoneStrict code _ _ <- emitRegionP artifact spec.body.regions (accNat (length spec.body.regions)) spec.body.root RetKernel [] (bindSharedBuffers allocs st)
       Right (Body allocs align mode code)
 
     dispatch : (lm : LaunchMapping (ProfPtx tier)) -> (0 picked : (artifactSpec artifact).launch = lm) ->
                Either PtxFault (PtxBody (ProfPtx tier) artifact)
     dispatch (MapTiledMma m) picked = emitTensorMma artifact params m picked
     dispatch (MapWarpPerRow n w rp rows wm) picked =
-      emitWarpButterflyReducePlan artifact params wm (RowPerWarp {n} {w} rp rows picked) spanFn (emitReduceStepP artifact depth)
+      emitWarpButterflyReducePlan artifact params wm (RowPerWarp {n} {w} rp rows picked) spanFn redStep
     dispatch (MapGlobalReduce w out wm) picked =
-      emitWarpButterflyReducePlan artifact params wm (SingleCta {w} out picked) spanFn (emitReduceStepP artifact depth)
-    dispatch (MapGroupPerRow {}) _ = Left PtxGroupReduce
-    dispatch (MapSingleGroup {}) _ = Left PtxGroupReduce
+      emitWarpButterflyReducePlan artifact params wm (SingleCta {w} out picked) spanFn redStep
+    dispatch (MapGroupPerRow {isMetal} _ _ _ _ _) _ = absurd isMetal
+    dispatch (MapSingleGroup {isMetal} _ _) _ = absurd isMetal
     dispatch MapScalar _ = direct RemNone
     dispatch (MapElement1D _) _ = direct RemExtentBounds
     dispatch (MapElement2D _ _) _ = direct RemExtentBounds

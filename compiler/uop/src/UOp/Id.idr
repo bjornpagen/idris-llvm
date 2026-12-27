@@ -8,6 +8,16 @@ import Decidable.Equality
 
 %default total
 
+0 eqNatSound : (m, n : Nat) -> (m == n) = True -> m = n
+eqNatSound Z     Z     _  = Refl
+eqNatSound Z     (S _) eq = absurd eq
+eqNatSound (S _) Z     eq = absurd eq
+eqNatSound (S m) (S n) eq = cong S (eqNatSound m n eq)
+
+0 eqNatSelf : (n : Nat) -> (n == n) = True
+eqNatSelf Z     = Refl
+eqNatSelf (S n) = eqNatSelf n
+
 ||| Instructions and block arguments share one numbering. Regions have another,
 ||| and so do the functions of a module.
 public export
@@ -79,9 +89,9 @@ Ord (Id space) where
 
 public export
 DecEq (Id space) where
-  decEq (MkId a) (MkId b) = case decEq a b of
-    Yes same => Yes (cong MkId same)
-    No apart => No (\same => apart (cong (.ordinal) same))
+  decEq (MkId a) (MkId b) with (a == b) proof eq
+    _ | True  = Yes (cong MkId (eqNatSound a b eq))
+    _ | False = No (\same => absurd (trans (sym eq) (replace {p = \k => (a == k) = True} (cong (.ordinal) same) (eqNatSelf a))))
 
 export
 Show (Id space) where
@@ -105,3 +115,51 @@ public export Extent (Bound space) (Id space) where slots = (.size)
 export
 0 ordinalInjective : {a, b : Id space} -> a.ordinal = b.ordinal -> a = b
 ordinalInjective {a = MkId _} {b = MkId _} Refl = Refl
+
+||| An id bound to an erased graph/world/scope owner so ids from two distinct
+||| graphs with identical counters or shapes cannot be mixed at typecheck time.
+export
+data ScopedId : {0 ownerTy : Type} -> (0 owner : ownerTy) -> IdSpace -> Type where
+  BindId : Id space -> ScopedId owner space
+
+export
+data ScopedBound : {0 ownerTy : Type} -> (0 owner : ownerTy) -> IdSpace -> Type where
+  BindBound : Bound space -> ScopedBound owner space
+
+public export
+(.rawId) : ScopedId owner space -> Id space
+(.rawId) (BindId u) = u
+
+public export
+(.rawBound) : ScopedBound owner space -> Bound space
+(.rawBound) (BindBound b) = b
+
+public export
+emptyScopedBound : ScopedBound owner space
+emptyScopedBound = BindBound emptyBound
+
+public export
+allotScoped : ScopedBound owner space -> (ScopedId owner space, ScopedBound owner space)
+allotScoped (BindBound b) = let (u, next) = allot b in (BindId u, BindBound next)
+
+public export
+scopedWithin : ScopedBound owner space -> ScopedId owner space -> Bool
+scopedWithin (BindBound b) (BindId u) = within b u
+
+public export
+Eq (ScopedId owner space) where
+  a == b = a.rawId == b.rawId
+
+public export
+Ord (ScopedId owner space) where
+  compare a b = compare a.rawId b.rawId
+
+public export
+DecEq (ScopedId owner space) where
+  decEq (BindId a) (BindId b) = case decEq a b of
+    Yes same => Yes (cong BindId same)
+    No apart => No (\same => apart (cong (.rawId) same))
+
+export
+0 eqScopedOrdinal : {a, b : ScopedId owner space} -> a.rawId.ordinal = b.rawId.ordinal -> a = b
+eqScopedOrdinal {a = BindId _} {b = BindId _} eq = cong BindId (ordinalInjective eq)

@@ -37,8 +37,8 @@ data Glued : Scoped where
   GlueClosed     : Env Term vars -> List (Term vars) -> ClosedTerm -> Glued vars
   GlueType       : FC -> Name -> Glued vars
   GlueErased     : FC -> Glued vars
-  GlueNF         : Defs -> Env Term vars -> NF vars -> Glued vars
-  GlueClosure    : Defs -> Env Term vars -> Closure vars -> Glued vars
+  GlueNF         : Env Term vars -> NF vars -> Glued vars
+  GlueClosure    : Env Term vars -> Closure vars -> Glued vars
 
 ||| Each argument crosses the preceding binders once, at its Pi.
 ||| A let adds a binder without consuming an argument.
@@ -66,8 +66,8 @@ getTerm (GlueTail same shift _ tm) = pure (rewrite sym same in weakenNs shift tm
 getTerm (GlueClosed _ args tm) = pure (useVarsClosed args tm)
 getTerm (GlueType loc u) = pure (TType loc u)
 getTerm (GlueErased loc) = pure (Erased loc Placeholder)
-getTerm (GlueNF defs env nf) = quoteType defs env nf
-getTerm (GlueClosure defs env clos) = quoteType defs env clos
+getTerm (GlueNF env nf) = do defs <- get Ctxt; quoteType defs env nf
+getTerm (GlueClosure env clos) = do defs <- get Ctxt; quoteType defs env clos
 
 export
 getNF : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} -> Glued vars -> Core (NF vars)
@@ -76,8 +76,8 @@ getNF (GlueTail same shift env tm) = do defs <- get Ctxt; nfTail defs same shift
 getNF (GlueClosed env args tm) = do defs <- get Ctxt; nfClosedWith defs env args tm
 getNF (GlueType loc u) = pure (NType loc u)
 getNF (GlueErased loc) = pure (NErased loc Placeholder)
-getNF (GlueNF _ _ nf) = pure nf
-getNF (GlueClosure defs _ clos) = evalClosure defs clos
+getNF (GlueNF _ nf) = pure nf
+getNF (GlueClosure _ clos) = do defs <- get Ctxt; evalClosure defs clos
 
 export
 gnf : {0 vars : Scope} -> Env Term vars -> Term vars -> Glued vars
@@ -102,7 +102,7 @@ gErased = GlueErased
 
 export
 glueBack : {0 vars : Scope} ->
-           Defs -> Env Term vars -> NF vars -> Glued vars
+           Env Term vars -> NF vars -> Glued vars
 glueBack = GlueNF
 
 export
@@ -130,16 +130,6 @@ fillHoles : {auto c : Ref Ctxt Defs} -> {0 free : Scope} ->
             Defs -> Env Term free -> Term free -> Core (Term free)
 fillHoles defs env tm
     = if foldMetas (\_, _, _ => True) False tm then normaliseHoles defs env tm else pure tm
-
-||| The normal form, its stuck applications followed at most `limit` deep,
-||| or, where they go deeper, the term `otherwise` makes (`quoteWithin`).
-export
-normaliseSizeLimit : {auto c : Ref Ctxt Defs} ->
-                     {0 free : Scope} ->
-                     Defs -> Nat ->
-                     Env Term free -> Term free -> (otherwise : Lazy (Core (Term free))) -> Core (Term free)
-normaliseSizeLimit defs limit env tm otherwise
-    = quoteWithin ReturnsEvery limit defs env !(nf defs env tm) otherwise
 
 export
 normaliseArgHoles : {auto c : Ref Ctxt Defs} ->

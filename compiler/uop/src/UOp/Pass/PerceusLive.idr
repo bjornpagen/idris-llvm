@@ -15,12 +15,31 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Types
 import UOp.Pass.Layout
-import UOp.Pass.Borrow
 import UOp.Pass.InlineGraph
 import UOp.Pass.STTables
 
 %hide Prelude.(>>)
 %default total
+
+public export
+anyInBitSetST : STSet (Id space) s -> List (Id space) -> ST s Bool
+anyInBitSetST bs = anyListST (testBitST bs)
+
+public export
+clearDirtyBitsST : STSet (Id space) s -> STVec s (Id space) -> ST s ()
+clearDirtyBitsST bs dirty = do
+  n <- lenSTVec dirty
+  forRangeST 0 n (\i => do mu <- readSTVec dirty i; whenJustST mu (clearBitST bs))
+  clearSTVec dirty
+
+export
+discoverST : STSet (Id space) s -> STVec s (Id space) -> STVec s (Id space) -> Id space -> ST s ()
+discoverST seen dirty pending u = do
+  False <- testBitST seen u | True => pure ()
+  setBitST seen u
+  _ <- pushSTVec dirty u
+  _ <- pushSTVec pending u
+  pure ()
 
 -- Flat O(1) per-function index (shared directly with Perceus RC & Reuse)
 
@@ -147,9 +166,9 @@ record OperandRoles where
   constructor MkOperandRoles
   consumed, borrowed : List UOpId
 
-classifyNodeOperandsST : CalleeModes -> FnIndexST s ->
+classifyNodeOperandsST : (FnId -> Maybe (List BlockArg)) -> FnIndexST s ->
                          STVec s UOpId -> STVec s UOpId -> UOpNode -> ST s OperandRoles
-classifyNodeOperandsST fnParamsMap idx consVec borVec nd = do
+classifyNodeOperandsST lookupCalleeArgs idx consVec borVec nd = do
   clearSTVec consVec; clearSTVec borVec
   case nd.instr of
     InstCon _ _ _       => addAll False nd.src
@@ -191,21 +210,28 @@ classifyNodeOperandsST fnParamsMap idx consVec borVec nd = do
     addByModes (Just modes) = foldOperandModes (\_, u, m => addRole (m == Borrow) u) () modes nd.src
 
     addCall : FnId -> ST s ()
-    addCall fn = addByModes (map ByArguments (calleeArgs fn fnParamsMap))
+    addCall fn = addByModes (map ByArguments (lookupCalleeArgs fn))
 
 -- 3. Scope ancestors, field promotion, and O(1) worklist backward liveness
 
--- Include the isolating region and stop there.
+-- Include the isolating region and stop there (cycle-safe via STBitSet).
 anyAncestorST : FnIndexST s -> (RegionId -> ST s Bool) -> RegionId -> ST s Bool
-anyAncestorST idx visit = walk (S idx.rgnCount)
-  where
-    walk : Nat -> RegionId -> ST s Bool
-    walk Z _ = pure False
-    walk (S k) r = do
+anyAncestorST idx visit start = do
+  seen <- newSTBitSet idx.rgnCap
+  curRef <- newSTRef start
+  hitRef <- newSTRef False
+  whileFuelST (S idx.rgnCap.size) $ do
+    r <- readSTRef curRef
+    vis <- testBitST seen r
+    ifST vis (pure False) $ do
+      setBitST seen r
       Just rn <- lookupST idx.rgnTbl r | Nothing => pure False
-      False <- visit r | True => pure True
-      let Just parent = rn.parent | Nothing => pure False
-      ifST (isIsolatedKind rn.kind) (pure False) (walk k parent)
+      stop <- visit r
+      ifST stop (writeSTRef hitRef True >> pure False) $ do
+        case rn.parent of
+          Nothing => pure False
+          Just parent => ifST (isIsolatedKind rn.kind) (pure False) (writeSTRef curRef parent >> pure True)
+  readSTRef hitRef
 
 public export
 record PerceusScopeST (0 s : Type) where
@@ -332,20 +358,9 @@ computeTermLiveIntoST idx sc live stk rn = do
 
 discoverScopeRgnsST : FnIndexST s -> RegionId -> ST s (List RegionId, STSet RegionId s)
 discoverScopeRgnsST idx rootR = do
-  seen <- newSTBitSet idx.rgnCap; stk <- newSTVec (min idx.rgnCap.size 32); out <- newSTVec (min idx.rgnCap.size 32)
-  _ <- pushSTVec stk rootR
-  whileFuelST (S idx.rgnCount) $ do
-    mR <- popSTVec stk
-    case mR of
-      Nothing => pure False
-      Just r => do
-        vis <- testBitST seen r
-        unlessST vis $ do
-          setBitST seen r; _ <- pushSTVec out r
-          mCh <- lookupST idx.scopeChildren r
-          whenJustST mCh (\ch => forEachST (reverse ch) (\c => do _ <- pushSTVec stk c; pure ()))
-        pure True
-  rgns <- toListSTVec out
+  rgns <- collectSubtreeRegionsST idx.rgnCap idx.scopeChildren rootR
+  seen <- newSTBitSet idx.rgnCap
+  forEachST rgns (setBitST seen)
   pure (rgns, seen)
 
 -- Precomputed per-scope region summaries & cross-region field promotion
@@ -403,26 +418,16 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
         case cur of Just (h :: t) => if h == nd.home then cur else Just (nd.home :: h :: t); _ => Just [nd.home])))))
   ancOfR <- newSTBitSet idx.rgnCap; fwdSet <- newSTBitSet idx.rgnCap
   loopSet <- newSTBitSet idx.rgnCap
-  rWork <- newSTVec 16; descVec <- newSTVec 16; loopVec <- newSTVec 8
+  loopVec <- newSTVec 8
   forEachST candidates (\rn => do
         let r = rn.rgnId
         clearAllST ancOfR
         _ <- anyAncestorST idx (\a => setBitST ancOfR a >> pure False) r
-        clearAllST fwdSet; clearAllST loopSet; clearSTVec rWork; clearSTVec descVec
-        mInitCh <- lookupST idx.scopeChildren r
-        whenJustST mInitCh (\ch => forEachST (reverse ch) (\c => do _ <- pushSTVec rWork c; pure ()))
-        whileFuelST (S idx.rgnCount) $ do
-          mCur <- popSTVec rWork
-          case mCur of
-            Nothing => pure False
-            Just cur => do
-              seen <- testBitST fwdSet cur
-              unlessST (cur == r || seen) $ do
-                setBitST fwdSet cur; _ <- pushSTVec descVec cur
-                mCh <- lookupST idx.scopeChildren cur
-                whenJustST mCh (\ch => forEachST (reverse ch) (\c => do _ <- pushSTVec rWork c; pure ()))
-              pure True
-        descRgns <- toListSTVec descVec
+        clearAllST fwdSet; clearAllST loopSet
+        fwdWork <- newVisitWorklist idx.rgnCap
+        descAll <- collectSubtreeRegionsST idx.rgnCap idx.scopeChildren r
+        let descRgns = filter (/= r) descAll
+        forEachST descRgns (setBitST fwdSet)
         let classifyTgts : List RegionId -> ST s ()
             classifyTgts ts = forEachST ts (\t => do
               inSc <- testBitST scopeSet t; inFwd <- testBitST fwdSet t
@@ -431,12 +436,10 @@ promoteFieldsInScopeST idx scopeRgns candidates scopeSet callMoves beyond promSe
                 whenJustST mTrn (\trn => do
                   isAnc <- testBitST ancOfR t
                   ifST (trn.kind == RgnLoop && isAnc) (setBitST loopSet t)
-                    (setBitST fwdSet t >> (do _ <- pushSTVec rWork t; pure ()))))
-        clearSTVec rWork; forEachST descRgns (\d => do _ <- pushSTVec rWork d; pure ())
-        mInitTgts <- lookupST rgnOutTgts r; whenJustST mInitTgts classifyTgts
-        whileFuelST (S idx.rgnCount) $ do
-          mCur <- popSTVec rWork
-          case mCur of Nothing => pure False; Just cur => do mT <- lookupST rgnOutTgts cur; whenJustST mT classifyTgts; pure True
+                    (setBitST fwdSet t >> ignore (pushWorklist fwdWork t))))
+        whenJustST !(lookupST rgnOutTgts r) classifyTgts
+        forEachST descRgns (\d => whenJustST !(lookupST rgnOutTgts d) classifyTgts)
+        drainVisitOnce fwdWork (\cur => whenJustST !(lookupST rgnOutTgts cur) classifyTgts)
         clearSTVec loopVec; forEachBitST loopSet (\lp => do _ <- pushSTVec loopVec lp; pure ())
         backLoops <- toListSTVec loopVec
         descHasCall <- anyInBitSetST rgnHasCall descRgns
@@ -570,8 +573,8 @@ computeLiveInFixpointST idx sc preds edgeCount = do
     bs <- newSTBitSet idx.nodeCap; insertST sc.liveInTbl r bs; setBitST inQueue r; _ <- pushSTVec workVec r
     pure ())
   curLive <- newSTBitSet idx.nodeCap; markStk <- newSTVec 32
-  -- A pop spends either the initial region visit or a new live bit
-  -- propagated along a predecessor edge. One bit can wake many edges.
+  -- Monotone backward bitset fixpoint over finite `|R| * |V|` state space:
+  -- each wake-up after the initial pass requires at least one new live bit.
   whileFuelST (length sc.scopeRgns + edgeCount * idx.nodeCap.size) $ do
     mR <- popSTVec workVec
     case mR of
@@ -595,8 +598,8 @@ computeLiveInFixpointST idx sc preds edgeCount = do
 ||| Full scope analysis in `Linear.ST`: scope discovery, `OpLoad` + cross-region
 ||| `OpField` ownership promotion, cached operand roles, and worklist liveness fixpoint.
 public export
-analyzePerceusScopeST : CalleeModes -> FnIndexST s -> RegionId -> ST s (PerceusScopeST s)
-analyzePerceusScopeST calls idx scopeRoot = do
+analyzePerceusScopeST : (FnId -> Maybe (List BlockArg)) -> FnIndexST s -> RegionId -> ST s (PerceusScopeST s)
+analyzePerceusScopeST lookupCalleeArgs idx scopeRoot = do
   (scopeRgns, scopeSet) <- discoverScopeRgnsST idx scopeRoot
   promSet <- newSTBitSet idx.nodeCap; unionInPlaceST promSet idx.basePromotedLoads
   callMoves <- newSTBitSet idx.nodeCap
@@ -617,7 +620,7 @@ analyzePerceusScopeST calls idx scopeRoot = do
             True <- testBitST scopeSet target | False => pure ()
             consNatMap preds target nd.home
             modifySTRef edges S
-          roles <- classifyNodeOperandsST calls idx consVec borVec nd
+          roles <- classifyNodeOperandsST lookupCalleeArgs idx consVec borVec nd
           whenST (nd.op == OpCall || nd.op == OpTailCall) (forEachST roles.consumed (setBitST callMoves))
           -- A constructor can take a record or rebuild it from fields.
           -- Observe a crossing only at a later constructor in this same

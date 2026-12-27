@@ -42,11 +42,11 @@ emitCrashCall fc loc payload = do
   let ctx = fc.emit
   plTxt <- internTextConstant ctx.mod (formatCrashLoc loc)
   let code = \cause => ci32 (cast (crashCauseCode cause))
-      (nm, argTys, args) : (String, List LlvmTy, List LlvmVal) = case payload of
-        UserMessage msg => ("idris_rt_crash_message_at", [lPtr, lPtr], [msg, plTxt])
-        ExitStatus n    => ("idris_rt_crash_operand_at", [lI32, lI64, lPtr], [code CrashExitStatusOutOfRange, n, plTxt])
-        BareCrash cause => ("idris_rt_crash_at", [lI32, lPtr], [code cause, plTxt])
-  sym <- declRt ctx.mod nm lVoid argTys EffDefault True True False
+      (rtSym, args) : (RtSym, List LlvmVal) = case payload of
+        UserMessage msg => (RtCrashMsg, [msg, plTxt])
+        ExitStatus n    => (RtCrashOp, [code CrashExitStatusOutOfRange, n, plTxt])
+        BareCrash cause => (RtCrashAt, [code cause, plTxt])
+  sym <- declRtSym ctx.mod rtSym
   ignore (emitRuntime ctx sym args)
 
 -- A recipe first demanded in one switch arm need not dominate another.
@@ -120,35 +120,18 @@ emitGuard fc nd kind cc loc srcs = do
       Just w => (if nd.ty == TBig then emitBigIntConst ctx.mod 0 else pure (mkConstInt w 0)) >>= emitICmp ctx "ne" v0
       Nothing => failEmitVal ctx (malformed nd)
     buildGuardCond ctx i (SignedIndexBelow len) = do
-      lo <- emitICmp ctx "sge" i (ci64 0)
-      hi <- emitICmp ctx "slt" i len
-      emitBinOp ctx "and" lo hi
+      lo <- emitICmp ctx "sge" i (ci64 0); hi <- emitICmp ctx "slt" i len; emitBinOp ctx "and" lo hi
     buildGuardCond ctx v0 (SignedSliceWithin v1 v2) = do
-      let z = ci64 0
-      c0  <- emitICmp ctx "sge" v0 z
-      c1  <- emitICmp ctx "sge" v1 z
-      a0  <- emitBinOp ctx "and" c0 c1
-      c2  <- emitICmp ctx "sle" v0 v2
-      rem <- emitBinOp ctx "sub" v2 v0
-      c3  <- emitICmp ctx "sle" v1 rem
-      a1  <- emitBinOp ctx "and" c2 c3
-      emitBinOp ctx "and" a0 a1
-    buildGuardCond ctx v0 NonEmptyString = do
-      len <- emitRuntime ctx !(rtStrBytesLen ctx.mod) [v0]
-      emitICmp ctx "ne" len (ci64 0)
+      c0 <- emitICmp ctx "sge" v0 (ci64 0); c1 <- emitICmp ctx "sge" v1 (ci64 0); a0 <- emitBinOp ctx "and" c0 c1
+      c2 <- emitICmp ctx "sle" v0 v2; rem <- emitBinOp ctx "sub" v2 v0; c3 <- emitICmp ctx "sle" v1 rem
+      a1 <- emitBinOp ctx "and" c2 c3; emitBinOp ctx "and" a0 a1
+    buildGuardCond ctx v0 NonEmptyString = emitRuntime ctx !(declRtSym ctx.mod RtStrBytesLen) [v0] >>= \l => emitICmp ctx "ne" l (ci64 0)
     buildGuardCond ctx v0 FiniteFloat =
-      let finiteCheck : Nat -> Integer -> ST s LlvmVal
-          finiteCheck bw expMask = do
-            let inf = mkConstInt bw expMask
-            bits   <- emitCastInst ctx "bitcast" v0 (LInt bw)
-            masked <- emitBinOp ctx "and" bits inf
-            emitICmp ctx "ne" masked inf
+      let chk : Nat -> Integer -> ST s LlvmVal
+          chk bw m = emitCastInst ctx "bitcast" v0 (LInt bw) >>= \b => emitBinOp ctx "and" b (mkConstInt bw m) >>= \x => emitICmp ctx "ne" x (mkConstInt bw m)
       in case v0.ty of
-           LF64  => finiteCheck 64 9218868437227405312 -- 0x7FF0000000000000
-           LF32  => finiteCheck 32 2139095040          -- 0x7F800000
-           LF16  => finiteCheck 16 31744               -- 0x7C00
-           LBF16 => finiteCheck 16 32640               -- 0x7F80
-           _     => failEmitVal ctx (malformed nd)
+           LF64 => chk 64 0x7FF0000000000000; LF32 => chk 32 0x7F800000
+           LF16 => chk 16 0x7C00; LBF16 => chk 16 0x7F80; _ => failEmitVal ctx (malformed nd)
     buildGuardCond ctx v0 FitsByte = emitICmp ctx "ult" v0 (ci64 256)
     buildGuardCond ctx actual (MatchesTag expected) = emitICmp ctx "eq" actual expected
 
@@ -196,7 +179,7 @@ findUnpackST fc pending (Just stop) = do
       False <- pure (v == x) | True => pure (plainIds pre rev, ds)
       Just field <- lookupNatMap fc.scratch.nodeMap v | Nothing => split x kt ns keep ds
       let (ty, [p], InstField sid cid i) = viewNode field | _ => split x kt ns keep ds
-      if p == x && sid == kt.sumId && cid == kt.ctorId && isManagedTy ty
+      if p == x && sid == kt.sumId && cid == kt.ctorId && isTrackedTy fc.emit.mod.layouts ty
         then split x kt ns pre (MkFieldDupInfo n.nodeId i v ty :: ds)
         else split x kt ns keep ds
 
@@ -328,45 +311,41 @@ mutual
           Nothing => recordError ctx.mod (ErrTypeMismatch uid (TCRUnknownCallee fn))
           Just sig => case kind of
             DirectCall => emitWorker ctx RetainFrame sig srcs >>= bindVal fc uid
-            TailCall => do
-              let transfer = tailTransfer retMode fc.fnSig.cc sig.cc fc.fg.retTy sig.graph.retTy
-              emitWorker ctx transfer sig srcs >>= emitExitVal ctx retMode
+            TailCall => case retMode of
+              RMFnReturn => emitTail sig srcs
+              RMInlineExit _ => emitWorker ctx RetainFrame sig srcs >>= emitExitVal ctx retMode
+        emitTail : FnEmitSig -> List LlvmVal -> ST s ()
+        emitTail sig args with (tailTransfer ctx.mod.opts.target.hw ctx.mod.sumOrder RMFnReturn
+                                             fc.fnSig.cc sig.cc fc.fg.retTy sig.graph.retTy) proof ok
+          _ | ReplaceFrame = emitMustTailReturn ctx fc.fnSig sig ok args
+          _ | RetainFrame  = emitWorker ctx RetainFrame sig args >>= emitExitVal ctx RMFnReturn
+        withFirstSrc : (LlvmVal -> Ty -> ST s ()) -> ST s ()
+        withFirstSrc k = do
+          Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
+          k v ty
         lowerSub : LowerRegionFn s
         lowerSub = case remRgns of
           [] => \c, r, _ => recordError c.emit.mod (ErrCyclicRegionTree r)
           _ :: rest => lowerRegionTreeWith rest
     case nd.instr of
       InstConst _ => emitScalar fc nd srcs >>= bindVal fc uid
-      InstAlu _ => emitScalar fc nd srcs >>= bindVal fc uid
-      InstCast _ => emitScalar fc nd srcs >>= bindVal fc uid
-      InstWhere => emitScalar fc nd srcs >>= bindVal fc uid
+      InstAlu _   => emitScalar fc nd srcs >>= bindVal fc uid
+      InstCast _  => emitScalar fc nd srcs >>= bindVal fc uid
+      InstWhere   => emitScalar fc nd srcs >>= bindVal fc uid
       InstJump dest => emitTransfer fc nd dest srcs
-      InstSwitch arms d => case srcs of
-        [v] => emitChoice fc nd v arms d
-        _ => invalid fc nd
-      InstReturn => case srcs of
-        [] => emitExitVal ctx retMode unitVal
-        [rv] => emitExitVal ctx retMode rv
-        _ => invalid fc nd
+      InstSwitch arms d => case srcs of [v] => emitChoice fc nd v arms d; _ => invalid fc nd
+      InstReturn => case srcs of [] => emitExitVal ctx retMode unitVal; [rv] => emitExitVal ctx retMode rv; _ => invalid fc nd
       InstCall fn => invoke DirectCall fn
       InstTailCall fn => invoke TailCall fn
       InstGuard kind cc loc => emitGuard fc nd kind cc loc srcs >>= bindVal fc uid
-      InstCrash cc loc => case crashPayload cc srcs of
-        Nothing => invalid fc nd
-        Just payload => emitCrashCall fc loc payload >> emitUnreachable ctx
-      InstField sid cid fidx => case srcs of
-        [cell] => emitField ctx nd sid cid fidx cell >>= bindVal fc uid
-        _ => invalid fc nd
-      InstTag => case srcs of
-        [cell] => emitTag fc nd cell >>= bindVal fc uid
-        _ => invalid fc nd
+      InstCrash cc loc => maybe (invalid fc nd) (\p => emitCrashCall fc loc p >> emitUnreachable ctx) (crashPayload cc srcs)
+      InstField sid cid fidx => case srcs of [cell] => emitField ctx nd sid cid fidx cell >>= bindVal fc uid; _ => invalid fc nd
+      InstTag => case srcs of [cell] => emitTag fc nd cell >>= bindVal fc uid; _ => invalid fc nd
       InstArrayIndex => emitArrayIndex fc nd (materializeVal fc) (checkArray fc) >>= bindVal fc uid
       InstArrayView _ => emitArrayView fc nd
       InstCon sid cid formation => emitCon ctx nd sid cid formation srcs >>= bindVal fc uid
-      InstLambda _ _ => misplaced fc nd
-      InstApply => misplaced fc nd
-      InstMemoDelay _ _ => misplaced fc nd
-      InstMemoForce _ => misplaced fc nd
+      InstLambda _ _ => misplaced fc nd; InstApply => misplaced fc nd
+      InstMemoDelay _ _ => misplaced fc nd; InstMemoForce _ => misplaced fc nd; InstShuffle _ => misplaced fc nd
       InstArrayBuild _ body => emitArrayBuild lowerSub fc nd body srcs (checkArray fc) >>= bindVal fc uid
       InstRange axis body => case srcs of
         [ext] => emitRange lowerSub fc uid axis body ext >> bindVal fc uid unitVal
@@ -388,25 +367,17 @@ mutual
       InstStore => emitBufferAccess fc nd srcs >>= bindVal fc uid
       InstExchange _ _ => emitBufferAccess fc nd srcs >>= bindVal fc uid
       InstArrayUpdate body => emitArrayUpdate lowerSub fc nd body srcs >> bindVal fc uid unitVal
-      InstShuffle _ => misplaced fc nd
-      InstDup => do
-        Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
-        emitDup ctx v ty >> bindVal fc uid unitVal
-      InstDrop dk => do
-        Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
+      InstDup => withFirstSrc (\v, ty => emitDup ctx v ty >> bindVal fc uid unitVal)
+      InstDrop dk => withFirstSrc (\v, ty => do
         tag <- knownTokenCell fc nd
         case tag of
           Just kt => freeSumCell ctx v kt.sumId kt.ctor
           Nothing => emitDropOfTy ctx v ty dk
-        bindVal fc uid unitVal
-      InstIsUnique => do
-        Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
-        emitIsUnique ctx v ty >>= bindVal fc uid
-      InstReset mode => do
-        Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
-        case mode of
-          TakeFields _ _ => bindVal fc uid v
-          ReleaseFields => emitReset ctx v ty >>= bindVal fc uid
+        bindVal fc uid unitVal)
+      InstIsUnique => withFirstSrc (\v, ty => emitIsUnique ctx v ty >>= bindVal fc uid)
+      InstReset mode => withFirstSrc (\v, ty => case mode of
+        TakeFields _ _ => bindVal fc uid v
+        ReleaseFields => emitReset ctx v ty >>= bindVal fc uid)
       InstReuse sid cid plan => emitReuse ctx nd sid cid plan srcs >>= bindVal fc uid
       InstHole kind => emitHole fc nd kind srcs >>= bindVal fc uid
       InstFrameOp kind n => emitFrameOp ctx nd kind n srcs >>= bindVal fc uid
@@ -440,7 +411,7 @@ mutual
                   case !(lookupNatMap dupsByField slot.logicalIdx) of
                     Just (extra, rv) => repeatDup ctx extra rv slot.ty
                     Nothing => do
-                      fv <- loadDecorated ctx (llvmTy ctx.mod.layouts slot.ty) slot.ty xVal slot.byteOffset
+                      fv <- loadDecorated ctx slot.ty xVal slot.byteOffset
                               (max (alignBytes slot.align) 1) False True
                       emitDropOfTy ctx fv slot.ty DropFull)
               unlessST isReset (freeSumCell ctx xVal kt.sumId cl)
@@ -493,7 +464,7 @@ mutual
     block <- ifST (rid == fc.fg.root && returnsToCaller retMode)
       (do entry <- getInsertBlock ctx
           insertNatMap sc.rgnEntryBB rid entry
-          bindFnParams lays 0 rn.args
+          bindFnParams fc.fnSig.params 0 rn.args
           pure entry)
       (do mExist <- ifST (rid == treeRoot && not (returnsToCaller retMode))
                       (lookupNatMap sc.rgnEntryBB rid) (pure Nothing)
@@ -506,18 +477,21 @@ mutual
           pure b)
     setupRegionBlocks fc treeRoot retMode rest ((rn, block) :: acc)
     where
-      bindFnParams : LayoutTable -> Nat -> List BlockArg -> ST s ()
+      bindFnParams : List FnParamSpec -> Nat -> List BlockArg -> ST s ()
+      bindFnParams (spec :: sps) i (a :: ps) = do
+        bindVal fc a.argId (mkReg spec.abi.ty ("%arg" ++ show i))
+        bindFnParams sps (S i) ps
       bindFnParams _ _ [] = pure ()
-      bindFnParams t i (a :: ps) = do
-        bindVal fc a.argId (mkReg (llvmTy t a.argTy) ("%arg" ++ show i))
-        bindFnParams t (S i) ps
+      bindFnParams [] _ (a :: _) = recordError ctx.mod (ErrMissingNode a.argId)
 
       createRegionPhis : EmitCtx s -> LayoutTable -> STBlock s -> List BlockArg -> List (STPhi s) -> ST s (List (STPhi s))
       createRegionPhis _ _ _ [] acc = pure (reverse acc)
-      createRegionPhis ctx t b (a :: ps) acc = do
-        (phiId, phiVal) <- createPhiIn ctx b (llvmTy t a.argTy) ("v" ++ show a.argId)
-        bindVal fc a.argId phiVal
-        createRegionPhis ctx t b ps (phiId :: acc)
+      createRegionPhis ctx t b (a :: ps) acc = case llvmTyChecked ctx.mod a.argTy of
+        Left err => recordError ctx.mod err >> pure []
+        Right lt => do
+          (phiId, phiVal) <- createPhiIn ctx b lt ("v" ++ show a.argId)
+          bindVal fc a.argId phiVal
+          createRegionPhis ctx t b ps (phiId :: acc)
 
   emitRegionBodies : List RegionNode -> FnCtx s -> List (RegionNode, STBlock s) ->
                      RegionExit s -> ST s ()
@@ -575,15 +549,12 @@ emitFunctionBody fc0 = do
       whenJustST r.parent (\p => consNatMap sc.bfsChildMap p r.rgnId))
   lowerRegionTreeWith fg.regions fc0 fg.root RMFnReturn
 
-formatParamList : LayoutTable -> List (Ty, OwnershipMode) -> String
-formatParamList tbl ps = fastJoinBy ", " (go 0 ps)
+formatParamList : List FnParamSpec -> List (ParamAbi, String)
+formatParamList = go 0
   where
-    go : Nat -> List (Ty, OwnershipMode) -> List String
+    go : Nat -> List FnParamSpec -> List (ParamAbi, String)
     go _ [] = []
-    go k ((t, _) :: rest) =
-      let attrs = valueAttrs tbl t
-      in (showLlvmTy (llvmTy tbl t) ++ (if attrs == "" then " " else " " ++ attrs ++ " ") ++ "%arg" ++ show k)
-         :: go (S k) rest
+    go k (p :: rest) = (p.abi, "%arg" ++ show k) :: go (S k) rest
 
 firstRealLoc : List UOpNode -> Maybe Loc
 firstRealLoc [] = Nothing
@@ -604,30 +575,17 @@ moduleFileFromDispName disp = case takeUpperMod (forget (split (== '.') disp)) o
       []        => []
     takeUpperMod _ = []
 
--- Hot code calls the overflow entry, so that one also stays out of line.
-roleTier : FrameRole -> (FnOptTier, Bool)
-roleTier Direct   = (OptHot, False)
-roleTier Overflow = (OptColdSize, True)
-roleTier Shadowed = (OptColdSize, False)
-roleTier Shared   = (OptSize, False)
-
 definition : FnCtx s -> ST s String
 definition fc = do
   let mod = fc.emit.mod
       sig = fc.fnSig
       fg = fc.fg
-      (fnTier, fnNoInline) = roleTier (factAt mod.opts.frameRoles fg.fnId)
-  define <- defineFn mod fnTier fnNoInline (localFnAttrs fg)
+  define <- defineFn mod sig.optTier sig.noInline (localFnAttrs fg)
   let dispName = displayFnName fg.fnName
       mDbgLoc  = if isJust mod.debugCtx then firstRealLoc fg.nodes <|> moduleFileFromDispName dispName else Nothing
   (dbgHdr, dbgLoc) <- attachFnDebug mod dispName fg.fnName mDbgLoc
-  let qual = case (mod.shardRole, mod.product) of
-               (ShardSingle, ProgramImage) => "internal dso_local "
-               (ShardSingle, LibraryImage _) => "dso_local "
-               _ => "dso_local hidden "
-      ra   = case valueAttrs mod.layouts fg.retTy of "" => ""; a => a ++ " "
-      hdr  = "\n" ++ define (qual ++ showCC mod.opts.target.hw sig.cc ++ ra ++ showLlvmTy sig.retTy
-             ++ " " ++ sig.globalRef ++ "(" ++ formatParamList mod.layouts fg.params ++ ")") dbgHdr
+  let hdr = "\n" ++ define (formatFnHeader mod.opts.target.hw sig.linkage sig.cc sig.ret
+                                           sig.globalRef (formatParamList sig.params)) dbgHdr
   emitFunctionBody fc
   pure (fastConcat (hdr :: !(finishBlocks fc.emit dbgLoc)))
 

@@ -166,42 +166,34 @@ Show (Value t) where
 
 -- Pure dual-host IEEE-754 binary64 <-> Double bit conversions
 
-e1, e2, e4, e8, e16, e32, e64, e128, e256, e512 : Double
-e1   = 2.0
-e2   = e1 * e1
-e4   = e2 * e2
-e8   = e4 * e4
-e16  = e8 * e8
-e32  = e16 * e16
-e64  = e32 * e32
-e128 = e64 * e64
-e256 = e128 * e128
-e512 = e256 * e256
+-- Exact binary powers (2^k, 2^-k, bitmask, exponent) from 512 down to 1.
+pow2Desc : List (Bits64, Int, Double, Double)
+pow2Desc =
+  let e1 = 2.0; e2 = e1 * e1; e4 = e2 * e2; e8 = e4 * e4; e16 = e8 * e8
+      e32 = e16 * e16; e64 = e32 * e32; e128 = e64 * e64; e256 = e128 * e128; e512 = e256 * e256
+      m1 = 0.5; m2 = m1 * m1; m4 = m2 * m2; m8 = m4 * m4; m16 = m8 * m8
+      m32 = m16 * m16; m64 = m32 * m32; m128 = m64 * m64; m256 = m128 * m128; m512 = m256 * m256
+  in [ (512, 512, e512, m512), (256, 256, e256, m256), (128, 128, e128, m128)
+     , (64,  64,  e64,  m64),  (32,  32,  e32,  m32),  (16,  16,  e16,  m16)
+     , (8,   8,   e8,   m8),   (4,   4,   e4,   m4),   (2,   2,   e2,   m2)
+     , (1,   1,   e1,   m1) ]
 
-m1, m2, m4, m8, m16, m32, m64, m128, m256, m512 : Double
-m1   = 0.5
-m2   = m1 * m1
-m4   = m2 * m2
-m8   = m4 * m4
-m16  = m8 * m8
-m32  = m16 * m16
-m64  = m32 * m32
-m128 = m64 * m64
-m256 = m128 * m128
-m512 = m256 * m256
+scalePow2 : Double -> Int -> Double
+scalePow2 v e =
+  if e >= 0 then
+    let k : Bits64 = cast e
+    in foldl (\acc, (bit, _, mul, _) => if (k .&. bit) /= 0 then acc * mul else acc) v (reverse pow2Desc)
+  else
+    let k : Bits64 = cast (negate e)
+    in foldl (\acc, (bit, _, _, inv) => if (k .&. bit) /= 0 then acc * inv else acc) v pow2Desc
 
-minNormalDouble : Double
-minNormalDouble = m512 * (m256 * m128 * m64 * m32 * m16 * m8 * m4 * m2)
-
-pow2_26, pow2_52 : Double
-pow2_26 = e16 * e8 * e2
+pow2_26, pow2_52, subnormScale, subnormInv : Double
+pow2_26 = 67108864.0
 pow2_52 = pow2_26 * pow2_26
-
-scaleDown : (Double, Int) -> Double -> Double -> Int -> (Double, Int)
-scaleDown (v, e) thresh inv k = if v >= thresh then (v * inv, e + k) else (v, e)
-
-scaleUp : (Double, Int) -> Double -> Double -> Int -> (Double, Int)
-scaleUp (v, e) thresh mul k = if v < thresh then (v * mul, e - k) else (v, e)
+subnormScale = scalePow2 (scalePow2 1.0 512) 562
+subnormInv = scalePow2 (scalePow2 1.0 (-512)) (-562)
+minNormalDouble : Double
+minNormalDouble = subnormInv * pow2_52
 
 int52ToBits64 : Double -> Bits64
 int52ToBits64 d =
@@ -210,33 +202,6 @@ int52ToBits64 d =
       hi : Bits64 = cast {to = Bits64} (the Int (cast hiD))
       lo : Bits64 = cast {to = Bits64} (the Int (cast loD))
   in shiftL hi 26 .|. lo
-
-scalePow2 : Double -> Int -> Double
-scalePow2 v e =
-  if e >= 0 then
-    let k : Bits64 = cast e
-        v1 = if (k .&. 1)   /= 0 then v  * e1   else v
-        v2 = if (k .&. 2)   /= 0 then v1 * e2   else v1
-        v3 = if (k .&. 4)   /= 0 then v2 * e4   else v2
-        v4 = if (k .&. 8)   /= 0 then v3 * e8   else v3
-        v5 = if (k .&. 16)  /= 0 then v4 * e16  else v4
-        v6 = if (k .&. 32)  /= 0 then v5 * e32  else v5
-        v7 = if (k .&. 64)  /= 0 then v6 * e64  else v6
-        v8 = if (k .&. 128) /= 0 then v7 * e128 else v7
-        v9 = if (k .&. 256) /= 0 then v8 * e256 else v8
-    in if (k .&. 512) /= 0 then v9 * e512 else v9
-  else
-    let k : Bits64 = cast (negate e)
-        v1 = if (k .&. 512) /= 0 then v  * m512 else v
-        v2 = if (k .&. 256) /= 0 then v1 * m256 else v1
-        v3 = if (k .&. 128) /= 0 then v2 * m128 else v2
-        v4 = if (k .&. 64)  /= 0 then v3 * m64  else v3
-        v5 = if (k .&. 32)  /= 0 then v4 * m32  else v4
-        v6 = if (k .&. 16)  /= 0 then v5 * m16  else v5
-        v7 = if (k .&. 8)   /= 0 then v6 * m8   else v6
-        v8 = if (k .&. 4)   /= 0 then v7 * m4   else v7
-        v9 = if (k .&. 2)   /= 0 then v8 * m2   else v8
-    in if (k .&. 1) /= 0 then v9 * m1 else v9
 
 ||| Pure bit-exact IEEE-754 binary64 encoding from `Double`.
 public export
@@ -249,38 +214,15 @@ doubleToF64Bits x =
     let sign : Bits64 = if x < 0.0 then doubleSignBit else 0
         ax = abs x
     in if ax < minNormalDouble
-         then
-           let scaled = ((ax * e512) * e512) * (e32 * e16 * e2)
-           in sign .|. int52ToBits64 scaled
+         then sign .|. int52ToBits64 (ax * subnormScale)
          else
            let (norm, ex) =
                  if ax >= 1.0
-                   then
-                     let s1 = scaleDown (ax, 0) e512 m512 512
-                         s2 = scaleDown s1 e256 m256 256
-                         s3 = scaleDown s2 e128 m128 128
-                         s4 = scaleDown s3 e64 m64 64
-                         s5 = scaleDown s4 e32 m32 32
-                         s6 = scaleDown s5 e16 m16 16
-                         s7 = scaleDown s6 e8 m8 8
-                         s8 = scaleDown s7 e4 m4 4
-                         s9 = scaleDown s8 e2 m2 2
-                     in scaleDown s9 e1 m1 1
-                   else
-                     let s1 = scaleUp (ax, 0) m512 e512 512
-                         s2 = scaleUp s1 m256 e256 256
-                         s3 = scaleUp s2 m128 e128 128
-                         s4 = scaleUp s3 m64 e64 64
-                         s5 = scaleUp s4 m32 e32 32
-                         s6 = scaleUp s5 m16 e16 16
-                         s7 = scaleUp s6 m8 e8 8
-                         s8 = scaleUp s7 m4 e4 4
-                         s9 = scaleUp s8 m2 e2 2
-                         s10 = scaleUp s9 m1 e1 1
-                     in scaleUp s10 1.0 e1 1
+                   then foldl (\(v, e), (_, k, thresh, inv) => if v >= thresh then (v * inv, e + k) else (v, e)) (ax, 0) pow2Desc
+                   else let (v, e) = foldl (\(v, e), (_, k, mul, thresh) => if v < thresh then (v * mul, e - k) else (v, e)) (ax, 0) pow2Desc
+                        in if v < 1.0 then (v * 2.0, e - 1) else (v, e)
                be : Bits64 = cast {to = Bits64} (ex + 1023)
-               mant = int52ToBits64 ((norm - 1.0) * pow2_52)
-           in sign .|. shiftL be 52 .|. mant
+           in sign .|. shiftL be 52 .|. int52ToBits64 ((norm - 1.0) * pow2_52)
 
 ||| Pure bit-exact IEEE-754 binary64 decoding to `Double`.
 public export
@@ -296,43 +238,26 @@ f64BitsToDouble bits =
        else if expB == 0 && frac == 0
               then if neg then (-1.0) * 0.0 else 0.0
        else
-         let fracHi : Double = cast {to = Double} (shiftR frac 26)
-             fracLo : Double = cast {to = Double} (frac .&. 0x3FFFFFF)
-             mant52 : Double = fracHi * pow2_26 + fracLo
+         let mant52 : Double = cast (shiftR frac 26) * pow2_26 + cast (frac .&. 0x3FFFFFF)
              mag : Double =
                if expB == 0
-                 then ((mant52 * m512) * m512) * (m32 * m16 * m2)
+                 then mant52 * subnormInv
                  else scalePow2 (1.0 + mant52 / pow2_52) (cast expB - 1023)
          in if neg then negate mag else mag
 
 isNaNF64Bits : Bits64 -> Bool
 isNaNF64Bits b = (b .&. doubleMagMask) > doubleExpMask
 
-f64UnOp : (Double -> Double) -> Bits64 -> Bits64
-f64UnOp f a = doubleToF64Bits (f (f64BitsToDouble a))
-
-f64BinOp : (Double -> Double -> Double) -> Bits64 -> Bits64 -> Bits64
-f64BinOp f a b = doubleToF64Bits (f (f64BitsToDouble a) (f64BitsToDouble b))
-
-f64MinBits : Bits64 -> Bits64 -> Bits64
-f64MinBits a b =
+f64Extremum : Bool -> Bits64 -> Bits64 -> Bits64
+f64Extremum pickMax a b =
   if isNaNF64Bits a then b
   else if isNaNF64Bits b then a
   else let da = f64BitsToDouble a
            db = f64BitsToDouble b
        in if da == 0.0 && db == 0.0
-            then if a == f64NegZeroBits || b == f64NegZeroBits then f64NegZeroBits else f64PosZeroBits
-            else if da <= db then a else b
-
-f64MaxBits : Bits64 -> Bits64 -> Bits64
-f64MaxBits a b =
-  if isNaNF64Bits a then b
-  else if isNaNF64Bits b then a
-  else let da = f64BitsToDouble a
-           db = f64BitsToDouble b
-       in if da == 0.0 && db == 0.0
-            then if a == f64PosZeroBits || b == f64PosZeroBits then f64PosZeroBits else f64NegZeroBits
-            else if da >= db then a else b
+            then let z = if pickMax then f64PosZeroBits else f64NegZeroBits
+                 in if a == z || b == z then z else if pickMax then f64NegZeroBits else f64PosZeroBits
+            else if (if pickMax then da >= db else da <= db) then a else b
 
 ||| Why a well-typed scalar operation gives no value.
 public export
@@ -380,10 +305,13 @@ double x = case decEqTy t TF64 of
   No _     => Stuck Unmodelled
 
 float1 : {t : Ty} -> (Double -> Double) -> Value t -> Result t
-float1 f = onDouble (double . f64UnOp f)
+float1 f = onDouble (\a => double (doubleToF64Bits (f (f64BitsToDouble a))))
 
 float2 : {t : Ty} -> (Bits64 -> Bits64 -> Bits64) -> Value t -> Value t -> Result t
 float2 f a b = onDouble (\x => onDouble (double . f x) b) a
+
+f64Bin : (Double -> Double -> Double) -> Bits64 -> Bits64 -> Bits64
+f64Bin f a b = doubleToF64Bits (f (f64BitsToDouble a) (f64BitsToDouble b))
 
 testDoubles : {t : Ty} -> (Bits64 -> Bits64 -> Result TBool) -> Value t -> Value t -> Result TBool
 testDoubles f a b = onDouble (\x => onDouble (f x) b) a
@@ -447,13 +375,13 @@ alu2 ABTShlU a b = onWords bitShl a b
 alu2 ABTShrU a b = onWords bitShr a b
 alu2 ABTULt a b = testWords bitULt a b
 alu2 ABTULe a b = testWords bitULe a b
-alu2 ABTMinFloat a b = float2 f64MinBits a b
-alu2 ABTMaxFloat a b = float2 f64MaxBits a b
-alu2 ABTFAdd a b = float2 (f64BinOp (+)) a b
-alu2 ABTFSub a b = float2 (f64BinOp (-)) a b
-alu2 ABTFMul a b = float2 (f64BinOp (*)) a b
-alu2 ABTFDiv a b = float2 (f64BinOp (/)) a b
-alu2 ABTFPow a b = float2 (f64BinOp pow) a b
+alu2 ABTMinFloat a b = float2 (f64Extremum False) a b
+alu2 ABTMaxFloat a b = float2 (f64Extremum True) a b
+alu2 ABTFAdd a b = float2 (f64Bin (+)) a b
+alu2 ABTFSub a b = float2 (f64Bin (-)) a b
+alu2 ABTFMul a b = float2 (f64Bin (*)) a b
+alu2 ABTFDiv a b = float2 (f64Bin (/)) a b
+alu2 ABTFPow a b = float2 (f64Bin pow) a b
 alu2 ABTEqBool (VBool a) (VBool b) = Exact (VBool (a == b))
 alu2 ABTEqChar (VChar a) (VChar b) = Exact (VBool (a == b))
 alu2 ABTEqFin (VFin _ a) (VFin _ b) = Exact (VBool (a == b))
@@ -466,9 +394,7 @@ alu2 ABTFLt a b = testDoubles (ordered (<)) a b
 alu2 ABTFLe a b = testDoubles (ordered (<=)) a b
 alu2 (ABTLut4 {wTbl} {wDst}) (VBits _ _ i) (VBits _ _ table) {t = TInt _ s} =
   Modelled (word wDst s (bitShr wTbl Unsigned (rawBits table) (rawBits i `mod` 16 * 4)))
-alu2 ABTExtract _ _ = Stuck Unmodelled
-alu2 ABTZipLo _ _ = Stuck Unmodelled
-alu2 ABTZipHi _ _ = Stuck Unmodelled
+alu2 _ _ _ = Stuck Unmodelled
 
 divide : (Width -> Integer -> Integer -> Integer) -> Value (TInt w s) -> Value (TInt w s) -> Result (TInt w s)
 divide f a b@(VBits _ _ d) = if rawBits d == 0 then Stuck DivisionByZero else onWords (\w, _ => f w) a b
@@ -509,15 +435,11 @@ bitcast BitcastI16F16 (VBits _ _ x) = Exact (VF16 (cast (rawBits x)))
 bitcast BitcastF16I16 (VF16 x) {b = TInt _ s} = Exact (word W16 s (cast x))
 bitcast BitcastI16BF16 (VBits _ _ x) = Exact (VBF16 (cast (rawBits x)))
 bitcast BitcastBF16I16 (VBF16 x) {b = TInt _ s} = Exact (word W16 s (cast x))
-bitcast BitcastI8F8E4M3 _ = Stuck Unmodelled
-bitcast BitcastF8E4M3I8 _ = Stuck Unmodelled
-bitcast BitcastI8F8E5M2 _ = Stuck Unmodelled
-bitcast BitcastF8E5M2I8 _ = Stuck Unmodelled
-bitcast BitcastI8Packed4 _ = Stuck Unmodelled
-bitcast BitcastPacked4I8 _ = Stuck Unmodelled
 bitcast BitcastCharU32 (VChar c) = Exact (word W32 Unsigned (cast (ord c)))
 bitcast BitcastFinUInt (VFin bound x) = Exact (word (finBoundWidth bound) Unsigned (cast x))
-bitcast BitcastUIntFin (VBits _ _ x) {b = TFin bound} = Exact (VFin bound (cast (rawBits x)))
+bitcast BitcastUIntFin (VBits _ _ x) {b = TFin bound} =
+  if rawBits x < cast bound then Exact (VFin bound (cast (rawBits x))) else Stuck Unmodelled
+bitcast _ _ = Stuck Unmodelled
 
 finite : {w : Width} -> {s : Signedness} -> Bits64 -> Result (TInt w s)
 finite b = case finiteF64ToBits w b of
@@ -537,9 +459,10 @@ scalarCast CTNumNarrow (VBig n) {b = TInt w s} = Exact (word w s n)
 scalarCast CTSIToFP (VBits w _ x) = double (doubleToF64Bits (cast (toSignedWord w x)))
 scalarCast CTUIToFP (VBits _ _ x) = double (doubleToF64Bits (cast (rawBits x)))
 scalarCast CTFPToSI v {b = TInt _ _} = onDouble finite v
-scalarCast CTFPToUI v {b = TInt _ _} = onDouble finite v
-scalarCast CTNumWidenFloat _ = Stuck Unmodelled
-scalarCast CTNumNarrowFloat _ = Stuck Unmodelled
+scalarCast CTFPToUI v {b = TInt _ _} =
+  onDouble (\x => if (x .&. doubleSignBit) /= 0 && (x .&. doubleMagMask) /= 0
+                    then Stuck NotFinite else finite x) v
+scalarCast _ _ = Stuck Unmodelled
 
 ||| One step of a reduction.
 public export
@@ -555,10 +478,10 @@ combine op a@(VBits _ _ _) b = case op of
   AcAnd => alu2 ABTAnd a b
   AcOr  => alu2 ABTOr a b
   AcXor => alu2 ABTXor a b
-combine AcAdd a b = float2 (f64BinOp (+)) a b
-combine AcMul a b = float2 (f64BinOp (*)) a b
-combine AcMin a b = float2 f64MinBits a b
-combine AcMax a b = float2 f64MaxBits a b
+combine AcAdd a b = float2 (f64Bin (+)) a b
+combine AcMul a b = float2 (f64Bin (*)) a b
+combine AcMin a b = float2 (f64Extremum False) a b
+combine AcMax a b = float2 (f64Extremum True) a b
 combine _ _ _ = Stuck Unmodelled
 
 public export

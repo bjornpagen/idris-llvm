@@ -41,51 +41,46 @@ data Reply = Direct Field | Fallible Arm Arm
 refuse : String -> WasmRefusal -> Either CompileError a
 refuse fn why = Left (WasmRefused fn why)
 
+wireTable : List (WireTag, Ty, Field)
+wireTable =
+  [ (WUnit, TUnit, Empty), (WBool, TBool, Bit)
+  , (WInt, TInt W64 Signed, Word W64), (WInt8, TInt W8 Signed, Word W8)
+  , (WInt16, TInt W16 Signed, Word W16), (WInt32, TInt W32 Signed, Word W32)
+  , (WInt64, TInt W64 Signed, Word W64), (WBits8, TInt W8 Unsigned, Word W8)
+  , (WBits16, TInt W16 Unsigned, Word W16), (WBits32, TInt W32 Unsigned, Word W32)
+  , (WBits64, TInt W64 Unsigned, Word W64), (WDouble, TF64, Real64)
+  , (WString, TStr, Text), (WBytes, TBuffer, Bytes) ]
+
 field : String -> Ty -> Either CompileError Field
-field _ TUnit = Right Empty
-field _ TBool = Right Bit
-field _ (TInt w _) = Right (Word w)
-field _ TF64 = Right Real64
-field _ TStr = Right Text
-field _ TBuffer = Right Bytes
-field fn t = refuse fn (RefUnsupportedWireTy t)
+field fn t = maybe (refuse fn (RefUnsupportedWireTy t)) (\(_, _, f) => Right f) (find (\(_, ty, _) => ty == t) wireTable)
 
 payloadTy : String -> WireTag -> Either CompileError Ty
-payloadTy _ WUnit = Right TUnit
-payloadTy _ WBool = Right TBool
-payloadTy _ WInt = Right (TInt W64 Signed)
-payloadTy _ WInt8 = Right (TInt W8 Signed)
-payloadTy _ WInt16 = Right (TInt W16 Signed)
-payloadTy _ WInt32 = Right (TInt W32 Signed)
-payloadTy _ WInt64 = Right (TInt W64 Signed)
-payloadTy _ WBits8 = Right (TInt W8 Unsigned)
-payloadTy _ WBits16 = Right (TInt W16 Unsigned)
-payloadTy _ WBits32 = Right (TInt W32 Unsigned)
-payloadTy _ WBits64 = Right (TInt W64 Unsigned)
-payloadTy _ WDouble = Right TF64
-payloadTy _ WString = Right TStr
-payloadTy _ WBytes = Right TBuffer
-payloadTy fn _ = refuse fn RefCompositeWireTy
+payloadTy fn tag = maybe (refuse fn RefCompositeWireTy) (\(_, ty, _) => Right ty) (find (\(tg, _, _) => wireTag tg == wireTag tag) wireTable)
 
-checkField : LayoutTable -> String -> WireShape -> Ty -> Either CompileError Field
+checkField : ModCtx s -> String -> WireShape -> Ty -> Either CompileError Field
 checkField _ fn (Primitive tag) ty = do
   expected <- payloadTy fn tag
   if ty == expected then field fn ty
      else refuse fn (RefTypeMismatch expected ty)
-checkField tbl _ shape (TSum sid) = Right (Composite sid shape (llvmTy tbl (TSum sid)))
+checkField ctx fn shape (TSum sid) = do
+  lt <- mapFst (\_ => WasmRefused fn RefMissingLayout) (llvmTyChecked ctx (TSum sid))
+  -- Inline struct sums cannot be passed through the scalar i64 variant wire ABI.
+  case lt of
+    LStruct _ _ => refuse fn (RefUnsupportedWireTy (TSum sid))
+    _           => Right (Composite sid shape lt)
 checkField _ fn _ ty = refuse fn (RefExpectedSum ty)
 
-replyOf : LayoutTable -> FnGraph -> WireShape -> Maybe WireShape -> Either CompileError Reply
-replyOf tbl entry ok Nothing = Direct <$> checkField tbl entry.fnName ok entry.retTy
-replyOf tbl entry ok (Just err) = do
+replyOf : ModCtx s -> FnGraph -> WireShape -> Maybe WireShape -> Either CompileError Reply
+replyOf ctx entry ok Nothing = Direct <$> checkField ctx entry.fnName ok entry.retTy
+replyOf ctx entry ok (Just err) = do
   TSum sid <- pure entry.retTy | _ => refuse entry.fnName RefExpectedTaggedEither
-  Just si <- pure (findSum sid tbl) | Nothing => refuse entry.fnName RefExpectedTaggedEither
+  Just si <- pure (findSum sid ctx.layouts) | Nothing => refuse entry.fnName RefExpectedTaggedEither
   SLTagged <- pure si.repr | _ => refuse entry.fnName RefExpectedTaggedEither
   [l, r] <- pure si.ctors | _ => refuse entry.fnName RefExpectedTaggedEither
   [failure] <- pure (ctorFields l) | _ => refuse entry.fnName RefExpectedTaggedEither
   [success] <- pure (ctorFields r) | _ => refuse entry.fnName RefExpectedTaggedEither
-  left <- checkField tbl entry.fnName err failure.ty
-  right <- checkField tbl entry.fnName ok success.ty
+  left <- checkField ctx entry.fnName err failure.ty
+  right <- checkField ctx entry.fnName ok success.ty
   pure (Fallible (MkArm failure left) (MkArm success right))
 
 record Exported where
@@ -105,8 +100,8 @@ signature ctx (op,root) = do
   Just sig <- pure (factAt ctx.fnSigs root) | Nothing => refuse (invokeName op.id) RefMissingLibraryRoot
   let f = sig.graph
   unless (length op.args == length f.params) (refuse f.fnName RefContractArityMismatch)
-  args <- traverse (uncurry (checkField ctx.layouts f.fnName)) (zip op.args (map fst f.params))
-  MkExported op.id sig args <$> replyOf ctx.layouts f op.result op.failure
+  args <- traverse (uncurry (checkField ctx f.fnName)) (zip op.args (map fst f.params))
+  MkExported op.id sig args <$> replyOf ctx f op.result op.failure
 
 -- Target-specific runtime dependencies have to be known before linking.
 -- Heap cells, internal algebraic data and the frame stack all live in
@@ -129,23 +124,23 @@ checkNode fn n = case n.instr of
                SymKt128Init, SymKt128Update, SymKt128Finalize, SymKt128Oneshot]
        then Right () else refuse fn (RefUnavailableBuiltin s)
   InstAlloc AllocCaf => refuse fn RefCafLifetime
-  InstMemoDelay _ _ => refuse fn RefResidualMemoDelay
-  InstMemoForce _ => refuse fn RefResidualMemoForce
-  InstFrameOp _ _ => Right ()
+  InstMemoDelay _ _  => refuse fn RefResidualMemoDelay
+  InstMemoForce _    => refuse fn RefResidualMemoForce
+  InstFrameOp _ _    => Right ()
   _ => case n.ty of
-    TChar => Right ()
-    TFin _ => Right ()
-    TBig => Right ()
+    TMemo _    => refuse fn RefResidualMemoValue
+    TChar      => Right ()
+    TFin _     => Right ()
+    TBig       => Right ()
     TIOArray _ => Right ()
-    TIORef _ => Right ()
+    TIORef _   => Right ()
     TArray _ _ => Right ()
     TLArray _ _ => Right ()
-    TMemo _ => refuse fn RefResidualMemoValue
-    TSum _ => Right ()
-    TBuilder => Right ()
-    TReuseTok => Right ()
+    TSum _     => Right ()
+    TBuilder   => Right ()
+    TReuseTok  => Right ()
     THolePtr _ => Right ()
-    t => ignore (field fn t)
+    t          => ignore (field fn t)
 
 -- Static descriptions are shared by all occurrences of a monomorphic sum.
 -- Constructor fields follow the public order. Each carries its actual
@@ -178,10 +173,10 @@ array : String -> String -> List String -> String
 array name ty items = name ++ " = private constant [" ++ show (length items) ++ " x "
                    ++ ty ++ "] [" ++ fastJoinBy ", " items ++ "]"
 
-slotSpec : LayoutTable -> String -> CtorLayout -> (Nat, WireShape) -> Either CompileError (String, Field)
-slotSpec tbl fn cl (i, shape) = do
+slotSpec : ModCtx s -> String -> CtorLayout -> (Nat, WireShape) -> Either CompileError (String, Field)
+slotSpec ctx fn cl (i, shape) = do
   Just slot <- pure (findLogicalField i cl) | _ => refuse fn RefMissingCtorField
-  f <- checkField tbl fn shape slot.ty
+  f <- checkField ctx fn shape slot.ty
   let (kind, ref) = case f of
         Bit => (1, "null")
         Text => (2, "null")
@@ -190,12 +185,12 @@ slotSpec tbl fn cl (i, shape) = do
         _ => (0, "null")
   pure (descriptor "%idris_slot" slot.byteOffset slot.byteSize kind ref, f)
 
-ctorSpec : LayoutTable -> SumLayoutInfo -> (CtorLayout, List WireShape) ->
+ctorSpec : ModCtx s -> SumLayoutInfo -> (CtorLayout, List WireShape) ->
            Either CompileError (String, String, List Field)
-ctorSpec tbl si (cl, shapes) = do
+ctorSpec ctx si (cl, shapes) = do
   let fn = shapeRef si.sumId ++ "_" ++ show cl.ctorId
   True <- pure (length shapes == length (ctorFields cl)) | False => refuse fn RefCtorArityMismatch
-  slots <- traverse (slotSpec tbl fn cl) (zip [0 .. length shapes] shapes)
+  slots <- traverse (slotSpec ctx fn cl) (zip [0 .. length shapes] shapes)
   -- An atom constructor has no bytes on the wire and no base address.
   let stored = if ctorIsAtom cl then [] else map fst slots
       fields = array fn "%idris_slot" stored
@@ -203,24 +198,24 @@ ctorSpec tbl si (cl, shapes) = do
              show (length stored) ++ ", ptr " ++ fn ++ " }"
   pure (fields, ctor, map snd slots)
 
-sumSpec : LayoutTable -> List WireDef -> Nat -> WireShape -> Either CompileError (String, List Field)
-sumSpec tbl defs sid shape = do
+sumSpec : ModCtx s -> List WireDef -> Nat -> WireShape -> Either CompileError (String, List Field)
+sumSpec ctx defs sid shape = do
   let fn = shapeRef sid
-  Just si <- pure (findSum sid tbl) | Nothing => refuse fn RefMissingLayout
+  Just si <- pure (findSum sid ctx.layouts) | Nothing => refuse fn RefMissingLayout
   (kind, ctors) <- variants defs shape
   True <- pure (length ctors == length si.ctors) | False => refuse fn RefCtorCountMismatch
-  specs <- traverse (ctorSpec tbl si) (zip si.ctors ctors)
+  specs <- traverse (ctorSpec ctx si) (zip si.ctors ctors)
   let ds = array (fn ++ "_ctors") "%idris_ctor" (map (fst . snd) specs)
       header = fn ++ " = private constant " ++ descriptor "%idris_shape" kind
                    (immediateLimit si.repr) (length ctors) (fn ++ "_ctors")
   pure (fastUnlines (header :: ds :: map fst specs), concatMap (snd . snd) specs)
 
--- Each round visits at least one previously unseen layout. Recursive
--- fields reference their descriptor directly and never expand the graph.
-descriptors : LayoutTable -> List WireDef -> List Field -> Either CompileError (List String)
-descriptors tbl defs fs = do
+-- Structural over shrinking unvisited `List SumLayoutInfo` (no bound counter):
+-- each newly discovered sum is removed from `avail` before recursing.
+descriptors : ModCtx s -> List WireDef -> List Field -> Either CompileError (List String)
+descriptors ctx defs fs = do
   (seen, queue) <- collect [] fs
-  go (length tbl.sums) seen queue
+  go ctx.layouts.sums seen queue
   where
     collect : List (Nat, String) -> List Field ->
               Either CompileError (List (Nat, String), List (Nat, WireShape))
@@ -232,128 +227,117 @@ descriptors tbl defs fs = do
         pure (more, (sid, s) :: queue)
     collect seen (_ :: rest) = collect seen rest
 
-    go : Nat -> List (Nat, String) -> List (Nat, WireShape) -> Either CompileError (List String)
+    takeSum : Nat -> List SumLayoutInfo -> Maybe (List SumLayoutInfo)
+    takeSum _ [] = Nothing
+    takeSum sid (si :: rest) =
+      if si.sumId == sid then Just rest else (si ::) <$> takeSum sid rest
+
+    go : List SumLayoutInfo -> List (Nat, String) -> List (Nat, WireShape) -> Either CompileError (List String)
     go _ _ [] = Right []
-    go Z _ ((sid, _) :: _) = refuse (shapeRef sid) RefMissingLayout
-    go (S n) seen queue = do
-      specs <- traverse (uncurry (sumSpec tbl defs)) queue
-      (more, next) <- collect seen (concatMap snd specs)
-      tail <- go n more next
-      pure (map fst specs ++ tail)
+    go avail seen ((sid, shape) :: rest) = do
+      Just avail' <- pure (takeSum sid avail) | Nothing => refuse (shapeRef sid) RefMissingLayout
+      (txt, moreFields) <- sumSpec ctx defs sid shape
+      (seen', extra) <- collect seen moreFields
+      tail <- go avail' seen' (rest ++ extra)
+      pure (txt :: tail)
 
-fieldTy : Field -> String
-fieldTy Empty = "i8"
-fieldTy Bit = "i1"
-fieldTy (Word w) = "i" ++ show (widthBits w)
-fieldTy Real64 = "double"
-fieldTy Text = "ptr"
-fieldTy Bytes = "ptr"
-fieldTy (Composite _ _ ty) = showLlvmTy ty
+callWasm : EmitCtx s -> RtSym -> List LlvmVal -> ST s LlvmVal
+callWasm ctx sym args = declRtSym ctx.mod sym >>= \fn => emitRuntime ctx fn args
 
-argument : Nat -> Field -> (List String, String)
-argument i ty =
-  let v = "%a" ++ show i
-      readWord = \dest, bits => dest ++ " = call i64 @idris_wasm_word(i32 " ++ show (the Nat bits) ++ ")"
-      narrow = \w => [readWord (v ++ ".raw") w, v ++ " = trunc i64 " ++ v ++ ".raw to " ++ fieldTy ty]
-      lines = case ty of
-        Empty => []
-        Bit => narrow 1
-        Word W64 => [readWord v 64]
-        Word w => narrow (widthBits w)
-        Real64 => [readWord (v ++ ".raw") 64, v ++ " = bitcast i64 " ++ v ++ ".raw to double"]
-        Text => [v ++ " = call ptr @idris_wasm_text()"]
-        Bytes => [v ++ " = call ptr @idris_wasm_buffer()"]
-        Composite sid _ lt =>
-          let op = if lt == LPtr then "inttoptr" else "trunc"
-          in [ v ++ ".raw = call i64 @idris_wasm_read_variant(ptr " ++ shapeRef sid ++ ")"
-             , v ++ " = " ++ op ++ " i64 " ++ v ++ ".raw to " ++ fieldTy ty ]
-  in (lines, case ty of Empty => "i8 0"; _ => fieldTy ty ++ " " ++ v)
+readArgument : EmitCtx s -> Field -> ST s LlvmVal
+readArgument _ Empty = pure (mkConstInt 8 0)
+readArgument ctx Bit = callWasm ctx RtWasmWord [ci32 1] >>= \r => emitCastInst ctx "trunc" r lI1
+readArgument ctx (Word W64) = callWasm ctx RtWasmWord [ci32 64]
+readArgument ctx (Word w) = let b = widthBits w in callWasm ctx RtWasmWord [ci32 b] >>= \r => emitCastInst ctx "trunc" r (LInt b)
+readArgument ctx Real64 = callWasm ctx RtWasmWord [ci32 64] >>= \r => emitCastInst ctx "bitcast" r lF64
+readArgument ctx Text = callWasm ctx RtWasmText []
+readArgument ctx Bytes = callWasm ctx RtWasmBuffer []
+readArgument ctx (Composite sid _ lt) = do
+  raw <- callWasm ctx RtWasmReadVariant [mkConst lPtr (shapeRef sid)]
+  case lt of
+    LPtr => emitCastInst ctx "inttoptr" raw lPtr; LInt 64 => pure raw
+    LInt w => emitCastInst ctx "trunc" raw (LInt w); _ => failEmitVal ctx (ErrOpenType (TSum sid))
 
-answer : String -> String -> Field -> List String
-answer name value ty =
-  let status = name ++ ".status"
-      bits = name ++ ".bits"
-      reply = \v, n => status ++ " = call i32 @idris_wasm_reply(i64 " ++ v ++ ", i32 " ++ show (the Nat n) ++ ")"
-      widen = \n => [bits ++ " = zext " ++ fieldTy ty ++ " " ++ value ++ " to i64", reply bits n]
-  in case ty of
-       Empty => [reply "0" 0]
-       Bit => widen 1
-       Word W64 => [reply value 8]
-       Word w => widen (widthBits w `div` 8)
-       Real64 => [bits ++ " = bitcast double " ++ value ++ " to i64", reply bits 8]
-       Text => [status ++ " = call i32 @idris_wasm_reply_text(ptr " ++ value ++ ")"]
-       Bytes => [status ++ " = call i32 @idris_wasm_reply_buffer(ptr " ++ value ++ ")"]
-       Composite sid _ lt =>
-         let op = if lt == LPtr then "ptrtoint" else "zext"
-         in [ bits ++ " = " ++ op ++ " " ++ fieldTy ty ++ " " ++ value ++ " to i64"
-            , status ++ " = call i32 @idris_wasm_write_variant(ptr " ++ shapeRef sid ++ ", i64 " ++ bits ++ ")" ]
+writeAnswer : EmitCtx s -> LlvmVal -> Field -> ST s LlvmVal
+writeAnswer ctx _ Empty = callWasm ctx RtWasmReply [ci64 0, ci32 0]
+writeAnswer ctx val Bit = emitCastInst ctx "zext" val lI64 >>= \w => callWasm ctx RtWasmReply [w, ci32 1]
+writeAnswer ctx val (Word W64) = callWasm ctx RtWasmReply [val, ci32 8]
+writeAnswer ctx val (Word width) = emitCastInst ctx "zext" val lI64 >>= \w => callWasm ctx RtWasmReply [w, ci32 (widthBits width `div` 8)]
+writeAnswer ctx val Real64 = emitCastInst ctx "bitcast" val lI64 >>= \b => callWasm ctx RtWasmReply [b, ci32 8]
+writeAnswer ctx val Text = callWasm ctx RtWasmReplyText [val]
+writeAnswer ctx val Bytes = callWasm ctx RtWasmReplyBuffer [val]
+writeAnswer ctx val (Composite sid _ lt) = do
+  bits <- case lt of
+    LPtr => emitCastInst ctx "ptrtoint" val lI64; LInt 64 => pure val
+    LInt _ => emitCastInst ctx "zext" val lI64; _ => failEmitVal ctx (ErrOpenType (TSum sid))
+  callWasm ctx RtWasmWriteVariant [mkConst lPtr (shapeRef sid), bits]
 
-arm : String -> Arm -> List String
-arm name a =
-  let x = "%" ++ name
-  in (name ++ ".arm:") :: (case a.slot.byteSize of
-       Z => answer x "0" a.payload
-       S _ => [ x ++ ".field = getelementptr i8, ptr %value, i32 " ++ show a.slot.byteOffset
-              , x ++ " = load " ++ fieldTy a.payload ++ ", ptr " ++ x ++ ".field, align 1, !invariant.group !0"
-              ] ++ answer x x a.payload)
+emitArmReply : EmitCtx s -> LlvmVal -> Arm -> ST s LlvmVal
+emitArmReply ctx cell a = case a.slot.byteSize of
+  Z => writeAnswer ctx (mkConstInt 8 0) a.payload
+  S _ => do
+    let pTy = case a.payload of
+          Empty => lI8; Bit => lI1; Word w => LInt (widthBits w)
+          Real64 => lF64; Text => lPtr; Bytes => lPtr; Composite _ _ lt => lt
+    v <- loadInv ctx pTy cell a.slot.byteOffset 1
+    writeAnswer ctx v a.payload
 
-respond : String -> String -> Reply -> List String
-respond cc call (Direct ty) =
-  ("%value = call " ++ cc ++ fieldTy ty ++ call) :: answer "%value" "%value" ty ++ ["ret i32 %value.status"]
-respond cc call (Fallible l r) =
-  [ "%value = call " ++ cc ++ "ptr" ++ call
-  , "%tag.ptr = getelementptr i8, ptr %value, i32 4"
-  , "%tag = load i32, ptr %tag.ptr, align 4, !invariant.group !0"
-  , "%refused = icmp eq i32 %tag, 0"
-  , "br i1 %refused, label %left.arm, label %right.arm"
-  ] ++ arm "left" l ++
-  [ "%posted = icmp eq i32 %left.status, 0"
-  , "%code = select i1 %posted, i32 1, i32 %left.status"
-  , "ret i32 %code"
-  ] ++ arm "right" r ++ ["ret i32 %right.status"]
+emitInvokeHelper : ModCtx s -> Exported -> ST s String
+emitInvokeHelper mod op = emitHelperFn mod (invokeName op.index) lI32 "" [] CCC OptHot False (\ctx, _ => do
+  args <- mapListST (readArgument ctx) op.arguments
+  ready <- declRtSym ctx.mod RtWasmReady
+  state <- emitRuntime ctx ready []
+  valid <- emitICmp ctx "eq" state (ci32 0)
+  invBB <- mkBB ctx "invoke"
+  badBB <- mkBB ctx "invalid"
+  emitCondBr ctx valid invBB badBB
+  setInsertPoint ctx badBB
+  emitRet ctx state
+  setInsertPoint ctx invBB
+  res <- emitWorker ctx RetainFrame op.entry args
+  case op.reply of
+    Direct ty => writeAnswer ctx res ty >>= emitRet ctx
+    Fallible l r => do
+      tag <- loadInv ctx lI32 res 4 4
+      refused <- emitICmp ctx "eq" tag (ci32 0)
+      lBB <- mkBB ctx "left.arm"
+      rBB <- mkBB ctx "right.arm"
+      emitCondBr ctx refused lBB rBB
+      setInsertPoint ctx lBB
+      ls <- emitArmReply ctx res l
+      posted <- emitICmp ctx "eq" ls (ci32 0)
+      code <- emitSelect ctx posted (ci32 1) ls
+      emitRet ctx code
+      setInsertPoint ctx rBB
+      rs <- emitArmReply ctx res r
+      emitRet ctx rs)
 
--- No callback from the runtime. This trampoline decodes once and only
--- enters the operation after all fields and the final extent are valid.
-invoke : ModCtx s -> (String -> String -> String) -> Exported -> String
-invoke ctx define op =
-  let (reads, operands) = unzip (zipWith argument [0 .. length op.arguments] op.arguments)
-      cc = showCC ctx.opts.target.hw op.entry.cc
-  in fastUnlines $
-    [define ("internal i32 @" ++ invokeName op.index ++ "()") ""] ++ concat reads ++
-    [ "%state = call i32 @idris_wasm_ready()"
-    , "%valid = icmp eq i32 %state, 0"
-    , "br i1 %valid, label %invoke, label %invalid"
-    , "invalid:", "ret i32 %state", "invoke:"
-    ] ++ respond cc (" " ++ op.entry.globalRef ++ "(" ++ fastJoinBy ", " operands ++ ")") op.reply ++ ["}"]
-
-boundary : ModCtx s -> (String -> String -> String) -> List Exported -> List String -> String
-boundary ctx define ops ds =
-  let ids = map (show . (.index)) ops
-  in fastUnlines $
+emitBoundary : ModCtx s -> List Exported -> List String -> ST s ()
+emitBoundary mod ops ds = do
+  addGlobal mod $ fastUnlines $
     [ "%idris_slot = type { i64, i64, i64, ptr }"
     , "%idris_ctor = type { i64, i64, ptr }"
     , "%idris_shape = type { i64, i64, i64, ptr }"
-    , "@idris_wasm_count = constant i32 " ++ show (length ops)
-    , "declare i32 @idris_wasm_operation(i32)"
-    , "declare i64 @idris_wasm_word(i32)"
-    , "declare ptr @idris_wasm_text()"
-    , "declare ptr @idris_wasm_buffer()"
-    , "declare i64 @idris_wasm_read_variant(ptr)"
-    , "declare i32 @idris_wasm_write_variant(ptr, i64)"
-    , "declare i32 @idris_wasm_ready()"
-    , "declare i32 @idris_wasm_reply(i64, i32)"
-    , "declare i32 @idris_wasm_reply_text(ptr)"
-    , "declare i32 @idris_wasm_reply_buffer(ptr)"
-    ] ++ ds ++ map (invoke ctx define) ops ++
-    [ define "i32 @run(i32 %handle)" ""
-    , "%op = call i32 @idris_wasm_operation(i32 %handle)"
-    , "switch i32 %op, label %stale ["
-    ] ++ map (\i => "i32 " ++ i ++ ", label %call" ++ i) ids ++
-    ["]", "stale:", "ret i32 2"] ++ concatMap branch ops ++ ["}"]
-  where
-    branch : Exported -> List String
-    branch op = let i = show op.index in
-      ["call" ++ i ++ ":", "%r" ++ i ++ " = call i32 @" ++ invokeName op.index ++ "()", "ret i32 %r" ++ i]
+    , "@idris_wasm_count = constant i32 " ++ show (length ops) ] ++ ds
+  forEachST ops (\op => ignore (emitInvokeHelper mod op))
+  -- Exported `@run(i32 %handle)` dispatcher built through `STFnBuf` + `RtSym`.
+  define <- defineFn mod OptHot False []
+  let hdr = define (formatFnHeader mod.opts.target.hw LinkExported CCC (plainAbi lI32) "@run"
+                                   [(plainAbi lI32, "%handle")]) ""
+  ctx <- beginBlocks mod
+  opSym <- declRtSym mod RtWasmOperation
+  opCode <- emitRuntime ctx opSym [mkReg lI32 "%handle"]
+  staleBB <- mkBB ctx "stale"
+  branches <- mapListST (\op => map (op,) (mkBB ctx ("call" ++ show op.index))) ops
+  emitSwitch ctx opCode staleBB (map (\(op, bb) => (ci32 op.index, bb)) branches)
+  setInsertPoint ctx staleBB
+  emitRet ctx (ci32 2)
+  forEachST branches (\(op, bb) => do
+    setInsertPoint ctx bb
+    let callee = MkExternDecl (invokeName op.index) (plainAbi lI32) [] "" True CCC
+    r <- emitRuntime ctx (Registered callee) []
+    emitRet ctx r)
+  addGlobal mod (fastConcat (hdr :: !(finishBlocks ctx Nothing)))
 
 export
 openShard : (kind : ImageKind) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
@@ -371,10 +355,9 @@ openShard kind opts image work idx shard assigned = do
     WireRoots contract ops defs => do
       traverse_ (\f => traverse_ (checkNode f.fnName) f.nodes) ctx.uir.fns
       entries <- traverse (signature ctx) ops
-      ds <- descriptors ctx.layouts defs (concatMap wireFields entries)
+      ds <- descriptors ctx defs (concatMap wireFields entries)
       Right (ctx, Right $ do
         let quoted = formatLlvmBytes contract
         ident <- internMd ctx ("!{!\"idris2ts\", !" ++ substr 1 (length quoted) quoted ++ "}")
         addGlobal ctx ("!wasm.custom_sections = !{!" ++ show ident ++ "}")
-        define <- defineFn ctx OptHot False []
-        addGlobal ctx (boundary ctx define entries ds))
+        emitBoundary ctx entries ds)

@@ -73,21 +73,34 @@ Eq PtxScalarTy where
   _           == _           = False
 
 public export
-ptxScalarDtypeName : PtxScalarTy -> String
-ptxScalarDtypeName PSBool                = "bool"
-ptxScalarDtypeName (PSInt W8  Signed)    = "i8"
-ptxScalarDtypeName (PSInt W8  Unsigned)  = "u8"
-ptxScalarDtypeName (PSInt W16 Signed)    = "i16"
-ptxScalarDtypeName (PSInt W16 Unsigned)  = "u16"
-ptxScalarDtypeName (PSInt W32 Signed)    = "i32"
-ptxScalarDtypeName (PSInt W32 Unsigned)  = "u32"
-ptxScalarDtypeName (PSInt W64 Signed)    = "i64"
-ptxScalarDtypeName (PSInt W64 Unsigned)  = "u64"
-ptxScalarDtypeName (PSFloat ft)          = show ft
+record PtxScalarInfo where
+  constructor MkPtxScalarInfo
+  dtypeName : String
+  memTy     : String
+  shift     : Nat
+  byteWidth : Nat
+  regClass  : PtxRegClass
+
+||| Single authoritative table for PTX scalar ABI metadata (one fact, one place).
+public export
+ptxScalarInfo : PtxScalarTy -> PtxScalarInfo
+ptxScalarInfo PSBool                = MkPtxScalarInfo "bool" ".u8"  0 1 RC_Pred
+ptxScalarInfo (PSInt W8  Signed)    = MkPtxScalarInfo "i8"   ".s8"  0 1 RC_S32
+ptxScalarInfo (PSInt W8  Unsigned)  = MkPtxScalarInfo "u8"   ".u8"  0 1 RC_S32
+ptxScalarInfo (PSInt W16 Signed)    = MkPtxScalarInfo "i16"  ".s16" 1 2 RC_S32
+ptxScalarInfo (PSInt W16 Unsigned)  = MkPtxScalarInfo "u16"  ".u16" 1 2 RC_S32
+ptxScalarInfo (PSInt W32 Signed)    = MkPtxScalarInfo "i32"  ".s32" 2 4 RC_S32
+ptxScalarInfo (PSInt W32 Unsigned)  = MkPtxScalarInfo "u32"  ".u32" 2 4 RC_S32
+ptxScalarInfo (PSInt W64 Signed)    = MkPtxScalarInfo "i64"  ".s64" 3 8 RC_S64
+ptxScalarInfo (PSInt W64 Unsigned)  = MkPtxScalarInfo "u64"  ".u64" 3 8 RC_S64
+ptxScalarInfo (PSFloat PF16)        = MkPtxScalarInfo "f16"  ".b16" 1 2 RC_F32
+ptxScalarInfo (PSFloat PBF16)       = MkPtxScalarInfo "bf16" ".b16" 1 2 RC_F32
+ptxScalarInfo (PSFloat PF32)        = MkPtxScalarInfo "f32"  ".f32" 2 4 RC_F32
+ptxScalarInfo (PSFloat PF64)        = MkPtxScalarInfo "f64"  ".f64" 3 8 RC_F64
 
 public export
 Show PtxScalarTy where
-  show = ptxScalarDtypeName
+  show = dtypeName . ptxScalarInfo
 
 public export
 data PtxParamTy
@@ -111,7 +124,7 @@ data PtxFault
   | PtxTypeMismatch UOpId Op | PtxLane UOpId Ty | PtxSwitch UOpId
   | PtxReturnType String | PtxMissingResult String | PtxReductionResult UOpId
   | PtxRegionJump UOpId | PtxLoopLabel RegionId | PtxScratchSpace UOpId
-  | PtxParamCount Nat Nat | PtxGroupReduce | PtxSmLimits
+  | PtxParamCount Nat Nat | PtxSmLimits
   | PtxCta Nat | PtxShared Nat Nat Nat | PtxTmemTile Nat Nat | PtxTmem Nat
   | PtxGrid GridDim Nat | PtxDivisor GridDim Nat | PtxGridType Nat
   | PtxStrides (RhsStorage Nat)
@@ -145,7 +158,6 @@ Show PtxFault where
   show (PtxLoopLabel r) = "missing PTX loop label r" ++ show r
   show (PtxScratchSpace u) = "Metal scratch layout in PTX at v" ++ show u
   show (PtxParamCount a b) = "root parameter count mismatch in PTX, unmatched " ++ show (a,b)
-  show PtxGroupReduce = "PTX has no online threadgroup reduction implementation"
   show PtxSmLimits = "PTX requires SM limits"
   show (PtxCta n) = "PTX requires single-CTA scheduling and nonempty scratch objects, blocks=" ++ show n
   show (PtxShared n s d) = "PTX declarations disagree with the admitted shared layout (bytes,static,dynamic)=" ++ show (n,s,d)
@@ -186,27 +198,11 @@ parsePtxParamTy t              = map PParamScalar (parsePtxScalarTy t)
 
 public export
 ptxScalarRegClass : PtxScalarTy -> PtxRegClass
-ptxScalarRegClass PSBool          = RC_Pred
-ptxScalarRegClass (PSInt W64 _)   = RC_S64
-ptxScalarRegClass (PSInt _ _)     = RC_S32
-ptxScalarRegClass (PSFloat PF64)  = RC_F64
-ptxScalarRegClass (PSFloat _)     = RC_F32
+ptxScalarRegClass = regClass . ptxScalarInfo
 
 public export
 ptxScalarMemTy : PtxScalarTy -> String
-ptxScalarMemTy PSBool                 = ".u8"
-ptxScalarMemTy (PSInt W8  Unsigned)   = ".u8"
-ptxScalarMemTy (PSInt W8  Signed)     = ".s8"
-ptxScalarMemTy (PSInt W16 Unsigned)   = ".u16"
-ptxScalarMemTy (PSInt W16 Signed)     = ".s16"
-ptxScalarMemTy (PSInt W32 Unsigned)   = ".u32"
-ptxScalarMemTy (PSInt W32 Signed)     = ".s32"
-ptxScalarMemTy (PSInt W64 Unsigned)   = ".u64"
-ptxScalarMemTy (PSInt W64 Signed)     = ".s64"
-ptxScalarMemTy (PSFloat PF16)         = ".b16"
-ptxScalarMemTy (PSFloat PBF16)        = ".b16"
-ptxScalarMemTy (PSFloat PF32)         = ".f32"
-ptxScalarMemTy (PSFloat PF64)         = ".f64"
+ptxScalarMemTy = memTy . ptxScalarInfo
 
 public export
 ptxIntSuffix : Width -> Signedness -> String
@@ -237,27 +233,11 @@ ptxScalarMoveTy (PSFloat _)    = ".f32"
 
 public export
 ptxScalarShift : PtxScalarTy -> Nat
-ptxScalarShift PSBool          = 0
-ptxScalarShift (PSInt W8  _)   = 0
-ptxScalarShift (PSInt W16 _)   = 1
-ptxScalarShift (PSInt W32 _)   = 2
-ptxScalarShift (PSInt W64 _)   = 3
-ptxScalarShift (PSFloat PF16)  = 1
-ptxScalarShift (PSFloat PBF16) = 1
-ptxScalarShift (PSFloat PF32)  = 2
-ptxScalarShift (PSFloat PF64)  = 3
+ptxScalarShift = shift . ptxScalarInfo
 
 public export
 ptxScalarBytes : PtxScalarTy -> Nat
-ptxScalarBytes PSBool          = 1
-ptxScalarBytes (PSInt W8  _)   = 1
-ptxScalarBytes (PSInt W16 _)   = 2
-ptxScalarBytes (PSInt W32 _)   = 4
-ptxScalarBytes (PSInt W64 _)   = 8
-ptxScalarBytes (PSFloat PF16)  = 2
-ptxScalarBytes (PSFloat PBF16) = 2
-ptxScalarBytes (PSFloat PF32)  = 4
-ptxScalarBytes (PSFloat PF64)  = 8
+ptxScalarBytes = byteWidth . ptxScalarInfo
 
 public export
 ptxIntLit : Width -> Signedness -> Integer -> String
@@ -267,17 +247,18 @@ ptxIntLit w s raw =
        then "0x8000000000000000"
        else show v
 
+ptxIntImmSuffix : Width -> Signedness -> Integer -> String
+ptxIntImmSuffix W64 Signed raw =
+  if interpBits W64 Signed raw == (-9223372036854775808) then ".b64" else ".s64"
+ptxIntImmSuffix w s _ = ptxIntSuffix w s
+
 public export
 ptxIntMoveOpc : Width -> Signedness -> Integer -> String
-ptxIntMoveOpc W64 Signed raw =
-  if interpBits W64 Signed raw == (-9223372036854775808) then "mov.b64" else "mov.s64"
-ptxIntMoveOpc w s _ = "mov" ++ ptxIntSuffix w s
+ptxIntMoveOpc w s raw = "mov" ++ ptxIntImmSuffix w s raw
 
 public export
 ptxIntEqOpc : Width -> Signedness -> Integer -> String
-ptxIntEqOpc W64 Signed raw =
-  if interpBits W64 Signed raw == (-9223372036854775808) then "setp.eq.b64" else "setp.eq.s64"
-ptxIntEqOpc w s _ = "setp.eq" ++ ptxIntSuffix w s
+ptxIntEqOpc w s raw = "setp.eq" ++ ptxIntImmSuffix w s raw
 
 export
 ptxIdentityLit : FoldIdentity -> PtxScalarTy -> Either PtxFault String
@@ -288,7 +269,11 @@ ptxIdentityLit pad sc@(PSFloat ft) = do
     _            => Left (PtxPadding pad sc)
   pure (if ft == PF64 then hexF64Bits bits else hexF32FromF64Bits bits)
 ptxIdentityLit pad sc@(PSInt w s) =
-  let ones = if w == W64 then "0xffffffffffffffff" else "0xffffffff"
+  let ones = case w of
+               W8  => "0xff"
+               W16 => "0xffff"
+               W32 => "0xffffffff"
+               W64 => "0xffffffffffffffff"
   in case pad of
     AddZero      => Right "0"
     NoBits       => Right "0"
@@ -585,10 +570,6 @@ allocN : (n : Nat) -> PtxRegClass -> PtxState -> (Vect n String, PtxState)
 allocN Z     _ st = ([], st)
 allocN (S k) c st = let (r, s1) = allocS c st; (rs, s2) = allocN k c s1 in (r :: rs, s2)
 
-public export
-vecBrace : Vect (S rest) String -> String
-vecBrace xs = "{" ++ joinBy ", " (toList xs) ++ "}"
-
 public export rP   : PtxState -> (String, PtxState); rP   = allocS RC_Pred
 public export r32  : PtxState -> (String, PtxState); r32  = allocS RC_S32
 public export r64  : PtxState -> (String, PtxState); r64  = allocS RC_S64
@@ -599,22 +580,6 @@ public export rB16 : PtxState -> (String, PtxState); rB16 = allocS RC_B16
 public export
 hex32 : Bits32 -> String
 hex32 w = "0x" ++ hexPad 8 (cast w)
-
-public export
-hex64 : Bits64 -> String
-hex64 w = "0x" ++ hexPad 16 (cast w)
-
-public export
-hex8 : Bits8 -> String
-hex8 b = "0x" ++ hexPad 2 (cast b)
-
-public export
-lop3 : String -> String -> String -> String -> Bits8 -> PtxState -> PtxState
-lop3 d a b c imm = insn ("lop3.b32 " ++ d ++ ", " ++ a ++ ", " ++ b ++ ", " ++ c ++ ", " ++ hex8 imm ++ ";")
-
-public export
-prmt : String -> String -> String -> String -> PtxState -> PtxState
-prmt d a b sel = insn ("prmt.b32 " ++ d ++ ", " ++ a ++ ", " ++ b ++ ", " ++ sel ++ ";")
 
 public export
 bindP : UOpId -> String -> PtxState -> PtxState
@@ -680,25 +645,20 @@ canonIntP _   _        _ = id
 
 public export
 canonFloatP : PtxFloatTy -> String -> PtxState -> PtxState
-canonFloatP PF16 r st0 =
-  let (h, s1) = allocS RC_B16 st0
-  in op2 "cvt.f32.f16" r h (op2 "cvt.rn.f16.f32" h r s1)
-canonFloatP PBF16 r st0 =
-  let (h, s1) = allocS RC_B16 st0
-  in op2 "cvt.f32.bf16" r h (op2 "cvt.rn.bf16.f32" h r s1)
-canonFloatP _ _ st0 = st0
+canonFloatP ft r st0 = case ft of
+  PF16  => roundHalf "f16"
+  PBF16 => roundHalf "bf16"
+  _     => st0
+  where
+    roundHalf : String -> PtxState
+    roundHalf nm = let (h, s1) = allocS RC_B16 st0
+                   in op2 ("cvt.f32." ++ nm) r h (op2 ("cvt.rn." ++ nm ++ ".f32") h r s1)
 
 public export
 maskSubWordP : Width -> Signedness -> String -> PtxState -> (String, PtxState)
 maskSubWordP W8  Signed r st0 = let (t, s1) = r32 st0 in (t, op3 "and.b32" t r "0xff" s1)
 maskSubWordP W16 Signed r st0 = let (t, s1) = r32 st0 in (t, op3 "and.b32" t r "0xffff" s1)
 maskSubWordP _   _      r st0 = (r, st0)
-
-public export
-signExtSubWordP : Width -> Signedness -> String -> PtxState -> (String, PtxState)
-signExtSubWordP W8  Unsigned r st0 = let (t, s1) = r32 st0 in (t, op2 "cvt.s32.s8" t r s1)
-signExtSubWordP W16 Unsigned r st0 = let (t, s1) = r32 st0 in (t, op2 "cvt.s32.s16" t r s1)
-signExtSubWordP _   _        r st0 = (r, st0)
 
 public export
 emitCopyScalarP : PtxScalarTy -> String -> String -> PtxState -> PtxState
@@ -715,16 +675,13 @@ public export
 emitLoadIntoScalarP : PtxScalarTy -> String -> String -> String -> PtxState -> PtxState
 emitLoadIntoScalarP sc dst addr space st0 =
   let mem = "[" ++ addr ++ "]"
+      ldHalf = \nm => let (t, st1) = allocS RC_B16 st0
+                      in op2 ("cvt.f32." ++ nm) dst t (op2 ("ld" ++ space ++ ".b16") t mem st1)
   in case sc of
-       PSBool =>
-         let (t, st1) = r32 st0
-         in op3 "setp.ne.u32" dst t "0" (op2 ("ld" ++ space ++ ".u8") t mem st1)
-       PSFloat PF16 =>
-         let (t, st1) = allocS RC_B16 st0
-         in op2 "cvt.f32.f16" dst t (op2 ("ld" ++ space ++ ".b16") t mem st1)
-       PSFloat PBF16 =>
-         let (t, st1) = allocS RC_B16 st0
-         in op2 "cvt.f32.bf16" dst t (op2 ("ld" ++ space ++ ".b16") t mem st1)
+       PSBool => let (t, st1) = r32 st0
+                 in op3 "setp.ne.u32" dst t "0" (op2 ("ld" ++ space ++ ".u8") t mem st1)
+       PSFloat PF16  => ldHalf "f16"
+       PSFloat PBF16 => ldHalf "bf16"
        _ => op2 ("ld" ++ space ++ ptxScalarMemTy sc) dst mem st0
 
 public export
@@ -738,16 +695,13 @@ emitStoreScalarP : PtxScalarTy -> String -> String -> Bool -> PtxState -> PtxSta
 emitStoreScalarP sc addr val shared st0 =
   let sp  = if shared then ".shared" else ".global"
       mem = "[" ++ addr ++ "]"
+      stHalf = \nm => let (t, st1) = allocS RC_B16 st0
+                      in op2 ("st" ++ sp ++ ".b16") mem t (op2 ("cvt.rn." ++ nm ++ ".f32") t val st1)
   in case sc of
-       PSBool =>
-         let (t, st1) = r32 st0
-         in op2 ("st" ++ sp ++ ".u8") mem t (insn ("selp.u32 " ++ t ++ ", 1, 0, " ++ val ++ ";") st1)
-       PSFloat PF16 =>
-         let (t, st1) = allocS RC_B16 st0
-         in op2 ("st" ++ sp ++ ".b16") mem t (op2 "cvt.rn.f16.f32" t val st1)
-       PSFloat PBF16 =>
-         let (t, st1) = allocS RC_B16 st0
-         in op2 ("st" ++ sp ++ ".b16") mem t (op2 "cvt.rn.bf16.f32" t val st1)
+       PSBool => let (t, st1) = r32 st0
+                 in op2 ("st" ++ sp ++ ".u8") mem t (insn ("selp.u32 " ++ t ++ ", 1, 0, " ++ val ++ ";") st1)
+       PSFloat PF16  => stHalf "f16"
+       PSFloat PBF16 => stHalf "bf16"
        _ => op2 ("st" ++ sp ++ ptxScalarMemTy sc) mem val st0
 
 public export
@@ -881,36 +835,52 @@ emitCombineScalarP ac (PSInt w s) dst a b st =
        AcXor => Right (op3 ("xor" ++ bsfx) dst a b st)
 
 public export
+splitB64 : String -> PtxState -> (String, String, PtxState)
+splitB64 v st =
+  let (lo, s1) = rB32 st; (hi, s2) = rB32 s1
+  in (lo, hi, op2 "mov.b64" ("{" ++ lo ++ ", " ++ hi ++ "}") v s2)
+
+public export
+joinB64 : String -> String -> String -> PtxState -> PtxState
+joinB64 dst lo hi = op2 "mov.b64" dst ("{" ++ lo ++ ", " ++ hi ++ "}")
+
+||| Shared warp shuffle supporting pred, 32-bit int/float, and 64-bit split values.
+public export
+emitShflSyncP : String -> String -> String -> PtxScalarTy -> String -> String -> String ->
+                PtxState -> PtxState
+emitShflSyncP mode clamp lane32 sc dst src mask st0 =
+  let shfl1 : String -> String -> PtxState -> PtxState
+      shfl1 d a = insn ("shfl.sync." ++ mode ++ ".b32 " ++ d ++ ", " ++ a ++ ", "
+                        ++ lane32 ++ ", " ++ clamp ++ ", " ++ mask ++ ";")
+  in case sc of
+       PSBool =>
+         let (b0, s1) = rB32 st0; (b1, s2) = rB32 s1
+         in op3 "setp.ne.u32" dst b1 "0"
+            $ shfl1 b1 b0 $ insn ("selp.u32 " ++ b0 ++ ", 1, 0, " ++ src ++ ";") s2
+       PSInt W64 _ => shfl64 shfl1 st0
+       PSFloat PF64 => shfl64 shfl1 st0
+       PSFloat _ => shflB32 shfl1 st0
+       _ => shfl1 dst src st0
+  where
+    shflB32 : (String -> String -> PtxState -> PtxState) -> PtxState -> PtxState
+    shflB32 shfl1 s =
+      let (b0, s1) = rB32 s; (b1, s2) = rB32 s1
+      in mov ".b32" dst b1 (shfl1 b1 b0 (mov ".b32" b0 src s2))
+
+    shfl64 : (String -> String -> PtxState -> PtxState) -> PtxState -> PtxState
+    shfl64 shfl1 s =
+      let (l0, h0, s1) = splitB64 src s
+          (l1, s2) = rB32 s1; (h1, s3) = rB32 s2
+      in joinB64 dst l1 h1 (shfl1 h1 h0 (shfl1 l1 l0 s3))
+
+public export
 emitWarpButterflyP : AcOp -> PtxScalarTy -> String -> PtxState -> Either PtxFault PtxState
 emitWarpButterflyP ac sc acc st0 = foldlM step st0 (the (List Nat) [16, 8, 4, 2, 1])
   where
-    shfl : String -> String -> String -> PtxState -> PtxState
-    shfl d s os = insn ("shfl.sync.bfly.b32 " ++ d ++ ", " ++ s ++ ", " ++ os ++ ", 0x1f, 0xffffffff;")
-
-    shfl32 : String -> String -> PtxState -> PtxState
-    shfl32 peer os st1 =
-      let (bs, s2) = rB32 st1; (bp, s3) = rB32 s2
-      in mov ".b32" peer bp (shfl bp bs os (mov ".b32" bs acc s3))
-
-    shfl64 : String -> String -> PtxState -> PtxState
-    shfl64 peer os st1 =
-      let (l0, s2) = rB32 st1; (h0, s3) = rB32 s2; (l1, s4) = rB32 s3; (h1, s5) = rB32 s4
-          s6 = op2 "mov.b64" ("{" ++ l0 ++ ", " ++ h0 ++ "}") acc s5
-          s7 = shfl h1 h0 os (shfl l1 l0 os s6)
-      in op2 "mov.b64" peer ("{" ++ l1 ++ ", " ++ h1 ++ "}") s7
-
     step : PtxState -> Nat -> Either PtxFault PtxState
     step st off =
-      let os = show off
-          (peer, st1) = allocS (ptxScalarRegClass sc) st
-          sPeer = case sc of
-                    PSBool =>
-                      let (bs, s2) = rB32 st1; (bp, s3) = rB32 s2
-                          s4 = insn ("selp.u32 " ++ bs ++ ", 1, 0, " ++ acc ++ ";") s3
-                      in op3 "setp.ne.u32" peer bp "0" (shfl bp bs os s4)
-                    PSInt W64 _   => shfl64 peer os st1
-                    PSFloat PF64  => shfl64 peer os st1
-                    _             => shfl32 peer os st1
+      let (peer, st1) = allocS (ptxScalarRegClass sc) st
+          sPeer = emitShflSyncP "bfly" "0x1f" (show off) sc peer acc "0xffffffff" st1
       in emitCombineScalarP ac sc acc acc peer sPeer
 
 -- Charge each shared declaration once. The plan owns allocation sizes;
@@ -943,7 +913,7 @@ validatePtxBody {p} a params plan = do
   where
     checkGrid : GridDim -> GridAxisRule -> Nat -> Either PtxFault ()
     checkGrid ax (AxisConst n) width =
-      unless (n >= 1 && n <= maxGroups p ax width) (Left (PtxGrid ax n))
+      unless (n <= maxGroups p ax width) (Left (PtxGrid ax n))
     checkGrid ax (AxisParamDiv sl d _) width = do
       let matches = case plan.remainderMode of
             RemExtentBounds     => d == width

@@ -106,20 +106,13 @@ onlineRunInv seen [] m _ =
   rewrite plusZeroRightNeutral (length seen) in
   rewrite appendNilRightNeutral seen in Refl
 onlineRunInv seen (x :: xs) m allLe =
-  let leM : LTE m (natMax m x)
-      leM = lteMaxLeft m x
-      leX : LTE x (natMax m x)
+  let leM = lteMaxLeft m x
       leX = lteMaxRight m x
-      allSeen' : AllLte (natMax m x) seen
-      allSeen' = allLteWeaken leM allLe
-      allNext : AllLte (natMax m x) (seen ++ [x])
-      allNext = appendAll allSeen' (ALCons leX ALNil)
+      allNext = appendAll (allLteWeaken leM allLe) (ALCons leX ALNil)
       lenEq : (length (seen ++ [x]) = S (length seen))
       lenEq = lenSnoc seen x
-      sumApp : (sumGaps (natMax m x) (seen ++ [x]) = sumGaps (natMax m x) seen + minus (natMax m x) x)
-      sumApp = sumGapsAppend (natMax m x) seen x
       sumEq : (sumGaps m seen + length seen * minus (natMax m x) m + minus (natMax m x) x = sumGaps (natMax m x) (seen ++ [x]))
-      sumEq = rewrite sumApp in rewrite sumGapsRescale m (natMax m x) seen allLe leM in Refl
+      sumEq = rewrite sumGapsAppend (natMax m x) seen x in rewrite sumGapsRescale m (natMax m x) seen allLe leM in Refl
       lhsEq : (onlineRun (S (length seen), natMax m x, sumGaps m seen + length seen * minus (natMax m x) m + minus (natMax m x) x) xs
                = onlineRun (length (seen ++ [x]), natMax m x, sumGaps (natMax m x) (seen ++ [x])) xs)
       lhsEq = rewrite lenEq in rewrite sumEq in Refl
@@ -148,6 +141,16 @@ public export
 0 onlineRescaleSound : (xs : List Nat) ->
                        onlineRun (0, 0, 0) xs = (length xs, maxList 0 xs, sumGaps (maxList 0 xs) xs)
 onlineRescaleSound xs = onlineRunInv [] xs 0 ALNil
+
+||| Explicit S2 merge boundary witness: the natural-number identity above
+||| grants NO permission to reorder strict floating-point reductions.
+public export
+record OnlineMergeSpec where
+  constructor MkOnlineMergeSpec
+  chunkContract : FpContract
+  0 permitsMerge : (chunkContract.allowReassoc && chunkContract.allowApproxMath) = True
+  0 natIdentity  : (xs : List Nat) ->
+                   onlineRun (0, 0, 0) xs = (length xs, maxList 0 xs, sumGaps (maxList 0 xs) xs)
 
 -- Array kernels and scheduled kernels use one state thread. Only the
 -- instruction emitters can mint references. The type and the reduction
@@ -308,13 +311,6 @@ export
 pitch : Nat -> UOpId -> BuildM UOpId
 pitch Z _ = emitI64 1 rootId
 pitch (S _) bound = pure bound
-
-||| Scratch for plain elements only. A managed element is refused here.
-export
-emitAllocLocal : (elem : Ty) -> {auto 0 plain : zeroSlotTy elem = True} ->
-                 RegionId -> UOpId -> BuildM UOpId
-emitAllocLocal elem r count =
-  fresh $ \u => (mkStmtNode u (TLArray 1 elem) r [count] (InstAlloc AllocLocal)).node
 
 export
 emitLoad : Ty -> RegionId -> UOpId -> UOpId -> BuildM UOpId
@@ -486,32 +482,155 @@ arrayKernel : {0 arity : Nat} -> String -> RowExtent -> Vect arity (Ty, Ownershi
               (Vect arity UOpId -> UOpId -> BuildM (UOpId, List RegionNode)) -> FnGraph
 arrayKernel nm rows ps f = fst (arrayBody nm rows ps (\args,m => map (\rs => (rs, ())) (f args m)))
 
--- Only this builder owns the association between a graph, its operand
--- identities and the two range sites. External graphs arrive unclassified.
+-- Closed construction algebra unifying dense matrix products and typed
+-- non-matrix array kernels. Only `constructKernel` (and `denseProduct`)
+-- attach a `KernelConstruction` witness; `generalKernel` licenses nothing.
+public export
+data RowResultSpec = RawRowOut | ScaledRowOut Bits64 | BothRowOut Bits64
+
+public export
+data KernelConstruction
+  = ConstructDenseProduct String RowExtent Nat Nat DensePrec RhsLayout FpContract Bits64
+  | ConstructRowScale String RowExtent Nat Nat Nat Nat Bits64
+  | ConstructRowSum String RowExtent Nat Nat Nat Nat FpContract Bits64 RowResultSpec
+  | ConstructWeightedRows String RowExtent Bits64
+
+||| Emitted site witness for a `KernelConstruction`. The construction spec lives
+||| once on `Generated` so spec and claim can never disagree.
+public export
+data ConstructionClaim
+  = ProductClaim (ContractionDesc, Bits32, UOpId, UOpId)
+  | ArrayClaim UOpId UOpId
+
 export
-data KernelSource = Incoming FnGraph | Generated FnGraph (Either ContractionReject (ContractionDesc, Bits32, UOpId, UOpId))
+data KernelSource
+  = Incoming FnGraph
+  | Generated KernelConstruction FnGraph (Either ContractionReject ConstructionClaim)
 
 export generalKernel : FnGraph -> KernelSource
 generalKernel = Incoming
 
 export sourceGraph : KernelSource -> FnGraph
 sourceGraph (Incoming g) = g
-sourceGraph (Generated g _) = g
+sourceGraph (Generated _ g _) = g
+
+export constructionClaim : KernelSource -> Maybe (KernelConstruction, Either ContractionReject ConstructionClaim)
+constructionClaim (Incoming _) = Nothing
+constructionClaim (Generated c _ claim) = Just (c, claim)
 
 export productClaim : KernelSource -> Maybe (Either ContractionReject (ContractionDesc, Bits32, UOpId, UOpId))
-productClaim (Incoming _) = Nothing
-productClaim (Generated _ d) = Just d
+productClaim (Generated (ConstructDenseProduct {}) _ (Right (ProductClaim d))) = Just (Right d)
+productClaim (Generated (ConstructDenseProduct {}) _ (Left e)) = Just (Left e)
+productClaim _ = Nothing
+
+export kernelConstruction : KernelSource -> Maybe KernelConstruction
+kernelConstruction (Incoming _) = Nothing
+kernelConstruction (Generated c _ _) = Just c
 
 export
-denseProduct : String -> RowExtent -> Nat -> Nat -> DensePrec -> RhsLayout -> FpContract -> Bits64 -> KernelSource
-denseProduct name rows cols inner prec layout law seed =
+0 generalKernelUnlicensed : (g : FnGraph) -> kernelConstruction (generalKernel g) = Nothing
+generalKernelUnlicensed _ = Refl
+
+export
+0 incomingUnclaimed : (g : FnGraph) -> constructionClaim (generalKernel g) = Nothing
+incomingUnclaimed _ = Refl
+
+extentClaim : List Nat -> a -> Either ContractionReject a
+extentClaim dims val =
+  let longest = foldl max 0 dims
+  in if longest > 0x7FFFFFFFFFFFFFFF then Left (RejectExtent longest) else Right val
+
+rowExtentDims : RowExtent -> List Nat
+rowExtentDims (FixedRows m) = [m]
+rowExtentDims ArgumentRows = []
+
+scaleInto : RegionId -> UOpId -> Bits64 -> UOpId -> UOpId -> BuildM UOpId
+scaleInto r dst bits index val = do
+  factor <- emitFloatBits TF32 bits r
+  scaled <- emitAlu AluFMul TF32 r [val, factor]
+  emitStore r dst index scaled
+
+data RowBody = MapBody UOpId Bits64
+             | FoldBody FpContract Bits64 (RegionId -> UOpId -> Operand TF32 -> BuildM (List UOpId))
+
+buildRowGraph : String -> RowExtent -> (Nat, Nat, Nat, Nat) ->
+                Either Bits64 (FpContract, Bits64, RowResultSpec) -> (FnGraph, (UOpId, UOpId))
+buildRowGraph nm rows (cols, rsNat, csNat, offNat) action =
+  let src = (TLArray 1 TF32, Borrow)
+      out = (TLArray 1 TF32, Unique)
+  in case action of
+       Left f => arrayBody nm rows [src, out] $ \[b, d], m => build b (MapBody d f) m
+       Right (c, s, RawRowOut) => arrayBody nm rows [src, out] $ \[b, d], m =>
+         build b (FoldBody c s (\r, i, rd => pure <$> emitStore r d i rd.ref)) m
+       Right (c, s, ScaledRowOut f) => arrayBody nm rows [src, out] $ \[b, d], m =>
+         build b (FoldBody c s (\r, i, rd => pure <$> scaleInto r d f i rd.ref)) m
+       Right (c, s, BothRowOut f) => arrayBody nm rows [src, out, out] $ \[b, raw, dst], m =>
+         build b (FoldBody c s (\r, i, rd => [| emitStore r raw i rd.ref :: (pure <$> scaleInto r dst f i rd.ref) |])) m
+  where
+    build : UOpId -> RowBody -> UOpId -> BuildM ((UOpId, List RegionNode), (UOpId, UOpId))
+    build src body m = do
+       n <- extent cols rootId
+       let samePitch = rsNat == cols
+           directColumn = offNat == 0 && csNat == 1
+       rs <- if samePitch then pure n.ref else rootNat rsNat
+       (row ** idx) <- gridAxis
+       let i = idx.counter
+       (col ** j) <- gridAxis
+       ix <- if directColumn
+         then rowIndex col i rs j.counter
+         else do
+           [cs, off] <- rootDims [csNat, offNat]
+           cj <- emitAlu AluMul i64T col [j.counter, cs]
+           base <- rowIndex col i rs cj
+           emitAlu AluAdd i64T col [base, off]
+       val <- loadValue TF32 col src ix
+       (stmts, inner, site) <- case body of
+         MapBody dst bits => do
+           out <- if samePitch && directColumn then pure ix else rowIndex col i n.ref j.counter
+           store <- scaleInto col dst bits out val.ref
+           (loop, children) <- globalRange row col n.ref j [val.ref, store] []
+           pure (the (List UOpId) [loop], children, loop)
+         FoldBody contract bits write => do
+           seed <- floatValue TF32 bits row
+           (red, fold) <- emitReduce contract AcAdd row n seed col j [val.ref] val
+           stores <- write row i red
+           pure (red.ref :: stores, [fold], red.ref)
+       rs' <- globalRange rootId row m idx stmts inner
+       pure (rs', (fst rs', site))
+
+buildWeightedRows : String -> RowExtent -> Bits64 -> (FnGraph, (UOpId, UOpId))
+buildWeightedRows nm rows bits =
+  let ix = (TLArray 1 i64T, Borrow)
+      src = (TLArray 1 TF32, Borrow)
+  in arrayBody nm rows [ix, ix, src, src, (TLArray 1 TF32, Unique)] $
+        \[offsets, indices, weights, samples, dst], m => do
+          one <- rootNat 1
+          (row ** rowArg) <- gridAxis
+          let i = rowArg.counter
+          next <- emitAlu AluAdd i64T row [i, one]
+          lo <- emitLoad i64T row offsets i
+          hi <- emitLoad i64T row offsets next
+          count <- aluValue AluSub i64T row [hi, lo]
+          (col ** j) <- gridAxis
+          p <- emitAlu AluAdd i64T col [lo, j.counter]
+          idx <- emitLoad i64T col indices p
+          w <- emitLoad TF32 col weights p
+          x <- emitLoad TF32 col samples idx
+          term <- aluValue AluFMul TF32 col [x, w]
+          seed <- floatValue TF32 bits row
+          (red, fold) <- emitReduce fpContractStrict AcAdd row count seed col j [idx, w, x] term
+          st <- emitStore row dst i red.ref
+          rs <- globalRange rootId row m rowArg [lo, hi, red.ref, st] [fold]
+          pure (rs, (fst rs, red.ref))
+
+buildKernel : KernelConstruction -> (FnGraph, Either ContractionReject ConstructionClaim)
+buildKernel (ConstructDenseProduct name rows cols inner prec layout law seed) =
   let ps = densePrecSpec prec
       t = floatTy ps.inDt
       out = floatTy ps.outDt
       acc = floatTy ps.accDt
       src = (TLArray 1 t, Borrow)
-      m = case rows of FixedRows height => height; ArgumentRows => 0
-      (graph, claim) = arrayBody name rows [src, src, (TLArray 1 out, Unique)] $ \[x,w,y], height => do
+      built = arrayBody name rows [src, src, (TLArray 1 out, Unique)] $ \[x,w,y], height => do
         n <- rootNat cols
         k <- extent inner rootId
         ldN <- pitch cols n
@@ -535,7 +654,56 @@ denseProduct name rows cols inner prec layout law seed =
         let d = MkContractionDesc height n k.ref ldK ldN rhs Nothing 0 1 2 t out acc ps.rounding FormDenseSingle law
         let fact : (ContractionDesc, Bits32, UOpId, UOpId) = (d, f64BitsToF32Bits seed, r, c)
         pure ((r,rs), fact)
-      longest = max m (max cols inner)
-  in Generated graph $ if longest > 0x7FFFFFFFFFFFFFFF then Left (RejectExtent longest)
-     else if acc /= TF32 && seed /= 0 then Left (RejectSeedBits seed)
-     else Right claim
+      claim = if acc /= TF32 && seed /= 0 then Left (RejectSeedBits seed)
+              else extentClaim (rowExtentDims rows ++ [cols, inner]) (ProductClaim (snd built))
+  in (fst built, claim)
+buildKernel (ConstructRowScale name rows cols rs cs off bits) =
+  let built = buildRowGraph name rows (cols, rs, cs, off) (Left bits)
+  in (fst built, extentClaim (rowExtentDims rows ++ [cols, rs, cs, off]) (ArrayClaim (fst (snd built)) (snd (snd built))))
+buildKernel (ConstructRowSum name rows cols rs cs off contract bits res) =
+  let built = buildRowGraph name rows (cols, rs, cs, off) (Right (contract, bits, res))
+  in (fst built, extentClaim (rowExtentDims rows ++ [cols, rs, cs, off]) (ArrayClaim (fst (snd built)) (snd (snd built))))
+buildKernel (ConstructWeightedRows name rows bits) =
+  let built = buildWeightedRows name rows bits
+  in (fst built, extentClaim (rowExtentDims rows) (ArrayClaim (fst (snd built)) (snd (snd built))))
+
+export
+constructKernel : KernelConstruction -> KernelSource
+constructKernel c =
+  let built = buildKernel c
+  in Generated c (fst built) (snd built)
+
+export
+denseProduct : String -> RowExtent -> Nat -> Nat -> DensePrec -> RhsLayout -> FpContract -> Bits64 -> KernelSource
+denseProduct name rows cols inner prec layout law seed =
+  constructKernel (ConstructDenseProduct name rows cols inner prec layout law seed)
+
+export
+0 constructKernelOrigin : (c : KernelConstruction) -> kernelConstruction (constructKernel c) = Just c
+constructKernelOrigin _ = Refl
+
+export
+0 constructKernelClaimed : (c : KernelConstruction) -> isJust (constructionClaim (constructKernel c)) = True
+constructKernelClaimed _ = Refl
+
+export
+data ConstructedKernel : KernelConstruction -> Type where
+  AdmittedConstruction : (c : KernelConstruction) ->
+                         (claim : ConstructionClaim) ->
+                         (0 claimed : constructionClaim (constructKernel c) = Just (c, Right claim)) ->
+                         ConstructedKernel c
+
+export
+constructedClaim : {0 c : KernelConstruction} -> ConstructedKernel c -> ConstructionClaim
+constructedClaim (AdmittedConstruction _ claim _) = claim
+
+export
+0 constructedValid : {0 c : KernelConstruction} -> (ck : ConstructedKernel c) ->
+                     constructionClaim (constructKernel c) = Just (c, Right (constructedClaim ck))
+constructedValid (AdmittedConstruction _ _ eq) = eq
+
+export
+constructClaimed : (c : KernelConstruction) -> Either ContractionReject (ConstructedKernel c)
+constructClaimed c with (snd (buildKernel c)) proof eq
+  _ | Left err    = Left err
+  _ | Right claim = Right (AdmittedConstruction c claim (cong (\r => Just (c, r)) eq))

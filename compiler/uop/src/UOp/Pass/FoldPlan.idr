@@ -127,7 +127,7 @@ family sources (S fuel) (plan, ((producer, consumer), fn, name) :: rest) = do
          all (\(ty, mode) => mode == Owned && not (isStrictlyLinearTy ty)) g.params)
   slice <- projected sources.folds consumer g
   (next, todo) <- foldlM (\q, k => map snd (reserve q k)) (plan, rest) (dependencies slice)
-  (body, law) <- summarizeProducer g sources.folds consumer fn name (RequestFold slice) next.workers
+  (body, law) <- summarizeProducer g sources.folds consumer fn name slice next.workers
   let old = SM.insert producer Nothing (SM.insert consumer Nothing next.projected)
       laws = SM.insert fn (Just law) old
   family sources fuel (({generated $= (body ::), projected := laws} next), todo)
@@ -171,7 +171,7 @@ synthesizeFolds calls = do
   (Just plan, bodies) <- pure (foldl (rewriteCaller sources start) (Nothing, []) m.fns) | _ => Nothing
   guard (not (null plan.generated))
   let all = { fns := reverseOnto (reverse plan.generated) bodies, nextFn := plan.end } m
-      live = retireProjections (RetireProjected (demands, (\fn => isJust (SM.lookup fn plan.projected)), all))
+      live = retireProjections (demands, (\fn => isJust (SM.lookup fn plan.projected)), all)
       obligation = \f => do
         Just (ty, form) <- SM.lookup f.fnId plan.projected | Nothing => Nothing
         pure (f, ty, form)

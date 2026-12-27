@@ -138,8 +138,8 @@ f64Sqrt2OverPiBits = 0x3FE9884533D43651 -- sqrt(2 / pi)
 ||| against the UOp GELU-tanh DAG (`exp(-2|z|)` avoids overflow for large `|z|`).
 emitGeGluHelper : MetalState -> MetalState
 emitGeGluHelper =
-  let cScale = formatMslFloatBits f64Sqrt2OverPiBits "float" TF32
-      cCoeff = formatMslFloatBits f64GeluCoeffBits "float" TF32
+  let cScale = formatMslFloatBits f64Sqrt2OverPiBits
+      cCoeff = formatMslFloatBits f64GeluCoeffBits
   in emitLines 0
        [ "#ifndef IDRIS_GEGLU_F32_DEFINED"
        , "#define IDRIS_GEGLU_F32_DEFINED"
@@ -168,8 +168,17 @@ emitFormBOnlineHelpers fma =
       guard   = if fma.allowFma then "IDRIS_FORMB_ONLINE_FMA_DEFINED" else "IDRIS_FORMB_ONLINE_PLAIN_DEFINED"
       pushFn  = "idris_formb_push_" ++ tag
       mergeFn = "idris_formb_merge_" ++ tag
+      mergeHalf = \hi, lo =>
+        let dm = "dm" ++ lo
+            sc = "sc" ++ lo
+        in [ "    const float " ++ dm ++ " = m" ++ hi ++ " - m" ++ lo ++ ";"
+           , "    const float " ++ sc ++ " = exp(-" ++ dm ++ ");"
+           , "    out_m = m" ++ hi ++ ";"
+           , "    out_d = (" ++ sc ++ " > 0.0f) ? " ++ formBMulAdd fma ("d" ++ lo) sc ("d" ++ hi) ++ " : d" ++ hi ++ ";"
+           , "    out_w = (" ++ sc ++ " > 0.0f) ? " ++ formBMulAdd fma (formBMulAdd fma ("d" ++ lo) dm ("w" ++ lo)) sc ("w" ++ hi) ++ " : w" ++ hi ++ ";"
+           , "    out_i = i" ++ hi ++ ";" ]
   in emitLines 0
-       [ "#ifndef IDRIS_SOFTCAP_F32_DEFINED"
+       ([ "#ifndef IDRIS_SOFTCAP_F32_DEFINED"
        , "#define IDRIS_SOFTCAP_F32_DEFINED"
        , "static inline float idris_softcap_f32(float z, float softcap) {"
        , "  const float sc_arg = z / softcap;"
@@ -217,21 +226,8 @@ emitFormBOnlineHelpers fma =
        , "  }"
        , "  if (da <= 0.0f) { out_m = mb; out_d = db; out_w = wb; out_i = ib; return; }"
        , "  if (db <= 0.0f) { out_m = ma; out_d = da; out_w = wa; out_i = ia; return; }"
-       , "  if (ma > mb) {"
-       , "    const float dmb = ma - mb;"
-       , "    const float scb = exp(-dmb);"
-       , "    out_m = ma;"
-       , "    out_d = (scb > 0.0f) ? " ++ formBMulAdd fma "db" "scb" "da" ++ " : da;"
-       , "    out_w = (scb > 0.0f) ? " ++ formBMulAdd fma (formBMulAdd fma "db" "dmb" "wb") "scb" "wa" ++ " : wa;"
-       , "    out_i = ia;"
-       , "  } else if (mb > ma) {"
-       , "    const float dma = mb - ma;"
-       , "    const float sca = exp(-dma);"
-       , "    out_m = mb;"
-       , "    out_d = (sca > 0.0f) ? " ++ formBMulAdd fma "da" "sca" "db" ++ " : db;"
-       , "    out_w = (sca > 0.0f) ? " ++ formBMulAdd fma (formBMulAdd fma "da" "dma" "wa") "sca" "wb" ++ " : wb;"
-       , "    out_i = ib;"
-       , "  } else {"
+       , "  if (ma > mb) {" ] ++ mergeHalf "a" "b" ++ [ "  } else if (mb > ma) {" ] ++ mergeHalf "b" "a" ++ [
+       "  } else {"
        , "    out_m = ma;"
        , "    out_d = da + db;"
        , "    out_w = wa + wb;"
@@ -240,7 +236,7 @@ emitFormBOnlineHelpers fma =
        , "  if (isnan(wa) || isnan(wb)) out_w = NAN;"
        , "}"
        , "#endif"
-       ]
+       ])
 
 
 emitTileCoords : MetalState -> MetalState
@@ -340,12 +336,9 @@ streamRhsLoadLines plan sl =
                    else "gB + " ++ show (natDiv sl.sliceOff bn) ++ "ul * (ulong(dim_k) * " ++ bnUl ++ ") + k * " ++ bnUl ++ " + ni * 8u"
       in loadPairAssign plan.contr.inputFormat plan.alignedB "mB" ptr
 
-emitStreamRhsSlice : Nat -> MetalMmaPlanInfo p -> RhsSlice -> MetalState -> MetalState
-emitStreamRhsSlice ind plan sl st0 =
-  let st1 = emitLine ind "{" st0
-      st2 = emitLines (S ind) (streamRhsLoadLines plan sl) st1
-      st3 = emitMacLoop (S ind) sl.accName st2
-  in emitLine ind "}" st3
+emitRhsSlice : Nat -> String -> List String -> MetalState -> MetalState
+emitRhsSlice ind accName loadLines st0 =
+  emitLine ind "}" (emitMacLoop (S ind) accName (emitLines (S ind) loadLines (emitLine ind "{" st0)))
 
 emitStreamWmmaStep : Nat -> MetalMmaPlanInfo p -> MetalState -> MetalState
 emitStreamWmmaStep ind plan st0 =
@@ -353,7 +346,7 @@ emitStreamWmmaStep ind plan st0 =
       st1   = emitLines ind [matIn ++ " mA[TM];", "#pragma clang loop unroll(full)", "for (uint mi = 0u; mi < TM; ++mi) {"] st0
       st2   = emitLines (S ind) (loadPairAssign plan.contr.inputFormat plan.alignedA "mA[mi]" "gA + ulong(mi * 8u) * ld_a + k") st1
       st3   = emitLines ind ["}", "#pragma clang loop unroll(full)", "for (uint ni = 0u; ni < TN; ++ni) {", "  " ++ matIn ++ " mB;"] st2
-      st4   = foldl (\s, sl => emitStreamRhsSlice (S ind) plan sl s) st3 (rhsSlicesOf plan.kindPlan)
+      st4   = foldl (\s, sl => emitRhsSlice (S ind) sl.accName (streamRhsLoadLines plan sl) s) st3 (rhsSlicesOf plan.kindPlan)
   in emitLine ind "}" st4
 
 interiorRhsPtrLines : MetalMmaPlanInfo p -> String -> List String
@@ -400,16 +393,12 @@ rhsElement plan sl tail col =
        RhsStrided True _ => at (offsetColumn sl.sliceOff col ++ " * ld_b + kr")
        RhsBlockedN bn => at (blockedNIdxExpr bn sl.sliceOff col k)
 
-emitBoundaryRhsSlice : Nat -> MetalMmaPlanInfo p -> RhsSlice -> MetalState -> MetalState
-emitBoundaryRhsSlice ind plan sl st0 =
-  let zIn      = fmtZeroLit plan.contr.inputFormat
+boundaryRhsLoadLines : MetalMmaPlanInfo p -> RhsSlice -> List String
+boundaryRhsLoadLines plan sl =
+  let zIn = fmtZeroLit plan.contr.inputFormat
       e = \i => loadScalarExpr plan.contr.inputFormat (rhsElement plan sl False ("cB" ++ i ++ "[ni]"))
-      st1      = emitLines ind
-                   [ "{"
-                   , "  mB.thread_elements()[0] = okN0[ni] ? " ++ e "0" ++ " : " ++ zIn ++ ";"
-                   , "  mB.thread_elements()[1] = okN1[ni] ? " ++ e "1" ++ " : " ++ zIn ++ ";" ] st0
-      st2      = emitMacLoop (S ind) sl.accName st1
-  in emitLine ind "}" st2
+  in [ "mB.thread_elements()[0] = okN0[ni] ? " ++ e "0" ++ " : " ++ zIn ++ ";"
+     , "mB.thread_elements()[1] = okN1[ni] ? " ++ e "1" ++ " : " ++ zIn ++ ";" ]
 
 boundaryRhsSetup : RhsStorage Nat -> String -> String -> (List String, String)
 boundaryRhsSetup (RhsStrided False _) bBufTy bName =
@@ -444,20 +433,17 @@ emitBoundaryKLoop ind plan st0 =
               , "  #pragma clang loop unroll(full)"
               , "  for (uint ni = 0u; ni < TN; ++ni) {"
               , "    " ++ matIn ++ " mB;" ] st2
-      st4 = foldl (\s, sl => emitBoundaryRhsSlice (ind + 2) plan sl s) st3 (rhsSlicesOf plan.kindPlan)
+      st4 = foldl (\s, sl => emitRhsSlice (ind + 2) sl.accName (boundaryRhsLoadLines plan sl) s) st3 (rhsSlicesOf plan.kindPlan)
   in emitLines ind ["  }", "}"] st4
 
-emitKTailRhsSlice : Nat -> MetalMmaPlanInfo p -> RhsSlice -> MetalState -> MetalState
-emitKTailRhsSlice ind plan sl st0 =
-  let inTy     = fmtFragTy plan.contr.inputFormat
-      zIn      = fmtZeroLit plan.contr.inputFormat
-      e        = \c => loadScalarExpr plan.contr.inputFormat (rhsElement plan sl True c)
-      st1      = emitLines ind
-                   [ "{ " ++ inTy ++ " b0 = " ++ zIn ++ ", b1 = " ++ zIn ++ ";"
-                   , "  if (kr < dim_k) { if (gc0 < dim_n) b0 = " ++ e "gc0" ++ "; if (gc0 + 1u < dim_n) b1 = " ++ e "gc0 + 1u" ++ "; }"
-                   , "  mB.thread_elements()[0] = b0; mB.thread_elements()[1] = b1;" ] st0
-      st2      = emitMacLoop (S ind) sl.accName st1
-  in emitLine ind "}" st2
+kTailRhsLoadLines : MetalMmaPlanInfo p -> RhsSlice -> List String
+kTailRhsLoadLines plan sl =
+  let inTy = fmtFragTy plan.contr.inputFormat
+      zIn  = fmtZeroLit plan.contr.inputFormat
+      e    = \c => loadScalarExpr plan.contr.inputFormat (rhsElement plan sl True c)
+  in [ inTy ++ " b0 = " ++ zIn ++ ", b1 = " ++ zIn ++ ";"
+     , "if (kr < dim_k) { if (gc0 < dim_n) b0 = " ++ e "gc0" ++ "; if (gc0 + 1u < dim_n) b1 = " ++ e "gc0 + 1u" ++ "; }"
+     , "mB.thread_elements()[0] = b0; mB.thread_elements()[1] = b1;" ]
 
 emitKTailStep : Nat -> MetalMmaPlanInfo p -> MetalState -> MetalState
 emitKTailStep ind plan st0 =
@@ -474,7 +460,7 @@ emitKTailStep ind plan st0 =
                 , "  #pragma clang loop unroll(full)"
                 , "  for (uint ni = 0u; ni < TN; ++ni) {"
                 , "    const uint gc0 = col_base + sg_c + ni * 8u + l_col; " ++ matIn ++ " mB;" ] st0
-      st2   = foldl (\s, sl => emitKTailRhsSlice (ind + 2) plan sl s) st1 (rhsSlicesOf plan.kindPlan)
+      st2   = foldl (\s, sl => emitRhsSlice (ind + 2) sl.accName (kTailRhsLoadLines plan sl) s) st1 (rhsSlicesOf plan.kindPlan)
   in emitLines ind ["  }", "}"] st2
 
 -- Both lanes must fit before a paired store. At the edge each column
@@ -563,21 +549,26 @@ emitKTraversal ind plan fullGrid st0 =
                 in emitLine ind "}" (emitBoundaryKLoop (S ind) plan (emitLine ind "} else {" sB))
   in if natMod m.inner 8 == 0 then tiles else emitKTailStep ind plan tiles
 
+simdgroupPreamble : MetalMmaPlanInfo p -> List String -> List String
+simdgroupPreamble plan extra =
+  let tc = plan.contr.sched
+  in [ "constexpr uint BM = " ++ show tc.tileM ++ "u, BN = " ++ show tc.tileN ++ "u, BK = " ++ show tc.tileK ++ "u;"
+     , "constexpr uint SGM = " ++ show tc.sgM ++ "u, SGN = " ++ show tc.sgN ++ "u;"
+     , matrixDims plan ] ++ extra ++
+     [ "constexpr uint TM = (BM / SGM) / 8u, TN = (BN / SGN) / 8u;"
+     , "const uint sg_id_m = simd_id / SGN, sg_id_n = simd_id % SGN;"
+     , "const uint sg_r = sg_id_m * (TM * 8u), sg_c = sg_id_n * (TN * 8u);"
+     , "const uint l_row = ((simd_lane >> 1u) & 3u) + ((simd_lane >> 4u) << 2u), l_col = ((simd_lane & 1u) << 1u) + (((simd_lane >> 3u) & 1u) << 2u);" ]
+
 emitSimdgroupMma : MetalMmaPlanInfo p -> SimdStore -> MetalState -> MetalState
 emitSimdgroupMma plan epi st1 =
   let m        = plan.contr
       tc       = m.sched
       fullGrid = natMod m.rows tc.tileM == 0 && natMod m.cols tc.tileN == 0
-      st2 = emitLines 1
-              [ "constexpr uint BM = " ++ show tc.tileM ++ "u, BN = " ++ show tc.tileN ++ "u, BK = " ++ show tc.tileK ++ "u;"
-              , "constexpr uint SGM = " ++ show tc.sgM ++ "u, SGN = " ++ show tc.sgN ++ "u;"
-              , matrixDims plan ] st1
-      st3a = emitLines 1
-               [ "if (row_base >= dim_m || col_base >= dim_n) { return; }"
-               , "constexpr uint TM = (BM / SGM) / 8u, TN = (BN / SGN) / 8u;"
-               , "const uint sg_r = (simd_id / SGN) * (TM * 8u), sg_c = (simd_id % SGN) * (TN * 8u);"
-               , "const uint l_row = ((simd_lane >> 1u) & 3u) + ((simd_lane >> 4u) << 2u), l_col = ((simd_lane & 1u) << 1u) + (((simd_lane >> 3u) & 1u) << 2u);"
-               ] (emitTileCoords st2)
+      st3a = emitLine 1 "if (row_base + sg_r >= dim_m || col_base + sg_c >= dim_n) { return; }"
+           $ emitLines 1 (simdgroupPreamble plan
+               [ "const uint row_base = tgid2.y * uint(BM), col_base = tgid2.x * uint(BN);"
+               , "if (row_base >= dim_m || col_base >= dim_n) { return; }" ]) st1
       stT = emitKTraversal 1 plan fullGrid st3a
   in emitSimdStore plan epi fullGrid stT
 
@@ -598,28 +589,18 @@ emitVocabPushElem ind fma pMask gcVar elemIdx st0 =
 
 emitVocabAccPush : Nat -> FpContract -> Bool -> Maybe KernelParam -> MetalState -> MetalState
 emitVocabAccPush ind fma fullGrid pMask st0 =
-  let innerNi : Nat -> MetalState -> MetalState
-      innerNi i s0 =
-        let s1 = emitLines i
-                   [ "#pragma clang loop unroll(full)"
-                   , "for (uint ni = 0u; ni < TN; ++ni) {"
-                   , "  const uint gc0 = col_base + sg_c + ni * 8u + l_col;"
-                   , "  const uint gc1 = gc0 + 1u;" ] s0
-            s2 = emitVocabPushElem (S i) fma pMask "gc0" "0" s1
-            s3 = emitVocabPushElem (S i) fma pMask "gc1" "1" s2
-        in emitLine i "}" s3
-  in if fullGrid then
-       let s1 = emitLines ind
-                  [ "#pragma clang loop unroll(full)"
-                  , "for (uint mi = 0u; mi < TM; ++mi) {" ] st0
-       in emitLine ind "}" (innerNi (S ind) s1)
-     else
-       let s1 = emitLines ind
-                  [ "#pragma clang loop unroll(full)"
-                  , "for (uint mi = 0u; mi < TM; ++mi) {"
-                  , "  const uint gr = row_base + sg_r + mi * 8u + l_row;"
-                  , "  if (gr < dim_m) {" ] st0
-       in emitLines ind ["  }", "}"] (innerNi (ind + 2) s1)
+  let guardHdr = if fullGrid then [] else ["  const uint gr = row_base + sg_r + mi * 8u + l_row;", "  if (gr < dim_m) {"]
+      innerInd = if fullGrid then S ind else ind + 2
+      closers  = if fullGrid then ["}"] else ["  }", "}"]
+      s1 = emitLines ind (["#pragma clang loop unroll(full)", "for (uint mi = 0u; mi < TM; ++mi) {"] ++ guardHdr) st0
+      s2 = emitLines innerInd
+             [ "#pragma clang loop unroll(full)"
+             , "for (uint ni = 0u; ni < TN; ++ni) {"
+             , "  const uint gc0 = col_base + sg_c + ni * 8u + l_col;"
+             , "  const uint gc1 = gc0 + 1u;" ] s1
+      s3 = emitVocabPushElem (S innerInd) fma pMask "gc0" "0" s2
+      s4 = emitVocabPushElem (S innerInd) fma pMask "gc1" "1" s3
+  in emitLines ind closers (emitLine innerInd "}" s4)
 
 emitOnlineVocabStage1Mma : MetalMmaPlanInfo p -> OnlineVocabStage1Plan -> MetalState -> MetalState
 emitOnlineVocabStage1Mma plan vp st1 =
@@ -632,19 +613,14 @@ emitOnlineVocabStage1Mma plan vp st1 =
         ["    " ++ mergeFn ++ "(m0, d0, w0, i0, m1, d1, w1, i1, m0, d0, w0, i0);", "  }"]
       fullGrid = natMod m.rows tc.tileM == 0 && natMod m.cols tc.tileN == 0
       st2 = emitLines 1
-              [ "constexpr uint BM = " ++ show tc.tileM ++ "u, BN = " ++ show tc.tileN ++ "u, BK = " ++ show tc.tileK ++ "u;"
-              , "constexpr uint SGM = " ++ show tc.sgM ++ "u, SGN = " ++ show tc.sgN ++ "u, NUM_CHUNKS = " ++ show vp.numChunks ++ "u;"
-              , matrixDims plan
-              , "threadgroup float _sm[BM][SGN], _sd[BM][SGN], _sw[BM][SGN];"
-              , "threadgroup int _si[BM][SGN];"
-              , "const uint row_base = tgid2.y * BM;"
-              , "const uint chunk = tgid2.x;"
-              , "if (row_base >= dim_m || chunk >= NUM_CHUNKS) { return; }"
-              , "constexpr uint TM = (BM / SGM) / 8u, TN = (BN / SGN) / 8u;"
-              , "const uint sg_id_m = simd_id / SGN, sg_id_n = simd_id % SGN;"
-              , "const uint sg_r = sg_id_m * (TM * 8u), sg_c = sg_id_n * (TN * 8u);"
-              , "const uint l_row = ((simd_lane >> 1u) & 3u) + ((simd_lane >> 4u) << 2u), l_col = ((simd_lane & 1u) << 1u) + (((simd_lane >> 3u) & 1u) << 2u);"
-              , "const float _inv_temp = " ++ vp.pInvTemp.name ++ ";"
+              (simdgroupPreamble plan
+                [ "constexpr uint NUM_CHUNKS = " ++ show vp.numChunks ++ "u;"
+                , "threadgroup float _sm[BM][SGN], _sd[BM][SGN], _sw[BM][SGN];"
+                , "threadgroup int _si[BM][SGN];"
+                , "const uint row_base = tgid2.y * BM;"
+                , "const uint chunk = tgid2.x;"
+                , "if (row_base >= dim_m || chunk >= NUM_CHUNKS) { return; }" ] ++
+              [ "const float _inv_temp = " ++ vp.pInvTemp.name ++ ";"
               , "const float _softcap = " ++ vp.pSoftcap.name ++ ";"
               , "const bool _has_softcap = (_softcap > 0.0f);"
               , "constexpr ulong CHUNK_COLS = " ++ show vp.chunkCols ++ "ul;"
@@ -707,7 +683,7 @@ mmaContractComment plan =
        _ => ""
 
 export
-emitMetalMma : {auto 0 apple : gpuBackend p = BackendMetal} ->
+emitMetalMma : {0 p : GpuProfileId} -> {auto 0 apple : gpuBackend p = BackendMetal} ->
                (a : GpuArtifact p) -> (m : CheckedContraction p) ->
                (0 chosen : (artifactSpec a).launch = MapTiledMma m) -> Either MetalFault MetalState
 emitMetalMma a m chosen = do
@@ -724,4 +700,5 @@ emitMetalMma a m chosen = do
           in Right (emitSimdgroupMma plan store (emitHdr helpers))
         KindOnlineVocabStage1 vocabPlan =>
           Right (emitOnlineVocabStage1Mma plan vocabPlan (emitHdr (emitFormBOnlineHelpers vocabPlan.chunkLaw initMetalState)))
-    _ => Left (MetalPtxTile (artifactSpec a).name)
+    AmpereMatrix _ => absurd apple
+    TcGen05Matrix _ => absurd apple

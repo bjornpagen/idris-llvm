@@ -5,12 +5,9 @@ module Core.Options.Log
 import public Data.List
 import Data.List1
 import public Data.Maybe
-import Libraries.Data.StringMap
-import Libraries.Data.StringTrie
+import Data.SortedMap
 import Data.String
 import Libraries.Utils.String
-import Data.These
-import Libraries.Text.PrettyPrint.Prettyprinter
 
 %default total
 
@@ -38,143 +35,50 @@ import Libraries.Text.PrettyPrint.Prettyprinter
 -- INDIVIDUAL LOG LEVEL
 
 public export
-knownTopics : List (String, Maybe String)
-knownTopics = [
-    ("auto", Just "Auto proof search"),
-    ("auto.determining", Just "Checking that interface's determining argument are concrete"),
-    ("builtin.Natural", Just "Log each encountered %builtin Natural declaration."),
-    ("builtin.NaturalToInteger", Just "Log each encountered %builtin NaturalToInteger declaration."),
-    ("builtin.IntegerToNatural", Just "Log each encountered %builtin IntegerToNatural declaration."),
-    ("compile.casetree", Nothing),
-    ("compile.casetree.clauses", Nothing),
-    ("compile.casetree.getpmdef", Nothing),
-    ("compile.casetree.intermediate", Nothing),
-    ("compile.casetree.measure", Just "Log the node counts of each runtime case tree."),
-    ("compile.casetree.missing", Just "Log when we add an error case for uncovered branches."),
-    ("compile.casetree.partition", Nothing),
-    ("compile.casetree.pick", Nothing),
-    ("compiler.inline.eval", Just "Log function definitions before and after inlining."),
-    ("coverage", Nothing),
-    ("coverage.empty", Nothing),
-    ("coverage.missing", Nothing),
-    ("coverage.recover", Nothing),
-    ("declare.data", Nothing),
-    ("declare.data.constructor", Nothing),
-    ("declare.data.parameters", Nothing),
-    ("declare.def", Nothing),
-    ("declare.def.alias", Nothing),
-    ("declare.def.clause", Nothing),
-    ("declare.def.clause.impossible", Nothing),
-    ("declare.def.clause.with", Nothing),
-    ("declare.def.impossible", Nothing),
-    ("declare.def.lhs", Nothing),
-    ("declare.def.lhs.implicits", Nothing),
-    ("declare.param", Nothing),
-    ("declare.record", Nothing),
-    ("declare.record.field", Nothing),
-    ("declare.record.parameters", Just "Showing the implicitlty bound parameters"),
-    ("declare.record.projection", Nothing),
-    ("declare.record.projection.prefix", Nothing),
-    ("declare.record.projection.claim", Just "Showing the clause of an elaborated projection function"),
-    ("declare.record.projection.clause", Just "Showing the clause of an elaborated projection function"),
-    ("declare.type", Nothing),
-    ("desugar.idiom", Nothing),
-    ("desugar.failing", Just "Log result of desugaring a `failing' block"),
-    ("desugar.fixity", Just "Log result of desugaring a fixity declaration"),
-    ("desugar.lhs", Just "Log result of desugaring a left hand side"),
-    ("doc.data", Nothing),
-    ("doc.implementation", Nothing),
-    ("doc.record", Nothing),
-    ("doc.module", Nothing),
-    ("elab", Nothing),
-    ("elab.ambiguous", Nothing),
-    ("elab.app.var", Nothing),
-    ("elab.app.dot", Just "Dealing with forced expressions when elaborating applications"),
-    ("elab.app.lhs", Nothing),
-    ("elab.as", Nothing),
-    ("elab.bindnames", Nothing),
-    ("elab.binder", Nothing),
-    ("elab.case", Nothing),
-    ("elab.def.local", Nothing),
-    ("elab.delay", Nothing),
-    ("elab.failing", Just "Elaborating a 'failing' block."),
-    ("elab.hole", Nothing),
-    ("elab.implicits", Nothing),
-    ("elab.implementation", Nothing),
-    ("elab.interface", Nothing),
-    ("elab.interface.default", Nothing),
-    ("elab.local", Nothing),
-    ("elab.prune", Nothing),
-    ("elab.record", Nothing),
-    ("elab.retry", Nothing),
-    ("elab.rewrite", Nothing),
-    ("elab.unify", Nothing),
-    ("elab.update", Nothing),
-    ("elab.with", Nothing),
-    ("eval.casetree", Nothing),
-    ("eval.casetree.stuck", Nothing),
-    ("eval.def.underapplied", Just "Evaluating definitions (unavailable by default, edit Core.Normalise.Eval & recompile)"),
-    ("eval.def.stuck", Just "Evaluating definitions (unavailable by default, edit Core.Normalise.Eval & recompile)"),
-    ("eval.eta", Nothing),
-    ("eval.ref", Just "Evaluating refs (unavailable by default, edit Core.Normalise.Eval & recompile)"),
-    ("eval.stuck", Nothing),
-    ("eval.stuck.outofscope", Nothing),
-    ("import", Nothing),
-    ("import.file", Nothing),
-    ("module", Nothing),
-    ("module.hash", Nothing),
-    ("package.depends", Just "Log which packages are being added"),
-    ("quantity", Nothing),
-    ("quantity.hole", Nothing),
-    ("quantity.hole.update", Nothing),
-    ("resugar.var", Just "Resugaring variables"),
-    ("specialise", Just "Generating a partially-evaluated specialised version of a function"),
-    ("specialise.declare", Just "Declaring our intention to specialise a function"),
-    ("specialise.fail", Just "Generating the specialised function failed"),
-    ("specialise.flags", Just "Listing the definition flags propagated to the specialised function"),
-    ("totality", Nothing),
-    ("totality.positivity", Nothing),
-    ("totality.requirement", Nothing),
-    ("totality.termination", Nothing),
-    ("totality.termination.calc", Nothing),
-    ("totality.termination.guarded", Nothing),
-    ("totality.termination.sizechange", Nothing),
-    ("totality.termination.sizechange.checkCall", Nothing),
-    ("totality.termination.sizechange.checkCall.inPath", Nothing),
-    ("totality.termination.sizechange.checkCall.inPathNot.restart", Nothing),
-    ("totality.termination.sizechange.checkCall.inPathNot.return", Nothing),
-    ("totality.termination.sizechange.inPath", Nothing),
-    ("totality.termination.sizechange.isTerminating", Nothing),
-    ("totality.termination.sizechange.needsChecking", Nothing),
-    ("transform.lhs", Nothing),
-    ("transform.rhs", Nothing),
-    ("ttc.read", Nothing),
-    ("ttc.write", Nothing),
-    ("unelab.case", Just "Unelaborating a case block"),
-    ("unelab.case.clause", Just "Unelaborating a case block's clauses"),
-    ("unelab.var", Nothing),
-    ("unify", Nothing),
-    ("unify.application", Nothing),
-    ("unify.binder", Nothing),
-    ("unify.constant", Nothing),
-    ("unify.constraint", Nothing),
-    ("unify.delay", Nothing),
-    ("unify.equal", Nothing),
-    ("unify.head", Nothing),
-    ("unify.hole", Nothing),
-    ("unify.instantiate", Nothing),
-    ("unify.invertible", Nothing),
-    ("unify.meta", Nothing),
-    ("unify.noeta", Nothing),
-    ("unify.postpone", Nothing),
-    ("unify.retry", Nothing),
-    ("unify.search", Nothing),
-    ("unify.unsolved", Nothing)
-]
+knownTopics : List String
+knownTopics =
+  [ "auto", "auto.determining"
+  , "builtin.Natural", "builtin.NaturalToInteger", "builtin.IntegerToNatural"
+  , "compile.casetree", "compile.casetree.clauses", "compile.casetree.getpmdef"
+  , "compile.casetree.intermediate", "compile.casetree.measure", "compile.casetree.missing"
+  , "compile.casetree.partition", "compile.casetree.pick", "compiler.inline.eval"
+  , "coverage", "coverage.empty", "coverage.missing", "coverage.recover"
+  , "declare.data", "declare.data.constructor", "declare.data.parameters"
+  , "declare.def", "declare.def.alias", "declare.def.clause", "declare.def.clause.impossible"
+  , "declare.def.clause.with", "declare.def.impossible", "declare.def.lhs", "declare.def.lhs.implicits"
+  , "declare.param", "declare.record", "declare.record.field", "declare.record.parameters"
+  , "declare.record.projection", "declare.record.projection.prefix"
+  , "declare.record.projection.claim", "declare.record.projection.clause", "declare.type"
+  , "desugar.idiom", "desugar.failing", "desugar.fixity", "desugar.lhs"
+  , "doc.data", "doc.implementation", "doc.record", "doc.module"
+  , "elab", "elab.ambiguous", "elab.app.var", "elab.app.dot", "elab.app.lhs", "elab.as"
+  , "elab.bindnames", "elab.binder", "elab.case", "elab.def.local", "elab.delay", "elab.failing"
+  , "elab.hole", "elab.implicits", "elab.implementation", "elab.interface", "elab.interface.default"
+  , "elab.local", "elab.prune", "elab.record", "elab.retry", "elab.rewrite", "elab.unify"
+  , "elab.update", "elab.with"
+  , "eval.casetree", "eval.casetree.stuck", "eval.def.underapplied", "eval.def.stuck"
+  , "eval.eta", "eval.ref", "eval.stuck", "eval.stuck.outofscope"
+  , "import", "import.file", "module", "module.hash", "package.depends"
+  , "quantity", "quantity.hole", "quantity.hole.update", "resugar.var"
+  , "specialise", "specialise.declare", "specialise.fail", "specialise.flags"
+  , "totality", "totality.positivity", "totality.requirement", "totality.termination"
+  , "totality.termination.calc", "totality.termination.guarded", "totality.termination.sizechange"
+  , "totality.termination.sizechange.checkCall", "totality.termination.sizechange.checkCall.inPath"
+  , "totality.termination.sizechange.checkCall.inPathNot.restart"
+  , "totality.termination.sizechange.checkCall.inPathNot.return"
+  , "totality.termination.sizechange.inPath", "totality.termination.sizechange.isTerminating"
+  , "totality.termination.sizechange.needsChecking"
+  , "transform.lhs", "transform.rhs", "ttc.read", "ttc.write"
+  , "unelab.case", "unelab.case.clause", "unelab.var"
+  , "unify", "unify.application", "unify.binder", "unify.constant", "unify.constraint"
+  , "unify.delay", "unify.equal", "unify.head", "unify.hole", "unify.instantiate"
+  , "unify.invertible", "unify.meta", "unify.noeta", "unify.postpone", "unify.retry"
+  , "unify.search", "unify.unsolved"
+  ]
 
 public export
 data KnownTopic : String -> Type where
-  IsKnownTopic : IsJust (lookup s Log.knownTopics) => KnownTopic s
+  IsKnownTopic : elem s Log.knownTopics = True => KnownTopic s
 
 public export
 record LogTopic where
@@ -260,7 +164,7 @@ parseLogLevel str = do
 ||| whether a given log level is captured by the user's request for information.
 export
 LogLevels : Type
-LogLevels = StringTrie Nat
+LogLevels = SortedMap (List String) Nat
 
 ||| By default we log everything but with very few details (i.e. next to nothing)
 export
@@ -279,20 +183,11 @@ insertLogLevel (MkLogLevel ps n) = insert ps n
 export
 keepLog : LogLevel -> LogLevels -> Bool
 keepLog (MkLogLevel _ Z) _ = True
-keepLog (MkLogLevel path n) levels = go path levels where
+keepLog (MkLogLevel path n) levels = go [] path
+  where
+    hit : List String -> Bool
+    hit p = maybe False (n <=) (lookup p levels)
 
-  go : List String -> StringTrie Nat -> Bool
-  go path (MkStringTrie current) = here || there where
-
-    here : Bool
-    here = case fromThis current of
-      Nothing => False
-      Just m  => n <= m
-
-    there : Bool
-    there = case path of
-      [] => False
-      (p :: rest) => fromMaybe False $ do
-        assoc <- fromThat current
-        next  <- lookup p assoc
-        pure $ go rest next
+    go : List String -> List String -> Bool
+    go acc [] = hit (reverse acc)
+    go acc (p :: rest) = hit (reverse acc) || go (p :: acc) rest

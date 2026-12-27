@@ -6,7 +6,9 @@ import Data.List
 import Data.List1
 import Data.Maybe
 import Data.Nat
+import Data.String
 import Linear.ST
+import Linear.String.Iterator as StrIter
 import UOp.Arena
 import UOp.Bits
 import UOp.Contract
@@ -30,7 +32,17 @@ import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 
+%hide StrIter.unpack
+%hide StrIter.foldl
 %default total
+
+public export
+data RuntimeMode = RtRelease | RtChecked
+
+public export
+runtimeModeOf : Bool -> RuntimeMode
+runtimeModeOf True  = RtChecked
+runtimeModeOf False = RtRelease
 
 public export
 record LlvmEmitOptions where
@@ -92,17 +104,9 @@ smEntries m = go m []
     go (SMT _ l _ k v r) acc = go l ((k, v) :: go r acc)
 
 public export
-mergeFrameSizes : StrMap Nat -> StrMap Nat -> StrMap Nat
-mergeFrameSizes a b = foldl (\acc, (k, v) => insertMaxStr k v acc) a (smEntries b)
-
-public export
 record StackReport where
   constructor MkStackReport
   maxFrameBytes, maxStackBytes : Nat
-
-public export
-Eq StackReport where
-  a == b = a.maxFrameBytes == b.maxFrameBytes && a.maxStackBytes == b.maxStackBytes
 
 public export
 Show StackReport where
@@ -197,100 +201,131 @@ ownership imports (Components _ _ registry keys names _) rows = do
             any (\p => isJust (lookup name p.helpers)) imports)
            (Left (UnownedFrame name))
 
+mapShardError : ShardError -> CompileError
+mapShardError ShardWrongUnits         = WrongUnits
+mapShardError (ShardEmptyUnits n got) = EmptyUnits n got
+
+-- Sealed backend frame-size parsers (linear `StrIter` scan; no O(N^2) indexing).
+public export
+parseRadixNat : Nat -> String -> Maybe Nat
+parseRadixNat base s =
+  let t = trim s
+      body = if base == 16 && (isPrefixOf "0x" t || isPrefixOf "0X" t)
+               then substr 2 (length t) t else t
+      digit = \c => if c >= '0' && c <= '9' then Just (cast (ord c - ord '0'))
+                    else if base == 16 && c >= 'a' && c <= 'f' then Just (10 + cast (ord c - ord 'a'))
+                    else if base == 16 && c >= 'A' && c <= 'F' then Just (10 + cast (ord c - ord 'A'))
+                    else Nothing
+  in case unpack body of
+       [] => Nothing
+       cs => foldlM (\acc, c => map (\d => acc * base + d) (digit c)) 0 cs
+
+public export
+parseDecNat : String -> Maybe Nat
+parseDecNat = parseRadixNat 10
+
+matchPrefixAt : (hay : String) -> StrIter.StringIterator hay -> String -> Maybe (StrIter.StringIterator hay)
+matchPrefixAt hay it pat = StrIter.withString pat (go it)
+  where
+    go : StrIter.StringIterator hay -> StrIter.StringIterator pat -> Maybe (StrIter.StringIterator hay)
+    go hit pit = case StrIter.uncons pat pit of
+      Nothing => Just hit
+      Just (pc, pit') => case StrIter.uncons hay hit of
+        Just (hc, hit') => if hc == pc then go hit' pit' else Nothing
+        Nothing => Nothing
+
+readWhile : (hay : String) -> (Char -> Bool) -> StrIter.StringIterator hay -> (String, StrIter.StringIterator hay)
+readWhile hay keep = go []
+  where
+    go : List Char -> StrIter.StringIterator hay -> (String, StrIter.StringIterator hay)
+    go acc it = case StrIter.uncons hay it of
+      Just (c, it') => if keep c then go (c :: acc) it' else (pack (reverse acc), it)
+      Nothing => (pack (reverse acc), it)
+
+||| Linear-time parser for LLVM's `warn-stack-size` diagnostics:
+||| `stack frame size (64) exceeds limit (0) in function 'foo'`.
+export
+parseWarnStackSizes : String -> Either CompileError (StrMap Nat)
+parseWarnStackSizes txt = StrIter.withString txt (\it => go it smEmpty)
+  where
+    expectChar : Char -> StrIter.StringIterator txt -> Maybe (StrIter.StringIterator txt)
+    expectChar ch it = case StrIter.uncons txt it of
+      Just (c, it') => if c == ch then Just it' else Nothing
+      Nothing => Nothing
+    go : StrIter.StringIterator txt -> StrMap Nat -> Either CompileError (StrMap Nat)
+    go it acc = case matchPrefixAt txt it "stack frame size (" of
+      Just afterPfx => case do
+          let (digits, afterDig) = readWhile txt (\c => c >= '0' && c <= '9') afterPfx
+          sz <- parseDecNat digits
+          afterMid <- expectChar ')' afterDig >>= \i => matchPrefixAt txt i " exceeds limit (0) in function '"
+          let (fn, afterQ) = readWhile txt (/= '\'') afterMid
+          afterFn <- expectChar '\'' afterQ
+          if fn == "" then Nothing else Just (fn, sz, afterFn) of
+        Just (fn, sz, next) => go next (insertMaxStr fn sz acc)
+        Nothing => Left (UnreadReport (fst (readWhile txt (/= '\n') afterPfx)))
+      Nothing => case StrIter.uncons txt it of
+        Nothing => Right acc
+        Just (_, it') => go it' acc
+
+||| Parse ELF `llvm-readobj --stack-sizes` output.
+export
+objectFrames : String -> String -> Either CompileError (StrMap Nat)
+objectFrames path txt = entries smEmpty (drop 1 (dropWhile (/= "StackSizes [") (map trim (lines txt))))
+  where
+    entries : StrMap Nat -> List String -> Either CompileError (StrMap Nat)
+    entries acc ("]" :: _) = Right acc
+    entries acc ("Entry {" :: names :: size :: "}" :: rest) =
+      if not (isPrefixOf "Functions: [" names && isSuffixOf "]" names) then Left (UnreadFrames path names) else
+      case (if isPrefixOf "Size:" size then parseRadixNat 16 (substr 5 (length size) size) else Nothing) of
+        Nothing => Left (UnreadFrames path size)
+        Just bytes => entries (foldl (\m, fn => insertMaxStr (trim fn) bytes m) acc
+                                     (forget (split (== ',') (substr 12 (minus (length names) 13) names)))) rest
+    entries _ (line :: _) = Left (UnreadFrames path line)
+    entries _ [] = Left (CutFrames path)
+
+-- Only backend receipts can produce a `Measured` value; raw `StrMap Nat`
+-- cannot be forged outside `Stack.idr`.
+export
+data FrameCapture = StderrWarn String | ElfReadObj String String
+
 export
 data Measured : StackPlan -> Type where
   Claimed : {0 imports : List RustPackage} -> (rows : StrMap Nat) ->
             (0 exact : ownership imports plan rows = Right ()) -> Measured plan
 
-export
+parseCaptures : List FrameCapture -> Either CompileError (StrMap Nat)
+parseCaptures [] = Right smEmpty
+parseCaptures (c :: rest) = do
+  a <- case c of StderrWarn txt => parseWarnStackSizes txt; ElfReadObj path txt => objectFrames path txt
+  b <- parseCaptures rest
+  Right (foldl (\acc, (k, v) => insertMaxStr k v acc) a (smEntries b))
+
+-- Private so forged raw `StrMap Nat` cannot construct `Measured` outside `Stack`.
 claimFrames : List RustPackage -> (plan : StackPlan) -> StrMap Nat -> Either CompileError (Measured plan)
 claimFrames imports plan rows with (ownership imports plan rows) proof exact
   _ | Left err = Left err
   _ | Right () = Right (Claimed {imports} rows exact)
 
 export
+claimBackendFrames : List RustPackage -> (plan : StackPlan) -> List FrameCapture ->
+                     Either CompileError (Measured plan)
+claimBackendFrames imports plan captures = do
+  rows <- parseCaptures captures
+  claimFrames imports plan rows
+
+export
 frameSizes : Measured plan -> StrMap Nat
 frameSizes (Claimed rows _) = rows
-
--- Verify that every intra-component RetainFrame edge strictly decrements a
--- trailing unsigned 32-bit countdown parameter checked for zero at entry, and
--- that every external caller supplies a constant upper bound on that parameter.
-verifyBoundedCycleST : STMap FnId s FnGraph -> STSet FnId s -> STIdTable FnId s (List FnId) ->
-                       List FnId -> STSet FnId s -> ST s (Maybe Nat)
-verifyBoundedCycleST fns tailCC callersOf part inside = do
-  okRef <- newSTRef True
-  budgetRef <- newSTRef (the Nat 0)
-  forEachST part (\i => whenST !(readSTRef okRef) $ do
-      Just fg <- lookupST fns i | Nothing => writeSTRef okRef False
-      ifST (any (isValueSubRgnKind . (.kind)) fg.regions) (writeSTRef okRef False) $ do
-        Just root <- pure (fastRootRegion fg) | Nothing => writeSTRef okRef False
-        Just (MkBlockArg bId (TInt W32 Unsigned) _) <- pure (last' root.args)
-          | _ => writeSTRef okRef False
-        ns <- loadNodeTblST fg.nodes
-        Just sw <- lookupST ns root.term | Nothing => writeSTRef okRef False
-        (InstSwitch [(0, rSlow)] rBody, [sc]) <- pure (sw.instr, sw.src)
-          | _ => writeSTRef okRef False
-        ifST (sc /= bId || rSlow == rBody) (writeSTRef okRef False) $ do
-          rgnMap <- loadRgnTblST fg.regions
-          slowRgns <- computeDescRgnsST rgnMap fg.regions (regionCapacity fg) rSlow
-          setBitST slowRgns root.rgnId
-          callerTail <- testBitST tailCC i
-          let isSubOne : UOpId -> ST s Bool
-              isSubOne u = do
-                Just n <- lookupST ns u | Nothing => pure False
-                (InstAlu AluSub, [x, y]) <- pure (n.instr, n.src) | _ => pure False
-                ifST (x /= bId) (pure False) $ do
-                  Just k <- lookupST ns y | Nothing => pure False
-                  case k.instr of
-                    InstConst (CBits W32 Unsigned raw) => pure (maskBits W32 raw == 1)
-                    _ => pure False
-          forEachST fg.nodes (\nd => whenST !(readSTRef okRef) $ case directCall nd of
-            Nothing => pure ()
-            Just ct => whenJustST !(lookupST fns ct.callee) (\callee => whenST !(testBitST inside ct.callee) $ do
-              inSlow <- testBitST slowRgns nd.home
-              ifST inSlow (writeSTRef okRef False) $ do
-                Just arg <- pure (last' nd.src) | Nothing => writeSTRef okRef False
-                isRetain <- case nd.instr of
-                  InstCall _ => pure True
-                  InstTailCall _ => do
-                    calleeTail <- testBitST tailCC ct.callee
-                    pure (case tailTransfer (returnSite True) (if callerTail then CCTail else CCC)
-                                 (if calleeTail then CCTail else CCC) fg.retTy callee.retTy of
-                            RetainFrame => True
-                            ReplaceFrame => False)
-                  _ => pure True
-                valid <- ifST isRetain (isSubOne arg)
-                           (ifST (arg == bId) (pure True) (isSubOne arg))
-                unlessST valid (writeSTRef okRef False))))
-  -- Verify every external caller supplies a constant u32 budget.
-  forEachST part (\v => whenST !(readSTRef okRef) $ do
-    Just callers <- readIdTable callersOf v | Nothing => writeSTRef okRef False
-    forEachST callers (\u => whenST !(readSTRef okRef) $ do
-      inPart <- testBitST inside u
-      unlessST inPart $ do
-          Just callerFg <- lookupST fns u | Nothing => writeSTRef okRef False
-          cns <- loadNodeTblST callerFg.nodes
-          forEachST callerFg.nodes (\nd => whenST !(readSTRef okRef) $ case directCall nd of
-            Nothing => pure ()
-            Just ct => whenST (ct.callee == v) $ do
-                Just arg <- pure (last' nd.src) | Nothing => writeSTRef okRef False
-                Just cNd <- lookupST cns arg | Nothing => writeSTRef okRef False
-                case cNd.instr of
-                  InstConst (CBits W32 Unsigned raw) =>
-                    modifySTRef budgetRef (maxOf (cast (maskBits W32 raw)))
-                  _ => writeSTRef okRef False)))
-  ok <- readSTRef okRef
-  k <- readSTRef budgetRef
-  pure (if ok then Just (max 1 k) else Nothing)
 
 lost : VerifyError -> CompileError
 lost = BrokenGraph . ErrAdmitVerify
 
 -- Only entry-reachable components can contribute to the bound. All
 -- successors precede their callers in Tarjan order.
-sealStackST : LlvmEmitOptions -> List String -> (roots, end : Bound Functions) -> STMap FnId s FnGraph ->
+-- Bounded-cycle countdown proofs come directly from `FrameCycles.verifyBoundedCycleST`.
+sealStackST : {lays : LayoutTable} -> (0 m : UIRModule) -> LlvmEmitOptions -> SumOrder lays -> List String -> (roots, end : Bound Functions) -> STMap FnId s FnGraph ->
               STSet FnId s -> Vertices s -> ST s (Either CompileError StackPlan)
-sealStackST opts providers roots end fns tailCC rows = do
+sealStackST m opts order providers roots end fns tailCC rows = do
   adj <- newSTIdTable end (the (List FnId) [])
   callersOf <- newSTIdTable end (the (List FnId) [])
   -- An unreachable function can still be emitted, so it keeps its name.
@@ -306,6 +341,15 @@ sealStackST opts providers roots end fns tailCC rows = do
   reached <- newSTBitSet end
   err <- newSTRef (the (Maybe CompileError) Nothing)
   groups <- newSTRef (the (List Component) [])
+  let isRetainEdge : FnGraph -> FnGraph -> UOpNode -> ST s Bool
+      isRetainEdge fg callee nd = case nd.instr of
+        InstCall _ => pure True
+        InstTailCall _ => do
+          callerTail <- testBitST tailCC fg.fnId
+          calleeTail <- testBitST tailCC callee.fnId
+          pure (tailTransfer opts.target.hw order (returnSite True) (if callerTail then CCTail else CCC)
+                  (if calleeTail then CCTail else CCC) fg.retTy callee.retTy == RetainFrame)
+        _ => pure True
   forEachST (reverse parts) (\part => do
     active <- anyListST (\i => if within roots i then containsST rows i else testBitST reached i) part
     whenST active $ do
@@ -326,10 +370,10 @@ sealStackST opts providers roots end fns tailCC rows = do
       bound <- case !(readSTRef cycle) of
         Nothing => pure (the Nat 0)
         found => do
-          mb <- verifyBoundedCycleST fns tailCC callersOf part inside
-          case mb of
-            Just k => pure k
-            Nothing => do
+          res <- TailLoop.verifyBoundedCycleST m isRetainEdge fns callersOf part inside
+          case res of
+            Right receipt => pure (receiptBudget receipt)
+            Left _ => do
               writeSTRef err found
               pure 0
       forEachST part (clearBitST inside)
@@ -363,36 +407,41 @@ connect g i j how = do
     | _ => writeSTRef g.failed (Just (lost (ErrMissingFunction i)))
   insertST g.rows i ({ edges := (j,how) :: caller.edges } caller :: rest)
 
-dropValue : StackGraph s -> FnId -> Ty -> ST s ()
-dropValue g i ty = forEachST (releaseTargets (sumTableLayouts g.sums) ty) (\sid => do
-  Just dest <- lookupSumEntry g.sums sid | Nothing => pure ()
+dropValue : {lays : LayoutTable} -> SumOrder lays -> StackGraph s -> FnId -> Ty -> ST s ()
+dropValue order g i ty = forEachST (releaseTargetsOf order ty) (\sid => do
+  Just dest <- lookupSumEntry g.sums sid
+    | Nothing => writeSTRef g.failed (Just (lost (ErrOpenType (TSum sid))))
   connect g i dest.full RetainFrame)
 
 -- Each full-release group is already maximal under musttail or an iterative
 -- spine loop. A reset retains the child helper even when it calls back into
 -- that group.
-releaseGraph : Nat -> StackGraph s -> List ReleaseGroup -> ST s ()
-releaseGraph tailBase g groups = do
-  let lays = sumTableLayouts g.sums
+releaseGraph : {lays : LayoutTable} -> SumOrder lays -> Nat -> StackGraph s -> List ReleaseGroup -> ST s ()
+releaseGraph order tailBase g groups = do
+  let failOpen = \sid => writeSTRef g.failed (Just (lost (ErrOpenType (TSum sid))))
   forEachST groups (\group => do
     full <- addRow g.rows g.next (if needsSharedPop group then [Calls sccPopName tailBase []] else [])
     forEachST group.members (\si => do
       children <- addRow g.rows g.next [Calls (sumReleaseChildName si.sumId) 0 []]
-      putSumEntry g.sums si.sumId (Release full children group.releaseKind)))
+      whenJustST !(putSumEntryChecked g.sums si.sumId (Release full children group.releaseKind))
+        (\err => writeSTRef g.failed (Just (lost err)))))
   forEachST groups (\group => forEachST group.members (\si => do
-    Just node <- lookupSumEntry g.sums si.sumId | Nothing => writeSTRef g.failed (Just (lost (ErrOpenType (TSum si.sumId))))
-    Just peers <- lookupST g.rows node.full | Nothing => writeSTRef g.failed (Just (lost (ErrOpenType (TSum si.sumId))))
+    Just node <- lookupSumEntry g.sums si.sumId | Nothing => failOpen si.sumId
+    Just peers <- lookupST g.rows node.full | Nothing => failOpen si.sumId
     insertST g.rows node.full (Calls (sumReleaseName si.sumId) (if isSteppedKind node.kind then tailBase else 0) [] :: peers)
-    eachReleaseTarget lays si (\sid => do
-      Just dest <- lookupSumEntry g.sums sid | Nothing => pure ()
-      connect g node.children dest.full RetainFrame
-      unlessST (sameReleaseCycle node.kind dest.kind)
-               (connect g node.full dest.full RetainFrame))))
+    case slotOfSum lays si.sumId of
+      Nothing => failOpen si.sumId
+      Just fi => forEachST (index1 order.helperAdj fi) (\destFi => do
+        let sid = (index1 lays.bySlot destFi).sumId
+        Just dest <- lookupSumEntry g.sums sid | Nothing => failOpen sid
+        connect g node.children dest.full RetainFrame
+        unlessST (sameReleaseCycle node.kind dest.kind)
+                 (connect g node.full dest.full RetainFrame))))
 
 -- Only subtrees of a value-producing region return into a continuation.
 -- The same parent walk classifies these sites during tail lowering.
-callsST : StackGraph s -> STMap FnId s FnGraph -> STSet FnId s -> FnGraph -> ST s ()
-callsST g fns tailCC f = do
+callsST : {lays : LayoutTable} -> TargetProfile -> SumOrder lays -> StackGraph s -> STMap FnId s FnGraph -> STSet FnId s -> FnGraph -> ST s ()
+callsST tp order g fns tailCC f = do
   leaves <- leavesFnST f
   caller <- testBitST tailCC f.fnId
   defs <- newSTRef (the (Maybe (STMap UOpId s Definition)) Nothing)
@@ -403,7 +452,7 @@ callsST g fns tailCC f = do
             transfer <- ifST isTail (do
               callee <- testBitST tailCC fn
               outer <- leaves nd.home
-              pure (tailTransfer (returnSite outer)
+              pure (tailTransfer tp.hw order (returnSite outer)
                      (if caller then CCTail else CCC) (if callee then CCTail else CCC)
                      f.retTy target.retTy)) (pure RetainFrame)
             connect g f.fnId fn transfer
@@ -420,13 +469,14 @@ callsST g fns tailCC f = do
             -- Fused unpack bypasses the helper, but its children fit the
             -- same entry bound (fusedDropBound).
             (InstReset ReleaseFields, TSum id) => do
-              Just route <- lookupSumEntry g.sums id | Nothing => pure ()
+              Just route <- lookupSumEntry g.sums id
+                | Nothing => writeSTRef g.failed (Just (lost (ErrOpenType (TSum id))))
               connect g f.fnId route.children RetainFrame
-            (_, ty) => dropValue g f.fnId ty
+            (_, ty) => dropValue order g f.fnId ty
     case nd.instr of
       InstCall fn => call fn False
       InstTailCall fn => call fn True
-      InstAlloc AllocCaf => whenJustST g.finalizer (\j => dropValue g j nd.ty)
+      InstAlloc AllocCaf => whenJustST g.finalizer (\j => dropValue order g j nd.ty)
       InstDrop DropFull => forEachST nd.src release
       InstDrop DropUniqueDeep => forEachST nd.src release
       InstReset ReleaseFields => whenJustST (head' nd.src) release
@@ -442,17 +492,26 @@ invokeName i = "__idris_invoke_" ++ show i
 public export
 data EntryPlan = ProgramRoot FnId | WireRoots (List Bits8) (List (WireOp, FnId)) (List WireDef)
 
+lookupRootsST : STMap FnId s FnGraph -> List FnId -> ST s (Either CompileError (List FnGraph))
+lookupRootsST _ [] = pure (Right [])
+lookupRootsST fns (fid :: rest) = case !(lookupST fns fid) of
+  Nothing => pure (Left (lost (ErrMissingFunction fid)))
+  Just fg => map (map (fg ::)) (lookupRootsST fns rest)
+
 planStack : (src : SourceGraph hw imports) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
+            (order : SumOrder (emissionLayouts image.result)) ->
             ShardPlan (emissionModule image.result) (emissionLayouts image.result) ->
-            Either CompileError (StackPlan, EntryPlan)
-planStack src opts image plan = runST (\s => do
+            Either CompileError (StackPlan, EntryPlan, FnFacts CallConv)
+planStack src opts image order plan = runST (\s => do
   let tp = opts.target
       checked = opts.checkedRuntime
       m = emissionModule image.result
       lays = emissionLayouts image.result
   Right () <- pure (distinctLabels m.fns) | Left err => pure (Left (BrokenGraph err))
+  Right () <- pure (coversSumLayouts lays m) | Left err => pure (Left (BrokenGraph err))
   fns <- indexFnsST {s} m
-  tailCC <- tailConventionsST m
+  tailCC <- tailConventionsST tp.hw order m
+  callConvs <- fnCallConvsST m.nextFn tailCC
   next <- newSTRef m.nextFn
   rows <- newSTTable m.nextFn
   forEachST m.fns (\f => do
@@ -466,11 +525,14 @@ planStack src opts image plan = runST (\s => do
       [entry] <- pure ids | _ => pure (Left WrongImage)
       Just f <- lookupST fns entry | Nothing => pure (Left (lost (ErrMissingFunction entry)))
       body <- addRow rows next [Calls bodyName 0 [(entry, RetainFrame)]]
+      whenST (hwBackend tp.hw == BackendCpu) $
+        ignore (addRow rows next [Calls "main" 0 [(body, RetainFrame)]])
       pure (Right (Just (body, f.retTy), ProgramRoot entry))
     (LibraryImage contract, [_]) => do
       False <- pure checked | True => pure (Left CheckedWasm)
       Right (ops, defs) <- pure (decodeRelease contract) | Left e => pure (Left (WasmContract e))
-      True <- pure (length ops == length ids) | False => pure (Left (WasmContract ErrInvalidOperationTable))
+      Right rootFns <- lookupRootsST fns ids | Left e => pure (Left e)
+      Right () <- pure (verifyExportOrder ops rootFns) | Left e => pure (Left (WasmContract e))
       let bound = zip ops ids
       edges <- mapReverseST (\(op,fn) => do
         adapter <- addRow rows next [Calls (invokeName op.id) 0 [(fn, RetainFrame)]]
@@ -483,33 +545,48 @@ planStack src opts image plan = runST (\s => do
     (Just <$> addRow rows next [Calls "__idris_release_cells" 0 []]) (pure Nothing)
   roots <- readSTRef next
   g <- Graph rows next finalizer <$> newSumTable lays <*> newSTRef Nothing
-  releaseGraph (returnSlot tp) g groups
-  whenJustST root (\(body,ty) => dropValue g body ty)
-  forEachST m.fns (callsST g fns tailCC)
+  releaseGraph order (returnSlot tp) g groups
+  whenJustST root (\(body,ty) => dropValue order g body ty)
+  forEachST m.fns (callsST tp order g fns tailCC)
   Nothing <- readSTRef g.failed | Just e => pure (Left e)
   end <- readSTRef next
-  map (map (, boundary)) (sealStackST opts src.intent.providers roots end fns tailCC rows))
+  map (map (\sp => (sp, boundary, callConvs))) (sealStackST m opts order src.intent.providers roots end fns tailCC rows))
 
--- Every destination consumes a checked stack computed on this very split.
+-- Every destination consumes a checked stack computed on this very split
+-- and the single A6 `LayoutPlan` carried through `PipelineResult`.
 export
 record Distribution (0 opts : LlvmEmitOptions) (0 image : Image src kind opts) where
   constructor Split
+  order : SumOrder (emissionLayouts image.result)
+  0 samePlan : order.plan = emissionLayoutPlan image.result
   jobs : ShardPlan (emissionModule image.result) (emissionLayouts image.result)
-  checked : (StackPlan, EntryPlan)
-  0 exact : partitionModule (emissionModule image.result) (emissionLayouts image.result)
+  checked : (StackPlan, EntryPlan, FnFacts CallConv)
+  0 exact : partitionModule (emissionModule image.result) (emissionLayouts image.result) order
               src.intent.units = Right jobs
   0 kept : (emissionModule image.result).roots = src.input.mod.roots
-  0 safe : planStack src opts image jobs = Right checked
+  0 safe : planStack src opts image order jobs = Right checked
 
 export
 distribute : (src : SourceGraph hw imports) -> (opts : LlvmEmitOptions) -> (image : Image src kind opts) ->
              Either CompileError (Distribution opts image)
-distribute src opts image with (partitionModule (emissionModule image.result) (emissionLayouts image.result)
-    src.intent.units) proof cut
-  _ | Left err = Left err
-  _ | Right jobs with (planStack src opts image jobs) proof safe
-    _ | Left err = Left err
-    _ | Right checked = Right (Split jobs checked cut (emissionRoots image.result) safe)
+distribute src opts image =
+  let lays = emissionLayouts image.result
+      plan = emissionLayoutPlan image.result
+  in build (buildSumOrder lays plan) (buildSumOrderPlan lays plan)
+  where
+    build : (order : SumOrder (emissionLayouts image.result)) ->
+            (0 samePlan : order.plan = emissionLayoutPlan image.result) ->
+            Either CompileError (Distribution opts image)
+    build order samePlan with (partitionModule (emissionModule image.result) (emissionLayouts image.result) order
+        src.intent.units) proof cut
+      _ | Left err = Left (mapShardError err)
+      _ | Right jobs with (planStack src opts image order jobs) proof safe
+        _ | Left err = Left err
+        _ | Right checked = Right (Split order samePlan jobs checked cut (emissionRoots image.result) safe)
+
+export
+sumOrderOf : Distribution opts image -> SumOrder (emissionLayouts image.result)
+sumOrderOf = (.order)
 
 export
 partitionPlan : Distribution opts image ->
@@ -518,11 +595,15 @@ partitionPlan = (.jobs)
 
 export
 stackPlan : Distribution opts image -> StackPlan
-stackPlan = fst . (.checked)
+stackPlan d = fst d.checked
 
 export
 entryPlan : Distribution opts image -> EntryPlan
-entryPlan = snd . (.checked)
+entryPlan d = fst (snd d.checked)
+
+export
+tailConventionsOf : Distribution opts image -> FnFacts CallConv
+tailConventionsOf d = snd (snd d.checked)
 
 -- One edge contributes its own retained bytes in addition to the depth
 -- reached below it. A replacement contributes no bytes across the call.
