@@ -4,7 +4,7 @@
 ||| utilities, and the single finite-domain cycle-detecting alias resolver.
 module UOp.Pass.InlineUtil
 
-import Control.Monad.Identity
+import public Control.Monad.Identity
 import Data.List
 import Data.Maybe
 import Data.Nat
