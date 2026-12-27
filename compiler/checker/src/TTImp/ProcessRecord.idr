@@ -74,7 +74,7 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
 
     displayParam : ImpParameter -> String
     displayParam binder
-      = withPiInfo binder.val.info "\{showCount binder.rig}\{show binder.name.val} : \{rawImpKey binder.val.boundType}"
+      = withPiInfo (map rawImpKey binder.val.info) "\{showCount binder.rig}\{show binder.name.val} : \{rawImpKey binder.val.boundType}"
 
     paramTelescope : List ImpParameter -> List IField
     paramTelescope params = map jname params

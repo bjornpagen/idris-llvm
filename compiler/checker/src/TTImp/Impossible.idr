@@ -75,9 +75,9 @@ badClause fn exps autos named
    = throw (GenericMsg (getLoc fn)
             ("Badly formed impossible clause "
                ++ show (!(toFullNames fn),
-                        WithFC.val <$> exps,
-                        WithFC.val <$> autos,
-                        mapSnd WithFC.val <$> named)))
+                        rawImpKey . WithFC.val <$> exps,
+                        rawImpKey . WithFC.val <$> autos,
+                        mapSnd (rawImpKey . WithFC.val) <$> named)))
 
 -- A constant of a primitive type, or a type, where its own type is expected.
 constant : {auto c : Ref Ctxt Defs} ->

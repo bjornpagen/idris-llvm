@@ -15,7 +15,6 @@ import TTImp.Elab
 import TTImp.ProcessFnOpt
 import TTImp.TTImp
 
-import Data.String
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import Data.SortedMap
@@ -37,7 +36,7 @@ getFnString tm
          defs <- get Ctxt
          case !(nfOpts withAll defs Env.empty etm) of
               NPrimVal fc (Str st) => pure st
-              x => throw (GenericMsg fc "%foreign calling convention must evaluate to a String (\{ show x })")
+              x => throw (GenericMsg fc "%foreign calling convention must evaluate to a String (\{ show !(quoteCleared defs Env.empty x) })")
 
 -- If it's declared as externally defined, set the definition to
 -- ExternFn <arity>, where the arity is assumed to be fixed (i.e.
