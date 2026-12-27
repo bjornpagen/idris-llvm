@@ -9,6 +9,7 @@ import Data.List
 import Data.String
 import System
 import System.Directory
+import System.File
 import System.File.Buffer
 
 %default total
@@ -198,17 +199,20 @@ execute d args = invoke d.budget "wasm-library" d.tmp "/dev/null"
 compile : Driver -> List String -> IO (Either Outcome Step)
 compile d args = execute d (d.compiler :: target ++ args)
 
-replay : Driver -> IO (Either Outcome Step)
-replay d = compile d ["library.uir", "-o", "library.wasm"]
+replayWith : Driver -> List String -> String -> String -> IO (Either Outcome Step)
+replayWith d srcArgs reqPath outPath =
+  compile d (srcArgs ++ ["--replay-request=" ++ reqPath, "-o", outPath])
 
--- Lifecycle checks inspect the serialized contract and replay malformed
--- requests. Start with a successful replay of precisely that envelope.
+-- Lifecycle checks save the canonical request and immediately verify a cold
+-- replay with the exact source and package environment before executing Wasm.
 build : Driver -> Protocol -> List String -> IO (Either Outcome Step)
 build d Invoke args = compile d (args ++ ["-o", "library.wasm"])
 build d Lifecycle args = do
-  Right req <- compile d (args ++ ["--emit=request", "-o", "library.uir"])
+  Right req <- compile d (args ++ ["--save-request=library.uir", "-o", "library.wasm"])
     | Left err => pure (Left err)
-  if req.status == 0 then replay d else pure (Right req)
+  if req.status /= 0 then pure (Right req) else do
+    ignore (removeFile (d.tmp ++ "/library.wasm"))
+    replayWith d args "library.uir" "library.wasm"
 
 library : Driver -> String -> List String -> Protocol -> List Call -> IO Bool
 library d name extra mode calls = do
@@ -220,7 +224,9 @@ library d name extra mode calls = do
   sent <- send stream calls
   closeFile stream
   True <- pure sent | False => pure False
-  let flags = case mode of Invoke => []; Lifecycle => ["lifecycle"]
+  let flags = case mode of
+        Invoke => []
+        Lifecycle => ["lifecycle"]
   Right result <- execute d (["node", d.fixture ++ "/check.mjs"] ++ flags)
     | Left e => issue (snd (report e))
   0 <- pure result.status | _ => issue !(text result.errors)
@@ -230,33 +236,110 @@ library d name extra mode calls = do
   when ok $ putStrLn ("[PASS] " ++ name ++ " (" ++ show (length calls) ++ " calls)")
   pure ok
 
-reject : Driver -> String -> List Bits8 -> IO Bool
-reject d cause contents = do
+data ReplayMode = Cold | Warm
+
+staleMsg : String
+staleMsg = "request differs from the current checked translation"
+
+fillBuf : Buffer -> Int -> List Bits8 -> IO ()
+fillBuf _ _ [] = pure ()
+fillBuf b i (x :: xs) = setBits8 b i x >> fillBuf b (i + 1) xs
+
+writeBytes : String -> List Bits8 -> IO Bool
+writeBytes path contents = do
   let n : Int = cast (length contents)
   Just b <- newBuffer n | Nothing => issue "cannot allocate envelope"
-  traverse_ (uncurry (setBits8 b)) (zip [0 .. n] contents)
-  Right () <- writeBufferToFile (d.tmp ++ "/library.uir") b n
-    | Left _ => issue "cannot write envelope"
-  Right res <- replay d | Left e => issue (snd (report e))
-  False <- exists (d.tmp ++ "/library.wasm") | True => issue "published invalid module"
-  msg <- text res.errors
-  if res.status > 0 && res.status < 128 && isInfixOf cause msg then pure True
-    else issue ("expected clean rejection " ++ cause ++ ": " ++ msg)
+  fillBuf b 0 contents
+  Right () <- writeBufferToFile path b n | Left _ => issue ("cannot write " ++ path)
+  pure True
 
-envelope : Driver -> IO Bool
-envelope d = do
+flipByte : Nat -> List Bits8 -> List Bits8
+flipByte k bs = case splitAt k bs of
+  (pre, b :: post) => pre ++ xor b 1 :: post
+  _                => bs
+
+rejectStandalone : Driver -> IO Bool
+rejectStandalone d = do
+  let out = d.tmp ++ "/standalone.wasm"
+  ignore (removeFile out)
+  Right res <- compile d ["library.uir", "-o", "standalone.wasm"] | Left e => issue (snd (report e))
+  False <- exists out | True => issue "standalone saved input published output"
+  msg <- text res.errors
+  if res.status == 2 && isInfixOf "supply the Idris source and --replay-request" msg
+    then pure True else issue ("expected standalone refusal: " ++ msg)
+
+rejectReplay : Driver -> ReplayMode -> List String -> List Bits8 -> String -> List Bits8 -> IO Bool
+rejectReplay d mode srcArgs beforeWasm reqName contents = do
+  let out = d.tmp ++ "/library.wasm"
+  case mode of
+    Cold => ignore (removeFile out)
+    Warm => ignore (writeBytes out beforeWasm)
+  True <- writeBytes (d.tmp ++ "/" ++ reqName) contents | False => pure False
+  Right res <- replayWith d srcArgs reqName "library.wasm" | Left e => issue (snd (report e))
+  msg <- text res.errors
+  if not (res.status > 0 && res.status < 128 && isInfixOf staleMsg msg)
+    then issue ("expected clean rejection: " ++ msg)
+    else case mode of
+      Cold => map not (exists out)
+      Warm => do
+        True <- exists out | False => issue "warm invalid replay deleted existing module"
+        (== beforeWasm) <$> bytes out
+
+checkPositiveReplay : Driver -> ReplayMode -> List String -> String -> IO Bool
+checkPositiveReplay d mode srcArgs reqName = do
+  let out = d.tmp ++ "/library.wasm"
+  case mode of
+    Cold => ignore (removeFile out)
+    Warm => pure ()
+  Right res <- replayWith d srcArgs reqName "library.wasm" | Left e => issue (snd (report e))
+  if res.status == 0 && !(exists out) then pure True
+    else issue ("expected positive replay for " ++ reqName ++ ": " ++ !(diagnostic res))
+
+checkSecondChunk : Driver -> IO Bool
+checkSecondChunk d = do
+  let bigSrc = d.tmp ++ "/BigChunk.idr"
+      bigArgs = ["--prefix", d.packages, "--library", bigSrc]
+      payload = fastConcat (replicate 66000 "a")
+      source = unlines ["module BigChunk", "%default total", "export",
+                        "big : Bool -> String", "big b = if b then \"" ++ payload ++ "\" else \"\""]
+  Right () <- writeFile bigSrc source | Left err => issue (show err)
+  Right saved <- compile d (bigArgs ++ ["--save-request=big.uir", "-o", "library.wasm"])
+    | Left e => issue (snd (report e))
+  0 <- pure saved.status | _ => issue !(diagnostic saved)
+  bigImg <- bytes (d.tmp ++ "/big.uir")
+  True <- pure (length bigImg > 65536) | False => issue "BigChunk request did not exceed 65536 bytes"
+  bigWasm <- bytes (d.tmp ++ "/library.wasm")
+  True <- checkPositiveReplay d Cold bigArgs "big.uir" | False => pure False
+  let flipped = [flipByte 65536 bigImg, flipByte (minus (length bigImg) 1) bigImg]
+  all id <$> traverse (\(m, bs) => rejectReplay d m bigArgs bigWasm "big-bad.uir" bs)
+    [(m, bs) | m <- [Cold, Warm], bs <- flipped]
+
+envelope : Driver -> List String -> IO Bool
+envelope d admitArgs = do
   image <- bytes (d.tmp ++ "/library.uir")
   section <- bytes (d.tmp ++ "/section")
   True <- pure (isPrefixOf [73,68,82,67,1,0] section && isSuffixOf [12,1,12,0] section)
     | False => issue "unexpected IDRC header or reply"
   let start = length (takeWhile (not . isPrefixOf section) (tails image))
   True <- pure (start >= 6 && start < length image) | False => issue "misplaced contract"
-  Right () <- removeFile (d.tmp ++ "/library.wasm") | Left err => issue (show err)
+  beforeWasm <- bytes (d.tmp ++ "/library.wasm")
+  True <- rejectStandalone d | False => pure False
   let end = start + length section
-      cuts = [drop end image, take start image, take (minus (length image) 1) image]
-  True <- all id <$> traverse (reject d "") cuts | False => pure False
-  let (before, _ :: after) = splitAt (minus end 4) image | _ => issue "missing reply"
-  reject d "contract expects i8, operation has str" (before ++ 3 :: after)
+      nestedArgs = ["--prefix", d.packages, "--library", d.fixture ++ "/Nested.idr"]
+      (before, _ :: after) = splitAt (minus end 4) image | _ => issue "missing reply"
+      badCases = [ (admitArgs, drop end image)
+                 , (admitArgs, take start image)
+                 , (admitArgs, take (minus (length image) 1) image)
+                 , (admitArgs, image ++ [0])
+                 , (admitArgs, flipByte 8 image)
+                 , (admitArgs, before ++ 3 :: after)
+                 , (nestedArgs, image) ]
+  True <- all id <$> traverse (\(m, (args, bs)) => rejectReplay d m args beforeWasm "bad.uir" bs)
+            [(m, c) | m <- [Cold, Warm], c <- badCases]
+    | False => pure False
+  True <- checkPositiveReplay d Cold admitArgs "library.uir" | False => pure False
+  checkPositiveReplay d Warm admitArgs "library.uir" >>= \ok =>
+    if ok then checkSecondChunk d else pure False
 
 check : Driver -> IO Bool
 check d = do
@@ -264,7 +347,7 @@ check d = do
   True <- library d "Nested" [] Invoke nested | False => pure False
   True <- library d "Integers" [] Invoke integers | False => pure False
   True <- library d "Admit" [] Lifecycle admissions | False => pure False
-  envelope d
+  envelope d ["--prefix", d.packages, "--library", d.fixture ++ "/Admit.idr"]
 
 export
 run : List String -> IO Bool

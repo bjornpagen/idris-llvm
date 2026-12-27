@@ -4,10 +4,12 @@
 ||| entry signatures reach the wire. All ordinary bodies use the LLVM emitter.
 module UOp.Emit.Wasm
 
+import Control.WellFounded
+import Data.DPair
 import Data.List
 import Data.List.Elem
-import Data.Maybe
 import Data.Nat
+import Data.SortedMap as SM
 import Data.String
 import Linear.ST
 import UOp.Arena
@@ -51,17 +53,11 @@ wireTable =
   , (WBits64, TInt W64 Unsigned, Word W64), (WDouble, TF64, Real64)
   , (WString, TStr, Text), (WBytes, TBuffer, Bytes) ]
 
-field : String -> Ty -> Either CompileError Field
-field fn t = maybe (refuse fn (RefUnsupportedWireTy t)) (\(_, _, f) => Right f) (find (\(_, ty, _) => ty == t) wireTable)
-
-payloadTy : String -> WireTag -> Either CompileError Ty
-payloadTy fn tag = maybe (refuse fn RefCompositeWireTy) (\(_, ty, _) => Right ty) (find (\(tg, _, _) => wireTag tg == wireTag tag) wireTable)
-
 checkField : ModCtx s -> String -> WireShape -> Ty -> Either CompileError Field
 checkField _ fn (Primitive tag) ty = do
-  expected <- payloadTy fn tag
-  if ty == expected then field fn ty
-     else refuse fn (RefTypeMismatch expected ty)
+  Just (_, expected, f) <- pure (find (\(tg, _, _) => wireTag tg == wireTag tag) wireTable)
+    | Nothing => refuse fn RefCompositeWireTy
+  if ty == expected then Right f else refuse fn (RefTypeMismatch expected ty)
 checkField ctx fn shape (TSum sid) = do
   lt <- mapFst (\_ => WasmRefused fn RefMissingLayout) (llvmTyChecked ctx (TSum sid))
   -- Inline struct sums cannot be passed through the scalar i64 variant wire ABI.
@@ -103,6 +99,23 @@ signature ctx (op,root) = do
   args <- traverse (uncurry (checkField ctx f.fnName)) (zip op.args (map fst f.params))
   MkExported op.id sig args <$> replyOf ctx f op.result op.failure
 
+-- Freestanding wasm64 builtins (default-deny for any new BuiltinSym).
+-- TODO(@HQ): promote to `esWasmFreestanding : Bool` on `ExtSym` in `UOp.ExtSym`.
+wasmBuiltins : List BuiltinSym
+wasmBuiltins =
+  [ SymStrLength, SymStrBytesLength, SymStrHead, SymStrTail
+  , SymStrIndex, SymStrReverse, SymStrSubstr, SymStrCmp
+  , SymStrScalarAt, SymStrDropBytes, SymStrScalarBytes, SymStrConcat
+  , SymStrToInt, SymStrToDouble, SymStrFreeze, SymStrPutS
+  , SymStrPutC, SymStrPutI, SymStrPutU, SymStrPutD, SymStrPutB
+  , SymBigFromIntU, SymBigFromIntS, SymNatFromBig, SymBigCmp, SymBigAdd
+  , SymBigPred, SymBigToInt, SymBigSub, SymBigMul
+  , SymBigDiv, SymBigMod, SymBigNeg, SymBigAnd, SymBigOr
+  , SymBigXor, SymBigShl, SymBigShr, SymBigFromDouble
+  , SymBigToDouble, SymBigFromStr, SymSmallWord, SymToInt
+  , SymIoBufferCopy, SymIoBufferSetString, SymIoBufferGetString
+  , SymKt128Init, SymKt128Update, SymKt128Finalize, SymKt128Oneshot ]
+
 -- Target-specific runtime dependencies have to be known before linking.
 -- Heap cells, internal algebraic data and the frame stack all live in
 -- linear memory. External primitives need an explicit freestanding ABI.
@@ -110,19 +123,7 @@ checkNode : String -> UOpNode -> Either CompileError ()
 checkNode fn n = case n.instr of
   InstExtCall (RustCall nm) => refuse fn (RefNativeRustImport nm)
   InstExtCall (BuiltinCall s) =>
-    if elem s [SymStrLength, SymStrBytesLength, SymStrHead, SymStrTail,
-               SymStrIndex, SymStrReverse, SymStrSubstr, SymStrCmp,
-               SymStrScalarAt, SymStrDropBytes, SymStrScalarBytes, SymStrConcat,
-               SymStrToInt, SymStrToDouble, SymStrFreeze, SymStrPutS,
-               SymStrPutC, SymStrPutI, SymStrPutU, SymStrPutD, SymStrPutB,
-               SymBigFromIntU, SymBigFromIntS, SymNatFromBig, SymBigCmp, SymBigAdd,
-               SymBigPred, SymBigToInt, SymBigSub, SymBigMul,
-               SymBigDiv, SymBigMod, SymBigNeg, SymBigAnd, SymBigOr,
-               SymBigXor, SymBigShl, SymBigShr, SymBigFromDouble,
-               SymBigToDouble, SymBigFromStr, SymSmallWord, SymToInt,
-               SymIoBufferCopy, SymIoBufferSetString, SymIoBufferGetString,
-               SymKt128Init, SymKt128Update, SymKt128Finalize, SymKt128Oneshot]
-       then Right () else refuse fn (RefUnavailableBuiltin s)
+    if elem s wasmBuiltins then Right () else refuse fn (RefUnavailableBuiltin s)
   InstAlloc AllocCaf => refuse fn RefCafLifetime
   InstMemoDelay _ _  => refuse fn RefResidualMemoDelay
   InstMemoForce _    => refuse fn RefResidualMemoForce
@@ -140,7 +141,7 @@ checkNode fn n = case n.instr of
     TBuilder   => Right ()
     TReuseTok  => Right ()
     THolePtr _ => Right ()
-    t          => ignore (field fn t)
+    t          => if any (\(_, k, _) => k == t) wireTable then Right () else refuse fn (RefUnsupportedWireTy t)
 
 -- Static descriptions are shared by all occurrences of a monomorphic sum.
 -- Constructor fields follow the public order. Each carries its actual
@@ -198,10 +199,9 @@ ctorSpec ctx si (cl, shapes) = do
              show (length stored) ++ ", ptr " ++ fn ++ " }"
   pure (fields, ctor, map snd slots)
 
-sumSpec : ModCtx s -> List WireDef -> Nat -> WireShape -> Either CompileError (String, List Field)
-sumSpec ctx defs sid shape = do
-  let fn = shapeRef sid
-  Just si <- pure (findSum sid ctx.layouts) | Nothing => refuse fn RefMissingLayout
+sumSpec : ModCtx s -> List WireDef -> SumLayoutInfo -> WireShape -> Either CompileError (String, List Field)
+sumSpec ctx defs si shape = do
+  let fn = shapeRef si.sumId
   (kind, ctors) <- variants defs shape
   True <- pure (length ctors == length si.ctors) | False => refuse fn RefCtorCountMismatch
   specs <- traverse (ctorSpec ctx si) (zip si.ctors ctors)
@@ -210,36 +210,45 @@ sumSpec ctx defs sid shape = do
                    (immediateLimit si.repr) (length ctors) (fn ++ "_ctors")
   pure (fastUnlines (header :: ds :: map fst specs), concatMap (snd . snd) specs)
 
--- Structural over shrinking unvisited `List SumLayoutInfo` (no bound counter):
--- each newly discovered sum is removed from `avail` before recursing.
+-- O(N) descriptor walk via SortedMap deduplication, O(1)-amortized two-list
+-- FIFO queue, and erased `SizeAccessible (length avail)` termination.
 descriptors : ModCtx s -> List WireDef -> List Field -> Either CompileError (List String)
 descriptors ctx defs fs = do
-  (seen, queue) <- collect [] fs
-  go ctx.layouts.sums seen queue
+  (seen, queue) <- collect SM.empty [] fs
+  go ctx.layouts.sums (sizeAccessible (length ctx.layouts.sums)) seen queue []
   where
-    collect : List (Nat, String) -> List Field ->
-              Either CompileError (List (Nat, String), List (Nat, WireShape))
-    collect seen [] = Right (seen, [])
-    collect seen (Composite sid s _ :: rest) = case lookup sid seen of
-      Just key => if shapeKey s == key then collect seen rest else refuse (shapeRef sid) RefInconsistentShape
-      Nothing => do
-        (more, queue) <- collect ((sid, shapeKey s) :: seen) rest
-        pure (more, (sid, s) :: queue)
-    collect seen (_ :: rest) = collect seen rest
+    collect : SortedMap Nat String -> List (Nat, WireShape) -> List Field ->
+              Either CompileError (SortedMap Nat String, List (Nat, WireShape))
+    collect seen back [] = Right (seen, back)
+    collect seen back (Composite sid s _ :: rest) = case SM.lookup sid seen of
+      Just key => if shapeKey s == key then collect seen back rest else refuse (shapeRef sid) RefInconsistentShape
+      Nothing  => collect (SM.insert sid (shapeKey s) seen) ((sid, s) :: back) rest
+    collect seen back (_ :: rest) = collect seen back rest
 
-    takeSum : Nat -> List SumLayoutInfo -> Maybe (List SumLayoutInfo)
+    takeSum : Nat -> (xs : List SumLayoutInfo) ->
+              Maybe (Subset (SumLayoutInfo, List SumLayoutInfo) (\p => LT (length (snd p)) (length xs)))
     takeSum _ [] = Nothing
     takeSum sid (si :: rest) =
-      if si.sumId == sid then Just rest else (si ::) <$> takeSum sid rest
+      if si.sumId == sid
+        then Just (Element (si, rest) reflexive)
+        else map (\(Element (found, rs) lt) => Element (found, si :: rs) (LTESucc lt)) (takeSum sid rest)
 
-    go : List SumLayoutInfo -> List (Nat, String) -> List (Nat, WireShape) -> Either CompileError (List String)
-    go _ _ [] = Right []
-    go avail seen ((sid, shape) :: rest) = do
-      Just avail' <- pure (takeSum sid avail) | Nothing => refuse (shapeRef sid) RefMissingLayout
-      (txt, moreFields) <- sumSpec ctx defs sid shape
-      (seen', extra) <- collect seen moreFields
-      tail <- go avail' seen' (rest ++ extra)
-      pure (txt :: tail)
+    nextItem : List a -> List a -> Maybe (a, List a, List a)
+    nextItem (x :: xs) b = Just (x, xs, b)
+    nextItem [] b = case reverse b of
+      []      => Nothing
+      x :: xs => Just (x, xs, [])
+
+    go : (avail : List SumLayoutInfo) -> (0 acc : SizeAccessible (length avail)) ->
+         SortedMap Nat String -> List (Nat, WireShape) -> List (Nat, WireShape) ->
+         Either CompileError (List String)
+    go avail (Access rec) seen front back = case nextItem front back of
+      Nothing => Right []
+      Just ((sid, shape), rest, back') => do
+        Just (Element (si, avail') lt) <- pure (takeSum sid avail) | Nothing => refuse (shapeRef sid) RefMissingLayout
+        (txt, moreFields) <- sumSpec ctx defs si shape
+        (seen', back'') <- collect seen back' moreFields
+        (txt ::) <$> go avail' (rec (length avail') lt) seen' rest back''
 
 callWasm : EmitCtx s -> RtSym -> List LlvmVal -> ST s LlvmVal
 callWasm ctx sym args = declRtSym ctx.mod sym >>= \fn => emitRuntime ctx fn args
@@ -255,8 +264,10 @@ readArgument ctx Bytes = callWasm ctx RtWasmBuffer []
 readArgument ctx (Composite sid _ lt) = do
   raw <- callWasm ctx RtWasmReadVariant [mkConst lPtr (shapeRef sid)]
   case lt of
-    LPtr => emitCastInst ctx "inttoptr" raw lPtr; LInt 64 => pure raw
-    LInt w => emitCastInst ctx "trunc" raw (LInt w); _ => failEmitVal ctx (ErrOpenType (TSum sid))
+    LPtr   => emitCastInst ctx "inttoptr" raw lPtr
+    LInt 64 => pure raw
+    LInt w => emitCastInst ctx "trunc" raw (LInt w)
+    _      => failEmitVal ctx (ErrOpenType (TSum sid))
 
 writeAnswer : EmitCtx s -> LlvmVal -> Field -> ST s LlvmVal
 writeAnswer ctx _ Empty = callWasm ctx RtWasmReply [ci64 0, ci32 0]
@@ -268,18 +279,26 @@ writeAnswer ctx val Text = callWasm ctx RtWasmReplyText [val]
 writeAnswer ctx val Bytes = callWasm ctx RtWasmReplyBuffer [val]
 writeAnswer ctx val (Composite sid _ lt) = do
   bits <- case lt of
-    LPtr => emitCastInst ctx "ptrtoint" val lI64; LInt 64 => pure val
-    LInt _ => emitCastInst ctx "zext" val lI64; _ => failEmitVal ctx (ErrOpenType (TSum sid))
+    LPtr    => emitCastInst ctx "ptrtoint" val lI64
+    LInt 64 => pure val
+    LInt _  => emitCastInst ctx "zext" val lI64
+    _       => failEmitVal ctx (ErrOpenType (TSum sid))
   callWasm ctx RtWasmWriteVariant [mkConst lPtr (shapeRef sid), bits]
+
+fieldLlvmTy : Field -> LlvmTy
+fieldLlvmTy Empty             = lI8
+fieldLlvmTy Bit               = lI1
+fieldLlvmTy (Word w)          = LInt (widthBits w)
+fieldLlvmTy Real64            = lF64
+fieldLlvmTy Text              = lPtr
+fieldLlvmTy Bytes             = lPtr
+fieldLlvmTy (Composite _ _ lt) = lt
 
 emitArmReply : EmitCtx s -> LlvmVal -> Arm -> ST s LlvmVal
 emitArmReply ctx cell a = case a.slot.byteSize of
   Z => writeAnswer ctx (mkConstInt 8 0) a.payload
   S _ => do
-    let pTy = case a.payload of
-          Empty => lI8; Bit => lI1; Word w => LInt (widthBits w)
-          Real64 => lF64; Text => lPtr; Bytes => lPtr; Composite _ _ lt => lt
-    v <- loadInv ctx pTy cell a.slot.byteOffset 1
+    v <- loadInv ctx (fieldLlvmTy a.payload) cell a.slot.byteOffset 1
     writeAnswer ctx v a.payload
 
 emitInvokeHelper : ModCtx s -> Exported -> ST s String

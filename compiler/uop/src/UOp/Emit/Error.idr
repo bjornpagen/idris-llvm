@@ -115,7 +115,7 @@ data CompileError
   | EmptyUnits Nat Nat | WrongUnits | WrongImage | MetalElsewhere | PtxElsewhere
   | CheckedWasm | WasmContract ContractError | WasmRefused String WasmRefusal
   | UnknownHost String String | RuntimeTargetMismatch ConcreteTarget ConcreteTarget | MissingBinding String
-  | ArchiveModeMismatch String | MissingArtifact String | ArtifactWriteFailed String
+  | MissingArtifact String | ArtifactWriteFailed String
   | BadRustReceipt | BadRustPackage RustDecodeError | RustChanged String | RustConflict ExtSymError
 
 export
@@ -156,7 +156,6 @@ Show CompileError where
   show (RuntimeTargetMismatch want got) =
     "runtime target mismatch: requested " ++ targetName want ++ ", runtime built for " ++ targetName got
   show (MissingBinding key)   = "supply an absolute path for " ++ key
-  show (ArchiveModeMismatch p) = "runtime archive mode mismatch: " ++ p
   show (MissingArtifact p)    = "missing required runtime/output artifact: " ++ p
   show (ArtifactWriteFailed p) = "final artifact write verification failed: " ++ p
   show BadRustReceipt         = "invalid Rust package binding receipt"

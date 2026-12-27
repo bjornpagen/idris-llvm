@@ -1,14 +1,11 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| The graph the middle end hands to the emitter predicts what the compiler's
-||| own programs print, optimized, in four units and unoptimized.
+||| The physical graph agrees with its numbered input across the wire codec,
+||| and unframed module bytes are always refused as standalone requests.
 module FuzzUOp.Native
 
 import Data.List
-import System
-import System.File
 import Test.Search
-import Test.Search.Native
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Module
@@ -21,49 +18,38 @@ import FuzzUOp.Gen
 import FuzzUOp.Model
 import FuzzUOp.Oracle
 
-%default covering
+%default total
 
--- The compiler reads its host from this file, and refuses a request for another.
-hostTarget : IO HwTarget
-hostTarget = do
-  Just dir <- getEnv "IDRIS_LLVM_RUNTIME_DIR" | Nothing => die "missing IDRIS_LLVM_RUNTIME_DIR"
-  Right text <- readFile (dir ++ "/rust-target") | Left err => die (dir ++ "/rust-target: " ++ show err)
-  maybe (die ("unknown host " ++ text)) (pure . targetHardware) (parseRuntimeHostTarget text)
+flipHead : List Bits8 -> List Bits8
+flipHead [] = [1]
+flipHead (b :: bs) = (b + 1) :: bs
 
--- The request and what its final graph prints.
-request : HwTarget -> UIRModule -> Either String (List Bits8, String)
-request hw raw = do
-  m <- context "number" (numbered raw)
+checkWire : (List Bits8 -> List Bits8) -> NativeCase -> Either String ()
+checkWire mutate nc = do
+  m <- context "number" (numbered nc.nMod)
   src <- admitted m
   expected <- observe "input" Nothing m
-  (layouts, _, frames, _) <- physical hw src
+  (layouts, _, frames, _) <- physical targetAppleM6 src
   final <- observe "frames" (Just layouts) frames
   unless (final == expected) (Left (show final ++ " expected " ++ show expected))
-  let bytes = encodeRequestHeader hw src.origin m ++ encodeListElems (encodeFnBody (moduleBodies m)) m.fns
-  replayed <- context "request" (decodeRequest hw bytes)
-  unless (replayed == (src.origin, m)) (Left "request changed the graph")
-  Right (bytes, final.stdout)
-
-compare : Challenge -> NativeCase -> Either String ()
-compare challenge nc = unsafePerformIO $ do
-  hw <- hostTarget
-  case request hw nc.nMod of
-    Left err => case challenge of
-      Original => pure (Left err)
-      _ => die ("invalid mutation control: " ++ err)
-    Right (bytes, model) => compareNative challenge model (FromRequest bytes)
+  let bytes = encodeModule m
+  unless (decodeRequestEnvelope bytes == Left (ErrRequestWire (ErrBadMagic ContainerRequest)))
+    (Left "raw module bytes were accepted as a request envelope")
+  replayed <- context "wire" (decodeModule (mutate bytes))
+  unless (replayed == m) (Left "wire changed the numbered graph")
 
 pairs : List (NativeFeat, NativeFeat)
 pairs = [(NFDivConstScalar, NFAdtReuseDrop), (NFTrmcAndLoops, NFArrayFuseRange)]
 
-||| A case costs three links, so a failure is shrunk over few candidates.
+||| Check physical middle-end agreement, wire round-trip, and request-envelope
+||| refusal for raw module bytes without accepting standalone saved requests.
 export
 nativeProperty : NamedProperty
-nativeProperty = named "uop-native-4way-diff" $ explore $ MkExploreSpec (steered genNativeCase)
+nativeProperty = named "uop-native-wire-refusal" $ explore $ MkExploreSpec (steered genNativeCase)
   (map Single (allFiniteList NativeFeat) ++ [Pair a b | (a,b) <- pairs])
   (\nc => do
-    compare Original nc
+    checkWire id nc
     Right (map Single nc.nFeats ++ [Pair a b | (a,b) <- pairs, elem a nc.nFeats, elem b nc.nFeats]))
   show []
-  [MkKill "native-cgu4-stdout-corrupt" "Corrupt what the program of four units prints" (compare CorruptFourth)]
+  [MkKill "native-wire-corrupt" "Flip the first byte of the encoded module" (checkWire flipHead)]
   (MkBudget 4 12 (Just 10) (Bounded 60))

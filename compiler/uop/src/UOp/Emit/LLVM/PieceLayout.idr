@@ -3,14 +3,12 @@
 module UOp.Emit.LLVM.PieceLayout
 
 import Linear.ST
-import Data.Maybe
 import UOp.Arena
 import UOp.Emit.LLVM.Release
 import UOp.Op
 import UOp.Pass.InlineUtil
 import UOp.Pass.Layout
 import UOp.Pass.STTables
-import UOp.Pass.TailLoop
 import UOp.TargetProofs
 import UOp.Types
 
@@ -47,22 +45,18 @@ Eq Transfer where
   ReplaceFrame == ReplaceFrame = True
   _            == _            = False
 
--- Reject `musttail` when the return value cannot fit in direct return registers
--- (e.g. `sret` aggregates on Wasm64 or >4-word products on x86-64).
+-- Fail closed on missing sum layouts or returns exceeding direct register capacity.
 public export
 canMustTailRet : {lays : LayoutTable} -> HwTarget -> SumOrder lays -> Ty -> Bool
-canMustTailRet hw order ty = resultLeafCountOf order ty <= hwResultLeaves hw
+canMustTailRet hw order ty = either (const False) (<= hwResultLeaves hw) (resultLeafCountChecked order ty)
 
 -- A function that allocates a TRMC destination hole on its own stack cannot
 -- replace its frame with a tail call.
 public export
 fnHasEscapingHole : FnGraph -> Bool
-fnHasEscapingHole fg = any isHoleRoot fg.nodes
-  where
-    isHoleRoot : UOpNode -> Bool
-    isHoleRoot nd = case nd.instr of
-      InstHole HoleRoot => True
-      _                 => False
+fnHasEscapingHole fg = any (\nd => case nd.instr of
+  InstHole HoleRoot => True
+  _ => False) fg.nodes
 
 public export
 tailTransfer : {lays : LayoutTable} -> HwTarget -> SumOrder lays -> ReturnMode a -> CallConv -> CallConv -> Ty -> Ty -> Transfer
@@ -70,21 +64,9 @@ tailTransfer hw order RMFnReturn CCTail CCTail caller callee =
   if caller == callee && canMustTailRet hw order caller then ReplaceFrame else RetainFrame
 tailTransfer _ _ _ _ _ _ _ = RetainFrame
 
-export
+public export
 returnSite : Bool -> ReturnMode ()
 returnSite outer = if outer then RMFnReturn else RMInlineExit ()
-
--- Erasing the continuation label and phi cannot change a frame decision.
-0 projectExit : {lays : LayoutTable} -> (hw : HwTarget) -> (order : SumOrder lays) ->
-    (r : ReturnMode a) -> (src, dst : CallConv) -> (x, y : Ty) ->
-    tailTransfer hw order r src dst x y =
-    tailTransfer hw order (returnSite (returnsToCaller r)) src dst x y
-projectExit _ _ RMFnReturn CCC dst x y = Refl
-projectExit _ _ RMFnReturn CCTail CCC x y = Refl
-projectExit hw order RMFnReturn CCTail CCTail x y with (x == y && canMustTailRet hw order x)
-  _ | True  = Refl
-  _ | False = Refl
-projectExit _ _ (RMInlineExit _) src dst x y = Refl
 
 -- Only the call site can discharge a frame, even for a tail-call symbol.
 -- Functions carrying `HoleRoot` stack allocas or `sret` returns stay on `CCC`.
@@ -92,12 +74,16 @@ export
 tailConventionsST : {lays : LayoutTable} -> HwTarget -> SumOrder lays -> UIRModule -> ST s (STSet FnId s)
 tailConventionsST hw order m = do
   bits <- newSTBitSet m.nextFn
+  hasHole <- newSTBitSet m.nextFn
   fns <- indexFnsST m
-  forEachST m.fns (\f =>
-    whenST (canMustTailRet hw order f.retTy && not (fnHasEscapingHole f)) $
+  forEachST m.fns (\f => whenST (fnHasEscapingHole f) (setBitST hasHole f.fnId))
+  forEachST m.fns (\f => do
+    callerHole <- testBitST hasHole f.fnId
+    whenST (not callerHole && canMustTailRet hw order f.retTy) $
       forEachST f.nodes (\n => case n.instr of
-        InstTailCall fn => whenJustST !(lookupST fns fn) (\callee =>
-          whenST (callee.retTy == f.retTy && not (fnHasEscapingHole callee)) $ do
+        InstTailCall fn => whenJustST !(lookupST fns fn) (\callee => do
+          calleeHole <- testBitST hasHole callee.fnId
+          whenST (not calleeHole && callee.retTy == f.retTy) $ do
             setBitST bits f.fnId
             setBitST bits fn)
         _ => pure ()))

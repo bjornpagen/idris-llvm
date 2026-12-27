@@ -15,9 +15,8 @@ for suffix in enter held leave; do grep -Eq "^_?idris_rt_peak_$suffix$" entries;
 cp "$src/Consumer.idr" Main.idr
 "$cc" "$@" --tool-processes=1 --save-request=tree.uir Main.idr -o tree
 ./tree
-# Replay precisely the program we ran, without source package selection.
-if [ "${1-}" = --prefix ]; then shift 2; fi
-"$cc" "$@" --emit=obj tree.uir -o tree.o
+# Replay the exact checked translation against source and package prefix.
+"$cc" "$@" --emit=obj --replay-request=tree.uir Main.idr -o tree.o
 references tree.o > refs
 # Checked increments are calls. Release increments now expand in the
 # emitter. Witness the large body in both via the actual allocation sites.

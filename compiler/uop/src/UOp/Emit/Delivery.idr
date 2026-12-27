@@ -2,14 +2,17 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module UOp.Emit.Delivery
 
+import Concurrent.Process
 import Control.WellFounded
 import Data.Buffer
 import Data.DPair
 import Data.Nat
 import Front
+import System
 import System.File
 import UOp.Arena
 import UOp.Emit.Error
+import UOp.Proofs.Emit.Delivery
 import UOp.Request
 import UOp.TargetProofs
 import UOp.Wire
@@ -48,27 +51,6 @@ compareChunk actual expected base span (S k) fitChunk fitStream = do
   if x == y
     then compareChunk actual expected base span k (lteSuccLeft fitChunk) fitStream
     else pure False
-
--- O(1) runtime `lte` soundness returning erased proofs (zero `LTESucc` allocation).
-0 lteBoolSound : (m, n : Nat) -> lte m n = True -> LTE m n
-lteBoolSound Z     _     _ = LTEZero
-lteBoolSound (S _) Z     p = absurd p
-lteBoolSound (S m) (S n) p = LTESucc (lteBoolSound m n p)
-
-0 minusLte : (k, j : Nat) -> LTE (minus k j) k
-minusLte k     Z     = rewrite minusZeroRight k in reflexive
-minusLte Z     (S _) = LTEZero
-minusLte (S k) (S j) = lteSuccRight (minusLte k j)
-
-0 minusPosLt : (rem, d : Nat) -> LT Z rem -> LT Z d -> LT (minus rem d) rem
-minusPosLt (S k) (S j) _ _ = LTESucc (minusLte k j)
-
-0 plusMinusEq : (base, span, rem, tot : Nat) -> LTE span rem -> base + rem = tot ->
-                (base + span) + minus rem span = tot
-plusMinusEq base span rem tot spLe eq =
-  rewrite sym (plusAssociative base span (minus rem span)) in
-  rewrite plusCommutative span (minus rem span) in
-  rewrite plusMinusLte span rem spLe in eq
 
 data ChunkSpan : (cap, rem : Nat) -> Type where
   MkSpan : (span : Nat) -> (0 pos : LT Z span) -> (0 fit : LTE span rem) -> ChunkSpan cap rem
@@ -120,20 +102,32 @@ capture use hw path source _ = do
   liftIO (fillBuf buf 0 header)
   writeFns buf size size source.input.mod.fns
   where
-    verifyFile : Buffer -> Int -> CompileError -> Build ()
-    verifyFile buf used onBad = do
-      ok <- onFile (OpenRequest path) $ withFile path Read pure $ \h =>
-        if used < 0
-          then pure (Right False)
-          else verifyStream h buf (cast used)
-      unless ok (throwE onBad)
+    verifyAt : String -> Buffer -> Int -> IO (Either FileError Bool)
+    verifyAt file buf used =
+      if used < 0 then pure (Right False)
+      else withFile file Read pure (\h => verifyStream h buf (cast used))
+
+    saveAtomic : Buffer -> Int -> Build ()
+    saveAtomic buf used = do
+      pid <- liftIO getPID
+      let tmp = path ++ ".tmp." ++ show pid
+          abort : CompileError -> Build a
+          abort err = liftIO (ignore (removeFile tmp)) >> throwE err
+      Right () <- liftIO (mapFst fst <$> writeBufferToFile tmp buf used)
+        | Left err => abort (FileFailed (WriteRequest path) err)
+      Right ok <- liftIO (verifyAt tmp buf used)
+        | Left err => abort (FileFailed (OpenRequest path) err)
+      unless ok (abort (ArtifactWriteFailed path))
+      Right _ <- liftIO (runCommand "publish request" "" ["/bin/mv", "-f", "--", tmp, path])
+        | Left err => abort (ToolFailed err)
+      pure ()
 
     writeFns : Buffer -> Int -> Int -> List FnGraph -> Build ()
     writeFns buf _ used [] = case use of
-      Save => do
-        onFile (WriteRequest path) (mapFst fst <$> writeBufferToFile path buf used)
-        verifyFile buf used (ArtifactWriteFailed path)
-      Revalidate => verifyFile buf used (StaleRequest path)
+      Save       => saveAtomic buf used
+      Revalidate => do
+        ok <- onFile (OpenRequest path) (verifyAt path buf used)
+        unless ok (throwE (StaleRequest path))
     writeFns buf cap used (fg :: rest) = do
       let body = encodeFnBody fg
           end = used + cast (length body)

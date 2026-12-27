@@ -8,18 +8,20 @@
 module UOp.Emit.LLVM.Shard
 
 import Array
+import Control.WellFounded
+import Data.DPair
 import Data.Fin
 import Data.List
 import Data.Maybe
 import Data.Nat
-import Data.String
+import Data.SortedSet as SS
 import Linear.ST
 import UOp.Arena
 import UOp.Emit.LLVM.Release
 import UOp.Op
 import UOp.Pass.Layout
-import UOp.Pass.InlineGraph
 import UOp.Pass.STTables
+import UOp.Proofs.Emit.LLVM.Shard
 import UOp.Types
 
 %hide Prelude.(>>)
@@ -46,13 +48,6 @@ Eq ShardRole where
 ||| cyclic SCC (`CCTail`, 2 args with frame stack).
 public export
 data ReleaseKind = RelAcyclic | RelSpine Nat | RelStepped Nat
-
-public export
-Eq ReleaseKind where
-  RelAcyclic   == RelAcyclic   = True
-  RelSpine a   == RelSpine b   = a == b
-  RelStepped a == RelStepped b = a == b
-  _            == _            = False
 
 ||| An indivisible set of release helpers. A stepped group uses local tail calls.
 public export
@@ -108,38 +103,42 @@ record CguShard where
   releases      : List ReleaseGroup
   externCallees : List FnId
 
-hasDupFn : List FnId -> Bool
-hasDupFn [] = False
-hasDupFn (x :: xs) = elem x xs || hasDupFn xs
+insertUnique : SortedSet FnId -> List FnId -> Maybe (SortedSet FnId)
+insertUnique s [] = Just s
+insertUnique s (x :: xs) =
+  if SS.contains x s then Nothing else insertUnique (SS.insert x s) xs
 
 ||| Structural integrity check for an ordered CGU shard partition:
-||| non-empty, indices strictly `0..n-1`, role matches multiplicity and position,
-||| distinct `FnId` assignments, and `externCallees` strictly outside each shard.
+||| non-empty, indices strictly `0..n-1`, valid roles, distinct `FnId`s,
+||| `externCallees` strictly outside each shard, and all `m.fns` covered.
 public export
-shardPlanWellFormed : List CguShard -> Bool
-shardPlanWellFormed [] = False
-shardPlanWellFormed units =
-  let n = length units
-      allFns = concatMap (map (.fnId) . (.fnEntries)) units
-      indicesOk = go 0 n units
-      calleesOk = all (\sh => let localIds = map (.fnId) sh.fnEntries
-                              in all (\c => not (elem c localIds)) sh.externCallees) units
-  in indicesOk && not (hasDupFn allFns) && calleesOk
+shardPlanValid : UIRModule -> List CguShard -> Bool
+shardPlanValid _ [] = False
+shardPlanValid m units = go 0 (length units) SS.empty units
   where
     roleOk : Nat -> Nat -> ShardRole -> Bool
-    roleOk _ 1 ShardSingle       = True
+    roleOk _ 1 ShardSingle            = True
     roleOk Z (S (S _)) ShardMultiRoot = True
     roleOk (S _) (S (S _)) ShardMultiLeaf = True
-    roleOk _ _ _                 = False
+    roleOk _ _ _                      = False
 
-    go : Nat -> Nat -> List CguShard -> Bool
-    go _ _ [] = True
-    go idx totalCount (sh :: rest) =
-      sh.shardIdx == idx && roleOk idx totalCount sh.role && go (S idx) totalCount rest
+    go : Nat -> Nat -> SortedSet FnId -> List CguShard -> Bool
+    go _ _ seen [] = all (\fg => SS.contains fg.fnId seen) m.fns
+    go idx totalCount seen (sh :: rest) =
+      let localIds = map (.fnId) sh.fnEntries
+      in case insertUnique seen localIds of
+           Nothing => False
+           Just seen' =>
+             let locals = SS.fromList localIds
+             in sh.shardIdx == idx && roleOk idx totalCount sh.role
+                && all (\c => not (SS.contains c locals)) sh.externCallees
+                && go (S idx) totalCount seen' rest
 
 export
 data ShardPlan : (0 m : UIRModule) -> (0 lays : LayoutTable) -> Type where
-  Partition : (units : List CguShard) -> (0 canonical : shardPlanWellFormed units = True) -> ShardPlan m lays
+  Partition : (units : List CguShard) ->
+              (0 valid : shardPlanValid m units = True) ->
+              ShardPlan m lays
 
 export
 codeUnits : ShardPlan m lays -> List CguShard
@@ -162,20 +161,44 @@ fnRow roots g =
       InstAlloc AllocCaf => { pinned := True } next
       _ => next
 
--- Callees come before their callers, next to the last of them. A run of this order
--- cuts few calls, and seldom parts a function from its only caller.
-callOrder : Bound Functions -> FnFacts FnRow -> List FnId -> ST s (List FnId)
+markAll : Bound Functions -> STSet FnId s -> (rem : Nat) -> (stk : List (FnId, Bool)) ->
+          List FnId -> ST s (Either ShardError (Subset (Nat, List (FnId, Bool))
+                              (\rs => twice (fst rs) + stkW (snd rs) = twice rem + stkW stk)))
+markAll _ _ rem stk [] = pure (Right (Element (rem, stk) Refl))
+markAll end seen rem stk (c :: cs) =
+  if not (within end c) then markAll end seen rem stk cs else do
+    seenC <- testBitST seen c
+    if seenC then markAll end seen rem stk cs else case rem of
+      Z => pure (Left ShardWrongUnits)
+      S r => do
+        setBitST seen c
+        Right (Element rs eq) <- markAll end seen r ((c, False) :: stk) cs | Left e => pure (Left e)
+        pure (Right (Element rs (trans eq (eqMarkOne r (stkW stk)))))
+
+drainOrder : Bound Functions -> FnFacts FnRow -> STSet FnId s -> STVec s FnId ->
+             (rem : Nat) -> (stk : List (FnId, Bool)) ->
+             (0 acc : SizeAccessible (twice rem + stkW stk)) -> ST s (Either ShardError ())
+drainOrder _ _ _ _ _ [] _ = pure (Right ())
+drainOrder end rows seen order rem ((fn, True) :: rest) (Access rec) = do
+  ignore (pushSTVec order fn)
+  drainOrder end rows seen order rem rest
+    (rec (twice rem + stkW rest) (rewrite plusSuccRightSucc (twice rem) (stkW rest) in reflexive))
+drainOrder end rows seen order rem ((fn, False) :: rest) (Access rec) = do
+  Right (Element (r', s') eq) <- markAll end seen rem ((fn, True) :: rest) (factAt rows fn).callees
+    | Left e => pure (Left e)
+  drainOrder end rows seen order r' s'
+    (rec (twice r' + stkW s')
+         (rewrite eq in rewrite plusSuccRightSucc (twice rem) (S (stkW rest)) in reflexive))
+
+-- Callees precede callers via iterative O(V+E) post-order DFS with erased `SizeAccessible`.
+callOrder : Bound Functions -> FnFacts FnRow -> List FnId -> ST s (Either ShardError (List FnId))
 callOrder end rows roots = do
   seen <- newSTBitSet end
   order <- newSTVec end.size
-  let visit : Nat -> FnId -> ST s ()
-      visit Z _ = pure ()
-      visit (S depth) i = unlessST !(testBitST seen i) $ do
-        setBitST seen i
-        forEachST (factAt rows i).callees (visit depth)
-        ignore (pushSTVec order i)
-  forEachST roots (visit (S end.size))
-  toListSTVec order
+  Right (Element (r0, s0) _) <- markAll end seen end.size [] roots | Left e => pure (Left e)
+  Right () <- drainOrder end rows seen order r0 s0 (sizeAccessible (twice r0 + stkW s0))
+    | Left e => pure (Left e)
+  Right <$> toListSTVec order
 
 -- Each unit takes one run of the jobs. It ends with its share of the weight, or
 -- when every later unit needs one of the jobs left.
@@ -204,42 +227,42 @@ releaseWeight tbl si = foldl cost 1 si.ctors
 -- A singleton recursive sum whose constructors each have at most one direct
 -- self-link (and no indirect self-links through nested containers/products)
 -- never pushes pending siblings onto the frame stack.
-isLinearSpine : {tbl : LayoutTable} -> SumOrder tbl -> SumLayoutInfo -> Bool
-isLinearSpine order si = all ctorSpine si.ctors
+isLinearSpine : {tbl : LayoutTable} -> SumOrder tbl -> Fin tbl.sumCount -> SumLayoutInfo -> Either ShardError Bool
+isLinearSpine order fi si = map (all id) (traverse checkCtor si.ctors)
   where
-    ctorSpine : CtorLayout -> Bool
-    ctorSpine cl =
-      let selfSlots = filter (\s => managedSlot tbl s && elem si.sumId (releaseTargetsOf order s.ty)) (ctorFields cl)
-      in case selfSlots of
-           [] => True
-           [s] => s.ty == TSum si.sumId
-           _ => False
+    checkCtor : CtorLayout -> Either ShardError Bool
+    checkCtor cl = do
+      hits <- traverse (\s => map (s,) (mapFst (const ShardWrongUnits) (releaseTargetSlotsOf order s.ty)))
+                       (filter (managedSlot tbl) (ctorFields cl))
+      pure $ case filter (elem fi . snd) hits of
+        []       => True
+        [(s, _)] => s.ty == TSum si.sumId
+        _        => False
 
--- Project release groups directly from `SumOrder`'s single managed helper SCC graph.
-releaseGroups : (tbl : LayoutTable) -> SumOrder tbl -> List ReleaseGroup
-releaseGroups tbl order = mapMaybe mkGroup order.helperSccs
+-- Project release groups directly from `SumOrder`'s single managed helper SCC graph,
+-- failing closed on any missing sum layout.
+releaseGroups : (tbl : LayoutTable) -> SumOrder tbl -> Either ShardError (List ReleaseGroup)
+releaseGroups tbl order = map catMaybes (traverse mkGroup order.helperSccs)
   where
-    mkGroup : List (Fin tbl.sumCount) -> Maybe ReleaseGroup
-    mkGroup [] = Nothing
+    mkGroup : List (Fin tbl.sumCount) -> Either ShardError (Maybe ReleaseGroup)
+    mkGroup [] = Right Nothing
     mkGroup (fi :: rest) =
       let first   = index1 tbl.bySlot fi
           members = first :: map (index1 tbl.bySlot) rest
-      in if not (any (.releasesFields) members) then Nothing
-         else let edges  = index1 order.helperAdj fi
-                  kind   = if not (isNil rest) then RelStepped first.sumId
-                           else if elem fi edges then
-                             if isLinearSpine order first then RelSpine first.sumId else RelStepped first.sumId
-                           else RelAcyclic
-                  weight = foldl (\w, si => w + releaseWeight tbl si) 0 members
-              in Just (MkReleaseGroup kind members weight)
+      in if not (any (.releasesFields) members) then Right Nothing
+         else do
+           let weight = foldl (\w, si => w + releaseWeight tbl si) 0 members
+           kind <- if not (isNil rest) then Right (RelStepped first.sumId)
+                   else if elem fi (index1 order.helperAdj fi)
+                     then map (\s => if s then RelSpine first.sumId else RelStepped first.sumId)
+                              (isLinearSpine order fi first)
+                     else Right RelAcyclic
+           Right (Just (MkReleaseGroup kind members weight))
 
-singleUnit : UIRModule -> List ReleaseGroup -> CguShard
-singleUnit uir helpers = MkCguShard 0 ShardSingle uir.fns helpers []
-
-sealPartition : List CguShard -> Either ShardError (ShardPlan uir lays)
-sealPartition units with (shardPlanWellFormed units) proof ok
-  _ | True  = Right (Partition units ok)
+sealPartition : (uir : UIRModule) -> List CguShard -> Either ShardError (ShardPlan uir lays)
+sealPartition uir units with (shardPlanValid uir units) proof valid
   _ | False = Left ShardWrongUnits
+  _ | True  = Right (Partition units valid)
 
 ||| Empty leaf shards are eliminated by construction so every shard in the plan
 ||| is non-empty (except for an empty 0-function module, which yields 1 `ShardSingle`).
@@ -247,36 +270,37 @@ sealPartition units with (shardPlanWellFormed units) proof ok
 public export
 partitionModule : (uir : UIRModule) -> (lays : LayoutTable) -> SumOrder lays -> Nat -> Either ShardError (ShardPlan uir lays)
 partitionModule _ _ _ Z = Left ShardWrongUnits
-partitionModule uir lays order count =
-  let helpers = releaseGroups lays order in
+partitionModule uir lays order count = do
+  helpers <- releaseGroups lays order
   if count <= 1
-       then sealPartition [singleUnit uir helpers]
-       else
-         runST (\s => do
-           let reqK = min count (length uir.fns + length helpers)
-               rows = factsFrom (MkFnRow 0 True []) uir.nextFn (map (\g => (g.fnId, fnRow uir.roots g)) uir.fns)
-           order <- callOrder uir.nextFn rows (forget uir.roots ++ map (.fnId) uir.fns)
-           let (kept, free) = partition (\(_, r) => r.pinned) (map (\fn => (fn, factAt rows fn)) order)
-               jobs = map EmitReleases helpers ++ map (\(i, r) => EmitFn i r.weight) free
-               first = foldl (\w, (_, r) => w + r.weight) 0 kept
-           owners <- newSTVec {s} uir.nextFn.size
-           unitHelpers <- newSTIdTable {s} reqK (the (List ReleaseGroup) [])
-           assign owners unitHelpers (foldl (\w, job => w + jobWeight job) first jobs) 0 first (length jobs) jobs
-           owner <- factsFrom 0 uir.nextFn <$> toListSTVec owners
-           unitFns <- newSTIdTable {s} reqK (the (List FnGraph) [])
-           forEachST (reverse uir.fns) (\g => modifyIdTable unitFns (factAt owner g.fnId) (g ::))
-           seen <- newSTBitSet {s} uir.nextFn
-           units <- newSTVec {s} reqK
-           forRangeST 0 reqK (\b => do
-             es <- readIdTableOr unitFns b []
-             defs <- readIdTableOr unitHelpers b []
-             whenST (b == 0 || not (isNil es && isNil defs)) $ do
-               clearAllST seen
-               forEachST es (\g => forEachST (factAt rows g.fnId).callees (\c =>
-                 whenST (factAt owner c /= b) (setBitST seen c)))
-               calls <- newSTVec 16
-               forEachBitST seen (\c => ignore (pushSTVec calls c))
-               sid <- lenSTVec units
-               ignore (pushSTVec units (MkCguShard sid (if b == 0 then ShardMultiRoot else ShardMultiLeaf) es (reverse defs) !(toListSTVec calls))))
-           found <- lenSTVec units
-           if found == count then sealPartition <$> toListSTVec units else pure (Left (ShardEmptyUnits count found)))
+    then sealPartition uir [MkCguShard 0 ShardSingle uir.fns helpers []]
+    else runST (\s => do
+      let reqK = min count (length uir.fns + length helpers)
+          rows = factsFrom (MkFnRow 0 True []) uir.nextFn (map (\g => (g.fnId, fnRow uir.roots g)) uir.fns)
+      Right ord <- callOrder uir.nextFn rows (forget uir.roots ++ map (.fnId) uir.fns)
+        | Left err => pure (Left err)
+      let (kept, free) = partition (\(_, r) => r.pinned) (map (\fn => (fn, factAt rows fn)) ord)
+          jobs = map EmitReleases helpers ++ map (\(i, r) => EmitFn i r.weight) free
+          first = foldl (\w, (_, r) => w + r.weight) 0 kept
+      owners <- newSTVec {s} uir.nextFn.size
+      unitHelpers <- newSTIdTable {s} reqK (the (List ReleaseGroup) [])
+      assign owners unitHelpers (foldl (\w, job => w + jobWeight job) first jobs) 0 first (length jobs) jobs
+      owner <- factsFrom 0 uir.nextFn <$> toListSTVec owners
+      unitFns <- newSTIdTable {s} reqK (the (List FnGraph) [])
+      forEachST (reverse uir.fns) (\g => modifyIdTable unitFns (factAt owner g.fnId) (g ::))
+      seen <- newSTBitSet {s} uir.nextFn
+      units <- newSTVec {s} reqK
+      forRangeST 0 reqK (\b => do
+        es <- readIdTableOr unitFns b []
+        defs <- readIdTableOr unitHelpers b []
+        whenST (b == 0 || not (isNil es && isNil defs)) $ do
+          forEachST es (\g => forEachST (factAt rows g.fnId).callees (\c =>
+            whenST (factAt owner c /= b) (setBitST seen c)))
+          calls <- newSTVec 16
+          forEachBitST seen (\c => ignore (pushSTVec calls c))
+          extCalls <- toListSTVec calls
+          forEachST extCalls (clearBitST seen)
+          sid <- lenSTVec units
+          ignore (pushSTVec units (MkCguShard sid (if b == 0 then ShardMultiRoot else ShardMultiLeaf) es (reverse defs) extCalls)))
+      found <- lenSTVec units
+      if found == count then sealPartition uir <$> toListSTVec units else pure (Left (ShardEmptyUnits count found)))
