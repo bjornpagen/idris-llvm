@@ -23,6 +23,7 @@ import Core.TT.Var
 import Core.Value
 import Data.DPair
 import Data.List
+import Data.List.Elem
 import Data.Maybe
 import Data.Nat
 import Data.String
@@ -282,7 +283,8 @@ mutual
                             . StringMap.insert key (SpecPending fnI) }
         let reject : FrontErr -> Core (Either FrontErr FnInfo)
             reject err = do
-              update LSt { fnMap $= StringMap.delete building . StringMap.insert key (SpecRejected err) }
+              stR <- get LSt
+              put LSt ({ fnMap $= StringMap.delete building . StringMap.insert key (SpecRejected err) } stR)
               failE err
         case srcInfo.ctors of
           [ct] => case findElem (matchTransportDst ct) dstInfo.ctors of

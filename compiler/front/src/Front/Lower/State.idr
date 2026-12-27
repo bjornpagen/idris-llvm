@@ -481,8 +481,8 @@ record LowerState where
   constructor MkLowerState
   world : CheckedWorld
   scratchBuf  : Buffer
+  sumReg      : SumRegistry world
   nextSum     : Nat
-  polySums    : SortedMap (List KeyNode) Nat
   layoutPath  : (NameMap (List LayoutVisit), NameMap (List LayoutVisit))
   sumInfos    : IntMap SumInfo
   closTable   : ClosTable
@@ -526,7 +526,7 @@ initialLowerState : (world : CheckedWorld) -> Buffer -> List ModuleIdent -> Bool
                     (imports : RustRegistry) -> Providers KnownFn world imports ->
                     ((b : BuiltBody) -> (0 acc : Accounted world b) -> Core ()) -> LowerState
 initialLowerState world buf mods tracing imports providers installSupport =
-  MkLowerState world buf 0 empty (NameMap.empty, NameMap.empty) empty emptyClosTable emptyBound empty NameMap.empty empty
+  MkLowerState world buf emptySumRegistry 0 (NameMap.empty, NameMap.empty) empty emptyClosTable emptyBound empty NameMap.empty empty
     empty installSupport NameMap.empty mods (MkFnScope Nothing True False Nothing Nothing Nothing [] (Settled False) 0)
     NameMap.empty NameMap.empty NameMap.empty NameMap.empty empty NameMap.empty tracing
     empty empty empty [] SSet.empty 0

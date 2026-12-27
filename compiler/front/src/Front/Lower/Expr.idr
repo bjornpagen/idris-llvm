@@ -117,11 +117,13 @@ mutual
           | Nothing => failE (refuse RefType fc ("missing closure layout for sum#" ++ show sid)
                                  "register the polymorphic function family before capturing it")
         cn <- intern ("PolyMem_" ++ show sid ++ "_" ++ show cnt)
-        let newCtor = MkCtorInfo sid (UN (Basic cn)) cnt (length capTys) (replicate (length capTys) False) capTys False
+        let Just (newCtor, ctors', reg') = addPolyMemberCtor st.sumReg sid (UN (Basic cn)) capTys
+              | Nothing => failE (refuse RefType fc ("sum#" ++ show sid ++ " is not a registered polymorphic function family")
+                                    "register the polymorphic function family before capturing it")
             newMem = MkPolyMember newCtor capTm capKey fc
-            sinfo' = { ctors $= (++ [newCtor]) } si
+            sinfo' = { ctors := ctors' } si
         Right pair <- pure (emitCon (fcToLoc fc) newCtor (map fst capVals) b0) | Left err => failE err
-        put LSt (recordPolyMember sid newMem sinfo' st)
+        put LSt ({ sumReg := reg', nextSum := registryNextSum reg' } (recordPolyMember sid newMem sinfo' st))
         ok pair
 
   lowerLambda : {0 world : CheckedWorld} -> LowerCallbacks world -> FC -> LocalEnv vars -> Term vars -> RigCount -> Term (x :: vars) ->
