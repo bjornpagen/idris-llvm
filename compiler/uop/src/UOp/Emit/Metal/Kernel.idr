@@ -4,6 +4,7 @@
 module UOp.Emit.Metal.Kernel
 
 import Data.List
+import Data.SortedMap as SM
 import Data.String
 import Data.Vect
 import UOp.Arena
@@ -90,28 +91,29 @@ emitLoadM kernel nd indent st0 = do
 
 mutual
   -- A range or reduction introduces its own jump scope.
-  emitBodyM : GpuArtifact p -> (rem : List RegionNode) -> (0 acc : AccLT (length rem)) ->
-              RegionId -> Nat -> MetalExit -> MetalState -> Either MetalFault (StrictSubRegions rem MetalState)
-  emitBodyM kernel rem acc rid indent out st = do
-    DoneStrict s rest lt <- emitRegionM kernel rem acc rid indent (Control out []) ({pendingJoins := []} st)
+  emitBodyM : GpuArtifact p -> (rem : List RegionNode) -> (0 bound : Nat) -> (0 fits : LTE (length rem) bound) ->
+              (0 acc : AccLT bound) -> RegionId -> Nat -> MetalExit -> MetalState -> Either MetalFault (StrictSubRegions rem MetalState)
+  emitBodyM kernel rem bound fits acc rid indent out st = do
+    DoneStrict s rest lt <- emitRegionM kernel rem bound fits acc rid indent (Control out []) ({pendingJoins := []} st)
     pure (DoneStrict ({pendingJoins := st.pendingJoins} s) rest lt)
 
-  emitSitesM : GpuArtifact p -> (rem : List RegionNode) -> (0 acc : AccLT (length rem)) ->
-               List GpuSite -> Nat -> MetalState -> Either MetalFault (SubRegions rem MetalState)
-  emitSitesM _ rem _ [] _ st = Right (keepRegions {rem} st)
-  emitSitesM kernel rem acc (site :: rest) indent st = do
+  emitSitesM : GpuArtifact p -> (rem : List RegionNode) -> (0 bound : Nat) -> (0 fits : LTE (length rem) bound) ->
+               (0 acc : AccLT bound) -> List GpuSite -> Nat -> MetalState -> Either MetalFault (SubRegions rem MetalState)
+  emitSitesM _ rem _ _ _ [] _ st = Right (keepRegions {rem} st)
+  emitSitesM kernel rem bound fits acc (site :: rest) indent st = do
     DoneRegions st1 rem1 le1 <- case site of
       BindLabel child => withRegions {rem} (declareM child indent st)
-      EmitBinding n => emitStmtM kernel rem acc n indent st
-    DoneRegions st2 rem2 le2 <- emitSitesM kernel rem1 (accWeaken le1 acc) rest indent st1
+      EmitBinding n => emitStmtM kernel rem bound fits acc n indent st
+    DoneRegions st2 rem2 le2 <- emitSitesM kernel rem1 bound (transitive le1 fits) acc rest indent st1
     pure (DoneRegions st2 rem2 (subTrans le2 le1))
 
-  emitStmtM : GpuArtifact p -> (rem : List RegionNode) -> (0 acc : AccLT (length rem)) ->
-              UOpNode -> Nat -> MetalState -> Either MetalFault (SubRegions rem MetalState)
-  emitStmtM kernel rem acc nd indent st0 = do
+  emitStmtM : GpuArtifact p -> (rem : List RegionNode) -> (0 bound : Nat) -> (0 fits : LTE (length rem) bound) ->
+              (0 acc : AccLT bound) -> UOpNode -> Nat -> MetalState -> Either MetalFault (SubRegions rem MetalState)
+  emitStmtM kernel rem bound fits acc nd indent st0 = do
     let spec = artifactSpec kernel
     ready <- demandM kernel indent nd.src st0
     let st = if nd.ty == TUnit then bindVar nd.nodeId "0u" ready else ready
+        done : MetalState -> Either MetalFault (SubRegions rem MetalState)
         done = \s => Right (keepRegions {rem} s)
         bind = \rhs => let v = "v" ++ show nd.nodeId
                        in bindVar nd.nodeId v (emitLine indent ("const " ++ mslType nd.ty ++ " " ++ v ++ " = " ++ rhs ++ ";") st)
@@ -145,7 +147,7 @@ mutual
         let iv = "v" ++ show p0
             header = rangeHeader spec binding iv eNm
             st1 = emitLines indent header (bindVar p0 iv st)
-        DoneStrict st2 rem1 lt <- emitBodyM kernel rem acc body (S indent) (RangeExit body) st1
+        DoneStrict st2 rem1 lt <- emitBodyM kernel rem bound fits acc body (S indent) (RangeExit body) st1
         Right (DoneRegions (emitLine indent "}" st2) rem1 (lteSuccLeft lt))
       InstReduce {} => do
         (red, p0) <- mapFst MetalDevice (plannedReduction spec nd)
@@ -167,47 +169,46 @@ mutual
             done (bindVar nd.nodeId av ({varMap := st.varMap} res))
           Nothing => do
             let hdr = (decl ++ seed ++ ";") :: rangeHeader spec (BindSeqLoop False) iv n
-            DoneStrict body rem1 lt <- emitBodyM kernel rem acc red.bodyId (S indent) (ReduceExit red av) (emitLines indent hdr start)
+            DoneStrict body rem1 lt <- emitBodyM kernel rem bound fits acc red.bodyId (S indent) (ReduceExit red av) (emitLines indent hdr start)
             Right (DoneRegions (bindVar nd.nodeId av ({varMap := st.varMap} (emitLine indent "}" body))) rem1 (lteSuccLeft lt))
       _         => Left (MetalDevice (UnsupportedOp nd.nodeId nd.op))
 
-  flushPendingJoinsM : GpuArtifact p -> (rem : List RegionNode) -> (0 acc : AccLT (length rem)) ->
-                       RegionId -> Nat -> MetalControl -> MetalState -> Either MetalFault (SubRegions rem MetalState)
-  flushPendingJoinsM kernel rem acc@(MkAccLT step) owner indent control st = do
+  flushPendingJoinsM : GpuArtifact p -> (rem : List RegionNode) -> (0 bound : Nat) -> (0 fits : LTE (length rem) bound) ->
+                       (0 acc : AccLT bound) -> RegionId -> Nat -> MetalControl -> MetalState -> Either MetalFault (SubRegions rem MetalState)
+  flushPendingJoinsM kernel rem bound fits acc@(MkAccLT step) owner indent control st = do
     Just (jid, scope, rest) <- pure (localJoin owner st.pendingJoins) | Nothing => Right (keepRegions {rem} st)
     let start = emitLine indent ("} if (dest_r == " ++ show jid ++ "ul) {") ({ pendingJoins := rest, varMap := scope } st)
-    DoneStrict body rem1 lt1 <- emitRegionM kernel rem acc jid (S indent) control start
-    DoneRegions final rem2 le2 <- flushPendingJoinsM kernel rem1 (step (length rem1) lt1) owner indent control (emitLine indent "}" body)
+    DoneStrict body rem1 lt1 <- emitRegionM kernel rem bound fits acc jid (S indent) control start
+    DoneRegions final rem2 le2 <- flushPendingJoinsM kernel rem1 (length rem1) reflexive (step (length rem1) (transitive lt1 fits)) owner indent control (emitLine indent "}" body)
     pure (DoneRegions final rem2 (subTrans le2 (lteSuccLeft lt1)))
 
-  emitRegionM : GpuArtifact p -> (rem : List RegionNode) -> (0 acc : AccLT (length rem)) ->
-                RegionId -> Nat -> MetalControl -> MetalState -> Either MetalFault (StrictSubRegions rem MetalState)
-  emitRegionM kernel rem (MkAccLT step) rgnId indent control st0 = do
+  emitRegionM : GpuArtifact p -> (rem : List RegionNode) -> (0 bound : Nat) -> (0 fits : LTE (length rem) bound) ->
+                (0 acc : AccLT bound) -> RegionId -> Nat -> MetalControl -> MetalState -> Either MetalFault (StrictSubRegions rem MetalState)
+  emitRegionM kernel rem bound fits (MkAccLT step) rgnId indent control st0 = do
     let ig = indexKernel (artifactSpec kernel)
     Just (CutRegion rn rest lt0) <- pure (takeRegion rgnId rem) | Nothing => Left (MetalDevice (RegionDepth rgnId))
-    let 0 acc1 = step (length rest) lt0
     sites <- mapFst MetalDevice (gpuSpine ig rn)
-    DoneRegions st1 rem1 le1 <- emitSitesM kernel rest acc1 sites indent st0
+    DoneRegions st1 rem1 le1 <- emitSitesM kernel rest (length rest) reflexive (step (length rest) (transitive lt0 fits)) sites indent st0
     Just term <- pure (findNodeM ig rn.term) | Nothing => Left (MetalDevice (MissingTerminator rgnId rn.term))
     ready <- demandM kernel indent term.src st1
-    DoneRegions st2 rem2 le2 <- emitTermM kernel rem1 (accWeaken le1 acc1) rn term indent control ready
-    DoneRegions end rem3 le3 <- flushPendingJoinsM kernel rem2 (accWeaken (subTrans le2 le1) acc1) rgnId indent control st2
+    DoneRegions st2 rem2 le2 <- emitTermM kernel rem1 (length rest) le1 (step (length rest) (transitive lt0 fits)) rn term indent control ready
+    DoneRegions end rem3 le3 <- flushPendingJoinsM kernel rem2 (length rest) (transitive le2 le1) (step (length rest) (transitive lt0 fits)) rgnId indent control st2
     pure (DoneStrict ({varMap := st0.varMap} end) rem3 (subLT (subTrans le3 (subTrans le2 le1)) lt0))
 
-  emitSwitchArmsM : GpuArtifact p -> (rem : List RegionNode) -> (0 acc : AccLT (length rem)) ->
-                    Nat -> MetalControl -> List (RegionId, List Integer) -> MetalState -> Either MetalFault (SubRegions rem MetalState)
-  emitSwitchArmsM _ rem _ _ _ [] st = Right (keepRegions {rem} st)
-  emitSwitchArmsM kernel rem acc indent control ((tgt, keys) :: more) s = do
+  emitSwitchArmsM : GpuArtifact p -> (rem : List RegionNode) -> (0 bound : Nat) -> (0 fits : LTE (length rem) bound) ->
+                    (0 acc : AccLT bound) -> Nat -> MetalControl -> List (RegionId, List Integer) -> MetalState -> Either MetalFault (SubRegions rem MetalState)
+  emitSwitchArmsM _ rem _ _ _ _ _ [] st = Right (keepRegions {rem} st)
+  emitSwitchArmsM kernel rem bound fits acc@(MkAccLT step) indent control ((tgt, keys) :: more) s = do
     let labels = emitLines indent (map (\key => "case " ++ show key ++ ":") keys) s
-    DoneStrict body rem1 lt1 <- emitRegionM kernel rem acc tgt (S indent) control (emitLine indent "{" labels)
-    let 0 acc1 = case acc of MkAccLT step => step (length rem1) lt1
-    DoneRegions done rem2 le2 <- emitSwitchArmsM kernel rem1 acc1 indent control more (emitLine indent "} break;" body)
+    DoneStrict body rem1 lt1 <- emitRegionM kernel rem bound fits acc tgt (S indent) control (emitLine indent "{" labels)
+    DoneRegions done rem2 le2 <- emitSwitchArmsM kernel rem1 (length rem1) reflexive (step (length rem1) (transitive lt1 fits)) indent control more (emitLine indent "} break;" body)
     pure (DoneRegions done rem2 (subTrans le2 (lteSuccLeft lt1)))
 
-  emitTermM : GpuArtifact p -> (rem : List RegionNode) -> (0 acc : AccLT (length rem)) ->
-              RegionNode -> UOpNode -> Nat -> MetalControl -> MetalState -> Either MetalFault (SubRegions rem MetalState)
-  emitTermM kernel rem acc rn term indent control st =
+  emitTermM : GpuArtifact p -> (rem : List RegionNode) -> (0 bound : Nat) -> (0 fits : LTE (length rem) bound) ->
+              (0 acc : AccLT bound) -> RegionNode -> UOpNode -> Nat -> MetalControl -> MetalState -> Either MetalFault (SubRegions rem MetalState)
+  emitTermM kernel rem bound fits acc rn term indent control st =
     let ig = indexKernel (artifactSpec kernel)
+        done : MetalState -> Either MetalFault (SubRegions rem MetalState)
         done = \s => Right (keepRegions {rem} s) in case term.instr of
       InstReturn =>
         case control.exitTo of
@@ -228,9 +229,8 @@ mutual
         let [sc] = term.src | _ => Left (metalArity term)
         scNm <- lookupVarM st sc
         let opened = emitLine indent ("switch (" ++ scNm ++ ") {") st
-        DoneRegions cases rem1 le1 <- emitSwitchArmsM kernel rem acc indent control (gpuArms arms defR) opened
-        let 0 acc1 = accWeaken le1 acc
-        DoneStrict def rem2 lt2 <- emitRegionM kernel rem1 acc1 defR (S indent) control (emitLine indent "default: {" cases)
+        DoneRegions cases rem1 le1 <- emitSwitchArmsM kernel rem bound fits acc indent control (gpuArms arms defR) opened
+        DoneStrict def rem2 lt2 <- emitRegionM kernel rem1 bound (transitive le1 fits) acc defR (S indent) control (emitLine indent "default: {" cases)
         Right (DoneRegions (emitLines indent ["} break;", "}"] def) rem2 (subTrans (lteSuccLeft lt2) le1))
       InstJump dest => do
         edge <- mapFst MetalDevice (gpuJump ig rn control.loops st.pendingJoins dest term.src)
@@ -238,7 +238,7 @@ mutual
         case edge.transfer of
           EnterLoop => do
             let opened = emitLine indent "do {" copied
-            DoneStrict s rem1 lt1 <- emitRegionM kernel rem acc dest (S indent) ({loops := dest :: control.loops} control) opened
+            DoneStrict s rem1 lt1 <- emitRegionM kernel rem bound fits acc dest (S indent) ({loops := dest :: control.loops} control) opened
             Right (DoneRegions (emitLine indent ("} while (dest_r == " ++ show dest ++ "ul);") s) rem1 (lteSuccLeft lt1))
           _ => done (route dest copied)
       _ => Left (MetalDevice (UnsupportedOp term.nodeId term.op))
@@ -264,10 +264,10 @@ emitMetalKernel artifact = dispatch (artifactSpec artifact).launch Refl
     text st = fastUnlines (("// " ++ spec.name ++ " " ++ formatLaunchDescriptor spec.launch) :: reverse ("}" :: st.linesRev))
 
     redStep : Reduction -> Nat -> String -> MetalState -> Either MetalFault MetalState
-    redStep red ind acc s = (.state) <$> emitBodyM artifact spec.body.regions (accNat (length spec.body.regions)) red.bodyId ind (ReduceExit red acc) s
+    redStep red ind acc s = (.state) <$> emitBodyM artifact spec.body.regions (length spec.body.regions) reflexive (accNat (length spec.body.regions)) red.bodyId ind (ReduceExit red acc) s
 
     stmtStep : UOpNode -> Nat -> MetalState -> Either MetalFault MetalState
-    stmtStep n i s = (.state) <$> emitStmtM artifact spec.body.regions (accNat (length spec.body.regions)) n i s
+    stmtStep n i s = (.state) <$> emitStmtM artifact spec.body.regions (length spec.body.regions) reflexive (accNat (length spec.body.regions)) n i s
 
     enclosed : (MetalState -> Either MetalFault MetalState) -> Either MetalFault MetalUnit
     enclosed body = do
@@ -279,7 +279,7 @@ emitMetalKernel artifact = dispatch (artifactSpec artifact).launch Refl
     direct : MetalState -> Either MetalFault MetalState
     direct st0 =
       let st = if any (not . null . (.decls)) spec.body.regions then emitLine 1 "ulong dest_r;" st0 else st0
-      in (.state) <$> emitRegionM artifact spec.body.regions (accNat (length spec.body.regions)) spec.body.root 1 (Control KernelExit []) st
+      in (.state) <$> emitRegionM artifact spec.body.regions (length spec.body.regions) reflexive (accNat (length spec.body.regions)) spec.body.root 1 (Control KernelExit []) st
 
     dispatch : (lm : LaunchMapping p) -> (0 picked : (artifactSpec artifact).launch = lm) -> Either MetalFault MetalUnit
     dispatch (MapTiledMma m) picked = do
