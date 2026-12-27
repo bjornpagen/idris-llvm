@@ -589,9 +589,8 @@ foldVisited step z (MkVisitedView sp _ bs) = do
 -- 4. Iterative Tarjan SCC over dense vertex IDs
 export
 strongComponentsST : STIdTable Nat s (List Nat) -> ST s (List (List Nat))
-strongComponentsST adjTbl = do
-  let nFns = idTableCap adjTbl
-  totalEdges <- foldIdTable (\n, _, vs => n + length vs) 0 adjTbl
+strongComponentsST adjTbl@(MkSTIdTable nFns arr) = do
+  totalEdges <- foldSTArray (\n, _, vs => n + length vs) 0 arr
   -- Each iteration consumes an edge or closes a vertex, plus one empty pop.
   let dfsFuel = S (nFns + totalEdges)
   disc      <- newSTIdTable nFns (the Nat 0)
