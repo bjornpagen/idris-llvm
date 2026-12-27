@@ -883,9 +883,17 @@ loadCheckedDecl sourcePath modName declName = do
   s <- newRef Syn initSyntax
   o <- newRef ROpts (defaultOpts ErrorLvl)
   catch
-    (do whenJust !(coreLift (getEnv "IDRIS2_PREFIX")) $ \pfx =>
-          when (pfx /= "") (setPrefix pfx >> pkgGlobalDirectory >>= addPackageSearchPath)
-        whenJust !(coreLift (getEnv "IDRIS2_PACKAGE_PATH")) $ \raw =>
+    (do let nonEmpty : Maybe String -> Maybe String
+            nonEmpty (Just s) = if s /= "" then Just s else Nothing
+            nonEmpty Nothing  = Nothing
+        innerPfx <- nonEmpty <$> coreLift (getEnv "IDRIS_LLVM_CHECKER_PREFIX")
+        innerPkg <- nonEmpty <$> coreLift (getEnv "IDRIS_LLVM_CHECKER_PACKAGE_PATH")
+        (pfx, rawPkg) <- case (innerPfx, innerPkg) of
+          (Nothing, Nothing) => pure (nonEmpty !(coreLift (getEnv "IDRIS2_PREFIX")),
+                                      nonEmpty !(coreLift (getEnv "IDRIS2_PACKAGE_PATH")))
+          isolated => pure isolated
+        whenJust pfx $ \p => setPrefix p >> pkgGlobalDirectory >>= addPackageSearchPath
+        whenJust rawPkg $ \raw =>
           traverse_ (\p => when (p /= "") (addPackageSearchPath p)) (forget (Data.String.split (== ':') raw))
         traverse_ (\pkg => whenJust (head' !(findPkgDirs pkg anyBounds)) addPackageDir)
           [ "prelude", "base", "contrib", "typecomb", "idris-linear", "idris-array"

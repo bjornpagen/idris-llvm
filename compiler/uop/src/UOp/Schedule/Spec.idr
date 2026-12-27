@@ -127,6 +127,10 @@ Eq MmaInputRounding where
   InputExact == InputExact = True; InputViaF16 == InputViaF16 = True; _ == _ = False
 
 public export
+Show MmaInputRounding where
+  show InputExact = "InputExact"; show InputViaF16 = "InputViaF16"
+
+public export
 data AccumLaw = AccExact Ty | AccWidenF16ToF32
 
 public export
