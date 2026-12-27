@@ -1806,23 +1806,24 @@ allUniqueCredit : Val -> Heap -> Bool
 allUniqueCredit v h = all (\(_ ** a) => isUniqueAddr a h) (valAddrs False v)
 
 public export
+uniqueAddrsOkGo : List BlockArg -> List Val -> Heap -> List Nat -> List Nat -> Bool
+uniqueAddrsOkGo [] [] _ _ _ = True
+uniqueAddrsOkGo (p :: ps') (v :: vs') h seenAll seenStrict =
+  let oa = ownedAddrs v
+      la = linearAddrs v
+      linOk = disjointNats la seenAll
+      uniqOk = case p.argMode of
+                 Unique => allUniqueCredit v h && disjointNats oa seenAll
+                 _      => disjointNats oa seenStrict
+      strict' = case p.argMode of
+                  Unique => oa ++ la ++ seenStrict
+                  _      => la ++ seenStrict
+  in linOk && uniqOk && uniqueAddrsOkGo ps' vs' h (oa ++ seenAll) strict'
+uniqueAddrsOkGo _ _ _ _ _ = False
+
+public export
 uniqueAddrsOk : List BlockArg -> List Val -> Heap -> Bool
-uniqueAddrsOk ps args h = go ps args [] []
-  where
-    go : List BlockArg -> List Val -> List Nat -> List Nat -> Bool
-    go [] [] _ _ = True
-    go (p :: ps') (v :: vs') seenAll seenStrict =
-      let oa = ownedAddrs v
-          la = linearAddrs v
-          linOk = disjointNats la seenAll
-          uniqOk = case p.argMode of
-                     Unique => allUniqueCredit v h && disjointNats oa seenAll
-                     _      => disjointNats oa seenStrict
-          strict' = case p.argMode of
-                      Unique => oa ++ la ++ seenStrict
-                      _      => la ++ seenStrict
-      in linOk && uniqOk && go ps' vs' (oa ++ seenAll) strict'
-    go _ _ _ _ = False
+uniqueAddrsOk ps args h = uniqueAddrsOkGo ps args h [] []
 
 -- Flat, non-dereferencing computable validity check (O(|heap|), supports cyclic refs).
 public export
