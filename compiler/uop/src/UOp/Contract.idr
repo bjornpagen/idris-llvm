@@ -407,21 +407,21 @@ record AdmittedContract (0 contract : List Bits8) (0 rawSums : List (Nat, List (
   0 checked  : verifyExportShapes rawSums defs ops rootFns = Right ()
 
 export
-contractOps : AdmittedContract contract rawSums rootFns -> List WireOp
+contractOps : AdmittedContract contract ss rootFns -> List WireOp
 contractOps (CheckedContract ops _ _ _) = ops
 
 export
-contractDefs : AdmittedContract contract rawSums rootFns -> List WireDef
+contractDefs : AdmittedContract contract ss rootFns -> List WireDef
 contractDefs (CheckedContract _ defs _ _) = defs
 
 export
-0 contractReleased : (c : AdmittedContract contract rawSums rootFns) ->
+0 contractReleased : (c : AdmittedContract contract ss rootFns) ->
                      decodeRelease contract = Right (contractOps c, contractDefs c)
 contractReleased (CheckedContract _ _ rel _) = rel
 
 export
-0 contractChecked : (c : AdmittedContract contract rawSums rootFns) ->
-                    verifyExportShapes rawSums (contractDefs c) (contractOps c) rootFns = Right ()
+0 contractChecked : (c : AdmittedContract contract ss rootFns) ->
+                    verifyExportShapes ss (contractDefs c) (contractOps c) rootFns = Right ()
 contractChecked (CheckedContract _ _ _ chk) = chk
 
 export
