@@ -1117,14 +1117,28 @@ tkCode TileAmpereMma        = 3
 tkCode TileBlackwellTcgen05 = 4
 tkCode TileCpuRegBlock      = 6
 
+tkFrom : Bits8 -> Maybe ContractionTileKind
+tkFrom 0 = Just TileScalarExact
+tkFrom 1 = Just TileSimdgroupMma
+tkFrom 2 = Just TileMetal4Coop
+tkFrom 3 = Just TileAmpereMma
+tkFrom 4 = Just TileBlackwellTcgen05
+tkFrom 6 = Just TileCpuRegBlock
+tkFrom _ = Nothing
+
+tkFromOk : (x : ContractionTileKind) -> tkFrom (tkCode x) = Just x
+tkFromOk TileScalarExact      = Refl
+tkFromOk TileSimdgroupMma     = Refl
+tkFromOk TileMetal4Coop       = Refl
+tkFromOk TileAmpereMma        = Refl
+tkFromOk TileBlackwellTcgen05 = Refl
+tkFromOk TileCpuRegBlock      = Refl
+
 tileKindInj : (x, y : ContractionTileKind) -> tkCode x = tkCode y -> x = y
-tileKindInj TileScalarExact      TileScalarExact      Refl = Refl
-tileKindInj TileSimdgroupMma     TileSimdgroupMma     Refl = Refl
-tileKindInj TileMetal4Coop       TileMetal4Coop       Refl = Refl
-tileKindInj TileAmpereMma        TileAmpereMma        Refl = Refl
-tileKindInj TileBlackwellTcgen05 TileBlackwellTcgen05 Refl = Refl
-tileKindInj TileCpuRegBlock      TileCpuRegBlock      Refl = Refl
-tileKindInj _ _ _ impossible
+tileKindInj x y eq =
+  let j : Just x = Just y
+      j = trans (sym (tkFromOk x)) (trans (cong tkFrom eq) (tkFromOk y))
+  in case j of Refl => Refl
 
 decEqTileKind : (a, b : ContractionTileKind) -> Dec (a = b)
 decEqTileKind a b = case decEq (tkCode a) (tkCode b) of
@@ -1302,7 +1316,7 @@ namespace Lower
              (0 fromWorld : facts.producers = producerKeys world) ->
              (0 noKernel : facts.kernelOrigin = Nothing) ->
              (0 worker : BuiltBody) -> (0 source : Specialized owner (executes image) worker) ->
-             (0 others : List BuiltBody) -> (0 workers : All (Accounted world) (worker :: others)) ->
+             (0 others : List BuiltBody) -> (0 workers : All (\b => Accounted world b) (worker :: others)) ->
              (0 plan : Adapters image) -> (0 targets : attached (worker :: others) plan) ->
              (0 start : Bound Functions) -> (0 workersInBound : all (\b => within start (bodyGraph b).fnId) (worker :: others) = True) ->
              (0 wrappers : List1 BuiltBody) -> (0 raw : UIRModule) ->
@@ -1399,7 +1413,7 @@ namespace Lower
                      (0 owner : Declaration world gd) ->
                      (0 localRoot : (producerModule owner == worldRoot world) = True) ->
                      (worker : BuiltBody) -> (0 source : Specialized owner (executes image) worker) ->
-                     (others : List BuiltBody) -> (0 workers : All (Accounted world) (worker :: others)) ->
+                     (others : List BuiltBody) -> (0 workers : All (\b => Accounted world b) (worker :: others)) ->
                      (plan : Adapters image) -> (0 targets : attached (worker :: others) plan) ->
                      (start : Bound Functions) -> (wrappers : List1 BuiltBody) ->
                      (bodies : List BuiltBody) -> (raw : UIRModule) ->
