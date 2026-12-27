@@ -1,138 +1,110 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# End-to-end reproducible pipeline for the Gemma-diffusion quantized row-gather
-# + fused projection workload (ONE Idris source -> ONE .uirm -> single-core CPU,
-# 1/2/4/8 persistent CPU shards via libidris_rt.a, live Apple M2 Max Metal
-# 3.2 GPU via Metal.framework, compile-only PTX sm_86 & TPU StableHLO, UOp.Eval).
+# Test native application, strict binary32 graphs, Metal and CPU ABI separately.
 set -eu
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+. "$root/tools/toolchain.sh"
+: "${timeout_cmd:?${timeout_missing}}"
+wl=$root/workloads/gemma_gather
+work=$(mktemp -d "${TMPDIR:-/tmp}/gemma.XXXXXXXX")
+cd "$work"
+work=$(pwd -P)
+echo "Gemma outputs in $work"
+hosted=${IDRIS_LLVM_HOSTED:-$root/build/hosted/current}
+compiler=$hosted/exec/idris-llvm
+export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_RUNTIME_DIR="${IDRIS_LLVM_RUNTIME_DIR:-$hosted/runtime}"
+export CHEZ="$toolchain/chez/bin/scheme" IDRIS2_PREFIX="$toolchain/idris2"
+export PATH="$toolchain/chez/bin:$llvm_bin:$PATH"
+unset IDRIS2_PATH DESTDIR
+api=$(basename "$("$timeout_cmd" 10 "$idris2" --libdir)")
+export IDRIS2_PACKAGE_PATH="$IDRIS2_PREFIX/$api:$hosted/host/$api:${IDRIS_LLVM_DEVICE_PREFIX:-$root/build/hosted/devices/host}/$api"
 
-REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-cd "$REPO_ROOT"
-hosted=$(cd "$REPO_ROOT/build/hosted/current" && pwd -P)
-export IDRIS_LLVM_ROOT="$REPO_ROOT" IDRIS_LLVM_RUNTIME_DIR="$hosted/runtime"
-
-WL_DIR="$REPO_ROOT/workloads/gemma_gather"
-BUILD_DIR="$WL_DIR/build"
-
-export CHEZ="$REPO_ROOT/.toolchain/chez/bin/scheme"
-export PATH="$REPO_ROOT/.toolchain/chez/bin:$PATH"
-export IDRIS2_PREFIX="$hosted/host"
-export IDRIS2_DATA="$REPO_ROOT/.toolchain/idris2/idris2-0.8.0/support"
-export IDRIS2_LIBS="$REPO_ROOT/.toolchain/idris2/idris2-0.8.0/lib"
-export IDRIS2_PACKAGE_PATH="$hosted/host/idris2-0.8.0:$REPO_ROOT/.toolchain/idris2/idris2-0.8.0"
-
-IDRIS2="$REPO_ROOT/.toolchain/idris2/bin/idris2"
-COMPILER="$hosted/exec/idris-llvm"
-OBJDUMP="$REPO_ROOT/.toolchain/llvm/bin/llvm-objdump"
-SHARD_LIB="$hosted/runtime/libidris_rt.a"
-
-run_to() {
-  sec="$1"
-  shift
-  perl -e 'alarm shift; exec @ARGV' "$sec" "$@"
-}
-
-echo "=== [1/8] SPDX License Header Check (workloads/gemma_gather + tools/run-gemma-gather.sh) ==="
-for f in \
-  "$WL_DIR/ValidatedIndices.idr" \
-  "$WL_DIR/NegMutateAfterFreeze.idr" \
-  "$WL_DIR/NegReuseAfterThaw.idr" \
-  "$WL_DIR/GemmaGather.idr" \
-  "$WL_DIR/EvalF32.idr" \
-  "$WL_DIR/LowerUirm.idr" \
-  "$WL_DIR/gemma-lower.ipkg" \
-  "$WL_DIR/gemma_runner.mm" \
-  "$REPO_ROOT/tools/run-gemma-gather.sh"; do
-  head -n 3 "$f" | grep -q "SPDX-License-Identifier: 0BSD" || {
-    echo "FAIL: missing SPDX-License-Identifier: 0BSD in $f" >&2
-    exit 1
-  }
+for f in "$wl"/*.idr "$wl"/gemma-lower.ipkg "$wl"/gemma_runner.mm "$root/tools/run-gemma-gather.sh"; do
+  head -n 3 "$f" | grep -q "SPDX-License-Identifier: 0BSD" || { echo "Missing SPDX in $f" >&2; exit 1; }
 done
-echo "PASS license check (9/9 files)"
-
-echo ""
-echo "=== [2/8] Idris 2 QTT Positive & Negative Linearity Checks ==="
-(
-  cd "$WL_DIR"
-  run_to 120 "$IDRIS2" --check GemmaGather.idr
-  echo "PASS positive check: ValidatedIndices.idr + GemmaGather.idr (%default total, 0 believe_me, 0 assert_total)"
-
-  if neg1_out="$(run_to 120 "$IDRIS2" --check NegMutateAfterFreeze.idr 2>&1)"; then
-    echo "FAIL: NegMutateAfterFreeze unexpectedly type-checked!" >&2
-    exit 1
-  fi
-  echo "$neg1_out" | grep -qiE "linear|accessible" || {
-    echo "FAIL: NegMutateAfterFreeze failed without linearity diagnostic:" >&2
-    echo "$neg1_out" >&2
-    exit 1
-  }
-  echo "PASS negative QTT proof #1 (mutate after freeze rejected): $(echo "$neg1_out" | tr '\n' ' ' | sed -E 's/.*(Error:[^.]*\.[^.]*\.).*/\1/')"
-
-  if neg2_out="$(run_to 120 "$IDRIS2" --check NegReuseAfterThaw.idr 2>&1)"; then
-    echo "FAIL: NegReuseAfterThaw unexpectedly type-checked!" >&2
-    exit 1
-  fi
-  echo "$neg2_out" | grep -qiE "linear|accessible" || {
-    echo "FAIL: NegReuseAfterThaw failed without linearity diagnostic:" >&2
-    echo "$neg2_out" >&2
-    exit 1
-  }
-  echo "PASS negative QTT proof #2 (reuse after thaw rejected): $(echo "$neg2_out" | tr '\n' ' ' | sed -E 's/.*(Error:[^.]*\.[^.]*\.).*/\1/')"
-)
-
-echo ""
-echo "=== [3/8] Compile GemmaGather.idr and capture gemma_gather.uirm ==="
-mkdir -p "$BUILD_DIR"
-run_to 120 "$COMPILER" --prefix "$hosted/prefix" --source-dir "$WL_DIR" --save-request="$BUILD_DIR/gemma_gather.uirm" \
-  "$WL_DIR/GemmaGather.idr" -o "$BUILD_DIR/gemma_standalone"
-ls -lh "$BUILD_DIR/gemma_gather.uirm"
-
-echo ""
-echo "=== [4/8] Run standalone CPU executable ==="
-run_to 60 "$BUILD_DIR/gemma_standalone"
-
-echo ""
-echo "=== [5/8] Pure-Idris Lowering, verifyModule PhPostFrames, UOp.Eval, & Multi-Target Emission ==="
-(
-  cd "$WL_DIR"
-  run_to 120 "$IDRIS2" --build gemma-lower.ipkg
-)
-run_to 120 "$BUILD_DIR/exec/gemma-lower" "$BUILD_DIR/gemma_gather.uirm" "$BUILD_DIR"
-
-echo ""
-echo "=== [6/8] Real Backend Native ARM64 Object: gemma_gather_kernels.uirm -> gemma_gather_cpu.o ==="
-run_to 120 "$COMPILER" "$BUILD_DIR/gemma_gather_kernels.uirm" \
-  --target=apple-m2 --emit=obj -o "$BUILD_DIR/gemma_gather_cpu.o"
-bl_count="$("$OBJDUMP" -d "$BUILD_DIR/gemma_gather_cpu.o" | grep -cE '\bbl\b' || true)"
-echo "gemma_gather_cpu.o: bl_call_instructions=$bl_count (must be 0)"
-[ "$bl_count" -eq 0 ] || {
-  echo "FAIL: unexpected function call instruction inside hot kernel object!" >&2
-  exit 1
+stock() {
+  "$timeout_cmd" 180 "$idris2" --build-dir "$work/ttc" --output-dir "$work/exec" "$@"
 }
-
-echo ""
-echo "=== [7/8] Link Unified Runner (gemma_gather_cpu.o + libidris_rt.a + Metal.framework) ==="
-[ -f "$SHARD_LIB" ] || {
-  echo "FAIL: missing $SHARD_LIB (build runtime first)" >&2
-  exit 1
+front() {
+  "$timeout_cmd" 180 "$compiler" -p idris-concurrency --prefix "$hosted/prefix" --source-dir "$wl" "$@"
 }
-SDK_PATH="$(xcrun --show-sdk-path)"
-run_to 120 /usr/bin/clang++ -std=c++23 -O3 -mcpu=apple-m2 -ObjC++ -fobjc-arc \
-  -isysroot "$SDK_PATH" \
-  -I"$REPO_ROOT/runtime/Shard" \
-  "$WL_DIR/gemma_runner.mm" \
-  "$BUILD_DIR/gemma_gather_cpu.o" \
-  "$SHARD_LIB" \
-  -framework Metal -framework Foundation \
-  -o "$BUILD_DIR/gemma_runner"
+stock -p idris-concurrency --total --source-dir "$wl" --check "$wl/GemmaGather.idr"
+for file in NegMutateAfterFreeze NegReuseAfterThaw; do
+  case $file in
+    NegMutateAfterFreeze) issue="raw is not accessible" ;;
+    NegReuseAfterThaw) issue="linear name snap in non-linear context" ;;
+  esac
+  for check in stock front; do
+    if [ "$check" = stock ]; then set -- --source-dir "$wl"; rc=1; else set --; rc=3; fi
+    status=0
+    "$check" "$@" --check "$wl/$file.idr" >"$check-$file.log" 2>&1 || status=$?
+    if [ "$status" -ne "$rc" ] || ! grep -Fq "$issue" "$check-$file.log"; then
+      cat "$check-$file.log" >&2
+      exit 1
+    fi
+    echo "PASS $check $file rejected ($issue)"
+  done
+done
 
-echo ""
-echo "=== [8/8] Execute Live CPU (1/2/4/8 Shards) + Live Apple M2 Max Metal 3.2 Suite ==="
-run_to 240 "$BUILD_DIR/gemma_runner" "$BUILD_DIR/gemma_gather_metal.metal"
+front --save-request="$work/gemma.uir" --tool-processes=1 -o "$work/gemma" "$wl/GemmaGather.idr"
+"$timeout_cmd" 60 "$work/gemma" >actual
+cat >expected <<'OUT'
+oob_rejected max=4 limit=4
+two_row_standalone ok=True y00=0.0 y01=-12.75 y02=0.0 y10=-0.0
+ragged_and_empty ok=True
+OUT
+head -n 3 actual >program
+diff -u expected program
+tail -n +4 actual >workers
+"$timeout_cmd" 180 "$compiler" --emit=obj "$work/gemma.uir" -o "$work/gemma.o"
+echo "PASS native program and frozen object replay"
 
-echo ""
-echo "=== Compile-Only Targets Emitted from the Exact Same gemma_gather.uirm ==="
-echo "PTX (sm_86, compile-only, NOT executed on arm64 macOS): $BUILD_DIR/gemma_gather_ptx.ptx ($(wc -c < "$BUILD_DIR/gemma_gather_ptx.ptx") bytes)"
-echo "TPU StableHLO (tpu-v7, compile-only, NOT executed on arm64 macOS): $BUILD_DIR/gemma_gather_tpu_shlo.mlir ($(wc -c < "$BUILD_DIR/gemma_gather_tpu_shlo.mlir") bytes)"
-echo "END-TO-END GEMMA GATHER WORKLOAD: PASS"
+stock --build "$wl/gemma-lower.ipkg"
+"$timeout_cmd" 120 "$work/exec/gemma-lower" "$work"
+ptx=$(cat ptx-targets)
+for sm in ${ptx:?empty PTX target inventory}; do
+  grep -Fxq ".target $sm" "$sm.ptx" && [ "$(grep -c '.entry ' "$sm.ptx")" -eq 3 ] || exit 1
+done
+echo "Only Apple M2 Max can run here. Other Metal profiles and PTX are source only."
+
+cxx=$toolchain/runtimes
+sdk=$("$timeout_cmd" 10 xcrun --show-sdk-path)
+"$timeout_cmd" 120 "$llvm_bin/clang++" -std=c++23 -O3 -ffp-contract=off -mcpu=apple-m2 \
+  -isysroot "$sdk" -mmacosx-version-min=26.0 -ObjC++ -fobjc-arc -fuse-ld=lld -Wl,-dead_strip \
+  -UNDEBUG -Wall -Wextra -Werror -nostdinc++ -nostdlib++ -isystem "$cxx/include/c++/v1" \
+  -I"$root/runtime/Shard" "$wl/gemma_runner.mm" "$IDRIS_LLVM_RUNTIME_DIR/libidris_rt.a" \
+  "$sysroot/usr/lib/libgmp.a" "$cxx/lib/libc++.a" "$cxx/lib/libc++abi.a" \
+  -framework Metal -framework Foundation -o "$work/runner"
+"$timeout_cmd" 420 "$work/runner" "$work/metal-m2-max.metal"
+
+# Require both a physical-domain grant with an actual dot on the last home
+# and call-free native slices. Neither the C++ controls nor tool processes
+# grant Idris workers. Missing bodies are not proof of zero calls.
+"$timeout_cmd" 60 "$llvm_bin/llvm-objdump" -dr gemma.o >gemma.asm
+rc=0
+for width in 1 2 4 8; do echo "workers=$width dot=8"; done >required
+diff -u required workers || rc=1
+awk '
+/^[[:xdigit:]]+ </ {
+  slice = /<_idr_GemmaGather_gemma(GatherProj|DequantGather|ProjectFromTemp)SlicePrim[_>]/
+  if (slice) {
+    bodies++
+    if (/gemmaGatherProjSlicePrim/) fused++
+    if (/gemmaDequantGatherSlicePrim/) dequant++
+    if (/gemmaProjectFromTempSlicePrim/) project++
+  }
+}
+slice && /[[:space:]]blr?[[:space:]]/ { calls++ }
+slice && /ARM64_RELOC_BRANCH26/ { external++ }
+slice && /[[:space:]]fmul([.[:space:]])/ { math[bodies]++ }
+slice && /[[:space:]]st(p|r)[[:space:]]+(d|q)/ && !/\[(sp|x29)/ { writes[bodies]++ }
+END {
+  printf "native application slices=%d call instructions=%d (require 3 and 0)\n", bodies, calls
+  for (i=1; i<=bodies; i++) {
+    printf "body %d multiplies=%d stores=%d\n", i, math[i], writes[i]
+    if (!math[i] || !writes[i]) empty++
+  }
+  exit (fused != 1 || dequant != 1 || project != 1 || calls || external || empty)
+}' gemma.asm || rc=1
+exit "$rc"

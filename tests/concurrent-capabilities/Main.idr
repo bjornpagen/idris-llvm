@@ -8,6 +8,7 @@ import Data.Either
 import Data.Fin
 import Data.Maybe
 import Data.Vect
+import System
 
 %default total
 
@@ -42,19 +43,34 @@ budgetPolicyOk =
       twoOk = either (const False) (\r => isLeft (checkBudget 1 r) && eitherToMaybe (checkBudget 2 r) == Just 2 && eitherToMaybe (checkBudget 8 r) == Just 2) (parseProcessRequest "2")
   in bad && oneOk && twoOk
 
-probeRoot : Bool -> IO Bits64
-probeRoot pick = do
-  res <- withPhysicalDomain 1 (\_, phys, gate =>
-    let ans = if pick then atPhysicalHome phys (physicalHome phys (FS FZ)) (+ 1) (the Bits64 10)
-                      else atPhysicalHome phys (physicalHome phys FZ) (+ 1) (the Bits64 10)
-    in settle (close gate) (either (const (the Bits64 77)) id ans))
-  pure $ case res of
-    Left MissingCompilerLink => 1
-    _ => 0
+orderedPieces : Bool
+orderedPieces =
+  let run : {0 xs : List Bits64} -> Schedule xs -> List Bits64
+      run tree = withOutput (\_, dst => mapSchedule (+ 7) tree dst)
+      want = the (List Bits64) [7, 10, 13, 16, 19]
+      uneven, singles : Schedule (the (List Bits64) [0,3,6,9,12])
+      uneven = Beside (Slice [0,3]) (Beside (Slice [6,9]) (Slice [12]))
+      singles = Beside (Beside (Slice [0]) (Slice [3]))
+                       (Beside (Slice [6]) (Beside (Slice [9]) (Slice [12])))
+      tripled = cap3 3 0 0 [0..65536] [65537..131071]
+      doubled = cap3 2 0 0 [] tripled
+  in run (Slice []) == [] && run (Slice [0]) == [7] &&
+     run (Slice [0,3,6,9,12]) == want && run uneven == want && run singles == want &&
+     run (Beside (Slice []) (Beside uneven (Slice []))) == want &&
+     tripled == [0,3..393213] && doubled == [0,6..786426]
+
+probeRoot : Fin 2 -> Bits64 -> IO Bool
+probeRoot home x = do
+  Right answer <- withPhysicalDomain 1 (\_, d, gate =>
+    atPhysicalHome d (physicalHome d home) (close gate) OnWord (+ 1) x)
+    | Left _ => pure False
+  pure (answer == x + 1)
 
 main : IO ()
 main = do
-  rootOk <- probeRoot True
+  let n : Bits64 = cast (length !(getArgs))
+  primary <- probeRoot FZ (9 + n)
+  worker <- probeRoot (FS FZ) (0x9000000000000000 + n)
   let logical = withShards 3 $ \_, dom, gate =>
         let ticket # g1 = admit gate
             svcs = start dom ticket (\_, s => the Bits64 (cast (finToNat (ordinal s)) * 10))
@@ -69,4 +85,5 @@ main = do
             c3 = foldl (\acc, v => acc * 100 + v) 0 (cap3 2 3 5 [1, 2] [3])
             c4 = cap4 2 3 5 7 [1, 2, 3]
         in settle g7 (the (List Bits64) [r1, code wb, code wa, index (FS FZ) fs, index (FS (FS (FS FZ))) fs, err, c3, c4])
-  printLn (logical ++ [if budgetPolicyOk then 1 else 0, rootOk])
+  printLn (logical ++ [if budgetPolicyOk then 1 else 0, if orderedPieces then 1 else 0,
+                       if primary && worker then 1 else 0])

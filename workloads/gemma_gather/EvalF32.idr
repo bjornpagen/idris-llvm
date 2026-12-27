@@ -1,12 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Exact IEEE-754 binary32 (`Bits32`) + UOp checked-array evaluator over
-||| `UOp.Arena.FnGraph`, delegating all integer/bitwise ALU and cast semantics
-||| directly to `UOp.Eval.evalAlu` and `UOp.Eval.evalCast`.
-|||
-||| Used by `LowerUirm` to verify the exact `.uirm`-lowered FP32 kernels
-||| (including exact `-0.0f` vs `+0.0f` sign bits, all 16 E2M1 codes, and
-||| fused == unfused equivalence) before native LLVM and live Metal execution.
+||| Strict binary32 oracle for the packed dot. Integer arithmetic shares
+||| UOp.Value's primitive semantics. Memory misses and effects fail closed.
 module EvalF32
 
 import Data.Bits
@@ -16,10 +11,10 @@ import Data.SortedMap as SM
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.GpuCommon
-import UOp.Eval
 import UOp.Op
 import UOp.Typed
 import UOp.Types
+import UOp.Value
 
 %default total
 
@@ -211,7 +206,7 @@ f32AddBits a b =
                hiAligned = hiS * pow2I sh
            in combineAligned hiN hiAligned loN loS loE
 
--- 2. Structured UOp FP32 Kernel Interpreter (Delegates Int/Bitwise to `UOp.Eval`)
+-- 2. Structured FP32 kernel interpreter
 
 public export
 data F32Val
@@ -261,42 +256,36 @@ readF32Array aid len m =
     go _ Z _ = []
     go i (S k) mp = fromMaybe 0 (SM.lookup i mp) :: go (i + 1) k mp
 
-toCoreVal : F32Val -> Maybe Val
-toCoreVal FVUnit = Just VUnit
-toCoreVal (FVBool b) = Just (VBool b)
-toCoreVal (FVBits w s n) = Just (VBits w s n)
-toCoreVal _ = Nothing
+integerArg : F32Val -> Maybe ConstVal
+integerArg (FVBool x) = Just (CBool x)
+integerArg (FVBits w s n) = Just (CBits w s n)
+integerArg _ = Nothing
 
-fromCoreVal : Val -> Either String F32Val
-fromCoreVal VUnit = Right FVUnit
-fromCoreVal (VBool b) = Right (FVBool b)
-fromCoreVal (VBits w s n) = Right (FVBits w s n)
-fromCoreVal v = Left ("unexpected UOp.Eval val: " ++ show v)
+fromConst : ConstVal -> Either String F32Val
+fromConst CUnit = Right FVUnit
+fromConst (CBool b) = Right (FVBool b)
+fromConst (CBits w s n) = Right (FVBits w s (maskBits w n))
+fromConst (CF64 bits) = Right (FVF32 (f64BitsToF32Bits bits))
+fromConst _ = Left "unsupported literal"
 
-evalAluF32 : AluOp -> List F32Val -> Either String F32Val
-evalAluF32 AluFAdd [FVF32 a, FVF32 b] = Right (FVF32 (f32AddBits a b))
-evalAluF32 AluFSub [FVF32 a, FVF32 b] = Right (FVF32 (f32AddBits a (f32NegBits b)))
-evalAluF32 AluFMul [FVF32 a, FVF32 b] = Right (FVF32 (f32MulBits a b))
-evalAluF32 AluFNeg [FVF32 a]          = Right (FVF32 (f32NegBits a))
-evalAluF32 AluFma  [FVF32 a, FVF32 b, FVF32 c] = Right (FVF32 (f32AddBits (f32MulBits a b) c))
-evalAluF32 aop vs =
-  case traverse toCoreVal vs of
-    Just cvs =>
-      case UOp.Eval.evalAlu aop cvs of
-        Left f  => Left ("UOp.Eval.evalAlu fault: " ++ show f)
-        Right r => fromCoreVal r
-    Nothing => Left ("evalAluF32 unsupported operand types for " ++ aluOpName aop)
+evalAluF32 : AluOp -> Ty -> List F32Val -> Either String F32Val
+evalAluF32 AluFAdd _ [FVF32 a, FVF32 b] = Right (FVF32 (f32AddBits a b))
+evalAluF32 AluFSub _ [FVF32 a, FVF32 b] = Right (FVF32 (f32AddBits a (f32NegBits b)))
+evalAluF32 AluFMul _ [FVF32 a, FVF32 b] = Right (FVF32 (f32MulBits a b))
+evalAluF32 AluFNeg _ [FVF32 a]          = Right (FVF32 (f32NegBits a))
+evalAluF32 op t vs =
+  case traverse integerArg vs >>= foldAlu op t of
+    Just c => fromConst c
+    Nothing => Left ("unsupported ALU " ++ aluOpName op)
 
 evalCastF32 : CastOp -> Ty -> F32Val -> Either String F32Val
 evalCastF32 CastBitcast TF32 (FVBits W32 _ n) = Right (FVF32 (cast (maskBits W32 n)))
 evalCastF32 CastUIToFP  TF32 (FVBits W32 _ n) = Right (FVF32 (u32ToF32Bits (cast (maskBits W32 n))))
+evalCastF32 CastNumNarrow TF32 x@(FVF32 _) = Right x
 evalCastF32 cop ty v =
-  case toCoreVal v of
-    Just cv =>
-      case UOp.Eval.evalCast cop ty cv of
-        Left f  => Left ("UOp.Eval.evalCast fault: " ++ show f)
-        Right r => fromCoreVal r
-    Nothing => Left ("evalCastF32 unsupported cast " ++ show cop)
+  case integerArg v >>= foldCast cop ty of
+    Just c => fromConst c
+    Nothing => Left "unsupported integer conversion"
 
 record EvalCtx where
   constructor MkEvalCtx
@@ -324,23 +313,12 @@ demandVal ctx (S fuel) uid env =
       Right (vx :: vxs, e2)
 
     evalPureNode : UOpNode -> List F32Val -> Either String F32Val
-    evalPureNode nd svals = case nd.op of
-      OpConst => case nd.arg of
-        ArgConst CUnit          => Right FVUnit
-        ArgConst (CBool b)      => Right (FVBool b)
-        ArgConst (CBits w s n)  => Right (FVBits w s (maskBits w n))
-        ArgConst (CF64 bits)    => Right (FVF32 (f64BitsToF32Bits bits))
-        _                       => Left "unsupported const in EvalF32"
-      OpAlu   => case nd.arg of
-        ArgAlu aop => evalAluF32 aop svals
-        _          => Left "malformed alu"
-      OpCast  => case (nd.arg, svals) of
-        (ArgCast cop, [v0]) => evalCastF32 cop nd.ty v0
-        _                   => Left "malformed cast"
-      OpWhere => case svals of
-        [FVBool c, vt, vf] => Right (if c then vt else vf)
-        _                  => Left "malformed where"
-      _ => Left ("non-pure node demanded in EvalF32: " ++ opName nd.op ++ " v" ++ show nd.nodeId)
+    evalPureNode nd vs = case (nd.instr, vs) of
+      (InstConst x, []) => fromConst x
+      (InstAlu op, _) => evalAluF32 op nd.ty vs
+      (InstCast cop, [v]) => evalCastF32 cop nd.ty v
+      (InstWhere, [FVBool c, t, f]) => Right (if c then t else f)
+      _ => Left ("non-pure or malformed node v" ++ show nd.nodeId)
 
 mutual
   execRangeLoop : EvalCtx -> Nat -> RegionId -> Integer -> Nat -> SM.SortedMap UOpId F32Val -> F32Mem -> Either String F32Mem
@@ -363,6 +341,7 @@ mutual
     (stepV, mem1) <- execRegion ctx fuel bodyR env1 mem
     acc1 <- case (ac, acc, stepV) of
               (AcAdd, FVF32 a, FVF32 b) => Right (FVF32 (f32AddBits a b))
+              (AcMax, FVBits W32 Unsigned a, FVBits W32 Unsigned b) => Right (FVBits W32 Unsigned (max a b))
               _ => Left "unsupported reduce combine in EvalF32"
     execReduceLoop ctx fuel bodyR ac (iv + 1) rem acc1 env mem1
 
@@ -370,7 +349,7 @@ mutual
   execStmts _ _ [] env mem = Right (env, mem)
   execStmts ctx fuel (sid :: rest) env mem =
     case SM.lookup sid ctx.nodeMap of
-      Nothing => execStmts ctx fuel rest env mem
+      Nothing => Left ("missing statement v" ++ show sid)
       Just nd => case nd.op of
         OpLoad => case nd.src of
           [bId, iId] => do
@@ -380,14 +359,14 @@ mutual
               (FVArr aid, FVBits _ s rawI) =>
                 let idx = interpBits W64 s rawI
                 in case nd.ty of
-                     TInt W32 Unsigned =>
-                       let mp = fromMaybe SM.empty (SM.lookup aid mem.u32Arrs)
-                           v  = fromMaybe 0 (SM.lookup idx mp)
-                       in execStmts ctx fuel rest (SM.insert sid (FVBits W32 Unsigned (cast v)) env2) mem
-                     TF32 =>
-                       let mp = fromMaybe SM.empty (SM.lookup aid mem.f32Arrs)
-                           v  = fromMaybe 0 (SM.lookup idx mp)
-                       in execStmts ctx fuel rest (SM.insert sid (FVF32 v) env2) mem
+                     TInt W32 sign => do
+                       Just v <- pure (SM.lookup aid mem.u32Arrs >>= SM.lookup idx)
+                         | _ => Left "missing i32 input"
+                       execStmts ctx fuel rest (SM.insert sid (FVBits W32 sign (cast v)) env2) mem
+                     TF32 => do
+                       Just v <- pure (SM.lookup aid mem.f32Arrs >>= SM.lookup idx)
+                         | _ => Left "missing f32 input"
+                       execStmts ctx fuel rest (SM.insert sid (FVF32 v) env2) mem
                      _ => Left "unsupported OpLoad elem ty in EvalF32"
               _ => Left "OpLoad invalid operands in EvalF32"
           _ => Left "OpLoad arity"
@@ -410,8 +389,8 @@ mutual
                 in execStmts ctx fuel rest (SM.insert sid FVUnit env3) mem1
               _ => Left "OpStore invalid operands in EvalF32"
           _ => Left "OpStore arity"
-        OpRange => case (nd.src, nd.arg) of
-          (extId :: _, ArgRange _ bodyR) => do
+        OpRange => case (nd.src, nd.instr) of
+          (extId :: _, InstRange _ bodyR) => do
             let df = S (length (SM.toList ctx.nodeMap))
             (ev, env1) <- demandVal ctx df extId env
             case ev of
@@ -423,8 +402,8 @@ mutual
                   execStmts ctx fuel rest (SM.insert sid FVUnit env1) mem1
               _ => Left "OpRange extent not int"
           _ => Left "OpRange malformed"
-        OpReduce => case (nd.src, nd.arg) of
-          (extId :: initId :: _, ArgReduce ac bodyR) => do
+        OpReduce => case (nd.src, nd.instr) of
+          (extId :: initId :: _, InstReduce step _ bodyR) => do
             let df = S (length (SM.toList ctx.nodeMap))
             (ev, env1) <- demandVal ctx df extId env
             (iv, env2) <- demandVal ctx df initId env1
@@ -433,7 +412,7 @@ mutual
                 let cnt = interpBits w s rawE
                     cntN : Nat = if cnt <= 0 then 0 else cast cnt
                 in do
-                  (res, mem1) <- execReduceLoop ctx fuel bodyR ac 0 cntN iv env2 mem
+                  (res, mem1) <- execReduceLoop ctx fuel bodyR step.operation 0 cntN iv env2 mem
                   execStmts ctx fuel rest (SM.insert sid res env2) mem1
               _ => Left "OpReduce extent not int"
           _ => Left "OpReduce malformed"
@@ -458,7 +437,7 @@ mutual
         [] => Right (FVUnit, mem1)
       _ => Left ("unsupported terminator in EvalF32: " ++ opName term.op)
 
-||| Execute a structured FP32 `FnGraph` directly from `gemma_gather.uirm`.
+||| Interpret the graph before device-specific selection.
 public export
 runFnF32 : FnGraph -> List F32Val -> F32Mem -> Either String (F32Val, F32Mem)
 runFnF32 fg args mem = do
@@ -466,5 +445,6 @@ runFnF32 fg args mem = do
       rMap = foldl (\m, r => SM.insert r.rgnId r m) SM.empty fg.regions
       ctx  = MkEvalCtx nMap rMap
   rr <- maybe (Left "missing root region") Right (SM.lookup fg.root rMap)
+  unless (length rr.params == length args) (Left "wrong argument count")
   let env0 = foldl (\e, (p, v) => SM.insert p v e) SM.empty (zip rr.params args)
   execRegion ctx 64 fg.root env0 mem

@@ -18,11 +18,38 @@ case "$1" in
   removed-mapchunks) set -- 'Undefined name mapChunks' 'List Nat' 'bad = mapChunks 255 S [1, 2, 3]' ;;
   removed-sharded-at) set -- 'Undefined name Concurrent.Sharded.at' Bits64 'bad = Concurrent.Sharded.at 0 (+ 1) 10' ;;
   cross-domain-home) set -- 'Mismatch between: r2 and r1' \
-    '{0 r1, r2 : Type} -> PhysicalDomain r1 2 -> PhysicalHome r2 2 0 -> Either PhysicalRefusal Nat' \
-    'bad d h = atPhysicalHome d h S 0' ;;
+    'PhysicalDomain r1 2 -> PhysicalHome r2 2 0 -> (1 g : Gate r1 Open Z []) -> Addressed r1 2 Bits64' \
+    'bad d h g = atPhysicalHome d h (close g) OnWord id 0' ;;
   escape-physical-domain) set -- 'Mismatch between' \
     'IO (Either PhysicalRefusal (PhysicalDomain () 2))' \
     'bad = withPhysicalDomain 1 (\_, d, g => settle (close g) d)' ;;
+  cross-domain-gate) set -- 'Mismatch between: r2 and r1' \
+    'PhysicalDomain r1 2 -> (1 g : Gate r2 Open Z []) -> Addressed r1 2 Bits64' \
+    'bad d g = atPhysicalHome d (physicalHome d FZ) (close g) OnWord id 0' ;;
+  outstanding-ticket) set -- 'Mismatch between: [0] and []' \
+    'PhysicalDomain r 1 -> (1 g : Gate r Closed 1 [0]) -> Addressed r 1 Bits64' \
+    'bad d g = atPhysicalHome d (physicalHome d FZ) g OnWord id 0' ;;
+  open-gate) set -- 'Mismatch between: Open and Closed' 'IO (Either PhysicalRefusal Bits64)' \
+    'bad = withPhysicalDomain 0 (\_, d, g => atPhysicalHome d (physicalHome d FZ) g OnWord id 0)' ;;
+  forge-dispatch) set -- 'Concurrent.Shard.Dispatch is private' \
+    '(1 g : Gate r Closed 0 []) -> Addressed r 1 Bits64' 'bad g = Dispatch g FZ OnWord id 0' ;;
+  copy-request) set -- '2 uses of linear name job' \
+    '((1 a, b : Addressed r 1 Bits64) -> Bits64) -> (1 job : Addressed r 1 Bits64) -> Bits64' \
+    'bad both job = both job job' ;;
+  drop-request) set -- '0 uses of linear name job' '(1 job : Addressed r 1 Bits64) -> Bits64' \
+    'bad job = 0' ;;
+  escape-request) set -- 'Mismatch between' 'IO (Either PhysicalRefusal (() -> Addressed () 1 Bits64))' \
+    'bad = withPhysicalDomain 0 (\_, d, g => \_ => atPhysicalHome d (physicalHome d FZ) (close g) OnWord id 0)' ;;
+  replay-hidden) set -- 'job is not accessible' \
+    '(1 job : Addressed r 1 Bits64) -> (Addressed r 1 Bits64, Addressed r 1 Bits64)' \
+    'bad job = twice (\_ => job)' 'twice : (() -> a) -> (a,a)
+twice f = (f (), f ())' ;;
+  heap-reply) set -- 'Mismatch between: Bits64 and List Bits64' 'IO (Either PhysicalRefusal (List Bits64))' \
+    'bad = withPhysicalDomain 0 (\_, d, g => atPhysicalHome d (physicalHome d FZ) (close g) OnWord (\x => [x]) 1)' ;;
+  effectful-leaf) set -- 'Mismatch between: IO Bits64 and Bits64' 'IO (Either PhysicalRefusal Bits64)' \
+    'bad = withPhysicalDomain 0 (\_, d, g => atPhysicalHome d (physicalHome d FZ) (close g) OnWord (\x => the (IO Bits64) (pure x)) 1)' ;;
+  wrong-slot) set -- 'Mismatch between: Bits64 and Bits32' 'IO (Either PhysicalRefusal Double)' \
+    'bad = withPhysicalDomain 0 (\_, d, g => atPhysicalHome d (physicalHome d FZ) (close g) OnPacked cast (the Bits64 9))' ;;
   forge-process-budget) set -- 'Concurrent.Process.AdmittedBudget is private' 'ProcessBudget' \
     'bad = AdmittedBudget 3' ;;
   removed-discover-grant) set -- 'Undefined name discoverGrant' 'IO (Either String ProcessBudget)' \

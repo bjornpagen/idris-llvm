@@ -7,5 +7,16 @@ removed-mapchunks
 removed-sharded-at
 cross-domain-home
 escape-physical-domain
+cross-domain-gate
+outstanding-ticket
+open-gate
+forge-dispatch
+copy-request
+drop-request
+escape-request
+replay-hidden
+heap-reply
+effectful-leaf
+wrong-slot
 forge-process-budget
 removed-discover-grant
