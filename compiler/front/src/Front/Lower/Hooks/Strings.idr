@@ -335,19 +335,19 @@ ensureUnionFinFn : FC -> SumInfo -> LowerM FnInfo
 ensureUnionFinFn fc sinfo = do
   let loc = fcToLoc fc
   st <- get LSt
-  bindL (traverseArms loc (sumInfosMap st.sumReg) (numbers sinfo)) $ \armSpecs =>
+  bindL (traverseArms loc st.sumReg (numbers sinfo)) $ \armSpecs =>
     ensureRecipeFn ("__idr_union_fin[" ++ show sinfo.sumId ++ "@" ++ show loc ++ "]") "union_fin"
       [(TSum sinfo.sumId, Owned)] TBig (RUnionFin loc armSpecs)
   where
-    traverseArms : Loc -> IntMap SumInfo -> List CtorInfo -> Core (Either FrontErr (List (CtorInfo, UnionArmRecipe)))
+    traverseArms : {0 w : CheckedWorld} -> Loc -> SumRegistry w -> List CtorInfo -> Core (Either FrontErr (List (CtorInfo, UnionArmRecipe)))
     traverseArms _ _ [] = ok []
-    traverseArms loc sums (ci :: rest) =
+    traverseArms loc reg (ci :: rest) =
       let withArm : UnionArmRecipe -> Core (Either FrontErr (List (CtorInfo, UnionArmRecipe)))
-          withArm arm = bindL (traverseArms loc sums rest) $ \more => ok ((ci, arm) :: more)
+          withArm arm = bindL (traverseArms loc reg rest) $ \more => ok ((ci, arm) :: more)
       in case ci.fieldTys of
         [] => withArm UArmZero
         [TBig] => withArm UArmBig
-        [TSum sid] => case lookup (cast sid) sums of
+        [TSum sid] => case lookupSumInfoReg sid reg of
           Nothing => failE (refuseAt RefType loc ("missing child sum#" ++ show sid ++ " in union_fin") "register child sum")
           Just child => bindL (ensureUnionFinFn fc child) (\childFn => withArm (UArmChild childFn))
         [ty] => withArm (UArmFin ty)

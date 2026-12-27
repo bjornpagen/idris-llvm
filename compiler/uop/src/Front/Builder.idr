@@ -198,15 +198,36 @@ closureSignatures tbl = collect 0 (IntMap.values tbl.closSigs) []
 ||| to `Front.Builder`; all nominal, union, and poly constructors are issued solely
 ||| by `SumRegistry` operations.
 export
-record CtorInfo where
-  constructor MkCtorInfo
-  ctorSum      : Nat
-  ctorName     : Name
-  ctorId       : Nat
-  arity        : Nat
-  erasedPos    : List Bool
-  fieldTys     : List Ty
-  isImpossible : Bool
+data CtorInfo : Type where
+  MkCtorInfo : Nat -> Name -> Nat -> Nat -> List Bool -> List Ty -> Bool -> CtorInfo
+
+export
+(.ctorSum) : CtorInfo -> Nat
+(.ctorSum) (MkCtorInfo s _ _ _ _ _ _) = s
+
+export
+(.ctorName) : CtorInfo -> Name
+(.ctorName) (MkCtorInfo _ n _ _ _ _ _) = n
+
+export
+(.ctorId) : CtorInfo -> Nat
+(.ctorId) (MkCtorInfo _ _ i _ _ _ _) = i
+
+export
+(.arity) : CtorInfo -> Nat
+(.arity) (MkCtorInfo _ _ _ a _ _ _) = a
+
+export
+(.erasedPos) : CtorInfo -> List Bool
+(.erasedPos) (MkCtorInfo _ _ _ _ e _ _) = e
+
+export
+(.fieldTys) : CtorInfo -> List Ty
+(.fieldTys) (MkCtorInfo _ _ _ _ _ f _) = f
+
+export
+(.isImpossible) : CtorInfo -> Bool
+(.isImpossible) (MkCtorInfo _ _ _ _ _ _ imp) = imp
 
 public export
 record FnInfo where
@@ -371,6 +392,305 @@ data Crossing : (0 w : CheckedWorld) -> (0 gd : GlobalDef) -> (0 args : List (Te
 export
 isLocalIdx : Nat -> Term vs -> Bool
 isLocalIdx want tm = case stripWrap tm of Local _ _ i _ => i == want; _ => False
+
+public export
+data ElimStepKind = OneLayerCase | InductiveStrict | InductiveDelayed
+
+public export
+data RepReject
+  = RejNotOwnerScoped Name
+  | RejUntrustedFamily Name
+  | RejBadCtorTag Name Int Int
+  | RejRetainedIndex Name
+  | RejBadCtorTelescope Name
+  | RejOwnershipMismatch Name
+  | RejNonErasedMotive Name
+  | RejBadElimBody Name
+  | RejStrictnessMismatch Name
+  | RejNonDescendingRec Name
+  | RejAmbiguousRealization Name Name
+  | RejMissingCarrier Name
+  | RejPartialFamily Name Nat
+
+public export
+Show RepReject where
+  show (RejNotOwnerScoped n) = "family " ++ show n ++ " lacks a module-owned declaration"
+  show (RejUntrustedFamily n) = "declaration " ++ show n ++ " failed transitive totality/positivity audit"
+  show (RejBadCtorTag n got exp) = "constructor " ++ show n ++ " has tag " ++ show got ++ ", required " ++ show exp
+  show (RejRetainedIndex n) = "constructor " ++ show n ++ " retains runtime Nat index"
+  show (RejBadCtorTelescope n) = "constructor " ++ show n ++ " requires runtime head then tail"
+  show (RejOwnershipMismatch n) = show n ++ " requires an unrestricted runtime operand for the carrier"
+  show (RejNonErasedMotive n) = "eliminator " ++ show n ++ " does not erase its motive"
+  show (RejBadElimBody n) = "eliminator " ++ show n ++ " must match the family directly and implement its base and step methods"
+  show (RejStrictnessMismatch n) = "eliminator " ++ show n ++ " delays its self-call where its step does not, or the reverse"
+  show (RejNonDescendingRec n) = "eliminator " ++ show n ++ " fails strict structural descent"
+  show (RejAmbiguousRealization a b) = "ambiguous sequence realizations: " ++ show a ++ " and " ++ show b
+  show (RejMissingCarrier n) = "verified List carrier unavailable for " ++ show n
+  show (RejPartialFamily n got) = "sequence family " ++ show n ++ " requires exact saturation (2 args), got " ++ show got
+
+seqListN : Name
+seqListN = NS basicsNS (knownUN KList)
+
+export
+isSeqTypeTerm : Term vs -> Bool
+isSeqTypeTerm tm = case stripWrap tm of TType _ _ => True; _ => False
+
+export
+isSeqNatTy : Term vs -> Bool
+isSeqNatTy tm = case unwindApp (stripWrap tm) of
+  (Ref _ (TyCon _) tn, []) => classifyTyConName tn == Just STNat
+  _ => False
+
+isSeqZeroTerm : Term vs -> Bool
+isSeqZeroTerm tm = case stripWrap tm of
+  Ref _ (DataCon 0 0) zn => classifyDataCon zn == Just DCZ
+  PrimVal _ (BI 0) => True
+  _ => False
+
+export
+isSeqLocalPos : Nat -> Nat -> Term vs -> Bool
+isSeqLocalPos depth targetPos tm = targetPos < depth && isLocalIdx (minus depth (S targetPos)) tm
+
+isSeqSuccOf : Nat -> Nat -> Term vs -> Bool
+isSeqSuccOf depth targetPos tm = case unwindApp (stripWrap tm) of
+  (Ref _ (DataCon 1 1) sn, [arg]) => classifyDataCon sn == Just DCS && isSeqLocalPos depth targetPos arg
+  _ => False
+
+isEtaLocalIdxSeq : Nat -> Term vs -> Bool
+isEtaLocalIdxSeq want = peel 0
+  where
+    checkArgs : {0 ws : Scope} -> Nat -> List (Term ws) -> Bool
+    checkArgs Z     []        = True
+    checkArgs (S k) (a :: as) = isLocalIdx k a && checkArgs k as
+    checkArgs _     _         = False
+
+    peel : {0 ws : Scope} -> Nat -> Term ws -> Bool
+    peel d (As _ _ _ p)           = peel d p
+    peel d (Bind _ _ (Lam {}) sc) = peel (S d) sc
+    peel d tm = let (h, args) = unwindApp tm in isLocalIdx (want + d) h && checkArgs d args
+
+export
+isSeqFamilyApp : Name -> Nat -> Nat -> Nat -> Term vs -> Bool
+isSeqFamilyApp fam depth aPos idxPos tm = case unwindApp (stripWrap tm) of
+  (Ref _ (TyCon _) tn, [argA, argN]) => tn == fam && isSeqLocalPos depth aPos argA && isSeqLocalPos depth idxPos argN
+  _ => False
+
+export
+isSeqUnaryTyApp : Name -> Nat -> Nat -> Term vs -> Bool
+isSeqUnaryTyApp tyCon depth aPos tm = case unwindApp (stripWrap tm) of
+  (Ref _ (TyCon _) tn, [argA]) => tn == tyCon && isSeqLocalPos depth aPos argA
+  _ => False
+
+export
+isSeqMotiveApp : Nat -> Nat -> (Term vs -> Bool) -> (Term vs -> Bool) -> Term vs -> Bool
+isSeqMotiveApp depth pPos checkK checkX tm = case unwindApp (stripWrap tm) of
+  (h, [argK, argX]) => isSeqLocalPos depth pPos h && checkK argK && checkX argX
+  _ => False
+
+export
+isSeqMotiveType : Bool -> Name -> Nat -> Nat -> Term vs -> Bool
+isSeqMotiveType reqErasedK fam depth aPos (Bind _ _ (Pi _ rigK _ domK) (Bind _ _ (Pi _ _ _ domX) ret)) =
+  (not reqErasedK || isErased rigK) && isSeqNatTy domK && isSeqFamilyApp fam (S depth) aPos depth domX && isSeqTypeTerm ret
+isSeqMotiveType _ _ _ _ _ = False
+
+seqEmptyCase : Name -> ClosedTerm -> Bool
+seqEmptyCase f (Bind _ _ (Pi _ q _ a) t) = case unwindApp (stripWrap t) of
+  (Ref _ (TyCon _) n, [x, z]) => isErased q && isSeqTypeTerm a && n == f && isSeqLocalPos 1 0 x && isSeqZeroTerm z
+  _ => False
+seqEmptyCase _ _ = False
+
+seqStepCase : Name -> Name -> NatSet -> ClosedTerm -> Maybe (Either RepReject (ConsShape 4))
+seqStepCase f n erased = go 0 Nothing Nothing Nothing Nothing Nothing
+  where
+    go : {0 vs : Scope} -> Nat -> Maybe Nat -> Maybe Nat -> Maybe Nat -> Maybe Nat ->
+         Maybe RepReject -> Term vs -> Maybe (Either RepReject (ConsShape 4))
+    go d a k h t err (Bind _ _ (Pi _ q _ dom) sc) =
+      let next = go (S d)
+          field = if isLinear q then Just (RejOwnershipMismatch n) else err in
+      if isSeqTypeTerm dom && isErased q && isNothing a then next (Just d) k h t err sc
+      else if isSeqNatTy dom && isNothing k then next a (Just d) h t (if isErased q then err else Just (RejRetainedIndex n)) sc
+      else do
+        i <- a
+        guard (not (isErased q))
+        if isSeqLocalPos d i dom && isNothing h then next a k (Just d) t field sc
+          else if isNothing t && maybe False (\j => isSeqFamilyApp f d i j dom) k then next a k h (Just d) field sc
+          else Nothing
+    go 4 (Just i) (Just j) (Just h) (Just t) err ret = do
+      (Ref _ (TyCon _) fam, [x, s]) <- pure (unwindApp (stripWrap ret)) | _ => Nothing
+      guard (fam == f && isSeqLocalPos 4 i x && isSeqSuccOf 4 j s)
+      Just $ case err of
+        Just e => Left e
+        Nothing => if NatSet.elem h erased || NatSet.elem t erased then Left (RejBadCtorTelescope n)
+          else case (i, j, h, t) of
+            (1, 0, 2, 3) => Right (MkConsShape n BeforeType)
+            (0, 1, 2, 3) => Right (MkConsShape n BeforeHead)
+            (0, 2, 1, 3) => Right (MkConsShape n BeforeTail)
+            _ => Left (RejBadCtorTelescope n)
+    go _ _ _ _ _ _ _ = Nothing
+
+record SeqElimSig where
+  constructor MkSeqElimSig
+  elimName : Name
+  totalArgs, pPos, zPos, sPos, scrutPos : Nat
+  stepMethod : (Nat, ElimStepKind)
+
+seqClassifyConsMethod : Name -> ConsShape 4 -> Nat -> Nat -> Nat -> Term vs -> Maybe (Nat, ElimStepKind)
+seqClassifyConsMethod fam consCon depth aPos pPos = go depth Nothing Nothing Nothing Nothing
+  where
+    isPCons : Nat -> Nat -> Nat -> Nat -> Term ws -> Bool
+    isPCons d kP xP xsP = isSeqMotiveApp d pPos (isSeqSuccOf d kP) $ \c => case unwindApp (stripWrap c) of
+      (Ref _ (DataCon 1 4) cn, args) =>
+        cn == consCon.ctorName && maybe False (\(h, t) => isSeqLocalPos d xP h && isSeqLocalPos d xsP t) (fields consCon.order args)
+      _ => False
+
+    go : {0 ws : Scope} -> Nat -> Maybe Nat -> Maybe Nat -> Maybe Nat -> Maybe ElimStepKind ->
+         Term ws -> Maybe (Nat, ElimStepKind)
+    go d k h t ih (Bind _ _ (Pi _ r _ dom) sc) =
+      if isErased r then if isNothing k && isSeqNatTy dom then go (S d) (Just d) h t ih sc else Nothing
+      else if isNothing h && isSeqLocalPos d aPos dom then go (S d) k (Just d) t ih sc
+      else do
+        i <- k
+        if isNothing t && isSeqFamilyApp fam d aPos i dom then go (S d) k h (Just d) ih sc else do
+          j <- t
+          let (kind, ty) = case stripWrap dom of TDelayed _ _ x => (InductiveDelayed, x); _ => (InductiveStrict, dom)
+          guard (isNothing ih && isSeqMotiveApp d pPos (isSeqLocalPos d i) (isSeqLocalPos d j) ty)
+          go (S d) k h t (Just kind) sc
+    go d (Just k) (Just h) (Just t) ih ret =
+      toMaybe (isPCons d k h t ret) (minus h depth, fromMaybe OneLayerCase ih)
+    go _ _ _ _ _ _ = Nothing
+
+seqClassifyElimTelescope : Name -> Name -> ConsShape 4 -> Name -> ClosedTerm -> Either RepReject SeqElimSig
+seqClassifyElimTelescope fam nilCon consCon fnName ty =
+  fromMaybe (Left (RejBadElimBody fnName)) (go 0 Nothing Nothing Nothing Nothing Nothing Nothing ty)
+  where
+    isNilApp : Nat -> Nat -> Term vs -> Bool
+    isNilApp d aPos t = case unwindApp (stripWrap t) of
+      (Ref _ (DataCon 0 1) cn, [argA]) => cn == nilCon && isSeqLocalPos d aPos argA
+      _ => False
+
+    go : {0 vs : Scope} -> Nat -> Maybe Nat -> Maybe Nat -> Maybe (Nat, Bool) ->
+         Maybe Nat -> Maybe (Nat, (Nat, ElimStepKind)) -> Maybe Nat -> Term vs -> Maybe (Either RepReject SeqElimSig)
+    go d mA mN mP mZ mS mX (Bind _ _ (Pi _ rig _ dom) sc) =
+      if isErased rig && isSeqTypeTerm dom && isNothing mA then go (S d) (Just d) mN mP mZ mS mX sc
+      else if isErased rig && isSeqNatTy dom && isNothing mN then go (S d) mA (Just d) mP mZ mS mX sc
+      else do
+        a <- mA
+        let next = go (S d) mA mN
+        if isNothing mP && isSeqMotiveType True fam d a dom then next (Just (d, isErased rig)) mZ mS mX sc else do
+          guard (not (isErased rig))
+          if isNothing mX && maybe False (\n => isSeqFamilyApp fam d a n dom) mN then next mP mZ mS (Just d) sc else do
+            (p, _) <- mP
+            if isNothing mZ && isSeqMotiveApp d p isSeqZeroTerm (isNilApp d a) dom then next mP (Just d) mS mX sc else do
+              guard (isNothing mS)
+              k <- seqClassifyConsMethod fam consCon d a p dom
+              next mP mZ (Just (d, k)) mX sc
+    go d (Just aPos) (Just nPos) (Just (pPos, pErased)) (Just zPos) (Just (sPos, kind)) (Just xPos) ret =
+      if not (isSeqMotiveApp d pPos (isSeqLocalPos d nPos) (isSeqLocalPos d xPos) ret) then Nothing
+      else if not pErased then Just (Left (RejNonErasedMotive fnName))
+      else Just (Right (MkSeqElimSig fnName d pPos zPos sPos xPos kind))
+    go _ _ _ _ _ _ _ _ = Nothing
+
+seqVerifyElimBody : {auto c : Ref Ctxt Defs} -> Name -> ConsShape 4 -> SeqElimSig -> GlobalDef -> Core (Either RepReject ())
+seqVerifyElimBody z s sig gd = do
+  PMDef _ args body <- pure gd.definition | _ => pure (Left bad)
+  True <- pure (length args == sig.totalArgs) | False => pure (Left bad)
+  matchTwoCtorCase body sig.scrutPos z s bad
+    (\n, t => if isLocalIdx (n + sig.zPos) t then Right () else Left bad) step
+  where
+    bad : RepReject
+    bad = RejBadElimBody sig.elimName
+
+    recur : Nat -> Nat -> Term vs -> Either RepReject ()
+    recur n t tm = do
+      (Ref _ Func fn, args) <- pure (unwindApp (stripWrap tm)) | _ => Left bad
+      True <- pure (fn == sig.elimName && length args == sig.totalArgs) | False => Left bad
+      True <- pure (maybe False (isLocalIdx t) (getAt sig.scrutPos args)) | False => Left (RejNonDescendingRec fn)
+      if all (\i => maybe False (isEtaLocalIdxSeq (n + i)) (getAt i args)) [sig.pPos, sig.zPos, sig.sPos]
+        then Right () else Left bad
+
+    step : {0 vs : Scope} -> Nat -> Nat -> Nat -> Term vs -> Either RepReject ()
+    step n h t tm = do
+      let (f, args) = unwindApp (stripWrap tm)
+          (slot, kind) = sig.stepMethod
+      (before, x :: after) <- pure (splitAt slot args) | _ => Left bad
+      _ :: xs :: rest <- pure (before ++ after) | _ => Left bad
+      True <- pure (isLocalIdx (n + sig.sPos) f && isLocalIdx h x && isLocalIdx t xs) | False => Left bad
+      case (kind, map stripWrap rest) of
+        (OneLayerCase, []) => Right ()
+        (InductiveDelayed, [TDelay _ _ _ ih]) => recur n t ih
+        (InductiveStrict, [TDelay {}]) => Left (RejStrictnessMismatch sig.elimName)
+        (InductiveStrict, [ih]) => recur n t ih
+        (InductiveDelayed, [_]) => Left (RejStrictnessMismatch sig.elimName)
+        _ => Left bad
+
+verifySeqListCarrier : Name -> GlobalDef -> GlobalDef -> GlobalDef -> Name -> Name -> Either RepReject CarrierInfo
+verifySeqListCarrier fam lgd lnilGd lconsGd full0 full1 = do
+  let bad : Either RepReject CarrierInfo = Left (RejMissingCarrier fam)
+  TCon 1 _ _ fl [] (Just [c0, c1]) _ <- pure lgd.definition | _ => bad
+  False <- pure fl.external | True => bad
+  DCon 0 1 _ <- pure lnilGd.definition | _ => bad
+  DCon 1 3 _ <- pure lconsGd.definition | _ => bad
+  Bind _ _ (Pi _ q _ dom) end <- pure lnilGd.type | _ => bad
+  Bind _ _ (Pi _ rA _ dA) (Bind _ _ (Pi _ rH _ dH) (Bind _ _ (Pi _ rT _ dT) ret)) <- pure lconsGd.type | _ => bad
+  let owned : Nat -> RigCount -> Bool = \i, r => not (isErased r || isLinear r || NatSet.elem i lconsGd.eraseArgs)
+  if (full0 == c0 && full1 == c1)
+     && isErased q && isSeqTypeTerm dom && isSeqUnaryTyApp seqListN 1 0 end
+     && isErased rA && isSeqTypeTerm dA
+     && owned 1 rH && isSeqLocalPos 1 0 dH
+     && owned 2 rT && isSeqUnaryTyApp seqListN 2 0 dT
+     && isSeqUnaryTyApp seqListN 3 0 ret
+    then Right (MkCarrierInfo full0 (MkConsShape full1 ListOrder))
+    else bad
+
+||| Sealed sequence-to-List representation certificate tied to a checked world
+||| and family name. Constructor is private: issued solely by `sealSequenceRep`.
+export
+data CertifiedSequence : (0 w : CheckedWorld) -> (0 fam : Name) -> Type where
+  MkCertifiedSequence : (layout : SequenceLayout) -> CertifiedSequence w fam
+
+export
+certifiedLayout : CertifiedSequence w fam -> SequenceLayout
+certifiedLayout (MkCertifiedSequence l) = l
+
+||| Sole issuer of `CertifiedSequence`: verifies the 2-arg family TCon, both
+||| constructors, owner-scoped eliminator telescope & body, and the
+||| `Prelude.Basics.List` carrier inside the same `CheckedWorld w`.
+export
+sealSequenceRep : {auto c : Ref Ctxt Defs} ->
+                  {0 w : CheckedWorld} -> {0 fam : Name} ->
+                  (tgd : GlobalDef) -> (tdecl : Declaration w tgd) ->
+                  (0 sameFam : declarationName tdecl = fam) ->
+                  (zgd : GlobalDef) -> (zdecl : Declaration w zgd) ->
+                  (sgd : GlobalDef) -> (sdecl : Declaration w sgd) ->
+                  (egd : GlobalDef) -> (edecl : Declaration w egd) ->
+                  (elimSigTy : ClosedTerm) ->
+                  (lgd : GlobalDef) -> (ldecl : Declaration w lgd) ->
+                  (lnilGd : GlobalDef) -> (lnilDecl : Declaration w lnilGd) ->
+                  (lconsGd : GlobalDef) -> (lconsDecl : Declaration w lconsGd) ->
+                  Core (Either RepReject (Maybe (CertifiedSequence w fam)))
+sealSequenceRep tgd tdecl _ zgd zdecl sgd sdecl egd edecl elimSigTy lgd ldecl lnilGd lnilDecl lconsGd lconsDecl = do
+  let f = declarationName tdecl
+      z = declarationName zdecl
+      s = declarationName sdecl
+      n = declarationName edecl
+  TCon 2 _ _ fl [] (Just [c0, c1]) _ <- pure tgd.definition | _ => pure (Right Nothing)
+  if fl.external || f == seqListN then pure (Right Nothing) else do
+    True <- pure ((z == c0 && s == c1) || (z == c1 && s == c0)) | False => pure (Left (RejUntrustedFamily f))
+    DCon zt 1 _ <- pure zgd.definition | _ => pure (Right Nothing)
+    DCon st 4 _ <- pure sgd.definition | _ => pure (Right Nothing)
+    True <- pure (seqEmptyCase f zgd.type) | False => pure (Right Nothing)
+    Just step <- pure (seqStepCase f s sgd.eraseArgs sgd.type) | Nothing => pure (Right Nothing)
+    (PMDef {}, OwnDefinition) <- pure (egd.definition, egd.belongsTo) | _ => pure (Left (RejBadElimBody n))
+    True <- pure (producerModule edecl == producerModule tdecl) | False => pure (Left (RejNotOwnerScoped n))
+    True <- pure (declarationName ldecl == seqListN) | False => pure (Left (RejMissingCarrier f))
+    True <- pure (zt == 0) | False => pure (Left (RejBadCtorTag z zt 0))
+    True <- pure (st == 1) | False => pure (Left (RejBadCtorTag s st 1))
+    Right shape <- pure step | Left err => pure (Left err)
+    Right sig <- pure (seqClassifyElimTelescope f z shape n elimSigTy) | Left err => pure (Left err)
+    Right () <- seqVerifyElimBody z shape sig egd | Left err => pure (Left err)
+    Right carrier <- pure (verifySeqListCarrier f lgd lnilGd lconsGd (declarationName lnilDecl) (declarationName lconsDecl))
+      | Left err => pure (Left err)
+    pure (Right (Just (MkCertifiedSequence (Realization (producerKey tdecl) n z shape carrier))))
 
 export
 checkCrossing : {auto c : Ref Ctxt Defs} -> (gd : GlobalDef) -> Declaration w gd ->
@@ -3143,11 +3463,6 @@ isPiTerm (Bind _ _ (Pi {}) _) = True
 isPiTerm _ = False
 
 public export
-isTCon2 : Def -> Bool
-isTCon2 (TCon 2 _ _ fl _ (Just _) _) = not fl.external
-isTCon2 _ = False
-
-public export
 isTTypeTerm : ClosedTerm -> Bool
 isTTypeTerm (TType _ _) = True
 isTTypeTerm _ = False
@@ -3292,12 +3607,24 @@ data SumOrigin = Nominal (List ClosedTerm) | Union (List CtorInfo) | Functions C
 ||| Read-only sum metadata projected strictly from `SumRegistry`.
 ||| Constructor `MkSumInfo` is private to `Front.Builder`.
 export
-record SumInfo where
-  constructor MkSumInfo
-  sumId   : Nat
-  tyName  : Name
-  ctors   : List CtorInfo
-  origin  : SumOrigin
+data SumInfo : Type where
+  MkSumInfo : Nat -> Name -> List CtorInfo -> SumOrigin -> SumInfo
+
+export
+(.sumId) : SumInfo -> Nat
+(.sumId) (MkSumInfo s _ _ _) = s
+
+export
+(.tyName) : SumInfo -> Name
+(.tyName) (MkSumInfo _ n _ _) = n
+
+export
+(.ctors) : SumInfo -> List CtorInfo
+(.ctors) (MkSumInfo _ _ c _) = c
+
+export
+(.origin) : SumInfo -> SumOrigin
+(.origin) (MkSumInfo _ _ _ o) = o
 
 export
 (.isUnion) : SumInfo -> Bool
@@ -3444,15 +3771,12 @@ data FieldEvidence : (0 w : CheckedWorld) -> (0 reg : SumRegistry w) ->
                    FieldEvidence w reg bMap pos unwrapped fTy ->
                    FieldEvidence w reg bMap pos fDom fTy
   FieldSeqCarrier : {0 tn : Name} -> {0 args : List ClosedTerm} ->
-                    {0 seqGd : GlobalDef} -> {0 sid : Nat} -> {0 listTy : Name} ->
+                    {0 sid : Nat} -> {0 listTy : Name} ->
                     {0 elemArg, lenArg : ClosedTerm} ->
                     (0 headOk : tyConHead fDom = Just (tn, args)) ->
                     (0 listEq : listTy = NS basicsNS (knownUN KList)) ->
-                    (0 notList : (tn == listTy) = False) ->
                     (0 twoArgs : args = [elemArg, lenArg]) ->
-                    (0 seqDecl : Declaration w seqGd) ->
-                    (0 sameSeq : declarationName seqDecl = tn) ->
-                    (0 isSeqTCon : isTCon2 seqGd.definition = True) ->
+                    (0 seqRep : CertifiedSequence w tn) ->
                     (0 regOk : nominalMatches reg sid listTy [elemArg] = True) ->
                     FieldEvidence w reg bMap pos fDom (TSum sid)
 

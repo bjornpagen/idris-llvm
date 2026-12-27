@@ -433,10 +433,10 @@ public export
 coerceUnionVal : FC -> UOpId -> Ty -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
 coerceUnionVal fc uid actTy expTy b0 = do
   False <- pure (actTy == expTy) | True => ok (uid, b0)
-  sums <- sumInfosMap . (.sumReg) <$> get LSt
-  case unionOf sums expTy >>= unionMember actTy of
+  reg <- (.sumReg) <$> get LSt
+  case unionOf reg expTy >>= unionMember actTy of
     Just ci => pure (emitCon (fcToLoc fc) ci (if actTy == TUnit then [] else [uid]) b0)
-    Nothing => case unionOf sums actTy of
+    Nothing => case unionOf reg actTy of
       Just info => do
         let isSole = case info.ctors of [_] => True; _ => False
             project = \ci, ty => bindL (pure (emitSelectMember (fcToLoc fc) isSole ci uid b0)) $ \(u, b1) =>
@@ -458,8 +458,8 @@ coerceUnionVal fc uid actTy expTy b0 = do
         Just res => ok res
         Nothing => coerceTransport fc SameType uid (Erased fc Placeholder) actTy (Erased fc Placeholder) expTy b0
   where
-    unionOf : IntMap SumInfo -> Ty -> Maybe SumInfo
-    unionOf sums (TSum sid) = IntMap.lookup (cast sid) sums >>= \si => toMaybe si.isUnion si
+    unionOf : {0 w : CheckedWorld} -> SumRegistry w -> Ty -> Maybe SumInfo
+    unionOf reg (TSum sid) = lookupSumInfoReg sid reg >>= \si => toMaybe si.isUnion si
     unionOf _ _ = Nothing
 
 -- An open-bound Fin producer (such as `toFin : Nat -> {0 n : Nat} -> Fin n`

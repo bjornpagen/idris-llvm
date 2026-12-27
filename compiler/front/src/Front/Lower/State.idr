@@ -451,7 +451,7 @@ public export
 data ProofTrust = BodyTrusted | SignatureTrusted | BodyRejected
 
 public export
-data SeqCache = NoSeqRep | HasSeqRep SequenceLayout
+data SeqCache (0 w : CheckedWorld) = NoSeqRep | HasSeqRep (fam : Name ** CertifiedSequence w fam)
 
 public export
 record LowerState where
@@ -493,7 +493,7 @@ record LowerState where
   inlineActions : NameMap ActionFacts
   constructors : NameMap (Maybe ConstructorDecl)
   passages : NameMap (Maybe Passage)
-  seqCache : NameMap SeqCache
+  seqCache : NameMap (SeqCache world)
   castShapes : (Nat, SortedMap (Ty, List KeyNode) (Nat, ClosedTerm))
 
 export

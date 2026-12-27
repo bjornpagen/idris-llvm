@@ -707,7 +707,7 @@ mutual
           -- A shared tag may convert across bounds only when every leaf
           -- with that storage licenses it. Keep the actual tag order.
           st <- get LSt
-          ordinary <- catMaybes <$> traverse (plain (sumInfosMap st.sumReg)) (zip leavesFull (x :: xs))
+          ordinary <- catMaybes <$> traverse (plain st.sumReg) (zip leavesFull (x :: xs))
           let (units, rest) = partition (== TUnit) (distinct (map physical (x :: xs)))
               uniq = units ++ rest
               exact = SortedMap.fromList (map (\t => (t, ())) ordinary)
@@ -722,9 +722,9 @@ mutual
       failUnk = failE (refuse RefUnsupported fc ("unsupported type expression: " ++ show origTy)
                   "use monomorphic primitive, function, lazy, or algebraic data types")
 
-      plain : IntMap SumInfo -> (ClosedTerm, Representation) -> Core (Maybe Ty)
-      plain sums (raw, rep) = case physical rep of
-        t@(TSum sid) => pure (toMaybe (maybe True (isNil . numbers) (IntMap.lookup (cast sid) sums)) t)
+      plain : {0 w : CheckedWorld} -> SumRegistry w -> (ClosedTerm, Representation) -> Core (Maybe Ty)
+      plain reg (raw, rep) = case physical rep of
+        t@(TSum sid) => pure (toMaybe (maybe True (isNil . numbers) (lookupSumInfoReg sid reg)) t)
         t => case !(normaliseHead raw) of
           Ref _ (TyCon _) n => pure (toMaybe (classifyTyConName n /= Just STNat) t)
           ty => pure (toMaybe (isNothing !(finIndex ty)) t)
@@ -789,18 +789,15 @@ mutual
               Left _ =>
                 let listTy = NS basicsNS (knownUN KList) in
                 case args' of
-                  [elemArg, lenArg] =>
-                    case checkBoolEq (tn' == listTy) of
-                      Right _ => failEv "List layout mismatch"
-                      Left notList => do
-                        Just (seqGd ** seqDecl) <- resolveDeclaration w tn' | Nothing => failEv "unknown sequence TyCon"
-                        case decEq (declarationName seqDecl) tn' of
-                          No _ => failEv "sequence declaration name mismatch"
-                          Yes sameSeq => case checkBoolEq (isTCon2 seqGd.definition) of
-                            Left _ => failEv "sequence TyCon is not 2-arg closed TCon"
-                            Right isSeq => case checkBoolEq (nominalMatches reg sid listTy [elemArg]) of
-                              Left _ => failEv "sequence carrier List mismatch"
-                              Right regOk => ok (FieldSeqCarrier headEq Refl notList Refl seqDecl sameSeq isSeq regOk)
+                  [elemArg, lenArg] => do
+                    Right (Just (fam' ** cert)) <- discoverSequenceCert w tn'
+                      | Left rej => failE (refuseSequenceRep fc rej)
+                      | Right Nothing => failEv "not a certified sequence family"
+                    case decEq fam' tn' of
+                      No _ => failEv "sequence certificate family mismatch"
+                      Yes Refl => case checkBoolEq (nominalMatches reg sid listTy [elemArg]) of
+                        Left _ => failEv "sequence carrier List mismatch"
+                        Right regOk => ok (FieldSeqCarrier headEq Refl Refl cert regOk)
                   _ => failEv "nominal sum mismatch"
         tryWrapper : Core (Either FrontErr (FieldEvidence w reg bMap pos fDom fTy))
         tryWrapper = case checkMaybeEq (tyConHead fDom) of
@@ -896,7 +893,7 @@ mutual
     _ => failE (refuse RefType fc "constructor telescope ended before lowered field list" "report internal sum layout mismatch")
 
   certifyCtor : {0 w : CheckedWorld} -> (reg : SumRegistry w) -> ClosTable -> FC ->
-                (keyArgs : List ClosedTerm) -> (dc : Name) -> Maybe (List Bool, List Ty) ->
+                (keyArgs : List ClosedTerm) -> (dc : Name) -> Maybe (List Ty) ->
                 LowerM (CtorEvidence w reg keyArgs dc)
   certifyCtor {w} reg tbl fc keyArgs dc mSpec = do
     Just (cgd ** cdecl) <- resolveDeclaration w dc
@@ -910,7 +907,7 @@ mutual
               ok (CtorEvImpossible car cdecl sameName Refl (ConflictEqWitness boundOk hasEq clashEq))
             Nothing => failE (refuse RefType fc ("cannot construct total conflict proof for impossible constructor " ++ show dc)
                                 "check GADT index contradiction proof")
-        Just (_, fts) =>
+        Just fts =>
           let erasedPos = ctorErasedMask cgd.type in
           case (decEq (length erasedPos) car, checkMaybeEq (bindCtorIndices cgd.type keyArgs)) of
             (Yes arityOk, Right (Element bMap boundOk)) =>
@@ -921,28 +918,26 @@ mutual
 
   certifyAllCtors : {0 w : CheckedWorld} -> (reg : SumRegistry w) -> ClosTable -> FC ->
                     (keyArgs : List ClosedTerm) -> (dcons : List Name) ->
-                    List (Name, Maybe (List Bool, List Ty)) ->
+                    All (\_ => Maybe (List Ty)) dcons ->
                     LowerM (All (CtorEvidence w reg keyArgs) dcons)
-  certifyAllCtors _ _ _ _ [] _ = ok []
-  certifyAllCtors reg tbl fc keyArgs (dc :: dcs) specs = do
-    let mSpec = fromMaybe Nothing (lookup dc specs)
+  certifyAllCtors _ _ _ _ [] [] = ok []
+  certifyAllCtors reg tbl fc keyArgs (dc :: dcs) (mSpec :: rest) =
     bindL (certifyCtor reg tbl fc keyArgs dc mSpec) $ \hd =>
-    bindL (certifyAllCtors reg tbl fc keyArgs dcs specs) $ \tl =>
+    bindL (certifyAllCtors reg tbl fc keyArgs dcs rest) $ \tl =>
       ok (hd :: tl)
 
-  -- Lower all constructors for `reserveNominalSum` (may register nested sums into `st.sumReg`),
-  -- then certify every constructor into `All (CtorEvidence st.world regNow keyArgs) dcons`
-  -- and seal the ONE `SumLayout` via `finalizeNominalSum`.
-  lowerCtorSpecs : FC -> NatSet -> List ClosedTerm -> List Name -> LowerM (List (Name, Maybe (List Bool, List Ty)))
+  -- Lower all constructors in declaration order (may register nested sums into `st.sumReg`),
+  -- then certify every constructor in O(N) lockstep and seal the ONE `SumLayout`.
+  lowerCtorSpecs : FC -> NatSet -> List ClosedTerm -> (dcons : List Name) -> LowerM (All (\_ => Maybe (List Ty)) dcons)
   lowerCtorSpecs _ _ _ [] = ok []
   lowerCtorSpecs fc paramPos tyArgs (cn :: cns) = do
-    Just (DeclaredCtor fullC _ ar _ cTy _) <- constructorDecl cn
+    Just (DeclaredCtor fullC _ _ _ cTy _) <- constructorDecl cn
       | Nothing => failE (refuse RefUnsupported fc ("missing data constructor " ++ show cn) "ensure all imported data constructors are available")
     mFields <- case !(bindersAt (LayoutIndex fc paramPos) cTy tyArgs) of
       Nothing   => ok Nothing
-      Just bMap => map Just <$> lowerCtorFields fc fullC bMap cTy
+      Just bMap => map (Just . snd) <$> lowerCtorFields fc fullC bMap cTy
     bindL (pure mFields) $ \mf => bindL (lowerCtorSpecs fc paramPos tyArgs cns) $ \rest =>
-      ok ((cn, mf) :: rest)
+      ok (mf :: rest)
 
   public export
   ensureSum : FC -> Name -> List ClosedTerm -> LowerM Nat
