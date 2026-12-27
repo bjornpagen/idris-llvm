@@ -17,9 +17,11 @@ import UOp.Bits
 import UOp.Eval
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass.DefuncTypes
 import UOp.Pass.InlineGraph
 import UOp.Pass.InlineUtil
 import UOp.Pass.Layout
+import UOp.Pass.OptNotes
 import UOp.Proofs.Eval
 import UOp.Proofs.Pass.Sweep
 import UOp.TargetProofs
@@ -812,7 +814,7 @@ data Rule : (0 place : Maybe LayoutTable) -> (0 at : Phase) -> (0 plain : List N
          (0 second : Rule place p plain mid h g2) ->
          Rule place p plain f h (GChain g1 g2)
   Head : {0 args : List BlockArg} -> (0 params : args = [MkBlockArg x TBool a, MkBlockArg y TBool b]) ->
-         (0 apart : nub [x,y,u,v,t] = [x,y,u,v,t]) -> (0 storage : elem sid plain = True) ->
+         (0 apart : Data.List.nub [x,y,u,v,t] = [x,y,u,v,t]) -> (0 storage : elem sid plain = True) ->
          (0 box : readNode u (TSum sid) r [x,y] (InstCon sid cid FreshCell) = Right con) ->
          (0 read : readNode v TBool r [u] (InstField sid cid 0) = Right field) ->
          (0 give : readNode t TUnit r [v] InstReturn = Right ret) ->
@@ -821,7 +823,7 @@ data Rule : (0 place : Maybe LayoutTable) -> (0 at : Phase) -> (0 plain : List N
          Rule Nothing PhPostArrays plain
               (MkFnGraph fn name TBool r [con,field,ret] [MkRegionNode r Nothing RgnFnBody args [] [u,v] t])
               (MkFnGraph fn name TBool r [(mkTermNode t r [x] InstReturn).node] [MkRegionNode r Nothing RgnFnBody args [] [] t])
-              (GStep Refl Refl headFate [])
+              (GStep Refl Refl Sweep.headFate [])
   PullStep : {0 ps : List PullCandidate} -> {0 tbl : PullEditTable} ->
              (0 sig : graphSignature (pullApplyGraph tbl before) = graphSignature before) ->
              (0 cands : All (\c => (Elem c.producer before.nodes, classifyPull before c.producer = CanFusePull c Refl)) ps) ->
@@ -911,30 +913,39 @@ project plain (MkFnGraph fn name TBool r [con,field,ret]
   let Fields i (TSum sid) h [first,second] (InstCon s cid FreshCell) box = examine con | _ => Nothing
   let Fields j TBool k [p] (InstField s' c 0) read = examine field | _ => Nothing
   let Fields z TUnit l [q] InstReturn give = examine ret | _ => Nothing
-  Yes Refl <- pure (decEq [i,j,z,first,second,p,q] [u,v,t,x,y,u,v]) | No _ => Nothing
-  Yes Refl <- pure (decEq [region,h,k,l] [r,r,r,r]) | No _ => Nothing
-  Yes Refl <- pure (decEq [s,s',c] [sid,sid,cid]) | No _ => Nothing
-  Yes apart <- pure (decEq (nub [x,y,u,v,t]) [x,y,u,v,t]) | No _ => Nothing
+  Yes ids <- pure (decEq [i,j,z,first,second,p,q] [u,v,t,x,y,u,v]) | No _ => Nothing
+  Yes homes <- pure (decEq [region,h,k,l] [r,r,r,r]) | No _ => Nothing
+  Yes tags <- pure (decEq [s,s',c] [sid,sid,cid]) | No _ => Nothing
+  Yes apart <- pure (decEq (Data.List.nub [x,y,u,v,t]) [x,y,u,v,t]) | No _ => Nothing
   IsTrue ok <- pure (decideBool (elem sid plain)) | IsFalse _ => Nothing
-  let 0 bEq = exact (allocatedNode u (TSum sid) r [x,y] (InstCon sid cid FreshCell)) box
-      0 rEq = exact (allocatedNode v TBool r [u] (InstField sid cid 0)) read
-      0 gEq = exact (mkTermNode t r [v] InstReturn).node give
-      0 steps : HeadSteps sid cid con field ret (mkTermNode t r [x] InstReturn).node =
-        rewrite bEq in rewrite rEq in rewrite gEq in headSteps sid cid r x y u v t
-  pure (Used (MkFnGraph fn name TBool r [(mkTermNode t r [x] InstReturn).node]
-               [MkRegionNode r Nothing RgnFnBody [MkBlockArg x TBool a,MkBlockArg y TBool b] [] [] t])
-             (Head {fn} {name} {a} {b} Refl apart ok box read give
-                   (cong (.nodeId) (sym bEq)) (cong (.nodeId) (sym rEq)) (cong (.nodeId) (sym gEq)) steps))
+  pure (issue sid cid ids homes tags apart ok box read give)
+  where
+    issue : {0 home : RegionId} -> (sid, cid : Nat) ->
+            (0 ids : [i,j,z,first,second,p,q] = [u,v,t,x,y,u,v]) ->
+            (0 homes : [home,h,k,l] = [r,r,r,r]) ->
+            (0 tags : [s,s',c] = [sid,sid,cid]) ->
+            (0 apart : Data.List.nub [x,y,u,v,t] = [x,y,u,v,t]) ->
+            (0 ok : elem sid plain = True) ->
+            (0 box : readNode i (TSum sid) h [first,second] (InstCon s cid FreshCell) = Right con) ->
+            (0 read : readNode j TBool k [p] (InstField s' c 0) = Right field) ->
+            (0 give : readNode z TUnit l [q] InstReturn = Right ret) ->
+            Edit Nothing PhPostArrays plain (MkFnGraph fn name TBool r [con,field,ret]
+              [MkRegionNode home Nothing RgnFnBody [MkBlockArg x TBool a,MkBlockArg y TBool b] [] [u,v] t])
+    issue sid cid Refl Refl Refl apart ok box read give =
+      let 0 bEq = Sweep.exact (allocatedNode u (TSum sid) r [x,y] (InstCon sid cid FreshCell)) box
+          0 rEq = Sweep.exact (allocatedNode v TBool r [u] (InstField sid cid 0)) read
+          0 gEq = Sweep.exact (mkTermNode t r [v] InstReturn).node give
+          0 steps : HeadSteps sid cid con field ret (mkTermNode t r [x] InstReturn).node =
+            rewrite bEq in rewrite rEq in rewrite gEq in headSteps sid cid r x y u v t
+      in Used (MkFnGraph fn name TBool r [(mkTermNode t r [x] InstReturn).node]
+                [MkRegionNode r Nothing RgnFnBody [MkBlockArg x TBool a,MkBlockArg y TBool b] [] [] t])
+              (Head {fn} {name} {a} {b} Refl apart ok box read give
+                    (cong (.nodeId) bEq) (cong (.nodeId) rEq) (cong (.nodeId) gEq) steps)
 project _ _ = Nothing
 
 -- ---------------------------------------------------------------------------
 -- 6. Single-pass ST pull-fusion engine producing licensed PullStep / ArrayPhaseComplete
 -- ---------------------------------------------------------------------------
-
-decEqOwnership : (a, b : OwnershipMode) -> Dec (a = b)
-decEqOwnership a b = case sameOwnership a b of
-  EYes eq    => Yes eq
-  ENo contra => No contra
 
 decEqParams : (xs, ys : List (Ty, OwnershipMode)) -> Dec (xs = ys)
 decEqParams [] [] = Yes Refl
@@ -943,7 +954,7 @@ decEqParams (_ :: _) [] = No (\case Refl impossible)
 decEqParams ((t1, m1) :: xs) ((t2, m2) :: ys) =
   case decEqTy t1 t2 of
     No bad => No (\case Refl => bad Refl)
-    Yes Refl => case decEqOwnership m1 m2 of
+    Yes Refl => case decEq m1 m2 of
       No bad => No (\case Refl => bad Refl)
       Yes Refl => case decEqParams xs ys of
         No bad => No (\case Refl => bad Refl)
@@ -958,7 +969,7 @@ sameSignatureDec a b =
       No bad => No (\eq => bad (cong (.params) eq))
       Yes psEq => case decEqTy a.retTy b.retTy of
         No bad => No (\eq => bad (cong (.retTy) eq))
-        Yes retEq => Yes (mkEq idEq psEq retEq)
+        Yes retEq => Yes (irrelevantEq (mkEq idEq psEq retEq))
   where
     0 mkEq : {0 s1, s2 : FnSig} -> s1.fnId = s2.fnId -> s1.params = s2.params -> s1.retTy = s2.retTy -> s1 = s2
     mkEq {s1 = MkFnSig _ _ _} {s2 = MkFnSig _ _ _} Refl Refl Refl = Refl
@@ -989,32 +1000,41 @@ indexElemMap (x :: xs) keyOf =
     mapNM _ NLeaf = NLeaf
     mapNM f (NBin h k v l r) = NBin h k (f v) (mapNM f l) (mapNM f r)
 
-lookupElemInMap : DecEq a => (xs : List a) -> (a -> Nat) -> NatMap (Subset a (\y => Elem y xs)) -> (x : a) -> Maybe (Elem x xs)
-lookupElemInMap _ keyOf tbl x = do
-  Element y el <- nmLookup (keyOf x) tbl
-  Yes Refl <- pure (decEq y x) | No _ => Nothing
-  pure el
+0 allElemSelf : (xs : List a) -> All (\x => Elem x xs) xs
+allElemSelf [] = []
+allElemSelf (x :: xs) = Here :: shiftAll (allElemSelf xs)
+  where
+    0 shiftAll : All (\y => Elem y ys) zs -> All (\y => Elem y (x :: ys)) zs
+    shiftAll [] = []
+    shiftAll (p :: ps) = There p :: shiftAll ps
+
+lookupElemInMap : DecEq a => (xs : List a) -> (a -> Nat) -> NatMap (Subset a (\y => Elem y xs)) -> (x : a) -> Maybe (Subset () (\_ => Elem x xs))
+lookupElemInMap _ keyOf tbl x = case nmLookup (keyOf x) tbl of
+  Nothing => Nothing
+  Just (Element y el) => case decEq y x of
+    Yes Refl => Just (Element () el)
+    No _     => Nothing
 
 indexNodesDefMap : (0 fg : FnGraph) -> (ns : List UOpNode) -> (0 sub : All (\nd => Elem nd fg.nodes) ns) ->
-                   NatMap (Subset UOpId (DefIn fg)) -> NatMap (Subset UOpId (DefIn fg))
+                   NatMap (Subset UOpId (\u => DefIn fg u)) -> NatMap (Subset UOpId (\u => DefIn fg u))
 indexNodesDefMap _ [] [] acc = acc
 indexNodesDefMap fg (nd :: rest) (el :: subRest) acc =
   indexNodesDefMap fg rest subRest (nmInsert nd.nodeId.ordinal (Element nd.nodeId (InNode nd el Refl)) acc)
 
 indexArgsDefMap : (0 fg : FnGraph) -> (0 r : RegionNode) -> (0 rIn : Elem r fg.regions) ->
                   (as : List BlockArg) -> (0 sub : All (\a => Elem a r.args) as) ->
-                  NatMap (Subset UOpId (DefIn fg)) -> NatMap (Subset UOpId (DefIn fg))
+                  NatMap (Subset UOpId (\u => DefIn fg u)) -> NatMap (Subset UOpId (\u => DefIn fg u))
 indexArgsDefMap _ _ _ [] [] acc = acc
 indexArgsDefMap fg r rIn (a :: rest) (el :: subRest) acc =
   indexArgsDefMap fg r rIn rest subRest (nmInsert a.argId.ordinal (Element a.argId (InFormal r rIn a el Refl)) acc)
 
 indexRgnsDefMap : (0 fg : FnGraph) -> (rs : List RegionNode) -> (0 sub : All (\r => Elem r fg.regions) rs) ->
-                  NatMap (Subset UOpId (DefIn fg)) -> NatMap (Subset UOpId (DefIn fg))
+                  NatMap (Subset UOpId (\u => DefIn fg u)) -> NatMap (Subset UOpId (\u => DefIn fg u))
 indexRgnsDefMap _ [] [] acc = acc
 indexRgnsDefMap fg (r :: rest) (rEl :: subRest) acc =
   indexRgnsDefMap fg rest subRest (indexArgsDefMap fg r rEl r.args (allElemSelf r.args) acc)
 
-indexAfterDefs : (after : FnGraph) -> NatMap (Subset UOpId (DefIn after))
+indexAfterDefs : (after : FnGraph) -> NatMap (Subset UOpId (\u => DefIn after u))
 indexAfterDefs after =
   indexRgnsDefMap after after.regions (allElemSelf after.regions)
     (indexNodesDefMap after after.nodes (allElemSelf after.nodes) NLeaf)
@@ -1053,11 +1073,11 @@ checkValidPullTableAt before cands tbl after eqAfter = do
   Element () nRem <- maybe (Left (ErrPullTableInvalid "extra removed node")) Right $
             checkAll0 (\nd => case decEq (isRemNode tbl nd.nodeId) True of
               No bad => Just (Element () (\eq => absurd (bad eq)))
-              Yes _  => map (\el => Element () (\_ => el)) (lookupElemInMap (candRetiredNodes cands) (.ordinal) retNMap nd.nodeId)) before.nodes
+              Yes _  => map (\(Element () el) => Element () (\_ => el)) (lookupElemInMap (candRetiredNodes cands) (.ordinal) retNMap nd.nodeId)) before.nodes
   Element () rRem <- maybe (Left (ErrPullTableInvalid "extra removed region")) Right $
             checkAll0 (\rn => case decEq (isRemRgn tbl rn.rgnId) True of
               No bad => Just (Element () (\eq => absurd (bad eq)))
-              Yes _  => map (\el => Element () (\_ => el)) (lookupElemInMap (candRetiredRgns cands) (.ordinal) retRMap rn.rgnId)) before.regions
+              Yes _  => map (\(Element () el) => Element () (\_ => el)) (lookupElemInMap (candRetiredRgns cands) (.ordinal) retRMap rn.rgnId)) before.regions
   Element () keepN <- maybe (Left (ErrPullTableInvalid "surviving node remapped")) Right $
              checkAll0 (\nd => case decEq (isRemNode tbl nd.nodeId) False of
                No bad => Just (Element () (\eq => absurd (bad eq)))
@@ -1076,10 +1096,12 @@ checkValidPullTableAt before cands tbl after eqAfter = do
   Element () cEx <- maybe (Left (ErrPullTableInvalid "candidate table mismatch")) Right $
            checkAll0 (checkCandExact tbl) cands
   Element () sDef <- maybe (Left (ErrPullTableInvalid "subst target missing in after")) Right $
-            checkAll0 (\kv => do
-              Element u d <- nmLookup (Builtin.snd kv).ordinal afterDefMap
-              Yes Refl <- pure (decEq u (Builtin.snd kv)) | No _ => Nothing
-              pure (Element () (replace {p = \g => DefIn g (Builtin.snd kv)} eqAfter d))) (nmToList tbl.substMap)
+            checkAll0 (\kv => case nmLookup (Builtin.snd kv).ordinal afterDefMap of
+              Nothing => Nothing
+              Just (Element u d) => case decEq u (Builtin.snd kv) of
+                No _ => Nothing
+                Yes uEq => Just (Element () (replace {p = \g => DefIn g (Builtin.snd kv)} eqAfter
+                                              (replace {p = \w => DefIn after w} uEq d)))) (nmToList tbl.substMap)
   Right (Element () (MkValidPullTable nRem rRem keepN keepF keepR cEx sDef))
 
 public export
@@ -1104,14 +1126,6 @@ data ScanOut : (0 fg : FnGraph) -> (0 idx : PurePullIndex) -> (0 xs : List UOpNo
                All (\x => isArrayMutation x = True -> Elem x.nodeId (extra :: ms)) zs
 liftMutAll [] = []
 liftMutAll (p :: ps) = (\eq => There (p eq)) :: liftMutAll ps
-
-0 allElemSelf : (xs : List a) -> All (\x => Elem x xs) xs
-allElemSelf [] = []
-allElemSelf (x :: xs) = Here :: shiftAll (allElemSelf xs)
-  where
-    0 shiftAll : All (\y => Elem y ys) zs -> All (\y => Elem y (x :: ys)) zs
-    shiftAll [] = []
-    shiftAll (p :: ps) = There p :: shiftAll ps
 
 mkVerified : {0 fg0 : FnGraph} -> {0 idx : PurePullIndex} -> {0 nd : UOpNode} ->
              (c : PullCandidate) -> (0 same : c.producer = nd) ->
@@ -1299,12 +1313,12 @@ pull2x2Cand : PullCandidate
 pull2x2Cand = MkPullCandidate aNd2 bNd2 bodyR2 btNd2 uPJ2 [(uPI2, uC02), (uPJ2, uC12)]
 
 0 pull2x2DenseDistinguishes :
-  ( listGetAt (flatOffset [2, 2] [0, 1]) (buildRowMajor [2, 2] (\cs => VBits W64 Signed (cast (index 1 cs)))) = Just (VBits W64 Signed 1)
-  , listGetAt (flatOffset [2, 2] [1, 0]) (buildRowMajor [2, 2] (\cs => VBits W64 Signed (cast (index 1 cs)))) = Just (VBits W64 Signed 0) )
+  ( listGetAt (flatOffset [2, 2] [0, 1]) (buildRowMajor [2, 2] (\cs => the (Value (TSum 0)) (VPlain 0 (index 1 cs) []))) = Just (VPlain 0 1 [])
+  , listGetAt (flatOffset [2, 2] [1, 0]) (buildRowMajor [2, 2] (\cs => the (Value (TSum 0)) (VPlain 0 (index 1 cs) []))) = Just (VPlain 0 0 []) )
 pull2x2DenseDistinguishes = (Refl, Refl)
 
 0 transpose2x2Rejected :
-  listGetAt (flatOffset [2, 2] [0, 1]) (buildRowMajor [2, 2] (\cs => VBits W64 Signed (cast (index 1 cs)))) = Just (VBits W64 Signed 0) -> Void
+  listGetAt (flatOffset [2, 2] [0, 1]) (buildRowMajor [2, 2] (\cs => the (Value (TSum 0)) (VPlain 0 (index 1 cs) []))) = Just (VPlain 0 0 []) -> Void
 transpose2x2Rejected eq = case eq of {}
 
 0 droppedStrictUseRejected :
@@ -1366,12 +1380,12 @@ failing "Mismatch between"
     {0 plain : List Nat} ->
     {0 cands : All (\c => (Elem c.producer Sweep.pull2x2Before.nodes, classifyPull Sweep.pull2x2Before c.producer = CanFusePull c Refl)) [Sweep.pull2x2Cand]} ->
     {0 valid : ValidPullTable Sweep.pull2x2Before [Sweep.pull2x2Cand] Sweep.pull2x2Tbl} ->
-    let swapped = MkFnGraph fn2Id "pull2x2" (TSum 0) rRoot2
-                    [ mkConst2x2 uE02 rRoot2 2, mkConst2x2 uE12 rRoot2 2, mkConst2x2 uC02 rRoot2 0, mkConst2x2 uC12 rRoot2 1
-                    , allocatedNode uS2 i64Ty2x2 rRoot2 [uX2, uC02] (InstAlu AluAdd)
-                    , allocatedNode uRes2 (TSum 0) rRoot2 [uC12, uX2, uS2] (InstCon 0 0 FreshCell)
-                    , allocatedNode uRet2 (TSum 0) rRoot2 [uRes2] InstReturn ]
-                    [ MkRegionNode rRoot2 Nothing RgnFnBody [MkBlockArg uX2 i64Ty2x2 Borrow] [] [uE02, uE12, uC02, uC12, uS2, uRes2] uRet2 ]
+    let swapped = MkFnGraph Sweep.fn2Id "pull2x2" (TSum 0) Sweep.rRoot2
+                    [ Sweep.mkConst2x2 Sweep.uE02 Sweep.rRoot2 2, Sweep.mkConst2x2 Sweep.uE12 Sweep.rRoot2 2, Sweep.mkConst2x2 Sweep.uC02 Sweep.rRoot2 0, Sweep.mkConst2x2 Sweep.uC12 Sweep.rRoot2 1
+                    , allocatedNode Sweep.uS2 Sweep.i64Ty2x2 Sweep.rRoot2 [Sweep.uX2, Sweep.uC02] (InstAlu AluAdd)
+                    , allocatedNode Sweep.uRes2 (TSum 0) Sweep.rRoot2 [Sweep.uC12, Sweep.uX2, Sweep.uS2] (InstCon 0 0 FreshCell)
+                    , allocatedNode Sweep.uRet2 (TSum 0) Sweep.rRoot2 [Sweep.uRes2] InstReturn ]
+                    [ MkRegionNode Sweep.rRoot2 Nothing RgnFnBody [MkBlockArg Sweep.uX2 Sweep.i64Ty2x2 Borrow] [] [Sweep.uE02, Sweep.uE12, Sweep.uC02, Sweep.uC12, Sweep.uS2, Sweep.uRes2] Sweep.uRet2 ]
     in Rule Nothing PhPostDefunc plain Sweep.pull2x2Before swapped
          (GStep Refl Refl (pullExactFate Sweep.pull2x2Before Sweep.pull2x2Tbl valid) [])
   swappedSameTypeResultRejected =
@@ -1382,11 +1396,11 @@ failing "Mismatch between"
     {0 plain : List Nat} ->
     {0 cands : All (\c => (Elem c.producer Sweep.pull2x2Before.nodes, classifyPull Sweep.pull2x2Before c.producer = CanFusePull c Refl)) [Sweep.pull2x2Cand]} ->
     {0 valid : ValidPullTable Sweep.pull2x2Before [Sweep.pull2x2Cand] Sweep.pull2x2Tbl} ->
-    let dropped = MkFnGraph fn2Id "pull2x2" (TSum 0) rRoot2
-                    [ mkConst2x2 uE02 rRoot2 2, mkConst2x2 uE12 rRoot2 2, mkConst2x2 uC02 rRoot2 0, mkConst2x2 uC12 rRoot2 1
-                    , allocatedNode uRes2 (TSum 0) rRoot2 [uX2, uC12] (InstCon 0 0 FreshCell)
-                    , allocatedNode uRet2 (TSum 0) rRoot2 [uRes2] InstReturn ]
-                    [ MkRegionNode rRoot2 Nothing RgnFnBody [MkBlockArg uX2 i64Ty2x2 Borrow] [] [uE02, uE12, uC02, uC12, uRes2] uRet2 ]
+    let dropped = MkFnGraph Sweep.fn2Id "pull2x2" (TSum 0) Sweep.rRoot2
+                    [ Sweep.mkConst2x2 Sweep.uE02 Sweep.rRoot2 2, Sweep.mkConst2x2 Sweep.uE12 Sweep.rRoot2 2, Sweep.mkConst2x2 Sweep.uC02 Sweep.rRoot2 0, Sweep.mkConst2x2 Sweep.uC12 Sweep.rRoot2 1
+                    , allocatedNode Sweep.uRes2 (TSum 0) Sweep.rRoot2 [Sweep.uX2, Sweep.uC12] (InstCon 0 0 FreshCell)
+                    , allocatedNode Sweep.uRet2 (TSum 0) Sweep.rRoot2 [Sweep.uRes2] InstReturn ]
+                    [ MkRegionNode Sweep.rRoot2 Nothing RgnFnBody [MkBlockArg Sweep.uX2 Sweep.i64Ty2x2 Borrow] [] [Sweep.uE02, Sweep.uE12, Sweep.uC02, Sweep.uC12, Sweep.uRes2] Sweep.uRet2 ]
     in Rule Nothing PhPostDefunc plain Sweep.pull2x2Before dropped
          (GStep Refl Refl (pullExactFate Sweep.pull2x2Before Sweep.pull2x2Tbl valid) [])
   omittedStrictUseAfterRejected =
@@ -1425,7 +1439,7 @@ data SplitField : (0 before, after : FnGraph) -> (0 sid : Nat) -> (0 oldArg : UO
                   (0 src : nd.src = [oldArg]) -> (0 ty : nd.ty = f.argTy) -> (0 eq : nd.nodeId = newArg) ->
                   SplitField before after sid oldArg idx f newArg
   FromKnownCon : (nd : UOpNode) -> Elem nd before.nodes -> (0 hit : nd.instr = InstCon sid 0 FreshCell) ->
-                 (0 def : nd.nodeId = oldArg) -> (0 src : index' idx nd.src = Just newArg) ->
+                 (0 def : nd.nodeId = oldArg) -> (0 src : listNth idx nd.src = Just newArg) ->
                  SplitField before after sid oldArg idx f newArg
 
 public export
@@ -1508,12 +1522,12 @@ data Sweep : (0 place : Maybe LayoutTable) -> (0 at : Phase) -> (0 plain : List 
 
 export
 defuncIdle : UIRModule -> Bool
-defuncIdle m = null m.closures && allList (allList (closedTys Functions) . snd) m.sums && allList ready m.fns
+defuncIdle m = null m.closures && allList (allList (closedTys DefuncTypes.Functions) . snd) m.sums && allList ready m.fns
   where
     settled : RegionNode -> Bool
     settled r = case r.kind of RgnLambda => False; RgnMemo => null r.args; RgnFnBody => not (anyList (\a => a.argMode == Owned) r.args); _ => True
     ready : FnGraph -> Bool
-    ready f = allList settled f.regions && packedSource f && allClosed Functions f && allList (allowedInPhase PhPostDefunc . (.op)) f.nodes
+    ready f = allList settled f.regions && packedSource f && allClosed DefuncTypes.Functions f && allList (allowedInPhase PhPostDefunc . (.op)) f.nodes
 
 export
 arrayWork : FnGraph -> Maybe (Nat, List UOpId)
