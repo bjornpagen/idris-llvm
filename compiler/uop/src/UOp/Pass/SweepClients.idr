@@ -36,7 +36,7 @@ import UOp.Types
 0 emptyRel : AddrRel
 emptyRel = MkAddrRel (\_, _ => Void)
 
-0 emptyEq : HeapEquiv emptyRel emptyHeap emptyHeap
+0 emptyEq : HeapEquiv emptyRel UOp.Eval.emptyHeap UOp.Eval.emptyHeap
 emptyEq = MkHeapEquiv (\v, _ => case v of {}) (\v, _ => case v of {}) Nil2 Refl Refl
                       (\v => case v of {}) (\_, eq => case eq of {}) (\_, eq => case eq of {})
 
@@ -105,10 +105,10 @@ parameters {0 hw : HwTarget} {0 imports : RustRegistry} (src : SourceGraph hw im
                      Revision src Nothing Nothing PhPostArrays PhPostArrays m m -> m.roots = swapped
     swappedRoots r = revisionRoots r
   failing "Mismatch between"
-    crossedLayouts : {0 layA, layB : LayoutTable} -> {0 mA, mB, mC : UIRModule} ->
-                     Revision src (Just layA) (Just layA) PhPostMemory PhPostMemory mA mB ->
-                     Revision src (Just layB) (Just layB) PhPostMemory PhPostMemory mB mC ->
-                     Revision src (Just layA) (Just layB) PhPostMemory PhPostMemory mA mC
+    0 crossedLayouts : {0 layA, layB : LayoutTable} -> {0 mA, mB, mC : UIRModule} ->
+                       Revision src (Just layA) (Just layA) PhPostMemory PhPostMemory mA mB ->
+                       Revision src (Just layB) (Just layB) PhPostMemory PhPostMemory mB mC ->
+                       Revision src (Just layA) (Just layB) PhPostMemory PhPostMemory mA mC
     crossedLayouts r1 r2 = compose r1 r2
   failing "Mismatch between"
     0 crossLayoutWrongSource : {0 srcOther : SourceGraph hw imports} ->

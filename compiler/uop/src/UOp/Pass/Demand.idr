@@ -72,7 +72,9 @@ record Uses where
   fixed, observesReturn : Bool
 
 callUses : UIRModule -> FnFacts Uses
-export data Demands : Type where
+
+export
+data Demands : Type where
   Observed : (m : UIRModule) -> (rows : FnFacts Uses) -> (0 exact : rows = callUses m) -> Demands
 export demandProgram : Demands -> UIRModule
 demandProgram (Observed m _ _) = m
